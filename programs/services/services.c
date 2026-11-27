@@ -1469,7 +1469,8 @@ static DWORD watch_protected_exit(HANDLE process, DWORD pid)
  * /var/log/wineexplorer/services/NAME.log (the installed machine's tmpfiles.d makes the folder, session 0's account's
  * only). Where the folder is not there, the service cannot open the file and keeps the stderr it inherits (the
  * session 0 unit's). A copy of BLOCK (the one the service would get) with that variable, or NULL to use the block as
- * it is. */
+ * it is. Names that differ only in replaced characters share a file (same account). An existing WINEDEBUGLOG is
+ * dropped in any case spelling; ntdll takes only the exact one, and only under /var/log/wineexplorer/ (process.c). */
 static WCHAR *service_log_environment(const WCHAR *name, const WCHAR *block)
 {
     static const WCHAR var[] = L"WINEDEBUGLOG=";
