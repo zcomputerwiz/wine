@@ -1238,6 +1238,21 @@ error:
     return ERROR_NOT_ENOUGH_SERVER_MEMORY;
 }
 
+static BOOL create_service_environment(HANDLE token, void **block)
+{
+    WCHAR bootstrap[16];
+
+    if (!CreateEnvironmentBlock(block, token, FALSE)) return FALSE;
+    if (GetEnvironmentVariableW(L"WINEBOOTSTRAPMODE", bootstrap, ARRAY_SIZE(bootstrap)))
+    {
+        UNICODE_STRING name = RTL_CONSTANT_STRING(L"WINEBOOTSTRAPMODE"), value;
+
+        RtlInitUnicodeString(&value, bootstrap);
+        RtlSetEnvironmentVariable((WCHAR **)block, &name, &value);
+    }
+    return TRUE;
+}
+
 static DWORD service_start_process(struct service_entry *service_entry, struct process_entry **new_process,
                                    BOOL *shared_process)
 {
@@ -1247,6 +1262,7 @@ static DWORD service_start_process(struct service_entry *service_entry, struct p
     BOOL is_wow64 = FALSE;
     HANDLE token, service_token = NULL;
     const WCHAR *sddl;
+    void *service_environment = NULL;
     WCHAR *path;
     DWORD err;
     BOOL r;
@@ -1355,6 +1371,15 @@ found:
         return err;
     }
 
+    if (service_token && !create_service_environment(service_token, &service_environment))
+    {
+        err = GetLastError();
+        CloseHandle(service_token);
+        service_unlock(service_entry);
+        free(path);
+        return err;
+    }
+
     if ((err = process_create(service_get_pipe_name(), sddl, &process)))
     {
         WINE_ERR("failed to create process object for %s, error = %lu\n",
@@ -1362,6 +1387,7 @@ found:
         service_unlock(service_entry);
         free(path);
         if (service_token) CloseHandle(service_token);
+        if (service_environment) DestroyEnvironmentBlock(service_environment);
         return err;
     }
 
@@ -1372,18 +1398,10 @@ found:
         si.lpDesktop = (WCHAR *)L"__wineservice_winstation\\Default";
     }
 
-    if (!environment && OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &token))
+    if (!service_token && !environment &&
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &token))
     {
-        WCHAR val[16];
-        CreateEnvironmentBlock(&environment, token, FALSE);
-        if (GetEnvironmentVariableW( L"WINEBOOTSTRAPMODE", val, ARRAY_SIZE(val) ))
-        {
-            UNICODE_STRING name = RTL_CONSTANT_STRING(L"WINEBOOTSTRAPMODE");
-            UNICODE_STRING value;
-
-            RtlInitUnicodeString( &value, val );
-            RtlSetEnvironmentVariable( (WCHAR **)&environment, &name, &value );
-        }
+        create_service_environment(token, &environment);
         CloseHandle(token);
     }
 
@@ -1398,17 +1416,16 @@ found:
     service_unlock(service_entry);
 
     if (service_token)
-    {
         r = CreateProcessAsUserW(service_token, NULL, path, NULL, NULL, FALSE,
-                                 CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS, environment, NULL, &si, &pi);
-        CloseHandle(service_token);
-    }
+                                 CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS, service_environment, NULL, &si, &pi);
     else
         r = CreateProcessW(NULL, path, NULL, NULL, FALSE, CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS, environment, NULL, &si, &pi);
+    if (!r) err = GetLastError();
+    if (service_environment) DestroyEnvironmentBlock(service_environment);
+    if (service_token) CloseHandle(service_token);
     free(path);
     if (!r)
     {
-        err = GetLastError();
         process_terminate(process);
         release_process(process);
         return err;
