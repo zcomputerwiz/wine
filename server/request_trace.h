@@ -3918,6 +3918,22 @@ static void dump_load_e1s_profile_reply( const struct load_e1s_profile_reply *re
     dump_uint64( ", generation=", &req->generation );
 }
 
+static void dump_get_thread_io_priority_request( const struct get_thread_io_priority_request *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+}
+
+static void dump_get_thread_io_priority_reply( const struct get_thread_io_priority_reply *req )
+{
+    fprintf( stderr, " io_priority=%08x", req->io_priority );
+}
+
+static void dump_set_thread_io_priority_request( const struct set_thread_io_priority_request *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+    fprintf( stderr, ", io_priority=%08x", req->io_priority );
+}
+
 typedef void (*dump_func)( const void *req );
 
 static const dump_func req_dumpers[REQ_NB_REQUESTS] =
@@ -4260,6 +4276,8 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_alpc_impersonate_request,
     (dump_func)dump_create_e1s_account_token_request,
     (dump_func)dump_load_e1s_profile_request,
+    (dump_func)dump_get_thread_io_priority_request,
+    (dump_func)dump_set_thread_io_priority_request,
 };
 
 static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
@@ -4602,6 +4620,8 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     NULL,
     (dump_func)dump_create_e1s_account_token_reply,
     (dump_func)dump_load_e1s_profile_reply,
+    (dump_func)dump_get_thread_io_priority_reply,
+    NULL,
 };
 
 static const char * const req_names[REQ_NB_REQUESTS] =
@@ -4944,6 +4964,8 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "alpc_impersonate",
     "create_e1s_account_token",
     "load_e1s_profile",
+    "get_thread_io_priority",
+    "set_thread_io_priority",
 };
 
 static const struct

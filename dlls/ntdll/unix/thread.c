@@ -2471,6 +2471,21 @@ NTSTATUS WINAPI NtQueryInformationThread( HANDLE handle, THREADINFOCLASS class,
         return status;
     }
 
+    case ThreadIoPriority:
+    {
+        if (length != sizeof(ULONG)) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!data) return STATUS_ACCESS_VIOLATION;
+        SERVER_START_REQ( get_thread_io_priority )
+        {
+            req->handle = wine_server_obj_handle( handle );
+            status = wine_server_call( req );
+            if (!status) *(ULONG *)data = reply->io_priority;
+        }
+        SERVER_END_REQ;
+        if (!status && ret_len) *ret_len = sizeof(ULONG);
+        return status;
+    }
+
     case ThreadPriorityBoost:
     {
         if (length != sizeof(ULONG)) return STATUS_INFO_LENGTH_MISMATCH;
@@ -2750,6 +2765,20 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
         {
             req->handle        = wine_server_obj_handle( handle );
             req->page_priority = *priority;
+            status = wine_server_call( req );
+        }
+        SERVER_END_REQ;
+        return status;
+    }
+
+    case ThreadIoPriority:
+    {
+        if (length != sizeof(ULONG)) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!data) return STATUS_ACCESS_VIOLATION;
+        SERVER_START_REQ( set_thread_io_priority )
+        {
+            req->handle = wine_server_obj_handle( handle );
+            req->io_priority = *(const ULONG *)data;
             status = wine_server_call( req );
         }
         SERVER_END_REQ;
