@@ -196,7 +196,7 @@ static RPC_STATUS epm_register( RPC_IF_HANDLE IfSpec, RPC_BINDING_VECTOR *Bindin
                                 UUID_VECTOR *UuidVector, RPC_CSTR Annotation, BOOL replace )
 {
   PRPC_SERVER_INTERFACE If = IfSpec;
-  ULONG i;
+  ULONG i, count;
   RPC_STATUS status = RPC_S_OK;
   error_status_t status2;
   ept_entry_t *entries;
@@ -214,9 +214,11 @@ static RPC_STATUS epm_register( RPC_IF_HANDLE IfSpec, RPC_BINDING_VECTOR *Bindin
       TRACE(" obj[%ld]=%s\n", i, debugstr_guid(UuidVector->Uuid[i]));
   }
 
-  if (!BindingVector->Count) return RPC_S_OK;
+  if (__builtin_mul_overflow(BindingVector->Count, UuidVector ? UuidVector->Count : 1, &count))
+      return RPC_S_OUT_OF_MEMORY;
+  if (!count) return RPC_S_OK;
 
-  entries = calloc(BindingVector->Count * (UuidVector ? UuidVector->Count : 1), sizeof(*entries));
+  entries = calloc(count, sizeof(*entries));
   if (!entries)
       return RPC_S_OUT_OF_MEMORY;
 
@@ -227,25 +229,22 @@ static RPC_STATUS epm_register( RPC_IF_HANDLE IfSpec, RPC_BINDING_VECTOR *Bindin
     return status;
   }
 
-  for (i = 0; i < BindingVector->Count; i++)
+  for (i = 0; status == RPC_S_OK && i < BindingVector->Count; i++)
   {
       unsigned j;
       RpcBinding* bind = BindingVector->BindingH[i];
       for (j = 0; j < (UuidVector ? UuidVector->Count : 1); j++)
       {
+          ept_entry_t *entry = &entries[i * (UuidVector ? UuidVector->Count : 1) + j];
+
           status = TowerConstruct(&If->InterfaceId, &If->TransferSyntax,
                                   bind->Protseq, bind->Endpoint,
-                                  bind->NetworkAddr,
-                                  &entries[i*(UuidVector ? UuidVector->Count : 1) + j].tower);
+                                  bind->NetworkAddr, &entry->tower);
           if (status != RPC_S_OK) break;
 
-          if (UuidVector)
-              memcpy(&entries[i * UuidVector->Count].object, &UuidVector->Uuid[j], sizeof(GUID));
-          else
-              memset(&entries[i].object, 0, sizeof(entries[i].object));
+          if (UuidVector) entry->object = *UuidVector->Uuid[j];
           if (Annotation)
-              memcpy(entries[i].annotation, Annotation,
-                     min(strlen((char *)Annotation) + 1, ept_max_annotation_size));
+              memcpy(entry->annotation, Annotation, min(strlen((char *)Annotation), sizeof(entry->annotation) - 1));
       }
   }
 
@@ -255,8 +254,7 @@ static RPC_STATUS epm_register( RPC_IF_HANDLE IfSpec, RPC_BINDING_VECTOR *Bindin
       {
           __TRY
           {
-              ept_insert(handle, BindingVector->Count * (UuidVector ? UuidVector->Count : 1),
-                         entries, replace, &status2);
+              ept_insert(handle, count, entries, replace, &status2);
           }
           __EXCEPT(rpc_filter)
           {
@@ -344,7 +342,7 @@ RPC_STATUS WINAPI RpcEpUnregister( RPC_IF_HANDLE IfSpec, RPC_BINDING_VECTOR *Bin
                                    UUID_VECTOR *UuidVector )
 {
   PRPC_SERVER_INTERFACE If = IfSpec;
-  ULONG i;
+  ULONG i, count;
   RPC_STATUS status = RPC_S_OK;
   error_status_t status2;
   ept_entry_t *entries;
@@ -362,7 +360,11 @@ RPC_STATUS WINAPI RpcEpUnregister( RPC_IF_HANDLE IfSpec, RPC_BINDING_VECTOR *Bin
       TRACE(" obj[%ld]=%s\n", i, debugstr_guid(UuidVector->Uuid[i]));
   }
 
-  entries = calloc(BindingVector->Count * (UuidVector ? UuidVector->Count : 1), sizeof(*entries));
+  if (__builtin_mul_overflow(BindingVector->Count, UuidVector ? UuidVector->Count : 1, &count))
+      return RPC_S_OUT_OF_MEMORY;
+  if (!count) return RPC_S_OK;
+
+  entries = calloc(count, sizeof(*entries));
   if (!entries)
       return RPC_S_OUT_OF_MEMORY;
 
@@ -373,7 +375,7 @@ RPC_STATUS WINAPI RpcEpUnregister( RPC_IF_HANDLE IfSpec, RPC_BINDING_VECTOR *Bin
     return status;
   }
 
-  for (i = 0; i < BindingVector->Count; i++)
+  for (i = 0; status == RPC_S_OK && i < BindingVector->Count; i++)
   {
       unsigned j;
       RpcBinding* bind = BindingVector->BindingH[i];
@@ -385,10 +387,7 @@ RPC_STATUS WINAPI RpcEpUnregister( RPC_IF_HANDLE IfSpec, RPC_BINDING_VECTOR *Bin
                                   &entries[i*(UuidVector ? UuidVector->Count : 1) + j].tower);
           if (status != RPC_S_OK) break;
 
-          if (UuidVector)
-              memcpy(&entries[i * UuidVector->Count + j].object, &UuidVector->Uuid[j], sizeof(GUID));
-          else
-              memset(&entries[i].object, 0, sizeof(entries[i].object));
+          if (UuidVector) entries[i * UuidVector->Count + j].object = *UuidVector->Uuid[j];
       }
   }
 
@@ -396,8 +395,7 @@ RPC_STATUS WINAPI RpcEpUnregister( RPC_IF_HANDLE IfSpec, RPC_BINDING_VECTOR *Bin
   {
       __TRY
       {
-          ept_insert(handle, BindingVector->Count * (UuidVector ? UuidVector->Count : 1),
-                     entries, TRUE, &status2);
+          ept_delete(handle, count, entries, &status2);
       }
       __EXCEPT(rpc_filter)
       {
@@ -407,7 +405,7 @@ RPC_STATUS WINAPI RpcEpUnregister( RPC_IF_HANDLE IfSpec, RPC_BINDING_VECTOR *Bin
       if (status2 == RPC_S_SERVER_UNAVAILABLE)
           status2 = EPT_S_NOT_REGISTERED;
       if (status2 != RPC_S_OK)
-          ERR("ept_insert failed with error %ld\n", status2);
+          ERR("ept_delete failed with error %ld\n", status2);
       status = status2; /* FIXME: convert status? */
   }
   RpcBindingFree(&handle);
@@ -438,7 +436,6 @@ RPC_STATUS WINAPI RpcEpResolveBinding( RPC_BINDING_HANDLE Binding, RPC_IF_HANDLE
   twr_t *tower;
   twr_t *towers[4] = { NULL };
   unsigned32 num_towers, i;
-  GUID uuid = GUID_NULL;
   char *resolved_endpoint = NULL;
 
   TRACE("(%p,%p)\n", Binding, IfSpec);
@@ -468,7 +465,7 @@ RPC_STATUS WINAPI RpcEpResolveBinding( RPC_BINDING_HANDLE Binding, RPC_IF_HANDLE
   {
     __TRY
     {
-      ept_map(handle, &uuid, tower, &entry_handle, ARRAY_SIZE(towers), &num_towers, towers, &status2);
+      ept_map(handle, &bind->ObjectUuid, tower, &entry_handle, ARRAY_SIZE(towers), &num_towers, towers, &status2);
       /* FIXME: translate status2? */
     }
     __EXCEPT(rpc_filter)
