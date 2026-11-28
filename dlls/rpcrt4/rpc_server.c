@@ -69,6 +69,7 @@ static RpcObjTypeMap *RpcObjTypeMaps;
 static struct list protseqs = LIST_INIT(protseqs);
 static struct list server_interfaces = LIST_INIT(server_interfaces);
 static struct list server_registered_auth_info = LIST_INIT(server_registered_auth_info);
+static struct list server_interface_groups = LIST_INIT(server_interface_groups);
 
 static CRITICAL_SECTION server_cs;
 static CRITICAL_SECTION_DEBUG server_cs_debug =
@@ -78,6 +79,190 @@ static CRITICAL_SECTION_DEBUG server_cs_debug =
       0, 0, { (DWORD_PTR)(__FILE__ ": server_cs") }
 };
 static CRITICAL_SECTION server_cs = { &server_cs_debug, -1, 0, 0, 0, 0 };
+
+struct rpc_interface_group
+{
+    struct list entry;
+    RPC_INTERFACE_TEMPLATEW *interfaces;
+    RPC_ENDPOINT_TEMPLATEW *endpoints;
+    ULONG interface_count, endpoint_count, idle_period;
+    RPC_INTERFACE_GROUP_IDLE_CALLBACK_FN *idle_callback;
+    void *idle_context;
+};
+
+static RPC_STATUS copy_group_sd(void *source, void **copy)
+{
+    SECURITY_DESCRIPTOR_CONTROL control;
+    DWORD revision, size = 0;
+    void *sd;
+
+    if (!source) return RPC_S_OK;
+    if (!IsValidSecurityDescriptor(source) ||
+        !GetSecurityDescriptorControl(source, &control, &revision))
+        return ERROR_INVALID_SECURITY_DESCR;
+    if (control & SE_SELF_RELATIVE)
+    {
+        size = GetSecurityDescriptorLength(source);
+        if (!(sd = malloc(size))) return RPC_S_OUT_OF_MEMORY;
+        memcpy(sd, source, size);
+    }
+    else
+    {
+        if (MakeSelfRelativeSD(source, NULL, &size) ||
+            GetLastError() != ERROR_INSUFFICIENT_BUFFER || !size)
+            return ERROR_INVALID_SECURITY_DESCR;
+        if (!(sd = malloc(size))) return RPC_S_OUT_OF_MEMORY;
+        if (!MakeSelfRelativeSD(source, sd, &size))
+        {
+            free(sd);
+            return ERROR_INVALID_SECURITY_DESCR;
+        }
+    }
+    *copy = sd;
+    return RPC_S_OK;
+}
+
+static void free_interface_group(struct rpc_interface_group *group)
+{
+    ULONG i, j;
+
+    for (i = 0; i < group->interface_count; ++i)
+    {
+        RPC_INTERFACE_TEMPLATEW *iface = &group->interfaces[i];
+
+        if (iface->UuidVector)
+        {
+            for (j = 0; j < iface->UuidVector->Count; ++j) free(iface->UuidVector->Uuid[j]);
+            free(iface->UuidVector);
+        }
+        free(iface->MgrTypeUuid);
+        free(iface->Annotation);
+        free(iface->SecurityDescriptor);
+    }
+    for (i = 0; i < group->endpoint_count; ++i)
+    {
+        free(group->endpoints[i].ProtSeq);
+        free(group->endpoints[i].Endpoint);
+        free(group->endpoints[i].SecurityDescriptor);
+    }
+    free(group->interfaces);
+    free(group->endpoints);
+    free(group);
+}
+
+static RPC_STATUS copy_group_interface(RPC_INTERFACE_TEMPLATEW *dst,
+                                       const RPC_INTERFACE_TEMPLATEW *src)
+{
+    ULONG i, count;
+    size_t size;
+
+    if (src->Version || !src->IfSpec) return RPC_S_INVALID_ARG;
+    *dst = *src;
+    dst->MgrTypeUuid = NULL;
+    dst->UuidVector = NULL;
+    dst->Annotation = NULL;
+    dst->SecurityDescriptor = NULL;
+    if (src->MgrTypeUuid)
+    {
+        if (!(dst->MgrTypeUuid = malloc(sizeof(UUID)))) return RPC_S_OUT_OF_MEMORY;
+        *dst->MgrTypeUuid = *src->MgrTypeUuid;
+    }
+    if (src->UuidVector)
+    {
+        count = src->UuidVector->Count;
+        if (__builtin_mul_overflow(count, sizeof(UUID *), &size) ||
+            __builtin_add_overflow(size, offsetof(UUID_VECTOR, Uuid), &size) ||
+            !(dst->UuidVector = calloc(1, size)))
+            return RPC_S_OUT_OF_MEMORY;
+        dst->UuidVector->Count = count;
+        for (i = 0; i < count; ++i)
+        {
+            if (!src->UuidVector->Uuid[i]) return RPC_S_INVALID_ARG;
+            if (!(dst->UuidVector->Uuid[i] = malloc(sizeof(UUID)))) return RPC_S_OUT_OF_MEMORY;
+            *dst->UuidVector->Uuid[i] = *src->UuidVector->Uuid[i];
+        }
+    }
+    if (src->Annotation && !(dst->Annotation = wcsdup(src->Annotation)))
+        return RPC_S_OUT_OF_MEMORY;
+    return copy_group_sd(src->SecurityDescriptor, &dst->SecurityDescriptor);
+}
+
+/***********************************************************************
+ *             RpcServerInterfaceGroupCreateW (RPCRT4.@)
+ */
+RPC_STATUS WINAPI RpcServerInterfaceGroupCreateW(RPC_INTERFACE_TEMPLATEW *interfaces,
+    ULONG num_interfaces, RPC_ENDPOINT_TEMPLATEW *endpoints, ULONG num_endpoints,
+    ULONG idle_period, RPC_INTERFACE_GROUP_IDLE_CALLBACK_FN *callback, void *context,
+    PRPC_INTERFACE_GROUP result)
+{
+    struct rpc_interface_group *group;
+    RPC_STATUS status = RPC_S_OUT_OF_MEMORY;
+    ULONG i;
+
+    TRACE("%p, %lu, %p, %lu, %lu, %p, %p, %p\n", interfaces, num_interfaces,
+          endpoints, num_endpoints, idle_period, callback, context, result);
+
+    if (!result) return RPC_S_INVALID_ARG;
+    *result = NULL;
+    if (!num_interfaces || !interfaces || !num_endpoints || !endpoints ||
+        (!callback && idle_period != INFINITE))
+        return RPC_S_INVALID_ARG;
+    if (!(group = calloc(1, sizeof(*group)))) return RPC_S_OUT_OF_MEMORY;
+    if (!(group->interfaces = calloc(num_interfaces, sizeof(*interfaces))) ||
+        !(group->endpoints = calloc(num_endpoints, sizeof(*endpoints)))) goto failed;
+
+    group->interface_count = num_interfaces;
+    group->endpoint_count = num_endpoints;
+    group->idle_period = idle_period;
+    group->idle_callback = callback;
+    group->idle_context = context;
+    for (i = 0; i < num_interfaces; ++i)
+        if ((status = copy_group_interface(&group->interfaces[i], &interfaces[i]))) goto failed;
+    for (i = 0; i < num_endpoints; ++i)
+    {
+        RPC_ENDPOINT_TEMPLATEW *dst = &group->endpoints[i], *src = &endpoints[i];
+
+        status = RPC_S_INVALID_ARG;
+        if (src->Version || !src->ProtSeq) goto failed;
+        dst->Backlog = src->Backlog;
+        status = RPC_S_OUT_OF_MEMORY;
+        if (!(dst->ProtSeq = wcsdup(src->ProtSeq))) goto failed;
+        if (src->Endpoint && !(dst->Endpoint = wcsdup(src->Endpoint))) goto failed;
+        if ((status = copy_group_sd(src->SecurityDescriptor, &dst->SecurityDescriptor))) goto failed;
+    }
+
+    EnterCriticalSection(&server_cs);
+    list_add_tail(&server_interface_groups, &group->entry);
+    LeaveCriticalSection(&server_cs);
+    *result = group;
+    return RPC_S_OK;
+
+failed:
+    free_interface_group(group);
+    return status;
+}
+
+/***********************************************************************
+ *             RpcServerInterfaceGroupClose (RPCRT4.@)
+ */
+RPC_STATUS WINAPI RpcServerInterfaceGroupClose(RPC_INTERFACE_GROUP handle)
+{
+    struct rpc_interface_group *group;
+
+    TRACE("%p\n", handle);
+
+    EnterCriticalSection(&server_cs);
+    LIST_FOR_EACH_ENTRY(group, &server_interface_groups, struct rpc_interface_group, entry)
+    {
+        if (group != handle) continue;
+        list_remove(&group->entry);
+        LeaveCriticalSection(&server_cs);
+        free_interface_group(group);
+        return RPC_S_OK;
+    }
+    LeaveCriticalSection(&server_cs);
+    return RPC_S_INVALID_ARG;
+}
 
 static CRITICAL_SECTION listen_cs;
 static CRITICAL_SECTION_DEBUG listen_cs_debug =

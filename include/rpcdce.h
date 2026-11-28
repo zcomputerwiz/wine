@@ -211,6 +211,37 @@ typedef I_RPC_HANDLE *RPC_EP_INQ_HANDLE;
 #define RPC_C_HTTP_AUTHN_SCHEME_NEGOTIATE   0x10
 
 typedef RPC_STATUS RPC_ENTRY RPC_IF_CALLBACK_FN( RPC_IF_HANDLE InterfaceUuid, void *Context );
+typedef void *RPC_INTERFACE_GROUP, **PRPC_INTERFACE_GROUP;
+typedef void RPC_ENTRY RPC_INTERFACE_GROUP_IDLE_CALLBACK_FN(RPC_INTERFACE_GROUP, void *, ULONG);
+
+typedef struct
+{
+    ULONG Version;
+    RPC_WSTR ProtSeq;
+    RPC_WSTR Endpoint;
+    void *SecurityDescriptor;
+    ULONG Backlog;
+} RPC_ENDPOINT_TEMPLATEW, *PRPC_ENDPOINT_TEMPLATEW;
+
+typedef struct
+{
+    ULONG Version;
+    RPC_IF_HANDLE IfSpec;
+    UUID *MgrTypeUuid;
+    RPC_MGR_EPV *MgrEpv;
+    UINT Flags;
+    UINT MaxCalls;
+    UINT MaxRpcSize;
+    RPC_IF_CALLBACK_FN *IfCallback;
+    UUID_VECTOR *UuidVector;
+    RPC_WSTR Annotation;
+    void *SecurityDescriptor;
+} RPC_INTERFACE_TEMPLATEW, *PRPC_INTERFACE_TEMPLATEW;
+
+RPCRTAPI RPC_STATUS RPC_ENTRY RpcServerInterfaceGroupCreateW(RPC_INTERFACE_TEMPLATEW *, ULONG,
+    RPC_ENDPOINT_TEMPLATEW *, ULONG, ULONG, RPC_INTERFACE_GROUP_IDLE_CALLBACK_FN *, void *,
+    PRPC_INTERFACE_GROUP);
+RPCRTAPI RPC_STATUS RPC_ENTRY RpcServerInterfaceGroupClose(RPC_INTERFACE_GROUP);
 typedef void (__RPC_USER *RPC_AUTH_KEY_RETRIEVAL_FN)(void *, RPC_WSTR, ULONG, void **, RPC_STATUS *);
 
 typedef struct _RPC_POLICY
