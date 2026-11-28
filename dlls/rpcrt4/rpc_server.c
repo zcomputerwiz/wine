@@ -253,6 +253,7 @@ failed:
  */
 RPC_STATUS WINAPI RpcServerInterfaceGroupClose(RPC_INTERFACE_GROUP handle)
 {
+    RpcBinding *binding = I_RpcGetCurrentCallHandle();
     struct rpc_interface_group *group;
 
     TRACE("%p\n", handle);
@@ -261,7 +262,8 @@ RPC_STATUS WINAPI RpcServerInterfaceGroupClose(RPC_INTERFACE_GROUP handle)
     LIST_FOR_EACH_ENTRY(group, &server_interface_groups, struct rpc_interface_group, entry)
     {
         if (group != handle) continue;
-        if (group->busy)
+        if (group->busy || (binding && binding->FromConn && binding->FromConn->protseq &&
+                            binding->FromConn->protseq->group == group))
         {
             LeaveCriticalSection(&server_cs);
             return RPC_S_CALL_IN_PROGRESS;
@@ -639,7 +641,6 @@ static RPC_STATUS process_request_packet(RpcConnection *conn, RpcPktRequestHdr *
     {
       if (sif->IfCallbackFn && !(sif->Flags & RPC_IF_ALLOW_CALLBACKS_WITH_NO_AUTH) && !conn->AuthInfo)
         RpcRaiseException(RPC_S_ACCESS_DENIED);
-      if (msg->BufferLength > sif->MaxRpcSize) RpcRaiseException(RPC_S_ACCESS_DENIED);
       if (sif->IfCallbackFn && sif->IfCallbackFn(sif->If, msg->Handle))
         RpcRaiseException(RPC_S_ACCESS_DENIED);
     }
@@ -800,6 +801,7 @@ static DWORD CALLBACK RPCRT4_io_thread(LPVOID the_arg)
       packet->auth_length = auth_length;
       if (!QueueUserWorkItem(RPCRT4_worker_thread, packet, WT_EXECUTELONGFUNCTION)) {
         ERR("couldn't queue work item for worker thread, error was %ld\n", GetLastError());
+        RPCRT4_ReleaseConnection(packet->conn);
         free(packet);
         status = RPC_S_OUT_OF_RESOURCES;
       } else {
@@ -1164,7 +1166,7 @@ RPC_STATUS WINAPI RpcServerUseProtseqEpW( RPC_WSTR Protseq, UINT MaxCalls, RPC_W
 /***********************************************************************
  *             alloc_serverprotoseq (internal)
  *
- * Must be called with server_cs held.
+ * The caller must have exclusive access to the list.
  */
 static RPC_STATUS alloc_serverprotoseq(UINT MaxCalls, const char *Protseq, struct list *list,
                                       RpcServerProtseq **ps)
@@ -1199,7 +1201,7 @@ static RPC_STATUS alloc_serverprotoseq(UINT MaxCalls, const char *Protseq, struc
   return RPC_S_OK;
 }
 
-/* must be called with server_cs held */
+/* The caller must have exclusive access to the list. */
 static void destroy_serverprotoseq(RpcServerProtseq *ps)
 {
     free(ps->Protseq);
@@ -1298,7 +1300,16 @@ static RPC_STATUS rpc_group_start(struct rpc_interface_group *group)
         if (status) return status;
     }
     LIST_FOR_EACH_ENTRY(ps, &group->protseqs, RpcServerProtseq, entry)
+    {
+        HANDLE events[2];
+
         if ((status = RPCRT4_start_listen_protseq(ps, TRUE))) return status;
+        events[0] = ps->server_thread;
+        events[1] = ps->server_ready_event;
+        ps->ops->signal_state_changed(ps);
+        if (WaitForMultipleObjects(ARRAY_SIZE(events), events, FALSE, INFINITE) != WAIT_OBJECT_0 + 1)
+            return RPC_S_CANT_CREATE_ENDPOINT;
+    }
     return RPC_S_OK;
 }
 
