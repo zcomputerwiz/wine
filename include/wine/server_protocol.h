@@ -6742,6 +6742,32 @@ struct load_e1s_profile_reply
 };
 
 
+struct get_thread_io_priority_request
+{
+    struct request_header __header;
+    obj_handle_t handle;
+};
+struct get_thread_io_priority_reply
+{
+    struct reply_header __header;
+    unsigned int io_priority;
+    char __pad_12[4];
+};
+
+
+struct set_thread_io_priority_request
+{
+    struct request_header __header;
+    obj_handle_t handle;
+    unsigned int io_priority;
+    char __pad_20[4];
+};
+struct set_thread_io_priority_reply
+{
+    struct reply_header __header;
+};
+
+
 enum request
 {
     REQ_new_process,
@@ -7079,6 +7105,8 @@ enum request
     REQ_alpc_impersonate,
     REQ_create_e1s_account_token,
     REQ_load_e1s_profile,
+    REQ_get_thread_io_priority,
+    REQ_set_thread_io_priority,
     REQ_NB_REQUESTS
 };
 
@@ -7421,6 +7449,8 @@ union generic_request
     struct alpc_impersonate_request alpc_impersonate_request;
     struct create_e1s_account_token_request create_e1s_account_token_request;
     struct load_e1s_profile_request load_e1s_profile_request;
+    struct get_thread_io_priority_request get_thread_io_priority_request;
+    struct set_thread_io_priority_request set_thread_io_priority_request;
 };
 union generic_reply
 {
@@ -7761,8 +7791,10 @@ union generic_reply
     struct alpc_impersonate_reply alpc_impersonate_reply;
     struct create_e1s_account_token_reply create_e1s_account_token_reply;
     struct load_e1s_profile_reply load_e1s_profile_reply;
+    struct get_thread_io_priority_reply get_thread_io_priority_reply;
+    struct set_thread_io_priority_reply set_thread_io_priority_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 998
+#define SERVER_PROTOCOL_VERSION 999
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

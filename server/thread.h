@@ -101,6 +101,7 @@ struct thread
     data_size_t            desc_len;      /* thread description length in bytes */
     WCHAR                 *desc;          /* thread description string */
     struct completion_wait *completion_wait; /* completion port wait object the thread is associated with */
+    unsigned int           io_priority;   /* I/O priority hint */
 };
 
 extern struct thread *current;

@@ -370,6 +370,7 @@ static inline void init_thread_structure( struct thread *thread )
     thread->priority        = 0;
     thread->base_priority   = 0;
     thread->page_priority   = 5;
+    thread->io_priority     = 2;  /* IoPriorityNormal */
     thread->disable_boost   = 0;
     thread->suspend         = 0;
     thread->dbg_hidden      = 0;
@@ -1936,6 +1937,35 @@ DECL_HANDLER(set_thread_page_priority)
         thread->page_priority = req->page_priority;
         release_object( thread );
     }
+}
+
+DECL_HANDLER(get_thread_io_priority)
+{
+    struct thread *thread = get_thread_from_handle( req->handle, THREAD_QUERY_LIMITED_INFORMATION );
+
+    if (thread)
+    {
+        reply->io_priority = thread->io_priority;
+        release_object( thread );
+    }
+}
+
+DECL_HANDLER(set_thread_io_priority)
+{
+    struct thread *thread;
+    struct token *token = current->token ? current->token : current->process->token;
+
+    if (req->io_priority > 3)
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return;
+    }
+    if (!(thread = get_thread_from_handle( req->handle, THREAD_SET_INFORMATION ))) return;
+    if (req->io_priority == 3 && !token_has_privilege( token, SeIncreaseBasePriorityPrivilege ))
+        set_error( STATUS_PRIVILEGE_NOT_HELD );
+    else
+        thread->io_priority = req->io_priority;
+    release_object( thread );
 }
 
 /* fetch information about thread times */

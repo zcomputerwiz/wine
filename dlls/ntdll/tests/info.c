@@ -2481,6 +2481,49 @@ static void test_thread_page_priority(void)
     ok( status == STATUS_SUCCESS, "expected STATUS_SUCCESS, got %08lx\n", status );
 }
 
+static void test_thread_io_priority(void)
+{
+    ULONG original, priority, value, length;
+    HANDLE thread;
+    NTSTATUS status;
+
+    status = NtQueryInformationThread(GetCurrentThread(), ThreadIoPriority, &original, sizeof(original), &length);
+    if (status == STATUS_INVALID_INFO_CLASS)
+    {
+        win_skip("ThreadIoPriority is unavailable.\n");
+        return;
+    }
+    ok(!status && length == sizeof(original), "Got status %#lx, length %lu.\n", status, length);
+    if (status) return;
+    ok(original == 2, "Expected normal I/O priority, got %lu.\n", original);
+
+    thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentThreadId());
+    ok(!!thread, "Could not open a query-only thread handle, error %lu.\n", GetLastError());
+    if (thread)
+    {
+        priority = 1;
+        status = NtSetInformationThread(thread, ThreadIoPriority, &priority, sizeof(priority));
+        ok(status == STATUS_ACCESS_DENIED, "Set on a query-only handle returned %#lx.\n", status);
+        for (priority = 0; priority <= 2; ++priority)
+        {
+            status = NtSetInformationThread(GetCurrentThread(), ThreadIoPriority, &priority, sizeof(priority));
+            ok(!status, "Set priority %lu returned %#lx.\n", priority, status);
+            status = NtQueryInformationThread(thread, ThreadIoPriority, &value, sizeof(value), &length);
+            ok(!status && length == sizeof(value) && value == priority,
+               "Query returned %#lx, %lu bytes, priority %lu. Expected %lu.\n", status, length, value, priority);
+        }
+        CloseHandle(thread);
+    }
+
+    priority = 4;
+    status = NtSetInformationThread(GetCurrentThread(), ThreadIoPriority, &priority, sizeof(priority));
+    ok(status == STATUS_INVALID_PARAMETER, "Set out-of-range priority returned %#lx.\n", status);
+    status = NtQueryInformationThread(GetCurrentThread(), ThreadIoPriority, &value, sizeof(value) - 1, &length);
+    ok(status == STATUS_INFO_LENGTH_MISMATCH, "Query with a short buffer returned %#lx.\n", status);
+    status = NtSetInformationThread(GetCurrentThread(), ThreadIoPriority, &original, sizeof(original));
+    ok(!status, "Restoring priority returned %#lx.\n", status);
+}
+
 static void test_query_process_command_line(int argc, char **argv)
 {
     WCHAR cmdline[MAX_PATH + 64], buffer[MAX_PATH + 128];
@@ -4918,4 +4961,5 @@ START_TEST(info)
     test_process_parameters_flags(argc, argv);
     test_process_handle_table();
     test_thread_page_priority();
+    test_thread_io_priority();
 }

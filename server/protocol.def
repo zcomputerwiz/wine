@@ -4677,3 +4677,16 @@ enum inproc_sync_type
     unsigned int        managed;
     unsigned __int64    generation;
 @END
+
+/* Retrieve a thread's I/O priority hint. */
+@REQ(get_thread_io_priority)
+    obj_handle_t handle;
+@REPLY
+    unsigned int io_priority;
+@END
+
+/* Set a thread's I/O priority hint. */
+@REQ(set_thread_io_priority)
+    obj_handle_t handle;
+    unsigned int io_priority;
+@END
