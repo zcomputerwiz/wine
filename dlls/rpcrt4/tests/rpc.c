@@ -1235,29 +1235,33 @@ static void test_interface_group_create(void)
     RPC_STATUS (WINAPI *create)(RPC_INTERFACE_TEMPLATEW *, ULONG, RPC_ENDPOINT_TEMPLATEW *,
         ULONG, ULONG, RPC_INTERFACE_GROUP_IDLE_CALLBACK_FN *, void *, PRPC_INTERFACE_GROUP);
     RPC_STATUS (WINAPI *close)(RPC_INTERFACE_GROUP);
+    RPC_STATUS (WINAPI *activate)(RPC_INTERFACE_GROUP);
     HMODULE module = GetModuleHandleA("rpcrt4.dll");
-    RPC_SERVER_INTERFACE iface = {0};
     RPC_INTERFACE_TEMPLATEW template = {0};
     RPC_ENDPOINT_TEMPLATEW endpoint = {0};
     RPC_INTERFACE_GROUP group = NULL;
     RPC_STATUS status;
-    WCHAR protseq[] = L"ncalrpc", name[] = L"wine-rpc-group-create-test";
+    WCHAR protseq[] = L"ncalrpc";
 
     create = (void *)GetProcAddress(module, "RpcServerInterfaceGroupCreateW");
     close = (void *)GetProcAddress(module, "RpcServerInterfaceGroupClose");
+    activate = (void *)GetProcAddress(module, "RpcServerInterfaceGroupActivate");
     if (!create || !close)
     {
         win_skip("RPC interface groups are unavailable.\n");
         return;
     }
-    iface.Length = sizeof(iface);
-    template.IfSpec = &iface;
+    template.IfSpec = IFoo_v0_0_s_ifspec;
     endpoint.ProtSeq = protseq;
-    endpoint.Endpoint = name;
     status = create(&template, 1, &endpoint, 1, INFINITE, NULL, NULL, &group);
     ok(status == RPC_S_OK && group, "Create returned %ld, group %p.\n", status, group);
     if (!status)
     {
+        if (activate)
+        {
+            status = activate(group);
+            ok(status == RPC_S_OK, "Activate returned %ld.\n", status);
+        }
         status = close(group);
         ok(status == RPC_S_OK, "Close returned %ld.\n", status);
     }

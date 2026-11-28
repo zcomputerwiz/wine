@@ -25,6 +25,7 @@
 #include "wine/list.h"
 
 struct protseq_ops;
+struct rpc_interface_group;
 
 typedef struct _RpcServerProtseq
 {
@@ -43,6 +44,9 @@ typedef struct _RpcServerProtseq
   HANDLE mgr_mutex;
   /* set when server thread has finished opening connections */
   HANDLE server_ready_event;
+  struct rpc_interface_group *group;
+  void *endpoint_sd;
+  LONG stopping;
 } RpcServerProtseq;
 
 struct protseq_ops
@@ -70,6 +74,7 @@ typedef struct _RpcServerInterface
   UINT MaxCalls;
   UINT MaxRpcSize;
   RPC_IF_CALLBACK_FN* IfCallbackFn;
+  struct rpc_interface_group *group;
   LONG CurrentCalls; /* number of calls currently executing */
   /* set when unregistering interface to let the caller of
    * RpcServerUnregisterIf* know that all calls have finished */
