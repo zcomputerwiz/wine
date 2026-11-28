@@ -71,6 +71,8 @@ static struct registered_ept_entry *find_ept_entry(
         if (memcmp(&entry->iface, iface, sizeof(RPC_SYNTAX_IDENTIFIER))) continue;
         if (memcmp(&entry->syntax, syntax, sizeof(RPC_SYNTAX_IDENTIFIER))) continue;
         if (strcmp(entry->protseq, protseq)) continue;
+        if (endpoint && (!entry->endpoint || strcmp(entry->endpoint, endpoint))) continue;
+        if (address && (!entry->address || strcmp(entry->address, address))) continue;
         if (memcmp(&entry->object, object, sizeof(UUID))) continue;
 	WINE_TRACE("found entry with iface %d.%d %s, syntax %d.%d %s, protseq %s, object %s\n",
                    entry->iface.SyntaxVersion.MajorVersion, entry->iface.SyntaxVersion.MinorVersion,
@@ -163,7 +165,10 @@ void __cdecl ept_delete(handle_t h,
         rpc_status = TowerExplode(entries[i].tower, &iface, &syntax, &protseq,
                                   &endpoint, &address);
         if (rpc_status != RPC_S_OK)
-            break;
+        {
+            *status = rpc_status;
+            continue;
+        }
         entry = find_ept_entry(&iface, &syntax, protseq, endpoint, address, &entries[i].object);
 
         I_RpcFree(protseq);
@@ -172,11 +177,8 @@ void __cdecl ept_delete(handle_t h,
 
         if (entry)
             delete_registered_ept_entry(entry);
-        else
-        {
+        else if (*status == RPC_S_OK)
             *status = EPT_S_NOT_REGISTERED;
-            break;
-        }
     }
 
     LeaveCriticalSection(&csEpm);
@@ -210,7 +212,7 @@ void __cdecl ept_map(handle_t h,
     RPC_STATUS rpc_status;
     RPC_SYNTAX_IDENTIFIER iface, syntax;
     char *protseq;
-    struct registered_ept_entry *entry;
+    struct registered_ept_entry *entry, *fallback = NULL;
 
     *status = RPC_S_OK;
     *num_towers = 0;
@@ -234,23 +236,29 @@ void __cdecl ept_map(handle_t h,
             (entry->iface.SyntaxVersion.MajorVersion == iface.SyntaxVersion.MajorVersion) &&
             (entry->iface.SyntaxVersion.MinorVersion >= iface.SyntaxVersion.MinorVersion) &&
             !memcmp(&entry->syntax, &syntax, sizeof(syntax)) &&
-            !strcmp(entry->protseq, protseq) &&
-            ((!object && IsEqualGUID(&entry->object, &nil_object)) || IsEqualGUID(object, &entry->object)))
+            !strcmp(entry->protseq, protseq))
         {
-            if (*num_towers < max_towers)
+            if (!IsEqualGUID(object ? object : &nil_object, &entry->object))
             {
-                rpc_status = TowerConstruct(&entry->iface, &entry->syntax,
-                                            entry->protseq, entry->endpoint,
-                                            entry->address,
-                                            &towers[*num_towers]);
-                if (rpc_status != RPC_S_OK)
-                {
-                    *status = rpc_status;
-                    break; /* FIXME: more cleanup? */
-                }
+                if (!fallback && IsEqualGUID(&nil_object, &entry->object)) fallback = entry;
+                continue;
+            }
+            if (*num_towers == max_towers) break;
+            rpc_status = TowerConstruct(&entry->iface, &entry->syntax, entry->protseq, entry->endpoint,
+                                        entry->address, &towers[*num_towers]);
+            if (rpc_status != RPC_S_OK)
+            {
+                *status = rpc_status;
+                break;
             }
             (*num_towers)++;
         }
+    }
+    if (*status == RPC_S_OK && !*num_towers && max_towers && fallback)
+    {
+        *status = TowerConstruct(&fallback->iface, &fallback->syntax, fallback->protseq,
+                                 fallback->endpoint, fallback->address, &towers[0]);
+        if (*status == RPC_S_OK) *num_towers = 1;
     }
 
     LeaveCriticalSection(&csEpm);
