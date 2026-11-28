@@ -328,9 +328,9 @@ struct security_descriptor *mode_to_sd( mode_t mode, const struct sid *user, con
     if (mode & S_IRWXU)
     {
         /* appropriate access rights for the user */
-        ace = set_ace( ace_next( ace ), user, ACCESS_ALLOWED_ACE_TYPE, flags, WRITE_DAC | WRITE_OWNER );
+        ace = set_ace( ace_next( ace ), user, ACCESS_ALLOWED_ACE_TYPE, flags, DELETE | WRITE_DAC | WRITE_OWNER );
         if (mode & S_IRUSR) ace->mask |= FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
-        if (mode & S_IWUSR) ace->mask |= FILE_GENERIC_WRITE | DELETE | FILE_DELETE_CHILD;
+        if (mode & S_IWUSR) ace->mask |= FILE_GENERIC_WRITE | FILE_DELETE_CHILD;
     }
     if ((!(mode & S_IRUSR) && (mode & (S_IRGRP|S_IROTH))) ||
         (!(mode & S_IWUSR) && (mode & (S_IWGRP|S_IWOTH))) ||
