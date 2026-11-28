@@ -1371,13 +1371,13 @@ found:
         return err;
     }
 
+    /* the account's own environment; if it cannot be built, the service starts with the SCM's, as before */
     if (service_token && !create_service_environment(service_token, &service_environment))
     {
-        err = GetLastError();
-        CloseHandle(service_token);
-        service_unlock(service_entry);
-        free(path);
-        return err;
+        WINE_WARN("cannot build the environment of %s for its account %s, error = %lu: it gets the SCM's\n",
+                  wine_dbgstr_w(service_entry->name), wine_dbgstr_w(service_entry->config.lpServiceStartName),
+                  GetLastError());
+        service_environment = NULL;
     }
 
     if ((err = process_create(service_get_pipe_name(), sddl, &process)))
@@ -1398,7 +1398,7 @@ found:
         si.lpDesktop = (WCHAR *)L"__wineservice_winstation\\Default";
     }
 
-    if (!service_token && !environment &&
+    if (!service_environment && !environment &&
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &token))
     {
         create_service_environment(token, &environment);
@@ -1417,7 +1417,8 @@ found:
 
     if (service_token)
         r = CreateProcessAsUserW(service_token, NULL, path, NULL, NULL, FALSE,
-                                 CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS, service_environment, NULL, &si, &pi);
+                                 CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS,
+                                 service_environment ? service_environment : environment, NULL, &si, &pi);
     else
         r = CreateProcessW(NULL, path, NULL, NULL, FALSE, CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS, environment, NULL, &si, &pi);
     if (!r) err = GetLastError();
