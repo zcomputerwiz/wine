@@ -434,6 +434,7 @@
 @ stdcall RpcServerInqDefaultPrincNameA(long ptr)
 @ stdcall RpcServerInqDefaultPrincNameW(long ptr)
 @ stub RpcServerInqIf
+@ stdcall RpcServerInterfaceGroupActivate(ptr)
 @ stdcall RpcServerInterfaceGroupClose(ptr)
 @ stdcall RpcServerInterfaceGroupCreateW(ptr long ptr long long ptr ptr ptr)
 @ stdcall RpcServerListen(long long long)

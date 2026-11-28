@@ -88,16 +88,22 @@ static void release_np_event(RpcConnection_np *connection, HANDLE event)
         CloseHandle(event);
 }
 
-static RPC_STATUS rpcrt4_conn_create_pipe(RpcConnection *conn)
+static RPC_STATUS rpcrt4_conn_create_pipe_ex(RpcConnection *conn, BOOL first)
 {
     RpcConnection_np *connection = (RpcConnection_np *) conn;
+    RpcServerProtseq *ps = conn->protseq;
+    SECURITY_ATTRIBUTES attrs = { sizeof(attrs), ps ? ps->endpoint_sd : NULL, FALSE };
+    DWORD access = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+    DWORD mode = PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE;
 
     TRACE("listening on %s\n", connection->listen_pipe);
 
-    connection->pipe = CreateNamedPipeA(connection->listen_pipe, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-                                        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE,
+    if (first) access |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+    if (ps && ps->group) mode |= PIPE_REJECT_REMOTE_CLIENTS;
+    connection->pipe = CreateNamedPipeA(connection->listen_pipe, access, mode,
                                         PIPE_UNLIMITED_INSTANCES,
-                                        RPC_MAX_PACKET_SIZE, RPC_MAX_PACKET_SIZE, 5000, NULL);
+                                        RPC_MAX_PACKET_SIZE, RPC_MAX_PACKET_SIZE, 5000,
+                                        attrs.lpSecurityDescriptor ? &attrs : NULL);
     if (connection->pipe == INVALID_HANDLE_VALUE)
     {
         WARN("CreateNamedPipe failed with error %ld\n", GetLastError());
@@ -108,6 +114,11 @@ static RPC_STATUS rpcrt4_conn_create_pipe(RpcConnection *conn)
     }
 
     return RPC_S_OK;
+}
+
+static RPC_STATUS rpcrt4_conn_create_pipe(RpcConnection *conn)
+{
+    return rpcrt4_conn_create_pipe_ex(conn, FALSE);
 }
 
 static RPC_STATUS rpcrt4_conn_open_pipe(RpcConnection *Connection, LPCSTR pname, BOOL wait)
@@ -223,11 +234,17 @@ static RPC_STATUS rpcrt4_protseq_ncalrpc_open_endpoint(RpcServerProtseq* protseq
       return r;
 
   ((RpcConnection_np*)Connection)->listen_pipe = ncalrpc_pipe_name(Connection->Endpoint);
-  r = rpcrt4_conn_create_pipe(Connection);
+  Connection->protseq = protseq;
+  r = rpcrt4_conn_create_pipe_ex(Connection, TRUE);
+  if (r)
+  {
+    Connection->protseq = NULL;
+    RPCRT4_ReleaseConnection(Connection);
+    return r;
+  }
 
   EnterCriticalSection(&protseq->cs);
   list_add_head(&protseq->listeners, &Connection->protseq_entry);
-  Connection->protseq = protseq;
   LeaveCriticalSection(&protseq->cs);
 
   return r;

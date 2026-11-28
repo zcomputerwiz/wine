@@ -83,12 +83,16 @@ static CRITICAL_SECTION server_cs = { &server_cs_debug, -1, 0, 0, 0, 0 };
 struct rpc_interface_group
 {
     struct list entry;
+    struct list protseqs, registrations;
     RPC_INTERFACE_TEMPLATEW *interfaces;
     RPC_ENDPOINT_TEMPLATEW *endpoints;
     ULONG interface_count, endpoint_count, idle_period;
     RPC_INTERFACE_GROUP_IDLE_CALLBACK_FN *idle_callback;
     void *idle_context;
+    BOOL active, busy;
 };
+
+static void rpc_group_stop(struct rpc_interface_group *group);
 
 static RPC_STATUS copy_group_sd(void *source, void **copy)
 {
@@ -212,6 +216,8 @@ RPC_STATUS WINAPI RpcServerInterfaceGroupCreateW(RPC_INTERFACE_TEMPLATEW *interf
         !(group->endpoints = calloc(num_endpoints, sizeof(*endpoints)))) goto failed;
 
     group->interface_count = num_interfaces;
+    list_init(&group->protseqs);
+    list_init(&group->registrations);
     group->endpoint_count = num_endpoints;
     group->idle_period = idle_period;
     group->idle_callback = callback;
@@ -255,8 +261,15 @@ RPC_STATUS WINAPI RpcServerInterfaceGroupClose(RPC_INTERFACE_GROUP handle)
     LIST_FOR_EACH_ENTRY(group, &server_interface_groups, struct rpc_interface_group, entry)
     {
         if (group != handle) continue;
+        if (group->busy)
+        {
+            LeaveCriticalSection(&server_cs);
+            return RPC_S_CALL_IN_PROGRESS;
+        }
         list_remove(&group->entry);
+        group->active = FALSE;
         LeaveCriticalSection(&server_cs);
+        rpc_group_stop(group);
         free_interface_group(group);
         return RPC_S_OK;
     }
@@ -313,7 +326,7 @@ static inline UUID *LookupObjType(UUID *ObjUuid)
     return &uuid_nil;
 }
 
-static RpcServerInterface* RPCRT4_find_interface(UUID* object,
+static RpcServerInterface* RPCRT4_find_interface(RpcConnection *conn, UUID* object,
                                                  const RPC_SYNTAX_IDENTIFIER *if_id,
                                                  const RPC_SYNTAX_IDENTIFIER *transfer_syntax,
                                                  BOOL check_object)
@@ -321,21 +334,23 @@ static RpcServerInterface* RPCRT4_find_interface(UUID* object,
   UUID* MgrType = NULL;
   RpcServerInterface* cif;
   RPC_STATUS status;
+  struct rpc_interface_group *group = conn->protseq ? conn->protseq->group : NULL;
+  struct list *interfaces = group ? &group->registrations : &server_interfaces;
 
   if (check_object)
     MgrType = LookupObjType(object);
   EnterCriticalSection(&server_cs);
-  LIST_FOR_EACH_ENTRY(cif, &server_interfaces, RpcServerInterface, entry) {
+  LIST_FOR_EACH_ENTRY(cif, interfaces, RpcServerInterface, entry) {
     if (!memcmp(if_id, &cif->If->InterfaceId, sizeof(RPC_SYNTAX_IDENTIFIER)) &&
         (!transfer_syntax || !memcmp(transfer_syntax, &cif->If->TransferSyntax, sizeof(RPC_SYNTAX_IDENTIFIER))) &&
         (check_object == FALSE || UuidEqual(MgrType, &cif->MgrTypeUuid, &status)) &&
-        std_listen) {
+        (group ? group->active : std_listen)) {
       InterlockedIncrement(&cif->CurrentCalls);
       break;
     }
   }
   LeaveCriticalSection(&server_cs);
-  if (&cif->entry == &server_interfaces) cif = NULL;
+  if (&cif->entry == interfaces) cif = NULL;
   TRACE("returning %p for object %s, if_id { %d.%d %s }\n", cif,
     debugstr_guid(object), if_id->SyntaxVersion.MajorVersion,
     if_id->SyntaxVersion.MinorVersion, debugstr_guid(&if_id->SyntaxGUID));
@@ -433,7 +448,7 @@ static RPC_STATUS process_bind_packet_no_send(
 
       for (j = 0; !sif && j < ctxt_elem->num_syntaxes; j++)
       {
-          sif = RPCRT4_find_interface(NULL, &ctxt_elem->abstract_syntax,
+          sif = RPCRT4_find_interface(conn, NULL, &ctxt_elem->abstract_syntax,
                                       &ctxt_elem->transfer_syntaxes[j], FALSE);
           if (sif)
               break;
@@ -451,7 +466,7 @@ static RPC_STATUS process_bind_packet_no_send(
           /* FIXME: save linked list */
           conn->ActiveInterface = ctxt_elem->abstract_syntax;
       }
-      else if ((sif = RPCRT4_find_interface(NULL, &ctxt_elem->abstract_syntax,
+      else if ((sif = RPCRT4_find_interface(conn, NULL, &ctxt_elem->abstract_syntax,
                                             NULL, FALSE)) != NULL)
       {
           RPCRT4_release_server_interface(sif);
@@ -572,7 +587,7 @@ static RPC_STATUS process_request_packet(RpcConnection *conn, RpcPktRequestHdr *
     object_uuid = NULL;
   }
 
-  sif = RPCRT4_find_interface(object_uuid, &conn->ActiveInterface, NULL, TRUE);
+  sif = RPCRT4_find_interface(conn, object_uuid, &conn->ActiveInterface, NULL, TRUE);
   if (!sif) {
     WARN("interface %s no longer registered, returning fault packet\n", debugstr_guid(&conn->ActiveInterface.SyntaxGUID));
     response = RPCRT4_BuildFaultHeader(NDR_LOCAL_DATA_REPRESENTATION,
@@ -603,6 +618,8 @@ static RPC_STATUS process_request_packet(RpcConnection *conn, RpcPktRequestHdr *
 
       RPCRT4_Send(conn, response, NULL, 0);
       free(response);
+      RPCRT4_release_server_interface(sif);
+      return RPC_S_OK;
     }
     func = sif->If->DispatchTable->DispatchTable[msg->ProcNum];
   }
@@ -618,6 +635,14 @@ static RPC_STATUS process_request_packet(RpcConnection *conn, RpcPktRequestHdr *
   /* dispatch */
   RPCRT4_SetThreadCurrentCallHandle(msg->Handle);
   __TRY {
+    if (sif->group)
+    {
+      if (sif->IfCallbackFn && !(sif->Flags & RPC_IF_ALLOW_CALLBACKS_WITH_NO_AUTH) && !conn->AuthInfo)
+        RpcRaiseException(RPC_S_ACCESS_DENIED);
+      if (msg->BufferLength > sif->MaxRpcSize) RpcRaiseException(RPC_S_ACCESS_DENIED);
+      if (sif->IfCallbackFn && sif->IfCallbackFn(sif->If, msg->Handle))
+        RpcRaiseException(RPC_S_ACCESS_DENIED);
+    }
     if (func) func(msg);
   } __EXCEPT_ALL {
     WARN("exception caught with code 0x%08lx = %ld\n", GetExceptionCode(), GetExceptionCode());
@@ -849,7 +874,8 @@ static DWORD CALLBACK RPCRT4_server_thread(LPVOID the_arg)
     /* start waiting */
     res = cps->ops->wait_for_new_connection(cps, count, objs);
 
-    if (res == -1 || (res == 0 && !std_listen))
+    if (res == -1 || (res == 0 && (cps->group ?
+        InterlockedCompareExchange(&cps->stopping, 0, 0) : !std_listen)))
     {
       /* cleanup */
       cps->ops->free_wait_array(cps, objs);
@@ -871,7 +897,7 @@ static DWORD CALLBACK RPCRT4_server_thread(LPVOID the_arg)
   }
   LeaveCriticalSection(&cps->cs);
 
-  if (res == 0 && !std_listen)
+  if (res == 0 && (cps->group || !std_listen))
       SetEvent(cps->server_ready_event);
 
   TRACE("waiting for active connections to close\n");
@@ -887,8 +913,11 @@ static DWORD CALLBACK RPCRT4_server_thread(LPVOID the_arg)
   LeaveCriticalSection(&cps->cs);
 
   EnterCriticalSection(&listen_cs);
-  CloseHandle(cps->server_thread);
-  cps->server_thread = NULL;
+  if (!cps->group)
+  {
+    CloseHandle(cps->server_thread);
+    cps->server_thread = NULL;
+  }
   LeaveCriticalSection(&listen_cs);
   TRACE("done\n");
   return 0;
@@ -920,6 +949,11 @@ static RPC_STATUS RPCRT4_start_listen_protseq(RpcServerProtseq *ps, BOOL auto_li
 
   if (!ps->mgr_mutex) ps->mgr_mutex = CreateMutexW(NULL, FALSE, NULL);
   if (!ps->server_ready_event) ps->server_ready_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+  if (!ps->mgr_mutex || !ps->server_ready_event)
+  {
+    status = RPC_S_OUT_OF_RESOURCES;
+    goto done;
+  }
   ps->server_thread = CreateThread(NULL, 0, RPCRT4_server_thread, ps, 0, NULL);
   if (!ps->server_thread)
     status = RPC_S_OUT_OF_RESOURCES;
@@ -1132,7 +1166,8 @@ RPC_STATUS WINAPI RpcServerUseProtseqEpW( RPC_WSTR Protseq, UINT MaxCalls, RPC_W
  *
  * Must be called with server_cs held.
  */
-static RPC_STATUS alloc_serverprotoseq(UINT MaxCalls, const char *Protseq, RpcServerProtseq **ps)
+static RPC_STATUS alloc_serverprotoseq(UINT MaxCalls, const char *Protseq, struct list *list,
+                                      RpcServerProtseq **ps)
 {
   const struct protseq_ops *ops = rpcrt4_get_protseq_ops(Protseq);
 
@@ -1146,14 +1181,18 @@ static RPC_STATUS alloc_serverprotoseq(UINT MaxCalls, const char *Protseq, RpcSe
   if (!*ps)
     return RPC_S_OUT_OF_RESOURCES;
   (*ps)->MaxCalls = MaxCalls;
-  (*ps)->Protseq = strdup(Protseq);
+  if (!((*ps)->Protseq = strdup(Protseq)))
+  {
+    free(*ps);
+    return RPC_S_OUT_OF_MEMORY;
+  }
   (*ps)->ops = ops;
   list_init(&(*ps)->listeners);
   list_init(&(*ps)->connections);
   InitializeCriticalSectionEx(&(*ps)->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);
   (*ps)->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": RpcServerProtseq.cs");
 
-  list_add_head(&protseqs, &(*ps)->entry);
+  list_add_tail(list, &(*ps)->entry);
 
   TRACE("new protseq %p created for %s\n", *ps, Protseq);
 
@@ -1170,6 +1209,130 @@ static void destroy_serverprotoseq(RpcServerProtseq *ps)
     CloseHandle(ps->server_ready_event);
     list_remove(&ps->entry);
     free(ps);
+}
+
+static void rpc_group_stop(struct rpc_interface_group *group)
+{
+    RpcServerProtseq *ps, *next;
+    RpcServerInterface *iface, *next_iface;
+    RpcConnection *conn;
+
+    LIST_FOR_EACH_ENTRY_SAFE(ps, next, &group->protseqs, RpcServerProtseq, entry)
+    {
+        if (ps->server_thread)
+        {
+            InterlockedExchange(&ps->stopping, TRUE);
+            ps->ops->signal_state_changed(ps);
+            WaitForSingleObject(ps->server_thread, INFINITE);
+            CloseHandle(ps->server_thread);
+        }
+        while (!list_empty(&ps->listeners))
+        {
+            conn = LIST_ENTRY(list_head(&ps->listeners), RpcConnection, protseq_entry);
+            RPCRT4_ReleaseConnection(conn);
+        }
+        destroy_serverprotoseq(ps);
+    }
+    LIST_FOR_EACH_ENTRY_SAFE(iface, next_iface, &group->registrations, RpcServerInterface, entry)
+    {
+        list_remove(&iface->entry);
+        free(iface);
+    }
+}
+
+static RPC_STATUS rpc_group_start(struct rpc_interface_group *group)
+{
+    static const WCHAR local_protseq[] = L"ncalrpc";
+    RpcServerProtseq *ps;
+    RpcServerInterface *iface;
+    RPC_STATUS status;
+    char *endpoint;
+    ULONG i;
+
+    /* The group listener currently supports local endpoints and no idle timer. */
+    if (group->idle_period != INFINITE)
+    {
+        FIXME("Idle notification for interface groups is unsupported.\n");
+        return RPC_S_CANNOT_SUPPORT;
+    }
+    for (i = 0; i < group->interface_count; ++i)
+    {
+        RPC_INTERFACE_TEMPLATEW *item = &group->interfaces[i];
+        RPC_SERVER_INTERFACE *spec = item->IfSpec;
+
+        if (item->SecurityDescriptor || item->UuidVector || item->Annotation ||
+            (item->Flags & ~(RPC_IF_AUTOLISTEN | RPC_IF_ALLOW_LOCAL_ONLY |
+                             RPC_IF_ALLOW_CALLBACKS_WITH_NO_AUTH | RPC_IF_SEC_NO_CACHE)))
+        {
+            FIXME("Unsupported interface settings in group: flags %#x, descriptor %p, objects %p, annotation %p.\n",
+                  item->Flags, item->SecurityDescriptor, item->UuidVector, item->Annotation);
+            return RPC_S_CANNOT_SUPPORT;
+        }
+        if (!spec->DispatchTable) return RPC_S_INVALID_ARG;
+        if (!(iface = calloc(1, sizeof(*iface)))) return RPC_S_OUT_OF_MEMORY;
+        iface->group = group;
+        iface->If = spec;
+        if (item->MgrTypeUuid) iface->MgrTypeUuid = *item->MgrTypeUuid;
+        iface->MgrEpv = item->MgrEpv ? item->MgrEpv : spec->DefaultManagerEpv;
+        iface->Flags = item->Flags | RPC_IF_AUTOLISTEN;
+        iface->MaxCalls = item->MaxCalls;
+        iface->MaxRpcSize = item->MaxRpcSize;
+        iface->IfCallbackFn = item->IfCallback;
+        list_add_tail(&group->registrations, &iface->entry);
+    }
+    for (i = 0; i < group->endpoint_count; ++i)
+    {
+        RPC_ENDPOINT_TEMPLATEW *item = &group->endpoints[i];
+
+        if (wcscmp(item->ProtSeq, local_protseq)) return RPC_S_PROTSEQ_NOT_SUPPORTED;
+        endpoint = RPCRT4_strdupWtoA(item->Endpoint);
+        if (item->Endpoint && !endpoint) return RPC_S_OUT_OF_MEMORY;
+        status = alloc_serverprotoseq(item->Backlog, "ncalrpc", &group->protseqs, &ps);
+        if (!status)
+        {
+            ps->group = group;
+            ps->endpoint_sd = item->SecurityDescriptor;
+            status = ps->ops->open_endpoint(ps, endpoint);
+        }
+        free(endpoint);
+        if (status) return status;
+    }
+    LIST_FOR_EACH_ENTRY(ps, &group->protseqs, RpcServerProtseq, entry)
+        if ((status = RPCRT4_start_listen_protseq(ps, TRUE))) return status;
+    return RPC_S_OK;
+}
+
+/***********************************************************************
+ *             RpcServerInterfaceGroupActivate (RPCRT4.@)
+ */
+RPC_STATUS WINAPI RpcServerInterfaceGroupActivate(RPC_INTERFACE_GROUP handle)
+{
+    struct rpc_interface_group *group;
+    RPC_STATUS status;
+
+    TRACE("%p\n", handle);
+    EnterCriticalSection(&server_cs);
+    LIST_FOR_EACH_ENTRY(group, &server_interface_groups, struct rpc_interface_group, entry)
+    {
+        if (group != handle) continue;
+        if (group->busy || group->active)
+        {
+            status = group->busy ? RPC_S_CALL_IN_PROGRESS : RPC_S_ALREADY_LISTENING;
+            LeaveCriticalSection(&server_cs);
+            return status;
+        }
+        group->busy = TRUE;
+        LeaveCriticalSection(&server_cs);
+        status = rpc_group_start(group);
+        if (status) rpc_group_stop(group);
+        EnterCriticalSection(&server_cs);
+        group->active = !status;
+        group->busy = FALSE;
+        LeaveCriticalSection(&server_cs);
+        return status;
+    }
+    LeaveCriticalSection(&server_cs);
+    return RPC_S_INVALID_ARG;
 }
 
 /* Finds a given protseq or creates a new one if one doesn't already exist */
@@ -1189,7 +1352,7 @@ static RPC_STATUS RPCRT4_get_or_create_serverprotseq(UINT MaxCalls, const char *
             return S_OK;
         }
 
-    status = alloc_serverprotoseq(MaxCalls, Protseq, ps);
+    status = alloc_serverprotoseq(MaxCalls, Protseq, &protseqs, ps);
 
     LeaveCriticalSection(&server_cs);
 
