@@ -617,30 +617,49 @@ void window_surface_unlock( struct window_surface *surface )
 /* The backdrop of a window's extended frame where nothing composes alpha (see include/wine/dcomp_underlay.h): black
  * inside the margins becomes the backdrop colour, in the surface itself, so that what reads the window's pixels back (a
  * WinUI island composing over its parent) sees the same. */
-static void apply_dwm_backdrop( struct window_surface *surface, const RECT *dirty, const BITMAPINFO *info, void *bits )
+struct dwm_backdrop
+{
+    ULONG_PTR colour;              /* 0: none */
+    int margins[4];
+    BOOL sheet;
+    struct window_rects rects;
+};
+
+/* Reads what the backdrop needs from the window. It takes the user lock (get_window_rects), so it runs before the surface
+ * lock: apply_window_pos takes the user lock and then the surface lock (update_surface_region, window_surface_set_shape). */
+static void get_dwm_backdrop( HWND hwnd, struct dwm_backdrop *backdrop )
 {
     static const WCHAR *const margin_props[4] =
     {
         WINE_DWM_BACKDROP_LEFT_PROP, WINE_DWM_BACKDROP_RIGHT_PROP, WINE_DWM_BACKDROP_TOP_PROP, WINE_DWM_BACKDROP_BOTTOM_PROP
     };
-    ULONG_PTR backdrop = (ULONG_PTR)NtUserGetProp( surface->hwnd, WINE_DWM_BACKDROP_PROP );
-    int margins[4], width, height, x, y, i;
-    struct window_rects rects;
     struct ratio raw_dpi;
-    RECT client, strips[4];
-    BOOL sheet = FALSE;
-    DWORD pixel, *row;
+    int i;
 
-    if (!backdrop || info->bmiHeader.biBitCount != 32 || info->bmiHeader.biCompression != BI_RGB) return;
+    backdrop->sheet = FALSE;
+    if (!hwnd || !(backdrop->colour = (ULONG_PTR)NtUserGetProp( hwnd, WINE_DWM_BACKDROP_PROP ))) return;
     for (i = 0; i < 4; i++)
     {
-        margins[i] = (int)(ULONG_PTR)NtUserGetProp( surface->hwnd, margin_props[i] ) - 0x10000;
-        if (margins[i] < 0) sheet = TRUE;
+        backdrop->margins[i] = (int)(ULONG_PTR)NtUserGetProp( hwnd, margin_props[i] ) - 0x10000;
+        if (backdrop->margins[i] < 0) backdrop->sheet = TRUE;
     }
-    get_win_monitor_dpi( surface->hwnd, &raw_dpi );
-    if (!get_window_rects( surface->hwnd, COORDS_SCREEN, &rects, raw_dpi )) return;
-    client = rects.client;
-    OffsetRect( &client, -rects.visible.left - surface->rect.left, -rects.visible.top - surface->rect.top );
+    get_win_monitor_dpi( hwnd, &raw_dpi );
+    if (!get_window_rects( hwnd, COORDS_SCREEN, &backdrop->rects, raw_dpi )) backdrop->colour = 0;
+}
+
+static void apply_dwm_backdrop( struct window_surface *surface, const struct dwm_backdrop *backdrop, const RECT *dirty,
+                                const BITMAPINFO *info, void *bits )
+{
+    const int *margins = backdrop->margins;
+    ULONG_PTR colour = backdrop->colour;
+    BOOL sheet = backdrop->sheet;
+    int width, height, x, y, i;
+    RECT client, strips[4];
+    DWORD pixel, *row;
+
+    if (!colour || info->bmiHeader.biBitCount != 32 || info->bmiHeader.biCompression != BI_RGB) return;
+    client = backdrop->rects.client;
+    OffsetRect( &client, -backdrop->rects.visible.left - surface->rect.left, -backdrop->rects.visible.top - surface->rect.top );
     memset( strips, 0, sizeof(strips) );
     if (sheet) strips[0] = client;
     else
@@ -650,7 +669,7 @@ static void apply_dwm_backdrop( struct window_surface *surface, const RECT *dirt
         SetRect( &strips[2], client.left, client.top, client.right, client.top + margins[2] );
         SetRect( &strips[3], client.left, client.bottom - margins[3], client.right, client.bottom );
     }
-    pixel = (backdrop & 0xff) << 16 | (backdrop & 0xff00) | (backdrop >> 16 & 0xff);   /* COLORREF to the DIB's XRGB */
+    pixel = (colour & 0xff) << 16 | (colour & 0xff00) | (colour >> 16 & 0xff);   /* COLORREF to the DIB's XRGB */
     width = info->bmiHeader.biWidth;
     height = abs( info->bmiHeader.biHeight );
     for (i = 0; i < 4; i++)
@@ -675,7 +694,9 @@ void window_surface_flush( struct window_surface *surface )
     RECT dirty = surface->rect, bounds;
     void *color_bits;
     HWND repaint_sink = 0;
+    struct dwm_backdrop backdrop;
 
+    get_dwm_backdrop( surface == &dummy_surface ? 0 : surface->hwnd, &backdrop );
     window_surface_lock( surface );
 
     /* align bounds / dirty rect to help with 1bpp shape bitmap updates */
@@ -691,7 +712,7 @@ void window_surface_flush( struct window_surface *surface )
         BOOL shape_changed;
         void *shape_bits;
 
-        apply_dwm_backdrop( surface, &dirty, color_info, color_bits );
+        apply_dwm_backdrop( surface, &backdrop, &dirty, color_info, color_bits );
         shape_changed = update_surface_shape( surface, &surface->rect, &dirty, color_info, color_bits );
         shape_bits = window_surface_get_shape( surface, shape_info );
 
