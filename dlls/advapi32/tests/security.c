@@ -1101,6 +1101,70 @@ todo_wine {
     free(sd);
 }
 
+static void test_accesscheck_owner_rights(void)
+{
+    static const struct
+    {
+        const WCHAR *dacl;
+        DWORD desired, granted;
+    } tests[] =
+    {
+        {L"D:", MAXIMUM_ALLOWED, READ_CONTROL | WRITE_DAC},
+        {L"D:", DELETE, 0},
+        {L"D:(D;;0x60000;;;OW)", MAXIMUM_ALLOWED, 0},
+        {L"D:(D;;0x20000;;;WD)", MAXIMUM_ALLOWED, READ_CONTROL | WRITE_DAC},
+        {L"D:(D;;0x20000;;;WD)", READ_CONTROL, READ_CONTROL},
+        {L"D:(D;;0x20000;;;OW)(A;;0x1;;;WD)", MAXIMUM_ALLOWED, 1},
+        {L"D:(A;;0x20000;;;OW)", MAXIMUM_ALLOWED, READ_CONTROL},
+        {L"D:(A;;0x20000;;;OW)", WRITE_DAC, 0},
+        {L"D:(A;IO;0x20000;;;OW)", MAXIMUM_ALLOWED, READ_CONTROL | WRITE_DAC},
+    };
+    GENERIC_MAPPING mapping = {FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS};
+    BYTE user_buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    TOKEN_USER *user = (TOKEN_USER *)user_buffer;
+    HANDLE primary, token;
+    DWORD size, i;
+    WCHAR sddl[256], *sid;
+    BOOL ret;
+
+    ret = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &primary);
+    ok(ret, "Failed to open token, error %lu.\n", GetLastError());
+    if (!ret) return;
+    ret = DuplicateToken(primary, SecurityIdentification, &token);
+    CloseHandle(primary);
+    ok(ret, "Failed to duplicate token, error %lu.\n", GetLastError());
+    if (!ret) return;
+
+    ret = GetTokenInformation(token, TokenUser, user_buffer, sizeof(user_buffer), &size) &&
+          ConvertSidToStringSidW(user->User.Sid, &sid);
+    ok(ret, "Failed to get token SID, error %lu.\n", GetLastError());
+    if (ret)
+    {
+        for (i = 0; i < ARRAY_SIZE(tests); ++i)
+        {
+            PRIVILEGE_SET privileges;
+            PSECURITY_DESCRIPTOR sd;
+            DWORD granted;
+            BOOL allowed;
+
+            swprintf(sddl, ARRAY_SIZE(sddl), L"O:%lsG:BU%ls", sid, tests[i].dacl);
+            ret = ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, NULL);
+            ok(ret, "Test %lu: failed to create security descriptor, error %lu.\n", i, GetLastError());
+            if (!ret) continue;
+            size = sizeof(privileges);
+            ret = AccessCheck(sd, token, tests[i].desired, &mapping, &privileges, &size, &granted, &allowed);
+            ok(ret, "Test %lu: AccessCheck failed, error %lu.\n", i, GetLastError());
+            if (ret)
+                ok(allowed == !!tests[i].granted && granted == tests[i].granted,
+                   "Test %lu: got allowed %d and access %#lx, expected access %#lx.\n",
+                   i, allowed, granted, tests[i].granted);
+            LocalFree(sd);
+        }
+        LocalFree(sid);
+    }
+    CloseHandle(token);
+}
+
 static void test_AccessCheck(void)
 {
     PSID EveryoneSid = NULL, AdminSid = NULL, UsersSid = NULL;
@@ -9986,6 +10050,7 @@ START_TEST(security)
     test_CreateWellKnownSid();
     test_FileSecurity();
     test_AccessCheck();
+    test_accesscheck_owner_rights();
     test_token_attr();
     test_GetTokenInformation();
     test_LookupAccountSid();

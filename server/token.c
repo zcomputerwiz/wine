@@ -1605,13 +1605,17 @@ static unsigned int token_access_check( struct token *token,
                                  unsigned int *granted_access,
                                  unsigned int *status )
 {
+    static const struct sid owner_rights_sid =
+        { SID_REVISION, 1, SECURITY_CREATOR_SID_AUTHORITY, { SECURITY_CREATOR_OWNER_RIGHTS_RID } };
     unsigned int current_access = 0;
     unsigned int denied_access = 0;
+    unsigned int implicit_owner = 0;
     ULONG i;
     const struct acl *dacl;
     int dacl_present;
     const struct ace *ace;
     const struct sid *owner;
+    int is_owner, restricted;
 
     /* assume no access rights */
     *granted_access = 0;
@@ -1724,40 +1728,49 @@ static unsigned int token_access_check( struct token *token,
     /* NOTE: SeTakeOwnershipPrivilege is not checked for here - it is instead
      * checked when a "set owner" call is made, overriding the access rights
      * determined here. */
-    if (token_sid_present( token, owner, FALSE ))
+    is_owner = token_sid_present( token, owner, FALSE );
+    restricted = token->is_restricted || !list_empty( &token->restricted_sids );
+    if (is_owner && !restricted)
     {
-        current_access |= (STANDARD_RIGHTS_REQUIRED | SYNCHRONIZE);
-        if (desired_access == current_access)
-        {
-            *granted_access = current_access;
-            return *status = STATUS_SUCCESS;
-        }
+        /* An effective OWNER RIGHTS ACE replaces the implicit owner grant. */
+        for (i = 0, ace = ace_first( dacl ); i < dacl->count; i++, ace = ace_next( ace ))
+            if (!(ace->flags & INHERIT_ONLY_ACE) &&
+                (ace->type == ACCESS_ALLOWED_ACE_TYPE || ace->type == ACCESS_DENIED_ACE_TYPE) &&
+                equal_sid( (const struct sid *)(ace + 1), &owner_rights_sid ))
+                break;
+        if (i == dacl->count) implicit_owner = (READ_CONTROL | WRITE_DAC) & ~denied_access;
+        current_access |= implicit_owner;
     }
 
     /* 4: Grant rights according to the DACL */
     for (i = 0, ace = ace_first( dacl ); i < dacl->count; i++, ace = ace_next( ace ))
     {
         const struct sid *sid = (const struct sid *)(ace + 1);
+        int owner_ace;
 
         if (ace->flags & INHERIT_ONLY_ACE) continue;
+        if (ace->type == ACCESS_ALLOWED_ACE_TYPE || ace->type == ACCESS_DENIED_ACE_TYPE)
+            owner_ace = equal_sid( sid, &owner_rights_sid );
+        else
+            continue;
 
         switch (ace->type)
         {
         case ACCESS_DENIED_ACE_TYPE:
-            if (token_sid_present( token, sid, TRUE ))
+            if (owner_ace ? is_owner : token_sid_present( token, sid, TRUE ))
             {
                 unsigned int access = map_access( ace->mask, mapping );
                 if (desired_access & MAXIMUM_ALLOWED)
-                    denied_access |= access;
+                    denied_access |= access & ~implicit_owner;
                 else
                 {
                     denied_access |= (access & ~current_access);
-                    if (desired_access & access) goto done;
+                    if (desired_access & access & ~implicit_owner) goto done;
                 }
             }
             break;
         case ACCESS_ALLOWED_ACE_TYPE:
-            if (token_sid_present( token, sid, FALSE ))
+            if (owner_ace ? is_owner && !restricted : token_sid_present( token, sid, FALSE ))
             {
                 unsigned int access = map_access( ace->mask, mapping );
                 if (desired_access & MAXIMUM_ALLOWED)
@@ -1774,7 +1787,7 @@ static unsigned int token_access_check( struct token *token,
             break;
     }
 
-    if (token->is_restricted || !list_empty( &token->restricted_sids ))
+    if (restricted)
     {
         unsigned int restricted_allowed = 0;
         unsigned int restricted_denied = 0;
