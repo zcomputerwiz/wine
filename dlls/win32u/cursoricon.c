@@ -555,6 +555,7 @@ BOOL WINAPI NtUserDrawIconEx( HDC hdc, INT x0, INT y0, HICON icon, INT width,
                               INT height, UINT step, HBRUSH brush, UINT flags )
 {
     struct cursoricon_object *obj;
+    struct cursoricon_frame frame;
     HBITMAP offscreen_bitmap = 0;
     HDC hdc_dest, mem_dc;
     COLORREF old_fg, old_bg;
@@ -569,11 +570,12 @@ BOOL WINAPI NtUserDrawIconEx( HDC hdc, INT x0, INT y0, HICON icon, INT width,
         FIXME_(icon)("Error retrieving icon frame %d\n", step);
         return FALSE;
     }
-    if (!(mem_dc = NtGdiCreateCompatibleDC( hdc )))
-    {
-        release_user_handle_ptr( obj );
-        return FALSE;
-    }
+    /* Drawing locks the destination DC, and updating a window DC takes the user lock after the DC lock: holding the
+     * icon (and so the user lock) while drawing deadlocks with another thread that uses the same DC. */
+    frame = obj->frame;
+    release_user_handle_ptr( obj );
+
+    if (!(mem_dc = NtGdiCreateCompatibleDC( hdc ))) return FALSE;
 
     if (flags & DI_NOMIRROR)
         FIXME_(icon)("Ignoring flag DI_NOMIRROR\n");
@@ -584,14 +586,14 @@ BOOL WINAPI NtUserDrawIconEx( HDC hdc, INT x0, INT y0, HICON icon, INT width,
         if (flags & DI_DEFAULTSIZE)
             width = get_system_metrics( SM_CXICON );
         else
-            width = obj->frame.width;
+            width = frame.width;
     }
     if (height == 0)
     {
         if (flags & DI_DEFAULTSIZE)
             height = get_system_metrics( SM_CYICON );
         else
-            height = obj->frame.height;
+            height = frame.height;
     }
 
     if (get_gdi_object_type( brush ) == NTGDI_OBJ_BRUSH)
@@ -625,7 +627,7 @@ BOOL WINAPI NtUserDrawIconEx( HDC hdc, INT x0, INT y0, HICON icon, INT width,
     NtGdiGetAndSetDCDword( hdc, NtGdiSetTextColor, RGB(0,0,0), &old_fg );
     NtGdiGetAndSetDCDword( hdc, NtGdiSetBkColor, RGB(255,255,255), &old_bg );
 
-    if (obj->frame.alpha && (flags & DI_IMAGE))
+    if (frame.alpha && (flags & DI_IMAGE))
     {
         BOOL alpha_blend = TRUE;
 
@@ -637,9 +639,9 @@ BOOL WINAPI NtUserDrawIconEx( HDC hdc, INT x0, INT y0, HICON icon, INT width,
         }
         if (alpha_blend)
         {
-            NtGdiSelectBitmap( mem_dc, obj->frame.alpha );
+            NtGdiSelectBitmap( mem_dc, frame.alpha );
             if (NtGdiAlphaBlend( hdc_dest, x, y, width, height, mem_dc,
-                                 0, 0, obj->frame.width, obj->frame.height,
+                                 0, 0, frame.width, frame.height,
                                  MAKEFOURCC( AC_SRC_OVER, 0, 255, AC_SRC_ALPHA ), 0 ))
                 goto done;
         }
@@ -648,27 +650,27 @@ BOOL WINAPI NtUserDrawIconEx( HDC hdc, INT x0, INT y0, HICON icon, INT width,
     if (flags & DI_MASK)
     {
         DWORD rop = (flags & DI_IMAGE) ? SRCAND : SRCCOPY;
-        NtGdiSelectBitmap( mem_dc, obj->frame.mask );
+        NtGdiSelectBitmap( mem_dc, frame.mask );
         NtGdiStretchBlt( hdc_dest, x, y, width, height,
-                         mem_dc, 0, 0, obj->frame.width, obj->frame.height, rop, 0 );
+                         mem_dc, 0, 0, frame.width, frame.height, rop, 0 );
     }
 
     if (flags & DI_IMAGE)
     {
-        if (obj->frame.color)
+        if (frame.color)
         {
             DWORD rop = (flags & DI_MASK) ? SRCINVERT : SRCCOPY;
-            NtGdiSelectBitmap( mem_dc, obj->frame.color );
+            NtGdiSelectBitmap( mem_dc, frame.color );
             NtGdiStretchBlt( hdc_dest, x, y, width, height,
-                             mem_dc, 0, 0, obj->frame.width, obj->frame.height, rop, 0 );
+                             mem_dc, 0, 0, frame.width, frame.height, rop, 0 );
         }
         else
         {
             DWORD rop = (flags & DI_MASK) ? SRCINVERT : SRCCOPY;
-            NtGdiSelectBitmap( mem_dc, obj->frame.mask );
+            NtGdiSelectBitmap( mem_dc, frame.mask );
             NtGdiStretchBlt( hdc_dest, x, y, width, height,
-                             mem_dc, 0, obj->frame.height, obj->frame.width,
-                             obj->frame.height, rop, 0 );
+                             mem_dc, 0, frame.height, frame.width,
+                             frame.height, rop, 0 );
         }
     }
 
@@ -684,7 +686,6 @@ done:
     if (offscreen_bitmap) NtGdiDeleteObjectApp( offscreen_bitmap );
 failed:
     NtGdiDeleteObjectApp( mem_dc );
-    release_user_handle_ptr( obj );
     return result;
 }
 
