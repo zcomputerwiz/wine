@@ -1240,6 +1240,10 @@ static void test_interface_group_create(void)
     RPC_INTERFACE_TEMPLATEW template = {0};
     RPC_ENDPOINT_TEMPLATEW endpoint = {0};
     RPC_INTERFACE_GROUP group = NULL;
+    RPC_BINDING_HANDLE binding;
+    RPC_WSTR uuid, string;
+    UUID object;
+    UUID_VECTOR objects = {1, {&object}};
     RPC_STATUS status;
     WCHAR protseq[] = L"ncalrpc";
 
@@ -1251,7 +1255,18 @@ static void test_interface_group_create(void)
         win_skip("RPC interface groups are unavailable.\n");
         return;
     }
+    UuidCreate(&object);
     template.IfSpec = IFoo_v0_0_s_ifspec;
+    template.UuidVector = &objects;
+
+    status = UuidToStringW(&object, &uuid);
+    ok(status == RPC_S_OK, "UuidToString returned %ld.\n", status);
+    if (status) return;
+    status = RpcStringBindingComposeW(uuid, protseq, NULL, NULL, NULL, &string);
+    RpcStringFreeW(&uuid);
+    ok(status == RPC_S_OK, "Compose returned %ld.\n", status);
+    if (status) return;
+
     endpoint.ProtSeq = protseq;
     status = create(&template, 1, &endpoint, 1, INFINITE, NULL, NULL, &group);
     ok(status == RPC_S_OK && group, "Create returned %ld, group %p.\n", status, group);
@@ -1261,10 +1276,30 @@ static void test_interface_group_create(void)
         {
             status = activate(group);
             ok(status == RPC_S_OK, "Activate returned %ld.\n", status);
+            if (!status)
+            {
+                status = RpcBindingFromStringBindingW(string, &binding);
+                ok(status == RPC_S_OK, "Binding returned %ld.\n", status);
+                if (!status)
+                {
+                    status = RpcEpResolveBinding(binding, IFoo_v0_0_s_ifspec);
+                    ok(status == RPC_S_OK, "Resolution returned %ld.\n", status);
+                    RpcBindingFree(&binding);
+                }
+            }
         }
         status = close(group);
         ok(status == RPC_S_OK, "Close returned %ld.\n", status);
+        status = RpcBindingFromStringBindingW(string, &binding);
+        ok(status == RPC_S_OK, "Binding returned %ld.\n", status);
+        if (!status)
+        {
+            status = RpcEpResolveBinding(binding, IFoo_v0_0_s_ifspec);
+            ok(status == EPT_S_NOT_REGISTERED, "Resolution after close returned %ld.\n", status);
+            RpcBindingFree(&binding);
+        }
     }
+    RpcStringFreeW(&string);
 }
 
 START_TEST( rpc )

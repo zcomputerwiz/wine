@@ -86,6 +86,8 @@ struct rpc_interface_group
     struct list protseqs, registrations;
     RPC_INTERFACE_TEMPLATEW *interfaces;
     RPC_ENDPOINT_TEMPLATEW *endpoints;
+    RPC_BINDING_VECTOR *bindings;
+    ULONG mapped_interfaces;
     ULONG interface_count, endpoint_count, idle_period;
     RPC_INTERFACE_GROUP_IDLE_CALLBACK_FN *idle_callback;
     void *idle_context;
@@ -1219,6 +1221,23 @@ static void rpc_group_stop(struct rpc_interface_group *group)
     RpcServerInterface *iface, *next_iface;
     RpcConnection *conn;
 
+    while (group->mapped_interfaces)
+    {
+        RPC_INTERFACE_TEMPLATEW *item = &group->interfaces[--group->mapped_interfaces];
+        ULONG i;
+
+        /* Delete each endpoint separately so a missing entry cannot block the rest. */
+        for (i = 0; i < group->bindings->Count; ++i)
+        {
+            RPC_BINDING_VECTOR endpoint = {1, {group->bindings->BindingH[i]}};
+            RPC_STATUS status = RpcEpUnregister(item->IfSpec, &endpoint, item->UuidVector);
+
+            if (status != RPC_S_OK && status != EPT_S_NOT_REGISTERED)
+                WARN("Could not unregister interface group endpoint, status %ld.\n", status);
+        }
+    }
+    if (group->bindings) RpcBindingVectorFree(&group->bindings);
+
     LIST_FOR_EACH_ENTRY_SAFE(ps, next, &group->protseqs, RpcServerProtseq, entry)
     {
         if (ps->server_thread)
@@ -1250,6 +1269,7 @@ static RPC_STATUS rpc_group_start(struct rpc_interface_group *group)
     RPC_STATUS status;
     char *endpoint;
     ULONG i;
+    size_t size;
 
     /* The group listener currently supports local endpoints and no idle timer. */
     if (group->idle_period != INFINITE)
@@ -1262,12 +1282,15 @@ static RPC_STATUS rpc_group_start(struct rpc_interface_group *group)
         RPC_INTERFACE_TEMPLATEW *item = &group->interfaces[i];
         RPC_SERVER_INTERFACE *spec = item->IfSpec;
 
-        if (item->SecurityDescriptor || item->UuidVector || item->Annotation ||
-            (item->Flags & ~(RPC_IF_AUTOLISTEN | RPC_IF_ALLOW_LOCAL_ONLY |
-                             RPC_IF_ALLOW_CALLBACKS_WITH_NO_AUTH | RPC_IF_SEC_NO_CACHE)))
+        if (item->SecurityDescriptor)
         {
-            FIXME("Unsupported interface settings in group: flags %#x, descriptor %p, objects %p, annotation %p.\n",
-                  item->Flags, item->SecurityDescriptor, item->UuidVector, item->Annotation);
+            FIXME("Interface security descriptors for groups are unsupported.\n");
+            return RPC_S_CANNOT_SUPPORT;
+        }
+        if (item->Flags & ~(RPC_IF_AUTOLISTEN | RPC_IF_ALLOW_LOCAL_ONLY |
+                            RPC_IF_ALLOW_CALLBACKS_WITH_NO_AUTH | RPC_IF_SEC_NO_CACHE))
+        {
+            FIXME("Unsupported interface group flags %#x.\n", item->Flags);
             return RPC_S_CANNOT_SUPPORT;
         }
         if (!spec->DispatchTable) return RPC_S_INVALID_ARG;
@@ -1282,9 +1305,14 @@ static RPC_STATUS rpc_group_start(struct rpc_interface_group *group)
         iface->IfCallbackFn = item->IfCallback;
         list_add_tail(&group->registrations, &iface->entry);
     }
+    if (__builtin_mul_overflow(group->endpoint_count, sizeof(RPC_BINDING_HANDLE), &size) ||
+        __builtin_add_overflow(size, offsetof(RPC_BINDING_VECTOR, BindingH), &size) ||
+        !(group->bindings = calloc(1, size))) return RPC_S_OUT_OF_MEMORY;
     for (i = 0; i < group->endpoint_count; ++i)
     {
         RPC_ENDPOINT_TEMPLATEW *item = &group->endpoints[i];
+        RpcConnection *listener;
+        RPC_CSTR string;
 
         if (wcscmp(item->ProtSeq, local_protseq)) return RPC_S_PROTSEQ_NOT_SUPPORTED;
         endpoint = RPCRT4_strdupWtoA(item->Endpoint);
@@ -1298,6 +1326,15 @@ static RPC_STATUS rpc_group_start(struct rpc_interface_group *group)
         }
         free(endpoint);
         if (status) return status;
+
+        listener = LIST_ENTRY(list_head(&ps->listeners), RpcConnection, protseq_entry);
+        status = RpcStringBindingComposeA(NULL, (RPC_CSTR)ps->Protseq, NULL,
+                                          (RPC_CSTR)listener->Endpoint, NULL, &string);
+        if (status) return status;
+        status = RpcBindingFromStringBindingA(string, &group->bindings->BindingH[i]);
+        RpcStringFreeA(&string);
+        if (status) return status;
+        group->bindings->Count++;
     }
     LIST_FOR_EACH_ENTRY(ps, &group->protseqs, RpcServerProtseq, entry)
     {
@@ -1309,6 +1346,14 @@ static RPC_STATUS rpc_group_start(struct rpc_interface_group *group)
         ps->ops->signal_state_changed(ps);
         if (WaitForMultipleObjects(ARRAY_SIZE(events), events, FALSE, INFINITE) != WAIT_OBJECT_0 + 1)
             return RPC_S_CANT_CREATE_ENDPOINT;
+    }
+    for (i = 0; i < group->interface_count; ++i)
+    {
+        RPC_INTERFACE_TEMPLATEW *item = &group->interfaces[i];
+
+        group->mapped_interfaces++;
+        status = RpcEpRegisterW(item->IfSpec, group->bindings, item->UuidVector, item->Annotation);
+        if (status) return status;
     }
     return RPC_S_OK;
 }
