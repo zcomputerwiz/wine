@@ -43,6 +43,7 @@
 #include "rpcndr.h"
 
 #include "wine/debug.h"
+#include "wine/pipe.h"
 
 #include "rpc_binding.h"
 #include "rpc_assoc.h"
@@ -595,6 +596,26 @@ static RPC_STATUS rpcrt4_ncacn_np_parse_top_of_tower(const unsigned char *tower_
     }
 
     return RPC_S_OK;
+}
+
+HANDLE RPCRT4_group_get_client_token(RpcConnection *conn)
+{
+    RpcConnection_np *npc = (RpcConnection_np *)conn;
+    IO_STATUS_BLOCK io;
+    NTSTATUS status;
+    HANDLE event;
+    DWORD handle = 0;
+
+    if (!(event = get_np_event(npc))) return NULL;
+    status = NtFsControlFile(npc->pipe, event, NULL, NULL, &io, FSCTL_WINE_PIPE_GET_CLIENT_TOKEN,
+                             NULL, 0, &handle, sizeof(handle));
+    if (status == STATUS_PENDING)
+    {
+        status = NtWaitForSingleObject(event, FALSE, NULL);
+        if (!status) status = io.Status;
+    }
+    release_np_event(npc, event);
+    return !status && io.Information == sizeof(handle) ? ULongToHandle(handle) : NULL;
 }
 
 static RPC_STATUS rpcrt4_conn_np_impersonate_client(RpcConnection *conn)

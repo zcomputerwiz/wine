@@ -38,6 +38,7 @@
 #include "windef.h"
 #include "winternl.h"
 #include "winioctl.h"
+#include "wine/pipe.h"
 
 #include "file.h"
 #include "handle.h"
@@ -93,7 +94,7 @@ struct pipe_end
     unsigned int         client_session; /* its session (a bridge: the session of the server that opened it), or: */
 #define PIPE_SESSION_UNKNOWN (~0u)         /* not known (no client yet, no token, a bridge without a session link) */
     process_id_t         server_pid; /* process that created the server */
-    struct token        *client_token; /* token of the thread that opened the client end (elevation enforced) */
+    struct token        *client_token; /* recorded opener token for impersonation and identification */
     struct process      *client_process; /* retained opener, not a later PID lookup */
     struct token        *client_primary; /* primary token at open */
     struct luid          client_token_id;
@@ -1492,12 +1493,51 @@ static void pipe_end_ioctl( struct pipe_end *pipe_end, ioctl_code_t code, struct
     }
 }
 
+static void pipe_server_get_client_token( struct pipe_server *server )
+{
+    struct pipe_end *client = server->pipe_end.connection;
+    struct token *opener, *token;
+    obj_handle_t handle;
+
+    if (get_reply_max_size() < sizeof(handle))
+    {
+        set_error( STATUS_BUFFER_TOO_SMALL );
+        return;
+    }
+    if (server->pipe_end.server_pid != get_process_id( current->process ))
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        return;
+    }
+    if (!client || client->obj.ops != &pipe_client_ops)
+    {
+        set_error( STATUS_CANNOT_IMPERSONATE );
+        return;
+    }
+    opener = client->client_impersonated ? client->client_token : client->client_primary;
+    if (!opener || !current->process->token ||
+        token_impersonation_level( opener, current->process->token ) < SecurityIdentification)
+    {
+        set_error( STATUS_CANNOT_IMPERSONATE );
+        return;
+    }
+    token = token_duplicate( opener, FALSE, SecurityIdentification, NULL, NULL, 0, NULL, 0, FALSE );
+    if (!token) return;
+    handle = alloc_handle( current->process, token, TOKEN_QUERY, 0 );
+    release_object( token );
+    if (handle) set_reply_data( &handle, sizeof(handle) );
+}
+
 static void pipe_server_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
 {
     struct pipe_server *server = get_fd_user( fd );
 
     switch(code)
     {
+    case FSCTL_WINE_PIPE_GET_CLIENT_TOKEN:
+        pipe_server_get_client_token( server );
+        return;
+
     case FSCTL_PIPE_LISTEN:
         switch(server->pipe_end.state)
         {
@@ -1699,7 +1739,7 @@ static struct pipe_end *create_pipe_client( struct named_pipe *pipe, data_size_t
         client->client_primary = (struct token *)grab_object( current->process->token );
         token_get_ids( client->client_primary, &client->client_token_id, &client->client_modified_id );
     }
-    if (elevation_enforced())
+    if (current->token || elevation_enforced())
     {
         struct token *token = current->token ? current->token : current->process->token;
         if (token) client->client_token = (struct token *)grab_object( token );

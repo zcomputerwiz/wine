@@ -128,6 +128,48 @@ static RPC_STATUS copy_group_sd(void *source, void **copy)
     return RPC_S_OK;
 }
 
+static RPC_STATUS copy_group_interface_sd(PSECURITY_DESCRIPTOR source, void **copy)
+{
+    BYTE owner_buffer[sizeof(TOKEN_OWNER) + SECURITY_MAX_SID_SIZE];
+    BYTE group_buffer[sizeof(TOKEN_PRIMARY_GROUP) + SECURITY_MAX_SID_SIZE];
+    BOOL owner_defaulted, group_defaulted, dacl_present, dacl_defaulted, sacl_present, sacl_defaulted = FALSE;
+    SECURITY_DESCRIPTOR sd;
+    PSID owner, group;
+    PACL dacl, sacl = NULL;
+    HANDLE token;
+    DWORD size;
+
+    if (!source) return RPC_S_OK;
+    if (!IsValidSecurityDescriptor(source) ||
+        !GetSecurityDescriptorOwner(source, &owner, &owner_defaulted) ||
+        !GetSecurityDescriptorGroup(source, &group, &group_defaulted) ||
+        !GetSecurityDescriptorDacl(source, &dacl_present, &dacl, &dacl_defaulted) ||
+        !GetSecurityDescriptorSacl(source, &sacl_present, &sacl, &sacl_defaulted))
+        return ERROR_INVALID_SECURITY_DESCR;
+    if (!dacl_present) return RPC_S_CANNOT_SUPPORT;
+    if (owner && group) return copy_group_sd(source, copy);
+
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return GetLastError();
+    if ((!owner && !GetTokenInformation(token, TokenOwner, owner_buffer, sizeof(owner_buffer), &size)) ||
+        (!group && !GetTokenInformation(token, TokenPrimaryGroup, group_buffer, sizeof(group_buffer), &size)))
+    {
+        DWORD error = GetLastError();
+        CloseHandle(token);
+        return error;
+    }
+    CloseHandle(token);
+
+    if (!InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) ||
+        !SetSecurityDescriptorOwner(&sd, owner ? owner : ((TOKEN_OWNER *)owner_buffer)->Owner,
+                                    !owner || owner_defaulted) ||
+        !SetSecurityDescriptorGroup(&sd, group ? group : ((TOKEN_PRIMARY_GROUP *)group_buffer)->PrimaryGroup,
+                                    !group || group_defaulted) ||
+        !SetSecurityDescriptorDacl(&sd, dacl_present, dacl, dacl_defaulted) ||
+        !SetSecurityDescriptorSacl(&sd, sacl_present, sacl, sacl_defaulted))
+        return ERROR_INVALID_SECURITY_DESCR;
+    return copy_group_sd(&sd, copy);
+}
+
 static void free_interface_group(struct rpc_interface_group *group)
 {
     ULONG i, j;
@@ -190,7 +232,7 @@ static RPC_STATUS copy_group_interface(RPC_INTERFACE_TEMPLATEW *dst,
     }
     if (src->Annotation && !(dst->Annotation = wcsdup(src->Annotation)))
         return RPC_S_OUT_OF_MEMORY;
-    return copy_group_sd(src->SecurityDescriptor, &dst->SecurityDescriptor);
+    return copy_group_interface_sd(src->SecurityDescriptor, &dst->SecurityDescriptor);
 }
 
 /***********************************************************************
@@ -563,6 +605,71 @@ static RPC_STATUS process_bind_packet(RpcConnection *conn, RpcPktBindHdr *hdr,
 }
 
 
+static BOOL group_integrity_allows(PSECURITY_DESCRIPTOR sd, HANDLE token, DWORD granted)
+{
+    static const SID_IDENTIFIER_AUTHORITY label_authority = { SECURITY_MANDATORY_LABEL_AUTHORITY };
+    static const DWORD all_policies = SYSTEM_MANDATORY_LABEL_NO_READ_UP |
+                                      SYSTEM_MANDATORY_LABEL_NO_WRITE_UP |
+                                      SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP;
+    BYTE buffer[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE];
+    TOKEN_MANDATORY_LABEL *label = (TOKEN_MANDATORY_LABEL *)buffer;
+    BOOL present, defaulted, has_label = FALSE;
+    DWORD size, integrity, i;
+    PACL sacl;
+
+    if (!GetTokenInformation(token, TokenIntegrityLevel, buffer, sizeof(buffer), &size) ||
+        !IsValidSid(label->Label.Sid) || *GetSidSubAuthorityCount(label->Label.Sid) != 1 ||
+        memcmp(GetSidIdentifierAuthority(label->Label.Sid), &label_authority, sizeof(label_authority)) ||
+        !GetSecurityDescriptorSacl(sd, &present, &sacl, &defaulted))
+        return FALSE;
+    integrity = *GetSidSubAuthority(label->Label.Sid, 0);
+    if (present && sacl)
+    {
+        for (i = 0; i < sacl->AceCount; i++)
+        {
+            SYSTEM_MANDATORY_LABEL_ACE *ace;
+            PSID sid;
+
+            if (!GetAce(sacl, i, (void **)&ace)) return FALSE;
+            if (ace->Header.AceType != SYSTEM_MANDATORY_LABEL_ACE_TYPE ||
+                (ace->Header.AceFlags & INHERIT_ONLY_ACE)) continue;
+            has_label = TRUE;
+            sid = &ace->SidStart;
+            if (!IsValidSid(sid) || *GetSidSubAuthorityCount(sid) != 1 ||
+                memcmp(GetSidIdentifierAuthority(sid), &label_authority, sizeof(label_authority)))
+                return FALSE;
+            if (integrity >= *GetSidSubAuthority(sid, 0)) continue;
+            /* The RPC interface mapping restricts additional standard rights below the label. */
+            if ((ace->Mask & all_policies) == all_policies) return FALSE;
+            if (ace->Mask & SYSTEM_MANDATORY_LABEL_NO_READ_UP) granted &= ~WRITE_DAC;
+            if (ace->Mask & SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP) granted &= ~(WRITE_DAC | SYNCHRONIZE);
+        }
+    }
+    if (!has_label && integrity < SECURITY_MANDATORY_MEDIUM_RID)
+        granted &= READ_CONTROL | SYNCHRONIZE;
+    return !!granted;
+}
+
+static BOOL group_descriptor_allows(PSECURITY_DESCRIPTOR sd, RpcConnection *conn)
+{
+    /* RPC interfaces add one interface-specific bit to the standard rights. */
+    GENERIC_MAPPING mapping = {READ_CONTROL | 1, READ_CONTROL | 1, READ_CONTROL | 1,
+                               STANDARD_RIGHTS_ALL | 1};
+    PRIVILEGE_SET privileges;
+    DWORD size = sizeof(privileges), granted;
+    BOOL allowed = FALSE;
+    HANDLE token;
+
+    if (!(token = RPCRT4_group_get_client_token(conn))) return FALSE;
+    if (AccessCheck(sd, token, MAXIMUM_ALLOWED, &mapping, &privileges, &size, &granted, &allowed) &&
+        allowed)
+        allowed = group_integrity_allows(sd, token, granted & mapping.GenericAll);
+    else
+        allowed = FALSE;
+    CloseHandle(token);
+    return allowed;
+}
+
 static RPC_STATUS process_request_packet(RpcConnection *conn, RpcPktRequestHdr *hdr, RPC_MESSAGE *msg)
 {
   RPC_STATUS status;
@@ -641,6 +748,8 @@ static RPC_STATUS process_request_packet(RpcConnection *conn, RpcPktRequestHdr *
   __TRY {
     if (sif->group)
     {
+      if (sif->group_sd && !group_descriptor_allows(sif->group_sd, conn))
+        RpcRaiseException(RPC_S_ACCESS_DENIED);
       if (sif->IfCallbackFn && !(sif->Flags & RPC_IF_ALLOW_CALLBACKS_WITH_NO_AUTH) && !conn->AuthInfo)
         RpcRaiseException(RPC_S_ACCESS_DENIED);
       if (sif->IfCallbackFn && sif->IfCallbackFn(sif->If, msg->Handle))
@@ -1282,11 +1391,6 @@ static RPC_STATUS rpc_group_start(struct rpc_interface_group *group)
         RPC_INTERFACE_TEMPLATEW *item = &group->interfaces[i];
         RPC_SERVER_INTERFACE *spec = item->IfSpec;
 
-        if (item->SecurityDescriptor)
-        {
-            FIXME("Interface security descriptors for groups are unsupported.\n");
-            return RPC_S_CANNOT_SUPPORT;
-        }
         if (item->Flags & ~(RPC_IF_AUTOLISTEN | RPC_IF_ALLOW_LOCAL_ONLY |
                             RPC_IF_ALLOW_CALLBACKS_WITH_NO_AUTH | RPC_IF_SEC_NO_CACHE))
         {
@@ -1303,6 +1407,7 @@ static RPC_STATUS rpc_group_start(struct rpc_interface_group *group)
         iface->MaxCalls = item->MaxCalls;
         iface->MaxRpcSize = item->MaxRpcSize;
         iface->IfCallbackFn = item->IfCallback;
+        iface->group_sd = item->SecurityDescriptor;
         list_add_tail(&group->registrations, &iface->entry);
     }
     if (__builtin_mul_overflow(group->endpoint_count, sizeof(RPC_BINDING_HANDLE), &size) ||

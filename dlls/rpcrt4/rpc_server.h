@@ -80,9 +80,11 @@ typedef struct _RpcServerInterface
    * RpcServerUnregisterIf* know that all calls have finished */
   HANDLE CallsCompletedEvent;
   BOOL Delete; /* delete when the last call finishes */
+  PSECURITY_DESCRIPTOR group_sd;
 } RpcServerInterface;
 
 void RPCRT4_new_client(RpcConnection* conn);
+HANDLE RPCRT4_group_get_client_token(RpcConnection *conn);
 const struct protseq_ops *rpcrt4_get_protseq_ops(const char *protseq);
 
 void RPCRT4_destroy_all_protseqs(void);
