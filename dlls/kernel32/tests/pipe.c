@@ -4465,6 +4465,90 @@ static void test_impersonate_low_client(void)
     FreeSid(low_sid);
 }
 
+/* B147, measured on Windows: a client impersonating below impersonation level gives no context. With dynamic tracking
+ * (or no quality of service) its write fails; with static tracking the write goes and the server's view stays. An
+ * anonymous client's token cannot be opened by the server */
+static void test_impersonate_level_rules(void)
+{
+    static const char name[] = "\\\\.\\pipe\\wine_test_pipe_levels";
+    static const struct { DWORD flags; BOOL write_fails; int level; } tests[] =
+    {
+        { 0, TRUE, SecurityImpersonation },
+        { SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION | SECURITY_CONTEXT_TRACKING, TRUE, SecurityImpersonation },
+        { SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION, FALSE, SecurityImpersonation },
+        { SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION | SECURITY_CONTEXT_TRACKING, TRUE, SecurityIdentification },
+        { SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, FALSE, SecurityIdentification },
+    };
+    SECURITY_IMPERSONATION_LEVEL level;
+    HANDLE server, client, token;
+    char c = 'x', buf[8];
+    DWORD n, err, size;
+    unsigned int i;
+    BOOL ret;
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context("%u", i);
+        server = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1, 64, 64, 0, NULL);
+        client = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, tests[i].flags, NULL);
+        ok(client != INVALID_HANDLE_VALUE, "open failed, error %lu\n", GetLastError());
+        WriteFile(client, &c, 1, &n, NULL);
+        ReadFile(server, buf, 1, &n, NULL);
+
+        ret = ImpersonateSelf(SecurityIdentification);
+        ok(ret, "ImpersonateSelf failed, error %lu\n", GetLastError());
+        SetLastError(0xdeadbeef);
+        ret = WriteFile(client, &c, 1, &n, NULL);
+        err = GetLastError();
+        RevertToSelf();
+        if (tests[i].write_fails)
+            ok(!ret && err == ERROR_BAD_IMPERSONATION_LEVEL, "write: ret %d, error %lu\n", ret, err);
+        else
+        {
+            ok(ret, "write failed, error %lu\n", err);
+            ReadFile(server, buf, 1, &n, NULL);
+        }
+
+        ret = ImpersonateNamedPipeClient(server);
+        ok(ret, "ImpersonateNamedPipeClient failed, error %lu\n", GetLastError());
+        ret = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token);
+        RevertToSelf();
+        ok(ret, "OpenThreadToken failed, error %lu\n", GetLastError());
+        if (ret)
+        {
+            level = -1;
+            GetTokenInformation(token, TokenImpersonationLevel, &level, sizeof(level), &size);
+            ok(level == tests[i].level, "level %d, expected %d\n", level, tests[i].level);
+            CloseHandle(token);
+        }
+        CloseHandle(client);
+        CloseHandle(server);
+        winetest_pop_context();
+    }
+
+    /* anonymous: Windows impersonates a token the server cannot open; Wine does not impersonate */
+    server = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1, 64, 64, 0, NULL);
+    client = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                         SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, NULL);
+    ok(client != INVALID_HANDLE_VALUE, "open failed, error %lu\n", GetLastError());
+    WriteFile(client, &c, 1, &n, NULL);
+    ReadFile(server, buf, 1, &n, NULL);
+    SetLastError(0xdeadbeef);
+    ret = ImpersonateNamedPipeClient(server);
+    err = GetLastError();
+    todo_wine ok(ret, "anonymous: ImpersonateNamedPipeClient failed, error %lu\n", err);
+    if (ret)
+    {
+        SetLastError(0xdeadbeef);
+        ok(!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token) &&
+           GetLastError() == ERROR_CANT_OPEN_ANONYMOUS, "anonymous: OpenThreadToken error %lu\n", GetLastError());
+        RevertToSelf();
+    }
+    else ok(err == ERROR_CANNOT_IMPERSONATE, "anonymous: error %lu\n", err);
+    CloseHandle(client);
+    CloseHandle(server);
+}
+
 /* a pipe's descriptor decides who may open a client end (B159) */
 static void test_pipe_descriptor(void)
 {
@@ -4698,4 +4782,5 @@ START_TEST(pipe)
     test_GetNamedPipeClientComputerName();
     test_pipe_descriptor();
     test_impersonate_low_client();
+    test_impersonate_level_rules();
 }
