@@ -1456,14 +1456,17 @@ static void endpoint_sd_to_pipe(PSECURITY_DESCRIPTOR sd)
     }
     /* B166: a no-write-up label does not keep a caller of lower integrity from connecting to the port (measured:
      * a Low process connects to an endpoint labelled Medium no-write-up), while on the pipe it would refuse the
-     * write data a client opens with */
+     * write data a client opens with. A label of no policy but that one goes (an empty policy counts as
+     * no-write-up), another loses that bit. */
     if (!GetSecurityDescriptorSacl(sd, &present, &dacl, &defaulted) || !present || !dacl) return;
-    for (i = 0; i < dacl->AceCount; i++)
+    for (i = dacl->AceCount; i-- > 0;)
     {
         SYSTEM_MANDATORY_LABEL_ACE *ace;
 
         if (!GetAce(dacl, i, (void **)&ace)) return;
-        if (ace->Header.AceType == SYSTEM_MANDATORY_LABEL_ACE_TYPE) ace->Mask &= ~SYSTEM_MANDATORY_LABEL_NO_WRITE_UP;
+        if (ace->Header.AceType != SYSTEM_MANDATORY_LABEL_ACE_TYPE) continue;
+        if (ace->Mask & ~SYSTEM_MANDATORY_LABEL_NO_WRITE_UP) ace->Mask &= ~SYSTEM_MANDATORY_LABEL_NO_WRITE_UP;
+        else DeleteAce(dacl, i);
     }
 }
 
