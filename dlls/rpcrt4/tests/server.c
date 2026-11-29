@@ -163,6 +163,7 @@ static ctx_handle_t (__cdecl *get_handle)(void);
 static void (__cdecl *get_handle_by_ptr)(ctx_handle_t *r);
 static void (__cdecl *test_handle)(ctx_handle_t ctx_handle);
 static void (__cdecl *test_I_RpcBindingInqLocalClientPID)(unsigned int protseq, RPC_BINDING_HANDLE binding);
+static void (__cdecl *hold_call)(void);
 
 #define SERVER_FUNCTIONS \
     X(int_return) \
@@ -271,7 +272,8 @@ static void (__cdecl *test_I_RpcBindingInqLocalClientPID)(unsigned int protseq, 
     X(get_handle) \
     X(get_handle_by_ptr) \
     X(test_handle) \
-    X(test_I_RpcBindingInqLocalClientPID)
+    X(test_I_RpcBindingInqLocalClientPID) \
+    X(hold_call)
 
 /* type check statements generated in header file */
 fnprintf *p_printf = printf;
@@ -1210,6 +1212,19 @@ void __cdecl s_test_handle(ctx_handle_t ctx_handle)
     ok(ctx_handle == (ctx_handle_t)0xdeadbeef, "Unexpected ctx_handle %p\n", ctx_handle);
 }
 
+/* keeps its connection busy until the client releases it */
+void __cdecl s_hold_call(void)
+{
+    HANDLE held = OpenEventA(EVENT_MODIFY_STATE, FALSE, "wine_rpc_test_held");
+    HANDLE release = OpenEventA(SYNCHRONIZE, FALSE, "wine_rpc_test_release");
+
+    ok(held && release, "events not found, error %lu\n", GetLastError());
+    if (held) SetEvent(held);
+    if (release) ok(!WaitForSingleObject(release, 10000), "not released\n");
+    if (held) CloseHandle(held);
+    if (release) CloseHandle(release);
+}
+
 struct test_thread_params
 {
     unsigned int protseq;
@@ -2135,6 +2150,118 @@ void __cdecl s_authinfo_test(unsigned int protseq, int secure)
     }
 }
 
+static DWORD WINAPI hold_call_thread(void *arg)
+{
+    hold_call();
+    return 0;
+}
+
+/* Context handles belong to an association group. While one connection of a new association is busy with its first
+ * call, a second connection is made: it must join the same group, or a handle made on it is unknown on the first one */
+static void test_assoc_group_concurrent(void)
+{
+    HANDLE held = CreateEventA(NULL, TRUE, FALSE, "wine_rpc_test_held");
+    HANDLE release = CreateEventA(NULL, TRUE, FALSE, "wine_rpc_test_release");
+    ctx_handle_t handle = NULL;
+    HANDLE thread;
+    DWORD code = 0;
+    int i;
+
+    thread = CreateThread(NULL, 0, hold_call_thread, NULL, 0, NULL);
+    ok(!WaitForSingleObject(held, 10000), "the server did not take the held call\n");
+    RpcTryExcept
+    {
+        handle = get_handle();   /* the first connection is busy: this call makes the second one */
+    }
+    RpcExcept(1)
+    {
+        code = RpcExceptionCode();
+    }
+    RpcEndExcept
+    ok(!code, "get_handle raised %lu\n", code);
+    SetEvent(release);
+    ok(!WaitForSingleObject(thread, 10000), "the held call did not return\n");
+    CloseHandle(thread);
+
+    /* both connections are idle; each call uses the handle on one of them */
+    for (i = 0; !code && i < 4; i++)
+    {
+        RpcTryExcept
+        {
+            test_handle(handle);
+        }
+        RpcExcept(1)
+        {
+            code = RpcExceptionCode();
+        }
+        RpcEndExcept
+    }
+    ok(!code, "the handle is unknown on another connection of the association: %lu\n", code);
+    CloseHandle(held);
+    CloseHandle(release);
+}
+
+/* A connection that fails (here: its bind is refused, an interface the server does not have) must not end the
+ * association's group while other connections hold handles in it: a later connection must still join that group */
+static void test_assoc_group_failed_connection(void)
+{
+    static const RPC_CLIENT_INTERFACE unknown_if =
+    {
+        sizeof(RPC_CLIENT_INTERFACE),
+        {{0x2b6c5e0a,0x1d2f,0x4c88,{0x9a,0x41,0x7b,0x0e,0x2d,0x61,0x93,0xc5}},{1,0}},
+        {{0x8a885d04,0x1ceb,0x11c9,{0x9f,0xe8,0x08,0x00,0x2b,0x10,0x48,0x60}},{2,0}},
+    };
+    HANDLE held = CreateEventA(NULL, TRUE, FALSE, "wine_rpc_test_held");
+    HANDLE release = CreateEventA(NULL, TRUE, FALSE, "wine_rpc_test_release");
+    ctx_handle_t handle = NULL;
+    RPC_MESSAGE msg = {0};
+    RPC_STATUS status;
+    HANDLE thread;
+    DWORD code = 0;
+
+    RpcTryExcept
+    {
+        handle = get_handle();   /* the association's first connection, its group */
+    }
+    RpcExcept(1)
+    {
+        code = RpcExceptionCode();
+    }
+    RpcEndExcept
+    ok(!code, "get_handle raised %lu\n", code);
+
+    /* a second connection whose bind is refused */
+    msg.Handle = IMixedServer_IfHandle;
+    msg.RpcInterfaceInformation = (void *)&unknown_if;
+    msg.BufferLength = 4;
+    status = I_RpcGetBuffer(&msg);
+    if (!status)
+    {
+        status = I_RpcSendReceive(&msg);
+        if (!status) I_RpcFreeBuffer(&msg);
+    }
+    ok(status != RPC_S_OK, "a call of an unknown interface succeeded\n");
+
+    /* the first connection is busy: using the handle makes a new connection, which must join the same group */
+    thread = CreateThread(NULL, 0, hold_call_thread, NULL, 0, NULL);
+    ok(!WaitForSingleObject(held, 10000), "the server did not take the held call\n");
+    RpcTryExcept
+    {
+        test_handle(handle);
+    }
+    RpcExcept(1)
+    {
+        code = RpcExceptionCode();
+    }
+    RpcEndExcept
+    ok(!code, "after a failed connection, the handle is unknown on a new connection: %lu\n", code);
+    SetEvent(release);
+    ok(!WaitForSingleObject(thread, 10000), "the held call did not return\n");
+    CloseHandle(thread);
+    CloseHandle(held);
+    CloseHandle(release);
+}
+
 static void test_handle_return(void)
 {
     ctx_handle_t handle, handle2;
@@ -2243,6 +2370,24 @@ client(const char *test)
     test_I_RpcBindingInqLocalClientPID(RPC_PROTSEQ_LRPC, IMixedServer_IfHandle);
     test_is_server_listening(IMixedServer_IfHandle, RPC_S_OK);
 
+    ok(RPC_S_OK == RpcStringFreeA(&binding), "RpcStringFree\n");
+    ok(RPC_S_OK == RpcBindingFree(&IMixedServer_IfHandle), "RpcBindingFree\n");
+  }
+  else if (strcmp(test, "ncalrpc_assoc_group") == 0)
+  {
+    /* a process of its own: the association is new */
+    ok(RPC_S_OK == RpcStringBindingComposeA(NULL, ncalrpc, NULL, guid, NULL, &binding), "RpcStringBindingCompose\n");
+    ok(RPC_S_OK == RpcBindingFromStringBindingA(binding, &IMixedServer_IfHandle), "RpcBindingFromStringBinding\n");
+    test_assoc_group_concurrent();
+    ok(RPC_S_OK == RpcStringFreeA(&binding), "RpcStringFree\n");
+    ok(RPC_S_OK == RpcBindingFree(&IMixedServer_IfHandle), "RpcBindingFree\n");
+  }
+  else if (strcmp(test, "ncalrpc_assoc_group_failed") == 0)
+  {
+    /* a process of its own: the association is new */
+    ok(RPC_S_OK == RpcStringBindingComposeA(NULL, ncalrpc, NULL, guid, NULL, &binding), "RpcStringBindingCompose\n");
+    ok(RPC_S_OK == RpcBindingFromStringBindingA(binding, &IMixedServer_IfHandle), "RpcBindingFromStringBinding\n");
+    test_assoc_group_failed_connection();
     ok(RPC_S_OK == RpcStringFreeA(&binding), "RpcStringFree\n");
     ok(RPC_S_OK == RpcBindingFree(&IMixedServer_IfHandle), "RpcBindingFree\n");
   }
@@ -2395,6 +2540,8 @@ server(void)
   if (ncalrpc_status == RPC_S_OK)
   {
     run_client("ncalrpc_basic");
+    run_client("ncalrpc_assoc_group");
+    run_client("ncalrpc_assoc_group_failed");
 
     /* we don't need to register RPC_C_AUTHN_WINNT for ncalrpc */
     run_client("ncalrpc_secure");
