@@ -4376,20 +4376,20 @@ static void test_GetNamedPipeClientComputerName(void)
 #define SECOND_INSTANCE_DAC    1
 #define SECOND_INSTANCE_ERROR  1000
 
-static void child_second_instance(const char *name)
+static void child_second_instance(const char *name, BOOL dac)
 {
     NTSTATUS (WINAPI *pNtQueryObject)(HANDLE, OBJECT_INFORMATION_CLASS, void *, ULONG, ULONG *);
     OBJECT_BASIC_INFORMATION info;
     HANDLE pipe;
 
     pNtQueryObject = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryObject");
-    pipe = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE, 4, 512, 512, 0, NULL);
+    pipe = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX | (dac ? WRITE_DAC : 0), PIPE_TYPE_MESSAGE, 4, 512, 512, 0, NULL);
     if (pipe == INVALID_HANDLE_VALUE) ExitProcess(SECOND_INSTANCE_ERROR + GetLastError());
     if (pNtQueryObject(pipe, ObjectBasicInformation, &info, sizeof(info), NULL)) ExitProcess(2);
     ExitProcess(info.GrantedAccess & (WRITE_DAC | WRITE_OWNER) ? SECOND_INSTANCE_DAC : SECOND_INSTANCE_NO_DAC);
 }
 
-static DWORD second_instance_child(const char *name)
+static DWORD second_instance_child(const char *name, BOOL dac)
 {
     STARTUPINFOA si = { sizeof(si) };
     PROCESS_INFORMATION pi;
@@ -4397,7 +4397,7 @@ static DWORD second_instance_child(const char *name)
     DWORD code = ~0u;
 
     winetest_get_mainargs(&argv);
-    sprintf(cmd, "\"%s\" pipe secondinstance %s", argv[0], name);
+    sprintf(cmd, "\"%s\" pipe secondinstance %s %s", argv[0], name, dac ? "dac" : "plain");
     if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return code;
     WaitForSingleObject(pi.hProcess, 30000);
     GetExitCodeProcess(pi.hProcess, &code);
@@ -4483,12 +4483,16 @@ static void test_pipe_descriptor(void)
         /* the second instance asks for GENERIC_READ | GENERIC_WRITE (PIPE_ACCESS_DUPLEX), which with
          * FILE_CREATE_PIPE_INSTANCE (FILE_APPEND_DATA) needs FILE_WRITE_EA too (0x14); OW takes away the owner's
          * implicit WRITE_DAC, so the second handle has none */
-        static const struct { const char *sddl; DWORD expect; } instances[] =
+        /* expect: made plainly, and asking for WRITE_DAC too (a handle gets only what it asks for and is granted) */
+        static const struct { const char *sddl; DWORD expect, expect_dac; } instances[] =
         {
-            { "O:%sG:%sD:(A;;GA;;;%s)", SECOND_INSTANCE_DAC },  /* GA holds WRITE_DAC */
+            { "O:%sG:%sD:(A;;GA;;;%s)", SECOND_INSTANCE_NO_DAC, SECOND_INSTANCE_DAC },
             /* read, write data and attributes: no instance */
-            { "O:%sG:%sD:(A;;0x12018b;;;WD)", SECOND_INSTANCE_ERROR + ERROR_ACCESS_DENIED },
-            { "O:%sG:%sD:(A;;0x12018b;;;WD)(A;;0x14;;;%s)(A;;RC;;;OW)", SECOND_INSTANCE_NO_DAC },
+            { "O:%sG:%sD:(A;;0x12018b;;;WD)", SECOND_INSTANCE_ERROR + ERROR_ACCESS_DENIED,
+              SECOND_INSTANCE_ERROR + ERROR_ACCESS_DENIED },
+            /* an instance, but not WRITE_DAC, with which the pipe's descriptor could be rewritten */
+            { "O:%sG:%sD:(A;;0x12018b;;;WD)(A;;0x14;;;%s)(A;;RC;;;OW)", SECOND_INSTANCE_NO_DAC,
+              SECOND_INSTANCE_ERROR + ERROR_ACCESS_DENIED },
         };
         for (i = 0; i < ARRAY_SIZE(instances); i++)
         {
@@ -4502,8 +4506,11 @@ static void test_pipe_descriptor(void)
             server = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE, 4, 512, 512, 0, &sa);
             ok(server != INVALID_HANDLE_VALUE, "CreateNamedPipe failed, error %lu\n", GetLastError());
             /* another process makes the second instance (the first instance's process may always add one) */
-            err = second_instance_child(name);
+            err = second_instance_child(name, FALSE);
             ok(err == instances[i].expect, "second instance: got %lu, expected %lu\n", err, instances[i].expect);
+            err = second_instance_child(name, TRUE);
+            ok(err == instances[i].expect_dac, "second instance with WRITE_DAC: got %lu, expected %lu\n", err,
+               instances[i].expect_dac);
             CloseHandle(server);
             LocalFree(sd);
             winetest_pop_context();
@@ -4565,7 +4572,7 @@ START_TEST(pipe)
     {
         if (!strcmp(argv[2], "secondinstance"))
         {
-            child_second_instance(argv[3]);
+            child_second_instance(argv[3], argc > 4 && !strcmp(argv[4], "dac"));
             return;
         }
         if (!strcmp(argv[2], "writepipe"))
