@@ -126,7 +126,7 @@ static RPC_STATUS rpcrt4_conn_create_pipe(RpcConnection *conn)
  * Not GENERIC_WRITE, whose FILE_APPEND_DATA bit is FILE_CREATE_PIPE_INSTANCE: an endpoint's default descriptor grants
  * Everyone 0x12019b, read and write without that bit, as Windows' does for ncacn_np, and an ncalrpc endpoint's
  * descriptor grants these for the port's connect right */
-#define NCALRPC_CLIENT_ACCESS (FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES)
+#define RPC_PIPE_CLIENT_ACCESS (FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES)
 
 static RPC_STATUS rpcrt4_conn_open_pipe(RpcConnection *Connection, LPCSTR pname, BOOL wait, DWORD access)
 {
@@ -218,7 +218,7 @@ static RPC_STATUS rpcrt4_ncalrpc_open(RpcConnection* Connection)
     return RPC_S_OK;
 
   pname = ncalrpc_pipe_name(Connection->Endpoint);
-  r = rpcrt4_conn_open_pipe(Connection, pname, TRUE, NCALRPC_CLIENT_ACCESS);
+  r = rpcrt4_conn_open_pipe(Connection, pname, TRUE, RPC_PIPE_CLIENT_ACCESS);
   I_RpcFree(pname);
 
   return r;
@@ -289,7 +289,7 @@ static RPC_STATUS rpcrt4_ncacn_np_open(RpcConnection* Connection)
     return RPC_S_OK;
 
   pname = ncacn_pipe_name(Connection->Endpoint);
-  r = rpcrt4_conn_open_pipe(Connection, pname, FALSE, NCALRPC_CLIENT_ACCESS);
+  r = rpcrt4_conn_open_pipe(Connection, pname, FALSE, RPC_PIPE_CLIENT_ACCESS);
   I_RpcFree(pname);
 
   return r;

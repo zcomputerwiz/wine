@@ -1437,22 +1437,43 @@ static void rpc_group_stop(struct rpc_interface_group *group)
  * copy), the port's connect right (1) also grants the pipe rights an ncalrpc client opens with, and so do the generic
  * rights whose port mapping includes it (read, write, all), so that the descriptor admits and refuses the callers it
  * does on Windows (measured: 1, GENERIC_READ and GENERIC_READ | GENERIC_WRITE connect; READ_CONTROL alone does not).
- * The SACL's label loses its no-write-up (below). */
-static void endpoint_sd_to_pipe(PSECURITY_DESCRIPTOR sd)
+ * A port has no instances and nobody but its owner changes it, while a pipe does: an allow ACE's generic rights are
+ * mapped to file rights and lose FILE_CREATE_PIPE_INSTANCE, WRITE_DAC and WRITE_OWNER, except the creator's (its own
+ * SID or OWNER RIGHTS). Otherwise "Everyone: all", common for an ALPC port, would let any process add an instance,
+ * take the next client and impersonate it, or rewrite the descriptor to that end. The creator adds instances as a
+ * pipe's creator (named_pipe.c) and, as owner, keeps changing the descriptor. The SACL's label loses its no-write-up
+ * (below). */
+static void endpoint_sd_to_pipe(PSECURITY_DESCRIPTOR sd, PSID creator)
 {
+    static const DWORD creator_only = FILE_CREATE_PIPE_INSTANCE | WRITE_DAC | WRITE_OWNER;
+    static GENERIC_MAPPING file_mapping = { FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE,
+                                            FILE_ALL_ACCESS };
+    BYTE owner_rights[SECURITY_MAX_SID_SIZE];
+    DWORD i, size = sizeof(owner_rights);
     BOOL present, defaulted;
     PACL dacl;
-    DWORD i;
 
     if (!sd || !GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted) || !present || !dacl) return;
+    CreateWellKnownSid(WinCreatorOwnerRightsSid, NULL, owner_rights, &size);
     for (i = 0; i < dacl->AceCount; i++)
     {
         ACCESS_ALLOWED_ACE *ace;
+        DWORD mask;
 
         if (!GetAce(dacl, i, (void **)&ace)) return;
         if (ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE && ace->Header.AceType != ACCESS_DENIED_ACE_TYPE) continue;
-        if (ace->Mask & (1 | GENERIC_READ | GENERIC_WRITE | GENERIC_ALL))
-            ace->Mask |= FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES;
+        mask = ace->Mask;
+        if (mask & (1 | GENERIC_READ | GENERIC_WRITE | GENERIC_ALL))
+            mask |= FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES;
+        if (ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE)
+        {
+            PSID sid = &ace->SidStart;
+
+            MapGenericMask(&mask, &file_mapping);
+            mask &= ~(GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE | GENERIC_ALL);
+            if (!(creator && EqualSid(sid, creator)) && !EqualSid(sid, (PSID)owner_rights)) mask &= ~creator_only;
+        }
+        ace->Mask = mask;
     }
     /* B166: a no-write-up label does not keep a caller of lower integrity from connecting to the port (measured:
      * a Low process connects to an endpoint labelled Medium no-write-up), while on the pipe it would refuse the
@@ -1474,7 +1495,8 @@ static void endpoint_sd_to_pipe(PSECURITY_DESCRIPTOR sd)
  * descriptor as given (ncacn_np) or with the port rights mapped (ncalrpc); without one, the one Windows' runtime
  * gives an ncacn_np endpoint (measured): Everyone and Anonymous 0x12019b (read and write, not FILE_APPEND_DATA, so
  * nobody else adds instances), the creator full access. An ncalrpc endpoint gets it too: on Windows any caller
- * connects to one without a descriptor, and 0x12019b holds the rights an ncalrpc client opens with. */
+ * connects to one without a descriptor, and 0x12019b holds the rights an ncalrpc client opens with. The creator is the
+ * user of the thread's token when it impersonates, else of the process's (unmeasured which Windows takes). */
 static RPC_STATUS make_endpoint_sd(const char *protseq, PSECURITY_DESCRIPTOR source, PSECURITY_DESCRIPTOR *sd)
 {
     BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
@@ -1483,25 +1505,23 @@ static RPC_STATUS make_endpoint_sd(const char *protseq, PSECURITY_DESCRIPTOR sou
     RPC_STATUS status;
     HANDLE token;
     DWORD size;
+    BOOL ok;
 
     *sd = NULL;
     if (strcmp(protseq, "ncalrpc") && strcmp(protseq, "ncacn_np")) return RPC_S_OK;
+    if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token) &&
+        !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return GetLastError();
+    ok = GetTokenInformation(token, TokenUser, buffer, sizeof(buffer), &size);
+    status = ok ? RPC_S_OK : GetLastError();
+    CloseHandle(token);
+    if (!ok) return status;
     if (source)
     {
         if ((status = copy_group_sd(source, sd))) return status;
-        if (!strcmp(protseq, "ncalrpc")) endpoint_sd_to_pipe(*sd);
+        if (!strcmp(protseq, "ncalrpc")) endpoint_sd_to_pipe(*sd, ((TOKEN_USER *)buffer)->User.Sid);
         return RPC_S_OK;
     }
-    if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token) &&
-        !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return GetLastError();
-    if (!GetTokenInformation(token, TokenUser, buffer, sizeof(buffer), &size) ||
-        !ConvertSidToStringSidW(((TOKEN_USER *)buffer)->User.Sid, &user))
-    {
-        status = GetLastError();
-        CloseHandle(token);
-        return status;
-    }
-    CloseHandle(token);
+    if (!ConvertSidToStringSidW(((TOKEN_USER *)buffer)->User.Sid, &user)) return GetLastError();
     swprintf(sddl, ARRAY_SIZE(sddl), L"D:(A;;0x12019b;;;WD)(A;;0x12019b;;;AN)(A;;FA;;;%s)", user);
     LocalFree(user);
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &built, NULL))
