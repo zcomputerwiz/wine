@@ -954,6 +954,7 @@ void session0_init( int server_mode )
 {
     x_init();  /* X0: this server's epoch, before any link */
     x_process_init();  /* X3: processes for session 0's callers (refused by session 0 itself as owner) */
+    x_section_init();  /* X5: global sections (served by session 0 only) */
     if (server_mode)
     {
         session0_server = 1;

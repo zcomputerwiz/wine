@@ -259,6 +259,45 @@ struct object *get_directory_obj( struct process *process, obj_handle_t handle )
 
 /* Global initialization */
 
+/* X5 (M1): the global \BaseNamedObjects (session 0's in session 0, this server's own in a user's server) */
+static struct directory *bno_global_dir;
+
+/* X5 (M1): does the name (root, name, attr) resolve to an object directly in the global \BaseNamedObjects, through
+ * any alias (Global, \Sessions\N\BaseNamedObjects\Global, a handle to the directory itself)? 1 with *leaf the name
+ * relative to it (the last component of name, pointing into it), whether or not such an object exists here; 0
+ * otherwise. The error is left as it was. */
+int global_bno_name( struct object *root, struct unicode_str name, unsigned int attr, struct unicode_str *leaf )
+{
+    unsigned int error = get_error();
+    struct unicode_str left;
+    struct object *obj;
+    data_size_t i;
+    int ret = 0;
+
+    if (!bno_global_dir || !name.len) return 0;
+    if (!(obj = lookup_named_object( root, name, attr, &left )))
+    {
+        set_error( error );
+        return 0;
+    }
+    if (obj == &bno_global_dir->obj) ret = left.len != 0;  /* not here: the rest must be one component */
+    else if (!left.len && obj->name && obj->name->parent == &bno_global_dir->obj) ret = 1;  /* here (a local one) */
+    release_object( obj );
+    set_error( error );
+    if (!ret) return 0;
+    for (i = name.len / sizeof(WCHAR); i > 0; i--) if (name.str[i - 1] == '\\') break;
+    leaf->str = name.str + i;
+    leaf->len = name.len - i * sizeof(WCHAR);
+    for (i = 0; i < leaf->len / sizeof(WCHAR); i++) if (leaf->str[i] == '\\') return 0;
+    return leaf->len != 0;
+}
+
+/* X5: the global \BaseNamedObjects directory (a reference), as a root for an open or creation in it */
+struct object *get_global_bno_directory(void)
+{
+    return bno_global_dir ? grab_object( bno_global_dir ) : NULL;
+}
+
 static void create_session( unsigned int id )
 {
     /* directories */
@@ -295,6 +334,7 @@ static void create_session( unsigned int id )
     if (!id)
     {
         dir_bno_global = create_directory( &root_directory->obj, dir_bno_str, OBJ_PERMANENT, HASH_SIZE, NULL );
+        bno_global_dir = dir_bno_global;  /* permanent */
         dir_sessions   = create_directory( &root_directory->obj, dir_sessions_str, OBJ_PERMANENT, HASH_SIZE, NULL );
         dir_bnolinks   = create_directory( &dir_sessions->obj, dir_bnolinks_str, OBJ_PERMANENT, HASH_SIZE, NULL );
         release_object( dir_bno_global );

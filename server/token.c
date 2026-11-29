@@ -3569,3 +3569,28 @@ DECL_HANDLER(get_token_package)
     }
     release_object( token );
 }
+
+/* X5 (docs/SESSION0_CROSS_SERVER.md, C3): may token create an object with the descriptor sd? A given owner must be
+ * the token's user or one of its enabled, not deny-only groups (owner_allowed); a mandatory label above the token's
+ * integrity needs SeRelabelPrivilege. Wine checks neither when it creates an object locally (a known gap); session 0
+ * checks both for a creation a session asks for. */
+int token_sd_creation_allowed( struct token *token, const struct security_descriptor *sd )
+{
+    static const struct luid SeRelabelPrivilege = { 32, 0 };
+    const struct ace *ace;
+    const struct acl *sacl;
+    unsigned int i;
+    int present;
+
+    if (sd->owner_len && !owner_allowed( token, sd_get_owner( sd ))) return 0;
+    if (!(sacl = sd_get_sacl( sd, &present )) || !present) return 1;
+    for (i = 0, ace = ace_first( sacl ); i < sacl->count; i++, ace = ace_next( ace ))
+    {
+        const struct sid *sid = (const struct sid *)(ace + 1);
+
+        if (ace->type != SYSTEM_MANDATORY_LABEL_ACE_TYPE || !sid->sub_count) continue;
+        if (sid->sub_auth[sid->sub_count - 1] > token->integrity_rid &&
+            !token_has_privilege( token, SeRelabelPrivilege )) return 0;
+    }
+    return 1;
+}

@@ -180,6 +180,7 @@ extern struct security_descriptor *pipe_client_sd( struct object *obj );
 extern const struct luid SeAssignPrimaryTokenPrivilege;
 extern const struct luid SeTcbPrivilege;
 extern int token_has_privilege( struct token *token, struct luid priv );
+extern int token_sd_creation_allowed( struct token *token, const struct security_descriptor *sd );
 extern unsigned int token_check_assign_primary( struct token *token );
 struct fd;
 extern int token_package_pending( const struct token *token );

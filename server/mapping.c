@@ -48,6 +48,7 @@
 #include "request.h"
 #include "security.h"
 #include "sysrun.h"
+#include "session0.h"
 
 /* list of memory ranges, used to store committed info */
 struct ranges
@@ -139,6 +140,13 @@ struct mapping
     void                *ver_res;    /* version resource (for PE image mapping) */
     data_size_t          exp_len;    /* length of export name (for PE image mapping) */
     data_size_t          ver_len;    /* length of version resource (for PE image mapping) */
+    int                  global;     /* X5: session 0's anonymous section in \BaseNamedObjects (a sealed backing) */
+    int                  charged;    /* X5: counted against charge_uid's cap (made for a session) */
+    uid_t                charge_uid;
+    WCHAR               *remote_name;     /* X5, a holder's: the section's full name at session 0 (queries only) */
+    data_size_t          remote_name_len;
+    void               (*remote_destroy)( void *ctx );  /* X5, a holder's: releases its reference */
+    void                *remote_ctx;
 };
 
 struct mapping_init_data
@@ -147,6 +155,9 @@ struct mapping_init_data
     unsigned int flags;
     unsigned int file_access;
     struct fd   *fd;
+    int          global;     /* X5: anonymous, in \BaseNamedObjects in session 0: the sealed backing */
+    int          remote;     /* X5: a holder's section: backing_fd is the backing session 0 sent (taken) */
+    int          backing_fd;
 };
 
 static void mapping_dump( struct object *obj, int verbose );
@@ -155,14 +166,17 @@ static struct fd *mapping_get_fd( struct object *obj );
 static void mapping_destroy( struct object *obj );
 static enum server_fd_type mapping_get_fd_type( struct fd *fd );
 
+static WCHAR *mapping_get_full_name( struct object *obj, data_size_t max, data_size_t *ret_len );
+
 static const struct object_ops mapping_ops =
 {
-    .size    = sizeof(struct mapping),
-    .type    = &mapping_type,
-    .dump    = mapping_dump,
-    .init    = mapping_init,
-    .get_fd  = mapping_get_fd,
-    .destroy = mapping_destroy,
+    .size          = sizeof(struct mapping),
+    .type          = &mapping_type,
+    .dump          = mapping_dump,
+    .init          = mapping_init,
+    .get_fd        = mapping_get_fd,
+    .get_full_name = mapping_get_full_name,
+    .destroy       = mapping_destroy,
 };
 
 static const struct fd_ops mapping_fd_ops =
@@ -338,6 +352,38 @@ static int check_current_dir_for_exec(void)
     close( fd );
     unlink( tmpfn );
     return (ret != MAP_FAILED);
+}
+
+/* X5 (M4): the backing of a global section in session 0, which may be sent to other servers: a memfd of exactly the
+ * (page-rounded) size, mode 0600 (session 0's account only: no other account reopens it through /proc/<pid>/fd),
+ * sealed against growing and shrinking with its seals locked. MFD_NOEXEC_SEAL only stops execve and chmod +x of it;
+ * no executable mapping across servers is a rule of the section's rights (SECTION_MAP_EXECUTE never granted). */
+static int create_global_backing( file_pos_t size )
+{
+#if defined(HAVE_MEMFD_CREATE) && defined(MFD_ALLOW_SEALING) && defined(F_ADD_SEALS)
+    int fd;
+
+#ifdef MFD_NOEXEC_SEAL
+    if ((fd = memfd_create( "wine-global-section", MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL )) == -1)
+#endif
+        fd = memfd_create( "wine-global-section", MFD_CLOEXEC | MFD_ALLOW_SEALING );
+    if (fd == -1)
+    {
+        file_set_error();
+        return -1;
+    }
+    if (ftruncate( fd, size ) == -1 || fchmod( fd, 0600 ) == -1 ||
+        fcntl( fd, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL ) == -1)
+    {
+        file_set_error();
+        close( fd );
+        return -1;
+    }
+    return fd;
+#else
+    set_error( STATUS_NOT_SUPPORTED );
+    return -1;
+#endif
 }
 
 /* create a temp file for anonymous mappings */
@@ -1112,7 +1158,22 @@ static bool mapping_init( struct object *obj, const void *init_data )
     mapping->ver_res     = NULL;
     mapping->exp_len     = 0;
     mapping->ver_len     = 0;
+    mapping->global      = 0;
+    mapping->charged     = 0;
+    mapping->charge_uid  = 0;
+    mapping->remote_name = NULL;
+    mapping->remote_name_len = 0;
+    mapping->remote_destroy = NULL;
+    mapping->remote_ctx  = NULL;
 
+    if (data->remote)
+    {
+        /* X5: a holder's section: the backing session 0 sent (its size and flags are the owner's) */
+        if (!(mapping->fd = create_anonymous_fd( &mapping_fd_ops, data->backing_fd, &mapping->obj,
+                                                 FILE_SYNCHRONOUS_IO_NONALERT ))) return false;
+        allow_fd_caching( mapping->fd );
+        return true;
+    }
     if (data->fd)
     {
         const unsigned int sharing = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
@@ -1167,9 +1228,17 @@ static bool mapping_init( struct object *obj, const void *init_data )
             set_error( STATUS_INVALID_PARAMETER );
             return false;
         }
-        if ((data->flags & SEC_RESERVE) && !(mapping->committed = create_ranges())) return false;
+        if (data->global)
+        {
+            /* X5: a SEC_RESERVE section that may be shared across servers is committed whole, for every mapper
+             * (session 0's processes too, the review's clarification): commit state cannot follow it to a holder */
+            mapping->global = 1;
+            if (mapping->flags & SEC_RESERVE) mapping->flags = (mapping->flags & ~SEC_RESERVE) | SEC_COMMIT;
+        }
+        else if ((data->flags & SEC_RESERVE) && !(mapping->committed = create_ranges())) return false;
         mapping->size = round_size( mapping->size, page_mask );
-        if ((unix_fd = create_temp_file( mapping->size )) == -1) goto error;
+        if ((unix_fd = data->global ? create_global_backing( mapping->size )
+                                    : create_temp_file( mapping->size )) == -1) goto error;
         if (!(mapping->fd = create_anonymous_fd( &mapping_fd_ops, unix_fd, &mapping->obj,
                                                  FILE_SYNCHRONOUS_IO_NONALERT ))) goto error;
         allow_fd_caching( mapping->fd );
@@ -1285,6 +1354,99 @@ static void mapping_destroy( struct object *obj )
     if (mapping->shared) release_object( mapping->shared );
     free( mapping->exp_name );
     free( mapping->ver_res );
+    /* X5: the creator's cap is charged until session 0 destroys the section (not when its session ends) */
+    if (mapping->charged) x_section_uncharge( mapping->charge_uid, mapping->size );
+    if (mapping->remote_destroy) mapping->remote_destroy( mapping->remote_ctx );
+    free( mapping->remote_name );
+}
+
+/* X5: a holder's section answers name queries with its name at session 0 (it is not linked into a directory here) */
+static WCHAR *mapping_get_full_name( struct object *obj, data_size_t max, data_size_t *ret_len )
+{
+    struct mapping *mapping = (struct mapping *)obj;
+    WCHAR *ret;
+
+    if (!mapping->remote_name) return default_get_full_name( obj, max, ret_len );
+    if (!(ret = memdup( mapping->remote_name, mapping->remote_name_len ))) return NULL;
+    *ret_len = mapping->remote_name_len;
+    if (*ret_len > max) set_error( STATUS_INFO_LENGTH_MISMATCH );
+    return ret;
+}
+
+/* X5 (M4), session 0: create, or open the existing, anonymous section name in the global \BaseNamedObjects (the
+ * sealed backing; SEC_RESERVE committed whole); *created says which. NULL with the error set (a name of another type:
+ * STATUS_OBJECT_TYPE_MISMATCH) */
+struct object *x_create_global_section( const struct unicode_str *name, unsigned int attr, mem_size_t size,
+                                        unsigned int flags, int *created )
+{
+    struct mapping_init_data data = { .size = size, .flags = flags, .file_access = FILE_READ_DATA | FILE_WRITE_DATA,
+                                      .global = 1 };
+    struct object_params params = { .ops = &mapping_ops, .name = *name, .attr = attr | OBJ_OPENIF,
+                                    .init_data = &data };
+    struct object *obj;
+
+    if (!size || (flags & ~(SEC_COMMIT | SEC_RESERVE)) || !(flags & (SEC_COMMIT | SEC_RESERVE)))
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return NULL;
+    }
+    if (!(params.root = get_global_bno_directory())) return NULL;
+    obj = create_named_object( &params );
+    *created = obj && get_error() != STATUS_OBJECT_NAME_EXISTS;
+    release_object( params.root );
+    return obj;
+}
+
+/* X5, session 0: the section name in the global \BaseNamedObjects; NULL with the error set */
+struct object *x_open_global_section( const struct unicode_str *name, unsigned int attr )
+{
+    struct object_params params = { .ops = &mapping_ops, .name = *name, .attr = attr };
+    struct object *obj;
+
+    if (!(params.root = get_global_bno_directory())) return NULL;
+    obj = open_named_object( &params );
+    release_object( params.root );
+    return obj;
+}
+
+/* X5, session 0: a section that may be sent across servers (anonymous, with the sealed backing): 1 with its backing
+ * (this server's descriptor, not a copy), size and flags; 0 for a file-backed, image or other section */
+int x_section_backing( struct object *obj, int *unix_fd, mem_size_t *size, unsigned int *flags )
+{
+    struct mapping *mapping = (struct mapping *)obj;
+
+    if (obj->ops != &mapping_ops || !mapping->global || !mapping->fd) return 0;
+    if ((*unix_fd = get_unix_fd( mapping->fd )) == -1) return 0;
+    *size = mapping->size;
+    *flags = mapping->flags;
+    return 1;
+}
+
+/* X5, session 0: the section made for a session counts against its creator's cap until it is destroyed */
+void x_section_set_charge( struct object *obj, uid_t uid )
+{
+    struct mapping *mapping = (struct mapping *)obj;
+
+    mapping->charged = 1;
+    mapping->charge_uid = uid;
+}
+
+/* X5, a holder: a section over the backing session 0 sent (taken), unnamed here, its name at session 0 kept for
+ * queries; destroy(ctx) runs when it goes (it releases the reference). NULL with the error set (fd closed) */
+struct object *x_create_remote_section( int fd, mem_size_t size, unsigned int flags, const WCHAR *name,
+                                        data_size_t name_len, void (*destroy)( void *ctx ), void *ctx )
+{
+    struct mapping_init_data data = { .size = size, .flags = flags, .remote = 1, .backing_fd = fd };
+    struct object_params params = { .ops = &mapping_ops, .init_data = &data };
+    struct mapping *mapping;
+
+    if (!(mapping = create_named_object( &params ))) return NULL;
+    mapping->size = size;
+    mapping->flags = flags;
+    if (name_len && (mapping->remote_name = memdup( name, name_len ))) mapping->remote_name_len = name_len;
+    mapping->remote_destroy = destroy;
+    mapping->remote_ctx = ctx;
+    return &mapping->obj;
 }
 
 static enum server_fd_type mapping_get_fd_type( struct fd *fd )
@@ -1562,11 +1724,19 @@ struct object *create_user_data_mapping( struct object *root, struct unicode_str
 }
 
 /* create a file mapping */
+/* X5: may the caller (its thread's token when impersonating, else its process's) create global objects? */
+static int caller_has_create_global(void)
+{
+    struct token *token = current->token ? current->token : current->process->token;
+    return token_has_privilege( token, SeCreateGlobalPrivilege );
+}
+
 DECL_HANDLER(create_mapping)
 {
     struct file *file = NULL;
     struct mapping_init_data data = { .size = req->size, .file_access = req->file_access };
     struct object_params params = { .ops = &mapping_ops, .access = req->access, .init_data = &data };
+    struct unicode_str leaf;
 
     if (!get_req_object_attributes( &params )) return;
 
@@ -1574,6 +1744,32 @@ DECL_HANDLER(create_mapping)
     {
         if (params.root) release_object( params.root );
         return;
+    }
+    /* X5 (docs/SESSION0_CROSS_SERVER.md, M1 and M4): a name in the global \BaseNamedObjects */
+    if ((session0_server || session0_client) && global_bno_name( params.root, params.name, params.attr, &leaf ))
+    {
+        if (session0_server) data.global = !req->file_handle;  /* any may be opened across servers later */
+        else if (!req->file_handle)
+        {
+            /* a session's: session 0's, created there for this caller (ntdll waits for the call) */
+            x_create_mapping_remote( &leaf, req->access, params.attr, req->size,
+                                     (req->file_access & FILE_EXECUTE) ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE,
+                                     data.flags, params.sd, &reply->handle );
+            if (params.root) release_object( params.root );
+            return;
+        }
+        else if (!caller_has_create_global())
+        {
+            /* C2: a file-backed one stays local, but only for a caller that may create global objects at all */
+            set_error( STATUS_ACCESS_DENIED );
+            if (params.root) release_object( params.root );
+            return;
+        }
+        else
+        {
+            static int warned;
+            if (!warned++) fprintf( stderr, "x5: FIXME: a file-backed global section stays in this session\n" );
+        }
     }
     if (req->file_handle)
     {
@@ -1595,8 +1791,37 @@ DECL_HANDLER(create_mapping)
 /* open a handle to a mapping */
 DECL_HANDLER(open_mapping)
 {
+    struct unicode_str name = get_req_unicode_str(), leaf;
+    struct object *root = NULL;
+
+    /* X5 (M1): in a session's server, a name in the global \BaseNamedObjects is session 0's (then this session's own
+     * directory, for a file-backed section a privileged caller made here, when session 0 has no such name) */
+    if (session0_client && name.len && (!req->rootdir || (root = get_directory_obj( current->process, req->rootdir ))))
+    {
+        int global = global_bno_name( root, name, req->attributes, &leaf );
+
+        if (root) release_object( root );
+        if (global)
+        {
+            x_open_mapping_remote( &leaf, req->access, req->attributes, &reply->handle );
+            return;
+        }
+    }
+    clear_error();
     reply->handle = open_object( current->process, req->rootdir, req->access,
-                                 &mapping_ops, get_req_unicode_str(), req->attributes );
+                                 &mapping_ops, name, req->attributes );
+}
+
+/* X5: the local fallback of a remote open: the section leaf in this server's global \BaseNamedObjects */
+obj_handle_t x_open_local_global_section( const struct unicode_str *leaf, unsigned int access, unsigned int attr )
+{
+    struct object *obj = x_open_global_section( leaf, attr );
+    obj_handle_t handle;
+
+    if (!obj) return 0;
+    handle = alloc_handle( current->process, obj, access, attr );
+    release_object( obj );
+    return handle;
 }
 
 /* get a mapping information */
