@@ -801,7 +801,6 @@ static void test_DispatcherQueue_Statics(void)
     IActivationFactory_Release( factory );
 }
 
-/* Wine only: with the experimental flag unset the controller is the earlier stub and the queue class is not served. */
 static DWORD WINAPI get_queue_thread( void *arg )
 {
     HRESULT (WINAPI *pGetDispatcherQueueForCurrentThread)( IDispatcherQueue ** ) = arg;
@@ -843,13 +842,6 @@ static void test_GetDispatcherQueueForCurrentThread(void)
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     if (FAILED(hr)) return;
     hr = IDispatcherQueueController_get_DispatcherQueue( controller, &controller_queue );
-    if (hr == E_NOTIMPL)
-    {
-        /* Wine with the experimental queue off creates no queue (test_experimental_off) */
-        skip( "the DispatcherQueue is off.\n" );
-        IDispatcherQueueController_Release( controller );
-        return;
-    }
     ok( hr == S_OK, "got hr %#lx.\n", hr );
 
     /* then the controller's queue, with a reference for the caller */
@@ -878,70 +870,9 @@ static void test_GetDispatcherQueueForCurrentThread(void)
     IDispatcherQueueController_Release( controller );
 }
 
-static void test_experimental_off(void)
-{
-    static const WCHAR *dispatcher_queue_controller_statics_name = L"Windows.System.DispatcherQueueController";
-    static const WCHAR *dispatcher_queue_statics_name = L"Windows.System.DispatcherQueue";
-    IDispatcherQueueControllerStatics *statics = NULL;
-    IDispatcherQueueController *controller = NULL;
-    struct DispatcherQueueOptions options = { 0 };
-    IActivationFactory *factory = NULL;
-    IDispatcherQueue *queue = NULL;
-    WCHAR saved[256];
-    HSTRING str = NULL;
-    DWORD len;
-    HRESULT hr;
-
-    if (strcmp( winetest_platform, "wine" ))
-    {
-        skip( "the experimental flag exists only in Wine.\n" );
-        return;
-    }
-
-    len = GetEnvironmentVariableW( L"WINE_EXPERIMENTAL", saved, ARRAY_SIZE(saved) );
-    SetEnvironmentVariableW( L"WINE_EXPERIMENTAL", NULL );
-
-    hr = WindowsCreateString( dispatcher_queue_statics_name, wcslen( dispatcher_queue_statics_name ), &str );
-    ok( hr == S_OK, "got hr %#lx.\n", hr );
-    hr = RoGetActivationFactory( str, &IID_IActivationFactory, (void **)&factory );
-    WindowsDeleteString( str );
-    ok( hr == CLASS_E_CLASSNOTAVAILABLE, "got hr %#lx.\n", hr );
-    if (SUCCEEDED(hr)) IActivationFactory_Release( factory );
-
-    hr = WindowsCreateString( dispatcher_queue_controller_statics_name, wcslen( dispatcher_queue_controller_statics_name ), &str );
-    ok( hr == S_OK, "got hr %#lx.\n", hr );
-    hr = RoGetActivationFactory( str, &IID_IDispatcherQueueControllerStatics, (void **)&statics );
-    WindowsDeleteString( str );
-    ok( hr == S_OK, "got hr %#lx.\n", hr );
-    if (SUCCEEDED(hr))
-    {
-        hr = IDispatcherQueueControllerStatics_CreateOnDedicatedThread( statics, &controller );
-        ok( hr == E_NOTIMPL, "got hr %#lx.\n", hr );
-        IDispatcherQueueControllerStatics_Release( statics );
-    }
-
-    options.dwSize = sizeof( options );
-    options.threadType = DQTYPE_THREAD_CURRENT;
-    options.apartmentType = DQTAT_COM_NONE;
-    hr = CreateDispatcherQueueController( options, (PDISPATCHERQUEUECONTROLLER *)&controller );
-    ok( hr == S_OK, "got hr %#lx.\n", hr );
-    if (SUCCEEDED(hr))
-    {
-        hr = IDispatcherQueueController_get_DispatcherQueue( controller, &queue );
-        ok( hr == E_NOTIMPL, "got hr %#lx.\n", hr );
-        IDispatcherQueueController_Release( controller );
-    }
-
-    SetEnvironmentVariableW( L"WINE_EXPERIMENTAL", len ? saved : NULL );
-}
-
 START_TEST(coremessaging)
 {
     HRESULT hr;
-
-    /* Wine's DispatcherQueue is experimental and off by default; Windows ignores the variable. */
-    if (!GetEnvironmentVariableW( L"WINE_EXPERIMENTAL", NULL, 0 ))
-        SetEnvironmentVariableW( L"WINE_EXPERIMENTAL", L"dispatcherqueue" );
 
     hr = RoInitialize( RO_INIT_MULTITHREADED );
     ok( hr == S_OK, "RoInitialize failed, hr %#lx\n", hr );
@@ -950,7 +881,6 @@ START_TEST(coremessaging)
     test_DispatcherQueueController_Statics();
     test_DispatcherQueue_Statics();
     test_GetDispatcherQueueForCurrentThread();
-    test_experimental_off();
 
     RoUninitialize();
 }

@@ -22,16 +22,7 @@
 #include "objbase.h"
 
 #include "wine/list.h"
-#include "wine/experimental.h"
-
 WINE_DEFAULT_DEBUG_CHANNEL(messaging);
-
-/* The queue is experimental and off by default: WINE_EXPERIMENTAL=dispatcherqueue (wine/experimental.h) turns it
- * on. Without it the controller is the earlier stub and the DispatcherQueue class is not served. */
-BOOL dispatcher_queue_enabled(void)
-{
-    return __wine_experimental_enabled( L"dispatcherqueue" );
-}
 
 /* A queue belongs to one thread and runs its work from that thread's message loop, through a message-only window.
  * Work can be queued from any thread; the window, the timers and the shutdown live on the queue's thread. */
@@ -1328,8 +1319,8 @@ static HRESULT WINAPI dispatcher_queue_statics_GetForCurrentThread( IDispatcherQ
 /***********************************************************************
  *      GetDispatcherQueueForCurrentThread (coremessaging.@)
  *
- * Undocumented. The calling thread's DispatcherQueue with a reference for the caller, or NULL with S_OK when the thread has none
- * (also with the experimental queue off, which creates none), as DispatcherQueue.GetForCurrentThread. Measured on Windows 11
+ * Undocumented. The calling thread's DispatcherQueue with a reference for the caller, or NULL with S_OK when the thread has none,
+ * as DispatcherQueue.GetForCurrentThread. Measured on Windows 11
  * (gdq-probe.cpp of WineExplorer); the Windows App SDK calls it when it builds a menu flyout's backdrop.
  */
 HRESULT WINAPI GetDispatcherQueueForCurrentThread( IDispatcherQueue **result )
