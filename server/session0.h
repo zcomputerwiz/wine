@@ -84,6 +84,7 @@ extern int session0_id_owner( unsigned int id, unsigned int *pid, unsigned long 
 struct x_rproc;
 struct get_process_info_reply;
 extern void x_process_init(void);
+extern void x_section_init(void);
 extern void x_process_ended( struct process *process );
 extern int x_open_remote_process( process_id_t pid, unsigned int access, unsigned int attributes,
                                   obj_handle_t *handle );

@@ -3052,6 +3052,22 @@ struct x_process_result_reply
 };
 
 
+/* WineExplorer X5 (M1, C1): in a session's server, a creation or open of a name in the global \BaseNamedObjects (one
+   of M1's routed types: X5 the section) answers STATUS_PENDING with a call in its handle; once the call is signaled,
+   this gives the object's handle (STATUS_OBJECT_NAME_EXISTS when a creation opened the existing one) or the error */
+struct x_object_result_request
+{
+    struct request_header __header;
+    obj_handle_t call;
+};
+struct x_object_result_reply
+{
+    struct reply_header __header;
+    obj_handle_t handle;
+    char __pad_12[4];
+};
+
+
 /* WineExplorer X4 (M3): in session 0, a read of a session's process's memory or its token, after the ordinary request
    gave STATUS_NOT_SUPPORTED for the remote handle: the call, then x_process_result */
 struct x_process_call_request
@@ -6957,6 +6973,7 @@ enum request
     REQ_accounts_forward,
     REQ_accounts_result,
     REQ_x_process_result,
+    REQ_x_object_result,
     REQ_x_process_call,
     REQ_set_registry_relay,
     REQ_relay_registry_notification,
@@ -7304,6 +7321,7 @@ union generic_request
     struct accounts_forward_request accounts_forward_request;
     struct accounts_result_request accounts_result_request;
     struct x_process_result_request x_process_result_request;
+    struct x_object_result_request x_object_result_request;
     struct x_process_call_request x_process_call_request;
     struct set_registry_relay_request set_registry_relay_request;
     struct relay_registry_notification_request relay_registry_notification_request;
@@ -7649,6 +7667,7 @@ union generic_reply
     struct accounts_forward_reply accounts_forward_reply;
     struct accounts_result_reply accounts_result_reply;
     struct x_process_result_reply x_process_result_reply;
+    struct x_object_result_reply x_object_result_reply;
     struct x_process_call_reply x_process_call_reply;
     struct set_registry_relay_reply set_registry_relay_reply;
     struct relay_registry_notification_reply relay_registry_notification_reply;
@@ -7879,6 +7898,6 @@ union generic_reply
     struct set_thread_io_priority_reply set_thread_io_priority_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1002
+#define SERVER_PROTOCOL_VERSION 1003
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
