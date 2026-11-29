@@ -4445,13 +4445,21 @@ static void test_pipe_descriptor(void)
 
     /* a further instance needs FILE_CREATE_PIPE_INSTANCE on the pipe (B162) */
     {
+        /* the second instance asks for GENERIC_READ | GENERIC_WRITE (PIPE_ACCESS_DUPLEX), which with
+         * FILE_CREATE_PIPE_INSTANCE (FILE_APPEND_DATA) needs FILE_WRITE_EA too (0x14); OW takes away the owner's
+         * implicit WRITE_DAC, so the second handle has none */
         static const struct { const char *sddl; BOOL allowed; } instances[] =
         {
             { "O:%sG:%sD:(A;;GA;;;%s)", TRUE },
             { "O:%sG:%sD:(A;;0x12018b;;;WD)", FALSE },  /* read, write data and attributes: no instance */
-            { "O:%sG:%sD:(A;;0x12018b;;;WD)(A;;0x4;;;%s)", TRUE },
+            { "O:%sG:%sD:(A;;0x12018b;;;WD)(A;;0x14;;;%s)(A;;RC;;;OW)", TRUE },
         };
+        NTSTATUS (WINAPI *pNtQueryObject)(HANDLE, OBJECT_INFORMATION_CLASS, void *, ULONG, ULONG *);
+        OBJECT_BASIC_INFORMATION info;
+        NTSTATUS status;
         HANDLE second;
+
+        pNtQueryObject = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryObject");
 
         for (i = 0; i < ARRAY_SIZE(instances); i++)
         {
@@ -4468,7 +4476,16 @@ static void test_pipe_descriptor(void)
             second = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE, 4, 512, 512, 0, NULL);
             err = GetLastError();
             if (instances[i].allowed)
+            {
                 ok(second != INVALID_HANDLE_VALUE, "second instance refused, error %lu\n", err);
+                if (i == 2 && second != INVALID_HANDLE_VALUE)
+                {
+                    status = pNtQueryObject(second, ObjectBasicInformation, &info, sizeof(info), NULL);
+                    ok(!status, "NtQueryObject failed, status %#lx\n", status);
+                    ok(!(info.GrantedAccess & (WRITE_DAC | WRITE_OWNER)), "second instance granted %#lx\n",
+                       info.GrantedAccess);
+                }
+            }
             else
                 ok(second == INVALID_HANDLE_VALUE && err == ERROR_ACCESS_DENIED, "second instance %s, error %lu\n",
                    second == INVALID_HANDLE_VALUE ? "failed" : "created", err);

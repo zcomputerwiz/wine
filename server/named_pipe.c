@@ -1923,6 +1923,7 @@ DECL_HANDLER(create_named_pipe)
 {
     struct named_pipe *pipe;
     struct pipe_server *server;
+    unsigned int instance_access = 0;
     int reserved;
     struct named_pipe_init_data data = { .maxinstances = req->maxinstances, .outsize = req->outsize,
                                          .insize = req->insize, .sharing = req->sharing,
@@ -1999,10 +2000,11 @@ DECL_HANDLER(create_named_pipe)
     if (!reply->created)
     {
         /* B162: a further instance needs FILE_CREATE_PIPE_INSTANCE on the pipe, as on Windows, checked before an
-         * instance is counted; otherwise a client allowed to write could serve the pipe's clients itself */
-        unsigned int create_access = FILE_CREATE_PIPE_INSTANCE;
-
-        if (!check_object_access( NULL, &pipe->obj, &create_access ))
+         * instance is counted (otherwise a client allowed to write could serve the pipe's clients itself), and its
+         * handle gets what the pipe's descriptor grants of the access asked for: the server end has no descriptor of
+         * its own, and its handle could otherwise rewrite the pipe's (WRITE_DAC) */
+        instance_access = map_obj_access( &pipe->obj, req->access ) | FILE_CREATE_PIPE_INSTANCE;
+        if (!check_object_access( NULL, &pipe->obj, &instance_access ))
         {
             release_object( pipe );
             return;
@@ -2026,7 +2028,8 @@ DECL_HANDLER(create_named_pipe)
     if (server)
     {
         server->reserved = reserved;
-        reply->handle = alloc_handle( current->process, server, req->access, params.attr );
+        reply->handle = reply->created ? alloc_handle( current->process, server, req->access, params.attr )
+                                       : alloc_handle_no_access_check( current->process, server, instance_access, params.attr );
         pipe->instances++;
         release_object( server );
     }
