@@ -1295,6 +1295,27 @@ BOOL WINAPI IsWindowArranged( HWND hwnd )
 
 
 /*******************************************************************
+ *		IsWindowInDestroy (USER32.@)
+ *
+ * Whether the window is being destroyed (between WM_DESTROY and its end). The Windows App SDK asks it about its windows.
+ */
+BOOL WINAPI IsWindowInDestroy( HWND hwnd )
+{
+    static LONG once;
+
+    if (!InterlockedExchange( &once, 1 )) FIXME( "hwnd %p semi-stub.\n", hwnd );
+
+    if (!IsWindow( hwnd ))
+    {
+        SetLastError( ERROR_INVALID_WINDOW_HANDLE );
+        return FALSE;
+    }
+    /* Windows returns a non-zero value inside WM_DESTROY and WM_NCDESTROY; win32u keeps no such state */
+    return FALSE;
+}
+
+
+/*******************************************************************
  *		GetTopWindow (USER32.@)
  */
 HWND WINAPI GetTopWindow( HWND hwnd )
