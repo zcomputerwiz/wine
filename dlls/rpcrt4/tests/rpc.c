@@ -1352,8 +1352,12 @@ static RPC_STATUS group_sec_call_through(const WCHAR *endpoint, DWORD *reply)
     return status;
 }
 
-/* activates a group whose interface has the descriptor sddl_format (each %s: the caller's SID) and calls it */
-static RPC_STATUS group_sec_try(const WCHAR *sddl_format, const WCHAR *user, BOOL impersonate, DWORD *reply)
+#define GROUP_SEC_IMPERSONATE 1  /* the caller impersonates itself */
+#define GROUP_SEC_ENDPOINT    2  /* the descriptor is the endpoint's (the pipe's), not the interface's */
+
+/* activates a group whose interface (or endpoint) has the descriptor sddl_format (each %s: the caller's SID) and
+ * calls it */
+static RPC_STATUS group_sec_try(const WCHAR *sddl_format, const WCHAR *user, DWORD flags, DWORD *reply)
 {
     RPC_STATUS (WINAPI *create)(RPC_INTERFACE_TEMPLATEW *, ULONG, RPC_ENDPOINT_TEMPLATEW *,
         ULONG, ULONG, RPC_INTERFACE_GROUP_IDLE_CALLBACK_FN *, void *, PRPC_INTERFACE_GROUP);
@@ -1371,25 +1375,27 @@ static RPC_STATUS group_sec_try(const WCHAR *sddl_format, const WCHAR *user, BOO
     create = (void *)GetProcAddress(module, "RpcServerInterfaceGroupCreateW");
     close = (void *)GetProcAddress(module, "RpcServerInterfaceGroupClose");
     activate = (void *)GetProcAddress(module, "RpcServerInterfaceGroupActivate");
+    *reply = 0;
     swprintf(sddl, ARRAY_SIZE(sddl), sddl_format, user, user);
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, NULL))
         return GetLastError();
     swprintf(name, ARRAY_SIZE(name), L"wine_rpc_group_sec_%lu_%u", GetCurrentProcessId(), serial++);
     template.IfSpec = (RPC_IF_HANDLE)&group_sec_server_if;
-    template.SecurityDescriptor = sd;
     /* Windows admits no call with 0 (RPC_S_SERVER_TOO_BUSY) */
     template.MaxCalls = RPC_C_LISTEN_MAX_CALLS_DEFAULT;
     endpoint.ProtSeq = (RPC_WSTR)L"ncalrpc";
     endpoint.Endpoint = (RPC_WSTR)name;
+    if (flags & GROUP_SEC_ENDPOINT) endpoint.SecurityDescriptor = sd;
+    else template.SecurityDescriptor = sd;
     status = create(&template, 1, &endpoint, 1, INFINITE, NULL, NULL, &group);
     LocalFree(sd);
     if (status) return status;
     if (!(status = activate(group)))
     {
         /* an impersonating caller is checked with its thread token, otherwise with its process token */
-        if (impersonate) ImpersonateSelf(SecurityImpersonation);
+        if (flags & GROUP_SEC_IMPERSONATE) ImpersonateSelf(SecurityImpersonation);
         status = group_sec_call_through(name, reply);
-        if (impersonate) RevertToSelf();
+        if (flags & GROUP_SEC_IMPERSONATE) RevertToSelf();
     }
     close(group);
     return status;
@@ -1401,7 +1407,7 @@ static void test_interface_group_security(void)
     {
         const WCHAR *sddl;
         const char *what;
-        BOOL allowed; /* by the call-time check (Wine's experimental one) */
+        BOOL allowed; /* as the endpoint's descriptor, and by Wine's experimental call-time check */
     }
     call_cases[] =
     {
@@ -1436,16 +1442,28 @@ static void test_interface_group_security(void)
 
     /* activation checks that the server could set the descriptor: an owner it may not take, or a label above it,
      * fails (ERROR_OUTOFMEMORY on Windows) */
-    status = group_sec_try(L"O:SYG:SYD:(A;;GA;;;WD)", user, FALSE, &reply);
+    status = group_sec_try(L"O:SYG:SYD:(A;;GA;;;WD)", user, 0, &reply);
     ok(status == ERROR_OUTOFMEMORY, "owner SYSTEM: status %ld\n", status);
-    status = group_sec_try(L"D:(A;;GA;;;WD)S:(ML;;NW;;;SI)", user, FALSE, &reply);
+    status = group_sec_try(L"D:(A;;GA;;;WD)S:(ML;;NW;;;SI)", user, 0, &reply);
     ok(status == ERROR_OUTOFMEMORY, "system label: status %ld\n", status);
 
     /* Windows does not check the interface descriptor on calls: every one of these reaches the method */
     for (i = 0; i < ARRAY_SIZE(call_cases); i++)
     {
-        status = group_sec_try(call_cases[i].sddl, user, FALSE, &reply);
+        status = group_sec_try(call_cases[i].sddl, user, 0, &reply);
         ok(status == RPC_S_OK && reply == 0x600d, "%s: status %ld, reply %#lx\n", call_cases[i].what, status, reply);
+    }
+
+    /* the endpoint's descriptor is the pipe's, and it is checked when the client connects */
+    for (i = 0; i < ARRAY_SIZE(call_cases); i++)
+    {
+        status = group_sec_try(call_cases[i].sddl, user, GROUP_SEC_ENDPOINT, &reply);
+        if (call_cases[i].allowed)
+            ok(status == RPC_S_OK && reply == 0x600d, "endpoint, %s: status %ld, reply %#lx\n", call_cases[i].what,
+               status, reply);
+        else
+            ok(status == RPC_S_ACCESS_DENIED && !reply, "endpoint, %s: status %ld, reply %#lx\n", call_cases[i].what,
+               status, reply);
     }
 
     /* Wine only: WINE_EXPERIMENTAL=rpcgroupsd turns on a call-time check that Windows does not make (it differs from
@@ -1456,7 +1474,7 @@ static void test_interface_group_security(void)
     SetEnvironmentVariableW(L"WINE_EXPERIMENTAL", L"rpcgroupsd");
     for (i = 0; i < ARRAY_SIZE(call_cases); i++)
     {
-        status = group_sec_try(call_cases[i].sddl, user, FALSE, &reply);
+        status = group_sec_try(call_cases[i].sddl, user, 0, &reply);
         if (call_cases[i].allowed)
             ok(status == RPC_S_OK && reply == 0x600d, "checked, %s: status %ld, reply %#lx\n", call_cases[i].what,
                status, reply);
@@ -1465,9 +1483,9 @@ static void test_interface_group_security(void)
                status, reply);
     }
     /* an impersonating caller: the same identity, through its thread token */
-    status = group_sec_try(L"D:(A;;GA;;;WD)", user, TRUE, &reply);
+    status = group_sec_try(L"D:(A;;GA;;;WD)", user, GROUP_SEC_IMPERSONATE, &reply);
     ok(status == RPC_S_OK && reply == 0x600d, "checked, granted, impersonating: status %ld, reply %#lx\n", status, reply);
-    status = group_sec_try(L"O:%sG:%sD:", user, TRUE, &reply);
+    status = group_sec_try(L"O:%sG:%sD:", user, GROUP_SEC_IMPERSONATE, &reply);
     ok(status == RPC_S_ACCESS_DENIED && !reply, "checked, owner only, impersonating: status %ld, reply %#lx\n",
        status, reply);
     SetEnvironmentVariableW(L"WINE_EXPERIMENTAL", len && len < ARRAY_SIZE(saved) ? saved : NULL);
