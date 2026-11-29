@@ -52,6 +52,7 @@ namespace Windows.UI.Composition {
     interface ICompositionAnimation4;
     interface ICompositionAnimationBase;
     interface ICompositionAnimationFactory;
+    interface ICompositionBackdropBrush;
     interface ICompositionBatchCompletedEventArgs;
     interface ICompositionBrush;
     interface ICompositionBrushFactory;
@@ -124,6 +125,7 @@ interface ICompositionCapabilitiesStatics;
 
     runtimeclass ColorKeyFrameAnimation;
     runtimeclass CompositionAnimation;
+    runtimeclass CompositionBackdropBrush;
     runtimeclass CompositionBatchCompletedEventArgs;
     runtimeclass CompositionBrush;
 runtimeclass CompositionCapabilities;
@@ -649,6 +651,25 @@ runtimeclass CompositionCapabilities;
     }
 
     [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.UI.Composition.CompositionBackdropBrush),
+        uuid(c5acae58-3898-499e-8d7f-224e91286a5d)
+    ]
+    interface ICompositionBackdropBrush : IInspectable
+    {
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 4.0),
+        exclusiveto(Windows.UI.Composition.Compositor),
+        uuid(c9dd8ef0-6eb1-4e3c-a658-675d9c64d4ab)
+    ]
+    interface ICompositor3 : IInspectable
+    {
+        HRESULT CreateHostBackdropBrush([out, retval] Windows.UI.Composition.CompositionBackdropBrush **result);
+    }
+
+    [
         contract(Windows.Foundation.UniversalApiContract, 2.0),
         exclusiveto(Windows.UI.Composition.Compositor),
         uuid(b403ca50-7f8c-4e83-985f-cc45060036d8)
@@ -903,6 +924,21 @@ runtimeclass CompositionCapabilities;
     }
 
     [
+        contract(Windows.Foundation.UniversalApiContract, 4.0),
+        exclusiveto(Windows.UI.Composition.Visual),
+        uuid(3052b611-56c3-4c3e-8bf3-f6e1ad473f06)
+    ]
+    interface IVisual2 : IInspectable
+    {
+        [propget] HRESULT ParentForTransform([out, retval] Windows.UI.Composition.Visual **value);
+        [propput] HRESULT ParentForTransform([in] Windows.UI.Composition.Visual *value);
+        [propget] HRESULT RelativeOffsetAdjustment([out, retval] Windows.Foundation.Numerics.Vector3 *value);
+        [propput] HRESULT RelativeOffsetAdjustment([in] Windows.Foundation.Numerics.Vector3 value);
+        [propget] HRESULT RelativeSizeAdjustment([out, retval] Windows.Foundation.Numerics.Vector2 *value);
+        [propput] HRESULT RelativeSizeAdjustment([in] Windows.Foundation.Numerics.Vector2 value);
+    }
+
+    [
         contract(Windows.Foundation.UniversalApiContract, 2.0),
         exclusiveto(Windows.UI.Composition.Visual),
         uuid(ad0ff93e-b502-4eb5-87b4-9a38a71d0137)
@@ -971,6 +1007,16 @@ runtimeclass CompositionCapabilities;
     runtimeclass CompositionBrush : Windows.UI.Composition.CompositionObject
     {
         [default] interface Windows.UI.Composition.ICompositionBrush;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        marshaling_behavior(agile),
+        threading(both)
+    ]
+    runtimeclass CompositionBackdropBrush : Windows.UI.Composition.CompositionBrush
+    {
+        [default] interface Windows.UI.Composition.ICompositionBackdropBrush;
     }
 
     [
@@ -1146,7 +1192,7 @@ runtimeclass CompositionCapabilities;
     {
         [default] interface Windows.UI.Composition.ICompositor;
         /* [contract(Windows.Foundation.UniversalApiContract, 3.0)] interface Windows.UI.Composition.ICompositor2; */
-        /* [contract(Windows.Foundation.UniversalApiContract, 4.0)] interface Windows.UI.Composition.ICompositor3; */
+        [contract(Windows.Foundation.UniversalApiContract, 4.0)] interface Windows.UI.Composition.ICompositor3;
         /* [contract(Windows.Foundation.UniversalApiContract, 5.0)] interface Windows.UI.Composition.ICompositor4; */
         /* [contract(Windows.Foundation.UniversalApiContract, 6.0)] interface Windows.UI.Composition.ICompositor5; */
         /* [contract(Windows.Foundation.UniversalApiContract, 7.0)] interface Windows.UI.Composition.ICompositor6; */
@@ -1289,7 +1335,7 @@ runtimeclass CompositionCapabilities;
     runtimeclass Visual : Windows.UI.Composition.CompositionObject
     {
         [default] interface Windows.UI.Composition.IVisual;
-        /* [contract(Windows.Foundation.UniversalApiContract, 4.0)] interface Windows.UI.Composition.IVisual2; */
+        [contract(Windows.Foundation.UniversalApiContract, 4.0)] interface Windows.UI.Composition.IVisual2;
         /* [contract(Windows.Foundation.UniversalApiContract, 11.0)] interface Windows.UI.Composition.IVisual3; */
         /* [contract(Windows.Foundation.UniversalApiContract, 12.0)] interface Windows.UI.Composition.IVisual4; */
     }

@@ -1,10 +1,12 @@
 MODULE  = windows.ui.dll
-IMPORTS = combase advapi32 user32
+IMPORTS = combase advapi32 user32 dxguid uuid
+DELAYIMPORTS = d3d11
 
 SOURCES = \
 	accessibilitysettings.c \
 	accountssettings.c \
 	classes.idl \
+	composition.c \
 	compositioncapabilities.c \
 	compositor_stub.c \
 	corewindow.c \
