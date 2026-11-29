@@ -2328,46 +2328,58 @@ static void _test_is_server_listening2(unsigned line, RPC_BINDING_HANDLE binding
 #define SD_EP_NP_DEFAULT "\\pipe\\wine_rpcrt4_sd_default"
 #define SD_EP_NP_NOINST "\\pipe\\wine_rpcrt4_sd_noinst"
 
-/* int_return over a binding of its own; the exception code of a failed call, else 0 */
-static DWORD call_endpoint(const char *protseq, const char *endpoint)
+/* a raw call of an interface the server does not have, over a binding of its own: RPC_S_ACCESS_DENIED when the
+ * endpoint's descriptor refuses the connection, else the bind's refusal (the connection was made). A raw call
+ * returns its status; RpcTryExcept does not catch in every build of these tests. */
+static RPC_STATUS call_endpoint(const char *protseq, const char *endpoint)
 {
-    RPC_BINDING_HANDLE saved = IMixedServer_IfHandle;
+    static const RPC_CLIENT_INTERFACE unknown_if =
+    {
+        sizeof(RPC_CLIENT_INTERFACE),
+        {{0x2b6c5e0a,0x1d2f,0x4c88,{0x9a,0x41,0x7b,0x0e,0x2d,0x61,0x93,0xc6}},{1,0}},
+        {{0x8a885d04,0x1ceb,0x11c9,{0x9f,0xe8,0x08,0x00,0x2b,0x10,0x48,0x60}},{2,0}},
+    };
+    RPC_BINDING_HANDLE handle;
     unsigned char *binding;
-    DWORD code = 0;
-    int ret = 0;
+    RPC_MESSAGE msg = {0};
+    RPC_STATUS status;
 
     ok(RPC_S_OK == RpcStringBindingComposeA(NULL, (unsigned char *)protseq, NULL, (unsigned char *)endpoint, NULL,
                                             &binding), "RpcStringBindingCompose\n");
-    ok(RPC_S_OK == RpcBindingFromStringBindingA(binding, &IMixedServer_IfHandle), "RpcBindingFromStringBinding\n");
-    RpcTryExcept
+    ok(RPC_S_OK == RpcBindingFromStringBindingA(binding, &handle), "RpcBindingFromStringBinding\n");
+    msg.Handle = handle;
+    msg.RpcInterfaceInformation = (void *)&unknown_if;
+    msg.BufferLength = 4;
+    status = I_RpcGetBuffer(&msg);
+    if (!status)
     {
-        ret = int_return();
+        status = I_RpcSendReceive(&msg);
+        if (!status) I_RpcFreeBuffer(&msg);
     }
-    RpcExcept(1)
-    {
-        code = RpcExceptionCode();
-    }
-    RpcEndExcept
-    if (!code) ok(ret == INT_CODE, "%s %s: int_return gave %d\n", protseq, endpoint, ret);
     RpcStringFreeA(&binding);
-    RpcBindingFree(&IMixedServer_IfHandle);
-    IMixedServer_IfHandle = saved;
-    return code;
+    RpcBindingFree(&handle);
+    return status;
+}
+
+static BOOL connected(RPC_STATUS status)
+{
+    return status != RPC_S_OK && status != RPC_S_ACCESS_DENIED && status != RPC_S_SERVER_UNAVAILABLE &&
+           status != RPC_S_SERVER_TOO_BUSY;
 }
 
 /* from another process (a client of the server's): measured on Windows 10/11 */
 static void test_endpoint_sd_calls(void)
 {
-    DWORD code;
+    RPC_STATUS status;
 
-    code = call_endpoint("ncalrpc", SD_EP_LRPC_DENY);
-    ok(code == RPC_S_ACCESS_DENIED, "ncalrpc, Everyone denied: got %lu\n", code);
-    code = call_endpoint("ncalrpc", SD_EP_LRPC_READ);
-    ok(!code, "ncalrpc, Everyone GENERIC_READ (the port's connect right): got %lu\n", code);
-    code = call_endpoint("ncacn_np", SD_EP_NP_RW);
-    ok(!code, "ncacn_np, Everyone GENERIC_READ | GENERIC_WRITE: got %lu\n", code);
-    code = call_endpoint("ncacn_np", SD_EP_NP_DEFAULT);
-    ok(!code, "ncacn_np, default descriptor: got %lu\n", code);
+    status = call_endpoint("ncalrpc", SD_EP_LRPC_DENY);
+    ok(status == RPC_S_ACCESS_DENIED, "ncalrpc, Everyone denied: got %ld\n", status);
+    status = call_endpoint("ncalrpc", SD_EP_LRPC_READ);
+    ok(connected(status), "ncalrpc, Everyone GENERIC_READ (the port's connect right): got %ld\n", status);
+    status = call_endpoint("ncacn_np", SD_EP_NP_RW);
+    ok(connected(status), "ncacn_np, Everyone GENERIC_READ | GENERIC_WRITE: got %ld\n", status);
+    status = call_endpoint("ncacn_np", SD_EP_NP_DEFAULT);
+    ok(connected(status), "ncacn_np, default descriptor: got %ld\n", status);
 }
 
 static char *endpoint_pipe_dacl(const char *endpoint)
@@ -2413,8 +2425,9 @@ static void test_endpoint_sd_register(void)
     status = RpcServerUseProtseqEpA((unsigned char *)"ncacn_np", 0, (unsigned char *)SD_EP_NP_RW, sd);
     ok(status == RPC_S_OK, "ncacn_np, Everyone GENERIC_READ | GENERIC_WRITE: got %ld\n", status);
     LocalFree(sd);
+    /* Windows maps the generic rights of the ACEs when the pipe is made; Wine keeps them (access checks map them) */
     dacl = endpoint_pipe_dacl(SD_EP_NP_RW);
-    ok(dacl && !strcmp(dacl, "D:(A;;0x12019f;;;WD)"), "ncacn_np, the pipe has %s\n", debugstr_a(dacl));
+    todo_wine ok(dacl && !strcmp(dacl, "D:(A;;0x12019f;;;WD)"), "ncacn_np, the pipe has %s\n", debugstr_a(dacl));
     LocalFree(dacl);
 
     /* the server itself may not add the instances it listens with: Windows refuses the endpoint (Wine lets the
