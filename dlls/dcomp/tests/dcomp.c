@@ -27,6 +27,7 @@
 #include <dxgi1_2.h>
 #include <psapi.h>
 #include "dcomp.h"
+#include "wine/dcomp_shared.h"
 #include "wine/test.h"
 
 static HRESULT (WINAPI *pDCompositionCreateDevice)(IDXGIDevice *dxgi_device, REFIID iid, void **device);
@@ -541,7 +542,7 @@ static void test_shared_visual(void)
         CloseHandle(event);
     }
 
-    open = (*(open_t **)desktop)[29];
+    open = (*(open_t **)desktop)[WINE_DCOMP_OPEN_SHARED_OBJECT_SLOT];
 
     hr = open(desktop, handle, &IID_IDCompositionVisual, (void **)&visual);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
@@ -587,22 +588,22 @@ static void test_shared_visual(void)
         hr = open(desktop, handle, &IID_IDCompositionVisual, (void **)&visual1);
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
         visual2 = (void *)0xdeadbeef;
-        hr = ((open_t)(*(open_t **)desktop2)[29])(desktop2, handle, &IID_IDCompositionVisual, (void **)&visual2);
+        hr = ((open_t)(*(open_t **)desktop2)[WINE_DCOMP_OPEN_SHARED_OBJECT_SLOT])(desktop2, handle, &IID_IDCompositionVisual, (void **)&visual2);
         ok(hr == E_ACCESSDENIED, "Got unexpected hr %#lx.\n", hr);
         ok(!visual2, "Got %p.\n", visual2);
         if (SUCCEEDED(hr)) IDCompositionVisual_Release(visual2);
         if (visual1) IDCompositionVisual_Release(visual1);
         visual2 = (void *)0xdeadbeef;
-        hr = ((open_t)(*(open_t **)desktop2)[29])(desktop2, handle, &IID_IDCompositionVisual, (void **)&visual2);
+        hr = ((open_t)(*(open_t **)desktop2)[WINE_DCOMP_OPEN_SHARED_OBJECT_SLOT])(desktop2, handle, &IID_IDCompositionVisual, (void **)&visual2);
         ok(hr == E_ACCESSDENIED, "Got unexpected hr %#lx.\n", hr);
         if (SUCCEEDED(hr)) IDCompositionVisual_Release(visual2);
         hr = open(desktop, handle, &IID_IDCompositionVisual, (void **)&visual1);
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
         if (SUCCEEDED(hr)) IDCompositionVisual_Release(visual1);
         /* another device opens another object (an object opens as a target once: handle stays for the target opened below) */
-        hr = ((open_t)(*(open_t **)desktop2)[29])(desktop2, handle2, &IID_IDCompositionVisual, (void **)&visual2);
+        hr = ((open_t)(*(open_t **)desktop2)[WINE_DCOMP_OPEN_SHARED_OBJECT_SLOT])(desktop2, handle2, &IID_IDCompositionVisual, (void **)&visual2);
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-        hr = ((open_t)(*(open_t **)desktop2)[29])(desktop2, handle2, &IID_IDCompositionTarget, (void **)&target);
+        hr = ((open_t)(*(open_t **)desktop2)[WINE_DCOMP_OPEN_SHARED_OBJECT_SLOT])(desktop2, handle2, &IID_IDCompositionTarget, (void **)&target);
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
         if (SUCCEEDED(hr))
         {
@@ -1642,8 +1643,8 @@ typedef HRESULT (STDMETHODCALLTYPE *open_shared_t)(void *iface, HANDLE handle, R
 
 static HRESULT open_shared(IDCompositionDesktopDevice *device, HANDLE handle, REFIID iid, void **out)
 {
-    /* slot 29 of the vtable of IDCompositionDesktopDevice, see test_shared_visual() */
-    return (*(open_shared_t **)device)[29](device, handle, iid, out);
+    /* the private OpenSharedObject of IDCompositionDesktopDevice (include/wine/dcomp_shared.h), see test_shared_visual() */
+    return (*(open_shared_t **)device)[WINE_DCOMP_OPEN_SHARED_OBJECT_SLOT](device, handle, iid, out);
 }
 
 /* A target opened from a shared visual handle is a portal: what another device commits as its root shows inside the visual of the
