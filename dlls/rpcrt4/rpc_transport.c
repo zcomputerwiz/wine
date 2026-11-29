@@ -598,6 +598,9 @@ static RPC_STATUS rpcrt4_ncacn_np_parse_top_of_tower(const unsigned char *tower_
     return RPC_S_OK;
 }
 
+/* Only called for connections of an interface group. Groups listen only on ncalrpc (rpc_group_start refuses any
+ * other protocol sequence), and Wine's ncalrpc is a named pipe, so the connection is a
+ * RpcConnection_np. A group that takes another protocol sequence needs a check here before the cast. */
 HANDLE RPCRT4_group_get_client_token(RpcConnection *conn)
 {
     RpcConnection_np *npc = (RpcConnection_np *)conn;
