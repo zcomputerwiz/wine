@@ -599,16 +599,18 @@ static RPC_STATUS rpcrt4_ncacn_np_parse_top_of_tower(const unsigned char *tower_
 }
 
 /* Only called for connections of an interface group. Groups listen only on ncalrpc (rpc_group_start refuses any
- * other protocol sequence), and Wine's ncalrpc is a named pipe, so the connection is a
- * RpcConnection_np. A group that takes another protocol sequence needs a check here before the cast. */
+ * other protocol sequence), and Wine's ncalrpc is a named pipe, so the connection is a RpcConnection_np; any other
+ * connection gets no token (the caller then refuses the call) rather than a cast to the wrong type. */
 HANDLE RPCRT4_group_get_client_token(RpcConnection *conn)
 {
-    RpcConnection_np *npc = (RpcConnection_np *)conn;
+    RpcConnection_np *npc;
     IO_STATUS_BLOCK io;
     NTSTATUS status;
     HANDLE event;
     DWORD handle = 0;
 
+    if (conn->ops->alloc != rpcrt4_conn_np_alloc || strcmp(conn->ops->name, "ncalrpc")) return NULL;
+    npc = (RpcConnection_np *)conn;
     if (!(event = get_np_event(npc))) return NULL;
     status = NtFsControlFile(npc->pipe, event, NULL, NULL, &io, FSCTL_WINE_PIPE_GET_CLIENT_TOKEN,
                              NULL, 0, &handle, sizeof(handle));
