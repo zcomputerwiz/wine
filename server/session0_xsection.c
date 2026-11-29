@@ -343,6 +343,13 @@ struct x_scall
     int                  fallback;   /* an open session 0 did not find: this session's own directory decides */
     WCHAR               *leaf;
     data_size_t          leaf_len;
+    /* the request, kept until it is sent: a server that just started may not have its session link yet */
+    struct wex_x_open    open;
+    void                *desc;
+    data_size_t          desc_size;
+    char                *extra;
+    size_t               extra_size;
+    struct timeout_user *retry;
 };
 
 static void scall_dump( struct object *obj, int verbose );
@@ -375,10 +382,13 @@ static void scall_destroy( struct object *obj )
     struct x_scall *call = (struct x_scall *)obj;
 
     if (call->timeout) remove_timeout_user( call->timeout );
+    if (call->retry) remove_timeout_user( call->retry );
     if (call->section) release_object( call->section );
     if (call->caller) release_object( call->caller );
     if (call->sync) release_object( call->sync );
     free( call->leaf );
+    free( call->desc );
+    free( call->extra );
 }
 
 static void x_ignore( void *ctx, unsigned int status, const struct wex_x_header *reply, const void *body, size_t size )
@@ -390,8 +400,38 @@ static void scall_end( struct x_scall *call, unsigned int status )
     if (call->status != STATUS_PENDING) return;
     if (call->timeout) remove_timeout_user( call->timeout );
     call->timeout = NULL;
+    if (call->retry) remove_timeout_user( call->retry );
+    call->retry = NULL;
     call->status = status;
     signal_sync( call->sync );
+}
+
+static void scall_open_done( void *ctx, unsigned int status, const struct wex_x_header *reply, const void *body,
+                             size_t body_size );
+
+/* send the kept request; while this server has no session link yet (it just started) or it is being linked again,
+ * try again every 100 ms until the call's deadline */
+static void scall_send( void *private )
+{
+    struct x_scall *call = private;
+    struct x_peer *peer;
+    unsigned int status;
+
+    call->retry = NULL;
+    if (call->status != STATUS_PENDING) return;
+    if (!(peer = x_peer_of_session( 0 ))) status = STATUS_CONNECTION_DISCONNECTED;
+    else
+    {
+        call->peer = peer;
+        grab_object( call );  /* for the call in flight */
+        status = x_call_fd( peer, WEX_X_OPEN, 0, &call->open, sizeof(call->open), call->desc, call->desc_size,
+                            call->extra, call->extra_size, scall_open_done, call );
+        if (status == STATUS_PENDING) return;
+        release_object( call );
+    }
+    if (status == STATUS_CONNECTION_DISCONNECTED)
+        call->retry = add_timeout_user( -TICKS_PER_SEC / 10, scall_send, call );
+    else scall_end( call, status );
 }
 
 static void scall_deadline( void *private )
@@ -534,20 +574,13 @@ static int global_section_call( const struct unicode_str *leaf, unsigned int acc
                                 const struct wex_x_global_open *go, const struct security_descriptor *sd,
                                 data_size_t sd_len, obj_handle_t *handle )
 {
-    struct wex_x_open open;
     struct x_scall *call;
-    struct x_peer *peer;
     data_size_t desc_size;
     unsigned int status;
     char *extra;
     size_t extra_size = sizeof(*go) + leaf->len + sd_len;
     void *desc;
 
-    if (!(peer = x_peer_of_session( 0 )))
-    {
-        set_error( STATUS_CONNECTION_DISCONNECTED );  /* session 0 is not reachable now (M6) */
-        return 1;
-    }
     if (!(desc = x_describe_caller( current, &desc_size, &status )))
     {
         set_error( status );
@@ -570,9 +603,14 @@ static int global_section_call( const struct unicode_str *leaf, unsigned int acc
     }
     call->sync = NULL;
     call->caller = (struct process *)grab_object( current->process );
-    call->peer = peer;
+    call->peer = NULL;
     call->section = NULL;
     call->timeout = NULL;
+    call->retry = NULL;
+    call->desc = desc;
+    call->desc_size = desc_size;
+    call->extra = extra;
+    call->extra_size = extra_size;
     call->status = STATUS_PENDING;
     call->granted = 0;
     call->access = access;
@@ -582,28 +620,21 @@ static int global_section_call( const struct unicode_str *leaf, unsigned int acc
     call->leaf_len = leaf->len;
     if (!(call->leaf = memdup( leaf->str, leaf->len )) || !(call->sync = create_internal_sync( 1, 0 )))
     {
-        release_object( call );
-        free( extra );
-        free( desc );
+        release_object( call );  /* frees desc and extra */
         return 1;
     }
-    open.kind = WEX_X_KIND_GLOBAL;
-    open.access = access;
-    open.name_size = extra_size;
-    open.reserved = 0;
-    grab_object( call );  /* for the call in flight */
-    status = x_call_fd( peer, WEX_X_OPEN, 0, &open, sizeof(open), desc, desc_size, extra, extra_size,
-                        scall_open_done, call );
-    free( extra );
-    free( desc );
-    if (status != STATUS_PENDING)
-    {
-        release_object( call );
-        release_object( call );
-        set_error( status );
-        return 1;
-    }
+    call->open.kind = WEX_X_KIND_GLOBAL;
+    call->open.access = access;
+    call->open.name_size = extra_size;
+    call->open.reserved = 0;
     call->timeout = add_timeout_user( -(timeout_t)X5_DEADLINE * TICKS_PER_SEC, scall_deadline, call );
+    scall_send( call );
+    if (call->status != STATUS_PENDING)
+    {
+        set_error( call->status );
+        release_object( call );
+        return 1;
+    }
     if ((*handle = alloc_handle_no_access_check( current->process, call, SYNCHRONIZE, 0 )))
         set_error( STATUS_PENDING );
     release_object( call );
