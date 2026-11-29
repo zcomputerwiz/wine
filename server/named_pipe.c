@@ -138,6 +138,7 @@ struct named_pipe
     struct async_queue  waiters;     /* list of clients waiting to connect */
     WCHAR              *s0_name;     /* WineExplorer T5.2: a pipe of session 0 (opening it bridges there) */
     data_size_t         s0_len;
+    struct process     *creator;     /* B162: the process that made the first instance (it may add instances) */
 };
 
 static int creating_pipe;  /* B17: create_named_pipe is looking the name up (an lrpc\ name stays local) */
@@ -390,6 +391,7 @@ static bool named_pipe_init( struct object *obj, const void *init_data )
     pipe->sharing      = data->sharing;
     pipe->s0_name      = NULL;
     pipe->s0_len       = 0;
+    pipe->creator      = NULL;
     init_async_queue( &pipe->waiters );
     list_init( &pipe->listeners );
     return true;
@@ -429,6 +431,7 @@ static void named_pipe_destroy( struct object *obj)
     assert( !pipe->instances );
     free_async_queue( &pipe->waiters );
     free( pipe->s0_name );
+    if (pipe->creator) release_object( pipe->creator );
 }
 
 static struct fd *pipe_end_get_fd( struct object *obj )
@@ -1968,6 +1971,7 @@ DECL_HANDLER(create_named_pipe)
         params.attr |= OBJ_OPENIF;
         pipe = create_named_object( &params );
         reply->created = (pipe && get_error() != STATUS_OBJECT_NAME_EXISTS);
+        if (reply->created) pipe->creator = (struct process *)grab_object( current->process );
         break;
     default:
         pipe = NULL;
@@ -2002,9 +2006,12 @@ DECL_HANDLER(create_named_pipe)
         /* B162: a further instance needs FILE_CREATE_PIPE_INSTANCE on the pipe, as on Windows, checked before an
          * instance is counted (otherwise a client allowed to write could serve the pipe's clients itself), and its
          * handle gets what the pipe's descriptor grants of the access asked for: the server end has no descriptor of
-         * its own, and its handle could otherwise rewrite the pipe's (WRITE_DAC) */
-        instance_access = map_obj_access( &pipe->obj, req->access ) | FILE_CREATE_PIPE_INSTANCE;
-        if (!check_object_access( NULL, &pipe->obj, &instance_access ))
+         * its own, and its handle could otherwise rewrite the pipe's (WRITE_DAC). The process that made the first
+         * instance adds instances as it made that one: rpcrt4 makes one per ncalrpc connection, for an endpoint
+         * whose descriptor (a port's on Windows, where no such right exists) need not grant its own server */
+        if (pipe->creator != current->process &&
+            (instance_access = map_obj_access( &pipe->obj, req->access ) | FILE_CREATE_PIPE_INSTANCE) &&
+            !check_object_access( NULL, &pipe->obj, &instance_access ))
         {
             release_object( pipe );
             return;
@@ -2028,8 +2035,8 @@ DECL_HANDLER(create_named_pipe)
     if (server)
     {
         server->reserved = reserved;
-        reply->handle = reply->created ? alloc_handle( current->process, server, req->access, params.attr )
-                                       : alloc_handle_no_access_check( current->process, server, instance_access, params.attr );
+        reply->handle = !instance_access ? alloc_handle( current->process, server, req->access, params.attr )
+                                         : alloc_handle_no_access_check( current->process, server, instance_access, params.attr );
         pipe->instances++;
         release_object( server );
     }

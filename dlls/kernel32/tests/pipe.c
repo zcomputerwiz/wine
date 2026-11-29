@@ -4371,6 +4371,41 @@ static void test_GetNamedPipeClientComputerName(void)
     CloseHandle(pipe);
 }
 
+/* the child's exit code: the instance was made, with or without WRITE_DAC/WRITE_OWNER, or the error + 1000 */
+#define SECOND_INSTANCE_NO_DAC 0
+#define SECOND_INSTANCE_DAC    1
+#define SECOND_INSTANCE_ERROR  1000
+
+static void child_second_instance(const char *name)
+{
+    NTSTATUS (WINAPI *pNtQueryObject)(HANDLE, OBJECT_INFORMATION_CLASS, void *, ULONG, ULONG *);
+    OBJECT_BASIC_INFORMATION info;
+    HANDLE pipe;
+
+    pNtQueryObject = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryObject");
+    pipe = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE, 4, 512, 512, 0, NULL);
+    if (pipe == INVALID_HANDLE_VALUE) ExitProcess(SECOND_INSTANCE_ERROR + GetLastError());
+    if (pNtQueryObject(pipe, ObjectBasicInformation, &info, sizeof(info), NULL)) ExitProcess(2);
+    ExitProcess(info.GrantedAccess & (WRITE_DAC | WRITE_OWNER) ? SECOND_INSTANCE_DAC : SECOND_INSTANCE_NO_DAC);
+}
+
+static DWORD second_instance_child(const char *name)
+{
+    STARTUPINFOA si = { sizeof(si) };
+    PROCESS_INFORMATION pi;
+    char cmd[MAX_PATH + 128], **argv;
+    DWORD code = ~0u;
+
+    winetest_get_mainargs(&argv);
+    sprintf(cmd, "\"%s\" pipe secondinstance %s", argv[0], name);
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return code;
+    WaitForSingleObject(pi.hProcess, 30000);
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return code;
+}
+
 /* a pipe's descriptor decides who may open a client end (B159) */
 static void test_pipe_descriptor(void)
 {
@@ -4448,19 +4483,13 @@ static void test_pipe_descriptor(void)
         /* the second instance asks for GENERIC_READ | GENERIC_WRITE (PIPE_ACCESS_DUPLEX), which with
          * FILE_CREATE_PIPE_INSTANCE (FILE_APPEND_DATA) needs FILE_WRITE_EA too (0x14); OW takes away the owner's
          * implicit WRITE_DAC, so the second handle has none */
-        static const struct { const char *sddl; BOOL allowed; } instances[] =
+        static const struct { const char *sddl; DWORD expect; } instances[] =
         {
-            { "O:%sG:%sD:(A;;GA;;;%s)", TRUE },
-            { "O:%sG:%sD:(A;;0x12018b;;;WD)", FALSE },  /* read, write data and attributes: no instance */
-            { "O:%sG:%sD:(A;;0x12018b;;;WD)(A;;0x14;;;%s)(A;;RC;;;OW)", TRUE },
+            { "O:%sG:%sD:(A;;GA;;;%s)", SECOND_INSTANCE_DAC },  /* GA holds WRITE_DAC */
+            /* read, write data and attributes: no instance */
+            { "O:%sG:%sD:(A;;0x12018b;;;WD)", SECOND_INSTANCE_ERROR + ERROR_ACCESS_DENIED },
+            { "O:%sG:%sD:(A;;0x12018b;;;WD)(A;;0x14;;;%s)(A;;RC;;;OW)", SECOND_INSTANCE_NO_DAC },
         };
-        NTSTATUS (WINAPI *pNtQueryObject)(HANDLE, OBJECT_INFORMATION_CLASS, void *, ULONG, ULONG *);
-        OBJECT_BASIC_INFORMATION info;
-        NTSTATUS status;
-        HANDLE second;
-
-        pNtQueryObject = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryObject");
-
         for (i = 0; i < ARRAY_SIZE(instances); i++)
         {
             PSECURITY_DESCRIPTOR sd = NULL;
@@ -4472,24 +4501,9 @@ static void test_pipe_descriptor(void)
             sprintf(name, "\\\\.\\pipe\\wine_test_pipe_inst_%lu_%u", GetCurrentProcessId(), i);
             server = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE, 4, 512, 512, 0, &sa);
             ok(server != INVALID_HANDLE_VALUE, "CreateNamedPipe failed, error %lu\n", GetLastError());
-            SetLastError(0xdeadbeef);
-            second = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE, 4, 512, 512, 0, NULL);
-            err = GetLastError();
-            if (instances[i].allowed)
-            {
-                ok(second != INVALID_HANDLE_VALUE, "second instance refused, error %lu\n", err);
-                if (i == 2 && second != INVALID_HANDLE_VALUE)
-                {
-                    status = pNtQueryObject(second, ObjectBasicInformation, &info, sizeof(info), NULL);
-                    ok(!status, "NtQueryObject failed, status %#lx\n", status);
-                    ok(!(info.GrantedAccess & (WRITE_DAC | WRITE_OWNER)), "second instance granted %#lx\n",
-                       info.GrantedAccess);
-                }
-            }
-            else
-                ok(second == INVALID_HANDLE_VALUE && err == ERROR_ACCESS_DENIED, "second instance %s, error %lu\n",
-                   second == INVALID_HANDLE_VALUE ? "failed" : "created", err);
-            if (second != INVALID_HANDLE_VALUE) CloseHandle(second);
+            /* another process makes the second instance (the first instance's process may always add one) */
+            err = second_instance_child(name);
+            ok(err == instances[i].expect, "second instance: got %lu, expected %lu\n", err, instances[i].expect);
             CloseHandle(server);
             LocalFree(sd);
             winetest_pop_context();
@@ -4549,6 +4563,11 @@ START_TEST(pipe)
 
     if (argc > 3)
     {
+        if (!strcmp(argv[2], "secondinstance"))
+        {
+            child_second_instance(argv[3]);
+            return;
+        }
         if (!strcmp(argv[2], "writepipe"))
         {
             ULONG handle;
