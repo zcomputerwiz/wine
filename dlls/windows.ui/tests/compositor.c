@@ -174,12 +174,12 @@ static void test_shared_target( IInspectable *compositor, IInspectable *composit
         ISpriteVisual_Release( sprite );
     }
 
-    /* a sprite visual of another compositor as the root, then a change of the sprite */
+    /* a sprite visual of another compositor as the root is refused (Windows 10: E_ACCESSDENIED); then a change of the sprite */
     if (compositor_other)
     {
         ICompositor *other_compositor;
         ISpriteVisual *other_sprite;
-        IVisual *other_visual;
+        IVisual *other_visual, *visual;
         Vector2 size = { 10.0f, 10.0f };
 
         hr = IInspectable_QueryInterface( compositor_other, &IID_ICompositor, (void **)&other_compositor );
@@ -187,7 +187,13 @@ static void test_shared_target( IInspectable *compositor, IInspectable *composit
         hr = ICompositor_CreateSpriteVisual( other_compositor, &other_sprite );
         ok( hr == S_OK, "got hr %#lx.\n", hr );
         hr = ((set_root_fn)((void **)target->lpVtbl)[4])( target, (IUnknown *)other_sprite );
-        ok( hr == S_OK || broken( FAILED(hr) ), "got hr %#lx.\n", hr );
+        ok( hr == E_ACCESSDENIED, "got hr %#lx.\n", hr );
+        visual = (IVisual *)0xdeadbeef;
+        hr = ICompositionTarget_get_Root( composition_target, &visual );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ok( !visual, "got root %p.\n", visual );
+        hr = ICompositionTarget_put_Root( composition_target, NULL );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
         hr = ISpriteVisual_QueryInterface( other_sprite, &IID_IVisual, (void **)&other_visual );
         ok( hr == S_OK, "got hr %#lx.\n", hr );
         hr = IVisual_put_Size( other_visual, size );

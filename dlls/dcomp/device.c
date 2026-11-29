@@ -48,6 +48,7 @@ struct wined3d_device_parent;
 #include "wine/list.h"
 #include "wine/dcomp_layer.h"
 #include "wine/dcomp_underlay.h"
+#include "wine/dcomp_shared.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(dcomp);
 
@@ -6046,6 +6047,10 @@ struct dcomp_desktop_device_ext_vtbl
     void *private_methods[21];   /* slots 27 to 47 */
 };
 
+/* OpenSharedObject is private_methods[2]; other modules call it by its slot (include/wine/dcomp_shared.h) */
+C_ASSERT( offsetof(struct dcomp_desktop_device_ext_vtbl, private_methods[2])
+          == WINE_DCOMP_OPEN_SHARED_OBJECT_SLOT * sizeof(void *) );
+
 static const struct dcomp_desktop_device_ext_vtbl dcomp_desktop_device_ext_vtbl =
 {
 {
@@ -6078,6 +6083,7 @@ static const struct dcomp_desktop_device_ext_vtbl dcomp_desktop_device_ext_vtbl 
     dcomp_desktop_device_CreateSurfaceFromHwnd,
 },
 {
+    /* OpenSharedObject is slot WINE_DCOMP_OPEN_SHARED_OBJECT_SLOT (29) for its callers in other modules: keep its place */
     dcomp_desktop_device_private27, dcomp_desktop_device_private28, dcomp_desktop_device_OpenSharedObject,
     dcomp_desktop_device_private30, dcomp_desktop_device_private31, dcomp_desktop_device_private32,
     dcomp_desktop_device_private33, dcomp_desktop_device_private34, dcomp_desktop_device_private35,

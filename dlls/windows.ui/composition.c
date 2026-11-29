@@ -32,6 +32,7 @@
 #include "dcomp.h"
 
 #include "composition_private.h"
+#include "wine/dcomp_shared.h"
 
 #include "wine/debug.h"
 
@@ -148,52 +149,64 @@ static const char *debugstr_color( Color c )
  * the compositor's dcomp device (under the compositor's lock)
  */
 
-static HRESULT compositor_get_dcomp_device( struct compositor *compositor, IDCompositionDesktopDevice **out )
+/* Makes the compositor's devices on first use. They are created without the compositor's lock (device creation and the
+ * dcomp load take the loader lock); a racing caller's pair is dropped if another one was installed first. */
+static HRESULT compositor_ensure_devices( struct compositor *compositor )
 {
     static const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };
     HRESULT (WINAPI *create_device)( IUnknown *rendering_device, REFIID iid, void **device );
+    IDCompositionDesktopDevice *dcomp_device = NULL;
+    ID3D11Device *d3d_device = NULL;
+    BOOL ready, closed;
     HRESULT hr;
 
-    if (compositor->closed) return RO_E_CLOSED;
+    EnterCriticalSection( &compositor->cs );
+    ready = !!compositor->dcomp_device;
+    closed = compositor->closed;
+    LeaveCriticalSection( &compositor->cs );
+    if (closed) return RO_E_CLOSED;
+    if (ready) return S_OK;
+
+    if (FAILED(hr = D3D11CreateDevice( NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels,
+                                       ARRAY_SIZE(levels), D3D11_SDK_VERSION, &d3d_device, NULL, NULL ))
+            && FAILED(hr = D3D11CreateDevice( NULL, D3D_DRIVER_TYPE_WARP, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels,
+                                              ARRAY_SIZE(levels), D3D11_SDK_VERSION, &d3d_device, NULL, NULL )))
+    {
+        ERR( "no Direct3D 11 device, hr %#lx\n", hr );
+        return hr;
+    }
+    /* dcomp has no import library */
+    if (!(create_device = (void *)GetProcAddress( LoadLibraryW( L"dcomp.dll" ), "DCompositionCreateDevice3" )))
+    {
+        ERR( "no DCompositionCreateDevice3\n" );
+        ID3D11Device_Release( d3d_device );
+        return E_NOTIMPL;
+    }
+    if (FAILED(hr = create_device( (IUnknown *)d3d_device, &IID_IDCompositionDesktopDevice, (void **)&dcomp_device )))
+    {
+        ERR( "no DirectComposition device, hr %#lx\n", hr );
+        ID3D11Device_Release( d3d_device );
+        return hr;
+    }
+
+    EnterCriticalSection( &compositor->cs );
     if (!compositor->dcomp_device)
     {
-        if (!compositor->d3d_device
-                && FAILED(hr = D3D11CreateDevice( NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                                                  levels, ARRAY_SIZE(levels), D3D11_SDK_VERSION, &compositor->d3d_device,
-                                                  NULL, NULL ))
-                && FAILED(hr = D3D11CreateDevice( NULL, D3D_DRIVER_TYPE_WARP, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                                                  levels, ARRAY_SIZE(levels), D3D11_SDK_VERSION, &compositor->d3d_device,
-                                                  NULL, NULL )))
-        {
-            ERR( "no Direct3D 11 device, hr %#lx\n", hr );
-            return hr;
-        }
-        /* dcomp has no import library */
-        if (!(create_device = (void *)GetProcAddress( LoadLibraryW( L"dcomp.dll" ), "DCompositionCreateDevice3" )))
-        {
-            ERR( "no DCompositionCreateDevice3\n" );
-            return E_NOTIMPL;
-        }
-        if (FAILED(hr = create_device( (IUnknown *)compositor->d3d_device, &IID_IDCompositionDesktopDevice,
-                                       (void **)&compositor->dcomp_device )))
-        {
-            ERR( "no DirectComposition device, hr %#lx\n", hr );
-            return hr;
-        }
+        compositor->d3d_device = d3d_device;
+        compositor->dcomp_device = dcomp_device;
+        d3d_device = NULL;
+        dcomp_device = NULL;
     }
-    *out = compositor->dcomp_device;
+    LeaveCriticalSection( &compositor->cs );
+    if (dcomp_device) IDCompositionDesktopDevice_Release( dcomp_device );
+    if (d3d_device) ID3D11Device_Release( d3d_device );
     return S_OK;
 }
 
-/* slot 29 of IDCompositionDesktopDevice opens a handle of DCompositionCreateSharedVisualHandle as a visual or a target (a
- * private method of dcomp.dll; Wine's dcomp implements it, Windows 11 refuses other handles with E_HANDLE) */
-typedef HRESULT (STDMETHODCALLTYPE *dcomp_open_shared_object_fn)( IDCompositionDesktopDevice *device, HANDLE handle,
-                                                                   REFIID iid, void **out );
-
+/* the private OpenSharedObject of dcomp (include/wine/dcomp_shared.h) opens the shared visual handle as a portal target */
 static HRESULT dcomp_open_shared_target( IDCompositionDesktopDevice *device, HANDLE handle, IDCompositionTarget **target )
 {
-    dcomp_open_shared_object_fn open = (dcomp_open_shared_object_fn)((void **)device->lpVtbl)[29];
-    return open( device, handle, &IID_IDCompositionTarget, (void **)target );
+    return wine_dcomp_open_shared_object( device )( device, handle, &IID_IDCompositionTarget, (void **)target );
 }
 
 /*
@@ -804,14 +817,17 @@ DEFINE_CLOSABLE( sprite_closable, struct sprite_visual, ISpriteVisual_iface, spr
 
 /* a sprite visual of this compositor, with a reference; called without the compositor's lock (it queries the caller's object,
  * which may be another compositor's) */
-static struct sprite_visual *sprite_from_unknown( IUnknown *unknown, struct compositor *compositor )
+static struct sprite_visual *sprite_from_unknown( IUnknown *unknown, struct compositor *compositor, BOOL *foreign )
 {
     ISpriteVisual *sprite;
     struct sprite_visual *impl;
 
+    *foreign = FALSE;
     if (!unknown || FAILED(IUnknown_QueryInterface( unknown, &IID_ISpriteVisual, (void **)&sprite ))) return NULL;
     if (sprite->lpVtbl == &sprite_vtbl && impl_from_ISpriteVisual( sprite )->compositor == compositor)
         return impl_from_ISpriteVisual( sprite );
+    /* a sprite visual of another of our compositors */
+    *foreign = sprite->lpVtbl == &sprite_vtbl;
     impl = NULL;
     ISpriteVisual_Release( sprite );
     return impl;
@@ -854,17 +870,26 @@ static inline struct visual_target *impl_from_ICompositionTarget( ICompositionTa
     return CONTAINING_RECORD( iface, struct visual_target, ICompositionTarget_iface );
 }
 
-/* Sets the root. The caller's object is classified (and, if it is not a sprite visual of this compositor, queried) before the
+/* Sets the root; a sprite visual of another compositor is refused with E_ACCESSDENIED, as Windows 10 does (other kinds of
+ * visuals are kept and not shown). The caller's object is classified (and, if it is not a sprite visual of this compositor, queried) before the
  * compositor's lock is taken, and the old roots are released after it is left: a root of another kind may be another
  * compositor's object, whose QueryInterface or Release may take that compositor's lock. A sprite visual is the root of one
  * target: setting it as the root of another one moves its changes there (Windows refuses a visual that has a parent; not
  * measured for targets). */
-static void target_set_root( struct visual_target *target, IUnknown *root )
+static HRESULT target_set_root( struct visual_target *target, IUnknown *root )
 {
     struct compositor *compositor = target->compositor;
-    struct sprite_visual *sprite = sprite_from_unknown( root, compositor ), *old_sprite;
+    struct sprite_visual *sprite, *old_sprite;
     IVisual *other = NULL, *old_other;
+    BOOL foreign;
 
+    sprite = sprite_from_unknown( root, compositor, &foreign );
+    /* Windows 10 refuses a visual of another compositor (measured with a sprite visual) */
+    if (foreign)
+    {
+        WARN( "root %p belongs to another compositor\n", root );
+        return E_ACCESSDENIED;
+    }
     if (root && !sprite)
     {
         FIXME( "root %p is not a sprite visual of this compositor, it is not shown\n", root );
@@ -881,6 +906,7 @@ static void target_set_root( struct visual_target *target, IUnknown *root )
     LeaveCriticalSection( &compositor->cs );
     if (old_sprite) ISpriteVisual_Release( &old_sprite->ISpriteVisual_iface );
     if (old_other) IVisual_Release( old_other );
+    return S_OK;
 }
 
 static void target_close( struct visual_target *target )
@@ -987,8 +1013,7 @@ static HRESULT WINAPI target_put_Root( ICompositionTarget *iface, IVisual *value
     struct visual_target *impl = impl_from_ICompositionTarget( iface );
 
     TRACE( "iface %p, value %p\n", iface, value );
-    target_set_root( impl, (IUnknown *)value );
-    return S_OK;
+    return target_set_root( impl, (IUnknown *)value );
 }
 
 static const ICompositionTargetVtbl target_vtbl =
@@ -1040,8 +1065,7 @@ static HRESULT WINAPI shared_target_SetRoot( IWineCompositorSharedTarget *iface,
     struct visual_target *impl = impl_from_IWineCompositorSharedTarget( iface );
 
     TRACE( "iface %p, visual %p\n", iface, visual );
-    target_set_root( impl, visual );
-    return S_OK;
+    return target_set_root( impl, visual );
 }
 
 static const IWineCompositorSharedTargetVtbl shared_target_vtbl =
@@ -1060,10 +1084,17 @@ static HRESULT target_create( struct compositor *compositor, HANDLE handle, IWin
     struct visual_target *impl;
     HRESULT hr;
 
-    EnterCriticalSection( &compositor->cs );
-    if (SUCCEEDED(hr = compositor_get_dcomp_device( compositor, &device )))
-        hr = dcomp_open_shared_target( device, handle, &dcomp_target );
-    LeaveCriticalSection( &compositor->cs );
+    if (SUCCEEDED(hr = compositor_ensure_devices( compositor )))
+    {
+        EnterCriticalSection( &compositor->cs );
+        if (compositor->closed) hr = RO_E_CLOSED;
+        else
+        {
+            device = compositor->dcomp_device;
+            hr = dcomp_open_shared_target( device, handle, &dcomp_target );
+        }
+        LeaveCriticalSection( &compositor->cs );
+    }
     if (FAILED(hr))
     {
         /* Windows fail-fasts for a handle that is not a shared visual handle (a window, a composition surface handle) */

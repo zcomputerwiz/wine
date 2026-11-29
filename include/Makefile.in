@@ -1145,6 +1145,7 @@ SOURCES = \
 	wine/dcetypes.idl \
 	wine/d3dkmt_desc.h \
 	wine/dcomp_layer.h \
+	wine/dcomp_shared.h \
 	wine/dcomp_underlay.h \
 	wine/debug.h \
 	wine/dwm_protocol.h \
