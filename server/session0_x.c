@@ -708,6 +708,7 @@ static int x_call_send( struct x_peer *peer, struct x_call *call )
 
     if (!q) return 0;
     q->size = call->frame->size;
+    q->fd = -1;  /* a request never carries a descriptor */
     memcpy( q->data, call->frame->data, q->size );
     memcpy( q->data + offsetof( struct wex_x_header, status ), &low, sizeof(low) );
     return x_transmit( peer->conn, q );
