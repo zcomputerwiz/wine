@@ -1429,6 +1429,27 @@ static void rpc_group_stop(struct rpc_interface_group *group)
     }
 }
 
+/* An ncalrpc endpoint is an ALPC port on Windows and a named pipe in Wine. In the endpoint's descriptor (the group's
+ * own copy), the port's connect right (1) also grants the pipe rights an ncalrpc client opens with, so that the
+ * descriptor admits and refuses the callers it does on Windows (measured: a grant of 1 alone connects, READ_CONTROL
+ * alone does not). */
+static void group_endpoint_sd_to_pipe(PSECURITY_DESCRIPTOR sd)
+{
+    BOOL present, defaulted;
+    PACL dacl;
+    DWORD i;
+
+    if (!sd || !GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted) || !present || !dacl) return;
+    for (i = 0; i < dacl->AceCount; i++)
+    {
+        ACCESS_ALLOWED_ACE *ace;
+
+        if (!GetAce(dacl, i, (void **)&ace)) return;
+        if (ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE && ace->Header.AceType != ACCESS_DENIED_ACE_TYPE) continue;
+        if (ace->Mask & 1) ace->Mask |= FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES;
+    }
+}
+
 static RPC_STATUS rpc_group_start(struct rpc_interface_group *group)
 {
     static const WCHAR local_protseq[] = L"ncalrpc";
@@ -1486,6 +1507,7 @@ static RPC_STATUS rpc_group_start(struct rpc_interface_group *group)
         if (!status)
         {
             ps->group = group;
+            group_endpoint_sd_to_pipe(item->SecurityDescriptor);
             ps->endpoint_sd = item->SecurityDescriptor;
             status = ps->ops->open_endpoint(ps, endpoint);
         }
