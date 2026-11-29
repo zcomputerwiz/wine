@@ -1325,6 +1325,18 @@ static HRESULT WINAPI dispatcher_queue_statics_GetForCurrentThread( IDispatcherQ
     return S_OK;
 }
 
+/***********************************************************************
+ *      GetDispatcherQueueForCurrentThread (coremessaging.@)
+ *
+ * Undocumented. The calling thread's DispatcherQueue with a reference for the caller, or NULL with S_OK when the thread has none
+ * (also with the experimental queue off, which creates none), as DispatcherQueue.GetForCurrentThread. Measured on Windows 11
+ * (gdq-probe.cpp of WineExplorer); the Windows App SDK calls it when it builds a menu flyout's backdrop.
+ */
+HRESULT WINAPI GetDispatcherQueueForCurrentThread( IDispatcherQueue **result )
+{
+    return dispatcher_queue_statics_GetForCurrentThread( NULL, result );
+}
+
 static const struct IDispatcherQueueStaticsVtbl dispatcher_queue_statics_vtbl =
 {
     dispatcher_queue_statics_QueryInterface,

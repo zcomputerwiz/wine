@@ -49,6 +49,7 @@ HRESULT dispatcher_queue_create( DISPATCHERQUEUE_THREAD_TYPE type, DISPATCHERQUE
                                  IDispatcherQueue **out );
 HRESULT dispatcher_queue_shutdown_async( IDispatcherQueue *queue, IAsyncAction **operation );
 void dispatcher_queue_controller_released( IDispatcherQueue *queue );
+HRESULT WINAPI GetDispatcherQueueForCurrentThread( IDispatcherQueue **result );
 
 #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
     static inline impl_type *impl_from( iface_type *iface )                                        \

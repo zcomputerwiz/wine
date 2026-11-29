@@ -802,6 +802,82 @@ static void test_DispatcherQueue_Statics(void)
 }
 
 /* Wine only: with the experimental flag unset the controller is the earlier stub and the queue class is not served. */
+static DWORD WINAPI get_queue_thread( void *arg )
+{
+    HRESULT (WINAPI *pGetDispatcherQueueForCurrentThread)( IDispatcherQueue ** ) = arg;
+    IDispatcherQueue *queue = (IDispatcherQueue *)0xdeadbeef;
+    HRESULT hr;
+
+    hr = pGetDispatcherQueueForCurrentThread( &queue );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( !queue, "got queue %p.\n", queue );
+    return 0;
+}
+
+/* GetDispatcherQueueForCurrentThread, undocumented: the Windows App SDK calls it when it builds a menu flyout's backdrop.
+ * Measured on Windows 11 with gdq-probe.cpp of WineExplorer. */
+static void test_GetDispatcherQueueForCurrentThread(void)
+{
+    HRESULT (WINAPI *pGetDispatcherQueueForCurrentThread)( IDispatcherQueue ** );
+    IDispatcherQueue *queue = (IDispatcherQueue *)0xdeadbeef, *queue2, *controller_queue = NULL;
+    struct DispatcherQueueOptions options = { sizeof(options), DQTYPE_THREAD_CURRENT, DQTAT_COM_NONE };
+    IDispatcherQueueController *controller = NULL;
+    HANDLE thread;
+    ULONG ref;
+    HRESULT hr;
+
+    pGetDispatcherQueueForCurrentThread = (void *)GetProcAddress( GetModuleHandleW( L"coremessaging.dll" ),
+                                                                  "GetDispatcherQueueForCurrentThread" );
+    if (!pGetDispatcherQueueForCurrentThread)
+    {
+        win_skip( "GetDispatcherQueueForCurrentThread is not available.\n" );
+        return;
+    }
+
+    /* a thread without a queue gets S_OK and NULL */
+    hr = pGetDispatcherQueueForCurrentThread( &queue );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( !queue, "got queue %p.\n", queue );
+
+    hr = CreateDispatcherQueueController( options, (PDISPATCHERQUEUECONTROLLER *)&controller );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = IDispatcherQueueController_get_DispatcherQueue( controller, &controller_queue );
+    if (hr == E_NOTIMPL)
+    {
+        /* Wine with the experimental queue off creates no queue (test_experimental_off) */
+        skip( "the DispatcherQueue is off.\n" );
+        IDispatcherQueueController_Release( controller );
+        return;
+    }
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+
+    /* then the controller's queue, with a reference for the caller */
+    queue = NULL;
+    hr = pGetDispatcherQueueForCurrentThread( &queue );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( queue == controller_queue, "got queue %p, expected %p.\n", queue, controller_queue );
+    queue2 = NULL;
+    hr = pGetDispatcherQueueForCurrentThread( &queue2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( queue2 == queue, "got queue %p, expected %p.\n", queue2, queue );
+    if (queue2)
+    {
+        IDispatcherQueue_AddRef( queue2 );
+        ref = IDispatcherQueue_Release( queue2 );
+        IDispatcherQueue_Release( queue2 );
+        ok( IDispatcherQueue_Release( queue ) == ref - 2, "the calls did not each add a reference.\n" );
+    }
+
+    /* another thread still has none */
+    thread = CreateThread( NULL, 0, get_queue_thread, pGetDispatcherQueueForCurrentThread, 0, NULL );
+    ok( !WaitForSingleObject( thread, 5000 ), "thread did not finish.\n" );
+    CloseHandle( thread );
+
+    if (controller_queue) IDispatcherQueue_Release( controller_queue );
+    IDispatcherQueueController_Release( controller );
+}
+
 static void test_experimental_off(void)
 {
     static const WCHAR *dispatcher_queue_controller_statics_name = L"Windows.System.DispatcherQueueController";
@@ -873,6 +949,7 @@ START_TEST(coremessaging)
     test_CreateDispatcherQueueController();
     test_DispatcherQueueController_Statics();
     test_DispatcherQueue_Statics();
+    test_GetDispatcherQueueForCurrentThread();
     test_experimental_off();
 
     RoUninitialize();
