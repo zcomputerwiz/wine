@@ -154,7 +154,7 @@ static unsigned int section_open( const struct wex_x_global_open *go, const stru
         if (go->protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
             return STATUS_ACCESS_DENIED;
         /* C3: the creator's descriptor, checked for the caller's token (Wine checks no creation locally) */
-        if (sd && !token_sd_creation_allowed( token, sd )) return STATUS_ACCESS_DENIED;
+        if (sd && (status = sd_check_new_object( token, sd ))) return status;
         {
             struct x5_charge *c = charge_get( uid, 1 );
             mem_size_t size = (go->size + get_page_size() - 1) & ~((mem_size_t)get_page_size() - 1);
