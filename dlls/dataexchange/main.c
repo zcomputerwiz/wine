@@ -129,6 +129,7 @@ struct core_dragdrop_manager
     ICoreDragDropManager ICoreDragDropManager_iface;
     HWND hwnd;
     LONG ref;
+    boolean concurrent_operations;
 };
 
 static inline struct core_dragdrop_manager *impl_from_ICoreDragDropManager(ICoreDragDropManager *iface)
@@ -206,25 +207,36 @@ static HRESULT STDMETHODCALLTYPE core_dragdrop_manager_add_TargetRequested(ICore
     return S_OK;
 }
 
+/* No drop operation raises TargetRequested here, so nothing is kept. Windows 11 returns S_OK for any token, also one it never
+ * handed out or already removed; XAML of the Windows App SDK fail-fasts when this fails (a menu flyout's popup closing). */
 static HRESULT STDMETHODCALLTYPE core_dragdrop_manager_remove_TargetRequested(ICoreDragDropManager *iface,
                                                                               EventRegistrationToken value)
 {
-    FIXME("iface %p, value %#I64x stub!\n", iface, value.value);
-    return E_NOTIMPL;
+    TRACE("iface %p, value %#I64x.\n", iface, value.value);
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE core_dragdrop_manager_get_AreConcurrentOperationsEnabled(ICoreDragDropManager *iface,
                                                                                           boolean *value)
 {
-    FIXME("iface %p, value %p stub!\n", iface, value);
-    return E_NOTIMPL;
+    struct core_dragdrop_manager *manager = impl_from_ICoreDragDropManager(iface);
+
+    TRACE("iface %p, value %p.\n", iface, value);
+
+    if (!value) return E_POINTER;
+    *value = manager->concurrent_operations;
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE core_dragdrop_manager_put_AreConcurrentOperationsEnabled(ICoreDragDropManager *iface,
                                                                                           boolean value)
 {
-    FIXME("iface %p, value %d stub!\n", iface, value);
-    return E_NOTIMPL;
+    struct core_dragdrop_manager *manager = impl_from_ICoreDragDropManager(iface);
+
+    TRACE("iface %p, value %d.\n", iface, value);
+
+    manager->concurrent_operations = value;
+    return S_OK;
 }
 
 static const struct ICoreDragDropManagerVtbl core_dragdrop_manager_vtbl =
