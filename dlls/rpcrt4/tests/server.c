@@ -2404,12 +2404,8 @@ static char *endpoint_pipe_dacl(const char *endpoint)
 /* registered by the server, before it listens */
 static void test_endpoint_sd_register(void)
 {
-    BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
     PSECURITY_DESCRIPTOR sd;
-    char *user, *dacl, expect[256];
     RPC_STATUS status;
-    HANDLE token;
-    DWORD size;
 
     ConvertStringSecurityDescriptorToSecurityDescriptorA("D:(D;;GA;;;WD)", SDDL_REVISION_1, &sd, NULL);
     status = RpcServerUseProtseqEpA((unsigned char *)"ncalrpc", 0, (unsigned char *)SD_EP_LRPC_DENY, sd);
@@ -2425,10 +2421,6 @@ static void test_endpoint_sd_register(void)
     status = RpcServerUseProtseqEpA((unsigned char *)"ncacn_np", 0, (unsigned char *)SD_EP_NP_RW, sd);
     ok(status == RPC_S_OK, "ncacn_np, Everyone GENERIC_READ | GENERIC_WRITE: got %ld\n", status);
     LocalFree(sd);
-    /* Windows maps the generic rights of the ACEs when the pipe is made; Wine keeps them (access checks map them) */
-    dacl = endpoint_pipe_dacl(SD_EP_NP_RW);
-    todo_wine ok(dacl && !strcmp(dacl, "D:(A;;0x12019f;;;WD)"), "ncacn_np, the pipe has %s\n", debugstr_a(dacl));
-    LocalFree(dacl);
 
     /* the server itself may not add the instances it listens with: Windows refuses the endpoint (Wine lets the
      * process that made a pipe's first instance add more, see named_pipe.c) */
@@ -2440,6 +2432,22 @@ static void test_endpoint_sd_register(void)
     /* without a descriptor: Everyone and Anonymous read and write (not FILE_APPEND_DATA), the creator everything */
     status = RpcServerUseProtseqEpA((unsigned char *)"ncacn_np", 0, (unsigned char *)SD_EP_NP_DEFAULT, NULL);
     ok(status == RPC_S_OK, "ncacn_np, no descriptor: got %ld\n", status);
+}
+
+/* the descriptors of the ncacn_np endpoints' pipes, read by the server once it listens (an open takes an instance,
+ * which only a listening server replaces) */
+static void test_endpoint_sd_dacls(void)
+{
+    BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    char *user, *dacl, expect[256];
+    HANDLE token;
+    DWORD size;
+
+    /* Windows maps the generic rights of the ACEs when the pipe is made; Wine keeps them (access checks map them) */
+    dacl = endpoint_pipe_dacl(SD_EP_NP_RW);
+    todo_wine ok(dacl && !strcmp(dacl, "D:(A;;0x12019f;;;WD)"), "ncacn_np, the pipe has %s\n", debugstr_a(dacl));
+    LocalFree(dacl);
+
     OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token);
     GetTokenInformation(token, TokenUser, buffer, sizeof(buffer), &size);
     CloseHandle(token);
@@ -2666,6 +2674,7 @@ server(void)
   status = RpcServerListen(1, RPC_C_LISTEN_MAX_CALLS_DEFAULT, TRUE);
   ok(status == RPC_S_OK, "RpcServerListen failed with status %ld\n", status);
   test_is_server_listening(NULL, RPC_S_OK);
+  if (ncalrpc_status == RPC_S_OK && np_status == RPC_S_OK) test_endpoint_sd_dacls();
   stop_event = CreateEventW(NULL, FALSE, FALSE, NULL);
   ok(stop_event != NULL, "CreateEvent failed with error %ld\n", GetLastError());
 
