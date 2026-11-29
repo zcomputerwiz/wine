@@ -74,6 +74,8 @@ static RPC_STATUS RpcAssoc_Alloc(LPCSTR Protseq, LPCSTR NetworkAddr,
     list_init(&assoc->context_handle_list);
     InitializeCriticalSectionEx(&assoc->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);
     assoc->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": RpcAssoc.cs");
+    InitializeCriticalSectionEx(&assoc->bind_cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);
+    assoc->bind_cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": RpcAssoc.bind_cs");
     assoc->Protseq = strdup(Protseq);
     assoc->NetworkAddr = strdup(NetworkAddr);
     assoc->Endpoint = strdup(Endpoint);
@@ -217,6 +219,8 @@ ULONG RpcAssoc_Release(RpcAssoc *assoc)
 
         assoc->cs.DebugInfo->Spare[0] = 0;
         DeleteCriticalSection(&assoc->cs);
+        assoc->bind_cs.DebugInfo->Spare[0] = 0;
+        DeleteCriticalSection(&assoc->bind_cs);
 
         free(assoc);
     }
@@ -395,6 +399,7 @@ RPC_STATUS RpcAssoc_GetClientConnection(RpcAssoc *assoc,
 {
     RpcConnection *NewConnection;
     RPC_STATUS status;
+    BOOL locked = FALSE;
 
     *Connection = RpcAssoc_GetIdleConnection(assoc, InterfaceId, TransferSyntax, AuthInfo, QOS);
     if (*Connection) {
@@ -419,7 +424,24 @@ RPC_STATUS RpcAssoc_GetClientConnection(RpcAssoc *assoc,
         return status;
     }
 
+    /* The association group is known from the first bind_ack on. A connection that binds before (the first one,
+     * or several at once) would otherwise send group 0 and land in a group of its own, where the context handles
+     * made on the others are unknown (the server faults with context_mismatch). So while the group is unknown,
+     * connections bind one at a time, and the group is recorded as soon as a bind is accepted; a bind that fails
+     * records nothing and the next one binds as the first. Once the group is known, nothing waits here. */
+    if (!assoc->assoc_group_id)
+    {
+        EnterCriticalSection(&assoc->bind_cs);
+        locked = TRUE;
+    }
     status = RpcAssoc_BindConnection(assoc, NewConnection, InterfaceId, TransferSyntax);
+    if (status == RPC_S_OK)
+    {
+        EnterCriticalSection(&assoc->cs);
+        if (!assoc->assoc_group_id) assoc->assoc_group_id = NewConnection->assoc_group_id;
+        LeaveCriticalSection(&assoc->cs);
+    }
+    if (locked) LeaveCriticalSection(&assoc->bind_cs);
     if (status != RPC_S_OK)
     {
         RPCRT4_ReleaseConnection(NewConnection);

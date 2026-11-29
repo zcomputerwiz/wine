@@ -42,6 +42,9 @@ typedef struct _RpcAssoc
     /* connections available to be used (protected by cs) */
     struct list free_connection_pool;
     LONG connection_cnt;
+    /* held while a connection binds and the association group is not known yet, so that concurrent first
+     * connections bind one at a time and all join the group the first bind_ack names */
+    CRITICAL_SECTION bind_cs;
 
     /* server-only */
     struct list context_handle_list; /* protected by cs */
