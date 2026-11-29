@@ -33,6 +33,7 @@
 #include <ole2.h>
 #include <oleauto.h>
 #include <ntsecapi.h>
+#include <sddl.h>
 #include <initguid.h>
 #include <netfw.h>
 
@@ -1302,6 +1303,137 @@ static void test_interface_group_create(void)
     RpcStringFreeW(&string);
 }
 
+static void __RPC_STUB group_sec_call(PRPC_MESSAGE msg)
+{
+    RPC_STATUS status;
+
+    msg->BufferLength = sizeof(DWORD);
+    if ((status = I_RpcGetBuffer(msg))) RpcRaiseException(status);
+    *(DWORD *)msg->Buffer = 0x600d;
+}
+
+static RPC_DISPATCH_FUNCTION group_sec_table[] = { group_sec_call };
+static RPC_DISPATCH_TABLE group_sec_dispatch = { 1, group_sec_table };
+#define GROUP_SEC_IF_ID {{0x5e6c0b1a,0x3d2f,0x4c88,{0x9a,0x41,0x7b,0x0e,0x2d,0x61,0x93,0xc4}},{1,0}}
+#define NDR_SYNTAX_ID {{0x8a885d04,0x1ceb,0x11c9,{0x9f,0xe8,0x08,0x00,0x2b,0x10,0x48,0x60}},{2,0}}
+static const RPC_SERVER_INTERFACE group_sec_server_if =
+    { sizeof(RPC_SERVER_INTERFACE), GROUP_SEC_IF_ID, NDR_SYNTAX_ID, &group_sec_dispatch };
+static const RPC_CLIENT_INTERFACE group_sec_client_if =
+    { sizeof(RPC_CLIENT_INTERFACE), GROUP_SEC_IF_ID, NDR_SYNTAX_ID };
+
+/* one call of the group interface's method 0 through endpoint; the method answers 0x600d */
+static RPC_STATUS group_sec_call_through(const WCHAR *endpoint, DWORD *reply)
+{
+    RPC_BINDING_HANDLE binding;
+    RPC_MESSAGE msg = {0};
+    RPC_WSTR string;
+    RPC_STATUS status;
+
+    *reply = 0;
+    status = RpcStringBindingComposeW(NULL, (RPC_WSTR)L"ncalrpc", NULL, (RPC_WSTR)endpoint, NULL, &string);
+    if (status) return status;
+    status = RpcBindingFromStringBindingW(string, &binding);
+    RpcStringFreeW(&string);
+    if (status) return status;
+    msg.Handle = binding;
+    msg.RpcInterfaceInformation = (void *)&group_sec_client_if;
+    msg.ProcNum = 0;
+    msg.DataRepresentation = NDR_LOCAL_DATA_REPRESENTATION;
+    msg.BufferLength = sizeof(DWORD);
+    if (!(status = I_RpcGetBuffer(&msg)))
+    {
+        *(DWORD *)msg.Buffer = 0;
+        status = I_RpcSendReceive(&msg);
+        if (!status && msg.BufferLength >= sizeof(DWORD)) *reply = *(DWORD *)msg.Buffer;
+        I_RpcFreeBuffer(&msg);
+    }
+    RpcBindingFree(&binding);
+    return status;
+}
+
+/* activates a group whose interface has the descriptor sddl_format (each %s: the caller's SID) and calls it */
+static RPC_STATUS group_sec_try(const WCHAR *sddl_format, const WCHAR *user, BOOL impersonate, DWORD *reply)
+{
+    RPC_STATUS (WINAPI *create)(RPC_INTERFACE_TEMPLATEW *, ULONG, RPC_ENDPOINT_TEMPLATEW *,
+        ULONG, ULONG, RPC_INTERFACE_GROUP_IDLE_CALLBACK_FN *, void *, PRPC_INTERFACE_GROUP);
+    RPC_STATUS (WINAPI *close)(RPC_INTERFACE_GROUP);
+    RPC_STATUS (WINAPI *activate)(RPC_INTERFACE_GROUP);
+    HMODULE module = GetModuleHandleA("rpcrt4.dll");
+    RPC_INTERFACE_TEMPLATEW template = {0};
+    RPC_ENDPOINT_TEMPLATEW endpoint = {0};
+    RPC_INTERFACE_GROUP group = NULL;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    static unsigned int serial;
+    WCHAR sddl[512], name[64];
+    RPC_STATUS status;
+
+    create = (void *)GetProcAddress(module, "RpcServerInterfaceGroupCreateW");
+    close = (void *)GetProcAddress(module, "RpcServerInterfaceGroupClose");
+    activate = (void *)GetProcAddress(module, "RpcServerInterfaceGroupActivate");
+    swprintf(sddl, ARRAY_SIZE(sddl), sddl_format, user, user);
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, NULL))
+        return GetLastError();
+    swprintf(name, ARRAY_SIZE(name), L"wine_rpc_group_sec_%lu_%u", GetCurrentProcessId(), serial++);
+    template.IfSpec = (RPC_IF_HANDLE)&group_sec_server_if;
+    template.SecurityDescriptor = sd;
+    endpoint.ProtSeq = (RPC_WSTR)L"ncalrpc";
+    endpoint.Endpoint = (RPC_WSTR)name;
+    status = create(&template, 1, &endpoint, 1, INFINITE, NULL, NULL, &group);
+    LocalFree(sd);
+    if (status) return status;
+    if (!(status = activate(group)))
+    {
+        /* Wine records the opener's token only when it impersonates (outside enforced elevation): B147 */
+        if (impersonate) ImpersonateSelf(SecurityImpersonation);
+        status = group_sec_call_through(name, reply);
+        if (impersonate) RevertToSelf();
+    }
+    close(group);
+    return status;
+}
+
+static void test_interface_group_security(void)
+{
+    HMODULE module = GetModuleHandleA("rpcrt4.dll");
+    BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    TOKEN_USER *token_user = (TOKEN_USER *)buffer;
+    WCHAR *user = NULL;
+    RPC_STATUS status;
+    HANDLE token;
+    DWORD size, reply;
+
+    if (!GetProcAddress(module, "RpcServerInterfaceGroupCreateW") ||
+        !GetProcAddress(module, "RpcServerInterfaceGroupActivate"))
+    {
+        win_skip("RPC interface groups are unavailable.\n");
+        return;
+    }
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return;
+    if (GetTokenInformation(token, TokenUser, buffer, sizeof(buffer), &size))
+        ConvertSidToStringSidW(token_user->User.Sid, &user);
+    CloseHandle(token);
+    ok(user != NULL, "no user SID\n");
+    if (!user) return;
+
+    /* granted: the call reaches the method */
+    status = group_sec_try(L"O:SYG:SYD:(A;;GA;;;WD)", user, TRUE, &reply);
+    ok(status == RPC_S_OK && reply == 0x600d, "granted: status %ld, reply %#lx\n", status, reply);
+    /* nothing for the caller: refused before the method */
+    status = group_sec_try(L"O:SYG:SYD:(A;;GA;;;SY)", user, TRUE, &reply);
+    ok(status == RPC_S_ACCESS_DENIED && !reply, "not granted: status %ld, reply %#lx\n", status, reply);
+    /* the caller owns the descriptor but is granted nothing: what an owner gets implicitly does not admit a call */
+    status = group_sec_try(L"O:%sG:%sD:", user, TRUE, &reply);
+    ok(status == RPC_S_ACCESS_DENIED && !reply, "owner only: status %ld, reply %#lx\n", status, reply);
+    /* READ_CONTROL alone does not admit a call */
+    status = group_sec_try(L"O:SYG:SYD:(A;;RC;;;WD)", user, TRUE, &reply);
+    ok(status == RPC_S_ACCESS_DENIED && !reply, "read control only: status %ld, reply %#lx\n", status, reply);
+    /* a caller that does not impersonate: Wine has no token for it outside enforced elevation (B147) */
+    status = group_sec_try(L"O:SYG:SYD:(A;;GA;;;WD)", user, FALSE, &reply);
+    todo_wine ok(status == RPC_S_OK && reply == 0x600d, "granted, no impersonation: status %ld, reply %#lx\n",
+                 status, reply);
+    LocalFree(user);
+}
+
 START_TEST( rpc )
 {
     static unsigned char ncacn_np[] = "ncacn_np";
@@ -1318,6 +1450,7 @@ START_TEST( rpc )
     test_RpcStringBindingParseA();
     test_RpcExceptionFilter();
     test_interface_group_create();
+    test_interface_group_security();
 
     if (firewall_enabled && !is_process_elevated())
     {
