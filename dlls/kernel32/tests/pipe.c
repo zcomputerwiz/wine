@@ -4442,6 +4442,36 @@ static void test_pipe_descriptor(void)
         LocalFree(sd);
         winetest_pop_context();
     }
+
+    /* MAXIMUM_ALLOWED gets what the descriptor grants: not write, not WRITE_DAC (with which the pipe's descriptor
+     * could be rewritten) */
+    {
+        NTSTATUS (WINAPI *pNtQueryObject)(HANDLE, OBJECT_INFORMATION_CLASS, void *, ULONG, ULONG *);
+        OBJECT_BASIC_INFORMATION info;
+        PSECURITY_DESCRIPTOR sd = NULL;
+        NTSTATUS status;
+
+        pNtQueryObject = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryObject");
+        /* OWNER RIGHTS takes away the owner's implicit WRITE_DAC: the caller (the pipe's owner) is then as anyone */
+        ConvertStringSecurityDescriptorToSecurityDescriptorA("D:(A;;GR;;;WD)(A;;RC;;;OW)", SDDL_REVISION_1, &sd, NULL);
+        sa.lpSecurityDescriptor = sd;
+        sprintf(name, "\\\\.\\pipe\\wine_test_pipe_sd_%lu_max", GetCurrentProcessId());
+        server = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE, 2, 512, 512, 0, &sa);
+        ok(server != INVALID_HANDLE_VALUE, "CreateNamedPipe failed, error %lu\n", GetLastError());
+        client = CreateFileA(name, MAXIMUM_ALLOWED, 0, NULL, OPEN_EXISTING, 0, NULL);
+        ok(client != INVALID_HANDLE_VALUE, "MAXIMUM_ALLOWED open failed, error %lu\n", GetLastError());
+        if (client != INVALID_HANDLE_VALUE)
+        {
+            status = pNtQueryObject(client, ObjectBasicInformation, &info, sizeof(info), NULL);
+            ok(!status, "NtQueryObject failed, status %#lx\n", status);
+            ok(!(info.GrantedAccess & (FILE_WRITE_DATA | WRITE_DAC | WRITE_OWNER)),
+               "MAXIMUM_ALLOWED granted %#lx\n", info.GrantedAccess);
+            ok(info.GrantedAccess & FILE_READ_DATA, "MAXIMUM_ALLOWED granted %#lx\n", info.GrantedAccess);
+            CloseHandle(client);
+        }
+        CloseHandle(server);
+        LocalFree(sd);
+    }
     LocalFree(sid);
 }
 

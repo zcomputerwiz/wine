@@ -1022,6 +1022,16 @@ static struct security_descriptor *pipe_end_get_sd( struct object *obj )
     return NULL;
 }
 
+/* B159: the descriptor a local client end's handles are checked against, its pipe's (the end has none of its own),
+ * so that a handle's granted access, MAXIMUM_ALLOWED included, is what the pipe's descriptor grants */
+struct security_descriptor *pipe_client_sd( struct object *obj )
+{
+    struct pipe_end *pipe_end = (struct pipe_end *)obj;
+
+    if (obj->ops != &pipe_client_ops || !pipe_end->pipe) return NULL;
+    return pipe_end->pipe->obj.sd;
+}
+
 static int pipe_end_set_sd( struct object *obj, const struct security_descriptor *sd,
                             unsigned int set_info )
 {
