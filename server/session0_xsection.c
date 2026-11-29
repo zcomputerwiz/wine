@@ -154,7 +154,12 @@ static unsigned int section_open( const struct wex_x_global_open *go, const stru
         if (go->protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
             return STATUS_ACCESS_DENIED;
         /* C3: the creator's descriptor, checked for the caller's token (Wine checks no creation locally) */
-        if (sd && (status = sd_check_new_object( token, sd ))) return status;
+        if (sd && (status = sd_check_new_object( token, sd )))
+        {
+            fprintf( stderr, "x5: refused a global section's descriptor (status %08x, control %04x, sacl %u)\n",
+                     status, sd->control, sd->sacl_len );
+            return status;
+        }
         {
             struct x5_charge *c = charge_get( uid, 1 );
             mem_size_t size = (go->size + get_page_size() - 1) & ~((mem_size_t)get_page_size() - 1);
