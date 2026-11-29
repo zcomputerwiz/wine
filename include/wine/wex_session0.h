@@ -30,7 +30,7 @@
 /* the link message from a user's server to session 0: header, then the token description; SCM_RIGHTS carries
  * the channel. Session 0 answers with a reply. One message per connection. */
 #define WEX_SESSION0_MAGIC    0x30535857  /* "WXS0" */
-#define WEX_SESSION0_VERSION  9
+#define WEX_SESSION0_VERSION  10
 #define WEX_SESSION0_MAX_MSG  65536
 
 struct wex_session0_request
@@ -126,8 +126,38 @@ struct wex_session0_order_reply
 #define WEX_X_TOKEN           12  /* X4: struct wex_x_token_req; reply: struct wex_x_token_reply, the description */
 #define WEX_X_REPLY           0x80000000
 
-/* OPEN kinds (X1: global names); the lab build has its counter */
+/* OPEN kinds; the lab build has its counter */
+#define WEX_X_KIND_GLOBAL     1           /* X5 (M1): a name in session 0's \BaseNamedObjects; the "name" is a struct
+                                           * wex_x_global_open, the name, then a creation's descriptor */
 #define WEX_X_KIND_PROCESS    2           /* X3 (M3): the name is a process id (unsigned int); session 0 callers only */
+
+/* X5 (M1, C1): the object types of WEX_X_KIND_GLOBAL, each one entry of the routing's table (X1 adds events) */
+#define WEX_X_TYPE_SECTION    1
+
+#define WEX_X_GLOBAL_OPEN     0           /* open an existing object */
+#define WEX_X_GLOBAL_CREATE   1           /* create, or open the existing one (create-or-open, as Windows does) */
+
+struct wex_x_global_open
+{
+    unsigned int       type;        /* WEX_X_TYPE_* */
+    unsigned int       disposition; /* WEX_X_GLOBAL_* */
+    unsigned int       attributes;  /* the object attributes' flags (OBJ_CASE_INSENSITIVE, OBJ_OPENIF) */
+    unsigned int       name_len;    /* bytes of the name (relative to \BaseNamedObjects) after this */
+    unsigned int       sd_len;      /* a creation's security descriptor after the name, or 0 */
+    unsigned int       protect;     /* WEX_X_TYPE_SECTION, a creation: the page protection */
+    unsigned int       sec_flags;   /* WEX_X_TYPE_SECTION, a creation: SEC_COMMIT or SEC_RESERVE */
+    unsigned int       reserved;
+    unsigned long long size;        /* WEX_X_TYPE_SECTION, a creation: the size */
+};
+
+/* X5: the reply body of a section OPEN, after struct wex_x_granted; the reply carries exactly one descriptor
+ * (SCM_RIGHTS): the backing (memfd, sealed), read-only for a reference without SECTION_MAP_WRITE */
+struct wex_x_section_info
+{
+    unsigned long long size;        /* the section's size (page-rounded, the backing's) */
+    unsigned int       flags;       /* SEC_* (SEC_COMMIT: a SEC_RESERVE section is committed whole) */
+    unsigned int       created;     /* 1: this open created it; 0: it existed (ERROR_ALREADY_EXISTS) */
+};
 #define WEX_X_KIND_LAB        0x7f000001
 
 /* caps on what is in flight (per account of the holder; requests per link) */

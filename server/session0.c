@@ -866,9 +866,15 @@ static void session_link_event( struct fd *fd, int event )
     if (event & POLLIN)
     {
         n = link_receive( get_unix_fd( fd ), buf, sizeof(buf), &desc_fd, &bad );
+        if (n >= (ssize_t)sizeof(unsigned int) && link && link->x && *(const unsigned int *)buf == WEX_X_MAGIC)
+        {
+            /* X5 (C4): the X layer decides whether this frame may carry its one descriptor, and takes it */
+            x_conn_frame( link->x, buf, n, bad, desc_fd );
+            return;
+        }
         if (desc_fd != -1)
         {
-            close( desc_fd );  /* nothing on this link carries a descriptor */
+            close( desc_fd );  /* nothing else on this link carries a descriptor */
             bad = 1;
         }
         if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
@@ -879,11 +885,6 @@ static void session_link_event( struct fd *fd, int event )
             answer.value = 0;
             answer.status = session_order( order, &answer.value );
             send( get_unix_fd( fd ), &answer, sizeof(answer), MSG_NOSIGNAL | MSG_DONTWAIT );
-            return;
-        }
-        if (n >= (ssize_t)sizeof(unsigned int) && link && link->x && *(const unsigned int *)buf == WEX_X_MAGIC)
-        {
-            x_conn_frame( link->x, buf, n, bad );
             return;
         }
         if (n > 0) return;  /* neither: ignored */
@@ -1368,7 +1369,8 @@ static void session0_link_event( struct fd *fd, int event )
         /* X0: an X frame */
         if (n >= (ssize_t)sizeof(unsigned int) && link->x && *(const unsigned int *)buf == WEX_X_MAGIC)
         {
-            x_conn_frame( link->x, buf, n, bad );
+            /* (any descriptor was closed above and the frame marked bad: session 0 takes none, C4) */
+            x_conn_frame( link->x, buf, n, bad, -1 );
             free( buf );
             return;
         }

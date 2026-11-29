@@ -78,8 +78,15 @@ struct x_qframe
 {
     struct list               entry;
     size_t                    size;
+    int                       fd;          /* X5: the descriptor sent with it (a section OPEN's reply), or -1 */
     char                      data[1];
 };
+
+static void x_qframe_free( struct x_qframe *q )
+{
+    if (q->fd != -1) close( q->fd );
+    free( q );
+}
 
 /* a request of this side waiting for its reply; it belongs to the peer, so it outlives a lost link and is sent again
  * (with the same call number) when the same epoch links again */
@@ -91,7 +98,11 @@ struct x_call
     x_done_fn           done;
     void               *ctx;
     struct x_qframe    *frame;       /* the request as sent */
+    int                 want_fd;     /* X5: its reply may carry one descriptor (x_call_fd) */
 };
+
+/* X5: the descriptor of the reply whose done function is running (x_reply_take_fd), or -1 */
+static int reply_fd = -1;
 
 /* The owner's copy of a reply that must not be served twice (a TRY's or an OPEN's success): a request sent again
  * after a relink gets it back instead. Kept until the holder's low-water mark (the lowest call it still waits for,
@@ -105,6 +116,7 @@ struct x_cached
     unsigned int              type;
     unsigned long long        ref;
     struct wex_x_granted      granted;     /* OPEN's body */
+    int                       created;     /* OPEN: it created the object (X5's reply says so again) */
     struct object            *give_back;   /* TRY: the object taken */
     const struct x_kind_ops  *ops;
 };
@@ -179,6 +191,7 @@ struct list x_all_held = LIST_INIT( x_all_held );
 
 static void x_serve( struct x_conn *conn, const struct wex_x_header *hdr, const char *body, size_t size );
 static void x_unstall( struct x_account *account );
+static struct x_ref *x_ref_lookup( struct x_peer *peer, unsigned long long id );
 
 /* ---- randomness, epochs ---- */
 
@@ -310,6 +323,7 @@ static struct x_qframe *x_build( unsigned int type, unsigned int call, unsigned 
     if (size > WEX_SESSION0_MAX_MSG + (raw ? 4096 : 0)) return NULL;
     if (!(q = malloc( offsetof( struct x_qframe, data[size] )))) return NULL;
     q->size = size;
+    q->fd = -1;
     hdr.magic = WEX_X_MAGIC;
     hdr.size = size;
     hdr.type = type;
@@ -328,27 +342,52 @@ static struct x_qframe *x_build( unsigned int type, unsigned int call, unsigned 
     return q;
 }
 
+/* send one frame, with its descriptor if it has one (SCM_RIGHTS); what send or sendmsg returned */
+static ssize_t x_send_frame( struct x_conn *conn, struct x_qframe *q )
+{
+    char cmsg_buffer[CMSG_SPACE( sizeof(int) )];
+    struct cmsghdr *cmsg;
+    struct msghdr msg;
+    struct iovec vec;
+
+    if (q->fd == -1) return send( get_unix_fd( conn->fd ), q->data, q->size, MSG_NOSIGNAL | MSG_DONTWAIT );
+    memset( &msg, 0, sizeof(msg) );
+    memset( cmsg_buffer, 0, sizeof(cmsg_buffer) );
+    vec.iov_base = q->data;
+    vec.iov_len = q->size;
+    msg.msg_iov = &vec;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buffer;
+    msg.msg_controllen = sizeof(cmsg_buffer);
+    cmsg = CMSG_FIRSTHDR( &msg );
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN( sizeof(int) );
+    memcpy( CMSG_DATA( cmsg ), &q->fd, sizeof(int) );
+    return sendmsg( get_unix_fd( conn->fd ), &msg, MSG_NOSIGNAL | MSG_DONTWAIT );
+}
+
 /* send a frame on conn, or queue it; takes q. 1 when sent or queued, 0 when it is lost (no link, the link failed):
  * a TRY's success in it is given back */
 static int x_transmit( struct x_conn *conn, struct x_qframe *q )
 {
     if (!conn)
     {
-        free( q );
+        x_qframe_free( q );
         return 0;
     }
     if (list_empty( &conn->queue ))
     {
-        ssize_t n = send( get_unix_fd( conn->fd ), q->data, q->size, MSG_NOSIGNAL | MSG_DONTWAIT );
+        ssize_t n = x_send_frame( conn, q );
 
         if (n == (ssize_t)q->size)
         {
-            free( q );
+            x_qframe_free( q );
             return 1;
         }
         if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != ENOBUFS))
         {
-            free( q );  /* the link is ending: its end comes through poll */
+            x_qframe_free( q );  /* the link is ending: its end comes through poll */
             return 0;
         }
     }
@@ -373,13 +412,13 @@ void x_conn_writable( struct x_conn *conn )
     while (!list_empty( &conn->queue ))
     {
         struct x_qframe *q = LIST_ENTRY( list_head( &conn->queue ), struct x_qframe, entry );
-        ssize_t n = send( get_unix_fd( conn->fd ), q->data, q->size, MSG_NOSIGNAL | MSG_DONTWAIT );
+        ssize_t n = x_send_frame( conn, q );
 
         if (n != (ssize_t)q->size) break;  /* full again, or the link is ending (its end comes through poll) */
         list_remove( &q->entry );
         conn->queued -= q->size;
         conn->account->queued -= q->size;
-        free( q );
+        x_qframe_free( q );
     }
     x_account_note( conn->account, CAP_QUEUED, conn->account->queued );
     x_update_events( conn );
@@ -392,6 +431,22 @@ static void x_reply( struct x_conn *conn, const struct wex_x_header *req, unsign
     struct x_qframe *q = x_build( req->type | WEX_X_REPLY, req->call, status, ref, body, size, NULL, 0, NULL, 0, 0 );
 
     if (q) x_transmit( conn, q );
+}
+
+/* X5: an OPEN's reply, its body in two parts (struct wex_x_granted, then the kind's), with one descriptor (taken) */
+static void x_reply_fd( struct x_conn *conn, const struct wex_x_header *req, unsigned long long ref,
+                        const void *p1, size_t s1, const void *p2, size_t s2, int fd )
+{
+    struct x_qframe *q = x_build( req->type | WEX_X_REPLY, req->call, STATUS_SUCCESS, ref, p1, s1, p2, s2, NULL, 0, 0 );
+
+    if (!q)
+    {
+        if (fd != -1) close( fd );
+        x_reply( conn, req, STATUS_BUFFER_OVERFLOW, 0, NULL, 0 );
+        return;
+    }
+    q->fd = fd;
+    x_transmit( conn, q );
 }
 
 /* ---- the owner's cache of replies that must not be served twice ---- */
@@ -418,7 +473,8 @@ static void x_cache_ack( struct x_peer *peer, unsigned int low )
 }
 
 static void x_cache_add( struct x_peer *peer, const struct wex_x_header *req, unsigned long long ref,
-                         const struct wex_x_granted *granted, struct object *give_back, const struct x_kind_ops *ops )
+                         const struct wex_x_granted *granted, int created, struct object *give_back,
+                         const struct x_kind_ops *ops )
 {
     struct x_cached *c;
 
@@ -429,6 +485,7 @@ static void x_cache_add( struct x_peer *peer, const struct wex_x_header *req, un
     c->call = req->call;
     c->type = req->type;
     c->ref = ref;
+    c->created = created;
     if (granted) c->granted = *granted;
     if (give_back)
     {
@@ -447,6 +504,24 @@ static int x_cache_replay( struct x_conn *conn, const struct wex_x_header *req )
     LIST_FOR_EACH_ENTRY( c, &conn->peer->cached, struct x_cached, entry )
     {
         if (c->call != req->call || c->type != req->type) continue;
+        if (req->type == WEX_X_OPEN)
+        {
+            /* X5: the kind's part of the reply (and its descriptor) made again from the reference's object */
+            struct x_ref *ref = x_ref_lookup( conn->peer, c->ref );
+            void *data = NULL;
+            size_t size = 0;
+            int fd = -1;
+
+            if (ref && ref->ops->reply)
+            {
+                unsigned int status = ref->ops->reply( ref->obj, ref->access, c->created, &data, &size, &fd );
+
+                if (status) x_reply( conn, req, status, 0, NULL, 0 );
+                else x_reply_fd( conn, req, c->ref, &c->granted, sizeof(c->granted), data, size, fd );
+                free( data );
+                return 1;
+            }
+        }
         x_reply( conn, req, STATUS_SUCCESS, c->ref, req->type == WEX_X_OPEN ? &c->granted : NULL,
                  req->type == WEX_X_OPEN ? sizeof(c->granted) : 0 );
         return 1;
@@ -836,7 +911,7 @@ static void x_drop_frames( struct list *list )
     {
         struct x_qframe *q = LIST_ENTRY( list_head( list ), struct x_qframe, entry );
         list_remove( &q->entry );
-        free( q );
+        x_qframe_free( q );
     }
 }
 
@@ -892,23 +967,46 @@ static void x_unstall( struct x_account *account )
     }
 }
 
-static void x_reply_received( struct x_conn *conn, const struct wex_x_header *hdr, const char *body, size_t size )
+/* the call of ours a reply answers, or NULL */
+static struct x_call *x_call_of_reply( struct x_peer *peer, const struct wex_x_header *hdr )
+{
+    struct x_call *call;
+
+    if (!peer || !(hdr->type & WEX_X_REPLY)) return NULL;
+    LIST_FOR_EACH_ENTRY( call, &peer->calls, struct x_call, entry )
+        if (call->call == hdr->call && call->type == (hdr->type & ~WEX_X_REPLY)) return call;
+    return NULL;
+}
+
+/* fd: the reply's descriptor (only for a call that takes one, checked by x_conn_frame), or -1; taken */
+static void x_reply_received( struct x_conn *conn, const struct wex_x_header *hdr, const char *body, size_t size,
+                              int fd )
 {
     struct x_peer *peer = conn->peer;
     struct x_call *call;
 
-    if (!peer) return;  /* before HELLO, or a connection the peer has left: dropped */
-    LIST_FOR_EACH_ENTRY( call, &peer->calls, struct x_call, entry )
+    if (!(call = x_call_of_reply( peer, hdr )))
     {
-        if (call->call != hdr->call || call->type != (hdr->type & ~WEX_X_REPLY)) continue;
-        list_remove( &call->entry );
-        peer->call_count--;
-        call->done( call->ctx, hdr->status, hdr, body, size );
-        free( call->frame );
-        free( call );
-        return;
+        if (fd != -1) close( fd );
+        if (peer) peer->stray++;  /* a reply to no call of ours: never answered */
+        return;  /* (or before HELLO, or a connection the peer has left: dropped) */
     }
-    peer->stray++;  /* a reply to no call of ours: never answered */
+    list_remove( &call->entry );
+    peer->call_count--;
+    reply_fd = fd;
+    call->done( call->ctx, hdr->status, hdr, body, size );
+    if (reply_fd != -1) close( reply_fd );  /* not taken */
+    reply_fd = -1;
+    free( call->frame );
+    free( call );
+}
+
+int x_reply_take_fd(void)
+{
+    int fd = reply_fd;
+
+    reply_fd = -1;
+    return fd;
 }
 
 static void x_notice( struct x_conn *conn, const struct wex_x_header *hdr )
@@ -926,20 +1024,32 @@ static void x_notice( struct x_conn *conn, const struct wex_x_header *hdr )
     }
 }
 
-void x_conn_frame( struct x_conn *conn, const void *buf, size_t size, int bad )
+void x_conn_frame( struct x_conn *conn, const void *buf, size_t size, int bad, int fd )
 {
     struct wex_x_header hdr;
     const char *body = (const char *)buf + sizeof(hdr);
+    struct x_call *call;
 
-    if (size < sizeof(hdr)) return;
-    memcpy( &hdr, buf, sizeof(hdr) );
-    if (hdr.magic != WEX_X_MAGIC) return;
+    if (size < sizeof(hdr) || (memcpy( &hdr, buf, sizeof(hdr) ), hdr.magic != WEX_X_MAGIC))
+    {
+        if (fd != -1) close( fd );
+        return;
+    }
+    /* C4: a descriptor only on the reply to a call of this server that takes one (a section OPEN), exactly one
+     * (session0.c's receive marks a second as bad); with anything else it is closed and the frame is malformed */
+    if (fd != -1 && (bad || !(call = x_call_of_reply( conn->peer, &hdr )) || !call->want_fd))
+    {
+        close( fd );
+        fd = -1;
+        bad = 1;
+    }
     if (bad || hdr.size != size || size > WEX_SESSION0_MAX_MSG)
     {
+        if (fd != -1) close( fd );
         fprintf( stderr, "x0: a cut or malformed frame (type %x, %lu bytes, %u said) from server pid %d\n", hdr.type,
                  (unsigned long)size, hdr.size, (int)conn->pid );
         /* a reply, a NOTICE or a HELLO is never answered (two servers would bounce it for ever); nor anything before
-         * the HELLO. Frames with descriptors arrive here as bad (session0.c): none carries one before X5. */
+         * the HELLO */
         if (conn->peer && !(hdr.type & WEX_X_REPLY) && hdr.type != WEX_X_HELLO && hdr.type != WEX_X_NOTICE)
             x_reply( conn, &hdr, STATUS_INVALID_PARAMETER, 0, NULL, 0 );
         else if (conn->peer) conn->peer->stray++;
@@ -948,7 +1058,7 @@ void x_conn_frame( struct x_conn *conn, const void *buf, size_t size, int bad )
     size -= sizeof(hdr);
     if (hdr.type & WEX_X_REPLY)
     {
-        x_reply_received( conn, &hdr, body, size );
+        x_reply_received( conn, &hdr, body, size, fd );
         return;
     }
     switch (hdr.type)
@@ -977,6 +1087,7 @@ void x_conn_frame( struct x_conn *conn, const void *buf, size_t size, int bad )
             return;
         }
         q->size = size + sizeof(hdr);
+        q->fd = -1;
         memcpy( q->data, buf, q->size );
         list_add_tail( &conn->stalled, &q->entry );
         conn->inflight_in++;
@@ -1011,6 +1122,7 @@ static void x_serve_open( struct x_conn *conn, const struct wex_x_header *hdr, c
     struct token *token;
     struct x_ref *ref;
     unsigned int status;
+    int created = 0;
 
     if (size < sizeof(open)) goto invalid;
     memcpy( &open, body, sizeof(open) );
@@ -1034,8 +1146,8 @@ static void x_serve_open( struct x_conn *conn, const struct wex_x_header *hdr, c
         x_reply( conn, hdr, STATUS_INSUFFICIENT_RESOURCES, 0, NULL, 0 );
         return;
     }
-    status = ops->open( body + sizeof(open) + hdr->desc_size, open.name_size, open.access, token, &obj,
-                        &granted.access );
+    status = ops->open( body + sizeof(open) + hdr->desc_size, open.name_size, open.access, token, peer->uid, &obj,
+                        &granted.access, &created );
     if (!status && !(ref = calloc( 1, sizeof(*ref) )))
     {
         release_object( obj );
@@ -1060,7 +1172,25 @@ static void x_serve_open( struct x_conn *conn, const struct wex_x_header *hdr, c
     x_account_note( peer->account, CAP_REFS, peer->account->refs );
     granted.ready = ops->ready( obj );
     lab_last_ref = ref->id;
-    x_cache_add( peer, hdr, ref->id, &granted, NULL, NULL );  /* sent again after a relink: the same reference */
+    if (ops->reply)
+    {
+        /* X5: the kind's part of the reply, and its descriptor (a section's backing) */
+        void *data = NULL;
+        size_t data_size = 0;
+        int fd = -1;
+
+        if ((status = ops->reply( obj, granted.access, created, &data, &data_size, &fd )))
+        {
+            x_ref_free( ref );  /* nothing was given out, nothing cached */
+            x_reply( conn, hdr, status, 0, NULL, 0 );
+            return;
+        }
+        x_cache_add( peer, hdr, ref->id, &granted, created, NULL, NULL );
+        x_reply_fd( conn, hdr, ref->id, &granted, sizeof(granted), data, data_size, fd );
+        free( data );
+        return;
+    }
+    x_cache_add( peer, hdr, ref->id, &granted, created, NULL, NULL );  /* sent again after a relink: the same reference */
     x_reply( conn, hdr, STATUS_SUCCESS, ref->id, &granted, sizeof(granted) );
     return;
 
@@ -1254,7 +1384,7 @@ static void x_serve( struct x_conn *conn, const struct wex_x_header *hdr, const 
          * mark passes it: replayed if the try comes again after a relink, given back if the peer's epoch ends first.
          * A failed try re-arms in the same step, as does a successful one for the next wait. */
         status = ref->ops->try_acquire( ref->obj );
-        if (!status) x_cache_add( conn->peer, hdr, ref->id, NULL, ref->obj, ref->ops );
+        if (!status) x_cache_add( conn->peer, hdr, ref->id, NULL, 0, ref->obj, ref->ops );
         x_reply( conn, hdr, status, ref->id, NULL, 0 );
         x_arm( ref );
         return;
@@ -1263,9 +1393,27 @@ static void x_serve( struct x_conn *conn, const struct wex_x_header *hdr, const 
 
 /* ---- the holder's calls ---- */
 
+static unsigned int x_call_ex( struct x_peer *peer, unsigned int type, unsigned long long ref,
+                               const void *body, size_t body_size, const void *desc, size_t desc_size,
+                               const void *extra, size_t extra_size, int raw, int want_fd, x_done_fn done, void *ctx );
+
 unsigned int x_call( struct x_peer *peer, unsigned int type, unsigned long long ref,
                      const void *body, size_t body_size, const void *desc, size_t desc_size,
                      const void *extra, size_t extra_size, int raw, x_done_fn done, void *ctx )
+{
+    return x_call_ex( peer, type, ref, body, body_size, desc, desc_size, extra, extra_size, raw, 0, done, ctx );
+}
+
+unsigned int x_call_fd( struct x_peer *peer, unsigned int type, unsigned long long ref,
+                        const void *body, size_t body_size, const void *desc, size_t desc_size,
+                        const void *extra, size_t extra_size, x_done_fn done, void *ctx )
+{
+    return x_call_ex( peer, type, ref, body, body_size, desc, desc_size, extra, extra_size, 0, 1, done, ctx );
+}
+
+static unsigned int x_call_ex( struct x_peer *peer, unsigned int type, unsigned long long ref,
+                               const void *body, size_t body_size, const void *desc, size_t desc_size,
+                               const void *extra, size_t extra_size, int raw, int want_fd, x_done_fn done, void *ctx )
 {
     struct x_conn *conn = peer ? peer->conn : NULL;
     struct x_call *call;
@@ -1280,6 +1428,7 @@ unsigned int x_call( struct x_peer *peer, unsigned int type, unsigned long long 
     call->type = type;
     call->done = done;
     call->ctx = ctx;
+    call->want_fd = want_fd;
     if (!(call->frame = x_build( type, call->call, 0, ref, body, body_size, desc, desc_size, extra, extra_size, raw )))
     {
         free( call );

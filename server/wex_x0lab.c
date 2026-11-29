@@ -113,7 +113,7 @@ static struct lab_counter *counter_get( const char *name, size_t len )
 }
 
 static unsigned int lab_open( const void *name, unsigned int size, unsigned int access, struct token *token,
-                              struct object **obj, unsigned int *granted )
+                              uid_t uid, struct object **obj, unsigned int *granted, int *created )
 {
     struct lab_counter *counter = counter_get( name, size );
 
