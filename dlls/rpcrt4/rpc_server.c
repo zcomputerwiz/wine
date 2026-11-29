@@ -1448,7 +1448,7 @@ static void endpoint_sd_to_pipe(PSECURITY_DESCRIPTOR sd, PSID creator)
     static const DWORD creator_only = FILE_CREATE_PIPE_INSTANCE | WRITE_DAC | WRITE_OWNER;
     static GENERIC_MAPPING file_mapping = { FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE,
                                             FILE_ALL_ACCESS };
-    BYTE owner_rights[SECURITY_MAX_SID_SIZE];
+    BYTE owner_rights[SECURITY_MAX_SID_SIZE] = {0};
     DWORD i, size = sizeof(owner_rights);
     BOOL present, defaulted;
     PACL dacl;
