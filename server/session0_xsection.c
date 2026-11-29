@@ -162,9 +162,12 @@ static unsigned int section_open( const struct wex_x_global_open *go, const stru
         }
         {
             struct x5_charge *c = charge_get( uid, 1 );
-            mem_size_t size = (go->size + get_page_size() - 1) & ~((mem_size_t)get_page_size() - 1);
+            mem_size_t size;
 
             if (!c) return STATUS_NO_MEMORY;
+            /* the size comes from the client: refused over the cap before rounding (which would wrap near 2^64) */
+            if (go->size > X5_CAP_BYTES) return STATUS_INSUFFICIENT_RESOURCES;
+            size = (go->size + get_page_size() - 1) & ~((mem_size_t)get_page_size() - 1);
             /* the cap is checked before the backing is made (Q3), at the full size (a SEC_RESERVE one too) */
             if (!go->size || c->count >= X5_CAP_COUNT || c->bytes + size > X5_CAP_BYTES)
                 return go->size ? STATUS_INSUFFICIENT_RESOURCES : STATUS_INVALID_PARAMETER;
@@ -516,6 +519,7 @@ static void scall_open_done( void *ctx, unsigned int status, const struct wex_x_
     struct x_held *held;
     WCHAR *name;
     int fd = x_reply_take_fd();
+    int issued = !status && reply && reply->ref;  /* session 0 gave us a reference: always released or kept */
 
     if (!status && (body_size != sizeof(granted) + sizeof(info) || !reply->ref)) status = STATUS_INVALID_PARAMETER;
     if (!status)
@@ -531,7 +535,7 @@ static void scall_open_done( void *ctx, unsigned int status, const struct wex_x_
     if (status || call->status != STATUS_PENDING)
     {
         if (fd != -1) close( fd );
-        if (!status)  /* a late answer, or a bad backing: the reference goes at once */
+        if (issued)  /* a late answer, a bad reply or a bad backing: the reference goes at once */
             x_call( call->peer, WEX_X_RELEASE, reply->ref, NULL, 0, NULL, 0, NULL, 0, 0, x_ignore, NULL );
         if (status == STATUS_OBJECT_NAME_NOT_FOUND) call->fallback = 1;
         scall_end( call, status );
@@ -675,6 +679,12 @@ int x_create_mapping_remote( const struct unicode_str *leaf, unsigned int access
     go.sd_len = sd ? descriptor_size( sd ) : 0;
     go.protect = protect;
     go.sec_flags = flags & (SEC_COMMIT | SEC_RESERVE);
+    if (flags & ~(SEC_COMMIT | SEC_RESERVE))
+    {
+        /* cacheability (SEC_NOCACHE, SEC_WRITECOMBINE) means nothing to a memfd: dropped, as a local one ignores it */
+        static int warned;
+        if (!warned++) fprintf( stderr, "x5: FIXME: section flags %#x dropped on a global section\n", flags );
+    }
     go.size = size;
     return global_section_call( leaf, access, attributes, &go, sd, go.sd_len, handle );
 }

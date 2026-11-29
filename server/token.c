@@ -3607,7 +3607,10 @@ unsigned int sd_check_new_object( struct token *token, const struct security_des
             if (!token_has_privilege( token, SeSecurityPrivilege )) return STATUS_PRIVILEGE_NOT_HELD;
             continue;
         }
-        if (sid->sub_count && sid->sub_auth[sid->sub_count - 1] > token->integrity_rid &&
+        /* a label's SID is under the mandatory label authority (16); anything else is no integrity level */
+        if (sid->id_auth[0] || sid->id_auth[1] || sid->id_auth[2] || sid->id_auth[3] || sid->id_auth[4] ||
+            sid->id_auth[5] != 16 || sid->sub_count != 1) return STATUS_INVALID_LABEL;
+        if (sid->sub_auth[0] > token->integrity_rid &&
             !token_has_privilege( token, SeRelabelPrivilege )) return STATUS_INVALID_LABEL;
     }
     return STATUS_SUCCESS;
