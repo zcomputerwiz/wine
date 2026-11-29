@@ -55,6 +55,8 @@ namespace Windows.UI.Composition {
     interface ICompositionBatchCompletedEventArgs;
     interface ICompositionBrush;
     interface ICompositionBrushFactory;
+interface ICompositionCapabilities;
+interface ICompositionCapabilitiesStatics;
     interface ICompositionClip;
     interface ICompositionClip2;
     interface ICompositionClipFactory;
@@ -124,6 +126,7 @@ namespace Windows.UI.Composition {
     runtimeclass CompositionAnimation;
     runtimeclass CompositionBatchCompletedEventArgs;
     runtimeclass CompositionBrush;
+runtimeclass CompositionCapabilities;
     runtimeclass CompositionClip;
     runtimeclass CompositionColorBrush;
     runtimeclass CompositionCommitBatch;
@@ -162,6 +165,7 @@ namespace Windows.UI.Composition {
         interface Windows.Foundation.Collections.IIterator<Windows.UI.Composition.CompositionAnimation *>;
         interface Windows.Foundation.Collections.IIterator<Windows.UI.Composition.Visual *>;
         interface Windows.Foundation.TypedEventHandler<IInspectable *, Windows.UI.Composition.CompositionBatchCompletedEventArgs *>;
+        interface Windows.Foundation.TypedEventHandler<Windows.UI.Composition.CompositionCapabilities *, IInspectable *>;
         interface Windows.Foundation.TypedEventHandler<Windows.UI.Composition.CompositionGraphicsDevice *, Windows.UI.Composition.RenderingDeviceReplacedEventArgs *>;
     }
 
@@ -450,6 +454,30 @@ namespace Windows.UI.Composition {
     ]
     interface ICompositionDrawingSurfaceFactory : IInspectable
     {
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 4.0),
+        exclusiveto(Windows.UI.Composition.CompositionCapabilities),
+        uuid(8253353e-b517-48bc-b1e8-4b3561a2e181)
+    ]
+    interface ICompositionCapabilities : IInspectable
+    {
+        HRESULT AreEffectsSupported([out, retval] boolean *value);
+        HRESULT AreEffectsFast([out, retval] boolean *value);
+        [eventadd] HRESULT Changed([in] Windows.Foundation.TypedEventHandler<Windows.UI.Composition.CompositionCapabilities *, IInspectable *> *handler,
+                                   [out, retval] EventRegistrationToken *token);
+        [eventremove] HRESULT Changed([in] EventRegistrationToken token);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 4.0),
+        exclusiveto(Windows.UI.Composition.CompositionCapabilities),
+        uuid(f7b7a86e-6416-49e5-8ddf-afe949e20562)
+    ]
+    interface ICompositionCapabilitiesStatics : IInspectable
+    {
+        HRESULT GetForCurrentView([out, retval] Windows.UI.Composition.CompositionCapabilities **value);
     }
 
     [
@@ -988,6 +1016,17 @@ namespace Windows.UI.Composition {
         [default] interface Windows.UI.Composition.ICompositionDrawingSurface;
         /* [contract(Windows.Foundation.UniversalApiContract, 4.0)] interface Windows.UI.Composition.ICompositionDrawingSurface2; */
         interface Windows.UI.Composition.ICompositionSurface;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 4.0),
+        marshaling_behavior(agile),
+        static(Windows.UI.Composition.ICompositionCapabilitiesStatics, Windows.Foundation.UniversalApiContract, 4.0),
+        threading(both)
+    ]
+    runtimeclass CompositionCapabilities
+    {
+        [default] interface Windows.UI.Composition.ICompositionCapabilities;
     }
 
     [

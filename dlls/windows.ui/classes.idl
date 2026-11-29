@@ -48,6 +48,7 @@ namespace Windows.UI.ApplicationSettings {
 
 namespace Windows.UI.Composition {
     runtimeclass Compositor;
+    runtimeclass CompositionCapabilities;
 }
 
 namespace WindowsUdk.Foundation.Metadata {
