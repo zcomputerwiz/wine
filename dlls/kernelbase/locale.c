@@ -6977,9 +6977,11 @@ INT WINAPI DECLSPEC_HOTPATCH LCMapStringEx( const WCHAR *locale, DWORD flags, co
 
     flags &= ~LOCALE_USE_CP_ACP;
 
-    if (src == dst && (flags & ~(LCMAP_LOWERCASE | LCMAP_UPPERCASE)))
+    /* only a case mapping (LCMAP_LINGUISTIC_CASING allowed with it) may be done in place */
+    if (src == dst && ((flags & ~(LCMAP_LOWERCASE | LCMAP_UPPERCASE | LCMAP_LINGUISTIC_CASING))
+                       || !(flags & (LCMAP_LOWERCASE | LCMAP_UPPERCASE))))
     {
-        SetLastError( ERROR_INVALID_FLAGS );
+        SetLastError( ERROR_INVALID_PARAMETER );
         return 0;
     }
     if (flags & (LCMAP_LOWERCASE | LCMAP_UPPERCASE | LCMAP_SORTKEY))
