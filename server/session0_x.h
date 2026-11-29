@@ -42,8 +42,10 @@ extern void x_init(void);
 /* session0.c: a session link (its fd, no reference taken; the peer's account, Unix pid and session) now carries X
  * frames; this side's HELLO goes out at once */
 extern struct x_conn *x_conn_create( struct fd *fd, uid_t uid, pid_t pid, unsigned int session );
-/* one message of the link that starts with WEX_X_MAGIC (bad: cut, or with descriptors) */
-extern void x_conn_frame( struct x_conn *conn, const void *buf, size_t size, int bad );
+/* one message of the link that starts with WEX_X_MAGIC (bad: cut, or more than one descriptor); fd: the one
+ * descriptor that came with it, or -1. This file takes fd: it is closed unless the frame is the reply to a call of
+ * this server that takes a descriptor (X5: a section OPEN, C4) */
+extern void x_conn_frame( struct x_conn *conn, const void *buf, size_t size, int bad, int fd );
 /* the socket can take more (POLLOUT) */
 extern void x_conn_writable( struct x_conn *conn );
 /* the link ended; conn is freed */
@@ -55,9 +57,10 @@ extern int x_conn_events( const struct x_conn *conn );
 struct x_kind_ops
 {
     unsigned int kind;  /* WEX_X_KIND_* */
-    /* open name (bytes) for the caller's token: the object (a reference for the caller) and the rights granted */
-    unsigned int (*open)( const void *name, unsigned int size, unsigned int access, struct token *token,
-                          struct object **obj, unsigned int *granted );
+    /* open name (bytes) for the caller's token (of account uid): the object (a reference for the caller), the rights
+     * granted, and whether this open created it */
+    unsigned int (*open)( const void *name, unsigned int size, unsigned int access, struct token *token, uid_t uid,
+                          struct object **obj, unsigned int *granted, int *created );
     int (*ready)( struct object *obj );
     /* STATUS_SUCCESS (taken) or STATUS_TIMEOUT */
     unsigned int (*try_acquire)( struct object *obj );
@@ -74,6 +77,10 @@ struct x_kind_ops
      * caller's token; the rights given in *granted, the description malloc'ed in *data */
     unsigned int (*token)( struct object *obj, unsigned int granted, struct token *caller, unsigned int access,
                            unsigned int *token_granted, void **data, size_t *data_size );
+    /* X5 (may be NULL): after a successful open (and for its replay after a relink), what the reply carries after
+     * struct wex_x_granted (malloc'ed in *data) and the descriptor it sends (*fd, the caller's to close; -1: none) */
+    unsigned int (*reply)( struct object *obj, unsigned int granted, int created, void **data, size_t *size,
+                           int *fd );
 };
 extern void x_register_kind( const struct x_kind_ops *ops );
 /* the object may have become ready: armed subscriptions on it get their notice */
@@ -110,6 +117,13 @@ typedef void (*x_done_fn)( void *ctx, unsigned int status, const struct wex_x_he
 extern unsigned int x_call( struct x_peer *peer, unsigned int type, unsigned long long ref,
                             const void *body, size_t body_size, const void *desc, size_t desc_size,
                             const void *extra, size_t extra_size, int raw, x_done_fn done, void *ctx );
+/* X5: x_call for a request whose reply may carry one descriptor (a section OPEN); done takes it with
+ * x_reply_take_fd, or it is closed after done returns */
+extern unsigned int x_call_fd( struct x_peer *peer, unsigned int type, unsigned long long ref,
+                               const void *body, size_t body_size, const void *desc, size_t desc_size,
+                               const void *extra, size_t extra_size, x_done_fn done, void *ctx );
+/* in a done function of x_call_fd: the reply's descriptor (now the caller's), or -1 */
+extern int x_reply_take_fd(void);
 extern struct x_held *x_held_add( struct x_peer *peer, unsigned long long id, unsigned int granted );
 extern struct x_held *x_held_find( unsigned long long id );
 extern void x_held_free( struct x_held *held );

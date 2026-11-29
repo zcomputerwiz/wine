@@ -69,7 +69,7 @@ static int process_class_supported( unsigned int info_class )
 }
 
 static unsigned int xproc_open( const void *name, unsigned int size, unsigned int access, struct token *token,
-                                struct object **obj, unsigned int *granted )
+                                uid_t uid, struct object **obj, unsigned int *granted, int *created )
 {
     struct process *process;
     unsigned int pid, mapped;
