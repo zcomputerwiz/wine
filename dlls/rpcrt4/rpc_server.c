@@ -44,6 +44,7 @@
 #include "rpc_defs.h"
 #include "ncastatus.h"
 #include "secext.h"
+#include "sddl.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(rpc);
 
@@ -96,6 +97,7 @@ struct rpc_interface_group
 };
 
 static void rpc_group_stop(struct rpc_interface_group *group);
+static RPC_STATUS make_endpoint_sd(const char *protseq, PSECURITY_DESCRIPTOR source, PSECURITY_DESCRIPTOR *sd);
 
 static RPC_STATUS copy_group_sd(void *source, void **copy)
 {
@@ -1226,16 +1228,18 @@ static BOOL RPCRT4_protseq_is_endpoint_registered(RpcServerProtseq *protseq, con
   return registered;
 }
 
-static RPC_STATUS RPCRT4_use_protseq(RpcServerProtseq* ps, const char *endpoint)
+/* an endpoint already in use keeps the descriptor it was opened with */
+static RPC_STATUS RPCRT4_use_protseq(RpcServerProtseq* ps, const char *endpoint, PSECURITY_DESCRIPTOR source)
 {
+  PSECURITY_DESCRIPTOR sd;
   RPC_STATUS status;
 
   EnterCriticalSection(&ps->cs);
 
   if (RPCRT4_protseq_is_endpoint_registered(ps, endpoint))
     status = RPC_S_OK;
-  else
-    status = ps->ops->open_endpoint(ps, endpoint);
+  else if (!(status = make_endpoint_sd(ps->Protseq, source, &sd)))
+    status = ps->ops->open_endpoint(ps, endpoint, sd);
 
   LeaveCriticalSection(&ps->cs);
 
@@ -1429,11 +1433,11 @@ static void rpc_group_stop(struct rpc_interface_group *group)
     }
 }
 
-/* An ncalrpc endpoint is an ALPC port on Windows and a named pipe in Wine. In the endpoint's descriptor (the group's
- * own copy), the port's connect right (1) also grants the pipe rights an ncalrpc client opens with, so that the
- * descriptor admits and refuses the callers it does on Windows (measured: a grant of 1 alone connects, READ_CONTROL
- * alone does not). */
-static void group_endpoint_sd_to_pipe(PSECURITY_DESCRIPTOR sd)
+/* An ncalrpc endpoint is an ALPC port on Windows and a named pipe in Wine. In the endpoint's descriptor (our own
+ * copy), the port's connect right (1) also grants the pipe rights an ncalrpc client opens with, and so do the generic
+ * rights whose port mapping includes it (read, write, all), so that the descriptor admits and refuses the callers it
+ * does on Windows (measured: 1, GENERIC_READ and GENERIC_READ | GENERIC_WRITE connect; READ_CONTROL alone does not). */
+static void endpoint_sd_to_pipe(PSECURITY_DESCRIPTOR sd)
 {
     BOOL present, defaulted;
     PACL dacl;
@@ -1446,8 +1450,50 @@ static void group_endpoint_sd_to_pipe(PSECURITY_DESCRIPTOR sd)
 
         if (!GetAce(dacl, i, (void **)&ace)) return;
         if (ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE && ace->Header.AceType != ACCESS_DENIED_ACE_TYPE) continue;
-        if (ace->Mask & 1) ace->Mask |= FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES;
+        if (ace->Mask & (1 | GENERIC_READ | GENERIC_WRITE | GENERIC_ALL))
+            ace->Mask |= FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES;
     }
+}
+
+/* The descriptor of an endpoint's pipe instances (B167), a malloc'd copy, NULL for a TCP endpoint. The caller's
+ * descriptor as given (ncacn_np) or with the port rights mapped (ncalrpc); without one, the one Windows' runtime
+ * gives an ncacn_np endpoint (measured): Everyone and Anonymous 0x12019b (read and write, not FILE_APPEND_DATA, so
+ * nobody else adds instances), the creator full access. An ncalrpc endpoint gets it too: on Windows any caller
+ * connects to one without a descriptor, and 0x12019b holds the rights an ncalrpc client opens with. */
+static RPC_STATUS make_endpoint_sd(const char *protseq, PSECURITY_DESCRIPTOR source, PSECURITY_DESCRIPTOR *sd)
+{
+    BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    PSECURITY_DESCRIPTOR built;
+    WCHAR sddl[160], *user;
+    RPC_STATUS status;
+    HANDLE token;
+    DWORD size;
+
+    *sd = NULL;
+    if (strcmp(protseq, "ncalrpc") && strcmp(protseq, "ncacn_np")) return RPC_S_OK;
+    if (source)
+    {
+        if ((status = copy_group_sd(source, sd))) return status;
+        if (!strcmp(protseq, "ncalrpc")) endpoint_sd_to_pipe(*sd);
+        return RPC_S_OK;
+    }
+    if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token) &&
+        !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return GetLastError();
+    if (!GetTokenInformation(token, TokenUser, buffer, sizeof(buffer), &size) ||
+        !ConvertSidToStringSidW(((TOKEN_USER *)buffer)->User.Sid, &user))
+    {
+        status = GetLastError();
+        CloseHandle(token);
+        return status;
+    }
+    CloseHandle(token);
+    swprintf(sddl, ARRAY_SIZE(sddl), L"D:(A;;0x12019b;;;WD)(A;;0x12019b;;;AN)(A;;FA;;;%s)", user);
+    LocalFree(user);
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &built, NULL))
+        return GetLastError();
+    status = copy_group_sd(built, sd);
+    LocalFree(built);
+    return status;
 }
 
 static RPC_STATUS rpc_group_start(struct rpc_interface_group *group)
@@ -1506,10 +1552,11 @@ static RPC_STATUS rpc_group_start(struct rpc_interface_group *group)
         status = alloc_serverprotoseq(item->Backlog, "ncalrpc", &group->protseqs, &ps);
         if (!status)
         {
+            PSECURITY_DESCRIPTOR sd;
+
             ps->group = group;
-            group_endpoint_sd_to_pipe(item->SecurityDescriptor);
-            ps->endpoint_sd = item->SecurityDescriptor;
-            status = ps->ops->open_endpoint(ps, endpoint);
+            if (!(status = make_endpoint_sd("ncalrpc", item->SecurityDescriptor, &sd)))
+                status = ps->ops->open_endpoint(ps, endpoint, sd);
         }
         free(endpoint);
         if (status) return status;
@@ -1619,7 +1666,7 @@ RPC_STATUS WINAPI RpcServerUseProtseqEpExA( RPC_CSTR Protseq, UINT MaxCalls, RPC
   if (status != RPC_S_OK)
     return status;
 
-  return RPCRT4_use_protseq(ps, (const char *)Endpoint);
+  return RPCRT4_use_protseq(ps, (const char *)Endpoint, SecurityDescriptor);
 }
 
 /***********************************************************************
@@ -1644,7 +1691,7 @@ RPC_STATUS WINAPI RpcServerUseProtseqEpExW( RPC_WSTR Protseq, UINT MaxCalls, RPC
     return status;
 
   EndpointA = RPCRT4_strdupWtoA(Endpoint);
-  status = RPCRT4_use_protseq(ps, EndpointA);
+  status = RPCRT4_use_protseq(ps, EndpointA, SecurityDescriptor);
   free(EndpointA);
   return status;
 }
@@ -1663,7 +1710,7 @@ RPC_STATUS WINAPI RpcServerUseProtseqA(RPC_CSTR Protseq, unsigned int MaxCalls, 
   if (status != RPC_S_OK)
     return status;
 
-  return RPCRT4_use_protseq(ps, NULL);
+  return RPCRT4_use_protseq(ps, NULL, SecurityDescriptor);
 }
 
 /***********************************************************************
@@ -1683,7 +1730,7 @@ RPC_STATUS WINAPI RpcServerUseProtseqW(RPC_WSTR Protseq, unsigned int MaxCalls, 
   if (status != RPC_S_OK)
     return status;
 
-  return RPCRT4_use_protseq(ps, NULL);
+  return RPCRT4_use_protseq(ps, NULL, SecurityDescriptor);
 }
 
 void RPCRT4_destroy_all_protseqs(void)

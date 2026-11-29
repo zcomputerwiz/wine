@@ -93,7 +93,7 @@ static RPC_STATUS rpcrt4_conn_create_pipe_ex(RpcConnection *conn, BOOL first)
 {
     RpcConnection_np *connection = (RpcConnection_np *) conn;
     RpcServerProtseq *ps = conn->protseq;
-    SECURITY_ATTRIBUTES attrs = { sizeof(attrs), ps ? ps->endpoint_sd : NULL, FALSE };
+    SECURITY_ATTRIBUTES attrs = { sizeof(attrs), conn->listen_sd, FALSE };
     DWORD access = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
     DWORD mode = PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE;
 
@@ -122,9 +122,10 @@ static RPC_STATUS rpcrt4_conn_create_pipe(RpcConnection *conn)
     return rpcrt4_conn_create_pipe_ex(conn, FALSE);
 }
 
-/* the rights an ncalrpc client opens its pipe with: read, write messages, set the read mode. Not GENERIC_WRITE,
- * whose FILE_APPEND_DATA bit is FILE_CREATE_PIPE_INSTANCE (an interface group's endpoint descriptor grants these
- * for the port's connect right, as on Windows) */
+/* the rights a client opens an endpoint's pipe with (ncalrpc and ncacn_np): read, write messages, set the read mode.
+ * Not GENERIC_WRITE, whose FILE_APPEND_DATA bit is FILE_CREATE_PIPE_INSTANCE: an endpoint's default descriptor grants
+ * Everyone 0x12019b, read and write without that bit, as Windows' does for ncacn_np, and an ncalrpc endpoint's
+ * descriptor grants these for the port's connect right */
 #define NCALRPC_CLIENT_ACCESS (FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES)
 
 static RPC_STATUS rpcrt4_conn_open_pipe(RpcConnection *Connection, LPCSTR pname, BOOL wait, DWORD access)
@@ -223,7 +224,8 @@ static RPC_STATUS rpcrt4_ncalrpc_open(RpcConnection* Connection)
   return r;
 }
 
-static RPC_STATUS rpcrt4_protseq_ncalrpc_open_endpoint(RpcServerProtseq* protseq, const char *endpoint)
+static RPC_STATUS rpcrt4_protseq_ncalrpc_open_endpoint(RpcServerProtseq* protseq, const char *endpoint,
+                                                       PSECURITY_DESCRIPTOR sd)
 {
   RPC_STATUS r;
   RpcConnection *Connection;
@@ -242,9 +244,13 @@ static RPC_STATUS rpcrt4_protseq_ncalrpc_open_endpoint(RpcServerProtseq* protseq
   r = RPCRT4_CreateConnection(&Connection, TRUE, protseq->Protseq, NULL,
                               endpoint, NULL, NULL, NULL, NULL);
   if (r != RPC_S_OK)
+  {
+      free(sd);
       return r;
+  }
 
   ((RpcConnection_np*)Connection)->listen_pipe = ncalrpc_pipe_name(Connection->Endpoint);
+  Connection->listen_sd = sd;
   Connection->protseq = protseq;
   r = rpcrt4_conn_create_pipe_ex(Connection, TRUE);
   if (r)
@@ -283,13 +289,14 @@ static RPC_STATUS rpcrt4_ncacn_np_open(RpcConnection* Connection)
     return RPC_S_OK;
 
   pname = ncacn_pipe_name(Connection->Endpoint);
-  r = rpcrt4_conn_open_pipe(Connection, pname, FALSE, GENERIC_READ | GENERIC_WRITE);
+  r = rpcrt4_conn_open_pipe(Connection, pname, FALSE, NCALRPC_CLIENT_ACCESS);
   I_RpcFree(pname);
 
   return r;
 }
 
-static RPC_STATUS rpcrt4_protseq_ncacn_np_open_endpoint(RpcServerProtseq *protseq, const char *endpoint)
+static RPC_STATUS rpcrt4_protseq_ncacn_np_open_endpoint(RpcServerProtseq *protseq, const char *endpoint,
+                                                        PSECURITY_DESCRIPTOR sd)
 {
   RPC_STATUS r;
   RpcConnection *Connection;
@@ -308,9 +315,13 @@ static RPC_STATUS rpcrt4_protseq_ncacn_np_open_endpoint(RpcServerProtseq *protse
   r = RPCRT4_CreateConnection(&Connection, TRUE, protseq->Protseq, NULL,
                               endpoint, NULL, NULL, NULL, NULL);
   if (r != RPC_S_OK)
+  {
+    free(sd);
     return r;
+  }
 
   ((RpcConnection_np*)Connection)->listen_pipe = ncacn_pipe_name(Connection->Endpoint);
+  Connection->listen_sd = sd;
   r = rpcrt4_conn_create_pipe(Connection);
 
   EnterCriticalSection(&protseq->cs);
@@ -1261,7 +1272,8 @@ static RPC_STATUS rpcrt4_ncacn_ip_tcp_open(RpcConnection* Connection)
   return RPC_S_SERVER_UNAVAILABLE;
 }
 
-static RPC_STATUS rpcrt4_protseq_ncacn_ip_tcp_open_endpoint(RpcServerProtseq *protseq, const char *endpoint)
+static RPC_STATUS rpcrt4_protseq_ncacn_ip_tcp_open_endpoint(RpcServerProtseq *protseq, const char *endpoint,
+                                                            PSECURITY_DESCRIPTOR sd)
 {
     RPC_STATUS status = RPC_S_CANT_CREATE_ENDPOINT;
     int sock;
@@ -1271,6 +1283,7 @@ static RPC_STATUS rpcrt4_protseq_ncacn_ip_tcp_open_endpoint(RpcServerProtseq *pr
     struct addrinfo hints;
 
     TRACE("(%p, %s)\n", protseq, endpoint);
+    free(sd); /* a TCP endpoint has no descriptor */
 
     hints.ai_flags          = AI_PASSIVE /* for non-localhost addresses */;
     hints.ai_family         = PF_UNSPEC;
@@ -3456,6 +3469,7 @@ void RPCRT4_ReleaseConnection(RpcConnection *connection)
         if (connection->QOS) RpcQualityOfService_Release(connection->QOS);
 
         /* server-only */
+        free(connection->listen_sd);
         if (connection->server_binding) RPCRT4_ReleaseBinding(connection->server_binding);
         else if (connection->assoc) RpcAssoc_ConnectionReleased(connection->assoc);
 

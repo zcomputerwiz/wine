@@ -45,7 +45,6 @@ typedef struct _RpcServerProtseq
   /* set when server thread has finished opening connections */
   HANDLE server_ready_event;
   struct rpc_interface_group *group;
-  void *endpoint_sd;
   LONG stopping;
 } RpcServerProtseq;
 
@@ -60,8 +59,9 @@ struct protseq_ops
     /* returns -1 for failure, 0 for server state changed and 1 to indicate a
      * new connection was established */
     int (*wait_for_new_connection)(RpcServerProtseq *protseq, unsigned int count, void *wait_array);
-    /* opens the endpoint and optionally begins listening */
-    RPC_STATUS (*open_endpoint)(RpcServerProtseq *protseq, const char *endpoint);
+    /* opens the endpoint and optionally begins listening; takes ownership of sd (malloc'd, may be NULL), the
+     * descriptor of the endpoint's pipe instances */
+    RPC_STATUS (*open_endpoint)(RpcServerProtseq *protseq, const char *endpoint, PSECURITY_DESCRIPTOR sd);
 };
 
 typedef struct _RpcServerInterface

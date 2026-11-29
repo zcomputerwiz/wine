@@ -94,6 +94,7 @@ typedef struct _RpcConnection
   struct list protseq_entry;
   struct _RpcServerProtseq *protseq;
   struct _RpcBinding *server_binding;
+  void *listen_sd; /* a listener's endpoint descriptor (malloc'd): every pipe instance it creates gets it */
 } RpcConnection;
 
 struct connection_ops {
