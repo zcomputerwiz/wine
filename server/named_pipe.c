@@ -1776,9 +1776,13 @@ static struct object *named_pipe_open_file( struct object *obj, unsigned int acc
     struct named_pipe *pipe = (struct named_pipe *)obj;
     struct pipe_server *server;
     struct pipe_end *client;
-    unsigned int pipe_sharing;
+    unsigned int pipe_sharing, checked;
 
-    if (pipe->s0_name) return pipe_bridge_open_remote( pipe, options );
+    if (pipe->s0_name) return pipe_bridge_open_remote( pipe, options );  /* checked in session 0 (bridge accept) */
+    /* the pipe's descriptor decides who may open it (B159): the client end has no descriptor of its own, so the
+     * handle's check (alloc_handle) does not see it */
+    checked = map_obj_access( &pipe->obj, access );
+    if (!check_object_access( NULL, &pipe->obj, &checked )) return NULL;
     if (list_empty( &pipe->listeners ))
     {
         set_error( STATUS_PIPE_NOT_AVAILABLE );

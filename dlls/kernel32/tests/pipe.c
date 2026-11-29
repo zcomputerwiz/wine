@@ -27,6 +27,7 @@
 #include "winbase.h"
 #include "winternl.h"
 #include "winioctl.h"
+#include "sddl.h"
 #include "wine/test.h"
 
 #define PIPENAME "\\\\.\\PiPe\\tests_pipe.c"
@@ -4370,6 +4371,80 @@ static void test_GetNamedPipeClientComputerName(void)
     CloseHandle(pipe);
 }
 
+/* a pipe's descriptor decides who may open a client end (B159) */
+static void test_pipe_descriptor(void)
+{
+    static const struct
+    {
+        const char *sddl;  /* each %s: the caller's SID */
+        DWORD access;
+        BOOL allowed;
+    }
+    tests[] =
+    {
+        { "D:(A;;GA;;;WD)", GENERIC_READ | GENERIC_WRITE, TRUE },
+        { "O:%sG:%sD:(A;;GA;;;SY)", GENERIC_READ | GENERIC_WRITE, FALSE },
+        { "O:%sG:%sD:", GENERIC_READ | GENERIC_WRITE, FALSE },  /* the owner's implicit rights do not open it */
+        { "O:%sG:%sD:(A;;RC;;;WD)", GENERIC_READ | GENERIC_WRITE, FALSE },
+        { "O:%sG:%sD:(A;;0x1;;;WD)", GENERIC_READ | GENERIC_WRITE, FALSE },
+        { "O:%sG:%sD:(D;;GA;;;WD)(A;;GA;;;%s)", GENERIC_READ | GENERIC_WRITE, FALSE },
+        { "O:%sG:%sD:(A;;GA;;;%s)", GENERIC_READ | GENERIC_WRITE, TRUE },
+        { "D:(A;;GA;;;WD)S:(ML;;NW;;;ME)", GENERIC_READ | GENERIC_WRITE, TRUE },
+        /* read, write data and attributes, but not FILE_APPEND_DATA (FILE_CREATE_PIPE_INSTANCE), which GW holds */
+        { "D:(A;;0x12018b;;;WD)", GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES, TRUE },
+        { "D:(A;;0x12018b;;;WD)", GENERIC_READ | GENERIC_WRITE, FALSE },
+        { NULL, GENERIC_READ | GENERIC_WRITE, TRUE },
+    };
+    BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    TOKEN_USER *user = (TOKEN_USER *)buffer;
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, FALSE };
+    char *sid = NULL, sddl[512], name[64];
+    HANDLE token, server, client;
+    DWORD size, err;
+    unsigned int i;
+
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return;
+    if (GetTokenInformation(token, TokenUser, buffer, sizeof(buffer), &size)) ConvertSidToStringSidA(user->User.Sid, &sid);
+    CloseHandle(token);
+    ok(sid != NULL, "no user SID\n");
+    if (!sid) return;
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        PSECURITY_DESCRIPTOR sd = NULL;
+
+        winetest_push_context("%u", i);
+        sa.lpSecurityDescriptor = NULL;
+        if (tests[i].sddl)
+        {
+            sprintf(sddl, tests[i].sddl, sid, sid, sid);
+            if (!ConvertStringSecurityDescriptorToSecurityDescriptorA(sddl, SDDL_REVISION_1, &sd, NULL))
+            {
+                ok(0, "sddl %s: error %lu\n", sddl, GetLastError());
+                winetest_pop_context();
+                continue;
+            }
+            sa.lpSecurityDescriptor = sd;
+        }
+        sprintf(name, "\\\\.\\pipe\\wine_test_pipe_sd_%lu_%u", GetCurrentProcessId(), i);
+        server = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE, 2, 512, 512, 0, sd ? &sa : NULL);
+        ok(server != INVALID_HANDLE_VALUE, "CreateNamedPipe failed, error %lu\n", GetLastError());
+        SetLastError(0xdeadbeef);
+        client = CreateFileA(name, tests[i].access, 0, NULL, OPEN_EXISTING, 0, NULL);
+        err = GetLastError();
+        if (tests[i].allowed)
+            ok(client != INVALID_HANDLE_VALUE, "open refused, error %lu\n", err);
+        else
+            ok(client == INVALID_HANDLE_VALUE && err == ERROR_ACCESS_DENIED, "open %s, error %lu\n",
+               client == INVALID_HANDLE_VALUE ? "failed" : "succeeded", err);
+        if (client != INVALID_HANDLE_VALUE) CloseHandle(client);
+        CloseHandle(server);
+        LocalFree(sd);
+        winetest_pop_context();
+    }
+    LocalFree(sid);
+}
+
 START_TEST(pipe)
 {
     char **argv;
@@ -4453,4 +4528,5 @@ START_TEST(pipe)
     test_exit_process_async();
     test_CancelSynchronousIo();
     test_GetNamedPipeClientComputerName();
+    test_pipe_descriptor();
 }
