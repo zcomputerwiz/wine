@@ -605,65 +605,57 @@ static RPC_STATUS process_bind_packet(RpcConnection *conn, RpcPktBindHdr *hdr,
 }
 
 
-static BOOL group_integrity_allows(PSECURITY_DESCRIPTOR sd, HANDLE token, DWORD granted)
+/* the interface-specific right: a call needs it */
+#define RPC_INTERFACE_ACCESS 1
+
+/* A mandatory label in the descriptor's SACL is applied by AccessCheck itself (the server's access check, with the
+ * mapping given). A descriptor without one counts as Medium with no-write-up, as an unlabelled object does on
+ * Windows: a caller below Medium loses the write rights, applied the way the server applies a no-write-up label. */
+static DWORD group_apply_default_label(PSECURITY_DESCRIPTOR sd, HANDLE token, DWORD granted,
+                                       const GENERIC_MAPPING *mapping)
 {
-    static const SID_IDENTIFIER_AUTHORITY label_authority = { SECURITY_MANDATORY_LABEL_AUTHORITY };
-    static const DWORD all_policies = SYSTEM_MANDATORY_LABEL_NO_READ_UP |
-                                      SYSTEM_MANDATORY_LABEL_NO_WRITE_UP |
-                                      SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP;
     BYTE buffer[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE];
     TOKEN_MANDATORY_LABEL *label = (TOKEN_MANDATORY_LABEL *)buffer;
-    BOOL present, defaulted, has_label = FALSE;
-    DWORD size, integrity, i;
+    BOOL present, defaulted;
+    DWORD size, i;
     PACL sacl;
 
-    if (!GetTokenInformation(token, TokenIntegrityLevel, buffer, sizeof(buffer), &size) ||
-        !IsValidSid(label->Label.Sid) || *GetSidSubAuthorityCount(label->Label.Sid) != 1 ||
-        memcmp(GetSidIdentifierAuthority(label->Label.Sid), &label_authority, sizeof(label_authority)) ||
-        !GetSecurityDescriptorSacl(sd, &present, &sacl, &defaulted))
-        return FALSE;
-    integrity = *GetSidSubAuthority(label->Label.Sid, 0);
+    if (!GetSecurityDescriptorSacl(sd, &present, &sacl, &defaulted)) return 0;
     if (present && sacl)
     {
         for (i = 0; i < sacl->AceCount; i++)
         {
-            SYSTEM_MANDATORY_LABEL_ACE *ace;
-            PSID sid;
+            ACE_HEADER *ace;
 
-            if (!GetAce(sacl, i, (void **)&ace)) return FALSE;
-            if (ace->Header.AceType != SYSTEM_MANDATORY_LABEL_ACE_TYPE ||
-                (ace->Header.AceFlags & INHERIT_ONLY_ACE)) continue;
-            has_label = TRUE;
-            sid = &ace->SidStart;
-            if (!IsValidSid(sid) || *GetSidSubAuthorityCount(sid) != 1 ||
-                memcmp(GetSidIdentifierAuthority(sid), &label_authority, sizeof(label_authority)))
-                return FALSE;
-            if (integrity >= *GetSidSubAuthority(sid, 0)) continue;
-            /* The RPC interface mapping restricts additional standard rights below the label. */
-            if ((ace->Mask & all_policies) == all_policies) return FALSE;
-            if (ace->Mask & SYSTEM_MANDATORY_LABEL_NO_READ_UP) granted &= ~WRITE_DAC;
-            if (ace->Mask & SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP) granted &= ~(WRITE_DAC | SYNCHRONIZE);
+            if (!GetAce(sacl, i, (void **)&ace)) return 0;
+            if (ace->AceType == SYSTEM_MANDATORY_LABEL_ACE_TYPE) return granted;
         }
     }
-    if (!has_label && integrity < SECURITY_MANDATORY_MEDIUM_RID)
-        granted &= READ_CONTROL | SYNCHRONIZE;
-    return !!granted;
+    if (!GetTokenInformation(token, TokenIntegrityLevel, buffer, sizeof(buffer), &size) ||
+        !IsValidSid(label->Label.Sid) || !*GetSidSubAuthorityCount(label->Label.Sid))
+        return 0;
+    if (*GetSidSubAuthority(label->Label.Sid, *GetSidSubAuthorityCount(label->Label.Sid) - 1) >=
+        SECURITY_MANDATORY_MEDIUM_RID)
+        return granted;
+    return granted & ~((mapping->GenericWrite & ~(READ_CONTROL | SYNCHRONIZE)) | WRITE_DAC | WRITE_OWNER | DELETE);
 }
 
 static BOOL group_descriptor_allows(PSECURITY_DESCRIPTOR sd, RpcConnection *conn)
 {
     /* RPC interfaces add one interface-specific bit to the standard rights. */
-    GENERIC_MAPPING mapping = {READ_CONTROL | 1, READ_CONTROL | 1, READ_CONTROL | 1,
-                               STANDARD_RIGHTS_ALL | 1};
+    GENERIC_MAPPING mapping = {READ_CONTROL | RPC_INTERFACE_ACCESS, READ_CONTROL | RPC_INTERFACE_ACCESS,
+                               READ_CONTROL | RPC_INTERFACE_ACCESS, STANDARD_RIGHTS_ALL | RPC_INTERFACE_ACCESS};
     PRIVILEGE_SET privileges;
     DWORD size = sizeof(privileges), granted;
     BOOL allowed = FALSE;
     HANDLE token;
 
     if (!(token = RPCRT4_group_get_client_token(conn))) return FALSE;
+    /* only the interface right admits a call: standard rights alone (READ_CONTROL, or what an owner gets
+     * implicitly) do not */
     if (AccessCheck(sd, token, MAXIMUM_ALLOWED, &mapping, &privileges, &size, &granted, &allowed) &&
         allowed)
-        allowed = group_integrity_allows(sd, token, granted & mapping.GenericAll);
+        allowed = !!(group_apply_default_label(sd, token, granted, &mapping) & RPC_INTERFACE_ACCESS);
     else
         allowed = FALSE;
     CloseHandle(token);
