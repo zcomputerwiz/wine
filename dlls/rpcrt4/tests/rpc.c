@@ -1397,13 +1397,29 @@ static RPC_STATUS group_sec_try(const WCHAR *sddl_format, const WCHAR *user, BOO
 
 static void test_interface_group_security(void)
 {
+    static const struct
+    {
+        const WCHAR *sddl;
+        const char *what;
+        BOOL allowed; /* by the call-time check (Wine's experimental one) */
+    }
+    call_cases[] =
+    {
+        { L"D:(A;;GA;;;WD)", "granted", TRUE },
+        { L"O:%sG:%sD:(A;;GA;;;SY)", "not granted", FALSE },
+        { L"O:%sG:%sD:(D;;GA;;;WD)", "denied", FALSE },
+        { L"O:%sG:%sD:", "owner only", FALSE },
+        { L"O:%sG:%sD:(A;;RC;;;WD)", "read control only", FALSE },
+        { L"O:%sG:%sD:(A;;0x1;;;WD)", "interface right only", TRUE },
+    };
     HMODULE module = GetModuleHandleA("rpcrt4.dll");
     BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
     TOKEN_USER *token_user = (TOKEN_USER *)buffer;
-    WCHAR *user = NULL;
+    WCHAR *user = NULL, saved[256];
     RPC_STATUS status;
     HANDLE token;
-    DWORD size, reply;
+    DWORD size, reply, len;
+    unsigned int i;
 
     if (!GetProcAddress(module, "RpcServerInterfaceGroupCreateW") ||
         !GetProcAddress(module, "RpcServerInterfaceGroupActivate"))
@@ -1418,23 +1434,44 @@ static void test_interface_group_security(void)
     ok(user != NULL, "no user SID\n");
     if (!user) return;
 
-    /* granted: the call reaches the method */
+    /* activation checks that the server could set the descriptor: an owner it may not take, or a label above it,
+     * fails (ERROR_OUTOFMEMORY on Windows) */
     status = group_sec_try(L"O:SYG:SYD:(A;;GA;;;WD)", user, FALSE, &reply);
-    ok(status == RPC_S_OK && reply == 0x600d, "granted: status %ld, reply %#lx\n", status, reply);
-    /* nothing for the caller: refused before the method */
-    status = group_sec_try(L"O:SYG:SYD:(A;;GA;;;SY)", user, FALSE, &reply);
-    ok(status == RPC_S_ACCESS_DENIED && !reply, "not granted: status %ld, reply %#lx\n", status, reply);
-    /* the caller owns the descriptor but is granted nothing: what an owner gets implicitly does not admit a call */
-    status = group_sec_try(L"O:%sG:%sD:", user, FALSE, &reply);
-    ok(status == RPC_S_ACCESS_DENIED && !reply, "owner only: status %ld, reply %#lx\n", status, reply);
-    /* READ_CONTROL alone does not admit a call */
-    status = group_sec_try(L"O:SYG:SYD:(A;;RC;;;WD)", user, FALSE, &reply);
-    ok(status == RPC_S_ACCESS_DENIED && !reply, "read control only: status %ld, reply %#lx\n", status, reply);
+    ok(status == ERROR_OUTOFMEMORY, "owner SYSTEM: status %ld\n", status);
+    status = group_sec_try(L"D:(A;;GA;;;WD)S:(ML;;NW;;;SI)", user, FALSE, &reply);
+    ok(status == ERROR_OUTOFMEMORY, "system label: status %ld\n", status);
+
+    /* Windows does not check the interface descriptor on calls: every one of these reaches the method */
+    for (i = 0; i < ARRAY_SIZE(call_cases); i++)
+    {
+        status = group_sec_try(call_cases[i].sddl, user, FALSE, &reply);
+        ok(status == RPC_S_OK && reply == 0x600d, "%s: status %ld, reply %#lx\n", call_cases[i].what, status, reply);
+    }
+
+    /* Wine only: WINE_EXPERIMENTAL=rpcgroupsd turns on a call-time check that Windows does not make (it differs from
+     * Windows on purpose): a call needs the interface right, and an owner's implicit rights or READ_CONTROL alone do
+     * not admit it */
+    if (strcmp(winetest_platform, "wine")) goto done;
+    len = GetEnvironmentVariableW(L"WINE_EXPERIMENTAL", saved, ARRAY_SIZE(saved));
+    SetEnvironmentVariableW(L"WINE_EXPERIMENTAL", L"rpcgroupsd");
+    for (i = 0; i < ARRAY_SIZE(call_cases); i++)
+    {
+        status = group_sec_try(call_cases[i].sddl, user, FALSE, &reply);
+        if (call_cases[i].allowed)
+            ok(status == RPC_S_OK && reply == 0x600d, "checked, %s: status %ld, reply %#lx\n", call_cases[i].what,
+               status, reply);
+        else
+            ok(status == RPC_S_ACCESS_DENIED && !reply, "checked, %s: status %ld, reply %#lx\n", call_cases[i].what,
+               status, reply);
+    }
     /* an impersonating caller: the same identity, through its thread token */
-    status = group_sec_try(L"O:SYG:SYD:(A;;GA;;;WD)", user, TRUE, &reply);
-    ok(status == RPC_S_OK && reply == 0x600d, "granted, impersonating: status %ld, reply %#lx\n", status, reply);
+    status = group_sec_try(L"D:(A;;GA;;;WD)", user, TRUE, &reply);
+    ok(status == RPC_S_OK && reply == 0x600d, "checked, granted, impersonating: status %ld, reply %#lx\n", status, reply);
     status = group_sec_try(L"O:%sG:%sD:", user, TRUE, &reply);
-    ok(status == RPC_S_ACCESS_DENIED && !reply, "owner only, impersonating: status %ld, reply %#lx\n", status, reply);
+    ok(status == RPC_S_ACCESS_DENIED && !reply, "checked, owner only, impersonating: status %ld, reply %#lx\n",
+       status, reply);
+    SetEnvironmentVariableW(L"WINE_EXPERIMENTAL", len && len < ARRAY_SIZE(saved) ? saved : NULL);
+done:
     LocalFree(user);
 }
 

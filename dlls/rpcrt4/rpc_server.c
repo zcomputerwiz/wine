@@ -36,6 +36,7 @@
 
 #include "wine/debug.h"
 #include "wine/exception.h"
+#include "wine/experimental.h"
 
 #include "rpc_server.h"
 #include "rpc_assoc.h"
@@ -608,6 +609,70 @@ static RPC_STATUS process_bind_packet(RpcConnection *conn, RpcPktBindHdr *hdr,
 /* the interface-specific right: a call needs it */
 #define RPC_INTERFACE_ACCESS 1
 
+/* Windows does not check an interface group's interface descriptor on calls (measured: callers it denies, owner-only
+ * and READ_CONTROL-only descriptors, a Low caller below a Medium label, authenticated or not, all reach the method).
+ * The check below is kept, tested, behind WINE_EXPERIMENTAL=rpcgroupsd. */
+static BOOL group_call_check_enabled(void)
+{
+    return __wine_experimental_enabled(L"rpcgroupsd");
+}
+
+/* What Windows does check, at activation: the descriptor's owner must be one the server could set (its user, or a
+ * group it may own) and its label no higher than the server's integrity; otherwise activation fails with
+ * ERROR_OUTOFMEMORY (measured). */
+static BOOL group_sd_settable(PSECURITY_DESCRIPTOR sd)
+{
+    BYTE user_buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    BYTE label_buffer[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE];
+    TOKEN_USER *user = (TOKEN_USER *)user_buffer;
+    TOKEN_MANDATORY_LABEL *label = (TOKEN_MANDATORY_LABEL *)label_buffer;
+    TOKEN_GROUPS *groups = NULL;
+    BOOL ok = FALSE, owner_ok, present, defaulted;
+    DWORD size, i, integrity;
+    HANDLE token;
+    PSID owner;
+    PACL sacl;
+
+    if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token) &&
+        !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+        return FALSE;
+    if (!GetSecurityDescriptorOwner(sd, &owner, &defaulted) || !owner ||
+        !GetTokenInformation(token, TokenUser, user_buffer, sizeof(user_buffer), &size) ||
+        !GetTokenInformation(token, TokenIntegrityLevel, label_buffer, sizeof(label_buffer), &size) ||
+        !*GetSidSubAuthorityCount(label->Label.Sid))
+        goto done;
+    if (!(owner_ok = EqualSid(owner, user->User.Sid)))
+    {
+        GetTokenInformation(token, TokenGroups, NULL, 0, &size);
+        if (!(groups = malloc(size)) || !GetTokenInformation(token, TokenGroups, groups, size, &size)) goto done;
+        for (i = 0; i < groups->GroupCount && !owner_ok; i++)
+            owner_ok = (groups->Groups[i].Attributes & SE_GROUP_OWNER) && EqualSid(owner, groups->Groups[i].Sid);
+        if (!owner_ok) goto done;
+    }
+    integrity = *GetSidSubAuthority(label->Label.Sid, *GetSidSubAuthorityCount(label->Label.Sid) - 1);
+    if (!GetSecurityDescriptorSacl(sd, &present, &sacl, &defaulted)) goto done;
+    if (present && sacl)
+    {
+        for (i = 0; i < sacl->AceCount; i++)
+        {
+            SYSTEM_MANDATORY_LABEL_ACE *ace;
+            PSID sid;
+
+            if (!GetAce(sacl, i, (void **)&ace)) goto done;
+            if (ace->Header.AceType != SYSTEM_MANDATORY_LABEL_ACE_TYPE) continue;
+            sid = &ace->SidStart;
+            if (!*GetSidSubAuthorityCount(sid) ||
+                *GetSidSubAuthority(sid, *GetSidSubAuthorityCount(sid) - 1) > integrity)
+                goto done;
+        }
+    }
+    ok = TRUE;
+done:
+    free(groups);
+    CloseHandle(token);
+    return ok;
+}
+
 /* A mandatory label in the descriptor's SACL is applied by AccessCheck itself (the server's access check, with the
  * mapping given). A descriptor without one counts as Medium with no-write-up, as an unlabelled object does on
  * Windows: a caller below Medium loses the write rights, applied the way the server applies a no-write-up label. */
@@ -742,7 +807,7 @@ static RPC_STATUS process_request_packet(RpcConnection *conn, RpcPktRequestHdr *
   __TRY {
     if (sif->group)
     {
-      if (sif->group_sd && !group_descriptor_allows(sif->group_sd, conn))
+      if (sif->group_sd && group_call_check_enabled() && !group_descriptor_allows(sif->group_sd, conn))
         RpcRaiseException(RPC_S_ACCESS_DENIED);
       if (sif->IfCallbackFn && !(sif->Flags & RPC_IF_ALLOW_CALLBACKS_WITH_NO_AUTH) && !conn->AuthInfo)
         RpcRaiseException(RPC_S_ACCESS_DENIED);
@@ -1392,6 +1457,7 @@ static RPC_STATUS rpc_group_start(struct rpc_interface_group *group)
             return RPC_S_CANNOT_SUPPORT;
         }
         if (!spec->DispatchTable) return RPC_S_INVALID_ARG;
+        if (item->SecurityDescriptor && !group_sd_settable(item->SecurityDescriptor)) return ERROR_OUTOFMEMORY;
         if (!(iface = calloc(1, sizeof(*iface)))) return RPC_S_OUT_OF_MEMORY;
         iface->group = group;
         iface->If = spec;
