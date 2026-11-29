@@ -91,6 +91,7 @@ extern struct token *token_duplicate( struct token *src_token, unsigned primary,
                                       const struct sid *remove_groups, unsigned int remove_group_count,
                                       unsigned int from_public_api );
 extern int token_impersonation_level( struct token *client, struct token *server );
+extern struct token *token_snapshot( struct token *token );
 extern int token_check_privileges( struct token *token, int all_required,
                                    const struct luid_attr *reqprivs,
                                    unsigned int count, struct luid_attr *usedprivs );

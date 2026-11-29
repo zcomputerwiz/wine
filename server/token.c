@@ -1523,6 +1523,14 @@ unsigned int token_check_assign_primary( struct token *token )
  * the server is not.
  * shortcut: the client's requested SQOS level is not sent to the server, so it is the client token's own level
  * (impersonation by default), upgrade when create_file carries SecurityQualityOfService. */
+/* B147: a copy of a pipe client's token as it is now (static context tracking), at the token's own level */
+struct token *token_snapshot( struct token *token )
+{
+    int level = token->primary ? SecurityImpersonation : token->impersonation_level;
+
+    return token_duplicate( token, 0, level, NULL, NULL, 0, NULL, 0, FALSE );
+}
+
 int token_impersonation_level( struct token *client, struct token *server )
 {
     int level = client->primary ? SecurityImpersonation : client->impersonation_level;

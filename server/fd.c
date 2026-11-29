@@ -3182,6 +3182,9 @@ DECL_HANDLER(get_volume_info)
     release_object( fd );
 }
 
+/* B147: the quality of service of the open in progress (open_file_object's sqos), for a named pipe's client end */
+unsigned int open_file_sqos;
+
 /* open a file object */
 DECL_HANDLER(open_file_object)
 {
@@ -3196,8 +3199,15 @@ DECL_HANDLER(open_file_object)
     if (params.root) release_object( params.root );
     if (!obj) return;
 
+    result = NULL;
     if (!obj->ops->open_file) set_error( STATUS_OBJECT_TYPE_MISMATCH );
-    else if ((result = obj->ops->open_file( obj, req->access, req->sharing, req->options )))
+    else
+    {
+        open_file_sqos = req->sqos;
+        result = obj->ops->open_file( obj, req->access, req->sharing, req->options );
+        open_file_sqos = 0;
+    }
+    if (result)
     {
         struct async_data async_data = {.user = req->async_user};
 

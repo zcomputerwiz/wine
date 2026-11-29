@@ -5575,6 +5575,13 @@ static unsigned int server_open_file_object( HANDLE *ret_handle, ACCESS_MASK acc
         req->sharing    = sharing;
         req->options    = options;
         req->async_user = wine_server_client_ptr( &async->io );
+        if (attr->SecurityQualityOfService)
+        {
+            const SECURITY_QUALITY_OF_SERVICE *qos = attr->SecurityQualityOfService;
+            req->sqos = OPEN_SQOS_PRESENT | (qos->ImpersonationLevel & OPEN_SQOS_LEVEL_MASK) |
+                        (qos->ContextTrackingMode == SECURITY_DYNAMIC_TRACKING ? OPEN_SQOS_DYNAMIC : 0) |
+                        (qos->EffectiveOnly ? OPEN_SQOS_EFFECTIVE : 0);
+        }
         wine_server_add_data( req, attr->ObjectName->Buffer, attr->ObjectName->Length );
         status = wine_server_call( req );
         handle = wine_server_ptr_handle( reply->handle );

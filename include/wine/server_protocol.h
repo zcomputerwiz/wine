@@ -2013,6 +2013,12 @@ struct create_file_reply
 
 
 
+#define OPEN_SQOS_LEVEL_MASK  0x03
+#define OPEN_SQOS_DYNAMIC     0x04
+#define OPEN_SQOS_EFFECTIVE   0x08
+#define OPEN_SQOS_PRESENT     0x10
+
+
 struct open_file_object_request
 {
     struct request_header __header;
@@ -2022,7 +2028,9 @@ struct open_file_object_request
     unsigned int sharing;
     unsigned int options;
     client_ptr_t async_user;
+    unsigned int sqos;
     /* VARARG(filename,unicode_str); */
+    char __pad_44[4];
 };
 struct open_file_object_reply
 {
@@ -7871,6 +7879,6 @@ union generic_reply
     struct set_thread_io_priority_reply set_thread_io_priority_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1001
+#define SERVER_PROTOCOL_VERSION 1002
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

@@ -1724,6 +1724,12 @@ enum event_op { PULSE_EVENT, SET_EVENT, RESET_EVENT };
 @END
 
 
+/* open_file_object's sqos: the impersonation level, and the flags (WineExplorer B147) */
+#define OPEN_SQOS_LEVEL_MASK  0x03   /* SECURITY_IMPERSONATION_LEVEL */
+#define OPEN_SQOS_DYNAMIC     0x04   /* SECURITY_DYNAMIC_TRACKING */
+#define OPEN_SQOS_EFFECTIVE   0x08   /* EffectiveOnly */
+#define OPEN_SQOS_PRESENT     0x10   /* the caller passed a quality of service */
+
 /* Open a file object */
 @REQ(open_file_object)
     unsigned int access;        /* wanted access rights */
@@ -1732,6 +1738,7 @@ enum event_op { PULSE_EVENT, SET_EVENT, RESET_EVENT };
     unsigned int sharing;       /* sharing flags */
     unsigned int options;       /* file options */
     client_ptr_t async_user;    /* async user ptr, same as async_data.user */
+    unsigned int sqos;          /* the caller's security quality of service (OPEN_SQOS_*), for a pipe server */
     VARARG(filename,unicode_str); /* file name */
 @REPLY
     obj_handle_t handle;        /* handle to the file */
