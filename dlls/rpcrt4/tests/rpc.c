@@ -1454,8 +1454,7 @@ static void test_interface_group_security(void)
         ok(status == RPC_S_OK && reply == 0x600d, "%s: status %ld, reply %#lx\n", call_cases[i].what, status, reply);
     }
 
-    /* the endpoint's descriptor is the pipe's, and it is checked when the client connects (Wine does not check a
-     * named pipe's descriptor when a client opens it) */
+    /* the endpoint's descriptor is the pipe's, and it is checked when the client connects */
     for (i = 0; i < ARRAY_SIZE(call_cases); i++)
     {
         status = group_sec_try(call_cases[i].sddl, user, GROUP_SEC_ENDPOINT, &reply);
@@ -1463,8 +1462,8 @@ static void test_interface_group_security(void)
             ok(status == RPC_S_OK && reply == 0x600d, "endpoint, %s: status %ld, reply %#lx\n", call_cases[i].what,
                status, reply);
         else
-            todo_wine ok(status == RPC_S_ACCESS_DENIED && !reply, "endpoint, %s: status %ld, reply %#lx\n",
-                         call_cases[i].what, status, reply);
+            ok(status == RPC_S_ACCESS_DENIED && !reply, "endpoint, %s: status %ld, reply %#lx\n",
+               call_cases[i].what, status, reply);
     }
 
     /* Wine only: WINE_EXPERIMENTAL=rpcgroupsd turns on a call-time check that Windows does not make (it differs from

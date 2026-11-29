@@ -1950,6 +1950,8 @@ int check_object_access(struct token *token, struct object *obj, unsigned int *a
     /* a key without a descriptor is checked against its default one while elevation is enforced */
     sd = obj->sd;
     if (!sd && elevation_enforced() && object_is_registry_key( obj )) sd = obj->ops->get_sd( obj );
+    /* a local pipe client end is checked against its pipe's descriptor (B159) */
+    if (!sd) sd = pipe_client_sd( obj );
     if (!sd)
     {
         if (*access & MAXIMUM_ALLOWED) *access = mapping.all;

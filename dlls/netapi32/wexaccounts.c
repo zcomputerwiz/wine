@@ -275,7 +275,7 @@ static DWORD wexa_call( WORD op, const struct frame *body, BYTE *reply, DWORD *r
     for (i = 0; i < 10; i++)
     {
         /* identification only: whoever serves the pipe learns who calls, and cannot act as the caller */
-        pipe = CreateFileW( pipe_name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+        pipe = CreateFileW( pipe_name, GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES, 0, NULL, OPEN_EXISTING,
                             SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL );
         if (pipe != INVALID_HANDLE_VALUE) break;
         open_err = GetLastError();

@@ -122,7 +122,12 @@ static RPC_STATUS rpcrt4_conn_create_pipe(RpcConnection *conn)
     return rpcrt4_conn_create_pipe_ex(conn, FALSE);
 }
 
-static RPC_STATUS rpcrt4_conn_open_pipe(RpcConnection *Connection, LPCSTR pname, BOOL wait)
+/* the rights an ncalrpc client opens its pipe with: read, write messages, set the read mode. Not GENERIC_WRITE,
+ * whose FILE_APPEND_DATA bit is FILE_CREATE_PIPE_INSTANCE (an interface group's endpoint descriptor grants these
+ * for the port's connect right, as on Windows) */
+#define NCALRPC_CLIENT_ACCESS (FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES)
+
+static RPC_STATUS rpcrt4_conn_open_pipe(RpcConnection *Connection, LPCSTR pname, BOOL wait, DWORD access)
 {
   RpcConnection_np *npc = (RpcConnection_np *) Connection;
   HANDLE pipe;
@@ -156,7 +161,7 @@ static RPC_STATUS rpcrt4_conn_open_pipe(RpcConnection *Connection, LPCSTR pname,
         if (Connection->QOS->qos->IdentityTracking == RPC_C_QOS_IDENTITY_DYNAMIC)
             dwFlags |= SECURITY_CONTEXT_TRACKING;
     }
-    pipe = CreateFileA(pname, GENERIC_READ|GENERIC_WRITE, 0, NULL,
+    pipe = CreateFileA(pname, access, 0, NULL,
                        OPEN_EXISTING, dwFlags | FILE_FLAG_OVERLAPPED, 0);
     if (pipe != INVALID_HANDLE_VALUE) break;
     err = GetLastError();
@@ -167,6 +172,11 @@ static RPC_STATUS rpcrt4_conn_open_pipe(RpcConnection *Connection, LPCSTR pname,
       }
       TRACE("connection failed, error=%lx\n", err);
       return RPC_S_SERVER_TOO_BUSY;
+    }
+    /* the pipe's descriptor refuses the caller: waiting would not change that */
+    if (err == ERROR_ACCESS_DENIED) {
+      WARN("connection refused by the endpoint's descriptor\n");
+      return RPC_S_ACCESS_DENIED;
     }
     if (!wait || !WaitNamedPipeA(pname, NMPWAIT_WAIT_FOREVER)) {
       err = GetLastError();
@@ -207,7 +217,7 @@ static RPC_STATUS rpcrt4_ncalrpc_open(RpcConnection* Connection)
     return RPC_S_OK;
 
   pname = ncalrpc_pipe_name(Connection->Endpoint);
-  r = rpcrt4_conn_open_pipe(Connection, pname, TRUE);
+  r = rpcrt4_conn_open_pipe(Connection, pname, TRUE, NCALRPC_CLIENT_ACCESS);
   I_RpcFree(pname);
 
   return r;
@@ -273,7 +283,7 @@ static RPC_STATUS rpcrt4_ncacn_np_open(RpcConnection* Connection)
     return RPC_S_OK;
 
   pname = ncacn_pipe_name(Connection->Endpoint);
-  r = rpcrt4_conn_open_pipe(Connection, pname, FALSE);
+  r = rpcrt4_conn_open_pipe(Connection, pname, FALSE, GENERIC_READ | GENERIC_WRITE);
   I_RpcFree(pname);
 
   return r;

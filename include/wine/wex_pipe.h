@@ -123,7 +123,9 @@ static inline HANDLE wex_pipe_connect( const WCHAR *name, DWORD timeout_ms )
     {
         DWORD elapsed;
 
-        pipe = CreateFileW( name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+        /* not GENERIC_WRITE: its FILE_APPEND_DATA bit is FILE_CREATE_PIPE_INSTANCE, which a server grants its own
+         * account only (the DWM broker's descriptor); writing messages and SetNamedPipeHandleState need these */
+        pipe = CreateFileW( name, GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES, 0, NULL, OPEN_EXISTING,
                             FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL );
         if (pipe != INVALID_HANDLE_VALUE) break;
         if (GetLastError() != ERROR_PIPE_BUSY) return INVALID_HANDLE_VALUE;

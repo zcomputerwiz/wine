@@ -27,6 +27,7 @@
 #include "winbase.h"
 #include "winternl.h"
 #include "winioctl.h"
+#include "sddl.h"
 #include "wine/test.h"
 
 #define PIPENAME "\\\\.\\PiPe\\tests_pipe.c"
@@ -4370,6 +4371,184 @@ static void test_GetNamedPipeClientComputerName(void)
     CloseHandle(pipe);
 }
 
+/* the child's exit code: the instance was made, with or without WRITE_DAC/WRITE_OWNER, or the error + 1000 */
+#define SECOND_INSTANCE_NO_DAC 0
+#define SECOND_INSTANCE_DAC    1
+#define SECOND_INSTANCE_ERROR  1000
+
+static void child_second_instance(const char *name, BOOL dac)
+{
+    NTSTATUS (WINAPI *pNtQueryObject)(HANDLE, OBJECT_INFORMATION_CLASS, void *, ULONG, ULONG *);
+    OBJECT_BASIC_INFORMATION info;
+    HANDLE pipe;
+
+    pNtQueryObject = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryObject");
+    pipe = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX | (dac ? WRITE_DAC : 0), PIPE_TYPE_MESSAGE, 4, 512, 512, 0, NULL);
+    if (pipe == INVALID_HANDLE_VALUE) ExitProcess(SECOND_INSTANCE_ERROR + GetLastError());
+    if (pNtQueryObject(pipe, ObjectBasicInformation, &info, sizeof(info), NULL)) ExitProcess(2);
+    ExitProcess(info.GrantedAccess & (WRITE_DAC | WRITE_OWNER) ? SECOND_INSTANCE_DAC : SECOND_INSTANCE_NO_DAC);
+}
+
+static DWORD second_instance_child(const char *name, BOOL dac)
+{
+    STARTUPINFOA si = { sizeof(si) };
+    PROCESS_INFORMATION pi;
+    char cmd[MAX_PATH + 128], **argv;
+    DWORD code = ~0u;
+
+    winetest_get_mainargs(&argv);
+    sprintf(cmd, "\"%s\" pipe secondinstance %s %s", argv[0], name, dac ? "dac" : "plain");
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return code;
+    WaitForSingleObject(pi.hProcess, 30000);
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return code;
+}
+
+/* a pipe's descriptor decides who may open a client end (B159) */
+static void test_pipe_descriptor(void)
+{
+    static const struct
+    {
+        const char *sddl;  /* each %s: the caller's SID */
+        DWORD access;
+        BOOL allowed;
+    }
+    tests[] =
+    {
+        { "D:(A;;GA;;;WD)", GENERIC_READ | GENERIC_WRITE, TRUE },
+        { "O:%sG:%sD:(A;;GA;;;SY)", GENERIC_READ | GENERIC_WRITE, FALSE },
+        { "O:%sG:%sD:", GENERIC_READ | GENERIC_WRITE, FALSE },  /* the owner's implicit rights do not open it */
+        { "O:%sG:%sD:(A;;RC;;;WD)", GENERIC_READ | GENERIC_WRITE, FALSE },
+        { "O:%sG:%sD:(A;;0x1;;;WD)", GENERIC_READ | GENERIC_WRITE, FALSE },
+        { "O:%sG:%sD:(D;;GA;;;WD)(A;;GA;;;%s)", GENERIC_READ | GENERIC_WRITE, FALSE },
+        { "O:%sG:%sD:(A;;GA;;;%s)", GENERIC_READ | GENERIC_WRITE, TRUE },
+        { "D:(A;;GA;;;WD)S:(ML;;NW;;;ME)", GENERIC_READ | GENERIC_WRITE, TRUE },
+        /* read, write data and attributes, but not FILE_APPEND_DATA (FILE_CREATE_PIPE_INSTANCE), which GW holds */
+        { "D:(A;;0x12018b;;;WD)", GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES, TRUE },
+        { "D:(A;;0x12018b;;;WD)", GENERIC_READ | GENERIC_WRITE, FALSE },
+        { NULL, GENERIC_READ | GENERIC_WRITE, TRUE },
+    };
+    BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    TOKEN_USER *user = (TOKEN_USER *)buffer;
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, FALSE };
+    char *sid = NULL, sddl[512], name[64];
+    HANDLE token, server, client;
+    DWORD size, err;
+    unsigned int i;
+
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return;
+    if (GetTokenInformation(token, TokenUser, buffer, sizeof(buffer), &size)) ConvertSidToStringSidA(user->User.Sid, &sid);
+    CloseHandle(token);
+    ok(sid != NULL, "no user SID\n");
+    if (!sid) return;
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        PSECURITY_DESCRIPTOR sd = NULL;
+
+        winetest_push_context("%u", i);
+        sa.lpSecurityDescriptor = NULL;
+        if (tests[i].sddl)
+        {
+            sprintf(sddl, tests[i].sddl, sid, sid, sid);
+            if (!ConvertStringSecurityDescriptorToSecurityDescriptorA(sddl, SDDL_REVISION_1, &sd, NULL))
+            {
+                ok(0, "sddl %s: error %lu\n", sddl, GetLastError());
+                winetest_pop_context();
+                continue;
+            }
+            sa.lpSecurityDescriptor = sd;
+        }
+        sprintf(name, "\\\\.\\pipe\\wine_test_pipe_sd_%lu_%u", GetCurrentProcessId(), i);
+        server = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE, 2, 512, 512, 0, sd ? &sa : NULL);
+        ok(server != INVALID_HANDLE_VALUE, "CreateNamedPipe failed, error %lu\n", GetLastError());
+        SetLastError(0xdeadbeef);
+        client = CreateFileA(name, tests[i].access, 0, NULL, OPEN_EXISTING, 0, NULL);
+        err = GetLastError();
+        if (tests[i].allowed)
+            ok(client != INVALID_HANDLE_VALUE, "open refused, error %lu\n", err);
+        else
+            ok(client == INVALID_HANDLE_VALUE && err == ERROR_ACCESS_DENIED, "open %s, error %lu\n",
+               client == INVALID_HANDLE_VALUE ? "failed" : "succeeded", err);
+        if (client != INVALID_HANDLE_VALUE) CloseHandle(client);
+        CloseHandle(server);
+        LocalFree(sd);
+        winetest_pop_context();
+    }
+
+    /* a further instance needs FILE_CREATE_PIPE_INSTANCE on the pipe (B162) */
+    {
+        /* the second instance asks for GENERIC_READ | GENERIC_WRITE (PIPE_ACCESS_DUPLEX), which with
+         * FILE_CREATE_PIPE_INSTANCE (FILE_APPEND_DATA) needs FILE_WRITE_EA too (0x14); OW takes away the owner's
+         * implicit WRITE_DAC, so the second handle has none */
+        /* expect: made plainly, and asking for WRITE_DAC too (a handle gets only what it asks for and is granted) */
+        static const struct { const char *sddl; DWORD expect, expect_dac; } instances[] =
+        {
+            { "O:%sG:%sD:(A;;GA;;;%s)", SECOND_INSTANCE_NO_DAC, SECOND_INSTANCE_DAC },
+            /* read, write data and attributes: no instance */
+            { "O:%sG:%sD:(A;;0x12018b;;;WD)", SECOND_INSTANCE_ERROR + ERROR_ACCESS_DENIED,
+              SECOND_INSTANCE_ERROR + ERROR_ACCESS_DENIED },
+            /* an instance, but not WRITE_DAC, with which the pipe's descriptor could be rewritten */
+            { "O:%sG:%sD:(A;;0x12018b;;;WD)(A;;0x14;;;%s)(A;;RC;;;OW)", SECOND_INSTANCE_NO_DAC,
+              SECOND_INSTANCE_ERROR + ERROR_ACCESS_DENIED },
+        };
+        for (i = 0; i < ARRAY_SIZE(instances); i++)
+        {
+            PSECURITY_DESCRIPTOR sd = NULL;
+
+            winetest_push_context("instance %u", i);
+            sprintf(sddl, instances[i].sddl, sid, sid, sid);
+            ConvertStringSecurityDescriptorToSecurityDescriptorA(sddl, SDDL_REVISION_1, &sd, NULL);
+            sa.lpSecurityDescriptor = sd;
+            sprintf(name, "\\\\.\\pipe\\wine_test_pipe_inst_%lu_%u", GetCurrentProcessId(), i);
+            server = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE, 4, 512, 512, 0, &sa);
+            ok(server != INVALID_HANDLE_VALUE, "CreateNamedPipe failed, error %lu\n", GetLastError());
+            /* another process makes the second instance (the first instance's process may always add one) */
+            err = second_instance_child(name, FALSE);
+            ok(err == instances[i].expect, "second instance: got %lu, expected %lu\n", err, instances[i].expect);
+            err = second_instance_child(name, TRUE);
+            ok(err == instances[i].expect_dac, "second instance with WRITE_DAC: got %lu, expected %lu\n", err,
+               instances[i].expect_dac);
+            CloseHandle(server);
+            LocalFree(sd);
+            winetest_pop_context();
+        }
+    }
+
+    /* MAXIMUM_ALLOWED gets what the descriptor grants: not write, not WRITE_DAC (with which the pipe's descriptor
+     * could be rewritten) */
+    {
+        NTSTATUS (WINAPI *pNtQueryObject)(HANDLE, OBJECT_INFORMATION_CLASS, void *, ULONG, ULONG *);
+        OBJECT_BASIC_INFORMATION info;
+        PSECURITY_DESCRIPTOR sd = NULL;
+        NTSTATUS status;
+
+        pNtQueryObject = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryObject");
+        /* OWNER RIGHTS takes away the owner's implicit WRITE_DAC: the caller (the pipe's owner) is then as anyone */
+        ConvertStringSecurityDescriptorToSecurityDescriptorA("D:(A;;GR;;;WD)(A;;RC;;;OW)", SDDL_REVISION_1, &sd, NULL);
+        sa.lpSecurityDescriptor = sd;
+        sprintf(name, "\\\\.\\pipe\\wine_test_pipe_sd_%lu_max", GetCurrentProcessId());
+        server = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE, 2, 512, 512, 0, &sa);
+        ok(server != INVALID_HANDLE_VALUE, "CreateNamedPipe failed, error %lu\n", GetLastError());
+        client = CreateFileA(name, MAXIMUM_ALLOWED, 0, NULL, OPEN_EXISTING, 0, NULL);
+        ok(client != INVALID_HANDLE_VALUE, "MAXIMUM_ALLOWED open failed, error %lu\n", GetLastError());
+        if (client != INVALID_HANDLE_VALUE)
+        {
+            status = pNtQueryObject(client, ObjectBasicInformation, &info, sizeof(info), NULL);
+            ok(!status, "NtQueryObject failed, status %#lx\n", status);
+            ok(!(info.GrantedAccess & (FILE_WRITE_DATA | WRITE_DAC | WRITE_OWNER)),
+               "MAXIMUM_ALLOWED granted %#lx\n", info.GrantedAccess);
+            ok(info.GrantedAccess & FILE_READ_DATA, "MAXIMUM_ALLOWED granted %#lx\n", info.GrantedAccess);
+            CloseHandle(client);
+        }
+        CloseHandle(server);
+        LocalFree(sd);
+    }
+    LocalFree(sid);
+}
+
 START_TEST(pipe)
 {
     char **argv;
@@ -4391,6 +4570,11 @@ START_TEST(pipe)
 
     if (argc > 3)
     {
+        if (!strcmp(argv[2], "secondinstance"))
+        {
+            child_second_instance(argv[3], argc > 4 && !strcmp(argv[4], "dac"));
+            return;
+        }
         if (!strcmp(argv[2], "writepipe"))
         {
             ULONG handle;
@@ -4453,4 +4637,5 @@ START_TEST(pipe)
     test_exit_process_async();
     test_CancelSynchronousIo();
     test_GetNamedPipeClientComputerName();
+    test_pipe_descriptor();
 }

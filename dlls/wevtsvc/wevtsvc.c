@@ -981,7 +981,7 @@ static BOOL listen_next( const struct listener *listener )
     if (stopping) return FALSE;
     /* every account may connect; the service decides what each may do. Anonymous callers are refused at connect */
     if (!sa.lpSecurityDescriptor)
-        ConvertStringSecurityDescriptorToSecurityDescriptorW( L"D:P(A;;GRGW;;;WD)(A;;GA;;;SY)", SDDL_REVISION_1,
+        ConvertStringSecurityDescriptorToSecurityDescriptorW( L"D:P(A;;0x12018b;;;WD)(A;;GA;;;SY)", SDDL_REVISION_1,
                                                               &sa.lpSecurityDescriptor, NULL );
     if (!(conn = calloc( 1, sizeof(*conn) ))) return FALSE;
     conn->listener = listener;
