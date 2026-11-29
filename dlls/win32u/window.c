@@ -6692,6 +6692,9 @@ ULONG_PTR WINAPI NtUserCallHwndParam( HWND hwnd, DWORD_PTR param, DWORD code )
         return set_window_long_internal( hwnd, params->offset, params->size, params->value, FALSE, TRUE );
     }
 
+    case NtUserCallHwndParam_DelegateInput:
+        return delegate_composition_input( hwnd, (const struct delegate_input_params *)param );
+
     default:
         FIXME( "invalid code %u\n", code );
         return 0;

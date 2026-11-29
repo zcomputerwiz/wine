@@ -901,6 +901,7 @@ W32KAPI BOOL    WINAPI NtUserGetObjectInformation( HANDLE handle, INT index, voi
 W32KAPI HWND    WINAPI NtUserGetOpenClipboardWindow(void);
 W32KAPI BOOL    WINAPI NtUserGetPointerInfoList( UINT32 id, POINTER_INPUT_TYPE type, UINT_PTR, UINT_PTR, SIZE_T size,
                                                  UINT32 *entry_count, UINT32 *pointer_count, void *pointer_info );
+W32KAPI BOOL    WINAPI NtUserGetPointerInputTransform( UINT32 id, UINT32 count, INPUT_TRANSFORM *transform );
 W32KAPI BOOL    WINAPI NtUserGetPointerType( UINT32 id, POINTER_INPUT_TYPE *type );
 W32KAPI BOOL    WINAPI NtUserGetPointerDeviceRects( HANDLE handle, RECT *device_rect, RECT *display_rect );
 W32KAPI INT     WINAPI NtUserGetPriorityClipboardFormat( UINT *list, INT count );
@@ -1444,6 +1445,15 @@ enum
     NtUserCallHwndParam_SetRawWindowPos,
     NtUserCallHwndParam_GetPrivateData,
     NtUserCallHwndParam_SetPrivateData,
+    /* Wine-specific: DelegateInput (the window is the delegate, the parameter a struct delegate_input_params) */
+    NtUserCallHwndParam_DelegateInput,
+};
+
+/* NtUserCallHwndParam_DelegateInput: 32-bit fields, the same for 32-bit callers */
+struct delegate_input_params
+{
+    UINT sink;         /* the composition input sink (a handle value) */
+    UINT source_tid;   /* the thread whose input is delegated, 0 for the calling thread */
 };
 
 struct get_window_rects_params

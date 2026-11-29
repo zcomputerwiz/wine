@@ -19,6 +19,13 @@ static const WCHAR wine_dcomp_repaint_sinkW[] =
 #define WINE_DCOMP_REPAINT_SINK_PROP wine_dcomp_repaint_sinkW
 #define WM_WINE_DCOMP_REPAINT (WM_USER + 0x103)
 
+/* The composition input sink (NtCreateCompositionInputSink) whose visual a window's target shows: dcomp sets it at Commit on the
+ * window of its own process and removes it when no such visual is shown; win32u diverts that window's mouse input to the sink's
+ * delegate (DelegateInput). The value is the sink handle; it dies with the window. */
+static const WCHAR wine_dcomp_input_sinkW[] =
+        {'_','_','w','i','n','e','_','d','c','o','m','p','_','i','n','p','u','t','_','s','i','n','k',0};
+#define WINE_DCOMP_INPUT_SINK_PROP wine_dcomp_input_sinkW
+
 /* A system backdrop (DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_MICA_EFFECT) in a window's extended frame where nothing composes
  * alpha: dwmapi publishes the backdrop colour (0x01000000 | COLORREF) and the app's margins (each + 0x10000, -1 for a
  * sheet), and win32u's window surface flush shows the colour where GDI left black inside them, which is what DWM shows

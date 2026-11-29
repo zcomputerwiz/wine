@@ -2599,6 +2599,111 @@ static WORD pointer_buttons_from_mouse_buttons( WORD mouse_flags )
  *
  * returns TRUE if the contents of 'msg' should be passed to the application
  */
+/* The pointer message (pointer id 1) of a mouse message and its flags, or 0: for mouse in pointer and for delegated input. */
+static DWORD pointer_message_from_mouse( const MSG *msg, WORD *flags_ret )
+{
+    WORD flags = POINTER_MESSAGE_FLAG_INRANGE, pointer_button_flags;
+    DWORD message = 0;
+
+    pointer_button_flags = pointer_buttons_from_mouse_buttons( LOWORD( msg->wParam ));
+    if (pointer_button_flags) flags |= pointer_button_flags | POINTER_MESSAGE_FLAG_INCONTACT;
+
+    switch (msg->message)
+    {
+    case WM_MOUSEMOVE:
+        message = WM_POINTERUPDATE;
+        if (!pointer_button_flags) flags |= POINTER_MESSAGE_FLAG_PRIMARY;
+        break;
+    case WM_LBUTTONDOWN:
+    case WM_RBUTTONDOWN:
+    case WM_MBUTTONDOWN:
+    case WM_XBUTTONDOWN:
+        if (pointer_button_flags & (pointer_button_flags - 1))
+        {
+            /* More than one flag in pointer_button_flags, some buttons were already pressed.
+             * WM_POINTERDOWN is only sent on the first button press. */
+            message = WM_POINTERUPDATE;
+        }
+        else
+        {
+            message = WM_POINTERDOWN;
+            flags |= POINTER_MESSAGE_FLAG_PRIMARY;
+        }
+        break;
+    case WM_LBUTTONUP:
+    case WM_RBUTTONUP:
+    case WM_MBUTTONUP:
+    case WM_XBUTTONUP:
+        /* WM_POINTERUP is only sent once all the buttons are up. */
+        message = pointer_button_flags ? WM_POINTERUPDATE : WM_POINTERUP;
+        break;
+    case WM_MOUSEWHEEL:
+        message = WM_POINTERWHEEL;
+        flags = HIWORD( msg->wParam );
+        break;
+    case WM_MOUSEHWHEEL:
+        message = WM_POINTERHWHEEL;
+        flags = HIWORD( msg->wParam );
+        break;
+    }
+    *flags_ret = flags;
+    return message;
+}
+
+/* Delegated input (DelegateInput; WineExplorer docs/uwp/DESIGN_DELEGATED_INPUT.md): a button press on a window that shows a
+ * delegated composition input sink, and the thread's mouse input after it until the last button is up, go to the sink's delegate
+ * as posted pointer messages, and the window gets none of it. Measured on Windows 11: left and right button presses are delegated;
+ * the middle and X buttons are diverted as well (not measured); the wheel is not delegated; moves without a button (hover) are not
+ * diverted (not measured). No capture is set: Windows' island sees no WM_CAPTURECHANGED. Returns TRUE when the message was taken. */
+static BOOL divert_delegated_mouse_message( const MSG *msg, UINT hw_id )
+{
+    struct user_thread_info *thread_info = get_user_thread_info();
+    HWND delegate = thread_info->pointer_delegate, hovered = thread_info->pointer_hover_delegate;
+    DWORD message;
+    WORD flags;
+
+    switch (msg->message)
+    {
+    case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: case WM_XBUTTONDOWN:
+        if (!delegate && !(delegate = get_composition_input_delegate( msg->hwnd ))) return FALSE;
+        break;
+    case WM_LBUTTONUP: case WM_RBUTTONUP: case WM_MBUTTONUP: case WM_XBUTTONUP:
+        if (!delegate) return FALSE;   /* only while a diverted button is down */
+        break;
+    case WM_MOUSEMOVE:
+        /* measured on Windows 11: moves over an island without a button (hover) are delegated too, and the delegate gets
+         * WM_POINTERLEAVE (lParam 0) when the pointer leaves the island */
+        if (!delegate) delegate = get_composition_input_delegate( msg->hwnd );
+        if (hovered && hovered != delegate)
+        {
+            TRACE( "pointer leaves the island of delegate %p\n", hovered );
+            NtUserPostMessage( hovered, WM_POINTERLEAVE,
+                               MAKELONG( 1, POINTER_MESSAGE_FLAG_INRANGE | POINTER_MESSAGE_FLAG_PRIMARY ), 0 );
+            thread_info->pointer_hover_delegate = NULL;
+        }
+        if (!delegate) return FALSE;
+        break;
+    default:
+        return FALSE;   /* the wheel and the double click messages of other paths stay with the window */
+    }
+
+    if (!(message = pointer_message_from_mouse( msg, &flags ))) return FALSE;
+    flags |= POINTER_MESSAGE_FLAG_PRIMARY;   /* measured: the mouse is the primary pointer in each delegated message */
+    TRACE( "%s at %d,%d for %p goes to delegate %p\n", debugstr_msg_name( message, msg->hwnd ), (int)msg->pt.x,
+           (int)msg->pt.y, msg->hwnd, delegate );
+    if (!NtUserPostMessage( delegate, message, MAKELONG( 1, flags ), MAKELONG( msg->pt.x, msg->pt.y )))
+    {
+        /* the delegate is gone: input fails open to the island's own window */
+        clear_composition_input_delegate( delegate );
+        thread_info->pointer_delegate = thread_info->pointer_hover_delegate = NULL;
+        return FALSE;
+    }
+    thread_info->pointer_delegate = pointer_buttons_from_mouse_buttons( LOWORD( msg->wParam )) ? delegate : NULL;
+    thread_info->pointer_hover_delegate = delegate;
+    accept_hardware_message( hw_id );
+    return TRUE;
+}
+
 static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, HWND hwnd_filter,
                                    UINT first, UINT last, BOOL remove )
 {
@@ -2642,6 +2747,8 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
         accept_hardware_message( hw_id );
         return FALSE;
     }
+    /* before the hooks, the filters and the double click translation: the island's window sees none of it, also on a peek */
+    if (divert_delegated_mouse_message( msg, hw_id )) return FALSE;
     update_current_mouse_window( msg->hwnd, hittest, msg->pt );
 
     msg->pt = point_phys_to_win_dpi( msg->hwnd, msg->pt );
@@ -2649,50 +2756,8 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
 
     if ((extra_info & 0xffffff00) != 0xff515700 && is_mouse_in_pointer_enabled( msg->hwnd ))
     {
-        WORD flags = POINTER_MESSAGE_FLAG_INRANGE, pointer_button_flags;
-        DWORD message = 0;
-
-        pointer_button_flags = pointer_buttons_from_mouse_buttons( LOWORD( msg->wParam ));
-        if (pointer_button_flags) flags |= pointer_button_flags | POINTER_MESSAGE_FLAG_INCONTACT;
-
-        switch (msg->message)
-        {
-        case WM_MOUSEMOVE:
-            message = WM_POINTERUPDATE;
-            if (!pointer_button_flags) flags |= POINTER_MESSAGE_FLAG_PRIMARY;
-            break;
-        case WM_LBUTTONDOWN:
-        case WM_RBUTTONDOWN:
-        case WM_MBUTTONDOWN:
-        case WM_XBUTTONDOWN:
-            if (pointer_button_flags & (pointer_button_flags - 1))
-            {
-                /* More than one flag in pointer_button_flags, some buttons were already pressed.
-                 * WM_POINTERDOWN is only sent on the first button press. */
-                message = WM_POINTERUPDATE;
-            }
-            else
-            {
-                message = WM_POINTERDOWN;
-                flags |= POINTER_MESSAGE_FLAG_PRIMARY;
-            }
-            break;
-        case WM_LBUTTONUP:
-        case WM_RBUTTONUP:
-        case WM_MBUTTONUP:
-        case WM_XBUTTONUP:
-            /* WM_POINTERUP is only sent once all the buttons are up. */
-            message = pointer_button_flags ? WM_POINTERUPDATE : WM_POINTERUP;
-            break;
-        case WM_MOUSEWHEEL:
-            message = WM_POINTERWHEEL;
-            flags = HIWORD( msg->wParam );
-            break;
-        case WM_MOUSEHWHEEL:
-            message = WM_POINTERHWHEEL;
-            flags = HIWORD( msg->wParam );
-            break;
-        }
+        WORD flags;
+        DWORD message = pointer_message_from_mouse( msg, &flags );
 
         if (message)
         {
@@ -3244,6 +3309,9 @@ static int peek_message( MSG *msg, const struct peek_message_filter *filter )
             thread_info->message_pos   = MAKELONG( msg->pt.x, msg->pt.y );
             thread_info->message_time  = info.msg.time;
             thread_info->message_extra = 0;
+            /* delegated input: the delegate's thread knows the pointer, and its island transform, when it takes the pointer
+             * message (GetPointerInfo, GetPointerInputTransform) */
+            if (flags & PM_REMOVE) update_delegated_pointer_from_msg( msg );
             if (buffer != buffer_init) free( buffer );
             if (!thread_info->client_info) return 1;
             thread_info->client_info->msg_source = msg_source_unavailable;

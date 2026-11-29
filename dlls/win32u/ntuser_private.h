@@ -131,6 +131,8 @@ struct user_thread_info
     UINT                          spy_indent;             /* Current spy indent */
     BOOL                          clipping_cursor;        /* thread is currently clipping */
     BOOL                          mouse_in_pointer;       /* NtUserEnableMouseInPointerForThread was called */
+    HWND                          pointer_delegate;       /* delegated input: the delegate a button press went to, until the last button up */
+    HWND                          pointer_hover_delegate; /* delegated input: the delegate of the island under the pointer (WM_POINTERLEAVE) */
     DWORD                         clipping_reset;         /* time when clipping was last reset */
     struct session_thread_data   *session_data;           /* shared session thread data */
     struct mouse_tracking_info   *mouse_tracking_info;    /* NtUserTrackMouseEvent handling */

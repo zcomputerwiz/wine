@@ -14,7 +14,7 @@
 
 2010 stub -noname SlicerControl  # NtUserSlicerControl
 
-2503 stdcall DelegateInput(ptr ptr ptr ptr ptr ptr)  # NtUserDelegateInput
+2503 stdcall DelegateInput(long ptr ptr long long long long)  # NtUserDelegateInput
 2504 stdcall UndelegateInput(ptr ptr)  # NtUserUndelegateInput
 2505 stub HandleDelegatedInput  # NtUserHandleDelegatedInput
 2506 stub @
@@ -641,7 +641,7 @@
 @ stdcall GetPointerFrameTouchInfoHistory(long ptr ptr ptr)
 @ stdcall GetPointerInfo(long ptr)
 @ stdcall GetPointerInfoHistory(long ptr ptr)
-# @ stub GetPointerInputTransform
+@ stdcall GetPointerInputTransform(long long ptr) NtUserGetPointerInputTransform
 @ stdcall GetPointerPenInfo(long ptr)
 @ stdcall GetPointerPenInfoHistory(long ptr ptr)
 @ stdcall GetPointerTouchInfo(long ptr)

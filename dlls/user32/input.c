@@ -27,6 +27,7 @@
 #include "user_private.h"
 #include "dbt.h"
 #include "wine/debug.h"
+#include "wine/experimental.h"
 #include "wine/plugplay.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(win);
@@ -889,12 +890,36 @@ HSYNTHETICPOINTERDEVICE WINAPI CreateSyntheticPointerDevice(POINTER_INPUT_TYPE t
 /***********************************************************************
  *           DelegateInput (USER32.@)
  *
- * Undocumented. Function prototype might be wrong.
+ * Undocumented. Measured at the interface boundary on Windows 11 (64-bit; WineExplorer docs/uwp/DESIGN_DELEGATED_INPUT.md,
+ * tests/uwp/alpc/delegateinput-probe.c): seven arguments. The first is the id of the thread whose input is delegated (0: the
+ * calling thread), the fourth the delegate (a window that is not one of that thread's), the seventh a composition input sink of
+ * NtCreateCompositionInputSink; the fifth was 0x1000, the sixth 0; the callback and the caller's data (second and third) are not
+ * used here. The mouse input of the windows that show the sink then goes to the delegate as pointer messages. Returns 1, or 0
+ * with the last error set. The 32-bit argument count is not measured.
+ *
+ * Behind WINE_EXPERIMENTAL=delegatedinput: with the routing on, Notepad's UI thread still fail-fasts in the Windows App SDK
+ * (E_UNEXPECTED) after a delegated press (WineExplorer KNOWN_BUGS B175). Without the flag this does what Wine did before:
+ * nothing, and returns 1, so the islands' windows keep their mouse input.
  */
-UINT_PTR WINAPI DelegateInput(void *p1, void *p2, void *p3, void *p4, void *p5, void *p6)
+UINT_PTR WINAPI DelegateInput( DWORD_PTR source_tid, void *callback, void *context, HWND delegate, UINT_PTR flags, UINT_PTR p6,
+                               HANDLE sink )
 {
-    FIXME( "p1 %p p2 %p p3 %p p4 %p p5 %p p6 %p stub!\n", p1, p2, p3, p4, p5, p6 );
-    return 1;
+    struct delegate_input_params params = { .sink = HandleToULong( sink ), .source_tid = source_tid };
+
+    TRACE( "source thread %#Ix, callback %p, context %p, delegate %p, flags %#Ix, p6 %#Ix, sink %p\n", source_tid, callback,
+           context, delegate, flags, p6, sink );
+    if (!__wine_experimental_enabled( L"delegatedinput" ))
+    {
+        FIXME( "delegated input is experimental (WINE_EXPERIMENTAL=delegatedinput), not delegated\n" );
+        return 1;
+    }
+    /* a thread id is a multiple of 4 that fits 32 bits (win32u checks that it names a thread of this process) */
+    if ((source_tid & 3) || source_tid != (DWORD)source_tid)
+    {
+        SetLastError( ERROR_INVALID_PARAMETER );
+        return 0;
+    }
+    return NtUserCallHwndParam( delegate, (UINT_PTR)&params, NtUserCallHwndParam_DelegateInput ) ? 1 : 0;
 }
 
 /***********************************************************************

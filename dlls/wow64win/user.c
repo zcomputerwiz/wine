@@ -2992,6 +2992,15 @@ NTSTATUS WINAPI wow64_NtUserGetPointerInfoList( UINT *args )
     return ret;
 }
 
+NTSTATUS WINAPI wow64_NtUserGetPointerInputTransform( UINT *args )
+{
+    UINT id = get_ulong( &args );
+    UINT count = get_ulong( &args );
+    INPUT_TRANSFORM *transform = get_ptr( &args );   /* floats only: the same layout for 32-bit */
+
+    return NtUserGetPointerInputTransform( id, count, transform );
+}
+
 NTSTATUS WINAPI wow64_NtUserGetPointerType( UINT *args )
 {
     UINT id = get_ulong( &args );
