@@ -1168,16 +1168,22 @@ static void test_accesscheck_owner_rights(void)
 /* a mandatory label that is inherit-only is for children: it does not label the object itself (B158) */
 static void test_accesscheck_inherit_only_label(void)
 {
+    /* measured on Windows with a Low token: below a no-write-up label only read and execute remain; an object without
+     * a label counts as Medium no-write-up; an inherit-only label is not the object's */
     static const struct
     {
         const WCHAR *sddl;
         DWORD granted;
+        BOOL todo;
     } tests[] =
     {
-        {L"O:BAG:BAD:(A;;FA;;;WD)", FILE_ALL_ACCESS},
-        {L"O:BAG:BAD:(A;;FA;;;WD)S:(ML;;NW;;;HI)", FILE_ALL_ACCESS & ~(FILE_WRITE_DATA | FILE_APPEND_DATA |
-            FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES | WRITE_DAC | WRITE_OWNER | DELETE)},
-        {L"O:BAG:BAD:(A;;FA;;;WD)S:(ML;OICIIO;NW;;;HI)", FILE_ALL_ACCESS},
+        /* Wine has no default Medium label for an unlabelled object */
+        {L"O:BAG:BAD:(A;;FA;;;WD)", FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, TRUE},
+        /* Wine's no-write-up leaves FILE_DELETE_CHILD */
+        {L"O:BAG:BAD:(A;;FA;;;WD)S:(ML;;NW;;;HI)", FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, TRUE},
+        {L"O:BAG:BAD:(A;;FA;;;WD)S:(ML;;NW;;;LW)", FILE_ALL_ACCESS, FALSE},
+        /* the High label is inherit-only: the object's label is the Low one */
+        {L"O:BAG:BAD:(A;;FA;;;WD)S:(ML;;NW;;;LW)(ML;OICIIO;NW;;;HI)", FILE_ALL_ACCESS, FALSE},
     };
     GENERIC_MAPPING mapping = {FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS};
     SID_IDENTIFIER_AUTHORITY authority = {SECURITY_MANDATORY_LABEL_AUTHORITY};
@@ -1215,6 +1221,7 @@ static void test_accesscheck_inherit_only_label(void)
         res = AccessCheck(sd, token, MAXIMUM_ALLOWED, &mapping, &privileges, &size, &granted, &allowed);
         ok(res, "Test %lu: AccessCheck failed, error %lu.\n", i, GetLastError());
         if (res)
+            todo_wine_if(tests[i].todo)
             ok(allowed && granted == tests[i].granted, "Test %lu: got allowed %d and access %#lx, expected %#lx.\n",
                i, allowed, granted, tests[i].granted);
         LocalFree(sd);
