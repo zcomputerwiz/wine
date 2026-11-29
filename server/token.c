@@ -1664,7 +1664,8 @@ static unsigned int token_access_check( struct token *token,
             unsigned int m_idx;
             for (m_idx = 0, m_ace = ace_first( sacl ); m_idx < sacl->count; m_idx++, m_ace = ace_next( m_ace ))
             {
-                if (m_ace->type != SYSTEM_MANDATORY_LABEL_ACE_TYPE) continue;
+                /* an inherit-only label is for children, not this object (B158) */
+                if (m_ace->type != SYSTEM_MANDATORY_LABEL_ACE_TYPE || (m_ace->flags & INHERIT_ONLY_ACE)) continue;
                 m_sid = (const struct sid *)(m_ace + 1);
                 if (m_sid->sub_count > 0)
                 {
@@ -1987,7 +1988,8 @@ int check_object_access(struct token *token, struct object *obj, unsigned int *a
             unsigned int i;
             for (i = 0, ace = ace_first( sacl ); i < sacl->count; i++, ace = ace_next( ace ))
             {
-                if (ace->type != SYSTEM_MANDATORY_LABEL_ACE_TYPE) continue;
+                /* an inherit-only label is for children, not this object (B158) */
+                if (ace->type != SYSTEM_MANDATORY_LABEL_ACE_TYPE || (ace->flags & INHERIT_ONLY_ACE)) continue;
                 sid = (const struct sid *)(ace + 1);
                 if (sid->sub_count > 0)
                 {
