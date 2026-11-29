@@ -60,6 +60,7 @@
 #include "accountssettingspaneinterop.h"
 
 extern IActivationFactory *compositor_stub_factory;
+extern IActivationFactory *composition_capabilities_factory;
 extern IActivationFactory *apiinfo_stub_factory;
 
 struct vector_iids
