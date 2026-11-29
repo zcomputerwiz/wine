@@ -2118,7 +2118,6 @@ static void test_no_sqos(int call_index, HANDLE hToken)
         ok(!are_all_privileges_disabled(hToken), "token should be a copy of the process one\n");
         break;
     case 1:
-        todo_wine
         ok(are_all_privileges_disabled(hToken), "impersonated token should have been modified\n");
         break;
     default:
@@ -2149,7 +2148,6 @@ static void test_dynamic_context(int call_index, HANDLE hToken)
         ok(!are_all_privileges_disabled(hToken), "token should be a copy of the process one\n");
         break;
     case 1:
-        todo_wine
         ok(are_all_privileges_disabled(hToken), "impersonated token should have been modified\n");
         break;
     default:
@@ -2197,11 +2195,9 @@ static void test_static_context_revert(int call_index, HANDLE hToken)
     switch (call_index)
     {
     case 0:
-        todo_wine
         ok(are_all_privileges_disabled(hToken), "privileges should have been disabled\n");
         break;
     case 1:
-        todo_wine
         ok(are_all_privileges_disabled(hToken), "impersonated token should not have been modified\n");
         break;
     default:
@@ -2214,7 +2210,6 @@ static void test_dynamic_context_revert(int call_index, HANDLE hToken)
     switch (call_index)
     {
     case 0:
-        todo_wine
         ok(are_all_privileges_disabled(hToken), "privileges should have been disabled\n");
         break;
     case 1:
@@ -4406,6 +4401,70 @@ static DWORD second_instance_child(const char *name, BOOL dac)
     return code;
 }
 
+/* the server impersonates its client's token (B147): a client impersonating a Low copy of its token is Low there */
+static void test_impersonate_low_client(void)
+{
+    static const char name[] = "\\\\.\\pipe\\wine_test_pipe_low_client";
+    BYTE buffer[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE];
+    TOKEN_MANDATORY_LABEL *label = (TOKEN_MANDATORY_LABEL *)buffer;
+    SID_IDENTIFIER_AUTHORITY authority = { SECURITY_MANDATORY_LABEL_AUTHORITY };
+    HANDLE token, low = NULL, server, client, thread_token;
+    TOKEN_MANDATORY_LABEL set = {{ 0 }};
+    PSID low_sid = NULL;
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, FALSE };
+    PSECURITY_DESCRIPTOR sd = NULL;
+    DWORD size, rid;
+    BOOL ret;
+
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &token)) return;
+    ret = DuplicateTokenEx(token, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &low);
+    CloseHandle(token);
+    ok(ret, "DuplicateTokenEx failed, error %lu\n", GetLastError());
+    if (!ret) return;
+    AllocateAndInitializeSid(&authority, 1, SECURITY_MANDATORY_LOW_RID, 0, 0, 0, 0, 0, 0, 0, &low_sid);
+    set.Label.Attributes = SE_GROUP_INTEGRITY;
+    set.Label.Sid = low_sid;
+    ret = SetTokenInformation(low, TokenIntegrityLevel, &set, sizeof(set) + GetLengthSid(low_sid));
+    ok(ret, "SetTokenInformation failed, error %lu\n", GetLastError());
+
+    /* a Low client may open it for writing (Windows' default descriptor gives Everyone read only, and an unlabelled
+     * object is Medium) */
+    ConvertStringSecurityDescriptorToSecurityDescriptorA("D:(A;;GA;;;WD)S:(ML;;NW;;;LW)", SDDL_REVISION_1, &sd, NULL);
+    sa.lpSecurityDescriptor = sd;
+    server = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1, 512, 512, 0, &sa);
+    LocalFree(sd);
+    ok(server != INVALID_HANDLE_VALUE, "CreateNamedPipe failed, error %lu\n", GetLastError());
+    ret = SetThreadToken(NULL, low);
+    ok(ret, "SetThreadToken failed, error %lu\n", GetLastError());
+    client = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    ok(client != INVALID_HANDLE_VALUE, "CreateFile failed, error %lu\n", GetLastError());
+    /* the client writes while it is Low (without a quality of service it is seen as it is when it writes); the
+     * server reads before it impersonates */
+    ret = WriteFile(client, "x", 1, &size, NULL);
+    ok(ret, "WriteFile failed, error %lu\n", GetLastError());
+    RevertToSelf();
+    ret = ReadFile(server, buffer, 1, &size, NULL);
+    ok(ret, "ReadFile failed, error %lu\n", GetLastError());
+
+    ret = ImpersonateNamedPipeClient(server);
+    ok(ret, "ImpersonateNamedPipeClient failed, error %lu\n", GetLastError());
+    ret = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &thread_token);
+    ok(ret, "OpenThreadToken failed, error %lu\n", GetLastError());
+    RevertToSelf();
+    if (ret)
+    {
+        ret = GetTokenInformation(thread_token, TokenIntegrityLevel, buffer, sizeof(buffer), &size);
+        ok(ret, "GetTokenInformation failed, error %lu\n", GetLastError());
+        rid = ret ? *GetSidSubAuthority(label->Label.Sid, *GetSidSubAuthorityCount(label->Label.Sid) - 1) : 0;
+        ok(rid == SECURITY_MANDATORY_LOW_RID, "the server impersonates integrity %#lx, not the client's\n", rid);
+        CloseHandle(thread_token);
+    }
+    CloseHandle(client);
+    CloseHandle(server);
+    CloseHandle(low);
+    FreeSid(low_sid);
+}
+
 /* a pipe's descriptor decides who may open a client end (B159) */
 static void test_pipe_descriptor(void)
 {
@@ -4638,4 +4697,5 @@ START_TEST(pipe)
     test_CancelSynchronousIo();
     test_GetNamedPipeClientComputerName();
     test_pipe_descriptor();
+    test_impersonate_low_client();
 }
