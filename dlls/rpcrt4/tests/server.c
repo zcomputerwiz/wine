@@ -2360,6 +2360,7 @@ static void _test_is_server_listening2(unsigned line, RPC_BINDING_HANDLE binding
 #define SD_EP_LRPC_DENY "wine_rpcrt4_sd_deny"
 #define SD_EP_LRPC_READ "wine_rpcrt4_sd_read"
 #define SD_EP_LRPC_LABEL "wine_rpcrt4_sd_label"
+#define SD_EP_LRPC_ALL "wine_rpcrt4_sd_all"
 #define SD_EP_NP_RW "\\pipe\\wine_rpcrt4_sd_rw"
 #define SD_EP_NP_DEFAULT "\\pipe\\wine_rpcrt4_sd_default"
 #define SD_EP_NP_NOINST "\\pipe\\wine_rpcrt4_sd_noinst"
@@ -2416,6 +2417,26 @@ static void test_endpoint_sd_calls(void)
     ok(connected(status), "ncacn_np, Everyone GENERIC_READ | GENERIC_WRITE: got %ld\n", status);
     status = call_endpoint("ncacn_np", SD_EP_NP_DEFAULT);
     ok(connected(status), "ncacn_np, default descriptor: got %ld\n", status);
+
+    /* Everyone all on an ncalrpc endpoint (OWNER RIGHTS read, so this process of the same user gets no implicit
+     * WRITE_DAC as owner): a client connects */
+    status = call_endpoint("ncalrpc", SD_EP_LRPC_ALL);
+    ok(connected(status), "ncalrpc, Everyone all: got %ld\n", status);
+    if (!strcmp(winetest_platform, "wine"))
+    {
+        /* Wine's ncalrpc endpoint is a pipe; a port has neither instances nor a descriptor others change, so the
+         * pipe gives others neither: no instance of their own (to take the next client), no WRITE_DAC */
+        HANDLE pipe = CreateNamedPipeA("\\\\.\\pipe\\lrpc\\" SD_EP_LRPC_ALL, PIPE_ACCESS_DUPLEX,
+                                       PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE, PIPE_UNLIMITED_INSTANCES,
+                                       1024, 1024, 0, NULL);
+        ok(pipe == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED,
+           "ncalrpc, Everyone all: another process added an instance (error %lu)\n", GetLastError());
+        if (pipe != INVALID_HANDLE_VALUE) CloseHandle(pipe);
+        pipe = CreateFileA("\\\\.\\pipe\\lrpc\\" SD_EP_LRPC_ALL, WRITE_DAC, 0, NULL, OPEN_EXISTING, 0, NULL);
+        ok(pipe == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED,
+           "ncalrpc, Everyone all: another process opened for WRITE_DAC (error %lu)\n", GetLastError());
+        if (pipe != INVALID_HANDLE_VALUE) CloseHandle(pipe);
+    }
 }
 
 /* from a Low process: a Medium no-write-up label does not keep it from an ncalrpc endpoint (measured) */
@@ -2460,6 +2481,11 @@ static void test_endpoint_sd_register(void)
     ConvertStringSecurityDescriptorToSecurityDescriptorA("D:(A;;GR;;;WD)", SDDL_REVISION_1, &sd, NULL);
     status = RpcServerUseProtseqEpA((unsigned char *)"ncalrpc", 0, (unsigned char *)SD_EP_LRPC_READ, sd);
     ok(status == RPC_S_OK, "ncalrpc, Everyone GENERIC_READ: got %ld\n", status);
+    LocalFree(sd);
+
+    ConvertStringSecurityDescriptorToSecurityDescriptorA("D:(A;;GA;;;WD)(A;;GR;;;OW)", SDDL_REVISION_1, &sd, NULL);
+    status = RpcServerUseProtseqEpA((unsigned char *)"ncalrpc", 0, (unsigned char *)SD_EP_LRPC_ALL, sd);
+    ok(status == RPC_S_OK, "ncalrpc, Everyone all: got %ld\n", status);
     LocalFree(sd);
 
     ConvertStringSecurityDescriptorToSecurityDescriptorA("D:(A;;GA;;;WD)S:(ML;;NW;;;ME)", SDDL_REVISION_1, &sd, NULL);
