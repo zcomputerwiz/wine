@@ -1500,11 +1500,17 @@ void x_set_defer( int on )
     }
 }
 
-int x_send_raw_header( struct x_peer *peer, unsigned int type, unsigned int call, unsigned long long ref )
+int x_send_raw_header( struct x_peer *peer, unsigned int type, unsigned int call, unsigned long long ref, int with_fd )
 {
     struct x_qframe *q;
 
     if (!peer || !peer->conn || !(q = x_build( type, call, 0, ref, NULL, 0, NULL, 0, NULL, 0, 0 ))) return 0;
+    /* the lab's C4 check: a descriptor on a frame that may not carry one (the receiver must close it) */
+    if (with_fd && (q->fd = open( "/dev/null", O_RDONLY | O_CLOEXEC )) == -1)
+    {
+        x_qframe_free( q );
+        return 0;
+    }
     return x_transmit( peer->conn, q );
 }
 
