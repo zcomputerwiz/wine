@@ -60,6 +60,7 @@
 #include "accountssettingspaneinterop.h"
 
 extern IActivationFactory *compositor_stub_factory;
+extern HRESULT composition_compositor_create( IInspectable **out );
 extern IActivationFactory *composition_capabilities_factory;
 extern IActivationFactory *apiinfo_stub_factory;
 

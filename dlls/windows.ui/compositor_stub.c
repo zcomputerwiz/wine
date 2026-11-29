@@ -400,10 +400,11 @@ static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInsp
 {
     struct stub_factory *impl = impl_from_IActivationFactory( iface );
 
-    FIXME( "factory of %s: ActivateInstance (caller %p)\n", impl->name, __builtin_return_address(0) );
+    TRACE( "factory of %s: ActivateInstance (caller %p)\n", impl->name, __builtin_return_address(0) );
     if (impl->object != &compositor_object) return E_NOTIMPL;
-    *instance = (IInspectable *)&compositor_object;
-    return S_OK;
+    if (!instance) return E_POINTER;
+    /* a compositor of its own for each activation (composition.c) */
+    return composition_compositor_create( instance );
 }
 
 static const IActivationFactoryVtbl factory_vtbl =

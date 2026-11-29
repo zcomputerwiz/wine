@@ -4,5 +4,6 @@ IMPORTS = combase advapi32 user32
 SOURCES = \
 	accountssettings.c \
 	compositioncapabilities.c \
+	compositor.c \
 	corewindow.c \
 	uisettings.c
