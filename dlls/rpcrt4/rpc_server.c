@@ -1436,7 +1436,8 @@ static void rpc_group_stop(struct rpc_interface_group *group)
 /* An ncalrpc endpoint is an ALPC port on Windows and a named pipe in Wine. In the endpoint's descriptor (our own
  * copy), the port's connect right (1) also grants the pipe rights an ncalrpc client opens with, and so do the generic
  * rights whose port mapping includes it (read, write, all), so that the descriptor admits and refuses the callers it
- * does on Windows (measured: 1, GENERIC_READ and GENERIC_READ | GENERIC_WRITE connect; READ_CONTROL alone does not). */
+ * does on Windows (measured: 1, GENERIC_READ and GENERIC_READ | GENERIC_WRITE connect; READ_CONTROL alone does not).
+ * The SACL's label loses its no-write-up (below). */
 static void endpoint_sd_to_pipe(PSECURITY_DESCRIPTOR sd)
 {
     BOOL present, defaulted;
@@ -1452,6 +1453,17 @@ static void endpoint_sd_to_pipe(PSECURITY_DESCRIPTOR sd)
         if (ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE && ace->Header.AceType != ACCESS_DENIED_ACE_TYPE) continue;
         if (ace->Mask & (1 | GENERIC_READ | GENERIC_WRITE | GENERIC_ALL))
             ace->Mask |= FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES;
+    }
+    /* B166: a no-write-up label does not keep a caller of lower integrity from connecting to the port (measured:
+     * a Low process connects to an endpoint labelled Medium no-write-up), while on the pipe it would refuse the
+     * write data a client opens with */
+    if (!GetSecurityDescriptorSacl(sd, &present, &dacl, &defaulted) || !present || !dacl) return;
+    for (i = 0; i < dacl->AceCount; i++)
+    {
+        SYSTEM_MANDATORY_LABEL_ACE *ace;
+
+        if (!GetAce(dacl, i, (void **)&ace)) return;
+        if (ace->Header.AceType == SYSTEM_MANDATORY_LABEL_ACE_TYPE) ace->Mask &= ~SYSTEM_MANDATORY_LABEL_NO_WRITE_UP;
     }
 }
 

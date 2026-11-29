@@ -1389,6 +1389,40 @@ run_client(const char *test)
   wait_child_process(&client_info);
 }
 
+/* the same, at Low integrity */
+static void
+run_client_low(const char *test)
+{
+  BYTE label_buffer[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE];
+  TOKEN_MANDATORY_LABEL *label = (TOKEN_MANDATORY_LABEL *)label_buffer;
+  DWORD size = SECURITY_MAX_SID_SIZE;
+  char cmdline[MAX_PATH];
+  STARTUPINFOA startup;
+  HANDLE token, low;
+  BOOL ret;
+
+  memset(&startup, 0, sizeof startup);
+  startup.cb = sizeof startup;
+
+  ok(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY, &token),
+     "OpenProcessToken failed, error %lu\n", GetLastError());
+  ok(DuplicateTokenEx(token, 0, NULL, SecurityImpersonation, TokenPrimary, &low),
+     "DuplicateTokenEx failed, error %lu\n", GetLastError());
+  CloseHandle(token);
+  label->Label.Sid = label + 1;
+  label->Label.Attributes = SE_GROUP_INTEGRITY;
+  CreateWellKnownSid(WinLowLabelSid, NULL, label->Label.Sid, &size);
+  ret = SetTokenInformation(low, TokenIntegrityLevel, label, sizeof(*label) + size);
+  ok(ret, "SetTokenInformation failed, error %lu\n", GetLastError());
+
+  client_test_name = test;
+  make_cmdline(cmdline, test);
+  ret = CreateProcessAsUserA(low, NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &client_info);
+  ok(ret, "CreateProcessAsUser failed, error %lu\n", GetLastError());
+  CloseHandle(low);
+  if (ret) wait_child_process(&client_info);
+}
+
 static void
 basic_tests(void)
 {
@@ -2324,6 +2358,7 @@ static void _test_is_server_listening2(unsigned line, RPC_BINDING_HANDLE binding
 /* endpoints registered with a descriptor (RpcServerUseProtseqEp's SecurityDescriptor), and one without */
 #define SD_EP_LRPC_DENY "wine_rpcrt4_sd_deny"
 #define SD_EP_LRPC_READ "wine_rpcrt4_sd_read"
+#define SD_EP_LRPC_LABEL "wine_rpcrt4_sd_label"
 #define SD_EP_NP_RW "\\pipe\\wine_rpcrt4_sd_rw"
 #define SD_EP_NP_DEFAULT "\\pipe\\wine_rpcrt4_sd_default"
 #define SD_EP_NP_NOINST "\\pipe\\wine_rpcrt4_sd_noinst"
@@ -2382,6 +2417,15 @@ static void test_endpoint_sd_calls(void)
     ok(connected(status), "ncacn_np, default descriptor: got %ld\n", status);
 }
 
+/* from a Low process: a Medium no-write-up label does not keep it from an ncalrpc endpoint (measured) */
+static void test_endpoint_sd_calls_low(void)
+{
+    RPC_STATUS status;
+
+    status = call_endpoint("ncalrpc", SD_EP_LRPC_LABEL);
+    ok(connected(status), "ncalrpc, Everyone all, Medium no-write-up label, Low caller: got %ld\n", status);
+}
+
 static char *endpoint_pipe_dacl(const char *endpoint)
 {
     PSECURITY_DESCRIPTOR sd;
@@ -2415,6 +2459,11 @@ static void test_endpoint_sd_register(void)
     ConvertStringSecurityDescriptorToSecurityDescriptorA("D:(A;;GR;;;WD)", SDDL_REVISION_1, &sd, NULL);
     status = RpcServerUseProtseqEpA((unsigned char *)"ncalrpc", 0, (unsigned char *)SD_EP_LRPC_READ, sd);
     ok(status == RPC_S_OK, "ncalrpc, Everyone GENERIC_READ: got %ld\n", status);
+    LocalFree(sd);
+
+    ConvertStringSecurityDescriptorToSecurityDescriptorA("D:(A;;GA;;;WD)S:(ML;;NW;;;ME)", SDDL_REVISION_1, &sd, NULL);
+    status = RpcServerUseProtseqEpA((unsigned char *)"ncalrpc", 0, (unsigned char *)SD_EP_LRPC_LABEL, sd);
+    ok(status == RPC_S_OK, "ncalrpc, Medium no-write-up label: got %ld\n", status);
     LocalFree(sd);
 
     ConvertStringSecurityDescriptorToSecurityDescriptorA("D:(A;;GRGW;;;WD)", SDDL_REVISION_1, &sd, NULL);
@@ -2534,6 +2583,10 @@ client(const char *test)
   else if (strcmp(test, "endpoint_sd") == 0)
   {
     test_endpoint_sd_calls();
+  }
+  else if (strcmp(test, "endpoint_sd_low") == 0)
+  {
+    test_endpoint_sd_calls_low();
   }
   else if (strcmp(test, "ncalrpc_autolisten") == 0)
   {
@@ -2688,7 +2741,11 @@ server(void)
     run_client("ncalrpc_basic");
     run_client("ncalrpc_assoc_group");
     run_client("ncalrpc_assoc_group_failed");
-    if (np_status == RPC_S_OK) run_client("endpoint_sd");
+    if (np_status == RPC_S_OK)
+    {
+      run_client("endpoint_sd");
+      run_client_low("endpoint_sd_low");
+    }
 
     /* we don't need to register RPC_C_AUTHN_WINNT for ncalrpc */
     run_client("ncalrpc_secure");
