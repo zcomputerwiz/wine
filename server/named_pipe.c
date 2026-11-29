@@ -2671,8 +2671,12 @@ static struct named_pipe *pipe_bridge_find( const WCHAR *name, data_size_t len, 
      * listed pipes are session 0's by design and keep being bridged. */
     else if (is_lrpc_pipe_name( name, len ) && pipe->creator && token_is_session_service( pipe->creator->token ))
     {
-        fprintf( stderr, "session0: pipe open refused for uid %u: a per-session service's endpoint\n",
-                 (unsigned int)uid );
+        static unsigned int refused;
+
+        /* counted, not logged each time: a client polling for its endpoint would flood the log */
+        if (!(refused++ % 1000))
+            fprintf( stderr, "session0: pipe open refused for uid %u: a per-session service's endpoint (%u so far)\n",
+                     (unsigned int)uid, refused );
         release_object( pipe );
         *status = STATUS_OBJECT_NAME_NOT_FOUND;
         return NULL;

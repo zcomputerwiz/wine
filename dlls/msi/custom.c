@@ -745,7 +745,7 @@ BOOL msi_install_through_broker(const WCHAR *package, const WCHAR *props, DWORD 
 
 /* The descriptor of the custom action endpoint: this process's user and SYSTEM only. The custom action hosts it
  * starts run as that user (custom_start_server), so they connect; another account, a session's user reaching an
- * install in session 0 included, does not. NULL (the runtime's default, everyone) if it cannot be built. */
+ * install in session 0 included, does not. NULL if it cannot be built (the caller then fails, closed). */
 static PSECURITY_DESCRIPTOR custom_endpoint_sd(void)
 {
     BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
@@ -981,6 +981,13 @@ static custom_action_info *do_msidbCustomActionTypeDll(
         PSECURITY_DESCRIPTOR sd = custom_endpoint_sd();
         WCHAR endpoint[12];
 
+        /* fail closed: without its descriptor the endpoint would admit everyone */
+        if (!sd)
+        {
+            ERR("no descriptor for the custom action endpoint\n");
+            free_custom_action_data( info );
+            return NULL;
+        }
         swprintf(endpoint, ARRAY_SIZE(endpoint), L"msi%x", GetCurrentProcessId());
         status = RpcServerUseProtseqEpW((WCHAR *)L"ncalrpc", RPC_C_PROTSEQ_MAX_REQS_DEFAULT,
             endpoint, sd);
