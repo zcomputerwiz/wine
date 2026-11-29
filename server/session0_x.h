@@ -151,7 +151,8 @@ extern int x_lab_forge_hello;
 /* how long a peer whose link is lost is kept (WEX_X_LOST_SECONDS; the lab shortens it) */
 extern unsigned int x_lost_seconds;
 /* a frame of only a header, as given (the lab: replies, notices and HELLOs that must not be answered) */
-extern int x_send_raw_header( struct x_peer *peer, unsigned int type, unsigned int call, unsigned long long ref );
+extern int x_send_raw_header( struct x_peer *peer, unsigned int type, unsigned int call, unsigned long long ref,
+                              int with_fd );
 extern struct list x_all_held;
 /* the token session 0 built for the newest reference it issued (a reference), or NULL */
 extern struct token *x_lab_last_ref_token(void);
