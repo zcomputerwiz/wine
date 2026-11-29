@@ -1601,14 +1601,12 @@ static void pipe_server_ioctl( struct fd *fd, ioctl_code_t code, struct async *a
         return;
 
     case FSCTL_PIPE_IMPERSONATE:
-        /* while elevation is enforced, impersonate the client; otherwise the caller's own token. A client of
-         * another session (a bridge, T5.2) is always impersonated with its own token */
-        if (elevation_enforced() ||
-            (server->pipe_end.connection && server->pipe_end.connection->obj.ops == &pipe_bridge_ops))
+        /* impersonate the client's token, at the level the server may have for it (B147: stock Wine impersonated
+         * the server's own token). A client of another session (a bridge, T5.2) has its bound token */
         {
             struct token *token, *client_token = server->pipe_end.connection ? server->pipe_end.connection->client_token : NULL;
 
-            if (!client_token)
+            if (!client_token || !current->process->token)
             {
                 set_error( STATUS_CANNOT_IMPERSONATE );
                 return;
@@ -1621,15 +1619,6 @@ static void pipe_server_ioctl( struct fd *fd, ioctl_code_t code, struct async *a
             current->token = token;
             return;
         }
-        if (current->process->token) /* FIXME: use the client token */
-        {
-            struct token *token;
-            if (!(token = token_duplicate( current->process->token, 0, SecurityImpersonation, NULL, NULL, 0, NULL, 0, FALSE )))
-                return;
-            if (current->token) release_object( current->token );
-            current->token = token;
-        }
-        return;
 
     default:
         pipe_end_ioctl( &server->pipe_end, code, async );
@@ -1752,7 +1741,7 @@ static struct pipe_end *create_pipe_client( struct named_pipe *pipe, data_size_t
         client->client_primary = (struct token *)grab_object( current->process->token );
         token_get_ids( client->client_primary, &client->client_token_id, &client->client_modified_id );
     }
-    if (current->token || elevation_enforced())
+    /* the token the server impersonates (B147): the opener's thread token if it impersonates, else its primary */
     {
         struct token *token = current->token ? current->token : current->process->token;
         if (token) client->client_token = (struct token *)grab_object( token );
