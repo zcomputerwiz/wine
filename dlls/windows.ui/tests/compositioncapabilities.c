@@ -75,7 +75,6 @@ static void test_CompositionCapabilities(void)
     ICompositionCapabilities *caps, *caps2;
     ICompositionCapabilitiesStatics *statics;
     IDispatcherQueueController *controller = NULL;
-    IDispatcherQueue *queue = NULL;
     IActivationFactory *factory;
     EventRegistrationToken token;
     IInspectable *instance;
@@ -117,11 +116,8 @@ static void test_CompositionCapabilities(void)
     }
     hr = pCreateDispatcherQueueController( options, (PDISPATCHERQUEUECONTROLLER *)&controller );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
-    if (SUCCEEDED(hr) && IDispatcherQueueController_get_DispatcherQueue( controller, &queue ) == E_NOTIMPL)
+    if (FAILED(hr))
     {
-        /* Wine with the experimental queue off */
-        skip( "the DispatcherQueue is off.\n" );
-        IDispatcherQueueController_Release( controller );
         ICompositionCapabilitiesStatics_Release( statics );
         return;
     }
@@ -156,7 +152,6 @@ static void test_CompositionCapabilities(void)
         ICompositionCapabilities_Release( caps );
     }
 
-    if (queue) IDispatcherQueue_Release( queue );
     if (controller) IDispatcherQueueController_Release( controller );
     ICompositionCapabilitiesStatics_Release( statics );
 }
@@ -164,10 +159,6 @@ static void test_CompositionCapabilities(void)
 START_TEST(compositioncapabilities)
 {
     HRESULT hr;
-
-    /* Wine's DispatcherQueue is experimental and off by default; Windows ignores the variable. */
-    if (!GetEnvironmentVariableW( L"WINE_EXPERIMENTAL", NULL, 0 ))
-        SetEnvironmentVariableW( L"WINE_EXPERIMENTAL", L"dispatcherqueue" );
 
     hr = RoInitialize( RO_INIT_MULTITHREADED );
     ok( hr == S_OK, "RoInitialize failed, hr %#lx\n", hr );
