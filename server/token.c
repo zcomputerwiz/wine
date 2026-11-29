@@ -3568,11 +3568,13 @@ DECL_HANDLER(get_token_package)
     release_object( token );
 }
 
-/* X5 (docs/SESSION0_CROSS_SERVER.md, C3): may token create an object with the descriptor sd? A given owner must be
- * the token's user or one of its enabled, not deny-only groups (owner_allowed); a mandatory label above the token's
- * integrity needs SeRelabelPrivilege. Wine checks neither when it creates an object locally (a known gap); session 0
- * checks both for a creation a session asks for. */
-int token_sd_creation_allowed( struct token *token, const struct security_descriptor *sd )
+/* X5 (docs/SESSION0_CROSS_SERVER.md, C3): may token create an object with the descriptor sd? Windows' rules on
+ * creation, the one helper for them (local creations do not use it yet: a stock behaviour change of its own):
+ * - the owner: the token's user, or a group of it that may own objects (SE_GROUP_OWNER, enabled, not deny-only); any
+ *   SID with SeRestorePrivilege enabled; else STATUS_INVALID_OWNER;
+ * - a mandatory label above the token's integrity needs SeRelabelPrivilege enabled: STATUS_INVALID_LABEL;
+ * - an audit entry in the SACL (anything but a label) needs SeSecurityPrivilege enabled: STATUS_PRIVILEGE_NOT_HELD. */
+unsigned int sd_check_new_object( struct token *token, const struct security_descriptor *sd )
 {
     static const struct luid SeRelabelPrivilege = { 32, 0 };
     const struct ace *ace;
@@ -3580,15 +3582,33 @@ int token_sd_creation_allowed( struct token *token, const struct security_descri
     unsigned int i;
     int present;
 
-    if (sd->owner_len && !owner_allowed( token, sd_get_owner( sd ))) return 0;
-    if (!(sacl = sd_get_sacl( sd, &present )) || !present) return 1;
+    if (sd->owner_len && !token_has_privilege( token, SeRestorePrivilege ))
+    {
+        const struct sid *owner = sd_get_owner( sd );
+        struct group *group;
+        int ok = equal_sid( owner, token->user );
+
+        if (!ok) LIST_FOR_EACH_ENTRY( group, &token->groups, struct group, entry )
+        {
+            if (!equal_sid( &group->sid, owner )) continue;
+            ok = (group->attrs & SE_GROUP_OWNER) && (group->attrs & SE_GROUP_ENABLED) &&
+                 !(group->attrs & SE_GROUP_USE_FOR_DENY_ONLY);
+            break;
+        }
+        if (!ok) return STATUS_INVALID_OWNER;
+    }
+    if (!(sacl = sd_get_sacl( sd, &present )) || !present) return STATUS_SUCCESS;
     for (i = 0, ace = ace_first( sacl ); i < sacl->count; i++, ace = ace_next( ace ))
     {
         const struct sid *sid = (const struct sid *)(ace + 1);
 
-        if (ace->type != SYSTEM_MANDATORY_LABEL_ACE_TYPE || !sid->sub_count) continue;
-        if (sid->sub_auth[sid->sub_count - 1] > token->integrity_rid &&
-            !token_has_privilege( token, SeRelabelPrivilege )) return 0;
+        if (ace->type != SYSTEM_MANDATORY_LABEL_ACE_TYPE)
+        {
+            if (!token_has_privilege( token, SeSecurityPrivilege )) return STATUS_PRIVILEGE_NOT_HELD;
+            continue;
+        }
+        if (sid->sub_count && sid->sub_auth[sid->sub_count - 1] > token->integrity_rid &&
+            !token_has_privilege( token, SeRelabelPrivilege )) return STATUS_INVALID_LABEL;
     }
-    return 1;
+    return STATUS_SUCCESS;
 }
