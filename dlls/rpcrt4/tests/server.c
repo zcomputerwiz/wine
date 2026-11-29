@@ -1404,9 +1404,10 @@ run_client_low(const char *test)
   memset(&startup, 0, sizeof startup);
   startup.cb = sizeof startup;
 
-  ok(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY, &token),
+  ok(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &token),
      "OpenProcessToken failed, error %lu\n", GetLastError());
-  ok(DuplicateTokenEx(token, 0, NULL, SecurityImpersonation, TokenPrimary, &low),
+  ok(DuplicateTokenEx(token, TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_ADJUST_DEFAULT, NULL,
+                      SecurityImpersonation, TokenPrimary, &low),
      "DuplicateTokenEx failed, error %lu\n", GetLastError());
   CloseHandle(token);
   label->Label.Sid = label + 1;
