@@ -1852,7 +1852,16 @@ static struct object *named_pipe_open_file( struct object *obj, unsigned int acc
     struct pipe_end *client;
     unsigned int pipe_sharing, checked;
 
-    if (pipe->s0_name) return pipe_bridge_open_remote( pipe, options );  /* checked in session 0 (bridge accept) */
+    if (pipe->s0_name)  /* checked in session 0 (bridge accept) */
+    {
+        /* B147: no open with a thread token below impersonation level, a session 0 pipe's included (below) */
+        if (token_below_impersonation( current->token ))
+        {
+            set_error( STATUS_BAD_IMPERSONATION_LEVEL );
+            return NULL;
+        }
+        return pipe_bridge_open_remote( pipe, options );
+    }
     /* the pipe's descriptor decides who may open it (B159): the client end has no descriptor of its own, so the
      * handle's check (alloc_handle) does not see it */
     checked = map_obj_access( &pipe->obj, access );
