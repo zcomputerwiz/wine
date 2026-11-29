@@ -340,6 +340,7 @@ struct x_scall
     unsigned int         access;
     unsigned int         attributes;
     int                  existed;    /* a creation that opened the existing section */
+    int                  open_is_create;
     int                  fallback;   /* an open session 0 did not find: this session's own directory decides */
     WCHAR               *leaf;
     data_size_t          leaf_len;
@@ -563,7 +564,8 @@ static void scall_open_done( void *ctx, unsigned int status, const struct wex_x_
         return;
     }
     call->granted = granted.access;
-    call->existed = !info.created;
+    /* only a creation reports an existing section (ERROR_ALREADY_EXISTS); an open simply succeeds */
+    call->existed = call->open_is_create && !info.created;
     scall_end( call, STATUS_SUCCESS );
     release_object( call );
 }
@@ -616,6 +618,7 @@ static int global_section_call( const struct unicode_str *leaf, unsigned int acc
     call->access = access;
     call->attributes = attributes;
     call->existed = 0;
+    call->open_is_create = go->disposition == WEX_X_GLOBAL_CREATE;
     call->fallback = 0;
     call->leaf_len = leaf->len;
     if (!(call->leaf = memdup( leaf->str, leaf->len )) || !(call->sync = create_internal_sync( 1, 0 )))
