@@ -14709,6 +14709,66 @@ static void test_SC_MAXIMIZE_maximized(void)
     UnregisterClassA( "sc_maximize_class", GetModuleHandleA( NULL ) );
 }
 
+static BOOL (WINAPI *pIsWindowInDestroy)( HWND );
+static HWND in_destroy_child;
+static int in_destroy_seen[3], in_destroy_child_seen[2];
+
+static LRESULT WINAPI in_destroy_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
+{
+    int *seen = hwnd == in_destroy_child ? in_destroy_child_seen : in_destroy_seen;
+
+    if (msg == WM_DESTROY) seen[0] = pIsWindowInDestroy( hwnd ) ? 1 : -1;
+    if (msg == WM_NCDESTROY) seen[1] = pIsWindowInDestroy( hwnd ) ? 1 : -1;
+    if (msg == WM_WINDOWPOSCHANGED && hwnd != in_destroy_child && !in_destroy_seen[2])
+        in_destroy_seen[2] = pIsWindowInDestroy( hwnd ) ? 1 : -1;
+    return DefWindowProcA( hwnd, msg, wparam, lparam );
+}
+
+static void test_IsWindowInDestroy(void)
+{
+    WNDCLASSA cls = { 0 };
+    HWND hwnd;
+
+    pIsWindowInDestroy = (void *)GetProcAddress( GetModuleHandleA( "user32.dll" ), "IsWindowInDestroy" );
+    if (!pIsWindowInDestroy)
+    {
+        win_skip( "IsWindowInDestroy is not available.\n" );
+        return;
+    }
+
+    cls.lpfnWndProc = in_destroy_proc;
+    cls.hInstance = GetModuleHandleA( NULL );
+    cls.lpszClassName = "in_destroy_class";
+    RegisterClassA( &cls );
+
+    hwnd = CreateWindowExA( 0, "in_destroy_class", "test", WS_POPUP | WS_VISIBLE, 0, 0, 10, 10, NULL, NULL, NULL, NULL );
+    ok( hwnd != NULL, "CreateWindowEx failed, error %lu.\n", GetLastError() );
+    in_destroy_child = CreateWindowExA( 0, "in_destroy_class", "child", WS_CHILD | WS_VISIBLE, 0, 0, 5, 5, hwnd, NULL, NULL, NULL );
+    ok( in_destroy_child != NULL, "CreateWindowEx failed, error %lu.\n", GetLastError() );
+    ok( !pIsWindowInDestroy( hwnd ), "a live window is in destroy.\n" );
+    SetLastError( 0xdeadbeef );
+    ok( !pIsWindowInDestroy( NULL ), "no window is in destroy.\n" );
+    ok( GetLastError() == ERROR_INVALID_WINDOW_HANDLE, "got error %lu.\n", GetLastError() );
+    ok( !pIsWindowInDestroy( GetDesktopWindow() ), "the desktop window is in destroy.\n" );
+
+    /* Windows 11 returns 0x80 from right after the HCBT_DESTROYWND hook, while the window is hidden too; a child destroyed with
+     * its parent only from its WM_NCDESTROY on */
+    memset( in_destroy_seen, 0, sizeof(in_destroy_seen) );
+    memset( in_destroy_child_seen, 0, sizeof(in_destroy_child_seen) );
+    DestroyWindow( hwnd );
+    ok( in_destroy_seen[2] == 1, "WM_WINDOWPOSCHANGED (hiding): got %d.\n", in_destroy_seen[2] );
+    ok( in_destroy_seen[0] == 1, "WM_DESTROY: got %d.\n", in_destroy_seen[0] );
+    ok( in_destroy_seen[1] == 1, "WM_NCDESTROY: got %d.\n", in_destroy_seen[1] );
+    ok( in_destroy_child_seen[0] == -1, "child WM_DESTROY: got %d.\n", in_destroy_child_seen[0] );
+    ok( in_destroy_child_seen[1] == 1, "child WM_NCDESTROY: got %d.\n", in_destroy_child_seen[1] );
+    in_destroy_child = NULL;
+    SetLastError( 0xdeadbeef );
+    ok( !pIsWindowInDestroy( hwnd ), "a destroyed window is in destroy.\n" );
+    ok( GetLastError() == ERROR_INVALID_WINDOW_HANDLE, "got error %lu.\n", GetLastError() );
+
+    UnregisterClassA( "in_destroy_class", GetModuleHandleA( NULL ) );
+}
+
 START_TEST(win)
 {
     char **argv;
@@ -14841,6 +14901,7 @@ START_TEST(win)
     test_enum_thread_windows();
     test_thread_exit_destroy();
     test_ncdestroy();
+    test_IsWindowInDestroy();
 
     test_icons();
     test_SetWindowPos(hwndMain, hwndMain2);

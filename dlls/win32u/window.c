@@ -5563,6 +5563,22 @@ HICON WINAPI NtUserInternalGetWindowIcon( HWND hwnd, UINT type )
 /***********************************************************************
  *           send_destroy_message
  */
+/***********************************************************************
+ *           set_window_in_destroy
+ *
+ * From here until its handle is freed IsWindowInDestroy() is TRUE for the window. Measured on Windows 11: a window passed to
+ * DestroyWindow is in destroy right after the HCBT_DESTROYWND hook (during its hiding and deactivation too); a child destroyed
+ * with its parent only from its WM_NCDESTROY on.
+ */
+static void set_window_in_destroy( HWND hwnd )
+{
+    WND *win;
+
+    if (!(win = get_win_ptr( hwnd )) || win == WND_OTHER_PROCESS || win == WND_DESKTOP) return;
+    win->flags |= WIN_IN_DESTROY;
+    release_win_ptr( win );
+}
+
 static void send_destroy_message( HWND hwnd, BOOL winevent )
 {
     GUITHREADINFO info;
@@ -5600,6 +5616,18 @@ static void send_destroy_message( HWND hwnd, BOOL winevent )
     }
     else
         WARN( "\tdestroyed itself while in WM_DESTROY!\n" );
+}
+
+/* whether a window of this process is being destroyed (set_window_in_destroy); windows of other processes report FALSE */
+static BOOL is_window_in_destroy( HWND hwnd )
+{
+    WND *win;
+    BOOL ret;
+
+    if (!(win = get_win_ptr( hwnd )) || win == WND_OTHER_PROCESS || win == WND_DESKTOP) return FALSE;
+    ret = !!(win->flags & WIN_IN_DESTROY);
+    release_win_ptr( win );
+    return ret;
 }
 
 /***********************************************************************
@@ -5669,6 +5697,7 @@ LRESULT destroy_window( HWND hwnd )
     }
     SERVER_END_REQ;
 
+    set_window_in_destroy( hwnd );
     send_message( hwnd, WM_NCDESTROY, 0, 0 );
 
     if (hwnd == get_capture()) user_driver->pSetCapture( NULL, 0, toplevel );
@@ -5727,6 +5756,8 @@ static BOOL user_destroy_window( HWND hwnd, BOOL winevent )
     TRACE( "(%p)\n", hwnd );
 
     if (call_hooks( WH_CBT, HCBT_DESTROYWND, (WPARAM)hwnd, 0, 0 )) return FALSE;
+
+    set_window_in_destroy( hwnd );
 
     if (is_menu_active() == hwnd) NtUserEndMenu();
 
@@ -6502,6 +6533,9 @@ ULONG_PTR WINAPI NtUserCallHwnd( HWND hwnd, DWORD code )
 
     case NtUserCallHwnd_PresentClientSurfaces:
         return present_client_surfaces( hwnd );
+
+    case NtUserCallHwnd_IsWindowInDestroy:
+        return is_window_in_destroy( hwnd );
 
     /* temporary exports */
     case NtUserGetFullWindowHandle:
