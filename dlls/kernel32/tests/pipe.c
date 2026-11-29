@@ -4443,6 +4443,42 @@ static void test_pipe_descriptor(void)
         winetest_pop_context();
     }
 
+    /* a further instance needs FILE_CREATE_PIPE_INSTANCE on the pipe (B162) */
+    {
+        static const struct { const char *sddl; BOOL allowed; } instances[] =
+        {
+            { "O:%sG:%sD:(A;;GA;;;%s)", TRUE },
+            { "O:%sG:%sD:(A;;0x12018b;;;WD)", FALSE },  /* read, write data and attributes: no instance */
+            { "O:%sG:%sD:(A;;0x12018b;;;WD)(A;;0x4;;;%s)", TRUE },
+        };
+        HANDLE second;
+
+        for (i = 0; i < ARRAY_SIZE(instances); i++)
+        {
+            PSECURITY_DESCRIPTOR sd = NULL;
+
+            winetest_push_context("instance %u", i);
+            sprintf(sddl, instances[i].sddl, sid, sid, sid);
+            ConvertStringSecurityDescriptorToSecurityDescriptorA(sddl, SDDL_REVISION_1, &sd, NULL);
+            sa.lpSecurityDescriptor = sd;
+            sprintf(name, "\\\\.\\pipe\\wine_test_pipe_inst_%lu_%u", GetCurrentProcessId(), i);
+            server = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE, 4, 512, 512, 0, &sa);
+            ok(server != INVALID_HANDLE_VALUE, "CreateNamedPipe failed, error %lu\n", GetLastError());
+            SetLastError(0xdeadbeef);
+            second = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE, 4, 512, 512, 0, NULL);
+            err = GetLastError();
+            if (instances[i].allowed)
+                ok(second != INVALID_HANDLE_VALUE, "second instance refused, error %lu\n", err);
+            else
+                ok(second == INVALID_HANDLE_VALUE && err == ERROR_ACCESS_DENIED, "second instance %s, error %lu\n",
+                   second == INVALID_HANDLE_VALUE ? "failed" : "created", err);
+            if (second != INVALID_HANDLE_VALUE) CloseHandle(second);
+            CloseHandle(server);
+            LocalFree(sd);
+            winetest_pop_context();
+        }
+    }
+
     /* MAXIMUM_ALLOWED gets what the descriptor grants: not write, not WRITE_DAC (with which the pipe's descriptor
      * could be rewritten) */
     {

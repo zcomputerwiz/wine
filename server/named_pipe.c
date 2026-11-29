@@ -1998,6 +1998,15 @@ DECL_HANDLER(create_named_pipe)
 
     if (!reply->created)
     {
+        /* B162: a further instance needs FILE_CREATE_PIPE_INSTANCE on the pipe, as on Windows, checked before an
+         * instance is counted; otherwise a client allowed to write could serve the pipe's clients itself */
+        unsigned int create_access = FILE_CREATE_PIPE_INSTANCE;
+
+        if (!check_object_access( NULL, &pipe->obj, &create_access ))
+        {
+            release_object( pipe );
+            return;
+        }
         if (pipe->maxinstances <= pipe->instances)
         {
             set_error( STATUS_INSTANCE_NOT_AVAILABLE );
@@ -2581,7 +2590,9 @@ unsigned int pipe_bridge_query( const WCHAR *name, data_size_t len, uid_t uid, i
 unsigned int pipe_bridge_accept( struct token *token, const WCHAR *name, data_size_t len, int sock, uid_t uid,
                                  int session, unsigned int client_pid, unsigned int lease )
 {
-    unsigned int access = FILE_GENERIC_READ | FILE_GENERIC_WRITE, count = 0, status = STATUS_SUCCESS;
+    /* what a bridged client uses: read, write messages, set the read mode. Not FILE_GENERIC_WRITE, whose
+     * FILE_APPEND_DATA is FILE_CREATE_PIPE_INSTANCE (B162: a pipe grants that to its own service only) */
+    unsigned int access = FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES, count = 0, status = STATUS_SUCCESS;
     struct pipe_bridge *bridge, *other;
     struct pipe_server *server;
     struct named_pipe *pipe;
