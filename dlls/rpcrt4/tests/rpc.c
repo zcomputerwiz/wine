@@ -1345,7 +1345,8 @@ static RPC_STATUS group_sec_call_through(const WCHAR *endpoint, DWORD *reply)
         *(DWORD *)msg.Buffer = 0;
         status = I_RpcSendReceive(&msg);
         if (!status && msg.BufferLength >= sizeof(DWORD)) *reply = *(DWORD *)msg.Buffer;
-        I_RpcFreeBuffer(&msg);
+        /* Windows frees the buffer itself when the call fails */
+        if (!status) I_RpcFreeBuffer(&msg);
     }
     RpcBindingFree(&binding);
     return status;
@@ -1376,6 +1377,8 @@ static RPC_STATUS group_sec_try(const WCHAR *sddl_format, const WCHAR *user, BOO
     swprintf(name, ARRAY_SIZE(name), L"wine_rpc_group_sec_%lu_%u", GetCurrentProcessId(), serial++);
     template.IfSpec = (RPC_IF_HANDLE)&group_sec_server_if;
     template.SecurityDescriptor = sd;
+    /* Windows admits no call with 0 (RPC_S_SERVER_TOO_BUSY) */
+    template.MaxCalls = RPC_C_LISTEN_MAX_CALLS_DEFAULT;
     endpoint.ProtSeq = (RPC_WSTR)L"ncalrpc";
     endpoint.Endpoint = (RPC_WSTR)name;
     status = create(&template, 1, &endpoint, 1, INFINITE, NULL, NULL, &group);
