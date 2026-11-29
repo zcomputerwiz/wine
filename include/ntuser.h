@@ -1331,6 +1331,7 @@ enum
     NtUserIsCurrentThreadWindow,
     /* WineExplorer: last, so that the values above stay */
     NtUserCallHwnd_PresentClientSurfaces,
+    NtUserCallHwnd_IsWindowInDestroy,
 };
 
 static inline void NtUserActivateOtherWindow( HWND hwnd )

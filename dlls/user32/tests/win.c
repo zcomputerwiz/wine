@@ -14747,8 +14747,8 @@ static void test_IsWindowInDestroy(void)
     /* Windows 11 returns 0x80 inside both */
     in_destroy_seen[0] = in_destroy_seen[1] = 0;
     DestroyWindow( hwnd );
-    todo_wine ok( in_destroy_seen[0] == 1, "WM_DESTROY: got %d.\n", in_destroy_seen[0] );
-    todo_wine ok( in_destroy_seen[1] == 1, "WM_NCDESTROY: got %d.\n", in_destroy_seen[1] );
+    ok( in_destroy_seen[0] == 1, "WM_DESTROY: got %d.\n", in_destroy_seen[0] );
+    ok( in_destroy_seen[1] == 1, "WM_NCDESTROY: got %d.\n", in_destroy_seen[1] );
     SetLastError( 0xdeadbeef );
     ok( !pIsWindowInDestroy( hwnd ), "a destroyed window is in destroy.\n" );
     ok( GetLastError() == ERROR_INVALID_WINDOW_HANDLE, "got error %lu.\n", GetLastError() );

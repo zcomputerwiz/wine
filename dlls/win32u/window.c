@@ -5566,6 +5566,7 @@ HICON WINAPI NtUserInternalGetWindowIcon( HWND hwnd, UINT type )
 static void send_destroy_message( HWND hwnd, BOOL winevent )
 {
     GUITHREADINFO info;
+    WND *win;
 
     info.cbSize = sizeof(info);
     if (NtUserGetGUIThreadInfo( GetCurrentThreadId(), &info ))
@@ -5578,6 +5579,13 @@ static void send_destroy_message( HWND hwnd, BOOL winevent )
 
     if (winevent)
         NtUserNotifyWinEvent( EVENT_OBJECT_DESTROY, hwnd, OBJID_WINDOW, 0 );
+
+    /* from here until the handle is freed IsWindowInDestroy() is TRUE */
+    if ((win = get_win_ptr( hwnd )) && win != WND_OTHER_PROCESS && win != WND_DESKTOP)
+    {
+        win->flags |= WIN_IN_DESTROY;
+        release_win_ptr( win );
+    }
 
     send_message( hwnd, WM_DESTROY, 0, 0);
 
@@ -5600,6 +5608,18 @@ static void send_destroy_message( HWND hwnd, BOOL winevent )
     }
     else
         WARN( "\tdestroyed itself while in WM_DESTROY!\n" );
+}
+
+/* whether WM_DESTROY was sent to a window of this process that is not freed yet; windows of other processes report FALSE */
+static BOOL is_window_in_destroy( HWND hwnd )
+{
+    WND *win;
+    BOOL ret;
+
+    if (!(win = get_win_ptr( hwnd )) || win == WND_OTHER_PROCESS || win == WND_DESKTOP) return FALSE;
+    ret = !!(win->flags & WIN_IN_DESTROY);
+    release_win_ptr( win );
+    return ret;
 }
 
 /***********************************************************************
@@ -6502,6 +6522,9 @@ ULONG_PTR WINAPI NtUserCallHwnd( HWND hwnd, DWORD code )
 
     case NtUserCallHwnd_PresentClientSurfaces:
         return present_client_surfaces( hwnd );
+
+    case NtUserCallHwnd_IsWindowInDestroy:
+        return is_window_in_destroy( hwnd );
 
     /* temporary exports */
     case NtUserGetFullWindowHandle:

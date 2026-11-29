@@ -1301,17 +1301,14 @@ BOOL WINAPI IsWindowArranged( HWND hwnd )
  */
 BOOL WINAPI IsWindowInDestroy( HWND hwnd )
 {
-    static LONG once;
-
-    if (!InterlockedExchange( &once, 1 )) FIXME( "hwnd %p semi-stub.\n", hwnd );
+    TRACE( "hwnd %p\n", hwnd );
 
     if (!IsWindow( hwnd ))
     {
         SetLastError( ERROR_INVALID_WINDOW_HANDLE );
         return FALSE;
     }
-    /* Windows returns a non-zero value inside WM_DESTROY and WM_NCDESTROY; win32u keeps no such state */
-    return FALSE;
+    return NtUserCallHwnd( hwnd, NtUserCallHwnd_IsWindowInDestroy );
 }
 
 
