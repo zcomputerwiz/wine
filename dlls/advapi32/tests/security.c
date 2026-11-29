@@ -1165,6 +1165,71 @@ static void test_accesscheck_owner_rights(void)
     CloseHandle(token);
 }
 
+/* a mandatory label that is inherit-only is for children: it does not label the object itself (B158) */
+static void test_accesscheck_inherit_only_label(void)
+{
+    /* measured on Windows with a Low token: below a no-write-up label only read and execute remain; an object without
+     * a label counts as Medium no-write-up; an inherit-only label is not the object's */
+    static const struct
+    {
+        const WCHAR *sddl;
+        DWORD granted;
+        BOOL todo;
+    } tests[] =
+    {
+        /* Wine has no default Medium label for an unlabelled object */
+        {L"O:BAG:BAD:(A;;FA;;;WD)", FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, TRUE},
+        /* Wine's no-write-up leaves FILE_DELETE_CHILD */
+        {L"O:BAG:BAD:(A;;FA;;;WD)S:(ML;;NW;;;HI)", FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, TRUE},
+        {L"O:BAG:BAD:(A;;FA;;;WD)S:(ML;;NW;;;LW)", FILE_ALL_ACCESS, FALSE},
+        /* the High label is inherit-only: the object's label is the Low one */
+        {L"O:BAG:BAD:(A;;FA;;;WD)S:(ML;;NW;;;LW)(ML;OICIIO;NW;;;HI)", FILE_ALL_ACCESS, FALSE},
+    };
+    GENERIC_MAPPING mapping = {FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS};
+    SID_IDENTIFIER_AUTHORITY authority = {SECURITY_MANDATORY_LABEL_AUTHORITY};
+    TOKEN_MANDATORY_LABEL label = {{0}};
+    HANDLE primary, token;
+    PSID low = NULL;
+    DWORD size, i;
+    BOOL ret;
+
+    ret = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &primary);
+    ok(ret, "Failed to open token, error %lu.\n", GetLastError());
+    if (!ret) return;
+    ret = DuplicateTokenEx(primary, TOKEN_QUERY | TOKEN_ADJUST_DEFAULT, NULL, SecurityIdentification,
+                           TokenImpersonation, &token);
+    CloseHandle(primary);
+    ok(ret, "Failed to duplicate token, error %lu.\n", GetLastError());
+    if (!ret) return;
+    AllocateAndInitializeSid(&authority, 1, SECURITY_MANDATORY_LOW_RID, 0, 0, 0, 0, 0, 0, 0, &low);
+    label.Label.Attributes = SE_GROUP_INTEGRITY;
+    label.Label.Sid = low;
+    ret = SetTokenInformation(token, TokenIntegrityLevel, &label, sizeof(label) + GetLengthSid(low));
+    ok(ret, "Failed to set the integrity level, error %lu.\n", GetLastError());
+
+    for (i = 0; ret && i < ARRAY_SIZE(tests); ++i)
+    {
+        PRIVILEGE_SET privileges;
+        PSECURITY_DESCRIPTOR sd;
+        DWORD granted;
+        BOOL allowed, res;
+
+        res = ConvertStringSecurityDescriptorToSecurityDescriptorW(tests[i].sddl, SDDL_REVISION_1, &sd, NULL);
+        ok(res, "Test %lu: failed to create security descriptor, error %lu.\n", i, GetLastError());
+        if (!res) continue;
+        size = sizeof(privileges);
+        res = AccessCheck(sd, token, MAXIMUM_ALLOWED, &mapping, &privileges, &size, &granted, &allowed);
+        ok(res, "Test %lu: AccessCheck failed, error %lu.\n", i, GetLastError());
+        if (res)
+            todo_wine_if(tests[i].todo)
+            ok(allowed && granted == tests[i].granted, "Test %lu: got allowed %d and access %#lx, expected %#lx.\n",
+               i, allowed, granted, tests[i].granted);
+        LocalFree(sd);
+    }
+    FreeSid(low);
+    CloseHandle(token);
+}
+
 static void test_AccessCheck(void)
 {
     PSID EveryoneSid = NULL, AdminSid = NULL, UsersSid = NULL;
@@ -10051,6 +10116,7 @@ START_TEST(security)
     test_FileSecurity();
     test_AccessCheck();
     test_accesscheck_owner_rights();
+    test_accesscheck_inherit_only_label();
     test_token_attr();
     test_GetTokenInformation();
     test_LookupAccountSid();
