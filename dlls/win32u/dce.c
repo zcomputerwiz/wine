@@ -614,6 +614,77 @@ void window_surface_unlock( struct window_surface *surface )
     pthread_mutex_unlock( &surface->mutex );
 }
 
+/* The backdrop of a window's extended frame where nothing composes alpha (see include/wine/dcomp_underlay.h): black
+ * inside the margins becomes the backdrop colour, in the surface itself, so that what reads the window's pixels back (a
+ * WinUI island composing over its parent) sees the same. */
+struct dwm_backdrop
+{
+    ULONG_PTR colour;              /* 0: none */
+    int margins[4];
+    BOOL sheet;
+    struct window_rects rects;
+};
+
+/* Reads what the backdrop needs from the window. It takes the user lock (get_window_rects), so it runs before the surface
+ * lock: apply_window_pos takes the user lock and then the surface lock (update_surface_region, window_surface_set_shape). */
+static void get_dwm_backdrop( HWND hwnd, struct dwm_backdrop *backdrop )
+{
+    static const WCHAR *const margin_props[4] =
+    {
+        WINE_DWM_BACKDROP_LEFT_PROP, WINE_DWM_BACKDROP_RIGHT_PROP, WINE_DWM_BACKDROP_TOP_PROP, WINE_DWM_BACKDROP_BOTTOM_PROP
+    };
+    struct ratio raw_dpi;
+    int i;
+
+    backdrop->sheet = FALSE;
+    if (!hwnd || !(backdrop->colour = (ULONG_PTR)NtUserGetProp( hwnd, WINE_DWM_BACKDROP_PROP ))) return;
+    for (i = 0; i < 4; i++)
+    {
+        backdrop->margins[i] = (int)(ULONG_PTR)NtUserGetProp( hwnd, margin_props[i] ) - 0x10000;
+        if (backdrop->margins[i] < 0) backdrop->sheet = TRUE;
+    }
+    get_win_monitor_dpi( hwnd, &raw_dpi );
+    if (!get_window_rects( hwnd, COORDS_SCREEN, &backdrop->rects, raw_dpi )) backdrop->colour = 0;
+}
+
+static void apply_dwm_backdrop( struct window_surface *surface, const struct dwm_backdrop *backdrop, const RECT *dirty,
+                                const BITMAPINFO *info, void *bits )
+{
+    const int *margins = backdrop->margins;
+    ULONG_PTR colour = backdrop->colour;
+    BOOL sheet = backdrop->sheet;
+    int width, height, x, y, i;
+    RECT client, strips[4];
+    DWORD pixel, *row;
+
+    if (!colour || info->bmiHeader.biBitCount != 32 || info->bmiHeader.biCompression != BI_RGB) return;
+    client = backdrop->rects.client;
+    OffsetRect( &client, -backdrop->rects.visible.left - surface->rect.left, -backdrop->rects.visible.top - surface->rect.top );
+    memset( strips, 0, sizeof(strips) );
+    if (sheet) strips[0] = client;
+    else
+    {
+        SetRect( &strips[0], client.left, client.top, client.left + margins[0], client.bottom );
+        SetRect( &strips[1], client.right - margins[1], client.top, client.right, client.bottom );
+        SetRect( &strips[2], client.left, client.top, client.right, client.top + margins[2] );
+        SetRect( &strips[3], client.left, client.bottom - margins[3], client.right, client.bottom );
+    }
+    pixel = (colour & 0xff) << 16 | (colour & 0xff00) | (colour >> 16 & 0xff);   /* COLORREF to the DIB's XRGB */
+    width = info->bmiHeader.biWidth;
+    height = abs( info->bmiHeader.biHeight );
+    for (i = 0; i < 4; i++)
+    {
+        RECT strip;
+        if (!intersect_rect( &strip, &strips[i], dirty )) continue;
+        for (y = max( strip.top, 0 ); y < min( strip.bottom, height ); y++)
+        {
+            row = (DWORD *)bits + (info->bmiHeader.biHeight < 0 ? y : height - 1 - y) * width;
+            for (x = max( strip.left, 0 ); x < min( strip.right, width ); x++)
+                if (!(row[x] & 0xffffff)) row[x] = (row[x] & 0xff000000) | pixel;
+        }
+    }
+}
+
 void window_surface_flush( struct window_surface *surface )
 {
     char color_buf[FIELD_OFFSET( BITMAPINFO, bmiColors[256] )];
@@ -623,7 +694,9 @@ void window_surface_flush( struct window_surface *surface )
     RECT dirty = surface->rect, bounds;
     void *color_bits;
     HWND repaint_sink = 0;
+    struct dwm_backdrop backdrop;
 
+    get_dwm_backdrop( surface == &dummy_surface ? 0 : surface->hwnd, &backdrop );
     window_surface_lock( surface );
 
     /* align bounds / dirty rect to help with 1bpp shape bitmap updates */
@@ -636,8 +709,12 @@ void window_surface_flush( struct window_surface *surface )
 
     if (intersect_rect( &dirty, &dirty, &bounds ) && (color_bits = window_surface_get_color( surface, color_info )))
     {
-        BOOL shape_changed = update_surface_shape( surface, &surface->rect, &dirty, color_info, color_bits );
-        void *shape_bits = window_surface_get_shape( surface, shape_info );
+        BOOL shape_changed;
+        void *shape_bits;
+
+        apply_dwm_backdrop( surface, &backdrop, &dirty, color_info, color_bits );
+        shape_changed = update_surface_shape( surface, &surface->rect, &dirty, color_info, color_bits );
+        shape_bits = window_surface_get_shape( surface, shape_info );
 
         TRACE( "Flushing hwnd %p, surface %p %s, bounds %s, dirty %s\n", surface->hwnd, surface,
                wine_dbgstr_rect( &surface->rect ), wine_dbgstr_rect( &surface->bounds ), wine_dbgstr_rect( &dirty ) );
