@@ -801,71 +801,78 @@ static void test_DispatcherQueue_Statics(void)
     IActivationFactory_Release( factory );
 }
 
-/* Wine only: with the experimental flag unset the controller is the earlier stub and the queue class is not served. */
-static void test_experimental_off(void)
+static DWORD WINAPI get_queue_thread( void *arg )
 {
-    static const WCHAR *dispatcher_queue_controller_statics_name = L"Windows.System.DispatcherQueueController";
-    static const WCHAR *dispatcher_queue_statics_name = L"Windows.System.DispatcherQueue";
-    IDispatcherQueueControllerStatics *statics = NULL;
-    IDispatcherQueueController *controller = NULL;
-    struct DispatcherQueueOptions options = { 0 };
-    IActivationFactory *factory = NULL;
-    IDispatcherQueue *queue = NULL;
-    WCHAR saved[256];
-    HSTRING str = NULL;
-    DWORD len;
+    HRESULT (WINAPI *pGetDispatcherQueueForCurrentThread)( IDispatcherQueue ** ) = arg;
+    IDispatcherQueue *queue = (IDispatcherQueue *)0xdeadbeef;
     HRESULT hr;
 
-    if (strcmp( winetest_platform, "wine" ))
+    hr = pGetDispatcherQueueForCurrentThread( &queue );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( !queue, "got queue %p.\n", queue );
+    return 0;
+}
+
+/* GetDispatcherQueueForCurrentThread, undocumented: the Windows App SDK calls it when it builds a menu flyout's backdrop.
+ * Measured on Windows 11 with gdq-probe.cpp of WineExplorer. */
+static void test_GetDispatcherQueueForCurrentThread(void)
+{
+    HRESULT (WINAPI *pGetDispatcherQueueForCurrentThread)( IDispatcherQueue ** );
+    IDispatcherQueue *queue = (IDispatcherQueue *)0xdeadbeef, *queue2, *controller_queue = NULL;
+    struct DispatcherQueueOptions options = { sizeof(options), DQTYPE_THREAD_CURRENT, DQTAT_COM_NONE };
+    IDispatcherQueueController *controller = NULL;
+    HANDLE thread;
+    ULONG ref;
+    HRESULT hr;
+
+    pGetDispatcherQueueForCurrentThread = (void *)GetProcAddress( GetModuleHandleW( L"coremessaging.dll" ),
+                                                                  "GetDispatcherQueueForCurrentThread" );
+    if (!pGetDispatcherQueueForCurrentThread)
     {
-        skip( "the experimental flag exists only in Wine.\n" );
+        win_skip( "GetDispatcherQueueForCurrentThread is not available.\n" );
         return;
     }
 
-    len = GetEnvironmentVariableW( L"WINE_EXPERIMENTAL", saved, ARRAY_SIZE(saved) );
-    SetEnvironmentVariableW( L"WINE_EXPERIMENTAL", NULL );
-
-    hr = WindowsCreateString( dispatcher_queue_statics_name, wcslen( dispatcher_queue_statics_name ), &str );
+    /* a thread without a queue gets S_OK and NULL */
+    hr = pGetDispatcherQueueForCurrentThread( &queue );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
-    hr = RoGetActivationFactory( str, &IID_IActivationFactory, (void **)&factory );
-    WindowsDeleteString( str );
-    ok( hr == CLASS_E_CLASSNOTAVAILABLE, "got hr %#lx.\n", hr );
-    if (SUCCEEDED(hr)) IActivationFactory_Release( factory );
+    ok( !queue, "got queue %p.\n", queue );
 
-    hr = WindowsCreateString( dispatcher_queue_controller_statics_name, wcslen( dispatcher_queue_controller_statics_name ), &str );
-    ok( hr == S_OK, "got hr %#lx.\n", hr );
-    hr = RoGetActivationFactory( str, &IID_IDispatcherQueueControllerStatics, (void **)&statics );
-    WindowsDeleteString( str );
-    ok( hr == S_OK, "got hr %#lx.\n", hr );
-    if (SUCCEEDED(hr))
-    {
-        hr = IDispatcherQueueControllerStatics_CreateOnDedicatedThread( statics, &controller );
-        ok( hr == E_NOTIMPL, "got hr %#lx.\n", hr );
-        IDispatcherQueueControllerStatics_Release( statics );
-    }
-
-    options.dwSize = sizeof( options );
-    options.threadType = DQTYPE_THREAD_CURRENT;
-    options.apartmentType = DQTAT_COM_NONE;
     hr = CreateDispatcherQueueController( options, (PDISPATCHERQUEUECONTROLLER *)&controller );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
-    if (SUCCEEDED(hr))
+    if (FAILED(hr)) return;
+    hr = IDispatcherQueueController_get_DispatcherQueue( controller, &controller_queue );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+
+    /* then the controller's queue, with a reference for the caller */
+    queue = NULL;
+    hr = pGetDispatcherQueueForCurrentThread( &queue );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( queue == controller_queue, "got queue %p, expected %p.\n", queue, controller_queue );
+    queue2 = NULL;
+    hr = pGetDispatcherQueueForCurrentThread( &queue2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( queue2 == queue, "got queue %p, expected %p.\n", queue2, queue );
+    if (queue2)
     {
-        hr = IDispatcherQueueController_get_DispatcherQueue( controller, &queue );
-        ok( hr == E_NOTIMPL, "got hr %#lx.\n", hr );
-        IDispatcherQueueController_Release( controller );
+        IDispatcherQueue_AddRef( queue2 );
+        ref = IDispatcherQueue_Release( queue2 );
+        IDispatcherQueue_Release( queue2 );
+        ok( IDispatcherQueue_Release( queue ) == ref - 2, "the calls did not each add a reference.\n" );
     }
 
-    SetEnvironmentVariableW( L"WINE_EXPERIMENTAL", len ? saved : NULL );
+    /* another thread still has none */
+    thread = CreateThread( NULL, 0, get_queue_thread, pGetDispatcherQueueForCurrentThread, 0, NULL );
+    ok( !WaitForSingleObject( thread, 5000 ), "thread did not finish.\n" );
+    CloseHandle( thread );
+
+    if (controller_queue) IDispatcherQueue_Release( controller_queue );
+    IDispatcherQueueController_Release( controller );
 }
 
 START_TEST(coremessaging)
 {
     HRESULT hr;
-
-    /* Wine's DispatcherQueue is experimental and off by default; Windows ignores the variable. */
-    if (!GetEnvironmentVariableW( L"WINE_EXPERIMENTAL", NULL, 0 ))
-        SetEnvironmentVariableW( L"WINE_EXPERIMENTAL", L"dispatcherqueue" );
 
     hr = RoInitialize( RO_INIT_MULTITHREADED );
     ok( hr == S_OK, "RoInitialize failed, hr %#lx\n", hr );
@@ -873,7 +880,7 @@ START_TEST(coremessaging)
     test_CreateDispatcherQueueController();
     test_DispatcherQueueController_Statics();
     test_DispatcherQueue_Statics();
-    test_experimental_off();
+    test_GetDispatcherQueueForCurrentThread();
 
     RoUninitialize();
 }
