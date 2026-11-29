@@ -1383,7 +1383,7 @@ static RPC_STATUS group_sec_try(const WCHAR *sddl_format, const WCHAR *user, BOO
     if (status) return status;
     if (!(status = activate(group)))
     {
-        /* Wine records the opener's token only when it impersonates (outside enforced elevation): B147 */
+        /* an impersonating caller is checked with its thread token, otherwise with its process token */
         if (impersonate) ImpersonateSelf(SecurityImpersonation);
         status = group_sec_call_through(name, reply);
         if (impersonate) RevertToSelf();
@@ -1416,22 +1416,22 @@ static void test_interface_group_security(void)
     if (!user) return;
 
     /* granted: the call reaches the method */
-    status = group_sec_try(L"O:SYG:SYD:(A;;GA;;;WD)", user, TRUE, &reply);
+    status = group_sec_try(L"O:SYG:SYD:(A;;GA;;;WD)", user, FALSE, &reply);
     ok(status == RPC_S_OK && reply == 0x600d, "granted: status %ld, reply %#lx\n", status, reply);
     /* nothing for the caller: refused before the method */
-    status = group_sec_try(L"O:SYG:SYD:(A;;GA;;;SY)", user, TRUE, &reply);
+    status = group_sec_try(L"O:SYG:SYD:(A;;GA;;;SY)", user, FALSE, &reply);
     ok(status == RPC_S_ACCESS_DENIED && !reply, "not granted: status %ld, reply %#lx\n", status, reply);
     /* the caller owns the descriptor but is granted nothing: what an owner gets implicitly does not admit a call */
-    status = group_sec_try(L"O:%sG:%sD:", user, TRUE, &reply);
+    status = group_sec_try(L"O:%sG:%sD:", user, FALSE, &reply);
     ok(status == RPC_S_ACCESS_DENIED && !reply, "owner only: status %ld, reply %#lx\n", status, reply);
     /* READ_CONTROL alone does not admit a call */
-    status = group_sec_try(L"O:SYG:SYD:(A;;RC;;;WD)", user, TRUE, &reply);
+    status = group_sec_try(L"O:SYG:SYD:(A;;RC;;;WD)", user, FALSE, &reply);
     ok(status == RPC_S_ACCESS_DENIED && !reply, "read control only: status %ld, reply %#lx\n", status, reply);
-    /* a caller that does not impersonate: Wine has no token for it outside enforced elevation (B147). Wine's tests
-     * run in plain prefixes; in a WineExplorer prefix with enforced elevation this todo_wine succeeds. */
-    status = group_sec_try(L"O:SYG:SYD:(A;;GA;;;WD)", user, FALSE, &reply);
-    todo_wine ok(status == RPC_S_OK && reply == 0x600d, "granted, no impersonation: status %ld, reply %#lx\n",
-                 status, reply);
+    /* an impersonating caller: the same identity, through its thread token */
+    status = group_sec_try(L"O:SYG:SYD:(A;;GA;;;WD)", user, TRUE, &reply);
+    ok(status == RPC_S_OK && reply == 0x600d, "granted, impersonating: status %ld, reply %#lx\n", status, reply);
+    status = group_sec_try(L"O:%sG:%sD:", user, TRUE, &reply);
+    ok(status == RPC_S_ACCESS_DENIED && !reply, "owner only, impersonating: status %ld, reply %#lx\n", status, reply);
     LocalFree(user);
 }
 
