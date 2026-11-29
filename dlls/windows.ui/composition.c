@@ -50,6 +50,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(ui);
  * pixel surface scaled to cover the portal visual, which clips it (the system side does not know the visual's size).
  */
 
+/* the one-pixel colour surface scaled to cover a portal visual of up to 4096x4096 (popups are smaller) */
 static const D2D_MATRIX_3X2_F cover_matrix = { { { 4096.0f, 0.0f, 0.0f, 4096.0f, 0.0f, 0.0f } } };
 
 struct compositor
@@ -206,6 +207,7 @@ static DWORD target_wanted_color( struct visual_target *target )
     DWORD a;
 
     if (!root || !root->is_visible || !root->brush) return 0;
+    /* an empty root shows nothing; only X is looked at, the root covers the whole portal visual anyway */
     if (root->relative_size.X <= 0.0f && root->size.X <= 0.0f) return 0;
     c = root->brush->color;
     a = (DWORD)(c.A * root->opacity + 0.5f);
@@ -462,10 +464,15 @@ static const ICompositionBrushVtbl color_brush_brush_vtbl =
 DEFINE_COMPOSITION_OBJECT( color_brush_object, struct color_brush, ICompositionColorBrush_iface )
 DEFINE_CLOSABLE( color_brush_closable, struct color_brush, ICompositionColorBrush_iface, color_brush_close )
 
-static struct color_brush *color_brush_from_brush( ICompositionBrush *brush )
+/* a colour brush of this compositor; a brush of another kind or of another compositor is kept and not shown (it would be
+ * shown with that compositor's device, outside this compositor's lock) */
+static struct color_brush *color_brush_from_brush( ICompositionBrush *brush, struct compositor *compositor )
 {
+    struct color_brush *impl;
+
     if (!brush || brush->lpVtbl != &color_brush_brush_vtbl) return NULL;
-    return impl_from_ICompositionBrush( brush );
+    impl = impl_from_ICompositionBrush( brush );
+    return impl->compositor == compositor ? impl : NULL;
 }
 
 static HRESULT color_brush_create( struct compositor *compositor, Color color, ICompositionColorBrush **out )
@@ -594,19 +601,23 @@ static HRESULT WINAPI sprite_get_Brush( ISpriteVisual *iface, ICompositionBrush 
 static HRESULT WINAPI sprite_put_Brush( ISpriteVisual *iface, ICompositionBrush *value )
 {
     struct sprite_visual *impl = impl_from_ISpriteVisual( iface );
-    struct color_brush *brush = color_brush_from_brush( value );
+    struct color_brush *brush = color_brush_from_brush( value, impl->compositor ), *old_brush;
+    ICompositionBrush *old_other;
 
     TRACE( "iface %p, value %p\n", iface, value );
 
     if (value && !brush) FIXME( "brush %p is not a colour brush of this compositor, it is not shown\n", value );
+    /* a brush of another kind may be another compositor's: its AddRef and Release run outside the lock */
+    if (value) ICompositionBrush_AddRef( value );
     EnterCriticalSection( &impl->compositor->cs );
-    if (impl->brush) ICompositionColorBrush_Release( &impl->brush->ICompositionColorBrush_iface );
-    if (impl->other_brush) ICompositionBrush_Release( impl->other_brush );
+    old_brush = impl->brush;
+    old_other = impl->other_brush;
     impl->brush = brush;
     impl->other_brush = brush ? NULL : value;
-    if (value) ICompositionBrush_AddRef( value );
     sprite_changed( impl );
     LeaveCriticalSection( &impl->compositor->cs );
+    if (old_brush) ICompositionColorBrush_Release( &old_brush->ICompositionColorBrush_iface );
+    if (old_other) ICompositionBrush_Release( old_other );
     return S_OK;
 }
 
@@ -708,12 +719,15 @@ static HRESULT WINAPI sprite_visual_get_Clip( IVisual *iface, ICompositionClip *
 static HRESULT WINAPI sprite_visual_put_Clip( IVisual *iface, ICompositionClip *value )
 {
     struct sprite_visual *impl = impl_from_IVisual( iface );
+    ICompositionClip *old;
+
     if (value) FIXME( "iface %p, clip %p is kept but not applied\n", iface, value );
+    if (value) ICompositionClip_AddRef( value );   /* another compositor's object: outside the lock */
     EnterCriticalSection( &impl->compositor->cs );
-    if (value) ICompositionClip_AddRef( value );
-    if (impl->clip) ICompositionClip_Release( impl->clip );
+    old = impl->clip;
     impl->clip = value;
     LeaveCriticalSection( &impl->compositor->cs );
+    if (old) ICompositionClip_Release( old );
     return S_OK;
 }
 
@@ -765,11 +779,14 @@ static HRESULT WINAPI sprite_visual2_get_ParentForTransform( IVisual2 *iface, IV
 static HRESULT WINAPI sprite_visual2_put_ParentForTransform( IVisual2 *iface, IVisual *value )
 {
     struct sprite_visual *impl = impl_from_IVisual2( iface );
+    IVisual *old;
+
+    if (value) IVisual_AddRef( value );   /* another compositor's object: outside the lock */
     EnterCriticalSection( &impl->compositor->cs );
-    if (value) IVisual_AddRef( value );
-    if (impl->parent_for_transform) IVisual_Release( impl->parent_for_transform );
+    old = impl->parent_for_transform;
     impl->parent_for_transform = value;
     LeaveCriticalSection( &impl->compositor->cs );
+    if (old) IVisual_Release( old );
     return S_OK;
 }
 
@@ -785,13 +802,17 @@ static const IVisual2Vtbl sprite_visual2_vtbl =
 DEFINE_COMPOSITION_OBJECT( sprite_object, struct sprite_visual, ISpriteVisual_iface )
 DEFINE_CLOSABLE( sprite_closable, struct sprite_visual, ISpriteVisual_iface, sprite_close )
 
-static struct sprite_visual *sprite_from_unknown( IUnknown *unknown )
+/* a sprite visual of this compositor, with a reference; called without the compositor's lock (it queries the caller's object,
+ * which may be another compositor's) */
+static struct sprite_visual *sprite_from_unknown( IUnknown *unknown, struct compositor *compositor )
 {
     ISpriteVisual *sprite;
     struct sprite_visual *impl;
 
     if (!unknown || FAILED(IUnknown_QueryInterface( unknown, &IID_ISpriteVisual, (void **)&sprite ))) return NULL;
-    impl = sprite->lpVtbl == &sprite_vtbl ? impl_from_ISpriteVisual( sprite ) : NULL;
+    if (sprite->lpVtbl == &sprite_vtbl && impl_from_ISpriteVisual( sprite )->compositor == compositor)
+        return impl_from_ISpriteVisual( sprite );
+    impl = NULL;
     ISpriteVisual_Release( sprite );
     return impl;
 }
@@ -833,47 +854,55 @@ static inline struct visual_target *impl_from_ICompositionTarget( ICompositionTa
     return CONTAINING_RECORD( iface, struct visual_target, ICompositionTarget_iface );
 }
 
-/* under the compositor's lock */
+/* Sets the root. The caller's object is classified (and, if it is not a sprite visual of this compositor, queried) before the
+ * compositor's lock is taken, and the old roots are released after it is left: a root of another kind may be another
+ * compositor's object, whose QueryInterface or Release may take that compositor's lock. A sprite visual is the root of one
+ * target: setting it as the root of another one moves its changes there (Windows refuses a visual that has a parent; not
+ * measured for targets). */
 static void target_set_root( struct visual_target *target, IUnknown *root )
 {
-    struct sprite_visual *sprite = sprite_from_unknown( root );
-    IVisual *other = NULL;
+    struct compositor *compositor = target->compositor;
+    struct sprite_visual *sprite = sprite_from_unknown( root, compositor ), *old_sprite;
+    IVisual *other = NULL, *old_other;
 
     if (root && !sprite)
     {
         FIXME( "root %p is not a sprite visual of this compositor, it is not shown\n", root );
         IUnknown_QueryInterface( root, &IID_IVisual, (void **)&other );
     }
-    if (target->root)
-    {
-        if (target->root->target == target) target->root->target = NULL;
-        ISpriteVisual_Release( &target->root->ISpriteVisual_iface );
-    }
-    if (target->other_root) IVisual_Release( target->other_root );
+    EnterCriticalSection( &compositor->cs );
+    old_sprite = target->root;
+    old_other = target->other_root;
+    if (old_sprite && old_sprite->target == target) old_sprite->target = NULL;
     target->root = sprite;
     target->other_root = other;
-    if (sprite)
-    {
-        ISpriteVisual_AddRef( &sprite->ISpriteVisual_iface );
-        sprite->target = target;
-    }
+    if (sprite) sprite->target = target;
     target_update( target );
+    LeaveCriticalSection( &compositor->cs );
+    if (old_sprite) ISpriteVisual_Release( &old_sprite->ISpriteVisual_iface );
+    if (old_other) IVisual_Release( old_other );
 }
 
 static void target_close( struct visual_target *target )
 {
     struct compositor *compositor = target->compositor;
+    IDCompositionVisual2 *visual;
+    IDCompositionSurface *surface;
+    IDCompositionTarget *dcomp_target;
 
     TRACE( "target %p\n", target );
-    EnterCriticalSection( &compositor->cs );
     target_set_root( target, NULL );
-    if (target->dcomp_visual) IDCompositionVisual2_Release( target->dcomp_visual );
-    if (target->dcomp_surface) IDCompositionSurface_Release( target->dcomp_surface );
-    if (target->dcomp_target) IDCompositionTarget_Release( target->dcomp_target );
+    EnterCriticalSection( &compositor->cs );
+    visual = target->dcomp_visual;
+    surface = target->dcomp_surface;
+    dcomp_target = target->dcomp_target;
     target->dcomp_visual = NULL;
     target->dcomp_surface = NULL;
     target->dcomp_target = NULL;
     LeaveCriticalSection( &compositor->cs );
+    if (visual) IDCompositionVisual2_Release( visual );
+    if (surface) IDCompositionSurface_Release( surface );
+    if (dcomp_target) IDCompositionTarget_Release( dcomp_target );
 }
 
 static HRESULT WINAPI target_QueryInterface( ICompositionTarget *iface, REFIID iid, void **out )
@@ -958,9 +987,7 @@ static HRESULT WINAPI target_put_Root( ICompositionTarget *iface, IVisual *value
     struct visual_target *impl = impl_from_ICompositionTarget( iface );
 
     TRACE( "iface %p, value %p\n", iface, value );
-    EnterCriticalSection( &impl->compositor->cs );
     target_set_root( impl, (IUnknown *)value );
-    LeaveCriticalSection( &impl->compositor->cs );
     return S_OK;
 }
 
@@ -1013,9 +1040,7 @@ static HRESULT WINAPI shared_target_SetRoot( IWineCompositorSharedTarget *iface,
     struct visual_target *impl = impl_from_IWineCompositorSharedTarget( iface );
 
     TRACE( "iface %p, visual %p\n", iface, visual );
-    EnterCriticalSection( &impl->compositor->cs );
     target_set_root( impl, visual );
-    LeaveCriticalSection( &impl->compositor->cs );
     return S_OK;
 }
 

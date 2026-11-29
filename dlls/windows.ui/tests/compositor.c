@@ -48,7 +48,7 @@ typedef HRESULT (WINAPI *create_target_fn)( IInspectable *factory, HANDLE handle
 typedef HRESULT (WINAPI *set_root_fn)( IUnknown *target, IUnknown *visual );                             /* slot 4 */
 typedef HRESULT (WINAPI *create_shared_visual_handle_fn)( HANDLE *handle );                             /* dcomp ordinal 1040 */
 
-static void test_shared_target( IInspectable *compositor )
+static void test_shared_target( IInspectable *compositor, IInspectable *compositor_other )
 {
     create_shared_visual_handle_fn create_shared_visual_handle;
     ICompositionTarget *composition_target;
@@ -173,6 +173,31 @@ static void test_shared_target( IInspectable *compositor )
         ok( !visual, "got root %p.\n", visual );
         ISpriteVisual_Release( sprite );
     }
+
+    /* a sprite visual of another compositor as the root, then a change of the sprite */
+    if (compositor_other)
+    {
+        ICompositor *other_compositor;
+        ISpriteVisual *other_sprite;
+        IVisual *other_visual;
+        Vector2 size = { 10.0f, 10.0f };
+
+        hr = IInspectable_QueryInterface( compositor_other, &IID_ICompositor, (void **)&other_compositor );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = ICompositor_CreateSpriteVisual( other_compositor, &other_sprite );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = ((set_root_fn)((void **)target->lpVtbl)[4])( target, (IUnknown *)other_sprite );
+        ok( hr == S_OK || broken( FAILED(hr) ), "got hr %#lx.\n", hr );
+        hr = ISpriteVisual_QueryInterface( other_sprite, &IID_IVisual, (void **)&other_visual );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = IVisual_put_Size( other_visual, size );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        IVisual_Release( other_visual );
+        hr = ((set_root_fn)((void **)target->lpVtbl)[4])( target, NULL );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ISpriteVisual_Release( other_sprite );
+        ICompositor_Release( other_compositor );
+    }
     ICompositor_Release( icompositor );
     ICompositionTarget_Release( composition_target );
     IUnknown_Release( target );
@@ -222,7 +247,6 @@ static void test_Compositor(void)
     WindowsDeleteString( str );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     ok( compositor2 != compositor, "got the same compositor.\n" );
-    if (compositor2) IInspectable_Release( compositor2 );
 
     hr = IInspectable_QueryInterface( compositor, &IID_ICompositor, (void **)&unk );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
@@ -236,8 +260,9 @@ static void test_Compositor(void)
     hr = IInspectable_QueryInterface( compositor, &IID_ICompositionTarget, (void **)&unk );
     ok( hr == E_NOINTERFACE, "got hr %#lx.\n", hr );
 
-    test_shared_target( compositor );
+    test_shared_target( compositor, compositor2 );
 
+    if (compositor2) IInspectable_Release( compositor2 );
     IInspectable_Release( compositor );
     IDispatcherQueueController_Release( controller );
 }
