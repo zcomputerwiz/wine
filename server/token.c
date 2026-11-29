@@ -1516,13 +1516,26 @@ unsigned int token_check_assign_primary( struct token *token )
     return STATUS_PRIVILEGE_NOT_HELD;
 }
 
+/* B147: a copy of a pipe client's token as it is now (static context tracking), at the token's own level */
+struct token *token_snapshot( struct token *token )
+{
+    int level = token->primary ? SecurityImpersonation : token->impersonation_level;
+
+    return token_duplicate( token, 0, level, NULL, NULL, 0, NULL, 0, FALSE );
+}
+
+/* B147: an impersonation token below impersonation level (identification, anonymous) gives no usable context: on
+ * Windows a pipe client writing with one gets ERROR_BAD_IMPERSONATION_LEVEL (measured), and an open fails */
+int token_below_impersonation( struct token *token )
+{
+    return token && !token->primary && token->impersonation_level < SecurityImpersonation;
+}
+
 /* Impersonation level a pipe server gets for a client token (Windows SeTokenCanImpersonate).
  * A client of higher integrity than the server gives identification, also with SeImpersonatePrivilege (B99: measured
  * on Windows 10 for SetThreadToken, which uses the same check). Without SeImpersonatePrivilege in the server's primary
  * token the level drops to identification too, unless the client has the server's user and is not elevated while
- * the server is not.
- * shortcut: the client's requested SQOS level is not sent to the server, so it is the client token's own level
- * (impersonation by default), upgrade when create_file carries SecurityQualityOfService. */
+ * the server is not. The pipe server lowers it further to the level the client's quality of service allows. */
 int token_impersonation_level( struct token *client, struct token *server )
 {
     int level = client->primary ? SecurityImpersonation : client->impersonation_level;

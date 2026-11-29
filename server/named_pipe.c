@@ -100,6 +100,10 @@ struct pipe_end
     struct luid          client_token_id;
     struct luid          client_modified_id;
     int                  client_impersonated; /* opener had an explicit thread token */
+    unsigned int         client_sqos; /* B147: the opener's quality of service (OPEN_SQOS_*); a server end: its client's */
+    struct token        *imp_token;  /* B147: what the server impersonates (static: a copy at the open; else as at the
+                                      * open or latest write); a server end: its client's latest. client_token stays the
+                                      * open-time identity (caller class, FSCTL_WINE_PIPE_GET_CLIENT_TOKEN) */
     struct pipe_writer   consumed_writer; /* retained before freeing the consumed message */
     unsigned int         binding_reads; /* E1 supports one request read per connection */
     int                  consumed_valid;
@@ -210,6 +214,7 @@ static int pipe_end_set_sd( struct object *obj, const struct security_descriptor
 static WCHAR *pipe_end_get_full_name( struct object *obj, data_size_t max, data_size_t *len );
 static void pipe_end_read( struct fd *fd, struct async *async, file_pos_t pos );
 static void pipe_end_write( struct fd *fd, struct async *async_data, file_pos_t pos );
+static void pipe_client_capture_token( struct pipe_end *client );
 static void pipe_end_flush( struct fd *fd, struct async *async );
 static void pipe_end_get_volume_info( struct fd *fd, struct async *async, unsigned int info_class );
 static void pipe_end_reselect_async( struct fd *fd, struct async_queue *queue );
@@ -572,6 +577,7 @@ static void pipe_end_destroy( struct object *obj )
     if (pipe_end->fd) release_object( pipe_end->fd );
     if (pipe_end->pipe) release_object( pipe_end->pipe );
     if (pipe_end->client_token) release_object( pipe_end->client_token );
+    if (pipe_end->imp_token) release_object( pipe_end->imp_token );
 }
 
 static struct object *pipe_server_lookup_name( struct object *obj, struct unicode_str *name,
@@ -1295,6 +1301,19 @@ static void pipe_end_write( struct fd *fd, struct async *async, file_pos_t pos )
     struct pipe_message *message;
     struct iosb *iosb;
 
+    /* B147: a client is seen as it is when it writes (dynamic tracking, or no quality of service). A thread
+     * impersonating below impersonation level has no context to give: the write fails, as on Windows (measured) */
+    if (pipe_end->obj.ops == &pipe_client_ops && pipe_end->state == FILE_PIPE_CONNECTED_STATE &&
+        (!(pipe_end->client_sqos & OPEN_SQOS_PRESENT) || (pipe_end->client_sqos & OPEN_SQOS_DYNAMIC)))
+    {
+        if (token_below_impersonation( current->token ))
+        {
+            set_error( STATUS_BAD_IMPERSONATION_LEVEL );
+            return;
+        }
+        pipe_client_capture_token( pipe_end );
+    }
+
     switch (pipe_end->state)
     {
     case FILE_PIPE_CONNECTED_STATE:
@@ -1598,38 +1617,47 @@ static void pipe_server_ioctl( struct fd *fd, ioctl_code_t code, struct async *a
         }
 
         pipe_end_disconnect( &server->pipe_end, STATUS_PIPE_DISCONNECTED );
+        /* B147: after a disconnect there is no client to impersonate */
+        if (server->pipe_end.imp_token) release_object( server->pipe_end.imp_token );
+        server->pipe_end.imp_token = NULL;
+        server->pipe_end.client_sqos = 0;
         return;
 
     case FSCTL_PIPE_IMPERSONATE:
-        /* while elevation is enforced, impersonate the client; otherwise the caller's own token. A client of
-         * another session (a bridge, T5.2) is always impersonated with its own token */
-        if (elevation_enforced() ||
-            (server->pipe_end.connection && server->pipe_end.connection->obj.ops == &pipe_bridge_ops))
+        /* impersonate the client's token, at the level the server may have for it and the client allowed (B147:
+         * stock Wine impersonated the server's own token). The server end keeps the client's last token, so this
+         * works after the client is gone, as on Windows. A client of another session (a bridge, T5.2) has its bound
+         * token */
         {
-            struct token *token, *client_token = server->pipe_end.connection ? server->pipe_end.connection->client_token : NULL;
+            struct pipe_end *client = server->pipe_end.connection;
+            struct token *token, *client_token;
+            unsigned int sqos = client ? client->client_sqos : server->pipe_end.client_sqos;
+            int level;
 
-            if (!client_token)
+            if (client) client_token = client->imp_token ? client->imp_token : client->client_token;
+            else client_token = server->pipe_end.imp_token;
+            if (!client_token || !current->process->token)
             {
                 set_error( STATUS_CANNOT_IMPERSONATE );
                 return;
             }
-            if (!(token = token_duplicate( client_token, 0,
-                                            token_impersonation_level( client_token, current->process->token ),
-                                            NULL, NULL, 0, NULL, 0, FALSE )))
+            level = token_impersonation_level( client_token, current->process->token );
+            if ((sqos & OPEN_SQOS_PRESENT) && (int)(sqos & OPEN_SQOS_LEVEL_MASK) < level)
+                level = sqos & OPEN_SQOS_LEVEL_MASK;
+            /* an anonymous client withholds its identity: Windows gives the server a token it cannot open
+             * (ERROR_CANT_OPEN_ANONYMOUS, measured); there is no such token here, so no impersonation (deviation:
+             * ImpersonateNamedPipeClient fails instead) */
+            if (level < SecurityIdentification)
+            {
+                set_error( STATUS_CANNOT_IMPERSONATE );
+                return;
+            }
+            if (!(token = token_duplicate( client_token, 0, level, NULL, NULL, 0, NULL, 0, FALSE )))
                 return;
             if (current->token) release_object( current->token );
             current->token = token;
             return;
         }
-        if (current->process->token) /* FIXME: use the client token */
-        {
-            struct token *token;
-            if (!(token = token_duplicate( current->process->token, 0, SecurityImpersonation, NULL, NULL, 0, NULL, 0, FALSE )))
-                return;
-            if (current->token) release_object( current->token );
-            current->token = token;
-        }
-        return;
 
     default:
         pipe_end_ioctl( &server->pipe_end, code, async );
@@ -1664,6 +1692,8 @@ static void init_pipe_end( struct pipe_end *pipe_end, struct named_pipe *pipe,
     memset( &pipe_end->client_token_id, 0, sizeof(pipe_end->client_token_id) );
     memset( &pipe_end->client_modified_id, 0, sizeof(pipe_end->client_modified_id) );
     pipe_end->client_impersonated = 0;
+    pipe_end->client_sqos = 0;
+    pipe_end->imp_token = NULL;
     pipe_end->client_session = PIPE_SESSION_UNKNOWN;
     pipe_end->client_lease = 0;
     /* also on the bridge's user side, which sets neither: FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE reads them */
@@ -1733,6 +1763,34 @@ static struct pipe_server *create_pipe_server( struct named_pipe *pipe, unsigned
     return server;
 }
 
+/* B147: the token a server impersonates for its client. A client that asked for static tracking (a quality of service
+ * without dynamic tracking) is seen as it was at the open, a copy; otherwise, as on Windows, as it is when it opens and
+ * at each write, its thread token or else its primary (a client that reverts is seen with its primary). The server end
+ * keeps the latest, so that the server impersonates its client after the client is gone. The caller has refused a
+ * thread token below impersonation level (the open, a dynamic write). This is imp_token only: client_token stays the
+ * identity the client opened with. */
+static void pipe_client_capture_token( struct pipe_end *client )
+{
+    struct token *token = current->token ? current->token : current->process->token;
+    struct pipe_end *server = client->connection;
+
+    if (!token) return;
+    if ((client->client_sqos & OPEN_SQOS_PRESENT) && !(client->client_sqos & OPEN_SQOS_DYNAMIC))
+    {
+        if (client->imp_token) return;  /* static: the copy made at the open */
+        if (!(token = token_snapshot( token ))) return;
+    }
+    else grab_object( token );
+    if (client->imp_token) release_object( client->imp_token );
+    client->imp_token = token;
+    if (server)
+    {
+        if (server->imp_token) release_object( server->imp_token );
+        server->imp_token = (struct token *)grab_object( token );
+        server->client_sqos = client->client_sqos;
+    }
+}
+
 static struct pipe_end *create_pipe_client( struct named_pipe *pipe, data_size_t buffer_size, unsigned int options )
 {
     struct pipe_end *client;
@@ -1752,11 +1810,14 @@ static struct pipe_end *create_pipe_client( struct named_pipe *pipe, data_size_t
         client->client_primary = (struct token *)grab_object( current->process->token );
         token_get_ids( client->client_primary, &client->client_token_id, &client->client_modified_id );
     }
-    if (current->token || elevation_enforced())
+    /* the opener's identity (B147): its thread token if it impersonates, else its primary; and the token the server
+     * impersonates, as the opener's quality of service asks */
     {
         struct token *token = current->token ? current->token : current->process->token;
         if (token) client->client_token = (struct token *)grab_object( token );
     }
+    client->client_sqos = open_file_sqos;
+    pipe_client_capture_token( client );
 
     client->fd = alloc_pseudo_fd( &pipe_client_fd_ops, &client->obj, options );
     if (!client->fd)
@@ -1791,11 +1852,27 @@ static struct object *named_pipe_open_file( struct object *obj, unsigned int acc
     struct pipe_end *client;
     unsigned int pipe_sharing, checked;
 
-    if (pipe->s0_name) return pipe_bridge_open_remote( pipe, options );  /* checked in session 0 (bridge accept) */
+    if (pipe->s0_name)  /* checked in session 0 (bridge accept) */
+    {
+        /* B147: no open with a thread token below impersonation level, a session 0 pipe's included (below) */
+        if (token_below_impersonation( current->token ))
+        {
+            set_error( STATUS_BAD_IMPERSONATION_LEVEL );
+            return NULL;
+        }
+        return pipe_bridge_open_remote( pipe, options );
+    }
     /* the pipe's descriptor decides who may open it (B159): the client end has no descriptor of its own, so the
      * handle's check (alloc_handle) does not see it */
     checked = map_obj_access( &pipe->obj, access );
     if (!check_object_access( NULL, &pipe->obj, &checked )) return NULL;
+    /* B147: an opener impersonating below impersonation level has no context to give the server (Windows refuses
+     * any open with it; check_object_access does so only while elevation is enforced) */
+    if (token_below_impersonation( current->token ))
+    {
+        set_error( STATUS_BAD_IMPERSONATION_LEVEL );
+        return NULL;
+    }
     if (list_empty( &pipe->listeners ))
     {
         set_error( STATUS_PIPE_NOT_AVAILABLE );
@@ -1817,6 +1894,10 @@ static struct object *named_pipe_open_file( struct object *obj, unsigned int acc
         server->pipe_end.state = FILE_PIPE_CONNECTED_STATE;
         server->pipe_end.connection = client;
         client->connection = &server->pipe_end;
+        /* B147: the server end keeps its client's token, also after the client is gone */
+        if (server->pipe_end.imp_token) release_object( server->pipe_end.imp_token );
+        server->pipe_end.imp_token = client->imp_token ? (struct token *)grab_object( client->imp_token ) : NULL;
+        server->pipe_end.client_sqos = client->client_sqos;
         server->pipe_end.client_pid = client->client_pid;
         server->pipe_end.client_lease = 0;  /* a local client (the instance may have served a bridge before) */
         server->pipe_end.client_session = client->client_session;
@@ -2659,6 +2740,10 @@ unsigned int pipe_bridge_accept( struct token *token, const WCHAR *name, data_si
     server->pipe_end.connection = &bridge->pipe_end;
     bridge->pipe_end.connection = &server->pipe_end;
     bridge->pipe_end.server_pid = server->pipe_end.server_pid;
+    /* B147: the server end keeps the bridged client's bound token too, for impersonation after it leaves */
+    if (server->pipe_end.imp_token) release_object( server->pipe_end.imp_token );
+    server->pipe_end.imp_token = (struct token *)grab_object( token );
+    server->pipe_end.client_sqos = 0;
     /* the opener is a process of another server. Its id comes from a block session 0 leased to that server (R6), so
        it names no process here and is unique on the machine; 0 when the opener's server gave none that session 0
        could check (also no stale id of an earlier client) */

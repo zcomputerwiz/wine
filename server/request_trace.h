@@ -704,6 +704,7 @@ static void dump_open_file_object_request( const struct open_file_object_request
     fprintf( stderr, ", sharing=%08x", req->sharing );
     fprintf( stderr, ", options=%08x", req->options );
     dump_uint64( ", async_user=", &req->async_user );
+    fprintf( stderr, ", sqos=%08x", req->sqos );
     dump_varargs_unicode_str( ", filename=", cur_size );
 }
 
