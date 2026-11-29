@@ -2722,6 +2722,19 @@ static void test_lcmapstring_unicode(lcmapstring_wrapper func_ptr, const char *f
        ret, GetLastError(), lstrlenW(lower_case) + 1);
     ok(!lstrcmpW(buf, lower_case), "%s string compare mismatch\n", func_name);
 
+    /* and with LCMAP_LINGUISTIC_CASING (XAML upper-cases its access keys this way) */
+    lstrcpyW(buf, lower_case);
+    ret = func_ptr(LCMAP_UPPERCASE | LCMAP_LINGUISTIC_CASING, buf, -1, buf, ARRAY_SIZE(buf));
+    ok(ret == lstrlenW(lower_case) + 1, "%s ret %d, error %ld, expected value %d\n", func_name,
+       ret, GetLastError(), lstrlenW(lower_case) + 1);
+    ok(!lstrcmpW(buf, upper_case), "%s string compare mismatch\n", func_name);
+
+    lstrcpyW(buf, upper_case);
+    ret = func_ptr(LCMAP_LOWERCASE | LCMAP_LINGUISTIC_CASING, buf, -1, buf, ARRAY_SIZE(buf));
+    ok(ret == lstrlenW(upper_case) + 1, "%s ret %d, error %ld, expected value %d\n", func_name,
+       ret, GetLastError(), lstrlenW(upper_case) + 1);
+    ok(!lstrcmpW(buf, lower_case), "%s string compare mismatch\n", func_name);
+
     /* otherwise src == dst should fail */
     SetLastError(0xdeadbeef);
     ret = func_ptr(LCMAP_SORTKEY | LCMAP_UPPERCASE,
@@ -2730,6 +2743,16 @@ static void test_lcmapstring_unicode(lcmapstring_wrapper func_ptr, const char *f
        GetLastError() == ERROR_INVALID_PARAMETER /* Win7+ */,
        "%s unexpected error code %ld\n", func_name, GetLastError());
     ok(!ret, "%s src == dst without LCMAP_UPPERCASE or LCMAP_LOWERCASE must fail\n", func_name);
+
+    /* LCMAP_LINGUISTIC_CASING alone, or a case mapping with another mapping, is not done in place */
+    SetLastError(0xdeadbeef);
+    ret = func_ptr(LCMAP_LINGUISTIC_CASING, buf, 10, buf, ARRAY_SIZE(buf));
+    ok(!ret, "%s LCMAP_LINGUISTIC_CASING alone in place must fail\n", func_name);
+    ok(GetLastError() == ERROR_INVALID_PARAMETER, "%s unexpected error code %ld\n", func_name, GetLastError());
+    SetLastError(0xdeadbeef);
+    ret = func_ptr(LCMAP_UPPERCASE | LCMAP_FULLWIDTH, buf, 10, buf, ARRAY_SIZE(buf));
+    ok(!ret, "%s LCMAP_UPPERCASE | LCMAP_FULLWIDTH in place must fail\n", func_name);
+    ok(GetLastError() == ERROR_INVALID_PARAMETER, "%s unexpected error code %ld\n", func_name, GetLastError());
 
     /* test whether '\0' is always appended */
     ret = func_ptr(LCMAP_SORTKEY,
