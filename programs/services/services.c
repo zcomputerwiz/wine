@@ -33,6 +33,8 @@
 
 #include "wine/debug.h"
 #include "wine/internal_lock.h"
+#define WEX_CALLER_CONSTANTS_ONLY
+#include "wine/wex_caller.h"
 #include "svcctl.h"
 #include "forward.h"
 
@@ -96,9 +98,10 @@ static void set_default_dacl(void)
 
 /* The token of the account that ObjectName names. An empty name or LocalSystem is the SYSTEM token. Other accounts
  * (a user name needs a logon) are refused for now. *sddl is the security descriptor of the control pipe. A service
- * whose SID type is not NONE gets its SID, NT SERVICE\name, as a group (B114). */
-static DWORD get_service_token(const WCHAR *account, const WCHAR *name, DWORD sid_type, HANDLE *token,
-                               const WCHAR **sddl)
+ * whose SID type is not NONE gets its SID, NT SERVICE\name, as a group (B114). A per-session service's token gets
+ * the marker group (WEX_SERVICE_TOKEN_PER_SESSION): session 0's bridge never forwards its endpoints to a session. */
+static DWORD get_service_token(const WCHAR *account, const WCHAR *name, DWORD sid_type, BOOL per_session,
+                               HANDLE *token, const WCHAR **sddl)
 {
     struct
     {
@@ -131,7 +134,7 @@ static DWORD get_service_token(const WCHAR *account, const WCHAR *name, DWORD si
     }
     else return ERROR_SERVICE_LOGON_FAILED;
 
-    params.handle = (HANDLE)(ULONG_PTR)type;
+    params.handle = (HANDLE)(ULONG_PTR)(type | (per_session ? WEX_SERVICE_TOKEN_PER_SESSION : 0));
     if (sid_type != SERVICE_SID_TYPE_NONE)
     {
         RtlInitUnicodeString(&name_str, name);
@@ -1362,7 +1365,8 @@ found:
     }
 
     if ((err = get_service_token(service_entry->config.lpServiceStartName, service_entry->name,
-                                 service_entry->sid_type, &service_token, &sddl)))
+                                 service_entry->sid_type, service_is_session_service(service_entry),
+                                 &service_token, &sddl)))
     {
         WINE_ERR("cannot start %s as %s, error = %lu\n", wine_dbgstr_w(service_entry->name),
                  wine_dbgstr_w(service_entry->config.lpServiceStartName), err);

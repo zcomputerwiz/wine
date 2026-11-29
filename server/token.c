@@ -1276,6 +1276,29 @@ struct token *token_create_service_sid( unsigned int account, unsigned int sessi
     return token;
 }
 
+static const struct sid session_service_sid =
+    { SID_REVISION, 1, { 0, 0, 0, 0, 0, WEX_SESSION_SERVICE_AUTHORITY }, { WEX_SESSION_SERVICE_RID } };
+
+/* the token of a per-session service's process (services.exe said so at its start): its marker group */
+static int token_add_session_service_group( struct token *token )
+{
+    struct group *group;
+    size_t size = max( offsetof( struct group, sid.sub_auth[session_service_sid.sub_count] ), sizeof(*group) );
+
+    if (!(group = mem_alloc( size ))) return 0;
+    memset( group, 0, size );
+    copy_sid( &group->sid, &session_service_sid );
+    group->attrs = SE_GROUP_MANDATORY | SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT;
+    list_add_tail( &token->groups, &group->entry );
+    return 1;
+}
+
+/* whether a token is a per-session service's (its marker group, enabled or not) */
+int token_is_session_service( struct token *token )
+{
+    return token && token_sid_present( token, &session_service_sid, TRUE );
+}
+
 /* which system role account the user of a token is (SERVICE_ACCOUNT_*), or -1 */
 int token_service_account( const struct token *token )
 {
@@ -1405,7 +1428,7 @@ DECL_HANDLER(create_service_token)
         set_error( STATUS_ACCESS_DENIED );
         return;
     }
-    if (req->account > SERVICE_ACCOUNT_NETWORK_SERVICE)
+    if ((req->account & ~WEX_SERVICE_TOKEN_PER_SESSION) > SERVICE_ACCOUNT_NETWORK_SERVICE)
     {
         set_error( STATUS_INVALID_PARAMETER );
         return;
@@ -1417,9 +1440,15 @@ DECL_HANDLER(create_service_token)
         set_error( STATUS_INVALID_SID );
         return;
     }
-    if ((token = token_create_service_sid( req->account, caller->session_id,
+    if ((token = token_create_service_sid( req->account & ~WEX_SERVICE_TOKEN_PER_SESSION, caller->session_id,
                                            get_req_data_size() ? get_req_data() : NULL )))
     {
+        /* services.exe (the system role, checked above) decides which services run per session */
+        if ((req->account & WEX_SERVICE_TOKEN_PER_SESSION) && !token_add_session_service_group( token ))
+        {
+            release_object( token );
+            return;
+        }
         if (token_protect_system( token, 1 ))
             reply->token = alloc_handle_no_access_check( current->process, token, TOKEN_ALL_ACCESS, 0 );
         release_object( token );

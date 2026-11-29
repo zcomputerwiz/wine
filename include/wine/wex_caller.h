@@ -33,6 +33,15 @@
 #define WEX_CALLER_SESSION_SYSTEM 4  /* B132: a session's system role over a link, mapped by session 0 to the account
                                         whose uid runs it (that account's rights; the class names what it is) */
 
+/* create_service_token's account (ProcessWineCreateServiceToken): or'ed in by services.exe when it starts the process
+ * of a per-session service (one every session runs its own instance of: default_session_service, WexSessionService).
+ * The token then carries the marker group below, and session 0's pipe bridge never forwards an endpoint a process
+ * with it created: a session that lacks its own instance must not reach session 0's. */
+#define WEX_SERVICE_TOKEN_PER_SESSION 0x100
+/* the marker group, S-1-87-1: a Wine-private authority (87, 'W'); no ACE names it */
+#define WEX_SESSION_SERVICE_AUTHORITY 87
+#define WEX_SESSION_SERVICE_RID       1
+
 #ifndef WEX_CALLER_CONSTANTS_ONLY
 
 #include "wine/server.h"

@@ -2665,6 +2665,18 @@ static struct named_pipe *pipe_bridge_find( const WCHAR *name, data_size_t len, 
     pipe = open_named_object( &params );
     free( path );
     if (!pipe) *status = get_error() ? get_error() : STATUS_OBJECT_NAME_NOT_FOUND;
+    /* an ncalrpc endpoint that a per-session service's process made (its token's marker, set by services.exe):
+     * every session runs its own instance, so a session that lacks its own must not reach session 0's (Wine's
+     * per-session services check no callers, and on Windows they are one service). As if it were not here. The
+     * listed pipes are session 0's by design and keep being bridged. */
+    else if (is_lrpc_pipe_name( name, len ) && pipe->creator && token_is_session_service( pipe->creator->token ))
+    {
+        fprintf( stderr, "session0: pipe open refused for uid %u: a per-session service's endpoint\n",
+                 (unsigned int)uid );
+        release_object( pipe );
+        *status = STATUS_OBJECT_NAME_NOT_FOUND;
+        return NULL;
+    }
     return pipe;
 }
 

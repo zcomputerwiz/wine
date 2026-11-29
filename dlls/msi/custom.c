@@ -31,6 +31,7 @@
 #include "winuser.h"
 #include "objbase.h"
 #include "oleauto.h"
+#include "sddl.h"
 
 #include "msipriv.h"
 #include "winemsi.h"
@@ -742,6 +743,29 @@ BOOL msi_install_through_broker(const WCHAR *package, const WCHAR *props, DWORD 
     return TRUE;
 }
 
+/* The descriptor of the custom action endpoint: this process's user and SYSTEM only. The custom action hosts it
+ * starts run as that user (custom_start_server), so they connect; another account, a session's user reaching an
+ * install in session 0 included, does not. NULL (the runtime's default, everyone) if it cannot be built. */
+static PSECURITY_DESCRIPTOR custom_endpoint_sd(void)
+{
+    BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    PSECURITY_DESCRIPTOR sd = NULL;
+    WCHAR sddl[256], *user;
+    HANDLE token;
+    DWORD size;
+    BOOL ok;
+
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return NULL;
+    ok = GetTokenInformation(token, TokenUser, buffer, sizeof(buffer), &size);
+    CloseHandle(token);
+    if (!ok || !ConvertSidToStringSidW(((TOKEN_USER *)buffer)->User.Sid, &user)) return NULL;
+    swprintf(sddl, ARRAY_SIZE(sddl), L"O:%sD:(A;;GA;;;%s)(A;;GA;;;SY)", user, user);
+    LocalFree(user);
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, NULL))
+        WARN("cannot build the custom action endpoint's descriptor: %lu\n", GetLastError());
+    return sd;
+}
+
 static DWORD custom_start_server(MSIPACKAGE *package, DWORD arch, USHORT machine)
 {
     WCHAR path[MAX_PATH], cmdline[MAX_PATH + 23], buffer[24];
@@ -954,11 +978,13 @@ static custom_action_info *do_msidbCustomActionTypeDll(
 
     if (!package->rpc_server_started)
     {
+        PSECURITY_DESCRIPTOR sd = custom_endpoint_sd();
         WCHAR endpoint[12];
 
         swprintf(endpoint, ARRAY_SIZE(endpoint), L"msi%x", GetCurrentProcessId());
         status = RpcServerUseProtseqEpW((WCHAR *)L"ncalrpc", RPC_C_PROTSEQ_MAX_REQS_DEFAULT,
-            endpoint, NULL);
+            endpoint, sd);
+        LocalFree(sd);
         if (status != RPC_S_OK)
         {
             ERR("RpcServerUseProtseqEp failed: %#lx\n", status);
