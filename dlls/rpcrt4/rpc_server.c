@@ -628,7 +628,9 @@ static DWORD group_apply_default_label(PSECURITY_DESCRIPTOR sd, HANDLE token, DW
             ACE_HEADER *ace;
 
             if (!GetAce(sacl, i, (void **)&ace)) return 0;
-            if (ace->AceType == SYSTEM_MANDATORY_LABEL_ACE_TYPE) return granted;
+            /* an inherit-only label does not label this descriptor */
+            if (ace->AceType == SYSTEM_MANDATORY_LABEL_ACE_TYPE && !(ace->AceFlags & INHERIT_ONLY_ACE))
+                return granted;
         }
     }
     if (!GetTokenInformation(token, TokenIntegrityLevel, buffer, sizeof(buffer), &size) ||

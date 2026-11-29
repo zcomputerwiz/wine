@@ -1427,7 +1427,8 @@ static void test_interface_group_security(void)
     /* READ_CONTROL alone does not admit a call */
     status = group_sec_try(L"O:SYG:SYD:(A;;RC;;;WD)", user, TRUE, &reply);
     ok(status == RPC_S_ACCESS_DENIED && !reply, "read control only: status %ld, reply %#lx\n", status, reply);
-    /* a caller that does not impersonate: Wine has no token for it outside enforced elevation (B147) */
+    /* a caller that does not impersonate: Wine has no token for it outside enforced elevation (B147). Wine's tests
+     * run in plain prefixes; in a WineExplorer prefix with enforced elevation this todo_wine succeeds. */
     status = group_sec_try(L"O:SYG:SYD:(A;;GA;;;WD)", user, FALSE, &reply);
     todo_wine ok(status == RPC_S_OK && reply == 0x600d, "granted, no impersonation: status %ld, reply %#lx\n",
                  status, reply);
