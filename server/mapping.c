@@ -158,6 +158,7 @@ struct mapping_init_data
     int          global;     /* X5: anonymous, in \BaseNamedObjects in session 0: the sealed backing */
     int          remote;     /* X5: a holder's section: backing_fd is the backing session 0 sent (taken) */
     int          backing_fd;
+    int          global_fallback;  /* X5: session 0's own: without a sealed memfd, a plain (unshared) one */
 };
 
 static void mapping_dump( struct object *obj, int verbose );
@@ -1228,17 +1229,32 @@ static bool mapping_init( struct object *obj, const void *init_data )
             set_error( STATUS_INVALID_PARAMETER );
             return false;
         }
+        unix_fd = -1;
         if (data->global)
         {
-            /* X5: a SEC_RESERVE section that may be shared across servers is committed whole, for every mapper
-             * (session 0's processes too, the review's clarification): commit state cannot follow it to a holder */
-            mapping->global = 1;
-            if (mapping->flags & SEC_RESERVE) mapping->flags = (mapping->flags & ~SEC_RESERVE) | SEC_COMMIT;
+            unsigned int error = get_error();
+
+            if ((unix_fd = create_global_backing( round_size( mapping->size, page_mask ))) != -1)
+            {
+                /* X5: a SEC_RESERVE section that may be shared across servers is committed whole, for every mapper
+                 * (session 0's processes too, the review's clarification): commit state cannot follow it to a
+                 * holder */
+                mapping->global = 1;
+                if (mapping->flags & SEC_RESERVE) mapping->flags = (mapping->flags & ~SEC_RESERVE) | SEC_COMMIT;
+            }
+            else if (!data->global_fallback) goto error;
+            else
+            {
+                /* session 0's own section: never worse than stock without sealed memfds, only not shareable */
+                static int warned;
+                if (!warned++)
+                    fprintf( stderr, "x5: FIXME: no sealed memfd, session 0's global sections are not shared\n" );
+                set_error( error );
+            }
         }
-        else if ((data->flags & SEC_RESERVE) && !(mapping->committed = create_ranges())) return false;
+        if (!mapping->global && (data->flags & SEC_RESERVE) && !(mapping->committed = create_ranges())) return false;
         mapping->size = round_size( mapping->size, page_mask );
-        if ((unix_fd = data->global ? create_global_backing( mapping->size )
-                                    : create_temp_file( mapping->size )) == -1) goto error;
+        if (unix_fd == -1 && (unix_fd = create_temp_file( mapping->size )) == -1) goto error;
         if (!(mapping->fd = create_anonymous_fd( &mapping_fd_ops, unix_fd, &mapping->obj,
                                                  FILE_SYNCHRONOUS_IO_NONALERT ))) goto error;
         allow_fd_caching( mapping->fd );
@@ -1748,7 +1764,8 @@ DECL_HANDLER(create_mapping)
     /* X5 (docs/SESSION0_CROSS_SERVER.md, M1 and M4): a name in the global \BaseNamedObjects */
     if ((session0_server || session0_client) && global_bno_name( params.root, params.name, params.attr, &leaf ))
     {
-        if (session0_server) data.global = !req->file_handle;  /* any may be opened across servers later */
+        /* session 0: any anonymous one may be opened across servers later */
+        if (session0_server) data.global = data.global_fallback = !req->file_handle;
         else if (!req->file_handle)
         {
             /* a session's: session 0's, created there for this caller (ntdll waits for the call) */
