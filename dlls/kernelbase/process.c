@@ -338,6 +338,7 @@ static NTSTATUS create_nt_process( HANDLE token, HANDLE debug, SECURITY_ATTRIBUT
             }
             break;
         case PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE:
+        case PROC_THREAD_ATTRIBUTE_PROTECTION_LEVEL:  /* passed as PROCESS_CREATE_FLAGS_PROTECTED_PROCESS */
             break;
         case PROC_THREAD_ATTRIBUTE_JOB_LIST:
             attr->Attributes[pos].Attribute    = PS_ATTRIBUTE_JOB_LIST;
@@ -606,6 +607,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreateProcessInternalW( HANDLE token, const WCHAR 
 {
     struct _PROC_THREAD_ATTRIBUTE_LIST *attrs = NULL;
     const SECURITY_CAPABILITIES *sec_cap = NULL;
+    const DWORD *protection_level = NULL;
     HANDLE appcontainer_token = NULL;
     WCHAR name[MAX_PATH];
     WCHAR *p, *tidy_cmdline = cmd_line;
@@ -684,6 +686,9 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreateProcessInternalW( HANDLE token, const WCHAR 
         case PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES:
             sec_cap = attrs->attrs[i].value;
             break;
+        case PROC_THREAD_ATTRIBUTE_PROTECTION_LEVEL:
+            protection_level = attrs->attrs[i].value;
+            break;
         case PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE:
         {
             struct pseudo_console *console = attrs->attrs[i].value;
@@ -710,6 +715,20 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreateProcessInternalW( HANDLE token, const WCHAR 
     if (flags & DEBUG_ONLY_THIS_PROCESS) nt_flags |= PROCESS_CREATE_FLAGS_NO_DEBUG_INHERIT;
     if (flags & CREATE_BREAKAWAY_FROM_JOB) nt_flags |= PROCESS_CREATE_FLAGS_BREAKAWAY;
     if (flags & CREATE_SUSPENDED) nt_flags |= PROCESS_CREATE_FLAGS_SUSPENDED;
+    if (flags & CREATE_PROTECTED_PROCESS) nt_flags |= PROCESS_CREATE_FLAGS_PROTECTED_PROCESS;
+
+    if (protection_level)
+    {
+        /* the level needs CREATE_PROTECTED_PROCESS and must be a known one */
+        if (!(flags & CREATE_PROTECTED_PROCESS) ||
+            (*protection_level > PROTECTION_LEVEL_PPL_APP && *protection_level != PROTECTION_LEVEL_SAME))
+        {
+            status = STATUS_INVALID_PARAMETER;
+            goto done;
+        }
+        /* no process is protected in Wine, so the caller's level is none */
+        if (*protection_level == PROTECTION_LEVEL_SAME) nt_flags &= ~PROCESS_CREATE_FLAGS_PROTECTED_PROCESS;
+    }
 
     if (sec_cap && sec_cap->AppContainerSid)
     {
@@ -1946,6 +1965,7 @@ static inline DWORD validate_proc_thread_attribute( DWORD_PTR attr, SIZE_T size 
         if (size != sizeof(GROUP_AFFINITY)) return ERROR_BAD_LENGTH;
         break;
     case PROC_THREAD_ATTRIBUTE_COMPONENT_FILTER:
+    case PROC_THREAD_ATTRIBUTE_PROTECTION_LEVEL:
     case PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY:
     case PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY:
         if (size != sizeof(DWORD)) return ERROR_BAD_LENGTH;

@@ -5710,6 +5710,196 @@ static void test_GetProcessInformation(void)
     }
 }
 
+static BOOL create_protected( DWORD flags, const DWORD *level, const char *event, PROCESS_INFORMATION *pi )
+{
+    char cmd[MAX_PATH + 64];
+    STARTUPINFOEXA si;
+    SIZE_T size = 0;
+    DWORD err;
+    BOOL ret;
+
+    memset( &si, 0, sizeof(si) );
+    si.StartupInfo.cb = sizeof(si.StartupInfo);
+    if (level)
+    {
+        si.StartupInfo.cb = sizeof(si);
+        pInitializeProcThreadAttributeList( NULL, 1, 0, &size );
+        si.lpAttributeList = HeapAlloc( GetProcessHeap(), 0, size );
+        pInitializeProcThreadAttributeList( si.lpAttributeList, 1, 0, &size );
+        ret = pUpdateProcThreadAttribute( si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_PROTECTION_LEVEL,
+                                          (void *)level, sizeof(*level), NULL, NULL );
+        ok( ret, "UpdateProcThreadAttribute failed, error %lu\n", GetLastError() );
+        flags |= EXTENDED_STARTUPINFO_PRESENT;
+    }
+    sprintf( cmd, "\"%s\" process setevent %s", selfname, event );
+    memset( pi, 0xcc, sizeof(*pi) );
+    SetLastError( 0xdeadbeef );
+    ret = CreateProcessA( NULL, cmd, NULL, NULL, FALSE, flags, NULL, NULL, &si.StartupInfo, pi );
+    err = GetLastError();
+    if (level)
+    {
+        pDeleteProcThreadAttributeList( si.lpAttributeList );
+        HeapFree( GetProcessHeap(), 0, si.lpAttributeList );
+    }
+    SetLastError( err );
+    return ret;
+}
+
+static void check_not_created( BOOL ret, DWORD expect, const PROCESS_INFORMATION *pi, const char *what )
+{
+    ok( !ret, "%s: CreateProcess succeeded\n", what );
+    ok( GetLastError() == expect, "%s: got error %lu, expected %lu\n", what, GetLastError(), expect );
+    ok( !pi->hProcess && !pi->hThread && !pi->dwProcessId && !pi->dwThreadId,
+        "%s: got %p %p %lu %lu\n", what, pi->hProcess, pi->hThread, pi->dwProcessId, pi->dwThreadId );
+    if (ret)
+    {
+        TerminateProcess( pi->hProcess, 0 );
+        CloseHandle( pi->hProcess );
+        CloseHandle( pi->hThread );
+    }
+}
+
+static void run_created( BOOL ret, HANDLE event, const PROCESS_INFORMATION *pi, BOOL suspended, const char *what )
+{
+    DWORD wait;
+
+    ok( ret, "%s: CreateProcess failed, error %lu\n", what, GetLastError() );
+    if (!ret) return;
+    if (suspended)
+    {
+        ok( WaitForSingleObject( event, 100 ) == WAIT_TIMEOUT, "%s: suspended child ran\n", what );
+        ResumeThread( pi->hThread );
+    }
+    wait = WaitForSingleObject( event, 10000 );
+    ok( wait == WAIT_OBJECT_0, "%s: child did not run, wait %lu\n", what, wait );
+    wait_child_process( pi );
+    CloseHandle( pi->hProcess );
+    CloseHandle( pi->hThread );
+    ResetEvent( event );
+}
+
+static void test_ProtectedProcess(void)
+{
+    static const DWORD protected_levels[] =
+    {
+        PROTECTION_LEVEL_WINTCB_LIGHT, PROTECTION_LEVEL_WINDOWS, PROTECTION_LEVEL_WINDOWS_LIGHT,
+        PROTECTION_LEVEL_ANTIMALWARE_LIGHT, PROTECTION_LEVEL_LSA_LIGHT, PROTECTION_LEVEL_WINTCB,
+        PROTECTION_LEVEL_CODEGEN_LIGHT, PROTECTION_LEVEL_AUTHENTICODE, PROTECTION_LEVEL_PPL_APP,
+    };
+    static const DWORD invalid_levels[] = { PROTECTION_LEVEL_PPL_APP + 1, 0x99, PROTECTION_LEVEL_NONE, 0xfffffffd };
+    char ran_name[64], never_name[64], path[MAX_PATH], what[64];
+    STARTUPINFOA si = { sizeof(si) };
+    PROCESS_INFORMATION pi;
+    HANDLE ran, never, file;
+    DWORD level, err, written;
+    SIZE_T size = 0;
+    struct _PROC_THREAD_ATTRIBUTE_LIST *list;
+    unsigned int i;
+    BOOL ret;
+
+    if (!pInitializeProcThreadAttributeList)
+    {
+        win_skip( "No support for ProcThreadAttributeList\n" );
+        return;
+    }
+
+    sprintf( ran_name, "process_test_protected_ran_%lu", GetCurrentProcessId() );
+    sprintf( never_name, "process_test_protected_never_%lu", GetCurrentProcessId() );
+    ran = CreateEventA( NULL, TRUE, FALSE, ran_name );
+    never = CreateEventA( NULL, TRUE, FALSE, never_name );
+    ok( ran && never, "CreateEvent failed, error %lu\n", GetLastError() );
+
+    ret = create_protected( 0, NULL, ran_name, &pi );
+    run_created( ret, ran, &pi, FALSE, "unprotected" );
+
+    /* Windows refuses to start an unsigned image as a protected process. */
+    ret = create_protected( CREATE_PROTECTED_PROCESS, NULL, never_name, &pi );
+    check_not_created( ret, ERROR_INVALID_IMAGE_HASH, &pi, "protected" );
+    ret = create_protected( CREATE_PROTECTED_PROCESS | CREATE_SUSPENDED, NULL, never_name, &pi );
+    check_not_created( ret, ERROR_INVALID_IMAGE_HASH, &pi, "protected suspended" );
+
+    /* errors about the image itself come first */
+    memset( &pi, 0xcc, sizeof(pi) );
+    SetLastError( 0xdeadbeef );
+    ret = CreateProcessA( "C:\\nonexistent\\process_test.exe", NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi );
+    err = GetLastError();
+    ok( !ret, "CreateProcess succeeded\n" );
+    ret = CreateProcessA( "C:\\nonexistent\\process_test.exe", NULL, NULL, NULL, FALSE, CREATE_PROTECTED_PROCESS,
+                          NULL, NULL, &si, &pi );
+    check_not_created( ret, err, &pi, "protected nonexistent" );
+
+    GetTempPathA( MAX_PATH, path );
+    strcat( path, "process_test_notpe.exe" );
+    file = CreateFileA( path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL );
+    ok( file != INVALID_HANDLE_VALUE, "CreateFile failed, error %lu\n", GetLastError() );
+    WriteFile( file, "not an executable image\r\n", 25, &written, NULL );
+    CloseHandle( file );
+    memset( &pi, 0xcc, sizeof(pi) );
+    SetLastError( 0xdeadbeef );
+    ret = CreateProcessA( path, NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi );
+    err = GetLastError();
+    ok( !ret, "CreateProcess succeeded\n" );
+    if (ret)
+    {
+        TerminateProcess( pi.hProcess, 0 );
+        CloseHandle( pi.hProcess );
+        CloseHandle( pi.hThread );
+    }
+    ret = CreateProcessA( path, NULL, NULL, NULL, FALSE, CREATE_PROTECTED_PROCESS, NULL, NULL, &si, &pi );
+    check_not_created( ret, err, &pi, "protected not an image" );
+    DeleteFileA( path );
+
+    /* PROC_THREAD_ATTRIBUTE_PROTECTION_LEVEL takes a DWORD */
+    pInitializeProcThreadAttributeList( NULL, 1, 0, &size );
+    list = HeapAlloc( GetProcessHeap(), 0, size );
+    pInitializeProcThreadAttributeList( list, 1, 0, &size );
+    level = PROTECTION_LEVEL_SAME;
+    SetLastError( 0xdeadbeef );
+    ret = pUpdateProcThreadAttribute( list, 0, PROC_THREAD_ATTRIBUTE_PROTECTION_LEVEL,
+                                      &level, sizeof(WORD), NULL, NULL );
+    ok( !ret && GetLastError() == ERROR_BAD_LENGTH, "got %d, error %lu\n", ret, GetLastError() );
+    SetLastError( 0xdeadbeef );
+    ret = pUpdateProcThreadAttribute( list, 0, PROC_THREAD_ATTRIBUTE_PROTECTION_LEVEL,
+                                      &level, sizeof(DWORD64), NULL, NULL );
+    ok( !ret && GetLastError() == ERROR_BAD_LENGTH, "got %d, error %lu\n", ret, GetLastError() );
+    pDeleteProcThreadAttributeList( list );
+    HeapFree( GetProcessHeap(), 0, list );
+
+    /* a level without CREATE_PROTECTED_PROCESS is invalid */
+    level = PROTECTION_LEVEL_ANTIMALWARE_LIGHT;
+    ret = create_protected( 0, &level, never_name, &pi );
+    check_not_created( ret, ERROR_INVALID_PARAMETER, &pi, "level without flag" );
+    level = PROTECTION_LEVEL_SAME;
+    ret = create_protected( 0, &level, never_name, &pi );
+    check_not_created( ret, ERROR_INVALID_PARAMETER, &pi, "same without flag" );
+
+    for (i = 0; i < ARRAY_SIZE(protected_levels); i++)
+    {
+        sprintf( what, "level %lu", protected_levels[i] );
+        ret = create_protected( CREATE_PROTECTED_PROCESS, &protected_levels[i], never_name, &pi );
+        check_not_created( ret, ERROR_INVALID_IMAGE_HASH, &pi, what );
+    }
+    for (i = 0; i < ARRAY_SIZE(invalid_levels); i++)
+    {
+        sprintf( what, "level %#lx", invalid_levels[i] );
+        ret = create_protected( CREATE_PROTECTED_PROCESS, &invalid_levels[i], never_name, &pi );
+        check_not_created( ret, ERROR_INVALID_PARAMETER, &pi, what );
+    }
+
+    /* the caller is not protected, so the same level starts an unprotected process */
+    level = PROTECTION_LEVEL_SAME;
+    ret = create_protected( CREATE_PROTECTED_PROCESS, &level, ran_name, &pi );
+    run_created( ret, ran, &pi, FALSE, "same" );
+    ret = create_protected( CREATE_PROTECTED_PROCESS | CREATE_SUSPENDED, &level, ran_name, &pi );
+    run_created( ret, ran, &pi, TRUE, "same suspended" );
+
+    /* none of the refused children ever ran */
+    ok( WaitForSingleObject( never, 1000 ) == WAIT_TIMEOUT, "a refused child ran\n" );
+
+    CloseHandle( ran );
+    CloseHandle( never );
+}
+
 START_TEST(process)
 {
     HANDLE job, hproc, h, h2;
@@ -5744,6 +5934,17 @@ START_TEST(process)
         }
         else if (!strcmp(myARGV[2], "exit"))
         {
+            return;
+        }
+        else if (!strcmp(myARGV[2], "setevent") && myARGC >= 4)
+        {
+            HANDLE event = OpenEventA(EVENT_MODIFY_STATE, FALSE, myARGV[3]);
+            ok(event != NULL, "OpenEventA(%s) failed le=%lu\n", myARGV[3], GetLastError());
+            if (event)
+            {
+                SetEvent(event);
+                CloseHandle(event);
+            }
             return;
         }
         else if (!strcmp(myARGV[2], "nested") && myARGC >= 4)
@@ -5839,6 +6040,7 @@ START_TEST(process)
     test_services_exe();
     test_startupinfo();
     test_GetProcessInformation();
+    test_ProtectedProcess();
 
     /* things that can be tested:
      *  lookup:         check the way program to be executed is searched
