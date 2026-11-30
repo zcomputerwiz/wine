@@ -4876,34 +4876,37 @@ static void test_pipe_default_descriptor(void)
         HeapFree(GetProcessHeap(), 0, sd);
     }
 
-    /* another account (the user and Administrators deny-only): reads, does not write */
-    ConvertStringSidToSidA("BA", &ba);
-    disable[0].Sid = token_user->User.Sid; disable[0].Attributes = 0;
-    disable[1].Sid = ba; disable[1].Attributes = 0;
-    if (CreateRestrictedToken(process_token, DISABLE_MAX_PRIVILEGE, 2, disable, 0, NULL, 0, NULL, &restricted) &&
-        DuplicateTokenEx(restricted, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &imp) &&
-        SetThreadToken(NULL, imp))
+    /* the anonymous token (the measured "anonymous" column): reads, does not write */
+    if (ImpersonateAnonymousToken(GetCurrentThread()))
     {
         HANDLE second;
 
         client = CreateFileA(name, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
-        ok(client != INVALID_HANDLE_VALUE, "another account's read open failed, error %lu\n", GetLastError());
+        ok(client != INVALID_HANDLE_VALUE, "an anonymous read open failed, error %lu\n", GetLastError());
         if (client != INVALID_HANDLE_VALUE) CloseHandle(client);
         RevertToSelf();
         /* a listening instance for the next open (the creator, who may make one) */
         second = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, 512, 512, 0, NULL);
         ok(second != INVALID_HANDLE_VALUE, "second instance failed, error %lu\n", GetLastError());
-        SetThreadToken(NULL, imp);
+        ImpersonateAnonymousToken(GetCurrentThread());
         SetLastError(0xdeadbeef);
         client = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
         ok(client == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED,
-           "another account's write open: error %lu\n", GetLastError());
+           "an anonymous write open: error %lu\n", GetLastError());
         if (client != INVALID_HANDLE_VALUE) CloseHandle(client);
         RevertToSelf();
         if (second != INVALID_HANDLE_VALUE) CloseHandle(second);
     }
-    else skip("no restricted token, error %lu\n", GetLastError());
+    else skip("no anonymous token, error %lu\n", GetLastError());
     CloseHandle(server);
+
+    /* another account for the NULL DACL row below (the user and Administrators deny-only) */
+    ConvertStringSidToSidA("BA", &ba);
+    disable[0].Sid = token_user->User.Sid; disable[0].Attributes = 0;
+    disable[1].Sid = ba; disable[1].Attributes = 0;
+    if (!CreateRestrictedToken(process_token, DISABLE_MAX_PRIVILEGE, 2, disable, 0, NULL, 0, NULL, &restricted) ||
+        !DuplicateTokenEx(restricted, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &imp))
+        imp = NULL;
 
     /* the effective token decides: a pipe made while impersonating a Low copy of the token is labelled Low */
     ConvertStringSidToSidA("S-1-16-4096", &low_sid);
