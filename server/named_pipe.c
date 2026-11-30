@@ -104,6 +104,8 @@ struct pipe_end
     struct token        *imp_token;  /* B147: what the server impersonates (static: a copy at the open; else as at the
                                       * open or latest write); a server end: its client's latest. client_token stays the
                                       * open-time identity (caller class, FSCTL_WINE_PIPE_GET_CLIENT_TOKEN) */
+    struct security_descriptor *bridged_sd; /* B164: a bridged client end's own descriptor (what session 0 granted, to
+                                      * everyone); its pipe here, the proxy, is shared by clients granted differently */
     struct pipe_writer   consumed_writer; /* retained before freeing the consumed message */
     unsigned int         binding_reads; /* E1 supports one request read per connection */
     int                  consumed_valid;
@@ -295,7 +297,7 @@ static const struct object_ops pipe_bridge_ops;
 static void pipe_bridge_flush( struct pipe_end *end );
 static void pipe_bridge_update_events( struct pipe_end *end );
 static void pipe_bridge_closed( struct pipe_end *end );
-static struct object *pipe_bridge_open_remote( struct named_pipe *pipe, unsigned int options );
+static struct object *pipe_bridge_open_remote( struct named_pipe *pipe, unsigned int access, unsigned int options );
 static struct object *pipe_bridge_lookup( struct unicode_str *name );
 
 static void named_pipe_device_dump( struct object *obj, int verbose );
@@ -578,6 +580,7 @@ static void pipe_end_destroy( struct object *obj )
     if (pipe_end->pipe) release_object( pipe_end->pipe );
     if (pipe_end->client_token) release_object( pipe_end->client_token );
     if (pipe_end->imp_token) release_object( pipe_end->imp_token );
+    free( pipe_end->bridged_sd );
 }
 
 static struct object *pipe_server_lookup_name( struct object *obj, struct unicode_str *name,
@@ -1026,6 +1029,7 @@ static void pipe_end_set_file_info( struct fd *fd, struct async *async, unsigned
 static struct security_descriptor *pipe_end_get_sd( struct object *obj )
 {
     struct pipe_end *pipe_end = (struct pipe_end *) obj;
+    if (pipe_end->bridged_sd) return pipe_end->bridged_sd;  /* B164 (a deviation: Windows shows the server pipe's) */
     if (pipe_end->pipe) return pipe_end->pipe->obj.sd;
     set_error( STATUS_PIPE_DISCONNECTED );
     return NULL;
@@ -1038,6 +1042,7 @@ struct security_descriptor *pipe_client_sd( struct object *obj )
     struct pipe_end *pipe_end = (struct pipe_end *)obj;
 
     if (obj->ops != &pipe_client_ops || !pipe_end->pipe) return NULL;
+    if (pipe_end->bridged_sd) return pipe_end->bridged_sd;  /* B164: what session 0 granted this client */
     return pipe_end->pipe->obj.sd;
 }
 
@@ -1045,6 +1050,12 @@ static int pipe_end_set_sd( struct object *obj, const struct security_descriptor
                             unsigned int set_info )
 {
     struct pipe_end *pipe_end = (struct pipe_end *) obj;
+    if (pipe_end->bridged_sd)
+    {
+        /* B164: it could only change the proxy here, never session 0's pipe (a deviation, STOCK_CHANGES) */
+        set_error( STATUS_ACCESS_DENIED );
+        return 0;
+    }
     if (pipe_end->pipe) return default_set_sd( &pipe_end->pipe->obj, sd, set_info );
     set_error( STATUS_PIPE_DISCONNECTED );
     return 0;
@@ -1694,6 +1705,7 @@ static void init_pipe_end( struct pipe_end *pipe_end, struct named_pipe *pipe,
     pipe_end->client_impersonated = 0;
     pipe_end->client_sqos = 0;
     pipe_end->imp_token = NULL;
+    pipe_end->bridged_sd = NULL;
     pipe_end->client_session = PIPE_SESSION_UNKNOWN;
     pipe_end->client_lease = 0;
     /* also on the bridge's user side, which sets neither: FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE reads them */
@@ -1892,7 +1904,7 @@ static struct object *named_pipe_open_file( struct object *obj, unsigned int acc
             set_error( STATUS_BAD_IMPERSONATION_LEVEL );
             return NULL;
         }
-        return pipe_bridge_open_remote( pipe, options );
+        return pipe_bridge_open_remote( pipe, access, options );
     }
     /* the pipe's descriptor decides who may open it (B159, by Windows' client rules since B179): the client end has
      * no descriptor of its own, so the handle's check (alloc_handle) does not see it */
@@ -2617,9 +2629,47 @@ static struct object *pipe_bridge_lookup( struct unicode_str *name )
 }
 
 /* a user's server: open a pipe of session 0 for the current thread */
-static struct object *pipe_bridge_open_remote( struct named_pipe *pipe, unsigned int options )
+/* B164: a bridged client end's own descriptor: owner and group SYSTEM, and the granted access for everyone and for
+ * OWNER RIGHTS (so that no owner gets the implicit WRITE_DAC: the end is a proxy, its descriptor changes nothing at
+ * session 0) */
+static struct security_descriptor *bridged_end_sd( unsigned int granted )
 {
+    static const struct sid owner_rights_sid =
+        { SID_REVISION, 1, SECURITY_CREATOR_SID_AUTHORITY, { SECURITY_CREATOR_OWNER_RIGHTS_RID } };
+    size_t sys_len = sid_len( &local_system_sid ), world_len = sid_len( &world_sid );
+    size_t ow_len = sid_len( &owner_rights_sid );
+    size_t dacl_len = sizeof(struct acl) + 2 * sizeof(struct ace) + world_len + ow_len;
+    struct security_descriptor *sd;
+    struct acl *dacl;
+    struct ace *ace;
+    struct sid *sid;
+
+    if (!(sd = mem_alloc( sizeof(*sd) + 2 * sys_len + dacl_len ))) return NULL;
+    sd->control   = SE_DACL_PRESENT;
+    sd->owner_len = sys_len;
+    sd->group_len = sys_len;
+    sd->sacl_len  = 0;
+    sd->dacl_len  = dacl_len;
+    sid = (struct sid *)(sd + 1);
+    sid = copy_sid( sid, &local_system_sid );
+    copy_sid( sid, &local_system_sid );
+    dacl = (struct acl *)((char *)(sd + 1) + 2 * sys_len);
+    dacl->revision = ACL_REVISION;
+    dacl->pad1     = 0;
+    dacl->size     = dacl_len;
+    dacl->count    = 2;
+    dacl->pad2     = 0;
+    ace = set_ace( ace_first( dacl ), &world_sid, ACCESS_ALLOWED_ACE_TYPE, 0, granted );
+    set_ace( ace, &owner_rights_sid, ACCESS_ALLOWED_ACE_TYPE, 0, granted );
+    return sd;
+}
+
+static struct object *pipe_bridge_open_remote( struct named_pipe *pipe, unsigned int access, unsigned int options )
+{
+    static const unsigned int proxy_rights = WRITE_DAC | WRITE_OWNER | ACCESS_SYSTEM_SECURITY;
     struct token *token = current->token ? current->token : current->process->token;
+    unsigned int granted = 0, asked, instance;
+    struct security_descriptor *sd;
     struct pipe_bridge *bridge;
     struct pipe_end *client;
     int sock;
@@ -2629,13 +2679,39 @@ static struct object *pipe_bridge_open_remote( struct named_pipe *pipe, unsigned
         set_error( STATUS_ACCESS_DENIED );
         return NULL;
     }
-    if ((sock = session0_open_pipe( token, pipe->s0_name, pipe->s0_len )) == -1) return NULL;
-    if (!(bridge = create_pipe_bridge( pipe, sock, pipe->insize ))) return NULL;
+    /* B164: rights that could only change this proxy end, never session 0's pipe, are not given: refused when asked
+     * by name (a FIXME once), dropped from MAXIMUM_ALLOWED below */
+    asked = pipe_client_request( &pipe->obj, access, &instance ) | instance;
+    if (!(access & MAXIMUM_ALLOWED) && (asked & proxy_rights))
+    {
+        static int warned;
+        if (!warned++) fprintf( stderr, "FIXME: a session 0 pipe's client end refuses %#x (a proxy's descriptor)\n",
+                                asked & proxy_rights );
+        set_error( STATUS_ACCESS_DENIED );
+        return NULL;
+    }
+    if ((sock = session0_open_pipe( token, pipe->s0_name, pipe->s0_len, access, &granted )) == -1) return NULL;
+    /* session 0 checked the request as a local open is checked (pipe_client_check); its grant is narrowed to what
+     * was asked all the same (cheap, and it catches our own bugs) */
+    if (!(access & MAXIMUM_ALLOWED)) granted &= asked;
+    granted &= ~proxy_rights;
+    if (!(sd = bridged_end_sd( granted )))
+    {
+        close( sock );
+        return NULL;
+    }
+    if (!(bridge = create_pipe_bridge( pipe, sock, pipe->insize )))
+    {
+        free( sd );
+        return NULL;
+    }
     if (!(client = create_pipe_client( pipe, pipe->outsize, options )))
     {
+        free( sd );
         pipe_end_disconnect( &bridge->pipe_end, STATUS_PIPE_BROKEN );  /* frees the bridge */
         return NULL;
     }
+    client->bridged_sd = sd;
     client->connection = &bridge->pipe_end;
     bridge->pipe_end.connection = client;
     pipe_bridge_update_events( &bridge->pipe_end );
@@ -2726,11 +2802,12 @@ unsigned int pipe_bridge_query( const WCHAR *name, data_size_t len, uid_t uid, i
 }
 
 unsigned int pipe_bridge_accept( struct token *token, const WCHAR *name, data_size_t len, int sock, uid_t uid,
-                                 int session, unsigned int client_pid, unsigned int lease )
+                                 int session, unsigned int client_pid, unsigned int lease, unsigned int access,
+                                 unsigned int *granted )
 {
-    /* what a bridged client uses: read, write messages, set the read mode. Not FILE_GENERIC_WRITE, whose
-     * FILE_APPEND_DATA is FILE_CREATE_PIPE_INSTANCE (B162: a pipe grants that to its own service only) */
-    unsigned int access = FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES, count = 0, status = STATUS_SUCCESS;
+    /* B164: the client's own request (access), checked as a local open is (pipe_client_check, B179), with the
+     * link-bound token; before, a fixed mask */
+    unsigned int count = 0, status = STATUS_SUCCESS;
     struct pipe_bridge *bridge, *other;
     struct pipe_server *server;
     struct named_pipe *pipe;
@@ -2759,11 +2836,13 @@ unsigned int pipe_bridge_accept( struct token *token, const WCHAR *name, data_si
         close( sock );
         return STATUS_ACCESS_DENIED;
     }
-    if (!check_object_access( token, &pipe->obj, &access ) ||
-        !(pipe->sharing & FILE_SHARE_READ) || !(pipe->sharing & FILE_SHARE_WRITE))
+    /* the sharing by the generic rights asked, as named_pipe_open_file */
+    if (!pipe_client_check( token, pipe, access, granted ) ||
+        ((access & GENERIC_READ) && !(pipe->sharing & FILE_SHARE_READ)) ||
+        ((access & GENERIC_WRITE) && !(pipe->sharing & FILE_SHARE_WRITE)))
     {
-        fprintf( stderr, "session0: pipe open refused for uid %u: the pipe's descriptor or sharing (%x)\n",
-                 (unsigned int)uid, pipe->sharing );
+        fprintf( stderr, "session0: pipe open refused for uid %u: the pipe's descriptor or sharing (access %x, %x)\n",
+                 (unsigned int)uid, access, pipe->sharing );
         release_object( pipe );
         close( sock );
         return STATUS_ACCESS_DENIED;
