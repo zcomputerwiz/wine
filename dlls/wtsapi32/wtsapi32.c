@@ -348,42 +348,73 @@ BOOL WINAPI WTSEnumerateSessionsA(HANDLE server, DWORD reserved, DWORD version,
  */
 /* WineExplorer (B216): session 0 of the system tier lists the users' sessions linked to it. Session 0 itself is
  * "Services" (disconnected, as on Windows); the session whose server runs in seat0's active login session is the
- * active "Console" (logind, asked through wexhost); the others are disconnected. FALSE: not session 0, or no list. */
-static BOOL session0_sessions(WTS_SESSION_INFOW **session_info, DWORD *count)
+ * active "Console" (logind, asked through wexhost); the others are disconnected. Returns -1 outside session 0 (the
+ * stock list applies), 0 on failure (last error set: session 0 never falls back to the stock list), 1 with the list. */
+static int session0_sessions(WTS_SESSION_INFOW **session_info, DWORD *count)
 {
     static const WCHAR services[] = L"Services", console[] = L"Console", none[] = L"";
-    typedef DWORD (WINAPI *console_session_t)(const DWORD *, DWORD, DWORD *);
-    unsigned int list[3 * 64];
-    DWORD pids[64], active = ~0u, n, i, own_session = 1;
+    typedef DWORD (WINAPI *console_session_t)(const DWORD *, const DWORD *, DWORD, DWORD *);
+    unsigned int *list = NULL, *grown, room = 1, total = 0;   /* room for one: two sessions already take the retry */
+    DWORD *ids = NULL, active = ~0u, n = 0, i, own_session = 1;
     console_session_t console_session;
     WTS_SESSION_INFOW *info;
     HMODULE wexhost;
     NTSTATUS status;
     WCHAR *names;
-    size_t size;
+    size_t size = 0;
 
-    if (!ProcessIdToSessionId(GetCurrentProcessId(), &own_session) || own_session) return FALSE;
-    SERVER_START_REQ(get_session0_sessions)
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &own_session) || own_session) return -1;
+    for (;;)   /* the reply reports how many sessions there are; grow and ask again while they do not fit */
     {
-        wine_server_set_reply(req, list, sizeof(list));
-        status = wine_server_call(req);
-        size = wine_server_reply_size(reply);
+        if (!(grown = realloc(list, 3 * room * sizeof(*list))))
+        {
+            free(list);
+            SetLastError(ERROR_OUTOFMEMORY);
+            return 0;
+        }
+        list = grown;
+        SERVER_START_REQ(get_session0_sessions)
+        {
+            wine_server_set_reply(req, list, 3 * room * sizeof(*list));
+            status = wine_server_call(req);
+            size = wine_server_reply_size(reply);
+            total = reply->count;
+        }
+        SERVER_END_REQ;
+        if (status != STATUS_BUFFER_TOO_SMALL || total <= room) break;
+        room = total;
     }
-    SERVER_END_REQ;
-    if (status) return FALSE;
-    n = size / (3 * sizeof(list[0]));
-    for (i = 0; i < n; i++) pids[i] = list[3 * i + 2];
+    if (status)
+    {
+        free(list);
+        SetLastError(RtlNtStatusToDosError(status));
+        return 0;
+    }
+    n = size / (3 * sizeof(*list));
+    if (n && !(ids = malloc(2 * n * sizeof(*ids))))
+    {
+        free(list);
+        SetLastError(ERROR_OUTOFMEMORY);
+        return 0;
+    }
+    for (i = 0; i < n; i++)
+    {
+        ids[i] = list[3 * i + 2];      /* the server's pid */
+        ids[n + i] = list[3 * i + 1];  /* the account's uid */
+    }
     if (n && (wexhost = LoadLibraryExW(L"wexhost.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32)))
     {
         if (!(console_session = (console_session_t)GetProcAddress(wexhost, "WexConsoleSession")) ||
-            console_session(pids, n, &active)) active = ~0u;
+            console_session(ids, ids + n, n, &active)) active = ~0u;
         FreeLibrary(wexhost);
     }
+    free(ids);
 
     if (!(info = malloc((n + 1) * sizeof(*info) + sizeof(services) + sizeof(console) + sizeof(none))))
     {
+        free(list);
         SetLastError(ERROR_OUTOFMEMORY);
-        return FALSE;
+        return 0;
     }
     names = (WCHAR *)(info + n + 1);
     memcpy(names, services, sizeof(services));
@@ -399,21 +430,23 @@ static BOOL session0_sessions(WTS_SESSION_INFOW **session_info, DWORD *count)
                                                   : names + ARRAY_SIZE(services) + ARRAY_SIZE(console);
         info[i + 1].State = i == active ? WTSActive : WTSDisconnected;
     }
+    free(list);
     *session_info = info;
     *count = n + 1;
-    return TRUE;
+    return 1;
 }
 
 BOOL WINAPI WTSEnumerateSessionsW(HANDLE server, DWORD reserved, DWORD version,
         PWTS_SESSION_INFOW *session_info, DWORD *count)
 {
     static const WCHAR session_name[] = L"Console";
+    int listed;
 
     FIXME("%p 0x%08lx 0x%08lx %p %p semi-stub.\n", server, reserved, version, session_info, count);
 
     if (!session_info || !count) return FALSE;
 
-    if (session0_sessions(session_info, count)) return TRUE;
+    if ((listed = session0_sessions(session_info, count)) >= 0) return listed;
 
     if (!(*session_info = malloc(sizeof(**session_info) + sizeof(session_name))))
     {

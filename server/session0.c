@@ -2091,6 +2091,7 @@ DECL_HANDLER(get_session0_sessions)
         return;
     }
     LIST_FOR_EACH_ENTRY( link, &session_links, struct session0_socket, entry ) count++;
+    reply->count = count;   /* the caller retries with room for this many */
     if (!count) return;
     if (3 * count * sizeof(*data) > get_reply_max_size())
     {

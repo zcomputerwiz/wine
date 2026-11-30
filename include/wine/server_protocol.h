@@ -3008,7 +3008,9 @@ struct get_session0_sessions_request
 struct get_session0_sessions_reply
 {
     struct reply_header __header;
+    unsigned int count;
     /* VARARG(sessions,uints); */
+    char __pad_12[4];
 };
 
 
@@ -7986,6 +7988,6 @@ union generic_reply
     struct set_thread_io_priority_reply set_thread_io_priority_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1007
+#define SERVER_PROTOCOL_VERSION 1008
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
