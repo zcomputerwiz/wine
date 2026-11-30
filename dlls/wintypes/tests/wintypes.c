@@ -1063,7 +1063,53 @@ static void test_IPropertyValueStatics(void)
     hr = IPropertyValue_GetUInt8Array(value, &count, &ptr_byte);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
 
+    /* A receive array: each call returns a copy that the caller frees */
+    {
+        BYTE *ptr_byte2 = NULL;
+
+        hr = IPropertyValue_GetUInt8Array(value, &count, &ptr_byte2);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ok(count == 1, "Got count %u.\n", count);
+        ok(ptr_byte2 && ptr_byte2 != ptr_byte, "Got the same array %p.\n", ptr_byte2);
+        ok(ptr_byte2 && ptr_byte2[0] == byte, "Got %#x.\n", ptr_byte2 ? ptr_byte2[0] : 0);
+        CoTaskMemFree(ptr_byte2);
+        CoTaskMemFree(ptr_byte);
+    }
+
     IPropertyValue_Release(value);
+
+    /* The strings of a string array are the caller's, and the array keeps its own */
+    {
+        HSTRING strings[2], *got = NULL, *got2 = NULL;
+        UINT32 n = 0, n2 = 0, i;
+        INT32 order = 1;
+
+        WindowsCreateString(L"one", 3, &strings[0]);
+        WindowsCreateString(L"two", 3, &strings[1]);
+        hr = IPropertyValueStatics_CreateStringArray(statics, 2, strings, &inspectable);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        hr = IInspectable_QueryInterface(inspectable, &IID_IPropertyValue, (void **)&value);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        IInspectable_Release(inspectable);
+        hr = IPropertyValue_GetStringArray(value, &n, &got);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ok(n == 2, "Got count %u.\n", n);
+        for (i = 0; i < n; ++i) WindowsDeleteString(got[i]);
+        CoTaskMemFree(got);
+        hr = IPropertyValue_GetStringArray(value, &n2, &got2);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ok(n2 == 2, "Got count %u.\n", n2);
+        if (n2 == 2)
+        {
+            WindowsCompareStringOrdinal(got2[1], strings[1], &order);
+            ok(!order, "Got %s.\n", debugstr_hstring(got2[1]));
+        }
+        for (i = 0; i < n2; ++i) WindowsDeleteString(got2[i]);
+        CoTaskMemFree(got2);
+        IPropertyValue_Release(value);
+        WindowsDeleteString(strings[0]);
+        WindowsDeleteString(strings[1]);
+    }
 
     /* PropertyType_Empty */
     hr = IPropertyValueStatics_CreateEmpty(statics, NULL);

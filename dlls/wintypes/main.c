@@ -448,10 +448,14 @@ static HRESULT _property_value_get_primitive(IPropertyValue *iface, PropertyType
     return S_OK;
 }
 
-#define property_value_get_primitive_array(type) _property_value_get_primitive_array(iface, type, value_size, (void **)value)
-static HRESULT _property_value_get_primitive_array(IPropertyValue *iface, PropertyType type, unsigned int *value_size, void **value)
+/* A receive array: the caller gets its own copy and frees it with CoTaskMemFree. */
+#define property_value_get_primitive_array(type) \
+        _property_value_get_primitive_array(iface, type, value_size, (void **)value, sizeof(**value))
+static HRESULT _property_value_get_primitive_array(IPropertyValue *iface, PropertyType type, unsigned int *value_size,
+        void **value, size_t unit_size)
 {
     struct property_value *impl = impl_from_IPropertyValue(iface);
+    void *copy = NULL;
 
     if (!value_size || !value)
         return E_POINTER;
@@ -459,8 +463,11 @@ static HRESULT _property_value_get_primitive_array(IPropertyValue *iface, Proper
     if (impl->type != type)
         return TYPE_E_TYPEMISMATCH;
 
+    if (impl->value_size && !(copy = CoTaskMemAlloc((size_t)impl->value_size * unit_size)))
+        return E_OUTOFMEMORY;
+    if (copy) memcpy(copy, impl->value, (size_t)impl->value_size * unit_size);
     *value_size = impl->value_size;
-    *value = impl->value;
+    *value = copy;
     return S_OK;
 }
 
@@ -987,6 +994,9 @@ static HRESULT _create_primitive_property_value(PropertyType type, void *value,
 
     if (!value || !property_value)
         return E_POINTER;
+    /* the size must not wrap on 32-bit */
+    if (unit_size && count > SIZE_MAX / unit_size)
+        return E_OUTOFMEMORY;
 
     impl = calloc(1, sizeof(*impl));
     if (!impl)
