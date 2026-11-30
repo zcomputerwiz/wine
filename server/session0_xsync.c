@@ -1169,6 +1169,15 @@ static unsigned int mixed_wait( struct object **objects, unsigned int count, con
     struct x_peer *peer = NULL;
     struct x_wcall *wc = NULL;
 
+    /* B210: with ntsync, the session's local objects are in-process and this server cannot wait on them; that needs M2's
+     * ntdll hint loop, not built yet */
+    if (get_inproc_device_fd() >= 0)
+    {
+        static int warned;
+        if (!warned++)
+            fprintf( stderr, "x1: FIXME: a wait mixing local and global objects is not supported with ntsync (B210)\n" );
+        return STATUS_NOT_SUPPORTED;
+    }
     if (!placeholder && !(placeholder = (struct object *)create_server_internal_sync( 1, 0 ))) return STATUS_NO_MEMORY;
     for (i = 0; i < count; i++)
     {
