@@ -1328,7 +1328,8 @@ static void dump_get_session0_sessions_request( const struct get_session0_sessio
 
 static void dump_get_session0_sessions_reply( const struct get_session0_sessions_reply *req )
 {
-    dump_varargs_uints( " sessions=", cur_size );
+    fprintf( stderr, " count=%08x", req->count );
+    dump_varargs_uints( ", sessions=", cur_size );
 }
 
 static void dump_get_caller_class_request( const struct get_caller_class_request *req )

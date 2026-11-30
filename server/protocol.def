@@ -2346,6 +2346,7 @@ struct process_info
    Terminal Services session list): per session its id, the account's uid and the Unix pid of its server */
 @REQ(get_session0_sessions)
 @REPLY
+    unsigned int count;        /* the number of linked sessions (also with STATUS_BUFFER_TOO_SMALL) */
     VARARG(sessions,uints);    /* triples: session id, uid, server pid */
 @END
 
