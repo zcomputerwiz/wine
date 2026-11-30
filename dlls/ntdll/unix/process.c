@@ -1120,43 +1120,57 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
         {
             PROCESS_BASIC_INFORMATION pbi;
             const ULONG_PTR affinity_mask = get_system_affinity_mask();
+            BOOL wow64 = FALSE, deleting = FALSE;
 
-            if (size >= sizeof(PROCESS_BASIC_INFORMATION))
-            {
-                if (!info) ret = STATUS_ACCESS_VIOLATION;
-                else
-                {
-                    SERVER_START_REQ(get_process_info)
-                    {
-                        req->handle = wine_server_obj_handle( handle );
-                        if ((ret = wine_server_call( req )) == STATUS_SUCCESS)
-                        {
-                            pbi.ExitStatus = reply->exit_code;
-                            pbi.PebBaseAddress = wine_server_get_ptr( reply->peb );
-                            pbi.AffinityMask = reply->affinity & affinity_mask;
-                            pbi.BasePriority = reply->base_priority;
-                            pbi.UniqueProcessId = reply->pid;
-                            pbi.InheritedFromUniqueProcessId = reply->ppid;
-                            if (is_old_wow64())
-                            {
-                                if (!is_machine_64bit( reply->machine ))
-                                    pbi.PebBaseAddress = (PEB *)((char *)pbi.PebBaseAddress + 0x1000);
-                                else
-                                    pbi.PebBaseAddress = NULL;
-                            }
-                        }
-                    }
-                    SERVER_END_REQ;
+            /* Windows accepts exactly the basic or the extended size, ignores the
+             * extended structure's Size member on input, and leaves the buffer and
+             * the returned length untouched for any other size. */
+            if (size != sizeof(PROCESS_BASIC_INFORMATION) &&
+                size != sizeof(PROCESS_EXTENDED_BASIC_INFORMATION))
+                return STATUS_INFO_LENGTH_MISMATCH;
 
-                    memcpy( info, &pbi, sizeof(PROCESS_BASIC_INFORMATION) );
-                    len = sizeof(PROCESS_BASIC_INFORMATION);
-                }
-                if (size > sizeof(PROCESS_BASIC_INFORMATION)) ret = STATUS_INFO_LENGTH_MISMATCH;
-            }
+            if (!info) ret = STATUS_ACCESS_VIOLATION;
             else
             {
-                len = sizeof(PROCESS_BASIC_INFORMATION);
-                ret = STATUS_INFO_LENGTH_MISMATCH;
+                SERVER_START_REQ(get_process_info)
+                {
+                    req->handle = wine_server_obj_handle( handle );
+                    if ((ret = wine_server_call( req )) == STATUS_SUCCESS)
+                    {
+                        pbi.ExitStatus = reply->exit_code;
+                        pbi.PebBaseAddress = wine_server_get_ptr( reply->peb );
+                        pbi.AffinityMask = reply->affinity & affinity_mask;
+                        pbi.BasePriority = reply->base_priority;
+                        pbi.UniqueProcessId = reply->pid;
+                        pbi.InheritedFromUniqueProcessId = reply->ppid;
+                        if (is_old_wow64())
+                        {
+                            if (!is_machine_64bit( reply->machine ))
+                                pbi.PebBaseAddress = (PEB *)((char *)pbi.PebBaseAddress + 0x1000);
+                            else
+                                pbi.PebBaseAddress = NULL;
+                        }
+                        wow64 = !is_machine_64bit( reply->machine ) && is_machine_64bit( native_machine );
+                        deleting = reply->end_time != 0;
+                    }
+                }
+                SERVER_END_REQ;
+
+                if (size == sizeof(PROCESS_EXTENDED_BASIC_INFORMATION))
+                {
+                    PROCESS_EXTENDED_BASIC_INFORMATION *ext = info;
+
+                    if (!ret)
+                    {
+                        ext->Size = sizeof(*ext);
+                        ext->BasicInfo = pbi;
+                        ext->Flags = 0;
+                        ext->IsWow64Process = wow64;
+                        ext->IsProcessDeleting = deleting;
+                    }
+                }
+                else memcpy( info, &pbi, sizeof(PROCESS_BASIC_INFORMATION) );
+                len = size;
             }
         }
         break;

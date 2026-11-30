@@ -582,28 +582,34 @@ NTSTATUS WINAPI wow64_NtQueryInformationProcess( UINT *args )
 
     switch (class)
     {
-    case ProcessBasicInformation:  /* PROCESS_BASIC_INFORMATION */
-        if (len == sizeof(PROCESS_BASIC_INFORMATION32))
+    case ProcessBasicInformation:  /* PROCESS_BASIC_INFORMATION, PROCESS_EXTENDED_BASIC_INFORMATION */
+        if (len == sizeof(PROCESS_BASIC_INFORMATION32) || len == sizeof(PROCESS_EXTENDED_BASIC_INFORMATION32))
         {
-            PROCESS_BASIC_INFORMATION info;
+            PROCESS_EXTENDED_BASIC_INFORMATION info;
+            PROCESS_EXTENDED_BASIC_INFORMATION32 *ext32 = ptr;
             PROCESS_BASIC_INFORMATION32 *info32 = ptr;
 
             if (!(status = NtQueryInformationProcess( handle, class, &info, sizeof(info), NULL )))
             {
+                if (len == sizeof(*ext32))
+                {
+                    ext32->Size = sizeof(*ext32);
+                    ext32->Flags = info.Flags;
+                    info32 = &ext32->BasicInfo;
+                }
                 if (is_process_wow64( handle ))
-                    info32->PebBaseAddress = PtrToUlong( info.PebBaseAddress ) + 0x1000;
+                    info32->PebBaseAddress = PtrToUlong( info.BasicInfo.PebBaseAddress ) + 0x1000;
                 else
                     info32->PebBaseAddress = 0;
-                info32->ExitStatus = info.ExitStatus;
-                info32->AffinityMask = info.AffinityMask;
-                info32->BasePriority = info.BasePriority;
-                info32->UniqueProcessId = info.UniqueProcessId;
-                info32->InheritedFromUniqueProcessId = info.InheritedFromUniqueProcessId;
-                if (retlen) *retlen = sizeof(*info32);
+                info32->ExitStatus = info.BasicInfo.ExitStatus;
+                info32->AffinityMask = info.BasicInfo.AffinityMask;
+                info32->BasePriority = info.BasicInfo.BasePriority;
+                info32->UniqueProcessId = info.BasicInfo.UniqueProcessId;
+                info32->InheritedFromUniqueProcessId = info.BasicInfo.InheritedFromUniqueProcessId;
+                if (retlen) *retlen = len;
             }
             return status;
         }
-        if (retlen) *retlen = sizeof(PROCESS_BASIC_INFORMATION32);
         return STATUS_INFO_LENGTH_MISMATCH;
 
     case ProcessIoCounters:  /* IO_COUNTERS */

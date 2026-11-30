@@ -1884,6 +1884,98 @@ static void test_query_process_basic(void)
     ok( pbi.UniqueProcessId > 0, "Expected a ProcessID > 0, got 0\n");
 }
 
+static void check_extended_basic( HANDLE process, DWORD pid, BOOL deleting, NTSTATUS exit_code )
+{
+    PROCESS_EXTENDED_BASIC_INFORMATION ext;
+    NTSTATUS status;
+    ULONG len;
+
+    memset( &ext, 0xcc, sizeof(ext) );
+    ext.Size = sizeof(ext);
+    len = 0xdeadbeef;
+    status = NtQueryInformationProcess( process, ProcessBasicInformation, &ext, sizeof(ext), &len );
+    ok( !status, "got %#lx\n", status );
+    ok( len == sizeof(ext), "got len %lu\n", len );
+    ok( ext.Size == sizeof(ext), "got Size %Iu\n", ext.Size );
+    ok( ext.BasicInfo.UniqueProcessId == pid, "got pid %Iu, expected %lu\n", ext.BasicInfo.UniqueProcessId, pid );
+    ok( ext.BasicInfo.ExitStatus == exit_code, "got exit status %#lx\n", ext.BasicInfo.ExitStatus );
+    ok( !ext.IsProtectedProcess, "got IsProtectedProcess\n" );
+    ok( ext.IsWow64Process == is_wow64, "got IsWow64Process %u\n", ext.IsWow64Process );
+    ok( ext.IsProcessDeleting == deleting, "got IsProcessDeleting %u\n", ext.IsProcessDeleting );
+    ok( !ext.IsFrozen && !ext.IsBackground && !ext.IsSecureProcess, "got flags %#lx\n", ext.Flags );
+}
+
+static void test_query_process_extended_basic(void)
+{
+    static const ULONG bad_sizes[] =
+    {
+        sizeof(PROCESS_BASIC_INFORMATION) - 1,
+        sizeof(PROCESS_BASIC_INFORMATION) + 1,
+        sizeof(PROCESS_EXTENDED_BASIC_INFORMATION) - 4,
+        sizeof(PROCESS_EXTENDED_BASIC_INFORMATION) + 8,
+        sizeof(PROCESS_BASIC_INFORMATION64),
+        64,
+    };
+    PROCESS_EXTENDED_BASIC_INFORMATION ext;
+    STARTUPINFOA si = { sizeof(si) };
+    PROCESS_INFORMATION pi;
+    unsigned char buffer[128], expect[128];
+    char cmdline[MAX_PATH + 32], **argv;
+    NTSTATUS status;
+    unsigned int i;
+    ULONG len;
+
+    C_ASSERT( sizeof(PROCESS_EXTENDED_BASIC_INFORMATION) == (sizeof(void *) == 8 ? 64 : 32) );
+    C_ASSERT( FIELD_OFFSET(PROCESS_EXTENDED_BASIC_INFORMATION, BasicInfo) == sizeof(SIZE_T) );
+    C_ASSERT( FIELD_OFFSET(PROCESS_EXTENDED_BASIC_INFORMATION, Flags) ==
+              sizeof(SIZE_T) + sizeof(PROCESS_BASIC_INFORMATION) );
+
+    check_extended_basic( GetCurrentProcess(), GetCurrentProcessId(), FALSE, STATUS_PENDING );
+
+    /* the Size member is not checked on input */
+    memset( &ext, 0xcc, sizeof(ext) );
+    ext.Size = 0;
+    status = NtQueryInformationProcess( GetCurrentProcess(), ProcessBasicInformation, &ext, sizeof(ext), &len );
+    ok( !status, "got %#lx\n", status );
+    ok( ext.Size == sizeof(ext), "got Size %Iu\n", ext.Size );
+    ext.Size = sizeof(PROCESS_BASIC_INFORMATION);
+    status = NtQueryInformationProcess( GetCurrentProcess(), ProcessBasicInformation, &ext, sizeof(ext), &len );
+    ok( !status, "got %#lx\n", status );
+    ok( ext.Size == sizeof(ext), "got Size %Iu\n", ext.Size );
+    ext.Size = sizeof(ext) + 8;
+    status = NtQueryInformationProcess( GetCurrentProcess(), ProcessBasicInformation, &ext, sizeof(ext), &len );
+    ok( !status, "got %#lx\n", status );
+    ok( ext.Size == sizeof(ext), "got Size %Iu\n", ext.Size );
+
+    /* any other buffer size fails and leaves the buffer and the length alone */
+    for (i = 0; i < ARRAY_SIZE(bad_sizes); i++)
+    {
+        if (bad_sizes[i] == sizeof(PROCESS_BASIC_INFORMATION)) continue;
+        if (bad_sizes[i] == sizeof(PROCESS_EXTENDED_BASIC_INFORMATION)) continue;
+        memset( buffer, 0xcc, sizeof(buffer) );
+        *(SIZE_T *)buffer = bad_sizes[i];
+        memcpy( expect, buffer, sizeof(buffer) );
+        len = 0xdeadbeef;
+        status = NtQueryInformationProcess( GetCurrentProcess(), ProcessBasicInformation, buffer, bad_sizes[i], &len );
+        ok( status == STATUS_INFO_LENGTH_MISMATCH, "size %lu: got %#lx\n", bad_sizes[i], status );
+        ok( len == 0xdeadbeef, "size %lu: got len %lu\n", bad_sizes[i], len );
+        ok( !memcmp( buffer, expect, sizeof(buffer) ), "size %lu: buffer changed\n", bad_sizes[i] );
+    }
+
+    /* another process, running and exited */
+    winetest_get_mainargs( &argv );
+    sprintf( cmdline, "\"%s\" info exit", argv[0] );
+    ok( CreateProcessA( NULL, cmdline, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi ),
+        "CreateProcess failed %lu\n", GetLastError() );
+    check_extended_basic( pi.hProcess, pi.dwProcessId, FALSE, STATUS_PENDING );
+    TerminateProcess( pi.hProcess, 7 );
+    ok( WaitForSingleObject( pi.hProcess, 5000 ) == WAIT_OBJECT_0, "child did not exit\n" );
+    check_extended_basic( pi.hProcess, pi.dwProcessId, TRUE, 7 );
+    CloseHandle( pi.hThread );
+    check_extended_basic( pi.hProcess, pi.dwProcessId, TRUE, 7 );
+    CloseHandle( pi.hProcess );
+}
+
 static void dump_vm_counters(const char *header, const VM_COUNTERS_EX *pvi)
 {
     trace("%s:\n", header);
@@ -4918,6 +5010,7 @@ START_TEST(info)
 
     /* NtQueryInformationProcess */
     test_query_process_basic();
+    test_query_process_extended_basic();
     test_query_process_io();
     test_query_process_vm();
     test_query_process_times();

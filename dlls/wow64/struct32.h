@@ -226,6 +226,13 @@ typedef struct
 
 typedef struct
 {
+    ULONG                       Size;
+    PROCESS_BASIC_INFORMATION32 BasicInfo;
+    ULONG                       Flags;
+} PROCESS_EXTENDED_BASIC_INFORMATION32;
+
+typedef struct
+{
     ULONG ReserveSize;
     ULONG ZeroBits;
     ULONG StackBase;
