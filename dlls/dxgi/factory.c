@@ -632,12 +632,23 @@ static BOOL WINAPI dcomp_helper_init(INIT_ONCE *once, void *param, void **contex
     return TRUE;
 }
 
-/* NULL without dxgi's thread: the composition window is its own sink then. */
+/* NULL without dxgi's thread: the composition window is its own sink then. SMTO_BLOCK, as dcomp_destroy_window does not
+ * wait at all (B169): the creating thread handles no messages sent to it while it waits, so none of the application's
+ * window procedures runs inside CreateSwapChainForComposition (Notepad makes swapchains while it opens its flyouts). The
+ * helper only creates a message-only window and sends nothing back, so blocking cannot deadlock; on a timeout the
+ * composition window is its own sink. */
 HWND dcomp_create_repaint_sink(void)
 {
+    DWORD_PTR sink = 0;
+
     InitOnceExecuteOnce(&dcomp_helper_once, dcomp_helper_init, NULL, NULL);
     if (!dcomp_helper) return NULL;
-    return (HWND)SendMessageW(dcomp_helper, WM_DCOMP_HELPER_CREATE_SINK, 0, 0);
+    if (!SendMessageTimeoutW(dcomp_helper, WM_DCOMP_HELPER_CREATE_SINK, 0, 0, SMTO_BLOCK, 5000, &sink))
+    {
+        WARN("The repaint thread did not answer; the composition window receives its repaints itself.\n");
+        return NULL;
+    }
+    return (HWND)sink;
 }
 
 BOOL dcomp_window_on_helper_thread(HWND window)
@@ -645,11 +656,17 @@ BOOL dcomp_window_on_helper_thread(HWND window)
     return dcomp_helper && GetWindowThreadProcessId(window, NULL) == GetWindowThreadProcessId(dcomp_helper, NULL);
 }
 
-/* Only the window's own thread can destroy it. */
+/* Only the window's own thread can destroy it, so another thread posts it WM_CLOSE and does not wait. Waiting in
+ * SendMessage would let the releasing thread handle the messages other threads send to it, and run the application's
+ * window procedures inside a swapchain release: Notepad's UI thread released a swapchain while it tore its menu flyouts
+ * down, and the WM_SETCURSOR its text box forwarded re-entered the Windows App SDK's input code, which fail-fasts
+ * (WineExplorer KNOWN_BUGS B169; on Windows no such window of another thread is involved). Nothing needs the window gone
+ * before the release goes on: the swapchain removed its property from it and its target's sink list first, so a repaint
+ * that reaches it before the close finds no swapchain. */
 void dcomp_destroy_window(HWND window)
 {
     if (GetWindowThreadProcessId(window, NULL) == GetCurrentThreadId()) DestroyWindow(window);
-    else SendMessageW(window, WM_CLOSE, 0, 0);
+    else PostMessageW(window, WM_CLOSE, 0, 0);
 }
 
 static HRESULT STDMETHODCALLTYPE dxgi_factory_CreateSwapChainForComposition(IWineDXGIFactory *iface,
