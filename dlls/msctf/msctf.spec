@@ -32,4 +32,5 @@
 @ stub TF_IsCtfmonRunning
 @ stub TF_IsInMarshaling
 @ stub TF_MlngInfoCount
+@ stdcall TF_Notify(long long long)
 @ stub TF_RunInputCPL

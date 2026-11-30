@@ -2935,8 +2935,26 @@ static void test_ITextStoreACP2(void)
     ITextStoreACP2_Release(ts2);
 }
 
+/* user32 calls TF_Notify(0x30000, 1, pointer to a window handle); measured on Windows 11, it returns 0. The Windows App
+ * SDK's input code looks the export up. */
+static void test_TF_Notify(void)
+{
+    HRESULT (WINAPI *pTF_Notify)(UINT, WPARAM, LPARAM);
+    HWND hwnd;
+    HRESULT hr;
+
+    pTF_Notify = (void *)GetProcAddress(LoadLibraryA("msctf.dll"), "TF_Notify");
+    ok(pTF_Notify != NULL, "TF_Notify is not exported.\n");
+    if (!pTF_Notify) return;
+    hwnd = CreateWindowA("static", "tf_notify", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
+    hr = pTF_Notify(0x30000, 1, (LPARAM)&hwnd);
+    ok(hr == S_OK, "got hr %#lx.\n", hr);
+    DestroyWindow(hwnd);
+}
+
 START_TEST(inputprocessor)
 {
+    test_TF_Notify();
     if (SUCCEEDED(initialize()))
     {
         test_Register();
