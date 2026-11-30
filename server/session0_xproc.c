@@ -299,6 +299,7 @@ static const struct object_ops rproc_ops =
     .dump       = rproc_dump,
     .get_sync   = rproc_get_sync,
     .map_access = rproc_map_access,
+    .set_sd     = proxy_set_sd,  /* B183 */
     .destroy    = rproc_destroy,
 };
 
@@ -559,8 +560,10 @@ static void pcall_open_done( void *ctx, unsigned int status, const struct wex_x_
     }
     rproc->held->notify = rproc_notify;
     rproc->held->ctx = rproc;
-    /* masks are information: the owner keeps them; here they bound the handles session 0 makes (rproc's sd) */
-    rproc->granted = granted.access;
+    /* masks are information: the owner keeps them; here they bound the handles session 0 makes (rproc's sd). Rights
+     * on the proxy's own descriptor are never given (B183: they could only change this object, not the process);
+     * dropped, not refused, since programs open processes with PROCESS_ALL_ACCESS (unlike B164's pipe clients) */
+    rproc->granted = granted.access & ~(WRITE_DAC | WRITE_OWNER | ACCESS_SYSTEM_SECURITY);
     if (granted.ready) rproc->info.running = 0;  /* it had ended already */
     /* without the limited query right the handle can only wait (and nothing is asked of the owner) */
     if (!(granted.access & PROCESS_QUERY_LIMITED_INFORMATION))
@@ -577,35 +580,14 @@ static void pcall_open_done( void *ctx, unsigned int status, const struct wex_x_
     }
 }
 
-/* a descriptor that allows exactly the granted rights to everyone: a handle made later (DuplicateHandle) can be
- * narrower, never wider (a new open is the way to more rights). Its owner is SYSTEM, so a SYSTEM caller has the
- * owner's implicit READ_CONTROL and WRITE_DAC and could widen the DACL; harmless while everything but the snapshot
- * queries and the wait is STATUS_NOT_SUPPORTED. A change that serves more operations adds an OWNER RIGHTS ACE (or
- * another owner) first. */
+/* exactly the granted rights, for everyone and for OWNER RIGHTS (B183's proxy descriptor): a handle made later
+ * (DuplicateHandle) can be narrower, never wider (a new open is the way to more rights), and no owner (a session's
+ * system role is SYSTEM here) gets the implicit WRITE_DAC; set_sd is refused (proxy_set_sd) */
 static int rproc_set_sd( struct x_rproc *rproc, unsigned int granted )
 {
-    struct security_descriptor *sd;
-    struct acl *dacl;
-    size_t sys_len = sid_len( &local_system_sid ), world_len = sid_len( &world_sid );
-    size_t dacl_len = sizeof(*dacl) + sizeof(struct ace) + world_len;
-    struct sid *sid;
+    struct security_descriptor *sd = make_proxy_sd( granted );
 
-    if (!(sd = mem_alloc( sizeof(*sd) + 2 * sys_len + dacl_len ))) return 0;
-    sd->control   = SE_DACL_PRESENT;
-    sd->owner_len = sys_len;
-    sd->group_len = sys_len;
-    sd->sacl_len  = 0;
-    sd->dacl_len  = dacl_len;
-    sid = (struct sid *)(sd + 1);
-    sid = copy_sid( sid, &local_system_sid );
-    copy_sid( sid, &local_system_sid );
-    dacl = (struct acl *)((char *)(sd + 1) + 2 * sys_len);
-    dacl->revision = ACL_REVISION;
-    dacl->pad1     = 0;
-    dacl->size     = dacl_len;
-    dacl->count    = 1;
-    dacl->pad2     = 0;
-    set_ace( ace_first( dacl ), &world_sid, ACCESS_ALLOWED_ACE_TYPE, 0, granted );
+    if (!sd) return 0;
     rproc->obj.sd = sd;
     return 1;
 }

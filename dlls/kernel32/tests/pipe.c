@@ -4793,6 +4793,190 @@ static void test_pipe_client_access(void)
     CloseHandle(server);
 }
 
+/* the n-th ACE of sd's DACL: its type, mask and SID */
+static BOOL get_dacl_ace(PSECURITY_DESCRIPTOR sd, DWORD n, BYTE *type, DWORD *mask, PSID *sid)
+{
+    BOOL present = FALSE, defaulted;
+    ACCESS_ALLOWED_ACE *ace;
+    PACL dacl = NULL;
+
+    if (!GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted) || !present || !dacl) return FALSE;
+    if (n >= dacl->AceCount || !GetAce(dacl, n, (void **)&ace)) return FALSE;
+    *type = ace->Header.AceType;
+    *mask = ace->Mask;
+    *sid = &ace->SidStart;
+    return TRUE;
+}
+
+static PSECURITY_DESCRIPTOR get_handle_sd(HANDLE h, SECURITY_INFORMATION info)
+{
+    PSECURITY_DESCRIPTOR sd;
+    DWORD len = 0;
+
+    GetKernelObjectSecurity(h, info, NULL, 0, &len);
+    if (!len || !(sd = HeapAlloc(GetProcessHeap(), 0, len))) return NULL;
+    if (GetKernelObjectSecurity(h, info, sd, len, &len)) return sd;
+    HeapFree(GetProcessHeap(), 0, sd);
+    return NULL;
+}
+
+/* B165, as measured on Windows 10 and 11: a named pipe made without a descriptor gets SYSTEM, Administrators and the
+ * token's owner full access and Everyone and anonymous FILE_GENERIC_READ, owner the token's owner, and the effective
+ * token's label below Medium; an anonymous pipe gets the token's default DACL; an explicit NULL DACL stays open */
+static void test_pipe_default_descriptor(void)
+{
+    static const WELL_KNOWN_SID_TYPE expect_sids[5] =
+        { WinLocalSystemSid, WinBuiltinAdministratorsSid, 0 /* the token's owner */, WinWorldSid, WinAnonymousSid };
+    static const DWORD expect_masks[5] =
+        { FILE_ALL_ACCESS, FILE_ALL_ACCESS, FILE_ALL_ACCESS, FILE_GENERIC_READ, FILE_GENERIC_READ };
+    BYTE owner_buf[sizeof(TOKEN_OWNER) + SECURITY_MAX_SID_SIZE], user_buf[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    BYTE sid_buf[SECURITY_MAX_SID_SIZE], dacl_buf[1024];
+    TOKEN_OWNER *token_owner = (TOKEN_OWNER *)owner_buf;
+    TOKEN_USER *token_user = (TOKEN_USER *)user_buf;
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, FALSE };
+    HANDLE process_token, restricted = NULL, imp = NULL, low = NULL, server, client, r, w;
+    SID_AND_ATTRIBUTES disable[2];
+    PSECURITY_DESCRIPTOR sd, null_sd = NULL;
+    PSID sid, owner, ba = NULL, low_sid = NULL;
+    TOKEN_MANDATORY_LABEL tml;
+    char name[64];
+    DWORD len, mask, i;
+    BOOL defaulted;
+    BYTE type;
+
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &process_token)) return;
+    GetTokenInformation(process_token, TokenOwner, owner_buf, sizeof(owner_buf), &len);
+    GetTokenInformation(process_token, TokenUser, user_buf, sizeof(user_buf), &len);
+
+    /* a named pipe without a descriptor */
+    sprintf(name, "\\\\.\\pipe\\wine_test_pipe_default_%lu", GetCurrentProcessId());
+    server = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, 512, 512, 0, NULL);
+    ok(server != INVALID_HANDLE_VALUE, "CreateNamedPipe failed, error %lu\n", GetLastError());
+    sd = get_handle_sd(server, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION);
+    ok(sd != NULL, "no descriptor, error %lu\n", GetLastError());
+    if (sd)
+    {
+        ok(GetSecurityDescriptorOwner(sd, &owner, &defaulted) && owner && EqualSid(owner, token_owner->Owner),
+           "the owner is not the token's owner\n");
+        for (i = 0; i < 5; i++)
+        {
+            winetest_push_context("ACE %lu", i);
+            ok(get_dacl_ace(sd, i, &type, &mask, &sid), "no ACE\n");
+            if (expect_sids[i])
+            {
+                len = sizeof(sid_buf);
+                CreateWellKnownSid(expect_sids[i], NULL, sid_buf, &len);
+                ok(EqualSid(sid, sid_buf), "wrong SID\n");
+            }
+            else ok(EqualSid(sid, token_owner->Owner), "the creator entry is not the token's owner\n");
+            ok(type == ACCESS_ALLOWED_ACE_TYPE && mask == expect_masks[i], "type %u mask %#lx\n", type, mask);
+            winetest_pop_context();
+        }
+        ok(!get_dacl_ace(sd, 5, &type, &mask, &sid), "more than 5 ACEs\n");
+        HeapFree(GetProcessHeap(), 0, sd);
+    }
+
+    /* the anonymous token (the measured "anonymous" column): reads, does not write */
+    if (ImpersonateAnonymousToken(GetCurrentThread()))
+    {
+        HANDLE second;
+
+        client = CreateFileA(name, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+        ok(client != INVALID_HANDLE_VALUE, "an anonymous read open failed, error %lu\n", GetLastError());
+        if (client != INVALID_HANDLE_VALUE) CloseHandle(client);
+        RevertToSelf();
+        /* a listening instance for the next open (the creator, who may make one) */
+        second = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, 512, 512, 0, NULL);
+        ok(second != INVALID_HANDLE_VALUE, "second instance failed, error %lu\n", GetLastError());
+        ImpersonateAnonymousToken(GetCurrentThread());
+        SetLastError(0xdeadbeef);
+        client = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        ok(client == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED,
+           "an anonymous write open: error %lu\n", GetLastError());
+        if (client != INVALID_HANDLE_VALUE) CloseHandle(client);
+        RevertToSelf();
+        if (second != INVALID_HANDLE_VALUE) CloseHandle(second);
+    }
+    else skip("no anonymous token, error %lu\n", GetLastError());
+    CloseHandle(server);
+
+    /* another account for the NULL DACL row below (the user and Administrators deny-only) */
+    ConvertStringSidToSidA("BA", &ba);
+    disable[0].Sid = token_user->User.Sid; disable[0].Attributes = 0;
+    disable[1].Sid = ba; disable[1].Attributes = 0;
+    if (!CreateRestrictedToken(process_token, DISABLE_MAX_PRIVILEGE, 2, disable, 0, NULL, 0, NULL, &restricted) ||
+        !DuplicateTokenEx(restricted, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &imp))
+        imp = NULL;
+
+    /* the effective token decides: a pipe made while impersonating a Low copy of the token is labelled Low */
+    ConvertStringSidToSidA("S-1-16-4096", &low_sid);
+    tml.Label.Sid = low_sid;
+    tml.Label.Attributes = SE_GROUP_INTEGRITY;
+    if (DuplicateTokenEx(process_token, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &low) &&
+        SetTokenInformation(low, TokenIntegrityLevel, &tml, sizeof(tml) + GetLengthSid(low_sid)) &&
+        SetThreadToken(NULL, low))
+    {
+        PACL sacl = NULL;
+        BOOL present = FALSE;
+        SYSTEM_MANDATORY_LABEL_ACE *ace = NULL;
+
+        sprintf(name, "\\\\.\\pipe\\wine_test_pipe_default_low_%lu", GetCurrentProcessId());
+        server = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1, 512, 512, 0, NULL);
+        RevertToSelf();
+        ok(server != INVALID_HANDLE_VALUE, "CreateNamedPipe (Low) failed, error %lu\n", GetLastError());
+        sd = server != INVALID_HANDLE_VALUE ? get_handle_sd(server, LABEL_SECURITY_INFORMATION) : NULL;
+        ok(sd && GetSecurityDescriptorSacl(sd, &present, &sacl, &defaulted) && present && sacl &&
+           sacl->AceCount == 1 && GetAce(sacl, 0, (void **)&ace) &&
+           ace->Header.AceType == SYSTEM_MANDATORY_LABEL_ACE_TYPE && EqualSid(&ace->SidStart, low_sid),
+           "the Low creator's pipe has no Low label\n");
+        HeapFree(GetProcessHeap(), 0, sd);
+        if (server != INVALID_HANDLE_VALUE) CloseHandle(server);
+    }
+    else skip("no Low token, error %lu\n", GetLastError());
+
+    /* an anonymous pipe without a descriptor: the token's default DACL, as it is */
+    ok(CreatePipe(&r, &w, NULL, 0), "CreatePipe failed, error %lu\n", GetLastError());
+    sd = get_handle_sd(r, DACL_SECURITY_INFORMATION);
+    if (sd && GetTokenInformation(process_token, TokenDefaultDacl, dacl_buf, sizeof(dacl_buf), &len))
+    {
+        TOKEN_DEFAULT_DACL *def = (TOKEN_DEFAULT_DACL *)dacl_buf;
+        BOOL present = FALSE;
+        PACL dacl = NULL;
+
+        ok(GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted) && present && dacl && def->DefaultDacl &&
+           dacl->AclSize == def->DefaultDacl->AclSize && !memcmp(dacl, def->DefaultDacl, dacl->AclSize),
+           "the anonymous pipe's DACL is not the token's default DACL\n");
+    }
+    else ok(0, "no descriptor or default DACL, error %lu\n", GetLastError());
+    HeapFree(GetProcessHeap(), 0, sd);
+    CloseHandle(r);
+    CloseHandle(w);
+
+    /* an explicit NULL DACL stays open to all, another account's write open included */
+    null_sd = HeapAlloc(GetProcessHeap(), 0, SECURITY_DESCRIPTOR_MIN_LENGTH);
+    InitializeSecurityDescriptor(null_sd, SECURITY_DESCRIPTOR_REVISION);
+    SetSecurityDescriptorDacl(null_sd, TRUE, NULL, FALSE);
+    sa.lpSecurityDescriptor = null_sd;
+    sprintf(name, "\\\\.\\pipe\\wine_test_pipe_nulldacl_%lu", GetCurrentProcessId());
+    server = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, 512, 512, 0, &sa);
+    ok(server != INVALID_HANDLE_VALUE, "CreateNamedPipe (NULL DACL) failed, error %lu\n", GetLastError());
+    if (imp && SetThreadToken(NULL, imp))
+    {
+        client = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        ok(client != INVALID_HANDLE_VALUE, "a NULL DACL refused another account, error %lu\n", GetLastError());
+        if (client != INVALID_HANDLE_VALUE) CloseHandle(client);
+        RevertToSelf();
+    }
+    CloseHandle(server);
+    HeapFree(GetProcessHeap(), 0, null_sd);
+    LocalFree(ba);
+    LocalFree(low_sid);
+    if (imp) CloseHandle(imp);
+    if (restricted) CloseHandle(restricted);
+    if (low) CloseHandle(low);
+    CloseHandle(process_token);
+}
+
 START_TEST(pipe)
 {
     char **argv;
@@ -4883,6 +5067,7 @@ START_TEST(pipe)
     test_GetNamedPipeClientComputerName();
     test_pipe_descriptor();
     test_pipe_client_access();
+    test_pipe_default_descriptor();
     test_impersonate_low_client();
     test_impersonate_level_rules();
 }
