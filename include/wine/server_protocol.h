@@ -5342,6 +5342,17 @@ struct access_check_reply
     char __pad_20[4];
 };
 
+
+struct impersonate_anonymous_token_request
+{
+    struct request_header __header;
+    obj_handle_t    thread;
+};
+struct impersonate_anonymous_token_reply
+{
+    struct reply_header __header;
+};
+
 struct get_token_sid_request
 {
     struct request_header __header;
@@ -7124,6 +7135,7 @@ enum request
     REQ_filter_token,
     REQ_create_lowbox_token,
     REQ_access_check,
+    REQ_impersonate_anonymous_token,
     REQ_get_token_sid,
     REQ_get_token_groups,
     REQ_get_token_default_dacl,
@@ -7473,6 +7485,7 @@ union generic_request
     struct filter_token_request filter_token_request;
     struct create_lowbox_token_request create_lowbox_token_request;
     struct access_check_request access_check_request;
+    struct impersonate_anonymous_token_request impersonate_anonymous_token_request;
     struct get_token_sid_request get_token_sid_request;
     struct get_token_groups_request get_token_groups_request;
     struct get_token_default_dacl_request get_token_default_dacl_request;
@@ -7820,6 +7833,7 @@ union generic_reply
     struct filter_token_reply filter_token_reply;
     struct create_lowbox_token_reply create_lowbox_token_reply;
     struct access_check_reply access_check_reply;
+    struct impersonate_anonymous_token_reply impersonate_anonymous_token_reply;
     struct get_token_sid_reply get_token_sid_reply;
     struct get_token_groups_reply get_token_groups_reply;
     struct get_token_default_dacl_reply get_token_default_dacl_reply;

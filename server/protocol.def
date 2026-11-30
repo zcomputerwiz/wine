@@ -3830,6 +3830,11 @@ enum caret_state
     VARARG(privileges,luid_attr); /* privileges used during access check */
 @END
 
+/* B200: the thread impersonates a new anonymous logon token (NtImpersonateAnonymousToken) */
+@REQ(impersonate_anonymous_token)
+    obj_handle_t    thread;       /* the thread */
+@END
+
 @REQ(get_token_sid)
     obj_handle_t    handle;       /* handle to the token */
     unsigned int    which_sid;    /* which SID to retrieve from the token */

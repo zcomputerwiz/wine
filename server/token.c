@@ -1146,6 +1146,53 @@ struct token *token_create_admin( unsigned primary, int impersonation_level, int
     return token;
 }
 
+/* B200: the anonymous logon token, as measured on Windows 11: user, owner and primary group ANONYMOUS LOGON, no
+ * groups (Everyone does not include anonymous by default), no privileges, Untrusted integrity, an impersonation
+ * token at impersonation level in session 0, its default DACL full access (0xf01ff) for Everyone and ANONYMOUS LOGON */
+static struct token *token_create_anonymous(void)
+{
+    static const struct sid untrusted_label_sid =
+        { SID_REVISION, 1, SECURITY_MANDATORY_LABEL_AUTHORITY, { SECURITY_MANDATORY_UNTRUSTED_RID } };
+    size_t dacl_size = sizeof(struct acl) + 2 * sizeof(struct ace) + sid_len( &world_sid ) +
+                       sid_len( &anonymous_logon_sid );
+    struct acl *dacl = mem_alloc( dacl_size );
+    struct token *token;
+    struct ace *ace;
+
+    if (!dacl) return NULL;
+    dacl->revision = ACL_REVISION;
+    dacl->pad1     = 0;
+    dacl->size     = dacl_size;
+    dacl->count    = 2;
+    dacl->pad2     = 0;
+    ace = set_ace( ace_first( dacl ), &world_sid, ACCESS_ALLOWED_ACE_TYPE, 0, STANDARD_RIGHTS_REQUIRED | 0x1ff );
+    set_ace( ace_next( ace ), &anonymous_logon_sid, ACCESS_ALLOWED_ACE_TYPE, 0, STANDARD_RIGHTS_REQUIRED | 0x1ff );
+    token = create_token( FALSE, 0, &anonymous_logon_sid, &anonymous_logon_sid, &anonymous_logon_sid, NULL, 0,
+                          NULL, 0, dacl, NULL, SecurityImpersonation, TokenElevationTypeDefault );
+    free( dacl );
+    if (token && !token_assign_label( token, &untrusted_label_sid ))
+    {
+        release_object( token );
+        return NULL;
+    }
+    return token;
+}
+
+/* B200: NtImpersonateAnonymousToken: the thread impersonates a new anonymous logon token */
+DECL_HANDLER(impersonate_anonymous_token)
+{
+    struct thread *thread;
+    struct token *token;
+
+    if (!(thread = get_thread_from_handle( req->thread, THREAD_IMPERSONATE ))) return;
+    if ((token = token_create_anonymous()))
+    {
+        if (thread->token) release_object( thread->token );
+        thread->token = token;
+    }
+    release_object( thread );
+}
+
 /* create the first interactive user token of the server; it gets a new logon (authentication) id */
 struct token *token_create_first_interactive( unsigned int session_id )
 {

@@ -2934,6 +2934,11 @@ static void dump_access_check_reply( const struct access_check_reply *req )
     dump_varargs_luid_attr( ", privileges=", cur_size );
 }
 
+static void dump_impersonate_anonymous_token_request( const struct impersonate_anonymous_token_request *req )
+{
+    fprintf( stderr, " thread=%04x", req->thread );
+}
+
 static void dump_get_token_sid_request( const struct get_token_sid_request *req )
 {
     fprintf( stderr, " handle=%04x", req->handle );
@@ -4208,6 +4213,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_filter_token_request,
     (dump_func)dump_create_lowbox_token_request,
     (dump_func)dump_access_check_request,
+    (dump_func)dump_impersonate_anonymous_token_request,
     (dump_func)dump_get_token_sid_request,
     (dump_func)dump_get_token_groups_request,
     (dump_func)dump_get_token_default_dacl_request,
@@ -4554,6 +4560,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_filter_token_reply,
     (dump_func)dump_create_lowbox_token_reply,
     (dump_func)dump_access_check_reply,
+    NULL,
     (dump_func)dump_get_token_sid_reply,
     (dump_func)dump_get_token_groups_reply,
     (dump_func)dump_get_token_default_dacl_reply,
@@ -4900,6 +4907,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "filter_token",
     "create_lowbox_token",
     "access_check",
+    "impersonate_anonymous_token",
     "get_token_sid",
     "get_token_groups",
     "get_token_default_dacl",

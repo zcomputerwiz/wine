@@ -10165,6 +10165,92 @@ static void test_restricted_token_user(void)
     CloseHandle( process_token );
 }
 
+/* B200: the anonymous logon token, as measured on Windows 11 */
+static void test_anonymous_token(void)
+{
+    GENERIC_MAPPING mapping = { FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS };
+    BYTE buf[2048], anon_buf[SECURITY_MAX_SID_SIZE], world_buf[SECURITY_MAX_SID_SIZE];
+    PSID anon = anon_buf, world = world_buf;
+    PSECURITY_DESCRIPTOR sd;
+    TOKEN_GROUPS *groups;
+    TOKEN_DEFAULT_DACL *def;
+    ACCESS_ALLOWED_ACE *ace;
+    DWORD len, i, granted, priv_len;
+    PRIVILEGE_SET privs;
+    BOOL ret, status;
+    HANDLE token;
+
+    len = sizeof(anon_buf);
+    CreateWellKnownSid( WinAnonymousSid, NULL, anon, &len );
+    len = sizeof(world_buf);
+    CreateWellKnownSid( WinWorldSid, NULL, world, &len );
+
+    ret = ImpersonateAnonymousToken( GetCurrentThread() );
+    ok( ret, "ImpersonateAnonymousToken error %lu\n", GetLastError() );
+    if (!ret) return;
+    ret = OpenThreadToken( GetCurrentThread(), TOKEN_QUERY, TRUE, &token );
+    RevertToSelf();
+    ok( ret, "OpenThreadToken error %lu\n", GetLastError() );
+    if (!ret) return;
+
+    ret = GetTokenInformation( token, TokenUser, buf, sizeof(buf), &len );
+    ok( ret && EqualSid( ((TOKEN_USER *)buf)->User.Sid, anon ), "the user is not ANONYMOUS LOGON\n" );
+    ret = GetTokenInformation( token, TokenOwner, buf, sizeof(buf), &len );
+    ok( ret && EqualSid( ((TOKEN_OWNER *)buf)->Owner, anon ), "the owner is not ANONYMOUS LOGON\n" );
+    ret = GetTokenInformation( token, TokenPrimaryGroup, buf, sizeof(buf), &len );
+    ok( ret && EqualSid( ((TOKEN_PRIMARY_GROUP *)buf)->PrimaryGroup, anon ), "the primary group is not ANONYMOUS\n" );
+    ret = GetTokenInformation( token, TokenGroups, buf, sizeof(buf), &len );
+    ok( ret, "TokenGroups error %lu\n", GetLastError() );
+    groups = (TOKEN_GROUPS *)buf;
+    for (i = 0; ret && i < groups->GroupCount; i++)
+        ok( !EqualSid( groups->Groups[i].Sid, world ), "Everyone is a group of the anonymous token\n" );
+    ret = GetTokenInformation( token, TokenPrivileges, buf, sizeof(buf), &len );
+    ok( ret && !((TOKEN_PRIVILEGES *)buf)->PrivilegeCount, "the anonymous token has privileges\n" );
+    ret = GetTokenInformation( token, TokenIntegrityLevel, buf, sizeof(buf), &len );
+    ok( ret && *GetSidSubAuthority( ((TOKEN_MANDATORY_LABEL *)buf)->Label.Sid, 0 ) == SECURITY_MANDATORY_UNTRUSTED_RID,
+        "the anonymous token is not Untrusted\n" );
+    ret = GetTokenInformation( token, TokenImpersonationLevel, buf, sizeof(buf), &len );
+    ok( ret && *(SECURITY_IMPERSONATION_LEVEL *)buf == SecurityImpersonation, "impersonation level %u\n",
+        *(SECURITY_IMPERSONATION_LEVEL *)buf );
+    ret = GetTokenInformation( token, TokenDefaultDacl, buf, sizeof(buf), &len );
+    def = (TOKEN_DEFAULT_DACL *)buf;
+    ok( ret && def->DefaultDacl && def->DefaultDacl->AceCount == 2, "default DACL\n" );
+    if (ret && def->DefaultDacl && def->DefaultDacl->AceCount == 2)
+    {
+        GetAce( def->DefaultDacl, 0, (void **)&ace );
+        ok( EqualSid( &ace->SidStart, world ) && ace->Mask == 0xf01ff, "first ACE %#lx\n", ace->Mask );
+        GetAce( def->DefaultDacl, 1, (void **)&ace );
+        ok( EqualSid( &ace->SidStart, anon ) && ace->Mask == 0xf01ff, "second ACE %#lx\n", ace->Mask );
+    }
+    CloseHandle( token );
+
+    /* what anonymous may do: an Everyone entry does not match it, an ANONYMOUS LOGON one does */
+    ret = ImpersonateAnonymousToken( GetCurrentThread() ) &&
+          OpenThreadToken( GetCurrentThread(), TOKEN_QUERY | TOKEN_DUPLICATE, TRUE, &token );
+    RevertToSelf();
+    if (!ret) return;
+    {
+        HANDLE imp;
+
+        ret = DuplicateTokenEx( token, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &imp );
+        ok( ret, "DuplicateTokenEx error %lu\n", GetLastError() );
+        ConvertStringSecurityDescriptorToSecurityDescriptorA( "O:SYG:SYD:(A;;FR;;;WD)", SDDL_REVISION_1, &sd, NULL );
+        priv_len = sizeof(privs);
+        status = TRUE;
+        ret = AccessCheck( sd, imp, FILE_READ_DATA, &mapping, &privs, &priv_len, &granted, &status );
+        ok( ret && !status, "Everyone's entry granted anonymous access\n" );
+        LocalFree( sd );
+        ConvertStringSecurityDescriptorToSecurityDescriptorA( "O:SYG:SYD:(A;;FR;;;AN)", SDDL_REVISION_1, &sd, NULL );
+        priv_len = sizeof(privs);
+        status = FALSE;
+        ret = AccessCheck( sd, imp, FILE_READ_DATA, &mapping, &privs, &priv_len, &granted, &status );
+        ok( ret && status, "ANONYMOUS LOGON's entry did not grant access\n" );
+        LocalFree( sd );
+        CloseHandle( imp );
+    }
+    CloseHandle( token );
+}
+
 START_TEST(security)
 {
     init();
@@ -10223,6 +10309,7 @@ START_TEST(security)
     test_GetUserNameW();
     test_CreateRestrictedToken();
     test_restricted_token_user();
+    test_anonymous_token();
     test_TokenIntegrityLevel();
     test_default_dacl_owner_group_sid();
     test_AdjustTokenPrivileges();

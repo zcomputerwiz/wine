@@ -1104,8 +1104,16 @@ NTSTATUS WINAPI NtPrivilegeCheck( HANDLE token, PRIVILEGE_SET *privs, BOOLEAN *r
  */
 NTSTATUS WINAPI NtImpersonateAnonymousToken( HANDLE thread )
 {
-    FIXME( "(%p): stub\n", thread );
-    return STATUS_NOT_IMPLEMENTED;
+    unsigned int status;
+
+    TRACE( "(%p)\n", thread );
+    SERVER_START_REQ( impersonate_anonymous_token )
+    {
+        req->thread = wine_server_obj_handle( thread );
+        status = wine_server_call( req );
+    }
+    SERVER_END_REQ;
+    return status;
 }
 
 

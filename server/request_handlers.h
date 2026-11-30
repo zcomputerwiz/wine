@@ -255,6 +255,7 @@ DECL_HANDLER(duplicate_token);
 DECL_HANDLER(filter_token);
 DECL_HANDLER(create_lowbox_token);
 DECL_HANDLER(access_check);
+DECL_HANDLER(impersonate_anonymous_token);
 DECL_HANDLER(get_token_sid);
 DECL_HANDLER(get_token_groups);
 DECL_HANDLER(get_token_default_dacl);
@@ -601,6 +602,7 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_filter_token,
     (req_handler)req_create_lowbox_token,
     (req_handler)req_access_check,
+    (req_handler)req_impersonate_anonymous_token,
     (req_handler)req_get_token_sid,
     (req_handler)req_get_token_groups,
     (req_handler)req_get_token_default_dacl,
@@ -2178,6 +2180,8 @@ C_ASSERT( offsetof(struct access_check_reply, access_granted) == 8 );
 C_ASSERT( offsetof(struct access_check_reply, access_status) == 12 );
 C_ASSERT( offsetof(struct access_check_reply, privileges_len) == 16 );
 C_ASSERT( sizeof(struct access_check_reply) == 24 );
+C_ASSERT( offsetof(struct impersonate_anonymous_token_request, thread) == 12 );
+C_ASSERT( sizeof(struct impersonate_anonymous_token_request) == 16 );
 C_ASSERT( offsetof(struct get_token_sid_request, handle) == 12 );
 C_ASSERT( offsetof(struct get_token_sid_request, which_sid) == 16 );
 C_ASSERT( sizeof(struct get_token_sid_request) == 24 );
