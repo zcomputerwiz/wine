@@ -178,6 +178,7 @@ extern int uwp_compatibility_enabled( const struct sid *user );
 static inline int elevation_enforced(void) { return !elevation_helper_unset(); }
 extern int object_is_registry_key( struct object *obj );
 extern struct security_descriptor *pipe_client_sd( struct object *obj );
+extern unsigned int pipe_client_request( struct object *obj, unsigned int access, unsigned int *instance );
 extern const struct luid SeAssignPrimaryTokenPrivilege;
 extern const struct luid SeTcbPrivilege;
 extern int token_has_privilege( struct token *token, struct luid priv );

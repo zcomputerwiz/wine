@@ -1848,25 +1848,31 @@ static int named_pipe_link_name( struct object *obj, struct object_name *name, s
  * docs/B164_BRIDGED_PIPE_ACCESS.md): the request mapped with the pipe type's file mapping, without
  * FILE_CREATE_PIPE_INSTANCE (FILE_APPEND_DATA, which GENERIC_WRITE brings: never checked on a client open, yet granted;
  * a client end cannot make instances), and always with SYNCHRONIZE | FILE_READ_ATTRIBUTES, which every client grant
- * carries; MAXIMUM_ALLOWED gives what the descriptor grants. *granted: the client's grant. token NULL: the caller's */
+ * carries; MAXIMUM_ALLOWED gives what the descriptor grants. The one place of the rule: pipe_client_request shapes a
+ * request on obj (a pipe or a client end) into the access to check, and gives the instance bit to add back once
+ * granted; pipe_client_check (the open) and check_object_access (a client end's handle, B159) both use it */
+unsigned int pipe_client_request( struct object *obj, unsigned int access, unsigned int *instance )
+{
+    unsigned int mapped = map_obj_access( obj, access );
+
+    *instance = (mapped & MAXIMUM_ALLOWED) ? 0 : mapped & FILE_CREATE_PIPE_INSTANCE;
+    return (mapped & ~FILE_CREATE_PIPE_INSTANCE) | SYNCHRONIZE | FILE_READ_ATTRIBUTES;
+}
+
+/* a client open: *granted, the client's grant; token NULL: the caller's */
 static int pipe_client_check( struct token *token, struct named_pipe *pipe, unsigned int access,
                               unsigned int *granted )
 {
     const unsigned int base = SYNCHRONIZE | FILE_READ_ATTRIBUTES;
-    unsigned int mapped = map_obj_access( &pipe->obj, access ), check;
+    unsigned int instance, check = pipe_client_request( &pipe->obj, access, &instance );
 
-    check = (mapped & ~FILE_CREATE_PIPE_INSTANCE) | base;
     if (!check_object_access( token, &pipe->obj, &check )) return 0;
-    if (mapped & MAXIMUM_ALLOWED)
+    if ((check & base) != base)  /* MAXIMUM_ALLOWED without the base rights */
     {
-        if ((check & base) != base)
-        {
-            set_error( STATUS_ACCESS_DENIED );
-            return 0;
-        }
-        *granted = check;
+        set_error( STATUS_ACCESS_DENIED );
+        return 0;
     }
-    else *granted = mapped | base;
+    *granted = check | instance;
     return 1;
 }
 

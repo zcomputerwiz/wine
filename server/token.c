@@ -1995,12 +1995,7 @@ int check_object_access(struct token *token, struct object *obj, unsigned int *a
     if (!sd && elevation_enforced() && object_is_registry_key( obj )) sd = obj->ops->get_sd( obj );
     /* a local pipe client end is checked against its pipe's descriptor (B159), by Windows' client rules (B179):
      * FILE_CREATE_PIPE_INSTANCE is not checked but granted, SYNCHRONIZE | FILE_READ_ATTRIBUTES always are */
-    if (!sd && (sd = pipe_client_sd( obj )))
-    {
-        pipe_instance = map_obj_access( obj, *access ) & FILE_CREATE_PIPE_INSTANCE;
-        if (*access & MAXIMUM_ALLOWED) pipe_instance = 0;
-        *access = (map_obj_access( obj, *access ) & ~FILE_CREATE_PIPE_INSTANCE) | SYNCHRONIZE | FILE_READ_ATTRIBUTES;
-    }
+    if (!sd && (sd = pipe_client_sd( obj ))) *access = pipe_client_request( obj, *access, &pipe_instance );
     if (!sd)
     {
         if (*access & MAXIMUM_ALLOWED) *access = mapping.all;
