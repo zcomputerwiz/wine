@@ -51,6 +51,9 @@
 
 #define X1_DEADLINE       5   /* seconds: a creation or open without an answer fails, as X5's */
 
+struct x_rsync;
+static void note_mutex_owner( thread_id_t tid, struct x_rsync *rs );
+
 static const WCHAR bno_prefix[] = {'\\','B','a','s','e','N','a','m','e','d','O','b','j','e','c','t','s','\\'};
 
 /* ---- session 0: the types of WEX_X_KIND_GLOBAL ---- */
@@ -302,6 +305,7 @@ struct x_ycall
     unsigned int         attributes;
     int                  existed;    /* a creation that opened the existing object */
     int                  is_create;
+    thread_id_t          owned_tid;  /* a mutex created owned: its owner thread here */
     WCHAR               *leaf;
     data_size_t          leaf_len;
     struct wex_x_open    open;
@@ -407,6 +411,8 @@ static void ycall_done( void *ctx, unsigned int status, const struct wex_x_heade
     call->granted = granted.access;
     /* only a creation reports an existing object (ERROR_ALREADY_EXISTS); an open simply succeeds */
     call->existed = call->is_create && !info.created;
+    /* a mutex created owned is its creator's at session 0 (an existing one is not taken, as on Windows) */
+    if (call->owned_tid && info.created) note_mutex_owner( call->owned_tid, call->result );
     ycall_end( call, STATUS_SUCCESS );
     release_object( call );
 }
@@ -495,6 +501,7 @@ static void global_sync_call( unsigned int type, const struct unicode_str *leaf,
     call->attributes = attributes;
     call->existed = 0;
     call->is_create = go->disposition == WEX_X_GLOBAL_CREATE;
+    call->owned_tid = type == WEX_X_TYPE_MUTEX ? go->sync_init : 0;
     call->desc = desc;
     call->desc_size = desc_size;
     call->extra = extra;
@@ -911,4 +918,339 @@ DECL_HANDLER(x_sync_result)
         reply->abandoned = call->reply.abandoned;
     }
     release_object( call );
+}
+
+/* ---- a session's server: waits on stand-ins (docs/SESSION0_CROSS_SERVER.md, "The holder's side of a wait") ---- */
+
+struct x_wcall
+{
+    struct object        obj;        /* its own sync: signaled once session 0 decided */
+    struct list          entry;      /* in pending_wcalls until its thread takes it or ends */
+    struct thread       *thread;     /* the waiting thread (no reference; NULL once it ended) */
+    struct x_peer       *peer;
+    struct timeout_user *retry;      /* the link is being made again: the WAIT is sent once it is back */
+    unsigned int         call;       /* the WAIT's call number once sent, else 0 */
+    unsigned int         status;     /* STATUS_PENDING until decided: the grant or STATUS_CANCELLED */
+    unsigned int         held;       /* STATUS_TIMEOUT or STATUS_USER_APC held back behind the cancel, or 0 */
+    int                  cancel_sent;
+    int                  orphan;     /* nobody will ever signal it: session 0's epoch ended (Q2), or not sent */
+    int                  listed;
+    unsigned int         count;
+    int                  wait_all;
+    obj_handle_t         handles[64];
+    struct x_rsync      *objects[64];
+};
+
+static struct list pending_wcalls = LIST_INIT( pending_wcalls );
+
+/* threads that may own a remote mutex: their end sends ABANDON (one per thread and peer) */
+struct x_mutex_tid
+{
+    struct list          entry;
+    thread_id_t          tid;
+    struct x_rsync      *rs;         /* a mutex stand-in of that peer, for the ABANDON's reference */
+};
+static struct list mutex_tids = LIST_INIT( mutex_tids );
+
+static void wcall_dump( struct object *obj, int verbose );
+static struct object *wcall_get_sync( struct object *obj );
+static int wcall_signaled( struct object *obj, struct wait_queue_entry *entry );
+static void wcall_satisfied( struct object *obj, struct wait_queue_entry *entry );
+static void wcall_destroy( struct object *obj );
+
+static const struct object_ops wcall_ops =
+{
+    .size         = sizeof(struct x_wcall),
+    .type         = &no_type,
+    .dump         = wcall_dump,
+    .add_queue    = add_queue,
+    .remove_queue = remove_queue,
+    .signaled     = wcall_signaled,
+    .satisfied    = wcall_satisfied,
+    .get_sync     = wcall_get_sync,
+    .destroy      = wcall_destroy,
+};
+
+static void wcall_dump( struct object *obj, int verbose )
+{
+    struct x_wcall *wc = (struct x_wcall *)obj;
+    fprintf( stderr, "Remote wait call=%u count=%u status=%08x held=%08x%s\n", wc->call, wc->count, wc->status,
+             wc->held, wc->orphan ? " (orphan)" : "" );
+}
+
+static struct object *wcall_get_sync( struct object *obj )
+{
+    return grab_object( obj );
+}
+
+static int wcall_signaled( struct object *obj, struct wait_queue_entry *entry )
+{
+    struct x_wcall *wc = (struct x_wcall *)obj;
+    return !wc->orphan && wc->status != STATUS_PENDING;
+}
+
+static void wcall_unlist( struct x_wcall *wc )
+{
+    if (!wc->listed) return;
+    wc->listed = 0;
+    list_remove( &wc->entry );
+    release_object( wc );  /* the list's reference (the wait still holds its own) */
+}
+
+/* a thread that got a remote mutex may own it: its end abandons it at session 0 */
+static void note_mutex_owner( thread_id_t tid, struct x_rsync *rs )
+{
+    struct x_mutex_tid *mt;
+
+    LIST_FOR_EACH_ENTRY( mt, &mutex_tids, struct x_mutex_tid, entry )
+        if (mt->tid == tid && mt->rs->held && rs->held && mt->rs->held->peer == rs->held->peer) return;
+    if (!(mt = malloc( sizeof(*mt) ))) return;
+    mt->tid = tid;
+    mt->rs = (struct x_rsync *)grab_object( rs );
+    list_add_tail( &mutex_tids, &mt->entry );
+}
+
+static void wcall_satisfied( struct object *obj, struct wait_queue_entry *entry )
+{
+    struct x_wcall *wc = (struct x_wcall *)obj;
+    struct thread *thread = get_wait_queue_thread( entry );
+    unsigned int status = wc->status, i, index;
+
+    if (status == STATUS_CANCELLED) status = wc->held ? wc->held : STATUS_TIMEOUT;
+    else if (thread)
+    {
+        /* a grant: a mutex in it is now this thread's at session 0 */
+        index = status >= STATUS_ABANDONED_WAIT_0 ? status - STATUS_ABANDONED_WAIT_0 : status;
+        for (i = 0; i < wc->count; i++)
+            if ((wc->wait_all || i == index) && wc->objects[i]->type == WEX_X_TYPE_MUTEX)
+                note_mutex_owner( thread->id, wc->objects[i] );
+    }
+    set_wait_status( entry, status );
+    wc->status = STATUS_PENDING;  /* taken: never satisfies a second wait */
+    wc->orphan = 1;
+    wcall_unlist( wc );
+}
+
+static void wcall_destroy( struct object *obj )
+{
+    struct x_wcall *wc = (struct x_wcall *)obj;
+    unsigned int i;
+
+    if (wc->retry) remove_timeout_user( wc->retry );
+    for (i = 0; i < wc->count; i++) if (wc->objects[i]) release_object( wc->objects[i] );
+}
+
+static void wcall_done( void *ctx, unsigned int status, const struct wex_x_header *reply, const void *body,
+                        size_t body_size )
+{
+    struct x_wcall *wc = ctx;
+
+    if (!reply && status == STATUS_CONNECTION_DISCONNECTED)
+        wc->orphan = 1;  /* session 0's epoch ended: the wait keeps blocking, nobody will signal it (Q2) */
+    else if (wc->status == STATUS_PENDING && !wc->orphan)
+    {
+        wc->status = status;
+        if (wc->thread) wake_up( &wc->obj, 0 );
+        /* a thread that ended sent THREAD_GONE: session 0 gave the grant back itself (G1) */
+    }
+    release_object( wc );  /* the call's reference */
+}
+
+static void wcall_send( void *private )
+{
+    struct x_wcall *wc = private;
+    struct wex_x_wait_req req;
+    unsigned long long refs[64];
+    unsigned int i, status;
+
+    wc->retry = NULL;
+    if (wc->orphan || wc->status != STATUS_PENDING) return;
+    for (i = 0; i < wc->count; i++)
+    {
+        struct x_held *held = wc->objects[i]->held;
+        if (!held || !held->peer)
+        {
+            wc->orphan = 1;  /* session 0 restarted before it was sent */
+            return;
+        }
+        refs[i] = held->id;
+    }
+    memset( &req, 0, sizeof(req) );
+    req.flags = wc->wait_all ? WEX_X_WAIT_ALL : 0;
+    req.count = wc->count;
+    req.tid = wc->thread ? wc->thread->id : 0;
+    grab_object( wc );  /* for the call */
+    status = x_call( wc->peer, WEX_X_WAIT, 0, &req, sizeof(req), NULL, 0, refs, wc->count * sizeof(refs[0]), 0,
+                     wcall_done, wc );
+    if (status == STATUS_PENDING)
+    {
+        wc->call = x_last_call();
+        return;
+    }
+    release_object( wc );
+    if (status == STATUS_CONNECTION_DISCONNECTED)
+        wc->retry = add_timeout_user( -TICKS_PER_SEC / 10, wcall_send, wc );
+    else
+    {
+        wc->status = status;  /* refused (a cap): the wait fails with it */
+        wake_up( &wc->obj, 0 );
+    }
+}
+
+static struct x_wcall *create_wcall( struct object **objects, unsigned int count, const obj_handle_t *handles,
+                                     int wait_all, struct x_peer *peer, int orphan )
+{
+    struct x_wcall *wc;
+    unsigned int i;
+
+    if (!(wc = alloc_object( &wcall_ops ))) return NULL;
+    wc->thread = current;
+    wc->peer = peer;
+    wc->retry = NULL;
+    wc->call = 0;
+    wc->status = STATUS_PENDING;
+    wc->held = 0;
+    wc->cancel_sent = 0;
+    wc->orphan = orphan;
+    wc->listed = 0;
+    wc->count = count;
+    wc->wait_all = wait_all;
+    for (i = 0; i < count; i++)
+    {
+        wc->handles[i] = handles[i];
+        wc->objects[i] = (struct x_rsync *)grab_object( objects[i] );
+    }
+    return wc;
+}
+
+/* wait_on_handles in a session's server: a wait whose objects are stand-ins becomes a wait on one wait call (NULL
+ * when no stand-in is involved; NULL with *error for a wait that cannot be served) */
+struct object *x_wait_route( struct object **objects, unsigned int count, const obj_handle_t *handles, int wait_all,
+                             int flags, unsigned int *error )
+{
+    struct x_peer *peer = NULL;
+    struct x_wcall *wc;
+    unsigned int i, n = 0;
+    int dead = 0;
+
+    *error = 0;
+    for (i = 0; i < count; i++) if (is_x_rsync( objects[i] )) n++;
+    if (!n) return NULL;
+    if (n != count)
+    {
+        /* mixed: wait-all is refused (B204); wait-any is X1's hint loop (step 5) */
+        static int warned;
+        if (!warned++) fprintf( stderr, "x1: FIXME: a wait mixing local and global objects is not supported yet\n" );
+        *error = STATUS_NOT_SUPPORTED;
+        return NULL;
+    }
+    for (i = 0; i < count; i++)
+    {
+        struct x_held *held = ((struct x_rsync *)objects[i])->held;
+        if (!held || !held->peer) dead = 1;
+        else if (!peer) peer = held->peer;
+        else if (peer != held->peer) dead = 1;  /* (one session 0: cannot happen) */
+    }
+    /* the same whole wait selected again (the kernel-APC loop, the loop after a user APC): its pending call */
+    LIST_FOR_EACH_ENTRY( wc, &pending_wcalls, struct x_wcall, entry )
+        if (wc->thread == current && wc->count == count && wc->wait_all == wait_all &&
+            !memcmp( wc->handles, handles, count * sizeof(handles[0]) ))
+            return grab_object( wc );
+    /* a dead stand-in, or a user APC already queued for an alertable wait (it is returned first anyway): no WAIT is
+     * sent, the wait call is an orphan that only the timeout or an APC ends */
+    if (dead || ((flags & SELECT_ALERTABLE) && !list_empty( &current->user_apc )))
+        return (struct object *)create_wcall( objects, count, handles, wait_all, peer, 1 );
+    if (!(wc = create_wcall( objects, count, handles, wait_all, peer, 0 )))
+    {
+        *error = get_error() ? get_error() : STATUS_NO_MEMORY;
+        return NULL;
+    }
+    list_add_tail( &pending_wcalls, &wc->entry );
+    wc->listed = 1;
+    grab_object( wc );  /* the list's reference */
+    wcall_send( wc );
+    if (wc->status != STATUS_PENDING && !wc->call && !wc->retry && !wc->orphan)
+    {
+        /* refused at once (a cap) */
+        *error = wc->status;
+        wcall_unlist( wc );
+        release_object( wc );
+        return NULL;
+    }
+    return &wc->obj;
+}
+
+/* check_wait and thread_timeout, before a timeout or a user APC ends a wait on a wait call: 1 to let it end (the
+ * call is decided, an orphan, or was never sent), 0 to keep waiting while the cancel is answered */
+int x_wait_decided( struct object *obj, unsigned int status )
+{
+    struct x_wcall *wc = (struct x_wcall *)obj;
+    struct wex_x_wait_cancel wcancel;
+
+    if (obj->ops != &wcall_ops || wc->orphan || wc->status != STATUS_PENDING) return 1;
+    if (!wc->call)
+    {
+        /* not sent yet (the link is being made again): withdrawn here */
+        if (wc->retry) remove_timeout_user( wc->retry );
+        wc->retry = NULL;
+        wc->orphan = 1;
+        wcall_unlist( wc );
+        return 1;
+    }
+    if (!wc->held) wc->held = status;
+    if (!wc->cancel_sent)
+    {
+        wc->cancel_sent = 1;
+        wcancel.call = wc->call;
+        wcancel.flags = 0;
+        if (x_call( wc->peer, WEX_X_CANCEL, 0, &wcancel, sizeof(wcancel), NULL, 0, NULL, 0, 0, x_ignore, NULL ) !=
+            STATUS_PENDING)
+        {
+            /* the link is lost: the WAIT is sent again after the relink and the owner decides then; until the
+             * epoch ends the thread waits, as for any pending call */
+            wc->cancel_sent = 0;
+        }
+    }
+    return 0;
+}
+
+/* kill_thread in a session's server: the thread's pending wait calls are withdrawn (G1: a grant already decided is
+ * given back by session 0), and a remote mutex it may own is abandoned */
+void x_thread_end( struct thread *thread )
+{
+    struct x_wcall *wc, *next;
+    struct x_mutex_tid *mt, *mnext;
+    struct wex_x_wait_cancel wcancel;
+    struct wex_x_sync_req sreq;
+
+    LIST_FOR_EACH_ENTRY_SAFE( wc, next, &pending_wcalls, struct x_wcall, entry )
+    {
+        if (wc->thread != thread) continue;
+        wc->thread = NULL;
+        if (wc->call && !wc->orphan && wc->peer)
+        {
+            wcancel.call = wc->call;
+            wcancel.flags = WEX_X_CANCEL_THREAD_GONE;
+            x_call( wc->peer, WEX_X_CANCEL, 0, &wcancel, sizeof(wcancel), NULL, 0, NULL, 0, 0, x_ignore, NULL );
+        }
+        if (wc->retry) remove_timeout_user( wc->retry );
+        wc->retry = NULL;
+        wc->orphan = 1;
+        wcall_unlist( wc );
+    }
+    LIST_FOR_EACH_ENTRY_SAFE( mt, mnext, &mutex_tids, struct x_mutex_tid, entry )
+    {
+        if (mt->tid != thread->id) continue;
+        if (mt->rs->held && mt->rs->held->peer)
+        {
+            memset( &sreq, 0, sizeof(sreq) );
+            sreq.op = WEX_X_SYNC_ABANDON;
+            sreq.tid = thread->id;
+            x_call( mt->rs->held->peer, WEX_X_SYNC, mt->rs->held->id, &sreq, sizeof(sreq), NULL, 0, NULL, 0, 0,
+                    x_ignore, NULL );
+        }
+        list_remove( &mt->entry );
+        release_object( mt->rs );
+        free( mt );
+    }
 }

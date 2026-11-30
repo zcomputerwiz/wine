@@ -1772,6 +1772,14 @@ static unsigned int x_call_ex( struct x_peer *peer, unsigned int type, unsigned 
                                const void *body, size_t body_size, const void *desc, size_t desc_size,
                                const void *extra, size_t extra_size, int raw, int want_fd, x_done_fn done, void *ctx );
 
+static unsigned int last_call_number;
+
+/* X1: the call number of the last x_call that returned STATUS_PENDING (a WAIT's, for its CANCEL) */
+unsigned int x_last_call(void)
+{
+    return last_call_number;
+}
+
 unsigned int x_call( struct x_peer *peer, unsigned int type, unsigned long long ref,
                      const void *body, size_t body_size, const void *desc, size_t desc_size,
                      const void *extra, size_t extra_size, int raw, x_done_fn done, void *ctx )
@@ -1807,6 +1815,7 @@ static unsigned int x_call_ex( struct x_peer *peer, unsigned int type, unsigned 
     if (!(call = malloc( sizeof(*call) ))) return STATUS_NO_MEMORY;
     if (!++peer->next_call) peer->next_call = 1;
     call->call = peer->next_call;
+    last_call_number = call->call;
     call->type = type;
     call->done = done;
     call->ctx = ctx;
