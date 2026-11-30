@@ -39,6 +39,7 @@
 #include "windef.h"
 #include "winternl.h"
 
+#include "file.h"
 #include "handle.h"
 #include "object.h"
 #include "process.h"
