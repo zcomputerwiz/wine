@@ -41,10 +41,10 @@ struct manager
     INT64 next_token;
 };
 
-/* The managers live as long as the process: the list holds a reference on each. They are keyed by thread id and never
- * removed, so a later thread that gets the id of an exited one finds its manager; that is harmless (a manager keeps no
- * state of its thread but the id), and the list grows only with the distinct thread ids that ask. What Windows answers
- * for an exited thread's TryGetForThread is not measured yet; if it is NULL, drop the entry at DLL_THREAD_DETACH. */
+/* The list holds a reference on the manager of each live thread that asked for one. Measured on Windows 11
+ * (WineExplorer tests/uwp/alpc/haptics-exit-probe.c): TryGetForThread returns NULL for a thread that has exited, also
+ * while a caller still holds that thread's manager, so the entry leaves the list at thread exit
+ * (input_haptics_thread_detach); a manager that is still held stays valid until its last Release. */
 static struct list managers = LIST_INIT( managers );
 static CRITICAL_SECTION managers_cs;
 static CRITICAL_SECTION_DEBUG managers_cs_debug =
@@ -87,8 +87,11 @@ static ULONG WINAPI manager_AddRef( IInputHapticsManager *iface )
 static ULONG WINAPI manager_Release( IInputHapticsManager *iface )
 {
     struct manager *impl = impl_from_IInputHapticsManager( iface );
-    /* the list's reference keeps the manager */
-    return InterlockedDecrement( &impl->ref );
+    ULONG ref = InterlockedDecrement( &impl->ref );
+
+    /* while the manager is listed, the list's reference keeps it */
+    if (!ref) free( impl );
+    return ref;
 }
 
 static HRESULT WINAPI manager_GetIids( IInputHapticsManager *iface, ULONG *count, IID **iids )
@@ -219,6 +222,21 @@ static struct manager *find_manager( DWORD thread_id )
     LIST_FOR_EACH_ENTRY( manager, &managers, struct manager, entry )
         if (manager->thread_id == thread_id) return manager;
     return NULL;
+}
+
+/* DLL_THREAD_DETACH: the exiting thread's manager leaves the list */
+void input_haptics_thread_detach( void )
+{
+    struct manager *manager;
+
+    EnterCriticalSection( &managers_cs );
+    if ((manager = find_manager( GetCurrentThreadId() ))) list_remove( &manager->entry );
+    LeaveCriticalSection( &managers_cs );
+    if (manager)
+    {
+        TRACE( "thread %#lx exits: manager %p leaves the list.\n", GetCurrentThreadId(), manager );
+        IInputHapticsManager_Release( &manager->IInputHapticsManager_iface );
+    }
 }
 
 struct statics

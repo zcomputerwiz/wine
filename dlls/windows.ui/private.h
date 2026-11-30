@@ -91,6 +91,7 @@ extern IActivationFactory *fontweights_factory;
 extern IActivationFactory *systemnavigation_factory;
 extern IActivationFactory *fontweights_factory;
 extern IActivationFactory *input_haptics_manager_factory;
+extern void input_haptics_thread_detach( void );
 
 /* event handler lists (dispatcher.c); the caller's critical section protects the list */
 extern HRESULT ui_handler_add( struct list *list, CRITICAL_SECTION *cs, IUnknown *handler, EventRegistrationToken *token );
