@@ -426,6 +426,7 @@ static ULONG WINAPI agile_ref_Release(IAgileReference *iface)
             CoReleaseMarshalData(impl->marshal_stream);
             IStream_Release(impl->marshal_stream);
         }
+        if (impl->ctx) IUnknown_Release(impl->ctx);
         DeleteCriticalSection(&impl->cs);
         free(impl);
     }
@@ -444,7 +445,9 @@ static HRESULT WINAPI marshal_object_in_context(ComCallData *arg)
     struct marshal_context_params *params = (struct marshal_context_params *)arg;
     HRESULT hr;
 
-    hr = marshal_object_in_agile_reference(params->impl, params->iid, params->impl->obj);
+    /* a failed marshal keeps the object, so that a later Resolve (another interface) can try again */
+    if (FAILED(hr = marshal_object_in_agile_reference(params->impl, params->iid, params->impl->obj)))
+        return hr;
     IUnknown_Release(params->impl->obj);
     params->impl->obj = NULL;
     return hr;
@@ -459,6 +462,8 @@ static HRESULT WINAPI agile_ref_Resolve(IAgileReference *iface, REFIID riid, voi
 
     TRACE("(%p, %s, %p)\n", iface, debugstr_guid(riid), obj);
 
+    /* measured on Windows 11: a failed Resolve leaves NULL */
+    *obj = NULL;
     if (impl->is_agile)
         return IUnknown_QueryInterface(impl->obj, riid, obj);
 
@@ -480,10 +485,10 @@ static HRESULT WINAPI agile_ref_Resolve(IAgileReference *iface, REFIID riid, voi
         hr = IContextCallback_ContextCallback(ctx, marshal_object_in_context, (ComCallData *)&params,
                                               &IID_IContextCallback, 5, NULL);
         IContextCallback_Release(ctx);
-        if (FAILED(hr))
+        if (FAILED(hr) || !impl->marshal_stream)
         {
             LeaveCriticalSection(&impl->cs);
-            return hr;
+            return FAILED(hr) ? hr : E_UNEXPECTED;
         }
     }
 
@@ -554,6 +559,8 @@ HRESULT WINAPI RoGetAgileReference(enum AgileReferenceOptions option, REFIID rii
         free( impl );
         return hr;
     }
+    /* the token holds no reference; Resolve calls into the context after the creating thread may have left it */
+    IUnknown_AddRef(impl->ctx);
 
     if (option == AGILEREFERENCE_DELAYEDMARSHAL || impl->is_agile)
     {
@@ -564,6 +571,7 @@ HRESULT WINAPI RoGetAgileReference(enum AgileReferenceOptions option, REFIID rii
     {
         if (FAILED(hr = marshal_object_in_agile_reference(impl, riid, obj)))
         {
+            IUnknown_Release(impl->ctx);
             free(impl);
             return hr;
         }
