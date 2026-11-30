@@ -30,7 +30,7 @@
 /* the link message from a user's server to session 0: header, then the token description; SCM_RIGHTS carries
  * the channel. Session 0 answers with a reply. One message per connection. */
 #define WEX_SESSION0_MAGIC    0x30535857  /* "WXS0" */
-#define WEX_SESSION0_VERSION  11  /* 10: X5; 11: B164, PIPE carries the opener's access */
+#define WEX_SESSION0_VERSION  12  /* 10: X5; 11: B164, PIPE carries the opener's access; 12: X1 */
 #define WEX_SESSION0_MAX_MSG  65536
 
 struct wex_session0_request
@@ -125,6 +125,11 @@ struct wex_session0_order_reply
                                    * struct wex_x_process_info, then the image name) */
 #define WEX_X_READ            11  /* X4: struct wex_x_read_req; reply: the bytes (at most WEX_X_MAX_READ) */
 #define WEX_X_TOKEN           12  /* X4: struct wex_x_token_req; reply: struct wex_x_token_reply, the description */
+#define WEX_X_SYNC            13  /* X1: struct wex_x_sync_req on an event, mutex or semaphore; reply: wex_x_sync_reply */
+#define WEX_X_WAIT            14  /* X1: struct wex_x_wait_req, then count references; reply (when satisfied or
+                                   * cancelled): the wait's status (index, STATUS_ABANDONED_WAIT_0 + index, or
+                                   * STATUS_CANCELLED after a CANCEL whose ref is the WAIT's call number) */
+#define WEX_X_ACK             15  /* X1: holder to owner, no body, no reply: only the low-water mark in status */
 #define WEX_X_REPLY           0x80000000
 
 /* OPEN kinds; the lab build has its counter */
@@ -132,8 +137,11 @@ struct wex_session0_order_reply
                                            * wex_x_global_open, the name, then a creation's descriptor */
 #define WEX_X_KIND_PROCESS    2           /* X3 (M3): the name is a process id (unsigned int); session 0 callers only */
 
-/* X5 (M1, C1): the object types of WEX_X_KIND_GLOBAL, each one entry of the routing's table (X1 adds events) */
+/* X5 (M1, C1): the object types of WEX_X_KIND_GLOBAL, each one entry of the routing's table */
 #define WEX_X_TYPE_SECTION    1
+#define WEX_X_TYPE_EVENT      2           /* X1 */
+#define WEX_X_TYPE_MUTEX      3
+#define WEX_X_TYPE_SEMAPHORE  4
 
 #define WEX_X_GLOBAL_OPEN     0           /* open an existing object */
 #define WEX_X_GLOBAL_CREATE   1           /* create, or open the existing one (create-or-open, as Windows does) */
@@ -147,9 +155,64 @@ struct wex_x_global_open
     unsigned int       sd_len;      /* a creation's security descriptor after the name, or 0 */
     unsigned int       protect;     /* WEX_X_TYPE_SECTION, a creation: the page protection */
     unsigned int       sec_flags;   /* WEX_X_TYPE_SECTION, a creation: SEC_COMMIT or SEC_RESERVE */
-    unsigned int       reserved;
-    unsigned long long size;        /* WEX_X_TYPE_SECTION, a creation: the size */
+    unsigned int       sync_init;   /* X1, a creation: an event's WEX_X_EVENT_* flags; a mutex's owning thread id (0:
+                                     * not owned); a semaphore's initial count */
+    unsigned long long size;        /* WEX_X_TYPE_SECTION, a creation: the size; WEX_X_TYPE_SEMAPHORE: the maximum */
 };
+/* X1: the reply body of an event's, mutex's or semaphore's OPEN, after struct wex_x_granted (no descriptor) */
+struct wex_x_sync_info
+{
+    unsigned int       created;     /* 1: this open created it; 0: it existed (ERROR_ALREADY_EXISTS for a creation) */
+    unsigned int       reserved;
+};
+#define WEX_X_EVENT_SIGNALED  1
+#define WEX_X_EVENT_MANUAL    2
+
+/* X1: an operation on an event, mutex or semaphore reference; tid is the calling thread (a mutex's owner identity
+ * with the link's peer, checked against the peer's id leases) */
+#define WEX_X_SYNC_SET        1
+#define WEX_X_SYNC_RESET      2
+#define WEX_X_SYNC_PULSE      3
+#define WEX_X_SYNC_RELEASE_MUTEX     4
+#define WEX_X_SYNC_RELEASE_SEMAPHORE 5   /* arg: the count */
+#define WEX_X_SYNC_QUERY      6
+#define WEX_X_SYNC_ABANDON    7          /* the holder's thread tid ended: its mutexes are abandoned */
+struct wex_x_sync_req
+{
+    unsigned int       op;
+    unsigned int       arg;
+    unsigned int       tid;
+    unsigned int       reserved;
+};
+struct wex_x_sync_reply
+{
+    unsigned int       prev;        /* the previous state (events) or count (mutex recursion, semaphore) */
+    unsigned int       max;         /* QUERY: a semaphore's maximum; an event's WEX_X_EVENT_MANUAL */
+    unsigned int       owned;       /* QUERY of a mutex: owned by the caller's identity */
+    unsigned int       abandoned;   /* QUERY of a mutex */
+};
+
+/* X1: a wait on references of one owner; refs[count] follow */
+#define WEX_X_WAIT_ALL        1
+struct wex_x_wait_req
+{
+    unsigned int       flags;       /* WEX_X_WAIT_ALL */
+    unsigned int       count;       /* 1..64 */
+    unsigned int       tid;         /* the waiting thread (a mutex's owner identity) */
+    unsigned int       reserved;
+};
+/* X1: the body of a CANCEL of a pending WAIT (a CANCEL without a body ends a subscription) */
+#define WEX_X_CANCEL_THREAD_GONE 1  /* the waiting thread ended: a grant already decided is given back by session 0 */
+#define WEX_X_CANCEL_GIVE_BACK   1  /* the same for a mixed wait that a local object ended (step 5) */
+struct wex_x_wait_cancel
+{
+    unsigned int       call;        /* the WAIT's call number */
+    unsigned int       flags;       /* WEX_X_CANCEL_* */
+};
+/* X1 caps (C2): pending waits are not in the in-flight budget */
+#define WEX_X_MAX_WAITS_PEER     1024
+#define WEX_X_MAX_WAITS_ACCOUNT  4096
+#define WEX_X_MAX_WAIT_OBJECTS   16384
 
 /* X5: the reply body of a section OPEN, after struct wex_x_granted; the reply carries exactly one descriptor
  * (SCM_RIGHTS): the backing (memfd, sealed), read-only for a reference without SECTION_MAP_WRITE */

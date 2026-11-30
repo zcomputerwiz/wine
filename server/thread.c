@@ -60,6 +60,7 @@
 #include "user.h"
 #include "security.h"
 #include "sysrun.h"
+#include "session0.h"
 
 
 /* thread queues */
@@ -77,6 +78,11 @@ struct thread_wait
     abstime_t               when;
     struct timeout_user    *user;
     int                     status;     /* status to return (unless STATUS_PENDING) */
+    /* WineExplorer X1: a wait with no thread, for a waiter in another server */
+    struct remote_owner     remote;     /* the remote waiter's identity */
+    remote_wait_done_fn     remote_done;/* called once when the remote wait is satisfied */
+    void                   *remote_ctx;
+    int                     x_holder;   /* WineExplorer X1: a wait on a session's remote wait call (x_wait_route) */
     struct wait_queue_entry queues[1];
 };
 
@@ -984,6 +990,13 @@ struct thread *get_wait_queue_thread( struct wait_queue_entry *entry )
     return entry->wait->thread;
 }
 
+/* the identity of a remote waiter (WineExplorer X1); only for entries whose thread is NULL */
+const struct remote_owner *get_wait_queue_remote_owner( struct wait_queue_entry *entry )
+{
+    assert( !entry->wait->thread );
+    return &entry->wait->remote;
+}
+
 enum select_opcode get_wait_queue_select_op( struct wait_queue_entry *entry )
 {
     return entry->wait->select;
@@ -1047,15 +1060,11 @@ void reset_sync( struct object *obj )
     obj->ops->signal( obj, 0, 0 );
 }
 
-/* finish waiting */
-static unsigned int end_wait( struct thread *thread, unsigned int status )
+/* finish a wait that is no longer linked to its thread: satisfy the objects if status says so, then free it */
+static unsigned int finish_wait( struct thread_wait *wait, unsigned int status )
 {
-    struct thread_wait *wait = thread->wait;
     struct wait_queue_entry *entry;
     int i;
-
-    assert( wait );
-    thread->wait = wait->next;
 
     if (status < wait->count)  /* wait satisfied, tell it to the objects */
     {
@@ -1084,6 +1093,16 @@ static unsigned int end_wait( struct thread *thread, unsigned int status )
     return status;
 }
 
+/* finish waiting */
+static unsigned int end_wait( struct thread *thread, unsigned int status )
+{
+    struct thread_wait *wait = thread->wait;
+
+    assert( wait );
+    thread->wait = wait->next;
+    return finish_wait( wait, status );
+}
+
 /* build the thread wait structure */
 static int wait_on( const union select_op *select_op, unsigned int count, struct object *objects[],
                     int flags, abstime_t when )
@@ -1102,6 +1121,8 @@ static int wait_on( const union select_op *select_op, unsigned int count, struct
     wait->user    = NULL;
     wait->when = when;
     wait->abandoned = 0;
+    wait->remote_done = NULL;
+    wait->x_holder = 0;
     current->wait = wait;
 
     for (i = 0, entry = wait->queues; i < count; i++, entry++)
@@ -1134,32 +1155,37 @@ static int wait_on_handles( const union select_op *select_op, unsigned int count
         if (!(objects[i] = get_handle_obj( current->process, handles[i], SYNCHRONIZE, NULL )))
             break;
 
+    /* WineExplorer X1: in a session, a wait on stand-ins for session 0's objects is a wait on one remote wait call */
+    if (i == count && session0_client)
+    {
+        unsigned int error;
+        struct object *route = x_wait_route( objects, count, handles, select_op->op == SELECT_WAIT_ALL, flags, &error );
+
+        if (route || error)
+        {
+            while (i > 0) release_object( objects[--i] );
+            if (!route)
+            {
+                set_error( error );
+                return 0;
+            }
+            if ((ret = wait_on( select_op, 1, &route, flags, when ))) current->wait->x_holder = 1;
+            release_object( route );
+            return ret;
+        }
+    }
+
     if (i == count) ret = wait_on( select_op, count, objects, flags, when );
 
     while (i > 0) release_object( objects[--i] );
     return ret;
 }
 
-/* check if the thread waiting condition is satisfied */
-static int check_wait( struct thread *thread )
+/* check the objects of a wait: the index to satisfy, STATUS_WAIT_0 for a wait-all, or -1 */
+static int check_wait_objects( struct thread_wait *wait )
 {
-    int i;
-    struct thread_wait *wait = thread->wait;
     struct wait_queue_entry *entry;
-
-    assert( wait );
-
-    if ((wait->flags & SELECT_INTERRUPTIBLE) && !list_empty( &thread->system_apc ))
-        return STATUS_KERNEL_APC;
-
-    if ((wait->flags & SELECT_COOPERATIVE_SUSPEND) && thread->context)
-    {
-        thread->context->cooperative = 1;
-        return STATUS_THREAD_WAS_SUSPENDED;
-    }
-
-    /* Suspended threads may not acquire locks, but they can run system APCs */
-    if (is_thread_suspended( thread )) return -1;
+    int i;
 
     if (wait->select == SELECT_WAIT_ALL)
     {
@@ -1175,11 +1201,38 @@ static int check_wait( struct thread *thread )
         for (i = 0, entry = wait->queues; i < wait->count; i++, entry++)
             if (object_sync_signaled( entry->obj, entry )) return i;
     }
-
-    if ((wait->flags & SELECT_ALERTABLE) && !list_empty(&thread->user_apc)) return STATUS_USER_APC;
-    if (wait->when >= 0 && wait->when <= current_time) return STATUS_TIMEOUT;
-    if (wait->when < 0 && -wait->when <= monotonic_time) return STATUS_TIMEOUT;
     return -1;
+}
+
+/* check if the thread waiting condition is satisfied */
+static int check_wait( struct thread *thread )
+{
+    struct thread_wait *wait = thread->wait;
+    int ret;
+
+    assert( wait );
+
+    if ((wait->flags & SELECT_INTERRUPTIBLE) && !list_empty( &thread->system_apc ))
+        return STATUS_KERNEL_APC;
+
+    if ((wait->flags & SELECT_COOPERATIVE_SUSPEND) && thread->context)
+    {
+        thread->context->cooperative = 1;
+        return STATUS_THREAD_WAS_SUSPENDED;
+    }
+
+    /* Suspended threads may not acquire locks, but they can run system APCs */
+    if (is_thread_suspended( thread )) return -1;
+
+    if ((ret = check_wait_objects( wait )) != -1) return ret;
+
+    if ((wait->flags & SELECT_ALERTABLE) && !list_empty(&thread->user_apc)) ret = STATUS_USER_APC;
+    else if (wait->when >= 0 && wait->when <= current_time) ret = STATUS_TIMEOUT;
+    else if (wait->when < 0 && -wait->when <= monotonic_time) ret = STATUS_TIMEOUT;
+    else return -1;
+    /* WineExplorer X1: a remote wait call is cancelled first; session 0's answer decides (the grant wins) */
+    if (wait->x_holder && !x_wait_decided( wait->queues[0].obj, ret )) return -1;
+    return ret;
 }
 
 /* send the wakeup signal to a thread */
@@ -1270,6 +1323,8 @@ static void thread_timeout( void *ptr )
     wait->user = NULL;
     if (thread->wait != wait) return; /* not the top-level wait, ignore it */
     if (is_thread_suspended( thread )) return;  /* suspended, ignore it */
+    /* WineExplorer X1: a remote wait call is cancelled first; session 0's answer ends the wait */
+    if (wait->x_holder && !x_wait_decided( wait->queues[0].obj, STATUS_TIMEOUT )) return;
 
     if (debug_level) fprintf( stderr, "%04x: *wakeup* signaled=TIMEOUT\n", thread->id );
     end_wait( thread, STATUS_TIMEOUT );
@@ -1389,6 +1444,80 @@ int is_obj_signaled( struct object *obj )
     return signaled;
 }
 
+/* WineExplorer X1: waits whose waiter is in another server (server/xsync.c). Such a wait has no thread,
+ * no timeout and no APCs: the waiter's own server keeps those and cancels the wait. It uses the same
+ * check_wait_objects() and finish_wait() as a thread's wait, so a remote waiter is one more waiter in
+ * the objects' queues: wait-all, one winner per wait-any, PulseEvent and abandonment stay Wine's own. */
+
+/* start a remote wait; returns its final status if it is satisfied at once or fails (the wait is then
+ * gone), or STATUS_PENDING with *ret set, and done() is called once when it is satisfied later */
+unsigned int remote_wait_start( struct object *objects[], unsigned int count, int wait_all,
+                                const struct remote_owner *owner, remote_wait_done_fn done, void *ctx,
+                                struct thread_wait **ret )
+{
+    struct thread_wait *wait;
+    struct wait_queue_entry *entry;
+    unsigned int i;
+    int status;
+
+    *ret = NULL;
+    /* in-process syncs are signaled without wake_up(), so a remote waiter would never see them */
+    if (get_inproc_device_fd() >= 0) return STATUS_NOT_SUPPORTED;
+    if (!count || count > MAXIMUM_WAIT_OBJECTS) return STATUS_INVALID_PARAMETER;
+    /* only these types' callbacks know a waiter without a thread; others would dereference it */
+    for (i = 0; i < count; i++)
+    {
+        const struct type_descr *type = objects[i]->ops->type;
+        if (type != &event_type && type != &mutex_type && type != &semaphore_type)
+            return STATUS_OBJECT_TYPE_MISMATCH;
+    }
+    if (!(wait = mem_alloc( FIELD_OFFSET(struct thread_wait, queues[count]) ))) return STATUS_NO_MEMORY;
+    memset( wait, 0, FIELD_OFFSET(struct thread_wait, queues) );
+    wait->select      = wait_all ? SELECT_WAIT_ALL : SELECT_WAIT;
+    wait->when        = TIMEOUT_INFINITE;
+    wait->remote      = *owner;
+    wait->remote_done = done;
+    wait->remote_ctx  = ctx;
+
+    for (i = 0, entry = wait->queues; i < count; i++, entry++)
+    {
+        entry->wait = wait;
+        if (!object_sync_add_queue( objects[i], entry )) return finish_wait( wait, get_error() );
+        entry->obj = grab_object( objects[i] );
+        wait->count = i + 1;
+    }
+
+    if ((status = check_wait_objects( wait )) != -1) return finish_wait( wait, status );
+    *ret = wait;
+    return STATUS_PENDING;
+}
+
+static int in_remote_done;  /* inside a done() callback, see thread.h */
+
+/* withdraw a remote wait that has not been satisfied (its done() was not called) */
+void remote_wait_cancel( struct thread_wait *wait )
+{
+    assert( !wait->thread );
+    assert( !in_remote_done );
+    finish_wait( wait, STATUS_CANCELLED );
+}
+
+/* attempt to satisfy a remote wait; same return values as wake_thread() */
+static int wake_remote_wait( struct thread_wait *wait )
+{
+    remote_wait_done_fn done = wait->remote_done;
+    void *ctx = wait->remote_ctx;
+    int status;
+
+    if ((status = check_wait_objects( wait )) == -1) return 0;
+    status = finish_wait( wait, status );
+    /* called from wake_up()'s walk of an object's queue: done() only records the status (thread.h) */
+    in_remote_done = 1;
+    done( ctx, status );
+    in_remote_done = 0;
+    return 1;
+}
+
 /* attempt to wake threads sleeping on the object wait queue */
 void wake_up( struct object *obj, int max )
 {
@@ -1398,7 +1527,8 @@ void wake_up( struct object *obj, int max )
     LIST_FOR_EACH( ptr, &obj->wait_queue )
     {
         struct wait_queue_entry *entry = LIST_ENTRY( ptr, struct wait_queue_entry, entry );
-        if (!(ret = wake_thread( get_wait_queue_thread( entry )))) continue;
+        struct thread *thread = get_wait_queue_thread( entry );
+        if (!(ret = thread ? wake_thread( thread ) : wake_remote_wait( entry->wait ))) continue;
         if (ret > 0 && max && !--max) break;
         /* restart at the head of the list since a wake up can change the object wait queue */
         ptr = &obj->wait_queue;
@@ -1631,6 +1761,7 @@ void kill_thread( struct thread *thread, int violent_death )
     }
     kill_console_processes( thread, 0 );
     abandon_mutexes( thread );
+    if (session0_client) x_thread_end( thread );  /* WineExplorer X1: its remote waits and mutexes */
     signal_sync( thread->sync );
     if (violent_death) send_thread_signal( thread, SIGQUIT );
     cleanup_thread( thread );

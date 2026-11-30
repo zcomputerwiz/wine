@@ -71,6 +71,7 @@
 #include "wine/server.h"
 #include "wine/debug.h"
 #include "unix_private.h"
+#include "wine/wex_session0.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(sync);
 
@@ -959,6 +960,49 @@ done:
 }
 
 
+static NTSTATUS global_object_result( HANDLE *handle );
+
+/* WineExplorer X1: an operation on a session's stand-in for a Global event, mutex or semaphore of session 0's, after
+ * the ordinary request answered STATUS_OBJECT_TYPE_MISMATCH (which it still answers for anything else) */
+struct remote_sync_result
+{
+    unsigned int prev, max, owned, abandoned;
+};
+
+static NTSTATUS remote_sync_op( HANDLE handle, unsigned int op, unsigned int arg, struct remote_sync_result *res )
+{
+    HANDLE call = 0;
+    NTSTATUS status;
+
+    SERVER_START_REQ( x_sync_call )
+    {
+        req->handle = wine_server_obj_handle( handle );
+        req->op     = op;
+        req->arg    = arg;
+        status = wine_server_call( req );
+        call = wine_server_ptr_handle( reply->call );
+    }
+    SERVER_END_REQ;
+    if (status != STATUS_PENDING) return status;
+    if (!(status = NtWaitForSingleObject( call, FALSE, NULL )))
+    {
+        SERVER_START_REQ( x_sync_result )
+        {
+            req->call = wine_server_obj_handle( call );
+            if (!(status = wine_server_call( req )))
+            {
+                res->prev      = reply->prev;
+                res->max       = reply->max;
+                res->owned     = reply->owned;
+                res->abandoned = reply->abandoned;
+            }
+        }
+        SERVER_END_REQ;
+    }
+    NtClose( call );
+    return status;
+}
+
 /******************************************************************************
  *              NtCreateSemaphore (NTDLL.@)
  */
@@ -986,6 +1030,8 @@ NTSTATUS WINAPI NtCreateSemaphore( HANDLE *handle, ACCESS_MASK access, const OBJ
         *handle = wine_server_ptr_handle( reply->handle );
     }
     SERVER_END_REQ;
+    /* WineExplorer X1: a Global\ name in a session is session 0's (the call, as for sections) */
+    if (ret == STATUS_PENDING) ret = global_object_result( handle );
 
     free( objattr );
     return ret;
@@ -1015,6 +1061,8 @@ NTSTATUS WINAPI NtOpenSemaphore( HANDLE *handle, ACCESS_MASK access, const OBJEC
         *handle = wine_server_ptr_handle( reply->handle );
     }
     SERVER_END_REQ;
+    /* WineExplorer X1: a Global\ name in a session is session 0's (the call, as for sections) */
+    if (ret == STATUS_PENDING) ret = global_object_result( handle );
     return ret;
 }
 
@@ -1055,6 +1103,16 @@ NTSTATUS WINAPI NtQuerySemaphore( HANDLE handle, SEMAPHORE_INFORMATION_CLASS cla
         }
     }
     SERVER_END_REQ;
+    if (ret == STATUS_OBJECT_TYPE_MISMATCH)  /* WineExplorer X1: a stand-in for a Global object of session 0 */
+    {
+        struct remote_sync_result res;
+        if (!(ret = remote_sync_op( handle, WEX_X_SYNC_QUERY, 0, &res )))
+        {
+            out->CurrentCount = res.prev;
+            out->MaximumCount = res.max;
+            if (ret_len) *ret_len = sizeof(SEMAPHORE_BASIC_INFORMATION);
+        }
+    }
     return ret;
 }
 
@@ -1084,6 +1142,12 @@ NTSTATUS WINAPI NtReleaseSemaphore( HANDLE handle, LONG count, ULONG *previous )
         }
     }
     SERVER_END_REQ;
+    if (ret == STATUS_OBJECT_TYPE_MISMATCH)  /* WineExplorer X1: a stand-in for a Global object of session 0 */
+    {
+        struct remote_sync_result res;
+        if (!(ret = remote_sync_op( handle, WEX_X_SYNC_RELEASE_SEMAPHORE, count, &res )) && previous)
+            *previous = res.prev;
+    }
     return ret;
 }
 
@@ -1115,6 +1179,8 @@ NTSTATUS WINAPI NtCreateEvent( HANDLE *handle, ACCESS_MASK access, const OBJECT_
         *handle = wine_server_ptr_handle( reply->handle );
     }
     SERVER_END_REQ;
+    /* WineExplorer X1: a Global\ name in a session is session 0's (the call, as for sections) */
+    if (ret == STATUS_PENDING) ret = global_object_result( handle );
 
     free( objattr );
     return ret;
@@ -1144,6 +1210,8 @@ NTSTATUS WINAPI NtOpenEvent( HANDLE *handle, ACCESS_MASK access, const OBJECT_AT
         *handle = wine_server_ptr_handle( reply->handle );
     }
     SERVER_END_REQ;
+    /* WineExplorer X1: a Global\ name in a session is session 0's (the call, as for sections) */
+    if (ret == STATUS_PENDING) ret = global_object_result( handle );
     return ret;
 }
 
@@ -1168,6 +1236,11 @@ NTSTATUS WINAPI NtSetEvent( HANDLE handle, LONG *prev_state )
         if (!ret && prev_state) *prev_state = reply->state;
     }
     SERVER_END_REQ;
+    if (ret == STATUS_OBJECT_TYPE_MISMATCH)  /* WineExplorer X1: a stand-in for a Global object of session 0 */
+    {
+        struct remote_sync_result res;
+        if (!(ret = remote_sync_op( handle, WEX_X_SYNC_SET, 0, &res )) && prev_state) *prev_state = res.prev;
+    }
     return ret;
 }
 
@@ -1201,6 +1274,11 @@ NTSTATUS WINAPI NtResetEvent( HANDLE handle, LONG *prev_state )
         if (!ret && prev_state) *prev_state = reply->state;
     }
     SERVER_END_REQ;
+    if (ret == STATUS_OBJECT_TYPE_MISMATCH)  /* WineExplorer X1: a stand-in for a Global object of session 0 */
+    {
+        struct remote_sync_result res;
+        if (!(ret = remote_sync_op( handle, WEX_X_SYNC_RESET, 0, &res )) && prev_state) *prev_state = res.prev;
+    }
     return ret;
 }
 
@@ -1235,6 +1313,11 @@ NTSTATUS WINAPI NtPulseEvent( HANDLE handle, LONG *prev_state )
         if (!ret && prev_state) *prev_state = reply->state;
     }
     SERVER_END_REQ;
+    if (ret == STATUS_OBJECT_TYPE_MISMATCH)  /* WineExplorer X1: a stand-in for a Global object of session 0 */
+    {
+        struct remote_sync_result res;
+        if (!(ret = remote_sync_op( handle, WEX_X_SYNC_PULSE, 0, &res )) && prev_state) *prev_state = res.prev;
+    }
     return ret;
 }
 
@@ -1275,6 +1358,16 @@ NTSTATUS WINAPI NtQueryEvent( HANDLE handle, EVENT_INFORMATION_CLASS class,
         }
     }
     SERVER_END_REQ;
+    if (ret == STATUS_OBJECT_TYPE_MISMATCH)  /* WineExplorer X1: a stand-in for a Global object of session 0 */
+    {
+        struct remote_sync_result res;
+        if (!(ret = remote_sync_op( handle, WEX_X_SYNC_QUERY, 0, &res )))
+        {
+            out->EventType  = res.max ? NotificationEvent : SynchronizationEvent;
+            out->EventState = res.prev;
+            if (ret_len) *ret_len = sizeof(EVENT_BASIC_INFORMATION);
+        }
+    }
     return ret;
 }
 
@@ -1304,6 +1397,8 @@ NTSTATUS WINAPI NtCreateMutant( HANDLE *handle, ACCESS_MASK access, const OBJECT
         *handle = wine_server_ptr_handle( reply->handle );
     }
     SERVER_END_REQ;
+    /* WineExplorer X1: a Global\ name in a session is session 0's (the call, as for sections) */
+    if (ret == STATUS_PENDING) ret = global_object_result( handle );
 
     free( objattr );
     return ret;
@@ -1333,6 +1428,8 @@ NTSTATUS WINAPI NtOpenMutant( HANDLE *handle, ACCESS_MASK access, const OBJECT_A
         *handle = wine_server_ptr_handle( reply->handle );
     }
     SERVER_END_REQ;
+    /* WineExplorer X1: a Global\ name in a session is session 0's (the call, as for sections) */
+    if (ret == STATUS_PENDING) ret = global_object_result( handle );
     return ret;
 }
 
@@ -1356,6 +1453,12 @@ NTSTATUS WINAPI NtReleaseMutant( HANDLE handle, LONG *prev_count )
         if (prev_count) *prev_count = 1 - reply->prev_count;
     }
     SERVER_END_REQ;
+    if (ret == STATUS_OBJECT_TYPE_MISMATCH)  /* WineExplorer X1: a stand-in for a Global object of session 0 */
+    {
+        struct remote_sync_result res;
+        if (!(ret = remote_sync_op( handle, WEX_X_SYNC_RELEASE_MUTEX, 0, &res )) && prev_count)
+            *prev_count = 1 - res.prev;
+    }
     return ret;
 }
 
@@ -1397,6 +1500,17 @@ NTSTATUS WINAPI NtQueryMutant( HANDLE handle, MUTANT_INFORMATION_CLASS class,
         }
     }
     SERVER_END_REQ;
+    if (ret == STATUS_OBJECT_TYPE_MISMATCH)  /* WineExplorer X1: a stand-in for a Global object of session 0 */
+    {
+        struct remote_sync_result res;
+        if (!(ret = remote_sync_op( handle, WEX_X_SYNC_QUERY, 0, &res )))
+        {
+            out->CurrentCount   = 1 - res.prev;
+            out->OwnedByCaller  = res.owned;
+            out->AbandonedState = res.abandoned;
+            if (ret_len) *ret_len = sizeof(MUTANT_BASIC_INFORMATION);
+        }
+    }
     return ret;
 }
 

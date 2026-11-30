@@ -71,6 +71,8 @@ struct x_account
     unsigned int        refs;      /* references issued to this account's peers */
     unsigned int        subs;      /* their subscriptions */
     size_t              queued;    /* bytes queued for its connections */
+    unsigned int        waits;     /* X1: pending waits of its peers (the owner) or its calls (a holder) */
+    unsigned int        wait_objects; /* X1: the objects in the owner's pending waits */
     unsigned int        logged;    /* a bit per cap: logged at half, not yet under a quarter again */
 };
 
@@ -99,6 +101,7 @@ struct x_call
     void               *ctx;
     struct x_qframe    *frame;       /* the request as sent */
     int                 want_fd;     /* X5: its reply may carry one descriptor (x_call_fd) */
+    int                 is_wait;     /* X1: a WEX_X_WAIT, outside the in-flight budget and the low-water mark */
 };
 
 /* X5: the descriptor of the reply whose done function is running (x_reply_take_fd), or -1 */
@@ -116,6 +119,11 @@ struct x_cached
     unsigned int              type;
     unsigned long long        ref;
     struct wex_x_granted      granted;     /* OPEN's body */
+    unsigned int              status;      /* X1, SYNC: its status (a failure is not run again either) */
+    struct wex_x_sync_reply   sync;        /* X1, SYNC: its body */
+    struct object           **wait_back;   /* X1, WAIT: the objects its grant took (given back if undelivered) */
+    unsigned int              wait_back_count;
+    unsigned int              wait_tid;    /* X1, WAIT: the waiting thread */
     int                       created;     /* OPEN: it created the object (X5's reply says so again) */
     struct object            *give_back;   /* TRY: the object taken */
     const struct x_kind_ops  *ops;
@@ -159,6 +167,9 @@ struct x_peer
     struct list           cached;    /* struct x_cached: replies the peer may ask for again */
     unsigned int          cached_count;
     unsigned int          stray;     /* replies to no call of ours, and other frames dropped */
+    struct list           waits;     /* X1, the owner: struct x_pwait, the peer's pending waits */
+    unsigned int          wait_count;
+    unsigned int          wait_calls; /* X1, a holder: its WEX_X_WAIT calls to the peer */
 };
 
 struct x_ref
@@ -192,6 +203,8 @@ struct list x_all_held = LIST_INIT( x_all_held );
 static void x_serve( struct x_conn *conn, const struct wex_x_header *hdr, const char *body, size_t size );
 static void x_unstall( struct x_account *account );
 static struct x_ref *x_ref_lookup( struct x_peer *peer, unsigned long long id );
+static void x_give_back_grant( struct x_peer *peer, unsigned int tid, struct object **objects, unsigned int count,
+                               int wait_all, unsigned int status );
 
 /* ---- randomness, epochs ---- */
 
@@ -453,8 +466,15 @@ static void x_reply_fd( struct x_conn *conn, const struct wex_x_header *req, uns
 
 static void x_cached_free( struct x_peer *peer, struct x_cached *c, int delivered )
 {
+    unsigned int i;
+
     list_remove( &c->entry );
     peer->cached_count--;
+    if (!delivered && c->wait_back_count)
+        x_give_back_grant( peer, c->wait_tid, c->wait_back, c->wait_back_count, 1,
+                           c->status >= STATUS_ABANDONED_WAIT_0 ? STATUS_ABANDONED_WAIT_0 : STATUS_WAIT_0 );
+    for (i = 0; i < c->wait_back_count; i++) release_object( c->wait_back[i] );
+    free( c->wait_back );
     if (c->give_back)
     {
         if (!delivered) c->ops->give_back( c->give_back );
@@ -469,7 +489,20 @@ static void x_cache_ack( struct x_peer *peer, unsigned int low )
     struct x_cached *c, *next;
 
     LIST_FOR_EACH_ENTRY_SAFE( c, next, &peer->cached, struct x_cached, entry )
-        if ((int)(c->call - low) < 0) x_cached_free( peer, c, 1 );
+        if (c->type != WEX_X_WAIT && (int)(c->call - low) < 0) x_cached_free( peer, c, 1 );
+}
+
+/* X1: the holder got the reply of its WAIT call */
+static void x_cache_ack_wait( struct x_peer *peer, unsigned int call )
+{
+    struct x_cached *c;
+
+    LIST_FOR_EACH_ENTRY( c, &peer->cached, struct x_cached, entry )
+        if (c->type == WEX_X_WAIT && c->call == call)
+        {
+            x_cached_free( peer, c, 1 );
+            return;
+        }
 }
 
 static void x_cache_add( struct x_peer *peer, const struct wex_x_header *req, unsigned long long ref,
@@ -504,6 +537,16 @@ static int x_cache_replay( struct x_conn *conn, const struct wex_x_header *req )
     LIST_FOR_EACH_ENTRY( c, &conn->peer->cached, struct x_cached, entry )
     {
         if (c->call != req->call || c->type != req->type) continue;
+        if (req->type == WEX_X_WAIT)  /* X1: a wait's answer, sent again; its grant is never taken twice */
+        {
+            x_reply( conn, req, c->status, 0, NULL, 0 );
+            return 1;
+        }
+        if (req->type == WEX_X_SYNC)  /* X1: an operation is never done twice */
+        {
+            x_reply( conn, req, c->status, c->ref, c->status ? NULL : &c->sync, c->status ? 0 : sizeof(c->sync) );
+            return 1;
+        }
         if (req->type == WEX_X_OPEN)
         {
             /* X5: the kind's part of the reply (and its descriptor) made again from the reference's object */
@@ -618,6 +661,275 @@ static void x_ref_free( struct x_ref *ref )
     free( ref );
 }
 
+/* ---- X1, the owner: pending waits (docs/SESSION0_CROSS_SERVER.md, "Waits at session 0") ---- */
+
+struct x_pwait
+{
+    struct list           entry;      /* in the peer's waits */
+    struct x_peer        *peer;
+    unsigned int          call;       /* the holder's call number */
+    struct thread_wait   *wait;       /* while it waits */
+    struct timeout_user  *timer;      /* the reply, queued by done() (R2: done() only records) */
+    unsigned int          status;
+    unsigned int          count;
+    unsigned int          wait_all;
+    unsigned int          tid;        /* the waiting thread (a mutex's owner identity with the peer) */
+    struct object        *objects[64];
+};
+
+static unsigned int x_low_water( struct x_peer *peer );
+
+/* X1's lab hooks, set only by the lab build's control socket (wex_x0lab.c, "x1 ..."; 0 otherwise, as X0's
+ * x_set_defer): a decided wait's reply held this long (to race it); after a wait's reply the peer's references to its
+ * objects go (R2: an object whose last reference goes then survived wake_up); the WAITs served (a kernel APC sends no
+ * second one) */
+unsigned int x1lab_reply_delay_ms;
+int x1lab_lastref;
+unsigned int x1lab_waits_served;
+
+/* the holder's acknowledgement of a WAIT's reply (WEX_X_ACK, never answered) */
+static void x_send_ack( struct x_peer *peer, unsigned int call )
+{
+    struct x_qframe *q;
+
+    if (!peer->conn || !(q = x_build( WEX_X_ACK, 0, x_low_water( peer ), call, NULL, 0, NULL, 0, NULL, 0, 0 ))) return;
+    x_transmit( peer->conn, q );
+}
+
+static void x_pwait_uncount( struct x_pwait *pw )
+{
+    list_remove( &pw->entry );
+    pw->peer->wait_count--;
+    pw->peer->account->waits--;
+    pw->peer->account->wait_objects -= pw->count;
+}
+
+/* the wait is gone without a reply (its peer's epoch ended): withdrawn if it still waits */
+static void x_pwait_free( struct x_pwait *pw, int cancel )
+{
+    unsigned int i;
+
+    if (pw->wait && cancel) remote_wait_cancel( pw->wait );
+    if (pw->timer)
+    {
+        /* satisfied, its reply not sent yet: the grant goes back by the objects' own rules */
+        remove_timeout_user( pw->timer );
+        x_give_back_grant( pw->peer, pw->tid, pw->objects, pw->count, pw->wait_all, pw->status );
+    }
+    x_pwait_uncount( pw );
+    for (i = 0; i < pw->count; i++) release_object( pw->objects[i] );
+    free( pw );
+}
+
+/* send the reply of a satisfied or cancelled wait (from its timer: never inside wake_up, R2), cache it until the holder
+ * acknowledges it */
+static void x_pwait_reply( void *private )
+{
+    struct x_pwait *pw = private;
+    struct x_peer *peer = pw->peer;
+    struct wex_x_header hdr;
+    struct x_cached *c;
+    unsigned int i, index;
+
+    pw->timer = NULL;
+    memset( &hdr, 0, sizeof(hdr) );
+    hdr.type = WEX_X_WAIT;
+    hdr.call = pw->call;
+    if ((c = calloc( 1, sizeof(*c) )))
+    {
+        c->call = pw->call;
+        c->type = WEX_X_WAIT;
+        c->status = pw->status;
+        c->wait_tid = pw->tid;
+        /* what the grant took, given back if the peer's epoch ends before it acknowledges the reply */
+        index = pw->status >= STATUS_ABANDONED_WAIT_0 ? pw->status - STATUS_ABANDONED_WAIT_0 : pw->status;
+        if (pw->status != STATUS_CANCELLED && index < pw->count)
+        {
+            unsigned int n = pw->wait_all ? pw->count : 1;
+            if ((c->wait_back = malloc( n * sizeof(*c->wait_back) )))
+            {
+                if (pw->wait_all) for (i = 0; i < n; i++) c->wait_back[i] = grab_object( pw->objects[i] );
+                else c->wait_back[0] = grab_object( pw->objects[index] );
+                c->wait_back_count = n;
+            }
+        }
+        if (peer->cached_count >= X_MAX_CACHED)
+            x_cached_free( peer, LIST_ENTRY( list_head( &peer->cached ), struct x_cached, entry ), 1 );
+        list_add_tail( &peer->cached, &c->entry );
+        peer->cached_count++;
+    }
+    if (peer->conn) x_reply( peer->conn, &hdr, pw->status, 0, NULL, 0 );
+    /* without a link: the holder sends the WAIT again after the relink and gets the cached reply */
+    x_pwait_uncount( pw );
+    if (x1lab_lastref)
+    {
+        struct x_ref *ref, *rnext;
+        for (i = 0; i < pw->count; i++)
+        {
+            LIST_FOR_EACH_ENTRY_SAFE( ref, rnext, &peer->refs, struct x_ref, peer_entry )
+                if (ref->obj == pw->objects[i]) x_ref_free( ref );
+            /* the cache's give-back copies hold none for a delivered grant; the wait's own is the last */
+            fprintf( stderr, "x1lab: after the reply, object %u has %u references (the wait's, the cached grant's until the ACK)\n",
+                     i, pw->objects[i]->refcount );
+        }
+    }
+    for (i = 0; i < pw->count; i++) release_object( pw->objects[i] );
+    free( pw );
+}
+
+/* remote_wait_start's done(): inside wake_up, so only the status is recorded and the reply queued (R2) */
+static void x_pwait_done( void *ctx, unsigned int status )
+{
+    struct x_pwait *pw = ctx;
+
+    timeout_t when = 0;
+
+    pw->wait = NULL;
+    pw->status = status;
+    if (x1lab_reply_delay_ms) when = -(timeout_t)x1lab_reply_delay_ms * 10000;
+    pw->timer = add_timeout_user( when, x_pwait_reply, pw );
+    if (!pw->timer) fprintf( stderr, "x1: no timer for a wait's reply (call %u)\n", pw->call );
+}
+
+/* give back one object a grant took: a mutex is released once as the waiting identity (the thread never got it) */
+static void x_give_back_one( struct x_peer *peer, unsigned int tid, struct object *obj, int abandoned )
+{
+    struct remote_owner owner = { peer, tid };
+
+    /* A1: an abandoned mutex's grant took the abandonment: it goes back abandoned */
+    if (obj->ops->type == &mutex_type) remote_mutex_give_back( obj, &owner, abandoned );
+    else x_sync_give_back( obj );
+}
+
+/* the objects a decided wait's grant took (status: an index, or STATUS_ABANDONED_WAIT_0 + index), given back */
+static void x_give_back_grant( struct x_peer *peer, unsigned int tid, struct object **objects, unsigned int count,
+                               int wait_all, unsigned int status )
+{
+    unsigned int i, index = status >= STATUS_ABANDONED_WAIT_0 ? status - STATUS_ABANDONED_WAIT_0 : status;
+
+    int abandoned = status >= STATUS_ABANDONED_WAIT_0;
+
+    if (status == STATUS_CANCELLED || index >= count) return;
+    /* (a wait-all reports one abandoned mark for the whole wait, not which mutex: each of its mutexes goes back
+     * abandoned then, a rare over-report on a thread's end or a peer's) */
+    if (wait_all) for (i = 0; i < count; i++) x_give_back_one( peer, tid, objects[i], abandoned );
+    else x_give_back_one( peer, tid, objects[index], abandoned );
+}
+
+/* the holder's CANCEL: a wait still waiting is withdrawn and answers STATUS_CANCELLED; one already satisfied keeps
+ * its grant (its reply is queued or sent), unless the waiting thread is gone (G1): then session 0 gives the grant back
+ * itself, here, and the reply says STATUS_CANCELLED (a thread that ends while waiting consumes nothing, as on
+ * Windows) */
+static void x_pwait_cancel( struct x_pwait *pw, int thread_gone )
+{
+    if (!pw->wait)
+    {
+        if (!thread_gone || !pw->timer || pw->status == STATUS_CANCELLED) return;
+        x_give_back_grant( pw->peer, pw->tid, pw->objects, pw->count, pw->wait_all, pw->status );
+        pw->status = STATUS_CANCELLED;
+        return;
+    }
+    remote_wait_cancel( pw->wait );
+    pw->wait = NULL;
+    pw->status = STATUS_CANCELLED;
+    pw->timer = add_timeout_user( 0, x_pwait_reply, pw );
+}
+
+/* G1: the holder's thread ended after its wait's reply was sent: the cached grant goes back now (the holder's ACK of
+ * that reply then only frees the entry) */
+static void x_cached_wait_gone( struct x_peer *peer, unsigned int call )
+{
+    struct x_cached *c;
+    unsigned int i;
+
+    LIST_FOR_EACH_ENTRY( c, &peer->cached, struct x_cached, entry )
+    {
+        if (c->type != WEX_X_WAIT || c->call != call) continue;
+        x_give_back_grant( peer, c->wait_tid, c->wait_back, c->wait_back_count, 1,
+                           c->status >= STATUS_ABANDONED_WAIT_0 ? STATUS_ABANDONED_WAIT_0 : STATUS_WAIT_0 );
+        for (i = 0; i < c->wait_back_count; i++) release_object( c->wait_back[i] );
+        c->wait_back_count = 0;
+        c->status = STATUS_CANCELLED;  /* a resend after a relink learns the same */
+        return;
+    }
+}
+
+static void x_serve_wait( struct x_conn *conn, const struct wex_x_header *hdr, const char *body, size_t size )
+{
+    struct x_peer *peer = conn->peer;
+    struct wex_x_wait_req wreq;
+    struct remote_owner owner;
+    struct x_pwait *pw;
+    unsigned int i, status;
+
+    if (size < sizeof(wreq))
+    {
+        x_reply( conn, hdr, STATUS_INVALID_PARAMETER, 0, NULL, 0 );
+        return;
+    }
+    memcpy( &wreq, body, sizeof(wreq) );
+    if (!wreq.count || wreq.count > 64 || size != sizeof(wreq) + wreq.count * sizeof(unsigned long long) ||
+        (wreq.flags & ~WEX_X_WAIT_ALL) || !x_peer_owns_id( peer, wreq.tid ))
+    {
+        x_reply( conn, hdr, STATUS_INVALID_PARAMETER, 0, NULL, 0 );
+        return;
+    }
+    x1lab_waits_served++;
+    /* a WAIT sent again after a relink while it still waits here: its reply comes when it is satisfied */
+    LIST_FOR_EACH_ENTRY( pw, &peer->waits, struct x_pwait, entry ) if (pw->call == hdr->call) return;
+    /* C2: own caps, outside the in-flight budget */
+    if (peer->wait_count >= WEX_X_MAX_WAITS_PEER || peer->account->waits >= WEX_X_MAX_WAITS_ACCOUNT ||
+        peer->account->wait_objects + wreq.count > WEX_X_MAX_WAIT_OBJECTS)
+    {
+        x_reply( conn, hdr, STATUS_INSUFFICIENT_RESOURCES, 0, NULL, 0 );
+        return;
+    }
+    if (!(pw = calloc( 1, sizeof(*pw) )))
+    {
+        x_reply( conn, hdr, STATUS_NO_MEMORY, 0, NULL, 0 );
+        return;
+    }
+    for (i = 0; i < wreq.count; i++)
+    {
+        unsigned long long id;
+        struct x_ref *ref;
+
+        memcpy( &id, body + sizeof(wreq) + i * sizeof(id), sizeof(id) );
+        if (!(ref = x_ref_lookup( peer, id )) || !(ref->access & SYNCHRONIZE))
+        {
+            while (i) release_object( pw->objects[--i] );
+            free( pw );
+            x_reply( conn, hdr, ref ? STATUS_ACCESS_DENIED : STATUS_INVALID_HANDLE, 0, NULL, 0 );
+            return;
+        }
+        pw->objects[i] = grab_object( ref->obj );
+    }
+    pw->peer = peer;
+    pw->call = hdr->call;
+    pw->count = wreq.count;
+    pw->wait_all = !!(wreq.flags & WEX_X_WAIT_ALL);
+    pw->tid = wreq.tid;
+    list_add_tail( &peer->waits, &pw->entry );
+    peer->wait_count++;
+    peer->account->waits++;
+    peer->account->wait_objects += pw->count;
+    if (peer->account->waits == WEX_X_MAX_WAITS_ACCOUNT / 2)
+        fprintf( stderr, "x1: uid %u at half of the pending wait cap\n", (unsigned int)peer->uid );
+    owner.peer = peer;
+    owner.tid = wreq.tid;
+    status = remote_wait_start( pw->objects, pw->count, pw->wait_all, &owner, x_pwait_done, pw, &pw->wait );
+    if (status != STATUS_PENDING)
+    {
+        /* satisfied at once (or refused): replied the same way, from the timer */
+        pw->wait = NULL;
+        pw->status = status;
+        /* (the lab's reply delay holds this reply too: a grant decided at once is in flight like any other) */
+        if (!(pw->timer = add_timeout_user( x1lab_reply_delay_ms ? -(timeout_t)x1lab_reply_delay_ms * 10000 : 0,
+                                            x_pwait_reply, pw )))
+            x_pwait_reply( pw );
+    }
+}
+
 void x_register_kind( const struct x_kind_ops *ops )
 {
     unsigned int i;
@@ -686,7 +998,12 @@ static void x_fail_calls( struct x_peer *peer )
     {
         call = LIST_ENTRY( list_head( &peer->calls ), struct x_call, entry );
         list_remove( &call->entry );
-        peer->call_count--;
+        if (call->is_wait)
+        {
+            peer->wait_calls--;
+            if (peer->account) peer->account->waits--;
+        }
+        else peer->call_count--;
         call->done( call->ctx, STATUS_CONNECTION_DISCONNECTED, NULL, NULL, 0 );
         free( call->frame );
         free( call );
@@ -696,8 +1013,12 @@ static void x_fail_calls( struct x_peer *peer )
 /* the lowest call this side still waits for from peer (its low-water mark, in each request's status field) */
 static unsigned int x_low_water( struct x_peer *peer )
 {
-    if (list_empty( &peer->calls )) return peer->next_call + 1;
-    return LIST_ENTRY( list_head( &peer->calls ), struct x_call, entry )->call;
+    struct x_call *call;
+
+    /* X1: a pending WAIT may last for ever; its reply is acknowledged on its own (WEX_X_ACK) */
+    LIST_FOR_EACH_ENTRY( call, &peer->calls, struct x_call, entry )
+        if (!call->is_wait) return call->call;
+    return peer->next_call + 1;
 }
 
 /* send a call's request on the peer's connection (again, after a relink): a copy, with the current low-water mark */
@@ -720,6 +1041,11 @@ static void x_peer_end( struct x_peer *peer, const char *why )
     unsigned int dropped = peer->ref_count, dead = 0;
     struct x_held *held, *next;
 
+    /* X1: its pending waits go, and every mutex an identity of it owns is abandoned, before the peer is freed (a new
+     * peer at the same address must not inherit them) */
+    while (!list_empty( &peer->waits ))
+        x_pwait_free( LIST_ENTRY( list_head( &peer->waits ), struct x_pwait, entry ), 1 );
+    abandon_remote_mutexes( peer, 0 );
     while (!list_empty( &peer->refs ))
         x_ref_free( LIST_ENTRY( list_head( &peer->refs ), struct x_ref, peer_entry ));
     /* (a notify callback may free its held reference) */
@@ -828,6 +1154,7 @@ static void x_hello( struct x_conn *conn, const char *body, size_t size )
     list_init( &peer->refs );
     list_init( &peer->calls );
     list_init( &peer->cached );
+    list_init( &peer->waits );
     list_add_tail( &peers, &peer->entry );
     conn->peer = peer;
 }
@@ -993,7 +1320,13 @@ static void x_reply_received( struct x_conn *conn, const struct wex_x_header *hd
         return;  /* (or before HELLO, or a connection the peer has left: dropped) */
     }
     list_remove( &call->entry );
-    peer->call_count--;
+    if (call->is_wait)
+    {
+        peer->wait_calls--;
+        conn->account->waits--;
+        x_send_ack( peer, call->call );  /* the owner may forget this answer now */
+    }
+    else peer->call_count--;
     reply_fd = fd;
     call->done( call->ctx, hdr->status, hdr, body, size );
     if (reply_fd != -1) close( reply_fd );  /* not taken */
@@ -1104,6 +1437,19 @@ void x_conn_frame( struct x_conn *conn, const void *buf, size_t size, int bad, i
 /* ---- the owner's requests ---- */
 
 static unsigned long long lab_last_ref;  /* the newest reference issued (for the lab's look at its token) */
+static struct x_peer *opening_peer;      /* the peer whose OPEN a kind's open() is serving */
+
+/* X1: in a kind's open(), the peer it serves */
+struct x_peer *x_opening_peer(void)
+{
+    return opening_peer;
+}
+
+/* X1: does the thread id belong to the peer's server (a block session 0 leased to it, R6)? */
+int x_peer_owns_id( const struct x_peer *peer, unsigned int id )
+{
+    return session0_id_leased_to( id, peer->epoch.pid, peer->uid, peer->epoch.start );
+}
 
 /* the lab (wex_x0lab.c): the token session 0 built for the newest reference (link_bound_token, with the link-bound
  * token policy applied), a reference; NULL when that reference is gone */
@@ -1147,8 +1493,10 @@ static void x_serve_open( struct x_conn *conn, const struct wex_x_header *hdr, c
         x_reply( conn, hdr, STATUS_INSUFFICIENT_RESOURCES, 0, NULL, 0 );
         return;
     }
+    opening_peer = peer;  /* X1: a mutex created owned names its owner with the peer */
     status = ops->open( body + sizeof(open) + hdr->desc_size, open.name_size, open.access, token, peer->uid, &obj,
                         &granted.access, &created );
+    opening_peer = NULL;
     if (!status && !(ref = calloc( 1, sizeof(*ref) )))
     {
         release_object( obj );
@@ -1210,9 +1558,69 @@ static void x_serve( struct x_conn *conn, const struct wex_x_header *hdr, const 
     /* the holder's low-water mark: replies to calls below it arrived */
     x_cache_ack( conn->peer, hdr->status );
     /* a TRY or an OPEN sent again after a relink: its success again, never a second acquisition or reference */
-    if ((hdr->type == WEX_X_TRY || hdr->type == WEX_X_OPEN) && x_cache_replay( conn, hdr )) return;
+    if ((hdr->type == WEX_X_TRY || hdr->type == WEX_X_OPEN || hdr->type == WEX_X_SYNC || hdr->type == WEX_X_WAIT) &&
+        x_cache_replay( conn, hdr ))
+        return;
     switch (hdr->type)
     {
+    case WEX_X_WAIT:  /* X1 */
+        x_serve_wait( conn, hdr, body, size );
+        return;
+    case WEX_X_ACK:   /* X1: the mark came with it (above); ref: a WAIT whose answer arrived. Never answered */
+        if (hdr->ref) x_cache_ack_wait( conn->peer, (unsigned int)hdr->ref );
+        return;
+    case WEX_X_CANCEL:
+        if (size == sizeof(struct wex_x_wait_cancel))  /* X1: a pending WAIT (its answer comes as its reply) */
+        {
+            struct wex_x_wait_cancel wc;
+            struct x_pwait *pw;
+            int found = 0;
+
+            memcpy( &wc, body, sizeof(wc) );
+            LIST_FOR_EACH_ENTRY( pw, &conn->peer->waits, struct x_pwait, entry )
+                if (pw->call == wc.call)
+                {
+                    x_pwait_cancel( pw, wc.flags & WEX_X_CANCEL_THREAD_GONE );
+                    found = 1;
+                    break;
+                }
+            if (!found && (wc.flags & WEX_X_CANCEL_THREAD_GONE)) x_cached_wait_gone( conn->peer, wc.call );
+            x_reply( conn, hdr, STATUS_SUCCESS, hdr->ref, NULL, 0 );
+            return;
+        }
+        break;
+    case WEX_X_SYNC:  /* X1: an event's, mutex's or semaphore's operation, for the rights in the entry */
+    {
+        struct wex_x_sync_req sreq;
+        struct wex_x_sync_reply sreply;
+        struct x_cached *c;
+
+        if (size != sizeof(sreq) || hdr->desc_size)
+        {
+            x_reply( conn, hdr, STATUS_INVALID_PARAMETER, hdr->ref, NULL, 0 );
+            return;
+        }
+        memcpy( &sreq, body, sizeof(sreq) );
+        if (!(ref = x_ref_lookup( conn->peer, hdr->ref )))
+        {
+            x_reply( conn, hdr, STATUS_INVALID_HANDLE, hdr->ref, NULL, 0 );
+            return;
+        }
+        status = x_sync_serve( conn->peer, ref->obj, ref->access, &sreq, &sreply );
+        /* kept until the low-water mark passes it, so a resend after a relink gets this answer again */
+        x_cache_add( conn->peer, hdr, ref->id, NULL, 0, NULL, NULL );
+        if (!list_empty( &conn->peer->cached ))
+        {
+            c = LIST_ENTRY( list_tail( &conn->peer->cached ), struct x_cached, entry );
+            if (c->call == hdr->call && c->type == WEX_X_SYNC)
+            {
+                c->status = status;
+                c->sync = sreply;
+            }
+        }
+        x_reply( conn, hdr, status, ref->id, status ? NULL : &sreply, status ? 0 : sizeof(sreply) );
+        return;
+    }
     case WEX_X_OPEN:
         x_serve_open( conn, hdr, body, size );
         return;
@@ -1318,7 +1726,6 @@ static void x_serve( struct x_conn *conn, const struct wex_x_header *hdr, const 
     case WEX_X_QUERY:
     case WEX_X_RELEASE:
     case WEX_X_SUBSCRIBE:
-    case WEX_X_CANCEL:
     case WEX_X_TRY:
         break;
     default:
@@ -1398,6 +1805,14 @@ static unsigned int x_call_ex( struct x_peer *peer, unsigned int type, unsigned 
                                const void *body, size_t body_size, const void *desc, size_t desc_size,
                                const void *extra, size_t extra_size, int raw, int want_fd, x_done_fn done, void *ctx );
 
+static unsigned int last_call_number;
+
+/* X1: the call number of the last x_call that returned STATUS_PENDING (a WAIT's, for its CANCEL) */
+unsigned int x_last_call(void)
+{
+    return last_call_number;
+}
+
 unsigned int x_call( struct x_peer *peer, unsigned int type, unsigned long long ref,
                      const void *body, size_t body_size, const void *desc, size_t desc_size,
                      const void *extra, size_t extra_size, int raw, x_done_fn done, void *ctx )
@@ -1421,26 +1836,45 @@ static unsigned int x_call_ex( struct x_peer *peer, unsigned int type, unsigned 
 
     /* a new call while the link is lost fails at once; calls already made wait for the relink */
     if (!conn) return STATUS_CONNECTION_DISCONNECTED;
-    if (!raw && peer->call_count >= WEX_X_MAX_INFLIGHT) return STATUS_INSUFFICIENT_RESOURCES;
-    if (!raw && conn->account->queued > WEX_X_MAX_QUEUED) return STATUS_INSUFFICIENT_RESOURCES;
+    if (type == WEX_X_WAIT)
+    {
+        /* C2: pending waits have their own caps, outside the in-flight budget */
+        if (peer->wait_calls >= WEX_X_MAX_WAITS_PEER || conn->account->waits >= WEX_X_MAX_WAITS_ACCOUNT)
+            return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    /* a CANCEL is always sent: a timeout must be able to withdraw a wait (C2) */
+    else if (!raw && type != WEX_X_CANCEL && peer->call_count >= WEX_X_MAX_INFLIGHT) return STATUS_INSUFFICIENT_RESOURCES;
+    if (!raw && type != WEX_X_CANCEL && conn->account->queued > WEX_X_MAX_QUEUED) return STATUS_INSUFFICIENT_RESOURCES;
     if (!(call = malloc( sizeof(*call) ))) return STATUS_NO_MEMORY;
     if (!++peer->next_call) peer->next_call = 1;
     call->call = peer->next_call;
+    last_call_number = call->call;
     call->type = type;
     call->done = done;
     call->ctx = ctx;
     call->want_fd = want_fd;
+    call->is_wait = type == WEX_X_WAIT;
     if (!(call->frame = x_build( type, call->call, 0, ref, body, body_size, desc, desc_size, extra, extra_size, raw )))
     {
         free( call );
         return STATUS_BUFFER_OVERFLOW;
     }
     list_add_tail( &peer->calls, &call->entry );
-    peer->call_count++;
+    if (call->is_wait)
+    {
+        peer->wait_calls++;
+        conn->account->waits++;
+    }
+    else peer->call_count++;
     if (!x_call_send( peer, call ))
     {
         list_remove( &call->entry );
-        peer->call_count--;
+        if (call->is_wait)
+        {
+            peer->wait_calls--;
+            conn->account->waits--;
+        }
+        else peer->call_count--;
         free( call->frame );
         free( call );
         return STATUS_CONNECTION_DISCONNECTED;

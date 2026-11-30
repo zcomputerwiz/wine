@@ -122,6 +122,8 @@ extern unsigned int x_call( struct x_peer *peer, unsigned int type, unsigned lon
 extern unsigned int x_call_fd( struct x_peer *peer, unsigned int type, unsigned long long ref,
                                const void *body, size_t body_size, const void *desc, size_t desc_size,
                                const void *extra, size_t extra_size, x_done_fn done, void *ctx );
+/* X1: the call number of the last x_call that returned STATUS_PENDING */
+extern unsigned int x_last_call(void);
 /* in a done function of x_call_fd: the reply's descriptor (now the caller's), or -1 */
 extern int x_reply_take_fd(void);
 extern struct x_held *x_held_add( struct x_peer *peer, unsigned long long id, unsigned int granted );
@@ -135,6 +137,36 @@ extern struct x_peer *x_peer_of_server( unsigned int pid, unsigned long long sta
 extern unsigned int x_peer_session( const struct x_peer *peer );
 /* the account of a peer's server */
 extern uid_t x_peer_uid( const struct x_peer *peer );
+/* X5 helpers X1 shares: a creation's descriptor of only the token's default DACL; a holder object's descriptor
+ * granting exactly the rights given (B183: make_proxy_sd) */
+extern struct security_descriptor *x_default_creation_sd( struct token *token );
+extern int x_proxy_set_sd( struct object *obj, unsigned int granted );
+
+/* X1 (session0_xsync.c): the global kind's open for events, mutexes and semaphores (session 0); the result of a
+ * session's call (x_object_result: the handle, or the error set) */
+struct wex_x_global_open;
+struct unicode_str;
+struct security_descriptor;
+extern unsigned int x_sync_open( const struct wex_x_global_open *go, const struct unicode_str *leaf,
+                                 const struct security_descriptor *sd, unsigned int access, struct token *token,
+                                 uid_t uid, struct object **obj, unsigned int *granted, int *created );
+extern void x_sync_object_result( struct object *call, obj_handle_t *handle );
+/* X1: an event, mutex or semaphore of session 0's (the global kind's reply), and that reply's body */
+extern int x_is_global_sync( struct object *obj );
+extern unsigned int x_sync_reply( struct object *obj, int created, void **data, size_t *size );
+/* X1: a session's stand-in for one */
+extern int is_x_rsync( struct object *obj );
+/* X1, session 0: a wait's grant that never reached its holder goes back by the object's rules (an auto-reset event
+ * is set again, a semaphore released; a mutex is abandoned with its owner's identity elsewhere) */
+extern void x_sync_give_back( struct object *obj );
+/* X1, session 0: a WEX_X_SYNC on a reference's object, for the rights in the owner's table */
+extern unsigned int x_sync_serve( struct x_peer *peer, struct object *obj, unsigned int access,
+                                  const struct wex_x_sync_req *req, struct wex_x_sync_reply *out );
+
+/* X1: in a kind's open(), the peer it serves (else NULL) */
+extern struct x_peer *x_opening_peer(void);
+/* X1: does the thread id belong to the peer's server (a block session 0 leased to it, R6)? */
+extern int x_peer_owns_id( const struct x_peer *peer, unsigned int id );
 
 /* ---- for the lab (wex_x0lab.c) ---- */
 

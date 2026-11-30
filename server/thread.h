@@ -116,6 +116,40 @@ extern struct thread *get_thread_from_handle( obj_handle_t handle, unsigned int 
 extern struct thread *get_thread_from_tid( int tid );
 extern struct thread *get_thread_from_pid( int pid );
 extern struct thread *get_wait_queue_thread( struct wait_queue_entry *entry );
+
+/* WineExplorer X1: waits and mutex owners in another server; peer is the X layer's link, tid that server's thread.
+ * peer is compared as a pointer: the X layer calls abandon_remote_mutexes( peer, 0 ) before it frees a peer, so a
+ * new peer at the same address never inherits a dead one's mutexes. */
+struct remote_owner
+{
+    const void  *peer;
+    thread_id_t  tid;
+};
+/* remote_wait_start() accepts events, mutexes and semaphores only (others give STATUS_OBJECT_TYPE_MISMATCH: their
+ * callbacks expect a waiter thread). done() runs inside wake_up()'s walk of an object's wait queue, after the wait
+ * has dropped its own object references: it must only record the status and queue the reply. It must not release
+ * object references (the X layer defers that, or an object could be destroyed under wake_up()), wait, signal, wake,
+ * or call remote_wait_cancel() (asserted). */
+typedef void (*remote_wait_done_fn)( void *ctx, unsigned int status );
+extern const struct remote_owner *get_wait_queue_remote_owner( struct wait_queue_entry *entry );
+extern unsigned int remote_wait_start( struct object *objects[], unsigned int count, int wait_all,
+                                       const struct remote_owner *owner, remote_wait_done_fn done, void *ctx,
+                                       struct thread_wait **ret );
+extern void remote_wait_cancel( struct thread_wait *wait );
+extern unsigned int remote_mutex_grab( struct object *obj, const struct remote_owner *owner );
+extern unsigned int remote_mutex_release( struct object *obj, const struct remote_owner *owner, unsigned int *prev );
+extern unsigned int remote_mutex_give_back( struct object *obj, const struct remote_owner *owner, int abandoned );
+extern unsigned int remote_mutex_query( struct object *obj, const struct remote_owner *owner,
+                                        unsigned int *count, int *owned, int *abandoned );
+extern void abandon_remote_mutexes( const void *peer, thread_id_t tid );
+/* WineExplorer X1, a session's server (session0_xsync.c): a wait on stand-ins becomes a wait on one remote wait call
+ * (NULL when none is involved; NULL with *error when it cannot be served); before a timeout or user APC ends such a
+ * wait, 1 to let it end, 0 while its cancel is answered; a thread's end withdraws its remote waits */
+extern struct object *x_wait_route( struct object **objects, unsigned int count, const obj_handle_t *handles,
+                                    int wait_all, int flags, unsigned int *error );
+extern int x_wait_decided( struct object *obj, unsigned int status );
+extern void x_thread_end( struct thread *thread );
+
 extern enum select_opcode get_wait_queue_select_op( struct wait_queue_entry *entry );
 extern client_ptr_t get_wait_queue_key( struct wait_queue_entry *entry );
 extern void make_wait_abandoned( struct wait_queue_entry *entry );
