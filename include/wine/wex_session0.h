@@ -203,6 +203,7 @@ struct wex_x_wait_req
 };
 /* X1: the body of a CANCEL of a pending WAIT (a CANCEL without a body ends a subscription) */
 #define WEX_X_CANCEL_THREAD_GONE 1  /* the waiting thread ended: a grant already decided is given back by session 0 */
+#define WEX_X_CANCEL_GIVE_BACK   1  /* the same for a mixed wait that a local object ended (step 5) */
 struct wex_x_wait_cancel
 {
     unsigned int       call;        /* the WAIT's call number */
