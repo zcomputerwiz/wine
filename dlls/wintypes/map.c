@@ -34,7 +34,8 @@ static HRESULT map_entry_init( HSTRING key, IInspectable *value, struct map_entr
 {
     HRESULT hr;
     if (FAILED(hr = WindowsDuplicateString( key, &entry->key ))) return hr;
-    IInspectable_AddRef( (entry->value = value) );
+    /* a NULL value is legal */
+    if ((entry->value = value)) IInspectable_AddRef( value );
     return S_OK;
 }
 
@@ -42,14 +43,14 @@ static void map_entry_copy( struct map_entry *dst, const struct map_entry *src )
 {
     /* key has been duplicated already and further duplication cannot fail */
     WindowsDuplicateString( src->key, &dst->key );
-    IInspectable_AddRef( (dst->value = src->value) );
+    if ((dst->value = src->value)) IInspectable_AddRef( dst->value );
 }
 
 static void map_entry_clear( struct map_entry *entry )
 {
     WindowsDeleteString( entry->key );
     entry->key = NULL;
-    IInspectable_Release( entry->value );
+    if (entry->value) IInspectable_Release( entry->value );
     entry->value = NULL;
 }
 
@@ -159,7 +160,7 @@ static HRESULT WINAPI pair_get_Value( IKeyValuePair_HSTRING_IInspectable *iface,
 {
     struct pair *impl = impl_from_IKeyValuePair_HSTRING_IInspectable( iface );
     TRACE( "iface %p, value %p\n", iface, value );
-    IInspectable_AddRef( (*value = impl->entry.value) );
+    if ((*value = impl->entry.value)) IInspectable_AddRef( *value );
     return S_OK;
 }
 
@@ -337,22 +338,25 @@ static HRESULT WINAPI iterator_GetMany( IIterator_IKeyValuePair_HSTRING_IInspect
                                         IKeyValuePair_HSTRING_IInspectable **items, UINT *count )
 {
     struct iterator *impl = impl_from_IIterator_IKeyValuePair_HSTRING_IInspectable( iface );
+    UINT32 len, i;
     HRESULT hr;
-    int len;
 
     TRACE( "iface %p, items_size %u, items %p, count %p\n", iface, items_size, items, count );
 
+    *count = 0;
     if (FAILED(hr = map_view_check_serial( impl->view ))) return hr;
-    if ((len = impl->view->size - impl->index) < 0) return E_BOUNDS;
-    for (UINT32 i = 0; i < len; ++i)
+    if (impl->index > impl->view->size) return E_BOUNDS;
+    /* the items written, at most items_size; the iterator moves past them */
+    len = min( impl->view->size - impl->index, items_size );
+    for (i = 0; i < len; ++i)
     {
-        if (i >= items_size) break;
         if (FAILED(hr = pair_create( impl->view->map->iids.pair, impl->view->entries + impl->index + i, items + i )))
         {
             while (i) IKeyValuePair_HSTRING_IInspectable_Release( items[--i] );
             return hr;
         }
     }
+    impl->index += len;
     *count = len;
     return S_OK;
 }
@@ -456,7 +460,7 @@ static HRESULT WINAPI map_view_Lookup( IMapView_HSTRING_IInspectable *iface, HST
 
     if (FAILED(hr = map_view_check_serial( impl ))) return hr;
     if (!(entry = map_entries_lower_bound( impl->entries, impl->size, key, &order )) || order) return E_BOUNDS;
-    IInspectable_AddRef( (*value = entry->value ));
+    if ((*value = entry->value)) IInspectable_AddRef( *value );
     return S_OK;
 }
 
@@ -496,10 +500,14 @@ static HRESULT WINAPI map_view_Split( IMapView_HSTRING_IInspectable *iface, IMap
 
     TRACE( "iface %p, first %p, second %p\n", iface, first, second );
 
+    *first = *second = NULL;
     if (FAILED(hr = map_view_check_serial( impl ))) return hr;
     if (FAILED(hr = map_view_create( impl->map, 0, impl->size / 2, first ))) return hr;
     if (FAILED(hr = map_view_create( impl->map, impl->size / 2, impl->size - impl->size / 2, second )))
+    {
         IMapView_HSTRING_IInspectable_Release( *first );
+        *first = NULL;
+    }
 
     return hr;
 }
@@ -570,7 +578,7 @@ static HRESULT map_view_create( struct map *map, UINT first, UINT count, IMapVie
     view->map = map;
     view->serial = map->serial;
 
-    for (UINT32 i = 0; i < count; ++i) map_entry_copy( view->entries + view->size++, map->entries + i );
+    for (UINT32 i = 0; i < count; ++i) map_entry_copy( view->entries + view->size++, map->entries + first + i );
 
     *out = &view->IMapView_HSTRING_IInspectable_iface;
     return S_OK;
@@ -677,7 +685,7 @@ static HRESULT WINAPI map_Lookup( IMap_HSTRING_IInspectable *iface, HSTRING key,
     TRACE( "iface %p, key %s, value %p\n", iface, debugstr_hstring( key ), value );
 
     if (!(entry = map_entries_lower_bound( impl->entries, impl->size, key, &order )) || order) return E_BOUNDS;
-    IInspectable_AddRef( (*value = entry->value ));
+    if ((*value = entry->value)) IInspectable_AddRef( *value );
     return S_OK;
 }
 
@@ -853,6 +861,7 @@ struct locked_map
 {
     IInspectable IInspectable_iface;
     IMap_HSTRING_IInspectable IMap_HSTRING_IInspectable_iface;
+    IIterable_IKeyValuePair_HSTRING_IInspectable IIterable_IKeyValuePair_HSTRING_IInspectable_iface;
     IInspectable *IInspectable_outer;
     struct map_iids iids;
     LONG ref;
@@ -884,6 +893,13 @@ static HRESULT WINAPI locked_map_inner_QueryInterface( IInspectable *iface, REFI
     if (IsEqualGUID( iid, impl->iids.map ))
     {
         IInspectable_AddRef( (*out = &impl->IMap_HSTRING_IInspectable_iface) );
+        return S_OK;
+    }
+
+    /* the inner map's own IIterable copies its entries without the lock */
+    if (IsEqualGUID( iid, impl->iids.iterable ))
+    {
+        IInspectable_AddRef( (*out = &impl->IIterable_IKeyValuePair_HSTRING_IInspectable_iface) );
         return S_OK;
     }
 
@@ -1055,6 +1071,48 @@ static const IMap_HSTRING_IInspectableVtbl locked_map_vtbl =
     locked_map_Clear,
 };
 
+DEFINE_IINSPECTABLE_( locked_iterable, IIterable_IKeyValuePair_HSTRING_IInspectable, struct locked_map,
+                      locked_map_from_IIterable_IKeyValuePair_HSTRING_IInspectable,
+                      IIterable_IKeyValuePair_HSTRING_IInspectable_iface, impl->IInspectable_outer );
+
+/* iterates a view (a copy) taken under the lock */
+static HRESULT WINAPI locked_iterable_First( IIterable_IKeyValuePair_HSTRING_IInspectable *iface,
+                                             IIterator_IKeyValuePair_HSTRING_IInspectable **value )
+{
+    struct locked_map *impl = locked_map_from_IIterable_IKeyValuePair_HSTRING_IInspectable( iface );
+    IIterable_IKeyValuePair_HSTRING_IInspectable *iterable;
+    IMapView_HSTRING_IInspectable *view;
+    HRESULT hr;
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+
+    AcquireSRWLockExclusive( &impl->lock );
+    hr = IMap_HSTRING_IInspectable_GetView( impl->inner_map, &view );
+    ReleaseSRWLockExclusive( &impl->lock );
+    if (FAILED(hr)) return hr;
+
+    hr = IMapView_HSTRING_IInspectable_QueryInterface( view, impl->iids.iterable, (void **)&iterable );
+    IMapView_HSTRING_IInspectable_Release( view );
+    if (FAILED(hr)) return hr;
+
+    hr = IIterable_IKeyValuePair_HSTRING_IInspectable_First( iterable, value );
+    IIterable_IKeyValuePair_HSTRING_IInspectable_Release( iterable );
+    return hr;
+}
+
+static const struct IIterable_IKeyValuePair_HSTRING_IInspectableVtbl locked_iterable_vtbl =
+{
+    locked_iterable_QueryInterface,
+    locked_iterable_AddRef,
+    locked_iterable_Release,
+    /* IInspectable methods */
+    locked_iterable_GetIids,
+    locked_iterable_GetRuntimeClassName,
+    locked_iterable_GetTrustLevel,
+    /* IIterable<T> methods */
+    locked_iterable_First,
+};
+
 HRESULT multi_threaded_map_create( const struct map_iids *iids, IInspectable *outer, IInspectable **out )
 {
     struct locked_map *impl;
@@ -1065,6 +1123,7 @@ HRESULT multi_threaded_map_create( const struct map_iids *iids, IInspectable *ou
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
     impl->IInspectable_iface.lpVtbl = &locked_map_inner_vtbl;
     impl->IMap_HSTRING_IInspectable_iface.lpVtbl = &locked_map_vtbl;
+    impl->IIterable_IKeyValuePair_HSTRING_IInspectable_iface.lpVtbl = &locked_iterable_vtbl;
     impl->IInspectable_outer = outer ? outer : &impl->IInspectable_iface;
     impl->iids = *iids;
     impl->ref = 1;
