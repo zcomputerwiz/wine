@@ -110,7 +110,7 @@ extern struct token *token_create_described( const void *data, data_size_t size 
 extern int token_can_act( const struct token *token );
 extern void token_set_link_bound( struct token *token, unsigned int session );
 extern struct token *token_create_session_user( const unsigned int subauth[5], int administrator,
-                                                const uint32_t *rids, unsigned int rid_count, unsigned int session_id );
+                                                const unsigned int *rids, unsigned int rid_count, unsigned int session_id );
 extern int token_is_link_bound( struct token *token );
 /* WineExplorer: link-bound tokens (session0.c's link_bound_token) */
 #define LINK_POLICY_ADMIN  1   /* session 0's record: the account is an administrator */
