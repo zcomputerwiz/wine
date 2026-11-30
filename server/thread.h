@@ -117,12 +117,19 @@ extern struct thread *get_thread_from_tid( int tid );
 extern struct thread *get_thread_from_pid( int pid );
 extern struct thread *get_wait_queue_thread( struct wait_queue_entry *entry );
 
-/* WineExplorer X1: waits and mutex owners in another server; peer is the X layer's link, tid that server's thread */
+/* WineExplorer X1: waits and mutex owners in another server; peer is the X layer's link, tid that server's thread.
+ * peer is compared as a pointer: the X layer calls abandon_remote_mutexes( peer, 0 ) before it frees a peer, so a
+ * new peer at the same address never inherits a dead one's mutexes. */
 struct remote_owner
 {
     const void  *peer;
     thread_id_t  tid;
 };
+/* remote_wait_start() accepts events, mutexes and semaphores only (others give STATUS_OBJECT_TYPE_MISMATCH: their
+ * callbacks expect a waiter thread). done() runs inside wake_up()'s walk of an object's wait queue, after the wait
+ * has dropped its own object references: it must only record the status and queue the reply. It must not release
+ * object references (the X layer defers that, or an object could be destroyed under wake_up()), wait, signal, wake,
+ * or call remote_wait_cancel() (asserted). */
 typedef void (*remote_wait_done_fn)( void *ctx, unsigned int status );
 extern const struct remote_owner *get_wait_queue_remote_owner( struct wait_queue_entry *entry );
 extern unsigned int remote_wait_start( struct object *objects[], unsigned int count, int wait_all,

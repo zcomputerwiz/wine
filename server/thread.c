@@ -1436,6 +1436,13 @@ unsigned int remote_wait_start( struct object *objects[], unsigned int count, in
     /* in-process syncs are signaled without wake_up(), so a remote waiter would never see them */
     if (get_inproc_device_fd() >= 0) return STATUS_NOT_SUPPORTED;
     if (!count || count > MAXIMUM_WAIT_OBJECTS) return STATUS_INVALID_PARAMETER;
+    /* only these types' callbacks know a waiter without a thread; others would dereference it */
+    for (i = 0; i < count; i++)
+    {
+        const struct type_descr *type = objects[i]->ops->type;
+        if (type != &event_type && type != &mutex_type && type != &semaphore_type)
+            return STATUS_OBJECT_TYPE_MISMATCH;
+    }
     if (!(wait = mem_alloc( FIELD_OFFSET(struct thread_wait, queues[count]) ))) return STATUS_NO_MEMORY;
     memset( wait, 0, FIELD_OFFSET(struct thread_wait, queues) );
     wait->select      = wait_all ? SELECT_WAIT_ALL : SELECT_WAIT;
@@ -1457,10 +1464,13 @@ unsigned int remote_wait_start( struct object *objects[], unsigned int count, in
     return STATUS_PENDING;
 }
 
+static int in_remote_done;  /* inside a done() callback, see thread.h */
+
 /* withdraw a remote wait that has not been satisfied (its done() was not called) */
 void remote_wait_cancel( struct thread_wait *wait )
 {
     assert( !wait->thread );
+    assert( !in_remote_done );
     finish_wait( wait, STATUS_CANCELLED );
 }
 
@@ -1473,7 +1483,10 @@ static int wake_remote_wait( struct thread_wait *wait )
 
     if ((status = check_wait_objects( wait )) == -1) return 0;
     status = finish_wait( wait, status );
+    /* called from wake_up()'s walk of an object's queue: done() only records the status (thread.h) */
+    in_remote_done = 1;
     done( ctx, status );
+    in_remote_done = 0;
     return 1;
 }
 
