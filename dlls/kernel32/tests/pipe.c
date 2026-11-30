@@ -4765,6 +4765,32 @@ static void test_pipe_client_access(void)
         LocalFree(sd);
         winetest_pop_context();
     }
+
+    /* the instance bit granted unchecked gives no write authority (FILE_APPEND_DATA): such a handle cannot write,
+     * read or set the pipe's state (5 each, as on Windows) */
+    sprintf(name, "\\\\.\\pipe\\wine_test_pipe_client_%lu_cpi", GetCurrentProcessId());
+    server = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, 512, 512, 0, NULL);
+    ok(server != INVALID_HANDLE_VALUE, "CreateNamedPipe failed, error %lu\n", GetLastError());
+    client = CreateFileA(name, FILE_CREATE_PIPE_INSTANCE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    ok(client != INVALID_HANDLE_VALUE, "FILE_CREATE_PIPE_INSTANCE open failed, error %lu\n", GetLastError());
+    if (client != INVALID_HANDLE_VALUE)
+    {
+        char buf[4] = "abc";
+        DWORD n, mode = PIPE_READMODE_BYTE;
+
+        SetLastError(0xdeadbeef);
+        ok(!WriteFile(client, buf, 3, &n, NULL) && GetLastError() == ERROR_ACCESS_DENIED,
+           "WriteFile error %lu\n", GetLastError());
+        WriteFile(server, buf, 3, &n, NULL);
+        SetLastError(0xdeadbeef);
+        ok(!ReadFile(client, buf, 3, &n, NULL) && GetLastError() == ERROR_ACCESS_DENIED,
+           "ReadFile error %lu\n", GetLastError());
+        SetLastError(0xdeadbeef);
+        ok(!SetNamedPipeHandleState(client, &mode, NULL, NULL) && GetLastError() == ERROR_ACCESS_DENIED,
+           "SetNamedPipeHandleState error %lu\n", GetLastError());
+        CloseHandle(client);
+    }
+    CloseHandle(server);
 }
 
 START_TEST(pipe)
