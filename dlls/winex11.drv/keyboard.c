@@ -2327,6 +2327,33 @@ xkbregistry_init_done:
 }
 
 
+/* The key and shift level that type a keysym, as Windows' layout tables would give them: of the keys that have a virtual
+ * key, the one on the lowest shift level; the pc105 extra key (VK_OEM_102) only when no other key has the keysym (US: '<'
+ * is Shift+VK_OEM_COMMA, though the extra key has it unshifted). XKeysymToKeycode's first key can be one without a
+ * virtual key (the keypad parentheses of evdev, so '(' and ')' had no key). Called with kbd_mutex held; returns 0 if no
+ * key has it. */
+static KeyCode find_keysym_key( Display *display, KeySym keysym, int *level )
+{
+    KeyCode best = 0;
+    int best_level = 4, keyc, index;
+    BOOL best_extra = FALSE, extra;
+
+    for (keyc = min_keycode; keyc <= max_keycode; keyc++)
+    {
+        if (!keyc2vkey[keyc]) continue;
+        for (index = 0; index < 4; index++)
+            if (XkbKeycodeToKeysym( display, keyc, 0, index ) == keysym) break;
+        if (index == 4) continue;
+        extra = (keyc2vkey[keyc] & 0xff) == VK_OEM_102;
+        if (best && (extra > best_extra || (extra == best_extra && index >= best_level))) continue;
+        best = keyc;
+        best_level = index;
+        best_extra = extra;
+    }
+    *level = best_level;
+    return best;
+}
+
 /***********************************************************************
  *		VkKeyScanEx (X11DRV.@)
  *
@@ -2341,6 +2368,11 @@ SHORT X11DRV_VkKeyScanEx( WCHAR wChar, HKL hkl )
     CHAR cChar;
     SHORT ret;
 
+    /* Control characters are Ctrl combinations of the Windows layout, not X keysyms (Windows' US layout: 0x03 is VK_CANCEL,
+     * 0x0a Ctrl+Return, 0x13 Ctrl+S, 0x1c Ctrl+VK_OEM_5, 0x00 Ctrl+Shift+2, 0x7f Ctrl+Backspace; X gave Pause, Scroll Lock
+     * and no key for some): let win32u answer them from the layout tables. */
+    if (wChar < 0x20 || wChar == 0x7f) return -256;
+
     /* FIXME: what happens if wChar is not a Latin1 character and CP_UNIXCP
      * is UTF-8 (multibyte encoding)?
      */
@@ -2354,39 +2386,24 @@ SHORT X11DRV_VkKeyScanEx( WCHAR wChar, HKL hkl )
 
     /* char->keysym (same for ANSI chars) */
     keysym = (unsigned char)cChar; /* (!) cChar is signed */
-    if (keysym <= 27) keysym += 0xFF00; /* special chars : return, backspace... */
-
-    keycode = XKeysymToKeycode(display, keysym);  /* keysym -> keycode */
-    if (!keycode)
-    {
-        if (keysym >= 0xFF00) /* Windows returns 0x0240 + cChar in this case */
-        {
-            ret = 0x0240 + cChar; /* 0x0200 indicates a control character */
-            TRACE(" ... returning ctrl char %#.2x\n", ret);
-            return ret;
-        }
-        /* It didn't work ... let's try with deadchar code. */
-        TRACE("retrying with | 0xFE00\n");
-        keycode = XKeysymToKeycode(display, keysym | 0xFE00);
-    }
-
-    TRACE("'%c'(%lx): got keycode %u\n", cChar, keysym, keycode);
-    if (!keycode) return -1;
 
     pthread_mutex_lock( &kbd_mutex );
-
-    /* keycode -> (keyc2vkey) vkey */
-    ret = keyc2vkey[keycode];
-    if (!ret)
+    if (!(keycode = find_keysym_key( display, keysym, &index )))
+    {
+        /* It didn't work ... let's try with deadchar code. */
+        TRACE("retrying with | 0xFE00\n");
+        keycode = find_keysym_key( display, keysym | 0xFE00, &index );
+        keysym |= 0xFE00;
+    }
+    TRACE("'%c'(%lx): got keycode %u\n", cChar, keysym, keycode);
+    if (!keycode)
     {
         pthread_mutex_unlock( &kbd_mutex );
         TRACE("keycode for '%c' not found, returning -1\n", cChar);
         return -1;
     }
-
-    for (index = 0; index < 4; index++) /* find shift state */
-        if (XkbKeycodeToKeysym( display, keycode, 0, index ) == keysym) break;
-
+    /* keycode -> (keyc2vkey) vkey */
+    ret = keyc2vkey[keycode];
     pthread_mutex_unlock( &kbd_mutex );
 
     switch (index)

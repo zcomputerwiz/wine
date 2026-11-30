@@ -3294,6 +3294,33 @@ static const char *debug_map_type(UINT map_type)
 #undef MAP_TO_STR
 }
 
+/* VkKeyScanExW with the US layout, measured on Windows 11 (WineExplorer tests/uwp/alpc/vkscan-probe.c, all characters 0 to
+ * 0x2ff): the characters Wine answered differently. The Windows App SDK asks these when Notepad opens its Edit menu.
+ * Runs only when the thread's layout is US (0x04090409): on any other layout it skips, which checks nothing. */
+static void test_VkKeyScanEx_us(void)
+{
+    static const struct { WCHAR chr; SHORT vkey; } tests[] =
+    {
+        { 0x00, 0x0332 }, { 0x03, 0x0003 }, { 0x08, 0x0008 }, { 0x09, 0x0009 }, { 0x0a, 0x020d }, { 0x0d, 0x000d },
+        { 0x13, 0x0253 }, { 0x14, 0x0254 }, { 0x15, 0x0255 }, { 0x1b, 0x001b }, { 0x1c, 0x02dc }, { 0x1d, 0x02dd },
+        { 0x1e, 0x0336 }, { 0x1f, 0x03bd }, { '(', 0x0139 }, { ')', 0x0130 }, { '<', 0x01bc }, { '>', 0x01be },
+        { 0x7f, 0x0208 }, { 0x80, -1 }, { 0xe9, -1 }, { 0x2c6, -1 },
+    };
+    HKL us = (HKL)(ULONG_PTR)0x04090409;
+    unsigned int i;
+
+    if (GetKeyboardLayout( 0 ) != us)
+    {
+        skip( "the keyboard layout is %p, not US.\n", GetKeyboardLayout( 0 ));
+        return;
+    }
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        SHORT vkey = VkKeyScanExW( tests[i].chr, us );
+        ok( vkey == tests[i].vkey, "%#x: got %#x, expected %#x.\n", tests[i].chr, (WORD)vkey, (WORD)tests[i].vkey );
+    }
+}
+
 static void test_key_map(void)
 {
     static const struct
@@ -7226,6 +7253,7 @@ START_TEST(input)
     run_in_desktop( argv, "test_input_desktop", 1 );
     test_keynames();
     test_key_map();
+    test_VkKeyScanEx_us();
     test_ToUnicode();
     test_ToAscii();
     test_get_async_key_state();
