@@ -923,7 +923,10 @@ static void x_serve_wait( struct x_conn *conn, const struct wex_x_header *hdr, c
         /* satisfied at once (or refused): replied the same way, from the timer */
         pw->wait = NULL;
         pw->status = status;
-        if (!(pw->timer = add_timeout_user( 0, x_pwait_reply, pw ))) x_pwait_reply( pw );
+        /* (the lab's reply delay holds this reply too: a grant decided at once is in flight like any other) */
+        if (!(pw->timer = add_timeout_user( x1lab_reply_delay_ms ? -(timeout_t)x1lab_reply_delay_ms * 10000 : 0,
+                                            x_pwait_reply, pw )))
+            x_pwait_reply( pw );
     }
 }
 
