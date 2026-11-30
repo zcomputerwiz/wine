@@ -696,3 +696,16 @@ HRESULT WINAPI TF_InitMlngInfo(void)
     FIXME("stub\n");
     return S_OK;
 }
+
+/***********************************************************************
+ *              TF_Notify (MSCTF.@)
+ *
+ * user32 notifies the text services of window events through it. Measured on Windows 11 at the API boundary in Notepad:
+ * user32 calls TF_Notify(0x30000, 1, pointer to a window handle), which returns 0; the Windows App SDK looks the export
+ * up too. Nothing is done here.
+ */
+HRESULT WINAPI TF_Notify(UINT msg, WPARAM wparam, LPARAM lparam)
+{
+    TRACE("msg %#x, wparam %#Ix, lparam %#Ix.\n", msg, wparam, lparam);
+    return S_OK;
+}
