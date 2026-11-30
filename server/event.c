@@ -34,6 +34,7 @@
 #include "thread.h"
 #include "request.h"
 #include "security.h"
+#include "wine/wex_session0.h"
 
 static const WCHAR event_name[] = {'E','v','e','n','t'};
 
@@ -228,6 +229,51 @@ void reset_event( struct event *event )
     reset_sync( event->sync );
 }
 
+/* WineExplorer X1 (docs/SESSION0_CROSS_SERVER.md), session 0: create (or open the existing) or only open the event
+ * name in the global \BaseNamedObjects; *created says which. NULL with the error set */
+struct object *x_global_event( const struct unicode_str *name, unsigned int attr, int create, int manual,
+                               int initial, int *created )
+{
+    struct event_init_data data = { .manual_reset = manual, .initial_state = initial };
+    struct object_params params = { .ops = &event_ops, .name = *name, .attr = attr, .init_data = &data };
+    struct object *obj;
+
+    *created = 0;
+    if (!(params.root = get_global_bno_directory())) return NULL;
+    if (create)
+    {
+        params.attr |= OBJ_OPENIF;
+        obj = create_named_object( &params );
+        *created = obj && get_error() != STATUS_OBJECT_NAME_EXISTS;
+    }
+    else obj = open_named_object( &params );
+    release_object( params.root );
+    return obj;
+}
+
+/* X1, session 0: an operation on an event for another server (SET_EVENT, RESET_EVENT, PULSE_EVENT, or -1 to query):
+ * the previous state and whether it is manual-reset */
+unsigned int x_event_op( struct object *obj, int op, unsigned int *prev, unsigned int *manual )
+{
+    struct event *event = (struct event *)obj;
+    struct event_sync *sync;
+
+    if (obj->ops != &event_ops) return STATUS_OBJECT_TYPE_MISMATCH;
+    if (event->sync->ops != &event_sync_ops) return STATUS_NOT_SUPPORTED;  /* in-process */
+    sync = (struct event_sync *)event->sync;
+    *prev = sync->signaled;
+    *manual = sync->manual;
+    switch (op)
+    {
+    case -1: break;
+    case SET_EVENT: set_event( event ); break;
+    case RESET_EVENT: reset_event( event ); break;
+    case PULSE_EVENT: set_event( event ); reset_event( event ); break;
+    default: return STATUS_INVALID_PARAMETER;
+    }
+    return STATUS_SUCCESS;
+}
+
 static void event_dump( struct object *obj, int verbose )
 {
     struct event *event = (struct event *)obj;
@@ -337,13 +383,18 @@ DECL_HANDLER(create_event)
     struct object_params params = { .ops = &event_ops, .access = req->access, .init_data = &data };
 
     if (!get_req_object_attributes( &params )) return;
-    reply->handle = create_named_obj_handle( current->process, &params );
+    /* WineExplorer X1: a Global\ name in a session is session 0's */
+    if (!x_sync_create_routed( WEX_X_TYPE_EVENT, &params, req->access, (req->manual_reset ? WEX_X_EVENT_MANUAL : 0) |
+                               (req->initial_state ? WEX_X_EVENT_SIGNALED : 0), 0, &reply->handle ))
+        reply->handle = create_named_obj_handle( current->process, &params );
     if (params.root) release_object( params.root );
 }
 
 /* open a handle to an event */
 DECL_HANDLER(open_event)
 {
+    if (x_sync_open_routed( WEX_X_TYPE_EVENT, req->rootdir, get_req_unicode_str(), req->access, req->attributes,
+                            &reply->handle )) return;
     reply->handle = open_object( current->process, req->rootdir, req->access,
                                  &event_ops, get_req_unicode_str(), req->attributes );
 }

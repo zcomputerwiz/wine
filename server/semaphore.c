@@ -34,6 +34,7 @@
 #include "thread.h"
 #include "request.h"
 #include "security.h"
+#include "wine/wex_session0.h"
 
 static const WCHAR semaphore_name[] = {'S','e','m','a','p','h','o','r','e'};
 
@@ -201,6 +202,50 @@ static void semaphore_destroy( struct object *obj )
     if (sem->sync) release_object( sem->sync );
 }
 
+/* WineExplorer X1 (docs/SESSION0_CROSS_SERVER.md), session 0: create (or open the existing) or only open the
+ * semaphore name in the global \BaseNamedObjects; *created says which. NULL with the error set */
+struct object *x_global_semaphore( const struct unicode_str *name, unsigned int attr, int create,
+                                   unsigned int initial, unsigned int max, int *created )
+{
+    struct semaphore_init_data data = { .initial = initial, .max = max };
+    struct object_params params = { .ops = &semaphore_ops, .name = *name, .attr = attr, .init_data = &data };
+    struct object *obj;
+
+    *created = 0;
+    if (create && (!max || initial > max))
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return NULL;
+    }
+    if (!(params.root = get_global_bno_directory())) return NULL;
+    if (create)
+    {
+        params.attr |= OBJ_OPENIF;
+        obj = create_named_object( &params );
+        *created = obj && get_error() != STATUS_OBJECT_NAME_EXISTS;
+    }
+    else obj = open_named_object( &params );
+    release_object( params.root );
+    return obj;
+}
+
+/* X1, session 0: release a semaphore for another server (count 0: only query); the previous count and the maximum */
+unsigned int x_semaphore_op( struct object *obj, unsigned int count, unsigned int *prev, unsigned int *max )
+{
+    struct semaphore *sem = (struct semaphore *)obj;
+    struct semaphore_sync *sync;
+
+    if (obj->ops != &semaphore_ops) return STATUS_OBJECT_TYPE_MISMATCH;
+    if (sem->sync->ops != &semaphore_sync_ops) return STATUS_NOT_SUPPORTED;  /* in-process */
+    sync = (struct semaphore_sync *)sem->sync;
+    *prev = sync->count;
+    *max = sync->max;
+    if (!count) return STATUS_SUCCESS;
+    clear_error();
+    release_semaphore( sync, count, NULL );
+    return get_error();
+}
+
 /* create a semaphore */
 DECL_HANDLER(create_semaphore)
 {
@@ -214,13 +259,17 @@ DECL_HANDLER(create_semaphore)
     }
 
     if (!get_req_object_attributes( &params )) return;
-    reply->handle = create_named_obj_handle( current->process, &params );
+    /* WineExplorer X1: a Global\ name in a session is session 0's */
+    if (!x_sync_create_routed( WEX_X_TYPE_SEMAPHORE, &params, req->access, req->initial, req->max, &reply->handle ))
+        reply->handle = create_named_obj_handle( current->process, &params );
     if (params.root) release_object( params.root );
 }
 
 /* open a handle to a semaphore */
 DECL_HANDLER(open_semaphore)
 {
+    if (x_sync_open_routed( WEX_X_TYPE_SEMAPHORE, req->rootdir, get_req_unicode_str(), req->access, req->attributes,
+                            &reply->handle )) return;
     reply->handle = open_object( current->process, req->rootdir, req->access,
                                  &semaphore_ops, get_req_unicode_str(), req->attributes );
 }

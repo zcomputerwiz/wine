@@ -1104,6 +1104,19 @@ void x_conn_frame( struct x_conn *conn, const void *buf, size_t size, int bad, i
 /* ---- the owner's requests ---- */
 
 static unsigned long long lab_last_ref;  /* the newest reference issued (for the lab's look at its token) */
+static struct x_peer *opening_peer;      /* the peer whose OPEN a kind's open() is serving */
+
+/* X1: in a kind's open(), the peer it serves */
+struct x_peer *x_opening_peer(void)
+{
+    return opening_peer;
+}
+
+/* X1: does the thread id belong to the peer's server (a block session 0 leased to it, R6)? */
+int x_peer_owns_id( const struct x_peer *peer, unsigned int id )
+{
+    return session0_id_leased_to( id, peer->epoch.pid, peer->uid, peer->epoch.start );
+}
 
 /* the lab (wex_x0lab.c): the token session 0 built for the newest reference (link_bound_token, with the link-bound
  * token policy applied), a reference; NULL when that reference is gone */
@@ -1147,8 +1160,10 @@ static void x_serve_open( struct x_conn *conn, const struct wex_x_header *hdr, c
         x_reply( conn, hdr, STATUS_INSUFFICIENT_RESOURCES, 0, NULL, 0 );
         return;
     }
+    opening_peer = peer;  /* X1: a mutex created owned names its owner with the peer */
     status = ops->open( body + sizeof(open) + hdr->desc_size, open.name_size, open.access, token, peer->uid, &obj,
                         &granted.access, &created );
+    opening_peer = NULL;
     if (!status && !(ref = calloc( 1, sizeof(*ref) )))
     {
         release_object( obj );

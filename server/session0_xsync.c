@@ -1,0 +1,597 @@
+/*
+ * WineExplorer system tier: Global\ events, mutexes and semaphores across servers (X1, M1 and M2)
+ *
+ * Copyright 2026 WineExplorer Desktop Environment Project
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+ */
+
+/* docs/SESSION0_CROSS_SERVER.md, "X1 design". Session 0 owns every Global\ event, mutex and semaphore (they are its
+ * server objects: session 0 never uses in-process syncs, X0 condition 3):
+ * - session 0 serves them as types of X5's kind WEX_X_KIND_GLOBAL: a creation (no SeCreateGlobalPrivilege, as on
+ *   Windows; the creator's descriptor checked for the caller's token) or an open (the object's descriptor for the
+ *   caller's token); a mutex created owned is owned by the caller's thread as a remote owner (peer, tid);
+ * - a session's server answers create_event, open_event and the others for such a name with a call (ntdll waits on
+ *   it, as for sections); the reply becomes an x_rsync, a stand-in holding the reference, whose handles are bounded
+ *   by the rights granted. */
+
+#include "config.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+
+#include "ntstatus.h"
+#define WIN32_NO_STATUS
+#include "windef.h"
+#include "winternl.h"
+
+#include "handle.h"
+#include "object.h"
+#include "process.h"
+#include "request.h"
+#include "security.h"
+#include "thread.h"
+#include "session0.h"
+#include "session0_x.h"
+
+#define X1_DEADLINE       5   /* seconds: a creation or open without an answer fails, as X5's */
+
+static const WCHAR bno_prefix[] = {'\\','B','a','s','e','N','a','m','e','d','O','b','j','e','c','t','s','\\'};
+
+/* ---- session 0: the types of WEX_X_KIND_GLOBAL ---- */
+
+static const struct type_descr *sync_type( unsigned int type )
+{
+    switch (type)
+    {
+    case WEX_X_TYPE_EVENT: return &event_type;
+    case WEX_X_TYPE_MUTEX: return &mutex_type;
+    case WEX_X_TYPE_SEMAPHORE: return &semaphore_type;
+    }
+    return NULL;
+}
+
+unsigned int x_sync_open( const struct wex_x_global_open *go, const struct unicode_str *leaf,
+                          const struct security_descriptor *sd, unsigned int access, struct token *token, uid_t uid,
+                          struct object **ret, unsigned int *granted, int *created )
+{
+    unsigned int attr = go->attributes & OBJ_CASE_INSENSITIVE, allowed, status;
+    int create = go->disposition == WEX_X_GLOBAL_CREATE;
+    struct x_peer *peer = x_opening_peer();
+    struct object *obj = NULL;
+
+    *created = 0;
+    if (go->sync_init && go->type == WEX_X_TYPE_MUTEX && (!create || !peer || !x_peer_owns_id( peer, go->sync_init )))
+        return STATUS_INVALID_PARAMETER;  /* an owner identity names a thread of the caller's own server */
+    /* C3: the creator's descriptor, checked for the caller's token, before anything exists */
+    if (create && sd && (status = sd_check_new_object( token, sd )))
+    {
+        fprintf( stderr, "x1: refused a global object's descriptor (status %08x, control %04x, sacl %u)\n",
+                 status, sd->control, sd->sacl_len );
+        return status;
+    }
+    clear_error();
+    switch (go->type)
+    {
+    case WEX_X_TYPE_EVENT:
+        obj = x_global_event( leaf, attr, create, !!(go->sync_init & WEX_X_EVENT_MANUAL),
+                              !!(go->sync_init & WEX_X_EVENT_SIGNALED), created );
+        break;
+    case WEX_X_TYPE_MUTEX:
+        obj = x_global_mutex( leaf, attr, create, created );
+        break;
+    case WEX_X_TYPE_SEMAPHORE:
+        if (create && go->size > 0x7fffffff) return STATUS_INVALID_PARAMETER;
+        obj = x_global_semaphore( leaf, attr, create, go->sync_init, (unsigned int)go->size, created );
+        break;
+    default:
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (!obj) return get_error() ? get_error() : STATUS_NO_MEMORY;
+    clear_error();
+    if (*created)
+    {
+        struct security_descriptor *def = NULL;
+        const struct security_descriptor *use = sd;
+        unsigned int info = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+
+        if (!use && !(use = def = x_default_creation_sd( token )))
+        {
+            release_object( obj );
+            return STATUS_NO_MEMORY;
+        }
+        if (sd && (sd->control & SE_SACL_PRESENT)) info |= SACL_SECURITY_INFORMATION;
+        if (!set_sd_defaults_from_token( obj, use, info, token ))
+        {
+            free( def );
+            release_object( obj );
+            return get_error() ? get_error() : STATUS_NO_MEMORY;
+        }
+        free( def );
+        if (go->type == WEX_X_TYPE_MUTEX && go->sync_init)
+        {
+            struct remote_owner owner = { peer, go->sync_init };
+            if ((status = remote_mutex_grab( obj, &owner )))
+            {
+                release_object( obj );
+                return status;
+            }
+        }
+        /* the creator gets what it asked for (as a local creation's handle does) */
+        allowed = map_access( access & ~MAXIMUM_ALLOWED, &obj->ops->type->mapping );
+        if (access & MAXIMUM_ALLOWED) allowed = obj->ops->type->valid_access;
+        *granted = allowed;
+        *ret = obj;
+        return STATUS_SUCCESS;
+    }
+    /* an open, or a creation that found the name: the object's descriptor decides; another type was refused above
+     * (STATUS_OBJECT_TYPE_MISMATCH from the named object lookup) */
+    allowed = access;
+    if (!check_object_access( token, obj, &allowed ))
+    {
+        release_object( obj );
+        clear_error();
+        return STATUS_ACCESS_DENIED;
+    }
+    *granted = allowed;
+    *ret = obj;
+    return STATUS_SUCCESS;
+}
+
+int x_is_global_sync( struct object *obj )
+{
+    const struct type_descr *type = obj->ops->type;
+    return type == &event_type || type == &mutex_type || type == &semaphore_type;
+}
+
+unsigned int x_sync_reply( struct object *obj, int created, void **data, size_t *size )
+{
+    struct wex_x_sync_info *info;
+
+    if (!(info = calloc( 1, sizeof(*info) ))) return STATUS_NO_MEMORY;
+    info->created = created;
+    *data = info;
+    *size = sizeof(*info);
+    return STATUS_SUCCESS;
+}
+
+/* ---- a session's server: the stand-in for a remote event, mutex or semaphore ---- */
+
+struct x_rsync
+{
+    struct object        obj;
+    struct x_held       *held;       /* the reference at session 0 (dead once session 0's epoch ended) */
+    unsigned int         type;       /* WEX_X_TYPE_* */
+    struct object       *sync;       /* what a local wait on it waits on (X1 step 3 routes such waits) */
+    WCHAR               *name;       /* \BaseNamedObjects\NAME, for name queries */
+    data_size_t          name_len;
+};
+
+static void rsync_dump( struct object *obj, int verbose );
+static struct object *rsync_get_sync( struct object *obj );
+static WCHAR *rsync_get_full_name( struct object *obj, data_size_t max, data_size_t *ret_len );
+static void rsync_destroy( struct object *obj );
+
+#define RSYNC_OPS( name, type_descr ) \
+static const struct object_ops name = \
+{ \
+    .size          = sizeof(struct x_rsync), \
+    .type          = &type_descr, \
+    .dump          = rsync_dump, \
+    .get_sync      = rsync_get_sync, \
+    .get_full_name = rsync_get_full_name, \
+    .set_sd        = proxy_set_sd, \
+    .destroy       = rsync_destroy, \
+}
+RSYNC_OPS( rsync_event_ops, event_type );
+RSYNC_OPS( rsync_mutex_ops, mutex_type );
+RSYNC_OPS( rsync_semaphore_ops, semaphore_type );
+
+static const struct object_ops *rsync_ops_of( unsigned int type )
+{
+    switch (type)
+    {
+    case WEX_X_TYPE_EVENT: return &rsync_event_ops;
+    case WEX_X_TYPE_MUTEX: return &rsync_mutex_ops;
+    case WEX_X_TYPE_SEMAPHORE: return &rsync_semaphore_ops;
+    }
+    return NULL;
+}
+
+/* is obj a stand-in for a remote event, mutex or semaphore? */
+int is_x_rsync( struct object *obj )
+{
+    return obj->ops == &rsync_event_ops || obj->ops == &rsync_mutex_ops || obj->ops == &rsync_semaphore_ops;
+}
+
+static void rsync_dump( struct object *obj, int verbose )
+{
+    struct x_rsync *rs = (struct x_rsync *)obj;
+    fprintf( stderr, "Remote sync type=%u ref=%016llx%s\n", rs->type, rs->held ? rs->held->id : 0ull,
+             rs->held && !rs->held->peer ? " (dead)" : "" );
+}
+
+static struct object *rsync_get_sync( struct object *obj )
+{
+    struct x_rsync *rs = (struct x_rsync *)obj;
+    return grab_object( rs->sync );
+}
+
+static WCHAR *rsync_get_full_name( struct object *obj, data_size_t max, data_size_t *ret_len )
+{
+    struct x_rsync *rs = (struct x_rsync *)obj;
+    WCHAR *ret;
+
+    if (!rs->name || !(ret = memdup( rs->name, min( max, rs->name_len )))) return NULL;
+    *ret_len = min( max, rs->name_len );
+    return ret;
+}
+
+static void x_ignore( void *ctx, unsigned int status, const struct wex_x_header *reply, const void *body, size_t size )
+{
+}
+
+static void rsync_destroy( struct object *obj )
+{
+    struct x_rsync *rs = (struct x_rsync *)obj;
+
+    if (rs->held)
+    {
+        if (rs->held->peer)
+            x_call( rs->held->peer, WEX_X_RELEASE, rs->held->id, NULL, 0, NULL, 0, NULL, 0, 0, x_ignore, NULL );
+        x_held_free( rs->held );
+    }
+    if (rs->sync) release_object( rs->sync );
+    free( rs->name );
+}
+
+static struct x_rsync *create_rsync( unsigned int type, struct x_held *held, const WCHAR *leaf, data_size_t leaf_len )
+{
+    struct x_rsync *rs;
+
+    if (!(rs = alloc_object( rsync_ops_of( type )))) return NULL;
+    rs->held = held;
+    rs->type = type;
+    rs->name = NULL;
+    rs->name_len = 0;
+    if (!(rs->sync = (struct object *)create_server_internal_sync( 1, 0 )))
+    {
+        rs->held = NULL;  /* the caller still owns it */
+        release_object( rs );
+        return NULL;
+    }
+    if ((rs->name = malloc( sizeof(bno_prefix) + leaf_len )))
+    {
+        memcpy( rs->name, bno_prefix, sizeof(bno_prefix) );
+        memcpy( (char *)rs->name + sizeof(bno_prefix), leaf, leaf_len );
+        rs->name_len = sizeof(bno_prefix) + leaf_len;
+    }
+    return rs;
+}
+
+/* ---- a session's server: the call of a creation or open ---- */
+
+struct x_ycall
+{
+    struct object        obj;
+    struct object       *sync;       /* signaled when the call has ended */
+    struct process      *caller;     /* only this process takes the result */
+    struct x_peer       *peer;
+    struct x_rsync      *result;
+    struct timeout_user *timeout;
+    struct timeout_user *retry;
+    unsigned int         type;
+    unsigned int         status;     /* STATUS_PENDING while it runs */
+    unsigned int         granted;
+    unsigned int         access;
+    unsigned int         attributes;
+    int                  existed;    /* a creation that opened the existing object */
+    int                  is_create;
+    WCHAR               *leaf;
+    data_size_t          leaf_len;
+    struct wex_x_open    open;
+    void                *desc;
+    data_size_t          desc_size;
+    char                *extra;
+    size_t               extra_size;
+};
+
+static void ycall_dump( struct object *obj, int verbose );
+static struct object *ycall_get_sync( struct object *obj );
+static void ycall_destroy( struct object *obj );
+
+static const struct object_ops ycall_ops =
+{
+    .size     = sizeof(struct x_ycall),
+    .type     = &no_type,
+    .dump     = ycall_dump,
+    .get_sync = ycall_get_sync,
+    .destroy  = ycall_destroy,
+};
+
+static void ycall_dump( struct object *obj, int verbose )
+{
+    struct x_ycall *call = (struct x_ycall *)obj;
+    fprintf( stderr, "Global sync call type=%u status=%08x\n", call->type, call->status );
+}
+
+static struct object *ycall_get_sync( struct object *obj )
+{
+    struct x_ycall *call = (struct x_ycall *)obj;
+    return grab_object( call->sync );
+}
+
+static void ycall_destroy( struct object *obj )
+{
+    struct x_ycall *call = (struct x_ycall *)obj;
+
+    if (call->timeout) remove_timeout_user( call->timeout );
+    if (call->retry) remove_timeout_user( call->retry );
+    if (call->result) release_object( call->result );
+    if (call->caller) release_object( call->caller );
+    if (call->sync) release_object( call->sync );
+    free( call->leaf );
+    free( call->desc );
+    free( call->extra );
+}
+
+static void ycall_end( struct x_ycall *call, unsigned int status )
+{
+    if (call->status != STATUS_PENDING) return;
+    if (call->timeout) remove_timeout_user( call->timeout );
+    call->timeout = NULL;
+    if (call->retry) remove_timeout_user( call->retry );
+    call->retry = NULL;
+    call->status = status;
+    signal_sync( call->sync );
+}
+
+static void ycall_done( void *ctx, unsigned int status, const struct wex_x_header *reply, const void *body,
+                        size_t body_size )
+{
+    struct x_ycall *call = ctx;
+    struct wex_x_granted granted;
+    struct wex_x_sync_info info;
+    struct x_held *held;
+    int issued = !status && reply && reply->ref;
+
+    if (!status && (body_size != sizeof(granted) + sizeof(info) || !reply->ref)) status = STATUS_INVALID_PARAMETER;
+    if (status || call->status != STATUS_PENDING)
+    {
+        if (issued)  /* a late answer or a bad reply: the reference goes at once */
+            x_call( call->peer, WEX_X_RELEASE, reply->ref, NULL, 0, NULL, 0, NULL, 0, 0, x_ignore, NULL );
+        ycall_end( call, status ? status : STATUS_IO_TIMEOUT );
+        release_object( call );
+        return;
+    }
+    memcpy( &granted, body, sizeof(granted) );
+    memcpy( &info, (const char *)body + sizeof(granted), sizeof(info) );
+    /* B183: rights on the stand-in's own descriptor are never given (they could only change this object) */
+    granted.access &= ~(WRITE_DAC | WRITE_OWNER | ACCESS_SYSTEM_SECURITY);
+    if (!(held = x_held_add( call->peer, reply->ref, granted.access )))
+    {
+        x_call( call->peer, WEX_X_RELEASE, reply->ref, NULL, 0, NULL, 0, NULL, 0, 0, x_ignore, NULL );
+        ycall_end( call, STATUS_NO_MEMORY );
+        release_object( call );
+        return;
+    }
+    if (!(call->result = create_rsync( call->type, held, call->leaf, call->leaf_len )))
+    {
+        x_call( call->peer, WEX_X_RELEASE, reply->ref, NULL, 0, NULL, 0, NULL, 0, 0, x_ignore, NULL );
+        x_held_free( held );
+        ycall_end( call, STATUS_NO_MEMORY );
+        release_object( call );
+        return;
+    }
+    if (!x_proxy_set_sd( &call->result->obj, granted.access ))
+    {
+        ycall_end( call, STATUS_NO_MEMORY );
+        release_object( call );
+        return;
+    }
+    call->granted = granted.access;
+    /* only a creation reports an existing object (ERROR_ALREADY_EXISTS); an open simply succeeds */
+    call->existed = call->is_create && !info.created;
+    ycall_end( call, STATUS_SUCCESS );
+    release_object( call );
+}
+
+static void ycall_send( void *private )
+{
+    struct x_ycall *call = private;
+    struct x_peer *peer;
+    unsigned int status;
+
+    call->retry = NULL;
+    if (call->status != STATUS_PENDING) return;
+    if (!(peer = x_peer_of_session( 0 ))) status = STATUS_CONNECTION_DISCONNECTED;
+    else
+    {
+        call->peer = peer;
+        grab_object( call );  /* for the call in flight */
+        status = x_call( peer, WEX_X_OPEN, 0, &call->open, sizeof(call->open), call->desc, call->desc_size,
+                         call->extra, call->extra_size, 0, ycall_done, call );
+        if (status == STATUS_PENDING) return;
+        release_object( call );
+    }
+    if (status == STATUS_CONNECTION_DISCONNECTED)
+        call->retry = add_timeout_user( -TICKS_PER_SEC / 10, ycall_send, call );
+    else ycall_end( call, status );
+}
+
+static void ycall_deadline( void *private )
+{
+    struct x_ycall *call = private;
+
+    call->timeout = NULL;
+    fprintf( stderr, "x1: session 0 did not answer a global object call in %u s\n", X1_DEADLINE );
+    ycall_end( call, STATUS_IO_TIMEOUT );
+}
+
+static data_size_t descriptor_size( const struct security_descriptor *sd )
+{
+    return sizeof(*sd) + sd->owner_len + sd->group_len + sd->sacl_len + sd->dacl_len;
+}
+
+/* start a creation or open at session 0 for the current thread; always handled: STATUS_PENDING with the call in
+ * *handle, or the error set */
+static void global_sync_call( unsigned int type, const struct unicode_str *leaf, unsigned int access,
+                              unsigned int attributes, const struct wex_x_global_open *go,
+                              const struct security_descriptor *sd, obj_handle_t *handle )
+{
+    struct x_ycall *call;
+    data_size_t desc_size, sd_len = sd ? descriptor_size( sd ) : 0;
+    unsigned int status;
+    size_t extra_size = sizeof(*go) + leaf->len + sd_len;
+    char *extra;
+    void *desc;
+
+    if (!(desc = x_describe_caller( current, &desc_size, &status )))
+    {
+        set_error( status );
+        return;
+    }
+    if (!(extra = malloc( extra_size )))
+    {
+        free( desc );
+        set_error( STATUS_NO_MEMORY );
+        return;
+    }
+    memcpy( extra, go, sizeof(*go) );
+    ((struct wex_x_global_open *)extra)->sd_len = sd_len;
+    memcpy( extra + sizeof(*go), leaf->str, leaf->len );
+    if (sd_len) memcpy( extra + sizeof(*go) + leaf->len, sd, sd_len );
+    if (!(call = alloc_object( &ycall_ops )))
+    {
+        free( extra );
+        free( desc );
+        return;
+    }
+    call->sync = NULL;
+    call->caller = (struct process *)grab_object( current->process );
+    call->peer = NULL;
+    call->result = NULL;
+    call->timeout = NULL;
+    call->retry = NULL;
+    call->type = type;
+    call->status = STATUS_PENDING;
+    call->granted = 0;
+    call->access = access;
+    call->attributes = attributes;
+    call->existed = 0;
+    call->is_create = go->disposition == WEX_X_GLOBAL_CREATE;
+    call->desc = desc;
+    call->desc_size = desc_size;
+    call->extra = extra;
+    call->extra_size = extra_size;
+    call->leaf_len = leaf->len;
+    if (!(call->leaf = memdup( leaf->str, leaf->len )) || !(call->sync = create_internal_sync( 1, 0 )))
+    {
+        release_object( call );
+        return;
+    }
+    call->open.kind = WEX_X_KIND_GLOBAL;
+    call->open.access = access;
+    call->open.name_size = extra_size;
+    call->open.reserved = 0;
+    call->timeout = add_timeout_user( -(timeout_t)X1_DEADLINE * TICKS_PER_SEC, ycall_deadline, call );
+    ycall_send( call );
+    if (call->status != STATUS_PENDING)
+    {
+        set_error( call->status );
+        release_object( call );
+        return;
+    }
+    if ((*handle = alloc_handle_no_access_check( current->process, call, SYNCHRONIZE, 0 )))
+        set_error( STATUS_PENDING );
+    release_object( call );
+}
+
+int x_sync_create_routed( unsigned int type, const struct object_params *params, unsigned int access,
+                          unsigned int init, unsigned int max, obj_handle_t *handle )
+{
+    struct wex_x_global_open go;
+    struct unicode_str leaf;
+
+    if (!session0_client || !global_bno_name( params->root, params->name, params->attr, &leaf )) return 0;
+    memset( &go, 0, sizeof(go) );
+    go.type = type;
+    go.disposition = WEX_X_GLOBAL_CREATE;
+    go.attributes = params->attr;
+    go.name_len = leaf.len;
+    go.sync_init = init;
+    go.size = max;
+    global_sync_call( type, &leaf, access, params->attr, &go, params->sd, handle );
+    return 1;
+}
+
+int x_sync_open_routed( unsigned int type, obj_handle_t rootdir, struct unicode_str name, unsigned int access,
+                        unsigned int attributes, obj_handle_t *handle )
+{
+    struct wex_x_global_open go;
+    struct unicode_str leaf;
+    struct object *root = NULL;
+    int global;
+
+    if (!session0_client || !name.len) return 0;
+    if (rootdir && !(root = (struct object *)get_directory_obj( current->process, rootdir ))) return 0;
+    global = global_bno_name( root, name, attributes, &leaf );
+    if (root) release_object( root );
+    if (!global) return 0;
+    memset( &go, 0, sizeof(go) );
+    go.type = type;
+    go.disposition = WEX_X_GLOBAL_OPEN;
+    go.attributes = attributes;
+    go.name_len = leaf.len;
+    global_sync_call( type, &leaf, access, attributes, &go, NULL, handle );
+    return 1;
+}
+
+/* x_object_result for an X1 call: the stand-in's handle (STATUS_OBJECT_NAME_EXISTS for a creation that opened the
+ * existing object), or the error */
+void x_sync_object_result( struct object *obj, obj_handle_t *handle )
+{
+    struct x_ycall *call = (struct x_ycall *)obj;
+    unsigned int asked, rights;
+
+    if (obj->ops != &ycall_ops)
+    {
+        set_error( STATUS_OBJECT_TYPE_MISMATCH );
+        return;
+    }
+    if (call->caller != current->process)
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        return;
+    }
+    if (call->status == STATUS_PENDING)
+    {
+        set_error( STATUS_PENDING );
+        return;
+    }
+    if (call->status)
+    {
+        set_error( call->status );
+        return;
+    }
+    /* the owner's mask is information: never more than was asked for (unless MAXIMUM_ALLOWED) */
+    asked = map_access( call->access & ~MAXIMUM_ALLOWED, &call->result->obj.ops->type->mapping );
+    rights = (call->access & MAXIMUM_ALLOWED) ? call->granted : call->granted & asked;
+    if ((*handle = alloc_handle_no_access_check( current->process, call->result, rights, call->attributes )) &&
+        call->existed)
+        set_error( STATUS_OBJECT_NAME_EXISTS );
+}

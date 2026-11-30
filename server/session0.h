@@ -80,6 +80,8 @@ extern struct token *link_bound_token( uid_t uid, unsigned int session, const vo
                                        unsigned int *status );
 /* R6, session 0: the lease an opener's id came from is still its block's */
 extern int session0_id_lease_current( unsigned int id, unsigned int serial );
+/* X1, session 0: is a thread id in a block leased to the server with this pid, account and start time? */
+extern int session0_id_leased_to( unsigned int id, pid_t pid, uid_t uid, unsigned long long start );
 /* X3, session 0: the live server (not session 0) whose id block holds id: its pid and start time */
 extern int session0_id_owner( unsigned int id, unsigned int *pid, unsigned long long *start );
 /* X3 (session0_xproc.c): session 0 opens and queries a session's processes; their owner serves them */
