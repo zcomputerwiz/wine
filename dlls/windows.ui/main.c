@@ -17,7 +17,8 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
-/* so that the GUIDs of InputHapticsManager (UniversalApiContract 19, haptics.c) are defined here too */
+/* so that the GUIDs of InputHapticsManager (UniversalApiContract 19) are defined here too; the same value is in
+ * haptics.c and tests/haptics.c: change all three together */
 #define WINDOWS_FOUNDATION_UNIVERSALAPICONTRACT_VERSION 0x130000
 #include "initguid.h"
 #include "private.h"

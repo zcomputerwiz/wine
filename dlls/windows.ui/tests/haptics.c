@@ -16,7 +16,7 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 #define COBJMACROS
-/* InputHapticsManager is UniversalApiContract 19 */
+/* InputHapticsManager is UniversalApiContract 19; the same value is in ../haptics.c and ../main.c */
 #define WINDOWS_FOUNDATION_UNIVERSALAPICONTRACT_VERSION 0x130000
 #include <stdarg.h>
 

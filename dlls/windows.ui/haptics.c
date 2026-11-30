@@ -23,7 +23,8 @@
  * manager reports its thread, the device type None and no controller, and sending a waveform returns FALSE. The
  * Windows App SDK's input code asks for the manager when a pointer is pressed on an island. */
 
-/* InputHapticsManager is UniversalApiContract 19; only this file needs it */
+/* InputHapticsManager is UniversalApiContract 19; only this file needs it. The same value is in main.c (the GUIDs) and
+ * tests/haptics.c: change all three together. */
 #define WINDOWS_FOUNDATION_UNIVERSALAPICONTRACT_VERSION 0x130000
 #include "private.h"
 
@@ -40,7 +41,10 @@ struct manager
     INT64 next_token;
 };
 
-/* the managers live as long as the process: the list holds a reference on each */
+/* The managers live as long as the process: the list holds a reference on each. They are keyed by thread id and never
+ * removed, so a later thread that gets the id of an exited one finds its manager; that is harmless (a manager keeps no
+ * state of its thread but the id), and the list grows only with the distinct thread ids that ask. What Windows answers
+ * for an exited thread's TryGetForThread is not measured yet; if it is NULL, drop the entry at DLL_THREAD_DETACH. */
 static struct list managers = LIST_INIT( managers );
 static CRITICAL_SECTION managers_cs;
 static CRITICAL_SECTION_DEBUG managers_cs_debug =
