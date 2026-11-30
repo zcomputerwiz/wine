@@ -1050,12 +1050,8 @@ static int pipe_end_set_sd( struct object *obj, const struct security_descriptor
                             unsigned int set_info )
 {
     struct pipe_end *pipe_end = (struct pipe_end *) obj;
-    if (pipe_end->bridged_sd)
-    {
-        /* B164: it could only change the proxy here, never session 0's pipe (a deviation, STOCK_CHANGES) */
-        set_error( STATUS_ACCESS_DENIED );
-        return 0;
-    }
+    /* B164: it could only change the proxy here, never session 0's pipe (a deviation, STOCK_CHANGES) */
+    if (pipe_end->bridged_sd) return proxy_set_sd( obj, sd, set_info );
     if (pipe_end->pipe) return default_set_sd( &pipe_end->pipe->obj, sd, set_info );
     set_error( STATUS_PIPE_DISCONNECTED );
     return 0;
@@ -2629,40 +2625,6 @@ static struct object *pipe_bridge_lookup( struct unicode_str *name )
 }
 
 /* a user's server: open a pipe of session 0 for the current thread */
-/* B164: a bridged client end's own descriptor: owner and group SYSTEM, and the granted access for everyone and for
- * OWNER RIGHTS (so that no owner gets the implicit WRITE_DAC: the end is a proxy, its descriptor changes nothing at
- * session 0) */
-static struct security_descriptor *bridged_end_sd( unsigned int granted )
-{
-    static const struct sid owner_rights_sid =
-        { SID_REVISION, 1, SECURITY_CREATOR_SID_AUTHORITY, { SECURITY_CREATOR_OWNER_RIGHTS_RID } };
-    size_t sys_len = sid_len( &local_system_sid ), world_len = sid_len( &world_sid );
-    size_t ow_len = sid_len( &owner_rights_sid );
-    size_t dacl_len = sizeof(struct acl) + 2 * sizeof(struct ace) + world_len + ow_len;
-    struct security_descriptor *sd;
-    struct acl *dacl;
-    struct ace *ace;
-    struct sid *sid;
-
-    if (!(sd = mem_alloc( sizeof(*sd) + 2 * sys_len + dacl_len ))) return NULL;
-    sd->control   = SE_DACL_PRESENT;
-    sd->owner_len = sys_len;
-    sd->group_len = sys_len;
-    sd->sacl_len  = 0;
-    sd->dacl_len  = dacl_len;
-    sid = (struct sid *)(sd + 1);
-    sid = copy_sid( sid, &local_system_sid );
-    copy_sid( sid, &local_system_sid );
-    dacl = (struct acl *)((char *)(sd + 1) + 2 * sys_len);
-    dacl->revision = ACL_REVISION;
-    dacl->pad1     = 0;
-    dacl->size     = dacl_len;
-    dacl->count    = 2;
-    dacl->pad2     = 0;
-    ace = set_ace( ace_first( dacl ), &world_sid, ACCESS_ALLOWED_ACE_TYPE, 0, granted );
-    set_ace( ace_next( ace ), &owner_rights_sid, ACCESS_ALLOWED_ACE_TYPE, 0, granted );
-    return sd;
-}
 
 static struct object *pipe_bridge_open_remote( struct named_pipe *pipe, unsigned int access, unsigned int options )
 {
@@ -2695,7 +2657,7 @@ static struct object *pipe_bridge_open_remote( struct named_pipe *pipe, unsigned
      * was asked all the same (cheap, and it catches our own bugs) */
     if (!(access & MAXIMUM_ALLOWED)) granted &= asked;
     granted &= ~proxy_rights;
-    if (!(sd = bridged_end_sd( granted )))
+    if (!(sd = make_proxy_sd( granted )))  /* B183: the one proxy descriptor */
     {
         close( sock );
         return NULL;
