@@ -449,6 +449,7 @@ static void test_PackageManager(void)
     IIterator_Package *iter;
     IPackage *package;
     HSTRING str, str2;
+    boolean has_current;
     HRESULT hr;
     LONG ref;
 
@@ -488,7 +489,6 @@ static void test_PackageManager(void)
     hr = IPackageManager_FindPackagesByNamePublisher( manager, NULL, str2, &packages );
     ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
     hr = IPackageManager_FindPackagesByNamePublisher( manager, str, str2, &packages );
-    todo_wine
     ok( hr == S_OK || broken(hr == E_ACCESSDENIED) /* Requires admin privileges */, "got hr %#lx.\n", hr );
     if (hr == S_OK) IIterable_Package_Release( packages );
     WindowsDeleteString( str );
@@ -498,7 +498,6 @@ static void test_PackageManager(void)
     ok( hr == S_OK, "got hr %#lx.\n", hr );
 
     hr = IPackageManager2_FindPackagesWithPackageTypes( manager2, 1, &packages );
-    todo_wine
     ok( hr == S_OK || broken(hr == E_ACCESSDENIED) /* Requires admin privileges */, "got hr %#lx.\n", hr );
     if (hr == S_OK) IIterable_Package_Release( packages );
 
@@ -506,17 +505,26 @@ static void test_PackageManager(void)
     ok( ref == 2, "got ref %ld.\n", ref );
 
     hr = IPackageManager_FindPackages( manager, &packages );
-    todo_wine
     ok( hr == S_OK || broken(hr == E_ACCESSDENIED) /* w8adm */, "got hr %#lx.\n", hr );
     if (hr != S_OK)
     {
-        todo_wine
         win_skip("Unable to list packages, skipping package manager tests\n");
         goto skip_tests;
     }
 
     hr = IIterable_Package_First( packages, &iter );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
+    has_current = FALSE;
+    hr = IIterator_Package_get_HasCurrent( iter, &has_current );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (!has_current)
+    {
+        /* Windows always has packages; a new Wine prefix has none registered */
+        skip("No packages registered, skipping the installed location tests\n");
+        IIterator_Package_Release( iter );
+        IIterable_Package_Release( packages );
+        goto register_package;
+    }
     hr = IIterator_Package_get_Current( iter, &package );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     hr = IPackage_get_InstalledLocation( package, &storage_folder );
@@ -536,6 +544,7 @@ static void test_PackageManager(void)
     ref = IIterable_Package_Release( packages );
     ok( !ref, "got ref %ld.\n", ref );
 
+register_package:
     if (SUCCEEDED(test_register_package( manager, &package )))
     {
         test_execute_package( package );
