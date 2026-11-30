@@ -4454,12 +4454,37 @@ static HRESULT adapter_gl_create_swapchain(struct wined3d_device *device,
     return hr;
 }
 
+/* On the CS thread, after the work queued before the swapchain's destruction (its buffers' destruction included). A
+ * context belongs to the device and a thread, and points at the swapchain it last drew to; drawing to a texture of no
+ * swapchain (offscreen, or a composition surface) keeps that pointer, and the next acquire takes the window and the
+ * device context from it. A context of a destroyed swapchain moves to the device's first swapchain. */
+static void wined3d_swapchain_gl_destroy_object(void *object)
+{
+    struct wined3d_swapchain_gl *swapchain_gl = object;
+    struct wined3d_swapchain *swapchain = &swapchain_gl->s;
+    struct wined3d_device *device = swapchain->device;
+    struct wined3d_swapchain *next = NULL;
+    unsigned int i;
+
+    if (device->swapchain_count && device->swapchains[0] != swapchain)
+        next = device->swapchains[0];
+    for (i = 0; i < device->context_count; ++i)
+    {
+        struct wined3d_context *context = device->contexts[i];
+
+        if (context->swapchain != swapchain) continue;
+        TRACE("Moving context %p from destroyed swapchain %p to swapchain %p.\n", context, swapchain, next);
+        context->swapchain = next;
+    }
+    free(swapchain_gl);
+}
+
 static void adapter_gl_destroy_swapchain(struct wined3d_swapchain *swapchain)
 {
     struct wined3d_swapchain_gl *swapchain_gl = wined3d_swapchain_gl(swapchain);
 
     wined3d_swapchain_gl_cleanup(swapchain_gl);
-    free(swapchain_gl);
+    wined3d_cs_destroy_object(swapchain->device->cs, wined3d_swapchain_gl_destroy_object, swapchain_gl);
 }
 
 static HRESULT adapter_gl_create_buffer(struct wined3d_device *device,
