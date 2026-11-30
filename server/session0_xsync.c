@@ -695,6 +695,21 @@ unsigned int x_sync_serve( struct x_peer *peer, struct object *obj, unsigned int
     return STATUS_INVALID_PARAMETER;
 }
 
+void x_sync_give_back( struct object *obj )
+{
+    unsigned int prev, extra;
+
+    switch (sync_type_of( obj ))
+    {
+    case WEX_X_TYPE_EVENT:
+        if (!x_event_op( obj, -1, &prev, &extra ) && !extra) x_event_op( obj, SET_EVENT, &prev, &extra );
+        break;
+    case WEX_X_TYPE_SEMAPHORE:
+        x_semaphore_op( obj, 1, &prev, &extra );
+        break;
+    }
+}
+
 /* ---- a session's server: the call of an operation ---- */
 
 struct x_zcall
