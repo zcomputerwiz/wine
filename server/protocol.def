@@ -2342,6 +2342,14 @@ struct process_info
 @END
 
 
+/* WineExplorer system tier (B216): the users' sessions linked to session 0, for a program of session 0 (the
+   Terminal Services session list): per session its id, the account's uid and the Unix pid of its server */
+@REQ(get_session0_sessions)
+@REPLY
+    VARARG(sessions,uints);    /* triples: session id, uid, server pid */
+@END
+
+
 /* WineExplorer (H3): the class of a service's caller, decided by the server (token_caller_class, WEX_CALLER_* of
    wine/wex_caller.h): the client of the connection of a pipe server end, or a token */
 @REQ(get_caller_class)
