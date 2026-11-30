@@ -283,6 +283,20 @@ unsigned int remote_mutex_release( struct object *obj, const struct remote_owner
     return get_error();
 }
 
+/* a grant that never reached its waiter goes back: released once as that identity, and abandoned again if the grant
+ * took an abandoned mutex (A1: on Windows that waiter never took it, so the next one sees the abandonment) */
+unsigned int remote_mutex_give_back( struct object *obj, const struct remote_owner *owner, int abandoned )
+{
+    struct mutex_sync *sync;
+
+    clear_error();
+    if (!(sync = get_remote_mutex_sync( obj ))) return get_error();
+    if (!is_remote_owner( sync, owner )) return STATUS_MUTANT_NOT_OWNED;
+    if (abandoned && sync->count == 1) sync->abandoned = 1;  /* before do_release wakes the next waiter */
+    do_release( sync, NULL, owner, 1 );
+    return get_error();
+}
+
 unsigned int remote_mutex_query( struct object *obj, const struct remote_owner *owner,
                                  unsigned int *count, int *owned, int *abandoned )
 {

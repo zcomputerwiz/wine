@@ -471,7 +471,8 @@ static void x_cached_free( struct x_peer *peer, struct x_cached *c, int delivere
     list_remove( &c->entry );
     peer->cached_count--;
     if (!delivered && c->wait_back_count)
-        x_give_back_grant( peer, c->wait_tid, c->wait_back, c->wait_back_count, 1, STATUS_WAIT_0 );
+        x_give_back_grant( peer, c->wait_tid, c->wait_back, c->wait_back_count, 1,
+                           c->status >= STATUS_ABANDONED_WAIT_0 ? STATUS_ABANDONED_WAIT_0 : STATUS_WAIT_0 );
     for (i = 0; i < c->wait_back_count; i++) release_object( c->wait_back[i] );
     free( c->wait_back );
     if (c->give_back)
@@ -791,12 +792,12 @@ static void x_pwait_done( void *ctx, unsigned int status )
 }
 
 /* give back one object a grant took: a mutex is released once as the waiting identity (the thread never got it) */
-static void x_give_back_one( struct x_peer *peer, unsigned int tid, struct object *obj )
+static void x_give_back_one( struct x_peer *peer, unsigned int tid, struct object *obj, int abandoned )
 {
     struct remote_owner owner = { peer, tid };
-    unsigned int prev;
 
-    if (obj->ops->type == &mutex_type) remote_mutex_release( obj, &owner, &prev );
+    /* A1: an abandoned mutex's grant took the abandonment: it goes back abandoned */
+    if (obj->ops->type == &mutex_type) remote_mutex_give_back( obj, &owner, abandoned );
     else x_sync_give_back( obj );
 }
 
@@ -806,9 +807,13 @@ static void x_give_back_grant( struct x_peer *peer, unsigned int tid, struct obj
 {
     unsigned int i, index = status >= STATUS_ABANDONED_WAIT_0 ? status - STATUS_ABANDONED_WAIT_0 : status;
 
+    int abandoned = status >= STATUS_ABANDONED_WAIT_0;
+
     if (status == STATUS_CANCELLED || index >= count) return;
-    if (wait_all) for (i = 0; i < count; i++) x_give_back_one( peer, tid, objects[i] );
-    else x_give_back_one( peer, tid, objects[index] );
+    /* (a wait-all reports one abandoned mark for the whole wait, not which mutex: each of its mutexes goes back
+     * abandoned then, a rare over-report on a thread's end or a peer's) */
+    if (wait_all) for (i = 0; i < count; i++) x_give_back_one( peer, tid, objects[i], abandoned );
+    else x_give_back_one( peer, tid, objects[index], abandoned );
 }
 
 /* the holder's CANCEL: a wait still waiting is withdrawn and answers STATUS_CANCELLED; one already satisfied keeps
@@ -840,7 +845,8 @@ static void x_cached_wait_gone( struct x_peer *peer, unsigned int call )
     LIST_FOR_EACH_ENTRY( c, &peer->cached, struct x_cached, entry )
     {
         if (c->type != WEX_X_WAIT || c->call != call) continue;
-        x_give_back_grant( peer, c->wait_tid, c->wait_back, c->wait_back_count, 1, STATUS_WAIT_0 );
+        x_give_back_grant( peer, c->wait_tid, c->wait_back, c->wait_back_count, 1,
+                           c->status >= STATUS_ABANDONED_WAIT_0 ? STATUS_ABANDONED_WAIT_0 : STATUS_WAIT_0 );
         for (i = 0; i < c->wait_back_count; i++) release_object( c->wait_back[i] );
         c->wait_back_count = 0;
         c->status = STATUS_CANCELLED;  /* a resend after a relink learns the same */

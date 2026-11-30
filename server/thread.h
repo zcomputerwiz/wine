@@ -138,6 +138,7 @@ extern unsigned int remote_wait_start( struct object *objects[], unsigned int co
 extern void remote_wait_cancel( struct thread_wait *wait );
 extern unsigned int remote_mutex_grab( struct object *obj, const struct remote_owner *owner );
 extern unsigned int remote_mutex_release( struct object *obj, const struct remote_owner *owner, unsigned int *prev );
+extern unsigned int remote_mutex_give_back( struct object *obj, const struct remote_owner *owner, int abandoned );
 extern unsigned int remote_mutex_query( struct object *obj, const struct remote_owner *owner,
                                         unsigned int *count, int *owned, int *abandoned );
 extern void abandon_remote_mutexes( const void *peer, thread_id_t tid );
