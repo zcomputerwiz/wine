@@ -141,6 +141,13 @@ extern unsigned int remote_mutex_release( struct object *obj, const struct remot
 extern unsigned int remote_mutex_query( struct object *obj, const struct remote_owner *owner,
                                         unsigned int *count, int *owned, int *abandoned );
 extern void abandon_remote_mutexes( const void *peer, thread_id_t tid );
+/* WineExplorer X1, a session's server (session0_xsync.c): a wait on stand-ins becomes a wait on one remote wait call
+ * (NULL when none is involved; NULL with *error when it cannot be served); before a timeout or user APC ends such a
+ * wait, 1 to let it end, 0 while its cancel is answered; a thread's end withdraws its remote waits */
+extern struct object *x_wait_route( struct object **objects, unsigned int count, const obj_handle_t *handles,
+                                    int wait_all, int flags, unsigned int *error );
+extern int x_wait_decided( struct object *obj, unsigned int status );
+extern void x_thread_end( struct thread *thread );
 
 extern enum select_opcode get_wait_queue_select_op( struct wait_queue_entry *entry );
 extern client_ptr_t get_wait_queue_key( struct wait_queue_entry *entry );
