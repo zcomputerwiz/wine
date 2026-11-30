@@ -124,7 +124,8 @@ static const struct IActivationFactoryVtbl activation_factory_vtbl =
 DEFINE_IINSPECTABLE(design_mode_statics, IDesignModeStatics, struct design_mode_statics, IActivationFactory_iface)
 
 /* An app runs outside a XAML designer, so design mode is off: measured on Windows 11, both properties succeed with FALSE. The
- * Windows App SDK asks when it opens a dialog, and an E_NOTIMPL here ends the app (WineExplorer KNOWN_BUGS B227). */
+ * Windows App SDK asks when it opens a dialog, and an E_NOTIMPL here ends the app (WineExplorer KNOWN_BUGS B227). E_POINTER
+ * for a NULL value is not measured. */
 static HRESULT WINAPI design_mode_statics_DesignModeEnabled(IDesignModeStatics *iface, boolean *value)
 {
     TRACE("iface %p, value %p.\n", iface, value);

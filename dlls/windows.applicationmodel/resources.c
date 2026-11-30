@@ -2120,6 +2120,36 @@ static HRESULT loader_string( struct resource_loader *impl, const WCHAR *resourc
     return hr;
 }
 
+/* A string of the package manifest (DisplayName and the like): an "ms-resource:" name is looked up under the manifest's
+ * default map "Resources/" ("ms-resource:AppName"), then from the root of the package's map for a name that carries its
+ * map ("ms-resource:Resources/AppStoreName", Notepad's), for the view-independent context; any other text is the value
+ * itself. A name the package's resources do not hold gives the text unchanged (not measured on Windows). */
+HRESULT resource_manifest_string( const WCHAR *text, HSTRING *value )
+{
+    struct resource_loader loader = {0};
+    struct pri *pri;
+    HRESULT hr;
+
+    *value = NULL;
+    if (wcsnicmp( text, L"ms-resource:", 12 ) || !text[12]) return WindowsCreateString( text, wcslen( text ), value );
+    if (FAILED(get_pri( &pri )) || !pri) return WindowsCreateString( text, wcslen( text ), value );
+    loader.pri = pri;
+    loader.prefix = (WCHAR *)L"Resources/";
+    hr = loader_string( &loader, text, value );
+    if (SUCCEEDED(hr) && !WindowsGetStringLen( *value ))
+    {
+        WindowsDeleteString( *value );
+        loader.prefix = (WCHAR *)L"";
+        hr = loader_string( &loader, text, value );
+    }
+    if (SUCCEEDED(hr) && !WindowsGetStringLen( *value ))
+    {
+        WindowsDeleteString( *value );
+        hr = WindowsCreateString( text, wcslen( text ), value );
+    }
+    return hr;
+}
+
 static HRESULT WINAPI resource_loader_GetString( IResourceLoader *iface, HSTRING resource, HSTRING *value )
 {
     TRACE( "iface %p, resource %s, value %p.\n", iface, debugstr_hstring( resource ), value );
