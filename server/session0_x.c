@@ -678,6 +678,15 @@ struct x_pwait
 
 static unsigned int x_low_water( struct x_peer *peer );
 
+#ifdef WEX_X0_LAB_TEST
+/* X1's lab hooks (wex_x0lab.c, "x1 ..."): a decided wait's reply held this long (to race it); after a wait's reply the
+ * peer's references to its objects go (R2: an object whose last reference goes then survived wake_up); the WAITs
+ * served (a kernel APC sends no second one) */
+unsigned int x1lab_reply_delay_ms;
+int x1lab_lastref;
+unsigned int x1lab_waits_served;
+#endif
+
 /* the holder's acknowledgement of a WAIT's reply (WEX_X_ACK, never answered) */
 static void x_send_ack( struct x_peer *peer, unsigned int call )
 {
@@ -752,6 +761,20 @@ static void x_pwait_reply( void *private )
     if (peer->conn) x_reply( peer->conn, &hdr, pw->status, 0, NULL, 0 );
     /* without a link: the holder sends the WAIT again after the relink and gets the cached reply */
     x_pwait_uncount( pw );
+#ifdef WEX_X0_LAB_TEST
+    if (x1lab_lastref)
+    {
+        struct x_ref *ref, *rnext;
+        for (i = 0; i < pw->count; i++)
+        {
+            LIST_FOR_EACH_ENTRY_SAFE( ref, rnext, &peer->refs, struct x_ref, peer_entry )
+                if (ref->obj == pw->objects[i]) x_ref_free( ref );
+            /* the cache's give-back copies hold none for a delivered grant; the wait's own is the last */
+            fprintf( stderr, "x1lab: after the reply, object %u has %u references (the last is the wait's)\n",
+                     i, pw->objects[i]->refcount );
+        }
+    }
+#endif
     for (i = 0; i < pw->count; i++) release_object( pw->objects[i] );
     free( pw );
 }
@@ -761,9 +784,14 @@ static void x_pwait_done( void *ctx, unsigned int status )
 {
     struct x_pwait *pw = ctx;
 
+    timeout_t when = 0;
+
     pw->wait = NULL;
     pw->status = status;
-    pw->timer = add_timeout_user( 0, x_pwait_reply, pw );
+#ifdef WEX_X0_LAB_TEST
+    if (x1lab_reply_delay_ms) when = -(timeout_t)x1lab_reply_delay_ms * 10000;
+#endif
+    pw->timer = add_timeout_user( when, x_pwait_reply, pw );
     if (!pw->timer) fprintf( stderr, "x1: no timer for a wait's reply (call %u)\n", pw->call );
 }
 
@@ -845,6 +873,9 @@ static void x_serve_wait( struct x_conn *conn, const struct wex_x_header *hdr, c
         x_reply( conn, hdr, STATUS_INVALID_PARAMETER, 0, NULL, 0 );
         return;
     }
+#ifdef WEX_X0_LAB_TEST
+    x1lab_waits_served++;
+#endif
     /* a WAIT sent again after a relink while it still waits here: its reply comes when it is satisfied */
     LIST_FOR_EACH_ENTRY( pw, &peer->waits, struct x_pwait, entry ) if (pw->call == hdr->call) return;
     /* C2: own caps, outside the in-flight budget */
