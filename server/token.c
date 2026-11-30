@@ -137,6 +137,8 @@ struct token
     struct list    privileges;      /* privileges available to the token */
     struct list    groups;          /* groups that the user of this token belongs to (sid_and_attributes) */
     struct sid    *user;            /* SID of user this token represents */
+    int            user_deny_only;  /* B201: the user SID was disabled by filtering (CreateRestrictedToken): it matches
+                                     * deny ACEs only, as on Windows (no allow ACE, no owner's implicit rights) */
     struct sid    *owner;           /* SID of owner */
     struct sid    *primary_group;   /* SID of user's primary group */
     unsigned int   primary;         /* is this a primary or impersonation token? */
@@ -674,6 +676,7 @@ static struct token *create_token( unsigned int primary, unsigned int session_id
         token->link_bound = 0;    /* H3: a token of this server's own (link_bound_token sets it) */
         token->link_session = 0;
         token->session_system = 0;
+        token->user_deny_only = 0;
 
         /* copy user */
         token->user = memdup( user, sid_len( user ));
@@ -740,17 +743,23 @@ static struct token *create_token( unsigned int primary, unsigned int session_id
     return token;
 }
 
-static int filter_group( struct group *group, const struct sid *filter, unsigned int count )
+/* whether sid is one of the count SIDs packed at filter */
+static int sid_in_list( const struct sid *sid, const struct sid *filter, unsigned int count )
 {
     unsigned int i;
 
     for (i = 0; i < count; i++)
     {
-        if (equal_sid( &group->sid, filter )) return 1;
+        if (equal_sid( sid, filter )) return 1;
         filter = (const struct sid *)((char *)filter + sid_len( filter ));
     }
 
     return 0;
+}
+
+static int filter_group( struct group *group, const struct sid *filter, unsigned int count )
+{
+    return sid_in_list( &group->sid, filter, count );
 }
 
 static int filter_privilege( struct privilege *privilege, const struct luid_attr *filter, unsigned int count )
@@ -803,6 +812,9 @@ struct token *token_duplicate( struct token *src_token, unsigned primary,
     token->auth_id = src_token->auth_id;
     token->e1s_account = src_token->e1s_account;
     token->link_bound = src_token->link_bound;  /* a copy of a session's token stays a session's (H3) */
+    /* B201: the user SID among the SIDs to disable makes it deny-only, as for a group; a copy keeps it so */
+    token->user_deny_only = src_token->user_deny_only ||
+                            sid_in_list( src_token->user, remove_groups, remove_group_count );
     token->link_session = src_token->link_session;
     token->session_system = src_token->session_system;
 
@@ -1134,6 +1146,53 @@ struct token *token_create_admin( unsigned primary, int impersonation_level, int
     return token;
 }
 
+/* B200: the anonymous logon token, as measured on Windows 11: user, owner and primary group ANONYMOUS LOGON, no
+ * groups (Everyone does not include anonymous by default), no privileges, Untrusted integrity, an impersonation
+ * token at impersonation level in session 0, its default DACL full access (0xf01ff) for Everyone and ANONYMOUS LOGON */
+static struct token *token_create_anonymous(void)
+{
+    static const struct sid untrusted_label_sid =
+        { SID_REVISION, 1, SECURITY_MANDATORY_LABEL_AUTHORITY, { SECURITY_MANDATORY_UNTRUSTED_RID } };
+    size_t dacl_size = sizeof(struct acl) + 2 * sizeof(struct ace) + sid_len( &world_sid ) +
+                       sid_len( &anonymous_logon_sid );
+    struct acl *dacl = mem_alloc( dacl_size );
+    struct token *token;
+    struct ace *ace;
+
+    if (!dacl) return NULL;
+    dacl->revision = ACL_REVISION;
+    dacl->pad1     = 0;
+    dacl->size     = dacl_size;
+    dacl->count    = 2;
+    dacl->pad2     = 0;
+    ace = set_ace( ace_first( dacl ), &world_sid, ACCESS_ALLOWED_ACE_TYPE, 0, STANDARD_RIGHTS_REQUIRED | 0x1ff );
+    set_ace( ace_next( ace ), &anonymous_logon_sid, ACCESS_ALLOWED_ACE_TYPE, 0, STANDARD_RIGHTS_REQUIRED | 0x1ff );
+    token = create_token( FALSE, 0, &anonymous_logon_sid, &anonymous_logon_sid, &anonymous_logon_sid, NULL, 0,
+                          NULL, 0, dacl, NULL, SecurityImpersonation, TokenElevationTypeDefault );
+    free( dacl );
+    if (token && !token_assign_label( token, &untrusted_label_sid ))
+    {
+        release_object( token );
+        return NULL;
+    }
+    return token;
+}
+
+/* B200: NtImpersonateAnonymousToken: the thread impersonates a new anonymous logon token */
+DECL_HANDLER(impersonate_anonymous_token)
+{
+    struct thread *thread;
+    struct token *token;
+
+    if (!(thread = get_thread_from_handle( req->thread, THREAD_IMPERSONATE ))) return;
+    if ((token = token_create_anonymous()))
+    {
+        if (thread->token) release_object( thread->token );
+        thread->token = token;
+    }
+    release_object( thread );
+}
+
 /* create the first interactive user token of the server; it gets a new logon (authentication) id */
 struct token *token_create_first_interactive( unsigned int session_id )
 {
@@ -1302,6 +1361,9 @@ int token_is_session_service( struct token *token )
 /* which system role account the user of a token is (SERVICE_ACCOUNT_*), or -1 */
 int token_service_account( const struct token *token )
 {
+    /* B201: a token whose user filtering disabled is no account at all for the system-role gates (fail closed): on
+     * Windows a SYSTEM token restricted with SYSTEM disabled, a sandboxed child's, cannot act as SYSTEM */
+    if (token->user_deny_only) return -1;
     if (equal_sid( token->user, &local_system_sid )) return SERVICE_ACCOUNT_SYSTEM;
     if (equal_sid( token->user, &local_service_sid )) return SERVICE_ACCOUNT_LOCAL_SERVICE;
     if (equal_sid( token->user, &network_service_sid )) return SERVICE_ACCOUNT_NETWORK_SERVICE;
@@ -1572,6 +1634,8 @@ int token_impersonation_level( struct token *client, struct token *server )
     if (level > SecurityImpersonation) level = SecurityImpersonation;
     if (client->integrity_rid > server->integrity_rid) return level < SecurityIdentification ? level : SecurityIdentification;
     if (token_has_privilege( server, SeImpersonatePrivilege )) return level;
+    /* identity, not access: a deny-only user (B201) is still that user here, as Windows' same-user rule compares the
+     * user SIDs; a restriction narrows what the token is granted, not who it is */
     if (equal_sid( client->user, server->user ) && client->integrity_rid <= server->integrity_rid &&
         !(client->elevation == TokenElevationTypeFull && server->elevation != TokenElevationTypeFull))
         return level;
@@ -1607,7 +1671,8 @@ int token_sid_present( struct token *token, const struct sid *sid, int deny )
 {
     struct group *group;
 
-    if (equal_sid( token->user, sid )) return TRUE;
+    /* B201: a deny-only user (disabled by filtering) matches deny ACEs only, never grants (nor makes the owner) */
+    if (equal_sid( token->user, sid ) && (deny || !token->user_deny_only)) return TRUE;
 
     LIST_FOR_EACH_ENTRY( group, &token->groups, struct group, entry )
     {
@@ -1951,7 +2016,8 @@ unsigned int token_desktop_manager_il( struct token *token )
 int token_may_take_desktop( struct token *token, const struct sid *user, unsigned int session, unsigned int il )
 {
     if (!token || !user) return 0;
-    if (token->app_container || token->is_restricted) return 0;
+    /* B201: nor a token whose user filtering disabled (is_restricted counts restricting SIDs only) */
+    if (token->app_container || token->is_restricted || token->user_deny_only) return 0;
     return equal_sid( token->user, user ) && token->session_id == session && token->integrity_rid >= il;
 }
 
@@ -2822,6 +2888,7 @@ DECL_HANDLER(get_token_sid)
         case TokenUser:
             assert(token->user);
             sid = token->user;
+            if (token->user_deny_only) reply->attributes = SE_GROUP_USE_FOR_DENY_ONLY;  /* B201, as on Windows */
             break;
         case TokenPrimaryGroup:
             sid = token->primary_group;
@@ -3369,6 +3436,7 @@ static int owner_allowed( struct token *token, const struct sid *owner )
 {
     struct group *group;
 
+    /* the user, deny-only too (B201): Windows keeps such a token's owner and lets it create objects with it */
     if (equal_sid( owner, token->user )) return 1;
     LIST_FOR_EACH_ENTRY( group, &token->groups, struct group, entry )
         if (equal_sid( &group->sid, owner )) return !(group->attrs & SE_GROUP_USE_FOR_DENY_ONLY) &&
@@ -3718,7 +3786,7 @@ unsigned int sd_check_new_object( struct token *token, const struct security_des
     {
         const struct sid *owner = sd_get_owner( sd );
         struct group *group;
-        int ok = equal_sid( owner, token->user );
+        int ok = equal_sid( owner, token->user );  /* a deny-only user too (B201, as owner_allowed) */
 
         if (!ok) LIST_FOR_EACH_ENTRY( group, &token->groups, struct group, entry )
         {
