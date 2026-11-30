@@ -25,6 +25,8 @@
 #include <secext.h>
 #include <rpcdce.h>
 #include <netfw.h>
+#include <sddl.h>
+#include <aclapi.h>
 #include "wine/test.h"
 #include "server.h"
 #define SKIP_TYPE_DECLS
@@ -1387,6 +1389,41 @@ run_client(const char *test)
   wait_child_process(&client_info);
 }
 
+/* the same, at Low integrity */
+static void
+run_client_low(const char *test)
+{
+  BYTE label_buffer[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE];
+  TOKEN_MANDATORY_LABEL *label = (TOKEN_MANDATORY_LABEL *)label_buffer;
+  DWORD size = SECURITY_MAX_SID_SIZE;
+  char cmdline[MAX_PATH];
+  STARTUPINFOA startup;
+  HANDLE token, low;
+  BOOL ret;
+
+  memset(&startup, 0, sizeof startup);
+  startup.cb = sizeof startup;
+
+  ok(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &token),
+     "OpenProcessToken failed, error %lu\n", GetLastError());
+  ok(DuplicateTokenEx(token, TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_ADJUST_DEFAULT, NULL,
+                      SecurityImpersonation, TokenPrimary, &low),
+     "DuplicateTokenEx failed, error %lu\n", GetLastError());
+  CloseHandle(token);
+  label->Label.Sid = label + 1;
+  label->Label.Attributes = SE_GROUP_INTEGRITY;
+  CreateWellKnownSid(WinLowLabelSid, NULL, label->Label.Sid, &size);
+  ret = SetTokenInformation(low, TokenIntegrityLevel, label, sizeof(*label) + size);
+  ok(ret, "SetTokenInformation failed, error %lu\n", GetLastError());
+
+  client_test_name = test;
+  make_cmdline(cmdline, test);
+  ret = CreateProcessAsUserA(low, NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &client_info);
+  ok(ret, "CreateProcessAsUser failed, error %lu\n", GetLastError());
+  CloseHandle(low);
+  if (ret) wait_child_process(&client_info);
+}
+
 static void
 basic_tests(void)
 {
@@ -2319,6 +2356,185 @@ static void _test_is_server_listening2(unsigned line, RPC_BINDING_HANDLE binding
                        status, expected_status, expected_status2);
 }
 
+/* endpoints registered with a descriptor (RpcServerUseProtseqEp's SecurityDescriptor), and one without */
+#define SD_EP_LRPC_DENY "wine_rpcrt4_sd_deny"
+#define SD_EP_LRPC_READ "wine_rpcrt4_sd_read"
+#define SD_EP_LRPC_LABEL "wine_rpcrt4_sd_label"
+#define SD_EP_LRPC_ALL "wine_rpcrt4_sd_all"
+#define SD_EP_NP_RW "\\pipe\\wine_rpcrt4_sd_rw"
+#define SD_EP_NP_DEFAULT "\\pipe\\wine_rpcrt4_sd_default"
+#define SD_EP_NP_NOINST "\\pipe\\wine_rpcrt4_sd_noinst"
+
+/* a raw call of an interface the server does not have, over a binding of its own: RPC_S_ACCESS_DENIED when the
+ * endpoint's descriptor refuses the connection, else the bind's refusal (the connection was made). A raw call
+ * returns its status; RpcTryExcept does not catch in every build of these tests. */
+static RPC_STATUS call_endpoint(const char *protseq, const char *endpoint)
+{
+    static const RPC_CLIENT_INTERFACE unknown_if =
+    {
+        sizeof(RPC_CLIENT_INTERFACE),
+        {{0x2b6c5e0a,0x1d2f,0x4c88,{0x9a,0x41,0x7b,0x0e,0x2d,0x61,0x93,0xc6}},{1,0}},
+        {{0x8a885d04,0x1ceb,0x11c9,{0x9f,0xe8,0x08,0x00,0x2b,0x10,0x48,0x60}},{2,0}},
+    };
+    RPC_BINDING_HANDLE handle;
+    unsigned char *binding;
+    RPC_MESSAGE msg = {0};
+    RPC_STATUS status;
+
+    ok(RPC_S_OK == RpcStringBindingComposeA(NULL, (unsigned char *)protseq, NULL, (unsigned char *)endpoint, NULL,
+                                            &binding), "RpcStringBindingCompose\n");
+    ok(RPC_S_OK == RpcBindingFromStringBindingA(binding, &handle), "RpcBindingFromStringBinding\n");
+    msg.Handle = handle;
+    msg.RpcInterfaceInformation = (void *)&unknown_if;
+    msg.BufferLength = 4;
+    status = I_RpcGetBuffer(&msg);
+    if (!status)
+    {
+        status = I_RpcSendReceive(&msg);
+        if (!status) I_RpcFreeBuffer(&msg);
+    }
+    RpcStringFreeA(&binding);
+    RpcBindingFree(&handle);
+    return status;
+}
+
+static BOOL connected(RPC_STATUS status)
+{
+    return status != RPC_S_OK && status != RPC_S_ACCESS_DENIED && status != RPC_S_SERVER_UNAVAILABLE &&
+           status != RPC_S_SERVER_TOO_BUSY;
+}
+
+/* from another process (a client of the server's): measured on Windows 10/11 */
+static void test_endpoint_sd_calls(void)
+{
+    RPC_STATUS status;
+
+    status = call_endpoint("ncalrpc", SD_EP_LRPC_DENY);
+    ok(status == RPC_S_ACCESS_DENIED, "ncalrpc, Everyone denied: got %ld\n", status);
+    status = call_endpoint("ncalrpc", SD_EP_LRPC_READ);
+    ok(connected(status), "ncalrpc, Everyone GENERIC_READ (the port's connect right): got %ld\n", status);
+    status = call_endpoint("ncacn_np", SD_EP_NP_RW);
+    ok(connected(status), "ncacn_np, Everyone GENERIC_READ | GENERIC_WRITE: got %ld\n", status);
+    status = call_endpoint("ncacn_np", SD_EP_NP_DEFAULT);
+    ok(connected(status), "ncacn_np, default descriptor: got %ld\n", status);
+
+    /* Everyone all on an ncalrpc endpoint (OWNER RIGHTS read, so this process of the same user gets no implicit
+     * WRITE_DAC as owner): a client connects */
+    status = call_endpoint("ncalrpc", SD_EP_LRPC_ALL);
+    ok(connected(status), "ncalrpc, Everyone all: got %ld\n", status);
+    if (!strcmp(winetest_platform, "wine"))
+    {
+        /* Wine's ncalrpc endpoint is a pipe; a port has neither instances nor a descriptor others change, so the
+         * pipe gives others neither: no instance of their own (to take the next client), no WRITE_DAC */
+        HANDLE pipe = CreateNamedPipeA("\\\\.\\pipe\\lrpc\\" SD_EP_LRPC_ALL, PIPE_ACCESS_DUPLEX,
+                                       PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE, PIPE_UNLIMITED_INSTANCES,
+                                       1024, 1024, 0, NULL);
+        ok(pipe == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED,
+           "ncalrpc, Everyone all: another process added an instance (error %lu)\n", GetLastError());
+        if (pipe != INVALID_HANDLE_VALUE) CloseHandle(pipe);
+        pipe = CreateFileA("\\\\.\\pipe\\lrpc\\" SD_EP_LRPC_ALL, WRITE_DAC, 0, NULL, OPEN_EXISTING, 0, NULL);
+        ok(pipe == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED,
+           "ncalrpc, Everyone all: another process opened for WRITE_DAC (error %lu)\n", GetLastError());
+        if (pipe != INVALID_HANDLE_VALUE) CloseHandle(pipe);
+    }
+}
+
+/* from a Low process: a Medium no-write-up label does not keep it from an ncalrpc endpoint (measured) */
+static void test_endpoint_sd_calls_low(void)
+{
+    RPC_STATUS status;
+
+    status = call_endpoint("ncalrpc", SD_EP_LRPC_LABEL);
+    ok(connected(status), "ncalrpc, Everyone all, Medium no-write-up label, Low caller: got %ld\n", status);
+}
+
+static char *endpoint_pipe_dacl(const char *endpoint)
+{
+    PSECURITY_DESCRIPTOR sd;
+    char path[MAX_PATH], *sddl = NULL;
+    HANDLE pipe;
+
+    sprintf(path, "\\\\.%s", endpoint);
+    pipe = CreateFileA(path, READ_CONTROL, 0, NULL, OPEN_EXISTING, 0, NULL);
+    ok(pipe != INVALID_HANDLE_VALUE, "%s: open for READ_CONTROL failed, error %lu\n", endpoint, GetLastError());
+    if (pipe == INVALID_HANDLE_VALUE) return NULL;
+    if (!GetSecurityInfo(pipe, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, NULL, NULL, &sd))
+    {
+        ConvertSecurityDescriptorToStringSecurityDescriptorA(sd, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &sddl, NULL);
+        LocalFree(sd);
+    }
+    CloseHandle(pipe);
+    return sddl;
+}
+
+/* registered by the server, before it listens */
+static void test_endpoint_sd_register(void)
+{
+    PSECURITY_DESCRIPTOR sd;
+    RPC_STATUS status;
+
+    ConvertStringSecurityDescriptorToSecurityDescriptorA("D:(D;;GA;;;WD)", SDDL_REVISION_1, &sd, NULL);
+    status = RpcServerUseProtseqEpA((unsigned char *)"ncalrpc", 0, (unsigned char *)SD_EP_LRPC_DENY, sd);
+    ok(status == RPC_S_OK, "ncalrpc, Everyone denied: got %ld\n", status);
+    LocalFree(sd);
+
+    ConvertStringSecurityDescriptorToSecurityDescriptorA("D:(A;;GR;;;WD)", SDDL_REVISION_1, &sd, NULL);
+    status = RpcServerUseProtseqEpA((unsigned char *)"ncalrpc", 0, (unsigned char *)SD_EP_LRPC_READ, sd);
+    ok(status == RPC_S_OK, "ncalrpc, Everyone GENERIC_READ: got %ld\n", status);
+    LocalFree(sd);
+
+    ConvertStringSecurityDescriptorToSecurityDescriptorA("D:(A;;GA;;;WD)(A;;GR;;;OW)", SDDL_REVISION_1, &sd, NULL);
+    status = RpcServerUseProtseqEpA((unsigned char *)"ncalrpc", 0, (unsigned char *)SD_EP_LRPC_ALL, sd);
+    ok(status == RPC_S_OK, "ncalrpc, Everyone all: got %ld\n", status);
+    LocalFree(sd);
+
+    ConvertStringSecurityDescriptorToSecurityDescriptorA("D:(A;;GA;;;WD)S:(ML;;NW;;;ME)", SDDL_REVISION_1, &sd, NULL);
+    status = RpcServerUseProtseqEpA((unsigned char *)"ncalrpc", 0, (unsigned char *)SD_EP_LRPC_LABEL, sd);
+    ok(status == RPC_S_OK, "ncalrpc, Medium no-write-up label: got %ld\n", status);
+    LocalFree(sd);
+
+    ConvertStringSecurityDescriptorToSecurityDescriptorA("D:(A;;GRGW;;;WD)", SDDL_REVISION_1, &sd, NULL);
+    status = RpcServerUseProtseqEpA((unsigned char *)"ncacn_np", 0, (unsigned char *)SD_EP_NP_RW, sd);
+    ok(status == RPC_S_OK, "ncacn_np, Everyone GENERIC_READ | GENERIC_WRITE: got %ld\n", status);
+    LocalFree(sd);
+
+    /* the server itself may not add the instances it listens with: Windows refuses the endpoint (Wine lets the
+     * process that made a pipe's first instance add more, see named_pipe.c) */
+    ConvertStringSecurityDescriptorToSecurityDescriptorA("D:(A;;GR;;;WD)", SDDL_REVISION_1, &sd, NULL);
+    status = RpcServerUseProtseqEpA((unsigned char *)"ncacn_np", 0, (unsigned char *)SD_EP_NP_NOINST, sd);
+    todo_wine ok(status == RPC_S_DUPLICATE_ENDPOINT, "ncacn_np, Everyone GENERIC_READ only: got %ld\n", status);
+    LocalFree(sd);
+
+    /* without a descriptor: Everyone and Anonymous read and write (not FILE_APPEND_DATA), the creator everything */
+    status = RpcServerUseProtseqEpA((unsigned char *)"ncacn_np", 0, (unsigned char *)SD_EP_NP_DEFAULT, NULL);
+    ok(status == RPC_S_OK, "ncacn_np, no descriptor: got %ld\n", status);
+}
+
+/* the descriptors of the ncacn_np endpoints' pipes, read by the server once it listens (an open takes an instance,
+ * which only a listening server replaces) */
+static void test_endpoint_sd_dacls(void)
+{
+    BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    char *user, *dacl, expect[256];
+    HANDLE token;
+    DWORD size;
+
+    /* Windows maps the generic rights of the ACEs when the pipe is made; Wine keeps them (access checks map them) */
+    dacl = endpoint_pipe_dacl(SD_EP_NP_RW);
+    todo_wine ok(dacl && !strcmp(dacl, "D:(A;;0x12019f;;;WD)"), "ncacn_np, the pipe has %s\n", debugstr_a(dacl));
+    LocalFree(dacl);
+
+    OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token);
+    GetTokenInformation(token, TokenUser, buffer, sizeof(buffer), &size);
+    CloseHandle(token);
+    ConvertSidToStringSidA(((TOKEN_USER *)buffer)->User.Sid, &user);
+    sprintf(expect, "D:(A;;0x12019b;;;WD)(A;;0x12019b;;;AN)(A;;FA;;;%s)", user);
+    LocalFree(user);
+    dacl = endpoint_pipe_dacl(SD_EP_NP_DEFAULT);
+    ok(dacl && !strcmp(dacl, expect), "ncacn_np, the pipe has %s, expected %s\n", debugstr_a(dacl), expect);
+    LocalFree(dacl);
+}
+
 static void
 client(const char *test)
 {
@@ -2390,6 +2606,14 @@ client(const char *test)
     test_assoc_group_failed_connection();
     ok(RPC_S_OK == RpcStringFreeA(&binding), "RpcStringFree\n");
     ok(RPC_S_OK == RpcBindingFree(&IMixedServer_IfHandle), "RpcBindingFree\n");
+  }
+  else if (strcmp(test, "endpoint_sd") == 0)
+  {
+    test_endpoint_sd_calls();
+  }
+  else if (strcmp(test, "endpoint_sd_low") == 0)
+  {
+    test_endpoint_sd_calls_low();
   }
   else if (strcmp(test, "ncalrpc_autolisten") == 0)
   {
@@ -2525,10 +2749,12 @@ server(void)
     status = RpcServerRegisterIf(s_IInterpServer_v0_0_s_ifspec, NULL, NULL);
     ok(status == RPC_S_OK, "RpcServerRegisterIf failed with status %ld\n", status);
   }
+  if (ncalrpc_status == RPC_S_OK && np_status == RPC_S_OK) test_endpoint_sd_register();
   test_is_server_listening(NULL, RPC_S_NOT_LISTENING);
   status = RpcServerListen(1, RPC_C_LISTEN_MAX_CALLS_DEFAULT, TRUE);
   ok(status == RPC_S_OK, "RpcServerListen failed with status %ld\n", status);
   test_is_server_listening(NULL, RPC_S_OK);
+  if (ncalrpc_status == RPC_S_OK && np_status == RPC_S_OK) test_endpoint_sd_dacls();
   stop_event = CreateEventW(NULL, FALSE, FALSE, NULL);
   ok(stop_event != NULL, "CreateEvent failed with error %ld\n", GetLastError());
 
@@ -2542,6 +2768,11 @@ server(void)
     run_client("ncalrpc_basic");
     run_client("ncalrpc_assoc_group");
     run_client("ncalrpc_assoc_group_failed");
+    if (np_status == RPC_S_OK)
+    {
+      run_client("endpoint_sd");
+      run_client_low("endpoint_sd_low");
+    }
 
     /* we don't need to register RPC_C_AUTHN_WINNT for ncalrpc */
     run_client("ncalrpc_secure");
