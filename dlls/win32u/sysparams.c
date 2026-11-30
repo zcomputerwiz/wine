@@ -2275,6 +2275,13 @@ static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEV
     }
 
     physical = modes_count == 1 ? *modes : *current;
+    /* Host modes carry no position, so a source with a single host mode, whose physical mode is taken from it, would be
+     * placed at (0,0). With several host modes the physical mode is already *current, which has the position. */
+    if (modes_count == 1 && (current->dmFields & DM_POSITION))
+    {
+        physical.dmPosition = current->dmPosition;
+        physical.dmFields |= DM_POSITION;
+    }
     if (ctx->is_primary) ctx->primary = *current;
 
     detached.dmPelsWidth = 0;
