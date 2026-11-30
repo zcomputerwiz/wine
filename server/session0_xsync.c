@@ -935,6 +935,9 @@ struct x_wcall
     int                  cancel_sent;
     int                  orphan;     /* nobody will ever signal it: session 0's epoch ended (Q2), or not sent */
     int                  listed;
+    int                  mixed;      /* step 5: part of a wait with local objects (no reuse, no hold) */
+    int                  taken;      /* its grant ended its thread's wait */
+    unsigned int         index_map[64]; /* the wait's own index of each of its objects */
     unsigned int         count;
     int                  wait_all;
     obj_handle_t         handles[64];
@@ -955,6 +958,7 @@ static struct list mutex_tids = LIST_INIT( mutex_tids );
 static void wcall_dump( struct object *obj, int verbose );
 static struct object *wcall_get_sync( struct object *obj );
 static int wcall_signaled( struct object *obj, struct wait_queue_entry *entry );
+static void wcall_remove_queue( struct object *obj, struct wait_queue_entry *entry );
 static void wcall_satisfied( struct object *obj, struct wait_queue_entry *entry );
 static void wcall_destroy( struct object *obj );
 
@@ -964,7 +968,7 @@ static const struct object_ops wcall_ops =
     .type         = &no_type,
     .dump         = wcall_dump,
     .add_queue    = add_queue,
-    .remove_queue = remove_queue,
+    .remove_queue = wcall_remove_queue,
     .signaled     = wcall_signaled,
     .satisfied    = wcall_satisfied,
     .get_sync     = wcall_get_sync,
@@ -1016,17 +1020,42 @@ static void wcall_satisfied( struct object *obj, struct wait_queue_entry *entry 
     struct thread *thread = get_wait_queue_thread( entry );
     unsigned int status = wc->status, i, index;
 
+    index = status >= STATUS_ABANDONED_WAIT_0 ? status - STATUS_ABANDONED_WAIT_0 : status;
     if (status == STATUS_CANCELLED) status = wc->held ? wc->held : STATUS_TIMEOUT;
-    else if (thread)
+    else if (index < wc->count)
     {
         /* a grant: a mutex in it is now this thread's at session 0 */
-        index = status >= STATUS_ABANDONED_WAIT_0 ? status - STATUS_ABANDONED_WAIT_0 : status;
-        for (i = 0; i < wc->count; i++)
-            if ((wc->wait_all || i == index) && wc->objects[i]->type == WEX_X_TYPE_MUTEX)
-                note_mutex_owner( thread->id, wc->objects[i] );
+        if (thread)
+            for (i = 0; i < wc->count; i++)
+                if ((wc->wait_all || i == index) && wc->objects[i]->type == WEX_X_TYPE_MUTEX)
+                    note_mutex_owner( thread->id, wc->objects[i] );
+        /* the wait's own index of the object (a mixed wait's remote objects are a subset) */
+        if (!wc->wait_all) status = (status - index) + wc->index_map[index];
     }
     set_wait_status( entry, status );
+    wc->taken = 1;
     wc->status = STATUS_PENDING;  /* taken: never satisfies a second wait */
+    wc->orphan = 1;
+    wcall_unlist( wc );
+}
+
+/* step 5: a mixed wait that ended another way (a local object, a timeout, an APC) withdraws its remote part; a grant
+ * session 0 decided meanwhile is given back there (one winner per wait) */
+static void wcall_remove_queue( struct object *obj, struct wait_queue_entry *entry )
+{
+    struct x_wcall *wc = (struct x_wcall *)obj;
+    struct wex_x_wait_cancel wcancel;
+
+    remove_queue( obj, entry );
+    if (!wc->mixed || wc->taken || wc->orphan) return;
+    if (wc->call && wc->peer)
+    {
+        wcancel.call = wc->call;
+        wcancel.flags = WEX_X_CANCEL_GIVE_BACK;
+        x_call( wc->peer, WEX_X_CANCEL, 0, &wcancel, sizeof(wcancel), NULL, 0, NULL, 0, 0, x_ignore, NULL );
+    }
+    if (wc->retry) remove_timeout_user( wc->retry );
+    wc->retry = NULL;
     wc->orphan = 1;
     wcall_unlist( wc );
 }
@@ -1113,14 +1142,73 @@ static struct x_wcall *create_wcall( struct object **objects, unsigned int count
     wc->cancel_sent = 0;
     wc->orphan = orphan;
     wc->listed = 0;
+    wc->mixed = 0;
+    wc->taken = 0;
     wc->count = count;
     wc->wait_all = wait_all;
     for (i = 0; i < count; i++)
     {
         wc->handles[i] = handles[i];
         wc->objects[i] = (struct x_rsync *)grab_object( objects[i] );
+        wc->index_map[i] = i;
     }
     return wc;
+}
+
+/* a never-signaled object for the positions of a mixed wait whose remote part is elsewhere */
+static struct object *placeholder;
+
+/* step 5: a wait-any mixing local objects and stand-ins, rewritten in place: the stand-ins that can be waited on become
+ * one wait call at the first one's position, the other positions a placeholder (local indices unchanged); the wait
+ * call answers with the wait's own index. 0, or the error that fails the wait */
+static unsigned int mixed_wait( struct object **objects, unsigned int count, const obj_handle_t *handles, int flags )
+{
+    struct object *remote[64];
+    obj_handle_t rhandles[64];
+    unsigned int i, n = 0, first = count, map[64];
+    struct x_peer *peer = NULL;
+    struct x_wcall *wc = NULL;
+
+    if (!placeholder && !(placeholder = (struct object *)create_server_internal_sync( 1, 0 ))) return STATUS_NO_MEMORY;
+    for (i = 0; i < count; i++)
+    {
+        struct x_held *held;
+        if (!is_x_rsync( objects[i] )) continue;
+        held = ((struct x_rsync *)objects[i])->held;
+        if (held && held->peer && (!peer || peer == held->peer))
+        {
+            /* a live stand-in: part of the remote wait (a dead one never signals: only a placeholder) */
+            peer = held->peer;
+            if (first == count) first = i;
+            remote[n] = objects[i];
+            rhandles[n] = handles[i];
+            map[n++] = i;
+        }
+    }
+    if (n && !((flags & SELECT_ALERTABLE) && !list_empty( &current->user_apc )))
+    {
+        if (!(wc = create_wcall( remote, n, rhandles, 0, peer, 0 ))) return get_error() ? get_error() : STATUS_NO_MEMORY;
+        wc->mixed = 1;
+        memcpy( wc->index_map, map, n * sizeof(map[0]) );
+        list_add_tail( &pending_wcalls, &wc->entry );
+        wc->listed = 1;
+        grab_object( wc );  /* the list's reference */
+        wcall_send( wc );
+        if (wc->status != STATUS_PENDING && !wc->call && !wc->retry && !wc->orphan)
+        {
+            unsigned int status = wc->status;  /* refused at once (a cap) */
+            wcall_unlist( wc );
+            release_object( wc );
+            return status;
+        }
+    }
+    for (i = 0; i < count; i++)
+    {
+        if (!is_x_rsync( objects[i] )) continue;
+        release_object( objects[i] );
+        objects[i] = (wc && i == first) ? &wc->obj : grab_object( placeholder );
+    }
+    return 0;
 }
 
 /* wait_on_handles in a session's server: a wait whose objects are stand-ins becomes a wait on one wait call (NULL
@@ -1140,10 +1228,15 @@ struct object *x_wait_route( struct object **objects, unsigned int count, const 
     if (!n) return NULL;
     if (n != count)
     {
-        /* mixed: wait-all is refused (B204); wait-any is X1's hint loop (step 5) */
-        static int warned;
-        if (!warned++) fprintf( stderr, "x1: FIXME: a wait mixing local and global objects is not supported yet\n" );
-        *error = STATUS_NOT_SUPPORTED;
+        if (wait_all)
+        {
+            /* B204: one coordinator cannot make a wait-all across servers atomic */
+            static int warned;
+            if (!warned++) fprintf( stderr, "x1: a wait-all mixing local and global objects is not supported (B204)\n" );
+            *error = STATUS_NOT_SUPPORTED;
+            return NULL;
+        }
+        *error = mixed_wait( objects, count, handles, flags );
         return NULL;
     }
     for (i = 0; i < count; i++)
@@ -1155,7 +1248,7 @@ struct object *x_wait_route( struct object **objects, unsigned int count, const 
     }
     /* the same whole wait selected again (the kernel-APC loop, the loop after a user APC): its pending call */
     LIST_FOR_EACH_ENTRY( wc, &pending_wcalls, struct x_wcall, entry )
-        if (wc->thread == current && wc->count == count && wc->wait_all == wait_all &&
+        if (wc->thread == current && !wc->mixed && wc->count == count && wc->wait_all == wait_all &&
             !memcmp( wc->handles, handles, count * sizeof(handles[0]) ))
             return grab_object( wc );
     /* a dead stand-in, or a user APC already queued for an alertable wait (it is returned first anyway): no WAIT is
