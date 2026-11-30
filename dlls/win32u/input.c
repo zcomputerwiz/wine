@@ -3620,6 +3620,10 @@ BOOL WINAPI NtUserGetPointerInfoList( UINT32 id, POINTER_INPUT_TYPE type, UINT_P
 
     *entry_count = 1;
     *pointer_count = 1;
+    /* A NULL buffer asks for the counts: Windows 11 returns TRUE for GetPointerFrameInfo(id, &count, NULL) and
+     * GetPointerFrameInfoHistory(id, &entries, &pointers, NULL), which the Windows App SDK's input code calls for every
+     * delegated press before it gets the frame (measured at the API boundary). */
+    if (!pointer_info) return TRUE;
 
     memset( pointer_info, 0, size );
     *(POINTER_INFO *)pointer_info = pointer->info;
