@@ -154,6 +154,9 @@ extern int x_is_global_sync( struct object *obj );
 extern unsigned int x_sync_reply( struct object *obj, int created, void **data, size_t *size );
 /* X1: a session's stand-in for one */
 extern int is_x_rsync( struct object *obj );
+/* X1, session 0: a wait's grant that never reached its holder goes back by the object's rules (an auto-reset event
+ * is set again, a semaphore released; a mutex is abandoned with its owner's identity elsewhere) */
+extern void x_sync_give_back( struct object *obj );
 /* X1, session 0: a WEX_X_SYNC on a reference's object, for the rights in the owner's table */
 extern unsigned int x_sync_serve( struct x_peer *peer, struct object *obj, unsigned int access,
                                   const struct wex_x_sync_req *req, struct wex_x_sync_reply *out );
