@@ -123,6 +123,7 @@ struct x_cached
     struct wex_x_sync_reply   sync;        /* X1, SYNC: its body */
     struct object           **wait_back;   /* X1, WAIT: the objects its grant took (given back if undelivered) */
     unsigned int              wait_back_count;
+    unsigned int              wait_tid;    /* X1, WAIT: the waiting thread */
     int                       created;     /* OPEN: it created the object (X5's reply says so again) */
     struct object            *give_back;   /* TRY: the object taken */
     const struct x_kind_ops  *ops;
@@ -202,6 +203,8 @@ struct list x_all_held = LIST_INIT( x_all_held );
 static void x_serve( struct x_conn *conn, const struct wex_x_header *hdr, const char *body, size_t size );
 static void x_unstall( struct x_account *account );
 static struct x_ref *x_ref_lookup( struct x_peer *peer, unsigned long long id );
+static void x_give_back_grant( struct x_peer *peer, unsigned int tid, struct object **objects, unsigned int count,
+                               int wait_all, unsigned int status );
 
 /* ---- randomness, epochs ---- */
 
@@ -467,11 +470,9 @@ static void x_cached_free( struct x_peer *peer, struct x_cached *c, int delivere
 
     list_remove( &c->entry );
     peer->cached_count--;
-    for (i = 0; i < c->wait_back_count; i++)
-    {
-        if (!delivered) x_sync_give_back( c->wait_back[i] );
-        release_object( c->wait_back[i] );
-    }
+    if (!delivered && c->wait_back_count)
+        x_give_back_grant( peer, c->wait_tid, c->wait_back, c->wait_back_count, 1, STATUS_WAIT_0 );
+    for (i = 0; i < c->wait_back_count; i++) release_object( c->wait_back[i] );
     free( c->wait_back );
     if (c->give_back)
     {
@@ -671,6 +672,7 @@ struct x_pwait
     unsigned int          status;
     unsigned int          count;
     unsigned int          wait_all;
+    unsigned int          tid;        /* the waiting thread (a mutex's owner identity with the peer) */
     struct object        *objects[64];
 };
 
@@ -703,12 +705,7 @@ static void x_pwait_free( struct x_pwait *pw, int cancel )
     {
         /* satisfied, its reply not sent yet: the grant goes back by the objects' own rules */
         remove_timeout_user( pw->timer );
-        if (pw->status < STATUS_ABANDONED_WAIT_0 + 64 && pw->status != STATUS_CANCELLED)
-        {
-            unsigned int index = pw->status >= STATUS_ABANDONED_WAIT_0 ? pw->status - STATUS_ABANDONED_WAIT_0 : pw->status;
-            if (pw->wait_all) for (i = 0; i < pw->count; i++) x_sync_give_back( pw->objects[i] );
-            else if (index < pw->count) x_sync_give_back( pw->objects[index] );
-        }
+        x_give_back_grant( pw->peer, pw->tid, pw->objects, pw->count, pw->wait_all, pw->status );
     }
     x_pwait_uncount( pw );
     for (i = 0; i < pw->count; i++) release_object( pw->objects[i] );
@@ -734,6 +731,7 @@ static void x_pwait_reply( void *private )
         c->call = pw->call;
         c->type = WEX_X_WAIT;
         c->status = pw->status;
+        c->wait_tid = pw->tid;
         /* what the grant took, given back if the peer's epoch ends before it acknowledges the reply */
         index = pw->status >= STATUS_ABANDONED_WAIT_0 ? pw->status - STATUS_ABANDONED_WAIT_0 : pw->status;
         if (pw->status != STATUS_CANCELLED && index < pw->count)
@@ -769,15 +767,62 @@ static void x_pwait_done( void *ctx, unsigned int status )
     if (!pw->timer) fprintf( stderr, "x1: no timer for a wait's reply (call %u)\n", pw->call );
 }
 
-/* the holder's CANCEL: a wait still waiting is withdrawn and answers STATUS_CANCELLED; one already satisfied keeps
- * its grant (its reply is queued or sent) */
-static void x_pwait_cancel( struct x_pwait *pw )
+/* give back one object a grant took: a mutex is released once as the waiting identity (the thread never got it) */
+static void x_give_back_one( struct x_peer *peer, unsigned int tid, struct object *obj )
 {
-    if (!pw->wait) return;
+    struct remote_owner owner = { peer, tid };
+    unsigned int prev;
+
+    if (obj->ops->type == &mutex_type) remote_mutex_release( obj, &owner, &prev );
+    else x_sync_give_back( obj );
+}
+
+/* the objects a decided wait's grant took (status: an index, or STATUS_ABANDONED_WAIT_0 + index), given back */
+static void x_give_back_grant( struct x_peer *peer, unsigned int tid, struct object **objects, unsigned int count,
+                               int wait_all, unsigned int status )
+{
+    unsigned int i, index = status >= STATUS_ABANDONED_WAIT_0 ? status - STATUS_ABANDONED_WAIT_0 : status;
+
+    if (status == STATUS_CANCELLED || index >= count) return;
+    if (wait_all) for (i = 0; i < count; i++) x_give_back_one( peer, tid, objects[i] );
+    else x_give_back_one( peer, tid, objects[index] );
+}
+
+/* the holder's CANCEL: a wait still waiting is withdrawn and answers STATUS_CANCELLED; one already satisfied keeps
+ * its grant (its reply is queued or sent), unless the waiting thread is gone (G1): then session 0 gives the grant back
+ * itself, here, and the reply says STATUS_CANCELLED (a thread that ends while waiting consumes nothing, as on
+ * Windows) */
+static void x_pwait_cancel( struct x_pwait *pw, int thread_gone )
+{
+    if (!pw->wait)
+    {
+        if (!thread_gone || !pw->timer || pw->status == STATUS_CANCELLED) return;
+        x_give_back_grant( pw->peer, pw->tid, pw->objects, pw->count, pw->wait_all, pw->status );
+        pw->status = STATUS_CANCELLED;
+        return;
+    }
     remote_wait_cancel( pw->wait );
     pw->wait = NULL;
     pw->status = STATUS_CANCELLED;
     pw->timer = add_timeout_user( 0, x_pwait_reply, pw );
+}
+
+/* G1: the holder's thread ended after its wait's reply was sent: the cached grant goes back now (the holder's ACK of
+ * that reply then only frees the entry) */
+static void x_cached_wait_gone( struct x_peer *peer, unsigned int call )
+{
+    struct x_cached *c;
+    unsigned int i;
+
+    LIST_FOR_EACH_ENTRY( c, &peer->cached, struct x_cached, entry )
+    {
+        if (c->type != WEX_X_WAIT || c->call != call) continue;
+        x_give_back_grant( peer, c->wait_tid, c->wait_back, c->wait_back_count, 1, STATUS_WAIT_0 );
+        for (i = 0; i < c->wait_back_count; i++) release_object( c->wait_back[i] );
+        c->wait_back_count = 0;
+        c->status = STATUS_CANCELLED;  /* a resend after a relink learns the same */
+        return;
+    }
 }
 
 static void x_serve_wait( struct x_conn *conn, const struct wex_x_header *hdr, const char *body, size_t size )
@@ -833,6 +878,7 @@ static void x_serve_wait( struct x_conn *conn, const struct wex_x_header *hdr, c
     pw->call = hdr->call;
     pw->count = wreq.count;
     pw->wait_all = !!(wreq.flags & WEX_X_WAIT_ALL);
+    pw->tid = wreq.tid;
     list_add_tail( &peer->waits, &pw->entry );
     peer->wait_count++;
     peer->account->waits++;
@@ -1491,18 +1537,21 @@ static void x_serve( struct x_conn *conn, const struct wex_x_header *hdr, const 
         if (hdr->ref) x_cache_ack_wait( conn->peer, (unsigned int)hdr->ref );
         return;
     case WEX_X_CANCEL:
-        if (size == sizeof(unsigned int))  /* X1: the body names a pending WAIT call (its answer comes as its reply) */
+        if (size == sizeof(struct wex_x_wait_cancel))  /* X1: a pending WAIT (its answer comes as its reply) */
         {
-            unsigned int wcall;
+            struct wex_x_wait_cancel wc;
             struct x_pwait *pw;
+            int found = 0;
 
-            memcpy( &wcall, body, sizeof(wcall) );
+            memcpy( &wc, body, sizeof(wc) );
             LIST_FOR_EACH_ENTRY( pw, &conn->peer->waits, struct x_pwait, entry )
-                if (pw->call == wcall)
+                if (pw->call == wc.call)
                 {
-                    x_pwait_cancel( pw );
+                    x_pwait_cancel( pw, wc.flags & WEX_X_CANCEL_THREAD_GONE );
+                    found = 1;
                     break;
                 }
+            if (!found && (wc.flags & WEX_X_CANCEL_THREAD_GONE)) x_cached_wait_gone( conn->peer, wc.call );
             x_reply( conn, hdr, STATUS_SUCCESS, hdr->ref, NULL, 0 );
             return;
         }

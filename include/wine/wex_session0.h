@@ -201,6 +201,13 @@ struct wex_x_wait_req
     unsigned int       tid;         /* the waiting thread (a mutex's owner identity) */
     unsigned int       reserved;
 };
+/* X1: the body of a CANCEL of a pending WAIT (a CANCEL without a body ends a subscription) */
+#define WEX_X_CANCEL_THREAD_GONE 1  /* the waiting thread ended: a grant already decided is given back by session 0 */
+struct wex_x_wait_cancel
+{
+    unsigned int       call;        /* the WAIT's call number */
+    unsigned int       flags;       /* WEX_X_CANCEL_* */
+};
 /* X1 caps (C2): pending waits are not in the in-flight budget */
 #define WEX_X_MAX_WAITS_PEER     1024
 #define WEX_X_MAX_WAITS_ACCOUNT  4096
