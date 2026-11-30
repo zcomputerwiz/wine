@@ -768,7 +768,7 @@ static void x_pwait_reply( void *private )
             LIST_FOR_EACH_ENTRY_SAFE( ref, rnext, &peer->refs, struct x_ref, peer_entry )
                 if (ref->obj == pw->objects[i]) x_ref_free( ref );
             /* the cache's give-back copies hold none for a delivered grant; the wait's own is the last */
-            fprintf( stderr, "x1lab: after the reply, object %u has %u references (the last is the wait's)\n",
+            fprintf( stderr, "x1lab: after the reply, object %u has %u references (the wait's, the cached grant's until the ACK)\n",
                      i, pw->objects[i]->refcount );
         }
     }
