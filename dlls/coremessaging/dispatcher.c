@@ -492,7 +492,11 @@ static LRESULT CALLBACK queue_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPARA
     switch (msg)
     {
     case WM_DQ_PROCESS:
-        if (queue) queue_process( queue );
+        /* a work item may release the last controller: the queue is then shut down inside the loop, and released */
+        if (!queue) return 0;
+        IDispatcherQueue_AddRef( &queue->IDispatcherQueue_iface );
+        queue_process( queue );
+        IDispatcherQueue_Release( &queue->IDispatcherQueue_iface );
         return 0;
     case WM_DQ_SHUTDOWN:
     {
@@ -509,7 +513,10 @@ static LRESULT CALLBACK queue_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPARA
         return 0;
     }
     case WM_TIMER:
-        if (queue) timer_fire( queue, wparam );
+        if (!queue) return 0;
+        IDispatcherQueue_AddRef( &queue->IDispatcherQueue_iface );
+        timer_fire( queue, wparam );
+        IDispatcherQueue_Release( &queue->IDispatcherQueue_iface );
         return 0;
     }
 

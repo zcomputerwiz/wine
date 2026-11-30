@@ -133,6 +133,8 @@ struct dispatcher_queue_handler
     LONG ref;
 
     HANDLE event;
+    IDispatcherQueueController *release_controller; /* released by Invoke instead of waiting */
+    BOOL invoked;
 };
 
 static struct dispatcher_queue_handler *impl_from_IDispatcherQueueHandler( IDispatcherQueueHandler *iface )
@@ -180,6 +182,15 @@ static HRESULT WINAPI dispatcher_queue_handler_Invoke( IDispatcherQueueHandler *
 {
     struct dispatcher_queue_handler *handler = impl_from_IDispatcherQueueHandler( iface );
     DWORD ret;
+
+    handler->invoked = TRUE;
+    if (handler->release_controller)
+    {
+        IDispatcherQueueController *controller = handler->release_controller;
+        handler->release_controller = NULL;
+        IDispatcherQueueController_Release( controller );
+        return S_OK;
+    }
 
     ret = WaitForSingleObject( handler->event, 5000 );
     ok( !ret, "Unexpected wait result %lu.\n", ret );
@@ -345,6 +356,39 @@ static void check_create_dispatcher_queue_controller_( unsigned int line, DWORD 
     IDispatcherQueue_Release( dispatcher_queue );
 done:
     IDispatcherQueueController_Release( dispatcher_queue_controller );
+}
+
+/* a work item releases the last controller of a queue of the current thread, and nothing else references the queue:
+ * the queue is shut down and freed while it runs its work items */
+static void test_release_controller_in_work_item(void)
+{
+    struct DispatcherQueueOptions options = { sizeof(options), DQTYPE_THREAD_CURRENT, DQTAT_COM_NONE };
+    IDispatcherQueueController *controller;
+    struct dispatcher_queue_handler *impl;
+    IDispatcherQueueHandler *handler;
+    IDispatcherQueue *queue;
+    boolean result;
+    HRESULT hr;
+
+    hr = CreateDispatcherQueueController( options, &controller );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = IDispatcherQueueController_get_DispatcherQueue( controller, &queue );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = create_dispatcher_queue_handler( &handler );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    impl = impl_from_IDispatcherQueueHandler( handler );
+    impl->release_controller = controller;
+
+    hr = IDispatcherQueue_TryEnqueue( queue, handler, &result );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( result == TRUE, "got result %d.\n", result );
+    IDispatcherQueue_Release( queue );
+
+    wait_messages( 500 );
+    ok( impl->invoked, "the work item did not run.\n" );
+    ok( !impl->release_controller, "the controller was not released.\n" );
+    IDispatcherQueueHandler_Release( handler );
 }
 
 static void test_CreateDispatcherQueueController(void)
@@ -878,6 +922,7 @@ START_TEST(coremessaging)
     ok( hr == S_OK, "RoInitialize failed, hr %#lx\n", hr );
 
     test_CreateDispatcherQueueController();
+    test_release_controller_in_work_item();
     test_DispatcherQueueController_Statics();
     test_DispatcherQueue_Statics();
     test_GetDispatcherQueueForCurrentThread();
