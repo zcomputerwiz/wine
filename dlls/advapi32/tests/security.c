@@ -10086,6 +10086,78 @@ static void test_impersonation_cap(void)
     CloseHandle( low );
 }
 
+/* B201: a restricted token whose user SID is disabled (deny-only), as measured on Windows 11: TokenUser says so,
+ * the user stays the owner, but an allow ACE for the user grants nothing and the owner's implicit rights do not
+ * apply; a deny ACE for the user still denies, and Everyone still grants */
+static void test_restricted_token_user(void)
+{
+    static const struct
+    {
+        const char *sddl;  /* each %s: the user's SID */
+        DWORD desired;
+        BOOL granted;
+    }
+    tests[] =
+    {
+        { "O:SYG:SYD:(A;;FA;;;%s)", FILE_READ_DATA, FALSE },
+        { "O:%sG:SYD:(A;;FA;;;%s)", READ_CONTROL, FALSE },
+        { "O:%sG:SYD:", READ_CONTROL, FALSE },
+        { "O:SYG:SYD:(D;;FW;;;%s)(A;;FA;;;WD)", FILE_WRITE_DATA, FALSE },
+        { "O:SYG:SYD:(D;;FW;;;%s)(A;;FA;;;WD)", FILE_READ_DATA, TRUE },
+        { "O:SYG:SYD:(A;;FR;;;WD)", FILE_READ_DATA, TRUE },
+    };
+    GENERIC_MAPPING mapping = { FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS };
+    BYTE user_buf[256], owner_buf[256];
+    TOKEN_USER *user = (TOKEN_USER *)user_buf;
+    TOKEN_OWNER *owner = (TOKEN_OWNER *)owner_buf;
+    HANDLE process_token, restricted, imp;
+    SID_AND_ATTRIBUTES disable;
+    char *user_sid = NULL, sddl[512];
+    DWORD len, granted, priv_len, i;
+    PRIVILEGE_SET privs;
+    BOOL ret, status;
+
+    ret = OpenProcessToken( GetCurrentProcess(), TOKEN_ALL_ACCESS, &process_token );
+    ok( ret, "OpenProcessToken error %lu\n", GetLastError() );
+    ret = GetTokenInformation( process_token, TokenUser, user_buf, sizeof(user_buf), &len );
+    ok( ret, "GetTokenInformation error %lu\n", GetLastError() );
+    ConvertSidToStringSidA( user->User.Sid, &user_sid );
+    disable.Sid = user->User.Sid;
+    disable.Attributes = 0;
+    ret = CreateRestrictedToken( process_token, 0, 1, &disable, 0, NULL, 0, NULL, &restricted );
+    ok( ret, "CreateRestrictedToken error %lu\n", GetLastError() );
+    ret = DuplicateTokenEx( restricted, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &imp );
+    ok( ret, "DuplicateTokenEx error %lu\n", GetLastError() );
+
+    ret = GetTokenInformation( restricted, TokenUser, user_buf, sizeof(user_buf), &len );
+    ok( ret, "GetTokenInformation error %lu\n", GetLastError() );
+    ok( user->User.Attributes == SE_GROUP_USE_FOR_DENY_ONLY, "user attributes %#lx\n", user->User.Attributes );
+    ret = GetTokenInformation( restricted, TokenOwner, owner_buf, sizeof(owner_buf), &len );
+    ok( ret && EqualSid( owner->Owner, user->User.Sid ), "the owner is not the user\n" );
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        PSECURITY_DESCRIPTOR sd = NULL;
+
+        winetest_push_context( "%lu", i );
+        sprintf( sddl, tests[i].sddl, user_sid, user_sid );
+        ret = ConvertStringSecurityDescriptorToSecurityDescriptorA( sddl, SDDL_REVISION_1, &sd, NULL );
+        ok( ret, "sddl %s error %lu\n", sddl, GetLastError() );
+        priv_len = sizeof(privs);
+        granted = 0xdeadbeef;
+        status = 0xdeadbeef;
+        ret = AccessCheck( sd, imp, tests[i].desired, &mapping, &privs, &priv_len, &granted, &status );
+        ok( ret, "AccessCheck error %lu\n", GetLastError() );
+        ok( status == tests[i].granted, "access %s (granted %#lx)\n", status ? "granted" : "denied", granted );
+        LocalFree( sd );
+        winetest_pop_context();
+    }
+    LocalFree( user_sid );
+    CloseHandle( imp );
+    CloseHandle( restricted );
+    CloseHandle( process_token );
+}
+
 START_TEST(security)
 {
     init();
@@ -10143,6 +10215,7 @@ START_TEST(security)
     test_GetUserNameA();
     test_GetUserNameW();
     test_CreateRestrictedToken();
+    test_restricted_token_user();
     test_TokenIntegrityLevel();
     test_default_dacl_owner_group_sid();
     test_AdjustTokenPrivileges();

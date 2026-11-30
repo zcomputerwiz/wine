@@ -424,7 +424,7 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
             if (status == STATUS_SUCCESS)
             {
                 tuser->User.Sid = sid;
-                tuser->User.Attributes = 0;
+                tuser->User.Attributes = reply->attributes;  /* deny-only after filtering (B201) */
             }
         }
         SERVER_END_REQ;

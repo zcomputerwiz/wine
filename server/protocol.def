@@ -3835,6 +3835,7 @@ enum caret_state
     unsigned int    which_sid;    /* which SID to retrieve from the token */
 @REPLY
     data_size_t     sid_len;      /* length needed to store sid */
+    unsigned int    attributes;   /* TokenUser: SE_GROUP_USE_FOR_DENY_ONLY when filtering disabled it (B201) */
     VARARG(sid,sid);              /* the sid specified by which_sid from the token */
 @END
 

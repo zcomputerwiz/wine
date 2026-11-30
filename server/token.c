@@ -137,6 +137,8 @@ struct token
     struct list    privileges;      /* privileges available to the token */
     struct list    groups;          /* groups that the user of this token belongs to (sid_and_attributes) */
     struct sid    *user;            /* SID of user this token represents */
+    int            user_deny_only;  /* B201: the user SID was disabled by filtering (CreateRestrictedToken): it matches
+                                     * deny ACEs only, as on Windows (no allow ACE, no owner's implicit rights) */
     struct sid    *owner;           /* SID of owner */
     struct sid    *primary_group;   /* SID of user's primary group */
     unsigned int   primary;         /* is this a primary or impersonation token? */
@@ -674,6 +676,7 @@ static struct token *create_token( unsigned int primary, unsigned int session_id
         token->link_bound = 0;    /* H3: a token of this server's own (link_bound_token sets it) */
         token->link_session = 0;
         token->session_system = 0;
+        token->user_deny_only = 0;
 
         /* copy user */
         token->user = memdup( user, sid_len( user ));
@@ -740,17 +743,23 @@ static struct token *create_token( unsigned int primary, unsigned int session_id
     return token;
 }
 
-static int filter_group( struct group *group, const struct sid *filter, unsigned int count )
+/* whether sid is one of the count SIDs packed at filter */
+static int sid_in_list( const struct sid *sid, const struct sid *filter, unsigned int count )
 {
     unsigned int i;
 
     for (i = 0; i < count; i++)
     {
-        if (equal_sid( &group->sid, filter )) return 1;
+        if (equal_sid( sid, filter )) return 1;
         filter = (const struct sid *)((char *)filter + sid_len( filter ));
     }
 
     return 0;
+}
+
+static int filter_group( struct group *group, const struct sid *filter, unsigned int count )
+{
+    return sid_in_list( &group->sid, filter, count );
 }
 
 static int filter_privilege( struct privilege *privilege, const struct luid_attr *filter, unsigned int count )
@@ -803,6 +812,9 @@ struct token *token_duplicate( struct token *src_token, unsigned primary,
     token->auth_id = src_token->auth_id;
     token->e1s_account = src_token->e1s_account;
     token->link_bound = src_token->link_bound;  /* a copy of a session's token stays a session's (H3) */
+    /* B201: the user SID among the SIDs to disable makes it deny-only, as for a group; a copy keeps it so */
+    token->user_deny_only = src_token->user_deny_only ||
+                            sid_in_list( src_token->user, remove_groups, remove_group_count );
     token->link_session = src_token->link_session;
     token->session_system = src_token->session_system;
 
@@ -1607,7 +1619,8 @@ int token_sid_present( struct token *token, const struct sid *sid, int deny )
 {
     struct group *group;
 
-    if (equal_sid( token->user, sid )) return TRUE;
+    /* B201: a deny-only user (disabled by filtering) matches deny ACEs only, never grants (nor makes the owner) */
+    if (equal_sid( token->user, sid ) && (deny || !token->user_deny_only)) return TRUE;
 
     LIST_FOR_EACH_ENTRY( group, &token->groups, struct group, entry )
     {
@@ -2723,6 +2736,7 @@ DECL_HANDLER(get_token_sid)
         case TokenUser:
             assert(token->user);
             sid = token->user;
+            if (token->user_deny_only) reply->attributes = SE_GROUP_USE_FOR_DENY_ONLY;  /* B201, as on Windows */
             break;
         case TokenPrimaryGroup:
             sid = token->primary_group;

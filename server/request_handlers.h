@@ -2182,6 +2182,7 @@ C_ASSERT( offsetof(struct get_token_sid_request, handle) == 12 );
 C_ASSERT( offsetof(struct get_token_sid_request, which_sid) == 16 );
 C_ASSERT( sizeof(struct get_token_sid_request) == 24 );
 C_ASSERT( offsetof(struct get_token_sid_reply, sid_len) == 8 );
+C_ASSERT( offsetof(struct get_token_sid_reply, attributes) == 12 );
 C_ASSERT( sizeof(struct get_token_sid_reply) == 16 );
 C_ASSERT( offsetof(struct get_token_groups_request, handle) == 12 );
 C_ASSERT( offsetof(struct get_token_groups_request, attr_mask) == 16 );

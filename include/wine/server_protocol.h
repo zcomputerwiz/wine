@@ -5353,8 +5353,8 @@ struct get_token_sid_reply
 {
     struct reply_header __header;
     data_size_t     sid_len;
+    unsigned int    attributes;
     /* VARARG(sid,sid); */
-    char __pad_12[4];
 };
 
 struct get_token_groups_request
@@ -7916,6 +7916,6 @@ union generic_reply
     struct set_thread_io_priority_reply set_thread_io_priority_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1004
+#define SERVER_PROTOCOL_VERSION 1005
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

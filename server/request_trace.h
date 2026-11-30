@@ -2943,6 +2943,7 @@ static void dump_get_token_sid_request( const struct get_token_sid_request *req 
 static void dump_get_token_sid_reply( const struct get_token_sid_reply *req )
 {
     fprintf( stderr, " sid_len=%u", req->sid_len );
+    fprintf( stderr, ", attributes=%08x", req->attributes );
     dump_varargs_sid( ", sid=", cur_size );
 }
 
