@@ -122,6 +122,8 @@ extern unsigned int x_call( struct x_peer *peer, unsigned int type, unsigned lon
 extern unsigned int x_call_fd( struct x_peer *peer, unsigned int type, unsigned long long ref,
                                const void *body, size_t body_size, const void *desc, size_t desc_size,
                                const void *extra, size_t extra_size, x_done_fn done, void *ctx );
+/* X1: the call number of the last x_call that returned STATUS_PENDING */
+extern unsigned int x_last_call(void);
 /* in a done function of x_call_fd: the reply's descriptor (now the caller's), or -1 */
 extern int x_reply_take_fd(void);
 extern struct x_held *x_held_add( struct x_peer *peer, unsigned long long id, unsigned int granted );
