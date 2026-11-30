@@ -66,7 +66,12 @@ static inline struct hstring_private *impl_from_HSTRING_BUFFER(HSTRING_BUFFER bu
 static BOOL alloc_string(UINT32 len, HSTRING *out)
 {
     struct hstring_private *priv;
-    priv = malloc(offsetof(struct hstring_private, buffer[len+1]));
+    /* in 64 bits: len + 1 wraps at 0xffffffff, and the bytes on 32-bit */
+    UINT64 size = offsetof(struct hstring_private, buffer) + ((UINT64)len + 1) * sizeof(WCHAR);
+
+    if ((size_t)size != size)
+        return FALSE;
+    priv = malloc(size);
     if (!priv)
         return FALSE;
 
