@@ -1133,6 +1133,8 @@ struct object *x_wait_route( struct object **objects, unsigned int count, const 
     unsigned int i, n = 0;
     int dead = 0;
 
+    /* the fast path, first: this runs on every wait in every session's server. Only a look at each object's ops (no
+     * lock, no allocation, no handle lookup); a wait with no stand-in returns NULL here */
     *error = 0;
     for (i = 0; i < count; i++) if (is_x_rsync( objects[i] )) n++;
     if (!n) return NULL;
@@ -1227,6 +1229,9 @@ void x_thread_end( struct thread *thread )
     {
         if (wc->thread != thread) continue;
         wc->thread = NULL;
+        /* the only cancel a thread's end sends (the wait call's remove_queue is the default and sends none). A cancel
+         * a timeout or APC sent before is harmless: session 0 then finds the wait already withdrawn, or gives a decided
+         * grant back for THREAD_GONE, and a second cancel of the same call changes nothing */
         if (wc->call && !wc->orphan && wc->peer)
         {
             wcancel.call = wc->call;
