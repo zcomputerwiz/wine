@@ -165,6 +165,7 @@ static void mapping_dump( struct object *obj, int verbose );
 static bool mapping_init( struct object *obj, const void *init_data );
 static struct fd *mapping_get_fd( struct object *obj );
 static void mapping_destroy( struct object *obj );
+static int mapping_set_sd( struct object *obj, const struct security_descriptor *sd, unsigned int set_info );
 static enum server_fd_type mapping_get_fd_type( struct fd *fd );
 
 static WCHAR *mapping_get_full_name( struct object *obj, data_size_t max, data_size_t *ret_len );
@@ -177,6 +178,7 @@ static const struct object_ops mapping_ops =
     .init          = mapping_init,
     .get_fd        = mapping_get_fd,
     .get_full_name = mapping_get_full_name,
+    .set_sd        = mapping_set_sd,
     .destroy       = mapping_destroy,
 };
 
@@ -1359,6 +1361,16 @@ static struct fd *mapping_get_fd( struct object *obj )
 {
     struct mapping *mapping = (struct mapping *)obj;
     return (struct fd *)grab_object( mapping->fd );
+}
+
+/* B183: a holder's global section stands for session 0's: its descriptor only says what session 0 granted, and a
+ * change here would change nothing there (proxy_set_sd) */
+static int mapping_set_sd( struct object *obj, const struct security_descriptor *sd, unsigned int set_info )
+{
+    struct mapping *mapping = (struct mapping *)obj;
+
+    if (mapping->remote_destroy) return proxy_set_sd( obj, sd, set_info );
+    return default_set_sd( obj, sd, set_info );
 }
 
 static void mapping_destroy( struct object *obj )

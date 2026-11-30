@@ -462,31 +462,14 @@ static void section_release( void *ctx )
     x_held_free( held );
 }
 
-/* exactly the granted rights, for everyone: a handle made later is narrower, never wider (X3's rule) */
+/* exactly the granted rights, for everyone and for OWNER RIGHTS (B183's proxy descriptor): a handle made later is
+ * narrower, never wider (X3's rule), and no owner (a session's system role is SYSTEM in its server) gets the implicit
+ * WRITE_DAC; the holder's set_sd is refused (mapping.c) */
 static int section_set_sd( struct object *obj, unsigned int granted )
 {
-    struct security_descriptor *sd;
-    struct acl *dacl;
-    size_t sys_len = sid_len( &local_system_sid ), world_len = sid_len( &world_sid );
-    size_t dacl_len = sizeof(*dacl) + sizeof(struct ace) + world_len;
-    struct sid *sid;
+    struct security_descriptor *sd = make_proxy_sd( granted );
 
-    if (!(sd = mem_alloc( sizeof(*sd) + 2 * sys_len + dacl_len ))) return 0;
-    sd->control   = SE_DACL_PRESENT;
-    sd->owner_len = sys_len;
-    sd->group_len = sys_len;
-    sd->sacl_len  = 0;
-    sd->dacl_len  = dacl_len;
-    sid = (struct sid *)(sd + 1);
-    sid = copy_sid( sid, &local_system_sid );
-    copy_sid( sid, &local_system_sid );
-    dacl = (struct acl *)((char *)(sd + 1) + 2 * sys_len);
-    dacl->revision = ACL_REVISION;
-    dacl->pad1     = 0;
-    dacl->size     = dacl_len;
-    dacl->count    = 1;
-    dacl->pad2     = 0;
-    set_ace( ace_first( dacl ), &world_sid, ACCESS_ALLOWED_ACE_TYPE, 0, granted );
+    if (!sd) return 0;
     obj->sd = sd;
     return 1;
 }
@@ -566,6 +549,8 @@ static void scall_open_done( void *ctx, unsigned int status, const struct wex_x_
         release_object( call );
         return;
     }
+    /* B183: rights on the proxy's own descriptor are never given (they could only change this object) */
+    granted.access &= ~(WRITE_DAC | WRITE_OWNER | ACCESS_SYSTEM_SECURITY);
     if (!section_set_sd( call->section, granted.access ))
     {
         scall_end( call, STATUS_NO_MEMORY );
