@@ -473,10 +473,11 @@ static void find_last_cursor(void)
         {
             const EVENTLOGRECORD *r = (const EVENTLOGRECORD *)rec->data;
             const WCHAR *source = (const WCHAR *)(r + 1);
+            DWORD n, max = rec->size > sizeof(*r) ? (rec->size - sizeof(*r)) / sizeof(WCHAR) : 0;
 
             if (!(cursor = record_cursor( rec )) || !*cursor) continue;
-            if (rec->size <= sizeof(*r) || !wmemchr( source, 0, (rec->size - sizeof(*r)) / sizeof(WCHAR) ) ||
-                !bridge_may_write( logs[i].id, source, r->EventID )) continue;
+            for (n = 0; n < max && source[n]; n++);  /* the source ends within the record */
+            if (n == max || !bridge_may_write( logs[i].id, source, r->EventID )) continue;
             if (((const EVENTLOGRECORD *)rec->data)->TimeWritten >= best_time)
             {
                 best_time = ((const EVENTLOGRECORD *)rec->data)->TimeWritten;
