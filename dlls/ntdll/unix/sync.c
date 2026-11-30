@@ -959,6 +959,8 @@ done:
 }
 
 
+static NTSTATUS global_object_result( HANDLE *handle );
+
 /******************************************************************************
  *              NtCreateSemaphore (NTDLL.@)
  */
@@ -986,6 +988,8 @@ NTSTATUS WINAPI NtCreateSemaphore( HANDLE *handle, ACCESS_MASK access, const OBJ
         *handle = wine_server_ptr_handle( reply->handle );
     }
     SERVER_END_REQ;
+    /* WineExplorer X1: a Global\ name in a session is session 0's (the call, as for sections) */
+    if (ret == STATUS_PENDING) ret = global_object_result( handle );
 
     free( objattr );
     return ret;
@@ -1015,6 +1019,8 @@ NTSTATUS WINAPI NtOpenSemaphore( HANDLE *handle, ACCESS_MASK access, const OBJEC
         *handle = wine_server_ptr_handle( reply->handle );
     }
     SERVER_END_REQ;
+    /* WineExplorer X1: a Global\ name in a session is session 0's (the call, as for sections) */
+    if (ret == STATUS_PENDING) ret = global_object_result( handle );
     return ret;
 }
 
@@ -1115,6 +1121,8 @@ NTSTATUS WINAPI NtCreateEvent( HANDLE *handle, ACCESS_MASK access, const OBJECT_
         *handle = wine_server_ptr_handle( reply->handle );
     }
     SERVER_END_REQ;
+    /* WineExplorer X1: a Global\ name in a session is session 0's (the call, as for sections) */
+    if (ret == STATUS_PENDING) ret = global_object_result( handle );
 
     free( objattr );
     return ret;
@@ -1144,6 +1152,8 @@ NTSTATUS WINAPI NtOpenEvent( HANDLE *handle, ACCESS_MASK access, const OBJECT_AT
         *handle = wine_server_ptr_handle( reply->handle );
     }
     SERVER_END_REQ;
+    /* WineExplorer X1: a Global\ name in a session is session 0's (the call, as for sections) */
+    if (ret == STATUS_PENDING) ret = global_object_result( handle );
     return ret;
 }
 
@@ -1304,6 +1314,8 @@ NTSTATUS WINAPI NtCreateMutant( HANDLE *handle, ACCESS_MASK access, const OBJECT
         *handle = wine_server_ptr_handle( reply->handle );
     }
     SERVER_END_REQ;
+    /* WineExplorer X1: a Global\ name in a session is session 0's (the call, as for sections) */
+    if (ret == STATUS_PENDING) ret = global_object_result( handle );
 
     free( objattr );
     return ret;
@@ -1333,6 +1345,8 @@ NTSTATUS WINAPI NtOpenMutant( HANDLE *handle, ACCESS_MASK access, const OBJECT_A
         *handle = wine_server_ptr_handle( reply->handle );
     }
     SERVER_END_REQ;
+    /* WineExplorer X1: a Global\ name in a session is session 0's (the call, as for sections) */
+    if (ret == STATUS_PENDING) ret = global_object_result( handle );
     return ret;
 }
 

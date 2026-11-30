@@ -108,7 +108,7 @@ void x_section_uncharge( uid_t uid, mem_size_t size )
 /* ---- session 0: the kind WEX_X_KIND_GLOBAL ---- */
 
 /* a security descriptor of only the token's default DACL (owner and group are filled from the token) */
-static struct security_descriptor *default_creation_sd( struct token *token )
+struct security_descriptor *x_default_creation_sd( struct token *token )
 {
     const struct acl *dacl = token_get_default_dacl( token );
     struct security_descriptor *sd;
@@ -179,7 +179,7 @@ static unsigned int section_open( const struct wex_x_global_open *go, const stru
                 unsigned int info = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
                                     DACL_SECURITY_INFORMATION;
 
-                if (!use && !(use = def = default_creation_sd( token )))
+                if (!use && !(use = def = x_default_creation_sd( token )))
                 {
                     release_object( obj );
                     return STATUS_NO_MEMORY;
@@ -230,7 +230,7 @@ static unsigned int section_open( const struct wex_x_global_open *go, const stru
     return STATUS_SUCCESS;
 }
 
-/* C1: the routed types (X1 adds events here) */
+/* C1: the routed types (X1: events, mutexes and semaphores, session0_xsync.c) */
 static const struct
 {
     unsigned int type;
@@ -240,6 +240,9 @@ static const struct
 } global_types[] =
 {
     { WEX_X_TYPE_SECTION, section_open },
+    { WEX_X_TYPE_EVENT, x_sync_open },
+    { WEX_X_TYPE_MUTEX, x_sync_open },
+    { WEX_X_TYPE_SEMAPHORE, x_sync_open },
 };
 
 static unsigned int xglobal_open( const void *name, unsigned int size, unsigned int access, struct token *token,
@@ -267,7 +270,7 @@ static unsigned int xglobal_open( const void *name, unsigned int size, unsigned 
     for (i = 0; i < ARRAY_SIZE(global_types); i++)
         if (global_types[i].type == go.type)
             return global_types[i].open( &go, &leaf, sd, access, token, uid, obj, granted, created );
-    return STATUS_NOT_SUPPORTED;  /* X1's types, not yet */
+    return STATUS_NOT_SUPPORTED;
 }
 
 static int xglobal_ready( struct object *obj )
@@ -296,6 +299,7 @@ static unsigned int xglobal_reply( struct object *obj, unsigned int granted, int
     int unix_fd;
 
     *fd = -1;
+    if (x_is_global_sync( obj )) return x_sync_reply( obj, created, data, size );  /* X1 */
     if (!x_section_backing( obj, &unix_fd, &backing_size, &flags )) return STATUS_NOT_SUPPORTED;
     if (!(info = calloc( 1, sizeof(*info) ))) return STATUS_NO_MEMORY;
     if (granted & SECTION_MAP_WRITE) *fd = fcntl( unix_fd, F_DUPFD_CLOEXEC, 0 );
@@ -465,7 +469,7 @@ static void section_release( void *ctx )
 /* exactly the granted rights, for everyone and for OWNER RIGHTS (B183's proxy descriptor): a handle made later is
  * narrower, never wider (X3's rule), and no owner (a session's system role is SYSTEM in its server) gets the implicit
  * WRITE_DAC; the holder's set_sd is refused (mapping.c) */
-static int section_set_sd( struct object *obj, unsigned int granted )
+int x_proxy_set_sd( struct object *obj, unsigned int granted )
 {
     struct security_descriptor *sd = make_proxy_sd( granted );
 
@@ -551,7 +555,7 @@ static void scall_open_done( void *ctx, unsigned int status, const struct wex_x_
     }
     /* B183: rights on the proxy's own descriptor are never given (they could only change this object) */
     granted.access &= ~(WRITE_DAC | WRITE_OWNER | ACCESS_SYSTEM_SECURITY);
-    if (!section_set_sd( call->section, granted.access ))
+    if (!x_proxy_set_sd( call->section, granted.access ))
     {
         scall_end( call, STATUS_NO_MEMORY );
         release_object( call );
@@ -692,9 +696,18 @@ int x_open_mapping_remote( const struct unicode_str *leaf, unsigned int access, 
  * that opened the existing one), or for an open session 0 did not find, this session's own section of that name */
 DECL_HANDLER(x_object_result)
 {
-    struct x_scall *call = (struct x_scall *)get_handle_obj( current->process, req->call, 0, &scall_ops );
+    struct object *obj = get_handle_obj( current->process, req->call, 0, NULL );
+    struct x_scall *call;
 
-    if (!call) return;
+    if (!obj) return;
+    if (obj->ops != &scall_ops)
+    {
+        /* X1: an event's, mutex's or semaphore's call */
+        x_sync_object_result( obj, &reply->handle );
+        release_object( obj );
+        return;
+    }
+    call = (struct x_scall *)obj;
     if (call->caller != current->process) set_error( STATUS_ACCESS_DENIED );
     else if (call->status == STATUS_PENDING) set_error( STATUS_PENDING );
     else if (call->status && call->fallback)

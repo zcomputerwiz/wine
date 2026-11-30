@@ -448,6 +448,17 @@ static unsigned int id_of_peer( unsigned int id, const struct session0_socket *l
     return b->serial;
 }
 
+int session0_id_leased_to( unsigned int id, pid_t pid, uid_t uid, unsigned long long start )
+{
+    unsigned int block = id / 4 / WEX_ID_BLOCK_SIZE;
+    const struct id_block *b;
+
+    if (!id || !block || block >= WEX_ID_BLOCK_COUNT || !start) return 0;
+    if (!id_blocks_loaded) load_id_blocks();
+    b = &id_blocks[block];
+    return b->pid == pid && b->uid == uid && b->start == start;
+}
+
 /* session 0: is the lease (serial) that a bridged opener's id came from still the block's lease? Once the block went
  * to another server the id may name another process, so it is not reported any more */
 int session0_id_lease_current( unsigned int id, unsigned int serial )

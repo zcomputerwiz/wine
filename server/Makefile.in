@@ -47,6 +47,7 @@ SOURCES = \
 	session0_x.c \
 	session0_xproc.c \
 	session0_xsection.c \
+	session0_xsync.c \
 	symlink.c \
 	sysrun.c \
 	sysrun.h \

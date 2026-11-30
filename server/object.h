@@ -259,6 +259,22 @@ extern void reset_event( struct event *event );
 extern void abandon_mutexes( struct thread *thread );
 extern void abandon_d3dkmt_mutexes( struct thread *thread );
 
+/* WineExplorer X1, session 0: Global\ events, mutexes and semaphores for other servers (session0_xsync.c) */
+extern struct object *x_global_event( const struct unicode_str *name, unsigned int attr, int create, int manual,
+                                      int initial, int *created );
+extern struct object *x_global_mutex( const struct unicode_str *name, unsigned int attr, int create, int *created );
+extern struct object *x_global_semaphore( const struct unicode_str *name, unsigned int attr, int create,
+                                          unsigned int initial, unsigned int max, int *created );
+extern unsigned int x_event_op( struct object *obj, int op, unsigned int *prev, unsigned int *manual );
+extern unsigned int x_semaphore_op( struct object *obj, unsigned int count, unsigned int *prev, unsigned int *max );
+/* X1, a session's server: a creation or open of a Global\ name is session 0's; 1 when handled (STATUS_PENDING with
+ * the call in *handle for ntdll, or the error set). type: WEX_X_TYPE_EVENT, _MUTEX or _SEMAPHORE; init and max as in
+ * struct wex_x_global_open */
+extern int x_sync_create_routed( unsigned int type, const struct object_params *params, unsigned int access,
+                                 unsigned int init, unsigned int max, obj_handle_t *handle );
+extern int x_sync_open_routed( unsigned int type, obj_handle_t rootdir, struct unicode_str name, unsigned int access,
+                               unsigned int attributes, obj_handle_t *handle );
+
 /* in-process synchronization functions */
 
 struct inproc_sync;

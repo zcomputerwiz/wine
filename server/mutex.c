@@ -34,6 +34,7 @@
 #include "thread.h"
 #include "request.h"
 #include "security.h"
+#include "wine/wex_session0.h"
 
 static const WCHAR mutex_name[] = {'M','u','t','a','n','t'};
 
@@ -219,6 +220,27 @@ void abandon_mutexes( struct thread *thread )
     abandon_inproc_mutexes( thread->id );
 }
 
+/* WineExplorer X1, session 0: create (or open the existing; not owned, see remote_mutex_grab) or only open the
+ * mutex name in the global \BaseNamedObjects; *created says which. NULL with the error set */
+struct object *x_global_mutex( const struct unicode_str *name, unsigned int attr, int create, int *created )
+{
+    struct mutex_init_data data = { .owned = 0 };
+    struct object_params params = { .ops = &mutex_ops, .name = *name, .attr = attr, .init_data = &data };
+    struct object *obj;
+
+    *created = 0;
+    if (!(params.root = get_global_bno_directory())) return NULL;
+    if (create)
+    {
+        params.attr |= OBJ_OPENIF;
+        obj = create_named_object( &params );
+        *created = obj && get_error() != STATUS_OBJECT_NAME_EXISTS;
+    }
+    else obj = open_named_object( &params );
+    release_object( params.root );
+    return obj;
+}
+
 /* WineExplorer X1: the mutex operations of a remote owner, for server/xsync.c */
 
 static struct mutex_sync *get_remote_mutex_sync( struct object *obj )
@@ -347,13 +369,18 @@ DECL_HANDLER(create_mutex)
     struct object_params params = { .ops = &mutex_ops, .access = req->access, .init_data = &data };
 
     if (!get_req_object_attributes( &params )) return;
-    reply->handle = create_named_obj_handle( current->process, &params );
+    /* WineExplorer X1: a Global\ name in a session is session 0's (owned: by this thread, there) */
+    if (!x_sync_create_routed( WEX_X_TYPE_MUTEX, &params, req->access, req->owned ? current->id : 0, 0,
+                               &reply->handle ))
+        reply->handle = create_named_obj_handle( current->process, &params );
     if (params.root) release_object( params.root );
 }
 
 /* open a handle to a mutex */
 DECL_HANDLER(open_mutex)
 {
+    if (x_sync_open_routed( WEX_X_TYPE_MUTEX, req->rootdir, get_req_unicode_str(), req->access, req->attributes,
+                            &reply->handle )) return;
     reply->handle = open_object( current->process, req->rootdir, req->access,
                                  &mutex_ops, get_req_unicode_str(), req->attributes );
 }
