@@ -3295,7 +3295,8 @@ static const char *debug_map_type(UINT map_type)
 }
 
 /* VkKeyScanExW with the US layout, measured on Windows 11 (WineExplorer tests/uwp/alpc/vkscan-probe.c, all characters 0 to
- * 0x2ff): the characters Wine answered differently. The Windows App SDK asks these when Notepad opens its Edit menu. */
+ * 0x2ff): the characters Wine answered differently. The Windows App SDK asks these when Notepad opens its Edit menu.
+ * Runs only when the thread's layout is US (0x04090409): on any other layout it skips, which checks nothing. */
 static void test_VkKeyScanEx_us(void)
 {
     static const struct { WCHAR chr; SHORT vkey; } tests[] =
