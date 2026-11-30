@@ -2078,6 +2078,35 @@ DECL_HANDLER(get_session0_use)
     reply->server = session0_server;
 }
 
+/* B216: the users' sessions linked to session 0, for its own programs (WTSEnumerateSessions in a service); a session's
+ * program gets nothing, as a standard user on Windows cannot see other sessions' logon details through this either */
+DECL_HANDLER(get_session0_sessions)
+{
+    struct session0_socket *link;
+    unsigned int count = 0, *data, *p;
+
+    if (!session0_server || current->process->session_id)
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        return;
+    }
+    LIST_FOR_EACH_ENTRY( link, &session_links, struct session0_socket, entry ) count++;
+    if (!count) return;
+    if (3 * count * sizeof(*data) > get_reply_max_size())
+    {
+        set_error( STATUS_BUFFER_TOO_SMALL );
+        return;
+    }
+    if (!(data = set_reply_data_size( 3 * count * sizeof(*data) ))) return;
+    p = data;
+    LIST_FOR_EACH_ENTRY( link, &session_links, struct session0_socket, entry )
+    {
+        *p++ = link->session_id;
+        *p++ = link->peer_uid;
+        *p++ = link->peer_pid;
+    }
+}
+
 /* a registry channel to session 0 for the calling program, with its primary token */
 DECL_HANDLER(get_registry_channel)
 {

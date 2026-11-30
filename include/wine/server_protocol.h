@@ -2998,6 +2998,20 @@ struct get_session0_use_reply
 };
 
 
+/* WineExplorer system tier (B216): the users' sessions linked to session 0, for a program of session 0 (the
+   Terminal Services session list): per session its id, the account's uid and the Unix pid of its server */
+struct get_session0_sessions_request
+{
+    struct request_header __header;
+    char __pad_12[4];
+};
+struct get_session0_sessions_reply
+{
+    struct reply_header __header;
+    /* VARARG(sessions,uints); */
+};
+
+
 /* WineExplorer (H3): the class of a service's caller, decided by the server (token_caller_class, WEX_CALLER_* of
    wine/wex_caller.h): the client of the connection of a pipe server end, or a token */
 struct get_caller_class_request
@@ -7029,6 +7043,7 @@ enum request
     REQ_rename_key,
     REQ_get_registry_channel,
     REQ_get_session0_use,
+    REQ_get_session0_sessions,
     REQ_get_caller_class,
     REQ_accounts_forward,
     REQ_accounts_result,
@@ -7381,6 +7396,7 @@ union generic_request
     struct rename_key_request rename_key_request;
     struct get_registry_channel_request get_registry_channel_request;
     struct get_session0_use_request get_session0_use_request;
+    struct get_session0_sessions_request get_session0_sessions_request;
     struct get_caller_class_request get_caller_class_request;
     struct accounts_forward_request accounts_forward_request;
     struct accounts_result_request accounts_result_request;
@@ -7731,6 +7747,7 @@ union generic_reply
     struct rename_key_reply rename_key_reply;
     struct get_registry_channel_reply get_registry_channel_reply;
     struct get_session0_use_reply get_session0_use_reply;
+    struct get_session0_sessions_reply get_session0_sessions_reply;
     struct get_caller_class_reply get_caller_class_reply;
     struct accounts_forward_reply accounts_forward_reply;
     struct accounts_result_reply accounts_result_reply;
@@ -7969,6 +7986,6 @@ union generic_reply
     struct set_thread_io_priority_reply set_thread_io_priority_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1006
+#define SERVER_PROTOCOL_VERSION 1007
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

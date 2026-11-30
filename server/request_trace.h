@@ -1322,6 +1322,15 @@ static void dump_get_session0_use_reply( const struct get_session0_use_reply *re
     fprintf( stderr, ", server=%d", req->server );
 }
 
+static void dump_get_session0_sessions_request( const struct get_session0_sessions_request *req )
+{
+}
+
+static void dump_get_session0_sessions_reply( const struct get_session0_sessions_reply *req )
+{
+    dump_varargs_uints( " sessions=", cur_size );
+}
+
 static void dump_get_caller_class_request( const struct get_caller_class_request *req )
 {
     fprintf( stderr, " handle=%04x", req->handle );
@@ -4099,6 +4108,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_rename_key_request,
     (dump_func)dump_get_registry_channel_request,
     (dump_func)dump_get_session0_use_request,
+    (dump_func)dump_get_session0_sessions_request,
     (dump_func)dump_get_caller_class_request,
     (dump_func)dump_accounts_forward_request,
     (dump_func)dump_accounts_result_request,
@@ -4448,6 +4458,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     NULL,
     (dump_func)dump_get_registry_channel_reply,
     (dump_func)dump_get_session0_use_reply,
+    (dump_func)dump_get_session0_sessions_reply,
     (dump_func)dump_get_caller_class_reply,
     (dump_func)dump_accounts_forward_reply,
     (dump_func)dump_accounts_result_reply,
@@ -4797,6 +4808,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "rename_key",
     "get_registry_channel",
     "get_session0_use",
+    "get_session0_sessions",
     "get_caller_class",
     "accounts_forward",
     "accounts_result",
