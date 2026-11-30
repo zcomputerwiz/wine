@@ -5619,6 +5619,9 @@ static void test_CreateRestrictedToken(void)
     CloseHandle(process_token);
 }
 
+/* a default descriptor Wine does not give yet: mutexes, events, semaphores; a named pipe has Windows' (B165) */
+static BOOL default_sd_todo = TRUE;
+
 static void validate_default_security_descriptor(SECURITY_DESCRIPTOR *sd)
 {
     BOOL ret, present, defaulted;
@@ -5634,9 +5637,9 @@ static void validate_default_security_descriptor(SECURITY_DESCRIPTOR *sd)
     SetLastError(0xdeadbeef);
     ret = GetSecurityDescriptorDacl(sd, &present, &acl, &defaulted);
     ok(ret, "GetSecurityDescriptorDacl error %ld\n", GetLastError());
-    todo_wine
+    todo_wine_if(default_sd_todo)
     ok(present == 1, "acl is not present\n");
-    todo_wine
+    todo_wine_if(default_sd_todo)
     ok(acl != (void *)0xdeadbeef && acl != NULL, "acl pointer is not set\n");
     ok(defaulted == 0, "defaulted is set to TRUE\n");
 
@@ -5645,7 +5648,7 @@ static void validate_default_security_descriptor(SECURITY_DESCRIPTOR *sd)
     SetLastError(0xdeadbeef);
     ret = GetSecurityDescriptorOwner(sd, &sid, &defaulted);
     ok(ret, "GetSecurityDescriptorOwner error %ld\n", GetLastError());
-    todo_wine
+    todo_wine_if(default_sd_todo)
     ok(sid != (void *)0xdeadbeef && sid != NULL, "sid pointer is not set\n");
     ok(defaulted == 0, "defaulted is set to TRUE\n");
 
@@ -5654,7 +5657,7 @@ static void validate_default_security_descriptor(SECURITY_DESCRIPTOR *sd)
     SetLastError(0xdeadbeef);
     ret = GetSecurityDescriptorGroup(sd, &sid, &defaulted);
     ok(ret, "GetSecurityDescriptorGroup error %ld\n", GetLastError());
-    todo_wine
+    todo_wine_if(default_sd_todo)
     ok(sid != (void *)0xdeadbeef && sid != NULL, "sid pointer is not set\n");
     ok(defaulted == 0, "defaulted is set to TRUE\n");
 }
@@ -5674,7 +5677,7 @@ static void test_default_handle_security(HANDLE token, HANDLE handle, GENERIC_MA
     status = 0xdeadbeef;
     SetLastError(0xdeadbeef);
     ret = AccessCheck(sd, token, MAXIMUM_ALLOWED, mapping, &priv_set, &priv_set_len, &granted, &status);
-todo_wine {
+todo_wine_if(default_sd_todo) {
     ok(ret, "AccessCheck error %ld\n", GetLastError());
     ok(status == 1, "expected 1, got %d\n", status);
     ok(granted == mapping->GenericAll, "expected all access %#lx, got %#lx\n", mapping->GenericAll, granted);
@@ -5684,7 +5687,7 @@ todo_wine {
     status = 0xdeadbeef;
     SetLastError(0xdeadbeef);
     ret = AccessCheck(sd, token, 0, mapping, &priv_set, &priv_set_len, &granted, &status);
-todo_wine {
+todo_wine_if(default_sd_todo) {
     ok(ret, "AccessCheck error %ld\n", GetLastError());
     ok(status == 0, "expected 0, got %d\n", status);
     ok(granted == 0, "expected 0, got %#lx\n", granted);
@@ -5694,7 +5697,7 @@ todo_wine {
     status = 0xdeadbeef;
     SetLastError(0xdeadbeef);
     ret = AccessCheck(sd, token, ACCESS_SYSTEM_SECURITY, mapping, &priv_set, &priv_set_len, &granted, &status);
-todo_wine {
+todo_wine_if(default_sd_todo) {
     ok(ret, "AccessCheck error %ld\n", GetLastError());
     ok(status == 0, "expected 0, got %d\n", status);
     ok(granted == 0, "expected 0, got %#lx\n", granted);
@@ -5704,7 +5707,7 @@ todo_wine {
     status = 0xdeadbeef;
     SetLastError(0xdeadbeef);
     ret = AccessCheck(sd, token, mapping->GenericRead, mapping, &priv_set, &priv_set_len, &granted, &status);
-todo_wine {
+todo_wine_if(default_sd_todo) {
     ok(ret, "AccessCheck error %ld\n", GetLastError());
     ok(status == 1, "expected 1, got %d\n", status);
     ok(granted == mapping->GenericRead, "expected read access %#lx, got %#lx\n", mapping->GenericRead, granted);
@@ -5714,7 +5717,7 @@ todo_wine {
     status = 0xdeadbeef;
     SetLastError(0xdeadbeef);
     ret = AccessCheck(sd, token, mapping->GenericWrite, mapping, &priv_set, &priv_set_len, &granted, &status);
-todo_wine {
+todo_wine_if(default_sd_todo) {
     ok(ret, "AccessCheck error %ld\n", GetLastError());
     ok(status == 1, "expected 1, got %d\n", status);
     ok(granted == mapping->GenericWrite, "expected write access %#lx, got %#lx\n", mapping->GenericWrite, granted);
@@ -5724,7 +5727,7 @@ todo_wine {
     status = 0xdeadbeef;
     SetLastError(0xdeadbeef);
     ret = AccessCheck(sd, token, mapping->GenericExecute, mapping, &priv_set, &priv_set_len, &granted, &status);
-todo_wine {
+todo_wine_if(default_sd_todo) {
     ok(ret, "AccessCheck error %ld\n", GetLastError());
     ok(status == 1, "expected 1, got %d\n", status);
     ok(granted == mapping->GenericExecute, "expected execute access %#lx, got %#lx\n", mapping->GenericExecute, granted);
@@ -5959,7 +5962,9 @@ static void test_named_pipe_security(HANDLE token)
                             0, 0, NMPWAIT_USE_DEFAULT_WAIT, NULL);
     ok(pipe != INVALID_HANDLE_VALUE, "CreateNamedPipe error %ld\n", GetLastError());
 
+    default_sd_todo = FALSE;
     test_default_handle_security(token, pipe, &mapping);
+    default_sd_todo = TRUE;
 
     SetLastError(0xdeadbeef);
     file = CreateFileA(WINE_TEST_PIPE, FILE_ALL_ACCESS, 0, NULL, OPEN_EXISTING, 0, 0);

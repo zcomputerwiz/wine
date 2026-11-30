@@ -4884,15 +4884,23 @@ static void test_pipe_default_descriptor(void)
         DuplicateTokenEx(restricted, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &imp) &&
         SetThreadToken(NULL, imp))
     {
+        HANDLE second;
+
         client = CreateFileA(name, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
         ok(client != INVALID_HANDLE_VALUE, "another account's read open failed, error %lu\n", GetLastError());
         if (client != INVALID_HANDLE_VALUE) CloseHandle(client);
+        RevertToSelf();
+        /* a listening instance for the next open (the creator, who may make one) */
+        second = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, 512, 512, 0, NULL);
+        ok(second != INVALID_HANDLE_VALUE, "second instance failed, error %lu\n", GetLastError());
+        SetThreadToken(NULL, imp);
         SetLastError(0xdeadbeef);
         client = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
         ok(client == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED,
            "another account's write open: error %lu\n", GetLastError());
         if (client != INVALID_HANDLE_VALUE) CloseHandle(client);
         RevertToSelf();
+        if (second != INVALID_HANDLE_VALUE) CloseHandle(second);
     }
     else skip("no restricted token, error %lu\n", GetLastError());
     CloseHandle(server);
@@ -4942,7 +4950,9 @@ static void test_pipe_default_descriptor(void)
     CloseHandle(w);
 
     /* an explicit NULL DACL stays open to all, another account's write open included */
-    ConvertStringSecurityDescriptorToSecurityDescriptorA("D:NO_ACCESS_CONTROL", SDDL_REVISION_1, &null_sd, NULL);
+    null_sd = HeapAlloc(GetProcessHeap(), 0, SECURITY_DESCRIPTOR_MIN_LENGTH);
+    InitializeSecurityDescriptor(null_sd, SECURITY_DESCRIPTOR_REVISION);
+    SetSecurityDescriptorDacl(null_sd, TRUE, NULL, FALSE);
     sa.lpSecurityDescriptor = null_sd;
     sprintf(name, "\\\\.\\pipe\\wine_test_pipe_nulldacl_%lu", GetCurrentProcessId());
     server = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, 512, 512, 0, &sa);
@@ -4955,7 +4965,7 @@ static void test_pipe_default_descriptor(void)
         RevertToSelf();
     }
     CloseHandle(server);
-    LocalFree(null_sd);
+    HeapFree(GetProcessHeap(), 0, null_sd);
     LocalFree(ba);
     LocalFree(low_sid);
     if (imp) CloseHandle(imp);
