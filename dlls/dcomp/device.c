@@ -4616,6 +4616,15 @@ static HRESULT dcomp_device_internal_commit(struct dcomp_device *dev, BOOL redra
             {
                 HANDLE sink = ctx && ctx->sink_count ? ctx->sinks[0] : NULL;
 
+                /* one sink per window: Windows hit-tests the visuals, which this does not (an island is a whole window) */
+                if (ctx && ctx->sink_count > 1)
+                {
+                    static LONG warned;
+
+                    if (!InterlockedExchange(&warned, 1))
+                        FIXME("window %p shows %u input sinks, only the first gets the input.\n", target->hwnd,
+                              ctx->sink_count);
+                }
                 if (sink != target->shown_sink && sink_update_count < ARRAY_SIZE(sink_updates))
                 {
                     target->shown_sink = sink;
@@ -4652,7 +4661,9 @@ done:
     if (content_device) IUnknown_Release(content_device);
     free(contexts);
     LeaveCriticalSection(&dev->cs);
-    /* outside the device lock (and every win32u lock): the windows learn which input sink they show */
+    /* outside the device lock (and every win32u lock): the windows learn which input sink they show. Without the compare
+     * that Release makes, two targets on one window (topmost and not) or two devices committing at once could publish out
+     * of order; each Notepad island window has one target. */
     for (i = 0; i < sink_update_count; ++i) dcomp_publish_input_sink(sink_updates[i].hwnd, sink_updates[i].sink);
     return hr;
 }

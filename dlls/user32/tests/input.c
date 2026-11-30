@@ -6999,14 +6999,43 @@ static LRESULT CALLBACK island_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPAR
     return DefWindowProcW( hwnd, msg, wparam, lparam );
 }
 
+struct child_thread_params
+{
+    HWND parent, child;
+    RECT rect;   /* in the parent's client coordinates */
+    HANDLE ready, done;
+    LONG buttons;
+};
+
+/* a plain child of the island window, of another thread (as Notepad's text box under its main window) */
+static DWORD WINAPI child_thread( void *arg )
+{
+    struct child_thread_params *params = arg;
+    MSG msg;
+
+    params->child = CreateWindowW( L"static", L"child", WS_CHILD | WS_VISIBLE, params->rect.left, params->rect.top,
+                                   params->rect.right - params->rect.left, params->rect.bottom - params->rect.top,
+                                   params->parent, 0, 0, 0 );
+    SetWindowLongPtrW( params->child, GWLP_USERDATA, (LONG_PTR)&params->buttons );
+    SetWindowLongPtrW( params->child, GWLP_WNDPROC, (LONG_PTR)island_wndproc );
+    SetEvent( params->ready );
+    while (MsgWaitForMultipleObjects( 1, &params->done, FALSE, 5000, QS_ALLINPUT ) != WAIT_OBJECT_0)
+        while (PeekMessageW( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
+    DestroyWindow( params->child );
+    return 0;
+}
+
 /* Delegated input (WineExplorer docs/uwp/DESIGN_DELEGATED_INPUT.md). DelegateInput's argument checks run on Windows too; the routing
  * uses the window property that Wine's dcomp sets for a window showing a sink's visual, so it runs on Wine only. */
 static void test_delegated_input(void)
 {
     struct delegate_thread_params params = {0};
+    struct child_thread_params child_params = {0};
     LONG island_buttons = 0;
     HWND island, other;
-    HANDLE thread, sink, event;
+    HANDLE thread, sink, event, child;
+    RECT child_rect;
+    POINT child_pt;
     UINT_PTR ret;
     INPUT input[2];
     RECT rect;
@@ -7109,6 +7138,42 @@ static void test_delegated_input(void)
     ok( abs( params.down_pt.x - (rect.left + rect.right) / 2 ) <= 1 && abs( params.down_pt.y - (rect.top + rect.bottom) / 2 ) <= 1,
         "the pointer message is at %ld,%ld.\n", params.down_pt.x, params.down_pt.y );
     ok( !island_buttons, "the island got %ld button messages.\n", island_buttons );
+
+    /* a plain child of the island window, of another thread, keeps its clicks (only the island's InputSiteWindowClass child
+     * takes its parent's sink) */
+    child_params.parent = island;
+    GetClientRect( island, &child_params.rect );
+    child_params.rect.left = child_params.rect.right / 2;
+    child_params.ready = CreateEventW( NULL, FALSE, FALSE, NULL );
+    child_params.done = CreateEventW( NULL, TRUE, FALSE, NULL );
+    child = CreateThread( NULL, 0, child_thread, &child_params, 0, NULL );
+    /* the child's creation sends WM_PARENTNOTIFY to the island, a window of this thread */
+    while (MsgWaitForMultipleObjects( 1, &child_params.ready, FALSE, 5000, QS_ALLINPUT ) == WAIT_OBJECT_0 + 1)
+        while (PeekMessageW( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
+    GetWindowRect( child_params.child, &child_rect );
+    SetCursorPos( (child_rect.left + child_rect.right) / 2, (child_rect.top + child_rect.bottom) / 2 );
+    for (i = 0; i < 10; i++)
+    {
+        while (PeekMessageW( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
+        Sleep( 20 );
+    }
+    GetCursorPos( &child_pt );
+    ok( WindowFromPoint( child_pt ) == child_params.child, "the window under the cursor is %p, not the child %p.\n",
+        WindowFromPoint( child_pt ), child_params.child );
+    ok( SendInput( 2, input, sizeof(INPUT) ) == 2, "SendInput failed.\n" );
+    for (i = 0; i < 50 && child_params.buttons < 2; i++)
+    {
+        while (PeekMessageW( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
+        Sleep( 20 );
+    }
+    ok( child_params.buttons == 2, "the other thread's child got %ld button messages.\n", child_params.buttons );
+    ok( params.downs == 1, "the delegate got %ld WM_POINTERDOWN.\n", params.downs );
+    SetEvent( child_params.done );
+    WaitForSingleObject( child, 5000 );
+    CloseHandle( child );
+    CloseHandle( child_params.ready );
+    CloseHandle( child_params.done );
+    SetCursorPos( (3 * rect.left + rect.right) / 4, (rect.top + rect.bottom) / 2 );   /* back over the island's left half */
 
     /* without the property the island gets the click again */
     RemovePropW( island, L"__wine_dcomp_input_sink" );

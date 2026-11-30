@@ -3198,7 +3198,16 @@ HWND get_composition_input_delegate( HWND hwnd )
     if (!ReadNoFence( &delegated_composition_input_sinks )) return NULL;
     if (!(sink = NtUserGetProp( hwnd, WINE_DCOMP_INPUT_SINK_PROP )))
     {
+        /* only the island's own InputSiteWindowClass child of the same thread takes its parent's sink: a plain child of a
+         * window that shows a sink (of any thread, such as Notepad's text box) keeps its input */
+        static const WCHAR input_siteW[] = {'I','n','p','u','t','S','i','t','e','W','i','n','d','o','w','C','l','a','s','s'};
+        WCHAR nameW[MAX_ATOM_LEN + 1];
+        UNICODE_STRING name = RTL_CONSTANT_STRING( nameW );
+
+        name.Length = NtUserGetClassName( hwnd, FALSE, &name ) * sizeof(WCHAR);
+        if (name.Length != sizeof(input_siteW) || memcmp( name.Buffer, input_siteW, sizeof(input_siteW) )) return NULL;
         if (!(holder = NtUserGetAncestor( hwnd, GA_PARENT )) || holder == get_desktop_window()) return NULL;
+        if (get_window_thread( holder, NULL ) != get_window_thread( hwnd, NULL )) return NULL;
         if (!(sink = NtUserGetProp( holder, WINE_DCOMP_INPUT_SINK_PROP ))) return NULL;
         hwnd = holder;
     }

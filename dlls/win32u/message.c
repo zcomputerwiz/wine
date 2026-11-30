@@ -2659,8 +2659,19 @@ static BOOL divert_delegated_mouse_message( const MSG *msg, UINT hw_id )
 {
     struct user_thread_info *thread_info = get_user_thread_info();
     HWND delegate = thread_info->pointer_delegate, hovered = thread_info->pointer_hover_delegate;
+    WORD flags, buttons = pointer_buttons_from_mouse_buttons( LOWORD( msg->wParam ));
     DWORD message;
-    WORD flags;
+
+    /* a press with no other button held, or a move with none held, ends a diverted press whose up went to another thread's
+     * window (the drag-out case of phase 2): drop that delegate and look the window up again */
+    if (delegate && (msg->message == WM_MOUSEMOVE ? !buttons :
+                     msg->message != WM_MOUSEMOVE && !(buttons & (buttons - 1)) &&
+                     (msg->message == WM_LBUTTONDOWN || msg->message == WM_RBUTTONDOWN ||
+                      msg->message == WM_MBUTTONDOWN || msg->message == WM_XBUTTONDOWN)))
+    {
+        TRACE( "dropping the stale delegate %p\n", delegate );
+        thread_info->pointer_delegate = delegate = NULL;
+    }
 
     switch (msg->message)
     {
@@ -2698,7 +2709,7 @@ static BOOL divert_delegated_mouse_message( const MSG *msg, UINT hw_id )
         thread_info->pointer_delegate = thread_info->pointer_hover_delegate = NULL;
         return FALSE;
     }
-    thread_info->pointer_delegate = pointer_buttons_from_mouse_buttons( LOWORD( msg->wParam )) ? delegate : NULL;
+    thread_info->pointer_delegate = buttons ? delegate : NULL;
     thread_info->pointer_hover_delegate = delegate;
     accept_hardware_message( hw_id );
     return TRUE;
