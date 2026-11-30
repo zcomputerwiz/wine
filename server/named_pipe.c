@@ -2120,6 +2120,18 @@ DECL_HANDLER(create_named_pipe)
         set_error( STATUS_ACCESS_DENIED );
         return;
     }
+    /* B165: a pipe made without a descriptor gets Windows' default, from the effective token (an impersonating
+     * creator's client is the creator), once, with its first instance; an explicit descriptor is kept as given */
+    if (reply->created && !pipe->obj.sd)
+    {
+        struct token *token = current->token ? current->token : current->process->token;
+
+        if (token && !(pipe->obj.sd = make_pipe_default_sd( token )))
+        {
+            release_object( pipe );
+            return;
+        }
+    }
 
     if (!reply->created)
     {

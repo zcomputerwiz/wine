@@ -1480,6 +1480,8 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreatePipe( HANDLE *read_pipe, HANDLE *write_pipe,
     OBJECT_ATTRIBUTES attr;
     IO_STATUS_BLOCK iosb;
     LARGE_INTEGER timeout;
+    SECURITY_DESCRIPTOR default_sd;
+    TOKEN_DEFAULT_DACL *default_dacl = NULL;
 
     *read_pipe = *write_pipe = INVALID_HANDLE_VALUE;
 
@@ -1489,6 +1491,31 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreatePipe( HANDLE *read_pipe, HANDLE *write_pipe,
     attr.Attributes         = OBJ_CASE_INSENSITIVE | ((sa && sa->bInheritHandle) ? OBJ_INHERIT : 0);
     attr.SecurityDescriptor = sa ? sa->lpSecurityDescriptor : NULL;
     attr.SecurityQualityOfService = NULL;
+
+    /* B165: an anonymous pipe without a descriptor gets the token's default DACL, as any unnamed object does on
+     * Windows (measured); Wine's are named, so the server would give them the named pipe default instead. The DACL is
+     * copied as it is; owner and group are filled by the server from the token */
+    if (!attr.SecurityDescriptor)
+    {
+        HANDLE token;
+        DWORD len = 0;
+
+        if (OpenThreadToken( GetCurrentThread(), TOKEN_QUERY, TRUE, &token ) ||
+            OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY, &token ))
+        {
+            GetTokenInformation( token, TokenDefaultDacl, NULL, 0, &len );
+            if (len && (default_dacl = HeapAlloc( GetProcessHeap(), 0, len )) &&
+                !GetTokenInformation( token, TokenDefaultDacl, default_dacl, len, &len ))
+            {
+                HeapFree( GetProcessHeap(), 0, default_dacl );
+                default_dacl = NULL;
+            }
+            CloseHandle( token );
+        }
+        if (default_dacl && InitializeSecurityDescriptor( &default_sd, SECURITY_DESCRIPTOR_REVISION ) &&
+            SetSecurityDescriptorDacl( &default_sd, TRUE, default_dacl->DefaultDacl, FALSE ))
+            attr.SecurityDescriptor = &default_sd;  /* no default DACL: a NULL DACL, open to all, as on Windows */
+    }
 
     if (!size) size = 4096;
 
@@ -1506,6 +1533,8 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreatePipe( HANDLE *read_pipe, HANDLE *write_pipe,
                                     FALSE, FALSE, FALSE, 1, size, size, &timeout ))
             break;
     }
+    HeapFree( GetProcessHeap(), 0, default_dacl );
+    attr.SecurityDescriptor = NULL;  /* the open takes none */
     if (!set_ntstatus( NtOpenFile( write_pipe, GENERIC_WRITE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, &attr,
                                    &iosb, 0, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE )))
     {

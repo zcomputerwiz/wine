@@ -1997,6 +1997,61 @@ struct security_descriptor *make_proxy_sd( unsigned int granted )
     return sd;
 }
 
+/* B165: the descriptor Windows gives a named pipe made without one (measured on Windows 10 and 11 for Medium, Low,
+ * elevated and SYSTEM tokens, WineExplorer's docs/B165_PIPE_DEFAULT_DACL.md): owner the token's owner, group its
+ * primary group; FILE_ALL_ACCESS for SYSTEM, Administrators and the token's owner (the "creator", so Administrators
+ * twice under an elevated token, as Windows writes it), FILE_GENERIC_READ for Everyone and anonymous; and below Medium
+ * the token's integrity label (no write up), the ACE create_security_label_sd writes. token: the effective one */
+struct security_descriptor *make_pipe_default_sd( struct token *token )
+{
+    const struct sid *owner = token_get_owner( token ), *group = token_get_primary_group( token );
+    struct sid label_sid = { SID_REVISION, 1, SECURITY_MANDATORY_LABEL_AUTHORITY, { token->integrity_rid } };
+    int labelled = token->integrity_rid < SECURITY_MANDATORY_MEDIUM_RID;
+    size_t owner_len = sid_len( owner ), group_len = sid_len( group );
+    size_t dacl_len = sizeof(struct acl) + 5 * sizeof(struct ace) + sid_len( &local_system_sid ) +
+                      sid_len( &builtin_admins_sid ) + owner_len + sid_len( &world_sid ) +
+                      sid_len( &anonymous_logon_sid );
+    size_t sacl_len = labelled ? sizeof(struct acl) + sizeof(struct ace) + sid_len( &label_sid ) : 0;
+    struct security_descriptor *sd;
+    struct acl *acl;
+    struct ace *ace;
+    char *p;
+
+    if (!(sd = mem_alloc( sizeof(*sd) + owner_len + group_len + sacl_len + dacl_len ))) return NULL;
+    sd->control   = SE_DACL_PRESENT | (labelled ? SE_SACL_PRESENT : 0);
+    sd->owner_len = owner_len;
+    sd->group_len = group_len;
+    sd->sacl_len  = sacl_len;
+    sd->dacl_len  = dacl_len;
+    p = (char *)(sd + 1);
+    memcpy( p, owner, owner_len );
+    memcpy( p + owner_len, group, group_len );
+    p += owner_len + group_len;
+    if (labelled)
+    {
+        acl = (struct acl *)p;
+        acl->revision = ACL_REVISION;
+        acl->pad1     = 0;
+        acl->size     = sacl_len;
+        acl->count    = 1;
+        acl->pad2     = 0;
+        set_ace( ace_first( acl ), &label_sid, SYSTEM_MANDATORY_LABEL_ACE_TYPE, 0, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP );
+        p += sacl_len;
+    }
+    acl = (struct acl *)p;
+    acl->revision = ACL_REVISION;
+    acl->pad1     = 0;
+    acl->size     = dacl_len;
+    acl->count    = 5;
+    acl->pad2     = 0;
+    ace = set_ace( ace_first( acl ), &local_system_sid, ACCESS_ALLOWED_ACE_TYPE, 0, FILE_ALL_ACCESS );
+    ace = set_ace( ace_next( ace ), &builtin_admins_sid, ACCESS_ALLOWED_ACE_TYPE, 0, FILE_ALL_ACCESS );
+    ace = set_ace( ace_next( ace ), owner, ACCESS_ALLOWED_ACE_TYPE, 0, FILE_ALL_ACCESS );
+    ace = set_ace( ace_next( ace ), &world_sid, ACCESS_ALLOWED_ACE_TYPE, 0, FILE_GENERIC_READ );
+    set_ace( ace_next( ace ), &anonymous_logon_sid, ACCESS_ALLOWED_ACE_TYPE, 0, FILE_GENERIC_READ );
+    return sd;
+}
+
 /* B183: the set_sd of every holder's proxy object: its descriptor only says what session 0 granted, and a change here
  * would change nothing at session 0 (success would be a lie) */
 int proxy_set_sd( struct object *obj, const struct security_descriptor *sd, unsigned int set_info )

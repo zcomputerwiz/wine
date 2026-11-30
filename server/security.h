@@ -172,6 +172,7 @@ extern void security_init_server_user(void);
 extern const struct sid *security_server_user_sid(void);
 extern int check_object_access( struct token *token, struct object *obj, unsigned int *access );
 extern struct security_descriptor *make_proxy_sd( unsigned int granted );
+extern struct security_descriptor *make_pipe_default_sd( struct token *token );
 extern int proxy_set_sd( struct object *obj, const struct security_descriptor *sd, unsigned int set_info );
 
 /* elevation enforcement is on while an elevation helper is configured (registry.c) */
