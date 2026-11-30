@@ -1369,6 +1369,16 @@ static void dump_x_process_result_reply( const struct x_process_result_reply *re
     dump_varargs_bytes( ", data=", cur_size );
 }
 
+static void dump_x_object_result_request( const struct x_object_result_request *req )
+{
+    fprintf( stderr, " call=%04x", req->call );
+}
+
+static void dump_x_object_result_reply( const struct x_object_result_reply *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+}
+
 static void dump_x_process_call_request( const struct x_process_call_request *req )
 {
     fprintf( stderr, " handle=%04x", req->handle );
@@ -4062,6 +4072,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_accounts_forward_request,
     (dump_func)dump_accounts_result_request,
     (dump_func)dump_x_process_result_request,
+    (dump_func)dump_x_object_result_request,
     (dump_func)dump_x_process_call_request,
     (dump_func)dump_set_registry_relay_request,
     (dump_func)dump_relay_registry_notification_request,
@@ -4407,6 +4418,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_accounts_forward_reply,
     (dump_func)dump_accounts_result_reply,
     (dump_func)dump_x_process_result_reply,
+    (dump_func)dump_x_object_result_reply,
     (dump_func)dump_x_process_call_reply,
     NULL,
     (dump_func)dump_relay_registry_notification_reply,
@@ -4752,6 +4764,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "accounts_forward",
     "accounts_result",
     "x_process_result",
+    "x_object_result",
     "x_process_call",
     "set_registry_relay",
     "relay_registry_notification",
@@ -5060,6 +5073,7 @@ static const struct
     { "INVALID_IMAGE_PROTECT",       STATUS_INVALID_IMAGE_PROTECT },
     { "INVALID_IMAGE_WIN_16",        STATUS_INVALID_IMAGE_WIN_16 },
     { "INVALID_IMAGE_WIN_64",        STATUS_INVALID_IMAGE_WIN_64 },
+    { "INVALID_LABEL",               STATUS_INVALID_LABEL },
     { "INVALID_LOCK_SEQUENCE",       STATUS_INVALID_LOCK_SEQUENCE },
     { "INVALID_MESSAGE",             STATUS_INVALID_MESSAGE },
     { "INVALID_OWNER",               STATUS_INVALID_OWNER },

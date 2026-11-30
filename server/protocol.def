@@ -2386,6 +2386,16 @@ struct process_info
 @END
 
 
+/* WineExplorer X5 (M1, C1): in a session's server, a creation or open of a name in the global \BaseNamedObjects (one
+   of M1's routed types: X5 the section) answers STATUS_PENDING with a call in its handle; once the call is signaled,
+   this gives the object's handle (STATUS_OBJECT_NAME_EXISTS when a creation opened the existing one) or the error */
+@REQ(x_object_result)
+    obj_handle_t call;
+@REPLY
+    obj_handle_t handle;
+@END
+
+
 /* WineExplorer X4 (M3): in session 0, a read of a session's process's memory or its token, after the ordinary request
    gave STATUS_NOT_SUPPORTED for the remote handle: the call, then x_process_result */
 @REQ(x_process_call)

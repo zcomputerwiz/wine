@@ -2975,6 +2975,30 @@ NTSTATUS WINAPI NtQueryIoCompletion( HANDLE handle, IO_COMPLETION_INFORMATION_CL
 /***********************************************************************
  *             NtCreateSection (NTDLL.@)
  */
+/* WineExplorer X5 (docs/SESSION0_CROSS_SERVER.md, M1): a name in the global \BaseNamedObjects of a session's server
+ * is session 0's; the server answers STATUS_PENDING with a call in *handle, and the object's handle comes with
+ * x_object_result once the call has ended */
+static NTSTATUS global_object_result( HANDLE *handle )
+{
+    HANDLE call = *handle;
+    NTSTATUS status;
+
+    *handle = 0;
+    if (!(status = NtWaitForSingleObject( call, FALSE, NULL )))
+    {
+        SERVER_START_REQ( x_object_result )
+        {
+            req->call = wine_server_obj_handle( call );
+            /* STATUS_OBJECT_NAME_EXISTS (a creation that opened the existing object) comes with its handle */
+            status = wine_server_call( req );
+            if (!NT_ERROR( status )) *handle = wine_server_ptr_handle( reply->handle );
+        }
+        SERVER_END_REQ;
+    }
+    NtClose( call );
+    return status;
+}
+
 NTSTATUS WINAPI NtCreateSection( HANDLE *handle, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr,
                                  const LARGE_INTEGER *size, ULONG protect,
                                  ULONG sec_flags, HANDLE file )
@@ -3006,6 +3030,10 @@ NTSTATUS WINAPI NtCreateSection( HANDLE *handle, ACCESS_MASK access, const OBJEC
     default:
         return STATUS_INVALID_PAGE_PROTECTION;
     }
+    /* WineExplorer X5: an anonymous section's executable protection, for the server (a session may not create a
+     * global section mapped executable); file-backed sections are left as they are */
+    if (!file && (protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
+        file_access |= FILE_EXECUTE;
 
     if ((ret = wine_server_alloc_object_attributes( attr, &objattr, &len ))) return ret;
 
@@ -3023,6 +3051,7 @@ NTSTATUS WINAPI NtCreateSection( HANDLE *handle, ACCESS_MASK access, const OBJEC
     SERVER_END_REQ;
 
     free( objattr );
+    if (ret == STATUS_PENDING) ret = global_object_result( handle );
     return ret;
 }
 
@@ -3060,6 +3089,7 @@ NTSTATUS WINAPI NtOpenSection( HANDLE *handle, ACCESS_MASK access, const OBJECT_
         *handle = wine_server_ptr_handle( reply->handle );
     }
     SERVER_END_REQ;
+    if (ret == STATUS_PENDING) ret = global_object_result( handle );
     return ret;
 }
 

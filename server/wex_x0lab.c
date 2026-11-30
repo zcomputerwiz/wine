@@ -33,6 +33,7 @@
  *   ping [n=N] [size=BYTES] [raw] [nowait]                           (size: the whole frame)
  *   batch N                                                          (a nowait command's results so far)
  *   defer on|off | pause | resume | droplink | notices ID
+ *   frame TYPE [REF] [fd]                                            (header only, hex; fd: with a descriptor)
  */
 
 #include "config.h"
@@ -113,7 +114,7 @@ static struct lab_counter *counter_get( const char *name, size_t len )
 }
 
 static unsigned int lab_open( const void *name, unsigned int size, unsigned int access, struct token *token,
-                              struct object **obj, unsigned int *granted )
+                              uid_t uid, struct object **obj, unsigned int *granted, int *created )
 {
     struct lab_counter *counter = counter_get( name, size );
 
@@ -398,7 +399,7 @@ struct lab_args
     char        *word[4];
     unsigned int words;
     const char  *opt_n, *opt_access, *opt_level, *opt_session, *opt_peer, *opt_size, *opt_claim;
-    int          raw, nowait;
+    int          raw, nowait, fd;
 };
 
 static void parse_args( char *line, struct lab_args *args )
@@ -410,6 +411,7 @@ static void parse_args( char *line, struct lab_args *args )
     {
         if (!strcmp( tok, "raw" )) args->raw = 1;
         else if (!strcmp( tok, "nowait" )) args->nowait = 1;
+        else if (!strcmp( tok, "fd" )) args->fd = 1;
         else if (!strncmp( tok, "n=", 2 )) args->opt_n = tok + 2;
         else if (!strncmp( tok, "access=", 7 )) args->opt_access = tok + 7;
         else if (!strncmp( tok, "level=", 6 )) args->opt_level = tok + 6;
@@ -642,10 +644,11 @@ static void lab_command( struct lab_client *client, char *line )
     }
     else if (!strcmp( verb, "frame" ) && args.words >= 2)
     {
-        /* a header-only frame of the type given (hex), with call 1 and the reference given (hex) */
+        /* a header-only frame of the type given (hex), with call 1 and the reference given (hex); fd: with a
+         * descriptor (SCM_RIGHTS) the receiver must refuse (C4) */
         unsigned long long id = args.words == 3 ? strtoull( args.word[2], NULL, 16 ) : 0;
         snprintf( text, sizeof(text), "sent=%d\n",
-                  x_send_raw_header( peer, strtoul( args.word[1], NULL, 16 ), 1, id ));
+                  x_send_raw_header( peer, strtoul( args.word[1], NULL, 16 ), 1, id, args.fd ));
     }
     else if (!strcmp( verb, "notices" ) && args.words == 2)
     {

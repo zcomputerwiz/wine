@@ -259,6 +259,64 @@ struct object *get_directory_obj( struct process *process, obj_handle_t handle )
 
 /* Global initialization */
 
+/* X5 (M1): the global \BaseNamedObjects (session 0's in session 0, this server's own in a user's server) */
+static struct directory *bno_global_dir;
+
+/* X5 (M1): does the name (root, name, attr) resolve to an object directly in the global \BaseNamedObjects, through
+ * any alias (Global, \Sessions\N\BaseNamedObjects\Global, a handle to the directory itself)? 1 with *leaf the name
+ * relative to it (the last component of name, pointing into it), whether or not such an object exists here; 0
+ * otherwise. The error is left as it was. */
+int global_bno_name( struct object *root, struct unicode_str name, unsigned int attr, struct unicode_str *leaf )
+{
+    unsigned int error = get_error();
+    struct unicode_str left;
+    struct object *obj;
+    data_size_t i;
+    int ret = 0;
+
+    if (!bno_global_dir || !name.len) return 0;
+    if (!(obj = lookup_named_object( root, name, attr, &left )))
+    {
+        set_error( error );
+        return 0;
+    }
+    if (obj == &bno_global_dir->obj)
+    {
+        /* not here: the rest is the leaf and must be one component (Global\Foo\Bar with no Foo here: the local path
+         * gives STATUS_OBJECT_PATH_NOT_FOUND, as Windows) */
+        *leaf = left;
+        ret = left.len != 0;
+    }
+    else if (!left.len && obj->name && obj->name->parent == &bno_global_dir->obj)
+    {
+        /* here (a local one): its own name, which differs from the caller's last component through a symlink. The
+         * copy is static: both callers use the leaf at once (the server is single-threaded); a name longer than
+         * MAX_PATH characters is not routed and stays local */
+        static WCHAR copy[MAX_PATH];
+        data_size_t len;
+        const WCHAR *str = get_object_name( obj, &len );
+
+        if (str && len && len <= sizeof(copy))
+        {
+            memcpy( copy, str, len );
+            leaf->str = copy;
+            leaf->len = len;
+            ret = 1;
+        }
+    }
+    release_object( obj );
+    set_error( error );
+    if (!ret) return 0;
+    for (i = 0; i < leaf->len / sizeof(WCHAR); i++) if (leaf->str[i] == '\\') return 0;
+    return leaf->len != 0;
+}
+
+/* X5: the global \BaseNamedObjects directory (a reference), as a root for an open or creation in it */
+struct object *get_global_bno_directory(void)
+{
+    return bno_global_dir ? grab_object( bno_global_dir ) : NULL;
+}
+
 static void create_session( unsigned int id )
 {
     /* directories */
@@ -295,6 +353,7 @@ static void create_session( unsigned int id )
     if (!id)
     {
         dir_bno_global = create_directory( &root_directory->obj, dir_bno_str, OBJ_PERMANENT, HASH_SIZE, NULL );
+        bno_global_dir = dir_bno_global;  /* permanent */
         dir_sessions   = create_directory( &root_directory->obj, dir_sessions_str, OBJ_PERMANENT, HASH_SIZE, NULL );
         dir_bnolinks   = create_directory( &dir_sessions->obj, dir_bnolinks_str, OBJ_PERMANENT, HASH_SIZE, NULL );
         release_object( dir_bno_global );

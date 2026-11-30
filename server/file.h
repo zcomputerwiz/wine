@@ -193,6 +193,22 @@ extern struct object *create_user_data_mapping( struct object *root, struct unic
 extern struct mapping *create_session_mapping( struct object *root, struct unicode_str name,
                                                unsigned int attr, const struct security_descriptor *sd );
 extern void set_session_mapping( struct mapping *mapping );
+/* X5 (docs/SESSION0_CROSS_SERVER.md, M4): global sections across servers (mapping.c, session0_xsection.c) */
+extern struct object *x_create_global_section( const struct unicode_str *name, unsigned int attr, mem_size_t size,
+                                               unsigned int flags, int *created );
+extern struct object *x_open_global_section( const struct unicode_str *name, unsigned int attr );
+extern int x_section_backing( struct object *obj, int *unix_fd, mem_size_t *size, unsigned int *flags );
+extern void x_section_set_charge( struct object *obj, uid_t uid );
+extern void x_section_uncharge( uid_t uid, mem_size_t size );
+extern struct object *x_create_remote_section( int fd, mem_size_t size, unsigned int flags, const WCHAR *name,
+                                               data_size_t name_len, void (*destroy)( void *ctx ), void *ctx );
+extern int x_create_mapping_remote( const struct unicode_str *leaf, unsigned int access, unsigned int attributes,
+                                    mem_size_t size, unsigned int protect, unsigned int flags,
+                                    const struct security_descriptor *sd, obj_handle_t *handle );
+extern int x_open_mapping_remote( const struct unicode_str *leaf, unsigned int access, unsigned int attributes,
+                                  obj_handle_t *handle );
+extern obj_handle_t x_open_local_global_section( const struct unicode_str *leaf, unsigned int access,
+                                                 unsigned int attr );
 
 extern session_shm_t *shared_session;
 extern volatile void *alloc_shared_object( mem_size_t shm_size );
