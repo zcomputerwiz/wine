@@ -2143,7 +2143,8 @@ DECL_HANDLER(get_session_user_token)
     else count = 0;
     if (lookup_account( NULL, found->peer_uid, WEX_ACCOUNT_MAP_V1, &account ) != WEX_ACCOUNT_OK)
         memset( &account, 0, sizeof(account) );
-    if (!(token = token_create_session_user( subauth, account.administrator, rids, count, found->session_id ))) return;
+    if (!(token = token_create_session_user( subauth, account.administrator, (const unsigned int *)rids, count,
+                                             found->session_id ))) return;
     reply->token = alloc_handle( current->process, token, req->access ? req->access : TOKEN_ALL_ACCESS, 0 );
     release_object( token );
     fprintf( stderr, "session0: session %u's user token (uid %u) to process %04x\n", found->session_id,

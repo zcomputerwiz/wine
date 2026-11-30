@@ -3385,7 +3385,7 @@ int token_is_link_bound( struct token *token )
  * BUILTIN\Administrators for an administrator; then cut as UAC's filtered token by token_apply_link_policy (applied
  * as for a mapped token, so an administrator's groups are cut too: aliases deny-only, standard privileges, Medium
  * integrity, elevation Limited) and bound to the session's link. A primary token with a logon id of its own. */
-struct token *token_create_session_user( const unsigned int subauth[5], int administrator, const uint32_t *rids,
+struct token *token_create_session_user( const unsigned int subauth[5], int administrator, const unsigned int *rids,
                                          unsigned int rid_count, unsigned int session_id )
 {
     static const struct sid medium_label_sid =
