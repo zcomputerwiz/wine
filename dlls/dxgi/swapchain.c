@@ -306,14 +306,14 @@ static ULONG STDMETHODCALLTYPE d3d11_swapchain_Release(IDXGISwapChain4 *iface)
     if (!refcount)
     {
         IWineDXGIDevice *device = swapchain->device;
+        HWND comp_wnd = swapchain->comp_wnd;
+
         if (swapchain->comp_wnd)
         {
             AcquireSRWLockExclusive(&dcomp_binding_lock);
             if (swapchain->target_hwnd) dcomp_remove_repaint_sink(swapchain->target_hwnd, swapchain->sink_wnd);
             ReleaseSRWLockExclusive(&dcomp_binding_lock);
-            /* the sink's thread always handles messages; the composition window's may not */
             if (swapchain->sink_wnd != swapchain->comp_wnd) dcomp_destroy_window(swapchain->sink_wnd);
-            DestroyWindow(swapchain->comp_wnd);
         }
         if (swapchain->target)
         {
@@ -325,6 +325,11 @@ static ULONG STDMETHODCALLTYPE d3d11_swapchain_Release(IDXGISwapChain4 *iface)
         d3d11_present_history_cleanup(swapchain);
         wined3d_mutex_unlock();
         wined3d_swapchain_decref(swapchain->wined3d_swapchain);
+        /* After the wined3d swapchain, whose queued presents and device context use the window. Only the window's
+         * thread can destroy it: the last Release may come from another thread (an application's render thread, or
+         * dxgi's repaint thread), and DestroyWindow then failed and leaked the window. The swapchain may be freed by
+         * now. */
+        if (comp_wnd) dcomp_destroy_window(comp_wnd);
         IWineDXGIDevice_Release(device);
     }
 
