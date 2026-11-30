@@ -4692,6 +4692,81 @@ static void test_pipe_descriptor(void)
     LocalFree(sid);
 }
 
+/* a client open's own rules (B179), as measured on Windows 11: FILE_CREATE_PIPE_INSTANCE, which GENERIC_WRITE brings,
+ * is not checked against the pipe's descriptor but granted; SYNCHRONIZE | FILE_READ_ATTRIBUTES are always checked and
+ * granted. The caller is the pipe's owner (its implicit READ_CONTROL | WRITE_DAC show in MAXIMUM_ALLOWED) */
+static void test_pipe_client_access(void)
+{
+    static const struct
+    {
+        const char *sddl;
+        DWORD access;
+        DWORD granted;  /* 0: refused with ERROR_ACCESS_DENIED */
+    }
+    tests[] =
+    {
+        { "D:(A;;0x12019b;;;WD)", GENERIC_READ, 0x120089 },
+        { "D:(A;;0x12019b;;;WD)", GENERIC_READ | GENERIC_WRITE, 0x12019f },
+        { "D:(A;;0x12019b;;;WD)", GENERIC_WRITE, 0x120196 },
+        { "D:(A;;0x12019b;;;WD)", FILE_READ_DATA | FILE_WRITE_DATA, 0x100083 },
+        { "D:(A;;0x12019b;;;WD)", FILE_GENERIC_READ | FILE_WRITE_DATA, 0x12008b },
+        { "D:(A;;0x12019b;;;WD)", MAXIMUM_ALLOWED, 0x16019b },
+        { "D:(A;;0x12019b;;;WD)", READ_CONTROL | WRITE_DAC, 0x160080 },
+        { "D:(A;;0x12019b;;;WD)", FILE_CREATE_PIPE_INSTANCE, 0x100084 },
+        { "D:(A;;0x12018b;;;WD)", GENERIC_WRITE, 0 },  /* FILE_WRITE_EA missing */
+        { "D:(A;;0x12018b;;;WD)", FILE_GENERIC_READ | FILE_WRITE_DATA, 0x12008b },
+        { "D:(A;;0x12018b;;;WD)", FILE_CREATE_PIPE_INSTANCE, 0x100084 },
+        { "D:(A;;0x100083;;;WD)", FILE_READ_DATA | FILE_WRITE_DATA, 0x100083 },
+        { "D:(A;;0x100083;;;WD)", GENERIC_READ, 0 },
+        { "D:(A;;0x100083;;;WD)", MAXIMUM_ALLOWED, 0x160083 },
+        { "D:(A;;0x100003;;;WD)", FILE_READ_DATA | FILE_WRITE_DATA, 0 },  /* no FILE_READ_ATTRIBUTES */
+        { "D:(A;;0x3;;;WD)", FILE_READ_DATA | FILE_WRITE_DATA, 0 },       /* nor SYNCHRONIZE */
+        { "D:(A;;0x3;;;WD)", MAXIMUM_ALLOWED, 0 },
+        { "D:(A;;0x3;;;WD)", READ_CONTROL | WRITE_DAC, 0 },  /* the owner's implicit rights alone do not open it */
+    };
+    NTSTATUS (WINAPI *pNtQueryObject)(HANDLE, OBJECT_INFORMATION_CLASS, void *, ULONG, ULONG *);
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, FALSE };
+    OBJECT_BASIC_INFORMATION info;
+    HANDLE server, client;
+    char name[64];
+    unsigned int i;
+    DWORD err;
+
+    pNtQueryObject = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryObject");
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        PSECURITY_DESCRIPTOR sd = NULL;
+
+        winetest_push_context("%u %s %#lx", i, tests[i].sddl, tests[i].access);
+        ok(ConvertStringSecurityDescriptorToSecurityDescriptorA(tests[i].sddl, SDDL_REVISION_1, &sd, NULL),
+           "sddl error %lu\n", GetLastError());
+        sa.lpSecurityDescriptor = sd;
+        sprintf(name, "\\\\.\\pipe\\wine_test_pipe_client_%lu_%u", GetCurrentProcessId(), i);
+        server = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1, 512, 512, 0, &sa);
+        ok(server != INVALID_HANDLE_VALUE, "CreateNamedPipe failed, error %lu\n", GetLastError());
+        SetLastError(0xdeadbeef);
+        client = CreateFileA(name, tests[i].access, 0, NULL, OPEN_EXISTING, 0, NULL);
+        err = GetLastError();
+        if (!tests[i].granted)
+            ok(client == INVALID_HANDLE_VALUE && err == ERROR_ACCESS_DENIED, "open %s, error %lu\n",
+               client == INVALID_HANDLE_VALUE ? "failed" : "succeeded", err);
+        else
+        {
+            ok(client != INVALID_HANDLE_VALUE, "open refused, error %lu\n", err);
+            if (client != INVALID_HANDLE_VALUE)
+            {
+                memset(&info, 0, sizeof(info));
+                pNtQueryObject(client, ObjectBasicInformation, &info, sizeof(info), NULL);
+                ok(info.GrantedAccess == tests[i].granted, "granted %#lx\n", info.GrantedAccess);
+            }
+        }
+        if (client != INVALID_HANDLE_VALUE) CloseHandle(client);
+        CloseHandle(server);
+        LocalFree(sd);
+        winetest_pop_context();
+    }
+}
+
 START_TEST(pipe)
 {
     char **argv;
@@ -4781,6 +4856,7 @@ START_TEST(pipe)
     test_CancelSynchronousIo();
     test_GetNamedPipeClientComputerName();
     test_pipe_descriptor();
+    test_pipe_client_access();
     test_impersonate_low_client();
     test_impersonate_level_rules();
 }
