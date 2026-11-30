@@ -1361,6 +1361,9 @@ int token_is_session_service( struct token *token )
 /* which system role account the user of a token is (SERVICE_ACCOUNT_*), or -1 */
 int token_service_account( const struct token *token )
 {
+    /* B201: a token whose user filtering disabled is no account at all for the system-role gates (fail closed): on
+     * Windows a SYSTEM token restricted with SYSTEM disabled, a sandboxed child's, cannot act as SYSTEM */
+    if (token->user_deny_only) return -1;
     if (equal_sid( token->user, &local_system_sid )) return SERVICE_ACCOUNT_SYSTEM;
     if (equal_sid( token->user, &local_service_sid )) return SERVICE_ACCOUNT_LOCAL_SERVICE;
     if (equal_sid( token->user, &network_service_sid )) return SERVICE_ACCOUNT_NETWORK_SERVICE;
@@ -1631,6 +1634,8 @@ int token_impersonation_level( struct token *client, struct token *server )
     if (level > SecurityImpersonation) level = SecurityImpersonation;
     if (client->integrity_rid > server->integrity_rid) return level < SecurityIdentification ? level : SecurityIdentification;
     if (token_has_privilege( server, SeImpersonatePrivilege )) return level;
+    /* identity, not access: a deny-only user (B201) is still that user here, as Windows' same-user rule compares the
+     * user SIDs; a restriction narrows what the token is granted, not who it is */
     if (equal_sid( client->user, server->user ) && client->integrity_rid <= server->integrity_rid &&
         !(client->elevation == TokenElevationTypeFull && server->elevation != TokenElevationTypeFull))
         return level;
@@ -2011,7 +2016,8 @@ unsigned int token_desktop_manager_il( struct token *token )
 int token_may_take_desktop( struct token *token, const struct sid *user, unsigned int session, unsigned int il )
 {
     if (!token || !user) return 0;
-    if (token->app_container || token->is_restricted) return 0;
+    /* B201: nor a token whose user filtering disabled (is_restricted counts restricting SIDs only) */
+    if (token->app_container || token->is_restricted || token->user_deny_only) return 0;
     return equal_sid( token->user, user ) && token->session_id == session && token->integrity_rid >= il;
 }
 
@@ -3331,6 +3337,7 @@ static int owner_allowed( struct token *token, const struct sid *owner )
 {
     struct group *group;
 
+    /* the user, deny-only too (B201): Windows keeps such a token's owner and lets it create objects with it */
     if (equal_sid( owner, token->user )) return 1;
     LIST_FOR_EACH_ENTRY( group, &token->groups, struct group, entry )
         if (equal_sid( &group->sid, owner )) return !(group->attrs & SE_GROUP_USE_FOR_DENY_ONLY) &&
@@ -3680,7 +3687,7 @@ unsigned int sd_check_new_object( struct token *token, const struct security_des
     {
         const struct sid *owner = sd_get_owner( sd );
         struct group *group;
-        int ok = equal_sid( owner, token->user );
+        int ok = equal_sid( owner, token->user );  /* a deny-only user too (B201, as owner_allowed) */
 
         if (!ok) LIST_FOR_EACH_ENTRY( group, &token->groups, struct group, entry )
         {
