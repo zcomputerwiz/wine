@@ -3083,6 +3083,39 @@ struct x_object_result_reply
 };
 
 
+/* WineExplorer X1: an operation on a session's stand-in for a Global\ event, mutex or semaphore of session 0's, after
+   the ordinary request gave STATUS_OBJECT_TYPE_MISMATCH for it: the call (STATUS_PENDING), then x_sync_result */
+struct x_sync_call_request
+{
+    struct request_header __header;
+    obj_handle_t handle;
+    unsigned int op;
+    unsigned int arg;
+};
+struct x_sync_call_reply
+{
+    struct reply_header __header;
+    obj_handle_t call;
+    char __pad_12[4];
+};
+
+
+
+struct x_sync_result_request
+{
+    struct request_header __header;
+    obj_handle_t call;
+};
+struct x_sync_result_reply
+{
+    struct reply_header __header;
+    unsigned int prev;
+    unsigned int max;
+    unsigned int owned;
+    unsigned int abandoned;
+};
+
+
 /* WineExplorer X4 (M3): in session 0, a read of a session's process's memory or its token, after the ordinary request
    gave STATUS_NOT_SUPPORTED for the remote handle: the call, then x_process_result */
 struct x_process_call_request
@@ -6990,6 +7023,8 @@ enum request
     REQ_accounts_result,
     REQ_x_process_result,
     REQ_x_object_result,
+    REQ_x_sync_call,
+    REQ_x_sync_result,
     REQ_x_process_call,
     REQ_set_registry_relay,
     REQ_relay_registry_notification,
@@ -7339,6 +7374,8 @@ union generic_request
     struct accounts_result_request accounts_result_request;
     struct x_process_result_request x_process_result_request;
     struct x_object_result_request x_object_result_request;
+    struct x_sync_call_request x_sync_call_request;
+    struct x_sync_result_request x_sync_result_request;
     struct x_process_call_request x_process_call_request;
     struct set_registry_relay_request set_registry_relay_request;
     struct relay_registry_notification_request relay_registry_notification_request;
@@ -7686,6 +7723,8 @@ union generic_reply
     struct accounts_result_reply accounts_result_reply;
     struct x_process_result_reply x_process_result_reply;
     struct x_object_result_reply x_object_result_reply;
+    struct x_sync_call_reply x_sync_call_reply;
+    struct x_sync_result_reply x_sync_result_reply;
     struct x_process_call_reply x_process_call_reply;
     struct set_registry_relay_reply set_registry_relay_reply;
     struct relay_registry_notification_reply relay_registry_notification_reply;
@@ -7916,6 +7955,6 @@ union generic_reply
     struct set_thread_io_priority_reply set_thread_io_priority_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1004
+#define SERVER_PROTOCOL_VERSION 1006
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

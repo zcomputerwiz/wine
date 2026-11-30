@@ -596,3 +596,304 @@ void x_sync_object_result( struct object *obj, obj_handle_t *handle )
         call->existed)
         set_error( STATUS_OBJECT_NAME_EXISTS );
 }
+
+/* ---- session 0: WEX_X_SYNC ---- */
+
+/* the right an operation needs on the reference, and the type it applies to; 0 type: an unknown operation */
+static unsigned int sync_op_rights( unsigned int op, unsigned int *type )
+{
+    switch (op)
+    {
+    case WEX_X_SYNC_SET:
+    case WEX_X_SYNC_RESET:
+    case WEX_X_SYNC_PULSE:             *type = WEX_X_TYPE_EVENT; return EVENT_MODIFY_STATE;
+    case WEX_X_SYNC_RELEASE_MUTEX:     *type = WEX_X_TYPE_MUTEX; return 0;  /* ownership decides, as locally */
+    case WEX_X_SYNC_RELEASE_SEMAPHORE: *type = WEX_X_TYPE_SEMAPHORE; return SEMAPHORE_MODIFY_STATE;
+    case WEX_X_SYNC_ABANDON:           *type = WEX_X_TYPE_MUTEX; return 0;
+    }
+    *type = 0;
+    return 0;
+}
+
+static unsigned int sync_type_of( struct object *obj )
+{
+    const struct type_descr *type = obj->ops->type;
+    if (type == &event_type) return WEX_X_TYPE_EVENT;
+    if (type == &mutex_type) return WEX_X_TYPE_MUTEX;
+    if (type == &semaphore_type) return WEX_X_TYPE_SEMAPHORE;
+    return 0;
+}
+
+static unsigned int query_right( unsigned int type )
+{
+    switch (type)
+    {
+    case WEX_X_TYPE_EVENT: return EVENT_QUERY_STATE;
+    case WEX_X_TYPE_MUTEX: return MUTANT_QUERY_STATE;
+    case WEX_X_TYPE_SEMAPHORE: return SEMAPHORE_QUERY_STATE;
+    }
+    return 0;
+}
+
+/* serve a WEX_X_SYNC on a reference's object for the rights in the owner's table (masks the holder reported are
+ * information only); the reply's body in *out */
+unsigned int x_sync_serve( struct x_peer *peer, struct object *obj, unsigned int access,
+                           const struct wex_x_sync_req *req, struct wex_x_sync_reply *out )
+{
+    struct remote_owner owner = { peer, req->tid };
+    unsigned int type = sync_type_of( obj ), op_type, need, status = STATUS_SUCCESS;
+    int owned, abandoned;
+
+    memset( out, 0, sizeof(*out) );
+    if (!type) return STATUS_OBJECT_TYPE_MISMATCH;
+    if (req->op == WEX_X_SYNC_QUERY)
+    {
+        op_type = type;
+        need = query_right( type );
+    }
+    else need = sync_op_rights( req->op, &op_type );
+    if (!op_type) return STATUS_INVALID_PARAMETER;
+    if (op_type != type) return STATUS_OBJECT_TYPE_MISMATCH;
+    if ((access & need) != need) return STATUS_ACCESS_DENIED;
+    /* a mutex owner identity names a thread of the peer's own server (R6) */
+    if (type == WEX_X_TYPE_MUTEX && !x_peer_owns_id( peer, req->tid )) return STATUS_INVALID_PARAMETER;
+
+    switch (req->op)
+    {
+    case WEX_X_SYNC_SET:
+        return x_event_op( obj, SET_EVENT, &out->prev, &out->max );
+    case WEX_X_SYNC_RESET:
+        return x_event_op( obj, RESET_EVENT, &out->prev, &out->max );
+    case WEX_X_SYNC_PULSE:
+        return x_event_op( obj, PULSE_EVENT, &out->prev, &out->max );
+    case WEX_X_SYNC_RELEASE_SEMAPHORE:
+        if (!req->arg) return STATUS_INVALID_PARAMETER;
+        return x_semaphore_op( obj, req->arg, &out->prev, &out->max );
+    case WEX_X_SYNC_RELEASE_MUTEX:
+        return remote_mutex_release( obj, &owner, &out->prev );
+    case WEX_X_SYNC_ABANDON:
+        abandon_remote_mutexes( peer, req->tid );
+        return STATUS_SUCCESS;
+    case WEX_X_SYNC_QUERY:
+        switch (type)
+        {
+        case WEX_X_TYPE_EVENT:
+            status = x_event_op( obj, -1, &out->prev, &out->max );
+            if (out->max) out->max = WEX_X_EVENT_MANUAL;
+            break;
+        case WEX_X_TYPE_SEMAPHORE:
+            status = x_semaphore_op( obj, 0, &out->prev, &out->max );
+            break;
+        case WEX_X_TYPE_MUTEX:
+            status = remote_mutex_query( obj, &owner, &out->prev, &owned, &abandoned );
+            out->owned = owned;
+            out->abandoned = abandoned;
+            break;
+        }
+        return status;
+    }
+    return STATUS_INVALID_PARAMETER;
+}
+
+/* ---- a session's server: the call of an operation ---- */
+
+struct x_zcall
+{
+    struct object            obj;
+    struct object           *sync;       /* signaled when the call has ended */
+    struct process          *caller;
+    struct x_rsync          *target;
+    struct timeout_user     *timeout;
+    struct timeout_user     *retry;
+    unsigned int             status;     /* STATUS_PENDING while it runs */
+    struct wex_x_sync_req    req;
+    struct wex_x_sync_reply  reply;
+};
+
+static void zcall_dump( struct object *obj, int verbose );
+static struct object *zcall_get_sync( struct object *obj );
+static void zcall_destroy( struct object *obj );
+
+static const struct object_ops zcall_ops =
+{
+    .size     = sizeof(struct x_zcall),
+    .type     = &no_type,
+    .dump     = zcall_dump,
+    .get_sync = zcall_get_sync,
+    .destroy  = zcall_destroy,
+};
+
+static void zcall_dump( struct object *obj, int verbose )
+{
+    struct x_zcall *call = (struct x_zcall *)obj;
+    fprintf( stderr, "Global sync operation op=%u status=%08x\n", call->req.op, call->status );
+}
+
+static struct object *zcall_get_sync( struct object *obj )
+{
+    struct x_zcall *call = (struct x_zcall *)obj;
+    return grab_object( call->sync );
+}
+
+static void zcall_destroy( struct object *obj )
+{
+    struct x_zcall *call = (struct x_zcall *)obj;
+
+    if (call->timeout) remove_timeout_user( call->timeout );
+    if (call->retry) remove_timeout_user( call->retry );
+    if (call->target) release_object( call->target );
+    if (call->caller) release_object( call->caller );
+    if (call->sync) release_object( call->sync );
+}
+
+static void zcall_end( struct x_zcall *call, unsigned int status )
+{
+    if (call->status != STATUS_PENDING) return;
+    if (call->timeout) remove_timeout_user( call->timeout );
+    call->timeout = NULL;
+    if (call->retry) remove_timeout_user( call->retry );
+    call->retry = NULL;
+    /* session 0 restarted under it, or before: the reference is dead, as X5's (the review's answer to Q2) */
+    if (status == STATUS_CONNECTION_DISCONNECTED) status = STATUS_INVALID_HANDLE;
+    call->status = status;
+    signal_sync( call->sync );
+}
+
+static void zcall_done( void *ctx, unsigned int status, const struct wex_x_header *reply, const void *body,
+                        size_t body_size )
+{
+    struct x_zcall *call = ctx;
+
+    if (!status && body_size != sizeof(call->reply)) status = STATUS_INVALID_PARAMETER;
+    if (!status) memcpy( &call->reply, body, sizeof(call->reply) );
+    zcall_end( call, status );
+    release_object( call );
+}
+
+static void zcall_send( void *private )
+{
+    struct x_zcall *call = private;
+    struct x_held *held = call->target->held;
+    unsigned int status;
+
+    call->retry = NULL;
+    if (call->status != STATUS_PENDING) return;
+    if (!held || !held->peer) status = STATUS_INVALID_HANDLE;
+    else
+    {
+        grab_object( call );  /* for the call in flight */
+        status = x_call( held->peer, WEX_X_SYNC, held->id, &call->req, sizeof(call->req), NULL, 0, NULL, 0, 0,
+                         zcall_done, call );
+        if (status == STATUS_PENDING) return;
+        release_object( call );
+    }
+    /* the link is being made again: try every 100 ms until the deadline */
+    if (status == STATUS_CONNECTION_DISCONNECTED)
+        call->retry = add_timeout_user( -TICKS_PER_SEC / 10, zcall_send, call );
+    else zcall_end( call, status );
+}
+
+static void zcall_deadline( void *private )
+{
+    struct x_zcall *call = private;
+
+    call->timeout = NULL;
+    fprintf( stderr, "x1: session 0 did not answer an operation on a global object in %u s\n", X1_DEADLINE );
+    zcall_end( call, STATUS_IO_TIMEOUT );
+}
+
+/* the right an operation needs on the stand-in's handle */
+static unsigned int handle_right( unsigned int op, unsigned int type, unsigned int *op_type )
+{
+    if (op == WEX_X_SYNC_QUERY)
+    {
+        *op_type = type;
+        return query_right( type );
+    }
+    if (op == WEX_X_SYNC_ABANDON)
+    {
+        *op_type = 0;  /* never from a program */
+        return 0;
+    }
+    return sync_op_rights( op, op_type );
+}
+
+DECL_HANDLER(x_sync_call)
+{
+    struct object *obj = get_handle_obj( current->process, req->handle, 0, NULL );
+    struct x_rsync *rs;
+    struct x_zcall *call;
+    unsigned int need, op_type;
+
+    if (!obj) return;
+    if (!is_x_rsync( obj ))
+    {
+        set_error( STATUS_OBJECT_TYPE_MISMATCH );
+        release_object( obj );
+        return;
+    }
+    rs = (struct x_rsync *)obj;
+    need = handle_right( req->op, rs->type, &op_type );
+    if (!op_type || op_type != rs->type)
+    {
+        set_error( op_type ? STATUS_OBJECT_TYPE_MISMATCH : STATUS_INVALID_PARAMETER );
+        release_object( obj );
+        return;
+    }
+    if ((get_handle_access( current->process, req->handle ) & need) != need)
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        release_object( obj );
+        return;
+    }
+    if (!(call = alloc_object( &zcall_ops )))
+    {
+        release_object( obj );
+        return;
+    }
+    call->sync = NULL;
+    call->caller = (struct process *)grab_object( current->process );
+    call->target = rs;  /* takes the reference */
+    call->timeout = NULL;
+    call->retry = NULL;
+    call->status = STATUS_PENDING;
+    memset( &call->req, 0, sizeof(call->req) );
+    memset( &call->reply, 0, sizeof(call->reply) );
+    call->req.op = req->op;
+    call->req.arg = req->arg;
+    call->req.tid = current->id;
+    if (!(call->sync = create_internal_sync( 1, 0 )))
+    {
+        release_object( call );
+        return;
+    }
+    call->timeout = add_timeout_user( -(timeout_t)X1_DEADLINE * TICKS_PER_SEC, zcall_deadline, call );
+    zcall_send( call );
+    if (call->status != STATUS_PENDING)
+    {
+        set_error( call->status );
+        release_object( call );
+        return;
+    }
+    if ((reply->call = alloc_handle_no_access_check( current->process, call, SYNCHRONIZE, 0 )))
+        set_error( STATUS_PENDING );
+    release_object( call );
+}
+
+DECL_HANDLER(x_sync_result)
+{
+    struct x_zcall *call = (struct x_zcall *)get_handle_obj( current->process, req->call, 0, &zcall_ops );
+
+    if (!call) return;
+    if (call->caller != current->process) set_error( STATUS_ACCESS_DENIED );
+    else if (call->status == STATUS_PENDING) set_error( STATUS_PENDING );
+    else if (call->status) set_error( call->status );
+    else
+    {
+        reply->prev = call->reply.prev;
+        reply->max = call->reply.max;
+        reply->owned = call->reply.owned;
+        reply->abandoned = call->reply.abandoned;
+    }
+    release_object( call );
+}

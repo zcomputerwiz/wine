@@ -121,6 +121,8 @@ DECL_HANDLER(accounts_forward);
 DECL_HANDLER(accounts_result);
 DECL_HANDLER(x_process_result);
 DECL_HANDLER(x_object_result);
+DECL_HANDLER(x_sync_call);
+DECL_HANDLER(x_sync_result);
 DECL_HANDLER(x_process_call);
 DECL_HANDLER(set_registry_relay);
 DECL_HANDLER(relay_registry_notification);
@@ -467,6 +469,8 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_accounts_result,
     (req_handler)req_x_process_result,
     (req_handler)req_x_object_result,
+    (req_handler)req_x_sync_call,
+    (req_handler)req_x_sync_result,
     (req_handler)req_x_process_call,
     (req_handler)req_set_registry_relay,
     (req_handler)req_relay_registry_notification,
@@ -1399,6 +1403,19 @@ C_ASSERT( offsetof(struct x_object_result_request, call) == 12 );
 C_ASSERT( sizeof(struct x_object_result_request) == 16 );
 C_ASSERT( offsetof(struct x_object_result_reply, handle) == 8 );
 C_ASSERT( sizeof(struct x_object_result_reply) == 16 );
+C_ASSERT( offsetof(struct x_sync_call_request, handle) == 12 );
+C_ASSERT( offsetof(struct x_sync_call_request, op) == 16 );
+C_ASSERT( offsetof(struct x_sync_call_request, arg) == 20 );
+C_ASSERT( sizeof(struct x_sync_call_request) == 24 );
+C_ASSERT( offsetof(struct x_sync_call_reply, call) == 8 );
+C_ASSERT( sizeof(struct x_sync_call_reply) == 16 );
+C_ASSERT( offsetof(struct x_sync_result_request, call) == 12 );
+C_ASSERT( sizeof(struct x_sync_result_request) == 16 );
+C_ASSERT( offsetof(struct x_sync_result_reply, prev) == 8 );
+C_ASSERT( offsetof(struct x_sync_result_reply, max) == 12 );
+C_ASSERT( offsetof(struct x_sync_result_reply, owned) == 16 );
+C_ASSERT( offsetof(struct x_sync_result_reply, abandoned) == 20 );
+C_ASSERT( sizeof(struct x_sync_result_reply) == 24 );
 C_ASSERT( offsetof(struct x_process_call_request, handle) == 12 );
 C_ASSERT( offsetof(struct x_process_call_request, op) == 16 );
 C_ASSERT( offsetof(struct x_process_call_request, access) == 20 );
