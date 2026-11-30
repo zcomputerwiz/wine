@@ -2660,7 +2660,7 @@ static struct security_descriptor *bridged_end_sd( unsigned int granted )
     dacl->count    = 2;
     dacl->pad2     = 0;
     ace = set_ace( ace_first( dacl ), &world_sid, ACCESS_ALLOWED_ACE_TYPE, 0, granted );
-    set_ace( ace, &owner_rights_sid, ACCESS_ALLOWED_ACE_TYPE, 0, granted );
+    set_ace( ace_next( ace ), &owner_rights_sid, ACCESS_ALLOWED_ACE_TYPE, 0, granted );
     return sd;
 }
 
