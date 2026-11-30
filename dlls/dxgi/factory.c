@@ -632,12 +632,23 @@ static BOOL WINAPI dcomp_helper_init(INIT_ONCE *once, void *param, void **contex
     return TRUE;
 }
 
-/* NULL without dxgi's thread: the composition window is its own sink then. */
+/* NULL without dxgi's thread: the composition window is its own sink then. SMTO_BLOCK, as dcomp_destroy_window does not
+ * wait at all (B169): the creating thread handles no messages sent to it while it waits, so none of the application's
+ * window procedures runs inside CreateSwapChainForComposition (Notepad makes swapchains while it opens its flyouts). The
+ * helper only creates a message-only window and sends nothing back, so blocking cannot deadlock; on a timeout the
+ * composition window is its own sink. */
 HWND dcomp_create_repaint_sink(void)
 {
+    DWORD_PTR sink = 0;
+
     InitOnceExecuteOnce(&dcomp_helper_once, dcomp_helper_init, NULL, NULL);
     if (!dcomp_helper) return NULL;
-    return (HWND)SendMessageW(dcomp_helper, WM_DCOMP_HELPER_CREATE_SINK, 0, 0);
+    if (!SendMessageTimeoutW(dcomp_helper, WM_DCOMP_HELPER_CREATE_SINK, 0, 0, SMTO_BLOCK, 5000, &sink))
+    {
+        WARN("The repaint thread did not answer; the composition window receives its repaints itself.\n");
+        return NULL;
+    }
+    return (HWND)sink;
 }
 
 BOOL dcomp_window_on_helper_thread(HWND window)
