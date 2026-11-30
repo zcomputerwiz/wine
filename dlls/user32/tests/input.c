@@ -428,6 +428,7 @@ static BOOL (WINAPI *pIsMouseInPointerEnabled)(void);
 static BOOL (WINAPI *pGetCurrentInputMessageSource)( INPUT_MESSAGE_SOURCE *source );
 static BOOL (WINAPI *pGetPointerType)(UINT32, POINTER_INPUT_TYPE*);
 static BOOL (WINAPI *pGetPointerInfo)(UINT32, POINTER_INFO*);
+static BOOL (WINAPI *pGetPointerInputTransform)(UINT32, UINT32, INPUT_TRANSFORM*);
 static BOOL (WINAPI *pGetPointerInfoHistory)(UINT32, UINT32*, POINTER_INFO*);
 static BOOL (WINAPI *pGetPointerDevice)(HANDLE, POINTER_DEVICE_INFO*);
 static BOOL (WINAPI *pGetPointerFrameInfo)(UINT32, UINT32*, POINTER_INFO*);
@@ -439,7 +440,9 @@ static UINT (WINAPI *pGetRawInputDeviceInfoA) (HANDLE, UINT, void *, UINT *);
 static BOOL (WINAPI *pIsWow64Process)(HANDLE, PBOOL);
 static HKL (WINAPI *pLoadKeyboardLayoutEx)(HKL, const WCHAR *, UINT);
 static INT (WINAPI *pScheduleDispatchNotification)(HWND);
-static UINT_PTR (WINAPI *pDelegateInput)(void *, void *, void *, void *, void *, void *);
+static UINT_PTR (WINAPI *pDelegateInput)(DWORD_PTR, void *, void *, HWND, UINT_PTR, UINT_PTR, HANDLE);
+static NTSTATUS (WINAPI *pNtCreateCompositionInputSink)(const void *, HANDLE *);
+static NTSTATUS (WINAPI *pNtCloseCompositionInputSink)(HANDLE);
 static void (WINAPI *pUndelegateInput)(void *, void *);
 
 /**********************adapted from input.c **********************************/
@@ -463,6 +466,7 @@ static void init_function_pointers(void)
     GET_PROC(GetMouseMovePointsEx);
     GET_PROC(GetPointerInfo);
     GET_PROC(GetPointerInfoHistory);
+    GET_PROC(GetPointerInputTransform);
     GET_PROC(GetPointerDevice);
     GET_PROC(GetPointerFrameInfo);
     GET_PROC(GetPointerFrameInfoHistory);
@@ -472,6 +476,10 @@ static void init_function_pointers(void)
     GET_PROC(GetRawInputDeviceInfoA);
     GET_PROC(LoadKeyboardLayoutEx);
     GET_PROC(UndelegateInput);
+
+    hdll = GetModuleHandleA("win32u");
+    GET_PROC(NtCreateCompositionInputSink);
+    GET_PROC(NtCloseCompositionInputSink);
 
     hdll = GetModuleHandleA("kernel32");
     GET_PROC(IsWow64Process);
@@ -6901,11 +6909,289 @@ static void test_DelegateInput(void)
         return;
     }
 
-    ret = pDelegateInput(0, 0, 0, 0, 0, 0);
-    todo_wine
+    ret = pDelegateInput(0, 0, 0, 0, 0, 0, 0);
     ok(ret == 0, "Got unexpected ret %Ix.\n", ret);
 
     pUndelegateInput(0, 0);
+}
+
+/* the 64-bit block of NtCreateCompositionInputSink: a size and four entries (kind, window) of 0x38 bytes */
+static HANDLE create_input_sink( HWND hwnd )
+{
+    ULONG_PTR block[0xe8 / sizeof(ULONG_PTR)] = { 0xe8 };
+    HANDLE sink = NULL;
+    unsigned int i;
+    NTSTATUS status;
+
+    for (i = 0; i < 4; i++)
+    {
+        block[1 + i * 7] = 2;
+        block[2 + i * 7] = (ULONG_PTR)hwnd;
+    }
+    status = pNtCreateCompositionInputSink( block, &sink );
+    ok( !status, "NtCreateCompositionInputSink returned %#lx.\n", status );
+    return status ? NULL : sink;
+}
+
+struct delegate_thread_params
+{
+    DWORD source_tid;
+    HWND delegate;
+    HANDLE sink;
+    HANDLE ready, done;
+    LONG downs, ups, others;
+    POINT down_pt;
+    BOOL info_ok;
+    BOOL transform_ret;
+    DWORD transform_error;
+    INPUT_TRANSFORM transform;
+};
+
+static DWORD WINAPI delegate_thread( void *arg )
+{
+    struct delegate_thread_params *params = arg;
+    MSG msg;
+
+    /* as the Windows App SDK's input thread: a sink naming its own message-only window, delegated from the UI thread */
+    params->delegate = CreateWindowW( L"static", L"delegate", 0, 0, 0, 0, 0, HWND_MESSAGE, 0, 0, 0 );
+    params->sink = create_input_sink( params->delegate );
+    ok( pDelegateInput( params->source_tid, 0, 0, params->delegate, 0x1000, 0, params->sink ) == 1, "DelegateInput failed.\n" );
+    SetEvent( params->ready );
+    while (WaitForSingleObject( params->done, 0 ))
+    {
+        while (PeekMessageW( &msg, 0, 0, 0, PM_REMOVE ))
+        {
+            if (msg.hwnd != params->delegate) { DispatchMessageW( &msg ); continue; }
+            if (msg.message == WM_POINTERDOWN)
+            {
+                POINTER_INFO info;
+
+                params->downs++;
+                params->down_pt.x = (short)LOWORD( msg.lParam );
+                params->down_pt.y = (short)HIWORD( msg.lParam );
+                memset( &info, 0, sizeof(info) );
+                /* measured on Windows 11: the delegated pointer has a transform, and dwKeyStates holds MK_LBUTTON */
+                params->info_ok = pGetPointerInfo && pGetPointerInfo( GET_POINTERID_WPARAM( msg.wParam ), &info ) &&
+                                  info.pointerType == PT_MOUSE && (info.pointerFlags & POINTER_FLAG_DOWN) &&
+                                  (info.pointerFlags & POINTER_FLAG_HASTRANSFORM) && info.dwKeyStates == MK_LBUTTON &&
+                                  info.ButtonChangeType == POINTER_CHANGE_FIRSTBUTTON_DOWN;
+                /* the Windows App SDK asks next: measured on Windows 11, the identity translated by the island's screen position */
+                if (pGetPointerInputTransform)
+                {
+                    SetLastError( 0xdeadbeef );
+                    params->transform_ret = pGetPointerInputTransform( GET_POINTERID_WPARAM( msg.wParam ), 1, &params->transform );
+                    params->transform_error = GetLastError();
+                }
+            }
+            else if (msg.message == WM_POINTERUP) params->ups++;
+            else if (msg.message != WM_POINTERUPDATE) params->others++;
+        }
+        Sleep( 10 );
+    }
+    pNtCloseCompositionInputSink( params->sink );
+    DestroyWindow( params->delegate );
+    return 0;
+}
+
+static LRESULT CALLBACK island_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
+{
+    if (msg >= WM_LBUTTONDOWN && msg <= WM_MBUTTONDBLCLK) InterlockedIncrement( (LONG *)GetWindowLongPtrW( hwnd, GWLP_USERDATA ));
+    return DefWindowProcW( hwnd, msg, wparam, lparam );
+}
+
+struct child_thread_params
+{
+    HWND parent, child;
+    RECT rect;   /* in the parent's client coordinates */
+    HANDLE ready, done;
+    LONG buttons;
+};
+
+/* a plain child of the island window, of another thread (as Notepad's text box under its main window) */
+static DWORD WINAPI child_thread( void *arg )
+{
+    struct child_thread_params *params = arg;
+    MSG msg;
+
+    params->child = CreateWindowW( L"static", L"child", WS_CHILD | WS_VISIBLE, params->rect.left, params->rect.top,
+                                   params->rect.right - params->rect.left, params->rect.bottom - params->rect.top,
+                                   params->parent, 0, 0, 0 );
+    SetWindowLongPtrW( params->child, GWLP_USERDATA, (LONG_PTR)&params->buttons );
+    SetWindowLongPtrW( params->child, GWLP_WNDPROC, (LONG_PTR)island_wndproc );
+    SetEvent( params->ready );
+    while (MsgWaitForMultipleObjects( 1, &params->done, FALSE, 5000, QS_ALLINPUT ) != WAIT_OBJECT_0)
+        while (PeekMessageW( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
+    DestroyWindow( params->child );
+    return 0;
+}
+
+/* Delegated input (WineExplorer docs/uwp/DESIGN_DELEGATED_INPUT.md). DelegateInput's argument checks run on Windows too; the routing
+ * uses the window property that Wine's dcomp sets for a window showing a sink's visual, so it runs on Wine only. */
+static void test_delegated_input(void)
+{
+    struct delegate_thread_params params = {0};
+    struct child_thread_params child_params = {0};
+    LONG island_buttons = 0;
+    HWND island, other;
+    HANDLE thread, sink, event, child;
+    RECT child_rect;
+    POINT child_pt;
+    UINT_PTR ret;
+    INPUT input[2];
+    RECT rect;
+    MSG msg;
+    int i;
+
+    if (!pDelegateInput || !pNtCreateCompositionInputSink || !pNtCloseCompositionInputSink)
+    {
+        win_skip( "DelegateInput or the composition input sinks are unavailable.\n" );
+        return;
+    }
+    if (sizeof(void *) == 4)
+    {
+        skip( "the 32-bit layout of the composition input sink block is not known.\n" );
+        return;
+    }
+
+    /* the source thread (first argument, a thread id, 0 for the calling thread) and the delegate (a window, not one of the source
+     * thread's): measured on Windows 11 with WineExplorer tests/uwp/alpc/delegateinput-probe.c */
+    other = CreateWindowW( L"static", L"own", 0, 0, 0, 0, 0, HWND_MESSAGE, 0, 0, 0 );
+    sink = create_input_sink( other );
+    SetLastError( 0xdeadbeef );
+    ret = pDelegateInput( 0, 0, 0, 0, 0x1000, 0, sink );
+    ok( !ret, "got %Ix.\n", ret );
+    ok( GetLastError() == ERROR_INVALID_WINDOW_HANDLE, "got error %lu.\n", GetLastError() );
+    SetLastError( 0xdeadbeef );
+    ret = pDelegateInput( 0, 0, 0, GetDesktopWindow(), 0x1000, 0, sink );
+    ok( !ret, "got %Ix.\n", ret );
+    ok( GetLastError() == ERROR_ACCESS_DENIED, "got error %lu.\n", GetLastError() );
+    SetLastError( 0xdeadbeef );
+    ret = pDelegateInput( 0, 0, 0, other, 0x1000, 0, sink );   /* a window of the source thread */
+    ok( !ret, "got %Ix.\n", ret );
+    ok( GetLastError() == ERROR_ACCESS_DENIED, "got error %lu.\n", GetLastError() );
+    event = CreateEventW( NULL, FALSE, FALSE, NULL );
+    SetLastError( 0xdeadbeef );
+    ret = pDelegateInput( (DWORD_PTR)event, 0, 0, other, 0x1000, 0, sink );   /* a handle, not a thread id */
+    ok( !ret, "got %Ix.\n", ret );
+    ok( GetLastError() == ERROR_INVALID_PARAMETER, "got error %lu.\n", GetLastError() );
+    CloseHandle( event );
+    if (sink) pNtCloseCompositionInputSink( sink );
+    DestroyWindow( other );
+
+    params.source_tid = GetCurrentThreadId();
+    params.ready = CreateEventW( NULL, FALSE, FALSE, NULL );
+    params.done = CreateEventW( NULL, TRUE, FALSE, NULL );
+    thread = CreateThread( NULL, 0, delegate_thread, &params, 0, NULL );
+    WaitForSingleObject( params.ready, 5000 );
+
+    /* with the calling thread as the source, a window of another thread is a delegate */
+    other = CreateWindowW( L"static", L"other", 0, 0, 0, 0, 0, HWND_MESSAGE, 0, 0, 0 );
+    sink = create_input_sink( other );
+    ret = pDelegateInput( 0, 0, 0, params.delegate, 0x1000, 0, sink );
+    ok( ret == 1, "got %Ix.\n", ret );
+    if (sink) pNtCloseCompositionInputSink( sink );
+    DestroyWindow( other );
+
+    if (strcmp( winetest_platform, "wine" ))
+    {
+        skip( "the routing uses Wine's dcomp property.\n" );
+        SetEvent( params.done );
+        WaitForSingleObject( thread, 5000 );
+        CloseHandle( thread );
+        CloseHandle( params.ready );
+        CloseHandle( params.done );
+        return;
+    }
+
+    island = CreateWindowW( L"static", L"island", WS_POPUP | WS_VISIBLE, 100, 100, 200, 150, 0, 0, 0, 0 );
+    SetWindowLongPtrW( island, GWLP_USERDATA, (LONG_PTR)&island_buttons );
+    SetWindowLongPtrW( island, GWLP_WNDPROC, (LONG_PTR)island_wndproc );
+    SetPropW( island, L"__wine_dcomp_input_sink", params.sink );
+    SetForegroundWindow( island );
+    GetWindowRect( island, &rect );
+    SetCursorPos( (rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2 );
+    while (PeekMessageW( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
+
+    memset( input, 0, sizeof(input) );
+    input[0].type = input[1].type = INPUT_MOUSE;
+    input[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+    input[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
+    SendInput( 2, input, sizeof(INPUT) );
+
+    /* a peek without removing, then the removal: one pointer message each, not two */
+    for (i = 0; i < 50 && params.ups < 1; i++)
+    {
+        PeekMessageW( &msg, island, 0, 0, PM_NOREMOVE );
+        while (PeekMessageW( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
+        Sleep( 20 );
+    }
+    ok( params.downs == 1, "the delegate got %ld WM_POINTERDOWN.\n", params.downs );
+    ok( params.ups == 1, "the delegate got %ld WM_POINTERUP.\n", params.ups );
+    ok( !params.others, "the delegate got %ld other messages.\n", params.others );
+    ok( params.info_ok, "GetPointerInfo on the delegate's thread failed.\n" );
+    ok( params.transform_ret, "GetPointerInputTransform failed, error %lu.\n", params.transform_error );
+    ok( params.transform._11 == 1.0f && params.transform._22 == 1.0f && params.transform._33 == 1.0f &&
+        params.transform._44 == 1.0f && params.transform._12 == 0.0f && params.transform._21 == 0.0f,
+        "the transform is not a translation.\n" );
+    ok( params.transform._41 == rect.left && params.transform._42 == rect.top, "the translation is %.1f,%.1f, the island is at %ld,%ld.\n",
+        params.transform._41, params.transform._42, rect.left, rect.top );
+    ok( abs( params.down_pt.x - (rect.left + rect.right) / 2 ) <= 1 && abs( params.down_pt.y - (rect.top + rect.bottom) / 2 ) <= 1,
+        "the pointer message is at %ld,%ld.\n", params.down_pt.x, params.down_pt.y );
+    ok( !island_buttons, "the island got %ld button messages.\n", island_buttons );
+
+    /* a plain child of the island window, of another thread, keeps its clicks (only the island's InputSiteWindowClass child
+     * takes its parent's sink) */
+    child_params.parent = island;
+    GetClientRect( island, &child_params.rect );
+    child_params.rect.left = child_params.rect.right / 2;
+    child_params.ready = CreateEventW( NULL, FALSE, FALSE, NULL );
+    child_params.done = CreateEventW( NULL, TRUE, FALSE, NULL );
+    child = CreateThread( NULL, 0, child_thread, &child_params, 0, NULL );
+    /* the child's creation sends WM_PARENTNOTIFY to the island, a window of this thread */
+    while (MsgWaitForMultipleObjects( 1, &child_params.ready, FALSE, 5000, QS_ALLINPUT ) == WAIT_OBJECT_0 + 1)
+        while (PeekMessageW( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
+    GetWindowRect( child_params.child, &child_rect );
+    SetCursorPos( (child_rect.left + child_rect.right) / 2, (child_rect.top + child_rect.bottom) / 2 );
+    for (i = 0; i < 10; i++)
+    {
+        while (PeekMessageW( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
+        Sleep( 20 );
+    }
+    GetCursorPos( &child_pt );
+    ok( WindowFromPoint( child_pt ) == child_params.child, "the window under the cursor is %p, not the child %p.\n",
+        WindowFromPoint( child_pt ), child_params.child );
+    ok( SendInput( 2, input, sizeof(INPUT) ) == 2, "SendInput failed.\n" );
+    for (i = 0; i < 50 && child_params.buttons < 2; i++)
+    {
+        while (PeekMessageW( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
+        Sleep( 20 );
+    }
+    ok( child_params.buttons == 2, "the other thread's child got %ld button messages.\n", child_params.buttons );
+    ok( params.downs == 1, "the delegate got %ld WM_POINTERDOWN.\n", params.downs );
+    SetEvent( child_params.done );
+    WaitForSingleObject( child, 5000 );
+    CloseHandle( child );
+    CloseHandle( child_params.ready );
+    CloseHandle( child_params.done );
+    SetCursorPos( (3 * rect.left + rect.right) / 4, (rect.top + rect.bottom) / 2 );   /* back over the island's left half */
+
+    /* without the property the island gets the click again */
+    RemovePropW( island, L"__wine_dcomp_input_sink" );
+    SendInput( 2, input, sizeof(INPUT) );
+    for (i = 0; i < 50 && island_buttons < 2; i++)
+    {
+        while (PeekMessageW( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
+        Sleep( 20 );
+    }
+    ok( island_buttons == 2, "the island got %ld button messages.\n", island_buttons );
+    ok( params.downs == 1, "the delegate got %ld WM_POINTERDOWN.\n", params.downs );
+
+    DestroyWindow( island );
+    SetEvent( params.done );
+    WaitForSingleObject( thread, 5000 );
+    CloseHandle( thread );
+    CloseHandle( params.ready );
+    CloseHandle( params.done );
 }
 
 START_TEST(input)
@@ -6953,7 +7239,17 @@ START_TEST(input)
     test_rawinput(argv[0]);
     test_DefRawInputProc();
     test_ScheduleDispatchNotification();
-    test_DelegateInput();
+    /* Wine only: delegated input is behind WINE_EXPERIMENTAL=delegatedinput (KNOWN_BUGS B175); the variable means nothing to
+     * Windows */
+    {
+        WCHAR saved[256];
+        DWORD len = GetEnvironmentVariableW( L"WINE_EXPERIMENTAL", saved, ARRAY_SIZE(saved) );
+
+        SetEnvironmentVariableW( L"WINE_EXPERIMENTAL", L"delegatedinput" );
+        test_DelegateInput();
+        test_delegated_input();
+        SetEnvironmentVariableW( L"WINE_EXPERIMENTAL", len && len < ARRAY_SIZE(saved) ? saved : NULL );
+    }
 
     if(pGetMouseMovePointsEx)
         test_GetMouseMovePointsEx( argv );

@@ -1070,7 +1070,7 @@
 @ stub -syscall NtUserGetPointerDevices
 @ stub -syscall NtUserGetPointerFrameTimes
 @ stdcall -syscall NtUserGetPointerInfoList(long long long long long ptr ptr ptr)
-@ stub -syscall NtUserGetPointerInputTransform
+@ stdcall -syscall NtUserGetPointerInputTransform(long long ptr)
 @ stub -syscall NtUserGetPointerProprietaryId
 @ stdcall -syscall NtUserGetPointerType(long ptr)
 @ stub -syscall NtUserGetPrecisionTouchPadConfiguration

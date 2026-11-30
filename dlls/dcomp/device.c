@@ -165,7 +165,15 @@ struct dcomp_visual
     struct dcomp_visual *active_parent;
     struct dcomp_visual *active_children;
     struct dcomp_visual *active_next_sibling;
+
+    /* the composition input sink attached by private method 35 (a handle value of the caller's), or NULL */
+    HANDLE input_sink;
 };
+
+/* the sinks a scene or a portal snapshot shows (an island has one) */
+#define DCOMP_MAX_INPUT_SINKS 8
+
+static void dcomp_publish_input_sink(HWND hwnd, HANDLE sink);
 
 enum dcomp_transform_type
 {
@@ -209,6 +217,8 @@ struct dcomp_target
     /* A window target: the portal snapshots its active scene shows (references), kept until a later scene replaces it. */
     struct dcomp_portal_snapshot **shown;
     unsigned int shown_count;
+    /* A window target: the input sink its scene shows, published as WINE_DCOMP_INPUT_SINK_PROP on the window, or NULL */
+    HANDLE shown_sink;
     /* Lazily created auxiliary producer for scenes whose content is only
      * IDCompositionSurface layers (which have no IWineDCompSwapChain binding
      * of their own). Created from the first surface layer's rendering device. */
@@ -2824,9 +2834,18 @@ static HRESULT STDMETHODCALLTYPE dcomp_visual_private_method41(IDCompositionVisu
 /* Slot 35, measured on 64-bit Windows 11 (wintrace dcomp.dll!visual[35] in Notepad): called by the framework of the Windows App SDK for
  * its input state manager with one small value that looks like a kernel handle, returns 0 and writes nothing through its arguments.
  * Its size on the stack of i386 is not measured, so 32-bit callers still get the stub exception. */
+/* The handle is a composition input sink (NtCreateCompositionInputSink) of the caller's input thread: measured on Windows 11, the
+ * five handles Notepad passes here are the five sinks its input thread made (WineExplorer docs/uwp/DESIGN_DELEGATED_INPUT.md). The
+ * visual keeps the value; the window whose target shows the visual gets it as WINE_DCOMP_INPUT_SINK_PROP at Commit. */
 static HRESULT STDMETHODCALLTYPE dcomp_visual_private_method35(IDCompositionVisual2 *iface, HANDLE handle)
 {
-    FIXME("iface %p, visual private method 35: %p semi-stub\n", iface, handle);
+    struct dcomp_visual *visual = impl_from_IDCompositionVisual2(iface);
+
+    TRACE("iface %p, input sink %p.\n", iface, handle);
+
+    EnterCriticalSection(&visual->device->cs);
+    visual->input_sink = handle;
+    LeaveCriticalSection(&visual->device->cs);
     return S_OK;
 }
 #endif
@@ -3775,6 +3794,9 @@ static ULONG STDMETHODCALLTYPE dcomp_target_Release(IDCompositionTarget *iface)
 
         if (target->share) dcomp_portal_target_unlink(target);
         dcomp_target_release_shown(target);
+        /* the window no longer shows the sink (only if it is still the one this target published) */
+        if (target->shown_sink && GetPropW(target->hwnd, WINE_DCOMP_INPUT_SINK_PROP) == target->shown_sink)
+            dcomp_publish_input_sink(target->hwnd, NULL);
 
         AcquireSRWLockExclusive(&target_registration_lock);
         if (GetPropW(target->hwnd, target->topmost ? WINE_DCOMP_UNDERLAY_TOP_PROP
@@ -4125,7 +4147,18 @@ struct dcomp_collect_context
     /* the portal snapshots the scene shows (references) */
     struct dcomp_portal_snapshot *snapshots[WINE_DCOMP_MAX_LAYERS];
     unsigned int snapshot_count;
+    /* the input sinks of the visuals collected, directly or through a portal snapshot */
+    HANDLE sinks[DCOMP_MAX_INPUT_SINKS];
+    unsigned int sink_count;
 };
+
+static void dcomp_collect_add_sink(struct dcomp_collect_context *ctx, HANDLE sink)
+{
+    unsigned int i;
+
+    for (i = 0; i < ctx->sink_count; ++i) if (ctx->sinks[i] == sink) return;
+    if (ctx->sink_count < DCOMP_MAX_INPUT_SINKS) ctx->sinks[ctx->sink_count++] = sink;
+}
 
 static void dcomp_collect_share(struct dcomp_visual *visual, const D2D_MATRIX_3X2_F *matrix,
         struct dcomp_collect_context *ctx);
@@ -4155,6 +4188,7 @@ static void dcomp_collect_pending(struct dcomp_visual *visual,
         ctx->overflow = TRUE;
         return;
     }
+    if (visual->input_sink) dcomp_collect_add_sink(ctx, visual->input_sink);
 
     if (state.clip_obj)
     {
@@ -4283,6 +4317,18 @@ static void dcomp_snapshot_release(struct dcomp_portal_snapshot *snapshot);
  * the scenes are made again from the committed trees, because a portal shown in them has published a new snapshot. Both publish
  * the snapshots of the device's portal targets (a redraw from the committed trees, before its scenes) and return the devices that
  * show them in viewers (with a reference each), to be redrawn once no lock is held. */
+/* Publishes the input sink a window's target shows as WINE_DCOMP_INPUT_SINK_PROP (NULL removes it), on windows of this process only;
+ * win32u diverts the window's mouse input to the sink's delegate. Called without any lock held. */
+static void dcomp_publish_input_sink(HWND hwnd, HANDLE sink)
+{
+    DWORD pid = 0;
+
+    if (!GetWindowThreadProcessId(hwnd, &pid) || pid != GetCurrentProcessId()) return;
+    TRACE("window %p shows input sink %p.\n", hwnd, sink);
+    if (sink) SetPropW(hwnd, WINE_DCOMP_INPUT_SINK_PROP, sink);
+    else RemovePropW(hwnd, WINE_DCOMP_INPUT_SINK_PROP);
+}
+
 static HRESULT dcomp_device_internal_commit(struct dcomp_device *dev, BOOL redraw, struct dcomp_device **viewers,
         unsigned int *viewer_count)
 {
@@ -4304,6 +4350,8 @@ static HRESULT dcomp_device_internal_commit(struct dcomp_device *dev, BOOL redra
     FILETIME commit_time;
     LONGLONG now_100ns;
     HRESULT hr = S_OK;
+    struct { HWND hwnd; HANDLE sink; } sink_updates[WINE_DCOMP_MAX_CONTENTS];
+    unsigned int sink_update_count = 0;
 
     GetSystemTimeAsFileTime(&commit_time);
     now_100ns = ((LONGLONG)commit_time.dwHighDateTime << 32) | commit_time.dwLowDateTime;
@@ -4565,6 +4613,27 @@ static HRESULT dcomp_device_internal_commit(struct dcomp_device *dev, BOOL redra
 
             for (c = 0; c < targets; ++c) if (contexts[c].target == target) ctx = &contexts[c];
             if (!ctx && redraw) continue;
+            /* the input sink the window now shows, published after the lock is left */
+            {
+                HANDLE sink = ctx && ctx->sink_count ? ctx->sinks[0] : NULL;
+
+                /* one sink per window: Windows hit-tests the visuals, which this does not (an island is a whole window) */
+                if (ctx && ctx->sink_count > 1)
+                {
+                    static LONG warned;
+
+                    if (!InterlockedExchange(&warned, 1))
+                        FIXME("window %p shows %u input sinks, only the first gets the input.\n", target->hwnd,
+                              ctx->sink_count);
+                }
+                if (sink != target->shown_sink && sink_update_count < ARRAY_SIZE(sink_updates))
+                {
+                    target->shown_sink = sink;
+                    sink_updates[sink_update_count].hwnd = target->hwnd;
+                    sink_updates[sink_update_count].sink = sink;
+                    ++sink_update_count;
+                }
+            }
             for (i = 0; i < target->shown_count; ++i) dcomp_snapshot_release(target->shown[i]);
             free(target->shown);
             target->shown = NULL;
@@ -4593,6 +4662,10 @@ done:
     if (content_device) IUnknown_Release(content_device);
     free(contexts);
     LeaveCriticalSection(&dev->cs);
+    /* outside the device lock (and every win32u lock): the windows learn which input sink they show. Without the compare
+     * that Release makes, two targets on one window (topmost and not) or two devices committing at once could publish out
+     * of order; each Notepad island window has one target. */
+    for (i = 0; i < sink_update_count; ++i) dcomp_publish_input_sink(sink_updates[i].hwnd, sink_updates[i].sink);
     return hr;
 }
 
@@ -5557,6 +5630,9 @@ static HRESULT STDMETHODCALLTYPE dcomp_desktop_device_CreateSurfaceFromHwnd(IDCo
 struct dcomp_portal_snapshot
 {
     LONG refcount;
+    /* the input sinks of the visuals of the portal tree (handle values, no references) */
+    HANDLE sinks[DCOMP_MAX_INPUT_SINKS];
+    unsigned int sink_count;
     unsigned int layer_count;
     struct wine_dcomp_layer_desc layers[];
 };
@@ -5726,6 +5802,8 @@ static void dcomp_collect_share(struct dcomp_visual *visual, const D2D_MATRIX_3X
     if ((snapshot = visual->share->snapshot)) InterlockedIncrement(&snapshot->refcount);
     ReleaseSRWLockExclusive(&dcomp_shared_lock);
     if (!snapshot) return;
+    /* the window that shows this portal shows its islands' input sinks too (a snapshot is immutable) */
+    for (i = 0; i < snapshot->sink_count; ++i) dcomp_collect_add_sink(ctx, snapshot->sinks[i]);
 
     count = snapshot->layer_count;
     if (count > WINE_DCOMP_MAX_LAYERS - base)
@@ -5791,6 +5869,8 @@ static void dcomp_portal_publish(struct dcomp_target *target, LONGLONG now_100ns
         if ((snapshot = malloc(offsetof(struct dcomp_portal_snapshot, layers[ctx->scene.layer_count]))))
         {
             snapshot->refcount = 1;
+            snapshot->sink_count = ctx->sink_count;
+            memcpy(snapshot->sinks, ctx->sinks, ctx->sink_count * sizeof(*snapshot->sinks));
             snapshot->layer_count = ctx->scene.layer_count;
             memcpy(snapshot->layers, ctx->scene.layers, snapshot->layer_count * sizeof(*snapshot->layers));
             for (i = 0; i < snapshot->layer_count; ++i)

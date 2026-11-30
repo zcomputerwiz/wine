@@ -35,6 +35,7 @@
 #include "ntuser_private.h"
 #include "wine/server.h"
 #include "wine/debug.h"
+#include "wine/dcomp_underlay.h"
 #include "kbd.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(win);
@@ -417,6 +418,8 @@ struct pointer
     struct list entry;
     POINTER_INPUT_TYPE type;
     POINTER_INFO info;
+    BOOL has_transform;  /* delegated input: GetPointerInputTransform translates by origin */
+    POINT origin;        /* the screen position of the client area of the window that showed the sink */
 };
 
 BOOL grab_pointer = TRUE;
@@ -2976,10 +2979,40 @@ struct composition_input_sink
     HANDLE handle;
     HANDLE keep;   /* a second handle of ours to the same event: the entry is valid only while `handle` still names that object */
     LUID luid;
+    HWND delegate; /* DelegateInput: the window that receives the mouse input of the windows showing this sink, or NULL */
+    DWORD source;  /* DelegateInput: the source thread (checked against the delegate; the routing goes by the sink) */
+    POINT origin;  /* the screen position of the client area of the window that last diverted a button down */
 };
 
 static struct list composition_input_sinks = LIST_INIT( composition_input_sinks );
 static pthread_mutex_t composition_input_sink_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* how many sinks have a delegate: while 0, mouse input looks nothing up */
+static LONG delegated_composition_input_sinks;
+
+/* under composition_input_sink_mutex */
+static void free_composition_input_sink( struct composition_input_sink *obj )
+{
+    list_remove( &obj->entry );
+    if (obj->delegate) InterlockedDecrement( &delegated_composition_input_sinks );
+    NtClose( obj->keep );
+    free( obj );
+}
+
+/* under composition_input_sink_mutex: the live sink of this handle value, or NULL (a stale entry is dropped) */
+static struct composition_input_sink *find_composition_input_sink( HANDLE handle )
+{
+    struct composition_input_sink *obj;
+
+    LIST_FOR_EACH_ENTRY( obj, &composition_input_sinks, struct composition_input_sink, entry )
+    {
+        if (obj->handle != handle) continue;
+        if (!NtCompareObjects( obj->keep, handle )) return obj;
+        /* the application closed the sink with NtClose and the value now names something else */
+        free_composition_input_sink( obj );
+        break;
+    }
+    return NULL;
+}
 
 #define COMPOSITION_INPUT_SINK_SIZE   0xe8
 #define COMPOSITION_INPUT_SINK_ENTRY  0x38
@@ -3077,29 +3110,160 @@ static BOOL take_composition_input_sink( HANDLE handle, BOOL remove, LUID *luid 
     BOOL found = FALSE;
 
     pthread_mutex_lock( &composition_input_sink_mutex );
-    LIST_FOR_EACH_ENTRY( obj, &composition_input_sinks, struct composition_input_sink, entry )
+    if ((obj = find_composition_input_sink( handle )))
     {
-        if (obj->handle != handle) continue;
-        if (NtCompareObjects( obj->keep, handle ))
-        {
-            /* the application closed the sink with NtClose and the value now names something else */
-            list_remove( &obj->entry );
-            NtClose( obj->keep );
-            free( obj );
-            break;
-        }
         found = TRUE;
         if (luid) *luid = obj->luid;
-        if (remove)
-        {
-            list_remove( &obj->entry );
-            NtClose( obj->keep );
-            free( obj );
-        }
-        break;
+        if (remove) free_composition_input_sink( obj );
     }
     pthread_mutex_unlock( &composition_input_sink_mutex );
     return found;
+}
+
+/**********************************************************************
+ * Delegated input (DelegateInput; WineExplorer docs/uwp/DESIGN_DELEGATED_INPUT.md).
+ *
+ * Measured on Windows 11 at the interface boundary: the Windows App SDK's input thread makes a sink that names a message-only window
+ * of its own and calls DelegateInput with that window and the sink; dcomp attaches the sink to an island's visual (visual private
+ * method 35); a click on the island then arrives at the input thread as WM_POINTERDOWN/UP posted to that window, and the island's
+ * windows get nothing. Here dcomp publishes the sink on the window that shows the island (WINE_DCOMP_INPUT_SINK_PROP), and
+ * process_mouse_message diverts that window's mouse input to the sink's delegate.
+ */
+
+static BOOL is_thread_of_current_process( DWORD tid )
+{
+    CLIENT_ID cid = { 0, ULongToHandle( tid ) };
+    THREAD_BASIC_INFORMATION info;
+    OBJECT_ATTRIBUTES attr;
+    BOOL ret = FALSE;
+    HANDLE thread;
+
+    InitializeObjectAttributes( &attr, NULL, 0, NULL, NULL );
+    if (NtOpenThread( &thread, THREAD_QUERY_LIMITED_INFORMATION, &attr, &cid )) return FALSE;
+    if (!NtQueryInformationThread( thread, ThreadBasicInformation, &info, sizeof(info), NULL ))
+        ret = info.ClientId.UniqueProcess == NtCurrentTeb()->ClientId.UniqueProcess;
+    NtClose( thread );
+    return ret;
+}
+
+/* NtUserCallHwndParam_DelegateInput. Measured on Windows 11 (WineExplorer tests/uwp/alpc/delegateinput-probe.c): the source is a
+ * thread id (0: the calling thread; a handle or another value: ERROR_INVALID_PARAMETER); the delegate must be a window (NULL:
+ * ERROR_INVALID_WINDOW_HANDLE) that is not the desktop window and not a window of the source thread (ERROR_ACCESS_DENIED); a value that is
+ * no sink of this process is ERROR_ACCESS_DENIED. The delegate is a window of this process (the process boundary). */
+BOOL delegate_composition_input( HWND delegate, const struct delegate_input_params *params )
+{
+    struct composition_input_sink *obj;
+    DWORD source = params->source_tid ? params->source_tid : GetCurrentThreadId(), tid, pid;
+    HANDLE sink = ULongToHandle( params->sink );
+
+    TRACE( "delegate %p, sink %p, source thread %04x\n", delegate, sink, source );
+
+    if (params->source_tid && !is_thread_of_current_process( params->source_tid ))
+    {
+        RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
+        return FALSE;
+    }
+    if (!delegate || !(tid = get_window_thread( delegate, &pid )))
+    {
+        RtlSetLastWin32Error( ERROR_INVALID_WINDOW_HANDLE );
+        return FALSE;
+    }
+    if (delegate == get_desktop_window() || tid == source || pid != HandleToULong( NtCurrentTeb()->ClientId.UniqueProcess ))
+    {
+        RtlSetLastWin32Error( ERROR_ACCESS_DENIED );
+        return FALSE;
+    }
+    pthread_mutex_lock( &composition_input_sink_mutex );
+    if ((obj = find_composition_input_sink( sink )))
+    {
+        if (!obj->delegate) InterlockedIncrement( &delegated_composition_input_sinks );
+        obj->delegate = delegate;
+        obj->source = source;
+    }
+    pthread_mutex_unlock( &composition_input_sink_mutex );
+    if (!obj) RtlSetLastWin32Error( ERROR_ACCESS_DENIED );
+    return !!obj;
+}
+
+/* The delegate for the mouse input of a window of this process that shows a delegated sink (the property is on the window, or on
+ * its parent for the island's InputSite child), or NULL. A delegate that was destroyed is forgotten. */
+HWND get_composition_input_delegate( HWND hwnd )
+{
+    struct composition_input_sink *obj;
+    HWND delegate = NULL, holder;
+    POINT origin;
+    HANDLE sink;
+    DWORD pid;
+
+    if (!ReadNoFence( &delegated_composition_input_sinks )) return NULL;
+    if (!(sink = NtUserGetProp( hwnd, WINE_DCOMP_INPUT_SINK_PROP )))
+    {
+        /* only the island's own InputSiteWindowClass child of the same thread takes its parent's sink: a plain child of a
+         * window that shows a sink (of any thread, such as Notepad's text box) keeps its input */
+        static const WCHAR input_siteW[] = {'I','n','p','u','t','S','i','t','e','W','i','n','d','o','w','C','l','a','s','s'};
+        WCHAR nameW[MAX_ATOM_LEN + 1];
+        UNICODE_STRING name = RTL_CONSTANT_STRING( nameW );
+
+        name.Length = NtUserGetClassName( hwnd, FALSE, &name ) * sizeof(WCHAR);
+        if (name.Length != sizeof(input_siteW) || memcmp( name.Buffer, input_siteW, sizeof(input_siteW) )) return NULL;
+        if (!(holder = NtUserGetAncestor( hwnd, GA_PARENT )) || holder == get_desktop_window()) return NULL;
+        if (get_window_thread( holder, NULL ) != get_window_thread( hwnd, NULL )) return NULL;
+        if (!(sink = NtUserGetProp( holder, WINE_DCOMP_INPUT_SINK_PROP ))) return NULL;
+        hwnd = holder;
+    }
+    /* the process boundary: only a window of this process diverts its input */
+    if (!get_window_thread( hwnd, &pid ) || pid != HandleToULong( NtCurrentTeb()->ClientId.UniqueProcess )) return NULL;
+    /* measured on Windows 11: the delegate's GetPointerInputTransform translates by the screen position of the island window */
+    origin.x = origin.y = 0;
+    map_window_points( hwnd, 0, &origin, 1, get_thread_dpi() );
+
+    /* Windows routes by the visual the sink is attached to, not by thread: in Notepad the source thread given to DelegateInput
+     * is a Windows App SDK thread of its own (LiftedDMITCursorRecalculateWindow), while the island's windows belong to the UI
+     * thread. So any window of the process that shows the sink diverts its input. */
+    pthread_mutex_lock( &composition_input_sink_mutex );
+    if ((obj = find_composition_input_sink( sink )) && (delegate = obj->delegate)) obj->origin = origin;
+    pthread_mutex_unlock( &composition_input_sink_mutex );
+    /* checked outside the sink lock (is_window takes the user lock) */
+    if (delegate && !is_window( delegate ))
+    {
+        clear_composition_input_delegate( delegate );
+        delegate = NULL;
+    }
+    return delegate;
+}
+
+/* Whether a window is the delegate of a sink; if so, the island origin of its last diverted button down */
+static BOOL get_composition_input_delegate_origin( HWND hwnd, POINT *origin )
+{
+    struct composition_input_sink *obj;
+    BOOL ret = FALSE;
+
+    if (!ReadNoFence( &delegated_composition_input_sinks )) return FALSE;
+    pthread_mutex_lock( &composition_input_sink_mutex );
+    LIST_FOR_EACH_ENTRY( obj, &composition_input_sinks, struct composition_input_sink, entry )
+    {
+        if (obj->delegate != hwnd) continue;
+        *origin = obj->origin;
+        ret = TRUE;
+        break;
+    }
+    pthread_mutex_unlock( &composition_input_sink_mutex );
+    return ret;
+}
+
+/* A post to the delegate failed: forget it, so that input goes to the island's own windows again */
+void clear_composition_input_delegate( HWND delegate )
+{
+    struct composition_input_sink *obj;
+
+    pthread_mutex_lock( &composition_input_sink_mutex );
+    LIST_FOR_EACH_ENTRY( obj, &composition_input_sinks, struct composition_input_sink, entry )
+    {
+        if (obj->delegate != delegate) continue;
+        obj->delegate = NULL;
+        InterlockedDecrement( &delegated_composition_input_sinks );
+    }
+    pthread_mutex_unlock( &composition_input_sink_mutex );
 }
 
 /**********************************************************************
@@ -3287,6 +3451,31 @@ void update_pointer_from_msg( POINTER_INPUT_TYPE type, const MSG *msg )
     pointer->info.ButtonChangeType = buttons;
 }
 
+/* A thread retrieved a posted pointer message: when the window is the delegate of a sink, the message is delegated input and
+ * updates the thread's pointer state, with the island's transform. Returns FALSE for other posted messages. */
+BOOL update_delegated_pointer_from_msg( const MSG *msg )
+{
+    struct pointer *pointer;
+    POINT origin;
+
+    if (msg->message < WM_POINTERUPDATE || msg->message > WM_POINTERUP) return FALSE;
+    if (!get_composition_input_delegate_origin( msg->hwnd, &origin )) return FALSE;
+    update_pointer_from_msg( PT_MOUSE, msg );
+    if (!(pointer = find_pointer( GET_POINTERID_WPARAM( msg->wParam )))) return TRUE;
+    pointer->has_transform = TRUE;
+    pointer->origin = origin;
+    /* measured on Windows 11 (GetPointerInfo of the delegate's thread): POINTER_FLAG_HASTRANSFORM, and the pressed buttons in
+     * dwKeyStates as MK_ values (MK_LBUTTON while the first button is down) */
+    pointer->info.pointerFlags |= POINTER_FLAG_HASTRANSFORM;
+    pointer->info.dwKeyStates = 0;
+    if (pointer->info.pointerFlags & POINTER_FLAG_FIRSTBUTTON) pointer->info.dwKeyStates |= MK_LBUTTON;
+    if (pointer->info.pointerFlags & POINTER_FLAG_SECONDBUTTON) pointer->info.dwKeyStates |= MK_RBUTTON;
+    if (pointer->info.pointerFlags & POINTER_FLAG_THIRDBUTTON) pointer->info.dwKeyStates |= MK_MBUTTON;
+    if (pointer->info.pointerFlags & POINTER_FLAG_FOURTHBUTTON) pointer->info.dwKeyStates |= MK_XBUTTON1;
+    if (pointer->info.pointerFlags & POINTER_FLAG_FIFTHBUTTON) pointer->info.dwKeyStates |= MK_XBUTTON2;
+    return TRUE;
+}
+
 static POINTER_INPUT_TYPE pointer_type_from_hw( const struct hw_msg_source *source )
 {
     switch (source->origin)
@@ -3318,6 +3507,50 @@ BOOL WINAPI NtUserInitializeTouchInjection( UINT max_count, UINT mode )
 {
     FIXME( "max_count %u, mode %#x stub!\n", max_count, mode );
     return TRUE;
+}
+
+/**********************************************************************
+ *       NtUserGetPointerInputTransform    (win32u.@)
+ *
+ * Measured on Windows 11 (WineExplorer docs/uwp/DESIGN_DELEGATED_INPUT.md): for delegated input on an island, TRUE with the
+ * identity and a translation by the screen position of the island window's client area (_41, _42). Input without a transform
+ * fails with ERROR_NO_DATA, as documented. history_count must be 1 to the pointer's history count.
+ */
+BOOL WINAPI NtUserGetPointerInputTransform( UINT32 id, UINT32 count, INPUT_TRANSFORM *transform )
+{
+    struct pointer *pointer;
+    BOOL ret = TRUE;
+    UINT32 i;
+
+    TRACE( "id %u, count %u, transform %p\n", id, count, transform );
+
+    if (!(pointer = find_pointer( id )) || !count || count > pointer->info.historyCount || !transform)
+    {
+        RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
+        return FALSE;
+    }
+    if (!pointer->has_transform)
+    {
+        RtlSetLastWin32Error( ERROR_NO_DATA );
+        return FALSE;
+    }
+    __TRY
+    {
+        for (i = 0; i < count; i++)
+        {
+            memset( &transform[i], 0, sizeof(transform[i]) );
+            transform[i]._11 = transform[i]._22 = transform[i]._33 = transform[i]._44 = 1.0f;
+            transform[i]._41 = pointer->origin.x;
+            transform[i]._42 = pointer->origin.y;
+        }
+    }
+    __EXCEPT
+    {
+        RtlSetLastWin32Error( ERROR_NOACCESS );
+        ret = FALSE;
+    }
+    __ENDTRY
+    return ret;
 }
 
 /**********************************************************************

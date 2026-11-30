@@ -1748,6 +1748,11 @@ BOOL SYSCALL_API NtUserGetPointerInfoList( UINT32 id, POINTER_INPUT_TYPE type, U
     SYSCALL_FUNC( NtUserGetPointerInfoList );
 }
 
+BOOL SYSCALL_API NtUserGetPointerInputTransform( UINT32 id, UINT32 count, INPUT_TRANSFORM *transform )
+{
+    SYSCALL_FUNC( NtUserGetPointerInputTransform );
+}
+
 BOOL SYSCALL_API NtUserGetPointerType( UINT32 id, POINTER_INPUT_TYPE *type )
 {
     SYSCALL_FUNC( NtUserGetPointerType );
