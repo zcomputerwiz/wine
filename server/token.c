@@ -1961,6 +1961,50 @@ void token_get_ids( const struct token *token, struct luid *token_id, struct lui
     *modified_id = token->modified_id;
 }
 
+/* B183: the descriptor of a holder's proxy object, standing in a session's server for an object of session 0 (X3's
+ * remote process, X5's global section, B164's bridged pipe end): owner and group SYSTEM, and exactly what session 0
+ * granted for everyone and for OWNER RIGHTS. The OWNER RIGHTS entry takes the owner's implicit READ_CONTROL |
+ * WRITE_DAC away: a session's system role is SYSTEM in its own server, and so this owner. A handle made later can be
+ * narrower, never wider */
+struct security_descriptor *make_proxy_sd( unsigned int granted )
+{
+    static const struct sid owner_rights_sid =
+        { SID_REVISION, 1, SECURITY_CREATOR_SID_AUTHORITY, { SECURITY_CREATOR_OWNER_RIGHTS_RID } };
+    size_t sys_len = sid_len( &local_system_sid ), world_len = sid_len( &world_sid );
+    size_t dacl_len = sizeof(struct acl) + 2 * sizeof(struct ace) + world_len + sid_len( &owner_rights_sid );
+    struct security_descriptor *sd;
+    struct acl *dacl;
+    struct ace *ace;
+    struct sid *sid;
+
+    if (!(sd = mem_alloc( sizeof(*sd) + 2 * sys_len + dacl_len ))) return NULL;
+    sd->control   = SE_DACL_PRESENT;
+    sd->owner_len = sys_len;
+    sd->group_len = sys_len;
+    sd->sacl_len  = 0;
+    sd->dacl_len  = dacl_len;
+    sid = (struct sid *)(sd + 1);
+    sid = copy_sid( sid, &local_system_sid );
+    copy_sid( sid, &local_system_sid );
+    dacl = (struct acl *)((char *)(sd + 1) + 2 * sys_len);
+    dacl->revision = ACL_REVISION;
+    dacl->pad1     = 0;
+    dacl->size     = dacl_len;
+    dacl->count    = 2;
+    dacl->pad2     = 0;
+    ace = set_ace( ace_first( dacl ), &world_sid, ACCESS_ALLOWED_ACE_TYPE, 0, granted );
+    set_ace( ace_next( ace ), &owner_rights_sid, ACCESS_ALLOWED_ACE_TYPE, 0, granted );
+    return sd;
+}
+
+/* B183: the set_sd of every holder's proxy object: its descriptor only says what session 0 granted, and a change here
+ * would change nothing at session 0 (success would be a lie) */
+int proxy_set_sd( struct object *obj, const struct security_descriptor *sd, unsigned int set_info )
+{
+    set_error( STATUS_ACCESS_DENIED );
+    return 0;
+}
+
 int check_object_access(struct token *token, struct object *obj, unsigned int *access)
 {
     struct generic_map mapping;
