@@ -560,8 +560,10 @@ static void pcall_open_done( void *ctx, unsigned int status, const struct wex_x_
     }
     rproc->held->notify = rproc_notify;
     rproc->held->ctx = rproc;
-    /* masks are information: the owner keeps them; here they bound the handles session 0 makes (rproc's sd) */
-    rproc->granted = granted.access;
+    /* masks are information: the owner keeps them; here they bound the handles session 0 makes (rproc's sd). Rights
+     * on the proxy's own descriptor are never given (B183: they could only change this object, not the process);
+     * dropped, not refused, since programs open processes with PROCESS_ALL_ACCESS (unlike B164's pipe clients) */
+    rproc->granted = granted.access & ~(WRITE_DAC | WRITE_OWNER | ACCESS_SYSTEM_SECURITY);
     if (granted.ready) rproc->info.running = 0;  /* it had ended already */
     /* without the limited query right the handle can only wait (and nothing is asked of the owner) */
     if (!(granted.access & PROCESS_QUERY_LIMITED_INFORMATION))
