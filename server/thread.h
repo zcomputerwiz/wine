@@ -116,6 +116,25 @@ extern struct thread *get_thread_from_handle( obj_handle_t handle, unsigned int 
 extern struct thread *get_thread_from_tid( int tid );
 extern struct thread *get_thread_from_pid( int pid );
 extern struct thread *get_wait_queue_thread( struct wait_queue_entry *entry );
+
+/* WineExplorer X1: waits and mutex owners in another server; peer is the X layer's link, tid that server's thread */
+struct remote_owner
+{
+    const void  *peer;
+    thread_id_t  tid;
+};
+typedef void (*remote_wait_done_fn)( void *ctx, unsigned int status );
+extern const struct remote_owner *get_wait_queue_remote_owner( struct wait_queue_entry *entry );
+extern unsigned int remote_wait_start( struct object *objects[], unsigned int count, int wait_all,
+                                       const struct remote_owner *owner, remote_wait_done_fn done, void *ctx,
+                                       struct thread_wait **ret );
+extern void remote_wait_cancel( struct thread_wait *wait );
+extern unsigned int remote_mutex_grab( struct object *obj, const struct remote_owner *owner );
+extern unsigned int remote_mutex_release( struct object *obj, const struct remote_owner *owner, unsigned int *prev );
+extern unsigned int remote_mutex_query( struct object *obj, const struct remote_owner *owner,
+                                        unsigned int *count, int *owned, int *abandoned );
+extern void abandon_remote_mutexes( const void *peer, thread_id_t tid );
+
 extern enum select_opcode get_wait_queue_select_op( struct wait_queue_entry *entry );
 extern client_ptr_t get_wait_queue_key( struct wait_queue_entry *entry );
 extern void make_wait_abandoned( struct wait_queue_entry *entry );
