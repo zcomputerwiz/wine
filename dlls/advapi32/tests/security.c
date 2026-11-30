@@ -10087,7 +10087,7 @@ static void test_impersonation_cap(void)
 }
 
 /* B201: a restricted token whose user SID is disabled (deny-only), as measured on Windows 11: TokenUser says so,
- * the user stays the owner, but an allow ACE for the user grants nothing and the owner's implicit rights do not
+ * the owner stays as it was, but an allow ACE for the user grants nothing and the owner's implicit rights do not
  * apply; a deny ACE for the user still denies, and Everyone still grants */
 static void test_restricted_token_user(void)
 {
@@ -10132,8 +10132,15 @@ static void test_restricted_token_user(void)
     ret = GetTokenInformation( restricted, TokenUser, user_buf, sizeof(user_buf), &len );
     ok( ret, "GetTokenInformation error %lu\n", GetLastError() );
     ok( user->User.Attributes == SE_GROUP_USE_FOR_DENY_ONLY, "user attributes %#lx\n", user->User.Attributes );
-    ret = GetTokenInformation( restricted, TokenOwner, owner_buf, sizeof(owner_buf), &len );
-    ok( ret && EqualSid( owner->Owner, user->User.Sid ), "the owner is not the user\n" );
+    /* the owner is not changed by the restriction (on Windows, a limited user's token: the user) */
+    {
+        BYTE process_owner_buf[256];
+        TOKEN_OWNER *process_owner = (TOKEN_OWNER *)process_owner_buf;
+
+        ret = GetTokenInformation( process_token, TokenOwner, process_owner_buf, sizeof(process_owner_buf), &len ) &&
+              GetTokenInformation( restricted, TokenOwner, owner_buf, sizeof(owner_buf), &len );
+        ok( ret && EqualSid( owner->Owner, process_owner->Owner ), "the restriction changed the owner\n" );
+    }
 
     for (i = 0; i < ARRAY_SIZE(tests); i++)
     {
