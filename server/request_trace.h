@@ -1379,6 +1379,31 @@ static void dump_x_object_result_reply( const struct x_object_result_reply *req 
     fprintf( stderr, " handle=%04x", req->handle );
 }
 
+static void dump_x_sync_call_request( const struct x_sync_call_request *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+    fprintf( stderr, ", op=%08x", req->op );
+    fprintf( stderr, ", arg=%08x", req->arg );
+}
+
+static void dump_x_sync_call_reply( const struct x_sync_call_reply *req )
+{
+    fprintf( stderr, " call=%04x", req->call );
+}
+
+static void dump_x_sync_result_request( const struct x_sync_result_request *req )
+{
+    fprintf( stderr, " call=%04x", req->call );
+}
+
+static void dump_x_sync_result_reply( const struct x_sync_result_reply *req )
+{
+    fprintf( stderr, " prev=%08x", req->prev );
+    fprintf( stderr, ", max=%08x", req->max );
+    fprintf( stderr, ", owned=%08x", req->owned );
+    fprintf( stderr, ", abandoned=%08x", req->abandoned );
+}
+
 static void dump_x_process_call_request( const struct x_process_call_request *req )
 {
     fprintf( stderr, " handle=%04x", req->handle );
@@ -4079,6 +4104,8 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_accounts_result_request,
     (dump_func)dump_x_process_result_request,
     (dump_func)dump_x_object_result_request,
+    (dump_func)dump_x_sync_call_request,
+    (dump_func)dump_x_sync_result_request,
     (dump_func)dump_x_process_call_request,
     (dump_func)dump_set_registry_relay_request,
     (dump_func)dump_relay_registry_notification_request,
@@ -4426,6 +4453,8 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_accounts_result_reply,
     (dump_func)dump_x_process_result_reply,
     (dump_func)dump_x_object_result_reply,
+    (dump_func)dump_x_sync_call_reply,
+    (dump_func)dump_x_sync_result_reply,
     (dump_func)dump_x_process_call_reply,
     NULL,
     (dump_func)dump_relay_registry_notification_reply,
@@ -4773,6 +4802,8 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "accounts_result",
     "x_process_result",
     "x_object_result",
+    "x_sync_call",
+    "x_sync_result",
     "x_process_call",
     "set_registry_relay",
     "relay_registry_notification",

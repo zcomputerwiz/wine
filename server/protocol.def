@@ -2396,6 +2396,28 @@ struct process_info
 @END
 
 
+/* WineExplorer X1: an operation on a session's stand-in for a Global\ event, mutex or semaphore of session 0's, after
+   the ordinary request gave STATUS_OBJECT_TYPE_MISMATCH for it: the call (STATUS_PENDING), then x_sync_result */
+@REQ(x_sync_call)
+    obj_handle_t handle;
+    unsigned int op;              /* WEX_X_SYNC_* */
+    unsigned int arg;             /* WEX_X_SYNC_RELEASE_SEMAPHORE: the count */
+@REPLY
+    obj_handle_t call;
+@END
+
+
+/* WineExplorer X1: the result of an ended x_sync_call (struct wex_x_sync_reply's fields) */
+@REQ(x_sync_result)
+    obj_handle_t call;
+@REPLY
+    unsigned int prev;
+    unsigned int max;
+    unsigned int owned;
+    unsigned int abandoned;
+@END
+
+
 /* WineExplorer X4 (M3): in session 0, a read of a session's process's memory or its token, after the ordinary request
    gave STATUS_NOT_SUPPORTED for the remote handle: the call, then x_process_result */
 @REQ(x_process_call)

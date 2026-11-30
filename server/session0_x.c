@@ -116,6 +116,8 @@ struct x_cached
     unsigned int              type;
     unsigned long long        ref;
     struct wex_x_granted      granted;     /* OPEN's body */
+    unsigned int              status;      /* X1, SYNC: its status (a failure is not run again either) */
+    struct wex_x_sync_reply   sync;        /* X1, SYNC: its body */
     int                       created;     /* OPEN: it created the object (X5's reply says so again) */
     struct object            *give_back;   /* TRY: the object taken */
     const struct x_kind_ops  *ops;
@@ -504,6 +506,11 @@ static int x_cache_replay( struct x_conn *conn, const struct wex_x_header *req )
     LIST_FOR_EACH_ENTRY( c, &conn->peer->cached, struct x_cached, entry )
     {
         if (c->call != req->call || c->type != req->type) continue;
+        if (req->type == WEX_X_SYNC)  /* X1: an operation is never done twice */
+        {
+            x_reply( conn, req, c->status, c->ref, c->status ? NULL : &c->sync, c->status ? 0 : sizeof(c->sync) );
+            return 1;
+        }
         if (req->type == WEX_X_OPEN)
         {
             /* X5: the kind's part of the reply (and its descriptor) made again from the reference's object */
@@ -1225,9 +1232,42 @@ static void x_serve( struct x_conn *conn, const struct wex_x_header *hdr, const 
     /* the holder's low-water mark: replies to calls below it arrived */
     x_cache_ack( conn->peer, hdr->status );
     /* a TRY or an OPEN sent again after a relink: its success again, never a second acquisition or reference */
-    if ((hdr->type == WEX_X_TRY || hdr->type == WEX_X_OPEN) && x_cache_replay( conn, hdr )) return;
+    if ((hdr->type == WEX_X_TRY || hdr->type == WEX_X_OPEN || hdr->type == WEX_X_SYNC) && x_cache_replay( conn, hdr ))
+        return;
     switch (hdr->type)
     {
+    case WEX_X_SYNC:  /* X1: an event's, mutex's or semaphore's operation, for the rights in the entry */
+    {
+        struct wex_x_sync_req sreq;
+        struct wex_x_sync_reply sreply;
+        struct x_cached *c;
+
+        if (size != sizeof(sreq) || hdr->desc_size)
+        {
+            x_reply( conn, hdr, STATUS_INVALID_PARAMETER, hdr->ref, NULL, 0 );
+            return;
+        }
+        memcpy( &sreq, body, sizeof(sreq) );
+        if (!(ref = x_ref_lookup( conn->peer, hdr->ref )))
+        {
+            x_reply( conn, hdr, STATUS_INVALID_HANDLE, hdr->ref, NULL, 0 );
+            return;
+        }
+        status = x_sync_serve( conn->peer, ref->obj, ref->access, &sreq, &sreply );
+        /* kept until the low-water mark passes it, so a resend after a relink gets this answer again */
+        x_cache_add( conn->peer, hdr, ref->id, NULL, 0, NULL, NULL );
+        if (!list_empty( &conn->peer->cached ))
+        {
+            c = LIST_ENTRY( list_tail( &conn->peer->cached ), struct x_cached, entry );
+            if (c->call == hdr->call && c->type == WEX_X_SYNC)
+            {
+                c->status = status;
+                c->sync = sreply;
+            }
+        }
+        x_reply( conn, hdr, status, ref->id, status ? NULL : &sreply, status ? 0 : sizeof(sreply) );
+        return;
+    }
     case WEX_X_OPEN:
         x_serve_open( conn, hdr, body, size );
         return;
