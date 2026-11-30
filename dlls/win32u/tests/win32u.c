@@ -1983,6 +1983,14 @@ static void test_NtUserGetPointerInfoList( BOOL mouse_in_pointer_enabled )
 
     ok( pointer_count == 1, "got pointer_count %u\n", pointer_count );
     ok( entry_count == 1, "got entry_count %u\n", entry_count );
+
+    /* a NULL buffer asks for the counts */
+    entry_count = pointer_count = 0;
+    ret = NtUserGetPointerInfoList( 1, PT_POINTER, 0, 0, sizeof(POINTER_INFO), &entry_count, &pointer_count, NULL );
+    ok( ret, "NtUserGetPointerInfoList failed, error %lu\n", GetLastError() );
+    ok( pointer_count == 1, "got pointer_count %u\n", pointer_count );
+    ok( entry_count == 1, "got entry_count %u\n", entry_count );
+
     ok( pointer_info[0].pointerType == PT_MOUSE, "got pointerType %lu\n", pointer_info[0].pointerType );
     ok( pointer_info[0].pointerId == 1, "got pointerId %u\n", pointer_info[0].pointerId );
     ok( !!pointer_info[0].frameId, "got frameId %u\n", pointer_info[0].frameId );
