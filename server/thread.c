@@ -60,6 +60,7 @@
 #include "user.h"
 #include "security.h"
 #include "sysrun.h"
+#include "session0.h"
 
 
 /* thread queues */
@@ -81,6 +82,7 @@ struct thread_wait
     struct remote_owner     remote;     /* the remote waiter's identity */
     remote_wait_done_fn     remote_done;/* called once when the remote wait is satisfied */
     void                   *remote_ctx;
+    int                     x_holder;   /* WineExplorer X1: a wait on a session's remote wait call (x_wait_route) */
     struct wait_queue_entry queues[1];
 };
 
@@ -1120,6 +1122,7 @@ static int wait_on( const union select_op *select_op, unsigned int count, struct
     wait->when = when;
     wait->abandoned = 0;
     wait->remote_done = NULL;
+    wait->x_holder = 0;
     current->wait = wait;
 
     for (i = 0, entry = wait->queues; i < count; i++, entry++)
@@ -1151,6 +1154,26 @@ static int wait_on_handles( const union select_op *select_op, unsigned int count
     for (i = 0; i < count; i++)
         if (!(objects[i] = get_handle_obj( current->process, handles[i], SYNCHRONIZE, NULL )))
             break;
+
+    /* WineExplorer X1: in a session, a wait on stand-ins for session 0's objects is a wait on one remote wait call */
+    if (i == count && session0_client)
+    {
+        unsigned int error;
+        struct object *route = x_wait_route( objects, count, handles, select_op->op == SELECT_WAIT_ALL, flags, &error );
+
+        if (route || error)
+        {
+            while (i > 0) release_object( objects[--i] );
+            if (!route)
+            {
+                set_error( error );
+                return 0;
+            }
+            if ((ret = wait_on( select_op, 1, &route, flags, when ))) current->wait->x_holder = 1;
+            release_object( route );
+            return ret;
+        }
+    }
 
     if (i == count) ret = wait_on( select_op, count, objects, flags, when );
 
@@ -1203,10 +1226,13 @@ static int check_wait( struct thread *thread )
 
     if ((ret = check_wait_objects( wait )) != -1) return ret;
 
-    if ((wait->flags & SELECT_ALERTABLE) && !list_empty(&thread->user_apc)) return STATUS_USER_APC;
-    if (wait->when >= 0 && wait->when <= current_time) return STATUS_TIMEOUT;
-    if (wait->when < 0 && -wait->when <= monotonic_time) return STATUS_TIMEOUT;
-    return -1;
+    if ((wait->flags & SELECT_ALERTABLE) && !list_empty(&thread->user_apc)) ret = STATUS_USER_APC;
+    else if (wait->when >= 0 && wait->when <= current_time) ret = STATUS_TIMEOUT;
+    else if (wait->when < 0 && -wait->when <= monotonic_time) ret = STATUS_TIMEOUT;
+    else return -1;
+    /* WineExplorer X1: a remote wait call is cancelled first; session 0's answer decides (the grant wins) */
+    if (wait->x_holder && !x_wait_decided( wait->queues[0].obj, ret )) return -1;
+    return ret;
 }
 
 /* send the wakeup signal to a thread */
@@ -1297,6 +1323,8 @@ static void thread_timeout( void *ptr )
     wait->user = NULL;
     if (thread->wait != wait) return; /* not the top-level wait, ignore it */
     if (is_thread_suspended( thread )) return;  /* suspended, ignore it */
+    /* WineExplorer X1: a remote wait call is cancelled first; session 0's answer ends the wait */
+    if (wait->x_holder && !x_wait_decided( wait->queues[0].obj, STATUS_TIMEOUT )) return;
 
     if (debug_level) fprintf( stderr, "%04x: *wakeup* signaled=TIMEOUT\n", thread->id );
     end_wait( thread, STATUS_TIMEOUT );
@@ -1733,6 +1761,7 @@ void kill_thread( struct thread *thread, int violent_death )
     }
     kill_console_processes( thread, 0 );
     abandon_mutexes( thread );
+    if (session0_client) x_thread_end( thread );  /* WineExplorer X1: its remote waits and mutexes */
     signal_sync( thread->sync );
     if (violent_death) send_thread_signal( thread, SIGQUIT );
     cleanup_thread( thread );
