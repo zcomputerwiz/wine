@@ -750,13 +750,25 @@ BOOL WINAPI WTSQueryUserToken(ULONG session_id, PHANDLE token)
     }
 
     /* WineExplorer: in session 0 of the system tier the caller's own token is a service's (SYSTEM's) token, and a
-     * service asking for the user's token would start its "user" process with service rights. No user token can be
-     * had there yet, so give Windows' answer for a session without a logged-on user. */
+     * service asking for the user's token must never start its "user" process with service rights. Session 0's
+     * server builds the user's limited token from its own records (B216 step 2) for a caller holding SeTcbPrivilege;
+     * otherwise Windows' answers: 1314 without the privilege, 1008 for a session without a logged-on user. */
     if (ProcessIdToSessionId( GetCurrentProcessId(), &own_session ) && !own_session)
     {
-        *token = NULL;
-        SetLastError(ERROR_NO_TOKEN);
-        return FALSE;
+        NTSTATUS status;
+        HANDLE handle = NULL;
+
+        SERVER_START_REQ(get_session_user_token)
+        {
+            req->session = session_id;
+            req->access = TOKEN_ALL_ACCESS;
+            status = wine_server_call(req);
+            handle = wine_server_ptr_handle(reply->token);
+        }
+        SERVER_END_REQ;
+        *token = status ? NULL : handle;
+        if (status) SetLastError(status == STATUS_NO_TOKEN ? ERROR_NO_TOKEN : RtlNtStatusToDosError(status));
+        return !status;
     }
 
     return DuplicateHandle(GetCurrentProcess(), GetCurrentProcessToken(),

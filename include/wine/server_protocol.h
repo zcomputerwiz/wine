@@ -3014,6 +3014,24 @@ struct get_session0_sessions_reply
 };
 
 
+/* WineExplorer system tier (B216 step 2, WTSQueryUserToken in session 0): session 0's limited token for the user of
+   a linked session, built from session 0's own account records; the caller must be in session 0 and hold
+   SeTcbPrivilege */
+struct get_session_user_token_request
+{
+    struct request_header __header;
+    unsigned int session;
+    unsigned int access;
+    char __pad_20[4];
+};
+struct get_session_user_token_reply
+{
+    struct reply_header __header;
+    obj_handle_t token;
+    char __pad_12[4];
+};
+
+
 /* WineExplorer (H3): the class of a service's caller, decided by the server (token_caller_class, WEX_CALLER_* of
    wine/wex_caller.h): the client of the connection of a pipe server end, or a token */
 struct get_caller_class_request
@@ -7046,6 +7064,7 @@ enum request
     REQ_get_registry_channel,
     REQ_get_session0_use,
     REQ_get_session0_sessions,
+    REQ_get_session_user_token,
     REQ_get_caller_class,
     REQ_accounts_forward,
     REQ_accounts_result,
@@ -7399,6 +7418,7 @@ union generic_request
     struct get_registry_channel_request get_registry_channel_request;
     struct get_session0_use_request get_session0_use_request;
     struct get_session0_sessions_request get_session0_sessions_request;
+    struct get_session_user_token_request get_session_user_token_request;
     struct get_caller_class_request get_caller_class_request;
     struct accounts_forward_request accounts_forward_request;
     struct accounts_result_request accounts_result_request;
@@ -7750,6 +7770,7 @@ union generic_reply
     struct get_registry_channel_reply get_registry_channel_reply;
     struct get_session0_use_reply get_session0_use_reply;
     struct get_session0_sessions_reply get_session0_sessions_reply;
+    struct get_session_user_token_reply get_session_user_token_reply;
     struct get_caller_class_reply get_caller_class_reply;
     struct accounts_forward_reply accounts_forward_reply;
     struct accounts_result_reply accounts_result_reply;
@@ -7988,6 +8009,6 @@ union generic_reply
     struct set_thread_io_priority_reply set_thread_io_priority_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1007
+#define SERVER_PROTOCOL_VERSION 1008
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
