@@ -407,8 +407,13 @@ static HRESULT WINAPI vec_get_Size( IVector_JumpListItem *iface, UINT32 *value )
 static HRESULT WINAPI vec_GetView( IVector_JumpListItem *iface, IVectorView_JumpListItem **value )
 {
     struct jvec *impl = impl_from_IVector_JumpListItem( iface );
+    HRESULT hr;
 
-    return jump_list_item_vector_create( FALSE, impl->items, impl->count, (void **)value );
+    /* the vector is agile: another thread's Append may reallocate the items while they are copied */
+    EnterCriticalSection( &impl->cs );
+    hr = jump_list_item_vector_create( FALSE, impl->items, impl->count, (void **)value );
+    LeaveCriticalSection( &impl->cs );
+    return hr;
 }
 
 static HRESULT WINAPI vec_IndexOf( IVector_JumpListItem *iface, IJumpListItem *element, UINT32 *index, boolean *found )
@@ -450,15 +455,24 @@ static HRESULT WINAPI vec_RemoveAt( IVector_JumpListItem *iface, UINT32 index )
 static HRESULT WINAPI vec_Append( IVector_JumpListItem *iface, IJumpListItem *value )
 {
     struct jvec *impl = impl_from_IVector_JumpListItem( iface );
+    HRESULT hr;
 
-    return jvec_insert( impl, impl->count, value );
+    /* the count is read under the (recursive) lock that the insertion takes again */
+    EnterCriticalSection( &impl->cs );
+    hr = jvec_insert( impl, impl->count, value );
+    LeaveCriticalSection( &impl->cs );
+    return hr;
 }
 
 static HRESULT WINAPI vec_RemoveAtEnd( IVector_JumpListItem *iface )
 {
     struct jvec *impl = impl_from_IVector_JumpListItem( iface );
+    HRESULT hr;
 
-    return jvec_remove( impl, impl->count ? impl->count - 1 : 0 );
+    EnterCriticalSection( &impl->cs );
+    hr = jvec_remove( impl, impl->count ? impl->count - 1 : 0 );
+    LeaveCriticalSection( &impl->cs );
+    return hr;
 }
 
 static HRESULT WINAPI vec_Clear( IVector_JumpListItem *iface )

@@ -114,7 +114,7 @@ static HRESULT WINAPI item_get_Kind( IJumpListItem *iface, JumpListItemKind *val
 
 static HRESULT WINAPI item_get_Arguments( IJumpListItem *iface, HSTRING *value )
 {
-    return WindowsDuplicateString( impl_from_IJumpListItem( iface )->arguments, value );
+    return agile_string_get( &impl_from_IJumpListItem( iface )->arguments, value );
 }
 
 static HRESULT WINAPI item_get_RemovedByUser( IJumpListItem *iface, boolean *value )
@@ -125,18 +125,12 @@ static HRESULT WINAPI item_get_RemovedByUser( IJumpListItem *iface, boolean *val
 
 static HRESULT item_set_string( struct jump_list_item *impl, HSTRING *field, HSTRING value )
 {
-    HSTRING copy;
-    HRESULT hr;
-
-    if (FAILED(hr = WindowsDuplicateString( value, &copy ))) return hr;
-    WindowsDeleteString( *field );
-    *field = copy;
-    return S_OK;
+    return agile_string_set( field, value );
 }
 
 static HRESULT WINAPI item_get_Description( IJumpListItem *iface, HSTRING *value )
 {
-    return WindowsDuplicateString( impl_from_IJumpListItem( iface )->description, value );
+    return agile_string_get( &impl_from_IJumpListItem( iface )->description, value );
 }
 
 static HRESULT WINAPI item_put_Description( IJumpListItem *iface, HSTRING value )
@@ -147,7 +141,7 @@ static HRESULT WINAPI item_put_Description( IJumpListItem *iface, HSTRING value 
 
 static HRESULT WINAPI item_get_DisplayName( IJumpListItem *iface, HSTRING *value )
 {
-    return WindowsDuplicateString( impl_from_IJumpListItem( iface )->display_name, value );
+    return agile_string_get( &impl_from_IJumpListItem( iface )->display_name, value );
 }
 
 static HRESULT WINAPI item_put_DisplayName( IJumpListItem *iface, HSTRING value )
@@ -158,7 +152,7 @@ static HRESULT WINAPI item_put_DisplayName( IJumpListItem *iface, HSTRING value 
 
 static HRESULT WINAPI item_get_GroupName( IJumpListItem *iface, HSTRING *value )
 {
-    return WindowsDuplicateString( impl_from_IJumpListItem( iface )->group_name, value );
+    return agile_string_get( &impl_from_IJumpListItem( iface )->group_name, value );
 }
 
 static HRESULT WINAPI item_put_GroupName( IJumpListItem *iface, HSTRING value )

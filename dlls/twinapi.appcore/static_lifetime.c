@@ -113,8 +113,8 @@ static HRESULT WINAPI map_Lookup( void *iface, HSTRING key, IInspectable **value
     EnterCriticalSection( &map_cs );
     if ((i = find_entry( key )) >= 0)
     {
-        *value = map_entries[i].value;
-        IInspectable_AddRef( *value );
+        /* a NULL value is legal */
+        if ((*value = map_entries[i].value)) IInspectable_AddRef( *value );
     }
     LeaveCriticalSection( &map_cs );
     return i >= 0 ? S_OK : E_BOUNDS;
@@ -141,8 +141,11 @@ static HRESULT WINAPI map_GetView( void *iface, void **view )
     return E_NOTIMPL;
 }
 
+/* The values that a change replaced or removed are released after the lock is left, when the map no longer holds
+ * them: their destructors may use the map. */
 static HRESULT WINAPI map_Insert( void *iface, HSTRING key, IInspectable *value, boolean *replaced )
 {
+    IInspectable *old = NULL;
     HRESULT hr = S_OK;
     int i;
 
@@ -151,11 +154,10 @@ static HRESULT WINAPI map_Insert( void *iface, HSTRING key, IInspectable *value,
     EnterCriticalSection( &map_cs );
     if ((i = find_entry( key )) >= 0)
     {
-        IInspectable *old = map_entries[i].value;
-
-        IInspectable_AddRef( value );
+        old = map_entries[i].value;
+        /* a NULL value is legal */
+        if (value) IInspectable_AddRef( value );
         map_entries[i].value = value;
-        IInspectable_Release( old );
         *replaced = TRUE;
     }
     else
@@ -174,18 +176,20 @@ static HRESULT WINAPI map_Insert( void *iface, HSTRING key, IInspectable *value,
         }
         if (SUCCEEDED( hr ) && SUCCEEDED( hr = WindowsDuplicateString( key, &map_entries[map_count].key ) ))
         {
-            IInspectable_AddRef( value );
+            if (value) IInspectable_AddRef( value );
             map_entries[map_count].value = value;
             map_count++;
         }
         *replaced = FALSE;
     }
     LeaveCriticalSection( &map_cs );
+    if (old) IInspectable_Release( old );
     return hr;
 }
 
 static HRESULT WINAPI map_Remove( void *iface, HSTRING key )
 {
+    IInspectable *old = NULL;
     HRESULT hr = E_BOUNDS;
     int i;
 
@@ -193,25 +197,33 @@ static HRESULT WINAPI map_Remove( void *iface, HSTRING key )
     if ((i = find_entry( key )) >= 0)
     {
         WindowsDeleteString( map_entries[i].key );
-        IInspectable_Release( map_entries[i].value );
+        old = map_entries[i].value;
         memmove( &map_entries[i], &map_entries[i + 1], (map_count - i - 1) * sizeof(*map_entries) );
         map_count--;
         hr = S_OK;
     }
     LeaveCriticalSection( &map_cs );
+    if (old) IInspectable_Release( old );
     return hr;
 }
 
 static HRESULT WINAPI map_Clear( void *iface )
 {
+    struct map_entry *entries;
+    UINT32 count, i;
+
     EnterCriticalSection( &map_cs );
-    while (map_count)
-    {
-        map_count--;
-        WindowsDeleteString( map_entries[map_count].key );
-        IInspectable_Release( map_entries[map_count].value );
-    }
+    entries = map_entries;
+    count = map_count;
+    map_entries = NULL;
+    map_count = map_capacity = 0;
     LeaveCriticalSection( &map_cs );
+    for (i = 0; i < count; ++i)
+    {
+        WindowsDeleteString( entries[i].key );
+        if (entries[i].value) IInspectable_Release( entries[i].value );
+    }
+    free( entries );
     return S_OK;
 }
 
