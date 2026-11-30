@@ -37,6 +37,11 @@ import "windows.ui.windowmanagement.idl";
 import "windows.ui.viewmanagement.idl";
 import "windows.ui.text.idl";
 import "windows.ui.applicationsettings.idl";
+import "windows.devices.haptics.idl";
+
+namespace Windows.Devices.Haptics {
+    runtimeclass InputHapticsManager;
+}
 
 namespace Windows.UI.ApplicationSettings {
     runtimeclass AccountsSettingsPane;

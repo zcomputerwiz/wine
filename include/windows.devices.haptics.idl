@@ -24,10 +24,32 @@ import "inspectable.idl";
 import "windows.foundation.idl";
 
 namespace Windows.Devices.Haptics {
+    typedef enum HapticDeviceType HapticDeviceType;
+    typedef struct HapticsControllerOverrideToken HapticsControllerOverrideToken;
+
+    interface IInputHapticsManager;
+    interface IInputHapticsManagerStatics;
     interface ISimpleHapticsControllerFeedback;
     interface ISimpleHapticsController;
+    runtimeclass InputHapticsManager;
     runtimeclass SimpleHapticsControllerFeedback;
     runtimeclass SimpleHapticsController;
+
+    [contract(Windows.Foundation.UniversalApiContract, 19.0)]
+    enum HapticDeviceType
+    {
+        None     = 0,
+        Generic  = 1,
+        Pen      = 2,
+        Touchpad = 3,
+        Mouse    = 4
+    };
+
+    [contract(Windows.Foundation.UniversalApiContract, 19.0)]
+    struct HapticsControllerOverrideToken
+    {
+        INT64 Value;
+    };
 
     declare {
         interface Windows.Foundation.Collections.IIterator<Windows.Devices.Haptics.SimpleHapticsController *>;
@@ -72,6 +94,57 @@ namespace Windows.Devices.Haptics {
         HRESULT SendHapticFeedbackForPlayCount([in] Windows.Devices.Haptics.SimpleHapticsControllerFeedback *feedback,
                                                [in] DOUBLE intensity, [in] INT32 count,
                                                [in] Windows.Foundation.TimeSpan interval);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 19.0),
+        exclusiveto(Windows.Devices.Haptics.InputHapticsManager),
+        uuid(040e91df-bb3a-507c-9e25-a2d2c685b2e5)
+    ]
+    interface IInputHapticsManager : IInspectable
+    {
+        [propget] HRESULT ThreadId([out, retval] UINT32 *value);
+        [propget] HRESULT CurrentHapticsControllerDeviceType([out, retval] Windows.Devices.Haptics.HapticDeviceType *value);
+        [propget] HRESULT CurrentHapticsController([out, retval] Windows.Devices.Haptics.SimpleHapticsController **value);
+        [overload("TrySendHapticWaveform")]
+        HRESULT TrySendHapticWaveform([in] UINT16 waveform, [in] UINT16 fallback, [out, retval] boolean *result);
+        [overload("TrySendHapticWaveform")]
+        HRESULT TrySendHapticWaveformWithIntensity([in] UINT16 waveform, [in] UINT16 fallback, [in] DOUBLE intensity,
+                                                   [out, retval] boolean *result);
+        HRESULT TrySendHapticWaveformForDuration([in] UINT16 waveform, [in] UINT16 fallback, [in] DOUBLE intensity,
+                                                 [in] Windows.Foundation.TimeSpan duration, [out, retval] boolean *result);
+        HRESULT TrySendHapticWaveformForPlayCount([in] UINT16 waveform, [in] UINT16 fallback, [in] DOUBLE intensity,
+                                                  [in] INT32 count, [in] Windows.Foundation.TimeSpan interval,
+                                                  [out, retval] boolean *result);
+        HRESULT TryStopFeedback([out, retval] boolean *result);
+        HRESULT SetOverrideHapticsController([in] Windows.Devices.Haptics.HapticDeviceType type,
+                                             [in] Windows.Devices.Haptics.SimpleHapticsController *controller,
+                                             [out, retval] Windows.Devices.Haptics.HapticsControllerOverrideToken *result);
+        HRESULT ClearOverrideHapticsController([in] Windows.Devices.Haptics.HapticsControllerOverrideToken token);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 19.0),
+        exclusiveto(Windows.Devices.Haptics.InputHapticsManager),
+        uuid(7bb40f77-e187-5322-844e-aa58223c281a)
+    ]
+    interface IInputHapticsManagerStatics : IInspectable
+    {
+        HRESULT IsSupported([out, retval] boolean *result);
+        HRESULT IsHapticDevicePresent([out, retval] boolean *result);
+        HRESULT GetForCurrentThread([out, retval] Windows.Devices.Haptics.InputHapticsManager **result);
+        HRESULT TryGetForThread([in] UINT32 thread_id, [out, retval] Windows.Devices.Haptics.InputHapticsManager **result);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 19.0),
+        marshaling_behavior(agile),
+        static(Windows.Devices.Haptics.IInputHapticsManagerStatics, Windows.Foundation.UniversalApiContract, 19.0),
+        threading(both)
+    ]
+    runtimeclass InputHapticsManager
+    {
+        [default] interface Windows.Devices.Haptics.IInputHapticsManager;
     }
 
     [

@@ -17,6 +17,9 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+/* so that the GUIDs of InputHapticsManager (UniversalApiContract 19) are defined here too; the same value is in
+ * haptics.c and tests/haptics.c: change all three together */
+#define WINDOWS_FOUNDATION_UNIVERSALAPICONTRACT_VERSION 0x130000
 #include "initguid.h"
 #include "private.h"
 
@@ -73,6 +76,9 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
 
     if (!wcscmp( buffer, RuntimeClass_Windows_UI_Text_FontWeights ))
         IActivationFactory_QueryInterface( fontweights_factory, &IID_IActivationFactory, (void **)factory );
+
+    if (!wcscmp( buffer, L"Windows.Devices.Haptics.InputHapticsManager" ))
+        IActivationFactory_QueryInterface( input_haptics_manager_factory, &IID_IActivationFactory, (void **)factory );
 
     if (!wcscmp( buffer, L"Windows.UI.Composition.Compositor" ))
         IActivationFactory_QueryInterface( compositor_stub_factory, &IID_IActivationFactory, (void **)factory );
