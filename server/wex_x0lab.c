@@ -537,6 +537,24 @@ static void lab_command( struct lab_client *client, char *line )
         batch_start( client, batch, args.nowait );
         return;
     }
+    else if (!strcmp( verb, "x1" ) && args.words >= 2)
+    {
+        /* X1's hooks (session 0): x1 delay MS | x1 lastref on|off | x1 waits */
+        extern unsigned int x1lab_reply_delay_ms, x1lab_waits_served;
+        extern int x1lab_lastref;
+
+        if (!strcmp( args.word[1], "delay" ) && args.words == 3)
+            x1lab_reply_delay_ms = strtoul( args.word[2], NULL, 0 );
+        else if (!strcmp( args.word[1], "lastref" ) && args.words == 3)
+            x1lab_lastref = !strcmp( args.word[2], "on" );
+        else if (strcmp( args.word[1], "waits" ))
+        {
+            lab_reply( client, "status=c000000d\n" );
+            return;
+        }
+        snprintf( text, sizeof(text), "status=0 delay=%u lastref=%d waits=%u\n", x1lab_reply_delay_ms,
+                  x1lab_lastref, x1lab_waits_served );
+    }
     else if (!strcmp( verb, "reftoken" ))
     {
         /* session 0: what it made of the newest reference's description: sy=1 when SYSTEM still grants (an enabled
