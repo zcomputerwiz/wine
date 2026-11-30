@@ -645,11 +645,17 @@ BOOL dcomp_window_on_helper_thread(HWND window)
     return dcomp_helper && GetWindowThreadProcessId(window, NULL) == GetWindowThreadProcessId(dcomp_helper, NULL);
 }
 
-/* Only the window's own thread can destroy it. */
+/* Only the window's own thread can destroy it, so another thread posts it WM_CLOSE and does not wait. Waiting in
+ * SendMessage would let the releasing thread handle the messages other threads send to it, and run the application's
+ * window procedures inside a swapchain release: Notepad's UI thread released a swapchain while it tore its menu flyouts
+ * down, and the WM_SETCURSOR its text box forwarded re-entered the Windows App SDK's input code, which fail-fasts
+ * (WineExplorer KNOWN_BUGS B169; on Windows no such window of another thread is involved). Nothing needs the window gone
+ * before the release goes on: the swapchain removed its property from it and its target's sink list first, so a repaint
+ * that reaches it before the close finds no swapchain. */
 void dcomp_destroy_window(HWND window)
 {
     if (GetWindowThreadProcessId(window, NULL) == GetCurrentThreadId()) DestroyWindow(window);
-    else SendMessageW(window, WM_CLOSE, 0, 0);
+    else PostMessageW(window, WM_CLOSE, 0, 0);
 }
 
 static HRESULT STDMETHODCALLTYPE dxgi_factory_CreateSwapChainForComposition(IWineDXGIFactory *iface,
