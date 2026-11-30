@@ -678,9 +678,10 @@ struct x_pwait
 
 static unsigned int x_low_water( struct x_peer *peer );
 
-/* X1's lab hooks, set only by the lab build's control socket (wex_x0lab.c, "x1 ..."; 0 otherwise, as X0's x_set_defer): a decided wait's reply held this long (to race it); after a wait's reply the
- * peer's references to its objects go (R2: an object whose last reference goes then survived wake_up); the WAITs
- * served (a kernel APC sends no second one) */
+/* X1's lab hooks, set only by the lab build's control socket (wex_x0lab.c, "x1 ..."; 0 otherwise, as X0's
+ * x_set_defer): a decided wait's reply held this long (to race it); after a wait's reply the peer's references to its
+ * objects go (R2: an object whose last reference goes then survived wake_up); the WAITs served (a kernel APC sends no
+ * second one) */
 unsigned int x1lab_reply_delay_ms;
 int x1lab_lastref;
 unsigned int x1lab_waits_served;
