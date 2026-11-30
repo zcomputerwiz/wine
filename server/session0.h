@@ -65,13 +65,15 @@ extern void session0_client_exit(void);
 /* T5.2, a user's server (session0.c): a stream socket bridged to the named pipe of session 0 for the token, or
  * -1 with the error set */
 struct token;
-extern int session0_open_pipe( struct token *token, const WCHAR *name, data_size_t len );
+extern int session0_open_pipe( struct token *token, const WCHAR *name, data_size_t len, unsigned int access,
+                               unsigned int *granted );
 extern unsigned int session0_wait_pipe( struct token *token, const WCHAR *name, data_size_t len );
 extern unsigned int pipe_bridge_query( const WCHAR *name, data_size_t len, uid_t uid, int session );
 /* T5.2, session 0 (named_pipe.c): connect a session's opener to a pipe here over sock (owned from now on);
  * client_pid: the opener's process id, unique across servers (R6), or 0; lease: the serial of the lease of its block */
 extern unsigned int pipe_bridge_accept( struct token *token, const WCHAR *name, data_size_t len, int sock,
-                                        uid_t uid, int session, unsigned int client_pid, unsigned int lease );
+                                        uid_t uid, int session, unsigned int client_pid, unsigned int lease,
+                                        unsigned int access, unsigned int *granted );
 /* X0: a token from a description received on the link of the peer of account uid and session; NULL with *status set
  * (session0.c, docs/SESSION0_CROSS_SERVER.md, condition 1) */
 extern struct token *link_bound_token( uid_t uid, unsigned int session, const void *desc, data_size_t size,
