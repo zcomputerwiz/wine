@@ -709,6 +709,7 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     const PS_ATTRIBUTE *handles_attr = NULL, *jobs_attr = NULL;
     data_size_t handles_size, jobs_size;
     obj_handle_t *handles, *jobs;
+    BOOL is_protected = !!(process_flags & PROCESS_CREATE_FLAGS_PROTECTED_PROCESS);
 
     if (thread_flags & THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER)
     {
@@ -747,6 +748,10 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
         case PS_ATTRIBUTE_MACHINE_TYPE:
             machine = ps_attr->Attributes[i].Value;
             break;
+        case PS_ATTRIBUTE_PROTECTION_LEVEL:
+            /* PS_PROTECTION: the low three bits are the type, 0 for an unprotected process */
+            if (ps_attr->Attributes[i].Value & 7) is_protected = TRUE;
+            break;
         default:
             if (ps_attr->Attributes[i].Attribute & PS_ATTRIBUTE_INPUT)
                 FIXME( "unhandled input attribute %lx\n", ps_attr->Attributes[i].Attribute );
@@ -763,7 +768,8 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     InitializeObjectAttributes( &attr, &path, OBJ_CASE_INSENSITIVE, 0, 0 );
     if ((status = get_pe_file_info( &attr, &nt_name, &unix_name, &file_handle, &pe_info )))
     {
-        if (status == STATUS_INVALID_IMAGE_NOT_MZ && !fork_and_exec( &attr, unix_name, unixdir, params ))
+        if (status == STATUS_INVALID_IMAGE_NOT_MZ && !is_protected &&
+            !fork_and_exec( &attr, unix_name, unixdir, params ))
         {
             *process_handle_ptr = *thread_handle_ptr = 0;
             memset( info, 0, sizeof(*info) );
@@ -771,6 +777,14 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
             free( nt_name.Buffer );
             return STATUS_SUCCESS;
         }
+        goto done;
+    }
+    if (is_protected)
+    {
+        /* Wine verifies no image signatures, so no image can be started as a
+         * protected process; fail the way Windows fails for an unsigned image. */
+        WARN( "protected process requested for %s\n", debugstr_us( &nt_name ) );
+        status = STATUS_INVALID_IMAGE_HASH;
         goto done;
     }
     if (!machine)
@@ -1120,43 +1134,57 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
         {
             PROCESS_BASIC_INFORMATION pbi;
             const ULONG_PTR affinity_mask = get_system_affinity_mask();
+            BOOL wow64 = FALSE, deleting = FALSE;
 
-            if (size >= sizeof(PROCESS_BASIC_INFORMATION))
-            {
-                if (!info) ret = STATUS_ACCESS_VIOLATION;
-                else
-                {
-                    SERVER_START_REQ(get_process_info)
-                    {
-                        req->handle = wine_server_obj_handle( handle );
-                        if ((ret = wine_server_call( req )) == STATUS_SUCCESS)
-                        {
-                            pbi.ExitStatus = reply->exit_code;
-                            pbi.PebBaseAddress = wine_server_get_ptr( reply->peb );
-                            pbi.AffinityMask = reply->affinity & affinity_mask;
-                            pbi.BasePriority = reply->base_priority;
-                            pbi.UniqueProcessId = reply->pid;
-                            pbi.InheritedFromUniqueProcessId = reply->ppid;
-                            if (is_old_wow64())
-                            {
-                                if (!is_machine_64bit( reply->machine ))
-                                    pbi.PebBaseAddress = (PEB *)((char *)pbi.PebBaseAddress + 0x1000);
-                                else
-                                    pbi.PebBaseAddress = NULL;
-                            }
-                        }
-                    }
-                    SERVER_END_REQ;
+            /* Windows accepts exactly the basic or the extended size, ignores the
+             * extended structure's Size member on input, and leaves the buffer and
+             * the returned length untouched for any other size. */
+            if (size != sizeof(PROCESS_BASIC_INFORMATION) &&
+                size != sizeof(PROCESS_EXTENDED_BASIC_INFORMATION))
+                return STATUS_INFO_LENGTH_MISMATCH;
 
-                    memcpy( info, &pbi, sizeof(PROCESS_BASIC_INFORMATION) );
-                    len = sizeof(PROCESS_BASIC_INFORMATION);
-                }
-                if (size > sizeof(PROCESS_BASIC_INFORMATION)) ret = STATUS_INFO_LENGTH_MISMATCH;
-            }
+            if (!info) ret = STATUS_ACCESS_VIOLATION;
             else
             {
-                len = sizeof(PROCESS_BASIC_INFORMATION);
-                ret = STATUS_INFO_LENGTH_MISMATCH;
+                SERVER_START_REQ(get_process_info)
+                {
+                    req->handle = wine_server_obj_handle( handle );
+                    if ((ret = wine_server_call( req )) == STATUS_SUCCESS)
+                    {
+                        pbi.ExitStatus = reply->exit_code;
+                        pbi.PebBaseAddress = wine_server_get_ptr( reply->peb );
+                        pbi.AffinityMask = reply->affinity & affinity_mask;
+                        pbi.BasePriority = reply->base_priority;
+                        pbi.UniqueProcessId = reply->pid;
+                        pbi.InheritedFromUniqueProcessId = reply->ppid;
+                        if (is_old_wow64())
+                        {
+                            if (!is_machine_64bit( reply->machine ))
+                                pbi.PebBaseAddress = (PEB *)((char *)pbi.PebBaseAddress + 0x1000);
+                            else
+                                pbi.PebBaseAddress = NULL;
+                        }
+                        wow64 = !is_machine_64bit( reply->machine ) && is_machine_64bit( native_machine );
+                        deleting = reply->end_time != 0;
+                    }
+                }
+                SERVER_END_REQ;
+
+                if (size == sizeof(PROCESS_EXTENDED_BASIC_INFORMATION))
+                {
+                    PROCESS_EXTENDED_BASIC_INFORMATION *ext = info;
+
+                    if (!ret)
+                    {
+                        ext->Size = sizeof(*ext);
+                        ext->BasicInfo = pbi;
+                        ext->Flags = 0;
+                        ext->IsWow64Process = wow64;
+                        ext->IsProcessDeleting = deleting;
+                    }
+                }
+                else memcpy( info, &pbi, sizeof(PROCESS_BASIC_INFORMATION) );
+                len = size;
             }
         }
         break;
