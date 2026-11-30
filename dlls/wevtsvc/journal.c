@@ -455,19 +455,28 @@ static const char *record_cursor( const struct evt_record *rec )
 /* the newest journal-sourced record of the logs the bridge writes: its cursor is where the bridge goes on */
 static void find_last_cursor(void)
 {
-    static const WCHAR *names[] = { L"System", L"Application", L"Linux" };
+    /* only logs standard users cannot write, and only rows the bridge may write there: a client's ReportEvent with
+     * the magic in its data (Application grants interactive users write) is never taken for a cursor (the review).
+     * Application's coredump rows are left out: an older cursor then replays a few entries, at least once */
+    static const struct { const WCHAR *name; DWORD id; } logs[] =
+        { { L"System", WEXJ_LOG_SYSTEM }, { L"Linux", WEXJ_LOG_LINUX } };
     DWORD best_time = 0, i;
 
-    for (i = 0; i < ARRAY_SIZE(names); i++)
+    for (i = 0; i < ARRAY_SIZE(logs); i++)
     {
-        struct evt_log *log = store_get_log( names[i], TRUE );
+        struct evt_log *log = store_get_log( logs[i].name, TRUE );
         struct evt_record *rec;
         const char *cursor;
 
         if (!log) continue;
         LIST_FOR_EACH_ENTRY_REV( rec, &log->records, struct evt_record, entry )
         {
+            const EVENTLOGRECORD *r = (const EVENTLOGRECORD *)rec->data;
+            const WCHAR *source = (const WCHAR *)(r + 1);
+
             if (!(cursor = record_cursor( rec )) || !*cursor) continue;
+            if (rec->size <= sizeof(*r) || !wmemchr( source, 0, (rec->size - sizeof(*r)) / sizeof(WCHAR) ) ||
+                !bridge_may_write( logs[i].id, source, r->EventID )) continue;
             if (((const EVENTLOGRECORD *)rec->data)->TimeWritten >= best_time)
             {
                 best_time = ((const EVENTLOGRECORD *)rec->data)->TimeWritten;

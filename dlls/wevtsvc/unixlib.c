@@ -26,6 +26,7 @@
 
 #include <errno.h>
 #include <poll.h>
+#include <pwd.h>
 #include <stdarg.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -81,9 +82,24 @@ static NTSTATUS journal_connect( void *args )
 {
     struct journal_connect_params *params = args;
     int fd = connect_to( WEXJ_SOCKET );
+#ifdef SO_PEERCRED
+    struct ucred cred;
+    socklen_t len = sizeof(cred);
+    struct passwd *pw;
+#endif
 
     params->fd = -1;
     if (fd < 0) return STATUS_PIPE_NOT_AVAILABLE;
+#ifdef SO_PEERCRED
+    /* the bridge's own account (or root, which could plant any socket anyway): nothing else may write System's
+     * service and disk rows (the review) */
+    if (getsockopt( fd, SOL_SOCKET, SO_PEERCRED, &cred, &len ) || len != sizeof(cred) ||
+        (cred.uid && (!(pw = getpwnam( WEXJ_ACCOUNT )) || pw->pw_uid != cred.uid)))
+    {
+        close( fd );
+        return STATUS_ACCESS_DENIED;
+    }
+#endif
     params->fd = fd;
     return STATUS_SUCCESS;
 }

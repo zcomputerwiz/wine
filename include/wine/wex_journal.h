@@ -36,6 +36,7 @@
 #define __WINE_WEX_JOURNAL_H
 
 #define WEXJ_SOCKET        "/run/wineexplorer-journal/events"
+#define WEXJ_ACCOUNT       "wexjournal"   /* the bridge's account: the service talks to no other peer (or root) */
 #define WEXJ_MAGIC         0x4a584557  /* "WEXJ" */
 #define WEXJ_VERSION       1
 #define WEXJ_MAX_FRAME     65536
