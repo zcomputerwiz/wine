@@ -1063,7 +1063,53 @@ static void test_IPropertyValueStatics(void)
     hr = IPropertyValue_GetUInt8Array(value, &count, &ptr_byte);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
 
+    /* A receive array: each call returns a copy that the caller frees */
+    {
+        BYTE *ptr_byte2 = NULL;
+
+        hr = IPropertyValue_GetUInt8Array(value, &count, &ptr_byte2);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ok(count == 1, "Got count %u.\n", count);
+        ok(ptr_byte2 && ptr_byte2 != ptr_byte, "Got the same array %p.\n", ptr_byte2);
+        ok(ptr_byte2 && ptr_byte2[0] == byte, "Got %#x.\n", ptr_byte2 ? ptr_byte2[0] : 0);
+        CoTaskMemFree(ptr_byte2);
+        CoTaskMemFree(ptr_byte);
+    }
+
     IPropertyValue_Release(value);
+
+    /* The strings of a string array are the caller's, and the array keeps its own */
+    {
+        HSTRING strings[2], *got = NULL, *got2 = NULL;
+        UINT32 n = 0, n2 = 0, i;
+        INT32 order = 1;
+
+        WindowsCreateString(L"one", 3, &strings[0]);
+        WindowsCreateString(L"two", 3, &strings[1]);
+        hr = IPropertyValueStatics_CreateStringArray(statics, 2, strings, &inspectable);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        hr = IInspectable_QueryInterface(inspectable, &IID_IPropertyValue, (void **)&value);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        IInspectable_Release(inspectable);
+        hr = IPropertyValue_GetStringArray(value, &n, &got);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ok(n == 2, "Got count %u.\n", n);
+        for (i = 0; i < n; ++i) WindowsDeleteString(got[i]);
+        CoTaskMemFree(got);
+        hr = IPropertyValue_GetStringArray(value, &n2, &got2);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ok(n2 == 2, "Got count %u.\n", n2);
+        if (n2 == 2)
+        {
+            WindowsCompareStringOrdinal(got2[1], strings[1], &order);
+            ok(!order, "Got %s.\n", debugstr_hstring(got2[1]));
+        }
+        for (i = 0; i < n2; ++i) WindowsDeleteString(got2[i]);
+        CoTaskMemFree(got2);
+        IPropertyValue_Release(value);
+        WindowsDeleteString(strings[0]);
+        WindowsDeleteString(strings[1]);
+    }
 
     /* PropertyType_Empty */
     hr = IPropertyValueStatics_CreateEmpty(statics, NULL);
@@ -1644,6 +1690,101 @@ done:
     RoUninitialize();
 }
 
+/* GetMany writes at most items_size pairs and moves on; a NULL value is a value; Split's views hold disjoint keys */
+static void test_map_iteration(void)
+{
+    static const WCHAR *class_name = RuntimeClass_Windows_Foundation_Collections_PropertySet;
+    static const WCHAR *names[] = {L"a", L"b", L"c"};
+    IIterator_IKeyValuePair_HSTRING_IInspectable *iterator;
+    IIterable_IKeyValuePair_HSTRING_IInspectable *iterable;
+    IMapView_HSTRING_IInspectable *view, *first, *second;
+    IKeyValuePair_HSTRING_IInspectable *pairs[2];
+    IActivationFactory *factory;
+    IMap_HSTRING_IInspectable *map;
+    IInspectable *inspectable, *got;
+    UINT32 count, i, size1 = 0, size2 = 0;
+    boolean replaced, in1, in2;
+    HSTRING name, keys[3];
+    HRESULT hr;
+
+    hr = RoInitialize( RO_INIT_MULTITHREADED );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    WindowsCreateString( class_name, wcslen( class_name ), &name );
+    hr = RoGetActivationFactory( name, &IID_IActivationFactory, (void **)&factory );
+    WindowsDeleteString( name );
+    if (hr != S_OK)
+    {
+        win_skip( "PropertySet not registered, hr %#lx.\n", hr );
+        RoUninitialize();
+        return;
+    }
+    hr = IActivationFactory_ActivateInstance( factory, &inspectable );
+    IActivationFactory_Release( factory );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    hr = IInspectable_QueryInterface( inspectable, &IID_IMap_HSTRING_IInspectable, (void **)&map );
+    ok( hr == S_OK, "got %#lx\n", hr );
+
+    for (i = 0; i < 3; ++i)
+    {
+        WindowsCreateString( names[i], 1, &keys[i] );
+        /* every value NULL: legal for IMap<HSTRING, IInspectable> */
+        hr = IMap_HSTRING_IInspectable_Insert( map, keys[i], NULL, &replaced );
+        ok( hr == S_OK, "Insert %u: got %#lx\n", i, hr );
+    }
+    got = (IInspectable *)0xdeadbeef;
+    hr = IMap_HSTRING_IInspectable_Lookup( map, keys[1], &got );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    ok( !got, "got %p\n", got );
+
+    hr = IInspectable_QueryInterface( inspectable, &IID_IIterable_IKeyValuePair_HSTRING_IInspectable, (void **)&iterable );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    hr = IIterable_IKeyValuePair_HSTRING_IInspectable_First( iterable, &iterator );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    count = 0xdeadbeef;
+    hr = IIterator_IKeyValuePair_HSTRING_IInspectable_GetMany( iterator, 2, pairs, &count );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    ok( count == 2, "got count %u\n", count );
+    for (i = 0; i < count && i < 2; ++i) IKeyValuePair_HSTRING_IInspectable_Release( pairs[i] );
+    count = 0xdeadbeef;
+    hr = IIterator_IKeyValuePair_HSTRING_IInspectable_GetMany( iterator, 2, pairs, &count );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    ok( count == 1, "got count %u\n", count );
+    for (i = 0; i < count && i < 2; ++i) IKeyValuePair_HSTRING_IInspectable_Release( pairs[i] );
+    count = 0xdeadbeef;
+    hr = IIterator_IKeyValuePair_HSTRING_IInspectable_GetMany( iterator, 2, pairs, &count );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    ok( count == 0, "got count %u\n", count );
+    IIterator_IKeyValuePair_HSTRING_IInspectable_Release( iterator );
+    IIterable_IKeyValuePair_HSTRING_IInspectable_Release( iterable );
+
+    hr = IMap_HSTRING_IInspectable_GetView( map, &view );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    first = second = NULL;
+    hr = IMapView_HSTRING_IInspectable_Split( view, &first, &second );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    if (first && second)
+    {
+        IMapView_HSTRING_IInspectable_get_Size( first, &size1 );
+        IMapView_HSTRING_IInspectable_get_Size( second, &size2 );
+        ok( size1 + size2 == 3, "got sizes %u and %u\n", size1, size2 );
+        for (i = 0; i < 3; ++i)
+        {
+            in1 = in2 = FALSE;
+            IMapView_HSTRING_IInspectable_HasKey( first, keys[i], &in1 );
+            IMapView_HSTRING_IInspectable_HasKey( second, keys[i], &in2 );
+            ok( in1 != in2, "key %u: in the first view %d, in the second %d\n", i, in1, in2 );
+        }
+    }
+    if (first) IMapView_HSTRING_IInspectable_Release( first );
+    if (second) IMapView_HSTRING_IInspectable_Release( second );
+    IMapView_HSTRING_IInspectable_Release( view );
+
+    for (i = 0; i < 3; ++i) WindowsDeleteString( keys[i] );
+    IMap_HSTRING_IInspectable_Release( map );
+    IInspectable_Release( inspectable );
+    RoUninitialize();
+}
+
 static void test_IPropertySet(void)
 {
     static const WCHAR *class_name = RuntimeClass_Windows_Foundation_Collections_PropertySet;
@@ -2116,5 +2257,6 @@ START_TEST(wintypes)
     test_GuidHelper();
     test_ValueSet();
     test_IPropertySet();
+    test_map_iteration();
     test_DataWriter();
 }
