@@ -27,6 +27,12 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(ui);
 
+BOOL WINAPI DllMain( HINSTANCE instance, DWORD reason, void *reserved )
+{
+    if (reason == DLL_THREAD_DETACH) input_haptics_thread_detach();
+    return TRUE;
+}
+
 HRESULT WINAPI DllGetClassObject( REFCLSID clsid, REFIID riid, void **out )
 {
     FIXME( "clsid %s, riid %s, out %p stub!\n", debugstr_guid(clsid), debugstr_guid(riid), out );

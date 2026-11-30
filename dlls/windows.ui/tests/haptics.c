@@ -104,6 +104,53 @@ static void test_InputHapticsManager( const char *apartment )
     winetest_pop_context();
 }
 
+static IInputHapticsManagerStatics *exit_statics;
+static IInputHapticsManager *exit_manager;
+
+static DWORD WINAPI exit_thread( void *arg )
+{
+    HRESULT hr;
+
+    RoInitialize( RO_INIT_MULTITHREADED );
+    hr = IInputHapticsManagerStatics_GetForCurrentThread( exit_statics, &exit_manager );
+    ok( hr == S_OK && exit_manager, "got hr %#lx, manager %p.\n", hr, exit_manager );
+    RoUninitialize();
+    return 0;
+}
+
+/* a thread that has exited has no manager, also while a caller holds the one it had */
+static void test_exited_thread(void)
+{
+    static const WCHAR *name = L"Windows.Devices.Haptics.InputHapticsManager";
+    IInputHapticsManager *manager = (IInputHapticsManager *)0xdeadbeef;
+    HANDLE thread;
+    HSTRING str;
+    UINT32 tid;
+    DWORD id;
+    HRESULT hr;
+
+    WindowsCreateString( name, wcslen( name ), &str );
+    hr = RoGetActivationFactory( str, &iid_statics, (void **)&exit_statics );
+    WindowsDeleteString( str );
+    if (FAILED( hr ))
+    {
+        win_skip( "InputHapticsManager is not available.\n" );
+        return;
+    }
+    thread = CreateThread( NULL, 0, exit_thread, NULL, 0, &id );
+    WaitForSingleObject( thread, INFINITE );
+    CloseHandle( thread );
+    if (exit_manager)
+    {
+        hr = IInputHapticsManager_get_ThreadId( exit_manager, &tid );
+        ok( hr == S_OK && tid == id, "got hr %#lx, thread %#x.\n", hr, tid );
+    }
+    hr = IInputHapticsManagerStatics_TryGetForThread( exit_statics, id, &manager );
+    ok( hr == S_OK && !manager, "got hr %#lx, manager %p.\n", hr, manager );
+    if (exit_manager) IInputHapticsManager_Release( exit_manager );
+    IInputHapticsManagerStatics_Release( exit_statics );
+}
+
 static DWORD WINAPI sta_thread( void *arg )
 {
     RoInitialize( RO_INIT_SINGLETHREADED );
@@ -121,5 +168,6 @@ START_TEST(haptics)
     thread = CreateThread( NULL, 0, sta_thread, NULL, 0, NULL );
     WaitForSingleObject( thread, INFINITE );
     CloseHandle( thread );
+    test_exited_thread();
     RoUninitialize();
 }
