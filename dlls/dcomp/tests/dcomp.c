@@ -3234,8 +3234,10 @@ static void test_visual_SetTransformObject(void)
     IDCompositionVisual *visual;
     IDCompositionTranslateTransform *translate, *foreign;
     IDXGIDevice *dxgi_device, *dxgi_device2;
+    IDCompositionTarget *target;
     ULONG refcount;
     HRESULT hr;
+    HWND hwnd;
 
     if (!(dxgi_device = create_device(D3D10_CREATE_DEVICE_BGRA_SUPPORT)))
     {
@@ -3285,7 +3287,39 @@ static void test_visual_SetTransformObject(void)
         ok(!refcount, "Device has %lu references left.\n", refcount);
     }
 
-    IDCompositionTranslateTransform_Release(translate);
+    /* The application may release the transform after Commit: the visual keeps using it without a reference */
+    if ((hwnd = create_window()))
+    {
+        hr = IDCompositionDevice_CreateTargetForHwnd(dcomp_device, hwnd, FALSE, &target);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        if (SUCCEEDED(hr))
+        {
+            hr = IDCompositionTarget_SetRoot(target, visual);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            hr = IDCompositionTranslateTransform_SetOffsetX(translate, 10.0f);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            hr = IDCompositionVisual_SetTransformObject(visual, (IDCompositionTransform *)translate);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            hr = IDCompositionDevice_Commit(dcomp_device);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            refcount = IDCompositionTranslateTransform_Release(translate);
+            ok(!refcount, "Transform has %lu references left.\n", refcount);
+            translate = NULL;
+            hr = IDCompositionVisual_SetOffsetX(visual, 1.0f);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            hr = IDCompositionDevice_Commit(dcomp_device);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            hr = IDCompositionVisual_SetTransformObject(visual, NULL);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            hr = IDCompositionDevice_Commit(dcomp_device);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            IDCompositionTarget_SetRoot(target, NULL);
+            IDCompositionTarget_Release(target);
+        }
+        DestroyWindow(hwnd);
+    }
+
+    if (translate) IDCompositionTranslateTransform_Release(translate);
     IDCompositionVisual_Release(visual);
 done:
     refcount = IDCompositionDevice_Release(dcomp_device);

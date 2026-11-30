@@ -72,6 +72,8 @@ static HRESULT dcomp_animation_check_for_property(IDCompositionAnimation *animat
 struct dcomp_transform;
 struct dcomp_animated_float;
 static inline struct dcomp_transform *impl_from_IDCompositionTransform(IDCompositionTransform *iface);
+static void dcomp_transform_hold(IDCompositionTransform *transform);
+static void dcomp_transform_unhold(IDCompositionTransform *transform);
 static float dcomp_animated_float_sample(const struct dcomp_animated_float *prop, LONGLONG now_100ns);
 static SRWLOCK target_registration_lock = SRWLOCK_INIT;
 
@@ -191,6 +193,7 @@ struct dcomp_transform
 {
     IDCompositionTransform IDCompositionTransform_iface;
     LONG refcount;
+    LONG total;     /* the references and the visual states' holds (dcomp_transform_hold) */
     struct dcomp_device *device;
     enum dcomp_transform_type type;
     struct dcomp_animated_float offset_x, offset_y;   /* translate */
@@ -2282,7 +2285,8 @@ static void dcomp_visual_state_cleanup(struct dcomp_visual_state *state)
         IDCompositionAnimation_Release(state->offset_y_animation);
         state->offset_y_animation = NULL;
     }
-    /* transform_obj is not referenced (native parity); just drop the pointer. */
+    /* transform_obj is held, not referenced (native parity) */
+    dcomp_transform_unhold(state->transform_obj);
     state->transform_obj = NULL;
 }
 
@@ -2330,6 +2334,7 @@ static HRESULT dcomp_transform_qi_impl(struct dcomp_transform *t, REFIID iid, vo
 
 static ULONG dcomp_transform_addref_impl(struct dcomp_transform *t)
 {
+    InterlockedIncrement(&t->total);
     return InterlockedIncrement(&t->refcount);
 }
 
@@ -2359,17 +2364,34 @@ static void dcomp_transform_release_animations(struct dcomp_transform *t)
     }
 }
 
+/* A visual's pending and active states hold the transform object they use without a reference (Windows does not add
+ * one: the caller's count stays as it is), so that a transform released after SetTransform and Commit is still there at
+ * the next Commit or redraw. total counts the references and the holds; the object goes when both are gone. A hold is
+ * dropped under the device's lock while the visual still references the device, so the device release here is never
+ * the last one. */
+static void dcomp_transform_drop_total(struct dcomp_transform *t)
+{
+    if (InterlockedDecrement(&t->total)) return;
+    dcomp_transform_release_animations(t);
+    IDCompositionDevice_Release(&t->device->IDCompositionDevice_iface);
+    free(t);
+}
+
+static void dcomp_transform_hold(IDCompositionTransform *transform)
+{
+    if (transform) InterlockedIncrement(&impl_from_IDCompositionTransform(transform)->total);
+}
+
+static void dcomp_transform_unhold(IDCompositionTransform *transform)
+{
+    if (transform) dcomp_transform_drop_total(impl_from_IDCompositionTransform(transform));
+}
+
 static ULONG dcomp_transform_release_impl(struct dcomp_transform *t)
 {
     ULONG refcount = InterlockedDecrement(&t->refcount);
 
-    if (!refcount)
-    {
-        dcomp_transform_release_animations(t);
-        IDCompositionDevice_Release(&t->device->IDCompositionDevice_iface);
-        free(t);
-    }
-
+    dcomp_transform_drop_total(t);
     return refcount;
 }
 
@@ -2784,6 +2806,7 @@ static HRESULT dcomp_transform_create(struct dcomp_device *device, enum dcomp_tr
 
     t->IDCompositionTransform_iface.lpVtbl = vtbl;
     t->refcount = 1;
+    t->total = 1;
     t->device = device;
     t->type = type;
     IDCompositionDevice_AddRef(&device->IDCompositionDevice_iface);
@@ -2805,6 +2828,17 @@ static void dcomp_visual_state_copy(struct dcomp_visual_state *dst, const struct
         IDCompositionAnimation_AddRef(dst->offset_x_animation);
     if (dst->offset_y_animation)
         IDCompositionAnimation_AddRef(dst->offset_y_animation);
+    dcomp_transform_hold(dst->transform_obj);
+}
+
+/* under the device's lock */
+static void dcomp_visual_set_pending_transform_obj(struct dcomp_visual *visual, IDCompositionTransform *transform)
+{
+    IDCompositionTransform *old = visual->pending.transform_obj;
+
+    dcomp_transform_hold(transform);
+    visual->pending.transform_obj = transform;
+    dcomp_transform_unhold(old);
 }
 
 /*
@@ -3123,14 +3157,13 @@ static HRESULT STDMETHODCALLTYPE dcomp_visual_SetTransformObject(IDCompositionVi
             LeaveCriticalSection(&device->cs);
             return E_INVALIDARG;
         }
-        /* Store without referencing (native parity); the caller keeps it
-         * alive. A transform object replaces a plain matrix transform. */
-        visual->pending.transform_obj = transform;
+        /* Held, not referenced (native parity). A transform object replaces a plain matrix transform. */
+        dcomp_visual_set_pending_transform_obj(visual, transform);
         visual->pending.has_transform = FALSE;
     }
     else
     {
-        visual->pending.transform_obj = NULL;
+        dcomp_visual_set_pending_transform_obj(visual, NULL);
         visual->pending.has_transform = FALSE;
     }
     LeaveCriticalSection(&device->cs);
@@ -3150,12 +3183,12 @@ static HRESULT STDMETHODCALLTYPE dcomp_visual_SetTransform_locked(IDCompositionV
         visual->pending.has_transform = TRUE;
         visual->pending.transform = *matrix;
         /* A plain matrix replaces an attached transform object. */
-        visual->pending.transform_obj = NULL;
+        dcomp_visual_set_pending_transform_obj(visual, NULL);
     }
     else
     {
         visual->pending.has_transform = FALSE;
-        visual->pending.transform_obj = NULL;
+        dcomp_visual_set_pending_transform_obj(visual, NULL);
     }
     return S_OK;
 }
