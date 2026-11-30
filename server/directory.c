@@ -289,7 +289,9 @@ int global_bno_name( struct object *root, struct unicode_str name, unsigned int 
     }
     else if (!left.len && obj->name && obj->name->parent == &bno_global_dir->obj)
     {
-        /* here (a local one): its own name, which differs from the caller's last component through a symlink */
+        /* here (a local one): its own name, which differs from the caller's last component through a symlink. The
+         * copy is static: both callers use the leaf at once (the server is single-threaded); a name longer than
+         * MAX_PATH characters is not routed and stays local */
         static WCHAR copy[MAX_PATH];
         data_size_t len;
         const WCHAR *str = get_object_name( obj, &len );
