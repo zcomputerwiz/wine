@@ -688,6 +688,25 @@ static DWORD CALLBACK test_agile_resolve_context(void *arg)
     return 0;
 }
 
+struct agile_ref_create_params
+{
+    IUnknown *obj;
+    IAgileReference *agile_reference;
+    HRESULT hr;
+};
+
+/* creates a delayed-marshal agile reference in an STA and leaves the apartment */
+static DWORD CALLBACK test_agile_ref_create_sta(void *arg)
+{
+    struct agile_ref_create_params *params = arg;
+
+    RoInitialize(RO_INIT_SINGLETHREADED);
+    params->hr = RoGetAgileReference(AGILEREFERENCE_DELAYEDMARSHAL, &IID_IUnknown, params->obj,
+            &params->agile_reference);
+    RoUninitialize();
+    return 0;
+}
+
 static void test_RoGetAgileReference(void)
 {
     struct test_RoGetAgileReference_thread_param param;
@@ -851,6 +870,44 @@ static void test_RoGetAgileReference(void)
         RoUninitialize();
         winetest_pop_context();
     }
+
+    /* A delayed marshal that fails keeps the object: the reference resolves another interface afterwards */
+    hr = RoInitialize(RO_INIT_MULTITHREADED);
+    ok(hr == S_OK, "got hr %#lx.\n", hr);
+    hr = RoGetAgileReference(AGILEREFERENCE_DELAYEDMARSHAL, &IID_IUnknown, &unk_obj.IUnknown_iface, &agile_reference);
+    ok(hr == S_OK, "got hr %#lx.\n", hr);
+    unknown = (IUnknown *)0xdeadbeef;
+    hr = IAgileReference_Resolve(agile_reference, &IID_IActivationFactory, (void **)&unknown);
+    ok(hr == E_NOINTERFACE, "got hr %#lx.\n", hr);
+    ok(!unknown, "got %p.\n", unknown);
+    unknown = NULL;
+    hr = IAgileReference_Resolve(agile_reference, &IID_IUnknown, (void **)&unknown);
+    ok(hr == S_OK, "got hr %#lx.\n", hr);
+    ok(unknown == &unk_obj.IUnknown_iface, "got %p.\n", unknown);
+    if (unknown) IUnknown_Release(unknown);
+    IAgileReference_Release(agile_reference);
+    EXPECT_REF(&unk_obj, 1);
+
+    /* The creating thread's apartment is gone before Resolve */
+    {
+        struct agile_ref_create_params create = {&unk_obj.IUnknown_iface};
+
+        thread = CreateThread(NULL, 0, test_agile_ref_create_sta, &create, 0, NULL);
+        ret = WaitForSingleObject(thread, INFINITE);
+        ok(!ret, "got ret %lu\n", ret);
+        CloseHandle(thread);
+        ok(create.hr == S_OK, "got hr %#lx.\n", create.hr);
+        if (create.agile_reference)
+        {
+            unknown = NULL;
+            hr = IAgileReference_Resolve(create.agile_reference, &IID_IUnknown, (void **)&unknown);
+            todo_wine ok(hr == E_INVALIDARG, "got hr %#lx.\n", hr);
+            ok(!unknown, "got %p.\n", unknown);
+            if (SUCCEEDED(hr) && unknown) IUnknown_Release(unknown);
+            IAgileReference_Release(create.agile_reference);
+        }
+    }
+    RoUninitialize();
 }
 
 static void test_RoGetErrorReportingFlags(void)
