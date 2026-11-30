@@ -33,6 +33,8 @@
 #define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_Foundation_Collections
 #include "windows.foundation.h"
+/* before the headers that import windows.devices.haptics.h */
+#define WIDL_using_Windows_Devices_Haptics
 #define WIDL_using_Windows_System
 #include "windows.system.h"
 #define WIDL_using_Windows_UI
@@ -58,6 +60,7 @@
 #define WIDL_using_Windows_UI_ApplicationSettings
 #include "windows.ui.applicationsettings.h"
 #include "accountssettingspaneinterop.h"
+#include "windows.devices.haptics.h"
 
 extern IActivationFactory *compositor_stub_factory;
 extern HRESULT composition_compositor_create( IInspectable **out );
@@ -87,6 +90,7 @@ extern IActivationFactory *systemnavigation_factory;
 extern IActivationFactory *fontweights_factory;
 extern IActivationFactory *systemnavigation_factory;
 extern IActivationFactory *fontweights_factory;
+extern IActivationFactory *input_haptics_manager_factory;
 
 /* event handler lists (dispatcher.c); the caller's critical section protects the list */
 extern HRESULT ui_handler_add( struct list *list, CRITICAL_SECTION *cs, IUnknown *handler, EventRegistrationToken *token );
