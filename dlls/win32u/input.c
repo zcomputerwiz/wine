@@ -3001,15 +3001,14 @@ static void free_composition_input_sink( struct composition_input_sink *obj )
 /* under composition_input_sink_mutex: the live sink of this handle value, or NULL (a stale entry is dropped) */
 static struct composition_input_sink *find_composition_input_sink( HANDLE handle )
 {
-    struct composition_input_sink *obj;
+    struct composition_input_sink *obj, *next;
 
-    LIST_FOR_EACH_ENTRY( obj, &composition_input_sinks, struct composition_input_sink, entry )
+    LIST_FOR_EACH_ENTRY_SAFE( obj, next, &composition_input_sinks, struct composition_input_sink, entry )
     {
         if (obj->handle != handle) continue;
         if (!NtCompareObjects( obj->keep, handle )) return obj;
-        /* the application closed the sink with NtClose and the value now names something else */
+        /* the application closed the sink with NtClose and the value now names something else, maybe a newer sink */
         free_composition_input_sink( obj );
-        break;
     }
     return NULL;
 }
@@ -3076,11 +3075,12 @@ NTSTATUS WINAPI NtCreateCompositionInputSink( const void *params, HANDLE *sink )
         if ((status = check_composition_input_sink_window( hwnd ))) return status;
     }
 
-    if (!(obj = malloc( sizeof(*obj) ))) return STATUS_NO_MEMORY;
+    if (!(obj = calloc( 1, sizeof(*obj) ))) return STATUS_NO_MEMORY;
     if ((status = NtCreateEvent( &handle, EVENT_ALL_ACCESS, NULL, NotificationEvent, FALSE )) ||
         (status = NtDuplicateObject( NtCurrentProcess(), handle, NtCurrentProcess(), &obj->keep, 0, 0, DUPLICATE_SAME_ACCESS )) ||
         (status = NtAllocateLocallyUniqueId( &obj->luid )))
     {
+        if (obj->keep) NtClose( obj->keep );
         if (handle) NtClose( handle );
         free( obj );
         return status;
@@ -3449,6 +3449,8 @@ void update_pointer_from_msg( POINTER_INPUT_TYPE type, const MSG *msg )
     pointer->info = info;
     pointer->info.pointerType = pointer->type;
     pointer->info.ButtonChangeType = buttons;
+    /* an island's transform holds only while the input is delegated; update_delegated_pointer_from_msg sets it again */
+    pointer->has_transform = FALSE;
 }
 
 /* A thread retrieved a posted pointer message: when the window is the delegate of a sink, the message is delegated input and
