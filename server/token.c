@@ -1965,7 +1965,7 @@ int check_object_access(struct token *token, struct object *obj, unsigned int *a
 {
     struct generic_map mapping;
     struct security_descriptor *sd;
-    unsigned int status;
+    unsigned int status, pipe_instance = 0;
     int res;
 
     if (!token)
@@ -1993,8 +1993,9 @@ int check_object_access(struct token *token, struct object *obj, unsigned int *a
     /* a key without a descriptor is checked against its default one while elevation is enforced */
     sd = obj->sd;
     if (!sd && elevation_enforced() && object_is_registry_key( obj )) sd = obj->ops->get_sd( obj );
-    /* a local pipe client end is checked against its pipe's descriptor (B159) */
-    if (!sd) sd = pipe_client_sd( obj );
+    /* a local pipe client end is checked against its pipe's descriptor (B159), by Windows' client rules (B179):
+     * FILE_CREATE_PIPE_INSTANCE is not checked but granted, SYNCHRONIZE | FILE_READ_ATTRIBUTES always are */
+    if (!sd && (sd = pipe_client_sd( obj ))) *access = pipe_client_request( obj, *access, &pipe_instance );
     if (!sd)
     {
         if (*access & MAXIMUM_ALLOWED) *access = mapping.all;
@@ -2042,6 +2043,7 @@ int check_object_access(struct token *token, struct object *obj, unsigned int *a
           status == STATUS_SUCCESS;
 
     if (!res) set_error( STATUS_ACCESS_DENIED );
+    else *access |= pipe_instance;
     return res;
 }
 

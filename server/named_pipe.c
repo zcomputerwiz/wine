@@ -1844,6 +1844,38 @@ static int named_pipe_link_name( struct object *obj, struct object_name *name, s
     return 1;
 }
 
+/* B179: a client open as Windows checks it against the pipe's descriptor (measured, WineExplorer's
+ * docs/B164_BRIDGED_PIPE_ACCESS.md): the request mapped with the pipe type's file mapping, without
+ * FILE_CREATE_PIPE_INSTANCE (FILE_APPEND_DATA, which GENERIC_WRITE brings: never checked on a client open, yet granted;
+ * a client end cannot make instances), and always with SYNCHRONIZE | FILE_READ_ATTRIBUTES, which every client grant
+ * carries; MAXIMUM_ALLOWED gives what the descriptor grants. The one place of the rule: pipe_client_request shapes a
+ * request on obj (a pipe or a client end) into the access to check, and gives the instance bit to add back once
+ * granted; pipe_client_check (the open) and check_object_access (a client end's handle, B159) both use it */
+unsigned int pipe_client_request( struct object *obj, unsigned int access, unsigned int *instance )
+{
+    unsigned int mapped = map_obj_access( obj, access );
+
+    *instance = (mapped & MAXIMUM_ALLOWED) ? 0 : mapped & FILE_CREATE_PIPE_INSTANCE;
+    return (mapped & ~FILE_CREATE_PIPE_INSTANCE) | SYNCHRONIZE | FILE_READ_ATTRIBUTES;
+}
+
+/* a client open: *granted, the client's grant; token NULL: the caller's */
+static int pipe_client_check( struct token *token, struct named_pipe *pipe, unsigned int access,
+                              unsigned int *granted )
+{
+    const unsigned int base = SYNCHRONIZE | FILE_READ_ATTRIBUTES;
+    unsigned int instance, check = pipe_client_request( &pipe->obj, access, &instance );
+
+    if (!check_object_access( token, &pipe->obj, &check )) return 0;
+    if ((check & base) != base)  /* MAXIMUM_ALLOWED without the base rights */
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        return 0;
+    }
+    *granted = check | instance;
+    return 1;
+}
+
 static struct object *named_pipe_open_file( struct object *obj, unsigned int access,
                                             unsigned int sharing, unsigned int options )
 {
@@ -1862,10 +1894,9 @@ static struct object *named_pipe_open_file( struct object *obj, unsigned int acc
         }
         return pipe_bridge_open_remote( pipe, options );
     }
-    /* the pipe's descriptor decides who may open it (B159): the client end has no descriptor of its own, so the
-     * handle's check (alloc_handle) does not see it */
-    checked = map_obj_access( &pipe->obj, access );
-    if (!check_object_access( NULL, &pipe->obj, &checked )) return NULL;
+    /* the pipe's descriptor decides who may open it (B159, by Windows' client rules since B179): the client end has
+     * no descriptor of its own, so the handle's check (alloc_handle) does not see it */
+    if (!pipe_client_check( NULL, pipe, access, &checked )) return NULL;
     /* B147: an opener impersonating below impersonation level has no context to give the server (Windows refuses
      * any open with it; check_object_access does so only while elevation is enforced) */
     if (token_below_impersonation( current->token ))
