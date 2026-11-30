@@ -7916,6 +7916,6 @@ union generic_reply
     struct set_thread_io_priority_reply set_thread_io_priority_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1003
+#define SERVER_PROTOCOL_VERSION 1004
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
