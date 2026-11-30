@@ -1332,6 +1332,17 @@ static void dump_get_session0_sessions_reply( const struct get_session0_sessions
     dump_varargs_uints( ", sessions=", cur_size );
 }
 
+static void dump_get_session_user_token_request( const struct get_session_user_token_request *req )
+{
+    fprintf( stderr, " session=%08x", req->session );
+    fprintf( stderr, ", access=%08x", req->access );
+}
+
+static void dump_get_session_user_token_reply( const struct get_session_user_token_reply *req )
+{
+    fprintf( stderr, " token=%04x", req->token );
+}
+
 static void dump_get_caller_class_request( const struct get_caller_class_request *req )
 {
     fprintf( stderr, " handle=%04x", req->handle );
@@ -4110,6 +4121,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_get_registry_channel_request,
     (dump_func)dump_get_session0_use_request,
     (dump_func)dump_get_session0_sessions_request,
+    (dump_func)dump_get_session_user_token_request,
     (dump_func)dump_get_caller_class_request,
     (dump_func)dump_accounts_forward_request,
     (dump_func)dump_accounts_result_request,
@@ -4460,6 +4472,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_get_registry_channel_reply,
     (dump_func)dump_get_session0_use_reply,
     (dump_func)dump_get_session0_sessions_reply,
+    (dump_func)dump_get_session_user_token_reply,
     (dump_func)dump_get_caller_class_reply,
     (dump_func)dump_accounts_forward_reply,
     (dump_func)dump_accounts_result_reply,
@@ -4810,6 +4823,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "get_registry_channel",
     "get_session0_use",
     "get_session0_sessions",
+    "get_session_user_token",
     "get_caller_class",
     "accounts_forward",
     "accounts_result",

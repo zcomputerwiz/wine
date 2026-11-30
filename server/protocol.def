@@ -2351,6 +2351,17 @@ struct process_info
 @END
 
 
+/* WineExplorer system tier (B216 step 2, WTSQueryUserToken in session 0): session 0's limited token for the user of
+   a linked session, built from session 0's own account records; the caller must be in session 0 and hold
+   SeTcbPrivilege */
+@REQ(get_session_user_token)
+    unsigned int session;      /* the linked session */
+    unsigned int access;       /* the handle's access */
+@REPLY
+    obj_handle_t token;        /* a primary token bound to the session's link */
+@END
+
+
 /* WineExplorer (H3): the class of a service's caller, decided by the server (token_caller_class, WEX_CALLER_* of
    wine/wex_caller.h): the client of the connection of a pipe server end, or a token */
 @REQ(get_caller_class)

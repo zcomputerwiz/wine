@@ -2108,6 +2108,48 @@ DECL_HANDLER(get_session0_sessions)
     }
 }
 
+/* B216 step 2 (docs/SESSION0_USER_LAUNCH.md): WTSQueryUserToken in session 0. Only a caller of session 0 holding
+ * SeTcbPrivilege (C4: held, enabled or not; tokens bound to a session only) gets the user's limited token, built
+ * from session 0's own records (token_create_session_user, condition (i)), never from the user's server. A session
+ * that is not linked, or an account without a record, gives STATUS_NO_TOKEN (1008), Windows' answer for a session
+ * without a logged-on user. */
+DECL_HANDLER(get_session_user_token)
+{
+    struct session0_socket *link, *found = NULL;
+    struct wex_account account;
+    struct token *token;
+    unsigned int subauth[5], dsub[5], count = 0;
+    uint32_t rids[32];
+
+    if (!session0_server || current->process->session_id)
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        return;
+    }
+    if (!token_holds_privilege( current->process->token, SeTcbPrivilege ))
+    {
+        set_error( STATUS_PRIVILEGE_NOT_HELD );
+        return;
+    }
+    LIST_FOR_EACH_ENTRY( link, &session_links, struct session0_socket, entry )
+        if (link->session_id == req->session && req->session) { found = link; break; }
+    if (!found || !accounts_own_sid( found->peer_uid, subauth ))
+    {
+        set_error( STATUS_NO_TOKEN );
+        return;
+    }
+    if (accounts_own_domain( found->peer_uid, dsub, rids, ARRAY_SIZE(rids), &count ))
+        memcpy( subauth, dsub, sizeof(subauth) );  /* a domain account: its domain SID and recorded groups */
+    else count = 0;
+    if (lookup_account( NULL, found->peer_uid, WEX_ACCOUNT_MAP_V1, &account ) != WEX_ACCOUNT_OK)
+        memset( &account, 0, sizeof(account) );
+    if (!(token = token_create_session_user( subauth, account.administrator, rids, count, found->session_id ))) return;
+    reply->token = alloc_handle( current->process, token, req->access ? req->access : TOKEN_ALL_ACCESS, 0 );
+    release_object( token );
+    fprintf( stderr, "session0: session %u's user token (uid %u) to process %04x\n", found->session_id,
+             (unsigned int)found->peer_uid, current->process->id );
+}
+
 /* a registry channel to session 0 for the calling program, with its primary token */
 DECL_HANDLER(get_registry_channel)
 {

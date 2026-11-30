@@ -117,6 +117,7 @@ DECL_HANDLER(rename_key);
 DECL_HANDLER(get_registry_channel);
 DECL_HANDLER(get_session0_use);
 DECL_HANDLER(get_session0_sessions);
+DECL_HANDLER(get_session_user_token);
 DECL_HANDLER(get_caller_class);
 DECL_HANDLER(accounts_forward);
 DECL_HANDLER(accounts_result);
@@ -467,6 +468,7 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_get_registry_channel,
     (req_handler)req_get_session0_use,
     (req_handler)req_get_session0_sessions,
+    (req_handler)req_get_session_user_token,
     (req_handler)req_get_caller_class,
     (req_handler)req_accounts_forward,
     (req_handler)req_accounts_result,
@@ -1385,6 +1387,11 @@ C_ASSERT( sizeof(struct get_session0_use_reply) == 16 );
 C_ASSERT( sizeof(struct get_session0_sessions_request) == 16 );
 C_ASSERT( offsetof(struct get_session0_sessions_reply, count) == 8 );
 C_ASSERT( sizeof(struct get_session0_sessions_reply) == 16 );
+C_ASSERT( offsetof(struct get_session_user_token_request, session) == 12 );
+C_ASSERT( offsetof(struct get_session_user_token_request, access) == 16 );
+C_ASSERT( sizeof(struct get_session_user_token_request) == 24 );
+C_ASSERT( offsetof(struct get_session_user_token_reply, token) == 8 );
+C_ASSERT( sizeof(struct get_session_user_token_reply) == 16 );
 C_ASSERT( offsetof(struct get_caller_class_request, handle) == 12 );
 C_ASSERT( offsetof(struct get_caller_class_request, is_pipe) == 16 );
 C_ASSERT( sizeof(struct get_caller_class_request) == 24 );
