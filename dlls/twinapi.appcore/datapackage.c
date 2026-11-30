@@ -527,6 +527,8 @@ static HRESULT WINAPI package_remove_Destroyed( IDataPackage *iface, EventRegist
 static HRESULT WINAPI package_SetData( IDataPackage *iface, HSTRING format_id, IInspectable *value )
 {
     TRACE( "iface %p, format_id %s, value %p.\n", iface, debugstr_hstring( format_id ), value );
+    /* measured on Windows 11 */
+    if (!value) return E_POINTER;
     return store_set( impl_from_IDataPackage( iface )->store, format_id, FORMAT_OBJECT, NULL, (IUnknown *)value );
 }
 
@@ -882,7 +884,8 @@ static HRESULT view_get_data( struct package_view *impl, HSTRING format_id, IAsy
 
     if (SUCCEEDED( hr = store_get( impl->store, format_id, &copy ) ))
     {
-        if (copy.kind == FORMAT_OBJECT) IInspectable_AddRef( (object = (IInspectable *)copy.object) );
+        /* SetData accepts a NULL object */
+        if (copy.kind == FORMAT_OBJECT) { if ((object = (IInspectable *)copy.object)) IInspectable_AddRef( object ); }
         else if (copy.kind == FORMAT_STRING) hr = boxed_string_create( copy.string, &object );
         else
         {
@@ -938,10 +941,16 @@ static HRESULT view_get_uri( struct package_view *impl, const WCHAR *format, IAs
     struct format copy;
     HRESULT hr;
 
+    IUriRuntimeClass *uri = NULL;
+
     if (SUCCEEDED( hr = store_get_const( impl->store, format, &copy ) ))
     {
+        /* any object can be stored under the format: ask it for a Uri */
         if (copy.kind != FORMAT_OBJECT) hr = E_NOTIMPL;
-        hr = async_uri_completed( (IUriRuntimeClass *)copy.object, hr, operation );
+        else if (!copy.object) hr = E_INVALIDARG;
+        else hr = IUnknown_QueryInterface( (IUnknown *)copy.object, &IID_IUriRuntimeClass, (void **)&uri );
+        hr = async_uri_completed( uri, hr, operation );
+        if (uri) IUriRuntimeClass_Release( uri );
         format_copy_clear( &copy );
         return hr;
     }

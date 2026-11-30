@@ -98,6 +98,34 @@ void handler_list_snapshot_free( IUnknown **handlers, unsigned int count )
     free( handlers );
 }
 
+/* One lock for every agile object's string properties: the accesses are short, and the old string is deleted after
+ * the lock is left. */
+static SRWLOCK agile_strings_lock = SRWLOCK_INIT;
+
+HRESULT agile_string_get( HSTRING *field, HSTRING *value )
+{
+    HRESULT hr;
+
+    AcquireSRWLockShared( &agile_strings_lock );
+    hr = WindowsDuplicateString( *field, value );
+    ReleaseSRWLockShared( &agile_strings_lock );
+    return hr;
+}
+
+HRESULT agile_string_set( HSTRING *field, HSTRING value )
+{
+    HSTRING copy, old;
+    HRESULT hr;
+
+    if (FAILED(hr = WindowsDuplicateString( value, &copy ))) return hr;
+    AcquireSRWLockExclusive( &agile_strings_lock );
+    old = *field;
+    *field = copy;
+    ReleaseSRWLockExclusive( &agile_strings_lock );
+    WindowsDeleteString( old );
+    return S_OK;
+}
+
 void handler_list_clear( struct list *list )
 {
     struct handler *entry, *next;

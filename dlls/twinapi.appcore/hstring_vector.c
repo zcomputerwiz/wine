@@ -400,8 +400,13 @@ static HRESULT WINAPI vec_get_Size( IVector_HSTRING *iface, UINT32 *value )
 static HRESULT WINAPI vec_GetView( IVector_HSTRING *iface, IVectorView_HSTRING **value )
 {
     struct hvec *impl = impl_from_IVector_HSTRING( iface );
+    HRESULT hr;
 
-    return hstring_vector_create( FALSE, impl->items, impl->count, (void **)value );
+    /* the vector is agile: another thread's Append may reallocate the items while they are copied */
+    EnterCriticalSection( &impl->cs );
+    hr = hstring_vector_create( FALSE, impl->items, impl->count, (void **)value );
+    LeaveCriticalSection( &impl->cs );
+    return hr;
 }
 
 static HRESULT WINAPI vec_IndexOf( IVector_HSTRING *iface, HSTRING element, UINT32 *index, boolean *found )
@@ -439,15 +444,24 @@ static HRESULT WINAPI vec_RemoveAt( IVector_HSTRING *iface, UINT32 index )
 static HRESULT WINAPI vec_Append( IVector_HSTRING *iface, HSTRING value )
 {
     struct hvec *impl = impl_from_IVector_HSTRING( iface );
+    HRESULT hr;
 
-    return hvec_insert( impl, impl->count, value );
+    /* the count is read under the (recursive) lock that the insertion takes again */
+    EnterCriticalSection( &impl->cs );
+    hr = hvec_insert( impl, impl->count, value );
+    LeaveCriticalSection( &impl->cs );
+    return hr;
 }
 
 static HRESULT WINAPI vec_RemoveAtEnd( IVector_HSTRING *iface )
 {
     struct hvec *impl = impl_from_IVector_HSTRING( iface );
+    HRESULT hr;
 
-    return hvec_remove( impl, impl->count ? impl->count - 1 : 0 );
+    EnterCriticalSection( &impl->cs );
+    hr = hvec_remove( impl, impl->count ? impl->count - 1 : 0 );
+    LeaveCriticalSection( &impl->cs );
+    return hr;
 }
 
 static HRESULT WINAPI vec_Clear( IVector_HSTRING *iface )

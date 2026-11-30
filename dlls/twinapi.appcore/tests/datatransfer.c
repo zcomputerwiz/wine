@@ -248,6 +248,14 @@ static void test_DataPackage(void)
     IDataPackagePropertySetView_Release( props_view );
     IDataPackagePropertySet_Release( props );
 
+    /* SetData refuses a NULL object */
+    str = hstr( L"WineNullFormat" );
+    hr = IDataPackage_SetData( package, str, NULL );
+    ok( hr == E_POINTER, "got hr %#lx.\n", hr );
+    hr = IDataPackageView_Contains( view, str, &found );
+    ok( hr == S_OK && !found, "got hr %#lx, found %d.\n", hr, found );
+    WindowsDeleteString( str );
+
     IDataPackageView_Release( view );
     IDataPackage_Release( package );
     IActivationFactory_Release( factory );

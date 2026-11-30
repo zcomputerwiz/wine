@@ -163,18 +163,15 @@ static HRESULT WINAPI capability2_GetTrustLevel( IAppCapability2 *iface, TrustLe
 
 static HRESULT WINAPI capability2_get_DisplayMessage( IAppCapability2 *iface, HSTRING *value )
 {
-    return WindowsDuplicateString( impl_from_IAppCapability2( iface )->display_message, value );
+    return agile_string_get( &impl_from_IAppCapability2( iface )->display_message, value );
 }
 
 static HRESULT WINAPI capability2_put_DisplayMessage( IAppCapability2 *iface, HSTRING value )
 {
     struct app_capability *impl = impl_from_IAppCapability2( iface );
-    HSTRING copy;
     HRESULT hr;
 
-    if (FAILED(hr = WindowsDuplicateString( value, &copy ))) return hr;
-    WindowsDeleteString( impl->display_message );
-    impl->display_message = copy;
+    if (FAILED(hr = agile_string_set( &impl->display_message, value ))) return hr;
     return S_OK;
 }
 

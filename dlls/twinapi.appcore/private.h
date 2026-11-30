@@ -87,6 +87,9 @@ extern HRESULT handler_list_remove( struct list *list, CRITICAL_SECTION *cs, Eve
 extern IUnknown **handler_list_snapshot( struct list *list, CRITICAL_SECTION *cs, unsigned int *count );
 extern void handler_list_snapshot_free( IUnknown **handlers, unsigned int count );
 extern void handler_list_clear( struct list *list );
+/* string properties of agile objects: a get never sees a string that a concurrent put has deleted */
+extern HRESULT agile_string_get( HSTRING *field, HSTRING *value );
+extern HRESULT agile_string_set( HSTRING *field, HSTRING value );
 extern HRESULT dispatch_callback( ICoreDispatcher *dispatcher, void (*callback)( void *context ), void *context );
 extern HRESULT core_view_create( ICoreWindow *window, boolean is_main, ICoreApplicationView **out );
 

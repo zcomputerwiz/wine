@@ -278,19 +278,14 @@ static HRESULT WINAPI application_view_put_IsScreenCaptureEnabled( IApplicationV
 static HRESULT WINAPI application_view_put_Title( IApplicationView *iface, HSTRING value )
 {
     struct application_view *impl = impl_from_IApplicationView( iface );
-    HSTRING copy;
-    HRESULT hr;
 
     TRACE( "iface %p, value %s.\n", iface, debugstr_hstring( value ) );
-    if (FAILED(hr = WindowsDuplicateString( value, &copy ))) return hr;
-    WindowsDeleteString( impl->title );
-    impl->title = copy;
-    return S_OK;
+    return agile_string_set( &impl->title, value );
 }
 
 static HRESULT WINAPI application_view_get_Title( IApplicationView *iface, HSTRING *value )
 {
-    return WindowsDuplicateString( impl_from_IApplicationView( iface )->title, value );
+    return agile_string_get( &impl_from_IApplicationView( iface )->title, value );
 }
 
 static HRESULT WINAPI application_view_get_Id( IApplicationView *iface, INT32 *value )

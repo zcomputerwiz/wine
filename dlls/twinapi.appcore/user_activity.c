@@ -32,13 +32,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
 
 static HRESULT set_string( HSTRING *field, HSTRING value )
 {
-    HSTRING copy;
-    HRESULT hr;
-
-    if (FAILED(hr = WindowsDuplicateString( value, &copy ))) return hr;
-    WindowsDeleteString( *field );
-    *field = copy;
-    return S_OK;
+    return agile_string_set( field, value );
 }
 
 static void set_uri( IUriRuntimeClass **field, IUriRuntimeClass *value )
@@ -277,7 +271,7 @@ static HRESULT WINAPI attr_put_IconUri( IUserActivityAttribution *iface, IUriRun
 
 static HRESULT WINAPI attr_get_AlternateText( IUserActivityAttribution *iface, HSTRING *value )
 {
-    return WindowsDuplicateString( impl_from_IUserActivityAttribution( iface )->alternate_text, value );
+    return agile_string_get( &impl_from_IUserActivityAttribution( iface )->alternate_text, value );
 }
 
 static HRESULT WINAPI attr_put_AlternateText( IUserActivityAttribution *iface, HSTRING value )
@@ -452,7 +446,7 @@ static HRESULT WINAPI visual_GetTrustLevel( IUserActivityVisualElements *iface, 
 
 static HRESULT WINAPI visual_get_DisplayText( IUserActivityVisualElements *iface, HSTRING *value )
 {
-    return WindowsDuplicateString( impl_from_IUserActivityVisualElements( iface )->display_text, value );
+    return agile_string_get( &impl_from_IUserActivityVisualElements( iface )->display_text, value );
 }
 
 static HRESULT WINAPI visual_put_DisplayText( IUserActivityVisualElements *iface, HSTRING value )
@@ -462,7 +456,7 @@ static HRESULT WINAPI visual_put_DisplayText( IUserActivityVisualElements *iface
 
 static HRESULT WINAPI visual_get_Description( IUserActivityVisualElements *iface, HSTRING *value )
 {
-    return WindowsDuplicateString( impl_from_IUserActivityVisualElements( iface )->description, value );
+    return agile_string_get( &impl_from_IUserActivityVisualElements( iface )->description, value );
 }
 
 static HRESULT WINAPI visual_put_Description( IUserActivityVisualElements *iface, HSTRING value )
@@ -544,7 +538,7 @@ DEFINE_IINSPECTABLE( visual2, IUserActivityVisualElements2, struct visual_elemen
 
 static HRESULT WINAPI visual2_get_AttributionDisplayText( IUserActivityVisualElements2 *iface, HSTRING *value )
 {
-    return WindowsDuplicateString( impl_from_IUserActivityVisualElements2( iface )->attribution_text, value );
+    return agile_string_get( &impl_from_IUserActivityVisualElements2( iface )->attribution_text, value );
 }
 
 static HRESULT WINAPI visual2_put_AttributionDisplayText( IUserActivityVisualElements2 *iface, HSTRING value )
@@ -655,7 +649,7 @@ static HRESULT WINAPI session_GetTrustLevel( IUserActivitySession *iface, TrustL
 
 static HRESULT WINAPI session_get_ActivityId( IUserActivitySession *iface, HSTRING *value )
 {
-    return WindowsDuplicateString( impl_from_IUserActivitySession( iface )->activity_id, value );
+    return agile_string_get( &impl_from_IUserActivitySession( iface )->activity_id, value );
 }
 
 static const IUserActivitySessionVtbl session_vtbl =
@@ -811,7 +805,7 @@ static HRESULT WINAPI activity_get_State( IUserActivity *iface, UserActivityStat
 
 static HRESULT WINAPI activity_get_ActivityId( IUserActivity *iface, HSTRING *value )
 {
-    return WindowsDuplicateString( impl_from_IUserActivity( iface )->activity_id, value );
+    return agile_string_get( &impl_from_IUserActivity( iface )->activity_id, value );
 }
 
 static HRESULT WINAPI activity_get_VisualElements( IUserActivity *iface, IUserActivityVisualElements **value )
@@ -835,7 +829,7 @@ static HRESULT WINAPI activity_put_ContentUri( IUserActivity *iface, IUriRuntime
 
 static HRESULT WINAPI activity_get_ContentType( IUserActivity *iface, HSTRING *value )
 {
-    return WindowsDuplicateString( impl_from_IUserActivity( iface )->content_type, value );
+    return agile_string_get( &impl_from_IUserActivity( iface )->content_type, value );
 }
 
 static HRESULT WINAPI activity_put_ContentType( IUserActivity *iface, HSTRING value )

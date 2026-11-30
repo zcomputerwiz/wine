@@ -215,17 +215,15 @@ static HRESULT WINAPI data_transfer_manager_interop_QueryInterface( IDataTransfe
 
     TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
 
-    if (IsEqualGUID( iid, &IID_IUnknown ) ||
-        IsEqualGUID( iid, &IID_IInspectable ) ||
-        IsEqualGUID( iid, &IID_IDataTransferManagerInterop ))
+    if (IsEqualGUID( iid, &IID_IDataTransferManagerInterop ))
     {
         IDataTransferManagerInterop_AddRef( (*out = &impl->IDataTransferManagerInterop_iface) );
         return S_OK;
     }
 
-    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
-    *out = NULL;
-    return E_NOINTERFACE;
+    /* IDataTransferManagerInterop is IUnknown-based: its vtable is no IInspectable, so the object answers the
+     * other interfaces (IInspectable among them) */
+    return IActivationFactory_QueryInterface( &impl->IActivationFactory_iface, iid, out );
 }
 
 static ULONG WINAPI data_transfer_manager_interop_AddRef( IDataTransferManagerInterop *iface )
