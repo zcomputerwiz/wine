@@ -1419,6 +1419,23 @@ HRESULT WINAPI CryptXmlGetSignature( HCRYPTXML handle, const CRYPT_XML_SIGNATURE
     return S_OK;
 }
 
+HRESULT WINAPI CryptXmlGetReference( HCRYPTXML handle, const CRYPT_XML_REFERENCE **ret_ref )
+{
+    struct reference *ref;
+
+    TRACE( "handle %p, ret_ref %p\n", handle, ret_ref );
+
+    if (!handle || !ret_ref) return E_INVALIDARG;
+    if (!(ref = get_ref( handle )))
+    {
+        *ret_ref = NULL;
+        return CRYPT_XML_E_HANDLE;
+    }
+
+    *ret_ref = &ref->ref;
+    return S_OK;
+}
+
 HRESULT WINAPI CryptXmlGetStatus( HCRYPTXML handle, CRYPT_XML_STATUS *status )
 {
     struct object *obj = handle;

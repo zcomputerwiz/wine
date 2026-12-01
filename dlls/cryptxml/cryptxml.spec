@@ -7,7 +7,7 @@
 @ stub CryptXmlFindAlgorithmInfo
 @ stub CryptXmlGetAlgorithmInfo
 @ stdcall CryptXmlGetDocContext(ptr ptr)
-@ stub CryptXmlGetReference
+@ stdcall CryptXmlGetReference(ptr ptr)
 @ stdcall CryptXmlGetSignature(ptr ptr)
 @ stdcall CryptXmlGetStatus(ptr ptr)
 @ stub CryptXmlGetTransforms
