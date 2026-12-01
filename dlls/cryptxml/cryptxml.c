@@ -278,6 +278,107 @@ static HRESULT read_element( IXmlReader *reader, struct heap *heap, struct node 
     return IXmlReader_MoveToElement( reader );
 }
 
+/* Native cryptxml turns a literal CR LF in an attribute value into two spaces, where XML and xmllite (Windows'
+ * too, measured on Windows 11) give one: it does not join the pair into one line end first. In text a CR LF is one
+ * line feed for both. To canonicalize such attributes as native does, the pairs in attribute values become CR CR,
+ * two line ends that xmllite turns into two spaces, before xmllite reads the input; text is left alone. The input
+ * is scanned in code units, 16-bit for UTF-16 and bytes otherwise: CR and LF are single bytes in UTF-8 and in the
+ * other ASCII-compatible encodings. Returns a changed copy in *ret, or NULL when nothing is to change. */
+struct units
+{
+    BYTE  *data;
+    ULONG  count;
+    UINT   width;    /* 1 or 2 */
+    BOOL   big_endian;
+    BYTE  *copy;
+};
+
+static WCHAR unit_at( const struct units *u, ULONG i )
+{
+    const BYTE *p = (u->copy ? u->copy : u->data) + i * u->width;
+    if (u->width == 1) return p[0];
+    return u->big_endian ? (p[0] << 8 | p[1]) : (p[1] << 8 | p[0]);
+}
+
+static BOOL units_match( const struct units *u, ULONG i, const char *str )
+{
+    for (; *str; i++, str++) if (i >= u->count || unit_at( u, i ) != (BYTE)*str) return FALSE;
+    return TRUE;
+}
+
+/* the index after the first occurrence of str at or after i */
+static ULONG units_skip_past( const struct units *u, ULONG i, const char *str )
+{
+    for (; i < u->count; i++) if (units_match( u, i, str )) return i + strlen( str );
+    return u->count;
+}
+
+static BOOL set_unit_cr( struct units *u, ULONG i )
+{
+    BYTE *p;
+
+    if (!u->copy)
+    {
+        if (!(u->copy = malloc( u->count * u->width ))) return FALSE;
+        memcpy( u->copy, u->data, u->count * u->width );
+    }
+    p = u->copy + i * u->width;
+    if (u->width == 1) p[0] = '\r';
+    else if (u->big_endian) { p[0] = 0; p[1] = '\r'; }
+    else { p[0] = '\r'; p[1] = 0; }
+    return TRUE;
+}
+
+static HRESULT native_attribute_line_ends( BYTE *data, ULONG size, BYTE **ret )
+{
+    struct units u = { data, size, 1, FALSE, NULL };
+    ULONG i = 0;
+
+    *ret = NULL;
+    if (size >= 2 && ((data[0] == 0xff && data[1] == 0xfe) || (data[0] == '<' && !data[1])))
+        u.width = 2;
+    else if (size >= 2 && ((data[0] == 0xfe && data[1] == 0xff) || (!data[0] && data[1] == '<')))
+    {
+        u.width = 2;
+        u.big_endian = TRUE;
+    }
+    u.count = size / u.width;
+
+    while (i < u.count)
+    {
+        if (unit_at( &u, i ) != '<')
+        {
+            i++;
+            continue;
+        }
+        if (units_match( &u, i, "<!--" )) i = units_skip_past( &u, i + 4, "-->" );
+        else if (units_match( &u, i, "<![CDATA[" )) i = units_skip_past( &u, i + 9, "]]>" );
+        else if (units_match( &u, i, "<?" )) i = units_skip_past( &u, i + 2, "?>" );
+        else if (units_match( &u, i, "<!" )) i = units_skip_past( &u, i + 2, ">" );
+        else
+        {
+            /* a tag: change the CR LF pairs inside its quoted values */
+            for (i++; i < u.count && unit_at( &u, i ) != '>'; i++)
+            {
+                WCHAR quote = unit_at( &u, i );
+
+                if (quote != '"' && quote != '\'') continue;
+                for (i++; i < u.count && unit_at( &u, i ) != quote; i++)
+                {
+                    if (unit_at( &u, i ) == '\r' && i + 1 < u.count && unit_at( &u, i + 1 ) == '\n' &&
+                        !set_unit_cr( &u, i + 1 ))
+                    {
+                        free( u.copy );
+                        return E_OUTOFMEMORY;
+                    }
+                }
+            }
+        }
+    }
+    *ret = u.copy;
+    return S_OK;
+}
+
 static HRESULT parse_document( struct heap *heap, const CRYPT_XML_BLOB *blob, struct node **ret )
 {
     struct node *doc, *cur, *node;
@@ -285,6 +386,7 @@ static HRESULT parse_document( struct heap *heap, const CRYPT_XML_BLOB *blob, st
     IXmlReader *reader = NULL;
     IStream *stream = NULL;
     XmlNodeType type;
+    BYTE *copy;
     BOOL have_root = FALSE;
     const WCHAR *str;
     UINT len, depth = 0;
@@ -293,7 +395,10 @@ static HRESULT parse_document( struct heap *heap, const CRYPT_XML_BLOB *blob, st
     if (!(doc = heap_alloc( heap, sizeof(*doc) ))) return E_OUTOFMEMORY;
     doc->type = NODE_DOCUMENT;
 
-    if (!(stream = SHCreateMemStream( blob->pbData, blob->cbData ))) return E_OUTOFMEMORY;
+    if (FAILED(hr = native_attribute_line_ends( blob->pbData, blob->cbData, &copy ))) return hr;
+    stream = SHCreateMemStream( copy ? copy : blob->pbData, blob->cbData );  /* the stream has its own copy */
+    free( copy );
+    if (!stream) return E_OUTOFMEMORY;
     if (FAILED(hr = CreateXmlReader( &IID_IXmlReader, (void **)&reader, NULL ))) goto done;
     if (FAILED(hr = IXmlReader_SetProperty( reader, XmlReaderProperty_DtdProcessing, DtdProcessing_Prohibit ))) goto done;
     if (FAILED(hr = IXmlReader_SetInput( reader, (IUnknown *)stream ))) goto done;

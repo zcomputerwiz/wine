@@ -21,6 +21,7 @@
 
 #include "windef.h"
 #include "winbase.h"
+#include "winnls.h"
 #include "cryptxml.h"
 
 #include "wine/test.h"
@@ -1289,6 +1290,39 @@ static const char rv_sigs_16[] =
     "></ds:Signature></r>"
     ;
 
+static const char rv_attr_crlf_native[] =
+    "<r><x Id=\"p\" c=\"a\r\nb\">v</x><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInf"
+    "o><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:Canoni"
+    "calizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"><"
+    "/ds:SignatureMethod><ds:Reference URI=\"#p\"><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xml"
+    "enc#sha256\"></ds:DigestMethod><ds:DigestValue>fmsPOSLqVUAUXVxWqnXHW1qA8VlHUcgi0elDT4/tDUc=</ds:Diges"
+    "tValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>l61tJ0giNCdB2ZFeT/mXYSu6rAanU87tl3dEOttX0mA"
+    "7a5w3F7MUtwuPTLqZeULusYsAqsWZBvUcceAZBj+U85aQNNDLUGAtNIDq+zZHWGaN6wcX5VgBgdX1iVvzNDIE7sTIPIRk0W6Ty+T"
+    "KfirllqHgkfCtH6J4tmvAhUT/Obo=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_attr_crlf_one_space[] =
+    "<r><x Id=\"p\" c=\"a\r\nb\">v</x><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInf"
+    "o><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:Canoni"
+    "calizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"><"
+    "/ds:SignatureMethod><ds:Reference URI=\"#p\"><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xml"
+    "enc#sha256\"></ds:DigestMethod><ds:DigestValue>xs2a/AS/9B67XMa8v6BCihRNUI73SXMRck784Dr1rJk=</ds:Diges"
+    "tValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>ETCPPOcVDVZ4m1pZmkefY9dxdGPMNuEdCdDf8NL99v+"
+    "9rA2TGQI2aJpEC2oU/VANsSZNinU8hZ3wU2P5hTZvCw5CDnzOHkUvHCorhHB7qwFQZQItEoef5TB4NhQMCTNBeJEiinvXd4KFedP"
+    "3uBeKi80sJUpCBfiRkNqXB46z4n8=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_text_crlf[] =
+    "<r><x Id=\"p\">say \"a\r\nb\" and 'c\r\nd'</x><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><d"
+    "s:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\">"
+    "</ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rs"
+    "a-sha256\"></ds:SignatureMethod><ds:Reference URI=\"#p\"><ds:DigestMethod Algorithm=\"http://www.w3.org/"
+    "2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>RfaN5B0OmeLzTIJZqLajkikis7QsKMQ4+PbfdbGHpR4"
+    "=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>u2InTFuc61OkY71szdx8+FdZBy0dUZ2v"
+    "JcWMajiHExNiMO9qM04+F2+GJFxJK23BZ3hIkBJR9RBtzrej9Q/rIQ/tV8WFbVypIQ6CXzgdMjSEJREPD+ISzRAV6zyspFNqogHG"
+    "yQzpIEzfHhAkBjhCuVXLq4esx58e0s5qqe0+eYw=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
 static void test_verify_signature(void)
 {
     static const BYTE signature[] =
@@ -2518,6 +2552,47 @@ static void test_more_negatives(void)
     free( buf );
 }
 
+static void test_attribute_line_ends(void)
+{
+    const CRYPT_XML_DOC_CTXT *ctx;
+    BCRYPT_KEY_HANDLE key;
+    CRYPT_XML_BLOB blob;
+    HCRYPTXML keydoc, doc;
+    WCHAR *xml16;
+    int len;
+    HRESULT hr;
+
+    keydoc = open_rsa_key( &key );
+
+    /* native cryptxml makes a literal CR LF in an attribute value two spaces (XML, and xmllite, make one) */
+    check_single( rv_attr_crlf_native, S_OK, key, NULL, S_OK, 0, SIG_VALID | DIGEST_VALID, 0, INTERNAL | DIGEST_VALID, 0 );
+    check_single( rv_attr_crlf_one_space, S_OK, key, NULL, S_OK, DIGEST_INVALID, SIG_VALID, DIGEST_INVALID, INTERNAL, 0 );
+    /* in text it is one line feed, quote characters in text aside */
+    check_single( rv_text_crlf, S_OK, key, NULL, S_OK, 0, SIG_VALID | DIGEST_VALID, 0, INTERNAL | DIGEST_VALID, 0 );
+
+    /* the same in UTF-16 */
+    len = MultiByteToWideChar( CP_UTF8, 0, rv_attr_crlf_native, -1, NULL, 0 );
+    xml16 = malloc( len * sizeof(WCHAR) );
+    MultiByteToWideChar( CP_UTF8, 0, rv_attr_crlf_native, -1, xml16, len );
+    blob.dwCharset = CRYPT_XML_CHARSET_UTF16LE;
+    blob.cbData = (len - 1) * sizeof(WCHAR);
+    blob.pbData = (BYTE *)xml16;
+    hr = CryptXmlOpenToDecode( NULL, 0, NULL, 0, &blob, &doc );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        hr = CryptXmlGetDocContext( doc, &ctx );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = CryptXmlVerifySignature( ctx->rgpSignature[0]->hSignature, key, 0 );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        check_status2( ctx->rgpSignature[0]->hSignature, 0, SIG_VALID | DIGEST_VALID );
+        CryptXmlClose( doc );
+    }
+    free( xml16 );
+
+    CryptXmlClose( keydoc );
+}
+
 START_TEST(cryptxml)
 {
     test_verify_signature();
@@ -2538,4 +2613,5 @@ START_TEST(cryptxml)
     test_empty_values();
     test_hmac_output_length_format();
     test_more_negatives();
+    test_attribute_line_ends();
 }
