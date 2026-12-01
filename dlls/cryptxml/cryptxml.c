@@ -620,6 +620,44 @@ static HRESULT decode_reference( struct signature *sig, struct node *node, struc
     return S_OK;
 }
 
+static BOOL is_xml_space( WCHAR c )
+{
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+/* Native reads HMACOutputLength as a number: no digits, a sign other than '-' or more than 63 bits fail the decode
+ * with WS_E_INVALID_FORMAT, a negative value or one above 32 bits with WS_E_NUMERIC_OVERFLOW. The value is not
+ * used otherwise: the whole HMAC must match (see verify_signature_value). */
+static HRESULT check_hmac_output_length( struct heap *heap, const struct node *method )
+{
+    const struct node *child;
+    const WCHAR *text, *p;
+    BOOL negative = FALSE, digits = FALSE;
+    UINT64 value = 0;
+
+    for (child = first_element( method ); child; child = next_element( child ))
+        if (is_dsig( child, L"HMACOutputLength" )) break;
+    if (!child) return S_OK;
+    if (!(text = get_text( heap, child ))) return E_OUTOFMEMORY;
+
+    for (p = text; is_xml_space( *p ); p++) ;
+    if (*p == '-')
+    {
+        negative = TRUE;
+        p++;
+    }
+    for (; *p >= '0' && *p <= '9'; p++)
+    {
+        if (value > (UINT64)(INT64_MAX - (*p - '0')) / 10) return WS_E_INVALID_FORMAT;
+        value = value * 10 + (*p - '0');
+        digits = TRUE;
+    }
+    for (; is_xml_space( *p ); p++) ;
+    if (!digits || *p) return WS_E_INVALID_FORMAT;
+    if ((negative && value) || value > 0xffffffff) return WS_E_NUMERIC_OVERFLOW;
+    return S_OK;
+}
+
 static HRESULT decode_signed_info( struct signature *sig, struct node *node )
 {
     struct heap *heap = &sig->doc->heap;
@@ -648,6 +686,7 @@ static HRESULT decode_signed_info( struct signature *sig, struct node *node )
     child = next_element( child );
     if (!is_dsig( child, L"SignatureMethod" )) return WS_E_INVALID_FORMAT;
     if (FAILED(hr = decode_algorithm( child, &info->SignatureMethod, FALSE ))) return hr;
+    if (FAILED(hr = check_hmac_output_length( heap, child ))) return hr;
 
     for (r = next_element( child ); r; r = next_element( r ))
     {
