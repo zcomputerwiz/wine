@@ -794,6 +794,15 @@ static void start_sigkill_timer( struct process *process )
         process_died( process );
 }
 
+/* B216 step 2, the review's N1: handles do not cross servers, so a launch that asks for its own standard handles
+ * (STARTF_USESTDHANDLES: a service reading the child's output through a pipe) or passes an explicit handle list is
+ * refused (STATUS_NOT_SUPPORTED, visible), never started without them. Inherited handles (bInheritHandles) are not
+ * passed either; the child gets its own console or none, as CREATE_NEW_CONSOLE / CREATE_NO_WINDOW give. */
+static int wex_launch_handles_refused( const struct startup_info_data *data, data_size_t handles_size )
+{
+    return handles_size || (data->flags & 0x100 /* STARTF_USESTDHANDLES */);
+}
+
 /* B216 step 2 (session0_xlaunch.c): end a launch's process that never ran (A1, or session 0's epoch ended) */
 void end_launch_process( struct process *process )
 {
@@ -1674,14 +1683,19 @@ DECL_HANDLER(new_process)
     {
         close( socket_fd );
         if (req->debug) set_error( STATUS_ACCESS_DENIED );
+        else if (wex_launch_handles_refused( info->data, req->handles_size ))
+            set_error( STATUS_NOT_SUPPORTED );  /* N1: no handle crosses servers; refused, not dropped */
+        else if (!token_launch_unchanged( token ))
+            set_error( STATUS_ACCESS_DENIED );  /* N2: a restricted or adjusted copy; its restrictions would be lost */
         else x_launch_start( token, token_launch_session( token ), info->data, req->wex_launch, req->wex_file_id,
-                             req->wex_file_size, &reply->handle );
+                             req->wex_file_size, req->wex_file_dev, &reply->handle );
         goto done;
     }
     /* WineExplorer B216 step 2: the session's launcher starts a queued launch; its child gets the session's view (the
      * user server's prefix and Unix variables), checked and given by this server only */
     if ((req->wex_launch & WEX_LAUNCH_SESSION_CHILD) &&
-        !(wex_env_size = x_launch_child_env( req->wex_launch_id, &wex_env )))
+        !(wex_env_size = x_launch_child_env( req->wex_launch_id, req->wex_file_id, req->wex_file_dev,
+                                             req->wex_file_size, &wex_env )))
     {
         close( socket_fd );
         goto done;
@@ -1810,7 +1824,9 @@ DECL_HANDLER(new_process)
     reply->handle = alloc_handle_no_access_check( current->process, process, req->access, params.attr );
     if (wex_env && reply->handle)
     {
-        set_reply_data_ptr( wex_env, min( wex_env_size, get_reply_max_size() ));
+        /* R3: the child is its launch's, the only one (x_launch_child_env refused a second); R1: it fits (checked) */
+        x_launch_child_created( req->wex_launch_id, process );
+        set_reply_data_ptr( wex_env, wex_env_size );
         wex_env = NULL;
     }
 

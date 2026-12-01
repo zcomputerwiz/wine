@@ -1173,6 +1173,7 @@ typedef volatile struct
     unsigned int wex_launch_id;  /* ... WEX_LAUNCH_SESSION_CHILD: the queued launch the session's launcher starts */
     file_pos_t   wex_file_id;    /* ... the image's file index (st_ino) as this side sees it, or 0 */
     file_pos_t   wex_file_size;  /* ... and its size */
+    file_pos_t   wex_file_dev;   /* ... and its device (st_dev) */
     VARARG(objattr,object_attributes);   /* object attributes */
     VARARG(handles,uints,handles_size);  /* handles list */
     VARARG(jobs,uints,jobs_size);        /* jobs list */

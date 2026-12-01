@@ -130,13 +130,17 @@ static int launcher_alive(void)
     return launcher && launcher->running_threads;
 }
 
-/* this server's prefix: the user's own (the server was started by the user's first program) */
+/* this server's prefix: the config dir it opened and serves (config_dir_fd), so the child's view is by construction
+ * the prefix this server is (the reviewer's R5), not an environment variable */
 static const char *session_prefix( char *buf, size_t size )
 {
-    const char *prefix = getenv( "WINEPREFIX" ), *home = getenv( "HOME" );
+    char link[64];
+    ssize_t n;
 
-    if (prefix && prefix[0] == '/') return prefix;
-    if (!home || snprintf( buf, size, "%s/.wine", home ) >= (int)size) return NULL;
+    if (config_dir_fd == -1) return NULL;
+    snprintf( link, sizeof(link), "/proc/self/fd/%d", config_dir_fd );
+    if ((n = readlink( link, buf, size - 1 )) <= 0 || buf[0] != '/') return NULL;
+    buf[n] = 0;
     return buf;
 }
 
@@ -158,15 +162,16 @@ static int launch_env_allowed( const char *var )
 /* new_process with WEX_LAUNCH_SESSION_CHILD (B216 step 2, the reviewer's point 1): only the registered launcher, only
  * for a launch it took; the child's Unix environment from this server's own (its prefix and the session's
  * variables), never the launcher's. The size of the blob (VAR=value\0 ...) in *out, or 0 with the error set. */
-data_size_t x_launch_child_env( unsigned int id, char **out )
+data_size_t x_launch_child_env( unsigned int id, file_pos_t file_id, file_pos_t file_dev, file_pos_t file_size,
+                                char **out )
 {
     extern char **environ;
-    struct launch_entry *e;
+    struct launch_entry *e, *found = NULL;
+    const struct wex_x_launch_req *lreq;
     char prefix_buf[4096], *blob, *p;
     const char *prefix;
     size_t size, n;
     char **v;
-    int found = 0;
 
     *out = NULL;
     if (session0_server || !launcher || launcher != current->process)
@@ -174,15 +179,31 @@ data_size_t x_launch_child_env( unsigned int id, char **out )
         set_error( STATUS_ACCESS_DENIED );
         return 0;
     }
+    /* R3: a launch the launcher took and has not started a child for (one child per launch) */
     LIST_FOR_EACH_ENTRY( e, &launches, struct launch_entry, entry )
-        if (e->id == id && e->state == LAUNCH_TAKEN) { found = 1; break; }
+        if (e->id == id && e->state == LAUNCH_TAKEN && !e->process) { found = e; break; }
     if (!found || !(prefix = session_prefix( prefix_buf, sizeof(prefix_buf) )))
     {
         set_error( STATUS_INVALID_PARAMETER );
         return 0;
     }
+    /* N4: the image the child is made from is the file session 0 named (device, index and size; the shared trees
+     * are the same file in both servers' views) */
+    lreq = found->data;
+    if (lreq->file_id && (lreq->file_id != file_id || lreq->file_dev != file_dev || lreq->file_size != file_size))
+    {
+        fprintf( stderr, "session0: launch %u refused: the image is not the file session 0 named\n", id );
+        set_error( STATUS_OBJECT_NAME_NOT_FOUND );
+        return 0;
+    }
     size = strlen( "WINEPREFIX=" ) + strlen( prefix ) + 1;
     for (v = environ; *v; v++) if (launch_env_allowed( *v )) size += strlen( *v ) + 1;
+    /* R1: the whole environment or none, never cut */
+    if (size > get_reply_max_size())
+    {
+        set_error( STATUS_BUFFER_TOO_SMALL );
+        return 0;
+    }
     if (!(blob = malloc( size ))) return 0;
     p = blob + sprintf( blob, "WINEPREFIX=%s", prefix ) + 1;
     for (v = environ; *v; v++)
@@ -194,6 +215,20 @@ data_size_t x_launch_child_env( unsigned int id, char **out )
     }
     *out = blob;
     return p - blob;
+}
+
+/* R3: new_process made the launch's child: it is recorded on the launch, so set_session_launch_result accepts only it
+ * and a launch that fails or times out (its services.exe gone) ends it */
+void x_launch_child_created( unsigned int id, struct process *process )
+{
+    struct launch_entry *e;
+
+    LIST_FOR_EACH_ENTRY( e, &launches, struct launch_entry, entry )
+        if (e->id == id && e->state == LAUNCH_TAKEN && !e->process)
+        {
+            e->process = (struct process *)grab_object( process );
+            return;
+        }
 }
 
 /* WEX_X_LAUNCH, in a user's server: queued for the service manager (its reply comes when it has answered) */
@@ -428,31 +463,23 @@ DECL_HANDLER(set_session_launch_result)
         launch_fail( found, req->status );
         return;
     }
-    /* the process the service manager says it started: its own child, still suspended (the audit's truth) */
-    if (!(process = get_process_from_id( req->pid )))
-    {
-        launch_fail( found, STATUS_INVALID_CID );
-        set_error( STATUS_INVALID_CID );
-        return;
-    }
-    thread = list_empty( &process->thread_list ) ? NULL :
+    /* R3: the process the service manager says it started must be the one new_process made for this launch (the
+     * audit names that process), its own child, still suspended */
+    process = found->process;
+    thread = !process || list_empty( &process->thread_list ) ? NULL :
              LIST_ENTRY( list_head( &process->thread_list ), struct thread, proc_entry );
-    if (process->parent_id != launcher->id || !thread || thread->suspend <= 0)
+    if (!process || process->id != req->pid || process->parent_id != launcher->id || !thread || thread->suspend <= 0)
     {
-        release_object( process );
-        launch_fail( found, STATUS_ACCESS_DENIED );
+        launch_fail( found, STATUS_ACCESS_DENIED );  /* ends the launch's child, if it made one */
         set_error( STATUS_ACCESS_DENIED );
         return;
     }
     if (!(found->ref = x_issue_process_ref( found->peer, &process->obj,
                                             SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, found->caller )))
     {
-        end_launch_process( process );
-        release_object( process );
         launch_fail( found, STATUS_INSUFFICIENT_RESOURCES );
         return;
     }
-    found->process = process;
     found->tid = thread->id;
     found->state = LAUNCH_STARTED;
     if (found->timeout) remove_timeout_user( found->timeout );

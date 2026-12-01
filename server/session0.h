@@ -98,11 +98,14 @@ extern int x_is_remote_process_handle( obj_handle_t handle );
 struct token;
 struct startup_info_data;
 extern int x_launch_start( struct token *token, unsigned int session, const struct startup_info_data *data,
-                           unsigned int flags, file_pos_t file_id, file_pos_t file_size, obj_handle_t *handle );
+                           unsigned int flags, file_pos_t file_id, file_pos_t file_size, file_pos_t file_dev,
+                           obj_handle_t *handle );
 extern int x_remote_thread_resume( obj_handle_t handle, unsigned int *prev );
 extern int x_is_remote_handle( obj_handle_t handle );
 extern int x_is_launch_process_handle( obj_handle_t handle );
-extern data_size_t x_launch_child_env( unsigned int id, char **out );
+extern data_size_t x_launch_child_env( unsigned int id, file_pos_t file_id, file_pos_t file_dev, file_pos_t file_size,
+                                       char **out );
+extern void x_launch_child_created( unsigned int id, struct process *process );
 extern void x_remote_process_info( struct x_rproc *rproc, struct get_process_info_reply *reply );
 extern const WCHAR *x_remote_process_image( struct x_rproc *rproc, data_size_t *len );
 /* WineExplorer H1: wex_accounts.c */

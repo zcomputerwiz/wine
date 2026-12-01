@@ -661,16 +661,24 @@ static struct launch_caller
 
 static int launch_caller_enter( process_id_t pid )
 {
-    struct launch_caller *c = NULL, *oldest = &launch_callers[0];
+    struct launch_caller *c = NULL, *oldest = NULL;
     unsigned int i;
 
     for (i = 0; i < ARRAY_SIZE(launch_callers); i++)
     {
         if (launch_callers[i].pid == pid) { c = &launch_callers[i]; break; }
-        if (!launch_callers[i].pending && launch_callers[i].minute < oldest->minute) oldest = &launch_callers[i];
+        /* N5: only a slot with nothing pending may be reused (its count would be lost) */
+        if (!launch_callers[i].pending && (!oldest || launch_callers[i].minute < oldest->minute))
+            oldest = &launch_callers[i];
     }
     if (!c)
     {
+        if (!oldest)
+        {
+            fprintf( stderr, "session0: launch refused for process %04x: %u callers have launches pending\n", pid,
+                     (unsigned int)ARRAY_SIZE(launch_callers) );
+            return 0;
+        }
         c = oldest;
         memset( c, 0, sizeof(*c) );
         c->pid = pid;
@@ -819,7 +827,8 @@ static void launch_audit_str( char *out, size_t out_size, const WCHAR *str, data
 /* new_process in session 0 with a token bound to a session's user (token_launch_session): 1 when handled,
  * STATUS_PENDING with the launch in *handle (ntdll waits, then x_launch_result), or the error set */
 int x_launch_start( struct token *token, unsigned int session, const struct startup_info_data *data,
-                    unsigned int flags, file_pos_t file_id, file_pos_t file_size, obj_handle_t *handle )
+                    unsigned int flags, file_pos_t file_id, file_pos_t file_size, file_pos_t file_dev,
+                    obj_handle_t *handle )
 {
     struct token *caller = current->process->token;
     const char *strings = (const char *)(data + 1);
@@ -865,6 +874,7 @@ int x_launch_start( struct token *token, unsigned int session, const struct star
     lreq.caller_pid = current->process->id;
     lreq.file_id = file_id;
     lreq.file_size = file_size;
+    lreq.file_dev = file_dev;
     lreq.image_len = data->imagepath_len;
     lreq.cmdline_len = data->cmdline_len;
     lreq.cwd_len = data->curdir_len;
