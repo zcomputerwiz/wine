@@ -310,6 +310,38 @@ static NTSTATUS start_launch( const struct wex_x_launch_req *req, const char *st
     return status;
 }
 
+/* the audit's Event Log side (section 7; the journal side is session 0's log): every launch, started or refused, under
+ * the source "WineExplorer Session 0" (wine.inf, ids 9100 and 9101 in wevtsvc's messages); the image in full, the
+ * command line shortened to 256 characters (command lines can carry secrets) */
+static void audit_launch( const struct wex_x_launch_req *req, const char *strings, const WCHAR *user, NTSTATUS status )
+{
+    static HANDLE source;
+    WCHAR caller[16], session[16], image[MAX_PATH], cmdline[257], result[16];
+    const WCHAR *inserts[6];
+    DWORD own = 0;
+    size_t n;
+
+    if (!source && !(source = RegisterEventSourceW( NULL, L"WineExplorer Session 0" ))) return;
+    ProcessIdToSessionId( GetCurrentProcessId(), &own );
+    swprintf( caller, ARRAY_SIZE(caller), L"%04x", req->caller_pid );
+    swprintf( session, ARRAY_SIZE(session), L"%lu", own );
+    n = min( req->image_len / sizeof(WCHAR), ARRAY_SIZE(image) - 1 );
+    memcpy( image, strings, n * sizeof(WCHAR) );
+    image[n] = 0;
+    n = min( req->cmdline_len / sizeof(WCHAR), ARRAY_SIZE(cmdline) - 1 );
+    memcpy( cmdline, strings + req->image_len, n * sizeof(WCHAR) );
+    cmdline[n] = 0;
+    swprintf( result, ARRAY_SIZE(result), L"0x%08lx", status );
+    inserts[0] = caller;
+    inserts[1] = session;
+    inserts[2] = user[0] ? user : L"?";
+    inserts[3] = image;
+    inserts[4] = cmdline;
+    inserts[5] = result;
+    ReportEventW( source, status ? EVENTLOG_WARNING_TYPE : EVENTLOG_INFORMATION_TYPE, 0,
+                  status ? 9101 : 9100, NULL, 6, 0, inserts, NULL );
+}
+
 /* take one launch and answer it; FALSE when none waits */
 static BOOL collect_one( char *buf )
 {
@@ -350,7 +382,11 @@ static BOOL collect_one( char *buf )
     if (size < sizeof(*req) || size > total ||
         (size_t)req->image_len + req->cmdline_len + req->cwd_len != size - sizeof(*req))
         status = STATUS_INVALID_PARAMETER;
-    else status = start_launch( req, buf + sizeof(*req), user, prefix, id, token, &pid );
+    else
+    {
+        status = start_launch( req, buf + sizeof(*req), user, prefix, id, token, &pid );
+        audit_launch( req, buf + sizeof(*req), user, status );
+    }
     CloseHandle( token );
     SERVER_START_REQ( set_session_launch_result )
     {

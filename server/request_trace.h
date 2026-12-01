@@ -77,6 +77,7 @@ static void dump_new_process_request( const struct new_process_request *req )
     fprintf( stderr, ", wex_launch_id=%08x", req->wex_launch_id );
     dump_uint64( ", wex_file_id=", &req->wex_file_id );
     dump_uint64( ", wex_file_size=", &req->wex_file_size );
+    dump_uint64( ", wex_file_dev=", &req->wex_file_dev );
     dump_varargs_object_attributes( ", objattr=", cur_size );
     dump_varargs_uints( ", handles=", min( cur_size, req->handles_size ));
     dump_varargs_uints( ", jobs=", min( cur_size, req->jobs_size ));

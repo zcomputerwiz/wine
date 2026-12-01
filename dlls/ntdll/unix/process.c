@@ -403,33 +403,37 @@ static BOOL is_unix_console_handle( HANDLE handle )
  */
 /* WineExplorer B216 step 2: a launch's child gets the session's Unix environment, as its server gave it (the user's
  * prefix and the session's variables: VAR=value\0 ...), never its creator's (the session's launcher runs with the
- * machine root's view); only Wine's own loader variables are kept from here. In the forked child, before exec. */
-static void apply_session_env( const char *blob, size_t size )
+ * machine root's view); only Wine's own loader variables (and WINEDEBUG, if given) are kept from here. Built in the
+ * parent before fork (R2: nothing may allocate in the forked child of a multithreaded process); the child only
+ * assigns environ. The strings stay those of environ, winedebug and blob, alive until the spawn is done. */
+/* the room for it; the server refuses a longer one (STATUS_BUFFER_TOO_SMALL), never cuts it (R1) */
+#define SESSION_ENV_MAX 32768
+
+static char **build_session_envp( const char *blob, size_t size, char *winedebug )
 {
-    static char *empty[] = { NULL };
     extern char **environ;
-    char **keep, **v;
+    char **envp, **v;
     const char *p;
-    size_t n = 0, i = 0;
+    size_t n = 2, i = 0;
 
     for (v = environ; *v; v++) n++;
-    if (!(keep = malloc( (n + 1) * sizeof(*keep) ))) _exit(1);
+    for (p = blob; p < blob + size && *p; p += strlen( p ) + 1) n++;
+    if (!(envp = malloc( n * sizeof(*envp) ))) return NULL;
     for (v = environ; *v; v++)
-        if ((!strncmp( *v, "WINE", 4 ) && strncmp( *v, "WINEPREFIX=", 11 )) || !strncmp( *v, "LD_LIBRARY_PATH=", 16 ))
-            keep[i++] = *v;
-    keep[i] = NULL;
-    environ = empty;
-    for (i = 0; keep[i]; i++) putenv( keep[i] );
-    for (p = blob; p < blob + size && *p; p += strlen( p ) + 1)
     {
-        char *copy = strdup( p );
-        if (copy) putenv( copy );
+        if (winedebug && !strncmp( *v, "WINEDEBUG=", 10 )) continue;
+        if ((!strncmp( *v, "WINE", 4 ) && strncmp( *v, "WINEPREFIX=", 11 )) || !strncmp( *v, "LD_LIBRARY_PATH=", 16 ))
+            envp[i++] = *v;
     }
+    if (winedebug) envp[i++] = winedebug;
+    for (p = blob; p < blob + size && *p; p += strlen( p ) + 1) envp[i++] = (char *)p;
+    envp[i] = NULL;
+    return envp;
 }
 
 static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int socketfd,
                                int unixdir, char *winedebug, const struct pe_image_info *pe_info, BOOL drop_group,
-                               const char *session_env, size_t session_env_size )
+                               char **session_envp )
 {
     NTSTATUS status = STATUS_SUCCESS;
     int stdin_fd = -1, stdout_fd = -1;
@@ -462,8 +466,12 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
             if (stdin_fd != -1 && stdin_fd != 0) close( stdin_fd );
             if (stdout_fd != -1 && stdout_fd != 1) close( stdout_fd );
 
-            if (session_env) apply_session_env( session_env, session_env_size );
-            if (winedebug) putenv( winedebug );
+            if (session_envp)
+            {
+                extern char **environ;
+                environ = session_envp;  /* built before fork, WINEDEBUG included (R2) */
+            }
+            else if (winedebug) putenv( winedebug );
             if (!sysrun_prepare_child( drop_group )) _exit(1);
             if (unixdir != -1)
             {
@@ -730,6 +738,7 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     ULONG launch_id = 0;               /* WineExplorer B216 step 2: the session launcher's queued launch */
     char *session_env = NULL;          /* ... its child's Unix environment, from the server */
     data_size_t session_env_size = 0;
+    char **session_envp = NULL;        /* ... as the child's environ, built before fork */
     int unixdir, socketfd[2] = { -1, -1 };
     struct pe_image_info pe_info;
     ULONG process_id, thread_id;
@@ -848,7 +857,7 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     }
 
     /* WineExplorer B216 step 2: the buffer for the child's view the server gives a launch (never started without it) */
-    if (launch_id && !(session_env = malloc( 8192 )))
+    if (launch_id && !(session_env = malloc( SESSION_ENV_MAX )))
     {
         status = STATUS_NO_MEMORY;
         free( objattr );
@@ -898,7 +907,7 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
             /* the session's launcher starts a queued launch: the child's view comes back from the server */
             req->wex_launch   |= WEX_LAUNCH_SESSION_CHILD;
             req->wex_launch_id = launch_id;
-            wine_server_set_reply( req, session_env, 8192 );
+            wine_server_set_reply( req, session_env, SESSION_ENV_MAX );
         }
         if (token)
         {
@@ -911,6 +920,7 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
                 {
                     req->wex_file_id   = st.st_ino;
                     req->wex_file_size = st.st_size;
+                    req->wex_file_dev  = st.st_dev;
                 }
                 if (needs_close) close( unix_fd );
             }
@@ -998,9 +1008,13 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
 
     /* create the child process */
 
+    if (launch_id && !(session_envp = build_session_envp( session_env, session_env_size, winedebug )))
+    {
+        status = STATUS_NO_MEMORY;
+        goto done;
+    }
     if ((status = spawn_process( params, socketfd[0], unixdir, winedebug, &pe_info,
-                                 sysrun_must_drop_group( token ), launch_id ? session_env : NULL,
-                                 session_env_size ))) goto done;
+                                 sysrun_must_drop_group( token ), session_envp ))) goto done;
 
     close( socketfd[0] );
     socketfd[0] = -1;
@@ -1070,6 +1084,7 @@ done:
     if (socketfd[0] != -1) close( socketfd[0] );
     if (unixdir != -1) close( unixdir );
     free( startup_info );
+    free( session_envp );
     free( winedebug );
     free( session_env );
     free( unix_name );

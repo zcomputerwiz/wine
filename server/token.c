@@ -161,6 +161,8 @@ struct token
                                      * a flag, never a SID, so no ACE matches it; WEX_CALLER_SESSION_SYSTEM says it */
     int            session_launch;  /* B216 step 2: session 0's token for a linked session's user
                                      * (token_create_session_user): a process created with it starts in that session */
+    struct luid    launch_luid;     /* ... its modified id when it was made */
+    int            launch_changed;  /* ... a copy made with privileges or groups removed (the review's N2) */
 };
 
 struct privilege
@@ -679,6 +681,8 @@ static struct token *create_token( unsigned int primary, unsigned int session_id
         token->link_session = 0;
         token->session_system = 0;
         token->session_launch = 0;
+        token->launch_changed = 0;
+        token->launch_luid.low_part = token->launch_luid.high_part = 0;
         token->user_deny_only = 0;
 
         /* copy user */
@@ -821,6 +825,8 @@ struct token *token_duplicate( struct token *src_token, unsigned primary,
     token->link_session = src_token->link_session;
     token->session_system = src_token->session_system;
     token->session_launch = src_token->session_launch;
+    token->launch_luid = src_token->launch_luid;
+    token->launch_changed = src_token->launch_changed || remove_priv_count || remove_group_count;
 
     /* copy groups */
     LIST_FOR_EACH_ENTRY( group, &src_token->groups, struct group, entry )
@@ -3455,7 +3461,15 @@ struct token *token_create_session_user( const unsigned int subauth[5], int admi
     token->integrity_rid = SECURITY_MANDATORY_MEDIUM_RID;
     token_set_link_bound( token, session_id );
     token->session_launch = 1;
+    token->launch_luid = token->modified_id;
     return token;
+}
+
+/* N2: is it the user token as session 0 made it (or an unchanged copy)? A launch always runs with the session's own
+ * logon token there, so a restricted or adjusted copy's restrictions would be lost: such a token is refused */
+int token_launch_unchanged( struct token *token )
+{
+    return !token->launch_changed && is_equal_luid( token->modified_id, token->launch_luid );
 }
 
 /* B216 step 2: the linked session a process created with this token starts in (new_process redirects it), or 0. Only

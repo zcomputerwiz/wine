@@ -159,6 +159,7 @@ struct wex_x_launch_req
     unsigned int       caller_pid;  /* the service's process in session 0 (audit) */
     unsigned long long file_id;     /* the image's file index as session 0 sees it (st_ino); 0: not known */
     unsigned long long file_size;   /* the image's size as session 0 sees it */
+    unsigned long long file_dev;    /* the image's device (st_dev) as session 0 sees it */
     unsigned int       image_len;   /* bytes of the image's Windows path (after the description) */
     unsigned int       cmdline_len; /* bytes of the command line */
     unsigned int       cwd_len;     /* bytes of the working directory asked for (a hint), or 0 */

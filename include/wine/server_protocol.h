@@ -1161,6 +1161,7 @@ struct new_process_request
     char __pad_60[4];
     file_pos_t   wex_file_id;
     file_pos_t   wex_file_size;
+    file_pos_t   wex_file_dev;
     /* VARARG(objattr,object_attributes); */
     /* VARARG(handles,uints,handles_size); */
     /* VARARG(jobs,uints,jobs_size); */
