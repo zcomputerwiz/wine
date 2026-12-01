@@ -108,6 +108,16 @@ static NTSTATUS check_image( const WCHAR *path, const struct wex_x_launch_req *r
     return status;
 }
 
+/* a variable of an environment block (NULL when absent) */
+static const WCHAR *env_value( const WCHAR *env, const WCHAR *name )
+{
+    size_t len = wcslen( name );
+
+    for (; env && *env; env += wcslen( env ) + 1)
+        if (!wcsnicmp( env, name, len ) && env[len] == '=') return env + len + 1;
+    return NULL;
+}
+
 static NTSTATUS start_launch( const struct wex_x_launch_req *req, const char *strings, HANDLE token, DWORD *pid )
 {
     STARTUPINFOW si = { sizeof(si) };
@@ -127,17 +137,25 @@ static NTSTATUS start_launch( const struct wex_x_launch_req *req, const char *st
         WINE_WARN( "launch refused: %s is not the file session 0 named\n", wine_dbgstr_w( image ) );
         return status;
     }
+    if (!CreateEnvironmentBlock( &env, token, FALSE )) env = NULL;
     if (!take_path( strings + req->image_len + req->cmdline_len, req->cwd_len, cwd, ARRAY_SIZE(cwd) ) ||
         !path_shared( cwd ))
     {
+        /* the user's profile directory: as the user's environment names it, else as the profile list does */
+        const WCHAR *profile = env_value( env, L"USERPROFILE" );
+
         len = ARRAY_SIZE(cwd);
-        if (!GetUserProfileDirectoryW( token, cwd, &len )) cwd[0] = 0;
+        if (profile && wcslen( profile ) < ARRAY_SIZE(cwd)) wcscpy( cwd, profile );
+        else if (!GetUserProfileDirectoryW( token, cwd, &len )) cwd[0] = 0;
         if (req->cwd_len) WINE_WARN( "launch: the working directory asked for is replaced by %s\n", wine_dbgstr_w( cwd ) );
     }
-    if (!(cmdline = malloc( req->cmdline_len + sizeof(WCHAR) ))) return STATUS_NO_MEMORY;
+    if (!(cmdline = malloc( req->cmdline_len + sizeof(WCHAR) )))
+    {
+        if (env) DestroyEnvironmentBlock( env );
+        return STATUS_NO_MEMORY;
+    }
     memcpy( cmdline, strings + req->image_len, req->cmdline_len );
     cmdline[req->cmdline_len / sizeof(WCHAR)] = 0;
-    if (!CreateEnvironmentBlock( &env, token, FALSE )) env = NULL;
     si.lpDesktop = (WCHAR *)L"WinSta0\\Default";
     if (req->show_set)
     {
