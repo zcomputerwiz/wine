@@ -330,6 +330,40 @@ static BOOL set_unit_cr( struct units *u, ULONG i )
     return TRUE;
 }
 
+/* Whether the XML declaration, if any, names an encoding in which CR and LF are the code units scanned: UTF-8,
+ * UTF-16, US-ASCII and the ASCII-compatible single-byte code pages. Other encodings are left to xmllite. */
+static BOOL scannable_encoding( const struct units *u, ULONG start )
+{
+    /* whole names, or prefixes ending in '-' */
+    static const char *prefixes[] = { "utf-8", "utf-16", "utf-16le", "utf-16be", "us-ascii", "iso-8859-", "windows-" };
+    char name[32];
+    ULONG i, end, len = 0;
+    WCHAR quote;
+    unsigned int j;
+
+    if (!units_match( u, start, "<?xml" )) return TRUE;
+    end = units_skip_past( u, start + 5, "?>" );
+    for (i = start + 5; i < end; i++) if (units_match( u, i, "encoding" )) break;
+    if (i >= end) return TRUE;
+    for (i += 8; i < end && unit_at( u, i ) != '"' && unit_at( u, i ) != '\''; i++) ;
+    if (i >= end) return FALSE;
+    quote = unit_at( u, i );
+    for (i++; i < end && unit_at( u, i ) != quote && len < sizeof(name) - 1; i++)
+    {
+        WCHAR c = unit_at( u, i );
+        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        if (c > 0x7f) return FALSE;
+        name[len++] = c;
+    }
+    name[len] = 0;
+    for (j = 0; j < ARRAY_SIZE(prefixes); j++)
+    {
+        size_t n = strlen( prefixes[j] );
+        if (!strncmp( name, prefixes[j], n ) && (prefixes[j][n - 1] == '-' || !name[n])) return TRUE;
+    }
+    return FALSE;
+}
+
 static HRESULT native_attribute_line_ends( BYTE *data, ULONG size, BYTE **ret )
 {
     struct units u = { data, size, size, 1, FALSE, NULL };
@@ -346,6 +380,11 @@ static HRESULT native_attribute_line_ends( BYTE *data, ULONG size, BYTE **ret )
     u.count = size / u.width;
     /* native refuses UTF-16 of an odd length; Wine's xmllite would ignore the last byte */
     if (u.width == 2 && (size & 1)) return WS_E_INVALID_FORMAT;
+
+    /* skip a byte order mark */
+    if (u.width == 2 && u.count && unit_at( &u, 0 ) == 0xfeff) i = 1;
+    else if (u.width == 1 && size >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf) i = 3;
+    if (!scannable_encoding( &u, i )) return S_OK;
 
     while (i < u.count)
     {
