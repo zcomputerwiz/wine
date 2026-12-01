@@ -38,6 +38,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(cryptxml);
 #define REF_MAGIC 0x52454646
 
 static const WCHAR ns_dsig[]      = L"http://www.w3.org/2000/09/xmldsig#";
+static const WCHAR ns_xml[]       = L"http://www.w3.org/XML/1998/namespace";
 static const WCHAR alg_c14n[]     = L"http://www.w3.org/TR/2001/REC-xml-c14n-20010315";
 static const WCHAR alg_c14n_c[]   = L"http://www.w3.org/TR/2001/REC-xml-c14n-20010315#WithComments";
 static const WCHAR alg_c14n11[]   = L"http://www.w3.org/2006/12/xml-c14n11";
@@ -204,6 +205,13 @@ struct signature
     ULONG                hmac_secret_len;
 };
 
+struct id_entry
+{
+    const WCHAR         *value;
+    const struct node   *node;
+    BOOL                 xml_only;  /* named by xml:id only */
+};
+
 struct xmldoc
 {
     struct object        hdr;
@@ -211,6 +219,8 @@ struct xmldoc
     struct heap          heap;
     struct node         *root;
     struct signature   **sigs;
+    struct id_entry     *ids;       /* sorted by value */
+    ULONG                id_count;
 };
 
 static struct xmldoc *get_doc( HCRYPTXML handle )
@@ -1249,6 +1259,95 @@ static HRESULT decode_signature( struct xmldoc *doc, struct node *node, struct s
     return S_OK;
 }
 
+/* identifiers */
+
+static BOOL is_id_attr( const struct attr *attr )
+{
+    return !is_nsdecl( attr ) && !wcsicmp( attr->local, L"id" );
+}
+
+static void collect_ids( const struct node *node, struct id_entry *ids, ULONG *count )
+{
+    const struct node *child;
+    UINT i;
+
+    for (i = 0; i < node->attr_count; i++)
+    {
+        const struct attr *attr = &node->attrs[i];
+
+        if (!is_id_attr( attr )) continue;
+        if (ids)
+        {
+            ids[*count].value = attr->value;
+            ids[*count].node = node;
+            ids[*count].xml_only = !wcscmp( attr->uri, ns_xml );
+        }
+        (*count)++;
+    }
+    for (child = node->first; child; child = child->next)
+        if (child->type == NODE_ELEMENT) collect_ids( child, ids, count );
+}
+
+static int __cdecl id_cmp( const void *a, const void *b )
+{
+    const struct id_entry *x = a, *y = b;
+    int ret = wcscmp( x->value, y->value );
+
+    if (ret) return ret;
+    if (x->node == y->node) return 0;
+    return x->node < y->node ? -1 : 1;
+}
+
+/* Native names an element by every attribute whose local name is "id" in any case and any namespace (Id, ID, wsu:Id,
+ * xml:id...), and refuses a document in which two elements carry the same name, whether a reference uses it or not.
+ * So a reference can never be steered to a second element of the same name. */
+static HRESULT index_ids( struct xmldoc *doc )
+{
+    struct id_entry *ids;
+    ULONG count = 0, i, j;
+
+    collect_ids( doc->root, NULL, &count );
+    if (!count) return S_OK;
+    if (!(ids = heap_alloc( &doc->heap, count * sizeof(*ids) ))) return E_OUTOFMEMORY;
+    count = 0;
+    collect_ids( doc->root, ids, &count );
+    qsort( ids, count, sizeof(*ids), id_cmp );
+
+    for (i = j = 0; i < count; i++)
+    {
+        if (j && !wcscmp( ids[j - 1].value, ids[i].value ))
+        {
+            if (ids[j - 1].node != ids[i].node)
+            {
+                WARN( "identifier %s is not unique\n", debugstr_w( ids[i].value ) );
+                return CRYPT_XML_E_NON_UNIQUE_ID;
+            }
+            ids[j - 1].xml_only &= ids[i].xml_only;
+            continue;
+        }
+        ids[j++] = ids[i];
+    }
+    doc->ids = ids;
+    doc->id_count = j;
+    return S_OK;
+}
+
+static const struct id_entry *find_id( const struct xmldoc *doc, const WCHAR *value )
+{
+    ULONG lo = 0, hi = doc->id_count;
+
+    while (lo < hi)
+    {
+        ULONG mid = (lo + hi) / 2;
+        int ret = wcscmp( value, doc->ids[mid].value );
+
+        if (!ret) return &doc->ids[mid];
+        if (ret < 0) hi = mid;
+        else lo = mid + 1;
+    }
+    return NULL;
+}
+
 static void find_signatures( const struct node *node, struct node **list, ULONG *count, ULONG max )
 {
     const struct node *child;
@@ -1336,6 +1435,7 @@ HRESULT WINAPI CryptXmlOpenToDecode( const CRYPT_XML_TRANSFORM_CHAIN_CONFIG *con
     doc->ctx.hDocCtxt = doc;
 
     if (FAILED(hr = parse_document( &doc->heap, blob, &doc->root ))) goto failed;
+    if (FAILED(hr = index_ids( doc ))) goto failed;
 
     find_signatures( doc->root, NULL, &count, 0 );
     if (count)
@@ -1474,34 +1574,14 @@ struct ref_data
     const struct node *apex;      /* node-set: subtree of apex ... */
     const struct node *exclude;   /* ... without this subtree */
     BOOL               comments;
+    BOOL               xml_only;  /* found through xml:id */
     BYTE              *octets;    /* octet stream, once converted */
     ULONG              len;
 };
 
-static const struct node *find_id( const struct node *node, const WCHAR *id )
-{
-    const struct node *child, *ret;
-    UINT i;
-
-    if (node->type == NODE_ELEMENT)
-    {
-        for (i = 0; i < node->attr_count; i++)
-        {
-            const struct attr *attr = &node->attrs[i];
-            if (is_nsdecl( attr )) continue;
-            if ((!wcscmp( attr->local, L"Id" ) || !wcscmp( attr->local, L"ID" ) || !wcscmp( attr->local, L"id" )) &&
-                !wcscmp( attr->value, id ))
-                return node;
-        }
-    }
-    for (child = node->first; child; child = child->next)
-        if (child->type == NODE_ELEMENT && (ret = find_id( child, id ))) return ret;
-    return NULL;
-}
-
 static BOOL resolve_uri( const struct xmldoc *doc, const WCHAR *uri, struct ref_data *data )
 {
-    const struct node *node;
+    const struct id_entry *entry;
     WCHAR *id;
     SIZE_T len;
     BOOL ret;
@@ -1541,10 +1621,12 @@ static BOOL resolve_uri( const struct xmldoc *doc, const WCHAR *uri, struct ref_
         if (!(id = wcsdup( uri ))) return FALSE;
     }
 
-    node = find_id( doc->root, id );
+    entry = find_id( doc, id );
     free( id );
-    if ((ret = (node != NULL))) data->apex = node;
-    return ret;
+    if (!(ret = (entry != NULL))) return FALSE;
+    data->apex = entry->node;
+    data->xml_only = entry->xml_only;
+    return TRUE;
 }
 
 static void collect_text( const struct node *node, const struct node *exclude, struct strbufW *buf )
@@ -1645,6 +1727,14 @@ static HRESULT verify_reference( struct reference *ref )
     }
     if (!resolve_uri( ref->sig->doc, ref->ref.wszUri, &data )) return CRYPT_XML_E_UNRESOLVED_REFERENCE;
     ref->hdr.status.dwErrorStatus = 0;
+
+    if (data.xml_only)
+    {
+        /* native 64-bit resolves an element named by xml:id but never matches its digest (32-bit crashes) */
+        FIXME( "reference %s through xml:id reported invalid, like native\n", debugstr_w( ref->ref.wszUri ) );
+        ref->hdr.status.dwErrorStatus = CRYPT_XML_STATUS_ERROR_DIGEST_INVALID;
+        return S_OK;
+    }
 
     if (process_transforms( ref, &data ))
     {

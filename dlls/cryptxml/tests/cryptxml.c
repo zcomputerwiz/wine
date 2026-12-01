@@ -276,6 +276,176 @@ static const char doc_comment[] =
     "ds:RSAKeyValue></ds:KeyValue></ds:KeyInfo></ds:Signature></Envelope>"
     ;
 
+static const char rv_id_dup_first[] =
+    "<r><x Id=\"p\">signed</x><x Id=\"p\">evil</x><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\""
+    "><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-2001031"
+    "5\"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more"
+    "#rsa-sha256\"></ds:SignatureMethod><ds:Reference URI=\"#p\"><ds:DigestMethod Algorithm=\"http://www.w3.o"
+    "rg/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>YAzL51D9RvyX/986SJ8wpTBB7QtQ+fgqEtjr8ZeV"
+    "xV8=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>YX6XY3bycEcNtC+qq+9sEpbF2pKPv"
+    "QYemfmNWAB/YPQrPYDKQr0dQWde5mM+sr7ribCjW1V5m3d2HO0X6bmT7SfWFSgPH1foQrK3S5Sz8IqNY/kCtycNUehClAIoXfS37"
+    "7dP3X9ntm1/e7m/Y6fLnnlduP0BgUiBxJcmjXlETd0=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_id_dup_second[] =
+    "<r><x Id=\"p\">evil</x><x Id=\"p\">signed</x><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\""
+    "><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-2001031"
+    "5\"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more"
+    "#rsa-sha256\"></ds:SignatureMethod><ds:Reference URI=\"#p\"><ds:DigestMethod Algorithm=\"http://www.w3.o"
+    "rg/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>YAzL51D9RvyX/986SJ8wpTBB7QtQ+fgqEtjr8ZeV"
+    "xV8=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>YX6XY3bycEcNtC+qq+9sEpbF2pKPv"
+    "QYemfmNWAB/YPQrPYDKQr0dQWde5mM+sr7ribCjW1V5m3d2HO0X6bmT7SfWFSgPH1foQrK3S5Sz8IqNY/kCtycNUehClAIoXfS37"
+    "7dP3X9ntm1/e7m/Y6fLnnlduP0BgUiBxJcmjXlETd0=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_id_upper[] =
+    "<r><x ID=\"p\">v</x><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:Can"
+    "onicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:Canonicalizatio"
+    "nMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"></ds:Signa"
+    "tureMethod><ds:Reference URI=\"#p\"><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha25"
+    "6\"></ds:DigestMethod><ds:DigestValue>gYVWLLTNcF7hIHEn0mQ1czlQSOAxUN6qq8HxSw9eCdc=</ds:DigestValue></"
+    "ds:Reference></ds:SignedInfo><ds:SignatureValue>keNda41Pjn5nQLrQKv+zOOdM6A/Z+NGuYK0vvWxUm2DKs2YMtnC2"
+    "N/Ef06C+7QEKrAnnnIqG7vWH+muO0hBv5lqPyBVfE/r9YBGWul7f7Xg7+2TnlREXBUzJx4PskW82czkTCe5Qm52EV5fWqf43kYJU"
+    "yI/dO+gc4YhSmdt18M0=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_id_lower[] =
+    "<r><x id=\"p\">v</x><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:Can"
+    "onicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:Canonicalizatio"
+    "nMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"></ds:Signa"
+    "tureMethod><ds:Reference URI=\"#p\"><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha25"
+    "6\"></ds:DigestMethod><ds:DigestValue>ld6ZfjY/adrOj+NN+aVEnDQy9bdNUzhX3mNzBuDxom8=</ds:DigestValue></"
+    "ds:Reference></ds:SignedInfo><ds:SignatureValue>YuYetu4Puf39tvq5oYw+ZQ2aMmmgHHwMaoKKOVW19EGM1S/dtQwT"
+    "GYs9XUklD85mi2QezJQu7vn7Qv4uwRYpG2P2yQLPB1SK57zPqWvNVznH7cOpLOZXM7C47A0PFxLKA06BxQ7cXg11s2I9svstJLNS"
+    "gZ26XCrK33GU+HquDdg=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_id_xml[] =
+    "<r><x xml:id=\"p\">v</x><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds"
+    ":CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:Canonicaliz"
+    "ationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"></ds:S"
+    "ignatureMethod><ds:Reference URI=\"#p\"><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#s"
+    "ha256\"></ds:DigestMethod><ds:DigestValue>9Rhsj36aUy8m9L31svImXeb+BUITDAI6Mpe31q3bjRY=</ds:DigestValu"
+    "e></ds:Reference></ds:SignedInfo><ds:SignatureValue>An531cPNPkvc+yt8wOXJywnUYO7Na5HAtxkzV0suUh0FwdAi"
+    "3yORwaNTjVQE0dUYVZu90z4Pd0vkoWrca3iOUmYwLfwdry7LjaXj5AuDUxr2jtagiVrj5jK9hZG1LQkONqt65w2ba6G3Ev/nCVSo"
+    "jEySw5Ejx6QeKnglXqWiIAs=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_id_foreign[] =
+    "<r><x xmlns:f=\"urn:f\" f:Id=\"p\">v</x><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:"
+    "SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></"
+    "ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-"
+    "sha256\"></ds:SignatureMethod><ds:Reference URI=\"#p\"><ds:DigestMethod Algorithm=\"http://www.w3.org/20"
+    "01/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>halTSEZsBViDjMKvrkLWFsKUS7tKSBapWCIL9dCH6Yo=<"
+    "/ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>Bi6CmLcbihG+heGU0U1Sbezc4lbQwbsfqO"
+    "GHtWZo6lvPKkKEOyqTTbxkm1QzVO9LS1ntUaNgi0nkCiyt6HNGOoFrutZ6opbGZdAlnR99A9JEQH8aNmi++GYwfO/sjxTYP6qc/v"
+    "P0tu/De0Vz5kXwjPBH8Ovb0+91QERNeW9TV0o=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_id_two_attrs[] =
+    "<r><x Id=\"p\" ID=\"p\">v</x><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo>"
+    "<ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:Canonica"
+    "lizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"></d"
+    "s:SignatureMethod><ds:Reference URI=\"#p\"><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlen"
+    "c#sha256\"></ds:DigestMethod><ds:DigestValue>/Vo42PvIy7OODLRimQCUsdrXkGJtLbd19Qo+uhpZJno=</ds:DigestV"
+    "alue></ds:Reference></ds:SignedInfo><ds:SignatureValue>uqOB3rA7xjbQQsfwKkMBu6iQbh9RW38S9Ha5gh4G5Cpwt"
+    "kvE/qVYX20DmWtF6T2L3qUqBTmeLUZGDizZ3jp2oF7nhxzK4/pS/DRFRGZXpgotUXM106BgprZ9FGsmybj2mQeFSj3iL/iY6QvsH"
+    "2RM0XsTnfxOK7BkLl5j7krIXVA=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_id_mixed_dup[] =
+    "<r><x Id=\"p\">signed</x><y ID=\"p\">evil</y><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\""
+    "><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-2001031"
+    "5\"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more"
+    "#rsa-sha256\"></ds:SignatureMethod><ds:Reference URI=\"#p\"><ds:DigestMethod Algorithm=\"http://www.w3.o"
+    "rg/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>YAzL51D9RvyX/986SJ8wpTBB7QtQ+fgqEtjr8ZeV"
+    "xV8=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>YX6XY3bycEcNtC+qq+9sEpbF2pKPv"
+    "QYemfmNWAB/YPQrPYDKQr0dQWde5mM+sr7ribCjW1V5m3d2HO0X6bmT7SfWFSgPH1foQrK3S5Sz8IqNY/kCtycNUehClAIoXfS37"
+    "7dP3X9ntm1/e7m/Y6fLnnlduP0BgUiBxJcmjXlETd0=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_id_mixed_dup_rev[] =
+    "<r><y ID=\"p\">evil</y><x Id=\"p\">signed</x><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\""
+    "><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-2001031"
+    "5\"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more"
+    "#rsa-sha256\"></ds:SignatureMethod><ds:Reference URI=\"#p\"><ds:DigestMethod Algorithm=\"http://www.w3.o"
+    "rg/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>YAzL51D9RvyX/986SJ8wpTBB7QtQ+fgqEtjr8ZeV"
+    "xV8=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>YX6XY3bycEcNtC+qq+9sEpbF2pKPv"
+    "QYemfmNWAB/YPQrPYDKQr0dQWde5mM+sr7ribCjW1V5m3d2HO0X6bmT7SfWFSgPH1foQrK3S5Sz8IqNY/kCtycNUehClAIoXfS37"
+    "7dP3X9ntm1/e7m/Y6fLnnlduP0BgUiBxJcmjXlETd0=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_id_dup_in_sig[] =
+    "<r><x Id=\"p\">signed</x><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><d"
+    "s:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:Canonicali"
+    "zationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"></ds:"
+    "SignatureMethod><ds:Reference URI=\"#p\"><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#"
+    "sha256\"></ds:DigestMethod><ds:DigestValue>YAzL51D9RvyX/986SJ8wpTBB7QtQ+fgqEtjr8ZeVxV8=</ds:DigestVal"
+    "ue></ds:Reference></ds:SignedInfo><ds:SignatureValue>YX6XY3bycEcNtC+qq+9sEpbF2pKPvQYemfmNWAB/YPQrPYD"
+    "KQr0dQWde5mM+sr7ribCjW1V5m3d2HO0X6bmT7SfWFSgPH1foQrK3S5Sz8IqNY/kCtycNUehClAIoXfS377dP3X9ntm1/e7m/Y6f"
+    "LnnlduP0BgUiBxJcmjXlETd0=</ds:SignatureValue><ds:Object Id=\"p\">evil</ds:Object></ds:Signature></r>"
+    ;
+
+static const char rv_xmlid_dup[] =
+    "<r><x Id=\"p\">v</x><y xml:id=\"p\">w</y><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds"
+    ":SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"><"
+    "/ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa"
+    "-sha256\"></ds:SignatureMethod><ds:Reference URI=\"#p\"><ds:DigestMethod Algorithm=\"http://www.w3.org/2"
+    "001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>HKzWjYSfW6Q4W8DL+Oy33kfvJ1hjbflg/mtToVtUuqc="
+    "</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>aMXa6rYZ6Q7YbbiMSfvunrBi9AMWAhgqd"
+    "vMXI4p1LVGQVxuOP7z7axViSvkhAlHSnibFEU53uQrlEViOswtvLDW/LwGEDuzikyBdqmwog28tY2d5QqTEzXt/u8GPxr80KBw1h"
+    "WtOb2pX6hDSZHKmExW0WVIV14YnoW1g5iDIJtU=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_dup_unref[] =
+    "<r><Data Id=\"d\">x</Data><q Id=\"z\">1</q><q Id=\"z\">2</q><ds:Signature xmlns:ds=\"http://www.w3.org/2000"
+    "/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml"
+    "-c14n-20010315\"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04"
+    "/xmldsig-more#rsa-sha256\"></ds:SignatureMethod><ds:Reference URI=\"#d\"><ds:DigestMethod Algorithm=\"ht"
+    "tp://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>hhgSxCt1fus03rcIcdax/Wtikc+"
+    "3WeT5slcDxTLG+94=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>ya4IIcP0gT3qDLBp"
+    "ai3FvtxmtbA3acsUZi4DYTYr3rY03FFH5Te61Zvi2T8jl9OBZWCMY5h8Jazgez5oZuCn4FSVJMW7KcxW3UlcmkZ6jL02v77ou8At"
+    "ghXJXCkVYCoI4fA5JQwYuPOPSrRZ9b3mH96ge8lA6UZtsEg2D+9nmec=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_dup_nosig[] =
+    "<r><q Id=\"z\">1</q><q Id=\"z\">2</q></r>"
+    ;
+
+static const char rv_dup_wsu[] =
+    "<r xmlns:wsu=\"urn:wsu\"><Data Id=\"d\">x</Data><q wsu:Id=\"d\">1</q><ds:Signature xmlns:ds=\"http://www.w3"
+    ".org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/200"
+    "1/REC-xml-c14n-20010315\"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.or"
+    "g/2001/04/xmldsig-more#rsa-sha256\"></ds:SignatureMethod><ds:Reference URI=\"#d\"><ds:DigestMethod Algo"
+    "rithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>hhgSxCt1fus03rcIcd"
+    "ax/Wtikc+3WeT5slcDxTLG+94=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>ya4IIcP"
+    "0gT3qDLBpai3FvtxmtbA3acsUZi4DYTYr3rY03FFH5Te61Zvi2T8jl9OBZWCMY5h8Jazgez5oZuCn4FSVJMW7KcxW3UlcmkZ6jL0"
+    "2v77ou8AtghXJXCkVYCoI4fA5JQwYuPOPSrRZ9b3mH96ge8lA6UZtsEg2D+9nmec=</ds:SignatureValue></ds:Signature>"
+    "</r>"
+    ;
+
+static const char rv_dup_ID_case[] =
+    "<r><Data Id=\"d\">x</Data><q iD=\"d\">1</q><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><"
+    "ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\""
+    "></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#r"
+    "sa-sha256\"></ds:SignatureMethod><ds:Reference URI=\"#d\"><ds:DigestMethod Algorithm=\"http://www.w3.org"
+    "/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>hhgSxCt1fus03rcIcdax/Wtikc+3WeT5slcDxTLG+9"
+    "4=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>ya4IIcP0gT3qDLBpai3FvtxmtbA3acs"
+    "UZi4DYTYr3rY03FFH5Te61Zvi2T8jl9OBZWCMY5h8Jazgez5oZuCn4FSVJMW7KcxW3UlcmkZ6jL02v77ou8AtghXJXCkVYCoI4fA"
+    "5JQwYuPOPSrRZ9b3mH96ge8lA6UZtsEg2D+9nmec=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_dup_other_attr[] =
+    "<r><Data Id=\"d\">x</Data><q Name=\"d\">1</q><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\""
+    "><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-2001031"
+    "5\"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more"
+    "#rsa-sha256\"></ds:SignatureMethod><ds:Reference URI=\"#d\"><ds:DigestMethod Algorithm=\"http://www.w3.o"
+    "rg/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>hhgSxCt1fus03rcIcdax/Wtikc+3WeT5slcDxTLG"
+    "+94=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>ya4IIcP0gT3qDLBpai3FvtxmtbA3a"
+    "csUZi4DYTYr3rY03FFH5Te61Zvi2T8jl9OBZWCMY5h8Jazgez5oZuCn4FSVJMW7KcxW3UlcmkZ6jL02v77ou8AtghXJXCkVYCoI4"
+    "fA5JQwYuPOPSrRZ9b3mH96ge8lA6UZtsEg2D+9nmec=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
 static void test_verify_signature(void)
 {
     static const BYTE signature[] =
@@ -720,10 +890,107 @@ static void test_handles(void)
     ok( hr == S_OK, "got hr %#lx.\n", hr );
 }
 
+/* opens doc_valid, whose KeyInfo holds the public key of the RSA fixtures; the key lives until the document closes */
+static HCRYPTXML open_rsa_key( BCRYPT_KEY_HANDLE *key )
+{
+    const CRYPT_XML_DOC_CTXT *ctx;
+    CRYPT_XML_BLOB blob;
+    HCRYPTXML doc = NULL;
+    HRESULT hr;
+
+    blob.dwCharset = CRYPT_XML_CHARSET_UTF8;
+    blob.cbData = strlen( doc_valid );
+    blob.pbData = (BYTE *)doc_valid;
+    hr = CryptXmlOpenToDecode( NULL, 0, NULL, 0, &blob, &doc );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = CryptXmlGetDocContext( doc, &ctx );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    *key = ctx->rgpSignature[0]->pKeyInfo->hVerifyKey;
+    return doc;
+}
+
+/* decodes a document with one signature and one reference and checks the result of verifying it */
+#define check_single( a, b, c, d, e, f, g, h, i, j ) check_single_( __LINE__, a, b, c, d, e, f, g, h, i, j )
+static void check_single_( unsigned int line, const char *xml, HRESULT open_hr, BCRYPT_KEY_HANDLE key,
+                           const char *secret, HRESULT verify_hr, DWORD sig_error, DWORD sig_info, DWORD ref_error,
+                           DWORD ref_info, DWORD flags )
+{
+    const CRYPT_XML_SIGNATURE *sig;
+    const CRYPT_XML_DOC_CTXT *ctx;
+    CRYPT_XML_BLOB blob;
+    HCRYPTXML doc;
+    HRESULT hr;
+
+    blob.dwCharset = CRYPT_XML_CHARSET_UTF8;
+    blob.cbData = strlen( xml );
+    blob.pbData = (BYTE *)xml;
+    doc = (HCRYPTXML)0xdeadbeef;
+    hr = CryptXmlOpenToDecode( NULL, flags, NULL, 0, &blob, &doc );
+    ok_(__FILE__, line)( hr == open_hr, "got open hr %#lx.\n", hr );
+    if (FAILED(hr))
+    {
+        ok_(__FILE__, line)( doc == NULL, "got handle %p.\n", doc );
+        return;
+    }
+
+    hr = CryptXmlGetDocContext( doc, &ctx );
+    ok_(__FILE__, line)( hr == S_OK, "got hr %#lx.\n", hr );
+    ok_(__FILE__, line)( ctx->cSignature == 1, "got cSignature %lu.\n", ctx->cSignature );
+    sig = ctx->rgpSignature[0];
+    ok_(__FILE__, line)( sig->SignedInfo.cReference == 1, "got cReference %lu.\n", sig->SignedInfo.cReference );
+    if (secret)
+    {
+        hr = CryptXmlSetHMACSecret( sig->hSignature, (const BYTE *)secret, strlen( secret ) );
+        ok_(__FILE__, line)( hr == S_OK, "got hr %#lx.\n", hr );
+    }
+    hr = CryptXmlVerifySignature( sig->hSignature, key, 0 );
+    ok_(__FILE__, line)( hr == verify_hr, "got verify hr %#lx.\n", hr );
+    check_status2_( line, sig->hSignature, sig_error, sig_info );
+    check_status2_( line, sig->SignedInfo.rgpReference[0]->hReference, ref_error, ref_info );
+    check_status2_( line, doc, sig_error, sig_info & ~DIGEST_VALID );
+    hr = CryptXmlClose( doc );
+    ok_(__FILE__, line)( hr == S_OK, "got hr %#lx.\n", hr );
+}
+
+static void test_identifiers(void)
+{
+    BCRYPT_KEY_HANDLE key;
+    HCRYPTXML keydoc;
+
+    keydoc = open_rsa_key( &key );
+
+    /* two elements of the same name fail the decode, in either order, whatever the attribute's case or namespace,
+     * also inside the signature and when no reference uses the name */
+    check_single( rv_id_dup_first, CRYPT_XML_E_NON_UNIQUE_ID, key, NULL, 0, 0, 0, 0, 0, 0 );
+    check_single( rv_id_dup_second, CRYPT_XML_E_NON_UNIQUE_ID, key, NULL, 0, 0, 0, 0, 0, 0 );
+    check_single( rv_id_mixed_dup, CRYPT_XML_E_NON_UNIQUE_ID, key, NULL, 0, 0, 0, 0, 0, 0 );
+    check_single( rv_id_mixed_dup_rev, CRYPT_XML_E_NON_UNIQUE_ID, key, NULL, 0, 0, 0, 0, 0, 0 );
+    check_single( rv_id_dup_in_sig, CRYPT_XML_E_NON_UNIQUE_ID, key, NULL, 0, 0, 0, 0, 0, 0 );
+    check_single( rv_xmlid_dup, CRYPT_XML_E_NON_UNIQUE_ID, key, NULL, 0, 0, 0, 0, 0, 0 );
+    check_single( rv_dup_unref, CRYPT_XML_E_NON_UNIQUE_ID, key, NULL, 0, 0, 0, 0, 0, 0 );
+    check_single( rv_dup_nosig, CRYPT_XML_E_NON_UNIQUE_ID, key, NULL, 0, 0, 0, 0, 0, 0 );
+    check_single( rv_dup_wsu, CRYPT_XML_E_NON_UNIQUE_ID, key, NULL, 0, 0, 0, 0, 0, 0 );
+    check_single( rv_dup_ID_case, CRYPT_XML_E_NON_UNIQUE_ID, key, NULL, 0, 0, 0, 0, 0, 0 );
+
+    /* the attributes that name an element; two names of one element are no duplicate; other attributes are no name */
+    check_single( rv_id_upper, S_OK, key, NULL, S_OK, 0, SIG_VALID | DIGEST_VALID, 0, INTERNAL | DIGEST_VALID, 0 );
+    check_single( rv_id_lower, S_OK, key, NULL, S_OK, 0, SIG_VALID | DIGEST_VALID, 0, INTERNAL | DIGEST_VALID, 0 );
+    check_single( rv_id_foreign, S_OK, key, NULL, S_OK, 0, SIG_VALID | DIGEST_VALID, 0, INTERNAL | DIGEST_VALID, 0 );
+    check_single( rv_id_two_attrs, S_OK, key, NULL, S_OK, 0, SIG_VALID | DIGEST_VALID, 0, INTERNAL | DIGEST_VALID, 0 );
+    check_single( rv_dup_other_attr, S_OK, key, NULL, S_OK, 0, SIG_VALID | DIGEST_VALID, 0, INTERNAL | DIGEST_VALID, 0 );
+
+    /* an element named by xml:id is found but its digest never matches; 32-bit Windows 11 crashes here */
+    if (sizeof(void *) == 8 || !strcmp( winetest_platform, "wine" ))
+        check_single( rv_id_xml, S_OK, key, NULL, S_OK, DIGEST_INVALID, SIG_VALID, DIGEST_INVALID, INTERNAL, 0 );
+
+    CryptXmlClose( keydoc );
+}
+
 START_TEST(cryptxml)
 {
     test_verify_signature();
     test_verify_fixtures();
     test_decode_errors();
     test_handles();
+    test_identifiers();
 }
