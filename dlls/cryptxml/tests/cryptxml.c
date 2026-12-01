@@ -604,6 +604,59 @@ static const char rv_si_default_honoured[] =
     "ure></r>"
     ;
 
+static const BYTE ec_x[] =
+{
+    0x45, 0x07, 0x26, 0xdc, 0xaf, 0x15, 0x64, 0xbb, 0xd3, 0x49, 0x06, 0x14, 0x55, 0x15, 0x98, 0xdd,
+    0xf3, 0x93, 0xf6, 0xf6, 0xa9, 0x51, 0xb5, 0x37, 0xcc, 0x66, 0xf9, 0xbe, 0xea, 0x46, 0xc1, 0x03,
+};
+
+static const BYTE ec_y[] =
+{
+    0x1b, 0x4d, 0x0e, 0x7a, 0xf0, 0x8e, 0x00, 0x84, 0x6e, 0xa2, 0x78, 0x04, 0xfc, 0xf7, 0x60, 0x6e,
+    0x76, 0xac, 0xe9, 0x24, 0x4c, 0xa8, 0xa2, 0xc6, 0x5e, 0x6e, 0x88, 0x39, 0x17, 0x51, 0x79, 0xb8,
+};
+
+static const char rv_ecdsa[] =
+    "<r><Data Id=\"d\">x</Data><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><"
+    "ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:Canonical"
+    "izationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256\"></"
+    "ds:SignatureMethod><ds:Reference URI=\"#d\"><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmle"
+    "nc#sha256\"></ds:DigestMethod><ds:DigestValue>hhgSxCt1fus03rcIcdax/Wtikc+3WeT5slcDxTLG+94=</ds:Digest"
+    "Value></ds:Reference></ds:SignedInfo><ds:SignatureValue>SpwUFSKhpuDL3joR6s00iJArMRBywqOGWAUhPifj9z1i"
+    "TTtLQNOeo5fsz7YciD8SWWcb6QToplQR7h78vr/ayA==</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_rsa[] =
+    "<r><Data Id=\"d\">x</Data><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><"
+    "ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:Canonical"
+    "izationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"></ds"
+    ":SignatureMethod><ds:Reference URI=\"#d\"><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc"
+    "#sha256\"></ds:DigestMethod><ds:DigestValue>hhgSxCt1fus03rcIcdax/Wtikc+3WeT5slcDxTLG+94=</ds:DigestVa"
+    "lue></ds:Reference></ds:SignedInfo><ds:SignatureValue>ya4IIcP0gT3qDLBpai3FvtxmtbA3acsUZi4DYTYr3rY03F"
+    "FH5Te61Zvi2T8jl9OBZWCMY5h8Jazgez5oZuCn4FSVJMW7KcxW3UlcmkZ6jL02v77ou8AtghXJXCkVYCoI4fA5JQwYuPOPSrRZ9b"
+    "3mH96ge8lA6UZtsEg2D+9nmec=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_rsa_uri_ecdsa_sig[] =
+    "<r><Data Id=\"d\">x</Data><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><"
+    "ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:Canonical"
+    "izationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"></ds"
+    ":SignatureMethod><ds:Reference URI=\"#d\"><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc"
+    "#sha256\"></ds:DigestMethod><ds:DigestValue>hhgSxCt1fus03rcIcdax/Wtikc+3WeT5slcDxTLG+94=</ds:DigestVa"
+    "lue></ds:Reference></ds:SignedInfo><ds:SignatureValue>T51d3CIxAGv5o+fvOTLqfMazi+1pXvtxk+MC0HE2f2/QZA"
+    "K95T6vMQxwpIEAtqUIlj3K85jxxP9lv8ix6OPz9g==</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_hmac[] =
+    "<r><Data Id=\"d\">x</Data><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><"
+    "ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:Canonical"
+    "izationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#hmac-sha256\"></d"
+    "s:SignatureMethod><ds:Reference URI=\"#d\"><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlen"
+    "c#sha256\"></ds:DigestMethod><ds:DigestValue>hhgSxCt1fus03rcIcdax/Wtikc+3WeT5slcDxTLG+94=</ds:DigestV"
+    "alue></ds:Reference></ds:SignedInfo><ds:SignatureValue>Hy+/x+LBClaMUzxe7yidaIM3OkK35EO0NFn8UGD6gyI=<"
+    "/ds:SignatureValue></ds:Signature></r>"
+    ;
+
 static void test_verify_signature(void)
 {
     static const BYTE signature[] =
@@ -1194,6 +1247,58 @@ static void test_exclusive_prefix_list(void)
     CryptXmlClose( keydoc );
 }
 
+static void test_key_algorithm(void)
+{
+    BYTE buffer[sizeof(BCRYPT_ECCKEY_BLOB) + sizeof(ec_x) + sizeof(ec_y)];
+    BCRYPT_ECCKEY_BLOB *blob = (BCRYPT_ECCKEY_BLOB *)buffer;
+    BCRYPT_KEY_HANDLE rsa, ec = NULL;
+    BCRYPT_ALG_HANDLE alg;
+    HCRYPTXML keydoc;
+    WCHAR name[32];
+    NTSTATUS status;
+    ULONG size;
+
+    keydoc = open_rsa_key( &rsa );
+    blob->dwMagic = BCRYPT_ECDSA_PUBLIC_P256_MAGIC;
+    blob->cbKey = sizeof(ec_x);
+    memcpy( blob + 1, ec_x, sizeof(ec_x) );
+    memcpy( (BYTE *)(blob + 1) + sizeof(ec_x), ec_y, sizeof(ec_y) );
+    status = BCryptOpenAlgorithmProvider( &alg, BCRYPT_ECDSA_P256_ALGORITHM, NULL, 0 );
+    ok( !status, "got %#lx.\n", status );
+    status = BCryptImportKeyPair( alg, NULL, BCRYPT_ECCPUBLIC_BLOB, &ec, buffer, sizeof(buffer), 0 );
+    ok( !status, "got %#lx.\n", status );
+
+    /* the key's algorithm, which binds it to a signature method */
+    status = BCryptGetProperty( rsa, BCRYPT_ALGORITHM_NAME, (UCHAR *)name, sizeof(name), &size, 0 );
+    ok( !status, "got %#lx.\n", status );
+    ok( !wcscmp( name, L"RSA" ), "got %s.\n", debugstr_w( name ) );
+    status = BCryptGetProperty( ec, BCRYPT_ALGORITHM_NAME, (UCHAR *)name, sizeof(name), &size, 0 );
+    ok( !status, "got %#lx.\n", status );
+    ok( !wcscmp( name, L"ECDSA_P256" ), "got %s.\n", debugstr_w( name ) );
+
+    check_single( rv_ecdsa, S_OK, ec, NULL, S_OK, 0, SIG_VALID | DIGEST_VALID, 0, INTERNAL | DIGEST_VALID, 0 );
+    check_single( rv_rsa, S_OK, rsa, NULL, S_OK, 0, SIG_VALID | DIGEST_VALID, 0, INTERNAL | DIGEST_VALID, 0 );
+
+    /* a key of another algorithm fails, in both directions, also with a signature value the key does verify */
+    check_single( rv_ecdsa, S_OK, rsa, NULL, CRYPT_XML_E_VERIFY_FAILED, SIG_INVALID | NOT_RESOLVED, 0,
+                  NOT_RESOLVED, INTERNAL, 0 );
+    check_single( rv_rsa, S_OK, ec, NULL, CRYPT_XML_E_VERIFY_FAILED, SIG_INVALID | NOT_RESOLVED, 0,
+                  NOT_RESOLVED, INTERNAL, 0 );
+    check_single( rv_rsa_uri_ecdsa_sig, S_OK, ec, NULL, CRYPT_XML_E_VERIFY_FAILED, SIG_INVALID | NOT_RESOLVED, 0,
+                  NOT_RESOLVED, INTERNAL, 0 );
+
+    /* HMAC takes no key */
+    check_single( rv_hmac, S_OK, rsa, "secret", CRYPT_XML_E_VERIFY_FAILED, SIG_INVALID | NOT_RESOLVED, 0,
+                  NOT_RESOLVED, INTERNAL, 0 );
+    check_single( rv_hmac, S_OK, ec, "secret", CRYPT_XML_E_VERIFY_FAILED, SIG_INVALID | NOT_RESOLVED, 0,
+                  NOT_RESOLVED, INTERNAL, 0 );
+    check_single( rv_hmac, S_OK, NULL, "secret", S_OK, 0, SIG_VALID | DIGEST_VALID, 0, INTERNAL | DIGEST_VALID, 0 );
+
+    BCryptDestroyKey( ec );
+    BCryptCloseAlgorithmProvider( alg, 0 );
+    CryptXmlClose( keydoc );
+}
+
 START_TEST(cryptxml)
 {
     test_verify_signature();
@@ -1203,4 +1308,5 @@ START_TEST(cryptxml)
     test_identifiers();
     test_c14n11();
     test_exclusive_prefix_list();
+    test_key_algorithm();
 }

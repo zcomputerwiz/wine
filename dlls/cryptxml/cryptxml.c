@@ -1723,6 +1723,19 @@ static HRESULT verify_reference( struct reference *ref )
     return hr;
 }
 
+/* The signature method names the key's algorithm: bcrypt verifies with whatever the key is, so an RSA method with
+ * an ECDSA key (or the reverse) would otherwise check an ECDSA signature. Native fails such a pair. */
+static BOOL key_matches( BCRYPT_KEY_HANDLE key, enum sig_type type )
+{
+    WCHAR name[32];
+    ULONG size;
+
+    if (BCryptGetProperty( key, BCRYPT_ALGORITHM_NAME, (UCHAR *)name, sizeof(name), &size, 0 )) return FALSE;
+    if (type == SIG_RSA) return !wcscmp( name, BCRYPT_RSA_ALGORITHM ) || !wcscmp( name, BCRYPT_RSA_SIGN_ALGORITHM );
+    if (type == SIG_ECDSA) return !wcsncmp( name, BCRYPT_ECDSA_ALGORITHM, wcslen( BCRYPT_ECDSA_ALGORITHM ) );
+    return FALSE;
+}
+
 static HRESULT verify_signature_value( struct signature *sig, BCRYPT_KEY_HANDLE key )
 {
     const struct sig_alg *alg;
@@ -1747,7 +1760,8 @@ static HRESULT verify_signature_value( struct signature *sig, BCRYPT_KEY_HANDLE 
     switch (alg->type)
     {
     case SIG_HMAC:
-        if (sig->hmac_secret &&
+        /* HMAC takes the secret only; a key is refused, like native */
+        if (!key && sig->hmac_secret &&
             SUCCEEDED(compute_hash( alg->hash, sig->hmac_secret, sig->hmac_secret_len, data, len, hash, &hash_len )) &&
             hash_len == sig->sig.SignatureValue.cbData &&
             !memcmp( hash, sig->sig.SignatureValue.pbData, hash_len ))
@@ -1759,7 +1773,7 @@ static HRESULT verify_signature_value( struct signature *sig, BCRYPT_KEY_HANDLE 
     {
         BCRYPT_PKCS1_PADDING_INFO padding = { alg->hash };
 
-        if (!key) break;
+        if (!key || !key_matches( key, alg->type )) break;
         if (FAILED(compute_hash( alg->hash, NULL, 0, data, len, hash, &hash_len ))) break;
         if (!BCryptVerifySignature( key, alg->type == SIG_RSA ? &padding : NULL, hash, hash_len,
                                     sig->sig.SignatureValue.pbData, sig->sig.SignatureValue.cbData,
