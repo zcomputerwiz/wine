@@ -128,6 +128,8 @@ static HRESULT WINAPI package_manager_AddPackageAsync( IPackageManager *iface, I
     IIterable_Uri *dependencies, DeploymentOptions options, IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress **operation )
 {
     FIXME( "iface %p, uri %p, dependencies %p, options %d, operation %p stub!\n", iface, uri, dependencies, options, operation );
+    /* development mode is for RegisterPackageAsync only: Windows refuses it here (windows.applicationmodel's model test) */
+    if (options & DeploymentOptions_DevelopmentMode) return E_INVALIDARG;
     return start_install( uri, options, FALSE, operation );
 }
 
