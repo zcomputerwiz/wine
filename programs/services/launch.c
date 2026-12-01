@@ -216,7 +216,8 @@ static NTSTATUS start_launch( const struct wex_x_launch_req *req, const char *st
     else
     {
         status = 0xc0070000 | (GetLastError() & 0xffff);  /* FACILITY_NTWIN32: the error itself reaches session 0 */
-        WINE_WARN( "launch: %s could not start: %lu\n", wine_dbgstr_w( image ), GetLastError() );
+        WINE_WARN( "launch: %s could not start: %lu (directory %s)\n", wine_dbgstr_w( image ), GetLastError(),
+                   wine_dbgstr_w( cwd ) );
     }
     if (env) DestroyEnvironmentBlock( env );
     free( cmdline );
