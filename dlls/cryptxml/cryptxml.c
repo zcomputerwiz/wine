@@ -287,6 +287,7 @@ static HRESULT read_element( IXmlReader *reader, struct heap *heap, struct node 
 struct units
 {
     BYTE  *data;
+    ULONG  size;     /* in bytes; an odd last byte of UTF-16 is copied but not scanned */
     ULONG  count;
     UINT   width;    /* 1 or 2 */
     BOOL   big_endian;
@@ -319,8 +320,8 @@ static BOOL set_unit_cr( struct units *u, ULONG i )
 
     if (!u->copy)
     {
-        if (!(u->copy = malloc( u->count * u->width ))) return FALSE;
-        memcpy( u->copy, u->data, u->count * u->width );
+        if (!(u->copy = malloc( u->size ))) return FALSE;
+        memcpy( u->copy, u->data, u->size );
     }
     p = u->copy + i * u->width;
     if (u->width == 1) p[0] = '\r';
@@ -331,7 +332,7 @@ static BOOL set_unit_cr( struct units *u, ULONG i )
 
 static HRESULT native_attribute_line_ends( BYTE *data, ULONG size, BYTE **ret )
 {
-    struct units u = { data, size, 1, FALSE, NULL };
+    struct units u = { data, size, size, 1, FALSE, NULL };
     ULONG i = 0;
 
     *ret = NULL;
@@ -343,6 +344,8 @@ static HRESULT native_attribute_line_ends( BYTE *data, ULONG size, BYTE **ret )
         u.big_endian = TRUE;
     }
     u.count = size / u.width;
+    /* native refuses UTF-16 of an odd length; Wine's xmllite would ignore the last byte */
+    if (u.width == 2 && (size & 1)) return WS_E_INVALID_FORMAT;
 
     while (i < u.count)
     {
