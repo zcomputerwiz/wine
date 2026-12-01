@@ -816,6 +816,76 @@ static const char rv_sigs_17[] =
     "lA6UZtsEg2D+9nmec=</ds:SignatureValue></ds:Signature></r>"
     ;
 
+static const char rv_hmac_len_256[] =
+    "<r><Data Id=\"d\">x</Data><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><"
+    "ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:Canonical"
+    "izationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#hmac-sha256\"><ds"
+    ":HMACOutputLength>256</ds:HMACOutputLength></ds:SignatureMethod><ds:Reference URI=\"#d\"><ds:DigestMet"
+    "hod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>hhgSxCt1fu"
+    "s03rcIcdax/Wtikc+3WeT5slcDxTLG+94=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue"
+    ">ZIDDyrJ/PmU/Lj6/nARSshc7RIUqmB6obgfj6ncczt8=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_hmac_len_128_trunc[] =
+    "<r><Data Id=\"d\">x</Data><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><"
+    "ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:Canonical"
+    "izationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#hmac-sha256\"><ds"
+    ":HMACOutputLength>128</ds:HMACOutputLength></ds:SignatureMethod><ds:Reference URI=\"#d\"><ds:DigestMet"
+    "hod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>hhgSxCt1fu"
+    "s03rcIcdax/Wtikc+3WeT5slcDxTLG+94=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue"
+    ">nxLATqf0BPu2xscQwk2msw==</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_hmac_len_128_full[] =
+    "<r><Data Id=\"d\">x</Data><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><"
+    "ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:Canonical"
+    "izationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#hmac-sha256\"><ds"
+    ":HMACOutputLength>128</ds:HMACOutputLength></ds:SignatureMethod><ds:Reference URI=\"#d\"><ds:DigestMet"
+    "hod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>hhgSxCt1fu"
+    "s03rcIcdax/Wtikc+3WeT5slcDxTLG+94=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue"
+    ">nxLATqf0BPu2xscQwk2ms35OsJzRgHJ8VDzDLWHFDUw=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_hmac_len_160_trunc[] =
+    "<r><Data Id=\"d\">x</Data><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><"
+    "ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:Canonical"
+    "izationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#hmac-sha256\"><ds"
+    ":HMACOutputLength>160</ds:HMACOutputLength></ds:SignatureMethod><ds:Reference URI=\"#d\"><ds:DigestMet"
+    "hod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>hhgSxCt1fu"
+    "s03rcIcdax/Wtikc+3WeT5slcDxTLG+94=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue"
+    ">4ngVzYmGg5KWa7ENiYs7O+xtIXk=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_hmac_len_80_trunc[] =
+    "<r><Data Id=\"d\">x</Data><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><"
+    "ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:Canonical"
+    "izationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#hmac-sha256\"><ds"
+    ":HMACOutputLength>80</ds:HMACOutputLength></ds:SignatureMethod><ds:Reference URI=\"#d\"><ds:DigestMeth"
+    "od Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>hhgSxCt1fus"
+    "03rcIcdax/Wtikc+3WeT5slcDxTLG+94=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>"
+    "cujx2P09anAcSQ==</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_hmac_len_8_full[] =
+    "<r><Data Id=\"d\">x</Data><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><"
+    "ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:Canonical"
+    "izationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#hmac-sha256\"><ds"
+    ":HMACOutputLength>8</ds:HMACOutputLength></ds:SignatureMethod><ds:Reference URI=\"#d\"><ds:DigestMetho"
+    "d Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>hhgSxCt1fus0"
+    "3rcIcdax/Wtikc+3WeT5slcDxTLG+94=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>S"
+    "fuMW8LmueWmRFtPtvZeBLnMSMpMa1TRBqUgXuOuRJY=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_hmac_len_0_full[] =
+    "<r><Data Id=\"d\">x</Data><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><"
+    "ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:Canonical"
+    "izationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#hmac-sha256\"><ds"
+    ":HMACOutputLength>0</ds:HMACOutputLength></ds:SignatureMethod><ds:Reference URI=\"#d\"><ds:DigestMetho"
+    "d Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>hhgSxCt1fus0"
+    "3rcIcdax/Wtikc+3WeT5slcDxTLG+94=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>0"
+    "HfrsX0E5RtY9BZ5AeKMTigK3UnrNDNSY7lp5NKq688=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
 static void test_verify_signature(void)
 {
     static const BYTE signature[] =
@@ -1687,6 +1757,26 @@ static void test_concurrency(void)
                   CRYPT_XML_FLAG_NO_SERIALIZE );
 }
 
+static void test_hmac_output_length(void)
+{
+    /* HMACOutputLength is not read: the whole HMAC must match, so truncated values fail whatever is declared,
+     * and full values pass whatever is declared (zero, below the minimum, shorter than the HMAC) */
+    check_single( rv_hmac_len_256, S_OK, NULL, "secret", S_OK, 0, SIG_VALID | DIGEST_VALID, 0,
+                  INTERNAL | DIGEST_VALID, 0 );
+    check_single( rv_hmac_len_128_full, S_OK, NULL, "secret", S_OK, 0, SIG_VALID | DIGEST_VALID, 0,
+                  INTERNAL | DIGEST_VALID, 0 );
+    check_single( rv_hmac_len_8_full, S_OK, NULL, "secret", S_OK, 0, SIG_VALID | DIGEST_VALID, 0,
+                  INTERNAL | DIGEST_VALID, 0 );
+    check_single( rv_hmac_len_0_full, S_OK, NULL, "secret", S_OK, 0, SIG_VALID | DIGEST_VALID, 0,
+                  INTERNAL | DIGEST_VALID, 0 );
+    check_single( rv_hmac_len_160_trunc, S_OK, NULL, "secret", CRYPT_XML_E_VERIFY_FAILED, SIG_INVALID | NOT_RESOLVED,
+                  0, NOT_RESOLVED, INTERNAL, 0 );
+    check_single( rv_hmac_len_128_trunc, S_OK, NULL, "secret", CRYPT_XML_E_VERIFY_FAILED, SIG_INVALID | NOT_RESOLVED,
+                  0, NOT_RESOLVED, INTERNAL, 0 );
+    check_single( rv_hmac_len_80_trunc, S_OK, NULL, "secret", CRYPT_XML_E_VERIFY_FAILED, SIG_INVALID | NOT_RESOLVED,
+                  0, NOT_RESOLVED, INTERNAL, 0 );
+}
+
 START_TEST(cryptxml)
 {
     test_verify_signature();
@@ -1700,4 +1790,5 @@ START_TEST(cryptxml)
     test_adjacent_text();
     test_limits();
     test_concurrency();
+    test_hmac_output_length();
 }

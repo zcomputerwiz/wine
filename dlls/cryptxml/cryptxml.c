@@ -1884,6 +1884,16 @@ static HRESULT verify_reference( struct reference *ref )
     return hr;
 }
 
+/* compares in a time that does not depend on where the values differ */
+static BOOL equal_secret( const BYTE *a, const BYTE *b, ULONG len )
+{
+    BYTE diff = 0;
+    ULONG i;
+
+    for (i = 0; i < len; i++) diff |= a[i] ^ b[i];
+    return !diff;
+}
+
 /* The signature method names the key's algorithm: bcrypt verifies with whatever the key is, so an RSA method with
  * an ECDSA key (or the reverse) would otherwise check an ECDSA signature. Native fails such a pair. */
 static BOOL key_matches( BCRYPT_KEY_HANDLE key, enum sig_type type )
@@ -1921,11 +1931,13 @@ static HRESULT verify_signature_value( struct signature *sig, BCRYPT_KEY_HANDLE 
     switch (alg->type)
     {
     case SIG_HMAC:
-        /* HMAC takes the secret only; a key is refused, like native */
+        /* HMAC takes the secret only; a key is refused, like native. Like native, an HMACOutputLength parameter
+         * is not read and the whole HMAC must match: a truncated value fails whatever length is declared, so no
+         * short tag can pass (the CVE-2009-0217 class), while a declared length is not checked either. */
         if (!key && sig->hmac_secret &&
             SUCCEEDED(compute_hash( alg->hash, sig->hmac_secret, sig->hmac_secret_len, data, len, hash, &hash_len )) &&
             hash_len == sig->sig.SignatureValue.cbData &&
-            !memcmp( hash, sig->sig.SignatureValue.pbData, hash_len ))
+            equal_secret( hash, sig->sig.SignatureValue.pbData, hash_len ))
             ret = S_OK;
         break;
 
