@@ -49,6 +49,7 @@
 #include "thread.h"
 #include "session0.h"
 #include "session0_x.h"
+#include "e1s_token.h"
 
 /* ---- the owner's side: the process kind ---- */
 
@@ -612,12 +613,71 @@ static void pcall_open_granted( struct x_pcall *call, unsigned long long ref, co
 #define X_LAUNCH_MAX_PENDING     4   /* per calling process (section 5) */
 #define X_LAUNCH_MAX_PER_MINUTE  30
 
+/* the audit's Event Log side (section 7, the review's R4): each launch's outcome is queued here, and session 0's
+ * EventLog service takes the records (get_session_launch_audit) and writes them to the System log under its own
+ * source. The server cannot write the Event Log, and the caller (or the session's service manager) is not the one
+ * to trust with writing its own audit. A full queue drops its oldest record; this server's log keeps every line. */
+#define LAUNCH_AUDIT_MAX     64
+#define LAUNCH_AUDIT_CMDLINE 256  /* characters: command lines can carry secrets */
+
+struct launch_audit
+{
+    unsigned int  caller_pid;
+    unsigned int  session;
+    unsigned int  status;      /* 0 started, else why not */
+    data_size_t   sid_len;
+    data_size_t   image_len;   /* bytes */
+    data_size_t   cmdline_len; /* bytes */
+    char          sid[SECURITY_MAX_SID_SIZE];
+    WCHAR         image[MAX_PATH];
+    WCHAR         cmdline[LAUNCH_AUDIT_CMDLINE];
+};
+
+static struct launch_audit *launch_audits[LAUNCH_AUDIT_MAX];
+static unsigned int launch_audit_first, launch_audit_count;
+
+static struct launch_audit *launch_audit_new( struct token *token, unsigned int session, const WCHAR *image,
+                                              data_size_t image_len, const WCHAR *cmdline, data_size_t cmdline_len )
+{
+    struct launch_audit *a = calloc( 1, sizeof(*a) );
+    const struct sid *user = token_get_user_sid( token );
+
+    if (!a) return NULL;
+    a->caller_pid = current->process->id;
+    a->session = session;
+    if (user && sid_len( user ) <= sizeof(a->sid))
+    {
+        a->sid_len = sid_len( user );
+        memcpy( a->sid, user, a->sid_len );
+    }
+    a->image_len = min( image_len / sizeof(WCHAR), ARRAY_SIZE(a->image) ) * sizeof(WCHAR);
+    memcpy( a->image, image, a->image_len );
+    a->cmdline_len = min( cmdline_len / sizeof(WCHAR), ARRAY_SIZE(a->cmdline) ) * sizeof(WCHAR);
+    memcpy( a->cmdline, cmdline, a->cmdline_len );
+    return a;
+}
+
+/* queue a launch's outcome for the Event Log (takes the record) */
+static void launch_audit_queue( struct launch_audit *a, unsigned int status )
+{
+    if (!a) return;
+    a->status = status;
+    if (launch_audit_count == LAUNCH_AUDIT_MAX)
+    {
+        free( launch_audits[launch_audit_first] );
+        launch_audit_first = (launch_audit_first + 1) % LAUNCH_AUDIT_MAX;
+        launch_audit_count--;
+    }
+    launch_audits[(launch_audit_first + launch_audit_count++) % LAUNCH_AUDIT_MAX] = a;
+}
+
 struct x_launch
 {
     unsigned int   session;  /* the session's server is looked up at each use (its peer may have changed) */
     unsigned int   pid;      /* 0 before the session's reply */
     unsigned int   holders;  /* the process stand-in and the thread stand-in */
     int            resumed;
+    struct launch_audit *audit;  /* until the session's answer */
 };
 
 static void launch_ctl( struct x_launch *launch, unsigned int op )
@@ -645,6 +705,8 @@ static void launch_release( struct x_launch *launch )
                  launch->pid, launch->session );
         launch_ctl( launch, WEX_LAUNCH_END );
     }
+    /* never answered (session 0's link went, or it was past its deadline): refused, as far as the audit knows */
+    launch_audit_queue( launch->audit, STATUS_TIMEOUT );
     free( launch );
 }
 
@@ -793,6 +855,9 @@ static void pcall_launch_done( void *ctx, unsigned int status, const struct wex_
         rproc->launch->pid = lr.pid;
         call->tid = lr.tid;
     }
+    /* the session's answer is the launch's outcome for the audit (a start past the deadline is released at once) */
+    launch_audit_queue( rproc->launch->audit, (call->status != STATUS_PENDING && !status) ? STATUS_TIMEOUT : status );
+    rproc->launch->audit = NULL;
     if (call->status != STATUS_PENDING)
     {
         /* past its deadline: nobody takes it, so it never runs (the call's stand-in goes, and with it the launch) */
@@ -838,6 +903,7 @@ int x_launch_start( struct token *token, unsigned int session, const struct star
     struct x_rproc *rproc;
     struct x_pcall *call;
     struct x_peer *peer;
+    struct launch_audit *audit;
     unsigned int status;
     data_size_t desc_size;
     char *extra;
@@ -849,21 +915,27 @@ int x_launch_start( struct token *token, unsigned int session, const struct star
     launch_audit_str( cmdline_a, sizeof(cmdline_a),
                       (const WCHAR *)(strings + data->imagepath_len + data->curdir_len + data->dllpath_len),
                       data->cmdline_len );
+    audit = launch_audit_new( token, session, (const WCHAR *)strings, data->imagepath_len,
+                              (const WCHAR *)(strings + data->imagepath_len + data->curdir_len + data->dllpath_len),
+                              data->cmdline_len );
     /* C4: held, enabled or not (closest black-box behaviour, not measured); only on this path */
     if (!token_holds_privilege( caller, SeTcbPrivilege ) ||
         !token_holds_privilege( caller, SeAssignPrimaryTokenPrivilege ))
     {
         fprintf( stderr, "session0: launch refused for process %04x (privilege): %s\n", current->process->id, image_a );
+        launch_audit_queue( audit, STATUS_PRIVILEGE_NOT_HELD );
         set_error( STATUS_PRIVILEGE_NOT_HELD );
         return 1;
     }
     if (!(peer = x_peer_of_session( session )))
     {
+        launch_audit_queue( audit, STATUS_NO_TOKEN );
         set_error( STATUS_NO_TOKEN );  /* the session has no link any more */
         return 1;
     }
     if (!(desc = x_describe_caller( current, &desc_size, &status )))
     {
+        launch_audit_queue( audit, status );
         set_error( status );
         return 1;
     }
@@ -881,6 +953,7 @@ int x_launch_start( struct token *token, unsigned int session, const struct star
     extra_size = (size_t)data->imagepath_len + data->cmdline_len + data->curdir_len;
     if (!(extra = malloc( extra_size ? extra_size : 1 )))
     {
+        launch_audit_queue( audit, STATUS_NO_MEMORY );
         free( desc );
         return 1;
     }
@@ -894,9 +967,11 @@ int x_launch_start( struct token *token, unsigned int session, const struct star
     if (!(launch = calloc( 1, sizeof(*launch) )) || !(rproc = alloc_object( &rproc_ops )))
     {
         free( launch );
+        launch_audit_queue( audit, STATUS_NO_MEMORY );
         goto fail;
     }
     launch->session = session;
+    launch->audit = audit;  /* from here the launch owns it: its outcome or its release queues it */
     launch->holders = 1;  /* the process stand-in */
     rproc->sync = NULL;
     rproc->held = NULL;
@@ -927,6 +1002,8 @@ int x_launch_start( struct token *token, unsigned int session, const struct star
     if (!(call->rproc->sync = create_internal_sync( 1, 0 )) || !(call->sync = create_internal_sync( 1, 0 ))) goto fail;
     if (!launch_caller_enter( current->process->id ))
     {
+        launch_audit_queue( launch->audit, STATUS_INSUFFICIENT_RESOURCES );
+        launch->audit = NULL;
         set_error( STATUS_INSUFFICIENT_RESOURCES );  /* 1450 */
         goto fail;
     }
@@ -938,14 +1015,16 @@ int x_launch_start( struct token *token, unsigned int session, const struct star
     desc = extra = NULL;
     if (status != STATUS_PENDING)
     {
+        launch_audit_queue( launch->audit, status );
+        launch->audit = NULL;
         launch_caller_leave( current->process->id );
         release_object( call );  /* the call's reference */
         release_object( call );
         set_error( status );
         return 1;
     }
-    /* the audit (section 7): the journal gets it through this server's log; the Event Log entry is written by the
-     * session's service manager, which starts it */
+    /* the audit (section 7): the journal gets it through this server's log; the Event Log entry from the queue above,
+     * once the session answers */
     fprintf( stderr, "session0: launch by process %04x into session %u: %s [%s]%s\n", current->process->id, session,
              image_a, cmdline_a, (lreq.flags & WEX_LAUNCH_SUSPENDED) ? " (suspended)" : "" );
     call->timeout = add_timeout_user( -(timeout_t)X_LAUNCH_DEADLINE * TICKS_PER_SEC, pcall_deadline, call );
@@ -1412,4 +1491,46 @@ DECL_HANDLER(x_launch_result)
         release_object( rt );
     }
     release_object( call );
+}
+
+/* B216 step 2 (R4): session 0's EventLog service takes the oldest queued launch record: the caller, the session,
+ * the outcome, then the launch token's user SID, the image and the command line (shortened). Only a process of
+ * session 0 running as SYSTEM with SeTcbPrivilege, as the service does: command lines can carry secrets, and taking a
+ * record keeps it out of the log. STATUS_NO_MORE_ENTRIES when none waits. */
+DECL_HANDLER(get_session_launch_audit)
+{
+    struct token *token = current->process->token;
+    const struct sid *user = token ? token_get_user_sid( token ) : NULL;
+    struct launch_audit *a;
+    char *data;
+
+    if (!session0_server)
+    {
+        set_error( STATUS_NOT_SUPPORTED );
+        return;
+    }
+    if (!user || !equal_sid( user, &local_system_sid ) || !token_holds_privilege( token, SeTcbPrivilege ))
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        return;
+    }
+    if (!launch_audit_count)
+    {
+        set_error( STATUS_NO_MORE_ENTRIES );
+        return;
+    }
+    a = launch_audits[launch_audit_first];
+    if (!(data = set_reply_data_size( a->sid_len + a->image_len + a->cmdline_len ))) return;
+    memcpy( data, a->sid, a->sid_len );
+    memcpy( data + a->sid_len, a->image, a->image_len );
+    memcpy( data + a->sid_len + a->image_len, a->cmdline, a->cmdline_len );
+    reply->caller_pid  = a->caller_pid;
+    reply->session     = a->session;
+    reply->status      = a->status;
+    reply->sid_len     = a->sid_len;
+    reply->image_len   = a->image_len;
+    launch_audits[launch_audit_first] = NULL;
+    launch_audit_first = (launch_audit_first + 1) % LAUNCH_AUDIT_MAX;
+    launch_audit_count--;
+    free( a );
 }

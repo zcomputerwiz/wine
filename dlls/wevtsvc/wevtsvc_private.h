@@ -88,4 +88,7 @@ extern void journal_dispatch( void *item );
 extern void journal_record( const WCHAR *log, const WCHAR *source, WORD type, DWORD id, const BYTE *sid,
                             DWORD sid_size, const WCHAR *strings, DWORD num_strings, DWORD number );
 
+/* launchaudit.c (WineExplorer, B216 step 2): session 0's launches into users' sessions, session 0 only */
+extern void launch_audit_drain(void);
+
 #endif /* __WEVTSVC_PRIVATE_H */

@@ -134,6 +134,20 @@ static void dump_x_launch_result_reply( const struct x_launch_result_reply *req 
     fprintf( stderr, ", tid=%04x", req->tid );
 }
 
+static void dump_get_session_launch_audit_request( const struct get_session_launch_audit_request *req )
+{
+}
+
+static void dump_get_session_launch_audit_reply( const struct get_session_launch_audit_reply *req )
+{
+    fprintf( stderr, " caller_pid=%04x", req->caller_pid );
+    fprintf( stderr, ", session=%08x", req->session );
+    fprintf( stderr, ", status=%08x", req->status );
+    fprintf( stderr, ", sid_len=%u", req->sid_len );
+    fprintf( stderr, ", image_len=%u", req->image_len );
+    dump_varargs_bytes( ", data=", cur_size );
+}
+
 static void dump_get_new_process_info_request( const struct get_new_process_info_request *req )
 {
     fprintf( stderr, " info=%04x", req->info );
@@ -4063,6 +4077,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_get_session_launch_request,
     (dump_func)dump_set_session_launch_result_request,
     (dump_func)dump_x_launch_result_request,
+    (dump_func)dump_get_session_launch_audit_request,
     (dump_func)dump_get_new_process_info_request,
     (dump_func)dump_new_thread_request,
     (dump_func)dump_get_startup_info_request,
@@ -4418,6 +4433,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_get_session_launch_reply,
     NULL,
     (dump_func)dump_x_launch_result_reply,
+    (dump_func)dump_get_session_launch_audit_reply,
     (dump_func)dump_get_new_process_info_reply,
     (dump_func)dump_new_thread_reply,
     (dump_func)dump_get_startup_info_reply,
@@ -4773,6 +4789,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "get_session_launch",
     "set_session_launch_result",
     "x_launch_result",
+    "get_session_launch_audit",
     "get_new_process_info",
     "new_thread",
     "get_startup_info",

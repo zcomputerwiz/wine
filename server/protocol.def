@@ -1229,6 +1229,19 @@ typedef volatile struct
 @END
 
 
+/* WineExplorer B216 step 2 (R4), session 0: the EventLog service takes the oldest queued launch record: the user's
+   SID (sid_len bytes), the image (image_len bytes) and the shortened command line (the rest) */
+@REQ(get_session_launch_audit)
+@REPLY
+    process_id_t caller_pid;
+    unsigned int session;
+    unsigned int status;
+    data_size_t  sid_len;
+    data_size_t  image_len;
+    VARARG(data,bytes);
+@END
+
+
 /* Retrieve information about a newly started process */
 @REQ(get_new_process_info)
     obj_handle_t info;           /* info handle returned from new_process_request */

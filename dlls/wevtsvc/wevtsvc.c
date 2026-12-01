@@ -1075,6 +1075,7 @@ static void serve(void)
             }
         }
         sweep_closed();
+        if (in_session0) launch_audit_drain();  /* WineExplorer B216 step 2: at most a second after the launch */
         if (WaitForSingleObject( changed, 0 ) == WAIT_OBJECT_0) reload_settings( key, changed );
         /* at most one flush a second (E5) */
         if (GetTickCount() - last_flush >= 1000)
