@@ -19,10 +19,13 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
-/* In session 0 only. Session 0's server queues the outcome of each launch a service of session 0 asked for into a
- * user's session; the service takes the records from its own thread (the store has one) and writes them to the
- * System log under our own source, "WineExplorer Session 0": 9100 started, 9101 refused. Not the caller, nor the
- * session's service manager: neither is the one to write its own audit, and the server cannot write the log. */
+/* In session 0 only. Session 0's server keeps the outcome of each launch a service of session 0 asked for into a
+ * user's session (a ring of numbered records that reading never removes, the review's A2); the service reads them
+ * from its own thread (the store has one), keeping its own cursor, and writes them to the System log under our own
+ * source, "WineExplorer Session 0": 9100 started, 9101 refused, 9102 when the numbers show records it never saw. Not
+ * the caller, nor the session's service manager: neither is the one to write its own audit, and the server cannot
+ * write the log. After a restart of the service the cursor starts again at the oldest record the ring keeps, so a
+ * record may be written twice then, never lost silently. */
 
 #include <stdarg.h>
 #include <stdlib.h>
@@ -45,6 +48,9 @@ WINE_DEFAULT_DEBUG_CHANNEL(eventlog);
 #define LAUNCH_SOURCE L"WineExplorer Session 0"
 #define LAUNCH_EVENT_STARTED 9100
 #define LAUNCH_EVENT_REFUSED 9101
+#define LAUNCH_EVENT_LOST    9102
+
+static unsigned int cursor;  /* the last record's number written */
 
 /* the inserts, NUL-separated, in strings; their count */
 static DWORD put_string( WCHAR *strings, DWORD *pos, DWORD max, const WCHAR *s, DWORD len )
@@ -110,7 +116,28 @@ static void store_launch( process_id_t caller, unsigned int session, unsigned in
     free( rec );
 }
 
-/* take what session 0's server queued (at most a bounded batch per call, from the service's thread) */
+static void store_lost( unsigned int count )
+{
+    struct evt_log *log = store_get_log( L"System", TRUE );
+    WCHAR num[16];
+    DWORD size, error;
+    BYTE *rec;
+
+    if (!log) return;
+    swprintf( num, ARRAY_SIZE(num), L"%u", count );
+    if (!(rec = evt_build_record( LAUNCH_SOURCE, EVENTLOG_WARNING_TYPE, 0, LAUNCH_EVENT_LOST, NULL, 0, num,
+                                  (wcslen( num ) + 1) * sizeof(WCHAR), 1, NULL, 0, &size, &error )))
+        return;
+    if (!store_append( log, rec, size ))
+    {
+        notify_log( log );
+        journal_record( log->name, LAUNCH_SOURCE, EVENTLOG_WARNING_TYPE, LAUNCH_EVENT_LOST, NULL, 0, num, 1,
+                        log->next - 1 );
+    }
+    free( rec );
+}
+
+/* read what session 0's server kept since the cursor (at most a bounded batch per call, from the service's thread) */
 void launch_audit_drain(void)
 {
     static BYTE buf[2048];
@@ -119,15 +146,17 @@ void launch_audit_drain(void)
     for (i = 0; i < 64; i++)
     {
         process_id_t caller = 0;
-        unsigned int session = 0, status = 0;
+        unsigned int seq = 0, session = 0, status = 0;
         data_size_t sid_len = 0, image_len = 0, total = 0;
         NTSTATUS ret;
 
         SERVER_START_REQ( get_session_launch_audit )
         {
+            req->after = cursor;
             wine_server_set_reply( req, buf, sizeof(buf) );
             if (!(ret = wine_server_call( req )))
             {
+                seq = reply->seq;
                 caller = reply->caller_pid;
                 session = reply->session;
                 status = reply->status;
@@ -143,6 +172,9 @@ void launch_audit_drain(void)
                 WARN( "cannot take the launch audit: %#lx\n", ret );
             return;
         }
+        /* a gap after the first record read: the ring dropped records this service never saw */
+        if (cursor && seq > cursor + 1) store_lost( seq - cursor - 1 );
+        cursor = seq;
         if (sid_len > total || image_len > total - sid_len) continue;
         store_launch( caller, session, status, buf, sid_len, (const WCHAR *)(buf + sid_len), image_len / sizeof(WCHAR),
                       (const WCHAR *)(buf + sid_len + image_len), (total - sid_len - image_len) / sizeof(WCHAR) );

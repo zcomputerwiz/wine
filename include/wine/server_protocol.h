@@ -1246,23 +1246,24 @@ struct x_launch_result_reply
 };
 
 
-/* WineExplorer B216 step 2 (R4), session 0: the EventLog service takes the oldest queued launch record: the user's
-   SID (sid_len bytes), the image (image_len bytes) and the shortened command line (the rest) */
+/* WineExplorer B216 step 2 (R4, A2), session 0: the EventLog service reads the oldest launch record numbered above
+   after (reading removes nothing): the user's SID (sid_len bytes), the image (image_len bytes) and the shortened
+   command line (the rest) */
 struct get_session_launch_audit_request
 {
     struct request_header __header;
-    char __pad_12[4];
+    unsigned int after;
 };
 struct get_session_launch_audit_reply
 {
     struct reply_header __header;
+    unsigned int seq;
     process_id_t caller_pid;
     unsigned int session;
     unsigned int status;
     data_size_t  sid_len;
     data_size_t  image_len;
     /* VARARG(data,bytes); */
-    char __pad_28[4];
 };
 
 

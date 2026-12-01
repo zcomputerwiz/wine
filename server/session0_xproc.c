@@ -614,14 +614,17 @@ static void pcall_open_granted( struct x_pcall *call, unsigned long long ref, co
 #define X_LAUNCH_MAX_PER_MINUTE  30
 
 /* the audit's Event Log side (section 7, the review's R4): each launch's outcome is queued here, and session 0's
- * EventLog service takes the records (get_session_launch_audit) and writes them to the System log under its own
+ * EventLog service reads the records (get_session_launch_audit) and writes them to the System log under its own
  * source. The server cannot write the Event Log, and the caller (or the session's service manager) is not the one
- * to trust with writing its own audit. A full queue drops its oldest record; this server's log keeps every line. */
+ * to trust with writing its own audit. Reading never removes a record (the review's A2: a caller holds SeTcb too and
+ * must not be able to take its own records away); each has a sequence number and the reader keeps its own cursor,
+ * so a reader that fell behind sees the gap. A full ring drops its oldest record; this server's log keeps every line. */
 #define LAUNCH_AUDIT_MAX     64
 #define LAUNCH_AUDIT_CMDLINE 256  /* characters: command lines can carry secrets */
 
 struct launch_audit
 {
+    unsigned int  seq;         /* from 1, in queueing order */
     unsigned int  caller_pid;
     unsigned int  session;
     unsigned int  status;      /* 0 started, else why not */
@@ -634,7 +637,7 @@ struct launch_audit
 };
 
 static struct launch_audit *launch_audits[LAUNCH_AUDIT_MAX];
-static unsigned int launch_audit_first, launch_audit_count;
+static unsigned int launch_audit_first, launch_audit_count, launch_audit_seq;
 
 static struct launch_audit *launch_audit_new( struct token *token, unsigned int session, const WCHAR *image,
                                               data_size_t image_len, const WCHAR *cmdline, data_size_t cmdline_len )
@@ -662,6 +665,7 @@ static void launch_audit_queue( struct launch_audit *a, unsigned int status )
 {
     if (!a) return;
     a->status = status;
+    a->seq = ++launch_audit_seq;
     if (launch_audit_count == LAUNCH_AUDIT_MAX)
     {
         free( launch_audits[launch_audit_first] );
@@ -1493,15 +1497,17 @@ DECL_HANDLER(x_launch_result)
     release_object( call );
 }
 
-/* B216 step 2 (R4): session 0's EventLog service takes the oldest queued launch record: the caller, the session,
- * the outcome, then the launch token's user SID, the image and the command line (shortened). Only a process of
- * session 0 running as SYSTEM with SeTcbPrivilege, as the service does: command lines can carry secrets, and taking a
- * record keeps it out of the log. STATUS_NO_MORE_ENTRIES when none waits. */
+/* B216 step 2 (R4, A2): session 0's EventLog service reads the oldest launch record whose sequence number is above
+ * req->after: the caller, the session, the outcome, then the launch token's user SID, the image and the command line
+ * (shortened). Reading removes nothing, so any reader is harmless to the log; still only a process of session 0
+ * running as SYSTEM with SeTcbPrivilege, as the service does (command lines can carry secrets). STATUS_NO_MORE_ENTRIES
+ * when none is newer. */
 DECL_HANDLER(get_session_launch_audit)
 {
     struct token *token = current->process->token;
     const struct sid *user = token ? token_get_user_sid( token ) : NULL;
-    struct launch_audit *a;
+    struct launch_audit *a = NULL;
+    unsigned int i;
     char *data;
 
     if (!session0_server)
@@ -1514,23 +1520,29 @@ DECL_HANDLER(get_session_launch_audit)
         set_error( STATUS_ACCESS_DENIED );
         return;
     }
-    if (!launch_audit_count)
+    /* the ring is in sequence order: the first record above the reader's cursor */
+    for (i = 0; i < launch_audit_count; i++)
+    {
+        struct launch_audit *r = launch_audits[(launch_audit_first + i) % LAUNCH_AUDIT_MAX];
+        if (r->seq > req->after)
+        {
+            a = r;
+            break;
+        }
+    }
+    if (!a)
     {
         set_error( STATUS_NO_MORE_ENTRIES );
         return;
     }
-    a = launch_audits[launch_audit_first];
     if (!(data = set_reply_data_size( a->sid_len + a->image_len + a->cmdline_len ))) return;
     memcpy( data, a->sid, a->sid_len );
     memcpy( data + a->sid_len, a->image, a->image_len );
     memcpy( data + a->sid_len + a->image_len, a->cmdline, a->cmdline_len );
+    reply->seq         = a->seq;
     reply->caller_pid  = a->caller_pid;
     reply->session     = a->session;
     reply->status      = a->status;
     reply->sid_len     = a->sid_len;
     reply->image_len   = a->image_len;
-    launch_audits[launch_audit_first] = NULL;
-    launch_audit_first = (launch_audit_first + 1) % LAUNCH_AUDIT_MAX;
-    launch_audit_count--;
-    free( a );
 }

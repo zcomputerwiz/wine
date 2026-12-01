@@ -94,3 +94,8 @@ SymbolicName=WEX_MSG_SESSION_LAUNCH_REFUSED
 Language=ENU
 Process %1 of session 0 was refused a program in session %2 as %3: %4 (command line: %5). Result: %6
 .
+MessageId=9102
+SymbolicName=WEX_MSG_SESSION_LAUNCH_LOST
+Language=ENU
+%1 records of programs that services of session 0 started in users' sessions were lost before the Event Log read them. Session 0's server log still has them.
+.

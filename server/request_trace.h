@@ -136,11 +136,13 @@ static void dump_x_launch_result_reply( const struct x_launch_result_reply *req 
 
 static void dump_get_session_launch_audit_request( const struct get_session_launch_audit_request *req )
 {
+    fprintf( stderr, " after=%08x", req->after );
 }
 
 static void dump_get_session_launch_audit_reply( const struct get_session_launch_audit_reply *req )
 {
-    fprintf( stderr, " caller_pid=%04x", req->caller_pid );
+    fprintf( stderr, " seq=%08x", req->seq );
+    fprintf( stderr, ", caller_pid=%04x", req->caller_pid );
     fprintf( stderr, ", session=%08x", req->session );
     fprintf( stderr, ", status=%08x", req->status );
     fprintf( stderr, ", sid_len=%u", req->sid_len );
