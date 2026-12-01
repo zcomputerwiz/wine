@@ -298,6 +298,7 @@ struct wayland_surface
     struct wl_surface *wl_surface;
     struct wp_viewport *wp_viewport;
     struct wp_fractional_scale_v1 *wp_fractional_scale_v1;
+    ULONGLONG wex_scale_wait_since;   /* tick count of the first hosting update that waited for the shell's conversion (0: none) */
     struct wayland_shm_buffer *small_icon_buffer;
     struct wayland_shm_buffer *big_icon_buffer;
 
