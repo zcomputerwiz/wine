@@ -583,7 +583,7 @@ static void save_subkeys( const struct key *key, const struct key *base, FILE *f
     /* save key if it has either some values or no subkeys, or needs special options */
     /* keys with no values but subkeys are saved implicitly by saving the subkeys */
     if ((key->last_value >= 0) || (key->last_subkey == -1) || key->class || (key->flags & KEY_SYMLINK) ||
-        (session0_server && key->obj.sd))
+        key->obj.sd)
     {
         fprintf( f, "\n[" );
         if (key != base) dump_path( key, base, f );
@@ -595,8 +595,9 @@ static void save_subkeys( const struct key *key, const struct key *base, FILE *f
             dump_strW( key->class, key->classlen, f, "\"\"" );
             fprintf( f, "\"\n" );
         }
-        /* the system tier's stored key permission */
-        if (session0_server && key->obj.sd)
+        /* the stored key permission: every server saves what it loads (B83), so a hive saved outside session 0 (a
+         * plain prefix, a user's hive kept by the user's server) keeps the permissions set on its keys, as on Windows */
+        if (key->obj.sd)
         {
             const struct security_descriptor *sd = key->obj.sd;
             const unsigned char *bytes = (const unsigned char *)sd;
