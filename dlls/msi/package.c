@@ -1102,12 +1102,12 @@ static BOOL is_same_path( const WCHAR *a, const WCHAR *b )
 }
 
 /* a copy of a read-only file is read-only: clear that, so that it can be opened for writing or deleted */
-static void clear_readonly( const WCHAR *path )
+static BOOL clear_readonly( const WCHAR *path )
 {
     DWORD attr = GetFileAttributesW( path );
 
-    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_READONLY))
-        SetFileAttributesW( path, attr & ~FILE_ATTRIBUTE_READONLY );
+    if (attr == INVALID_FILE_ATTRIBUTES) return FALSE;
+    return !(attr & FILE_ATTRIBUTE_READONLY) || SetFileAttributesW( path, attr & ~FILE_ATTRIBUTE_READONLY );
 }
 
 static enum platform parse_platform( const WCHAR *str )
@@ -1577,8 +1577,7 @@ UINT MSI_OpenPackageW(LPCWSTR szPackage, DWORD dwOptions, MSIPACKAGE **pPackage)
             delete_on_close = TRUE;
             /* Remove read-only bit, we are opening it with write access in MSI_OpenDatabaseW below (and a refused
              * copy has to be deletable). */
-            clear_readonly( localfile );
-            if (!msi_copy_is_frozen_file( file, localfile ))
+            if (!clear_readonly( localfile ) || !msi_copy_is_frozen_file( file, localfile ))
             {
                 DeleteFileW( localfile );
                 msiobj_release( &db->hdr );
@@ -1604,8 +1603,7 @@ UINT MSI_OpenPackageW(LPCWSTR szPackage, DWORD dwOptions, MSIPACKAGE **pPackage)
                 msiobj_release( &db->hdr );
                 return r;
             }
-            clear_readonly( tmpfile );
-            if (!msi_copy_is_frozen_file( file, tmpfile ))
+            if (!clear_readonly( tmpfile ) || !msi_copy_is_frozen_file( file, tmpfile ))
             {
                 DeleteFileW( tmpfile );
                 msiobj_release( &db->hdr );
