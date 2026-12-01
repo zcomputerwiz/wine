@@ -886,6 +886,50 @@ static const char rv_hmac_len_0_full[] =
     "HfrsX0E5RtY9BZ5AeKMTigK3UnrNDNSY7lp5NKq688=</ds:SignatureValue></ds:Signature></r>"
     ;
 
+static const char rv_xmllang_on[] =
+    "<r><x Id=\"p\" xml:lang=\"en\">v</x><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:Sign"
+    "edInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:C"
+    "anonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha2"
+    "56\"></ds:SignatureMethod><ds:Reference URI=\"#p\"><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/0"
+    "4/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>22CiL6Pb9GZVF1OEgf6Ef0AMGcujWTuhkMtEgddHsIw=</ds:"
+    "DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>nc7GCj6I6XLoU1n4WI8v8LFMrW/x94rOu7SHTI"
+    "GmzxixEo9/VmA22JJiSNZiobZPrqeezajeDr+jZq8gVFXE2diW/6BeTsnAlE3qgMnso7HicEr5cearlD0pi8/0RCbTGCuuwtbBDN"
+    "ad6JJ2RO9k2OF216pLQb4Xc0ivQIcupCc=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_xmlspace_child[] =
+    "<r><x Id=\"p\"><c xml:space=\"preserve\">v</c></x><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmld"
+    "sig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20"
+    "010315\"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig"
+    "-more#rsa-sha256\"></ds:SignatureMethod><ds:Reference URI=\"#p\"><ds:DigestMethod Algorithm=\"http://www"
+    ".w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>KXfesPgbV22dseU3pUMl+K48qL0mVMdiQJU"
+    "Aozs1KIQ=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>ooFK82czPeUCNPN/kjU459A2"
+    "l0Do9HOeCC2TmEyEhxtvZ/8lT/PEuUoZIPW7Xq7Gw8cMG1ZeJYqQxkMGQS7fshPqQ2ETijf0Gwvk9UDb6Lqy8o9P+40g/FKCUBrk"
+    "AHDafSFsZVHfvqzPYMfPC8sIhDRtmHdwp6P7aQN+GidXZt4=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_inherit_yes[] =
+    "<r><w xml:lang=\"en\"><x Id=\"p\">v</x></w><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><"
+    "ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\""
+    "></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#r"
+    "sa-sha256\"></ds:SignatureMethod><ds:Reference URI=\"#p\"><ds:DigestMethod Algorithm=\"http://www.w3.org"
+    "/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>22CiL6Pb9GZVF1OEgf6Ef0AMGcujWTuhkMtEgddHsI"
+    "w=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>nc7GCj6I6XLoU1n4WI8v8LFMrW/x94r"
+    "Ou7SHTIGmzxixEo9/VmA22JJiSNZiobZPrqeezajeDr+jZq8gVFXE2diW/6BeTsnAlE3qgMnso7HicEr5cearlD0pi8/0RCbTGCu"
+    "uwtbBDNad6JJ2RO9k2OF216pLQb4Xc0ivQIcupCc=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_id_xml_and_Id[] =
+    "<r><x Id=\"p\" xml:id=\"p\">v</x><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedI"
+    "nfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:Cano"
+    "nicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\""
+    "></ds:SignatureMethod><ds:Reference URI=\"#p\"><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/x"
+    "mlenc#sha256\"></ds:DigestMethod><ds:DigestValue>ai+NdSDWGjKSM6ev6qYZybl2s1VI2rH/273bMF4EbQA=</ds:Dig"
+    "estValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>fVFk0vPJxiM+dqfN2h1TuVzUP1pvz4kUEDJ0r7d7Z"
+    "YLeL6yRbwA1cD/gf9ueyheTFhx/tfYDH25SS49WvAPtpN9Sl93Q6F6Rr1HVgzNTqkMYfQw6y3zdc5qOtjgBesIq0RSTXaWP+6w7n"
+    "KGqCI2Gcb+1RpnxJzwAT+iCbsGMArc=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
 static void test_verify_signature(void)
 {
     static const BYTE signature[] =
@@ -1962,6 +2006,27 @@ static void test_concurrent_close(void)
     free( data_xml );
 }
 
+static void test_xml_attributes(void)
+{
+    BCRYPT_KEY_HANDLE key;
+    HCRYPTXML keydoc;
+
+    /* An element that has or inherits xml:* attributes other than xml:base never matches its digest; 32-bit
+     * Windows 11 crashes here. (xml:base itself is covered by test_c14n11.) */
+    if (sizeof(void *) != 8 && strcmp( winetest_platform, "wine" ))
+    {
+        skip( "32-bit Windows crashes on references to elements with xml:* attributes\n" );
+        return;
+    }
+    keydoc = open_rsa_key( &key );
+    check_single( rv_xmllang_on, S_OK, key, NULL, S_OK, DIGEST_INVALID, SIG_VALID, DIGEST_INVALID, INTERNAL, 0 );
+    check_single( rv_inherit_yes, S_OK, key, NULL, S_OK, DIGEST_INVALID, SIG_VALID, DIGEST_INVALID, INTERNAL, 0 );
+    check_single( rv_id_xml_and_Id, S_OK, key, NULL, S_OK, DIGEST_INVALID, SIG_VALID, DIGEST_INVALID, INTERNAL, 0 );
+    /* on a descendant they are canonicalized normally */
+    check_single( rv_xmlspace_child, S_OK, key, NULL, S_OK, 0, SIG_VALID | DIGEST_VALID, 0, INTERNAL | DIGEST_VALID, 0 );
+    CryptXmlClose( keydoc );
+}
+
 START_TEST(cryptxml)
 {
     test_verify_signature();
@@ -1978,4 +2043,5 @@ START_TEST(cryptxml)
     test_hmac_output_length();
     test_large_canonical_forms();
     test_concurrent_close();
+    test_xml_attributes();
 }

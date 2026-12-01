@@ -169,7 +169,6 @@ struct id_entry
 {
     const WCHAR         *value;
     const struct node   *node;
-    BOOL                 xml_only;  /* named by xml:id only */
 };
 
 struct xmldoc
@@ -816,7 +815,6 @@ static void collect_ids( const struct node *node, struct id_entry *ids, ULONG *c
         {
             ids[*count].value = attr->value;
             ids[*count].node = node;
-            ids[*count].xml_only = !wcscmp( attr->uri, ns_xml );
         }
         (*count)++;
     }
@@ -858,7 +856,6 @@ static HRESULT index_ids( struct xmldoc *doc )
                 WARN( "identifier %s is not unique\n", debugstr_w( ids[i].value ) );
                 return CRYPT_XML_E_NON_UNIQUE_ID;
             }
-            ids[j - 1].xml_only &= ids[i].xml_only;
             continue;
         }
         ids[j++] = ids[i];
@@ -1322,10 +1319,22 @@ struct ref_data
     const struct node *apex;      /* node-set: subtree of apex ... */
     const struct node *exclude;   /* ... without this subtree */
     BOOL               comments;
-    BOOL               xml_only;  /* found through xml:id */
     BYTE              *octets;    /* octet stream, once converted */
     ULONG              len;
 };
+
+/* whether an element or one of its ancestors has attributes in the xml namespace, xml:base aside */
+static BOOL has_xml_attributes( const struct node *node )
+{
+    UINT i;
+
+    for (; node && node->type == NODE_ELEMENT; node = node->parent)
+        for (i = 0; i < node->attr_count; i++)
+            if (!is_nsdecl( &node->attrs[i] ) && !wcscmp( node->attrs[i].uri, ns_xml ) &&
+                wcscmp( node->attrs[i].local, L"base" ))
+                return TRUE;
+    return FALSE;
+}
 
 static BOOL resolve_uri( const struct xmldoc *doc, const WCHAR *uri, struct ref_data *data )
 {
@@ -1373,7 +1382,6 @@ static BOOL resolve_uri( const struct xmldoc *doc, const WCHAR *uri, struct ref_
     free( id );
     if (!(ret = (entry != NULL))) return FALSE;
     data->apex = entry->node;
-    data->xml_only = entry->xml_only;
     return TRUE;
 }
 
@@ -1483,10 +1491,12 @@ static HRESULT verify_reference( struct reference *ref )
     if (!resolve_uri( ref->sig->doc, ref->ref.wszUri, &data )) return CRYPT_XML_E_UNRESOLVED_REFERENCE;
     ref->hdr.status.dwErrorStatus = 0;
 
-    if (data.xml_only)
+    if (has_xml_attributes( data.apex ))
     {
-        /* native 64-bit resolves an element named by xml:id but never matches its digest (32-bit crashes) */
-        FIXME( "reference %s through xml:id reported invalid, like native\n", debugstr_w( ref->ref.wszUri ) );
+        /* Native 64-bit never matches the digest of an element that has, or inherits, xml:* attributes other
+         * than xml:base (xml:id, xml:lang; native 32-bit crashes), whichever canonical form was signed. */
+        FIXME( "reference %s to an element with xml:* attributes reported invalid, like native\n",
+               debugstr_w( ref->ref.wszUri ) );
         ref->hdr.status.dwErrorStatus = CRYPT_XML_STATUS_ERROR_DIGEST_INVALID;
         return S_OK;
     }
