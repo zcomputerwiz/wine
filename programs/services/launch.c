@@ -181,15 +181,11 @@ static NTSTATUS start_launch( const struct wex_x_launch_req *req, const char *st
         /* the user's profile directory: as the user's environment names it, else as the profile list does */
         const WCHAR *profile = env_value( env, L"USERPROFILE" );
 
-        DWORD attrs;
-
+        /* a launch goes only to a logged-on session, whose profile exists; none on disk fails the start (267) rather
+         * than run it elsewhere quietly */
         len = ARRAY_SIZE(cwd);
         if (profile && wcslen( profile ) < ARRAY_SIZE(cwd)) wcscpy( cwd, profile );
         else if (!GetUserProfileDirectoryW( token, cwd, &len )) cwd[0] = 0;
-        /* a profile not made yet on disk: the system directory, a service's own default */
-        attrs = cwd[0] ? GetFileAttributesW( cwd ) : INVALID_FILE_ATTRIBUTES;
-        if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY))
-            GetSystemDirectoryW( cwd, ARRAY_SIZE(cwd) );
         if (req->cwd_len) WINE_WARN( "launch: the working directory asked for is replaced by %s\n", wine_dbgstr_w( cwd ) );
     }
     if (!(cmdline = malloc( req->cmdline_len + sizeof(WCHAR) )))
