@@ -1203,7 +1203,9 @@ struct get_session_launch_reply
     struct reply_header __header;
     unsigned int id;
     obj_handle_t token;
+    data_size_t  launch_size;
     /* VARARG(data,bytes); */
+    char __pad_20[4];
 };
 
 
