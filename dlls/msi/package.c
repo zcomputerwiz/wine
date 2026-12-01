@@ -1395,12 +1395,14 @@ static void report_local_copy_failure( const WCHAR *file, UINT error )
     MessageBoxW( gUIhwnd, text, L"Windows Installer", MB_OK | MB_ICONERROR );
 }
 
-/* Is this msiexec the one the elevation broker started for a frozen package (WEXELEVATE_DOC_PATH and
- * WEXELEVATE_DOC_SHA256 set)? Then the user consented to that one file only. */
+/* Is this msiexec one the elevation broker started? Either for a frozen package (WEXELEVATE_DOC_PATH and
+ * WEXELEVATE_DOC_SHA256 set): the user consented to that one file only; or with no package it could freeze
+ * (WEXELEVATE_DOC_NONE set): the user consented to no package file, so only the Installer cache's are opened (B63). */
 BOOL msi_broker_froze_a_file(void)
 {
     WCHAR want[MAX_PATH], expected[65];
 
+    if (GetEnvironmentVariableW( L"WEXELEVATE_DOC_NONE", want, ARRAY_SIZE(want) )) return TRUE;
     return GetEnvironmentVariableW( L"WEXELEVATE_DOC_PATH", want, ARRAY_SIZE(want) ) &&
            GetEnvironmentVariableW( L"WEXELEVATE_DOC_SHA256", expected, ARRAY_SIZE(expected) ) == 64;
 }
@@ -1437,8 +1439,9 @@ static BOOL is_cached_package( const WCHAR *file )
 /* The elevation broker freezes the package of a per-machine install and gives the elevated msiexec the path and the
  * SHA-256 of what it froze (WEXELEVATE_DOC_PATH and WEXELEVATE_DOC_SHA256): the copy made here has to be that file,
  * even if the path was made to lead elsewhere after the freeze. Another file is refused: the consent window showed the
- * frozen one, and msiexec's command line may name more than the broker read (a second /i). TRUE when the broker froze
- * nothing, or for the Installer cache's copy of an installed product. */
+ * frozen one, and msiexec's command line may name more than the broker read (a second /i). An msiexec the broker
+ * started with no package frozen (WEXELEVATE_DOC_NONE) opens no file but the Installer cache's. TRUE when the broker
+ * did not start this process, or for the Installer cache's copy of an installed product. */
 BOOL msi_copy_is_frozen_file( const WCHAR *src, const WCHAR *copy )
 {
     WCHAR expected[65], hex[65];
