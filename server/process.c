@@ -1194,7 +1194,8 @@ struct process *get_process_from_handle( obj_handle_t handle, unsigned int acces
 
     /* WineExplorer X3: a session's process opened by session 0 serves only its own requests (M3) */
     if (!process && get_error() == STATUS_OBJECT_TYPE_MISMATCH && x_is_remote_process_handle( handle ))
-        set_error( STATUS_NOT_SUPPORTED );
+        /* B216 step 2: a launch's stand-in (waits and limited queries only, section 6) refuses the rest */
+        set_error( x_is_launch_process_handle( handle ) ? STATUS_ACCESS_DENIED : STATUS_NOT_SUPPORTED );
     return process;
 }
 

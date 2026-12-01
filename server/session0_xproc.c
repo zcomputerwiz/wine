@@ -1126,6 +1126,22 @@ struct x_rproc *x_remote_process_from_handle( obj_handle_t handle, unsigned int 
 /* (the error set before is kept) A remote process handle met by a request that X3 does not serve: a FIXME once
  * per request, so a lab run shows what a program in session 0 asks of a session's process (the owner's own FIXME
  * per information class stays as a guard) */
+/* B216 step 2: is the handle a launch's process stand-in? (its other operations give 5, section 6) */
+int x_is_launch_process_handle( obj_handle_t handle )
+{
+    unsigned int error = get_error();
+    struct x_rproc *rproc;
+    int remote, launch = 0;
+
+    if ((rproc = x_remote_process_from_handle( handle, 0, &remote )))
+    {
+        launch = rproc->launch != NULL;
+        release_object( rproc );
+    }
+    set_error( error );
+    return launch;
+}
+
 int x_is_remote_process_handle( obj_handle_t handle )
 {
     static unsigned char warned[(REQ_NB_REQUESTS + 7) / 8];
