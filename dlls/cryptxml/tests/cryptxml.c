@@ -1616,6 +1616,77 @@ static void test_limits(void)
     free( buf );
 }
 
+struct verify_thread
+{
+    HCRYPTXML sig;
+    LONG      bad;
+};
+
+static DWORD WINAPI verify_thread( void *arg )
+{
+    struct verify_thread *data = arg;
+    CRYPT_XML_STATUS status;
+    unsigned int i;
+    HRESULT hr;
+
+    for (i = 0; i < 500; i++)
+    {
+        hr = CryptXmlVerifySignature( data->sig, NULL, 0 );
+        if (hr != S_OK && hr != CRYPT_XML_E_VERIFY_FAILED) InterlockedIncrement( &data->bad );
+        status.cbSize = sizeof(status);
+        hr = CryptXmlGetStatus( data->sig, &status );
+        if (hr != S_OK) InterlockedIncrement( &data->bad );
+    }
+    return 0;
+}
+
+static void test_concurrency(void)
+{
+    const CRYPT_XML_DOC_CTXT *ctx;
+    struct verify_thread data;
+    CRYPT_XML_BLOB blob;
+    HCRYPTXML doc;
+    HANDLE thread;
+    unsigned int i;
+    HRESULT hr;
+
+    /* verifying on one thread while another one replaces the HMAC secret (concurrent_verify_set_hmac_secret) */
+    blob.dwCharset = CRYPT_XML_CHARSET_UTF8;
+    blob.cbData = strlen( rv_hmac );
+    blob.pbData = (BYTE *)rv_hmac;
+    hr = CryptXmlOpenToDecode( NULL, 0, NULL, 0, &blob, &doc );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = CryptXmlGetDocContext( doc, &ctx );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    data.sig = ctx->rgpSignature[0]->hSignature;
+    data.bad = 0;
+    hr = CryptXmlSetHMACSecret( data.sig, (const BYTE *)"secret", 6 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+
+    thread = CreateThread( NULL, 0, verify_thread, &data, 0, NULL );
+    for (i = 0; i < 2000; i++)
+    {
+        hr = CryptXmlSetHMACSecret( data.sig, (const BYTE *)(i & 1 ? "wrong" : "secret"), i & 1 ? 5 : 6 );
+        if (hr != S_OK) break;
+    }
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WaitForSingleObject( thread, INFINITE );
+    CloseHandle( thread );
+    ok( !data.bad, "%ld unexpected results.\n", data.bad );
+
+    /* the last secret is the right one */
+    hr = CryptXmlSetHMACSecret( data.sig, (const BYTE *)"secret", 6 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = CryptXmlVerifySignature( data.sig, NULL, 0 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = CryptXmlClose( doc );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+
+    /* CRYPT_XML_FLAG_NO_SERIALIZE leaves the serialization to the caller */
+    check_single( rv_hmac, S_OK, NULL, "secret", S_OK, 0, SIG_VALID | DIGEST_VALID, 0, INTERNAL | DIGEST_VALID,
+                  CRYPT_XML_FLAG_NO_SERIALIZE );
+}
+
 START_TEST(cryptxml)
 {
     test_verify_signature();
@@ -1628,4 +1699,5 @@ START_TEST(cryptxml)
     test_key_algorithm();
     test_adjacent_text();
     test_limits();
+    test_concurrency();
 }

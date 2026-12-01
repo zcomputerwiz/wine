@@ -243,6 +243,9 @@ struct xmldoc
     struct signature   **sigs;
     struct id_entry     *ids;       /* sorted by value */
     ULONG                id_count;
+    LONG                 refs;      /* the handle and the calls in progress */
+    BOOL                 serialize; /* no CRYPT_XML_FLAG_NO_SERIALIZE */
+    CRITICAL_SECTION     cs;
 };
 
 static struct xmldoc *get_doc( HCRYPTXML handle )
@@ -1378,6 +1381,8 @@ static void free_doc( struct xmldoc *doc )
     }
     doc->hdr.magic = 0;
     heap_free_all( &doc->heap );
+    doc->cs.DebugInfo->Spare[0] = 0;
+    DeleteCriticalSection( &doc->cs );
     free( doc );
 }
 
@@ -1440,6 +1445,10 @@ HRESULT WINAPI CryptXmlOpenToDecode( const CRYPT_XML_TRANSFORM_CHAIN_CONFIG *con
     doc->ctx.cbSize = sizeof(doc->ctx);
     doc->ctx.hDocCtxt = doc;
     doc->heap.limit = heap_limit;
+    doc->refs = 1;
+    doc->serialize = !(flags & CRYPT_XML_FLAG_NO_SERIALIZE);
+    InitializeCriticalSectionEx( &doc->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
+    doc->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": xmldoc.cs");
 
     if (FAILED(hr = parse_document( &doc->heap, blob, &doc->root ))) goto failed;
     if (FAILED(hr = index_ids( doc ))) goto failed;
@@ -1485,100 +1494,189 @@ failed:
     return hr;
 }
 
+/* Handles are checked under a global lock that CryptXmlClose takes exclusively, and a call holds a reference
+ * on the document until it returns, so closing a document never frees it under another thread's call. Unless
+ * CRYPT_XML_FLAG_NO_SERIALIZE was given, the calls on one document are serialized as well. */
+static SRWLOCK handle_lock = SRWLOCK_INIT;
+
+static struct xmldoc *lock_doc( HCRYPTXML handle )
+{
+    struct object *obj = handle;
+    struct xmldoc *doc = NULL;
+
+    AcquireSRWLockShared( &handle_lock );
+    switch (obj->magic)
+    {
+    case DOC_MAGIC: doc = (struct xmldoc *)obj; break;
+    case SIG_MAGIC: doc = ((struct signature *)obj)->doc; break;
+    case REF_MAGIC: doc = ((struct reference *)obj)->sig->doc; break;
+    }
+    if (doc) InterlockedIncrement( &doc->refs );
+    ReleaseSRWLockShared( &handle_lock );
+
+    if (doc && doc->serialize) EnterCriticalSection( &doc->cs );
+    return doc;
+}
+
+static void release_doc( struct xmldoc *doc )
+{
+    if (!InterlockedDecrement( &doc->refs )) free_doc( doc );
+}
+
+static void unlock_doc( struct xmldoc *doc )
+{
+    if (doc->serialize) LeaveCriticalSection( &doc->cs );
+    release_doc( doc );
+}
+
+static void invalidate_handles( struct xmldoc *doc )
+{
+    ULONG i, j;
+
+    for (i = 0; i < doc->ctx.cSignature; i++)
+    {
+        doc->sigs[i]->hdr.magic = 0;
+        for (j = 0; j < doc->sigs[i]->sig.SignedInfo.cReference; j++) doc->sigs[i]->refs[j]->hdr.magic = 0;
+    }
+    doc->hdr.magic = 0;
+}
+
 HRESULT WINAPI CryptXmlClose( HCRYPTXML handle )
 {
-    struct xmldoc *doc;
+    struct object *obj = handle;
+    struct xmldoc *doc = NULL;
+    HRESULT hr = S_OK;
 
     TRACE( "handle %p\n", handle );
 
     if (!handle) return E_INVALIDARG;
-    if (get_sig( handle ) || get_ref( handle )) return S_FALSE;
-    if (!(doc = get_doc( handle ))) return CRYPT_XML_E_HANDLE;
 
-    free_doc( doc );
-    return S_OK;
+    AcquireSRWLockExclusive( &handle_lock );
+    if (obj->magic == SIG_MAGIC || obj->magic == REF_MAGIC) hr = S_FALSE;
+    else if (obj->magic != DOC_MAGIC) hr = CRYPT_XML_E_HANDLE;
+    else
+    {
+        doc = (struct xmldoc *)obj;
+        invalidate_handles( doc );
+    }
+    ReleaseSRWLockExclusive( &handle_lock );
+
+    if (doc) release_doc( doc );
+    return hr;
 }
 
 HRESULT WINAPI CryptXmlGetDocContext( HCRYPTXML handle, const CRYPT_XML_DOC_CTXT **ctx )
 {
     struct xmldoc *doc;
+    HRESULT hr = S_OK;
 
     TRACE( "handle %p, ctx %p\n", handle, ctx );
 
     if (!handle || !ctx) return E_INVALIDARG;
-    if (!(doc = get_doc( handle )))
+    if (!(doc = lock_doc( handle )))
     {
         *ctx = NULL;
         return CRYPT_XML_E_HANDLE;
     }
 
-    *ctx = &doc->ctx;
-    return S_OK;
+    if (get_doc( handle )) *ctx = &doc->ctx;
+    else
+    {
+        *ctx = NULL;
+        hr = CRYPT_XML_E_HANDLE;
+    }
+    unlock_doc( doc );
+    return hr;
 }
 
 HRESULT WINAPI CryptXmlGetSignature( HCRYPTXML handle, const CRYPT_XML_SIGNATURE **ret_sig )
 {
     struct signature *sig;
+    struct xmldoc *doc;
+    HRESULT hr = S_OK;
 
     TRACE( "handle %p, ret_sig %p\n", handle, ret_sig );
 
     if (!handle || !ret_sig) return E_INVALIDARG;
-    if (!(sig = get_sig( handle )))
+    if (!(doc = lock_doc( handle )))
     {
         *ret_sig = NULL;
         return CRYPT_XML_E_HANDLE;
     }
 
-    *ret_sig = &sig->sig;
-    return S_OK;
+    if ((sig = get_sig( handle ))) *ret_sig = &sig->sig;
+    else
+    {
+        *ret_sig = NULL;
+        hr = CRYPT_XML_E_HANDLE;
+    }
+    unlock_doc( doc );
+    return hr;
 }
 
 HRESULT WINAPI CryptXmlGetReference( HCRYPTXML handle, const CRYPT_XML_REFERENCE **ret_ref )
 {
     struct reference *ref;
+    struct xmldoc *doc;
+    HRESULT hr = S_OK;
 
     TRACE( "handle %p, ret_ref %p\n", handle, ret_ref );
 
     if (!handle || !ret_ref) return E_INVALIDARG;
-    if (!(ref = get_ref( handle )))
+    if (!(doc = lock_doc( handle )))
     {
         *ret_ref = NULL;
         return CRYPT_XML_E_HANDLE;
     }
 
-    *ret_ref = &ref->ref;
-    return S_OK;
+    if ((ref = get_ref( handle ))) *ret_ref = &ref->ref;
+    else
+    {
+        *ret_ref = NULL;
+        hr = CRYPT_XML_E_HANDLE;
+    }
+    unlock_doc( doc );
+    return hr;
 }
 
 HRESULT WINAPI CryptXmlGetStatus( HCRYPTXML handle, CRYPT_XML_STATUS *status )
 {
     struct object *obj = handle;
+    struct xmldoc *doc;
 
     TRACE( "handle %p, status %p\n", handle, status );
 
     if (!obj || !status) return E_INVALIDARG;
-    if (!get_doc( handle ) && !get_sig( handle ) && !get_ref( handle )) return CRYPT_XML_E_HANDLE;
+    if (!(doc = lock_doc( handle ))) return CRYPT_XML_E_HANDLE;
 
     *status = obj->status;
+    unlock_doc( doc );
     return S_OK;
 }
 
 HRESULT WINAPI CryptXmlSetHMACSecret( HCRYPTXML handle, const BYTE *secret, ULONG secret_len )
 {
     struct signature *sig;
+    struct xmldoc *doc;
+    BYTE *copy;
+    HRESULT hr = S_OK;
 
     TRACE( "handle %p, secret %p, secret_len %lu\n", handle, secret, secret_len );
 
     if (!handle || (!secret && secret_len)) return E_INVALIDARG;
-    if (!(sig = get_sig( handle ))) return CRYPT_XML_E_HANDLE;
+    if (!(doc = lock_doc( handle ))) return CRYPT_XML_E_HANDLE;
 
-    free( sig->hmac_secret );
-    sig->hmac_secret = NULL;
-    sig->hmac_secret_len = 0;
-    if (!(sig->hmac_secret = malloc( max( secret_len, 1 ) ))) return E_OUTOFMEMORY;
-    if (secret_len) memcpy( sig->hmac_secret, secret, secret_len );
-    sig->hmac_secret_len = secret_len;
-    return S_OK;
+    if (!(sig = get_sig( handle ))) hr = CRYPT_XML_E_HANDLE;
+    else if (!(copy = malloc( max( secret_len, 1 ) ))) hr = E_OUTOFMEMORY;
+    else
+    {
+        if (secret_len) memcpy( copy, secret, secret_len );
+        free( sig->hmac_secret );
+        sig->hmac_secret = copy;
+        sig->hmac_secret_len = secret_len;
+    }
+    unlock_doc( doc );
+    return hr;
 }
 
 /* reference processing */
@@ -1861,9 +1959,13 @@ HRESULT WINAPI CryptXmlVerifySignature( HCRYPTXML handle, BCRYPT_KEY_HANDLE key,
     TRACE( "handle %p, key %p, flags %lx\n", handle, key, flags );
 
     if (!handle) return E_INVALIDARG;
-    if (!(sig = get_sig( handle ))) return CRYPT_XML_E_HANDLE;
+    if (!(doc = lock_doc( handle ))) return CRYPT_XML_E_HANDLE;
+    if (!(sig = get_sig( handle )))
+    {
+        unlock_doc( doc );
+        return CRYPT_XML_E_HANDLE;
+    }
     if (flags & ~CRYPT_XML_FLAG_DISABLE_EXTENSIONS) FIXME( "unsupported flags %#lx\n", flags );
-    doc = sig->doc;
 
     /* The signature value is checked first; the references are digested only when it is valid. The key
      * from KeyInfo is not used on its own: callers pass KeyInfo's hVerifyKey or their own key. */
@@ -1893,5 +1995,6 @@ HRESULT WINAPI CryptXmlVerifySignature( HCRYPTXML handle, BCRYPT_KEY_HANDLE key,
         doc->hdr.status.dwInfoStatus |= doc->sigs[i]->hdr.status.dwInfoStatus & ~CRYPT_XML_STATUS_DIGEST_VALID;
     }
 
+    unlock_doc( doc );
     return hr;
 }
