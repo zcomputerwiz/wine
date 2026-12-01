@@ -342,7 +342,8 @@ static struct x_qframe *x_build( unsigned int type, unsigned int call, unsigned 
     hdr.type = type;
     hdr.call = call;
     hdr.status = status;
-    hdr.desc_size = (type == WEX_X_OPEN || type == WEX_X_TOKEN) ? s2 : 0;  /* X4: the token's caller too */
+    /* X4: the token's caller too; B216 step 2: a launch's caller */
+    hdr.desc_size = (type == WEX_X_OPEN || type == WEX_X_TOKEN || type == WEX_X_LAUNCH) ? s2 : 0;
     hdr.ref = ref;
     p = q->data;
     memcpy( p, &hdr, sizeof(hdr) );
