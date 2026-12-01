@@ -1157,6 +1157,8 @@ struct new_process_request
     data_size_t  handles_size;
     data_size_t  jobs_size;
     unsigned int wex_launch;
+    unsigned int wex_launch_id;
+    char __pad_60[4];
     file_pos_t   wex_file_id;
     file_pos_t   wex_file_size;
     /* VARARG(objattr,object_attributes); */
@@ -1171,6 +1173,7 @@ struct new_process_reply
     obj_handle_t info;
     process_id_t pid;
     obj_handle_t handle;
+    /* VARARG(wex_env,bytes); */
     char __pad_20[4];
 };
 

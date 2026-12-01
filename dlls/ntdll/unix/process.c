@@ -401,8 +401,35 @@ static BOOL is_unix_console_handle( HANDLE handle )
 /***********************************************************************
  *           spawn_process
  */
+/* WineExplorer B216 step 2: a launch's child gets the session's Unix environment, as its server gave it (the user's
+ * prefix and the session's variables: VAR=value\0 ...), never its creator's (the session's launcher runs with the
+ * machine root's view); only Wine's own loader variables are kept from here. In the forked child, before exec. */
+static void apply_session_env( const char *blob, size_t size )
+{
+    static char *empty[] = { NULL };
+    extern char **environ;
+    char **keep, **v;
+    const char *p;
+    size_t n = 0, i = 0;
+
+    for (v = environ; *v; v++) n++;
+    if (!(keep = malloc( (n + 1) * sizeof(*keep) ))) _exit(1);
+    for (v = environ; *v; v++)
+        if ((!strncmp( *v, "WINE", 4 ) && strncmp( *v, "WINEPREFIX=", 11 )) || !strncmp( *v, "LD_LIBRARY_PATH=", 16 ))
+            keep[i++] = *v;
+    keep[i] = NULL;
+    environ = empty;
+    for (i = 0; keep[i]; i++) putenv( keep[i] );
+    for (p = blob; p < blob + size && *p; p += strlen( p ) + 1)
+    {
+        char *copy = strdup( p );
+        if (copy) putenv( copy );
+    }
+}
+
 static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int socketfd,
-                               int unixdir, char *winedebug, const struct pe_image_info *pe_info, BOOL drop_group )
+                               int unixdir, char *winedebug, const struct pe_image_info *pe_info, BOOL drop_group,
+                               const char *session_env, size_t session_env_size )
 {
     NTSTATUS status = STATUS_SUCCESS;
     int stdin_fd = -1, stdout_fd = -1;
@@ -435,6 +462,7 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
             if (stdin_fd != -1 && stdin_fd != 0) close( stdin_fd );
             if (stdout_fd != -1 && stdout_fd != 1) close( stdout_fd );
 
+            if (session_env) apply_session_env( session_env, session_env_size );
             if (winedebug) putenv( winedebug );
             if (!sysrun_prepare_child( drop_group )) _exit(1);
             if (unixdir != -1)
@@ -699,6 +727,9 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     char *unix_name = NULL;
     struct startup_info_data *startup_info = NULL;
     ULONG startup_info_size, env_size;
+    ULONG launch_id = 0;               /* WineExplorer B216 step 2: the session launcher's queued launch */
+    char *session_env = NULL;          /* ... its child's Unix environment, from the server */
+    data_size_t session_env_size = 0;
     int unixdir, socketfd[2] = { -1, -1 };
     struct pe_image_info pe_info;
     ULONG process_id, thread_id;
@@ -748,6 +779,9 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
             break;
         case PS_ATTRIBUTE_MACHINE_TYPE:
             machine = ps_attr->Attributes[i].Value;
+            break;
+        case WEX_PS_ATTRIBUTE_LAUNCH_ID:  /* WineExplorer B216 step 2: the server checks who may pass it */
+            launch_id = ps_attr->Attributes[i].Value;
             break;
         case PS_ATTRIBUTE_PROTECTION_LEVEL:
             /* PS_PROTECTION: the low three bits are the type, 0 for an unprotected process */
@@ -813,6 +847,16 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
         goto done;
     }
 
+    /* WineExplorer B216 step 2: the buffer for the child's view the server gives a launch (never started without it) */
+    if (launch_id && !(session_env = malloc( 8192 )))
+    {
+        status = STATUS_NO_MEMORY;
+        free( objattr );
+        free( handles );
+        free( jobs );
+        goto done;
+    }
+
     /* create the socket for the new process */
 
     if (socketpair( PF_UNIX, SOCK_STREAM, 0, socketfd ) == -1)
@@ -849,6 +893,13 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
         req->jobs_size      = jobs_size;
         /* WineExplorer B216 step 2: what session 0 needs if the token makes this a launch in a linked session */
         req->wex_launch     = (thread_flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED) ? WEX_LAUNCH_SUSPENDED : 0;
+        if (session_env)
+        {
+            /* the session's launcher starts a queued launch: the child's view comes back from the server */
+            req->wex_launch   |= WEX_LAUNCH_SESSION_CHILD;
+            req->wex_launch_id = launch_id;
+            wine_server_set_reply( req, session_env, 8192 );
+        }
         if (token)
         {
             struct stat st;
@@ -873,6 +924,7 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
         {
             process_handle = wine_server_ptr_handle( reply->handle );
             process_id     = reply->pid;
+            if (session_env) session_env_size = wine_server_reply_size( reply );
         }
         process_info = wine_server_ptr_handle( reply->info );
     }
@@ -947,7 +999,8 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     /* create the child process */
 
     if ((status = spawn_process( params, socketfd[0], unixdir, winedebug, &pe_info,
-                                 sysrun_must_drop_group( token )))) goto done;
+                                 sysrun_must_drop_group( token ), launch_id ? session_env : NULL,
+                                 session_env_size ))) goto done;
 
     close( socketfd[0] );
     socketfd[0] = -1;
@@ -1018,6 +1071,7 @@ done:
     if (unixdir != -1) close( unixdir );
     free( startup_info );
     free( winedebug );
+    free( session_env );
     free( unix_name );
     free( nt_name.Buffer );
     return status;

@@ -146,6 +146,11 @@ struct wex_session0_order_reply
 /* B216 step 2 (docs/SESSION0_USER_LAUNCH.md): a service of session 0 starts a process in a linked session */
 #define WEX_LAUNCH_SUSPENDED  1     /* the caller asked for CREATE_SUSPENDED: it resumes the thread itself */
 #define WEX_LAUNCH_NO_WINDOW  2     /* CREATE_NO_WINDOW: no console window */
+/* new_process's wex_launch, in a user's server: the registered launcher starts a queued launch; the reply gives the
+ * child's Unix environment (the session's view, never the launcher's) */
+#define WEX_LAUNCH_SESSION_CHILD 0x100
+/* the process attribute the launcher passes to NtCreateUserProcess: the launch's id (PS_ATTRIBUTE_INPUT, Value) */
+#define WEX_PS_ATTRIBUTE_LAUNCH_ID (0x7f01 | 0x20000)
 struct wex_x_launch_req
 {
     unsigned int       flags;       /* WEX_LAUNCH_* */
