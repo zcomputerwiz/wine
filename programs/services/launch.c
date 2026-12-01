@@ -321,7 +321,11 @@ static void audit_launch( const struct wex_x_launch_req *req, const char *string
     DWORD own = 0;
     size_t n;
 
-    if (!source && !(source = RegisterEventSourceW( NULL, L"WineExplorer Session 0" ))) return;
+    if (!source && !(source = RegisterEventSourceW( NULL, L"WineExplorer Session 0" )))
+    {
+        WINE_ERR( "launch: no Event Log source: %lu\n", GetLastError() );
+        return;
+    }
     ProcessIdToSessionId( GetCurrentProcessId(), &own );
     swprintf( caller, ARRAY_SIZE(caller), L"%04x", req->caller_pid );
     swprintf( session, ARRAY_SIZE(session), L"%lu", own );
@@ -338,8 +342,9 @@ static void audit_launch( const struct wex_x_launch_req *req, const char *string
     inserts[3] = image;
     inserts[4] = cmdline;
     inserts[5] = result;
-    ReportEventW( source, status ? EVENTLOG_WARNING_TYPE : EVENTLOG_INFORMATION_TYPE, 0,
-                  status ? 9101 : 9100, NULL, 6, 0, inserts, NULL );
+    if (!ReportEventW( source, status ? EVENTLOG_WARNING_TYPE : EVENTLOG_INFORMATION_TYPE, 0,
+                       status ? 9101 : 9100, NULL, 6, 0, inserts, NULL ))
+        WINE_ERR( "launch: the Event Log entry was not written: %lu\n", GetLastError() );
 }
 
 /* take one launch and answer it; FALSE when none waits */
