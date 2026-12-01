@@ -1092,6 +1092,203 @@ static const char rv_hmac_len_tab[] =
     "ureValue>4CcZ5u+oab8dAcTHNiHkORHNjDXJ8w6Iah2aeuZV6+4=</ds:SignatureValue></ds:Signature></r>"
     ;
 
+static const char rv_c14n11c_signedinfo[] =
+    "<r><Data Id=\"d\">x</Data><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><"
+    "ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2006/12/xml-c14n11#WithComments\"></ds:Canonic"
+    "alizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"></"
+    "ds:SignatureMethod><ds:Reference URI=\"#d\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/"
+    "TR/2001/REC-xml-c14n-20010315\"></ds:Transform></ds:Transforms><ds:DigestMethod Algorithm=\"http://www"
+    ".w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>hhgSxCt1fus03rcIcdax/Wtikc+3WeT5slc"
+    "DxTLG+94=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>PEoOPgSBP1QIrNF+INArr0a3"
+    "+6vlyw11dJLqiOzJ4UdcIcLrB4eAy1FBl89DiZunRyT4BvBRos1ePNuzJ+xRQSJr/aMvQbZipLOWVmNC3pSqX+wK0ReIn5PJnOxB"
+    "Du0DhAEq2LwAyLu4MbaPX/BaTGeYs6Q4nuYeG+DflhuDl64=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_c14n11c_transform[] =
+    "<r><Data Id=\"d\">x</Data><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><"
+    "ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:Canonical"
+    "izationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"></ds"
+    ":SignatureMethod><ds:Reference URI=\"#d\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/20"
+    "06/12/xml-c14n11#WithComments\"></ds:Transform></ds:Transforms><ds:DigestMethod Algorithm=\"http://www"
+    ".w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>hhgSxCt1fus03rcIcdax/Wtikc+3WeT5slc"
+    "DxTLG+94=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>lbylwEvseNPAt2lf7IS03xWw"
+    "bqtMT7I5UzD4CX78s4R9727Oaoix4go6goRDFnTX5Zrt8sW5btLOMe6u/yYX5Tf9QlMUKJ0CZbC4RNjPjk2NYZzqIcI+r//79/VY"
+    "IxT8zW3U9+iXJrBDhMYHzIe7fvHLjHB8ZrlzFEAlDqYM4ps=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_id_value_case[] =
+    "<r><x Id=\"p\">v</x><y Id=\"P\">w</y><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:Sig"
+    "nedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:"
+    "CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha"
+    "256\"></ds:SignatureMethod><ds:Reference URI=\"#p\"><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/"
+    "04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>HKzWjYSfW6Q4W8DL+Oy33kfvJ1hjbflg/mtToVtUuqc=</ds"
+    ":DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>aMXa6rYZ6Q7YbbiMSfvunrBi9AMWAhgqdvMXI"
+    "4p1LVGQVxuOP7z7axViSvkhAlHSnibFEU53uQrlEViOswtvLDW/LwGEDuzikyBdqmwog28tY2d5QqTEzXt/u8GPxr80KBw1hWtOb"
+    "2pX6hDSZHKmExW0WVIV14YnoW1g5iDIJtU=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_id_same_then_third[] =
+    "<r><x Id=\"p\" ID=\"p\">v</x><y id=\"p\">w</y><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">"
+    "<ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315"
+    "\"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#"
+    "rsa-sha256\"></ds:SignatureMethod><ds:Reference URI=\"#p\"><ds:DigestMethod Algorithm=\"http://www.w3.or"
+    "g/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>/Vo42PvIy7OODLRimQCUsdrXkGJtLbd19Qo+uhpZJ"
+    "no=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>uqOB3rA7xjbQQsfwKkMBu6iQbh9RW3"
+    "8S9Ha5gh4G5CpwtkvE/qVYX20DmWtF6T2L3qUqBTmeLUZGDizZ3jp2oF7nhxzK4/pS/DRFRGZXpgotUXM106BgprZ9FGsmybj2mQ"
+    "eFSj3iL/iY6QvsH2RM0XsTnfxOK7BkLl5j7krIXVA=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_hmac_first_byte[] =
+    "<r><Data Id=\"d\">x</Data><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><"
+    "ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:Canonical"
+    "izationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#hmac-sha256\"></d"
+    "s:SignatureMethod><ds:Reference URI=\"#d\"><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlen"
+    "c#sha256\"></ds:DigestMethod><ds:DigestValue>hhgSxCt1fus03rcIcdax/Wtikc+3WeT5slcDxTLG+94=</ds:DigestV"
+    "alue></ds:Reference></ds:SignedInfo><ds:SignatureValue>Hi+/x+LBClaMUzxe7yidaIM3OkK35EO0NFn8UGD6gyI=<"
+    "/ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_hmac_last_byte[] =
+    "<r><Data Id=\"d\">x</Data><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><"
+    "ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:Canonical"
+    "izationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#hmac-sha256\"></d"
+    "s:SignatureMethod><ds:Reference URI=\"#d\"><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlen"
+    "c#sha256\"></ds:DigestMethod><ds:DigestValue>hhgSxCt1fus03rcIcdax/Wtikc+3WeT5slcDxTLG+94=</ds:DigestV"
+    "alue></ds:Reference></ds:SignedInfo><ds:SignatureValue>Hy+/x+LBClaMUzxe7yidaIM3OkK35EO0NFn8UGD6gyM=<"
+    "/ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_hmac_one_byte_tag[] =
+    "<r><Data Id=\"d\">x</Data><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><"
+    "ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:Canonical"
+    "izationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#hmac-sha256\"></d"
+    "s:SignatureMethod><ds:Reference URI=\"#d\"><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlen"
+    "c#sha256\"></ds:DigestMethod><ds:DigestValue>hhgSxCt1fus03rcIcdax/Wtikc+3WeT5slcDxTLG+94=</ds:DigestV"
+    "alue></ds:Reference></ds:SignedInfo><ds:SignatureValue>Hw==</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_sigs_16[] =
+    "<r><Data Id=\"d\">x</Data><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><"
+    "ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:Canonical"
+    "izationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"></ds"
+    ":SignatureMethod><ds:Reference URI=\"#d\"><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc"
+    "#sha256\"></ds:DigestMethod><ds:DigestValue>hhgSxCt1fus03rcIcdax/Wtikc+3WeT5slcDxTLG+94=</ds:DigestVa"
+    "lue></ds:Reference></ds:SignedInfo><ds:SignatureValue>ya4IIcP0gT3qDLBpai3FvtxmtbA3acsUZi4DYTYr3rY03F"
+    "FH5Te61Zvi2T8jl9OBZWCMY5h8Jazgez5oZuCn4FSVJMW7KcxW3UlcmkZ6jL02v77ou8AtghXJXCkVYCoI4fA5JQwYuPOPSrRZ9b"
+    "3mH96ge8lA6UZtsEg2D+9nmec=</ds:SignatureValue></ds:Signature><ds:Signature xmlns:ds=\"http://www.w3.o"
+    "rg/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/"
+    "REC-xml-c14n-20010315\"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/"
+    "2001/04/xmldsig-more#rsa-sha256\"></ds:SignatureMethod><ds:Reference URI=\"#d\"><ds:DigestMethod Algori"
+    "thm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>hhgSxCt1fus03rcIcdax"
+    "/Wtikc+3WeT5slcDxTLG+94=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>ya4IIcP0g"
+    "T3qDLBpai3FvtxmtbA3acsUZi4DYTYr3rY03FFH5Te61Zvi2T8jl9OBZWCMY5h8Jazgez5oZuCn4FSVJMW7KcxW3UlcmkZ6jL02v"
+    "77ou8AtghXJXCkVYCoI4fA5JQwYuPOPSrRZ9b3mH96ge8lA6UZtsEg2D+9nmec=</ds:SignatureValue></ds:Signature><d"
+    "s:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod "
+    "Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:CanonicalizationMethod><ds:Signatur"
+    "eMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"></ds:SignatureMethod><ds:Refer"
+    "ence URI=\"#d\"><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod"
+    "><ds:DigestValue>hhgSxCt1fus03rcIcdax/Wtikc+3WeT5slcDxTLG+94=</ds:DigestValue></ds:Reference></ds:Si"
+    "gnedInfo><ds:SignatureValue>ya4IIcP0gT3qDLBpai3FvtxmtbA3acsUZi4DYTYr3rY03FFH5Te61Zvi2T8jl9OBZWCMY5h8"
+    "Jazgez5oZuCn4FSVJMW7KcxW3UlcmkZ6jL02v77ou8AtghXJXCkVYCoI4fA5JQwYuPOPSrRZ9b3mH96ge8lA6UZtsEg2D+9nmec="
+    "</ds:SignatureValue></ds:Signature><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:S"
+    "ignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></d"
+    "s:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-s"
+    "ha256\"></ds:SignatureMethod><ds:Reference URI=\"#d\"><ds:DigestMethod Algorithm=\"http://www.w3.org/200"
+    "1/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>hhgSxCt1fus03rcIcdax/Wtikc+3WeT5slcDxTLG+94=</"
+    "ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>ya4IIcP0gT3qDLBpai3FvtxmtbA3acsUZi4"
+    "DYTYr3rY03FFH5Te61Zvi2T8jl9OBZWCMY5h8Jazgez5oZuCn4FSVJMW7KcxW3UlcmkZ6jL02v77ou8AtghXJXCkVYCoI4fA5JQw"
+    "YuPOPSrRZ9b3mH96ge8lA6UZtsEg2D+9nmec=</ds:SignatureValue></ds:Signature><ds:Signature xmlns:ds=\"http"
+    "://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.o"
+    "rg/TR/2001/REC-xml-c14n-20010315\"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://"
+    "www.w3.org/2001/04/xmldsig-more#rsa-sha256\"></ds:SignatureMethod><ds:Reference URI=\"#d\"><ds:DigestMe"
+    "thod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>hhgSxCt1f"
+    "us03rcIcdax/Wtikc+3WeT5slcDxTLG+94=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValu"
+    "e>ya4IIcP0gT3qDLBpai3FvtxmtbA3acsUZi4DYTYr3rY03FFH5Te61Zvi2T8jl9OBZWCMY5h8Jazgez5oZuCn4FSVJMW7KcxW3U"
+    "lcmkZ6jL02v77ou8AtghXJXCkVYCoI4fA5JQwYuPOPSrRZ9b3mH96ge8lA6UZtsEg2D+9nmec=</ds:SignatureValue></ds:S"
+    "ignature><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:Canonicaliza"
+    "tionMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:CanonicalizationMethod><"
+    "ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"></ds:SignatureMetho"
+    "d><ds:Reference URI=\"#d\"><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:D"
+    "igestMethod><ds:DigestValue>hhgSxCt1fus03rcIcdax/Wtikc+3WeT5slcDxTLG+94=</ds:DigestValue></ds:Refere"
+    "nce></ds:SignedInfo><ds:SignatureValue>ya4IIcP0gT3qDLBpai3FvtxmtbA3acsUZi4DYTYr3rY03FFH5Te61Zvi2T8jl"
+    "9OBZWCMY5h8Jazgez5oZuCn4FSVJMW7KcxW3UlcmkZ6jL02v77ou8AtghXJXCkVYCoI4fA5JQwYuPOPSrRZ9b3mH96ge8lA6UZts"
+    "Eg2D+9nmec=</ds:SignatureValue></ds:Signature><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmld"
+    "sig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20"
+    "010315\"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig"
+    "-more#rsa-sha256\"></ds:SignatureMethod><ds:Reference URI=\"#d\"><ds:DigestMethod Algorithm=\"http://www"
+    ".w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>hhgSxCt1fus03rcIcdax/Wtikc+3WeT5slc"
+    "DxTLG+94=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>ya4IIcP0gT3qDLBpai3Fvtxm"
+    "tbA3acsUZi4DYTYr3rY03FFH5Te61Zvi2T8jl9OBZWCMY5h8Jazgez5oZuCn4FSVJMW7KcxW3UlcmkZ6jL02v77ou8AtghXJXCkV"
+    "YCoI4fA5JQwYuPOPSrRZ9b3mH96ge8lA6UZtsEg2D+9nmec=</ds:SignatureValue></ds:Signature><ds:Signature xml"
+    "ns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http"
+    "://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:CanonicalizationMethod><ds:SignatureMethod Algorit"
+    "hm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"></ds:SignatureMethod><ds:Reference URI=\"#d\"><"
+    "ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValu"
+    "e>hhgSxCt1fus03rcIcdax/Wtikc+3WeT5slcDxTLG+94=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:Si"
+    "gnatureValue>ya4IIcP0gT3qDLBpai3FvtxmtbA3acsUZi4DYTYr3rY03FFH5Te61Zvi2T8jl9OBZWCMY5h8Jazgez5oZuCn4FS"
+    "VJMW7KcxW3UlcmkZ6jL02v77ou8AtghXJXCkVYCoI4fA5JQwYuPOPSrRZ9b3mH96ge8lA6UZtsEg2D+9nmec=</ds:SignatureV"
+    "alue></ds:Signature><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:C"
+    "anonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:Canonicalizat"
+    "ionMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"></ds:Sig"
+    "natureMethod><ds:Reference URI=\"#d\"><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha"
+    "256\"></ds:DigestMethod><ds:DigestValue>hhgSxCt1fus03rcIcdax/Wtikc+3WeT5slcDxTLG+94=</ds:DigestValue>"
+    "</ds:Reference></ds:SignedInfo><ds:SignatureValue>ya4IIcP0gT3qDLBpai3FvtxmtbA3acsUZi4DYTYr3rY03FFH5T"
+    "e61Zvi2T8jl9OBZWCMY5h8Jazgez5oZuCn4FSVJMW7KcxW3UlcmkZ6jL02v77ou8AtghXJXCkVYCoI4fA5JQwYuPOPSrRZ9b3mH9"
+    "6ge8lA6UZtsEg2D+9nmec=</ds:SignatureValue></ds:Signature><ds:Signature xmlns:ds=\"http://www.w3.org/2"
+    "000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-"
+    "xml-c14n-20010315\"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001"
+    "/04/xmldsig-more#rsa-sha256\"></ds:SignatureMethod><ds:Reference URI=\"#d\"><ds:DigestMethod Algorithm="
+    "\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>hhgSxCt1fus03rcIcdax/Wti"
+    "kc+3WeT5slcDxTLG+94=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>ya4IIcP0gT3qD"
+    "LBpai3FvtxmtbA3acsUZi4DYTYr3rY03FFH5Te61Zvi2T8jl9OBZWCMY5h8Jazgez5oZuCn4FSVJMW7KcxW3UlcmkZ6jL02v77ou"
+    "8AtghXJXCkVYCoI4fA5JQwYuPOPSrRZ9b3mH96ge8lA6UZtsEg2D+9nmec=</ds:SignatureValue></ds:Signature><ds:Si"
+    "gnature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algo"
+    "rithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:CanonicalizationMethod><ds:SignatureMet"
+    "hod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"></ds:SignatureMethod><ds:Reference"
+    " URI=\"#d\"><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds"
+    ":DigestValue>hhgSxCt1fus03rcIcdax/Wtikc+3WeT5slcDxTLG+94=</ds:DigestValue></ds:Reference></ds:Signed"
+    "Info><ds:SignatureValue>ya4IIcP0gT3qDLBpai3FvtxmtbA3acsUZi4DYTYr3rY03FFH5Te61Zvi2T8jl9OBZWCMY5h8Jazg"
+    "ez5oZuCn4FSVJMW7KcxW3UlcmkZ6jL02v77ou8AtghXJXCkVYCoI4fA5JQwYuPOPSrRZ9b3mH96ge8lA6UZtsEg2D+9nmec=</ds"
+    ":SignatureValue></ds:Signature><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:Signe"
+    "dInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:Ca"
+    "nonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha25"
+    "6\"></ds:SignatureMethod><ds:Reference URI=\"#d\"><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04"
+    "/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>hhgSxCt1fus03rcIcdax/Wtikc+3WeT5slcDxTLG+94=</ds:D"
+    "igestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>ya4IIcP0gT3qDLBpai3FvtxmtbA3acsUZi4DYTY"
+    "r3rY03FFH5Te61Zvi2T8jl9OBZWCMY5h8Jazgez5oZuCn4FSVJMW7KcxW3UlcmkZ6jL02v77ou8AtghXJXCkVYCoI4fA5JQwYuPO"
+    "PSrRZ9b3mH96ge8lA6UZtsEg2D+9nmec=</ds:SignatureValue></ds:Signature><ds:Signature xmlns:ds=\"http://w"
+    "ww.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/T"
+    "R/2001/REC-xml-c14n-20010315\"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www."
+    "w3.org/2001/04/xmldsig-more#rsa-sha256\"></ds:SignatureMethod><ds:Reference URI=\"#d\"><ds:DigestMethod"
+    " Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>hhgSxCt1fus03"
+    "rcIcdax/Wtikc+3WeT5slcDxTLG+94=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>ya"
+    "4IIcP0gT3qDLBpai3FvtxmtbA3acsUZi4DYTYr3rY03FFH5Te61Zvi2T8jl9OBZWCMY5h8Jazgez5oZuCn4FSVJMW7KcxW3Ulcmk"
+    "Z6jL02v77ou8AtghXJXCkVYCoI4fA5JQwYuPOPSrRZ9b3mH96ge8lA6UZtsEg2D+9nmec=</ds:SignatureValue></ds:Signa"
+    "ture><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:Canonicalization"
+    "Method Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:CanonicalizationMethod><ds:S"
+    "ignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"></ds:SignatureMethod><d"
+    "s:Reference URI=\"#d\"><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:Diges"
+    "tMethod><ds:DigestValue>hhgSxCt1fus03rcIcdax/Wtikc+3WeT5slcDxTLG+94=</ds:DigestValue></ds:Reference>"
+    "</ds:SignedInfo><ds:SignatureValue>ya4IIcP0gT3qDLBpai3FvtxmtbA3acsUZi4DYTYr3rY03FFH5Te61Zvi2T8jl9OBZ"
+    "WCMY5h8Jazgez5oZuCn4FSVJMW7KcxW3UlcmkZ6jL02v77ou8AtghXJXCkVYCoI4fA5JQwYuPOPSrRZ9b3mH96ge8lA6UZtsEg2D"
+    "+9nmec=</ds:SignatureValue></ds:Signature><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#"
+    "\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-200103"
+    "15\"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-mor"
+    "e#rsa-sha256\"></ds:SignatureMethod><ds:Reference URI=\"#d\"><ds:DigestMethod Algorithm=\"http://www.w3."
+    "org/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>hhgSxCt1fus03rcIcdax/Wtikc+3WeT5slcDxTL"
+    "G+94=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>ya4IIcP0gT3qDLBpai3FvtxmtbA3"
+    "acsUZi4DYTYr3rY03FFH5Te61Zvi2T8jl9OBZWCMY5h8Jazgez5oZuCn4FSVJMW7KcxW3UlcmkZ6jL02v77ou8AtghXJXCkVYCoI"
+    "4fA5JQwYuPOPSrRZ9b3mH96ge8lA6UZtsEg2D+9nmec=</ds:SignatureValue></ds:Signature><ds:Signature xmlns:d"
+    "s=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://w"
+    "ww.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\""
+    "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"></ds:SignatureMethod><ds:Reference URI=\"#d\"><ds:D"
+    "igestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>hh"
+    "gSxCt1fus03rcIcdax/Wtikc+3WeT5slcDxTLG+94=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:Signat"
+    "ureValue>ya4IIcP0gT3qDLBpai3FvtxmtbA3acsUZi4DYTYr3rY03FFH5Te61Zvi2T8jl9OBZWCMY5h8Jazgez5oZuCn4FSVJMW"
+    "7KcxW3UlcmkZ6jL02v77ou8AtghXJXCkVYCoI4fA5JQwYuPOPSrRZ9b3mH96ge8lA6UZtsEg2D+9nmec=</ds:SignatureValue"
+    "></ds:Signature></r>"
+    ;
+
 static void test_verify_signature(void)
 {
     static const BYTE signature[] =
@@ -2224,6 +2421,103 @@ static void test_hmac_output_length_format(void)
     check_single( rv_hmac_len_big64, WS_E_INVALID_FORMAT, NULL, NULL, 0, 0, 0, 0, 0, 0 );
 }
 
+static void test_more_negatives(void)
+{
+    BCRYPT_KEY_HANDLE rsa, dsa = NULL, aes = NULL, rsa_sign = NULL;
+    BCRYPT_ALG_HANDLE dsa_alg, aes_alg, rsa_sign_alg;
+    BYTE blob[1024];
+    HCRYPTXML keydoc;
+    NTSTATUS status;
+    ULONG size, sigs;
+    unsigned int i;
+    char *buf, *p;
+    HRESULT hr;
+
+    keydoc = open_rsa_key( &rsa );
+
+    /* Canonical XML 1.1 with comments, for SignedInfo and as a transform */
+    check_single( rv_c14n11c_signedinfo, CRYPT_XML_E_TRANSFORM, rsa, NULL, 0, 0, 0, 0, 0, 0 );
+    check_single( rv_c14n11c_transform, S_OK, rsa, NULL, CRYPT_XML_E_TRANSFORM, 0, SIG_VALID, 0, INTERNAL, 0 );
+
+    /* identifier values are compared case-sensitively; one element's two names and a third element */
+    check_single( rv_id_value_case, S_OK, rsa, NULL, S_OK, 0, SIG_VALID | DIGEST_VALID, 0, INTERNAL | DIGEST_VALID, 0 );
+    check_single( rv_id_same_then_third, CRYPT_XML_E_NON_UNIQUE_ID, rsa, NULL, 0, 0, 0, 0, 0, 0 );
+
+    /* HMAC values changed in the first or last byte, or cut to one byte */
+    check_single( rv_hmac_first_byte, S_OK, NULL, "secret", CRYPT_XML_E_VERIFY_FAILED, SIG_INVALID | NOT_RESOLVED, 0,
+                  NOT_RESOLVED, INTERNAL, 0 );
+    check_single( rv_hmac_last_byte, S_OK, NULL, "secret", CRYPT_XML_E_VERIFY_FAILED, SIG_INVALID | NOT_RESOLVED, 0,
+                  NOT_RESOLVED, INTERNAL, 0 );
+    check_single( rv_hmac_one_byte_tag, S_OK, NULL, "secret", CRYPT_XML_E_VERIFY_FAILED, SIG_INVALID | NOT_RESOLVED,
+                  0, NOT_RESOLVED, INTERNAL, 0 );
+
+    /* DSA and symmetric keys never verify an RSA or HMAC method; an RSA_SIGN key does verify an RSA one */
+    status = BCryptOpenAlgorithmProvider( &dsa_alg, BCRYPT_DSA_ALGORITHM, NULL, 0 );
+    ok( !status, "got %#lx.\n", status );
+    status = BCryptGenerateKeyPair( dsa_alg, &dsa, 1024, 0 );
+    ok( !status, "got %#lx.\n", status );
+    status = BCryptFinalizeKeyPair( dsa, 0 );
+    ok( !status, "got %#lx.\n", status );
+    status = BCryptOpenAlgorithmProvider( &aes_alg, BCRYPT_AES_ALGORITHM, NULL, 0 );
+    ok( !status, "got %#lx.\n", status );
+    status = BCryptGenerateSymmetricKey( aes_alg, &aes, NULL, 0, (UCHAR *)"0123456789abcdef", 16, 0 );
+    ok( !status, "got %#lx.\n", status );
+    status = BCryptExportKey( rsa, NULL, BCRYPT_RSAPUBLIC_BLOB, blob, sizeof(blob), &size, 0 );
+    ok( !status, "got %#lx.\n", status );
+    status = BCryptOpenAlgorithmProvider( &rsa_sign_alg, BCRYPT_RSA_SIGN_ALGORITHM, NULL, 0 );
+    ok( !status, "got %#lx.\n", status );
+    status = BCryptImportKeyPair( rsa_sign_alg, NULL, BCRYPT_RSAPUBLIC_BLOB, &rsa_sign, blob, size, 0 );
+    ok( !status, "got %#lx.\n", status );
+
+    check_single( rv_rsa, S_OK, dsa, NULL, CRYPT_XML_E_VERIFY_FAILED, SIG_INVALID | NOT_RESOLVED, 0,
+                  NOT_RESOLVED, INTERNAL, 0 );
+    check_single( rv_rsa, S_OK, aes, NULL, CRYPT_XML_E_VERIFY_FAILED, SIG_INVALID | NOT_RESOLVED, 0,
+                  NOT_RESOLVED, INTERNAL, 0 );
+    check_single( rv_hmac, S_OK, aes, "secret", CRYPT_XML_E_VERIFY_FAILED, SIG_INVALID | NOT_RESOLVED, 0,
+                  NOT_RESOLVED, INTERNAL, 0 );
+    check_single( rv_rsa, S_OK, rsa_sign, NULL, S_OK, 0, SIG_VALID | DIGEST_VALID, 0, INTERNAL | DIGEST_VALID, 0 );
+
+    BCryptDestroyKey( rsa_sign );
+    BCryptDestroyKey( aes );
+    BCryptDestroyKey( dsa );
+    BCryptCloseAlgorithmProvider( rsa_sign_alg, 0 );
+    BCryptCloseAlgorithmProvider( aes_alg, 0 );
+    BCryptCloseAlgorithmProvider( dsa_alg, 0 );
+    CryptXmlClose( keydoc );
+
+    /* exactly the default number of signatures */
+    sigs = 0;
+    hr = open_doc( rv_sigs_16, strlen( rv_sigs_16 ), NULL, 0, &sigs );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( sigs == 16, "got %lu signatures.\n", sigs );
+
+    /* an empty element counts at the depth limit too */
+    buf = malloc( 4096 );
+    for (i = 30; i <= 31; i++)
+    {
+        unsigned int j;
+
+        p = buf;
+        for (j = 0; j < i; j++) p += sprintf( p, "<e>" );
+        p += sprintf( p, "<e/>" );
+        for (j = 0; j < i; j++) p += sprintf( p, "</e>" );
+        hr = open_doc( buf, strlen( buf ), NULL, 0, NULL );
+        ok( hr == (i == 30 ? S_OK : WS_E_QUOTA_EXCEEDED), "depth %u: got hr %#lx.\n", i + 1, hr );
+    }
+    /* namespace declarations count as attributes */
+    for (i = 126; i <= 127; i++)
+    {
+        unsigned int j;
+
+        p = buf + sprintf( buf, "<e xmlns:n=\"urn:n\" xmlns=\"urn:d\"" );
+        for (j = 0; j < i; j++) p += sprintf( p, " a%u=\"1\"", j );
+        strcpy( p, "></e>" );
+        hr = open_doc( buf, strlen( buf ), NULL, 0, NULL );
+        ok( hr == (i == 126 ? S_OK : WS_E_QUOTA_EXCEEDED), "%u attributes: got hr %#lx.\n", i + 2, hr );
+    }
+    free( buf );
+}
+
 START_TEST(cryptxml)
 {
     test_verify_signature();
@@ -2243,4 +2537,5 @@ START_TEST(cryptxml)
     test_xml_attributes();
     test_empty_values();
     test_hmac_output_length_format();
+    test_more_negatives();
 }
