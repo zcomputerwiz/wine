@@ -1887,6 +1887,7 @@ static struct test_entry attributes_tests[] =
     { "<a attr1=\"\r\n\tval\n\"/>", L"attr1", L"  val ", S_OK },
     { "<a attr1=\"val&#32;\"/>", L"attr1", L"val ", S_OK },
     { "<a attr1=\"val&#x20;\"/>", L"attr1", L"val ", S_OK },
+    { "<a attr1=\"x&#9;y&#10;z&#13;w&#xa;\"/>", L"attr1", L"x\ty\nz\rw\n", S_OK },
     { "<a attr1=\"&lt;&gt;&amp;&apos;&quot;\"/>", L"attr1", L"<>&\'\"", S_OK },
     { "<a attr1=\"&entname;\"/>", NULL, NULL, WC_E_UNDECLAREDENTITY },
     { "<a attr1=\"val&#xfffe;\"/>", NULL, NULL, WC_E_XMLCHARACTER },
@@ -2163,6 +2164,21 @@ static void test_read_charref(void)
     hr = IXmlReader_Read(reader, &type);
     ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
     ok(type == XmlNodeType_None, "Unexpected node type %d\n", type);
+
+    /* white space character references are kept as they are */
+    set_input_string(reader, "<a>p&#9;q&#10;r&#13;s</a>");
+
+    hr = IXmlReader_Read(reader, &type);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(type == XmlNodeType_Element, "Unexpected node type %d\n", type);
+
+    hr = IXmlReader_Read(reader, &type);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(type == XmlNodeType_Text, "Unexpected node type %d\n", type);
+
+    hr = IXmlReader_GetValue(reader, &value, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!lstrcmpW(value, L"p\tq\nr\rs"), "Text value : %s\n", wine_dbgstr_w(value));
 
     IXmlReader_Release(reader);
 }

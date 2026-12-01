@@ -2107,8 +2107,7 @@ static HRESULT reader_parse_reference(xmlreader *reader)
 
         if (!is_char(ch)) return WC_E_XMLCHARACTER;
 
-        /* normalize */
-        if (is_wchar_space(ch)) ch = ' ';
+        /* a character reference is never normalized, in attribute values included: "&#9;" stays a tab */
 
         ptr = reader_get_ptr(reader);
         start = reader_get_ptr2(reader, cur);
