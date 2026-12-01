@@ -2167,7 +2167,8 @@ DECL_HANDLER(get_image_view_info)
     struct process *process;
     struct memory_view *view;
 
-    if (!(process = get_process_from_handle( req->process, PROCESS_QUERY_INFORMATION ))) return;
+    /* MemoryImageInformation of another process needs only the limited query right, as on Windows */
+    if (!(process = get_process_from_handle( req->process, PROCESS_QUERY_LIMITED_INFORMATION ))) return;
 
     if ((view = find_mapped_addr( process, req->addr )) && (view->flags & SEC_IMAGE))
     {
@@ -2212,7 +2213,8 @@ DECL_HANDLER(get_mapping_filename)
     struct memory_view *view;
     struct unicode_str name;
 
-    if (!(process = get_process_from_handle( req->process, PROCESS_QUERY_INFORMATION ))) return;
+    /* MemoryMappedFilenameInformation of another process needs only the limited query right, as on Windows */
+    if (!(process = get_process_from_handle( req->process, PROCESS_QUERY_LIMITED_INFORMATION ))) return;
 
     if ((view = find_mapped_addr( process, req->addr )) && get_view_nt_name( view, &name ))
     {
