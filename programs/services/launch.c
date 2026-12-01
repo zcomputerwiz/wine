@@ -118,7 +118,43 @@ static const WCHAR *env_value( const WCHAR *env, const WCHAR *name )
     return NULL;
 }
 
-static NTSTATUS start_launch( const struct wex_x_launch_req *req, const char *strings, HANDLE token, DWORD *pid )
+static void env_set( void **env, const WCHAR *name, const WCHAR *value )
+{
+    UNICODE_STRING n, v;
+
+    RtlInitUnicodeString( &n, name );
+    RtlInitUnicodeString( &v, value );
+    RtlSetEnvironmentVariable( (WCHAR **)env, &n, &v );
+}
+
+/* The user's profile variables, as ntdll gives the user's own programs (the profiles directory and the session
+ * user's name, which the user's server gives): only those the block lacks (CreateEnvironmentBlock names the profile
+ * through LookupAccountSid, which can fail here for the session's account) */
+static void env_add_profile( void **env, const WCHAR *user )
+{
+    WCHAR profile[MAX_PATH], buf[MAX_PATH + 32];
+    DWORD len = ARRAY_SIZE(profile);
+
+    if (!user[0] || env_value( *env, L"USERPROFILE" ) || !GetProfilesDirectoryW( profile, &len )) return;
+    if (wcslen( profile ) + 1 + wcslen( user ) >= ARRAY_SIZE(profile)) return;
+    wcscat( profile, L"\\" );
+    wcscat( profile, user );
+    if (!env_value( *env, L"USERNAME" )) env_set( env, L"USERNAME", user );
+    env_set( env, L"USERPROFILE", profile );
+    if (profile[1] == ':')
+    {
+        WCHAR drive[3] = { profile[0], ':', 0 };
+        env_set( env, L"HOMEDRIVE", drive );
+        env_set( env, L"HOMEPATH", profile + 2 );
+    }
+    swprintf( buf, ARRAY_SIZE(buf), L"%s\\AppData\\Roaming", profile );
+    env_set( env, L"APPDATA", buf );
+    swprintf( buf, ARRAY_SIZE(buf), L"%s\\AppData\\Local", profile );
+    env_set( env, L"LOCALAPPDATA", buf );
+}
+
+static NTSTATUS start_launch( const struct wex_x_launch_req *req, const char *strings, const WCHAR *user,
+                              HANDLE token, DWORD *pid )
 {
     STARTUPINFOW si = { sizeof(si) };
     PROCESS_INFORMATION pi;
@@ -138,6 +174,7 @@ static NTSTATUS start_launch( const struct wex_x_launch_req *req, const char *st
         return status;
     }
     if (!CreateEnvironmentBlock( &env, token, FALSE )) env = NULL;
+    if (env) env_add_profile( &env, user );
     if (!take_path( strings + req->image_len + req->cmdline_len, req->cwd_len, cwd, ARRAY_SIZE(cwd) ) ||
         !path_shared( cwd ))
     {
@@ -188,8 +225,10 @@ static BOOL collect_one( char *buf )
     NTSTATUS status;
     HANDLE token = 0;
     unsigned int id = 0;
-    data_size_t size = 0;
+    data_size_t size = 0, total = 0;
+    WCHAR user[256];
     DWORD pid = 0;
+    int n;
 
     SERVER_START_REQ( get_session_launch )
     {
@@ -198,15 +237,19 @@ static BOOL collect_one( char *buf )
         {
             id = reply->id;
             token = wine_server_ptr_handle( reply->token );
-            size = wine_server_reply_size( reply );
+            size = reply->launch_size;
+            total = wine_server_reply_size( reply );
         }
     }
     SERVER_END_REQ;
     if (status) return FALSE;
-    if (size < sizeof(*req) ||
+    user[0] = 0;
+    if (total > size && (n = MultiByteToWideChar( CP_UTF8, 0, buf + size, total - size, user, ARRAY_SIZE(user) - 1 )) > 0)
+        user[n] = 0;
+    if (size < sizeof(*req) || size > total ||
         (size_t)req->image_len + req->cmdline_len + req->cwd_len != size - sizeof(*req))
         status = STATUS_INVALID_PARAMETER;
-    else status = start_launch( req, buf + sizeof(*req), token, &pid );
+    else status = start_launch( req, buf + sizeof(*req), user, token, &pid );
     CloseHandle( token );
     SERVER_START_REQ( set_session_launch_result )
     {

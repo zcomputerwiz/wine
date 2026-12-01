@@ -1199,6 +1199,7 @@ typedef volatile struct
 @REPLY
     unsigned int id;
     obj_handle_t token;
+    data_size_t  launch_size;  /* the launch's bytes; the session user's Unix name (UTF-8) follows them */
     VARARG(data,bytes);
 @END
 

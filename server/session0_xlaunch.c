@@ -32,6 +32,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+#include <pwd.h>
+#include <unistd.h>
 
 #include "ntstatus.h"
 #define WIN32_NO_STATUS
@@ -310,7 +312,20 @@ DECL_HANDLER(get_session_launch)
         release_object( token );
         e->state = LAUNCH_TAKEN;
         reply->id = e->id;
-        set_reply_data( e->data, e->data_size );
+        reply->launch_size = e->data_size;
+        {
+            /* the session user's name, as ntdll names the user's profile (this server runs as the user) */
+            struct passwd *pw = getpwuid( getuid() );
+            size_t name_len = pw && pw->pw_name ? strlen( pw->pw_name ) : 0;
+            char *out;
+
+            if (e->data_size + name_len > get_reply_max_size()) name_len = 0;
+            if ((out = set_reply_data_size( e->data_size + name_len )))
+            {
+                memcpy( out, e->data, e->data_size );
+                if (name_len) memcpy( out + e->data_size, pw->pw_name, name_len );
+            }
+        }
         launch_update_event();
         return;
     }

@@ -107,6 +107,7 @@ static void dump_get_session_launch_reply( const struct get_session_launch_reply
 {
     fprintf( stderr, " id=%08x", req->id );
     fprintf( stderr, ", token=%04x", req->token );
+    fprintf( stderr, ", launch_size=%u", req->launch_size );
     dump_varargs_bytes( ", data=", cur_size );
 }
 
