@@ -28,8 +28,9 @@ WINE_DEFAULT_DEBUG_CHANNEL(appx);
  * extracts the package and records it in the catalog of the prefix. Wine has no separate "staged but not registered" state, so a
  * staged package is installed for the user; the difference with Windows is that FindPackages sees it from then on. Only packages
  * a file Uri names are handled (a download is not done); the dependencies the caller lists are not installed, wexappx resolves
- * them from the packages it already has. DevelopmentMode and the DeveloperMode and AllowUnsigned options of StagePackageOptions
- * become wexappx's --development, which installs a package whose signature is not trusted.
+ * them from the packages it already has. DeploymentOptions_DevelopmentMode is refused here, as Windows refuses it in every
+ * install and stage call; the development argument (wexappx's --development, which installs a package whose signature is not
+ * trusted) is for a caller that allows unsigned packages explicitly, and none passes it yet.
  */
 
 struct deployment_result
@@ -352,11 +353,14 @@ HRESULT start_install( IUriRuntimeClass *uri, DeploymentOptions options, BOOL de
 
     *out = NULL;
     if (!uri) return E_INVALIDARG;
+    /* development mode is for the registration calls only: every install and stage call refuses it on Windows 11
+     * (tests/uwp/deployment-options in WineExplorer, 64 and 32 bit) */
+    if (options & DeploymentOptions_DevelopmentMode) return E_INVALIDARG;
     if (!(job = calloc( 1, sizeof(*job) ))) return E_OUTOFMEMORY;
     job->IUnknown_iface.lpVtbl = &job_vtbl;
     job->ref = 1;
     IUriRuntimeClass_AddRef( (job->uri = uri) );
-    job->development = development || (options & DeploymentOptions_DevelopmentMode);
+    job->development = development;
 
     hr = async_deployment_create( NULL, &job->IUnknown_iface, install_callback, out );
     IUnknown_Release( &job->IUnknown_iface );
