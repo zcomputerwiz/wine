@@ -3718,11 +3718,14 @@ DECL_HANDLER(open_key)
 /* delete a registry key */
 DECL_HANDLER(delete_key)
 {
-    struct key *key = get_hkey_obj( req->hkey, DELETE );
+    struct key *key = get_hkey_obj( req->hkey, DELETE ), *parent;
 
     if (key)
     {
-        delete_key( key, 0 );
+        /* a profile below HKEY_USERS is a hive root on Windows, which nobody can delete: the service accounts have
+         * DELETE on their own profile (B65) */
+        if ((parent = get_parent( key )) && key_is_user_root( parent )) set_error( STATUS_CANNOT_DELETE );
+        else delete_key( key, 0 );
         release_object( key );
     }
 }
