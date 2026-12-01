@@ -657,6 +657,17 @@ static const char rv_hmac[] =
     "/ds:SignatureValue></ds:Signature></r>"
     ;
 
+static const char rv_cdata_split[] =
+    "<r><Data Id=\"d\">a<![CDATA[&b]]>&lt;<![CDATA[c]]></Data><ds:Signature xmlns:ds=\"http://www.w3.org/200"
+    "0/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xm"
+    "l-c14n-20010315\"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/0"
+    "4/xmldsig-more#rsa-sha256\"></ds:SignatureMethod><ds:Reference URI=\"#d\"><ds:DigestMethod Algorithm=\"h"
+    "ttp://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>VF5gT6f0QKj17EppeySR7zlcgV"
+    "cel5wV/OlACRdMBRs=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>BdvQuyDgDBpVkbe"
+    "yFBAJRLj3VLQiWleeR6yN85VCij5lGbjIvczTpiVtAVp9zuOuTQUgwHwbp8lzRg0BKDwbaCuQk/yvubxDjo4B3UXFmbEAO1mojpb"
+    "iKkN7Dfk8jrA8yutgppRkxEkB1IJTeE9TdvvVbEzopLqHsDyMp4kyaoE=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
 static void test_verify_signature(void)
 {
     static const BYTE signature[] =
@@ -1299,6 +1310,42 @@ static void test_key_algorithm(void)
     CryptXmlClose( keydoc );
 }
 
+static void test_adjacent_text(void)
+{
+    static const char unit[] = "<![CDATA[x]]>";
+    const CRYPT_XML_DOC_CTXT *ctx;
+    BCRYPT_KEY_HANDLE key;
+    HCRYPTXML keydoc, doc;
+    CRYPT_XML_BLOB blob;
+    unsigned int i, count = 200000;
+    char *buf, *p;
+    HRESULT hr;
+
+    keydoc = open_rsa_key( &key );
+
+    /* text and CDATA sections form one text node */
+    check_single( rv_cdata_split, S_OK, key, NULL, S_OK, 0, SIG_VALID | DIGEST_VALID, 0, INTERNAL | DIGEST_VALID, 0 );
+
+    /* many adjacent sections cost linear time and memory (adjacent_cdata_memory_bound) */
+    buf = malloc( 3 + count * (sizeof(unit) - 1) + 5 );
+    strcpy( buf, "<r>" );
+    for (i = 0, p = buf + 3; i < count; i++, p += sizeof(unit) - 1) memcpy( p, unit, sizeof(unit) - 1 );
+    strcpy( p, "</r>" );
+    blob.dwCharset = CRYPT_XML_CHARSET_UTF8;
+    blob.cbData = strlen( buf );
+    blob.pbData = (BYTE *)buf;
+    doc = NULL;
+    hr = CryptXmlOpenToDecode( NULL, 0, NULL, 0, &blob, &doc );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = CryptXmlGetDocContext( doc, &ctx );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( !ctx->cSignature, "got cSignature %lu.\n", ctx->cSignature );
+    CryptXmlClose( doc );
+    free( buf );
+
+    CryptXmlClose( keydoc );
+}
+
 START_TEST(cryptxml)
 {
     test_verify_signature();
@@ -1309,4 +1356,5 @@ START_TEST(cryptxml)
     test_c14n11();
     test_exclusive_prefix_list();
     test_key_algorithm();
+    test_adjacent_text();
 }

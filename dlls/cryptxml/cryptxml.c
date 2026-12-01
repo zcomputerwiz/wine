@@ -279,32 +279,6 @@ static void strbufW_appendz( struct strbufW *buf, const WCHAR *str )
 
 /* parsing */
 
-static HRESULT append_text( struct heap *heap, struct node *parent, const WCHAR *value, UINT len )
-{
-    struct node *node = parent->last;
-    WCHAR *str;
-
-    if (node && node->type == NODE_TEXT)
-    {
-        if (!(str = heap_alloc( heap, (node->value_len + len + 1) * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
-        memcpy( str, node->value, node->value_len * sizeof(WCHAR) );
-        memcpy( str + node->value_len, value, len * sizeof(WCHAR) );
-        node->value = str;
-        node->value_len += len;
-        return S_OK;
-    }
-
-    if (!(node = heap_alloc( heap, sizeof(*node) ))) return E_OUTOFMEMORY;
-    node->type = NODE_TEXT;
-    if (!(node->value = heap_strdupW( heap, value, len ))) return E_OUTOFMEMORY;
-    node->value_len = len;
-    node->parent = parent;
-    if (parent->last) parent->last->next = node;
-    else parent->first = node;
-    parent->last = node;
-    return S_OK;
-}
-
 static struct node *append_node( struct heap *heap, struct node *parent, enum node_type type )
 {
     struct node *node;
@@ -316,6 +290,21 @@ static struct node *append_node( struct heap *heap, struct node *parent, enum no
     else parent->first = node;
     parent->last = node;
     return node;
+}
+
+/* Adjacent text and CDATA sections are gathered in one growing buffer and become one text node when another
+ * node follows, so their cost stays linear in the input. */
+static HRESULT flush_text( struct heap *heap, struct node *parent, struct strbufW *text )
+{
+    struct node *node;
+
+    if (text->error) return E_OUTOFMEMORY;
+    if (!text->len) return S_OK;
+    if (!(node = append_node( heap, parent, NODE_TEXT ))) return E_OUTOFMEMORY;
+    if (!(node->value = heap_strdupW( heap, text->str, text->len ))) return E_OUTOFMEMORY;
+    node->value_len = text->len;
+    text->len = 0;
+    return S_OK;
 }
 
 static HRESULT read_element( IXmlReader *reader, struct heap *heap, struct node *node )
@@ -358,6 +347,7 @@ static HRESULT read_element( IXmlReader *reader, struct heap *heap, struct node 
 static HRESULT parse_document( struct heap *heap, const CRYPT_XML_BLOB *blob, struct node **ret )
 {
     struct node *doc, *cur, *node;
+    struct strbufW text = { 0 };
     IXmlReader *reader = NULL;
     IStream *stream = NULL;
     XmlNodeType type;
@@ -379,6 +369,10 @@ static HRESULT parse_document( struct heap *heap, const CRYPT_XML_BLOB *blob, st
     {
         hr = IXmlReader_Read( reader, &type );
         if (hr != S_OK) break;
+
+        if (type != XmlNodeType_Text && type != XmlNodeType_CDATA && type != XmlNodeType_Whitespace &&
+            FAILED(hr = flush_text( heap, cur, &text )))
+            goto done;
 
         switch (type)
         {
@@ -424,7 +418,7 @@ static HRESULT parse_document( struct heap *heap, const CRYPT_XML_BLOB *blob, st
                 }
                 break;
             }
-            if (FAILED(hr = append_text( heap, cur, str, len ))) goto done;
+            strbufW_append( &text, str, len );
             break;
 
         case XmlNodeType_Comment:
@@ -470,6 +464,7 @@ static HRESULT parse_document( struct heap *heap, const CRYPT_XML_BLOB *blob, st
     }
 
 done:
+    free( text.str );
     if (reader) IXmlReader_Release( reader );
     IStream_Release( stream );
     if (hr == S_OK) *ret = doc;
