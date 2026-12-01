@@ -159,6 +159,7 @@ struct mapping_init_data
     int          remote;     /* X5: a holder's section: backing_fd is the backing session 0 sent (taken) */
     int          backing_fd;
     int          global_fallback;  /* X5: session 0's own: without a sealed memfd, a plain (unshared) one */
+    int          session_ro;       /* B239: the session mapping: backing_fd is the clients' read-only one (taken) */
 };
 
 static void mapping_dump( struct object *obj, int verbose );
@@ -1169,9 +1170,10 @@ static bool mapping_init( struct object *obj, const void *init_data )
     mapping->remote_destroy = NULL;
     mapping->remote_ctx  = NULL;
 
-    if (data->remote)
+    if (data->remote || data->session_ro)
     {
-        /* X5: a holder's section: the backing session 0 sent (its size and flags are the owner's) */
+        /* X5: a holder's section: the backing session 0 sent (its size and flags are the owner's);
+         * B239: the session mapping, over the read-only descriptor of the server's sealed backing */
         if (!(mapping->fd = create_anonymous_fd( &mapping_fd_ops, data->backing_fd, &mapping->obj,
                                                  FILE_SYNCHRONOUS_IO_NONALERT ))) return false;
         allow_fd_caching( mapping->fd );
@@ -1580,27 +1582,101 @@ size_t get_page_size(void)
     return host_page_mask + 1;
 }
 
+/* B239: the session mapping's backing. Only the server writes it and every client trusts it, so the clients must
+ * not be able to write or resize it by any means, the Windows API or a native write, mmap, ftruncate or a reopen
+ * through /proc/self/fd. The server creates a memfd of a fixed reserve (sparse: pages cost nothing until used),
+ * maps all of it writable for itself, closes its writable descriptor and seals the memfd against growing,
+ * shrinking and any later write or writable shared mapping. The section object, and so every client, gets only a
+ * read-only reopen of it. The session grows by handing out further blocks of the reserve; the file never changes
+ * size. Without sealed memfds or /proc (the server only checks at startup), the growable temporary file of before. */
+#ifdef __linux__
+# ifndef F_SEAL_FUTURE_WRITE
+#  define F_SEAL_FUTURE_WRITE 0x0010
+# endif
+#endif
+#define SESSION_RESERVE ((size_t)(sizeof(void *) > 4 ? 256 : 64) << 20)
+
+static char *session_base;      /* the server's writable view of the whole sealed backing, NULL in the fallback */
+static size_t session_reserve;  /* its size */
+
+static int create_session_backing( void )
+{
+#if defined(HAVE_MEMFD_CREATE) && defined(MFD_ALLOW_SEALING) && defined(F_ADD_SEALS) && defined(__linux__)
+    char path[32];
+    void *base;
+    int fd, ro_fd;
+
+#ifdef MFD_NOEXEC_SEAL
+    if ((fd = memfd_create( "wine-session", MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL )) == -1)
+#endif
+        fd = memfd_create( "wine-session", MFD_CLOEXEC | MFD_ALLOW_SEALING );
+    if (fd == -1) return -1;
+    if (fchmod( fd, 0600 ) == -1 || ftruncate( fd, SESSION_RESERVE ) == -1)
+    {
+        close( fd );
+        return -1;
+    }
+    if ((base = mmap( NULL, SESSION_RESERVE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 )) == MAP_FAILED)
+    {
+        close( fd );
+        return -1;
+    }
+    snprintf( path, sizeof(path), "/proc/self/fd/%d", fd );
+    if (fcntl( fd, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_FUTURE_WRITE | F_SEAL_SEAL ) == -1 ||
+        (ro_fd = open( path, O_RDONLY | O_CLOEXEC )) == -1)
+    {
+        munmap( base, SESSION_RESERVE );
+        close( fd );
+        return -1;
+    }
+    close( fd );  /* the server keeps only its mapping */
+    session_base = base;
+    session_reserve = SESSION_RESERVE;
+    return ro_fd;
+#else
+    return -1;
+#endif
+}
+
 struct mapping *create_session_mapping( struct object *root, struct unicode_str name,
                                         unsigned int attr, const struct security_descriptor *sd )
 {
-    size_t size = max( sizeof(*shared_session) + sizeof(object_shm_t) * 512, 0x10000 );
-    struct mapping_init_data data = { .size = round_size( size, host_page_mask ), .flags = SEC_COMMIT,
+    size_t size = round_size( max( sizeof(*shared_session) + sizeof(object_shm_t) * 512, 0x10000 ), host_page_mask );
+    struct mapping_init_data data = { .size = size, .flags = SEC_COMMIT,
                                       .file_access = FILE_READ_DATA | FILE_WRITE_DATA };
     struct object_params params = { .ops = &mapping_ops, .root = root, .name = name,
-                                    .attr = attr, .sd = sd, .init_data = &data };
+                                    .attr = attr, .init_data = &data };
+    struct mapping *mapping;
+    int ro_fd;
 
-    return create_named_object( &params );
+    if ((ro_fd = create_session_backing()) != -1)
+    {
+        data.session_ro = 1;
+        data.backing_fd = ro_fd;
+        data.file_access = FILE_READ_DATA;
+    }
+    else fprintf( stderr, "wineserver: no sealed memfd, the session mapping's backing is writable by clients\n" );
+
+    if (!(mapping = create_named_object( &params ))) return NULL;
+    mapping->size = size;  /* what clients may map: the blocks handed out so far */
+
+    /* created at startup, with no current thread: apply the descriptor without a token's defaults */
+    if (sd && !set_sd_defaults_from_token( &mapping->obj, sd, OWNER_SECURITY_INFORMATION |
+                                           GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, NULL ))
+        fatal_error( "cannot set the session mapping's security descriptor\n" );
+    return mapping;
 }
 
 void set_session_mapping( struct mapping *mapping )
 {
-    int unix_fd = get_unix_fd( mapping->fd );
     size_t size = mapping->size;
     struct session_block *block;
     void *tmp;
 
     if (!(block = mem_alloc( sizeof(*block) ))) return;
-    if ((tmp = mmap( NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, unix_fd, 0 )) == MAP_FAILED)
+    if (session_base) tmp = session_base;
+    else if ((tmp = mmap( NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                          get_unix_fd( mapping->fd ), 0 )) == MAP_FAILED)
     {
         free( block );
         return;
@@ -1627,15 +1703,37 @@ static struct session_block *grow_session_mapping( mem_size_t needed )
     new_size = round_size( new_size, host_page_mask );
     assert( new_size > old_size );
 
-    unix_fd = get_unix_fd( session_mapping->fd );
-    if (!grow_file( unix_fd, new_size )) return NULL;
-
-    if (!(block = mem_alloc( sizeof(*block) ))) return NULL;
-    if ((tmp = mmap( NULL, new_size - old_size, PROT_READ | PROT_WRITE, MAP_SHARED, unix_fd, old_size )) == MAP_FAILED)
+    if (session_base)
     {
-        file_set_error();
-        free( block );
-        return NULL;
+        static int warned;
+
+        /* the next block of the sealed reserve, already mapped writable for the server */
+        if (new_size > session_reserve) new_size = session_reserve;
+        if (new_size > session_reserve / 4 * 3 && !warned++)
+            fprintf( stderr, "wineserver: the session mapping uses %lu of its %lu reserved bytes; past them, new "
+                     "windows, classes and other shared objects fail\n",
+                     (unsigned long)new_size, (unsigned long)session_reserve );
+        if (new_size <= old_size || new_size - old_size <= needed)
+        {
+            set_error( STATUS_NO_MEMORY );
+            return NULL;
+        }
+        if (!(block = mem_alloc( sizeof(*block) ))) return NULL;
+        tmp = session_base + old_size;
+    }
+    else
+    {
+        unix_fd = get_unix_fd( session_mapping->fd );
+        if (!grow_file( unix_fd, new_size )) return NULL;
+
+        if (!(block = mem_alloc( sizeof(*block) ))) return NULL;
+        if ((tmp = mmap( NULL, new_size - old_size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                         unix_fd, old_size )) == MAP_FAILED)
+        {
+            file_set_error();
+            free( block );
+            return NULL;
+        }
     }
 
     block->data = tmp;
