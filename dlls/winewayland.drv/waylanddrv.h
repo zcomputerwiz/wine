@@ -321,6 +321,10 @@ struct wayland_surface
     RECT zone_frame;
     POINT window_geometry_offset;
     BOOL zone_initial_position;
+    /* the positions this driver asked the compositor for, newest last (the zone's own coordinates): a position the
+     * compositor reports back that is one of them is the echo of our own request and moves nothing */
+    POINT zone_requests[8];
+    unsigned int zone_request_count;
     struct wex_window_v1 *wex_window;
     unsigned int wex_layer, wex_edge, wex_size;
     unsigned int wex_activation_epoch;
@@ -401,6 +405,7 @@ RECT map_rect_to_surface(struct wayland_surface *surface, RECT rect);
 POINT map_point_to_surface(struct wayland_surface *surface, POINT point);
 RECT map_rect_from_surface(struct wayland_surface *surface, RECT rect);
 POINT map_point_from_surface(struct wayland_surface *surface, POINT point);
+BOOL wayland_output_layout_map(POINT in, BOOL to_logical, double scale, POINT *out);
 void wayland_client_surface_attach(struct wayland_client_surface *client, HWND toplevel, const RECT *rect);
 void wayland_surface_ensure_contents(struct wayland_surface *surface);
 void wayland_surface_set_title(struct wayland_surface *surface, LPCWSTR title);

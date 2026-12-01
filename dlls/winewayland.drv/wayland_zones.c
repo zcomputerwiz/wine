@@ -218,9 +218,45 @@ static void item_position(void *data, struct xx_zone_item_v1 *item, int32_t x, i
         wayland_win_data_release(win);
         return;
     }
+    /* The echo of a position this driver asked for moves nothing: the Win32 rectangle already is what was asked, and
+     * converting the compositor's number back at another moment's scale (an output's scale changes before the surface's)
+     * only moved the window. Only a position of the compositor's own (a drag, a clamp) is converted.
+     * The newest request is the one the compositor is honouring: its echo ends the matter and the older requests are
+     * forgotten, so a window that the user then drags back to where an older request put it is a move like any other.
+     * Until that echo arrives an older request's echo may still come (the compositor answers in order, the driver may
+     * already have asked for something newer): it is stale and does not undo the newer move. At most 8 are kept: a
+     * request is answered within a frame or two, so a few are ever in flight. */
+    {
+        struct wayland_surface *surface = win->wayland_surface;
+        unsigned int i;
+        for (i = 0; i < surface->zone_request_count; i++)
+        {
+            if (surface->zone_requests[i].x != x || surface->zone_requests[i].y != y) continue;
+            if (i == surface->zone_request_count - 1)
+            {
+                surface->zone_requests[0] = surface->zone_requests[i];
+                surface->zone_request_count = 1;
+            }
+            wayland_win_data_release(win);
+            return;
+        }
+        /* A position of the compositor's own: it is not echoing our older requests (it answers in order), so they protect
+         * nothing any more. Forgetting them lets a later report equal to one of them (a clamp to the corner the program
+         * once asked for, a drag back) be the move it is; converting this one asks for it in turn (WindowPosChanged), and
+         * that request is what the ring then holds. */
+        surface->zone_request_count = 0;
+    }
     point.x = x + win->wayland_surface->zone_frame.left - win->wayland_surface->window_geometry_offset.x;
     point.y = y + win->wayland_surface->zone_frame.top - win->wayland_surface->window_geometry_offset.y;
-    point = map_point_from_surface(win->wayland_surface, point);
+    /* the compositor's logical position to Win32 pixels with the scale of the output the point is on, not the
+     * surface's: with outputs of different scales the surface's scale is that of the output it was last on, and a
+     * logical position on another output then came out multiplied by the wrong factor (a window moved to the 150%
+     * output was sent to 1.5 times its place and requested back, KNOWN_BUGS B208) */
+    {
+        POINT mapped;
+        if (wayland_output_layout_map(point, FALSE, win->wayland_surface->window.scale, &mapped)) point = mapped;
+        else point = map_point_from_surface(win->wayland_surface, point);
+    }
     rect = win->rects.window;
     /* The Wayland surface may start inside the Win32 window rectangle. */
     point.x -= win->rects.visible.left - rect.left;
@@ -257,9 +293,24 @@ void wayland_zone_place(struct wayland_surface *surface)
         return;
     point.x = surface->window.rect.left;
     point.y = surface->window.rect.top;
-    point = map_point_to_surface(surface, point);
+    {   /* Win32 pixels to the compositor's logical position, output by output (see item_position) */
+        POINT mapped;
+        if (wayland_output_layout_map(point, TRUE, surface->window.scale, &mapped)) point = mapped;
+        else point = map_point_to_surface(surface, point);
+    }
     TRACE("hwnd %p request zone position %d,%d\n", surface->hwnd, point.x, point.y);
-    xx_zone_item_v1_set_position(surface->zone_item,
-        point.x + surface->window_geometry_offset.x - surface->zone_frame.left,
-        point.y + surface->window_geometry_offset.y - surface->zone_frame.top);
+    point.x += surface->window_geometry_offset.x - surface->zone_frame.left;
+    point.y += surface->window_geometry_offset.y - surface->zone_frame.top;
+    if (!surface->zone_request_count || surface->zone_requests[surface->zone_request_count - 1].x != point.x ||
+        surface->zone_requests[surface->zone_request_count - 1].y != point.y)
+    {
+        if (surface->zone_request_count == ARRAY_SIZE(surface->zone_requests))
+        {
+            memmove(surface->zone_requests, surface->zone_requests + 1,
+                    (ARRAY_SIZE(surface->zone_requests) - 1) * sizeof(*surface->zone_requests));
+            surface->zone_request_count--;
+        }
+        surface->zone_requests[surface->zone_request_count++] = point;
+    }
+    xx_zone_item_v1_set_position(surface->zone_item, point.x, point.y);
 }

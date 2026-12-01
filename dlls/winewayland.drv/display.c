@@ -31,6 +31,7 @@
 
 #include "ntuser.h"
 
+#include <math.h>
 #include <stdlib.h>
 
 WINE_DEFAULT_DEBUG_CHANNEL(waylanddrv);
@@ -308,4 +309,118 @@ UINT WAYLAND_UpdateDisplayDevices(const struct gdi_device_manager *device_manage
     pthread_mutex_unlock(&process_wayland.output_mutex);
 
     return STATUS_SUCCESS;
+}
+
+/***********************************************************************
+ *      wayland_output_layout_map
+ *
+ * Maps a point between the compositor's logical space (the zone's coordinates) and Win32's physical pixel space, output by
+ * output: an output covers its logical rectangle in the first and its physical one (device pixels, as arranged for the display
+ * devices above) in the second, so the point is converted from the origin of the output it is on, with that output's own scale as
+ * the factor (`scale` is the surface's, used while it and the output's disagree for want of catching up: see below). One origin for the
+ * whole space (a plain multiplication of the whole coordinate) is right only while every output has the same scale: with an
+ * output at 150% beside one at 100% a point on the second output (logical 1340,60 on an output at logical 1280,0) is physical
+ * 1370,90, not 1.5 times 1340,60. A point outside every output is taken from the nearest one. Returns FALSE when there is no output.
+ * Lock order: this takes output_mutex and may be called with a window's data held (wayland_win_data_get): the window data lock
+ * comes first, output_mutex is a leaf (nothing that holds it takes a window's data or calls into Win32).
+ */
+BOOL wayland_output_layout_map(POINT in, BOOL to_logical, double scale, POINT *out)
+{
+    struct wl_array output_info_array;
+    struct output_info *info, *best = NULL;
+    struct wayland_output *output;
+    double best_distance = 0;
+    BOOL ret = FALSE;
+
+    wl_array_init(&output_info_array);
+    pthread_mutex_lock(&process_wayland.output_mutex);
+
+    wl_list_for_each(output, &process_wayland.output_list, link)
+    {
+        if (!output->current.current_mode || output->current.logical_w <= 0 ||
+            output->current.logical_h <= 0) continue;
+        info = wl_array_add(&output_info_array, sizeof(*info));
+        if (info) info->output = &output->current;
+    }
+    output_info_array_arrange_physical_coords(&output_info_array);
+
+    wl_array_for_each(info, &output_info_array)
+    {
+        const struct wayland_output_state *o = info->output;
+        int x0, y0, x1, y1;
+        double dx, dy, distance;
+
+        if (to_logical)
+        {
+            x0 = info->x;
+            y0 = info->y;
+            x1 = x0 + o->current_mode->width;
+            y1 = y0 + o->current_mode->height;
+        }
+        else
+        {
+            x0 = o->logical_x;
+            y0 = o->logical_y;
+            x1 = x0 + o->logical_w;
+            y1 = y0 + o->logical_h;
+        }
+        dx = in.x < x0 ? x0 - in.x : (in.x >= x1 ? in.x - x1 + 1 : 0);
+        dy = in.y < y0 ? y0 - in.y : (in.y >= y1 ? in.y - y1 + 1 : 0);
+        distance = dx * dx + dy * dy;
+        if (!best || distance < best_distance)
+        {
+            best = info;
+            best_distance = distance;
+        }
+    }
+
+    if (best)
+    {
+        const struct wayland_output_state *o = best->output;
+        double own = (double)o->current_mode->width / o->logical_w;   /* the output's own scale */
+        double factor = scale;
+
+        /* The factor is the output's own scale, except while the surface's scale and this output's scale disagree because
+         * the two have not caught up with each other. After an output's scale changed, the surface's scale and the
+         * output's arrive in either order (the events come on different objects and, under load, a process can see one
+         * well before the other), and the placement logic (the shell's conversion, the hosted frames' hold) relies on
+         * both directions using the number the surface has: the surface's scale is the factor then, as it always was.
+         * The one case where the surface's scale is not about this output is a window across two outputs of different
+         * scales: the surface has the scale of the output the compositor judged it to be on, and using that number here
+         * makes the position depend on where the compositor put the window, which depends on the position (a window
+         * across a 100% and a 150% output flipped between the two forever). It is told by another output having exactly
+         * the surface's scale, which explains it: then this output's own scale is the factor. A scale change of one
+         * output while another keeps the old scale looks the same and is not covered (untested). When the two agree within the
+         * tolerance the surface's own number is the factor, not the output's width over its logical width (which is 1.50059
+         * for 1280 pixels at 1.5): with one output nothing is then different from the calculation without this function. */
+        if (scale <= 0) factor = own;
+        else if (fabs(scale - own) >= 0.005)
+        {
+            BOOL explained = FALSE;
+
+            wl_array_for_each(info, &output_info_array)
+            {
+                const struct wayland_output_state *other = info->output;
+                if (other != o && fabs((double)other->current_mode->width / other->logical_w - scale) < 0.005)
+                    explained = TRUE;
+            }
+            if (explained) factor = own;
+        }
+
+        if (to_logical)
+        {
+            out->x = round(o->logical_x + (in.x - best->x) / factor);
+            out->y = round(o->logical_y + (in.y - best->y) / factor);
+        }
+        else
+        {
+            out->x = round(best->x + (in.x - o->logical_x) * factor);
+            out->y = round(best->y + (in.y - o->logical_y) * factor);
+        }
+        ret = TRUE;
+    }
+
+    pthread_mutex_unlock(&process_wayland.output_mutex);
+    wl_array_release(&output_info_array);
+    return ret;
 }
