@@ -51,7 +51,7 @@
 
 #define LAUNCH_QUEUE_MAX        16  /* per session: launches waiting or not yet run (section 5) */
 #define LAUNCH_COLLECT_SECONDS  30  /* C2: taken and answered by the service manager within this */
-#define STATUS_LAUNCH_TIMEOUT   0xc007041d  /* ERROR_SERVICE_REQUEST_TIMEOUT (1053) as an NTSTATUS (FACILITY_NTWIN32) */
+#define LAUNCH_TIMEOUT_STATUS   0xc007041d  /* ERROR_SERVICE_REQUEST_TIMEOUT (1053) as an NTSTATUS (FACILITY_NTWIN32) */
 
 enum launch_state { LAUNCH_QUEUED, LAUNCH_TAKEN, LAUNCH_STARTED };
 
@@ -120,7 +120,7 @@ static void launch_timeout( void *private )
     e->timeout = NULL;
     fprintf( stderr, "session0: launch %u from session 0 not %s by the service manager in %u s\n", e->id,
              e->state == LAUNCH_QUEUED ? "taken" : "answered", LAUNCH_COLLECT_SECONDS );
-    launch_fail( e, STATUS_LAUNCH_TIMEOUT );
+    launch_fail( e, LAUNCH_TIMEOUT_STATUS );
 }
 
 static int launcher_alive(void)
