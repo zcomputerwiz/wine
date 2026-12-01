@@ -27,6 +27,7 @@
 #include "winbase.h"
 #include "winnls.h"
 #include "winreg.h"
+#include "rpc.h"
 #include "winternl.h"
 #include "winerror.h"
 #include "wincred.h"
@@ -119,6 +120,39 @@ BOOL WINAPI GetUserNameW( LPWSTR name, LPDWORD size )
     return TRUE;
 }
 
+static SRWLOCK hw_profile_lock = SRWLOCK_INIT;
+static WCHAR fallback_hw_profile_guid[HW_PROFILE_GUIDLEN];
+
+static BOOL read_hw_profile_reg_str( HKEY key, const WCHAR *value_name, WCHAR *buf, DWORD buf_len )
+{
+    DWORD type, size = buf_len * sizeof(WCHAR);
+
+    if (RegQueryValueExW( key, value_name, NULL, &type, (BYTE *)buf, &size ) != ERROR_SUCCESS)
+        return FALSE;
+    if (type != REG_SZ || size < sizeof(WCHAR))
+        return FALSE;
+    if (size / sizeof(WCHAR) >= buf_len)
+        buf[buf_len - 1] = 0;
+    else
+        buf[size / sizeof(WCHAR)] = 0;
+    return buf[0] != 0;
+}
+
+static BOOL generate_hw_profile_guid( WCHAR *buf, DWORD buf_len )
+{
+    RPC_STATUS status;
+    UUID uuid;
+
+    status = UuidCreate( &uuid );
+    if (status != RPC_S_OK && status != RPC_S_UUID_LOCAL_ONLY)
+        return FALSE;
+    swprintf( buf, buf_len, L"{%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
+              (unsigned long)uuid.Data1, uuid.Data2, uuid.Data3,
+              uuid.Data4[0], uuid.Data4[1], uuid.Data4[2], uuid.Data4[3],
+              uuid.Data4[4], uuid.Data4[5], uuid.Data4[6], uuid.Data4[7] );
+    return TRUE;
+}
+
 /******************************************************************************
  * GetCurrentHwProfileA [ADVAPI32.@]
  *
@@ -131,13 +165,37 @@ BOOL WINAPI GetUserNameW( LPWSTR name, LPDWORD size )
  *  Success: TRUE. pInfo is updated with the hardware profile details.
  *  Failure: FALSE.
  */
-BOOL WINAPI GetCurrentHwProfileA(LPHW_PROFILE_INFOA pInfo)
+BOOL WINAPI GetCurrentHwProfileA( LPHW_PROFILE_INFOA pInfo )
 {
-	FIXME("(%p) semi-stub\n", pInfo);
-	pInfo->dwDockInfo = DOCKINFO_DOCKED;
-	strcpy(pInfo->szHwProfileGuid,"{12340001-1234-1234-1234-123456789012}");
-	strcpy(pInfo->szHwProfileName,"Wine Profile");
-	return TRUE;
+    HW_PROFILE_INFOW infoW;
+
+    TRACE("(%p)\n", pInfo);
+
+    if (!pInfo)
+    {
+        SetLastError( ERROR_INVALID_PARAMETER );
+        return FALSE;
+    }
+
+    if (!GetCurrentHwProfileW( &infoW ))
+        return FALSE;
+
+    pInfo->dwDockInfo = infoW.dwDockInfo;
+    if (!WideCharToMultiByte( CP_ACP, 0, infoW.szHwProfileGuid, -1,
+                              pInfo->szHwProfileGuid, ARRAY_SIZE(pInfo->szHwProfileGuid), NULL, NULL ))
+    {
+        WideCharToMultiByte( CP_ACP, 0, infoW.szHwProfileGuid, wcslen( infoW.szHwProfileGuid ),
+                             pInfo->szHwProfileGuid, ARRAY_SIZE(pInfo->szHwProfileGuid) - 1, NULL, NULL );
+        pInfo->szHwProfileGuid[ARRAY_SIZE(pInfo->szHwProfileGuid) - 1] = 0;
+    }
+    if (!WideCharToMultiByte( CP_ACP, 0, infoW.szHwProfileName, -1,
+                              pInfo->szHwProfileName, ARRAY_SIZE(pInfo->szHwProfileName), NULL, NULL ))
+    {
+        WideCharToMultiByte( CP_ACP, 0, infoW.szHwProfileName, wcslen( infoW.szHwProfileName ),
+                             pInfo->szHwProfileName, ARRAY_SIZE(pInfo->szHwProfileName) - 1, NULL, NULL );
+        pInfo->szHwProfileName[ARRAY_SIZE(pInfo->szHwProfileName) - 1] = 0;
+    }
+    return TRUE;
 }
 
 /******************************************************************************
@@ -145,10 +203,109 @@ BOOL WINAPI GetCurrentHwProfileA(LPHW_PROFILE_INFOA pInfo)
  *
  * See GetCurrentHwProfileA.
  */
-BOOL WINAPI GetCurrentHwProfileW(LPHW_PROFILE_INFOW pInfo)
+BOOL WINAPI GetCurrentHwProfileW( LPHW_PROFILE_INFOW pInfo )
 {
-       FIXME("(%p)\n", pInfo);
-       return FALSE;
+    static const WCHAR idconfig_path[] = L"System\\CurrentControlSet\\Control\\IDConfigDB";
+    static const WCHAR default_name[] = L"Undocked Profile";
+    WCHAR profile_path[128];
+    WCHAR guid[HW_PROFILE_GUIDLEN];
+    WCHAR name[MAX_PROFILE_LEN];
+    DWORD config_id = 1, dock_info = DOCKINFO_UNDOCKED;
+    DWORD type, size, val;
+    BOOL have_guid = FALSE, have_name = FALSE;
+    HKEY idconfig_key, dock_key, profile_key;
+
+    TRACE("(%p)\n", pInfo);
+
+    if (!pInfo)
+    {
+        SetLastError( ERROR_INVALID_PARAMETER );
+        return FALSE;
+    }
+
+    if (!RegOpenKeyExW( HKEY_LOCAL_MACHINE, idconfig_path, 0, KEY_QUERY_VALUE, &idconfig_key ))
+    {
+        size = sizeof(val);
+        if (!RegQueryValueExW( idconfig_key, L"CurrentConfig", NULL, &type, (BYTE *)&val, &size ) &&
+            type == REG_DWORD && size == sizeof(val) && val)
+            config_id = val;
+
+        if (!RegOpenKeyExW( idconfig_key, L"CurrentDockInfo", 0, KEY_QUERY_VALUE, &dock_key ))
+        {
+            size = sizeof(val);
+            if (!RegQueryValueExW( dock_key, L"DockingState", NULL, &type, (BYTE *)&val, &size ) &&
+                type == REG_DWORD && size == sizeof(val) && val)
+                dock_info = val;
+            RegCloseKey( dock_key );
+        }
+        RegCloseKey( idconfig_key );
+    }
+
+    swprintf( profile_path, ARRAY_SIZE(profile_path), L"%s\\Hardware Profiles\\%04lu",
+              idconfig_path, (unsigned long)config_id );
+
+    if (!RegOpenKeyExW( HKEY_LOCAL_MACHINE, profile_path, 0, KEY_QUERY_VALUE, &profile_key ))
+    {
+        have_guid = read_hw_profile_reg_str( profile_key, L"HwProfileGuid", guid, ARRAY_SIZE(guid) );
+        have_name = read_hw_profile_reg_str( profile_key, L"FriendlyName", name, ARRAY_SIZE(name) );
+        RegCloseKey( profile_key );
+    }
+
+    if (!have_guid)
+    {
+        AcquireSRWLockExclusive( &hw_profile_lock );
+
+        if (!RegCreateKeyExW( HKEY_LOCAL_MACHINE, profile_path, 0, NULL, 0,
+                              KEY_QUERY_VALUE | KEY_SET_VALUE, NULL, &profile_key, NULL ))
+        {
+            have_guid = read_hw_profile_reg_str( profile_key, L"HwProfileGuid", guid, ARRAY_SIZE(guid) );
+            if (!have_guid && generate_hw_profile_guid( guid, ARRAY_SIZE(guid) ))
+            {
+                RegSetValueExW( profile_key, L"HwProfileGuid", 0, REG_SZ,
+                                (const BYTE *)guid, (wcslen( guid ) + 1) * sizeof(WCHAR) );
+                have_guid = TRUE;
+            }
+            if (!have_name)
+            {
+                have_name = read_hw_profile_reg_str( profile_key, L"FriendlyName", name, ARRAY_SIZE(name) );
+                if (!have_name)
+                {
+                    wcscpy( name, default_name );
+                    RegSetValueExW( profile_key, L"FriendlyName", 0, REG_SZ,
+                                    (const BYTE *)name, (wcslen( name ) + 1) * sizeof(WCHAR) );
+                    have_name = TRUE;
+                }
+            }
+            RegCloseKey( profile_key );
+        }
+
+        if (!have_guid)
+        {
+            if (!fallback_hw_profile_guid[0])
+                generate_hw_profile_guid( fallback_hw_profile_guid, ARRAY_SIZE(fallback_hw_profile_guid) );
+            if (fallback_hw_profile_guid[0])
+            {
+                wcscpy( guid, fallback_hw_profile_guid );
+                have_guid = TRUE;
+            }
+        }
+
+        ReleaseSRWLockExclusive( &hw_profile_lock );
+    }
+
+    if (!have_guid)
+    {
+        SetLastError( ERROR_GEN_FAILURE );
+        return FALSE;
+    }
+
+    if (!have_name)
+        wcscpy( name, default_name );
+
+    pInfo->dwDockInfo = dock_info;
+    wcscpy( pInfo->szHwProfileGuid, guid );
+    wcscpy( pInfo->szHwProfileName, name );
+    return TRUE;
 }
 
 
