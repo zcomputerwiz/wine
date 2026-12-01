@@ -794,6 +794,33 @@ static void start_sigkill_timer( struct process *process )
         process_died( process );
 }
 
+/* B216 step 2 (session0_xlaunch.c): end a launch's process that never ran (A1, or session 0's epoch ended) */
+void end_launch_process( struct process *process )
+{
+    if (process->running_threads) terminate_process( process, NULL, STATUS_CANCELLED );
+}
+
+/* the token of the session's first program (the user's logon token, as the user's own programs have it): also what
+ * the session's service manager starts a launch of session 0's with (B216 step 2, C3); NULL on failure */
+struct token *session_logon_token(void)
+{
+    struct token *token = token_create_first_interactive( default_session_id );
+
+    /* the registry is loaded before the first client connects, so the helper setting is known here */
+    if (token && elevation_enforced())
+    {
+        /* Safe Mode, as Windows: User Account Control does not run, an administrator's token is not split and
+         * is the full one (docs/SAFE_MODE_ELEVATED_DESKTOP.md); a standard user's is the standard token */
+        if (user_is_administrator() && sysrun_safe_boot()) token_make_full( token );
+        else
+        {
+            token_make_filtered( token );
+            if (!user_is_administrator()) token_make_standard( token );
+        }
+    }
+    return token;
+}
+
 /* create a new process */
 /* if the function fails the fd is closed */
 struct process *create_process( int fd, struct process *parent, unsigned int flags,
@@ -946,19 +973,7 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     else if (!parent)
     {
         process->handles = alloc_handle_table( process, 0 );
-        process->token = token_create_first_interactive( default_session_id );
-        /* the registry is loaded before the first client connects, so the helper setting is known here */
-        if (process->token && elevation_enforced())
-        {
-            /* Safe Mode, as Windows: User Account Control does not run, an administrator's token is not split and
-             * is the full one (docs/SAFE_MODE_ELEVATED_DESKTOP.md); a standard user's is the standard token */
-            if (user_is_administrator() && sysrun_safe_boot()) token_make_full( process->token );
-            else
-            {
-                token_make_filtered( process->token );
-                if (!user_is_administrator()) token_make_standard( process->token );
-            }
-        }
+        process->token = session_logon_token();
         process->affinity = ~0;
     }
     else
@@ -1648,6 +1663,16 @@ DECL_HANDLER(new_process)
     if (req->token && !(token = get_token_obj( current->process, req->token, TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY )))
     {
         close( socket_fd );
+        goto done;
+    }
+    /* WineExplorer B216 step 2 (docs/SESSION0_USER_LAUNCH.md): session 0's token for a linked session's user makes
+     * this a launch in that session, not a process here; its own checks (C4) replace the stock one below */
+    if (token && session0_server && token_launch_session( token ))
+    {
+        close( socket_fd );
+        if (req->debug) set_error( STATUS_ACCESS_DENIED );
+        else x_launch_start( token, token_launch_session( token ), info->data, req->wex_launch, req->wex_file_id,
+                             req->wex_file_size, &reply->handle );
         goto done;
     }
     if (token && (status = token_check_assign_primary( token )))
@@ -2418,6 +2443,14 @@ DECL_HANDLER(assign_job)
 
     if (!job) return;
 
+    /* WineExplorer B216 step 2: a process of another server cannot join a job here (jobs across servers are not
+     * served, docs/SESSION0_USER_LAUNCH.md, section 6) */
+    if (x_is_remote_handle( req->process ))
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        release_object( job );
+        return;
+    }
     if ((process = get_process_from_handle( req->process, PROCESS_SET_QUOTA | PROCESS_TERMINATE )))
     {
         if (!process->running_threads) set_error( STATUS_PROCESS_IS_TERMINATING );

@@ -73,6 +73,9 @@ static void dump_new_process_request( const struct new_process_request *req )
     fprintf( stderr, ", info_size=%u", req->info_size );
     fprintf( stderr, ", handles_size=%u", req->handles_size );
     fprintf( stderr, ", jobs_size=%u", req->jobs_size );
+    fprintf( stderr, ", wex_launch=%08x", req->wex_launch );
+    dump_uint64( ", wex_file_id=", &req->wex_file_id );
+    dump_uint64( ", wex_file_size=", &req->wex_file_size );
     dump_varargs_object_attributes( ", objattr=", cur_size );
     dump_varargs_uints( ", handles=", min( cur_size, req->handles_size ));
     dump_varargs_uints( ", jobs=", min( cur_size, req->jobs_size ));
@@ -85,6 +88,46 @@ static void dump_new_process_reply( const struct new_process_reply *req )
     fprintf( stderr, " info=%04x", req->info );
     fprintf( stderr, ", pid=%04x", req->pid );
     fprintf( stderr, ", handle=%04x", req->handle );
+}
+
+static void dump_register_session_launcher_request( const struct register_session_launcher_request *req )
+{
+}
+
+static void dump_register_session_launcher_reply( const struct register_session_launcher_reply *req )
+{
+    fprintf( stderr, " event=%04x", req->event );
+}
+
+static void dump_get_session_launch_request( const struct get_session_launch_request *req )
+{
+}
+
+static void dump_get_session_launch_reply( const struct get_session_launch_reply *req )
+{
+    fprintf( stderr, " id=%08x", req->id );
+    fprintf( stderr, ", token=%04x", req->token );
+    dump_varargs_bytes( ", data=", cur_size );
+}
+
+static void dump_set_session_launch_result_request( const struct set_session_launch_result_request *req )
+{
+    fprintf( stderr, " id=%08x", req->id );
+    fprintf( stderr, ", status=%08x", req->status );
+    fprintf( stderr, ", pid=%04x", req->pid );
+}
+
+static void dump_x_launch_result_request( const struct x_launch_result_request *req )
+{
+    fprintf( stderr, " call=%04x", req->call );
+}
+
+static void dump_x_launch_result_reply( const struct x_launch_result_reply *req )
+{
+    fprintf( stderr, " process=%04x", req->process );
+    fprintf( stderr, ", thread=%04x", req->thread );
+    fprintf( stderr, ", pid=%04x", req->pid );
+    fprintf( stderr, ", tid=%04x", req->tid );
 }
 
 static void dump_get_new_process_info_request( const struct get_new_process_info_request *req )
@@ -4012,6 +4055,10 @@ typedef void (*dump_func)( const void *req );
 static const dump_func req_dumpers[REQ_NB_REQUESTS] =
 {
     (dump_func)dump_new_process_request,
+    (dump_func)dump_register_session_launcher_request,
+    (dump_func)dump_get_session_launch_request,
+    (dump_func)dump_set_session_launch_result_request,
+    (dump_func)dump_x_launch_result_request,
     (dump_func)dump_get_new_process_info_request,
     (dump_func)dump_new_thread_request,
     (dump_func)dump_get_startup_info_request,
@@ -4363,6 +4410,10 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
 static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
 {
     (dump_func)dump_new_process_reply,
+    (dump_func)dump_register_session_launcher_reply,
+    (dump_func)dump_get_session_launch_reply,
+    NULL,
+    (dump_func)dump_x_launch_result_reply,
     (dump_func)dump_get_new_process_info_reply,
     (dump_func)dump_new_thread_reply,
     (dump_func)dump_get_startup_info_reply,
@@ -4714,6 +4765,10 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
 static const char * const req_names[REQ_NB_REQUESTS] =
 {
     "new_process",
+    "register_session_launcher",
+    "get_session_launch",
+    "set_session_launch_result",
+    "x_launch_result",
     "get_new_process_info",
     "new_thread",
     "get_startup_info",
@@ -5161,6 +5216,7 @@ static const struct
     { "IO_TIMEOUT",                  STATUS_IO_TIMEOUT },
     { "KERNEL_APC",                  STATUS_KERNEL_APC },
     { "KEY_DELETED",                 STATUS_KEY_DELETED },
+    { "LAUNCH_TIMEOUT",              STATUS_LAUNCH_TIMEOUT },
     { "MAPPED_FILE_SIZE_ZERO",       STATUS_MAPPED_FILE_SIZE_ZERO },
     { "MORE_ENTRIES",                STATUS_MORE_ENTRIES },
     { "MUTANT_NOT_OWNED",            STATUS_MUTANT_NOT_OWNED },

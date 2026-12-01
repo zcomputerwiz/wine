@@ -846,12 +846,29 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
         req->info_size      = startup_info_size;
         req->handles_size   = handles_size;
         req->jobs_size      = jobs_size;
+        /* WineExplorer B216 step 2: what session 0 needs if the token makes this a launch in a linked session */
+        req->wex_launch     = (thread_flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED) ? WEX_LAUNCH_SUSPENDED : 0;
+        if (token)
+        {
+            struct stat st;
+            int unix_fd, needs_close;
+
+            if (!server_get_unix_fd( file_handle, 0, &unix_fd, &needs_close, NULL, NULL ))
+            {
+                if (!fstat( unix_fd, &st ))
+                {
+                    req->wex_file_id   = st.st_ino;
+                    req->wex_file_size = st.st_size;
+                }
+                if (needs_close) close( unix_fd );
+            }
+        }
         wine_server_add_data( req, objattr, attr_len );
         wine_server_add_data( req, handles, handles_size );
         wine_server_add_data( req, jobs, jobs_size );
         wine_server_add_data( req, startup_info, startup_info_size );
         wine_server_add_data( req, params->Environment, env_size );
-        if (!(status = wine_server_call( req )))
+        if (!(status = wine_server_call( req )) || status == STATUS_PENDING)
         {
             process_handle = wine_server_ptr_handle( reply->handle );
             process_id     = reply->pid;
@@ -863,6 +880,34 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     free( objattr );
     free( handles );
     free( jobs );
+
+    if (status == STATUS_PENDING)
+    {
+        /* WineExplorer B216 step 2: session 0 started it in the token's linked session (its service manager starts
+         * it there); the handle is the launch in progress, signaled when it has ended. Nothing is spawned here. */
+        HANDLE call = process_handle;
+
+        process_handle = 0;
+        if (!(status = NtWaitForSingleObject( call, FALSE, NULL )))
+        {
+            SERVER_START_REQ( x_launch_result )
+            {
+                req->call = wine_server_obj_handle( call );
+                if (!(status = wine_server_call( req )))
+                {
+                    process_handle = wine_server_ptr_handle( reply->process );
+                    thread_handle  = wine_server_ptr_handle( reply->thread );
+                    process_id     = reply->pid;
+                    thread_id      = reply->tid;
+                }
+            }
+            SERVER_END_REQ;
+        }
+        NtClose( call );
+        if (status) goto done;
+        TRACE( "%s started in a linked session: pid %04x tid %04x\n", debugstr_us(&path), process_id, thread_id );
+        goto output;
+    }
 
     if (status)
     {
@@ -929,6 +974,7 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
 
     /* update output attributes */
 
+output:
     for (i = 0; i < attr_count; i++)
     {
         switch (ps_attr->Attributes[i].Attribute)

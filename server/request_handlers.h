@@ -8,6 +8,10 @@
 #include "request.h"
 
 DECL_HANDLER(new_process);
+DECL_HANDLER(register_session_launcher);
+DECL_HANDLER(get_session_launch);
+DECL_HANDLER(set_session_launch_result);
+DECL_HANDLER(x_launch_result);
 DECL_HANDLER(get_new_process_info);
 DECL_HANDLER(new_thread);
 DECL_HANDLER(get_startup_info);
@@ -359,6 +363,10 @@ typedef void (*req_handler)( const void *req, void *reply );
 static const req_handler req_handlers[REQ_NB_REQUESTS] =
 {
     (req_handler)req_new_process,
+    (req_handler)req_register_session_launcher,
+    (req_handler)req_get_session_launch,
+    (req_handler)req_set_session_launch_result,
+    (req_handler)req_x_launch_result,
     (req_handler)req_get_new_process_info,
     (req_handler)req_new_thread,
     (req_handler)req_get_startup_info,
@@ -772,11 +780,32 @@ C_ASSERT( offsetof(struct new_process_request, machine) == 36 );
 C_ASSERT( offsetof(struct new_process_request, info_size) == 40 );
 C_ASSERT( offsetof(struct new_process_request, handles_size) == 44 );
 C_ASSERT( offsetof(struct new_process_request, jobs_size) == 48 );
-C_ASSERT( sizeof(struct new_process_request) == 56 );
+C_ASSERT( offsetof(struct new_process_request, wex_launch) == 52 );
+C_ASSERT( offsetof(struct new_process_request, wex_file_id) == 56 );
+C_ASSERT( offsetof(struct new_process_request, wex_file_size) == 64 );
+C_ASSERT( sizeof(struct new_process_request) == 72 );
 C_ASSERT( offsetof(struct new_process_reply, info) == 8 );
 C_ASSERT( offsetof(struct new_process_reply, pid) == 12 );
 C_ASSERT( offsetof(struct new_process_reply, handle) == 16 );
 C_ASSERT( sizeof(struct new_process_reply) == 24 );
+C_ASSERT( sizeof(struct register_session_launcher_request) == 16 );
+C_ASSERT( offsetof(struct register_session_launcher_reply, event) == 8 );
+C_ASSERT( sizeof(struct register_session_launcher_reply) == 16 );
+C_ASSERT( sizeof(struct get_session_launch_request) == 16 );
+C_ASSERT( offsetof(struct get_session_launch_reply, id) == 8 );
+C_ASSERT( offsetof(struct get_session_launch_reply, token) == 12 );
+C_ASSERT( sizeof(struct get_session_launch_reply) == 16 );
+C_ASSERT( offsetof(struct set_session_launch_result_request, id) == 12 );
+C_ASSERT( offsetof(struct set_session_launch_result_request, status) == 16 );
+C_ASSERT( offsetof(struct set_session_launch_result_request, pid) == 20 );
+C_ASSERT( sizeof(struct set_session_launch_result_request) == 24 );
+C_ASSERT( offsetof(struct x_launch_result_request, call) == 12 );
+C_ASSERT( sizeof(struct x_launch_result_request) == 16 );
+C_ASSERT( offsetof(struct x_launch_result_reply, process) == 8 );
+C_ASSERT( offsetof(struct x_launch_result_reply, thread) == 12 );
+C_ASSERT( offsetof(struct x_launch_result_reply, pid) == 16 );
+C_ASSERT( offsetof(struct x_launch_result_reply, tid) == 20 );
+C_ASSERT( sizeof(struct x_launch_result_reply) == 24 );
 C_ASSERT( offsetof(struct get_new_process_info_request, info) == 12 );
 C_ASSERT( sizeof(struct get_new_process_info_request) == 16 );
 C_ASSERT( offsetof(struct get_new_process_info_reply, success) == 8 );
