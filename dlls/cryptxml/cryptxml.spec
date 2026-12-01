@@ -14,6 +14,6 @@
 @ stub CryptXmlImportPublicKey
 @ stdcall CryptXmlOpenToDecode(ptr long ptr long ptr ptr)
 @ stub CryptXmlOpenToEncode
-@ stub CryptXmlSetHMACSecret
+@ stdcall CryptXmlSetHMACSecret(ptr ptr long)
 @ stub CryptXmlSign
 @ stdcall CryptXmlVerifySignature(ptr ptr long)

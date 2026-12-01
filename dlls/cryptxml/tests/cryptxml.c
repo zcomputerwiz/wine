@@ -146,8 +146,8 @@ static void test_verify_signature(void)
     hr = CryptXmlVerifySignature( sig->hSignature, sig->pKeyInfo->hVerifyKey, 0 );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
 
-    check_status( handle,          sizeof( CRYPT_XML_STATUS ), CRYPT_XML_STATUS_ERROR_DIGEST_INVALID, CRYPT_XML_STATUS_SIGNATURE_VALID, TRUE );
-    check_status( sig->hSignature, sizeof( CRYPT_XML_STATUS ), CRYPT_XML_STATUS_ERROR_DIGEST_INVALID, CRYPT_XML_STATUS_SIGNATURE_VALID, TRUE );
+    check_status( handle,          sizeof( CRYPT_XML_STATUS ), CRYPT_XML_STATUS_ERROR_DIGEST_INVALID, CRYPT_XML_STATUS_SIGNATURE_VALID, FALSE );
+    check_status( sig->hSignature, sizeof( CRYPT_XML_STATUS ), CRYPT_XML_STATUS_ERROR_DIGEST_INVALID, CRYPT_XML_STATUS_SIGNATURE_VALID, FALSE );
 
     ctx = (CRYPT_XML_DOC_CTXT *)0xdeadbeef;
     hr = CryptXmlGetDocContext( sig->hSignature, &ctx );

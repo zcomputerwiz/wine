@@ -44,6 +44,8 @@ static const WCHAR alg_c14n11[]   = L"http://www.w3.org/2006/12/xml-c14n11";
 static const WCHAR alg_c14n11_c[] = L"http://www.w3.org/2006/12/xml-c14n11#WithComments";
 static const WCHAR alg_exc[]      = L"http://www.w3.org/2001/10/xml-exc-c14n#";
 static const WCHAR alg_exc_c[]    = L"http://www.w3.org/2001/10/xml-exc-c14n#WithComments";
+static const WCHAR alg_enveloped[] = L"http://www.w3.org/2000/09/xmldsig#enveloped-signature";
+static const WCHAR alg_base64[]   = L"http://www.w3.org/2000/09/xmldsig#base64";
 
 /* simple allocation list, everything is released with the document */
 
@@ -198,6 +200,8 @@ struct signature
     struct node         *c14n_node;
     struct reference   **refs;
     BCRYPT_KEY_HANDLE    key;
+    BYTE                *hmac_secret;
+    ULONG                hmac_secret_len;
 };
 
 struct xmldoc
@@ -866,6 +870,88 @@ done:
     return hr;
 }
 
+/* algorithms */
+
+struct hash_alg
+{
+    const WCHAR *uri;
+    const WCHAR *bcrypt;
+};
+
+static const struct hash_alg hash_algs[] =
+{
+    { L"http://www.w3.org/2000/09/xmldsig#sha1",        BCRYPT_SHA1_ALGORITHM },
+    { L"http://www.w3.org/2001/04/xmlenc#sha256",       BCRYPT_SHA256_ALGORITHM },
+    { L"http://www.w3.org/2001/04/xmldsig-more#sha384", BCRYPT_SHA384_ALGORITHM },
+    { L"http://www.w3.org/2001/04/xmlenc#sha512",       BCRYPT_SHA512_ALGORITHM },
+};
+
+enum sig_type
+{
+    SIG_RSA,
+    SIG_ECDSA,
+    SIG_HMAC,
+};
+
+struct sig_alg
+{
+    const WCHAR  *uri;
+    enum sig_type type;
+    const WCHAR  *hash;
+};
+
+static const struct sig_alg sig_algs[] =
+{
+    { L"http://www.w3.org/2000/09/xmldsig#rsa-sha1",            SIG_RSA,   BCRYPT_SHA1_ALGORITHM },
+    { L"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",     SIG_RSA,   BCRYPT_SHA256_ALGORITHM },
+    { L"http://www.w3.org/2001/04/xmldsig-more#rsa-sha384",     SIG_RSA,   BCRYPT_SHA384_ALGORITHM },
+    { L"http://www.w3.org/2001/04/xmldsig-more#rsa-sha512",     SIG_RSA,   BCRYPT_SHA512_ALGORITHM },
+    { L"http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha1",     SIG_ECDSA, BCRYPT_SHA1_ALGORITHM },
+    { L"http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256",   SIG_ECDSA, BCRYPT_SHA256_ALGORITHM },
+    { L"http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384",   SIG_ECDSA, BCRYPT_SHA384_ALGORITHM },
+    { L"http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha512",   SIG_ECDSA, BCRYPT_SHA512_ALGORITHM },
+    { L"http://www.w3.org/2000/09/xmldsig#hmac-sha1",           SIG_HMAC,  BCRYPT_SHA1_ALGORITHM },
+    { L"http://www.w3.org/2001/04/xmldsig-more#hmac-sha256",    SIG_HMAC,  BCRYPT_SHA256_ALGORITHM },
+    { L"http://www.w3.org/2001/04/xmldsig-more#hmac-sha384",    SIG_HMAC,  BCRYPT_SHA384_ALGORITHM },
+    { L"http://www.w3.org/2001/04/xmldsig-more#hmac-sha512",    SIG_HMAC,  BCRYPT_SHA512_ALGORITHM },
+};
+
+static const struct hash_alg *find_hash_alg( const WCHAR *uri )
+{
+    unsigned int i;
+    if (!uri) return NULL;
+    for (i = 0; i < ARRAY_SIZE(hash_algs); i++) if (!wcscmp( hash_algs[i].uri, uri )) return &hash_algs[i];
+    return NULL;
+}
+
+static const struct sig_alg *find_sig_alg( const WCHAR *uri )
+{
+    unsigned int i;
+    if (!uri) return NULL;
+    for (i = 0; i < ARRAY_SIZE(sig_algs); i++) if (!wcscmp( sig_algs[i].uri, uri )) return &sig_algs[i];
+    return NULL;
+}
+
+static HRESULT compute_hash( const WCHAR *alg_id, const BYTE *secret, ULONG secret_len, const BYTE *data,
+                             ULONG len, BYTE *hash, ULONG *hash_len )
+{
+    BCRYPT_ALG_HANDLE alg;
+    BCRYPT_HASH_HANDLE handle = NULL;
+    ULONG size, out;
+    NTSTATUS status;
+
+    if ((status = BCryptOpenAlgorithmProvider( &alg, alg_id, NULL, secret ? BCRYPT_ALG_HANDLE_HMAC_FLAG : 0 )))
+        return HRESULT_FROM_NT( status );
+    if (!(status = BCryptGetProperty( alg, BCRYPT_HASH_LENGTH, (UCHAR *)&size, sizeof(size), &out, 0 )) &&
+        !(status = BCryptCreateHash( alg, &handle, NULL, 0, (UCHAR *)secret, secret_len, 0 )) &&
+        !(status = BCryptHashData( handle, (UCHAR *)data, len, 0 )) &&
+        !(status = BCryptFinishHash( handle, hash, size, 0 )))
+        *hash_len = size;
+    if (handle) BCryptDestroyHash( handle );
+    BCryptCloseAlgorithmProvider( alg, 0 );
+    return status ? HRESULT_FROM_NT( status ) : S_OK;
+}
+
 /* decoding of the Signature element */
 
 static const WCHAR *get_text( struct heap *heap, const struct node *node )
@@ -1188,6 +1274,7 @@ static void free_doc( struct xmldoc *doc )
     {
         if (!doc->sigs[i]) continue;
         if (doc->sigs[i]->key) BCryptDestroyKey( doc->sigs[i]->key );
+        free( doc->sigs[i]->hmac_secret );
         doc->sigs[i]->hdr.magic = 0;
         if (doc->sigs[i]->refs)
         {
@@ -1345,16 +1432,324 @@ HRESULT WINAPI CryptXmlGetStatus( HCRYPTXML handle, CRYPT_XML_STATUS *status )
     return S_OK;
 }
 
-HRESULT WINAPI CryptXmlVerifySignature( HCRYPTXML handle, BCRYPT_KEY_HANDLE key, DWORD flags )
+HRESULT WINAPI CryptXmlSetHMACSecret( HCRYPTXML handle, const BYTE *secret, ULONG secret_len )
 {
     struct signature *sig;
 
-    FIXME( "handle %p, key %p, flags %lx stub!\n", handle, key, flags );
+    TRACE( "handle %p, secret %p, secret_len %lu\n", handle, secret, secret_len );
+
+    if (!handle || (!secret && secret_len)) return E_INVALIDARG;
+    if (!(sig = get_sig( handle ))) return CRYPT_XML_E_HANDLE;
+
+    free( sig->hmac_secret );
+    sig->hmac_secret = NULL;
+    sig->hmac_secret_len = 0;
+    if (!(sig->hmac_secret = malloc( max( secret_len, 1 ) ))) return E_OUTOFMEMORY;
+    if (secret_len) memcpy( sig->hmac_secret, secret, secret_len );
+    sig->hmac_secret_len = secret_len;
+    return S_OK;
+}
+
+/* reference processing */
+
+struct ref_data
+{
+    const struct node *apex;      /* node-set: subtree of apex ... */
+    const struct node *exclude;   /* ... without this subtree */
+    BOOL               comments;
+    BYTE              *octets;    /* octet stream, once converted */
+    ULONG              len;
+};
+
+static const struct node *find_id( const struct node *node, const WCHAR *id )
+{
+    const struct node *child, *ret;
+    UINT i;
+
+    if (node->type == NODE_ELEMENT)
+    {
+        for (i = 0; i < node->attr_count; i++)
+        {
+            const struct attr *attr = &node->attrs[i];
+            if (is_nsdecl( attr )) continue;
+            if ((!wcscmp( attr->local, L"Id" ) || !wcscmp( attr->local, L"ID" ) || !wcscmp( attr->local, L"id" )) &&
+                !wcscmp( attr->value, id ))
+                return node;
+        }
+    }
+    for (child = node->first; child; child = child->next)
+        if (child->type == NODE_ELEMENT && (ret = find_id( child, id ))) return ret;
+    return NULL;
+}
+
+static BOOL resolve_uri( const struct xmldoc *doc, const WCHAR *uri, struct ref_data *data )
+{
+    const struct node *node;
+    WCHAR *id;
+    SIZE_T len;
+    BOOL ret;
+
+    memset( data, 0, sizeof(*data) );
+    if (!uri) return FALSE;
+    if (!uri[0])
+    {
+        data->apex = doc->root;
+        return TRUE;
+    }
+    if (uri[0] != '#') return FALSE;
+    uri++;
+
+    if (!wcscmp( uri, L"xpointer(/)" ))
+    {
+        data->apex = doc->root;
+        data->comments = TRUE;
+        return TRUE;
+    }
+    if (!wcsncmp( uri, L"xpointer(id(", 12 ))
+    {
+        WCHAR quote;
+
+        uri += 12;
+        quote = *uri;
+        len = wcslen( uri );
+        if ((quote != '\'' && quote != '"') || len < 4 || uri[len - 3] != quote || wcscmp( uri + len - 2, L"))" ))
+            return FALSE;
+        if (!(id = malloc( (len - 3) * sizeof(WCHAR) ))) return FALSE;
+        memcpy( id, uri + 1, (len - 4) * sizeof(WCHAR) );
+        id[len - 4] = 0;
+        data->comments = TRUE;
+    }
+    else
+    {
+        if (!(id = wcsdup( uri ))) return FALSE;
+    }
+
+    node = find_id( doc->root, id );
+    free( id );
+    if ((ret = (node != NULL))) data->apex = node;
+    return ret;
+}
+
+static void collect_text( const struct node *node, const struct node *exclude, struct strbufW *buf )
+{
+    const struct node *child;
+
+    if (node == exclude) return;
+    if (node->type == NODE_TEXT) strbufW_append( buf, node->value, node->value_len );
+    for (child = node->first; child; child = child->next) collect_text( child, exclude, buf );
+}
+
+/* applies the transforms; returns the error status bits */
+static DWORD process_transforms( struct reference *ref, struct ref_data *data )
+{
+    struct signature *sig = ref->sig;
+    ULONG i;
+
+    for (i = 0; i < ref->ref.cTransform; i++)
+    {
+        const WCHAR *alg = ref->ref.rgTransform[i].wszAlgorithm;
+        enum c14n_method method;
+        BOOL comments;
+
+        if (!wcscmp( alg, alg_enveloped ))
+        {
+            if (data->octets) return CRYPT_XML_STATUS_ERROR_NOT_SUPPORTED_TRANSFORM;
+            data->exclude = sig->node;
+        }
+        else if ((method = get_c14n_method( alg, &comments )) != C14N_UNSUPPORTED)
+        {
+            if (data->octets) return CRYPT_XML_STATUS_ERROR_NOT_SUPPORTED_TRANSFORM;
+            if (FAILED(canonicalize( data->apex, data->exclude, method, comments && data->comments,
+                                     ref->transforms[i], &data->octets, &data->len )))
+                return CRYPT_XML_STATUS_ERROR_NOT_SUPPORTED_TRANSFORM;
+        }
+        else if (!wcscmp( alg, alg_base64 ))
+        {
+            struct strbufW buf = { 0 };
+            DWORD size = 0;
+            BYTE *out;
+
+            if (data->octets)
+            {
+                FIXME( "base64 transform of an octet stream not supported\n" );
+                return CRYPT_XML_STATUS_ERROR_NOT_SUPPORTED_TRANSFORM;
+            }
+            collect_text( data->apex, data->exclude, &buf );
+            strbufW_append( &buf, L"", 0 );
+            if (buf.error || !CryptStringToBinaryW( buf.str, buf.len, CRYPT_STRING_BASE64, NULL, &size, NULL, NULL ) ||
+                !(out = malloc( max( size, 1 ) )) ||
+                !CryptStringToBinaryW( buf.str, buf.len, CRYPT_STRING_BASE64, out, &size, NULL, NULL ))
+            {
+                free( buf.str );
+                return CRYPT_XML_STATUS_ERROR_NOT_SUPPORTED_TRANSFORM;
+            }
+            free( buf.str );
+            data->octets = out;
+            data->len = size;
+        }
+        else
+        {
+            FIXME( "unsupported transform %s\n", debugstr_w( alg ) );
+            return CRYPT_XML_STATUS_ERROR_NOT_SUPPORTED_TRANSFORM;
+        }
+    }
+
+    if (!data->octets &&
+        FAILED(canonicalize( data->apex, data->exclude, C14N_INCLUSIVE, FALSE, NULL, &data->octets, &data->len )))
+        return CRYPT_XML_STATUS_ERROR_NOT_SUPPORTED_TRANSFORM;
+    return 0;
+}
+
+static void reset_reference_status( struct reference *ref )
+{
+    const WCHAR *uri = ref->ref.wszUri;
+
+    ref->hdr.status.dwErrorStatus = CRYPT_XML_STATUS_ERROR_NOT_RESOLVED;
+    ref->hdr.status.dwInfoStatus = 0;
+    if (uri && (!uri[0] || uri[0] == '#')) ref->hdr.status.dwInfoStatus = CRYPT_XML_STATUS_INTERNAL_REFERENCE;
+}
+
+/* Digests a reference. A digest mismatch is reported in the status only; an unresolved reference, a
+ * transform or a digest method that cannot be applied fails the call, like native. */
+static HRESULT verify_reference( struct reference *ref )
+{
+    const struct hash_alg *hash_alg;
+    struct ref_data data;
+    BYTE hash[64];
+    ULONG hash_len;
+    HRESULT hr = S_OK;
+
+    reset_reference_status( ref );
+
+    if (!(ref->hdr.status.dwInfoStatus & CRYPT_XML_STATUS_INTERNAL_REFERENCE))
+    {
+        FIXME( "external reference %s not supported\n", debugstr_w( ref->ref.wszUri ) );
+        return CRYPT_XML_E_UNRESOLVED_REFERENCE;
+    }
+    if (!resolve_uri( ref->sig->doc, ref->ref.wszUri, &data )) return CRYPT_XML_E_UNRESOLVED_REFERENCE;
+    ref->hdr.status.dwErrorStatus = 0;
+
+    if (process_transforms( ref, &data ))
+    {
+        free( data.octets );
+        return CRYPT_XML_E_TRANSFORM;
+    }
+
+    if (!(hash_alg = find_hash_alg( ref->ref.DigestMethod.wszAlgorithm )))
+    {
+        FIXME( "unsupported digest method %s\n", debugstr_w( ref->ref.DigestMethod.wszAlgorithm ) );
+        ref->hdr.status.dwErrorStatus = CRYPT_XML_STATUS_ERROR_NOT_SUPPORTED_ALGORITHM;
+        hr = CRYPT_XML_E_ALGORITHM;
+    }
+    else if (FAILED(hr = compute_hash( hash_alg->bcrypt, NULL, 0, data.octets, data.len, hash, &hash_len )))
+    {
+        ref->hdr.status.dwErrorStatus = CRYPT_XML_STATUS_ERROR_DIGEST_INVALID;
+        hr = CRYPT_XML_E_HASH_FAILED;
+    }
+    else if (hash_len != ref->ref.DigestValue.cbData || memcmp( hash, ref->ref.DigestValue.pbData, hash_len ))
+    {
+        ref->hdr.status.dwErrorStatus = CRYPT_XML_STATUS_ERROR_DIGEST_INVALID;
+    }
+    else
+    {
+        ref->hdr.status.dwInfoStatus |= CRYPT_XML_STATUS_DIGEST_VALID;
+    }
+    free( data.octets );
+    return hr;
+}
+
+static HRESULT verify_signature_value( struct signature *sig, BCRYPT_KEY_HANDLE key )
+{
+    const struct sig_alg *alg;
+    enum c14n_method method;
+    BYTE hash[64], *data;
+    ULONG hash_len, len;
+    BOOL comments;
+    HRESULT ret = CRYPT_XML_E_VERIFY_FAILED;
+
+    /* the decode rejected unsupported methods already */
+    if ((method = get_c14n_method( sig->sig.SignedInfo.Canonicalization.wszAlgorithm, &comments )) == C14N_UNSUPPORTED)
+        return CRYPT_XML_E_TRANSFORM;
+    if (!(alg = find_sig_alg( sig->sig.SignedInfo.SignatureMethod.wszAlgorithm )))
+    {
+        FIXME( "unsupported signature method %s\n", debugstr_w( sig->sig.SignedInfo.SignatureMethod.wszAlgorithm ) );
+        return CRYPT_XML_E_ALGORITHM;
+    }
+
+    if (FAILED(canonicalize( sig->signed_info, NULL, method, comments, sig->c14n_node, &data, &len )))
+        return E_OUTOFMEMORY;
+
+    switch (alg->type)
+    {
+    case SIG_HMAC:
+        if (sig->hmac_secret &&
+            SUCCEEDED(compute_hash( alg->hash, sig->hmac_secret, sig->hmac_secret_len, data, len, hash, &hash_len )) &&
+            hash_len == sig->sig.SignatureValue.cbData &&
+            !memcmp( hash, sig->sig.SignatureValue.pbData, hash_len ))
+            ret = S_OK;
+        break;
+
+    case SIG_RSA:
+    case SIG_ECDSA:
+    {
+        BCRYPT_PKCS1_PADDING_INFO padding = { alg->hash };
+
+        if (!key) break;
+        if (FAILED(compute_hash( alg->hash, NULL, 0, data, len, hash, &hash_len ))) break;
+        if (!BCryptVerifySignature( key, alg->type == SIG_RSA ? &padding : NULL, hash, hash_len,
+                                    sig->sig.SignatureValue.pbData, sig->sig.SignatureValue.cbData,
+                                    alg->type == SIG_RSA ? BCRYPT_PAD_PKCS1 : 0 ))
+            ret = S_OK;
+        break;
+    }
+    }
+
+    free( data );
+    return ret;
+}
+
+HRESULT WINAPI CryptXmlVerifySignature( HCRYPTXML handle, BCRYPT_KEY_HANDLE key, DWORD flags )
+{
+    struct signature *sig;
+    struct xmldoc *doc;
+    BOOL all_valid = TRUE;
+    HRESULT hr;
+    ULONG i;
+
+    TRACE( "handle %p, key %p, flags %lx\n", handle, key, flags );
 
     if (!handle) return E_INVALIDARG;
     if (!(sig = get_sig( handle ))) return CRYPT_XML_E_HANDLE;
+    if (flags & ~CRYPT_XML_FLAG_DISABLE_EXTENSIONS) FIXME( "unsupported flags %#lx\n", flags );
+    doc = sig->doc;
 
-    sig->hdr.status.dwErrorStatus = sig->doc->hdr.status.dwErrorStatus = CRYPT_XML_STATUS_NO_ERROR;
-    sig->hdr.status.dwInfoStatus  = sig->doc->hdr.status.dwInfoStatus  = CRYPT_XML_STATUS_SIGNATURE_VALID;
-    return S_OK;
+    /* The signature value is checked first; the references are digested only when it is valid. The key
+     * from KeyInfo is not used on its own: callers pass KeyInfo's hVerifyKey or their own key. */
+    for (i = 0; i < sig->sig.SignedInfo.cReference; i++) reset_reference_status( sig->refs[i] );
+    sig->hdr.status.dwErrorStatus = sig->hdr.status.dwInfoStatus = 0;
+
+    if (SUCCEEDED(hr = verify_signature_value( sig, key )))
+    {
+        sig->hdr.status.dwInfoStatus |= CRYPT_XML_STATUS_SIGNATURE_VALID;
+        for (i = 0; i < sig->sig.SignedInfo.cReference; i++)
+            if (FAILED(hr = verify_reference( sig->refs[i] ))) break;
+    }
+    else sig->hdr.status.dwErrorStatus |= CRYPT_XML_STATUS_ERROR_SIGNATURE_INVALID;
+
+    for (i = 0; i < sig->sig.SignedInfo.cReference; i++)
+    {
+        sig->hdr.status.dwErrorStatus |= sig->refs[i]->hdr.status.dwErrorStatus;
+        if (!(sig->refs[i]->hdr.status.dwInfoStatus & CRYPT_XML_STATUS_DIGEST_VALID)) all_valid = FALSE;
+    }
+    if (all_valid && !sig->hdr.status.dwErrorStatus) sig->hdr.status.dwInfoStatus |= CRYPT_XML_STATUS_DIGEST_VALID;
+
+    /* the document reports the signature results, without the digest summary */
+    doc->hdr.status.dwErrorStatus = doc->hdr.status.dwInfoStatus = 0;
+    for (i = 0; i < doc->ctx.cSignature; i++)
+    {
+        doc->hdr.status.dwErrorStatus |= doc->sigs[i]->hdr.status.dwErrorStatus;
+        doc->hdr.status.dwInfoStatus |= doc->sigs[i]->hdr.status.dwInfoStatus & ~CRYPT_XML_STATUS_DIGEST_VALID;
+    }
+
+    return hr;
 }
