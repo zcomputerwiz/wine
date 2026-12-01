@@ -446,6 +446,82 @@ static const char rv_dup_other_attr[] =
     "fA5JQwYuPOPSrRZ9b3mH96ge8lA6UZtsEg2D+9nmec=</ds:SignatureValue></ds:Signature></r>"
     ;
 
+static const char rv_c14n11_signedinfo[] =
+    "<r><Data Id=\"d\">x</Data><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><"
+    "ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2006/12/xml-c14n11\"></ds:CanonicalizationMeth"
+    "od><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"></ds:SignatureM"
+    "ethod><ds:Reference URI=\"#d\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/TR/2001/REC-x"
+    "ml-c14n-20010315\"></ds:Transform></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/"
+    "04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>hhgSxCt1fus03rcIcdax/Wtikc+3WeT5slcDxTLG+94=</ds"
+    ":DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>DI2VNbg+pqpNdWlg/O5sL18sUWRQij9LhuOPI"
+    "t+ayuTwtHn0wNxLOSV1Q2kiTKhKoTH+zvsyBWeq9ji3C/qwUUv0/ZsUXiJE8THGa6LuZeJfBCwc2E6cdQSRNHMaORwu0c9//+4XC"
+    "/zdgcJ31NsQendNU9boWtQFq2cWMN0eMCg=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_c14n11_transform[] =
+    "<r><Data Id=\"d\">x</Data><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><"
+    "ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:Canonical"
+    "izationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"></ds"
+    ":SignatureMethod><ds:Reference URI=\"#d\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/20"
+    "06/12/xml-c14n11\"></ds:Transform></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/"
+    "04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>hhgSxCt1fus03rcIcdax/Wtikc+3WeT5slcDxTLG+94=</ds"
+    ":DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>NXARTyPZ4Jvsc8xzfTuzrJu1hyWGTQJbkNcsx"
+    "EYgQNch8lxk3zN3hmanVWe3Ly9hyJNMkYxzxxlo0D46cxq3dtwUf5G4EV3LywZQox6tBHLvWuYE5vgXkikVUZNzi7tTmIC1qbMOp"
+    "z7esgVUmDJu7a2LI7AylsJxbY+2t7slQf8=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_c14n11_base[] =
+    "<r><w><Data Id=\"d\" xml:base=\"relative/\"><Link href=\"policy\"></Link></Data></w><ds:Signature xmlns:ds"
+    "=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://ww"
+    "w.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"h"
+    "ttp://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"></ds:SignatureMethod><ds:Reference URI=\"#d\"><ds:Tr"
+    "ansforms><ds:Transform Algorithm=\"http://www.w3.org/2006/12/xml-c14n11\"></ds:Transform></ds:Transfor"
+    "ms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:Digest"
+    "Value>9DBNki9n2FZQLqkmTIRqiFkOthObw7RWmEOqrafhwxw=</ds:DigestValue></ds:Reference></ds:SignedInfo><d"
+    "s:SignatureValue>UTqCOEa7kOtlkMw+ZAK5C77jL6sLh9P/+BPRZioRQKlCuYWpOroR00pWDG2r03tTvDZ8MukIiC5K3XJxodg"
+    "STMd0ethezBtDVQJvOv1fMD6zh2+ycGqqMlDtGeWqSW4ixW1yddvhWLnKzOL8HQw+iyDdzGq1vvKghwxhGh2nHsk=</ds:Signat"
+    "ureValue></ds:Signature></r>"
+    ;
+
+static const char rv_c14n11_base_tamper[] =
+    "<r><w xml:base=\"https://attacker.example/\"><Data Id=\"d\" xml:base=\"relative/\"><Link href=\"policy\"></L"
+    "ink></Data></w><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:Canoni"
+    "calizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:CanonicalizationMe"
+    "thod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"></ds:Signatur"
+    "eMethod><ds:Reference URI=\"#d\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2006/12/xml"
+    "-c14n11\"></ds:Transform></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc"
+    "#sha256\"></ds:DigestMethod><ds:DigestValue>9DBNki9n2FZQLqkmTIRqiFkOthObw7RWmEOqrafhwxw=</ds:DigestVa"
+    "lue></ds:Reference></ds:SignedInfo><ds:SignatureValue>UTqCOEa7kOtlkMw+ZAK5C77jL6sLh9P/+BPRZioRQKlCuY"
+    "WpOroR00pWDG2r03tTvDZ8MukIiC5K3XJxodgSTMd0ethezBtDVQJvOv1fMD6zh2+ycGqqMlDtGeWqSW4ixW1yddvhWLnKzOL8HQ"
+    "w+iyDdzGq1vvKghwxhGh2nHsk=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_c14n10_base[] =
+    "<r><w><Data Id=\"d\" xml:base=\"relative/\"><Link href=\"policy\"></Link></Data></w><ds:Signature xmlns:ds"
+    "=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://ww"
+    "w.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"h"
+    "ttp://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"></ds:SignatureMethod><ds:Reference URI=\"#d\"><ds:Tr"
+    "ansforms><ds:Transform Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:Transform></"
+    "ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod"
+    "><ds:DigestValue>9DBNki9n2FZQLqkmTIRqiFkOthObw7RWmEOqrafhwxw=</ds:DigestValue></ds:Reference></ds:Si"
+    "gnedInfo><ds:SignatureValue>EFB7YuSG1lkkMHp+moRGa/XsiqjtEcBCUllgYqncBUOmwVZSA06YFONT107nebAqJtDpmMdb"
+    "cgOtkDFyAYwptfCbvI4fh686MYle3qXFsNKI8QHdcEGixSpfwzx19C4pYXQ9BfjsoZSIVSjYyOhC24Dy2Cxy9sFBke0XD47pp8M="
+    "</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_c14n10_base_tamper[] =
+    "<r><w xml:base=\"https://attacker.example/\"><Data Id=\"d\" xml:base=\"relative/\"><Link href=\"policy\"></L"
+    "ink></Data></w><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:Canoni"
+    "calizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:CanonicalizationMe"
+    "thod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"></ds:Signatur"
+    "eMethod><ds:Reference URI=\"#d\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/TR/2001/REC"
+    "-xml-c14n-20010315\"></ds:Transform></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/200"
+    "1/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>9DBNki9n2FZQLqkmTIRqiFkOthObw7RWmEOqrafhwxw=</"
+    "ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>EFB7YuSG1lkkMHp+moRGa/XsiqjtEcBCUll"
+    "gYqncBUOmwVZSA06YFONT107nebAqJtDpmMdbcgOtkDFyAYwptfCbvI4fh686MYle3qXFsNKI8QHdcEGixSpfwzx19C4pYXQ9Bfj"
+    "soZSIVSjYyOhC24Dy2Cxy9sFBke0XD47pp8M=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
 static void test_verify_signature(void)
 {
     static const BYTE signature[] =
@@ -986,6 +1062,28 @@ static void test_identifiers(void)
     CryptXmlClose( keydoc );
 }
 
+static void test_c14n11(void)
+{
+    BCRYPT_KEY_HANDLE key;
+    HCRYPTXML keydoc;
+
+    keydoc = open_rsa_key( &key );
+
+    /* Canonical XML 1.1 is not supported: for SignedInfo the decode fails, as a transform the verification */
+    check_single( rv_c14n11_signedinfo, CRYPT_XML_E_TRANSFORM, key, NULL, 0, 0, 0, 0, 0, 0 );
+    check_single( rv_c14n11_transform, S_OK, key, NULL, CRYPT_XML_E_TRANSFORM, 0, SIG_VALID, 0, INTERNAL, 0 );
+    /* so an xml:base added to an ancestor after signing (c14n11_ancestor_base_tamper) is never reported valid */
+    check_single( rv_c14n11_base, S_OK, key, NULL, CRYPT_XML_E_TRANSFORM, 0, SIG_VALID, 0, INTERNAL, 0 );
+    check_single( rv_c14n11_base_tamper, S_OK, key, NULL, CRYPT_XML_E_TRANSFORM, 0, SIG_VALID, 0, INTERNAL, 0 );
+    /* Canonical XML 1.0 inherits no xml:base into an element that has its own: by its definition the change
+     * is outside the signed bytes */
+    check_single( rv_c14n10_base, S_OK, key, NULL, S_OK, 0, SIG_VALID | DIGEST_VALID, 0, INTERNAL | DIGEST_VALID, 0 );
+    check_single( rv_c14n10_base_tamper, S_OK, key, NULL, S_OK, 0, SIG_VALID | DIGEST_VALID, 0,
+                  INTERNAL | DIGEST_VALID, 0 );
+
+    CryptXmlClose( keydoc );
+}
+
 START_TEST(cryptxml)
 {
     test_verify_signature();
@@ -993,4 +1091,5 @@ START_TEST(cryptxml)
     test_decode_errors();
     test_handles();
     test_identifiers();
+    test_c14n11();
 }

@@ -41,8 +41,6 @@ static const WCHAR ns_dsig[]      = L"http://www.w3.org/2000/09/xmldsig#";
 static const WCHAR ns_xml[]       = L"http://www.w3.org/XML/1998/namespace";
 static const WCHAR alg_c14n[]     = L"http://www.w3.org/TR/2001/REC-xml-c14n-20010315";
 static const WCHAR alg_c14n_c[]   = L"http://www.w3.org/TR/2001/REC-xml-c14n-20010315#WithComments";
-static const WCHAR alg_c14n11[]   = L"http://www.w3.org/2006/12/xml-c14n11";
-static const WCHAR alg_c14n11_c[] = L"http://www.w3.org/2006/12/xml-c14n11#WithComments";
 static const WCHAR alg_exc[]      = L"http://www.w3.org/2001/10/xml-exc-c14n#";
 static const WCHAR alg_exc_c[]    = L"http://www.w3.org/2001/10/xml-exc-c14n#WithComments";
 static const WCHAR alg_enveloped[] = L"http://www.w3.org/2000/09/xmldsig#enveloped-signature";
@@ -793,14 +791,16 @@ enum c14n_method
     C14N_EXCLUSIVE,
 };
 
+/* Canonical XML 1.1 is not supported, like native: its xml:base fixup and its rules for xml:id are not
+ * implemented, and running it as 1.0 would let a changed base URI pass. */
 static enum c14n_method get_c14n_method( const WCHAR *alg, BOOL *comments )
 {
     if (!alg) return C14N_UNSUPPORTED;
     *comments = FALSE;
-    if (!wcscmp( alg, alg_c14n ) || !wcscmp( alg, alg_c14n11 )) return C14N_INCLUSIVE;
+    if (!wcscmp( alg, alg_c14n )) return C14N_INCLUSIVE;
     if (!wcscmp( alg, alg_exc )) return C14N_EXCLUSIVE;
     *comments = TRUE;
-    if (!wcscmp( alg, alg_c14n_c ) || !wcscmp( alg, alg_c14n11_c )) return C14N_INCLUSIVE;
+    if (!wcscmp( alg, alg_c14n_c )) return C14N_INCLUSIVE;
     if (!wcscmp( alg, alg_exc_c )) return C14N_EXCLUSIVE;
     return C14N_UNSUPPORTED;
 }
