@@ -331,7 +331,8 @@ static BOOL set_unit_cr( struct units *u, ULONG i )
 }
 
 /* Whether the XML declaration, if any, names an encoding in which CR and LF are the code units scanned: UTF-8,
- * UTF-16, US-ASCII and the ASCII-compatible single-byte code pages. Other encodings are left to xmllite. */
+ * UTF-16, US-ASCII and the ASCII-compatible single- and double-byte code pages (ISO-8859-*, windows-*, where CR and
+ * LF are never part of a multibyte character). Other encodings are left to xmllite. */
 static BOOL scannable_encoding( const struct units *u, ULONG start )
 {
     /* whole names, or prefixes ending in '-' */
