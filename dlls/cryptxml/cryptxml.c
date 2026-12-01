@@ -1168,6 +1168,7 @@ HRESULT WINAPI CryptXmlOpenToDecode( const CRYPT_XML_TRANSFORM_CHAIN_CONFIG *con
         doc->ctx.rgpSignature[i] = &doc->sigs[i]->sig;
     }
     free( nodes );
+    nodes = NULL;
 
     init_status( doc );
     if (!register_doc( doc ))
