@@ -792,6 +792,7 @@ static void xpath_push_unary_step(struct xpath_parser_context *ctxt, enum xpath_
 
     step->op = op;
     step->ch1 = ch;
+    step->ch2 = -1;
     step->value = value;
     step->value2 = value2;
 }
