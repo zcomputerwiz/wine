@@ -1341,6 +1341,13 @@ HRESULT WINAPI CryptXmlClose( HCRYPTXML handle )
             remove_handle( doc->sigs[i] );
         }
         remove_handle( doc );
+        if (!handle_count)
+        {
+            /* no document left: release the table */
+            free( handle_table );
+            handle_table = NULL;
+            handle_size = handle_used = 0;
+        }
     }
     ReleaseSRWLockExclusive( &handle_lock );
 
