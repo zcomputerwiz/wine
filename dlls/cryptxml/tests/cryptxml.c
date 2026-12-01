@@ -1868,6 +1868,100 @@ static void test_large_canonical_forms(void)
     free( data );
 }
 
+struct close_thread
+{
+    HCRYPTXML sig;
+    HANDLE    started;
+    LONG      calls;
+    LONG      closed;   /* calls answered CRYPT_XML_E_HANDLE */
+    LONG      bad;
+};
+
+static DWORD WINAPI close_thread( void *arg )
+{
+    struct close_thread *data = arg;
+    CRYPT_XML_STATUS status;
+    HRESULT hr;
+
+    for (;;)
+    {
+        hr = CryptXmlVerifySignature( data->sig, NULL, 0 );
+        if (InterlockedIncrement( &data->calls ) == 4) SetEvent( data->started );
+        if (hr == CRYPT_XML_E_HANDLE) break;
+        if (hr != S_OK) InterlockedIncrement( &data->bad );
+        status.cbSize = sizeof(status);
+        hr = CryptXmlGetStatus( data->sig, &status );
+        if (hr == CRYPT_XML_E_HANDLE) break;
+        if (hr != S_OK) InterlockedIncrement( &data->bad );
+    }
+    InterlockedIncrement( &data->closed );
+    return 0;
+}
+
+static void test_concurrent_close(void)
+{
+    const CRYPT_XML_DOC_CTXT *ctx;
+    struct close_thread data;
+    CRYPT_XML_BLOB blob;
+    HANDLE threads[3];
+    HCRYPTXML doc;
+    char *xml, *data_xml, *canonical;
+    unsigned int i, count = 1 << 18;
+    HRESULT hr;
+
+    /* On Windows a handle of a closed document points to freed memory, so only Wine can be asked whether calls
+     * racing with CryptXmlClose (one running, others waiting for the lookup or the document's lock) are safe. */
+    if (strcmp( winetest_platform, "wine" ))
+    {
+        skip( "calls racing with CryptXmlClose are undefined on Windows\n" );
+        return;
+    }
+
+    /* a document that takes a while to verify, so that calls overlap the close */
+    data_xml = malloc( count + 32 );
+    canonical = malloc( count * 4 + 32 );
+    strcpy( data_xml, "<Data Id=\"d\">" );
+    memset( data_xml + 13, '>', count );
+    strcpy( data_xml + 13 + count, "</Data>" );
+    strcpy( canonical, "<Data Id=\"d\">" );
+    for (i = 0; i < count; i++) memcpy( canonical + 13 + i * 4, "&gt;", 4 );
+    strcpy( canonical + 13 + count * 4, "</Data>" );
+    xml = make_hmac_doc( data_xml, canonical );
+
+    blob.dwCharset = CRYPT_XML_CHARSET_UTF8;
+    blob.cbData = strlen( xml );
+    blob.pbData = (BYTE *)xml;
+    hr = CryptXmlOpenToDecode( NULL, 0, NULL, 0, &blob, &doc );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = CryptXmlGetDocContext( doc, &ctx );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    data.sig = ctx->rgpSignature[0]->hSignature;
+    hr = CryptXmlSetHMACSecret( data.sig, (const BYTE *)"secret", 6 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    data.started = CreateEventW( NULL, TRUE, FALSE, NULL );
+    data.calls = data.closed = data.bad = 0;
+
+    for (i = 0; i < ARRAY_SIZE(threads); i++) threads[i] = CreateThread( NULL, 0, close_thread, &data, 0, NULL );
+    WaitForSingleObject( data.started, INFINITE );
+    hr = CryptXmlClose( doc );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WaitForMultipleObjects( ARRAY_SIZE(threads), threads, TRUE, INFINITE );
+    for (i = 0; i < ARRAY_SIZE(threads); i++) CloseHandle( threads[i] );
+    CloseHandle( data.started );
+
+    ok( !data.bad, "%ld unexpected results.\n", data.bad );
+    ok( data.closed == ARRAY_SIZE(threads), "%ld threads saw the close.\n", data.closed );
+    /* the handles are gone */
+    hr = CryptXmlClose( doc );
+    ok( hr == CRYPT_XML_E_HANDLE, "got hr %#lx.\n", hr );
+    hr = CryptXmlVerifySignature( data.sig, NULL, 0 );
+    ok( hr == CRYPT_XML_E_HANDLE, "got hr %#lx.\n", hr );
+
+    free( xml );
+    free( canonical );
+    free( data_xml );
+}
+
 START_TEST(cryptxml)
 {
     test_verify_signature();
@@ -1883,4 +1977,5 @@ START_TEST(cryptxml)
     test_concurrency();
     test_hmac_output_length();
     test_large_canonical_forms();
+    test_concurrent_close();
 }

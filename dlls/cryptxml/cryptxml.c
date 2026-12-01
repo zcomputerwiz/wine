@@ -949,6 +949,8 @@ static void init_status( struct xmldoc *doc )
     }
 }
 
+static BOOL register_doc( struct xmldoc *doc );
+
 HRESULT WINAPI CryptXmlOpenToDecode( const CRYPT_XML_TRANSFORM_CHAIN_CONFIG *config, DWORD flags,
                                      const CRYPT_XML_PROPERTY *property, ULONG property_count,
                                      const CRYPT_XML_BLOB *blob, HCRYPTXML *handle )
@@ -1022,6 +1024,11 @@ HRESULT WINAPI CryptXmlOpenToDecode( const CRYPT_XML_TRANSFORM_CHAIN_CONFIG *con
     free( nodes );
 
     init_status( doc );
+    if (!register_doc( doc ))
+    {
+        hr = E_OUTOFMEMORY;
+        goto failed;
+    }
     *handle = doc;
     return S_OK;
 
@@ -1032,24 +1039,121 @@ failed:
     return hr;
 }
 
-/* Handles are checked under a global lock that CryptXmlClose takes exclusively, and a call holds a reference
- * on the document until it returns, so closing a document never frees it under another thread's call. Unless
- * CRYPT_XML_FLAG_NO_SERIALIZE was given, the calls on one document are serialized as well. */
+/* Live handles. A handle is looked up in this table under a global lock, never dereferenced before it is found,
+ * and the call takes its reference on the document before the lock is released; CryptXmlClose removes all of a
+ * document's handles under the lock taken exclusively. So a call either finds a live document and keeps it alive
+ * until it returns, or does not find the handle; closing never frees a document under another thread's call.
+ * Unless CRYPT_XML_FLAG_NO_SERIALIZE was given, the calls on one document are serialized as well. */
+
+struct handle_entry
+{
+    const void    *handle;  /* NULL: free, HANDLE_REMOVED: removed */
+    struct xmldoc *doc;
+};
+
+#define HANDLE_REMOVED ((const void *)1)
+
 static SRWLOCK handle_lock = SRWLOCK_INIT;
+static struct handle_entry *handle_table;
+static SIZE_T handle_size;   /* a power of two */
+static SIZE_T handle_used;   /* live and removed entries */
+static SIZE_T handle_count;  /* live entries */
+
+static SIZE_T hash_handle( const void *handle )
+{
+    UINT_PTR value = (UINT_PTR)handle;
+    value ^= value >> 16;
+    value *= 0x45d9f3b;
+    value ^= value >> 16;
+    return value;
+}
+
+static struct handle_entry *find_handle( const void *handle )
+{
+    SIZE_T i, mask = handle_size - 1;
+
+    if (!handle_size || handle == HANDLE_REMOVED) return NULL;
+    for (i = hash_handle( handle ) & mask; handle_table[i].handle; i = (i + 1) & mask)
+        if (handle_table[i].handle == handle) return &handle_table[i];
+    return NULL;
+}
+
+static void insert_handle( const void *handle, struct xmldoc *doc )
+{
+    SIZE_T i, mask = handle_size - 1;
+
+    for (i = hash_handle( handle ) & mask; handle_table[i].handle; i = (i + 1) & mask) ;
+    handle_table[i].handle = handle;
+    handle_table[i].doc = doc;
+    handle_used++;
+    handle_count++;
+}
+
+/* makes room for count more handles, keeping the table at most three quarters full */
+static BOOL reserve_handles( SIZE_T count )
+{
+    struct handle_entry *old = handle_table;
+    SIZE_T i, old_size = handle_size, size = 64;
+
+    if (count > SIZE_MAX / 8 - handle_used) return FALSE;
+    if ((handle_used + count) * 4 <= handle_size * 3) return TRUE;
+    while (size < (handle_count + count) * 2) size *= 2;
+    if (!(handle_table = calloc( size, sizeof(*handle_table) )))
+    {
+        handle_table = old;
+        return FALSE;
+    }
+    handle_size = size;
+    handle_used = handle_count = 0;
+    for (i = 0; i < old_size; i++)
+        if (old[i].handle && old[i].handle != HANDLE_REMOVED) insert_handle( old[i].handle, old[i].doc );
+    free( old );
+    return TRUE;
+}
+
+static void remove_handle( const void *handle )
+{
+    struct handle_entry *entry;
+
+    if (!(entry = find_handle( handle ))) return;
+    entry->handle = HANDLE_REMOVED;
+    entry->doc = NULL;
+    handle_count--;
+}
+
+static BOOL register_doc( struct xmldoc *doc )
+{
+    SIZE_T count = 1;
+    ULONG i, j;
+    BOOL ret;
+
+    for (i = 0; i < doc->ctx.cSignature; i++) count += 1 + doc->sigs[i]->sig.SignedInfo.cReference;
+
+    AcquireSRWLockExclusive( &handle_lock );
+    if ((ret = reserve_handles( count )))
+    {
+        insert_handle( doc, doc );
+        for (i = 0; i < doc->ctx.cSignature; i++)
+        {
+            insert_handle( doc->sigs[i], doc );
+            for (j = 0; j < doc->sigs[i]->sig.SignedInfo.cReference; j++) insert_handle( doc->sigs[i]->refs[j], doc );
+        }
+    }
+    ReleaseSRWLockExclusive( &handle_lock );
+    return ret;
+}
 
 static struct xmldoc *lock_doc( HCRYPTXML handle )
 {
-    struct object *obj = handle;
+    struct handle_entry *entry;
     struct xmldoc *doc = NULL;
 
     AcquireSRWLockShared( &handle_lock );
-    switch (obj->magic)
+    if ((entry = find_handle( handle )))
     {
-    case DOC_MAGIC: doc = (struct xmldoc *)obj; break;
-    case SIG_MAGIC: doc = ((struct signature *)obj)->doc; break;
-    case REF_MAGIC: doc = ((struct reference *)obj)->sig->doc; break;
+        doc = entry->doc;
+        InterlockedIncrement( &doc->refs );
     }
-    if (doc) InterlockedIncrement( &doc->refs );
     ReleaseSRWLockShared( &handle_lock );
 
     if (doc && doc->serialize) EnterCriticalSection( &doc->cs );
@@ -1067,35 +1171,29 @@ static void unlock_doc( struct xmldoc *doc )
     release_doc( doc );
 }
 
-static void invalidate_handles( struct xmldoc *doc )
-{
-    ULONG i, j;
-
-    for (i = 0; i < doc->ctx.cSignature; i++)
-    {
-        doc->sigs[i]->hdr.magic = 0;
-        for (j = 0; j < doc->sigs[i]->sig.SignedInfo.cReference; j++) doc->sigs[i]->refs[j]->hdr.magic = 0;
-    }
-    doc->hdr.magic = 0;
-}
-
 HRESULT WINAPI CryptXmlClose( HCRYPTXML handle )
 {
-    struct object *obj = handle;
+    struct handle_entry *entry;
     struct xmldoc *doc = NULL;
     HRESULT hr = S_OK;
+    ULONG i, j;
 
     TRACE( "handle %p\n", handle );
 
     if (!handle) return E_INVALIDARG;
 
     AcquireSRWLockExclusive( &handle_lock );
-    if (obj->magic == SIG_MAGIC || obj->magic == REF_MAGIC) hr = S_FALSE;
-    else if (obj->magic != DOC_MAGIC) hr = CRYPT_XML_E_HANDLE;
+    if (!(entry = find_handle( handle ))) hr = CRYPT_XML_E_HANDLE;
+    else if (entry->doc != handle) hr = S_FALSE;  /* a signature or reference belongs to its document */
     else
     {
-        doc = (struct xmldoc *)obj;
-        invalidate_handles( doc );
+        doc = entry->doc;
+        for (i = 0; i < doc->ctx.cSignature; i++)
+        {
+            for (j = 0; j < doc->sigs[i]->sig.SignedInfo.cReference; j++) remove_handle( doc->sigs[i]->refs[j] );
+            remove_handle( doc->sigs[i] );
+        }
+        remove_handle( doc );
     }
     ReleaseSRWLockExclusive( &handle_lock );
 
