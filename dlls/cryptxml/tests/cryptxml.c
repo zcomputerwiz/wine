@@ -1323,6 +1323,73 @@ static const char rv_text_crlf[] =
     "yQzpIEzfHhAkBjhCuVXLq4esx58e0s5qqe0+eYw=</ds:SignatureValue></ds:Signature></r>"
     ;
 
+static const char rv_mixed_refs[] =
+    "<r><x Id=\"p\" c=\"a&#13;&#10;b\r\nc\">v</x><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><d"
+    "s:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\">"
+    "</ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rs"
+    "a-sha256\"></ds:SignatureMethod><ds:Reference URI=\"#p\"><ds:DigestMethod Algorithm=\"http://www.w3.org/"
+    "2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>/oUiiyY4jWDrcyMtTrK3pw6Ei+I0I+8mckWYc2bMAEY"
+    "=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>gITt/docW8SNeduhQfPcum58+LEn4dNE"
+    "JpI4eq/UJeVdYqgLzJ33a667AANN1HUwpT6C7dIVggaeeUqpMWx36FjBcnEt1M5spGEWwUL5JlrCMbnIbOBNlR7ijwmPw3QyS9Cp"
+    "jGtiXY2KlsTXMhslgpSbAG5jUrQKAiPWtIIn4Bo=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_hex_cr[] =
+    "<r><x Id=\"p\" c=\"a&#xD;b\">v</x><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:Signed"
+    "Info><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:Can"
+    "onicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"
+    "\"></ds:SignatureMethod><ds:Reference URI=\"#p\"><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/"
+    "xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>3ivFxYvmI3PGfZ8nSAGTa+zdAFGEuhjOEFgb3RCNEpw=</ds:Di"
+    "gestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>FxynvRbWjEZ9Ak94KmzMPVBX2LQ1NiFBD44QOXqt"
+    "oMA7cRCosJyur3b1NlUllgmmGixswyenTnDQ92LAw1t+DHX2GXPIdb2d/LdSrgVrsfLBGBDN4RXaclgCNWi/HVzqQfa+NdzdndC/"
+    "+OYN2PMUoed7yelILOOqd+qlGkCqiyo=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_adjacent_refs[] =
+    "<r><x Id=\"p\" c=\"&#13;&#13;&#10;\">v</x><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><d"
+    "s:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\">"
+    "</ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rs"
+    "a-sha256\"></ds:SignatureMethod><ds:Reference URI=\"#p\"><ds:DigestMethod Algorithm=\"http://www.w3.org/"
+    "2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>MF9VLe0LMU3W8lFJo6d+kPUV1FMPLzRYtP07BPcRtV4"
+    "=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>sTJesfcAFXAA3m2y+twPLSijT3L9GSVO"
+    "d54NiT3+6rXJuVGQCytlxRN8lRafvNT/Ap+GYSLPqg9A6Y/UW4OZ6eNSTa3/xmA3ICppsjxTBweClqK0BAGiNzXBJvdd4qBRgyx/"
+    "kjj52UjnnHl4JaFc3cOqwvrqSse6EkvkXo2mH0w=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_cr_only[] =
+    "<r><x Id=\"p\" c=\"a\rb\">v</x><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo"
+    "><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:Canonic"
+    "alizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"></"
+    "ds:SignatureMethod><ds:Reference URI=\"#p\"><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmle"
+    "nc#sha256\"></ds:DigestMethod><ds:DigestValue>xs2a/AS/9B67XMa8v6BCihRNUI73SXMRck784Dr1rJk=</ds:Digest"
+    "Value></ds:Reference></ds:SignedInfo><ds:SignatureValue>ETCPPOcVDVZ4m1pZmkefY9dxdGPMNuEdCdDf8NL99v+9"
+    "rA2TGQI2aJpEC2oU/VANsSZNinU8hZ3wU2P5hTZvCw5CDnzOHkUvHCorhHB7qwFQZQItEoef5TB4NhQMCTNBeJEiinvXd4KFedP3"
+    "uBeKi80sJUpCBfiRkNqXB46z4n8=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_decl_utf8[] =
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><r><x Id=\"p\" c=\"a\r\nb\">v</x><ds:Signature xmlns:ds=\"http://www."
+    "w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2"
+    "001/REC-xml-c14n-20010315\"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3."
+    "org/2001/04/xmldsig-more#rsa-sha256\"></ds:SignatureMethod><ds:Reference URI=\"#p\"><ds:DigestMethod Al"
+    "gorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>fmsPOSLqVUAUXVxW"
+    "qnXHW1qA8VlHUcgi0elDT4/tDUc=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>l61tJ"
+    "0giNCdB2ZFeT/mXYSu6rAanU87tl3dEOttX0mA7a5w3F7MUtwuPTLqZeULusYsAqsWZBvUcceAZBj+U85aQNNDLUGAtNIDq+zZHW"
+    "GaN6wcX5VgBgdX1iVvzNDIE7sTIPIRk0W6Ty+TKfirllqHgkfCtH6J4tmvAhUT/Obo=</ds:SignatureValue></ds:Signatur"
+    "e></r>"
+    ;
+
+static const char rv_doctype[] =
+    "<!DOCTYPE r><r><x Id=\"p\" c=\"a\r\nb\">v</x><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><"
+    "ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\""
+    "></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#r"
+    "sa-sha256\"></ds:SignatureMethod><ds:Reference URI=\"#p\"><ds:DigestMethod Algorithm=\"http://www.w3.org"
+    "/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>fmsPOSLqVUAUXVxWqnXHW1qA8VlHUcgi0elDT4/tDU"
+    "c=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>l61tJ0giNCdB2ZFeT/mXYSu6rAanU87"
+    "tl3dEOttX0mA7a5w3F7MUtwuPTLqZeULusYsAqsWZBvUcceAZBj+U85aQNNDLUGAtNIDq+zZHWGaN6wcX5VgBgdX1iVvzNDIE7sT"
+    "IPIRk0W6Ty+TKfirllqHgkfCtH6J4tmvAhUT/Obo=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
 static void test_verify_signature(void)
 {
     static const BYTE signature[] =
@@ -2593,6 +2660,119 @@ static void test_attribute_line_ends(void)
     CryptXmlClose( keydoc );
 }
 
+/* opens a document given as bytes, verifies its signature with key and returns the verification's HRESULT, or the
+ * open's when it fails */
+static HRESULT open_and_verify( const BYTE *data, ULONG size, CRYPT_XML_CHARSET charset, BCRYPT_KEY_HANDLE key,
+                                DWORD *sig_error )
+{
+    const CRYPT_XML_DOC_CTXT *ctx;
+    CRYPT_XML_STATUS status;
+    CRYPT_XML_BLOB blob;
+    HCRYPTXML doc = (HCRYPTXML)0xdeadbeef;
+    HRESULT hr;
+
+    blob.dwCharset = charset;
+    blob.cbData = size;
+    blob.pbData = (BYTE *)data;
+    *sig_error = 0xdeadbeef;
+    hr = CryptXmlOpenToDecode( NULL, 0, NULL, 0, &blob, &doc );
+    if (FAILED(hr))
+    {
+        ok( doc == NULL, "got handle %p.\n", doc );
+        return hr;
+    }
+    CryptXmlGetDocContext( doc, &ctx );
+    hr = CryptXmlVerifySignature( ctx->rgpSignature[0]->hSignature, key, 0 );
+    status.cbSize = sizeof(status);
+    CryptXmlGetStatus( ctx->rgpSignature[0]->hSignature, &status );
+    *sig_error = status.dwErrorStatus;
+    CryptXmlClose( doc );
+    return hr;
+}
+
+/* the document as UTF-16 bytes, with a byte order mark when bom is set, plus extra bytes of zero */
+static BYTE *to_utf16( const char *xml, BOOL big_endian, BOOL bom, ULONG extra, ULONG *size )
+{
+    int len = MultiByteToWideChar( CP_UTF8, 0, xml, -1, NULL, 0 ) - 1, i;
+    WCHAR *str = malloc( (len + 1) * sizeof(WCHAR) );
+    BYTE *ret, *p;
+
+    MultiByteToWideChar( CP_UTF8, 0, xml, -1, str, len + 1 );
+    *size = (len + (bom ? 1 : 0)) * 2 + extra;
+    p = ret = calloc( 1, *size + 1 );
+    if (bom)
+    {
+        *p++ = big_endian ? 0xfe : 0xff;
+        *p++ = big_endian ? 0xff : 0xfe;
+    }
+    for (i = 0; i < len; i++, p += 2)
+    {
+        p[big_endian ? 1 : 0] = str[i] & 0xff;
+        p[big_endian ? 0 : 1] = str[i] >> 8;
+    }
+    free( str );
+    return ret;
+}
+
+static void test_attribute_line_ends_more(void)
+{
+    BCRYPT_KEY_HANDLE key;
+    HCRYPTXML keydoc;
+    DWORD error;
+    ULONG size;
+    BYTE *data;
+    char *buf;
+    HRESULT hr;
+
+    keydoc = open_rsa_key( &key );
+
+    /* references stay as written, literal pairs become two spaces, a lone CR one */
+    check_single( rv_mixed_refs, S_OK, key, NULL, S_OK, 0, SIG_VALID | DIGEST_VALID, 0, INTERNAL | DIGEST_VALID, 0 );
+    check_single( rv_hex_cr, S_OK, key, NULL, S_OK, 0, SIG_VALID | DIGEST_VALID, 0, INTERNAL | DIGEST_VALID, 0 );
+    check_single( rv_adjacent_refs, S_OK, key, NULL, S_OK, 0, SIG_VALID | DIGEST_VALID, 0, INTERNAL | DIGEST_VALID, 0 );
+    check_single( rv_cr_only, S_OK, key, NULL, S_OK, 0, SIG_VALID | DIGEST_VALID, 0, INTERNAL | DIGEST_VALID, 0 );
+    check_single( rv_decl_utf8, S_OK, key, NULL, S_OK, 0, SIG_VALID | DIGEST_VALID, 0, INTERNAL | DIGEST_VALID, 0 );
+    /* a document type declaration is refused */
+    check_single( rv_doctype, WS_E_INVALID_FORMAT, key, NULL, 0, 0, 0, 0, 0, 0 );
+
+    /* a UTF-8 byte order mark */
+    buf = malloc( strlen( rv_attr_crlf_native ) + 4 );
+    strcpy( buf, "\xef\xbb\xbf" );
+    strcat( buf, rv_attr_crlf_native );
+    hr = open_and_verify( (BYTE *)buf, strlen( buf ), CRYPT_XML_CHARSET_AUTO, key, &error );
+    ok( hr == S_OK && !error, "UTF-8 BOM: got hr %#lx, error %#lx.\n", hr, error );
+
+    /* truncated inside the attribute, after the CR */
+    *strchr( strchr( buf, '\r' ), '\r' ) = 0;
+    hr = open_and_verify( (BYTE *)buf, strlen( buf ) + 1, CRYPT_XML_CHARSET_AUTO, key, &error );
+    ok( hr == WS_E_INVALID_FORMAT, "truncated: got hr %#lx.\n", hr );
+    hr = open_and_verify( (BYTE *)buf, strlen( buf ), CRYPT_XML_CHARSET_AUTO, key, &error );
+    ok( hr == WS_E_INVALID_FORMAT, "truncated: got hr %#lx.\n", hr );
+    free( buf );
+
+    /* UTF-16 little-endian with a byte order mark */
+    data = to_utf16( rv_attr_crlf_native, FALSE, TRUE, 0, &size );
+    hr = open_and_verify( data, size, CRYPT_XML_CHARSET_AUTO, key, &error );
+    ok( hr == S_OK && !error, "UTF-16LE BOM: got hr %#lx, error %#lx.\n", hr, error );
+    free( data );
+
+    /* UTF-16 of an odd length, with and without a CR LF to change: the last byte is not read past */
+    data = to_utf16( rv_attr_crlf_native, FALSE, TRUE, 1, &size );
+    hr = open_and_verify( data, size, CRYPT_XML_CHARSET_AUTO, key, &error );
+    ok( hr == WS_E_INVALID_FORMAT, "UTF-16LE odd: got hr %#lx, error %#lx.\n", hr, error );
+    free( data );
+    data = to_utf16( rv_text_crlf, FALSE, TRUE, 1, &size );
+    hr = open_and_verify( data, size, CRYPT_XML_CHARSET_AUTO, key, &error );
+    ok( hr == WS_E_INVALID_FORMAT, "UTF-16LE odd, nothing to change: got hr %#lx, error %#lx.\n", hr, error );
+    free( data );
+    data = to_utf16( rv_attr_crlf_native, TRUE, TRUE, 1, &size );
+    hr = open_and_verify( data, size, CRYPT_XML_CHARSET_AUTO, key, &error );
+    ok( FAILED(hr), "UTF-16BE odd: got hr %#lx, error %#lx.\n", hr, error );
+    free( data );
+
+    CryptXmlClose( keydoc );
+}
+
 START_TEST(cryptxml)
 {
     test_verify_signature();
@@ -2614,4 +2794,5 @@ START_TEST(cryptxml)
     test_hmac_output_length_format();
     test_more_negatives();
     test_attribute_line_ends();
+    test_attribute_line_ends_more();
 }
