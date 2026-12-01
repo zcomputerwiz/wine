@@ -973,8 +973,14 @@ int x_remote_thread_resume( obj_handle_t handle, unsigned int *prev )
     release_object( obj );
     if (!(rt = (struct x_rthread *)get_handle_obj( current->process, handle, THREAD_SUSPEND_RESUME, &rthread_ops )))
         return 1;
-    *prev = rt->launch->resumed ? 0 : 1;
-    launch_resume( rt->launch );
+    /* the one RESUME: kernelbase's own NtResumeThread for a caller without CREATE_SUSPENDED, else the caller's
+     * ResumeThread; any further one is refused (the reviewer: the stand-in carries exactly one resume) */
+    if (rt->launch->resumed) set_error( STATUS_ACCESS_DENIED );
+    else
+    {
+        *prev = 1;
+        launch_resume( rt->launch );
+    }
     release_object( rt );
     return 1;
 }
