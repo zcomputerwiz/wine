@@ -1169,6 +1169,9 @@ typedef volatile struct
     data_size_t  info_size;      /* size of startup info */
     data_size_t  handles_size;   /* length of explicit handles list */
     data_size_t  jobs_size;      /* length of jobs list */
+    unsigned int wex_launch;     /* WineExplorer B216 step 2: WEX_LAUNCH_* for a token bound to a session's user */
+    file_pos_t   wex_file_id;    /* ... the image's file index (st_ino) as this side sees it, or 0 */
+    file_pos_t   wex_file_size;  /* ... and its size */
     VARARG(objattr,object_attributes);   /* object attributes */
     VARARG(handles,uints,handles_size);  /* handles list */
     VARARG(jobs,uints,jobs_size);        /* jobs list */
@@ -1177,7 +1180,48 @@ typedef volatile struct
 @REPLY
     obj_handle_t info;           /* new process info handle */
     process_id_t pid;            /* process id */
-    obj_handle_t handle;         /* process handle (in the current process) */
+    obj_handle_t handle;         /* process handle; with STATUS_PENDING (B216 step 2) the launch: x_launch_result */
+@END
+
+
+/* WineExplorer B216 step 2, a user's server: the session's service manager registers as the one that starts session
+   0's launches (C1: only the session's system role, sysrun_process_is_tcb_system); the event is signaled while a
+   launch waits to be taken */
+@REQ(register_session_launcher)
+@REPLY
+    obj_handle_t event;
+@END
+
+
+/* WineExplorer B216 step 2, a user's server: the registered service manager takes the next launch: its id, the
+   session user's own logon token to start it with (C3), and struct wex_x_launch_req with its strings */
+@REQ(get_session_launch)
+@REPLY
+    unsigned int id;
+    obj_handle_t token;
+    VARARG(data,bytes);
+@END
+
+
+/* WineExplorer B216 step 2, a user's server: the service manager's result for a launch it took: the process it
+   started suspended (its pid), or the error */
+@REQ(set_session_launch_result)
+    unsigned int id;
+    unsigned int status;
+    process_id_t pid;
+@END
+
+
+/* WineExplorer B216 step 2: once the launch in progress (new_process's STATUS_PENDING handle) is signaled, its result:
+   the process stand-in (SYNCHRONIZE and PROCESS_QUERY_LIMITED_INFORMATION) and the thread stand-in (SYNCHRONIZE, and
+   THREAD_SUSPEND_RESUME when the caller asked for it suspended), or the error */
+@REQ(x_launch_result)
+    obj_handle_t call;
+@REPLY
+    obj_handle_t process;
+    obj_handle_t thread;
+    process_id_t pid;
+    thread_id_t  tid;
 @END
 
 

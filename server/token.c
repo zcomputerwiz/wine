@@ -159,6 +159,8 @@ struct token
     unsigned int   link_session;    /* ... for that link's session */
     int            session_system;  /* B132: a session's system role, mapped to its account (token_map_service_user):
                                      * a flag, never a SID, so no ACE matches it; WEX_CALLER_SESSION_SYSTEM says it */
+    int            session_launch;  /* B216 step 2: session 0's token for a linked session's user
+                                     * (token_create_session_user): a process created with it starts in that session */
 };
 
 struct privilege
@@ -676,6 +678,7 @@ static struct token *create_token( unsigned int primary, unsigned int session_id
         token->link_bound = 0;    /* H3: a token of this server's own (link_bound_token sets it) */
         token->link_session = 0;
         token->session_system = 0;
+        token->session_launch = 0;
         token->user_deny_only = 0;
 
         /* copy user */
@@ -817,6 +820,7 @@ struct token *token_duplicate( struct token *src_token, unsigned primary,
                             sid_in_list( src_token->user, remove_groups, remove_group_count );
     token->link_session = src_token->link_session;
     token->session_system = src_token->session_system;
+    token->session_launch = src_token->session_launch;
 
     /* copy groups */
     LIST_FOR_EACH_ENTRY( group, &src_token->groups, struct group, entry )
@@ -3450,7 +3454,16 @@ struct token *token_create_session_user( const unsigned int subauth[5], int admi
     }
     token->integrity_rid = SECURITY_MANDATORY_MEDIUM_RID;
     token_set_link_bound( token, session_id );
+    token->session_launch = 1;
     return token;
+}
+
+/* B216 step 2: the linked session a process created with this token starts in (new_process redirects it), or 0. Only
+ * session 0's tokens for a session's user carry it, not every link-bound token: the consent broker starts session 0
+ * processes with link-bound tokens. */
+unsigned int token_launch_session( struct token *token )
+{
+    return token->session_launch && token->link_bound ? token->link_session : 0;
 }
 
 /* ---- WineExplorer: link-bound tokens (docs/SESSION0_CROSS_SERVER.md, "Link-bound tokens"; B132) ----
