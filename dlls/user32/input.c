@@ -27,7 +27,6 @@
 #include "user_private.h"
 #include "dbt.h"
 #include "wine/debug.h"
-#include "wine/experimental.h"
 #include "wine/plugplay.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(win);
@@ -897,9 +896,10 @@ HSYNTHETICPOINTERDEVICE WINAPI CreateSyntheticPointerDevice(POINTER_INPUT_TYPE t
  * used here. The mouse input of the windows that show the sink then goes to the delegate as pointer messages. Returns 1, or 0
  * with the last error set. The 32-bit argument count is not measured.
  *
- * Behind WINE_EXPERIMENTAL=delegatedinput: with the routing on, Notepad's UI thread still fail-fasts in the Windows App SDK
- * (E_UNEXPECTED) after a delegated press (WineExplorer KNOWN_BUGS B175). Without the flag this does what Wine did before:
- * nothing, and returns 1, so the islands' windows keep their mouse input.
+ * On by default (until WineExplorer batch 1171 it was behind WINE_EXPERIMENTAL=delegatedinput, for KNOWN_BUGS B175, fixed).
+ * Known deviations, all from the client-side routing (the island's thread diverts the input when it retrieves it): clicks wait
+ * while that thread is busy (B172), a release over another thread's window or the desktop gives the delegate no up (B225), and
+ * leaving the island for such a window gives no WM_POINTERLEAVE (B226). Phase 2 queues the input in the server instead.
  */
 UINT_PTR WINAPI DelegateInput( DWORD_PTR source_tid, void *callback, void *context, HWND delegate, UINT_PTR flags, UINT_PTR p6,
                                HANDLE sink )
@@ -908,11 +908,6 @@ UINT_PTR WINAPI DelegateInput( DWORD_PTR source_tid, void *callback, void *conte
 
     TRACE( "source thread %#Ix, callback %p, context %p, delegate %p, flags %#Ix, p6 %#Ix, sink %p\n", source_tid, callback,
            context, delegate, flags, p6, sink );
-    if (!__wine_experimental_enabled( L"delegatedinput" ))
-    {
-        FIXME( "delegated input is experimental (WINE_EXPERIMENTAL=delegatedinput), not delegated\n" );
-        return 1;
-    }
     /* a thread id is a multiple of 4 that fits 32 bits (win32u checks that it names a thread of this process) */
     if ((source_tid & 3) || source_tid != (DWORD)source_tid)
     {

@@ -7267,17 +7267,8 @@ START_TEST(input)
     test_rawinput(argv[0]);
     test_DefRawInputProc();
     test_ScheduleDispatchNotification();
-    /* Wine only: delegated input is behind WINE_EXPERIMENTAL=delegatedinput (KNOWN_BUGS B175); the variable means nothing to
-     * Windows */
-    {
-        WCHAR saved[256];
-        DWORD len = GetEnvironmentVariableW( L"WINE_EXPERIMENTAL", saved, ARRAY_SIZE(saved) );
-
-        SetEnvironmentVariableW( L"WINE_EXPERIMENTAL", L"delegatedinput" );
-        test_DelegateInput();
-        test_delegated_input();
-        SetEnvironmentVariableW( L"WINE_EXPERIMENTAL", len && len < ARRAY_SIZE(saved) ? saved : NULL );
-    }
+    test_DelegateInput();
+    test_delegated_input();
 
     if(pGetMouseMovePointsEx)
         test_GetMouseMovePointsEx( argv );
