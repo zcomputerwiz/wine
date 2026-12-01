@@ -1357,8 +1357,9 @@ static NTSTATUS get_key_property( const struct key *key, const WCHAR *prop, UCHA
         const WCHAR *name = builtin_algorithms[key->alg_id].name;
 
         *ret_size = (wcslen( name ) + 1) * sizeof(WCHAR);
+        if (!buf) return STATUS_SUCCESS;
         if (size < *ret_size) return STATUS_BUFFER_TOO_SMALL;
-        if (buf) memcpy( buf, name, *ret_size );
+        memcpy( buf, name, *ret_size );
         return STATUS_SUCCESS;
     }
 

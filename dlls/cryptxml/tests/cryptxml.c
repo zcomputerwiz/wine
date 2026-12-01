@@ -1707,6 +1707,12 @@ static void test_key_algorithm(void)
     status = BCryptGetProperty( rsa, BCRYPT_ALGORITHM_NAME, (UCHAR *)name, sizeof(name), &size, 0 );
     ok( !status, "got %#lx.\n", status );
     ok( !wcscmp( name, L"RSA" ), "got %s.\n", debugstr_w( name ) );
+    size = 0;
+    status = BCryptGetProperty( rsa, BCRYPT_ALGORITHM_NAME, NULL, 0, &size, 0 );
+    ok( !status, "got %#lx.\n", status );
+    ok( size == sizeof(L"RSA"), "got %lu.\n", size );
+    status = BCryptGetProperty( rsa, BCRYPT_ALGORITHM_NAME, (UCHAR *)name, sizeof(L"RSA") - 2, &size, 0 );
+    ok( status == 0xc0000023 /* STATUS_BUFFER_TOO_SMALL */, "got %#lx.\n", status );
     status = BCryptGetProperty( ec, BCRYPT_ALGORITHM_NAME, (UCHAR *)name, sizeof(name), &size, 0 );
     ok( !status, "got %#lx.\n", status );
     ok( !wcscmp( name, L"ECDSA_P256" ), "got %s.\n", debugstr_w( name ) );

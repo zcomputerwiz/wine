@@ -3214,6 +3214,18 @@ static void test_RSA(void)
         ok(!ret, "got %#lx\n", ret);
         ok(size == sizeof(L"RSA"), "got %lu\n", size);
         ok(!wcscmp(name, L"RSA"), "got %s\n", wine_dbgstr_w(name));
+
+        size = 0;
+        ret = BCryptGetProperty(key, BCRYPT_ALGORITHM_NAME, NULL, 0, &size, 0);
+        ok(!ret, "got %#lx\n", ret);
+        ok(size == sizeof(L"RSA"), "got %lu\n", size);
+        size = 0;
+        ret = BCryptGetProperty(key, BCRYPT_ALGORITHM_NAME, (UCHAR *)name, sizeof(L"RSA"), &size, 0);
+        ok(!ret, "got %#lx\n", ret);
+        ok(size == sizeof(L"RSA"), "got %lu\n", size);
+        ret = BCryptGetProperty(key, BCRYPT_ALGORITHM_NAME, (UCHAR *)name, sizeof(L"RSA") - 2, &size, 0);
+        ok(ret == STATUS_BUFFER_TOO_SMALL, "got %#lx\n", ret);
+        ok(size == sizeof(L"RSA"), "got %lu\n", size);
     }
 
     size = len = 0;
