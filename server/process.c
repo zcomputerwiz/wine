@@ -1490,6 +1490,8 @@ DECL_HANDLER(new_process)
     struct job *job;
     int isolate = 0, dialog = 0;
     struct object *dialog_objs[4] = { NULL };
+    char *wex_env = NULL;
+    data_size_t wex_env_size = 0;
 
     if (socket_fd == -1)
     {
@@ -1676,6 +1678,14 @@ DECL_HANDLER(new_process)
                              req->wex_file_size, &reply->handle );
         goto done;
     }
+    /* WineExplorer B216 step 2: the session's launcher starts a queued launch; its child gets the session's view (the
+     * user server's prefix and Unix variables), checked and given by this server only */
+    if ((req->wex_launch & WEX_LAUNCH_SESSION_CHILD) &&
+        !(wex_env_size = x_launch_child_env( req->wex_launch_id, &wex_env )))
+    {
+        close( socket_fd );
+        goto done;
+    }
     if (token && (status = token_check_assign_primary( token )))
     {
         close( socket_fd );
@@ -1798,8 +1808,14 @@ DECL_HANDLER(new_process)
     reply->info = alloc_handle( current->process, info, SYNCHRONIZE, 0 );
     reply->pid = get_process_id( process );
     reply->handle = alloc_handle_no_access_check( current->process, process, req->access, params.attr );
+    if (wex_env && reply->handle)
+    {
+        set_reply_data_ptr( wex_env, min( wex_env_size, get_reply_max_size() ));
+        wex_env = NULL;
+    }
 
  done:
+    free( wex_env );
     for (i = 0; i < ARRAY_SIZE(dialog_objs); i++) if (dialog_objs[i]) release_object( dialog_objs[i] );
     if (process) release_object( process );
     if (debug_obj) release_object( debug_obj );

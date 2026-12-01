@@ -30,6 +30,7 @@
  * Session 0 resumes it (or has it ended) once it holds the handles. */
 
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -42,6 +43,7 @@
 
 #include "wine/debug.h"
 #include "wine/server.h"
+#include "wine/condrv.h"
 #include "wine/wex_session0.h"
 #include "services.h"
 
@@ -156,13 +158,109 @@ static void env_add_profile( void **env, const WCHAR *user )
     env_set( env, L"LOCALAPPDATA", buf );
 }
 
-static NTSTATUS start_launch( const struct wex_x_launch_req *req, const char *strings, const WCHAR *user,
-                              HANDLE token, DWORD *pid )
+static BOOL is_dir( const WCHAR *path )
 {
-    STARTUPINFOW si = { sizeof(si) };
-    PROCESS_INFORMATION pi;
+    DWORD attrs = GetFileAttributesW( path );
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+/* a directory in a shared tree: the same in this process's view as in the user's */
+static BOOL dir_exists_shared( const WCHAR *path )
+{
+    return is_dir( path );
+}
+
+/* a C: directory in the user's view: its user prefix's drive_c, through the prefix the server gave (Z: is the Unix
+ * root in both views); this process's own C: is the machine root's */
+static BOOL dir_exists_user( const WCHAR *prefix, const WCHAR *path )
+{
+    WCHAR unix_view[MAX_PATH * 2];
+    size_t i, n;
+
+    if (!prefix[0] || prefix[0] != '/' || (path[0] | 0x20) != 'c' || path[1] != ':' || path[2] != '\\') return FALSE;
+    if (wcslen( prefix ) + wcslen( path ) + 16 >= ARRAY_SIZE(unix_view)) return FALSE;
+    n = swprintf( unix_view, ARRAY_SIZE(unix_view), L"Z:%s\\drive_c%s", prefix, path + 2 );
+    for (i = 0; i < n; i++) if (unix_view[i] == '/') unix_view[i] = '\\';
+    return is_dir( unix_view );
+}
+
+/* the start, as kernelbase's CreateProcessAsUser would make it but with the working directory in the user's view
+ * (kernelbase checks it in this process's view) and the launch's id, for which the server gives the child the
+ * session's Unix environment; suspended */
+static NTSTATUS create_user_process( const WCHAR *image, const WCHAR *cmdline, const WCHAR *cwd, void *env,
+                                     const struct wex_x_launch_req *req, unsigned int id, HANDLE token, DWORD *pid )
+{
+    RTL_USER_PROCESS_PARAMETERS *params = NULL;
+    UNICODE_STRING imageW, cmdlineW, cwdW, desktopW, nt_image;
+    PS_CREATE_INFO create_info;
+    PS_ATTRIBUTE_LIST *attr;
+    CLIENT_ID client_id;
+    HANDLE process = 0, thread = 0;
+    NTSTATUS status;
+    unsigned int n = 0;
+
+    if (!RtlDosPathNameToNtPathName_U( image, &nt_image, NULL, NULL )) return STATUS_OBJECT_PATH_NOT_FOUND;
+    RtlInitUnicodeString( &imageW, image );
+    RtlInitUnicodeString( &cmdlineW, cmdline );
+    RtlInitUnicodeString( &cwdW, cwd );
+    RtlInitUnicodeString( &desktopW, L"WinSta0\\Default" );
+    if ((status = RtlCreateProcessParametersEx( &params, &imageW, NULL, &cwdW, &cmdlineW, env, &imageW, &desktopW,
+                                                NULL, NULL, PROCESS_PARAMS_FLAG_NORMALIZED )))
+    {
+        RtlFreeUnicodeString( &nt_image );
+        return status;
+    }
+    if (req->show_set)
+    {
+        params->dwFlags |= STARTF_USESHOWWINDOW;
+        params->wShowWindow = req->show;
+    }
+    params->ConsoleHandle = (req->flags & WEX_LAUNCH_NO_WINDOW) ? CONSOLE_HANDLE_ALLOC_NO_WINDOW : CONSOLE_HANDLE_ALLOC;
+
+    if (!(attr = calloc( 1, offsetof( PS_ATTRIBUTE_LIST, Attributes[4] ))))
+    {
+        RtlDestroyProcessParameters( params );
+        RtlFreeUnicodeString( &nt_image );
+        return STATUS_NO_MEMORY;
+    }
+    attr->Attributes[n].Attribute = PS_ATTRIBUTE_IMAGE_NAME;
+    attr->Attributes[n].Size = nt_image.Length;
+    attr->Attributes[n].ValuePtr = nt_image.Buffer;
+    n++;
+    attr->Attributes[n].Attribute = PS_ATTRIBUTE_TOKEN;
+    attr->Attributes[n].Size = sizeof(token);
+    attr->Attributes[n].ValuePtr = token;
+    n++;
+    attr->Attributes[n].Attribute = PS_ATTRIBUTE_CLIENT_ID;
+    attr->Attributes[n].Size = sizeof(client_id);
+    attr->Attributes[n].ValuePtr = &client_id;
+    n++;
+    attr->Attributes[n].Attribute = WEX_PS_ATTRIBUTE_LAUNCH_ID;
+    attr->Attributes[n].Size = sizeof(ULONG_PTR);
+    attr->Attributes[n].Value = id;
+    n++;
+    attr->TotalLength = offsetof( PS_ATTRIBUTE_LIST, Attributes ) + n * sizeof(PS_ATTRIBUTE);
+    memset( &create_info, 0, sizeof(create_info) );
+    create_info.Size = sizeof(create_info);
+    status = NtCreateUserProcess( &process, &thread, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, NULL, NULL, 0,
+                                  THREAD_CREATE_FLAGS_CREATE_SUSPENDED, params, &create_info, attr );
+    if (!status)
+    {
+        *pid = HandleToULong( client_id.UniqueProcess );
+        NtClose( thread );
+        NtClose( process );
+    }
+    free( attr );
+    RtlDestroyProcessParameters( params );
+    RtlFreeUnicodeString( &nt_image );
+    return status;
+}
+
+static NTSTATUS start_launch( const struct wex_x_launch_req *req, const char *strings, const WCHAR *user,
+                              const WCHAR *prefix, unsigned int id, HANDLE token, DWORD *pid )
+{
     WCHAR image[MAX_PATH], cwd[MAX_PATH], *cmdline;
-    DWORD flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT, len;
+    DWORD len;
     void *env = NULL;
     NTSTATUS status;
 
@@ -178,18 +276,23 @@ static NTSTATUS start_launch( const struct wex_x_launch_req *req, const char *st
     }
     if (!CreateEnvironmentBlock( &env, token, FALSE )) env = NULL;
     if (env) env_add_profile( &env, user );
+    /* the working directory, in the user's view: one asked for in a shared tree (the same file in both views), else
+     * the user's profile; it must exist there (the user prefix's drive_c, through the server's prefix); none fails the
+     * start (267): a launch goes only to a logged-on session, whose profile exists */
     if (!take_path( strings + req->image_len + req->cmdline_len, req->cwd_len, cwd, ARRAY_SIZE(cwd) ) ||
-        !path_shared( cwd ))
+        !path_shared( cwd ) || !dir_exists_shared( cwd ))
     {
-        /* the user's profile directory: as the user's environment names it, else as the profile list does */
         const WCHAR *profile = env_value( env, L"USERPROFILE" );
 
-        /* a launch goes only to a logged-on session, whose profile exists; none on disk fails the start (267) rather
-         * than run it elsewhere quietly */
-        len = ARRAY_SIZE(cwd);
+        cwd[0] = 0;
         if (profile && wcslen( profile ) < ARRAY_SIZE(cwd)) wcscpy( cwd, profile );
-        else if (!GetUserProfileDirectoryW( token, cwd, &len )) cwd[0] = 0;
         if (req->cwd_len) WINE_WARN( "launch: the working directory asked for is replaced by %s\n", wine_dbgstr_w( cwd ) );
+        if (!cwd[0] || !dir_exists_user( prefix, cwd ))
+        {
+            WINE_ERR( "launch: %s: the user's profile %s is not on disk\n", wine_dbgstr_w( image ), wine_dbgstr_w( cwd ) );
+            if (env) DestroyEnvironmentBlock( env );
+            return 0xc0070000 | ERROR_DIRECTORY;
+        }
     }
     if (!(cmdline = malloc( req->cmdline_len + sizeof(WCHAR) )))
     {
@@ -198,27 +301,10 @@ static NTSTATUS start_launch( const struct wex_x_launch_req *req, const char *st
     }
     memcpy( cmdline, strings + req->image_len, req->cmdline_len );
     cmdline[req->cmdline_len / sizeof(WCHAR)] = 0;
-    si.lpDesktop = (WCHAR *)L"WinSta0\\Default";
-    if (req->show_set)
-    {
-        si.dwFlags |= STARTF_USESHOWWINDOW;
-        si.wShowWindow = req->show;
-    }
-    flags |= (req->flags & WEX_LAUNCH_NO_WINDOW) ? CREATE_NO_WINDOW : CREATE_NEW_CONSOLE;
-    if (CreateProcessAsUserW( token, image, cmdline, NULL, NULL, FALSE, flags, env, cwd[0] ? cwd : NULL, &si, &pi ))
-    {
-        *pid = pi.dwProcessId;
-        CloseHandle( pi.hThread );
-        CloseHandle( pi.hProcess );
-        status = STATUS_SUCCESS;
-        WINE_TRACE( "launch: %s started suspended, pid %04lx\n", wine_dbgstr_w( image ), pi.dwProcessId );
-    }
-    else
-    {
-        status = 0xc0070000 | (GetLastError() & 0xffff);  /* FACILITY_NTWIN32: the error itself reaches session 0 */
-        WINE_ERR( "launch: %s could not start: %lu (directory %s)\n", wine_dbgstr_w( image ), GetLastError(),
-                   wine_dbgstr_w( cwd ) );
-    }
+    status = create_user_process( image, cmdline, cwd, env, req, id, token, pid );
+    if (status) WINE_ERR( "launch: %s could not start: %#lx (directory %s)\n", wine_dbgstr_w( image ), status,
+                          wine_dbgstr_w( cwd ) );
+    else WINE_TRACE( "launch: %s started suspended, pid %04lx\n", wine_dbgstr_w( image ), *pid );
     if (env) DestroyEnvironmentBlock( env );
     free( cmdline );
     return status;
@@ -232,7 +318,7 @@ static BOOL collect_one( char *buf )
     HANDLE token = 0;
     unsigned int id = 0;
     data_size_t size = 0, total = 0;
-    WCHAR user[256];
+    WCHAR user[256], prefix[MAX_PATH];
     DWORD pid = 0;
     int n;
 
@@ -249,13 +335,22 @@ static BOOL collect_one( char *buf )
     }
     SERVER_END_REQ;
     if (status) return FALSE;
-    user[0] = 0;
-    if (total > size && (n = MultiByteToWideChar( CP_UTF8, 0, buf + size, total - size, user, ARRAY_SIZE(user) - 1 )) > 0)
-        user[n] = 0;
+    /* after the launch: the session user's name, a NUL, the user server's prefix (UTF-8) */
+    user[0] = prefix[0] = 0;
+    if (total > size && size >= sizeof(*req))
+    {
+        const char *name = buf + size, *end = buf + total, *nul = memchr( name, 0, end - name );
+
+        if ((n = MultiByteToWideChar( CP_UTF8, 0, name, (nul ? nul : end) - name, user, ARRAY_SIZE(user) - 1 )) > 0)
+            user[n] = 0;
+        if (nul && nul + 1 < end &&
+            (n = MultiByteToWideChar( CP_UTF8, 0, nul + 1, end - nul - 1, prefix, ARRAY_SIZE(prefix) - 1 )) > 0)
+            prefix[n] = 0;
+    }
     if (size < sizeof(*req) || size > total ||
         (size_t)req->image_len + req->cmdline_len + req->cwd_len != size - sizeof(*req))
         status = STATUS_INVALID_PARAMETER;
-    else status = start_launch( req, buf + sizeof(*req), user, token, &pid );
+    else status = start_launch( req, buf + sizeof(*req), user, prefix, id, token, &pid );
     CloseHandle( token );
     SERVER_START_REQ( set_session_launch_result )
     {

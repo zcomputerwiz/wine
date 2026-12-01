@@ -74,6 +74,7 @@ static void dump_new_process_request( const struct new_process_request *req )
     fprintf( stderr, ", handles_size=%u", req->handles_size );
     fprintf( stderr, ", jobs_size=%u", req->jobs_size );
     fprintf( stderr, ", wex_launch=%08x", req->wex_launch );
+    fprintf( stderr, ", wex_launch_id=%08x", req->wex_launch_id );
     dump_uint64( ", wex_file_id=", &req->wex_file_id );
     dump_uint64( ", wex_file_size=", &req->wex_file_size );
     dump_varargs_object_attributes( ", objattr=", cur_size );
@@ -88,6 +89,7 @@ static void dump_new_process_reply( const struct new_process_reply *req )
     fprintf( stderr, " info=%04x", req->info );
     fprintf( stderr, ", pid=%04x", req->pid );
     fprintf( stderr, ", handle=%04x", req->handle );
+    dump_varargs_bytes( ", wex_env=", cur_size );
 }
 
 static void dump_register_session_launcher_request( const struct register_session_launcher_request *req )

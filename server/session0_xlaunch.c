@@ -130,6 +130,72 @@ static int launcher_alive(void)
     return launcher && launcher->running_threads;
 }
 
+/* this server's prefix: the user's own (the server was started by the user's first program) */
+static const char *session_prefix( char *buf, size_t size )
+{
+    const char *prefix = getenv( "WINEPREFIX" ), *home = getenv( "HOME" );
+
+    if (prefix && prefix[0] == '/') return prefix;
+    if (!home || snprintf( buf, size, "%s/.wine", home ) >= (int)size) return NULL;
+    return buf;
+}
+
+/* the session's Unix variables a launched program gets (the reviewer's list, and XAUTHORITY for DISPLAY) */
+static int launch_env_allowed( const char *var )
+{
+    static const char *const names[] =
+    {
+        "HOME=", "USER=", "LOGNAME=", "XDG_RUNTIME_DIR=", "WAYLAND_DISPLAY=", "DISPLAY=", "XAUTHORITY=",
+        "DBUS_SESSION_BUS_ADDRESS=", "LANG=", "LANGUAGE=", "PATH=",
+    };
+    unsigned int i;
+
+    if (!strncmp( var, "LC_", 3 )) return 1;
+    for (i = 0; i < ARRAY_SIZE(names); i++) if (!strncmp( var, names[i], strlen( names[i] ))) return 1;
+    return 0;
+}
+
+/* new_process with WEX_LAUNCH_SESSION_CHILD (B216 step 2, the reviewer's point 1): only the registered launcher, only
+ * for a launch it took; the child's Unix environment from this server's own (its prefix and the session's
+ * variables), never the launcher's. The size of the blob (VAR=value\0 ...) in *out, or 0 with the error set. */
+data_size_t x_launch_child_env( unsigned int id, char **out )
+{
+    extern char **environ;
+    struct launch_entry *e;
+    char prefix_buf[4096], *blob, *p;
+    const char *prefix;
+    size_t size, n;
+    char **v;
+    int found = 0;
+
+    *out = NULL;
+    if (session0_server || !launcher || launcher != current->process)
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        return 0;
+    }
+    LIST_FOR_EACH_ENTRY( e, &launches, struct launch_entry, entry )
+        if (e->id == id && e->state == LAUNCH_TAKEN) { found = 1; break; }
+    if (!found || !(prefix = session_prefix( prefix_buf, sizeof(prefix_buf) )))
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return 0;
+    }
+    size = strlen( "WINEPREFIX=" ) + strlen( prefix ) + 1;
+    for (v = environ; *v; v++) if (launch_env_allowed( *v )) size += strlen( *v ) + 1;
+    if (!(blob = malloc( size ))) return 0;
+    p = blob + sprintf( blob, "WINEPREFIX=%s", prefix ) + 1;
+    for (v = environ; *v; v++)
+    {
+        if (!launch_env_allowed( *v )) continue;
+        n = strlen( *v ) + 1;
+        memcpy( p, *v, n );
+        p += n;
+    }
+    *out = blob;
+    return p - blob;
+}
+
 /* WEX_X_LAUNCH, in a user's server: queued for the service manager (its reply comes when it has answered) */
 void x_launch_serve( struct x_peer *peer, const struct wex_x_header *hdr, const char *body, size_t size )
 {
@@ -314,16 +380,22 @@ DECL_HANDLER(get_session_launch)
         reply->id = e->id;
         reply->launch_size = e->data_size;
         {
-            /* the session user's name, as ntdll names the user's profile (this server runs as the user) */
+            /* after the launch: the session user's name (as ntdll names the user's profile; this server runs as the
+             * user), a NUL, and this server's prefix (the user's view of C:, for the working directory's check) */
             struct passwd *pw = getpwuid( getuid() );
+            char prefix_buf[4096];
+            const char *prefix = session_prefix( prefix_buf, sizeof(prefix_buf) );
             size_t name_len = pw && pw->pw_name ? strlen( pw->pw_name ) : 0;
+            size_t prefix_len = prefix ? strlen( prefix ) : 0;
             char *out;
 
-            if (e->data_size + name_len > get_reply_max_size()) name_len = 0;
-            if ((out = set_reply_data_size( e->data_size + name_len )))
+            if (e->data_size + name_len + 1 + prefix_len > get_reply_max_size()) name_len = prefix_len = 0;
+            if ((out = set_reply_data_size( e->data_size + name_len + 1 + prefix_len )))
             {
                 memcpy( out, e->data, e->data_size );
                 if (name_len) memcpy( out + e->data_size, pw->pw_name, name_len );
+                out[e->data_size + name_len] = 0;
+                if (prefix_len) memcpy( out + e->data_size + name_len + 1, prefix, prefix_len );
             }
         }
         launch_update_event();
