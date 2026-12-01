@@ -19,8 +19,14 @@
 
 #include <stdarg.h>
 
+#define COBJMACROS
 #include "windef.h"
 #include "winbase.h"
+#include "winnls.h"
+#include "objbase.h"
+#include "shlwapi.h"
+#include "initguid.h"
+#include "xmllite.h"
 #include "cryptxml.h"
 
 #include "wine/debug.h"
@@ -29,6 +35,139 @@ WINE_DEFAULT_DEBUG_CHANNEL(cryptxml);
 
 #define DOC_MAGIC 0x584d4c44
 #define SIG_MAGIC 0x5349474e
+#define REF_MAGIC 0x52454646
+
+static const WCHAR ns_dsig[]      = L"http://www.w3.org/2000/09/xmldsig#";
+static const WCHAR alg_c14n[]     = L"http://www.w3.org/TR/2001/REC-xml-c14n-20010315";
+static const WCHAR alg_c14n_c[]   = L"http://www.w3.org/TR/2001/REC-xml-c14n-20010315#WithComments";
+static const WCHAR alg_c14n11[]   = L"http://www.w3.org/2006/12/xml-c14n11";
+static const WCHAR alg_c14n11_c[] = L"http://www.w3.org/2006/12/xml-c14n11#WithComments";
+static const WCHAR alg_exc[]      = L"http://www.w3.org/2001/10/xml-exc-c14n#";
+static const WCHAR alg_exc_c[]    = L"http://www.w3.org/2001/10/xml-exc-c14n#WithComments";
+
+/* simple allocation list, everything is released with the document */
+
+struct heap
+{
+    void  **ptrs;
+    SIZE_T  count;
+    SIZE_T  size;
+};
+
+static void *heap_alloc( struct heap *heap, SIZE_T size )
+{
+    void *ret;
+
+    if (heap->count == heap->size)
+    {
+        SIZE_T new_size = max( 64, heap->size * 2 );
+        void **new_ptrs;
+
+        if (!(new_ptrs = realloc( heap->ptrs, new_size * sizeof(*new_ptrs) ))) return NULL;
+        heap->ptrs = new_ptrs;
+        heap->size = new_size;
+    }
+    if (!(ret = calloc( 1, size ? size : 1 ))) return NULL;
+    heap->ptrs[heap->count++] = ret;
+    return ret;
+}
+
+static void heap_free_all( struct heap *heap )
+{
+    SIZE_T i;
+    for (i = 0; i < heap->count; i++) free( heap->ptrs[i] );
+    free( heap->ptrs );
+    heap->ptrs = NULL;
+    heap->count = heap->size = 0;
+}
+
+static WCHAR *heap_strdupW( struct heap *heap, const WCHAR *str, UINT len )
+{
+    WCHAR *ret;
+
+    if (!str) return NULL;
+    if (!(ret = heap_alloc( heap, (len + 1) * sizeof(WCHAR) ))) return NULL;
+    memcpy( ret, str, len * sizeof(WCHAR) );
+    ret[len] = 0;
+    return ret;
+}
+
+/* document tree */
+
+enum node_type
+{
+    NODE_DOCUMENT,
+    NODE_ELEMENT,
+    NODE_TEXT,
+    NODE_COMMENT,
+    NODE_PI,
+};
+
+struct attr
+{
+    const WCHAR *prefix;
+    const WCHAR *local;
+    const WCHAR *uri;
+    const WCHAR *value;
+};
+
+struct node
+{
+    enum node_type type;
+    struct node   *parent;
+    struct node   *first;
+    struct node   *last;
+    struct node   *next;
+    const WCHAR   *prefix;  /* element */
+    const WCHAR   *local;   /* element, PI target */
+    const WCHAR   *uri;     /* element */
+    const WCHAR   *value;   /* text, comment, PI data */
+    UINT           value_len;
+    struct attr   *attrs;   /* attributes and namespace declarations */
+    UINT           attr_count;
+};
+
+static BOOL is_nsdecl( const struct attr *attr )
+{
+    return !wcscmp( attr->prefix, L"xmlns" ) || (!attr->prefix[0] && !wcscmp( attr->local, L"xmlns" ));
+}
+
+static const WCHAR *nsdecl_prefix( const struct attr *attr )
+{
+    return attr->prefix[0] ? attr->local : L"";
+}
+
+static BOOL is_dsig( const struct node *node, const WCHAR *local )
+{
+    return node && node->type == NODE_ELEMENT && !wcscmp( node->uri, ns_dsig ) && !wcscmp( node->local, local );
+}
+
+static struct node *first_element( const struct node *node )
+{
+    struct node *child;
+    for (child = node->first; child; child = child->next) if (child->type == NODE_ELEMENT) return child;
+    return NULL;
+}
+
+static struct node *next_element( const struct node *node )
+{
+    struct node *next;
+    for (next = node->next; next; next = next->next) if (next->type == NODE_ELEMENT) return next;
+    return NULL;
+}
+
+static const WCHAR *get_attr( const struct node *node, const WCHAR *local )
+{
+    UINT i;
+    for (i = 0; i < node->attr_count; i++)
+    {
+        const struct attr *attr = &node->attrs[i];
+        if (!attr->prefix[0] && !is_nsdecl( attr ) && !wcscmp( attr->local, local )) return attr->value;
+    }
+    return NULL;
+}
+
+/* objects */
 
 struct object
 {
@@ -36,121 +175,1137 @@ struct object
     CRYPT_XML_STATUS status;
 };
 
-struct xmldoc
+struct xmldoc;
+struct signature;
+
+struct reference
 {
-    struct object hdr;
-    CRYPT_XML_DOC_CTXT ctx;
+    struct object        hdr;
+    CRYPT_XML_REFERENCE  ref;
+    struct signature    *sig;
+    struct node         *node;
+    struct node        **transforms;
 };
 
 struct signature
 {
-    struct object hdr;
-    CRYPT_XML_SIGNATURE sig;
-    CRYPT_XML_KEY_INFO key_info;
-    struct xmldoc *doc;
+    struct object        hdr;
+    CRYPT_XML_SIGNATURE  sig;
+    CRYPT_XML_KEY_INFO   key_info;
+    struct xmldoc       *doc;
+    struct node         *node;
+    struct node         *signed_info;
+    struct node         *c14n_node;
+    struct reference   **refs;
+    BCRYPT_KEY_HANDLE    key;
 };
 
-struct xmldoc *alloc_doc( void )
+struct xmldoc
 {
-    struct xmldoc *doc;
+    struct object        hdr;
+    CRYPT_XML_DOC_CTXT   ctx;
+    struct heap          heap;
+    struct node         *root;
+    struct signature   **sigs;
+};
 
-    if (!(doc = calloc( 1, sizeof( *doc ) + sizeof( *doc->ctx.rgpSignature ) ))) return NULL;
-
-    doc->hdr.magic                = DOC_MAGIC;
-    doc->hdr.status.cbSize        = sizeof( doc->hdr.status );
-    doc->hdr.status.dwErrorStatus = CRYPT_XML_STATUS_ERROR_NOT_RESOLVED;
-
-    doc->ctx.cbSize               = sizeof( doc->ctx );
-    doc->ctx.hDocCtxt             = (HCRYPTXML)doc;
-    doc->ctx.rgpSignature         = (CRYPT_XML_SIGNATURE **)(doc + 1);
+static struct xmldoc *get_doc( HCRYPTXML handle )
+{
+    struct xmldoc *doc = handle;
+    if (!doc || doc->hdr.magic != DOC_MAGIC) return NULL;
     return doc;
 }
 
-struct signature *alloc_sig( const CRYPT_XML_BLOB *blob )
+static struct signature *get_sig( HCRYPTXML handle )
+{
+    struct signature *sig = handle;
+    if (!sig || sig->hdr.magic != SIG_MAGIC) return NULL;
+    return sig;
+}
+
+static struct reference *get_ref( HCRYPTXML handle )
+{
+    struct reference *ref = handle;
+    if (!ref || ref->hdr.magic != REF_MAGIC) return NULL;
+    return ref;
+}
+
+/* growable buffers */
+
+struct strbufW
+{
+    WCHAR *str;
+    SIZE_T len;
+    SIZE_T size;
+    BOOL   error;
+};
+
+static void strbufW_append( struct strbufW *buf, const WCHAR *str, SIZE_T len )
+{
+    if (buf->error) return;
+    if (buf->len + len + 1 > buf->size)
+    {
+        SIZE_T new_size = max( buf->len + len + 1, max( 256, buf->size * 2 ) );
+        WCHAR *new_str;
+
+        if (!(new_str = realloc( buf->str, new_size * sizeof(WCHAR) )))
+        {
+            buf->error = TRUE;
+            return;
+        }
+        buf->str = new_str;
+        buf->size = new_size;
+    }
+    memcpy( buf->str + buf->len, str, len * sizeof(WCHAR) );
+    buf->len += len;
+    buf->str[buf->len] = 0;
+}
+
+static void strbufW_appendz( struct strbufW *buf, const WCHAR *str )
+{
+    strbufW_append( buf, str, wcslen( str ) );
+}
+
+/* parsing */
+
+static HRESULT append_text( struct heap *heap, struct node *parent, const WCHAR *value, UINT len )
+{
+    struct node *node = parent->last;
+    WCHAR *str;
+
+    if (node && node->type == NODE_TEXT)
+    {
+        if (!(str = heap_alloc( heap, (node->value_len + len + 1) * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
+        memcpy( str, node->value, node->value_len * sizeof(WCHAR) );
+        memcpy( str + node->value_len, value, len * sizeof(WCHAR) );
+        node->value = str;
+        node->value_len += len;
+        return S_OK;
+    }
+
+    if (!(node = heap_alloc( heap, sizeof(*node) ))) return E_OUTOFMEMORY;
+    node->type = NODE_TEXT;
+    if (!(node->value = heap_strdupW( heap, value, len ))) return E_OUTOFMEMORY;
+    node->value_len = len;
+    node->parent = parent;
+    if (parent->last) parent->last->next = node;
+    else parent->first = node;
+    parent->last = node;
+    return S_OK;
+}
+
+static struct node *append_node( struct heap *heap, struct node *parent, enum node_type type )
+{
+    struct node *node;
+
+    if (!(node = heap_alloc( heap, sizeof(*node) ))) return NULL;
+    node->type = type;
+    node->parent = parent;
+    if (parent->last) parent->last->next = node;
+    else parent->first = node;
+    parent->last = node;
+    return node;
+}
+
+static HRESULT read_element( IXmlReader *reader, struct heap *heap, struct node *node )
+{
+    const WCHAR *str;
+    UINT len, count = 0, i;
+    HRESULT hr;
+
+    if (FAILED(hr = IXmlReader_GetPrefix( reader, &str, &len ))) return hr;
+    if (!(node->prefix = heap_strdupW( heap, str, len ))) return E_OUTOFMEMORY;
+    if (FAILED(hr = IXmlReader_GetLocalName( reader, &str, &len ))) return hr;
+    if (!(node->local = heap_strdupW( heap, str, len ))) return E_OUTOFMEMORY;
+    if (FAILED(hr = IXmlReader_GetNamespaceUri( reader, &str, &len ))) return hr;
+    if (!(node->uri = heap_strdupW( heap, str, len ))) return E_OUTOFMEMORY;
+
+    if (FAILED(hr = IXmlReader_GetAttributeCount( reader, &count ))) return hr;
+    if (!count) return S_OK;
+    if (!(node->attrs = heap_alloc( heap, count * sizeof(*node->attrs) ))) return E_OUTOFMEMORY;
+
+    hr = IXmlReader_MoveToFirstAttribute( reader );
+    for (i = 0; i < count && hr == S_OK; i++)
+    {
+        struct attr *attr = &node->attrs[i];
+
+        if (FAILED(hr = IXmlReader_GetPrefix( reader, &str, &len ))) return hr;
+        if (!(attr->prefix = heap_strdupW( heap, str, len ))) return E_OUTOFMEMORY;
+        if (FAILED(hr = IXmlReader_GetLocalName( reader, &str, &len ))) return hr;
+        if (!(attr->local = heap_strdupW( heap, str, len ))) return E_OUTOFMEMORY;
+        if (FAILED(hr = IXmlReader_GetNamespaceUri( reader, &str, &len ))) return hr;
+        if (!(attr->uri = heap_strdupW( heap, str, len ))) return E_OUTOFMEMORY;
+        if (FAILED(hr = IXmlReader_GetValue( reader, &str, &len ))) return hr;
+        if (!(attr->value = heap_strdupW( heap, str, len ))) return E_OUTOFMEMORY;
+        node->attr_count++;
+        hr = IXmlReader_MoveToNextAttribute( reader );
+    }
+    if (FAILED(hr)) return hr;
+    return IXmlReader_MoveToElement( reader );
+}
+
+static HRESULT parse_document( struct heap *heap, const CRYPT_XML_BLOB *blob, struct node **ret )
+{
+    struct node *doc, *cur, *node;
+    IXmlReader *reader = NULL;
+    IStream *stream = NULL;
+    XmlNodeType type;
+    BOOL have_root = FALSE;
+    const WCHAR *str;
+    UINT len;
+    HRESULT hr;
+
+    if (!(doc = heap_alloc( heap, sizeof(*doc) ))) return E_OUTOFMEMORY;
+    doc->type = NODE_DOCUMENT;
+
+    if (!(stream = SHCreateMemStream( blob->pbData, blob->cbData ))) return E_OUTOFMEMORY;
+    if (FAILED(hr = CreateXmlReader( &IID_IXmlReader, (void **)&reader, NULL ))) goto done;
+    if (FAILED(hr = IXmlReader_SetProperty( reader, XmlReaderProperty_DtdProcessing, DtdProcessing_Prohibit ))) goto done;
+    if (FAILED(hr = IXmlReader_SetInput( reader, (IUnknown *)stream ))) goto done;
+
+    cur = doc;
+    for (;;)
+    {
+        hr = IXmlReader_Read( reader, &type );
+        if (hr != S_OK) break;
+
+        switch (type)
+        {
+        case XmlNodeType_Element:
+        {
+            BOOL empty = IXmlReader_IsEmptyElement( reader );
+
+            if (cur == doc && have_root)
+            {
+                hr = WS_E_INVALID_FORMAT;
+                goto done;
+            }
+            if (!(node = append_node( heap, cur, NODE_ELEMENT )))
+            {
+                hr = E_OUTOFMEMORY;
+                goto done;
+            }
+            if (FAILED(hr = read_element( reader, heap, node ))) goto done;
+            if (cur == doc) have_root = TRUE;
+            if (!empty) cur = node;
+            break;
+        }
+        case XmlNodeType_EndElement:
+            if (cur == doc)
+            {
+                hr = WS_E_INVALID_FORMAT;
+                goto done;
+            }
+            cur = cur->parent;
+            break;
+
+        case XmlNodeType_Text:
+        case XmlNodeType_CDATA:
+        case XmlNodeType_Whitespace:
+            if (FAILED(hr = IXmlReader_GetValue( reader, &str, &len ))) goto done;
+            if (cur == doc)
+            {
+                /* only white space may appear outside the document element */
+                if (type != XmlNodeType_Whitespace)
+                {
+                    hr = WS_E_INVALID_FORMAT;
+                    goto done;
+                }
+                break;
+            }
+            if (FAILED(hr = append_text( heap, cur, str, len ))) goto done;
+            break;
+
+        case XmlNodeType_Comment:
+        case XmlNodeType_ProcessingInstruction:
+            if (!(node = append_node( heap, cur, type == XmlNodeType_Comment ? NODE_COMMENT : NODE_PI )))
+            {
+                hr = E_OUTOFMEMORY;
+                goto done;
+            }
+            if (type == XmlNodeType_ProcessingInstruction)
+            {
+                if (FAILED(hr = IXmlReader_GetLocalName( reader, &str, &len ))) goto done;
+                if (!(node->local = heap_strdupW( heap, str, len )))
+                {
+                    hr = E_OUTOFMEMORY;
+                    goto done;
+                }
+            }
+            if (FAILED(hr = IXmlReader_GetValue( reader, &str, &len ))) goto done;
+            if (!(node->value = heap_strdupW( heap, str, len )))
+            {
+                hr = E_OUTOFMEMORY;
+                goto done;
+            }
+            node->value_len = len;
+            break;
+
+        case XmlNodeType_XmlDeclaration:
+            break;
+
+        default:
+            WARN( "unexpected node type %d\n", type );
+            hr = WS_E_INVALID_FORMAT;
+            goto done;
+        }
+    }
+
+    if (hr == S_FALSE && IXmlReader_IsEOF( reader ) && cur == doc && have_root) hr = S_OK;
+    else if (hr != E_OUTOFMEMORY)
+    {
+        WARN( "malformed document, hr %#lx\n", hr );
+        hr = WS_E_INVALID_FORMAT;
+    }
+
+done:
+    if (reader) IXmlReader_Release( reader );
+    IStream_Release( stream );
+    if (hr == S_OK) *ret = doc;
+    else if (hr != E_OUTOFMEMORY && FAILED(hr) && (hr & 0xffff0000) == 0xc00c0000) hr = WS_E_INVALID_FORMAT;
+    return hr;
+}
+
+/* canonicalization (Canonical XML 1.0 / 1.1 and Exclusive XML Canonicalization 1.0) */
+
+struct nsmap
+{
+    const WCHAR  *prefix;
+    const WCHAR  *uri;
+    struct nsmap *next;
+};
+
+struct c14n
+{
+    struct strbufW  out;
+    struct heap     tmp;
+    const struct node *apex;
+    const struct node *exclude;
+    BOOL            comments;
+    BOOL            exclusive;
+    const WCHAR   **incl_prefixes;
+    UINT            incl_count;
+};
+
+static const WCHAR *nsmap_lookup( const struct nsmap *map, const WCHAR *prefix )
+{
+    for (; map; map = map->next) if (!wcscmp( map->prefix, prefix )) return map->uri;
+    return NULL;
+}
+
+/* namespace in scope for an element of the input document */
+static const WCHAR *scope_lookup( const struct node *node, const WCHAR *prefix )
+{
+    UINT i;
+
+    if (!wcscmp( prefix, L"xml" )) return L"http://www.w3.org/XML/1998/namespace";
+    for (; node && node->type == NODE_ELEMENT; node = node->parent)
+    {
+        for (i = 0; i < node->attr_count; i++)
+            if (is_nsdecl( &node->attrs[i] ) && !wcscmp( nsdecl_prefix( &node->attrs[i] ), prefix ))
+                return node->attrs[i].value;
+    }
+    return prefix[0] ? NULL : L"";
+}
+
+static void put_escaped( struct strbufW *out, const WCHAR *str, SIZE_T len, BOOL attr )
+{
+    SIZE_T i, start = 0;
+
+    for (i = 0; i < len; i++)
+    {
+        const WCHAR *rep = NULL;
+        switch (str[i])
+        {
+        case '&':  rep = L"&amp;"; break;
+        case '<':  rep = L"&lt;"; break;
+        case '>':  if (!attr) rep = L"&gt;"; break;
+        case '"':  if (attr) rep = L"&quot;"; break;
+        case '\t': if (attr) rep = L"&#x9;"; break;
+        case '\n': if (attr) rep = L"&#xA;"; break;
+        case '\r': rep = L"&#xD;"; break;
+        }
+        if (!rep) continue;
+        strbufW_append( out, str + start, i - start );
+        strbufW_appendz( out, rep );
+        start = i + 1;
+    }
+    strbufW_append( out, str + start, len - start );
+}
+
+static void put_qname( struct strbufW *out, const WCHAR *prefix, const WCHAR *local )
+{
+    if (prefix && prefix[0])
+    {
+        strbufW_appendz( out, prefix );
+        strbufW_append( out, L":", 1 );
+    }
+    strbufW_appendz( out, local );
+}
+
+struct ns_out
+{
+    const WCHAR *prefix;
+    const WCHAR *uri;
+};
+
+static int __cdecl ns_cmp( const void *a, const void *b )
+{
+    const struct ns_out *x = a, *y = b;
+    return wcscmp( x->prefix, y->prefix );
+}
+
+static int __cdecl attr_cmp( const void *a, const void *b )
+{
+    const struct attr *x = *(const struct attr **)a, *y = *(const struct attr **)b;
+    int ret = wcscmp( x->uri, y->uri );
+    return ret ? ret : wcscmp( x->local, y->local );
+}
+
+static BOOL add_ns_candidate( struct ns_out *list, UINT *count, UINT max, const WCHAR *prefix, const WCHAR *uri )
+{
+    UINT i;
+    for (i = 0; i < *count; i++) if (!wcscmp( list[i].prefix, prefix )) return TRUE;
+    if (*count == max) return FALSE;
+    list[*count].prefix = prefix;
+    list[*count].uri = uri;
+    (*count)++;
+    return TRUE;
+}
+
+static void c14n_children( struct c14n *c, const struct node *node, const struct nsmap *rendered );
+
+static void c14n_element( struct c14n *c, const struct node *node, const struct nsmap *rendered )
+{
+    const struct attr **attrs;
+    struct ns_out *ns;
+    struct nsmap *map = (struct nsmap *)rendered;
+    const struct node *anc;
+    UINT i, ns_count = 0, attr_count = 0, ns_max, attr_max;
+
+    /* gather the candidate namespace declarations */
+    ns_max = 1;
+    for (anc = node; anc && anc->type == NODE_ELEMENT; anc = anc->parent) ns_max += anc->attr_count;
+    ns_max += c->incl_count;
+    if (!(ns = heap_alloc( &c->tmp, ns_max * sizeof(*ns) )))
+    {
+        c->out.error = TRUE;
+        return;
+    }
+
+    if (!c->exclusive)
+    {
+        /* every namespace in scope, nearest declaration wins */
+        for (anc = node; anc && anc->type == NODE_ELEMENT; anc = anc->parent)
+        {
+            for (i = 0; i < anc->attr_count; i++)
+            {
+                const struct attr *attr = &anc->attrs[i];
+                if (!is_nsdecl( attr )) continue;
+                add_ns_candidate( ns, &ns_count, ns_max, nsdecl_prefix( attr ), attr->value );
+            }
+        }
+    }
+    else
+    {
+        /* visibly utilized prefixes and the InclusiveNamespaces PrefixList */
+        const WCHAR *uri;
+
+        if ((uri = scope_lookup( node, node->prefix )))
+            add_ns_candidate( ns, &ns_count, ns_max, node->prefix, uri );
+        for (i = 0; i < node->attr_count; i++)
+        {
+            const struct attr *attr = &node->attrs[i];
+            if (is_nsdecl( attr ) || !attr->prefix[0] || !wcscmp( attr->prefix, L"xml" )) continue;
+            if ((uri = scope_lookup( node, attr->prefix )))
+                add_ns_candidate( ns, &ns_count, ns_max, attr->prefix, uri );
+        }
+        for (i = 0; i < c->incl_count; i++)
+        {
+            const WCHAR *prefix = c->incl_prefixes[i];
+            if ((uri = scope_lookup( node, prefix )) && (prefix[0] || uri[0]))
+                add_ns_candidate( ns, &ns_count, ns_max, prefix, uri );
+        }
+    }
+
+    /* drop what the nearest output ancestor already rendered */
+    for (i = 0; i < ns_count;)
+    {
+        const WCHAR *prev = nsmap_lookup( rendered, ns[i].prefix );
+        BOOL drop;
+
+        if (!wcscmp( ns[i].prefix, L"xml" )) drop = TRUE;
+        else if (!ns[i].prefix[0] && !ns[i].uri[0]) drop = !prev || !prev[0];
+        else drop = prev && !wcscmp( prev, ns[i].uri );
+        if (c->exclusive && !drop && !ns[i].prefix[0] && !ns[i].uri[0] && node->prefix[0]) drop = TRUE;
+
+        if (drop) ns[i] = ns[--ns_count];
+        else i++;
+    }
+    qsort( ns, ns_count, sizeof(*ns), ns_cmp );
+
+    /* attributes, with xml:* attributes inherited by the apex in Canonical XML 1.0 */
+    attr_max = node->attr_count;
+    if (!c->exclusive && node == c->apex)
+        for (anc = node->parent; anc && anc->type == NODE_ELEMENT; anc = anc->parent) attr_max += anc->attr_count;
+    if (!(attrs = heap_alloc( &c->tmp, max( 1, attr_max ) * sizeof(*attrs) )))
+    {
+        c->out.error = TRUE;
+        return;
+    }
+    for (i = 0; i < node->attr_count; i++)
+        if (!is_nsdecl( &node->attrs[i] )) attrs[attr_count++] = &node->attrs[i];
+    if (!c->exclusive && node == c->apex)
+    {
+        for (anc = node->parent; anc && anc->type == NODE_ELEMENT; anc = anc->parent)
+        {
+            for (i = 0; i < anc->attr_count; i++)
+            {
+                const struct attr *attr = &anc->attrs[i];
+                UINT j;
+
+                if (wcscmp( attr->prefix, L"xml" )) continue;
+                for (j = 0; j < attr_count; j++)
+                    if (!wcscmp( attrs[j]->prefix, L"xml" ) && !wcscmp( attrs[j]->local, attr->local )) break;
+                if (j == attr_count) attrs[attr_count++] = attr;
+            }
+        }
+    }
+    qsort( attrs, attr_count, sizeof(*attrs), attr_cmp );
+
+    strbufW_append( &c->out, L"<", 1 );
+    put_qname( &c->out, node->prefix, node->local );
+    for (i = 0; i < ns_count; i++)
+    {
+        struct nsmap *entry;
+
+        strbufW_appendz( &c->out, ns[i].prefix[0] ? L" xmlns:" : L" xmlns" );
+        strbufW_appendz( &c->out, ns[i].prefix );
+        strbufW_append( &c->out, L"=\"", 2 );
+        put_escaped( &c->out, ns[i].uri, wcslen( ns[i].uri ), TRUE );
+        strbufW_append( &c->out, L"\"", 1 );
+
+        if (!(entry = heap_alloc( &c->tmp, sizeof(*entry) )))
+        {
+            c->out.error = TRUE;
+            return;
+        }
+        entry->prefix = ns[i].prefix;
+        entry->uri = ns[i].uri;
+        entry->next = map;
+        map = entry;
+    }
+    for (i = 0; i < attr_count; i++)
+    {
+        strbufW_append( &c->out, L" ", 1 );
+        put_qname( &c->out, attrs[i]->prefix, attrs[i]->local );
+        strbufW_append( &c->out, L"=\"", 2 );
+        put_escaped( &c->out, attrs[i]->value, wcslen( attrs[i]->value ), TRUE );
+        strbufW_append( &c->out, L"\"", 1 );
+    }
+    strbufW_append( &c->out, L">", 1 );
+
+    c14n_children( c, node, map );
+
+    strbufW_append( &c->out, L"</", 2 );
+    put_qname( &c->out, node->prefix, node->local );
+    strbufW_append( &c->out, L">", 1 );
+}
+
+static void c14n_node( struct c14n *c, const struct node *node, const struct nsmap *rendered )
+{
+    if (node == c->exclude) return;
+
+    switch (node->type)
+    {
+    case NODE_ELEMENT:
+        c14n_element( c, node, rendered );
+        break;
+    case NODE_TEXT:
+        put_escaped( &c->out, node->value, node->value_len, FALSE );
+        break;
+    case NODE_COMMENT:
+        if (!c->comments) break;
+        strbufW_append( &c->out, L"<!--", 4 );
+        strbufW_append( &c->out, node->value, node->value_len );
+        strbufW_append( &c->out, L"-->", 3 );
+        break;
+    case NODE_PI:
+        strbufW_append( &c->out, L"<?", 2 );
+        strbufW_appendz( &c->out, node->local );
+        if (node->value_len)
+        {
+            strbufW_append( &c->out, L" ", 1 );
+            strbufW_append( &c->out, node->value, node->value_len );
+        }
+        strbufW_append( &c->out, L"?>", 2 );
+        break;
+    case NODE_DOCUMENT:
+        break;
+    }
+}
+
+static void c14n_children( struct c14n *c, const struct node *node, const struct nsmap *rendered )
+{
+    const struct node *child;
+    for (child = node->first; child; child = child->next) c14n_node( c, child, rendered );
+}
+
+static void c14n_document( struct c14n *c, const struct node *doc )
+{
+    const struct node *child;
+    BOOL after_root = FALSE;
+
+    for (child = doc->first; child; child = child->next)
+    {
+        if (child == c->exclude) continue;
+        if (child->type == NODE_COMMENT && !c->comments) continue;
+        if (child->type == NODE_ELEMENT)
+        {
+            c14n_node( c, child, NULL );
+            after_root = TRUE;
+            continue;
+        }
+        if (after_root) strbufW_append( &c->out, L"\n", 1 );
+        c14n_node( c, child, NULL );
+        if (!after_root) strbufW_append( &c->out, L"\n", 1 );
+    }
+}
+
+enum c14n_method
+{
+    C14N_UNSUPPORTED,
+    C14N_INCLUSIVE,
+    C14N_EXCLUSIVE,
+};
+
+static enum c14n_method get_c14n_method( const WCHAR *alg, BOOL *comments )
+{
+    if (!alg) return C14N_UNSUPPORTED;
+    *comments = FALSE;
+    if (!wcscmp( alg, alg_c14n ) || !wcscmp( alg, alg_c14n11 )) return C14N_INCLUSIVE;
+    if (!wcscmp( alg, alg_exc )) return C14N_EXCLUSIVE;
+    *comments = TRUE;
+    if (!wcscmp( alg, alg_c14n_c ) || !wcscmp( alg, alg_c14n11_c )) return C14N_INCLUSIVE;
+    if (!wcscmp( alg, alg_exc_c )) return C14N_EXCLUSIVE;
+    return C14N_UNSUPPORTED;
+}
+
+/* reads the InclusiveNamespaces PrefixList of an exclusive canonicalization method element */
+static HRESULT get_incl_prefixes( struct c14n *c, const struct node *method )
+{
+    const struct node *child;
+    const WCHAR *list = NULL, *p;
+    UINT count = 0;
+
+    if (!method) return S_OK;
+    for (child = first_element( method ); child; child = next_element( child ))
+    {
+        if (!wcscmp( child->local, L"InclusiveNamespaces" ) && !wcscmp( child->uri, alg_exc ))
+        {
+            list = get_attr( child, L"PrefixList" );
+            break;
+        }
+    }
+    if (!list) return S_OK;
+
+    if (!(c->incl_prefixes = heap_alloc( &c->tmp, (wcslen( list ) / 2 + 2) * sizeof(*c->incl_prefixes) )))
+        return E_OUTOFMEMORY;
+    for (p = list; *p;)
+    {
+        const WCHAR *start;
+        WCHAR *prefix;
+
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+        if (!*p) break;
+        start = p;
+        while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
+        if (!(prefix = heap_strdupW( &c->tmp, start, p - start ))) return E_OUTOFMEMORY;
+        if (!wcscmp( prefix, L"#default" )) prefix[0] = 0;
+        c->incl_prefixes[count++] = prefix;
+    }
+    c->incl_count = count;
+    return S_OK;
+}
+
+static HRESULT to_utf8( const WCHAR *str, SIZE_T len, BYTE **ret, ULONG *ret_len )
+{
+    int size = WideCharToMultiByte( CP_UTF8, 0, str, len, NULL, 0, NULL, NULL );
+
+    if (len && !size) return E_FAIL;
+    if (!(*ret = malloc( max( size, 1 ) ))) return E_OUTOFMEMORY;
+    WideCharToMultiByte( CP_UTF8, 0, str, len, (char *)*ret, size, NULL, NULL );
+    *ret_len = size;
+    return S_OK;
+}
+
+/* canonicalizes the subtree of apex (an element or the document), leaving out exclude */
+static HRESULT canonicalize( const struct node *apex, const struct node *exclude, enum c14n_method method,
+                             BOOL comments, const struct node *method_node, BYTE **ret, ULONG *ret_len )
+{
+    struct c14n c;
+    HRESULT hr;
+
+    memset( &c, 0, sizeof(c) );
+    c.apex = apex;
+    c.exclude = exclude;
+    c.comments = comments;
+    c.exclusive = (method == C14N_EXCLUSIVE);
+    if (c.exclusive && FAILED(hr = get_incl_prefixes( &c, method_node ))) goto done;
+
+    strbufW_append( &c.out, L"", 0 );
+    if (apex->type == NODE_DOCUMENT) c14n_document( &c, apex );
+    else c14n_node( &c, apex, NULL );
+
+    if (c.out.error) hr = E_OUTOFMEMORY;
+    else hr = to_utf8( c.out.str, c.out.len, ret, ret_len );
+
+done:
+    free( c.out.str );
+    heap_free_all( &c.tmp );
+    return hr;
+}
+
+/* decoding of the Signature element */
+
+static const WCHAR *get_text( struct heap *heap, const struct node *node )
+{
+    struct strbufW buf = { 0 };
+    const struct node *child;
+    WCHAR *ret;
+
+    for (child = node->first; child; child = child->next)
+        if (child->type == NODE_TEXT) strbufW_append( &buf, child->value, child->value_len );
+    if (buf.error) return NULL;
+    ret = heap_strdupW( heap, buf.str ? buf.str : L"", buf.len );
+    free( buf.str );
+    return ret;
+}
+
+static HRESULT decode_base64( struct heap *heap, const struct node *node, BYTE **data, ULONG *len )
+{
+    const WCHAR *text;
+    DWORD size = 0;
+
+    if (!(text = get_text( heap, node ))) return E_OUTOFMEMORY;
+    *data = NULL;
+    *len = 0;
+    if (!text[0]) return S_OK;
+    if (!CryptStringToBinaryW( text, 0, CRYPT_STRING_BASE64, NULL, &size, NULL, NULL ))
+        return WS_E_INVALID_FORMAT;
+    if (!(*data = heap_alloc( heap, size ))) return E_OUTOFMEMORY;
+    if (!CryptStringToBinaryW( text, 0, CRYPT_STRING_BASE64, *data, &size, NULL, NULL ))
+        return WS_E_INVALID_FORMAT;
+    *len = size;
+    return S_OK;
+}
+
+static HRESULT encode_node( struct heap *heap, const struct node *node, enum c14n_method method, BOOL comments,
+                            const struct node *method_node, CRYPT_XML_BLOB *blob )
+{
+    BYTE *data;
+    ULONG len;
+    HRESULT hr;
+
+    if (FAILED(hr = canonicalize( node, NULL, method, comments, method_node, &data, &len ))) return hr;
+    if (!(blob->pbData = heap_alloc( heap, len )))
+    {
+        free( data );
+        return E_OUTOFMEMORY;
+    }
+    memcpy( blob->pbData, data, len );
+    free( data );
+    blob->cbData = len;
+    blob->dwCharset = CRYPT_XML_CHARSET_UTF8;
+    return S_OK;
+}
+
+/* native sets cbSize for the reference algorithms only, and leaves Encoded empty */
+static HRESULT decode_algorithm( const struct node *node, CRYPT_XML_ALGORITHM *alg, BOOL set_size )
+{
+    const WCHAR *uri;
+
+    if (set_size) alg->cbSize = sizeof(*alg);
+    if (!(uri = get_attr( node, L"Algorithm" ))) return WS_E_INVALID_FORMAT;
+    alg->wszAlgorithm = uri;
+    return S_OK;
+}
+
+static HRESULT decode_reference( struct signature *sig, struct node *node, struct reference **ret )
+{
+    struct heap *heap = &sig->doc->heap;
+    struct reference *ref;
+    struct node *child, *t;
+    BYTE *data;
+    ULONG len, count;
+    HRESULT hr;
+
+    if (!(ref = heap_alloc( heap, sizeof(*ref) ))) return E_OUTOFMEMORY;
+    ref->hdr.magic = REF_MAGIC;
+    ref->hdr.status.cbSize = sizeof(ref->hdr.status);
+    ref->sig = sig;
+    ref->node = node;
+    ref->ref.cbSize = sizeof(ref->ref);
+    ref->ref.hReference = ref;
+    ref->ref.wszId = get_attr( node, L"Id" );
+    ref->ref.wszUri = get_attr( node, L"URI" );
+    ref->ref.wszType = get_attr( node, L"Type" );
+
+    child = first_element( node );
+    if (is_dsig( child, L"Transforms" ))
+    {
+        count = 0;
+        for (t = first_element( child ); t; t = next_element( t ))
+        {
+            if (!is_dsig( t, L"Transform" )) return WS_E_INVALID_FORMAT;
+            count++;
+        }
+        if (!count) return WS_E_INVALID_FORMAT;
+        if (!(ref->ref.rgTransform = heap_alloc( heap, count * sizeof(*ref->ref.rgTransform) ))) return E_OUTOFMEMORY;
+        if (!(ref->transforms = heap_alloc( heap, count * sizeof(*ref->transforms) ))) return E_OUTOFMEMORY;
+        for (t = first_element( child ); t; t = next_element( t ))
+        {
+            ref->transforms[ref->ref.cTransform] = t;
+            if (FAILED(hr = decode_algorithm( t, &ref->ref.rgTransform[ref->ref.cTransform], TRUE ))) return hr;
+            ref->ref.cTransform++;
+        }
+        child = next_element( child );
+    }
+
+    if (!is_dsig( child, L"DigestMethod" )) return WS_E_INVALID_FORMAT;
+    if (FAILED(hr = decode_algorithm( child, &ref->ref.DigestMethod, TRUE ))) return hr;
+
+    child = next_element( child );
+    if (!is_dsig( child, L"DigestValue" )) return WS_E_INVALID_FORMAT;
+    if (FAILED(hr = decode_base64( heap, child, &data, &len ))) return hr;
+    ref->ref.DigestValue.pbData = data;
+    ref->ref.DigestValue.cbData = len;
+
+    if (next_element( child )) return WS_E_INVALID_FORMAT;
+
+    *ret = ref;
+    return S_OK;
+}
+
+static HRESULT decode_signed_info( struct signature *sig, struct node *node )
+{
+    struct heap *heap = &sig->doc->heap;
+    CRYPT_XML_SIGNED_INFO *info = &sig->sig.SignedInfo;
+    struct node *child, *r;
+    enum c14n_method method;
+    BOOL comments;
+    ULONG count = 0;
+    HRESULT hr;
+
+    /* native leaves cbSize zero here */
+    info->wszId = get_attr( node, L"Id" );
+
+    child = first_element( node );
+    if (!is_dsig( child, L"CanonicalizationMethod" )) return WS_E_INVALID_FORMAT;
+    if (FAILED(hr = decode_algorithm( child, &info->Canonicalization, FALSE ))) return hr;
+    sig->c14n_node = child;
+
+    /* Encoded holds the canonical form; an unknown method fails the decode */
+    if ((method = get_c14n_method( info->Canonicalization.wszAlgorithm, &comments )) == C14N_UNSUPPORTED)
+    {
+        FIXME( "unsupported canonicalization %s\n", debugstr_w( info->Canonicalization.wszAlgorithm ) );
+        return CRYPT_XML_E_TRANSFORM;
+    }
+    if (FAILED(hr = encode_node( heap, node, method, comments, child, &info->Encoded ))) return hr;
+
+    child = next_element( child );
+    if (!is_dsig( child, L"SignatureMethod" )) return WS_E_INVALID_FORMAT;
+    if (FAILED(hr = decode_algorithm( child, &info->SignatureMethod, FALSE ))) return hr;
+
+    for (r = next_element( child ); r; r = next_element( r ))
+    {
+        if (!is_dsig( r, L"Reference" )) return WS_E_INVALID_FORMAT;
+        count++;
+    }
+    if (!count) return WS_E_INVALID_FORMAT;
+
+    if (!(info->rgpReference = heap_alloc( heap, count * sizeof(*info->rgpReference) ))) return E_OUTOFMEMORY;
+    if (!(sig->refs = heap_alloc( heap, count * sizeof(*sig->refs) ))) return E_OUTOFMEMORY;
+    for (r = next_element( child ); r; r = next_element( r ))
+    {
+        struct reference *ref;
+        if (FAILED(hr = decode_reference( sig, r, &ref ))) return hr;
+        sig->refs[info->cReference] = ref;
+        info->rgpReference[info->cReference++] = &ref->ref;
+    }
+    return S_OK;
+}
+
+static BCRYPT_KEY_HANDLE import_rsa_key( const BYTE *modulus, ULONG modulus_len, const BYTE *exponent, ULONG exponent_len )
+{
+    BCRYPT_RSAKEY_BLOB *hdr;
+    BCRYPT_ALG_HANDLE alg;
+    BCRYPT_KEY_HANDLE key = NULL;
+    ULONG size;
+    BYTE *blob;
+
+    while (modulus_len && !modulus[0]) { modulus++; modulus_len--; }
+    while (exponent_len && !exponent[0]) { exponent++; exponent_len--; }
+    if (!modulus_len || !exponent_len) return NULL;
+
+    size = sizeof(*hdr) + modulus_len + exponent_len;
+    if (!(blob = calloc( 1, size ))) return NULL;
+    hdr = (BCRYPT_RSAKEY_BLOB *)blob;
+    hdr->Magic = BCRYPT_RSAPUBLIC_MAGIC;
+    hdr->BitLength = modulus_len * 8;
+    hdr->cbPublicExp = exponent_len;
+    hdr->cbModulus = modulus_len;
+    memcpy( blob + sizeof(*hdr), exponent, exponent_len );
+    memcpy( blob + sizeof(*hdr) + exponent_len, modulus, modulus_len );
+
+    if (!BCryptOpenAlgorithmProvider( &alg, BCRYPT_RSA_ALGORITHM, NULL, 0 ))
+    {
+        if (BCryptImportKeyPair( alg, NULL, BCRYPT_RSAPUBLIC_BLOB, &key, blob, size, 0 )) key = NULL;
+        BCryptCloseAlgorithmProvider( alg, 0 );
+    }
+    free( blob );
+    return key;
+}
+
+static HRESULT decode_key_info( struct signature *sig, struct node *node )
+{
+    struct heap *heap = &sig->doc->heap;
+    CRYPT_XML_KEY_INFO *info = &sig->key_info;
+    struct node *child;
+    UINT count = 0;
+    HRESULT hr;
+
+    info->cbSize = sizeof(*info);
+    info->wszId = get_attr( node, L"Id" );
+    for (child = first_element( node ); child; child = next_element( child )) count++;
+    if (count && !(info->rgKeyInfo = heap_alloc( heap, count * sizeof(*info->rgKeyInfo) ))) return E_OUTOFMEMORY;
+
+    for (child = first_element( node ); child; child = next_element( child ))
+    {
+        CRYPT_XML_KEY_INFO_ITEM *item = &info->rgKeyInfo[info->cKeyInfo];
+
+        if (is_dsig( child, L"KeyName" ))
+        {
+            item->dwType = CRYPT_XML_KEYINFO_TYPE_KEYNAME;
+            if (!(item->wszKeyName = get_text( heap, child ))) return E_OUTOFMEMORY;
+        }
+        else if (is_dsig( child, L"KeyValue" ) && is_dsig( first_element( child ), L"RSAKeyValue" ))
+        {
+            CRYPT_XML_KEY_RSA_KEY_VALUE *rsa = &item->KeyValue.RSAKeyValue;
+            struct node *value = first_element( first_element( child ) );
+
+            item->dwType = CRYPT_XML_KEYINFO_TYPE_KEYVALUE;
+            item->KeyValue.dwType = CRYPT_XML_KEY_VALUE_TYPE_RSA;
+            if (!is_dsig( value, L"Modulus" )) return WS_E_INVALID_FORMAT;
+            if (FAILED(hr = decode_base64( heap, value, &rsa->Modulus.pbData, &rsa->Modulus.cbData ))) return hr;
+            value = next_element( value );
+            if (!is_dsig( value, L"Exponent" )) return WS_E_INVALID_FORMAT;
+            if (FAILED(hr = decode_base64( heap, value, &rsa->Exponent.pbData, &rsa->Exponent.cbData ))) return hr;
+
+            if (!sig->key)
+                sig->key = import_rsa_key( rsa->Modulus.pbData, rsa->Modulus.cbData, rsa->Exponent.pbData,
+                                           rsa->Exponent.cbData );
+        }
+        else
+        {
+            FIXME( "unsupported KeyInfo element %s\n", debugstr_w( child->local ) );
+            item->dwType = CRYPT_XML_KEYINFO_TYPE_CUSTOM;
+            if (FAILED(hr = encode_node( heap, child, C14N_INCLUSIVE, TRUE, NULL, &item->Custom ))) return hr;
+        }
+        info->cKeyInfo++;
+    }
+
+    info->hVerifyKey = sig->key;
+    sig->sig.pKeyInfo = info;
+    return S_OK;
+}
+
+static HRESULT decode_signature( struct xmldoc *doc, struct node *node, struct signature **ret )
 {
     struct signature *sig;
+    struct node *child;
+    BYTE *data;
+    ULONG len;
+    HRESULT hr;
 
-    if (!(sig = calloc( 1, sizeof( *sig ) + blob->cbData ))) return NULL;
+    if (!(sig = heap_alloc( &doc->heap, sizeof(*sig) ))) return E_OUTOFMEMORY;
+    sig->hdr.magic = SIG_MAGIC;
+    sig->hdr.status.cbSize = sizeof(sig->hdr.status);
+    sig->doc = doc;
+    sig->node = node;
+    sig->sig.cbSize = sizeof(sig->sig);
+    sig->sig.hSignature = sig;
+    sig->sig.wszId = get_attr( node, L"Id" );
+    *ret = sig;
 
-    sig->hdr.magic                 = SIG_MAGIC;
-    sig->hdr.status.cbSize         = sizeof( sig->hdr.status );
-    sig->hdr.status.dwErrorStatus  = CRYPT_XML_STATUS_ERROR_NOT_RESOLVED;
+    child = first_element( node );
+    if (!is_dsig( child, L"SignedInfo" )) return WS_E_INVALID_FORMAT;
+    sig->signed_info = child;
+    if (FAILED(hr = decode_signed_info( sig, child ))) return hr;
 
-    sig->sig.cbSize                = sizeof( sig->sig );
-    sig->sig.hSignature            = (HCRYPTXML)sig;
-    sig->sig.SignatureValue.pbData = (BYTE *)(sig + 1);
-    memcpy( sig->sig.SignatureValue.pbData, blob->pbData, blob->cbData );
-    sig->sig.SignatureValue.cbData = blob->cbData;
+    child = next_element( child );
+    if (!is_dsig( child, L"SignatureValue" )) return WS_E_INVALID_FORMAT;
+    if (FAILED(hr = decode_base64( &doc->heap, child, &data, &len ))) return hr;
+    sig->sig.SignatureValue.pbData = data;
+    sig->sig.SignatureValue.cbData = len;
 
-    sig->sig.pKeyInfo              = &sig->key_info;
-    return sig;
+    child = next_element( child );
+    if (is_dsig( child, L"KeyInfo" ))
+    {
+        if (FAILED(hr = decode_key_info( sig, child ))) return hr;
+        child = next_element( child );
+    }
+    for (; child; child = next_element( child ))
+    {
+        if (!is_dsig( child, L"Object" )) return WS_E_INVALID_FORMAT;
+        FIXME( "Object elements are not exposed\n" );
+    }
+    return S_OK;
+}
+
+static void find_signatures( const struct node *node, struct node **list, ULONG *count, ULONG max )
+{
+    const struct node *child;
+
+    for (child = node->first; child; child = child->next)
+    {
+        if (child->type != NODE_ELEMENT) continue;
+        if (is_dsig( child, L"Signature" ))
+        {
+            if (list && *count < max) list[*count] = (struct node *)child;
+            (*count)++;
+            continue;
+        }
+        find_signatures( child, list, count, max );
+    }
+}
+
+static void free_doc( struct xmldoc *doc )
+{
+    ULONG i;
+
+    for (i = 0; i < doc->ctx.cSignature; i++)
+    {
+        if (!doc->sigs[i]) continue;
+        if (doc->sigs[i]->key) BCryptDestroyKey( doc->sigs[i]->key );
+        doc->sigs[i]->hdr.magic = 0;
+        if (doc->sigs[i]->refs)
+        {
+            ULONG j;
+            for (j = 0; j < doc->sigs[i]->sig.SignedInfo.cReference; j++) doc->sigs[i]->refs[j]->hdr.magic = 0;
+        }
+    }
+    doc->hdr.magic = 0;
+    heap_free_all( &doc->heap );
+    free( doc );
+}
+
+static void init_status( struct xmldoc *doc )
+{
+    ULONG i, j;
+
+    doc->hdr.status.dwErrorStatus = doc->hdr.status.dwInfoStatus = 0;
+    for (i = 0; i < doc->ctx.cSignature; i++)
+    {
+        struct signature *sig = doc->sigs[i];
+
+        sig->hdr.status.dwErrorStatus = sig->hdr.status.dwInfoStatus = 0;
+        for (j = 0; j < sig->sig.SignedInfo.cReference; j++)
+        {
+            struct reference *ref = sig->refs[j];
+            const WCHAR *uri = ref->ref.wszUri;
+
+            ref->hdr.status.dwErrorStatus = CRYPT_XML_STATUS_ERROR_NOT_RESOLVED;
+            ref->hdr.status.dwInfoStatus = 0;
+            if (uri && (!uri[0] || uri[0] == '#')) ref->hdr.status.dwInfoStatus |= CRYPT_XML_STATUS_INTERNAL_REFERENCE;
+            sig->hdr.status.dwErrorStatus |= ref->hdr.status.dwErrorStatus;
+        }
+        doc->hdr.status.dwErrorStatus |= sig->hdr.status.dwErrorStatus;
+        doc->hdr.status.dwInfoStatus |= sig->hdr.status.dwInfoStatus;
+    }
 }
 
 HRESULT WINAPI CryptXmlOpenToDecode( const CRYPT_XML_TRANSFORM_CHAIN_CONFIG *config, DWORD flags,
                                      const CRYPT_XML_PROPERTY *property, ULONG property_count,
                                      const CRYPT_XML_BLOB *blob, HCRYPTXML *handle )
 {
+    struct node **nodes = NULL;
     struct xmldoc *doc;
-    struct signature *sig;
+    ULONG i, count = 0, total;
+    HRESULT hr;
 
-    FIXME( "config %p, flags %lx, property %p, property_count %lu, blob %p, handle %p stub!\n",
-            config, flags, property, property_count, blob, handle );
+    TRACE( "config %p, flags %lx, property %p, property_count %lu, blob %p, handle %p\n",
+           config, flags, property, property_count, blob, handle );
 
-    if (!blob || !handle) return E_INVALIDARG;
+    if (!blob || !handle || !blob->cbData) return E_INVALIDARG;
+    if (config) FIXME( "custom transforms not supported\n" );
+    if (property_count) FIXME( "properties not supported\n" );
+    *handle = NULL;
 
-    if (!(sig = alloc_sig( blob ))) return E_OUTOFMEMORY;
-    if (!(doc = alloc_doc()))
+    if (!(doc = calloc( 1, sizeof(*doc) ))) return E_OUTOFMEMORY;
+    doc->hdr.magic = DOC_MAGIC;
+    doc->hdr.status.cbSize = sizeof(doc->hdr.status);
+    doc->ctx.cbSize = sizeof(doc->ctx);
+    doc->ctx.hDocCtxt = doc;
+
+    if (FAILED(hr = parse_document( &doc->heap, blob, &doc->root ))) goto failed;
+
+    find_signatures( doc->root, NULL, &count, 0 );
+    if (count)
     {
-        free( sig );
-        return E_OUTOFMEMORY;
+        if (!(nodes = calloc( count, sizeof(*nodes) )) ||
+            !(doc->sigs = heap_alloc( &doc->heap, count * sizeof(*doc->sigs) )) ||
+            !(doc->ctx.rgpSignature = heap_alloc( &doc->heap, count * sizeof(*doc->ctx.rgpSignature) )))
+        {
+            hr = E_OUTOFMEMORY;
+            goto failed;
+        }
+        total = count;
+        count = 0;
+        find_signatures( doc->root, nodes, &count, total );
     }
 
-    doc->ctx.cSignature      = 1;
-    doc->ctx.rgpSignature[0] = &sig->sig;
-    sig->doc = doc;
+    for (i = 0; i < count; i++)
+    {
+        hr = decode_signature( doc, nodes[i], &doc->sigs[i] );
+        if (doc->sigs[i]) doc->ctx.cSignature = i + 1;
+        if (FAILED(hr)) goto failed;
+        doc->ctx.rgpSignature[i] = &doc->sigs[i]->sig;
+    }
+    free( nodes );
 
-    *handle = (HCRYPTXML)doc;
+    init_status( doc );
+    *handle = doc;
     return S_OK;
+
+failed:
+    free( nodes );
+    free_doc( doc );
+    return hr;
 }
 
 HRESULT WINAPI CryptXmlClose( HCRYPTXML handle )
 {
-    struct object *obj = (struct object *)handle;
+    struct xmldoc *doc;
 
     TRACE( "handle %p\n", handle );
 
-    if (!obj) return E_INVALIDARG;
+    if (!handle) return E_INVALIDARG;
+    if (get_sig( handle ) || get_ref( handle )) return S_FALSE;
+    if (!(doc = get_doc( handle ))) return CRYPT_XML_E_HANDLE;
 
-    switch (obj->magic)
-    {
-    case DOC_MAGIC:
-    {
-        struct xmldoc *doc = (struct xmldoc *)obj;
-        const CRYPT_XML_SIGNATURE *sig = doc->ctx.rgpSignature[0];
-        struct signature *sig_obj = CONTAINING_RECORD( sig, struct signature, sig );
-
-        free( sig_obj );
-        break;
-    }
-    case SIG_MAGIC:
-        return S_FALSE;
-    default:
-        FIXME( "unhandled object magic %lx\n", obj->magic );
-        return E_NOTIMPL;
-    }
-
-    free( obj );
+    free_doc( doc );
     return S_OK;
 }
 
 HRESULT WINAPI CryptXmlGetDocContext( HCRYPTXML handle, const CRYPT_XML_DOC_CTXT **ctx )
 {
-    struct xmldoc *doc = (struct xmldoc *)handle;
+    struct xmldoc *doc;
 
     TRACE( "handle %p, ctx %p\n", handle, ctx );
 
-    if (!doc || !ctx) return E_INVALIDARG;
-    if (doc->hdr.magic != DOC_MAGIC)
+    if (!handle || !ctx) return E_INVALIDARG;
+    if (!(doc = get_doc( handle )))
     {
         *ctx = NULL;
         return CRYPT_XML_E_HANDLE;
@@ -162,12 +1317,12 @@ HRESULT WINAPI CryptXmlGetDocContext( HCRYPTXML handle, const CRYPT_XML_DOC_CTXT
 
 HRESULT WINAPI CryptXmlGetSignature( HCRYPTXML handle, const CRYPT_XML_SIGNATURE **ret_sig )
 {
-    struct signature *sig = (struct signature *)handle;
+    struct signature *sig;
 
     TRACE( "handle %p, ret_sig %p\n", handle, ret_sig );
 
-    if (!sig || !ret_sig) return E_INVALIDARG;
-    if (sig->hdr.magic != SIG_MAGIC)
+    if (!handle || !ret_sig) return E_INVALIDARG;
+    if (!(sig = get_sig( handle )))
     {
         *ret_sig = NULL;
         return CRYPT_XML_E_HANDLE;
@@ -179,11 +1334,12 @@ HRESULT WINAPI CryptXmlGetSignature( HCRYPTXML handle, const CRYPT_XML_SIGNATURE
 
 HRESULT WINAPI CryptXmlGetStatus( HCRYPTXML handle, CRYPT_XML_STATUS *status )
 {
-    struct object *obj = (struct object *)handle;
+    struct object *obj = handle;
 
     TRACE( "handle %p, status %p\n", handle, status );
 
     if (!obj || !status) return E_INVALIDARG;
+    if (!get_doc( handle ) && !get_sig( handle ) && !get_ref( handle )) return CRYPT_XML_E_HANDLE;
 
     *status = obj->status;
     return S_OK;
@@ -191,12 +1347,12 @@ HRESULT WINAPI CryptXmlGetStatus( HCRYPTXML handle, CRYPT_XML_STATUS *status )
 
 HRESULT WINAPI CryptXmlVerifySignature( HCRYPTXML handle, BCRYPT_KEY_HANDLE key, DWORD flags )
 {
-    struct signature *sig = (struct signature *)handle;
+    struct signature *sig;
 
     FIXME( "handle %p, key %p, flags %lx stub!\n", handle, key, flags );
 
-    if (!sig) return E_INVALIDARG;
-    if (sig->hdr.magic != SIG_MAGIC) return CRYPT_XML_E_HANDLE;
+    if (!handle) return E_INVALIDARG;
+    if (!(sig = get_sig( handle ))) return CRYPT_XML_E_HANDLE;
 
     sig->hdr.status.dwErrorStatus = sig->doc->hdr.status.dwErrorStatus = CRYPT_XML_STATUS_NO_ERROR;
     sig->hdr.status.dwInfoStatus  = sig->doc->hdr.status.dwInfoStatus  = CRYPT_XML_STATUS_SIGNATURE_VALID;

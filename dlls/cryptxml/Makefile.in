@@ -1,5 +1,6 @@
 MODULE    = cryptxml.dll
 IMPORTLIB = cryptxml
+IMPORTS   = bcrypt crypt32 shlwapi xmllite
 
 SOURCES = \
 	cryptxml.c

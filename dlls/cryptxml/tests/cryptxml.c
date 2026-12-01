@@ -90,9 +90,7 @@ static void test_verify_signature(void)
     blob.cbData = strlen((const char *)signature) - 1;
     blob.pbData = (BYTE *)signature;
     hr = CryptXmlOpenToDecode( NULL, 0, NULL, 0, &blob, &handle );
-    todo_wine
     ok( hr == WS_E_INVALID_FORMAT, "got hr %#lx.\n", hr );
-    todo_wine
     ok( handle == NULL, "got handle %p.\n", handle );
 
     hr = CryptXmlClose( NULL );
