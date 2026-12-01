@@ -522,6 +522,88 @@ static const char rv_c14n10_base_tamper[] =
     "soZSIVSjYyOhC24Dy2Cxy9sFBke0XD47pp8M=</ds:SignatureValue></ds:Signature></r>"
     ;
 
+static const char rv_exc_default[] =
+    "<r><a xmlns=\"urn:good\" Id=\"a\"><p:b xmlns:p=\"urn:p\" type=\"Thing\"></p:b></a><ds:Signature xmlns:ds=\"ht"
+    "tp://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3"
+    ".org/TR/2001/REC-xml-c14n-20010315\"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http:"
+    "//www.w3.org/2001/04/xmldsig-more#rsa-sha256\"></ds:SignatureMethod><ds:Reference URI=\"#a\"><ds:Transf"
+    "orms><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"><ec:InclusiveNamespaces xmlns"
+    ":ec=\"http://www.w3.org/2001/10/xml-exc-c14n#\" PrefixList=\"#default\"></ec:InclusiveNamespaces></ds:Tr"
+    "ansform></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:Di"
+    "gestMethod><ds:DigestValue>PH4xytIRPrtvkFEsEWi3PELSVF7jVYIlkR4FRVpGvmA=</ds:DigestValue></ds:Referen"
+    "ce></ds:SignedInfo><ds:SignatureValue>URCud5xLWaUGVurSweG2pQ4axRqYlUdtmVx/nHJ1OQAVzJb2TKzwrElihOZIKo"
+    "lbf6Sho1OsfRZYVhyA8tvlMU8JWNTd2GCF7AU3Ff70Qi/c0k5hSbdJJGIhNkLZC4+uhQ/5t8YwpCZMOTZf5r3XtHLTnRRLqsCHsF"
+    "JbMFDjQlc=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_exc_default_tamper[] =
+    "<r><a xmlns=\"urn:good\" Id=\"a\"><p:b xmlns=\"\" xmlns:p=\"urn:p\" type=\"Thing\"></p:b></a><ds:Signature xml"
+    "ns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http"
+    "://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:CanonicalizationMethod><ds:SignatureMethod Algorit"
+    "hm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"></ds:SignatureMethod><ds:Reference URI=\"#a\"><"
+    "ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"><ec:InclusiveNamespa"
+    "ces xmlns:ec=\"http://www.w3.org/2001/10/xml-exc-c14n#\" PrefixList=\"#default\"></ec:InclusiveNamespace"
+    "s></ds:Transform></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256"
+    "\"></ds:DigestMethod><ds:DigestValue>PH4xytIRPrtvkFEsEWi3PELSVF7jVYIlkR4FRVpGvmA=</ds:DigestValue></d"
+    "s:Reference></ds:SignedInfo><ds:SignatureValue>URCud5xLWaUGVurSweG2pQ4axRqYlUdtmVx/nHJ1OQAVzJb2TKzwr"
+    "ElihOZIKolbf6Sho1OsfRZYVhyA8tvlMU8JWNTd2GCF7AU3Ff70Qi/c0k5hSbdJJGIhNkLZC4+uhQ/5t8YwpCZMOTZf5r3XtHLTn"
+    "RRLqsCHsFJbMFDjQlc=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_exc_prefix_p[] =
+    "<r><a xmlns:p=\"urn:p\" Id=\"a\">t</a><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:Si"
+    "gnedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds"
+    ":CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sh"
+    "a256\"></ds:SignatureMethod><ds:Reference URI=\"#a\"><ds:Transforms><ds:Transform Algorithm=\"http://www"
+    ".w3.org/2001/10/xml-exc-c14n#\"><ec:InclusiveNamespaces xmlns:ec=\"http://www.w3.org/2001/10/xml-exc-c"
+    "14n#\" PrefixList=\"p\"></ec:InclusiveNamespaces></ds:Transform></ds:Transforms><ds:DigestMethod Algori"
+    "thm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>qwhw2JOyG50iqKntP4jT"
+    "NUXRKktlh/HgUf2rIXI28tU=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>CL+aCig8U"
+    "JksoBWbM/POUYaAJYFyjKqXguG4qXuv3MBsXemu7pKe7oAGp214ncYjNFpI4VGohM1cRkSrnGV/9mA5Yr6H6GV6emyBbG1YIDbfH"
+    "He5ee7Qt8WMa9ZtWKvufocICo53U/G2g2vKNb0gp/ofVXGnUuawwpR4zTXfT/w=</ds:SignatureValue></ds:Signature></"
+    "r>"
+    ;
+
+static const char rv_exc_child_other[] =
+    "<r><a xmlns:p=\"urn:p\" Id=\"a\">t</a><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:Si"
+    "gnedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds"
+    ":CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sh"
+    "a256\"></ds:SignatureMethod><ds:Reference URI=\"#a\"><ds:Transforms><ds:Transform Algorithm=\"http://www"
+    ".w3.org/2001/10/xml-exc-c14n#\"><foo></foo></ds:Transform></ds:Transforms><ds:DigestMethod Algorithm="
+    "\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>5coJg6l6u7vDuYmvRnxKPI89"
+    "tZ+h3/nB9hYVSMLFwIQ=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>xV0AIuFfIWneq"
+    "nYLmIYwTyX05LIdU5KV/uZaPDDw0JVvpL6EpYJfwsPFupLvSy2XDPvUl+TO9G68/o9nUB+bDDwjogi1WPCruUETO3xp/yrUxnqG1"
+    "C0GKYCR1mS81/T42QfJk813TyYD8zarAaMslqDJJsWB9jkYnKDfy97HsHU=</ds:SignatureValue></ds:Signature></r>"
+    ;
+
+static const char rv_si_default_ignored[] =
+    "<r xmlns=\"urn:good\"><Data Id=\"d\">x</Data><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\""
+    "><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"><ec:I"
+    "nclusiveNamespaces xmlns:ec=\"http://www.w3.org/2001/10/xml-exc-c14n#\" PrefixList=\"#default\"></ec:Inc"
+    "lusiveNamespaces></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/0"
+    "4/xmldsig-more#rsa-sha256\"></ds:SignatureMethod><ds:Reference URI=\"#d\"><ds:Transforms><ds:Transform "
+    "Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"></ds:Transform></ds:Transforms><ds:DigestMethod "
+    "Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>TOu44lKFB5L5VI"
+    "HQk2Gs+FfUmyPSHW9XaqRExC8KRWw=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>woY"
+    "nL8vFhdwQhzcCi4zWfATjQ9DZHl5HTGxW9NenyWvX3x1BuDBr/lX5wBQNgWqfiFlnwVvjU8askh1Cw/fD6A+bwRWV6bEyrFZ+nGS"
+    "4jg00oDle/q8KXj8k6oScnD4g+KW5ksVzkrfbThXODMGSoDVfK6RnQL2zEMbQev0FNNA=</ds:SignatureValue></ds:Signat"
+    "ure></r>"
+    ;
+
+static const char rv_si_default_honoured[] =
+    "<r xmlns=\"urn:good\"><Data Id=\"d\">x</Data><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\""
+    "><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"><ec:I"
+    "nclusiveNamespaces xmlns:ec=\"http://www.w3.org/2001/10/xml-exc-c14n#\" PrefixList=\"#default\"></ec:Inc"
+    "lusiveNamespaces></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/0"
+    "4/xmldsig-more#rsa-sha256\"></ds:SignatureMethod><ds:Reference URI=\"#d\"><ds:Transforms><ds:Transform "
+    "Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"></ds:Transform></ds:Transforms><ds:DigestMethod "
+    "Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod><ds:DigestValue>TOu44lKFB5L5VI"
+    "HQk2Gs+FfUmyPSHW9XaqRExC8KRWw=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>AwC"
+    "IjRibKEKOlmLnBsme2dx/TlaAK3wlzg99b87tdOSCyCSd+y0Nxu93tonYuJzoqZQTmLsfccSuL8Gq9EG7I04t0lp+ALGTfaDn4l4"
+    "ajnjuV4atdAC/i0ICFwGQH2MUIcET26hHJR/ZURfuWrS6yB9CiuZY7GBQEXfN6zom1BE=</ds:SignatureValue></ds:Signat"
+    "ure></r>"
+    ;
+
 static void test_verify_signature(void)
 {
     static const BYTE signature[] =
@@ -1084,6 +1166,34 @@ static void test_c14n11(void)
     CryptXmlClose( keydoc );
 }
 
+static void test_exclusive_prefix_list(void)
+{
+    BCRYPT_KEY_HANDLE key;
+    HCRYPTXML keydoc;
+
+    keydoc = open_rsa_key( &key );
+
+    /* a reference's exclusive canonicalization with parameters is refused, so PrefixList="#default" and a reset of
+     * the default namespace added after signing (exclusive_default_namespace_reset_tamper) are never valid */
+    check_single( rv_exc_default, S_OK, key, NULL, CRYPT_XML_E_TRANSFORM, 0, SIG_VALID, 0,
+                  INTERNAL | CRYPT_XML_STATUS_DIGESTING, 0 );
+    check_single( rv_exc_default_tamper, S_OK, key, NULL, CRYPT_XML_E_TRANSFORM, 0, SIG_VALID, 0,
+                  INTERNAL | CRYPT_XML_STATUS_DIGESTING, 0 );
+    check_single( rv_exc_prefix_p, S_OK, key, NULL, CRYPT_XML_E_TRANSFORM, 0, SIG_VALID, 0,
+                  INTERNAL | CRYPT_XML_STATUS_DIGESTING, 0 );
+    check_single( rv_exc_child_other, S_OK, key, NULL, CRYPT_XML_E_TRANSFORM, 0, SIG_VALID, 0,
+                  INTERNAL | CRYPT_XML_STATUS_DIGESTING, 0 );
+
+    /* SignedInfo's own method ignores a PrefixList: signed without the #default declaration it is valid,
+     * signed with it not */
+    check_single( rv_si_default_ignored, S_OK, key, NULL, S_OK, 0, SIG_VALID | DIGEST_VALID, 0,
+                  INTERNAL | DIGEST_VALID, 0 );
+    check_single( rv_si_default_honoured, S_OK, key, NULL, CRYPT_XML_E_VERIFY_FAILED, SIG_INVALID | NOT_RESOLVED, 0,
+                  NOT_RESOLVED, INTERNAL, 0 );
+
+    CryptXmlClose( keydoc );
+}
+
 START_TEST(cryptxml)
 {
     test_verify_signature();
@@ -1092,4 +1202,5 @@ START_TEST(cryptxml)
     test_handles();
     test_identifiers();
     test_c14n11();
+    test_exclusive_prefix_list();
 }

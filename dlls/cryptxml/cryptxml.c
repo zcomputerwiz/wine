@@ -196,7 +196,6 @@ struct signature
     struct xmldoc       *doc;
     struct node         *node;
     struct node         *signed_info;
-    struct node         *c14n_node;
     struct reference   **refs;
     BCRYPT_KEY_HANDLE    key;
     BYTE                *hmac_secret;
@@ -495,8 +494,6 @@ struct c14n
     const struct node *exclude;
     BOOL            comments;
     BOOL            exclusive;
-    const WCHAR   **incl_prefixes;
-    UINT            incl_count;
 };
 
 static const WCHAR *nsmap_lookup( const struct nsmap *map, const WCHAR *prefix )
@@ -598,7 +595,6 @@ static void c14n_element( struct c14n *c, const struct node *node, const struct 
     /* gather the candidate namespace declarations */
     ns_max = 1;
     for (anc = node; anc && anc->type == NODE_ELEMENT; anc = anc->parent) ns_max += anc->attr_count;
-    ns_max += c->incl_count;
     if (!(ns = heap_alloc( &c->tmp, ns_max * sizeof(*ns) )))
     {
         c->out.error = TRUE;
@@ -620,7 +616,7 @@ static void c14n_element( struct c14n *c, const struct node *node, const struct 
     }
     else
     {
-        /* visibly utilized prefixes and the InclusiveNamespaces PrefixList */
+        /* visibly utilized prefixes */
         const WCHAR *uri;
 
         if ((uri = scope_lookup( node, node->prefix )))
@@ -631,12 +627,6 @@ static void c14n_element( struct c14n *c, const struct node *node, const struct 
             if (is_nsdecl( attr ) || !attr->prefix[0] || !wcscmp( attr->prefix, L"xml" )) continue;
             if ((uri = scope_lookup( node, attr->prefix )))
                 add_ns_candidate( ns, &ns_count, ns_max, attr->prefix, uri );
-        }
-        for (i = 0; i < c->incl_count; i++)
-        {
-            const WCHAR *prefix = c->incl_prefixes[i];
-            if ((uri = scope_lookup( node, prefix )) && (prefix[0] || uri[0]))
-                add_ns_candidate( ns, &ns_count, ns_max, prefix, uri );
         }
     }
 
@@ -649,7 +639,6 @@ static void c14n_element( struct c14n *c, const struct node *node, const struct 
         if (!wcscmp( ns[i].prefix, L"xml" )) drop = TRUE;
         else if (!ns[i].prefix[0] && !ns[i].uri[0]) drop = !prev || !prev[0];
         else drop = prev && !wcscmp( prev, ns[i].uri );
-        if (c->exclusive && !drop && !ns[i].prefix[0] && !ns[i].uri[0] && node->prefix[0]) drop = TRUE;
 
         if (drop) ns[i] = ns[--ns_count];
         else i++;
@@ -805,43 +794,6 @@ static enum c14n_method get_c14n_method( const WCHAR *alg, BOOL *comments )
     return C14N_UNSUPPORTED;
 }
 
-/* reads the InclusiveNamespaces PrefixList of an exclusive canonicalization method element */
-static HRESULT get_incl_prefixes( struct c14n *c, const struct node *method )
-{
-    const struct node *child;
-    const WCHAR *list = NULL, *p;
-    UINT count = 0;
-
-    if (!method) return S_OK;
-    for (child = first_element( method ); child; child = next_element( child ))
-    {
-        if (!wcscmp( child->local, L"InclusiveNamespaces" ) && !wcscmp( child->uri, alg_exc ))
-        {
-            list = get_attr( child, L"PrefixList" );
-            break;
-        }
-    }
-    if (!list) return S_OK;
-
-    if (!(c->incl_prefixes = heap_alloc( &c->tmp, (wcslen( list ) / 2 + 2) * sizeof(*c->incl_prefixes) )))
-        return E_OUTOFMEMORY;
-    for (p = list; *p;)
-    {
-        const WCHAR *start;
-        WCHAR *prefix;
-
-        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
-        if (!*p) break;
-        start = p;
-        while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
-        if (!(prefix = heap_strdupW( &c->tmp, start, p - start ))) return E_OUTOFMEMORY;
-        if (!wcscmp( prefix, L"#default" )) prefix[0] = 0;
-        c->incl_prefixes[count++] = prefix;
-    }
-    c->incl_count = count;
-    return S_OK;
-}
-
 static HRESULT to_utf8( const WCHAR *str, SIZE_T len, BYTE **ret, ULONG *ret_len )
 {
     int size = WideCharToMultiByte( CP_UTF8, 0, str, len, NULL, 0, NULL, NULL );
@@ -853,9 +805,11 @@ static HRESULT to_utf8( const WCHAR *str, SIZE_T len, BYTE **ret, ULONG *ret_len
     return S_OK;
 }
 
-/* canonicalizes the subtree of apex (an element or the document), leaving out exclude */
+/* Canonicalizes the subtree of apex (an element or the document), leaving out exclude. Exclusive canonicalization
+ * has no InclusiveNamespaces PrefixList: native ignores one on SignedInfo's method and refuses a transform that
+ * has one. */
 static HRESULT canonicalize( const struct node *apex, const struct node *exclude, enum c14n_method method,
-                             BOOL comments, const struct node *method_node, BYTE **ret, ULONG *ret_len )
+                             BOOL comments, BYTE **ret, ULONG *ret_len )
 {
     struct c14n c;
     HRESULT hr;
@@ -865,7 +819,6 @@ static HRESULT canonicalize( const struct node *apex, const struct node *exclude
     c.exclude = exclude;
     c.comments = comments;
     c.exclusive = (method == C14N_EXCLUSIVE);
-    if (c.exclusive && FAILED(hr = get_incl_prefixes( &c, method_node ))) goto done;
 
     strbufW_append( &c.out, L"", 0 );
     if (apex->type == NODE_DOCUMENT) c14n_document( &c, apex );
@@ -874,7 +827,6 @@ static HRESULT canonicalize( const struct node *apex, const struct node *exclude
     if (c.out.error) hr = E_OUTOFMEMORY;
     else hr = to_utf8( c.out.str, c.out.len, ret, ret_len );
 
-done:
     free( c.out.str );
     heap_free_all( &c.tmp );
     return hr;
@@ -997,13 +949,13 @@ static HRESULT decode_base64( struct heap *heap, const struct node *node, BYTE *
 }
 
 static HRESULT encode_node( struct heap *heap, const struct node *node, enum c14n_method method, BOOL comments,
-                            const struct node *method_node, CRYPT_XML_BLOB *blob )
+                            CRYPT_XML_BLOB *blob )
 {
     BYTE *data;
     ULONG len;
     HRESULT hr;
 
-    if (FAILED(hr = canonicalize( node, NULL, method, comments, method_node, &data, &len ))) return hr;
+    if (FAILED(hr = canonicalize( node, NULL, method, comments, &data, &len ))) return hr;
     if (!(blob->pbData = heap_alloc( heap, len )))
     {
         free( data );
@@ -1099,7 +1051,6 @@ static HRESULT decode_signed_info( struct signature *sig, struct node *node )
     child = first_element( node );
     if (!is_dsig( child, L"CanonicalizationMethod" )) return WS_E_INVALID_FORMAT;
     if (FAILED(hr = decode_algorithm( child, &info->Canonicalization, FALSE ))) return hr;
-    sig->c14n_node = child;
 
     /* Encoded holds the canonical form; an unknown method fails the decode */
     if ((method = get_c14n_method( info->Canonicalization.wszAlgorithm, &comments )) == C14N_UNSUPPORTED)
@@ -1107,7 +1058,7 @@ static HRESULT decode_signed_info( struct signature *sig, struct node *node )
         FIXME( "unsupported canonicalization %s\n", debugstr_w( info->Canonicalization.wszAlgorithm ) );
         return CRYPT_XML_E_TRANSFORM;
     }
-    if (FAILED(hr = encode_node( heap, node, method, comments, child, &info->Encoded ))) return hr;
+    if (FAILED(hr = encode_node( heap, node, method, comments, &info->Encoded ))) return hr;
 
     child = next_element( child );
     if (!is_dsig( child, L"SignatureMethod" )) return WS_E_INVALID_FORMAT;
@@ -1206,7 +1157,7 @@ static HRESULT decode_key_info( struct signature *sig, struct node *node )
         {
             FIXME( "unsupported KeyInfo element %s\n", debugstr_w( child->local ) );
             item->dwType = CRYPT_XML_KEYINFO_TYPE_CUSTOM;
-            if (FAILED(hr = encode_node( heap, child, C14N_INCLUSIVE, TRUE, NULL, &item->Custom ))) return hr;
+            if (FAILED(hr = encode_node( heap, child, C14N_INCLUSIVE, TRUE, &item->Custom ))) return hr;
         }
         info->cKeyInfo++;
     }
@@ -1658,8 +1609,15 @@ static DWORD process_transforms( struct reference *ref, struct ref_data *data )
         else if ((method = get_c14n_method( alg, &comments )) != C14N_UNSUPPORTED)
         {
             if (data->octets) return CRYPT_XML_STATUS_ERROR_NOT_SUPPORTED_TRANSFORM;
+            if (method == C14N_EXCLUSIVE && first_element( ref->transforms[i] ))
+            {
+                /* parameters (an InclusiveNamespaces PrefixList) are refused once digesting began, like native */
+                FIXME( "exclusive canonicalization with parameters not supported\n" );
+                ref->hdr.status.dwInfoStatus |= CRYPT_XML_STATUS_DIGESTING;
+                return CRYPT_XML_STATUS_ERROR_NOT_SUPPORTED_TRANSFORM;
+            }
             if (FAILED(canonicalize( data->apex, data->exclude, method, comments && data->comments,
-                                     ref->transforms[i], &data->octets, &data->len )))
+                                     &data->octets, &data->len )))
                 return CRYPT_XML_STATUS_ERROR_NOT_SUPPORTED_TRANSFORM;
         }
         else if (!wcscmp( alg, alg_base64 ))
@@ -1694,7 +1652,7 @@ static DWORD process_transforms( struct reference *ref, struct ref_data *data )
     }
 
     if (!data->octets &&
-        FAILED(canonicalize( data->apex, data->exclude, C14N_INCLUSIVE, FALSE, NULL, &data->octets, &data->len )))
+        FAILED(canonicalize( data->apex, data->exclude, C14N_INCLUSIVE, FALSE, &data->octets, &data->len )))
         return CRYPT_XML_STATUS_ERROR_NOT_SUPPORTED_TRANSFORM;
     return 0;
 }
@@ -1783,7 +1741,7 @@ static HRESULT verify_signature_value( struct signature *sig, BCRYPT_KEY_HANDLE 
         return CRYPT_XML_E_ALGORITHM;
     }
 
-    if (FAILED(canonicalize( sig->signed_info, NULL, method, comments, sig->c14n_node, &data, &len )))
+    if (FAILED(canonicalize( sig->signed_info, NULL, method, comments, &data, &len )))
         return E_OUTOFMEMORY;
 
     switch (alg->type)
