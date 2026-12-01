@@ -3,4 +3,5 @@ IMPORTLIB = cryptxml
 IMPORTS   = bcrypt crypt32 shlwapi xmllite
 
 SOURCES = \
+	c14n.c \
 	cryptxml.c
