@@ -37,6 +37,13 @@ WINE_DEFAULT_DEBUG_CHANNEL(cryptxml);
 #define SIG_MAGIC 0x5349474e
 #define REF_MAGIC 0x52454646
 
+/* native's default limits: elements nested more deeply or with more attributes fail the decode with
+ * WS_E_QUOTA_EXCEEDED, more signatures than CRYPT_XML_PROPERTY_MAX_SIGNATURES with
+ * CRYPT_XML_E_TOO_MANY_SIGNATURES */
+#define MAX_DEPTH          31
+#define MAX_ATTRIBUTES     128
+#define DEFAULT_MAX_SIGNATURES 16
+
 static const WCHAR ns_dsig[]      = L"http://www.w3.org/2000/09/xmldsig#";
 static const WCHAR ns_xml[]       = L"http://www.w3.org/XML/1998/namespace";
 static const WCHAR alg_c14n[]     = L"http://www.w3.org/TR/2001/REC-xml-c14n-20010315";
@@ -53,12 +60,25 @@ struct heap
     void  **ptrs;
     SIZE_T  count;
     SIZE_T  size;
+    SIZE_T  limit;      /* CRYPT_XML_PROPERTY_MAX_HEAP_SIZE, 0 for none */
+    SIZE_T  used;
+    BOOL    exceeded;
 };
 
-static void *heap_alloc( struct heap *heap, SIZE_T size )
+/* Allocations counted against the heap limit. Like native, the document's text is not counted. */
+static void *heap_alloc_ex( struct heap *heap, SIZE_T size, BOOL counted )
 {
     void *ret;
 
+    if (counted && heap->limit)
+    {
+        if (size > heap->limit - heap->used)
+        {
+            heap->exceeded = TRUE;
+            return NULL;
+        }
+        heap->used += size;
+    }
     if (heap->count == heap->size)
     {
         SIZE_T new_size = max( 64, heap->size * 2 );
@@ -71,6 +91,11 @@ static void *heap_alloc( struct heap *heap, SIZE_T size )
     if (!(ret = calloc( 1, size ? size : 1 ))) return NULL;
     heap->ptrs[heap->count++] = ret;
     return ret;
+}
+
+static void *heap_alloc( struct heap *heap, SIZE_T size )
+{
+    return heap_alloc_ex( heap, size, TRUE );
 }
 
 static void heap_free_all( struct heap *heap )
@@ -297,11 +322,14 @@ static struct node *append_node( struct heap *heap, struct node *parent, enum no
 static HRESULT flush_text( struct heap *heap, struct node *parent, struct strbufW *text )
 {
     struct node *node;
+    WCHAR *str;
 
     if (text->error) return E_OUTOFMEMORY;
     if (!text->len) return S_OK;
     if (!(node = append_node( heap, parent, NODE_TEXT ))) return E_OUTOFMEMORY;
-    if (!(node->value = heap_strdupW( heap, text->str, text->len ))) return E_OUTOFMEMORY;
+    if (!(str = heap_alloc_ex( heap, (text->len + 1) * sizeof(WCHAR), FALSE ))) return E_OUTOFMEMORY;
+    memcpy( str, text->str, text->len * sizeof(WCHAR) );
+    node->value = str;
     node->value_len = text->len;
     text->len = 0;
     return S_OK;
@@ -321,6 +349,7 @@ static HRESULT read_element( IXmlReader *reader, struct heap *heap, struct node 
     if (!(node->uri = heap_strdupW( heap, str, len ))) return E_OUTOFMEMORY;
 
     if (FAILED(hr = IXmlReader_GetAttributeCount( reader, &count ))) return hr;
+    if (count > MAX_ATTRIBUTES) return WS_E_QUOTA_EXCEEDED;
     if (!count) return S_OK;
     if (!(node->attrs = heap_alloc( heap, count * sizeof(*node->attrs) ))) return E_OUTOFMEMORY;
 
@@ -353,7 +382,7 @@ static HRESULT parse_document( struct heap *heap, const CRYPT_XML_BLOB *blob, st
     XmlNodeType type;
     BOOL have_root = FALSE;
     const WCHAR *str;
-    UINT len;
+    UINT len, depth = 0;
     HRESULT hr;
 
     if (!(doc = heap_alloc( heap, sizeof(*doc) ))) return E_OUTOFMEMORY;
@@ -385,6 +414,11 @@ static HRESULT parse_document( struct heap *heap, const CRYPT_XML_BLOB *blob, st
                 hr = WS_E_INVALID_FORMAT;
                 goto done;
             }
+            if (depth == MAX_DEPTH)
+            {
+                hr = WS_E_QUOTA_EXCEEDED;
+                goto done;
+            }
             if (!(node = append_node( heap, cur, NODE_ELEMENT )))
             {
                 hr = E_OUTOFMEMORY;
@@ -392,7 +426,11 @@ static HRESULT parse_document( struct heap *heap, const CRYPT_XML_BLOB *blob, st
             }
             if (FAILED(hr = read_element( reader, heap, node ))) goto done;
             if (cur == doc) have_root = TRUE;
-            if (!empty) cur = node;
+            if (!empty)
+            {
+                cur = node;
+                depth++;
+            }
             break;
         }
         case XmlNodeType_EndElement:
@@ -402,6 +440,7 @@ static HRESULT parse_document( struct heap *heap, const CRYPT_XML_BLOB *blob, st
                 goto done;
             }
             cur = cur->parent;
+            depth--;
             break;
 
         case XmlNodeType_Text:
@@ -484,7 +523,6 @@ struct nsmap
 struct c14n
 {
     struct strbufW  out;
-    struct heap     tmp;
     const struct node *apex;
     const struct node *exclude;
     BOOL            comments;
@@ -579,27 +617,35 @@ static BOOL add_ns_candidate( struct ns_out *list, UINT *count, UINT max, const 
 
 static void c14n_children( struct c14n *c, const struct node *node, const struct nsmap *rendered );
 
+static UINT count_nsdecls( const struct node *node )
+{
+    UINT i, count = 0;
+    for (i = 0; i < node->attr_count; i++) if (is_nsdecl( &node->attrs[i] )) count++;
+    return count;
+}
+
+/* Scratch storage is sized from what the element can render and released with the element. In Canonical XML
+ * every element but the apex can only add its own declarations, since its parent rendered all others. */
 static void c14n_element( struct c14n *c, const struct node *node, const struct nsmap *rendered )
 {
-    const struct attr **attrs;
-    struct ns_out *ns;
-    struct nsmap *map = (struct nsmap *)rendered;
+    const struct attr **attrs = NULL;
+    struct ns_out *ns = NULL;
+    struct nsmap *entries = NULL;
+    const struct nsmap *map = rendered;
     const struct node *anc;
-    UINT i, ns_count = 0, attr_count = 0, ns_max, attr_max;
+    UINT i, ns_count = 0, attr_count = 0, ns_max = 0, attr_max;
 
     /* gather the candidate namespace declarations */
-    ns_max = 1;
-    for (anc = node; anc && anc->type == NODE_ELEMENT; anc = anc->parent) ns_max += anc->attr_count;
-    if (!(ns = heap_alloc( &c->tmp, ns_max * sizeof(*ns) )))
-    {
-        c->out.error = TRUE;
-        return;
-    }
+    if (c->exclusive) ns_max = 1 + node->attr_count;
+    else if (node == c->apex)
+        for (anc = node; anc && anc->type == NODE_ELEMENT; anc = anc->parent) ns_max += count_nsdecls( anc );
+    else ns_max = count_nsdecls( node );
+    if (ns_max && !(ns = malloc( ns_max * sizeof(*ns) ))) goto oom;
 
     if (!c->exclusive)
     {
-        /* every namespace in scope, nearest declaration wins */
-        for (anc = node; anc && anc->type == NODE_ELEMENT; anc = anc->parent)
+        /* the namespaces in scope, nearest declaration first */
+        for (anc = node; anc && anc->type == NODE_ELEMENT; anc = (node == c->apex) ? anc->parent : NULL)
         {
             for (i = 0; i < anc->attr_count; i++)
             {
@@ -638,17 +684,17 @@ static void c14n_element( struct c14n *c, const struct node *node, const struct 
         if (drop) ns[i] = ns[--ns_count];
         else i++;
     }
-    qsort( ns, ns_count, sizeof(*ns), ns_cmp );
+    if (ns_count) qsort( ns, ns_count, sizeof(*ns), ns_cmp );
 
     /* attributes, with xml:* attributes inherited by the apex in Canonical XML 1.0 */
     attr_max = node->attr_count;
     if (!c->exclusive && node == c->apex)
-        for (anc = node->parent; anc && anc->type == NODE_ELEMENT; anc = anc->parent) attr_max += anc->attr_count;
-    if (!(attrs = heap_alloc( &c->tmp, max( 1, attr_max ) * sizeof(*attrs) )))
     {
-        c->out.error = TRUE;
-        return;
+        for (anc = node->parent; anc && anc->type == NODE_ELEMENT; anc = anc->parent)
+            for (i = 0; i < anc->attr_count; i++)
+                if (!wcscmp( anc->attrs[i].prefix, L"xml" )) attr_max++;
     }
+    if (attr_max && !(attrs = malloc( attr_max * sizeof(*attrs) ))) goto oom;
     for (i = 0; i < node->attr_count; i++)
         if (!is_nsdecl( &node->attrs[i] )) attrs[attr_count++] = &node->attrs[i];
     if (!c->exclusive && node == c->apex)
@@ -667,29 +713,24 @@ static void c14n_element( struct c14n *c, const struct node *node, const struct 
             }
         }
     }
-    qsort( attrs, attr_count, sizeof(*attrs), attr_cmp );
+    if (attr_count) qsort( attrs, attr_count, sizeof(*attrs), attr_cmp );
+
+    if (ns_count && !(entries = malloc( ns_count * sizeof(*entries) ))) goto oom;
 
     strbufW_append( &c->out, L"<", 1 );
     put_qname( &c->out, node->prefix, node->local );
     for (i = 0; i < ns_count; i++)
     {
-        struct nsmap *entry;
-
         strbufW_appendz( &c->out, ns[i].prefix[0] ? L" xmlns:" : L" xmlns" );
         strbufW_appendz( &c->out, ns[i].prefix );
         strbufW_append( &c->out, L"=\"", 2 );
         put_escaped( &c->out, ns[i].uri, wcslen( ns[i].uri ), TRUE );
         strbufW_append( &c->out, L"\"", 1 );
 
-        if (!(entry = heap_alloc( &c->tmp, sizeof(*entry) )))
-        {
-            c->out.error = TRUE;
-            return;
-        }
-        entry->prefix = ns[i].prefix;
-        entry->uri = ns[i].uri;
-        entry->next = map;
-        map = entry;
+        entries[i].prefix = ns[i].prefix;
+        entries[i].uri = ns[i].uri;
+        entries[i].next = (struct nsmap *)map;
+        map = &entries[i];
     }
     for (i = 0; i < attr_count; i++)
     {
@@ -700,12 +741,21 @@ static void c14n_element( struct c14n *c, const struct node *node, const struct 
         strbufW_append( &c->out, L"\"", 1 );
     }
     strbufW_append( &c->out, L">", 1 );
+    free( attrs );
+    free( ns );
 
     c14n_children( c, node, map );
+    free( entries );
 
     strbufW_append( &c->out, L"</", 2 );
     put_qname( &c->out, node->prefix, node->local );
     strbufW_append( &c->out, L">", 1 );
+    return;
+
+oom:
+    free( attrs );
+    free( ns );
+    c->out.error = TRUE;
 }
 
 static void c14n_node( struct c14n *c, const struct node *node, const struct nsmap *rendered )
@@ -823,7 +873,6 @@ static HRESULT canonicalize( const struct node *apex, const struct node *exclude
     else hr = to_utf8( c.out.str, c.out.len, ret, ret_len );
 
     free( c.out.str );
-    heap_free_all( &c.tmp );
     return hr;
 }
 
@@ -1363,7 +1412,7 @@ HRESULT WINAPI CryptXmlOpenToDecode( const CRYPT_XML_TRANSFORM_CHAIN_CONFIG *con
 {
     struct node **nodes = NULL;
     struct xmldoc *doc;
-    ULONG i, count = 0, total;
+    ULONG i, count = 0, total, max_sigs = DEFAULT_MAX_SIGNATURES, heap_limit = 0;
     HRESULT hr;
 
     TRACE( "config %p, flags %lx, property %p, property_count %lu, blob %p, handle %p\n",
@@ -1371,7 +1420,18 @@ HRESULT WINAPI CryptXmlOpenToDecode( const CRYPT_XML_TRANSFORM_CHAIN_CONFIG *con
 
     if (!blob || !handle || !blob->cbData) return E_INVALIDARG;
     if (config) FIXME( "custom transforms not supported\n" );
-    if (property_count) FIXME( "properties not supported\n" );
+
+    /* like native, a value of the wrong size and unknown properties are ignored */
+    for (i = 0; i < property_count; i++)
+    {
+        const CRYPT_XML_PROPERTY *prop = &property[i];
+
+        if (prop->dwPropId == CRYPT_XML_PROPERTY_MAX_HEAP_SIZE && prop->cbValue == sizeof(ULONG) && prop->pvValue)
+            heap_limit = *(const ULONG *)prop->pvValue;
+        else if (prop->dwPropId == CRYPT_XML_PROPERTY_MAX_SIGNATURES && prop->cbValue == sizeof(ULONG) && prop->pvValue)
+            max_sigs = *(const ULONG *)prop->pvValue;
+        else FIXME( "property %u ignored\n", prop->dwPropId );
+    }
     *handle = NULL;
 
     if (!(doc = calloc( 1, sizeof(*doc) ))) return E_OUTOFMEMORY;
@@ -1379,11 +1439,18 @@ HRESULT WINAPI CryptXmlOpenToDecode( const CRYPT_XML_TRANSFORM_CHAIN_CONFIG *con
     doc->hdr.status.cbSize = sizeof(doc->hdr.status);
     doc->ctx.cbSize = sizeof(doc->ctx);
     doc->ctx.hDocCtxt = doc;
+    doc->heap.limit = heap_limit;
 
     if (FAILED(hr = parse_document( &doc->heap, blob, &doc->root ))) goto failed;
     if (FAILED(hr = index_ids( doc ))) goto failed;
 
     find_signatures( doc->root, NULL, &count, 0 );
+    if (count > max_sigs)
+    {
+        WARN( "%lu signatures, at most %lu allowed\n", count, max_sigs );
+        hr = CRYPT_XML_E_TOO_MANY_SIGNATURES;
+        goto failed;
+    }
     if (count)
     {
         if (!(nodes = calloc( count, sizeof(*nodes) )) ||
@@ -1412,6 +1479,7 @@ HRESULT WINAPI CryptXmlOpenToDecode( const CRYPT_XML_TRANSFORM_CHAIN_CONFIG *con
     return S_OK;
 
 failed:
+    if (doc->heap.exceeded) hr = WS_E_QUOTA_EXCEEDED;
     free( nodes );
     free_doc( doc );
     return hr;
