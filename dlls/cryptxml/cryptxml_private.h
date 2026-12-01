@@ -20,6 +20,9 @@
 #ifndef __WINE_CRYPTXML_PRIVATE_H
 #define __WINE_CRYPTXML_PRIVATE_H
 
+#include <limits.h>
+#include <stdint.h>
+
 /* document tree */
 
 enum node_type
@@ -91,6 +94,9 @@ static inline const WCHAR *get_attr( const struct node *node, const WCHAR *local
 }
 
 /* growable buffers */
+
+/* at most this many characters: a canonical form must convert to UTF-8 with int lengths, whole */
+#define MAX_STRBUF_LEN (INT_MAX / 3)
 
 struct strbufW
 {

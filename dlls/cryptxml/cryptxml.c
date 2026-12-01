@@ -81,6 +81,7 @@ static void *heap_alloc_ex( struct heap *heap, SIZE_T size, BOOL counted )
         SIZE_T new_size = max( 64, heap->size * 2 );
         void **new_ptrs;
 
+        if (new_size > SIZE_MAX / sizeof(*new_ptrs)) return NULL;
         if (!(new_ptrs = realloc( heap->ptrs, new_size * sizeof(*new_ptrs) ))) return NULL;
         heap->ptrs = new_ptrs;
         heap->size = new_size;
@@ -93,6 +94,16 @@ static void *heap_alloc_ex( struct heap *heap, SIZE_T size, BOOL counted )
 static void *heap_alloc( struct heap *heap, SIZE_T size )
 {
     return heap_alloc_ex( heap, size, TRUE );
+}
+
+static void *heap_alloc_array( struct heap *heap, SIZE_T count, SIZE_T size )
+{
+    if (size && count > SIZE_MAX / size)
+    {
+        heap->exceeded = TRUE;
+        return NULL;
+    }
+    return heap_alloc_ex( heap, count * size, TRUE );
 }
 
 static void heap_free_all( struct heap *heap )
@@ -109,7 +120,7 @@ static WCHAR *heap_strdupW( struct heap *heap, const WCHAR *str, UINT len )
     WCHAR *ret;
 
     if (!str) return NULL;
-    if (!(ret = heap_alloc( heap, (len + 1) * sizeof(WCHAR) ))) return NULL;
+    if (!(ret = heap_alloc_array( heap, (SIZE_T)len + 1, sizeof(WCHAR) ))) return NULL;
     memcpy( ret, str, len * sizeof(WCHAR) );
     ret[len] = 0;
     return ret;
@@ -221,6 +232,7 @@ static HRESULT flush_text( struct heap *heap, struct node *parent, struct strbuf
     if (text->error) return E_OUTOFMEMORY;
     if (!text->len) return S_OK;
     if (!(node = append_node( heap, parent, NODE_TEXT ))) return E_OUTOFMEMORY;
+    /* the buffer keeps text->len below MAX_STRBUF_LEN, so this cannot wrap */
     if (!(str = heap_alloc_ex( heap, (text->len + 1) * sizeof(WCHAR), FALSE ))) return E_OUTOFMEMORY;
     memcpy( str, text->str, text->len * sizeof(WCHAR) );
     node->value = str;
@@ -245,7 +257,7 @@ static HRESULT read_element( IXmlReader *reader, struct heap *heap, struct node 
     if (FAILED(hr = IXmlReader_GetAttributeCount( reader, &count ))) return hr;
     if (count > MAX_ATTRIBUTES) return WS_E_QUOTA_EXCEEDED;
     if (!count) return S_OK;
-    if (!(node->attrs = heap_alloc( heap, count * sizeof(*node->attrs) ))) return E_OUTOFMEMORY;
+    if (!(node->attrs = heap_alloc_array( heap, count, sizeof(*node->attrs) ))) return E_OUTOFMEMORY;
 
     hr = IXmlReader_MoveToFirstAttribute( reader );
     for (i = 0; i < count && hr == S_OK; i++)
@@ -582,8 +594,8 @@ static HRESULT decode_reference( struct signature *sig, struct node *node, struc
             count++;
         }
         if (!count) return WS_E_INVALID_FORMAT;
-        if (!(ref->ref.rgTransform = heap_alloc( heap, count * sizeof(*ref->ref.rgTransform) ))) return E_OUTOFMEMORY;
-        if (!(ref->transforms = heap_alloc( heap, count * sizeof(*ref->transforms) ))) return E_OUTOFMEMORY;
+        if (!(ref->ref.rgTransform = heap_alloc_array( heap, count, sizeof(*ref->ref.rgTransform) ))) return E_OUTOFMEMORY;
+        if (!(ref->transforms = heap_alloc_array( heap, count, sizeof(*ref->transforms) ))) return E_OUTOFMEMORY;
         for (t = first_element( child ); t; t = next_element( t ))
         {
             ref->transforms[ref->ref.cTransform] = t;
@@ -644,8 +656,8 @@ static HRESULT decode_signed_info( struct signature *sig, struct node *node )
     }
     if (!count) return WS_E_INVALID_FORMAT;
 
-    if (!(info->rgpReference = heap_alloc( heap, count * sizeof(*info->rgpReference) ))) return E_OUTOFMEMORY;
-    if (!(sig->refs = heap_alloc( heap, count * sizeof(*sig->refs) ))) return E_OUTOFMEMORY;
+    if (!(info->rgpReference = heap_alloc_array( heap, count, sizeof(*info->rgpReference) ))) return E_OUTOFMEMORY;
+    if (!(sig->refs = heap_alloc_array( heap, count, sizeof(*sig->refs) ))) return E_OUTOFMEMORY;
     for (r = next_element( child ); r; r = next_element( r ))
     {
         struct reference *ref;
@@ -698,7 +710,7 @@ static HRESULT decode_key_info( struct signature *sig, struct node *node )
     info->cbSize = sizeof(*info);
     info->wszId = get_attr( node, L"Id" );
     for (child = first_element( node ); child; child = next_element( child )) count++;
-    if (count && !(info->rgKeyInfo = heap_alloc( heap, count * sizeof(*info->rgKeyInfo) ))) return E_OUTOFMEMORY;
+    if (count && !(info->rgKeyInfo = heap_alloc_array( heap, count, sizeof(*info->rgKeyInfo) ))) return E_OUTOFMEMORY;
 
     for (child = first_element( node ); child; child = next_element( child ))
     {
@@ -832,7 +844,7 @@ static HRESULT index_ids( struct xmldoc *doc )
 
     collect_ids( doc->root, NULL, &count );
     if (!count) return S_OK;
-    if (!(ids = heap_alloc( &doc->heap, count * sizeof(*ids) ))) return E_OUTOFMEMORY;
+    if (!(ids = heap_alloc_array( &doc->heap, count, sizeof(*ids) ))) return E_OUTOFMEMORY;
     count = 0;
     collect_ids( doc->root, ids, &count );
     qsort( ids, count, sizeof(*ids), id_cmp );
@@ -989,8 +1001,8 @@ HRESULT WINAPI CryptXmlOpenToDecode( const CRYPT_XML_TRANSFORM_CHAIN_CONFIG *con
     if (count)
     {
         if (!(nodes = calloc( count, sizeof(*nodes) )) ||
-            !(doc->sigs = heap_alloc( &doc->heap, count * sizeof(*doc->sigs) )) ||
-            !(doc->ctx.rgpSignature = heap_alloc( &doc->heap, count * sizeof(*doc->ctx.rgpSignature) )))
+            !(doc->sigs = heap_alloc_array( &doc->heap, count, sizeof(*doc->sigs) )) ||
+            !(doc->ctx.rgpSignature = heap_alloc_array( &doc->heap, count, sizeof(*doc->ctx.rgpSignature) )))
         {
             hr = E_OUTOFMEMORY;
             goto failed;
@@ -1249,7 +1261,7 @@ static BOOL resolve_uri( const struct xmldoc *doc, const WCHAR *uri, struct ref_
         len = wcslen( uri );
         if ((quote != '\'' && quote != '"') || len < 4 || uri[len - 3] != quote || wcscmp( uri + len - 2, L"))" ))
             return FALSE;
-        if (!(id = malloc( (len - 3) * sizeof(WCHAR) ))) return FALSE;
+        if (!(id = calloc( len - 3, sizeof(WCHAR) ))) return FALSE;
         memcpy( id, uri + 1, (len - 4) * sizeof(WCHAR) );
         id[len - 4] = 0;
         data->comments = TRUE;

@@ -35,9 +35,15 @@ static const WCHAR alg_exc_c[]    = L"http://www.w3.org/2001/10/xml-exc-c14n#Wit
 void strbufW_append( struct strbufW *buf, const WCHAR *str, SIZE_T len )
 {
     if (buf->error) return;
+    /* buf->len never exceeds MAX_STRBUF_LEN, so neither the sums nor the byte sizes below can wrap */
+    if (len > MAX_STRBUF_LEN - buf->len)
+    {
+        buf->error = TRUE;
+        return;
+    }
     if (buf->len + len + 1 > buf->size)
     {
-        SIZE_T new_size = max( buf->len + len + 1, max( 256, buf->size * 2 ) );
+        SIZE_T new_size = max( buf->len + len + 1, min( max( 256, buf->size * 2 ), MAX_STRBUF_LEN + 1 ) );
         WCHAR *new_str;
 
         if (!(new_str = realloc( buf->str, new_size * sizeof(WCHAR) )))
@@ -185,7 +191,7 @@ static void c14n_element( struct c14n *c, const struct node *node, const struct 
     else if (node == c->apex)
         for (anc = node; anc && anc->type == NODE_ELEMENT; anc = anc->parent) ns_max += count_nsdecls( anc );
     else ns_max = count_nsdecls( node );
-    if (ns_max && !(ns = malloc( ns_max * sizeof(*ns) ))) goto oom;
+    if (ns_max && !(ns = calloc( ns_max, sizeof(*ns) ))) goto oom;
 
     if (!c->exclusive)
     {
@@ -239,7 +245,7 @@ static void c14n_element( struct c14n *c, const struct node *node, const struct 
             for (i = 0; i < anc->attr_count; i++)
                 if (!wcscmp( anc->attrs[i].prefix, L"xml" )) attr_max++;
     }
-    if (attr_max && !(attrs = malloc( attr_max * sizeof(*attrs) ))) goto oom;
+    if (attr_max && !(attrs = calloc( attr_max, sizeof(*attrs) ))) goto oom;
     for (i = 0; i < node->attr_count; i++)
         if (!is_nsdecl( &node->attrs[i] )) attrs[attr_count++] = &node->attrs[i];
     if (!c->exclusive && node == c->apex)
@@ -260,7 +266,7 @@ static void c14n_element( struct c14n *c, const struct node *node, const struct 
     }
     if (attr_count) qsort( attrs, attr_count, sizeof(*attrs), attr_cmp );
 
-    if (ns_count && !(entries = malloc( ns_count * sizeof(*entries) ))) goto oom;
+    if (ns_count && !(entries = calloc( ns_count, sizeof(*entries) ))) goto oom;
 
     strbufW_append( &c->out, L"<", 1 );
     put_qname( &c->out, node->prefix, node->local );
@@ -377,13 +383,17 @@ enum c14n_method get_c14n_method( const WCHAR *alg, BOOL *comments )
     return C14N_UNSUPPORTED;
 }
 
+/* MAX_STRBUF_LEN keeps the length and the UTF-8 size (3 bytes per WCHAR at most) within an int, so the whole
+ * text is converted, never a prefix */
 static HRESULT to_utf8( const WCHAR *str, SIZE_T len, BYTE **ret, ULONG *ret_len )
 {
-    int size = WideCharToMultiByte( CP_UTF8, 0, str, len, NULL, 0, NULL, NULL );
+    int size;
 
-    if (len && !size) return E_FAIL;
+    if (len > MAX_STRBUF_LEN) return E_OUTOFMEMORY;
+    size = WideCharToMultiByte( CP_UTF8, 0, str, (int)len, NULL, 0, NULL, NULL );
+    if (len && size <= 0) return E_FAIL;
     if (!(*ret = malloc( max( size, 1 ) ))) return E_OUTOFMEMORY;
-    WideCharToMultiByte( CP_UTF8, 0, str, len, (char *)*ret, size, NULL, NULL );
+    WideCharToMultiByte( CP_UTF8, 0, str, (int)len, (char *)*ret, size, NULL, NULL );
     *ret_len = size;
     return S_OK;
 }

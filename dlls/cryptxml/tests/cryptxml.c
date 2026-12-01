@@ -1777,6 +1777,97 @@ static void test_hmac_output_length(void)
                   0, NOT_RESOLVED, INTERNAL, 0 );
 }
 
+static void hash_data( const WCHAR *alg_id, const char *secret, const void *data, ULONG len, BYTE *hash )
+{
+    BCRYPT_ALG_HANDLE alg;
+    BCRYPT_HASH_HANDLE handle;
+    NTSTATUS status;
+
+    status = BCryptOpenAlgorithmProvider( &alg, alg_id, NULL, secret ? BCRYPT_ALG_HANDLE_HMAC_FLAG : 0 );
+    ok( !status, "got %#lx.\n", status );
+    status = BCryptCreateHash( alg, &handle, NULL, 0, (UCHAR *)secret, secret ? strlen( secret ) : 0, 0 );
+    ok( !status, "got %#lx.\n", status );
+    status = BCryptHashData( handle, (UCHAR *)data, len, 0 );
+    ok( !status, "got %#lx.\n", status );
+    status = BCryptFinishHash( handle, hash, 32, 0 );
+    ok( !status, "got %#lx.\n", status );
+    BCryptDestroyHash( handle );
+    BCryptCloseAlgorithmProvider( alg, 0 );
+}
+
+static char *base64( const BYTE *data, ULONG len, char *out )
+{
+    static const char table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    char *p = out;
+    ULONG i;
+
+    for (i = 0; i < len; i += 3)
+    {
+        DWORD v = data[i] << 16 | (i + 1 < len ? data[i + 1] << 8 : 0) | (i + 2 < len ? data[i + 2] : 0);
+        *p++ = table[v >> 18];
+        *p++ = table[(v >> 12) & 63];
+        *p++ = i + 1 < len ? table[(v >> 6) & 63] : '=';
+        *p++ = i + 2 < len ? table[v & 63] : '=';
+    }
+    *p = 0;
+    return out;
+}
+
+/* Builds <r>DATA<Signature/></r>, signed with HMAC-SHA256 ("secret") over a reference to #d, whose canonical
+ * form is CANONICAL. The test makes large documents this way. */
+static char *make_hmac_doc( const char *data, const char *canonical )
+{
+    static const char si_start[] = "<ds:SignedInfo xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">";
+    static const char si_body[] =
+        "<ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\">"
+        "</ds:CanonicalizationMethod>"
+        "<ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#hmac-sha256\"></ds:SignatureMethod>"
+        "<ds:Reference URI=\"#d\"><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\">"
+        "</ds:DigestMethod><ds:DigestValue>%s</ds:DigestValue></ds:Reference></ds:SignedInfo>";
+    char digest64[64], value64[64], body[1024], signed_info[1024], *doc;
+    BYTE hash[32];
+
+    hash_data( BCRYPT_SHA256_ALGORITHM, NULL, canonical, strlen( canonical ), hash );
+    sprintf( body, si_body, base64( hash, 32, digest64 ) );
+    sprintf( signed_info, "%s%s", si_start, body );
+    hash_data( BCRYPT_SHA256_ALGORITHM, "secret", signed_info, strlen( signed_info ), hash );
+    base64( hash, 32, value64 );
+
+    doc = malloc( strlen( data ) + 1024 );
+    sprintf( doc, "<r>%s<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo>%s"
+             "<ds:SignatureValue>%s</ds:SignatureValue></ds:Signature></r>", data, body, value64 );
+    return doc;
+}
+
+static void test_large_canonical_forms(void)
+{
+    unsigned int count = 4 << 20;
+    char *data, *canonical, *doc, *p;
+    unsigned int i;
+
+    /* each '>' becomes "&gt;" in the canonical form: 4 Mi characters grow to 16 Mi, through many buffer
+     * growths and one UTF-8 conversion, and the digest covers all of it */
+    data = malloc( count + 32 );
+    canonical = malloc( count * 4 + 32 );
+    p = data + sprintf( data, "<Data Id=\"d\">" );
+    memset( p, '>', count );
+    strcpy( p + count, "</Data>" );
+    p = canonical + sprintf( canonical, "<Data Id=\"d\">" );
+    for (i = 0; i < count; i++, p += 4) memcpy( p, "&gt;", 4 );
+    strcpy( p, "</Data>" );
+
+    doc = make_hmac_doc( data, canonical );
+    check_single( doc, S_OK, NULL, "secret", S_OK, 0, SIG_VALID | DIGEST_VALID, 0, INTERNAL | DIGEST_VALID, 0 );
+    /* the last character counts as much as the first */
+    p = strstr( doc, "</Data>" );
+    p[-1] = 'x';
+    check_single( doc, S_OK, NULL, "secret", S_OK, DIGEST_INVALID, SIG_VALID, DIGEST_INVALID, INTERNAL, 0 );
+    free( doc );
+
+    free( canonical );
+    free( data );
+}
+
 START_TEST(cryptxml)
 {
     test_verify_signature();
@@ -1791,4 +1882,5 @@ START_TEST(cryptxml)
     test_limits();
     test_concurrency();
     test_hmac_output_length();
+    test_large_canonical_forms();
 }
