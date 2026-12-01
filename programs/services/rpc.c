@@ -83,8 +83,9 @@ static BOOL access_checks_enforced(void)
     HKEY key;
     LONG ret;
 
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Wine\\Elevation", 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key))
-        return FALSE;
+    /* only a missing key is "unset": any other failure keeps the checks on, as in ntdll */
+    if ((ret = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Wine\\Elevation", 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key)))
+        return ret != ERROR_FILE_NOT_FOUND;
     ret = RegQueryValueExW(key, L"Helper", NULL, &type, (BYTE *)buffer, &size);
     RegCloseKey(key);
     if (ret == ERROR_FILE_NOT_FOUND) return FALSE;
