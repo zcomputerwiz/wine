@@ -1086,8 +1086,28 @@ UINT msi_create_empty_local_file( LPWSTR path, LPCWSTR suffix )
             GetLastError() != ERROR_SHARING_VIOLATION)
             return ERROR_FUNCTION_FAILED;
     }
+    /* every name taken: never hand out an existing file, which the caller would overwrite */
+    if (i == 0x10000) return ERROR_FUNCTION_FAILED;
 
     return ERROR_SUCCESS;
+}
+
+/* do A and B name the same file (full paths, ignoring case)? */
+static BOOL is_same_path( const WCHAR *a, const WCHAR *b )
+{
+    WCHAR full_a[MAX_PATH], full_b[MAX_PATH];
+    DWORD len_a = GetFullPathNameW( a, MAX_PATH, full_a, NULL ), len_b = GetFullPathNameW( b, MAX_PATH, full_b, NULL );
+
+    return len_a && len_a < MAX_PATH && len_b && len_b < MAX_PATH && !wcsicmp( full_a, full_b );
+}
+
+/* a copy of a read-only file is read-only: clear that, so that it can be opened for writing or deleted */
+static void clear_readonly( const WCHAR *path )
+{
+    DWORD attr = GetFileAttributesW( path );
+
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_READONLY))
+        SetFileAttributesW( path, attr & ~FILE_ATTRIBUTE_READONLY );
 }
 
 static enum platform parse_platform( const WCHAR *str )
@@ -1538,8 +1558,6 @@ UINT MSI_OpenPackageW(LPCWSTR szPackage, DWORD dwOptions, MSIPACKAGE **pPackage)
         r = get_local_package( db, localfile );
         if (r != ERROR_SUCCESS || GetFileAttributesW( localfile ) == INVALID_FILE_ATTRIBUTES)
         {
-            DWORD localfile_attr;
-
             r = msi_create_empty_local_file( localfile, L".msi" );
             if (r != ERROR_SUCCESS)
             {
@@ -1557,22 +1575,19 @@ UINT MSI_OpenPackageW(LPCWSTR szPackage, DWORD dwOptions, MSIPACKAGE **pPackage)
                 return r;
             }
             delete_on_close = TRUE;
+            /* Remove read-only bit, we are opening it with write access in MSI_OpenDatabaseW below (and a refused
+             * copy has to be deletable). */
+            clear_readonly( localfile );
             if (!msi_copy_is_frozen_file( file, localfile ))
             {
                 DeleteFileW( localfile );
                 msiobj_release( &db->hdr );
                 return ERROR_FILE_CORRUPT;
             }
-
-            /* Remove read-only bit, we are opening it with write access in MSI_OpenDatabaseW below. */
-            localfile_attr = GetFileAttributesW( localfile );
-            if (localfile_attr & FILE_ATTRIBUTE_READONLY)
-                SetFileAttributesW( localfile, localfile_attr & ~FILE_ATTRIBUTE_READONLY);
         }
-        else if (dwOptions & WINE_OPENPACKAGEFLAGS_RECACHE)
+        else if ((dwOptions & WINE_OPENPACKAGEFLAGS_RECACHE) && !is_same_path( file, localfile ))
         {
             WCHAR tmpfile[MAX_PATH];
-            DWORD attr;
 
             /* the cached package is replaced only by a copy that passed the broker's check: a refused copy must not
              * stay in the cache, where the next maintenance run would use it (B63) */
@@ -1589,15 +1604,13 @@ UINT MSI_OpenPackageW(LPCWSTR szPackage, DWORD dwOptions, MSIPACKAGE **pPackage)
                 msiobj_release( &db->hdr );
                 return r;
             }
+            clear_readonly( tmpfile );
             if (!msi_copy_is_frozen_file( file, tmpfile ))
             {
                 DeleteFileW( tmpfile );
                 msiobj_release( &db->hdr );
                 return ERROR_FILE_CORRUPT;
             }
-            attr = GetFileAttributesW( tmpfile );
-            if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_READONLY))
-                SetFileAttributesW( tmpfile, attr & ~FILE_ATTRIBUTE_READONLY );
             if (!MoveFileExW( tmpfile, localfile, MOVEFILE_REPLACE_EXISTING ))
             {
                 r = GetLastError();
