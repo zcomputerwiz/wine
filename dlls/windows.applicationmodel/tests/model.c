@@ -248,6 +248,7 @@ static HRESULT test_register_package( IPackageManager *manager, IPackage **out )
     IIterable_Package *packages;
     IStorageItem *storage_item;
     IDeploymentResult *result;
+    IPackageManager2 *manager2;
     IIterator_Package *iter;
     IUriRuntimeClass *uri;
     HRESULT hr, async_hr;
@@ -282,6 +283,15 @@ static HRESULT test_register_package( IPackageManager *manager, IPackage **out )
     /* DeploymentOptions_DevelopmentMode is invalid for AddPackageAsync */
     hr = IPackageManager_AddPackageAsync( manager, uri, NULL, DeploymentOptions_DevelopmentMode, &operation );
     ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
+    /* and for staging (every install and stage call refuses it; only the registration calls accept it) */
+    hr = IPackageManager_QueryInterface( manager, &IID_IPackageManager2, (void **)&manager2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (hr == S_OK)
+    {
+        hr = IPackageManager2_StagePackageWithOptionsAsync( manager2, uri, NULL, DeploymentOptions_DevelopmentMode, &operation );
+        ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
+        IPackageManager2_Release( manager2 );
+    }
 
     operation = NULL;
     hr = IPackageManager_RegisterPackageAsync( manager, uri, NULL, DeploymentOptions_DevelopmentMode, &operation );
