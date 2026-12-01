@@ -1513,6 +1513,13 @@ UINT MSI_OpenPackageW(LPCWSTR szPackage, DWORD dwOptions, MSIPACKAGE **pPackage)
     {
         WCHAR *package_code = NULL;
 
+        /* an msiexec the broker started: a package it did not freeze is not downloaded or read at all (B63) */
+        if (msi_broker_froze_a_file() && !msi_is_frozen_file_path( szPackage ) && !is_cached_package( szPackage ))
+        {
+            WARN( "%s is not the file the broker froze\n", debugstr_w(szPackage) );
+            return ERROR_FILE_CORRUPT;
+        }
+
         if ( UrlIsW( szPackage, URLIS_URL ) )
         {
             r = msi_download_file( szPackage, cachefile );
@@ -1564,17 +1571,40 @@ UINT MSI_OpenPackageW(LPCWSTR szPackage, DWORD dwOptions, MSIPACKAGE **pPackage)
         }
         else if (dwOptions & WINE_OPENPACKAGEFLAGS_RECACHE)
         {
-            if (!CopyFileW( file, localfile, FALSE ))
+            WCHAR tmpfile[MAX_PATH];
+            DWORD attr;
+
+            /* the cached package is replaced only by a copy that passed the broker's check: a refused copy must not
+             * stay in the cache, where the next maintenance run would use it (B63) */
+            if ((r = msi_create_empty_local_file( tmpfile, L".msi" )))
             {
-                r = GetLastError();
-                WARN("unable to update cached package (%u)\n", r);
                 msiobj_release( &db->hdr );
                 return r;
             }
-            if (!msi_copy_is_frozen_file( file, localfile ))
+            if (!CopyFileW( file, tmpfile, FALSE ))
             {
+                r = GetLastError();
+                WARN("unable to update cached package (%u)\n", r);
+                DeleteFileW( tmpfile );
+                msiobj_release( &db->hdr );
+                return r;
+            }
+            if (!msi_copy_is_frozen_file( file, tmpfile ))
+            {
+                DeleteFileW( tmpfile );
                 msiobj_release( &db->hdr );
                 return ERROR_FILE_CORRUPT;
+            }
+            attr = GetFileAttributesW( tmpfile );
+            if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_READONLY))
+                SetFileAttributesW( tmpfile, attr & ~FILE_ATTRIBUTE_READONLY );
+            if (!MoveFileExW( tmpfile, localfile, MOVEFILE_REPLACE_EXISTING ))
+            {
+                r = GetLastError();
+                WARN("unable to update cached package (%u)\n", r);
+                DeleteFileW( tmpfile );
+                msiobj_release( &db->hdr );
+                return r;
             }
         }
         else

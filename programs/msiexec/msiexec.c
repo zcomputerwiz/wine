@@ -300,6 +300,15 @@ static VOID *LoadProc(LPCWSTR DllName, LPCSTR ProcName, HMODULE* DllHandle)
 	return proc;
 }
 
+/* Did the elevation broker start this msiexec (WEXELEVATE_DOC_PATH or WEXELEVATE_DOC_NONE set)? */
+static BOOL started_by_broker(void)
+{
+	WCHAR value[2];
+
+	return GetEnvironmentVariableW(L"WEXELEVATE_DOC_PATH", value, ARRAY_SIZE(value)) ||
+	       GetEnvironmentVariableW(L"WEXELEVATE_DOC_NONE", value, ARRAY_SIZE(value));
+}
+
 static DWORD DoDllRegisterServer(LPCWSTR DllName)
 {
 	HRESULT hr;
@@ -1148,6 +1157,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
 	else if(FunctionPatch)
 	{
 		ReturnCode = MsiApplyPatchW(patch_unquoted, package_unquoted, InstallType, Properties);
+	}
+	else if((FunctionDllRegisterServer || FunctionDllUnregisterServer) && started_by_broker())
+	{
+		/* the elevation broker froze no DLL, and msiexec loads it itself, outside msi's checks (B63) */
+		report_error("Registering a DLL is not available in an elevated msiexec the broker started\n");
+		ReturnCode = ERROR_ACCESS_DENIED;
 	}
 	else if(FunctionDllRegisterServer)
 	{
