@@ -132,10 +132,13 @@ static void env_set( void **env, const WCHAR *name, const WCHAR *value )
  * through LookupAccountSid, which can fail here for the session's account) */
 static void env_add_profile( void **env, const WCHAR *user )
 {
-    WCHAR profile[MAX_PATH], buf[MAX_PATH + 32];
-    DWORD len = ARRAY_SIZE(profile);
+    WCHAR dir[MAX_PATH], profile[MAX_PATH], buf[MAX_PATH + 32];
+    DWORD len = ARRAY_SIZE(dir);
 
-    if (!user[0] || env_value( *env, L"USERPROFILE" ) || !GetProfilesDirectoryW( profile, &len )) return;
+    if (!user[0] || env_value( *env, L"USERPROFILE" ) || !GetProfilesDirectoryW( dir, &len )) return;
+    /* the profile list keeps it as REG_EXPAND_SZ (%SystemDrive%\users) */
+    len = ExpandEnvironmentStringsW( dir, profile, ARRAY_SIZE(profile) );
+    if (!len || len > ARRAY_SIZE(profile) || profile[0] == '%') return;
     if (wcslen( profile ) + 1 + wcslen( user ) >= ARRAY_SIZE(profile)) return;
     wcscat( profile, L"\\" );
     wcscat( profile, user );
