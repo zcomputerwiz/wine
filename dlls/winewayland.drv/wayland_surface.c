@@ -259,6 +259,14 @@ void wp_fractional_scale_handle_scale(void* user_data,
         NtUserSetProp(hwnd, WEX_WAYLAND_SCALE_PROP, (HANDLE)(ULONG_PTR)scale_fixed);
         if (!wex_scale_message) wex_scale_message = NtUserRegisterWindowMessage(&name);
         if (wex_scale_message) NtUserPostMessage(hwnd, wex_scale_message, scale_fixed, 0);
+        /* The shell converts one window's size for its own surface's scale (a window moved to an output of another
+         * scale tells nobody else): report it to the taskbar window, with the window in lparam. */
+        if (wex_scale_message)
+        {
+            UNICODE_STRING tray_class = RTL_CONSTANT_STRING(u"Shell_TrayWnd");
+            HWND tray = NtUserFindWindowEx(NULL, NULL, &tray_class, NULL, 0);
+            if (tray && tray != hwnd) NtUserPostMessage(tray, wex_scale_message, scale_fixed, (LPARAM)hwnd);
+        }
         NtUserPostMessage(hwnd, WM_WAYLAND_WEX_UPDATE, SWP_FRAMECHANGED | SWP_NOZORDER, 0);
         surface->wex_host_attempted = FALSE;
     }
@@ -409,8 +417,14 @@ static void wayland_surface_init_fractional_scale(struct wayland_surface *surfac
 {
     surface->window.scale = initial_scale;
     if (process_wayland.wex_manager)
+    {
         NtUserSetProp(surface->hwnd, WEX_WAYLAND_SCALE_PROP,
                       (HANDLE)(ULONG_PTR)(unsigned int)(initial_scale * 120));
+        /* the scale the window's placement is in, until the shell converts it (wexshell's scale_window); a surface
+         * made again for the same window (its frame changed) keeps what the shell last converted to */
+        if (!NtUserGetProp(surface->hwnd, WEX_WAYLAND_PLACEMENT_SCALE_PROP))
+            NtUserSetProp(surface->hwnd, WEX_WAYLAND_PLACEMENT_SCALE_PROP, (HANDLE)(ULONG_PTR)(unsigned int)(initial_scale * 120));
+    }
 
     if (!process_wayland.wp_fractional_scale_manager_v1) return;
 

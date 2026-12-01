@@ -30,6 +30,9 @@
  * A registered SCALE_EVENT_MESSAGE notifies the owning thread after changes. */
 #define WEX_WAYLAND_SCALE_PROP u"__wine_wayland_scale_120"
 #define WEX_WAYLAND_SCALE_EVENT_MESSAGE u"WineExplorer.WaylandScaleChanged"
+/* The scale (1/120) a window's placement is in: set by the driver with the surface's first scale, written afterwards only by the
+ * shell, which converts the window from it to WEX_WAYLAND_SCALE_PROP (wexshell scale_window). */
+#define WEX_WAYLAND_PLACEMENT_SCALE_PROP u"__wex_placement_scale_120"
 #define WEX_WAYLAND_GROUP_DETACHED 0
 #define WEX_WAYLAND_GROUP_ACTIVE 1
 #define WEX_WAYLAND_GROUP_NOT_READY 2
