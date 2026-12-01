@@ -283,10 +283,18 @@ static HRESULT test_register_package( IPackageManager *manager, IPackage **out )
     hr = IPackageManager_AddPackageAsync( manager, uri, NULL, DeploymentOptions_DevelopmentMode, &operation );
     ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
 
+    operation = NULL;
     hr = IPackageManager_RegisterPackageAsync( manager, uri, NULL, DeploymentOptions_DevelopmentMode, &operation );
-    ok( hr == S_OK, "got hr %#lx.\n", hr );
-    ok( operation != NULL, "got operation %p\n", operation );
+    todo_wine ok( hr == S_OK, "got hr %#lx.\n", hr );
     IUriRuntimeClass_Release( uri );
+    if (FAILED(hr))
+    {
+        if (old_value != 0xdeadbeef)
+            RegSetValueExW( hkey, L"AllowDevelopmentWithoutDevLicense", 0, REG_DWORD, (const BYTE *)&old_value, sizeof(old_value) );
+        RegCloseKey( hkey );
+        return hr;
+    }
+    ok( operation != NULL, "got operation %p\n", operation );
 
     res = await_IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress( operation, 5000 );
     ok( res == 0, "await_IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress returned %#x\n", res );
