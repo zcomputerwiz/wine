@@ -424,6 +424,8 @@ static void wayland_surface_init_fractional_scale(struct wayland_surface *surfac
          * made again for the same window (its frame changed) keeps what the shell last converted to */
         if (!NtUserGetProp(surface->hwnd, WEX_WAYLAND_PLACEMENT_SCALE_PROP))
             NtUserSetProp(surface->hwnd, WEX_WAYLAND_PLACEMENT_SCALE_PROP, (HANDLE)(ULONG_PTR)(unsigned int)(initial_scale * 120));
+        if (!NtUserGetProp(surface->hwnd, WEX_WAYLAND_PLACED_SCALE_PROP))
+            NtUserSetProp(surface->hwnd, WEX_WAYLAND_PLACED_SCALE_PROP, (HANDLE)(ULONG_PTR)(unsigned int)(initial_scale * 120));
     }
 
     if (!process_wayland.wp_fractional_scale_manager_v1) return;
