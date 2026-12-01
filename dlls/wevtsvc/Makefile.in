@@ -4,6 +4,7 @@ IMPORTS   = rpcrt4 advapi32 ntdll
 
 SOURCES = \
 	journal.c \
+	launchaudit.c \
 	store.c \
 	unixlib.c \
 	wevtsvc.c \

@@ -12,6 +12,7 @@ DECL_HANDLER(register_session_launcher);
 DECL_HANDLER(get_session_launch);
 DECL_HANDLER(set_session_launch_result);
 DECL_HANDLER(x_launch_result);
+DECL_HANDLER(get_session_launch_audit);
 DECL_HANDLER(get_new_process_info);
 DECL_HANDLER(new_thread);
 DECL_HANDLER(get_startup_info);
@@ -367,6 +368,7 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_get_session_launch,
     (req_handler)req_set_session_launch_result,
     (req_handler)req_x_launch_result,
+    (req_handler)req_get_session_launch_audit,
     (req_handler)req_get_new_process_info,
     (req_handler)req_new_thread,
     (req_handler)req_get_startup_info,
@@ -809,6 +811,13 @@ C_ASSERT( offsetof(struct x_launch_result_reply, thread) == 12 );
 C_ASSERT( offsetof(struct x_launch_result_reply, pid) == 16 );
 C_ASSERT( offsetof(struct x_launch_result_reply, tid) == 20 );
 C_ASSERT( sizeof(struct x_launch_result_reply) == 24 );
+C_ASSERT( sizeof(struct get_session_launch_audit_request) == 16 );
+C_ASSERT( offsetof(struct get_session_launch_audit_reply, caller_pid) == 8 );
+C_ASSERT( offsetof(struct get_session_launch_audit_reply, session) == 12 );
+C_ASSERT( offsetof(struct get_session_launch_audit_reply, status) == 16 );
+C_ASSERT( offsetof(struct get_session_launch_audit_reply, sid_len) == 20 );
+C_ASSERT( offsetof(struct get_session_launch_audit_reply, image_len) == 24 );
+C_ASSERT( sizeof(struct get_session_launch_audit_reply) == 32 );
 C_ASSERT( offsetof(struct get_new_process_info_request, info) == 12 );
 C_ASSERT( sizeof(struct get_new_process_info_request) == 16 );
 C_ASSERT( offsetof(struct get_new_process_info_reply, success) == 8 );
