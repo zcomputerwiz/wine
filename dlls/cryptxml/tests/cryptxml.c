@@ -930,6 +930,26 @@ static const char rv_id_xml_and_Id[] =
     "KGqCI2Gcb+1RpnxJzwAT+iCbsGMArc=</ds:SignatureValue></ds:Signature></r>"
     ;
 
+static const char rv_empty_digest[] =
+    "<r><Data Id=\"d\">x</Data><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><"
+    "ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:Canonical"
+    "izationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"></ds"
+    ":SignatureMethod><ds:Reference URI=\"#d\"><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc"
+    "#sha256\"></ds:DigestMethod><ds:DigestValue></ds:DigestValue></ds:Reference></ds:SignedInfo><ds:Signa"
+    "tureValue>ya4IIcP0gT3qDLBpai3FvtxmtbA3acsUZi4DYTYr3rY03FFH5Te61Zvi2T8jl9OBZWCMY5h8Jazgez5oZuCn4FSVJM"
+    "W7KcxW3UlcmkZ6jL02v77ou8AtghXJXCkVYCoI4fA5JQwYuPOPSrRZ9b3mH96ge8lA6UZtsEg2D+9nmec=</ds:SignatureValu"
+    "e></ds:Signature></r>"
+    ;
+
+static const char rv_hmac_empty_tag[] =
+    "<r><Data Id=\"d\">x</Data><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><"
+    "ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"></ds:Canonical"
+    "izationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#hmac-sha256\"></d"
+    "s:SignatureMethod><ds:Reference URI=\"#d\"><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlen"
+    "c#sha256\"></ds:DigestMethod><ds:DigestValue>hhgSxCt1fus03rcIcdax/Wtikc+3WeT5slcDxTLG+94=</ds:DigestV"
+    "alue></ds:Reference></ds:SignedInfo><ds:SignatureValue></ds:SignatureValue></ds:Signature></r>"
+    ;
+
 static void test_verify_signature(void)
 {
     static const BYTE signature[] =
@@ -2027,6 +2047,13 @@ static void test_xml_attributes(void)
     CryptXmlClose( keydoc );
 }
 
+static void test_empty_values(void)
+{
+    /* an empty DigestValue or SignatureValue fails the decode */
+    check_single( rv_empty_digest, CRYPT_XML_E_UNEXPECTED_XML, NULL, NULL, 0, 0, 0, 0, 0, 0 );
+    check_single( rv_hmac_empty_tag, CRYPT_XML_E_UNEXPECTED_XML, NULL, NULL, 0, 0, 0, 0, 0, 0 );
+}
+
 START_TEST(cryptxml)
 {
     test_verify_signature();
@@ -2044,4 +2071,5 @@ START_TEST(cryptxml)
     test_large_canonical_forms();
     test_concurrent_close();
     test_xml_attributes();
+    test_empty_values();
 }

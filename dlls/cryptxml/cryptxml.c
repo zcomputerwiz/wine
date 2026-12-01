@@ -612,6 +612,7 @@ static HRESULT decode_reference( struct signature *sig, struct node *node, struc
     if (FAILED(hr = decode_base64( heap, child, &data, &len ))) return hr;
     ref->ref.DigestValue.pbData = data;
     ref->ref.DigestValue.cbData = len;
+    if (!len) return CRYPT_XML_E_UNEXPECTED_XML;  /* an empty value fails the decode, like native */
 
     if (next_element( child )) return WS_E_INVALID_FORMAT;
 
@@ -779,6 +780,7 @@ static HRESULT decode_signature( struct xmldoc *doc, struct node *node, struct s
     if (FAILED(hr = decode_base64( &doc->heap, child, &data, &len ))) return hr;
     sig->sig.SignatureValue.pbData = data;
     sig->sig.SignatureValue.cbData = len;
+    if (!len) return CRYPT_XML_E_UNEXPECTED_XML;  /* an empty value fails the decode, like native */
 
     child = next_element( child );
     if (is_dsig( child, L"KeyInfo" ))
