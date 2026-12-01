@@ -3231,7 +3231,21 @@ UINT32 opentype_get_glyph_image_formats(IDWriteFontFace5 *fontface)
         ret |= DWRITE_GLYPH_IMAGE_FORMATS_CFF;
 
     if (opentype_has_font_table(fontface, MS_COLR_TAG))
+    {
+        struct dwrite_fonttable table;
+
         ret |= DWRITE_GLYPH_IMAGE_FORMATS_COLR;
+
+        /* A version 1 table also carries paint trees. */
+        memset(&table, 0, sizeof(table));
+        table.exists = TRUE;
+        if (get_fontface_table(fontface, MS_COLR_TAG, &table))
+        {
+            if (table_read_be_word(&table, FIELD_OFFSET(struct colr_header, version)) == 1)
+                ret |= DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE;
+            IDWriteFontFace5_ReleaseFontTable(fontface, table.context);
+        }
+    }
 
     if (opentype_has_font_table(fontface, MS_SVG__TAG))
         ret |= DWRITE_GLYPH_IMAGE_FORMATS_SVG;

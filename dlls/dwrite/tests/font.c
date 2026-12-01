@@ -8169,6 +8169,22 @@ static void test_TranslateColorGlyphRun(void)
 
         IDWriteColorGlyphRunEnumerator1_Release(layers1);
 
+        /* all image formats, as WinUI asks for them: colour layers where the run has colour glyphs, and
+           DWRITE_E_NOCOLOR (not a failure) where it has none */
+        layers1 = NULL;
+        hr = IDWriteFactory4_TranslateColorGlyphRun(factory4, origin, &run, NULL, 0xff,
+                DWRITE_MEASURING_MODE_NATURAL, NULL, 0, &layers1);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+        if (layers1) IDWriteColorGlyphRunEnumerator1_Release(layers1);
+
+        run.glyphCount = 1;   /* 'A' only */
+        layers1 = (void *)0xdeadbeef;
+        hr = IDWriteFactory4_TranslateColorGlyphRun(factory4, origin, &run, NULL, 0xff,
+                DWRITE_MEASURING_MODE_NATURAL, NULL, 0, &layers1);
+        ok(hr == DWRITE_E_NOCOLOR, "Unexpected hr %#lx.\n", hr);
+        ok(!layers1, "Unexpected enumerator %p.\n", layers1);
+        run.glyphCount = 2;
+
         IDWriteFactory4_Release(factory4);
     }
     else
