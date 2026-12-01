@@ -1,5 +1,5 @@
 MODULE  = windows.applicationmodel.dll
-IMPORTS = combase kernelbase advapi32
+IMPORTS = combase kernelbase advapi32 xmllite shlwapi
 
 SOURCES = \
 	appservice.c \

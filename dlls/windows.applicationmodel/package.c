@@ -22,6 +22,9 @@
 
 #include "pathcch.h"
 #include "appmodel.h"
+#include "initguid.h"
+#include "xmllite.h"
+#include "shlwapi.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(model);
 
@@ -377,6 +380,7 @@ static const struct IStorageItemVtbl storage_item_vtbl =
 struct package
 {
     IPackage IPackage_iface;
+    IPackage2 IPackage2_iface;
     LONG ref;
 };
 
@@ -397,6 +401,13 @@ static HRESULT WINAPI package_QueryInterface( IPackage *iface, REFIID iid, void 
         IsEqualGUID( iid, &IID_IPackage ))
     {
         *out = &impl->IPackage_iface;
+        IInspectable_AddRef( *out );
+        return S_OK;
+    }
+
+    if (IsEqualGUID( iid, &IID_IPackage2 ))
+    {
+        *out = &impl->IPackage2_iface;
         IInspectable_AddRef( *out );
         return S_OK;
     }
@@ -675,6 +686,147 @@ static const struct IPackageVtbl package_vtbl =
     package_get_Dependencies,
 };
 
+DEFINE_IINSPECTABLE( package2, IPackage2, struct package, IPackage_iface )
+
+/* The text of Package/Properties/<name> in the manifest of the package of the process, or NULL */
+static WCHAR *manifest_property( const WCHAR *name )
+{
+    const WCHAR *names[3] = { L"Package", L"Properties", name };
+    WCHAR path[MAX_PATH + 32], *ret = NULL;
+    UINT32 length = MAX_PATH;
+    IXmlReader *reader = NULL;
+    IStream *stream = NULL;
+    const WCHAR *local, *text;
+    int depth = 0, match = 0;   /* match: how many of names lead to the current element */
+    XmlNodeType type;
+    BOOL matched;
+
+    if (GetCurrentPackagePath( &length, path )) return NULL;
+    wcscat( path, L"\\AppxManifest.xml" );
+    if (FAILED(SHCreateStreamOnFileEx( path, STGM_READ | STGM_SHARE_DENY_NONE, 0, FALSE, NULL, &stream ))) return NULL;
+    if (SUCCEEDED(CreateXmlReader( &IID_IXmlReader, (void **)&reader, NULL )) &&
+        SUCCEEDED(IXmlReader_SetInput( reader, (IUnknown *)stream )))
+    {
+        while (!ret && IXmlReader_Read( reader, &type ) == S_OK)
+        {
+            switch (type)
+            {
+            case XmlNodeType_Element:
+                if (FAILED(IXmlReader_GetLocalName( reader, &local, NULL ))) break;
+                matched = depth == match && match < ARRAY_SIZE(names) && !wcscmp( local, names[match] );
+                if (IXmlReader_IsEmptyElement( reader )) break;
+                depth++;
+                if (matched) match++;
+                break;
+            case XmlNodeType_EndElement:
+                depth--;
+                if (match > depth) match = depth;
+                break;
+            case XmlNodeType_Text:
+            case XmlNodeType_CDATA:
+                if (match == ARRAY_SIZE(names) && depth == match && SUCCEEDED(IXmlReader_GetValue( reader, &text, NULL )))
+                    ret = wcsdup( text );
+                break;
+            default:
+                break;
+            }
+        }
+    }
+    if (reader) IXmlReader_Release( reader );
+    IStream_Release( stream );
+    return ret;
+}
+
+/* A string property of the manifest, with an ms-resource name resolved; a package without it gives an empty string */
+static HRESULT package2_manifest_string( const WCHAR *name, HSTRING *value )
+{
+    WCHAR *text;
+    HRESULT hr;
+
+    if (!value) return E_POINTER;
+    *value = NULL;
+    if (!(text = manifest_property( name ))) return S_OK;
+    hr = resource_manifest_string( text, value );
+    TRACE( "%s %s -> %s, hr %#lx.\n", debugstr_w( name ), debugstr_w( text ), debugstr_hstring( *value ), hr );
+    free( text );
+    return hr;
+}
+
+/* Seen with Notepad under Wine: the Windows App SDK reads DisplayName when it opens a dialog, and without IPackage2 the app
+ * fail-fasts (WineExplorer KNOWN_BUGS B227) */
+static HRESULT WINAPI package2_get_DisplayName( IPackage2 *iface, HSTRING *value )
+{
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return package2_manifest_string( L"DisplayName", value );
+}
+
+static HRESULT WINAPI package2_get_PublisherDisplayName( IPackage2 *iface, HSTRING *value )
+{
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return package2_manifest_string( L"PublisherDisplayName", value );
+}
+
+static HRESULT WINAPI package2_get_Description( IPackage2 *iface, HSTRING *value )
+{
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return package2_manifest_string( L"Description", value );
+}
+
+/* Measured on Windows 11: a file:/// URI (percent-encoded, forward slashes, the case on disk) of the file that exists for the
+ * manifest's Properties/Logo with qualifiers chosen like a resource (".scale-100", also theme variants), from the resource
+ * package's folder when a split package holds it; the unqualified path when only that file exists. Not called by Notepad. */
+static HRESULT WINAPI package2_get_Logo( IPackage2 *iface, IUriRuntimeClass **value )
+{
+    FIXME( "iface %p, value %p stub!\n", iface, value );
+    return E_NOTIMPL;
+}
+
+/* Measured on Windows 11 over the 198 packages of a user: IsResourcePackage and IsBundle are FALSE for all of them (a bundle is
+ * how a package may be delivered, not what runs), and so is IsDevelopmentMode. A package registered from a folder
+ * (Add-AppxPackage -Register, as WineExplorer's lab does) may be TRUE on Windows: not measured, none was installed. */
+static HRESULT WINAPI package2_get_IsResourcePackage( IPackage2 *iface, boolean *value )
+{
+    TRACE( "iface %p, value %p.\n", iface, value );
+    if (!value) return E_POINTER;
+    *value = FALSE;
+    return S_OK;
+}
+
+static HRESULT WINAPI package2_get_IsBundle( IPackage2 *iface, boolean *value )
+{
+    TRACE( "iface %p, value %p.\n", iface, value );
+    if (!value) return E_POINTER;
+    *value = FALSE;
+    return S_OK;
+}
+
+static HRESULT WINAPI package2_get_IsDevelopmentMode( IPackage2 *iface, boolean *value )
+{
+    TRACE( "iface %p, value %p.\n", iface, value );
+    if (!value) return E_POINTER;
+    *value = FALSE;
+    return S_OK;
+}
+
+static const struct IPackage2Vtbl package2_vtbl =
+{
+    package2_QueryInterface,
+    package2_AddRef,
+    package2_Release,
+    /* IInspectable methods */
+    package2_GetIids,
+    package2_GetRuntimeClassName,
+    package2_GetTrustLevel,
+    /* IPackage2 methods */
+    package2_get_DisplayName,
+    package2_get_PublisherDisplayName,
+    package2_get_Description,
+    package2_get_Logo,
+    package2_get_IsResourcePackage,
+    package2_get_IsBundle,
+    package2_get_IsDevelopmentMode,
+};
+
 DEFINE_IINSPECTABLE( package_statics, IPackageStatics, struct package_statics, IActivationFactory_iface )
 
 static HRESULT WINAPI package_statics_get_Current( IPackageStatics *iface, IPackage **value )
@@ -687,6 +839,7 @@ static HRESULT WINAPI package_statics_get_Current( IPackageStatics *iface, IPack
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
 
     impl->IPackage_iface.lpVtbl = &package_vtbl;
+    impl->IPackage2_iface.lpVtbl = &package2_vtbl;
     impl->ref = 1;
 
     *value = &impl->IPackage_iface;

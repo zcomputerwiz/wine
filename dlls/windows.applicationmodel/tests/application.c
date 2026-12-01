@@ -108,6 +108,7 @@ static void test_PackageStatics(void)
     IStorageItem *storage_item;
     WCHAR buffer[MAX_PATH];
     HSTRING str, wine_str;
+    IPackage2 *package2;
     IPackage *package;
     HRESULT hr;
     INT32 res;
@@ -141,6 +142,32 @@ static void test_PackageStatics(void)
     check_interface( package, &IID_IInspectable );
     check_interface( package, &IID_IAgileObject );
     check_interface( package, &IID_IPackage );
+
+    /* the manifest's Properties (the Windows App SDK reads DisplayName when it opens a dialog) */
+    hr = IPackage_QueryInterface( package, &IID_IPackage2, (void **)&package2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (hr == S_OK)
+    {
+        boolean value;
+
+        hr = IPackage2_get_DisplayName( package2, &str );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ok( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), L"WineTest" ), "got %s.\n", debugstr_hstring( str ) );
+        WindowsDeleteString( str );
+        hr = IPackage2_get_PublisherDisplayName( package2, &str );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ok( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), L"The Wine Project" ), "got %s.\n", debugstr_hstring( str ) );
+        WindowsDeleteString( str );
+        value = 0xcc;
+        hr = IPackage2_get_IsResourcePackage( package2, &value );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ok( value == FALSE, "got %d.\n", value );
+        value = 0xcc;
+        hr = IPackage2_get_IsBundle( package2, &value );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ok( value == FALSE, "got %d.\n", value );
+        IPackage2_Release( package2 );
+    }
 
     hr = IPackage_get_InstalledLocation( package, NULL );
     ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );

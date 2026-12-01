@@ -596,7 +596,10 @@ static void test_PackageStatics(void)
 static void test_DesignMode(void)
 {
     static const WCHAR *class_name = RuntimeClass_Windows_ApplicationModel_DesignMode;
+    IDesignModeStatics2 *statics2;
+    IDesignModeStatics *statics;
     IActivationFactory *factory;
+    boolean enabled;
     HSTRING str;
     HRESULT hr;
     LONG ref;
@@ -619,6 +622,24 @@ static void test_DesignMode(void)
     check_interface( factory, &IID_IActivationFactory, TRUE, FALSE );
     check_interface( factory, &IID_IDesignModeStatics, TRUE, FALSE );
     check_interface( factory, &IID_IDesignModeStatics2, TRUE, TRUE );
+
+    /* outside a XAML designer both properties succeed with FALSE (the Windows App SDK asks when it opens a dialog) */
+    hr = IActivationFactory_QueryInterface( factory, &IID_IDesignModeStatics, (void **)&statics );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    enabled = 0xcc;
+    hr = IDesignModeStatics_get_DesignModeEnabled( statics, &enabled );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( enabled == FALSE, "got %d.\n", enabled );
+    IDesignModeStatics_Release( statics );
+    hr = IActivationFactory_QueryInterface( factory, &IID_IDesignModeStatics2, (void **)&statics2 );
+    if (hr == S_OK)
+    {
+        enabled = 0xcc;
+        hr = IDesignModeStatics2_get_DesignMode2Enabled( statics2, &enabled );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ok( enabled == FALSE, "got %d.\n", enabled );
+        IDesignModeStatics2_Release( statics2 );
+    }
 
     ref = IActivationFactory_Release( factory );
     ok( ref == 1, "got ref %ld.\n", ref );

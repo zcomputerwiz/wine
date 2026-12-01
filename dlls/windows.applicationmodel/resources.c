@@ -2120,6 +2120,31 @@ static HRESULT loader_string( struct resource_loader *impl, const WCHAR *resourc
     return hr;
 }
 
+/* A string of the package manifest (DisplayName and the like), for the view-independent context. Measured on Windows 11 over
+ * the 198 packages of a user (Package.DisplayName and friends against the manifest's Properties):
+ *  - a name without a slash is under the map "Resources/" ("ms-resource:AppStoreName", Calculator's);
+ *  - a name with a slash is a path from the root of the package's map ("ms-resource:Resources/AppStoreName", Notepad's;
+ *    "ms-resource:StartMenuExperienceHost/PkgDisplayName", "ms-resource:LensSDK/Resources/AppStoreName");
+ *  - "ms-resource://name/path" is the path from the root, in any case ("ms-resource://.../resources/APP_WINDOW_NAME");
+ *  - a name the package's resources do not hold gives an empty string, not an error and not the name;
+ *  - any other text is the value itself.
+ * Without a resource file the name gives an empty string as well (not measured). */
+HRESULT resource_manifest_string( const WCHAR *text, HSTRING *value )
+{
+    struct resource_loader loader = {0};
+    const WCHAR *name;
+    struct pri *pri;
+
+    *value = NULL;
+    if (wcsnicmp( text, L"ms-resource:", 12 )) return WindowsCreateString( text, wcslen( text ), value );
+    name = text + 12;
+    if (!*name || FAILED(get_pri( &pri )) || !pri) return S_OK;
+    loader.pri = pri;
+    /* resource_full_name makes an "ms-resource://name/" or "/" name absolute whatever the prefix */
+    loader.prefix = (WCHAR *)(wcschr( name, '/' ) ? L"" : L"Resources/");
+    return loader_string( &loader, text, value );
+}
+
 static HRESULT WINAPI resource_loader_GetString( IResourceLoader *iface, HSTRING resource, HSTRING *value )
 {
     TRACE( "iface %p, resource %s, value %p.\n", iface, debugstr_hstring( resource ), value );
