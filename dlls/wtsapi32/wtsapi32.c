@@ -644,11 +644,23 @@ BOOL WINAPI WTSQuerySessionInformationW(HANDLE server, DWORD session_id, WTS_INF
  */
 BOOL WINAPI WTSQueryUserToken(ULONG session_id, PHANDLE token)
 {
+    DWORD own_session = 0;
+
     FIXME("%lu %p semi-stub!\n", session_id, token);
 
     if (!token)
     {
         SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    /* WineExplorer: in session 0 of the system tier the caller's own token is a service's (SYSTEM's) token, and a
+     * service asking for the user's token would start its "user" process with service rights. No user token can be
+     * had there yet, so give Windows' answer for a session without a logged-on user. */
+    if (ProcessIdToSessionId( GetCurrentProcessId(), &own_session ) && !own_session)
+    {
+        *token = NULL;
+        SetLastError(ERROR_NO_TOKEN);
         return FALSE;
     }
 
