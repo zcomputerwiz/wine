@@ -216,9 +216,34 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
     if (sd)
     {
         const struct sid *owner = sd_get_owner( sd );
+        char *slash = strrchr( name, '/' );
+        int dir_fd = root ? get_unix_fd( root ) : AT_FDCWD;
+        struct stat st_dir;
+
         if (!owner)
             owner = token_get_owner( current->process->token );
         mode = sd_to_mode( sd, owner );
+
+        /* B41: a new file or directory in a setgid directory of the system group (the machine root) takes that
+         * group; its ACEs for SYSTEM, the service accounts, Administrators and Everyone give the group bits, as
+         * file_set_sd does for a DACL set later. Without them a folder that grants only SYSTEM and NetworkService
+         * (Office's licensing folder) was made with mode 0 and could not even be opened by its creator. */
+        if (dir_fd == -1) clear_error();  /* open_fd reports a bad root itself */
+        else
+        {
+            if (slash) *slash = 0;
+            if (!fstatat( dir_fd, slash ? (slash == name ? "/" : name) : ".", &st_dir, 0 ) &&
+                (st_dir.st_mode & S_ISGID))
+            {
+                mode = sd_system_group_mode( sd, st_dir.st_gid, mode );
+                /* the creator is the Unix owner and, to create here at all, a member of the system group: when
+                 * the DACL names neither it nor Everyone, it keeps the group's bits as its own (Linux checks only
+                 * the owner bits for the owner, so the new folder could not be opened); nothing it lacks */
+                if (!(mode & S_IRWXU) && sysrun_machine_root() && st_dir.st_gid == sysrun_group())
+                    mode |= (mode & S_IRWXG) << 3;
+            }
+            if (slash) *slash = '/';
+        }
     }
     else if (options & FILE_DIRECTORY_FILE)
         mode = (attrs & FILE_ATTRIBUTE_READONLY) ? 0555 : 0777;
