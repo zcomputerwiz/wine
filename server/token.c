@@ -1143,7 +1143,8 @@ struct token *token_create_admin( unsigned primary, int impersonation_level, int
 
     if (server_user_domain && user_sid == server_user_sid)
     {
-        /* a domain account (WO 2): the domain's Domain Users is owner and primary group, and the recorded domain
+        /* a domain account (WO 2): the user is owner (as upstream 11.23 makes it for every account, c18d47f2), the
+         * domain's Domain Users the primary group, and the recorded domain
          * groups are enabled groups of the token; everything else is the list above (Administrators included,
          * which the logon filters to deny-only or removes as for any account, process.c) */
         struct sid_attrs *groups;
@@ -1167,13 +1168,13 @@ struct token *token_create_admin( unsigned primary, int impersonation_level, int
             groups[n].attrs = SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_MANDATORY;
             n++;
         }
-        token = create_token( primary, session_id, user_sid, &server_domain_users_sid, &server_domain_users_sid,
+        token = create_token( primary, session_id, user_sid, user_sid, &server_domain_users_sid,
                               groups, n, admin_privs, ARRAY_SIZE( admin_privs ),
                               default_dacl, NULL, impersonation_level, elevation );
         free( groups );
     }
     else
-        token = create_token( primary, session_id, user_sid, &domain_users_sid, &domain_users_sid,
+        token = create_token( primary, session_id, user_sid, user_sid, &domain_users_sid,
                               admin_groups, ARRAY_SIZE( admin_groups ), admin_privs, ARRAY_SIZE( admin_privs ),
                               default_dacl, NULL, impersonation_level, elevation );
 

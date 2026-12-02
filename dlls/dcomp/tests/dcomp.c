@@ -2674,18 +2674,18 @@ static void test_visual_SetOffsetXAnimation(void)
         goto done;
 
     /* NULL animation pointer */
-    hr = IDCompositionVisual_SetOffsetXAnimation(visual, NULL);
+    hr = IDCompositionVisual_SetOffsetX_1(visual, NULL);
     ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
 
     /* An animation which didn't end */
-    hr = IDCompositionVisual_SetOffsetXAnimation(visual, animation);
+    hr = IDCompositionVisual_SetOffsetX_1(visual, animation);
     ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
 
     /* Normal animation */
     hr = IDCompositionAnimation_End(animation, 1, 1);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
 
-    hr = IDCompositionVisual_SetOffsetXAnimation(visual, animation);
+    hr = IDCompositionVisual_SetOffsetX_1(visual, animation);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
 
     IDCompositionAnimation_Release(animation);
@@ -2921,43 +2921,43 @@ static void test_clip_animation(void)
         goto done;
 
     /* NULL animation pointer */
-    hr = IDCompositionRectangleClip_SetLeftAnimation(clip, NULL);
+    hr = IDCompositionRectangleClip_SetLeft_1(clip, NULL);
     ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
-    hr = IDCompositionRectangleClip_SetTopLeftRadiusXAnimation(clip, NULL);
+    hr = IDCompositionRectangleClip_SetTopLeftRadiusX_1(clip, NULL);
     ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
 
     /* An animation which didn't end */
-    hr = IDCompositionRectangleClip_SetLeftAnimation(clip, animation);
+    hr = IDCompositionRectangleClip_SetLeft_1(clip, animation);
     ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
-    hr = IDCompositionRectangleClip_SetTopLeftRadiusXAnimation(clip, animation);
+    hr = IDCompositionRectangleClip_SetTopLeftRadiusX_1(clip, animation);
     ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
 
     /* Normal (ended) animation accepted on every property */
     hr = IDCompositionAnimation_End(animation, 1, 1);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    hr = IDCompositionRectangleClip_SetLeftAnimation(clip, animation);
+    hr = IDCompositionRectangleClip_SetLeft_1(clip, animation);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    hr = IDCompositionRectangleClip_SetTopAnimation(clip, animation);
+    hr = IDCompositionRectangleClip_SetTop_1(clip, animation);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    hr = IDCompositionRectangleClip_SetRightAnimation(clip, animation);
+    hr = IDCompositionRectangleClip_SetRight_1(clip, animation);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    hr = IDCompositionRectangleClip_SetBottomAnimation(clip, animation);
+    hr = IDCompositionRectangleClip_SetBottom_1(clip, animation);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    hr = IDCompositionRectangleClip_SetTopLeftRadiusXAnimation(clip, animation);
+    hr = IDCompositionRectangleClip_SetTopLeftRadiusX_1(clip, animation);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    hr = IDCompositionRectangleClip_SetTopLeftRadiusYAnimation(clip, animation);
+    hr = IDCompositionRectangleClip_SetTopLeftRadiusY_1(clip, animation);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    hr = IDCompositionRectangleClip_SetTopRightRadiusXAnimation(clip, animation);
+    hr = IDCompositionRectangleClip_SetTopRightRadiusX_1(clip, animation);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    hr = IDCompositionRectangleClip_SetTopRightRadiusYAnimation(clip, animation);
+    hr = IDCompositionRectangleClip_SetTopRightRadiusY_1(clip, animation);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    hr = IDCompositionRectangleClip_SetBottomLeftRadiusXAnimation(clip, animation);
+    hr = IDCompositionRectangleClip_SetBottomLeftRadiusX_1(clip, animation);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    hr = IDCompositionRectangleClip_SetBottomLeftRadiusYAnimation(clip, animation);
+    hr = IDCompositionRectangleClip_SetBottomLeftRadiusY_1(clip, animation);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    hr = IDCompositionRectangleClip_SetBottomRightRadiusXAnimation(clip, animation);
+    hr = IDCompositionRectangleClip_SetBottomRightRadiusX_1(clip, animation);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    hr = IDCompositionRectangleClip_SetBottomRightRadiusYAnimation(clip, animation);
+    hr = IDCompositionRectangleClip_SetBottomRightRadiusY_1(clip, animation);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
 
     /* Plain setters: only finiteness is validated (no range, negative radii ok) */
@@ -3004,17 +3004,17 @@ static void test_effect_group_opacity(void)
         goto done;
 
     /* NULL animation pointer */
-    hr = IDCompositionEffectGroup_SetOpacityAnimation(group, NULL);
+    hr = IDCompositionEffectGroup_SetOpacity_1(group, NULL);
     ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
 
     /* An animation which didn't end */
-    hr = IDCompositionEffectGroup_SetOpacityAnimation(group, animation);
+    hr = IDCompositionEffectGroup_SetOpacity_1(group, animation);
     ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
 
     /* Normal (ended) animation */
     hr = IDCompositionAnimation_End(animation, 1, 1);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    hr = IDCompositionEffectGroup_SetOpacityAnimation(group, animation);
+    hr = IDCompositionEffectGroup_SetOpacity_1(group, animation);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
 
     /* Plain opacity: only finiteness is validated (values outside [0,1] accepted) */
@@ -3096,13 +3096,13 @@ static void test_transforms(void)
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
 
         /* Animation setters */
-        hr = IDCompositionTranslateTransform_SetOffsetXAnimation(translate, NULL);
+        hr = IDCompositionTranslateTransform_SetOffsetX_1(translate, NULL);
         ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
-        hr = IDCompositionTranslateTransform_SetOffsetXAnimation(translate, animation);
+        hr = IDCompositionTranslateTransform_SetOffsetX_1(translate, animation);
         ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
         hr = IDCompositionAnimation_End(animation, 1, 1);
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-        hr = IDCompositionTranslateTransform_SetOffsetXAnimation(translate, animation);
+        hr = IDCompositionTranslateTransform_SetOffsetX_1(translate, animation);
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
 
         IDCompositionTranslateTransform_Release(translate);
@@ -3175,11 +3175,11 @@ static void test_transforms(void)
         hr = IDCompositionMatrixTransform_SetMatrixElement(matrix, 0, 2, 1.0f);
         ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
         /* SetMatrixElementAnimation: same bounds plus animation validation */
-        hr = IDCompositionMatrixTransform_SetMatrixElementAnimation(matrix, 0, 0, NULL);
+        hr = IDCompositionMatrixTransform_SetMatrixElement_1(matrix, 0, 0, NULL);
         ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
-        hr = IDCompositionMatrixTransform_SetMatrixElementAnimation(matrix, 3, 0, animation);
+        hr = IDCompositionMatrixTransform_SetMatrixElement_1(matrix, 3, 0, animation);
         ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
-        hr = IDCompositionMatrixTransform_SetMatrixElementAnimation(matrix, 0, 0, animation);
+        hr = IDCompositionMatrixTransform_SetMatrixElement_1(matrix, 0, 0, animation);
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
         IDCompositionMatrixTransform_Release(matrix);
     }
@@ -3255,16 +3255,16 @@ static void test_visual_SetTransformObject(void)
         goto done;
 
     /* NULL transform */
-    hr = IDCompositionVisual_SetTransformObject(visual, NULL);
+    hr = IDCompositionVisual_SetTransform_1(visual, NULL);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
 
     /* Same-device transform: accepted, and no reference is taken */
-    hr = IDCompositionVisual_SetTransformObject(visual, (IDCompositionTransform *)translate);
+    hr = IDCompositionVisual_SetTransform_1(visual, (IDCompositionTransform *)translate);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
     expect_ref(translate, 1);
 
     /* Clearing with NULL keeps the reference count unchanged */
-    hr = IDCompositionVisual_SetTransformObject(visual, NULL);
+    hr = IDCompositionVisual_SetTransform_1(visual, NULL);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
     expect_ref(translate, 1);
 
@@ -3277,7 +3277,7 @@ static void test_visual_SetTransformObject(void)
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
         if (SUCCEEDED(hr))
         {
-            hr = IDCompositionVisual_SetTransformObject(visual, (IDCompositionTransform *)foreign);
+            hr = IDCompositionVisual_SetTransform_1(visual, (IDCompositionTransform *)foreign);
             ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
             IDCompositionTranslateTransform_Release(foreign);
         }
@@ -3298,7 +3298,7 @@ static void test_visual_SetTransformObject(void)
             ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
             hr = IDCompositionTranslateTransform_SetOffsetX(translate, 10.0f);
             ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-            hr = IDCompositionVisual_SetTransformObject(visual, (IDCompositionTransform *)translate);
+            hr = IDCompositionVisual_SetTransform_1(visual, (IDCompositionTransform *)translate);
             ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
             hr = IDCompositionDevice_Commit(dcomp_device);
             ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
@@ -3309,7 +3309,7 @@ static void test_visual_SetTransformObject(void)
             ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
             hr = IDCompositionDevice_Commit(dcomp_device);
             ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-            hr = IDCompositionVisual_SetTransformObject(visual, NULL);
+            hr = IDCompositionVisual_SetTransform_1(visual, NULL);
             ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
             hr = IDCompositionDevice_Commit(dcomp_device);
             ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
