@@ -459,6 +459,7 @@ typedef struct tagMSIPACKAGE
     INSTALLUILEVEL ui_level;
     msi_dialog *dialog;
     struct msi_basic_ui *basic_ui;
+    BOOL basic_ui_end_dialog_called;
     LPWSTR next_dialog;
     float center_x;
     float center_y;

@@ -43,10 +43,6 @@ WINE_DEFAULT_DEBUG_CHANNEL(msi);
 #define BASIC_UI_PROGRESS_MAX   (ULLONG_MAX / 2)
 #define BASIC_UI_TIMEOUT_MS     5000
 
-#define WM_BASIC_UI_REFRESH    (WM_APP + 1)
-#define WM_BASIC_UI_END_DIALOG (WM_APP + 2)
-#define WM_BASIC_UI_CLOSE      (WM_APP + 3)
-
 #define BASIC_UI_DIRTY_STATUS   0x01
 #define BASIC_UI_DIRTY_CAPTION  0x02
 #define BASIC_UI_DIRTY_PROGRESS 0x04
@@ -69,6 +65,7 @@ struct msi_basic_ui
     HANDLE thread;
     DWORD thread_id;
     HANDLE ready_event;
+    HANDLE work_event;
     HMODULE module;
 
     /* Immutable after creation before thread start */
@@ -87,7 +84,6 @@ struct msi_basic_ui
     BOOL ready;
     BOOL failed;
     BOOL closing;
-    BOOL refresh_posted;
     DWORD dirty;
 
     WCHAR *status_str;
@@ -104,11 +100,11 @@ struct msi_basic_ui
     BOOL cancelled;
 
     /* End dialog (/qb+) handoff guarded by cs */
+    BOOL end_dialog_pending;
     WCHAR *end_dialog_text;
     WCHAR *end_dialog_title;
     UINT end_dialog_flags;
     HANDLE end_dialog_done;
-    BOOL end_dialog_called;
     BOOL end_dialog_shown;
 };
 
@@ -134,6 +130,8 @@ static void basic_ui_free( struct msi_basic_ui *ui )
 {
     if (ui->ready_event)
         CloseHandle( ui->ready_event );
+    if (ui->work_event)
+        CloseHandle( ui->work_event );
     if (ui->thread)
         CloseHandle( ui->thread );
     free( ui->initial_title );
@@ -200,29 +198,16 @@ static int basic_ui_calc_bar_pos( const struct msi_basic_ui *ui )
     return pos;
 }
 
-/* Caller holds ui->cs; returns UI thread ID to post WM_BASIC_UI_REFRESH to, or 0. */
-static DWORD basic_ui_take_refresh_thread_locked( struct msi_basic_ui *ui )
+struct basic_ui_refresh
 {
-    if (!ui->refresh_posted && ui->ready && !ui->failed && !ui->closing && ui->hwnd && ui->thread_id)
-    {
-        ui->refresh_posted = TRUE;
-        return ui->thread_id;
-    }
-    return 0;
-}
-
-static void basic_ui_post_refresh( struct msi_basic_ui *ui, DWORD thread_id )
-{
-    if (!thread_id)
-        return;
-
-    if (!PostThreadMessageW( thread_id, WM_BASIC_UI_REFRESH, 0, 0 ))
-    {
-        EnterCriticalSection( &ui->cs );
-        ui->refresh_posted = FALSE;
-        LeaveCriticalSection( &ui->cs );
-    }
-}
+    DWORD dirty;
+    WCHAR *status;
+    WCHAR *caption;
+    int bar_pos;
+    BOOL cancel_hidden;
+    BOOL cancel_shown;
+    BOOL cancelled;
+};
 
 static void basic_ui_request_cancel( struct msi_basic_ui *ui, HWND hwnd )
 {
@@ -247,99 +232,125 @@ static void basic_ui_request_cancel( struct msi_basic_ui *ui, HWND hwnd )
     EnableMenuItem( GetSystemMenu( hwnd, FALSE ), SC_CLOSE, MF_BYCOMMAND | MF_GRAYED );
 }
 
-static void basic_ui_apply_refresh( struct msi_basic_ui *ui, HWND hwnd )
+/* Caller holds ui->cs. */
+static void basic_ui_take_refresh_locked( struct msi_basic_ui *ui, struct basic_ui_refresh *r )
 {
-    DWORD dirty;
-    WCHAR *status = NULL, *caption = NULL;
-    int bar_pos = 0;
-    BOOL cancel_hidden = FALSE, cancel_shown = FALSE, cancelled = FALSE;
-
-    EnterCriticalSection( &ui->cs );
-    ui->refresh_posted = FALSE;
-    dirty = ui->dirty;
+    memset( r, 0, sizeof(*r) );
+    r->dirty = ui->dirty;
     ui->dirty = 0;
 
-    if (dirty & BASIC_UI_DIRTY_STATUS)
+    if (r->dirty & BASIC_UI_DIRTY_STATUS)
     {
-        status = ui->status_str;
+        r->status = ui->status_str;
         ui->status_str = NULL;
     }
-    if (dirty & BASIC_UI_DIRTY_CAPTION)
+    if (r->dirty & BASIC_UI_DIRTY_CAPTION)
     {
-        caption = ui->caption_str;
+        r->caption = ui->caption_str;
         ui->caption_str = NULL;
     }
-    if (dirty & BASIC_UI_DIRTY_PROGRESS)
-        bar_pos = basic_ui_calc_bar_pos( ui );
-    if (dirty & BASIC_UI_DIRTY_CANCEL)
+    if (r->dirty & BASIC_UI_DIRTY_PROGRESS)
+        r->bar_pos = basic_ui_calc_bar_pos( ui );
+    if (r->dirty & BASIC_UI_DIRTY_CANCEL)
     {
-        cancel_hidden = ui->cancel_hidden;
-        cancel_shown = ui->cancel_shown;
-        cancelled = ui->cancelled;
+        r->cancel_hidden = ui->cancel_hidden;
+        r->cancel_shown = ui->cancel_shown;
+        r->cancelled = ui->cancelled;
     }
-    LeaveCriticalSection( &ui->cs );
+}
 
-    if (dirty & BASIC_UI_DIRTY_STATUS)
+static void basic_ui_apply_refresh( struct msi_basic_ui *ui, HWND hwnd, struct basic_ui_refresh *r )
+{
+    if (r->dirty & BASIC_UI_DIRTY_STATUS)
     {
-        if (ui->status_text)
-            SetWindowTextW( ui->status_text, status ? status : L"" );
-        free( status );
+        if (IsWindow( hwnd ) && ui->status_text)
+            SetWindowTextW( ui->status_text, r->status ? r->status : L"" );
+        free( r->status );
     }
-    if (dirty & BASIC_UI_DIRTY_CAPTION)
+    if (r->dirty & BASIC_UI_DIRTY_CAPTION)
     {
-        if (caption && *caption)
-            SetWindowTextW( hwnd, caption );
-        free( caption );
+        if (IsWindow( hwnd ) && r->caption && *r->caption)
+            SetWindowTextW( hwnd, r->caption );
+        free( r->caption );
     }
-    if (dirty & BASIC_UI_DIRTY_PROGRESS)
+    if (r->dirty & BASIC_UI_DIRTY_PROGRESS)
     {
-        if (ui->progress_bar)
-            SendMessageW( ui->progress_bar, PBM_SETPOS, bar_pos, 0 );
+        if (IsWindow( hwnd ) && ui->progress_bar)
+            SendMessageW( ui->progress_bar, PBM_SETPOS, r->bar_pos, 0 );
     }
-    if (dirty & BASIC_UI_DIRTY_CANCEL)
+    if (r->dirty & BASIC_UI_DIRTY_CANCEL)
     {
-        if (!cancel_hidden)
+        if (IsWindow( hwnd ) && !r->cancel_hidden)
         {
             if (ui->cancel_btn)
-                ShowWindow( ui->cancel_btn, cancel_shown ? SW_SHOW : SW_HIDE );
+                ShowWindow( ui->cancel_btn, r->cancel_shown ? SW_SHOW : SW_HIDE );
             EnableMenuItem( GetSystemMenu( hwnd, FALSE ), SC_CLOSE,
-                            MF_BYCOMMAND | ((cancel_shown && !cancelled) ? MF_ENABLED : MF_GRAYED) );
+                            MF_BYCOMMAND | ((r->cancel_shown && !r->cancelled) ? MF_ENABLED : MF_GRAYED) );
         }
     }
 }
 
-static void basic_ui_show_end_dialog( struct msi_basic_ui *ui, HWND hwnd )
+static BOOL basic_ui_process_work( struct msi_basic_ui *ui, HWND hwnd )
 {
-    WCHAR *text, *title;
-    UINT flags;
-    BOOL can_show, shown = FALSE;
+    struct basic_ui_refresh refresh;
+    BOOL has_end_dialog = FALSE, can_show_end_dialog = FALSE;
+    WCHAR *end_text = NULL, *end_title = NULL;
+    UINT end_flags = 0;
+    BOOL closing;
 
     EnterCriticalSection( &ui->cs );
-    can_show = ui->hwnd && !ui->closing;
-    text = ui->end_dialog_text;
-    ui->end_dialog_text = NULL;
-    title = ui->end_dialog_title;
-    ui->end_dialog_title = NULL;
-    flags = ui->end_dialog_flags;
+    basic_ui_take_refresh_locked( ui, &refresh );
+    if (ui->end_dialog_pending)
+    {
+        ui->end_dialog_pending = FALSE;
+        has_end_dialog = TRUE;
+        can_show_end_dialog = ui->hwnd && !ui->closing;
+        end_text = ui->end_dialog_text;
+        ui->end_dialog_text = NULL;
+        end_title = ui->end_dialog_title;
+        ui->end_dialog_title = NULL;
+        end_flags = ui->end_dialog_flags;
+    }
+    closing = ui->closing;
     LeaveCriticalSection( &ui->cs );
 
-    if (can_show && text && title && IsWindow( hwnd ))
-    {
-        MessageBoxW( hwnd, text, title, flags );
-        shown = TRUE;
-    }
+    if (refresh.dirty)
+        basic_ui_apply_refresh( ui, hwnd, &refresh );
 
-    free( text );
-    free( title );
-
-    EnterCriticalSection( &ui->cs );
-    if (ui->end_dialog_done)
+    if (has_end_dialog)
     {
-        ui->end_dialog_shown = shown;
-        SetEvent( ui->end_dialog_done );
+        BOOL shown = FALSE;
+        HANDLE done_event;
+
+        if (can_show_end_dialog && end_text && end_title && IsWindow( hwnd ))
+        {
+            MessageBoxW( hwnd, end_text, end_title, end_flags );
+            shown = TRUE;
+        }
+        free( end_text );
+        free( end_title );
+
+        EnterCriticalSection( &ui->cs );
+        done_event = ui->end_dialog_done;
         ui->end_dialog_done = NULL;
+        ui->end_dialog_shown = shown;
+        if (done_event)
+            SetEvent( done_event );
+        closing = ui->closing;
+        LeaveCriticalSection( &ui->cs );
     }
-    LeaveCriticalSection( &ui->cs );
+
+    if (closing)
+    {
+        if (IsWindow( hwnd ))
+        {
+            ShowWindow( hwnd, SW_HIDE );
+            DestroyWindow( hwnd );
+        }
+        return TRUE;
+    }
+
+    return FALSE;
 }
 
 static LRESULT CALLBACK basic_ui_wndproc( HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam )
@@ -384,14 +395,18 @@ static LRESULT CALLBACK basic_ui_wndproc( HWND hwnd, UINT msg, WPARAM wParam, LP
         {
             EnterCriticalSection( &ui->cs );
             ui->hwnd = NULL;
-            if (ui->end_dialog_done && ui->end_dialog_text)
+            if (ui->end_dialog_pending)
             {
+                HANDLE done_event = ui->end_dialog_done;
+                ui->end_dialog_pending = FALSE;
+                ui->end_dialog_done = NULL;
+                ui->end_dialog_shown = FALSE;
                 free( ui->end_dialog_text );
                 ui->end_dialog_text = NULL;
                 free( ui->end_dialog_title );
                 ui->end_dialog_title = NULL;
-                SetEvent( ui->end_dialog_done );
-                ui->end_dialog_done = NULL;
+                if (done_event)
+                    SetEvent( done_event );
             }
             LeaveCriticalSection( &ui->cs );
             ui->status_text = NULL;
@@ -466,7 +481,8 @@ static DWORD WINAPI basic_ui_thread_proc( void *arg )
     RECT rc, work;
     HDC hdc;
     HWND hwnd = NULL;
-    BOOL cancel_shown, closing, need_refresh = FALSE;
+    BOOL cancel_shown, closing;
+    struct basic_ui_refresh refresh;
     HMODULE module;
     MSG msg;
 
@@ -580,17 +596,15 @@ static DWORD WINAPI basic_ui_thread_proc( void *arg )
     if (!cancel_shown)
         EnableMenuItem( GetSystemMenu( hwnd, FALSE ), SC_CLOSE, MF_BYCOMMAND | MF_GRAYED );
 
+    memset( &refresh, 0, sizeof(refresh) );
     EnterCriticalSection( &ui->cs );
     closing = ui->closing;
     if (!closing)
     {
         ui->hwnd = hwnd;
         ui->ready = TRUE;
-        if (ui->dirty && !ui->refresh_posted)
-        {
-            ui->refresh_posted = TRUE;
-            need_refresh = TRUE;
-        }
+        if (ui->dirty)
+            basic_ui_take_refresh_locked( ui, &refresh );
     }
     else
         ui->ready = TRUE;
@@ -604,48 +618,49 @@ static DWORD WINAPI basic_ui_thread_proc( void *arg )
         goto done;
     }
 
-    if (need_refresh)
-        basic_ui_apply_refresh( ui, hwnd );
+    if (refresh.dirty)
+        basic_ui_apply_refresh( ui, hwnd, &refresh );
 
     ShowWindow( hwnd, SW_SHOW );
     UpdateWindow( hwnd );
 
-    while (GetMessageW( &msg, NULL, 0, 0 ) > 0)
+    for (;;)
     {
-        if (!msg.hwnd)
+        DWORD wait = MsgWaitForMultipleObjectsEx( 1, &ui->work_event, INFINITE,
+                                                  QS_ALLINPUT, MWMO_INPUTAVAILABLE );
+        if (wait == WAIT_OBJECT_0)
         {
-            switch (msg.message)
+            if (basic_ui_process_work( ui, hwnd ))
+                break;
+        }
+        else if (wait == WAIT_OBJECT_0 + 1)
+        {
+            BOOL quit = FALSE;
+
+            while (PeekMessageW( &msg, NULL, 0, 0, PM_REMOVE ))
             {
-            case WM_BASIC_UI_REFRESH:
-                if (IsWindow( hwnd ))
-                    basic_ui_apply_refresh( ui, hwnd );
-                continue;
-            case WM_BASIC_UI_END_DIALOG:
-                basic_ui_show_end_dialog( ui, hwnd );
-                EnterCriticalSection( &ui->cs );
-                closing = ui->closing;
-                LeaveCriticalSection( &ui->cs );
-                if (closing && IsWindow( hwnd ))
+                if (msg.message == WM_QUIT)
                 {
-                    ShowWindow( hwnd, SW_HIDE );
-                    DestroyWindow( hwnd );
+                    quit = TRUE;
+                    break;
                 }
-                continue;
-            case WM_BASIC_UI_CLOSE:
-                if (IsWindow( hwnd ))
-                {
-                    ShowWindow( hwnd, SW_HIDE );
-                    DestroyWindow( hwnd );
-                }
-                else
-                    PostQuitMessage( 0 );
-                continue;
+                if (IsWindow( hwnd ) && IsDialogMessageW( hwnd, &msg ))
+                    continue;
+                TranslateMessage( &msg );
+                DispatchMessageW( &msg );
+            }
+            if (quit)
+            {
+                basic_ui_process_work( ui, hwnd );
+                break;
             }
         }
-        if (msg.hwnd && IsWindow( hwnd ) && IsDialogMessageW( hwnd, &msg ))
-            continue;
-        TranslateMessage( &msg );
-        DispatchMessageW( &msg );
+        else
+        {
+            WARN( "MsgWaitForMultipleObjectsEx failed (%lu)\n", GetLastError() );
+            basic_ui_process_work( ui, hwnd );
+            break;
+        }
     }
 
     if (IsWindow( hwnd ))
@@ -664,12 +679,15 @@ done:
     ui->hwnd = NULL;
     if (ui->end_dialog_done)
     {
+        HANDLE done_event = ui->end_dialog_done;
+        ui->end_dialog_pending = FALSE;
+        ui->end_dialog_done = NULL;
+        ui->end_dialog_shown = FALSE;
         free( ui->end_dialog_text );
         ui->end_dialog_text = NULL;
         free( ui->end_dialog_title );
         ui->end_dialog_title = NULL;
-        SetEvent( ui->end_dialog_done );
-        ui->end_dialog_done = NULL;
+        SetEvent( done_event );
     }
     module = ui->module;
     ui->module = NULL;
@@ -710,8 +728,13 @@ static struct msi_basic_ui *basic_ui_ensure_created( MSIPACKAGE *package )
         if (ui)
         {
             ui->ready_event = CreateEventW( NULL, TRUE, FALSE, NULL );
-            if (!ui->ready_event)
+            ui->work_event = CreateEventW( NULL, FALSE, FALSE, NULL );
+            if (!ui->ready_event || !ui->work_event)
             {
+                if (ui->ready_event)
+                    CloseHandle( ui->ready_event );
+                if (ui->work_event)
+                    CloseHandle( ui->work_event );
                 free( ui );
                 ui = NULL;
             }
@@ -791,18 +814,14 @@ static struct msi_basic_ui *basic_ui_ensure_created( MSIPACKAGE *package )
     {
         if (WaitForSingleObject( ui->ready_event, BASIC_UI_TIMEOUT_MS ) != WAIT_OBJECT_0)
         {
-            DWORD thread_id = 0;
             ERR( "timed out waiting for basic UI window creation\n" );
             EnterCriticalSection( &ui->cs );
-            if (ui->ready && !ui->failed && ui->hwnd)
-                thread_id = ui->thread_id;
             ui->failed = TRUE;
             ui->closing = TRUE;
             ui->ready = TRUE;
             LeaveCriticalSection( &ui->cs );
             SetEvent( ui->ready_event );
-            if (thread_id)
-                PostThreadMessageW( thread_id, WM_BASIC_UI_CLOSE, 0, 0 );
+            SetEvent( ui->work_event );
             basic_ui_release( ui );
             return NULL;
         }
@@ -929,6 +948,15 @@ void msi_basic_ui_end_dialog( MSIPACKAGE *package, UINT rc, BOOL uninstall )
     if (level != INSTALLUILEVEL_BASIC && level != INSTALLUILEVEL_NONE)
         return;
 
+    EnterCriticalSection( &basic_ui_cs );
+    if (package->basic_ui_end_dialog_called)
+    {
+        LeaveCriticalSection( &basic_ui_cs );
+        return;
+    }
+    package->basic_ui_end_dialog_called = TRUE;
+    LeaveCriticalSection( &basic_ui_cs );
+
     if (rc == ERROR_SUCCESS || rc == ERROR_SUCCESS_REBOOT_REQUIRED || rc == ERROR_SUCCESS_REBOOT_INITIATED)
     {
         str_id = uninstall ? IDS_ENDDIALOG_REMOVE_OK : IDS_ENDDIALOG_INSTALL_OK;
@@ -976,70 +1004,42 @@ void msi_basic_ui_end_dialog( MSIPACKAGE *package, UINT rc, BOOL uninstall )
 
         if ((ui = basic_ui_get( package )))
         {
-            HANDLE done_event;
-            WCHAR *dup_text, *dup_title;
-            BOOL already_called;
-
-            EnterCriticalSection( &ui->cs );
-            already_called = ui->end_dialog_called;
-            if (!already_called)
-                ui->end_dialog_called = TRUE;
-            LeaveCriticalSection( &ui->cs );
-
-            if (already_called)
-            {
-                basic_ui_release( ui );
-                free( text );
-                free( product_name );
-                return;
-            }
-
-            done_event = CreateEventW( NULL, TRUE, FALSE, NULL );
-            dup_text = wcsdup( text );
-            dup_title = wcsdup( title );
+            HANDLE done_event = CreateEventW( NULL, TRUE, FALSE, NULL );
+            WCHAR *dup_text = wcsdup( text );
+            WCHAR *dup_title = wcsdup( title );
 
             if (done_event && dup_text && dup_title)
             {
-                DWORD thread_id = 0;
+                BOOL queued = FALSE;
 
                 EnterCriticalSection( &ui->cs );
-                if (ui->ready && !ui->failed && !ui->closing && ui->hwnd && ui->thread_id)
+                if (ui->ready && !ui->failed && !ui->closing && ui->hwnd && !ui->end_dialog_pending)
                 {
                     ui->end_dialog_text = dup_text;
                     ui->end_dialog_title = dup_title;
                     ui->end_dialog_flags = mb_flags;
                     ui->end_dialog_done = done_event;
                     ui->end_dialog_shown = FALSE;
+                    ui->end_dialog_pending = TRUE;
                     dup_text = NULL;
                     dup_title = NULL;
-                    thread_id = ui->thread_id;
+                    queued = TRUE;
                 }
                 LeaveCriticalSection( &ui->cs );
 
-                if (thread_id)
+                if (queued)
                 {
-                    if (PostThreadMessageW( thread_id, WM_BASIC_UI_END_DIALOG, 0, 0 ))
-                    {
-                        WaitForSingleObject( done_event, INFINITE );
-                        EnterCriticalSection( &ui->cs );
-                        shown = ui->end_dialog_shown;
-                        ui->end_dialog_done = NULL;
-                        free( ui->end_dialog_text );
-                        ui->end_dialog_text = NULL;
-                        free( ui->end_dialog_title );
-                        ui->end_dialog_title = NULL;
-                        LeaveCriticalSection( &ui->cs );
-                    }
-                    else
-                    {
-                        EnterCriticalSection( &ui->cs );
-                        ui->end_dialog_done = NULL;
-                        free( ui->end_dialog_text );
-                        ui->end_dialog_text = NULL;
-                        free( ui->end_dialog_title );
-                        ui->end_dialog_title = NULL;
-                        LeaveCriticalSection( &ui->cs );
-                    }
+                    SetEvent( ui->work_event );
+                    WaitForSingleObject( done_event, INFINITE );
+                    EnterCriticalSection( &ui->cs );
+                    shown = ui->end_dialog_shown;
+                    ui->end_dialog_pending = FALSE;
+                    ui->end_dialog_done = NULL;
+                    free( ui->end_dialog_text );
+                    ui->end_dialog_text = NULL;
+                    free( ui->end_dialog_title );
+                    ui->end_dialog_title = NULL;
+                    LeaveCriticalSection( &ui->cs );
                 }
             }
 
@@ -1062,7 +1062,6 @@ void msi_basic_ui_destroy( MSIPACKAGE *package )
     struct msi_basic_ui *ui;
     HANDLE thread;
     DWORD thread_id;
-    BOOL post_close;
 
     if (!package)
         return;
@@ -1077,13 +1076,11 @@ void msi_basic_ui_destroy( MSIPACKAGE *package )
 
     EnterCriticalSection( &ui->cs );
     ui->closing = TRUE;
-    post_close = ui->ready && !ui->failed && ui->hwnd && ui->thread_id;
     thread = ui->thread;
     thread_id = ui->thread_id;
     LeaveCriticalSection( &ui->cs );
 
-    if (post_close && !PostThreadMessageW( thread_id, WM_BASIC_UI_CLOSE, 0, 0 ))
-        TRACE( "failed to post close to basic UI thread %lu (%lu)\n", thread_id, GetLastError() );
+    SetEvent( ui->work_event );
 
     if (thread && thread_id != GetCurrentThreadId())
     {
@@ -1098,7 +1095,7 @@ void msi_basic_ui_destroy( MSIPACKAGE *package )
 INT msi_basic_ui_process_message( MSIPACKAGE *package, INSTALLMESSAGE eMessageType, MSIRECORD *record )
 {
     struct msi_basic_ui *ui;
-    DWORD thread_id = 0;
+    BOOL signal = FALSE;
     INT rc;
 
     switch (eMessageType & 0xff000000)
@@ -1145,12 +1142,13 @@ INT msi_basic_ui_process_message( MSIPACKAGE *package, INSTALLMESSAGE eMessageTy
             free( ui->status_str );
             ui->status_str = text;
             ui->dirty |= BASIC_UI_DIRTY_STATUS;
-            thread_id = basic_ui_take_refresh_thread_locked( ui );
+            signal = !ui->failed && !ui->closing;
         }
         rc = basic_ui_return_code_locked( package, ui );
         LeaveCriticalSection( &ui->cs );
 
-        basic_ui_post_refresh( ui, thread_id );
+        if (signal)
+            SetEvent( ui->work_event );
         basic_ui_release( ui );
         return rc;
     }
@@ -1165,12 +1163,13 @@ INT msi_basic_ui_process_message( MSIPACKAGE *package, INSTALLMESSAGE eMessageTy
         if (ui->action_advance && ui->action_step)
         {
             if (basic_ui_advance_progress_locked( ui, ui->action_step ))
-                thread_id = basic_ui_take_refresh_thread_locked( ui );
+                signal = !ui->failed && !ui->closing;
         }
         rc = basic_ui_return_code_locked( package, ui );
         LeaveCriticalSection( &ui->cs );
 
-        basic_ui_post_refresh( ui, thread_id );
+        if (signal)
+            SetEvent( ui->work_event );
         basic_ui_release( ui );
         return rc;
 
@@ -1200,11 +1199,12 @@ INT msi_basic_ui_process_message( MSIPACKAGE *package, INSTALLMESSAGE eMessageTy
         EnterCriticalSection( &ui->cs );
         if (msg_type != MSI_NULL_INTEGER &&
             basic_ui_handle_progress_locked( ui, msg_type, ticks, val3, val4 ))
-            thread_id = basic_ui_take_refresh_thread_locked( ui );
+            signal = !ui->failed && !ui->closing;
         rc = basic_ui_return_code_locked( package, ui );
         LeaveCriticalSection( &ui->cs );
 
-        basic_ui_post_refresh( ui, thread_id );
+        if (signal)
+            SetEvent( ui->work_event );
         basic_ui_release( ui );
         return rc;
     }
@@ -1227,9 +1227,10 @@ INT msi_basic_ui_process_message( MSIPACKAGE *package, INSTALLMESSAGE eMessageTy
                     free( ui->caption_str );
                     ui->caption_str = dup;
                     ui->dirty |= BASIC_UI_DIRTY_CAPTION;
-                    thread_id = basic_ui_take_refresh_thread_locked( ui );
+                    signal = !ui->failed && !ui->closing;
                     LeaveCriticalSection( &ui->cs );
-                    basic_ui_post_refresh( ui, thread_id );
+                    if (signal)
+                        SetEvent( ui->work_event );
                 }
                 basic_ui_release( ui );
             }
@@ -1247,7 +1248,7 @@ INT msi_basic_ui_process_message( MSIPACKAGE *package, INSTALLMESSAGE eMessageTy
                     {
                         ui->cancel_shown = show;
                         ui->dirty |= BASIC_UI_DIRTY_CANCEL;
-                        thread_id = basic_ui_take_refresh_thread_locked( ui );
+                        signal = TRUE;
                     }
                     rc = basic_ui_return_code_locked( package, ui );
                 }
@@ -1255,7 +1256,8 @@ INT msi_basic_ui_process_message( MSIPACKAGE *package, INSTALLMESSAGE eMessageTy
                     rc = IDOK;   /* no window (it could not be made, or it is closing): handled, nothing to cancel */
                 LeaveCriticalSection( &ui->cs );
 
-                basic_ui_post_refresh( ui, thread_id );
+                if (signal)
+                    SetEvent( ui->work_event );
                 basic_ui_release( ui );
                 return rc;
             }
