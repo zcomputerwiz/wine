@@ -5460,6 +5460,14 @@ static const struct query_test xpath_test[] =
             "T1.E5.E1.E5.E1.E2.D1 T1.E2.E5.E1.E2.D1 T1.E2.E2.E5.E1.E2.D1 T3.E2.E5.E1.E2.D1 "
             "T1.E4.E2.E5.E1.E2.D1 T5.E2.E5.E1.E2.D1 T7.E2.E5.E1.E2.D1" },
     { "node()", "E1.E2.D1 E2.E2.D1 E3.E2.D1 E4.E2.D1" },
+    /* unary minus */
+    { "self::node()[-1 = -1]", "E2.D1" },
+    { "self::node()[0 - 1 = -1]", "E2.D1" },
+    { "self::node()[number('-1') = -1]", "E2.D1" },
+    { "self::node()[-(1) = -1]", "E2.D1" },
+    { "self::node()[0 = -0]", "E2.D1" },
+    { "self::node()[2 - -1 = 3]", "E2.D1" },
+    { "self::node()[-1 != -1]", "" },
     { NULL }
 };
 
