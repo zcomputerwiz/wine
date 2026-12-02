@@ -2198,7 +2198,9 @@ static int load_key_option( struct key *key, const char *buffer, struct file_loa
         /* the system tier's stored key permission */
         if (hexlen & 1) goto bad_sd;  /* odd length */
         size = hexlen / 2;
-        if (!size || size > 65536) goto bad_sd;  /* empty or too large */
+        /* empty, or larger than any valid descriptor: two ACLs of at most 0xffff bytes each (their size is 16 bits),
+         * an owner and a group (a SID has at most 15 sub-authorities); the writer saves whatever the key has */
+        if (!size || size > sizeof(struct security_descriptor) + 2 * sizeof(struct sid) + 2 * 0xffff) goto bad_sd;
         for (n = 0; n < hexlen; n++)
             if (!isxdigit( hex[n] )) goto bad_sd;  /* non-hex character */
         if (!(sd = mem_alloc( size ))) return 0;
