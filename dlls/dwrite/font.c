@@ -6552,10 +6552,17 @@ HRESULT create_colorglyphenum(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run,
         return DWRITE_E_NOCOLOR;
     }
 
+    /* The image formats are what the caller can draw, not a demand: a run of glyphs without colour data gives
+       DWRITE_E_NOCOLOR whatever formats are asked for, and callers then draw it as a regular run. WinUI asks for all
+       formats (0xff); failing that call left its icon and text runs in a COLR font undrawn. Only COLR layers are
+       produced here; the image formats are not. */
     if (formats & ~(DWRITE_GLYPH_IMAGE_FORMATS_TRUETYPE | DWRITE_GLYPH_IMAGE_FORMATS_CFF | DWRITE_GLYPH_IMAGE_FORMATS_COLR))
     {
-        FIXME("Unimplemented formats requested %#x.\n", formats);
-        return E_NOTIMPL;
+        static int once;
+        if (!once++) FIXME("Image formats %#x are not supported, ignoring them.\n", formats);
+        formats &= DWRITE_GLYPH_IMAGE_FORMATS_TRUETYPE | DWRITE_GLYPH_IMAGE_FORMATS_CFF | DWRITE_GLYPH_IMAGE_FORMATS_COLR;
+        if (!(formats & DWRITE_GLYPH_IMAGE_FORMATS_COLR))
+            return DWRITE_E_NOCOLOR;
     }
 
     if (!(colorglyphenum = calloc(1, sizeof(*colorglyphenum))))
