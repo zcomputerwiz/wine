@@ -1846,17 +1846,45 @@ int session0_user_hive_remote(void)
     return hive_link != NULL;
 }
 
+#define USER_HIVE_TMP "user.reg.wex-session0"
+
+/* Windows keeps a loaded hive's files open without sharing: the user's programs get a sharing violation for any open
+ * but one for the attributes, and cannot rename or replace the file (measured on Windows 11, 2026-12-01: NTUSER.DAT
+ * and UsrClass.dat give error 32 to read, write and delete opens and to a rename). A launcher-started server does the
+ * same for the user's hive it serves, user.reg and the temporary file it writes it through, so that no program of
+ * the session changes the hive behind session 0 (a planted #sd line would win over session 0's own descriptors at
+ * the next load), and its prefix directory cannot be opened for deletion or renaming. A plain prefix keeps Wine's
+ * behaviour. Native code that calls Linux itself is not held back by this (docs/TOKEN_SECURITY.md, T5). */
+int session0_hive_file_in_use( const struct stat *st, unsigned int access )
+{
+    static const char * const names[] = { "user.reg", USER_HIVE_TMP };
+    struct stat ref;
+    unsigned int i;
+
+    if (!sysrun_active) return 0;
+    if (S_ISDIR( st->st_mode ))
+        return (access & DELETE) && !fstat( config_dir_fd, &ref ) &&
+               ref.st_dev == st->st_dev && ref.st_ino == st->st_ino;
+    if (!S_ISREG( st->st_mode ) || !(access & ~(FILE_READ_ATTRIBUTES | SYNCHRONIZE | READ_CONTROL))) return 0;
+    for (i = 0; i < ARRAY_SIZE(names); i++)
+        if (!fstatat( config_dir_fd, names[i], &ref, AT_SYMLINK_NOFOLLOW ) &&
+            ref.st_dev == st->st_dev && ref.st_ino == st->st_ino) return 1;
+    return 0;
+}
+
 /* write a hive that session 0 sent (a memory file) to user.reg, through a temporary file and a rename; 1 when
- * written */
+ * written. The temporary file is always a new one (O_EXCL): a handle someone opened on an earlier one cannot write
+ * into this save. */
 static int write_user_hive( int src )
 {
-    static const char tmp[] = "user.reg.wex-session0";
+    static const char tmp[] = USER_HIVE_TMP;
     char buf[65536];
     ssize_t n = 0;
     int dst, ok = 1;
 
     if (lseek( src, 0, SEEK_SET )) return 0;
-    if ((dst = openat( config_dir_fd, tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600 )) == -1)
+    unlinkat( config_dir_fd, tmp, 0 );
+    if ((dst = openat( config_dir_fd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600 )) == -1)
     {
         fprintf( stderr, "wineserver: cannot write the user hive from session 0: %s\n", strerror( errno ));
         return 0;

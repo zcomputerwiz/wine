@@ -41,6 +41,10 @@ extern void session0_init( int server_mode );
 /* the account session 0 runs as (session0_user= in the configuration), whose saved machine hives a user's
  * server accepts; (uid_t)-1 when there is none */
 extern uid_t session0_hive_owner(void);
+/* a file of the user's hive this server serves, or its prefix directory, is in use as on Windows: 1 when ACCESS on
+ * the file or directory that ST describes is refused */
+struct stat;
+extern int session0_hive_file_in_use( const struct stat *st, unsigned int access );
 /* the requests a registry-only client may make */
 extern int session0_request_allowed( enum request req );
 /* R6: a block of process and thread ids for this server (wanted: one it held before; 0: a new one); 0 for none */
