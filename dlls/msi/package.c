@@ -1088,8 +1088,28 @@ UINT msi_create_empty_local_file( LPWSTR path, LPCWSTR suffix )
             GetLastError() != ERROR_SHARING_VIOLATION)
             return ERROR_FUNCTION_FAILED;
     }
+    /* every name taken: never hand out an existing file, which the caller would overwrite */
+    if (i == 0x10000) return ERROR_FUNCTION_FAILED;
 
     return ERROR_SUCCESS;
+}
+
+/* do A and B name the same file (full paths, ignoring case)? */
+static BOOL is_same_path( const WCHAR *a, const WCHAR *b )
+{
+    WCHAR full_a[MAX_PATH], full_b[MAX_PATH];
+    DWORD len_a = GetFullPathNameW( a, MAX_PATH, full_a, NULL ), len_b = GetFullPathNameW( b, MAX_PATH, full_b, NULL );
+
+    return len_a && len_a < MAX_PATH && len_b && len_b < MAX_PATH && !wcsicmp( full_a, full_b );
+}
+
+/* a copy of a read-only file is read-only: clear that, so that it can be opened for writing or deleted */
+static BOOL clear_readonly( const WCHAR *path )
+{
+    DWORD attr = GetFileAttributesW( path );
+
+    if (attr == INVALID_FILE_ATTRIBUTES) return FALSE;
+    return !(attr & FILE_ATTRIBUTE_READONLY) || SetFileAttributesW( path, attr & ~FILE_ATTRIBUTE_READONLY );
 }
 
 static enum platform parse_platform( const WCHAR *str )
@@ -1397,12 +1417,14 @@ static void report_local_copy_failure( const WCHAR *file, UINT error )
     MessageBoxW( gUIhwnd, text, L"Windows Installer", MB_OK | MB_ICONERROR );
 }
 
-/* Is this msiexec the one the elevation broker started for a frozen package (WEXELEVATE_DOC_PATH and
- * WEXELEVATE_DOC_SHA256 set)? Then the user consented to that one file only. */
+/* Is this msiexec one the elevation broker started? Either for a frozen package (WEXELEVATE_DOC_PATH and
+ * WEXELEVATE_DOC_SHA256 set): the user consented to that one file only; or with no package it could freeze
+ * (WEXELEVATE_DOC_NONE set): the user consented to no package file, so only the Installer cache's are opened (B63). */
 BOOL msi_broker_froze_a_file(void)
 {
     WCHAR want[MAX_PATH], expected[65];
 
+    if (GetEnvironmentVariableW( L"WEXELEVATE_DOC_NONE", want, ARRAY_SIZE(want) )) return TRUE;
     return GetEnvironmentVariableW( L"WEXELEVATE_DOC_PATH", want, ARRAY_SIZE(want) ) &&
            GetEnvironmentVariableW( L"WEXELEVATE_DOC_SHA256", expected, ARRAY_SIZE(expected) ) == 64;
 }
@@ -1439,8 +1461,9 @@ static BOOL is_cached_package( const WCHAR *file )
 /* The elevation broker freezes the package of a per-machine install and gives the elevated msiexec the path and the
  * SHA-256 of what it froze (WEXELEVATE_DOC_PATH and WEXELEVATE_DOC_SHA256): the copy made here has to be that file,
  * even if the path was made to lead elsewhere after the freeze. Another file is refused: the consent window showed the
- * frozen one, and msiexec's command line may name more than the broker read (a second /i). TRUE when the broker froze
- * nothing, or for the Installer cache's copy of an installed product. */
+ * frozen one, and msiexec's command line may name more than the broker read (a second /i). An msiexec the broker
+ * started with no package frozen (WEXELEVATE_DOC_NONE) opens no file but the Installer cache's. TRUE when the broker
+ * did not start this process, or for the Installer cache's copy of an installed product. */
 BOOL msi_copy_is_frozen_file( const WCHAR *src, const WCHAR *copy )
 {
     WCHAR expected[65], hex[65];
@@ -1512,6 +1535,13 @@ UINT MSI_OpenPackageW(LPCWSTR szPackage, DWORD dwOptions, MSIPACKAGE **pPackage)
     {
         WCHAR *package_code = NULL;
 
+        /* an msiexec the broker started: a package it did not freeze is not downloaded or read at all (B63) */
+        if (msi_broker_froze_a_file() && !msi_is_frozen_file_path( szPackage ) && !is_cached_package( szPackage ))
+        {
+            WARN( "%s is not the file the broker froze\n", debugstr_w(szPackage) );
+            return ERROR_FILE_CORRUPT;
+        }
+
         if ( UrlIsW( szPackage, URLIS_URL ) )
         {
             r = msi_download_file( szPackage, cachefile );
@@ -1530,8 +1560,6 @@ UINT MSI_OpenPackageW(LPCWSTR szPackage, DWORD dwOptions, MSIPACKAGE **pPackage)
         r = get_local_package( db, localfile );
         if (r != ERROR_SUCCESS || GetFileAttributesW( localfile ) == INVALID_FILE_ATTRIBUTES)
         {
-            DWORD localfile_attr;
-
             r = msi_create_empty_local_file( localfile, L".msi" );
             if (r != ERROR_SUCCESS)
             {
@@ -1549,31 +1577,47 @@ UINT MSI_OpenPackageW(LPCWSTR szPackage, DWORD dwOptions, MSIPACKAGE **pPackage)
                 return r;
             }
             delete_on_close = TRUE;
-            if (!msi_copy_is_frozen_file( file, localfile ))
+            /* Remove read-only bit, we are opening it with write access in MSI_OpenDatabaseW below (and a refused
+             * copy has to be deletable). */
+            if (!clear_readonly( localfile ) || !msi_copy_is_frozen_file( file, localfile ))
             {
                 DeleteFileW( localfile );
                 msiobj_release( &db->hdr );
                 return ERROR_FILE_CORRUPT;
             }
-
-            /* Remove read-only bit, we are opening it with write access in MSI_OpenDatabaseW below. */
-            localfile_attr = GetFileAttributesW( localfile );
-            if (localfile_attr & FILE_ATTRIBUTE_READONLY)
-                SetFileAttributesW( localfile, localfile_attr & ~FILE_ATTRIBUTE_READONLY);
         }
-        else if (dwOptions & WINE_OPENPACKAGEFLAGS_RECACHE)
+        else if ((dwOptions & WINE_OPENPACKAGEFLAGS_RECACHE) && !is_same_path( file, localfile ))
         {
-            if (!CopyFileW( file, localfile, FALSE ))
+            WCHAR tmpfile[MAX_PATH];
+
+            /* the cached package is replaced only by a copy that passed the broker's check: a refused copy must not
+             * stay in the cache, where the next maintenance run would use it (B63) */
+            if ((r = msi_create_empty_local_file( tmpfile, L".msi" )))
             {
-                r = GetLastError();
-                WARN("unable to update cached package (%u)\n", r);
                 msiobj_release( &db->hdr );
                 return r;
             }
-            if (!msi_copy_is_frozen_file( file, localfile ))
+            if (!CopyFileW( file, tmpfile, FALSE ))
             {
+                r = GetLastError();
+                WARN("unable to update cached package (%u)\n", r);
+                DeleteFileW( tmpfile );
+                msiobj_release( &db->hdr );
+                return r;
+            }
+            if (!clear_readonly( tmpfile ) || !msi_copy_is_frozen_file( file, tmpfile ))
+            {
+                DeleteFileW( tmpfile );
                 msiobj_release( &db->hdr );
                 return ERROR_FILE_CORRUPT;
+            }
+            if (!MoveFileExW( tmpfile, localfile, MOVEFILE_REPLACE_EXISTING ))
+            {
+                r = GetLastError();
+                WARN("unable to update cached package (%u)\n", r);
+                DeleteFileW( tmpfile );
+                msiobj_release( &db->hdr );
+                return r;
             }
         }
         else
