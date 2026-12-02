@@ -30,8 +30,9 @@
 /* the link message from a user's server to session 0: header, then the token description; SCM_RIGHTS carries
  * the channel. Session 0 answers with a reply. One message per connection. */
 #define WEX_SESSION0_MAGIC    0x30535857  /* "WXS0" */
-#define WEX_SESSION0_VERSION  13  /* 10: X5; 11: B164, PIPE carries the opener's access; 12: X1; 13: B84, the
-                                   * elevation policy in the SESSION_ID reply */
+#define WEX_SESSION0_VERSION  14  /* 10: X5; 11: B164, PIPE carries the opener's access; 12: X1; 13: B84, the
+                                   * elevation policy in the SESSION_ID reply; 14: B104, PIPE carries the
+                                   * opener's quality of service */
 #define WEX_SESSION0_MAX_MSG  65536
 
 struct wex_session0_request
@@ -72,7 +73,8 @@ struct wex_session0_request
 /* PIPE (T5.2): a program of the session opens a pipe of session 0 (\pipe\WexSession0\<name> in the session). The
  * token description is followed by the pipe's name (machine: its size in bytes, UTF-16) and, since version 7, the
  * opener's process id (4 bytes; 0: none, as PIPE_WAIT has none) and, since version 11, the opener's access as it
- * asked (4 bytes, B164; the reply's value: what session 0 granted); SCM_RIGHTS: one end of
+ * asked (4 bytes, B164; the reply's value: what session 0 granted) and, since version 14, the opener's quality of
+ * service (4 bytes, B104: OPEN_SQOS_* of open_file_object; other bits are refused); SCM_RIGHTS: one end of
  * a stream socket, on which session 0 joins the pipe (each message: a 4-byte length, then the data). One
  * message, then the link closes. */
 #define WEX_SESSION0_PIPE         6

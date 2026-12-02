@@ -86,6 +86,7 @@ extern int user_is_administrator(void);
 extern int security_server_user_in_domain_group( unsigned int rid );
 extern int standard_user_session;
 extern int token_assign_label( struct token *token, const struct sid *label );
+extern struct token *token_duplicate_effective( struct token *src_token, int impersonation_level );
 extern struct token *token_duplicate( struct token *src_token, unsigned primary,
                                       int impersonation_level, const struct security_descriptor *sd,
                                       const struct luid_attr *remove_privs, unsigned int remove_priv_count,
