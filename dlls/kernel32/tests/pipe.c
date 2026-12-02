@@ -2097,7 +2097,6 @@ static void test_no_sqos_no_token(int call_index, HANDLE hToken)
     {
     case 0:
         priv_count = get_privilege_count(hToken);
-        todo_wine
         ok(priv_count == 0, "privilege count should have been 0 instead of %ld\n", priv_count);
         break;
     case 1:
@@ -2177,7 +2176,6 @@ static void test_no_sqos_revert(int call_index, HANDLE hToken)
     {
     case 0:
         priv_count = get_privilege_count(hToken);
-        todo_wine
         ok(priv_count == 0, "privilege count should have been 0 instead of %ld\n", priv_count);
         break;
     case 1:
