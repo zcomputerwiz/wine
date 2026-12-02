@@ -1435,6 +1435,7 @@ IFSFldr_PersistFolder3_Initialize (IPersistFolder3 * iface, LPCITEMIDLIST pidl)
     WCHAR wszTemp[MAX_PATH];
     int len;
     IGenericSFImpl *This = impl_from_IPersistFolder3(iface);
+    LPCITEMIDLIST last;
 
     TRACE ("(%p)->(%p)\n", This, pidl);
 
@@ -1451,8 +1452,10 @@ IFSFldr_PersistFolder3_Initialize (IPersistFolder3 * iface, LPCITEMIDLIST pidl)
     SHFree (This->sPathTarget);
     This->sPathTarget = NULL;
 
-    /* set my path */
-    if (_ILIsSpecialFolder(pidl) && IsEqualCLSID( This->pclsid, _ILGetGUIDPointer(pidl) ))
+    /* set my path; the folder's own item is the last one: My Computer lists My Documents and
+     * Shared Documents too, and asking My Computer for their path would bind them again */
+    last = ILFindLastID( pidl );
+    if (_ILIsSpecialFolder(last) && IsEqualCLSID( This->pclsid, _ILGetGUIDPointer(last) ))
     {
         if (IsEqualCLSID( This->pclsid, &CLSID_MyDocuments ))
         {
