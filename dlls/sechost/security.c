@@ -376,6 +376,9 @@ static BOOL print_ace(void *pace, WCHAR **pwptr, ULONG *plen)
         case SYSTEM_ALARM_ACE_TYPE:
             print_string(L"AL", -1, pwptr, plen);
             break;
+        case SYSTEM_MANDATORY_LABEL_ACE_TYPE:
+            print_string(L"ML", -1, pwptr, plen);
+            break;
     }
     print_string(L";", -1, pwptr, plen);
 
@@ -394,7 +397,14 @@ static BOOL print_ace(void *pace, WCHAR **pwptr, ULONG *plen)
     if (piace->Header.AceFlags & FAILED_ACCESS_ACE_FLAG)
         print_string(L"FA", -1, pwptr, plen);
     print_string(L";", -1, pwptr, plen);
-    print_rights(piace->Mask, pwptr, plen);
+    if (piace->Header.AceType == SYSTEM_MANDATORY_LABEL_ACE_TYPE)
+    {
+        /* a label's policy, as Windows prints it ("NWNR") */
+        if (piace->Mask & SYSTEM_MANDATORY_LABEL_NO_WRITE_UP) print_string(L"NW", -1, pwptr, plen);
+        if (piace->Mask & SYSTEM_MANDATORY_LABEL_NO_READ_UP) print_string(L"NR", -1, pwptr, plen);
+        if (piace->Mask & SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP) print_string(L"NX", -1, pwptr, plen);
+    }
+    else print_rights(piace->Mask, pwptr, plen);
     print_string(L";", -1, pwptr, plen);
     sid_start = &piace->SidStart;
     if (is_object_ace(piace->Header.AceType))
@@ -548,7 +558,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH ConvertSecurityDescriptorToStringSecurityDescripto
         return FALSE;
     if ((flags & DACL_SECURITY_INFORMATION) && !print_dacl(sd, NULL, &len))
         return FALSE;
-    if ((flags & SACL_SECURITY_INFORMATION) && !print_sacl(sd, NULL, &len))
+    if ((flags & (SACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION)) && !print_sacl(sd, NULL, &len))
         return FALSE;
 
     wstr = wptr = LocalAlloc( 0, (len + 1) * sizeof(WCHAR) );
@@ -567,7 +577,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH ConvertSecurityDescriptorToStringSecurityDescripto
         LocalFree(wstr);
         return FALSE;
     }
-    if ((flags & SACL_SECURITY_INFORMATION) && !print_sacl(sd, &wptr, NULL))
+    if ((flags & (SACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION)) && !print_sacl(sd, &wptr, NULL))
     {
         LocalFree(wstr);
         return FALSE;

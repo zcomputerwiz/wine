@@ -181,7 +181,8 @@ static void token_destroy( struct object *obj );
 static int token_set_sd( struct object *obj, const struct security_descriptor *sd,
                          unsigned int set_info );
 static struct list *token_get_kernel_obj_list( struct object *obj );
-static struct security_descriptor *create_security_label_sd( struct token *token, const struct sid *label_sid );
+static struct security_descriptor *create_security_label_sd( struct token *token, const struct sid *label_sid,
+                                                             unsigned int policy );
 static inline void allocate_luid( struct luid *luid );
 
 static const struct object_ops token_ops =
@@ -926,7 +927,8 @@ struct token *token_duplicate( struct token *src_token, unsigned primary,
         if (!has_label)
         {
             struct sid label_sid = { SID_REVISION, 1, SECURITY_MANDATORY_LABEL_AUTHORITY, { token->integrity_rid } };
-            struct security_descriptor *label_sd = create_security_label_sd( token, &label_sid );
+            struct security_descriptor *label_sd = create_security_label_sd( token, &label_sid,
+                                                                             SYSTEM_MANDATORY_LABEL_NO_WRITE_UP );
 
             if (!label_sd)
             {
@@ -996,7 +998,8 @@ struct sid_data
     unsigned int subauth[MAX_SUBAUTH_COUNT];
 };
 
-static struct security_descriptor *create_security_label_sd( struct token *token, const struct sid *label_sid )
+static struct security_descriptor *create_security_label_sd( struct token *token, const struct sid *label_sid,
+                                                             unsigned int policy )
 {
     size_t sid_size = sid_len( label_sid ), sacl_size, sd_size;
     struct security_descriptor *sd;
@@ -1020,10 +1023,29 @@ static struct security_descriptor *create_security_label_sd( struct token *token
     sacl->count    = 1;
     sacl->pad2     = 0;
 
-    set_ace( ace_first( sacl ), label_sid, SYSTEM_MANDATORY_LABEL_ACE_TYPE, 0,
-             SYSTEM_MANDATORY_LABEL_NO_WRITE_UP );
+    set_ace( ace_first( sacl ), label_sid, SYSTEM_MANDATORY_LABEL_ACE_TYPE, 0, policy );
     assert( sd_is_valid( sd, sd_size ) );
     return sd;
+}
+
+/* B94: the descriptor Windows gives a new process that its creator gave none (measured on Windows 11): owner and
+ * group from its token, the token's default DACL, and the token's integrity as a label with no-write-up and
+ * no-read-up, so that a process of a lower integrity of the same user may only query, synchronize with and
+ * terminate it */
+int token_set_process_sd( struct object *obj, struct token *token )
+{
+    struct sid label_sid = { SID_REVISION, 1, SECURITY_MANDATORY_LABEL_AUTHORITY, { token->integrity_rid } };
+    struct security_descriptor *label_sd;
+    int ret;
+
+    if (!token_get_default_dacl( token )) return 1;  /* nothing to build the DACL from: left as before */
+    if (!(label_sd = create_security_label_sd( token, &label_sid, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP |
+                                                                  SYSTEM_MANDATORY_LABEL_NO_READ_UP )))
+        return 0;
+    ret = set_sd_defaults_from_token( obj, label_sd, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
+                                      DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION, token );
+    free( label_sd );
+    return ret;
 }
 
 int token_assign_label( struct token *token, const struct sid *label )
@@ -1031,7 +1053,7 @@ int token_assign_label( struct token *token, const struct sid *label )
     struct security_descriptor *sd;
     int ret = 0;
 
-    if ((sd = create_security_label_sd( token, label )))
+    if ((sd = create_security_label_sd( token, label, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP )))
     {
         ret = set_sd_defaults_from_token( &token->obj, sd, LABEL_SECURITY_INFORMATION, token );
         if (ret)
@@ -1767,10 +1789,14 @@ static unsigned int token_access_check( struct token *token,
                     if (token->integrity_rid < obj_integrity)
                     {
                         unsigned int policy = m_ace->mask;
+                        /* B94: rights the type also maps to GENERIC_EXECUTE stay (READ_CONTROL excepted): a process's
+                         * mapping adds PROCESS_QUERY_LIMITED_INFORMATION to its read and write rights, and Windows 11
+                         * lets a Low process query a Medium one (no-read-up still refuses READ_CONTROL) */
+                        unsigned int keep = mapping->exec & ~READ_CONTROL;
                         if (!policy || (policy & 1 /* SYSTEM_MANDATORY_LABEL_NO_WRITE_UP */))
-                            denied_access |= (mapping->write & ~(READ_CONTROL | SYNCHRONIZE)) | WRITE_DAC | WRITE_OWNER | DELETE;
+                            denied_access |= (mapping->write & ~(READ_CONTROL | SYNCHRONIZE | keep)) | WRITE_DAC | WRITE_OWNER | DELETE;
                         if (policy & 2 /* SYSTEM_MANDATORY_LABEL_NO_READ_UP */)
-                            denied_access |= mapping->read & ~SYNCHRONIZE;
+                            denied_access |= mapping->read & ~(SYNCHRONIZE | keep);
                         if (policy & 4 /* SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP */)
                             denied_access |= mapping->exec & ~(READ_CONTROL | SYNCHRONIZE);
                     }
@@ -2191,7 +2217,10 @@ int check_object_access(struct token *token, struct object *obj, unsigned int *a
                     unsigned int obj_integrity = sid->sub_auth[sid->sub_count - 1];
                     if (token->integrity_rid < obj_integrity)
                     {
-                        unsigned int write_mask = (mapping.write & ~(READ_CONTROL | SYNCHRONIZE)) | WRITE_DAC | WRITE_OWNER | DELETE;
+                        /* the type's own generic mapping (B94): a process's mapped rights add
+                         * PROCESS_QUERY_LIMITED_INFORMATION to its read and write ones, which no label refuses */
+                        const struct generic_map *raw = &obj->ops->type->mapping;
+                        unsigned int write_mask = (raw->write & ~(READ_CONTROL | SYNCHRONIZE)) | WRITE_DAC | WRITE_OWNER | DELETE;
                         if (*access & write_mask)
                         {
                             set_error( STATUS_ACCESS_DENIED );
