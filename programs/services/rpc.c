@@ -2450,7 +2450,9 @@ static DWORD WINAPI remote_notify_thread(void *arg)
             break;
         }
         LeaveCriticalSection(&remote_notify_cs);
-        Sleep(REMOTE_NOTIFY_INTERVAL);
+        /* B52: a close of the service handle sets the event, so the watch ends at once instead of after the interval
+         * (the thread's reference keeps the event) */
+        WaitForSingleObject(notify->event, REMOTE_NOTIFY_INTERVAL);
     }
     sc_notify_release(notify);  /* the thread's */
     return 0;
