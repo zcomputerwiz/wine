@@ -32,6 +32,7 @@
 #include "objbase.h"
 #include "oleauto.h"
 #include "sddl.h"
+#include "winternl.h"
 
 #include "msipriv.h"
 #include "winemsi.h"
@@ -571,24 +572,12 @@ UINT CDECL __wine_msi_call_dll_function(DWORD client_pid, const GUID *guid)
     return r;
 }
 
-/* The elevation helper is unset when HKLM\Software\Wine\Elevation\Helper is absent or an empty string.
- * Same rule as is_elevation_helper_unset() in ntdll. While it is not unset, elevation is enforced: a linked
- * token is never used, the elevation broker starts elevated programs (docs/ELEVATION_CALLERS_WORKORDER.md, E4). */
+/* The elevation switch (HKLM\Software\Wine\Elevation\Helper) as the server enforces it (B84: one source). While
+ * enforced, a linked token is never used, the elevation broker starts elevated programs
+ * (docs/ELEVATION_CALLERS_WORKORDER.md, E4). */
 BOOL msi_elevation_helper_unset(void)
 {
-    WCHAR value[MAX_PATH];
-    DWORD type, size = sizeof(value) - sizeof(WCHAR);
-    HKEY key;
-    LSTATUS status;
-
-    status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Wine\\Elevation", 0, KEY_READ | KEY_WOW64_64KEY, &key);
-    if (status == ERROR_FILE_NOT_FOUND) return TRUE;
-    if (status) return FALSE;
-    status = RegQueryValueExW(key, L"Helper", NULL, &type, (BYTE *)value, &size);
-    RegCloseKey(key);
-    if (status == ERROR_FILE_NOT_FOUND) return TRUE;
-    return status == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) && !(size % sizeof(WCHAR)) &&
-           (!size || !value[0]);
+    return !__wine_elevation_enforced();
 }
 
 static HANDLE get_admin_token(void)

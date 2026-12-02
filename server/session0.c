@@ -753,14 +753,20 @@ static unsigned int relink_delay;  /* seconds, doubled after each failed try up 
 static int request_session_id( unsigned int wanted );
 static void schedule_relink( unsigned int delay );
 
+/* B84, B115: this server took session 0's elevation policy at its registration (and keeps it for its life) */
+static int policy_from_session0;
+static int session_ending;  /* session 0 came back with another policy: this server is shutting down */
+
 #ifdef WEX_X0_LAB_TEST
 static int lab_relink_held;  /* the lab keeps the link down (past the owner's bound for a lost peer) */
 #endif
 
 static void relink( void *private )
 {
+    int linked;
+
     relink_timeout = NULL;
-    if (session_link) return;
+    if (session_link || session_ending) return;
 #ifdef WEX_X0_LAB_TEST
     if (lab_relink_held)
     {
@@ -768,7 +774,14 @@ static void relink( void *private )
         return;
     }
 #endif
-    if (request_session_id( default_session_id ))
+    if ((linked = request_session_id( default_session_id )) < 0)
+    {
+        /* B84: the session ran under the other policy; it ends, as a Windows session ends at a reboot */
+        session_ending = 1;
+        shutdown_master_socket();
+        return;
+    }
+    if (linked)
     {
         unsigned int i, block;
 
@@ -935,12 +948,14 @@ static int open_session_link( int sock )
 }
 
 /* T6.1: the session id of this server's logon from session 0 (wanted 0), or this server's own id again after
- * session 0 restarted; T6.2: the link stays as the session link. 1 when linked */
+ * session 0 restarted; T6.2: the link stays as the session link. 1 when linked; -1 when session 0 came back with
+ * another elevation policy than the one this server took at its registration (B84: the session must end) */
 static int request_session_id( unsigned int wanted )
 {
     struct wex_session0_request hdr = { WEX_SESSION0_MAGIC, WEX_SESSION0_VERSION, 0, WEX_SESSION0_SESSION_ID, wanted };
     struct wex_session0_reply answer;
     struct pollfd pfd;
+    unsigned int enforced;
     int sock;
 
     if ((sock = connect_session0( 0 )) == -1) return 0;
@@ -954,8 +969,32 @@ static int request_session_id( unsigned int wanted )
         recv( sock, &answer, sizeof(answer), 0 ) == sizeof(answer) && answer.magic == WEX_SESSION0_MAGIC &&
         !answer.status && answer.value && (!wanted || answer.value == wanted))
     {
+        /* B84, B115: the policy is exactly 0 or WEX_SESSION0_ELEVATION_ENFORCED; any other bit is not a registration */
+        enforced = answer.flags & WEX_SESSION0_ELEVATION_ENFORCED;
+        if (answer.flags & ~WEX_SESSION0_ELEVATION_ENFORCED)
+        {
+            fprintf( stderr, "wineserver: session 0 answered an unknown elevation policy %#x\n", answer.flags );
+            close( sock );
+            return wanted && policy_from_session0 ? -1 : 0;
+        }
+        if (wanted && policy_from_session0 && !enforced != !elevation_enforced())
+        {
+            fprintf( stderr, "wineserver: session 0 restarted with elevation %s; this session ran with %s and ends\n",
+                     enforced ? "on" : "off", elevation_enforced() ? "on" : "off" );
+            close( sock );
+            return -1;
+        }
         default_session_id = answer.value;
-        if (open_session_link( sock )) return session_link != NULL;
+        if (open_session_link( sock ))
+        {
+            /* the policy comes only with the first registration; a server that never registered reads its own */
+            if (session_link && !wanted && !policy_from_session0)
+            {
+                elevation_fix( enforced );
+                policy_from_session0 = 1;
+            }
+            return session_link != NULL;
+        }
     }
     close( sock );
     return 0;
@@ -1422,8 +1461,8 @@ static void session0_link_event( struct fd *fd, int event )
         hdr->magic != WEX_SESSION0_MAGIC || hdr->version != WEX_SESSION0_VERSION ||
         (!is_pipe_request( hdr->type ) && hdr->desc_size != n - sizeof(*hdr)) ||
         (is_pipe_request( hdr->type ) && (hdr->desc_size > n - sizeof(*hdr) ||
-                                          hdr->name_size +  /* PIPE: the opener's id and access (B164) */
-                                          (hdr->type == WEX_SESSION0_PIPE ? 2 * sizeof(unsigned int) : 0) !=
+                                          hdr->name_size +  /* PIPE: the opener's id, access (B164), sqos (B104) */
+                                          (hdr->type == WEX_SESSION0_PIPE ? 3 * sizeof(unsigned int) : 0) !=
                                           n - sizeof(*hdr) - hdr->desc_size)) ||
         (hdr->type != WEX_SESSION0_CHANNEL && hdr->type != WEX_SESSION0_USER_HIVE &&
          hdr->type != WEX_SESSION0_SESSION_ID && hdr->type != WEX_SESSION0_BLOCK && !is_pipe_request( hdr->type )) ||
@@ -1456,6 +1495,8 @@ static void session0_link_event( struct fd *fd, int event )
         {
             reply.status = STATUS_SUCCESS;
             reply.value = wanted ? wanted : next_session_id++;
+            /* B84, B115: the elevation switch as session 0 fixed it at its start */
+            reply.flags = elevation_enforced() ? WEX_SESSION0_ELEVATION_ENFORCED : 0;
             /* T6.2: the link stays as the session link; a first order checks that the server takes orders */
             if (channel != -1) close( channel );
             free( buf );
@@ -1515,19 +1556,29 @@ static void session0_link_event( struct fd *fd, int event )
         else
         {
             int session = peer_session( link );  /* R9: the session of the bridge's peer server */
-            unsigned int client_pid, lease, access, granted = 0;
+            unsigned int client_pid, lease, access, sqos, granted = 0;
+            const char *extra = (const char *)(hdr + 1) + hdr->desc_size + hdr->name_size;
 
             memcpy( name, (const char *)(hdr + 1) + hdr->desc_size, hdr->name_size );
             /* R6 step 2: the opener's process id, after the name; kept only when it is in a block of the peer
              * server's (an id no other server has), else 0 as before; the lease goes with it */
-            memcpy( &client_pid, (const char *)(hdr + 1) + hdr->desc_size + hdr->name_size, sizeof(client_pid) );
+            memcpy( &client_pid, extra, sizeof(client_pid) );
             /* B164: the opener's access as it asked, after the id; the reply's value is what it was granted */
-            memcpy( &access, (const char *)(hdr + 1) + hdr->desc_size + hdr->name_size + sizeof(client_pid),
-                    sizeof(access) );
+            memcpy( &access, extra + sizeof(client_pid), sizeof(access) );
+            /* B104: the opener's quality of service, after the access: the server impersonates it no higher */
+            memcpy( &sqos, extra + sizeof(client_pid) + sizeof(access), sizeof(sqos) );
             if (!(lease = id_of_peer( client_pid, link ))) client_pid = 0;
-            fcntl( channel, F_SETFL, O_NONBLOCK );
-            reply.status = pipe_bridge_accept( token, name, hdr->name_size, channel, link->peer_uid, session,
-                                               client_pid, lease, access, &granted );
+            if (sqos & ~(OPEN_SQOS_LEVEL_MASK | OPEN_SQOS_DYNAMIC | OPEN_SQOS_EFFECTIVE | OPEN_SQOS_PRESENT))
+            {
+                reply.status = STATUS_INVALID_PARAMETER;
+                close( channel );
+            }
+            else
+            {
+                fcntl( channel, F_SETFL, O_NONBLOCK );
+                reply.status = pipe_bridge_accept( token, name, hdr->name_size, channel, link->peer_uid, session,
+                                                   client_pid, lease, access, sqos, &granted );
+            }
             if (!reply.status) reply.value = granted;
         }
         channel = -1;  /* the bridge owns it now, or it was closed */
@@ -1990,7 +2041,8 @@ void session0_client_exit(void)
 /* T5.2, a user's server: a pipe request to session 0 (TYPE: PIPE with SOCK, one end of a stream socket that
  * session 0 joins to the pipe, or PIPE_WAIT without), for the token; session 0's status */
 static unsigned int pipe_request( unsigned int type, struct token *token, const WCHAR *name, data_size_t len,
-                                  int sock, unsigned int client_pid, unsigned int access, unsigned int *granted )
+                                  int sock, unsigned int client_pid, unsigned int access, unsigned int sqos,
+                                  unsigned int *granted )
 {
     struct wex_session0_reply answer;
     data_size_t size, extra_size = len;
@@ -2001,14 +2053,16 @@ static unsigned int pipe_request( unsigned int type, struct token *token, const 
 
     if (!session0_client) return STATUS_OBJECT_NAME_NOT_FOUND;
     size = token_describe( token, NULL, 0 );
-    if (size + len + sizeof(client_pid) + sizeof(access) > WEX_SESSION0_MAX_MSG - sizeof(struct wex_session0_request))
+    if (size + len + (type == WEX_SESSION0_PIPE ? sizeof(client_pid) + sizeof(access) + sizeof(sqos) : 0) >
+        WEX_SESSION0_MAX_MSG - sizeof(struct wex_session0_request))
         return STATUS_NAME_TOO_LONG;
     if (!(desc = mem_alloc( size ))) return STATUS_NO_MEMORY;
     token_describe( token, desc, size );
-    /* PIPE: the name, then the opener's process id (R6 step 2) and its access as asked (B164) */
+    /* PIPE: the name, then the opener's process id (R6 step 2), its access as asked (B164) and its quality of
+     * service (B104) */
     if (type == WEX_SESSION0_PIPE)
     {
-        extra_size = len + sizeof(client_pid) + sizeof(access);
+        extra_size = len + sizeof(client_pid) + sizeof(access) + sizeof(sqos);
         if (!(extra = mem_alloc( extra_size )))
         {
             free( desc );
@@ -2017,6 +2071,7 @@ static unsigned int pipe_request( unsigned int type, struct token *token, const 
         memcpy( extra, name, len );
         memcpy( extra + len, &client_pid, sizeof(client_pid) );
         memcpy( extra + len + sizeof(client_pid), &access, sizeof(access) );
+        memcpy( extra + len + sizeof(client_pid) + sizeof(access), &sqos, sizeof(sqos) );
     }
     if ((link = connect_session0( 1 )) == -1)
     {
@@ -2042,13 +2097,13 @@ static unsigned int pipe_request( unsigned int type, struct token *token, const 
 /* a user's server: whether session 0 has the pipe, for a wait (FSCTL_PIPE_WAIT) of a program in the session */
 unsigned int session0_wait_pipe( struct token *token, const WCHAR *name, data_size_t len )
 {
-    return pipe_request( WEX_SESSION0_PIPE_WAIT, token, name, len, -1, 0, 0, NULL );
+    return pipe_request( WEX_SESSION0_PIPE_WAIT, token, name, len, -1, 0, 0, 0, NULL );
 }
 
 /* T5.2, a user's server: ask session 0 to join one end of a stream socket to its named pipe, for the token; the
  * other end, or -1 with the error set */
 int session0_open_pipe( struct token *token, const WCHAR *name, data_size_t len, unsigned int access,
-                        unsigned int *granted )
+                        unsigned int sqos, unsigned int *granted )
 {
     unsigned int status;
     int sv[2];
@@ -2059,7 +2114,7 @@ int session0_open_pipe( struct token *token, const WCHAR *name, data_size_t len,
         return -1;
     }
     status = pipe_request( WEX_SESSION0_PIPE, token, name, len, sv[0], current ? current->process->id : 0, access,
-                           granted );
+                           sqos, granted );
     close( sv[0] );
     if (status)
     {

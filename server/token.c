@@ -772,6 +772,25 @@ static int filter_privilege( struct privilege *privilege, const struct luid_attr
     return 0;
 }
 
+/* B104: an impersonation copy for an effective-only client (EffectiveOnly, or a pipe opened without a quality of
+ * service): the disabled privileges are left out, as on Windows (measured: 1 of a standard user's 5 privileges) */
+struct token *token_duplicate_effective( struct token *src_token, int impersonation_level )
+{
+    struct luid_attr *remove;
+    struct privilege *privilege;
+    unsigned int count = 0;
+    struct token *token;
+
+    LIST_FOR_EACH_ENTRY( privilege, &src_token->privileges, struct privilege, entry ) count++;
+    if (!(remove = mem_alloc( (count ? count : 1) * sizeof(*remove) ))) return NULL;
+    count = 0;
+    LIST_FOR_EACH_ENTRY( privilege, &src_token->privileges, struct privilege, entry )
+        if (!privilege->enabled) remove[count++] = luid_and_attr_from_privilege( privilege );
+    token = token_duplicate( src_token, 0, impersonation_level, NULL, remove, count, NULL, 0, FALSE );
+    free( remove );
+    return token;
+}
+
 struct token *token_duplicate( struct token *src_token, unsigned primary,
                                int impersonation_level, const struct security_descriptor *sd,
                                const struct luid_attr *remove_privs, unsigned int remove_priv_count,

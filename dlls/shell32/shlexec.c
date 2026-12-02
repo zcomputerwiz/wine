@@ -33,6 +33,7 @@
 #include "winerror.h"
 #include "winreg.h"
 #include "winuser.h"
+#include "winternl.h"
 #include "shlwapi.h"
 #include "ddeml.h"
 
@@ -317,7 +318,23 @@ enum elevation_helper_status
     HELPER_INVALID = 2      /* Read denied, invalid type, odd bytes, oversized, invalid path */
 };
 
+static enum elevation_helper_status get_elevation_helper_value(WCHAR *helper, DWORD size, DWORD *error_code);
+
+/* B84: whether elevation is enforced is the server's answer (__wine_elevation_enforced), fixed for its life on a
+ * session 0 machine; the registry value is still checked for an invalid configuration. A value removed while
+ * enforcement stays on is not "unset". */
 static enum elevation_helper_status get_elevation_helper(WCHAR *helper, DWORD size, DWORD *error_code)
+{
+    enum elevation_helper_status status;
+
+    if (error_code) *error_code = ERROR_SUCCESS;
+    if (size > 0) helper[0] = 0;
+    if (!__wine_elevation_enforced()) return HELPER_UNSET;
+    status = get_elevation_helper_value(helper, size, error_code);
+    return status == HELPER_UNSET ? HELPER_CONFIGURED : status;
+}
+
+static enum elevation_helper_status get_elevation_helper_value(WCHAR *helper, DWORD size, DWORD *error_code)
 {
     HKEY hkey;
     DWORD type, bytes;

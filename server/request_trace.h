@@ -3986,6 +3986,15 @@ static void dump_set_thread_io_priority_request( const struct set_thread_io_prio
     fprintf( stderr, ", io_priority=%08x", req->io_priority );
 }
 
+static void dump_get_elevation_policy_request( const struct get_elevation_policy_request *req )
+{
+}
+
+static void dump_get_elevation_policy_reply( const struct get_elevation_policy_reply *req )
+{
+    fprintf( stderr, " enforced=%d", req->enforced );
+}
+
 typedef void (*dump_func)( const void *req );
 
 static const dump_func req_dumpers[REQ_NB_REQUESTS] =
@@ -4335,6 +4344,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_load_e1s_profile_request,
     (dump_func)dump_get_thread_io_priority_request,
     (dump_func)dump_set_thread_io_priority_request,
+    (dump_func)dump_get_elevation_policy_request,
 };
 
 static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
@@ -4684,6 +4694,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_load_e1s_profile_reply,
     (dump_func)dump_get_thread_io_priority_reply,
     NULL,
+    (dump_func)dump_get_elevation_policy_reply,
 };
 
 static const char * const req_names[REQ_NB_REQUESTS] =
@@ -5033,6 +5044,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "load_e1s_profile",
     "get_thread_io_priority",
     "set_thread_io_priority",
+    "get_elevation_policy",
 };
 
 static const struct

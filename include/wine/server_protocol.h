@@ -6918,6 +6918,19 @@ struct set_thread_io_priority_reply
 };
 
 
+struct get_elevation_policy_request
+{
+    struct request_header __header;
+    char __pad_12[4];
+};
+struct get_elevation_policy_reply
+{
+    struct reply_header __header;
+    int          enforced;
+    char __pad_12[4];
+};
+
+
 enum request
 {
     REQ_new_process,
@@ -7265,6 +7278,7 @@ enum request
     REQ_load_e1s_profile,
     REQ_get_thread_io_priority,
     REQ_set_thread_io_priority,
+    REQ_get_elevation_policy,
     REQ_NB_REQUESTS
 };
 
@@ -7617,6 +7631,7 @@ union generic_request
     struct load_e1s_profile_request load_e1s_profile_request;
     struct get_thread_io_priority_request get_thread_io_priority_request;
     struct set_thread_io_priority_request set_thread_io_priority_request;
+    struct get_elevation_policy_request get_elevation_policy_request;
 };
 union generic_reply
 {
@@ -7967,8 +7982,9 @@ union generic_reply
     struct load_e1s_profile_reply load_e1s_profile_reply;
     struct get_thread_io_priority_reply get_thread_io_priority_reply;
     struct set_thread_io_priority_reply set_thread_io_priority_reply;
+    struct get_elevation_policy_reply get_elevation_policy_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1006
+#define SERVER_PROTOCOL_VERSION 1007
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

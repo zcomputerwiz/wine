@@ -1659,8 +1659,12 @@ static void pipe_server_ioctl( struct fd *fd, ioctl_code_t code, struct async *a
                 set_error( STATUS_CANNOT_IMPERSONATE );
                 return;
             }
-            if (!(token = token_duplicate( client_token, 0, level, NULL, NULL, 0, NULL, 0, FALSE )))
-                return;
+            /* B104: effective only (asked, or no quality of service, whose default it is on Windows): the server
+             * sees none of the client's disabled privileges (measured on Windows 11) */
+            if (!(sqos & OPEN_SQOS_PRESENT) || (sqos & OPEN_SQOS_EFFECTIVE))
+                token = token_duplicate_effective( client_token, level );
+            else token = token_duplicate( client_token, 0, level, NULL, NULL, 0, NULL, 0, FALSE );
+            if (!token) return;
             if (current->token) release_object( current->token );
             current->token = token;
             return;
@@ -2664,7 +2668,9 @@ static struct object *pipe_bridge_open_remote( struct named_pipe *pipe, unsigned
         set_error( STATUS_ACCESS_DENIED );
         return NULL;
     }
-    if ((sock = session0_open_pipe( token, pipe->s0_name, pipe->s0_len, access, &granted )) == -1) return NULL;
+    /* B104: the opener's quality of service goes with it; session 0's server impersonates it no higher */
+    if ((sock = session0_open_pipe( token, pipe->s0_name, pipe->s0_len, access, open_file_sqos, &granted )) == -1)
+        return NULL;
     /* session 0 checked the request as a local open is checked (pipe_client_check); its grant is narrowed to what
      * was asked all the same (cheap, and it catches our own bugs) */
     if (!(access & MAXIMUM_ALLOWED)) granted &= asked;
@@ -2777,7 +2783,7 @@ unsigned int pipe_bridge_query( const WCHAR *name, data_size_t len, uid_t uid, i
 
 unsigned int pipe_bridge_accept( struct token *token, const WCHAR *name, data_size_t len, int sock, uid_t uid,
                                  int session, unsigned int client_pid, unsigned int lease, unsigned int access,
-                                 unsigned int *granted )
+                                 unsigned int sqos, unsigned int *granted )
 {
     /* B164: the client's own request (access), checked as a local open is (pipe_client_check, B179), with the
      * link-bound token; before, a fixed mask */
@@ -2843,7 +2849,10 @@ unsigned int pipe_bridge_accept( struct token *token, const WCHAR *name, data_si
     /* B147: the server end keeps the bridged client's bound token too, for impersonation after it leaves */
     if (server->pipe_end.imp_token) release_object( server->pipe_end.imp_token );
     server->pipe_end.imp_token = (struct token *)grab_object( token );
-    server->pipe_end.client_sqos = 0;
+    /* B104: the opener's quality of service, from its server (before: none, so any level the server may have). The
+     * bound token is a copy made at the open, so a dynamic client is seen as at its open (a static one's rule) */
+    bridge->pipe_end.client_sqos = sqos;
+    server->pipe_end.client_sqos = sqos;
     /* the opener is a process of another server. Its id comes from a block session 0 leased to that server (R6), so
        it names no process here and is unique on the machine; 0 when the opener's server gave none that session 0
        could check (also no stale id of an earlier client) */

@@ -86,6 +86,7 @@ extern int user_is_administrator(void);
 extern int security_server_user_in_domain_group( unsigned int rid );
 extern int standard_user_session;
 extern int token_assign_label( struct token *token, const struct sid *label );
+extern struct token *token_duplicate_effective( struct token *src_token, int impersonation_level );
 extern struct token *token_duplicate( struct token *src_token, unsigned primary,
                                       int impersonation_level, const struct security_descriptor *sd,
                                       const struct luid_attr *remove_privs, unsigned int remove_priv_count,
@@ -175,8 +176,10 @@ extern struct security_descriptor *make_proxy_sd( unsigned int granted );
 extern struct security_descriptor *make_pipe_default_sd( struct token *token );
 extern int proxy_set_sd( struct object *obj, const struct security_descriptor *sd, unsigned int set_info );
 
-/* elevation enforcement is on while an elevation helper is configured (registry.c) */
+/* elevation enforcement is on while an elevation helper is configured (registry.c); on a session 0 machine the value
+ * is fixed for the server's life (elevation_fix, B84, B115) */
 extern int elevation_helper_unset(void);
+extern void elevation_fix( int enforced );
 extern int uwp_compatibility_enabled( const struct sid *user );
 static inline int elevation_enforced(void) { return !elevation_helper_unset(); }
 extern int object_is_registry_key( struct object *obj );
