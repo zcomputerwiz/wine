@@ -7920,6 +7920,33 @@ static UINT ACTION_PerformEndAction( MSIPACKAGE *package, const WCHAR *action, U
  * TOP level entry points
  *****************************************************/
 
+static BOOL is_uninstall( MSIPACKAGE *package )
+{
+    WCHAR *remove;
+    MSIFEATURE *feature;
+    BOOL any_removed = FALSE;
+
+    if ((remove = msi_dup_property( package->db, L"REMOVE" )))
+    {
+        BOOL all = !wcsicmp( remove, L"ALL" );
+        free( remove );
+        if (all) return TRUE;
+    }
+
+    if (list_empty( &package->features ))
+        return FALSE;
+
+    LIST_FOR_EACH_ENTRY( feature, &package->features, MSIFEATURE, entry )
+    {
+        if (feature->Action == INSTALLSTATE_ABSENT)
+            any_removed = TRUE;
+        else if (feature->Installed != INSTALLSTATE_ABSENT || feature->Action != INSTALLSTATE_UNKNOWN)
+            return FALSE;
+    }
+
+    return any_removed;
+}
+
 UINT MSI_InstallPackage( MSIPACKAGE *package, LPCWSTR szPackagePath,
                          LPCWSTR szCommandLine )
 {
@@ -8036,7 +8063,9 @@ UINT MSI_InstallPackage( MSIPACKAGE *package, LPCWSTR szPackagePath,
     free( action );
 
     if (rc == ERROR_SUCCESS && package->need_reboot_at_end)
-        return ERROR_SUCCESS_REBOOT_REQUIRED;
+        rc = ERROR_SUCCESS_REBOOT_REQUIRED;
+
+    msi_basic_ui_end_dialog( package, rc, is_uninstall( package ) );
 
     return rc;
 }

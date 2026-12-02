@@ -65,6 +65,10 @@ STRINGTABLE
 	100	"New Folder"
 	IDS_WINDOWS_INSTALLER "Windows Installer"
 	IDS_CANCEL "Cancel"
+	IDS_ENDDIALOG_INSTALL_OK "%s installation completed successfully."
+	IDS_ENDDIALOG_REMOVE_OK "%s removal completed successfully."
+	IDS_ENDDIALOG_FAILED "%s installation operation failed."
+	IDS_ENDDIALOG_CANCELLED "%s installation was interrupted."
 }
 
 /* Error messages */

@@ -19,9 +19,11 @@
  */
 
 #include <stdarg.h>
+#include <stdio.h>
 
 #include "windef.h"
 #include "winbase.h"
+#include "winerror.h"
 #include "wingdi.h"
 #include "winuser.h"
 #include "commctrl.h"
@@ -433,6 +435,72 @@ HWND msi_basic_ui_get_hwnd( MSIPACKAGE *package )
     if (!package || !package->basic_ui)
         return NULL;
     return package->basic_ui->hwnd;
+}
+
+void msi_basic_ui_end_dialog( MSIPACKAGE *package, UINT rc, BOOL uninstall )
+{
+    INSTALLUILEVEL level;
+    WCHAR default_title[128], fmt[256];
+    WCHAR *product_name, *text;
+    const WCHAR *name, *title;
+    UINT str_id, mb_flags;
+    HWND owner;
+    size_t len;
+
+    if (!package || !(package->ui_level & INSTALLUILEVEL_ENDDIALOG))
+        return;
+
+    level = package->ui_level & INSTALLUILEVEL_MASK;
+    if (level != INSTALLUILEVEL_BASIC && level != INSTALLUILEVEL_NONE)
+        return;
+
+    if (rc == ERROR_SUCCESS || rc == ERROR_SUCCESS_REBOOT_REQUIRED || rc == ERROR_SUCCESS_REBOOT_INITIATED)
+    {
+        str_id = uninstall ? IDS_ENDDIALOG_REMOVE_OK : IDS_ENDDIALOG_INSTALL_OK;
+        mb_flags = MB_OK | MB_ICONINFORMATION;
+    }
+    else if (rc == ERROR_INSTALL_USEREXIT)
+    {
+        str_id = IDS_ENDDIALOG_CANCELLED;
+        mb_flags = MB_OK | MB_ICONEXCLAMATION;
+    }
+    else
+    {
+        str_id = IDS_ENDDIALOG_FAILED;
+        mb_flags = MB_OK | MB_ICONERROR;
+    }
+
+    if (!LoadStringW( msi_hInstance, IDS_WINDOWS_INSTALLER, default_title, ARRAY_SIZE(default_title) ))
+        lstrcpyW( default_title, L"Windows Installer" );
+
+    product_name = msi_dup_property( package->db, INSTALLPROPERTY_PRODUCTNAMEW );
+    if (product_name && *product_name)
+    {
+        name = product_name;
+        title = product_name;
+    }
+    else
+    {
+        name = default_title;
+        title = default_title;
+    }
+
+    if (!LoadStringW( msi_hInstance, str_id, fmt, ARRAY_SIZE(fmt) ))
+    {
+        free( product_name );
+        return;
+    }
+
+    len = wcslen( fmt ) + wcslen( name ) + 1;
+    if ((text = malloc( len * sizeof(WCHAR) )))
+    {
+        swprintf( text, len, fmt, name );
+        owner = msi_basic_ui_get_hwnd( package );
+        if (!owner) owner = gUIhwnd;
+        MessageBoxW( owner, text, title, mb_flags );
+        free( text );
+    }
+    free( product_name );
 }
 
 void msi_basic_ui_destroy( MSIPACKAGE *package )

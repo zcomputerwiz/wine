@@ -26,6 +26,10 @@
 #define IDS_NEWFOLDER               100
 #define IDS_WINDOWS_INSTALLER       101
 #define IDS_CANCEL                  102
+#define IDS_ENDDIALOG_INSTALL_OK    103
+#define IDS_ENDDIALOG_REMOVE_OK     104
+#define IDS_ENDDIALOG_FAILED        105
+#define IDS_ENDDIALOG_CANCELLED     106
 
 #define MSIERR_INSERTDISK           1302
 #define MSIERR_CABNOTFOUND          1311

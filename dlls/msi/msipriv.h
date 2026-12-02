@@ -982,6 +982,7 @@ extern void msi_dialog_unregister_class( void );
 /* msi basic UI interface */
 extern INT msi_basic_ui_process_message( MSIPACKAGE *, INSTALLMESSAGE, MSIRECORD * );
 extern HWND msi_basic_ui_get_hwnd( MSIPACKAGE * );
+extern void msi_basic_ui_end_dialog( MSIPACKAGE *, UINT, BOOL );
 extern void msi_basic_ui_destroy( MSIPACKAGE * );
 extern void msi_basic_ui_unregister_class( void );
 
