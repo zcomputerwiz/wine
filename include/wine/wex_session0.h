@@ -30,7 +30,8 @@
 /* the link message from a user's server to session 0: header, then the token description; SCM_RIGHTS carries
  * the channel. Session 0 answers with a reply. One message per connection. */
 #define WEX_SESSION0_MAGIC    0x30535857  /* "WXS0" */
-#define WEX_SESSION0_VERSION  12  /* 10: X5; 11: B164, PIPE carries the opener's access; 12: X1 */
+#define WEX_SESSION0_VERSION  13  /* 10: X5; 11: B164, PIPE carries the opener's access; 12: X1; 13: B84, the
+                                   * elevation policy in the SESSION_ID reply */
 #define WEX_SESSION0_MAX_MSG  65536
 
 struct wex_session0_request
@@ -336,7 +337,12 @@ struct wex_session0_reply
     unsigned int magic;
     unsigned int status;      /* NTSTATUS */
     unsigned int value;       /* SESSION_ID: the session id */
+    unsigned int flags;       /* SESSION_ID: WEX_SESSION0_ELEVATION_ENFORCED or 0; 0 in every other reply */
 };
+
+/* B84, B115: session 0 fixes the elevation switch (HKLM\Software\Wine\Elevation, Helper) when it starts; a user's
+ * server takes that value when it registers and keeps it for its life (docs/ELEVATION_SWITCH_DESIGN.md) */
+#define WEX_SESSION0_ELEVATION_ENFORCED 0x1
 
 /* session 0 to a user's server on a hive link */
 struct wex_session0_hive_save
@@ -344,7 +350,12 @@ struct wex_session0_hive_save
     unsigned int magic;
     unsigned int type;        /* WEX_SESSION0_HIVE_SAVE */
     unsigned int reserved;    /* the same size as a reply */
+    unsigned int reserved2;
 };
+
+/* the hive link reads a save into a reply buffer and drops any frame of another size (hive_link_receive) */
+typedef char wex_session0_hive_save_size_check[sizeof(struct wex_session0_hive_save) ==
+                                               sizeof(struct wex_session0_reply) ? 1 : -1];
 
 /* Keys that stay in each session's own server: per-session state that differs between sessions (devices,
  * display, drive and port mappings, computer name state, the service manager's instance counter, Safe Mode's

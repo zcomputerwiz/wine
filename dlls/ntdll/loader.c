@@ -4253,33 +4253,11 @@ static void elevate_token(void)
     NtClose( linked.LinkedToken );
 }
 
-/* The helper is unset only if the key or value is absent, or the value is an empty string.
- * Any other state (denied read, wrong type, odd or oversized data, a path) is not unset, so the
- * loader never elevates silently when the helper configuration cannot be trusted. */
+/* B84: the server's answer (__wine_elevation_enforced, reg.c); a failed request counts as enforced, so the loader
+ * never elevates silently when it cannot know */
 static BOOL is_elevation_helper_unset(void)
 {
-    OBJECT_ATTRIBUTES attr;
-    UNICODE_STRING name = RTL_CONSTANT_STRING( L"\\Registry\\Machine\\Software\\Wine\\Elevation" );
-    UNICODE_STRING val_name = RTL_CONSTANT_STRING( L"Helper" );
-    char buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + MAX_PATH * sizeof(WCHAR)];
-    KEY_VALUE_PARTIAL_INFORMATION *info = (KEY_VALUE_PARTIAL_INFORMATION *)buffer;
-    ULONG len;
-    HANDLE hkey;
-    NTSTATUS status;
-
-    InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, 0, NULL );
-    status = NtOpenKey( &hkey, KEY_READ | KEY_WOW64_64KEY, &attr );
-    if (status == STATUS_OBJECT_NAME_NOT_FOUND) return TRUE;
-    if (status) return FALSE;
-
-    status = NtQueryValueKey( hkey, &val_name, KeyValuePartialInformation, info, sizeof(buffer), &len );
-    NtClose( hkey );
-    if (status == STATUS_OBJECT_NAME_NOT_FOUND) return TRUE;
-    if (status) return FALSE;
-
-    if (info->Type != REG_SZ && info->Type != REG_EXPAND_SZ) return FALSE;
-    if (info->DataLength % sizeof(WCHAR)) return FALSE;
-    return !info->DataLength || !*(const WCHAR *)info->Data;
+    return !__wine_elevation_enforced();
 }
 
 static void open_known_dll_ntdir(void)

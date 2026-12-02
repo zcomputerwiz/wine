@@ -352,6 +352,7 @@ DECL_HANDLER(create_e1s_account_token);
 DECL_HANDLER(load_e1s_profile);
 DECL_HANDLER(get_thread_io_priority);
 DECL_HANDLER(set_thread_io_priority);
+DECL_HANDLER(get_elevation_policy);
 
 typedef void (*req_handler)( const void *req, void *reply );
 static const req_handler req_handlers[REQ_NB_REQUESTS] =
@@ -701,6 +702,7 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_load_e1s_profile,
     (req_handler)req_get_thread_io_priority,
     (req_handler)req_set_thread_io_priority,
+    (req_handler)req_get_elevation_policy,
 };
 
 C_ASSERT( sizeof(abstime_t) == 8 );
@@ -2699,3 +2701,6 @@ C_ASSERT( sizeof(struct get_thread_io_priority_reply) == 16 );
 C_ASSERT( offsetof(struct set_thread_io_priority_request, handle) == 12 );
 C_ASSERT( offsetof(struct set_thread_io_priority_request, io_priority) == 16 );
 C_ASSERT( sizeof(struct set_thread_io_priority_request) == 24 );
+C_ASSERT( sizeof(struct get_elevation_policy_request) == 16 );
+C_ASSERT( offsetof(struct get_elevation_policy_reply, enforced) == 8 );
+C_ASSERT( sizeof(struct get_elevation_policy_reply) == 16 );

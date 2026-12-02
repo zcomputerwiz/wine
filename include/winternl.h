@@ -5765,6 +5765,8 @@ NTSYSAPI NTSTATUS WINAPI NtLoadWexProfile(ULONG,HANDLE,HANDLE,ACCESS_MASK,const 
 NTSYSAPI NTSTATUS WINAPI NtLoadWexProfileEx(ULONG,HANDLE,HANDLE,ACCESS_MASK,const void*,ULONG,HANDLE*,ULONG*,ULONGLONG*);
 
 NTSYSAPI NTSTATUS WINAPI __wine_unix_spawnvp( char * const argv[], int wait );
+/* WineExplorer B84: the elevation switch as this process's server enforces it (the one source for every reader) */
+NTSYSAPI BOOL CDECL __wine_elevation_enforced(void);
 
 #define RTL_IMAGE_MAX_DOS_HEADER (256u * 1024 * 1024)
 

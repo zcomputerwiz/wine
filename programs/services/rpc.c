@@ -75,23 +75,10 @@ static BOOL CALLBACK init_default_sds(INIT_ONCE *once, void *param, void **ctx)
     return TRUE;
 }
 
-/* Same rule as is_elevation_helper_unset() in ntdll: access checks are on while an elevation helper is configured. */
+/* Access checks are on while elevation is enforced: the server's answer, the one source for every reader (B84). */
 static BOOL access_checks_enforced(void)
 {
-    WCHAR buffer[2];
-    DWORD type, size = sizeof(buffer);
-    HKEY key;
-    LONG ret;
-
-    /* only a missing key is "unset": any other failure keeps the checks on, as in ntdll */
-    if ((ret = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Wine\\Elevation", 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key)))
-        return ret != ERROR_FILE_NOT_FOUND;
-    ret = RegQueryValueExW(key, L"Helper", NULL, &type, (BYTE *)buffer, &size);
-    RegCloseKey(key);
-    if (ret == ERROR_FILE_NOT_FOUND) return FALSE;
-    if (ret == ERROR_MORE_DATA) return TRUE;
-    if (ret || (type != REG_SZ && type != REG_EXPAND_SZ) || (size % sizeof(WCHAR))) return TRUE;
-    return size && buffer[0];
+    return __wine_elevation_enforced();
 }
 
 /* While enforced, check the access the client asks for against a default descriptor, using the client's token.

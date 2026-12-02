@@ -96,6 +96,23 @@ NTSTATUS WINAPI NtLoadWexProfile( ULONG operation, HANDLE context, HANDLE token,
 }
 
 
+/* B84 (WineExplorer docs/ELEVATION_SWITCH_DESIGN.md): the elevation switch (HKLM\Software\Wine\Elevation, Helper)
+ * as the server enforces it. The server reads the registry by the old rule (unset only when the key or value is
+ * absent, or the value is an empty string); on a session 0 machine its value is fixed for its life. Asking the server
+ * keeps every reader (the loader, kernelbase, advapi32, msi, shell32, services, taskmgr) in agreement with it; a
+ * failed request counts as enforced. */
+BOOL CDECL __wine_elevation_enforced(void)
+{
+    BOOL enforced = TRUE;
+
+    SERVER_START_REQ( get_elevation_policy )
+    {
+        if (!wine_server_call( req )) enforced = reply->enforced;
+    }
+    SERVER_END_REQ;
+    return enforced;
+}
+
 /******************************************************************************
  *  RtlpNtCreateKey [NTDLL.@]
  *

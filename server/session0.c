@@ -753,14 +753,20 @@ static unsigned int relink_delay;  /* seconds, doubled after each failed try up 
 static int request_session_id( unsigned int wanted );
 static void schedule_relink( unsigned int delay );
 
+/* B84, B115: this server took session 0's elevation policy at its registration (and keeps it for its life) */
+static int policy_from_session0;
+static int session_ending;  /* session 0 came back with another policy: this server is shutting down */
+
 #ifdef WEX_X0_LAB_TEST
 static int lab_relink_held;  /* the lab keeps the link down (past the owner's bound for a lost peer) */
 #endif
 
 static void relink( void *private )
 {
+    int linked;
+
     relink_timeout = NULL;
-    if (session_link) return;
+    if (session_link || session_ending) return;
 #ifdef WEX_X0_LAB_TEST
     if (lab_relink_held)
     {
@@ -768,7 +774,14 @@ static void relink( void *private )
         return;
     }
 #endif
-    if (request_session_id( default_session_id ))
+    if ((linked = request_session_id( default_session_id )) < 0)
+    {
+        /* B84: the session ran under the other policy; it ends, as a Windows session ends at a reboot */
+        session_ending = 1;
+        shutdown_master_socket();
+        return;
+    }
+    if (linked)
     {
         unsigned int i, block;
 
@@ -935,12 +948,14 @@ static int open_session_link( int sock )
 }
 
 /* T6.1: the session id of this server's logon from session 0 (wanted 0), or this server's own id again after
- * session 0 restarted; T6.2: the link stays as the session link. 1 when linked */
+ * session 0 restarted; T6.2: the link stays as the session link. 1 when linked; -1 when session 0 came back with
+ * another elevation policy than the one this server took at its registration (B84: the session must end) */
 static int request_session_id( unsigned int wanted )
 {
     struct wex_session0_request hdr = { WEX_SESSION0_MAGIC, WEX_SESSION0_VERSION, 0, WEX_SESSION0_SESSION_ID, wanted };
     struct wex_session0_reply answer;
     struct pollfd pfd;
+    unsigned int enforced;
     int sock;
 
     if ((sock = connect_session0( 0 )) == -1) return 0;
@@ -954,8 +969,32 @@ static int request_session_id( unsigned int wanted )
         recv( sock, &answer, sizeof(answer), 0 ) == sizeof(answer) && answer.magic == WEX_SESSION0_MAGIC &&
         !answer.status && answer.value && (!wanted || answer.value == wanted))
     {
+        /* B84, B115: the policy is exactly 0 or WEX_SESSION0_ELEVATION_ENFORCED; any other bit is not a registration */
+        enforced = answer.flags & WEX_SESSION0_ELEVATION_ENFORCED;
+        if (answer.flags & ~WEX_SESSION0_ELEVATION_ENFORCED)
+        {
+            fprintf( stderr, "wineserver: session 0 answered an unknown elevation policy %#x\n", answer.flags );
+            close( sock );
+            return wanted && policy_from_session0 ? -1 : 0;
+        }
+        if (wanted && policy_from_session0 && !enforced != !elevation_enforced())
+        {
+            fprintf( stderr, "wineserver: session 0 restarted with elevation %s; this session ran with %s and ends\n",
+                     enforced ? "on" : "off", elevation_enforced() ? "on" : "off" );
+            close( sock );
+            return -1;
+        }
         default_session_id = answer.value;
-        if (open_session_link( sock )) return session_link != NULL;
+        if (open_session_link( sock ))
+        {
+            /* the policy comes only with the first registration; a server that never registered reads its own */
+            if (session_link && !wanted && !policy_from_session0)
+            {
+                elevation_fix( enforced );
+                policy_from_session0 = 1;
+            }
+            return session_link != NULL;
+        }
     }
     close( sock );
     return 0;
@@ -1456,6 +1495,8 @@ static void session0_link_event( struct fd *fd, int event )
         {
             reply.status = STATUS_SUCCESS;
             reply.value = wanted ? wanted : next_session_id++;
+            /* B84, B115: the elevation switch as session 0 fixed it at its start */
+            reply.flags = elevation_enforced() ? WEX_SESSION0_ELEVATION_ENFORCED : 0;
             /* T6.2: the link stays as the session link; a first order checks that the server takes orders */
             if (channel != -1) close( channel );
             free( buf );

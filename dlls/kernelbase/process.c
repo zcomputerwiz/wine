@@ -531,34 +531,15 @@ static BOOL is_elevation_required( HANDLE token, const WCHAR *filename )
     HANDLE token_to_check;
     ACTCTXW actctx_req;
     HANDLE actctx;
-    HKEY hkey;
-    DWORD size, type, bytes;
-    WCHAR helper[MAX_PATH];
-    LSTATUS status;
-    BOOL helper_unset = FALSE;
+    DWORD size;
     BOOL ret = FALSE;
 
     if (!filename || !filename[0]) return FALSE;
 
-    /* Audit HKLM\Software\Wine\Elevation\Helper before touching the manifest. An absent or explicitly
-     * empty value selects stock Wine behavior (silent elevation in the loader), which must stay free of
-     * extra work. Denied reads, wrong registry types, odd or oversized data must NOT select it: they
-     * fall through and require elevation. */
-    status = RegOpenKeyExW( HKEY_LOCAL_MACHINE, L"Software\\Wine\\Elevation", 0, KEY_READ | KEY_WOW64_64KEY, &hkey );
-    if (status == ERROR_FILE_NOT_FOUND)
-        helper_unset = TRUE;
-    else if (status == ERROR_SUCCESS)
-    {
-        bytes = sizeof(helper) - sizeof(WCHAR);
-        status = RegQueryValueExW( hkey, L"Helper", NULL, &type, (BYTE *)helper, &bytes );
-        RegCloseKey( hkey );
-        if (status == ERROR_FILE_NOT_FOUND)
-            helper_unset = TRUE;
-        else if (status == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) &&
-                 !(bytes % sizeof(WCHAR)) && (!bytes || !helper[0]))
-            helper_unset = TRUE;
-    }
-    if (helper_unset) return FALSE;
+    /* The elevation switch before the manifest: unset selects stock Wine behavior (silent elevation in the
+     * loader), which must stay free of extra work. The server's answer is the one source (B84); a failed
+     * request counts as enforced and falls through to require elevation. */
+    if (!__wine_elevation_enforced()) return FALSE;
 
     /* Determine token elevation type */
     token_to_check = token ? token : GetCurrentThreadEffectiveToken();

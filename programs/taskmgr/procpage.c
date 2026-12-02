@@ -28,6 +28,7 @@
 #include <commctrl.h>
 #include <shellapi.h>
 #include <winnt.h>
+#include <winternl.h>
 
 #include "taskmgr.h"
 #include "perfdata.h"
@@ -72,15 +73,13 @@ static void CommaSeparateNumberString(LPWSTR strNumber, int nMaxCount)
 static BOOL needs_elevation_for_all_users(void)
 {
     TOKEN_ELEVATION elevation = { 0 };
-    WCHAR helper[MAX_PATH];
-    DWORD len = sizeof(helper);
+    DWORD len;
     HANDLE token;
 
-    /* Without an elevation helper (HKLM\Software\Wine\Elevation\Helper, docs/ELEVATION.md in WineExplorer) Wine
-     * elevates without asking, as XP did, and the token's type says nothing: keep XP's check box */
-    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"Software\\Wine\\Elevation", L"Helper", RRF_RT_REG_SZ, NULL,
-                     helper, &len) || !helper[0])
-        return FALSE;
+    /* Without enforced elevation (HKLM\Software\Wine\Elevation\Helper, docs/ELEVATION.md in WineExplorer; the
+     * server's answer, B84) Wine elevates without asking, as XP did, and the token's type says nothing: keep XP's
+     * check box */
+    if (!__wine_elevation_enforced()) return FALSE;
 
     /* with enforcement on, fail closed: a token that cannot be queried is treated as not elevated */
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return TRUE;

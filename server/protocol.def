@@ -4792,3 +4792,9 @@ enum inproc_sync_type
     obj_handle_t handle;
     unsigned int io_priority;
 @END
+
+/* WineExplorer B84: the elevation switch as this server enforces it (fixed for its life on a session 0 machine) */
+@REQ(get_elevation_policy)
+@REPLY
+    int          enforced;     /* elevation is enforced */
+@END

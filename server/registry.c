@@ -318,8 +318,20 @@ static struct key *find_subkey_by_path( struct key *root, const WCHAR *path, dat
 
 /* The elevation helper (HKLM/Software/Wine/Elevation/Helper) is unset when the key or the value is absent,
  * or the value is an empty string. Any other state, including a wrong type or an odd length, counts as
- * configured: elevation enforcement fails closed. Same rule as is_elevation_helper_unset() in ntdll. */
-int elevation_helper_unset(void)
+ * configured: elevation enforcement fails closed. Same rule as is_elevation_helper_unset() in ntdll did.
+ *
+ * B84, B115 (docs/ELEVATION_SWITCH_DESIGN.md): on a session 0 machine the switch is a boot setting, as EnableLUA is on
+ * Windows. Session 0 fixes its value at the end of init_registry; a user's server takes session 0's value when it
+ * registers (session0.c, before init_registry). From then on the server answers from the fixed value for its whole
+ * life, whatever the registry says. A plain prefix (no session 0) reads its live value, as before. */
+static int elevation_fixed = -1;  /* -1: live; 0 or 1: enforced, fixed */
+
+void elevation_fix( int enforced )
+{
+    elevation_fixed = !!enforced;
+}
+
+static int elevation_helper_unset_live(void)
 {
     static const WCHAR key_path[] = {'M','a','c','h','i','n','e','\\','S','o','f','t','w','a','r','e','\\',
                                      'W','i','n','e','\\','E','l','e','v','a','t','i','o','n'};
@@ -334,6 +346,18 @@ int elevation_helper_unset(void)
     if (value->type != REG_SZ && value->type != REG_EXPAND_SZ) return FALSE;
     if (value->len % sizeof(WCHAR)) return FALSE;
     return !value->len || !*(const WCHAR *)value->data;
+}
+
+int elevation_helper_unset(void)
+{
+    if (elevation_fixed != -1) return !elevation_fixed;
+    return elevation_helper_unset_live();
+}
+
+/* the switch as this server enforces it (B84): ntdll and the other user-mode readers ask here */
+DECL_HANDLER(get_elevation_policy)
+{
+    reply->enforced = elevation_enforced();
 }
 
 /* Same administrator-group policy as accounts.c: an unsafe or invalid file
@@ -2968,6 +2992,9 @@ void init_registry(void)
             make_clean( save_branch_info[i].key );
     }
     registry_loaded = true;
+
+    /* B84, B115: session 0 fixes the elevation switch now, before its main loop answers any user's server */
+    if (session0_server) elevation_fix( !elevation_helper_unset_live() );
 
     /* With a system role server the service profiles exist from the start, so that a limited user cannot create
      * them (and their subkeys) through its create access to the User key; they get the machine default descriptor. */
