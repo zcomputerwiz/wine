@@ -1028,10 +1028,10 @@ static struct security_descriptor *create_security_label_sd( struct token *token
     return sd;
 }
 
-/* B94: the descriptor Windows gives a new process that its creator gave none (measured on Windows 11): owner and
- * group from its token, the token's default DACL, and the token's integrity as a label with no-write-up and
- * no-read-up, so that a process of a lower integrity of the same user may only query, synchronize with and
- * terminate it */
+/* B94: the descriptor Windows gives a new process or thread that its creator gave none (measured on Windows 11):
+ * owner and group from its (process's) token, the token's default DACL, and the token's integrity as a label with
+ * no-write-up and no-read-up, so that a process of a lower integrity of the same user may only query, synchronize
+ * with and (a process) terminate it */
 int token_set_process_sd( struct object *obj, struct token *token )
 {
     struct sid label_sid = { SID_REVISION, 1, SECURITY_MANDATORY_LABEL_AUTHORITY, { token->integrity_rid } };
@@ -1736,6 +1736,7 @@ static unsigned int token_access_check( struct token *token,
                                  struct luid_attr *privs,
                                  unsigned int *priv_count,
                                  const struct generic_map *mapping,
+                                 const struct generic_map *label_mapping,
                                  unsigned int *granted_access,
                                  unsigned int *status )
 {
@@ -1790,16 +1791,15 @@ static unsigned int token_access_check( struct token *token,
                     if (token->integrity_rid < obj_integrity)
                     {
                         unsigned int policy = m_ace->mask;
-                        /* B94: a right the type maps from all three generic rights stays (READ_CONTROL excepted):
-                         * a process's mapping adds PROCESS_QUERY_LIMITED_INFORMATION to its read and write rights,
-                         * and Windows 11 lets a Low process query a Medium one; for files and keys this is nothing */
-                        unsigned int keep = mapping->read & mapping->write & mapping->exec & ~READ_CONTROL;
+                        /* B94: the label refuses the type's own generic rights (label_mapping), as Windows does:
+                         * an object's mapped rights can add more (a process's and a thread's add the limited query
+                         * right, which Windows 11 grants a Low process on a Medium one) */
                         if (!policy || (policy & 1 /* SYSTEM_MANDATORY_LABEL_NO_WRITE_UP */))
-                            denied_access |= (mapping->write & ~(READ_CONTROL | SYNCHRONIZE | keep)) | WRITE_DAC | WRITE_OWNER | DELETE;
+                            denied_access |= (label_mapping->write & ~(READ_CONTROL | SYNCHRONIZE)) | WRITE_DAC | WRITE_OWNER | DELETE;
                         if (policy & 2 /* SYSTEM_MANDATORY_LABEL_NO_READ_UP */)
-                            denied_access |= mapping->read & ~(SYNCHRONIZE | keep);
+                            denied_access |= label_mapping->read & ~SYNCHRONIZE;
                         if (policy & 4 /* SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP */)
-                            denied_access |= mapping->exec & ~(READ_CONTROL | SYNCHRONIZE);
+                            denied_access |= label_mapping->exec & ~(READ_CONTROL | SYNCHRONIZE);
                     }
                 }
             }
@@ -2234,7 +2234,7 @@ int check_object_access(struct token *token, struct object *obj, unsigned int *a
     }
 
     res = token_access_check( token, sd, *access, NULL, NULL,
-                              &mapping, access, &status ) == STATUS_SUCCESS &&
+                              &mapping, &obj->ops->type->mapping, access, &status ) == STATUS_SUCCESS &&
           status == STATUS_SUCCESS;
 
     if (!res) set_error( STATUS_ACCESS_DENIED );
@@ -2887,7 +2887,7 @@ DECL_HANDLER(access_check)
         }
 
         status = token_access_check( token, sd, req->desired_access, &priv, &priv_count, &req->mapping,
-                                     &reply->access_granted, &reply->access_status );
+                                     &req->mapping, &reply->access_granted, &reply->access_status );
 
         reply->privileges_len = priv_count*sizeof(struct luid_attr);
 
