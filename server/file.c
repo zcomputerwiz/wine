@@ -193,6 +193,20 @@ int is_file_executable( const char *name )
     return len >= 4 && (!strcasecmp( name + len - 4, ".exe") || !strcasecmp( name + len - 4, ".com" ));
 }
 
+/* B41: whether the descriptor's DACL has a deny entry */
+static int sd_has_deny( const struct security_descriptor *sd )
+{
+    const struct acl *dacl;
+    const struct ace *ace;
+    unsigned int i;
+    int present;
+
+    if (!(dacl = sd_get_dacl( sd, &present )) || !present) return 0;
+    for (i = 0, ace = ace_first( dacl ); i < dacl->count; i++, ace = ace_next( ace ))
+        if (ace->type == ACCESS_DENIED_ACE_TYPE) return 1;
+    return 0;
+}
+
 static struct object *create_file( struct fd *root, const char *nameptr, data_size_t len,
                                    struct unicode_str nt_name, unsigned int access,
                                    unsigned int sharing, unsigned int disposition,
@@ -216,9 +230,42 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
     if (sd)
     {
         const struct sid *owner = sd_get_owner( sd );
+        size_t end = strlen( name );
+        char *slash = NULL, saved = 0;
+        int dir_fd = root ? get_unix_fd( root ) : AT_FDCWD;
+        struct stat st_dir;
+
+        while (end > 1 && name[end - 1] == '/') end--;  /* "dir/" names dir, whose parent is wanted */
+        while (end > 0 && name[end - 1] != '/') end--;
+        if (end) slash = name + end - 1;
+
         if (!owner)
             owner = token_get_owner( current->process->token );
         mode = sd_to_mode( sd, owner );
+
+        /* B41: a new file or directory in a setgid directory of the system group (the machine root) takes that
+         * group; its ACEs for SYSTEM, the service accounts, Administrators and Everyone give the group bits, as
+         * file_set_sd does for a DACL set later. Without them a folder that grants only SYSTEM and NetworkService
+         * (Office's licensing folder) was made with mode 0 and could not even be opened by its creator. */
+        if (dir_fd == -1) clear_error();  /* open_fd reports a bad root itself */
+        else
+        {
+            /* ponytail: the parent is looked up apart from the create; one who can swap a component of the creator's
+             * path in between controls where the file goes anyway (a create in place would need open_fd's help) */
+            if (slash) { saved = slash[1]; slash[1] = 0; }
+            if (!fstatat( dir_fd, slash ? name : ".", &st_dir, 0 ) && (st_dir.st_mode & S_ISGID))
+            {
+                mode = sd_system_group_mode( sd, st_dir.st_gid, mode );
+                /* the creator is the Unix owner and, to create here at all, a member of the system group: when
+                 * the DACL gives it nothing and denies nothing, it keeps the group's bits as its own (Linux checks
+                 * only the owner bits for the owner, so the new folder could not be opened); an explicit deny
+                 * stays */
+                if (!(mode & S_IRWXU) && sysrun_machine_root() && st_dir.st_gid == sysrun_group() &&
+                    !sd_has_deny( sd ))
+                    mode |= (mode & S_IRWXG) << 3;
+            }
+            if (slash) slash[1] = saved;
+        }
     }
     else if (options & FILE_DIRECTORY_FILE)
         mode = (attrs & FILE_ATTRIBUTE_READONLY) ? 0555 : 0777;
