@@ -74,6 +74,7 @@ const struct luid SeUndockPrivilege               = { 25, 0 };
 const struct luid SeManageVolumePrivilege         = { 28, 0 };
 const struct luid SeImpersonatePrivilege          = { 29, 0 };
 const struct luid SeCreateGlobalPrivilege         = { 30, 0 };
+static const struct luid SeRelabelPrivilege       = { 32, 0 };
 static const struct luid SeIncreaseWorkingSetPrivilege = { 33, 0 };
 static const struct luid SeTimeZonePrivilege       = { 34, 0 };
 static const struct luid SeCreateSymbolicLinkPrivilege = { 35, 0 };
@@ -1082,6 +1083,7 @@ struct token *token_create_admin( unsigned primary, int impersonation_level, int
         { SeManageVolumePrivilege, 0 },
         { SeImpersonatePrivilege, SE_PRIVILEGE_ENABLED },
         { SeCreateGlobalPrivilege, SE_PRIVILEGE_ENABLED },
+        { SeRelabelPrivilege, 0 },  /* B177: held, disabled, as in Windows' administrator token */
     };
     /* note: we don't include non-builtin groups here for the user -
      * telling us these is the job of a client-side program */
@@ -3769,14 +3771,15 @@ DECL_HANDLER(get_token_package)
 }
 
 /* X5 (docs/SESSION0_CROSS_SERVER.md, C3): may token create an object with the descriptor sd? Windows' rules on
- * creation, the one helper for them (local creations do not use it yet: a stock behaviour change of its own):
+ * creation, the one helper for them (local creations use it while elevation is enforced, B177):
  * - the owner: the token's user, or a group of it that may own objects (SE_GROUP_OWNER, enabled, not deny-only); any
  *   SID with SeRestorePrivilege enabled; else STATUS_INVALID_OWNER;
- * - a mandatory label above the token's integrity needs SeRelabelPrivilege enabled: STATUS_INVALID_LABEL;
+ * - a mandatory label above the token's integrity needs SeRelabelPrivilege enabled: STATUS_INVALID_LABEL when the
+ *   token holds it disabled, STATUS_PRIVILEGE_NOT_HELD when it does not hold it (measured on Windows 11: a Medium
+ *   token gets 1314 for a High or a System label, an elevated one 1299 for a System label);
  * - an audit entry in the SACL (anything but a label) needs SeSecurityPrivilege enabled: STATUS_PRIVILEGE_NOT_HELD. */
 unsigned int sd_check_new_object( struct token *token, const struct security_descriptor *sd )
 {
-    static const struct luid SeRelabelPrivilege = { 32, 0 };
     const struct ace *ace;
     const struct acl *sacl;
     unsigned int i;
@@ -3810,8 +3813,9 @@ unsigned int sd_check_new_object( struct token *token, const struct security_des
         /* a label's SID is under the mandatory label authority (16); anything else is no integrity level */
         if (sid->id_auth[0] || sid->id_auth[1] || sid->id_auth[2] || sid->id_auth[3] || sid->id_auth[4] ||
             sid->id_auth[5] != 16 || sid->sub_count != 1) return STATUS_INVALID_LABEL;
-        if (sid->sub_auth[0] > token->integrity_rid &&
-            !token_has_privilege( token, SeRelabelPrivilege )) return STATUS_INVALID_LABEL;
+        if (sid->sub_auth[0] > token->integrity_rid && !token_has_privilege( token, SeRelabelPrivilege ))
+            return token_find_privilege( token, SeRelabelPrivilege, FALSE ) ? STATUS_INVALID_LABEL
+                                                                           : STATUS_PRIVILEGE_NOT_HELD;
     }
     return STATUS_SUCCESS;
 }

@@ -382,10 +382,27 @@ data_size_t get_path_element( const WCHAR *name, data_size_t len )
     return i * sizeof(WCHAR);
 }
 
+/* B177: a new object's descriptor as Windows checks it at creation (sd_check_new_object, Windows' rules since X5):
+ * an owner the creator's token may assign, no integrity label above the creator's, no audit ACE without
+ * SeSecurityPrivilege. Against the effective token (an impersonated client's); while elevation is enforced (plain
+ * prefixes keep stock Wine, which checks none). Not for objects the server makes for itself (no current thread). */
+static int new_object_sd_allowed( const struct security_descriptor *sd )
+{
+    struct token *token;
+    unsigned int status;
+
+    if (!sd || !current || !elevation_enforced()) return 1;
+    if (!(token = current->token ? current->token : current->process->token)) return 1;
+    if (!(status = sd_check_new_object( token, sd ))) return 1;
+    set_error( status );
+    return 0;
+}
+
 static struct object *create_object_without_name( const struct object_params *params )
 {
     struct object *obj;
 
+    if (!new_object_sd_allowed( params->sd )) return NULL;
     if (!(obj = alloc_object( params->ops ))) return NULL;
 
     if (params->sd && !default_set_sd( obj, params->sd,
@@ -429,6 +446,8 @@ static struct object *create_object_with_name( const struct object_params *param
     }
 
     if (!(name_ptr = alloc_name( new_name ))) goto failed;
+    /* only a creation is checked: an existing object's open ignores the descriptor, as on Windows */
+    if (!new_object_sd_allowed( params->sd )) goto failed;
     if (!(obj = alloc_object( params->ops ))) goto failed;
 
     if (params->sd && !default_set_sd( obj, params->sd,
