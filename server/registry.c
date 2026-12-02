@@ -3746,11 +3746,14 @@ DECL_HANDLER(open_key)
 /* delete a registry key */
 DECL_HANDLER(delete_key)
 {
-    struct key *key = get_hkey_obj( req->hkey, DELETE );
+    struct key *key = get_hkey_obj( req->hkey, DELETE ), *parent;
 
     if (key)
     {
-        delete_key( key, 0 );
+        /* a profile below HKEY_USERS is a hive root on Windows, which nobody can delete: the service accounts have
+         * DELETE on their own profile (B65) */
+        if ((parent = get_parent( key )) && key_is_user_root( parent )) set_error( STATUS_CANNOT_DELETE );
+        else delete_key( key, 0 );
         release_object( key );
     }
 }
@@ -4037,7 +4040,15 @@ DECL_HANDLER(rename_key)
         /* Group Policy: the keys above a policy tree of a user's hive are not moved away by the user, who could
          * then put a tree of their own in its place. Whoever may write the tree may rename them. */
         struct save_branch_info *info = session0_server ? find_branch_info( key ) : NULL;
+        struct key *parent = get_parent( key );
 
+        /* a profile is a hive root, which is not renamed either (B65) */
+        if (parent && key_is_user_root( parent ))
+        {
+            set_error( STATUS_ACCESS_DENIED );
+            release_object( key );
+            return;
+        }
         if (info && info->policy_sd && key_at_policy_tree( key, info, 0 ))
         {
             if (!policy_write_allowed( info->key ))
