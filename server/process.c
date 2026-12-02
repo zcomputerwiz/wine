@@ -990,6 +990,9 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     if (!process->handles || !process->token) goto error;
     process->session_id = token_get_session_id( process->token );
     if (!sysrun_process_created( process, !parent )) goto error;
+    /* B94: a process that neither its creator nor the system role gave a descriptor gets its token's, as on Windows;
+     * while elevation is enforced (plain prefixes keep stock Wine, where it has none and anyone may open it) */
+    if (!process->obj.sd && elevation_enforced() && !token_set_process_sd( &process->obj, process->token )) goto error;
 
     if (!e1s_profile_process_started( process->token )) goto error;
     list_add_tail( &e1s_profile_processes, &process->e1s_profile_entry );

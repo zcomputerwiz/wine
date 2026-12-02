@@ -522,6 +522,16 @@ struct thread *create_thread( int fd, struct process *process, const struct secu
         release_object( thread );
         return NULL;
     }
+    /* B94: a thread that neither its creator nor the system role gave a descriptor gets its process token's, as on
+     * Windows (owner, group, default DACL, integrity label with no-write-up and no-read-up); while elevation is
+     * enforced */
+    if (!thread->obj.sd && elevation_enforced() && process->token &&
+        !token_set_process_sd( &thread->obj, process->token ))
+    {
+        close( fd );
+        release_object( thread );
+        return NULL;
+    }
     if (!(thread->id = alloc_ptid( thread )))
     {
         close( fd );
