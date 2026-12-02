@@ -934,20 +934,31 @@ static BOOL get_default_enable_shell( const WCHAR *name )
     return result;
 }
 
+static DWORD get_explorer_policy( const WCHAR *name )
+{
+    static const WCHAR key[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer";
+    const HKEY roots[] = { HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER };
+    unsigned int i;
+
+    /* the machine's value when it exists, else the user's, as SHRestricted (B89): any type, read raw into four
+     * bytes; a longer value counts as absent */
+    for (i = 0; i < ARRAY_SIZE(roots); i++)
+    {
+        DWORD value = 0, size = sizeof(value);
+        LSTATUS ret;
+        HKEY hkey;
+
+        if (RegOpenKeyExW( roots[i], key, 0, KEY_QUERY_VALUE, &hkey )) continue;
+        ret = RegQueryValueExW( hkey, name, NULL, NULL, (BYTE *)&value, &size );
+        RegCloseKey( hkey );
+        if (!ret) return value;
+    }
+    return 0;
+}
+
 static BOOL get_default_enable_launchers(void)
 {
-    BOOL result;
-    DWORD size = sizeof(result);
-
-    if (!RegGetValueW( HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer",
-                       L"NoDesktop", RRF_RT_REG_DWORD, NULL, &result, &size ))
-        return !result;
-
-    if (!RegGetValueW( HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer",
-                       L"NoDesktop", RRF_RT_REG_DWORD, NULL, &result, &size ))
-        return !result;
-
-    return TRUE;
+    return !get_explorer_policy( L"NoDesktop" );
 }
 
 static BOOL get_default_show_systray( const WCHAR *name )
@@ -981,18 +992,7 @@ static BOOL get_default_show_systray( const WCHAR *name )
 
 static BOOL get_no_tray_items_display(void)
 {
-    BOOL result;
-    DWORD size = sizeof(result);
-
-    if (!RegGetValueW( HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer",
-                       L"NoTrayItemsDisplay", RRF_RT_REG_DWORD, NULL, &result, &size ))
-        return result;
-
-    if (!RegGetValueW( HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer",
-                       L"NoTrayItemsDisplay", RRF_RT_REG_DWORD, NULL, &result, &size ))
-        return result;
-
-    return FALSE;
+    return get_explorer_policy( L"NoTrayItemsDisplay" ) != 0;
 }
 
 static void load_graphics_driver( const WCHAR *driver, GUID *guid )

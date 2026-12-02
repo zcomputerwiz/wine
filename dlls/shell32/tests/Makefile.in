@@ -10,6 +10,7 @@ SOURCES = \
 	generated.c \
 	progman_dde.c \
 	recyclebin.c \
+	restrict.c \
 	rsrc.rc \
 	shelldispatch.c \
 	shelllink.c \

@@ -2107,21 +2107,32 @@ typedef struct tagPOLICYDATA
  */
 DWORD WINAPI SHGetRestriction(LPCWSTR lpSubKey, LPCWSTR lpSubName, LPCWSTR lpValue)
 {
-	DWORD retval, datsize = sizeof(retval);
-	HKEY hKey;
+	const HKEY roots[] = { HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER };
+	unsigned int i;
 
 	if (!lpSubKey)
 	  lpSubKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies";
 
-	retval = RegOpenKeyW(HKEY_LOCAL_MACHINE, lpSubKey, &hKey);
-        if (retval != ERROR_SUCCESS)
-	  retval = RegOpenKeyW(HKEY_CURRENT_USER, lpSubKey, &hKey);
-	if (retval != ERROR_SUCCESS)
-	  return 0;
+	/* the machine's value when it exists, else the user's (measured on Windows 11, B89): any type, read raw into
+	 * four bytes (a shorter value is padded with zeros); a longer value counts as absent */
+	for (i = 0; i < ARRAY_SIZE(roots); i++)
+	{
+	  HKEY hKey, hSub;
 
-        SHGetValueW(hKey, lpSubName, lpValue, NULL, &retval, &datsize);
-	RegCloseKey(hKey);
-	return retval;
+	  if (!RegOpenKeyExW(roots[i], lpSubKey, 0, KEY_QUERY_VALUE, &hKey))
+	  {
+	    DWORD retval = 0, datsize = sizeof(retval);
+	    LSTATUS status = RegOpenKeyExW(hKey, lpSubName, 0, KEY_QUERY_VALUE, &hSub);
+
+	    RegCloseKey(hKey);
+	    if (status) continue;
+	    status = RegQueryValueExW(hSub, lpValue, NULL, NULL, (BYTE *)&retval, &datsize);
+	    RegCloseKey(hSub);
+	    if (!status)
+	      return retval;
+	  }
+	}
+	return 0;
 }
 
 /*************************************************************************

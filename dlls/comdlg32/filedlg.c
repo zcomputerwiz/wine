@@ -206,10 +206,11 @@ static BOOL BrowseSelectedFolder(HWND hwnd);
 
 static BOOL get_config_key_as_dword(HKEY hkey, const WCHAR *name, DWORD *value)
 {
-    DWORD type, data, size;
+    DWORD data = 0, size;
 
+    /* any type, read raw into four bytes; a longer value counts as absent (B89, as SHRestricted on Windows 11) */
     size = sizeof(data);
-    if (hkey && !RegQueryValueExW(hkey, name, 0, &type, (BYTE *)&data, &size))
+    if (hkey && !RegQueryValueExW(hkey, name, 0, NULL, (BYTE *)&data, &size))
     {
         *value = data;
         return TRUE;
@@ -255,8 +256,8 @@ static BOOL get_config_key_string(HKEY hkey, const WCHAR *name, WCHAR **value)
 
 static BOOL is_places_bar_enabled(const FileOpenDlgInfos *fodInfos)
 {
-    DWORD value;
-    HKEY hkey;
+    const HKEY roots[] = { HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER };
+    unsigned int i;
 
     if (fodInfos->ofnInfos->lStructSize != sizeof(*fodInfos->ofnInfos) ||
             (fodInfos->ofnInfos->FlagsEx & OFN_EX_NOPLACESBAR) ||
@@ -265,13 +266,22 @@ static BOOL is_places_bar_enabled(const FileOpenDlgInfos *fodInfos)
         return FALSE;
     }
 
-    if (RegOpenKeyA(HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Comdlg32", &hkey))
-        return TRUE;
+    for (i = 0; i < ARRAY_SIZE(roots); i++)
+    {
+        DWORD value = 0;
+        HKEY hkey;
 
-    value = 0;
-    get_config_key_as_dword(hkey, L"NoPlacesBar", &value);
-    RegCloseKey(hkey);
-    return value == 0;
+        if (!RegOpenKeyExW(roots[i], L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Comdlg32",
+                           0, KEY_QUERY_VALUE, &hkey))
+        {
+            BOOL found = get_config_key_as_dword(hkey, L"NoPlacesBar", &value);
+            RegCloseKey(hkey);
+            if (found)
+                return value == 0;
+        }
+    }
+
+    return TRUE;
 }
 
 static void filedlg_collect_places_pidls(FileOpenDlgInfos *fodInfos)

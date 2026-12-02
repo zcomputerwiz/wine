@@ -259,33 +259,7 @@ static HRESULT WINAPI ISF_MyComputer_fnParseDisplayName (IShellFolder2 *iface,
 /* retrieve a map of drives that should be displayed */
 static DWORD get_drive_map(void)
 {
-    static DWORD drive_mask;
-    static BOOL init_done = FALSE;
-
-    if (!init_done)
-    {
-        DWORD type, size, data, mask = 0;
-        HKEY hkey;
-
-        if (!RegOpenKeyW( HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", &hkey ))
-        {
-            size = sizeof(data);
-            if (!RegQueryValueExW( hkey, L"NoDrives", NULL, &type, (LPBYTE)&data, &size ) && type == REG_DWORD)
-                mask |= data;
-            RegCloseKey( hkey );
-        }
-        if (!RegOpenKeyW( HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", &hkey ))
-        {
-            size = sizeof(data);
-            if (!RegQueryValueExW( hkey, L"NoDrives", NULL, &type, (LPBYTE)&data, &size ) && type == REG_DWORD)
-                mask |= data;
-            RegCloseKey( hkey );
-        }
-        drive_mask = mask;
-        init_done = TRUE;
-    }
-
-    return GetLogicalDrives() & ~drive_mask;
+    return GetLogicalDrives() & ~SHRestricted( REST_NODRIVES );
 }
 
 /* Windows XP lists Control Panel in the folder trees but not in the My Computer window, which enumerates
