@@ -271,7 +271,7 @@ static DWORD query_service( SC_HANDLE manager, const WCHAR *name )
         CloseServiceHandle( service );
     }
     else
-        ret = failed( "OpenService" );
+        ret = failed( "EnumQueryServicesStatus:OpenService" );  /* as Windows' sc names it */
 
     return ret;
 }
@@ -385,7 +385,7 @@ int __cdecl wmain( int argc, const WCHAR *argv[] )
             CloseServiceHandle( service );
         }
         else
-            ret = failed( "OpenService" );
+            ret = failed( "StartService: OpenService" );  /* as Windows' sc names it */
     }
     else if (!wcsicmp( argv[1], L"stop" ))
     {
