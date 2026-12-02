@@ -101,6 +101,7 @@
 #include "process.h"
 #include "request.h"
 #include "sysrun.h"
+#include "session0.h"
 #include "e1s_profile.h"
 
 #include "winternl.h"
@@ -2080,6 +2081,14 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
     if (!e1s_profile_inherit_fd( &e1s_parent, fd->unix_fd ) || !e1s_profile_check_fd( fd->unix_fd, access )) goto error;
     e1s_profile_close_parent( &e1s_parent );
 
+    /* the user's hive this server serves is in use, as a loaded hive is on Windows (session0.c); before the sharing
+     * check and any truncation */
+    if (session0_hive_file_in_use( &st, access ))
+    {
+        set_error( STATUS_SHARING_VIOLATION );
+        goto error;
+    }
+
     /* only bother with an inode for normal files and directories */
     if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))
     {
@@ -3017,8 +3026,8 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
             goto failed;
         }
 
-        /* can't replace directories or special files */
-        if (!S_ISREG( st.st_mode ))
+        /* can't replace directories or special files, or the user's hive this server serves (session0.c) */
+        if (!S_ISREG( st.st_mode ) || session0_hive_file_in_use( &st, ~0u ))
         {
             set_error( STATUS_ACCESS_DENIED );
             goto failed;
