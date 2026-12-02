@@ -24,6 +24,8 @@
 #define MSIERR_INFO_ACTIONENDED     15
 
 #define IDS_NEWFOLDER               100
+#define IDS_WINDOWS_INSTALLER       101
+#define IDS_CANCEL                  102
 
 #define MSIERR_INSERTDISK           1302
 #define MSIERR_CABNOTFOUND          1311

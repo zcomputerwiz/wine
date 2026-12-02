@@ -2270,7 +2270,7 @@ static void test_formatrecord_package(void)
 
 static void test_processmessage(void)
 {
-    MSIHANDLE hrec, package;
+    MSIHANDLE hrec, hprog, package;
     UINT r;
 
     MsiSetInternalUI(INSTALLUILEVEL_BASIC, NULL);
@@ -2306,19 +2306,88 @@ static void test_processmessage(void)
     r = MsiRecordSetInteger(hrec, 2, 1);
     ok( r == ERROR_SUCCESS, "set integer failed\n");
     r = MsiProcessMessage(package, INSTALLMESSAGE_COMMONDATA, hrec);
-    todo_wine
     ok( r == IDOK, "expected IDOK, got %i\n", r);
 
     r = MsiRecordSetInteger(hrec, 2, 2);
     ok( r == ERROR_SUCCESS, "set integer failed\n");
     r = MsiProcessMessage(package, INSTALLMESSAGE_COMMONDATA, hrec);
-    todo_wine
     ok( r == IDOK, "expected IDOK, got %i\n", r);
 
     r = MsiRecordSetInteger(hrec, 1, 1);
     ok( r == ERROR_SUCCESS, "set integer failed\n");
     r = MsiProcessMessage(package, INSTALLMESSAGE_COMMONDATA, hrec);
     ok( r == -1, "expected -1, got %i\n", r);
+
+    /* Exercise basic UI action text and progress protocol messages */
+    r = MsiRecordSetStringA(hrec, 1, "InstallFiles");
+    ok( r == ERROR_SUCCESS, "set string failed\n");
+    r = MsiRecordSetStringA(hrec, 2, "Copying new files");
+    ok( r == ERROR_SUCCESS, "set string failed\n");
+    r = MsiProcessMessage(package, INSTALLMESSAGE_ACTIONSTART, hrec);
+    ok( r == IDOK, "expected IDOK, got %i\n", r);
+
+    hprog = MsiCreateRecord(4);
+    ok( hprog, "failed to create record\n");
+
+    /* Master reset: forward, action in progress */
+    MsiRecordSetInteger(hprog, 1, 0);
+    MsiRecordSetInteger(hprog, 2, 100);
+    MsiRecordSetInteger(hprog, 3, 0);
+    MsiRecordSetInteger(hprog, 4, 0);
+    r = MsiProcessMessage(package, INSTALLMESSAGE_PROGRESS, hprog);
+    ok( r == IDOK, "expected IDOK, got %i\n", r);
+
+    /* Action info: advance 10 ticks per ActionData */
+    MsiRecordSetInteger(hprog, 1, 1);
+    MsiRecordSetInteger(hprog, 2, 10);
+    MsiRecordSetInteger(hprog, 3, 1);
+    MsiRecordSetInteger(hprog, 4, 0);
+    r = MsiProcessMessage(package, INSTALLMESSAGE_PROGRESS, hprog);
+    ok( r == IDOK, "expected IDOK, got %i\n", r);
+
+    r = MsiProcessMessage(package, INSTALLMESSAGE_ACTIONDATA, hrec);
+    ok( r == IDOK, "expected IDOK, got %i\n", r);
+
+    /* Progress report: advance 25 ticks */
+    MsiRecordSetInteger(hprog, 1, 2);
+    MsiRecordSetInteger(hprog, 2, 25);
+    MsiRecordSetInteger(hprog, 3, 0);
+    MsiRecordSetInteger(hprog, 4, 0);
+    r = MsiProcessMessage(package, INSTALLMESSAGE_PROGRESS, hprog);
+    ok( r == IDOK, "expected IDOK, got %i\n", r);
+
+    /* Add ticks to total */
+    MsiRecordSetInteger(hprog, 1, 3);
+    MsiRecordSetInteger(hprog, 2, 50);
+    r = MsiProcessMessage(package, INSTALLMESSAGE_PROGRESS, hprog);
+    ok( r == IDOK, "expected IDOK, got %i\n", r);
+
+    /* Master reset: backward (rollback) */
+    MsiRecordSetInteger(hprog, 1, 0);
+    MsiRecordSetInteger(hprog, 2, 100);
+    MsiRecordSetInteger(hprog, 3, 1);
+    MsiRecordSetInteger(hprog, 4, 0);
+    r = MsiProcessMessage(package, INSTALLMESSAGE_PROGRESS, hprog);
+    ok( r == IDOK, "expected IDOK, got %i\n", r);
+
+    /* Master reset: script generation */
+    MsiRecordSetInteger(hprog, 1, 0);
+    MsiRecordSetInteger(hprog, 2, 100);
+    MsiRecordSetInteger(hprog, 3, 0);
+    MsiRecordSetInteger(hprog, 4, 1);
+    r = MsiProcessMessage(package, INSTALLMESSAGE_PROGRESS, hprog);
+    ok( r == IDOK, "expected IDOK, got %i\n", r);
+
+    MsiCloseHandle(package);
+
+    MsiSetInternalUI(INSTALLUILEVEL_BASIC|INSTALLUILEVEL_HIDECANCEL, NULL);
+    r = helper_createpackage(msifile, &package);
+    ok( r == ERROR_SUCCESS, "Unable to create package %u\n", r );
+
+    r = MsiProcessMessage(package, INSTALLMESSAGE_ACTIONSTART, hrec);
+    ok( r == IDOK, "expected IDOK, got %i\n", r);
+    r = MsiProcessMessage(package, INSTALLMESSAGE_PROGRESS, hprog);
+    ok( r == IDOK, "expected IDOK, got %i\n", r);
 
     MsiCloseHandle(package);
 
@@ -2328,6 +2397,10 @@ static void test_processmessage(void)
     r = MsiProcessMessage(package, INSTALLMESSAGE_ERROR, hrec);
     ok( r == 0, "expected 0, got %i\n", r);
 
+    r = MsiProcessMessage(package, INSTALLMESSAGE_WARNING, hrec);
+    ok( r == 0, "expected 0, got %i\n", r);
+
+    MsiCloseHandle(hprog);
     MsiCloseHandle(hrec);
     MsiCloseHandle(package);
 

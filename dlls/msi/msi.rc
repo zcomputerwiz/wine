@@ -63,6 +63,8 @@ STRINGTABLE
 	14 "feature from:"
 	15 "choose which folder contains %s"
 	100	"New Folder"
+	IDS_WINDOWS_INSTALLER "Windows Installer"
+	IDS_CANCEL "Cancel"
 }
 
 /* Error messages */

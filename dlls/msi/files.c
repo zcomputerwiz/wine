@@ -262,17 +262,23 @@ BOOL msi_create_full_path( MSIPACKAGE *package, const WCHAR *path )
     return ret;
 }
 
-static void file_update_ui( MSIPACKAGE *package, MSIFILE *f, const WCHAR *action )
+static UINT file_update_ui( MSIPACKAGE *package, MSIFILE *f, const WCHAR *action )
 {
     MSIRECORD *uirow;
+    INT rc;
 
     uirow = MSI_CreateRecord( 9 );
     MSI_RecordSetStringW( uirow, 1, f->FileName );
     MSI_RecordSetStringW( uirow, 9, f->Component->Directory );
     MSI_RecordSetInteger( uirow, 6, f->FileSize );
-    MSI_ProcessMessage(package, INSTALLMESSAGE_ACTIONDATA, uirow);
+    rc = MSI_ProcessMessage(package, INSTALLMESSAGE_ACTIONDATA, uirow);
     msiobj_release( &uirow->hdr );
-    msi_ui_progress( package, 2, f->FileSize, 0, 0 );
+    if (rc == IDCANCEL && package->script != SCRIPT_ROLLBACK)
+        return ERROR_INSTALL_USEREXIT;
+    rc = msi_ui_progress( package, 2, f->FileSize, 0, 0 );
+    if (rc == IDCANCEL && package->script != SCRIPT_ROLLBACK)
+        return ERROR_INSTALL_USEREXIT;
+    return ERROR_SUCCESS;
 }
 
 static BOOL is_registered_patch_media( MSIPACKAGE *package, UINT disk_id )
@@ -593,7 +599,9 @@ UINT ACTION_InstallFiles(MSIPACKAGE *package)
     {
         BOOL is_global_assembly = msi_is_global_assembly( file->Component );
 
-        file_update_ui( package, file, L"InstallFiles" );
+        rc = file_update_ui( package, file, L"InstallFiles" );
+        if (rc != ERROR_SUCCESS)
+            goto done;
 
         rc = msi_load_media_info( package, file->Sequence, mi );
         if (rc != ERROR_SUCCESS)
@@ -1564,7 +1572,9 @@ UINT ACTION_RemoveFiles( MSIPACKAGE *package )
         VS_FIXEDFILEINFO *ver;
 
         comp = file->Component;
-        file_update_ui( package, file, L"RemoveFiles" );
+        r = file_update_ui( package, file, L"RemoveFiles" );
+        if (r != ERROR_SUCCESS)
+            return r;
 
         comp->Action = msi_get_component_action( package, comp );
         if (comp->Action != INSTALLSTATE_ABSENT || comp->Installed == INSTALLSTATE_SOURCE)
