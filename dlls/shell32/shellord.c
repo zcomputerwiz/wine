@@ -581,48 +581,6 @@ SignalFileOpen (PCIDLIST_ABSOLUTE pidl)
 }
 
 /*************************************************************************
- * SHADD_get_policy - helper function for SHAddToRecentDocs
- *
- * PARAMETERS
- *   policy    [IN]  policy name (null termed string) to find
- *   type      [OUT] ptr to DWORD to receive type
- *   buffer    [OUT] ptr to area to hold data retrieved
- *   len       [IN/OUT] ptr to DWORD holding size of buffer and getting
- *                      length filled
- *
- * RETURNS
- *   result of the SHQueryValueEx call
- */
-static INT SHADD_get_policy(LPCSTR policy, LPDWORD type, LPVOID buffer, LPDWORD len)
-{
-    HKEY Policy_basekey;
-    INT ret;
-
-    /* Get the key for the policies location in the registry
-     */
-    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE,
-		      "Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer",
-		      0, KEY_READ, &Policy_basekey)) {
-
-	if (RegOpenKeyExA(HKEY_CURRENT_USER,
-			  "Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer",
-			  0, KEY_READ, &Policy_basekey)) {
-	    TRACE("No Explorer Policies location exists. Policy wanted=%s\n",
-		  policy);
-	    *len = 0;
-	    return ERROR_FILE_NOT_FOUND;
-	}
-    }
-
-    /* Retrieve the data if it exists
-     */
-    ret = SHQueryValueExA(Policy_basekey, policy, 0, type, buffer, len);
-    RegCloseKey(Policy_basekey);
-    return ret;
-}
-
-
-/*************************************************************************
  * SHADD_compare_mru - helper function for SHAddToRecentDocs
  *
  * PARAMETERS
@@ -724,8 +682,6 @@ void WINAPI SHAddToRecentDocs (UINT uFlags,LPCVOID pv)
     CHAR new_lnk_name[MAX_PATH];
     LPITEMIDLIST pidl;
     HWND hwnd = 0;       /* FIXME:  get real window handle */
-    INT ret;
-    DWORD data[64], datalen, type;
 
     TRACE("%04x %p\n", uFlags, pv);
 
@@ -741,25 +697,8 @@ void WINAPI SHAddToRecentDocs (UINT uFlags,LPCVOID pv)
 
     /* See if we need to do anything.
      */
-    datalen = 64;
-    ret=SHADD_get_policy( "NoRecentDocsHistory", &type, data, &datalen);
-    if ((ret > 0) && (ret != ERROR_FILE_NOT_FOUND)) {
-	ERR("Error %d getting policy \"NoRecentDocsHistory\"\n", ret);
-	return;
-    }
-    if (ret == ERROR_SUCCESS) {
-	if (!( (type == REG_DWORD) ||
-	       ((type == REG_BINARY) && (datalen == 4)) )) {
-	    ERR("Error policy data for \"NoRecentDocsHistory\" not formatted correctly, type=%ld, len=%ld\n",
-		type, datalen);
-	    return;
-	}
-
-	TRACE("policy value for NoRecentDocsHistory = %08lx\n", data[0]);
-	/* now test the actual policy value */
-	if ( data[0] != 0)
-	    return;
-    }
+    if (SHRestricted(REST_NORECENTDOCSHISTORY))
+        return;
 
     /* Open key to where the necessary info is
      */

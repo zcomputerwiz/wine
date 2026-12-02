@@ -803,8 +803,6 @@ static POLICYDATA sh32_policy_table[] =
  *
  * NOTES
  *     Exported by ordinal.
- *     This function caches the retrieved values to prevent unnecessary registry access,
- *     if SHInitRestricted() was previously called.
  *
  * REFERENCES
  *     a: MS System Policy Editor.
@@ -813,10 +811,10 @@ static POLICYDATA sh32_policy_table[] =
  */
 DWORD WINAPI SHRestricted (RESTRICTIONS policy)
 {
-	char regstr[256];
-	HKEY    xhkey;
-	DWORD   retval, datsize = 4;
+	const HKEY roots[] = { HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER };
+	WCHAR regstr[256], name[64];
 	LPPOLICYDATA p;
+	unsigned int i;
 
 	TRACE("(%08x)\n", policy);
 
@@ -837,27 +835,27 @@ DWORD WINAPI SHRestricted (RESTRICTIONS policy)
 	}
 
 	/* we have a known policy */
+	/* the machine's value when it exists, else the user's (measured on Windows 11, B89). Any type, read raw into
+	 * four bytes (a shorter value is padded with zeros, a REG_SZ "1" is 0x31); a longer value counts as absent.
+	 * Windows keeps the first value for the process's life (measured); read each time here, so that a Group Policy
+	 * refresh applies to running programs without the shell's change notifications (a deliberate deviation). */
+	wcscpy(regstr, L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\");
+	i = wcslen(regstr);
+	MultiByteToWideChar(CP_ACP, 0, p->appstr, -1, regstr + i, ARRAY_SIZE(regstr) - i);
+	MultiByteToWideChar(CP_ACP, 0, p->keystr, -1, name, ARRAY_SIZE(name));
 
-	/* first check if this policy has been cached, return it if so */
-	if (p->cache != SHELL_NO_POLICY)
+	for (i = 0; i < ARRAY_SIZE(roots); i++)
 	{
-	    return p->cache;
-	}
+	  DWORD retval = 0, datsize = sizeof(retval);
+	  LSTATUS ret;
+	  HKEY hkey;
 
-	lstrcpyA(regstr, "Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\");
-	lstrcatA(regstr, p->appstr);
-
-	/* return 0 and don't set the cache if any registry errors occur */
-	retval = 0;
-	if (RegOpenKeyA(HKEY_CURRENT_USER, regstr, &xhkey) == ERROR_SUCCESS)
-	{
-	  if (RegQueryValueExA(xhkey, p->keystr, NULL, NULL, (LPBYTE)&retval, &datsize) == ERROR_SUCCESS)
-	  {
-	    p->cache = retval;
-	  }
-	  RegCloseKey(xhkey);
+	  if (RegOpenKeyExW(roots[i], regstr, 0, KEY_QUERY_VALUE, &hkey)) continue;
+	  ret = RegQueryValueExW(hkey, name, NULL, NULL, (BYTE *)&retval, &datsize);
+	  RegCloseKey(hkey);
+	  if (!ret) return retval;
 	}
-	return retval;
+	return 0;
 }
 
 /*************************************************************************

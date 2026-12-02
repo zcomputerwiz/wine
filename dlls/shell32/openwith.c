@@ -333,23 +333,10 @@ static void app_execute(struct open_with_app *app, const WCHAR *file)
     RegCloseKey(key);
 }
 
-/* The Group Policy value NoFileAssociate of Policies\Explorer (REG_DWORD, not 0), in the user's hive or in the machine's.
- * Read each time, not through SHRestricted: that one caches a value for the life of the process, and a policy refresh
- * changes it while the shell runs. */
+/* The Group Policy value NoFileAssociate of Policies\Explorer. */
 BOOL SHELL_FileAssociationsRestricted(void)
 {
-    static const WCHAR key[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer";
-    HKEY roots[2] = { HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE };
-    unsigned int i;
-
-    for (i = 0; i < ARRAY_SIZE(roots); i++)
-    {
-        DWORD value = 0, size = sizeof(value);
-
-        if (!RegGetValueW(roots[i], key, L"NoFileAssociate", RRF_RT_REG_DWORD | RRF_RT_REG_BINARY, NULL, &value, &size) &&
-            size == sizeof(value) && value) return TRUE;
-    }
-    return FALSE;
+    return SHRestricted(REST_NOFILEASSOCIATE) != 0;
 }
 
 /* "Always use the selected program": the extension's ProgID ("ext_auto_file" if it had none) opens with it */
