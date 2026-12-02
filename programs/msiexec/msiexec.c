@@ -1024,7 +1024,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
 			{
 				InstallUILevel = INSTALLUILEVEL_FULL|INSTALLUILEVEL_ENDDIALOG;
 			}
-			else if(msi_strequal(argvW[i]+2, "n+"))
+			else if(msi_strequal(argvW[i]+2, "n+") || msi_strequal(argvW[i]+2, "+"))
 			{
 				InstallUILevel = INSTALLUILEVEL_NONE|INSTALLUILEVEL_ENDDIALOG;
 			}
@@ -1036,14 +1036,17 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
 
                 while (*ptr)
                 {
-                    if (msi_strprefix(ptr, "+"))
+                    if (*ptr == '+')
                         InstallUILevel |= INSTALLUILEVEL_ENDDIALOG;
-                    if (msi_strprefix(ptr, "-"))
+                    else if (*ptr == '-')
                         InstallUILevel |= INSTALLUILEVEL_PROGRESSONLY;
-                    if (msi_strprefix(ptr, "!"))
-                    {
-                        WINE_FIXME("Unhandled modifier: !\n");
+                    else if (*ptr == '!')
                         InstallUILevel |= INSTALLUILEVEL_HIDECANCEL;
+                    else
+                    {
+                        report_error("Unknown option \"%s\" for UI level\n",
+                                     wine_dbgstr_w(argvW[i]+2));
+                        break;
                     }
                     ptr++;
                 }

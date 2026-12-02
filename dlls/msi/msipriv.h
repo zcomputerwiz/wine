@@ -361,6 +361,7 @@ struct tagMSIVIEW
 
 struct msi_dialog_tag;
 typedef struct msi_dialog_tag msi_dialog;
+struct msi_basic_ui;
 
 enum platform
 {
@@ -457,6 +458,8 @@ typedef struct tagMSIPACKAGE
 
     INSTALLUILEVEL ui_level;
     msi_dialog *dialog;
+    struct msi_basic_ui *basic_ui;
+    BOOL basic_ui_end_dialog_called;
     LPWSTR next_dialog;
     float center_x;
     float center_y;
@@ -977,6 +980,13 @@ extern void msi_dialog_check_messages( HANDLE );
 extern void msi_dialog_destroy( msi_dialog* );
 extern void msi_dialog_unregister_class( void );
 
+/* msi basic UI interface */
+extern INT msi_basic_ui_process_message( MSIPACKAGE *, INSTALLMESSAGE, MSIRECORD * );
+extern HWND msi_basic_ui_get_hwnd( MSIPACKAGE * );
+extern void msi_basic_ui_end_dialog( MSIPACKAGE *, UINT, BOOL );
+extern void msi_basic_ui_destroy( MSIPACKAGE * );
+extern void msi_basic_ui_unregister_class( void );
+
 /* summary information */
 extern UINT msi_get_suminfo( IStorage *stg, UINT uiUpdateCount, MSISUMMARYINFO **si );
 extern UINT msi_get_db_suminfo( MSIDATABASE *db, UINT uiUpdateCount, MSISUMMARYINFO **si );
@@ -1167,7 +1177,7 @@ extern void release_typelib(void);
 extern DWORD call_script(MSIHANDLE hPackage, INT type, LPCWSTR script, LPCWSTR function, LPCWSTR action);
 
 /* User interface messages from the actions */
-extern void msi_ui_progress(MSIPACKAGE *, int, int, int, int);
+extern INT msi_ui_progress(MSIPACKAGE *, int, int, int, int);
 
 static inline char *strdupWtoA( LPCWSTR str )
 {

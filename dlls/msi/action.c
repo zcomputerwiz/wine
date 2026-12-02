@@ -596,19 +596,21 @@ MSIFOLDER *msi_get_loaded_folder( MSIPACKAGE *package, const WCHAR *dir )
     return NULL;
 }
 
-void msi_ui_progress( MSIPACKAGE *package, int a, int b, int c, int d )
+INT msi_ui_progress( MSIPACKAGE *package, int a, int b, int c, int d )
 {
     MSIRECORD *row;
+    INT rc;
 
     row = MSI_CreateRecord( 4 );
     MSI_RecordSetInteger( row, 1, a );
     MSI_RecordSetInteger( row, 2, b );
     MSI_RecordSetInteger( row, 3, c );
     MSI_RecordSetInteger( row, 4, d );
-    MSI_ProcessMessage( package, INSTALLMESSAGE_PROGRESS, row );
+    rc = MSI_ProcessMessage( package, INSTALLMESSAGE_PROGRESS, row );
     msiobj_release( &row->hdr );
 
     msi_dialog_check_messages( NULL );
+    return rc;
 }
 
 INSTALLSTATE msi_get_component_action( MSIPACKAGE *package, MSICOMPONENT *comp )
@@ -2703,7 +2705,9 @@ static UINT ITERATE_WriteRegistryValues(MSIRECORD *row, LPVOID param)
     BOOL check_first = FALSE;
     int len;
 
-    msi_ui_progress( package, 2, REG_PROGRESS_VALUE, 0, 0 );
+    if (msi_ui_progress( package, 2, REG_PROGRESS_VALUE, 0, 0 ) == IDCANCEL &&
+        package->script != SCRIPT_ROLLBACK)
+        return ERROR_INSTALL_USEREXIT;
 
     component = MSI_RecordGetString(row, 6);
     comp = msi_get_loaded_component(package,component);
@@ -2913,7 +2917,9 @@ static UINT ITERATE_RemoveRegistryValuesOnUninstall( MSIRECORD *row, LPVOID para
     UINT size;
     INT root;
 
-    msi_ui_progress( package, 2, REG_PROGRESS_VALUE, 0, 0 );
+    if (msi_ui_progress( package, 2, REG_PROGRESS_VALUE, 0, 0 ) == IDCANCEL &&
+        package->script != SCRIPT_ROLLBACK)
+        return ERROR_INSTALL_USEREXIT;
 
     component = MSI_RecordGetString( row, 6 );
     comp = msi_get_loaded_component( package, component );
@@ -3091,7 +3097,9 @@ static UINT ACTION_InstallValidate(MSIPACKAGE *package)
     LIST_FOR_EACH_ENTRY( file, &package->files, MSIFILE, entry )
         total += file->FileSize;
 
-    msi_ui_progress( package, 0, total, 0, 0 );
+    if (msi_ui_progress( package, 0, total, 0, 0 ) == IDCANCEL &&
+        package->script != SCRIPT_ROLLBACK)
+        return ERROR_INSTALL_USEREXIT;
 
     LIST_FOR_EACH_ENTRY( feature, &package->features, MSIFEATURE, entry )
     {
@@ -3331,7 +3339,9 @@ static UINT ACTION_ProcessComponents(MSIPACKAGE *package)
         MSIRECORD *uirow;
         INSTALLSTATE action;
 
-        msi_ui_progress( package, 2, COMPONENT_PROGRESS_VALUE, 0, 0 );
+        if (msi_ui_progress( package, 2, COMPONENT_PROGRESS_VALUE, 0, 0 ) == IDCANCEL &&
+            package->script != SCRIPT_ROLLBACK)
+            return ERROR_INSTALL_USEREXIT;
         if (!comp->ComponentId)
             continue;
 
@@ -7802,7 +7812,9 @@ static UINT ACTION_HandleStandardAction(MSIPACKAGE *package, LPCWSTR action)
             if (StandardActions[i].template != 0)
                 LoadStringW(msi_hInstance, StandardActions[i].template, (LPWSTR)&template, 100);
 
-            ui_actionstart(package, action, description, template);
+            if (ui_actionstart(package, action, description, template) == IDCANCEL &&
+                package->script != SCRIPT_ROLLBACK)
+                return ERROR_INSTALL_USEREXIT;
             if (StandardActions[i].handler)
             {
                 ui_actioninfo( package, action, TRUE, 0 );
@@ -7908,6 +7920,33 @@ static UINT ACTION_PerformEndAction( MSIPACKAGE *package, const WCHAR *action, U
  * TOP level entry points
  *****************************************************/
 
+static BOOL is_uninstall( MSIPACKAGE *package )
+{
+    WCHAR *remove;
+    MSIFEATURE *feature;
+    BOOL any_removed = FALSE;
+
+    if ((remove = msi_dup_property( package->db, L"REMOVE" )))
+    {
+        BOOL all = !wcsicmp( remove, L"ALL" );
+        free( remove );
+        if (all) return TRUE;
+    }
+
+    if (list_empty( &package->features ))
+        return FALSE;
+
+    LIST_FOR_EACH_ENTRY( feature, &package->features, MSIFEATURE, entry )
+    {
+        if (feature->Action == INSTALLSTATE_ABSENT)
+            any_removed = TRUE;
+        else if (feature->Installed != INSTALLSTATE_ABSENT || feature->Action != INSTALLSTATE_UNKNOWN)
+            return FALSE;
+    }
+
+    return any_removed;
+}
+
 UINT MSI_InstallPackage( MSIPACKAGE *package, LPCWSTR szPackagePath,
                          LPCWSTR szCommandLine )
 {
@@ -7996,7 +8035,11 @@ UINT MSI_InstallPackage( MSIPACKAGE *package, LPCWSTR szPackagePath,
     if (rc == ERROR_SUCCESS)
         ACTION_PerformEndAction(package, action, -1);
     else if (rc == ERROR_INSTALL_USEREXIT)
+    {
         ACTION_PerformEndAction(package, action, -2);
+        if (!msi_get_property_int( package->db, L"RollbackDisabled", 0 ))
+            package->need_rollback = TRUE;
+    }
     else if (rc == ERROR_INSTALL_SUSPEND)
         ACTION_PerformEndAction(package, action, -4);
     else  /* failed */
@@ -8020,7 +8063,9 @@ UINT MSI_InstallPackage( MSIPACKAGE *package, LPCWSTR szPackagePath,
     free( action );
 
     if (rc == ERROR_SUCCESS && package->need_reboot_at_end)
-        return ERROR_SUCCESS_REBOOT_REQUIRED;
+        rc = ERROR_SUCCESS_REBOOT_REQUIRED;
+
+    msi_basic_ui_end_dialog( package, rc, is_uninstall( package ) );
 
     return rc;
 }

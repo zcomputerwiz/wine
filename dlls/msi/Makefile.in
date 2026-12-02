@@ -12,6 +12,7 @@ SOURCES = \
 	appsearch.c \
 	assembly.c \
 	automation.c \
+	basicui.c \
 	classes.c \
 	cond.y \
 	create.c \

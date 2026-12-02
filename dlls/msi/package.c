@@ -334,6 +334,8 @@ static void MSI_FreePackage( MSIOBJECTHDR *arg)
 
     if( package->dialog )
         msi_dialog_destroy( package->dialog );
+    if( package->basic_ui )
+        msi_basic_ui_destroy( package );
 
     msiobj_release( &package->db->hdr );
     free_package_structures(package);
@@ -1805,8 +1807,13 @@ MSIHANDLE WINAPI MsiGetActiveDatabase( MSIHANDLE hInstall )
 
 static INT internal_ui_handler(MSIPACKAGE *package, INSTALLMESSAGE eMessageType, MSIRECORD *record, LPCWSTR message)
 {
+    HWND owner;
+
     if (!package || (package->ui_level & INSTALLUILEVEL_MASK) == INSTALLUILEVEL_NONE)
         return 0;
+
+    owner = msi_basic_ui_get_hwnd(package);
+    if (!owner) owner = gUIhwnd;
 
     /* todo: check if message needs additional styles (topmost/foreground/modality?) */
 
@@ -1818,22 +1825,25 @@ static INT internal_ui_handler(MSIPACKAGE *package, INSTALLMESSAGE eMessageType,
         if (package->ui_level & INSTALLUILEVEL_PROGRESSONLY) return 0;
         if (!(eMessageType & MB_ICONMASK))
             eMessageType |= MB_ICONEXCLAMATION;
-        return MessageBoxW(gUIhwnd, message, L"Windows Installer", eMessageType & 0x00ffffff);
+        return MessageBoxW(owner, message, L"Windows Installer", eMessageType & 0x00ffffff);
     case INSTALLMESSAGE_WARNING:
         if (package->ui_level & INSTALLUILEVEL_PROGRESSONLY) return 0;
         if (!(eMessageType & MB_ICONMASK))
             eMessageType |= MB_ICONASTERISK;
-        return MessageBoxW(gUIhwnd, message, L"Windows Installer", eMessageType & 0x00ffffff);
+        return MessageBoxW(owner, message, L"Windows Installer", eMessageType & 0x00ffffff);
     case INSTALLMESSAGE_USER:
         if (package->ui_level & INSTALLUILEVEL_PROGRESSONLY) return 0;
         if (!(eMessageType & MB_ICONMASK))
             eMessageType |= MB_USERICON;
-        return MessageBoxW(gUIhwnd, message, L"Windows Installer", eMessageType & 0x00ffffff);
+        return MessageBoxW(owner, message, L"Windows Installer", eMessageType & 0x00ffffff);
     case INSTALLMESSAGE_INFO:
-    case INSTALLMESSAGE_INITIALIZE:
-    case INSTALLMESSAGE_TERMINATE:
     case INSTALLMESSAGE_INSTALLSTART:
     case INSTALLMESSAGE_INSTALLEND:
+        return 0;
+    case INSTALLMESSAGE_INITIALIZE:
+    case INSTALLMESSAGE_TERMINATE:
+        if ((package->ui_level & INSTALLUILEVEL_MASK) == INSTALLUILEVEL_BASIC)
+            return msi_basic_ui_process_message(package, eMessageType, record);
         return 0;
     case INSTALLMESSAGE_SHOWDIALOG:
     {
@@ -1845,7 +1855,12 @@ static INT internal_ui_handler(MSIPACKAGE *package, INSTALLMESSAGE eMessageType,
     case INSTALLMESSAGE_ACTIONSTART:
     {
         LPWSTR deformatted;
-        MSIRECORD *uirow = MSI_CreateRecord(1);
+        MSIRECORD *uirow;
+
+        if ((package->ui_level & INSTALLUILEVEL_MASK) == INSTALLUILEVEL_BASIC)
+            return msi_basic_ui_process_message(package, eMessageType, record);
+
+        uirow = MSI_CreateRecord(1);
         if (!uirow) return -1;
         deformat_string(package, MSI_RecordGetString(record, 2), &deformatted);
         MSI_RecordSetStringW(uirow, 1, deformatted);
@@ -1857,7 +1872,12 @@ static INT internal_ui_handler(MSIPACKAGE *package, INSTALLMESSAGE eMessageType,
     }
     case INSTALLMESSAGE_ACTIONDATA:
     {
-        MSIRECORD *uirow = MSI_CreateRecord(1);
+        MSIRECORD *uirow;
+
+        if ((package->ui_level & INSTALLUILEVEL_MASK) == INSTALLUILEVEL_BASIC)
+            return msi_basic_ui_process_message(package, eMessageType, record);
+
+        uirow = MSI_CreateRecord(1);
         if (!uirow) return -1;
         MSI_RecordSetStringW(uirow, 1, message);
         msi_event_fire(package, L"ActionData", uirow);
@@ -1875,9 +1895,13 @@ static INT internal_ui_handler(MSIPACKAGE *package, INSTALLMESSAGE eMessageType,
         return 1;
     }
     case INSTALLMESSAGE_PROGRESS:
+        if ((package->ui_level & INSTALLUILEVEL_MASK) == INSTALLUILEVEL_BASIC)
+            return msi_basic_ui_process_message(package, eMessageType, record);
         msi_event_fire(package, L"SetProgress", record);
         return 1;
     case INSTALLMESSAGE_COMMONDATA:
+        if ((package->ui_level & INSTALLUILEVEL_MASK) == INSTALLUILEVEL_BASIC)
+            return msi_basic_ui_process_message(package, eMessageType, record);
         switch (MSI_RecordGetInteger(record, 1))
         {
         case 0:

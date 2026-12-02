@@ -81,6 +81,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved)
         break;
     case DLL_PROCESS_DETACH:
         if (lpvReserved) break;
+        msi_basic_ui_unregister_class();
         msi_dialog_unregister_class();
         msi_destroy_assembly_caches();
         msi_free_handle_table();
