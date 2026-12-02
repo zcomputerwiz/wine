@@ -48,6 +48,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -1965,7 +1966,8 @@ void session0_client_exit(void)
     struct wex_session0_request hdr = { WEX_SESSION0_MAGIC, WEX_SESSION0_VERSION, 0, WEX_SESSION0_HIVE_UNLOAD };
     struct session0_socket *link = hive_link;
     struct pollfd pfd;
-    int ret, silent = 0, sock;
+    struct timespec start, now;
+    int ret, sock;
 
     /* the session link ends with the server: released here, or the leak check at exit prints the object on the
      * terminal of whoever started the server (found on an installed machine, 2026-11-13) */
@@ -1983,16 +1985,19 @@ void session0_client_exit(void)
         pfd.fd = sock;
         pfd.events = POLLIN;
         /* the last saves, then the answer to HIVE_UNLOAD. Session 0 may be busy for seconds at a logon (B26), which is
-         * when a greeter's server ends: it waits as long as a logon may take, as the registration does, not until the
-         * first 2 s of silence (B113: the last user's name, saved by the greeter at the logon, was lost that way) */
+         * when a greeter's server ends: it waits up to 30 s in all, as the registration does, not until the first 2 s
+         * of silence (B113: the last user's name, saved by the greeter at the logon, was lost that way) */
+        clock_gettime( CLOCK_MONOTONIC, &start );
         for (;;)
         {
+            clock_gettime( CLOCK_MONOTONIC, &now );
+            if (now.tv_sec - start.tv_sec >= 30) break;
             if ((ret = poll( &pfd, 1, 1000 )) == 1)
             {
                 /* the answer, or session 0 is gone (a hang-up reads as the end once the saves before it are read) */
                 if (hive_link_receive( sock ) || (pfd.revents & (POLLERR | POLLNVAL))) break;
             }
-            else if (!ret ? ++silent >= 30 : errno != EINTR) break;
+            else if (ret < 0 && errno != EINTR) break;
         }
     }
     release_object( link );
