@@ -427,7 +427,8 @@ static BOOL print_ace(void *pace, WCHAR **pwptr, ULONG *plen)
     return TRUE;
 }
 
-static BOOL print_acl(ACL *pacl, WCHAR **pwptr, ULONG *plen, SECURITY_DESCRIPTOR_CONTROL control)
+static BOOL print_acl(ACL *pacl, WCHAR **pwptr, ULONG *plen, SECURITY_DESCRIPTOR_CONTROL control,
+                      BOOL labels_only)
 {
     WORD count;
     UINT i;
@@ -451,6 +452,9 @@ static BOOL print_acl(ACL *pacl, WCHAR **pwptr, ULONG *plen, SECURITY_DESCRIPTOR
         void *ace;
         if (!GetAce(pacl, i, &ace))
             return FALSE;
+        /* LABEL_SECURITY_INFORMATION alone: the label entries only */
+        if (labels_only && ((ACE_HEADER *)ace)->AceType != SYSTEM_MANDATORY_LABEL_ACE_TYPE)
+            continue;
         if (!print_ace(ace, pwptr, plen))
             return FALSE;
     }
@@ -509,12 +513,12 @@ static BOOL print_dacl(PSECURITY_DESCRIPTOR sd, WCHAR **pwptr, ULONG *plen)
         return TRUE;
 
     print_string(L"D:", -1, pwptr, plen);
-    if (!print_acl(pacl, pwptr, plen, control))
+    if (!print_acl(pacl, pwptr, plen, control, FALSE))
         return FALSE;
     return TRUE;
 }
 
-static BOOL print_sacl(PSECURITY_DESCRIPTOR sd, WCHAR **pwptr, ULONG *plen)
+static BOOL print_sacl(PSECURITY_DESCRIPTOR sd, WCHAR **pwptr, ULONG *plen, BOOL labels_only)
 {
     SECURITY_DESCRIPTOR_CONTROL control;
     BOOL present, defaulted;
@@ -531,7 +535,7 @@ static BOOL print_sacl(PSECURITY_DESCRIPTOR sd, WCHAR **pwptr, ULONG *plen)
         return TRUE;
 
     print_string(L"S:", -1, pwptr, plen);
-    if (!print_acl(pacl, pwptr, plen, control))
+    if (!print_acl(pacl, pwptr, plen, control, labels_only))
         return FALSE;
     return TRUE;
 }
@@ -558,7 +562,8 @@ BOOL WINAPI DECLSPEC_HOTPATCH ConvertSecurityDescriptorToStringSecurityDescripto
         return FALSE;
     if ((flags & DACL_SECURITY_INFORMATION) && !print_dacl(sd, NULL, &len))
         return FALSE;
-    if ((flags & (SACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION)) && !print_sacl(sd, NULL, &len))
+    if ((flags & (SACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION)) &&
+        !print_sacl(sd, NULL, &len, !(flags & SACL_SECURITY_INFORMATION)))
         return FALSE;
 
     wstr = wptr = LocalAlloc( 0, (len + 1) * sizeof(WCHAR) );
@@ -577,7 +582,8 @@ BOOL WINAPI DECLSPEC_HOTPATCH ConvertSecurityDescriptorToStringSecurityDescripto
         LocalFree(wstr);
         return FALSE;
     }
-    if ((flags & (SACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION)) && !print_sacl(sd, &wptr, NULL))
+    if ((flags & (SACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION)) &&
+        !print_sacl(sd, &wptr, NULL, !(flags & SACL_SECURITY_INFORMATION)))
     {
         LocalFree(wstr);
         return FALSE;

@@ -1038,10 +1038,11 @@ int token_set_process_sd( struct object *obj, struct token *token )
     struct security_descriptor *label_sd;
     int ret;
 
-    if (!token_get_default_dacl( token )) return 1;  /* nothing to build the DACL from: left as before */
     if (!(label_sd = create_security_label_sd( token, &label_sid, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP |
                                                                   SYSTEM_MANDATORY_LABEL_NO_READ_UP )))
         return 0;
+    /* a token without a default DACL gives a NULL DACL, as on Windows; the label still applies */
+    if (!token_get_default_dacl( token )) label_sd->control |= SE_DACL_PRESENT;
     ret = set_sd_defaults_from_token( obj, label_sd, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
                                       DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION, token );
     free( label_sd );
@@ -1789,10 +1790,10 @@ static unsigned int token_access_check( struct token *token,
                     if (token->integrity_rid < obj_integrity)
                     {
                         unsigned int policy = m_ace->mask;
-                        /* B94: rights the type also maps to GENERIC_EXECUTE stay (READ_CONTROL excepted): a process's
-                         * mapping adds PROCESS_QUERY_LIMITED_INFORMATION to its read and write rights, and Windows 11
-                         * lets a Low process query a Medium one (no-read-up still refuses READ_CONTROL) */
-                        unsigned int keep = mapping->exec & ~READ_CONTROL;
+                        /* B94: a right the type maps from all three generic rights stays (READ_CONTROL excepted):
+                         * a process's mapping adds PROCESS_QUERY_LIMITED_INFORMATION to its read and write rights,
+                         * and Windows 11 lets a Low process query a Medium one; for files and keys this is nothing */
+                        unsigned int keep = mapping->read & mapping->write & mapping->exec & ~READ_CONTROL;
                         if (!policy || (policy & 1 /* SYSTEM_MANDATORY_LABEL_NO_WRITE_UP */))
                             denied_access |= (mapping->write & ~(READ_CONTROL | SYNCHRONIZE | keep)) | WRITE_DAC | WRITE_OWNER | DELETE;
                         if (policy & 2 /* SYSTEM_MANDATORY_LABEL_NO_READ_UP */)
