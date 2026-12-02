@@ -2268,9 +2268,42 @@ static void test_formatrecord_package(void)
     DeleteFileA( msifile );
 }
 
+struct basic_ui_thread_args
+{
+    MSIHANDLE package;
+    INT actionstart_ret;
+    INT progress_ret;
+};
+
+static DWORD WINAPI basic_ui_worker_thread(void *arg)
+{
+    struct basic_ui_thread_args *args = arg;
+    MSIHANDLE hrec, hprog;
+
+    hrec = MsiCreateRecord(3);
+    MsiRecordSetStringA(hrec, 1, "InstallFiles");
+    MsiRecordSetStringA(hrec, 2, "Copying new files");
+    args->actionstart_ret = MsiProcessMessage(args->package, INSTALLMESSAGE_ACTIONSTART, hrec);
+
+    hprog = MsiCreateRecord(4);
+    MsiRecordSetInteger(hprog, 1, 0);
+    MsiRecordSetInteger(hprog, 2, 0x7fffffff);
+    MsiRecordSetInteger(hprog, 3, 0);
+    MsiRecordSetInteger(hprog, 4, 0);
+    args->progress_ret = MsiProcessMessage(args->package, INSTALLMESSAGE_PROGRESS, hprog);
+
+    MsiCloseHandle(hprog);
+    MsiCloseHandle(hrec);
+    return 0;
+}
+
 static void test_processmessage(void)
 {
     MSIHANDLE hrec, hprog, package;
+    struct basic_ui_thread_args args;
+    HANDLE thread;
+    DWORD wait;
+    MSG msg;
     UINT r;
 
     MsiSetInternalUI(INSTALLUILEVEL_BASIC, NULL);
@@ -2388,6 +2421,55 @@ static void test_processmessage(void)
     ok( r == IDOK, "expected IDOK, got %i\n", r);
     r = MsiProcessMessage(package, INSTALLMESSAGE_PROGRESS, hprog);
     ok( r == IDOK, "expected IDOK, got %i\n", r);
+
+    MsiCloseHandle(package);
+
+    /* Create basic UI from a worker thread that exits, then drive and destroy from this thread */
+    MsiSetInternalUI(INSTALLUILEVEL_BASIC, NULL);
+    r = helper_createpackage(msifile, &package);
+    ok( r == ERROR_SUCCESS, "Unable to create package %u\n", r );
+
+    memset(&args, 0, sizeof(args));
+    args.package = package;
+    thread = CreateThread(NULL, 0, basic_ui_worker_thread, &args, 0, NULL);
+    ok( thread != NULL, "CreateThread failed (%lu)\n", GetLastError() );
+    if (thread)
+    {
+        wait = WaitForSingleObject(thread, 10000);
+        ok( wait == WAIT_OBJECT_0, "worker thread did not finish (%lu)\n", wait );
+        CloseHandle(thread);
+        ok( args.actionstart_ret == IDOK, "expected IDOK, got %i\n", args.actionstart_ret );
+        ok( args.progress_ret == IDOK, "expected IDOK, got %i\n", args.progress_ret );
+    }
+
+    /* Accumulate large totals and advance from main thread */
+    MsiRecordSetInteger(hprog, 1, 3);
+    MsiRecordSetInteger(hprog, 2, 0x7fffffff);
+    MsiRecordSetInteger(hprog, 3, 0);
+    MsiRecordSetInteger(hprog, 4, 0);
+    r = MsiProcessMessage(package, INSTALLMESSAGE_PROGRESS, hprog);
+    ok( r == IDOK, "expected IDOK, got %i\n", r );
+    r = MsiProcessMessage(package, INSTALLMESSAGE_PROGRESS, hprog);
+    ok( r == IDOK, "expected IDOK, got %i\n", r );
+
+    MsiRecordSetInteger(hprog, 1, 2);
+    MsiRecordSetInteger(hprog, 2, 0x7fffffff);
+    r = MsiProcessMessage(package, INSTALLMESSAGE_PROGRESS, hprog);
+    ok( r == IDOK, "expected IDOK, got %i\n", r );
+
+    /* Verify MsiProcessMessage does not pump the caller's message queue */
+    PeekMessageA(&msg, NULL, 0, 0, PM_NOREMOVE);
+    ok( PostThreadMessageA(GetCurrentThreadId(), WM_APP + 42, 0x1234, 0),
+        "PostThreadMessageA failed (%lu)\n", GetLastError() );
+    r = MsiProcessMessage(package, INSTALLMESSAGE_PROGRESS, hprog);
+    ok( r == IDOK, "expected IDOK, got %i\n", r );
+    ok( PeekMessageA(&msg, NULL, WM_APP + 42, WM_APP + 42, PM_REMOVE) && msg.wParam == 0x1234,
+        "MsiProcessMessage pumped caller thread message\n" );
+
+    r = MsiProcessMessage(package, INSTALLMESSAGE_ACTIONSTART, hrec);
+    ok( r == IDOK, "expected IDOK, got %i\n", r );
+    r = MsiProcessMessage(package, INSTALLMESSAGE_ACTIONDATA, hrec);
+    ok( r == IDOK, "expected IDOK, got %i\n", r );
 
     MsiCloseHandle(package);
 
