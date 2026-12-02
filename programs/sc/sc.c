@@ -231,6 +231,19 @@ static const WCHAR *service_state_string( DWORD state )
     return L"";
 }
 
+/* a failed call, as Windows' sc reports it: "[SC] OpenService FAILED 5:", a blank line, the system's message */
+static DWORD failed( const char *api )
+{
+    DWORD err = GetLastError();
+    WCHAR *msg = NULL;
+
+    FormatMessageW( FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                    NULL, err, 0, (WCHAR *)&msg, 0, NULL );
+    printf( "[SC] %s FAILED %lu:\n\n%ls\n", api, err, msg ? msg : L"" );
+    LocalFree( msg );
+    return err;
+}
+
 static DWORD query_service( SC_HANDLE manager, const WCHAR *name )
 {
     SC_HANDLE service;
@@ -241,10 +254,7 @@ static DWORD query_service( SC_HANDLE manager, const WCHAR *name )
     if (service)
     {
         if (!QueryServiceStatus( service, &status ))
-        {
-            ret = GetLastError();
-            WINE_ERR("failed to query service status %lu\n", ret);
-        }
+            ret = failed( "QueryServiceStatus" );
         else
             printf( "SERVICE_NAME: %ls\n"
                     "        TYPE               : %lx  %ls\n"
@@ -261,10 +271,7 @@ static DWORD query_service( SC_HANDLE manager, const WCHAR *name )
         CloseServiceHandle( service );
     }
     else
-    {
-        ret = GetLastError();
-        WINE_ERR("failed to open service %lu\n", ret);
-    }
+        ret = failed( "OpenService" );
 
     return ret;
 }
@@ -283,13 +290,10 @@ int __cdecl wmain( int argc, const WCHAR *argv[] )
         return ERROR_INVALID_COMMAND_LINE;
     }
 
-    manager = OpenSCManagerW( NULL, NULL, SC_MANAGER_ALL_ACCESS );
-    if (!manager)
-    {
-        ret = GetLastError();
-        WINE_ERR("failed to open service manager: %lu\n", ret);
-        return ret;
-    }
+    /* only the access the command needs, as Windows' sc asks for it: a limited user may query, and is refused only
+     * what the service's own descriptor refuses */
+    manager = OpenSCManagerW( NULL, NULL, !wcsicmp( argv[1], L"create" ) ? SC_MANAGER_CREATE_SERVICE : SC_MANAGER_CONNECT );
+    if (!manager) return failed( "OpenSCManager" );
 
     if (!wcsicmp( argv[1], L"create" ))
     {
@@ -313,12 +317,10 @@ int __cdecl wmain( int argc, const WCHAR *argv[] )
         {
             CloseServiceHandle( service );
             ret = ERROR_SUCCESS;
+            printf( "[SC] CreateService SUCCESS\n" );
         }
         else
-        {
-            ret = GetLastError();
-            WINE_ERR("failed to create service %lu\n", ret);
-        }
+            ret = failed( "CreateService" );
     }
     else if (!wcsicmp( argv[1], L"description" ))
     {
@@ -328,17 +330,13 @@ int __cdecl wmain( int argc, const WCHAR *argv[] )
             SERVICE_DESCRIPTIONW sd;
             sd.lpDescription = argc > 3 ? (WCHAR *)argv[3] : NULL;
             if (!ChangeServiceConfig2W( service, SERVICE_CONFIG_DESCRIPTION, &sd ))
-            {
-                ret = GetLastError();
-                WINE_ERR("failed to set service description %lu\n", ret);
-            }
+                ret = failed( "ChangeServiceConfig2" );
+            else
+                printf( "[SC] ChangeServiceConfig2 SUCCESS\n" );
             CloseServiceHandle( service );
         }
         else
-        {
-            ret = GetLastError();
-            WINE_ERR("failed to open service %lu\n", ret);
-        }
+            ret = failed( "OpenService" );
     }
     else if (!wcsicmp( argv[1], L"failure" ))
     {
@@ -349,10 +347,9 @@ int __cdecl wmain( int argc, const WCHAR *argv[] )
             if (parse_failure_params( argc - 3, argv + 3, &sfa ))
             {
                 if (!ChangeServiceConfig2W( service, SERVICE_CONFIG_FAILURE_ACTIONS, &sfa ))
-                {
-                    ret = GetLastError();
-                    WINE_ERR("failed to set service failure actions %lu\n", ret);
-                }
+                    ret = failed( "ChangeServiceConfig2" );
+                else
+                    printf( "[SC] ChangeServiceConfig2 SUCCESS\n" );
                 free( sfa.lpsaActions );
             }
             else
@@ -360,10 +357,7 @@ int __cdecl wmain( int argc, const WCHAR *argv[] )
             CloseServiceHandle( service );
         }
         else
-        {
-            ret = GetLastError();
-            WINE_ERR("failed to open service %lu\n", ret);
-        }
+            ret = failed( "OpenService" );
     }
     else if (!wcsicmp( argv[1], L"delete" ))
     {
@@ -371,17 +365,13 @@ int __cdecl wmain( int argc, const WCHAR *argv[] )
         if (service)
         {
             if (!DeleteService( service ))
-            {
-                ret = GetLastError();
-                WINE_ERR("failed to delete service %lu\n", ret);
-            }
+                ret = failed( "DeleteService" );
+            else
+                printf( "[SC] DeleteService SUCCESS\n" );
             CloseServiceHandle( service );
         }
         else
-        {
-            ret = GetLastError();
-            WINE_ERR("failed to open service %lu\n", ret);
-        }
+            ret = failed( "OpenService" );
     }
     else if (!wcsicmp( argv[1], L"start" ))
     {
@@ -389,19 +379,13 @@ int __cdecl wmain( int argc, const WCHAR *argv[] )
         if (service)
         {
             if (!StartServiceW( service, argc - 3, argv + 3 ))
-            {
-                ret = GetLastError();
-                WINE_ERR("failed to start service %lu\n", ret);
-            }
+                ret = failed( "StartService" );
             else
                 ret = query_service( manager, argv[2] );
             CloseServiceHandle( service );
         }
         else
-        {
-            ret = GetLastError();
-            WINE_ERR("failed to open service %lu\n", ret);
-        }
+            ret = failed( "OpenService" );
     }
     else if (!wcsicmp( argv[1], L"stop" ))
     {
@@ -409,19 +393,13 @@ int __cdecl wmain( int argc, const WCHAR *argv[] )
         if (service)
         {
             if (!ControlService( service, SERVICE_CONTROL_STOP, &status ))
-            {
-                ret = GetLastError();
-                WINE_ERR("failed to stop service %lu\n", ret);
-            }
+                ret = failed( "ControlService" );
             else
                 ret = query_service( manager, argv[2] );
             CloseServiceHandle( service );
         }
         else
-        {
-            ret = GetLastError();
-            WINE_ERR("failed to open service %lu\n", ret);
-        }
+            ret = failed( "OpenService" );
     }
     else if (!wcsicmp( argv[1], L"query" ))
     {
