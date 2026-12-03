@@ -506,6 +506,12 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
             wl_surface_commit(data->wayland_surface->wl_surface);
             wl_display_flush(process_wayland.wl_display);
         }
+        /* moved: the output it is on (and so its scale) may have changed (wayland_surface_update_scale) */
+        if (data->wayland_surface->preferred_scale > 0 &&
+            (!data->wayland_surface->scale_output_id ||
+             new_rects->window.left != data->wayland_surface->scale_origin.x ||
+             new_rects->window.top != data->wayland_surface->scale_origin.y))
+            NtUserPostMessage(hwnd, WM_WAYLAND_CHOOSE_SCALE, 0, 0);
     }
 
     if (owner_data) wayland_win_data_release(owner_data);
@@ -779,6 +785,9 @@ LRESULT WAYLAND_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_WAYLAND_SCALE_RESTORE:
         wayland_scale_restore_rect(hwnd, wp, lp);
+        return 0;
+    case WM_WAYLAND_CHOOSE_SCALE:
+        wayland_surface_update_scale(hwnd);
         return 0;
     case WM_WAYLAND_SET_FOREGROUND:
         /* Private shell views are focused only in response to Wine's own

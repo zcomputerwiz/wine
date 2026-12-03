@@ -78,6 +78,7 @@ enum wayland_window_message
     WM_WAYLAND_WEX_UPDATE,
     WM_WAYLAND_WEX_RESIZE,
     WM_WAYLAND_SCALE_RESTORE,   /* wp: the old scale, lp: the new one (thousandths of 1/120): convert the restore rect */
+    WM_WAYLAND_CHOOSE_SCALE,    /* the window moved: choose its output (and so its scale) again */
 };
 
 enum wayland_surface_config_state
@@ -321,6 +322,12 @@ struct wayland_surface
     struct xx_zone_item_v1 *zone_item;
     RECT zone_frame;
     POINT window_geometry_offset;
+    /* a toplevel's scale follows the output it is on by Windows' rule (wayland_output_scale_for_rect), not the
+     * compositor's preferred scale (kept here, 0 = none yet): the output chosen last (its global id, 0 = none) and the
+     * window's top left when it was chosen (the output is chosen again only when the window moves) */
+    double preferred_scale;
+    uint32_t scale_output_id;
+    POINT scale_origin;
     BOOL zone_initial_position;
     /* the positions this driver asked the compositor for, newest last (the zone's own coordinates): a position the
      * compositor reports back that is one of them is the echo of our own request and moves nothing */
@@ -407,6 +414,8 @@ POINT map_point_to_surface(struct wayland_surface *surface, POINT point);
 RECT map_rect_from_surface(struct wayland_surface *surface, RECT rect);
 POINT map_point_from_surface(struct wayland_surface *surface, POINT point);
 BOOL wayland_output_layout_map(POINT in, BOOL to_logical, double scale, POINT *out);
+BOOL wayland_output_scale_for_rect(const RECT *rect, BOOL rechoose, uint32_t *output_id, UINT *scale);
+void wayland_surface_update_scale(HWND hwnd);
 void wayland_client_surface_attach(struct wayland_client_surface *client, HWND toplevel, const RECT *rect);
 void wayland_surface_ensure_contents(struct wayland_surface *surface);
 void wayland_surface_set_title(struct wayland_surface *surface, LPCWSTR title);

@@ -312,6 +312,73 @@ UINT WAYLAND_UpdateDisplayDevices(const struct gdi_device_manager *device_manage
 }
 
 /***********************************************************************
+ *      wayland_output_scale_for_rect
+ *
+ * The scale (120ths, the fractional-scale protocol's unit) of the output a window with this Win32 rectangle (physical
+ * pixels, as the display devices above) is on, by Windows' rule: the output with the largest intersection with the window
+ * rectangle, a tie keeping the current one (*output_id). Occlusion plays no part, unlike the compositor's preferred
+ * scale (the output with the largest visible area): a maximized window whose border overhangs onto the next output never
+ * belongs to that output (KNOWN_BUGS B208 (b)). Unless `rechoose`, the current output is kept while it still intersects.
+ * Returns FALSE when no output intersects the rectangle. Lock order as wayland_output_layout_map (output_mutex is a leaf).
+ */
+BOOL wayland_output_scale_for_rect(const RECT *rect, BOOL rechoose, uint32_t *output_id, UINT *scale)
+{
+    struct wl_array output_info_array;
+    struct output_info *info, *primary = NULL;
+    struct wayland_output *output, *best = NULL;
+    LONGLONG best_area = 0;
+    BOOL current_found = FALSE;
+
+    wl_array_init(&output_info_array);
+    pthread_mutex_lock(&process_wayland.output_mutex);
+
+    wl_list_for_each(output, &process_wayland.output_list, link)
+    {
+        if (!output->current.current_mode || output->current.logical_w <= 0 ||
+            output->current.logical_h <= 0) continue;
+        info = wl_array_add(&output_info_array, sizeof(*info));
+        if (info) info->output = &output->current;
+    }
+    output_info_array_arrange_physical_coords(&output_info_array);
+
+    wl_array_for_each(info, &output_info_array)
+    {
+        RECT monitor, overlap;
+        LONGLONG area;
+
+        if (!primary) primary = info;   /* sorted primary first, the origin of Win32's coordinates */
+        output = wl_container_of(info->output, output, current);
+        SetRect(&monitor, info->x - primary->x, info->y - primary->y,
+                info->x - primary->x + info->output->current_mode->width,
+                info->y - primary->y + info->output->current_mode->height);
+        if (!intersect_rect(&overlap, &monitor, rect)) continue;
+        area = (LONGLONG)(overlap.right - overlap.left) * (overlap.bottom - overlap.top);
+        if (output->global_id == *output_id) current_found = TRUE;
+        if (!rechoose && output->global_id == *output_id)
+        {
+            best = output;
+            break;
+        }
+        if (!best || area > best_area || (area == best_area && output->global_id == *output_id))
+        {
+            best = output;
+            best_area = area;
+        }
+    }
+    if (!rechoose && !current_found && best) TRACE("output %u no longer under %s\n", *output_id, wine_dbgstr_rect(rect));
+
+    if (best)
+    {
+        *output_id = best->global_id;
+        *scale = (UINT)(best->current.current_mode->width * 120.0 / best->current.logical_w + 0.5);
+    }
+
+    pthread_mutex_unlock(&process_wayland.output_mutex);
+    wl_array_release(&output_info_array);
+    return best != NULL;
+}
+
+/***********************************************************************
  *      wayland_output_layout_map
  *
  * Maps a point between the compositor's logical space (the zone's coordinates) and Win32's physical pixel space, output by
