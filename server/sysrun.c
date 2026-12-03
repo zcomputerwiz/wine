@@ -314,8 +314,9 @@ int sysrun_process_created( struct process *process, int is_root )
     if ((account = token_service_account( process->token )) < 0)
     {
         /* The connection credentials are those of the process that made the socket pair, so a process that was
-         * started by one with the system group looks as if it had it too. Only an elevated process (its Unix process keeps
-         * the group, ntdll sysrun_must_drop_group) keeps the raised file access; any other loses it. */
+         * started by one with the system group looks as if it had it too. Only an elevated process (its Unix process
+         * keeps the group: new_process tells ntdll) keeps the raised file access; any other loses it, a sandbox an
+         * elevated process derives from its own token too (token_is_elevated) */
         if (!token_is_elevated( process->token ))
         {
             process->peer_gid = -1;
@@ -330,8 +331,8 @@ int sysrun_process_created( struct process *process, int is_root )
     process->sysrun_account = account;
     /* The connection credentials of a new process are those of the process that made the socket pair, so
      * a service started by services.exe would look like it has the system group. Its Unix process drops the group
-     * (ntdll, sysrun.c) and so does the server's view of it. */
-    if (account != SERVICE_ACCOUNT_SYSTEM) process->peer_gid = -1;
+     * (new_process tells ntdll) and so does the server's view of it; a restricted SYSTEM token too */
+    if (!token_keeps_system_group( process->token )) process->peer_gid = -1;
     return protect_object( &process->obj, process->token, account, 0 );
 }
 

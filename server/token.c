@@ -1555,10 +1555,31 @@ int token_keep_descriptor( struct token *dst, const struct token *src )
     return 1;
 }
 
-/* a token of a process that was elevated: the full half of a split administrator token */
-int token_is_elevated( const struct token *token )
+/* a primary token that Windows' access checks do not narrow: no restricting SIDs, no AppContainer, its user usable,
+ * at least Medium integrity (the implicit label of the machine root's files) */
+static int token_is_unrestricted_primary( const struct token *token )
 {
-    return token->primary && token->elevation == TokenElevationTypeFull;
+    return token->primary && !token->is_restricted && list_empty( &token->restricted_sids ) &&
+           !token->app_container && !token->user_deny_only && token->integrity_rid >= SECURITY_MANDATORY_MEDIUM_RID;
+}
+
+/* a token of a process that was elevated, which keeps the system group's raised file access: the full half of a
+ * split administrator token, with Administrators enabled and nothing narrowing it. A token an elevated process
+ * derives from its own for a sandbox (Administrators deny-only, restricting SIDs, Low integrity) stays Full and
+ * TokenIsElevated on Windows (Windows 11, measured 2026-12-02), where its access checks keep it out of the machine
+ * root; Unix file access makes none of those checks, so it is not elevated here */
+int token_is_elevated( struct token *token )
+{
+    return token_is_unrestricted_primary( token ) && token->elevation == TokenElevationTypeFull &&
+           token_sid_present( token, &builtin_admins_sid, FALSE );
+}
+
+/* does a process with this token keep the system group (its Unix process, see new_process) and the raised file
+ * access (sysrun_process_created)? An elevated administrator's (above) or an unrestricted SYSTEM token */
+int token_keeps_system_group( struct token *token )
+{
+    return token_is_elevated( token ) ||
+           (token_service_account( token ) == SERVICE_ACCOUNT_SYSTEM && token_is_unrestricted_primary( token ));
 }
 
 /* create the primary token of a service account; only the system role may (SeTcbPrivilege, enabled) */

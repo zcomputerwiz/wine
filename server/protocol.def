@@ -1184,6 +1184,7 @@ typedef volatile struct
     obj_handle_t info;           /* new process info handle */
     process_id_t pid;            /* process id */
     obj_handle_t handle;         /* process handle (in the current process) */
+    int          keep_group;     /* its token keeps the system group, if the creator has it (token_keeps_system_group) */
 @END
 
 

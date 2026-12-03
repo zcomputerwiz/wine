@@ -1776,6 +1776,8 @@ DECL_HANDLER(new_process)
     reply->info = alloc_handle( current->process, info, SYNCHRONIZE, 0 );
     reply->pid = get_process_id( process );
     reply->handle = alloc_handle_no_access_check( current->process, process, req->access, params.attr );
+    /* decided on the new process's own token, after the inheritance or the conversion of an impersonation token */
+    reply->keep_group = token_keeps_system_group( process->token );
 
  done:
     for (i = 0; i < ARRAY_SIZE(dialog_objs); i++) if (dialog_objs[i]) release_object( dialog_objs[i] );

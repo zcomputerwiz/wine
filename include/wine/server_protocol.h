@@ -1175,7 +1175,7 @@ struct new_process_reply
     obj_handle_t info;
     process_id_t pid;
     obj_handle_t handle;
-    char __pad_20[4];
+    int          keep_group;
 };
 
 
@@ -8013,6 +8013,6 @@ union generic_reply
     struct get_elevation_policy_reply get_elevation_policy_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1008
+#define SERVER_PROTOCOL_VERSION 1009
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

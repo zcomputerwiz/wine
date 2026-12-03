@@ -563,7 +563,7 @@ NTSTATUS wow64_wine_spawnvp( void *args )
  * Fork and exec a new Unix binary, checking for errors.
  */
 static NTSTATUS fork_and_exec( OBJECT_ATTRIBUTES *attr, const char *unix_name, int unixdir,
-                               const RTL_USER_PROCESS_PARAMETERS *params )
+                               const RTL_USER_PROCESS_PARAMETERS *params, BOOL drop_group )
 {
     pid_t pid;
     int fd[2], stdin_fd = -1, stdout_fd = -1;
@@ -616,6 +616,7 @@ static NTSTATUS fork_and_exec( OBJECT_ATTRIBUTES *attr, const char *unix_name, i
                 fchdir( unixdir );
                 close( unixdir );
             }
+            if (drop_group && !sysrun_prepare_child( TRUE )) _exit( 1 );
             execv( unix_name, argv );
         }
 
@@ -710,6 +711,7 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     data_size_t handles_size, jobs_size;
     obj_handle_t *handles, *jobs;
     BOOL is_protected = !!(process_flags & PROCESS_CREATE_FLAGS_PROTECTED_PROCESS);
+    BOOL keep_group = FALSE;
 
     if (thread_flags & THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER)
     {
@@ -768,8 +770,10 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     InitializeObjectAttributes( &attr, &path, OBJ_CASE_INSENSITIVE, 0, 0 );
     if ((status = get_pe_file_info( &attr, &nt_name, &unix_name, &file_handle, &pe_info )))
     {
+        /* a Unix program does not run with the token: a client with the system group passes it on to one only when
+         * the program runs with its own token, and drops it when a token was given (no server decides here) */
         if (status == STATUS_INVALID_IMAGE_NOT_MZ && !is_protected &&
-            !fork_and_exec( &attr, unix_name, unixdir, params ))
+            !fork_and_exec( &attr, unix_name, unixdir, params, token && sysrun_client_is_system() ))
         {
             *process_handle_ptr = *thread_handle_ptr = 0;
             memset( info, 0, sizeof(*info) );
@@ -855,6 +859,7 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
         {
             process_handle = wine_server_ptr_handle( reply->handle );
             process_id     = reply->pid;
+            keep_group     = reply->keep_group;
         }
         process_info = wine_server_ptr_handle( reply->info );
     }
@@ -898,10 +903,11 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     free( objattr );
     if (status) goto done;
 
-    /* create the child process */
+    /* create the child process: a client with the system group passes it on only to a child whose token keeps it,
+     * as the server decided on the child's own token (an elevated administrator's or SYSTEM's, unrestricted) */
 
     if ((status = spawn_process( params, socketfd[0], unixdir, winedebug, &pe_info,
-                                 sysrun_must_drop_group( token )))) goto done;
+                                 sysrun_client_is_system() && !keep_group ))) goto done;
 
     close( socketfd[0] );
     socketfd[0] = -1;
