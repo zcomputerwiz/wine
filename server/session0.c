@@ -1557,7 +1557,7 @@ static void session0_link_event( struct fd *fd, int event )
         else
         {
             int session = peer_session( link );  /* R9: the session of the bridge's peer server */
-            unsigned int client_pid, lease, access, sqos, granted = 0;
+            unsigned int client_pid, lease, access, sqos, granted = 0, server_pid = 0;
             const char *extra = (const char *)(hdr + 1) + hdr->desc_size + hdr->name_size;
 
             memcpy( name, (const char *)(hdr + 1) + hdr->desc_size, hdr->name_size );
@@ -1578,9 +1578,13 @@ static void session0_link_event( struct fd *fd, int event )
             {
                 fcntl( channel, F_SETFL, O_NONBLOCK );
                 reply.status = pipe_bridge_accept( token, name, hdr->name_size, channel, link->peer_uid, session,
-                                                   client_pid, lease, access, sqos, &granted );
+                                                   client_pid, lease, access, sqos, &granted, &server_pid );
             }
-            if (!reply.status) reply.value = granted;
+            if (!reply.status)
+            {
+                reply.value = granted;
+                reply.flags = server_pid;  /* GetNamedPipeServerProcessId in the session */
+            }
         }
         channel = -1;  /* the bridge owns it now, or it was closed */
         free( name );
@@ -2086,7 +2090,7 @@ void session0_client_exit(void)
  * session 0 joins to the pipe, or PIPE_WAIT without), for the token; session 0's status */
 static unsigned int pipe_request( unsigned int type, struct token *token, const WCHAR *name, data_size_t len,
                                   int sock, unsigned int client_pid, unsigned int access, unsigned int sqos,
-                                  unsigned int *granted )
+                                  unsigned int *granted, unsigned int *server_pid )
 {
     struct wex_session0_reply answer;
     data_size_t size, extra_size = len;
@@ -2131,6 +2135,7 @@ static unsigned int pipe_request( unsigned int type, struct token *token, const 
     {
         status = answer.status;
         if (granted) *granted = answer.value;  /* PIPE: what session 0 granted (B164) */
+        if (server_pid) *server_pid = answer.flags;  /* PIPE: the server end's process, an id of session 0's */
     }
     close( link );
     free( desc );
@@ -2141,13 +2146,13 @@ static unsigned int pipe_request( unsigned int type, struct token *token, const 
 /* a user's server: whether session 0 has the pipe, for a wait (FSCTL_PIPE_WAIT) of a program in the session */
 unsigned int session0_wait_pipe( struct token *token, const WCHAR *name, data_size_t len )
 {
-    return pipe_request( WEX_SESSION0_PIPE_WAIT, token, name, len, -1, 0, 0, 0, NULL );
+    return pipe_request( WEX_SESSION0_PIPE_WAIT, token, name, len, -1, 0, 0, 0, NULL, NULL );
 }
 
 /* T5.2, a user's server: ask session 0 to join one end of a stream socket to its named pipe, for the token; the
  * other end, or -1 with the error set */
 int session0_open_pipe( struct token *token, const WCHAR *name, data_size_t len, unsigned int access,
-                        unsigned int sqos, unsigned int *granted )
+                        unsigned int sqos, unsigned int *granted, unsigned int *server_pid )
 {
     unsigned int status;
     int sv[2];
@@ -2158,7 +2163,7 @@ int session0_open_pipe( struct token *token, const WCHAR *name, data_size_t len,
         return -1;
     }
     status = pipe_request( WEX_SESSION0_PIPE, token, name, len, sv[0], current ? current->process->id : 0, access,
-                           sqos, granted );
+                           sqos, granted, server_pid );
     close( sv[0] );
     if (status)
     {

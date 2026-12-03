@@ -299,7 +299,7 @@ static const struct fd_ops pipe_client_fd_ops =
 static const struct object_ops pipe_bridge_ops;
 static void pipe_bridge_flush( struct pipe_end *end );
 static void pipe_bridge_update_events( struct pipe_end *end );
-static void pipe_bridge_closed( struct pipe_end *end );
+static void pipe_bridge_closed( struct pipe_end *end, unsigned int status );
 static struct object *pipe_bridge_open_remote( struct named_pipe *pipe, unsigned int access, unsigned int options );
 static struct object *pipe_bridge_lookup( struct unicode_str *name );
 
@@ -565,7 +565,7 @@ static void pipe_end_disconnect( struct pipe_end *pipe_end, unsigned int status 
         pipe_end_disconnect( connection, status );
     }
     /* last: a bridge drops its own reference here, which can free it */
-    if (pipe_end->obj.ops == &pipe_bridge_ops) pipe_bridge_closed( pipe_end );
+    if (pipe_end->obj.ops == &pipe_bridge_ops) pipe_bridge_closed( pipe_end, status );
 }
 
 static void pipe_end_destroy( struct object *obj )
@@ -2380,6 +2380,8 @@ done:
  * Only the pipes that session 0 lists may be opened this way. */
 
 #define PIPE_BRIDGE_MAX_MESSAGE  (16 * 1024 * 1024)  /* a longer message ends the connection */
+#define PIPE_BRIDGE_DISCONNECT   0xffffffff          /* a length that is no message: session 0's server end
+                                                      * disconnected (DisconnectNamedPipe) */
 #define PIPE_BRIDGE_MAX_QUEUED   (4 * 1024 * 1024)   /* unread data before the bridge stops reading */
 #define PIPE_BRIDGE_MAX_PER_USER 256                 /* session 0: open bridges per account */
 
@@ -2452,11 +2454,17 @@ static void pipe_bridge_drain_timeout( void *private )
 
 /* the connection ended. What the peer wrote before it closed, and was told was written, is sent before the socket
  * closes (T5 review); a socket that takes nothing for 10 s ends it anyway */
-static void pipe_bridge_closed( struct pipe_end *end )
+static void pipe_bridge_closed( struct pipe_end *end, unsigned int status )
 {
+    static const unsigned char disconnect[4] = { 0xff, 0xff, 0xff, 0xff };  /* PIPE_BRIDGE_DISCONNECT */
     struct pipe_bridge *bridge = (struct pipe_bridge *)end;
 
     if (!bridge->alive || bridge->draining) return;
+    /* session 0's server end disconnected, which dropped what was not read: the session's client end is told so ahead
+     * of the socket's end, and is disconnected as a local one is, not closed. Only a bridge of session 0's (peer_uid
+     * set) sends it, and not between the parts of a message */
+    if (status == STATUS_PIPE_DISCONNECTED && end->fd && bridge->peer_uid != (uid_t)-1 && !bridge->tx_head_pos)
+        send( get_unix_fd( end->fd ), disconnect, sizeof(disconnect), MSG_NOSIGNAL | MSG_DONTWAIT );
     pipe_bridge_flush( end );
     if (list_empty( &end->message_queue ) || !end->fd)
     {
@@ -2575,6 +2583,13 @@ static void pipe_bridge_poll_event( struct fd *fd, int event )
             if (bridge->rx_head_pos < sizeof(bridge->rx_head)) continue;
             bridge->rx_size = bridge->rx_head[0] | (bridge->rx_head[1] << 8) | (bridge->rx_head[2] << 16) |
                               ((data_size_t)bridge->rx_head[3] << 24);
+            /* a session's bridge: session 0's server end disconnected. Session 0 takes it from no session (a client
+             * cannot disconnect a server end): there it breaks the rules below */
+            if (bridge->rx_size == PIPE_BRIDGE_DISCONNECT && bridge->peer_uid == (uid_t)-1)
+            {
+                pipe_end_disconnect( end, STATUS_PIPE_DISCONNECTED );  /* can free the bridge */
+                return;
+            }
             if (bridge->rx_size > PIPE_BRIDGE_MAX_MESSAGE) goto closed;
             bridge->rx_pos = 0;
             if (!(bridge->rx_data = malloc( bridge->rx_size ? bridge->rx_size : 1 ))) goto closed;
@@ -2703,7 +2718,7 @@ static struct object *pipe_bridge_open_remote( struct named_pipe *pipe, unsigned
 {
     static const unsigned int proxy_rights = WRITE_DAC | WRITE_OWNER | ACCESS_SYSTEM_SECURITY;
     struct token *token = current->token ? current->token : current->process->token;
-    unsigned int granted = 0, asked, instance;
+    unsigned int granted = 0, server_pid = 0, asked, instance;
     struct security_descriptor *sd;
     struct pipe_bridge *bridge;
     struct pipe_end *client;
@@ -2726,7 +2741,8 @@ static struct object *pipe_bridge_open_remote( struct named_pipe *pipe, unsigned
         return NULL;
     }
     /* B104: the opener's quality of service goes with it; session 0's server impersonates it no higher */
-    if ((sock = session0_open_pipe( token, pipe->s0_name, pipe->s0_len, access, open_file_sqos, &granted )) == -1)
+    if ((sock = session0_open_pipe( token, pipe->s0_name, pipe->s0_len, access, open_file_sqos, &granted,
+                                    &server_pid )) == -1)
         return NULL;
     /* session 0 checked the request as a local open is checked (pipe_client_check); its grant is narrowed to what
      * was asked all the same (cheap, and it catches our own bugs) */
@@ -2750,6 +2766,9 @@ static struct object *pipe_bridge_open_remote( struct named_pipe *pipe, unsigned
     }
     client->bridged_sd = sd;
     client->server_session = 0;  /* GetNamedPipeServerSessionId: the pipe is session 0's */
+    /* GetNamedPipeServerProcessId: session 0's process, as session 0 answered. Session 0's ids come from blocks no
+     * session's server has (R6), so it names no process here; it stays after the server closes, as a local one */
+    client->server_pid = server_pid;
     client->connection = &bridge->pipe_end;
     bridge->pipe_end.connection = client;
     pipe_bridge_update_events( &bridge->pipe_end );
@@ -2841,7 +2860,7 @@ unsigned int pipe_bridge_query( const WCHAR *name, data_size_t len, uid_t uid, i
 
 unsigned int pipe_bridge_accept( struct token *token, const WCHAR *name, data_size_t len, int sock, uid_t uid,
                                  int session, unsigned int client_pid, unsigned int lease, unsigned int access,
-                                 unsigned int sqos, unsigned int *granted )
+                                 unsigned int sqos, unsigned int *granted, unsigned int *server_pid )
 {
     /* B164: the client's own request (access), checked as a local open is (pipe_client_check, B179), with the
      * link-bound token; before, a fixed mask */
@@ -2904,6 +2923,7 @@ unsigned int pipe_bridge_accept( struct token *token, const WCHAR *name, data_si
     server->pipe_end.connection = &bridge->pipe_end;
     bridge->pipe_end.connection = &server->pipe_end;
     bridge->pipe_end.server_pid = server->pipe_end.server_pid;
+    *server_pid = server->pipe_end.server_pid;  /* for the session's client end (the reply's flags) */
     bridge->pipe_end.server_session = server->pipe_end.server_session;
     /* B147: the server end keeps the bridged client's bound token too, for impersonation after it leaves */
     if (server->pipe_end.imp_token) release_object( server->pipe_end.imp_token );

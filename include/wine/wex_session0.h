@@ -339,7 +339,8 @@ struct wex_session0_reply
     unsigned int magic;
     unsigned int status;      /* NTSTATUS */
     unsigned int value;       /* SESSION_ID: the session id */
-    unsigned int flags;       /* SESSION_ID: WEX_SESSION0_ELEVATION_ENFORCED or 0; 0 in every other reply */
+    unsigned int flags;       /* SESSION_ID: WEX_SESSION0_ELEVATION_ENFORCED or 0; PIPE: the id of the process that
+                               * made the server end (an id of session 0's); 0 in every other reply */
 };
 
 /* B84, B115: session 0 fixes the elevation switch (HKLM\Software\Wine\Elevation, Helper) when it starts; a user's
