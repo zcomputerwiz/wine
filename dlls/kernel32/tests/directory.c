@@ -532,6 +532,52 @@ static void test_RemoveDirectoryW(void)
        ret ? " True" : "False", GetLastError());
 }
 
+/* the read-only attribute of a directory is kept, but files can still be created in it */
+static void test_ReadOnlyDirectory(void)
+{
+    char dir[MAX_PATH], file[MAX_PATH];
+    WIN32_FIND_DATAA data;
+    HANDLE handle;
+    DWORD attr;
+    BOOL ret;
+
+    GetTempPathA(MAX_PATH, dir);
+    lstrcatA(dir, "wine_rodir");
+    ret = CreateDirectoryA(dir, NULL);
+    ok(ret, "CreateDirectoryA failed %lu\n", GetLastError());
+
+    ret = SetFileAttributesA(dir, FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN);
+    ok(ret, "SetFileAttributesA failed %lu\n", GetLastError());
+    attr = GetFileAttributesA(dir);
+    ok(attr == (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN), "attributes %#lx\n", attr);
+    handle = FindFirstFileA(dir, &data);
+    ok(handle != INVALID_HANDLE_VALUE, "FindFirstFileA failed %lu\n", GetLastError());
+    ok(data.dwFileAttributes == attr, "found attributes %#lx\n", data.dwFileAttributes);
+    FindClose(handle);
+
+    lstrcpyA(file, dir);
+    lstrcatA(file, "\\file.txt");
+    handle = CreateFileA(file, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    ok(handle != INVALID_HANDLE_VALUE, "CreateFileA in a read-only directory failed %lu\n", GetLastError());
+    CloseHandle(handle);
+    ret = DeleteFileA(file);
+    ok(ret, "DeleteFileA failed %lu\n", GetLastError());
+
+    ret = SetFileAttributesA(dir, FILE_ATTRIBUTE_NORMAL);
+    ok(ret, "SetFileAttributesA failed %lu\n", GetLastError());
+    attr = GetFileAttributesA(dir);
+    ok(attr == FILE_ATTRIBUTE_DIRECTORY, "attributes %#lx\n", attr);
+
+    ret = SetFileAttributesA(dir, FILE_ATTRIBUTE_READONLY);
+    ok(ret, "SetFileAttributesA failed %lu\n", GetLastError());
+    SetLastError(0xdeadbeef);
+    ret = RemoveDirectoryA(dir);
+    todo_wine ok(!ret && GetLastError() == ERROR_ACCESS_DENIED, "RemoveDirectoryA returned %d, error %lu\n", ret,
+                 GetLastError());
+    SetFileAttributesA(dir, FILE_ATTRIBUTE_NORMAL);
+    RemoveDirectoryA(dir);
+}
+
 static void test_SetCurrentDirectoryA(void)
 {
     SetLastError(0);
@@ -599,6 +645,7 @@ START_TEST(directory)
 
     test_RemoveDirectoryA();
     test_RemoveDirectoryW();
+    test_ReadOnlyDirectory();
 
     test_SetCurrentDirectoryA();
 }

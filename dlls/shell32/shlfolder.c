@@ -512,7 +512,8 @@ HRESULT SHELL32_GetItemAttributes (IShellFolder2 *psf, LPCITEMIDLIST pidl, LPDWO
 	else
 	    *pdwAttributes &= ~SFGAO_HIDDEN;
 
-	if (file_attr & FILE_ATTRIBUTE_READONLY)
+	/* a folder's read-only attribute only marks it as customized (Windows 11, measured) */
+	if ((file_attr & FILE_ATTRIBUTE_READONLY) && !(file_attr & FILE_ATTRIBUTE_DIRECTORY))
 	    *pdwAttributes |=  SFGAO_READONLY;
 	else
 	    *pdwAttributes &= ~SFGAO_READONLY;

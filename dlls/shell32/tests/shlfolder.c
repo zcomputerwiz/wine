@@ -2339,8 +2339,16 @@ static void test_LocalizedNames(void)
     sprintf(ini, "%s\\testfolder\\desktop.ini", cCurrDirA);
     GetPrivateProfileStringA(".ShellClassInfo", "LocalizedResourceName", "", value, sizeof(value), ini);
     ok(!strcmp(value, "Renamed"), "LocalizedResourceName is %s\n", value);
+    /* the folder is marked read-only instead of system */
+    res = GetFileAttributesA(".\\testfolder");
+    ok((res & (FILE_ATTRIBUTE_SYSTEM|FILE_ATTRIBUTE_READONLY)) == FILE_ATTRIBUTE_READONLY, "attributes %#lx\n", res);
     if (renamedPIDL)
     {
+        SFGAOF sfgao = SFGAO_READONLY | SFGAO_FOLDER;
+
+        hr = IShellFolder_GetAttributesOf(testIShellFolder, 1, (LPCITEMIDLIST *)&renamedPIDL, &sfgao);
+        ok(hr == S_OK, "GetAttributesOf failed %08lx\n", hr);
+        ok((sfgao & (SFGAO_READONLY | SFGAO_FOLDER)) == SFGAO_FOLDER, "attributes %#lx\n", sfgao);
         hr = IShellFolder_GetDisplayNameOf(testIShellFolder, renamedPIDL, SHGDN_INFOLDER, &strret);
         ok(hr == S_OK, "GetDisplayNameOf failed %08lx\n", hr);
         hr = StrRetToBufW(&strret, renamedPIDL, tempbufW, ARRAY_SIZE(tempbufW));

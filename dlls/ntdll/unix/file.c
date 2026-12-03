@@ -184,6 +184,9 @@ typedef struct
 
 #define SAMBA_XATTR_DOS_ATTRIB  XATTR_USER_PREFIX "DOSATTRIB"
 #define XATTR_ATTRIBS_MASK      (FILE_ATTRIBUTE_HIDDEN|FILE_ATTRIBUTE_SYSTEM)
+/* a directory's read-only attribute is only a marker for the shell (Windows still creates files in it), so it is
+ * kept in the xattr, never as Unix mode bits */
+#define XATTR_DIR_ATTRIBS_MASK  (XATTR_ATTRIBS_MASK|FILE_ATTRIBUTE_READONLY)
 
 #define XATTR_REPARSE XATTR_USER_PREFIX "WINEREPARSE"
 
@@ -1331,7 +1334,7 @@ static inline ULONG get_file_attributes( const struct stat *st )
 
 
 /* decode the xattr-stored DOS attributes */
-static int parse_samba_dos_attrib_data( char *data, int len )
+static int parse_samba_dos_attrib_data( char *data, int len, BOOL is_dir )
 {
     char *end;
     int val;
@@ -1340,7 +1343,7 @@ static int parse_samba_dos_attrib_data( char *data, int len )
     {
         data[len] = 0;
         val = strtol( data, &end, 16 );
-        if (!*end) return val & XATTR_ATTRIBS_MASK;
+        if (!*end) return val & (is_dir ? XATTR_DIR_ATTRIBS_MASK : XATTR_ATTRIBS_MASK);
     }
     else
     {
@@ -1394,7 +1397,7 @@ static int fd_get_file_info( HANDLE handle, int fd, unsigned int options,
 
     attr_len = xattr_fget( fd, SAMBA_XATTR_DOS_ATTRIB, attr_data, sizeof(attr_data)-1 );
     if (attr_len != -1)
-        *attr |= parse_samba_dos_attrib_data( attr_data, attr_len );
+        *attr |= parse_samba_dos_attrib_data( attr_data, attr_len, S_ISDIR( st->st_mode ) );
     else
     {
         if (errno == ENOTSUP) return ret;
@@ -1411,10 +1414,10 @@ static int fd_get_file_info( HANDLE handle, int fd, unsigned int options,
 }
 
 
-static int fd_set_dos_attrib( int fd, UINT attr, BOOL force_set )
+static int fd_set_dos_attrib( int fd, UINT attr, BOOL force_set, BOOL is_dir )
 {
-    /* we only store the HIDDEN and SYSTEM attributes */
-    attr &= XATTR_ATTRIBS_MASK;
+    /* we only store the HIDDEN and SYSTEM attributes, and READONLY of a directory */
+    attr &= is_dir ? XATTR_DIR_ATTRIBS_MASK : XATTR_ATTRIBS_MASK;
     if (force_set || attr != 0)
     {
         /* encode the attributes in Samba 3 ASCII format. Samba 4 has extended
@@ -1434,13 +1437,14 @@ static NTSTATUS fd_set_file_info( int fd, UINT attr, BOOL force_set_xattr )
     struct stat st;
 
     if (fstat( fd, &st ) == -1) return errno_to_status( errno );
-    if (attr & FILE_ATTRIBUTE_READONLY)
+    if (S_ISDIR( st.st_mode ))
     {
-        if (S_ISDIR( st.st_mode))
-            WARN("FILE_ATTRIBUTE_READONLY ignored for directory.\n");
-        else
-            st.st_mode &= ~0222; /* clear write permission bits */
+        /* the read-only marker goes into the xattr; the mode keeps the directory writable */
+        if (!(attr & FILE_ATTRIBUTE_READONLY))
+            st.st_mode |= (0600 | ((st.st_mode & 044) >> 1)) & (~start_umask);
     }
+    else if (attr & FILE_ATTRIBUTE_READONLY)
+        st.st_mode &= ~0222; /* clear write permission bits */
     else
     {
         /* add write permission only where we already have read permission */
@@ -1452,7 +1456,7 @@ static NTSTATUS fd_set_file_info( int fd, UINT attr, BOOL force_set_xattr )
        set the extended attribute, since any of the names could start with a dot */
     force_set_xattr = force_set_xattr || st.st_nlink > 1;
 
-    if (fd_set_dos_attrib( fd, attr, force_set_xattr ) == -1 && errno != ENOTSUP)
+    if (fd_set_dos_attrib( fd, attr, force_set_xattr, S_ISDIR( st.st_mode ) ) == -1 && errno != ENOTSUP)
         WARN( "Failed to set extended attribute " SAMBA_XATTR_DOS_ATTRIB ". errno %d (%s)\n",
               errno, strerror( errno ) );
 
@@ -1511,7 +1515,7 @@ static int get_file_info( const char *path, struct stat *st, ULONG *attr, ULONG 
 
     attr_len = xattr_get( path, SAMBA_XATTR_DOS_ATTRIB, attr_data, sizeof(attr_data)-1 );
     if (attr_len != -1)
-        *attr |= parse_samba_dos_attrib_data( attr_data, attr_len );
+        *attr |= parse_samba_dos_attrib_data( attr_data, attr_len, S_ISDIR( st->st_mode ) );
     else
     {
         if (is_hidden_file( path ))
@@ -4532,7 +4536,7 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
             /* set any DOS extended attributes */
             if (!server_get_unix_fd( *handle, 0, &fd, &needs_close, NULL, NULL ))
             {
-                if (fd_set_dos_attrib( fd, attributes, TRUE ) == -1 && errno != ENOTSUP)
+                if (fd_set_dos_attrib( fd, attributes, TRUE, FALSE ) == -1 && errno != ENOTSUP)
                     WARN( "Failed to set extended attribute " SAMBA_XATTR_DOS_ATTRIB ". errno %d (%s)",
                           errno, strerror( errno ) );
                 if (needs_close) close( fd );
