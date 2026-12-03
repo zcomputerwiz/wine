@@ -94,6 +94,7 @@ struct pipe_end
     unsigned int         client_session; /* its session (a bridge: the session of the server that opened it), or: */
 #define PIPE_SESSION_UNKNOWN (~0u)         /* not known (no client yet, no token, a bridge without a session link) */
     process_id_t         server_pid; /* process that created the server */
+    unsigned int         server_session; /* its session (a bridged client end: session 0), or PIPE_SESSION_UNKNOWN */
     struct token        *client_token; /* recorded opener token for impersonation and identification */
     struct process      *client_process; /* retained opener, not a later PID lookup */
     struct process      *client_held; /* a server end: its local client's process while client_pid is reported, so
@@ -1520,6 +1521,17 @@ static void pipe_end_get_connection_attribute( struct pipe_end *pipe_end )
         value = &pipe_end->client_session;
         value_size = sizeof(pipe_end->client_session);
     }
+    else if (attr_size == sizeof("ServerSessionId") && !memcmp( attr, "ServerSessionId", attr_size ))
+    {
+        /* the session of the process that created the server end, also after DisconnectNamedPipe on that end */
+        if (pipe_end->server_session == PIPE_SESSION_UNKNOWN)
+        {
+            set_error( STATUS_NOT_FOUND );
+            return;
+        }
+        value = &pipe_end->server_session;
+        value_size = sizeof(pipe_end->server_session);
+    }
     else
     {
         set_error( STATUS_ILLEGAL_FUNCTION );
@@ -1736,6 +1748,7 @@ static void init_pipe_end( struct pipe_end *pipe_end, struct named_pipe *pipe,
     /* also on the bridge's user side, which sets neither: FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE reads them */
     pipe_end->client_pid = 0;
     pipe_end->server_pid = 0;
+    pipe_end->server_session = PIPE_SESSION_UNKNOWN;
     memset( &pipe_end->consumed_writer, 0, sizeof(pipe_end->consumed_writer) );
     pipe_end->binding_reads = 0;
     pipe_end->consumed_valid = 0;
@@ -1786,6 +1799,8 @@ static struct pipe_server *create_pipe_server( struct named_pipe *pipe, unsigned
     init_pipe_end( &server->pipe_end, pipe, pipe_flags, pipe->insize );
     server->pipe_end.state = FILE_PIPE_LISTENING_STATE;
     server->pipe_end.server_pid = get_process_id( current->process );
+    server->pipe_end.server_session = current->process->token ? token_get_session_id( current->process->token )
+                                                              : PIPE_SESSION_UNKNOWN;
     init_async_queue( &server->listen_q );
 
     list_add_tail( &pipe->listeners, &server->entry );
@@ -1973,6 +1988,7 @@ static struct object *named_pipe_open_file( struct object *obj, unsigned int acc
         server->pipe_end.client_lease = 0;  /* a local client (the instance may have served a bridge before) */
         server->pipe_end.client_session = client->client_session;
         client->server_pid = server->pipe_end.server_pid;
+        client->server_session = server->pipe_end.server_session;
         list_remove( &server->entry );
     }
     return client ? &client->obj : NULL;
@@ -2720,6 +2736,7 @@ static struct object *pipe_bridge_open_remote( struct named_pipe *pipe, unsigned
         return NULL;
     }
     client->bridged_sd = sd;
+    client->server_session = 0;  /* GetNamedPipeServerSessionId: the pipe is session 0's */
     client->connection = &bridge->pipe_end;
     bridge->pipe_end.connection = client;
     pipe_bridge_update_events( &bridge->pipe_end );
@@ -2874,6 +2891,7 @@ unsigned int pipe_bridge_accept( struct token *token, const WCHAR *name, data_si
     server->pipe_end.connection = &bridge->pipe_end;
     bridge->pipe_end.connection = &server->pipe_end;
     bridge->pipe_end.server_pid = server->pipe_end.server_pid;
+    bridge->pipe_end.server_session = server->pipe_end.server_session;
     /* B147: the server end keeps the bridged client's bound token too, for impersonation after it leaves */
     if (server->pipe_end.imp_token) release_object( server->pipe_end.imp_token );
     server->pipe_end.imp_token = (struct token *)grab_object( token );
