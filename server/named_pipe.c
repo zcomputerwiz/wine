@@ -531,8 +531,9 @@ static void pipe_end_disconnect( struct pipe_end *pipe_end, unsigned int status 
     pipe_end->client_process = NULL;
     /* the client's id and session are reported until the server disconnects it, also once the other end closed (the
      * closing state), as on Windows (kernel32:pipe); a local client's process is held as long, so its id cannot be
-     * reused meanwhile, and a bridged client's id is checked against its lease when read */
-    if (status == STATUS_PIPE_DISCONNECTED)
+     * reused meanwhile. A bridged client's id goes with the connection as before: its lease guards only the block,
+     * and another process of the same server could get the id once the client has exited */
+    if (status == STATUS_PIPE_DISCONNECTED || pipe_end->client_lease)
     {
         pipe_end->client_pid = 0;
         pipe_end->client_lease = 0;
