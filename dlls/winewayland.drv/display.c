@@ -319,7 +319,9 @@ UINT WAYLAND_UpdateDisplayDevices(const struct gdi_device_manager *device_manage
  * rectangle, a tie keeping the current one (*output_id). Occlusion plays no part, unlike the compositor's preferred
  * scale (the output with the largest visible area): a maximized window whose border overhangs onto the next output never
  * belongs to that output (KNOWN_BUGS B208 (b)). Unless `rechoose`, the current output is kept while it still intersects.
- * Returns FALSE when no output intersects the rectangle. Lock order as wayland_output_layout_map (output_mutex is a leaf).
+ * Returns FALSE when fewer than two outputs intersect the rectangle: the compositor's preferred scale is then the scale of
+ * that one output, and newer than ours (it arrives before the output's own events), so the caller keeps it.
+ * Lock order as wayland_output_layout_map (output_mutex is a leaf).
  */
 BOOL wayland_output_scale_for_rect(const RECT *rect, BOOL rechoose, uint32_t *output_id, UINT *scale)
 {
@@ -328,6 +330,7 @@ BOOL wayland_output_scale_for_rect(const RECT *rect, BOOL rechoose, uint32_t *ou
     struct wayland_output *output, *best = NULL;
     LONGLONG best_area = 0;
     BOOL current_found = FALSE;
+    unsigned int count = 0;
 
     wl_array_init(&output_info_array);
     pthread_mutex_lock(&process_wayland.output_mutex);
@@ -352,12 +355,14 @@ BOOL wayland_output_scale_for_rect(const RECT *rect, BOOL rechoose, uint32_t *ou
                 info->x - primary->x + info->output->current_mode->width,
                 info->y - primary->y + info->output->current_mode->height);
         if (!intersect_rect(&overlap, &monitor, rect)) continue;
+        count++;
         area = (LONGLONG)(overlap.right - overlap.left) * (overlap.bottom - overlap.top);
-        if (output->global_id == *output_id) current_found = TRUE;
-        if (!rechoose && output->global_id == *output_id)
+        if (current_found) continue;   /* kept: the current output, not rechoosing */
+        if (output->global_id == *output_id && !rechoose)
         {
             best = output;
-            break;
+            current_found = TRUE;
+            continue;
         }
         if (!best || area > best_area || (area == best_area && output->global_id == *output_id))
         {
@@ -365,9 +370,8 @@ BOOL wayland_output_scale_for_rect(const RECT *rect, BOOL rechoose, uint32_t *ou
             best_area = area;
         }
     }
-    if (!rechoose && !current_found && best) TRACE("output %u no longer under %s\n", *output_id, wine_dbgstr_rect(rect));
 
-    if (best)
+    if (best && count > 1)
     {
         *output_id = best->global_id;
         *scale = (UINT)(best->current.current_mode->width * 120.0 / best->current.logical_w + 0.5);
@@ -375,7 +379,7 @@ BOOL wayland_output_scale_for_rect(const RECT *rect, BOOL rechoose, uint32_t *ou
 
     pthread_mutex_unlock(&process_wayland.output_mutex);
     wl_array_release(&output_info_array);
-    return best != NULL;
+    return best && count > 1;
 }
 
 /***********************************************************************
