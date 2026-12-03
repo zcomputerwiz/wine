@@ -3083,6 +3083,23 @@ static void test_pipe_attributes(void)
         status = get_pipe_attribute( ends[i], FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE, "Bogus", sizeof("Bogus"), &value,
                                      sizeof(value) );
         ok( status == STATUS_NOT_FOUND, "connection attribute Bogus: got %#lx\n", status );
+        /* nothing sets handle attributes */
+        status = get_pipe_attribute( ends[i], FSCTL_PIPE_GET_HANDLE_ATTRIBUTE, "ClientProcessId",
+                                     sizeof("ClientProcessId"), &value, sizeof(value) );
+        ok( status == STATUS_NOT_FOUND, "handle attribute ClientProcessId: got %#lx\n", status );
+        status = get_pipe_attribute( ends[i], FSCTL_PIPE_GET_HANDLE_ATTRIBUTE, server_session, sizeof(server_session),
+                                     &value, sizeof(value) );
+        ok( status == STATUS_NOT_FOUND, "handle attribute ServerSessionId: got %#lx\n", status );
+        status = get_pipe_attribute( ends[i], FSCTL_PIPE_GET_HANDLE_ATTRIBUTE, "ClientProcessId",
+                                     sizeof("ClientProcessId"), short_buf, sizeof(short_buf) );
+        ok( status == STATUS_NOT_FOUND, "handle attribute, short buffer: got %#lx\n", status );
+        status = get_pipe_attribute( ends[i], FSCTL_PIPE_GET_HANDLE_ATTRIBUTE, server_session,
+                                     sizeof(server_session) - 1, &value, sizeof(value) );
+        ok( status == STATUS_INVALID_PARAMETER, "handle attribute without null: got %#lx\n", status );
+        /* an unknown name fails before the buffer size is checked */
+        status = get_pipe_attribute( ends[i], FSCTL_PIPE_GET_PIPE_ATTRIBUTE, "Bogus", sizeof("Bogus"), short_buf,
+                                     sizeof(short_buf) );
+        ok( status == STATUS_NOT_FOUND, "pipe attribute Bogus, short buffer: got %#lx\n", status );
 
         /* a short buffer, no buffer, a name without its null, no name */
         status = get_pipe_attribute( ends[i], FSCTL_PIPE_GET_PIPE_ATTRIBUTE, server_session, sizeof(server_session),

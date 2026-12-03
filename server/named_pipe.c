@@ -533,12 +533,13 @@ static void pipe_end_disconnect( struct pipe_end *pipe_end, unsigned int status 
     /* the client's id and session are reported until the server disconnects it, also once the other end closed (the
      * closing state), as on Windows (kernel32:pipe); a local client's process is held as long, so its id cannot be
      * reused meanwhile. A bridged client's id goes with the connection as before: its lease guards only the block,
-     * and another process of the same server could get the id once the client has exited */
+     * and another process of the same server could get the id once the client has exited. Its session stays until
+     * the disconnect, as a local client's: it names no process */
     if (status == STATUS_PIPE_DISCONNECTED || pipe_end->client_lease)
     {
         pipe_end->client_pid = 0;
         pipe_end->client_lease = 0;
-        pipe_end->client_session = PIPE_SESSION_UNKNOWN;
+        if (status == STATUS_PIPE_DISCONNECTED) pipe_end->client_session = PIPE_SESSION_UNKNOWN;
         if (pipe_end->client_held) release_object( pipe_end->client_held );
         pipe_end->client_held = NULL;
     }
@@ -1477,13 +1478,15 @@ static void pipe_end_transceive( struct pipe_end *pipe_end, struct async *async 
     set_error( STATUS_PENDING );
 }
 
-/* As on Windows (measured on Windows 11): FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE answers the client's attributes and
- * FSCTL_PIPE_GET_PIPE_ATTRIBUTE (pipe_attr) the server's; any other name fails with STATUS_NOT_FOUND, a name without
- * its terminating null with STATUS_INVALID_PARAMETER, a short output buffer with STATUS_BUFFER_TOO_SMALL */
-static void pipe_end_get_connection_attribute( struct pipe_end *pipe_end, int pipe_attr )
+/* As on Windows (measured on Windows 11): FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE answers the client's attributes,
+ * FSCTL_PIPE_GET_PIPE_ATTRIBUTE the server's and FSCTL_PIPE_GET_HANDLE_ATTRIBUTE none (nothing sets handle
+ * attributes); any other name fails with STATUS_NOT_FOUND, a name without its terminating null with
+ * STATUS_INVALID_PARAMETER, a short output buffer with STATUS_BUFFER_TOO_SMALL */
+static void pipe_end_get_connection_attribute( struct pipe_end *pipe_end, ioctl_code_t code )
 {
     const char *attr = get_req_data();
     data_size_t value_size, attr_size = get_req_data_size();
+    int conn = code == FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE, pipe_attr = code == FSCTL_PIPE_GET_PIPE_ATTRIBUTE;
     process_id_t client_pid = pipe_end->client_pid;
     /* after DisconnectNamedPipe, as on Windows (kernel32:pipe): the client end answers nothing, the server end (also
      * a listening one) has no client but still its own id */
@@ -1500,7 +1503,7 @@ static void pipe_end_get_connection_attribute( struct pipe_end *pipe_end, int pi
         set_error( STATUS_PIPE_DISCONNECTED );
         return;
     }
-    if (!pipe_attr && attr_size == sizeof("ClientProcessId") && !memcmp( attr, "ClientProcessId", attr_size ))
+    if (conn && attr_size == sizeof("ClientProcessId") && !memcmp( attr, "ClientProcessId", attr_size ))
     {
         if (disconnected && pipe_end->obj.ops == &pipe_server_ops)
         {
@@ -1518,7 +1521,7 @@ static void pipe_end_get_connection_attribute( struct pipe_end *pipe_end, int pi
         value = &pipe_end->server_pid;
         value_size = sizeof(pipe_end->server_pid);
     }
-    else if (!pipe_attr && attr_size == sizeof("ClientSessionId") && !memcmp( attr, "ClientSessionId", attr_size ))
+    else if (conn && attr_size == sizeof("ClientSessionId") && !memcmp( attr, "ClientSessionId", attr_size ))
     {
         /* an unknown session fails: 0 would be session 0's, the answer a service trusts most */
         if (pipe_end->client_session == PIPE_SESSION_UNKNOWN)
@@ -1561,7 +1564,8 @@ static void pipe_end_ioctl( struct pipe_end *pipe_end, ioctl_code_t code, struct
     {
     case FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE:
     case FSCTL_PIPE_GET_PIPE_ATTRIBUTE:
-        pipe_end_get_connection_attribute( pipe_end, code == FSCTL_PIPE_GET_PIPE_ATTRIBUTE );
+    case FSCTL_PIPE_GET_HANDLE_ATTRIBUTE:
+        pipe_end_get_connection_attribute( pipe_end, code );
         break;
 
     case FSCTL_PIPE_PEEK:
