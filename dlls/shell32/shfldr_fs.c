@@ -978,13 +978,10 @@ static HRESULT WINAPI IShellFolder_fnSetNameOf (IShellFolder2 * iface,
         PathAppendW(ini, L"desktop.ini");
         if (GetPrivateProfileStringW(L".ShellClassInfo", L"LocalizedResourceName", L"", raw, MAX_PATH, ini))
         {
-            DWORD attr;
-
             if (!WritePrivateProfileStringW(L".ShellClassInfo", L"LocalizedResourceName", lpName, ini))
                 return HRESULT_FROM_WIN32(GetLastError());
-            /* Windows 11 (measured) then marks the folder read-only instead of system; hidden stays */
-            if ((attr = GetFileAttributesW(szSrc)) != INVALID_FILE_ATTRIBUTES)
-                SetFileAttributesW(szSrc, (attr & ~FILE_ATTRIBUTE_SYSTEM) | FILE_ATTRIBUTE_READONLY);
+            /* Windows 11 (measured) then marks it a system folder: read-only instead of system, hidden stays */
+            PathMakeSystemFolderW(szSrc);
             SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, szSrc, NULL);
             if (pPidlOut && !(*pPidlOut = ILClone(pidl))) return E_OUTOFMEMORY;
             return S_OK;

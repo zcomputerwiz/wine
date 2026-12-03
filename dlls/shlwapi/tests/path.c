@@ -1767,6 +1767,53 @@ static void test_PathRemoveBlanks(void)
     }
 }
 
+static void test_PathMakeSystemFolder(void)
+{
+    static const struct { DWORD before, made, unmade; } tests[] =
+    {
+        { 0, FILE_ATTRIBUTE_READONLY, 0 },
+        { FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_READONLY, 0 },
+        { FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_HIDDEN },
+        { FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_HIDDEN },
+    };
+    char dir[MAX_PATH];
+    DWORD value = 0, size = sizeof(value), attr;
+    BOOL ret;
+    int i;
+
+    if (!SHGetValueA(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer",
+                     "UseSystemForSystemFolders", NULL, &value, &size) && value)
+    {
+        skip("UseSystemForSystemFolders is set\n");
+        return;
+    }
+
+    GetTempPathA(MAX_PATH, dir);
+    strcat(dir, "wine_test_sysfolder");
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        RemoveDirectoryA(dir);
+        ok(CreateDirectoryA(dir, NULL), "%d: CreateDirectory failed %lu\n", i, GetLastError());
+        if (tests[i].before) SetFileAttributesA(dir, tests[i].before);
+
+        ret = PathMakeSystemFolderA(dir);
+        ok(ret, "%d: PathMakeSystemFolder failed\n", i);
+        attr = GetFileAttributesA(dir) & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_HIDDEN);
+        ok(attr == tests[i].made, "%d: made 0x%lx, expected 0x%lx\n", i, attr, tests[i].made);
+        ok(PathIsSystemFolderA(dir, 0), "%d: not a system folder\n", i);
+
+        SetFileAttributesA(dir, GetFileAttributesA(dir) | FILE_ATTRIBUTE_SYSTEM);
+        ret = PathUnmakeSystemFolderA(dir);
+        ok(ret, "%d: PathUnmakeSystemFolder failed\n", i);
+        attr = GetFileAttributesA(dir) & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_HIDDEN);
+        ok(attr == tests[i].unmade, "%d: unmade 0x%lx, expected 0x%lx\n", i, attr, tests[i].unmade);
+        ok(!PathIsSystemFolderA(dir, 0), "%d: still a system folder\n", i);
+
+        SetFileAttributesA(dir, FILE_ATTRIBUTE_NORMAL);
+        RemoveDirectoryA(dir);
+    }
+}
+
 START_TEST(path)
 {
     HMODULE hShlwapi = GetModuleHandleA("shlwapi.dll");
@@ -1815,4 +1862,5 @@ START_TEST(path)
     test_PathStripPathA();
     test_PathUndecorate();
     test_PathRemoveBlanks();
+    test_PathMakeSystemFolder();
 }

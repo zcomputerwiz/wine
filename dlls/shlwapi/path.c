@@ -1032,12 +1032,14 @@ static BOOL SHLWAPI_UseSystemForSystemFolders(void)
 
   if (!bCheckedReg)
   {
+    DWORD value = 0, size = sizeof(value);
+
     bCheckedReg = TRUE;
 
-    /* Key tells Win what file attributes to use on system folders */
-    if (SHGetValueA(HKEY_LOCAL_MACHINE,
+    /* Key tells Win what file attributes to use on system folders; absent means read-only */
+    if (!SHGetValueA(HKEY_LOCAL_MACHINE,
         "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer",
-        "UseSystemForSystemFolders", 0, 0, 0))
+        "UseSystemForSystemFolders", NULL, &value, &size) && value)
       bUseSystemForSystemFolders = TRUE;
   }
   return bUseSystemForSystemFolders;
@@ -1101,8 +1103,8 @@ BOOL WINAPI PathMakeSystemFolderW(LPCWSTR lpszPath)
   if ((dwAttr = GetFileAttributesW(lpszPath)) == INVALID_FILE_ATTRIBUTES)
     return FALSE;
 
-  /* Change file attributes to system attributes */
-  dwAttr &= ~(FILE_ATTRIBUTE_SYSTEM|FILE_ATTRIBUTE_HIDDEN|FILE_ATTRIBUTE_READONLY);
+  /* Change file attributes to system attributes; Windows keeps hidden */
+  dwAttr &= ~(FILE_ATTRIBUTE_SYSTEM|FILE_ATTRIBUTE_READONLY);
   return SetFileAttributesW(lpszPath, dwAttr | dwDefaultAttr);
 }
 
@@ -1129,7 +1131,7 @@ BOOL WINAPI PathUnmakeSystemFolderA(LPCSTR lpszPath)
       !(dwAttr & FILE_ATTRIBUTE_DIRECTORY))
     return FALSE;
 
-  dwAttr &= ~(FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+  dwAttr &= ~(FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM);
   return SetFileAttributesA(lpszPath, dwAttr);
 }
 
@@ -1148,7 +1150,7 @@ BOOL WINAPI PathUnmakeSystemFolderW(LPCWSTR lpszPath)
     !(dwAttr & FILE_ATTRIBUTE_DIRECTORY))
     return FALSE;
 
-  dwAttr &= ~(FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+  dwAttr &= ~(FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM);
   return SetFileAttributesW(lpszPath, dwAttr);
 }
 
