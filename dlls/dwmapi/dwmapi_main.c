@@ -1123,21 +1123,28 @@ HRESULT WINAPI DwmFlush(void)
     else
         TRACE("stub.\n");
 
-    /* when the compositor publishes a frame clock, wait for a new composed frame (or two refresh periods) */
+    /* when the compositor publishes a frame clock, wait for a new composed frame, at most until the next refresh after
+     * the last composed frame's timeline: an idle compositor composes nothing, and Windows' DwmFlush returns at the next
+     * vertical blank then too (measured on Windows 11: idle calls take one refresh period, never two) */
     if (clock_read(&snapshot) && (snapshot.flags & DWM_CLOCK_COMPOSED))
     {
         UINT64 frame = snapshot.frame;
-        DWORD period_ms = (DWORD)(snapshot.qpc_period / 10000);
-        int i;
+        INT64 period, deadline;
 
-        if (period_ms < 1) period_ms = 1;
-        for (i = 0; i < 2; i++)
+        NtQueryPerformanceCounter(&qpc, &qpf);
+        period = snapshot.qpc_period > 0 ? snapshot.qpc_period : qpf.QuadPart / 60;
+        if (snapshot.qpc_composed > 0 && snapshot.qpc_composed <= qpc.QuadPart)
+            deadline = snapshot.qpc_composed + ((qpc.QuadPart - snapshot.qpc_composed) / period + 1) * period;
+        else
+            deadline = qpc.QuadPart + period;
+        for (;;)
         {
-            WaitForSingleObject(clock_event, period_ms);
-            if (clock_read(&snapshot) && snapshot.frame != frame)
-                return S_OK;
+            INT64 left = (deadline - qpc.QuadPart) * 1000 / qpf.QuadPart;
+            if (left <= 0) break;
+            WaitForSingleObject(clock_event, (DWORD)left);
+            if (clock_read(&snapshot) && snapshot.frame != frame) break;
+            NtQueryPerformanceCounter(&qpc, &qpf);
         }
-        /* nothing changed on screen: the compositor idles */
         return S_OK;
     }
 
