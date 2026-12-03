@@ -3142,6 +3142,8 @@ DECL_HANDLER(get_token_info)
         reply->integrity_rid = token->integrity_rid;
         reply->is_app_container = (token->app_container != NULL);
         reply->is_restricted = token->is_restricted || !list_empty( &token->restricted_sids );
+        /* for a Unix program, which runs with the token's group but without the token */
+        reply->keep_group = token_keeps_system_group( token );
         release_object( token );
     }
 }

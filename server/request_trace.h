@@ -3342,6 +3342,7 @@ static void dump_get_token_info_reply( const struct get_token_info_reply *req )
     fprintf( stderr, ", integrity_rid=%08x", req->integrity_rid );
     fprintf( stderr, ", is_app_container=%d", req->is_app_container );
     fprintf( stderr, ", is_restricted=%d", req->is_restricted );
+    fprintf( stderr, ", keep_group=%d", req->keep_group );
 }
 
 static void dump_set_token_package_request( const struct set_token_package_request *req )

@@ -4193,6 +4193,7 @@ struct handle_info
     unsigned int   integrity_rid; /* token integrity level RID */
     int            is_app_container; /* is token LowBox/AppContainer */
     int            is_restricted; /* has restricted SIDs */
+    int            keep_group;    /* would a process with this token keep the system group (WineExplorer)? */
 @END
 
 

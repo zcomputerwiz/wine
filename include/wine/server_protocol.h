@@ -5940,6 +5940,8 @@ struct get_token_info_reply
     unsigned int   integrity_rid;
     int            is_app_container;
     int            is_restricted;
+    int            keep_group;
+    char __pad_76[4];
 };
 
 

@@ -466,6 +466,27 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
 }
 
 
+/* A Unix program runs without a token but with the Unix group of the process that starts it. A client with the system
+ * group passes the group on only when the token the program would run with keeps it: the designated parent's or this
+ * process's, as the server decides for a Windows program (new_process). An explicit token, or no answer, drops it. */
+static BOOL unix_child_drops_group( HANDLE parent, HANDLE token )
+{
+    HANDLE own;
+    BOOL keep = FALSE;
+
+    if (!sysrun_client_is_system()) return FALSE;
+    if (token || NtOpenProcessTokenEx( parent ? parent : NtCurrentProcess(), TOKEN_QUERY, 0, &own )) return TRUE;
+    SERVER_START_REQ( get_token_info )
+    {
+        req->handle = wine_server_obj_handle( own );
+        if (!wine_server_call( req )) keep = reply->keep_group;
+    }
+    SERVER_END_REQ;
+    NtClose( own );
+    return !keep;
+}
+
+
 /***********************************************************************
  *           __wine_unix_spawnvp
  */
@@ -473,6 +494,7 @@ NTSTATUS WINAPI __wine_unix_spawnvp( char * const argv[], int wait )
 {
     pid_t pid, wret;
     int fd[2], status, err;
+    BOOL drop_group = unix_child_drops_group( 0, 0 );
 
 #ifdef HAVE_PIPE2
     if (pipe2( fd, O_CLOEXEC ) == -1)
@@ -488,7 +510,8 @@ NTSTATUS WINAPI __wine_unix_spawnvp( char * const argv[], int wait )
         /* in child */
         close( fd[0] );
         signal( SIGPIPE, SIG_DFL );
-        if (!wait)
+        if (drop_group && !sysrun_prepare_child( TRUE )) errno = EPERM;
+        else if (!wait)
         {
             if (!(pid = fork())) execvp( argv[0], argv ); /* in grandchild */
             if (pid > 0) _exit(0); /* exit child if fork succeeded */
@@ -770,10 +793,9 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     InitializeObjectAttributes( &attr, &path, OBJ_CASE_INSENSITIVE, 0, 0 );
     if ((status = get_pe_file_info( &attr, &nt_name, &unix_name, &file_handle, &pe_info )))
     {
-        /* a Unix program does not run with the token: a client with the system group passes it on to one only when
-         * the program runs with its own token, and drops it when a token was given (no server decides here) */
+        /* a Unix program runs without the token; whether it keeps the system group: unix_child_drops_group */
         if (status == STATUS_INVALID_IMAGE_NOT_MZ && !is_protected &&
-            !fork_and_exec( &attr, unix_name, unixdir, params, token && sysrun_client_is_system() ))
+            !fork_and_exec( &attr, unix_name, unixdir, params, unix_child_drops_group( parent, token ) ))
         {
             *process_handle_ptr = *thread_handle_ptr = 0;
             memset( info, 0, sizeof(*info) );
