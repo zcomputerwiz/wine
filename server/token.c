@@ -1011,6 +1011,54 @@ static struct acl *create_default_dacl( const struct sid *user )
     return default_dacl;
 }
 
+/* B134: the owner and default DACL a logon's tokens get on Windows (Windows 11, measured 2026-12-02): the elevated
+ * (full) administrator token is owned by Administrators, its default DACL grants Administrators and SYSTEM all and the
+ * logon read and execute; any other is owned by its user, its default DACL grants the user and SYSTEM all. The logon's
+ * entry names the user here: every token of this server has the same logon SID (S-1-5-5-0-0), so an entry for it would
+ * let other users' programs read elevated ones through session 0. */
+static struct acl *create_owner_dacl( const struct sid *user, int elevated )
+{
+    struct acl *dacl;
+    struct ace *ace;
+    size_t size;
+
+    if (!elevated) return create_default_dacl( user );
+    size = sizeof(*dacl) + 3 * sizeof(*ace) + sid_len( &builtin_admins_sid ) + sid_len( &local_system_sid ) +
+           sid_len( user );
+    if (!(dacl = mem_alloc( size ))) return NULL;
+    dacl->revision = ACL_REVISION;
+    dacl->pad1     = 0;
+    dacl->size     = size;
+    dacl->count    = 3;
+    dacl->pad2     = 0;
+    ace = set_ace( ace_first( dacl ), &builtin_admins_sid, ACCESS_ALLOWED_ACE_TYPE, 0, GENERIC_ALL );
+    ace = set_ace( ace_next( ace ), &local_system_sid, ACCESS_ALLOWED_ACE_TYPE, 0, GENERIC_ALL );
+    set_ace( ace_next( ace ), user, ACCESS_ALLOWED_ACE_TYPE, 0, GENERIC_READ | GENERIC_EXECUTE );
+    return dacl;
+}
+
+/* B134: give a token the owner and default DACL above, when its elevation changed (Safe Mode's full token) or its
+ * owner is no longer an enabled group (a token session 0 cut to a limited one: a DACL for Administrators would leave it
+ * only read and execute on its own objects) */
+static int token_set_owner_dacl( struct token *token, int elevated )
+{
+    const struct sid *owner = elevated ? &builtin_admins_sid : token->user;
+    struct acl *dacl = create_owner_dacl( token->user, elevated );
+    struct sid *sid = memdup( owner, sid_len( owner ));
+
+    if (!dacl || !sid)
+    {
+        free( dacl );
+        free( sid );
+        return 0;
+    }
+    free( token->owner );
+    token->owner = sid;
+    free( token->default_dacl );
+    token->default_dacl = dacl;
+    return 1;
+}
+
 struct sid_data
 {
     SID_IDENTIFIER_AUTHORITY idauth;
@@ -1101,7 +1149,9 @@ struct token *token_create_admin( unsigned primary, int impersonation_level, int
     /* on Windows, this value changes every time the user logs on */
     struct sid logon_sid = { SID_REVISION, 3, SECURITY_NT_AUTHORITY, { SECURITY_LOGON_IDS_RID, 0, 0 /* FIXME: should be randomly generated when tokens are inherited by new processes */ }};
     const struct sid *user_sid = security_unix_uid_to_sid( getuid() );
-    struct acl *default_dacl = create_default_dacl( user_sid );
+    /* B134: the elevated token is owned by Administrators */
+    const struct sid *owner_sid = elevation == TokenElevationTypeFull ? &builtin_admins_sid : user_sid;
+    struct acl *default_dacl = create_owner_dacl( user_sid, elevation == TokenElevationTypeFull );
     const struct luid_attr admin_privs[] =
     {
         { SeChangeNotifyPrivilege, SE_PRIVILEGE_ENABLED },
@@ -1143,7 +1193,8 @@ struct token *token_create_admin( unsigned primary, int impersonation_level, int
 
     if (server_user_domain && user_sid == server_user_sid)
     {
-        /* a domain account (WO 2): the user is owner (as upstream 11.23 makes it for every account, c18d47f2), the
+        /* a domain account (WO 2): the user is owner (as upstream 11.23 makes it for every account, c18d47f2;
+         * Administrators of the elevated token, B134), the
          * domain's Domain Users the primary group, and the recorded domain
          * groups are enabled groups of the token; everything else is the list above (Administrators included,
          * which the logon filters to deny-only or removes as for any account, process.c) */
@@ -1168,13 +1219,13 @@ struct token *token_create_admin( unsigned primary, int impersonation_level, int
             groups[n].attrs = SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_MANDATORY;
             n++;
         }
-        token = create_token( primary, session_id, user_sid, user_sid, &server_domain_users_sid,
+        token = create_token( primary, session_id, user_sid, owner_sid, &server_domain_users_sid,
                               groups, n, admin_privs, ARRAY_SIZE( admin_privs ),
                               default_dacl, NULL, impersonation_level, elevation );
         free( groups );
     }
     else
-        token = create_token( primary, session_id, user_sid, user_sid, &domain_users_sid,
+        token = create_token( primary, session_id, user_sid, owner_sid, &domain_users_sid,
                               admin_groups, ARRAY_SIZE( admin_groups ), admin_privs, ARRAY_SIZE( admin_privs ),
                               default_dacl, NULL, impersonation_level, elevation );
 
@@ -2605,7 +2656,7 @@ static int sid_is_uac_filtered( const struct sid *sid )
 }
 
 /* native filter_token: DISABLE_MAX_PRIVILEGE keeps only SeChangeNotify; LUA_TOKEN: Administrators and the other
- * UAC filtered groups deny-only, Limited, Medium label */
+ * UAC filtered groups deny-only (the elevation type and label stay: token_make_filtered sets Limited and Medium) */
 static void token_apply_filter( struct token *token, unsigned int flags )
 {
     if (flags & (DISABLE_MAX_PRIVILEGE | LUA_TOKEN)) allocate_luid( &token->modified_id );
@@ -2623,19 +2674,21 @@ static void token_apply_filter( struct token *token, unsigned int flags )
     if (flags & LUA_TOKEN)
     {
         struct group *group;
-        token->elevation = TokenElevationTypeLimited;
+        struct sid *owner;
+
         LIST_FOR_EACH_ENTRY( group, &token->groups, struct group, entry )
         {
-            if (sid_is_uac_filtered( &group->sid ))
-            {
-                group->attrs &= ~(SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT);
-                group->attrs |= SE_GROUP_USE_FOR_DENY_ONLY;
-            }
+            /* deny-only and nothing else, as on Windows (Administrators 0x10 in Windows 11's limited token and in an
+             * elevated one filtered with LUA_TOKEN): neither mandatory nor an owner any more */
+            if (sid_is_uac_filtered( &group->sid )) group->attrs = SE_GROUP_USE_FOR_DENY_ONLY;
         }
-        if (token->integrity_rid > SECURITY_MANDATORY_MEDIUM_RID)
+        /* B134: Administrators, an elevated token's owner, is deny-only now: the user owns; the default DACL, the
+         * elevation type and the integrity stay, as on Windows (Windows 11, an elevated token filtered with
+         * LUA_TOKEN, measured 2026-12-02; the logon's limited token is token_make_filtered) */
+        if (sid_is_uac_filtered( token->owner ) && (owner = memdup( token->user, sid_len( token->user ))))
         {
-            struct sid med_label = { SID_REVISION, 1, SECURITY_MANDATORY_LABEL_AUTHORITY, { SECURITY_MANDATORY_MEDIUM_RID } };
-            token_assign_label( token, &med_label );
+            free( token->owner );
+            token->owner = owner;
         }
     }
 }
@@ -2647,6 +2700,12 @@ void token_make_filtered( struct token *token )
     struct list *cursor, *cursor_next;
 
     token_apply_filter( token, LUA_TOKEN );
+    token->elevation = TokenElevationTypeLimited;
+    if (token->integrity_rid > SECURITY_MANDATORY_MEDIUM_RID)
+    {
+        struct sid med_label = { SID_REVISION, 1, SECURITY_MANDATORY_LABEL_AUTHORITY, { SECURITY_MANDATORY_MEDIUM_RID } };
+        token_assign_label( token, &med_label );
+    }
     LIST_FOR_EACH_SAFE( cursor, cursor_next, &token->privileges )
     {
         struct privilege *privilege = LIST_ENTRY( cursor, struct privilege, entry );
@@ -2669,6 +2728,7 @@ void token_make_full( struct token *token )
 {
     token->elevation = TokenElevationTypeFull;
     token_assign_label( token, &high_label_sid );
+    token_set_owner_dacl( token, TRUE );  /* B134 */
     allocate_luid( &token->modified_id );
 }
 
@@ -3048,8 +3108,9 @@ DECL_HANDLER(get_token_info)
            admins group. */
         if (token->elevation == TokenElevationTypeDefault)
             reply->is_elevated = token_sid_present( token, &builtin_admins_sid, FALSE );
-        else
-            reply->is_elevated = token->elevation == TokenElevationTypeFull;
+        else  /* a full token filtered with LUA_TOKEN stays Full but is not elevated (Windows 11, B134) */
+            reply->is_elevated = token->elevation == TokenElevationTypeFull &&
+                                 token_sid_present( token, &builtin_admins_sid, FALSE );
         reply->group_count = list_count( &token->groups );
         reply->privilege_count = list_count( &token->privileges );
         reply->integrity_rid = token->integrity_rid;
@@ -3626,17 +3687,8 @@ int token_apply_link_policy( struct token *token, unsigned int flags, const unsi
         token->elevation = elevation;
         cut = 1;
     }
-    if (token->owner && !owner_allowed( token, token->owner ))
-    {
-        struct sid *owner = memdup( token->user, sid_len( token->user ));
-
-        if (owner)
-        {
-            free( token->owner );
-            token->owner = owner;
-            cut = 1;
-        }
-    }
+    /* with the user's default DACL too (B134: an elevated token's grants its user only read and execute) */
+    if (token->owner && !owner_allowed( token, token->owner ) && token_set_owner_dacl( token, FALSE )) cut = 1;
     /* the primary group as the owner: SYSTEM or Administrators become the user's 513 (its domain's or the machine's
      * Users group) for an S-1-5-21 account, else the user */
     if (token->primary_group && (equal_sid( token->primary_group, &local_system_sid ) ||
