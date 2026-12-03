@@ -235,9 +235,9 @@ static const struct xdg_toplevel_listener xdg_toplevel_listener =
  * again only when the window's top left changed (a move) or it no longer intersects the window: the shell's conversion
  * after a scale change keeps the top left and resizes, and choosing again on that resize could flip a window near the
  * boundary back and forth. A resize across the boundary therefore changes the scale on the next move (Windows judges on
- * a resize too). The compositor's scale is used for other roles and while no output is known.
- * ponytail: no re-choice on an output's own change unless the compositor also sends a new preferred scale for the
- * surface (it does for the surfaces on that output); add one from the output events if a case needs it. */
+ * a resize too). The compositor's scale is used for other roles and while no output is known. An output's own change
+ * (its scale) chooses again from the output events (wayland_surfaces_choose_scale): the compositor's new preferred
+ * scale arrives before them. */
 static UINT choose_scale(HWND hwnd, struct wayland_win_data *data, struct wayland_surface *surface)
 {
     UINT hint = (UINT)(surface->preferred_scale * 120.0 + 0.5), scale;

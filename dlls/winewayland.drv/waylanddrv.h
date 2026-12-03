@@ -416,6 +416,7 @@ POINT map_point_from_surface(struct wayland_surface *surface, POINT point);
 BOOL wayland_output_layout_map(POINT in, BOOL to_logical, double scale, POINT *out);
 BOOL wayland_output_scale_for_rect(const RECT *rect, BOOL rechoose, uint32_t *output_id, UINT *scale);
 void wayland_surface_update_scale(HWND hwnd);
+void wayland_surfaces_choose_scale(void);
 void wayland_client_surface_attach(struct wayland_client_surface *client, HWND toplevel, const RECT *rect);
 void wayland_surface_ensure_contents(struct wayland_surface *surface);
 void wayland_surface_set_title(struct wayland_surface *surface, LPCWSTR title);

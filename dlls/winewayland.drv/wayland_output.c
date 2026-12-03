@@ -190,6 +190,7 @@ static void wayland_output_done(struct wayland_output *output)
               output->current.current_mode == mode ? "*" : "");
     }
 
+    wayland_surfaces_choose_scale();
     maybe_init_display_devices();
 }
 
