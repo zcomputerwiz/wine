@@ -49,6 +49,10 @@ WINE_DEFAULT_DEBUG_CHANNEL(shell);
 
 #define OPENWITH_ID_OFFSET 0x380
 
+/* Open With takes at most 32 programs, Choose Program and its submenu's own item: Open With and Send To are added
+ * only when the caller's range reaches here */
+#define EXTRA_ID_END (OPENWITH_ID_OFFSET + 0x40)
+
 enum send_to_kind { SEND_TO_SHORTCUT, SEND_TO_COPY, SEND_TO_PROGRAM };
 
 struct send_to
@@ -268,6 +272,7 @@ static HRESULT WINAPI ItemMenu_QueryContextMenu(
     WCHAR path[MAX_PATH];
     INT uIDMax;
     UINT pos;
+    BOOL extra;
 
     TRACE("(%p)->(%p %d 0x%x 0x%x 0x%x )\n", This, hmenu, indexMenu, idCmdFirst, idCmdLast, uFlags);
 
@@ -299,8 +304,10 @@ static HRESULT WINAPI ItemMenu_QueryContextMenu(
             InsertMenuItemW(hmenu, This->verb_count, MF_BYPOSITION, &mi);
         }
 
+        extra = idCmdLast >= idCmdFirst && idCmdLast - idCmdFirst >= EXTRA_ID_END;
+
         /* Windows XP: Open With after the verbs of a single file */
-        if (This->cidl == 1 && !This->open_with && !_ILIsFolder(This->apidl[0]) && get_item_path(This, path))
+        if (extra && This->cidl == 1 && !This->open_with && !_ILIsFolder(This->apidl[0]) && get_item_path(This, path))
         {
             This->open_with = open_with_menu_add(hmenu, This->verb_count, idCmdFirst + OPENWITH_ID_OFFSET, path);
             /* its commands and its submenu's own item (open_with_menu_add) */
@@ -309,7 +316,7 @@ static HRESULT WINAPI ItemMenu_QueryContextMenu(
 
         /* Windows XP: Send To and a separator after the verbs */
         pos = This->verb_count + (This->open_with ? 1 : 0);
-        add_send_to_menu(This, hmenu, pos ? pos + 1 : 0, idCmdFirst);
+        if (extra) add_send_to_menu(This, hmenu, pos ? pos + 1 : 0, idCmdFirst);
         if (This->send_to_count)  /* its commands and its submenu's own item (add_send_to_menu) */
             uIDMax = max(uIDMax, idCmdFirst + SENDTO_ID_OFFSET + This->send_to_count + 1);
 
@@ -560,6 +567,8 @@ static void add_send_to(ContextMenu *This, const WCHAR *text, const WCHAR *path,
 {
     struct send_to *entry;
 
+    /* the commands and the submenu's own item end before Open With's ids */
+    if (This->send_to_count >= OPENWITH_ID_OFFSET - SENDTO_ID_OFFSET - 1) return;
     if (!(entry = realloc(This->send_to, (This->send_to_count + 1) * sizeof(*entry)))) return;
     This->send_to = entry;
     entry += This->send_to_count++;
