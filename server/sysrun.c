@@ -297,7 +297,14 @@ int sysrun_process_created( struct process *process, int is_root )
     struct token *token;
     int account, ret = 1;
 
-    if (!system_role_enabled()) return 1;
+    if (!system_role_enabled())
+    {
+        /* Without enforced elevation the role's protections are off, but a new process's raised file access still
+         * follows the system group its Unix process keeps (new_process gives ntdll the same answer): a sandbox
+         * loses both */
+        if (sysrun_active && !is_root && !token_keeps_system_group( process->token )) process->peer_gid = -1;
+        return 1;
+    }
     if (is_root)
     {
         /* the connection has the system group: the launcher started it. It gets the SYSTEM token only when its main

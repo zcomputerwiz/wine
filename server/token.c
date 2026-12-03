@@ -1575,11 +1575,15 @@ int token_is_elevated( struct token *token )
 }
 
 /* does a process with this token keep the system group (its Unix process, see new_process) and the raised file
- * access (sysrun_process_created)? An elevated administrator's (above) or an unrestricted SYSTEM token */
+ * access (sysrun_process_created)? An unrestricted SYSTEM token, or an elevated administrator's (above). Without
+ * enforced elevation every token of the user is an administrator's full one whose type still says Limited (as in
+ * stock Wine), so there it is any administrator's token that no sandbox narrows */
 int token_keeps_system_group( struct token *token )
 {
-    return token_is_elevated( token ) ||
-           (token_service_account( token ) == SERVICE_ACCOUNT_SYSTEM && token_is_unrestricted_primary( token ));
+    if (token_service_account( token ) == SERVICE_ACCOUNT_SYSTEM) return token_is_unrestricted_primary( token );
+    if (!elevation_enforced())
+        return token_is_unrestricted_primary( token ) && token_sid_present( token, &builtin_admins_sid, FALSE );
+    return token_is_elevated( token );
 }
 
 /* create the primary token of a service account; only the system role may (SeTcbPrivilege, enabled) */

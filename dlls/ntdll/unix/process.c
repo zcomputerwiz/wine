@@ -616,8 +616,8 @@ static NTSTATUS fork_and_exec( OBJECT_ATTRIBUTES *attr, const char *unix_name, i
                 fchdir( unixdir );
                 close( unixdir );
             }
-            if (drop_group && !sysrun_prepare_child( TRUE )) _exit( 1 );
-            execv( unix_name, argv );
+            /* a group that cannot be dropped is reported as a failed exec is (errno), never as a started program */
+            if (!drop_group || sysrun_prepare_child( TRUE )) execv( unix_name, argv );
         }
 
         if (pid <= 0)  /* grandchild if exec failed or child if fork failed */
