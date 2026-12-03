@@ -1783,11 +1783,11 @@ static void test_filename(void)
 
     sprintf(filename, "\"%s\\test file.sha\"", tmpdir);
     rc=shell_execute(NULL, filename, NULL, NULL);
-    todo_wine okShell(rc > 32, "failed: rc=%Id err=%lu\n", rc, GetLastError());
+    okShell(rc > 32, "failed: rc=%Id err=%lu\n", rc, GetLastError());
     okChildInt("argcA", 5);
-    todo_wine okChildString("argvA3", "averb");
+    okChildString("argvA3", "averb");
     sprintf(filename, "%s\\test file.sha", tmpdir);
-    todo_wine okChildPath("argvA4", filename);
+    okChildPath("argvA4", filename);
 }
 
 typedef struct
