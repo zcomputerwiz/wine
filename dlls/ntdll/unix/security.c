@@ -867,6 +867,7 @@ NTSTATUS WINAPI NtSetInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS cla
                 ret = wine_server_call( req );
             }
             SERVER_END_REQ;
+            if (!ret) sysrun_drop_group_if_lowered();
         }
         break;
 

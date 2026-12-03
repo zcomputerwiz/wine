@@ -259,6 +259,8 @@ extern BOOL sysrun_server_ok( int fd );
 extern BOOL sysrun_prepare_child( BOOL drop_group );
 extern void sysrun_early_init(void);
 extern void sysrun_safe_shell_gate(void);
+extern void sysrun_drop_group_if_lowered(void);
+extern BOOL started_suspended;
 #define SYSRUN_REFUSED 77  /* exit status of wex-sysrun when it refuses */
 
 extern unsigned int server_call_unlocked( void *req_ptr );

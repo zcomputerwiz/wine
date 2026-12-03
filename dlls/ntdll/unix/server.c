@@ -104,6 +104,7 @@ timeout_t server_start_time = 0;  /* time of server startup */
 sigset_t server_block_set;  /* signals to block during server calls */
 static int fd_socket = -1;  /* socket to exchange file descriptors with the server */
 static int initial_cwd = -1;
+BOOL started_suspended;      /* the main thread was suspended at init_process_done and has not run yet */
 static pid_t server_pid;
 pthread_mutex_t fd_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
 
@@ -1803,6 +1804,8 @@ void server_init_process_done(void)
     }
     SERVER_END_REQ;
 
+    /* created suspended: the process may get another token before it runs (ProcessAccessToken, wait_suspend) */
+    started_suspended = data->suspend;
     assert( !status );
     signal_start_thread( main_image_info.TransferAddress, peb, data->teb );
 }

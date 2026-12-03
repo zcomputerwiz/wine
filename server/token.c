@@ -3155,6 +3155,7 @@ DECL_HANDLER(set_token_integrity_level)
     if ((token = (struct token *)get_handle_obj( current->process, req->handle, TOKEN_ADJUST_DEFAULT, &token_ops )))
     {
         struct sid label_sid = { SID_REVISION, 1, SECURITY_MANDATORY_LABEL_AUTHORITY, { req->integrity_rid } };
+        int kept;
 
         /* raising the integrity level needs SeTcbPrivilege, lowering does not */
         if (elevation_enforced() && req->integrity_rid > token->integrity_rid &&
@@ -3164,7 +3165,9 @@ DECL_HANDLER(set_token_integrity_level)
             release_object( token );
             return;
         }
+        kept = token_keeps_system_group( token );
         token_assign_label( token, &label_sid );
+        if (kept && !token_keeps_system_group( token )) processes_lose_system_group( token );
         release_object( token );
     }
 }

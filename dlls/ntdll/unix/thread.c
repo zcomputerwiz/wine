@@ -1603,6 +1603,13 @@ void wait_suspend( CONTEXT *context )
     /* wait with 0 timeout, will only return once the thread is no longer suspended */
     server_select( NULL, 0, SELECT_INTERRUPTIBLE, 0, server_contexts, NULL );
     contexts_from_server( context, server_contexts );
+    /* the first resume of a process created suspended: its starter may have given it a token that no longer keeps
+     * the system group (ProcessAccessToken), and its Unix process still has the group */
+    if (started_suspended)
+    {
+        started_suspended = FALSE;
+        sysrun_drop_group_if_lowered();
+    }
     errno = saved_errno;
 }
 

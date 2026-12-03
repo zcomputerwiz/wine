@@ -487,6 +487,17 @@ static BOOL unix_child_drops_group( HANDLE parent, HANDLE token )
 }
 
 
+/* This process lowered its own token or took another (NtSetInformationToken, ProcessAccessToken), so that its token
+ * no longer keeps the system group: the server has taken the raised file access, and the Unix process drops the group
+ * for good, as a child started with that token does */
+void sysrun_drop_group_if_lowered(void)
+{
+    gid_t gid = getgid();
+
+    if (unix_child_drops_group( NULL, NULL ) && setresgid( gid, gid, gid )) _exit( 1 );
+}
+
+
 /***********************************************************************
  *           __wine_unix_spawnvp
  */
@@ -1788,6 +1799,8 @@ NTSTATUS WINAPI NtSetInformationProcess( HANDLE handle, PROCESSINFOCLASS class, 
             ret = wine_server_call( req );
         }
         SERVER_END_REQ;
+        /* only this process can still be running when its token changes (the server's rule) */
+        if (!ret) sysrun_drop_group_if_lowered();
         break;
     }
 

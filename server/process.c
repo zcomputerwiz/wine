@@ -2257,6 +2257,10 @@ DECL_HANDLER(set_process_info)
 
                 /* a package context is settled by starting a process, not by a new token for a running one */
                 if (!status && token_package_pending( token )) status = STATUS_ACCESS_DENIED;
+                /* Windows 11 (measured) takes a new token only for a process whose initial thread never ran (created
+                 * suspended); a process may still set its own (the loader's elevate_token) */
+                if (!status && process != current->process && !process->e1s_profile_unstarted)
+                    status = STATUS_NOT_SUPPORTED;
                 if (status)
                 {
                     set_error( status );
@@ -2265,8 +2269,12 @@ DECL_HANDLER(set_process_info)
                 else if (!e1s_profile_process_started( token )) release_object( token );
                 else
                 {
+                    int kept = token_keeps_system_group( process->token );
+
                     release_object( process->token );
                     process->token = token;
+                    /* a process that loses the system group with its new token loses the raised file access */
+                    if (kept && !token_keeps_system_group( token )) process->peer_gid = -1;
                 }
             }
         }
@@ -2364,6 +2372,17 @@ int is_process_token( struct token *token )
     LIST_FOR_EACH_ENTRY( process, &process_list, struct process, entry )
         if (process->token == token) return 1;
     return 0;
+}
+
+/* A token stopped keeping the system group while processes run with it (its integrity level fell below Medium):
+ * they lose the raised file access now, as a new process with it would (a process that lowered its own token drops
+ * its Unix group too, ntdll's sysrun_drop_group_if_lowered) */
+void processes_lose_system_group( struct token *token )
+{
+    struct process *process;
+
+    LIST_FOR_EACH_ENTRY( process, &process_list, struct process, entry )
+        if (process->token == token) process->peer_gid = -1;
 }
 
 /* grant a process a primary admin token with Default elevation */

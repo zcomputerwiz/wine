@@ -4680,6 +4680,22 @@ static void test_process_token(int argc, char **argv)
 
     CloseHandle( pi.hProcess );
     CloseHandle( pi.hThread );
+
+    /* a process that has started running takes no new token */
+    sprintf( cmdline, "%s %s sleep", argv[0], argv[1] );
+    ret = CreateProcessA( NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi );
+    ok( ret, "got error %lu\n", GetLastError() );
+    Sleep( 200 );
+    ret = DuplicateTokenEx( token, TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY, NULL, SecurityAnonymous, TokenPrimary, &token_info.Token );
+    ok( ret, "got error %lu\n", GetLastError() );
+    status = pNtSetInformationProcess( pi.hProcess, ProcessAccessToken, &token_info, sizeof(token_info) );
+    ok( status == STATUS_NOT_SUPPORTED, "got %#lx\n", status );
+    CloseHandle( token_info.Token );
+    TerminateProcess( pi.hProcess, 0 );
+    WaitForSingleObject( pi.hProcess, 1000 );
+    CloseHandle( pi.hProcess );
+    CloseHandle( pi.hThread );
+
     CloseHandle( token );
 }
 
@@ -4978,6 +4994,7 @@ START_TEST(info)
     {
         if (strcmp(argv[2], "debuggee:dbgport") == 0) test_debuggee_dbgport(argc - 2, argv + 2);
         else if (!strcmp(argv[2], "check_pp_flags"))  test_debuggee_process_parameters_flags(argc - 2, argv + 2);
+        else if (!strcmp(argv[2], "sleep")) Sleep( 5000 );
         return; /* Child */
     }
 
