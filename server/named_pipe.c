@@ -96,6 +96,8 @@ struct pipe_end
     process_id_t         server_pid; /* process that created the server */
     struct token        *client_token; /* recorded opener token for impersonation and identification */
     struct process      *client_process; /* retained opener, not a later PID lookup */
+    struct process      *client_held; /* a server end: its local client's process while client_pid is reported, so
+                                       * that the id cannot name another process (it is freed with the process) */
     struct token        *client_primary; /* primary token at open */
     struct luid          client_token_id;
     struct luid          client_modified_id;
@@ -527,10 +529,17 @@ static void pipe_end_disconnect( struct pipe_end *pipe_end, unsigned int status 
     if (pipe_end->client_process) release_object( pipe_end->client_process );
     pipe_end->client_primary = NULL;
     pipe_end->client_process = NULL;
-    /* nothing of the last client is reported once it is gone (a server end keeps them until the next connect else) */
-    pipe_end->client_pid = 0;
-    pipe_end->client_lease = 0;
-    pipe_end->client_session = PIPE_SESSION_UNKNOWN;
+    /* the client's id and session are reported until the server disconnects it, also once the other end closed (the
+     * closing state), as on Windows (kernel32:pipe); a local client's process is held as long, so its id cannot be
+     * reused meanwhile, and a bridged client's id is checked against its lease when read */
+    if (status == STATUS_PIPE_DISCONNECTED)
+    {
+        pipe_end->client_pid = 0;
+        pipe_end->client_lease = 0;
+        pipe_end->client_session = PIPE_SESSION_UNKNOWN;
+        if (pipe_end->client_held) release_object( pipe_end->client_held );
+        pipe_end->client_held = NULL;
+    }
 
     pipe_end->state = status == STATUS_PIPE_DISCONNECTED
         ? FILE_PIPE_DISCONNECTED_STATE : FILE_PIPE_CLOSING_STATE;
@@ -580,6 +589,7 @@ static void pipe_end_destroy( struct object *obj )
     if (pipe_end->pipe) release_object( pipe_end->pipe );
     if (pipe_end->client_token) release_object( pipe_end->client_token );
     if (pipe_end->imp_token) release_object( pipe_end->imp_token );
+    if (pipe_end->client_held) release_object( pipe_end->client_held );
     free( pipe_end->bridged_sd );
 }
 
@@ -1470,10 +1480,23 @@ static void pipe_end_get_connection_attribute( struct pipe_end *pipe_end )
     const char *attr = get_req_data();
     data_size_t value_size, attr_size = get_req_data_size();
     process_id_t client_pid = pipe_end->client_pid;
+    /* after DisconnectNamedPipe, as on Windows (kernel32:pipe): the client end answers nothing, the server end (also
+     * a listening one) has no client but still its own id */
+    int disconnected = pipe_end->state == FILE_PIPE_DISCONNECTED_STATE || pipe_end->state == FILE_PIPE_LISTENING_STATE;
     void *value;
 
+    if (disconnected && pipe_end->obj.ops == &pipe_client_ops)
+    {
+        set_error( STATUS_PIPE_DISCONNECTED );
+        return;
+    }
     if (attr_size == sizeof("ClientProcessId") && !memcmp( attr, "ClientProcessId", attr_size ))
     {
+        if (disconnected && pipe_end->obj.ops == &pipe_server_ops)
+        {
+            set_error( STATUS_NOT_FOUND );
+            return;
+        }
         /* a bridged opener's id, once its block went to another server, may name another process: 0 then */
         if (pipe_end->client_lease && !session0_id_lease_current( client_pid, pipe_end->client_lease ))
             client_pid = 0;
@@ -1699,6 +1722,7 @@ static void init_pipe_end( struct pipe_end *pipe_end, struct named_pipe *pipe,
     pipe_end->connection = NULL;
     pipe_end->client_token = NULL;
     pipe_end->client_process = NULL;
+    pipe_end->client_held = NULL;
     pipe_end->client_primary = NULL;
     memset( &pipe_end->client_token_id, 0, sizeof(pipe_end->client_token_id) );
     memset( &pipe_end->client_modified_id, 0, sizeof(pipe_end->client_modified_id) );
@@ -1942,6 +1966,9 @@ static struct object *named_pipe_open_file( struct object *obj, unsigned int acc
         server->pipe_end.imp_token = client->imp_token ? (struct token *)grab_object( client->imp_token ) : NULL;
         server->pipe_end.client_sqos = client->client_sqos;
         server->pipe_end.client_pid = client->client_pid;
+        if (server->pipe_end.client_held) release_object( server->pipe_end.client_held );
+        server->pipe_end.client_held = client->client_process ? (struct process *)grab_object( client->client_process )
+                                                              : NULL;
         server->pipe_end.client_lease = 0;  /* a local client (the instance may have served a bridge before) */
         server->pipe_end.client_session = client->client_session;
         client->server_pid = server->pipe_end.server_pid;
@@ -2858,6 +2885,8 @@ unsigned int pipe_bridge_accept( struct token *token, const WCHAR *name, data_si
        could check (also no stale id of an earlier client) */
     bridge->pipe_end.client_pid = client_pid;
     server->pipe_end.client_pid = client_pid;
+    if (server->pipe_end.client_held) release_object( server->pipe_end.client_held );
+    server->pipe_end.client_held = NULL;  /* the lease guards a bridged id */
     bridge->pipe_end.client_lease = client_pid ? lease : 0;
     server->pipe_end.client_lease = bridge->pipe_end.client_lease;
     bridge->pipe_end.client_session = session > 0 ? session : PIPE_SESSION_UNKNOWN;
