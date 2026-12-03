@@ -2244,9 +2244,10 @@ static void test_SHGetFolderPathAndSubDirA(void)
 static void test_LocalizedNames(void)
 {
     static char cCurrDirA[MAX_PATH];
+    char ini[MAX_PATH + 32], value[32];
     WCHAR cCurrDirW[MAX_PATH], tempbufW[25];
     IShellFolder *IDesktopFolder, *testIShellFolder;
-    ITEMIDLIST *newPIDL;
+    ITEMIDLIST *newPIDL, *renamedPIDL;
     int len;
     HRESULT hr;
     static char resourcefile[MAX_PATH];
@@ -2319,7 +2320,6 @@ static void test_LocalizedNames(void)
 
     hr = StrRetToBufW(&strret, newPIDL, tempbufW, ARRAY_SIZE(tempbufW));
     ok (hr == S_OK, "StrRetToBufW failed! hr = %08lx\n", hr);
-    todo_wine
     ok (!lstrcmpiW(tempbufW, L"Folder Name Resource"), "GetDisplayNameOf returned %s\n", wine_dbgstr_w(tempbufW));
 
     /* parsing name is unchanged */
@@ -2330,6 +2330,25 @@ static void test_LocalizedNames(void)
     ok (hr == S_OK, "StrRetToBufW failed! hr = %08lx\n", hr);
     ok (!lstrcmpiW(tempbufW, foldernameW), "GetDisplayNameOf returned %s\n", wine_dbgstr_w(tempbufW));
 
+    /* renaming sets the localized name; the folder keeps its name */
+    renamedPIDL = NULL;
+    hr = IShellFolder_SetNameOf(testIShellFolder, NULL, newPIDL, L"Renamed", SHGDN_INFOLDER, &renamedPIDL);
+    ok(hr == S_OK, "SetNameOf failed %08lx\n", hr);
+    ok(renamedPIDL != NULL, "SetNameOf returned no pidl\n");
+    ok(GetFileAttributesA(".\\testfolder") != INVALID_FILE_ATTRIBUTES, "the folder was renamed\n");
+    sprintf(ini, "%s\\testfolder\\desktop.ini", cCurrDirA);
+    GetPrivateProfileStringA(".ShellClassInfo", "LocalizedResourceName", "", value, sizeof(value), ini);
+    ok(!strcmp(value, "Renamed"), "LocalizedResourceName is %s\n", value);
+    if (renamedPIDL)
+    {
+        hr = IShellFolder_GetDisplayNameOf(testIShellFolder, renamedPIDL, SHGDN_INFOLDER, &strret);
+        ok(hr == S_OK, "GetDisplayNameOf failed %08lx\n", hr);
+        hr = StrRetToBufW(&strret, renamedPIDL, tempbufW, ARRAY_SIZE(tempbufW));
+        ok(hr == S_OK, "StrRetToBufW failed! hr = %08lx\n", hr);
+        ok(!lstrcmpiW(tempbufW, L"Renamed"), "GetDisplayNameOf returned %s\n", wine_dbgstr_w(tempbufW));
+        ILFree(renamedPIDL);
+    }
+
     IShellFolder_Release(IDesktopFolder);
     IShellFolder_Release(testIShellFolder);
 
@@ -2337,7 +2356,8 @@ static void test_LocalizedNames(void)
 
 cleanup:
     DeleteFileA(".\\testfolder\\desktop.ini");
-    SetFileAttributesA(".\\testfolder", GetFileAttributesA(".\\testfolder")&~FILE_ATTRIBUTE_SYSTEM);
+    /* Windows marks the folder read-only when it writes the desktop.ini */
+    SetFileAttributesA(".\\testfolder", GetFileAttributesA(".\\testfolder")&~(FILE_ATTRIBUTE_SYSTEM|FILE_ATTRIBUTE_READONLY));
     RemoveDirectoryA(".\\testfolder");
 }
 

@@ -892,9 +892,8 @@ IShellFolder_fnGetDisplayNameOf (IShellFolder2 * iface, LPCITEMIDLIST pidl,
         {
             _ILSimpleGetTextW(pidl, pszPath, MAX_PATH);
             /* a folder can be shown by another name: desktop.ini LocalizedResourceName, as Windows does for
-             * "Documents" and the like */
-            if (_ILIsFolder(pidl) && !(GET_SHGDN_FOR(dwFlags) & (SHGDN_FORPARSING | SHGDN_FOREDITING)) &&
-                This->sPathTarget)
+             * "Documents" and the like; it is the editing name too, and renaming it sets it (SetNameOf) */
+            if (_ILIsFolder(pidl) && !(GET_SHGDN_FOR(dwFlags) & SHGDN_FORPARSING) && This->sPathTarget)
             {
                 WCHAR ini[MAX_PATH], raw[MAX_PATH], value[MAX_PATH];
 
@@ -968,6 +967,24 @@ static HRESULT WINAPI IShellFolder_fnSetNameOf (IShellFolder2 * iface,
     lstrcpynW(szSrc, This->sPathTarget, MAX_PATH);
     ptr = PathAddBackslashW (szSrc);
     _ILSimpleGetTextW (pidl, ptr, MAX_PATH + 1 - (ptr - szSrc));
+
+    /* a folder shown by its desktop.ini LocalizedResourceName keeps its name on disk: the new display name becomes
+     * the localized name, also when it was an indirect string (Windows 11, measured); a parsing name renames it */
+    if (bIsFolder && !(dwFlags & SHGDN_FORPARSING))
+    {
+        WCHAR ini[MAX_PATH + 1], raw[MAX_PATH];
+
+        lstrcpynW(ini, szSrc, MAX_PATH);
+        PathAppendW(ini, L"desktop.ini");
+        if (GetPrivateProfileStringW(L".ShellClassInfo", L"LocalizedResourceName", L"", raw, MAX_PATH, ini))
+        {
+            if (!WritePrivateProfileStringW(L".ShellClassInfo", L"LocalizedResourceName", lpName, ini))
+                return HRESULT_FROM_WIN32(GetLastError());
+            SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, szSrc, NULL);
+            if (pPidlOut && !(*pPidlOut = ILClone(pidl))) return E_OUTOFMEMORY;
+            return S_OK;
+        }
+    }
 
     /* build destination path */
     lstrcpynW(szDest, This->sPathTarget, MAX_PATH);
