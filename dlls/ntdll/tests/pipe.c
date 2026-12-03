@@ -1012,16 +1012,18 @@ static void test_filepipeinfo(void)
                        FILE_SHARE_READ|FILE_SHARE_WRITE, FILE_OPEN, 0, NULL, 0 );
     ok(!res, "NtCreateFile returned %lx\n", res);
 
-    test_file_access(hClient, SYNCHRONIZE);
+    /* Windows 11 grants a pipe client FILE_READ_ATTRIBUTES with any open (measured, 2026-12-03), so the pipe
+     * queries succeed; older versions gave SYNCHRONIZE alone and denied them */
+    test_file_access(hClient, SYNCHRONIZE | FILE_READ_ATTRIBUTES);
 
     res = pNtQueryInformationFile(hClient, &iosb, &local_info, sizeof(local_info),
                                   FilePipeLocalInformation);
-    ok(res == STATUS_ACCESS_DENIED,
+    ok(!res || broken(res == STATUS_ACCESS_DENIED),
        "NtQueryInformationFile(FilePipeLocalInformation) returned: %lx\n", res);
 
     res = pNtQueryInformationFile(hClient, &iosb, &local_info, sizeof(local_info),
                                   FilePipeInformation);
-    ok(res == STATUS_ACCESS_DENIED,
+    ok(!res || broken(res == STATUS_ACCESS_DENIED),
        "NtQueryInformationFile(FilePipeInformation) returned: %lx\n", res);
 
     res = pNtQueryInformationFile(hClient, &iosb, &local_info, sizeof(local_info),
@@ -2592,8 +2594,8 @@ static void test_security_info(void)
     client = CreateFileA(PIPENAME, GENERIC_ALL, 0, NULL, OPEN_EXISTING, 0, NULL);
     ok(client != INVALID_HANDLE_VALUE, "CreateFile failed: %lu\n", GetLastError());
 
-    test_group(server, process_group->PrimaryGroup, TRUE);
-    test_group(client, process_group->PrimaryGroup, TRUE);
+    test_group(server, process_group->PrimaryGroup, FALSE);
+    test_group(client, process_group->PrimaryGroup, FALSE);
 
     /* set server group, client changes as well */
     ret = SetSecurityDescriptorGroup(sec_desc, world_sid, FALSE);
