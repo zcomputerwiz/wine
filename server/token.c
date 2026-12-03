@@ -2656,7 +2656,10 @@ static int sid_is_uac_filtered( const struct sid *sid )
 }
 
 /* native filter_token: DISABLE_MAX_PRIVILEGE keeps only SeChangeNotify; LUA_TOKEN: Administrators and the other
- * UAC filtered groups deny-only (the elevation type and label stay: token_make_filtered sets Limited and Medium) */
+ * UAC filtered groups deny-only, Limited, Medium label. Windows 11 keeps an elevated token's type (Full) and High
+ * integrity with LUA_TOKEN and reports it not elevated (measured 2026-12-02); here Limited and Medium stay, because
+ * the elevation gates (the server's token_is_elevated, ntdll's system group and registry virtualization, the
+ * broker) take a Full token for an elevated one */
 static void token_apply_filter( struct token *token, unsigned int flags )
 {
     if (flags & (DISABLE_MAX_PRIVILEGE | LUA_TOKEN)) allocate_luid( &token->modified_id );
@@ -2676,15 +2679,20 @@ static void token_apply_filter( struct token *token, unsigned int flags )
         struct group *group;
         struct sid *owner;
 
+        token->elevation = TokenElevationTypeLimited;
         LIST_FOR_EACH_ENTRY( group, &token->groups, struct group, entry )
         {
             /* deny-only and nothing else, as on Windows (Administrators 0x10 in Windows 11's limited token and in an
              * elevated one filtered with LUA_TOKEN): neither mandatory nor an owner any more */
             if (sid_is_uac_filtered( &group->sid )) group->attrs = SE_GROUP_USE_FOR_DENY_ONLY;
         }
-        /* B134: Administrators, an elevated token's owner, is deny-only now: the user owns; the default DACL, the
-         * elevation type and the integrity stay, as on Windows (Windows 11, an elevated token filtered with
-         * LUA_TOKEN, measured 2026-12-02; the logon's limited token is token_make_filtered) */
+        if (token->integrity_rid > SECURITY_MANDATORY_MEDIUM_RID)
+        {
+            struct sid med_label = { SID_REVISION, 1, SECURITY_MANDATORY_LABEL_AUTHORITY, { SECURITY_MANDATORY_MEDIUM_RID } };
+            token_assign_label( token, &med_label );
+        }
+        /* B134: Administrators, an elevated token's owner, is deny-only now: the user owns and the default DACL
+         * stays, as on Windows (Windows 11, an elevated token filtered with LUA_TOKEN, measured 2026-12-02) */
         if (sid_is_uac_filtered( token->owner ) && (owner = memdup( token->user, sid_len( token->user ))))
         {
             free( token->owner );
@@ -2700,12 +2708,6 @@ void token_make_filtered( struct token *token )
     struct list *cursor, *cursor_next;
 
     token_apply_filter( token, LUA_TOKEN );
-    token->elevation = TokenElevationTypeLimited;
-    if (token->integrity_rid > SECURITY_MANDATORY_MEDIUM_RID)
-    {
-        struct sid med_label = { SID_REVISION, 1, SECURITY_MANDATORY_LABEL_AUTHORITY, { SECURITY_MANDATORY_MEDIUM_RID } };
-        token_assign_label( token, &med_label );
-    }
     LIST_FOR_EACH_SAFE( cursor, cursor_next, &token->privileges )
     {
         struct privilege *privilege = LIST_ENTRY( cursor, struct privilege, entry );
@@ -3108,9 +3110,8 @@ DECL_HANDLER(get_token_info)
            admins group. */
         if (token->elevation == TokenElevationTypeDefault)
             reply->is_elevated = token_sid_present( token, &builtin_admins_sid, FALSE );
-        else  /* a full token filtered with LUA_TOKEN stays Full but is not elevated (Windows 11, B134) */
-            reply->is_elevated = token->elevation == TokenElevationTypeFull &&
-                                 token_sid_present( token, &builtin_admins_sid, FALSE );
+        else
+            reply->is_elevated = token->elevation == TokenElevationTypeFull;
         reply->group_count = list_count( &token->groups );
         reply->privilege_count = list_count( &token->privileges );
         reply->integrity_rid = token->integrity_rid;
