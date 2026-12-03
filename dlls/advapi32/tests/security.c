@@ -7059,7 +7059,7 @@ static void test_system_security_access(void)
 
     /* privilege is checked on access */
     err = GetSecurityInfo( hkey, SE_REGISTRY_KEY, SACL_SECURITY_INFORMATION, NULL, NULL, NULL, &sacl, &sd );
-    todo_wine ok( err == ERROR_PRIVILEGE_NOT_HELD || err == ERROR_ACCESS_DENIED, "got %lu\n", err );
+    ok( err == ERROR_PRIVILEGE_NOT_HELD || err == ERROR_ACCESS_DENIED, "got %lu\n", err );
     if (err == ERROR_SUCCESS)
         LocalFree( sd );
 
@@ -7082,7 +7082,7 @@ static void test_system_security_access(void)
 
     sd = NULL;
     err = GetSecurityInfo( hkey, SE_REGISTRY_KEY, SACL_SECURITY_INFORMATION, NULL, NULL, NULL, &sacl, &sd );
-    todo_wine ok( err == ERROR_SUCCESS, "got %lu\n", err );
+    ok( err == ERROR_SUCCESS, "got %lu\n", err );
     RegCloseKey( hkey );
     LocalFree( sd );
 

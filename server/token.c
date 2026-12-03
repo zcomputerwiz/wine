@@ -1712,6 +1712,14 @@ int token_check_privileges( struct token *token, int all_required, const struct 
         return (enabled_count > 0);
 }
 
+/* SeSecurityPrivilege enabled: what ACCESS_SYSTEM_SECURITY needs on any object */
+static int token_system_security_enabled( struct token *token )
+{
+    const struct luid_attr security_priv = { SeSecurityPrivilege, 0 };
+
+    return token_check_privileges( token, TRUE, &security_priv, 1, NULL );
+}
+
 int token_sid_present( struct token *token, const struct sid *sid, int deny )
 {
     struct group *group;
@@ -1833,6 +1841,16 @@ static unsigned int token_access_check( struct token *token,
         if (priv_count) *priv_count = 0;
         *granted_access = 0;
         *status = STATUS_ACCESS_DENIED;
+        return STATUS_SUCCESS;
+    }
+
+    /* ACCESS_SYSTEM_SECURITY needs SeSecurityPrivilege enabled whatever the DACL, a NULL one too, as on Windows
+     * (advapi32:security, a registry key's SACL); stock Wine granted it with the rest of an unprotected object */
+    if ((desired_access & ACCESS_SYSTEM_SECURITY) && (!dacl_present || !dacl) &&
+        !token_system_security_enabled( token ))
+    {
+        if (priv_count) *priv_count = 0;
+        *status = STATUS_PRIVILEGE_NOT_HELD;
         return STATUS_SUCCESS;
     }
 
@@ -2212,6 +2230,12 @@ int check_object_access(struct token *token, struct object *obj, unsigned int *a
     if (!sd && (sd = pipe_client_sd( obj ))) *access = pipe_client_request( obj, *access, &pipe_instance );
     if (!sd)
     {
+        /* no descriptor grants all but the SACL, which needs the privilege (token_access_check) */
+        if ((*access & ACCESS_SYSTEM_SECURITY) && !token_system_security_enabled( token ))
+        {
+            set_error( STATUS_PRIVILEGE_NOT_HELD );
+            return FALSE;
+        }
         if (*access & MAXIMUM_ALLOWED) *access = mapping.all;
         return TRUE;
     }
