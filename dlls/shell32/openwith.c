@@ -655,6 +655,8 @@ struct open_with_menu *open_with_menu_add(HMENU hmenu, UINT pos, UINT first, con
 
     if (menu->count > 1)
     {
+        MENUITEMINFOW item = { sizeof(item), MIIM_ID | MIIM_SUBMENU | MIIM_STRING };
+
         submenu = CreatePopupMenu();
         for (i = 0; i < menu->count; i++)
             AppendMenuW(submenu, MF_STRING, first + i, app_name(&menu->list.apps[menu->apps[i]]));
@@ -662,7 +664,12 @@ struct open_with_menu *open_with_menu_add(HMENU hmenu, UINT pos, UINT first, con
         LoadStringW(shell32_hInstance, IDS_OPEN_WITH_CHOOSE, text, ARRAY_SIZE(text));
         AppendMenuW(submenu, MF_STRING, first + menu->count, text);
         LoadStringW(shell32_hInstance, IDS_OPEN_WITH, text, ARRAY_SIZE(text));
-        InsertMenuW(hmenu, pos, MF_BYPOSITION | MF_POPUP, (UINT_PTR)submenu, text);
+        /* the submenu's own item takes the id after Choose Program: a context menu's items have ids in the caller's
+         * range, as on Windows (shell32:shlfolder), never the submenu's handle */
+        item.wID = first + menu->count + 1;
+        item.hSubMenu = submenu;
+        item.dwTypeData = text;
+        InsertMenuItemW(hmenu, pos, TRUE, &item);
     }
     else
     {

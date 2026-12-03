@@ -303,14 +303,15 @@ static HRESULT WINAPI ItemMenu_QueryContextMenu(
         if (This->cidl == 1 && !This->open_with && !_ILIsFolder(This->apidl[0]) && get_item_path(This, path))
         {
             This->open_with = open_with_menu_add(hmenu, This->verb_count, idCmdFirst + OPENWITH_ID_OFFSET, path);
-            uIDMax = max(uIDMax, idCmdFirst + OPENWITH_ID_OFFSET + open_with_menu_count(This->open_with));
+            /* its commands and its submenu's own item (open_with_menu_add) */
+            uIDMax = max(uIDMax, idCmdFirst + OPENWITH_ID_OFFSET + open_with_menu_count(This->open_with) + 1);
         }
 
         /* Windows XP: Send To and a separator after the verbs */
         pos = This->verb_count + (This->open_with ? 1 : 0);
         add_send_to_menu(This, hmenu, pos ? pos + 1 : 0, idCmdFirst);
-        if (This->send_to_count)
-            uIDMax = max(uIDMax, idCmdFirst + SENDTO_ID_OFFSET + This->send_to_count);
+        if (This->send_to_count)  /* its commands and its submenu's own item (add_send_to_menu) */
+            uIDMax = max(uIDMax, idCmdFirst + SENDTO_ID_OFFSET + This->send_to_count + 1);
 
         SetMenuDefaultItem(hmenu, 0, MF_BYPOSITION);
 
@@ -573,6 +574,7 @@ static void add_send_to(ContextMenu *This, const WCHAR *text, const WCHAR *path,
 static void add_send_to_menu(ContextMenu *This, HMENU hmenu, UINT pos, UINT first)
 {
     WCHAR path[MAX_PATH], text[MAX_PATH], pattern[MAX_PATH], target[MAX_PATH], drive[] = L"A:\\";
+    MENUITEMINFOW item = { sizeof(item), MIIM_ID | MIIM_SUBMENU | MIIM_STRING };
     WIN32_FIND_DATAW data;
     SHFILEINFOW info;
     HANDLE find;
@@ -630,7 +632,12 @@ static void add_send_to_menu(ContextMenu *This, HMENU hmenu, UINT pos, UINT firs
     for (i = 0; i < This->send_to_count; i++)
         AppendMenuW(submenu, MF_STRING, first + SENDTO_ID_OFFSET + i, This->send_to[i].text);
     LoadStringW(shell32_hInstance, IDS_SEND_TO, text, ARRAY_SIZE(text));
-    InsertMenuW(hmenu, pos, MF_BYPOSITION | MF_POPUP, (UINT_PTR)submenu, text);
+    /* the submenu's own item takes the id after its commands: a context menu's items have ids in the caller's
+     * range, as on Windows (shell32:shlfolder), never the submenu's handle */
+    item.wID = first + SENDTO_ID_OFFSET + This->send_to_count;
+    item.hSubMenu = submenu;
+    item.dwTypeData = text;
+    InsertMenuItemW(hmenu, pos, TRUE, &item);
     InsertMenuW(hmenu, pos + 1, MF_BYPOSITION | MF_SEPARATOR, 0, NULL);
 }
 
