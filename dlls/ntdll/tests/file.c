@@ -5930,6 +5930,42 @@ static void test_query_ea(void)
 #undef EA_BUFFER_SIZE
 }
 
+/* a directory created read-only keeps the attribute and stays writable (Windows 11, 64 and 32 bit) */
+static void test_readonly_directory_create(void)
+{
+    WCHAR path[MAX_PATH], file[MAX_PATH];
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING nameW;
+    IO_STATUS_BLOCK io;
+    HANDLE handle;
+    NTSTATUS status;
+    DWORD attrs;
+
+    GetTempPathW(MAX_PATH, path);
+    lstrcatW(path, L"wine_rocreate");
+    pRtlDosPathNameToNtPathName_U(path, &nameW, NULL, NULL);
+    InitializeObjectAttributes(&attr, &nameW, OBJ_CASE_INSENSITIVE, 0, NULL);
+    status = pNtCreateFile(&handle, GENERIC_READ | SYNCHRONIZE, &attr, &io, NULL,
+                           FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_CREATE,
+                           FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+    pRtlFreeUnicodeString(&nameW);
+    ok(!status, "NtCreateFile failed %#lx\n", status);
+    if (status) return;
+    CloseHandle(handle);
+
+    attrs = GetFileAttributesW(path);
+    ok(attrs == (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN), "attributes %#lx\n", attrs);
+    lstrcpyW(file, path);
+    lstrcatW(file, L"\\f");
+    handle = CreateFileW(file, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    ok(handle != INVALID_HANDLE_VALUE, "CreateFileW in the directory failed %lu\n", GetLastError());
+    if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+
+    SetFileAttributesW(path, FILE_ATTRIBUTE_NORMAL);
+    RemoveDirectoryW(path);
+}
+
 static void test_file_readonly_access(void)
 {
     static const DWORD default_sharing = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
@@ -8685,6 +8721,7 @@ START_TEST(file)
     test_dotfile_file_attributes();
     test_file_mode();
     test_file_readonly_access();
+    test_readonly_directory_create();
     test_query_volume_information_file();
     test_query_attribute_information_file();
     test_ioctl();

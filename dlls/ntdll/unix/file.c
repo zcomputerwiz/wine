@@ -4529,14 +4529,17 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
         }
 
         if (io->Information == FILE_CREATED &&
-            ((attributes & XATTR_ATTRIBS_MASK) || name_hidden))
+            ((attributes & ((options & FILE_DIRECTORY_FILE) ? XATTR_DIR_ATTRIBS_MASK : XATTR_ATTRIBS_MASK)) ||
+             name_hidden))
         {
             int fd, needs_close;
 
-            /* set any DOS extended attributes */
+            /* set any DOS extended attributes; a new directory keeps read-only there (Windows 11: created
+             * read-only, files can still be created in it) */
             if (!server_get_unix_fd( *handle, 0, &fd, &needs_close, NULL, NULL ))
             {
-                if (fd_set_dos_attrib( fd, attributes, TRUE, FALSE ) == -1 && errno != ENOTSUP)
+                if (fd_set_dos_attrib( fd, attributes, TRUE, !!(options & FILE_DIRECTORY_FILE) ) == -1 &&
+                    errno != ENOTSUP)
                     WARN( "Failed to set extended attribute " SAMBA_XATTR_DOS_ATTRIB ". errno %d (%s)",
                           errno, strerror( errno ) );
                 if (needs_close) close( fd );

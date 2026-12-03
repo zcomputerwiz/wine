@@ -572,8 +572,26 @@ static void test_ReadOnlyDirectory(void)
     ok(ret, "SetFileAttributesA failed %lu\n", GetLastError());
     SetLastError(0xdeadbeef);
     ret = RemoveDirectoryA(dir);
-    todo_wine ok(!ret && GetLastError() == ERROR_ACCESS_DENIED, "RemoveDirectoryA returned %d, error %lu\n", ret,
-                 GetLastError());
+    ok(!ret && GetLastError() == ERROR_ACCESS_DENIED, "RemoveDirectoryA returned %d, error %lu\n", ret,
+       GetLastError());
+    SetLastError(0xdeadbeef);
+    handle = CreateFileA(dir, DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    ok(handle == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED,
+       "delete-on-close open returned %p, error %lu\n", handle, GetLastError());
+    if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+
+    /* read-only comes before not empty */
+    handle = CreateFileA(file, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    ok(handle != INVALID_HANDLE_VALUE, "CreateFileA failed %lu\n", GetLastError());
+    CloseHandle(handle);
+    SetLastError(0xdeadbeef);
+    ret = RemoveDirectoryA(dir);
+    ok(!ret && GetLastError() == ERROR_ACCESS_DENIED, "RemoveDirectoryA returned %d, error %lu\n", ret,
+       GetLastError());
+    DeleteFileA(file);
+
+    ok(GetFileAttributesA(dir) != INVALID_FILE_ATTRIBUTES, "directory is gone\n");
     SetFileAttributesA(dir, FILE_ATTRIBUTE_NORMAL);
     RemoveDirectoryA(dir);
 }

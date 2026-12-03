@@ -268,7 +268,7 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
         }
     }
     else if (options & FILE_DIRECTORY_FILE)
-        mode = (attrs & FILE_ATTRIBUTE_READONLY) ? 0555 : 0777;
+        mode = 0777;  /* a directory's read-only attribute goes into the xattr (ntdll); it stays writable, as on Windows */
     else
         mode = (attrs & FILE_ATTRIBUTE_READONLY) ? 0444 : 0666;
 

@@ -1953,6 +1953,8 @@ static int open_file_or_dir( const char *name, unsigned int access, int flags, m
     return fd;
 }
 
+static int dir_is_readonly( int unix_fd );
+
 /* open() wrapper that returns a struct fd with no fd user set */
 struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_name,
                     mode_t *mode, unsigned int access, unsigned int sharing,
@@ -2154,10 +2156,11 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
             goto error;
         }
 
-        /* can't unlink files if we don't have permission to access */
+        /* can't unlink files if we don't have permission to access, nor read-only directories */
         if ((options & FILE_DELETE_ON_CLOSE) &&
             (disposition == FILE_OPEN || disposition == FILE_OVERWRITE) &&
-            !(st.st_mode & (S_IWUSR | S_IWGRP | S_IWOTH)))
+            (!(st.st_mode & (S_IWUSR | S_IWGRP | S_IWOTH)) ||
+             (S_ISDIR( st.st_mode ) && dir_is_readonly( fd->unix_fd ))))
         {
             set_error( STATUS_CANNOT_DELETE );
             goto error;
@@ -2530,6 +2533,20 @@ static int xattr_fget( int filedes, const char *name, void *value, size_t size )
     errno = ENOSYS;
     return -1;
 #endif
+}
+
+/* a directory's read-only attribute, which ntdll keeps in the Samba DOS attribute xattr ("0x<hex>"), not in the
+ * Unix mode: Windows 11 (measured) refuses to delete such a directory and lets files be created in it */
+static int dir_is_readonly( int unix_fd )
+{
+    char data[16], *end;
+    long val;
+    int len = xattr_fget( unix_fd, XATTR_USER_PREFIX "DOSATTRIB", data, sizeof(data) - 1 );
+
+    if (len <= 2 || data[0] != '0' || data[1] != 'x') return 0;
+    data[len] = 0;
+    val = strtol( data, &end, 16 );
+    return !*end && (val & FILE_ATTRIBUTE_READONLY);
 }
 
 static int xattr_fremove( int filedes, const char *name )
@@ -2934,8 +2951,14 @@ static void set_fd_disposition( struct fd *fd, unsigned int flags )
                 return;
             }
         }
-        else if (S_ISDIR( st.st_mode ))  /* can't remove non-empty directories */
+        else if (S_ISDIR( st.st_mode ))  /* can't remove read-only or non-empty directories */
         {
+            /* Windows 11 (measured): read-only first, also for a non-empty directory */
+            if (!(flags & FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE) && dir_is_readonly( fd->unix_fd ))
+            {
+                set_error( STATUS_CANNOT_DELETE );
+                return;
+            }
             switch (is_dir_empty( fd->unix_fd ))
             {
             case -1:
