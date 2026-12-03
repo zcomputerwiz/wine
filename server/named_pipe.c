@@ -1477,7 +1477,10 @@ static void pipe_end_transceive( struct pipe_end *pipe_end, struct async *async 
     set_error( STATUS_PENDING );
 }
 
-static void pipe_end_get_connection_attribute( struct pipe_end *pipe_end )
+/* As on Windows (measured on Windows 11): FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE answers the client's attributes and
+ * FSCTL_PIPE_GET_PIPE_ATTRIBUTE (pipe_attr) the server's; any other name fails with STATUS_NOT_FOUND, a name without
+ * its terminating null with STATUS_INVALID_PARAMETER, a short output buffer with STATUS_BUFFER_TOO_SMALL */
+static void pipe_end_get_connection_attribute( struct pipe_end *pipe_end, int pipe_attr )
 {
     const char *attr = get_req_data();
     data_size_t value_size, attr_size = get_req_data_size();
@@ -1487,12 +1490,17 @@ static void pipe_end_get_connection_attribute( struct pipe_end *pipe_end )
     int disconnected = pipe_end->state == FILE_PIPE_DISCONNECTED_STATE || pipe_end->state == FILE_PIPE_LISTENING_STATE;
     void *value;
 
+    if (!attr_size || attr[attr_size - 1])
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return;
+    }
     if (disconnected && pipe_end->obj.ops == &pipe_client_ops)
     {
         set_error( STATUS_PIPE_DISCONNECTED );
         return;
     }
-    if (attr_size == sizeof("ClientProcessId") && !memcmp( attr, "ClientProcessId", attr_size ))
+    if (!pipe_attr && attr_size == sizeof("ClientProcessId") && !memcmp( attr, "ClientProcessId", attr_size ))
     {
         if (disconnected && pipe_end->obj.ops == &pipe_server_ops)
         {
@@ -1505,12 +1513,12 @@ static void pipe_end_get_connection_attribute( struct pipe_end *pipe_end )
         value = &client_pid;
         value_size = sizeof(client_pid);
     }
-    else if (attr_size == sizeof("ServerProcessId") && !memcmp( attr, "ServerProcessId", attr_size ))
+    else if (pipe_attr && attr_size == sizeof("ServerProcessId") && !memcmp( attr, "ServerProcessId", attr_size ))
     {
         value = &pipe_end->server_pid;
         value_size = sizeof(pipe_end->server_pid);
     }
-    else if (attr_size == sizeof("ClientSessionId") && !memcmp( attr, "ClientSessionId", attr_size ))
+    else if (!pipe_attr && attr_size == sizeof("ClientSessionId") && !memcmp( attr, "ClientSessionId", attr_size ))
     {
         /* an unknown session fails: 0 would be session 0's, the answer a service trusts most */
         if (pipe_end->client_session == PIPE_SESSION_UNKNOWN)
@@ -1521,7 +1529,7 @@ static void pipe_end_get_connection_attribute( struct pipe_end *pipe_end )
         value = &pipe_end->client_session;
         value_size = sizeof(pipe_end->client_session);
     }
-    else if (attr_size == sizeof("ServerSessionId") && !memcmp( attr, "ServerSessionId", attr_size ))
+    else if (pipe_attr && attr_size == sizeof("ServerSessionId") && !memcmp( attr, "ServerSessionId", attr_size ))
     {
         /* the session of the process that created the server end, also after DisconnectNamedPipe on that end */
         if (pipe_end->server_session == PIPE_SESSION_UNKNOWN)
@@ -1534,13 +1542,13 @@ static void pipe_end_get_connection_attribute( struct pipe_end *pipe_end )
     }
     else
     {
-        set_error( STATUS_ILLEGAL_FUNCTION );
+        set_error( STATUS_NOT_FOUND );
         return;
     }
 
     if (get_reply_max_size() < value_size)
     {
-        set_error( STATUS_INFO_LENGTH_MISMATCH );
+        set_error( STATUS_BUFFER_TOO_SMALL );
         return;
     }
 
@@ -1552,7 +1560,8 @@ static void pipe_end_ioctl( struct pipe_end *pipe_end, ioctl_code_t code, struct
     switch(code)
     {
     case FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE:
-        pipe_end_get_connection_attribute( pipe_end );
+    case FSCTL_PIPE_GET_PIPE_ATTRIBUTE:
+        pipe_end_get_connection_attribute( pipe_end, code == FSCTL_PIPE_GET_PIPE_ATTRIBUTE );
         break;
 
     case FSCTL_PIPE_PEEK:

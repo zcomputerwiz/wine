@@ -514,9 +514,10 @@ BOOL WINAPI GetNamedPipeClientProcessId( HANDLE pipe, ULONG *id )
 {
     IO_STATUS_BLOCK iosb;
 
+    /* without a buffer: ERROR_INSUFFICIENT_BUFFER, as on Windows */
     return set_ntstatus( NtFsControlFile( pipe, NULL, NULL, NULL, &iosb,
                                           FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE, (void *)"ClientProcessId",
-                                          sizeof("ClientProcessId"), id, sizeof(*id) ));
+                                          sizeof("ClientProcessId"), id, id ? sizeof(*id) : 0 ));
 }
 
 /***********************************************************************
@@ -526,9 +527,10 @@ BOOL WINAPI GetNamedPipeServerProcessId( HANDLE pipe, ULONG *id )
 {
     IO_STATUS_BLOCK iosb;
 
+    /* a pipe attribute, not a connection one, as on Windows */
     return set_ntstatus( NtFsControlFile( pipe, NULL, NULL, NULL, &iosb,
-                                          FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE, (void *)"ServerProcessId",
-                                          sizeof("ServerProcessId"), id, sizeof(*id) ));
+                                          FSCTL_PIPE_GET_PIPE_ATTRIBUTE, (void *)"ServerProcessId",
+                                          sizeof("ServerProcessId"), id, id ? sizeof(*id) : 0 ));
 }
 
 /***********************************************************************
@@ -553,12 +555,11 @@ BOOL WINAPI GetNamedPipeServerSessionId( HANDLE pipe, ULONG *id )
 {
     IO_STATUS_BLOCK iosb;
 
-    if (!id) return FALSE;
     /* the session of the process that created the server end (WineExplorer: 0 for a pipe of session 0 opened from a
-     * session) */
+     * session); a pipe attribute */
     return set_ntstatus( NtFsControlFile( pipe, NULL, NULL, NULL, &iosb,
-                                          FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE, (void *)"ServerSessionId",
-                                          sizeof("ServerSessionId"), id, sizeof(*id) ));
+                                          FSCTL_PIPE_GET_PIPE_ATTRIBUTE, (void *)"ServerSessionId",
+                                          sizeof("ServerSessionId"), id, id ? sizeof(*id) : 0 ));
 }
 
 /***********************************************************************

@@ -3028,6 +3028,80 @@ static void test_pipe_names(void)
     }
 }
 
+static NTSTATUS get_pipe_attribute( HANDLE pipe, ULONG code, const char *name, ULONG name_size, void *out, ULONG out_size )
+{
+    IO_STATUS_BLOCK io;
+
+    return NtFsControlFile( pipe, NULL, NULL, NULL, &io, code, (void *)name, name_size, out, out_size );
+}
+
+/* the server's attributes are pipe attributes, the client's connection attributes */
+static void test_pipe_attributes(void)
+{
+    static const char server_session[] = "ServerSessionId";
+    HANDLE server, client, ends[2];
+    NTSTATUS status;
+    ULONG value;
+    char short_buf[2];
+    int i;
+
+    create_pipe_pair( &server, &client, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 4096 );
+    ends[0] = server;
+    ends[1] = client;
+    for (i = 0; i < 2; i++)
+    {
+        winetest_push_context( i ? "client" : "server" );
+        value = 0xdeadbeef;
+        status = get_pipe_attribute( ends[i], FSCTL_PIPE_GET_PIPE_ATTRIBUTE, "ServerProcessId",
+                                     sizeof("ServerProcessId"), &value, sizeof(value) );
+        ok( !status, "ServerProcessId: got %#lx\n", status );
+        ok( value == GetCurrentProcessId(), "ServerProcessId: got %lu\n", value );
+        value = 0xdeadbeef;
+        status = get_pipe_attribute( ends[i], FSCTL_PIPE_GET_PIPE_ATTRIBUTE, server_session, sizeof(server_session),
+                                     &value, sizeof(value) );
+        ok( !status, "ServerSessionId: got %#lx\n", status );
+        ok( value == NtCurrentTeb()->Peb->SessionId, "ServerSessionId: got %lu\n", value );
+        value = 0xdeadbeef;
+        status = get_pipe_attribute( ends[i], FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE, "ClientProcessId",
+                                     sizeof("ClientProcessId"), &value, sizeof(value) );
+        ok( !status, "ClientProcessId: got %#lx\n", status );
+        ok( value == GetCurrentProcessId(), "ClientProcessId: got %lu\n", value );
+
+        /* each FSCTL knows only its own names */
+        status = get_pipe_attribute( ends[i], FSCTL_PIPE_GET_PIPE_ATTRIBUTE, "ClientProcessId",
+                                     sizeof("ClientProcessId"), &value, sizeof(value) );
+        ok( status == STATUS_NOT_FOUND, "pipe attribute ClientProcessId: got %#lx\n", status );
+        status = get_pipe_attribute( ends[i], FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE, "ServerProcessId",
+                                     sizeof("ServerProcessId"), &value, sizeof(value) );
+        ok( status == STATUS_NOT_FOUND, "connection attribute ServerProcessId: got %#lx\n", status );
+        status = get_pipe_attribute( ends[i], FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE, server_session,
+                                     sizeof(server_session), &value, sizeof(value) );
+        ok( status == STATUS_NOT_FOUND, "connection attribute ServerSessionId: got %#lx\n", status );
+        status = get_pipe_attribute( ends[i], FSCTL_PIPE_GET_PIPE_ATTRIBUTE, "Bogus", sizeof("Bogus"), &value,
+                                     sizeof(value) );
+        ok( status == STATUS_NOT_FOUND, "pipe attribute Bogus: got %#lx\n", status );
+        status = get_pipe_attribute( ends[i], FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE, "Bogus", sizeof("Bogus"), &value,
+                                     sizeof(value) );
+        ok( status == STATUS_NOT_FOUND, "connection attribute Bogus: got %#lx\n", status );
+
+        /* a short buffer, no buffer, a name without its null, no name */
+        status = get_pipe_attribute( ends[i], FSCTL_PIPE_GET_PIPE_ATTRIBUTE, server_session, sizeof(server_session),
+                                     short_buf, sizeof(short_buf) );
+        ok( status == STATUS_BUFFER_TOO_SMALL, "short buffer: got %#lx\n", status );
+        status = get_pipe_attribute( ends[i], FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE, "ClientProcessId",
+                                     sizeof("ClientProcessId"), NULL, 0 );
+        ok( status == STATUS_BUFFER_TOO_SMALL, "no buffer: got %#lx\n", status );
+        status = get_pipe_attribute( ends[i], FSCTL_PIPE_GET_PIPE_ATTRIBUTE, server_session,
+                                     sizeof(server_session) - 1, &value, sizeof(value) );
+        ok( status == STATUS_INVALID_PARAMETER, "name without null: got %#lx\n", status );
+        status = get_pipe_attribute( ends[i], FSCTL_PIPE_GET_PIPE_ATTRIBUTE, NULL, 0, &value, sizeof(value) );
+        ok( status == STATUS_INVALID_PARAMETER, "no name: got %#lx\n", status );
+        winetest_pop_context();
+    }
+    CloseHandle( client );
+    CloseHandle( server );
+}
+
 static void test_async_cancel_on_handle_close(void)
 {
     static const struct
@@ -3215,6 +3289,7 @@ START_TEST(pipe)
     test_security_info();
     test_empty_name();
     test_pipe_names();
+    test_pipe_attributes();
     test_async_cancel_on_handle_close();
 
     pipe_for_each_state(create_pipe_server, connect_pipe, test_pipe_state);
