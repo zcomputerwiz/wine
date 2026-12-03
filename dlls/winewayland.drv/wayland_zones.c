@@ -202,6 +202,11 @@ static void item_position(void *data, struct xx_zone_item_v1 *item, int32_t x, i
         wayland_win_data_release(win);
         return;
     }
+    /* Not the initial one above: that is a placeholder, and the first request must reach the compositor even when it
+     * asks for the same place (it is what marks the window as placed by Wine). */
+    win->wayland_surface->zone_reported.x = x;
+    win->wayland_surface->zone_reported.y = y;
+    win->wayland_surface->zone_has_reported = TRUE;
     /* Hosted proxies reconcile actual native geometry through the bridge.
      * An older zone placement echo must not undo a newer Win32 move/cancel. */
     if (win->wayland_surface->wex_window && NtUserGetProp(data, WEX_WAYLAND_HOST_PROP))
@@ -278,6 +283,7 @@ void wayland_zone_create_item(struct wayland_surface *surface)
     if (!process_wayland.zone || process_wayland.zone_width < 0 || process_wayland.zone_height < 0) return;
     surface->zone_item = xx_zone_manager_v1_get_zone_item(process_wayland.zone_manager, surface->xdg_toplevel);
     surface->zone_initial_position = TRUE;
+    surface->zone_has_reported = FALSE;
     xx_zone_item_v1_add_listener(surface->zone_item, &item_listener, surface->hwnd);
     xx_zone_v1_add_item(process_wayland.zone, surface->zone_item);
 }
@@ -301,6 +307,17 @@ void wayland_zone_place(struct wayland_surface *surface)
     TRACE("hwnd %p request zone position %d,%d\n", surface->hwnd, point.x, point.y);
     point.x += surface->window_geometry_offset.x - surface->zone_frame.left;
     point.y += surface->window_geometry_offset.y - surface->zone_frame.top;
+    /* Already there, and nothing else asked for since: every Win32 position change and surface reconfigure comes
+     * here, most of them with an unchanged position, and each request costs a round trip and an echo. A newer request
+     * for another place still in flight (the newest request differs) means the report is stale: send. */
+    if (surface->zone_has_reported && surface->zone_reported.x == point.x && surface->zone_reported.y == point.y &&
+        (!surface->zone_request_count ||
+         (surface->zone_requests[surface->zone_request_count - 1].x == point.x &&
+          surface->zone_requests[surface->zone_request_count - 1].y == point.y)))
+    {
+        TRACE("hwnd %p already at zone position %d,%d\n", surface->hwnd, point.x, point.y);
+        return;
+    }
     if (!surface->zone_request_count || surface->zone_requests[surface->zone_request_count - 1].x != point.x ||
         surface->zone_requests[surface->zone_request_count - 1].y != point.y)
     {
