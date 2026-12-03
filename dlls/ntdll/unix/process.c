@@ -474,7 +474,7 @@ static BOOL unix_child_drops_group( HANDLE parent, HANDLE token )
     HANDLE own;
     BOOL keep = FALSE;
 
-    if (!sysrun_client_is_system()) return FALSE;
+    if (!sysrun_client_holds_system()) return FALSE;
     if (token || NtOpenProcessTokenEx( parent ? parent : NtCurrentProcess(), TOKEN_QUERY, 0, &own )) return TRUE;
     SERVER_START_REQ( get_token_info )
     {

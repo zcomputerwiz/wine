@@ -160,6 +160,7 @@ struct token
     unsigned int   link_session;    /* ... for that link's session */
     int            session_system;  /* B132: a session's system role, mapped to its account (token_map_service_user):
                                      * a flag, never a SID, so no ACE matches it; WEX_CALLER_SESSION_SYSTEM says it */
+    int            lua_filtered;    /* filtered with LUA_TOKEN: never TokenIsElevated, whatever its type (Windows 11) */
 };
 
 struct privilege
@@ -179,6 +180,13 @@ struct group
 
 static void token_dump( struct object *obj, int verbose );
 static void token_destroy( struct object *obj );
+
+/* an elevated Full token (TokenIsElevated): a Full one filtered with LUA_TOKEN is not, and gives no more right to
+ * assign or impersonate an elevated token than a limited one (Codex review, round 7) */
+static int token_full_elevated( struct token *token )
+{
+    return token->elevation == TokenElevationTypeFull && !token->lua_filtered;
+}
 static int token_set_sd( struct object *obj, const struct security_descriptor *sd,
                          unsigned int set_info );
 static struct list *token_get_kernel_obj_list( struct object *obj );
@@ -249,7 +257,7 @@ void security_set_thread_token( struct thread *thread, obj_handle_t handle )
             if (had > SecurityIdentification &&
                 (token->integrity_rid > process_token->integrity_rid ||
                  (!token_has_privilege( process_token, SeImpersonatePrivilege ) &&
-                  token->elevation == TokenElevationTypeFull && process_token->elevation != TokenElevationTypeFull)))
+                  token_full_elevated( token ) && !token_full_elevated( process_token ))))
             {
                 struct token *copy = token_duplicate( token, FALSE, SecurityIdentification, NULL, NULL, 0, NULL, 0, FALSE );
 
@@ -679,6 +687,7 @@ static struct token *create_token( unsigned int primary, unsigned int session_id
         token->link_session = 0;
         token->session_system = 0;
         token->user_deny_only = 0;
+        token->lua_filtered = 0;
 
         /* copy user */
         token->user = memdup( user, sid_len( user ));
@@ -838,6 +847,7 @@ struct token *token_duplicate( struct token *src_token, unsigned primary,
                             sid_in_list( src_token->user, remove_groups, remove_group_count );
     token->link_session = src_token->link_session;
     token->session_system = src_token->session_system;
+    token->lua_filtered = src_token->lua_filtered;
 
     /* copy groups */
     LIST_FOR_EACH_ENTRY( group, &src_token->groups, struct group, entry )
@@ -1721,7 +1731,7 @@ unsigned int token_check_assign_primary( struct token *token )
     if (!token->primary && token->impersonation_level < SecurityImpersonation)
         return STATUS_BAD_IMPERSONATION_LEVEL;
     if (is_equal_luid( token->lineage_id, caller->lineage_id ) && token->integrity_rid <= caller->integrity_rid &&
-        !(token->elevation == TokenElevationTypeFull && caller->elevation != TokenElevationTypeFull))
+        !(token_full_elevated( token ) && !token_full_elevated( caller )))
         return STATUS_SUCCESS;
     if (token_has_privilege( caller, SeAssignPrimaryTokenPrivilege ) || token_has_privilege( caller, SeTcbPrivilege ))
         return STATUS_SUCCESS;
@@ -1758,7 +1768,7 @@ int token_impersonation_level( struct token *client, struct token *server )
     /* identity, not access: a deny-only user (B201) is still that user here, as Windows' same-user rule compares the
      * user SIDs; a restriction narrows what the token is granted, not who it is */
     if (equal_sid( client->user, server->user ) && client->integrity_rid <= server->integrity_rid &&
-        !(client->elevation == TokenElevationTypeFull && server->elevation != TokenElevationTypeFull))
+        !(token_full_elevated( client ) && !token_full_elevated( server )))
         return level;
     return level < SecurityIdentification ? level : SecurityIdentification;
 }
@@ -2680,11 +2690,24 @@ static int sid_is_uac_filtered( const struct sid *sid )
     return 0;
 }
 
+/* the privileges a UAC filtered token keeps */
+static int privilege_is_lua( struct luid luid )
+{
+    return is_equal_luid( luid, SeChangeNotifyPrivilege ) || is_equal_luid( luid, SeShutdownPrivilege ) ||
+           is_equal_luid( luid, SeUndockPrivilege ) || is_equal_luid( luid, SeIncreaseWorkingSetPrivilege ) ||
+           is_equal_luid( luid, SeTimeZonePrivilege );
+}
+
 /* native filter_token: DISABLE_MAX_PRIVILEGE keeps only SeChangeNotify; LUA_TOKEN: Administrators and the other
- * UAC filtered groups deny-only, Limited, Medium label. Windows 11 keeps an elevated token's type (Full) and High
- * integrity with LUA_TOKEN and reports it not elevated (measured 2026-12-02); here Limited and Medium stay, because
- * the elevation gates (the server's token_is_elevated, ntdll's system group and registry virtualization, the
- * broker) take a Full token for an elevated one */
+ * UAC filtered groups deny-only and the privileges cut to the filtered five. The type and the integrity stay:
+ * Windows 11 keeps an elevated token Full and High with LUA_TOKEN and reports it not elevated (measured 2026-12-02
+ * and 12-03, 64 and 32 bit), while a token narrowed every other way (Administrators deny-only, restricting SIDs,
+ * DISABLE_MAX_PRIVILEGE, all three, Low) stays elevated: TokenIsElevated is a mark of LUA_TOKEN (lua_filtered), not
+ * of the rights left. The elevation gates read the elevated state, not the type: the server's
+ * token_is_elevated and the system group need Administrators enabled, TokenIsElevated and the assignment and
+ * impersonation gates follow token_full_elevated, CreateProcess asks for elevation by TokenIsElevated; registry virtualization stays off
+ * for a Full token (Windows: virtualization not allowed in such a token), and the broker elevates only a Limited
+ * caller (a filtered Full one is refused: its linked token is the limited one) */
 static void token_apply_filter( struct token *token, unsigned int flags )
 {
     if (flags & (DISABLE_MAX_PRIVILEGE | LUA_TOKEN)) allocate_luid( &token->modified_id );
@@ -2701,20 +2724,21 @@ static void token_apply_filter( struct token *token, unsigned int flags )
 
     if (flags & LUA_TOKEN)
     {
+        struct list *cursor, *cursor_next;
         struct group *group;
         struct sid *owner;
 
-        token->elevation = TokenElevationTypeLimited;
+        token->lua_filtered = 1;
         LIST_FOR_EACH_ENTRY( group, &token->groups, struct group, entry )
         {
             /* deny-only and nothing else, as on Windows (Administrators 0x10 in Windows 11's limited token and in an
              * elevated one filtered with LUA_TOKEN): neither mandatory nor an owner any more */
             if (sid_is_uac_filtered( &group->sid )) group->attrs = SE_GROUP_USE_FOR_DENY_ONLY;
         }
-        if (token->integrity_rid > SECURITY_MANDATORY_MEDIUM_RID)
+        LIST_FOR_EACH_SAFE( cursor, cursor_next, &token->privileges )
         {
-            struct sid med_label = { SID_REVISION, 1, SECURITY_MANDATORY_LABEL_AUTHORITY, { SECURITY_MANDATORY_MEDIUM_RID } };
-            token_assign_label( token, &med_label );
+            struct privilege *privilege = LIST_ENTRY( cursor, struct privilege, entry );
+            if (!privilege_is_lua( privilege->luid )) privilege_remove( privilege );
         }
         /* B134: Administrators, an elevated token's owner, is deny-only now: the user owns and the default DACL
          * stays, as on Windows (Windows 11, an elevated token filtered with LUA_TOKEN, measured 2026-12-02) */
@@ -2733,6 +2757,12 @@ void token_make_filtered( struct token *token )
     struct list *cursor, *cursor_next;
 
     token_apply_filter( token, LUA_TOKEN );
+    token->elevation = TokenElevationTypeLimited;
+    if (token->integrity_rid > SECURITY_MANDATORY_MEDIUM_RID)
+    {
+        struct sid med_label = { SID_REVISION, 1, SECURITY_MANDATORY_LABEL_AUTHORITY, { SECURITY_MANDATORY_MEDIUM_RID } };
+        token_assign_label( token, &med_label );
+    }
     LIST_FOR_EACH_SAFE( cursor, cursor_next, &token->privileges )
     {
         struct privilege *privilege = LIST_ENTRY( cursor, struct privilege, entry );
@@ -2754,6 +2784,7 @@ void token_make_filtered( struct token *token )
 void token_make_full( struct token *token )
 {
     token->elevation = TokenElevationTypeFull;
+    token->lua_filtered = 0;  /* the full token itself, not a filtered copy */
     token_assign_label( token, &high_label_sid );
     token_set_owner_dacl( token, TRUE );  /* B134 */
     allocate_luid( &token->modified_id );
@@ -3136,7 +3167,7 @@ DECL_HANDLER(get_token_info)
         if (token->elevation == TokenElevationTypeDefault)
             reply->is_elevated = token_sid_present( token, &builtin_admins_sid, FALSE );
         else
-            reply->is_elevated = token->elevation == TokenElevationTypeFull;
+            reply->is_elevated = token_full_elevated( token );
         reply->group_count = list_count( &token->groups );
         reply->privilege_count = list_count( &token->privileges );
         reply->integrity_rid = token->integrity_rid;

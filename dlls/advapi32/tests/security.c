@@ -9252,6 +9252,113 @@ static void test_restricted_token_sids(void)
     FreeSid(sid_res);
 }
 
+static DWORD token_integrity(HANDLE token)
+{
+    DWORD buf[(sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE) / sizeof(DWORD)], size;
+    TOKEN_MANDATORY_LABEL *tml = (TOKEN_MANDATORY_LABEL *)buf;
+
+    if (!GetTokenInformation(token, TokenIntegrityLevel, buf, sizeof(buf), &size)) return 0;
+    return *GetSidSubAuthority(tml->Label.Sid, *GetSidSubAuthorityCount(tml->Label.Sid) - 1);
+}
+
+/* LUA_TOKEN keeps the elevation type and the integrity, makes Administrators deny-only, keeps only the filtered
+ * privileges and is never elevated (Windows 11, 64 and 32 bit, an elevated and a limited token) */
+static void check_lua_token(HANDLE base, const char *name)
+{
+    static const char *lua_privs[] = { "SeChangeNotifyPrivilege", "SeShutdownPrivilege", "SeUndockPrivilege",
+                                       "SeIncreaseWorkingSetPrivilege", "SeTimeZonePrivilege" };
+    TOKEN_ELEVATION_TYPE base_type, type;
+    TOKEN_ELEVATION elevation;
+    BYTE buf[4096];
+    TOKEN_PRIVILEGES *privs = (TOKEN_PRIVILEGES *)buf;
+    TOKEN_GROUPS *groups = (TOKEN_GROUPS *)buf;
+    BYTE admins[SECURITY_MAX_SID_SIZE];
+    DWORD size, i, j;
+    HANDLE token;
+    BOOL ret;
+    DWORD base_virt = 0xdeadbeef, virt = 0xdeadbeef, base_integrity, integrity;
+
+    size = sizeof(admins);
+    CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, admins, &size);
+    ret = GetTokenInformation(base, TokenElevationType, &base_type, sizeof(base_type), &size);
+    ok(ret, "%s: GetTokenInformation(TokenElevationType) failed %lu\n", name, GetLastError());
+    if (!ret) return;
+    ret = CreateRestrictedToken(base, LUA_TOKEN, 0, NULL, 0, NULL, 0, NULL, &token);
+    ok(ret, "%s: CreateRestrictedToken failed %lu\n", name, GetLastError());
+    if (!ret) return;
+
+    ret = GetTokenInformation(token, TokenElevationType, &type, sizeof(type), &size);
+    ok(ret, "%s: GetTokenInformation(TokenElevationType) failed %lu\n", name, GetLastError());
+    if (ret) ok(type == base_type, "%s: elevation type %d, expected %d\n", name, type, base_type);
+    base_integrity = token_integrity(base);
+    integrity = token_integrity(token);
+    ok(base_integrity && integrity == base_integrity, "%s: integrity %#lx, expected %#lx\n", name, integrity,
+       base_integrity);
+    ret = GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size);
+    ok(ret, "%s: GetTokenInformation(TokenElevation) failed %lu\n", name, GetLastError());
+    if (ret) ok(!elevation.TokenIsElevated, "%s: filtered token is elevated\n", name);
+    {
+        /* narrowed any other way it keeps the elevated state: DISABLE_MAX_PRIVILEGE leaves one privilege */
+        TOKEN_ELEVATION base_elevation, narrowed_elevation;
+        HANDLE narrowed;
+
+        if (GetTokenInformation(base, TokenElevation, &base_elevation, sizeof(base_elevation), &size) &&
+            CreateRestrictedToken(base, DISABLE_MAX_PRIVILEGE, 0, NULL, 0, NULL, 0, NULL, &narrowed))
+        {
+            ret = GetTokenInformation(narrowed, TokenElevation, &narrowed_elevation, sizeof(narrowed_elevation), &size);
+            ok(ret, "%s: GetTokenInformation(TokenElevation) failed %lu\n", name, GetLastError());
+            if (ret) ok(narrowed_elevation.TokenIsElevated == base_elevation.TokenIsElevated,
+                        "%s: DISABLE_MAX_PRIVILEGE changed TokenIsElevated to %lu\n", name,
+                        narrowed_elevation.TokenIsElevated);
+            CloseHandle(narrowed);
+        }
+    }
+    if (GetTokenInformation(base, TokenVirtualizationAllowed, &base_virt, sizeof(base_virt), &size) &&
+        GetTokenInformation(token, TokenVirtualizationAllowed, &virt, sizeof(virt), &size))
+        ok(virt == base_virt, "%s: virtualization allowed %lu, expected %lu\n", name, virt, base_virt);
+
+    ret = GetTokenInformation(token, TokenPrivileges, buf, sizeof(buf), &size);
+    ok(ret, "%s: GetTokenInformation(TokenPrivileges) failed %lu\n", name, GetLastError());
+    for (i = 0; ret && i < privs->PrivilegeCount; i++)
+    {
+        char priv[64];
+        DWORD len = sizeof(priv);
+
+        if (!LookupPrivilegeNameA(NULL, &privs->Privileges[i].Luid, priv, &len)) strcpy(priv, "?");
+        for (j = 0; j < ARRAY_SIZE(lua_privs); j++) if (!strcmp(priv, lua_privs[j])) break;
+        ok(j < ARRAY_SIZE(lua_privs), "%s: filtered token keeps %s\n", name, priv);
+    }
+
+    ret = GetTokenInformation(token, TokenGroups, buf, sizeof(buf), &size);
+    ok(ret, "%s: GetTokenInformation(TokenGroups) failed %lu\n", name, GetLastError());
+    for (i = 0; ret && i < groups->GroupCount; i++)
+        if (EqualSid(groups->Groups[i].Sid, admins))
+            ok(groups->Groups[i].Attributes == SE_GROUP_USE_FOR_DENY_ONLY, "%s: Administrators %#lx\n", name,
+               groups->Groups[i].Attributes);
+    CloseHandle(token);
+}
+
+static void test_lua_token(void)
+{
+    TOKEN_LINKED_TOKEN linked;
+    HANDLE token;
+    DWORD size;
+
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &token))
+    {
+        skip("OpenProcessToken failed %lu\n", GetLastError());
+        return;
+    }
+    check_lua_token(token, "process");
+    linked.LinkedToken = NULL;
+    if (GetTokenInformation(token, TokenLinkedToken, &linked, sizeof(linked), &size) && linked.LinkedToken)
+    {
+        check_lua_token(linked.LinkedToken, "linked");
+        CloseHandle(linked.LinkedToken);
+    }
+    CloseHandle(token);
+}
+
 static void test_lowbox_token(void)
 {
     HANDLE process_token, lowbox;
@@ -10340,6 +10447,7 @@ START_TEST(security)
     test_NtCreateToken();
     test_token_integrity_level_roundtrip();
     test_restricted_token_sids();
+    test_lua_token();
     test_lowbox_token();
     test_mandatory_integrity_access_check();
     test_restricted_token_access_check();

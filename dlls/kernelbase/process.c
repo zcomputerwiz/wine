@@ -546,10 +546,9 @@ static BOOL is_elevation_required( HANDLE token, const WCHAR *filename )
     if (!GetTokenInformation( token_to_check, TokenElevationType, &elev_type, sizeof(elev_type), &size ))
         return FALSE;
 
-    /* An already elevated token satisfies all elevation requirements: a Full one, and one of the default type
-     * that holds the Administrators group (LocalSystem, the built-in Administrator), as on Windows */
-    if (elev_type == TokenElevationTypeFull)
-        return FALSE;
+    /* An already elevated token satisfies all elevation requirements: an elevated Full one, and one of the default
+     * type that holds the Administrators group (LocalSystem, the built-in Administrator), as on Windows. A Full
+     * token filtered with LUA_TOKEN is not elevated (Windows 11, measured) and asks for elevation. */
     if (GetTokenInformation( token_to_check, TokenElevation, &elevation, sizeof(elevation), &size ) &&
         elevation.TokenIsElevated)
         return FALSE;

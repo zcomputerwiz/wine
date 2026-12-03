@@ -96,6 +96,23 @@ BOOL sysrun_client_is_system(void)
     return gid != (gid_t)-1 && getegid() == gid && getgid() != gid;
 }
 
+/* does this process hold the system group, as its effective or its saved group? Native code may have switched its
+ * effective group to the real one for a while and can switch back; dropping must see the saved one too (Codex
+ * review, round 7) */
+BOOL sysrun_client_holds_system(void)
+{
+    gid_t gid = get_system_gid();
+#ifdef __linux__
+    gid_t rgid, egid, sgid;
+
+    if (gid == (gid_t)-1) return FALSE;
+    if (getresgid( &rgid, &egid, &sgid )) return TRUE;  /* cannot tell: treat as held, so it is dropped */
+    return rgid != gid && (egid == gid || sgid == gid);
+#else
+    return sysrun_client_is_system();
+#endif
+}
+
 /* Can the server be started through the launcher? The configuration is valid, the launcher is installed
  * (root-owned, setgid) and the prefix is the one the launcher serves: the user's own ~/.wine. */
 BOOL sysrun_launcher_usable(void)
@@ -174,13 +191,9 @@ void sysrun_early_init(void)
  * now (and the server ends it once its image is mapped). */
 void sysrun_safe_shell_gate(void)
 {
-    ULONG elevation, len;
-    gid_t gid = getgid();
-
-    if (!NtQueryInformationToken( (HANDLE)~(ULONG_PTR)3 /* the process token */, TokenElevationType, &elevation,
-                                  sizeof(elevation), &len ) && elevation == TokenElevationTypeFull)
-        return;
-    if (setresgid( gid, gid, gid )) _exit( 1 );
+    /* the server's rule for the group (token_keeps_system_group), not the token type: a Full token filtered with
+     * LUA_TOKEN or narrowed otherwise does not keep it (Antigravity review, round 7) */
+    sysrun_drop_group_if_lowered();
 }
 
 /* In the forked child, before the exec of the loader. Returns FALSE if the child must not run. */

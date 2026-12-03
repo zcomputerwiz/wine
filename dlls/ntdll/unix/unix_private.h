@@ -252,6 +252,7 @@ extern NTSTATUS load_start_exe( UNICODE_STRING *nt_name );
 extern ULONG_PTR redirect_arm64ec_rva( void *module, ULONG_PTR rva, const IMAGE_ARM64EC_METADATA *metadata );
 extern void start_server( BOOL debug );
 extern BOOL sysrun_client_is_system(void);
+extern BOOL sysrun_client_holds_system(void);
 extern BOOL sysrun_launcher_usable(void);
 extern int sysrun_spawn( const char *mode, pid_t *pid );
 extern void sysrun_warn_refused( const char *mode );
