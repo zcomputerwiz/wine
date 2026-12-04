@@ -336,6 +336,10 @@ struct wayland_surface
      * compositor reports back that is one of them is the echo of our own request and moves nothing */
     POINT zone_requests[8];
     unsigned int zone_request_count;
+    /* the position the compositor reported last (the zone's own coordinates), echo or its own: a request for that
+     * position, when it is also the newest request, would move nothing and is not sent */
+    POINT zone_reported;
+    BOOL zone_has_reported;
     struct wex_window_v1 *wex_window;
     unsigned int wex_layer, wex_edge, wex_size;
     unsigned int wex_activation_epoch;
