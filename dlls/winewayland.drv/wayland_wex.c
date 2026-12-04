@@ -425,8 +425,28 @@ void wayland_wex_update_hosting(struct wayland_surface *surface)
      * not convert is a bug), the earlier test applies: the client rectangle has not changed since the last request. */
     if (wayland_experimental_dpi() && surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL)
     {
-        /* The DPI scale is not a compositor-driven hint: there is no conversion to wait for, so the wait holds nothing. */
-        surface->wex_scale_wait_since = 0;
+        /* As on Windows the frame is resized for the new DPI (WM_DPICHANGED, the shell's frame). Until then the client
+         * rectangle is the old one, and a request made from it at the new scale resizes the native client by the scale
+         * ratio each time (B231). Wait until the client rectangle changes, at most two seconds. Maximized and
+         * fullscreen windows keep their physical rectangle, so their request is right at once. */
+        BOOL waiting = FALSE;
+
+        if (!(surface->window.state & (WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED | WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN)) &&
+            surface->wex_host_scale > 0 && surface->window.scale != surface->wex_host_scale &&
+            EqualRect(&surface->window.client_rect, &surface->wex_host_client))
+        {
+            DWORD now = NtGetTickCount();
+            if (!surface->wex_scale_wait_since) surface->wex_scale_wait_since = now ? now : 1;
+            if ((DWORD)(now - surface->wex_scale_wait_since) < 2000) waiting = TRUE;
+            else ERR("hwnd %p: the frame was not resized for scale %f in 2 s\n", surface->hwnd, surface->window.scale);
+        }
+        else surface->wex_scale_wait_since = 0;
+        if (waiting)
+        {
+            TRACE("host %p: scale %f -> %f, waiting for the resized frame\n", surface->hwnd,
+                  surface->wex_host_scale, surface->window.scale);
+            return;
+        }
     }
     else if (!(surface->window.state & (WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED | WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN)))
     {
