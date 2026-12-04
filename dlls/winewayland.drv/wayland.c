@@ -30,7 +30,17 @@
 
 #include <stdlib.h>
 
+#include "wine/experimental.h"
+
 WINE_DEFAULT_DEBUG_CHANNEL(waylanddrv);
+
+/* The WINE_EXPERIMENTAL=waylanddpi switch, read once per process into a static. */
+BOOL wayland_experimental_dpi(void)
+{
+    static BOOL enabled = -1;
+    if (enabled == -1) enabled = __wine_experimental_enabled_unix("waylanddpi");
+    return enabled;
+}
 
 struct wayland process_wayland =
 {
