@@ -3917,7 +3917,7 @@ static void map_dpi_winpos( WINDOWPOS *winpos )
     /* A top-level window's position is in screen coordinates: between a per-monitor-aware side (raw pixels) and an
      * unaware or system-aware one, map through the monitor the rectangle is on (rule 11 of WINDOWS_MONITOR_DPI.md),
      * not around (0,0) with the ratio of the monitor the window is leaving. */
-    if (!(get_window_long( winpos->hwnd, GWL_STYLE ) & WS_CHILD) && !dpi_from != to_raw)
+    if (!(get_window_long( winpos->hwnd, GWL_STYLE ) & WS_CHILD) && (!dpi_from) != to_raw)
     {
         if (!dpi_from) rect = map_rect_raw_to_virt( rect, dpi_to );
         else rect = map_rect_virt_to_raw( rect, dpi_from );
