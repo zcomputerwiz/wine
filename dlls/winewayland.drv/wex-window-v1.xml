@@ -29,7 +29,7 @@
     for shell components (taskbars), and activation without tokens.
   </description>
 
-  <interface name="wex_window_manager_v1" version="11">
+  <interface name="wex_window_manager_v1" version="18">
     <description summary="manager interface for privileged window controls">
       Allows obtaining a wex_window_v1 interface for an xdg_toplevel.
       Only advertised to privileged clients on the wex-shell socket.
@@ -75,6 +75,259 @@
       <arg name="id" type="new_id" interface="wex_render_surface_v1"/>
       <arg name="surface" type="object" interface="wl_surface"/>
     </request>
+
+    <enum name="backdrop" since="13">
+      <description summary="material drawn behind a window's translucent parts"/>
+      <entry name="none" value="0"/>
+      <entry name="blur" value="1" summary="blurred view of what is behind (Aero glass)"/>
+      <entry name="acrylic" value="2" summary="stronger blur with a tint"/>
+      <entry name="mica" value="3" summary="blurred desktop wallpaper with a tint"/>
+      <entry name="gradient" value="4" summary="the tint alone, no blur"/>
+    </enum>
+    <enum name="effect_flags" bitfield="true" since="13">
+      <entry name="shadow" value="1" summary="soft shadow outside the window"/>
+      <entry name="dark" value="2" summary="dark default tint"/>
+      <entry name="tint" value="4" summary="the tint argument replaces the default tint"/>
+      <entry name="region" value="8" summary="the backdrop covers the given region only"/>
+      <entry name="class_shadow" value="16" summary="the shadow of a CS_DROPSHADOW window class (XP's: 8 px to the right and below, fading out); a compositor that does not know the bit draws none"/>
+    </enum>
+    <request name="set_effects" since="13">
+      <description summary="set the DWM effects of a window by shared handle">
+        Privileged clients only (the private endpoint). The window is named by
+        the shared handle from wex_window_v1.handle, so the Wine shell can set
+        the effects of any Wine window, not only its own. An unknown or stale
+        handle is a harmless no-op. The request replaces all effects of the
+        window: all-zero arguments clear them.
+
+        corner_radius is clamped to 0..32 like wex_window_v1.set_corner_radius
+        (which stays, for a window's owner). tint is straight (non-premultiplied)
+        0xAARRGGBB, used when the tint flag is set; without the tint flag the
+        compositor uses the default tint of the shared table for that material
+        (wex_material_default_tint in the shell's wexhost.h: Mica and Acrylic have
+        one, light and dark; blur and gradient have none), so an explicit tint with
+        alpha 0 is the material without tint. region is in window
+        logical coordinates (left, top, right, bottom) and used when the region
+        flag is set. The backdrop is drawn behind the window's own pixels, so
+        it shows through only where the window is translucent. Without
+        compositor support for a material (blur, acrylic, mica) the compositor
+        draws the tint alone.
+      </description>
+      <arg name="handle" type="string"/>
+      <arg name="corner_radius" type="uint"/>
+      <arg name="backdrop" type="uint" enum="backdrop"/>
+      <arg name="flags" type="uint" enum="effect_flags"/>
+      <arg name="tint" type="uint"/>
+      <arg name="left" type="int"/><arg name="top" type="int"/>
+      <arg name="right" type="int"/><arg name="bottom" type="int"/>
+    </request>
+
+    <enum name="thumbnail_flags" bitfield="true" since="14">
+      <entry name="visible" value="1"/>
+      <entry name="has_source" value="4" summary="the source rectangle is used, else the whole source window"/>
+    </enum>
+    <request name="set_thumbnails" since="14">
+      <description summary="replace the list of live window thumbnails">
+        Privileged clients only. The compositor draws a scaled live copy of
+        each source window inside its destination window, above the
+        destination's own content (DwmRegisterThumbnail on Windows). The list
+        replaces the previous one; an empty array removes all thumbnails.
+
+        The array holds records of 104 bytes in native byte order:
+          char dest[32]    shared handle of the destination window (no NUL)
+          char src[32]     shared handle of the source window (no NUL)
+          uint32 flags     thumbnail_flags
+          uint32 opacity   0..255
+          int32 dest_rect[4]    left, top, right, bottom in the destination's
+                                logical window coordinates
+          int32 source_rect[4]  left, top, right, bottom in the source's logical
+                                window coordinates (with has_source)
+        Records with an unknown or stale handle, a source equal to its
+        destination, or an empty rectangle are skipped, so the list may refer
+        to windows that are gone. A minimized or hidden source keeps showing
+        its last contents. At most 80 records are used.
+      </description>
+      <arg name="records" type="array"/>
+    </request>
+    <request name="set_peek" since="14">
+      <description summary="hide every window except a target and the windows kept">
+        Privileged clients only (Aero Peek). While a target is set, every
+        window that is neither the target nor in keep (an array of 32 byte
+        shared handles) is not drawn; the target is drawn even when
+        minimized. An empty target handle ends the peek. Stale handles are
+        ignored. The compositor ends the peek when the client disconnects.
+      </description>
+      <arg name="target" type="string"/>
+      <arg name="keep" type="array"/>
+    </request>
+    <event name="frame" since="14">
+      <description summary="a frame was presented">
+        Sent to the manager (privileged clients) for each frame of the primary
+        output, with a counter that increases by one per frame and a
+        CLOCK_MONOTONIC time: the display time of the frame when the output
+        backend reports presentation (the wlr_output present event), else the
+        time of the commit. The shell uses it as the frame clock of DwmFlush.
+      </description>
+      <arg name="frame" type="uint" summary="low 32 bits of the frame counter"/>
+      <arg name="sec_hi" type="uint"/>
+      <arg name="sec_lo" type="uint"/>
+      <arg name="nsec" type="uint"/>
+    </event>
+
+    <enum name="shell_key_modifiers" bitfield="true" since="15">
+      <description summary="modifiers of a shell key combination">
+        The values of the X11 and wlroots modifier masks.
+      </description>
+      <entry name="shift" value="1"/>
+      <entry name="ctrl" value="4"/>
+      <entry name="alt" value="8"/>
+      <entry name="logo" value="64"/>
+    </enum>
+    <request name="set_shell_keys" since="15">
+      <description summary="the key combinations that belong to the shell">
+        Privileged clients only. Replaces the list of key combinations the
+        shell takes from native programs (the Windows key, Ctrl+Esc, Alt+Tab,
+        Alt+F4), as an X11 window manager takes them with passive key grabs.
+
+        While a client that is not connected to the private endpoint has the
+        keyboard and the session is not locked, a press that matches a listed
+        combination goes to this manager as a shell_key event instead of to
+        the client, and so does every key after it until that key is released
+        (with hold_keyboard, until release_keyboard). Clients on the private
+        endpoint, the Wine programs, keep their keys. Modifier state still
+        reaches the focused client through wl_keyboard.modifiers.
+
+        The array holds records of 8 bytes in native byte order:
+          uint32 keysym     the key's keysym without modifiers (level 1)
+          uint32 modifiers  shell_key_modifiers that must be held exactly
+                            (Caps Lock and Num Lock do not count), or
+                            0xffffffff for the key with any modifiers
+        At most 32 records are used. An empty array removes the list; it also
+        ends with this manager object.
+      </description>
+      <arg name="keys" type="array"/>
+    </request>
+    <request name="hold_keyboard" since="15">
+      <description summary="keep sending every key to the shell">
+        While keys go to the shell (after a shell_key press), they go on doing
+        so until release_keyboard, also once the key that started it is
+        released. The shell's Alt+Tab holds the keyboard until Alt is released.
+      </description>
+    </request>
+    <request name="release_keyboard" since="15">
+      <description summary="stop holding the keyboard">
+        Ends hold_keyboard. Keys go to the focused client again once the key
+        that started the sending is no longer down.
+      </description>
+    </request>
+    <event name="shell_key" since="15">
+      <description summary="a key taken from a native program">
+        keysym is the key's keysym without modifiers (level 1), modifiers the
+        shell_key_modifiers held when the key changed state, and state a
+        wl_keyboard.key_state (1 pressed, 0 released).
+      </description>
+      <arg name="keysym" type="uint"/>
+      <arg name="modifiers" type="uint"/>
+      <arg name="state" type="uint"/>
+    </event>
+    <request name="set_material" since="16">
+      <description summary="the luminosity and colour blend of a window's material">
+        Privileged clients only. For the window named by the shared handle
+        (as in set_effects), after set_effects: the backdrop (mica or acrylic,
+        with its blur) is not drawn as a tint over the blurred view but by two
+        blends. First a luminosity blend: the blurred view keeps its hue and
+        saturation and takes the lightness lum_y (0..255) at the weight
+        lum_opacity (0..255, 255 is fully). Then a colour blend: the tint
+        colour of set_effects (its hue and saturation, at the lightness of the
+        result) at the weight tint_alpha (0..255); with a neutral tint that
+        only removes saturation, and its own alpha in set_effects is not used.
+        The luma weights are 0.30, 0.59 and 0.11. set_effects replaces all
+        effects of the window, so it clears the material; blur and gradient
+        backdrops ignore it. An unknown or stale handle is a harmless no-op,
+        and a compositor without this request draws the tint over the blurred
+        view as before.
+      </description>
+      <arg name="handle" type="string"/>
+      <arg name="lum_y" type="uint"/>
+      <arg name="lum_opacity" type="uint"/>
+      <arg name="tint_alpha" type="uint"/>
+    </request>
+    <enum name="error" since="17">
+      <entry name="already_exists" value="0" summary="wl_surface already has a wex_surface_effects_v1 object"/>
+    </enum>
+    <request name="get_surface_effects" since="17">
+      <description summary="create a per-surface effects object for a wl_surface">
+        Privileged clients only (the private endpoint). Creates a role-less
+        extension object controlling per-surface rounded corner clipping and
+        buffer scaling filter mode on any wl_surface, including synchronized
+        wl_subsurfaces and wex_render_surface_v1 surfaces.
+
+        At most one wex_surface_effects_v1 object may exist per wl_surface at
+        a time. Requesting a second one while an existing object is alive
+        raises the already_exists protocol error.
+      </description>
+      <arg name="id" type="new_id" interface="wex_surface_effects_v1"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+  </interface>
+
+  <interface name="wex_surface_effects_v1" version="1">
+    <description summary="role-less per-surface corner clipping and scaling filter">
+      Attaches double-buffered rounded-corner clipping and scaling filter state
+      to any wl_surface without assigning a surface role. State takes effect on
+      the wl_surface's commit (for a synchronized wl_subsurface, when its
+      cached state is applied by the parent's commit).
+
+      If the associated wl_surface is destroyed, all requests on this object
+      other than destroy raise the surface_destroyed protocol error.
+    </description>
+    <enum name="error">
+      <entry name="surface_destroyed" value="0" summary="associated wl_surface was destroyed"/>
+      <entry name="invalid_filter" value="1" summary="set_filter mode is not a filter enum value"/>
+    </enum>
+    <enum name="corner" bitfield="true">
+      <description summary="corners to round, matching SceneFX enum corner_location"/>
+      <entry name="none" value="0"/>
+      <entry name="top_left" value="1"/>
+      <entry name="top_right" value="2"/>
+      <entry name="bottom_right" value="4"/>
+      <entry name="bottom_left" value="8"/>
+      <entry name="all" value="15"/>
+    </enum>
+    <enum name="filter">
+      <description summary="scaling filter mode for the surface buffer"/>
+      <entry name="linear" value="0" summary="bilinear filtering (default)"/>
+      <entry name="nearest" value="1" summary="nearest-neighbour filtering"/>
+    </enum>
+    <request name="destroy" type="destructor">
+      <description summary="destroy the surface effects object">
+        Destroys this object. The associated surface's effects revert to none
+        (no corner clipping and linear filtering) on the surface's next commit.
+        Destroying this object after the associated wl_surface is gone is valid
+        and does not raise surface_destroyed.
+      </description>
+    </request>
+    <request name="set_corner_radius">
+      <description summary="set rounded corner clipping for the surface">
+        Double-buffered state applied on the surface's next wl_surface.commit
+        (or when cached state is applied for a synchronized wl_subsurface).
+        radius is in surface-local logical units; 0 removes corner clipping.
+        corners is a bit mask of corners to round (corner enum); 0 also
+        removes corner clipping. Compositors without rounded-buffer support
+        (e.g. pixman builds) accept the request and ignore it.
+      </description>
+      <arg name="radius" type="uint"/>
+      <arg name="corners" type="uint" enum="corner"/>
+    </request>
+    <request name="set_filter">
+      <description summary="set scaling filter mode for the surface">
+        Double-buffered state applied on the surface's next wl_surface.commit
+        (or when cached state is applied for a synchronized wl_subsurface).
+        mode selects linear (0) or nearest-neighbour (1) filtering when the
+        surface buffer is scaled. Any other mode raises the invalid_filter
+        protocol error.
+      </description>
+      <arg name="mode" type="uint" enum="filter"/>
+    </request>
   </interface>
 
   <interface name="wex_render_surface_v1" version="1">
@@ -92,7 +345,7 @@
     </request>
   </interface>
 
-  <interface name="wex_window_v1" version="11">
+  <interface name="wex_window_v1" version="12">
     <description summary="window controls interface">
       Provides operations for stacking, layering, shell edge reservation,
       and direct activation.
@@ -370,8 +623,18 @@
       <arg name="x" type="int"/><arg name="y" type="int"/>
       <arg name="width" type="int"/><arg name="height" type="int"/>
     </event>
+    <request name="set_corner_radius" since="12">
+      <description summary="set per-surface corner radius for window clipping">
+        Sets the corner radius in pixels used to clip the window's corners
+        when compositing. A radius of 0 disables clipping (sharp corners).
+        The compositor clamps the radius to the range 0..32.
+        Only the client that owns the surface may set its corner radius;
+        requests from unprivileged clients or non-owners are rejected.
+      </description>
+      <arg name="radius" type="uint" summary="corner radius in pixels (0..32)"/>
+    </request>
   </interface>
-  <interface name="wex_foreign_window_v1" version="10">
+  <interface name="wex_foreign_window_v1" version="18">
     <description summary="supplemental native window observation">
       A compositor-generated token identifies a native view for its lifetime,
       across privileged connections. Tokens are never reused for another view.
@@ -422,6 +685,28 @@
         clients keep their original event set and infer no maximum.
       </description>
       <arg name="width" type="int"/><arg name="height" type="int"/>
+    </event>
+    <event name="geometry_source" since="18">
+      <description summary="origin serial and output scale of the following geometry">
+        Sent immediately before every geometry event (so before done) to
+        observers whose resource version is at least 18 (created from a
+        wex_window_manager_v1 bound at version 18 or later). Older observers
+        never receive this event.
+
+        serial is the serial of the hosting group's last configure_foreign
+        (wex_window_v1.configure_foreign / configured_foreign) whose layout this
+        geometry answers, or 0 when the native client changed its geometry on
+        its own (client-side resize, its own set_window_geometry, or a change
+        while not hosted). A client committing a slightly different size in
+        answer to that configure (size snapping) still carries the configure's
+        serial.
+
+        scale is the scale of the output whose logical coordinate space the
+        geometry is in (the output the toplevel is on), in 120ths (120 = 1.0,
+        180 = 1.5).
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="scale" type="uint"/>
     </event>
   </interface>
 </protocol>
