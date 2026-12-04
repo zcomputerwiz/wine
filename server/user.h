@@ -176,6 +176,7 @@ extern int rect_in_region( struct region *region, const struct rectangle *rect )
 /* window functions */
 
 extern struct process *get_top_window_owner( struct desktop *desktop );
+extern void update_window_monitor_dpis( struct winstation *winstation );
 extern void get_virtual_screen_rect( struct desktop *desktop, struct rectangle *rect, int is_raw );
 extern void post_desktop_message( struct desktop *desktop, unsigned int message,
                                   lparam_t wparam, lparam_t lparam );

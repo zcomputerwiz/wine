@@ -634,14 +634,15 @@ DECL_HANDLER(set_winstation_monitors)
     struct winstation *winstation;
     struct desktop *desktop;
     unsigned int size = get_req_data_size();
+    int changed;
 
     if (!(winstation = (struct winstation *)get_handle_obj( current->process, current->process->winstation,
                                                            0, &winstation_ops )))
         return;
 
-    if (req->increment || winstation->monitor_count != size / sizeof(*winstation->monitors) ||
-        !winstation->monitors || memcmp( winstation->monitors, get_req_data(), size ))
-        winstation->monitor_serial++;
+    changed = winstation->monitor_count != size / sizeof(*winstation->monitors) ||
+              !winstation->monitors || memcmp( winstation->monitors, get_req_data(), size );
+    if (req->increment || changed) winstation->monitor_serial++;
 
     free( winstation->monitors );
     winstation->monitors = NULL;
@@ -658,6 +659,8 @@ DECL_HANDLER(set_winstation_monitors)
 
     if (size && (winstation->monitors = memdup( get_req_data(), size )))
         winstation->monitor_count = size / sizeof(*winstation->monitors);
+    /* a monitor's DPI may have changed under standing windows */
+    if (changed && winstation->monitor_count) update_window_monitor_dpis( winstation );
 
     reply->serial = winstation->monitor_serial;
     release_object( winstation );

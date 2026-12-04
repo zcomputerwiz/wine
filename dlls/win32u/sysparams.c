@@ -4985,6 +4985,36 @@ UINT monitor_dpi_from_rect( RECT rect, UINT dpi, struct ratio *scale )
     return ret;
 }
 
+/* monitor_dpi_from_rect for a top-level window: on a tie between the largest parts, the monitor its previous rectangle
+ * was on wins, as on Windows; the server picks the same one (server/window.c set_window_monitor_dpi) */
+UINT monitor_dpi_from_window_rect( RECT rect, const RECT *prev, UINT dpi, struct ratio *scale )
+{
+    struct monitor *monitor, *prev_monitor;
+    RECT monitor_rect, part, prev_part;
+    UINT ret = system_dpi;
+    struct ratio x, y;
+
+    if (!lock_display_devices( FALSE )) return 0;
+    if ((monitor = get_monitor_from_rect( rect, MONITOR_DEFAULTTONEAREST, dpi, MDT_DEFAULT )))
+    {
+        if (prev && (prev_monitor = get_monitor_from_rect( *prev, 0, dpi, MDT_DEFAULT )) && prev_monitor != monitor)
+        {
+            monitor_rect = monitor_get_rect( monitor, dpi, MDT_DEFAULT );
+            intersect_rect( &part, &monitor_rect, &rect );
+            monitor_rect = monitor_get_rect( prev_monitor, dpi, MDT_DEFAULT );
+            if (intersect_rect( &prev_part, &monitor_rect, &rect ) &&
+                (part.right - part.left) * (part.bottom - part.top) ==
+                (prev_part.right - prev_part.left) * (prev_part.bottom - prev_part.top))
+                monitor = prev_monitor;
+        }
+        ret = monitor_get_dpi( monitor, &x, &y );
+        *scale = min_ratio( x, y );
+    }
+    unlock_display_devices();
+
+    return ret;
+}
+
 /* see MonitorFromWindow */
 HMONITOR monitor_from_window( HWND hwnd, UINT flags, UINT dpi )
 {

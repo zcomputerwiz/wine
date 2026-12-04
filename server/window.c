@@ -463,12 +463,28 @@ static void sync_parent_monitor_dpi( struct window *win )
         sync_parent_monitor_dpi( child );
 }
 
-static void set_window_monitor_dpi( struct window *win )
+/* the area of a rectangle on a monitor */
+static unsigned int monitor_overlap( const struct monitor_info *monitor, const struct rectangle *rect )
 {
-    struct monitor_info *info;
+    struct rectangle intersect;
+
+    if (!intersect_rect( &intersect, &monitor->virt, rect )) return 0;
+    return (intersect.right - intersect.left) * (intersect.bottom - intersect.top);
+}
+
+/* A top-level window takes the DPI of the monitor with the largest part of it. On a tie it keeps the monitor its
+ * previous rectangle was on, and a minimized window keeps its DPI, as on Windows (WineExplorer WINDOWS_MONITOR_DPI.md
+ * rule 1). win32u chooses a surface's scale the same way (monitor_dpi_from_window_rect); keep the two in step. */
+static void set_window_monitor_dpi( struct window *win, const struct rectangle *prev )
+{
+    struct monitor_info *info, *prev_info;
     struct window *child;
 
+    if ((win->shared->info.style.ws & WS_MINIMIZE) && win->shared->dpi) return;
     if (!(info = get_monitor_from_rect( win->desktop->winstation, &win->window_rect, false ))) return;
+    if (prev && (prev_info = get_monitor_from_rect( win->desktop->winstation, prev, false )) && prev_info != info &&
+        monitor_overlap( prev_info, &win->window_rect ) == monitor_overlap( info, &win->window_rect ))
+        info = prev_info;
 
     SHARED_WRITE_BEGIN( win->shared, window_shm_t )
     {
@@ -516,7 +532,7 @@ static int set_parent_window( struct window *win, struct window *parent )
         attach_parent_thread( win, true );
         link_window( win, WINPTR_TOP );
 
-        if (is_desktop_window( parent )) set_window_monitor_dpi( win );
+        if (is_desktop_window( parent )) set_window_monitor_dpi( win, NULL );
         else sync_parent_monitor_dpi( win );
 
         if (win->paint_flags & (PAINT_HAS_PIXEL_FORMAT | PAINT_PIXEL_FORMAT_CHILD))
@@ -2074,6 +2090,30 @@ static struct region *expose_window( struct window *win, const struct rectangle 
 }
 
 
+/* The window station's monitors changed: give every top-level window its monitor's DPI again and tell the visible
+ * ones whose DPI changed, which get WM_DPICHANGED as on Windows when a monitor's scale changes (WineExplorer
+ * WINDOWS_MONITOR_DPI.md rule 8). */
+void update_window_monitor_dpis( struct winstation *winstation )
+{
+    struct desktop *desktop;
+    struct window *win;
+
+    LIST_FOR_EACH_ENTRY( desktop, &winstation->desktops, struct desktop, entry )
+    {
+        if (!desktop->top_window) continue;
+        LIST_FOR_EACH_ENTRY( win, &desktop->top_window->children, struct window, entry )
+        {
+            unsigned int old_dpi = win->shared->dpi;
+
+            /* ponytail: a window on a tie keeps the first monitor here, not its old one; track the monitor per
+             * window if a straddling window flips on a live change */
+            set_window_monitor_dpi( win, NULL );
+            if (win->shared->dpi != old_dpi && win->thread && is_visible( win ))
+                post_message( win->handle, WM_WINE_DPICHANGED, old_dpi, 0 );
+        }
+    }
+}
+
 /* set the window and client rectangles, updating the update region if necessary */
 static void set_window_pos( struct window *win, struct window *previous,
                             unsigned int swp_flags, const struct rectangle *window_rect,
@@ -2110,7 +2150,7 @@ static void set_window_pos( struct window *win, struct window *previous,
     SHARED_WRITE_END;
 
     /* update window monitor dpi for toplevel windows */
-    if (is_toplevel( win )) set_window_monitor_dpi( win );
+    if (is_toplevel( win )) set_window_monitor_dpi( win, &old_window_rect );
 
     /* keep children at the same position relative to top right corner when the parent is mirrored */
     if (is_rtl( win ))

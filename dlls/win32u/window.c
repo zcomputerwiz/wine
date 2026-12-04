@@ -2290,7 +2290,12 @@ static struct window_surface *get_window_surface( HWND hwnd, UINT swp_flags, BOO
     is_child = parent && parent != NtUserGetDesktopWindow();
 
     if (is_child) scale = get_win_monitor_scale( parent );
-    else monitor_dpi_from_rect( rects->window, get_thread_dpi(), &scale );
+    else if (!(style & WS_MINIMIZE) || !(scale = get_win_monitor_scale( hwnd )).num)
+    {
+        struct window_rects old_rects;
+        get_window_rects( hwnd, COORDS_PARENT, &old_rects, get_thread_dpi() );
+        monitor_dpi_from_window_rect( rects->window, &old_rects.window, get_thread_dpi(), &scale );
+    }
 
     if (get_window_region( hwnd, FALSE, &shape, &dummy )) shaped = FALSE;
     else if ((shaped = !!shape)) NtGdiDeleteObjectApp( shape );
@@ -2393,10 +2398,12 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
     is_layered = new_surface && new_surface->alpha_mask;
     is_child = toplevel && toplevel != hwnd;
 
-    if (is_child) scale = get_win_monitor_scale( toplevel );
-    else monitor_dpi_from_rect( new_rects->window, dpi, &scale );
-
     get_window_rects( hwnd, COORDS_PARENT, &old_rects, dpi );
+
+    /* a minimized window keeps its scale, as the server keeps its DPI */
+    if (is_child) scale = get_win_monitor_scale( toplevel );
+    else if (!is_iconic( hwnd ) || !(scale = get_win_monitor_scale( hwnd )).num)
+        monitor_dpi_from_window_rect( new_rects->window, &old_rects.window, dpi, &scale );
     if (IsRectEmpty( &valid_rects[0] ) || is_layered) valid_rects = NULL;
 
     if (!(win = get_win_ptr( hwnd )) || win == WND_DESKTOP || win == WND_OTHER_PROCESS) return FALSE;
@@ -4278,13 +4285,48 @@ done:
     return after;
 }
 
+/* After a top-level window's monitor DPI changed, Windows sends WM_DPICHANGED to a per-monitor aware window with its
+ * current top-left and its size scaled to the new DPI. A maximized window keeps its size and its restore size scales
+ * by old/new. DefWindowProc resizes nothing (WineExplorer WINDOWS_MONITOR_DPI.md rules 2, 4-7). */
+void notify_dpi_change( HWND hwnd, UINT old_dpi )
+{
+    UINT new_dpi = get_win_monitor_dpi( hwnd );
+    RECT rect;
+    WND *win;
+
+    if (!old_dpi || !new_dpi || new_dpi == old_dpi) return;
+
+    /* the surface scale and the non-client metrics follow the new DPI; unaware windows are scaled, not told */
+    NtUserSetWindowPos( hwnd, 0, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE );
+    if (!NTUSER_DPI_CONTEXT_IS_MONITOR_AWARE( get_window_dpi_awareness_context( hwnd ) )) return;
+    if (!get_window_rect( hwnd, &rect, new_dpi )) return;
+
+    if (get_window_long( hwnd, GWL_STYLE ) & WS_MAXIMIZE)
+    {
+        if ((win = get_win_ptr( hwnd )) && win != WND_OTHER_PROCESS && win != WND_DESKTOP)
+        {
+            RECT *normal = &win->normal_rect;
+            normal->right = normal->left + muldiv( normal->right - normal->left, old_dpi, new_dpi );
+            normal->bottom = normal->top + muldiv( normal->bottom - normal->top, old_dpi, new_dpi );
+            release_win_ptr( win );
+        }
+    }
+    else
+    {
+        rect.right = rect.left + muldiv( rect.right - rect.left, new_dpi, old_dpi );
+        rect.bottom = rect.top + muldiv( rect.bottom - rect.top, new_dpi, old_dpi );
+    }
+
+    send_message( hwnd, WM_DPICHANGED, MAKEWPARAM( new_dpi, new_dpi ), (LPARAM)&rect );
+}
+
 /* NtUserSetWindowPos implementation */
 BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y )
 {
     RECT valid_rects[2], surface_rect;
     struct window_surface *surface;
     struct window_rects old_rects, new_rects;
-    UINT orig_flags, context;
+    UINT orig_flags, context, old_dpi = 0;
     BOOL ret = FALSE;
 
     orig_flags = winpos->flags;
@@ -4344,6 +4386,9 @@ BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y )
     /* Common operations */
 
     calc_ncsize( winpos, &old_rects, &new_rects, valid_rects, parent_x, parent_y );
+
+    if (NtUserGetAncestor( winpos->hwnd, GA_PARENT ) == get_desktop_window())
+        old_dpi = get_win_monitor_dpi( winpos->hwnd );
 
     surface = get_window_surface( winpos->hwnd, winpos->flags, FALSE, &new_rects, &surface_rect );
     if (!apply_window_pos( winpos->hwnd, winpos->hwndInsertAfter, winpos->flags, surface,
@@ -4416,6 +4461,8 @@ BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y )
 
     if ((winpos->flags & (SWP_NOSIZE|SWP_NOMOVE|SWP_FRAMECHANGED)) != (SWP_NOSIZE|SWP_NOMOVE))
         NtUserNotifyWinEvent( EVENT_OBJECT_LOCATIONCHANGE, winpos->hwnd, OBJID_WINDOW, 0 );
+
+    notify_dpi_change( winpos->hwnd, old_dpi );
 
     ret = TRUE;
 done:
