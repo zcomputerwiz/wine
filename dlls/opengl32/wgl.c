@@ -3263,6 +3263,28 @@ const GLchar * WINAPI wglQueryRendererStringWINE( HDC dc, GLint renderer, GLenum
     return args.ret;
 }
 
+BOOL WINAPI wglSetLayerBuffersWINE( GLuint layer, GLsizei count, const GLuint *textures, GLsizei width, GLsizei height )
+{
+    struct wglSetLayerBuffersWINE_params args =
+    {
+        .teb = NtCurrentTeb(),
+        .layer = layer,
+        .count = count,
+        .width = width,
+        .height = height,
+    };
+    GLuint names[8]; /* win32u's limit, checked before the names are copied and mapped */
+    NTSTATUS status;
+
+    TRACE( "layer %u, count %d, textures %p, width %d, height %d\n", layer, count, textures, width, height );
+
+    if (count <= 0 || count > ARRAY_SIZE(names) || !textures) return FALSE;
+    memcpy( names, textures, count * sizeof(*names) );
+    args.textures = map_context_objects( OBJ_TYPE_TEXTURE, count, names );
+    if ((status = UNIX_CALL( wglSetLayerBuffersWINE, &args ))) WARN( "wglSetLayerBuffersWINE returned %#lx\n", status );
+    return args.ret;
+}
+
 typedef void (WINAPI *gl_debug_message)(GLenum, GLenum, GLuint, GLenum, GLsizei, const GLchar *, const void *);
 
 static NTSTATUS WINAPI call_gl_debug_message_callback( void *args, ULONG size )
