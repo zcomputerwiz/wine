@@ -28648,10 +28648,14 @@ static BOOL WINAPI wglSetLayerAttribsWINE( GLuint layer, const GLint *attribs )
 
 static BOOL WINAPI wglSetLayerBuffersWINE( GLuint layer, GLsizei count, const GLuint *textures, GLsizei width, GLsizei height )
 {
-    struct wglSetLayerBuffersWINE_params args = { .teb = NtCurrentTeb(), .layer = layer, .count = count, .textures = textures, .width = width, .height = height };
+    GLuint textures_buf[64], *textures_tmp;
+    struct wglSetLayerBuffersWINE_params args = { .teb = NtCurrentTeb(), .layer = layer, .count = count, .width = width, .height = height };
     NTSTATUS status;
     TRACE( "layer %d, count %d, textures %p, width %d, height %d\n", layer, count, textures, width, height );
+    textures_tmp = count > 0 ? memdup_objects( count, textures, textures_buf, ARRAY_SIZE(textures_buf) ) : NULL;
+    args.textures = count > 0 ? map_context_objects( OBJ_TYPE_TEXTURE, count, textures_tmp ) : NULL;
     if ((status = UNIX_CALL( wglSetLayerBuffersWINE, &args ))) WARN( "wglSetLayerBuffersWINE returned %#lx\n", status );
+    if (textures_tmp != textures_buf) free( textures_tmp );
     return args.ret;
 }
 
