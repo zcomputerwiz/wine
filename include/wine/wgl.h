@@ -6795,6 +6795,21 @@ typedef unsigned int GLhandleARB;
 #define WGL_GENERIC_ACCELERATION_ARB                                               0x2026
 #define WGL_GREEN_BITS_ARB                                                         0x2017
 #define WGL_GREEN_SHIFT_ARB                                                        0x2018
+#define WGL_LAYER_CORNER_MASK_WINE                                                 0x81AA
+#define WGL_LAYER_CORNER_RADIUS_WINE                                               0x81A9
+#define WGL_LAYER_EFFECTS_WINE                                                     0x81AE
+#define WGL_LAYER_FILTER_WINE                                                      0x81AB
+#define WGL_LAYER_HEIGHT_WINE                                                      0x81A3
+#define WGL_LAYER_OPACITY_WINE                                                     0x81A8
+#define WGL_LAYER_PRESENTED_BUFFER_WINE                                            0x81AD
+#define WGL_LAYER_SOURCE_HEIGHT_WINE                                               0x81A7
+#define WGL_LAYER_SOURCE_WIDTH_WINE                                                0x81A6
+#define WGL_LAYER_SOURCE_X_WINE                                                    0x81A4
+#define WGL_LAYER_SOURCE_Y_WINE                                                    0x81A5
+#define WGL_LAYER_WIDTH_WINE                                                       0x81A2
+#define WGL_LAYER_X_WINE                                                           0x81A0
+#define WGL_LAYER_Y_WINE                                                           0x81A1
+#define WGL_LAYER_Z_ORDER_WINE                                                     0x81AC
 #define WGL_LOSE_CONTEXT_ON_RESET_ARB                                              0x8252
 #define WGL_MAX_PBUFFER_HEIGHT_ARB                                                 0x2030
 #define WGL_MAX_PBUFFER_PIXELS_ARB                                                 0x202E
@@ -10715,8 +10730,11 @@ typedef void       (GLAPIENTRY *PFN_glWriteMaskEXT)( GLuint res, GLuint in, GLen
 typedef void *     (GLAPIENTRY *PFN_wglAllocateMemoryNV)( GLsizei size, GLfloat readfreq, GLfloat writefreq, GLfloat priority );
 typedef BOOL       (GLAPIENTRY *PFN_wglBindTexImageARB)( HPBUFFERARB hPbuffer, int iBuffer );
 typedef BOOL       (GLAPIENTRY *PFN_wglChoosePixelFormatARB)( HDC hdc, const int *piAttribIList, const FLOAT *pfAttribFList, UINT nMaxFormats, int *piFormats, UINT *nNumFormats );
+typedef BOOL       (GLAPIENTRY *PFN_wglCommitLayersWINE)( HDC hdc );
 typedef HGLRC      (GLAPIENTRY *PFN_wglCreateContextAttribsARB)( HDC hDC, HGLRC hShareContext, const int *attribList );
+typedef GLuint     (GLAPIENTRY *PFN_wglCreateLayerWINE)( HDC hdc );
 typedef HPBUFFERARB (GLAPIENTRY *PFN_wglCreatePbufferARB)( HDC hDC, int iPixelFormat, int iWidth, int iHeight, const int *piAttribList );
+typedef BOOL       (GLAPIENTRY *PFN_wglDestroyLayerWINE)( GLuint layer );
 typedef BOOL       (GLAPIENTRY *PFN_wglDestroyPbufferARB)( HPBUFFERARB hPbuffer );
 typedef void       (GLAPIENTRY *PFN_wglFreeMemoryNV)( void *pointer );
 typedef HDC        (GLAPIENTRY *PFN_wglGetCurrentReadDCARB)(void);
@@ -10729,13 +10747,17 @@ typedef int        (GLAPIENTRY *PFN_wglGetSwapIntervalEXT)(void);
 typedef BOOL       (GLAPIENTRY *PFN_wglMakeContextCurrentARB)( HDC hDrawDC, HDC hReadDC, HGLRC hglrc );
 typedef BOOL       (GLAPIENTRY *PFN_wglQueryCurrentRendererIntegerWINE)( GLenum attribute, GLuint *value );
 typedef const GLchar * (GLAPIENTRY *PFN_wglQueryCurrentRendererStringWINE)( GLenum attribute );
+typedef BOOL       (GLAPIENTRY *PFN_wglQueryLayerWINE)( GLuint layer, GLenum attribute, GLint *value );
 typedef BOOL       (GLAPIENTRY *PFN_wglQueryPbufferARB)( HPBUFFERARB hPbuffer, int iAttribute, int *piValue );
 typedef BOOL       (GLAPIENTRY *PFN_wglQueryRendererIntegerWINE)( HDC dc, GLint renderer, GLenum attribute, GLuint *value );
 typedef const GLchar * (GLAPIENTRY *PFN_wglQueryRendererStringWINE)( HDC dc, GLint renderer, GLenum attribute );
 typedef int        (GLAPIENTRY *PFN_wglReleasePbufferDCARB)( HPBUFFERARB hPbuffer, HDC hDC );
 typedef BOOL       (GLAPIENTRY *PFN_wglReleaseTexImageARB)( HPBUFFERARB hPbuffer, int iBuffer );
+typedef BOOL       (GLAPIENTRY *PFN_wglSetLayerAttribsWINE)( GLuint layer, const GLint *attribs );
+typedef BOOL       (GLAPIENTRY *PFN_wglSetLayerBuffersWINE)( GLuint layer, GLsizei count, const GLuint *textures, GLsizei width, GLsizei height );
 typedef BOOL       (GLAPIENTRY *PFN_wglSetPbufferAttribARB)( HPBUFFERARB hPbuffer, const int *piAttribList );
 typedef BOOL       (GLAPIENTRY *PFN_wglSetPixelFormatWINE)( HDC hdc, int format );
+typedef BOOL       (GLAPIENTRY *PFN_wglShowLayerBufferWINE)( GLuint layer, GLint index );
 typedef BOOL       (GLAPIENTRY *PFN_wglSwapIntervalEXT)( int interval );
 
 #define ALL_WGL_EXTS \
@@ -10774,6 +10796,7 @@ typedef BOOL       (GLAPIENTRY *PFN_wglSwapIntervalEXT)( int interval );
     USE_GL_EXT(WGL_NV_render_depth_texture) \
     USE_GL_EXT(WGL_NV_render_texture_rectangle) \
     USE_GL_EXT(WGL_NV_vertex_array_range) \
+    USE_GL_EXT(WGL_WINE_layer) \
     USE_GL_EXT(WGL_WINE_pixel_format_passthrough) \
     USE_GL_EXT(WGL_WINE_query_renderer)
 #define MIN_WGL_EXTENSION WGL_3DFX_multisample
@@ -10809,8 +10832,11 @@ typedef BOOL       (GLAPIENTRY *PFN_wglSwapIntervalEXT)( int interval );
     USE_GL_FUNC(wglAllocateMemoryNV) \
     USE_GL_FUNC(wglBindTexImageARB) \
     USE_GL_FUNC(wglChoosePixelFormatARB) \
+    USE_GL_FUNC(wglCommitLayersWINE) \
     USE_GL_FUNC(wglCreateContextAttribsARB) \
+    USE_GL_FUNC(wglCreateLayerWINE) \
     USE_GL_FUNC(wglCreatePbufferARB) \
+    USE_GL_FUNC(wglDestroyLayerWINE) \
     USE_GL_FUNC(wglDestroyPbufferARB) \
     USE_GL_FUNC(wglFreeMemoryNV) \
     USE_GL_FUNC(wglGetCurrentReadDCARB) \
@@ -10823,13 +10849,17 @@ typedef BOOL       (GLAPIENTRY *PFN_wglSwapIntervalEXT)( int interval );
     USE_GL_FUNC(wglMakeContextCurrentARB) \
     USE_GL_FUNC(wglQueryCurrentRendererIntegerWINE) \
     USE_GL_FUNC(wglQueryCurrentRendererStringWINE) \
+    USE_GL_FUNC(wglQueryLayerWINE) \
     USE_GL_FUNC(wglQueryPbufferARB) \
     USE_GL_FUNC(wglQueryRendererIntegerWINE) \
     USE_GL_FUNC(wglQueryRendererStringWINE) \
     USE_GL_FUNC(wglReleasePbufferDCARB) \
     USE_GL_FUNC(wglReleaseTexImageARB) \
+    USE_GL_FUNC(wglSetLayerAttribsWINE) \
+    USE_GL_FUNC(wglSetLayerBuffersWINE) \
     USE_GL_FUNC(wglSetPbufferAttribARB) \
     USE_GL_FUNC(wglSetPixelFormatWINE) \
+    USE_GL_FUNC(wglShowLayerBufferWINE) \
     USE_GL_FUNC(wglSwapIntervalEXT)
 
 #define ALL_EGL_EXTS \

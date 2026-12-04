@@ -28526,6 +28526,33 @@ static BOOL WINAPI wglBindTexImageARB( HPBUFFERARB hPbuffer, int iBuffer )
     return args.ret;
 }
 
+static BOOL WINAPI wglCommitLayersWINE( HDC hdc )
+{
+    struct wglCommitLayersWINE_params args = { .teb = NtCurrentTeb(), .hdc = hdc };
+    NTSTATUS status;
+    TRACE( "hdc %p\n", hdc );
+    if ((status = UNIX_CALL( wglCommitLayersWINE, &args ))) WARN( "wglCommitLayersWINE returned %#lx\n", status );
+    return args.ret;
+}
+
+static GLuint WINAPI wglCreateLayerWINE( HDC hdc )
+{
+    struct wglCreateLayerWINE_params args = { .teb = NtCurrentTeb(), .hdc = hdc };
+    NTSTATUS status;
+    TRACE( "hdc %p\n", hdc );
+    if ((status = UNIX_CALL( wglCreateLayerWINE, &args ))) WARN( "wglCreateLayerWINE returned %#lx\n", status );
+    return args.ret;
+}
+
+static BOOL WINAPI wglDestroyLayerWINE( GLuint layer )
+{
+    struct wglDestroyLayerWINE_params args = { .teb = NtCurrentTeb(), .layer = layer };
+    NTSTATUS status;
+    TRACE( "layer %d\n", layer );
+    if ((status = UNIX_CALL( wglDestroyLayerWINE, &args ))) WARN( "wglDestroyLayerWINE returned %#lx\n", status );
+    return args.ret;
+}
+
 static void WINAPI wglFreeMemoryNV( void *pointer )
 {
     struct wglFreeMemoryNV_params args = { .teb = NtCurrentTeb(), .pointer = pointer };
@@ -28559,6 +28586,15 @@ static BOOL WINAPI wglQueryCurrentRendererIntegerWINE( GLenum attribute, GLuint 
     NTSTATUS status;
     TRACE( "attribute %d, value %p\n", attribute, value );
     if ((status = UNIX_CALL( wglQueryCurrentRendererIntegerWINE, &args ))) WARN( "wglQueryCurrentRendererIntegerWINE returned %#lx\n", status );
+    return args.ret;
+}
+
+static BOOL WINAPI wglQueryLayerWINE( GLuint layer, GLenum attribute, GLint *value )
+{
+    struct wglQueryLayerWINE_params args = { .teb = NtCurrentTeb(), .layer = layer, .attribute = attribute, .value = value };
+    NTSTATUS status;
+    TRACE( "layer %d, attribute %d, value %p\n", layer, attribute, value );
+    if ((status = UNIX_CALL( wglQueryLayerWINE, &args ))) WARN( "wglQueryLayerWINE returned %#lx\n", status );
     return args.ret;
 }
 
@@ -28601,6 +28637,24 @@ static BOOL WINAPI wglReleaseTexImageARB( HPBUFFERARB hPbuffer, int iBuffer )
     return args.ret;
 }
 
+static BOOL WINAPI wglSetLayerAttribsWINE( GLuint layer, const GLint *attribs )
+{
+    struct wglSetLayerAttribsWINE_params args = { .teb = NtCurrentTeb(), .layer = layer, .attribs = attribs };
+    NTSTATUS status;
+    TRACE( "layer %d, attribs %p\n", layer, attribs );
+    if ((status = UNIX_CALL( wglSetLayerAttribsWINE, &args ))) WARN( "wglSetLayerAttribsWINE returned %#lx\n", status );
+    return args.ret;
+}
+
+static BOOL WINAPI wglSetLayerBuffersWINE( GLuint layer, GLsizei count, const GLuint *textures, GLsizei width, GLsizei height )
+{
+    struct wglSetLayerBuffersWINE_params args = { .teb = NtCurrentTeb(), .layer = layer, .count = count, .textures = textures, .width = width, .height = height };
+    NTSTATUS status;
+    TRACE( "layer %d, count %d, textures %p, width %d, height %d\n", layer, count, textures, width, height );
+    if ((status = UNIX_CALL( wglSetLayerBuffersWINE, &args ))) WARN( "wglSetLayerBuffersWINE returned %#lx\n", status );
+    return args.ret;
+}
+
 static BOOL WINAPI wglSetPbufferAttribARB( HPBUFFERARB hPbuffer, const int *piAttribList )
 {
     struct wglSetPbufferAttribARB_params args = { .teb = NtCurrentTeb(), .piAttribList = piAttribList };
@@ -28617,6 +28671,15 @@ static BOOL WINAPI wglSetPixelFormatWINE( HDC hdc, int format )
     NTSTATUS status;
     TRACE( "hdc %p, format %d\n", hdc, format );
     if ((status = UNIX_CALL( wglSetPixelFormatWINE, &args ))) WARN( "wglSetPixelFormatWINE returned %#lx\n", status );
+    return args.ret;
+}
+
+static BOOL WINAPI wglShowLayerBufferWINE( GLuint layer, GLint index )
+{
+    struct wglShowLayerBufferWINE_params args = { .teb = NtCurrentTeb(), .layer = layer, .index = index };
+    NTSTATUS status;
+    TRACE( "layer %d, index %d\n", layer, index );
+    if ((status = UNIX_CALL( wglShowLayerBufferWINE, &args ))) WARN( "wglShowLayerBufferWINE returned %#lx\n", status );
     return args.ret;
 }
 
@@ -31365,8 +31428,11 @@ const void *extension_procs[] =
     wglAllocateMemoryNV,
     wglBindTexImageARB,
     wglChoosePixelFormatARB,
+    wglCommitLayersWINE,
     wglCreateContextAttribsARB,
+    wglCreateLayerWINE,
     wglCreatePbufferARB,
+    wglDestroyLayerWINE,
     wglDestroyPbufferARB,
     wglFreeMemoryNV,
     wglGetCurrentReadDCARB,
@@ -31379,13 +31445,17 @@ const void *extension_procs[] =
     wglMakeContextCurrentARB,
     wglQueryCurrentRendererIntegerWINE,
     wglQueryCurrentRendererStringWINE,
+    wglQueryLayerWINE,
     wglQueryPbufferARB,
     wglQueryRendererIntegerWINE,
     wglQueryRendererStringWINE,
     wglReleasePbufferDCARB,
     wglReleaseTexImageARB,
+    wglSetLayerAttribsWINE,
+    wglSetLayerBuffersWINE,
     wglSetPbufferAttribARB,
     wglSetPixelFormatWINE,
+    wglShowLayerBufferWINE,
     wglSwapIntervalEXT,
 };
 const struct registry_entry extension_registry[] =
@@ -34124,8 +34194,11 @@ const struct registry_entry extension_registry[] =
     { "wglAllocateMemoryNV", wglAllocateMemoryNV, 0, 0, { WGL_NV_vertex_array_range, GL_EXTENSION_COUNT }},
     { "wglBindTexImageARB", wglBindTexImageARB, 0, 0, { WGL_ARB_render_texture, GL_EXTENSION_COUNT }},
     { "wglChoosePixelFormatARB", wglChoosePixelFormatARB, 0, 0, { WGL_ARB_pixel_format, GL_EXTENSION_COUNT }},
+    { "wglCommitLayersWINE", wglCommitLayersWINE, 0, 0, { WGL_WINE_layer, GL_EXTENSION_COUNT }},
     { "wglCreateContextAttribsARB", wglCreateContextAttribsARB, 0, 0, { WGL_ARB_create_context, GL_EXTENSION_COUNT }},
+    { "wglCreateLayerWINE", wglCreateLayerWINE, 0, 0, { WGL_WINE_layer, GL_EXTENSION_COUNT }},
     { "wglCreatePbufferARB", wglCreatePbufferARB, 0, 0, { WGL_ARB_pbuffer, GL_EXTENSION_COUNT }},
+    { "wglDestroyLayerWINE", wglDestroyLayerWINE, 0, 0, { WGL_WINE_layer, GL_EXTENSION_COUNT }},
     { "wglDestroyPbufferARB", wglDestroyPbufferARB, 0, 0, { WGL_ARB_pbuffer, GL_EXTENSION_COUNT }},
     { "wglFreeMemoryNV", wglFreeMemoryNV, 0, 0, { WGL_NV_vertex_array_range, GL_EXTENSION_COUNT }},
     { "wglGetCurrentReadDCARB", wglGetCurrentReadDCARB, 0, 0, { WGL_ARB_make_current_read, GL_EXTENSION_COUNT }},
@@ -34138,13 +34211,17 @@ const struct registry_entry extension_registry[] =
     { "wglMakeContextCurrentARB", wglMakeContextCurrentARB, 0, 0, { WGL_ARB_make_current_read, GL_EXTENSION_COUNT }},
     { "wglQueryCurrentRendererIntegerWINE", wglQueryCurrentRendererIntegerWINE, 0, 0, { WGL_WINE_query_renderer, GL_EXTENSION_COUNT }},
     { "wglQueryCurrentRendererStringWINE", wglQueryCurrentRendererStringWINE, 0, 0, { WGL_WINE_query_renderer, GL_EXTENSION_COUNT }},
+    { "wglQueryLayerWINE", wglQueryLayerWINE, 0, 0, { WGL_WINE_layer, GL_EXTENSION_COUNT }},
     { "wglQueryPbufferARB", wglQueryPbufferARB, 0, 0, { WGL_ARB_pbuffer, GL_EXTENSION_COUNT }},
     { "wglQueryRendererIntegerWINE", wglQueryRendererIntegerWINE, 0, 0, { WGL_WINE_query_renderer, GL_EXTENSION_COUNT }},
     { "wglQueryRendererStringWINE", wglQueryRendererStringWINE, 0, 0, { WGL_WINE_query_renderer, GL_EXTENSION_COUNT }},
     { "wglReleasePbufferDCARB", wglReleasePbufferDCARB, 0, 0, { WGL_ARB_pbuffer, GL_EXTENSION_COUNT }},
     { "wglReleaseTexImageARB", wglReleaseTexImageARB, 0, 0, { WGL_ARB_render_texture, GL_EXTENSION_COUNT }},
+    { "wglSetLayerAttribsWINE", wglSetLayerAttribsWINE, 0, 0, { WGL_WINE_layer, GL_EXTENSION_COUNT }},
+    { "wglSetLayerBuffersWINE", wglSetLayerBuffersWINE, 0, 0, { WGL_WINE_layer, GL_EXTENSION_COUNT }},
     { "wglSetPbufferAttribARB", wglSetPbufferAttribARB, 0, 0, { WGL_ARB_render_texture, GL_EXTENSION_COUNT }},
     { "wglSetPixelFormatWINE", wglSetPixelFormatWINE, 0, 0, { WGL_WINE_pixel_format_passthrough, GL_EXTENSION_COUNT }},
+    { "wglShowLayerBufferWINE", wglShowLayerBufferWINE, 0, 0, { WGL_WINE_layer, GL_EXTENSION_COUNT }},
     { "wglSwapIntervalEXT", wglSwapIntervalEXT, 0, 0, { WGL_EXT_swap_control, GL_EXTENSION_COUNT }},
 };
 

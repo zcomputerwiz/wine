@@ -1667,44 +1667,56 @@ static void egldrv_pbuffer_destroy( struct opengl_drawable *drawable )
     TRACE( "%s\n", debugstr_opengl_drawable( drawable ) );
 }
 
-static D3DKMT_HANDLE egldrv_texture_export( GLuint texture, D3DKMT_HANDLE *global )
+/* export a texture of the current context as a single plane dmabuf, returns its fd or -1 */
+static int egl_texture_export_dma_buf( GLuint texture, struct fd_desc *desc )
 {
     const struct opengl_funcs *funcs = &display_funcs;
     const struct egl_platform *egl = &display_egl;
     struct opengl_context *context = NtCurrentTeb()->glReserved2;
-    struct fd_desc desc = { .type = FD_DMA_BUF };
-    D3DKMT_HANDLE local = 0;
     int fd = -1, planes = 0;
     EGLImage *image;
 
-    TRACE( "texture %u, global %p\n", texture, global );
+    memset( desc, 0, sizeof(*desc) );
+    desc->type = FD_DMA_BUF;
 
     if (!egl->extensions[EGL_KHR_gl_texture_2D_image] || !egl->extensions[EGL_MESA_image_dma_buf_export])
     {
         static UINT once;
         if (!once++) FIXME( "Missing EGL_KHR_gl_texture_2D_image or EGL_MESA_image_dma_buf_export extensions\n" );
-        return 0;
+        return -1;
     }
+    if (!context) return -1;
 
     if (!(image = funcs->p_eglCreateImage( egl->display, context->host_context, EGL_GL_TEXTURE_2D, (EGLClientBuffer)(uintptr_t)texture, NULL ))) goto failed;
-    if (!funcs->p_eglExportDMABUFImageQueryMESA( egl->display, image, &desc.format, &planes, &desc.dma_buf.modifier ) || planes != 1) goto failed;
-    if (!funcs->p_eglExportDMABUFImageMESA( egl->display, image, &fd, &desc.dma_buf.stride, &desc.dma_buf.offset )) goto failed;
+    if (!funcs->p_eglExportDMABUFImageQueryMESA( egl->display, image, &desc->format, &planes, &desc->dma_buf.modifier ) || planes != 1) goto failed;
+    if (!funcs->p_eglExportDMABUFImageMESA( egl->display, image, &fd, &desc->dma_buf.stride, &desc->dma_buf.offset )) goto failed;
     TRACE( "Exported texture %u as image %p fd %d stride %d offset %d fourcc %s modifier %#jx\n", texture, image, fd,
-           desc.dma_buf.stride, desc.dma_buf.offset, debugstr_fourcc(desc.format), (intmax_t)desc.dma_buf.modifier );
-
-    local = d3dkmt_create_resource( fd, desc, global );
+           desc->dma_buf.stride, desc->dma_buf.offset, debugstr_fourcc(desc->format), (intmax_t)desc->dma_buf.modifier );
     funcs->p_eglDestroyImage( egl->display, image );
-    close( fd );
-
-    TRACE( "Exported texture %u into d3dkmt local/global %#x/%#x\n", texture, local, *global );
-    return local;
+    return fd;
 
 failed:
     if (planes > 1) FIXME( "Unsupported plane count %u\n", planes );
     WARN( "Failed to export texture %u\n", texture );
     if (image) funcs->p_eglDestroyImage( egl->display, image );
     close( fd );
-    return 0;
+    return -1;
+}
+
+static D3DKMT_HANDLE egldrv_texture_export( GLuint texture, D3DKMT_HANDLE *global )
+{
+    D3DKMT_HANDLE local;
+    struct fd_desc desc;
+    int fd;
+
+    TRACE( "texture %u, global %p\n", texture, global );
+
+    if ((fd = egl_texture_export_dma_buf( texture, &desc )) == -1) return 0;
+    local = d3dkmt_create_resource( fd, desc, global );
+    close( fd );
+
+    TRACE( "Exported texture %u into d3dkmt local/global %#x/%#x\n", texture, local, *global );
+    return local;
 }
 
 static BOOL egldrv_texture_import( GLuint texture, D3DKMT_HANDLE local, SIZE size )
@@ -1989,6 +2001,11 @@ static BOOL egl_init( const struct opengl_driver_funcs **driver_funcs )
 
 static void init_egl_platforms( struct opengl_funcs *funcs, const struct opengl_driver_funcs *driver_funcs )
 {
+}
+
+static int egl_texture_export_dma_buf( GLuint texture, struct fd_desc *desc )
+{
+    return -1;
 }
 
 #endif /* SONAME_LIBEGL */
@@ -3651,6 +3668,302 @@ void win32u_glImportSemaphoreWin32NameEXT( GLuint semaphore, GLenum type, const 
     }
 }
 
+/* WGL_WINE_layer: DirectComposition layers as compositor surfaces of a window (WineExplorer). wined3d exports a
+ * swapchain's back buffers once, sets each layer's state as one attribute list, shows a buffer and commits the
+ * window: the driver applies every layer of the window at once, as DComp's Commit does. */
+
+struct wgl_layer
+{
+    struct list entry;
+    GLuint      id;
+    HWND        hwnd;
+    void       *driver;
+    UINT        buffer_count;
+    SIZE        size;           /* buffer size */
+    RECT        rect;           /* destination, in the window's client coordinates (the window's DPI) */
+    RECT        source;         /* in buffer pixels, empty: the whole buffer */
+    UINT        opacity;
+    UINT        corner_radius;  /* in the window's client coordinates */
+    UINT        corner_mask;
+    UINT        filter;
+    int         z_order;
+    int         buffer;
+    UINT        show_count;
+};
+
+static pthread_mutex_t layers_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct list layers = LIST_INIT( layers );
+static GLuint next_layer_id = 1;
+
+static struct wgl_layer *find_layer( GLuint id )
+{
+    struct wgl_layer *layer;
+    LIST_FOR_EACH_ENTRY( layer, &layers, struct wgl_layer, entry ) if (layer->id == id) return layer;
+    return NULL;
+}
+
+static GLuint win32u_wglCreateLayerWINE( HDC hdc )
+{
+    struct wgl_layer *layer;
+    HWND hwnd;
+
+    TRACE( "hdc %p\n", hdc );
+
+    if (!(hwnd = NtUserWindowFromDC( hdc )) || !is_current_process_window( hwnd ))
+    {
+        RtlSetLastWin32Error( ERROR_INVALID_HANDLE );
+        return 0;
+    }
+    if (!(layer = calloc( 1, sizeof(*layer) ))) return 0;
+    if (!(layer->driver = driver_funcs->p_layer_create( hwnd )))
+    {
+        free( layer );
+        return 0;
+    }
+    layer->hwnd = hwnd;
+    layer->opacity = 65535;
+    layer->corner_mask = 15;
+    layer->buffer = -1;
+
+    pthread_mutex_lock( &layers_lock );
+    layer->id = next_layer_id++;
+    list_add_tail( &layers, &layer->entry );
+    pthread_mutex_unlock( &layers_lock );
+
+    TRACE( "created layer %u for hwnd %p\n", layer->id, hwnd );
+    return layer->id;
+}
+
+static BOOL win32u_wglSetLayerBuffersWINE( GLuint id, GLsizei count, const GLuint *textures, GLsizei width, GLsizei height )
+{
+    struct opengl_layer_buffer buffers[8];
+    SIZE size = {width, height};
+    struct wgl_layer *layer;
+    BOOL ret = FALSE;
+    GLsizei i;
+
+    TRACE( "layer %u, count %d, textures %p, size %dx%d\n", id, count, textures, width, height );
+
+    if (count <= 0 || count > ARRAY_SIZE(buffers) || width <= 0 || height <= 0) return FALSE;
+
+    for (i = 0; i < count; i++)
+    {
+        struct fd_desc desc;
+        if ((buffers[i].fd = egl_texture_export_dma_buf( textures[i], &desc )) == -1) break;
+        buffers[i].format = desc.format;
+        buffers[i].modifier = desc.dma_buf.modifier;
+        buffers[i].offset = desc.dma_buf.offset;
+        buffers[i].stride = desc.dma_buf.stride;
+    }
+
+    if (i == count)
+    {
+        pthread_mutex_lock( &layers_lock );
+        if ((layer = find_layer( id )) && (ret = driver_funcs->p_layer_set_buffers( layer->driver, count, buffers, size )))
+        {
+            layer->buffer_count = count;
+            layer->size = size;
+            layer->buffer = -1;
+        }
+        pthread_mutex_unlock( &layers_lock );
+    }
+    while (i--) close( buffers[i].fd );
+
+    if (!ret)
+    {
+        static LONG once;
+        if (!InterlockedExchange( &once, 1 )) WARN( "Failed to export or import layer buffers, callers fall back\n" );
+    }
+    return ret;
+}
+
+static BOOL win32u_wglSetLayerAttribsWINE( GLuint id, const GLint *attribs )
+{
+    struct wgl_layer *layer, state;
+    BOOL ret = TRUE;
+
+    TRACE( "layer %u, attribs %p\n", id, attribs );
+
+    pthread_mutex_lock( &layers_lock );
+    if (!(layer = find_layer( id ))) ret = FALSE;
+    else
+    {
+        state = *layer;
+        for (; ret && attribs && attribs[0]; attribs += 2)
+        {
+            switch (attribs[0])
+            {
+            case WGL_LAYER_X_WINE: OffsetRect( &state.rect, attribs[1] - state.rect.left, 0 ); break;
+            case WGL_LAYER_Y_WINE: OffsetRect( &state.rect, 0, attribs[1] - state.rect.top ); break;
+            case WGL_LAYER_WIDTH_WINE: state.rect.right = state.rect.left + attribs[1]; break;
+            case WGL_LAYER_HEIGHT_WINE: state.rect.bottom = state.rect.top + attribs[1]; break;
+            case WGL_LAYER_SOURCE_X_WINE: OffsetRect( &state.source, attribs[1] - state.source.left, 0 ); break;
+            case WGL_LAYER_SOURCE_Y_WINE: OffsetRect( &state.source, 0, attribs[1] - state.source.top ); break;
+            case WGL_LAYER_SOURCE_WIDTH_WINE: state.source.right = state.source.left + attribs[1]; break;
+            case WGL_LAYER_SOURCE_HEIGHT_WINE: state.source.bottom = state.source.top + attribs[1]; break;
+            case WGL_LAYER_OPACITY_WINE: state.opacity = attribs[1]; break;
+            case WGL_LAYER_CORNER_RADIUS_WINE: state.corner_radius = attribs[1]; break;
+            case WGL_LAYER_CORNER_MASK_WINE: state.corner_mask = attribs[1]; break;
+            case WGL_LAYER_FILTER_WINE: state.filter = attribs[1]; break;
+            case WGL_LAYER_Z_ORDER_WINE: state.z_order = attribs[1]; break;
+            default: WARN( "unknown attribute %#x\n", attribs[0] ); ret = FALSE; break;
+            }
+        }
+        if (state.rect.right < state.rect.left || state.rect.bottom < state.rect.top || state.source.left < 0 ||
+            state.source.top < 0 || state.source.right < state.source.left || state.source.bottom < state.source.top ||
+            state.opacity > 65535 || state.corner_mask > 15 || state.filter > 1 || (int)state.corner_radius < 0)
+            ret = FALSE;
+        if (ret) *layer = state;
+    }
+    pthread_mutex_unlock( &layers_lock );
+
+    if (!ret) set_gl_error( GL_INVALID_VALUE );
+    return ret;
+}
+
+static BOOL win32u_wglShowLayerBufferWINE( GLuint id, GLint index )
+{
+    struct wgl_layer *layer;
+    BOOL ret = FALSE;
+
+    TRACE( "layer %u, index %d\n", id, index );
+
+    /* the buffer is shown from the next commit on: the compositor waits for the implicit fences, no glFinish */
+    display_funcs.p_glFlush();
+
+    pthread_mutex_lock( &layers_lock );
+    if ((layer = find_layer( id )) && index >= -1 && index < (GLint)layer->buffer_count)
+    {
+        layer->buffer = index;
+        layer->show_count++;
+        ret = TRUE;
+    }
+    pthread_mutex_unlock( &layers_lock );
+    return ret;
+}
+
+static UINT layer_scale( int value, LONG raw, LONG virt )
+{
+    return virt > 0 ? muldiv( value, raw, virt ) : value;
+}
+
+static BOOL win32u_wglCommitLayersWINE( HDC hdc )
+{
+    struct opengl_layer_state *states = NULL;
+    struct wgl_layer *layer, **sorted = NULL;
+    void **drivers = NULL;
+    UINT i, j, count = 0;
+    HWND hwnd, toplevel, layer_toplevel;
+    BOOL ret = FALSE;
+
+    TRACE( "hdc %p\n", hdc );
+
+    if (!(hwnd = NtUserWindowFromDC( hdc ))) return FALSE;
+    toplevel = NtUserGetAncestor( hwnd, GA_ROOT );
+
+    pthread_mutex_lock( &layers_lock );
+
+    i = list_count( &layers );
+    if (!(sorted = malloc( i * sizeof(*sorted) )) || !(drivers = malloc( i * sizeof(*drivers) )) ||
+        !(states = malloc( i * sizeof(*states) )))
+        goto done;
+
+    /* the layers of this toplevel, ordered by z (insertion sort, stable) */
+    LIST_FOR_EACH_ENTRY( layer, &layers, struct wgl_layer, entry )
+    {
+        if (NtUserGetAncestor( layer->hwnd, GA_ROOT ) != toplevel) continue;
+        for (j = count++; j && sorted[j - 1]->z_order > layer->z_order; j--) sorted[j] = sorted[j - 1];
+        sorted[j] = layer;
+    }
+
+    for (i = 0; i < count; i++)
+    {
+        struct opengl_layer_state *state = states + i;
+        RECT virt, raw;
+        LONG vw, vh, rw, rh;
+
+        layer = sorted[i];
+        drivers[i] = layer->driver;
+        virt = get_client_layer_rects( layer->hwnd, &layer_toplevel, &raw );
+        vw = virt.right - virt.left;
+        vh = virt.bottom - virt.top;
+        rw = raw.right - raw.left;
+        rh = raw.bottom - raw.top;
+
+        /* DComp offsets are in the target's client coordinates: raw physical, as client surfaces convert */
+        state->rect.left = raw.left + layer_scale( layer->rect.left, rw, vw );
+        state->rect.top = raw.top + layer_scale( layer->rect.top, rh, vh );
+        state->rect.right = raw.left + layer_scale( layer->rect.right, rw, vw );
+        state->rect.bottom = raw.top + layer_scale( layer->rect.bottom, rh, vh );
+        state->source = layer->source;
+        state->opacity = layer->opacity;
+        state->corner_radius = layer_scale( layer->corner_radius, rw, vw );
+        state->corner_mask = layer->corner_mask;
+        state->filter = layer->filter;
+        state->buffer = layer->buffer;
+        state->show_count = layer->show_count;
+        TRACE( "layer %u z %d rect %s raw %s buffer %d\n", layer->id, layer->z_order,
+               wine_dbgstr_rect( &layer->rect ), wine_dbgstr_rect( &state->rect ), state->buffer );
+    }
+
+    ret = driver_funcs->p_layer_commit( toplevel, count, drivers, states );
+
+done:
+    pthread_mutex_unlock( &layers_lock );
+    free( states );
+    free( drivers );
+    free( sorted );
+    return ret;
+}
+
+static BOOL win32u_wglQueryLayerWINE( GLuint id, GLenum attribute, GLint *value )
+{
+    struct wgl_layer *layer;
+    BOOL ret = FALSE;
+
+    TRACE( "layer %u, attribute %#x, value %p\n", id, attribute, value );
+
+    pthread_mutex_lock( &layers_lock );
+    if ((layer = find_layer( id ))) ret = driver_funcs->p_layer_query( layer->driver, attribute, value );
+    pthread_mutex_unlock( &layers_lock );
+    return ret;
+}
+
+static BOOL win32u_wglDestroyLayerWINE( GLuint id )
+{
+    struct wgl_layer *layer;
+
+    TRACE( "layer %u\n", id );
+
+    pthread_mutex_lock( &layers_lock );
+    if ((layer = find_layer( id ))) list_remove( &layer->entry );
+    pthread_mutex_unlock( &layers_lock );
+
+    if (!layer) return FALSE;
+    driver_funcs->p_layer_destroy( layer->driver );
+    free( layer );
+    return TRUE;
+}
+
+static void init_layer_extension( struct opengl_context *root )
+{
+    if (!driver_funcs->p_layer_create) return;
+    if (!display_egl.extensions[EGL_KHR_gl_texture_2D_image] || !display_egl.extensions[EGL_MESA_image_dma_buf_export])
+    {
+        TRACE( "WGL_WINE_layer needs EGL_KHR_gl_texture_2D_image and EGL_MESA_image_dma_buf_export\n" );
+        return;
+    }
+
+    root->extensions[WGL_WINE_layer] = 1;
+    display_funcs.p_wglCreateLayerWINE = win32u_wglCreateLayerWINE;
+    display_funcs.p_wglSetLayerBuffersWINE = win32u_wglSetLayerBuffersWINE;
+    display_funcs.p_wglSetLayerAttribsWINE = win32u_wglSetLayerAttribsWINE;
+    display_funcs.p_wglShowLayerBufferWINE = win32u_wglShowLayerBufferWINE;
+    display_funcs.p_wglCommitLayersWINE = win32u_wglCommitLayersWINE;
+    display_funcs.p_wglQueryLayerWINE = win32u_wglQueryLayerWINE;
+    display_funcs.p_wglDestroyLayerWINE = win32u_wglDestroyLayerWINE;
+}
+
 static void display_funcs_init(void)
 {
 #define USE_GL_FUNC(func) { .name = #func, .ptr = (void *)&display_funcs.p_ ## func },
@@ -3769,6 +4082,8 @@ static void display_funcs_init(void)
         LIST_FOR_EACH_ENTRY_SAFE( egl, next, &devices_egl, struct egl_platform, entry )
             init_device_info( egl, &display_funcs );
     }
+
+    init_layer_extension( root );
 }
 
 /***********************************************************************

@@ -510,6 +510,14 @@ SIZE get_client_swapchain_size( HWND toplevel, HWND hwnd )
     return size;
 }
 
+/* WGL_WINE_layer: the client area of hwnd in its toplevel ancestor, relative to the toplevel's visible rect,
+ * in the window's DPI (returned) and raw physical (monitor_rect), as for client surfaces */
+RECT get_client_layer_rects( HWND hwnd, HWND *toplevel, RECT *monitor_rect )
+{
+    *toplevel = NtUserGetAncestor( hwnd, GA_ROOT );
+    return get_client_surface_rects( *toplevel, hwnd, monitor_rect );
+}
+
 void use_window_client_surface( struct client_surface *surface, BOOL use )
 {
     TRACE( "surface %s, use %u\n", debugstr_client_surface( surface ), use );

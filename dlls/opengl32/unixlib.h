@@ -25629,6 +25629,13 @@ struct wglBindTexImageARB_params
     BOOL ret;
 };
 
+struct wglCommitLayersWINE_params
+{
+    TEB *teb;
+    HDC hdc;
+    BOOL ret;
+};
+
 struct wglCreateContextAttribsARB_params
 {
     TEB *teb;
@@ -25636,6 +25643,13 @@ struct wglCreateContextAttribsARB_params
     HGLRC hShareContext;
     const int *attribList;
     HGLRC ret;
+};
+
+struct wglCreateLayerWINE_params
+{
+    TEB *teb;
+    HDC hdc;
+    GLuint ret;
 };
 
 struct wglCreatePbufferARB_params
@@ -25647,6 +25661,13 @@ struct wglCreatePbufferARB_params
     int iHeight;
     const int *piAttribList;
     HPBUFFERARB ret;
+};
+
+struct wglDestroyLayerWINE_params
+{
+    TEB *teb;
+    GLuint layer;
+    BOOL ret;
 };
 
 struct wglDestroyPbufferARB_params
@@ -25699,6 +25720,15 @@ struct wglQueryCurrentRendererStringWINE_params
     const GLchar *ret;
 };
 
+struct wglQueryLayerWINE_params
+{
+    TEB *teb;
+    GLuint layer;
+    GLenum attribute;
+    GLint *value;
+    BOOL ret;
+};
+
 struct wglQueryPbufferARB_params
 {
     TEB *teb;
@@ -25743,6 +25773,25 @@ struct wglReleaseTexImageARB_params
     BOOL ret;
 };
 
+struct wglSetLayerAttribsWINE_params
+{
+    TEB *teb;
+    GLuint layer;
+    const GLint *attribs;
+    BOOL ret;
+};
+
+struct wglSetLayerBuffersWINE_params
+{
+    TEB *teb;
+    GLuint layer;
+    GLsizei count;
+    const GLuint *textures;
+    GLsizei width;
+    GLsizei height;
+    BOOL ret;
+};
+
 struct wglSetPbufferAttribARB_params
 {
     TEB *teb;
@@ -25756,6 +25805,14 @@ struct wglSetPixelFormatWINE_params
     TEB *teb;
     HDC hdc;
     int format;
+    BOOL ret;
+};
+
+struct wglShowLayerBufferWINE_params
+{
+    TEB *teb;
+    GLuint layer;
+    GLint index;
     BOOL ret;
 };
 
@@ -28863,8 +28920,11 @@ enum unix_funcs
     unix_glWriteMaskEXT,
     unix_wglAllocateMemoryNV,
     unix_wglBindTexImageARB,
+    unix_wglCommitLayersWINE,
     unix_wglCreateContextAttribsARB,
+    unix_wglCreateLayerWINE,
     unix_wglCreatePbufferARB,
+    unix_wglDestroyLayerWINE,
     unix_wglDestroyPbufferARB,
     unix_wglFreeMemoryNV,
     unix_wglGetPbufferDCARB,
@@ -28872,13 +28932,17 @@ enum unix_funcs
     unix_wglMakeContextCurrentARB,
     unix_wglQueryCurrentRendererIntegerWINE,
     unix_wglQueryCurrentRendererStringWINE,
+    unix_wglQueryLayerWINE,
     unix_wglQueryPbufferARB,
     unix_wglQueryRendererIntegerWINE,
     unix_wglQueryRendererStringWINE,
     unix_wglReleasePbufferDCARB,
     unix_wglReleaseTexImageARB,
+    unix_wglSetLayerAttribsWINE,
+    unix_wglSetLayerBuffersWINE,
     unix_wglSetPbufferAttribARB,
     unix_wglSetPixelFormatWINE,
+    unix_wglShowLayerBufferWINE,
     unix_wglSwapIntervalEXT,
     funcs_count
 };

@@ -27780,6 +27780,15 @@ static NTSTATUS ext_wglBindTexImageARB( void *args )
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS ext_wglCommitLayersWINE( void *args )
+{
+    struct wglCommitLayersWINE_params *params = args;
+    const struct opengl_funcs *funcs = get_dc_funcs( params->hdc );
+    if (!funcs || !funcs->p_wglCommitLayersWINE) return STATUS_NOT_IMPLEMENTED;
+    params->ret = funcs->p_wglCommitLayersWINE( params->hdc );
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS ext_wglCreateContextAttribsARB( void *args )
 {
     struct wglCreateContextAttribsARB_params *params = args;
@@ -27787,10 +27796,28 @@ static NTSTATUS ext_wglCreateContextAttribsARB( void *args )
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS ext_wglCreateLayerWINE( void *args )
+{
+    struct wglCreateLayerWINE_params *params = args;
+    const struct opengl_funcs *funcs = get_dc_funcs( params->hdc );
+    if (!funcs || !funcs->p_wglCreateLayerWINE) return STATUS_NOT_IMPLEMENTED;
+    params->ret = funcs->p_wglCreateLayerWINE( params->hdc );
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS ext_wglCreatePbufferARB( void *args )
 {
     struct wglCreatePbufferARB_params *params = args;
     params->ret = wrap_wglCreatePbufferARB( params->teb, params->hDC, params->iPixelFormat, params->iWidth, params->iHeight, params->piAttribList, params->ret );
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS ext_wglDestroyLayerWINE( void *args )
+{
+    struct wglDestroyLayerWINE_params *params = args;
+    const struct opengl_funcs *funcs = params->teb->glTable;
+    if (!funcs->p_wglDestroyLayerWINE) return STATUS_NOT_IMPLEMENTED;
+    params->ret = funcs->p_wglDestroyLayerWINE( params->layer );
     return STATUS_SUCCESS;
 }
 
@@ -27855,6 +27882,15 @@ static NTSTATUS ext_wglQueryCurrentRendererStringWINE( void *args )
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS ext_wglQueryLayerWINE( void *args )
+{
+    struct wglQueryLayerWINE_params *params = args;
+    const struct opengl_funcs *funcs = params->teb->glTable;
+    if (!funcs->p_wglQueryLayerWINE) return STATUS_NOT_IMPLEMENTED;
+    params->ret = funcs->p_wglQueryLayerWINE( params->layer, params->attribute, params->value );
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS ext_wglQueryPbufferARB( void *args )
 {
     struct wglQueryPbufferARB_params *params = args;
@@ -27900,6 +27936,24 @@ static NTSTATUS ext_wglReleaseTexImageARB( void *args )
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS ext_wglSetLayerAttribsWINE( void *args )
+{
+    struct wglSetLayerAttribsWINE_params *params = args;
+    const struct opengl_funcs *funcs = params->teb->glTable;
+    if (!funcs->p_wglSetLayerAttribsWINE) return STATUS_NOT_IMPLEMENTED;
+    params->ret = funcs->p_wglSetLayerAttribsWINE( params->layer, params->attribs );
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS ext_wglSetLayerBuffersWINE( void *args )
+{
+    struct wglSetLayerBuffersWINE_params *params = args;
+    const struct opengl_funcs *funcs = params->teb->glTable;
+    if (!funcs->p_wglSetLayerBuffersWINE) return STATUS_NOT_IMPLEMENTED;
+    params->ret = funcs->p_wglSetLayerBuffersWINE( params->layer, params->count, params->textures, params->width, params->height );
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS ext_wglSetPbufferAttribARB( void *args )
 {
     struct wglSetPbufferAttribARB_params *params = args;
@@ -27915,6 +27969,15 @@ static NTSTATUS ext_wglSetPixelFormatWINE( void *args )
     const struct opengl_funcs *funcs = get_dc_funcs( params->hdc );
     if (!funcs || !funcs->p_wglSetPixelFormatWINE) return STATUS_NOT_IMPLEMENTED;
     params->ret = funcs->p_wglSetPixelFormatWINE( params->hdc, params->format );
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS ext_wglShowLayerBufferWINE( void *args )
+{
+    struct wglShowLayerBufferWINE_params *params = args;
+    const struct opengl_funcs *funcs = params->teb->glTable;
+    if (!funcs->p_wglShowLayerBufferWINE) return STATUS_NOT_IMPLEMENTED;
+    params->ret = funcs->p_wglShowLayerBufferWINE( params->layer, params->index );
     return STATUS_SUCCESS;
 }
 
@@ -31008,8 +31071,11 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     ext_glWriteMaskEXT,
     ext_wglAllocateMemoryNV,
     ext_wglBindTexImageARB,
+    ext_wglCommitLayersWINE,
     ext_wglCreateContextAttribsARB,
+    ext_wglCreateLayerWINE,
     ext_wglCreatePbufferARB,
+    ext_wglDestroyLayerWINE,
     ext_wglDestroyPbufferARB,
     ext_wglFreeMemoryNV,
     ext_wglGetPbufferDCARB,
@@ -31017,13 +31083,17 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     ext_wglMakeContextCurrentARB,
     ext_wglQueryCurrentRendererIntegerWINE,
     ext_wglQueryCurrentRendererStringWINE,
+    ext_wglQueryLayerWINE,
     ext_wglQueryPbufferARB,
     ext_wglQueryRendererIntegerWINE,
     ext_wglQueryRendererStringWINE,
     ext_wglReleasePbufferDCARB,
     ext_wglReleaseTexImageARB,
+    ext_wglSetLayerAttribsWINE,
+    ext_wglSetLayerBuffersWINE,
     ext_wglSetPbufferAttribARB,
     ext_wglSetPixelFormatWINE,
+    ext_wglShowLayerBufferWINE,
     ext_wglSwapIntervalEXT,
 };
 
@@ -81320,6 +81390,20 @@ static NTSTATUS wow64_ext_wglBindTexImageARB( void *args )
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS wow64_ext_wglCommitLayersWINE( void *args )
+{
+    struct
+    {
+        PTR32 teb;
+        PTR32 hdc;
+        BOOL ret;
+    } *params = args;
+    const struct opengl_funcs *funcs = get_dc_funcs( ULongToPtr(params->hdc) );
+    if (!funcs || !funcs->p_wglCommitLayersWINE) return STATUS_NOT_IMPLEMENTED;
+    params->ret = funcs->p_wglCommitLayersWINE( ULongToPtr(params->hdc) );
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS wow64_ext_wglCreateContextAttribsARB( void *args )
 {
     struct
@@ -81332,6 +81416,20 @@ static NTSTATUS wow64_ext_wglCreateContextAttribsARB( void *args )
     } *params = args;
     TEB *teb = get_teb64( params->teb );
     params->ret = (UINT_PTR)wrap_wglCreateContextAttribsARB( teb, ULongToPtr(params->hDC), ULongToPtr(params->hShareContext), ULongToPtr(params->attribList), UlongToHandle( params->ret ) );
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS wow64_ext_wglCreateLayerWINE( void *args )
+{
+    struct
+    {
+        PTR32 teb;
+        PTR32 hdc;
+        GLuint ret;
+    } *params = args;
+    const struct opengl_funcs *funcs = get_dc_funcs( ULongToPtr(params->hdc) );
+    if (!funcs || !funcs->p_wglCreateLayerWINE) return STATUS_NOT_IMPLEMENTED;
+    params->ret = funcs->p_wglCreateLayerWINE( ULongToPtr(params->hdc) );
     return STATUS_SUCCESS;
 }
 
@@ -81349,6 +81447,21 @@ static NTSTATUS wow64_ext_wglCreatePbufferARB( void *args )
     } *params = args;
     TEB *teb = get_teb64( params->teb );
     params->ret = (UINT_PTR)wrap_wglCreatePbufferARB( teb, ULongToPtr(params->hDC), params->iPixelFormat, params->iWidth, params->iHeight, ULongToPtr(params->piAttribList), UlongToHandle( params->ret ) );
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS wow64_ext_wglDestroyLayerWINE( void *args )
+{
+    struct
+    {
+        PTR32 teb;
+        GLuint layer;
+        BOOL ret;
+    } *params = args;
+    TEB *teb = get_teb64( params->teb );
+    const struct opengl_funcs *funcs = teb->glTable;
+    if (!funcs->p_wglDestroyLayerWINE) return STATUS_NOT_IMPLEMENTED;
+    params->ret = funcs->p_wglDestroyLayerWINE( params->layer );
     return STATUS_SUCCESS;
 }
 
@@ -81455,6 +81568,23 @@ static NTSTATUS wow64_ext_wglQueryCurrentRendererStringWINE( void *args )
     return return_wow64_string( ret, &params->ret );
 }
 
+static NTSTATUS wow64_ext_wglQueryLayerWINE( void *args )
+{
+    struct
+    {
+        PTR32 teb;
+        GLuint layer;
+        GLenum attribute;
+        PTR32 value;
+        BOOL ret;
+    } *params = args;
+    TEB *teb = get_teb64( params->teb );
+    const struct opengl_funcs *funcs = teb->glTable;
+    if (!funcs->p_wglQueryLayerWINE) return STATUS_NOT_IMPLEMENTED;
+    params->ret = funcs->p_wglQueryLayerWINE( params->layer, params->attribute, ULongToPtr(params->value) );
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS wow64_ext_wglQueryPbufferARB( void *args )
 {
     struct
@@ -81535,6 +81665,41 @@ static NTSTATUS wow64_ext_wglReleaseTexImageARB( void *args )
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS wow64_ext_wglSetLayerAttribsWINE( void *args )
+{
+    struct
+    {
+        PTR32 teb;
+        GLuint layer;
+        PTR32 attribs;
+        BOOL ret;
+    } *params = args;
+    TEB *teb = get_teb64( params->teb );
+    const struct opengl_funcs *funcs = teb->glTable;
+    if (!funcs->p_wglSetLayerAttribsWINE) return STATUS_NOT_IMPLEMENTED;
+    params->ret = funcs->p_wglSetLayerAttribsWINE( params->layer, ULongToPtr(params->attribs) );
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS wow64_ext_wglSetLayerBuffersWINE( void *args )
+{
+    struct
+    {
+        PTR32 teb;
+        GLuint layer;
+        GLsizei count;
+        PTR32 textures;
+        GLsizei width;
+        GLsizei height;
+        BOOL ret;
+    } *params = args;
+    TEB *teb = get_teb64( params->teb );
+    const struct opengl_funcs *funcs = teb->glTable;
+    if (!funcs->p_wglSetLayerBuffersWINE) return STATUS_NOT_IMPLEMENTED;
+    params->ret = funcs->p_wglSetLayerBuffersWINE( params->layer, params->count, ULongToPtr(params->textures), params->width, params->height );
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS wow64_ext_wglSetPbufferAttribARB( void *args )
 {
     struct
@@ -81562,6 +81727,22 @@ static NTSTATUS wow64_ext_wglSetPixelFormatWINE( void *args )
     const struct opengl_funcs *funcs = get_dc_funcs( ULongToPtr(params->hdc) );
     if (!funcs || !funcs->p_wglSetPixelFormatWINE) return STATUS_NOT_IMPLEMENTED;
     params->ret = funcs->p_wglSetPixelFormatWINE( ULongToPtr(params->hdc), params->format );
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS wow64_ext_wglShowLayerBufferWINE( void *args )
+{
+    struct
+    {
+        PTR32 teb;
+        GLuint layer;
+        GLint index;
+        BOOL ret;
+    } *params = args;
+    TEB *teb = get_teb64( params->teb );
+    const struct opengl_funcs *funcs = teb->glTable;
+    if (!funcs->p_wglShowLayerBufferWINE) return STATUS_NOT_IMPLEMENTED;
+    params->ret = funcs->p_wglShowLayerBufferWINE( params->layer, params->index );
     return STATUS_SUCCESS;
 }
 
@@ -84662,8 +84843,11 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
     wow64_ext_glWriteMaskEXT,
     wow64_ext_wglAllocateMemoryNV,
     wow64_ext_wglBindTexImageARB,
+    wow64_ext_wglCommitLayersWINE,
     wow64_ext_wglCreateContextAttribsARB,
+    wow64_ext_wglCreateLayerWINE,
     wow64_ext_wglCreatePbufferARB,
+    wow64_ext_wglDestroyLayerWINE,
     wow64_ext_wglDestroyPbufferARB,
     wow64_ext_wglFreeMemoryNV,
     wow64_ext_wglGetPbufferDCARB,
@@ -84671,13 +84855,17 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
     wow64_ext_wglMakeContextCurrentARB,
     wow64_ext_wglQueryCurrentRendererIntegerWINE,
     wow64_ext_wglQueryCurrentRendererStringWINE,
+    wow64_ext_wglQueryLayerWINE,
     wow64_ext_wglQueryPbufferARB,
     wow64_ext_wglQueryRendererIntegerWINE,
     wow64_ext_wglQueryRendererStringWINE,
     wow64_ext_wglReleasePbufferDCARB,
     wow64_ext_wglReleaseTexImageARB,
+    wow64_ext_wglSetLayerAttribsWINE,
+    wow64_ext_wglSetLayerBuffersWINE,
     wow64_ext_wglSetPbufferAttribARB,
     wow64_ext_wglSetPixelFormatWINE,
+    wow64_ext_wglShowLayerBufferWINE,
     wow64_ext_wglSwapIntervalEXT,
 };
 
