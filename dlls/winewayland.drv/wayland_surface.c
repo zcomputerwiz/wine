@@ -235,20 +235,26 @@ static const struct xdg_toplevel_listener xdg_toplevel_listener =
  * again only when the window's top left changed (a move) or it no longer intersects the window: the shell's conversion
  * after a scale change keeps the top left and resizes, and choosing again on that resize could flip a window near the
  * boundary back and forth. A resize across the boundary therefore changes the scale on the next move (Windows judges on
- * a resize too). The compositor's scale is used for other roles and while no output intersects the window (a restored
- * frame on one output may still have the scale the compositor chose while it was maximized). An output's own change
- * (its scale) chooses again from the output events (wayland_surfaces_choose_scale): the compositor's new preferred
- * scale arrives before them. */
+ * a resize too). The compositor's scale is used for other roles, while no output is known and for a window on one output
+ * only: a live change of that output's scale reaches the window first as the compositor's preferred scale, before the
+ * output's own events, and taking it at once keeps a hosted frame's conversion in step (the rule there let it drift).
+ * Unless that preferred scale was held while the window intersected two outputs or more: it was chosen by visible area
+ * (a restored maximized frame that overhung a 150% output still had 1.5), so the rule decides until a new one arrives.
+ * An output's own change (its scale) chooses again from the output events (wayland_surfaces_choose_scale). */
 static UINT choose_scale(HWND hwnd, struct wayland_win_data *data, struct wayland_surface *surface)
 {
-    UINT hint = (UINT)(surface->preferred_scale * 120.0 + 0.5), scale;
+    UINT hint = (UINT)(surface->preferred_scale * 120.0 + 0.5), scale, count;
     const RECT *rect = &data->rects.window;
+    uint32_t output_id = surface->scale_output_id;
     BOOL rechoose;
 
     if (surface->role != WAYLAND_SURFACE_ROLE_TOPLEVEL || rect->right <= rect->left || rect->bottom <= rect->top)
         return hint;
     rechoose = !surface->scale_output_id || rect->left != surface->scale_origin.x || rect->top != surface->scale_origin.y;
-    if (!wayland_output_scale_for_rect(rect, rechoose, &surface->scale_output_id, &scale)) return hint;
+    if (!(count = wayland_output_scale_for_rect(rect, rechoose, &output_id, &scale))) return hint;
+    if (count > 1) surface->preferred_scale_overhang = TRUE;
+    else if (!surface->preferred_scale_overhang) return hint;
+    surface->scale_output_id = output_id;
     surface->scale_origin.x = rect->left;
     surface->scale_origin.y = rect->top;
     if (scale != hint) TRACE("hwnd %p window %s: output %u at %u, compositor's %u\n", hwnd, wine_dbgstr_rect(rect),
@@ -330,7 +336,11 @@ void wp_fractional_scale_handle_scale(void* user_data,
     TRACE("hwnd=%p scale=%lf\n", hwnd, scale_fixed / 120.0);
 
     if (!(data = wayland_win_data_get(hwnd))) return;
-    if (data->wayland_surface) data->wayland_surface->preferred_scale = scale_fixed / 120.0;
+    if (data->wayland_surface)
+    {
+        data->wayland_surface->preferred_scale = scale_fixed / 120.0;
+        data->wayland_surface->preferred_scale_overhang = FALSE;   /* choose_scale sets it again on two outputs */
+    }
     wayland_win_data_release(data);
     wayland_surface_update_scale(hwnd);
 }
