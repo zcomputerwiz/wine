@@ -19,6 +19,9 @@
 WINE_DEFAULT_DEBUG_CHANNEL(waylanddrv);
 
 #define MAX_LAYER_BUFFERS 8
+/* attached: the surface holds a buffer the layer no longer tracks (a replaced set, a detached subsurface), so the
+ * next commit attaches a buffer or NULL */
+#define LAYER_STALE MAX_LAYER_BUFFERS
 
 struct wayland_layer
 {
@@ -165,7 +168,7 @@ static void layer_detach(struct wayland_layer *layer)
     if (layer->wl_subsurface) wl_subsurface_destroy(layer->wl_subsurface);
     layer->wl_subsurface = NULL;
     layer->parent = NULL;
-    layer->attached = -1;
+    if (layer->attached != -1) layer->attached = LAYER_STALE;
 }
 
 void *wayland_layer_create(HWND hwnd)
@@ -238,6 +241,26 @@ void wayland_layers_detach(struct wl_surface *parent)
     LIST_FOR_EACH_ENTRY(layer, &layers, struct wayland_layer, entry)
         if (layer->parent == parent) layer_detach(layer);
     pthread_mutex_unlock(&layers_mutex);
+}
+
+/* the DComp target is gone: destroying the subsurface unmaps the layer at once, and its buffers are not needed any
+ * more; the layer itself stays until wglDestroyLayerWINE */
+void wayland_layers_window_destroyed(HWND hwnd)
+{
+    struct wayland_layer *layer;
+    BOOL found = FALSE;
+
+    pthread_mutex_lock(&layers_mutex);
+    LIST_FOR_EACH_ENTRY(layer, &layers, struct wayland_layer, entry)
+    {
+        if (layer->hwnd != hwnd) continue;
+        TRACE("hwnd %p layer %u\n", hwnd, layer->id);
+        layer_detach(layer);
+        layer_destroy_buffers(layer);
+        found = TRUE;
+    }
+    pthread_mutex_unlock(&layers_mutex);
+    if (found) wl_display_flush(process_wayland.wl_display);
 }
 
 struct dmabuf_import
@@ -334,12 +357,12 @@ BOOL wayland_layer_set_buffers(void *data, UINT count, const struct opengl_layer
     }
 
     pthread_mutex_lock(&layers_mutex);
-    /* the attached buffer keeps showing until the next commit attaches one of the new set */
+    /* the attached buffer keeps showing until the next commit attaches one of the new set, or NULL */
     layer_destroy_buffers(layer);
     memcpy(layer->buffers, imported, count * sizeof(*imported));
     layer->buffer_count = count;
     layer->size = size;
-    layer->attached = -1;
+    if (layer->attached != -1) layer->attached = LAYER_STALE;
     pthread_mutex_unlock(&layers_mutex);
     return TRUE;
 }
@@ -413,24 +436,27 @@ BOOL wayland_layer_commit(HWND toplevel, UINT count, void **layers, const struct
     struct wayland_client_surface *client;
     struct wayland_win_data *data, *target;
     struct wayland_surface *surface;
-    struct wl_surface *below;
-    UINT i;
+    struct wl_surface **targets;
+    UINT i, j;
 
     TRACE("toplevel %p count %u\n", toplevel, count);
 
-    if (!(data = wayland_win_data_get(toplevel))) return FALSE;
+    if (!(targets = calloc(max(count, 1), sizeof(*targets)))) return FALSE;
+    if (!(data = wayland_win_data_get(toplevel))) goto failed;
     if (!(surface = data->wayland_surface) || !surface->wl_surface)
     {
         wayland_win_data_release(data);
-        return FALSE;
+        goto failed;
     }
 
-    /* the layers go above the target's client surface (its swapchain, when it has one); win_data_mutex is recursive */
-    below = surface->wl_surface;
-    if (count && (target = wayland_win_data_get(((struct wayland_layer *)layers[0])->hwnd)))
+    /* each layer goes above its target's client surface (its swapchain, when it has one), else above the window
+     * surface; win_data_mutex is recursive, and is taken before layers_mutex. The hwnd never changes. */
+    for (i = 0; i < count; i++)
     {
+        targets[i] = surface->wl_surface;
+        if (!(target = wayland_win_data_get(((struct wayland_layer *)layers[i])->hwnd))) continue;
         if ((client = target->client_surface) && client->toplevel == toplevel && client->wl_subsurface)
-            below = client->wl_surface;
+            targets[i] = client->wl_surface;
         wayland_win_data_release(target);
     }
 
@@ -438,6 +464,16 @@ BOOL wayland_layer_commit(HWND toplevel, UINT count, void **layers, const struct
     for (i = 0; i < count; i++)
     {
         struct wayland_layer *layer = layers[i];
+        struct wl_surface *below = targets[i];
+
+        /* layers of one target stack in z order above its surface; different targets keep their own order */
+        for (j = i; j--;)
+        {
+            struct wayland_layer *other = layers[j];
+            if (other->hwnd != layer->hwnd || other->parent != surface->wl_surface) continue;
+            below = other->wl_surface;
+            break;
+        }
 
         if (layer->parent != surface->wl_surface)
         {
@@ -449,7 +485,6 @@ BOOL wayland_layer_commit(HWND toplevel, UINT count, void **layers, const struct
             layer->parent = surface->wl_surface;
         }
         layer_apply(layer, surface, states + i, below);
-        below = layer->wl_surface;
     }
     pthread_mutex_unlock(&layers_mutex);
 
@@ -460,7 +495,12 @@ BOOL wayland_layer_commit(HWND toplevel, UINT count, void **layers, const struct
     wl_display_flush(process_wayland.wl_display);
 
     wayland_win_data_release(data);
+    free(targets);
     return TRUE;
+
+failed:
+    free(targets);
+    return FALSE;
 }
 
 BOOL wayland_layer_query(void *data, unsigned int attribute, int *value)
