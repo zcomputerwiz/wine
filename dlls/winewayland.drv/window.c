@@ -77,6 +77,9 @@ void wayland_surfaces_choose_scale(void)
     {
         if (!data->wayland_surface || data->wayland_surface->preferred_scale <= 0 ||
             data->wayland_surface->role != WAYLAND_SURFACE_ROLE_TOPLEVEL) continue;
+        /* With the switch on a top-level window's scale is the effective DPI of the window's monitor, set at move or
+         * create time; the compositor's hint is not chosen from here. */
+        if (wayland_experimental_dpi()) continue;
         NtUserPostMessage(data->hwnd, WM_WAYLAND_CHOOSE_SCALE, 0, 0);
     }
     pthread_mutex_unlock(&win_data_mutex);
@@ -476,6 +479,7 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
     struct wayland_surface *owner_surface;
     struct wayland_win_data *data, *owner_data;
     BOOL managed, fullscreen = swp_flags & WINE_SWP_FULLSCREEN;
+    BOOL dpi_toplevel = FALSE;
 
     TRACE("hwnd %p new_rects %s after %p flags %08x\n", hwnd, debugstr_window_rects(new_rects), insert_after, swp_flags);
 
@@ -524,16 +528,22 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
             wl_display_flush(process_wayland.wl_display);
         }
         /* moved: the output it is on (and so its scale) may have changed (wayland_surface_update_scale) */
-        if (data->wayland_surface->preferred_scale > 0 &&
+        if (!wayland_experimental_dpi() &&
+            data->wayland_surface->preferred_scale > 0 &&
             data->wayland_surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL &&
             (!data->wayland_surface->scale_output_id ||
              new_rects->window.left != data->wayland_surface->scale_origin.x ||
              new_rects->window.top != data->wayland_surface->scale_origin.y))
             NtUserPostMessage(hwnd, WM_WAYLAND_CHOOSE_SCALE, 0, 0);
+        dpi_toplevel = data->wayland_surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL;
     }
 
     if (owner_data) wayland_win_data_release(owner_data);
     wayland_win_data_release(data);
+    /* With the switch on, a top-level window's scale is the effective DPI of the window's monitor: set it here, on the
+     * same path as the compositor's preferred scale, so the viewport and buffers update as they do today. */
+    if (dpi_toplevel && wayland_experimental_dpi())
+        wayland_surface_update_scale(hwnd);
 }
 
 static void wayland_configure_window(HWND hwnd)

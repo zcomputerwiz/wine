@@ -272,23 +272,47 @@ static UINT choose_scale(HWND hwnd, struct wayland_win_data *data, struct waylan
     return scale;
 }
 
-/* Applies the scale chosen for the window (choose_scale) if it changed; called for the compositor's preferred scale
- * and when the window moved (WM_WAYLAND_CHOOSE_SCALE). */
+/* With the waylanddpi switch on, a top-level surface's scale is the effective DPI of the window's monitor, normalized
+ * to 96 dpi for 1.0 (120 dpi = 1.25). 0 when win32u has no effective DPI for the window. */
+static double wayland_surface_dpi_scale(HWND hwnd)
+{
+    UINT dpi = NtUserCallHwndParam(hwnd, MDT_EFFECTIVE_DPI, NtUserCallHwndParam_GetWinMonitorDpi);
+    return dpi ? dpi / 96.0 : 0;
+}
+
+/* Applies the scale chosen for the window (choose_scale, or the effective DPI of the window's monitor with the
+ * waylanddpi switch on) if it changed; called for the compositor's preferred scale and when the window moved. */
 void wayland_surface_update_scale(HWND hwnd)
 {
     struct wayland_win_data *data;
     struct wayland_surface *surface;
     UINT scale_fixed;
     double scale;
+    BOOL dpi_scale;
 
     if (!(data = wayland_win_data_get(hwnd))) return;
-    if (!(surface = data->wayland_surface) || surface->preferred_scale <= 0)
+    if (!(surface = data->wayland_surface))
     {
         wayland_win_data_release(data);
         return;
     }
-    scale_fixed = choose_scale(hwnd, data, surface);
-    scale = scale_fixed / 120.0;
+    dpi_scale = wayland_experimental_dpi() && surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL;
+    if (dpi_scale)
+    {
+        /* The compositor's preferred scale is not used for a top-level window with the switch on. */
+        scale = wayland_surface_dpi_scale(hwnd);
+        scale_fixed = (UINT)(scale * 120.0 + 0.5);
+    }
+    else
+    {
+        if (surface->preferred_scale <= 0)
+        {
+            wayland_win_data_release(data);
+            return;
+        }
+        scale_fixed = choose_scale(hwnd, data, surface);
+        scale = scale_fixed / 120.0;
+    }
     if (!scale_fixed || scale == surface->window.scale)
     {
         wayland_win_data_release(data);
@@ -298,8 +322,10 @@ void wayland_surface_update_scale(HWND hwnd)
 
     /* The shell converts the placement of every restored window across a scale change from outside (explorer), but it
      * cannot see the restore rectangle of a maximized window of another process (GetWindowPlacement gives it the
-     * current rectangle): that one is converted here, on the window's own thread. */
-    if (process_wayland.wex_manager && surface->window.scale > 0 && (surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED))
+     * current rectangle): that one is converted here, on the window's own thread. The switch on does not convert:
+     * the DPI scale is not a compositor-driven hint, and the shell is not asked to convert (WM_WAYLAND_SCALE_RESTORE
+     * is not posted). */
+    if (process_wayland.wex_manager && !dpi_scale && surface->window.scale > 0 && (surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED))
         NtUserPostMessage(hwnd, WM_WAYLAND_SCALE_RESTORE, (WPARAM)(surface->window.scale * 120.0 + 0.5), scale_fixed);
 
     surface->window.scale = scale;
@@ -522,6 +548,7 @@ static void wayland_surface_init_fractional_scale(struct wayland_surface *surfac
 void wayland_surface_make_toplevel(struct wayland_surface *surface)
 {
     WCHAR text[1024];
+    double initial_scale = 1.0;
 
     TRACE("surface=%p\n", surface);
 
@@ -549,7 +576,14 @@ void wayland_surface_make_toplevel(struct wayland_surface *surface)
 
     wayland_surface_assign_icon(surface);
 
-    wayland_surface_init_fractional_scale(surface, 1.0);
+    /* The initial scale is 1.0, unless the waylanddpi switch is on: a top-level surface's scale is then the effective
+     * DPI of the window's monitor (120 dpi = 1.25). */
+    if (wayland_experimental_dpi())
+    {
+        double dpi_scale = wayland_surface_dpi_scale(surface->hwnd);
+        if (dpi_scale > 0) initial_scale = dpi_scale;
+    }
+    wayland_surface_init_fractional_scale(surface, initial_scale);
     wayland_zone_create_item(surface);
     wayland_zone_place(surface);
     wayland_wex_create(surface);

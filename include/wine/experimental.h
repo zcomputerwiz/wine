@@ -22,11 +22,44 @@
 #define __WINE_WINE_EXPERIMENTAL_H
 
 #include <windef.h>
-#include <winbase.h>
 
 /* WINE_EXPERIMENTAL is a list of feature names separated by commas or spaces, compared case-insensitively.
  * "all" turns on every feature, "none" (or an unset variable) none. The variable is read on every call, so a
  * process may change it before the feature is first used. */
+
+#ifdef WINE_UNIX_LIB
+
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+static inline BOOL __wine_experimental_enabled_unix( const char *name )
+{
+    const char *start, *p, *buffer;
+    size_t name_len;
+
+    buffer = getenv("WINE_EXPERIMENTAL");
+    if (!buffer || !*buffer) return FALSE;
+
+    p = buffer;
+    name_len = strlen(name);
+    while (*p)
+    {
+        while (*p == ',' || *p == ' ') p++;
+        start = p;
+        while (*p && *p != ',' && *p != ' ') p++;
+        if (p == start) continue;
+        if (p - start == 4 && strncasecmp(start, "none", 4) == 0) return FALSE;
+        if (p - start == 3 && strncasecmp(start, "all", 3) == 0) return TRUE;
+        if ((size_t)(p - start) == name_len && strncasecmp(start, name, name_len) == 0) return TRUE;
+    }
+    return FALSE;
+}
+
+#else /* WINE_UNIX_LIB */
+
+#include <winbase.h>
+
 static inline BOOL __wine_experimental_enabled( const WCHAR *name )
 {
     WCHAR buffer[256];
@@ -48,5 +81,7 @@ static inline BOOL __wine_experimental_enabled( const WCHAR *name )
     }
     return FALSE;
 }
+
+#endif /* WINE_UNIX_LIB */
 
 #endif /* __WINE_WINE_EXPERIMENTAL_H */

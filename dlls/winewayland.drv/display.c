@@ -196,12 +196,25 @@ static void wayland_add_device_gpu(const struct gdi_device_manager *device_manag
     device_manager->add_gpu(NULL, &pci_id, NULL, param);
 }
 
+/* The output's DPI: the same longer-side rule as wayland_output_scale_for_rect (the mode is the panel's, unrotated,
+ * the logical size is rotated), expressed in physical pixels per inch. An output with no current mode or no logical
+ * size gets the system DPI. */
+static UINT wayland_output_dpi(const struct wayland_output_state *output)
+{
+    if (!output->current_mode || output->logical_w <= 0 || output->logical_h <= 0)
+        return NtUserGetSystemDpiForProcess( NULL );
+    return (UINT)(96.0 * max(output->current_mode->width, output->current_mode->height) /
+                  max(output->logical_w, output->logical_h) + 0.5);
+}
+
 static void wayland_add_device_source(const struct gdi_device_manager *device_manager,
                                        void *param, UINT state_flags, struct output_info *output_info)
 {
     UINT dpi = NtUserGetSystemDpiForProcess( NULL );
+
     TRACE("name=%s state_flags=0x%x\n",
           output_info->output->name, state_flags);
+    if (wayland_experimental_dpi()) dpi = wayland_output_dpi(output_info->output);
     device_manager->add_source(output_info->output->name, state_flags, dpi, param);
 }
 

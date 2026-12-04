@@ -404,6 +404,9 @@ void wayland_output_use_xdg_extension(struct wayland_output *output);
 extern const struct wp_color_manager_v1_listener color_manager_listener;
 void color_management_init(void);
 
+/* The WINE_EXPERIMENTAL=waylanddpi switch, read once per process. */
+BOOL wayland_experimental_dpi(void);
+
 struct wayland_surface *wayland_surface_create(HWND hwnd);
 void wayland_surface_destroy(struct wayland_surface *surface);
 void wayland_surface_make_toplevel(struct wayland_surface *surface);
