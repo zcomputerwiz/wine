@@ -486,6 +486,7 @@ void wayland_surface_destroy(struct wayland_surface *surface)
 
     if (surface->wl_surface)
     {
+        wayland_layers_detach(surface->wl_surface);
         wl_surface_destroy(surface->wl_surface);
         surface->wl_surface = NULL;
     }

@@ -44,6 +44,7 @@
 #include "color-management-v1-client-protocol.h"
 #include "xx-zones-v1-client-protocol.h"
 #include "wex-window-v1-client-protocol.h"
+#include "linux-dmabuf-v1-client-protocol.h"
 
 #include "windef.h"
 #include "winbase.h"
@@ -197,6 +198,7 @@ struct wayland
     struct wp_color_manager_v1 *wp_color_manager_v1;
     struct xx_zone_manager_v1 *zone_manager;
     struct wex_window_manager_v1 *wex_manager;
+    uint32_t wex_manager_id, wex_manager_version;  /* its global, bound again at 17 for layer effects */
     struct xx_zone_v1 *zone;
     int zone_width, zone_height;
     struct wayland_seat seat;
@@ -388,6 +390,21 @@ void WAYLAND_SetCapture(HWND hwnd, UINT flags, HWND previous);
 void wayland_wex_flush_activation(struct wayland_surface *surface);
 void wayland_wex_update_hosting(struct wayland_surface *surface);
 void wayland_wex_dispatch_resize(HWND hwnd);
+
+/**********************************************************************
+ *          WGL_WINE_layer (wayland_layer.c)
+ */
+
+struct opengl_layer_buffer;
+struct opengl_layer_state;
+void wayland_layer_bind_dmabuf(struct wl_registry *registry, uint32_t id, uint32_t version);
+BOOL wayland_layers_supported(void);
+void wayland_layers_detach(struct wl_surface *parent);
+void *wayland_layer_create(HWND hwnd);
+BOOL wayland_layer_set_buffers(void *layer, UINT count, const struct opengl_layer_buffer *buffers, SIZE size);
+BOOL wayland_layer_commit(HWND toplevel, UINT count, void **layers, const struct opengl_layer_state *states);
+BOOL wayland_layer_query(void *layer, unsigned int attribute, int *value);
+void wayland_layer_destroy(void *layer);
 HWND wayland_keyboard_get_focused_hwnd(void);
 
 /**********************************************************************

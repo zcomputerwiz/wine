@@ -134,6 +134,8 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
     else if (strcmp(interface, "wex_window_manager_v1") == 0)
     {
         process_wayland.wex_manager = wl_registry_bind(registry, id, &wex_window_manager_v1_interface, min(version, 11));
+        process_wayland.wex_manager_id = id;
+        process_wayland.wex_manager_version = version;
         wex_window_manager_v1_add_listener(process_wayland.wex_manager, &wex_manager_listener, NULL);
     }
     else if (strcmp(interface, "xx_zone_manager_v1") == 0)
@@ -178,6 +180,8 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
             wayland_data_device_init();
         }
     }
+    else if (strcmp(interface, "zwp_linux_dmabuf_v1") == 0)
+        wayland_layer_bind_dmabuf(registry, id, version);
     else if (strcmp(interface, "wp_viewporter") == 0)
     {
         process_wayland.wp_viewporter =

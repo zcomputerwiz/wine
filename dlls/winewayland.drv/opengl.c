@@ -244,6 +244,14 @@ UINT WAYLAND_OpenGLInit(UINT version, const struct opengl_funcs *opengl_funcs, c
     wayland_driver_funcs.p_texture_export = (*driver_funcs)->p_texture_export;
     wayland_driver_funcs.p_texture_import = (*driver_funcs)->p_texture_import;
     p_egl_describe_pixel_format = (*driver_funcs)->p_describe_pixel_format;
+    if (wayland_layers_supported())
+    {
+        wayland_driver_funcs.p_layer_create = wayland_layer_create;
+        wayland_driver_funcs.p_layer_set_buffers = wayland_layer_set_buffers;
+        wayland_driver_funcs.p_layer_commit = wayland_layer_commit;
+        wayland_driver_funcs.p_layer_query = wayland_layer_query;
+        wayland_driver_funcs.p_layer_destroy = wayland_layer_destroy;
+    }
 
     *driver_funcs = &wayland_driver_funcs;
     return STATUS_SUCCESS;

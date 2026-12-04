@@ -24,6 +24,7 @@ SOURCES = \
 	wayland.c \
 	wayland_data_device.c \
 	wayland_keyboard.c \
+	wayland_layer.c \
 	wayland_output.c \
 	wayland_pointer.c \
 	wayland_surface.c \

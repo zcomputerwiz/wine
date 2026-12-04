@@ -1,0 +1,487 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later
+ * Copyright 2026 WineExplorer contributors
+ * WGL_WINE_layer: DirectComposition layers as synchronized subsurfaces of a window, so the compositor composes
+ * them as DWM composes a DComp visual tree (docs/WAYLAND_DCOMP_LAYERS.md, G2).
+ */
+#if 0
+#pragma makedep unix
+#endif
+#include "config.h"
+#include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <pthread.h>
+#include <string.h>
+#include "waylanddrv.h"
+#include "wine/list.h"
+#include "wine/opengl_driver.h"
+#include "wine/debug.h"
+WINE_DEFAULT_DEBUG_CHANNEL(waylanddrv);
+
+#define MAX_LAYER_BUFFERS 8
+
+struct wayland_layer
+{
+    struct list entry;
+    UINT id;                            /* names the layer in frame callbacks, which may outlive it */
+    HWND hwnd;                          /* the DComp target, its client surface is below the layers */
+    struct wl_surface *wl_surface;
+    struct wl_surface *parent;          /* the window surface the subsurface belongs to, NULL: none */
+    struct wl_subsurface *wl_subsurface;
+    struct wp_viewport *wp_viewport;
+    struct wp_alpha_modifier_surface_v1 *alpha;
+    struct wex_surface_effects_v1 *effects;
+    struct wl_buffer *buffers[MAX_LAYER_BUFFERS];
+    UINT buffer_count;
+    SIZE size;
+    int attached;                       /* buffer attached last, -1: none */
+    UINT show_count;                    /* show_count of the state attached last */
+    struct wl_callback *frame;          /* frame callback of the last attach */
+    int frame_buffer;                   /* and its buffer */
+    int presented;                      /* buffer the compositor presented last, -1: none */
+};
+
+struct dmabuf_modifier
+{
+    uint32_t format;
+    uint64_t modifier;
+};
+
+static pthread_mutex_t layers_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct list layers = LIST_INIT(layers);
+static UINT next_layer_id = 1;
+static struct zwp_linux_dmabuf_v1 *dmabuf;
+static struct dmabuf_modifier *dmabuf_modifiers;
+static UINT dmabuf_modifier_count;
+static struct wex_window_manager_v1 *effects_manager;
+
+static void dmabuf_handle_format(void *data, struct zwp_linux_dmabuf_v1 *dmabuf, uint32_t format)
+{
+}
+
+static void dmabuf_handle_modifier(void *data, struct zwp_linux_dmabuf_v1 *dmabuf, uint32_t format,
+                                   uint32_t modifier_hi, uint32_t modifier_lo)
+{
+    struct dmabuf_modifier *modifiers;
+
+    pthread_mutex_lock(&layers_mutex);
+    if ((modifiers = realloc(dmabuf_modifiers, (dmabuf_modifier_count + 1) * sizeof(*modifiers))))
+    {
+        dmabuf_modifiers = modifiers;
+        modifiers[dmabuf_modifier_count].format = format;
+        modifiers[dmabuf_modifier_count].modifier = (uint64_t)modifier_hi << 32 | modifier_lo;
+        dmabuf_modifier_count++;
+    }
+    pthread_mutex_unlock(&layers_mutex);
+}
+
+static const struct zwp_linux_dmabuf_v1_listener dmabuf_listener =
+{
+    dmabuf_handle_format,
+    dmabuf_handle_modifier,
+};
+
+/* zwp_linux_dmabuf_v1 version 3 lists every format and modifier it imports, the import is checked against them */
+void wayland_layer_bind_dmabuf(struct wl_registry *registry, uint32_t id, uint32_t version)
+{
+    if (version < 3 || dmabuf) return;
+    dmabuf = wl_registry_bind(registry, id, &zwp_linux_dmabuf_v1_interface, 3);
+    zwp_linux_dmabuf_v1_add_listener(dmabuf, &dmabuf_listener, NULL);
+}
+
+BOOL wayland_layers_supported(void)
+{
+    return dmabuf && process_wayland.wl_subcompositor && process_wayland.wp_viewporter;
+}
+
+static void effects_manager_native_environment(void *data, struct wex_window_manager_v1 *manager,
+                                               const char *socket, const char *xdisplay)
+{
+}
+
+static void effects_manager_frame(void *data, struct wex_window_manager_v1 *manager, uint32_t frame,
+                                  uint32_t sec_hi, uint32_t sec_lo, uint32_t nsec)
+{
+}
+
+static void effects_manager_shell_key(void *data, struct wex_window_manager_v1 *manager, uint32_t keysym,
+                                      uint32_t modifiers, uint32_t state)
+{
+}
+
+static const struct wex_window_manager_v1_listener effects_manager_listener =
+{
+    effects_manager_native_environment,
+    effects_manager_frame,
+    effects_manager_shell_key,
+};
+
+/* wex_surface_effects_v1 needs the manager at version 17; the driver's own manager stays at 11, so that processes
+ * without layers do not receive the per-frame events of version 14. Called with layers_mutex held. */
+static struct wex_window_manager_v1 *get_effects_manager(void)
+{
+    if (!effects_manager && process_wayland.wex_manager_version >= 17)
+    {
+        effects_manager = wl_registry_bind(process_wayland.wl_registry, process_wayland.wex_manager_id,
+                                           &wex_window_manager_v1_interface, 17);
+        if (effects_manager) wex_window_manager_v1_add_listener(effects_manager, &effects_manager_listener, NULL);
+    }
+    return effects_manager;
+}
+
+static void layer_frame_done(void *data, struct wl_callback *callback, uint32_t time)
+{
+    UINT id = (UINT)(UINT_PTR)data;
+    struct wayland_layer *layer;
+
+    pthread_mutex_lock(&layers_mutex);
+    LIST_FOR_EACH_ENTRY(layer, &layers, struct wayland_layer, entry)
+    {
+        if (layer->id != id || layer->frame != callback) continue;
+        TRACE("layer %u presented buffer %d\n", id, layer->frame_buffer);
+        layer->presented = layer->frame_buffer;
+        layer->frame = NULL;
+        wl_callback_destroy(callback);
+        break;
+    }
+    /* otherwise the layer is gone or attached another buffer, and destroyed the callback itself */
+    pthread_mutex_unlock(&layers_mutex);
+}
+
+static const struct wl_callback_listener layer_frame_listener =
+{
+    layer_frame_done,
+};
+
+static void layer_destroy_buffers(struct wayland_layer *layer)
+{
+    UINT i;
+    for (i = 0; i < layer->buffer_count; i++) wl_buffer_destroy(layer->buffers[i]);
+    layer->buffer_count = 0;
+}
+
+static void layer_detach(struct wayland_layer *layer)
+{
+    if (layer->wl_subsurface) wl_subsurface_destroy(layer->wl_subsurface);
+    layer->wl_subsurface = NULL;
+    layer->parent = NULL;
+    layer->attached = -1;
+}
+
+void *wayland_layer_create(HWND hwnd)
+{
+    struct wex_window_manager_v1 *manager;
+    struct wayland_layer *layer;
+    struct wl_region *empty;
+
+    if (!(layer = calloc(1, sizeof(*layer)))) return NULL;
+    layer->hwnd = hwnd;
+    layer->attached = layer->presented = layer->frame_buffer = -1;
+
+    if (!(layer->wl_surface = wl_compositor_create_surface(process_wayland.wl_compositor))) goto failed;
+    if (!(layer->wp_viewport = wp_viewporter_get_viewport(process_wayland.wp_viewporter, layer->wl_surface)))
+        goto failed;
+    /* layers draw only: input goes to the window below, as for client surfaces */
+    if ((empty = wl_compositor_create_region(process_wayland.wl_compositor)))
+    {
+        wl_surface_set_input_region(layer->wl_surface, empty);
+        wl_region_destroy(empty);
+    }
+    if (process_wayland.wp_alpha_modifier_v1)
+        layer->alpha = wp_alpha_modifier_v1_get_surface(process_wayland.wp_alpha_modifier_v1, layer->wl_surface);
+
+    pthread_mutex_lock(&layers_mutex);
+    if ((manager = get_effects_manager()))
+        layer->effects = wex_window_manager_v1_get_surface_effects(manager, layer->wl_surface);
+    layer->id = next_layer_id++;
+    list_add_tail(&layers, &layer->entry);
+    pthread_mutex_unlock(&layers_mutex);
+
+    TRACE("hwnd %p layer %u surface %p alpha %p effects %p\n", hwnd, layer->id, layer->wl_surface,
+          layer->alpha, layer->effects);
+    return layer;
+
+failed:
+    ERR("Failed to create a layer surface for hwnd %p\n", hwnd);
+    if (layer->wp_viewport) wp_viewport_destroy(layer->wp_viewport);
+    if (layer->wl_surface) wl_surface_destroy(layer->wl_surface);
+    free(layer);
+    return NULL;
+}
+
+void wayland_layer_destroy(void *data)
+{
+    struct wayland_layer *layer = data;
+
+    TRACE("layer %u\n", layer->id);
+
+    pthread_mutex_lock(&layers_mutex);
+    list_remove(&layer->entry);
+    if (layer->frame) wl_callback_destroy(layer->frame);
+    if (layer->effects) wex_surface_effects_v1_destroy(layer->effects);
+    if (layer->alpha) wp_alpha_modifier_surface_v1_destroy(layer->alpha);
+    wp_viewport_destroy(layer->wp_viewport);
+    layer_detach(layer);
+    wl_surface_destroy(layer->wl_surface);
+    layer_destroy_buffers(layer);
+    pthread_mutex_unlock(&layers_mutex);
+    wl_display_flush(process_wayland.wl_display);
+    free(layer);
+}
+
+/* a window surface is about to be destroyed: its layer subsurfaces would become inert, the next commit makes new ones */
+void wayland_layers_detach(struct wl_surface *parent)
+{
+    struct wayland_layer *layer;
+
+    pthread_mutex_lock(&layers_mutex);
+    LIST_FOR_EACH_ENTRY(layer, &layers, struct wayland_layer, entry)
+        if (layer->parent == parent) layer_detach(layer);
+    pthread_mutex_unlock(&layers_mutex);
+}
+
+struct dmabuf_import
+{
+    struct wl_buffer *buffer;
+    BOOL done;
+};
+
+static void params_handle_created(void *data, struct zwp_linux_buffer_params_v1 *params, struct wl_buffer *buffer)
+{
+    struct dmabuf_import *import = data;
+    import->buffer = buffer;
+    import->done = TRUE;
+}
+
+static void params_handle_failed(void *data, struct zwp_linux_buffer_params_v1 *params)
+{
+    struct dmabuf_import *import = data;
+    import->done = TRUE;
+}
+
+static const struct zwp_linux_buffer_params_v1_listener params_listener =
+{
+    params_handle_created,
+    params_handle_failed,
+};
+
+/* called with layers_mutex held */
+static BOOL dmabuf_supported(uint32_t format, uint64_t modifier)
+{
+    UINT i;
+    for (i = 0; i < dmabuf_modifier_count; i++)
+        if (dmabuf_modifiers[i].format == format && dmabuf_modifiers[i].modifier == modifier) return TRUE;
+    return FALSE;
+}
+
+/* the asynchronous create: a buffer the compositor refuses is reported, not a protocol error */
+static struct wl_buffer *import_dmabuf(struct wl_event_queue *queue, const struct opengl_layer_buffer *desc, SIZE size)
+{
+    struct dmabuf_import import = {0};
+    struct zwp_linux_buffer_params_v1 *params;
+    struct zwp_linux_dmabuf_v1 *wrapper;
+
+    if (!(wrapper = wl_proxy_create_wrapper(dmabuf))) return NULL;
+    wl_proxy_set_queue((struct wl_proxy *)wrapper, queue);
+    params = zwp_linux_dmabuf_v1_create_params(wrapper);
+    wl_proxy_wrapper_destroy(wrapper);
+    if (!params) return NULL;
+
+    zwp_linux_buffer_params_v1_add_listener(params, &params_listener, &import);
+    zwp_linux_buffer_params_v1_add(params, desc->fd, 0, desc->offset, desc->stride,
+                                   desc->modifier >> 32, desc->modifier & 0xffffffff);
+    zwp_linux_buffer_params_v1_create(params, size.cx, size.cy, desc->format, 0);
+    while (!import.done && wl_display_roundtrip_queue(process_wayland.wl_display, queue) != -1) continue;
+    zwp_linux_buffer_params_v1_destroy(params);
+
+    /* release events go to the process queue, where nothing listens for them */
+    if (import.buffer) wl_proxy_set_queue((struct wl_proxy *)import.buffer, process_wayland.wl_event_queue);
+    return import.buffer;
+}
+
+BOOL wayland_layer_set_buffers(void *data, UINT count, const struct opengl_layer_buffer *buffers, SIZE size)
+{
+    struct wl_buffer *imported[MAX_LAYER_BUFFERS];
+    struct wayland_layer *layer = data;
+    struct wl_event_queue *queue;
+    BOOL supported = TRUE;
+    UINT i, j;
+
+    TRACE("layer %u count %u size %dx%d\n", layer->id, count, (int)size.cx, (int)size.cy);
+
+    if (count > MAX_LAYER_BUFFERS) return FALSE;
+
+    pthread_mutex_lock(&layers_mutex);
+    for (i = 0; i < count; i++) supported = supported && dmabuf_supported(buffers[i].format, buffers[i].modifier);
+    pthread_mutex_unlock(&layers_mutex);
+
+    i = 0;
+    if (supported && (queue = wl_display_create_queue(process_wayland.wl_display)))
+    {
+        for (; i < count; i++) if (!(imported[i] = import_dmabuf(queue, buffers + i, size))) break;
+        wl_display_dispatch_queue_pending(process_wayland.wl_display, queue);
+        wl_event_queue_destroy(queue);
+    }
+
+    if (i < count)
+    {
+        static LONG once;
+        if (!InterlockedExchange(&once, 1))
+            WARN("Failed to import buffer format %#x modifier %#jx (listed %u), layers fall back\n",
+                 buffers[i].format, (uintmax_t)buffers[i].modifier, supported);
+        for (j = 0; j < i; j++) wl_buffer_destroy(imported[j]);
+        return FALSE;
+    }
+
+    pthread_mutex_lock(&layers_mutex);
+    /* the attached buffer keeps showing until the next commit attaches one of the new set */
+    layer_destroy_buffers(layer);
+    memcpy(layer->buffers, imported, count * sizeof(*imported));
+    layer->buffer_count = count;
+    layer->size = size;
+    layer->attached = -1;
+    pthread_mutex_unlock(&layers_mutex);
+    return TRUE;
+}
+
+/* called with layers_mutex held */
+static void layer_apply(struct wayland_layer *layer, struct wayland_surface *surface,
+                        const struct opengl_layer_state *state, struct wl_surface *below)
+{
+    RECT rect = map_rect_to_surface(surface, state->rect), source = state->source;
+    BOOL attach;
+
+    if (state->buffer < 0 || state->buffer >= (int)layer->buffer_count || IsRectEmpty(&rect))
+    {
+        if (layer->attached != -1) wl_surface_attach(layer->wl_surface, NULL, 0, 0);
+        layer->attached = -1;
+        wl_surface_commit(layer->wl_surface);
+        return;
+    }
+
+    wl_subsurface_set_position(layer->wl_subsurface, rect.left, rect.top);
+    wl_subsurface_place_above(layer->wl_subsurface, below);
+
+    /* the source must lie inside the buffer, or the commit is a protocol error */
+    source.right = min(source.right, layer->size.cx);
+    source.bottom = min(source.bottom, layer->size.cy);
+    if (IsRectEmpty(&source) || (!source.left && !source.top && source.right == layer->size.cx &&
+                                 source.bottom == layer->size.cy))
+        wp_viewport_set_source(layer->wp_viewport, wl_fixed_from_int(-1), wl_fixed_from_int(-1),
+                               wl_fixed_from_int(-1), wl_fixed_from_int(-1));
+    else
+        wp_viewport_set_source(layer->wp_viewport, wl_fixed_from_int(source.left), wl_fixed_from_int(source.top),
+                               wl_fixed_from_int(source.right - source.left),
+                               wl_fixed_from_int(source.bottom - source.top));
+    wp_viewport_set_destination(layer->wp_viewport, rect.right - rect.left, rect.bottom - rect.top);
+
+    if (layer->alpha)
+        wp_alpha_modifier_surface_v1_set_multiplier(layer->alpha,
+                                                    (uint64_t)min(state->opacity, 65535) * UINT32_MAX / 65535);
+    else if (state->opacity < 65535)
+        WARN("layer %u: no wp_alpha_modifier_v1, opacity %u ignored\n", layer->id, state->opacity);
+
+    if (layer->effects)
+    {
+        UINT radius = state->corner_radius ? max(1, (UINT)round(state->corner_radius / surface->window.scale)) : 0;
+        wex_surface_effects_v1_set_corner_radius(layer->effects, radius, radius ? state->corner_mask : 0);
+        wex_surface_effects_v1_set_filter(layer->effects, state->filter ? WEX_SURFACE_EFFECTS_V1_FILTER_NEAREST
+                                                                        : WEX_SURFACE_EFFECTS_V1_FILTER_LINEAR);
+    }
+    else if (state->corner_radius || state->filter)
+        WARN("layer %u: no wex_surface_effects_v1, radius %u filter %u ignored\n", layer->id,
+             state->corner_radius, state->filter);
+
+    attach = layer->attached != state->buffer || layer->show_count != state->show_count;
+    if (attach)
+    {
+        wl_surface_attach(layer->wl_surface, layer->buffers[state->buffer], 0, 0);
+        wl_surface_damage_buffer(layer->wl_surface, 0, 0, INT32_MAX, INT32_MAX);
+        if (layer->frame) wl_callback_destroy(layer->frame);
+        if ((layer->frame = wl_surface_frame(layer->wl_surface)))
+            wl_callback_add_listener(layer->frame, &layer_frame_listener, (void *)(UINT_PTR)layer->id);
+        layer->frame_buffer = state->buffer;
+        layer->attached = state->buffer;
+        layer->show_count = state->show_count;
+    }
+    /* cached until the parent's commit: the subsurface is synchronized */
+    wl_surface_commit(layer->wl_surface);
+}
+
+BOOL wayland_layer_commit(HWND toplevel, UINT count, void **layers, const struct opengl_layer_state *states)
+{
+    struct wayland_client_surface *client;
+    struct wayland_win_data *data, *target;
+    struct wayland_surface *surface;
+    struct wl_surface *below;
+    UINT i;
+
+    TRACE("toplevel %p count %u\n", toplevel, count);
+
+    if (!(data = wayland_win_data_get(toplevel))) return FALSE;
+    if (!(surface = data->wayland_surface) || !surface->wl_surface)
+    {
+        wayland_win_data_release(data);
+        return FALSE;
+    }
+
+    /* the layers go above the target's client surface (its swapchain, when it has one); win_data_mutex is recursive */
+    below = surface->wl_surface;
+    if (count && (target = wayland_win_data_get(((struct wayland_layer *)layers[0])->hwnd)))
+    {
+        if ((client = target->client_surface) && client->toplevel == toplevel && client->wl_subsurface)
+            below = client->wl_surface;
+        wayland_win_data_release(target);
+    }
+
+    pthread_mutex_lock(&layers_mutex);
+    for (i = 0; i < count; i++)
+    {
+        struct wayland_layer *layer = layers[i];
+
+        if (layer->parent != surface->wl_surface)
+        {
+            layer_detach(layer);
+            /* a new subsurface is synchronized: its state applies with the parent's */
+            if (!(layer->wl_subsurface = wl_subcompositor_get_subsurface(process_wayland.wl_subcompositor,
+                                                                         layer->wl_surface, surface->wl_surface)))
+                continue;
+            layer->parent = surface->wl_surface;
+        }
+        layer_apply(layer, surface, states + i, below);
+        below = layer->wl_surface;
+    }
+    pthread_mutex_unlock(&layers_mutex);
+
+    /* DComp's Commit: the window surface's commit applies every layer at once */
+    wayland_surface_ensure_contents(surface);
+    if (surface->processing.serial && surface->processing.processed) wayland_surface_reconfigure(surface);
+    wl_surface_commit(surface->wl_surface);
+    wl_display_flush(process_wayland.wl_display);
+
+    wayland_win_data_release(data);
+    return TRUE;
+}
+
+BOOL wayland_layer_query(void *data, unsigned int attribute, int *value)
+{
+    struct wayland_layer *layer = data;
+    BOOL ret = TRUE;
+
+    pthread_mutex_lock(&layers_mutex);
+    switch (attribute)
+    {
+    case WGL_LAYER_PRESENTED_BUFFER_WINE:
+        *value = layer->presented;
+        break;
+    case WGL_LAYER_EFFECTS_WINE:
+        /* 1: opacity, 2: rounded corners, 4: nearest filtering */
+        *value = (layer->alpha ? 1 : 0) | (layer->effects ? 6 : 0);
+        break;
+    default:
+        ret = FALSE;
+        break;
+    }
+    pthread_mutex_unlock(&layers_mutex);
+    return ret;
+}
