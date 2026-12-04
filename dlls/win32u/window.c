@@ -4754,6 +4754,7 @@ MINMAXINFO get_min_max_info( HWND hwnd )
     DWORD adjusted_style;
     MINMAXINFO minmax;
     INT xinc, yinc;
+    HWND parent;
     RECT rc;
     WND *win;
 
@@ -4770,7 +4771,11 @@ MINMAXINFO get_min_max_info( HWND hwnd )
     else
         adjusted_style = style;
 
-    get_client_rect( NtUserGetAncestor( hwnd, GA_PARENT ), &rc, get_thread_dpi() );
+    /* a top-level window's default maximized size is the primary monitor's, adapted to its own monitor below; in the
+     * desktop's own process the desktop window spans the virtual screen, and its windows maximized across all monitors */
+    parent = NtUserGetAncestor( hwnd, GA_PARENT );
+    if (is_desktop_window( parent )) rc = get_primary_monitor_rect( get_thread_dpi() );
+    else get_client_rect( parent, &rc, get_thread_dpi() );
     adjust_window_rect( &rc, adjusted_style, (style & WS_POPUP) && get_menu( hwnd ), exstyle, get_system_dpi() );
 
     xinc = -rc.left;
