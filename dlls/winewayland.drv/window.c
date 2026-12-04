@@ -789,7 +789,14 @@ LRESULT WAYLAND_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         wayland_configure_window(hwnd);
         return 0;
     case WM_WAYLAND_WEX_UPDATE:
-        if (wp & SWP_FRAMECHANGED)
+        /* A scale change refreshes a hosted frame's client-hole extents with a
+         * frame change. Any other window keeps its Win32 frame: the
+         * pointer-free refresh below updates its reserved edge and render
+         * scale, wayland_surface_update_scale has exposed its surface again,
+         * and with waylanddpi win32u changes its frame and surface itself
+         * (update_window_state, WM_DPICHANGED): a frame change here would be
+         * a second one (stock Wine has none). */
+        if ((wp & SWP_FRAMECHANGED) && NtUserGetProp(hwnd, WEX_WAYLAND_HOST_PROP))
         {
             /* A preferred-scale change affects zone placement, the reserved
              * shell edge and client-hole extents even at unchanged Win32
