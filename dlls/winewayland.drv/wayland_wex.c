@@ -423,7 +423,12 @@ void wayland_wex_update_hosting(struct wayland_surface *surface)
      * before the conversion, and a request made from that rectangle asked for 178x110 for a 240x169 client (B213).
      * Without the property (no shell), or when the shell has not answered in two seconds (logged: a shell that does
      * not convert is a bug), the earlier test applies: the client rectangle has not changed since the last request. */
-    if (!(surface->window.state & (WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED | WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN)))
+    if (wayland_experimental_dpi() && surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL)
+    {
+        /* The DPI scale is not a compositor-driven hint: there is no conversion to wait for, so the wait holds nothing. */
+        surface->wex_scale_wait_since = 0;
+    }
+    else if (!(surface->window.state & (WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED | WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN)))
     {
         ULONG_PTR placed = (ULONG_PTR)NtUserGetProp(surface->hwnd, WEX_WAYLAND_PLACED_SCALE_PROP);
         BOOL waiting = FALSE;
