@@ -3138,12 +3138,17 @@ static BOOL set_monitor_work_area( const RECT *rect, BOOL reposition )
         for (i = 0; list[i]; i++)
         {
             MINMAXINFO minmax;
+            UINT context;
             if ((get_window_long( list[i], GWL_STYLE ) & (WS_VISIBLE | WS_MAXIMIZE | WS_MINIMIZE)) != (WS_VISIBLE | WS_MAXIMIZE))
                 continue;
             if (monitor_from_window( list[i], MONITOR_DEFAULTTONEAREST, dpi ) != changed) continue;
+            /* the window's own DPI, as get_min_max_info answers in it: in the caller's, a DPI-unaware window on a
+             * scaled monitor was given its 96-dpi size as pixels and shrank by the scale (B232) */
+            context = set_thread_dpi_awareness_context( get_window_dpi_awareness_context( list[i] ));
             minmax = get_min_max_info( list[i] );
             NtUserSetWindowPos( list[i], 0, minmax.ptMaxPosition.x, minmax.ptMaxPosition.y, minmax.ptMaxSize.x,
                                 minmax.ptMaxSize.y, SWP_NOZORDER | SWP_NOACTIVATE );
+            set_thread_dpi_awareness_context( context );
         }
         free( list );
     }
