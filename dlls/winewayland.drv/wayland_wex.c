@@ -425,7 +425,23 @@ void wayland_wex_update_hosting(struct wayland_surface *surface)
      * not convert is a bug), the earlier test applies: the client rectangle has not changed since the last request. */
     if (wayland_experimental_dpi() && surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL)
     {
-        /* The DPI scale is not a compositor-driven hint: there is no conversion to wait for, so the wait holds nothing. */
+        /* The DPI scale is not a compositor-driven hint, but WM_DPICHANGED resizes the frame right after the scale
+         * changes: a request made from the old client rectangle at the new scale resizes the native client for
+         * nothing, and its answer races the frame's (B231). Wait for the frame's new rectangle, at most two seconds;
+         * maximized and fullscreen frames keep their size (rule 6), so nothing comes to wait for. */
+        if (!(surface->window.state & (WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED | WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN)) &&
+            surface->wex_host_scale > 0 && surface->window.scale != surface->wex_host_scale &&
+            EqualRect(&surface->window.client_rect, &surface->wex_host_client))
+        {
+            DWORD now = NtGetTickCount();
+            if (!surface->wex_scale_wait_since) surface->wex_scale_wait_since = now ? now : 1;
+            if ((DWORD)(now - surface->wex_scale_wait_since) < 2000)
+            {
+                TRACE("host %p: scale %f -> %f, waiting for WM_DPICHANGED's rectangle\n", surface->hwnd,
+                      surface->wex_host_scale, surface->window.scale);
+                return;
+            }
+        }
         surface->wex_scale_wait_since = 0;
     }
     else if (!(surface->window.state & (WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED | WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN)))
