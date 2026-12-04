@@ -4142,6 +4142,8 @@ struct wined3d_swapchain
     struct wined3d_dcomp_target_scene prepared_scene;
     struct wined3d_texture *prepared_surface;
     BOOL has_prepared_scene;
+    BOOL dcomp_layered;         /* the target scene is shown as compositor layers (WINE_EXPERIMENTAL=dcomplayers) */
+    BOOL dcomp_drawable_used;   /* a composed scene was swapped to the window's drawable */
 };
 
 void wined3d_swapchain_activate(struct wined3d_swapchain *swapchain, BOOL activate);
