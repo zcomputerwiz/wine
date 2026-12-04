@@ -1139,7 +1139,9 @@ HRESULT WINAPI DwmFlush(void)
             deadline = qpc.QuadPart + period;
         for (;;)
         {
-            INT64 left = (deadline - qpc.QuadPart) * 1000 / qpf.QuadPart;
+            /* round up: a truncated 0 ms in the last millisecond before the refresh would return at once, and a
+             * caller flushing in a loop would then spin through that millisecond without waiting */
+            INT64 left = ((deadline - qpc.QuadPart) * 1000 + qpf.QuadPart - 1) / qpf.QuadPart;
             if (left <= 0) break;
             WaitForSingleObject(clock_event, (DWORD)left);
             if (clock_read(&snapshot) && snapshot.frame != frame) break;
