@@ -415,15 +415,39 @@ void wayland_wex_update_hosting(struct wayland_surface *surface)
      * (the window keeps its top left and its device-independent size, wexshell's wex_scale_changed), and the
      * request follows that. A request made now, from the unconverted rectangle at the new scale, resizes the native
      * client for the other scale, and its answer races the conversion. Maximized and fullscreen windows keep the
-     * driver's own conversion (the shell leaves them alone). */
-    if (surface->wex_host_scale > 0 && surface->window.scale != surface->wex_host_scale &&
-        EqualRect(&surface->window.client_rect, &surface->wex_host_client) &&
-        !(surface->window.state & (WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED | WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN)))
+     * driver's own conversion (the shell leaves them alone).
+     * The shell says it has converted by the window's placed scale property (WEX_WAYLAND_PLACED_SCALE_PROP, written
+     * after it has moved the window; the placement scale property is the claim, written before): wait while that
+     * is not the surface's scale. The client rectangle
+     * is not a sign of it: the frame's own metrics change at the new scale (SWP_FRAMECHANGED from the scale event)
+     * before the conversion, and a request made from that rectangle asked for 178x110 for a 240x169 client (B213).
+     * Without the property (no shell), or when the shell has not answered in two seconds (logged: a shell that does
+     * not convert is a bug), the earlier test applies: the client rectangle has not changed since the last request. */
+    if (!(surface->window.state & (WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED | WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN)))
     {
-        TRACE("host %p: scale %f -> %f, waiting for the converted placement\n", surface->hwnd,
-              surface->wex_host_scale, surface->window.scale);
-        return;
+        ULONG_PTR placed = (ULONG_PTR)NtUserGetProp(surface->hwnd, WEX_WAYLAND_PLACED_SCALE_PROP);
+        BOOL waiting = FALSE;
+
+        if (placed && surface->window.scale > 0 && placed != (ULONG_PTR)(surface->window.scale * 120 + 0.5))
+        {
+            DWORD now = NtGetTickCount();
+            if (!surface->wex_scale_wait_since) surface->wex_scale_wait_since = now ? now : 1;
+            if ((DWORD)(now - surface->wex_scale_wait_since) < 2000) waiting = TRUE;
+            else ERR("hwnd %p: the shell has not converted the placement to scale %f in 2 s (%lu)\n", surface->hwnd,
+                     surface->window.scale, (unsigned long)placed);
+        }
+        else surface->wex_scale_wait_since = 0;
+        if (!waiting && surface->wex_host_scale > 0 && surface->window.scale != surface->wex_host_scale &&
+            EqualRect(&surface->window.client_rect, &surface->wex_host_client) && !placed)
+            waiting = TRUE;
+        if (waiting)
+        {
+            TRACE("host %p: scale %f -> %f, waiting for the converted placement\n", surface->hwnd,
+                  surface->wex_host_scale, surface->window.scale);
+            return;
+        }
     }
+    else surface->wex_scale_wait_since = 0;   /* a wait begun before maximizing does not count after the restore */
     if (!surface->wex_resize_pending &&
         (!surface->wex_host_attempted || !EqualRect(&rect, &surface->wex_host_rect) ||
          surface->content_width != surface->wex_host_content_width ||

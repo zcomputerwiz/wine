@@ -228,23 +228,69 @@ static const struct xdg_toplevel_listener xdg_toplevel_listener =
     xdg_toplevel_handle_close
 };
 
-void wp_fractional_scale_handle_scale(void* user_data,
-                                      struct wp_fractional_scale_v1 *fractional_scale_v1,
-                                      uint32_t scale_fixed)
+/* A toplevel's scale is that of the output it is on by Windows' rule (largest intersection with the window rectangle,
+ * a tie keeps the current output: wayland_output_scale_for_rect), not the compositor's preferred scale, which goes by the
+ * largest VISIBLE area: a maximized frame whose border overhangs onto a 150% output, with an opaque native client covering
+ * it on the 100% one, got 1.5, shrank off that output, got 1.0, and so on (KNOWN_BUGS B208 (b)). The output is chosen
+ * again only when the window's top left changed (a move) or it no longer intersects the window: the shell's conversion
+ * after a scale change keeps the top left and resizes, and choosing again on that resize could flip a window near the
+ * boundary back and forth. A resize across the boundary therefore changes the scale on the next move (Windows judges on
+ * a resize too). A window on no output keeps its scale. The compositor's scale is used for other roles, for a window
+ * with no scale yet on no output, and for a window on one output
+ * only: a live change of that output's scale reaches the window first as the compositor's preferred scale, before the
+ * output's own events, and taking it at once keeps a hosted frame's conversion in step (the rule there let it drift).
+ * Unless that preferred scale was held while the window intersected two outputs or more: it was chosen by visible area
+ * (a restored maximized frame that overhung a 150% output still had 1.5), so the rule decides until a new one arrives.
+ * An output's own change (its scale) chooses again from the output events (wayland_surfaces_choose_scale). */
+static UINT choose_scale(HWND hwnd, struct wayland_win_data *data, struct wayland_surface *surface)
+{
+    UINT hint = (UINT)(surface->preferred_scale * 120.0 + 0.5), scale, count;
+    const RECT *rect = &data->rects.window;
+    uint32_t output_id = surface->scale_output_id;
+    BOOL rechoose;
+
+    if (surface->role != WAYLAND_SURFACE_ROLE_TOPLEVEL || rect->right <= rect->left || rect->bottom <= rect->top)
+        return hint;
+    rechoose = !surface->scale_output_id || rect->left != surface->scale_origin.x || rect->top != surface->scale_origin.y;
+    /* on no output (minimized to -32000, or moved off every output) the window keeps its scale, as on Windows; the
+     * compositor's hint may be one an overhang left (B208 (b)) */
+    if (!(count = wayland_output_scale_for_rect(rect, rechoose, &output_id, &scale)))
+        return surface->window.scale > 0 ? 0 : hint;
+    /* the output is recorded on one output too: a tie later keeps it, and a resize or restack that keeps the top left
+     * asks for no new choice (WAYLAND_WindowPosChanged) */
+    surface->scale_output_id = output_id;
+    surface->scale_origin.x = rect->left;
+    surface->scale_origin.y = rect->top;
+    if (count > 1) surface->preferred_scale_overhang = TRUE;
+    else if (!surface->preferred_scale_overhang) return hint;
+    if (scale != hint) TRACE("hwnd %p window %s: output %u at %u, compositor's %u\n", hwnd, wine_dbgstr_rect(rect),
+                             surface->scale_output_id, scale, hint);
+    return scale;
+}
+
+/* Applies the scale chosen for the window (choose_scale) if it changed; called for the compositor's preferred scale
+ * and when the window moved (WM_WAYLAND_CHOOSE_SCALE). */
+void wayland_surface_update_scale(HWND hwnd)
 {
     struct wayland_win_data *data;
     struct wayland_surface *surface;
-    double scale = scale_fixed / 120.0;
-    HWND hwnd = user_data;
-
-    TRACE("hwnd=%p scale=%lf\n", hwnd, scale);
+    UINT scale_fixed;
+    double scale;
 
     if (!(data = wayland_win_data_get(hwnd))) return;
-    if (!(surface = data->wayland_surface) || scale == surface->window.scale)
+    if (!(surface = data->wayland_surface) || surface->preferred_scale <= 0)
     {
         wayland_win_data_release(data);
         return;
     }
+    scale_fixed = choose_scale(hwnd, data, surface);
+    scale = scale_fixed / 120.0;
+    if (!scale_fixed || scale == surface->window.scale)
+    {
+        wayland_win_data_release(data);
+        return;
+    }
+    TRACE("hwnd=%p scale %lf -> %lf\n", hwnd, surface->window.scale, scale);
 
     /* The shell converts the placement of every restored window across a scale change from outside (explorer), but it
      * cannot see the restore rectangle of a maximized window of another process (GetWindowPlacement gives it the
@@ -284,6 +330,25 @@ void wp_fractional_scale_handle_scale(void* user_data,
     wayland_win_data_release(data);
 
     NtUserExposeWindowSurface(hwnd, 0, NULL);
+}
+
+void wp_fractional_scale_handle_scale(void* user_data,
+                                      struct wp_fractional_scale_v1 *fractional_scale_v1,
+                                      uint32_t scale_fixed)
+{
+    struct wayland_win_data *data;
+    HWND hwnd = user_data;
+
+    TRACE("hwnd=%p scale=%lf\n", hwnd, scale_fixed / 120.0);
+
+    if (!(data = wayland_win_data_get(hwnd))) return;
+    if (data->wayland_surface)
+    {
+        data->wayland_surface->preferred_scale = scale_fixed / 120.0;
+        data->wayland_surface->preferred_scale_overhang = FALSE;   /* choose_scale sets it again on two outputs */
+    }
+    wayland_win_data_release(data);
+    wayland_surface_update_scale(hwnd);
 }
 
 static const struct wp_fractional_scale_v1_listener wp_fractional_scale_listener =
@@ -419,11 +484,13 @@ static void wayland_surface_init_fractional_scale(struct wayland_surface *surfac
     if (process_wayland.wex_manager)
     {
         NtUserSetProp(surface->hwnd, WEX_WAYLAND_SCALE_PROP,
-                      (HANDLE)(ULONG_PTR)(unsigned int)(initial_scale * 120));
+                      (HANDLE)(ULONG_PTR)(unsigned int)(initial_scale * 120 + 0.5));
         /* the scale the window's placement is in, until the shell converts it (wexshell's scale_window); a surface
          * made again for the same window (its frame changed) keeps what the shell last converted to */
         if (!NtUserGetProp(surface->hwnd, WEX_WAYLAND_PLACEMENT_SCALE_PROP))
-            NtUserSetProp(surface->hwnd, WEX_WAYLAND_PLACEMENT_SCALE_PROP, (HANDLE)(ULONG_PTR)(unsigned int)(initial_scale * 120));
+            NtUserSetProp(surface->hwnd, WEX_WAYLAND_PLACEMENT_SCALE_PROP, (HANDLE)(ULONG_PTR)(unsigned int)(initial_scale * 120 + 0.5));
+        if (!NtUserGetProp(surface->hwnd, WEX_WAYLAND_PLACED_SCALE_PROP))
+            NtUserSetProp(surface->hwnd, WEX_WAYLAND_PLACED_SCALE_PROP, (HANDLE)(ULONG_PTR)(unsigned int)(initial_scale * 120 + 0.5));
     }
 
     if (!process_wayland.wp_fractional_scale_manager_v1) return;

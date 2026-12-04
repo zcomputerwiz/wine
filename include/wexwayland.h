@@ -33,6 +33,9 @@
 /* The scale (1/120) a window's placement is in: set by the driver with the surface's first scale, written afterwards only by the
  * shell, which converts the window from it to WEX_WAYLAND_SCALE_PROP (wexshell scale_window). */
 #define WEX_WAYLAND_PLACEMENT_SCALE_PROP u"__wex_placement_scale_120"
+/* The scale (1/120) the shell has finished converting the window's placement to (written after the window was moved,
+ * where the claim above is written before): hosted layout requests wait for it to be the surface's scale. */
+#define WEX_WAYLAND_PLACED_SCALE_PROP u"__wex_placed_scale_120"
 #define WEX_WAYLAND_GROUP_DETACHED 0
 #define WEX_WAYLAND_GROUP_ACTIVE 1
 #define WEX_WAYLAND_GROUP_NOT_READY 2
