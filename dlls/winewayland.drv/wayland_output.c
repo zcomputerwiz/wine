@@ -379,6 +379,8 @@ void wayland_output_destroy(struct wayland_output *output)
     wl_output_destroy(output->wl_output);
     free(output);
 
+    /* a window on the removed output gets no event from the outputs left: choose its output again */
+    wayland_surfaces_choose_scale();
     maybe_init_display_devices();
 }
 

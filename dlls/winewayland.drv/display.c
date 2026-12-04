@@ -374,7 +374,9 @@ UINT wayland_output_scale_for_rect(const RECT *rect, BOOL rechoose, uint32_t *ou
     if (best)
     {
         *output_id = best->global_id;
-        *scale = (UINT)(best->current.current_mode->width * 120.0 / best->current.logical_w + 0.5);
+        /* longer side over longer side: the mode is the panel's, unrotated, the logical size is rotated (90 or 270) */
+        *scale = (UINT)(max(best->current.current_mode->width, best->current.current_mode->height) * 120.0 /
+                        max(best->current.logical_w, best->current.logical_h) + 0.5);
     }
 
     pthread_mutex_unlock(&process_wayland.output_mutex);

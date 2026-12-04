@@ -430,9 +430,9 @@ void wayland_wex_update_hosting(struct wayland_surface *surface)
 
         if (placed && surface->window.scale > 0 && placed != (ULONG_PTR)(surface->window.scale * 120 + 0.5))
         {
-            ULONGLONG now = NtGetTickCount();
+            DWORD now = NtGetTickCount();
             if (!surface->wex_scale_wait_since) surface->wex_scale_wait_since = now ? now : 1;
-            if (now - surface->wex_scale_wait_since < 2000) waiting = TRUE;
+            if ((DWORD)(now - surface->wex_scale_wait_since) < 2000) waiting = TRUE;
             else ERR("hwnd %p: the shell has not converted the placement to scale %f in 2 s (%lu)\n", surface->hwnd,
                      surface->window.scale, (unsigned long)placed);
         }
@@ -447,6 +447,7 @@ void wayland_wex_update_hosting(struct wayland_surface *surface)
             return;
         }
     }
+    else surface->wex_scale_wait_since = 0;   /* a wait begun before maximizing does not count after the restore */
     if (!surface->wex_resize_pending &&
         (!surface->wex_host_attempted || !EqualRect(&rect, &surface->wex_host_rect) ||
          surface->content_width != surface->wex_host_content_width ||
