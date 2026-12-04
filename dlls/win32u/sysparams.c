@@ -2411,6 +2411,55 @@ static UINT monitor_get_dpi( struct monitor *monitor, struct ratio *scale_x, str
     return dpi;
 }
 
+/* display_lock must be held; the monitor's source must be attached */
+static RECT monitor_scaled_rect( struct monitor *monitor, UINT dpi )
+{
+    struct source *source = monitor->source;
+    struct ratio x, y, scale;
+    RECT rect;
+
+    monitor_get_dpi( monitor, &x, &y );
+    scale = min_ratio( x, y );
+    SetRect( &rect, source->physical.dmPosition.x, source->physical.dmPosition.y,
+             source->physical.dmPosition.x + source->physical.dmPelsWidth,
+             source->physical.dmPosition.y + source->physical.dmPelsHeight );
+    return map_dpi_rect( rect, scale.num, dpi * scale.den );
+}
+
+/* display_lock must be held
+ * Virtual coordinates for a DPI other than the monitor's scale the monitor around (0,0), unless that would make it
+ * overlap a monitor of another DPI: then Windows keeps its physical top left (a 150% monitor right of a 100% primary
+ * is at its physical left for an unaware program, a 150%/150% pair is scaled around (0,0); measured on Windows 10).
+ * Returns what to add to the coordinates scaled around (0,0).
+ * ponytail: one overlap pass against unshifted neighbours; chains of three or more mixed-DPI monitors may need more. */
+static POINT monitor_virt_shift( struct monitor *monitor, UINT dpi )
+{
+    struct source *source = monitor->source;
+    POINT shift = {0, 0};
+    struct monitor *other;
+    struct ratio x, y;
+    RECT rect, other_rect, tmp;
+    UINT monitor_dpi;
+
+    if (!source || !(source->state_flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)) return shift;
+    monitor_dpi = monitor_get_dpi( monitor, &x, &y );
+    if (!dpi || dpi == monitor_dpi) return shift;
+    rect = monitor_scaled_rect( monitor, dpi );
+
+    LIST_FOR_EACH_ENTRY( other, &monitors, struct monitor, entry )
+    {
+        if (other == monitor || !other->source || other->source == source) continue;
+        if (!(other->source->state_flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)) continue;
+        if (monitor_get_dpi( other, &x, &y ) == monitor_dpi) continue;
+        other_rect = monitor_scaled_rect( other, dpi );
+        if (!intersect_rect( &tmp, &rect, &other_rect )) continue;
+        shift.x = source->physical.dmPosition.x - rect.left;
+        shift.y = source->physical.dmPosition.y - rect.top;
+        break;
+    }
+    return shift;
+}
+
 /* display_lock must be held */
 static RECT map_monitor_rect_raw_to_virt( struct monitor *monitor, RECT rect, UINT dpi_to )
 {
@@ -2424,6 +2473,7 @@ static RECT map_monitor_rect_raw_to_virt( struct monitor *monitor, RECT rect, UI
     {
         double points[4] = {rect.left, rect.top, rect.right, rect.bottom}, from[2], to[2];
         DEVMODEW current_mode = {.dmSize = sizeof(DEVMODEW)}, physical_mode;
+        POINT shift = monitor_virt_shift( monitor, dpi_to );
         UINT num, den;
 
         source_get_current_settings( source, &current_mode );
@@ -2441,6 +2491,7 @@ static RECT map_monitor_rect_raw_to_virt( struct monitor *monitor, RECT rect, UI
             points[i] *= (double)num / den;
             points[i] += to[i & 1];
             points[i] *= (double)dpi_to / dpi;
+            points[i] += (i & 1) ? shift.y : shift.x;
             points[i] = roundf( points[i] );
             points[i] = min( INT_MAX, max( INT_MIN, (INT64)points[i] ));
         }
@@ -2466,6 +2517,7 @@ static RECT map_monitor_rect_virt_to_raw( struct monitor *monitor, RECT rect, UI
     {
         double points[4] = {rect.left, rect.top, rect.right, rect.bottom}, from[2], to[2];
         DEVMODEW current_mode = {.dmSize = sizeof(DEVMODEW)}, physical_mode;
+        POINT shift = monitor_virt_shift( monitor, dpi_from );
         UINT num, den;
 
         source_get_current_settings( source, &current_mode );
@@ -2479,6 +2531,7 @@ static RECT map_monitor_rect_virt_to_raw( struct monitor *monitor, RECT rect, UI
 
         for (int i = 0; i < ARRAY_SIZE(points); i++)
         {
+            points[i] -= (i & 1) ? shift.y : shift.x;
             points[i] *= (double)dpi / dpi_from;
             points[i] -= from[i & 1];
             points[i] *= (double)num / den;
@@ -2503,7 +2556,7 @@ static RECT monitor_get_rect( struct monitor *monitor, UINT dpi, MONITOR_DPI_TYP
     struct ratio x, y;
     struct source *source;
     UINT dpi_from = monitor_get_dpi( monitor, &x, &y );
-    struct ratio scale = min_ratio( x, y );
+    POINT shift;
 
     /* services do not have any adapters, only a virtual monitor */
     if (!(source = monitor->source)) return rect;
@@ -2512,18 +2565,17 @@ static RECT monitor_get_rect( struct monitor *monitor, UINT dpi, MONITOR_DPI_TYP
     if (!(source->state_flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)) return rect;
     source_get_current_settings( source, &current_mode );
 
+    shift = monitor_virt_shift( monitor, dpi );
     if (type == MDT_EFFECTIVE_DPI)
     {
         SetRect( &rect, current_mode.dmPosition.x, current_mode.dmPosition.y,
                  current_mode.dmPosition.x + current_mode.dmPelsWidth,
                  current_mode.dmPosition.y + current_mode.dmPelsHeight );
-        return map_dpi_rect( rect, dpi_from, dpi );
+        rect = map_dpi_rect( rect, dpi_from, dpi );
     }
-
-    SetRect( &rect, source->physical.dmPosition.x, source->physical.dmPosition.y,
-             source->physical.dmPosition.x + source->physical.dmPelsWidth,
-             source->physical.dmPosition.y + source->physical.dmPelsHeight );
-    return map_dpi_rect( rect, scale.num, dpi * scale.den );
+    else rect = monitor_scaled_rect( monitor, dpi );
+    OffsetRect( &rect, shift.x, shift.y );
+    return rect;
 }
 
 /* display_lock must be held */
