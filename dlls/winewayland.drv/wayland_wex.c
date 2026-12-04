@@ -431,9 +431,13 @@ void wayland_wex_update_hosting(struct wayland_surface *surface)
          * fullscreen windows keep their physical rectangle, so their request is right at once. */
         BOOL waiting = FALSE;
 
+        /* The size, not the rectangle: a window dragged to another output moves before its DPI change resizes it. */
         if (!(surface->window.state & (WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED | WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN)) &&
             surface->wex_host_scale > 0 && surface->window.scale != surface->wex_host_scale &&
-            EqualRect(&surface->window.client_rect, &surface->wex_host_client))
+            surface->window.client_rect.right - surface->window.client_rect.left ==
+                surface->wex_host_client.right - surface->wex_host_client.left &&
+            surface->window.client_rect.bottom - surface->window.client_rect.top ==
+                surface->wex_host_client.bottom - surface->wex_host_client.top)
         {
             DWORD now = NtGetTickCount();
             if (!surface->wex_scale_wait_since) surface->wex_scale_wait_since = now ? now : 1;
