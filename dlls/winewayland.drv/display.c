@@ -196,9 +196,9 @@ static void wayland_add_device_gpu(const struct gdi_device_manager *device_manag
     device_manager->add_gpu(NULL, &pci_id, NULL, param);
 }
 
-/* The output's DPI: the same longer-side rule as wayland_output_scale_for_rect (the mode is the panel's, unrotated,
- * the logical size is rotated), expressed in physical pixels per inch. An output with no current mode or no logical
- * size gets the system DPI. */
+/* The output's DPI: the same longer-side rule as wayland_output_scale_for_rect (the mode and the logical size are both
+ * rotated), expressed in physical pixels per inch. An output with no current mode or no logical size gets the system
+ * DPI. */
 static UINT wayland_output_dpi(const struct wayland_output_state *output)
 {
     if (!output->current_mode || output->logical_w <= 0 || output->logical_h <= 0)
@@ -238,11 +238,13 @@ static void wayland_add_device_monitor(const struct gdi_device_manager *device_m
     device_manager->add_monitor(&monitor, param);
 }
 
-static void populate_devmode(struct wayland_output_mode *output_mode, DEVMODEW *mode)
+static void populate_devmode(struct wayland_output_mode *output_mode, int transform, DEVMODEW *mode)
 {
     mode->dmFields = DM_DISPLAYORIENTATION | DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT |
                      DM_DISPLAYFLAGS | DM_DISPLAYFREQUENCY;
-    mode->dmDisplayOrientation = DMDO_DEFAULT;
+    /* the rotation part of the transform, as winex11 maps RandR's (both count counter-clockwise); a flip has no
+     * Windows equivalent. The modes are already rotated (wayland_output_done). */
+    mode->dmDisplayOrientation = transform & 3;
     mode->dmDisplayFlags = 0;
     mode->dmBitsPerPel = 32;
     mode->dmPelsWidth = output_mode->width;
@@ -262,7 +264,7 @@ static void wayland_add_device_modes(const struct gdi_device_manager *device_man
     if (!(modes = malloc(output_info->output->modes_count * sizeof(*modes))))
         return;
 
-    populate_devmode(output_info->output->current_mode, &current);
+    populate_devmode(output_info->output->current_mode, output_info->output->transform, &current);
     current.dmFields |= DM_POSITION;
     current.dmPosition.x = output_info->x - primary->x;
     current.dmPosition.y = output_info->y - primary->y;
@@ -271,7 +273,7 @@ static void wayland_add_device_modes(const struct gdi_device_manager *device_man
                       struct wayland_output_mode, entry)
     {
         DEVMODEW mode = {.dmSize = sizeof(mode)};
-        populate_devmode(output_mode, &mode);
+        populate_devmode(output_mode, output_info->output->transform, &mode);
         modes[modes_count++] = mode;
     }
 
@@ -387,7 +389,7 @@ UINT wayland_output_scale_for_rect(const RECT *rect, BOOL rechoose, uint32_t *ou
     if (best)
     {
         *output_id = best->global_id;
-        /* longer side over longer side: the mode is the panel's, unrotated, the logical size is rotated (90 or 270) */
+        /* longer side over longer side (the mode and the logical size are both rotated, wayland_output_done) */
         *scale = (UINT)(max(best->current.current_mode->width, best->current.current_mode->height) * 120.0 /
                         max(best->current.logical_w, best->current.logical_h) + 0.5);
     }

@@ -39,6 +39,7 @@ static uint32_t next_output_id = 0;
 #define WAYLAND_OUTPUT_CHANGED_NAME       0x02
 #define WAYLAND_OUTPUT_CHANGED_LOGICAL_XY 0x04
 #define WAYLAND_OUTPUT_CHANGED_LOGICAL_WH 0x08
+#define WAYLAND_OUTPUT_CHANGED_TRANSFORM  0x10
 
 /**********************************************************************
  *          Output handling
@@ -128,19 +129,46 @@ static void wayland_output_mode_free_rb(struct rb_entry *entry, void *ctx)
     free(RB_ENTRY_VALUE(entry, struct wayland_output_mode, entry));
 }
 
+/* wl_output modes are the panel's, unrotated. As on Windows, a monitor rotated by 90 or 270 degrees reports its modes
+ * with width and height swapped: swap the current modes when the transform turns by 90 or 270 degrees. */
+static void wayland_output_state_rotate_modes(struct wayland_output_state *state)
+{
+    struct wayland_output_mode *mode, *next;
+    struct rb_tree modes = state->modes;
+
+    rb_init(&state->modes, wayland_output_mode_cmp_rb);
+    RB_FOR_EACH_ENTRY_DESTRUCTOR(mode, next, &modes, struct wayland_output_mode, entry)
+    {
+        int32_t width = mode->width;
+        mode->width = mode->height;
+        mode->height = width;
+        rb_put(&state->modes, mode, &mode->entry);
+    }
+}
+
 static void wayland_output_done(struct wayland_output *output)
 {
     struct wayland_output_mode *mode;
+    BOOL rotated;
 
     /* Update current state from pending state. */
     pthread_mutex_lock(&process_wayland.output_mutex);
+
+    if (output->pending_flags & WAYLAND_OUTPUT_CHANGED_TRANSFORM)
+    {
+        if ((output->pending.transform ^ output->current.transform) & 1)
+            wayland_output_state_rotate_modes(&output->current);
+        output->current.transform = output->pending.transform;
+    }
+    rotated = output->current.transform & 1;   /* 90 or 270, flipped or not */
 
     if (output->pending_flags & WAYLAND_OUTPUT_CHANGED_MODES)
     {
         RB_FOR_EACH_ENTRY(mode, &output->pending.modes, struct wayland_output_mode, entry)
         {
             wayland_output_state_add_mode(&output->current,
-                                          mode->width, mode->height, mode->refresh,
+                                          rotated ? mode->height : mode->width,
+                                          rotated ? mode->width : mode->height, mode->refresh,
                                           mode == output->pending.current_mode);
         }
         rb_destroy(&output->pending.modes, wayland_output_mode_free_rb, NULL);
@@ -201,6 +229,10 @@ static void output_handle_geometry(void *data, struct wl_output *wl_output,
                                    const char *make, const char *model,
                                    int32_t output_transform)
 {
+    struct wayland_output *output = data;
+
+    output->pending.transform = output_transform;
+    output->pending_flags |= WAYLAND_OUTPUT_CHANGED_TRANSFORM;
 }
 
 static void output_handle_mode(void *data, struct wl_output *wl_output,

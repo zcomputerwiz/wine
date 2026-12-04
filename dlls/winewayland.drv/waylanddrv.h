@@ -229,6 +229,7 @@ struct wayland_output_state
     char *name;
     int logical_x, logical_y;
     int logical_w, logical_h;
+    int transform;  /* enum wl_output_transform; the current modes are rotated by it */
 };
 
 struct wayland_output
