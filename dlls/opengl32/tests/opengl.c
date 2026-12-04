@@ -6119,6 +6119,108 @@ static void test_other_process_parent( HDC hdc )
     flush_events();
 }
 
+static BOOL wait_layer_presented( GLuint layer, GLint buffer, DWORD timeout )
+{
+    DWORD end = GetTickCount() + timeout;
+    GLint value;
+
+    for (;;)
+    {
+        value = -2;
+        if (!ext.wglQueryLayerWINE( layer, WGL_LAYER_PRESENTED_BUFFER_WINE, &value )) return FALSE;
+        if (value == buffer) return TRUE;
+        if ((LONG)(GetTickCount() - end) >= 0) return FALSE;
+        flush_events();
+    }
+}
+
+/* WGL_WINE_layer (Wine only): DirectComposition layers shown by the compositor as surfaces of the window. The
+ * compositor reports a presented buffer by frame callback, so the test sees what reached the screen. */
+static void test_wine_layer( HWND hwnd, HDC hdc )
+{
+    static const DWORD colors[2] = {0xff0000ff, 0xff00ff00};
+    GLint attribs[] =
+    {
+        WGL_LAYER_X_WINE, 20, WGL_LAYER_Y_WINE, 20, WGL_LAYER_WIDTH_WINE, 64, WGL_LAYER_HEIGHT_WINE, 64,
+        WGL_LAYER_Z_ORDER_WINE, 1, 0
+    };
+    GLint changed[] = {WGL_LAYER_OPACITY_WINE, 32768, WGL_LAYER_WIDTH_WINE, 32, WGL_LAYER_SOURCE_WIDTH_WINE, 32, 0};
+    GLint invalid[] = {WGL_LAYER_OPACITY_WINE, 65536, 0};
+    HGLRC ctx, old_ctx = wglGetCurrentContext();
+    HDC old_hdc = wglGetCurrentDC(), window_dc;
+    GLuint textures[2], layer;
+    DWORD pixels[64 * 64];
+    RECT rect = {0, 0, 200, 200};
+    GLint value;
+    UINT i, j;
+
+    ctx = wglCreateContext( hdc );
+    ok_ptr( ctx, !=, NULL );
+    ok_ret( TRUE, wglMakeCurrent( hdc, ctx ) );
+
+    glGenTextures( 2, textures );
+    for (i = 0; i < 2; i++)
+    {
+        for (j = 0; j < ARRAY_SIZE(pixels); j++) pixels[j] = colors[i];
+        glBindTexture( GL_TEXTURE_2D, textures[i] );
+        glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST );
+        glTexImage2D( GL_TEXTURE_2D, 0, GL_RGBA8, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels );
+    }
+    ok_ret( 0, glGetError() );
+
+    layer = ext.wglCreateLayerWINE( hdc );
+    ok( layer != 0, "wglCreateLayerWINE failed, error %lu\n", GetLastError() );
+    if (!layer) goto done;
+
+    if (!ext.wglSetLayerBuffersWINE( layer, 2, textures, 64, 64 ))
+    {
+        skip( "Exporting or importing the layer buffers is not supported\n" );
+        goto destroy;
+    }
+    ok_ret( FALSE, ext.wglSetLayerAttribsWINE( layer, invalid ) );
+    ok_ret( GL_INVALID_VALUE, glGetError() );
+    ok_ret( TRUE, ext.wglSetLayerAttribsWINE( layer, attribs ) );
+    ok_ret( FALSE, ext.wglShowLayerBufferWINE( layer, 2 ) );
+    ok_ret( TRUE, ext.wglShowLayerBufferWINE( layer, 0 ) );
+
+    value = -2;
+    ok_ret( TRUE, ext.wglQueryLayerWINE( layer, WGL_LAYER_EFFECTS_WINE, &value ) );
+    trace( "layer effects %#x\n", value );
+
+    /* nothing reaches the compositor before the commit */
+    ok_ret( FALSE, wait_layer_presented( layer, 0, 300 ) );
+    ok_ret( TRUE, ext.wglCommitLayersWINE( hdc ) );
+    ok_ret( TRUE, wait_layer_presented( layer, 0, 3000 ) );
+
+    /* a new buffer and new properties wait for the next commit: a commit of the window's own surface (drawn by GDI)
+     * does not apply them */
+    ok_ret( TRUE, ext.wglSetLayerAttribsWINE( layer, changed ) );
+    ok_ret( TRUE, ext.wglShowLayerBufferWINE( layer, 1 ) );
+    window_dc = GetDCEx( hwnd, 0, DCX_WINDOW | DCX_CACHE );
+    FillRect( window_dc, &rect, GetStockObject( WHITE_BRUSH ) );
+    ReleaseDC( hwnd, window_dc );
+    flush_events();
+    ok_ret( FALSE, wait_layer_presented( layer, 1, 500 ) );
+    value = -2;
+    ok_ret( TRUE, ext.wglQueryLayerWINE( layer, WGL_LAYER_PRESENTED_BUFFER_WINE, &value ) );
+    ok_ret( 0, value );
+    ok_ret( TRUE, ext.wglCommitLayersWINE( hdc ) );
+    ok_ret( TRUE, wait_layer_presented( layer, 1, 3000 ) );
+
+    /* hidden: no buffer */
+    ok_ret( TRUE, ext.wglShowLayerBufferWINE( layer, -1 ) );
+    ok_ret( TRUE, ext.wglCommitLayersWINE( hdc ) );
+
+destroy:
+    ok_ret( TRUE, ext.wglDestroyLayerWINE( layer ) );
+    ok_ret( FALSE, ext.wglDestroyLayerWINE( layer ) );
+    ok_ret( TRUE, ext.wglCommitLayersWINE( hdc ) );
+done:
+    glDeleteTextures( 2, textures );
+    ok_ret( TRUE, wglMakeCurrent( old_hdc, old_ctx ) );
+    ok_ret( TRUE, wglDeleteContext( ctx ) );
+}
+
 START_TEST(opengl)
 {
     const PIXELFORMATDESCRIPTOR pfd =
@@ -6256,6 +6358,9 @@ START_TEST(opengl)
 
     if (strstr( wgl_extensions, "WGL_EXT_swap_control" )) test_swap_control( hdc );
     else skip( "WGL_EXT_swap_control not supported, skipping test\n" );
+
+    if (strstr( wgl_extensions, "WGL_WINE_layer" )) test_wine_layer( hwnd, hdc );
+    else skip( "WGL_WINE_layer not supported, skipping test\n" );
 
     if (winetest_interactive) test_child_window( hwnd, &pfd );
 
