@@ -468,6 +468,7 @@ void wayland_wex_update_hosting(struct wayland_surface *surface)
         surface->wex_group_pending = TRUE;
         TRACE("host %p client %s content %dx%d\n", surface->hwnd, wine_dbgstr_rect(&rect),
               surface->content_width, surface->content_height);
+        NtUserSetProp(surface->hwnd, WEX_WAYLAND_GROUP_SERIAL_PROP, (HANDLE)(ULONG_PTR)(surface->wex_group_serial + 1));
         wex_window_v1_configure_foreign(surface->wex_window, ++surface->wex_group_serial,
                                       rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top);
     }

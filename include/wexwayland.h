@@ -25,6 +25,9 @@
 #define WEX_WAYLAND_FRAME_OUTER_PROP u"__wine_wayland_frame_outer_region"
 #define WEX_WAYLAND_FRAME_MASK_UPDATING_PROP u"__wine_wayland_frame_mask_updating"
 #define WEX_WAYLAND_GROUP_PROP u"__wine_wayland_native_group"
+/* Read-only serial of the last configure_foreign sent for a hosted frame's group. The compositor tags the native
+ * client's geometry with the serial it answers (wex_foreign_window_v1.geometry_source); an older serial is stale. */
+#define WEX_WAYLAND_GROUP_SERIAL_PROP u"__wine_wayland_group_serial"
 /* Read-only preferred wl_surface scale, in units of 1/120. Native inventory
  * geometry is logical; the bridge maps it into this surface's Win32 pixels.
  * A registered SCALE_EVENT_MESSAGE notifies the owning thread after changes. */
