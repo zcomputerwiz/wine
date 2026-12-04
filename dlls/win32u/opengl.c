@@ -3734,6 +3734,23 @@ static GLuint win32u_wglCreateLayerWINE( HDC hdc )
     return layer->id;
 }
 
+/* the compositor checks a dmabuf against the size it is imported with, and a mismatch is a fatal protocol error */
+static BOOL layer_texture_has_size( GLuint texture, SIZE size )
+{
+    const struct opengl_funcs *funcs = &display_funcs;
+    GLint bound = 0, width = 0, height = 0;
+
+    funcs->p_glGetIntegerv( GL_TEXTURE_BINDING_2D, &bound );
+    funcs->p_glBindTexture( GL_TEXTURE_2D, texture );
+    funcs->p_glGetTexLevelParameteriv( GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width );
+    funcs->p_glGetTexLevelParameteriv( GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height );
+    funcs->p_glBindTexture( GL_TEXTURE_2D, bound );
+
+    if (width == size.cx && height == size.cy) return TRUE;
+    WARN( "texture %u is %dx%d, not %dx%d\n", texture, width, height, (int)size.cx, (int)size.cy );
+    return FALSE;
+}
+
 static BOOL win32u_wglSetLayerBuffersWINE( GLuint id, GLsizei count, const GLuint *textures, GLsizei width, GLsizei height )
 {
     struct opengl_layer_buffer buffers[8];
@@ -3754,6 +3771,11 @@ static BOOL win32u_wglSetLayerBuffersWINE( GLuint id, GLsizei count, const GLuin
         buffers[i].modifier = desc.dma_buf.modifier;
         buffers[i].offset = desc.dma_buf.offset;
         buffers[i].stride = desc.dma_buf.stride;
+        if (!layer_texture_has_size( textures[i], size ))
+        {
+            close( buffers[i].fd );
+            break;
+        }
     }
 
     if (i == count)
@@ -3777,9 +3799,17 @@ static BOOL win32u_wglSetLayerBuffersWINE( GLuint id, GLsizei count, const GLuin
     return ret;
 }
 
+/* far beyond any window or buffer, so that no sum or DPI conversion of layer coordinates overflows */
+#define LAYER_COORD_MAX (1 << 20)
+
+static BOOL layer_coord_valid( GLint value, GLint min )
+{
+    return value >= min && value <= LAYER_COORD_MAX;
+}
+
 static BOOL win32u_wglSetLayerAttribsWINE( GLuint id, const GLint *attribs )
 {
-    struct wgl_layer *layer, state;
+    struct wgl_layer *layer;
     BOOL ret = TRUE;
 
     TRACE( "layer %u, attribs %p\n", id, attribs );
@@ -3788,32 +3818,53 @@ static BOOL win32u_wglSetLayerAttribsWINE( GLuint id, const GLint *attribs )
     if (!(layer = find_layer( id ))) ret = FALSE;
     else
     {
-        state = *layer;
+        /* the stored state is valid, so these differences cannot overflow */
+        GLint x = layer->rect.left, y = layer->rect.top;
+        GLint width = layer->rect.right - layer->rect.left, height = layer->rect.bottom - layer->rect.top;
+        GLint source_x = layer->source.left, source_y = layer->source.top;
+        GLint source_width = layer->source.right - layer->source.left;
+        GLint source_height = layer->source.bottom - layer->source.top;
+        GLint opacity = layer->opacity, radius = layer->corner_radius, mask = layer->corner_mask;
+        GLint filter = layer->filter, z_order = layer->z_order;
+
         for (; ret && attribs && attribs[0]; attribs += 2)
         {
             switch (attribs[0])
             {
-            case WGL_LAYER_X_WINE: OffsetRect( &state.rect, attribs[1] - state.rect.left, 0 ); break;
-            case WGL_LAYER_Y_WINE: OffsetRect( &state.rect, 0, attribs[1] - state.rect.top ); break;
-            case WGL_LAYER_WIDTH_WINE: state.rect.right = state.rect.left + attribs[1]; break;
-            case WGL_LAYER_HEIGHT_WINE: state.rect.bottom = state.rect.top + attribs[1]; break;
-            case WGL_LAYER_SOURCE_X_WINE: OffsetRect( &state.source, attribs[1] - state.source.left, 0 ); break;
-            case WGL_LAYER_SOURCE_Y_WINE: OffsetRect( &state.source, 0, attribs[1] - state.source.top ); break;
-            case WGL_LAYER_SOURCE_WIDTH_WINE: state.source.right = state.source.left + attribs[1]; break;
-            case WGL_LAYER_SOURCE_HEIGHT_WINE: state.source.bottom = state.source.top + attribs[1]; break;
-            case WGL_LAYER_OPACITY_WINE: state.opacity = attribs[1]; break;
-            case WGL_LAYER_CORNER_RADIUS_WINE: state.corner_radius = attribs[1]; break;
-            case WGL_LAYER_CORNER_MASK_WINE: state.corner_mask = attribs[1]; break;
-            case WGL_LAYER_FILTER_WINE: state.filter = attribs[1]; break;
-            case WGL_LAYER_Z_ORDER_WINE: state.z_order = attribs[1]; break;
+            case WGL_LAYER_X_WINE: x = attribs[1]; break;
+            case WGL_LAYER_Y_WINE: y = attribs[1]; break;
+            case WGL_LAYER_WIDTH_WINE: width = attribs[1]; break;
+            case WGL_LAYER_HEIGHT_WINE: height = attribs[1]; break;
+            case WGL_LAYER_SOURCE_X_WINE: source_x = attribs[1]; break;
+            case WGL_LAYER_SOURCE_Y_WINE: source_y = attribs[1]; break;
+            case WGL_LAYER_SOURCE_WIDTH_WINE: source_width = attribs[1]; break;
+            case WGL_LAYER_SOURCE_HEIGHT_WINE: source_height = attribs[1]; break;
+            case WGL_LAYER_OPACITY_WINE: opacity = attribs[1]; break;
+            case WGL_LAYER_CORNER_RADIUS_WINE: radius = attribs[1]; break;
+            case WGL_LAYER_CORNER_MASK_WINE: mask = attribs[1]; break;
+            case WGL_LAYER_FILTER_WINE: filter = attribs[1]; break;
+            case WGL_LAYER_Z_ORDER_WINE: z_order = attribs[1]; break;
             default: WARN( "unknown attribute %#x\n", attribs[0] ); ret = FALSE; break;
             }
         }
-        if (state.rect.right < state.rect.left || state.rect.bottom < state.rect.top || state.source.left < 0 ||
-            state.source.top < 0 || state.source.right < state.source.left || state.source.bottom < state.source.top ||
-            state.opacity > 65535 || state.corner_mask > 15 || state.filter > 1 || (int)state.corner_radius < 0)
+        /* each value is bounded before any sum: positions may be negative, sizes may be 0 (nothing shown) */
+        if (!layer_coord_valid( x, -LAYER_COORD_MAX ) || !layer_coord_valid( y, -LAYER_COORD_MAX ) ||
+            !layer_coord_valid( width, 0 ) || !layer_coord_valid( height, 0 ) ||
+            !layer_coord_valid( source_x, 0 ) || !layer_coord_valid( source_y, 0 ) ||
+            !layer_coord_valid( source_width, 0 ) || !layer_coord_valid( source_height, 0 ) ||
+            !layer_coord_valid( radius, 0 ) || opacity < 0 || opacity > 65535 || mask < 0 || mask > 15 ||
+            filter < 0 || filter > 1)
             ret = FALSE;
-        if (ret) *layer = state;
+        if (ret)
+        {
+            SetRect( &layer->rect, x, y, x + width, y + height );
+            SetRect( &layer->source, source_x, source_y, source_x + source_width, source_y + source_height );
+            layer->opacity = opacity;
+            layer->corner_radius = radius;
+            layer->corner_mask = mask;
+            layer->filter = filter;
+            layer->z_order = z_order;
+        }
     }
     pthread_mutex_unlock( &layers_lock );
 
@@ -3842,7 +3893,7 @@ static BOOL win32u_wglShowLayerBufferWINE( GLuint id, GLint index )
     return ret;
 }
 
-static UINT layer_scale( int value, LONG raw, LONG virt )
+static int layer_scale( int value, LONG raw, LONG virt )
 {
     return virt > 0 ? muldiv( value, raw, virt ) : value;
 }
