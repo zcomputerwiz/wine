@@ -2379,6 +2379,8 @@ static BOOL is_fullscreen( const MONITORINFO *info, const RECT *rect )
  *
  * Backend implementation of SetWindowPos.
  */
+static inline void get_valid_rects( const RECT *old_client, const RECT *new_client, UINT flags, RECT *valid );
+
 static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, struct window_surface *new_surface,
                               const struct window_rects *new_rects, const RECT *valid_rects )
 {
@@ -2503,6 +2505,17 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
         register_window_surface( old_surface, new_surface );
         if (old_surface)
         {
+            RECT kept[2];
+
+            /* SWP_NOREDRAW leaves no valid rects and repaints nothing; when the surface is replaced (a scale change
+             * swaps a scaled surface for the driver's), the bits would be lost: keep them, as Windows does (B232) */
+            if (!valid_rects && old_surface != new_surface && old_surface != &dummy_surface &&
+                new_surface && new_surface != &dummy_surface && !is_layered &&
+                (swp_flags & (SWP_NOREDRAW | SWP_NOCOPYBITS | SWP_SHOWWINDOW | SWP_HIDEWINDOW)) == SWP_NOREDRAW)
+            {
+                get_valid_rects( &old_rects.client, &new_rects->client, 0, kept );
+                if (!IsRectEmpty( &kept[0] )) valid_rects = kept;
+            }
             if (valid_rects)
             {
                 RECT rects[2] = {valid_rects[0], valid_rects[1]};
