@@ -2292,7 +2292,10 @@ static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEV
     }
     else
     {
-        if (!read_source_mode( source->key, ENUM_CURRENT_SETTINGS, &virtual ) || is_detached_mode( &virtual ))
+        /* A rotated monitor changes its current mode, as on Windows: an emulated mode of the old orientation would
+         * filter out every mode of the new one (EnumDisplaySettings without EDS_ROTATEDMODE). */
+        if (!read_source_mode( source->key, ENUM_CURRENT_SETTINGS, &virtual ) || is_detached_mode( &virtual ) ||
+            devmode_get( &virtual, DM_DISPLAYORIENTATION ) != devmode_get( current, DM_DISPLAYORIENTATION ))
             virtual = physical;
 
         if ((virtual_modes = get_virtual_modes( current, &physical, host_modes, host_modes_count, &virtual_count )))
