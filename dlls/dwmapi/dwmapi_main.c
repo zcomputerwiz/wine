@@ -1143,7 +1143,12 @@ HRESULT WINAPI DwmFlush(void)
              * caller flushing in a loop would then spin through that millisecond without waiting */
             INT64 left = ((deadline - qpc.QuadPart) * 1000 + qpf.QuadPart - 1) / qpf.QuadPart;
             if (left <= 0) break;
-            WaitForSingleObject(clock_event, (DWORD)left);
+            /* without the frame event (its open failed) the wait would return at once: sleep to the refresh */
+            if (!clock_event || WaitForSingleObject(clock_event, (DWORD)left) == WAIT_FAILED)
+            {
+                Sleep((DWORD)left);
+                break;
+            }
             if (clock_read(&snapshot) && snapshot.frame != frame) break;
             NtQueryPerformanceCounter(&qpc, &qpf);
         }
