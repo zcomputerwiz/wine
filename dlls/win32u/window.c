@@ -4299,7 +4299,9 @@ void notify_dpi_change( HWND hwnd, UINT old_dpi )
     /* the surface scale and the non-client metrics follow the new DPI; unaware windows are scaled, not told */
     NtUserSetWindowPos( hwnd, 0, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE );
     if (!NTUSER_DPI_CONTEXT_IS_MONITOR_AWARE( get_window_dpi_awareness_context( hwnd ) )) return;
-    if (!get_window_rect( hwnd, &rect, new_dpi )) return;
+    /* a per-monitor-aware window's own coordinates do not depend on its DPI: no mapping (mapping to new_dpi scaled a
+     * window whose monitor changed scale in place around (0,0)) */
+    if (!get_window_rect( hwnd, &rect, 0 )) return;
 
     if (get_window_long( hwnd, GWL_STYLE ) & WS_MAXIMIZE)
     {
