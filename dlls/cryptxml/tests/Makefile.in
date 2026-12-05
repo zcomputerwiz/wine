@@ -1,5 +1,5 @@
 TESTDLL = cryptxml.dll
-IMPORTS = cryptxml
+IMPORTS = cryptxml bcrypt
 
 SOURCES = \
 	cryptxml.c

@@ -7,13 +7,13 @@
 @ stub CryptXmlFindAlgorithmInfo
 @ stub CryptXmlGetAlgorithmInfo
 @ stdcall CryptXmlGetDocContext(ptr ptr)
-@ stub CryptXmlGetReference
+@ stdcall CryptXmlGetReference(ptr ptr)
 @ stdcall CryptXmlGetSignature(ptr ptr)
 @ stdcall CryptXmlGetStatus(ptr ptr)
 @ stub CryptXmlGetTransforms
 @ stub CryptXmlImportPublicKey
 @ stdcall CryptXmlOpenToDecode(ptr long ptr long ptr ptr)
 @ stub CryptXmlOpenToEncode
-@ stub CryptXmlSetHMACSecret
+@ stdcall CryptXmlSetHMACSecret(ptr ptr long)
 @ stub CryptXmlSign
 @ stdcall CryptXmlVerifySignature(ptr ptr long)

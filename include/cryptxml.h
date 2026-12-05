@@ -318,10 +318,12 @@ typedef struct _CRYPT_XML_STATUS
 
 HRESULT WINAPI CryptXmlClose(HCRYPTXML handle);
 HRESULT WINAPI CryptXmlGetDocContext(HCRYPTXML handle, const CRYPT_XML_DOC_CTXT **context);
+HRESULT WINAPI CryptXmlGetReference(HCRYPTXML handle, const CRYPT_XML_REFERENCE **reference);
 HRESULT WINAPI CryptXmlGetSignature(HCRYPTXML handle, const CRYPT_XML_SIGNATURE **signature);
 HRESULT WINAPI CryptXmlGetStatus(HCRYPTXML handle, CRYPT_XML_STATUS *status);
 HRESULT WINAPI CryptXmlOpenToDecode(const CRYPT_XML_TRANSFORM_CHAIN_CONFIG *config, DWORD flags, const CRYPT_XML_PROPERTY *property,
                                     ULONG property_count, const CRYPT_XML_BLOB *blob, HCRYPTXML *handle);
+HRESULT WINAPI CryptXmlSetHMACSecret(HCRYPTXML handle, const BYTE *secret, ULONG secret_size);
 HRESULT WINAPI CryptXmlVerifySignature(HCRYPTXML handle, BCRYPT_KEY_HANDLE key, DWORD flags);
 
 #ifdef __cplusplus

@@ -2468,6 +2468,18 @@ static void test_ECDSA(void)
     ok(size == sizeof(keylen), "got %lu\n", size);
     ok(keylen == 256, "got %lu\n", keylen);
 
+    {
+        WCHAR name[32];
+
+        size = 0;
+        status = BCryptGetProperty(key, BCRYPT_ALGORITHM_NAME, (UCHAR *)name, sizeof(name), &size, 0);
+        ok(!status, "got %#lx\n", status);
+        ok(size == sizeof(L"ECDSA_P256"), "got %lu\n", size);
+        ok(!wcscmp(name, L"ECDSA_P256"), "got %s\n", wine_dbgstr_w(name));
+        status = BCryptGetProperty(key, BCRYPT_ALGORITHM_NAME, (UCHAR *)name, 4, &size, 0);
+        ok(status == STATUS_BUFFER_TOO_SMALL, "got %#lx\n", status);
+    }
+
     memset(buffer, 0xcc, sizeof(buffer));
     status = BCryptExportKey(key, NULL, BCRYPT_ECCPUBLIC_BLOB, buffer, sizeof(buffer), &size, 0);
     ok(!status, "Got unexpected status %#lx\n", status);
@@ -3193,6 +3205,28 @@ static void test_RSA(void)
     ok(!ret, "got %#lx\n", ret);
     ok(size == sizeof(keylen), "got %lu\n", size);
     ok(keylen == 2048, "got %lu\n", keylen);
+
+    {
+        WCHAR name[32];
+
+        size = 0;
+        ret = BCryptGetProperty(key, BCRYPT_ALGORITHM_NAME, (UCHAR *)name, sizeof(name), &size, 0);
+        ok(!ret, "got %#lx\n", ret);
+        ok(size == sizeof(L"RSA"), "got %lu\n", size);
+        ok(!wcscmp(name, L"RSA"), "got %s\n", wine_dbgstr_w(name));
+
+        size = 0;
+        ret = BCryptGetProperty(key, BCRYPT_ALGORITHM_NAME, NULL, 0, &size, 0);
+        ok(!ret, "got %#lx\n", ret);
+        ok(size == sizeof(L"RSA"), "got %lu\n", size);
+        size = 0;
+        ret = BCryptGetProperty(key, BCRYPT_ALGORITHM_NAME, (UCHAR *)name, sizeof(L"RSA"), &size, 0);
+        ok(!ret, "got %#lx\n", ret);
+        ok(size == sizeof(L"RSA"), "got %lu\n", size);
+        ret = BCryptGetProperty(key, BCRYPT_ALGORITHM_NAME, (UCHAR *)name, sizeof(L"RSA") - 2, &size, 0);
+        ok(ret == STATUS_BUFFER_TOO_SMALL, "got %#lx\n", ret);
+        ok(size == sizeof(L"RSA"), "got %lu\n", size);
+    }
 
     size = len = 0;
     ret = BCryptGetProperty(key, BCRYPT_SIGNATURE_LENGTH, (UCHAR *)&len, sizeof(len), &size, 0);
