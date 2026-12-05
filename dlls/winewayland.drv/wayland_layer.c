@@ -43,6 +43,8 @@ struct wayland_layer
     struct wp_presentation_feedback *feedback; /* presentation feedback of the last attach */
     int feedback_buffer;                /* and its buffer */
     int presented;                      /* buffer the compositor presented last, -1: none */
+    BOOL opaque;                        /* the buffer set ignores alpha: imported with the X formats */
+    BOOL opaque_region;                 /* the surface's opaque region is the whole surface */
 };
 
 struct dmabuf_modifier
@@ -347,8 +349,32 @@ static BOOL dmabuf_supported(uint32_t format, uint64_t modifier)
     return FALSE;
 }
 
+#define FOURCC(a, b, c, d) ((uint32_t)(a) | ((uint32_t)(b) << 8) | ((uint32_t)(c) << 16) | ((uint32_t)(d) << 24))
+
+/* the X variant of a format: the same layout with the alpha bits ignored, 0 when there is none */
+static uint32_t opaque_format(uint32_t format)
+{
+    static const uint32_t variants[][2] =
+    {
+        {FOURCC('A','R','2','4'), FOURCC('X','R','2','4')},
+        {FOURCC('A','B','2','4'), FOURCC('X','B','2','4')},
+        {FOURCC('R','A','2','4'), FOURCC('R','X','2','4')},
+        {FOURCC('B','A','2','4'), FOURCC('B','X','2','4')},
+        {FOURCC('A','R','3','0'), FOURCC('X','R','3','0')},
+        {FOURCC('A','B','3','0'), FOURCC('X','B','3','0')},
+        {FOURCC('A','R','4','H'), FOURCC('X','R','4','H')},
+        {FOURCC('A','B','4','H'), FOURCC('X','B','4','H')},
+    };
+    UINT i;
+
+    for (i = 0; i < ARRAY_SIZE(variants); i++)
+        if (variants[i][0] == format || variants[i][1] == format) return variants[i][1];
+    return 0;
+}
+
 /* the asynchronous create: a buffer the compositor refuses is reported, not a protocol error */
-static struct wl_buffer *import_dmabuf(struct wl_event_queue *queue, const struct opengl_layer_buffer *desc, SIZE size)
+static struct wl_buffer *import_dmabuf(struct wl_event_queue *queue, const struct opengl_layer_buffer *desc,
+                                       uint32_t format, SIZE size)
 {
     struct dmabuf_import import = {0};
     struct zwp_linux_buffer_params_v1 *params;
@@ -363,7 +389,7 @@ static struct wl_buffer *import_dmabuf(struct wl_event_queue *queue, const struc
     zwp_linux_buffer_params_v1_add_listener(params, &params_listener, &import);
     zwp_linux_buffer_params_v1_add(params, desc->fd, 0, desc->offset, desc->stride,
                                    desc->modifier >> 32, desc->modifier & 0xffffffff);
-    zwp_linux_buffer_params_v1_create(params, size.cx, size.cy, desc->format, 0);
+    zwp_linux_buffer_params_v1_create(params, size.cx, size.cy, format, 0);
     while (!import.done && wl_display_roundtrip_queue(process_wayland.wl_display, queue) != -1) continue;
     zwp_linux_buffer_params_v1_destroy(params);
 
@@ -372,26 +398,32 @@ static struct wl_buffer *import_dmabuf(struct wl_event_queue *queue, const struc
     return import.buffer;
 }
 
-BOOL wayland_layer_set_buffers(void *data, UINT count, const struct opengl_layer_buffer *buffers, SIZE size)
+BOOL wayland_layer_set_buffers(void *data, UINT count, const struct opengl_layer_buffer *buffers, SIZE size,
+                               BOOL opaque)
 {
     struct wl_buffer *imported[MAX_LAYER_BUFFERS];
+    uint32_t formats[MAX_LAYER_BUFFERS];
     struct wayland_layer *layer = data;
     struct wl_event_queue *queue;
     BOOL supported = TRUE;
     UINT i, j;
 
-    TRACE("layer %u count %u size %dx%d\n", layer->id, count, (int)size.cx, (int)size.cy);
+    TRACE("layer %u count %u size %dx%d opaque %u\n", layer->id, count, (int)size.cx, (int)size.cy, opaque);
 
     if (count > MAX_LAYER_BUFFERS) return FALSE;
 
+    /* an opaque set is the same memory imported with the X format, which the compositor must list too */
+    for (i = 0; i < count; i++) formats[i] = opaque ? opaque_format(buffers[i].format) : buffers[i].format;
+
     pthread_mutex_lock(&layers_mutex);
-    for (i = 0; i < count; i++) supported = supported && dmabuf_supported(buffers[i].format, buffers[i].modifier);
+    for (i = 0; i < count; i++)
+        supported = supported && formats[i] && dmabuf_supported(formats[i], buffers[i].modifier);
     pthread_mutex_unlock(&layers_mutex);
 
     i = 0;
     if (supported && (queue = wl_display_create_queue(process_wayland.wl_display)))
     {
-        for (; i < count; i++) if (!(imported[i] = import_dmabuf(queue, buffers + i, size))) break;
+        for (; i < count; i++) if (!(imported[i] = import_dmabuf(queue, buffers + i, formats[i], size))) break;
         wl_display_dispatch_queue_pending(process_wayland.wl_display, queue);
         wl_event_queue_destroy(queue);
     }
@@ -400,8 +432,8 @@ BOOL wayland_layer_set_buffers(void *data, UINT count, const struct opengl_layer
     {
         static LONG once;
         if (!InterlockedExchange(&once, 1))
-            WARN("Failed to import buffer format %#x modifier %#jx (listed %u), layers fall back\n",
-                 buffers[i].format, (uintmax_t)buffers[i].modifier, supported);
+            WARN("Failed to import buffer format %#x as %#x modifier %#jx (listed %u), layers fall back\n",
+                 buffers[i].format, formats[i], (uintmax_t)buffers[i].modifier, supported);
         for (j = 0; j < i; j++) wl_buffer_destroy(imported[j]);
         return FALSE;
     }
@@ -414,6 +446,7 @@ BOOL wayland_layer_set_buffers(void *data, UINT count, const struct opengl_layer
         wl_buffer_add_listener(imported[i], &buffer_listener, (void *)(UINT_PTR)(layer->id * MAX_LAYER_BUFFERS + i));
     layer->buffer_count = count;
     layer->size = size;
+    layer->opaque = opaque;
     if (layer->attached != -1) layer->attached = LAYER_STALE;
     pthread_mutex_unlock(&layers_mutex);
     return TRUE;
@@ -424,7 +457,7 @@ static void layer_apply(struct wayland_layer *layer, struct wayland_surface *sur
                         const struct opengl_layer_state *state, struct wl_surface *below)
 {
     RECT rect = map_rect_to_surface(surface, state->rect), source = state->source;
-    BOOL attach;
+    BOOL attach, opaque;
 
     if (state->buffer < 0 || state->buffer >= (int)layer->buffer_count || IsRectEmpty(&rect))
     {
@@ -466,6 +499,19 @@ static void layer_apply(struct wayland_layer *layer, struct wayland_surface *sur
     else if (state->corner_radius || state->filter)
         WARN("layer %u: no wex_surface_effects_v1, radius %u filter %u ignored\n", layer->id,
              state->corner_radius, state->filter);
+
+    /* an opaque layer lets the compositor skip blending and what is below it, unless it is translucent or rounded */
+    opaque = layer->opaque && state->opacity == 65535 && !state->corner_radius;
+    if (opaque != layer->opaque_region)
+    {
+        struct wl_region *region = NULL;
+
+        if (opaque && (region = wl_compositor_create_region(process_wayland.wl_compositor)))
+            wl_region_add(region, 0, 0, INT32_MAX, INT32_MAX); /* clipped to the surface */
+        wl_surface_set_opaque_region(layer->wl_surface, region);
+        if (region) wl_region_destroy(region);
+        layer->opaque_region = region != NULL;
+    }
 
     attach = layer->attached != state->buffer || layer->show_count != state->show_count;
     if (attach)
