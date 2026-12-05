@@ -20803,6 +20803,8 @@ static void test_setparent_status(void)
     CloseHandle(wnd_event.start_event);
 }
 
+static int insendmessage_nocallback_count;
+
 static LRESULT CALLBACK insendmessage_wnd_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
 {
     DWORD flags = InSendMessageEx( NULL );
@@ -20844,6 +20846,20 @@ static LRESULT CALLBACK insendmessage_wnd_proc( HWND hwnd, UINT msg, WPARAM wp, 
         ret = ReplyMessage( msg );
         ok( !ret, "ReplyMessage succeeded\n" );
         break;
+    case WM_USER + 4:  /* SendMessageCallback without a callback, from another thread */
+    case WM_USER + 5:  /* the same from this thread with data 1, queued */
+        insendmessage_nocallback_count++;
+        ok( flags == ISMEX_NOTIFY, "%x: wrong flags %lx\n", msg, flags );
+        ok( InSendMessage(), "%x: InSendMessage returned false\n", msg );
+        ret = ReplyMessage( msg );
+        ok( ret, "%x: ReplyMessage failed err %lu\n", msg, GetLastError() );
+        flags = InSendMessageEx( NULL );
+        ok( flags == ISMEX_NOTIFY, "%x: wrong flags %lx\n", msg, flags );
+        break;
+    case WM_USER + 6:  /* the same from this thread with data 0: called at once */
+        insendmessage_nocallback_count++;
+        ok( flags == ISMEX_NOSEND, "wrong flags %lx\n", flags );
+        break;
     }
 
     return DefWindowProcA( hwnd, msg, wp, lp );
@@ -20862,6 +20878,7 @@ static DWORD WINAPI send_message_thread( void *arg )
     SendMessageA( win, WM_USER, 0, 0 );
     SendNotifyMessageA( win, WM_USER + 1, 0, 0 );
     SendMessageCallbackA( win, WM_USER + 2, 0, 0, msg_callback, 0 );
+    SendMessageCallbackA( win, WM_USER + 4, 0, 0, NULL, 0 );
     PostMessageA( win, WM_USER + 3, 0, 0 );
     PostMessageA( win, WM_QUIT, 0, 0 );
     return 0;
@@ -20891,6 +20908,16 @@ static void test_InSendMessage(void)
 
     ok( WaitForSingleObject( thread, 30000 ) == WAIT_OBJECT_0, "WaitForSingleObject failed\n" );
     CloseHandle( thread );
+    ok( insendmessage_nocallback_count == 1, "got %d messages without a callback\n", insendmessage_nocallback_count );
+
+    /* from this thread: data 1 queues the message, other data calls the window procedure at once */
+    insendmessage_nocallback_count = 0;
+    ok( SendMessageCallbackA( win, WM_USER + 5, 0, 0, NULL, 1 ), "SendMessageCallback failed\n" );
+    ok( !insendmessage_nocallback_count, "message delivered during the call\n" );
+    while (PeekMessageA( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageA( &msg );
+    ok( insendmessage_nocallback_count == 1, "got %d messages\n", insendmessage_nocallback_count );
+    ok( SendMessageCallbackA( win, WM_USER + 6, 0, 0, NULL, 0 ), "SendMessageCallback failed\n" );
+    ok( insendmessage_nocallback_count == 2, "got %d messages\n", insendmessage_nocallback_count );
 
     DestroyWindow( win );
     UnregisterClassA( "InSendMessage_test", GetModuleHandleA(NULL) );
