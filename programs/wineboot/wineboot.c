@@ -1033,6 +1033,15 @@ static void create_sqmclient_registry_key(void)
     RegCloseKey( hkey );
 }
 
+/* The hardware profile's GUID is created once per machine, as Windows' setup does; advapi32 only creates it
+ * when it is missing, and a standard user cannot write it there. */
+static void create_hw_profile_registry_key(void)
+{
+    HW_PROFILE_INFOW info;
+
+    if (!GetCurrentHwProfileW( &info )) WARN( "no hardware profile, error %lu\n", GetLastError() );
+}
+
 static const WCHAR *get_known_dll_ntdir( WORD machine )
 {
     switch (machine)
@@ -2120,6 +2129,7 @@ int __cdecl main( int argc, char *argv[] )
     create_known_dlls();
     initialize_internet();
     create_sqmclient_registry_key();
+    create_hw_profile_registry_key();
 
     ProcessRunKeys( HKEY_LOCAL_MACHINE, L"RunOnce", TRUE, TRUE );
 
