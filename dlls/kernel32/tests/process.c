@@ -4389,7 +4389,7 @@ static void test_process_info(HANDLE hproc)
                 ok(status == STATUS_SUCCESS || status == STATUS_INVALID_PARAMETER,
                     "for info %lu, got %08lx (ret_len %lu)\n", i, status, ret_len);
             else
-                todo_wine
+                todo_wine_if(i == ProcessExecuteFlags)
                 ok(status == STATUS_ACCESS_DENIED,
                     "for info %lu expected STATUS_ACCESS_DENIED, got %08lx (ret_len %lu)\n", i, status, ret_len);
             break;
@@ -5892,6 +5892,21 @@ static void test_ProtectedProcess(void)
     run_created( ret, ran, &pi, FALSE, "same" );
     ret = create_protected( CREATE_PROTECTED_PROCESS | CREATE_SUSPENDED, &level, ran_name, &pi );
     run_created( ret, ran, &pi, TRUE, "same suspended" );
+
+    /* the caller's own level; any other size is ERROR_BAD_LENGTH */
+    if (pGetProcessInformation)
+    {
+        PROCESS_PROTECTION_LEVEL_INFORMATION pli;
+        DWORD two[2];
+
+        memset( &pli, 0xcc, sizeof(pli) );
+        ret = pGetProcessInformation( GetCurrentProcess(), ProcessProtectionLevelInfo, &pli, sizeof(pli) );
+        ok( ret, "GetProcessInformation failed, error %lu\n", GetLastError() );
+        ok( pli.ProtectionLevel == PROTECTION_LEVEL_NONE, "got level %#lx\n", pli.ProtectionLevel );
+        SetLastError( 0xdeadbeef );
+        ret = pGetProcessInformation( GetCurrentProcess(), ProcessProtectionLevelInfo, two, sizeof(two) );
+        ok( !ret && GetLastError() == ERROR_BAD_LENGTH, "got %d, error %lu\n", ret, GetLastError() );
+    }
 
     /* none of the refused children ever ran */
     ok( WaitForSingleObject( never, 1000 ) == WAIT_TIMEOUT, "a refused child ran\n" );

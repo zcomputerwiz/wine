@@ -33,6 +33,7 @@ SOURCES = \
 	object.c \
 	process.c \
 	procfs.c \
+	protection.c \
 	ptrace.c \
 	queue.c \
 	region.c \

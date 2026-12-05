@@ -1163,6 +1163,11 @@ typedef volatile struct
 /****************************************************************/
 /* Request declarations */
 
+/* new_process protection (B238): a PS_PROTECTION byte, or one of these */
+#define NEW_PROCESS_PROTECTION_SAME    0xffff  /* PROTECTION_LEVEL_SAME, resolved by the server */
+#define NEW_PROCESS_PROTECTION_NONE    0xfffe  /* no protection attribute (PROTECTION_LEVEL_NONE) */
+#define NEW_PROCESS_PROTECTION_INVALID 0xfffd  /* any other value the caller passed */
+
 /* Create a new process from the context of the parent */
 @REQ(new_process)
     obj_handle_t token;          /* process token */
@@ -1172,10 +1177,11 @@ typedef volatile struct
     int          socket_fd;      /* file descriptor for process socket */
     unsigned int access;         /* access rights for process object */
     unsigned short machine;      /* architecture that the new process will use */
+    unsigned short protection;   /* B238: requested PS_PROTECTION byte, or NEW_PROCESS_PROTECTION_* */
     data_size_t  info_size;      /* size of startup info */
     data_size_t  handles_size;   /* length of explicit handles list */
     data_size_t  jobs_size;      /* length of jobs list */
-    unsigned int wex_launch;     /* WineExplorer B216 step 2: WEX_LAUNCH_* for a token bound to a session's user */
+    unsigned int wex_launch;    /* WineExplorer B216 step 2: WEX_LAUNCH_* for a token bound to a session's user */
     unsigned int wex_launch_id;  /* ... WEX_LAUNCH_SESSION_CHILD: the queued launch the session's launcher starts */
     file_pos_t   wex_file_id;    /* ... the image's file index (st_ino) as this side sees it, or 0 */
     file_pos_t   wex_file_size;  /* ... and its size */
@@ -1318,6 +1324,7 @@ typedef volatile struct
     unsigned int session_id;   /* process session id */
     obj_handle_t inproc_device;/* inproc device fd in flight with this handle */
     data_size_t  info_size;    /* total size of startup info */
+    unsigned char protection;  /* the process's PS_PROTECTION byte, for the PEB (B238) */
     VARARG(machines,ushorts);  /* array of supported machines */
 @END
 
@@ -1369,6 +1376,7 @@ typedef volatile struct
     unsigned short base_priority;  /* process base priority */
     unsigned short disable_boost;  /* disable process priority boost */
     unsigned short machine;        /* process architecture */
+    unsigned char  protection;     /* PS_PROTECTION byte (B238) */
     VARARG(image,pe_image_info);   /* image info for main exe */
 @END
 

@@ -1839,6 +1839,13 @@ DECL_HANDLER(new_thread)
             set_error( STATUS_ACCESS_DENIED );
             goto done;
         }
+        /* B238: only its creator creates a protected process's initial thread (the handle it holds
+         * lacks PROCESS_CREATE_THREAD, and nobody else may start code in it) */
+        if (process->protection && process->pp_creator != current->process)
+        {
+            set_error( STATUS_ACCESS_DENIED );
+            goto done;
+        }
         /* a process whose last thread has exited is gone (process_killed closed its handle table, views and
          * desktop) though it is not marked terminating: a thread created in it took the server down */
         if (process->end_time)
@@ -1886,8 +1893,11 @@ DECL_HANDLER(new_thread)
             process->running_threads == 1 && !!(req->flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED);
         process->e1s_profile_thread_seen = 1;
         reply->tid = get_thread_id( thread );
+        /* B238: the creator of a protected process gets the allowed set plus THREAD_TERMINATE on its first thread */
         if ((reply->handle = alloc_handle_no_access_check( current->process, thread,
-                                                           req->access, params.attr )))
+                                                           protection_creator_access( &thread->obj, req->access,
+                                                                                      current->process ),
+                                                           params.attr )))
         {
             /* thread object will be released when the thread gets killed */
             goto done;
@@ -1968,6 +1978,7 @@ DECL_HANDLER(init_first_thread)
     reply->session_id   = process->session_id;
     reply->info_size    = get_process_startup_info_size( process );
     reply->server_start = server_start_time;
+    reply->protection   = process->protection;  /* B238: for the PEB */
     set_reply_data( supported_machines,
                     min( supported_machines_count * sizeof(unsigned short), get_reply_max_size() ));
 
@@ -2185,7 +2196,14 @@ DECL_HANDLER(resume_thread)
         if (!get_error()) reply->count = prev;
         return;
     }
-    if ((thread = get_thread_from_handle( req->handle, THREAD_SUSPEND_RESUME )))
+    /* B238: like Windows, THREAD_RESUME alone is enough to resume (the right a protected
+     * process's creator and other non-dominating holders get instead of THREAD_SUSPEND_RESUME) */
+    if (!(thread = get_thread_from_handle( req->handle, THREAD_SUSPEND_RESUME )))
+    {
+        clear_error();
+        thread = get_thread_from_handle( req->handle, THREAD_RESUME );
+    }
+    if (thread)
     {
         reply->count = resume_thread( thread );
         release_object( thread );

@@ -1148,6 +1148,11 @@ typedef volatile struct
 
 
 
+#define NEW_PROCESS_PROTECTION_SAME    0xffff
+#define NEW_PROCESS_PROTECTION_NONE    0xfffe
+#define NEW_PROCESS_PROTECTION_INVALID 0xfffd
+
+
 struct new_process_request
 {
     struct request_header __header;
@@ -1158,7 +1163,7 @@ struct new_process_request
     int          socket_fd;
     unsigned int access;
     unsigned short machine;
-    char __pad_38[2];
+    unsigned short protection;
     data_size_t  info_size;
     data_size_t  handles_size;
     data_size_t  jobs_size;
@@ -1376,8 +1381,9 @@ struct init_first_thread_reply
     unsigned int session_id;
     obj_handle_t inproc_device;
     data_size_t  info_size;
+    unsigned char protection;
     /* VARARG(machines,ushorts); */
-    char __pad_36[4];
+    char __pad_37[3];
 };
 
 
@@ -1452,7 +1458,9 @@ struct get_process_info_reply
     unsigned short base_priority;
     unsigned short disable_boost;
     unsigned short machine;
+    unsigned char  protection;
     /* VARARG(image,pe_image_info); */
+    char __pad_65[7];
 };
 
 
@@ -8182,6 +8190,6 @@ union generic_reply
     struct get_elevation_policy_reply get_elevation_policy_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1012
+#define SERVER_PROTOCOL_VERSION 1014
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

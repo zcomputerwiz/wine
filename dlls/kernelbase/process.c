@@ -253,6 +253,20 @@ struct _PROC_THREAD_ATTRIBUTE_LIST
     struct proc_thread_attr attrs[1];
 };
 
+/* the PS_PROTECTION byte of each PROTECTION_LEVEL_* value (B238; measured where Windows created the level) */
+static const BYTE protection_level_bytes[] =
+{
+    0x61,  /* PROTECTION_LEVEL_WINTCB_LIGHT */
+    0x52,  /* PROTECTION_LEVEL_WINDOWS */
+    0x51,  /* PROTECTION_LEVEL_WINDOWS_LIGHT */
+    0x31,  /* PROTECTION_LEVEL_ANTIMALWARE_LIGHT */
+    0x41,  /* PROTECTION_LEVEL_LSA_LIGHT */
+    0x62,  /* PROTECTION_LEVEL_WINTCB */
+    0x21,  /* PROTECTION_LEVEL_CODEGEN_LIGHT */
+    0x12,  /* PROTECTION_LEVEL_AUTHENTICODE */
+    0x81,  /* PROTECTION_LEVEL_PPL_APP */
+};
+
 /***********************************************************************
  *           create_nt_process
  */
@@ -264,7 +278,7 @@ static NTSTATUS create_nt_process( HANDLE token, HANDLE debug, SECURITY_ATTRIBUT
 {
     OBJECT_ATTRIBUTES process_attr, thread_attr;
     PS_CREATE_INFO create_info;
-    ULONG_PTR buffer[offsetof( PS_ATTRIBUTE_LIST, Attributes[9] ) / sizeof(ULONG_PTR)];
+    ULONG_PTR buffer[offsetof( PS_ATTRIBUTE_LIST, Attributes[10] ) / sizeof(ULONG_PTR)];
     PS_ATTRIBUTE_LIST *attr = (PS_ATTRIBUTE_LIST *)buffer;
     UNICODE_STRING nameW;
     NTSTATUS status;
@@ -338,8 +352,19 @@ static NTSTATUS create_nt_process( HANDLE token, HANDLE debug, SECURITY_ATTRIBUT
             }
             break;
         case PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE:
-        case PROC_THREAD_ATTRIBUTE_PROTECTION_LEVEL:  /* passed as PROCESS_CREATE_FLAGS_PROTECTED_PROCESS */
             break;
+        case PROC_THREAD_ATTRIBUTE_PROTECTION_LEVEL:
+        {
+            /* validated by the caller; PROTECTION_LEVEL_SAME goes as it is, the server resolves it (B238) */
+            DWORD level = *(DWORD *)attrs->attrs[i].value;
+            attr->Attributes[pos].Attribute    = PS_ATTRIBUTE_PROTECTION_LEVEL;
+            attr->Attributes[pos].Size         = sizeof(BYTE);
+            attr->Attributes[pos].Value        = level < ARRAY_SIZE(protection_level_bytes)
+                                                 ? protection_level_bytes[level] : level;
+            attr->Attributes[pos].ReturnLength = NULL;
+            pos++;
+            break;
+        }
         case PROC_THREAD_ATTRIBUTE_JOB_LIST:
             attr->Attributes[pos].Attribute    = PS_ATTRIBUTE_JOB_LIST;
             attr->Attributes[pos].Size         = attrs->attrs[i].size;
@@ -706,8 +731,6 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreateProcessInternalW( HANDLE token, const WCHAR 
             status = STATUS_INVALID_PARAMETER;
             goto done;
         }
-        /* no process is protected in Wine, so the caller's level is none */
-        if (*protection_level == PROTECTION_LEVEL_SAME) nt_flags &= ~PROCESS_CREATE_FLAGS_PROTECTED_PROCESS;
     }
 
     if (sec_cap && sec_cap->AppContainerSid)
@@ -1217,6 +1240,28 @@ BOOL WINAPI GetProcessInformation( HANDLE process, PROCESS_INFORMATION_CLASS inf
             }
 
             break;
+        }
+        case ProcessProtectionLevelInfo:
+        {
+            PROCESS_PROTECTION_LEVEL_INFORMATION *pi = data;
+            NTSTATUS status;
+            BYTE prot;
+            DWORD i;
+
+            if (size != sizeof(*pi))
+            {
+                SetLastError(ERROR_BAD_LENGTH);
+                return FALSE;
+            }
+            if ((status = NtQueryInformationProcess( process, ProcessProtectionInformation, &prot, sizeof(prot), NULL )))
+                return set_ntstatus( status );
+            /* B238: the level of the byte; the System process (PP WinSystem) reads as PROTECTION_LEVEL_WINTCB */
+            pi->ProtectionLevel = PROTECTION_LEVEL_NONE;
+            if (prot == 0x72) pi->ProtectionLevel = PROTECTION_LEVEL_WINTCB;
+            else if (prot & 7)
+                for (i = 0; i < ARRAY_SIZE(protection_level_bytes); i++)
+                    if (protection_level_bytes[i] == (prot & ~8)) pi->ProtectionLevel = i;
+            return TRUE;
         }
         default:
             FIXME("Unsupported information class %d.\n", info_class);

@@ -840,6 +840,7 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     data_size_t handles_size, jobs_size;
     obj_handle_t *handles, *jobs;
     BOOL is_protected = !!(process_flags & PROCESS_CREATE_FLAGS_PROTECTED_PROCESS);
+    unsigned int protection = 0xfffffffe;  /* PROTECTION_LEVEL_NONE: the server decides (B238) */
     BOOL keep_group = FALSE;
 
     if (thread_flags & THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER)
@@ -883,8 +884,9 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
             launch_id = ps_attr->Attributes[i].Value;
             break;
         case PS_ATTRIBUTE_PROTECTION_LEVEL:
-            /* PS_PROTECTION: the low three bits are the type, 0 for an unprotected process */
-            if (ps_attr->Attributes[i].Value & 7) is_protected = TRUE;
+            /* a PS_PROTECTION byte, or a PROTECTION_LEVEL_* value from kernelbase; the server checks it */
+            protection = ps_attr->Attributes[i].Value;
+            is_protected = TRUE;
             break;
         default:
             if (ps_attr->Attributes[i].Attribute & PS_ATTRIBUTE_INPUT)
@@ -915,14 +917,8 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
         }
         goto done;
     }
-    if (is_protected)
-    {
-        /* Wine verifies no image signatures, so no image can be started as a
-         * protected process; fail the way Windows fails for an unsigned image. */
-        WARN( "protected process requested for %s\n", debugstr_us( &nt_name ) );
-        status = STATUS_INVALID_IMAGE_HASH;
-        goto done;
-    }
+    /* B238: the server decides on a protected process (STATUS_INVALID_IMAGE_HASH outside lab builds) */
+    if (is_protected) TRACE( "protected process requested for %s, %#x\n", debugstr_us( &nt_name ), protection );
     if (!machine)
     {
         machine = pe_info.machine;
@@ -992,6 +988,10 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
         req->info_size      = startup_info_size;
         req->handles_size   = handles_size;
         req->jobs_size      = jobs_size;
+        if (protection == 0xffffffff) req->protection = NEW_PROCESS_PROTECTION_SAME;       /* PROTECTION_LEVEL_SAME */
+        else if (protection == 0xfffffffe) req->protection = NEW_PROCESS_PROTECTION_NONE;  /* PROTECTION_LEVEL_NONE */
+        else if (protection <= 0xff) req->protection = protection;
+        else req->protection = NEW_PROCESS_PROTECTION_INVALID;
         /* WineExplorer B216 step 2: what session 0 needs if the token makes this a launch in a linked session */
         req->wex_launch     = (thread_flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED) ? WEX_LAUNCH_SUSPENDED : 0;
         if (session_env)
@@ -1344,7 +1344,7 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
         {
             PROCESS_BASIC_INFORMATION pbi;
             const ULONG_PTR affinity_mask = get_system_affinity_mask();
-            BOOL wow64 = FALSE, deleting = FALSE;
+            BOOL wow64 = FALSE, deleting = FALSE, protected = FALSE;
 
             /* Windows accepts exactly the basic or the extended size, ignores the
              * extended structure's Size member on input, and leaves the buffer and
@@ -1376,6 +1376,7 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
                         }
                         wow64 = !is_machine_64bit( reply->machine ) && is_machine_64bit( native_machine );
                         deleting = reply->end_time != 0;
+                        protected = (reply->protection & 7) != 0;  /* B238 */
                     }
                 }
                 SERVER_END_REQ;
@@ -1391,6 +1392,7 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
                         ext->Flags = 0;
                         ext->IsWow64Process = wow64;
                         ext->IsProcessDeleting = deleting;
+                        ext->IsProtectedProcess = protected;
                     }
                 }
                 else memcpy( info, &pbi, sizeof(PROCESS_BASIC_INFORMATION) );
@@ -1801,6 +1803,25 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
             else ret = STATUS_INFO_LENGTH_MISMATCH;
         }
         else ret = STATUS_INVALID_PARAMETER;
+        break;
+
+    case ProcessProtectionInformation:
+        /* B238: the PS_PROTECTION byte, 0 for an unprotected process; a larger buffer is accepted (measured) */
+        len = sizeof(UCHAR);
+        if (size >= len)
+        {
+            if (!info) ret = STATUS_ACCESS_VIOLATION;
+            else
+            {
+                SERVER_START_REQ( get_process_info )
+                {
+                    req->handle = wine_server_obj_handle( handle );
+                    if (!(ret = wine_server_call( req ))) *(UCHAR *)info = reply->protection;
+                }
+                SERVER_END_REQ;
+            }
+        }
+        else return STATUS_INFO_LENGTH_MISMATCH;  /* the returned length is left as it is (measured) */
         break;
 
     case ProcessImageInformation:

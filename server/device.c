@@ -1118,7 +1118,11 @@ DECL_HANDLER(get_kernel_object_handle)
         return;
 
     if ((ref = kernel_object_from_ptr( manager, req->user_ptr )))
-        reply->handle = alloc_handle_no_access_check( current->process, ref->object, req->access, 0 );
+    {
+        /* B238: drivers run in a user process here, so they get no more than its own rights */
+        if (protection_permits( ref->object, req->access, current->process ))
+            reply->handle = alloc_handle_no_access_check( current->process, ref->object, req->access, 0 );
+    }
     else
         set_error( STATUS_INVALID_HANDLE );
 

@@ -278,6 +278,9 @@ obj_handle_t alloc_handle( struct process *process, void *ptr, unsigned int acce
         return 0;
     }
     if (!check_object_access( NULL, obj, &access )) return 0;
+    /* B238: the final mask, after the descriptor and SeDebugPrivilege, judged whole for the process that will
+     * hold it (docs/PROTECTED_PROCESSES.md, section 2) */
+    if (!protection_permits( obj, access, process )) return 0;
     return alloc_handle_entry( process, ptr, access, attr );
 }
 
@@ -574,6 +577,14 @@ obj_handle_t duplicate_handle( struct process *src, obj_handle_t src_handle, str
     struct object *obj = get_handle_obj( src, src_handle, 0, NULL );
 
     if (!obj) return 0;
+    /* B238: a global handle has no holder, so the per-holder protection rule cannot apply to it: refused for
+     * process and thread handles whose target is protected (a Wine extension, section 2) */
+    if ((options & DUPLICATE_MAKE_GLOBAL) && object_is_protected( obj ))
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        release_object( obj );
+        return 0;
+    }
     if ((entry = get_handle( src, src_handle )))
         src_access = entry->access;
     else  /* pseudo-handle, give it full access */
@@ -590,7 +601,10 @@ obj_handle_t duplicate_handle( struct process *src, obj_handle_t src_handle, str
     if (access & ~src_access)
     {
         if ((current->token && !check_object_access( current->token, obj, &access )) ||
-            !check_object_access( dst->token, obj, &access ))
+            !check_object_access( dst->token, obj, &access ) ||
+            /* B238: the grown mask must be allowed for the caller and for the destination */
+            !protection_permits( obj, access, current->process ) ||
+            !protection_permits( obj, access, dst ))
         {
             release_object( obj );
             return 0;

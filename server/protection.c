@@ -1,0 +1,203 @@
+/*
+ * Protected processes (PP and PPL): dominance, the allowed sets and the grant predicate
+ *
+ * Copyright 2026 WineExplorer contributors
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program; if not, see <https://www.gnu.org/licenses/>.
+ */
+
+/*
+ * WineExplorer docs/PROTECTED_PROCESSES.md (B238), sections 1 and 2; work order WO-2 (P1, the server core).
+ *
+ * A process's protection is one PS_PROTECTION byte: bits 0-2 the type (0 none, 1 PPL, 2 PP), bit 3 audit, bits 4-7
+ * the signer. Protection is checked where access is granted (an open, a creation, a duplication that asks for more),
+ * never when a handle is passed on with the same or less access: Windows' handle model.
+ *
+ * Nothing here makes a process protected in a shipped build: every real protection request is refused with
+ * STATUS_INVALID_IMAGE_HASH (577) as B206 did, until image policy and admission exist (P2, P3, P5; WO-9). Only a
+ * server built with -DWEX_B238_PP_LAB_TEST grants the requested level, so that tests can exercise the access rules on
+ * a simulated protected process.
+ */
+
+#include "config.h"
+
+#include <stdarg.h>
+#include <stdio.h>
+
+#include "ntstatus.h"
+#define WIN32_NO_STATUS
+#include "windef.h"
+#include "winbase.h"
+#include "winternl.h"
+
+#include "object.h"
+#include "process.h"
+#include "thread.h"
+#include "request.h"
+
+#define PP_TYPE(b)    ((b) & 7)
+#define PP_SIGNER(b)  ((b) >> 4)
+
+enum { SIGNER_NONE, SIGNER_AUTHENTICODE, SIGNER_CODEGEN, SIGNER_ANTIMALWARE, SIGNER_LSA, SIGNER_WINDOWS,
+       SIGNER_WINTCB, SIGNER_WINSYSTEM, SIGNER_APP };
+
+/* the process and thread rights a non-dominating caller may get, by the target's signer (section 2, measured on the
+ * Windows 11 host; SeDebugPrivilege made no difference) */
+#define PP_PROCESS_BASE  (PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_LIMITED_INFORMATION | \
+                          SYNCHRONIZE)
+#define PP_THREAD_BASE   (THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION | THREAD_RESUME | SYNCHRONIZE)
+
+static unsigned int allowed_access( unsigned char prot, int thread )
+{
+    switch (PP_SIGNER( prot ))
+    {
+    case SIGNER_WINDOWS:      /* PP and PPL Windows */
+    case SIGNER_APP:          /* PPL App */
+        return thread ? PP_THREAD_BASE | THREAD_SUSPEND_RESUME
+                      : PP_PROCESS_BASE | PROCESS_TERMINATE | PROCESS_SET_QUOTA;
+    case SIGNER_AUTHENTICODE: /* PP Authenticode */
+        return thread ? PP_THREAD_BASE | THREAD_SUSPEND_RESUME : PP_PROCESS_BASE | PROCESS_TERMINATE;
+    case SIGNER_WINSYSTEM:    /* PP WinSystem */
+        return thread ? THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE
+                      : PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
+    case SIGNER_ANTIMALWARE:  /* PPL Antimalware, PPL Lsa, PPL WinTcb: measured */
+    case SIGNER_LSA:
+    case SIGNER_WINTCB:       /* PP WinTcb unmeasured (Wine never creates it): the PPL WinTcb row */
+    default:                  /* PPL CodeGen unmeasured (Wine never creates it): the most limited PPL row */
+        return thread ? PP_THREAD_BASE : PP_PROCESS_BASE;
+    }
+}
+
+/* whether a process with protection a dominates one with protection b (section 1, "Dominance"): a's type is at least
+ * b's (PP over PPL) and a's signer at least b's. App signs only Store apps: it dominates App only, and only App
+ * dominates it (no Wine image reaches App; no Store app runs in session 0). */
+int protection_dominates( unsigned char a, unsigned char b )
+{
+    if (!PP_TYPE( b )) return 1;
+    if (PP_TYPE( a ) < PP_TYPE( b )) return 0;
+    if ((PP_SIGNER( a ) == SIGNER_APP) != (PP_SIGNER( b ) == SIGNER_APP)) return 0;
+    return PP_SIGNER( a ) >= PP_SIGNER( b );
+}
+
+/* the protected process an object stands for: the process itself, or a thread's process; NULL for anything else and
+ * for unprotected processes */
+static struct process *protected_target( struct object *obj )
+{
+    struct process *process;
+
+    if (obj->ops->type == &process_type) process = (struct process *)obj;
+    else if (obj->ops->type == &thread_type) process = ((struct thread *)obj)->process;
+    else return NULL;
+    return PP_TYPE( process->protection ) ? process : NULL;
+}
+
+int object_is_protected( struct object *obj )
+{
+    return protected_target( obj ) != NULL;
+}
+
+/* everything holder may hold on obj without dominating it: the target's allowed set, plus the terminate right for
+ * the process that created it (measured: the creator's handles and later opens, even at Antimalware and Lsa) */
+static unsigned int holder_allowed( struct object *obj, struct process *target, struct process *holder )
+{
+    int thread = obj->ops->type == &thread_type;
+    unsigned int allowed = allowed_access( target->protection, thread );
+
+    if (holder && holder == target->pp_creator) allowed |= thread ? THREAD_TERMINATE : PROCESS_TERMINATE;
+    return allowed;
+}
+
+/* the predicate of section 2: may holder be granted access (the final mapped mask) on obj? The mask is judged whole:
+ * a mask with any right outside the set fails, it is never narrowed (MAXIMUM_ALLOWED and generic rights included,
+ * as measured). A NULL holder is a holder that is not a process of this server (it never dominates). */
+int protection_permits( struct object *obj, unsigned int access, struct process *holder )
+{
+    struct process *target = protected_target( obj );
+
+    if (!target) return 1;
+    if (holder && protection_dominates( holder->protection, target->protection )) return 1;
+    if (!(access & ~holder_allowed( obj, target, holder ))) return 1;
+    set_error( STATUS_ACCESS_DENIED );
+    return 0;
+}
+
+/* the creator's handles to a new protected process and its first thread (section 2: "Creation"): the requested
+ * access narrowed to the allowed set plus the creator's rights, unless the creator dominates the new process */
+unsigned int protection_creator_access( struct object *obj, unsigned int access, struct process *creator )
+{
+    struct process *target = protected_target( obj );
+
+    if (access & MAXIMUM_ALLOWED) access = GENERIC_ALL;
+    access = map_obj_access( obj, access );
+    if (!target || protection_dominates( creator->protection, target->protection )) return access;
+    return access & holder_allowed( obj, target, creator );
+}
+
+/* the protection a new process gets (section 1, "Who may create a protected process"). request is new_process's
+ * field: a PS_PROTECTION byte (kernelbase maps the PROTECTION_LEVEL_* values to bytes), or
+ * NEW_PROCESS_PROTECTION_SAME (PROTECTION_LEVEL_SAME, resolved here from the creating process, never by the
+ * client), NEW_PROCESS_PROTECTION_NONE when the caller passed no protection attribute, or
+ * NEW_PROCESS_PROTECTION_INVALID for any other value. Returns the status. */
+unsigned int protection_for_new_process( struct process *creator, unsigned int flags, unsigned int request,
+                                         unsigned char *prot )
+{
+    unsigned int requested = request;
+    unsigned char byte;
+
+    if (request == NEW_PROCESS_PROTECTION_SAME) requested = PROTECTION_LEVEL_SAME;
+    else if (request == NEW_PROCESS_PROTECTION_NONE) requested = PROTECTION_LEVEL_NONE;
+    *prot = 0;
+    if (requested == PROTECTION_LEVEL_NONE)
+    {
+        if (!(flags & PROCESS_CREATE_FLAGS_PROTECTED_PROCESS)) return STATUS_SUCCESS;
+        return STATUS_INVALID_IMAGE_HASH;  /* the flag alone: the image's own level, and no image has one */
+    }
+    if (requested == PROTECTION_LEVEL_SAME)
+    {
+        /* an unprotected creator gets an ordinary process (measured) */
+        if (!PP_TYPE( creator->protection )) return STATUS_SUCCESS;
+        byte = creator->protection & ~8;  /* Wine never sets the audit bit */
+    }
+    else if (!(requested & ~0xff) && !PP_TYPE( requested ))
+    {
+        /* a PS_PROTECTION byte that asks for no protection (kernelbase never sends one) */
+        if (!(flags & PROCESS_CREATE_FLAGS_PROTECTED_PROCESS)) return STATUS_SUCCESS;
+        return STATUS_INVALID_IMAGE_HASH;
+    }
+    else if (!(requested & ~0xf7) && PP_TYPE( requested ) <= 2 &&
+             PP_SIGNER( requested ) >= SIGNER_AUTHENTICODE && PP_SIGNER( requested ) <= SIGNER_APP)
+    {
+        /* kernelbase maps the PROTECTION_LEVEL_* values to these bytes, as Windows does. The CodeGen, WinTcb and
+         * WinSystem signers (levels 0, 5 and 6): 577 on Windows for every image that could be tried (measured);
+         * no Wine image reaches them, except through PROTECTION_LEVEL_SAME */
+        if (PP_SIGNER( requested ) == SIGNER_CODEGEN || PP_SIGNER( requested ) == SIGNER_WINTCB ||
+            PP_SIGNER( requested ) == SIGNER_WINSYSTEM)
+            return STATUS_INVALID_IMAGE_HASH;
+        byte = requested;
+    }
+    else return STATUS_INVALID_PARAMETER;
+
+#ifdef WEX_B238_PP_LAB_TEST
+    /* the lab simulation: any creator gets the level it asks for, except that a protected creator may only ask
+     * for a level it dominates (a protected creator that may not: 5, as for any caller that may not create one) */
+    if (PP_TYPE( creator->protection ) && !protection_dominates( creator->protection, byte ))
+        return STATUS_ACCESS_DENIED;
+    *prot = byte;
+    fprintf( stderr, "wex-b238-lab: %04x creates a process protected %02x\n", creator->id, byte );
+    return STATUS_SUCCESS;
+#else
+    /* no real admission before image policy, wexci and the sandbox are in (C13): B206's refusal stays */
+    return STATUS_INVALID_IMAGE_HASH;
+#endif
+}

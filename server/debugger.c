@@ -72,6 +72,7 @@ struct debug_obj
     struct object       *sync;       /* sync object for wait/signal */
     struct list          event_queue; /* pending events queue */
     unsigned int         flags;       /* debug flags */
+    unsigned char        protection;  /* B238: PS_PROTECTION of the process that created it (the debugger) */
 };
 
 
@@ -310,8 +311,15 @@ static bool debug_obj_init( struct object *obj, const void *init_data )
     const struct debug_obj_init_data *data = init_data;
 
     debug_obj->flags = data->flags;
+    debug_obj->protection = current ? current->process->protection : 0;
     list_init( &debug_obj->event_queue );
     return !!(debug_obj->sync = create_internal_sync( 1, 0 ));
+}
+
+/* B238: the protection of the process that debugs through a debug object (its creator); 0 for none */
+unsigned char debug_obj_protection( struct debug_obj *debug_obj )
+{
+    return debug_obj ? debug_obj->protection : 0;
 }
 
 static struct object *debug_obj_get_sync( struct object *obj )
@@ -596,7 +604,12 @@ DECL_HANDLER(debug_process)
     {
         if (req->attach)
         {
-            if (!process->debug_obj) debugger_attach( process, current, debug_obj );
+            /* B238: only a dominating debugger attaches to a protected process (section 2, "Debugging"), also
+             * through a handle that a dominating holder passed on */
+            if (!protection_dominates( current->process->protection, process->protection ) ||
+                !protection_dominates( debug_obj->protection, process->protection ))
+                set_error( STATUS_ACCESS_DENIED );
+            else if (!process->debug_obj) debugger_attach( process, current, debug_obj );
             else set_error( STATUS_ACCESS_DENIED );
         }
         else
