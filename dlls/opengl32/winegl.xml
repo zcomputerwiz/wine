@@ -409,6 +409,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
         <enum value="0x81AC" name="WGL_LAYER_Z_ORDER_WINE"/>
         <enum value="0x81AD" name="WGL_LAYER_PRESENTED_BUFFER_WINE"/>
         <enum value="0x81AE" name="WGL_LAYER_EFFECTS_WINE"/>
+        <enum value="0x81AF" name="WGL_LAYER_RELEASED_BUFFERS_WINE"/>
     </enums>
 
     <extensions>
@@ -508,6 +509,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
                 <enum name="WGL_LAYER_Z_ORDER_WINE"/>
                 <enum name="WGL_LAYER_PRESENTED_BUFFER_WINE"/>
                 <enum name="WGL_LAYER_EFFECTS_WINE"/>
+                <enum name="WGL_LAYER_RELEASED_BUFFERS_WINE"/>
                 <command name="wglCreateLayerWINE"/>
                 <command name="wglSetLayerBuffersWINE"/>
                 <command name="wglSetLayerAttribsWINE"/>

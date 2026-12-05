@@ -6119,7 +6119,7 @@ static void test_other_process_parent( HDC hdc )
     flush_events();
 }
 
-static BOOL wait_layer_presented( GLuint layer, GLint buffer, DWORD timeout )
+static BOOL wait_layer( GLuint layer, GLenum attribute, GLint mask, GLint expect, DWORD timeout )
 {
     DWORD end = GetTickCount() + timeout;
     GLint value;
@@ -6127,15 +6127,21 @@ static BOOL wait_layer_presented( GLuint layer, GLint buffer, DWORD timeout )
     for (;;)
     {
         value = -2;
-        if (!ext.wglQueryLayerWINE( layer, WGL_LAYER_PRESENTED_BUFFER_WINE, &value )) return FALSE;
-        if (value == buffer) return TRUE;
+        if (!ext.wglQueryLayerWINE( layer, attribute, &value )) return FALSE;
+        if ((value & mask) == expect) return TRUE;
         if ((LONG)(GetTickCount() - end) >= 0) return FALSE;
         flush_events();
     }
 }
 
+static BOOL wait_layer_presented( GLuint layer, GLint buffer, DWORD timeout )
+{
+    return wait_layer( layer, WGL_LAYER_PRESENTED_BUFFER_WINE, -1, buffer, timeout );
+}
+
 /* WGL_WINE_layer (Wine only): DirectComposition layers shown by the compositor as surfaces of the window. The
- * compositor reports a presented buffer by frame callback, so the test sees what reached the screen. */
+ * compositor reports a presented buffer by presentation feedback (on screen, not just committed), and a released
+ * buffer when it no longer reads it. */
 static void test_wine_layer( HWND hwnd, HDC hdc )
 {
     static const DWORD colors[2] = {0xff0000ff, 0xff00ff00};
@@ -6146,6 +6152,7 @@ static void test_wine_layer( HWND hwnd, HDC hdc )
     };
     GLint changed[] = {WGL_LAYER_OPACITY_WINE, 32768, WGL_LAYER_WIDTH_WINE, 32, WGL_LAYER_SOURCE_WIDTH_WINE, 32, 0};
     GLint invalid[] = {WGL_LAYER_OPACITY_WINE, 65536, 0};
+    GLint overflow[] = {WGL_LAYER_X_WINE, (GLint)0x80000000, WGL_LAYER_WIDTH_WINE, -1, 0};
     HGLRC ctx, old_ctx = wglGetCurrentContext();
     HDC old_hdc = wglGetCurrentDC(), window_dc;
     GLuint textures[2], layer;
@@ -6172,12 +6179,25 @@ static void test_wine_layer( HWND hwnd, HDC hdc )
     ok( layer != 0, "wglCreateLayerWINE failed, error %lu\n", GetLastError() );
     if (!layer) goto done;
 
+    /* counts beyond 8 are refused before the names are read, sizes must match the textures */
+    ok_ret( FALSE, ext.wglSetLayerBuffersWINE( layer, 0x40000001, textures, 64, 64 ) );
+    ok_ret( FALSE, ext.wglSetLayerBuffersWINE( layer, 9, textures, 64, 64 ) );
+    ok_ret( FALSE, ext.wglSetLayerBuffersWINE( layer, 0, textures, 64, 64 ) );
+    ok_ret( FALSE, ext.wglSetLayerBuffersWINE( layer, 2, textures, 64, 4096 ) );
+    ok_ret( 0, glGetError() );
+
     if (!ext.wglSetLayerBuffersWINE( layer, 2, textures, 64, 64 ))
     {
         skip( "Exporting or importing the layer buffers is not supported\n" );
         goto destroy;
     }
+    value = -2;
+    ok_ret( TRUE, ext.wglQueryLayerWINE( layer, WGL_LAYER_RELEASED_BUFFERS_WINE, &value ) );
+    ok_ret( 3, value );
+
     ok_ret( FALSE, ext.wglSetLayerAttribsWINE( layer, invalid ) );
+    ok_ret( GL_INVALID_VALUE, glGetError() );
+    ok_ret( FALSE, ext.wglSetLayerAttribsWINE( layer, overflow ) );
     ok_ret( GL_INVALID_VALUE, glGetError() );
     ok_ret( TRUE, ext.wglSetLayerAttribsWINE( layer, attribs ) );
     ok_ret( FALSE, ext.wglShowLayerBufferWINE( layer, 2 ) );
@@ -6187,9 +6207,19 @@ static void test_wine_layer( HWND hwnd, HDC hdc )
     ok_ret( TRUE, ext.wglQueryLayerWINE( layer, WGL_LAYER_EFFECTS_WINE, &value ) );
     trace( "layer effects %#x\n", value );
 
+    if (!ext.wglQueryLayerWINE( layer, WGL_LAYER_PRESENTED_BUFFER_WINE, &value ))
+    {
+        skip( "The compositor has no presentation feedback\n" );
+        goto hide;
+    }
+
     /* nothing reaches the compositor before the commit */
     ok_ret( FALSE, wait_layer_presented( layer, 0, 300 ) );
     ok_ret( TRUE, ext.wglCommitLayersWINE( hdc ) );
+    /* the committed show holds buffer 0 */
+    value = -2;
+    ok_ret( TRUE, ext.wglQueryLayerWINE( layer, WGL_LAYER_RELEASED_BUFFERS_WINE, &value ) );
+    ok_ret( 2, value );
     ok_ret( TRUE, wait_layer_presented( layer, 0, 3000 ) );
 
     /* a new buffer and new properties wait for the next commit: a commit of the window's own surface (drawn by GDI)
@@ -6207,6 +6237,13 @@ static void test_wine_layer( HWND hwnd, HDC hdc )
     ok_ret( TRUE, ext.wglCommitLayersWINE( hdc ) );
     ok_ret( TRUE, wait_layer_presented( layer, 1, 3000 ) );
 
+    /* buffer 0 is released once buffer 1 replaced it; buffer 1 is on screen, so the compositor still reads it */
+    ok_ret( TRUE, wait_layer( layer, WGL_LAYER_RELEASED_BUFFERS_WINE, 1, 1, 3000 ) );
+    value = -2;
+    ok_ret( TRUE, ext.wglQueryLayerWINE( layer, WGL_LAYER_RELEASED_BUFFERS_WINE, &value ) );
+    ok_ret( 1, value );
+
+hide:
     /* hidden: no buffer */
     ok_ret( TRUE, ext.wglShowLayerBufferWINE( layer, -1 ) );
     ok_ret( TRUE, ext.wglCommitLayersWINE( hdc ) );

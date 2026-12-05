@@ -26,7 +26,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(waylanddrv);
 struct wayland_layer
 {
     struct list entry;
-    UINT id;                            /* names the layer in frame callbacks, which may outlive it */
+    UINT id;                            /* names the layer in events, which may outlive it */
     HWND hwnd;                          /* the DComp target, its client surface is below the layers */
     struct wl_surface *wl_surface;
     struct wl_surface *parent;          /* the window surface the subsurface belongs to, NULL: none */
@@ -39,8 +39,9 @@ struct wayland_layer
     SIZE size;
     int attached;                       /* buffer attached last, -1: none */
     UINT show_count;                    /* show_count of the state attached last */
-    struct wl_callback *frame;          /* frame callback of the last attach */
-    int frame_buffer;                   /* and its buffer */
+    UINT busy;                          /* buffers attached and not yet released by the compositor */
+    struct wp_presentation_feedback *feedback; /* presentation feedback of the last attach */
+    int feedback_buffer;                /* and its buffer */
     int presented;                      /* buffer the compositor presented last, -1: none */
 };
 
@@ -57,6 +58,7 @@ static struct zwp_linux_dmabuf_v1 *dmabuf;
 static struct dmabuf_modifier *dmabuf_modifiers;
 static UINT dmabuf_modifier_count;
 static struct wex_window_manager_v1 *effects_manager;
+static struct wp_presentation *presentation;
 
 static void dmabuf_handle_format(void *data, struct zwp_linux_dmabuf_v1 *dmabuf, uint32_t format)
 {
@@ -90,6 +92,13 @@ void wayland_layer_bind_dmabuf(struct wl_registry *registry, uint32_t id, uint32
     if (version < 3 || dmabuf) return;
     dmabuf = wl_registry_bind(registry, id, &zwp_linux_dmabuf_v1_interface, 3);
     zwp_linux_dmabuf_v1_add_listener(dmabuf, &dmabuf_listener, NULL);
+}
+
+/* presentation feedback tells which buffer was on screen; without it WGL_LAYER_PRESENTED_BUFFER_WINE is not offered */
+void wayland_layer_bind_presentation(struct wl_registry *registry, uint32_t id, uint32_t version)
+{
+    if (presentation) return;
+    presentation = wl_registry_bind(registry, id, &wp_presentation_interface, 1);
 }
 
 BOOL wayland_layers_supported(void)
@@ -132,28 +141,68 @@ static struct wex_window_manager_v1 *get_effects_manager(void)
     return effects_manager;
 }
 
-static void layer_frame_done(void *data, struct wl_callback *callback, uint32_t time)
+/* called with layers_mutex held */
+static struct wayland_layer *find_layer(UINT id)
 {
-    UINT id = (UINT)(UINT_PTR)data;
+    struct wayland_layer *layer;
+    LIST_FOR_EACH_ENTRY(layer, &layers, struct wayland_layer, entry) if (layer->id == id) return layer;
+    return NULL;
+}
+
+static void feedback_finished(struct wp_presentation_feedback *feedback, UINT id, BOOL presented)
+{
     struct wayland_layer *layer;
 
     pthread_mutex_lock(&layers_mutex);
-    LIST_FOR_EACH_ENTRY(layer, &layers, struct wayland_layer, entry)
+    /* otherwise the layer is gone or attached another buffer, and destroyed the feedback itself */
+    if ((layer = find_layer(id)) && layer->feedback == feedback)
     {
-        if (layer->id != id || layer->frame != callback) continue;
-        TRACE("layer %u presented buffer %d\n", id, layer->frame_buffer);
-        layer->presented = layer->frame_buffer;
-        layer->frame = NULL;
-        wl_callback_destroy(callback);
-        break;
+        TRACE("layer %u buffer %d %s\n", id, layer->feedback_buffer, presented ? "presented" : "discarded");
+        if (presented) layer->presented = layer->feedback_buffer;
+        layer->feedback = NULL;
+        wp_presentation_feedback_destroy(feedback);
     }
-    /* otherwise the layer is gone or attached another buffer, and destroyed the callback itself */
     pthread_mutex_unlock(&layers_mutex);
 }
 
-static const struct wl_callback_listener layer_frame_listener =
+static void feedback_sync_output(void *data, struct wp_presentation_feedback *feedback, struct wl_output *output)
 {
-    layer_frame_done,
+}
+
+static void feedback_presented(void *data, struct wp_presentation_feedback *feedback, uint32_t sec_hi,
+                               uint32_t sec_lo, uint32_t nsec, uint32_t refresh, uint32_t seq_hi,
+                               uint32_t seq_lo, uint32_t flags)
+{
+    feedback_finished(feedback, (UINT)(UINT_PTR)data, TRUE);
+}
+
+static void feedback_discarded(void *data, struct wp_presentation_feedback *feedback)
+{
+    feedback_finished(feedback, (UINT)(UINT_PTR)data, FALSE);
+}
+
+static const struct wp_presentation_feedback_listener feedback_listener =
+{
+    feedback_sync_output,
+    feedback_presented,
+    feedback_discarded,
+};
+
+/* the compositor no longer reads the buffer: the caller may draw into it again */
+static void buffer_release(void *data, struct wl_buffer *buffer)
+{
+    UINT id = (UINT_PTR)data / MAX_LAYER_BUFFERS, index = (UINT_PTR)data % MAX_LAYER_BUFFERS;
+    struct wayland_layer *layer;
+
+    pthread_mutex_lock(&layers_mutex);
+    if ((layer = find_layer(id)) && index < layer->buffer_count && layer->buffers[index] == buffer)
+        layer->busy &= ~(1u << index);
+    pthread_mutex_unlock(&layers_mutex);
+}
+
+static const struct wl_buffer_listener buffer_listener =
+{
+    buffer_release,
 };
 
 static void layer_destroy_buffers(struct wayland_layer *layer)
@@ -161,6 +210,7 @@ static void layer_destroy_buffers(struct wayland_layer *layer)
     UINT i;
     for (i = 0; i < layer->buffer_count; i++) wl_buffer_destroy(layer->buffers[i]);
     layer->buffer_count = 0;
+    layer->busy = 0;
 }
 
 static void layer_detach(struct wayland_layer *layer)
@@ -179,7 +229,7 @@ void *wayland_layer_create(HWND hwnd)
 
     if (!(layer = calloc(1, sizeof(*layer)))) return NULL;
     layer->hwnd = hwnd;
-    layer->attached = layer->presented = layer->frame_buffer = -1;
+    layer->attached = layer->presented = layer->feedback_buffer = -1;
 
     if (!(layer->wl_surface = wl_compositor_create_surface(process_wayland.wl_compositor))) goto failed;
     if (!(layer->wp_viewport = wp_viewporter_get_viewport(process_wayland.wp_viewporter, layer->wl_surface)))
@@ -220,7 +270,7 @@ void wayland_layer_destroy(void *data)
 
     pthread_mutex_lock(&layers_mutex);
     list_remove(&layer->entry);
-    if (layer->frame) wl_callback_destroy(layer->frame);
+    if (layer->feedback) wp_presentation_feedback_destroy(layer->feedback);
     if (layer->effects) wex_surface_effects_v1_destroy(layer->effects);
     if (layer->alpha) wp_alpha_modifier_surface_v1_destroy(layer->alpha);
     wp_viewport_destroy(layer->wp_viewport);
@@ -317,7 +367,7 @@ static struct wl_buffer *import_dmabuf(struct wl_event_queue *queue, const struc
     while (!import.done && wl_display_roundtrip_queue(process_wayland.wl_display, queue) != -1) continue;
     zwp_linux_buffer_params_v1_destroy(params);
 
-    /* release events go to the process queue, where nothing listens for them */
+    /* release events go to the process queue */
     if (import.buffer) wl_proxy_set_queue((struct wl_proxy *)import.buffer, process_wayland.wl_event_queue);
     return import.buffer;
 }
@@ -360,6 +410,8 @@ BOOL wayland_layer_set_buffers(void *data, UINT count, const struct opengl_layer
     /* the attached buffer keeps showing until the next commit attaches one of the new set, or NULL */
     layer_destroy_buffers(layer);
     memcpy(layer->buffers, imported, count * sizeof(*imported));
+    for (i = 0; i < count; i++)
+        wl_buffer_add_listener(imported[i], &buffer_listener, (void *)(UINT_PTR)(layer->id * MAX_LAYER_BUFFERS + i));
     layer->buffer_count = count;
     layer->size = size;
     if (layer->attached != -1) layer->attached = LAYER_STALE;
@@ -420,10 +472,12 @@ static void layer_apply(struct wayland_layer *layer, struct wayland_surface *sur
     {
         wl_surface_attach(layer->wl_surface, layer->buffers[state->buffer], 0, 0);
         wl_surface_damage_buffer(layer->wl_surface, 0, 0, INT32_MAX, INT32_MAX);
-        if (layer->frame) wl_callback_destroy(layer->frame);
-        if ((layer->frame = wl_surface_frame(layer->wl_surface)))
-            wl_callback_add_listener(layer->frame, &layer_frame_listener, (void *)(UINT_PTR)layer->id);
-        layer->frame_buffer = state->buffer;
+        layer->busy |= 1u << state->buffer;
+        if (layer->feedback) wp_presentation_feedback_destroy(layer->feedback);
+        layer->feedback = NULL;
+        if (presentation && (layer->feedback = wp_presentation_feedback(presentation, layer->wl_surface)))
+            wp_presentation_feedback_add_listener(layer->feedback, &feedback_listener, (void *)(UINT_PTR)layer->id);
+        layer->feedback_buffer = state->buffer;
         layer->attached = state->buffer;
         layer->show_count = state->show_count;
     }
@@ -512,7 +566,12 @@ BOOL wayland_layer_query(void *data, unsigned int attribute, int *value)
     switch (attribute)
     {
     case WGL_LAYER_PRESENTED_BUFFER_WINE:
-        *value = layer->presented;
+        /* from wp_presentation feedback: on screen, not just committed */
+        if ((ret = presentation != NULL)) *value = layer->presented;
+        break;
+    case WGL_LAYER_RELEASED_BUFFERS_WINE:
+        /* bit i: the compositor does not read buffer i, so it may be drawn into */
+        *value = ((1u << layer->buffer_count) - 1) & ~layer->busy;
         break;
     case WGL_LAYER_EFFECTS_WINE:
         /* 1: opacity, 2: rounded corners, 4: nearest filtering */

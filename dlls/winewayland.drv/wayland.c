@@ -182,6 +182,8 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
     }
     else if (strcmp(interface, "zwp_linux_dmabuf_v1") == 0)
         wayland_layer_bind_dmabuf(registry, id, version);
+    else if (strcmp(interface, "wp_presentation") == 0)
+        wayland_layer_bind_presentation(registry, id, version);
     else if (strcmp(interface, "wp_viewporter") == 0)
     {
         process_wayland.wp_viewporter =

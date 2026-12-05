@@ -6802,6 +6802,7 @@ typedef unsigned int GLhandleARB;
 #define WGL_LAYER_HEIGHT_WINE                                                      0x81A3
 #define WGL_LAYER_OPACITY_WINE                                                     0x81A8
 #define WGL_LAYER_PRESENTED_BUFFER_WINE                                            0x81AD
+#define WGL_LAYER_RELEASED_BUFFERS_WINE                                            0x81AF
 #define WGL_LAYER_SOURCE_HEIGHT_WINE                                               0x81A7
 #define WGL_LAYER_SOURCE_WIDTH_WINE                                                0x81A6
 #define WGL_LAYER_SOURCE_X_WINE                                                    0x81A4

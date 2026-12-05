@@ -45,6 +45,7 @@
 #include "xx-zones-v1-client-protocol.h"
 #include "wex-window-v1-client-protocol.h"
 #include "linux-dmabuf-v1-client-protocol.h"
+#include "presentation-time-client-protocol.h"
 
 #include "windef.h"
 #include "winbase.h"
@@ -398,6 +399,7 @@ void wayland_wex_dispatch_resize(HWND hwnd);
 struct opengl_layer_buffer;
 struct opengl_layer_state;
 void wayland_layer_bind_dmabuf(struct wl_registry *registry, uint32_t id, uint32_t version);
+void wayland_layer_bind_presentation(struct wl_registry *registry, uint32_t id, uint32_t version);
 BOOL wayland_layers_supported(void);
 void wayland_layers_detach(struct wl_surface *parent);
 void wayland_layers_window_destroyed(HWND hwnd);
