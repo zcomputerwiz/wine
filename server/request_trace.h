@@ -4093,6 +4093,20 @@ static void dump_get_elevation_policy_reply( const struct get_elevation_policy_r
     fprintf( stderr, " enforced=%d", req->enforced );
 }
 
+static void dump_set_user_shared_data_request( const struct set_user_shared_data_request *req )
+{
+    dump_varargs_bytes( " data=", cur_size );
+}
+
+static void dump_set_user_shared_data_version_request( const struct set_user_shared_data_version_request *req )
+{
+    fprintf( stderr, " build=%08x", req->build );
+    fprintf( stderr, ", major=%08x", req->major );
+    fprintf( stderr, ", minor=%08x", req->minor );
+    fprintf( stderr, ", product_type=%08x", req->product_type );
+    fprintf( stderr, ", suite_mask=%08x", req->suite_mask );
+}
+
 typedef void (*dump_func)( const void *req );
 
 static const dump_func req_dumpers[REQ_NB_REQUESTS] =
@@ -4451,6 +4465,8 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_get_thread_io_priority_request,
     (dump_func)dump_set_thread_io_priority_request,
     (dump_func)dump_get_elevation_policy_request,
+    (dump_func)dump_set_user_shared_data_request,
+    (dump_func)dump_set_user_shared_data_version_request,
 };
 
 static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
@@ -4809,6 +4825,8 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_get_thread_io_priority_reply,
     NULL,
     (dump_func)dump_get_elevation_policy_reply,
+    NULL,
+    NULL,
 };
 
 static const char * const req_names[REQ_NB_REQUESTS] =
@@ -5167,6 +5185,8 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "get_thread_io_priority",
     "set_thread_io_priority",
     "get_elevation_policy",
+    "set_user_shared_data",
+    "set_user_shared_data_version",
 };
 
 static const struct

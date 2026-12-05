@@ -212,6 +212,34 @@ static struct security_descriptor *process_get_sd( struct object *obj );
 static void process_poll_event( struct fd *fd, int event );
 
 unsigned int default_session_id = 1;
+/* B244: the process that may set the user shared data's static fields: the server's first process created without
+ * a parent, or, if that one dies before setting them, the next parentless process (usd_offer_sender says which may
+ * be). Held as the object, not its id:
+ * ids are reused. */
+struct process *usd_sender;
+int usd_set;                       /* the static fields have been set */
+int usd_version_set;               /* the version fields have been set: no further right is granted or honoured */
+static process_id_t usd_orphan;    /* a designated sender that died before setting them, until the next one exists */
+
+static void usd_sender_gone( struct process *process )
+{
+    if (process != usd_sender) return;
+    usd_sender = NULL;
+    if (!usd_set) usd_orphan = process->id;
+}
+
+/* B244: make a new process the sender if there is none yet. Only a plain parentless process, or one admitted through
+ * root's launch capability (LocalSystem), may be offered: never a registry channel of a user's program, nor a program
+ * admitted through a process's launch capability, which run with lesser tokens */
+void usd_offer_sender( struct process *process )
+{
+    if (usd_set || usd_sender) return;
+    usd_sender = process;
+    if (usd_orphan)
+        fprintf( stderr, "wineserver: first process %04x exited before setting the user shared data; %04x will\n",
+                 usd_orphan, process->id );
+    usd_orphan = 0;
+}
 static struct list *process_get_kernel_obj_list( struct object *obj );
 static void process_destroy( struct object *obj );
 static void terminate_process( struct process *process, struct thread *skip, int exit_code );
@@ -884,6 +912,7 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     process->wex_broker_image = 0;
     process->wex_image_seen = 0;
     process->wex_dialog_image = 0;
+    process->usd_version_right = 0;
     memset( &process->wex_broker_token_id, 0, sizeof(process->wex_broker_token_id) );
     process->wex_creator = NULL;
     memset( process->wex_protected, 0, sizeof(process->wex_protected) );
@@ -1066,6 +1095,15 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     if (!e1s_profile_process_started( process->token )) goto error;
     list_add_tail( &e1s_profile_processes, &process->e1s_profile_entry );
     set_fd_events( process->msg_fd, POLLIN );  /* start listening to events */
+    /* B244: an admission through a launch capability is offered by session0_launchcap.c, and only root's */
+    if (!parent && !(flags & (WEX_CREATE_REGISTRY_CLIENT | WEX_CREATE_LAUNCH_CAP))) usd_offer_sender( process );
+    /* B244: the version fields' right, on this child alone: the sender itself creates it (its own new_process, not
+     * one for another parent) and asks for it, which its ntdll does only for its wineboot --init; never an admission
+     * or a registry channel. Not inherited (a child of this child gets none) and not moved at a handover. None once
+     * the fields are set: they are set once per server. */
+    if (!usd_version_set && parent && parent == usd_sender && current && current->process == usd_sender &&
+        (flags & NEW_PROCESS_WEX_USD_VERSION) && !(flags & (WEX_CREATE_REGISTRY_CLIENT | WEX_CREATE_LAUNCH_CAP)))
+        process->usd_version_right = 1;
     return process;
 
  error:
@@ -1088,6 +1126,7 @@ data_size_t get_process_startup_info_size( struct process *process )
 static void process_destroy( struct object *obj )
 {
     struct process *process = (struct process *)obj;
+    usd_sender_gone( process );  /* B244: normally done when it died; a process that never started ends here */
     wex_dialog_unprotect( process );
     if (process->wex_pin_pidfd != -1) close( process->wex_pin_pidfd );
     list_remove( &process->e1s_profile_entry );
@@ -1311,6 +1350,7 @@ static void process_killed( struct process *process )
 {
     assert( list_empty( &process->thread_list ));
     process->end_time = current_time;
+    usd_sender_gone( process );  /* B244: the next parentless process may set the user shared data */
     wex_dialog_unprotect( process );
     winstation_process_killed( process );
     close_process_desktop( process );

@@ -81,6 +81,54 @@ static HANDLE create_target_process(const char *arg)
     return pi.hProcess;
 }
 
+/* KUSER_SHARED_DATA: a process may read its page and nothing else, as measured on Windows 11 (64- and 32-bit) */
+static void test_user_shared_data_protection(void)
+{
+    NTSTATUS (WINAPI *pNtFreeVirtualMemory)(HANDLE, void **, SIZE_T *, ULONG);
+    void *usd = (void *)0x7ffe0000, *addr;
+    BYTE before[0x40], byte = 0x5a;
+    MEMORY_BASIC_INFORMATION mbi;
+    SIZE_T size, written;
+    NTSTATUS status;
+    DWORD old;
+    BOOL ret;
+
+    pNtFreeVirtualMemory = (void *)GetProcAddress( hntdll, "NtFreeVirtualMemory" );
+    memcpy( before, (char *)usd + 0x260, sizeof(before) );  /* NtProductType onwards: static fields */
+
+    VirtualQuery( usd, &mbi, sizeof(mbi) );
+    ok( mbi.Protect == PAGE_READONLY && mbi.State == MEM_COMMIT, "protect %#lx state %#lx\n", mbi.Protect, mbi.State );
+
+    SetLastError( 0xdeadbeef );
+    ret = VirtualProtect( usd, 0x1000, PAGE_READWRITE, &old );
+    ok( !ret && GetLastError() == ERROR_INVALID_PARAMETER, "VirtualProtect RW: %d, error %lu\n", ret, GetLastError() );
+    SetLastError( 0xdeadbeef );
+    ret = VirtualProtect( usd, 0x1000, PAGE_WRITECOPY, &old );
+    ok( !ret && GetLastError() == ERROR_INVALID_PARAMETER, "VirtualProtect WRITECOPY: %d, error %lu\n", ret,
+        GetLastError() );
+    addr = usd;
+    size = 0x1000;
+    status = pNtProtectVirtualMemory( GetCurrentProcess(), &addr, &size, PAGE_READWRITE, &old );
+    ok( status == STATUS_INVALID_PAGE_PROTECTION, "NtProtectVirtualMemory: %#lx\n", status );
+
+    status = pNtWriteVirtualMemory( GetCurrentProcess(), (char *)usd + 0x2d0, &byte, 1, &written );
+    ok( status == STATUS_PARTIAL_COPY, "NtWriteVirtualMemory: %#lx\n", status );
+    SetLastError( 0xdeadbeef );
+    ret = WriteProcessMemory( GetCurrentProcess(), (char *)usd + 0x2d0, &byte, 1, &written );
+    ok( !ret && GetLastError() == ERROR_NOACCESS, "WriteProcessMemory: %d, error %lu\n", ret, GetLastError() );
+
+    addr = usd;
+    size = 0;
+    status = pNtFreeVirtualMemory( GetCurrentProcess(), &addr, &size, MEM_RELEASE );
+    ok( status == STATUS_INVALID_PAGE_PROTECTION, "NtFreeVirtualMemory: %#lx\n", status );
+    status = pNtUnmapViewOfSection( GetCurrentProcess(), usd );
+    ok( status == STATUS_NOT_MAPPED_VIEW, "NtUnmapViewOfSection: %#lx\n", status );
+
+    VirtualQuery( usd, &mbi, sizeof(mbi) );
+    ok( mbi.Protect == PAGE_READONLY, "protect after %#lx\n", mbi.Protect );
+    ok( !memcmp( before, (char *)usd + 0x260, sizeof(before) ), "the user shared data changed\n" );
+}
+
 /* The process rights each remote memory, thread and handle operation needs, as measured on Windows 11:
  * opened one right short, the operation is refused; with that right alone, it works. */
 static void test_remote_access_rights(void)
@@ -5115,6 +5163,7 @@ START_TEST(virtual)
     test_VirtualProtect();
     test_VirtualAllocEx();
     test_remote_access_rights();
+    test_user_shared_data_protection();
     test_VirtualAlloc();
     test_MapViewOfFile();
     test_NtAreMappedFilesTheSame();

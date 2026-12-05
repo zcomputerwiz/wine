@@ -3922,11 +3922,12 @@ static void test_NtAllocateReserveObject(void)
     }
 }
 
-/* The shared section that the system writes and every GUI process maps read-only: Wine's session mapping,
- * Windows' win32k shared section. Clients may map it for reading and nothing else. */
+/* The shared sections that the system writes and every process maps read-only: Wine's session mapping and user
+ * shared data, Windows' win32k shared section. Clients may map them for reading and nothing else. */
 static void test_shared_session_section(void)
 {
-    static const WCHAR *names[] = { L"\\KernelObjects\\__wine_session", L"\\Windows\\SharedSection" };
+    static const WCHAR *names[] = { L"\\KernelObjects\\__wine_session", L"\\Windows\\SharedSection",
+                                    L"\\KernelObjects\\__wine_user_shared_data" };
     static const struct { ACCESS_MASK access; NTSTATUS expect; } opens[] =
     {
         { SECTION_MAP_READ,    STATUS_SUCCESS },
@@ -3974,7 +3975,7 @@ static void test_shared_session_section(void)
         }
 
         /* an elevated administrator owns Windows' section and gets the owner's implicit rights there */
-        if (!elevation.TokenIsElevated || i == 0)
+        if (!elevation.TokenIsElevated || i != 1)
         {
             HANDLE h;
 

@@ -1569,9 +1569,19 @@ static void run_wineboot( WCHAR *env, SIZE_T size )
     {
         const char *mode = getenv( "WEXSYSRUN_MODE" );
 
-        if (!mode || strcmp( mode, "safe-shell" )) return;
+        if (!mode || strcmp( mode, "safe-shell" ))
+        {
+            /* B244: it still sets the user shared data, which the server takes only from its first process (in
+             * session 0 the launcher's); later system clients' calls are refused quietly */
+            virtual_init_user_shared_data();
+            return;
+        }
         sysrun_safe_shell_gate();
     }
+
+    /* B244: every parentless process sends it, also one that finds wineboot started already: the server takes it only
+     * from its sender, which is a later one if the first process died before sending (B244's handover) */
+    virtual_init_user_shared_data();
 
     init_unicode_string( &nameW, eventW );
     InitializeObjectAttributes( &attr, &nameW, OBJ_OPENIF, 0, NULL );
@@ -1583,7 +1593,6 @@ static void run_wineboot( WCHAR *env, SIZE_T size )
         return;
     }
 
-    virtual_init_user_shared_data();
     env[size] = 0;
     params.Flags           = PROCESS_PARAMS_FLAG_NORMALIZED;
     params.Environment     = env;
@@ -1625,9 +1634,11 @@ static void run_wineboot( WCHAR *env, SIZE_T size )
 
     wine_server_fd_to_handle( 2, GENERIC_WRITE | SYNCHRONIZE, OBJ_INHERIT, &params.hStdError );
 
+    /* B244: this wineboot --init alone may set the user shared data's version fields (the server grants it only if
+     * this process is the sender) */
     status = NtCreateUserProcess( &process, &thread, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS,
-                                  NULL, NULL, 0, THREAD_CREATE_FLAGS_CREATE_SUSPENDED, &params,
-                                  &create_info, ps_attr );
+                                  NULL, NULL, NEW_PROCESS_WEX_USD_VERSION, THREAD_CREATE_FLAGS_CREATE_SUSPENDED,
+                                  &params, &create_info, ps_attr );
     NtClose( params.hStdError );
 
     if (status)

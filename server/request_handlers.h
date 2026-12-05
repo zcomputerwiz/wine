@@ -361,6 +361,8 @@ DECL_HANDLER(load_e1s_profile);
 DECL_HANDLER(get_thread_io_priority);
 DECL_HANDLER(set_thread_io_priority);
 DECL_HANDLER(get_elevation_policy);
+DECL_HANDLER(set_user_shared_data);
+DECL_HANDLER(set_user_shared_data_version);
 
 typedef void (*req_handler)( const void *req, void *reply );
 static const req_handler req_handlers[REQ_NB_REQUESTS] =
@@ -719,6 +721,8 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_get_thread_io_priority,
     (req_handler)req_set_thread_io_priority,
     (req_handler)req_get_elevation_policy,
+    (req_handler)req_set_user_shared_data,
+    (req_handler)req_set_user_shared_data_version,
 };
 
 C_ASSERT( sizeof(abstime_t) == 8 );
@@ -2767,3 +2771,10 @@ C_ASSERT( sizeof(struct set_thread_io_priority_request) == 24 );
 C_ASSERT( sizeof(struct get_elevation_policy_request) == 16 );
 C_ASSERT( offsetof(struct get_elevation_policy_reply, enforced) == 8 );
 C_ASSERT( sizeof(struct get_elevation_policy_reply) == 16 );
+C_ASSERT( sizeof(struct set_user_shared_data_request) == 16 );
+C_ASSERT( offsetof(struct set_user_shared_data_version_request, build) == 12 );
+C_ASSERT( offsetof(struct set_user_shared_data_version_request, major) == 16 );
+C_ASSERT( offsetof(struct set_user_shared_data_version_request, minor) == 20 );
+C_ASSERT( offsetof(struct set_user_shared_data_version_request, product_type) == 24 );
+C_ASSERT( offsetof(struct set_user_shared_data_version_request, suite_mask) == 28 );
+C_ASSERT( sizeof(struct set_user_shared_data_version_request) == 32 );

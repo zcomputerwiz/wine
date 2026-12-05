@@ -110,6 +110,7 @@ struct process
     unsigned int         wex_broker_image:1;  /* first executable image is machine-root wexelevate.exe (sysrun.c) */
     unsigned int         wex_image_seen:1;    /* broker recognition decided once, on the first executable image */
     unsigned int         wex_dialog_image:1;  /* R8: protected dialog whose first executable image is consent.exe */
+    unsigned int         usd_version_right:1; /* B244: may set the user shared data's version fields, one call */
     struct luid          wex_broker_token_id; /* primary token at recognition; another primary is not the broker */
     struct process      *wex_creator;        /* E1-S18e R8: the verified broker that created this dialog (retained) */
     struct object       *wex_protected[4];   /* the dialog's two pipes, both ends, protected with it */
@@ -211,5 +212,9 @@ static inline int is_wow64_process( struct process *process )
 }
 
 extern unsigned int default_session_id;  /* the session of this server's logon; from session 0 when it is used */
+extern struct process *usd_sender;       /* B244: the process that may set the user shared data (process.c) */
+extern int usd_set;                      /* B244: the user shared data's static fields have been set */
+extern int usd_version_set;              /* B244: its version fields have been set (once per server) */
+extern void usd_offer_sender( struct process *process );
 
 #endif  /* __WINE_SERVER_PROCESS_H */
