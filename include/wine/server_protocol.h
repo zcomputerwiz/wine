@@ -1252,6 +1252,21 @@ struct x_launch_result_reply
 };
 
 
+/* WineExplorer B241, session 0: a launch capability for the Unix program ntdll is about to start (its descriptor
+   follows on the process socket with the cookie): bound to a copy of the caller's token, its job and session */
+struct get_launch_capability_request
+{
+    struct request_header __header;
+    char __pad_12[4];
+};
+struct get_launch_capability_reply
+{
+    struct reply_header __header;
+    obj_handle_t cookie;
+    char __pad_12[4];
+};
+
+
 /* WineExplorer B216 step 2 (R4, A2), session 0: the EventLog service reads the oldest launch record numbered above
    after (reading removes nothing): the user's SID (sid_len bytes), the image (image_len bytes) and the shortened
    command line (the rest) */
@@ -7096,6 +7111,7 @@ enum request
     REQ_get_session_launch,
     REQ_set_session_launch_result,
     REQ_x_launch_result,
+    REQ_get_launch_capability,
     REQ_get_session_launch_audit,
     REQ_get_new_process_info,
     REQ_new_thread,
@@ -7456,6 +7472,7 @@ union generic_request
     struct get_session_launch_request get_session_launch_request;
     struct set_session_launch_result_request set_session_launch_result_request;
     struct x_launch_result_request x_launch_result_request;
+    struct get_launch_capability_request get_launch_capability_request;
     struct get_session_launch_audit_request get_session_launch_audit_request;
     struct get_new_process_info_request get_new_process_info_request;
     struct new_thread_request new_thread_request;
@@ -7814,6 +7831,7 @@ union generic_reply
     struct get_session_launch_reply get_session_launch_reply;
     struct set_session_launch_result_reply set_session_launch_result_reply;
     struct x_launch_result_reply x_launch_result_reply;
+    struct get_launch_capability_reply get_launch_capability_reply;
     struct get_session_launch_audit_reply get_session_launch_audit_reply;
     struct get_new_process_info_reply get_new_process_info_reply;
     struct new_thread_reply new_thread_reply;
@@ -8164,6 +8182,6 @@ union generic_reply
     struct get_elevation_policy_reply get_elevation_policy_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1010
+#define SERVER_PROTOCOL_VERSION 1011
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

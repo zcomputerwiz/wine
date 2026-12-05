@@ -416,6 +416,12 @@ static void add_job_process( struct job *job, struct process *process )
 }
 
 /* called when a process has terminated, allow one additional process */
+/* B241: a program admitted through a launch capability joins the issuer's job, as the issuer's child would */
+void process_join_job( struct process *process, struct object *job )
+{
+    add_job_process( (struct job *)job, process );  /* a new process has no job yet: this cannot fail */
+}
+
 static void release_job_process( struct process *process )
 {
     struct job *job = process->job;
@@ -967,18 +973,23 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
         process->token = token ? (struct token *)grab_object( token ) : NULL;
         process->affinity = ~0;
     }
+    else if (!parent && (flags & WEX_CREATE_LAUNCH_CAP) && session0_server && token)
+    {
+        /* B241: a Unix program admitted through a launch capability, with its own copy of the capability's token
+         * (the issuer's, or LocalSystem for root's: session0_launchcap.c) */
+        process->handles = alloc_handle_table( process, 0 );
+        process->token = (struct token *)grab_object( token );
+        process->affinity = ~0;
+    }
     else if (!parent && session0_server)
     {
-        /* WineExplorer T5.4: session 0's own programs are its services and the system's tools, as on Windows: they
-         * run as LocalSystem. Only session 0's account starts programs here */
-        process->handles = alloc_handle_table( process, 0 );
-        process->token = token_create_service( SERVICE_ACCOUNT_SYSTEM, default_session_id );
-        if (process->token && !token_protect_system( process->token, 0 ))  /* R7: as a system process's */
-        {
-            release_object( process->token );
-            process->token = NULL;
-        }
-        process->affinity = ~0;
+        /* B241: a program that connected to session 0's master socket. It used to become LocalSystem whoever started
+         * it (a LocalService script's "wine x" ran x as SYSTEM); it is refused now, never given a lesser token:
+         * session 0's programs come through new_process, a launch capability or wex-s0-run */
+        fprintf( stderr, "session0: a program connected to the master socket without a launch capability (pid %d, "
+                 "uid %d): refused\n", (int)process->peer_pid, (int)process->peer_uid );
+        set_error( STATUS_ACCESS_DENIED );
+        goto error;
     }
     else if (!parent)
     {

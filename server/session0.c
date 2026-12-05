@@ -1120,11 +1120,13 @@ static void session0_listen_event( struct fd *fd, int event )
     struct session0_socket *link;
     struct ucred cred;
     socklen_t len = sizeof(cred);
-    int client;
+    int client, trusted = 0;
 
     if (!(event & POLLIN)) return;
     if ((client = accept4( get_unix_fd( fd ), NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC )) == -1) return;
-    if (getsockopt( client, SOL_SOCKET, SO_PEERCRED, &cred, &len ) || !peer_trusted( client, &cred ) ||
+    /* B241: root's link is kept untrusted, for its one request (WEX_SESSION0_ROOT_LAUNCH, wex-s0-run) */
+    if (getsockopt( client, SOL_SOCKET, SO_PEERCRED, &cred, &len ) ||
+        (!(trusted = peer_trusted( client, &cred )) && !(session0_server && cred.uid == 0)) ||
         pending_links >= SESSION0_MAX_PENDING)
     {
         if (pending_links >= SESSION0_MAX_PENDING) reply.status = STATUS_INSUFFICIENT_RESOURCES;
@@ -1138,7 +1140,7 @@ static void session0_listen_event( struct fd *fd, int event )
         return;
     }
     init_link( link );
-    link->trusted = 1;
+    link->trusted = trusted;
     link->pending = 1;
     link->peer_uid = cred.uid;
     link->peer_pid = cred.pid;
@@ -1466,11 +1468,43 @@ static void session0_link_event( struct fd *fd, int event )
                                           (hdr->type == WEX_SESSION0_PIPE ? 3 * sizeof(unsigned int) : 0) !=
                                           n - sizeof(*hdr) - hdr->desc_size)) ||
         (hdr->type != WEX_SESSION0_CHANNEL && hdr->type != WEX_SESSION0_USER_HIVE &&
-         hdr->type != WEX_SESSION0_SESSION_ID && hdr->type != WEX_SESSION0_BLOCK && !is_pipe_request( hdr->type )) ||
+         hdr->type != WEX_SESSION0_SESSION_ID && hdr->type != WEX_SESSION0_BLOCK && !is_pipe_request( hdr->type ) &&
+         hdr->type != WEX_SESSION0_ROOT_LAUNCH) ||
+        (hdr->type == WEX_SESSION0_ROOT_LAUNCH && (channel != -1 || hdr->desc_size || hdr->unused > 1)) ||
         ((hdr->type == WEX_SESSION0_CHANNEL || hdr->type == WEX_SESSION0_PIPE) && channel == -1) ||
         ((hdr->type == WEX_SESSION0_PIPE_WAIT || hdr->type == WEX_SESSION0_BLOCK) && channel != -1) ||
         (hdr->type == WEX_SESSION0_BLOCK && hdr->desc_size))
         reply.status = STATUS_INVALID_PARAMETER;
+    else if (hdr->type == WEX_SESSION0_ROOT_LAUNCH)
+    {
+        /* B241, wex-s0-run: root's one-use LocalSystem launch capability. Root only (the connection's credentials,
+         * taken at accept): session 0's account and everyone else get 5, as they get from the master socket */
+        struct iovec vec = { &reply, sizeof(reply) };
+        int cap = -1;
+
+        if (!session0_server || link->peer_uid != 0)
+        {
+            fprintf( stderr, "session0: a root launch asked by pid %d uid %u: refused (root only)\n",
+                     (int)link->peer_pid, (unsigned int)link->peer_uid );
+            reply.status = STATUS_ACCESS_DENIED;
+        }
+        else if ((cap = launch_cap_for_root( !hdr->unused )) == -1)
+        {
+            reply.status = get_error() ? get_error() : STATUS_NO_MEMORY;
+            clear_error();
+        }
+        else
+        {
+            reply.status = STATUS_SUCCESS;
+            fprintf( stderr, "session0: a %s root launch capability to pid %d\n",
+                     hdr->unused ? "multi-use" : "one-use", (int)link->peer_pid );
+        }
+        free( buf );
+        link_send( get_unix_fd( fd ), &vec, 1, cap, MSG_DONTWAIT );
+        if (cap != -1) close( cap );
+        release_object( link );  /* one message per link */
+        return;
+    }
     else if (!link->trusted)
         reply.status = STATUS_ACCESS_DENIED;
     else if (hdr->type == WEX_SESSION0_SESSION_ID)

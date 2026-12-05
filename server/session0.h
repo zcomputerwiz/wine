@@ -26,6 +26,12 @@
 
 /* create_process flag: a registry-only client of session 0, with the given token */
 #define WEX_CREATE_REGISTRY_CLIENT 0x80000000
+/* create_process flag (B241): a program admitted through a launch capability, with the given token */
+#define WEX_CREATE_LAUNCH_CAP      0x40000000
+
+/* session0_launchcap.c (B241): root's LocalSystem capability (one-use, or for a Unix program of root's and its
+ * descendants); the client's end, or -1 with the error set */
+extern int launch_cap_for_root( int one_use );
 
 /* change notifications pending for one program: its relay in its own server, and session 0 for its client */
 #define SESSION0_MAX_COOKIES 4096

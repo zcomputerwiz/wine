@@ -536,12 +536,58 @@ void sysrun_drop_group_if_lowered(void)
 
 
 /***********************************************************************
+ *           get_launch_capability
+ *
+ * WineExplorer B241: in session 0, the capability through which a Unix program this process starts, and that
+ * program's descendants, reach the server as this process's children (its token, job and session as they are now);
+ * -1 elsewhere (other servers keep their master socket) and for a protected process.
+ */
+static int get_launch_capability(void)
+{
+    obj_handle_t cookie = 0, handle = 0;
+    unsigned int status;
+    sigset_t sigset;
+    int fd = -1;
+
+    server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
+    SERVER_START_REQ( get_launch_capability )
+    {
+        if (!(status = wine_server_call( req ))) cookie = reply->cookie;
+    }
+    SERVER_END_REQ;
+    if (!status) fd = wine_server_receive_fd( &handle );
+    server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
+    if (fd != -1 && handle != cookie)
+    {
+        close( fd );
+        fd = -1;
+    }
+    return fd;
+}
+
+/* in the forked child, before exec: the capability inherited and named, or none at all */
+static void set_launch_capability( int fd )
+{
+    char buf[16];
+
+    if (fd == -1)
+    {
+        unsetenv( "WINE_S0_LAUNCH_FD" );
+        return;
+    }
+    fcntl( fd, F_SETFD, 0 );
+    snprintf( buf, sizeof(buf), "%d", fd );
+    setenv( "WINE_S0_LAUNCH_FD", buf, 1 );
+}
+
+
+/***********************************************************************
  *           __wine_unix_spawnvp
  */
 NTSTATUS WINAPI __wine_unix_spawnvp( char * const argv[], int wait )
 {
     pid_t pid, wret;
-    int fd[2], status, err;
+    int fd[2], status, err, cap;
     BOOL drop_group = unix_child_drops_group( 0, 0 );
 
 #ifdef HAVE_PIPE2
@@ -553,11 +599,13 @@ NTSTATUS WINAPI __wine_unix_spawnvp( char * const argv[], int wait )
         fcntl( fd[1], F_SETFD, FD_CLOEXEC );
     }
 
+    cap = get_launch_capability();
     if (!(pid = fork()))
     {
         /* in child */
         close( fd[0] );
         signal( SIGPIPE, SIG_DFL );
+        set_launch_capability( cap );
         if (drop_group && !sysrun_prepare_child( TRUE )) errno = EPERM;
         else if (!wait)
         {
@@ -571,6 +619,7 @@ NTSTATUS WINAPI __wine_unix_spawnvp( char * const argv[], int wait )
         _exit(1);
     }
     close( fd[1] );
+    if (cap != -1) close( cap );
 
     if (pid != -1)
     {
@@ -637,7 +686,7 @@ static NTSTATUS fork_and_exec( OBJECT_ATTRIBUTES *attr, const char *unix_name, i
                                const RTL_USER_PROCESS_PARAMETERS *params, BOOL drop_group )
 {
     pid_t pid;
-    int fd[2], stdin_fd = -1, stdout_fd = -1;
+    int fd[2], stdin_fd = -1, stdout_fd = -1, cap;
     char **argv;
     NTSTATUS status = STATUS_SUCCESS;
 
@@ -658,11 +707,13 @@ static NTSTATUS fork_and_exec( OBJECT_ATTRIBUTES *attr, const char *unix_name, i
         isatty(1) && is_unix_console_handle( params->hStdOutput ))
         stdout_fd = 1;
 
+    cap = get_launch_capability();  /* WineExplorer B241 */
     if (!(pid = fork()))  /* child */
     {
         if (!(pid = fork()))  /* grandchild */
         {
             close( fd[0] );
+            set_launch_capability( cap );
 
             if ((peb && peb->ProcessParameters &&
                  params->ProcessGroupId != peb->ProcessParameters->ProcessGroupId) ||
@@ -710,6 +761,7 @@ static NTSTATUS fork_and_exec( OBJECT_ATTRIBUTES *attr, const char *unix_name, i
         _exit(0); /* child if fork succeeded */
     }
     close( fd[1] );
+    if (cap != -1) close( cap );
 
     if (pid != -1)
     {
