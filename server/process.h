@@ -114,7 +114,8 @@ struct process
     struct process      *wex_creator;        /* E1-S18e R8: the verified broker that created this dialog (retained) */
     struct object       *wex_protected[4];   /* the dialog's two pipes, both ends, protected with it */
     struct list          wex_dialog_entry;   /* entry in the protected dialog list */
-    int                  wex_pin_pidfd;      /* kernel pin from the dialog loader's first fd transfer, else -1 */
+    int                  wex_pin_pidfd;      /* kernel pin from the dialog loader's first fd transfer, or the launch
+                                                capability's admission (B241), else -1 */
     int                  wex_pin_pid;        /* SCM_CREDENTIALS pid and uid of that transfer */
     unsigned int         wex_pin_uid;
     unsigned int         wex_registry_client:1; /* system tier: a registry-only client of session 0 */
