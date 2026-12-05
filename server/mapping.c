@@ -1918,13 +1918,13 @@ static int user_shared_data_valid( const KUSER_SHARED_DATA *data )
 }
 
 /* B244: the static fields of the user shared data, which only the server can write. Accepted once, from the
- * server's first process (the parentless one that runs before any other client: in session 0 the launcher root's
- * process, the trusted path); any other caller is refused, and logged while nothing has been set yet, since it
- * would plant values every process trusts. Later calls once it is set (any parentless process run after wineboot's
- * event is gone sends it again) are refused quietly. The time fields stay the server's. */
+ * designated sender (process.c): the server's first process created without a parent, the one that runs before any
+ * other client (in session 0 the launcher root's process, the trusted path); if it dies before sending, the next
+ * parentless process. Any other caller is refused, and logged while nothing has been set yet, since it would plant
+ * values every process trusts. Later calls once it is set (every parentless process sends it) are refused quietly.
+ * The time fields stay the server's. */
 DECL_HANDLER(set_user_shared_data)
 {
-    static int done;
     const char *src = get_req_data();
     char *dst = (char *)user_shared_data;
     const size_t tick = FIELD_OFFSET( KUSER_SHARED_DATA, TickCount ), tick_end = tick + sizeof(KSYSTEM_TIME);
@@ -1935,12 +1935,12 @@ DECL_HANDLER(set_user_shared_data)
         set_error( STATUS_INVALID_PARAMETER );
         return;
     }
-    if (done)
+    if (usd_set)
     {
         set_error( STATUS_ACCESS_DENIED );
         return;
     }
-    if (current->process->id != first_process_id || current->process->parent_id)
+    if (current->process != usd_sender)
     {
         fprintf( stderr, "wineserver: process %04x (not the first process) tried to set the user shared data\n",
                  current->process->id );
@@ -1954,7 +1954,7 @@ DECL_HANDLER(set_user_shared_data)
         set_error( STATUS_INVALID_PARAMETER );
         return;
     }
-    done = 1;
+    usd_set = 1;
     memcpy( dst + FIELD_OFFSET( KUSER_SHARED_DATA, TickCountMultiplier ),
             src + FIELD_OFFSET( KUSER_SHARED_DATA, TickCountMultiplier ), sizeof(ULONG) );
     memcpy( dst + statics, src + statics, tick - statics );

@@ -81,8 +81,6 @@ static HANDLE create_target_process(const char *arg)
     return pi.hProcess;
 }
 
-/* The process rights each remote memory, thread and handle operation needs, as measured on Windows 11:
- * opened one right short, the operation is refused; with that right alone, it works. */
 /* KUSER_SHARED_DATA: a process may read its page and nothing else, as measured on Windows 11 (64- and 32-bit) */
 static void test_user_shared_data_protection(void)
 {
@@ -131,6 +129,8 @@ static void test_user_shared_data_protection(void)
     ok( !memcmp( before, (char *)usd + 0x260, sizeof(before) ), "the user shared data changed\n" );
 }
 
+/* The process rights each remote memory, thread and handle operation needs, as measured on Windows 11:
+ * opened one right short, the operation is refused; with that right alone, it works. */
 static void test_remote_access_rights(void)
 {
     NTSTATUS (WINAPI *pNtQueryVirtualMemory)(HANDLE, const void *, MEMORY_INFORMATION_CLASS, void *, SIZE_T, SIZE_T *);

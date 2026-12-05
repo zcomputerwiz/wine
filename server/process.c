@@ -212,7 +212,19 @@ static struct security_descriptor *process_get_sd( struct object *obj );
 static void process_poll_event( struct fd *fd, int event );
 
 unsigned int default_session_id = 1;
-process_id_t first_process_id;  /* B244: the server's first process (no parent), 0 until it exists */
+/* B244: the process that may set the user shared data's static fields: the server's first process created without
+ * a parent, or, if that one dies before setting them, the next parentless process. Held as the object, not its id:
+ * ids are reused. */
+struct process *usd_sender;
+int usd_set;                       /* the static fields have been set */
+static process_id_t usd_orphan;    /* a designated sender that died before setting them, until the next one exists */
+
+static void usd_sender_gone( struct process *process )
+{
+    if (process != usd_sender) return;
+    usd_sender = NULL;
+    if (!usd_set) usd_orphan = process->id;
+}
 static struct list *process_get_kernel_obj_list( struct object *obj );
 static void process_destroy( struct object *obj );
 static void terminate_process( struct process *process, struct thread *skip, int exit_code );
@@ -999,7 +1011,14 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     if (!e1s_profile_process_started( process->token )) goto error;
     list_add_tail( &e1s_profile_processes, &process->e1s_profile_entry );
     set_fd_events( process->msg_fd, POLLIN );  /* start listening to events */
-    if (!first_process_id && !parent) first_process_id = process->id;  /* B244 */
+    if (!parent && !usd_set && !usd_sender)  /* B244 */
+    {
+        usd_sender = process;
+        if (usd_orphan)
+            fprintf( stderr, "wineserver: first process %04x exited before setting the user shared data; %04x will\n",
+                     usd_orphan, process->id );
+        usd_orphan = 0;
+    }
     return process;
 
  error:
@@ -1022,6 +1041,7 @@ data_size_t get_process_startup_info_size( struct process *process )
 static void process_destroy( struct object *obj )
 {
     struct process *process = (struct process *)obj;
+    usd_sender_gone( process );  /* B244: normally done when it died; a process that never started ends here */
     wex_dialog_unprotect( process );
     if (process->wex_pin_pidfd != -1) close( process->wex_pin_pidfd );
     list_remove( &process->e1s_profile_entry );
@@ -1244,6 +1264,7 @@ static void process_killed( struct process *process )
 {
     assert( list_empty( &process->thread_list ));
     process->end_time = current_time;
+    usd_sender_gone( process );  /* B244: the next parentless process may set the user shared data */
     wex_dialog_unprotect( process );
     winstation_process_killed( process );
     close_process_desktop( process );
