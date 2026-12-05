@@ -45,6 +45,7 @@ struct wayland_layer
     int presented;                      /* buffer the compositor presented last, -1: none */
     BOOL opaque;                        /* the buffer set ignores alpha: imported with the X formats */
     BOOL opaque_region;                 /* the surface's opaque region is the whole surface */
+    BOOL opaque_by_region;              /* the opaque set keeps its alpha format: only the opaque region hides alpha */
 };
 
 struct dmabuf_modifier
@@ -405,19 +406,28 @@ BOOL wayland_layer_set_buffers(void *data, UINT count, const struct opengl_layer
     uint32_t formats[MAX_LAYER_BUFFERS];
     struct wayland_layer *layer = data;
     struct wl_event_queue *queue;
-    BOOL supported = TRUE;
+    BOOL supported = TRUE, by_region = FALSE;
     UINT i, j;
 
     TRACE("layer %u count %u size %dx%d opaque %u\n", layer->id, count, (int)size.cx, (int)size.cy, opaque);
 
     if (count > MAX_LAYER_BUFFERS) return FALSE;
 
-    /* an opaque set is the same memory imported with the X format, which the compositor must list too */
-    for (i = 0; i < count; i++) formats[i] = opaque ? opaque_format(buffers[i].format) : buffers[i].format;
-
     pthread_mutex_lock(&layers_mutex);
     for (i = 0; i < count; i++)
-        supported = supported && formats[i] && dmabuf_supported(formats[i], buffers[i].modifier);
+    {
+        uint32_t x_format = opaque ? opaque_format(buffers[i].format) : 0;
+
+        /* an opaque set is the same memory imported with the X format, when the compositor lists it */
+        formats[i] = buffers[i].format;
+        if (x_format && dmabuf_supported(x_format, buffers[i].modifier)) formats[i] = x_format;
+        /* else wexcomp: its scene draws the part of a surface its opaque region covers without blending
+         * (scene_entry_render, blend mode NONE), so the alpha bits are ignored while the layer is fully opaque
+         * and not rounded; WGL_LAYER_EFFECTS_WINE drops opacity and corners for such a set */
+        else if (opaque && process_wayland.wex_manager_version) by_region = TRUE;
+        else if (opaque) supported = FALSE;
+        supported = supported && dmabuf_supported(formats[i], buffers[i].modifier);
+    }
     pthread_mutex_unlock(&layers_mutex);
 
     i = 0;
@@ -447,8 +457,10 @@ BOOL wayland_layer_set_buffers(void *data, UINT count, const struct opengl_layer
     layer->buffer_count = count;
     layer->size = size;
     layer->opaque = opaque;
+    layer->opaque_by_region = by_region;
     if (layer->attached != -1) layer->attached = LAYER_STALE;
     pthread_mutex_unlock(&layers_mutex);
+    TRACE("layer %u imported as %#x%s\n", layer->id, formats[0], by_region ? ", opaque by its opaque region" : "");
     return TRUE;
 }
 
@@ -502,6 +514,13 @@ static void layer_apply(struct wayland_layer *layer, struct wayland_surface *sur
 
     /* an opaque layer lets the compositor skip blending and what is below it, unless it is translucent or rounded */
     opaque = layer->opaque && state->opacity == 65535 && !state->corner_radius;
+    if (layer->opaque_by_region && !opaque)
+    {
+        static LONG once;
+        if (!InterlockedExchange(&once, 1))
+            WARN("layer %u: opacity %u radius %u on an opaque set kept in its alpha format, its alpha shows\n",
+                 layer->id, state->opacity, state->corner_radius);
+    }
     if (opaque != layer->opaque_region)
     {
         struct wl_region *region = NULL;
@@ -622,6 +641,8 @@ BOOL wayland_layer_query(void *data, unsigned int attribute, int *value)
     case WGL_LAYER_EFFECTS_WINE:
         /* 1: opacity, 2: rounded corners, 4: nearest filtering */
         *value = (layer->alpha ? 1 : 0) | (layer->effects ? 6 : 0);
+        /* an opaque set in its alpha format is opaque only through its opaque region: full opacity, no corners */
+        if (layer->opaque_by_region) *value &= ~3;
         break;
     default:
         ret = FALSE;
