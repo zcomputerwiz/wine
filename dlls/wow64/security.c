@@ -455,10 +455,13 @@ NTSTATUS WINAPI wow64_NtQueryInformationToken( UINT *args )
     case TokenVirtualizationEnabled:  /* ULONG */
     case TokenUIAccess:  /* ULONG */
     case TokenIsAppContainer:  /* ULONG */
-    case TokenIsRestricted:    /* ULONG */
     case TokenHasRestrictions: /* ULONG */
         /* nothing to map */
         return NtQueryInformationToken( handle, class, info, len, retlen );
+
+    case TokenIsRestricted:
+        /* Windows refuses this class to 32-bit processes (BNPAD-2) */
+        return STATUS_INVALID_INFO_CLASS;
 
     case TokenUser:  /* TOKEN_USER + SID */
     case TokenIntegrityLevel:  /* TOKEN_MANDATORY_LABEL + SID */
