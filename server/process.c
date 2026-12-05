@@ -213,7 +213,8 @@ static void process_poll_event( struct fd *fd, int event );
 
 unsigned int default_session_id = 1;
 /* B244: the process that may set the user shared data's static fields: the server's first process created without
- * a parent, or, if that one dies before setting them, the next parentless process. Held as the object, not its id:
+ * a parent, or, if that one dies before setting them, the next parentless process (usd_offer_sender says which may
+ * be). Held as the object, not its id:
  * ids are reused. */
 struct process *usd_sender;
 int usd_set;                       /* the static fields have been set */
@@ -224,6 +225,19 @@ static void usd_sender_gone( struct process *process )
     if (process != usd_sender) return;
     usd_sender = NULL;
     if (!usd_set) usd_orphan = process->id;
+}
+
+/* B244: make a new process the sender if there is none yet. Only a plain parentless process, or one admitted through
+ * root's launch capability (LocalSystem), may be offered: never a registry channel of a user's program, nor a program
+ * admitted through a process's launch capability, which run with lesser tokens */
+void usd_offer_sender( struct process *process )
+{
+    if (usd_set || usd_sender) return;
+    usd_sender = process;
+    if (usd_orphan)
+        fprintf( stderr, "wineserver: first process %04x exited before setting the user shared data; %04x will\n",
+                 usd_orphan, process->id );
+    usd_orphan = 0;
 }
 static struct list *process_get_kernel_obj_list( struct object *obj );
 static void process_destroy( struct object *obj );
@@ -1011,14 +1025,7 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     if (!e1s_profile_process_started( process->token )) goto error;
     list_add_tail( &e1s_profile_processes, &process->e1s_profile_entry );
     set_fd_events( process->msg_fd, POLLIN );  /* start listening to events */
-    if (!parent && !usd_set && !usd_sender)  /* B244 */
-    {
-        usd_sender = process;
-        if (usd_orphan)
-            fprintf( stderr, "wineserver: first process %04x exited before setting the user shared data; %04x will\n",
-                     usd_orphan, process->id );
-        usd_orphan = 0;
-    }
+    if (!parent && !(flags & WEX_CREATE_REGISTRY_CLIENT)) usd_offer_sender( process );  /* B244 */
     return process;
 
  error:

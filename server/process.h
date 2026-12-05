@@ -208,5 +208,6 @@ static inline int is_wow64_process( struct process *process )
 extern unsigned int default_session_id;  /* the session of this server's logon; from session 0 when it is used */
 extern struct process *usd_sender;       /* B244: the process that may set the user shared data (process.c) */
 extern int usd_set;                      /* B244: the user shared data's static fields have been set */
+extern void usd_offer_sender( struct process *process );
 
 #endif  /* __WINE_SERVER_PROCESS_H */
