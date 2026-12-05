@@ -5803,6 +5803,7 @@ LRESULT destroy_window( HWND hwnd )
 
     set_window_in_destroy( hwnd );
     send_message( hwnd, WM_NCDESTROY, 0, 0 );
+    core_messaging_window_destroyed( hwnd );
 
     if (hwnd == get_capture()) user_driver->pSetCapture( NULL, 0, toplevel );
 
