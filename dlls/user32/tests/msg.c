@@ -30,6 +30,7 @@
 #include "wingdi.h"
 #include "winuser.h"
 #include "winnls.h"
+#include "winternl.h"
 #include "dbt.h"
 #include "commctrl.h"
 #include "imm.h"
@@ -21911,10 +21912,89 @@ static BOOL core_take_completion(ULONG_PTR *key, ULONG_PTR *apc)
     return !pNtRemoveIoCompletion(core_port, key, apc, io, &zero);
 }
 
+/* the slot of CoreMessagingXP's completion list: the last one of the 64-bit TEB's Win32ClientInfo (32-bit code writes the
+ * 64-bit TEB's too) */
+static ULONG64 *core_list_slot(void)
+{
+#ifdef _WIN64
+    return (ULONG64 *)&NtCurrentTeb()->Win32ClientInfo[61];
+#else
+    TEB64 *teb64 = (TEB64 *)(ULONG_PTR)NtCurrentTeb()->GdiBatchCount;
+    return teb64 ? &teb64->Win32ClientInfo[61] : NULL;
+#endif
+}
+
+/* While the slot holds a buffer (CoreMessagingXP's DispatcherQueueController sets it), a packet with a zero apc context is not
+ * sent as (3, 0): its key, the address of a record with a list link first, is pushed on a list whose head is at offset 8 of the
+ * buffer (the link gets the old head, offset 0 is left alone). A message wait leaves the packet, posts (0x60, 1, 0) to the
+ * first window and returns; removing that message puts the packet on the list. */
+static void test_core_completion_list(HWND hwnd, ULONG (WINAPI *pDrain)(HWND))
+{
+    static DECLSPEC_ALIGN(16) ULONG_PTR list[4], rec1[2], rec2[2], rec3[2];
+    ULONG64 *slot = core_list_slot(), saved;
+    ULONG_PTR key, apc;
+    DWORD status;
+    MSG msg;
+    ULONG ret;
+
+    if (!slot)
+    {
+        skip("No 64-bit TEB.\n");
+        return;
+    }
+    while (core_take_completion(&key, &apc));
+    while (PeekMessageA(&msg, NULL, 0x60, 0x60, PM_REMOVE)) DispatchMessageA(&msg);
+    saved = *slot;
+    ok(!saved, "the slot holds %#I64x.\n", saved);
+    *slot = (ULONG_PTR)list;
+    rec1[1] = rec2[1] = rec3[1] = 0x40000402;
+
+    core_msgs.count = 0;
+    pNtSetIoCompletion(core_port, (ULONG_PTR)rec1, 0, 0, 0);
+    pNtSetIoCompletion(core_port, (ULONG_PTR)rec2, 0, 0, 0);
+    ret = pDrain(hwnd);
+    ok(ret == 1, "got %lu.\n", ret);
+    ok(!core_msgs.count, "got %d messages, wparam %#Ix.\n", core_msgs.count, core_msgs.wp[0]);
+    ok(!core_take_completion(&key, &apc), "a packet is left: key %#Ix.\n", key);
+    ok(!list[0] || sizeof(void *) == 4, "offset 0 changed: %#Ix.\n", list[0]);
+    ok(*(ULONG_PTR *)((BYTE *)list + 8) == (ULONG_PTR)rec2, "got head %#Ix, expected %p.\n",
+       *(ULONG_PTR *)((BYTE *)list + 8), rec2);
+    ok(rec2[0] == (ULONG_PTR)rec1, "got link %#Ix, expected %p.\n", rec2[0], rec1);
+    ok(!rec1[0], "got link %#Ix.\n", rec1[0]);
+    ok(rec1[1] == 0x40000402 && rec2[1] == 0x40000402, "the records changed: %#Ix %#Ix.\n", rec1[1], rec2[1]);
+    ret = PeekMessageA(&msg, NULL, 0x60, 0x60, PM_REMOVE);
+    ok(!ret, "got message %#x wparam %#Ix.\n", msg.message, msg.wParam);
+
+    /* a message wait: a posted wake, the packet goes on the list when the wake is removed */
+    pNtSetIoCompletion(core_port, (ULONG_PTR)rec3, 0, 0, 0);
+    status = MsgWaitForMultipleObjectsEx(0, NULL, 0, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    ok(status == WAIT_OBJECT_0, "got %#lx.\n", status);
+    ok(!core_msgs.count, "got %d messages, wparam %#Ix.\n", core_msgs.count, core_msgs.wp[0]);
+    ret = PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE);
+    ok(ret && msg.message == 0x60 && msg.wParam == 0x80000001 && !msg.lParam && msg.hwnd == hwnd,
+       "got %lu, message %#x wparam %#Ix lparam %#Ix window %p.\n", ret, msg.message, msg.wParam, msg.lParam, msg.hwnd);
+    ok(core_msgs.count == 1 && core_msgs.wp[0] == 1, "got %d messages, wparam %#Ix.\n", core_msgs.count, core_msgs.wp[0]);
+    ok(*(ULONG_PTR *)((BYTE *)list + 8) == (ULONG_PTR)rec3, "got head %#Ix, expected %p.\n",
+       *(ULONG_PTR *)((BYTE *)list + 8), rec3);
+    ok(rec3[0] == (ULONG_PTR)rec2, "got link %#Ix, expected %p.\n", rec3[0], rec2);
+    ok(!core_take_completion(&key, &apc), "a packet is left: key %#Ix.\n", key);
+
+    /* without the buffer the drain sends (3, 0) again */
+    *slot = saved;
+    core_msgs.count = 0;
+    pNtSetIoCompletion(core_port, 0x17, 0, 0, 0);
+    ret = pDrain(hwnd);
+    ok(ret == 1, "got %lu.\n", ret);
+    ok(core_msgs.count == 1 && core_msgs.wp[0] == 3, "got %d messages, wparam %#Ix.\n", core_msgs.count, core_msgs.wp[0]);
+    while (core_take_completion(&key, &apc));
+    while (PeekMessageA(&msg, NULL, 0x60, 0x60, PM_REMOVE)) DispatchMessageA(&msg);
+    core_msgs.count = 0;
+}
+
 static void test_core_messaging_completions(void)
 {
     HANDLE (WINAPI *pInit)(HWND, ULONG *);
-    ULONG (WINAPI *pDrain)(HWND, void *, void *, void *);
+    ULONG (WINAPI *pDrain)(HWND);
     LONG (WINAPI *pNtQueryObject)(HANDLE, int, void *, ULONG, ULONG *);
     HMODULE user32 = GetModuleHandleA("user32.dll"), ntdll = GetModuleHandleA("ntdll.dll");
     struct { USHORT length, max; WCHAR *buffer; WCHAR text[64]; } type;
@@ -22034,6 +22114,38 @@ static void test_core_messaging_completions(void)
     while (PeekMessageA(&msg, hwnd, 0x60, 0x60, PM_REMOVE)) DispatchMessageA(&msg);
     core_msgs.count = 0;
 
+    /* the drain delivers every queued packet while it runs, as a sent message 0x60 to the window it is given: (3, 0) for a zero
+     * apc context, one per packet (CoreMessagingXP re-associates its wait packets and drains at once, so a packet on an object
+     * that is signaled already is seen there), and (8, apc) for an apc context */
+    while (core_take_completion(&key, &apc));
+    pNtSetIoCompletion(core_port, 0x14, 0, 0, 0);
+    pNtSetIoCompletion(core_port, 0x15, 0, 0, 0);
+    ok(!core_msgs.count, "got %d messages.\n", core_msgs.count);
+    ret = pDrain(hwnd);
+    ok(ret == 1, "got %d.\n", ret);
+    ok(core_msgs.count == 2, "got %d messages.\n", core_msgs.count);
+    for (count = 0; count < min(core_msgs.count, 2); count++)
+    {
+        ok(core_msgs.hwnd[count] == hwnd, "%d: got window %p.\n", count, core_msgs.hwnd[count]);
+        ok(core_msgs.wp[count] == 3 && !core_msgs.lp[count], "%d: got wparam %#Ix, lparam %#Ix.\n", count,
+           core_msgs.wp[count], core_msgs.lp[count]);
+    }
+    ok(!core_take_completion(&key, &apc), "a packet is left: key %#Ix.\n", key);
+    ret = PeekMessageA(&msg, NULL, 0x60, 0x60, PM_REMOVE);
+    ok(!ret, "got message %#x wparam %#Ix.\n", msg.message, msg.wParam);
+
+    core_msgs.count = 0;
+    pNtSetIoCompletion(core_port, 0x16, 0x26, 0, 0);
+    ret = pDrain(hwnd);
+    ok(ret == 1, "got %d.\n", ret);
+    ok(core_msgs.count >= 1 && core_msgs.wp[0] == 8 && core_msgs.lp[0] == 0x26, "got %d messages, wparam %#Ix, lparam %#Ix.\n",
+       core_msgs.count, core_msgs.wp[0], core_msgs.lp[0]);
+    while (core_take_completion(&key, &apc));  /* Windows leaves a packet of its own here (key 0) */
+    while (PeekMessageA(&msg, NULL, 0x60, 0x60, PM_REMOVE)) DispatchMessageA(&msg);
+    core_msgs.count = 0;
+
+    test_core_completion_list(hwnd, pDrain);
+
     /* GetMessage keeps waiting: it returns for a real message only */
     core_msgs.count = 0;
     pNtSetIoCompletion(core_port, 0x13, 0x23, 0, 0);
@@ -22048,13 +22160,13 @@ static void test_core_messaging_completions(void)
     core_msgs.count = 0;
     pNtSetIoCompletion(core_port, 0x14, 0x31, 0, 0);
     pNtSetIoCompletion(core_port, 0x15, 0x32, 0, 0);
-    status = pDrain(hwnd, NULL, NULL, NULL);
+    status = pDrain(hwnd);
     ok(status == 1, "got %lu.\n", status);
     ok(core_msgs.count == 2 && core_msgs.lp[0] == 0x31, "got %d messages, lparam %#Ix.\n", core_msgs.count, core_msgs.lp[0]);
-    status = pDrain(NULL, NULL, NULL, NULL);
+    status = pDrain(NULL);
     ok(!status, "got %lu.\n", status);
     ok(core_msgs.count == 2, "got %d messages.\n", core_msgs.count);
-    status = pDrain(hwnd, NULL, NULL, NULL);
+    status = pDrain(hwnd);
     ok(status == 1, "got %lu.\n", status);
     ok(core_msgs.count == 4 && core_msgs.lp[2] == 0x32, "got %d messages, lparam %#Ix.\n", core_msgs.count, core_msgs.lp[2]);
     /* Windows leaves a packet with key 0 and apc context 0xffffffff80000001 in the port after a drain (not replicated) */

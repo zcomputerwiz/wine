@@ -1417,7 +1417,7 @@ DWORD SYSCALL_API NtUserDragObject( HWND parent, HWND hwnd, UINT fmt, ULONG_PTR 
     SYSCALL_FUNC( NtUserDragObject );
 }
 
-ULONG SYSCALL_API NtUserDrainThreadCoreMessagingCompletions2( HWND hwnd, void *arg2, void *arg3, void *arg4 )
+ULONG SYSCALL_API NtUserDrainThreadCoreMessagingCompletions2( HWND hwnd )
 {
     SYSCALL_FUNC( NtUserDrainThreadCoreMessagingCompletions2 );
 }
