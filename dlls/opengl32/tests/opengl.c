@@ -6174,6 +6174,8 @@ static void test_wine_layer( HWND hwnd, HDC hdc )
     GLint changed[] = {WGL_LAYER_OPACITY_WINE, 32768, WGL_LAYER_WIDTH_WINE, 32, WGL_LAYER_SOURCE_WIDTH_WINE, 32, 0};
     GLint invalid[] = {WGL_LAYER_OPACITY_WINE, 65536, 0};
     GLint overflow[] = {WGL_LAYER_X_WINE, (GLint)0x80000000, WGL_LAYER_WIDTH_WINE, -1, 0};
+    GLint opaque[] = {WGL_LAYER_OPAQUE_WINE, 1, WGL_LAYER_OPACITY_WINE, 65535, 0};
+    GLint bad_opaque[] = {WGL_LAYER_OPAQUE_WINE, 2, 0};
     HGLRC ctx, old_ctx = wglGetCurrentContext();
     HDC old_hdc = wglGetCurrentDC(), window_dc;
     GLuint textures[2], layer;
@@ -6263,6 +6265,26 @@ static void test_wine_layer( HWND hwnd, HDC hdc )
     value = -2;
     ok_ret( TRUE, ext.wglQueryLayerWINE( layer, WGL_LAYER_RELEASED_BUFFERS_WINE, &value ) );
     ok_ret( 1, value );
+
+    /* an opaque set is imported with the X variant of the exported format; without it the set is refused and the
+     * old one stays */
+    ok_ret( FALSE, ext.wglSetLayerAttribsWINE( layer, bad_opaque ) );
+    ok_ret( GL_INVALID_VALUE, glGetError() );
+    ok_ret( TRUE, ext.wglSetLayerAttribsWINE( layer, opaque ) );
+    if (!ext.wglSetLayerBuffersWINE( layer, 2, textures, 64, 64 ))
+    {
+        ok_ret( 0, glGetError() );
+        value = -2;
+        ok_ret( TRUE, ext.wglQueryLayerWINE( layer, WGL_LAYER_PRESENTED_BUFFER_WINE, &value ) );
+        ok_ret( 1, value );
+        skip( "The compositor does not list the opaque variant of the exported format\n" );
+    }
+    else
+    {
+        ok_ret( TRUE, ext.wglShowLayerBufferWINE( layer, 0 ) );
+        ok_ret( TRUE, ext.wglCommitLayersWINE( hdc ) );
+        ok_ret( TRUE, wait_layer_presented( layer, 0, 3000 ) );
+    }
 
 hide:
     /* hidden: no buffer */

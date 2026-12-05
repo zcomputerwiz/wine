@@ -3719,6 +3719,7 @@ struct wgl_layer
     int         z_order;
     int         buffer;
     UINT        show_count;
+    UINT        opaque;         /* alpha ignored: taken by the next wglSetLayerBuffersWINE, the buffers' format */
 };
 
 static pthread_mutex_t layers_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -3811,7 +3812,8 @@ static BOOL win32u_wglSetLayerBuffersWINE( GLuint id, GLsizei count, const GLuin
     if (i == count)
     {
         pthread_mutex_lock( &layers_lock );
-        if ((layer = find_layer( id )) && (ret = driver_funcs->p_layer_set_buffers( layer->driver, count, buffers, size )))
+        if ((layer = find_layer( id )) &&
+            (ret = driver_funcs->p_layer_set_buffers( layer->driver, count, buffers, size, layer->opaque )))
         {
             layer->buffer_count = count;
             layer->size = size;
@@ -3855,7 +3857,7 @@ static BOOL win32u_wglSetLayerAttribsWINE( GLuint id, const GLint *attribs )
         GLint source_width = layer->source.right - layer->source.left;
         GLint source_height = layer->source.bottom - layer->source.top;
         GLint opacity = layer->opacity, radius = layer->corner_radius, mask = layer->corner_mask;
-        GLint filter = layer->filter, z_order = layer->z_order;
+        GLint filter = layer->filter, z_order = layer->z_order, opaque = layer->opaque;
 
         for (; ret && attribs && attribs[0]; attribs += 2)
         {
@@ -3874,6 +3876,7 @@ static BOOL win32u_wglSetLayerAttribsWINE( GLuint id, const GLint *attribs )
             case WGL_LAYER_CORNER_MASK_WINE: mask = attribs[1]; break;
             case WGL_LAYER_FILTER_WINE: filter = attribs[1]; break;
             case WGL_LAYER_Z_ORDER_WINE: z_order = attribs[1]; break;
+            case WGL_LAYER_OPAQUE_WINE: opaque = attribs[1]; break;
             default: WARN( "unknown attribute %#x\n", attribs[0] ); ret = FALSE; break;
             }
         }
@@ -3883,7 +3886,7 @@ static BOOL win32u_wglSetLayerAttribsWINE( GLuint id, const GLint *attribs )
             !layer_coord_valid( source_x, 0 ) || !layer_coord_valid( source_y, 0 ) ||
             !layer_coord_valid( source_width, 0 ) || !layer_coord_valid( source_height, 0 ) ||
             !layer_coord_valid( radius, 0 ) || opacity < 0 || opacity > 65535 || mask < 0 || mask > 15 ||
-            filter < 0 || filter > 1)
+            filter < 0 || filter > 1 || opaque < 0 || opaque > 1)
             ret = FALSE;
         if (ret)
         {
@@ -3894,6 +3897,7 @@ static BOOL win32u_wglSetLayerAttribsWINE( GLuint id, const GLint *attribs )
             layer->corner_mask = mask;
             layer->filter = filter;
             layer->z_order = z_order;
+            layer->opaque = opaque;
         }
     }
     pthread_mutex_unlock( &layers_lock );

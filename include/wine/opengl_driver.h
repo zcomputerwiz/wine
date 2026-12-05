@@ -347,7 +347,9 @@ struct opengl_driver_funcs
     BOOL (*p_cleanup_thread)(void);
     /* WGL_WINE_layer, NULL when the driver has no compositor layers */
     void *(*p_layer_create)( HWND hwnd );
-    BOOL (*p_layer_set_buffers)( void *layer, UINT count, const struct opengl_layer_buffer *buffers, SIZE size );
+    /* opaque: the buffers' alpha is ignored, they are imported with the format's X variant */
+    BOOL (*p_layer_set_buffers)( void *layer, UINT count, const struct opengl_layer_buffer *buffers, SIZE size,
+                                 BOOL opaque );
     /* every layer of toplevel, bottom to top, applied at once by the next commit of its window surface */
     BOOL (*p_layer_commit)( HWND toplevel, UINT count, void **layers, const struct opengl_layer_state *states );
     BOOL (*p_layer_query)( void *layer, GLenum attribute, GLint *value );

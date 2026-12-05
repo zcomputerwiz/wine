@@ -404,7 +404,8 @@ BOOL wayland_layers_supported(void);
 void wayland_layers_detach(struct wl_surface *parent);
 void wayland_layers_window_destroyed(HWND hwnd);
 void *wayland_layer_create(HWND hwnd);
-BOOL wayland_layer_set_buffers(void *layer, UINT count, const struct opengl_layer_buffer *buffers, SIZE size);
+BOOL wayland_layer_set_buffers(void *layer, UINT count, const struct opengl_layer_buffer *buffers, SIZE size,
+                               BOOL opaque);
 BOOL wayland_layer_commit(HWND toplevel, UINT count, void **layers, const struct opengl_layer_state *states);
 BOOL wayland_layer_query(void *layer, unsigned int attribute, int *value);
 void wayland_layer_destroy(void *layer);
