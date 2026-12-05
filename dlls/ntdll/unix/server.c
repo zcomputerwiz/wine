@@ -1635,6 +1635,49 @@ void process_exit_wrapper( int status )
 
 
 /***********************************************************************
+ *           connect_launch_capability
+ *
+ * WineExplorer B241 (docs/SESSION0_LAUNCH_CAPABILITY.md): connect through the launch capability named by
+ * WINE_S0_LAUNCH_FD: send one end of a new socket pair over it; the server takes the kernel's credentials and pidfd
+ * from that message and makes a new process of the connection. A capability that is gone fails, never the master
+ * socket.
+ */
+static int connect_launch_capability( const char *env )
+{
+    char cmsg_buffer[CMSG_SPACE( sizeof(int) )], data = 0;
+    struct iovec vec = { &data, 1 };
+    struct msghdr msg;
+    struct cmsghdr *cmsg;
+    struct stat st;
+    int cap = atoi( env ), sv[2], enable = 1;
+
+    if (cap <= 2 || fstat( cap, &st ) == -1 || !S_ISSOCK( st.st_mode ))
+        fatal_error( "WINE_S0_LAUNCH_FD=%s is not a launch capability\n", env );
+    if (socketpair( AF_UNIX, SOCK_STREAM, 0, sv ) == -1) fatal_perror( "socketpair" );
+#ifdef SO_PASSCRED
+    setsockopt( sv[0], SOL_SOCKET, SO_PASSCRED, &enable, sizeof(enable) );  /* the server's pid, as on connect */
+#endif
+    memset( &msg, 0, sizeof(msg) );
+    memset( cmsg_buffer, 0, sizeof(cmsg_buffer) );
+    msg.msg_iov = &vec;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buffer;
+    msg.msg_controllen = sizeof(cmsg_buffer);
+    cmsg = CMSG_FIRSTHDR( &msg );
+    cmsg->cmsg_len = CMSG_LEN( sizeof(int) );
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    memcpy( CMSG_DATA( cmsg ), &sv[1], sizeof(int) );
+    if (sendmsg( cap, &msg, MSG_NOSIGNAL ) != 1)
+        fatal_error( "session 0's launch capability (WINE_S0_LAUNCH_FD=%s) is gone: %s\n", env, strerror( errno ));
+    close( sv[1] );
+    close( cap );
+    fcntl( sv[0], F_SETFD, FD_CLOEXEC );
+    return sv[0];
+}
+
+
+/***********************************************************************
  *           server_init_process
  *
  * Start the server and create the initial socket pair.
@@ -1643,6 +1686,7 @@ void server_init_process( struct thread_data *data )
 {
     const char *arch = getenv( "WINEARCH" );
     const char *env_socket = getenv( "WINESERVERSOCKET" );
+    const char *env_cap = getenv( "WINE_S0_LAUNCH_FD" );
     obj_handle_t version;
     unsigned int i;
     int ret, reply_pipe;
@@ -1655,6 +1699,19 @@ void server_init_process( struct thread_data *data )
         if (fcntl( fd_socket, F_SETFD, FD_CLOEXEC ) == -1)
             fatal_perror( "Bad server socket %d", fd_socket );
         unsetenv( "WINESERVERSOCKET" );
+        if (env_cap) unsetenv( "WINE_S0_LAUNCH_FD" );  /* a Windows child: its own server socket, no capability */
+    }
+    else if (env_cap)
+    {
+        /* WineExplorer B241: a Unix program session 0 (or root, through wex-s0-run) started; its server admits this
+         * process through the capability, never through the master socket. This process's own Unix children get
+         * capabilities of their own, so the inherited one is not kept */
+        /* the first process of its own, as one that connects to the master socket: the configuration directory,
+         * the server directory and the starting directory, as server_connect sets them up */
+        initial_cwd = setup_config_dir();
+        fd_socket = connect_launch_capability( env_cap );
+        fchdir( initial_cwd );
+        unsetenv( "WINE_S0_LAUNCH_FD" );
     }
     else
     {

@@ -30,9 +30,9 @@
 /* the link message from a user's server to session 0: header, then the token description; SCM_RIGHTS carries
  * the channel. Session 0 answers with a reply. One message per connection. */
 #define WEX_SESSION0_MAGIC    0x30535857  /* "WXS0" */
-#define WEX_SESSION0_VERSION  15  /* 10: X5; 11: B164, PIPE carries the opener's access; 12: X1; 13: B84, the
+#define WEX_SESSION0_VERSION  16  /* 10: X5; 11: B164, PIPE carries the opener's access; 12: X1; 13: B84, the
                                    * elevation policy in the SESSION_ID reply; 14: B104, PIPE carries the
-                                   * opener's quality of service; 15: B216, LAUNCH */
+                                   * opener's quality of service; 15: B216, LAUNCH; 16: B241, ROOT_LAUNCH */
 #define WEX_SESSION0_MAX_MSG  65536
 
 struct wex_session0_request
@@ -87,6 +87,11 @@ struct wex_session0_request
  * the ids of different servers never meet. No token description, no descriptor. */
 #define WEX_SESSION0_BLOCK        8
 #define WEX_ID_BLOCK_SIZE         4096
+/* B241: root's request for a launch capability (wex-s0-run): no description, no descriptor; unused 0 one-use,
+ * 1 for a Unix program and its descendants (wex-s0-run --unix);
+ * the reply carries the capability's descriptor in SCM_RIGHTS when its status is 0. Root only. A program started
+ * with the descriptor in WINE_S0_LAUNCH_FD connects through it (docs/SESSION0_LAUNCH_CAPABILITY.md) */
+#define WEX_SESSION0_ROOT_LAUNCH  9
 #define WEX_ID_BLOCK_COUNT        4096  /* indices below 2^24: ids below 2^26, as on Windows */
 
 /* orders */

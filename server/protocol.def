@@ -1236,6 +1236,14 @@ typedef volatile struct
 @END
 
 
+/* WineExplorer B241, session 0: a launch capability for the Unix program ntdll is about to start (its descriptor
+   follows on the process socket with the cookie): bound to a copy of the caller's token, its job and session */
+@REQ(get_launch_capability)
+@REPLY
+    obj_handle_t cookie;
+@END
+
+
 /* WineExplorer B216 step 2 (R4, A2), session 0: the EventLog service reads the oldest launch record numbered above
    after (reading removes nothing): the user's SID (sid_len bytes), the image (image_len bytes) and the shortened
    command line (the rest) */
