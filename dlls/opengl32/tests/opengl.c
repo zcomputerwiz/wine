@@ -3753,6 +3753,13 @@ static void test_framebuffer(void)
     GLint value;
     BOOL amd;
 
+    /* GL 4.3 and 4.5 / EXT_direct_state_access entry points, absent on older drivers */
+    if (!ext.glGetFramebufferParameteriv || !ext.glGetNamedFramebufferParameteriv ||
+        !ext.glGetFramebufferParameterivEXT || !ext.glGetNamedFramebufferParameterivEXT)
+    {
+        skip( "Framebuffer parameter queries not supported, skipping framebuffer tests\n" );
+        return;
+    }
 
     /* Test the default framebuffer status for a window that becomes visible after wglMakeCurrent() */
     hwnd = CreateWindowW( L"static", NULL, WS_POPUP, 0, 0, 200, 200, NULL, NULL, NULL, NULL );
