@@ -49,6 +49,7 @@ struct wined3d_dcomp_frame
     GLuint layer_textures[8];           /* the exported texture names, by buffer index */
     unsigned int layer_count, layer_width, layer_height;
     GLint layer_effects, layer_buffer;
+    BOOL layer_opaque;                  /* the buffers were imported opaque (DXGI_ALPHA_MODE_IGNORE) */
 };
 
 static BOOL dcomp_layers_enabled(void)
@@ -1882,6 +1883,7 @@ struct dcomp_layer_plan
     RECT src;       /* in buffer pixels */
     GLint opacity, radius, mask, filter;
     GLint effects;  /* the WGL_LAYER_EFFECTS_WINE bits the layer needs */
+    BOOL opaque;    /* DXGI_ALPHA_MODE_IGNORE: buffers imported without alpha (WGL_LAYER_OPAQUE_WINE) */
 };
 
 struct dcomp_rectf
@@ -1999,11 +2001,8 @@ static BOOL dcomp_layers_plan(const struct wined3d_dcomp_target_scene *scene, st
             *why = "the producer's buffers could not be exported or imported";
             return FALSE;
         }
-        if (layer->ignore_alpha)
-        {
-            *why = "DXGI_ALPHA_MODE_IGNORE";
-            return FALSE;
-        }
+        /* DXGI_ALPHA_MODE_IGNORE: imported opaque (an X format), so the drawn alpha is not blended */
+        plan->opaque = layer->ignore_alpha;
         for (j = 0; j < i; ++j) if (scene->layers[j].frame == frame)
         {
             *why = "a swapchain shown twice";
@@ -2081,8 +2080,9 @@ static int dcomp_layer_index(const struct wined3d_dcomp_frame *frame, struct win
 
 /* Export the producer's back buffers as the layer's buffers, once per set of buffers (again after ResizeBuffers). */
 static BOOL dcomp_layer_export(struct wined3d_dcomp_frame *frame, struct wined3d_context_gl *context_gl,
-        HWND hwnd, HDC dc)
+        HWND hwnd, HDC dc, BOOL opaque)
 {
+    const GLint opaque_attribs[] = {WGL_LAYER_OPAQUE_WINE, opaque, 0};
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
     struct wined3d_swapchain *owner = frame->owner;
     unsigned int i, count = owner->state.desc.backbuffer_count;
@@ -2100,7 +2100,8 @@ static BOOL dcomp_layer_export(struct wined3d_dcomp_frame *frame, struct wined3d
         GL_EXTCALL(wglDestroyLayerWINE(frame->layer));
         frame->layer = 0;
     }
-    if (frame->layer && frame->layer_count == count && frame->layer_width == width && frame->layer_height == height)
+    if (frame->layer && frame->layer_count == count && frame->layer_width == width && frame->layer_height == height
+            && frame->layer_opaque == opaque)
     {
         for (i = 0; i < count && dcomp_layer_index(frame, owner->back_buffers[i]) >= 0; ++i) {}
         if (i == count) return TRUE;
@@ -2112,14 +2113,17 @@ static BOOL dcomp_layer_export(struct wined3d_dcomp_frame *frame, struct wined3d
         if (!GL_EXTCALL(wglQueryLayerWINE(frame->layer, WGL_LAYER_EFFECTS_WINE, &frame->layer_effects)))
             frame->layer_effects = 0;
     }
+    /* the next buffer set takes the mode; without the X format the set fails and the producer is composed */
+    if (!GL_EXTCALL(wglSetLayerAttribsWINE(frame->layer, opaque_attribs))) goto failed;
     if (!GL_EXTCALL(wglSetLayerBuffersWINE(frame->layer, count, textures, width, height))) goto failed;
+    frame->layer_opaque = opaque;
     memcpy(frame->layer_textures, textures, count * sizeof(*textures));
     frame->layer_count = count;
     frame->layer_width = width;
     frame->layer_height = height;
     frame->layer_buffer = -1;
-    TRACE_(dcomplayers)("Swapchain %p: %u %ux%u buffers exported as layer %u of window %p, effects %#x.\n",
-            owner, count, width, height, frame->layer, hwnd, frame->layer_effects);
+    TRACE_(dcomplayers)("Swapchain %p: %u %ux%u buffers exported as %slayer %u of window %p, effects %#x.\n",
+            owner, count, width, height, opaque ? "opaque " : "", frame->layer, hwnd, frame->layer_effects);
     return TRUE;
 
 failed:
@@ -2213,9 +2217,10 @@ static BOOL swapchain_gl_present_layers(struct wined3d_swapchain *swapchain, str
     {
         if (!(frame = scene->layers[i].frame)) continue;
         ++contents;
-        if (!dcomp_layer_export(frame, context_gl, scene->target_hwnd, dc))
+        if (!dcomp_layer_export(frame, context_gl, scene->target_hwnd, dc, plans[i].opaque))
         {
-            why = "a producer's buffers could not be exported or imported";
+            why = plans[i].opaque ? "a producer's buffers could not be exported or imported opaque (X format)"
+                    : "a producer's buffers could not be exported or imported";
             goto compose;
         }
         if (plans[i].effects & ~frame->layer_effects)
