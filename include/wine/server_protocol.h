@@ -1162,12 +1162,17 @@ struct new_process_request
     data_size_t  info_size;
     data_size_t  handles_size;
     data_size_t  jobs_size;
+    unsigned int wex_launch;
+    unsigned int wex_launch_id;
+    char __pad_60[4];
+    file_pos_t   wex_file_id;
+    file_pos_t   wex_file_size;
+    file_pos_t   wex_file_dev;
     /* VARARG(objattr,object_attributes); */
     /* VARARG(handles,uints,handles_size); */
     /* VARARG(jobs,uints,jobs_size); */
     /* VARARG(info,startup_info,info_size); */
     /* VARARG(env,unicode_str); */
-    char __pad_52[4];
 };
 struct new_process_reply
 {
@@ -1176,6 +1181,95 @@ struct new_process_reply
     process_id_t pid;
     obj_handle_t handle;
     int          keep_group;
+    /* VARARG(wex_env,bytes); */
+};
+
+
+/* WineExplorer B216 step 2, a user's server: the session's service manager registers as the one that starts session
+   0's launches (C1: only the session's system role, sysrun_process_is_tcb_system); the event is signaled while a
+   launch waits to be taken */
+struct register_session_launcher_request
+{
+    struct request_header __header;
+    char __pad_12[4];
+};
+struct register_session_launcher_reply
+{
+    struct reply_header __header;
+    obj_handle_t event;
+    char __pad_12[4];
+};
+
+
+/* WineExplorer B216 step 2, a user's server: the registered service manager takes the next launch: its id, the
+   session user's own logon token to start it with (C3), and struct wex_x_launch_req with its strings */
+struct get_session_launch_request
+{
+    struct request_header __header;
+    char __pad_12[4];
+};
+struct get_session_launch_reply
+{
+    struct reply_header __header;
+    unsigned int id;
+    obj_handle_t token;
+    data_size_t  launch_size;
+    /* VARARG(data,bytes); */
+    char __pad_20[4];
+};
+
+
+/* WineExplorer B216 step 2, a user's server: the service manager's result for a launch it took: the process it
+   started suspended (its pid), or the error */
+struct set_session_launch_result_request
+{
+    struct request_header __header;
+    unsigned int id;
+    unsigned int status;
+    process_id_t pid;
+};
+struct set_session_launch_result_reply
+{
+    struct reply_header __header;
+};
+
+
+/* WineExplorer B216 step 2: once the launch in progress (new_process's STATUS_PENDING handle) is signaled, its result:
+   the process stand-in (SYNCHRONIZE and PROCESS_QUERY_LIMITED_INFORMATION) and the thread stand-in (SYNCHRONIZE, and
+   THREAD_SUSPEND_RESUME when the caller asked for it suspended), or the error */
+struct x_launch_result_request
+{
+    struct request_header __header;
+    obj_handle_t call;
+};
+struct x_launch_result_reply
+{
+    struct reply_header __header;
+    obj_handle_t process;
+    obj_handle_t thread;
+    process_id_t pid;
+    thread_id_t  tid;
+};
+
+
+/* WineExplorer B216 step 2 (R4, A2), session 0: the EventLog service reads the oldest launch record numbered above
+   after (reading removes nothing): the user's SID (sid_len bytes), the image (image_len bytes) and the shortened
+   command line (the rest) */
+struct get_session_launch_audit_request
+{
+    struct request_header __header;
+    unsigned int after;
+};
+struct get_session_launch_audit_reply
+{
+    struct reply_header __header;
+    unsigned int seq;
+    process_id_t caller_pid;
+    unsigned int session;
+    unsigned int status;
+    data_size_t  sid_len;
+    data_size_t  image_len;
+    /* VARARG(data,bytes); */
 };
 
 
@@ -3004,6 +3098,40 @@ struct get_session0_use_reply
     struct reply_header __header;
     int          client;
     int          server;
+};
+
+
+/* WineExplorer system tier (B216): the users' sessions linked to session 0, for a program of session 0 (the
+   Terminal Services session list): per session its id, the account's uid and the Unix pid of its server */
+struct get_session0_sessions_request
+{
+    struct request_header __header;
+    char __pad_12[4];
+};
+struct get_session0_sessions_reply
+{
+    struct reply_header __header;
+    unsigned int count;
+    /* VARARG(sessions,uints); */
+    char __pad_12[4];
+};
+
+
+/* WineExplorer system tier (B216 step 2, WTSQueryUserToken in session 0): session 0's limited token for the user of
+   a linked session, built from session 0's own account records; the caller must be in session 0 and hold
+   SeTcbPrivilege */
+struct get_session_user_token_request
+{
+    struct request_header __header;
+    unsigned int session;
+    unsigned int access;
+    char __pad_20[4];
+};
+struct get_session_user_token_reply
+{
+    struct reply_header __header;
+    obj_handle_t token;
+    char __pad_12[4];
 };
 
 
@@ -6964,6 +7092,11 @@ struct get_elevation_policy_reply
 enum request
 {
     REQ_new_process,
+    REQ_register_session_launcher,
+    REQ_get_session_launch,
+    REQ_set_session_launch_result,
+    REQ_x_launch_result,
+    REQ_get_session_launch_audit,
     REQ_get_new_process_info,
     REQ_new_thread,
     REQ_get_startup_info,
@@ -7072,6 +7205,8 @@ enum request
     REQ_rename_key,
     REQ_get_registry_channel,
     REQ_get_session0_use,
+    REQ_get_session0_sessions,
+    REQ_get_session_user_token,
     REQ_get_caller_class,
     REQ_accounts_forward,
     REQ_accounts_result,
@@ -7317,6 +7452,11 @@ union generic_request
     struct request_max_size max_size;
     struct request_header request_header;
     struct new_process_request new_process_request;
+    struct register_session_launcher_request register_session_launcher_request;
+    struct get_session_launch_request get_session_launch_request;
+    struct set_session_launch_result_request set_session_launch_result_request;
+    struct x_launch_result_request x_launch_result_request;
+    struct get_session_launch_audit_request get_session_launch_audit_request;
     struct get_new_process_info_request get_new_process_info_request;
     struct new_thread_request new_thread_request;
     struct get_startup_info_request get_startup_info_request;
@@ -7425,6 +7565,8 @@ union generic_request
     struct rename_key_request rename_key_request;
     struct get_registry_channel_request get_registry_channel_request;
     struct get_session0_use_request get_session0_use_request;
+    struct get_session0_sessions_request get_session0_sessions_request;
+    struct get_session_user_token_request get_session_user_token_request;
     struct get_caller_class_request get_caller_class_request;
     struct accounts_forward_request accounts_forward_request;
     struct accounts_result_request accounts_result_request;
@@ -7668,6 +7810,11 @@ union generic_reply
     struct request_max_size max_size;
     struct reply_header reply_header;
     struct new_process_reply new_process_reply;
+    struct register_session_launcher_reply register_session_launcher_reply;
+    struct get_session_launch_reply get_session_launch_reply;
+    struct set_session_launch_result_reply set_session_launch_result_reply;
+    struct x_launch_result_reply x_launch_result_reply;
+    struct get_session_launch_audit_reply get_session_launch_audit_reply;
     struct get_new_process_info_reply get_new_process_info_reply;
     struct new_thread_reply new_thread_reply;
     struct get_startup_info_reply get_startup_info_reply;
@@ -7776,6 +7923,8 @@ union generic_reply
     struct rename_key_reply rename_key_reply;
     struct get_registry_channel_reply get_registry_channel_reply;
     struct get_session0_use_reply get_session0_use_reply;
+    struct get_session0_sessions_reply get_session0_sessions_reply;
+    struct get_session_user_token_reply get_session_user_token_reply;
     struct get_caller_class_reply get_caller_class_reply;
     struct accounts_forward_reply accounts_forward_reply;
     struct accounts_result_reply accounts_result_reply;
@@ -8015,6 +8164,6 @@ union generic_reply
     struct get_elevation_policy_reply get_elevation_policy_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1009
+#define SERVER_PROTOCOL_VERSION 1010
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

@@ -342,7 +342,8 @@ static struct x_qframe *x_build( unsigned int type, unsigned int call, unsigned 
     hdr.type = type;
     hdr.call = call;
     hdr.status = status;
-    hdr.desc_size = (type == WEX_X_OPEN || type == WEX_X_TOKEN) ? s2 : 0;  /* X4: the token's caller too */
+    /* X4: the token's caller too; B216 step 2: a launch's caller */
+    hdr.desc_size = (type == WEX_X_OPEN || type == WEX_X_TOKEN || type == WEX_X_LAUNCH) ? s2 : 0;
     hdr.ref = ref;
     p = q->data;
     memcpy( p, &hdr, sizeof(hdr) );
@@ -1046,6 +1047,7 @@ static void x_peer_end( struct x_peer *peer, const char *why )
     while (!list_empty( &peer->waits ))
         x_pwait_free( LIST_ENTRY( list_head( &peer->waits ), struct x_pwait, entry ), 1 );
     abandon_remote_mutexes( peer, 0 );
+    x_launch_peer_gone( peer );  /* B216 step 2: its launches that never ran are ended (A1) */
     while (!list_empty( &peer->refs ))
         x_ref_free( LIST_ENTRY( list_head( &peer->refs ), struct x_ref, peer_entry ));
     /* (a notify callback may free its held reference) */
@@ -1547,6 +1549,42 @@ invalid:
     x_reply( conn, hdr, STATUS_INVALID_PARAMETER, 0, NULL, 0 );
 }
 
+/* B216 step 2 (session0_xlaunch.c): a reply to a request of peer's, on its current link (none while it is lost: the
+ * request comes again after the relink, with its call number) */
+void x_peer_reply( struct x_peer *peer, unsigned int type, unsigned int call, unsigned int status,
+                   unsigned long long ref, const void *body, size_t size )
+{
+    struct wex_x_header hdr;
+
+    memset( &hdr, 0, sizeof(hdr) );
+    hdr.type = type;
+    hdr.call = call;
+    if (peer->conn) x_reply( peer->conn, &hdr, status, ref, body, size );
+}
+
+/* B216 step 2: a reference for peer to a process of this server, as an OPEN of WEX_X_KIND_PROCESS makes, with
+ * exactly the rights given and the caller's token; its id, or 0 */
+unsigned long long x_issue_process_ref( struct x_peer *peer, struct object *process, unsigned int access,
+                                        struct token *token )
+{
+    const struct x_kind_ops *ops = x_find_kind( WEX_X_KIND_PROCESS );
+    struct x_ref *ref;
+
+    if (!ops || peer->account->refs >= WEX_X_MAX_REFS || !(ref = calloc( 1, sizeof(*ref) ))) return 0;
+    do x_random( &ref->id, sizeof(ref->id) ); while (!ref->id || x_ref_find_any( ref->id ));
+    ref->peer = peer;
+    ref->obj = grab_object( process );
+    ref->ops = ops;
+    ref->access = access;
+    ref->token = (struct token *)grab_object( token );
+    list_add_tail( &peer->refs, &ref->peer_entry );
+    list_add_tail( x_bucket( ref->id ), &ref->hash_entry );
+    peer->ref_count++;
+    peer->account->refs++;
+    x_account_note( peer->account, CAP_REFS, peer->account->refs );
+    return ref->id;
+}
+
 static void x_serve( struct x_conn *conn, const struct wex_x_header *hdr, const char *body, size_t size )
 {
     struct wex_x_granted granted;
@@ -1563,6 +1601,12 @@ static void x_serve( struct x_conn *conn, const struct wex_x_header *hdr, const 
         return;
     switch (hdr->type)
     {
+    case WEX_X_LAUNCH:      /* B216 step 2: session 0 to a user's server; the reply comes later */
+        x_launch_serve( conn->peer, hdr, body, size );
+        return;
+    case WEX_X_LAUNCH_CTL:  /* B216 step 2: resume or end a launch */
+        x_reply( conn, hdr, x_launch_ctl_serve( conn->peer, body, size ), 0, NULL, 0 );
+        return;
     case WEX_X_WAIT:  /* X1 */
         x_serve_wait( conn, hdr, body, size );
         return;

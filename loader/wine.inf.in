@@ -1286,6 +1286,9 @@ HKLM,"System\CurrentControlSet\Services\Eventlog\System\Disk","EventMessageFile"
 HKLM,"System\CurrentControlSet\Services\Eventlog\System\Disk","TypesSupported",0x10001,7
 HKLM,"System\CurrentControlSet\Services\Eventlog\System\EventLog","EventMessageFile",0x20000,"%11%\wevtsvc.dll"
 HKLM,"System\CurrentControlSet\Services\Eventlog\System\EventLog","TypesSupported",0x10001,7
+; WineExplorer (B216 step 2): a session 0 service's launch in a user's session, event ids 9100 and 9101
+HKLM,"System\CurrentControlSet\Services\Eventlog\System\WineExplorer Session 0","EventMessageFile",0x20000,"%11%\wevtsvc.dll"
+HKLM,"System\CurrentControlSet\Services\Eventlog\System\WineExplorer Session 0","TypesSupported",0x10001,7
 HKLM,"System\CurrentControlSet\Services\Tcpip\Parameters","DataBasePath",,"%12%\etc"
 HKLM,"System\CurrentControlSet\Services\Tcpip6\Parameters",,16
 HKLM,"System\CurrentControlSet\Services\VxD\MSTCP",,16

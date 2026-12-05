@@ -161,6 +161,10 @@ struct token
     int            session_system;  /* B132: a session's system role, mapped to its account (token_map_service_user):
                                      * a flag, never a SID, so no ACE matches it; WEX_CALLER_SESSION_SYSTEM says it */
     int            lua_filtered;    /* filtered with LUA_TOKEN: never TokenIsElevated, whatever its type (Windows 11) */
+    int            session_launch;  /* B216 step 2: session 0's token for a linked session's user
+                                     * (token_create_session_user): a process created with it starts in that session */
+    struct luid    launch_luid;     /* ... its modified id when it was made */
+    int            launch_changed;  /* ... a copy made with privileges or groups removed (the review's N2) */
 };
 
 struct privilege
@@ -686,6 +690,9 @@ static struct token *create_token( unsigned int primary, unsigned int session_id
         token->link_bound = 0;    /* H3: a token of this server's own (link_bound_token sets it) */
         token->link_session = 0;
         token->session_system = 0;
+        token->session_launch = 0;
+        token->launch_changed = 0;
+        token->launch_luid.low_part = token->launch_luid.high_part = 0;
         token->user_deny_only = 0;
         token->lua_filtered = 0;
 
@@ -848,6 +855,9 @@ struct token *token_duplicate( struct token *src_token, unsigned primary,
     token->link_session = src_token->link_session;
     token->session_system = src_token->session_system;
     token->lua_filtered = src_token->lua_filtered;
+    token->session_launch = src_token->session_launch;
+    token->launch_luid = src_token->launch_luid;
+    token->launch_changed = src_token->launch_changed || remove_priv_count || remove_group_count;
 
     /* copy groups */
     LIST_FOR_EACH_ENTRY( group, &src_token->groups, struct group, entry )
@@ -1712,6 +1722,14 @@ static void token_disable_privileges( struct token *token )
 int token_has_privilege( struct token *token, struct luid priv )
 {
     return token_find_privilege( token, priv, TRUE ) != NULL;
+}
+
+/* B216 step 2 (C4): a privilege the token holds, enabled or not. Windows' WTSQueryUserToken and CreateProcessAsUser
+ * paths appear to enable SeTcb and SeAssignPrimaryToken for a holder themselves (SYSTEM holds SeAssignPrimaryToken
+ * disabled); not measured, the closest black-box behaviour. Used only for tokens bound to another session. */
+int token_holds_privilege( struct token *token, struct luid priv )
+{
+    return token_find_privilege( token, priv, FALSE ) != NULL;
 }
 
 /* Can the caller give a process this token? Only enforced while an elevation helper is configured.
@@ -3568,6 +3586,97 @@ void token_set_link_bound( struct token *token, unsigned int session )
 int token_is_link_bound( struct token *token )
 {
     return token->link_bound;
+}
+
+/* B216 step 2 (docs/SESSION0_USER_LAUNCH.md, condition (i)): session 0's token for the user of a linked session,
+ * built from session 0's own records only, never from the user's server's description: the account's SID
+ * (subauth, S-1-5-21-a-b-c-rid), the interactive logon groups, Domain Users and the recorded domain groups (rids),
+ * BUILTIN\Administrators for an administrator; then cut as UAC's filtered token by token_apply_link_policy (applied
+ * as for a mapped token, so an administrator's groups are cut too: aliases deny-only, standard privileges, Medium
+ * integrity, elevation Limited) and bound to the session's link. A primary token with a logon id of its own. */
+struct token *token_create_session_user( const unsigned int subauth[5], int administrator, const unsigned int *rids,
+                                         unsigned int rid_count, unsigned int session_id )
+{
+    static const struct sid medium_label_sid =
+        { SID_REVISION, 1, SECURITY_MANDATORY_LABEL_AUTHORITY, { SECURITY_MANDATORY_MEDIUM_RID } };
+    const unsigned int grp = SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_MANDATORY;
+    struct sid alias_admins_sid = { SID_REVISION, 2, SECURITY_NT_AUTHORITY, { SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS }};
+    struct sid alias_users_sid = { SID_REVISION, 2, SECURITY_NT_AUTHORITY, { SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_USERS }};
+    struct sid logon_sid = { SID_REVISION, 3, SECURITY_NT_AUTHORITY, { SECURITY_LOGON_IDS_RID, 0, 0 }};
+    struct sid user = { SID_REVISION, 5, SECURITY_NT_AUTHORITY, { 0 }};
+    struct sid users513 = { SID_REVISION, 5, SECURITY_NT_AUTHORITY, { 0 }};
+    struct sid domain_groups[32];
+    struct sid_attrs groups[8 + ARRAY_SIZE(domain_groups)];
+    const struct luid_attr privs[] =
+    {
+        { SeChangeNotifyPrivilege, SE_PRIVILEGE_ENABLED }, { SeShutdownPrivilege, 0 }, { SeUndockPrivilege, 0 },
+        { SeIncreaseWorkingSetPrivilege, 0 }, { SeTimeZonePrivilege, 0 },
+    };
+    unsigned int domain[4], n = 0, i, flags = LINK_POLICY_MAPPED;
+    struct luid logon;
+    struct acl *dacl;
+    struct token *token;
+
+    for (i = 0; i < 5; i++) user.sub_auth[i] = subauth[i];
+    for (i = 0; i < 4; i++) users513.sub_auth[i] = domain[i] = subauth[i];
+    users513.sub_auth[4] = DOMAIN_GROUP_RID_USERS;
+    alloc_logon_luid( &logon );
+    logon_sid.sub_auth[1] = logon.high_part;
+    logon_sid.sub_auth[2] = logon.low_part;
+
+    groups[n].sid = &world_sid;              groups[n++].attrs = grp;
+    groups[n].sid = &local_sid;              groups[n++].attrs = grp;
+    groups[n].sid = &interactive_sid;        groups[n++].attrs = grp;
+    groups[n].sid = &authenticated_user_sid; groups[n++].attrs = grp;
+    groups[n].sid = &users513;               groups[n++].attrs = grp | SE_GROUP_OWNER;
+    groups[n].sid = &alias_users_sid;        groups[n++].attrs = grp;
+    if (administrator)
+    {
+        groups[n].sid = &alias_admins_sid;   groups[n++].attrs = grp | SE_GROUP_OWNER;
+        flags |= LINK_POLICY_ADMIN;
+    }
+    groups[n].sid = &logon_sid;              groups[n++].attrs = grp | SE_GROUP_LOGON_ID;
+    for (i = 0; i < rid_count && i < ARRAY_SIZE(domain_groups); i++)
+    {
+        if (rids[i] == DOMAIN_GROUP_RID_USERS) continue;
+        domain_groups[i] = users513;
+        domain_groups[i].sub_auth[4] = rids[i];
+        groups[n].sid = &domain_groups[i];
+        groups[n++].attrs = grp;
+    }
+
+    if (!(dacl = create_default_dacl( &user ))) return NULL;
+    token = create_token( TRUE, session_id, &user, &user, &users513, groups, n, privs, ARRAY_SIZE(privs), dacl, NULL,
+                          -1, administrator ? TokenElevationTypeLimited : TokenElevationTypeDefault );
+    free( dacl );
+    if (!token) return NULL;
+    token->auth_id = logon;
+    token_apply_link_policy( token, flags, domain, rids, rid_count );
+    if (!token_assign_label( token, &medium_label_sid ))
+    {
+        release_object( token );
+        return NULL;
+    }
+    token->integrity_rid = SECURITY_MANDATORY_MEDIUM_RID;
+    token_set_link_bound( token, session_id );
+    token->session_launch = 1;
+    token->launch_luid = token->modified_id;
+    return token;
+}
+
+/* N2: is it the user token as session 0 made it (or an unchanged copy)? A launch always runs with the session's own
+ * logon token there, so a restricted or adjusted copy's restrictions would be lost: such a token is refused */
+int token_launch_unchanged( struct token *token )
+{
+    return !token->launch_changed && is_equal_luid( token->modified_id, token->launch_luid );
+}
+
+/* B216 step 2: the linked session a process created with this token starts in (new_process redirects it), or 0. Only
+ * session 0's tokens for a session's user carry it, not every link-bound token: the consent broker starts session 0
+ * processes with link-bound tokens. */
+unsigned int token_launch_session( struct token *token )
+{
+    return token->session_launch && token->link_bound ? token->link_session : 0;
 }
 
 /* ---- WineExplorer: link-bound tokens (docs/SESSION0_CROSS_SERVER.md, "Link-bound tokens"; B132) ----

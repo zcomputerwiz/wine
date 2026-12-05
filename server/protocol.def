@@ -1175,6 +1175,11 @@ typedef volatile struct
     data_size_t  info_size;      /* size of startup info */
     data_size_t  handles_size;   /* length of explicit handles list */
     data_size_t  jobs_size;      /* length of jobs list */
+    unsigned int wex_launch;     /* WineExplorer B216 step 2: WEX_LAUNCH_* for a token bound to a session's user */
+    unsigned int wex_launch_id;  /* ... WEX_LAUNCH_SESSION_CHILD: the queued launch the session's launcher starts */
+    file_pos_t   wex_file_id;    /* ... the image's file index (st_ino) as this side sees it, or 0 */
+    file_pos_t   wex_file_size;  /* ... and its size */
+    file_pos_t   wex_file_dev;   /* ... and its device (st_dev) */
     VARARG(objattr,object_attributes);   /* object attributes */
     VARARG(handles,uints,handles_size);  /* handles list */
     VARARG(jobs,uints,jobs_size);        /* jobs list */
@@ -1183,8 +1188,67 @@ typedef volatile struct
 @REPLY
     obj_handle_t info;           /* new process info handle */
     process_id_t pid;            /* process id */
-    obj_handle_t handle;         /* process handle (in the current process) */
+    obj_handle_t handle;         /* process handle; with STATUS_PENDING (B216 step 2) the launch: x_launch_result */
     int          keep_group;     /* its token keeps the system group, if the creator has it (token_keeps_system_group) */
+    VARARG(wex_env,bytes);       /* B216 step 2, WEX_LAUNCH_SESSION_CHILD: the child's Unix environment (VAR=value\0) */
+@END
+
+
+/* WineExplorer B216 step 2, a user's server: the session's service manager registers as the one that starts session
+   0's launches (C1: only the session's system role, sysrun_process_is_tcb_system); the event is signaled while a
+   launch waits to be taken */
+@REQ(register_session_launcher)
+@REPLY
+    obj_handle_t event;
+@END
+
+
+/* WineExplorer B216 step 2, a user's server: the registered service manager takes the next launch: its id, the
+   session user's own logon token to start it with (C3), and struct wex_x_launch_req with its strings */
+@REQ(get_session_launch)
+@REPLY
+    unsigned int id;
+    obj_handle_t token;
+    data_size_t  launch_size;  /* the launch's bytes; the session user's Unix name (UTF-8) follows them */
+    VARARG(data,bytes);
+@END
+
+
+/* WineExplorer B216 step 2, a user's server: the service manager's result for a launch it took: the process it
+   started suspended (its pid), or the error */
+@REQ(set_session_launch_result)
+    unsigned int id;
+    unsigned int status;
+    process_id_t pid;
+@END
+
+
+/* WineExplorer B216 step 2: once the launch in progress (new_process's STATUS_PENDING handle) is signaled, its result:
+   the process stand-in (SYNCHRONIZE and PROCESS_QUERY_LIMITED_INFORMATION) and the thread stand-in (SYNCHRONIZE, and
+   THREAD_SUSPEND_RESUME when the caller asked for it suspended), or the error */
+@REQ(x_launch_result)
+    obj_handle_t call;
+@REPLY
+    obj_handle_t process;
+    obj_handle_t thread;
+    process_id_t pid;
+    thread_id_t  tid;
+@END
+
+
+/* WineExplorer B216 step 2 (R4, A2), session 0: the EventLog service reads the oldest launch record numbered above
+   after (reading removes nothing): the user's SID (sid_len bytes), the image (image_len bytes) and the shortened
+   command line (the rest) */
+@REQ(get_session_launch_audit)
+    unsigned int after;
+@REPLY
+    unsigned int seq;
+    process_id_t caller_pid;
+    unsigned int session;
+    unsigned int status;
+    data_size_t  sid_len;
+    data_size_t  image_len;
+    VARARG(data,bytes);
 @END
 
 
@@ -2350,6 +2414,26 @@ struct process_info
 @REPLY
     int          client;       /* the server is a session's server that uses session 0 */
     int          server;       /* the server is session 0 */
+@END
+
+
+/* WineExplorer system tier (B216): the users' sessions linked to session 0, for a program of session 0 (the
+   Terminal Services session list): per session its id, the account's uid and the Unix pid of its server */
+@REQ(get_session0_sessions)
+@REPLY
+    unsigned int count;        /* the number of linked sessions (also with STATUS_BUFFER_TOO_SMALL) */
+    VARARG(sessions,uints);    /* triples: session id, uid, server pid */
+@END
+
+
+/* WineExplorer system tier (B216 step 2, WTSQueryUserToken in session 0): session 0's limited token for the user of
+   a linked session, built from session 0's own account records; the caller must be in session 0 and hold
+   SeTcbPrivilege */
+@REQ(get_session_user_token)
+    unsigned int session;      /* the linked session */
+    unsigned int access;       /* the handle's access */
+@REPLY
+    obj_handle_t token;        /* a primary token bound to the session's link */
 @END
 
 

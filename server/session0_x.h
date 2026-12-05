@@ -168,6 +168,18 @@ extern struct x_peer *x_opening_peer(void);
 /* X1: does the thread id belong to the peer's server (a block session 0 leased to it, R6)? */
 extern int x_peer_owns_id( const struct x_peer *peer, unsigned int id );
 
+/* B216 step 2: a reply on peer's current link; a reference for peer to a process of this server */
+extern void x_peer_reply( struct x_peer *peer, unsigned int type, unsigned int call, unsigned int status,
+                          unsigned long long ref, const void *body, size_t size );
+extern unsigned long long x_issue_process_ref( struct x_peer *peer, struct object *process, unsigned int access,
+                                               struct token *token );
+/* B216 step 2 (session0_xlaunch.c, a user's server): a LAUNCH from session 0 (its reply comes later), a LAUNCH_CTL
+ * (its status), and the end of session 0's epoch (its launches that never ran are ended) */
+struct wex_x_header;
+extern void x_launch_serve( struct x_peer *peer, const struct wex_x_header *hdr, const char *body, size_t size );
+extern unsigned int x_launch_ctl_serve( struct x_peer *peer, const char *body, size_t size );
+extern void x_launch_peer_gone( struct x_peer *peer );
+
 /* ---- for the lab (wex_x0lab.c) ---- */
 
 /* one line per peer, as the owner sees it, into buf; the length */

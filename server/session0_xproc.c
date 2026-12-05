@@ -49,6 +49,7 @@
 #include "thread.h"
 #include "session0.h"
 #include "session0_x.h"
+#include "e1s_token.h"
 
 /* ---- the owner's side: the process kind ---- */
 
@@ -248,6 +249,7 @@ struct x_rproc
     unsigned int               granted;
     int                        ended;
     int                        refreshing;  /* an INFO after the death notice is in flight */
+    struct x_launch           *launch;      /* B216 step 2: the launch it stands for, or NULL (an open) */
 };
 
 /* an open in progress: the caller waits on it, then takes the handle with x_process_result */
@@ -266,6 +268,8 @@ struct x_pcall
     unsigned int               data_size; /* the bytes asked for */
     struct token              *token;     /* the token, built here from the owner's description */
     unsigned int               token_access;
+    unsigned int               tid;       /* B216 step 2, a launch: its first thread */
+    unsigned int               launch_flags;  /* ... WEX_LAUNCH_* */
 };
 
 static const WCHAR rproc_type_name[] = {'P','r','o','c','e','s','s'};
@@ -341,10 +345,15 @@ static void x_ignore_reply( void *ctx, unsigned int status, const struct wex_x_h
 {
 }
 
+struct x_launch;
+static void launch_release( struct x_launch *launch );
+static void launch_caller_leave( process_id_t pid );
+
 static void rproc_destroy( struct object *obj )
 {
     struct x_rproc *rproc = (struct x_rproc *)obj;
 
+    if (rproc->launch) launch_release( rproc->launch );  /* B216 step 2 (A1) */
     if (rproc->held)
     {
         /* the last handle here: the owner drops its entry (idempotent, so one that crosses a link loss is fine) */
@@ -467,6 +476,7 @@ static void pcall_end( struct x_pcall *call, unsigned int status )
     if (call->timeout) remove_timeout_user( call->timeout );
     call->timeout = NULL;
     call->status = status;
+    if (call->op == WEX_PCALL_LAUNCH) launch_caller_leave( call->caller->id );  /* B216 step 2, section 5 */
     signal_sync( call->sync );
 }
 
@@ -525,13 +535,14 @@ static void pcall_info_done( void *ctx, unsigned int status, const struct wex_x_
     release_object( call );
 }
 
+static void pcall_open_granted( struct x_pcall *call, unsigned long long ref, const struct wex_x_granted *grant );
+
 static void pcall_open_done( void *ctx, unsigned int status, const struct wex_x_header *reply, const void *body,
                              size_t body_size )
 {
     struct x_pcall *call = ctx;
     struct x_rproc *rproc = call->rproc;
     struct wex_x_granted granted;
-    struct wex_x_info_req req = { ProcessBasicInformation, 0 };
 
     if (!status && (body_size != sizeof(granted) || !reply->ref)) status = STATUS_INVALID_PARAMETER;
     if (call->status != STATUS_PENDING)
@@ -551,9 +562,20 @@ static void pcall_open_done( void *ctx, unsigned int status, const struct wex_x_
         return;
     }
     memcpy( &granted, body, sizeof(granted) );
-    if (!(rproc->held = x_held_add( rproc->peer, reply->ref, granted.access )))
+    pcall_open_granted( call, reply->ref, &granted );
+}
+
+/* the owner's reference to the process (an OPEN's reply, or a LAUNCH's): held here, then its information */
+static void pcall_open_granted( struct x_pcall *call, unsigned long long ref, const struct wex_x_granted *grant )
+{
+    struct x_rproc *rproc = call->rproc;
+    struct wex_x_granted granted = *grant;
+    struct wex_x_info_req req = { ProcessBasicInformation, 0 };
+    unsigned int status;
+
+    if (!(rproc->held = x_held_add( rproc->peer, ref, granted.access )))
     {
-        x_call( rproc->peer, WEX_X_RELEASE, reply->ref, NULL, 0, NULL, 0, NULL, 0, 0, x_ignore_reply, NULL );
+        x_call( rproc->peer, WEX_X_RELEASE, ref, NULL, 0, NULL, 0, NULL, 0, 0, x_ignore_reply, NULL );
         pcall_end( call, STATUS_NO_MEMORY );
         release_object( call );
         return;
@@ -572,12 +594,506 @@ static void pcall_open_done( void *ctx, unsigned int status, const struct wex_x_
         release_object( call );
         return;
     }
-    if ((status = x_call( rproc->peer, WEX_X_INFO, reply->ref, &req, sizeof(req), NULL, 0, NULL, 0, 0,
+    if ((status = x_call( rproc->peer, WEX_X_INFO, ref, &req, sizeof(req), NULL, 0, NULL, 0, 0,
                           pcall_info_done, call )) != STATUS_PENDING)
     {
         pcall_end( call, status );
         release_object( call );
     }
+}
+
+/* ---- B216 step 2: a process a service of session 0 starts in a linked session (docs/SESSION0_USER_LAUNCH.md) ----
+ * new_process with session 0's token for a session's user (token_launch_session) comes here: the session's server
+ * has its service manager start the process suspended, with the user's own token there (C3), and answers like an
+ * OPEN of it; the caller gets a process stand-in (SYNCHRONIZE, PROCESS_QUERY_LIMITED_INFORMATION) and a thread
+ * stand-in. The process runs when session 0 says so (WEX_LAUNCH_RESUME): at once, or at the caller's ResumeThread
+ * when it asked for CREATE_SUSPENDED; it is ended there if every stand-in is closed before that (A1). */
+
+#define X_LAUNCH_DEADLINE        45  /* the session's server gives its service manager 30 s (C2), then the start */
+#define X_LAUNCH_MAX_PENDING     4   /* per calling process (section 5) */
+#define X_LAUNCH_MAX_PER_MINUTE  30
+
+/* the audit's Event Log side (section 7, the review's R4): each launch's outcome is queued here, and session 0's
+ * EventLog service reads the records (get_session_launch_audit) and writes them to the System log under its own
+ * source. The server cannot write the Event Log, and the caller (or the session's service manager) is not the one
+ * to trust with writing its own audit. Reading never removes a record (the review's A2: a caller holds SeTcb too and
+ * must not be able to take its own records away); each has a sequence number and the reader keeps its own cursor,
+ * so a reader that fell behind sees the gap. A full ring drops its oldest record; this server's log keeps every line. */
+#define LAUNCH_AUDIT_MAX     64
+#define LAUNCH_AUDIT_CMDLINE 256  /* characters: command lines can carry secrets */
+
+struct launch_audit
+{
+    unsigned int  seq;         /* from 1, in queueing order */
+    unsigned int  caller_pid;
+    unsigned int  session;
+    unsigned int  status;      /* 0 started, else why not */
+    data_size_t   sid_len;
+    data_size_t   image_len;   /* bytes */
+    data_size_t   cmdline_len; /* bytes */
+    char          sid[SECURITY_MAX_SID_SIZE];
+    WCHAR         image[MAX_PATH];
+    WCHAR         cmdline[LAUNCH_AUDIT_CMDLINE];
+};
+
+static struct launch_audit *launch_audits[LAUNCH_AUDIT_MAX];
+static unsigned int launch_audit_first, launch_audit_count, launch_audit_seq;
+
+static struct launch_audit *launch_audit_new( struct token *token, unsigned int session, const WCHAR *image,
+                                              data_size_t image_len, const WCHAR *cmdline, data_size_t cmdline_len )
+{
+    struct launch_audit *a = calloc( 1, sizeof(*a) );
+    const struct sid *user = token_get_user_sid( token );
+
+    if (!a) return NULL;
+    a->caller_pid = current->process->id;
+    a->session = session;
+    if (user && sid_len( user ) <= sizeof(a->sid))
+    {
+        a->sid_len = sid_len( user );
+        memcpy( a->sid, user, a->sid_len );
+    }
+    a->image_len = min( image_len / sizeof(WCHAR), ARRAY_SIZE(a->image) ) * sizeof(WCHAR);
+    memcpy( a->image, image, a->image_len );
+    a->cmdline_len = min( cmdline_len / sizeof(WCHAR), ARRAY_SIZE(a->cmdline) ) * sizeof(WCHAR);
+    memcpy( a->cmdline, cmdline, a->cmdline_len );
+    return a;
+}
+
+/* queue a launch's outcome for the Event Log (takes the record) */
+static void launch_audit_queue( struct launch_audit *a, unsigned int status )
+{
+    if (!a) return;
+    a->status = status;
+    a->seq = ++launch_audit_seq;
+    if (launch_audit_count == LAUNCH_AUDIT_MAX)
+    {
+        free( launch_audits[launch_audit_first] );
+        launch_audit_first = (launch_audit_first + 1) % LAUNCH_AUDIT_MAX;
+        launch_audit_count--;
+    }
+    launch_audits[(launch_audit_first + launch_audit_count++) % LAUNCH_AUDIT_MAX] = a;
+}
+
+struct x_launch
+{
+    unsigned int   session;  /* the session's server is looked up at each use (its peer may have changed) */
+    unsigned int   pid;      /* 0 before the session's reply */
+    unsigned int   holders;  /* the process stand-in and the thread stand-in */
+    int            resumed;
+    struct launch_audit *audit;  /* until the session's answer */
+};
+
+static void launch_ctl( struct x_launch *launch, unsigned int op )
+{
+    struct wex_x_launch_ctl ctl = { op, launch->pid };
+    struct x_peer *peer;
+
+    if (!launch->pid || !(peer = x_peer_of_session( launch->session ))) return;
+    x_call( peer, WEX_X_LAUNCH_CTL, 0, &ctl, sizeof(ctl), NULL, 0, NULL, 0, 0, x_ignore_reply, NULL );
+}
+
+static void launch_resume( struct x_launch *launch )
+{
+    if (launch->resumed) return;
+    launch->resumed = 1;
+    launch_ctl( launch, WEX_LAUNCH_RESUME );
+}
+
+static void launch_release( struct x_launch *launch )
+{
+    if (--launch->holders) return;
+    if (!launch->resumed && launch->pid)
+    {
+        fprintf( stderr, "session0: launch %04x in session %u closed before it ran: ended there (A1)\n",
+                 launch->pid, launch->session );
+        launch_ctl( launch, WEX_LAUNCH_END );
+    }
+    /* never answered (session 0's link went, or it was past its deadline): refused, as far as the audit knows */
+    launch_audit_queue( launch->audit, STATUS_TIMEOUT );
+    free( launch );
+}
+
+/* section 5: per calling process at most X_LAUNCH_MAX_PENDING launches in flight and X_LAUNCH_MAX_PER_MINUTE a
+ * minute; logged once at half and at the limit */
+static struct launch_caller
+{
+    process_id_t  pid;
+    unsigned int  pending;
+    timeout_t     minute;
+    unsigned int  count;
+    unsigned int  noted;
+} launch_callers[64];
+
+static int launch_caller_enter( process_id_t pid )
+{
+    struct launch_caller *c = NULL, *oldest = NULL;
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(launch_callers); i++)
+    {
+        if (launch_callers[i].pid == pid) { c = &launch_callers[i]; break; }
+        /* N5: only a slot with nothing pending may be reused (its count would be lost) */
+        if (!launch_callers[i].pending && (!oldest || launch_callers[i].minute < oldest->minute))
+            oldest = &launch_callers[i];
+    }
+    if (!c)
+    {
+        if (!oldest)
+        {
+            fprintf( stderr, "session0: launch refused for process %04x: %u callers have launches pending\n", pid,
+                     (unsigned int)ARRAY_SIZE(launch_callers) );
+            return 0;
+        }
+        c = oldest;
+        memset( c, 0, sizeof(*c) );
+        c->pid = pid;
+    }
+    if (current_time - c->minute > 60 * TICKS_PER_SEC)
+    {
+        c->minute = current_time;
+        c->count = 0;
+        c->noted = 0;
+    }
+    if (c->pending >= X_LAUNCH_MAX_PENDING || c->count >= X_LAUNCH_MAX_PER_MINUTE)
+    {
+        if (!(c->noted & 2))
+            fprintf( stderr, "session0: process %04x reached the launch limit (%u pending, %u this minute)\n",
+                     pid, c->pending, c->count );
+        c->noted |= 2;
+        return 0;
+    }
+    c->pending++;
+    c->count++;
+    if (!(c->noted & 1) && (c->pending >= X_LAUNCH_MAX_PENDING / 2 || c->count >= X_LAUNCH_MAX_PER_MINUTE / 2))
+    {
+        fprintf( stderr, "session0: process %04x is at half its launch limit (%u pending, %u this minute)\n",
+                 pid, c->pending, c->count );
+        c->noted |= 1;
+    }
+    return 1;
+}
+
+static void launch_caller_leave( process_id_t pid )
+{
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(launch_callers); i++)
+        if (launch_callers[i].pid == pid && launch_callers[i].pending) { launch_callers[i].pending--; return; }
+}
+
+/* the thread stand-in: waits as the process does (its first thread); ResumeThread, with THREAD_SUSPEND_RESUME (only
+ * for a caller that asked for CREATE_SUSPENDED), sends the one WEX_LAUNCH_RESUME */
+struct x_rthread
+{
+    struct object     obj;
+    struct object    *sync;
+    struct x_launch  *launch;
+    unsigned int      tid;
+};
+
+static const WCHAR rthread_type_name[] = {'T','h','r','e','a','d'};
+
+static struct type_descr rthread_type =
+{
+    { rthread_type_name, sizeof(rthread_type_name) },
+    THREAD_ALL_ACCESS,
+    {
+        STANDARD_RIGHTS_READ | THREAD_QUERY_INFORMATION | THREAD_GET_CONTEXT,
+        STANDARD_RIGHTS_WRITE | THREAD_SET_LIMITED_INFORMATION | THREAD_SET_INFORMATION
+        | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME | THREAD_TERMINATE | 0x04,
+        STANDARD_RIGHTS_EXECUTE | SYNCHRONIZE | THREAD_QUERY_LIMITED_INFORMATION | THREAD_RESUME,
+        THREAD_ALL_ACCESS
+    },
+};
+
+static void rthread_dump( struct object *obj, int verbose )
+{
+    struct x_rthread *rt = (struct x_rthread *)obj;
+    fprintf( stderr, "Remote thread tid=%04x\n", rt->tid );
+}
+
+static struct object *rthread_get_sync( struct object *obj )
+{
+    struct x_rthread *rt = (struct x_rthread *)obj;
+    return grab_object( rt->sync );
+}
+
+static void rthread_destroy( struct object *obj )
+{
+    struct x_rthread *rt = (struct x_rthread *)obj;
+
+    if (rt->sync) release_object( rt->sync );
+    if (rt->launch) launch_release( rt->launch );
+}
+
+static const struct object_ops rthread_ops =
+{
+    .size     = sizeof(struct x_rthread),
+    .type     = &rthread_type,
+    .dump     = rthread_dump,
+    .get_sync = rthread_get_sync,
+    .set_sd   = proxy_set_sd,
+    .destroy  = rthread_destroy,
+};
+
+/* the session's reply: a reference to the process (as an OPEN's), its ids */
+static void pcall_launch_done( void *ctx, unsigned int status, const struct wex_x_header *reply, const void *body,
+                               size_t body_size )
+{
+    struct x_pcall *call = ctx;
+    struct x_rproc *rproc = call->rproc;
+    struct wex_x_granted granted;
+    struct wex_x_launch_reply lr;
+
+    if (!status && (body_size != sizeof(granted) + sizeof(lr) || !reply->ref)) status = STATUS_INVALID_PARAMETER;
+    if (!status)
+    {
+        memcpy( &granted, body, sizeof(granted) );
+        memcpy( &lr, (const char *)body + sizeof(granted), sizeof(lr) );
+        if (!lr.pid || !lr.tid) status = STATUS_INVALID_PARAMETER;
+    }
+    if (!status)
+    {
+        rproc->info.pid = lr.pid;
+        rproc->launch->pid = lr.pid;
+        call->tid = lr.tid;
+    }
+    /* the session's answer is the launch's outcome for the audit (a start past the deadline is released at once) */
+    launch_audit_queue( rproc->launch->audit, (call->status != STATUS_PENDING && !status) ? STATUS_TIMEOUT : status );
+    rproc->launch->audit = NULL;
+    if (call->status != STATUS_PENDING)
+    {
+        /* past its deadline: nobody takes it, so it never runs (the call's stand-in goes, and with it the launch) */
+        if (!status)
+            x_call( rproc->peer, WEX_X_RELEASE, reply->ref, NULL, 0, NULL, 0, NULL, 0, 0, x_ignore_reply, NULL );
+        release_object( call );
+        return;
+    }
+    if (status)
+    {
+        fprintf( stderr, "session0: launch into session %u failed (%08x)\n", x_peer_session( rproc->peer ), status );
+        pcall_end( call, status );
+        release_object( call );
+        return;
+    }
+    fprintf( stderr, "session0: launch into session %u started: pid %04x tid %04x\n", x_peer_session( rproc->peer ),
+             lr.pid, lr.tid );
+    /* the rights are capped here too, whatever the session's server answered (section 6) */
+    granted.access &= SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
+    pcall_open_granted( call, reply->ref, &granted );
+}
+
+/* the image's path relative to nothing: WCHARs in the startup data, for the audit line (shortened) */
+static void launch_audit_str( char *out, size_t out_size, const WCHAR *str, data_size_t len )
+{
+    size_t i, n = min( len / sizeof(WCHAR), out_size - 1 );
+
+    for (i = 0; i < n; i++) out[i] = (str[i] >= 0x20 && str[i] < 0x7f) ? (char)str[i] : '?';
+    out[n] = 0;
+}
+
+/* new_process in session 0 with a token bound to a session's user (token_launch_session): 1 when handled,
+ * STATUS_PENDING with the launch in *handle (ntdll waits, then x_launch_result), or the error set */
+int x_launch_start( struct token *token, unsigned int session, const struct startup_info_data *data,
+                    unsigned int flags, file_pos_t file_id, file_pos_t file_size, file_pos_t file_dev,
+                    obj_handle_t *handle )
+{
+    struct token *caller = current->process->token;
+    const char *strings = (const char *)(data + 1);
+    char image_a[260], cmdline_a[257];
+    struct wex_x_launch_req lreq;
+    struct x_launch *launch;
+    struct x_rproc *rproc;
+    struct x_pcall *call;
+    struct x_peer *peer;
+    struct launch_audit *audit;
+    unsigned int status;
+    data_size_t desc_size;
+    char *extra;
+    size_t extra_size;
+    void *desc;
+
+    if (!session0_server) return 0;
+    launch_audit_str( image_a, sizeof(image_a), (const WCHAR *)strings, data->imagepath_len );
+    launch_audit_str( cmdline_a, sizeof(cmdline_a),
+                      (const WCHAR *)(strings + data->imagepath_len + data->curdir_len + data->dllpath_len),
+                      data->cmdline_len );
+    audit = launch_audit_new( token, session, (const WCHAR *)strings, data->imagepath_len,
+                              (const WCHAR *)(strings + data->imagepath_len + data->curdir_len + data->dllpath_len),
+                              data->cmdline_len );
+    /* C4: held, enabled or not (closest black-box behaviour, not measured); only on this path */
+    if (!token_holds_privilege( caller, SeTcbPrivilege ) ||
+        !token_holds_privilege( caller, SeAssignPrimaryTokenPrivilege ))
+    {
+        fprintf( stderr, "session0: launch refused for process %04x (privilege): %s\n", current->process->id, image_a );
+        launch_audit_queue( audit, STATUS_PRIVILEGE_NOT_HELD );
+        set_error( STATUS_PRIVILEGE_NOT_HELD );
+        return 1;
+    }
+    if (!(peer = x_peer_of_session( session )))
+    {
+        launch_audit_queue( audit, STATUS_NO_TOKEN );
+        set_error( STATUS_NO_TOKEN );  /* the session has no link any more */
+        return 1;
+    }
+    if (!(desc = x_describe_caller( current, &desc_size, &status )))
+    {
+        launch_audit_queue( audit, status );
+        set_error( status );
+        return 1;
+    }
+    memset( &lreq, 0, sizeof(lreq) );
+    lreq.flags = flags & (WEX_LAUNCH_SUSPENDED | WEX_LAUNCH_NO_WINDOW);
+    lreq.show = data->show;
+    lreq.show_set = !!(data->flags & 1 /* STARTF_USESHOWWINDOW */);
+    lreq.caller_pid = current->process->id;
+    lreq.file_id = file_id;
+    lreq.file_size = file_size;
+    lreq.file_dev = file_dev;
+    lreq.image_len = data->imagepath_len;
+    lreq.cmdline_len = data->cmdline_len;
+    lreq.cwd_len = data->curdir_len;
+    extra_size = (size_t)data->imagepath_len + data->cmdline_len + data->curdir_len;
+    if (!(extra = malloc( extra_size ? extra_size : 1 )))
+    {
+        launch_audit_queue( audit, STATUS_NO_MEMORY );
+        free( desc );
+        return 1;
+    }
+    memcpy( extra, strings, data->imagepath_len );
+    memcpy( extra + data->imagepath_len, strings + data->imagepath_len + data->curdir_len + data->dllpath_len,
+            data->cmdline_len );
+    memcpy( extra + data->imagepath_len + data->cmdline_len, strings + data->imagepath_len, data->curdir_len );
+
+    rproc = NULL;
+    call = NULL;
+    if (!(launch = calloc( 1, sizeof(*launch) )) || !(rproc = alloc_object( &rproc_ops )))
+    {
+        free( launch );
+        launch_audit_queue( audit, STATUS_NO_MEMORY );
+        goto fail;
+    }
+    launch->session = session;
+    launch->audit = audit;  /* from here the launch owns it: its outcome or its release queues it */
+    launch->holders = 1;  /* the process stand-in */
+    rproc->sync = NULL;
+    rproc->held = NULL;
+    rproc->peer = peer;
+    memset( &rproc->info, 0, sizeof(rproc->info) );
+    rproc->info.running = 1;
+    rproc->image = NULL;
+    rproc->granted = 0;
+    rproc->ended = 0;
+    rproc->refreshing = 0;
+    rproc->launch = launch;
+    if (!(call = alloc_object( &pcall_ops ))) goto fail;
+    call->rproc = rproc;
+    rproc = NULL;
+    call->timeout = NULL;
+    call->caller = (struct process *)grab_object( current->process );
+    call->status = STATUS_PENDING;
+    call->access = SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
+    call->attributes = 0;
+    call->op = WEX_PCALL_LAUNCH;
+    call->data = NULL;
+    call->data_size = 0;
+    call->token = NULL;
+    call->token_access = 0;
+    call->tid = 0;
+    call->launch_flags = lreq.flags;
+    call->sync = NULL;
+    if (!(call->rproc->sync = create_internal_sync( 1, 0 )) || !(call->sync = create_internal_sync( 1, 0 ))) goto fail;
+    if (!launch_caller_enter( current->process->id ))
+    {
+        launch_audit_queue( launch->audit, STATUS_INSUFFICIENT_RESOURCES );
+        launch->audit = NULL;
+        set_error( STATUS_INSUFFICIENT_RESOURCES );  /* 1450 */
+        goto fail;
+    }
+    grab_object( call );  /* for the call in flight */
+    status = x_call( peer, WEX_X_LAUNCH, 0, &lreq, sizeof(lreq), desc, desc_size, extra, extra_size, 0,
+                     pcall_launch_done, call );
+    free( desc );
+    free( extra );
+    desc = extra = NULL;
+    if (status != STATUS_PENDING)
+    {
+        launch_audit_queue( launch->audit, status );
+        launch->audit = NULL;
+        launch_caller_leave( current->process->id );
+        release_object( call );  /* the call's reference */
+        release_object( call );
+        set_error( status );
+        return 1;
+    }
+    /* the audit (section 7): the journal gets it through this server's log; the Event Log entry from the queue above,
+     * once the session answers */
+    fprintf( stderr, "session0: launch by process %04x into session %u: %s [%s]%s\n", current->process->id, session,
+             image_a, cmdline_a, (lreq.flags & WEX_LAUNCH_SUSPENDED) ? " (suspended)" : "" );
+    call->timeout = add_timeout_user( -(timeout_t)X_LAUNCH_DEADLINE * TICKS_PER_SEC, pcall_deadline, call );
+    if ((*handle = alloc_handle_no_access_check( current->process, call, SYNCHRONIZE, 0 )))
+        set_error( STATUS_PENDING );
+    release_object( call );
+    return 1;
+
+fail:
+    if (rproc) release_object( rproc );
+    if (call) release_object( call );
+    free( desc );
+    free( extra );
+    return 1;
+}
+
+/* resume_thread on a handle: 1 when it is a thread stand-in (the one WEX_LAUNCH_RESUME sent, *prev the suspend count
+ * before: 1 the first time, then 0), or the error set; 0 when it is something else */
+int x_remote_thread_resume( obj_handle_t handle, unsigned int *prev )
+{
+    struct object *obj;
+    struct x_rthread *rt;
+
+    if (!session0_server) return 0;
+    if (!(obj = get_handle_obj( current->process, handle, 0, NULL )))
+    {
+        clear_error();
+        return 0;
+    }
+    if (obj->ops != &rthread_ops)
+    {
+        release_object( obj );
+        return 0;
+    }
+    release_object( obj );
+    if (!(rt = (struct x_rthread *)get_handle_obj( current->process, handle, THREAD_SUSPEND_RESUME, &rthread_ops )))
+        return 1;
+    /* the one RESUME: kernelbase's own NtResumeThread for a caller without CREATE_SUSPENDED, else the caller's
+     * ResumeThread; any further one is refused (the reviewer: the stand-in carries exactly one resume) */
+    if (rt->launch->resumed) set_error( STATUS_ACCESS_DENIED );
+    else
+    {
+        *prev = 1;
+        launch_resume( rt->launch );
+    }
+    release_object( rt );
+    return 1;
+}
+
+/* is the handle a stand-in of this file (a process or a thread of another server)? (assign_job and other
+ * operations a stand-in does not carry give STATUS_ACCESS_DENIED) */
+int x_is_remote_handle( obj_handle_t handle )
+{
+    struct object *obj;
+    int ret;
+
+    if (!session0_server) return 0;
+    if (!(obj = get_handle_obj( current->process, handle, 0, NULL )))
+    {
+        clear_error();
+        return 0;
+    }
+    ret = obj->ops == &rthread_ops || obj->ops == &rproc_ops;
+    release_object( obj );
+    return ret;
 }
 
 /* exactly the granted rights, for everyone and for OWNER RIGHTS (B183's proxy descriptor): a handle made later
@@ -632,6 +1148,7 @@ int x_open_remote_process( process_id_t pid, unsigned int access, unsigned int a
     rproc->granted = 0;
     rproc->ended = 0;
     rproc->refreshing = 0;
+    rproc->launch = NULL;
     if (!(call = alloc_object( &pcall_ops )))
     {
         release_object( rproc );
@@ -649,6 +1166,8 @@ int x_open_remote_process( process_id_t pid, unsigned int access, unsigned int a
     call->data_size = 0;
     call->token = NULL;
     call->token_access = 0;
+    call->tid = 0;
+    call->launch_flags = 0;
     if (!(rproc->sync = create_internal_sync( 1, 0 )) || !(call->sync = create_internal_sync( 1, 0 )))
     {
         release_object( call );
@@ -700,6 +1219,22 @@ struct x_rproc *x_remote_process_from_handle( obj_handle_t handle, unsigned int 
 /* (the error set before is kept) A remote process handle met by a request that X3 does not serve: a FIXME once
  * per request, so a lab run shows what a program in session 0 asks of a session's process (the owner's own FIXME
  * per information class stays as a guard) */
+/* B216 step 2: is the handle a launch's process stand-in? (its other operations give 5, section 6) */
+int x_is_launch_process_handle( obj_handle_t handle )
+{
+    unsigned int error = get_error();
+    struct x_rproc *rproc;
+    int remote, launch = 0;
+
+    if ((rproc = x_remote_process_from_handle( handle, 0, &remote )))
+    {
+        launch = rproc->launch != NULL;
+        release_object( rproc );
+    }
+    set_error( error );
+    return launch;
+}
+
 int x_is_remote_process_handle( obj_handle_t handle )
 {
     static unsigned char warned[(REQ_NB_REQUESTS + 7) / 8];
@@ -849,6 +1384,8 @@ DECL_HANDLER(x_process_call)
     call->data_size = req->size;
     call->token = NULL;
     call->token_access = 0;
+    call->tid = 0;
+    call->launch_flags = 0;
     if (!(call->sync = create_internal_sync( 1, 0 )))
     {
         release_object( call );
@@ -910,8 +1447,102 @@ DECL_HANDLER(x_process_result)
     else if (call->op == WEX_PCALL_TOKEN)
         reply->handle = alloc_handle_no_access_check( current->process, call->token, call->token_access,
                                                       call->attributes );
+    else if (call->op == WEX_PCALL_LAUNCH) set_error( STATUS_INVALID_HANDLE );  /* x_launch_result's */
     else if (!call->rproc->obj.sd && !rproc_set_sd( call->rproc, call->rproc->granted )) set_error( STATUS_NO_MEMORY );
     else reply->handle = alloc_handle_no_access_check( current->process, call->rproc, call->rproc->granted,
                                                        call->attributes );
     release_object( call );
+}
+
+/* B216 step 2: the launch's result, for the process that started it, once: the process stand-in and a new thread
+ * stand-in; a launch without CREATE_SUSPENDED runs now */
+DECL_HANDLER(x_launch_result)
+{
+    struct x_pcall *call = (struct x_pcall *)get_handle_obj( current->process, req->call, 0, &pcall_ops );
+    struct x_rproc *rproc;
+    struct x_rthread *rt;
+    unsigned int thread_access;
+
+    if (!call) return;
+    if (call->caller != current->process || call->op != WEX_PCALL_LAUNCH) set_error( STATUS_ACCESS_DENIED );
+    else if (call->status == STATUS_PENDING) set_error( STATUS_PENDING );
+    else if (call->status) set_error( call->status );
+    else if (!(rproc = call->rproc)->launch || !rproc->info.pid || !call->tid) set_error( STATUS_INVALID_HANDLE );
+    else if (!rproc->obj.sd && !rproc_set_sd( rproc, rproc->granted )) set_error( STATUS_NO_MEMORY );
+    else if ((rt = alloc_object( &rthread_ops )))
+    {
+        thread_access = SYNCHRONIZE | ((call->launch_flags & WEX_LAUNCH_SUSPENDED) ? THREAD_SUSPEND_RESUME : 0);
+        rt->sync = grab_object( rproc->sync );
+        rt->launch = rproc->launch;
+        rt->launch->holders++;
+        rt->tid = call->tid;
+        if (!(rt->obj.sd = make_proxy_sd( thread_access ))) set_error( STATUS_NO_MEMORY );
+        else if ((reply->process = alloc_handle_no_access_check( current->process, rproc, rproc->granted, 0 )))
+        {
+            if (!(reply->thread = alloc_handle_no_access_check( current->process, rt, thread_access, 0 )))
+            {
+                close_handle( current->process, reply->process );
+                reply->process = 0;
+            }
+            else
+            {
+                reply->pid = rproc->info.pid;
+                reply->tid = rt->tid;
+                call->tid = 0;  /* taken once */
+                if (!(call->launch_flags & WEX_LAUNCH_SUSPENDED)) launch_resume( rt->launch );
+            }
+        }
+        release_object( rt );
+    }
+    release_object( call );
+}
+
+/* B216 step 2 (R4, A2): session 0's EventLog service reads the oldest launch record whose sequence number is above
+ * req->after: the caller, the session, the outcome, then the launch token's user SID, the image and the command line
+ * (shortened). Reading removes nothing, so any reader is harmless to the log; still only a process of session 0
+ * running as SYSTEM with SeTcbPrivilege, as the service does (command lines can carry secrets). STATUS_NO_MORE_ENTRIES
+ * when none is newer. */
+DECL_HANDLER(get_session_launch_audit)
+{
+    struct token *token = current->process->token;
+    const struct sid *user = token ? token_get_user_sid( token ) : NULL;
+    struct launch_audit *a = NULL;
+    unsigned int i;
+    char *data;
+
+    if (!session0_server)
+    {
+        set_error( STATUS_NOT_SUPPORTED );
+        return;
+    }
+    if (!user || !equal_sid( user, &local_system_sid ) || !token_holds_privilege( token, SeTcbPrivilege ))
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        return;
+    }
+    /* the ring is in sequence order: the first record above the reader's cursor */
+    for (i = 0; i < launch_audit_count; i++)
+    {
+        struct launch_audit *r = launch_audits[(launch_audit_first + i) % LAUNCH_AUDIT_MAX];
+        if (r->seq > req->after)
+        {
+            a = r;
+            break;
+        }
+    }
+    if (!a)
+    {
+        set_error( STATUS_NO_MORE_ENTRIES );
+        return;
+    }
+    if (!(data = set_reply_data_size( a->sid_len + a->image_len + a->cmdline_len ))) return;
+    memcpy( data, a->sid, a->sid_len );
+    memcpy( data + a->sid_len, a->image, a->image_len );
+    memcpy( data + a->sid_len + a->image_len, a->cmdline, a->cmdline_len );
+    reply->seq         = a->seq;
+    reply->caller_pid  = a->caller_pid;
+    reply->session     = a->session;
+    reply->status      = a->status;
+    reply->sid_len     = a->sid_len;
+    reply->image_len   = a->image_len;
 }
