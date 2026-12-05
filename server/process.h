@@ -123,6 +123,7 @@ struct process
     unsigned int         wex_relay_cookies;    /* system tier: notification cookies held for a registry client */
     unsigned int         e1s6_broker_image:1; /* lab only: mapped machine-root wexelevate image */
     unsigned int         e1s6_image_seen:1;
+    struct process      *initial_creator;      /* B245: the process that created it, until its initial thread exists */
     unsigned long long   e1s6_broker_generation; /* fresh for each registration; server-issued */
     struct token        *e1s6_primary;
     struct luid          e1s6_token_id, e1s6_modified_id;

@@ -896,6 +896,7 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     process->wex_relay_cookies = 0;
     process->e1s6_broker_image = 0;
     process->e1s6_image_seen = 0;
+    process->initial_creator = NULL;
     process->e1s6_broker_generation = 0;
     process->e1s6_primary = NULL;
     memset( &process->e1s6_token_id, 0, sizeof(process->e1s6_token_id) );
@@ -1113,6 +1114,7 @@ static void process_destroy( struct object *obj )
     if (process->id) free_ptid( process->id );
     if (process->token) release_object( process->token );
     if (process->e1s_profile_issued) release_object( process->e1s_profile_issued );
+    if (process->initial_creator) release_object( process->initial_creator );
     if (process->e1s6_primary) release_object( process->e1s6_primary );
     session0_relay_release( process );
 #ifdef WEX_E1S6_TRANSPORT_TEST
@@ -1773,6 +1775,9 @@ DECL_HANDLER(new_process)
     if (!(process = create_process( socket_fd, parent, req->flags, info->data, params.sd,
                                     handles, req->handles_size / sizeof(*handles), token )))
         goto done;
+    /* B245: its creator may create its initial thread whatever access it asked for on the process handle, as
+     * NtCreateUserProcess does on Windows; anyone else needs PROCESS_CREATE_THREAD (new_thread) */
+    process->initial_creator = (struct process *)grab_object( current->process );
 
     if (dialog)
     {

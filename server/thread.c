@@ -1825,6 +1825,15 @@ DECL_HANDLER(new_thread)
             set_error( STATUS_INVALID_PARAMETER );
             goto done;
         }
+        /* B245: creating the initial thread needs PROCESS_CREATE_THREAD on the handle, as on Windows, except for the
+         * process's own creator (Windows creates that thread inside NtCreateUserProcess, whatever access the caller
+         * asked for on the process). Checked before anything else about the target. */
+        if (process->initial_creator != current->process &&
+            !(get_handle_access( current->process, req->process ) & PROCESS_CREATE_THREAD))
+        {
+            set_error( STATUS_ACCESS_DENIED );
+            goto done;
+        }
         if (process->running_threads)  /* only the initial thread can be created in another process */
         {
             set_error( STATUS_ACCESS_DENIED );
@@ -1859,6 +1868,11 @@ DECL_HANDLER(new_thread)
         thread->dbg_hidden = !!(req->flags & THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER);
         thread->bypass_proc_suspend = !!(req->flags & THREAD_CREATE_FLAGS_BYPASS_PROCESS_FREEZE);
         add_process_thread( process, thread );
+        if (process->initial_creator)  /* B245: the creator's exception ends with the initial thread */
+        {
+            release_object( process->initial_creator );
+            process->initial_creator = NULL;
+        }
         /* S14b: a later suspend cannot recreate this proof. A second thread
          * also permanently disqualifies a pre-entry commit. */
         process->e1s_profile_unstarted = !process->e1s_profile_thread_seen && process->startup_state == STARTUP_IN_PROGRESS &&
