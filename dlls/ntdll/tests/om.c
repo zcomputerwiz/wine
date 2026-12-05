@@ -3922,6 +3922,173 @@ static void test_NtAllocateReserveObject(void)
     }
 }
 
+/* The shared section that the system writes and every GUI process maps read-only: Wine's session mapping,
+ * Windows' win32k shared section. Clients may map it for reading and nothing else. */
+static void test_shared_session_section(void)
+{
+    static const WCHAR *names[] = { L"\\KernelObjects\\__wine_session", L"\\Windows\\SharedSection" };
+    static const struct { ACCESS_MASK access; NTSTATUS expect; } opens[] =
+    {
+        { SECTION_MAP_READ,    STATUS_SUCCESS },
+        { READ_CONTROL,        STATUS_SUCCESS },
+        { SECTION_MAP_WRITE,   STATUS_ACCESS_DENIED },
+        { SECTION_EXTEND_SIZE, STATUS_ACCESS_DENIED },
+        { SECTION_MAP_EXECUTE, STATUS_ACCESS_DENIED },
+        { SECTION_QUERY,       STATUS_ACCESS_DENIED },
+        { SECTION_ALL_ACCESS,  STATUS_ACCESS_DENIED },
+        { GENERIC_WRITE,       STATUS_ACCESS_DENIED },
+        { DELETE,              STATUS_ACCESS_DENIED },
+    };
+    OBJECT_BASIC_INFORMATION info;
+    TOKEN_ELEVATION elevation = { 0 };
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING str;
+    unsigned int i, j, found = 0;
+    HANDLE handle, token;
+    NTSTATUS status;
+    DWORD len;
+    void *view;
+
+    if (OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY, &token ))
+    {
+        GetTokenInformation( token, TokenElevation, &elevation, sizeof(elevation), &len );
+        CloseHandle( token );
+    }
+
+    for (i = 0; i < ARRAY_SIZE(names); i++)
+    {
+        RtlInitUnicodeString( &str, names[i] );
+        InitializeObjectAttributes( &attr, &str, 0, 0, NULL );
+        status = pNtOpenSection( &handle, SECTION_MAP_READ, &attr );
+        if (status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_PATH_NOT_FOUND) continue;
+        found++;
+
+        for (j = 0; j < ARRAY_SIZE(opens); j++)
+        {
+            HANDLE h = (HANDLE)0xdeadbeef;
+            status = pNtOpenSection( &h, opens[j].access, &attr );
+            ok( status == opens[j].expect, "%s: access %#lx: got %#lx\n",
+                debugstr_w(names[i]), opens[j].access, status );
+            if (!status) NtClose( h );
+            else ok( !h, "%s: access %#lx: got handle %p\n", debugstr_w(names[i]), opens[j].access, h );
+        }
+
+        /* an elevated administrator owns Windows' section and gets the owner's implicit rights there */
+        if (!elevation.TokenIsElevated || i == 0)
+        {
+            HANDLE h;
+
+            status = pNtOpenSection( &h, WRITE_DAC, &attr );
+            ok( status == STATUS_ACCESS_DENIED, "%s: WRITE_DAC: got %#lx\n", debugstr_w(names[i]), status );
+            if (!status) NtClose( h );
+            status = pNtOpenSection( &h, WRITE_OWNER, &attr );
+            ok( status == STATUS_ACCESS_DENIED, "%s: WRITE_OWNER: got %#lx\n", debugstr_w(names[i]), status );
+            if (!status) NtClose( h );
+            status = pNtOpenSection( &h, MAXIMUM_ALLOWED, &attr );
+            ok( !status, "%s: MAXIMUM_ALLOWED: got %#lx\n", debugstr_w(names[i]), status );
+            if (!status)
+            {
+                status = pNtQueryObject( h, ObjectBasicInformation, &info, sizeof(info), NULL );
+                ok( !status, "NtQueryObject failed %#lx\n", status );
+                ok( info.GrantedAccess == (SECTION_MAP_READ | READ_CONTROL), "%s: granted %#lx\n",
+                    debugstr_w(names[i]), info.GrantedAccess );
+                NtClose( h );
+            }
+        }
+
+        /* the read handle maps for reading only */
+        view = MapViewOfFile( handle, FILE_MAP_READ, 0, 0, 0 );
+        ok( view != NULL, "%s: read view failed %lu\n", debugstr_w(names[i]), GetLastError() );
+        if (view) UnmapViewOfFile( view );
+        SetLastError( 0xdeadbeef );
+        view = MapViewOfFile( handle, FILE_MAP_WRITE, 0, 0, 0 );
+        ok( !view && GetLastError() == ERROR_ACCESS_DENIED, "%s: write view %p, error %lu\n",
+            debugstr_w(names[i]), view, GetLastError() );
+        if (view) UnmapViewOfFile( view );
+        NtClose( handle );
+    }
+    ok( found, "no shared session section found\n" );
+}
+
+static SIZE_T session_view_size( const WCHAR *name )
+{
+    MEMORY_BASIC_INFORMATION mbi = { 0 };
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING str;
+    HANDLE handle;
+    void *view;
+
+    RtlInitUnicodeString( &str, name );
+    InitializeObjectAttributes( &attr, &str, 0, 0, NULL );
+    if (pNtOpenSection( &handle, SECTION_MAP_READ, &attr )) return 0;
+    if ((view = MapViewOfFile( handle, FILE_MAP_READ, 0, 0, 0 )))
+    {
+        VirtualQuery( view, &mbi, sizeof(mbi) );
+        UnmapViewOfFile( view );
+    }
+    NtClose( handle );
+    return mbi.RegionSize;
+}
+
+/* Wine's session mapping grows with the objects in it (by further blocks of its sealed backing): a client sees
+ * the larger section, and the windows and classes that live in the new blocks work. */
+static void test_shared_session_growth(void)
+{
+    static const WCHAR name[] = L"\\KernelObjects\\__wine_session";
+    /* at least MIN_WINDOWS; more, up to WINDOWS, while the server still has room from objects freed earlier */
+    enum { CLASSES = 64, MIN_WINDOWS = 3000, WINDOWS = 9000 };
+    static HWND windows[WINDOWS];
+    SIZE_T before, after = 0;
+    WNDCLASSW cls = { 0 };
+    WCHAR class_name[32], buffer[32];
+    unsigned int i, created = 0;
+
+    if (!(before = session_view_size( name )))
+    {
+        skip( "no Wine session mapping\n" );
+        return;
+    }
+
+    cls.lpfnWndProc = DefWindowProcW;
+    cls.hInstance = GetModuleHandleW( NULL );
+    for (i = 0; i < CLASSES; i++)
+    {
+        swprintf( class_name, ARRAY_SIZE(class_name), L"om_growth_%u", i );
+        cls.lpszClassName = class_name;
+        ok( RegisterClassW( &cls ), "RegisterClass %u failed %lu\n", i, GetLastError() );
+    }
+    for (i = 0; i < WINDOWS; i++)
+    {
+        if (i >= MIN_WINDOWS && !(i % 500) && (after = session_view_size( name )) > before) break;
+        swprintf( class_name, ARRAY_SIZE(class_name), L"om_growth_%u", i % CLASSES );
+        if (!(windows[i] = CreateWindowW( class_name, class_name, WS_POPUP, 0, 0, 10, 10, NULL, NULL,
+                                          GetModuleHandleW( NULL ), NULL ))) break;
+        created++;
+    }
+    ok( created == i && created >= MIN_WINDOWS, "created %u windows, error %lu\n", created, GetLastError() );
+
+    after = session_view_size( name );
+    ok( after > before, "session mapping did not grow: %Iu, %Iu\n", before, after );
+    trace( "session mapping %Iu bytes before, %Iu after %u windows of %u classes\n", before, after, created, CLASSES );
+
+    /* the last windows' and classes' shared state is read from the new blocks */
+    for (i = created > 16 ? created - 16 : 0; i < created; i++)
+    {
+        swprintf( class_name, ARRAY_SIZE(class_name), L"om_growth_%u", i % CLASSES );
+        ok( GetClassNameW( windows[i], buffer, ARRAY_SIZE(buffer) ) && !wcscmp( buffer, class_name ),
+            "window %u: class %s\n", i, debugstr_w(buffer) );
+        ok( IsWindow( windows[i] ) && !IsWindowVisible( windows[i] ), "window %u: state\n", i );
+        ok( GetWindowLongW( windows[i], GWL_STYLE ) & WS_POPUP, "window %u: style\n", i );
+    }
+
+    for (i = 0; i < created; i++) DestroyWindow( windows[i] );
+    for (i = 0; i < CLASSES; i++)
+    {
+        swprintf( class_name, ARRAY_SIZE(class_name), L"om_growth_%u", i );
+        UnregisterClassW( class_name, GetModuleHandleW( NULL ) );
+    }
+}
+
 START_TEST(om)
 {
     HMODULE hntdll = GetModuleHandleA("ntdll.dll");
@@ -3992,4 +4159,6 @@ START_TEST(om)
     test_object_permanence();
     test_zero_access();
     test_NtAllocateReserveObject();
+    test_shared_session_section();
+    test_shared_session_growth();
 }
