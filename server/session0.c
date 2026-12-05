@@ -1470,7 +1470,7 @@ static void session0_link_event( struct fd *fd, int event )
         (hdr->type != WEX_SESSION0_CHANNEL && hdr->type != WEX_SESSION0_USER_HIVE &&
          hdr->type != WEX_SESSION0_SESSION_ID && hdr->type != WEX_SESSION0_BLOCK && !is_pipe_request( hdr->type ) &&
          hdr->type != WEX_SESSION0_ROOT_LAUNCH) ||
-        (hdr->type == WEX_SESSION0_ROOT_LAUNCH && (channel != -1 || hdr->desc_size || hdr->unused > 1)) ||
+        (hdr->type == WEX_SESSION0_ROOT_LAUNCH && (channel != -1 || hdr->desc_size || hdr->launch_use > WEX_LAUNCH_MULTI_USE)) ||
         ((hdr->type == WEX_SESSION0_CHANNEL || hdr->type == WEX_SESSION0_PIPE) && channel == -1) ||
         ((hdr->type == WEX_SESSION0_PIPE_WAIT || hdr->type == WEX_SESSION0_BLOCK) && channel != -1) ||
         (hdr->type == WEX_SESSION0_BLOCK && hdr->desc_size))
@@ -1488,7 +1488,7 @@ static void session0_link_event( struct fd *fd, int event )
                      (int)link->peer_pid, (unsigned int)link->peer_uid );
             reply.status = STATUS_ACCESS_DENIED;
         }
-        else if ((cap = launch_cap_for_root( !hdr->unused )) == -1)
+        else if ((cap = launch_cap_for_root( hdr->launch_use == WEX_LAUNCH_ONE_USE )) == -1)
         {
             reply.status = get_error() ? get_error() : STATUS_NO_MEMORY;
             clear_error();
@@ -1497,7 +1497,7 @@ static void session0_link_event( struct fd *fd, int event )
         {
             reply.status = STATUS_SUCCESS;
             fprintf( stderr, "session0: a %s root launch capability to pid %d\n",
-                     hdr->unused ? "multi-use" : "one-use", (int)link->peer_pid );
+                     hdr->launch_use == WEX_LAUNCH_MULTI_USE ? "multi-use" : "one-use", (int)link->peer_pid );
         }
         free( buf );
         link_send( get_unix_fd( fd ), &vec, 1, cap, MSG_DONTWAIT );

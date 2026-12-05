@@ -683,7 +683,7 @@ NTSTATUS wow64_wine_spawnvp( void *args )
  * Fork and exec a new Unix binary, checking for errors.
  */
 static NTSTATUS fork_and_exec( OBJECT_ATTRIBUTES *attr, const char *unix_name, int unixdir,
-                               const RTL_USER_PROCESS_PARAMETERS *params, BOOL drop_group )
+                               const RTL_USER_PROCESS_PARAMETERS *params, BOOL drop_group, BOOL inherit_cap )
 {
     pid_t pid;
     int fd[2], stdin_fd = -1, stdout_fd = -1, cap;
@@ -707,7 +707,9 @@ static NTSTATUS fork_and_exec( OBJECT_ATTRIBUTES *attr, const char *unix_name, i
         isatty(1) && is_unix_console_handle( params->hStdOutput ))
         stdout_fd = 1;
 
-    cap = get_launch_capability();  /* WineExplorer B241 */
+    /* WineExplorer B241: a capability carries this process's token, so none for a program started with another token
+     * or another parent: its Wine programs are refused rather than run as this process */
+    cap = inherit_cap ? get_launch_capability() : -1;
     if (!(pid = fork()))  /* child */
     {
         if (!(pid = fork()))  /* grandchild */
@@ -902,7 +904,8 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     {
         /* a Unix program runs without the token; whether it keeps the system group: unix_child_drops_group */
         if (status == STATUS_INVALID_IMAGE_NOT_MZ && !is_protected &&
-            !fork_and_exec( &attr, unix_name, unixdir, params, unix_child_drops_group( parent, token ) ))
+            !fork_and_exec( &attr, unix_name, unixdir, params, unix_child_drops_group( parent, token ),
+                            !token && !parent ))
         {
             *process_handle_ptr = *thread_handle_ptr = 0;
             memset( info, 0, sizeof(*info) );

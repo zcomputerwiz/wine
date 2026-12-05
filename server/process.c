@@ -289,6 +289,7 @@ struct job
     int                  total_processes;   /* count of processes which have been assigned */
     unsigned int         limit_flags;       /* limit flags */
     int                  terminating;       /* job is terminating */
+    int                  terminated;        /* B241: TerminateJobObject ran: launch capabilities admit no more into it */
     struct completion   *completion_port;   /* associated completion port */
     apc_param_t          completion_key;    /* key to send with completion messages */
     struct job          *parent;
@@ -422,6 +423,16 @@ void process_join_job( struct process *process, struct object *job )
     add_job_process( (struct job *)job, process );  /* a new process has no job yet: this cannot fail */
 }
 
+/* B241 R2: a job that is being or has been terminated (it, or a job above it): no admission joins it */
+int process_job_ended( struct object *obj )
+{
+    struct job *job;
+
+    for (job = (struct job *)obj; job; job = job->parent)
+        if (job->terminating || job->terminated) return 1;
+    return 0;
+}
+
 static void release_job_process( struct process *process )
 {
     struct job *job = process->job;
@@ -456,6 +467,7 @@ static void terminate_job( struct job *job, int exit_code )
     }
 
     job->terminating = 1;
+    job->terminated = 1;
     LIST_FOR_EACH_ENTRY_SAFE( process, next_process, &job->process_list, struct process, job_entry )
     {
         assert( process->job == job );
@@ -980,6 +992,23 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
         process->handles = alloc_handle_table( process, 0 );
         process->token = (struct token *)grab_object( token );
         process->affinity = ~0;
+    }
+    else if (!parent && session0_server && session0_dev_mode())
+    {
+        /* B241 R3: development mode (WEX_SESSION0_DEV=1, which already trusts any peer of session 0's uid) admits a
+         * master socket connection as before, as LocalSystem, so that the lab scripts drive it with plain wine */
+        struct ucred cred = { -1, -1, -1 };
+        socklen_t len = sizeof(cred);
+        getsockopt( fd, SOL_SOCKET, SO_PEERCRED, &cred, &len );  /* for the log only */
+        process->handles = alloc_handle_table( process, 0 );
+        process->token = token_create_service( SERVICE_ACCOUNT_SYSTEM, default_session_id );
+        if (process->token && !token_protect_system( process->token, 0 ))  /* R7: as a system process's */
+        {
+            release_object( process->token );
+            process->token = NULL;
+        }
+        process->affinity = ~0;
+        fprintf( stderr, "session0: development mode: pid %d admitted without a launch capability\n", (int)cred.pid );
     }
     else if (!parent && session0_server)
     {

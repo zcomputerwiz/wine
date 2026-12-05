@@ -198,6 +198,15 @@ static void launch_cap_poll_event( struct fd *fd, int event )
                  (unsigned int)cred.uid );
         return;
     }
+    if (cap->job && process_job_ended( cap->job ))
+    {
+        /* R2: the issuer's job was terminated; a script still running admits nothing more into it */
+        fprintf( stderr, "session0: a connection through a launch capability of process %04x refused: its job was "
+                 "terminated (pid %d uid %u)\n", cap->issuer, (int)cred.pid, (unsigned int)cred.uid );
+        close( client );
+        launch_cap_end( cap );
+        return;
+    }
     fcntl( client, F_SETFL, O_NONBLOCK );
     /* a separate admission: its own process object and its own copy of the token taken at issue time */
     if (!(token = token_duplicate( cap->token, TRUE, SecurityAnonymous, NULL, NULL, 0, NULL, 0, 0 )))
