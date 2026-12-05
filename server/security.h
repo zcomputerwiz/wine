@@ -112,6 +112,10 @@ extern data_size_t token_describe( struct token *token, void *data, data_size_t 
 extern struct token *token_create_described( const void *data, data_size_t size );
 extern int token_can_act( const struct token *token );
 extern void token_set_link_bound( struct token *token, unsigned int session );
+extern struct token *token_create_session_user( const unsigned int subauth[5], int administrator,
+                                                const unsigned int *rids, unsigned int rid_count, unsigned int session_id );
+extern unsigned int token_launch_session( struct token *token );
+extern int token_launch_unchanged( struct token *token );
 extern int token_is_link_bound( struct token *token );
 /* WineExplorer: link-bound tokens (session0.c's link_bound_token) */
 #define LINK_POLICY_ADMIN  1   /* session 0's record: the account is an administrator */
@@ -190,6 +194,7 @@ extern unsigned int pipe_client_request( struct object *obj, unsigned int access
 extern const struct luid SeAssignPrimaryTokenPrivilege;
 extern const struct luid SeTcbPrivilege;
 extern int token_has_privilege( struct token *token, struct luid priv );
+extern int token_holds_privilege( struct token *token, struct luid priv );
 extern unsigned int sd_check_new_object( struct token *token, const struct security_descriptor *sd );
 extern unsigned int token_check_assign_primary( struct token *token );
 struct fd;

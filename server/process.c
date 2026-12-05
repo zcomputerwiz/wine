@@ -289,6 +289,7 @@ struct job
     int                  total_processes;   /* count of processes which have been assigned */
     unsigned int         limit_flags;       /* limit flags */
     int                  terminating;       /* job is terminating */
+    int                  terminated;        /* B241: TerminateJobObject ran: launch capabilities admit no more into it */
     struct completion   *completion_port;   /* associated completion port */
     apc_param_t          completion_key;    /* key to send with completion messages */
     struct job          *parent;
@@ -416,6 +417,22 @@ static void add_job_process( struct job *job, struct process *process )
 }
 
 /* called when a process has terminated, allow one additional process */
+/* B241: a program admitted through a launch capability joins the issuer's job, as the issuer's child would */
+void process_join_job( struct process *process, struct object *job )
+{
+    add_job_process( (struct job *)job, process );  /* a new process has no job yet: this cannot fail */
+}
+
+/* B241 R2: a job that is being or has been terminated (it, or a job above it): no admission joins it */
+int process_job_ended( struct object *obj )
+{
+    struct job *job;
+
+    for (job = (struct job *)obj; job; job = job->parent)
+        if (job->terminating || job->terminated) return 1;
+    return 0;
+}
+
 static void release_job_process( struct process *process )
 {
     struct job *job = process->job;
@@ -450,6 +467,7 @@ static void terminate_job( struct job *job, int exit_code )
     }
 
     job->terminating = 1;
+    job->terminated = 1;
     LIST_FOR_EACH_ENTRY_SAFE( process, next_process, &job->process_list, struct process, job_entry )
     {
         assert( process->job == job );
@@ -509,6 +527,7 @@ static bool job_init( struct object *obj, const void *init_data )
     job->total_processes = 0;
     job->limit_flags = 0;
     job->terminating = 0;
+    job->terminated = 0;
     job->completion_port = NULL;
     job->completion_key = 0;
     job->parent = NULL;
@@ -794,6 +813,42 @@ static void start_sigkill_timer( struct process *process )
         process_died( process );
 }
 
+/* B216 step 2, the review's N1: handles do not cross servers, so a launch that asks for its own standard handles
+ * (STARTF_USESTDHANDLES: a service reading the child's output through a pipe) or passes an explicit handle list is
+ * refused (STATUS_NOT_SUPPORTED, visible), never started without them. Inherited handles (bInheritHandles) are not
+ * passed either; the child gets its own console or none, as CREATE_NEW_CONSOLE / CREATE_NO_WINDOW give. */
+static int wex_launch_handles_refused( const struct startup_info_data *data, data_size_t handles_size )
+{
+    return handles_size || (data->flags & 0x100 /* STARTF_USESTDHANDLES */);
+}
+
+/* B216 step 2 (session0_xlaunch.c): end a launch's process that never ran (A1, or session 0's epoch ended) */
+void end_launch_process( struct process *process )
+{
+    if (process->running_threads) terminate_process( process, NULL, STATUS_CANCELLED );
+}
+
+/* the token of the session's first program (the user's logon token, as the user's own programs have it): also what
+ * the session's service manager starts a launch of session 0's with (B216 step 2, C3); NULL on failure */
+struct token *session_logon_token(void)
+{
+    struct token *token = token_create_first_interactive( default_session_id );
+
+    /* the registry is loaded before the first client connects, so the helper setting is known here */
+    if (token && elevation_enforced())
+    {
+        /* Safe Mode, as Windows: User Account Control does not run, an administrator's token is not split and
+         * is the full one (docs/SAFE_MODE_ELEVATED_DESKTOP.md); a standard user's is the standard token */
+        if (user_is_administrator() && sysrun_safe_boot()) token_make_full( token );
+        else
+        {
+            token_make_filtered( token );
+            if (!user_is_administrator()) token_make_standard( token );
+        }
+    }
+    return token;
+}
+
 /* create a new process */
 /* if the function fails the fd is closed */
 struct process *create_process( int fd, struct process *parent, unsigned int flags,
@@ -931,10 +986,21 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
         process->token = token ? (struct token *)grab_object( token ) : NULL;
         process->affinity = ~0;
     }
-    else if (!parent && session0_server)
+    else if (!parent && (flags & WEX_CREATE_LAUNCH_CAP) && session0_server && token)
     {
-        /* WineExplorer T5.4: session 0's own programs are its services and the system's tools, as on Windows: they
-         * run as LocalSystem. Only session 0's account starts programs here */
+        /* B241: a Unix program admitted through a launch capability, with its own copy of the capability's token
+         * (the issuer's, or LocalSystem for root's: session0_launchcap.c) */
+        process->handles = alloc_handle_table( process, 0 );
+        process->token = (struct token *)grab_object( token );
+        process->affinity = ~0;
+    }
+    else if (!parent && session0_server && session0_dev_mode())
+    {
+        /* B241 R3: development mode (WEX_SESSION0_DEV=1, which already trusts any peer of session 0's uid) admits a
+         * master socket connection as before, as LocalSystem, so that the lab scripts drive it with plain wine */
+        struct ucred cred = { -1, -1, -1 };
+        socklen_t len = sizeof(cred);
+        getsockopt( fd, SOL_SOCKET, SO_PEERCRED, &cred, &len );  /* for the log only */
         process->handles = alloc_handle_table( process, 0 );
         process->token = token_create_service( SERVICE_ACCOUNT_SYSTEM, default_session_id );
         if (process->token && !token_protect_system( process->token, 0 ))  /* R7: as a system process's */
@@ -943,23 +1009,25 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
             process->token = NULL;
         }
         process->affinity = ~0;
+        fprintf( stderr, "session0: development mode: pid %d admitted without a launch capability\n", (int)cred.pid );
+    }
+    else if (!parent && session0_server)
+    {
+        /* B241: a program that connected to session 0's master socket. It used to become LocalSystem whoever started
+         * it (a LocalService script's "wine x" ran x as SYSTEM); it is refused now, never given a lesser token:
+         * session 0's programs come through new_process, a launch capability or wex-s0-run */
+        struct ucred cred = { -1, -1, -1 };
+        socklen_t len = sizeof(cred);
+        getsockopt( fd, SOL_SOCKET, SO_PEERCRED, &cred, &len );  /* for the log only: nothing is decided on it */
+        fprintf( stderr, "session0: a program connected to the master socket without a launch capability (pid %d, "
+                 "uid %d): refused\n", (int)cred.pid, (int)cred.uid );
+        set_error( STATUS_ACCESS_DENIED );
+        goto error;
     }
     else if (!parent)
     {
         process->handles = alloc_handle_table( process, 0 );
-        process->token = token_create_first_interactive( default_session_id );
-        /* the registry is loaded before the first client connects, so the helper setting is known here */
-        if (process->token && elevation_enforced())
-        {
-            /* Safe Mode, as Windows: User Account Control does not run, an administrator's token is not split and
-             * is the full one (docs/SAFE_MODE_ELEVATED_DESKTOP.md); a standard user's is the standard token */
-            if (user_is_administrator() && sysrun_safe_boot()) token_make_full( process->token );
-            else
-            {
-                token_make_filtered( process->token );
-                if (!user_is_administrator()) token_make_standard( process->token );
-            }
-        }
+        process->token = session_logon_token();
         process->affinity = ~0;
     }
     else
@@ -1183,7 +1251,8 @@ struct process *get_process_from_handle( obj_handle_t handle, unsigned int acces
 
     /* WineExplorer X3: a session's process opened by session 0 serves only its own requests (M3) */
     if (!process && get_error() == STATUS_OBJECT_TYPE_MISMATCH && x_is_remote_process_handle( handle ))
-        set_error( STATUS_NOT_SUPPORTED );
+        /* B216 step 2: a launch's stand-in (waits and limited queries only, section 6) refuses the rest */
+        set_error( x_is_launch_process_handle( handle ) ? STATUS_ACCESS_DENIED : STATUS_NOT_SUPPORTED );
     return process;
 }
 
@@ -1478,6 +1547,8 @@ DECL_HANDLER(new_process)
     struct job *job;
     int isolate = 0, dialog = 0;
     struct object *dialog_objs[4] = { NULL };
+    char *wex_env = NULL;
+    data_size_t wex_env_size = 0;
 
     if (socket_fd == -1)
     {
@@ -1654,6 +1725,29 @@ DECL_HANDLER(new_process)
         close( socket_fd );
         goto done;
     }
+    /* WineExplorer B216 step 2 (docs/SESSION0_USER_LAUNCH.md): session 0's token for a linked session's user makes
+     * this a launch in that session, not a process here; its own checks (C4) replace the stock one below */
+    if (token && session0_server && token_launch_session( token ))
+    {
+        close( socket_fd );
+        if (req->debug) set_error( STATUS_ACCESS_DENIED );
+        else if (wex_launch_handles_refused( info->data, req->handles_size ))
+            set_error( STATUS_NOT_SUPPORTED );  /* N1: no handle crosses servers; refused, not dropped */
+        else if (!token_launch_unchanged( token ))
+            set_error( STATUS_ACCESS_DENIED );  /* N2: a restricted or adjusted copy; its restrictions would be lost */
+        else x_launch_start( token, token_launch_session( token ), info->data, req->wex_launch, req->wex_file_id,
+                             req->wex_file_size, req->wex_file_dev, &reply->handle );
+        goto done;
+    }
+    /* WineExplorer B216 step 2: the session's launcher starts a queued launch; its child gets the session's view (the
+     * user server's prefix and Unix variables), checked and given by this server only */
+    if ((req->wex_launch & WEX_LAUNCH_SESSION_CHILD) &&
+        !(wex_env_size = x_launch_child_env( req->wex_launch_id, req->wex_file_id, req->wex_file_dev,
+                                             req->wex_file_size, &wex_env )))
+    {
+        close( socket_fd );
+        goto done;
+    }
     if (token && (status = token_check_assign_primary( token )))
     {
         close( socket_fd );
@@ -1778,8 +1872,16 @@ DECL_HANDLER(new_process)
     reply->handle = alloc_handle_no_access_check( current->process, process, req->access, params.attr );
     /* decided on the new process's own token, after the inheritance or the conversion of an impersonation token */
     reply->keep_group = token_keeps_system_group( process->token );
+    if (wex_env && reply->handle)
+    {
+        /* R3: the child is its launch's, the only one (x_launch_child_env refused a second); R1: it fits (checked) */
+        x_launch_child_created( req->wex_launch_id, process );
+        set_reply_data_ptr( wex_env, wex_env_size );
+        wex_env = NULL;
+    }
 
  done:
+    free( wex_env );
     for (i = 0; i < ARRAY_SIZE(dialog_objs); i++) if (dialog_objs[i]) release_object( dialog_objs[i] );
     if (process) release_object( process );
     if (debug_obj) release_object( debug_obj );
@@ -2443,6 +2545,14 @@ DECL_HANDLER(assign_job)
 
     if (!job) return;
 
+    /* WineExplorer B216 step 2: a process of another server cannot join a job here (jobs across servers are not
+     * served, docs/SESSION0_USER_LAUNCH.md, section 6) */
+    if (x_is_remote_handle( req->process ))
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        release_object( job );
+        return;
+    }
     if ((process = get_process_from_handle( req->process, PROCESS_SET_QUOTA | PROCESS_TERMINATE )))
     {
         if (!process->running_threads) set_error( STATUS_PROCESS_IS_TERMINATING );

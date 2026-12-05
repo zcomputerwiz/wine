@@ -26,6 +26,12 @@
 
 /* create_process flag: a registry-only client of session 0, with the given token */
 #define WEX_CREATE_REGISTRY_CLIENT 0x80000000
+/* create_process flag (B241): a program admitted through a launch capability, with the given token */
+#define WEX_CREATE_LAUNCH_CAP      0x40000000
+
+/* session0_launchcap.c (B241): root's LocalSystem capability (one-use, or for a Unix program of root's and its
+ * descendants); the client's end, or -1 with the error set */
+extern int launch_cap_for_root( int one_use );
 
 /* change notifications pending for one program: its relay in its own server, and session 0 for its client */
 #define SESSION0_MAX_COOKIES 4096
@@ -99,6 +105,18 @@ extern int x_open_remote_process( process_id_t pid, unsigned int access, unsigne
                                   obj_handle_t *handle );
 extern struct x_rproc *x_remote_process_from_handle( obj_handle_t handle, unsigned int access, int *remote );
 extern int x_is_remote_process_handle( obj_handle_t handle );
+/* B216 step 2 (session0_xproc.c): a process a service starts in a linked session */
+struct token;
+struct startup_info_data;
+extern int x_launch_start( struct token *token, unsigned int session, const struct startup_info_data *data,
+                           unsigned int flags, file_pos_t file_id, file_pos_t file_size, file_pos_t file_dev,
+                           obj_handle_t *handle );
+extern int x_remote_thread_resume( obj_handle_t handle, unsigned int *prev );
+extern int x_is_remote_handle( obj_handle_t handle );
+extern int x_is_launch_process_handle( obj_handle_t handle );
+extern data_size_t x_launch_child_env( unsigned int id, file_pos_t file_id, file_pos_t file_dev, file_pos_t file_size,
+                                       char **out );
+extern void x_launch_child_created( unsigned int id, struct process *process );
 extern void x_remote_process_info( struct x_rproc *rproc, struct get_process_info_reply *reply );
 extern const WCHAR *x_remote_process_image( struct x_rproc *rproc, data_size_t *len );
 /* WineExplorer H1: wex_accounts.c */

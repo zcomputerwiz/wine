@@ -2002,6 +2002,8 @@ int __cdecl main(int argc, char *argv[])
         return err;
     if ((err = RPC_Init()) == ERROR_SUCCESS)
     {
+        /* WineExplorer B216 step 2: a session's own service manager starts what session 0's services launch here */
+        if (forward_mode && system_role) start_launch_collector();
         scmdatabase_autostart_services(active_database);
         process_monitor_thread = CreateThread(NULL, 0, process_monitor_thread_proc, NULL, 0, NULL);
         SetEvent(started_event);

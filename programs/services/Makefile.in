@@ -7,6 +7,7 @@ EXTRAIDLFLAGS = --prefix-client=s0_
 
 SOURCES = \
 	forward.c \
+	launch.c \
 	rpc.c \
 	services.c \
 	svcctl.idl \

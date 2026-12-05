@@ -45,6 +45,8 @@ SOURCES = \
 	sock.c \
 	session0.c \
 	session0_x.c \
+	session0_launchcap.c \
+	session0_xlaunch.c \
 	session0_xproc.c \
 	session0_xsection.c \
 	session0_xsync.c \

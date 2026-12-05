@@ -359,11 +359,7 @@ error:
 }
 
 /* pid of the process a pidfd refers to, -1 if it has exited or fd is not a pidfd */
-#ifdef WEX_E1S6_TRANSPORT_TEST
-int pidfd_pid( int pidfd )
-#else
-static int pidfd_pid( int pidfd )
-#endif
+int pidfd_pid( int pidfd )  /* also B241's launch capabilities */
 {
     char path[64], line[128];
     FILE *f;

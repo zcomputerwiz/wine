@@ -114,7 +114,8 @@ struct process
     struct process      *wex_creator;        /* E1-S18e R8: the verified broker that created this dialog (retained) */
     struct object       *wex_protected[4];   /* the dialog's two pipes, both ends, protected with it */
     struct list          wex_dialog_entry;   /* entry in the protected dialog list */
-    int                  wex_pin_pidfd;      /* kernel pin from the dialog loader's first fd transfer, else -1 */
+    int                  wex_pin_pidfd;      /* kernel pin from the dialog loader's first fd transfer, or the launch
+                                                capability's admission (B241), else -1 */
     int                  wex_pin_pid;        /* SCM_CREDENTIALS pid and uid of that transfer */
     unsigned int         wex_pin_uid;
     unsigned int         wex_registry_client:1; /* system tier: a registry-only client of session 0 */
@@ -140,13 +141,17 @@ extern int process_e1s_profile_busy( const struct sid * );
 extern int wex_handle_allowed( struct process *dst, struct object *obj );
 extern int any_process( int (*cb)(struct process *, void *), void *user );
 extern unsigned int process_e1s_profile_committable( struct process * );
+extern int pidfd_pid( int pidfd );
+extern void process_join_job( struct process *process, struct object *job );  /* B241 */
+extern int process_job_ended( struct object *job );  /* B241 R2 */
 #ifdef WEX_E1S6_TRANSPORT_TEST
 extern int wex_dialog_pass_credentials( int fd );
-extern int pidfd_pid( int pidfd );
 extern int process_pin_matches( struct process *process );
 extern int process_unstarted_suspended( struct process *process );
 #endif
 extern void *get_ptid_entry( unsigned int id );
+extern struct token *session_logon_token(void);
+extern void end_launch_process( struct process *process );
 extern struct process *create_process( int fd, struct process *parent, unsigned int flags,
                                        const struct startup_info_data *info,
                                        const struct security_descriptor *sd, const obj_handle_t *handles,

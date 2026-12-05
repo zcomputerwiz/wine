@@ -1120,11 +1120,13 @@ static void session0_listen_event( struct fd *fd, int event )
     struct session0_socket *link;
     struct ucred cred;
     socklen_t len = sizeof(cred);
-    int client;
+    int client, trusted = 0;
 
     if (!(event & POLLIN)) return;
     if ((client = accept4( get_unix_fd( fd ), NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC )) == -1) return;
-    if (getsockopt( client, SOL_SOCKET, SO_PEERCRED, &cred, &len ) || !peer_trusted( client, &cred ) ||
+    /* B241: root's link is kept untrusted, for its one request (WEX_SESSION0_ROOT_LAUNCH, wex-s0-run) */
+    if (getsockopt( client, SOL_SOCKET, SO_PEERCRED, &cred, &len ) ||
+        (!(trusted = peer_trusted( client, &cred )) && !(session0_server && cred.uid == 0)) ||
         pending_links >= SESSION0_MAX_PENDING)
     {
         if (pending_links >= SESSION0_MAX_PENDING) reply.status = STATUS_INSUFFICIENT_RESOURCES;
@@ -1138,7 +1140,7 @@ static void session0_listen_event( struct fd *fd, int event )
         return;
     }
     init_link( link );
-    link->trusted = 1;
+    link->trusted = trusted;
     link->pending = 1;
     link->peer_uid = cred.uid;
     link->peer_pid = cred.pid;
@@ -1466,11 +1468,43 @@ static void session0_link_event( struct fd *fd, int event )
                                           (hdr->type == WEX_SESSION0_PIPE ? 3 * sizeof(unsigned int) : 0) !=
                                           n - sizeof(*hdr) - hdr->desc_size)) ||
         (hdr->type != WEX_SESSION0_CHANNEL && hdr->type != WEX_SESSION0_USER_HIVE &&
-         hdr->type != WEX_SESSION0_SESSION_ID && hdr->type != WEX_SESSION0_BLOCK && !is_pipe_request( hdr->type )) ||
+         hdr->type != WEX_SESSION0_SESSION_ID && hdr->type != WEX_SESSION0_BLOCK && !is_pipe_request( hdr->type ) &&
+         hdr->type != WEX_SESSION0_ROOT_LAUNCH) ||
+        (hdr->type == WEX_SESSION0_ROOT_LAUNCH && (channel != -1 || hdr->desc_size || hdr->launch_use > WEX_LAUNCH_MULTI_USE)) ||
         ((hdr->type == WEX_SESSION0_CHANNEL || hdr->type == WEX_SESSION0_PIPE) && channel == -1) ||
         ((hdr->type == WEX_SESSION0_PIPE_WAIT || hdr->type == WEX_SESSION0_BLOCK) && channel != -1) ||
         (hdr->type == WEX_SESSION0_BLOCK && hdr->desc_size))
         reply.status = STATUS_INVALID_PARAMETER;
+    else if (hdr->type == WEX_SESSION0_ROOT_LAUNCH)
+    {
+        /* B241, wex-s0-run: root's one-use LocalSystem launch capability. Root only (the connection's credentials,
+         * taken at accept): session 0's account and everyone else get 5, as they get from the master socket */
+        struct iovec vec = { &reply, sizeof(reply) };
+        int cap = -1;
+
+        if (!session0_server || link->peer_uid != 0)
+        {
+            fprintf( stderr, "session0: a root launch asked by pid %d uid %u: refused (root only)\n",
+                     (int)link->peer_pid, (unsigned int)link->peer_uid );
+            reply.status = STATUS_ACCESS_DENIED;
+        }
+        else if ((cap = launch_cap_for_root( hdr->launch_use == WEX_LAUNCH_ONE_USE )) == -1)
+        {
+            reply.status = get_error() ? get_error() : STATUS_NO_MEMORY;
+            clear_error();
+        }
+        else
+        {
+            reply.status = STATUS_SUCCESS;
+            fprintf( stderr, "session0: a %s root launch capability to pid %d\n",
+                     hdr->launch_use == WEX_LAUNCH_MULTI_USE ? "multi-use" : "one-use", (int)link->peer_pid );
+        }
+        free( buf );
+        link_send( get_unix_fd( fd ), &vec, 1, cap, MSG_DONTWAIT );
+        if (cap != -1) close( cap );
+        release_object( link );  /* one message per link */
+        return;
+    }
     else if (!link->trusted)
         reply.status = STATUS_ACCESS_DENIED;
     else if (hdr->type == WEX_SESSION0_SESSION_ID)
@@ -2180,6 +2214,79 @@ DECL_HANDLER(get_session0_use)
 {
     reply->client = session0_client;
     reply->server = session0_server;
+}
+
+/* B216: the users' sessions linked to session 0, for its own programs (WTSEnumerateSessions in a service); a session's
+ * program gets nothing, as a standard user on Windows cannot see other sessions' logon details through this either */
+DECL_HANDLER(get_session0_sessions)
+{
+    struct session0_socket *link;
+    unsigned int count = 0, *data, *p;
+
+    if (!session0_server || current->process->session_id)
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        return;
+    }
+    LIST_FOR_EACH_ENTRY( link, &session_links, struct session0_socket, entry ) count++;
+    reply->count = count;   /* the caller retries with room for this many */
+    if (!count) return;
+    if (3 * count * sizeof(*data) > get_reply_max_size())
+    {
+        set_error( STATUS_BUFFER_TOO_SMALL );
+        return;
+    }
+    if (!(data = set_reply_data_size( 3 * count * sizeof(*data) ))) return;
+    p = data;
+    LIST_FOR_EACH_ENTRY( link, &session_links, struct session0_socket, entry )
+    {
+        *p++ = link->session_id;
+        *p++ = link->peer_uid;
+        *p++ = link->peer_pid;
+    }
+}
+
+/* B216 step 2 (docs/SESSION0_USER_LAUNCH.md): WTSQueryUserToken in session 0. Only a caller of session 0 holding
+ * SeTcbPrivilege (C4: held, enabled or not; tokens bound to a session only) gets the user's limited token, built
+ * from session 0's own records (token_create_session_user, condition (i)), never from the user's server. A session
+ * that is not linked, or an account without a record, gives STATUS_NO_TOKEN (1008), Windows' answer for a session
+ * without a logged-on user. */
+DECL_HANDLER(get_session_user_token)
+{
+    struct session0_socket *link, *found = NULL;
+    struct wex_account account;
+    struct token *token;
+    unsigned int subauth[5], dsub[5], count = 0;
+    uint32_t rids[32];
+
+    if (!session0_server || current->process->session_id)
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        return;
+    }
+    if (!token_holds_privilege( current->process->token, SeTcbPrivilege ))
+    {
+        set_error( STATUS_PRIVILEGE_NOT_HELD );
+        return;
+    }
+    LIST_FOR_EACH_ENTRY( link, &session_links, struct session0_socket, entry )
+        if (link->session_id == req->session && req->session) { found = link; break; }
+    if (!found || !accounts_own_sid( found->peer_uid, subauth ))
+    {
+        set_error( STATUS_NO_TOKEN );
+        return;
+    }
+    if (accounts_own_domain( found->peer_uid, dsub, rids, ARRAY_SIZE(rids), &count ))
+        memcpy( subauth, dsub, sizeof(subauth) );  /* a domain account: its domain SID and recorded groups */
+    else count = 0;
+    if (lookup_account( NULL, found->peer_uid, WEX_ACCOUNT_MAP_V1, &account ) != WEX_ACCOUNT_OK)
+        memset( &account, 0, sizeof(account) );
+    if (!(token = token_create_session_user( subauth, account.administrator, (const unsigned int *)rids, count,
+                                             found->session_id ))) return;
+    reply->token = alloc_handle( current->process, token, req->access ? req->access : TOKEN_ALL_ACCESS, 0 );
+    release_object( token );
+    fprintf( stderr, "session0: session %u's user token (uid %u) to process %04x\n", found->session_id,
+             (unsigned int)found->peer_uid, current->process->id );
 }
 
 /* a registry channel to session 0 for the calling program, with its primary token */
