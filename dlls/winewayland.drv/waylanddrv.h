@@ -275,6 +275,9 @@ struct wayland_client_surface
     struct wl_surface *wl_surface;
     struct wl_subsurface *wl_subsurface;
     struct wex_render_surface_v1 *wex_render_surface;
+    BOOL had_subsurface;                     /* wl_surface has the wl_subsurface role, for good */
+    struct wl_surface *wex_render_holder;    /* then it gets the render role, wl_surface its subsurface */
+    struct wl_subsurface *wex_render_inner;
     char wex_render_parent[33];
     RECT wex_render_rect;
     struct wp_viewport *wp_viewport;

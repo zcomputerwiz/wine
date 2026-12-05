@@ -1408,6 +1408,10 @@ static void wayland_client_surface_destroy(struct client_surface *client)
         wl_subsurface_destroy(surface->wl_subsurface);
     if (surface->wex_render_surface)
         wex_render_surface_v1_destroy(surface->wex_render_surface);
+    if (surface->wex_render_inner)
+        wl_subsurface_destroy(surface->wex_render_inner);
+    if (surface->wex_render_holder)
+        wl_surface_destroy(surface->wex_render_holder);
     if (surface->wl_surface)
         wl_surface_destroy(surface->wl_surface);
 }
@@ -1571,6 +1575,37 @@ err:
     return NULL;
 }
 
+static const struct wl_buffer_listener dummy_buffer_listener;
+
+/* A transparent 1x1 surface holding the client surface as a desynchronized subsurface at its origin. The compositor
+ * maps a surface only with a buffer; the client surface's contents and viewport stay its own. */
+static struct wl_surface *wayland_client_surface_create_holder(struct wayland_client_surface *client)
+{
+    struct wayland_shm_buffer *buffer;
+    struct wl_region *empty_region;
+
+    if (client->wex_render_holder) return client->wex_render_holder;
+
+    TRACE("hwnd %p moved from an in-process to a foreign parent, holding its surface\n", client->client.hwnd);
+    if (!(client->wex_render_holder = wl_compositor_create_surface(process_wayland.wl_compositor))) return NULL;
+    if ((empty_region = wl_compositor_create_region(process_wayland.wl_compositor)))
+    {
+        wl_surface_set_input_region(client->wex_render_holder, empty_region);
+        wl_region_destroy(empty_region);
+    }
+    if ((buffer = wayland_shm_buffer_create(1, 1, WL_SHM_FORMAT_ARGB8888)))
+    {
+        wl_buffer_add_listener(buffer->wl_buffer, &dummy_buffer_listener, buffer);
+        wl_surface_attach(client->wex_render_holder, buffer->wl_buffer, 0, 0);
+        wl_surface_damage_buffer(client->wex_render_holder, 0, 0, 1, 1);
+    }
+    if ((client->wex_render_inner = wl_subcompositor_get_subsurface(process_wayland.wl_subcompositor,
+                                                                    client->wl_surface, client->wex_render_holder)))
+        wl_subsurface_set_desync(client->wex_render_inner);
+    wl_surface_commit(client->wex_render_holder);
+    return client->wex_render_holder;
+}
+
 void wayland_client_surface_attach(struct wayland_client_surface *client, HWND toplevel, const RECT *rect)
 {
     struct wayland_win_data *toplevel_data;
@@ -1607,8 +1642,20 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
             return wayland_client_surface_attach(client, NULL, NULL);
         if (!wayland_wex_get_render_parent(toplevel, handle, &scale) || !rect)
             return wayland_client_surface_attach(client, NULL, NULL);
+        if (client->wl_subsurface)
+        {
+            wl_subsurface_destroy(client->wl_subsurface);
+            client->wl_subsurface = NULL;
+        }
         if (!client->wex_render_surface)
-            client->wex_render_surface = wex_window_manager_v1_get_render_surface(process_wayland.wex_manager, client->wl_surface);
+        {
+            struct wl_surface *role_surface = client->wl_surface;
+            /* A role is permanent: a surface that was a subsurface (its window was in this process) cannot become a
+             * render surface, and EGL and Vulkan keep it. Give the render role to a holder instead. */
+            if (client->had_subsurface && !(role_surface = wayland_client_surface_create_holder(client)))
+                return wayland_client_surface_attach(client, NULL, NULL);
+            client->wex_render_surface = wex_window_manager_v1_get_render_surface(process_wayland.wex_manager, role_surface);
+        }
         logical.left = round(rect->left / scale); logical.top = round(rect->top / scale);
         logical.right = round(rect->right / scale); logical.bottom = round(rect->bottom / scale);
         if (IsRectEmpty(&logical)) return wayland_client_surface_attach(client, NULL, NULL);
@@ -1640,6 +1687,7 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
                                             client->wl_surface,
                                             surface->wl_surface);
         if (!client->wl_subsurface) goto done;
+        client->had_subsurface = TRUE;
 
         /* Present contents independently of the parent surface. */
         wl_subsurface_set_desync(client->wl_subsurface);
