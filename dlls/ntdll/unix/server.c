@@ -1653,9 +1653,17 @@ static int connect_launch_capability( const char *env )
     struct msghdr msg;
     struct cmsghdr *cmsg;
     struct stat st;
-    int cap = atoi( env ), sv[2], enable = 1;
+    int cap = atoi( env ), sv[2], enable = 1, type = 0, domain = 0;
+    socklen_t len = sizeof(type), dlen = sizeof(domain);
 
-    if (cap <= 2 || fstat( cap, &st ) == -1 || !S_ISSOCK( st.st_mode ))
+    /* the number may have been closed and reused since (a script's "exec N>&-"): only session 0's end of a
+     * capability, a local SEQPACKET socket, is one, and sending on it never blocks */
+    if (cap <= 2 || fstat( cap, &st ) == -1 || !S_ISSOCK( st.st_mode ) ||
+        getsockopt( cap, SOL_SOCKET, SO_TYPE, &type, &len ) == -1 || type != SOCK_SEQPACKET
+#ifdef SO_DOMAIN
+        || getsockopt( cap, SOL_SOCKET, SO_DOMAIN, &domain, &dlen ) == -1 || domain != AF_UNIX
+#endif
+        )
         fatal_error( "WINE_S0_LAUNCH_FD=%s is not a launch capability\n", env );
     if (socketpair( AF_UNIX, SOCK_STREAM, 0, sv ) == -1) fatal_perror( "socketpair" );
 #ifdef SO_PASSCRED
@@ -1672,7 +1680,7 @@ static int connect_launch_capability( const char *env )
     cmsg->cmsg_level = SOL_SOCKET;
     cmsg->cmsg_type = SCM_RIGHTS;
     memcpy( CMSG_DATA( cmsg ), &sv[1], sizeof(int) );
-    if (sendmsg( cap, &msg, MSG_NOSIGNAL ) != 1)
+    if (sendmsg( cap, &msg, MSG_NOSIGNAL | MSG_DONTWAIT ) != 1)
         fatal_error( "session 0's launch capability (WINE_S0_LAUNCH_FD=%s) is gone: %s\n", env, strerror( errno ));
     close( sv[1] );
     close( cap );
