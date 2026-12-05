@@ -104,6 +104,7 @@ timeout_t server_start_time = 0;  /* time of server startup */
 sigset_t server_block_set;  /* signals to block during server calls */
 static int fd_socket = -1;  /* socket to exchange file descriptors with the server */
 static int initial_cwd = -1;
+static BOOL server_handshake;  /* B241: waiting for the first thread's fd; the server closing now is a refusal */
 BOOL started_suspended;      /* the main thread was suspended at init_process_done and has not run yet */
 static pid_t server_pid;
 pthread_mutex_t fd_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -1053,6 +1054,9 @@ int wine_server_receive_fd( obj_handle_t *handle )
         if (errno == EPIPE) break;
         server_protocol_perror("recvmsg");
     }
+    /* B241: closed before the first thread's fd: the server refused this process (session 0 refuses a program
+     * without a launch capability), which is a failure, not an exit */
+    if (server_handshake) fatal_error( "the wineserver refused this program's connection\n" );
     /* the server closed the connection; time to die... */
     abort_thread(0);
 }
@@ -1738,7 +1742,9 @@ void server_init_process( struct thread_data *data )
     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
 
     /* receive the first thread request fd on the main socket */
+    server_handshake = TRUE;
     data->request_fd = wine_server_receive_fd( &version );
+    server_handshake = FALSE;
 
 #ifdef SO_PASSCRED
     /* now that we hopefully received the server_pid, disable SO_PASSCRED */
