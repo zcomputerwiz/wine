@@ -986,8 +986,11 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
         /* B241: a program that connected to session 0's master socket. It used to become LocalSystem whoever started
          * it (a LocalService script's "wine x" ran x as SYSTEM); it is refused now, never given a lesser token:
          * session 0's programs come through new_process, a launch capability or wex-s0-run */
+        struct ucred cred = { -1, -1, -1 };
+        socklen_t len = sizeof(cred);
+        getsockopt( fd, SOL_SOCKET, SO_PEERCRED, &cred, &len );  /* for the log only: nothing is decided on it */
         fprintf( stderr, "session0: a program connected to the master socket without a launch capability (pid %d, "
-                 "uid %d): refused\n", (int)process->peer_pid, (int)process->peer_uid );
+                 "uid %d): refused\n", (int)cred.pid, (int)cred.uid );
         set_error( STATUS_ACCESS_DENIED );
         goto error;
     }
