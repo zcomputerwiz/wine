@@ -140,7 +140,7 @@ struct opengl_wow64_str
 #include "wine/gdi_driver.h"
 
 /* Wine internal opengl driver version, needs to be bumped upon opengl_funcs changes. */
-#define WINE_OPENGL_DRIVER_VERSION 41
+#define WINE_OPENGL_DRIVER_VERSION 42
 
 struct opengl_drawable;
 
@@ -280,6 +280,7 @@ struct opengl_drawable
     BOOL                                doublebuffer;   /* pixel format is double buffered */
     BOOL                                stereo;         /* pixel format is stereo buffered */
     BOOL                                srgb;           /* default framebuffer is SRGB */
+    BOOL                                cleared;        /* first back buffer cleared (win32u) */
     EGLSurface                          surface;        /* surface for EGL based drivers */
     GLuint                              read_fbo;       /* default read FBO name when emulating framebuffer */
     GLuint                              draw_fbo;       /* default draw FBO name when emulating framebuffer */

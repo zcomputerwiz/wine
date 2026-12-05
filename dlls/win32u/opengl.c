@@ -2806,6 +2806,23 @@ static struct opengl_drawable *get_updated_drawable( HDC hdc, int format, struct
     return get_window_unused_drawable( hwnd, format, FALSE );
 }
 
+/* A new window surface reads back black on Windows, while EGL leaves its first back buffer undefined (garbage on
+ * Mesa llvmpipe on Wayland): clear it once, from the internal context, so the client's GL state is untouched. */
+static void clear_new_drawable( struct opengl_context *context, struct opengl_drawable *drawable )
+{
+    const struct opengl_funcs *funcs = &display_funcs;
+
+    if (drawable->cleared) return;
+    drawable->cleared = TRUE;
+    if (!drawable->client || !drawable->surface || drawable->funcs == &framebuffer_surface_funcs) return;
+
+    if (!make_thread_context_current( context->root_context, drawable )) return;
+    funcs->p_glBindFramebuffer( GL_DRAW_FRAMEBUFFER, 0 );
+    funcs->p_glDrawBuffer( GL_BACK );  /* EGL window surfaces are double buffered, GL_FRONT is mapped to it */
+    funcs->p_glClear( GL_COLOR_BUFFER_BIT );
+    make_client_context_current();
+}
+
 static BOOL context_sync_drawables( struct opengl_context *context, HDC draw_hdc, HDC read_hdc )
 {
     struct opengl_drawable *new_draw, *new_read, *old_draw = NULL, *old_read = NULL;
@@ -2842,6 +2859,8 @@ static BOOL context_sync_drawables( struct opengl_context *context, HDC draw_hdc
 
         opengl_drawable_flush( context->read, context->read->interval, GL_FLUSH_ACTIVATE );
         opengl_drawable_flush( context->draw, context->draw->interval, GL_FLUSH_ACTIVATE );
+        clear_new_drawable( context, context->draw );
+        if (context->read != context->draw) clear_new_drawable( context, context->read );
     }
     else if (previous)
     {
