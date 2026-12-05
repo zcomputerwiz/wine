@@ -1313,23 +1313,34 @@ static UINT egldrv_init_pixel_formats( UINT *onscreen_count )
 {
     const struct opengl_funcs *funcs = &display_funcs;
     struct egl_platform *egl = &display_egl;
-    EGLConfig *configs;
-    EGLint i, j, render, count;
+    EGLConfig *configs, *all;
+    EGLint i, j, deep, render, r, g, b, a, count;
 
     funcs->p_eglGetConfigs( egl->display, NULL, 0, &count );
-    if (!(configs = malloc( count * sizeof(*configs) ))) return 0;
-    if (!funcs->p_eglGetConfigs( egl->display, configs, count, &count ) || !count)
+    if (!(all = malloc( count * sizeof(*all) ))) return 0;
+    if (!(configs = malloc( count * sizeof(*configs) )) ||
+        !funcs->p_eglGetConfigs( egl->display, all, count, &count ) || !count)
     {
         ERR( "Failed to get any configs from eglChooseConfig\n" );
         free( configs );
+        free( all );
         return 0;
     }
 
-    for (i = 0, j = 0; i < count; i++)
+    /* Deep color configs (more than 8 bits a channel) go last, as Windows drivers list them: ChoosePixelFormat
+     * takes the first format with enough color bits, and RGB10A2 has as many as RGBA8. */
+    for (deep = 0, j = 0; deep < 2; deep++) for (i = 0; i < count; i++)
     {
-        funcs->p_eglGetConfigAttrib( egl->display, configs[i], EGL_RENDERABLE_TYPE, &render );
-        if (render & EGL_OPENGL_BIT) configs[j++] = configs[i];
+        funcs->p_eglGetConfigAttrib( egl->display, all[i], EGL_RENDERABLE_TYPE, &render );
+        if (!(render & EGL_OPENGL_BIT)) continue;
+        r = g = b = a = 0;
+        funcs->p_eglGetConfigAttrib( egl->display, all[i], EGL_RED_SIZE, &r );
+        funcs->p_eglGetConfigAttrib( egl->display, all[i], EGL_GREEN_SIZE, &g );
+        funcs->p_eglGetConfigAttrib( egl->display, all[i], EGL_BLUE_SIZE, &b );
+        funcs->p_eglGetConfigAttrib( egl->display, all[i], EGL_ALPHA_SIZE, &a );
+        if ((max( max( r, g ), max( b, a ) ) > 8) == deep) configs[j++] = all[i];
     }
+    free( all );
     count = j;
 
     if (TRACE_ON(wgl)) for (i = 0; i < count; i++)

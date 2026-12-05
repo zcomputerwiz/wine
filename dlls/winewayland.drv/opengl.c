@@ -26,8 +26,12 @@
 
 #include <assert.h>
 #include <dlfcn.h>
+#include <errno.h>
+#include <limits.h>
+#include <poll.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "ntstatus.h"
 #include "waylanddrv.h"
@@ -50,6 +54,8 @@ struct wayland_gl_drawable
 {
     struct opengl_drawable base;
     struct wl_egl_window *wl_egl_window;
+    struct wl_event_queue *frame_queue;  /* the swap interval's frame callbacks */
+    struct wl_callback *frame;           /* the last swap's, until the compositor is done with it */
 };
 
 static struct wayland_gl_drawable *impl_from_opengl_drawable(struct opengl_drawable *base)
@@ -60,7 +66,76 @@ static struct wayland_gl_drawable *impl_from_opengl_drawable(struct opengl_drawa
 static void wayland_drawable_destroy(struct opengl_drawable *base)
 {
     struct wayland_gl_drawable *gl = impl_from_opengl_drawable(base);
+    if (gl->frame) wl_callback_destroy(gl->frame);
+    if (gl->frame_queue) wl_event_queue_destroy(gl->frame_queue);
     if (gl->wl_egl_window) wl_egl_window_destroy(gl->wl_egl_window);
+}
+
+static void frame_callback_done(void *data, struct wl_callback *callback, uint32_t time)
+{
+    struct wayland_gl_drawable *gl = data;
+    wl_callback_destroy(callback);
+    gl->frame = NULL;
+}
+
+static const struct wl_callback_listener frame_callback_listener = { frame_callback_done };
+
+/* The longest refresh period of the outputs, in ms: a visible surface gets its frame callback sooner. */
+static int frame_period_ms(void)
+{
+    struct wayland_output *output;
+    int period = 17;
+
+    pthread_mutex_lock(&process_wayland.output_mutex);
+    wl_list_for_each(output, &process_wayland.output_list, link)
+    {
+        int32_t refresh = output->current.current_mode ? output->current.current_mode->refresh : 0;
+        if (refresh > 0) period = max(period, (1000000 + refresh - 1) / refresh);
+    }
+    pthread_mutex_unlock(&process_wayland.output_mutex);
+    return period;
+}
+
+/* Wait for the last swap's frame callback, at most timeout ms: the compositor sends none for a surface it does not
+ * show (hidden, occluded, or not on an output), and SwapBuffers on Windows always returns. */
+static void wait_frame_callback(struct wayland_gl_drawable *gl, int timeout)
+{
+    struct wl_display *display = process_wayland.wl_display;
+    struct timespec now, end;
+    struct pollfd pfd = {.fd = wl_display_get_fd(display), .events = POLLIN};
+    int ret = 0;
+
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    end.tv_sec += timeout / 1000;
+    end.tv_nsec += (timeout % 1000) * 1000000;
+    if (end.tv_nsec >= 1000000000) { end.tv_sec++; end.tv_nsec -= 1000000000; }
+
+    while (gl->frame)
+    {
+        if (wl_display_prepare_read_queue(display, gl->frame_queue) == -1)
+        {
+            if (wl_display_dispatch_queue_pending(display, gl->frame_queue) == -1) break;
+            continue;
+        }
+        wl_display_flush(display);
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        timeout = (end.tv_sec - now.tv_sec) * 1000 + (end.tv_nsec - now.tv_nsec) / 1000000;
+        if (timeout <= 0 || (ret = poll(&pfd, 1, timeout)) <= 0)
+        {
+            wl_display_cancel_read(display);
+            if (timeout > 0 && ret < 0 && errno == EINTR) continue;
+            break;
+        }
+        if (wl_display_read_events(display) == -1) break;
+        if (wl_display_dispatch_queue_pending(display, gl->frame_queue) == -1) break;
+    }
+
+    if (gl->frame)
+    {
+        TRACE("drawable %s: no frame callback within the swap interval\n", debugstr_opengl_drawable(&gl->base));
+        wl_callback_destroy(gl->frame);
+        gl->frame = NULL;
+    }
 }
 
 static EGLConfig egl_config_for_format(int format)
@@ -133,7 +208,9 @@ static void wayland_drawable_flush(struct opengl_drawable *base, UINT flags)
 
     TRACE("drawable %s, flags %#x\n", debugstr_opengl_drawable(base), flags);
 
-    if (flags & GL_FLUSH_INTERVAL) funcs->p_eglSwapInterval(egl->display, abs(base->interval));
+    /* EGL's swap interval waits for the frame callback without a bound: wayland_drawable_swap paces instead. EGL's
+     * interval is the current surface's and starts at 1, so set it whenever a surface becomes current. */
+    if (flags & (GL_FLUSH_INTERVAL | GL_FLUSH_ACTIVATE)) funcs->p_eglSwapInterval(egl->display, 0);
 
     /* Since context_flush is called from operations that may latch the native size,
      * perform any pending resizes before calling them. */
@@ -143,6 +220,24 @@ static void wayland_drawable_flush(struct opengl_drawable *base, UINT flags)
 static BOOL wayland_drawable_swap(struct opengl_drawable *base)
 {
     struct wayland_gl_drawable *gl = impl_from_opengl_drawable(base);
+    int interval = base->interval == INT_MIN ? 0 : abs(base->interval);
+
+    if (interval)
+    {
+        struct wl_surface *wrapper;
+
+        /* As EGL does with a swap interval: wait for the previous frame, and ask for this one's callback, which
+         * eglSwapBuffers commits. */
+        wait_frame_callback(gl, interval * frame_period_ms());
+        if (!gl->frame_queue) gl->frame_queue = wl_display_create_queue(process_wayland.wl_display);
+        if (gl->frame_queue && (wrapper = wl_proxy_create_wrapper(impl_from_client_surface(base->client)->wl_surface)))
+        {
+            wl_proxy_set_queue((struct wl_proxy *)wrapper, gl->frame_queue);
+            if ((gl->frame = wl_surface_frame(wrapper)))
+                wl_callback_add_listener(gl->frame, &frame_callback_listener, gl);
+            wl_proxy_wrapper_destroy(wrapper);
+        }
+    }
 
     client_surface_present(base->client);
     funcs->p_eglSwapBuffers(egl->display, gl->base.surface);
