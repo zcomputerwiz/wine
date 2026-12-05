@@ -662,7 +662,12 @@ recv:
     {
         if (!(msg = find_message_for( port, current )))
         {
-            set_error( STATUS_PENDING );
+            /* a port created with ALPC_PORTFLG_NON_BLOCKING_RECEIVE does not wait for a message: the receive fails at
+             * once, timeout or not (measured on Windows 11); a synchronous request still waits for its reply */
+            if ((port->flags & ALPC_PORTFLG_NON_BLOCKING_RECEIVE) && !(req->flags & ALPC_MSGFLG_SYNC_REQUEST))
+                set_error( STATUS_UNSUCCESSFUL );
+            else
+                set_error( STATUS_PENDING );
             goto done;
         }
         reply->data_len = msg->len;

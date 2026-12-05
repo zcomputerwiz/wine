@@ -247,7 +247,9 @@ NTSTATUS WINAPI NtAlpcConnectPort( HANDLE *port_handle, UNICODE_STRING *port_nam
     }
     else reply_msg = NULL;
 
-    status = send_wait_receive( handle, 0, NULL, -1, reply_data, max_reply, TRUE, timeout, &r );
+    /* the connection waits for the server's answer even when the new port does not block on receives
+     * (ALPC_PORTFLG_NON_BLOCKING_RECEIVE): the server treats the wait like that of a synchronous request */
+    status = send_wait_receive( handle, ALPC_MSGFLG_SYNC_REQUEST, NULL, -1, reply_data, max_reply, TRUE, timeout, &r );
     if (status == STATUS_BUFFER_TOO_SMALL && connect_msg_size) *connect_msg_size = sizeof(*connect_msg) + r.data_len;
     if (!status && r.status) status = r.status;
     if (status)

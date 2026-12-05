@@ -1105,6 +1105,52 @@ static void test_alpc_self_datagram(void)
     CloseHandle(port);
 }
 
+/* a port created with ALPC_PORTFLG_NON_BLOCKING_RECEIVE (CoreMessaging's registrar port) does not wait for a message: an
+ * empty receive fails at once, with or without a timeout, and leaves the buffer alone (measured on Windows 11) */
+static void test_alpc_nonblocking_receive(void)
+{
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\RPC Control\\test_alpc_nonblocking_receive");
+    ALPC_PORT_ATTRIBUTES port_attr;
+    struct test_msg msg, recv;
+    LARGE_INTEGER timeout;
+    OBJECT_ATTRIBUTES attr;
+    NTSTATUS status;
+    HANDLE port;
+    SIZE_T size;
+    DWORD start;
+
+    if (!pNtAlpcCreatePort || !pNtAlpcSendWaitReceivePort) return;
+
+    InitializeObjectAttributes(&attr, &name, 0, NULL, NULL);
+    init_port_attr(&port_attr, ALPC_PORTFLG_NON_BLOCKING_RECEIVE, 0x1000);
+    status = pNtAlpcCreatePort(&port, &attr, &port_attr);
+    ok(status == STATUS_SUCCESS, "Got unexpected status %#lx.\n", status);
+    if (status) return;
+
+    memset(&recv, 0xcc, sizeof(recv));
+    size = sizeof(recv);
+    timeout.QuadPart = -20000000;
+    start = GetTickCount();
+    status = pNtAlpcSendWaitReceivePort(port, 0, NULL, NULL, &recv.header, &size, NULL, &timeout);
+    ok(status == STATUS_UNSUCCESSFUL, "Got unexpected status %#lx.\n", status);
+    ok(GetTickCount() - start < 1000, "The receive waited %lu ms.\n", GetTickCount() - start);
+    ok(recv.header.TotalLength == 0xcccc, "Got unexpected length %#x.\n", recv.header.TotalLength);
+
+    size = sizeof(recv);
+    status = pNtAlpcSendWaitReceivePort(port, 0, NULL, NULL, &recv.header, &size, NULL, NULL);
+    ok(status == STATUS_UNSUCCESSFUL, "Got unexpected status %#lx.\n", status);
+
+    init_test_msg(&msg, "wakeup");
+    status = pNtAlpcSendWaitReceivePort(port, 0x10000, &msg.header, NULL, NULL, NULL, NULL, NULL);
+    ok(status == STATUS_SUCCESS, "Got unexpected status %#lx.\n", status);
+    size = sizeof(recv);
+    status = pNtAlpcSendWaitReceivePort(port, 0, NULL, NULL, &recv.header, &size, NULL, NULL);
+    ok(status == STATUS_SUCCESS, "Got unexpected status %#lx.\n", status);
+    ok(recv.header.DataLength == 6 &&!memcmp(recv.data, "wakeup", 6), "Got unexpected data.\n");
+
+    CloseHandle(port);
+}
+
 START_TEST(alpc)
 {
     init_functions();
@@ -1117,4 +1163,5 @@ START_TEST(alpc)
     test_alpc_security();
     test_alpc_impersonation_token();
     test_alpc_self_datagram();
+    test_alpc_nonblocking_receive();
 }
