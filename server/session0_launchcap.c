@@ -113,14 +113,15 @@ static void launch_cap_end( struct launch_cap *cap )
 
 /* one admission message: exactly one descriptor (the program's end of its new connection), the credentials and a
  * pidfd the kernel attached, the pidfd naming the live process the credentials name, of this server's own uid.
- * Returns the descriptor, or -1 with every received descriptor closed. */
-static int admission_message( struct msghdr *msg, struct ucred *cred )
+ * Returns the descriptor and the pidfd (*pin, the caller's), or -1 with every received descriptor closed. */
+static int admission_message( struct msghdr *msg, struct ucred *cred, int *pin )
 {
     struct cmsghdr *cmsg;
     int rights = 0, creds = 0, pidfds = 0, pidfd = -1, fd = -1, ok = 1, v;
     size_t i, n;
 
     memset( cred, 0, sizeof(*cred) );
+    *pin = -1;
     if (msg->msg_flags & (MSG_CTRUNC | MSG_TRUNC)) ok = 0;
     for (cmsg = CMSG_FIRSTHDR( msg ); cmsg; cmsg = CMSG_NXTHDR( msg, cmsg ))
     {
@@ -153,6 +154,12 @@ static int admission_message( struct msghdr *msg, struct ucred *cred )
     }
     if (!rights || !creds || !pidfds || fd == -1 || pidfd == -1) ok = 0;
     if (ok && (pidfd_pid( pidfd ) != cred->pid || cred->uid != getuid())) ok = 0;
+    if (ok)
+    {
+        fcntl( pidfd, F_SETFD, FD_CLOEXEC );
+        *pin = pidfd;  /* kept: B238's admission records */
+        pidfd = -1;
+    }
     if (pidfd != -1) close( pidfd );
     if (!ok && fd != -1)
     {
@@ -172,7 +179,7 @@ static void launch_cap_poll_event( struct fd *fd, int event )
     struct token *token;
     struct ucred cred;
     ssize_t ret;
-    int client;
+    int client, pin;
 
     if (!(event & POLLIN))
     {
@@ -191,7 +198,7 @@ static void launch_cap_poll_event( struct fd *fd, int event )
         launch_cap_end( cap );
         return;
     }
-    if ((client = admission_message( &msg, &cred )) == -1)
+    if ((client = admission_message( &msg, &cred, &pin )) == -1)
     {
         fprintf( stderr, "session0: a connection through a launch capability of process %04x refused: no valid "
                  "credentials, pidfd and descriptor (pid %d uid %u)\n", cap->issuer, (int)cred.pid,
@@ -204,6 +211,7 @@ static void launch_cap_poll_event( struct fd *fd, int event )
         fprintf( stderr, "session0: a connection through a launch capability of process %04x refused: its job was "
                  "terminated (pid %d uid %u)\n", cap->issuer, (int)cred.pid, (unsigned int)cred.uid );
         close( client );
+        close( pin );
         launch_cap_end( cap );
         return;
     }
@@ -212,6 +220,7 @@ static void launch_cap_poll_event( struct fd *fd, int event )
     if (!(token = token_duplicate( cap->token, TRUE, SecurityAnonymous, NULL, NULL, 0, NULL, 0, 0 )))
     {
         close( client );
+        close( pin );
         return;
     }
     process = create_process( client, NULL, WEX_CREATE_LAUNCH_CAP, NULL, NULL, NULL, 0, token );
@@ -223,6 +232,10 @@ static void launch_cap_poll_event( struct fd *fd, int event )
         process->peer_pid = cred.pid;  /* the kernel's credentials, never the connection's creator */
         process->peer_uid = cred.uid;
         process->peer_gid = cred.gid;
+        process->wex_pin_pidfd = pin;  /* the admission's pidfd, the process's from here on (closed with it) */
+        process->wex_pin_pid = cred.pid;
+        process->wex_pin_uid = cred.uid;
+        pin = -1;
         process->parent_id = cap->issuer;
         if (cap->job) process_join_job( process, cap->job );
         if ((thread = create_thread( -1, process, NULL ))) add_process_thread( process, thread );
@@ -232,6 +245,7 @@ static void launch_cap_poll_event( struct fd *fd, int event )
                  cap->issuer ? "" : " (LocalSystem)" );
         release_object( process );
     }
+    if (pin != -1) close( pin );
     if (cap->one_use) launch_cap_end( cap );
 }
 
