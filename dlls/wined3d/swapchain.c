@@ -2139,23 +2139,44 @@ static BOOL dcomp_layer_show(struct wined3d_dcomp_frame *frame, struct wined3d_c
     return TRUE;
 }
 
-/* What the transparent-target route (swapchain_dcomp_present_gdi) left in the window's surface would show under the
- * layers: clear it to transparent once. */
-static void dcomp_clear_gdi(HWND hwnd, HDC dc)
+/* A target without a redirection bitmap shows nothing of its own on Windows, only what DComp draws: under its layers
+ * its window surface (ARGB with DwmAlpha) must stay transparent, not keep its first fill or a repaint's brush. With
+ * check, the surface is cleared only if it is not clear already: the clear is itself a flush, which asks for a repaint
+ * (a CLEAR_ONLY present) again. */
+static void dcomp_clear_gdi(HWND hwnd, HDC dc, BOOL check)
 {
     BITMAPINFO info = {{sizeof(BITMAPINFOHEADER)}};
+    HGDIOBJ previous = NULL;
+    HBITMAP bitmap;
+    uint32_t *bits;
+    size_t i, count;
+    HDC memory;
     RECT client;
-    void *zeros;
 
     if (!GetClientRect(hwnd, &client) || client.right <= 0 || client.bottom <= 0) return;
-    if (!(zeros = calloc((size_t)client.right * client.bottom, 4))) return;
     info.bmiHeader.biWidth = client.right;
     info.bmiHeader.biHeight = -client.bottom;
     info.bmiHeader.biPlanes = 1;
     info.bmiHeader.biBitCount = 32;
     info.bmiHeader.biCompression = BI_RGB;
-    SetDIBitsToDevice(dc, 0, 0, client.right, client.bottom, 0, 0, 0, client.bottom, zeros, &info, DIB_RGB_COLORS);
-    free(zeros);
+    if (!(bitmap = CreateDIBSection(NULL, &info, DIB_RGB_COLORS, (void **)&bits, NULL, 0))) return;
+    count = (size_t)client.right * client.bottom;
+    if ((memory = CreateCompatibleDC(NULL)) && (previous = SelectObject(memory, bitmap)) && previous != HGDI_ERROR)
+    {
+        if (check && BitBlt(memory, 0, 0, client.right, client.bottom, dc, 0, 0, SRCCOPY))
+        {
+            GdiFlush();
+            for (i = 0; i < count && !bits[i]; ++i) {}
+            if (i == count) goto done;
+        }
+        memset(bits, 0, count * sizeof(*bits));
+        BitBlt(dc, 0, 0, client.right, client.bottom, memory, 0, 0, SRCCOPY);
+        TRACE_(dcomplayers)("Cleared the window surface of target %p, %ldx%ld.\n", hwnd, client.right, client.bottom);
+    }
+done:
+    if (previous && previous != HGDI_ERROR) SelectObject(memory, previous);
+    if (memory) DeleteDC(memory);
+    DeleteObject(bitmap);
 }
 
 /* Present the target scene as compositor layers. FALSE: it is composed as before. */
@@ -2289,11 +2310,19 @@ static BOOL swapchain_gl_present_layers(struct wined3d_swapchain *swapchain, str
             gl_info->gl_ops.wgl.p_wglSwapBuffers(context_gl->dc);
             swapchain->dcomp_drawable_used = FALSE;
         }
-        if (swapchain->dcomp_gdi_used)
-        {
-            dcomp_clear_gdi(scene->target_hwnd, dc);
-            swapchain->dcomp_gdi_used = FALSE;
-        }
+    }
+    if (contents && (GetWindowLongW(scene->target_hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP))
+    {
+        BOOL entering = !swapchain->dcomp_layered, resized;
+        RECT client;
+
+        /* on entering and after a resize at once; at a repaint (Commit, a flush of the target) only if not clear */
+        GetClientRect(scene->target_hwnd, &client);
+        resized = client.right != swapchain->dcomp_cleared_size.cx || client.bottom != swapchain->dcomp_cleared_size.cy;
+        if (entering || resized || (flags & WINED3D_PRESENT_CLEAR_ONLY))
+            dcomp_clear_gdi(scene->target_hwnd, dc, !entering && !resized);
+        swapchain->dcomp_cleared_size.cx = client.right;
+        swapchain->dcomp_cleared_size.cy = client.bottom;
     }
     /* an emptied (revoked) scene leaves the layered route: the next scene starts afresh */
     swapchain->dcomp_layered = contents != 0;
@@ -2422,7 +2451,6 @@ static void swapchain_gl_present(struct wined3d_swapchain *swapchain,
         if (dcomp_alpha_window(swapchain))
         {
             if (!swapchain_dcomp_present_gdi(swapchain, context)) ERR("Failed to present transparent composition.\n");
-            else swapchain->dcomp_gdi_used = TRUE;
             goto frame_done;
         }
         if (swapchain_gl_composite_opaque(swapchain, context_gl))
