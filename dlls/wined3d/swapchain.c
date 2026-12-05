@@ -2174,7 +2174,7 @@ static BOOL swapchain_gl_present_layers(struct wined3d_swapchain *swapchain, str
     /* a producer that left the scene (or a revoked one) hides its layer */
     if (own && own->layer) dcomp_layer_show(own, context_gl, -1);
 
-    if (!swapchain->dcomp_layered)
+    if (!swapchain->dcomp_layered && contents)
     {
         TRACE_(dcomplayers)("Swapchain %p shows the scene of window %p as %u layers.\n",
                 swapchain, scene->target_hwnd, contents);
@@ -2193,8 +2193,9 @@ static BOOL swapchain_gl_present_layers(struct wined3d_swapchain *swapchain, str
             gl_info->gl_ops.wgl.p_wglSwapBuffers(context_gl->dc);
             swapchain->dcomp_drawable_used = FALSE;
         }
-        swapchain->dcomp_layered = TRUE;
     }
+    /* an emptied (revoked) scene leaves the layered route: the next scene starts afresh */
+    swapchain->dcomp_layered = contents != 0;
     if (!GL_EXTCALL(wglCommitLayersWINE(context_gl->dc))) ERR_(dcomplayers)("Failed to commit the layers.\n");
     TRACE_(dcomplayers)("Swapchain %p, flags %#x: %u layers committed%s.\n", swapchain, flags, contents,
             own_shown ? ", new frame shown" : "");
