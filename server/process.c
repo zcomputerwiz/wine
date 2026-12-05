@@ -527,6 +527,7 @@ static bool job_init( struct object *obj, const void *init_data )
     job->total_processes = 0;
     job->limit_flags = 0;
     job->terminating = 0;
+    job->terminated = 0;
     job->completion_port = NULL;
     job->completion_key = 0;
     job->parent = NULL;
