@@ -1907,7 +1907,8 @@ static void dcomp_rectf_intersect(struct dcomp_rectf *rect, const struct dcomp_r
  * swapchain layers, with equal circular radii and the clip inside the content and every ancestor's clip, group opacity
  * only over a single swapchain (or multiplied), and a topmost target or one without GDI content. Ancestors' clips are
  * intersected and their opacities multiplied into each layer. */
-static BOOL dcomp_layers_plan(const struct wined3d_dcomp_target_scene *scene, struct dcomp_layer_plan *plans)
+static BOOL dcomp_layers_plan(const struct wined3d_dcomp_target_scene *scene, struct dcomp_layer_plan *plans,
+        const char **why)
 {
     struct dcomp_rectf clip[WINED3D_DCOMP_MAX_LAYERS + 1], own, d;
     unsigned int ends[WINED3D_DCOMP_MAX_LAYERS], depth = 0, i, j, contents;
@@ -1917,9 +1918,16 @@ static BOOL dcomp_layers_plan(const struct wined3d_dcomp_target_scene *scene, st
     /* a layer stacks above the window's GDI content: only where DComp draws above it too, or where there is none */
     if (!(GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP)
             && (!GetPropW(hwnd, WINE_DCOMP_UNDERLAY_TOP_PROP) || GetPropW(hwnd, WINE_DCOMP_UNDERLAY_BOTTOM_PROP)))
+    {
+        *why = "the target has GDI content and is not topmost only";
         return FALSE;
+    }
     /* a glass sheet target needs its window region cut from the composed pixels */
-    if (dcomp_shape_root(GetAncestor(hwnd, GA_ROOT), hwnd)) return FALSE;
+    if (dcomp_shape_root(GetAncestor(hwnd, GA_ROOT), hwnd))
+    {
+        *why = "a glass sheet target without DwmAlpha needs a window region";
+        return FALSE;
+    }
 
     clip[0].left = clip[0].top = -INFINITY;
     clip[0].right = clip[0].bottom = INFINITY;
@@ -1936,7 +1944,10 @@ static BOOL dcomp_layers_plan(const struct wined3d_dcomp_target_scene *scene, st
         memset(plan, 0, sizeof(*plan));
         if (layer->m12 != 0.0f || layer->m21 != 0.0f || !(layer->m11 > 0.0f) || !(layer->m22 > 0.0f)
                 || layer->soft_border)
+        {
+            *why = "rotation, skew, a non-positive scale or a soft border";
             return FALSE;
+        }
 
         o = opacity[depth] * layer->opacity;
         d = clip[depth];
@@ -1958,6 +1969,7 @@ static BOOL dcomp_layers_plan(const struct wined3d_dcomp_target_scene *scene, st
             {
                 /* a contentless leaf draws nothing, rounded or not */
                 if (layer->subtree_end == i + 1 && !frame) continue;
+                *why = "a rounded clip that is not one circular radius on a leaf";
                 return FALSE;
             }
         }
@@ -1965,7 +1977,11 @@ static BOOL dcomp_layers_plan(const struct wined3d_dcomp_target_scene *scene, st
         if (!layer->opacity_mode && layer->opacity != 1.0f)
         {
             for (j = i, contents = 0; j < layer->subtree_end; ++j) if (scene->layers[j].frame) ++contents;
-            if (contents > 1) return FALSE;
+            if (contents > 1)
+            {
+                *why = "group opacity over more than one content layer";
+                return FALSE;
+            }
         }
         clip[depth + 1] = d;
         opacity[depth + 1] = o;
@@ -1973,15 +1989,36 @@ static BOOL dcomp_layers_plan(const struct wined3d_dcomp_target_scene *scene, st
 
         if (!frame) continue;
         /* retained frames (composition surfaces) are CPU copies; DXGI_ALPHA_MODE_IGNORE needs an opaque import */
-        if (!frame->owner || frame->layer_failed || layer->ignore_alpha) return FALSE;
-        for (j = 0; j < i; ++j) if (scene->layers[j].frame == frame) return FALSE;
+        if (!frame->owner)
+        {
+            *why = "a retained frame (composition surface)";
+            return FALSE;
+        }
+        if (frame->layer_failed)
+        {
+            *why = "the producer's buffers could not be exported or imported";
+            return FALSE;
+        }
+        if (layer->ignore_alpha)
+        {
+            *why = "DXGI_ALPHA_MODE_IGNORE";
+            return FALSE;
+        }
+        for (j = 0; j < i; ++j) if (scene->layers[j].frame == frame)
+        {
+            *why = "a swapchain shown twice";
+            return FALSE;
+        }
         desc = &frame->owner->state.desc;
         if ((desc->backbuffer_format != WINED3DFMT_B8G8R8A8_UNORM && desc->backbuffer_format != WINED3DFMT_R8G8B8A8_UNORM)
                 || desc->multisample_type != WINED3D_MULTISAMPLE_NONE
                 || desc->backbuffer_count < 2 || desc->backbuffer_count > ARRAY_SIZE(frame->layer_textures)
                 || frame->owner->back_buffers[0]->resource.draw_binding != WINED3D_LOCATION_TEXTURE_RGB
                 || wined3d_texture_gl(frame->owner->back_buffers[0])->target != GL_TEXTURE_2D)
+        {
+            *why = "the producer's format, sample count, buffer count or texture target";
             return FALSE;
+        }
 
         own.left = layer->m31;
         own.top = layer->m32;
@@ -1992,7 +2029,10 @@ static BOOL dcomp_layers_plan(const struct wined3d_dcomp_target_scene *scene, st
         /* WGL_WINE_layer takes coordinates within +-2^20 */
         if (fabsf(d.left) > 1048576.0f || fabsf(d.top) > 1048576.0f
                 || fabsf(d.right) > 1048576.0f || fabsf(d.bottom) > 1048576.0f)
+        {
+            *why = "coordinates beyond 2^20";
             return FALSE;
+        }
         SetRect(&plan->dst, dcomp_round(d.left), dcomp_round(d.top), dcomp_round(d.right), dcomp_round(d.bottom));
         if (o <= 0.0f || plan->dst.right <= plan->dst.left || plan->dst.bottom <= plan->dst.top)
         {
@@ -2012,7 +2052,11 @@ static BOOL dcomp_layers_plan(const struct wined3d_dcomp_target_scene *scene, st
                     dcomp_round(layer->m32 + layer->m22 * layer->clip_rect.top),
                     dcomp_round(layer->m31 + layer->m11 * layer->clip_rect.right),
                     dcomp_round(layer->m32 + layer->m22 * layer->clip_rect.bottom));
-            if (!EqualRect(&clip_rect, &plan->dst)) return FALSE;
+            if (!EqualRect(&clip_rect, &plan->dst))
+            {
+                *why = "a rounded clip that is not the layer's whole destination";
+                return FALSE;
+            }
             plan->radius = dcomp_round(r * layer->m11);
             plan->mask = (layer->radius_tl_x ? 1 : 0) | (layer->radius_tr_x ? 2 : 0)
                     | (layer->radius_br_x ? 4 : 0) | (layer->radius_bl_x ? 8 : 0);
@@ -2036,7 +2080,8 @@ static int dcomp_layer_index(const struct wined3d_dcomp_frame *frame, struct win
 }
 
 /* Export the producer's back buffers as the layer's buffers, once per set of buffers (again after ResizeBuffers). */
-static BOOL dcomp_layer_export(struct wined3d_dcomp_frame *frame, struct wined3d_context_gl *context_gl, HWND hwnd)
+static BOOL dcomp_layer_export(struct wined3d_dcomp_frame *frame, struct wined3d_context_gl *context_gl,
+        HWND hwnd, HDC dc)
 {
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
     struct wined3d_swapchain *owner = frame->owner;
@@ -2062,7 +2107,7 @@ static BOOL dcomp_layer_export(struct wined3d_dcomp_frame *frame, struct wined3d
     }
     if (!frame->layer)
     {
-        if (!(frame->layer = GL_EXTCALL(wglCreateLayerWINE(context_gl->dc)))) goto failed;
+        if (!(frame->layer = GL_EXTCALL(wglCreateLayerWINE(dc)))) goto failed;
         frame->layer_hwnd = hwnd;
         if (!GL_EXTCALL(wglQueryLayerWINE(frame->layer, WGL_LAYER_EFFECTS_WINE, &frame->layer_effects)))
             frame->layer_effects = 0;
@@ -2094,6 +2139,25 @@ static BOOL dcomp_layer_show(struct wined3d_dcomp_frame *frame, struct wined3d_c
     return TRUE;
 }
 
+/* What the transparent-target route (swapchain_dcomp_present_gdi) left in the window's surface would show under the
+ * layers: clear it to transparent once. */
+static void dcomp_clear_gdi(HWND hwnd, HDC dc)
+{
+    BITMAPINFO info = {{sizeof(BITMAPINFOHEADER)}};
+    RECT client;
+    void *zeros;
+
+    if (!GetClientRect(hwnd, &client) || client.right <= 0 || client.bottom <= 0) return;
+    if (!(zeros = calloc((size_t)client.right * client.bottom, 4))) return;
+    info.bmiHeader.biWidth = client.right;
+    info.bmiHeader.biHeight = -client.bottom;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    SetDIBitsToDevice(dc, 0, 0, client.right, client.bottom, 0, 0, 0, client.bottom, zeros, &info, DIB_RGB_COLORS);
+    free(zeros);
+}
+
 /* Present the target scene as compositor layers. FALSE: it is composed as before. */
 static BOOL swapchain_gl_present_layers(struct wined3d_swapchain *swapchain, struct wined3d_context_gl *context_gl,
         unsigned int swap_interval, uint32_t flags)
@@ -2104,7 +2168,9 @@ static BOOL swapchain_gl_present_layers(struct wined3d_swapchain *swapchain, str
     struct wined3d_dcomp_frame *frame, *own = swapchain->dcomp_frame;
     struct wined3d_texture *texture;
     unsigned int i, contents = 0;
-    BOOL own_shown = FALSE;
+    BOOL own_shown = FALSE, ret = FALSE;
+    const char *why = NULL;
+    HDC dc = NULL;
     int index;
 
     if (!dcomp_layers_enabled()) return FALSE;
@@ -2115,23 +2181,34 @@ static BOOL swapchain_gl_present_layers(struct wined3d_swapchain *swapchain, str
             WARN_(dcomplayers)("No WGL_WINE_layer: DirectComposition scenes are composed as before.\n");
         return FALSE;
     }
-    if (WindowFromDC(context_gl->dc) != scene->target_hwnd || !dcomp_layers_plan(scene, plans)) goto compose;
+    /* the producer's context may draw to its own composition window: layers and commits use the target's DC */
+    if (!(dc = GetDC(scene->target_hwnd)))
+    {
+        why = "no DC for the target window";
+        goto compose;
+    }
+    if (!dcomp_layers_plan(scene, plans, &why)) goto compose;
     for (i = 0; i < scene->layer_count; ++i)
     {
         if (!(frame = scene->layers[i].frame)) continue;
         ++contents;
-        if (!dcomp_layer_export(frame, context_gl, scene->target_hwnd)) goto compose;
+        if (!dcomp_layer_export(frame, context_gl, scene->target_hwnd, dc))
+        {
+            why = "a producer's buffers could not be exported or imported";
+            goto compose;
+        }
         if (plans[i].effects & ~frame->layer_effects)
         {
             static LONG once;
             if (!InterlockedExchange(&once, 1))
                 WARN_(dcomplayers)("The compositor lacks effects %#x; such scenes are composed as before.\n",
                         plans[i].effects & ~frame->layer_effects);
+            why = "the compositor lacks an effect the scene needs";
             goto compose;
         }
     }
     /* revoking a scene that was never shown as layers stays on the composed route */
-    if (!contents && !swapchain->dcomp_layered) return FALSE;
+    if (!contents && !swapchain->dcomp_layered) goto done;
 
     for (i = 0; i < scene->layer_count; ++i)
     {
@@ -2150,20 +2227,31 @@ static BOOL swapchain_gl_present_layers(struct wined3d_swapchain *swapchain, str
         };
 
         if (!(frame = scene->layers[i].frame)) continue;
-        if (!GL_EXTCALL(wglSetLayerAttribsWINE(frame->layer, attribs))) goto compose;
+        if (!GL_EXTCALL(wglSetLayerAttribsWINE(frame->layer, attribs)))
+        {
+            why = "the layer attributes were refused";
+            goto compose;
+        }
         if (frame == own && !(flags & WINED3D_PRESENT_CLEAR_ONLY))
         {
             /* the frame just drawn, in back buffer 0; rotation hands the application the next one */
             texture = swapchain->back_buffers[0];
             if (!wined3d_texture_load_location(texture, 0, &context_gl->c, WINED3D_LOCATION_TEXTURE_RGB)
                     || (index = dcomp_layer_index(frame, texture)) < 0)
+            {
+                why = "the drawn back buffer is not an exported buffer";
                 goto compose;
+            }
             if (swapchain->device->context_count > 1)
             {
                 WARN_(d3d_perf)("Multiple contexts, calling glFinish() to enforce ordering.\n");
                 gl_info->gl_ops.gl.p_glFinish();
             }
-            if (!dcomp_layer_show(frame, context_gl, index)) goto compose;
+            if (!dcomp_layer_show(frame, context_gl, index))
+            {
+                why = "a buffer could not be shown";
+                goto compose;
+            }
             own_shown = TRUE;
         }
         else if (frame->layer_buffer == -1 && frame->presented)
@@ -2172,7 +2260,10 @@ static BOOL swapchain_gl_present_layers(struct wined3d_swapchain *swapchain, str
             texture = frame->owner->back_buffers[frame->owner->state.desc.backbuffer_count - 1];
             if (!wined3d_texture_load_location(texture, 0, &context_gl->c, WINED3D_LOCATION_TEXTURE_RGB)
                     || (index = dcomp_layer_index(frame, texture)) < 0 || !dcomp_layer_show(frame, context_gl, index))
+            {
+                why = "a producer's last frame could not be shown";
                 goto compose;
+            }
         }
         if (frame == own) own = NULL;
     }
@@ -2198,10 +2289,15 @@ static BOOL swapchain_gl_present_layers(struct wined3d_swapchain *swapchain, str
             gl_info->gl_ops.wgl.p_wglSwapBuffers(context_gl->dc);
             swapchain->dcomp_drawable_used = FALSE;
         }
+        if (swapchain->dcomp_gdi_used)
+        {
+            dcomp_clear_gdi(scene->target_hwnd, dc);
+            swapchain->dcomp_gdi_used = FALSE;
+        }
     }
     /* an emptied (revoked) scene leaves the layered route: the next scene starts afresh */
     swapchain->dcomp_layered = contents != 0;
-    if (!GL_EXTCALL(wglCommitLayersWINE(context_gl->dc))) ERR_(dcomplayers)("Failed to commit the layers.\n");
+    if (!GL_EXTCALL(wglCommitLayersWINE(dc))) ERR_(dcomplayers)("Failed to commit the layers.\n");
     TRACE_(dcomplayers)("Swapchain %p, flags %#x: %u layers committed%s.\n", swapchain, flags, contents,
             own_shown ? ", new frame shown" : "");
 
@@ -2236,19 +2332,27 @@ static BOOL swapchain_gl_present_layers(struct wined3d_swapchain *swapchain, str
             }
         }
     }
-    return TRUE;
+    swapchain->dcomp_layers_why = NULL;
+    ret = TRUE;
+    goto done;
 
 compose:
+    /* once per reason and swapchain, not every frame */
+    if (why != swapchain->dcomp_layers_why)
+        TRACE_(dcomplayers)("Swapchain %p composes the scene of window %p: %s.\n", swapchain, scene->target_hwnd, why);
+    swapchain->dcomp_layers_why = why;
     if (swapchain->dcomp_layered)
     {
         TRACE_(dcomplayers)("Swapchain %p composes the scene of window %p again.\n", swapchain, scene->target_hwnd);
         for (i = 0; i < scene->layer_count; ++i)
             if ((frame = scene->layers[i].frame) && frame->layer) dcomp_layer_show(frame, context_gl, -1);
         if (own && own->layer) dcomp_layer_show(own, context_gl, -1);
-        GL_EXTCALL(wglCommitLayersWINE(context_gl->dc));
+        if (dc) GL_EXTCALL(wglCommitLayersWINE(dc));
         swapchain->dcomp_layered = FALSE;
     }
-    return FALSE;
+done:
+    if (dc) ReleaseDC(scene->target_hwnd, dc);
+    return ret;
 }
 
 static BOOL swapchain_dcomp_present_gdi(struct wined3d_swapchain *swapchain, struct wined3d_context *context)
@@ -2318,6 +2422,7 @@ static void swapchain_gl_present(struct wined3d_swapchain *swapchain,
         if (dcomp_alpha_window(swapchain))
         {
             if (!swapchain_dcomp_present_gdi(swapchain, context)) ERR("Failed to present transparent composition.\n");
+            else swapchain->dcomp_gdi_used = TRUE;
             goto frame_done;
         }
         if (swapchain_gl_composite_opaque(swapchain, context_gl))
