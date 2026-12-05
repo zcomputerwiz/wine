@@ -374,7 +374,8 @@ static inline ALPC_PORT_MESSAGE32 *alpc_port_message_64to32( ALPC_PORT_MESSAGE32
 
     out->DataLength = in->DataLength;
     out->TotalLength = sizeof(*out) + in->DataLength;
-    out->Type = in->Type;
+    /* a 32-bit process receives every message type with 0x1000 set, kernel messages included (measured on Windows 11) */
+    out->Type = in->Type | 0x1000;
     out->DataInfoOffset = in->DataInfoOffset;
     out->ClientId.UniqueProcess = HandleToUlong( in->ClientId.UniqueProcess );
     out->ClientId.UniqueThread = HandleToUlong( in->ClientId.UniqueThread );
@@ -436,9 +437,7 @@ static inline ALPC_MESSAGE_ATTRIBUTES32 *alpc_port_message_attributes_64to32( AL
         to_attr->PortContext = PtrToUlong( from_attr->PortContext );
         to_attr->MessageContext = PtrToUlong( from_attr->MessageContext );
         to_attr->Sequence = from_attr->Sequence;
-        /* Should be from_attr->MessageId. But tests show that it's always 0 on 32-bit */
-        to_attr->MessageId = 0;
-        to_attr->CallbackId = from_attr->CallbackId;
+        /* MessageId and CallbackId are left as they were for a 32-bit process (measured on Windows 11) */
     }
     if (out->AllocatedAttributes & ALPC_MESSAGE_CONTEXT_ATTRIBUTE)
         current_to_attr += sizeof(ALPC_CONTEXT_ATTR32);

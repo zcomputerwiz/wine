@@ -41,6 +41,9 @@ DECL_FUNCPTR(NtCreateWaitCompletionPacket)
 
 #undef DECL_FUNCPTR
 
+static BOOL is_wow64;
+static USHORT wow64_type;
+
 static void init_functions(void)
 {
     HMODULE ntdll;
@@ -64,6 +67,10 @@ static void init_functions(void)
     LOAD_FUNCPTR(NtCreateWaitCompletionPacket)
 
 #undef LOAD_FUNCPTR
+
+    IsWow64Process(GetCurrentProcess(), &is_wow64);
+    /* a 32-bit process under WoW64 receives every message type with 0x1000 set (measured on Windows 11) */
+    wow64_type = is_wow64 ? 0x1000 : 0;
 }
 
 static void init_port_attr(ALPC_PORT_ATTRIBUTES *attr, ULONG flags, SIZE_T max_msg_length)
@@ -525,6 +532,7 @@ static DWORD WINAPI test_alpc_server(void *arg)
         SIZE_T size, req;
 
         memset(&msg, 0xcc, sizeof(msg));
+        memset(attr_buffer, 0xa5, sizeof(attr_buffer));
         pAlpcInitializeMessageAttribute(ALPC_MESSAGE_CONTEXT_ATTRIBUTE, attrs, sizeof(attr_buffer), &req);
         size = sizeof(msg);
         timeout.QuadPart = -100000000;
@@ -536,7 +544,7 @@ static DWORD WINAPI test_alpc_server(void *arg)
         switch (msg.header.Type & 0xff)
         {
             case 10: /* connection request */
-                ok(msg.header.Type == (10 | 0x2000), "Got unexpected type %#x.\n", msg.header.Type);
+                ok(msg.header.Type == (10 | 0x2000 | wow64_type), "Got unexpected type %#x.\n", msg.header.Type);
                 ok(msg.header.DataLength == 5 && !memcmp(msg.data, "hello", 5), "Got unexpected connection data.\n");
                 ok(msg.header.TotalLength == sizeof(ALPC_PORT_MESSAGE) + 5, "Got unexpected total length %u.\n",
                         msg.header.TotalLength);
@@ -551,7 +559,7 @@ static DWORD WINAPI test_alpc_server(void *arg)
                 break;
 
             case 1: /* request or datagram */
-                ok(msg.header.Type == (1 | 0x2000), "Got unexpected type %#x.\n", msg.header.Type);
+                ok(msg.header.Type == (1 | 0x2000 | wow64_type), "Got unexpected type %#x.\n", msg.header.Type);
                 ok(attrs->ValidAttributes == ALPC_MESSAGE_CONTEXT_ATTRIBUTE, "Got unexpected attributes %#lx.\n",
                         attrs->ValidAttributes);
                 if (attrs->ValidAttributes & ALPC_MESSAGE_CONTEXT_ATTRIBUTE)
@@ -561,9 +569,12 @@ static DWORD WINAPI test_alpc_server(void *arg)
                     ok(context->PortContext == (void *)0x1234, "Got unexpected port context %p.\n",
                             context->PortContext);
                     ok(!context->MessageContext, "Got unexpected message context %p.\n", context->MessageContext);
-                    /* the message id of the context attribute is always 0 on 32-bit */
-                    ok(context->MessageId == (sizeof(void *) == 8 ? msg.header.MessageId : 0),
+                    /* a 32-bit process gets only the contexts and the sequence: the message and callback ids are left
+                     * as they were */
+                    ok(context->MessageId == (sizeof(void *) == 8 ? msg.header.MessageId : 0xa5a5a5a5),
                             "Got unexpected message id %lu.\n", context->MessageId);
+                    if (sizeof(void *) == 4)
+                        ok(context->CallbackId == 0xa5a5a5a5, "Got unexpected callback id %lu.\n", context->CallbackId);
                 }
                 if (msg.header.DataLength == 5 && !memcmp(msg.data, "quit.", 5))
                 {
@@ -581,7 +592,7 @@ static DWORD WINAPI test_alpc_server(void *arg)
                 break;
 
             case 5: /* port closed */
-                ok(msg.header.Type == 5, "Got unexpected type %#x.\n", msg.header.Type);
+                ok(msg.header.Type == (5 | wow64_type), "Got unexpected type %#x.\n", msg.header.Type);
                 ok(msg.header.DataLength == 8, "Got unexpected data length %u.\n", msg.header.DataLength);
                 InterlockedIncrement(&test_closed_count);
                 break;
@@ -642,7 +653,7 @@ static void test_alpc_messages(void)
     ok(status == STATUS_SUCCESS, "Got unexpected status %#lx.\n", status);
     ok(client != NULL, "Got unexpected handle %p.\n", client);
     ok(size == sizeof(ALPC_PORT_MESSAGE) + 8, "Got unexpected size %Iu.\n", size);
-    ok(msg.header.Type == 0xb, "Got unexpected type %#x.\n", msg.header.Type);
+    ok(msg.header.Type == (0xb | wow64_type), "Got unexpected type %#x.\n", msg.header.Type);
     ok(msg.header.DataLength == 8 && !memcmp(msg.data, "ACCEPTED", 8), "Got unexpected connection answer.\n");
 
     /* a datagram */
@@ -659,7 +670,7 @@ static void test_alpc_messages(void)
     status = pNtAlpcSendWaitReceivePort(client, ALPC_MSGFLG_SYNC_REQUEST, &msg.header, NULL, &reply.header, &size,
             attrs, &timeout);
     ok(status == STATUS_SUCCESS, "Got unexpected status %#lx.\n", status);
-    ok(reply.header.Type == 2, "Got unexpected type %#x.\n", reply.header.Type);
+    ok(reply.header.Type == (2 | wow64_type), "Got unexpected type %#x.\n", reply.header.Type);
     ok(reply.header.DataLength == 5 && !memcmp(reply.data, "REPLY", 5), "Got unexpected reply.\n");
     ok(attrs->ValidAttributes == ALPC_MESSAGE_CONTEXT_ATTRIBUTE, "Got unexpected attributes %#lx.\n",
             attrs->ValidAttributes);
@@ -969,8 +980,7 @@ static void run_token_capture(const WCHAR *port_name, int level, HANDLE restrict
     ok(status == STATUS_SUCCESS, "Got unexpected status %#lx.\n", status);
 
     status = NtSetInformationThread(GetCurrentThread(), ThreadImpersonationToken, &restricted_token, sizeof(restricted_token));
-    ok(status == STATUS_SUCCESS, "Got unexpected status %#lx.\n", status);
-    init_test_msg(&msg, "req");
+    ok(status == STATUS_SUCCESS, "Got unexpected status %#lx.\n", status);    init_test_msg(&msg, "req");
     if (level >= 0)
     {
         ALPC_SECURITY_ATTR *sec;
@@ -1007,7 +1017,9 @@ static void test_alpc_impersonation_token(void)
     HANDLE process_token, filtered, restricted;
     OBJECT_ATTRIBUTES attr;
     TOKEN_GROUPS *groups;
-    NTSTATUS status;
+    DWORD is_restricted = 0xdeadbeef;
+    NTSTATUS status, query;
+    ULONG len;
     PSID world;
 
     if (!pNtAlpcConnectPort || !pNtAlpcImpersonateClientOfPort || !pNtAlpcCreateSecurityContext)
@@ -1033,18 +1045,23 @@ static void test_alpc_impersonation_token(void)
     attr.SecurityQualityOfService = &qos;
     status = NtDuplicateToken(filtered, TOKEN_ALL_ACCESS, &attr, FALSE, TokenImpersonation, &restricted);
     ok(status == STATUS_SUCCESS, "Got unexpected status %#lx.\n", status);
+    /* a 32-bit process under WoW64 cannot query TokenIsRestricted on Windows 11 */
+    query = NtQueryInformationToken(restricted, TokenIsRestricted, &is_restricted, sizeof(is_restricted), &len);
+    ok(!query || broken(is_wow64), "Got unexpected status %#lx.\n", query);
+    if (query) win_skip("TokenIsRestricted is not available, status %#lx.\n", query);
+    else ok(is_restricted == 1, "Got unexpected restricted %lu.\n", is_restricted);
 
     /* the token that is impersonated is the one the sender had when it sent the message, at the level it gave */
     run_token_capture(L"\\BaseNamedObjects\\test_alpc_token_2_port", 2, restricted);
     ok(tok_results.imp == STATUS_SUCCESS, "Got unexpected status %#lx.\n", tok_results.imp);
     ok(tok_results.open == STATUS_SUCCESS, "Got unexpected status %#lx.\n", tok_results.open);
-    ok(tok_results.restricted == 1, "Got unexpected restricted %lu.\n", tok_results.restricted);
+    if (!query) ok(tok_results.restricted == 1, "Got unexpected restricted %lu.\n", tok_results.restricted);
     ok(tok_results.level == SecurityImpersonation, "Got unexpected level %lu.\n", tok_results.level);
 
     run_token_capture(L"\\BaseNamedObjects\\test_alpc_token_1_port", 1, restricted);
     ok(tok_results.imp == STATUS_SUCCESS, "Got unexpected status %#lx.\n", tok_results.imp);
     ok(tok_results.open == STATUS_SUCCESS, "Got unexpected status %#lx.\n", tok_results.open);
-    ok(tok_results.restricted == 1, "Got unexpected restricted %lu.\n", tok_results.restricted);
+    if (!query) ok(tok_results.restricted == 1, "Got unexpected restricted %lu.\n", tok_results.restricted);
     ok(tok_results.level == SecurityIdentification, "Got unexpected level %lu.\n", tok_results.level);
 
     /* without a security attribute the call succeeds and gives the thread no token */
@@ -1095,12 +1112,58 @@ static void test_alpc_self_datagram(void)
     timeout.QuadPart = -100000000;
     status = pNtAlpcSendWaitReceivePort(port, 0, NULL, NULL, &recv.header, &size, attrs, &timeout);
     ok(status == STATUS_SUCCESS, "Got unexpected status %#lx.\n", status);
-    ok(recv.header.Type == 3, "Got unexpected type %#x.\n", recv.header.Type);
+    ok(recv.header.Type == (3 | wow64_type), "Got unexpected type %#x.\n", recv.header.Type);
     ok(recv.header.DataLength == 6 && !memcmp(recv.data, "wakeup", 6), "Got unexpected data.\n");
     ok(attrs->ValidAttributes == 0, "Got unexpected attributes %#lx.\n", attrs->ValidAttributes);
     ctx = pAlpcGetMessageAttribute(attrs, ALPC_MESSAGE_CONTEXT_ATTRIBUTE);
     ok(ctx != NULL, "Got no context attribute.\n");
     if (ctx) ok(!ctx->PortContext && !ctx->MessageContext, "Got unexpected context %p, %p.\n", ctx->PortContext, ctx->MessageContext);
+
+    CloseHandle(port);
+}
+
+/* a port created with ALPC_PORTFLG_NON_BLOCKING_RECEIVE (CoreMessaging's registrar port) does not wait for a message: an
+ * empty receive fails at once, with or without a timeout, and leaves the buffer alone (measured on Windows 11) */
+static void test_alpc_nonblocking_receive(void)
+{
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\RPC Control\\test_alpc_nonblocking_receive");
+    ALPC_PORT_ATTRIBUTES port_attr;
+    struct test_msg msg, recv;
+    LARGE_INTEGER timeout;
+    OBJECT_ATTRIBUTES attr;
+    NTSTATUS status;
+    HANDLE port;
+    SIZE_T size;
+    DWORD start;
+
+    if (!pNtAlpcCreatePort || !pNtAlpcSendWaitReceivePort) return;
+
+    InitializeObjectAttributes(&attr, &name, 0, NULL, NULL);
+    init_port_attr(&port_attr, ALPC_PORTFLG_NON_BLOCKING_RECEIVE, 0x1000);
+    status = pNtAlpcCreatePort(&port, &attr, &port_attr);
+    ok(status == STATUS_SUCCESS, "Got unexpected status %#lx.\n", status);
+    if (status) return;
+
+    memset(&recv, 0xcc, sizeof(recv));
+    size = sizeof(recv);
+    timeout.QuadPart = -20000000;
+    start = GetTickCount();
+    status = pNtAlpcSendWaitReceivePort(port, 0, NULL, NULL, &recv.header, &size, NULL, &timeout);
+    ok(status == STATUS_UNSUCCESSFUL, "Got unexpected status %#lx.\n", status);
+    ok(GetTickCount() - start < 1000, "The receive waited %lu ms.\n", GetTickCount() - start);
+    ok(recv.header.TotalLength == 0xcccc, "Got unexpected length %#x.\n", recv.header.TotalLength);
+
+    size = sizeof(recv);
+    status = pNtAlpcSendWaitReceivePort(port, 0, NULL, NULL, &recv.header, &size, NULL, NULL);
+    ok(status == STATUS_UNSUCCESSFUL, "Got unexpected status %#lx.\n", status);
+
+    init_test_msg(&msg, "wakeup");
+    status = pNtAlpcSendWaitReceivePort(port, 0x10000, &msg.header, NULL, NULL, NULL, NULL, NULL);
+    ok(status == STATUS_SUCCESS, "Got unexpected status %#lx.\n", status);
+    size = sizeof(recv);
+    status = pNtAlpcSendWaitReceivePort(port, 0, NULL, NULL, &recv.header, &size, NULL, NULL);
+    ok(status == STATUS_SUCCESS, "Got unexpected status %#lx.\n", status);
+    ok(recv.header.DataLength == 6 &&!memcmp(recv.data, "wakeup", 6), "Got unexpected data.\n");
 
     CloseHandle(port);
 }
@@ -1117,4 +1180,5 @@ START_TEST(alpc)
     test_alpc_security();
     test_alpc_impersonation_token();
     test_alpc_self_datagram();
+    test_alpc_nonblocking_receive();
 }
