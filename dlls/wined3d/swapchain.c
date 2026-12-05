@@ -1979,7 +1979,8 @@ static BOOL dcomp_layers_plan(const struct wined3d_dcomp_target_scene *scene, st
         if ((desc->backbuffer_format != WINED3DFMT_B8G8R8A8_UNORM && desc->backbuffer_format != WINED3DFMT_R8G8B8A8_UNORM)
                 || desc->multisample_type != WINED3D_MULTISAMPLE_NONE
                 || desc->backbuffer_count < 2 || desc->backbuffer_count > ARRAY_SIZE(frame->layer_textures)
-                || frame->owner->back_buffers[0]->resource.draw_binding != WINED3D_LOCATION_TEXTURE_RGB)
+                || frame->owner->back_buffers[0]->resource.draw_binding != WINED3D_LOCATION_TEXTURE_RGB
+                || wined3d_texture_gl(frame->owner->back_buffers[0])->target != GL_TEXTURE_2D)
             return FALSE;
 
         own.left = layer->m31;
@@ -1988,6 +1989,10 @@ static BOOL dcomp_layers_plan(const struct wined3d_dcomp_target_scene *scene, st
         own.bottom = layer->m32 + layer->m22 * desc->backbuffer_height;
         dcomp_rectf_intersect(&d, &own);
         /* ponytail: whole client pixels; fractional placement rounds (sub-pixel shift), wl_fixed sources would not */
+        /* WGL_WINE_layer takes coordinates within +-2^20 */
+        if (fabsf(d.left) > 1048576.0f || fabsf(d.top) > 1048576.0f
+                || fabsf(d.right) > 1048576.0f || fabsf(d.bottom) > 1048576.0f)
+            return FALSE;
         SetRect(&plan->dst, dcomp_round(d.left), dcomp_round(d.top), dcomp_round(d.right), dcomp_round(d.bottom));
         if (o <= 0.0f || plan->dst.right <= plan->dst.left || plan->dst.bottom <= plan->dst.top)
         {
@@ -2200,16 +2205,35 @@ static BOOL swapchain_gl_present_layers(struct wined3d_swapchain *swapchain, str
     TRACE_(dcomplayers)("Swapchain %p, flags %#x: %u layers committed%s.\n", swapchain, flags, contents,
             own_shown ? ", new frame shown" : "");
 
-    /* ponytail: polls the frame callback; wp_presentation feedback (the design's timing item) can replace it */
-    if (own_shown && swap_interval)
+    /* ponytail: polls the layer state (1 ms steps, bounded); an event to wait on would spare the polling */
+    if (own_shown)
     {
-        GLint presented = -1;
+        GLint presented = -1, released = 0;
+        int next;
 
         frame = swapchain->dcomp_frame;
-        for (i = 0; i < 50 && presented != frame->layer_buffer; ++i)
+        /* a sync interval waits until the compositor presented the frame (wp_presentation); FALSE: unknown */
+        for (i = 0; swap_interval && i < 50 && presented != frame->layer_buffer; ++i)
         {
             if (!GL_EXTCALL(wglQueryLayerWINE(frame->layer, WGL_LAYER_PRESENTED_BUFFER_WINE, &presented))) break;
             if (presented != frame->layer_buffer) Sleep(1);
+        }
+        /* rotation hands the application back buffer 1 next: the compositor must have released it */
+        if ((next = dcomp_layer_index(frame, swapchain->back_buffers[1])) >= 0)
+        {
+            for (i = 0; i < 100; ++i)
+            {
+                if (!GL_EXTCALL(wglQueryLayerWINE(frame->layer, WGL_LAYER_RELEASED_BUFFERS_WINE, &released))
+                        || (released & (1 << next)))
+                    break;
+                Sleep(1);
+            }
+            if (i == 100)
+            {
+                static LONG once;
+                if (!InterlockedExchange(&once, 1))
+                    WARN_(dcomplayers)("The compositor still holds buffer %d after 100 ms; drawing into it.\n", next);
+            }
         }
     }
     return TRUE;
