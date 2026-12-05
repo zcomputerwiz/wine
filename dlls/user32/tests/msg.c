@@ -21952,7 +21952,6 @@ static void test_IsGUIThread(void)
     }
 }
 
-#ifdef _WIN64
 /* CoreMessaging's per-thread completion port (user32 ordinals 2669 and 2670, win32u NtUserInitThreadCoreMessagingIocp2 and
  * NtUserDrainThreadCoreMessagingCompletions2), as measured on Windows 11. */
 static struct
@@ -22376,7 +22375,6 @@ done:
     DestroyWindow(hwnd2);
     UnregisterClassA("CoreMessagingClass", GetModuleHandleA(NULL));
 }
-#endif /* _WIN64 */
 
 START_TEST(msg)
 {
@@ -22535,7 +22533,5 @@ START_TEST(msg)
            "unexpected error %ld\n", GetLastError());
     }
     DeleteCriticalSection( &sequence_cs );
-#ifdef _WIN64
     test_core_messaging_completions();
-#endif
 }
