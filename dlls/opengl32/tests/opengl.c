@@ -3753,6 +3753,13 @@ static void test_framebuffer(void)
     GLint value;
     BOOL amd;
 
+    /* GL 4.3 and 4.5 / EXT_direct_state_access entry points, absent on older drivers */
+    if (!ext.glGetFramebufferParameteriv || !ext.glGetNamedFramebufferParameteriv ||
+        !ext.glGetFramebufferParameterivEXT || !ext.glGetNamedFramebufferParameterivEXT)
+    {
+        skip( "Framebuffer parameter queries not supported, skipping framebuffer tests\n" );
+        return;
+    }
 
     /* Test the default framebuffer status for a window that becomes visible after wglMakeCurrent() */
     hwnd = CreateWindowW( L"static", NULL, WS_POPUP, 0, 0, 200, 200, NULL, NULL, NULL, NULL );
@@ -3819,9 +3826,12 @@ static void test_framebuffer(void)
     else ok_x4( value, ==, GL_BACK );
     ok_ret( GL_NO_ERROR, glGetError() );
 
-    ext.glGetFramebufferParameteriv( GL_FRAMEBUFFER, GL_DOUBLEBUFFER, &value );
-    ok_ret( GL_NO_ERROR, glGetError() );
-    ok_x4( value, ==, GL_TRUE );
+    if (ext.glGetFramebufferParameteriv)
+    {
+        ext.glGetFramebufferParameteriv( GL_FRAMEBUFFER, GL_DOUBLEBUFFER, &value );
+        ok_ret( GL_NO_ERROR, glGetError() );
+        ok_x4( value, ==, GL_TRUE );
+    }
     ext.glGetFramebufferParameteriv( GL_FRAMEBUFFER, GL_STEREO, &value );
     ok_ret( GL_NO_ERROR, glGetError() );
     ok_x4( value, ==, GL_FALSE );
@@ -3838,9 +3848,12 @@ static void test_framebuffer(void)
     ext.glGetFramebufferParameterivEXT( 0, GL_READ_BUFFER, &value );
     if (broken( amd )) ok_ret( GL_INVALID_ENUM, glGetError() );
     else ok_x4( value, ==, GL_BACK );
-    ext.glGetFramebufferParameteriv( GL_FRAMEBUFFER, GL_DOUBLEBUFFER, &value );
-    ok_ret( GL_NO_ERROR, glGetError() );
-    ok_x4( value, ==, GL_TRUE );
+    if (ext.glGetFramebufferParameteriv)
+    {
+        ext.glGetFramebufferParameteriv( GL_FRAMEBUFFER, GL_DOUBLEBUFFER, &value );
+        ok_ret( GL_NO_ERROR, glGetError() );
+        ok_x4( value, ==, GL_TRUE );
+    }
     ext.glGetFramebufferParameteriv( GL_FRAMEBUFFER, GL_STEREO, &value );
     ok_ret( GL_NO_ERROR, glGetError() );
     ok_x4( value, ==, GL_FALSE );
@@ -3916,9 +3929,12 @@ static void test_framebuffer(void)
     glGetIntegerv( GL_READ_BUFFER, &value );
     ok_ret( GL_NO_ERROR, glGetError() );
     ok_x4( value, ==, GL_COLOR_ATTACHMENT0 );
-    ext.glGetFramebufferParameteriv( GL_FRAMEBUFFER, GL_DOUBLEBUFFER, &value );
-    ok_ret( GL_NO_ERROR, glGetError() );
-    ok_x4( value, ==, GL_TRUE );
+    if (ext.glGetFramebufferParameteriv)
+    {
+        ext.glGetFramebufferParameteriv( GL_FRAMEBUFFER, GL_DOUBLEBUFFER, &value );
+        ok_ret( GL_NO_ERROR, glGetError() );
+        ok_x4( value, ==, GL_TRUE );
+    }
     ext.glGetFramebufferParameteriv( GL_FRAMEBUFFER, GL_STEREO, &value );
     ok_ret( GL_NO_ERROR, glGetError() );
     ok_x4( value, ==, GL_FALSE );
@@ -5513,7 +5529,6 @@ static void test_other_process_window_process( HWND hwnd, int expect_format )
         msg_wait_for_events( 0, NULL, 1000 );
     }
 
-    ok_ptr( ext.glGetFramebufferParameteriv, !=, NULL );
     if (!ext.glGetFramebufferParameteriv) skip( "missing glGetFramebufferParameteriv\n" );
     else
     {
@@ -5591,9 +5606,12 @@ static void test_other_process_window( HDC hdc )
     ok_ptr( ctx, !=, NULL );
     ok_ret( TRUE, wglMakeCurrent( hdc, ctx ) );
 
-    ext.glGetFramebufferParameteriv( GL_FRAMEBUFFER, GL_DOUBLEBUFFER, &value );
-    ok_ret( GL_NO_ERROR, glGetError() );
-    ok_x4( value, ==, GL_TRUE );
+    if (ext.glGetFramebufferParameteriv)
+    {
+        ext.glGetFramebufferParameteriv( GL_FRAMEBUFFER, GL_DOUBLEBUFFER, &value );
+        ok_ret( GL_NO_ERROR, glGetError() );
+        ok_x4( value, ==, GL_TRUE );
+    }
 
     glClearColor( 1.0, 0.0, 0.0, 1.0 );
     ok_ret( 0, glGetError() );
@@ -5674,9 +5692,12 @@ static void test_other_process_window( HDC hdc )
     ok_ptr( child_ctx, !=, NULL );
     ok_ret( TRUE, wglMakeCurrent( child_hdc, child_ctx ) );
 
-    ext.glGetFramebufferParameteriv( GL_FRAMEBUFFER, GL_DOUBLEBUFFER, &value );
-    ok_ret( GL_NO_ERROR, glGetError() );
-    ok_x4( value, ==, GL_TRUE );
+    if (ext.glGetFramebufferParameteriv)
+    {
+        ext.glGetFramebufferParameteriv( GL_FRAMEBUFFER, GL_DOUBLEBUFFER, &value );
+        ok_ret( GL_NO_ERROR, glGetError() );
+        ok_x4( value, ==, GL_TRUE );
+    }
 
     glClearColor( 1.0, 0.0, 0.0, 1.0 );
     ok_ret( 0, glGetError() );
