@@ -48,6 +48,7 @@ struct wex_session0_request
         unsigned int name_size;   /* PIPE, PIPE_WAIT: the size in bytes of the pipe name after the description */
         unsigned int session_id;  /* SESSION_ID: the id the server asks for (0: any) */
         unsigned int block;       /* BLOCK: the block of ids the server asks for again (0: a new one) */
+        unsigned int launch_use;  /* ROOT_LAUNCH: WEX_LAUNCH_ONE_USE or WEX_LAUNCH_MULTI_USE */
         unsigned int unused;      /* USER_HIVE, HIVE_UNLOAD: 0 */
     };
 };
@@ -87,11 +88,13 @@ struct wex_session0_request
  * the ids of different servers never meet. No token description, no descriptor. */
 #define WEX_SESSION0_BLOCK        8
 #define WEX_ID_BLOCK_SIZE         4096
-/* B241: root's request for a launch capability (wex-s0-run): no description, no descriptor; unused 0 one-use,
- * 1 for a Unix program and its descendants (wex-s0-run --unix);
+/* B241: root's request for a launch capability (wex-s0-run): no description, no descriptor; launch_use
+ * WEX_LAUNCH_ONE_USE, or WEX_LAUNCH_MULTI_USE for a Unix program and its descendants (wex-s0-run --unix);
  * the reply carries the capability's descriptor in SCM_RIGHTS when its status is 0. Root only. A program started
  * with the descriptor in WINE_S0_LAUNCH_FD connects through it (docs/SESSION0_LAUNCH_CAPABILITY.md) */
 #define WEX_SESSION0_ROOT_LAUNCH  9
+#define WEX_LAUNCH_ONE_USE        0
+#define WEX_LAUNCH_MULTI_USE      1
 #define WEX_ID_BLOCK_COUNT        4096  /* indices below 2^24: ids below 2^26, as on Windows */
 
 /* orders */

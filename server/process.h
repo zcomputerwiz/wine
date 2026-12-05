@@ -142,6 +142,7 @@ extern int any_process( int (*cb)(struct process *, void *), void *user );
 extern unsigned int process_e1s_profile_committable( struct process * );
 extern int pidfd_pid( int pidfd );
 extern void process_join_job( struct process *process, struct object *job );  /* B241 */
+extern int process_job_ended( struct object *job );  /* B241 R2 */
 #ifdef WEX_E1S6_TRANSPORT_TEST
 extern int wex_dialog_pass_credentials( int fd );
 extern int process_pin_matches( struct process *process );
