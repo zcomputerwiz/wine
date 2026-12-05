@@ -285,6 +285,12 @@ static BOOL wayland_pbuffer_create(HDC hdc, int format, SIZE size, BOOL largest,
           hdc, format, debugstr_size(&size), largest, texture_format, texture_target, max_level, drawable);
 
     if (!(gl = opengl_drawable_create(&wayland_pbuffer_funcs, format, NULL, &size))) return FALSE;
+    /* The window surface's front buffer is private to each context on hardware drivers (Mesa svga), so the memory DC
+     * copies, which use an internal context, would miss the client's rendering: use the back buffer, as windows do. */
+    opengl_drawable_map_buffer(&gl->base, GL_FRONT_LEFT, GL_BACK_LEFT);
+    opengl_drawable_map_buffer(&gl->base, GL_FRONT, GL_BACK);
+    opengl_drawable_map_buffer(&gl->base, GL_FRONT_AND_BACK, GL_BACK);
+    if (gl->base.stereo) opengl_drawable_map_buffer(&gl->base, GL_FRONT_RIGHT, GL_BACK_RIGHT);
     /* Wayland EGL doesn't support pixmap or pbuffer, create a dummy window surface to act as the target render surface. */
     if (!(gl->surface = wl_compositor_create_surface(process_wayland.wl_compositor))) goto err;
     if (!(gl->window = wl_egl_window_create(gl->surface, size.cx, size.cy))) goto err;
