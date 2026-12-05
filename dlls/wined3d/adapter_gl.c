@@ -243,6 +243,7 @@ static const struct wined3d_extension_map wgl_extension_map[] =
 {
     {"WGL_ARB_pixel_format",                WGL_ARB_PIXEL_FORMAT             },
     {"WGL_EXT_swap_control",                WGL_EXT_SWAP_CONTROL             },
+    {"WGL_WINE_layer",                      WGL_WINE_LAYER                   },
     {"WGL_WINE_pixel_format_passthrough",   WGL_WINE_PIXEL_FORMAT_PASSTHROUGH},
     {"WGL_WINE_query_renderer",             WGL_WINE_QUERY_RENDERER          },
 };
@@ -2593,14 +2594,21 @@ static void load_gl_funcs(struct wined3d_gl_info *gl_info)
     USE_GL_FUNC(glTextureBarrierNV);
     /* WGL extensions */
     USE_GL_FUNC(wglChoosePixelFormatARB)
+    USE_GL_FUNC(wglCommitLayersWINE)
+    USE_GL_FUNC(wglCreateLayerWINE)
+    USE_GL_FUNC(wglDestroyLayerWINE)
     USE_GL_FUNC(wglGetExtensionsStringARB)
     USE_GL_FUNC(wglGetPixelFormatAttribfvARB)
     USE_GL_FUNC(wglGetPixelFormatAttribivARB)
     USE_GL_FUNC(wglQueryCurrentRendererIntegerWINE)
     USE_GL_FUNC(wglQueryCurrentRendererStringWINE)
+    USE_GL_FUNC(wglQueryLayerWINE)
     USE_GL_FUNC(wglQueryRendererIntegerWINE)
     USE_GL_FUNC(wglQueryRendererStringWINE)
+    USE_GL_FUNC(wglSetLayerAttribsWINE)
+    USE_GL_FUNC(wglSetLayerBuffersWINE)
     USE_GL_FUNC(wglSetPixelFormatWINE)
+    USE_GL_FUNC(wglShowLayerBufferWINE)
     USE_GL_FUNC(wglSwapIntervalEXT)
 
     /* Newer core functions */
