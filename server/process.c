@@ -1775,9 +1775,12 @@ DECL_HANDLER(new_process)
         close( socket_fd );
         goto done;
     }
-    /* B238: an explicit debugger is attached to a protected process only if the process that debugs through the
-     * debug object dominates it; otherwise the creation fails with 5 (section 2, "Debugging") */
-    if (debug_obj && protection && !protection_dominates( debug_obj_protection( debug_obj ), protection ))
+    /* B238: an explicit debugger is attached to a protected process only if both the creator and the process that
+     * debugs through the debug object dominate it, as debug_process requires; otherwise the creation fails with 5
+     * (section 2, "Debugging") */
+    if (debug_obj && protection &&
+        (!protection_dominates( current->process->protection, protection ) ||
+         !protection_dominates( debug_obj_protection( debug_obj ), protection )))
     {
         set_error( STATUS_ACCESS_DENIED );
         close( socket_fd );
