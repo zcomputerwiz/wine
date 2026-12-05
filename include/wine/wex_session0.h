@@ -30,9 +30,9 @@
 /* the link message from a user's server to session 0: header, then the token description; SCM_RIGHTS carries
  * the channel. Session 0 answers with a reply. One message per connection. */
 #define WEX_SESSION0_MAGIC    0x30535857  /* "WXS0" */
-#define WEX_SESSION0_VERSION  14  /* 10: X5; 11: B164, PIPE carries the opener's access; 12: X1; 13: B84, the
+#define WEX_SESSION0_VERSION  15  /* 10: X5; 11: B164, PIPE carries the opener's access; 12: X1; 13: B84, the
                                    * elevation policy in the SESSION_ID reply; 14: B104, PIPE carries the
-                                   * opener's quality of service */
+                                   * opener's quality of service; 15: B216, LAUNCH */
 #define WEX_SESSION0_MAX_MSG  65536
 
 struct wex_session0_request
@@ -133,12 +133,53 @@ struct wex_session0_order_reply
                                    * cancelled): the wait's status (index, STATUS_ABANDONED_WAIT_0 + index, or
                                    * STATUS_CANCELLED after a CANCEL whose ref is the WAIT's call number) */
 #define WEX_X_ACK             15  /* X1: holder to owner, no body, no reply: only the low-water mark in status */
+#define WEX_X_LAUNCH          16  /* B216 step 2: session 0 to a user's server: struct wex_x_launch_req, the caller's
+                                   * description, then the image path, command line and directory (WCHARs); started
+                                   * suspended by the session's service manager. Reply: a reference to the process
+                                   * (as an OPEN of WEX_X_KIND_PROCESS: struct wex_x_granted), struct wex_x_launch_reply */
+#define WEX_X_LAUNCH_CTL      17  /* B216 step 2: session 0 to a user's server: struct wex_x_launch_ctl (resume the
+                                   * launch, or end it while it never ran); reply: status */
 #define WEX_X_REPLY           0x80000000
 
 /* OPEN kinds; the lab build has its counter */
 #define WEX_X_KIND_GLOBAL     1           /* X5 (M1): a name in session 0's \BaseNamedObjects; the "name" is a struct
                                            * wex_x_global_open, the name, then a creation's descriptor */
 #define WEX_X_KIND_PROCESS    2           /* X3 (M3): the name is a process id (unsigned int); session 0 callers only */
+
+/* B216 step 2 (docs/SESSION0_USER_LAUNCH.md): a service of session 0 starts a process in a linked session */
+#define WEX_LAUNCH_SUSPENDED  1     /* the caller asked for CREATE_SUSPENDED: it resumes the thread itself */
+#define WEX_LAUNCH_NO_WINDOW  2     /* CREATE_NO_WINDOW: no console window */
+/* new_process's wex_launch, in a user's server: the registered launcher starts a queued launch; the reply gives the
+ * child's Unix environment (the session's view, never the launcher's) */
+#define WEX_LAUNCH_SESSION_CHILD 0x100
+/* the process attribute the launcher passes to NtCreateUserProcess: the launch's id (PS_ATTRIBUTE_INPUT, Value) */
+#define WEX_PS_ATTRIBUTE_LAUNCH_ID (0x7f01 | 0x20000)
+struct wex_x_launch_req
+{
+    unsigned int       flags;       /* WEX_LAUNCH_* */
+    unsigned int       show;        /* STARTUPINFO's wShowWindow, with STARTF_USESHOWWINDOW in show_set */
+    unsigned int       show_set;
+    unsigned int       caller_pid;  /* the service's process in session 0 (audit) */
+    unsigned long long file_id;     /* the image's file index as session 0 sees it (st_ino); 0: not known */
+    unsigned long long file_size;   /* the image's size as session 0 sees it */
+    unsigned long long file_dev;    /* the image's device (st_dev) as session 0 sees it */
+    unsigned int       image_len;   /* bytes of the image's Windows path (after the description) */
+    unsigned int       cmdline_len; /* bytes of the command line */
+    unsigned int       cwd_len;     /* bytes of the working directory asked for (a hint), or 0 */
+    unsigned int       reserved;
+};
+struct wex_x_launch_reply
+{
+    unsigned int       pid;
+    unsigned int       tid;
+};
+#define WEX_LAUNCH_RESUME     1     /* the process runs (its first thread is resumed) */
+#define WEX_LAUNCH_END        2     /* the launch never ran and every handle to it in session 0 is closed (A1) */
+struct wex_x_launch_ctl
+{
+    unsigned int       op;          /* WEX_LAUNCH_* */
+    unsigned int       pid;
+};
 
 /* X5 (M1, C1): the object types of WEX_X_KIND_GLOBAL, each one entry of the routing's table */
 #define WEX_X_TYPE_SECTION    1
@@ -289,6 +330,7 @@ struct wex_x_info_req
 #define WEX_PCALL_OPEN        0   /* open_process's own remote branch (X3) */
 #define WEX_PCALL_READ        1   /* NtReadVirtualMemory (X4) */
 #define WEX_PCALL_TOKEN       2   /* NtOpenProcessTokenEx (X4) */
+#define WEX_PCALL_LAUNCH      3   /* B216 step 2: a process started in a linked session (new_process, session 0) */
 
 /* X4: a read of a process's memory (PROCESS_VM_READ in the reference): at most WEX_X_MAX_READ bytes a request, so the
  * reply stays in one frame; larger reads are split by the holder */

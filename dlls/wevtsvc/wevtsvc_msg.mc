@@ -81,3 +81,21 @@ SymbolicName=WEX_MSG_SERVICE_CRASH
 Language=ENU
 The %1 service stopped unexpectedly, %2 time(s) so far.
 .
+; WineExplorer Session 0 (B216 step 2, docs/SESSION0_USER_LAUNCH.md section 7): a service of session 0 started, or
+; was refused, a process in a user's session. %1 the service's process in session 0, %2 the session, %3 the user,
+; %4 the image, %5 the command line (at most 256 characters), %6 the result
+MessageId=9100
+SymbolicName=WEX_MSG_SESSION_LAUNCH
+Language=ENU
+Process %1 of session 0 started a program in session %2 as %3: %4 (command line: %5).
+.
+MessageId=9101
+SymbolicName=WEX_MSG_SESSION_LAUNCH_REFUSED
+Language=ENU
+Process %1 of session 0 was refused a program in session %2 as %3: %4 (command line: %5). Result: %6
+.
+MessageId=9102
+SymbolicName=WEX_MSG_SESSION_LAUNCH_LOST
+Language=ENU
+%1 records of programs that services of session 0 started in users' sessions were lost before the Event Log read them. Session 0's server log still has them.
+.

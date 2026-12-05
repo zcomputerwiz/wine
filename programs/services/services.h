@@ -141,6 +141,9 @@ extern HANDLE exit_event;
 DWORD RPC_Init(void);
 void RPC_Stop(void);
 
+/* WineExplorer B216 step 2 (launch.c): a session's service manager starts session 0's launches */
+void start_launch_collector(void);
+
 /* from utils.c */
 
 BOOL check_multisz(LPCWSTR lpMultiSz, DWORD cbSize);

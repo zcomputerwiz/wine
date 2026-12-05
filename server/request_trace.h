@@ -75,6 +75,11 @@ static void dump_new_process_request( const struct new_process_request *req )
     fprintf( stderr, ", info_size=%u", req->info_size );
     fprintf( stderr, ", handles_size=%u", req->handles_size );
     fprintf( stderr, ", jobs_size=%u", req->jobs_size );
+    fprintf( stderr, ", wex_launch=%08x", req->wex_launch );
+    fprintf( stderr, ", wex_launch_id=%08x", req->wex_launch_id );
+    dump_uint64( ", wex_file_id=", &req->wex_file_id );
+    dump_uint64( ", wex_file_size=", &req->wex_file_size );
+    dump_uint64( ", wex_file_dev=", &req->wex_file_dev );
     dump_varargs_object_attributes( ", objattr=", cur_size );
     dump_varargs_uints( ", handles=", min( cur_size, req->handles_size ));
     dump_varargs_uints( ", jobs=", min( cur_size, req->jobs_size ));
@@ -88,6 +93,64 @@ static void dump_new_process_reply( const struct new_process_reply *req )
     fprintf( stderr, ", pid=%04x", req->pid );
     fprintf( stderr, ", handle=%04x", req->handle );
     fprintf( stderr, ", keep_group=%d", req->keep_group );
+    dump_varargs_bytes( ", wex_env=", cur_size );
+}
+
+static void dump_register_session_launcher_request( const struct register_session_launcher_request *req )
+{
+}
+
+static void dump_register_session_launcher_reply( const struct register_session_launcher_reply *req )
+{
+    fprintf( stderr, " event=%04x", req->event );
+}
+
+static void dump_get_session_launch_request( const struct get_session_launch_request *req )
+{
+}
+
+static void dump_get_session_launch_reply( const struct get_session_launch_reply *req )
+{
+    fprintf( stderr, " id=%08x", req->id );
+    fprintf( stderr, ", token=%04x", req->token );
+    fprintf( stderr, ", launch_size=%u", req->launch_size );
+    dump_varargs_bytes( ", data=", cur_size );
+}
+
+static void dump_set_session_launch_result_request( const struct set_session_launch_result_request *req )
+{
+    fprintf( stderr, " id=%08x", req->id );
+    fprintf( stderr, ", status=%08x", req->status );
+    fprintf( stderr, ", pid=%04x", req->pid );
+}
+
+static void dump_x_launch_result_request( const struct x_launch_result_request *req )
+{
+    fprintf( stderr, " call=%04x", req->call );
+}
+
+static void dump_x_launch_result_reply( const struct x_launch_result_reply *req )
+{
+    fprintf( stderr, " process=%04x", req->process );
+    fprintf( stderr, ", thread=%04x", req->thread );
+    fprintf( stderr, ", pid=%04x", req->pid );
+    fprintf( stderr, ", tid=%04x", req->tid );
+}
+
+static void dump_get_session_launch_audit_request( const struct get_session_launch_audit_request *req )
+{
+    fprintf( stderr, " after=%08x", req->after );
+}
+
+static void dump_get_session_launch_audit_reply( const struct get_session_launch_audit_reply *req )
+{
+    fprintf( stderr, " seq=%08x", req->seq );
+    fprintf( stderr, ", caller_pid=%04x", req->caller_pid );
+    fprintf( stderr, ", session=%08x", req->session );
+    fprintf( stderr, ", status=%08x", req->status );
+    fprintf( stderr, ", sid_len=%u", req->sid_len );
+    fprintf( stderr, ", image_len=%u", req->image_len );
+    dump_varargs_bytes( ", data=", cur_size );
 }
 
 static void dump_get_new_process_info_request( const struct get_new_process_info_request *req )
@@ -1324,6 +1387,27 @@ static void dump_get_session0_use_reply( const struct get_session0_use_reply *re
 {
     fprintf( stderr, " client=%d", req->client );
     fprintf( stderr, ", server=%d", req->server );
+}
+
+static void dump_get_session0_sessions_request( const struct get_session0_sessions_request *req )
+{
+}
+
+static void dump_get_session0_sessions_reply( const struct get_session0_sessions_reply *req )
+{
+    fprintf( stderr, " count=%08x", req->count );
+    dump_varargs_uints( ", sessions=", cur_size );
+}
+
+static void dump_get_session_user_token_request( const struct get_session_user_token_request *req )
+{
+    fprintf( stderr, " session=%08x", req->session );
+    fprintf( stderr, ", access=%08x", req->access );
+}
+
+static void dump_get_session_user_token_reply( const struct get_session_user_token_reply *req )
+{
+    fprintf( stderr, " token=%04x", req->token );
 }
 
 static void dump_get_caller_class_request( const struct get_caller_class_request *req )
@@ -4005,6 +4089,11 @@ typedef void (*dump_func)( const void *req );
 static const dump_func req_dumpers[REQ_NB_REQUESTS] =
 {
     (dump_func)dump_new_process_request,
+    (dump_func)dump_register_session_launcher_request,
+    (dump_func)dump_get_session_launch_request,
+    (dump_func)dump_set_session_launch_result_request,
+    (dump_func)dump_x_launch_result_request,
+    (dump_func)dump_get_session_launch_audit_request,
     (dump_func)dump_get_new_process_info_request,
     (dump_func)dump_new_thread_request,
     (dump_func)dump_get_startup_info_request,
@@ -4113,6 +4202,8 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_rename_key_request,
     (dump_func)dump_get_registry_channel_request,
     (dump_func)dump_get_session0_use_request,
+    (dump_func)dump_get_session0_sessions_request,
+    (dump_func)dump_get_session_user_token_request,
     (dump_func)dump_get_caller_class_request,
     (dump_func)dump_accounts_forward_request,
     (dump_func)dump_accounts_result_request,
@@ -4355,6 +4446,11 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
 static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
 {
     (dump_func)dump_new_process_reply,
+    (dump_func)dump_register_session_launcher_reply,
+    (dump_func)dump_get_session_launch_reply,
+    NULL,
+    (dump_func)dump_x_launch_result_reply,
+    (dump_func)dump_get_session_launch_audit_reply,
     (dump_func)dump_get_new_process_info_reply,
     (dump_func)dump_new_thread_reply,
     (dump_func)dump_get_startup_info_reply,
@@ -4463,6 +4559,8 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     NULL,
     (dump_func)dump_get_registry_channel_reply,
     (dump_func)dump_get_session0_use_reply,
+    (dump_func)dump_get_session0_sessions_reply,
+    (dump_func)dump_get_session_user_token_reply,
     (dump_func)dump_get_caller_class_reply,
     (dump_func)dump_accounts_forward_reply,
     (dump_func)dump_accounts_result_reply,
@@ -4705,6 +4803,11 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
 static const char * const req_names[REQ_NB_REQUESTS] =
 {
     "new_process",
+    "register_session_launcher",
+    "get_session_launch",
+    "set_session_launch_result",
+    "x_launch_result",
+    "get_session_launch_audit",
     "get_new_process_info",
     "new_thread",
     "get_startup_info",
@@ -4813,6 +4916,8 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "rename_key",
     "get_registry_channel",
     "get_session0_use",
+    "get_session0_sessions",
+    "get_session_user_token",
     "get_caller_class",
     "accounts_forward",
     "accounts_result",

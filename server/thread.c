@@ -2156,7 +2156,14 @@ DECL_HANDLER(suspend_thread)
 DECL_HANDLER(resume_thread)
 {
     struct thread *thread;
+    unsigned int prev;
 
+    /* WineExplorer B216 step 2: the thread stand-in of a launch in a linked session (session 0) */
+    if (x_remote_thread_resume( req->handle, &prev ))
+    {
+        if (!get_error()) reply->count = prev;
+        return;
+    }
     if ((thread = get_thread_from_handle( req->handle, THREAD_SUSPEND_RESUME )))
     {
         reply->count = resume_thread( thread );

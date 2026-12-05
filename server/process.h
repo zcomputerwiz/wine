@@ -147,6 +147,8 @@ extern int process_pin_matches( struct process *process );
 extern int process_unstarted_suspended( struct process *process );
 #endif
 extern void *get_ptid_entry( unsigned int id );
+extern struct token *session_logon_token(void);
+extern void end_launch_process( struct process *process );
 extern struct process *create_process( int fd, struct process *parent, unsigned int flags,
                                        const struct startup_info_data *info,
                                        const struct security_descriptor *sd, const obj_handle_t *handles,
