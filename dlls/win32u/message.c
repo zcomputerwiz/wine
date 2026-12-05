@@ -4561,8 +4561,8 @@ static BOOL process_message( struct send_message_info *info, DWORD_PTR *res_ptr,
     spy_enter_message( SPY_SENDMESSAGE, info->hwnd, info->msg, info->wparam, info->lparam );
 
     if (info->dest_tid != GetCurrentThreadId() ||
-        /* When the callback pointer is NULL and the data is 1, don't wait for the result */
-        (info->type == MSG_CALLBACK && !info->callback && info->data == 1))
+        /* SendMessageCallback without a callback and with data 1 queues the message even for this thread */
+        (info->type == MSG_NOTIFY && !info->callback && info->data == 1))
     {
         if (dest_pid != GetCurrentProcessId() && (info->type == MSG_ASCII || info->type == MSG_UNICODE))
             info->type = MSG_OTHER_PROCESS;
@@ -4768,14 +4768,16 @@ BOOL send_notify_message( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, BOO
         return FALSE;
     }
 
-    info.type    = MSG_NOTIFY;
-    info.hwnd    = hwnd;
-    info.msg     = msg;
-    info.wparam  = wparam;
-    info.lparam  = lparam;
-    info.flags   = 0;
-    info.wm_char = WMCHAR_MAP_SENDMESSAGETIMEOUT;
-    info.params  = NULL;
+    info.type     = MSG_NOTIFY;
+    info.hwnd     = hwnd;
+    info.msg      = msg;
+    info.wparam   = wparam;
+    info.lparam   = lparam;
+    info.flags    = 0;
+    info.callback = NULL;
+    info.data     = 0;
+    info.wm_char  = WMCHAR_MAP_SENDMESSAGETIMEOUT;
+    info.params   = NULL;
 
     return process_message( &info, NULL, ansi );
 }
@@ -4792,7 +4794,9 @@ static BOOL send_message_callback( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lp
         return FALSE;
     }
 
-    info.type     = MSG_CALLBACK;
+    /* without a callback the message is a notification: the receiver gets ISMEX_NOTIFY, and ReplyMessage
+     * does not add ISMEX_REPLIED (measured on Windows 11, 64 and 32 bit) */
+    info.type     = params->callback ? MSG_CALLBACK : MSG_NOTIFY;
     info.hwnd     = hwnd;
     info.msg      = msg;
     info.wparam   = wparam;
