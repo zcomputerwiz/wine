@@ -1032,6 +1032,185 @@ static void test_NtQueryLicenseKey(void)
     ok(len == sizeof(value), "expected len = %lu, got %lu\n", (DWORD)sizeof(value), len);
 
     pRtlFreeUnicodeString(&name);
+
+    /* NULL name with valid type, buffer and length */
+    type = 0xdead;
+    len = 0xbeef;
+    status = pNtQueryLicenseValue(NULL, &type, buffer, sizeof(buffer), &len);
+    ok(status == STATUS_INVALID_PARAMETER, "NtQueryLicenseValue returned %08lx, expected STATUS_INVALID_PARAMETER\n", status);
+    ok(type == 0xdead, "expected unmodified value for type, got %lu\n", type);
+    ok(len == 0xbeef, "expected unmodified value for len, got %lu\n", len);
+
+    /* NULL result length with a valid name */
+    pRtlCreateUnicodeStringFromAsciiz(&name, "Nonexistent-License-Value");
+    type = 0xdead;
+    status = pNtQueryLicenseValue(&name, &type, buffer, sizeof(buffer), NULL);
+    ok(status == STATUS_INVALID_PARAMETER, "NtQueryLicenseValue returned %08lx, expected STATUS_INVALID_PARAMETER\n", status);
+    ok(type == 0xdead, "expected unmodified value for type, got %lu\n", type);
+    pRtlFreeUnicodeString(&name);
+
+    /* NULL type with a valid name */
+    pRtlCreateUnicodeStringFromAsciiz(&name, "Nonexistent-License-Value");
+    len = 0xbeef;
+    status = pNtQueryLicenseValue(&name, NULL, buffer, sizeof(buffer), &len);
+    ok(status == STATUS_OBJECT_NAME_NOT_FOUND, "NtQueryLicenseValue returned %08lx, expected STATUS_OBJECT_NAME_NOT_FOUND\n", status);
+    ok(len == 0xbeef || broken(!len) /* Win11 */, "expected unmodified value for len, got %lu\n", len);
+    pRtlFreeUnicodeString(&name);
+
+    /* empty UNICODE_STRING name */
+    pRtlCreateUnicodeStringFromAsciiz(&name, "");
+    type = 0xdead;
+    len = 0xbeef;
+    status = pNtQueryLicenseValue(&name, &type, buffer, sizeof(buffer), &len);
+    ok(status == STATUS_INVALID_PARAMETER, "NtQueryLicenseValue returned %08lx, expected STATUS_INVALID_PARAMETER\n", status);
+    ok(type == 0xdead, "expected unmodified value for type, got %lu\n", type);
+    ok(len == 0xbeef, "expected unmodified value for len, got %lu\n", len);
+    pRtlFreeUnicodeString(&name);
+
+    /* missing name, with the length sentinel rule */
+    pRtlCreateUnicodeStringFromAsciiz(&name, "Nonexistent-License-Value");
+    type = 0xdead;
+    len = 0xbeef;
+    status = pNtQueryLicenseValue(&name, &type, buffer, sizeof(buffer), &len);
+    ok(status == STATUS_OBJECT_NAME_NOT_FOUND, "NtQueryLicenseValue returned %08lx, expected STATUS_OBJECT_NAME_NOT_FOUND\n", status);
+    ok(type == 0xdead, "expected unmodified value for type, got %lu\n", type);
+    ok(len == 0xbeef || broken(!len) /* Win11 */, "expected unmodified value for len, got %lu\n", len);
+    pRtlFreeUnicodeString(&name);
+
+    /* Wine-only: values under HKLM\Software\Wine\LicenseInformation are readable */
+    if (!strcmp(winetest_platform, "wine"))
+    {
+        static const WCHAR keyW[] = {'\\','R','e','g','i','s','t','r','y','\\',
+                                     'M','a','c','h','i','n','e','\\',
+                                     'S','o','f','t','w','a','r','e','\\',
+                                     'W','i','n','e','\\','L','i','c','e','n','s','e',
+                                     'I','n','f','o','r','m','a','t','i','o','n',0};
+        static const WCHAR dwNameW[] = L"WineTestLicenseValueDWORD";
+        static const WCHAR szNameW[] = L"WineTestLicenseValueSZ";
+        static const WCHAR szDataW[] = L"WineTestLicenseValueData";
+        static const DWORD dwValue = 0x12345678;
+        UNICODE_STRING key, dwName, szName, szData;
+        OBJECT_ATTRIBUTES attr;
+        HANDLE keyHandle;
+        DWORD dwType, dwLen, dwOut, szType, szLen;
+
+        pRtlInitUnicodeString(&key, keyW);
+        pRtlInitUnicodeString(&dwName, dwNameW);
+        pRtlInitUnicodeString(&szName, szNameW);
+        pRtlInitUnicodeString(&szData, szDataW);
+
+        InitializeObjectAttributes(&attr, &key, 0, 0, NULL);
+        status = pNtCreateKey(&keyHandle, KEY_ALL_ACCESS, &attr, 0, NULL, 0, NULL);
+        ok(status == STATUS_SUCCESS, "NtCreateKey failed: 0x%08lx\n", status);
+        if (status != STATUS_SUCCESS)
+        {
+            skip("Could not create the LicenseInformation key\n");
+            return;
+        }
+
+        status = pNtSetValueKey(keyHandle, &dwName, 0, REG_DWORD, &dwValue, sizeof(dwValue));
+        ok(status == STATUS_SUCCESS, "NtSetValueKey failed: 0x%08lx\n", status);
+
+        status = pNtSetValueKey(keyHandle, &szName, 0, REG_SZ, szDataW, sizeof(szDataW));
+        ok(status == STATUS_SUCCESS, "NtSetValueKey failed: 0x%08lx\n", status);
+
+        /* DWORD: zero-length buffer */
+        dwType = 0xdead;
+        dwLen = 0xbeef;
+        dwOut = 0x11111111;
+        status = pNtQueryLicenseValue(&dwName, &dwType, &dwOut, 0, &dwLen);
+        ok(status == STATUS_BUFFER_TOO_SMALL, "NtQueryLicenseValue returned %08lx, expected STATUS_BUFFER_TOO_SMALL\n", status);
+        ok(dwType == REG_DWORD, "expected type = REG_DWORD, got %lu\n", dwType);
+        ok(dwLen == sizeof(dwValue), "expected len = %lu, got %lu\n", (DWORD)sizeof(dwValue), dwLen);
+
+        /* DWORD: too-small buffer */
+        dwType = 0xdead;
+        dwLen = 0;
+        dwOut = 0x11111111;
+        status = pNtQueryLicenseValue(&dwName, &dwType, &dwOut, 2, &dwLen);
+        ok(status == STATUS_BUFFER_TOO_SMALL, "NtQueryLicenseValue returned %08lx, expected STATUS_BUFFER_TOO_SMALL\n", status);
+        ok(dwType == REG_DWORD, "expected type = REG_DWORD, got %lu\n", dwType);
+        ok(dwLen == sizeof(dwValue), "expected len = %lu, got %lu\n", (DWORD)sizeof(dwValue), dwLen);
+
+        /* DWORD: exact buffer */
+        dwType = 0xdead;
+        dwLen = 0;
+        dwOut = 0xdeadbeef;
+        status = pNtQueryLicenseValue(&dwName, &dwType, &dwOut, sizeof(dwOut), &dwLen);
+        ok(status == STATUS_SUCCESS, "NtQueryLicenseValue returned %08lx, expected STATUS_SUCCESS\n", status);
+        ok(dwType == REG_DWORD, "expected type = REG_DWORD, got %lu\n", dwType);
+        ok(dwLen == sizeof(dwOut), "expected len = %lu, got %lu\n", (DWORD)sizeof(dwOut), dwLen);
+        ok(dwOut == dwValue, "expected value = 0x%08lx, got 0x%08lx\n", (DWORD)dwValue, dwOut);
+
+        /* DWORD: NULL type pointer */
+        dwLen = 0xbeef;
+        dwOut = 0xdeadbeef;
+        status = pNtQueryLicenseValue(&dwName, NULL, &dwOut, sizeof(dwOut), &dwLen);
+        ok(status == STATUS_SUCCESS, "NtQueryLicenseValue returned %08lx, expected STATUS_SUCCESS\n", status);
+        ok(dwLen == sizeof(dwOut), "expected len = %lu, got %lu\n", (DWORD)sizeof(dwOut), dwLen);
+        ok(dwOut == dwValue, "expected value = 0x%08lx, got 0x%08lx\n", (DWORD)dwValue, dwOut);
+
+        /* DWORD: NULL data with nonzero length */
+        dwType = 0xdead;
+        dwLen = 0xbeef;
+        status = pNtQueryLicenseValue(&dwName, &dwType, NULL, 2, &dwLen);
+        ok(status == STATUS_BUFFER_TOO_SMALL, "NtQueryLicenseValue returned %08lx, expected STATUS_BUFFER_TOO_SMALL\n", status);
+        ok(dwType == REG_DWORD, "expected type = REG_DWORD, got %lu\n", dwType);
+        ok(dwLen == sizeof(dwValue), "expected len = %lu, got %lu\n", (DWORD)sizeof(dwValue), dwLen);
+
+        /* REG_SZ: zero-length buffer */
+        szType = 0xdead;
+        szLen = 0xbeef;
+        memset(buffer, 0x11, sizeof(buffer));
+        status = pNtQueryLicenseValue(&szName, &szType, buffer, 0, &szLen);
+        ok(status == STATUS_BUFFER_TOO_SMALL, "NtQueryLicenseValue returned %08lx, expected STATUS_BUFFER_TOO_SMALL\n", status);
+        ok(szType == REG_SZ, "expected type = REG_SZ, got %lu\n", szType);
+        ok(szLen == sizeof(szDataW), "expected len = %lu, got %lu\n", (DWORD)sizeof(szDataW), szLen);
+
+        /* REG_SZ: too-small buffer */
+        memset(buffer, 0x11, sizeof(buffer));
+        szType = 0xdead;
+        szLen = 0;
+        status = pNtQueryLicenseValue(&szName, &szType, buffer, 2, &szLen);
+        ok(status == STATUS_BUFFER_TOO_SMALL, "NtQueryLicenseValue returned %08lx, expected STATUS_BUFFER_TOO_SMALL\n", status);
+        ok(szType == REG_SZ, "expected type REG_SZ, got %lu\n", szType);
+        ok(szLen == sizeof(szDataW), "expected len = %lu, got %lu\n", (DWORD)sizeof(szDataW), szLen);
+        ok(buffer[0] == 0x1111, "expected buffer[0] = 0x1111, got %u\n", buffer[0]);
+
+        /* REG_SZ: exact buffer */
+        memset(buffer, 0x11, sizeof(buffer));
+        szType = 0xdead;
+        szLen = 0;
+        status = pNtQueryLicenseValue(&szName, &szType, buffer, sizeof(buffer), &szLen);
+        ok(status == STATUS_SUCCESS, "NtQueryLicenseValue returned %08lx, expected STATUS_SUCCESS\n", status);
+        ok(szType == REG_SZ, "expected type = REG_SZ, got %lu\n", szType);
+        ok(szLen == sizeof(szDataW), "expected len = %lu, got %lu\n", (DWORD)sizeof(szDataW), szLen);
+        ok(!memcmp(buffer, szDataW, sizeof(szDataW)), "unexpected buffer content\n");
+
+        /* REG_SZ: NULL type pointer */
+        memset(buffer, 0x11, sizeof(buffer));
+        szLen = 0xbeef;
+        status = pNtQueryLicenseValue(&szName, NULL, buffer, sizeof(buffer), &szLen);
+        ok(status == STATUS_SUCCESS, "NtQueryLicenseValue returned %08lx, expected STATUS_SUCCESS\n", status);
+        ok(szLen == sizeof(szDataW), "expected len = %lu, got %lu\n", (DWORD)sizeof(szDataW), szLen);
+        ok(!memcmp(buffer, szDataW, sizeof(szDataW)), "unexpected buffer content\n");
+
+        /* REG_SZ: NULL data with nonzero length */
+        szType = 0xdead;
+        szLen = 0xbeef;
+        status = pNtQueryLicenseValue(&szName, &szType, NULL, 2, &szLen);
+        ok(status == STATUS_BUFFER_TOO_SMALL, "NtQueryLicenseValue returned %08lx, expected STATUS_BUFFER_TOO_SMALL\n", status);
+        ok(szType == REG_SZ, "expected type = REG_SZ, got %lu\n", szType);
+        ok(szLen == sizeof(szDataW), "expected len = %lu, got %lu\n", (DWORD)sizeof(szDataW), szLen);
+
+        /* clean up the test values */
+        status = pNtDeleteValueKey(keyHandle, &dwName);
+        ok(status == STATUS_SUCCESS, "NtDeleteValueKey failed: 0x%08lx\n", status);
+        status = pNtDeleteValueKey(keyHandle, &szName);
+        ok(status == STATUS_SUCCESS, "NtDeleteValueKey failed: 0x%08lx\n", status);
+        status = pNtClose(keyHandle);
+        ok(status == STATUS_SUCCESS, "NtClose failed: 0x%08lx\n", status);
+    }
 }
 
 static void test_RtlpNtQueryValueKey(void)
