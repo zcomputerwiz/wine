@@ -197,6 +197,13 @@ struct opengl_funcs
     PFN_wglQueryRendererStringWINE p_wglQueryRendererStringWINE;
     PFN_wglAllocateMemoryNV p_wglAllocateMemoryNV;
     PFN_wglFreeMemoryNV p_wglFreeMemoryNV;
+    PFN_wglCreateLayerWINE p_wglCreateLayerWINE;
+    PFN_wglSetLayerBuffersWINE p_wglSetLayerBuffersWINE;
+    PFN_wglSetLayerAttribsWINE p_wglSetLayerAttribsWINE;
+    PFN_wglShowLayerBufferWINE p_wglShowLayerBufferWINE;
+    PFN_wglCommitLayersWINE p_wglCommitLayersWINE;
+    PFN_wglQueryLayerWINE p_wglQueryLayerWINE;
+    PFN_wglDestroyLayerWINE p_wglDestroyLayerWINE;
 
     void (*p_set_root_context)( struct opengl_context *root );
     void (*p_get_pixel_formats)( struct wgl_pixel_format *formats, UINT max_formats, UINT *num_formats, UINT *num_onscreen_formats );
@@ -297,6 +304,29 @@ W32KAPI void opengl_drawable_release( struct opengl_drawable *drawable );
 
 W32KAPI void set_window_opengl_drawable( HWND hwnd, struct opengl_drawable *drawable, BOOL current );
 
+/* WGL_WINE_layer: one exported back buffer, a single plane dmabuf */
+struct opengl_layer_buffer
+{
+    int                 fd;
+    UINT                format;         /* DRM fourcc */
+    UINT64              modifier;
+    UINT                offset;
+    UINT                stride;
+};
+
+/* WGL_WINE_layer: the state of a layer, applied at the next commit of its toplevel window */
+struct opengl_layer_state
+{
+    RECT                rect;           /* raw physical, relative to the toplevel's visible rect; empty: hidden */
+    RECT                source;         /* in buffer pixels; empty: the whole buffer */
+    UINT                opacity;        /* 0 to 65535 */
+    UINT                corner_radius;  /* raw physical pixels, 0: none */
+    UINT                corner_mask;    /* 1 top left, 2 top right, 4 bottom right, 8 bottom left */
+    UINT                filter;         /* 0 linear, 1 nearest */
+    int                 buffer;         /* buffer to show, -1: none */
+    UINT                show_count;     /* changes with every show, so a buffer shown again is attached again */
+};
+
 /* interface between win32u and the user drivers */
 struct opengl_driver_funcs
 {
@@ -314,6 +344,13 @@ struct opengl_driver_funcs
     D3DKMT_HANDLE (*p_texture_export)( GLuint texture, D3DKMT_HANDLE *global );
     BOOL (*p_texture_import)( GLuint texture, D3DKMT_HANDLE local, SIZE size );
     BOOL (*p_cleanup_thread)(void);
+    /* WGL_WINE_layer, NULL when the driver has no compositor layers */
+    void *(*p_layer_create)( HWND hwnd );
+    BOOL (*p_layer_set_buffers)( void *layer, UINT count, const struct opengl_layer_buffer *buffers, SIZE size );
+    /* every layer of toplevel, bottom to top, applied at once by the next commit of its window surface */
+    BOOL (*p_layer_commit)( HWND toplevel, UINT count, void **layers, const struct opengl_layer_state *states );
+    BOOL (*p_layer_query)( void *layer, GLenum attribute, GLint *value );
+    void (*p_layer_destroy)( void *layer );
     BOOL broken_sharing;
     BOOL context_format;
 };

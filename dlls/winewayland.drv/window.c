@@ -449,6 +449,7 @@ void WAYLAND_DestroyWindow(HWND hwnd)
 
     TRACE("%p\n", hwnd);
 
+    wayland_layers_window_destroyed(hwnd);
     if (!(data = wayland_win_data_get(hwnd))) return;
     wayland_win_data_destroy(data);
 }

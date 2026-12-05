@@ -367,6 +367,7 @@ extern BOOL client_surface_get_size( struct client_surface *surface, SIZE *virtu
 extern void use_window_client_surface( struct client_surface *surface, BOOL use );
 extern struct client_surface *get_unused_client_surface( HWND hwnd, int format, BOOL raw );
 extern SIZE get_client_swapchain_size( HWND toplevel, HWND hwnd );
+extern RECT get_client_layer_rects( HWND hwnd, HWND *toplevel, RECT *monitor_rect );
 extern HICON get_window_icon_info( HWND hwnd, UINT type, HICON icon, ICONINFO *ret );
 extern void init_startup_info(void);
 

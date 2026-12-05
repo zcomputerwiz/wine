@@ -328,6 +328,42 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
             <param><ptype>GLint</ptype> <name>renderer</name></param>
             <param><ptype>GLenum</ptype> <name>attribute</name></param>
         </command>
+        <command>
+            <proto>GLuint <name>wglCreateLayerWINE</name></proto>
+            <param><ptype>HDC</ptype> <name>hdc</name></param>
+        </command>
+        <command>
+            <proto>BOOL <name>wglSetLayerBuffersWINE</name></proto>
+            <param><ptype>GLuint</ptype> <name>layer</name></param>
+            <param><ptype>GLsizei</ptype> <name>count</name></param>
+            <param class="texture" len="count">const <ptype>GLuint</ptype> *<name>textures</name></param>
+            <param><ptype>GLsizei</ptype> <name>width</name></param>
+            <param><ptype>GLsizei</ptype> <name>height</name></param>
+        </command>
+        <command>
+            <proto>BOOL <name>wglSetLayerAttribsWINE</name></proto>
+            <param><ptype>GLuint</ptype> <name>layer</name></param>
+            <param>const <ptype>GLint</ptype> *<name>attribs</name></param>
+        </command>
+        <command>
+            <proto>BOOL <name>wglShowLayerBufferWINE</name></proto>
+            <param><ptype>GLuint</ptype> <name>layer</name></param>
+            <param><ptype>GLint</ptype> <name>index</name></param>
+        </command>
+        <command>
+            <proto>BOOL <name>wglCommitLayersWINE</name></proto>
+            <param><ptype>HDC</ptype> <name>hdc</name></param>
+        </command>
+        <command>
+            <proto>BOOL <name>wglQueryLayerWINE</name></proto>
+            <param><ptype>GLuint</ptype> <name>layer</name></param>
+            <param><ptype>GLenum</ptype> <name>attribute</name></param>
+            <param><ptype>GLint</ptype> *<name>value</name></param>
+        </command>
+        <command>
+            <proto>BOOL <name>wglDestroyLayerWINE</name></proto>
+            <param><ptype>GLuint</ptype> <name>layer</name></param>
+        </command>
     </commands>
 
     <feature api="gl" name="GL_VERSION_1_0" number="1.0">
@@ -354,6 +390,26 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
         <enum value="0x818B" name="WGL_RENDERER_OPENGL_COMPATIBILITY_PROFILE_VERSION_WINE"/>
         <enum value="0x818C" name="WGL_RENDERER_OPENGL_ES_PROFILE_VERSION_WINE"/>
         <enum value="0x818D" name="WGL_RENDERER_OPENGL_ES2_PROFILE_VERSION_WINE"/>
+    </enums>
+
+    <!-- WineExplorer: compositor layers for DirectComposition, private to Wine -->
+    <enums namespace="WGL" group="LayerWINE">
+        <enum value="0x81A0" name="WGL_LAYER_X_WINE"/>
+        <enum value="0x81A1" name="WGL_LAYER_Y_WINE"/>
+        <enum value="0x81A2" name="WGL_LAYER_WIDTH_WINE"/>
+        <enum value="0x81A3" name="WGL_LAYER_HEIGHT_WINE"/>
+        <enum value="0x81A4" name="WGL_LAYER_SOURCE_X_WINE"/>
+        <enum value="0x81A5" name="WGL_LAYER_SOURCE_Y_WINE"/>
+        <enum value="0x81A6" name="WGL_LAYER_SOURCE_WIDTH_WINE"/>
+        <enum value="0x81A7" name="WGL_LAYER_SOURCE_HEIGHT_WINE"/>
+        <enum value="0x81A8" name="WGL_LAYER_OPACITY_WINE"/>
+        <enum value="0x81A9" name="WGL_LAYER_CORNER_RADIUS_WINE"/>
+        <enum value="0x81AA" name="WGL_LAYER_CORNER_MASK_WINE"/>
+        <enum value="0x81AB" name="WGL_LAYER_FILTER_WINE"/>
+        <enum value="0x81AC" name="WGL_LAYER_Z_ORDER_WINE"/>
+        <enum value="0x81AD" name="WGL_LAYER_PRESENTED_BUFFER_WINE"/>
+        <enum value="0x81AE" name="WGL_LAYER_EFFECTS_WINE"/>
+        <enum value="0x81AF" name="WGL_LAYER_RELEASED_BUFFERS_WINE"/>
     </enums>
 
     <extensions>
@@ -434,6 +490,33 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
                 <command name="wglQueryCurrentRendererStringWINE"/>
                 <command name="wglQueryRendererIntegerWINE"/>
                 <command name="wglQueryRendererStringWINE"/>
+            </require>
+        </extension>
+        <extension name="WGL_WINE_layer" supported="wgl">
+            <require>
+                <enum name="WGL_LAYER_X_WINE"/>
+                <enum name="WGL_LAYER_Y_WINE"/>
+                <enum name="WGL_LAYER_WIDTH_WINE"/>
+                <enum name="WGL_LAYER_HEIGHT_WINE"/>
+                <enum name="WGL_LAYER_SOURCE_X_WINE"/>
+                <enum name="WGL_LAYER_SOURCE_Y_WINE"/>
+                <enum name="WGL_LAYER_SOURCE_WIDTH_WINE"/>
+                <enum name="WGL_LAYER_SOURCE_HEIGHT_WINE"/>
+                <enum name="WGL_LAYER_OPACITY_WINE"/>
+                <enum name="WGL_LAYER_CORNER_RADIUS_WINE"/>
+                <enum name="WGL_LAYER_CORNER_MASK_WINE"/>
+                <enum name="WGL_LAYER_FILTER_WINE"/>
+                <enum name="WGL_LAYER_Z_ORDER_WINE"/>
+                <enum name="WGL_LAYER_PRESENTED_BUFFER_WINE"/>
+                <enum name="WGL_LAYER_EFFECTS_WINE"/>
+                <enum name="WGL_LAYER_RELEASED_BUFFERS_WINE"/>
+                <command name="wglCreateLayerWINE"/>
+                <command name="wglSetLayerBuffersWINE"/>
+                <command name="wglSetLayerAttribsWINE"/>
+                <command name="wglShowLayerBufferWINE"/>
+                <command name="wglCommitLayersWINE"/>
+                <command name="wglQueryLayerWINE"/>
+                <command name="wglDestroyLayerWINE"/>
             </require>
         </extension>
     </extensions>
