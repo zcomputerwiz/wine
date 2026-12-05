@@ -206,5 +206,6 @@ static inline int is_wow64_process( struct process *process )
 }
 
 extern unsigned int default_session_id;  /* the session of this server's logon; from session 0 when it is used */
+extern process_id_t first_process_id;    /* B244: the server's first process (no parent), 0 until it exists */
 
 #endif  /* __WINE_SERVER_PROCESS_H */

@@ -212,6 +212,7 @@ static struct security_descriptor *process_get_sd( struct object *obj );
 static void process_poll_event( struct fd *fd, int event );
 
 unsigned int default_session_id = 1;
+process_id_t first_process_id;  /* B244: the server's first process (no parent), 0 until it exists */
 static struct list *process_get_kernel_obj_list( struct object *obj );
 static void process_destroy( struct object *obj );
 static void terminate_process( struct process *process, struct thread *skip, int exit_code );
@@ -998,6 +999,7 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     if (!e1s_profile_process_started( process->token )) goto error;
     list_add_tail( &e1s_profile_processes, &process->e1s_profile_entry );
     set_fd_events( process->msg_fd, POLLIN );  /* start listening to events */
+    if (!first_process_id && !parent) first_process_id = process->id;  /* B244 */
     return process;
 
  error:

@@ -547,16 +547,17 @@ void init_directories( struct fd *intl_fd )
     release_object( create_keyed_event( &dir_kernel->obj, keyed_event_crit_sect_str, OBJ_PERMANENT, NULL ));
 
     /* mappings */
-    release_object( create_fd_mapping( &dir_nls->obj, intl_str, intl_fd, OBJ_PERMANENT, NULL ));
-    release_object( create_user_data_mapping( &dir_kernel->obj, user_data_str, OBJ_PERMANENT, NULL ));
-    release_object( intl_fd );
-
-    /* Every client maps the session mapping read-only and trusts its contents, and only the server writes it:
-     * clients get SECTION_MAP_READ | READ_CONTROL and nothing else, the access Windows grants on its own shared
-     * section (\Windows\SharedSection, \Sessions\<n>\Windows\SharedSection). Owner SYSTEM, with an OWNER RIGHTS
-     * entry so that the owner gets no implicit WRITE_DAC either. */
+    /* Every client maps the session mapping and the user shared data read-only and trusts their contents, and only
+     * the server writes them: clients get SECTION_MAP_READ | READ_CONTROL and nothing else, the access Windows
+     * grants on its own shared section (\Windows\SharedSection, \Sessions\<n>\Windows\SharedSection). Owner SYSTEM,
+     * with an OWNER RIGHTS entry so that the owner gets no implicit WRITE_DAC either (B239, B244). */
     if (!(session_sd = make_proxy_sd( SECTION_MAP_READ | READ_CONTROL )))
         fatal_error( "cannot allocate the session mapping's security descriptor\n" );
+
+    release_object( create_fd_mapping( &dir_nls->obj, intl_str, intl_fd, OBJ_PERMANENT, NULL ));
+    release_object( create_user_data_mapping( &dir_kernel->obj, user_data_str, OBJ_PERMANENT, session_sd ));
+    release_object( intl_fd );
+
     session_mapping = create_session_mapping( &dir_kernel->obj, session_str, OBJ_PERMANENT, session_sd );
     free( session_sd );
     set_session_mapping( session_mapping );

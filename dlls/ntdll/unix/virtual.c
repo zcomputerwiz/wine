@@ -5123,7 +5123,7 @@ void virtual_map_user_shared_data(void)
     HANDLE section;
     int res, fd, needs_close;
 
-    if ((status = NtOpenSection( &section, SECTION_ALL_ACCESS, &attr )))
+    if ((status = NtOpenSection( &section, SECTION_MAP_READ, &attr )))
     {
         ERR( "failed to open the USD section: %08x\n", status );
         exit(1);
@@ -5146,27 +5146,16 @@ void virtual_map_user_shared_data(void)
  */
 void virtual_init_user_shared_data(void)
 {
-    UNICODE_STRING name_str = RTL_CONSTANT_STRING( shared_data_nameW );
-    OBJECT_ATTRIBUTES attr = { sizeof(attr), 0, &name_str };
     SYSTEM_BASIC_INFORMATION info;
     KUSER_SHARED_DATA *data;
     unsigned int status;
-    HANDLE section;
-    int res, fd, needs_close;
 
-    if ((status = NtOpenSection( &section, SECTION_ALL_ACCESS, &attr )))
+    /* B244: only the server writes the user shared data; the static fields are computed here and sent to it once */
+    if (!(data = calloc( 1, sizeof(*data) )))
     {
-        ERR( "failed to open the USD section: %08x\n", status );
+        ERR( "failed to allocate the USD\n" );
         exit(1);
     }
-    if ((res = server_get_unix_fd( section, 0, &fd, &needs_close, NULL, NULL )) ||
-        (data = mmap( NULL, sizeof(*data), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 )) == MAP_FAILED)
-    {
-        ERR( "failed to remap the process USD: %d\n", res );
-        exit(1);
-    }
-    if (needs_close) close( fd );
-    NtClose( section );
 
     virtual_get_system_info( &info, FALSE );
 
@@ -5187,7 +5176,16 @@ void virtual_init_user_shared_data(void)
     }
 
     init_shared_data_cpuinfo( data );
-    munmap( data, sizeof(*data) );
+
+    SERVER_START_REQ( set_user_shared_data )
+    {
+        wine_server_add_data( req, data, sizeof(*data) );
+        status = wine_server_call( req );
+    }
+    SERVER_END_REQ;
+    /* an earlier process of this server has set it already */
+    if (status && status != STATUS_ACCESS_DENIED) ERR( "failed to set the USD: %08x\n", status );
+    free( data );
 }
 
 
@@ -6157,6 +6155,8 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
         status = STATUS_INVALID_PARAMETER;
     }
     else if (!(view = find_view( base, 0 ))) status = STATUS_MEMORY_NOT_ALLOCATED;
+    /* B244: the user shared data cannot be freed, as on Windows */
+    else if (view->base == (void *)user_shared_data) status = STATUS_INVALID_PAGE_PROTECTION;
     else if (!is_view_valloc( view )) status = STATUS_INVALID_PARAMETER;
     else if (!size && base != view->base) status = STATUS_FREE_VM_NOT_AT_BASE;
     else if ((char *)view->base + view->size - base < size && !(type & MEM_COALESCE_PLACEHOLDERS))
@@ -6248,8 +6248,10 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
 
     if ((view = find_view( base, size )))
     {
+        /* B244: the user shared data keeps its protection, as on Windows */
+        if (view->base == (void *)user_shared_data) status = STATUS_INVALID_PAGE_PROTECTION;
         /* Make sure all the pages are committed */
-        if (get_committed_size( view, base, size, &vprot, VPROT_COMMITTED ) >= size && (vprot & VPROT_COMMITTED))
+        else if (get_committed_size( view, base, size, &vprot, VPROT_COMMITTED ) >= size && (vprot & VPROT_COMMITTED))
         {
             old = get_win32_prot( vprot, view->protect );
             status = set_protection( view, base, size, new_prot );

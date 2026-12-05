@@ -4828,3 +4828,8 @@ struct fd_desc
 @REPLY
     int          enforced;     /* elevation is enforced */
 @END
+
+/* WineExplorer B244: the user shared data's static fields, set once by the first process (clients cannot write it) */
+@REQ(set_user_shared_data)
+    VARARG(data,bytes);        /* a whole KUSER_SHARED_DATA; the server keeps its time fields */
+@END

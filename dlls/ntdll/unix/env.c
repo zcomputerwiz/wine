@@ -1569,7 +1569,13 @@ static void run_wineboot( WCHAR *env, SIZE_T size )
     {
         const char *mode = getenv( "WEXSYSRUN_MODE" );
 
-        if (!mode || strcmp( mode, "safe-shell" )) return;
+        if (!mode || strcmp( mode, "safe-shell" ))
+        {
+            /* B244: it still sets the user shared data, which the server takes only from its first process (in
+             * session 0 the launcher's); later system clients' calls are refused quietly */
+            virtual_init_user_shared_data();
+            return;
+        }
         sysrun_safe_shell_gate();
     }
 
