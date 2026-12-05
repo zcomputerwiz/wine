@@ -149,6 +149,7 @@ struct user_thread_info
         NTSTATUS                  status;
         UINT                      next;                   /* the next window of core_windows that gets it */
     } core_pending;
+    BOOL                          core_wake_posted;       /* a posted (0x60, 1, 0) wake has not been retrieved yet */
 };
 
 extern struct user_thread_info *get_user_thread_info(void);

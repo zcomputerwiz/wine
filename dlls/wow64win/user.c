@@ -2146,11 +2146,8 @@ NTSTATUS WINAPI wow64_NtUserDragObject( UINT *args )
 NTSTATUS WINAPI wow64_NtUserDrainThreadCoreMessagingCompletions2( UINT *args )
 {
     HWND hwnd = get_handle( &args );
-    void *arg2 = get_ptr( &args );
-    void *arg3 = get_ptr( &args );
-    void *arg4 = get_ptr( &args );
 
-    return NtUserDrainThreadCoreMessagingCompletions2( hwnd, arg2, arg3, arg4 );
+    return NtUserDrainThreadCoreMessagingCompletions2( hwnd );
 }
 
 NTSTATUS WINAPI wow64_NtUserInitThreadCoreMessagingIocp2( UINT *args )
