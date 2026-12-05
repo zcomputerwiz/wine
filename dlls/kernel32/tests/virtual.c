@@ -81,6 +81,179 @@ static HANDLE create_target_process(const char *arg)
     return pi.hProcess;
 }
 
+/* The process rights each remote memory, thread and handle operation needs, as measured on Windows 11:
+ * opened one right short, the operation is refused; with that right alone, it works. */
+static void test_remote_access_rights(void)
+{
+    NTSTATUS (WINAPI *pNtQueryVirtualMemory)(HANDLE, const void *, MEMORY_INFORMATION_CLASS, void *, SIZE_T, SIZE_T *);
+    NTSTATUS (WINAPI *pNtLockVirtualMemory)(HANDLE, void **, SIZE_T *, ULONG);
+    NTSTATUS (WINAPI *pNtUnlockVirtualMemory)(HANDLE, void **, SIZE_T *, ULONG);
+    NTSTATUS (WINAPI *pNtFlushVirtualMemory)(HANDLE, void **, SIZE_T *, IO_STATUS_BLOCK *);
+    NTSTATUS (WINAPI *pNtCreateThreadEx)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, HANDLE, void *, void *,
+                                         ULONG, SIZE_T, SIZE_T, SIZE_T, void *);
+    static const struct
+    {
+        MEMORY_INFORMATION_CLASS class;
+        BOOL image;
+    }
+    queries[] =
+    {
+        { MemoryBasicInformation, FALSE },
+        { MemoryMappedFilenameInformation, TRUE },
+        { MemoryImageInformation, TRUE },
+    };
+    void *exit_thread = GetProcAddress( hkernel32, "ExitThread" );
+    HANDLE process, full, thread, section, dup;
+    unsigned char buffer[1024];
+    void *mem, *addr, *view;
+    IO_STATUS_BLOCK iosb;
+    NTSTATUS status;
+    SIZE_T size;
+    ULONG old;
+    DWORD pid;
+    unsigned int i;
+    BOOL ret;
+
+    pNtQueryVirtualMemory = (void *)GetProcAddress( hntdll, "NtQueryVirtualMemory" );
+    pNtLockVirtualMemory = (void *)GetProcAddress( hntdll, "NtLockVirtualMemory" );
+    pNtUnlockVirtualMemory = (void *)GetProcAddress( hntdll, "NtUnlockVirtualMemory" );
+    pNtFlushVirtualMemory = (void *)GetProcAddress( hntdll, "NtFlushVirtualMemory" );
+    pNtCreateThreadEx = (void *)GetProcAddress( hntdll, "NtCreateThreadEx" );
+    if (!pNtCreateThreadEx)
+    {
+        win_skip( "NtCreateThreadEx is not available\n" );
+        return;
+    }
+
+    full = create_target_process( "sleep" );
+    pid = GetProcessId( full );
+    mem = VirtualAllocEx( full, NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE );
+    ok( mem != NULL, "VirtualAllocEx failed %lu\n", GetLastError() );
+
+    /* queries: the limited query right is enough; the VM rights are not */
+    for (i = 0; i < ARRAY_SIZE(queries); i++)
+    {
+        /* the child runs this executable: its image is at the same address there */
+        const void *target = queries[i].image ? (const void *)GetModuleHandleA( NULL ) : mem;
+
+        process = OpenProcess( PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid );
+        status = pNtQueryVirtualMemory( process, target, queries[i].class, buffer, sizeof(buffer), &size );
+        ok( !status, "class %u, limited: got %#lx\n", queries[i].class, status );
+        CloseHandle( process );
+
+        process = OpenProcess( PROCESS_VM_READ | PROCESS_VM_OPERATION, FALSE, pid );
+        status = pNtQueryVirtualMemory( process, target, queries[i].class, buffer, sizeof(buffer), &size );
+        ok( status == STATUS_ACCESS_DENIED, "class %u, vm rights: got %#lx\n", queries[i].class, status );
+        CloseHandle( process );
+    }
+
+    /* memory operations: PROCESS_VM_OPERATION */
+    process = OpenProcess( PROCESS_ALL_ACCESS & ~PROCESS_VM_OPERATION, FALSE, pid );
+    SetLastError( 0xdeadbeef );
+    addr = VirtualAllocEx( process, NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE );
+    ok( !addr && GetLastError() == ERROR_ACCESS_DENIED, "alloc: got %p, error %lu\n", addr, GetLastError() );
+    SetLastError( 0xdeadbeef );
+    ret = VirtualProtectEx( process, mem, 0x1000, PAGE_READONLY, &old );
+    ok( !ret && GetLastError() == ERROR_ACCESS_DENIED, "protect: got %d, error %lu\n", ret, GetLastError() );
+    addr = mem;
+    size = 0x1000;
+    status = pNtFlushVirtualMemory( process, &addr, &size, &iosb );
+    ok( status == STATUS_ACCESS_DENIED, "flush: got %#lx\n", status );
+    addr = mem;
+    size = 0x1000;
+    status = pNtLockVirtualMemory( process, &addr, &size, 1 );
+    ok( status == STATUS_ACCESS_DENIED, "lock: got %#lx\n", status );
+    addr = mem;
+    size = 0x1000;
+    status = pNtUnlockVirtualMemory( process, &addr, &size, 1 );
+    ok( status == STATUS_ACCESS_DENIED, "unlock: got %#lx\n", status );
+    section = CreateFileMappingA( INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x10000, NULL );
+    ok( section != NULL, "CreateFileMapping failed %lu\n", GetLastError() );
+    view = NULL;
+    size = 0;
+    status = pNtMapViewOfSection( section, process, &view, 0, 0, NULL, &size, ViewUnmap, 0, PAGE_READWRITE );
+    ok( status == STATUS_ACCESS_DENIED, "map: got %#lx\n", status );
+    view = NULL;
+    size = 0;
+    status = pNtMapViewOfSection( section, full, &view, 0, 0, NULL, &size, ViewUnmap, 0, PAGE_READWRITE );
+    ok( !status, "map with the full handle: got %#lx\n", status );
+    status = pNtUnmapViewOfSection( process, view );
+    ok( status == STATUS_ACCESS_DENIED, "unmap: got %#lx\n", status );
+    SetLastError( 0xdeadbeef );
+    ret = VirtualFreeEx( process, mem, 0, MEM_RELEASE );
+    ok( !ret && GetLastError() == ERROR_ACCESS_DENIED, "free: got %d, error %lu\n", ret, GetLastError() );
+    CloseHandle( process );
+
+    process = OpenProcess( PROCESS_VM_OPERATION, FALSE, pid );
+    addr = VirtualAllocEx( process, NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE );
+    ok( addr != NULL, "alloc: error %lu\n", GetLastError() );
+    ret = VirtualProtectEx( process, addr, 0x1000, PAGE_READONLY, &old );
+    ok( ret, "protect: error %lu\n", GetLastError() );
+    size = 0x1000;
+    status = pNtFlushVirtualMemory( process, &addr, &size, &iosb );
+    ok( status != STATUS_ACCESS_DENIED, "flush: got %#lx\n", status );
+    size = 0x1000;
+    status = pNtLockVirtualMemory( process, &addr, &size, 1 );
+    ok( !status, "lock: got %#lx\n", status );
+    size = 0x1000;
+    status = pNtUnlockVirtualMemory( process, &addr, &size, 1 );
+    ok( !status, "unlock: got %#lx\n", status );
+    ret = VirtualFreeEx( process, addr, 0, MEM_RELEASE );
+    ok( ret, "free: error %lu\n", GetLastError() );
+    status = pNtUnmapViewOfSection( process, view );
+    ok( !status, "unmap: got %#lx\n", status );
+    view = NULL;
+    size = 0;
+    status = pNtMapViewOfSection( section, process, &view, 0, 0, NULL, &size, ViewUnmap, 0, PAGE_READWRITE );
+    ok( !status, "map: got %#lx\n", status );
+    if (!status) pNtUnmapViewOfSection( process, view );
+    CloseHandle( process );
+    CloseHandle( section );
+
+    /* threads: PROCESS_CREATE_THREAD; a WoW64 caller also queries the target (the limited query right) */
+    process = OpenProcess( PROCESS_ALL_ACCESS & ~PROCESS_CREATE_THREAD, FALSE, pid );
+    thread = NULL;
+    status = pNtCreateThreadEx( &thread, THREAD_ALL_ACCESS, NULL, process, exit_thread, NULL,
+                                THREAD_CREATE_FLAGS_CREATE_SUSPENDED, 0, 0, 0, NULL );
+    ok( status == STATUS_ACCESS_DENIED, "all but create_thread: got %#lx\n", status );
+    if (!status) { TerminateThread( thread, 0 ); CloseHandle( thread ); }
+    CloseHandle( process );
+
+    process = OpenProcess( PROCESS_CREATE_THREAD, FALSE, pid );
+    thread = NULL;
+    status = pNtCreateThreadEx( &thread, THREAD_ALL_ACCESS, NULL, process, exit_thread, NULL,
+                                THREAD_CREATE_FLAGS_CREATE_SUSPENDED, 0, 0, 0, NULL );
+    if (is_wow64) ok( status == STATUS_ACCESS_DENIED, "create_thread, wow64: got %#lx\n", status );
+    else ok( !status, "create_thread: got %#lx\n", status );
+    if (!status) { TerminateThread( thread, 0 ); CloseHandle( thread ); }
+    CloseHandle( process );
+
+    process = OpenProcess( PROCESS_CREATE_THREAD | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid );
+    thread = NULL;
+    status = pNtCreateThreadEx( &thread, THREAD_ALL_ACCESS, NULL, process, exit_thread, NULL,
+                                THREAD_CREATE_FLAGS_CREATE_SUSPENDED, 0, 0, 0, NULL );
+    ok( !status, "create_thread|limited: got %#lx\n", status );
+    if (!status) { TerminateThread( thread, 0 ); CloseHandle( thread ); }
+    CloseHandle( process );
+
+    /* handles: PROCESS_DUP_HANDLE */
+    process = OpenProcess( PROCESS_ALL_ACCESS & ~PROCESS_DUP_HANDLE, FALSE, pid );
+    SetLastError( 0xdeadbeef );
+    ret = DuplicateHandle( process, GetCurrentProcess(), GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS );
+    ok( !ret && GetLastError() == ERROR_ACCESS_DENIED, "all but dup_handle: got %d, error %lu\n", ret, GetLastError() );
+    if (ret) CloseHandle( dup );
+    CloseHandle( process );
+    process = OpenProcess( PROCESS_DUP_HANDLE, FALSE, pid );
+    ret = DuplicateHandle( process, GetCurrentProcess(), GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS );
+    ok( ret, "dup_handle: error %lu\n", GetLastError() );
+    if (ret) CloseHandle( dup );
+    CloseHandle( process );
+
+    TerminateProcess( full, 0 );
+    WaitForSingleObject( full, 5000 );
+    CloseHandle( full );
+}
+
 static void test_VirtualAllocEx(void)
 {
     const unsigned int alloc_size = 1<<15;
@@ -4941,6 +5114,7 @@ START_TEST(virtual)
     test_VirtualAlloc_protection();
     test_VirtualProtect();
     test_VirtualAllocEx();
+    test_remote_access_rights();
     test_VirtualAlloc();
     test_MapViewOfFile();
     test_NtAreMappedFilesTheSame();

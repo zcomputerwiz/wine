@@ -36,6 +36,7 @@
 #include "process.h"
 #include "file.h"
 #include "unicode.h"
+#include "security.h"
 
 #define HASH_SIZE 7  /* default hash size */
 
@@ -498,6 +499,7 @@ void init_directories( struct fd *intl_fd )
     struct directory *dir_driver, *dir_device, *dir_global, *dir_kernel, *dir_nls;
     struct object *named_pipe_device, *mailslot_device, *null_device, *atom_table;
     struct mapping *session_mapping;
+    struct security_descriptor *session_sd;
     unsigned int i;
 
     root_directory = create_directory( NULL, empty_str, OBJ_PERMANENT, HASH_SIZE, NULL );
@@ -549,7 +551,14 @@ void init_directories( struct fd *intl_fd )
     release_object( create_user_data_mapping( &dir_kernel->obj, user_data_str, OBJ_PERMANENT, NULL ));
     release_object( intl_fd );
 
-    session_mapping = create_session_mapping( &dir_kernel->obj, session_str, OBJ_PERMANENT, NULL );
+    /* Every client maps the session mapping read-only and trusts its contents, and only the server writes it:
+     * clients get SECTION_MAP_READ | READ_CONTROL and nothing else, the access Windows grants on its own shared
+     * section (\Windows\SharedSection, \Sessions\<n>\Windows\SharedSection). Owner SYSTEM, with an OWNER RIGHTS
+     * entry so that the owner gets no implicit WRITE_DAC either. */
+    if (!(session_sd = make_proxy_sd( SECTION_MAP_READ | READ_CONTROL )))
+        fatal_error( "cannot allocate the session mapping's security descriptor\n" );
+    session_mapping = create_session_mapping( &dir_kernel->obj, session_str, OBJ_PERMANENT, session_sd );
+    free( session_sd );
     set_session_mapping( session_mapping );
     release_object( session_mapping );
 
