@@ -2110,12 +2110,14 @@ static BOOL dcomp_layer_export(struct wined3d_dcomp_frame *frame, struct wined3d
     {
         if (!(frame->layer = GL_EXTCALL(wglCreateLayerWINE(dc)))) goto failed;
         frame->layer_hwnd = hwnd;
-        if (!GL_EXTCALL(wglQueryLayerWINE(frame->layer, WGL_LAYER_EFFECTS_WINE, &frame->layer_effects)))
-            frame->layer_effects = 0;
     }
-    /* the next buffer set takes the mode; without the X format the set fails and the producer is composed */
+    /* the next buffer set takes the mode; when the compositor can show it neither as an X format nor through an
+     * opaque region, the set fails and the producer is composed */
     if (!GL_EXTCALL(wglSetLayerAttribsWINE(frame->layer, opaque_attribs))) goto failed;
     if (!GL_EXTCALL(wglSetLayerBuffersWINE(frame->layer, count, textures, width, height))) goto failed;
+    /* the set decides the effects: an opaque one kept in its alpha format has neither opacity nor corners */
+    if (!GL_EXTCALL(wglQueryLayerWINE(frame->layer, WGL_LAYER_EFFECTS_WINE, &frame->layer_effects)))
+        frame->layer_effects = 0;
     frame->layer_opaque = opaque;
     memcpy(frame->layer_textures, textures, count * sizeof(*textures));
     frame->layer_count = count;

@@ -6181,7 +6181,7 @@ static void test_wine_layer( HWND hwnd, HDC hdc )
     GLuint textures[2], layer;
     DWORD pixels[64 * 64];
     RECT rect = {0, 0, 200, 200};
-    GLint value;
+    GLint value, effects;
     UINT i, j;
 
     ctx = wglCreateContext( hdc );
@@ -6226,9 +6226,9 @@ static void test_wine_layer( HWND hwnd, HDC hdc )
     ok_ret( FALSE, ext.wglShowLayerBufferWINE( layer, 2 ) );
     ok_ret( TRUE, ext.wglShowLayerBufferWINE( layer, 0 ) );
 
-    value = -2;
-    ok_ret( TRUE, ext.wglQueryLayerWINE( layer, WGL_LAYER_EFFECTS_WINE, &value ) );
-    trace( "layer effects %#x\n", value );
+    effects = -2;
+    ok_ret( TRUE, ext.wglQueryLayerWINE( layer, WGL_LAYER_EFFECTS_WINE, &effects ) );
+    trace( "layer effects %#x\n", effects );
 
     if (!ext.wglQueryLayerWINE( layer, WGL_LAYER_PRESENTED_BUFFER_WINE, &value ))
     {
@@ -6266,8 +6266,8 @@ static void test_wine_layer( HWND hwnd, HDC hdc )
     ok_ret( TRUE, ext.wglQueryLayerWINE( layer, WGL_LAYER_RELEASED_BUFFERS_WINE, &value ) );
     ok_ret( 1, value );
 
-    /* an opaque set is imported with the X variant of the exported format; without it the set is refused and the
-     * old one stays */
+    /* an opaque set is imported with the X variant of the exported format, or (wexcomp) kept in its alpha format and
+     * made opaque by its opaque region, without opacity and corners; else the set is refused and the old one stays */
     ok_ret( FALSE, ext.wglSetLayerAttribsWINE( layer, bad_opaque ) );
     ok_ret( GL_INVALID_VALUE, glGetError() );
     ok_ret( TRUE, ext.wglSetLayerAttribsWINE( layer, opaque ) );
@@ -6277,10 +6277,15 @@ static void test_wine_layer( HWND hwnd, HDC hdc )
         value = -2;
         ok_ret( TRUE, ext.wglQueryLayerWINE( layer, WGL_LAYER_PRESENTED_BUFFER_WINE, &value ) );
         ok_ret( 1, value );
-        skip( "The compositor does not list the opaque variant of the exported format\n" );
+        skip( "The compositor shows no opaque variant of the exported format\n" );
     }
     else
     {
+        value = -2;
+        ok_ret( TRUE, ext.wglQueryLayerWINE( layer, WGL_LAYER_EFFECTS_WINE, &value ) );
+        ok( !(value & ~effects), "opaque set effects %#x, layer effects %#x\n", value, effects );
+        trace( "opaque set effects %#x: %s\n", value,
+               (value & 3) == (effects & 3) ? "X format" : "alpha format with an opaque region" );
         ok_ret( TRUE, ext.wglShowLayerBufferWINE( layer, 0 ) );
         ok_ret( TRUE, ext.wglCommitLayersWINE( hdc ) );
         ok_ret( TRUE, wait_layer_presented( layer, 0, 3000 ) );
