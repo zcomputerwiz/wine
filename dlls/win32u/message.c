@@ -3462,20 +3462,22 @@ static void push_core_completion_key( ULONG_PTR list, ULONG_PTR key )
 }
 
 /* Moves the zero-APC completions waiting on the port to the completion list; stops at a packet with an APC context, which is
- * kept as the pending packet. Returns whether such a packet was found. */
-static BOOL drain_core_completions_to_list( ULONG_PTR list )
+ * kept as the pending packet. Returns whether such a packet was found; pushed (optional) says whether a key went on the list. */
+static BOOL drain_core_completions_to_list( ULONG_PTR list, BOOL *pushed )
 {
     struct user_thread_info *info = get_user_thread_info();
     LARGE_INTEGER zero = {0};
     IO_STATUS_BLOCK io;
     ULONG_PTR key, apc;
 
+    if (pushed) *pushed = FALSE;
     while (info->core_port && !info->core_pending.valid && !NtRemoveIoCompletion( info->core_port, &key, &apc, &io, &zero ))
     {
         if (!info->core_window_count) continue;
         if (!apc)
         {
             push_core_completion_key( list, key );
+            if (pushed) *pushed = TRUE;
             continue;
         }
         info->core_pending.valid = TRUE;
@@ -3496,7 +3498,7 @@ static void core_wake_retrieved(void)
     ULONG_PTR list = core_completion_list();
 
     info->core_wake_posted = FALSE;
-    if (list) drain_core_completions_to_list( list );
+    if (list) drain_core_completions_to_list( list, NULL );
 }
 
 /* Delivers a completion waiting on the thread's port (measured on Windows 11).
@@ -3520,10 +3522,11 @@ static BOOL deliver_core_completion( BOOL in_wait )
     if (!info->core_pending.valid && core_completion_list())
     {
         /* with CoreMessagingXP's list (measured): the keys go on the list and the first window gets one posted wake
-         * (0x60, 1, 0) until it is retrieved; the message wait returns for that posted message */
-        BOOL apc_found = drain_core_completions_to_list( core_completion_list() );
+         * (0x60, 1, 0) until it is retrieved; the message wait returns for that posted message. Nothing is posted when no
+         * completion arrived (a PeekMessage filter naming 0x60 comes here too). */
+        BOOL pushed, apc_found = drain_core_completions_to_list( core_completion_list(), &pushed );
 
-        if (info->core_window_count && !info->core_wake_posted && is_window( info->core_windows[0] ))
+        if (pushed && info->core_window_count && !info->core_wake_posted && is_window( info->core_windows[0] ))
         {
             info->core_wake_posted = TRUE;
             NtUserPostMessage( info->core_windows[0], WM_CORE_MESSAGING_COMPLETION, 1, 0 );
@@ -3706,7 +3709,7 @@ ULONG WINAPI NtUserDrainThreadCoreMessagingCompletions2( HWND hwnd )
     }
     if ((list = core_completion_list()))
     {
-        if (drain_core_completions_to_list( list )) deliver_core_completion( TRUE );
+        if (drain_core_completions_to_list( list, NULL )) deliver_core_completion( TRUE );
         return 1;
     }
     while (info->core_port && !NtRemoveIoCompletion( info->core_port, &key, &apc, &io, &zero ))
