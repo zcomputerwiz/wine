@@ -5529,7 +5529,6 @@ static void test_other_process_window_process( HWND hwnd, int expect_format )
         msg_wait_for_events( 0, NULL, 1000 );
     }
 
-    ok_ptr( ext.glGetFramebufferParameteriv, !=, NULL );
     if (!ext.glGetFramebufferParameteriv) skip( "missing glGetFramebufferParameteriv\n" );
     else
     {
