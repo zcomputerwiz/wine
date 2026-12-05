@@ -3531,7 +3531,8 @@ static BOOL deliver_core_completion( BOOL in_wait )
             info->core_wake_posted = TRUE;
             NtUserPostMessage( info->core_windows[0], WM_CORE_MESSAGING_COMPLETION, 1, 0 );
         }
-        if (!apc_found) return FALSE;
+        /* a wait returns for the posted wake (also with a zero timeout) */
+        if (!apc_found) return in_wait && info->core_wake_posted;
     }
     if (!info->core_pending.valid)
     {
