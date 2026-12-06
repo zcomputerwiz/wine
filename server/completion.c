@@ -494,6 +494,15 @@ static void remove_completion_packet_msg( struct comp_msg *msg )
     msg->packet = NULL;
 }
 
+/* create an unnamed completion port for a message queue (create_queue_completion) */
+struct completion *create_queue_completion_port(void)
+{
+    struct completion_init_data data = { .concurrent = 0 };
+    struct object_params params = { .ops = &completion_ops, .init_data = &data };
+
+    return create_named_object( &params );
+}
+
 /* create a completion */
 DECL_HANDLER(create_completion)
 {

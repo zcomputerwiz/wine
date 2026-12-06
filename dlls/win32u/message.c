@@ -3679,14 +3679,8 @@ void core_messaging_window_destroyed( HWND hwnd )
 void cleanup_core_messaging(void)
 {
     struct user_thread_info *info = get_user_thread_info();
-    OBJECT_HANDLE_FLAG_INFORMATION flags = {0};
 
-    if (info->core_port)
-    {
-        NtSetInformationObject( info->core_port, ObjectHandleFlagInformation, &flags, sizeof(flags) );
-        NtClose( info->core_port );
-        info->core_port = 0;
-    }
+    info->core_port = 0;  /* the server closes the port's handle with the thread's queue */
     free( info->core_windows );
     info->core_windows = NULL;
     info->core_window_count = 0;
@@ -3704,11 +3698,10 @@ void cleanup_core_messaging(void)
 HANDLE WINAPI NtUserInitThreadCoreMessagingIocp2( HWND hwnd, ULONG *existing )
 {
     struct user_thread_info *info = get_user_thread_info();
-    OBJECT_HANDLE_FLAG_INFORMATION flags = {FALSE, TRUE};  /* protect from close */
     BOOL created = FALSE;
     HWND *windows;
     NTSTATUS status;
-    HANDLE port;
+    HANDLE port = 0;
     UINT i;
 
     TRACE( "hwnd %p, existing %p\n", hwnd, existing );
@@ -3719,7 +3712,11 @@ HANDLE WINAPI NtUserInitThreadCoreMessagingIocp2( HWND hwnd, ULONG *existing )
         return 0;
     }
     for (i = 0; i < info->core_window_count; i++)
-        if (info->core_windows[i] == hwnd) return 0;
+    {
+        if (info->core_windows[i] != hwnd) continue;
+        RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );  /* measured: a window registers once */
+        return 0;
+    }
     if (info->core_window_count >= 2)  /* measured: a thread registers at most two windows */
     {
         RtlSetLastWin32Error( ERROR_ALREADY_INITIALIZED );
@@ -3735,24 +3732,17 @@ HANDLE WINAPI NtUserInitThreadCoreMessagingIocp2( HWND hwnd, ULONG *existing )
 
     if (!info->core_port)
     {
-        if ((status = NtCreateIoCompletion( &port, IO_COMPLETION_ALL_ACCESS, NULL, 0 )))
+        /* the server creates the port for the queue; the handle is protected from close and goes with the queue */
+        SERVER_START_REQ( create_queue_completion )
         {
-            RtlSetLastWin32Error( RtlNtStatusToDosError( status ));
-            return 0;
-        }
-        SERVER_START_REQ( set_queue_completion )
-        {
-            req->handle = wine_server_obj_handle( port );
-            status = wine_server_call( req );
+            if (!(status = wine_server_call( req ))) port = wine_server_ptr_handle( reply->handle );
         }
         SERVER_END_REQ;
         if (status)
         {
-            NtClose( port );
             RtlSetLastWin32Error( RtlNtStatusToDosError( status ));
             return 0;
         }
-        NtSetInformationObject( port, ObjectHandleFlagInformation, &flags, sizeof(flags) );
         info->core_port = port;
         created = TRUE;
     }

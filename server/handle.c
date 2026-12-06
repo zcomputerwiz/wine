@@ -439,6 +439,27 @@ unsigned int close_handle( struct process *process, obj_handle_t handle )
     return STATUS_SUCCESS;
 }
 
+/* allocate a handle protected from close for an object the server keeps for its own use (a message queue's completion
+ * port); close_owned_protected_handle closes it */
+obj_handle_t alloc_owned_protected_handle( struct process *process, void *obj, unsigned int access )
+{
+    obj_handle_t handle = alloc_handle_no_access_check( process, obj, access, 0 );
+    struct handle_entry *entry;
+
+    if (handle && (entry = get_handle( process, handle ))) entry->access |= RESERVED_CLOSE_PROTECT;
+    return handle;
+}
+
+/* close a handle made by alloc_owned_protected_handle, if it still refers to obj */
+void close_owned_protected_handle( struct process *process, obj_handle_t handle, void *obj )
+{
+    struct handle_entry *entry;
+
+    if (!process->handles || !(entry = get_handle( process, handle )) || entry->ptr != obj) return;
+    entry->access &= ~RESERVED_CLOSE_PROTECT;
+    close_handle( process, handle );
+}
+
 /* retrieve the object corresponding to one of the magic pseudo-handles */
 static inline struct object *get_magic_handle( obj_handle_t handle )
 {

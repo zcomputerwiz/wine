@@ -2702,9 +2702,10 @@ struct process_info
 @END
 
 
-/* Link a completion port to the current message queue: packets on it wake the owner of the queue */
-@REQ(set_queue_completion)
-    obj_handle_t handle;       /* completion port handle */
+/* Create the completion port of the current message queue: packets on it wake the owner of the queue */
+@REQ(create_queue_completion)
+@REPLY
+    obj_handle_t handle;       /* handle to the port (all access, protected from close; closed with the queue) */
 @END
 
 

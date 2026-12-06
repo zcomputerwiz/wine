@@ -1715,7 +1715,11 @@ static void dump_set_queue_mask_reply( const struct set_queue_mask_reply *req )
     fprintf( stderr, ", changed_bits=%08x", req->changed_bits );
 }
 
-static void dump_set_queue_completion_request( const struct set_queue_completion_request *req )
+static void dump_create_queue_completion_request( const struct create_queue_completion_request *req )
+{
+}
+
+static void dump_create_queue_completion_reply( const struct create_queue_completion_reply *req )
 {
     fprintf( stderr, " handle=%04x", req->handle );
 }
@@ -4246,7 +4250,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_get_msg_queue_request,
     (dump_func)dump_set_queue_fd_request,
     (dump_func)dump_set_queue_mask_request,
-    (dump_func)dump_set_queue_completion_request,
+    (dump_func)dump_create_queue_completion_request,
     (dump_func)dump_get_queue_status_request,
     (dump_func)dump_get_process_idle_event_request,
     (dump_func)dump_send_message_request,
@@ -4605,7 +4609,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_get_msg_queue_reply,
     NULL,
     (dump_func)dump_set_queue_mask_reply,
-    NULL,
+    (dump_func)dump_create_queue_completion_reply,
     (dump_func)dump_get_queue_status_reply,
     (dump_func)dump_get_process_idle_event_reply,
     NULL,
@@ -4964,7 +4968,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "get_msg_queue",
     "set_queue_fd",
     "set_queue_mask",
-    "set_queue_completion",
+    "create_queue_completion",
     "get_queue_status",
     "get_process_idle_event",
     "send_message",
