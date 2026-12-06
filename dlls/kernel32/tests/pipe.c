@@ -4953,14 +4953,22 @@ static void test_pipe_default_descriptor(void)
     }
     else skip("no Low token, error %lu\n", GetLastError());
 
-    /* an anonymous pipe without a descriptor: the token's default DACL, as it is */
+    /* an anonymous pipe without a descriptor: the token's default DACL, its generic rights mapped with the file
+     * mapping (B253: Windows gives FILE_ALL_ACCESS for GA, 0x1200a9 for GR|GX) */
     ok(CreatePipe(&r, &w, NULL, 0), "CreatePipe failed, error %lu\n", GetLastError());
     sd = get_handle_sd(r, DACL_SECURITY_INFORMATION);
     if (sd && GetTokenInformation(process_token, TokenDefaultDacl, dacl_buf, sizeof(dacl_buf), &len))
     {
+        GENERIC_MAPPING file_mapping =
+            { FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS };
         TOKEN_DEFAULT_DACL *def = (TOKEN_DEFAULT_DACL *)dacl_buf;
         BOOL present = FALSE;
         PACL dacl = NULL;
+        ACCESS_ALLOWED_ACE *ace;
+        DWORD i;
+
+        for (i = 0; def->DefaultDacl && i < def->DefaultDacl->AceCount; i++)
+            if (GetAce(def->DefaultDacl, i, (void **)&ace)) MapGenericMask(&ace->Mask, &file_mapping);
 
         ok(GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted) && present && dacl && def->DefaultDacl &&
            dacl->AclSize == def->DefaultDacl->AclSize && !memcmp(dacl, def->DefaultDacl, dacl->AclSize),

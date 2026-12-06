@@ -1495,12 +1495,16 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreatePipe( HANDLE *read_pipe, HANDLE *write_pipe,
     attr.SecurityQualityOfService = NULL;
 
     /* B165: an anonymous pipe without a descriptor gets the token's default DACL, as any unnamed object does on
-     * Windows (measured); Wine's are named, so the server would give them the named pipe default instead. The DACL is
-     * copied as it is; owner and group are filled by the server from the token */
+     * Windows (measured); Wine's are named, so the server would give them the named pipe default instead. Its generic
+     * rights are mapped with the file mapping, as Windows does when it applies a default DACL to a new object
+     * (B253, measured: GA becomes FILE_ALL_ACCESS, GR|GX 0x1200a9); owner and group are filled by the server */
     if (!attr.SecurityDescriptor)
     {
+        GENERIC_MAPPING file_mapping =
+            { FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS };
         HANDLE token;
-        DWORD len = 0;
+        DWORD len = 0, i;
+        ACE_HEADER *ace;
 
         if (OpenThreadToken( GetCurrentThread(), TOKEN_QUERY, TRUE, &token ) ||
             OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY, &token ))
@@ -1514,6 +1518,11 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreatePipe( HANDLE *read_pipe, HANDLE *write_pipe,
             }
             CloseHandle( token );
         }
+        /* every standard ACE type has its mask right after the header */
+        if (default_dacl && default_dacl->DefaultDacl)
+            for (i = 0; i < default_dacl->DefaultDacl->AceCount; i++)
+                if (GetAce( default_dacl->DefaultDacl, i, (void **)&ace ) && ace->AceSize >= sizeof(ACCESS_ALLOWED_ACE))
+                    MapGenericMask( &((ACCESS_ALLOWED_ACE *)ace)->Mask, &file_mapping );
         if (default_dacl && InitializeSecurityDescriptor( &default_sd, SECURITY_DESCRIPTOR_REVISION ) &&
             SetSecurityDescriptorDacl( &default_sd, TRUE, default_dacl->DefaultDacl, FALSE ))
             attr.SecurityDescriptor = &default_sd;  /* no default DACL: a NULL DACL, open to all, as on Windows */
