@@ -1840,6 +1840,30 @@ static void test_query_process_wow64(void)
     ok( pbi[0] == dummy, "pbi[0] changed to %Ix\n", pbi[0]);
     ok( pbi[1] == dummy, "pbi[1] changed to %Ix\n", pbi[1]);
     ok( ReturnLength == 0xdeadbeef, "Expected 0xdeadbeef, got %ld\n", ReturnLength);
+
+    /* another process of the same architecture: its 32-bit PEB while it runs, 0 once it has exited */
+    {
+        STARTUPINFOA si = { sizeof(si) };
+        PROCESS_INFORMATION pi;
+        char cmdline[MAX_PATH + 32], **argv;
+
+        winetest_get_mainargs( &argv );
+        sprintf( cmdline, "\"%s\" info exit", argv[0] );
+        ok( CreateProcessA( NULL, cmdline, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi ),
+            "CreateProcess failed %lu\n", GetLastError() );
+        pbi[0] = dummy;
+        status = NtQueryInformationProcess( pi.hProcess, ProcessWow64Information, pbi, sizeof(ULONG_PTR), NULL );
+        ok( status == STATUS_SUCCESS, "running: got %08lx\n", status );
+        ok( is_wow64 == (pbi[0] != 0), "running: is_wow64 %x, pbi[0] %Ix\n", is_wow64, pbi[0] );
+        TerminateProcess( pi.hProcess, 7 );
+        ok( WaitForSingleObject( pi.hProcess, 5000 ) == WAIT_OBJECT_0, "child did not exit\n" );
+        pbi[0] = dummy;
+        status = NtQueryInformationProcess( pi.hProcess, ProcessWow64Information, pbi, sizeof(ULONG_PTR), NULL );
+        ok( status == STATUS_SUCCESS, "exited: got %08lx\n", status );
+        ok( !pbi[0], "exited: pbi[0] %Ix\n", pbi[0] );
+        CloseHandle( pi.hThread );
+        CloseHandle( pi.hProcess );
+    }
 }
 
 static void test_query_process_protection(void)
