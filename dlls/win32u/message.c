@@ -3824,51 +3824,46 @@ static DWORD wait_message( DWORD count, const HANDLE *handles, DWORD timeout, DW
         abs->QuadPart = now.QuadPart - abs->QuadPart;
     }
 
-    if (!KeUserDispatchCallback( &params.dispatch, sizeof(params), &ret_ptr, &ret_len ) &&
-        ret_len == sizeof(params.locks))
+    for (;;)
     {
-        params.locks = *(DWORD *)ret_ptr;
-        params.restore = TRUE;
-    }
+        params.restore = FALSE;
+        if (!KeUserDispatchCallback( &params.dispatch, sizeof(params), &ret_ptr, &ret_len ) &&
+            ret_len == sizeof(params.locks))
+        {
+            params.locks = *(DWORD *)ret_ptr;
+            params.restore = TRUE;
+        }
 
-    process_driver_events( QS_ALLINPUT, wake_mask, changed_mask );
-    if (!(changed_mask & QS_SMRESULT) && (event = get_user_thread_info()->idle_event)) NtSetEvent( event, NULL );
+        process_driver_events( QS_ALLINPUT, wake_mask, changed_mask );
+        if (!(changed_mask & QS_SMRESULT) && (event = get_user_thread_info()->idle_event)) NtSetEvent( event, NULL );
 
-    if (get_user_thread_info()->core_pending.valid) ret = count - 1;   /* a CoreMessaging packet that some windows have not seen */
-    else do ret = NtWaitForMultipleObjects( count, handles, type, !!(flags & MWMO_ALERTABLE), abs );
-    while (ret == count - 1 && !process_driver_events( QS_ALLINPUT, wake_mask, changed_mask ) &&
-           !check_internal_bits( QS_COMPLETION ));
+        if (get_user_thread_info()->core_pending.valid) ret = count - 1;   /* a CoreMessaging packet that some windows have not seen */
+        else do ret = NtWaitForMultipleObjects( count, handles, type, !!(flags & MWMO_ALERTABLE), abs );
+        while (ret == count - 1 && !process_driver_events( QS_ALLINPUT, wake_mask, changed_mask ) &&
+               !check_internal_bits( QS_COMPLETION ));
 
-    if (HIWORD(ret)) /* is it an error code? */
-    {
-        RtlSetLastWin32Error( RtlNtStatusToDosError(ret) );
-        ret = WAIT_FAILED;
-    }
+        if (HIWORD(ret)) /* is it an error code? */
+        {
+            RtlSetLastWin32Error( RtlNtStatusToDosError(ret) );
+            ret = WAIT_FAILED;
+        }
 
-    if (ret == WAIT_TIMEOUT && !count && !timeout) NtYieldExecution();
-    if (ret == count - 1) get_user_thread_info()->last_driver_time = get_driver_check_time();
+        if (ret == WAIT_TIMEOUT && !count && !timeout) NtYieldExecution();
+        if (ret == count - 1) get_user_thread_info()->last_driver_time = get_driver_check_time();
 
-    KeUserDispatchCallback( &params.dispatch, sizeof(params), &ret_ptr, &ret_len );
+        KeUserDispatchCallback( &params.dispatch, sizeof(params), &ret_ptr, &ret_len );
 
-    /* a CoreMessaging completion woke the queue: deliver it now that the user locks are back; a completion that does not
-     * count as input (zero APC context) lets the wait go on for the rest of its time */
-    if (ret == count - 1 && (check_internal_bits( QS_COMPLETION ) || get_user_thread_info()->core_pending.valid) && !dispatch_core_completion())
-    {
-        DWORD rest = INFINITE;
-
+        /* a CoreMessaging completion woke the queue: deliver it now that the user locks are back; a completion that
+         * does not count as input (zero APC context) lets the wait go on until its deadline */
+        if (ret != count - 1 || !(check_internal_bits( QS_COMPLETION ) || get_user_thread_info()->core_pending.valid) ||
+            dispatch_core_completion())
+            return ret;
         if (abs)
         {
-            LONGLONG left;
-
             NtQuerySystemTime( &now );
-            left = (abs->QuadPart - now.QuadPart) / 10000;
-            rest = left > 0 ? left : 0;
+            if (now.QuadPart >= abs->QuadPart) return WAIT_TIMEOUT;
         }
-        if (timeout == INFINITE || rest) return wait_message( count, handles, rest, wake_mask, changed_mask, flags );
-        return WAIT_TIMEOUT;
     }
-
-    return ret;
 }
 
 /***********************************************************************
