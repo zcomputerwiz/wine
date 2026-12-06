@@ -1878,28 +1878,28 @@ DECL_HANDLER(new_process)
     }
 
     /* B238: a protected process joins a job only if its creator could assign it, that is, may hold
-     * PROCESS_SET_QUOTA | PROCESS_TERMINATE on it (section 2, "Jobs"): an inherited job is left as with
-     * CREATE_BREAKAWAY_FROM_JOB, an explicit job list fails with 5 */
+     * PROCESS_SET_QUOTA | PROCESS_TERMINATE on it (section 2, "Jobs"). An explicit job list fails with 5; so does
+     * an inherited job that would keep the process (D2: asking for a protected level must not leave a job that
+     * forbids breakaway). Where breakaway lets the process leave the chain anyway, nothing is joined. */
     if (protection && job_handle_count &&
         !protection_permits( &process->obj, PROCESS_SET_QUOTA | PROCESS_TERMINATE, current->process ))
         goto done;
     job = isolate ? NULL : parent->job;
-    if (protection && !protection_permits( &process->obj, PROCESS_SET_QUOTA | PROCESS_TERMINATE, current->process ))
-    {
-        clear_error();
-        job = NULL;
-    }
     while (job)
     {
         if (!(job->limit_flags & JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)
                 && !(req->flags & PROCESS_CREATE_FLAGS_BREAKAWAY
                 && job->limit_flags & JOB_OBJECT_LIMIT_BREAKAWAY_OK))
-        {
-            add_job_process( job, process );
-            assert( !get_error() );
             break;
-        }
         job = job->parent;
+    }
+    if (job)
+    {
+        if (protection &&
+            !protection_permits( &process->obj, PROCESS_SET_QUOTA | PROCESS_TERMINATE, current->process ))
+            goto done;
+        add_job_process( job, process );
+        assert( !get_error() );
     }
 
     for (i = 0; i < job_handle_count; ++i)
