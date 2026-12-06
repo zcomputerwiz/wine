@@ -1839,6 +1839,13 @@ DECL_HANDLER(new_thread)
             set_error( STATUS_ACCESS_DENIED );
             goto done;
         }
+        /* a process whose last thread has exited is gone (process_killed closed its handle table, views and
+         * desktop) though it is not marked terminating: a thread created in it took the server down */
+        if (process->end_time)
+        {
+            set_error( STATUS_PROCESS_IS_TERMINATING );
+            goto done;
+        }
     }
     else if (request_fd == -1 || fcntl( request_fd, F_SETFL, O_NONBLOCK ) == -1)
     {
