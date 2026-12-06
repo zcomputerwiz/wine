@@ -484,7 +484,9 @@ struct thread *create_thread( int fd, struct process *process, const struct secu
         fd = request_pipe[0];
     }
 
-    if (process->is_terminating)
+    /* an exited process (end_time set by process_killed) is not marked terminating but has no handle table, views
+     * or desktop left: refuse it here too, so every caller of create_thread is covered (B247) */
+    if (process->is_terminating || process->end_time)
     {
         close( fd );
         set_error( STATUS_PROCESS_IS_TERMINATING );
