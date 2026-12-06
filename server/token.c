@@ -245,6 +245,16 @@ void security_set_thread_token( struct thread *thread, obj_handle_t handle )
                                                               handle,
                                                               TOKEN_IMPERSONATE,
                                                               &token_ops );
+        /* WineExplorer B257: a primary token is not a thread's token (Windows: STATUS_BAD_TOKEN_TYPE, measured on
+         * Windows 11 for SetThreadToken and NtSetInformationThread, the process token too). A pipe or ALPC server
+         * records its client's thread token by reference, so a primary token there would carry state that changes
+         * later (B254's pending package). ImpersonateLoggedOnUser duplicates a primary token first. */
+        if (token && token->primary)
+        {
+            release_object( token );
+            set_error( STATUS_BAD_TOKEN_TYPE );
+            return;
+        }
         if (token && thread->process->token)
         {
             /* WineExplorer B99, from Windows' SeTokenCanImpersonate: a token of a higher integrity than the thread's
@@ -256,7 +266,7 @@ void security_set_thread_token( struct thread *thread, obj_handle_t handle )
              * parent. The rule's other part (another user's token) is left to the pipe servers
              * (token_impersonation_level): Windows lets a process impersonate a token it got from LogonUser. */
             struct token *process_token = thread->process->token;
-            int had = token->primary ? SecurityImpersonation : token->impersonation_level;
+            int had = token->impersonation_level;
 
             if (had > SecurityIdentification &&
                 (token->integrity_rid > process_token->integrity_rid ||
