@@ -1452,9 +1452,11 @@ HANDLE WINAPI DECLSPEC_HOTPATCH CreateNamedPipeW( LPCWSTR name, DWORD open_mode,
                           sa, sa && sa->bInheritHandle, sa ? sa->lpSecurityDescriptor : NULL,
                           GetCurrentThreadId() );
 
+    /* FILE_FLAG_FIRST_PIPE_INSTANCE: FILE_CREATE, which the server refuses with STATUS_ACCESS_DENIED when the pipe has
+     * an instance already (ERROR_ACCESS_DENIED, as on Windows), so a second server cannot join a name it did not make */
     status = NtCreateNamedPipeFile( &handle, access, &attr, &iosb, sharing,
-                                    FILE_OPEN_IF, options, pipe_type,
-                                    read_mode, non_block, instances, in_buff, out_buff, &time );
+                                    (open_mode & FILE_FLAG_FIRST_PIPE_INSTANCE) ? FILE_CREATE : FILE_OPEN_IF,
+                                    options, pipe_type, read_mode, non_block, instances, in_buff, out_buff, &time );
 
     if (TRACE_ON(wex_mojo))
         TRACE_(wex_mojo)( "pipe %s status %#lx handle %p info %#Ix tid %04lx\n",

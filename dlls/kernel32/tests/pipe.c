@@ -759,6 +759,27 @@ static void test_CreateNamedPipe_instances_must_match(void)
     ok(hnp2 == INVALID_HANDLE_VALUE
         && GetLastError() == ERROR_ACCESS_DENIED, "PIPE_ACCESS_* mismatch allowed\n");
 
+    /* FILE_FLAG_FIRST_PIPE_INSTANCE refuses a name that has an instance, the caller's own too */
+    SetLastError(0xdeadbeef);
+    hnp2 = CreateNamedPipeA(PIPENAME, PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_BYTE | PIPE_WAIT,
+        2, 1024, 1024, NMPWAIT_USE_DEFAULT_WAIT, NULL);
+    ok(hnp2 == INVALID_HANDLE_VALUE, "FILE_FLAG_FIRST_PIPE_INSTANCE made a second instance\n");
+    ok(GetLastError() == ERROR_ACCESS_DENIED, "got %lu\n", GetLastError());
+    if (hnp2 != INVALID_HANDLE_VALUE) CloseHandle(hnp2);
+
+    ok(CloseHandle(hnp), "CloseHandle\n");
+
+    /* and makes the first one, after which a plain instance joins it */
+    SetLastError(0xdeadbeef);
+    hnp = CreateNamedPipeA(PIPENAME, PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_BYTE | PIPE_WAIT,
+        2, 1024, 1024, NMPWAIT_USE_DEFAULT_WAIT, NULL);
+    ok(hnp != INVALID_HANDLE_VALUE, "FILE_FLAG_FIRST_PIPE_INSTANCE failed for a new name: %lu\n", GetLastError());
+    ok(GetLastError() == ERROR_SUCCESS, "got %lu\n", GetLastError());
+    hnp2 = CreateNamedPipeA(PIPENAME, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_WAIT,
+        2, 1024, 1024, NMPWAIT_USE_DEFAULT_WAIT, NULL);
+    ok(hnp2 != INVALID_HANDLE_VALUE, "a second plain instance failed: %lu\n", GetLastError());
+    ok(GetLastError() == ERROR_ALREADY_EXISTS, "got %lu\n", GetLastError());
+    if (hnp2 != INVALID_HANDLE_VALUE) CloseHandle(hnp2);
     ok(CloseHandle(hnp), "CloseHandle\n");
 
     /* check everything else */
