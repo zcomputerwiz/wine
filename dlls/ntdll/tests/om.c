@@ -2357,7 +2357,6 @@ static void test_duplicate_object(void)
                                  &handle, ~0u, 0, 0 );
     todo_wine
     ok( status == STATUS_ACCESS_DENIED, "NtDuplicateObject failed %lx\n", status );
-    todo_wine
     ok( !handle, "handle set %p\n", handle );
     if (!status) pNtClose( handle );
 }
