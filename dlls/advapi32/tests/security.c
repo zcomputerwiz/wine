@@ -9170,6 +9170,26 @@ static void test_token_integrity_level_roundtrip(void)
     CloseHandle(token);
 }
 
+/* Queries TokenIsRestricted. Windows refuses the class to 32-bit processes under WoW64 with
+ * STATUS_INVALID_INFO_CLASS; returns FALSE there, after checking the refusal. */
+static BOOL get_token_is_restricted(HANDLE token, BOOL *value)
+{
+    BOOL wow64 = FALSE, ret;
+    DWORD size;
+
+    IsWow64Process(GetCurrentProcess(), &wow64);
+    SetLastError(0xdeadbeef);
+    ret = GetTokenInformation(token, TokenIsRestricted, value, sizeof(*value), &size);
+    if (wow64)
+    {
+        ok(!ret && GetLastError() == ERROR_INVALID_PARAMETER,
+           "WoW64: TokenIsRestricted returned %d, error %lu\n", ret, GetLastError());
+        return FALSE;
+    }
+    ok(ret, "GetTokenInformation(TokenIsRestricted) failed with error %lu\n", GetLastError());
+    return ret;
+}
+
 static void test_restricted_token_sids(void)
 {
     HANDLE process_token, r_token;
@@ -9187,15 +9207,8 @@ static void test_restricted_token_sids(void)
 
     /* Query process token is_restricted / has_restrictions */
     is_restricted = TRUE;
-    ret = GetTokenInformation(process_token, TokenIsRestricted, &is_restricted, sizeof(is_restricted), &size);
-    if (!ret && (GetLastError() == ERROR_INVALID_PARAMETER || GetLastError() == ERROR_INVALID_FUNCTION))
-    {
-        win_skip("TokenIsRestricted not supported\n");
-        CloseHandle(process_token);
-        return;
-    }
-    ok(ret, "GetTokenInformation(TokenIsRestricted) failed with error %lu\n", GetLastError());
-    ok(!is_restricted, "process token unexpectedly reported as restricted\n");
+    if (get_token_is_restricted(process_token, &is_restricted))
+        ok(!is_restricted, "process token unexpectedly reported as restricted\n");
 
     has_restrictions = TRUE;
     ret = GetTokenInformation(process_token, TokenHasRestrictions, &has_restrictions, sizeof(has_restrictions), &size);
@@ -9220,9 +9233,8 @@ static void test_restricted_token_sids(void)
 
     /* Verify restricted queries on r_token */
     is_restricted = FALSE;
-    ret = GetTokenInformation(r_token, TokenIsRestricted, &is_restricted, sizeof(is_restricted), &size);
-    ok(ret, "GetTokenInformation(TokenIsRestricted) failed with error %lu\n", GetLastError());
-    ok(is_restricted, "expected TokenIsRestricted == TRUE\n");
+    if (get_token_is_restricted(r_token, &is_restricted))
+        ok(is_restricted, "expected TokenIsRestricted == TRUE\n");
 
     has_restrictions = FALSE;
     ret = GetTokenInformation(r_token, TokenHasRestrictions, &has_restrictions, sizeof(has_restrictions), &size);
@@ -9724,9 +9736,8 @@ static void test_restricted_sid_intersection(void)
     ok(ret, "CreateRestrictedToken token3 failed with error %lu\n", GetLastError());
 
     is_restricted = FALSE;
-    ret = GetTokenInformation(token3, TokenIsRestricted, &is_restricted, sizeof(is_restricted), &size);
-    ok(ret, "GetTokenInformation(TokenIsRestricted) failed\n");
-    ok(is_restricted, "token3 must remain restricted when filtering sets are disjoint\n");
+    if (get_token_is_restricted(token3, &is_restricted))
+        ok(is_restricted, "token3 must remain restricted when filtering sets are disjoint\n");
 
     ret = GetTokenInformation(token3, TokenRestrictedSids, NULL, 0, &size);
     ok(!ret && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "expected ERROR_INSUFFICIENT_BUFFER\n");
@@ -9795,9 +9806,8 @@ static void test_restricted_token_empty_intersection_access_check(void)
     ok(ret, "CreateRestrictedToken filter failed with error %lu\n", GetLastError());
 
     is_restricted = FALSE;
-    ret = GetTokenInformation(r_token, TokenIsRestricted, &is_restricted, sizeof(is_restricted), &size);
-    ok(ret, "GetTokenInformation(TokenIsRestricted) failed\n");
-    ok(is_restricted, "expected token to remain restricted after disjoint filter\n");
+    if (get_token_is_restricted(r_token, &is_restricted))
+        ok(is_restricted, "expected token to remain restricted after disjoint filter\n");
 
     ret = DuplicateToken(r_token, SecurityImpersonation, &imp_token);
     CloseHandle(r_token);
