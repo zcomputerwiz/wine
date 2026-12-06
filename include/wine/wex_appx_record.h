@@ -2,10 +2,13 @@
  * WineExplorer - wex_appx_record.h
  *
  * The grammar of a package catalog record (appx-catalog\PackageFullName.wexappx; the format is described in
- * server/uwp_context.h): the one strict reader, shared by the Wine server (the package context of a token) and
- * the app-service broker (appservicebroker.exe), so that no third, more lenient reader decides what a record
- * declares. It allocates nothing and works on a record's UTF-16 text in memory. Static inline: the users are the
- * server (Unix) and a PE program.
+ * server/uwp_context.h): the one strict reader, shared by the Wine server (the package context of a token), the
+ * writer wexappx (which checks every record before it writes it) and the app-service broker (appservicebroker.exe),
+ * so that no third, more lenient reader decides what a record declares. It allocates nothing and works on a
+ * record's UTF-16 text in memory. Static inline: the users are the server (Unix) and PE programs.
+ *
+ * wex_record_check (through wex_record_valid_declarations) needs about 20 KB of stack: call it on a thread with an
+ * ordinary stack (the default 1 MB of a PE thread, the server's main thread), never on a small worker stack.
  *
  * Copyright 2026 WineExplorer contributors
  *
@@ -31,6 +34,7 @@
 
 #include <stddef.h>
 #include <string.h>
+#include "windef.h"     /* WCHAR */
 
 #define WEX_RECORD_FULL_NAME_MAX     127    /* PACKAGE_FULL_NAME_MAX_LENGTH */
 #define WEX_RECORD_APP_ID_MAX        64
@@ -41,6 +45,7 @@
 #define WEX_RECORD_APPS_MAX          100    /* the manifest schema's limit of applications in a package */
 #define WEX_RECORD_SERVICES_MAX      256
 #define WEX_RECORD_FULLTRUST_MAX     256
+#define WEX_RECORD_MAX_BYTES         (512 * 1024)   /* a record file (the server's UWP_RECORD_MAX_BYTES) */
 
 #define WEX_RECORD_MAGIC "WEXAPPX 1"
 
