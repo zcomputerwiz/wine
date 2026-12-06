@@ -1701,7 +1701,9 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
             {
                 req->handle = wine_server_obj_handle( handle );
                 ret = wine_server_call( req );
-                if (!ret && !is_machine_64bit( reply->machine ) && is_machine_64bit( native_machine ))
+                /* an exited process has no 32-bit PEB left: 0, as on Windows (B247's WoW64 row) */
+                if (!ret && !reply->end_time && !is_machine_64bit( reply->machine ) &&
+                    is_machine_64bit( native_machine ))
                     val = reply->peb + 0x1000;
             }
             SERVER_END_REQ;

@@ -1633,16 +1633,6 @@ DECL_HANDLER(new_process)
     }
     else parent = (struct process *)grab_object( current->process );
 
-    /* B238: the protection is decided here, from the creating process (never an attribute-named parent) and the
-     * raw request; the client decides nothing (docs/PROTECTED_PROCESSES.md, section 1) */
-    if ((status = protection_for_new_process( current->process, req->flags, req->protection, &protection )))
-    {
-        set_error( status );
-        close( socket_fd );
-        release_object( parent );
-        return;
-    }
-
     /* WineExplorer elevation: when the verified broker creates a process for an explicit token
      * with the caller as designated parent, the parent supplies placement only. The caller's
      * job and debugger are not inherited, so the caller cannot suspend, stall or kill the
@@ -1673,6 +1663,18 @@ DECL_HANDLER(new_process)
         !(parent->job->limit_flags & (JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)))
     {
         set_error( STATUS_ACCESS_DENIED );
+        close( socket_fd );
+        release_object( parent );
+        return;
+    }
+
+    /* B238: the protection is decided here, from the creating process (never an attribute-named parent) and the
+     * raw request; the client decides nothing (docs/PROTECTED_PROCESSES.md, section 1). After the breakaway
+     * refusal: in a job without breakaway, CREATE_BREAKAWAY_FROM_JOB with a protection level fails with 5, not 577
+     * (measured on Windows 11) */
+    if ((status = protection_for_new_process( current->process, req->flags, req->protection, &protection )))
+    {
+        set_error( status );
         close( socket_fd );
         release_object( parent );
         return;
@@ -1861,6 +1863,8 @@ DECL_HANDLER(new_process)
         process->protection = protection;
         process->pp_creator = (struct process *)grab_object( current->process );
     }
+    /* B238: inherited handles to protected processes and threads get what this process may hold on them */
+    if (req->flags & PROCESS_CREATE_FLAGS_INHERIT_HANDLES) narrow_inherited_handles( process );
 
     process->machine = req->machine;
     process->startup_info = (struct startup_info *)grab_object( info );
@@ -1876,28 +1880,28 @@ DECL_HANDLER(new_process)
     }
 
     /* B238: a protected process joins a job only if its creator could assign it, that is, may hold
-     * PROCESS_SET_QUOTA | PROCESS_TERMINATE on it (section 2, "Jobs"): an inherited job is left as with
-     * CREATE_BREAKAWAY_FROM_JOB, an explicit job list fails with 5 */
+     * PROCESS_SET_QUOTA | PROCESS_TERMINATE on it (section 2, "Jobs"). An explicit job list fails with 5; so does
+     * an inherited job that would keep the process (D2: asking for a protected level must not leave a job that
+     * forbids breakaway). Where breakaway lets the process leave the chain anyway, nothing is joined. */
     if (protection && job_handle_count &&
         !protection_permits( &process->obj, PROCESS_SET_QUOTA | PROCESS_TERMINATE, current->process ))
         goto done;
     job = isolate ? NULL : parent->job;
-    if (protection && !protection_permits( &process->obj, PROCESS_SET_QUOTA | PROCESS_TERMINATE, current->process ))
-    {
-        clear_error();
-        job = NULL;
-    }
     while (job)
     {
         if (!(job->limit_flags & JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)
                 && !(req->flags & PROCESS_CREATE_FLAGS_BREAKAWAY
                 && job->limit_flags & JOB_OBJECT_LIMIT_BREAKAWAY_OK))
-        {
-            add_job_process( job, process );
-            assert( !get_error() );
             break;
-        }
         job = job->parent;
+    }
+    if (job)
+    {
+        if (protection &&
+            !protection_permits( &process->obj, PROCESS_SET_QUOTA | PROCESS_TERMINATE, current->process ))
+            goto done;
+        add_job_process( job, process );
+        assert( !get_error() );
     }
 
     for (i = 0; i < job_handle_count; ++i)
@@ -2666,7 +2670,8 @@ DECL_HANDLER(process_in_job)
     struct process *process;
     struct job *job;
 
-    if (!(process = get_process_from_handle( req->process, PROCESS_QUERY_INFORMATION )))
+    /* PROCESS_QUERY_LIMITED_INFORMATION is enough (documented, and measured on Windows 11) */
+    if (!(process = get_process_from_handle( req->process, PROCESS_QUERY_LIMITED_INFORMATION )))
         return;
 
     if (!req->job)
