@@ -45,7 +45,7 @@
 #define WEX_RECORD_APPS_MAX          100    /* the manifest schema's limit of applications in a package */
 #define WEX_RECORD_SERVICES_MAX      256
 #define WEX_RECORD_FULLTRUST_MAX     256
-#define WEX_RECORD_MAX_BYTES         (512 * 1024)   /* a record file (the server's UWP_RECORD_MAX_BYTES) */
+#define WEX_RECORD_MAX_BYTES         (512 * 1024)   /* a record file, for every reader (the server included) */
 
 #define WEX_RECORD_MAGIC "WEXAPPX 1"
 
