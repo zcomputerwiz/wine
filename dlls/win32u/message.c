@@ -3625,8 +3625,10 @@ static BOOL deliver_core_completion( BOOL in_wait )
         if (!(count = info->core_window_count)) return in_wait && apc;
         if (!apc)
         {
+            /* without CoreMessagingXP's list (measured, any wake mask, also in the reply wait of SendMessage and
+             * SendMessageTimeout): (3, 0) is sent to the first window and the wait goes on */
             if (is_window( info->core_windows[0] ))
-                NtUserPostMessage( info->core_windows[0], WM_CORE_MESSAGING_COMPLETION, 1, 0 );
+                send_message( info->core_windows[0], WM_CORE_MESSAGING_COMPLETION, 3, 0 );
             return FALSE;
         }
         info->core_pending.valid = TRUE;
