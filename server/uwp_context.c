@@ -317,22 +317,29 @@ fail:
 }
 
 /* The classes of the packages that a record depends on (its "dependency" lines), as a class table in a new buffer
- * (*count in characters), or NULL. A dependency that is missing or not usable is left out; the package then
- * starts without its classes. */
-static WCHAR *dependency_classes( const WCHAR *text, size_t text_len, size_t own_bytes, size_t *count )
+ * (*ret_table, *count in characters; NULL when there are none). A dependency that is not installed, is not a
+ * framework, or whose classes do not fit is left out; the package then starts without its classes. A dependency's
+ * record that is installed but cannot be read, or fails wex_record_check, fails the whole context: the status is
+ * returned (STATUS_FILE_CORRUPT_ERROR for a bad record), never a context without that framework. */
+static unsigned int dependency_classes( const WCHAR *text, size_t text_len, size_t own_bytes, WCHAR **ret_table,
+                                        size_t *count )
 {
     const WCHAR *pos = text, *end = text + text_len;
     struct wex_record_field fields[4];
     WCHAR *table = NULL;
     size_t used = 0, capacity = 0;
+    unsigned int status;
     int ret, deps = 0;
 
+    *ret_table = NULL;
     *count = 0;
     wex_record_next_line( &pos, end, fields );   /* the magic line and the root line were checked */
     wex_record_next_line( &pos, end, fields );
     while ((ret = wex_record_next_line( &pos, end, fields )) > 0)
     {
         char name[FULL_NAME_MAX + 1];
+        WCHAR name_buffer[FULL_NAME_MAX];
+        struct wex_record_field dep_name, dep_root, dep_root_rel;
         size_t i, name_len, publisher, dep_len;
         WCHAR *dep_text;
 
@@ -344,8 +351,17 @@ static WCHAR *dependency_classes( const WCHAR *text, size_t text_len, size_t own
         if (!split_full_name( name, fields[1].len, &name_len, &publisher )) continue;
         if (!(dep_text = read_record( MACHINE_CATALOG_DIR, name, &dep_len )))
         {
+            if ((status = get_error()) != STATUS_NOT_FOUND) goto fail;
             clear_error();
             continue;
+        }
+        /* the same whole-record check as the package's own record (about 20 KB of stack; the server's is ample) */
+        dep_name = full_name_field( name, fields[1].len, name_buffer );
+        if (!wex_record_check( dep_text, dep_len, &dep_name, &dep_root, &dep_root_rel ))
+        {
+            free( dep_text );
+            status = STATUS_FILE_CORRUPT_ERROR;
+            goto fail;
         }
         append_framework_classes( &table, &used, &capacity, UWP_CLASSES_MAX_BYTES - own_bytes, name, fields[1].len,
                                   text, text_len, dep_text, dep_len );
@@ -354,10 +370,15 @@ static WCHAR *dependency_classes( const WCHAR *text, size_t text_len, size_t own
     if (!used)
     {
         free( table );
-        return NULL;
+        return STATUS_SUCCESS;
     }
+    *ret_table = table;
     *count = used;
-    return table;
+    return STATUS_SUCCESS;
+
+fail:
+    free( table );
+    return status;
 }
 
 struct uwp_context *uwp_context_from_aumid( const WCHAR *aumid, data_size_t len )
@@ -371,6 +392,7 @@ struct uwp_context *uwp_context_from_aumid( const WCHAR *aumid, data_size_t len 
     struct uwp_context *ctx = NULL;
     size_t i, count = len / sizeof(WCHAR), full_len, name_len, publisher, text_len, classes = 0, dep_count;
     WCHAR *text, *out, *dep_classes;
+    unsigned int dep_status;
     struct stat st;
     int fd, ret;
 
@@ -443,7 +465,12 @@ struct uwp_context *uwp_context_from_aumid( const WCHAR *aumid, data_size_t len 
     close( fd );
 
     /* the classes of the package's dependencies follow its own */
-    dep_classes = dependency_classes( text, text_len, classes, &dep_count );
+    if ((dep_status = dependency_classes( text, text_len, classes, &dep_classes, &dep_count )))
+    {
+        free( text );
+        set_error( dep_status );
+        return NULL;
+    }
     classes += dep_count * sizeof(WCHAR);
 
     /* full name, family name (shorter than the full name), application id, root, executable, entry point, classes */
