@@ -2771,6 +2771,17 @@ static void test_IsProcessInJob(void)
     test_assigned_proc(job, 1, pi.dwProcessId);
     test_accounting(job, 1, 1, 0);
 
+    /* PROCESS_QUERY_LIMITED_INFORMATION is enough */
+    {
+        HANDLE limited = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pi.dwProcessId);
+        ok(limited != NULL, "OpenProcess error %lu\n", GetLastError());
+        out = FALSE;
+        ret = pIsProcessInJob(limited, job, &out);
+        ok(ret, "IsProcessInJob with a limited handle error %lu\n", GetLastError());
+        ok(out, "IsProcessInJob with a limited handle returned out=%u\n", out);
+        CloseHandle(limited);
+    }
+
     out = TRUE;
     ret = pIsProcessInJob(pi.hProcess, job2, &out);
     ok(ret, "IsProcessInJob error %lu\n", GetLastError());

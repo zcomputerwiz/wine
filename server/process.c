@@ -2668,7 +2668,8 @@ DECL_HANDLER(process_in_job)
     struct process *process;
     struct job *job;
 
-    if (!(process = get_process_from_handle( req->process, PROCESS_QUERY_INFORMATION )))
+    /* PROCESS_QUERY_LIMITED_INFORMATION is enough (documented, and measured on Windows 11) */
+    if (!(process = get_process_from_handle( req->process, PROCESS_QUERY_LIMITED_INFORMATION )))
         return;
 
     if (!req->job)
