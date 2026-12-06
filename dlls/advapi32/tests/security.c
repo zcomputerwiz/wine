@@ -10377,8 +10377,9 @@ static void test_anonymous_token(void)
 static void test_primary_thread_token(void)
 {
     NTSTATUS (WINAPI *pNtSetInformationThread)(HANDLE, THREADINFOCLASS, void *, ULONG);
+    SECURITY_IMPERSONATION_LEVEL level = 0;
     TOKEN_TYPE type;
-    HANDLE process, primary, thread_token;
+    HANDLE process, primary, identification, thread_token;
     NTSTATUS status;
     DWORD size;
     BOOL ret;
@@ -10411,6 +10412,25 @@ static void test_primary_thread_token(void)
     status = pNtSetInformationThread( GetCurrentThread(), ThreadImpersonationToken, &primary, sizeof(primary) );
     ok( status == STATUS_BAD_TOKEN_TYPE, "NtSetInformationThread returned %#lx\n", status );
     RevertToSelf();
+
+    /* a thread that already impersonates keeps its token */
+    ret = DuplicateTokenEx( process, TOKEN_ALL_ACCESS, NULL, SecurityIdentification, TokenImpersonation, &identification );
+    ok( ret, "DuplicateTokenEx failed, error %lu\n", GetLastError() );
+    ret = SetThreadToken( NULL, identification );
+    ok( ret, "SetThreadToken failed, error %lu\n", GetLastError() );
+    SetLastError( 0xdeadbeef );
+    ret = SetThreadToken( NULL, primary );
+    ok( !ret && GetLastError() == ERROR_BAD_TOKEN_TYPE, "SetThreadToken returned %d, error %lu\n", ret, GetLastError() );
+    ret = OpenThreadToken( GetCurrentThread(), TOKEN_QUERY, TRUE, &thread_token );
+    ok( ret, "OpenThreadToken failed, error %lu\n", GetLastError() );
+    if (ret)
+    {
+        ret = GetTokenInformation( thread_token, TokenImpersonationLevel, &level, sizeof(level), &size );
+        ok( ret && level == SecurityIdentification, "got level %d, error %lu\n", level, GetLastError() );
+        CloseHandle( thread_token );
+    }
+    RevertToSelf();
+    CloseHandle( identification );
 
     ret = ImpersonateLoggedOnUser( primary );
     ok( ret, "ImpersonateLoggedOnUser failed, error %lu\n", GetLastError() );
