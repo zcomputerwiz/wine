@@ -759,6 +759,27 @@ static void test_CreateNamedPipe_instances_must_match(void)
     ok(hnp2 == INVALID_HANDLE_VALUE
         && GetLastError() == ERROR_ACCESS_DENIED, "PIPE_ACCESS_* mismatch allowed\n");
 
+    /* FILE_FLAG_FIRST_PIPE_INSTANCE refuses a name that has an instance, the caller's own too */
+    SetLastError(0xdeadbeef);
+    hnp2 = CreateNamedPipeA(PIPENAME, PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_BYTE | PIPE_WAIT,
+        2, 1024, 1024, NMPWAIT_USE_DEFAULT_WAIT, NULL);
+    ok(hnp2 == INVALID_HANDLE_VALUE, "FILE_FLAG_FIRST_PIPE_INSTANCE made a second instance\n");
+    ok(GetLastError() == ERROR_ACCESS_DENIED, "got %lu\n", GetLastError());
+    if (hnp2 != INVALID_HANDLE_VALUE) CloseHandle(hnp2);
+
+    ok(CloseHandle(hnp), "CloseHandle\n");
+
+    /* and makes the first one, after which a plain instance joins it */
+    SetLastError(0xdeadbeef);
+    hnp = CreateNamedPipeA(PIPENAME, PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_BYTE | PIPE_WAIT,
+        2, 1024, 1024, NMPWAIT_USE_DEFAULT_WAIT, NULL);
+    ok(hnp != INVALID_HANDLE_VALUE, "FILE_FLAG_FIRST_PIPE_INSTANCE failed for a new name: %lu\n", GetLastError());
+    ok(GetLastError() == ERROR_SUCCESS, "got %lu\n", GetLastError());
+    hnp2 = CreateNamedPipeA(PIPENAME, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_WAIT,
+        2, 1024, 1024, NMPWAIT_USE_DEFAULT_WAIT, NULL);
+    ok(hnp2 != INVALID_HANDLE_VALUE, "a second plain instance failed: %lu\n", GetLastError());
+    ok(GetLastError() == ERROR_ALREADY_EXISTS, "got %lu\n", GetLastError());
+    if (hnp2 != INVALID_HANDLE_VALUE) CloseHandle(hnp2);
     ok(CloseHandle(hnp), "CloseHandle\n");
 
     /* check everything else */
@@ -4932,14 +4953,22 @@ static void test_pipe_default_descriptor(void)
     }
     else skip("no Low token, error %lu\n", GetLastError());
 
-    /* an anonymous pipe without a descriptor: the token's default DACL, as it is */
+    /* an anonymous pipe without a descriptor: the token's default DACL, its generic rights mapped with the file
+     * mapping (B253: Windows gives FILE_ALL_ACCESS for GA, 0x1200a9 for GR|GX) */
     ok(CreatePipe(&r, &w, NULL, 0), "CreatePipe failed, error %lu\n", GetLastError());
     sd = get_handle_sd(r, DACL_SECURITY_INFORMATION);
     if (sd && GetTokenInformation(process_token, TokenDefaultDacl, dacl_buf, sizeof(dacl_buf), &len))
     {
+        GENERIC_MAPPING file_mapping =
+            { FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS };
         TOKEN_DEFAULT_DACL *def = (TOKEN_DEFAULT_DACL *)dacl_buf;
         BOOL present = FALSE;
         PACL dacl = NULL;
+        ACCESS_ALLOWED_ACE *ace;
+        DWORD i;
+
+        for (i = 0; def->DefaultDacl && i < def->DefaultDacl->AceCount; i++)
+            if (GetAce(def->DefaultDacl, i, (void **)&ace)) MapGenericMask(&ace->Mask, &file_mapping);
 
         ok(GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted) && present && dacl && def->DefaultDacl &&
            dacl->AclSize == def->DefaultDacl->AclSize && !memcmp(dacl, def->DefaultDacl, dacl->AclSize),
