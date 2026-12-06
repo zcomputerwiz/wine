@@ -117,6 +117,10 @@ static WEX_APPSERVICE_INCOMING rehost_callback;
 static void *rehost_context;
 static DWORD rehost_delay;
 static unsigned int rehost_tries;
+/* bumped by each WexAppServiceHost call of the app: a rehoster started before it never registers its old callback
+ * over the app's new one */
+static LONG host_gen;
+static LONG rehost_gen;
 /* a host whose rehoster gave up: the next link this process opens registers it again (lazy re-HOST) */
 static WEX_APPSERVICE_INCOMING lost_callback;
 static void *lost_context;
@@ -338,19 +342,35 @@ static void rehost_arm( DWORD delay )
 /* Register again with the broker after the pipe broke, with backoff, until HOSTED comes back (each outage starts
  * from the first delay) or the tries of one outage run out; then the next link this process opens tries once more
  * (link_get). A broker that refuses (E_ACCESSDENIED) is final. No thread waits between tries. */
+static HRESULT host_register( WEX_APPSERVICE_INCOMING callback, void *context, const LONG *gen );
+
 static void CALLBACK rehost_proc( TP_CALLBACK_INSTANCE *instance, void *context, TP_TIMER *timer )
 {
     WEX_APPSERVICE_INCOMING callback;
     void *host_ctx;
+    LONG gen;
     HRESULT hr;
 
     EnterCriticalSection( &as_cs );
+    /* the app hosted again itself (WexAppServiceHost), or a host is registered already: nothing to do */
+    if (host_callback || rehost_gen != host_gen)
+    {
+        rehost_running = FALSE;
+        LeaveCriticalSection( &as_cs );
+        return;
+    }
     callback = rehost_callback;
     host_ctx = rehost_context;
+    gen = rehost_gen;
     LeaveCriticalSection( &as_cs );
-    hr = WexAppServiceHost( callback, host_ctx );
+    hr = host_register( callback, host_ctx, &gen );
     EnterCriticalSection( &as_cs );
-    if (SUCCEEDED(hr) && host_callback)
+    if (hr == S_FALSE)
+    {
+        /* the app's own callback came first while this try ran */
+        rehost_running = FALSE;
+    }
+    else if (SUCCEEDED(hr) && host_callback)
     {
         rehost_running = FALSE;
         TRACE( "hosting again after %u failed tries\n", rehost_tries );
@@ -365,7 +385,7 @@ static void CALLBACK rehost_proc( TP_CALLBACK_INSTANCE *instance, void *context,
     else if (hr == E_ACCESSDENIED || ++rehost_tries >= REHOST_TRIES)
     {
         rehost_running = FALSE;
-        if (hr != E_ACCESSDENIED)
+        if (hr != E_ACCESSDENIED && gen == host_gen && !host_callback)
         {
             lost_callback = callback;
             lost_context = host_ctx;
@@ -392,6 +412,7 @@ static BOOL rehost_start( WEX_APPSERVICE_INCOMING callback, void *context, DWORD
     rehost_running = TRUE;
     rehost_callback = callback;
     rehost_context = context;
+    rehost_gen = host_gen;
     rehost_tries = 0;
     rehost_delay = delay ? delay : REHOST_FIRST_MS;
     rehost_arm( delay );
@@ -878,6 +899,8 @@ static BOOL link_get( UINT32 *status )
                 }
                 if (!(started = start_broker())) goto failed;
             }
+            /* the wait for the pipe counts from here, not from before the starter's own (up to 10 s) call */
+            start = GetTickCount();
         }
         if (GetTickCount() - start > LINK_START_WAIT_MS) goto failed;
         Sleep( 50 );
@@ -1061,15 +1084,20 @@ void as_link_close( struct as_end *end )
 
 /* ---- the provider (phase 3: before BackgroundActivated) ---- */
 
-HRESULT WINAPI WexAppServiceHost( WEX_APPSERVICE_INCOMING callback, void *context )
+/* register callback with the broker; for the rehoster (gen set) only while no host is registered and the app has not
+ * called WexAppServiceHost since, else S_FALSE without sending anything */
+static HRESULT host_register( WEX_APPSERVICE_INCOMING callback, void *context, const LONG *gen )
 {
     UINT32 status = E_FAIL;
 
-    TRACE( "callback %p, context %p.\n", callback, context );
-    if (!callback) return E_POINTER;
     if (!link_get( &status )) return HRESULT_FROM_WIN32( ERROR_SERVICE_NOT_ACTIVE );
     /* set first: an INCOMING may come right after HOSTED */
     EnterCriticalSection( &as_cs );
+    if (gen && (*gen != host_gen || host_callback))
+    {
+        LeaveCriticalSection( &as_cs );
+        return S_FALSE;
+    }
     host_callback = callback;
     host_context = context;
     LeaveCriticalSection( &as_cs );
@@ -1082,4 +1110,18 @@ HRESULT WINAPI WexAppServiceHost( WEX_APPSERVICE_INCOMING callback, void *contex
         return status ? (HRESULT)status : E_FAIL;
     }
     return S_OK;
+}
+
+HRESULT WINAPI WexAppServiceHost( WEX_APPSERVICE_INCOMING callback, void *context )
+{
+    TRACE( "callback %p, context %p.\n", callback, context );
+    if (!callback) return E_POINTER;
+    /* the app's own registration replaces whatever was lost or is being re-registered: a lost callback must not be
+     * re-armed by this call's link_get, and a running rehoster stops (host_gen) */
+    EnterCriticalSection( &as_cs );
+    host_gen++;
+    lost_callback = NULL;
+    lost_context = NULL;
+    LeaveCriticalSection( &as_cs );
+    return host_register( callback, context, NULL );
 }
