@@ -8199,6 +8199,6 @@ union generic_reply
     struct get_elevation_policy_reply get_elevation_policy_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1012
+#define SERVER_PROTOCOL_VERSION 1015
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
