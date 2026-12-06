@@ -7,4 +7,5 @@ SOURCES = \
 	application.c \
 	application.spec \
 	model.c \
-	resource.rc
+	resource.rc \
+	valueset.c
