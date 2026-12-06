@@ -331,14 +331,32 @@ static inline HRESULT appservice_vs_get_hstring( struct appservice_vs_reader *r,
 
 static inline HRESULT appservice_vs_decode_value( struct appservice_vs_reader *r, UINT32 depth, IInspectable **value );
 
+struct appservice_vs_entry
+{
+    HSTRING       key;
+    IInspectable *item;
+};
+
+static inline int __cdecl appservice_vs_entry_cmp( const void *a, const void *b )
+{
+    const struct appservice_vs_entry *x = a, *y = b;
+    INT32 result = 0;
+
+    WindowsCompareStringOrdinal( x->key, y->key, &result );
+    return result;
+}
+
+/* The entries are decoded first and inserted in ascending key order: a map that keeps its keys sorted then only ever
+ * appends, whatever order the peer sent them in (inserting in descending order would shift the whole map each time). */
 static inline HRESULT appservice_vs_decode_set( struct appservice_vs_reader *r, UINT32 depth, IInspectable **value )
 {
-    IMap_HSTRING_IInspectable *map;
-    IInspectable *set, *item;
-    UINT32 count, i;
+    IMap_HSTRING_IInspectable *map = NULL;
+    struct appservice_vs_entry *entries;
+    IInspectable *set = NULL;
+    UINT32 count, done = 0, i;
     boolean replaced;
-    HSTRING name, key;
-    HRESULT hr;
+    HSTRING name;
+    HRESULT hr = S_OK;
 
     *value = NULL;
     if (depth >= APPSERVICE_VS_MAX_DEPTH) return E_INVALIDARG;
@@ -346,29 +364,48 @@ static inline HRESULT appservice_vs_decode_set( struct appservice_vs_reader *r, 
     if (!appservice_vs_get_u32( r, &count ) || (UINT64)count * 6 > r->size - r->pos) return E_INVALIDARG;
     if (count > APPSERVICE_VS_MAX_ITEMS - r->items) return E_INVALIDARG;
     r->items += count;
-    if (FAILED(hr = WindowsCreateString( L"Windows.Foundation.Collections.ValueSet",
-                                         ARRAY_SIZE(L"Windows.Foundation.Collections.ValueSet") - 1, &name )))
-        return hr;
-    hr = RoActivateInstance( name, &set );
-    WindowsDeleteString( name );
-    if (FAILED(hr)) return hr;
-    hr = IInspectable_QueryInterface( set, &IID_IMap_HSTRING_IInspectable, (void **)&map );
-    for (i = 0; SUCCEEDED(hr) && i < count; i++)
+    if (!(entries = calloc( count ? count : 1, sizeof(*entries) ))) return E_OUTOFMEMORY;
+    for (; done < count; done++)
     {
-        if (FAILED(hr = appservice_vs_get_hstring( r, &key ))) break;
-        if (SUCCEEDED(hr = appservice_vs_decode_value( r, depth + 1, &item )))
+        if (FAILED(hr = appservice_vs_get_hstring( r, &entries[done].key ))) break;
+        if (FAILED(hr = appservice_vs_decode_value( r, depth + 1, &entries[done].item )))
         {
-            hr = IMap_HSTRING_IInspectable_Insert( map, key, item, &replaced );
-            if (item) IInspectable_Release( item );
-            /* a key twice is not a set this encoder writes */
-            if (SUCCEEDED(hr) && replaced) hr = E_INVALIDARG;
+            WindowsDeleteString( entries[done].key );
+            break;
         }
-        WindowsDeleteString( key );
     }
+    if (SUCCEEDED(hr) && count > 1)
+    {
+        INT32 result;
+
+        qsort( entries, count, sizeof(*entries), appservice_vs_entry_cmp );
+        /* a key twice is not a set this encoder writes: after the sort the two are neighbours */
+        for (i = 1; i < count && SUCCEEDED(hr); i++)
+            if (SUCCEEDED(hr = WindowsCompareStringOrdinal( entries[i - 1].key, entries[i].key, &result )) && !result)
+                hr = E_INVALIDARG;
+    }
+    if (SUCCEEDED(hr) &&
+        SUCCEEDED(hr = WindowsCreateString( L"Windows.Foundation.Collections.ValueSet",
+                                            ARRAY_SIZE(L"Windows.Foundation.Collections.ValueSet") - 1, &name )))
+    {
+        hr = RoActivateInstance( name, &set );
+        WindowsDeleteString( name );
+        if (SUCCEEDED(hr)) hr = IInspectable_QueryInterface( set, &IID_IMap_HSTRING_IInspectable, (void **)&map );
+        for (i = 0; SUCCEEDED(hr) && i < count; i++)
+            if (SUCCEEDED(hr = IMap_HSTRING_IInspectable_Insert( map, entries[i].key, entries[i].item, &replaced )) &&
+                replaced)
+                hr = E_INVALIDARG;
+    }
+    for (i = 0; i < done; i++)
+    {
+        WindowsDeleteString( entries[i].key );
+        if (entries[i].item) IInspectable_Release( entries[i].item );
+    }
+    free( entries );
     if (map) IMap_HSTRING_IInspectable_Release( map );
     if (FAILED(hr))
     {
-        IInspectable_Release( set );
+        if (set) IInspectable_Release( set );
         return hr;
     }
     *value = set;
@@ -463,8 +500,9 @@ static inline HRESULT appservice_vs_decode_value( struct appservice_vs_reader *r
         UINT32 n, i;
         HRESULT hr = S_OK;
 
-        /* every string takes at least its length */
+        /* every string takes at least its length, and counts as an item: both before anything is allocated */
         if (!appservice_vs_get_u32( r, &n ) || (UINT64)n * 4 > r->size - r->pos) return E_INVALIDARG;
+        if (n > APPSERVICE_VS_MAX_ITEMS - r->items) return E_INVALIDARG;
         if (!(strs = calloc( n ? n : 1, sizeof(*strs) ))) return E_OUTOFMEMORY;
         for (i = 0; i < n && SUCCEEDED(hr); i++) hr = appservice_vs_get_hstring( r, &strs[i] );
         if (SUCCEEDED(hr)) hr = IPropertyValueStatics_CreateStringArray( r->statics, n, strs, value );

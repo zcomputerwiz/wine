@@ -29,9 +29,17 @@
  *    arguments and no inherited handles. Any other caller gets AppUnavailable while no broker runs (a known
  *    limitation until the wexhost starter, APP_SERVICES.md §2).
  *  - A reader thread takes every message: answers to opens and HOST, connections that come in (INCOMING), the
- *    chunks of messages, which it acknowledges as soon as they are copied (relay rule e), acknowledgements, and
- *    CLOSED. Requests, responses' waiters and events go to threadpool threads; the reader never waits on the
- *    application.
+ *    chunks of messages, acknowledgements, and CLOSED. Requests, responses' waiters and events go to threadpool
+ *    threads; the reader never waits on the application.
+ *  - A chunk is acknowledged once copied (relay rule e) while the process holds at most APPSERVICE_RECEIVER_BUDGET
+ *    bytes of received messages (from the first chunk until the buffer, or the request made of it, is gone). Over
+ *    it, acknowledgements are owed and sent as memory is freed, so the broker sees a slow receiver and stops the
+ *    sender. While the complete messages alone are under the budget, the oldest message in progress is still
+ *    acknowledged, so partly received messages cannot hold each other up (may_ack). Buffers grow with the chunks
+ *    received, not with the total a peer announces.
+ *  - A provider's end holds its requests and its close until the host's callback for it has returned, so the
+ *    callback subscribes RequestReceived before any request is raised.
+ *  - After the pipe breaks, a process that hosted registers again once (a new broker, started by whoever may).
  *  - Sending keeps at most APPSERVICE_WINDOW bytes unacknowledged per end; one message at a time per end.
  *  - When the pipe breaks, every open end is closed as if the broker had sent CLOSED Unknown.
  */
@@ -98,6 +106,9 @@ static struct list ctl_waits = LIST_INIT( ctl_waits );       /* as_cs */
 static UINT32 next_ctl_request = 1;
 static WEX_APPSERVICE_INCOMING host_callback;                 /* as_cs */
 static void *host_context;
+static UINT64 recv_held;            /* as_cs: bytes of received messages held (APPSERVICE_RECEIVER_BUDGET) */
+static UINT64 recv_complete;        /* as_cs: the part of them in complete messages (requests, responses) */
+static UINT64 recv_seq;             /* as_cs: counts first chunks */
 
 /* ---- the pipe ---- */
 
@@ -131,19 +142,15 @@ static BOOL link_write( UINT16 kind, UINT32 connection, UINT32 request_id, UINT3
     return !err && done == sizeof(*hdr) + len;
 }
 
-/* Whether this process may start the broker itself (phase 3): its token is ordinary and not elevated. */
+/* Whether this process may start the broker itself (phase 3). The broker runs with the process token, never a
+ * thread's, so that is the one checked: ordinary and not elevated, the broker's own rule for itself. */
 static BOOL may_start_broker(void)
 {
-    TOKEN_ELEVATION elevation = { 0 };
     HANDLE token;
-    DWORD size;
     BOOL ok;
 
-    if (!OpenThreadToken( GetCurrentThread(), TOKEN_QUERY, TRUE, &token ) &&
-        !OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY, &token ))
-        return FALSE;
-    ok = wex_token_is_ordinary( token ) &&
-         GetTokenInformation( token, TokenElevation, &elevation, sizeof(elevation), &size ) && !elevation.TokenIsElevated;
+    if (!OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY, &token )) return FALSE;
+    ok = wex_token_is_ordinary_unelevated( token );
     CloseHandle( token );
     return ok;
 }
@@ -152,13 +159,13 @@ static BOOL start_broker(void)
 {
     STARTUPINFOW si = { sizeof(si) };
     PROCESS_INFORMATION pi;
-    WCHAR path[MAX_PATH];
+    WCHAR path[MAX_PATH], dir[MAX_PATH];
     UINT len;
 
-    if (!(len = GetSystemDirectoryW( path, MAX_PATH )) || len + 22 >= MAX_PATH) return FALSE;
-    wcscat( path, L"\\" APPSERVICE_BROKER_IMAGE );
-    /* no arguments, no inherited handles, nothing of the caller's window */
-    if (!CreateProcessW( path, NULL, NULL, NULL, FALSE, CREATE_NO_WINDOW | DETACHED_PROCESS, NULL, NULL, &si, &pi ))
+    if (!(len = GetSystemDirectoryW( dir, MAX_PATH )) || len + 22 >= MAX_PATH) return FALSE;
+    swprintf( path, MAX_PATH, L"%s\\%s", dir, APPSERVICE_BROKER_IMAGE );
+    /* no arguments, no inherited handles, nothing of the caller's window or current directory */
+    if (!CreateProcessW( path, NULL, NULL, NULL, FALSE, CREATE_NO_WINDOW | DETACHED_PROCESS, NULL, dir, &si, &pi ))
     {
         WARN( "cannot start the app-service broker: %lu\n", GetLastError() );
         return FALSE;
@@ -192,8 +199,10 @@ static BOOL pipe_name( WCHAR *name, size_t size )
 
 struct work
 {
-    enum { WORK_REQUEST, WORK_CLOSED, WORK_INCOMING } kind;
-    IAppServiceConnection *connection;      /* a reference */
+    struct list entry;                      /* in a provider end's held_work */
+    enum { WORK_REQUEST, WORK_CLOSED, WORK_INCOMING, WORK_REHOST } kind;
+    IAppServiceConnection *connection;      /* a reference (none for WORK_REHOST) */
+    struct as_end *end;                     /* WORK_INCOMING: the provider's end, inside connection */
     UINT32 request_id, status;
     BYTE *data;
     SIZE_T size;
@@ -202,9 +211,90 @@ struct work
     HSTRING family;
 };
 
+/* ---- the receiver's budget ---- */
+
+struct owed_ack
+{
+    UINT32 id;
+    UINT64 bytes;
+};
+
+/* the end whose message in progress started first (under as_cs) */
+static struct as_end *oldest_receiving(void)
+{
+    struct as_end *end, *oldest = NULL;
+
+    LIST_FOR_EACH_ENTRY( end, &link_ends, struct as_end, entry )
+        if ((end->in_data || end->in_drop) && (!oldest || end->in_seq < oldest->in_seq)) oldest = end;
+    return oldest;
+}
+
+/* Whether end's chunks are acknowledged now (under as_cs). Under the budget, all are. Over it, complete messages are
+ * freed by the application as it handles them; messages in progress cannot free themselves, so while the complete
+ * ones alone are under the budget, the oldest message in progress goes on (one message of the largest size more at
+ * most), and the others wait. */
+static BOOL may_ack( struct as_end *end, struct as_end *oldest )
+{
+    if (recv_held <= APPSERVICE_RECEIVER_BUDGET) return TRUE;
+    return recv_complete < APPSERVICE_RECEIVER_BUDGET && end == oldest;
+}
+
+/* the owed acknowledgements that may go now (under as_cs; free() the array) */
+static struct owed_ack *collect_acks( UINT32 *count )
+{
+    struct as_end *end, *oldest = recv_held > APPSERVICE_RECEIVER_BUDGET ? oldest_receiving() : NULL;
+    struct owed_ack *acks = NULL;
+    UINT32 n = 0;
+
+    *count = 0;
+    LIST_FOR_EACH_ENTRY( end, &link_ends, struct as_end, entry )
+    {
+        if (!end->owed || !may_ack( end, oldest )) continue;
+        if (!acks && !(acks = calloc( list_count( &link_ends ), sizeof(*acks) ))) return NULL;
+        acks[n].id = end->id;
+        acks[n].bytes = end->owed;
+        end->owed = 0;
+        n++;
+    }
+    *count = n;
+    return acks;
+}
+
+static void send_acks( struct owed_ack *acks, UINT32 count )
+{
+    UINT32 i;
+
+    for (i = 0; i < count; i++) link_write( APPSERVICE_ACK, acks[i].id, 0, 0, 0, acks[i].bytes, NULL, 0 );
+    free( acks );
+}
+
+/* under as_cs */
+static void received_free( UINT64 size )
+{
+    recv_held -= size > recv_held ? recv_held : size;
+}
+
+void as_link_received_free( SIZE_T size )
+{
+    struct owed_ack *acks;
+    UINT32 count;
+
+    EnterCriticalSection( &as_cs );
+    received_free( size );
+    recv_complete -= size > recv_complete ? recv_complete : size;
+    acks = collect_acks( &count );
+    LeaveCriticalSection( &as_cs );
+    send_acks( acks, count );
+}
+
+/* ---- work on threadpool threads ---- */
+
+static void queue_work( struct work *work );
+
 static void CALLBACK work_proc( TP_CALLBACK_INSTANCE *instance, void *arg )
 {
-    struct work *work = arg;
+    struct work *work = arg, *held, *next;
+    struct list ready;
 
     switch (work->kind)
     {
@@ -217,7 +307,23 @@ static void CALLBACK work_proc( TP_CALLBACK_INSTANCE *instance, void *arg )
     case WORK_INCOMING:
         work->callback( work->context, (IInspectable *)work->connection, work->family );
         WindowsDeleteString( work->family );
+        /* the host has subscribed what it wanted: the requests (and a close) that came meanwhile go, in order */
+        list_init( &ready );
+        EnterCriticalSection( &as_cs );
+        work->end->incoming_done = TRUE;
+        list_move_tail( &ready, &work->end->held_work );
+        LeaveCriticalSection( &as_cs );
+        LIST_FOR_EACH_ENTRY_SAFE( held, next, &ready, struct work, entry )
+        {
+            list_remove( &held->entry );
+            queue_work( held );
+        }
         break;
+    case WORK_REHOST:
+        Sleep( 1000 );
+        TRACE( "hosting again after the broker's pipe broke: %#lx\n", WexAppServiceHost( work->callback, work->context ) );
+        free( work );
+        return;
     }
     IAppServiceConnection_Release( work->connection );
     free( work );
@@ -228,11 +334,20 @@ static void queue_work( struct work *work )
     if (!TrySubmitThreadpoolCallback( work_proc, work, NULL ))
     {
         ERR( "cannot queue app-service work: %lu\n", GetLastError() );
+        if (work->data) as_link_received_free( work->size );
         free( work->data );
         WindowsDeleteString( work->family );
-        IAppServiceConnection_Release( work->connection );
+        if (work->connection) IAppServiceConnection_Release( work->connection );
         free( work );
     }
+}
+
+/* a request or close for end: held while a provider's callback has not returned (under as_cs); TRUE if queued later */
+static BOOL hold_work( struct as_end *end, struct work *work )
+{
+    if (end->incoming_done) return FALSE;
+    list_add_tail( &end->held_work, &work->entry );
+    return TRUE;
 }
 
 static void fail_waits( struct as_end *end, UINT32 status )
@@ -258,8 +373,11 @@ static IAppServiceConnection *end_closed( struct as_end *end, UINT32 wait_status
     end->closed = TRUE;
     list_remove( &end->entry );
     fail_waits( end, wait_status );
+    if (end->in_data) received_free( end->in_got );
     free( end->in_data );
     end->in_data = NULL;
+    end->in_drop = FALSE;
+    end->owed = 0;
     WakeAllConditionVariable( &end->room );
     return end->owner;
 }
@@ -281,38 +399,91 @@ static struct ctl_wait *find_ctl( UINT32 request_id, UINT16 answer )
     return NULL;
 }
 
-/* a chunk for end (under as_cs); returns the bytes to acknowledge */
-static UINT32 receive_chunk( struct as_end *end, const struct appservice_header *hdr, const BYTE *payload, UINT32 len )
+/* the message in progress is dropped (under as_cs) */
+static void drop_message( struct as_end *end )
 {
+    if (end->in_data) received_free( end->in_got );
+    free( end->in_data );
+    end->in_data = NULL;
+    end->in_drop = FALSE;
+}
+
+/* room for len more bytes of the message in progress: the buffer grows with what arrives, never to more than the
+ * total (under as_cs) */
+static BOOL grow_message( struct as_end *end, UINT32 len )
+{
+    UINT64 need = end->in_got + len, cap;
+    BYTE *data;
+
+    if (need <= end->in_cap) return TRUE;
+    cap = end->in_cap * 2 > need ? end->in_cap * 2 : need;
+    if (cap > end->in_total) cap = end->in_total;
+    if (!(data = realloc( end->in_data, cap ))) return FALSE;
+    end->in_data = data;
+    end->in_cap = cap;
+    return TRUE;
+}
+
+/* a chunk for end (under as_cs); returns the bytes to acknowledge now */
+static UINT64 receive_chunk( struct as_end *end, const struct appservice_header *hdr, const BYTE *payload, UINT32 len )
+{
+    struct as_end *oldest;
     struct as_wait *wait;
     struct work *work;
+    UINT64 ack;
 
     if (hdr->flags & APPSERVICE_FLAG_FIRST)
     {
-        if (end->in_data || hdr->total > APPSERVICE_MAX_MESSAGE)
+        if (end->in_data || end->in_drop || hdr->total > APPSERVICE_MAX_MESSAGE)
         {
             WARN( "end %u: a malformed message from the broker\n", end->id );
             return len;
         }
         end->in_total = hdr->total;
-        end->in_got = 0;
+        end->in_got = end->in_cap = 0;
+        end->in_seq = ++recv_seq;
         end->in_request = hdr->request_id;
         end->in_flags = hdr->flags;
         end->in_status = hdr->status;
-        end->in_drop = !(end->in_data = malloc( hdr->total ? hdr->total : 1 ));
-        if (end->in_drop) WARN( "end %u: no memory for a message of %I64u bytes\n", end->id, hdr->total );
+        end->in_drop = !(end->in_data = malloc( 1 ));
     }
     else if (!end->in_data && !end->in_drop) return len;   /* the broker never sends this */
-    if (len > end->in_total - end->in_got) return len;
-    if (end->in_data) memcpy( end->in_data + end->in_got, payload, len );
+    if (len > end->in_total - end->in_got)
+    {
+        drop_message( end );
+        return len;
+    }
+    if (end->in_data && !grow_message( end, len ))
+    {
+        WARN( "end %u: no memory for a message of %I64u bytes\n", end->id, end->in_total );
+        drop_message( end );
+        end->in_drop = TRUE;
+    }
+    if (end->in_data)
+    {
+        memcpy( end->in_data + end->in_got, payload, len );
+        recv_held += len;
+    }
     end->in_got += len;
-    if (!(hdr->flags & APPSERVICE_FLAG_LAST)) return len;
+
+    /* over the budget, acknowledgements wait (may_ack) */
+    oldest = recv_held > APPSERVICE_RECEIVER_BUDGET ? oldest_receiving() : NULL;
+    if (may_ack( end, oldest ))
+    {
+        ack = len + end->owed;
+        end->owed = 0;
+    }
+    else
+    {
+        end->owed += len;
+        ack = 0;
+    }
+
+    if (!(hdr->flags & APPSERVICE_FLAG_LAST)) return ack;
     if (end->in_got != end->in_total)
     {
-        free( end->in_data );
-        end->in_data = NULL;
-        end->in_drop = FALSE;
-        return len;
+        drop_message( end );
+        return ack;
     }
 
     if (end->in_flags & APPSERVICE_FLAG_RESPONSE)
@@ -324,28 +495,28 @@ static UINT32 receive_chunk( struct as_end *end, const struct appservice_header 
             list_init( &wait->entry );
             wait->done = TRUE;
             wait->status = end->in_drop ? APPSERVICE_RESPONSE_FAILURE : end->in_status;
-            wait->data = end->in_data;
-            wait->size = end->in_total;
+            wait->data = end->in_data;      /* as_wait_free gives its bytes back */
+            wait->size = end->in_data ? end->in_total : 0;
+            recv_complete += wait->size;
             end->in_data = NULL;
             SetEvent( wait->event );
             break;
         }
     }
-    else if (!end->in_drop && (work = calloc( 1, sizeof(*work) )))
+    else if (end->in_data && (work = calloc( 1, sizeof(*work) )))
     {
         work->kind = WORK_REQUEST;
         work->connection = end->owner;
         IAppServiceConnection_AddRef( work->connection );
         work->request_id = end->in_request;
-        work->data = end->in_data;
+        work->data = end->in_data;          /* the request gives its bytes back */
         work->size = end->in_total;
+        recv_complete += work->size;
         end->in_data = NULL;
-        queue_work( work );
+        if (!hold_work( end, work )) queue_work( work );
     }
-    free( end->in_data );
-    end->in_data = NULL;
-    end->in_drop = FALSE;
-    return len;
+    drop_message( end );
+    return ack;
 }
 
 static void handle_incoming( const struct appservice_header *hdr, const BYTE *payload, UINT32 len )
@@ -383,10 +554,12 @@ static void handle_incoming( const struct appservice_header *hdr, const BYTE *pa
     end->id = hdr->connection;
     end->open = TRUE;
     end->provider = TRUE;
+    end->incoming_done = FALSE;                 /* its requests wait for the callback */
     list_add_tail( &link_ends, &end->entry );   /* the link keeps the creation reference */
     LeaveCriticalSection( &as_cs );
     work->kind = WORK_INCOMING;
     work->connection = connection;
+    work->end = end;
     IAppServiceConnection_AddRef( connection );
     work->callback = callback;
     work->context = context;
@@ -396,10 +569,12 @@ static void handle_incoming( const struct appservice_header *hdr, const BYTE *pa
 static void dispatch( const struct appservice_header *hdr, const BYTE *payload, UINT32 len )
 {
     IAppServiceConnection *closed = NULL;
+    struct owed_ack *acks;
     struct ctl_wait *ctl;
     struct as_end *end;
     struct work *work;
-    UINT32 ack = 0;
+    UINT32 count;
+    UINT64 ack = 0;
 
     if (hdr->kind == APPSERVICE_INCOMING)
     {
@@ -445,22 +620,25 @@ static void dispatch( const struct appservice_header *hdr, const BYTE *payload, 
             work->connection = closed;     /* the link's reference goes to the work */
             work->status = hdr->status;
             closed = NULL;
-            LeaveCriticalSection( &as_cs );
-            queue_work( work );
-            return;
+            /* after the provider's callback and the requests that came before */
+            if (!hold_work( end, work )) queue_work( work );
         }
         break;
     default:
         break;
     }
+    /* a message finished or dropped may let owed acknowledgements go */
+    acks = collect_acks( &count );
     LeaveCriticalSection( &as_cs );
     if (closed) IAppServiceConnection_Release( closed );
     if (ack) link_write( APPSERVICE_ACK, hdr->connection, 0, 0, 0, ack, NULL, 0 );
+    send_acks( acks, count );
 }
 
 /* the pipe broke: every open end closes with Unknown, every control wait fails */
 static void link_broken(void)
 {
+    static unsigned int rehosts;
     struct ctl_wait *ctl, *next_ctl;
     IAppServiceConnection *closed;
     struct as_end *end;
@@ -469,6 +647,15 @@ static void link_broken(void)
 
     EnterCriticalSection( &as_cs );
     link_up = FALSE;
+    /* a process that hosted registers again with the next broker (a broker that keeps failing: five times at most) */
+    if (host_callback && rehosts < 5 && (work = calloc( 1, sizeof(*work) )))
+    {
+        rehosts++;
+        work->kind = WORK_REHOST;
+        work->callback = host_callback;
+        work->context = host_context;
+        queue_work( work );
+    }
     host_callback = NULL;
     LIST_FOR_EACH_ENTRY_SAFE( ctl, next_ctl, &ctl_waits, struct ctl_wait, entry )
     {
@@ -487,9 +674,7 @@ static void link_broken(void)
             work->kind = WORK_CLOSED;
             work->connection = closed;
             work->status = APPSERVICE_CLOSED_UNKNOWN;
-            LeaveCriticalSection( &as_cs );
-            queue_work( work );
-            EnterCriticalSection( &as_cs );
+            if (!hold_work( end, work )) queue_work( work );
         }
         else
         {
@@ -642,12 +827,16 @@ void as_end_init( struct as_end *end, IAppServiceConnection *owner )
     InitializeCriticalSection( &end->send_cs );
     list_init( &end->waits );
     list_init( &end->entry );
+    list_init( &end->held_work );
     end->next_request = 1;
+    end->incoming_done = TRUE;      /* a caller's end; handle_incoming clears it for a provider's */
 }
 
 void as_end_cleanup( struct as_end *end )
 {
-    free( end->in_data );
+    EnterCriticalSection( &as_cs );
+    drop_message( end );
+    LeaveCriticalSection( &as_cs );
     DeleteCriticalSection( &end->send_cs );
 }
 
@@ -719,6 +908,7 @@ void as_wait_free( struct as_wait *wait )
     list_remove( &wait->entry );
     LeaveCriticalSection( &as_cs );
     CloseHandle( wait->event );
+    if (wait->data) as_link_received_free( wait->size );
     free( wait->data );
     free( wait );
 }
@@ -733,6 +923,7 @@ void as_link_close( struct as_end *end )
     LeaveCriticalSection( &as_cs );
     if (!closed) return;
     link_write( APPSERVICE_CLOSE, id, 0, 0, 0, 0, NULL, 0 );
+    as_link_received_free( 0 );     /* its message in progress is gone: owed acknowledgements may go */
     IAppServiceConnection_Release( closed );
 }
 

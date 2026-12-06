@@ -536,6 +536,7 @@ struct request
     IPropertySet *message;
     LONG responded;
     LONG outstanding;                  /* the handlers' phase, plus every deferral not yet complete */
+    SIZE_T received;                   /* the message's bytes, counted against the receiver's budget until now */
 };
 
 static inline struct request *impl_from_IAppServiceRequest( IAppServiceRequest *iface )
@@ -572,6 +573,7 @@ static ULONG WINAPI request_Release( IAppServiceRequest *iface )
     {
         if (impl->message) IPropertySet_Release( impl->message );
         IAppServiceConnection_Release( &impl->connection->IAppServiceConnection_iface );
+        as_link_received_free( impl->received );
         free( impl );
     }
     return ref;
@@ -1125,9 +1127,10 @@ static void CALLBACK open_proc( TP_CALLBACK_INSTANCE *instance, void *arg )
     EnterCriticalSection( &as_cs );
     impl->end.opening = FALSE;
     LeaveCriticalSection( &as_cs );
+    /* the work's reference goes before the operation completes: a caller that then releases its own is the last */
+    IAppServiceConnection_Release( &impl->IAppServiceConnection_iface );
     status_operation_finish( work->operation, status );
     IAsyncOperation_AppServiceConnectionStatus_Release( work->operation );
-    IAppServiceConnection_Release( &impl->IAppServiceConnection_iface );
     WindowsDeleteString( work->family );
     WindowsDeleteString( work->name );
     free( work );
@@ -1214,13 +1217,14 @@ static void CALLBACK send_proc( TP_CALLBACK_INSTANCE *instance, void *arg )
         }
     }
     if (FAILED(response_create( status, message, &response ))) response = NULL;
-    response_operation_finish( work->operation, response );
-    if (response) IAppServiceResponse_Release( response );
     if (message) IPropertySet_Release( message );
+    /* the wait and the work's reference go before the operation completes (see open_proc) */
     as_wait_free( work->wait );
-    IAsyncOperation_AppServiceResponse_Release( work->operation );
     IAppServiceConnection_Release( &impl->IAppServiceConnection_iface );
     free( work->data );
+    response_operation_finish( work->operation, response );
+    if (response) IAppServiceResponse_Release( response );
+    IAsyncOperation_AppServiceResponse_Release( work->operation );
     free( work );
 }
 
@@ -1431,12 +1435,18 @@ void as_connection_request( IAppServiceConnection *iface, UINT32 request_id, BYT
     struct request *request;
     IUnknown **handlers;
     UINT32 i, count;
+    BOOL closed;
     HRESULT hr;
 
-    if (!(request = calloc( 1, sizeof(*request) )))
+    /* work items are not ordered: a request may come after the end closed (and its ServiceClosed); nobody hears it */
+    EnterCriticalSection( &as_cs );
+    closed = !impl->end.open;
+    LeaveCriticalSection( &as_cs );
+    if (closed || !(request = calloc( 1, sizeof(*request) )))
     {
         free( data );
-        as_link_send( &impl->end, request_id, TRUE, APPSERVICE_RESPONSE_RESOURCE_LIMITS, NULL, 0 );
+        as_link_received_free( size );
+        if (!closed) as_link_send( &impl->end, request_id, TRUE, APPSERVICE_RESPONSE_RESOURCE_LIMITS, NULL, 0 );
         return;
     }
     request->IAppServiceRequest_iface.lpVtbl = &request_vtbl;
@@ -1445,6 +1455,8 @@ void as_connection_request( IAppServiceConnection *iface, UINT32 request_id, BYT
     IAppServiceConnection_AddRef( iface );
     request->id = request_id;
     request->outstanding = 1;
+    /* the decoded message stands for the bytes until the request is gone */
+    request->received = size;
     hr = decode_message( data, size, &request->message );
     free( data );
     if (FAILED(hr))

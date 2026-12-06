@@ -58,10 +58,20 @@ struct as_end
     struct list         waits;          /* struct as_wait */
     /* the message being received */
     BYTE               *in_data;
-    UINT64              in_total, in_got;
+    UINT64              in_total, in_got, in_cap;
+    UINT64              in_seq;         /* when its first chunk came: the oldest message in progress is never held */
     UINT32              in_request, in_flags, in_status;
     BOOL                in_drop;        /* no memory for it: acknowledged and dropped */
+    UINT64              owed;           /* acknowledgements held back while the process is over its budget */
+    /* a provider's end: its requests and its close wait until the host's callback has returned */
+    BOOL                incoming_done;
+    struct list         held_work;
 };
+
+/* Bytes of received messages a process holds (from their first chunk until the buffer, or the request made of it,
+ * is gone). Over this, acknowledgements wait, so the broker sees a slow receiver and stops the sender; one message
+ * of the largest size always fits. */
+#define APPSERVICE_RECEIVER_BUDGET  (APPSERVICE_MAX_MESSAGE + 2 * APPSERVICE_WINDOW)
 
 extern CRITICAL_SECTION as_cs;
 
@@ -79,8 +89,12 @@ extern struct as_wait *as_wait_add( struct as_end *end );
 extern void as_wait_free( struct as_wait *wait );
 /* the local Close: CLOSE to the broker, the end's waits fail, no ServiceClosed here */
 extern void as_link_close( struct as_end *end );
+extern HRESULT WINAPI WexAppServiceHost( WEX_APPSERVICE_INCOMING callback, void *context );
+/* a received message of size bytes is gone (a request's, when the request object is destroyed) */
+extern void as_link_received_free( SIZE_T size );
 
-/* appservice.c, called by the link on a threadpool thread (with a reference on the connection) */
+/* appservice.c, called by the link on a threadpool thread (with a reference on the connection). The request takes
+ * data and calls as_link_received_free( size ) when it is done with it. */
 extern void as_connection_request( IAppServiceConnection *connection, UINT32 request_id, BYTE *data, SIZE_T size );
 extern void as_connection_closed( IAppServiceConnection *connection, UINT32 status );
 extern HRESULT as_connection_create_provider( const WCHAR *name, UINT32 name_len, struct as_end **end,

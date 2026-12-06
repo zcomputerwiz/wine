@@ -22,6 +22,7 @@
 
 #define COBJMACROS
 #include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 #include "windef.h"
@@ -304,6 +305,74 @@ static void test_hostile(void)
     IInspectable_Release( set );
 }
 
+/* a set of count entries with distinct 8-character keys in descending order and null values */
+static BYTE *descending_keys( UINT32 count, SIZE_T *size )
+{
+    BYTE *data, *p;
+    UINT32 i, len = 8;
+    char key[16];
+    int c;
+
+    *size = 6 + (SIZE_T)count * (4 + 16 + 2);
+    p = data = malloc( *size );
+    *p++ = 0xff; *p++ = 0xff;
+    memcpy( p, &count, 4 ); p += 4;
+    for (i = 0; i < count; i++)
+    {
+        sprintf( key, "%08x", count - 1 - i );
+        memcpy( p, &len, 4 ); p += 4;
+        for (c = 0; c < 8; c++) { *p++ = key[c]; *p++ = 0; }
+        *p++ = 0; *p++ = 0;
+    }
+    return data;
+}
+
+/* the review's E1 and E2: the item cap before an allocation, and no quadratic insert */
+static void test_hostile_big(void)
+{
+    const UINT32 n = APPSERVICE_VS_MAX_ITEMS + 1, half = APPSERVICE_VS_MAX_ITEMS / 2;
+    IMap_HSTRING_IInspectable *map;
+    IInspectable *value = NULL;
+    SIZE_T size;
+    UINT32 count = 0;
+    DWORD start, elapsed;
+    BYTE *data;
+    HRESULT hr;
+
+    /* a StringArray of empty strings, one over the item cap: refused before its table is allocated */
+    size = 6 + 4 + 2 + 4 + (SIZE_T)n * 4;
+    data = calloc( 1, size );
+    data[0] = data[1] = 0xff;
+    data[2] = 1;
+    data[10] = PropertyType_StringArray & 0xff;
+    data[11] = PropertyType_StringArray >> 8;
+    memcpy( data + 12, &n, 4 );
+    ok( decode_bytes( data, size ) == E_INVALIDARG, "a string array over the item cap\n" );
+    free( data );
+
+    /* keys in descending order, at the item cap (each entry and its key count): decoded at once */
+    data = descending_keys( half, &size );
+    start = GetTickCount();
+    hr = appservice_vs_decode( data, size, &value );
+    elapsed = GetTickCount() - start;
+    ok( hr == S_OK, "descending keys: %#lx\n", hr );
+    ok( elapsed < 10000, "descending keys at the cap took %lu ms\n", elapsed );
+    if (value && SUCCEEDED(IInspectable_QueryInterface( value, &IID_IMap_HSTRING_IInspectable, (void **)&map )))
+    {
+        IMap_HSTRING_IInspectable_get_Size( map, &count );
+        IMap_HSTRING_IInspectable_Release( map );
+    }
+    ok( count == half, "%u entries\n", count );
+    trace( "%u descending keys: %lu ms\n", half, elapsed );
+    if (value) IInspectable_Release( value );
+    free( data );
+
+    /* one entry more is over the cap */
+    data = descending_keys( half + 1, &size );
+    ok( decode_bytes( data, size ) == E_INVALIDARG, "descending keys over the cap\n" );
+    free( data );
+}
+
 START_TEST(valueset)
 {
     HSTRING name;
@@ -319,6 +388,7 @@ START_TEST(valueset)
     test_round_trip();
     test_unsupported();
     test_hostile();
+    test_hostile_big();
     IPropertyValueStatics_Release( statics );
     RoUninitialize();
 }

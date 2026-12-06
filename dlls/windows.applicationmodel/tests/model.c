@@ -778,6 +778,7 @@ static void test_AppServiceConnection(void)
     IAsyncInfo *info;
     AsyncStatus async_status;
     HSTRING str, name;
+    unsigned int i;
     HRESULT hr;
     LONG ref;
 
@@ -820,13 +821,18 @@ static void test_AppServiceConnection(void)
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     WindowsDeleteString( name );
 
-    /* nothing offers the service of a package that is not there */
+    /* nothing offers the service of a package that is not there; the open completes later, on another thread */
     hr = IAppServiceConnection_OpenAsync( connection, &operation );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     hr = IAsyncOperation_AppServiceConnectionStatus_QueryInterface( operation, &IID_IAsyncInfo, (void **)&info );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
-    hr = IAsyncInfo_get_Status( info, &async_status );
-    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    for (i = 0; i < 600; i++)
+    {
+        hr = IAsyncInfo_get_Status( info, &async_status );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        if (async_status != Started) break;
+        Sleep( 50 );
+    }
     ok( async_status == Completed, "got status %d.\n", async_status );
     IAsyncInfo_Release( info );
     status = 0xdeadbeef;
