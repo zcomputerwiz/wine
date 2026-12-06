@@ -51,6 +51,8 @@
 #define APP_ID_MAX       64
 #define REL_PATH_MAX     512
 #define ENTRY_POINT_MAX  256
+#define APP_SERVICE_NAME_MAX 255
+#define PARAMETER_GROUP_MAX  1024   /* "GroupId=Parameters" of a full-trust process */
 
 static const char record_magic[] = "WEXAPPX 1";
 
@@ -108,6 +110,26 @@ static int is_keyword( const struct field *field, const char *keyword )
     if (field->len != len) return 0;
     for (i = 0; i < len; i++) if (field->str[i] != (unsigned char)keyword[i]) return 0;
     return 1;
+}
+
+/* a line kind reserved for later additions ("x-" and a name): readers ignore it */
+static int is_reserved_keyword( const struct field *field )
+{
+    return field->len > 2 && field->str[0] == 'x' && field->str[1] == '-';
+}
+
+/* a parameter group of a full-trust process: "GroupId=Parameters" with a group id that is not empty */
+static int valid_parameter_group( const struct field *group )
+{
+    size_t i;
+
+    if (group->len > PARAMETER_GROUP_MAX) return 0;
+    for (i = 0; i < group->len; i++)
+    {
+        if (group->str[i] == '=') return i > 0;
+        if (!is_name_char( group->str[i] )) return 0;
+    }
+    return 0;
 }
 
 /* a package full name is Name_Version_Architecture_ResourceId_PublisherId; return the length of the name
@@ -529,7 +551,23 @@ struct uwp_context *uwp_context_from_aumid( const WCHAR *aumid, data_size_t len 
             if (ret != 2 || !fields[1].len) goto corrupt;
             continue;
         }
+        /* an app service an application declares: information for the app-service broker */
+        if (is_keyword( &fields[0], "appservice" ))
+        {
+            if (ret < 3 || !valid_app_id( &fields[1] ) || !fields[2].len || fields[2].len > APP_SERVICE_NAME_MAX)
+                goto corrupt;
+            if (ret == 4 && (!fields[3].len || fields[3].len > ENTRY_POINT_MAX)) goto corrupt;
+            continue;
+        }
+        if (ret > 0 && is_reserved_keyword( &fields[0] )) continue;
         if (ret < 3 || !valid_relative_path( &fields[2] )) goto corrupt;
+        /* a full-trust process of an application: information for FullTrustProcessLauncher */
+        if (is_keyword( &fields[0], "fulltrust" ))
+        {
+            if (!valid_app_id( &fields[1] )) goto corrupt;
+            if (ret == 4 && !valid_parameter_group( &fields[3] )) goto corrupt;
+            continue;
+        }
         if (is_keyword( &fields[0], "app" ))
         {
             if (!valid_app_id( &fields[1] )) goto corrupt;
