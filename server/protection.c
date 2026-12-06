@@ -144,6 +144,24 @@ unsigned int protection_creator_access( struct object *obj, unsigned int access,
     return access & holder_allowed( obj, target, creator );
 }
 
+/* D1: a duplicate of a handle to a protected process or thread gets what the destination may hold, as Windows' open
+ * procedure checks a duplication against the destination process (documented behaviour; not measurable here, no
+ * protected holder can be made on the host). A destination that dominates the target keeps the mask; otherwise
+ * DUPLICATE_SAME_ACCESS is narrowed to the destination's allowed set, and an explicit mask is judged whole, as a
+ * direct open by the destination would be. Returns 0 (STATUS_ACCESS_DENIED set) if refused. */
+int protection_duplicate_access( struct object *obj, unsigned int *access, struct process *dst, int same_access )
+{
+    struct process *target = protected_target( obj );
+
+    if (!target || protection_dominates( dst->protection, target->protection )) return 1;
+    if (same_access)
+    {
+        *access &= holder_allowed( obj, target, dst );
+        return 1;
+    }
+    return protection_permits( obj, *access, dst );
+}
+
 /* the protection a new process gets (section 1, "Who may create a protected process"). request is new_process's
  * field: a PS_PROTECTION byte (kernelbase maps the PROTECTION_LEVEL_* values to bytes), or
  * NEW_PROCESS_PROTECTION_SAME (PROTECTION_LEVEL_SAME, resolved here from the creating process, never by the

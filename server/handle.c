@@ -618,6 +618,15 @@ obj_handle_t duplicate_handle( struct process *src, obj_handle_t src_handle, str
     else
         access = map_obj_access( obj, access ) & ~RESERVED_ALL;
 
+    /* B238 D1: the destination gets only what it may hold on a protected target, whatever the source holds (a
+     * global handle to a protected target was refused above) */
+    if (!(options & DUPLICATE_MAKE_GLOBAL) &&
+        !protection_duplicate_access( obj, &access, dst, !!(options & DUPLICATE_SAME_ACCESS) ))
+    {
+        release_object( obj );
+        return 0;
+    }
+
     /* asking for the more access rights than src_access? */
     if (access & ~src_access)
     {
