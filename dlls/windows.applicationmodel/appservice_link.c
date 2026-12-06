@@ -109,6 +109,11 @@ static void *host_context;
 static UINT64 recv_held;            /* as_cs: bytes of received messages held (APPSERVICE_RECEIVER_BUDGET) */
 static UINT64 recv_complete;        /* as_cs: the part of them in complete messages (requests, responses) */
 static UINT64 recv_seq;             /* as_cs: counts first chunks */
+static BOOL rehost_running;         /* as_cs: a WORK_REHOST is queued or running */
+
+#define REHOST_FIRST_MS     1000    /* re-HOST after a broken pipe: 1, 2, 4 ... s */
+#define REHOST_MAX_MS       60000   /* between tries at most */
+#define REHOST_TRIES        20      /* per outage (about 15 minutes); a HOSTED starts the count again */
 
 /* ---- the pipe ---- */
 
@@ -291,6 +296,45 @@ void as_link_received_free( SIZE_T size )
 
 static void queue_work( struct work *work );
 
+/* Register again with the broker after the pipe broke, with backoff, until HOSTED comes back (each outage starts
+ * from the first delay) or the tries of one outage run out. A broker that refuses (E_ACCESSDENIED) is final. */
+static void rehost( struct work *work )
+{
+    DWORD delay = REHOST_FIRST_MS;
+    unsigned int tries = 0;
+    HRESULT hr;
+
+    for (;;)
+    {
+        Sleep( delay );
+        hr = WexAppServiceHost( work->callback, work->context );
+        EnterCriticalSection( &as_cs );
+        if (SUCCEEDED(hr) && host_callback)
+        {
+            rehost_running = FALSE;
+            LeaveCriticalSection( &as_cs );
+            TRACE( "hosting again after %u failed tries\n", tries );
+            break;
+        }
+        if (SUCCEEDED(hr))
+        {
+            /* hosted, but the pipe broke again since (link_broken cleared host_callback): a new outage */
+            tries = 0;
+            delay = REHOST_FIRST_MS;
+        }
+        else if (hr == E_ACCESSDENIED || ++tries >= REHOST_TRIES)
+        {
+            rehost_running = FALSE;
+            LeaveCriticalSection( &as_cs );
+            ERR( "the app-service provider is not hosted any more: %#lx after %u tries\n", hr, tries );
+            break;
+        }
+        else delay = min( delay * 2, REHOST_MAX_MS );
+        LeaveCriticalSection( &as_cs );
+    }
+    free( work );
+}
+
 static void CALLBACK work_proc( TP_CALLBACK_INSTANCE *instance, void *arg )
 {
     struct work *work = arg, *held, *next;
@@ -320,25 +364,48 @@ static void CALLBACK work_proc( TP_CALLBACK_INSTANCE *instance, void *arg )
         }
         break;
     case WORK_REHOST:
-        Sleep( 1000 );
-        TRACE( "hosting again after the broker's pipe broke: %#lx\n", WexAppServiceHost( work->callback, work->context ) );
-        free( work );
+        rehost( work );
         return;
     }
     IAppServiceConnection_Release( work->connection );
     free( work );
 }
 
+/* Never called with as_cs held: a failure gives bytes back and may send acknowledgements. */
 static void queue_work( struct work *work )
 {
-    if (!TrySubmitThreadpoolCallback( work_proc, work, NULL ))
+    if (TrySubmitThreadpoolCallback( work_proc, work, NULL )) return;
+    ERR( "cannot queue app-service work %u: %lu\n", work->kind, GetLastError() );
+    switch (work->kind)
     {
-        ERR( "cannot queue app-service work: %lu\n", GetLastError() );
-        if (work->data) as_link_received_free( work->size );
-        free( work->data );
-        WindowsDeleteString( work->family );
-        if (work->connection) IAppServiceConnection_Release( work->connection );
-        free( work );
+    case WORK_INCOMING:
+        /* here and now, so that its end's held requests and close are not held forever */
+        work_proc( NULL, work );
+        return;
+    case WORK_REHOST:
+        EnterCriticalSection( &as_cs );
+        rehost_running = FALSE;
+        LeaveCriticalSection( &as_cs );
+        break;
+    default:
+        break;
+    }
+    if (work->data) as_link_received_free( work->size );
+    free( work->data );
+    WindowsDeleteString( work->family );
+    if (work->connection) IAppServiceConnection_Release( work->connection );
+    free( work );
+}
+
+/* the works collected under as_cs, queued after it is left */
+static void queue_works( struct list *later )
+{
+    struct work *work, *next;
+
+    LIST_FOR_EACH_ENTRY_SAFE( work, next, later, struct work, entry )
+    {
+        list_remove( &work->entry );
+        queue_work( work );
     }
 }
 
@@ -425,7 +492,8 @@ static BOOL grow_message( struct as_end *end, UINT32 len )
 }
 
 /* a chunk for end (under as_cs); returns the bytes to acknowledge now */
-static UINT64 receive_chunk( struct as_end *end, const struct appservice_header *hdr, const BYTE *payload, UINT32 len )
+static UINT64 receive_chunk( struct as_end *end, const struct appservice_header *hdr, const BYTE *payload, UINT32 len,
+                             struct list *later )
 {
     struct as_end *oldest;
     struct as_wait *wait;
@@ -513,7 +581,7 @@ static UINT64 receive_chunk( struct as_end *end, const struct appservice_header 
         work->size = end->in_total;
         recv_complete += work->size;
         end->in_data = NULL;
-        if (!hold_work( end, work )) queue_work( work );
+        if (!hold_work( end, work )) list_add_tail( later, &work->entry );
     }
     drop_message( end );
     return ack;
@@ -573,6 +641,7 @@ static void dispatch( const struct appservice_header *hdr, const BYTE *payload, 
     struct ctl_wait *ctl;
     struct as_end *end;
     struct work *work;
+    struct list later = LIST_INIT( later );
     UINT32 count;
     UINT64 ack = 0;
 
@@ -604,7 +673,7 @@ static void dispatch( const struct appservice_header *hdr, const BYTE *payload, 
         SetEvent( ctl->event );
         break;
     case APPSERVICE_DATA:
-        if ((end = find_end( hdr->connection ))) ack = receive_chunk( end, hdr, payload, len );
+        if ((end = find_end( hdr->connection ))) ack = receive_chunk( end, hdr, payload, len, &later );
         break;
     case APPSERVICE_ACK:
         if (!(end = find_end( hdr->connection ))) break;
@@ -621,7 +690,7 @@ static void dispatch( const struct appservice_header *hdr, const BYTE *payload, 
             work->status = hdr->status;
             closed = NULL;
             /* after the provider's callback and the requests that came before */
-            if (!hold_work( end, work )) queue_work( work );
+            if (!hold_work( end, work )) list_add_tail( &later, &work->entry );
         }
         break;
     default:
@@ -630,6 +699,7 @@ static void dispatch( const struct appservice_header *hdr, const BYTE *payload, 
     /* a message finished or dropped may let owed acknowledgements go */
     acks = collect_acks( &count );
     LeaveCriticalSection( &as_cs );
+    queue_works( &later );
     if (closed) IAppServiceConnection_Release( closed );
     if (ack) link_write( APPSERVICE_ACK, hdr->connection, 0, 0, 0, ack, NULL, 0 );
     send_acks( acks, count );
@@ -638,7 +708,7 @@ static void dispatch( const struct appservice_header *hdr, const BYTE *payload, 
 /* the pipe broke: every open end closes with Unknown, every control wait fails */
 static void link_broken(void)
 {
-    static unsigned int rehosts;
+    struct list later = LIST_INIT( later );
     struct ctl_wait *ctl, *next_ctl;
     IAppServiceConnection *closed;
     struct as_end *end;
@@ -647,14 +717,15 @@ static void link_broken(void)
 
     EnterCriticalSection( &as_cs );
     link_up = FALSE;
-    /* a process that hosted registers again with the next broker (a broker that keeps failing: five times at most) */
-    if (host_callback && rehosts < 5 && (work = calloc( 1, sizeof(*work) )))
+    /* a process that hosted registers again with the next broker (WORK_REHOST); one rehoster at a time, which sees
+     * host_callback cleared again when the pipe breaks while it works */
+    if (host_callback && !rehost_running && (work = calloc( 1, sizeof(*work) )))
     {
-        rehosts++;
+        rehost_running = TRUE;
         work->kind = WORK_REHOST;
         work->callback = host_callback;
         work->context = host_context;
-        queue_work( work );
+        list_add_tail( &later, &work->entry );
     }
     host_callback = NULL;
     LIST_FOR_EACH_ENTRY_SAFE( ctl, next_ctl, &ctl_waits, struct ctl_wait, entry )
@@ -674,7 +745,7 @@ static void link_broken(void)
             work->kind = WORK_CLOSED;
             work->connection = closed;
             work->status = APPSERVICE_CLOSED_UNKNOWN;
-            if (!hold_work( end, work )) queue_work( work );
+            if (!hold_work( end, work )) list_add_tail( &later, &work->entry );
         }
         else
         {
@@ -684,6 +755,7 @@ static void link_broken(void)
         }
     }
     LeaveCriticalSection( &as_cs );
+    queue_works( &later );
 }
 
 static DWORD WINAPI reader_thread( void *arg )
