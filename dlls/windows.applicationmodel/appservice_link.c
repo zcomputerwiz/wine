@@ -83,7 +83,7 @@ static CRITICAL_SECTION_DEBUG connect_cs_debug =
 static CRITICAL_SECTION connect_cs = { &connect_cs_debug, -1, 0, 0, 0, 0 };
 
 #define LINK_WRITE_TIMEOUT_MS   30000
-#define LINK_START_WAIT_MS      5000
+#define LINK_START_WAIT_MS      10000   /* a broker the session starter starts is a new Wine process */
 #define LINK_CONTROL_WAIT_MS    40000   /* an open waits up to 25 s at the broker for its provider */
 
 /* an OPEN or HOST waiting for its answer */
@@ -109,9 +109,19 @@ static void *host_context;
 static UINT64 recv_held;            /* as_cs: bytes of received messages held (APPSERVICE_RECEIVER_BUDGET) */
 static UINT64 recv_complete;        /* as_cs: the part of them in complete messages (requests, responses) */
 static UINT64 recv_seq;             /* as_cs: counts first chunks */
-static BOOL rehost_running;         /* as_cs: a WORK_REHOST is queued or running */
 
-#define REHOST_FIRST_MS     1000    /* re-HOST after a broken pipe: 1, 2, 4 ... s */
+/* re-HOST after a broken pipe (as_cs): one rehoster per process, a threadpool timer re-armed between tries */
+static PTP_TIMER rehost_timer;
+static BOOL rehost_running;
+static WEX_APPSERVICE_INCOMING rehost_callback;
+static void *rehost_context;
+static DWORD rehost_delay;
+static unsigned int rehost_tries;
+/* a host whose rehoster gave up: the next link this process opens registers it again (lazy re-HOST) */
+static WEX_APPSERVICE_INCOMING lost_callback;
+static void *lost_context;
+
+#define REHOST_FIRST_MS     1000    /* 1, 2, 4 ... s */
 #define REHOST_MAX_MS       60000   /* between tries at most */
 #define REHOST_TRIES        20      /* per outage (about 15 minutes); a HOSTED starts the count again */
 
@@ -160,6 +170,23 @@ static BOOL may_start_broker(void)
     return ok;
 }
 
+/* The session starter (WineExplorer: wexhost's WexAppServiceStartBroker, a D-Bus-activated service of the user's
+ * session bus): it starts system32's broker with the session's own token, whatever this process's token is, one
+ * start at a time. FALSE when there is no starter (a prefix without WineExplorer's session, the tests' prefixes). */
+static BOOL start_broker_session(void)
+{
+    DWORD (WINAPI *start)(void);
+    HMODULE module;
+    DWORD err = ERROR_NOT_SUPPORTED;
+
+    if (!(module = LoadLibraryExW( L"wexhost.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32 ))) return FALSE;
+    if ((start = (void *)GetProcAddress( module, "WexAppServiceStartBroker" ))) err = start();
+    FreeLibrary( module );
+    if (err) TRACE( "no session starter: %lu\n", err );
+    else TRACE( "the session starter starts the app-service broker\n" );
+    return !err;
+}
+
 static BOOL start_broker(void)
 {
     STARTUPINFOW si = { sizeof(si) };
@@ -205,8 +232,8 @@ static BOOL pipe_name( WCHAR *name, size_t size )
 struct work
 {
     struct list entry;                      /* in a provider end's held_work */
-    enum { WORK_REQUEST, WORK_CLOSED, WORK_INCOMING, WORK_REHOST } kind;
-    IAppServiceConnection *connection;      /* a reference (none for WORK_REHOST) */
+    enum { WORK_REQUEST, WORK_CLOSED, WORK_INCOMING } kind;
+    IAppServiceConnection *connection;      /* a reference */
     struct as_end *end;                     /* WORK_INCOMING: the provider's end, inside connection */
     UINT32 request_id, status;
     BYTE *data;
@@ -296,43 +323,79 @@ void as_link_received_free( SIZE_T size )
 
 static void queue_work( struct work *work );
 
-/* Register again with the broker after the pipe broke, with backoff, until HOSTED comes back (each outage starts
- * from the first delay) or the tries of one outage run out. A broker that refuses (E_ACCESSDENIED) is final. */
-static void rehost( struct work *work )
+/* arm the timer for the next try in delay ms (under as_cs) */
+static void rehost_arm( DWORD delay )
 {
-    DWORD delay = REHOST_FIRST_MS;
-    unsigned int tries = 0;
+    LARGE_INTEGER due;
+    FILETIME ft;
+
+    due.QuadPart = -(LONGLONG)delay * 10000;
+    ft.dwLowDateTime = due.u.LowPart;
+    ft.dwHighDateTime = due.u.HighPart;
+    SetThreadpoolTimer( rehost_timer, &ft, 0, 0 );
+}
+
+/* Register again with the broker after the pipe broke, with backoff, until HOSTED comes back (each outage starts
+ * from the first delay) or the tries of one outage run out; then the next link this process opens tries once more
+ * (link_get). A broker that refuses (E_ACCESSDENIED) is final. No thread waits between tries. */
+static void CALLBACK rehost_proc( TP_CALLBACK_INSTANCE *instance, void *context, TP_TIMER *timer )
+{
+    WEX_APPSERVICE_INCOMING callback;
+    void *host_ctx;
     HRESULT hr;
 
-    for (;;)
+    EnterCriticalSection( &as_cs );
+    callback = rehost_callback;
+    host_ctx = rehost_context;
+    LeaveCriticalSection( &as_cs );
+    hr = WexAppServiceHost( callback, host_ctx );
+    EnterCriticalSection( &as_cs );
+    if (SUCCEEDED(hr) && host_callback)
     {
-        Sleep( delay );
-        hr = WexAppServiceHost( work->callback, work->context );
-        EnterCriticalSection( &as_cs );
-        if (SUCCEEDED(hr) && host_callback)
-        {
-            rehost_running = FALSE;
-            LeaveCriticalSection( &as_cs );
-            TRACE( "hosting again after %u failed tries\n", tries );
-            break;
-        }
-        if (SUCCEEDED(hr))
-        {
-            /* hosted, but the pipe broke again since (link_broken cleared host_callback): a new outage */
-            tries = 0;
-            delay = REHOST_FIRST_MS;
-        }
-        else if (hr == E_ACCESSDENIED || ++tries >= REHOST_TRIES)
-        {
-            rehost_running = FALSE;
-            LeaveCriticalSection( &as_cs );
-            ERR( "the app-service provider is not hosted any more: %#lx after %u tries\n", hr, tries );
-            break;
-        }
-        else delay = min( delay * 2, REHOST_MAX_MS );
-        LeaveCriticalSection( &as_cs );
+        rehost_running = FALSE;
+        TRACE( "hosting again after %u failed tries\n", rehost_tries );
     }
-    free( work );
+    else if (SUCCEEDED(hr))
+    {
+        /* hosted, but the pipe broke again since (link_broken cleared host_callback): a new outage */
+        rehost_tries = 0;
+        rehost_delay = REHOST_FIRST_MS;
+        rehost_arm( rehost_delay );
+    }
+    else if (hr == E_ACCESSDENIED || ++rehost_tries >= REHOST_TRIES)
+    {
+        rehost_running = FALSE;
+        if (hr != E_ACCESSDENIED)
+        {
+            lost_callback = callback;
+            lost_context = host_ctx;
+        }
+        ERR( "the app-service provider is not hosted any more: %#lx after %u tries\n", hr, rehost_tries );
+    }
+    else
+    {
+        rehost_delay = min( rehost_delay * 2, REHOST_MAX_MS );
+        rehost_arm( rehost_delay );
+    }
+    LeaveCriticalSection( &as_cs );
+}
+
+/* start the rehoster for callback, first try in delay ms (under as_cs); FALSE when one runs already or on failure */
+static BOOL rehost_start( WEX_APPSERVICE_INCOMING callback, void *context, DWORD delay )
+{
+    if (rehost_running) return FALSE;
+    if (!rehost_timer && !(rehost_timer = CreateThreadpoolTimer( rehost_proc, NULL, NULL )))
+    {
+        ERR( "cannot create the re-HOST timer: %lu\n", GetLastError() );
+        return FALSE;
+    }
+    rehost_running = TRUE;
+    rehost_callback = callback;
+    rehost_context = context;
+    rehost_tries = 0;
+    rehost_delay = delay ? delay : REHOST_FIRST_MS;
+    rehost_arm( delay );
+    return TRUE;
 }
 
 static void CALLBACK work_proc( TP_CALLBACK_INSTANCE *instance, void *arg )
@@ -363,9 +426,6 @@ static void CALLBACK work_proc( TP_CALLBACK_INSTANCE *instance, void *arg )
             queue_work( held );
         }
         break;
-    case WORK_REHOST:
-        rehost( work );
-        return;
     }
     IAppServiceConnection_Release( work->connection );
     free( work );
@@ -376,19 +436,13 @@ static void queue_work( struct work *work )
 {
     if (TrySubmitThreadpoolCallback( work_proc, work, NULL )) return;
     ERR( "cannot queue app-service work %u: %lu\n", work->kind, GetLastError() );
-    switch (work->kind)
+    if (work->kind == WORK_INCOMING)
     {
-    case WORK_INCOMING:
-        /* here and now, so that its end's held requests and close are not held forever */
+        /* here and now, so that its end's held requests and close are not held forever. The provider's callback
+         * then runs on the reader thread and would deadlock the link if it waited for broker traffic; accepted, as
+         * this happens only when the thread pool is exhausted. */
         work_proc( NULL, work );
         return;
-    case WORK_REHOST:
-        EnterCriticalSection( &as_cs );
-        rehost_running = FALSE;
-        LeaveCriticalSection( &as_cs );
-        break;
-    default:
-        break;
     }
     if (work->data) as_link_received_free( work->size );
     free( work->data );
@@ -717,15 +771,12 @@ static void link_broken(void)
 
     EnterCriticalSection( &as_cs );
     link_up = FALSE;
-    /* a process that hosted registers again with the next broker (WORK_REHOST); one rehoster at a time, which sees
+    /* a process that hosted registers again with the next broker (rehost_proc); one rehoster at a time, which sees
      * host_callback cleared again when the pipe breaks while it works */
-    if (host_callback && !rehost_running && (work = calloc( 1, sizeof(*work) )))
+    if (host_callback && !rehost_start( host_callback, host_context, REHOST_FIRST_MS ) && !rehost_running)
     {
-        rehost_running = TRUE;
-        work->kind = WORK_REHOST;
-        work->callback = host_callback;
-        work->context = host_context;
-        list_add_tail( &later, &work->entry );
+        lost_callback = host_callback;
+        lost_context = host_context;
     }
     host_callback = NULL;
     LIST_FOR_EACH_ENTRY_SAFE( ctl, next_ctl, &ctl_waits, struct ctl_wait, entry )
@@ -816,12 +867,17 @@ static BOOL link_get( UINT32 *status )
         if ((pipe = wex_pipe_connect( name, 2000 )) != INVALID_HANDLE_VALUE) break;
         if (GetLastError() == ERROR_FILE_NOT_FOUND && !started)
         {
-            if (!may_start_broker())
+            /* the session's starter first, for every caller (an AppContainer's too); without one, an ordinary
+             * process starts the broker itself */
+            if (!(started = start_broker_session()))
             {
-                WARN( "no app-service broker runs, and this process may not start it\n" );
-                goto failed;
+                if (!may_start_broker())
+                {
+                    WARN( "no app-service broker runs, and this process may not start it\n" );
+                    goto failed;
+                }
+                if (!(started = start_broker())) goto failed;
             }
-            if (!(started = start_broker())) goto failed;
         }
         if (GetTickCount() - start > LINK_START_WAIT_MS) goto failed;
         Sleep( 50 );
@@ -856,6 +912,10 @@ static BOOL link_get( UINT32 *status )
         goto failed;
     }
     CloseHandle( thread );
+    /* lazy re-HOST: a host whose rehoster gave up registers again over this new link (at once, on the timer) */
+    EnterCriticalSection( &as_cs );
+    if (lost_callback && !host_callback && rehost_start( lost_callback, lost_context, 0 )) lost_callback = NULL;
+    LeaveCriticalSection( &as_cs );
     LeaveCriticalSection( &connect_cs );
     return TRUE;
 
