@@ -237,6 +237,9 @@ static void launch_cap_poll_event( struct fd *fd, int event )
         process->wex_pin_uid = cred.uid;
         pin = -1;
         process->parent_id = cap->issuer;
+        /* B244: root's capability (LocalSystem through wex-s0-run) may give session 0 the user shared data's sender;
+         * a process's capability never does: its token is the issuer's, possibly a lesser one */
+        if (!cap->issuer) usd_offer_sender( process );
         if (cap->job) process_join_job( process, cap->job );
         if ((thread = create_thread( -1, process, NULL ))) add_process_thread( process, thread );
         cap->admitted++;

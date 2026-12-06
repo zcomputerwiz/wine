@@ -160,7 +160,8 @@ struct mapping_init_data
     int          remote;     /* X5: a holder's section: backing_fd is the backing session 0 sent (taken) */
     int          backing_fd;
     int          global_fallback;  /* X5: session 0's own: without a sealed memfd, a plain (unshared) one */
-    int          session_ro;       /* B239: the session mapping: backing_fd is the clients' read-only one (taken) */
+    int          session_ro;       /* B239, B244: the session mapping or the user shared data: backing_fd is the
+                                    * clients' read-only descriptor of the server's sealed backing (taken) */
 };
 
 static void mapping_dump( struct object *obj, int verbose );
@@ -1606,24 +1607,27 @@ size_t get_page_size(void)
 static char *session_base;      /* the server's writable view of the whole sealed backing, NULL in the fallback */
 static size_t session_reserve;  /* its size */
 
-static int create_session_backing( void )
+/* a memfd of size bytes that only the server can write: mapped writable for the server at *base, then sealed against
+ * growing, shrinking and any later write or writable shared mapping, with only a read-only reopen of it left;
+ * returns that read-only descriptor, -1 when sealed memfds or /proc are not available (B239, B244) */
+static int create_sealed_backing( const char *name, size_t size, void **base )
 {
 #if defined(HAVE_MEMFD_CREATE) && defined(MFD_ALLOW_SEALING) && defined(F_ADD_SEALS) && defined(__linux__)
     char path[32];
-    void *base;
+    void *ptr;
     int fd, ro_fd;
 
 #ifdef MFD_NOEXEC_SEAL
-    if ((fd = memfd_create( "wine-session", MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL )) == -1)
+    if ((fd = memfd_create( name, MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL )) == -1)
 #endif
-        fd = memfd_create( "wine-session", MFD_CLOEXEC | MFD_ALLOW_SEALING );
+        fd = memfd_create( name, MFD_CLOEXEC | MFD_ALLOW_SEALING );
     if (fd == -1) return -1;
-    if (fchmod( fd, 0600 ) == -1 || ftruncate( fd, SESSION_RESERVE ) == -1)
+    if (fchmod( fd, 0600 ) == -1 || ftruncate( fd, size ) == -1)
     {
         close( fd );
         return -1;
     }
-    if ((base = mmap( NULL, SESSION_RESERVE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 )) == MAP_FAILED)
+    if ((ptr = mmap( NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 )) == MAP_FAILED)
     {
         close( fd );
         return -1;
@@ -1632,17 +1636,27 @@ static int create_session_backing( void )
     if (fcntl( fd, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_FUTURE_WRITE | F_SEAL_SEAL ) == -1 ||
         (ro_fd = open( path, O_RDONLY | O_CLOEXEC )) == -1)
     {
-        munmap( base, SESSION_RESERVE );
+        munmap( ptr, size );
         close( fd );
         return -1;
     }
     close( fd );  /* the server keeps only its mapping */
-    session_base = base;
-    session_reserve = SESSION_RESERVE;
+    *base = ptr;
     return ro_fd;
 #else
     return -1;
 #endif
+}
+
+static int create_session_backing( void )
+{
+    void *base;
+    int ro_fd = create_sealed_backing( "wine-session", SESSION_RESERVE, &base );
+
+    if (ro_fd == -1) return -1;
+    session_base = base;
+    session_reserve = SESSION_RESERVE;
+    return ro_fd;
 }
 
 struct mapping *create_session_mapping( struct object *root, struct unicode_str name,
@@ -1840,20 +1854,165 @@ struct obj_locator get_shared_object_locator( volatile void *object_shm )
     return locator;
 }
 
+/* B244: the user shared data (KUSER_SHARED_DATA), which every process maps read-only at 0x7ffe0000, gets the same
+ * treatment as the session mapping (B239): a sealed memfd that only the server writes, clients only a read-only
+ * reopen, and a descriptor granting SECTION_MAP_READ | READ_CONTROL (on Windows it is no named object at all, and a
+ * process can neither write nor reprotect its page). The static fields that the first process computes reach the
+ * server once through set_user_shared_data. */
+/* B244: NtSystemRoot is the server's own, written when the page is made and kept over the static fields' copy, so a
+ * version that is not published (or not yet) leaves it set */
+static void set_user_shared_data_system_root(void)
+{
+    static const WCHAR system_root[] = {'C',':','\\','w','i','n','d','o','w','s',0};
+
+    if (user_shared_data) memcpy( user_shared_data->NtSystemRoot, system_root, sizeof(system_root) );
+}
+
 struct object *create_user_data_mapping( struct object *root, struct unicode_str name,
                                         unsigned int attr, const struct security_descriptor *sd )
 {
-    void *ptr;
+    void *ptr = MAP_FAILED;
     struct mapping *mapping;
     struct mapping_init_data data = { .size = sizeof(KUSER_SHARED_DATA), .flags = SEC_COMMIT,
                                       .file_access = FILE_READ_DATA | FILE_WRITE_DATA };
     struct object_params params = { .ops = &mapping_ops, .root = root, .name = name,
-                                    .attr = attr, .sd = sd, .init_data = &data };
+                                    .attr = attr, .init_data = &data };
+    int ro_fd;
+
+    if ((ro_fd = create_sealed_backing( "wine-user-shared-data", round_size( sizeof(KUSER_SHARED_DATA), host_page_mask ),
+                                        &ptr )) != -1)
+    {
+        data.session_ro = 1;
+        data.backing_fd = ro_fd;
+        data.file_access = FILE_READ_DATA;
+    }
+    else fprintf( stderr, "wineserver: no sealed memfd, the user shared data's backing is writable by clients\n" );
 
     if (!(mapping = create_named_object( &params ))) return NULL;
-    ptr = mmap( NULL, mapping->size, PROT_WRITE, MAP_SHARED, get_unix_fd( mapping->fd ), 0 );
+    mapping->size = sizeof(KUSER_SHARED_DATA);
+    if (ro_fd == -1) ptr = mmap( NULL, mapping->size, PROT_WRITE, MAP_SHARED, get_unix_fd( mapping->fd ), 0 );
     if (ptr != MAP_FAILED) user_shared_data = ptr;
+    set_user_shared_data_system_root();
+
+    /* created at startup, with no current thread: apply the descriptor without a token's defaults */
+    if (sd && !set_sd_defaults_from_token( &mapping->obj, sd, OWNER_SECURITY_INFORMATION |
+                                           GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, NULL ))
+        fatal_error( "cannot set the user shared data's security descriptor\n" );
     return &mapping->obj;
+}
+
+/* the fields ntdll's virtual_init_user_shared_data sets must be plausible before they reach every process */
+static int user_shared_data_valid( const KUSER_SHARED_DATA *data )
+{
+    unsigned int i;
+
+    if (data->TickCountMultiplier != 1 << 24) return 0;
+    if (data->LargePageMinimum < 0x1000 || (data->LargePageMinimum & (data->LargePageMinimum - 1))) return 0;
+    if (data->SystemCall > 1 || data->NXSupportPolicy > NX_SUPPORT_POLICY_OPTOUT) return 0;
+    if (!data->ActiveGroupCount || data->ActiveGroupCount > 32) return 0;
+    if (!data->ActiveProcessorCount || data->ActiveProcessorCount > 1024) return 0;
+    if (data->NtMajorVersion > 10) return 0;
+    switch (data->NativeProcessorArchitecture)
+    {
+    case PROCESSOR_ARCHITECTURE_INTEL:
+    case PROCESSOR_ARCHITECTURE_AMD64:
+    case PROCESSOR_ARCHITECTURE_ARM:
+    case PROCESSOR_ARCHITECTURE_ARM64:
+        break;
+    default:
+        return 0;
+    }
+    for (i = 0; i < PROCESSOR_FEATURE_MAX; i++) if (data->ProcessorFeatures[i] > 1) return 0;
+    if (data->XState.Size > 0x10000 || data->XStateArm64.Size > 0x10000) return 0;
+    return 1;
+}
+
+/* B244: the static fields of the user shared data, which only the server can write. Accepted once, from the
+ * designated sender (process.c): the server's first process created without a parent, the one that runs before any
+ * other client (in session 0 the launcher root's process, the trusted path); if it dies before sending, the next
+ * parentless process. Any other caller is refused, and logged while nothing has been set yet, since it would plant
+ * values every process trusts. Later calls once it is set (every parentless process sends it) are refused quietly.
+ * The time fields stay the server's. */
+DECL_HANDLER(set_user_shared_data)
+{
+    const char *src = get_req_data();
+    char *dst = (char *)user_shared_data;
+    const size_t tick = FIELD_OFFSET( KUSER_SHARED_DATA, TickCount ), tick_end = tick + sizeof(KSYSTEM_TIME);
+    const size_t statics = FIELD_OFFSET( KUSER_SHARED_DATA, ImageNumberLow );
+
+    if (get_req_data_size() != sizeof(KUSER_SHARED_DATA) || !user_shared_data)
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return;
+    }
+    if (usd_set)
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        return;
+    }
+    if (current->process != usd_sender)
+    {
+        fprintf( stderr, "wineserver: process %04x (not the first process) tried to set the user shared data\n",
+                 current->process->id );
+        set_error( STATUS_ACCESS_DENIED );
+        return;
+    }
+    if (!user_shared_data_valid( (const KUSER_SHARED_DATA *)src ))
+    {
+        fprintf( stderr, "wineserver: process %04x sent invalid user shared data; not published\n",
+                 current->process->id );
+        set_error( STATUS_INVALID_PARAMETER );
+        return;
+    }
+    usd_set = 1;
+    memcpy( dst + FIELD_OFFSET( KUSER_SHARED_DATA, TickCountMultiplier ),
+            src + FIELD_OFFSET( KUSER_SHARED_DATA, TickCountMultiplier ), sizeof(ULONG) );
+    memcpy( dst + statics, src + statics, tick - statics );
+    memcpy( dst + tick_end, src + tick_end, sizeof(KUSER_SHARED_DATA) - tick_end );
+    set_user_shared_data_system_root();
+}
+
+/* B244: the version fields, which wineboot computes (RtlGetVersion, the configured Windows version) and used to write
+ * into the page itself. Taken only from a process holding the right that its creation by the sender gave it (the
+ * sender's wineboot --init: create_process), which one call consumes, refused or not; nothing else is written
+ * (NtSystemRoot is the server's own, set_user_shared_data_system_root). If that wineboot dies first the fields stay 0.
+ * Set once per server (usd_version_set): afterwards no right is granted, and one granted earlier is refused. */
+DECL_HANDLER(set_user_shared_data_version)
+{
+    struct process *process = current->process;
+    int right = process->usd_version_right;
+
+    process->usd_version_right = 0;
+    if (right && usd_version_set)
+    {
+        fprintf( stderr, "wineserver: process %04x: the user shared data's version is set already\n", process->id );
+        set_error( STATUS_ACCESS_DENIED );
+        return;
+    }
+    if (!right)
+    {
+        fprintf( stderr, "wineserver: process %04x has no right to set the user shared data's version\n",
+                 process->id );
+        set_error( STATUS_ACCESS_DENIED );
+        return;
+    }
+    /* the versions Wine knows: 2.0 (win20) to 10.x; product type 1 to 3, or 0 for the versions before NT 5 (Win32s,
+     * Windows 9x), which have none, as stock wrote it */
+    if (!user_shared_data || req->major < 2 || req->major > 10 || req->minor > 99 || req->product_type > 3 ||
+        (!req->product_type && req->major >= 5))
+    {
+        fprintf( stderr, "wineserver: process %04x sent an invalid version for the user shared data; not published\n",
+                 process->id );
+        set_error( STATUS_INVALID_PARAMETER );
+        return;
+    }
+    user_shared_data->NtBuildNumber      = req->build;
+    user_shared_data->NtProductType      = req->product_type;
+    user_shared_data->ProductTypeIsValid = TRUE;
+    user_shared_data->NtMajorVersion     = req->major;
+    user_shared_data->NtMinorVersion     = req->minor;
+    user_shared_data->SuiteMask          = req->suite_mask;
+    usd_version_set = 1;
 }
 
 /* create a file mapping */

@@ -71,6 +71,7 @@
 #include <wine/list.h>
 #include <wine/asm.h>
 #include <wine/debug.h>
+#include <wine/server.h>
 
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -339,39 +340,26 @@ static UINT64 read_tsc_frequency(void)
 
 static void create_user_shared_data(void)
 {
-    struct _KUSER_SHARED_DATA *data;
     RTL_OSVERSIONINFOEXW version;
-    OBJECT_ATTRIBUTES attr = {sizeof(attr)};
-    UNICODE_STRING name = RTL_CONSTANT_STRING( L"\\KernelObjects\\__wine_user_shared_data" );
     NTSTATUS status;
-    HANDLE handle;
-
-    InitializeObjectAttributes( &attr, &name, OBJ_OPENIF, NULL, NULL );
-    if ((status = NtOpenSection( &handle, SECTION_ALL_ACCESS, &attr )))
-    {
-        ERR( "cannot open __wine_user_shared_data: %lx\n", status );
-        return;
-    }
-    data = MapViewOfFile( handle, FILE_MAP_WRITE, 0, 0, sizeof(*data) );
-    CloseHandle( handle );
-    if (!data)
-    {
-        ERR( "cannot map __wine_user_shared_data\n" );
-        return;
-    }
 
     version.dwOSVersionInfoSize = sizeof(version);
     RtlGetVersion( &version );
 
-    data->NtBuildNumber               = version.dwBuildNumber;
-    data->NtProductType               = version.wProductType;
-    data->ProductTypeIsValid          = TRUE;
-    data->NtMajorVersion              = version.dwMajorVersion;
-    data->NtMinorVersion              = version.dwMinorVersion;
-    data->SuiteMask                   = version.wSuiteMask;
-    wcscpy( data->NtSystemRoot, L"C:\\windows" );
-
-    UnmapViewOfFile( data );
+    /* WineExplorer B244: the page is read-only for clients; the server takes the version fields once, from the first
+     * process's wineboot, and sets NtSystemRoot and ProductTypeIsValid itself */
+    SERVER_START_REQ( set_user_shared_data_version )
+    {
+        req->build        = version.dwBuildNumber;
+        req->major        = version.dwMajorVersion;
+        req->minor        = version.dwMinorVersion;
+        req->product_type = version.wProductType;
+        req->suite_mask   = version.wSuiteMask;
+        status = wine_server_call( req );
+    }
+    SERVER_END_REQ;
+    /* an earlier wineboot of this server has set them already */
+    if (status && status != STATUS_ACCESS_DENIED) ERR( "cannot set the user shared data's version: %lx\n", status );
 }
 
 #pragma pack(push,1)

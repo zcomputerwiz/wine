@@ -4920,3 +4920,19 @@ struct fd_desc
 @REPLY
     int          enforced;     /* elevation is enforced */
 @END
+
+/* WineExplorer B244: the user shared data's static fields, set once by the first process (clients cannot write it) */
+@REQ(set_user_shared_data)
+    VARARG(data,bytes);        /* a whole KUSER_SHARED_DATA; the server keeps its time fields */
+@END
+
+/* WineExplorer B244: the user shared data's version fields, set by the wineboot --init the sender started with
+ * NEW_PROCESS_WEX_USD_VERSION in new_process's flags (one call, its right consumed by it) */
+#define NEW_PROCESS_WEX_USD_VERSION 0x20000000
+@REQ(set_user_shared_data_version)
+    unsigned int   build;          /* NtBuildNumber */
+    unsigned int   major;          /* NtMajorVersion */
+    unsigned int   minor;          /* NtMinorVersion */
+    unsigned int   product_type;   /* NtProductType */
+    unsigned int   suite_mask;     /* SuiteMask */
+@END
