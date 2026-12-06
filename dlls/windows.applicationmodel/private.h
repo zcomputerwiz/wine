@@ -43,6 +43,7 @@
 #include "windows.applicationmodel.h"
 
 extern IActivationFactory *package_factory;
+extern IActivationFactory *app_info_factory;
 extern IActivationFactory *design_mode_factory;
 extern IActivationFactory *limited_access_features_factory;
 extern IActivationFactory *app_service_connection_factory;

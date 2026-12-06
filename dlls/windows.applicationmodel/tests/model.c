@@ -621,6 +621,42 @@ static void test_PackageStatics(void)
     ok( ref == 1, "got ref %ld.\n", ref );
 }
 
+/* measured on Windows 11 without a package: the value is left as it was */
+static void test_AppInfoStatics(void)
+{
+    static const WCHAR *name = L"Windows.ApplicationModel.AppInfo";
+    IAppInfoStatics *statics;
+    IActivationFactory *factory;
+    IAppInfo *info;
+    HSTRING str;
+    HRESULT hr;
+
+    hr = WindowsCreateString( name, wcslen( name ), &str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = RoGetActivationFactory( str, &IID_IActivationFactory, (void **)&factory );
+    WindowsDeleteString( str );
+    ok( hr == S_OK || broken( hr == REGDB_E_CLASSNOTREG ), "got hr %#lx.\n", hr );
+    if (hr != S_OK)
+    {
+        win_skip( "%s runtimeclass not registered, skipping tests.\n", wine_dbgstr_w( name ) );
+        return;
+    }
+
+    hr = IActivationFactory_QueryInterface( factory, &IID_IAppInfoStatics, (void **)&statics );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IActivationFactory_Release( factory );
+    if (hr != S_OK) return;
+
+    hr = IAppInfoStatics_get_Current( statics, NULL );
+    ok( hr == E_POINTER, "got hr %#lx.\n", hr );
+    info = (IAppInfo *)0xdeadbeef;
+    hr = IAppInfoStatics_get_Current( statics, &info );
+    ok( hr == 0x80073d57, "got hr %#lx.\n", hr );
+    ok( info == (IAppInfo *)0xdeadbeef, "got info %p.\n", info );
+
+    IAppInfoStatics_Release( statics );
+}
+
 static void test_DesignMode(void)
 {
     static const WCHAR *class_name = RuntimeClass_Windows_ApplicationModel_DesignMode;
@@ -814,6 +850,7 @@ START_TEST(model)
 
     test_PackageManager();
     test_PackageStatics();
+    test_AppInfoStatics();
     test_DesignMode();
     test_LimitedAccessFeatures();
     test_AppServiceConnection();

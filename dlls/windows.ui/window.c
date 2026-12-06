@@ -19,6 +19,7 @@
  */
 
 #include "private.h"
+#include "roapi.h"
 
 #include "wine/debug.h"
 
@@ -631,6 +632,37 @@ static void window_get_client_rect( struct core_window *window, RECT *rect )
     rect->bottom = min( DEFAULT_CLIENT_HEIGHT, GetSystemMetrics( SM_CYSCREEN ) );
 }
 
+/* The display name of the application of the process (AppInfo.Current: its VisualElements DisplayName, which Windows shows
+ * in the title bar of the frame and as the caption of the CoreWindow, measured with the Store Calculator: "Calculator"), or
+ * an empty string without a package */
+static void window_app_display_name( WCHAR *buffer, UINT32 size )
+{
+    __x_ABI_CWindows_CApplicationModel_CIAppInfoStatics *statics;
+    __x_ABI_CWindows_CApplicationModel_CIAppDisplayInfo *display;
+    __x_ABI_CWindows_CApplicationModel_CIAppInfo *info;
+    HSTRING class_name, str = NULL;
+    HRESULT hr;
+
+    buffer[0] = 0;
+    if (FAILED(WindowsCreateString( RuntimeClass_Windows_ApplicationModel_AppInfo,
+                                    wcslen( RuntimeClass_Windows_ApplicationModel_AppInfo ), &class_name ))) return;
+    hr = RoGetActivationFactory( class_name, &IID___x_ABI_CWindows_CApplicationModel_CIAppInfoStatics, (void **)&statics );
+    WindowsDeleteString( class_name );
+    if (FAILED(hr)) return;
+    if (SUCCEEDED(__x_ABI_CWindows_CApplicationModel_CIAppInfoStatics_get_Current( statics, &info )))
+    {
+        if (SUCCEEDED(__x_ABI_CWindows_CApplicationModel_CIAppInfo_get_DisplayInfo( info, &display )))
+        {
+            __x_ABI_CWindows_CApplicationModel_CIAppDisplayInfo_get_DisplayName( display, &str );
+            __x_ABI_CWindows_CApplicationModel_CIAppDisplayInfo_Release( display );
+        }
+        __x_ABI_CWindows_CApplicationModel_CIAppInfo_Release( info );
+    }
+    __x_ABI_CWindows_CApplicationModel_CIAppInfoStatics_Release( statics );
+    lstrcpynW( buffer, WindowsGetStringRawBuffer( str, NULL ), size );
+    WindowsDeleteString( str );
+}
+
 /* The native window is created on the thread of the window, when the application first needs it (Activate or
  * ICoreWindowInterop::WindowHandle), hidden. */
 static BOOL window_ensure_native( struct core_window *window )
@@ -644,9 +676,15 @@ static BOOL window_ensure_native( struct core_window *window )
     if (window->thread_id != GetCurrentThreadId()) return FALSE;
     InitOnceExecuteOnce( &class_once, register_window_class, NULL, NULL );
 
-    GetModuleFileNameW( NULL, title, ARRAY_SIZE(title) );
-    name = wcsrchr( title, '\\' );
-    name = name ? name + 1 : title;
+    /* the application's display name; the name of the executable for a process without a package */
+    window_app_display_name( title, ARRAY_SIZE(title) );
+    if (title[0]) name = title;
+    else
+    {
+        GetModuleFileNameW( NULL, title, ARRAY_SIZE(title) );
+        name = wcsrchr( title, '\\' );
+        name = name ? name + 1 : title;
+    }
 
     /* The thread of a view is per-monitor DPI aware, as a packaged application's is on Windows, and its window has
      * the thread's context. Another window of the same process can then be made its child (SetParent needs windows
