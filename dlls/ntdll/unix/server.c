@@ -100,6 +100,7 @@ USHORT native_machine = 0;
 BOOL process_exiting = FALSE;
 
 timeout_t server_start_time = 0;  /* time of server startup */
+static unsigned char process_protection;  /* B238: PS_PROTECTION byte from init_first_thread */
 
 sigset_t server_block_set;  /* signals to block during server calls */
 static int fd_socket = -1;  /* socket to exchange file descriptors with the server */
@@ -1792,6 +1793,7 @@ void server_init_process( struct thread_data *data )
             session_id        = reply->session_id;
             startup_info_size = reply->info_size;
             server_start_time = reply->server_start;
+            process_protection = reply->protection;
             supported_machines_count = wine_server_reply_size( reply ) / sizeof(*supported_machines);
             if (reply->inproc_device)
             {
@@ -1856,6 +1858,18 @@ void server_init_process_done(void)
      * is sent by init_process_done */
     signal_init_process( data->teb );
     init_teb_data( data );
+
+    /* B238: the PEB's protection bits (type 2 PP, type 1 PPL) */
+    if (process_protection & 7)
+    {
+        peb->IsProtectedProcess = 1;
+        peb->IsProtectedProcessLight = (process_protection & 7) == 1;
+        if (wow_peb)
+        {
+            wow_peb->IsProtectedProcess = 1;
+            wow_peb->IsProtectedProcessLight = (process_protection & 7) == 1;
+        }
+    }
 
     /* Signal the parent process to continue */
     SERVER_START_REQ( init_process_done )

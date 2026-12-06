@@ -124,6 +124,9 @@ struct process
     unsigned int         wex_relay_cookies;    /* system tier: notification cookies held for a registry client */
     unsigned int         e1s6_broker_image:1; /* lab only: mapped machine-root wexelevate image */
     unsigned int         e1s6_image_seen:1;
+    struct process      *initial_creator;      /* B245: the process that created it, until its initial thread exists */
+    unsigned char        protection;           /* B238: PS_PROTECTION byte, 0 for an unprotected process (protection.c) */
+    struct process      *pp_creator;           /* B238: the process that created a protected process (retained) */
     unsigned long long   e1s6_broker_generation; /* fresh for each registration; server-issued */
     struct token        *e1s6_primary;
     struct luid          e1s6_token_id, e1s6_modified_id;
@@ -162,6 +165,7 @@ extern struct thread *get_process_first_thread( struct process *process );
 extern struct process *get_process_from_id( process_id_t id );
 extern struct process *get_process_from_handle( obj_handle_t handle, unsigned int access );
 extern struct debug_obj *get_debug_obj( struct process *process, obj_handle_t handle, unsigned int access );
+extern unsigned char debug_obj_protection( struct debug_obj *debug_obj );
 extern int process_set_debugger( struct process *process, struct thread *thread );
 extern void debugger_detach( struct process *process, struct debug_obj *debug_obj );
 extern int set_process_debug_flag( struct process *process, int flag );
@@ -216,5 +220,13 @@ extern struct process *usd_sender;       /* B244: the process that may set the u
 extern int usd_set;                      /* B244: the user shared data's static fields have been set */
 extern int usd_version_set;              /* B244: its version fields have been set (once per server) */
 extern void usd_offer_sender( struct process *process );
+
+/* protected processes (B238, protection.c) */
+extern int protection_dominates( unsigned char a, unsigned char b );
+extern int object_is_protected( struct object *obj );
+extern int protection_permits( struct object *obj, unsigned int access, struct process *holder );
+extern unsigned int protection_creator_access( struct object *obj, unsigned int access, struct process *creator );
+extern unsigned int protection_for_new_process( struct process *creator, unsigned int flags, unsigned int requested,
+                                                unsigned char *prot );
 
 #endif  /* __WINE_SERVER_PROCESS_H */

@@ -915,6 +915,8 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     process->usd_version_right = 0;
     memset( &process->wex_broker_token_id, 0, sizeof(process->wex_broker_token_id) );
     process->wex_creator = NULL;
+    process->protection = 0;
+    process->pp_creator = NULL;
     memset( process->wex_protected, 0, sizeof(process->wex_protected) );
     list_init( &process->wex_dialog_entry );
     process->wex_pin_pidfd = -1;
@@ -925,6 +927,7 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     process->wex_relay_cookies = 0;
     process->e1s6_broker_image = 0;
     process->e1s6_image_seen = 0;
+    process->initial_creator = NULL;
     process->e1s6_broker_generation = 0;
     process->e1s6_primary = NULL;
     memset( &process->e1s6_token_id, 0, sizeof(process->e1s6_token_id) );
@@ -1152,7 +1155,9 @@ static void process_destroy( struct object *obj )
     if (process->id) free_ptid( process->id );
     if (process->token) release_object( process->token );
     if (process->e1s_profile_issued) release_object( process->e1s_profile_issued );
+    if (process->initial_creator) release_object( process->initial_creator );
     if (process->e1s6_primary) release_object( process->e1s6_primary );
+    if (process->pp_creator) release_object( process->pp_creator );
     session0_relay_release( process );
 #ifdef WEX_E1S6_TRANSPORT_TEST
     if (process->e1s6_control_fd >= 0) close( process->e1s6_control_fd );
@@ -1589,6 +1594,7 @@ DECL_HANDLER(new_process)
     struct object *dialog_objs[4] = { NULL };
     char *wex_env = NULL;
     data_size_t wex_env_size = 0;
+    unsigned char protection = 0;
 
     if (socket_fd == -1)
     {
@@ -1626,6 +1632,16 @@ DECL_HANDLER(new_process)
         parent_thread = NULL;
     }
     else parent = (struct process *)grab_object( current->process );
+
+    /* B238: the protection is decided here, from the creating process (never an attribute-named parent) and the
+     * raw request; the client decides nothing (docs/PROTECTED_PROCESSES.md, section 1) */
+    if ((status = protection_for_new_process( current->process, req->flags, req->protection, &protection )))
+    {
+        set_error( status );
+        close( socket_fd );
+        release_object( parent );
+        return;
+    }
 
     /* WineExplorer elevation: when the verified broker creates a process for an explicit token
      * with the caller as designated parent, the parent supplies placement only. The caller's
@@ -1799,6 +1815,17 @@ DECL_HANDLER(new_process)
         close( socket_fd );
         goto done;
     }
+    /* B238: an explicit debugger is attached to a protected process only if both the creator and the process that
+     * debugs through the debug object dominate it, as debug_process requires; otherwise the creation fails with 5
+     * (section 2, "Debugging") */
+    if (debug_obj && protection &&
+        (!protection_dominates( current->process->protection, protection ) ||
+         !protection_dominates( debug_obj_protection( debug_obj ), protection )))
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        close( socket_fd );
+        goto done;
+    }
     if (dialog && (req->debug || !wex_dialog_pipes_valid( current->process, handles, dialog_objs ) ||
                    !wex_dialog_pass_credentials( socket_fd )))
     {
@@ -1813,6 +1840,9 @@ DECL_HANDLER(new_process)
     if (!(process = create_process( socket_fd, parent, req->flags, info->data, params.sd,
                                     handles, req->handles_size / sizeof(*handles), token )))
         goto done;
+    /* B245: its creator may create its initial thread whatever access it asked for on the process handle, as
+     * NtCreateUserProcess does on Windows; anyone else needs PROCESS_CREATE_THREAD (new_thread) */
+    process->initial_creator = (struct process *)grab_object( current->process );
 
     if (dialog)
     {
@@ -1824,6 +1854,12 @@ DECL_HANDLER(new_process)
 #ifdef WEX_R8_SERVER_TEST
         fprintf( stderr, "wex-r8: dialog %04x protected\n", process->id );
 #endif
+    }
+
+    if (protection)
+    {
+        process->protection = protection;
+        process->pp_creator = (struct process *)grab_object( current->process );
     }
 
     process->machine = req->machine;
@@ -1839,7 +1875,18 @@ DECL_HANDLER(new_process)
             process->cmdlinelen = info->data->cmdline_len;
     }
 
+    /* B238: a protected process joins a job only if its creator could assign it, that is, may hold
+     * PROCESS_SET_QUOTA | PROCESS_TERMINATE on it (section 2, "Jobs"): an inherited job is left as with
+     * CREATE_BREAKAWAY_FROM_JOB, an explicit job list fails with 5 */
+    if (protection && job_handle_count &&
+        !protection_permits( &process->obj, PROCESS_SET_QUOTA | PROCESS_TERMINATE, current->process ))
+        goto done;
     job = isolate ? NULL : parent->job;
+    if (protection && !protection_permits( &process->obj, PROCESS_SET_QUOTA | PROCESS_TERMINATE, current->process ))
+    {
+        clear_error();
+        job = NULL;
+    }
     while (job)
     {
         if (!(job->limit_flags & JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)
@@ -1895,8 +1942,11 @@ DECL_HANDLER(new_process)
         process->debug_obj = debug_obj;
         process->debug_children = !(req->flags & PROCESS_CREATE_FLAGS_NO_DEBUG_INHERIT);
     }
-    else if (!isolate && parent->debug_children)
+    else if (!isolate && parent->debug_children &&
+             (!protection || protection_dominates( debug_obj_protection( parent->debug_obj ), protection )))
     {
+        /* B238: an inherited debugger that does not dominate a protected child is not attached to it; the parent
+         * stays debugged and the child runs undebugged (section 2, "Debugging") */
         process->debug_obj = parent->debug_obj;
         /* debug_children is set to 1 by default */
     }
@@ -1909,7 +1959,11 @@ DECL_HANDLER(new_process)
     info->process = (struct process *)grab_object( process );
     reply->info = alloc_handle( current->process, info, SYNCHRONIZE, 0 );
     reply->pid = get_process_id( process );
-    reply->handle = alloc_handle_no_access_check( current->process, process, req->access, params.attr );
+    /* B238: the creator of a protected process gets the allowed set plus PROCESS_TERMINATE (measured) */
+    reply->handle = alloc_handle_no_access_check( current->process, process,
+                                                  protection_creator_access( &process->obj, req->access,
+                                                                             current->process ),
+                                                  params.attr );
     /* decided on the new process's own token, after the inheritance or the conversion of an impersonation token */
     reply->keep_group = token_keeps_system_group( process->token );
     if (wex_env && reply->handle)
@@ -2098,6 +2152,7 @@ DECL_HANDLER(get_process_info)
         reply->peb              = process->peb;
         reply->start_time       = process->start_time;
         reply->end_time         = process->end_time;
+        reply->protection       = process->protection;
         reply->session_id       = process->session_id;
         reply->machine          = process->machine;
         if (get_reply_max_size())
@@ -2114,7 +2169,9 @@ DECL_HANDLER(get_process_debug_info)
 {
     struct process *process;
 
-    if (!(process = get_process_from_handle( req->handle, PROCESS_QUERY_LIMITED_INFORMATION ))) return;
+    /* ProcessDebugObjectHandle, ProcessDebugPort and ProcessDebugFlags need PROCESS_QUERY_INFORMATION on Windows,
+     * not the limited right (B238, section 2: a non-dominating caller gets no debug object of a protected process) */
+    if (!(process = get_process_from_handle( req->handle, PROCESS_QUERY_INFORMATION ))) return;
 
     reply->debug_children = process->debug_children;
     if (!process->debug_obj) set_error( STATUS_PORT_NOT_SET );

@@ -83,7 +83,8 @@ static unsigned int xproc_open( const void *name, unsigned int size, unsigned in
     clear_error();
     if (!(process = get_process_from_id( pid ))) return get_error();
     mapped = map_obj_access( &process->obj, access );
-    if (!check_object_access( token, &process->obj, &mapped ))
+    /* B238: a holder in another server never dominates a protected process */
+    if (!check_object_access( token, &process->obj, &mapped ) || !protection_permits( &process->obj, mapped, NULL ))
     {
         unsigned int status = get_error();
 

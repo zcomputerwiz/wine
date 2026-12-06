@@ -1842,6 +1842,33 @@ static void test_query_process_wow64(void)
     ok( ReturnLength == 0xdeadbeef, "Expected 0xdeadbeef, got %ld\n", ReturnLength);
 }
 
+static void test_query_process_protection(void)
+{
+    UCHAR buf[4];
+    ULONG len;
+    NTSTATUS status;
+    PROCESS_EXTENDED_BASIC_INFORMATION ext;
+
+    /* the PS_PROTECTION byte: 0 for an unprotected process; a larger buffer is accepted */
+    memset( buf, 0xcc, sizeof(buf) );
+    len = 0xdeadbeef;
+    status = NtQueryInformationProcess( GetCurrentProcess(), ProcessProtectionInformation, buf, 1, &len );
+    ok( !status, "got %08lx\n", status );
+    ok( buf[0] == 0 && len == 1, "got %02x, len %lu\n", buf[0], len );
+    len = 0xdeadbeef;
+    status = NtQueryInformationProcess( GetCurrentProcess(), ProcessProtectionInformation, buf, sizeof(buf), &len );
+    ok( !status && len == 1, "got %08lx, len %lu\n", status, len );
+    len = 0xdeadbeef;
+    status = NtQueryInformationProcess( GetCurrentProcess(), ProcessProtectionInformation, buf, 0, &len );
+    ok( status == STATUS_INFO_LENGTH_MISMATCH, "got %08lx\n", status );
+    ok( len == 0xdeadbeef, "got len %lu\n", len );
+
+    memset( &ext, 0xcc, sizeof(ext) );
+    status = NtQueryInformationProcess( GetCurrentProcess(), ProcessBasicInformation, &ext, sizeof(ext), NULL );
+    ok( !status, "got %08lx\n", status );
+    ok( !ext.IsProtectedProcess, "process is protected\n" );
+}
+
 static void test_query_process_basic(void)
 {
     NTSTATUS status;
@@ -5027,6 +5054,7 @@ START_TEST(info)
 
     /* NtQueryInformationProcess */
     test_query_process_basic();
+    test_query_process_protection();
     test_query_process_extended_basic();
     test_query_process_io();
     test_query_process_vm();
