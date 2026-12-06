@@ -30,6 +30,7 @@
 #include "wingdi.h"
 #include "winuser.h"
 #include "winnls.h"
+#include "winternl.h"
 #include "dbt.h"
 #include "commctrl.h"
 #include "imm.h"
@@ -21951,6 +21952,546 @@ static void test_IsGUIThread(void)
     }
 }
 
+/* CoreMessaging's per-thread completion port (user32 ordinals 2669 and 2670, win32u NtUserInitThreadCoreMessagingIocp2 and
+ * NtUserDrainThreadCoreMessagingCompletions2), as measured on Windows 11. */
+static struct
+{
+    int count;
+    HWND hwnd[16];
+    WPARAM wp[16];
+    LPARAM lp[16];
+    DWORD tid[16];
+} core_msgs;
+static DWORD core_main_tid;
+
+static LRESULT WINAPI core_messaging_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == 0x60)
+    {
+        if (core_msgs.count < 16)
+        {
+            core_msgs.hwnd[core_msgs.count] = hwnd;
+            core_msgs.wp[core_msgs.count] = wp;
+            core_msgs.lp[core_msgs.count] = lp;
+            core_msgs.tid[core_msgs.count] = GetCurrentThreadId();
+        }
+        core_msgs.count++;
+        return 0;
+    }
+    if (msg == WM_USER + 1 && GetCurrentThreadId() != core_main_tid)
+    {
+        Sleep(300);
+        return 0;
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+static HANDLE core_port;
+static LONG (WINAPI *pNtSetIoCompletion)(HANDLE, ULONG_PTR, ULONG_PTR, LONG, ULONG_PTR);
+static LONG (WINAPI *pNtRemoveIoCompletion)(HANDLE, ULONG_PTR *, ULONG_PTR *, void *, LARGE_INTEGER *);
+
+static DWORD CALLBACK core_late_completion(void *arg)
+{
+    Sleep(100);
+    pNtSetIoCompletion(core_port, 0xaa, (ULONG_PTR)arg, 0, 0);
+    return 0;
+}
+
+struct core_other_thread
+{
+    HANDLE ready;
+    HWND hwnd;
+};
+
+static DWORD CALLBACK core_other_thread_proc(void *arg)
+{
+    struct core_other_thread *data = arg;
+    MSG msg;
+
+    data->hwnd = CreateWindowExA(0, "CoreMessagingClass", NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL);
+    SetEvent(data->ready);
+    while (GetMessageA(&msg, NULL, 0, 0) > 0) DispatchMessageA(&msg);
+    return 0;
+}
+
+struct core_port_thread
+{
+    HANDLE (WINAPI *init)(HWND, ULONG *);
+    HANDLE ready, go;
+    HANDLE port;
+    BOOL wait_forever;
+};
+
+static DWORD CALLBACK core_port_thread_proc(void *arg)
+{
+    struct core_port_thread *data = arg;
+    HWND hwnd = CreateWindowExA(0, "CoreMessagingClass", NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL);
+    ULONG existing;
+
+    data->port = data->init(hwnd, &existing);
+    SetEvent(data->ready);
+    WaitForSingleObject(data->go, data->wait_forever ? INFINITE : 5000);
+    DestroyWindow(hwnd);
+    return 0;
+}
+
+/* the port's handle goes when its thread exits, also when the thread is terminated (measured on Windows 11, x64 and
+ * WoW64): the handle value no longer refers to it */
+static void test_core_port_thread_exit(HANDLE (WINAPI *init)(HWND, ULONG *))
+{
+    struct core_port_thread data = {init, CreateEventA(NULL, FALSE, FALSE, NULL), CreateEventA(NULL, FALSE, FALSE, NULL)};
+    HANDLE thread;
+    DWORD flags;
+    BOOL ret;
+    int i;
+
+    for (i = 0; i < 2; i++)
+    {
+        data.port = NULL;
+        data.wait_forever = i;
+        thread = CreateThread(NULL, 0, core_port_thread_proc, &data, 0, NULL);
+        WaitForSingleObject(data.ready, 5000);
+        ok(data.port != NULL, "%d: got no port.\n", i);
+        ret = GetHandleInformation(data.port, &flags);
+        ok(ret && (flags & HANDLE_FLAG_PROTECT_FROM_CLOSE), "%d: got ret %d, flags %#lx.\n", i, ret, flags);
+        if (i) TerminateThread(thread, 1);
+        else SetEvent(data.go);
+        ok(!WaitForSingleObject(thread, 5000), "%d: the thread did not end.\n", i);
+        CloseHandle(thread);
+        SetLastError(0xdeadbeef);
+        ret = GetHandleInformation(data.port, &flags);
+        ok(!ret && GetLastError() == ERROR_INVALID_HANDLE, "%d: got ret %d, error %lu.\n", i, ret, GetLastError());
+    }
+    CloseHandle(data.ready);
+    CloseHandle(data.go);
+}
+
+static BOOL core_take_completion(ULONG_PTR *key, ULONG_PTR *apc)
+{
+    LARGE_INTEGER zero = {{0}};
+    ULONG_PTR io[2];
+
+    return !pNtRemoveIoCompletion(core_port, key, apc, io, &zero);
+}
+
+/* the slot of CoreMessagingXP's completion list: the last one of the 64-bit TEB's Win32ClientInfo (32-bit code writes the
+ * 64-bit TEB's too) */
+static ULONG64 *core_list_slot(void)
+{
+#ifdef _WIN64
+    return (ULONG64 *)&NtCurrentTeb()->Win32ClientInfo[61];
+#else
+    TEB64 *teb64 = (TEB64 *)(ULONG_PTR)NtCurrentTeb()->GdiBatchCount;
+    return teb64 ? &teb64->Win32ClientInfo[61] : NULL;
+#endif
+}
+
+/* While the slot holds a buffer (CoreMessagingXP's DispatcherQueueController sets it), a packet with a zero apc context is not
+ * sent as (3, 0): its key, the address of a record with a list link first, is pushed on a list whose head is at offset 8 of the
+ * buffer (the link gets the old head, offset 0 is left alone). A message wait leaves the packet, posts (0x60, 1, 0) to the
+ * first window and returns; removing that message puts the packet on the list. */
+static void test_core_completion_list(HWND hwnd, ULONG (WINAPI *pDrain)(HWND))
+{
+    static DECLSPEC_ALIGN(16) ULONG_PTR list[4], rec1[2], rec2[2], rec3[2];
+    ULONG64 *slot = core_list_slot(), saved;
+    ULONG_PTR key, apc;
+    DWORD status;
+    MSG msg;
+    ULONG ret;
+
+    if (!slot)
+    {
+        skip("No 64-bit TEB.\n");
+        return;
+    }
+    while (core_take_completion(&key, &apc));
+    while (PeekMessageA(&msg, NULL, 0x60, 0x60, PM_REMOVE)) DispatchMessageA(&msg);
+    saved = *slot;
+    ok(!saved, "the slot holds %#I64x.\n", saved);
+    *slot = (ULONG_PTR)list;
+    rec1[1] = rec2[1] = rec3[1] = 0x40000402;
+
+    core_msgs.count = 0;
+    pNtSetIoCompletion(core_port, (ULONG_PTR)rec1, 0, 0, 0);
+    pNtSetIoCompletion(core_port, (ULONG_PTR)rec2, 0, 0, 0);
+    ret = pDrain(hwnd);
+    ok(ret == 1, "got %lu.\n", ret);
+    ok(!core_msgs.count, "got %d messages, wparam %#Ix.\n", core_msgs.count, core_msgs.wp[0]);
+    ok(!core_take_completion(&key, &apc), "a packet is left: key %#Ix.\n", key);
+    ok(!list[0] || sizeof(void *) == 4, "offset 0 changed: %#Ix.\n", list[0]);
+    ok(*(ULONG_PTR *)((BYTE *)list + 8) == (ULONG_PTR)rec2, "got head %#Ix, expected %p.\n",
+       *(ULONG_PTR *)((BYTE *)list + 8), rec2);
+    ok(rec2[0] == (ULONG_PTR)rec1, "got link %#Ix, expected %p.\n", rec2[0], rec1);
+    ok(!rec1[0], "got link %#Ix.\n", rec1[0]);
+    ok(rec1[1] == 0x40000402 && rec2[1] == 0x40000402, "the records changed: %#Ix %#Ix.\n", rec1[1], rec2[1]);
+    ret = PeekMessageA(&msg, NULL, 0x60, 0x60, PM_REMOVE);
+    ok(!ret, "got message %#x wparam %#Ix.\n", msg.message, msg.wParam);
+
+    /* a message wait: a posted wake, the packet goes on the list when the wake is removed */
+    pNtSetIoCompletion(core_port, (ULONG_PTR)rec3, 0, 0, 0);
+    status = MsgWaitForMultipleObjectsEx(0, NULL, 0, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    ok(status == WAIT_OBJECT_0, "got %#lx.\n", status);
+    ok(!core_msgs.count, "got %d messages, wparam %#Ix.\n", core_msgs.count, core_msgs.wp[0]);
+    ret = PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE);
+    ok(ret && msg.message == 0x60 && msg.wParam == 0x80000001 && !msg.lParam && msg.hwnd == hwnd,
+       "got %lu, message %#x wparam %#Ix lparam %#Ix window %p.\n", ret, msg.message, msg.wParam, msg.lParam, msg.hwnd);
+    ok(core_msgs.count == 1 && core_msgs.wp[0] == 1, "got %d messages, wparam %#Ix.\n", core_msgs.count, core_msgs.wp[0]);
+    ok(*(ULONG_PTR *)((BYTE *)list + 8) == (ULONG_PTR)rec3, "got head %#Ix, expected %p.\n",
+       *(ULONG_PTR *)((BYTE *)list + 8), rec3);
+    ok(rec3[0] == (ULONG_PTR)rec2, "got link %#Ix, expected %p.\n", rec3[0], rec2);
+    ok(!core_take_completion(&key, &apc), "a packet is left: key %#Ix.\n", key);
+
+    /* without the buffer the drain sends (3, 0) again */
+    *slot = saved;
+    core_msgs.count = 0;
+    pNtSetIoCompletion(core_port, 0x17, 0, 0, 0);
+    ret = pDrain(hwnd);
+    ok(ret == 1, "got %lu.\n", ret);
+    ok(core_msgs.count == 1 && core_msgs.wp[0] == 3, "got %d messages, wparam %#Ix.\n", core_msgs.count, core_msgs.wp[0]);
+    while (core_take_completion(&key, &apc));
+    while (PeekMessageA(&msg, NULL, 0x60, 0x60, PM_REMOVE)) DispatchMessageA(&msg);
+    core_msgs.count = 0;
+}
+
+static void test_core_messaging_completions(void)
+{
+    HANDLE (WINAPI *pInit)(HWND, ULONG *);
+    ULONG (WINAPI *pDrain)(HWND);
+    LONG (WINAPI *pNtQueryObject)(HANDLE, int, void *, ULONG, ULONG *);
+    HMODULE user32 = GetModuleHandleA("user32.dll"), ntdll = GetModuleHandleA("ntdll.dll");
+    struct { USHORT length, max; WCHAR *buffer; WCHAR text[64]; } type;
+    HWND hwnd, hwnd2, hwnd3;
+    ULONG existing;
+    HANDLE ret_port;
+    WNDCLASSA cls = {0};
+    ULONG_PTR key, apc;
+    DWORD status, flags;
+    MSG msg;
+    UINT_PTR timer;
+    BOOL ret;
+    int count;
+
+    pInit = (void *)GetProcAddress(user32, MAKEINTRESOURCEA(2669));
+    pDrain = (void *)GetProcAddress(user32, MAKEINTRESOURCEA(2670));
+    pNtSetIoCompletion = (void *)GetProcAddress(ntdll, "NtSetIoCompletion");
+    pNtRemoveIoCompletion = (void *)GetProcAddress(ntdll, "NtRemoveIoCompletion");
+    pNtQueryObject = (void *)GetProcAddress(ntdll, "NtQueryObject");
+    if (!pInit || !pDrain || !pNtSetIoCompletion || !pNtRemoveIoCompletion)
+    {
+        win_skip("The CoreMessaging completion functions are not available.\n");
+        return;
+    }
+
+    core_main_tid = GetCurrentThreadId();
+    cls.lpfnWndProc = core_messaging_wndproc;
+    cls.hInstance = GetModuleHandleA(NULL);
+    cls.lpszClassName = "CoreMessagingClass";
+    RegisterClassA(&cls);
+    hwnd = CreateWindowExA(0, "CoreMessagingClass", NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL);
+    hwnd2 = CreateWindowExA(0, "CoreMessagingClass", NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL);
+    hwnd3 = CreateWindowExA(0, "CoreMessagingClass", NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL);
+    ok(hwnd && hwnd2 && hwnd3, "CreateWindowEx failed, error %lu.\n", GetLastError());
+
+    /* the first call creates the port, later calls return the same handle */
+    existing = 0xdeadbeef;
+    core_port = pInit(hwnd, &existing);
+    ok(core_port != NULL, "got no handle.\n");
+    ok(!existing, "got %lu.\n", existing);
+    if (!core_port) goto done;
+
+    memset(&type, 0, sizeof(type));
+    if (pNtQueryObject && !pNtQueryObject(core_port, 2, &type, sizeof(type), NULL))
+        ok(type.length == 12 * sizeof(WCHAR) && !wcsncmp(type.buffer, L"IoCompletion", 12), "got type %s.\n",
+           wine_dbgstr_wn(type.buffer, type.length / sizeof(WCHAR)));
+    ret = GetHandleInformation(core_port, &flags);
+    ok(ret && (flags & HANDLE_FLAG_PROTECT_FROM_CLOSE), "got ret %d, flags %#lx.\n", ret, flags);
+    SetLastError(0xdeadbeef);
+    ret = CloseHandle(core_port);
+    ok(!ret && GetLastError() == ERROR_INVALID_HANDLE, "got ret %d, error %lu.\n", ret, GetLastError());
+
+    existing = 0xdeadbeef;
+    ret_port = pInit(hwnd2, &existing);
+    ok(ret_port == core_port, "got %p, expected %p.\n", ret_port, core_port);
+    ok(existing == 1, "got %lu.\n", existing);
+
+    existing = 0xdeadbeef;
+    SetLastError(0xdeadbeef);
+    ret_port = pInit(hwnd, &existing);  /* registered already */
+    ok(!ret_port && GetLastError() == ERROR_INVALID_PARAMETER, "got %p, error %lu.\n", ret_port, GetLastError());
+    ok(existing == 0xdeadbeef, "got %#lx.\n", existing);
+    ret_port = pInit(NULL, &existing);
+    ok(!ret_port, "got %p.\n", ret_port);
+
+    /* a thread registers at most two windows */
+    existing = 0xdeadbeef;
+    SetLastError(0xdeadbeef);
+    ret_port = pInit(hwnd3, &existing);
+    ok(!ret_port && GetLastError() == ERROR_ALREADY_INITIALIZED, "got %p, error %lu.\n", ret_port, GetLastError());
+    ok(existing == 0xdeadbeef, "got %#lx.\n", existing);
+    ok(DestroyWindow(hwnd3), "DestroyWindow failed.\n");
+
+    /* a completion queued while the thread is outside a message wait stays queued: Sleep and alertable waits do not
+     * drain it (on Windows GetQueueStatus does, so it is not called here) */
+    while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
+    core_msgs.count = 0;
+    status = pNtSetIoCompletion(core_port, 0x11, 0x21, 0, 0);
+    ok(!status, "got %#lx.\n", status);
+    Sleep(50);
+    SleepEx(50, TRUE);
+    WaitForSingleObjectEx(GetCurrentThread(), 50, TRUE);
+    ok(!core_msgs.count, "got %d messages.\n", core_msgs.count);
+
+    /* PeekMessage without a filter does not deliver it; GetQueueStatus does, to one window per call (wparam 8), and the packet
+     * stays queued for the other window: the wait below delivers it there (measured on Windows 11 with plain windows) */
+    ret = PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE);
+    ok(!ret && !core_msgs.count, "got ret %d, %d messages.\n", ret, core_msgs.count);
+    GetQueueStatus(QS_ALLINPUT);
+    ok(core_msgs.count == 1 && core_msgs.wp[0] == 8 && core_msgs.lp[0] == 0x21, "got %d messages, wparam %#Ix, lparam %#Ix.\n",
+       core_msgs.count, core_msgs.wp[0], core_msgs.lp[0]);
+
+    /* a message wait delivers it, whatever the wake mask: message 0x60, wparam 8, lparam the apc context, to every
+     * registered window, and returns as if input was available */
+    status = MsgWaitForMultipleObjectsEx(0, NULL, 2000, QS_ALLINPUT, 0);
+    ok(status == WAIT_OBJECT_0, "got %#lx.\n", status);
+    ok(core_msgs.count == 2, "got %d messages.\n", core_msgs.count);
+    for (count = 0; count < min(core_msgs.count, 2); count++)
+    {
+        ok(core_msgs.hwnd[count] == (count ? hwnd2 : hwnd) || core_msgs.hwnd[count] == (count ? hwnd : hwnd2),
+           "got window %p.\n", core_msgs.hwnd[count]);
+        ok(core_msgs.wp[count] == 8, "got wparam %#Ix.\n", core_msgs.wp[count]);
+        ok(core_msgs.lp[count] == 0x21, "got lparam %#Ix.\n", core_msgs.lp[count]);
+        ok(core_msgs.tid[count] == core_main_tid, "got thread %lu.\n", core_msgs.tid[count]);
+    }
+    ok(!core_take_completion(&key, &apc), "the packet was not taken by the wait.\n");
+
+    core_msgs.count = 0;
+    pNtSetIoCompletion(core_port, 0x12, 0x22, 0, 0);
+    status = MsgWaitForMultipleObjectsEx(0, NULL, 2000, QS_POSTMESSAGE, 0);
+    ok(status == WAIT_OBJECT_0, "got %#lx.\n", status);
+    ok(core_msgs.count == 2 && core_msgs.lp[0] == 0x22, "got %d messages, lparam %#Ix.\n", core_msgs.count, core_msgs.lp[0]);
+
+    /* a zero apc context, without CoreMessagingXP's completion list (see test_core_completion_list): the first window gets
+     * (3, 0) sent inside the wait, which goes on until its timeout */
+    core_msgs.count = 0;
+    pNtSetIoCompletion(core_port, 0x7777, 0, 0, 0x6666);
+    status = MsgWaitForMultipleObjectsEx(0, NULL, 300, QS_ALLINPUT, 0);
+    ok(status == WAIT_TIMEOUT, "got %#lx.\n", status);
+    ok(core_msgs.count == 1 && core_msgs.hwnd[0] == hwnd && core_msgs.wp[0] == 3 && !core_msgs.lp[0],
+       "got %d messages, wparam %#Ix, lparam %#Ix.\n", core_msgs.count, core_msgs.wp[0], core_msgs.lp[0]);
+    ok(!PeekMessageA(&msg, hwnd, 0x60, 0x60, PM_REMOVE), "got a posted message, wparam %#Ix.\n", msg.wParam);
+    core_msgs.count = 0;
+
+    /* the drain delivers every queued packet while it runs, as a sent message 0x60 to the window it is given: (3, 0) for a zero
+     * apc context, one per packet (CoreMessagingXP re-associates its wait packets and drains at once, so a packet on an object
+     * that is signaled already is seen there), and (8, apc) for an apc context */
+    while (core_take_completion(&key, &apc));
+    pNtSetIoCompletion(core_port, 0x14, 0, 0, 0);
+    pNtSetIoCompletion(core_port, 0x15, 0, 0, 0);
+    ok(!core_msgs.count, "got %d messages.\n", core_msgs.count);
+    ret = pDrain(hwnd);
+    ok(ret == 1, "got %d.\n", ret);
+    ok(core_msgs.count == 2, "got %d messages.\n", core_msgs.count);
+    for (count = 0; count < min(core_msgs.count, 2); count++)
+    {
+        ok(core_msgs.hwnd[count] == hwnd, "%d: got window %p.\n", count, core_msgs.hwnd[count]);
+        ok(core_msgs.wp[count] == 3 && !core_msgs.lp[count], "%d: got wparam %#Ix, lparam %#Ix.\n", count,
+           core_msgs.wp[count], core_msgs.lp[count]);
+    }
+    ok(!core_take_completion(&key, &apc), "a packet is left: key %#Ix.\n", key);
+    ret = PeekMessageA(&msg, NULL, 0x60, 0x60, PM_REMOVE);
+    ok(!ret, "got message %#x wparam %#Ix.\n", msg.message, msg.wParam);
+
+    core_msgs.count = 0;
+    pNtSetIoCompletion(core_port, 0x16, 0x26, 0, 0);
+    ret = pDrain(hwnd);
+    ok(ret == 1, "got %d.\n", ret);
+    ok(core_msgs.count >= 1 && core_msgs.wp[0] == 8 && core_msgs.lp[0] == 0x26, "got %d messages, wparam %#Ix, lparam %#Ix.\n",
+       core_msgs.count, core_msgs.wp[0], core_msgs.lp[0]);
+    while (core_take_completion(&key, &apc));  /* Windows leaves a packet of its own here (key 0) */
+    while (PeekMessageA(&msg, NULL, 0x60, 0x60, PM_REMOVE)) DispatchMessageA(&msg);
+    core_msgs.count = 0;
+
+    test_core_completion_list(hwnd, pDrain);
+
+    /* GetMessage keeps waiting: it returns for a real message only */
+    core_msgs.count = 0;
+    pNtSetIoCompletion(core_port, 0x13, 0x23, 0, 0);
+    timer = SetTimer(hwnd, 5, 300, NULL);
+    ok(timer, "SetTimer failed.\n");
+    ret = GetMessageA(&msg, NULL, 0, 0);
+    ok(ret == 1 && msg.message == WM_TIMER, "got ret %d, message %#x.\n", ret, msg.message);
+    ok(core_msgs.count == 2 && core_msgs.lp[0] == 0x23, "got %d messages, lparam %#Ix.\n", core_msgs.count, core_msgs.lp[0]);
+    KillTimer(hwnd, 5);
+
+    /* one completion per drain call, in order; no window gives 0 */
+    core_msgs.count = 0;
+    pNtSetIoCompletion(core_port, 0x14, 0x31, 0, 0);
+    pNtSetIoCompletion(core_port, 0x15, 0x32, 0, 0);
+    status = pDrain(hwnd);
+    ok(status == 1, "got %lu.\n", status);
+    ok(core_msgs.count == 2 && core_msgs.lp[0] == 0x31, "got %d messages, lparam %#Ix.\n", core_msgs.count, core_msgs.lp[0]);
+    status = pDrain(NULL);
+    ok(!status, "got %lu.\n", status);
+    ok(core_msgs.count == 2, "got %d messages.\n", core_msgs.count);
+    status = pDrain(hwnd);
+    ok(status == 1, "got %lu.\n", status);
+    ok(core_msgs.count == 4 && core_msgs.lp[2] == 0x32, "got %d messages, lparam %#Ix.\n", core_msgs.count, core_msgs.lp[2]);
+    /* Windows leaves a packet with key 0 and apc context 0xffffffff80000001 in the port after a drain (not replicated) */
+    if (core_take_completion(&key, &apc))
+        ok(!key && apc == (ULONG_PTR)0xffffffff80000001ull, "got key %#Ix, apc %#Ix.\n", key, apc);
+
+    /* a window that was destroyed gets nothing */
+    core_msgs.count = 0;
+    ok(DestroyWindow(hwnd2), "DestroyWindow failed.\n");
+    pNtSetIoCompletion(core_port, 0x16, 0x41, 0, 0);
+    status = MsgWaitForMultipleObjectsEx(0, NULL, 2000, QS_ALLINPUT, 0);
+    ok(status == WAIT_OBJECT_0, "got %#lx.\n", status);
+    ok(core_msgs.count == 1 && core_msgs.hwnd[0] == hwnd, "got %d messages, window %p.\n", core_msgs.count, core_msgs.hwnd[0]);
+
+    /* posting message 0x60: a notification with the original parameters is queued as a sent message (it reaches the window
+     * procedure inside the next message retrieval, not inside PostMessage) and the posted copy has the top bit set in wparam;
+     * sending it, or sending it as a notification, delivers it once, and other messages are not changed */
+    while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
+    core_msgs.count = 0;
+    ret = PostMessageA(hwnd, 0x60, 5, 4);
+    ok(ret, "PostMessage failed, error %lu.\n", GetLastError());
+    ok(!core_msgs.count, "got %d messages inside PostMessage.\n", core_msgs.count);
+    ok(!(HIWORD(GetQueueStatus(QS_ALLINPUT)) & QS_SENDMESSAGE), "got a sent message.\n");
+    ret = PeekMessageA(&msg, hwnd, 0x60, 0x60, PM_NOREMOVE);
+    ok(ret && msg.wParam == 5 && !core_msgs.count, "got ret %d, wparam %#Ix, %d messages.\n", ret, msg.wParam, core_msgs.count);
+    ret = PeekMessageA(&msg, hwnd, 0x60, 0x60, PM_REMOVE);
+    ok(ret && msg.wParam == 0x80000005 && msg.lParam == 4, "got ret %d, wparam %#Ix, lparam %#Ix.\n", ret, msg.wParam, msg.lParam);
+    ok(core_msgs.count == 1 && core_msgs.wp[0] == 5 && core_msgs.lp[0] == 4 && core_msgs.tid[0] == core_main_tid,
+       "got %d messages, wparam %#Ix, lparam %#Ix.\n", core_msgs.count, core_msgs.wp[0], core_msgs.lp[0]);
+    DispatchMessageA(&msg);
+    ok(core_msgs.count == 2 && core_msgs.wp[1] == 0x80000005, "got %d messages, wparam %#Ix.\n", core_msgs.count, core_msgs.wp[1]);
+    core_msgs.count = 0;
+    ret = PostMessageA(hwnd, 0x60, 0x80000001, 0);
+    ok(ret, "PostMessage failed.\n");
+    ok(!core_msgs.count, "got %d messages inside PostMessage.\n", core_msgs.count);
+    ret = PeekMessageA(&msg, hwnd, 0x60, 0x60, PM_REMOVE);
+    ok(ret && msg.wParam == 0x80000001, "got ret %d, wparam %#Ix.\n", ret, msg.wParam);
+    ok(core_msgs.count == 1 && core_msgs.wp[0] == 0x80000001, "got %d messages, wparam %#Ix.\n", core_msgs.count, core_msgs.wp[0]);
+    core_msgs.count = 0;
+    SendMessageA(hwnd, 0x60, 5, 4);
+    ok(core_msgs.count == 1 && core_msgs.wp[0] == 5, "got %d messages, wparam %#Ix.\n", core_msgs.count, core_msgs.wp[0]);
+    SendNotifyMessageA(hwnd, 0x60, 6, 4);
+    ok(core_msgs.count == 2 && core_msgs.wp[1] == 6, "got %d messages, wparam %#Ix.\n", core_msgs.count, core_msgs.wp[1]);
+    ok(!PeekMessageA(&msg, hwnd, 0x60, 0x60, PM_REMOVE), "got a message.\n");
+    core_msgs.count = 0;
+    PostMessageA(hwnd, 0x61, 5, 4);
+    ok(!core_msgs.count, "got %d messages.\n", core_msgs.count);
+    ret = PeekMessageA(&msg, hwnd, 0x61, 0x61, PM_REMOVE);
+    ok(ret && msg.wParam == 5, "got ret %d, wparam %#Ix.\n", ret, msg.wParam);
+
+    /* a packet that another thread took: the waiting thread is not stuck */
+    pNtSetIoCompletion(core_port, 0x17, 0x51, 0, 0);
+    ok(core_take_completion(&key, &apc) && key == 0x17 && apc == 0x51, "got key %#Ix, apc %#Ix.\n", key, apc);
+    core_msgs.count = 0;
+    status = MsgWaitForMultipleObjectsEx(0, NULL, 100, QS_ALLINPUT, 0);
+    ok(status == WAIT_TIMEOUT, "got %#lx.\n", status);
+    ok(!core_msgs.count, "got %d messages.\n", core_msgs.count);
+
+    /* the wake mask does not matter (measured on Windows 11, x64 and WoW64): with QS_TIMER or 0 a packet with an apc context
+     * is delivered and ends the wait; a zero apc context is sent as (3, 0) inside the wait, which goes on until its timeout */
+    {
+        static const DWORD masks[] = {QS_TIMER, 0};
+        unsigned int i;
+
+        for (i = 0; i < ARRAY_SIZE(masks); i++)
+        {
+            while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
+            while (core_take_completion(&key, &apc));
+            core_msgs.count = 0;
+            pNtSetIoCompletion(core_port, 0x18, 0x52, 0, 0);
+            status = MsgWaitForMultipleObjectsEx(0, NULL, 300, masks[i], 0);
+            ok(status == WAIT_OBJECT_0, "mask %#lx: got %#lx.\n", masks[i], status);
+            ok(core_msgs.count == 1 && core_msgs.hwnd[0] == hwnd && core_msgs.wp[0] == 8 && core_msgs.lp[0] == 0x52,
+               "mask %#lx: got %d messages, wparam %#Ix, lparam %#Ix.\n", masks[i], core_msgs.count, core_msgs.wp[0],
+               core_msgs.lp[0]);
+            ok(!core_take_completion(&key, &apc), "mask %#lx: the packet is still queued.\n", masks[i]);
+
+            core_msgs.count = 0;
+            pNtSetIoCompletion(core_port, 0x19, 0, 0, 0);
+            status = MsgWaitForMultipleObjectsEx(0, NULL, 300, masks[i], 0);
+            ok(status == WAIT_TIMEOUT, "mask %#lx: got %#lx.\n", masks[i], status);
+            ok(core_msgs.count == 1 && core_msgs.hwnd[0] == hwnd && core_msgs.wp[0] == 3 && !core_msgs.lp[0],
+               "mask %#lx: got %d messages, wparam %#Ix, lparam %#Ix.\n", masks[i], core_msgs.count, core_msgs.wp[0],
+               core_msgs.lp[0]);
+            ok(!core_take_completion(&key, &apc), "mask %#lx: the packet is still queued.\n", masks[i]);
+        }
+    }
+
+    /* the wait for the reply of a SendMessage to another thread delivers it too */
+    {
+        struct core_other_thread data = {CreateEventA(NULL, FALSE, FALSE, NULL)};
+        HANDLE thread = CreateThread(NULL, 0, core_other_thread_proc, &data, 0, NULL);
+        static const UINT smto[] = {SMTO_BLOCK, SMTO_NORMAL};
+        DWORD_PTR res;
+        HANDLE late;
+        unsigned int i;
+
+        WaitForSingleObject(data.ready, 5000);
+        core_msgs.count = 0;
+        late = CreateThread(NULL, 0, core_late_completion, (void *)0x61, 0, NULL);
+        SendMessageA(data.hwnd, WM_USER + 1, 0, 0);
+        ok(core_msgs.count == 1 && core_msgs.lp[0] == 0x61 && core_msgs.tid[0] == core_main_tid,
+           "got %d messages, lparam %#Ix.\n", core_msgs.count, core_msgs.lp[0]);
+        ok(!core_take_completion(&key, &apc), "the packet is still queued.\n");
+        WaitForSingleObject(late, 5000);
+        CloseHandle(late);
+
+        /* a packet queued before the call is delivered inside SendMessage and SendMessageTimeout, SMTO_BLOCK included
+         * (measured on Windows 11, x64 and WoW64): (8, apc), or (3, 0) for a zero apc context, and the call still waits
+         * for the reply */
+        for (i = 0; i < ARRAY_SIZE(smto) + 1; i++)
+        {
+            for (apc = 0; apc <= 0x62; apc += 0x62)
+            {
+                while (core_take_completion(&key, &res));
+                core_msgs.count = 0;
+                pNtSetIoCompletion(core_port, 0x1a, apc, 0, 0);
+                if (i < ARRAY_SIZE(smto))
+                {
+                    ret = SendMessageTimeoutA(data.hwnd, WM_USER + 1, 0, 0, smto[i], 5000, &res);
+                    ok(ret, "flags %#x: SendMessageTimeout failed, error %lu.\n", smto[i], GetLastError());
+                }
+                else SendMessageA(data.hwnd, WM_USER + 1, 0, 0);
+                ok(core_msgs.count == 1 && core_msgs.hwnd[0] == hwnd && core_msgs.tid[0] == core_main_tid &&
+                   core_msgs.wp[0] == (apc ? 8 : 3) && (ULONG_PTR)core_msgs.lp[0] == apc,
+                   "%u, apc %#Ix: got %d messages, wparam %#Ix, lparam %#Ix.\n", i, apc, core_msgs.count, core_msgs.wp[0],
+                   core_msgs.lp[0]);
+                ok(!core_take_completion(&key, &res), "%u, apc %#Ix: the packet is still queued.\n", i, apc);
+            }
+        }
+
+        /* message 0x60 posted to a window of another thread: the notification comes first, then the posted copy */
+        core_msgs.count = 0;
+        ret = PostMessageA(data.hwnd, 0x60, 5, 4);
+        ok(ret, "PostMessage failed.\n");
+        for (count = 0; count < 100 && core_msgs.count < 2; count++) Sleep(10);
+        ok(core_msgs.count == 2, "got %d messages.\n", core_msgs.count);
+        if (core_msgs.count == 2)
+        {
+            ok(core_msgs.wp[0] == 5 && core_msgs.wp[1] == 0x80000005, "got wparams %#Ix, %#Ix.\n", core_msgs.wp[0], core_msgs.wp[1]);
+            ok(core_msgs.tid[0] != core_main_tid && core_msgs.tid[1] == core_msgs.tid[0], "got threads %lu, %lu.\n",
+               core_msgs.tid[0], core_msgs.tid[1]);
+        }
+
+        PostMessageA(data.hwnd, WM_QUIT, 0, 0);
+        WaitForSingleObject(thread, 5000);
+        CloseHandle(thread);
+        CloseHandle(data.ready);
+    }
+
+    test_core_port_thread_exit(pInit);
+
+done:
+    DestroyWindow(hwnd);
+    DestroyWindow(hwnd2);
+    UnregisterClassA("CoreMessagingClass", GetModuleHandleA(NULL));
+}
+
 START_TEST(msg)
 {
     char **test_argv;
@@ -22108,4 +22649,5 @@ START_TEST(msg)
            "unexpected error %ld\n", GetLastError());
     }
     DeleteCriticalSection( &sequence_cs );
+    test_core_messaging_completions();
 }

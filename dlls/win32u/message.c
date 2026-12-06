@@ -43,7 +43,10 @@ WINE_DECLARE_DEBUG_CHANNEL(relay);
 
 #define QS_DRIVER       0x80000000
 #define QS_HARDWARE     0x40000000
-#define QS_INTERNAL     (QS_DRIVER | QS_HARDWARE)
+#define QS_COMPLETION   0x20000000
+#define QS_INTERNAL     (QS_DRIVER | QS_HARDWARE | QS_COMPLETION)
+
+static void core_wake_retrieved(void);
 
 static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *)0x7ffe0000;
 
@@ -3318,6 +3321,16 @@ static int peek_message( MSG *msg, const struct peek_message_filter *filter )
             {
                 if (!(flags & PM_NOYIELD) && idle_event) NtSetEvent( idle_event, NULL );
             }
+            /* message 0x60 (measured on Windows 11): removing a posted one first calls the window procedure with the
+             * stored parameters, then returns the message with 0x80000000 set in wparam */
+            if (info.msg.message == 0x0060 && (flags & PM_REMOVE) && info.msg.hwnd)
+            {
+                MSG notify = info.msg;
+
+                if (info.msg.wParam == 1) core_wake_retrieved();
+                NtUserDispatchMessage( &notify );
+                info.msg.wParam |= 0x80000000;
+            }
             *msg = info.msg;
             msg->pt = point_phys_to_win_dpi( info.msg.hwnd, info.msg.pt );
             thread_info->message_pos   = MAKELONG( msg->pt.x, msg->pt.y );
@@ -3491,6 +3504,309 @@ static inline LARGE_INTEGER *get_nt_timeout( LARGE_INTEGER *time, DWORD timeout 
     return time;
 }
 
+/* CoreMessaging completions (NtUserInitThreadCoreMessagingIocp2, measured on Windows 11):
+ * the thread's message queue owns a completion port; a packet on it wakes the message waits of the thread, and the wait
+ * takes one packet off the port and sends message 0x60 to each window that registered with the port: wparam 8 and lparam = the
+ * packet's APC context when that is not zero, wparam 3 and lparam 0 when it is (the key, status and information are not
+ * passed on). No queue status bit is involved. */
+#define WM_CORE_MESSAGING_COMPLETION 0x0060
+
+/* The completion list of the Windows App SDK's CoreMessagingXP (measured on Windows 11, x64 and WoW64, cmxp-timer-probe):
+ * its DispatcherQueueController stores a buffer address in the last slot of the thread's Win32ClientInfo (the 64-bit TEB's,
+ * offset 0x9e8; the 32-bit CoreMessagingXP writes the 64-bit TEB's slot too). While the slot is set, a completion with a zero
+ * APC context is not sent as (3, 0): its key, the address of a record whose first field is a list link, is pushed on a
+ * lock-free LIFO whose head is at offset 8 of the buffer (the record's link gets the old head; offset 0 is not changed).
+ * CoreMessagingXP flushes the list (RtlInterlockedFlushSList) right after its drain and reads what it holds; without the
+ * push its DispatcherQueueTimer never ticks. Under WoW64 the head and the link are 32-bit. Clearing the slot brings the
+ * (3, 0) back. Completions with an APC context still go as (8, apc). */
+static ULONG_PTR core_completion_list(void)
+{
+    return NtCurrentTeb()->Win32ClientInfo[61];
+}
+
+static void push_core_completion_key( ULONG_PTR list, ULONG_PTR key )
+{
+    if (!key) return;
+    if (NtCurrentTeb()->WowTebOffset)
+    {
+        LONG *head = (LONG *)(list + 8), old;
+        LONG *link = (LONG *)key;
+
+        do { old = *head; *link = old; } while (InterlockedCompareExchange( head, (LONG)key, old ) != old);
+    }
+    else
+    {
+        LONG64 *head = (LONG64 *)(list + 8), old;
+        LONG64 *link = (LONG64 *)key;
+
+        do { old = *head; *link = old; } while (InterlockedCompareExchange64( head, (LONG64)key, old ) != old);
+    }
+}
+
+/* Moves the zero-APC completions waiting on the port to the completion list; stops at a packet with an APC context, which is
+ * kept as the pending packet. Returns whether such a packet was found; pushed (optional) says whether a key went on the list. */
+static BOOL drain_core_completions_to_list( ULONG_PTR list, BOOL *pushed )
+{
+    struct user_thread_info *info = get_user_thread_info();
+    LARGE_INTEGER zero = {0};
+    IO_STATUS_BLOCK io;
+    ULONG_PTR key, apc;
+
+    if (pushed) *pushed = FALSE;
+    while (info->core_port && !info->core_pending.valid && !NtRemoveIoCompletion( info->core_port, &key, &apc, &io, &zero ))
+    {
+        if (!info->core_window_count) continue;
+        if (!apc)
+        {
+            push_core_completion_key( list, key );
+            if (pushed) *pushed = TRUE;
+            continue;
+        }
+        info->core_pending.valid = TRUE;
+        info->core_pending.key = key;
+        info->core_pending.apc = apc;
+        info->core_pending.status = io.Status;
+        info->core_pending.information = io.Information;
+        info->core_pending.next = 0;
+        return TRUE;
+    }
+    return info->core_pending.valid;
+}
+
+/* A posted wake (0x60, 1, 0) is being retrieved: the completions that arrived are on the list when the window sees it. */
+static void core_wake_retrieved(void)
+{
+    struct user_thread_info *info = get_user_thread_info();
+    ULONG_PTR list = core_completion_list();
+
+    info->core_wake_posted = FALSE;
+    if (list) drain_core_completions_to_list( list, NULL );
+}
+
+/* Delivers a completion waiting on the thread's port (measured on Windows 11).
+ * A packet with a zero APC context: the first window gets a posted (0x60, 1, 0) (Windows App SDK's threads: the message wait
+ * returns as for input, and the retrieval of the posted message calls the window procedure with (1, 0) and returns it with
+ * 0x80000001; no (3, 0) ever reaches them; plain test windows got (3, 0) in the wait on Windows, not understood).
+ * A packet with an APC context: (8, apc) goes to every registered window in a message wait (which then returns as for input), and
+ * to one window per call of GetQueueStatus, GetMessage and PeekMessage with a filter that names 0x60, the next one each time; the
+ * packet is consumed after the last window. PeekMessage without a filter delivers nothing.
+ * Returns whether a message wait should return as for input. */
+static BOOL deliver_core_completion( BOOL in_wait )
+{
+    struct user_thread_info *info = get_user_thread_info();
+    LARGE_INTEGER zero = {0};
+    ULONG_PTR apc;
+    IO_STATUS_BLOCK io;
+    HWND *windows;
+    UINT i, first, last, count;
+
+    if (!info->core_port) return FALSE;
+    if (!info->core_pending.valid && core_completion_list())
+    {
+        /* with CoreMessagingXP's list (measured): the keys go on the list and the first window gets one posted wake
+         * (0x60, 1, 0) until it is retrieved; the message wait returns for that posted message. Nothing is posted when no
+         * completion arrived (a PeekMessage filter naming 0x60 comes here too). */
+        BOOL pushed, apc_found = drain_core_completions_to_list( core_completion_list(), &pushed );
+
+        if (pushed && info->core_window_count && !info->core_wake_posted && is_window( info->core_windows[0] ))
+        {
+            info->core_wake_posted = TRUE;
+            NtUserPostMessage( info->core_windows[0], WM_CORE_MESSAGING_COMPLETION, 1, 0 );
+        }
+        /* a wait returns for the posted wake (also with a zero timeout) */
+        if (!apc_found) return in_wait && info->core_wake_posted;
+    }
+    if (!info->core_pending.valid)
+    {
+        ULONG_PTR key;
+
+        /* a packet that someone else took in the meantime is not an error */
+        if (NtRemoveIoCompletion( info->core_port, &key, &apc, &io, &zero )) return FALSE;
+        if (!(count = info->core_window_count)) return in_wait && apc;
+        if (!apc)
+        {
+            /* without CoreMessagingXP's list (measured, any wake mask, also in the reply wait of SendMessage and
+             * SendMessageTimeout): (3, 0) is sent to the first window and the wait goes on */
+            if (is_window( info->core_windows[0] ))
+                send_message( info->core_windows[0], WM_CORE_MESSAGING_COMPLETION, 3, 0 );
+            return FALSE;
+        }
+        info->core_pending.valid = TRUE;
+        info->core_pending.key = key;
+        info->core_pending.apc = apc;
+        info->core_pending.status = io.Status;
+        info->core_pending.information = io.Information;
+        info->core_pending.next = 0;
+    }
+
+    apc = info->core_pending.apc;
+    count = info->core_window_count;
+    first = info->core_pending.next;
+    last = in_wait ? count : min( first + 1, count );
+    info->core_pending.next = last;
+    if (last >= count) info->core_pending.valid = FALSE;
+    if (first >= count || !(windows = malloc( count * sizeof(*windows) ))) return in_wait;
+    /* the window procedures may register or destroy windows: work on a copy */
+    memcpy( windows, info->core_windows, count * sizeof(*windows) );
+    for (i = first; i < last; i++)
+        if (is_window( windows[i] )) send_message( windows[i], WM_CORE_MESSAGING_COMPLETION, 8, apc );
+    free( windows );
+    return in_wait;
+}
+
+static BOOL dispatch_core_completion(void)
+{
+    return deliver_core_completion( TRUE );
+}
+
+void deliver_pending_core_completion(void)
+{
+    deliver_core_completion( FALSE );
+}
+void core_messaging_window_destroyed( HWND hwnd )
+{
+    struct user_thread_info *info = get_user_thread_info();
+    UINT i;
+
+    for (i = 0; i < info->core_window_count; i++)
+    {
+        if (info->core_windows[i] != hwnd) continue;
+        memmove( &info->core_windows[i], &info->core_windows[i + 1],
+                 (info->core_window_count - i - 1) * sizeof(*info->core_windows) );
+        info->core_window_count--;
+        break;
+    }
+}
+
+void cleanup_core_messaging(void)
+{
+    struct user_thread_info *info = get_user_thread_info();
+
+    info->core_port = 0;  /* the server closes the port's handle with the thread's queue */
+    free( info->core_windows );
+    info->core_windows = NULL;
+    info->core_window_count = 0;
+    info->core_pending.valid = FALSE;
+    info->core_wake_posted = FALSE;
+}
+
+/***********************************************************************
+ *           NtUserInitThreadCoreMessagingIocp2   (win32u.@)
+ *
+ * Registers a window of the calling thread with the thread's CoreMessaging completion port and returns the handle of
+ * the port (created by the first call). *existing is 0 for the call that created it and 1 for later calls; a window
+ * that is registered already is refused and *existing is left alone.
+ */
+HANDLE WINAPI NtUserInitThreadCoreMessagingIocp2( HWND hwnd, ULONG *existing )
+{
+    struct user_thread_info *info = get_user_thread_info();
+    BOOL created = FALSE;
+    HWND *windows;
+    NTSTATUS status;
+    HANDLE port = 0;
+    UINT i;
+
+    TRACE( "hwnd %p, existing %p\n", hwnd, existing );
+
+    if (!hwnd || !is_current_thread_window( hwnd ))
+    {
+        RtlSetLastWin32Error( ERROR_INVALID_WINDOW_HANDLE );
+        return 0;
+    }
+    for (i = 0; i < info->core_window_count; i++)
+    {
+        if (info->core_windows[i] != hwnd) continue;
+        RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );  /* measured: a window registers once */
+        return 0;
+    }
+    if (info->core_window_count >= 2)  /* measured: a thread registers at most two windows */
+    {
+        RtlSetLastWin32Error( ERROR_ALREADY_INITIALIZED );
+        return 0;
+    }
+
+    if (!(windows = realloc( info->core_windows, (info->core_window_count + 1) * sizeof(*windows) )))
+    {
+        RtlSetLastWin32Error( ERROR_NOT_ENOUGH_MEMORY );
+        return 0;
+    }
+    info->core_windows = windows;
+
+    if (!info->core_port)
+    {
+        /* the server creates the port for the queue; the handle is protected from close and goes with the queue */
+        SERVER_START_REQ( create_queue_completion )
+        {
+            if (!(status = wine_server_call( req ))) port = wine_server_ptr_handle( reply->handle );
+        }
+        SERVER_END_REQ;
+        if (status)
+        {
+            RtlSetLastWin32Error( RtlNtStatusToDosError( status ));
+            return 0;
+        }
+        info->core_port = port;
+        created = TRUE;
+    }
+
+    info->core_windows[info->core_window_count++] = hwnd;
+    if (existing) *existing = !created;
+    return info->core_port;
+}
+
+/***********************************************************************
+ *           NtUserDrainThreadCoreMessagingCompletions2   (win32u.@)
+ *
+ * Delivers queued completions while it runs, as messages 0x60 sent to windows (measured on Windows 11, drain5-probe and the
+ * user32 msg test): every packet with a zero APC context, (3, 0) to the given window for each; a packet with an APC context
+ * goes as (8, apc) to every registered window and ends the call (one such packet per call). CoreMessagingXP's dispatcher
+ * re-associates its wait packets and drains right away, so a packet on an object that is already signaled (its
+ * DispatcherQueueTimer after a Start) is seen in that drain. With CoreMessagingXP's completion list in the TEB (see
+ * core_completion_list) the zero-APC packets are pushed on the list instead of being sent.
+ * The call takes the window only: 32-bit callers pass one argument (the callee pops 4 bytes, measured); x64 callers leave
+ * other values in the argument registers, which are not used.
+ */
+ULONG WINAPI NtUserDrainThreadCoreMessagingCompletions2( HWND hwnd )
+{
+    struct user_thread_info *info = get_user_thread_info();
+    LARGE_INTEGER zero = {0};
+    IO_STATUS_BLOCK io;
+    ULONG_PTR key, apc, list;
+    HWND target;
+
+    TRACE( "hwnd %p\n", hwnd );
+
+    if (!hwnd) return 0;
+    if (info->core_pending.valid)  /* the rest of a packet a wait started on */
+    {
+        deliver_core_completion( TRUE );
+        return 1;
+    }
+    if ((list = core_completion_list()))
+    {
+        if (drain_core_completions_to_list( list, NULL )) deliver_core_completion( TRUE );
+        return 1;
+    }
+    while (info->core_port && !NtRemoveIoCompletion( info->core_port, &key, &apc, &io, &zero ))
+    {
+        if (!info->core_window_count) continue;
+        if (apc)
+        {
+            info->core_pending.valid = TRUE;
+            info->core_pending.key = key;
+            info->core_pending.apc = apc;
+            info->core_pending.status = io.Status;
+            info->core_pending.information = io.Information;
+            info->core_pending.next = 0;
+            deliver_core_completion( TRUE );
+            break;
+        }
+        target = is_current_thread_window( hwnd ) ? hwnd : info->core_windows[0];
+        if (is_window( target )) send_message( target, WM_CORE_MESSAGING_COMPLETION, 3, 0 );
+    }
+    return 1;
+}
+
 /* wait for message or signaled handle */
 static DWORD wait_message( DWORD count, const HANDLE *handles, DWORD timeout, DWORD wake_mask, DWORD changed_mask, DWORD flags )
 {
@@ -3508,31 +3824,46 @@ static DWORD wait_message( DWORD count, const HANDLE *handles, DWORD timeout, DW
         abs->QuadPart = now.QuadPart - abs->QuadPart;
     }
 
-    if (!KeUserDispatchCallback( &params.dispatch, sizeof(params), &ret_ptr, &ret_len ) &&
-        ret_len == sizeof(params.locks))
+    for (;;)
     {
-        params.locks = *(DWORD *)ret_ptr;
-        params.restore = TRUE;
+        params.restore = FALSE;
+        if (!KeUserDispatchCallback( &params.dispatch, sizeof(params), &ret_ptr, &ret_len ) &&
+            ret_len == sizeof(params.locks))
+        {
+            params.locks = *(DWORD *)ret_ptr;
+            params.restore = TRUE;
+        }
+
+        process_driver_events( QS_ALLINPUT, wake_mask, changed_mask );
+        if (!(changed_mask & QS_SMRESULT) && (event = get_user_thread_info()->idle_event)) NtSetEvent( event, NULL );
+
+        if (get_user_thread_info()->core_pending.valid) ret = count - 1;   /* a CoreMessaging packet that some windows have not seen */
+        else do ret = NtWaitForMultipleObjects( count, handles, type, !!(flags & MWMO_ALERTABLE), abs );
+        while (ret == count - 1 && !process_driver_events( QS_ALLINPUT, wake_mask, changed_mask ) &&
+               !check_internal_bits( QS_COMPLETION ));
+
+        if (HIWORD(ret)) /* is it an error code? */
+        {
+            RtlSetLastWin32Error( RtlNtStatusToDosError(ret) );
+            ret = WAIT_FAILED;
+        }
+
+        if (ret == WAIT_TIMEOUT && !count && !timeout) NtYieldExecution();
+        if (ret == count - 1) get_user_thread_info()->last_driver_time = get_driver_check_time();
+
+        KeUserDispatchCallback( &params.dispatch, sizeof(params), &ret_ptr, &ret_len );
+
+        /* a CoreMessaging completion woke the queue: deliver it now that the user locks are back; a completion that
+         * does not count as input (zero APC context) lets the wait go on until its deadline */
+        if (ret != count - 1 || !(check_internal_bits( QS_COMPLETION ) || get_user_thread_info()->core_pending.valid) ||
+            dispatch_core_completion())
+            return ret;
+        if (abs)
+        {
+            NtQuerySystemTime( &now );
+            if (now.QuadPart >= abs->QuadPart) return WAIT_TIMEOUT;
+        }
     }
-
-    process_driver_events( QS_ALLINPUT, wake_mask, changed_mask );
-    if (!(changed_mask & QS_SMRESULT) && (event = get_user_thread_info()->idle_event)) NtSetEvent( event, NULL );
-
-    do ret = NtWaitForMultipleObjects( count, handles, type, !!(flags & MWMO_ALERTABLE), abs );
-    while (ret == count - 1 && !process_driver_events( QS_ALLINPUT, wake_mask, changed_mask ));
-
-    if (HIWORD(ret)) /* is it an error code? */
-    {
-        RtlSetLastWin32Error( RtlNtStatusToDosError(ret) );
-        ret = WAIT_FAILED;
-    }
-
-    if (ret == WAIT_TIMEOUT && !count && !timeout) NtYieldExecution();
-    if (ret == count - 1) get_user_thread_info()->last_driver_time = get_driver_check_time();
-
-    KeUserDispatchCallback( &params.dispatch, sizeof(params), &ret_ptr, &ret_len );
-
-    return ret;
 }
 
 /***********************************************************************
@@ -3671,6 +4002,9 @@ BOOL WINAPI NtUserPeekMessage( MSG *msg_out, HWND hwnd, UINT first, UINT last, U
     user_check_not_lock();
     check_for_driver_events();
 
+    if ((first || last) && first <= WM_CORE_MESSAGING_COMPLETION && last >= WM_CORE_MESSAGING_COMPLETION)
+        deliver_pending_core_completion();
+
     if ((ret = peek_message( &msg, &filter )) <= 0)
     {
         if (!ret)
@@ -3720,6 +4054,7 @@ BOOL WINAPI NtUserGetMessage( MSG *msg, HWND hwnd, UINT first, UINT last )
 
     user_check_not_lock();
     check_for_driver_events();
+    deliver_pending_core_completion();
 
     if (first || last)
     {
@@ -4808,6 +5143,16 @@ static BOOL send_message_callback( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lp
     info.params   = NULL;
 
     return process_message( &info, NULL, ansi );
+}
+
+/* a message sent to a window with no result wanted: for a window of the current thread it is queued as a sent message
+ * (QS_SENDMESSAGE) and reaches the window procedure inside the next message retrieval, like SendMessageCallback with
+ * a NULL callback and data 1 */
+BOOL send_deferred_message( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
+{
+    struct send_message_callback_params params = { .callback = NULL, .data = 1 };
+
+    return send_message_callback( hwnd, msg, wparam, lparam, &params, FALSE );
 }
 
 /***********************************************************************

@@ -48,7 +48,8 @@
 
 #define QS_DRIVER       0x80000000
 #define QS_HARDWARE     0x40000000
-#define QS_INTERNAL     (QS_DRIVER | QS_HARDWARE)
+#define QS_COMPLETION   0x20000000  /* the linked completion port has packets (set_queue_completion) */
+#define QS_INTERNAL     (QS_DRIVER | QS_HARDWARE | QS_COMPLETION)
 
 #define WM_NCMOUSEFIRST WM_NCMOUSEMOVE
 #define WM_NCMOUSELAST  (WM_NCMOUSEFIRST+(WM_MOUSELAST-WM_MOUSEFIRST))
@@ -148,6 +149,9 @@ struct msg_queue
     struct hook_table     *hooks;           /* hook table */
     int                    keystate_lock;   /* owns an input keystate lock */
     queue_shm_t           *shared;          /* queue in session shared memory */
+    struct completion     *completion;      /* completion port of the queue (create_queue_completion), or NULL */
+    struct process        *completion_process; /* process that holds the port's handle */
+    obj_handle_t           completion_handle;  /* the port's handle in that process */
 };
 
 struct hotkey
@@ -287,6 +291,9 @@ static struct msg_queue *create_msg_queue( struct thread *thread, struct thread_
         queue->timeout         = NULL;
         queue->input           = (struct thread_input *)grab_object( input );
         queue->hooks           = NULL;
+        queue->completion      = NULL;
+        queue->completion_process = NULL;
+        queue->completion_handle  = 0;
         queue->keystate_lock   = 0;
         list_init( &queue->send_result );
         list_init( &queue->callback_result );
@@ -326,11 +333,28 @@ error:
     return NULL;
 }
 
+/* unlink the queue's completion port and close the handle the server made for it, if the process's handle still refers
+ * to the port */
+static void free_queue_completion( struct msg_queue *queue )
+{
+    if (!queue->completion) return;
+    unlink_completion_queue( queue->completion );
+    close_owned_protected_handle( queue->completion_process, queue->completion_handle, queue->completion );
+    release_object( queue->completion_process );
+    release_object( queue->completion );
+    queue->completion = NULL;
+    queue->completion_process = NULL;
+    queue->completion_handle = 0;
+}
+
 /* free the message queue of a thread at thread exit */
 void free_msg_queue( struct thread *thread )
 {
     remove_thread_hooks( thread );
     if (!thread->queue) return;
+    /* the port's handle goes when its thread exits, TerminateThread included (measured on Windows 11, x64 and WoW64),
+     * although win32u's handle to the queue keeps the queue itself until process exit */
+    free_queue_completion( thread->queue );
     release_object( thread->queue );
     thread->queue = NULL;
 }
@@ -800,6 +824,13 @@ static inline struct msg_queue *get_current_queue(void)
     struct msg_queue *queue = current->queue;
     if (!queue) queue = create_msg_queue( current, NULL );
     return queue;
+}
+
+/* wake the owner of the queue while its linked completion port has packets (no visible QS_* bit) */
+void queue_completion_wake( struct msg_queue *queue, int signaled )
+{
+    if (signaled) set_queue_bits( queue, QS_COMPLETION );
+    else clear_queue_bits( queue, QS_COMPLETION );
 }
 
 /* get a (pseudo-)unique id to tag hardware messages */
@@ -1336,6 +1367,7 @@ static void msg_queue_destroy( struct object *obj )
     }
     SHARED_WRITE_END;
     if (queue->keystate_lock) unlock_input_keystate( queue->input );
+    free_queue_completion( queue );  /* normally done at thread exit already */
     release_object( queue->input );
     if (queue->hooks) release_object( queue->hooks );
     if (queue->fd) release_object( queue->fd );
@@ -3113,6 +3145,33 @@ DECL_HANDLER(set_queue_mask)
 
     if (!get_queue_status( queue )) reset_sync( queue->sync );
     else signal_sync( queue->sync );
+}
+
+
+/* create the completion port of the current message queue (CoreMessaging, user32 #2669): an unnamed port that only
+ * this queue owns, and a handle to it with all access, protected from close (measured on Windows 11: CloseHandle fails
+ * with ERROR_INVALID_HANDLE, NtClose with STATUS_HANDLE_NOT_CLOSABLE); the handle is closed with the queue */
+DECL_HANDLER(create_queue_completion)
+{
+    struct msg_queue *queue = get_current_queue();
+    struct completion *completion;
+
+    if (!queue) return;
+    if (queue->completion)  /* one port per queue */
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return;
+    }
+    if (!(completion = create_queue_completion_port())) return;
+    if (!(reply->handle = alloc_owned_protected_handle( current->process, completion, IO_COMPLETION_ALL_ACCESS )))
+    {
+        release_object( completion );
+        return;
+    }
+    link_completion_queue( completion, queue );
+    queue->completion = completion;  /* the queue keeps the reference */
+    queue->completion_process = (struct process *)grab_object( current->process );
+    queue->completion_handle = reply->handle;
 }
 
 

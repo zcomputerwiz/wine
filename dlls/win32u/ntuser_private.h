@@ -139,6 +139,17 @@ struct user_thread_info
     struct opengl_thread_data    *opengl_data;            /* OpenGL private thread data */
     struct list                   known_pointers;         /* list of known pointers */
     BOOL                          gui_thread;             /* made a GUI thread by IsGUIThread(TRUE) */
+    HANDLE                       core_port;              /* completion port owned by the queue (CoreMessaging) */
+    HWND                         *core_windows;           /* windows that get the CoreMessaging completions */
+    UINT                          core_window_count;
+    struct                                                /* a packet with an APC context that some windows have seen */
+    {
+        BOOL                      valid;
+        ULONG_PTR                 key, apc, information;
+        NTSTATUS                  status;
+        UINT                      next;                   /* the next window of core_windows that gets it */
+    } core_pending;
+    BOOL                          core_wake_posted;       /* a posted (0x60, 1, 0) wake has not been retrieved yet */
 };
 
 extern struct user_thread_info *get_user_thread_info(void);

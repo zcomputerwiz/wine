@@ -2710,6 +2710,13 @@ struct process_info
 @END
 
 
+/* Create the completion port of the current message queue: packets on it wake the owner of the queue */
+@REQ(create_queue_completion)
+@REPLY
+    obj_handle_t handle;       /* handle to the port (all access, protected from close; closed with the queue) */
+@END
+
+
 /* Get the current message queue status */
 @REQ(get_queue_status)
     unsigned int clear_bits;   /* should we clear the change bits? */
