@@ -420,6 +420,26 @@ struct handle_table *copy_handle_table( struct process *process, struct process 
     return table;
 }
 
+/* B238: the inherited handles of a new process get what it may hold on protected targets, as a duplicate would
+ * (D1): Windows' open procedure also runs when a handle is inherited. Called once the new process's protection is
+ * set, before it runs. */
+void narrow_inherited_handles( struct process *process )
+{
+    struct handle_table *table = process->handles;
+    struct handle_entry *entry;
+    unsigned int access;
+    int i;
+
+    if (!table) return;
+    for (i = 0, entry = table->entries; i <= table->last; i++, entry++)
+    {
+        if (!entry->ptr || !object_is_protected( entry->ptr )) continue;
+        access = entry->access & ~RESERVED_ALL;
+        protection_duplicate_access( entry->ptr, &access, process, 1 );
+        entry->access = access | (entry->access & RESERVED_ALL);
+    }
+}
+
 /* close a handle and decrement the refcount of the associated object */
 unsigned int close_handle( struct process *process, obj_handle_t handle )
 {

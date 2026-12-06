@@ -1863,6 +1863,8 @@ DECL_HANDLER(new_process)
         process->protection = protection;
         process->pp_creator = (struct process *)grab_object( current->process );
     }
+    /* B238: inherited handles to protected processes and threads get what this process may hold on them */
+    if (req->flags & PROCESS_CREATE_FLAGS_INHERIT_HANDLES) narrow_inherited_handles( process );
 
     process->machine = req->machine;
     process->startup_info = (struct startup_info *)grab_object( info );

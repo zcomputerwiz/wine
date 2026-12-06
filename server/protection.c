@@ -21,8 +21,9 @@
  * WineExplorer docs/PROTECTED_PROCESSES.md (B238), sections 1 and 2; work order WO-2 (P1, the server core).
  *
  * A process's protection is one PS_PROTECTION byte: bits 0-2 the type (0 none, 1 PPL, 2 PP), bit 3 audit, bits 4-7
- * the signer. Protection is checked where access is granted (an open, a creation, a duplication that asks for more),
- * never when a handle is passed on with the same or less access: Windows' handle model.
+ * the signer. Protection is checked where access is granted: an open, a creation, and every duplication and
+ * inheritance, which are judged for the destination process (D1: Windows' open procedure also runs for a
+ * duplicated or inherited handle). A destination that dominates the target keeps the mask.
  *
  * Nothing here makes a process protected in a shipped build: every real protection request is refused with
  * STATUS_INVALID_IMAGE_HASH (577) as B206 did, until image policy and admission exist (P2, P3, P5; WO-9). Only a

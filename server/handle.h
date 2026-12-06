@@ -57,6 +57,7 @@ extern struct handle_table *alloc_handle_table( struct process *process, int cou
 extern struct handle_table *copy_handle_table( struct process *process, struct process *parent,
                                                const obj_handle_t *handles, unsigned int handle_count,
                                                const obj_handle_t *std_handles );
+extern void narrow_inherited_handles( struct process *process );
 extern unsigned int get_handle_table_count( struct process *process);
 void enum_handles_of_type( const struct object_ops *ops,
                            int (*cb)(struct process*, struct object*, void*), void *user );
