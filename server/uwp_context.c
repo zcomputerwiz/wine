@@ -22,6 +22,7 @@
 
 #include <assert.h>
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
@@ -41,20 +42,16 @@
 #include "request.h"
 #include "thread.h"
 #include "uwp_context.h"
+#include "wine/wex_appx_record.h"   /* the record grammar, shared with the app-service broker */
 
 #define CATALOG_DIR      "appx-catalog"     /* the records, in the prefix directory */
 /* the records of the framework packages: the machine's catalog, on drive C: (the users' own cannot publish them) */
 #define MACHINE_CATALOG_DIR "dosdevices/c:/ProgramData/WineExplorer/appx-catalog"
 #define DRIVE_C_DIR      "dosdevices/c:"    /* the packages, anywhere on drive C: */
 #define RECORD_SUFFIX    ".wexappx"
-#define FULL_NAME_MAX    127   /* PACKAGE_FULL_NAME_MAX_LENGTH */
-#define APP_ID_MAX       64
-#define REL_PATH_MAX     512
-#define ENTRY_POINT_MAX  256
-#define APP_SERVICE_NAME_MAX 255
-#define PARAMETER_GROUP_MAX  1024   /* "GroupId=Parameters" of a full-trust process */
-
-static const char record_magic[] = "WEXAPPX 1";
+#define FULL_NAME_MAX    WEX_RECORD_FULL_NAME_MAX
+#define APP_ID_MAX       WEX_RECORD_APP_ID_MAX
+#define REL_PATH_MAX     WEX_RECORD_REL_PATH_MAX
 
 struct uwp_context
 {
@@ -65,72 +62,6 @@ struct uwp_context
     data_size_t              total;     /* size of the strings that follow */
     /* WCHAR data[] */
 };
-
-struct field
-{
-    const WCHAR *str;
-    size_t       len;   /* in characters */
-};
-
-static int is_name_char( WCHAR ch )
-{
-    return (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
-           ch == '.' || ch == '-';
-}
-
-static WCHAR to_lower( WCHAR ch )
-{
-    return (ch >= 'A' && ch <= 'Z') ? ch + 'a' - 'A' : ch;
-}
-
-/* compare a counted string with an ASCII string, ignoring ASCII case */
-static int equal_ascii( const WCHAR *str, size_t len, const char *ascii, size_t ascii_len )
-{
-    size_t i;
-
-    if (len != ascii_len) return 0;
-    for (i = 0; i < len; i++) if (to_lower( str[i] ) != to_lower( (unsigned char)ascii[i] )) return 0;
-    return 1;
-}
-
-static int equal_field( const struct field *a, const struct field *b )
-{
-    size_t i;
-
-    if (a->len != b->len) return 0;
-    for (i = 0; i < a->len; i++) if (to_lower( a->str[i] ) != to_lower( b->str[i] )) return 0;
-    return 1;
-}
-
-/* is this field exactly the given keyword? */
-static int is_keyword( const struct field *field, const char *keyword )
-{
-    size_t i, len = strlen( keyword );
-
-    if (field->len != len) return 0;
-    for (i = 0; i < len; i++) if (field->str[i] != (unsigned char)keyword[i]) return 0;
-    return 1;
-}
-
-/* a line kind reserved for later additions ("x-" and a name): readers ignore it */
-static int is_reserved_keyword( const struct field *field )
-{
-    return field->len > 2 && field->str[0] == 'x' && field->str[1] == '-';
-}
-
-/* a parameter group of a full-trust process: "GroupId=Parameters" with a group id that is not empty */
-static int valid_parameter_group( const struct field *group )
-{
-    size_t i;
-
-    if (group->len > PARAMETER_GROUP_MAX) return 0;
-    for (i = 0; i < group->len; i++)
-    {
-        if (group->str[i] == '=') return i > 0;
-        if (!is_name_char( group->str[i] )) return 0;
-    }
-    return 0;
-}
 
 /* a package full name is Name_Version_Architecture_ResourceId_PublisherId; return the length of the name
  * and the offset of the publisher id, or 0 when it is not one */
@@ -146,7 +77,7 @@ static int split_full_name( const char *name, size_t len, size_t *name_len, size
             if (!count++) first = i;
             last = i;
         }
-        else if (!is_name_char( (unsigned char)name[i] )) return 0;
+        else if (!wex_record_name_char( (unsigned char)name[i] )) return 0;
     }
     if (count != 4 || !first || last + 1 == len || name[0] == '.') return 0;
     *name_len = first;
@@ -154,88 +85,24 @@ static int split_full_name( const char *name, size_t len, size_t *name_len, size
     return 1;
 }
 
-/* a relative path inside the package: components separated by single backslashes, none of them "." or "..",
- * no drive, stream or device syntax */
-static int valid_relative_path( const struct field *path )
-{
-    size_t i, start = 0;
-
-    if (!path->len || path->len > REL_PATH_MAX) return 0;
-    for (i = 0; i <= path->len; i++)
-    {
-        WCHAR ch = i < path->len ? path->str[i] : '\\';
-
-        if (ch == '\\')
-        {
-            size_t n = i - start;
-
-            if (!n) return 0;
-            if (path->str[start] == '.' && (n == 1 || (n == 2 && path->str[start + 1] == '.'))) return 0;
-            if (path->str[i - 1] == '.' || path->str[i - 1] == ' ') return 0;
-            start = i + 1;
-        }
-        else if (ch < 0x20 || ch > 0x7e || ch == '/' || ch == ':' || ch == '"' || ch == '<' || ch == '>' ||
-                 ch == '|' || ch == '?' || ch == '*')
-            return 0;
-    }
-    return 1;
-}
-
-static int valid_class_id( const struct field *id )
-{
-    size_t i;
-
-    if (!id->len || id->len > 255) return 0;
-    for (i = 0; i < id->len; i++) if (!is_name_char( id->str[i] ) && id->str[i] != '_') return 0;
-    return 1;
-}
-
-static int valid_app_id( const struct field *id )
-{
-    size_t i;
-
-    if (!id->len || id->len > APP_ID_MAX) return 0;
-    for (i = 0; i < id->len; i++) if (!is_name_char( id->str[i] ) || id->str[i] == '-') return 0;
-    return 1;
-}
-
-/* split the next line of a record into its tab separated fields; returns the number of fields, 0 at the
- * end and -1 on a malformed line */
-static int next_line( const WCHAR **pos, const WCHAR *end, struct field fields[4] )
-{
-    const WCHAR *p = *pos, *start = p;
-    int count = 0;
-
-    if (p == end) return 0;
-    for (;; p++)
-    {
-        if (p == end) return -1;  /* the last line has no line feed */
-        if (*p == '\t' || *p == '\n')
-        {
-            if (count == 4) return -1;
-            fields[count].str = start;
-            fields[count].len = p - start;
-            count++;
-            start = p + 1;
-            if (*p == '\n') break;
-        }
-        else if (*p < 0x20 || *p > 0x7e) return -1;
-    }
-    *pos = p + 1;
-    return count;
-}
-
-/* open a regular file below a directory of the prefix; a symbolic link in the last component is refused */
+/* Open a regular file below a directory of the prefix; a symbolic link in the last component is refused. -1 with
+ * errno set on failure: ENOENT or ENOTDIR when nothing is there, anything else (ELOOP for a link, EACCES, EINVAL for
+ * a directory or another file type) when something is there that cannot be read as a file. */
 static int open_prefix_file( const char *dir, const char *name, struct stat *st )
 {
     char path[sizeof(DRIVE_C_DIR) + FULL_NAME_MAX + 2 * REL_PATH_MAX + 16];
     int fd;
 
-    if ((unsigned int)snprintf( path, sizeof(path), "%s/%s", dir, name ) >= sizeof(path)) return -1;
+    if ((unsigned int)snprintf( path, sizeof(path), "%s/%s", dir, name ) >= sizeof(path))
+    {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
     if ((fd = openat( config_dir_fd, path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC )) == -1) return -1;
     if (fstat( fd, st ) || !S_ISREG( st->st_mode ))
     {
         close( fd );
+        errno = EINVAL;
         return -1;
     }
     return fd;
@@ -253,7 +120,9 @@ static WCHAR *read_record( const char *catalog, const char *full_name, size_t *r
     snprintf( name, sizeof(name), "%s%s", full_name, RECORD_SUFFIX );
     if ((fd = open_prefix_file( catalog, name, &st )) == -1)
     {
-        set_error( STATUS_NOT_FOUND );
+        /* only a record that is not there is "not installed"; one that is there but cannot be read as a file (a
+         * link, a directory, no access) is corrupt, so that a dependency fails closed (review N2) */
+        set_error( errno == ENOENT || errno == ENOTDIR ? STATUS_NOT_FOUND : STATUS_FILE_CORRUPT_ERROR );
         return NULL;
     }
     if (st.st_size <= 0 || st.st_size > UWP_RECORD_MAX_BYTES || (st.st_size & 1))
@@ -286,7 +155,7 @@ static WCHAR *read_record( const char *catalog, const char *full_name, size_t *r
 }
 
 /* find the one published package of a family; returns the length of its full name, 0 with the error set */
-static size_t find_package( const char *catalog, const struct field *family, char full_name[FULL_NAME_MAX + 1] )
+static size_t find_package( const char *catalog, const struct wex_record_field *family, char full_name[FULL_NAME_MAX + 1] )
 {
     const size_t suffix_len = sizeof(RECORD_SUFFIX) - 1;
     struct dirent *de;
@@ -311,9 +180,9 @@ static size_t find_package( const char *catalog, const struct field *family, cha
         /* the family name is Name_PublisherId */
         if (family->len != name_len + 1 + len - publisher) continue;
         for (i = 0; i < name_len; i++)
-            if (to_lower( family->str[i] ) != to_lower( (unsigned char)de->d_name[i] )) break;
+            if (wex_record_lower( family->str[i] ) != wex_record_lower( (unsigned char)de->d_name[i] )) break;
         if (i < name_len || family->str[name_len] != '_') continue;
-        if (!equal_ascii( family->str + name_len + 1, len - publisher, de->d_name + publisher, len - publisher ))
+        if (!wex_record_equal_ascii( family->str + name_len + 1, len - publisher, de->d_name + publisher, len - publisher ))
             continue;
         if (found)  /* two packages of the family: the main package is not known */
         {
@@ -337,33 +206,40 @@ static void append_ascii( WCHAR **pos, const char *str, size_t len )
     for (i = 0; i < len; i++) *(*pos)++ = (unsigned char)str[i];
 }
 
-static void append_field( WCHAR **pos, const struct field *field )
+static void append_field( WCHAR **pos, const struct wex_record_field *field )
 {
     memcpy( *pos, field->str, field->len * sizeof(WCHAR) );
     *pos += field->len;
 }
 
-/* the package directory of a record: a path on drive C: whose last component is the package full name */
-static int valid_root( const struct field *root, const char *full_name, size_t full_len, struct field *root_rel )
+/* a package full name (ASCII) as a record field, in buffer */
+static struct wex_record_field full_name_field( const char *full_name, size_t full_len, WCHAR buffer[FULL_NAME_MAX] )
 {
-    if (root->len < 3 + full_len || to_lower( root->str[0] ) != 'c' || root->str[1] != ':' || root->str[2] != '\\')
-        return 0;
-    root_rel->str = root->str + 3;
-    root_rel->len = root->len - 3;
-    return valid_relative_path( root_rel ) &&
-           !(root_rel->len > full_len && root_rel->str[root_rel->len - full_len - 1] != '\\') &&
-           equal_ascii( root_rel->str + root_rel->len - full_len, full_len, full_name, full_len );
+    struct wex_record_field field = { buffer, full_len };
+    size_t i;
+
+    for (i = 0; i < full_len; i++) buffer[i] = (unsigned char)full_name[i];
+    return field;
+}
+
+/* the package directory of a record: a path on drive C: whose last component is the package full name */
+static int valid_root( const struct wex_record_field *root, const char *full_name, size_t full_len, struct wex_record_field *root_rel )
+{
+    WCHAR buffer[FULL_NAME_MAX];
+    struct wex_record_field name = full_name_field( full_name, full_len, buffer );
+
+    return wex_record_valid_root( root, &name, root_rel );
 }
 
 /* does the record hold a class line for this class? */
-static int record_has_class( const WCHAR *text, size_t len, const struct field *id )
+static int record_has_class( const WCHAR *text, size_t len, const struct wex_record_field *id )
 {
     const WCHAR *pos = text, *end = text + len;
-    struct field fields[4];
+    struct wex_record_field fields[4];
     int ret;
 
-    while ((ret = next_line( &pos, end, fields )) > 0)
-        if (ret == 3 && is_keyword( &fields[0], "class" ) && equal_field( &fields[1], id )) return 1;
+    while ((ret = wex_record_next_line( &pos, end, fields )) > 0)
+        if (ret == 3 && wex_record_is_keyword( &fields[0], "class" ) && wex_record_equal_field( &fields[1], id )) return 1;
     return 0;
 }
 
@@ -376,7 +252,7 @@ static size_t wide_len( const WCHAR *str )
 }
 
 /* does a class table (class, NUL, path, NUL, ...) hold this class? */
-static int table_has_class( const WCHAR *table, size_t count, const struct field *id )
+static int table_has_class( const WCHAR *table, size_t count, const struct wex_record_field *id )
 {
     const WCHAR *ptr = table, *end = table + count;
 
@@ -399,27 +275,27 @@ static int append_framework_classes( WCHAR **table, size_t *used, size_t *capaci
                                      const WCHAR *text, size_t text_len )
 {
     const WCHAR *pos = text, *end = text + text_len, *scan;
-    struct field fields[4], root, root_rel;
+    struct wex_record_field fields[4], root, root_rel;
     int ret, framework = 0;
     size_t start = *used;
 
-    if (next_line( &pos, end, fields ) != 1 ||
-        !equal_ascii( fields[0].str, fields[0].len, record_magic, sizeof(record_magic) - 1 )) return 0;
-    if (next_line( &pos, end, fields ) != 2 || !is_keyword( &fields[0], "root" )) return 0;
+    if (wex_record_next_line( &pos, end, fields ) != 1 ||
+        !wex_record_equal_ascii( fields[0].str, fields[0].len, WEX_RECORD_MAGIC, sizeof(WEX_RECORD_MAGIC) - 1 )) return 0;
+    if (wex_record_next_line( &pos, end, fields ) != 2 || !wex_record_is_keyword( &fields[0], "root" )) return 0;
     root = fields[1];
     if (!valid_root( &root, full_name, full_len, &root_rel )) return 0;
 
     /* a record counts as a framework only by its own "framework 1" line; the classes of any other package stay out */
-    for (scan = pos; (ret = next_line( &scan, end, fields )) > 0;)
-        if (is_keyword( &fields[0], "framework" ) && ret == 2 && fields[1].len == 1 && fields[1].str[0] == '1') framework = 1;
+    for (scan = pos; (ret = wex_record_next_line( &scan, end, fields )) > 0;)
+        if (wex_record_is_keyword( &fields[0], "framework" ) && ret == 2 && fields[1].len == 1 && fields[1].str[0] == '1') framework = 1;
     if (ret < 0 || !framework) return 0;
 
-    while ((ret = next_line( &pos, end, fields )) > 0)
+    while ((ret = wex_record_next_line( &pos, end, fields )) > 0)
     {
         size_t need;
 
-        if (!is_keyword( &fields[0], "class" )) continue;
-        if (ret != 3 || !valid_class_id( &fields[1] ) || !valid_relative_path( &fields[2] )) goto fail;
+        if (!wex_record_is_keyword( &fields[0], "class" )) continue;
+        if (ret != 3 || !wex_record_valid_class_id( &fields[1] ) || !wex_record_valid_relative_path( &fields[2] )) goto fail;
         if (record_has_class( own, own_len, &fields[1] ) || table_has_class( *table, *used, &fields[1] )) continue;
         need = fields[1].len + 1 + root.len + 1 + fields[2].len + 1;
         if ((*used + need) * sizeof(WCHAR) > limit) goto fail;
@@ -451,26 +327,33 @@ fail:
 }
 
 /* The classes of the packages that a record depends on (its "dependency" lines), as a class table in a new buffer
- * (*count in characters), or NULL. A dependency that is missing or not usable is left out; the package then
- * starts without its classes. */
-static WCHAR *dependency_classes( const WCHAR *text, size_t text_len, size_t own_bytes, size_t *count )
+ * (*ret_table, *count in characters; NULL when there are none). A dependency that is not installed, is not a
+ * framework, or whose classes do not fit is left out; the package then starts without its classes. A dependency's
+ * record that is installed but cannot be read, or fails wex_record_check, fails the whole context: the status is
+ * returned (STATUS_FILE_CORRUPT_ERROR for a bad record), never a context without that framework. */
+static unsigned int dependency_classes( const WCHAR *text, size_t text_len, size_t own_bytes, WCHAR **ret_table,
+                                        size_t *count )
 {
     const WCHAR *pos = text, *end = text + text_len;
-    struct field fields[4];
+    struct wex_record_field fields[4];
     WCHAR *table = NULL;
     size_t used = 0, capacity = 0;
+    unsigned int status;
     int ret, deps = 0;
 
+    *ret_table = NULL;
     *count = 0;
-    next_line( &pos, end, fields );   /* the magic line and the root line were checked */
-    next_line( &pos, end, fields );
-    while ((ret = next_line( &pos, end, fields )) > 0)
+    wex_record_next_line( &pos, end, fields );   /* the magic line and the root line were checked */
+    wex_record_next_line( &pos, end, fields );
+    while ((ret = wex_record_next_line( &pos, end, fields )) > 0)
     {
         char name[FULL_NAME_MAX + 1];
+        WCHAR name_buffer[FULL_NAME_MAX];
+        struct wex_record_field dep_name, dep_root, dep_root_rel;
         size_t i, name_len, publisher, dep_len;
         WCHAR *dep_text;
 
-        if (!is_keyword( &fields[0], "dependency" ) || ret != 2) continue;
+        if (!wex_record_is_keyword( &fields[0], "dependency" ) || ret != 2) continue;
         if (++deps > UWP_MAX_DEPENDENCIES) break;
         if (!fields[1].len || fields[1].len > FULL_NAME_MAX) continue;
         for (i = 0; i < fields[1].len; i++) name[i] = (char)fields[1].str[i];
@@ -478,8 +361,17 @@ static WCHAR *dependency_classes( const WCHAR *text, size_t text_len, size_t own
         if (!split_full_name( name, fields[1].len, &name_len, &publisher )) continue;
         if (!(dep_text = read_record( MACHINE_CATALOG_DIR, name, &dep_len )))
         {
+            if ((status = get_error()) != STATUS_NOT_FOUND) goto fail;
             clear_error();
             continue;
+        }
+        /* the same whole-record check as the package's own record (about 20 KB of stack; the server's is ample) */
+        dep_name = full_name_field( name, fields[1].len, name_buffer );
+        if (!wex_record_check( dep_text, dep_len, &dep_name, &dep_root, &dep_root_rel ))
+        {
+            free( dep_text );
+            status = STATUS_FILE_CORRUPT_ERROR;
+            goto fail;
         }
         append_framework_classes( &table, &used, &capacity, UWP_CLASSES_MAX_BYTES - own_bytes, name, fields[1].len,
                                   text, text_len, dep_text, dep_len );
@@ -488,21 +380,29 @@ static WCHAR *dependency_classes( const WCHAR *text, size_t text_len, size_t own
     if (!used)
     {
         free( table );
-        return NULL;
+        return STATUS_SUCCESS;
     }
+    *ret_table = table;
     *count = used;
-    return table;
+    return STATUS_SUCCESS;
+
+fail:
+    free( table );
+    return status;
 }
 
 struct uwp_context *uwp_context_from_aumid( const WCHAR *aumid, data_size_t len )
 {
     char full_name[FULL_NAME_MAX + 1], exe_path[2 * REL_PATH_MAX + 2];
     const char *catalog;
-    struct field family, app_id, fields[4], app = { NULL, 0 }, exe = { NULL, 0 }, entry = { NULL, 0 }, root, root_rel;
+    struct wex_record_field family, app_id, fields[4], app = { NULL, 0 }, exe = { NULL, 0 }, entry = { NULL, 0 }, root, root_rel,
+                            name_field;
+    WCHAR name_buffer[FULL_NAME_MAX];
     const WCHAR *pos, *end;
     struct uwp_context *ctx = NULL;
     size_t i, count = len / sizeof(WCHAR), full_len, name_len, publisher, text_len, classes = 0, dep_count;
     WCHAR *text, *out, *dep_classes;
+    unsigned int dep_status;
     struct stat st;
     int fd, ret;
 
@@ -514,8 +414,8 @@ struct uwp_context *uwp_context_from_aumid( const WCHAR *aumid, data_size_t len 
     family.len = i;
     app_id.str = aumid + i + 1;
     app_id.len = count - i - 1;
-    if (!family.len || !valid_app_id( &app_id )) goto invalid;
-    for (i = 0; i < family.len; i++) if (!is_name_char( family.str[i] ) && family.str[i] != '_') goto invalid;
+    if (!family.len || !wex_record_valid_app_id( &app_id )) goto invalid;
+    for (i = 0; i < family.len; i++) if (!wex_record_name_char( family.str[i] ) && family.str[i] != '_') goto invalid;
 
     /* the user's own packages first, then those installed for every user (the machine catalog, which only an
      * administrator writes; the files of such a package are in C:\Program Files\WindowsApps) */
@@ -530,60 +430,28 @@ struct uwp_context *uwp_context_from_aumid( const WCHAR *aumid, data_size_t len 
     if (!split_full_name( full_name, full_len, &name_len, &publisher )) goto invalid;
     if (!(text = read_record( catalog, full_name, &text_len ))) return NULL;
 
-    /* A record that cannot be read completely is an error: it never counts as "no package". */
+    /* A record that cannot be read completely is an error: it never counts as "no package". The whole record is
+     * checked first (wex_appx_record.h: every line, then the declarations' agreement), so a record with any bad line
+     * is corrupt for every application in it. */
+    name_field = full_name_field( full_name, full_len, name_buffer );
+    if (!wex_record_check( text, text_len, &name_field, &root, &root_rel )) goto corrupt;
+
     pos = text;
     end = text + text_len;
-    if (next_line( &pos, end, fields ) != 1 ||
-        !equal_ascii( fields[0].str, fields[0].len, record_magic, sizeof(record_magic) - 1 ))
-        goto corrupt;
-
-    /* the package directory: a path on drive C: whose last component is the package full name */
-    if (next_line( &pos, end, fields ) != 2 || !is_keyword( &fields[0], "root" )) goto corrupt;
-    root = fields[1];
-    if (!valid_root( &root, full_name, full_len, &root_rel )) goto corrupt;
-
-    while ((ret = next_line( &pos, end, fields )))
+    wex_record_next_line( &pos, end, fields );   /* the magic */
+    wex_record_next_line( &pos, end, fields );   /* the root */
+    while ((ret = wex_record_next_line( &pos, end, fields )) > 0)
     {
-        /* the publisher and the dependencies are information for the package APIs of kernelbase */
-        if (is_keyword( &fields[0], "publisher" ) || is_keyword( &fields[0], "dependency" ) ||
-            is_keyword( &fields[0], "framework" ))
+        if (wex_record_is_keyword( &fields[0], "app" ))
         {
-            if (ret != 2 || !fields[1].len) goto corrupt;
-            continue;
-        }
-        /* an app service an application declares: information for the app-service broker */
-        if (is_keyword( &fields[0], "appservice" ))
-        {
-            if (ret < 3 || !valid_app_id( &fields[1] ) || !fields[2].len || fields[2].len > APP_SERVICE_NAME_MAX)
-                goto corrupt;
-            if (ret == 4 && (!fields[3].len || fields[3].len > ENTRY_POINT_MAX)) goto corrupt;
-            continue;
-        }
-        if (ret > 0 && is_reserved_keyword( &fields[0] )) continue;
-        if (ret < 3 || !valid_relative_path( &fields[2] )) goto corrupt;
-        /* a full-trust process of an application: information for FullTrustProcessLauncher */
-        if (is_keyword( &fields[0], "fulltrust" ))
-        {
-            if (!valid_app_id( &fields[1] )) goto corrupt;
-            if (ret == 4 && !valid_parameter_group( &fields[3] )) goto corrupt;
-            continue;
-        }
-        if (is_keyword( &fields[0], "app" ))
-        {
-            if (!valid_app_id( &fields[1] )) goto corrupt;
-            if (ret == 4 && (!fields[3].len || fields[3].len > ENTRY_POINT_MAX)) goto corrupt;
-            if (!equal_field( &fields[1], &app_id )) continue;
-            if (app.str) goto corrupt;  /* declared twice */
+            /* application ids are unique in a good record */
+            if (!wex_record_equal_field( &fields[1], &app_id )) continue;
             app = fields[1];
             exe = fields[2];
             if (ret == 4) entry = fields[3];
         }
-        else if (is_keyword( &fields[0], "class" ))
-        {
-            if (ret != 3 || !valid_class_id( &fields[1] )) goto corrupt;
+        else if (wex_record_is_keyword( &fields[0], "class" ))
             classes += (fields[1].len + fields[2].len + 2) * sizeof(WCHAR);
-        }
-        else goto corrupt;
     }
     if (!app.str)
     {
@@ -607,7 +475,12 @@ struct uwp_context *uwp_context_from_aumid( const WCHAR *aumid, data_size_t len 
     close( fd );
 
     /* the classes of the package's dependencies follow its own */
-    dep_classes = dependency_classes( text, text_len, classes, &dep_count );
+    if ((dep_status = dependency_classes( text, text_len, classes, &dep_classes, &dep_count )))
+    {
+        free( text );
+        set_error( dep_status );
+        return NULL;
+    }
     classes += dep_count * sizeof(WCHAR);
 
     /* full name, family name (shorter than the full name), application id, root, executable, entry point, classes */
@@ -639,9 +512,9 @@ struct uwp_context *uwp_context_from_aumid( const WCHAR *aumid, data_size_t len 
     ctx->sizes.entry_point = entry.len * sizeof(WCHAR);
 
     pos = text;
-    while (next_line( &pos, end, fields ) > 0)
+    while (wex_record_next_line( &pos, end, fields ) > 0)
     {
-        if (!is_keyword( &fields[0], "class" )) continue;
+        if (!wex_record_is_keyword( &fields[0], "class" )) continue;
         append_field( &out, &fields[1] );
         *out++ = 0;
         append_field( &out, &fields[2] );

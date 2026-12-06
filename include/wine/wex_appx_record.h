@@ -1,0 +1,361 @@
+/*
+ * WineExplorer - wex_appx_record.h
+ *
+ * The grammar of a package catalog record (appx-catalog\PackageFullName.wexappx; the format is described in
+ * server/uwp_context.h): the one strict reader, shared by the Wine server (the package context of a token) and
+ * the app-service broker (appservicebroker.exe), so that no third, more lenient reader decides what a record
+ * declares. It allocates nothing and works on a record's UTF-16 text in memory. Static inline: the users are the
+ * server (Unix) and a PE program.
+ *
+ * Copyright 2026 WineExplorer contributors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License along
+ * with this program; if not, write to the Free Software Foundation, Inc.,
+ * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ */
+
+#ifndef __WINE_WEX_APPX_RECORD_H
+#define __WINE_WEX_APPX_RECORD_H
+
+#include <stddef.h>
+#include <string.h>
+
+#define WEX_RECORD_FULL_NAME_MAX     127    /* PACKAGE_FULL_NAME_MAX_LENGTH */
+#define WEX_RECORD_APP_ID_MAX        64
+#define WEX_RECORD_REL_PATH_MAX      512
+#define WEX_RECORD_ENTRY_POINT_MAX   256
+#define WEX_RECORD_SERVICE_NAME_MAX  255
+#define WEX_RECORD_PARAMETER_GROUP_MAX 1024 /* "GroupId=Parameters" of a full-trust process */
+#define WEX_RECORD_APPS_MAX          100    /* the manifest schema's limit of applications in a package */
+#define WEX_RECORD_SERVICES_MAX      256
+#define WEX_RECORD_FULLTRUST_MAX     256
+
+#define WEX_RECORD_MAGIC "WEXAPPX 1"
+
+struct wex_record_field
+{
+    const WCHAR *str;
+    size_t       len;   /* in characters */
+};
+
+static inline int wex_record_name_char( WCHAR ch )
+{
+    return (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+           ch == '.' || ch == '-';
+}
+
+static inline WCHAR wex_record_lower( WCHAR ch )
+{
+    return (ch >= 'A' && ch <= 'Z') ? ch + 'a' - 'A' : ch;
+}
+
+/* compare a counted string with an ASCII string, ignoring ASCII case */
+static inline int wex_record_equal_ascii( const WCHAR *str, size_t len, const char *ascii, size_t ascii_len )
+{
+    size_t i;
+
+    if (len != ascii_len) return 0;
+    for (i = 0; i < len; i++) if (wex_record_lower( str[i] ) != wex_record_lower( (unsigned char)ascii[i] )) return 0;
+    return 1;
+}
+
+/* compare two fields, ignoring ASCII case */
+static inline int wex_record_equal_field( const struct wex_record_field *a, const struct wex_record_field *b )
+{
+    size_t i;
+
+    if (a->len != b->len) return 0;
+    for (i = 0; i < a->len; i++) if (wex_record_lower( a->str[i] ) != wex_record_lower( b->str[i] )) return 0;
+    return 1;
+}
+
+/* is this field exactly the given keyword? */
+static inline int wex_record_is_keyword( const struct wex_record_field *field, const char *keyword )
+{
+    size_t i, len = strlen( keyword );
+
+    if (field->len != len) return 0;
+    for (i = 0; i < len; i++) if (field->str[i] != (unsigned char)keyword[i]) return 0;
+    return 1;
+}
+
+/* a line kind reserved for later additions ("x-" and a name): readers ignore it; a reader that later gives one a
+ * meaning checks it as strictly as any other line */
+static inline int wex_record_is_reserved( const struct wex_record_field *field )
+{
+    return field->len > 2 && field->str[0] == 'x' && field->str[1] == '-';
+}
+
+/* a parameter group of a full-trust process: "GroupId=Parameters" with a group id that is not empty */
+static inline int wex_record_valid_parameter_group( const struct wex_record_field *group )
+{
+    size_t i;
+
+    if (group->len > WEX_RECORD_PARAMETER_GROUP_MAX) return 0;
+    for (i = 0; i < group->len; i++)
+    {
+        if (group->str[i] == '=') return i > 0;
+        if (!wex_record_name_char( group->str[i] )) return 0;
+    }
+    return 0;
+}
+
+/* a DOS device name (CON, PRN, AUX, NUL, COM1-9, LPT1-9, CONIN$, CONOUT$), with or without an extension: Windows
+ * opens the device instead of a file of that name */
+static inline int wex_record_is_dos_device( const WCHAR *name, size_t len )
+{
+    static const char * const devices[] = { "con", "prn", "aux", "nul", "conin$", "conout$" };
+    size_t i, base = 0;
+
+    while (base < len && name[base] != '.') base++;
+    while (base && name[base - 1] == ' ') base--;
+    for (i = 0; i < sizeof(devices) / sizeof(devices[0]); i++)
+        if (wex_record_equal_ascii( name, base, devices[i], strlen( devices[i] ) )) return 1;
+    return base == 4 && name[3] >= '1' && name[3] <= '9' &&
+           (wex_record_equal_ascii( name, 3, "com", 3 ) || wex_record_equal_ascii( name, 3, "lpt", 3 ));
+}
+
+/* a relative path inside the package: components separated by single backslashes, none of them "." or "..",
+ * none ending in a dot or a space, none a DOS device name, no drive, stream or wildcard syntax */
+static inline int wex_record_valid_relative_path( const struct wex_record_field *path )
+{
+    size_t i, start = 0;
+
+    if (!path->len || path->len > WEX_RECORD_REL_PATH_MAX) return 0;
+    for (i = 0; i <= path->len; i++)
+    {
+        WCHAR ch = i < path->len ? path->str[i] : '\\';
+
+        if (ch == '\\')
+        {
+            size_t n = i - start;
+
+            if (!n) return 0;
+            if (path->str[start] == '.' && (n == 1 || (n == 2 && path->str[start + 1] == '.'))) return 0;
+            if (path->str[i - 1] == '.' || path->str[i - 1] == ' ') return 0;
+            if (wex_record_is_dos_device( path->str + start, n )) return 0;
+            start = i + 1;
+        }
+        else if (ch < 0x20 || ch > 0x7e || ch == '/' || ch == ':' || ch == '"' || ch == '<' || ch == '>' ||
+                 ch == '|' || ch == '?' || ch == '*')
+            return 0;
+    }
+    return 1;
+}
+
+static inline int wex_record_valid_class_id( const struct wex_record_field *id )
+{
+    size_t i;
+
+    if (!id->len || id->len > 255) return 0;
+    for (i = 0; i < id->len; i++) if (!wex_record_name_char( id->str[i] ) && id->str[i] != '_') return 0;
+    return 1;
+}
+
+static inline int wex_record_valid_app_id( const struct wex_record_field *id )
+{
+    size_t i;
+
+    if (!id->len || id->len > WEX_RECORD_APP_ID_MAX) return 0;
+    for (i = 0; i < id->len; i++) if (!wex_record_name_char( id->str[i] ) || id->str[i] == '-') return 0;
+    return 1;
+}
+
+/* split the next line of a record into its tab separated fields; returns the number of fields, 0 at the
+ * end and -1 on a malformed line */
+static inline int wex_record_next_line( const WCHAR **pos, const WCHAR *end, struct wex_record_field fields[4] )
+{
+    const WCHAR *p = *pos, *start = p;
+    int count = 0;
+
+    if (p == end) return 0;
+    for (;; p++)
+    {
+        if (p == end) return -1;  /* the last line has no line feed */
+        if (*p == '\t' || *p == '\n')
+        {
+            if (count == 4) return -1;
+            fields[count].str = start;
+            fields[count].len = p - start;
+            count++;
+            start = p + 1;
+            if (*p == '\n') break;
+        }
+        else if (*p < 0x20 || *p > 0x7e) return -1;
+    }
+    *pos = p + 1;
+    return count;
+}
+
+/* the package directory of a record: a path on drive C: whose last component is the package full name; *root_rel
+ * is the part after "C:\" */
+static inline int wex_record_valid_root( const struct wex_record_field *root, const struct wex_record_field *full_name,
+                                         struct wex_record_field *root_rel )
+{
+    struct wex_record_field last;
+
+    if (root->len < 3 + full_name->len || wex_record_lower( root->str[0] ) != 'c' || root->str[1] != ':' ||
+        root->str[2] != '\\')
+        return 0;
+    root_rel->str = root->str + 3;
+    root_rel->len = root->len - 3;
+    last.str = root_rel->str + root_rel->len - full_name->len;
+    last.len = full_name->len;
+    return wex_record_valid_relative_path( root_rel ) &&
+           !(root_rel->len > full_name->len && root_rel->str[root_rel->len - full_name->len - 1] != '\\') &&
+           wex_record_equal_field( &last, full_name );
+}
+
+/* a package full name, Name_Version_Architecture_ResourceId_PublisherId (the form the server's split_full_name
+ * takes): name characters and exactly four underscores, a name before the first, a publisher id after the last,
+ * not starting with a dot */
+static inline int wex_record_valid_full_name( const struct wex_record_field *name )
+{
+    size_t i, count = 0, first = 0, last = 0;
+
+    if (!name->len || name->len > WEX_RECORD_FULL_NAME_MAX || name->str[0] == '.') return 0;
+    for (i = 0; i < name->len; i++)
+    {
+        if (name->str[i] == '_')
+        {
+            if (!count++) first = i;
+            last = i;
+        }
+        else if (!wex_record_name_char( name->str[i] )) return 0;
+    }
+    return count == 4 && first && last + 1 < name->len;
+}
+
+/* one line after the root, on its own: 1 when its form is right (or it is a reserved line), 0 when the record is
+ * corrupt */
+static inline int wex_record_valid_line( const struct wex_record_field *fields, int count )
+{
+    /* a dependency names the package full name the dependent's context takes classes from: one that is not a full
+     * name makes the record corrupt, never a dependency silently left out (review N4) */
+    if (wex_record_is_keyword( &fields[0], "dependency" ))
+        return count == 2 && wex_record_valid_full_name( &fields[1] );
+    /* the publisher is information for the package APIs of kernelbase */
+    if (wex_record_is_keyword( &fields[0], "publisher" ) || wex_record_is_keyword( &fields[0], "framework" ))
+        return count == 2 && fields[1].len;
+    /* an app service an application declares: information for the app-service broker */
+    if (wex_record_is_keyword( &fields[0], "appservice" ))
+        return count >= 3 && wex_record_valid_app_id( &fields[1] ) && fields[2].len &&
+               fields[2].len <= WEX_RECORD_SERVICE_NAME_MAX &&
+               (count < 4 || (fields[3].len && fields[3].len <= WEX_RECORD_ENTRY_POINT_MAX));
+    if (count > 0 && wex_record_is_reserved( &fields[0] )) return 1;
+    if (count < 3 || !wex_record_valid_relative_path( &fields[2] )) return 0;
+    /* a full-trust process of an application: information for FullTrustProcessLauncher */
+    if (wex_record_is_keyword( &fields[0], "fulltrust" ))
+        return wex_record_valid_app_id( &fields[1] ) && (count < 4 || wex_record_valid_parameter_group( &fields[3] ));
+    if (wex_record_is_keyword( &fields[0], "app" ))
+        return wex_record_valid_app_id( &fields[1] ) &&
+               (count < 4 || (fields[3].len && fields[3].len <= WEX_RECORD_ENTRY_POINT_MAX));
+    if (wex_record_is_keyword( &fields[0], "class" )) return count == 3 && wex_record_valid_class_id( &fields[1] );
+    return 0;   /* an unknown keyword */
+}
+
+struct wex_record_fulltrust
+{
+    struct wex_record_field app_id;
+    struct wex_record_field exe;
+    struct wex_record_field group;   /* the group id, empty for the default */
+};
+
+/* the declarations of a record must agree with each other (its lines are already checked one by one): unique
+ * application ids and service names (ignoring case, as Windows does), app service and full-trust lines only for
+ * declared applications, one executable per application's full-trust lines, one default group and unique group
+ * ids per application. The arrays are on the stack (about 20 KB). */
+static inline int wex_record_valid_declarations( const WCHAR *text, size_t text_len )
+{
+    struct wex_record_field apps[WEX_RECORD_APPS_MAX], services[WEX_RECORD_SERVICES_MAX],
+                            service_apps[WEX_RECORD_SERVICES_MAX], fields[4];
+    struct wex_record_fulltrust fulltrust[WEX_RECORD_FULLTRUST_MAX];
+    size_t app_count = 0, service_count = 0, fulltrust_count = 0, i, j;
+    const WCHAR *pos = text, *end = text + text_len;
+    int ret;
+
+    wex_record_next_line( &pos, end, fields );   /* the magic */
+    wex_record_next_line( &pos, end, fields );   /* the root */
+    while ((ret = wex_record_next_line( &pos, end, fields )) > 0)
+    {
+        if (wex_record_is_keyword( &fields[0], "app" ))
+        {
+            if (app_count == WEX_RECORD_APPS_MAX) return 0;
+            for (i = 0; i < app_count; i++) if (wex_record_equal_field( &apps[i], &fields[1] )) return 0;
+            apps[app_count++] = fields[1];
+        }
+        else if (wex_record_is_keyword( &fields[0], "appservice" ))
+        {
+            if (service_count == WEX_RECORD_SERVICES_MAX) return 0;
+            for (i = 0; i < service_count; i++) if (wex_record_equal_field( &services[i], &fields[2] )) return 0;
+            service_apps[service_count] = fields[1];
+            services[service_count++] = fields[2];
+        }
+        else if (wex_record_is_keyword( &fields[0], "fulltrust" ))
+        {
+            struct wex_record_fulltrust *decl;
+
+            if (fulltrust_count == WEX_RECORD_FULLTRUST_MAX) return 0;
+            decl = &fulltrust[fulltrust_count++];
+            decl->app_id = fields[1];
+            decl->exe = fields[2];
+            decl->group.str = ret == 4 ? fields[3].str : NULL;
+            decl->group.len = 0;
+            /* the group id ends at the '=' that wex_record_valid_parameter_group found when the line was checked:
+             * this runs only on a record whose lines wex_record_check has already passed */
+            if (ret == 4) while (fields[3].str[decl->group.len] != '=') decl->group.len++;
+        }
+    }
+
+    for (i = 0; i < service_count; i++)
+    {
+        for (j = 0; j < app_count; j++) if (wex_record_equal_field( &service_apps[i], &apps[j] )) break;
+        if (j == app_count) return 0;
+    }
+    for (i = 0; i < fulltrust_count; i++)
+    {
+        for (j = 0; j < app_count; j++) if (wex_record_equal_field( &fulltrust[i].app_id, &apps[j] )) break;
+        if (j == app_count) return 0;
+        for (j = 0; j < i; j++)
+        {
+            if (!wex_record_equal_field( &fulltrust[i].app_id, &fulltrust[j].app_id )) continue;
+            if (!wex_record_equal_field( &fulltrust[i].exe, &fulltrust[j].exe )) return 0;
+            if (wex_record_equal_field( &fulltrust[i].group, &fulltrust[j].group )) return 0;   /* also two defaults */
+        }
+    }
+    return 1;
+}
+
+/* A whole record of the package full_name: the magic line, the root line (*root, and *root_rel after "C:\"),
+ * every further line's form, then the declarations' agreement. 1 when the record is good, 0 when it is corrupt. */
+static inline int wex_record_check( const WCHAR *text, size_t text_len, const struct wex_record_field *full_name,
+                                    struct wex_record_field *root, struct wex_record_field *root_rel )
+{
+    const WCHAR *pos = text, *end = text + text_len;
+    struct wex_record_field fields[4];
+    int ret;
+
+    if (wex_record_next_line( &pos, end, fields ) != 1 ||
+        !wex_record_equal_ascii( fields[0].str, fields[0].len, WEX_RECORD_MAGIC, sizeof(WEX_RECORD_MAGIC) - 1 ))
+        return 0;
+    if (wex_record_next_line( &pos, end, fields ) != 2 || !wex_record_is_keyword( &fields[0], "root" )) return 0;
+    *root = fields[1];
+    if (!wex_record_valid_root( root, full_name, root_rel )) return 0;
+    while ((ret = wex_record_next_line( &pos, end, fields )))
+        if (ret < 0 || !wex_record_valid_line( fields, ret )) return 0;
+    return wex_record_valid_declarations( text, text_len );
+}
+
+#endif /* __WINE_WEX_APPX_RECORD_H */
