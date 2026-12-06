@@ -60,6 +60,8 @@ struct fd;
  * gives such a keyword a meaning checks it as strictly as any other. Any other unknown keyword makes the record
  * corrupt.
  *
+ * The grammar is checked by include/wine/wex_appx_record.h, which the app-service broker uses too.
+ *
  * The lines must agree with each other, or the record is corrupt:
  * - application ids and app service names are unique in the package, compared ignoring case (as on Windows);
  * - an "appservice" or "fulltrust" line names an application of an "app" line;
