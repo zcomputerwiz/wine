@@ -51,6 +51,13 @@ struct fd;
  *   class <tab> ActivatableClassId <tab> relative path of the in-process server
  *
  *   dependency <tab> PackageFullName of a package this one depends on (a framework package)
+ *   appservice <tab> ApplicationId <tab> app service name [<tab> entry point of a background task]
+ *   fulltrust <tab> ApplicationId <tab> relative path of the executable [<tab> GroupId=Parameters]
+ *
+ * "appservice" and "fulltrust" lines are information for the app-service broker and FullTrustProcessLauncher; the
+ * server checks their form and does not use them. A line whose keyword starts with "x-" is reserved for later
+ * additions and ignored, so that a new kind of line can be written before every reader knows it. Any other unknown
+ * keyword makes the record corrupt.
  *
  * The class table of a context holds the classes of the package, then those of its dependencies: the "class" lines
  * of the dependencies' own records (frameworks only), each with the path made absolute (the dependency's directory
