@@ -1047,8 +1047,8 @@ static void test_alpc_impersonation_token(void)
     ok(status == STATUS_SUCCESS, "Got unexpected status %#lx.\n", status);
     /* a 32-bit process under WoW64 cannot query TokenIsRestricted on Windows 11 */
     query = NtQueryInformationToken(restricted, TokenIsRestricted, &is_restricted, sizeof(is_restricted), &len);
-    ok(!query || broken(is_wow64), "Got unexpected status %#lx.\n", query);
-    if (query) win_skip("TokenIsRestricted is not available, status %#lx.\n", query);
+    ok(!query || (is_wow64 && query == STATUS_INVALID_INFO_CLASS), "Got unexpected status %#lx.\n", query);
+    if (query) skip("TokenIsRestricted is not available under WoW64, status %#lx.\n", query);
     else ok(is_restricted == 1, "Got unexpected restricted %lu.\n", is_restricted);
 
     /* the token that is impersonated is the one the sender had when it sent the message, at the level it gave */

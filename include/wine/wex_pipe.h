@@ -163,8 +163,18 @@ static inline BOOL wex_token_is_ordinary( HANDLE token )
 
     if (!GetTokenInformation( token, TokenIsAppContainer, &container, sizeof(container), &len ) || container)
         return FALSE;
-    if (!GetTokenInformation( token, TokenIsRestricted, &restricted, sizeof(restricted), &len ) || restricted)
-        return FALSE;
+    if (!GetTokenInformation( token, TokenIsRestricted, &restricted, sizeof(restricted), &len ))
+    {
+        /* Windows refuses TokenIsRestricted to a 32-bit process under WoW64 (BNPAD-2): read the restricting SIDs
+         * instead. A buffer with room for one group is too small for any restricted token, so a failure refuses. */
+        TOKEN_GROUPS groups;
+
+        if (GetLastError() != ERROR_INVALID_PARAMETER) return FALSE;
+        if (!GetTokenInformation( token, TokenRestrictedSids, &groups, sizeof(groups), &len ) || groups.GroupCount)
+            return FALSE;
+        restricted = 0;
+    }
+    if (restricted) return FALSE;
     if (!GetTokenInformation( token, TokenIntegrityLevel, buffer, sizeof(buffer), &len )) return FALSE;
     sid = label->Label.Sid;
     if (!IsValidSid( sid ) || !*GetSidSubAuthorityCount( sid )) return FALSE;
