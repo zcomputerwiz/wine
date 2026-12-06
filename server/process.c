@@ -1633,16 +1633,6 @@ DECL_HANDLER(new_process)
     }
     else parent = (struct process *)grab_object( current->process );
 
-    /* B238: the protection is decided here, from the creating process (never an attribute-named parent) and the
-     * raw request; the client decides nothing (docs/PROTECTED_PROCESSES.md, section 1) */
-    if ((status = protection_for_new_process( current->process, req->flags, req->protection, &protection )))
-    {
-        set_error( status );
-        close( socket_fd );
-        release_object( parent );
-        return;
-    }
-
     /* WineExplorer elevation: when the verified broker creates a process for an explicit token
      * with the caller as designated parent, the parent supplies placement only. The caller's
      * job and debugger are not inherited, so the caller cannot suspend, stall or kill the
@@ -1673,6 +1663,18 @@ DECL_HANDLER(new_process)
         !(parent->job->limit_flags & (JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)))
     {
         set_error( STATUS_ACCESS_DENIED );
+        close( socket_fd );
+        release_object( parent );
+        return;
+    }
+
+    /* B238: the protection is decided here, from the creating process (never an attribute-named parent) and the
+     * raw request; the client decides nothing (docs/PROTECTED_PROCESSES.md, section 1). After the breakaway
+     * refusal: in a job without breakaway, CREATE_BREAKAWAY_FROM_JOB with a protection level fails with 5, not 577
+     * (measured on Windows 11) */
+    if ((status = protection_for_new_process( current->process, req->flags, req->protection, &protection )))
+    {
+        set_error( status );
         close( socket_fd );
         release_object( parent );
         return;
