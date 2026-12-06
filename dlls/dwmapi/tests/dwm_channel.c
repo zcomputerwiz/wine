@@ -162,6 +162,44 @@ static void test_server_check(void)
     CloseHandle( server );
 }
 
+/* The server check's token half, at both widths (no broker needed): a token with a restricting SID is refused, one
+ * with only privileges removed is not restricted and still passes. The 32-bit build reads the restricting SIDs
+ * because Windows refuses TokenIsRestricted under WoW64 (BNPAD-2). */
+static void test_token_checks(void)
+{
+    SID_IDENTIFIER_AUTHORITY world_auth = { SECURITY_WORLD_SID_AUTHORITY };
+    SID_AND_ATTRIBUTES restrict_sid = { NULL, 0 };
+    HANDLE token, restricted, filtered;
+    PSID world;
+
+    if (!OpenProcessToken( GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &token ))
+    {
+        skip( "no process token: %lu\n", GetLastError() );
+        return;
+    }
+    if (!wex_token_is_ordinary( token ))
+    {
+        skip( "the test's own token is not ordinary (low integrity or restricted)\n" );
+        CloseHandle( token );
+        return;
+    }
+    ok( AllocateAndInitializeSid( &world_auth, 1, SECURITY_WORLD_RID, 0, 0, 0, 0, 0, 0, 0, &world ),
+        "no world SID: %lu\n", GetLastError() );
+    restrict_sid.Sid = world;
+    ok( CreateRestrictedToken( token, 0, 0, NULL, 0, NULL, 1, &restrict_sid, &restricted ),
+        "CreateRestrictedToken failed: %lu\n", GetLastError() );
+    ok( IsTokenRestricted( restricted ), "the token has no restricting SIDs\n" );
+    ok( !wex_token_is_ordinary( restricted ), "a token with a restricting SID passed as ordinary\n" );
+    CloseHandle( restricted );
+    ok( CreateRestrictedToken( token, DISABLE_MAX_PRIVILEGE, 0, NULL, 0, NULL, 0, NULL, &filtered ),
+        "CreateRestrictedToken failed: %lu\n", GetLastError() );
+    ok( !IsTokenRestricted( filtered ), "a token without restricting SIDs is restricted\n" );
+    ok( wex_token_is_ordinary( filtered ), "a token with privileges removed was refused\n" );
+    CloseHandle( filtered );
+    FreeSid( world );
+    CloseHandle( token );
+}
+
 struct other_desktop_window { HDESK desktop; HWND hwnd; HANDLE done, quit; };
 
 static DWORD WINAPI other_desktop_thread( void *arg )
@@ -427,6 +465,8 @@ START_TEST(dwm_channel)
         ExitProcess( raw_call( pipe, DWM_OP_GET_ATTR, strtoul( argv[3], NULL, 16 ), DWM_PROTOCOL_VERSION, &get,
                                sizeof(get), &rep, sizeof(rep), &len, NULL ) == STATUS_ACCESS_DENIED ? 0 : 2 );
     }
+
+    test_token_checks();
 
     module = GetModuleHandleW( L"dwmapi.dll" );
     if (!module) module = LoadLibraryW( L"dwmapi.dll" );

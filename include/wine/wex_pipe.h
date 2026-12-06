@@ -158,23 +158,17 @@ static inline BOOL wex_token_is_ordinary( HANDLE token )
 {
     BYTE buffer[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE];
     TOKEN_MANDATORY_LABEL *label = (TOKEN_MANDATORY_LABEL *)buffer;
-    DWORD container = 1, restricted = 1, len;
+    TOKEN_GROUPS groups;
+    DWORD container = 1, len;
     PSID sid;
 
     if (!GetTokenInformation( token, TokenIsAppContainer, &container, sizeof(container), &len ) || container)
         return FALSE;
-    if (!GetTokenInformation( token, TokenIsRestricted, &restricted, sizeof(restricted), &len ))
-    {
-        /* Windows refuses TokenIsRestricted to a 32-bit process under WoW64 (BNPAD-2): read the restricting SIDs
-         * instead. A buffer with room for one group is too small for any restricted token, so a failure refuses. */
-        TOKEN_GROUPS groups;
-
-        if (GetLastError() != ERROR_INVALID_PARAMETER) return FALSE;
-        if (!GetTokenInformation( token, TokenRestrictedSids, &groups, sizeof(groups), &len ) || groups.GroupCount)
-            return FALSE;
-        restricted = 0;
-    }
-    if (restricted) return FALSE;
+    /* Restricted means it has restricting SIDs, as IsTokenRestricted reads them (TokenIsRestricted is refused to a
+     * 32-bit process under WoW64, BNPAD-2). A buffer with room for one group is too small for any restricted token,
+     * so a failure refuses. */
+    if (!GetTokenInformation( token, TokenRestrictedSids, &groups, sizeof(groups), &len ) || groups.GroupCount)
+        return FALSE;
     if (!GetTokenInformation( token, TokenIntegrityLevel, buffer, sizeof(buffer), &len )) return FALSE;
     sid = label->Label.Sid;
     if (!IsValidSid( sid ) || !*GetSidSubAuthorityCount( sid )) return FALSE;
