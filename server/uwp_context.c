@@ -22,6 +22,7 @@
 
 #include <assert.h>
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
@@ -84,17 +85,24 @@ static int split_full_name( const char *name, size_t len, size_t *name_len, size
     return 1;
 }
 
-/* open a regular file below a directory of the prefix; a symbolic link in the last component is refused */
+/* Open a regular file below a directory of the prefix; a symbolic link in the last component is refused. -1 with
+ * errno set on failure: ENOENT or ENOTDIR when nothing is there, anything else (ELOOP for a link, EACCES, EINVAL for
+ * a directory or another file type) when something is there that cannot be read as a file. */
 static int open_prefix_file( const char *dir, const char *name, struct stat *st )
 {
     char path[sizeof(DRIVE_C_DIR) + FULL_NAME_MAX + 2 * REL_PATH_MAX + 16];
     int fd;
 
-    if ((unsigned int)snprintf( path, sizeof(path), "%s/%s", dir, name ) >= sizeof(path)) return -1;
+    if ((unsigned int)snprintf( path, sizeof(path), "%s/%s", dir, name ) >= sizeof(path))
+    {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
     if ((fd = openat( config_dir_fd, path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC )) == -1) return -1;
     if (fstat( fd, st ) || !S_ISREG( st->st_mode ))
     {
         close( fd );
+        errno = EINVAL;
         return -1;
     }
     return fd;
@@ -112,7 +120,9 @@ static WCHAR *read_record( const char *catalog, const char *full_name, size_t *r
     snprintf( name, sizeof(name), "%s%s", full_name, RECORD_SUFFIX );
     if ((fd = open_prefix_file( catalog, name, &st )) == -1)
     {
-        set_error( STATUS_NOT_FOUND );
+        /* only a record that is not there is "not installed"; one that is there but cannot be read as a file (a
+         * link, a directory, no access) is corrupt, so that a dependency fails closed (review N2) */
+        set_error( errno == ENOENT || errno == ENOTDIR ? STATUS_NOT_FOUND : STATUS_FILE_CORRUPT_ERROR );
         return NULL;
     }
     if (st.st_size <= 0 || st.st_size > UWP_RECORD_MAX_BYTES || (st.st_size & 1))

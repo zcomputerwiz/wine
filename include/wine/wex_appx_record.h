@@ -218,13 +218,36 @@ static inline int wex_record_valid_root( const struct wex_record_field *root, co
            wex_record_equal_field( &last, full_name );
 }
 
+/* a package full name, Name_Version_Architecture_ResourceId_PublisherId (the form the server's split_full_name
+ * takes): name characters and exactly four underscores, a name before the first, a publisher id after the last,
+ * not starting with a dot */
+static inline int wex_record_valid_full_name( const struct wex_record_field *name )
+{
+    size_t i, count = 0, first = 0, last = 0;
+
+    if (!name->len || name->len > WEX_RECORD_FULL_NAME_MAX || name->str[0] == '.') return 0;
+    for (i = 0; i < name->len; i++)
+    {
+        if (name->str[i] == '_')
+        {
+            if (!count++) first = i;
+            last = i;
+        }
+        else if (!wex_record_name_char( name->str[i] )) return 0;
+    }
+    return count == 4 && first && last + 1 < name->len;
+}
+
 /* one line after the root, on its own: 1 when its form is right (or it is a reserved line), 0 when the record is
  * corrupt */
 static inline int wex_record_valid_line( const struct wex_record_field *fields, int count )
 {
-    /* the publisher and the dependencies are information for the package APIs of kernelbase */
-    if (wex_record_is_keyword( &fields[0], "publisher" ) || wex_record_is_keyword( &fields[0], "dependency" ) ||
-        wex_record_is_keyword( &fields[0], "framework" ))
+    /* a dependency names the package full name the dependent's context takes classes from: one that is not a full
+     * name makes the record corrupt, never a dependency silently left out (review N4) */
+    if (wex_record_is_keyword( &fields[0], "dependency" ))
+        return count == 2 && wex_record_valid_full_name( &fields[1] );
+    /* the publisher is information for the package APIs of kernelbase */
+    if (wex_record_is_keyword( &fields[0], "publisher" ) || wex_record_is_keyword( &fields[0], "framework" ))
         return count == 2 && fields[1].len;
     /* an app service an application declares: information for the app-service broker */
     if (wex_record_is_keyword( &fields[0], "appservice" ))
