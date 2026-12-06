@@ -154,6 +154,21 @@ static int split_full_name( const char *name, size_t len, size_t *name_len, size
     return 1;
 }
 
+/* a DOS device name (CON, PRN, AUX, NUL, COM1-9, LPT1-9, CONIN$, CONOUT$), with or without an extension: Windows
+ * opens the device instead of a file of that name */
+static int is_dos_device( const WCHAR *name, size_t len )
+{
+    static const char * const devices[] = { "con", "prn", "aux", "nul", "conin$", "conout$" };
+    size_t i, base = 0;
+
+    while (base < len && name[base] != '.') base++;
+    while (base && name[base - 1] == ' ') base--;
+    for (i = 0; i < ARRAY_SIZE(devices); i++)
+        if (equal_ascii( name, base, devices[i], strlen( devices[i] ))) return 1;
+    return base == 4 && name[3] >= '1' && name[3] <= '9' &&
+           (equal_ascii( name, 3, "com", 3 ) || equal_ascii( name, 3, "lpt", 3 ));
+}
+
 /* a relative path inside the package: components separated by single backslashes, none of them "." or "..",
  * no drive, stream or device syntax */
 static int valid_relative_path( const struct field *path )
@@ -172,6 +187,7 @@ static int valid_relative_path( const struct field *path )
             if (!n) return 0;
             if (path->str[start] == '.' && (n == 1 || (n == 2 && path->str[start + 1] == '.'))) return 0;
             if (path->str[i - 1] == '.' || path->str[i - 1] == ' ') return 0;
+            if (is_dos_device( path->str + start, n )) return 0;
             start = i + 1;
         }
         else if (ch < 0x20 || ch > 0x7e || ch == '/' || ch == ':' || ch == '"' || ch == '<' || ch == '>' ||
@@ -494,6 +510,79 @@ static WCHAR *dependency_classes( const WCHAR *text, size_t text_len, size_t own
     return table;
 }
 
+#define RECORD_APPS_MAX       100   /* the manifest schema's limit of applications in a package */
+#define RECORD_SERVICES_MAX   256
+#define RECORD_FULLTRUST_MAX  256
+
+struct fulltrust_decl
+{
+    struct field app_id;
+    struct field exe;
+    struct field group;   /* the group id, empty for the default */
+};
+
+/* the declarations of a record must agree with each other (its lines are already checked one by one): unique
+ * application ids and service names (ignoring case, as Windows does), app service and full-trust lines only for
+ * declared applications, one executable per application's full-trust lines, one default group and unique group
+ * ids per application */
+static int valid_declarations( const WCHAR *text, size_t text_len )
+{
+    struct field apps[RECORD_APPS_MAX], services[RECORD_SERVICES_MAX], service_apps[RECORD_SERVICES_MAX], fields[4];
+    struct fulltrust_decl fulltrust[RECORD_FULLTRUST_MAX];
+    size_t app_count = 0, service_count = 0, fulltrust_count = 0, i, j;
+    const WCHAR *pos = text, *end = text + text_len;
+    int ret;
+
+    next_line( &pos, end, fields );   /* the magic */
+    next_line( &pos, end, fields );   /* the root */
+    while ((ret = next_line( &pos, end, fields )) > 0)
+    {
+        if (is_keyword( &fields[0], "app" ))
+        {
+            if (app_count == RECORD_APPS_MAX) return 0;
+            for (i = 0; i < app_count; i++) if (equal_field( &apps[i], &fields[1] )) return 0;
+            apps[app_count++] = fields[1];
+        }
+        else if (is_keyword( &fields[0], "appservice" ))
+        {
+            if (service_count == RECORD_SERVICES_MAX) return 0;
+            for (i = 0; i < service_count; i++) if (equal_field( &services[i], &fields[2] )) return 0;
+            service_apps[service_count] = fields[1];
+            services[service_count++] = fields[2];
+        }
+        else if (is_keyword( &fields[0], "fulltrust" ))
+        {
+            struct fulltrust_decl *decl;
+
+            if (fulltrust_count == RECORD_FULLTRUST_MAX) return 0;
+            decl = &fulltrust[fulltrust_count++];
+            decl->app_id = fields[1];
+            decl->exe = fields[2];
+            decl->group.str = ret == 4 ? fields[3].str : NULL;
+            decl->group.len = 0;
+            if (ret == 4) while (fields[3].str[decl->group.len] != '=') decl->group.len++;
+        }
+    }
+
+    for (i = 0; i < service_count; i++)
+    {
+        for (j = 0; j < app_count; j++) if (equal_field( &service_apps[i], &apps[j] )) break;
+        if (j == app_count) return 0;
+    }
+    for (i = 0; i < fulltrust_count; i++)
+    {
+        for (j = 0; j < app_count; j++) if (equal_field( &fulltrust[i].app_id, &apps[j] )) break;
+        if (j == app_count) return 0;
+        for (j = 0; j < i; j++)
+        {
+            if (!equal_field( &fulltrust[i].app_id, &fulltrust[j].app_id )) continue;
+            if (!equal_field( &fulltrust[i].exe, &fulltrust[j].exe )) return 0;
+            if (equal_field( &fulltrust[i].group, &fulltrust[j].group )) return 0;   /* also two defaults */
+        }
+    }
+    return 1;
+}
+
 struct uwp_context *uwp_context_from_aumid( const WCHAR *aumid, data_size_t len )
 {
     char full_name[FULL_NAME_MAX + 1], exe_path[2 * REL_PATH_MAX + 2];
@@ -585,6 +674,7 @@ struct uwp_context *uwp_context_from_aumid( const WCHAR *aumid, data_size_t len 
         }
         else goto corrupt;
     }
+    if (!valid_declarations( text, text_len )) goto corrupt;
     if (!app.str)
     {
         free( text );

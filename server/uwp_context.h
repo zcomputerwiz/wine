@@ -56,8 +56,18 @@ struct fd;
  *
  * "appservice" and "fulltrust" lines are information for the app-service broker and FullTrustProcessLauncher; the
  * server checks their form and does not use them. A line whose keyword starts with "x-" is reserved for later
- * additions and ignored, so that a new kind of line can be written before every reader knows it. Any other unknown
- * keyword makes the record corrupt.
+ * additions and ignored, so that a new kind of line can be written before every reader knows it; a reader that later
+ * gives such a keyword a meaning checks it as strictly as any other. Any other unknown keyword makes the record
+ * corrupt.
+ *
+ * The lines must agree with each other, or the record is corrupt:
+ * - application ids and app service names are unique in the package, compared ignoring case (as on Windows);
+ * - an "appservice" or "fulltrust" line names an application of an "app" line;
+ * - the "fulltrust" lines of one application name one executable, with at most one line without a group and
+ *   unique group ids;
+ * - at most 100 applications (the manifest schema's limit), 256 app services and 256 full-trust lines.
+ * A relative path never has a DOS device name (CON, PRN, AUX, NUL, COM1-9, LPT1-9, CONIN$, CONOUT$) as a component,
+ * with or without an extension.
  *
  * The class table of a context holds the classes of the package, then those of its dependencies: the "class" lines
  * of the dependencies' own records (frameworks only), each with the path made absolute (the dependency's directory
