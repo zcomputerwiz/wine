@@ -4,6 +4,7 @@ IMPORTS = combase kernelbase advapi32 xmllite shlwapi
 SOURCES = \
 	appinfo.c \
 	appservice.c \
+	appservice_link.c \
 	classes.idl \
 	designmode.c \
 	limitedaccess.c \

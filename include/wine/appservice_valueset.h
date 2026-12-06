@@ -50,6 +50,7 @@
  * unknown tag, a Boolean other than 0 or 1, and trailing bytes. Any of these fails the decode with E_INVALIDARG.
  */
 
+#include "roapi.h"
 #include "wine/appservice_broker.h"
 
 #define APPSERVICE_VS_SET           0xffff
