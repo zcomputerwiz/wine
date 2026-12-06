@@ -282,6 +282,91 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
     return CLASS_E_CLASSNOTAVAILABLE;
 }
 
+/* the application, not the package: its display name and description come from its VisualElements */
+static void test_AppInfoStatics( void )
+{
+    static const WCHAR *name = L"Windows.ApplicationModel.AppInfo";
+    IAppInfoStatics *statics;
+    IAppDisplayInfo *display;
+    IActivationFactory *factory;
+    const WCHAR *buf;
+    IAppInfo2 *info2;
+    IPackage *package;
+    IAppInfo *info;
+    HSTRING str;
+    HRESULT hr;
+    UINT32 len;
+
+    hr = WindowsCreateString( name, wcslen( name ), &str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = RoGetActivationFactory( str, &IID_IActivationFactory, (void **)&factory );
+    WindowsDeleteString( str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (hr != S_OK) return;
+
+    hr = IActivationFactory_QueryInterface( factory, &IID_IAppInfoStatics, (void **)&statics );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IActivationFactory_Release( factory );
+    if (hr != S_OK) return;
+
+    hr = IAppInfoStatics_get_Current( statics, NULL );
+    ok( hr == E_POINTER, "got hr %#lx.\n", hr );
+    hr = IAppInfoStatics_get_Current( statics, &info );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IAppInfoStatics_Release( statics );
+    if (hr != S_OK) return;
+
+    check_interface( info, &IID_IAgileObject );
+
+    hr = IAppInfo_get_Id( info, &str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), L"WineTest" ), "got %s.\n", debugstr_hstring( str ) );
+    WindowsDeleteString( str );
+
+    hr = IAppInfo_get_AppUserModelId( info, &str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    buf = WindowsGetStringRawBuffer( str, &len );
+    ok( len > 18 && !wcsncmp( buf, L"WineTest_", 9 ) && !wcscmp( buf + len - 9, L"!WineTest" ), "got %s.\n",
+        debugstr_hstring( str ) );
+    WindowsDeleteString( str );
+
+    hr = IAppInfo_get_PackageFamilyName( info, &str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    buf = WindowsGetStringRawBuffer( str, &len );
+    ok( len > 9 && !wcsncmp( buf, L"WineTest_", 9 ) && !wcschr( buf, '!' ), "got %s.\n", debugstr_hstring( str ) );
+    WindowsDeleteString( str );
+
+    hr = IAppInfo_get_DisplayInfo( info, NULL );
+    ok( hr == E_POINTER, "got hr %#lx.\n", hr );
+    hr = IAppInfo_get_DisplayInfo( info, &display );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (hr == S_OK)
+    {
+        hr = IAppDisplayInfo_get_DisplayName( display, &str );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ok( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), L"WineTest App" ), "got %s.\n", debugstr_hstring( str ) );
+        WindowsDeleteString( str );
+        hr = IAppDisplayInfo_get_Description( display, &str );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ok( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), L"WineTest application" ), "got %s.\n",
+            debugstr_hstring( str ) );
+        WindowsDeleteString( str );
+        IAppDisplayInfo_Release( display );
+    }
+
+    hr = IAppInfo_QueryInterface( info, &IID_IAppInfo2, (void **)&info2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (hr == S_OK)
+    {
+        hr = IAppInfo2_get_Package( info2, &package );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        if (hr == S_OK) IPackage_Release( package );
+        IAppInfo2_Release( info2 );
+    }
+
+    IAppInfo_Release( info );
+}
+
 static void test_registration( void )
 {
     static const WCHAR *name = L"Wine.Application.Class";
@@ -321,6 +406,7 @@ int main( int argc, char const *argv[] )
 
     test_ApplicationDataStatics();
     test_PackageStatics();
+    test_AppInfoStatics();
 
     test_registration();
 

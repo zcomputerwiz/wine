@@ -32,6 +32,7 @@ import "windows.applicationmodel.resources.core.idl";
 
 namespace Windows.ApplicationModel {
     runtimeclass Package;
+    runtimeclass AppInfo;
     runtimeclass DesignMode;
     runtimeclass LimitedAccessFeatures;
 }

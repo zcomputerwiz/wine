@@ -20,7 +20,7 @@
     </Capabilities>
     <Applications>
         <Application Id="WineTest" Executable="application.exe" EntryPoint="Windows.FullTrustApplication">
-            <uap:VisualElements BackgroundColor="transparent" DisplayName="WineTest" Square150x150Logo="logo.png" Square44x44Logo="logo.png" Description="WineTest" />
+            <uap:VisualElements BackgroundColor="transparent" DisplayName="WineTest App" Square150x150Logo="logo.png" Square44x44Logo="logo.png" Description="WineTest application" />
         </Application>
     </Applications>
     <Extensions>

@@ -61,6 +61,7 @@
 #include "windows.ui.applicationsettings.h"
 #include "accountssettingspaneinterop.h"
 #include "windows.devices.haptics.h"
+#include "windows.applicationmodel.h"   /* AppInfo for the caption of a CoreWindow; used with the ABI names */
 
 extern IActivationFactory *compositor_stub_factory;
 extern HRESULT composition_compositor_create( IInspectable **out );
