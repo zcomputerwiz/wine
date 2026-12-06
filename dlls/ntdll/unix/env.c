@@ -990,7 +990,13 @@ static void add_path_var( WCHAR **env, SIZE_T *pos, SIZE_T *size, const char *na
 {
     WCHAR *nt_name = NULL;
 
-    if (path && unix_to_nt_file_name( path, &nt_name, FILE_OPEN )) return;
+    /* WineExplorer: a path that cannot be converted removes the variable, like a missing one, instead of leaving
+     * an inherited value in place (the app-service broker trusts WINECONFIGDIR as the process's own) */
+    if (path && unix_to_nt_file_name( path, &nt_name, FILE_OPEN ))
+    {
+        free( nt_name );
+        nt_name = NULL;
+    }
     append_envW( env, pos, size, name, nt_name );
     free( nt_name );
 }
