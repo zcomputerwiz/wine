@@ -35523,7 +35523,7 @@ static void test_shared_resource(D3D_FEATURE_LEVEL feature_level)
         keyed_mutex = NULL;
         hr = ID3D11Texture2D_QueryInterface(tex, &IID_IDXGIKeyedMutex, (void **)&keyed_mutex);
         if (desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)
-            todo_wine ok(hr == S_OK, "got %#lx.\n", hr);
+            ok(hr == S_OK, "got %#lx.\n", hr);
         else
             ok(hr == E_NOINTERFACE, "got %#lx.\n", hr);
 
@@ -35538,19 +35538,19 @@ static void test_shared_resource(D3D_FEATURE_LEVEL feature_level)
         hr = IDXGIResource_GetSharedHandle(res, &h);
         if (nthandle)
         {
-            todo_wine ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
+            ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
             ok(h == (HANDLE)0xdeadbeef, "got %p.\n", h);
         }
         else if (desc.MiscFlags)
         {
-            todo_wine ok(hr == S_OK, "got %#lx.\n", hr);
+            ok(hr == S_OK, "got %#lx.\n", hr);
             ok(is_kmt_handle(h), "wrong handle %p.\n", h);
             handle = h;
         }
         else
         {
-            todo_wine ok(hr == S_OK, "got %#lx.\n", hr);
-            todo_wine ok(!h, "got %p.\n", h);
+            ok(hr == S_OK, "got %#lx.\n", hr);
+            ok(!h, "got %p.\n", h);
         }
 
         if (FAILED(hr))
@@ -35787,7 +35787,7 @@ static void test_keyed_mutex(void)
     }
 
     hr = ID3D11Texture2D_QueryInterface(tex, &IID_IDXGIKeyedMutex, (void **)&keyed_mutex);
-    todo_wine ok(hr == S_OK, "got %#lx.\n", hr);
+    ok(hr == S_OK, "got %#lx.\n", hr);
     if (FAILED(hr))
     {
         ID3D11Texture2D_Release(tex);
