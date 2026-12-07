@@ -18,6 +18,7 @@
 
 #include "d2d1_private.h"
 #include <d3dcompiler.h>
+#include "wine/d3d11_update_rect.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(d2d);
 
@@ -118,8 +119,6 @@ static void d2d_clip_stack_pop(struct d2d_clip_stack *stack)
 
 static void d2d_device_context_run_queued_draws(struct d2d_device_context *context);
 
-/* private data of a texture, set by d3d11 (dlls/d3d11/device.c): a RECT that drawing on it is confined to */
-static const GUID wine_d3d11_update_rect = {0x7a0c5d3e, 0x51b2, 0x4f0a, {0x9c, 0x6e, 0x2b, 0x1d, 0x8f, 0x43, 0xa7, 0x65}};
 
 static void d2d_device_context_draw(struct d2d_device_context *render_target, enum d2d_shape_type shape_type,
         ID3D11Buffer *ib, unsigned int index_count, ID3D11Buffer *vb, unsigned int vb_stride,
@@ -186,7 +185,8 @@ static void d2d_device_context_draw(struct d2d_device_context *render_target, en
         scissor_rect.right = max(scissor_rect.left, min(scissor_rect.right, (LONG)update->right));
         scissor_rect.bottom = max(scissor_rect.top, min(scissor_rect.bottom, (LONG)update->bottom));
     }
-    /* the update rectangle that slot 6 of d3d11's private device interface put on the texture */
+    /* the update rectangle that the texture's owner put on it: slot 6 of d3d11's private device interface, or a
+     * DirectComposition surface's BeginDraw */
     if (render_target->target.bitmap->resource)
     {
         UINT size = sizeof(RECT);

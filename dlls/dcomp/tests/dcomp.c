@@ -1639,6 +1639,224 @@ static void test_surface_composition(void)
     DestroyWindow(hwnd);
 }
 
+/* pixel (x, y) of a texture through a staging copy on its own device; 0xdeadbeef on failure */
+static DWORD get_texture_pixel(ID3D11Texture2D *texture, unsigned int x, unsigned int y)
+{
+    D3D11_MAPPED_SUBRESOURCE map;
+    D3D11_TEXTURE2D_DESC desc;
+    ID3D11DeviceContext *context;
+    ID3D11Texture2D *staging;
+    ID3D11Device *device;
+    DWORD value = 0xdeadbeef;
+
+    ID3D11Texture2D_GetDesc(texture, &desc);
+    if (x >= desc.Width || y >= desc.Height)
+        return value;
+    desc.MipLevels = desc.ArraySize = 1;
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    desc.MiscFlags = 0;
+    ID3D11Texture2D_GetDevice(texture, &device);
+    if (SUCCEEDED(ID3D11Device_CreateTexture2D(device, &desc, NULL, &staging)))
+    {
+        ID3D11Device_GetImmediateContext(device, &context);
+        ID3D11DeviceContext_CopyResource(context, (ID3D11Resource *)staging, (ID3D11Resource *)texture);
+        if (SUCCEEDED(ID3D11DeviceContext_Map(context, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &map)))
+        {
+            value = ((DWORD *)((BYTE *)map.pData + y * map.RowPitch))[x];
+            ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)staging, 0);
+        }
+        ID3D11DeviceContext_Release(context);
+        ID3D11Texture2D_Release(staging);
+    }
+    ID3D11Device_Release(device);
+    return value;
+}
+
+/* BeginDraw(rect), a Direct2D Clear of the whole target it hands out (no clip), EndDraw. With subresource, the d2d target is
+ * made from IDXGIResource1::CreateSubresourceSurface of the texture, as the Windows App SDK's compositor does. For a partial
+ * rect the texture is read before EndDraw: the clear colour inside, something else right of the rectangle (Windows hands out
+ * an atlas and reads zero there, Wine keeps the surface's earlier content). */
+static void clear_surface_d2d(ID2D1DeviceContext *context, IDCompositionSurface *surface, const RECT *rect,
+        BOOL subresource, const D2D1_COLOR_F *colour, DWORD bgra)
+{
+    D2D1_BITMAP_PROPERTIES1 props = {{DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED}, 96.0f, 96.0f,
+            D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, NULL};
+    IDXGISurface2 *sub_surface = NULL;
+    IDXGISurface *dxgi_surface;
+    IDXGIResource1 *resource;
+    ID3D11Texture2D *texture;
+    ID2D1Bitmap1 *bitmap;
+    POINT offset;
+    HRESULT hr;
+
+    hr = IDCompositionSurface_BeginDraw(surface, rect, &IID_ID3D11Texture2D, (void **)&texture, &offset);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    if (FAILED(hr))
+        return;
+    if (subresource)
+    {
+        hr = ID3D11Texture2D_QueryInterface(texture, &IID_IDXGIResource1, (void **)&resource);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        hr = IDXGIResource1_CreateSubresourceSurface(resource, 0, &sub_surface);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        IDXGIResource1_Release(resource);
+        dxgi_surface = (IDXGISurface *)sub_surface;
+    }
+    else
+    {
+        hr = ID3D11Texture2D_QueryInterface(texture, &IID_IDXGISurface, (void **)&dxgi_surface);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    }
+    if (SUCCEEDED(hr))
+    {
+        hr = ID2D1DeviceContext_CreateBitmapFromDxgiSurface(context, dxgi_surface, &props, &bitmap);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        if (SUCCEEDED(hr))
+        {
+            ID2D1DeviceContext_SetTarget(context, (ID2D1Image *)bitmap);
+            ID2D1DeviceContext_BeginDraw(context);
+            ID2D1DeviceContext_Clear(context, colour);
+            hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            ID2D1DeviceContext_SetTarget(context, NULL);
+            ID2D1Bitmap1_Release(bitmap);
+            if (rect)
+            {
+                unsigned int width = rect->right - rect->left, height = rect->bottom - rect->top;
+                DWORD inside = get_texture_pixel(texture, offset.x + width / 2, offset.y + height / 2);
+                DWORD outside = get_texture_pixel(texture, offset.x + width + 2, offset.y + height / 2);
+
+                ok(inside == bgra, "Got inside %#lx, expected %#lx.\n", inside, bgra);
+                ok(outside != bgra && outside != 0xdeadbeef, "Got outside %#lx.\n", outside);
+            }
+        }
+        IDXGISurface_Release(dxgi_surface);
+    }
+    ID3D11Texture2D_Release(texture);
+    hr = IDCompositionSurface_EndDraw(surface);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+}
+
+/* Direct2D drawing on what a partial BeginDraw hands out stays inside the update rectangle, a Clear of the whole target
+ * included: the rest of the surface keeps its content. Notepad's compositor redraws one button of its menu strip this way. */
+static void test_surface_partial_clear(void)
+{
+    static const unsigned int window_size = 200, surface_size = 100;
+    static const D2D1_COLOR_F red = {1.0f, 0.0f, 0.0f, 1.0f}, blue = {0.0f, 0.0f, 1.0f, 1.0f};
+    IDCompositionSurfaceFactory *surface_factory;
+    IDCompositionDesktopDevice *desktop_device;
+    ID2D1DeviceContext *d2d_context;
+    IDCompositionDevice *dcomp_device;
+    IDCompositionSurface *surface;
+    ID3D11Device *d3d11_device;
+    IDCompositionTarget *target;
+    IDCompositionVisual *visual;
+    ID2D1Factory1 *d2d_factory;
+    IDXGIDevice *dxgi_device;
+    ID2D1Device *d2d_device;
+    unsigned int i;
+    ULONG refcount;
+    HRESULT hr;
+    HWND hwnd;
+    RECT rect;
+
+    hwnd = CreateWindowExW(WS_EX_TOPMOST, L"static", L"dcomp_surface_partial_clear",
+            WS_OVERLAPPED | WS_VISIBLE, 0, 0, window_size, window_size, NULL, NULL, NULL, NULL);
+    ok(hwnd != NULL, "Failed to create window.\n");
+    if (!hwnd)
+        return;
+    MoveWindow(hwnd, 0, 0, window_size, window_size, TRUE);
+
+    hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0,
+            D3D11_SDK_VERSION, &d3d11_device, NULL, NULL);
+    if (FAILED(hr))
+        hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_WARP, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0,
+                D3D11_SDK_VERSION, &d3d11_device, NULL, NULL);
+    if (FAILED(hr))
+    {
+        skip("Failed to create a D3D11 device, hr %#lx.\n", hr);
+        DestroyWindow(hwnd);
+        return;
+    }
+    hr = ID3D11Device_QueryInterface(d3d11_device, &IID_IDXGIDevice, (void **)&dxgi_device);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &IID_ID2D1Factory1, NULL, (void **)&d2d_factory);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = ID2D1Factory1_CreateDevice(d2d_factory, dxgi_device, &d2d_device);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = ID2D1Device_CreateDeviceContext(d2d_device, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &d2d_context);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    hr = pDCompositionCreateDevice2((IUnknown *)d3d11_device, &IID_IDCompositionDesktopDevice,
+            (void **)&desktop_device);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionDesktopDevice_CreateTargetForHwnd(desktop_device, hwnd, TRUE, &target);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionDesktopDevice_QueryInterface(desktop_device, &IID_IDCompositionDevice, (void **)&dcomp_device);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionDevice_CreateVisual(dcomp_device, &visual);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionDesktopDevice_CreateSurfaceFactory(desktop_device, (IUnknown *)d3d11_device, &surface_factory);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionSurfaceFactory_CreateSurface(surface_factory, surface_size, surface_size,
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &surface);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionVisual_SetContent(visual, (IUnknown *)surface);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionTarget_SetRoot(target, visual);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    for (i = 0; i < 2; ++i)
+    {
+        winetest_push_context(i ? "subresource surface" : "texture surface");
+
+        render_surface_color(d3d11_device, surface, 0.0f, 1.0f, 0.0f);
+        hr = IDCompositionDesktopDevice_Commit(desktop_device);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        hr = IDCompositionDesktopDevice_WaitForCommitCompletion(desktop_device);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        expect_rendered_color(hwnd, 75, 75, RGB(0, 0xff, 0));
+
+        SetRect(&rect, 10, 10, 40, 40);
+        clear_surface_d2d(d2d_context, surface, &rect, i, &red, 0xffff0000);
+        hr = IDCompositionDesktopDevice_Commit(desktop_device);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        hr = IDCompositionDesktopDevice_WaitForCommitCompletion(desktop_device);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        expect_rendered_color(hwnd, 25, 25, RGB(0xff, 0, 0));
+        expect_rendered_color(hwnd, 75, 75, RGB(0, 0xff, 0));
+        expect_rendered_color(hwnd, 45, 25, RGB(0, 0xff, 0));
+
+        /* the next draw of the whole surface is not confined to the earlier rectangle */
+        clear_surface_d2d(d2d_context, surface, NULL, i, &blue, 0xff0000ff);
+        hr = IDCompositionDesktopDevice_Commit(desktop_device);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        hr = IDCompositionDesktopDevice_WaitForCommitCompletion(desktop_device);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        expect_rendered_color(hwnd, 25, 25, RGB(0, 0, 0xff));
+        expect_rendered_color(hwnd, 75, 75, RGB(0, 0, 0xff));
+
+        winetest_pop_context();
+    }
+
+    IDCompositionVisual_SetContent(visual, NULL);
+    IDCompositionSurface_Release(surface);
+    IDCompositionSurfaceFactory_Release(surface_factory);
+    IDCompositionTarget_Release(target);
+    IDCompositionVisual_Release(visual);
+    IDCompositionDevice_Release(dcomp_device);
+    IDCompositionDesktopDevice_Release(desktop_device);
+    ID2D1DeviceContext_Release(d2d_context);
+    ID2D1Device_Release(d2d_device);
+    ID2D1Factory1_Release(d2d_factory);
+    IDXGIDevice_Release(dxgi_device);
+    refcount = ID3D11Device_Release(d3d11_device);
+    ok(!refcount, "Device has %lu references left.\n", refcount);
+    DestroyWindow(hwnd);
+}
+
 typedef HRESULT (STDMETHODCALLTYPE *open_shared_t)(void *iface, HANDLE handle, REFIID iid, void **out);
 
 static HRESULT open_shared(IDCompositionDesktopDevice *device, HANDLE handle, REFIID iid, void **out)
@@ -3523,6 +3741,7 @@ START_TEST(dcomp)
     test_surface_begin_end_Draw();
     test_surface_suspend_scroll_virtual();
     test_surface_composition();
+    test_surface_partial_clear();
     test_shared_visual_portal();
     test_shared_visual_portal_cases();
     test_shared_visual_portal_viewer_thread();
