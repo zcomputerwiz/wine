@@ -615,6 +615,7 @@ struct d3d_device
     SIZE_T context_state_count;
 
     struct list shared_textures;
+    UINT kmt_device;        /* D3DKMT_HANDLE of the device that opens legacy (KMT) shared handles, created on first use */
 };
 
 void d3d11_device_context_flush_shared_resources(struct d3d11_device_context *context);

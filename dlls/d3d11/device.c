@@ -5435,14 +5435,175 @@ static HRESULT STDMETHODCALLTYPE d3d11_device_CreateDeferredContext(ID3D11Device
     return S_OK;
 }
 
+/* Creates this device's texture for a shared Texture2D opened from an NT handle or a legacy (KMT) handle: it reads
+ * and writes the sharing process's memory (WineSharedTex_<pid>_<seq>) and keeps the D3DKMT resource and keyed mutex. */
+static HRESULT d3d11_device_open_shared_texture2d(ID3D11Device5 *iface, const struct d3dkmt_d3d11_desc *desc,
+        D3DKMT_HANDLE kmt_resource, D3DKMT_HANDLE kmt_keyed_mutex, HANDLE nt_handle, ID3D11Resource **out)
+{
+    HRESULT hr;
+    ID3D11Texture2D *texture;
+    struct d3d_texture2d *tex_impl;
+    D3D11_TEXTURE2D_DESC tex_desc = desc->d3d11_2d;
+    DWORD width = tex_desc.Width, height = tex_desc.Height, pitch;
+    HANDLE shared_mapping = NULL;
+    void *shared_memory = NULL;
+
+    if (tex_desc.MipLevels != 1 || tex_desc.ArraySize != 1 || tex_desc.SampleDesc.Count != 1)
+    {
+        WARN("Rejecting unsupported layout: mips %u, array %u, samples %u.\n",
+             tex_desc.MipLevels, tex_desc.ArraySize, tex_desc.SampleDesc.Count);
+        return E_INVALIDARG;
+    }
+
+    if (!width || !height || width > 16384 || height > 16384)
+    {
+        WARN("Rejecting invalid dimensions %ux%u.\n", (unsigned int)width, (unsigned int)height);
+        return E_INVALIDARG;
+    }
+
+    switch (tex_desc.Format)
+    {
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+            pitch = width * 4;
+            break;
+        default:
+            WARN("Rejecting unsupported format %#x.\n", tex_desc.Format);
+            return E_INVALIDARG;
+    }
+
+    if (pitch / 4 != width || (size_t)height * pitch / pitch != height)
+        return E_INVALIDARG;
+
+    if (desc->dxgi.unknown_2)
+    {
+        WCHAR map_name[64];
+        swprintf(map_name, ARRAY_SIZE(map_name), L"WineSharedTex_%08lx_%08lx",
+                 (DWORD)desc->dxgi.unknown_2, (DWORD)desc->dxgi.unknown_3);
+        shared_mapping = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, map_name);
+        if (shared_mapping)
+        {
+            char *base = MapViewOfFile(shared_mapping, FILE_MAP_ALL_ACCESS, 0, 0,
+                                       WINE_DXGI_SHARED_HEADER_SIZE + height * pitch);
+            if (base) shared_memory = base + WINE_DXGI_SHARED_HEADER_SIZE;
+        }
+    }
+
+    hr = ID3D11Device5_CreateTexture2D(iface, &tex_desc, NULL, &texture);
+    if (FAILED(hr))
+    {
+        if (shared_memory) UnmapViewOfFile(wine_dxgi_shared_base(shared_memory));
+        if (shared_mapping) CloseHandle(shared_mapping);
+        return hr;
+    }
+
+    tex_impl = unsafe_impl_from_ID3D11Texture2D(texture);
+    if (tex_impl)
+    {
+        tex_impl->opened = TRUE;
+        if (shared_memory)
+            tex_impl->shared_seen = *wine_dxgi_shared_sequence(shared_memory);
+        tex_impl->shared_mapping = shared_mapping;
+        tex_impl->shared_memory = shared_memory;
+        tex_impl->shared_memory_size = height * pitch;
+        tex_impl->shared_pitch = pitch;
+        tex_impl->is_shared = TRUE;
+
+        if (shared_memory && tex_impl->wined3d_texture)
+            wined3d_texture_update_desc(tex_impl->wined3d_texture, 0, shared_memory, pitch);
+    }
+
+    /* Pass KMT resource and keyed mutex handles to DXGI resource */
+    {
+        IDXGIResource1 *dxgi_res;
+        if (SUCCEEDED(ID3D11Texture2D_QueryInterface(texture, &IID_IDXGIResource1, (void **)&dxgi_res)))
+        {
+            struct wine_dxgi_shared_data sdata = {0};
+            sdata.kmt_resource = kmt_resource;
+            sdata.kmt_keyed_mutex = kmt_keyed_mutex;
+            sdata.nt_handle = nt_handle;
+            sdata.shared_mapping = shared_mapping;
+            sdata.shared_memory = shared_memory;
+            sdata.shared_memory_size = height * pitch;
+            sdata.shared_pitch = pitch;
+            IDXGIResource1_SetPrivateData(dxgi_res, &IID_WineDXGISharedData, sizeof(sdata), &sdata);
+            IDXGIResource1_Release(dxgi_res);
+        }
+    }
+
+    *out = (ID3D11Resource *)texture;
+    return S_OK;
+}
+
+/* The D3DKMT device that opens legacy shared handles: D3DKMTQueryResourceInfo and D3DKMTOpenResource2 take one, as on
+ * Windows. It belongs to the device's adapter and lives as long as the device. */
+static D3DKMT_HANDLE d3d_device_get_kmt_device(struct d3d_device *device)
+{
+    D3DKMT_OPENADAPTERFROMLUID open_adapter = {0};
+    D3DKMT_CLOSEADAPTER close_adapter = {0};
+    D3DKMT_CREATEDEVICE create = {0};
+    D3DKMT_DESTROYDEVICE destroy = {0};
+    IDXGIDevice *dxgi_device;
+    IDXGIAdapter *adapter;
+    DXGI_ADAPTER_DESC adapter_desc;
+    NTSTATUS status;
+    HRESULT hr;
+
+    if (device->kmt_device)
+        return device->kmt_device;
+
+    if (FAILED(hr = ID3D11Device5_QueryInterface(&device->ID3D11Device5_iface, &IID_IDXGIDevice, (void **)&dxgi_device)))
+        return 0;
+    hr = IDXGIDevice_GetAdapter(dxgi_device, &adapter);
+    IDXGIDevice_Release(dxgi_device);
+    if (FAILED(hr))
+        return 0;
+    hr = IDXGIAdapter_GetDesc(adapter, &adapter_desc);
+    IDXGIAdapter_Release(adapter);
+    if (FAILED(hr))
+        return 0;
+
+    open_adapter.AdapterLuid = adapter_desc.AdapterLuid;
+    if ((status = NtGdiDdDDIOpenAdapterFromLuid(&open_adapter)))
+    {
+        WARN("Failed to open the adapter, status %#lx.\n", status);
+        return 0;
+    }
+    create.hAdapter = open_adapter.hAdapter;
+    status = NtGdiDdDDICreateDevice(&create);
+    close_adapter.hAdapter = open_adapter.hAdapter;
+    NtGdiDdDDICloseAdapter(&close_adapter);
+    if (status)
+    {
+        WARN("Failed to create a D3DKMT device, status %#lx.\n", status);
+        return 0;
+    }
+
+    if (InterlockedCompareExchange((LONG *)&device->kmt_device, create.hDevice, 0))
+    {
+        destroy.hDevice = create.hDevice;
+        NtGdiDdDDIDestroyDevice(&destroy);
+    }
+    return device->kmt_device;
+}
+
 static HRESULT STDMETHODCALLTYPE d3d11_device_OpenSharedResource(ID3D11Device5 *iface, HANDLE resource, REFIID iid,
         void **out)
 {
+    struct d3d_device *device = impl_from_ID3D11Device5(iface);
     D3DKMT_QUERYRESOURCEINFO query = {0};
     D3DKMT_OPENRESOURCE open = {0};
+    D3DKMT_OPENKEYEDMUTEX2 open_mutex = {0};
+    D3DKMT_DESTROYKEYEDMUTEX destroy_mutex = {0};
     D3DDDI_OPENALLOCATIONINFO2 alloc_info[1] = {0};
     struct d3dkmt_d3d11_desc desc = {0};
     ID3D11Resource *d3d_resource;
+    D3DKMT_HANDLE kmt_device;
     NTSTATUS status;
     HRESULT hr;
 
@@ -5460,7 +5621,10 @@ static HRESULT STDMETHODCALLTYPE d3d11_device_OpenSharedResource(ID3D11Device5 *
         return E_INVALIDARG;
     }
 
-    query.hDevice = 0;
+    if (!(kmt_device = d3d_device_get_kmt_device(device)))
+        return E_INVALIDARG;
+
+    query.hDevice = kmt_device;
     query.hGlobalShare = HandleToULong(resource);
     status = NtGdiDdDDIQueryResourceInfo(&query);
     if (status)
@@ -5469,7 +5633,7 @@ static HRESULT STDMETHODCALLTYPE d3d11_device_OpenSharedResource(ID3D11Device5 *
         return E_INVALIDARG;
     }
 
-    open.hDevice = 0;
+    open.hDevice = kmt_device;
     open.hGlobalShare = HandleToULong(resource);
     open.NumAllocations = 1;
     open.pOpenAllocationInfo2 = alloc_info;
@@ -5490,28 +5654,45 @@ static HRESULT STDMETHODCALLTYPE d3d11_device_OpenSharedResource(ID3D11Device5 *
             return hr;
         d3d_resource = (ID3D11Resource *)buffer;
     }
+    else if (desc.dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D)
+    {
+        /* the sharing texture's keyed mutex travels as its global handle in the runtime data */
+        if (desc.dxgi.keyed_mutex && desc.dxgi.mutex_handle)
+        {
+            open_mutex.hSharedHandle = desc.dxgi.mutex_handle;
+            if ((status = NtGdiDdDDIOpenKeyedMutex2(&open_mutex)))
+            {
+                WARN("OpenKeyedMutex2 failed, status %#lx.\n", status);
+                return E_INVALIDARG;
+            }
+        }
+        if (FAILED(hr = d3d11_device_open_shared_texture2d(iface, &desc, open.hResource, open_mutex.hKeyedMutex,
+                NULL, &d3d_resource)))
+        {
+            if (open_mutex.hKeyedMutex)
+            {
+                destroy_mutex.hKeyedMutex = open_mutex.hKeyedMutex;
+                NtGdiDdDDIDestroyKeyedMutex(&destroy_mutex);
+            }
+            return hr;
+        }
+    }
     else
     {
         ID3D11Texture2D *texture;
         D3D11_TEXTURE2D_DESC tex_desc;
 
-        if (desc.dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D)
-        {
-            tex_desc = desc.d3d11_2d;
-        }
-        else
-        {
-            memset(&tex_desc, 0, sizeof(tex_desc));
-            tex_desc.Width = desc.dxgi.width ? desc.dxgi.width : 256;
-            tex_desc.Height = desc.dxgi.height ? desc.dxgi.height : 256;
-            tex_desc.Format = desc.dxgi.format ? desc.dxgi.format : DXGI_FORMAT_R8G8B8A8_UNORM;
-            tex_desc.MipLevels = 1;
-            tex_desc.ArraySize = 1;
-            tex_desc.SampleDesc.Count = 1;
-            tex_desc.Usage = D3D11_USAGE_DEFAULT;
-            tex_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-            tex_desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
-        }
+        /* a handle shared by another runtime, with only the DXGI part of the description */
+        memset(&tex_desc, 0, sizeof(tex_desc));
+        tex_desc.Width = desc.dxgi.width ? desc.dxgi.width : 256;
+        tex_desc.Height = desc.dxgi.height ? desc.dxgi.height : 256;
+        tex_desc.Format = desc.dxgi.format ? desc.dxgi.format : DXGI_FORMAT_R8G8B8A8_UNORM;
+        tex_desc.MipLevels = 1;
+        tex_desc.ArraySize = 1;
+        tex_desc.SampleDesc.Count = 1;
+        tex_desc.Usage = D3D11_USAGE_DEFAULT;
+        tex_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        tex_desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
 
         hr = ID3D11Device5_CreateTexture2D(iface, &tex_desc, NULL, &texture);
         if (FAILED(hr))
@@ -6238,102 +6419,9 @@ static HRESULT STDMETHODCALLTYPE d3d11_device_OpenSharedResource1(ID3D11Device5 
     }
     else if (desc.dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D)
     {
-        ID3D11Texture2D *texture;
-        struct d3d_texture2d *tex_impl;
-        D3D11_TEXTURE2D_DESC tex_desc = desc.d3d11_2d;
-        DWORD width = tex_desc.Width, height = tex_desc.Height, pitch;
-        HANDLE shared_mapping = NULL;
-        void *shared_memory = NULL;
-
-        if (tex_desc.MipLevels != 1 || tex_desc.ArraySize != 1 || tex_desc.SampleDesc.Count != 1)
-        {
-            WARN("Rejecting unsupported layout: mips %u, array %u, samples %u.\n",
-                 tex_desc.MipLevels, tex_desc.ArraySize, tex_desc.SampleDesc.Count);
-            return E_INVALIDARG;
-        }
-
-        if (!width || !height || width > 16384 || height > 16384)
-        {
-            WARN("Rejecting invalid dimensions %ux%u.\n", (unsigned int)width, (unsigned int)height);
-            return E_INVALIDARG;
-        }
-
-        switch (tex_desc.Format)
-        {
-            case DXGI_FORMAT_R8G8B8A8_UNORM:
-            case DXGI_FORMAT_B8G8R8A8_UNORM:
-            case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-            case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-            case DXGI_FORMAT_R8G8B8A8_TYPELESS:
-            case DXGI_FORMAT_B8G8R8A8_TYPELESS:
-            case DXGI_FORMAT_R10G10B10A2_UNORM:
-                pitch = width * 4;
-                break;
-            default:
-                WARN("Rejecting unsupported format %#x.\n", tex_desc.Format);
-                return E_INVALIDARG;
-        }
-
-        if (pitch / 4 != width || (size_t)height * pitch / pitch != height)
-            return E_INVALIDARG;
-
-        if (desc.dxgi.unknown_2)
-        {
-            WCHAR map_name[64];
-            swprintf(map_name, ARRAY_SIZE(map_name), L"WineSharedTex_%08lx_%08lx",
-                     (DWORD)desc.dxgi.unknown_2, (DWORD)desc.dxgi.unknown_3);
-            shared_mapping = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, map_name);
-            if (shared_mapping)
-            {
-                char *base = MapViewOfFile(shared_mapping, FILE_MAP_ALL_ACCESS, 0, 0,
-                                           WINE_DXGI_SHARED_HEADER_SIZE + height * pitch);
-                if (base) shared_memory = base + WINE_DXGI_SHARED_HEADER_SIZE;
-            }
-        }
-
-        hr = ID3D11Device5_CreateTexture2D(iface, &tex_desc, NULL, &texture);
-        if (FAILED(hr))
-        {
-            if (shared_memory) UnmapViewOfFile(wine_dxgi_shared_base(shared_memory));
-            if (shared_mapping) CloseHandle(shared_mapping);
+        if (FAILED(hr = d3d11_device_open_shared_texture2d(iface, &desc, open.hResource, open.hKeyedMutex,
+                handle, &d3d_resource)))
             return hr;
-        }
-
-        tex_impl = unsafe_impl_from_ID3D11Texture2D(texture);
-        if (tex_impl)
-        {
-            tex_impl->opened = TRUE;
-            if (shared_memory)
-                tex_impl->shared_seen = *wine_dxgi_shared_sequence(shared_memory);
-            tex_impl->shared_mapping = shared_mapping;
-            tex_impl->shared_memory = shared_memory;
-            tex_impl->shared_memory_size = height * pitch;
-            tex_impl->shared_pitch = pitch;
-            tex_impl->is_shared = TRUE;
-
-            if (shared_memory && tex_impl->wined3d_texture)
-                wined3d_texture_update_desc(tex_impl->wined3d_texture, 0, shared_memory, pitch);
-        }
-
-        /* Pass KMT resource and keyed mutex handles to DXGI resource */
-        {
-            IDXGIResource1 *dxgi_res;
-            if (SUCCEEDED(ID3D11Texture2D_QueryInterface(texture, &IID_IDXGIResource1, (void **)&dxgi_res)))
-            {
-                struct wine_dxgi_shared_data sdata = {0};
-                sdata.kmt_resource = open.hResource;
-                sdata.kmt_keyed_mutex = open.hKeyedMutex;
-                sdata.nt_handle = handle;
-                sdata.shared_mapping = shared_mapping;
-                sdata.shared_memory = shared_memory;
-                sdata.shared_memory_size = height * pitch;
-                sdata.shared_pitch = pitch;
-                IDXGIResource1_SetPrivateData(dxgi_res, &IID_WineDXGISharedData, sizeof(sdata), &sdata);
-                IDXGIResource1_Release(dxgi_res);
-            }
-        }
-
-        d3d_resource = (ID3D11Resource *)texture;
     }
     else
     {
@@ -6868,6 +6956,11 @@ static ULONG STDMETHODCALLTYPE d3d_device_inner_Release(IUnknown *iface)
         }
         free(device->context_states);
         d3d11_device_context_cleanup(&device->immediate_context);
+        if (device->kmt_device)
+        {
+            D3DKMT_DESTROYDEVICE destroy = {.hDevice = device->kmt_device};
+            NtGdiDdDDIDestroyDevice(&destroy);
+        }
         if (device->wined3d_device)
         {
             wined3d_device_decref(device->wined3d_device);
@@ -9475,4 +9568,5 @@ void d3d_device_init(struct d3d_device *device, void *outer_unknown)
     wine_rb_init(&device->sampler_states, d3d_sampler_state_compare);
 
     list_init(&device->shared_textures);
+    device->kmt_device = 0;
 }
