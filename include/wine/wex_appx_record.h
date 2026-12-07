@@ -49,6 +49,11 @@
  * Windows code (kernelbase, wexappx, the app-service broker) by its DOS path. */
 #define WEX_RECORD_MACHINE_CATALOG_UNIX  "dosdevices/c:/ProgramData/WineExplorer/appx-catalog"
 #define WEX_RECORD_MACHINE_CATALOG       L"C:\\ProgramData\\WineExplorer\\appx-catalog"
+/* The package directories of the machine's packages: C:\Program Files\WindowsApps\PackageFullName, the one fixed
+ * place (never %ProgramFiles%); a machine record whose root is anywhere else is corrupt
+ * (wex_record_machine_root). */
+#define WEX_RECORD_MACHINE_STORE         L"C:\\Program Files\\WindowsApps"
+#define WEX_RECORD_MACHINE_STORE_ASCII   "C:\\Program Files\\WindowsApps"
 
 struct wex_record_field
 {
@@ -224,9 +229,25 @@ static inline int wex_record_valid_root( const struct wex_record_field *root, co
            wex_record_equal_field( &last, full_name );
 }
 
-/* a package full name, Name_Version_Architecture_ResourceId_PublisherId (the one grammar: the server's and the
- * broker's split_full_name call this and only compute offsets): name characters and exactly four underscores, a name before the first, a publisher id after the last,
- * not starting with a dot */
+/* the root of a record in the machine's catalog: exactly WEX_RECORD_MACHINE_STORE\full_name (ASCII case ignored),
+ * nothing deeper and nothing elsewhere; 1 when it is */
+static inline int wex_record_machine_root( const struct wex_record_field *root, const struct wex_record_field *full_name )
+{
+    static const char store[] = WEX_RECORD_MACHINE_STORE_ASCII "\\";
+    const size_t store_len = sizeof(store) - 1;
+    struct wex_record_field last;
+
+    if (root->len != store_len + full_name->len) return 0;
+    if (!wex_record_equal_ascii( root->str, store_len, store, store_len )) return 0;
+    last.str = root->str + store_len;
+    last.len = full_name->len;
+    return wex_record_equal_field( &last, full_name );
+}
+
+/* a package full name, Name_Version_Architecture_ResourceId_PublisherId (the one grammar: the server's
+ * split_full_name and wexappx's valid_full_name call this; split_full_name then only computes offsets): name
+ * characters and exactly four underscores, a name before the first, a publisher id after the last, not starting
+ * with a dot */
 static inline int wex_record_valid_full_name( const struct wex_record_field *name )
 {
     size_t i, count = 0, first = 0, last = 0;

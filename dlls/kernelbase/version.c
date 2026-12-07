@@ -43,7 +43,7 @@
 
 #include "kernelbase.h"
 #include "wine/debug.h"
-#include "wine/wex_appx_record.h"   /* WEX_RECORD_MACHINE_CATALOG */
+#include "wine/wex_appx_record.h"   /* WEX_RECORD_MACHINE_CATALOG, wex_record_machine_root */
 
 WINE_DEFAULT_DEBUG_CHANNEL(ver);
 
@@ -2268,7 +2268,15 @@ static LONG package_record_read( enum catalog catalog, const WCHAR *full_name, s
     pkg_free( text );
     if (!have_root) return ERROR_NOT_FOUND;
     /* the machine's catalog holds the packages installed for every user: frameworks and applications (wexappx install
-     * --all-users); only an administrator writes there */
+     * --all-users); only an administrator writes there, and such a package lives in C:\Program Files\WindowsApps
+     * only: a record whose root is elsewhere is not a package (the server refuses it too) */
+    if (catalog == CATALOG_MACHINE)
+    {
+        struct wex_record_field root = { rec->root, wcslen( rec->root ) };
+        struct wex_record_field name = { full_name, wcslen( full_name ) };
+
+        if (!wex_record_machine_root( &root, &name )) return ERROR_NOT_FOUND;
+    }
     return ERROR_SUCCESS;
 }
 

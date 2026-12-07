@@ -365,7 +365,8 @@ static unsigned int dependency_classes( const WCHAR *text, size_t text_len, size
         }
         /* the same whole-record check as the package's own record (about 20 KB of stack; the server's is ample) */
         dep_name = full_name_field( name, fields[1].len, name_buffer );
-        if (!wex_record_check( dep_text, dep_len, &dep_name, &dep_root, &dep_root_rel ))
+        if (!wex_record_check( dep_text, dep_len, &dep_name, &dep_root, &dep_root_rel ) ||
+            !wex_record_machine_root( &dep_root, &dep_name ))   /* a machine package lives in WindowsApps only */
         {
             free( dep_text );
             status = STATUS_FILE_CORRUPT_ERROR;
@@ -402,7 +403,7 @@ struct uwp_context *uwp_context_from_aumid( const WCHAR *aumid, data_size_t len 
     WCHAR *text, *out, *dep_classes;
     unsigned int dep_status;
     struct stat st;
-    int fd, ret;
+    int fd, ret, machine = 0;
 
     /* FamilyName!ApplicationId */
     if (!count || (len & 1) || count > FULL_NAME_MAX + 1 + APP_ID_MAX) goto invalid;
@@ -422,6 +423,7 @@ struct uwp_context *uwp_context_from_aumid( const WCHAR *aumid, data_size_t len 
     {
         if (get_error() != STATUS_NOT_FOUND) return NULL;
         catalog = MACHINE_CATALOG_DIR;
+        machine = 1;
         if (!(full_len = find_package( catalog, &family, full_name ))) return NULL;
         set_error( STATUS_SUCCESS );   /* the user's catalog had none: that error is not the answer */
     }
@@ -433,6 +435,9 @@ struct uwp_context *uwp_context_from_aumid( const WCHAR *aumid, data_size_t len 
      * is corrupt for every application in it. */
     name_field = full_name_field( full_name, full_len, name_buffer );
     if (!wex_record_check( text, text_len, &name_field, &root, &root_rel )) goto corrupt;
+    /* a package of the machine's catalog lives in C:\Program Files\WindowsApps, nowhere else: a record that puts its
+     * root elsewhere (a folder a user controls) is corrupt */
+    if (machine && !wex_record_machine_root( &root, &name_field )) goto corrupt;
 
     pos = text;
     end = text + text_len;
