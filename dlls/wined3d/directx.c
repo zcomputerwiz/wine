@@ -195,6 +195,90 @@ ULONG CDECL wined3d_incref(struct wined3d *wined3d)
     return refcount;
 }
 
+/* DXGI makes a wined3d object for each factory, and Direct3D 10 and 11 make a factory for each device. Initialising an
+ * adapter creates GL contexts and draws to test the formats, which takes hundreds of milliseconds without a hardware driver;
+ * the Windows App SDK makes a device for every popup window (Notepad's menus waited for it). So the wined3d objects of DXGI
+ * and DXCore (creation flags 0) share one adapter, which the process keeps for the next factory while the displays stay
+ * the same: a factory made after a display was added or removed gets a new adapter with the new outputs, as on Windows a
+ * new factory sees the new outputs. The adapter's own memory count (QueryVideoMemoryInfo uses it when D3DKMT gives none)
+ * is then that of the process, as Windows counts it. Direct3D 9 and older keep an adapter for each object. */
+static SRWLOCK shared_adapter_lock = SRWLOCK_INIT;
+static struct wined3d_adapter *shared_adapter;
+
+/* under shared_adapter_lock: whether the attached displays are still the adapter's outputs, in the order of
+ * wined3d_adapter_init (the primary one first) */
+static bool wined3d_adapter_outputs_current(const struct wined3d_adapter *adapter)
+{
+    DISPLAY_DEVICEW display_device = {.cb = sizeof(display_device)};
+    unsigned int device_idx = 0, count = 0, primary_idx = 0, i;
+    WCHAR (*names)[CCHDEVICENAME];
+    bool ret = false;
+
+    if (!(names = calloc(adapter->output_count + 1, sizeof(*names))))
+        return false;
+    while (EnumDisplayDevicesW(NULL, device_idx++, &display_device, 0))
+    {
+        if (!(display_device.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP))
+            continue;
+        if (count == adapter->output_count)
+            goto done;
+        if (display_device.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE)
+            primary_idx = count;
+        lstrcpynW(names[count++], display_device.DeviceName, CCHDEVICENAME);
+    }
+    if (count != adapter->output_count)
+        goto done;
+    if (primary_idx)
+    {
+        memcpy(names[count], names[0], sizeof(*names));
+        memcpy(names[0], names[primary_idx], sizeof(*names));
+        memcpy(names[primary_idx], names[count], sizeof(*names));
+    }
+    for (i = 0; i < count; ++i)
+        if (wcscmp(names[i], adapter->outputs[i].device_name))
+            goto done;
+    ret = true;
+done:
+    free(names);
+    return ret;
+}
+
+/* Drops a reference to a shared adapter; returns whether the adapter is to be destroyed (an adapter that is not shared
+ * always is). */
+static bool wined3d_adapter_release_shared(struct wined3d_adapter *adapter)
+{
+    unsigned int refcount;
+
+    if (!adapter->shared_refcount)
+        return true;
+    AcquireSRWLockExclusive(&shared_adapter_lock);
+    refcount = --adapter->shared_refcount;
+    if (!refcount && shared_adapter == adapter)
+        shared_adapter = NULL;
+    ReleaseSRWLockExclusive(&shared_adapter_lock);
+    return !refcount;
+}
+
+static void wined3d_adapter_destroy(struct wined3d_adapter *adapter)
+{
+    wined3d_mutex_lock();
+    adapter->adapter_ops->adapter_destroy(adapter);
+    wined3d_mutex_unlock();
+}
+
+/* The process no longer keeps the shared adapter (wined3d is unloaded). */
+void wined3d_release_shared_adapter(void)
+{
+    struct wined3d_adapter *adapter;
+
+    AcquireSRWLockExclusive(&shared_adapter_lock);
+    adapter = shared_adapter;
+    shared_adapter = NULL;
+    ReleaseSRWLockExclusive(&shared_adapter_lock);
+    if (adapter && wined3d_adapter_release_shared(adapter))
+        wined3d_adapter_destroy(adapter);
+}
+
 ULONG CDECL wined3d_decref(struct wined3d *wined3d)
 {
     unsigned int refcount = InterlockedDecrement(&wined3d->ref);
@@ -205,15 +289,14 @@ ULONG CDECL wined3d_decref(struct wined3d *wined3d)
     {
         unsigned int i;
 
-        wined3d_mutex_lock();
         for (i = 0; i < wined3d->adapter_count; ++i)
         {
             struct wined3d_adapter *adapter = wined3d->adapters[i];
 
-            adapter->adapter_ops->adapter_destroy(adapter);
+            if (wined3d_adapter_release_shared(adapter))
+                wined3d_adapter_destroy(adapter);
         }
         free(wined3d);
-        wined3d_mutex_unlock();
     }
 
     return refcount;
@@ -3541,6 +3624,41 @@ HRESULT wined3d_init(struct wined3d *wined3d, uint32_t flags)
     wined3d->flags = flags;
 
     TRACE("Initialising adapters.\n");
+
+    if (!flags)
+    {
+        struct wined3d_adapter *adapter, *stale = NULL;
+
+        AcquireSRWLockExclusive(&shared_adapter_lock);
+        if ((adapter = shared_adapter) && !wined3d_adapter_outputs_current(adapter))
+        {
+            TRACE("The displays changed, not reusing adapter %p.\n", adapter);
+            /* the cache's reference; the factories that use it keep theirs */
+            if (!--adapter->shared_refcount)
+                stale = adapter;
+            shared_adapter = adapter = NULL;
+        }
+        if (adapter)
+        {
+            ++adapter->shared_refcount;
+            TRACE("Reusing adapter %p.\n", adapter);
+        }
+        else if ((adapter = wined3d_adapter_create(0, flags)))
+        {
+            adapter->shared_refcount = 2;
+            shared_adapter = adapter;
+        }
+        ReleaseSRWLockExclusive(&shared_adapter_lock);
+        if (stale)
+            wined3d_adapter_destroy(stale);
+        if (!(wined3d->adapters[0] = adapter))
+        {
+            WARN("Failed to create adapter.\n");
+            return E_FAIL;
+        }
+        wined3d->adapter_count = 1;
+        return WINED3D_OK;
+    }
 
     if (!(wined3d->adapters[0] = wined3d_adapter_create(0, flags)))
     {
