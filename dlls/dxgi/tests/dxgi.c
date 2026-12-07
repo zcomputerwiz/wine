@@ -9317,24 +9317,56 @@ static void test_subresource_surface(void)
     ok(!refcount, "Device has %lu references left.\n", refcount);
 }
 
-/* Wine only: older Windows' output ownership, kept behind WINE_EXPERIMENTAL=dxgiownership. */
-static void test_output_ownership_experimental(void)
-{
-    WCHAR saved[256];
-    DWORD len;
+/* On Wine, WINE_EXPERIMENTAL=dxgiownership turns on older Windows' output ownership. The tests set the variable
+ * themselves, so a run whose environment already names dxgiownership (or "all") still tests the default: first without
+ * it, as current Windows, then, on Wine only, with it. */
+static WCHAR saved_experimental[256];
+static DWORD saved_experimental_len;
 
+static void set_experimental(const WCHAR *value)
+{
+    saved_experimental_len = GetEnvironmentVariableW(L"WINE_EXPERIMENTAL", saved_experimental,
+            ARRAY_SIZE(saved_experimental));
+    SetEnvironmentVariableW(L"WINE_EXPERIMENTAL", value);
+}
+
+static void restore_experimental(void)
+{
+    SetEnvironmentVariableW(L"WINE_EXPERIMENTAL", saved_experimental_len
+            && saved_experimental_len < ARRAY_SIZE(saved_experimental) ? saved_experimental : NULL);
+}
+
+static void test_output_ownership_both(void)
+{
     if (strcmp(winetest_platform, "wine"))
+    {
+        run_on_d3d10(test_output_ownership);
+        test_output_ownership_factories();
         return;
+    }
+
+    set_experimental(L"none");
+    run_on_d3d10(test_output_ownership);
+    test_output_ownership_factories();
+    restore_experimental();
 
     winetest_push_context("dxgiownership");
-    len = GetEnvironmentVariableW(L"WINE_EXPERIMENTAL", saved, ARRAY_SIZE(saved));
-    SetEnvironmentVariableW(L"WINE_EXPERIMENTAL", L"dxgiownership");
+    set_experimental(L"dxgiownership");
     vidpn_ownership = TRUE;
     run_on_d3d10(test_output_ownership);
     test_output_ownership_factories();
     vidpn_ownership = FALSE;
-    SetEnvironmentVariableW(L"WINE_EXPERIMENTAL", len && len < ARRAY_SIZE(saved) ? saved : NULL);
+    restore_experimental();
     winetest_pop_context();
+}
+
+static void test_output_ownership_d3d12(void)
+{
+    if (!strcmp(winetest_platform, "wine"))
+        set_experimental(L"none");
+    run_on_d3d12(test_output_ownership);
+    if (!strcmp(winetest_platform, "wine"))
+        restore_experimental();
 }
 
 START_TEST(dxgi)
@@ -9416,9 +9448,7 @@ START_TEST(dxgi)
     run_on_d3d10(test_swapchain_present);
     run_on_d3d10(test_swapchain_backbuffer_index);
     run_on_d3d10(test_swapchain_formats);
-    run_on_d3d10(test_output_ownership);
-    test_output_ownership_factories();
-    test_output_ownership_experimental();
+    test_output_ownership_both();
     run_on_d3d10(test_cursor_clipping);
     run_on_d3d10(test_frame_latency_event);
     run_on_d3d10(test_get_containing_output);
@@ -9453,7 +9483,7 @@ START_TEST(dxgi)
     run_on_d3d12(test_swapchain_present);
     run_on_d3d12(test_swapchain_backbuffer_index);
     run_on_d3d12(test_swapchain_formats);
-    run_on_d3d12(test_output_ownership);
+    test_output_ownership_d3d12();
     run_on_d3d12(test_cursor_clipping);
     run_on_d3d12(test_frame_latency_event);
     run_on_d3d12(test_colour_space_support);
