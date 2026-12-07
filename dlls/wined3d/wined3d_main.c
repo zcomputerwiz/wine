@@ -524,6 +524,8 @@ static BOOL wined3d_dll_destroy(HINSTANCE hInstDLL)
     DWORD wined3d_context_tls_idx = context_get_tls_idx();
     unsigned int i;
 
+    wined3d_release_shared_adapter();
+
     if (!TlsFree(wined3d_context_tls_idx))
     {
         unsigned int err = GetLastError();

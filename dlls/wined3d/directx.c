@@ -74,29 +74,75 @@ const GLenum magLookup[] =
     GL_NEAREST, GL_NEAREST, GL_LINEAR,
 };
 
-void CDECL wined3d_output_release_ownership(const struct wined3d_output *output)
+/* The D3DKMT device through which this wined3d object owns the output: one per object and output, as the adapter (and
+ * so the output) may be shared by the objects of several DXGI factories. Called under the wined3d mutex. */
+static D3DKMT_HANDLE wined3d_get_output_kmt_device(struct wined3d *wined3d, const struct wined3d_output *output,
+        bool create)
+{
+    struct wined3d_adapter *adapter = wined3d->adapters[0];
+    D3DKMT_CREATEDEVICE create_device_desc = {{0}};
+
+    if (!wined3d->adapter_count || output->adapter != adapter || output->ordinal >= adapter->output_count)
+        return 0;
+    if (!wined3d->output_kmt_devices)
+    {
+        if (!create || !(wined3d->output_kmt_devices = calloc(adapter->output_count,
+                sizeof(*wined3d->output_kmt_devices))))
+            return 0;
+    }
+    if (!wined3d->output_kmt_devices[output->ordinal] && create)
+    {
+        create_device_desc.hAdapter = adapter->kmt_adapter;
+        if (!D3DKMTCreateDevice(&create_device_desc))
+            wined3d->output_kmt_devices[output->ordinal] = create_device_desc.hDevice;
+    }
+    return wined3d->output_kmt_devices[output->ordinal];
+}
+
+static void wined3d_destroy_output_kmt_devices(struct wined3d *wined3d)
+{
+    D3DKMT_DESTROYDEVICE destroy_device_desc;
+    unsigned int i;
+
+    if (!wined3d->output_kmt_devices)
+        return;
+    /* destroying a device drops the outputs it owns */
+    for (i = 0; i < wined3d->adapters[0]->output_count; ++i)
+    {
+        if (!(destroy_device_desc.hDevice = wined3d->output_kmt_devices[i]))
+            continue;
+        D3DKMTDestroyDevice(&destroy_device_desc);
+    }
+    free(wined3d->output_kmt_devices);
+    wined3d->output_kmt_devices = NULL;
+}
+
+void CDECL wined3d_output_release_ownership(struct wined3d *wined3d, const struct wined3d_output *output)
 {
     D3DKMT_SETVIDPNSOURCEOWNER set_owner_desc = {0};
 
-    TRACE("output %p.\n", output);
+    TRACE("wined3d %p, output %p.\n", wined3d, output);
 
-    set_owner_desc.hDevice = output->kmt_device;
+    if (!(set_owner_desc.hDevice = wined3d_get_output_kmt_device(wined3d, output, false)))
+        return;
     D3DKMTSetVidPnSourceOwner(&set_owner_desc);
 }
 
-HRESULT CDECL wined3d_output_take_ownership(const struct wined3d_output *output, BOOL exclusive)
+HRESULT CDECL wined3d_output_take_ownership(struct wined3d *wined3d, const struct wined3d_output *output,
+        BOOL exclusive)
 {
     D3DKMT_SETVIDPNSOURCEOWNER set_owner_desc;
     D3DKMT_VIDPNSOURCEOWNER_TYPE owner_type;
     NTSTATUS status;
 
-    TRACE("output %p, exclusive %#x.\n", output, exclusive);
+    TRACE("wined3d %p, output %p, exclusive %#x.\n", wined3d, output, exclusive);
 
+    if (!(set_owner_desc.hDevice = wined3d_get_output_kmt_device(wined3d, output, true)))
+        return E_FAIL;
     owner_type = exclusive ? D3DKMT_VIDPNSOURCEOWNER_EXCLUSIVE : D3DKMT_VIDPNSOURCEOWNER_SHARED;
     set_owner_desc.pType = &owner_type;
     set_owner_desc.pVidPnSourceId = &output->vidpn_source_id;
     set_owner_desc.VidPnSourceCount = 1;
-    set_owner_desc.hDevice = output->kmt_device;
     status = D3DKMTSetVidPnSourceOwner(&set_owner_desc);
 
     switch (status)
@@ -115,21 +161,10 @@ HRESULT CDECL wined3d_output_take_ownership(const struct wined3d_output *output,
     }
 }
 
-static void wined3d_output_cleanup(const struct wined3d_output *output)
-{
-    D3DKMT_DESTROYDEVICE destroy_device_desc;
-
-    TRACE("output %p.\n", output);
-
-    destroy_device_desc.hDevice = output->kmt_device;
-    D3DKMTDestroyDevice(&destroy_device_desc);
-}
-
 static HRESULT wined3d_output_init(struct wined3d_output *output, unsigned int ordinal,
         struct wined3d_adapter *adapter, const WCHAR *device_name)
 {
     D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME open_adapter_desc;
-    D3DKMT_CREATEDEVICE create_device_desc = {{0}};
     D3DKMT_CLOSEADAPTER close_adapter_desc;
 
     TRACE("output %p, device_name %s.\n", output, wine_dbgstr_w(device_name));
@@ -140,15 +175,10 @@ static HRESULT wined3d_output_init(struct wined3d_output *output, unsigned int o
     close_adapter_desc.hAdapter = open_adapter_desc.hAdapter;
     D3DKMTCloseAdapter(&close_adapter_desc);
 
-    create_device_desc.hAdapter = adapter->kmt_adapter;
-    if (D3DKMTCreateDevice(&create_device_desc))
-        return E_FAIL;
-
     output->ordinal = ordinal;
     lstrcpyW(output->device_name, device_name);
     output->adapter = adapter;
     output->screen_format = WINED3DFMT_UNKNOWN;
-    output->kmt_device = create_device_desc.hDevice;
     output->vidpn_source_id = open_adapter_desc.VidPnSourceId;
 
     return WINED3D_OK;
@@ -176,10 +206,7 @@ SSIZE_T adapter_adjust_mapped_memory(struct wined3d_adapter *adapter, SSIZE_T si
 void wined3d_adapter_cleanup(struct wined3d_adapter *adapter)
 {
     D3DKMT_CLOSEADAPTER close_adapter_desc;
-    unsigned int output_idx;
 
-    for (output_idx = 0; output_idx < adapter->output_count; ++output_idx)
-        wined3d_output_cleanup(&adapter->outputs[output_idx]);
     free(adapter->outputs);
     free(adapter->formats);
     close_adapter_desc.hAdapter = adapter->kmt_adapter;
@@ -195,6 +222,98 @@ ULONG CDECL wined3d_incref(struct wined3d *wined3d)
     return refcount;
 }
 
+/* DXGI makes a wined3d object for each factory, and Direct3D 10 and 11 make a factory for each device. Initialising an
+ * adapter creates GL contexts and draws to test the formats, which takes hundreds of milliseconds without a hardware driver;
+ * the Windows App SDK makes a device for every popup window (Notepad's menus waited for it). So the wined3d objects of DXGI
+ * and DXCore (creation flags 0) share one adapter, which the process keeps for the next factory while the displays stay
+ * the same: a factory made after a display was added or removed, or after the primary GPU changed, gets a new adapter
+ * with the new outputs, as on Windows a new factory sees them. The adapter's own memory count, which QueryVideoMemoryInfo
+ * reports only when D3DKMT gives none, then covers the resources of all the factories sharing it. Each wined3d object
+ * owns outputs through its own D3DKMT devices (wined3d_get_output_kmt_device), so output ownership stays per factory.
+ * Direct3D 9 and older keep an adapter for each object. */
+static SRWLOCK shared_adapter_lock = SRWLOCK_INIT;
+static struct wined3d_adapter *shared_adapter;
+
+/* under shared_adapter_lock: whether the primary GPU is still the adapter's and the attached displays are still its
+ * outputs, in the order of wined3d_adapter_init (the primary one first) */
+static bool wined3d_adapter_outputs_current(const struct wined3d_adapter *adapter)
+{
+    DISPLAY_DEVICEW display_device = {.cb = sizeof(display_device)};
+    unsigned int device_idx = 0, count = 0, primary_idx = 0, i;
+    WCHAR (*names)[CCHDEVICENAME];
+    LUID primary_luid;
+    bool ret = false;
+
+    if (wined3d_get_primary_adapter_luid(&primary_luid) && (primary_luid.LowPart != adapter->luid.LowPart
+            || primary_luid.HighPart != adapter->luid.HighPart))
+        return false;
+    if (!(names = calloc(adapter->output_count + 1, sizeof(*names))))
+        return false;
+    while (EnumDisplayDevicesW(NULL, device_idx++, &display_device, 0))
+    {
+        if (!(display_device.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP))
+            continue;
+        if (count == adapter->output_count)
+            goto done;
+        if (display_device.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE)
+            primary_idx = count;
+        lstrcpynW(names[count++], display_device.DeviceName, CCHDEVICENAME);
+    }
+    if (count != adapter->output_count)
+        goto done;
+    if (primary_idx)
+    {
+        memcpy(names[count], names[0], sizeof(*names));
+        memcpy(names[0], names[primary_idx], sizeof(*names));
+        memcpy(names[primary_idx], names[count], sizeof(*names));
+    }
+    for (i = 0; i < count; ++i)
+        if (wcscmp(names[i], adapter->outputs[i].device_name))
+            goto done;
+    ret = true;
+done:
+    free(names);
+    return ret;
+}
+
+/* Drops a reference to a shared adapter; returns whether the adapter is to be destroyed (an adapter that is not shared
+ * always is). */
+static bool wined3d_adapter_release_shared(struct wined3d_adapter *adapter)
+{
+    unsigned int refcount;
+
+    /* read without the lock: shared_refcount is set when the adapter is created and is 0 only for an adapter that is
+     * never shared, which stays so; a shared adapter never drops to 0 while this caller still holds a reference */
+    if (!adapter->shared_refcount)
+        return true;
+    AcquireSRWLockExclusive(&shared_adapter_lock);
+    refcount = --adapter->shared_refcount;
+    if (!refcount && shared_adapter == adapter)
+        shared_adapter = NULL;
+    ReleaseSRWLockExclusive(&shared_adapter_lock);
+    return !refcount;
+}
+
+static void wined3d_adapter_destroy(struct wined3d_adapter *adapter)
+{
+    wined3d_mutex_lock();
+    adapter->adapter_ops->adapter_destroy(adapter);
+    wined3d_mutex_unlock();
+}
+
+/* The process no longer keeps the shared adapter (wined3d is unloaded). */
+void wined3d_release_shared_adapter(void)
+{
+    struct wined3d_adapter *adapter;
+
+    AcquireSRWLockExclusive(&shared_adapter_lock);
+    adapter = shared_adapter;
+    shared_adapter = NULL;
+    ReleaseSRWLockExclusive(&shared_adapter_lock);
+    if (adapter && wined3d_adapter_release_shared(adapter))
+        wined3d_adapter_destroy(adapter);
+}
+
 ULONG CDECL wined3d_decref(struct wined3d *wined3d)
 {
     unsigned int refcount = InterlockedDecrement(&wined3d->ref);
@@ -205,15 +324,15 @@ ULONG CDECL wined3d_decref(struct wined3d *wined3d)
     {
         unsigned int i;
 
-        wined3d_mutex_lock();
+        wined3d_destroy_output_kmt_devices(wined3d);
         for (i = 0; i < wined3d->adapter_count; ++i)
         {
             struct wined3d_adapter *adapter = wined3d->adapters[i];
 
-            adapter->adapter_ops->adapter_destroy(adapter);
+            if (wined3d_adapter_release_shared(adapter))
+                wined3d_adapter_destroy(adapter);
         }
         free(wined3d);
-        wined3d_mutex_unlock();
     }
 
     return refcount;
@@ -3508,8 +3627,6 @@ BOOL wined3d_adapter_init(struct wined3d_adapter *adapter, unsigned int ordinal,
 done:
     if (!ret)
     {
-        for (output_idx = 0; output_idx < adapter->output_count; ++output_idx)
-            wined3d_output_cleanup(&adapter->outputs[output_idx]);
         free(adapter->outputs);
         close_adapter_desc.hAdapter = adapter->kmt_adapter;
         D3DKMTCloseAdapter(&close_adapter_desc);
@@ -3541,6 +3658,41 @@ HRESULT wined3d_init(struct wined3d *wined3d, uint32_t flags)
     wined3d->flags = flags;
 
     TRACE("Initialising adapters.\n");
+
+    if (!flags)
+    {
+        struct wined3d_adapter *adapter, *stale = NULL;
+
+        AcquireSRWLockExclusive(&shared_adapter_lock);
+        if ((adapter = shared_adapter) && !wined3d_adapter_outputs_current(adapter))
+        {
+            TRACE("The displays changed, not reusing adapter %p.\n", adapter);
+            /* the cache's reference; the factories that use it keep theirs */
+            if (!--adapter->shared_refcount)
+                stale = adapter;
+            shared_adapter = adapter = NULL;
+        }
+        if (adapter)
+        {
+            ++adapter->shared_refcount;
+            TRACE("Reusing adapter %p.\n", adapter);
+        }
+        else if ((adapter = wined3d_adapter_create(0, flags)))
+        {
+            adapter->shared_refcount = 2;
+            shared_adapter = adapter;
+        }
+        ReleaseSRWLockExclusive(&shared_adapter_lock);
+        if (stale)
+            wined3d_adapter_destroy(stale);
+        if (!(wined3d->adapters[0] = adapter))
+        {
+            WARN("Failed to create adapter.\n");
+            return E_FAIL;
+        }
+        wined3d->adapter_count = 1;
+        return WINED3D_OK;
+    }
 
     if (!(wined3d->adapters[0] = wined3d_adapter_create(0, flags)))
     {

@@ -2585,7 +2585,6 @@ struct wined3d_output
     struct wined3d_adapter *adapter;
     enum wined3d_format_id screen_format;
 
-    D3DKMT_HANDLE kmt_device;
     D3DDDI_VIDEO_PRESENT_SOURCE_ID vidpn_source_id;
 
     struct wined3d_display_mode *modes;
@@ -2627,11 +2626,16 @@ struct wined3d_adapter
     const struct wined3d_shader_backend_ops *shader_backend;
     const struct wined3d_decoder_ops *decoder_ops;
     const struct wined3d_adapter_ops *adapter_ops;
+
+    /* the wined3d objects of DXGI factories that use this adapter, plus one while the process keeps it for the next
+     * factory; 0 for an adapter of one wined3d object (see wined3d_init) */
+    unsigned int shared_refcount;
 };
 
 BOOL wined3d_adapter_init(struct wined3d_adapter *adapter, unsigned int ordinal, const LUID *luid,
         const struct wined3d_adapter_ops *adapter_ops);
 void wined3d_adapter_cleanup(struct wined3d_adapter *adapter);
+void wined3d_release_shared_adapter(void);
 BOOL wined3d_get_primary_adapter_luid(LUID *luid);
 
 struct wined3d_adapter *wined3d_adapter_vk_create(unsigned int ordinal,
@@ -2767,6 +2771,9 @@ struct wined3d
 {
     LONG ref;
     unsigned int flags;
+    /* the D3DKMT devices that own the outputs of adapters[0] for this object (one DXGI factory), made when first
+     * needed; the adapter may be shared with other objects, which own outputs through their own devices */
+    D3DKMT_HANDLE *output_kmt_devices;
     unsigned int adapter_count;
     struct wined3d_adapter *adapters[1];
 };
