@@ -2585,7 +2585,6 @@ struct wined3d_output
     struct wined3d_adapter *adapter;
     enum wined3d_format_id screen_format;
 
-    D3DKMT_HANDLE kmt_device;
     D3DDDI_VIDEO_PRESENT_SOURCE_ID vidpn_source_id;
 
     struct wined3d_display_mode *modes;
@@ -2772,6 +2771,9 @@ struct wined3d
 {
     LONG ref;
     unsigned int flags;
+    /* the D3DKMT devices that own the outputs of adapters[0] for this object (one DXGI factory), made when first
+     * needed; the adapter may be shared with other objects, which own outputs through their own devices */
+    D3DKMT_HANDLE *output_kmt_devices;
     unsigned int adapter_count;
     struct wined3d_adapter *adapters[1];
 };

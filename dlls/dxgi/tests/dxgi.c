@@ -8902,6 +8902,106 @@ static void test_zero_size(IUnknown *device, BOOL is_d3d12)
     IDXGIFactory_Release(factory);
 }
 
+/* Output ownership belongs to the factory that took it, also when several factories use the same output. */
+static void test_output_ownership_factories(void)
+{
+    D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME open_adapter_gdi_desc;
+    D3DKMT_CHECKVIDPNEXCLUSIVEOWNERSHIP check_ownership_desc;
+    D3DKMT_CLOSEADAPTER close_adapter_desc;
+    IDXGIFactory *factory[2];
+    IDXGIOutput *output[2];
+    IDXGIDevice *device[2];
+    DXGI_OUTPUT_DESC output_desc;
+    IDXGIAdapter *adapter;
+    unsigned int i;
+    NTSTATUS status;
+    ULONG refcount;
+    HRESULT hr;
+
+    if (!pD3DKMTCheckVidPnExclusiveOwnership
+            || pD3DKMTCheckVidPnExclusiveOwnership(NULL) == STATUS_PROCEDURE_NOT_FOUND)
+    {
+        win_skip("D3DKMTCheckVidPnExclusiveOwnership() is unavailable.\n");
+        return;
+    }
+
+    for (i = 0; i < ARRAY_SIZE(device); ++i)
+    {
+        if (!(device[i] = create_device(0)))
+        {
+            skip("Failed to create Direct3D 10 device.\n");
+            if (i)
+                IDXGIDevice_Release(device[0]);
+            return;
+        }
+    }
+    for (i = 0; i < ARRAY_SIZE(device); ++i)
+    {
+        get_factory((IUnknown *)device[i], FALSE, &factory[i]);
+        adapter = get_adapter((IUnknown *)device[i], FALSE);
+        ok(!!adapter, "Failed to get adapter.\n");
+        hr = IDXGIAdapter_EnumOutputs(adapter, 0, &output[i]);
+        IDXGIAdapter_Release(adapter);
+        if (hr == DXGI_ERROR_NOT_FOUND)
+        {
+            skip("Adapter doesn't have any outputs.\n");
+            while (i--)
+                IDXGIOutput_Release(output[i]);
+            for (i = 0; i < ARRAY_SIZE(device); ++i)
+            {
+                IDXGIFactory_Release(factory[i]);
+                IDXGIDevice_Release(device[i]);
+            }
+            return;
+        }
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    }
+    ok(factory[0] != factory[1], "Got the same factory.\n");
+
+    hr = IDXGIOutput_GetDesc(output[0], &output_desc);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    lstrcpyW(open_adapter_gdi_desc.DeviceName, output_desc.DeviceName);
+    status = pD3DKMTOpenAdapterFromGdiDisplayName(&open_adapter_gdi_desc);
+    ok(status == STATUS_SUCCESS, "Got unexpected status %#lx.\n", status);
+    check_ownership_desc.hAdapter = open_adapter_gdi_desc.hAdapter;
+    check_ownership_desc.VidPnSourceId = open_adapter_gdi_desc.VidPnSourceId;
+
+    /* The first factory owns the output; the second can't take it. */
+    hr = IDXGIOutput_TakeOwnership(output[0], (IUnknown *)device[0], TRUE);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDXGIOutput_TakeOwnership(output[1], (IUnknown *)device[1], TRUE);
+    ok(hr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE || broken(hr == S_OK), /* Win10 1909 */
+            "Got unexpected hr %#lx.\n", hr);
+
+    /* The second factory's ReleaseOwnership() leaves the first factory's ownership alone. */
+    IDXGIOutput_ReleaseOwnership(output[1]);
+    status = get_expected_vidpn_exclusive_ownership(&check_ownership_desc, STATUS_GRAPHICS_PRESENT_OCCLUDED);
+    ok(status == STATUS_GRAPHICS_PRESENT_OCCLUDED || broken(status == STATUS_SUCCESS), /* Win10 1909 */
+            "Got unexpected status %#lx.\n", status);
+
+    /* Ownership that is never released goes with the factory that took it. */
+    IDXGIOutput_Release(output[0]);
+    IDXGIFactory_Release(factory[0]);
+    refcount = IDXGIDevice_Release(device[0]);
+    ok(!refcount, "Device has %lu references left.\n", refcount);
+    status = get_expected_vidpn_exclusive_ownership(&check_ownership_desc, STATUS_SUCCESS);
+    ok(status == STATUS_SUCCESS, "Got unexpected status %#lx.\n", status);
+
+    hr = IDXGIOutput_TakeOwnership(output[1], (IUnknown *)device[1], TRUE);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    IDXGIOutput_ReleaseOwnership(output[1]);
+    status = get_expected_vidpn_exclusive_ownership(&check_ownership_desc, STATUS_SUCCESS);
+    ok(status == STATUS_SUCCESS, "Got unexpected status %#lx.\n", status);
+
+    IDXGIOutput_Release(output[1]);
+    IDXGIFactory_Release(factory[1]);
+    refcount = IDXGIDevice_Release(device[1]);
+    ok(!refcount, "Device has %lu references left.\n", refcount);
+    close_adapter_desc.hAdapter = open_adapter_gdi_desc.hAdapter;
+    status = pD3DKMTCloseAdapter(&close_adapter_desc);
+    ok(status == STATUS_SUCCESS, "Got unexpected status %#lx.\n", status);
+}
+
 static void run_on_d3d10(void (*test_func)(IUnknown *device, BOOL is_d3d12))
 {
     IDXGIDevice *device;
@@ -9299,6 +9399,7 @@ START_TEST(dxgi)
     run_on_d3d10(test_swapchain_backbuffer_index);
     run_on_d3d10(test_swapchain_formats);
     run_on_d3d10(test_output_ownership);
+    test_output_ownership_factories();
     run_on_d3d10(test_cursor_clipping);
     run_on_d3d10(test_frame_latency_event);
     run_on_d3d10(test_get_containing_output);

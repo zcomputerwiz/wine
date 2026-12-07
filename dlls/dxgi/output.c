@@ -384,7 +384,7 @@ static HRESULT STDMETHODCALLTYPE dxgi_output_TakeOwnership(IDXGIOutput6 *iface, 
         return DXGI_ERROR_INVALID_CALL;
 
     wined3d_mutex_lock();
-    hr = wined3d_output_take_ownership(output->wined3d_output, exclusive);
+    hr = wined3d_output_take_ownership(output->adapter->factory->wined3d, output->wined3d_output, exclusive);
     wined3d_mutex_unlock();
 
     return hr;
@@ -397,7 +397,7 @@ static void STDMETHODCALLTYPE dxgi_output_ReleaseOwnership(IDXGIOutput6 *iface)
     TRACE("iface %p.\n", iface);
 
     wined3d_mutex_lock();
-    wined3d_output_release_ownership(output->wined3d_output);
+    wined3d_output_release_ownership(output->adapter->factory->wined3d, output->wined3d_output);
     wined3d_mutex_unlock();
 }
 

@@ -2361,6 +2361,7 @@ HRESULT __cdecl wined3d_check_device_type(const struct wined3d *wined3d,
         struct wined3d_output *output, enum wined3d_device_type device_type,
         enum wined3d_format_id display_format_id, enum wined3d_format_id backbuffer_format_id,
         BOOL windowed);
+/* flags 0 (DXGI, DXCore): the object uses the adapter the process shares while the displays stay the same */
 struct wined3d * __cdecl wined3d_create(uint32_t flags);
 ULONG __cdecl wined3d_decref(struct wined3d *wined3d);
 struct wined3d_adapter * __cdecl wined3d_get_adapter(const struct wined3d *wined3d,
@@ -2647,11 +2648,12 @@ unsigned int __cdecl wined3d_output_get_mode_count(struct wined3d_output *output
         enum wined3d_format_id format_id, enum wined3d_scanline_ordering scanline_ordering, bool cached);
 HRESULT __cdecl wined3d_output_get_raster_status(const struct wined3d_output *output,
         struct wined3d_raster_status *raster_status);
-void __cdecl wined3d_output_release_ownership(const struct wined3d_output *output);
+void __cdecl wined3d_output_release_ownership(struct wined3d *wined3d, const struct wined3d_output *output);
 HRESULT __cdecl wined3d_output_set_display_mode(struct wined3d_output *output,
         const struct wined3d_display_mode *mode);
 HRESULT __cdecl wined3d_output_set_gamma_ramp(struct wined3d_output *output, const struct wined3d_gamma_ramp *ramp);
-HRESULT __cdecl wined3d_output_take_ownership(const struct wined3d_output *output, BOOL exclusive);
+HRESULT __cdecl wined3d_output_take_ownership(struct wined3d *wined3d, const struct wined3d_output *output,
+        BOOL exclusive);
 
 HRESULT __cdecl wined3d_palette_create(struct wined3d_device *device, uint32_t flags,
         unsigned int entry_count, const PALETTEENTRY *entries, struct wined3d_palette **palette);
