@@ -17,6 +17,7 @@
  */
 
 #include "dxgi_private.h"
+#include "wine/experimental.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(dxgi);
 
@@ -373,12 +374,33 @@ static HRESULT STDMETHODCALLTYPE dxgi_output_WaitForVBlank(IDXGIOutput6 *iface)
     return E_NOTIMPL;
 }
 
+/* Current Windows (measured on Windows 10 19045 and Windows 11 26300, 64 and 32 bit) takes no VidPN ownership in
+ * TakeOwnership(): it returns S_OK for any argument, NULL included, also while another process owns the source,
+ * except DXGI_ERROR_INVALID_CALL for a Direct3D 12 device (a command queue must be passed); ReleaseOwnership() has
+ * nothing to release. Older Windows' exclusive ownership through D3DKMT is kept, tested, behind
+ * WINE_EXPERIMENTAL=dxgiownership. */
+static BOOL dxgi_output_ownership_enabled(void)
+{
+    return __wine_experimental_enabled(L"dxgiownership");
+}
+
 static HRESULT STDMETHODCALLTYPE dxgi_output_TakeOwnership(IDXGIOutput6 *iface, IUnknown *device, BOOL exclusive)
 {
     struct dxgi_output *output = impl_from_IDXGIOutput6(iface);
+    ID3D12Device *d3d12_device;
     HRESULT hr;
 
     TRACE("iface %p, device %p, exclusive %d.\n", iface, device, exclusive);
+
+    if (!dxgi_output_ownership_enabled())
+    {
+        if (device && SUCCEEDED(IUnknown_QueryInterface(device, &IID_ID3D12Device, (void **)&d3d12_device)))
+        {
+            ID3D12Device_Release(d3d12_device);
+            return DXGI_ERROR_INVALID_CALL;
+        }
+        return S_OK;
+    }
 
     if (!device)
         return DXGI_ERROR_INVALID_CALL;
