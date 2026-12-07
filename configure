@@ -1337,6 +1337,7 @@ enable_mspatcha
 enable_msports
 enable_msrle32
 enable_msscript_ocx
+enable_msspellcheckingfacility
 enable_mssign32
 enable_mssip32
 enable_mstask
@@ -1609,6 +1610,7 @@ enable_windows_networking_hostname
 enable_windows_networking
 enable_windows_perception_stub
 enable_windows_security_authentication_onlineid
+enable_windows_security_authentication_web_core
 enable_windows_security_credentials_ui_userconsentverifier
 enable_windows_security_enterprisedata
 enable_windows_storage_applicationdata
@@ -22274,6 +22276,7 @@ wine_fn_config_makefile dlls/dbghelp enable_dbghelp
 wine_fn_config_makefile dlls/dbghelp/tests enable_tests
 wine_fn_config_makefile dlls/dciman32 enable_dciman32
 wine_fn_config_makefile dlls/dcomp enable_dcomp
+wine_fn_config_makefile dlls/dcomp/tests enable_tests
 wine_fn_config_makefile dlls/ddeml.dll16 enable_ddeml
 wine_fn_config_makefile dlls/ddraw enable_ddraw
 wine_fn_config_makefile dlls/ddraw/tests enable_tests
@@ -22572,6 +22575,7 @@ wine_fn_config_makefile dlls/msrle32 enable_msrle32
 wine_fn_config_makefile dlls/msrle32/tests enable_tests
 wine_fn_config_makefile dlls/msscript.ocx enable_msscript_ocx
 wine_fn_config_makefile dlls/msscript.ocx/tests enable_tests
+wine_fn_config_makefile dlls/msspellcheckingfacility enable_msspellcheckingfacility
 wine_fn_config_makefile dlls/mssign32 enable_mssign32
 wine_fn_config_makefile dlls/mssip32 enable_mssip32
 wine_fn_config_makefile dlls/mstask enable_mstask
@@ -22974,6 +22978,8 @@ wine_fn_config_makefile dlls/windows.perception.stub enable_windows_perception_s
 wine_fn_config_makefile dlls/windows.perception.stub/tests enable_tests
 wine_fn_config_makefile dlls/windows.security.authentication.onlineid enable_windows_security_authentication_onlineid
 wine_fn_config_makefile dlls/windows.security.authentication.onlineid/tests enable_tests
+wine_fn_config_makefile dlls/windows.security.authentication.web.core enable_windows_security_authentication_web_core
+wine_fn_config_makefile dlls/windows.security.authentication.web.core/tests enable_tests
 wine_fn_config_makefile dlls/windows.security.credentials.ui.userconsentverifier enable_windows_security_credentials_ui_userconsentverifier
 wine_fn_config_makefile dlls/windows.security.credentials.ui.userconsentverifier/tests enable_tests
 wine_fn_config_makefile dlls/windows.security.enterprisedata enable_windows_security_enterprisedata
