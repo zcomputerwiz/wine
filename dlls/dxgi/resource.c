@@ -91,6 +91,12 @@ static ULONG STDMETHODCALLTYPE dxgi_resource_inner_Release(IUnknown *iface)
 
     if (!refcount)
     {
+        if (resource->kmt_keyed_mutex)
+        {
+            /* a mutex held at the end is abandoned: the other devices' acquires return WAIT_ABANDONED (B261) */
+            D3DKMT_DESTROYKEYEDMUTEX destroy = {.hKeyedMutex = resource->kmt_keyed_mutex};
+            NtGdiDdDDIDestroyKeyedMutex(&destroy);
+        }
         if (resource->has_keyed_mutex)
             DeleteCriticalSection(&resource->keyed_mutex_cs);
         if (resource->shared_memory)
@@ -363,6 +369,13 @@ static HRESULT STDMETHODCALLTYPE dxgi_resource_SetPrivateData(IDXGIResource1 *if
         if (!sdata || data_size < sizeof(*sdata))
             return E_INVALIDARG;
         resource->kmt_resource = sdata->kmt_resource;
+        if (resource->kmt_keyed_mutex && resource->kmt_keyed_mutex != sdata->kmt_keyed_mutex)
+        {
+            /* an opened texture uses the sharing texture's mutex; the one it made for itself goes */
+            D3DKMT_DESTROYKEYEDMUTEX destroy = {.hKeyedMutex = resource->kmt_keyed_mutex};
+            NtGdiDdDDIDestroyKeyedMutex(&destroy);
+            resource->kmt_keyed_mutex_global = 0;
+        }
         resource->kmt_keyed_mutex = sdata->kmt_keyed_mutex;
         if (sdata->kmt_keyed_mutex)
             resource->has_keyed_mutex = TRUE;
