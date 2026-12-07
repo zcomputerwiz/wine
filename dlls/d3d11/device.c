@@ -6956,14 +6956,15 @@ static ULONG STDMETHODCALLTYPE d3d_device_inner_Release(IUnknown *iface)
         }
         free(device->context_states);
         d3d11_device_context_cleanup(&device->immediate_context);
+        if (device->wined3d_device)
+        {
+            wined3d_device_decref(device->wined3d_device);
+        }
+        /* after wined3d: texture destruction queued on the CS may still use resources opened on it */
         if (device->kmt_device)
         {
             D3DKMT_DESTROYDEVICE destroy = {.hDevice = device->kmt_device};
             NtGdiDdDDIDestroyDevice(&destroy);
-        }
-        if (device->wined3d_device)
-        {
-            wined3d_device_decref(device->wined3d_device);
         }
         wine_rb_destroy(&device->sampler_states, NULL, NULL);
         wine_rb_destroy(&device->rasterizer_states, NULL, NULL);
