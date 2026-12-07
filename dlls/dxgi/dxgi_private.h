@@ -273,6 +273,7 @@ struct dxgi_resource
     CONDITION_VARIABLE keyed_mutex_cv;
     D3DKMT_HANDLE kmt_resource;
     D3DKMT_HANDLE kmt_keyed_mutex;
+    D3DKMT_HANDLE kmt_keyed_mutex_global;  /* its global handle, for a legacy (KMT) shared handle */
     D3DKMT_HANDLE kmt_global;
     UINT misc_flags;
 
