@@ -648,8 +648,8 @@ BOOL msi_install_through_broker(const WCHAR *package, const WCHAR *props, DWORD 
     WEXELEVATERUN run;
     HMODULE wexhost;
     HANDLE process = NULL;
-    WCHAR *cmd, *env, *p, *log = NULL, *pkg = NULL, *logfile = NULL, *dir = NULL, image[MAX_PATH], cwd[MAX_PATH], ui[16];
-    DWORD size, err, code = 0, env_len = 0, pid;
+    WCHAR *cmd, *log = NULL, *pkg = NULL, *logfile = NULL, *dir = NULL, image[MAX_PATH], cwd[MAX_PATH], ui[16];
+    DWORD size, err, code = 0, pid;
 
     if (!package || !package[0]) return FALSE;
     if (msi_elevation_helper_unset()) return FALSE;
@@ -697,12 +697,8 @@ BOOL msi_install_through_broker(const WCHAR *package, const WCHAR *props, DWORD 
         lstrcpynW(cwd, dir, ARRAY_SIZE(cwd));
         free(dir);
     }
-    env = GetEnvironmentStringsW();
-    if (env)
-    {
-        for (p = env; *p; p += lstrlenW(p) + 1) ;
-        env_len = p + 1 - env;
-    }
+    /* no environment block: the elevated msiexec gets the administrator's default environment, as on Windows, where
+     * the installer service never runs with the requester's (B260) */
 
     TRACE("per-machine install by a limited token, asking the broker: %s\n", debugstr_w(cmd));
     if (!(wexhost = LoadLibraryExW(L"wexhost.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32))
@@ -713,7 +709,7 @@ BOOL msi_install_through_broker(const WCHAR *package, const WCHAR *props, DWORD 
     }
     else
     {
-        err = run(image, cmd, cwd, env, env_len, SW_SHOWNORMAL, 1 /* WEXELEVATE_WANT_HANDLE */, &process, &pid);
+        err = run(image, cmd, cwd, NULL, 0, SW_SHOWNORMAL, 1 /* WEXELEVATE_WANT_HANDLE */, &process, &pid);
         FreeLibrary(wexhost);
     }
     if (!err)
@@ -726,7 +722,6 @@ BOOL msi_install_through_broker(const WCHAR *package, const WCHAR *props, DWORD 
     else if (err == WEXELEVATE_E_NO_IMAGE_LEASE) code = ERROR_NOT_SUPPORTED;
     else code = err;
 
-    if (env) FreeEnvironmentStringsW(env);
     free(cmd);
     *result = code;
     return TRUE;

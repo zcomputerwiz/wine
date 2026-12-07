@@ -470,15 +470,15 @@ typedef DWORD (WINAPI *WEXELEVATERUN)(const WCHAR *, const WCHAR *, const WCHAR 
  * back to the program: it is mapped to ERROR_NOT_SUPPORTED before ShellExecuteEx returns. */
 #define WEXELEVATE_E_NO_IMAGE_LEASE 0x20150
 
-static UINT_PTR execute_with_broker(const WCHAR *cmd, const WCHAR *env, const SHELLEXECUTEINFOW *psei,
-                                    SHELLEXECUTEINFOW *psei_out)
+/* No environment block is sent: an elevated process gets the administrator's default environment, as on Windows,
+ * never the requester's (B260). */
+static UINT_PTR execute_with_broker(const WCHAR *cmd, const SHELLEXECUTEINFOW *psei, SHELLEXECUTEINFOW *psei_out)
 {
-    WCHAR image[MAX_PATH], cwd[MAX_PATH], *own_env = NULL;
+    WCHAR image[MAX_PATH], cwd[MAX_PATH];
     WEXELEVATERUN run;
     HMODULE wexhost;
     HANDLE process = NULL;
-    DWORD err, env_len = 0, pid;
-    const WCHAR *p;
+    DWORD err, pid;
     UINT_PTR ret = SE_ERR_ACCESSDENIED;
 
     if (!(wexhost = LoadLibraryExW(L"wexhost.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32))
@@ -497,14 +497,8 @@ static UINT_PTR execute_with_broker(const WCHAR *cmd, const WCHAR *env, const SH
         goto done;
     }
     if (!GetCurrentDirectoryW(ARRAY_SIZE(cwd), cwd)) cwd[0] = 0;
-    if (!env) env = own_env = GetEnvironmentStringsW();
-    if (env)
-    {
-        for (p = env; *p; p += lstrlenW(p) + 1) ;
-        env_len = p + 1 - env;
-    }
 
-    err = run(image, cmd, cwd, env, env_len, psei->nShow, 1 /* WEXELEVATE_WANT_HANDLE */, &process, &pid);
+    err = run(image, cmd, cwd, NULL, 0, psei->nShow, 1 /* WEXELEVATE_WANT_HANDLE */, &process, &pid);
     if (!err)
     {
         if (process && (psei->fMask & SEE_MASK_NOCLOSEPROCESS)) psei_out->hProcess = process;
@@ -524,7 +518,6 @@ static UINT_PTR execute_with_broker(const WCHAR *cmd, const WCHAR *env, const SH
         }
     }
 done:
-    if (own_env) FreeEnvironmentStringsW(own_env);
     FreeLibrary(wexhost);
     SetLastError(err);
     return ret;
@@ -581,7 +574,7 @@ static UINT_PTR SHELL_ExecuteW(const WCHAR *lpCmd, WCHAR *env, BOOL shWait,
              * that is elevated already runs it directly, as on Windows. */
             if (!is_elevated_token())
             {
-                retval = execute_with_broker(lpCmd, env, psei, psei_out);
+                retval = execute_with_broker(lpCmd, psei, psei_out);
                 goto finish;
             }
         }
@@ -619,7 +612,7 @@ static UINT_PTR SHELL_ExecuteW(const WCHAR *lpCmd, WCHAR *env, BOOL shWait,
         if (helper_status == HELPER_CONFIGURED)
         {
             TRACE("CreateProcess returned ERROR_ELEVATION_REQUIRED; asking the elevation broker\n");
-            retval = execute_with_broker(lpCmd, env, psei, psei_out);
+            retval = execute_with_broker(lpCmd, psei, psei_out);
         }
         else if (helper_status == HELPER_INVALID)
         {
