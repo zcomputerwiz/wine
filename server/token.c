@@ -925,8 +925,12 @@ struct token *token_duplicate( struct token *src_token, unsigned primary,
     }
     token->is_restricted = src_token->is_restricted;
 
-    /* the package context follows every duplicate, checked against an image or not */
-    if (src_token->package)
+    /* The package context follows a checked token into every duplicate. A pending one (set_token_package, no
+     * image checked yet) follows only primary duplicates: the activation manager and CreateProcessAsUser start
+     * the application with those, and the image check settles them. An impersonation duplicate of a pending token
+     * would be a package identity that no image ever vouched for (a thread could impersonate it and open a pipe
+     * whose server then reads the forged package from the recorded client token), so it gets none (B254). */
+    if (src_token->package && (primary || !src_token->package_pending))
     {
         token->package = uwp_context_retain( src_token->package );
         token->package_pending = src_token->package_pending;

@@ -175,6 +175,18 @@ static inline BOOL wex_token_is_ordinary( HANDLE token )
     return *GetSidSubAuthority( sid, *GetSidSubAuthorityCount( sid ) - 1 ) >= SECURITY_MANDATORY_MEDIUM_RID;
 }
 
+/* wex_token_is_ordinary, and not elevated: the token a per-user broker runs with (the app-service broker checks its
+ * own; a client starts it only from such a token). wex_token_is_ordinary itself admits elevated tokens on purpose. */
+static inline BOOL wex_token_is_ordinary_unelevated( HANDLE token )
+{
+    TOKEN_ELEVATION elevation = { 1 };
+    DWORD len;
+
+    return wex_token_is_ordinary( token ) &&
+           GetTokenInformation( token, TokenElevation, &elevation, sizeof(elevation), &len ) &&
+           !elevation.TokenIsElevated;
+}
+
 /* Is the pipe's server the system program image (for example L"dwm.exe": system32 or syswow64 of the machine's
  * Windows directory) running with an ordinary token? Once per connection, never per message. A sandboxed process can
  * create the name first, or start the real image suspended with its own token: the image alone does not prove the

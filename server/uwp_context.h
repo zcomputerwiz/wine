@@ -25,8 +25,7 @@
 
 struct fd;
 
-/* the largest catalog record, in bytes */
-#define UWP_RECORD_MAX_BYTES (512 * 1024)
+/* the largest catalog record is WEX_RECORD_MAX_BYTES (wine/wex_appx_record.h), the one cap of every reader */
 /* the largest class table of a context (the classes of the package and of its dependencies), in bytes */
 #define UWP_CLASSES_MAX_BYTES (1024 * 1024)
 /* the dependencies of a package whose classes are taken */

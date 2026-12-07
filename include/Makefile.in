@@ -1140,6 +1140,9 @@ SOURCES = \
 	windowscontracts.idl \
 	windowsx.h \
 	wine/afd.h \
+	wine/appservice_broker.h \
+	wine/appservice_host.h \
+	wine/appservice_valueset.h \
 	wine/asm.h \
 	wine/atsvc.idl \
 	wine/condrv.h \

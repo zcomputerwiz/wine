@@ -125,7 +125,7 @@ static WCHAR *read_record( const char *catalog, const char *full_name, size_t *r
         set_error( errno == ENOENT || errno == ENOTDIR ? STATUS_NOT_FOUND : STATUS_FILE_CORRUPT_ERROR );
         return NULL;
     }
-    if (st.st_size <= 0 || st.st_size > UWP_RECORD_MAX_BYTES || (st.st_size & 1))
+    if (st.st_size <= 0 || st.st_size > WEX_RECORD_MAX_BYTES || (st.st_size & 1))
     {
         close( fd );
         set_error( STATUS_FILE_CORRUPT_ERROR );
