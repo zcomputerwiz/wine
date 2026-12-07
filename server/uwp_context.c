@@ -46,7 +46,7 @@
 
 #define CATALOG_DIR      "appx-catalog"     /* the records, in the prefix directory */
 /* the records of the framework packages: the machine's catalog, on drive C: (the users' own cannot publish them) */
-#define MACHINE_CATALOG_DIR "dosdevices/c:/ProgramData/WineExplorer/appx-catalog"
+#define MACHINE_CATALOG_DIR WEX_RECORD_MACHINE_CATALOG_UNIX
 #define DRIVE_C_DIR      "dosdevices/c:"    /* the packages, anywhere on drive C: */
 #define RECORD_SUFFIX    ".wexappx"
 #define FULL_NAME_MAX    WEX_RECORD_FULL_NAME_MAX
@@ -63,25 +63,23 @@ struct uwp_context
     /* WCHAR data[] */
 };
 
-/* a package full name is Name_Version_Architecture_ResourceId_PublisherId; return the length of the name
- * and the offset of the publisher id, or 0 when it is not one */
+/* a package full name is Name_Version_Architecture_ResourceId_PublisherId: the header's grammar decides
+ * (wex_record_valid_full_name); return the length of the name and the offset of the publisher id, or 0 when it is
+ * not one */
 static int split_full_name( const char *name, size_t len, size_t *name_len, size_t *publisher )
 {
-    size_t i, count = 0, first = 0, last = 0;
+    WCHAR buffer[FULL_NAME_MAX];
+    struct wex_record_field field = { buffer, len };
+    size_t i;
 
     if (!len || len > FULL_NAME_MAX) return 0;
-    for (i = 0; i < len; i++)
-    {
-        if (name[i] == '_')
-        {
-            if (!count++) first = i;
-            last = i;
-        }
-        else if (!wex_record_name_char( (unsigned char)name[i] )) return 0;
-    }
-    if (count != 4 || !first || last + 1 == len || name[0] == '.') return 0;
-    *name_len = first;
-    *publisher = last + 1;
+    /* a byte over 0x7f is no name character, as a WCHAR either */
+    for (i = 0; i < len; i++) buffer[i] = (unsigned char)name[i];
+    if (!wex_record_valid_full_name( &field )) return 0;
+    for (i = 0; name[i] != '_'; i++) ;
+    *name_len = i;
+    for (i = len - 1; name[i] != '_'; i--) ;
+    *publisher = i + 1;
     return 1;
 }
 
@@ -367,7 +365,8 @@ static unsigned int dependency_classes( const WCHAR *text, size_t text_len, size
         }
         /* the same whole-record check as the package's own record (about 20 KB of stack; the server's is ample) */
         dep_name = full_name_field( name, fields[1].len, name_buffer );
-        if (!wex_record_check( dep_text, dep_len, &dep_name, &dep_root, &dep_root_rel ))
+        if (!wex_record_check( dep_text, dep_len, &dep_name, &dep_root, &dep_root_rel ) ||
+            !wex_record_machine_root( &dep_root, &dep_name ))   /* a machine package lives in WindowsApps only */
         {
             free( dep_text );
             status = STATUS_FILE_CORRUPT_ERROR;
@@ -404,7 +403,7 @@ struct uwp_context *uwp_context_from_aumid( const WCHAR *aumid, data_size_t len 
     WCHAR *text, *out, *dep_classes;
     unsigned int dep_status;
     struct stat st;
-    int fd, ret;
+    int fd, ret, machine = 0;
 
     /* FamilyName!ApplicationId */
     if (!count || (len & 1) || count > FULL_NAME_MAX + 1 + APP_ID_MAX) goto invalid;
@@ -424,6 +423,7 @@ struct uwp_context *uwp_context_from_aumid( const WCHAR *aumid, data_size_t len 
     {
         if (get_error() != STATUS_NOT_FOUND) return NULL;
         catalog = MACHINE_CATALOG_DIR;
+        machine = 1;
         if (!(full_len = find_package( catalog, &family, full_name ))) return NULL;
         set_error( STATUS_SUCCESS );   /* the user's catalog had none: that error is not the answer */
     }
@@ -435,6 +435,9 @@ struct uwp_context *uwp_context_from_aumid( const WCHAR *aumid, data_size_t len 
      * is corrupt for every application in it. */
     name_field = full_name_field( full_name, full_len, name_buffer );
     if (!wex_record_check( text, text_len, &name_field, &root, &root_rel )) goto corrupt;
+    /* a package of the machine's catalog lives in C:\Program Files\WindowsApps, nowhere else: a record that puts its
+     * root elsewhere (a folder a user controls) is corrupt */
+    if (machine && !wex_record_machine_root( &root, &name_field )) goto corrupt;
 
     pos = text;
     end = text + text_len;

@@ -43,6 +43,7 @@
 
 #include "kernelbase.h"
 #include "wine/debug.h"
+#include "wine/wex_appx_record.h"   /* WEX_RECORD_MACHINE_CATALOG, wex_record_machine_root */
 
 WINE_DEFAULT_DEBUG_CHANNEL(ver);
 
@@ -2167,7 +2168,8 @@ static BOOL package_family_is_valid( const WCHAR *family )
     return TRUE;
 }
 
-/* The catalogs: the user's, in the prefix directory, and the machine's, %ProgramData%\WineExplorer\appx-catalog, where
+/* The catalogs: the user's, in the prefix directory, and the machine's, C:\ProgramData\WineExplorer\appx-catalog
+ * (WEX_RECORD_MACHINE_CATALOG, the path the Wine server reads, never %ProgramData%), where
  * framework packages installed for every user are recorded (their files are in C:\Program Files\WindowsApps; in a
  * WineExplorer system both directories are the machine root's, shared by every prefix and written only by the machine's
  * administrators). Frameworks and applications installed for every user are recorded there. */
@@ -2186,12 +2188,7 @@ static BOOL catalog_path( enum catalog catalog, const WCHAR *record_name, WCHAR 
         if (!len || len >= ARRAY_SIZE(dir) || wcsncmp( dir, L"\\??\\", 4 )) return FALSE;
         ret = swprintf( path, size, L"\\\\?\\%s\\appx-catalog\\", dir + 4 );
     }
-    else
-    {
-        len = GetEnvironmentVariableW( L"ProgramData", dir, ARRAY_SIZE(dir) );
-        if (!len || len >= ARRAY_SIZE(dir) || len < 3 || dir[1] != ':' || dir[2] != '\\') wcscpy( dir, L"C:\\ProgramData" );
-        ret = swprintf( path, size, L"\\\\?\\%s\\WineExplorer\\appx-catalog\\", dir );
-    }
+    else ret = swprintf( path, size, L"\\\\?\\%s\\", WEX_RECORD_MACHINE_CATALOG );
     if (ret <= 0) return FALSE;
     if (record_name && swprintf( path + ret, size - ret, L"%s.wexappx", record_name ) <= 0) return FALSE;
     return TRUE;
@@ -2271,7 +2268,15 @@ static LONG package_record_read( enum catalog catalog, const WCHAR *full_name, s
     pkg_free( text );
     if (!have_root) return ERROR_NOT_FOUND;
     /* the machine's catalog holds the packages installed for every user: frameworks and applications (wexappx install
-     * --all-users); only an administrator writes there */
+     * --all-users); only an administrator writes there, and such a package lives in C:\Program Files\WindowsApps
+     * only: a record whose root is elsewhere is not a package (the server refuses it too) */
+    if (catalog == CATALOG_MACHINE)
+    {
+        struct wex_record_field root = { rec->root, wcslen( rec->root ) };
+        struct wex_record_field name = { full_name, wcslen( full_name ) };
+
+        if (!wex_record_machine_root( &root, &name )) return ERROR_NOT_FOUND;
+    }
     return ERROR_SUCCESS;
 }
 
