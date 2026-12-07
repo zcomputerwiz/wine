@@ -46,7 +46,7 @@
 
 #define CATALOG_DIR      "appx-catalog"     /* the records, in the prefix directory */
 /* the records of the framework packages: the machine's catalog, on drive C: (the users' own cannot publish them) */
-#define MACHINE_CATALOG_DIR "dosdevices/c:/ProgramData/WineExplorer/appx-catalog"
+#define MACHINE_CATALOG_DIR WEX_RECORD_MACHINE_CATALOG_UNIX
 #define DRIVE_C_DIR      "dosdevices/c:"    /* the packages, anywhere on drive C: */
 #define RECORD_SUFFIX    ".wexappx"
 #define FULL_NAME_MAX    WEX_RECORD_FULL_NAME_MAX
@@ -63,25 +63,23 @@ struct uwp_context
     /* WCHAR data[] */
 };
 
-/* a package full name is Name_Version_Architecture_ResourceId_PublisherId; return the length of the name
- * and the offset of the publisher id, or 0 when it is not one */
+/* a package full name is Name_Version_Architecture_ResourceId_PublisherId: the header's grammar decides
+ * (wex_record_valid_full_name); return the length of the name and the offset of the publisher id, or 0 when it is
+ * not one */
 static int split_full_name( const char *name, size_t len, size_t *name_len, size_t *publisher )
 {
-    size_t i, count = 0, first = 0, last = 0;
+    WCHAR buffer[FULL_NAME_MAX];
+    struct wex_record_field field = { buffer, len };
+    size_t i;
 
     if (!len || len > FULL_NAME_MAX) return 0;
-    for (i = 0; i < len; i++)
-    {
-        if (name[i] == '_')
-        {
-            if (!count++) first = i;
-            last = i;
-        }
-        else if (!wex_record_name_char( (unsigned char)name[i] )) return 0;
-    }
-    if (count != 4 || !first || last + 1 == len || name[0] == '.') return 0;
-    *name_len = first;
-    *publisher = last + 1;
+    /* a byte over 0x7f is no name character, as a WCHAR either */
+    for (i = 0; i < len; i++) buffer[i] = (unsigned char)name[i];
+    if (!wex_record_valid_full_name( &field )) return 0;
+    for (i = 0; name[i] != '_'; i++) ;
+    *name_len = i;
+    for (i = len - 1; name[i] != '_'; i--) ;
+    *publisher = i + 1;
     return 1;
 }
 

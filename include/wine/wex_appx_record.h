@@ -44,6 +44,12 @@
 
 #define WEX_RECORD_MAGIC "WEXAPPX 1"
 
+/* The machine's catalog (packages installed for every user, frameworks among them): one fixed path on drive C:,
+ * never %ProgramData%, which a process sets as it likes. The Wine server reads it relative to the prefix directory;
+ * Windows code (kernelbase, wexappx, the app-service broker) by its DOS path. */
+#define WEX_RECORD_MACHINE_CATALOG_UNIX  "dosdevices/c:/ProgramData/WineExplorer/appx-catalog"
+#define WEX_RECORD_MACHINE_CATALOG       L"C:\\ProgramData\\WineExplorer\\appx-catalog"
+
 struct wex_record_field
 {
     const WCHAR *str;
@@ -218,8 +224,8 @@ static inline int wex_record_valid_root( const struct wex_record_field *root, co
            wex_record_equal_field( &last, full_name );
 }
 
-/* a package full name, Name_Version_Architecture_ResourceId_PublisherId (the form the server's split_full_name
- * takes): name characters and exactly four underscores, a name before the first, a publisher id after the last,
+/* a package full name, Name_Version_Architecture_ResourceId_PublisherId (the one grammar: the server's and the
+ * broker's split_full_name call this and only compute offsets): name characters and exactly four underscores, a name before the first, a publisher id after the last,
  * not starting with a dot */
 static inline int wex_record_valid_full_name( const struct wex_record_field *name )
 {
