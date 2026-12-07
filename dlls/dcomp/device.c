@@ -58,11 +58,12 @@ struct dcomp_target;
 struct dcomp_visual;
 
 static void dcomp_visual_unbind_tree(struct dcomp_visual *visual);
-/* the vtable of the visuals: the public methods, then the private slots from index 22 */
+/* the vtable of the visuals: IDCompositionVisual2 (0 to 21), then IDCompositionVisualDebug and IDCompositionVisual3 (22 to 33),
+ * then the private slots */
 struct dcomp_visual_ext_vtbl
 {
     struct IDCompositionVisual2Vtbl base;
-    void *private_methods[42];   /* slots 22 to 63 */
+    void *private_methods[42];   /* slots 22 to 63 (22 to 33 are IDCompositionVisualDebug and IDCompositionVisual3) */
 };
 static const struct dcomp_visual_ext_vtbl dcomp_visual_vtbl;
 static const struct IDCompositionAnimationVtbl dcomp_animation_vtbl;
@@ -144,6 +145,17 @@ struct dcomp_visual_state
     float radius_tr_x, radius_tr_y;
     float radius_bl_x, radius_bl_y;
     float radius_br_x, radius_br_y;
+    /* IDCompositionVisual3: the visual's own opacity (multiplied with an effect group's), visibility, and the 3D
+     * properties, which are kept but not drawn (the scene is 2D) */
+    float visual_opacity;
+    IDCompositionAnimation *visual_opacity_animation;
+    BOOL hidden;
+    enum DCOMPOSITION_DEPTH_MODE depth_mode;
+    float offset_z;
+    IDCompositionAnimation *offset_z_animation;
+    IDCompositionTransform3D *transform_3d;
+    BOOL has_transform_3d;
+    D2D_MATRIX_4X4_F transform_3d_matrix;
 };
 
 struct dcomp_visual
@@ -161,6 +173,8 @@ struct dcomp_visual
     struct dcomp_visual *pending_parent;
     struct dcomp_visual *pending_children;
     struct dcomp_visual *pending_next_sibling;
+    /* The last reference went while the visual had a parent: the parent keeps it until it is taken out (see Release). */
+    BOOL kept;
     BOOL is_root;
 
     /* Active state (applied atomically on Commit) */
@@ -2307,6 +2321,21 @@ static void dcomp_visual_state_cleanup(struct dcomp_visual_state *state)
         IDCompositionAnimation_Release(state->offset_y_animation);
         state->offset_y_animation = NULL;
     }
+    if (state->visual_opacity_animation)
+    {
+        IDCompositionAnimation_Release(state->visual_opacity_animation);
+        state->visual_opacity_animation = NULL;
+    }
+    if (state->offset_z_animation)
+    {
+        IDCompositionAnimation_Release(state->offset_z_animation);
+        state->offset_z_animation = NULL;
+    }
+    if (state->transform_3d)
+    {
+        IDCompositionTransform3D_Release(state->transform_3d);
+        state->transform_3d = NULL;
+    }
     /* transform_obj is held, not referenced (native parity) */
     dcomp_transform_unhold(state->transform_obj);
     state->transform_obj = NULL;
@@ -2850,6 +2879,12 @@ static void dcomp_visual_state_copy(struct dcomp_visual_state *dst, const struct
         IDCompositionAnimation_AddRef(dst->offset_x_animation);
     if (dst->offset_y_animation)
         IDCompositionAnimation_AddRef(dst->offset_y_animation);
+    if (dst->visual_opacity_animation)
+        IDCompositionAnimation_AddRef(dst->visual_opacity_animation);
+    if (dst->offset_z_animation)
+        IDCompositionAnimation_AddRef(dst->offset_z_animation);
+    if (dst->transform_3d)
+        IDCompositionTransform3D_AddRef(dst->transform_3d);
     dcomp_transform_hold(dst->transform_obj);
 }
 
@@ -2913,24 +2948,12 @@ static void STDMETHODCALLTYPE dcomp_visual_private_unimplemented##n(void) \
     ERR("visual private method " #n " is not implemented\n"); \
     RaiseException(0x80000100 /* EXCEPTION_WINE_STUB */, EXCEPTION_NONCONTINUABLE, 2, args); \
 }
-DCOMP_VISUAL_PRIVATE_UNIMPLEMENTED(22)
-DCOMP_VISUAL_PRIVATE_UNIMPLEMENTED(23)
-DCOMP_VISUAL_PRIVATE_UNIMPLEMENTED(24)
-DCOMP_VISUAL_PRIVATE_UNIMPLEMENTED(25)
-DCOMP_VISUAL_PRIVATE_UNIMPLEMENTED(26)
-DCOMP_VISUAL_PRIVATE_UNIMPLEMENTED(27)
-DCOMP_VISUAL_PRIVATE_UNIMPLEMENTED(28)
-DCOMP_VISUAL_PRIVATE_UNIMPLEMENTED(29)
-DCOMP_VISUAL_PRIVATE_UNIMPLEMENTED(30)
-DCOMP_VISUAL_PRIVATE_UNIMPLEMENTED(31)
-DCOMP_VISUAL_PRIVATE_UNIMPLEMENTED(32)
-DCOMP_VISUAL_PRIVATE_UNIMPLEMENTED(33)
 DCOMP_VISUAL_PRIVATE_UNIMPLEMENTED(34)
 #ifndef __x86_64__
 DCOMP_VISUAL_PRIVATE_UNIMPLEMENTED(35)
-#endif
 DCOMP_VISUAL_PRIVATE_UNIMPLEMENTED(36)
 DCOMP_VISUAL_PRIVATE_UNIMPLEMENTED(37)
+#endif
 DCOMP_VISUAL_PRIVATE_UNIMPLEMENTED(38)
 DCOMP_VISUAL_PRIVATE_UNIMPLEMENTED(39)
 DCOMP_VISUAL_PRIVATE_UNIMPLEMENTED(42)
@@ -2969,7 +2992,8 @@ static HRESULT STDMETHODCALLTYPE dcomp_visual_QueryInterface(IDCompositionVisual
     if (IsEqualGUID(iid, &IID_IUnknown) ||
         IsEqualGUID(iid, &IID_IDCompositionVisual) ||
         IsEqualGUID(iid, &IID_dcomp_visual_private) ||
-        (visual->device->version >= 2 && IsEqualGUID(iid, &IID_IDCompositionVisual2)))
+        (visual->device->version >= 2 && (IsEqualGUID(iid, &IID_IDCompositionVisual2) ||
+                IsEqualGUID(iid, &IID_IDCompositionVisualDebug) || IsEqualGUID(iid, &IID_IDCompositionVisual3))))
     {
         *out = &visual->IDCompositionVisual2_iface;
         IDCompositionVisual2_AddRef(iface);
@@ -2996,68 +3020,96 @@ static void dcomp_share_release(struct dcomp_share *share);
 static struct dcomp_portal_snapshot *dcomp_share_remove_visual_locked(struct dcomp_visual *visual);
 static void dcomp_snapshot_release(struct dcomp_portal_snapshot *snapshot);
 
+static void dcomp_visual_destroy(struct dcomp_visual *visual);
+
+/* Under the device's lock, after a child was taken out of its parent's pending children: a child the tree kept after its last
+ * Release goes now, unless a reference was taken since (the active tree's, a share's lookup), whose Release ends it then. */
+static void dcomp_visual_unparented_locked(struct dcomp_visual *child)
+{
+    struct dcomp_portal_snapshot *unused = NULL;
+    BOOL destroy;
+
+    if (!child->kept) return;
+    /* the share's lookup takes a reference under this lock, so whether the last one is gone is read under it too */
+    if (child->share) dcomp_shared_lock_acquire();
+    child->kept = FALSE;
+    if ((destroy = !child->refcount) && child->share) unused = dcomp_share_remove_visual_locked(child);
+    if (child->share) dcomp_shared_lock_release();
+    dcomp_snapshot_release(unused);
+    if (destroy) dcomp_visual_destroy(child);
+}
+
+/*
+ * The last Release of a visual that is a child of another one leaves it in its parent: measured on Windows 11
+ * (WineExplorer tests/uwp/alpc/dcomp-addvisual-ref-probe.cpp), AddVisual does not change the child's reference count, and the
+ * Windows App Runtime releases the visual opened from a popup's backdrop handle right after adding it to its parent, which then
+ * shows the backdrop. The visual goes when it is taken out of its parent or the parent goes.
+ */
 static ULONG STDMETHODCALLTYPE dcomp_visual_Release(IDCompositionVisual2 *iface)
 {
     struct dcomp_visual *visual = impl_from_IDCompositionVisual2(iface);
+    struct dcomp_device *device = visual->device;
+    struct dcomp_portal_snapshot *unused = NULL;
+    BOOL destroy = FALSE;
     ULONG refcount;
 
-    if (visual->share)
-    {
-        struct dcomp_portal_snapshot *unused = NULL;
-
-        /* the share's lookup takes a reference under this lock, so the last one is dropped under it too */
-        dcomp_shared_lock_acquire();
-        refcount = InterlockedDecrement(&visual->refcount);
-        if (!refcount) unused = dcomp_share_remove_visual_locked(visual);
-        dcomp_shared_lock_release();
-        dcomp_snapshot_release(unused);
-    }
-    else refcount = InterlockedDecrement(&visual->refcount);
-
-    TRACE("iface %p, refcount %lu.\n", iface, refcount);
-
+    /* the device's lock guards the parent link; the share's lookup takes a reference under the shared lock, so the last one
+     * is dropped under it too */
+    EnterCriticalSection(&device->cs);
+    if (visual->share) dcomp_shared_lock_acquire();
+    refcount = InterlockedDecrement(&visual->refcount);
     if (!refcount)
     {
-        struct dcomp_device *device = visual->device;
-        EnterCriticalSection(&device->cs);
-        dcomp_visual_state_cleanup(&visual->pending);
-        dcomp_visual_state_cleanup(&visual->active);
-
-        if (visual->pending_parent)
+        if (visual->pending_parent) visual->kept = TRUE;
+        else
         {
-            struct dcomp_visual **p = &visual->pending_parent->pending_children;
-            while (*p && *p != visual)
-                p = &(*p)->pending_next_sibling;
-            if (*p)
-                *p = visual->pending_next_sibling;
-            visual->pending_parent = NULL;
-            visual->pending_next_sibling = NULL;
+            destroy = TRUE;
+            if (visual->share) unused = dcomp_share_remove_visual_locked(visual);
         }
+    }
+    if (visual->share) dcomp_shared_lock_release();
+    LeaveCriticalSection(&device->cs);
+    dcomp_snapshot_release(unused);
 
-        while (visual->pending_children)
-        {
-            struct dcomp_visual *child = visual->pending_children;
-            visual->pending_children = child->pending_next_sibling;
-            child->pending_parent = NULL;
-            child->pending_next_sibling = NULL;
-        }
+    TRACE("iface %p, refcount %lu%s.\n", iface, refcount, !refcount && !destroy ? ", kept by its parent" : "");
 
-        while (visual->active_children)
-        {
-            struct dcomp_visual *child = visual->active_children;
-            visual->active_children = child->active_next_sibling;
-            child->active_parent = NULL;
-            child->active_next_sibling = NULL;
-            IDCompositionVisual2_Release(&child->IDCompositionVisual2_iface);
-        }
+    if (destroy) dcomp_visual_destroy(visual);
+    return refcount;
+}
 
-        LeaveCriticalSection(&device->cs);
-        if (visual->share) dcomp_share_release(visual->share);
-        free(visual);
-        IDCompositionDevice_Release(&device->IDCompositionDevice_iface);
+/* The visual has no references and no parent, and is out of its share's list. */
+static void dcomp_visual_destroy(struct dcomp_visual *visual)
+{
+    struct dcomp_device *device = visual->device;
+
+    TRACE("visual %p.\n", visual);
+
+    EnterCriticalSection(&device->cs);
+    dcomp_visual_state_cleanup(&visual->pending);
+    dcomp_visual_state_cleanup(&visual->active);
+
+    while (visual->pending_children)
+    {
+        struct dcomp_visual *child = visual->pending_children;
+        visual->pending_children = child->pending_next_sibling;
+        child->pending_parent = NULL;
+        child->pending_next_sibling = NULL;
+        dcomp_visual_unparented_locked(child);
     }
 
-    return refcount;
+    while (visual->active_children)
+    {
+        struct dcomp_visual *child = visual->active_children;
+        visual->active_children = child->active_next_sibling;
+        child->active_parent = NULL;
+        child->active_next_sibling = NULL;
+        IDCompositionVisual2_Release(&child->IDCompositionVisual2_iface);
+    }
+
+    LeaveCriticalSection(&device->cs);
+    if (visual->share) dcomp_share_release(visual->share);
+    free(visual);
+    IDCompositionDevice_Release(&device->IDCompositionDevice_iface);
 }
 
 static HRESULT STDMETHODCALLTYPE dcomp_visual_SetOffsetXAnimation(IDCompositionVisual2 *iface,
@@ -3584,6 +3636,7 @@ static HRESULT STDMETHODCALLTYPE dcomp_visual_RemoveVisual_locked(IDCompositionV
         *p = child->pending_next_sibling;
         child->pending_parent = NULL;
         child->pending_next_sibling = NULL;
+        dcomp_visual_unparented_locked(child);
         return S_OK;
     }
 
@@ -3614,6 +3667,7 @@ static HRESULT STDMETHODCALLTYPE dcomp_visual_RemoveAllVisuals_locked(IDComposit
         parent->pending_children = child->pending_next_sibling;
         child->pending_parent = NULL;
         child->pending_next_sibling = NULL;
+        dcomp_visual_unparented_locked(child);
     }
 
     return S_OK;
@@ -3682,6 +3736,197 @@ static HRESULT STDMETHODCALLTYPE dcomp_visual_SetBackFaceVisibility(IDCompositio
     return S_OK;
 }
 
+/*
+ * IDCompositionVisualDebug and IDCompositionVisual3: slots 22 to 33 of the visual's vtable. Measured on Windows 11
+ * (tests/uwp/alpc/dcomp-sharedqi-probe.cpp in WineExplorer): a visual of the desktop device and a visual opened from a
+ * shared visual handle both answer QueryInterface for IDCompositionVisual3 with the visual itself and the same vtable;
+ * a target, the device and a surface do not. The overloads take the slots in the order MSVC gives them, the second
+ * declaration first, as in IDCompositionVisual. The Windows App Runtime uses SetTransform (object), SetOpacity (value)
+ * and QueryInterface for IDCompositionVisual3 on the visual that shows a window's backdrop (WineExplorer BNPAD-5).
+ */
+static inline IDCompositionVisual2 *dcomp_visual2_from_visual3(IDCompositionVisual3 *iface)
+{
+    return (IDCompositionVisual2 *)iface;
+}
+
+static HRESULT STDMETHODCALLTYPE dcomp_visual_EnableHeatMap(IDCompositionVisual3 *iface, const D2D1_COLOR_F *color)
+{
+    FIXME("iface %p, color %p stub!\n", iface, color);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE dcomp_visual_DisableHeatMap(IDCompositionVisual3 *iface)
+{
+    FIXME("iface %p stub!\n", iface);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE dcomp_visual_EnableRedrawRegions(IDCompositionVisual3 *iface)
+{
+    FIXME("iface %p stub!\n", iface);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE dcomp_visual_DisableRedrawRegions(IDCompositionVisual3 *iface)
+{
+    FIXME("iface %p stub!\n", iface);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE dcomp_visual_SetDepthMode(IDCompositionVisual3 *iface, enum DCOMPOSITION_DEPTH_MODE mode)
+{
+    struct dcomp_visual *visual = impl_from_IDCompositionVisual2(dcomp_visual2_from_visual3(iface));
+
+    TRACE("iface %p, mode %d.\n", iface, mode);
+
+    if (mode != DCOMPOSITION_DEPTH_MODE_TREE && mode != DCOMPOSITION_DEPTH_MODE_SPATIAL
+            && mode != DCOMPOSITION_DEPTH_MODE_SORTED && mode != DCOMPOSITION_DEPTH_MODE_INHERIT)
+        return E_INVALIDARG;
+
+    EnterCriticalSection(&visual->device->cs);
+    visual->pending.depth_mode = mode;
+    LeaveCriticalSection(&visual->device->cs);
+    return S_OK;
+}
+
+/* Stores an animation for a float property of the visual; a NULL animation is refused, as for the offsets */
+static HRESULT dcomp_visual_set_float_animation(struct dcomp_visual *visual, IDCompositionAnimation **slot,
+        IDCompositionAnimation *animation)
+{
+    struct dcomp_device *device = visual->device;
+    HRESULT hr;
+
+    EnterCriticalSection(&device->cs);
+    if (SUCCEEDED(hr = dcomp_animation_check_for_property(animation, device)))
+    {
+        IDCompositionAnimation_AddRef(animation);
+        if (*slot) IDCompositionAnimation_Release(*slot);
+        *slot = animation;
+    }
+    LeaveCriticalSection(&device->cs);
+    return hr;
+}
+
+/* Sets a float property of the visual; the plain value replaces an attached animation */
+static void dcomp_visual_set_float(struct dcomp_visual *visual, float *value, IDCompositionAnimation **slot, float v)
+{
+    EnterCriticalSection(&visual->device->cs);
+    *value = v;
+    if (*slot)
+    {
+        IDCompositionAnimation_Release(*slot);
+        *slot = NULL;
+    }
+    LeaveCriticalSection(&visual->device->cs);
+}
+
+static HRESULT STDMETHODCALLTYPE dcomp_visual_SetOffsetZAnimation(IDCompositionVisual3 *iface, IDCompositionAnimation *animation)
+{
+    struct dcomp_visual *visual = impl_from_IDCompositionVisual2(dcomp_visual2_from_visual3(iface));
+
+    TRACE("iface %p, animation %p.\n", iface, animation);
+    return dcomp_visual_set_float_animation(visual, &visual->pending.offset_z_animation, animation);
+}
+
+static HRESULT STDMETHODCALLTYPE dcomp_visual_SetOffsetZ(IDCompositionVisual3 *iface, float offset_z)
+{
+    struct dcomp_visual *visual = impl_from_IDCompositionVisual2(dcomp_visual2_from_visual3(iface));
+
+    TRACE("iface %p, offset_z %f.\n", iface, offset_z);
+    dcomp_visual_set_float(visual, &visual->pending.offset_z, &visual->pending.offset_z_animation, offset_z);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE dcomp_visual_SetOpacityAnimation(IDCompositionVisual3 *iface, IDCompositionAnimation *animation)
+{
+    struct dcomp_visual *visual = impl_from_IDCompositionVisual2(dcomp_visual2_from_visual3(iface));
+
+    TRACE("iface %p, animation %p.\n", iface, animation);
+    return dcomp_visual_set_float_animation(visual, &visual->pending.visual_opacity_animation, animation);
+}
+
+static HRESULT STDMETHODCALLTYPE dcomp_visual_SetOpacity(IDCompositionVisual3 *iface, float opacity)
+{
+    struct dcomp_visual *visual = impl_from_IDCompositionVisual2(dcomp_visual2_from_visual3(iface));
+
+    TRACE("iface %p, opacity %f.\n", iface, opacity);
+    dcomp_visual_set_float(visual, &visual->pending.visual_opacity, &visual->pending.visual_opacity_animation, opacity);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE dcomp_visual_SetTransform3DObject(IDCompositionVisual3 *iface, IDCompositionTransform3D *transform)
+{
+    struct dcomp_visual *visual = impl_from_IDCompositionVisual2(dcomp_visual2_from_visual3(iface));
+    IDCompositionTransform3D *old;
+
+    TRACE("iface %p, transform %p.\n", iface, transform);
+
+    if (transform) IDCompositionTransform3D_AddRef(transform);
+    EnterCriticalSection(&visual->device->cs);
+    old = visual->pending.transform_3d;
+    visual->pending.transform_3d = transform;
+    visual->pending.has_transform_3d = FALSE;
+    LeaveCriticalSection(&visual->device->cs);
+    if (old) IDCompositionTransform3D_Release(old);
+    if (transform)
+    {
+        static LONG once;
+        if (!InterlockedExchange(&once, 1)) FIXME("3D transforms are not drawn.\n");
+    }
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE dcomp_visual_SetTransform3D(IDCompositionVisual3 *iface, const D2D_MATRIX_4X4_F *matrix)
+{
+    struct dcomp_visual *visual = impl_from_IDCompositionVisual2(dcomp_visual2_from_visual3(iface));
+    IDCompositionTransform3D *old;
+
+    TRACE("iface %p, matrix %p.\n", iface, matrix);
+
+    if (!matrix) return E_INVALIDARG;
+    EnterCriticalSection(&visual->device->cs);
+    old = visual->pending.transform_3d;
+    visual->pending.transform_3d = NULL;
+    visual->pending.transform_3d_matrix = *matrix;
+    visual->pending.has_transform_3d = TRUE;
+    LeaveCriticalSection(&visual->device->cs);
+    if (old) IDCompositionTransform3D_Release(old);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE dcomp_visual_SetVisible(IDCompositionVisual3 *iface, BOOL visible)
+{
+    struct dcomp_visual *visual = impl_from_IDCompositionVisual2(dcomp_visual2_from_visual3(iface));
+
+    TRACE("iface %p, visible %d.\n", iface, visible);
+
+    EnterCriticalSection(&visual->device->cs);
+    visual->pending.hidden = !visible;
+    LeaveCriticalSection(&visual->device->cs);
+    return S_OK;
+}
+
+#ifdef __x86_64__
+/* Slot 36, measured on 64-bit Windows 11 (wintrace dcomp.dll!visual[36] in Notepad, menus opened): the framework of the
+ * Windows App SDK calls it on the visual that shows a popup's backdrop, after SetTransform and SetOpacity, and it returns 0.
+ * On Windows its first two arguments are a pointer into the caller's image and a pointer to the stack, which holds the visual
+ * after the call; on Wine the caller passes NULL for both. Failing it makes the framework drop the popup, so this semi-stub
+ * succeeds and writes nothing. */
+static HRESULT STDMETHODCALLTYPE dcomp_visual_private_method36(IDCompositionVisual2 *iface, void *arg1, void *arg2, void *arg3)
+{
+    FIXME("iface %p, visual private method 36: %p, %p, %p semi-stub\n", iface, arg1, arg2, arg3);
+    return S_OK;
+}
+
+/* Slot 37, measured the same way: the framework calls it right after slot 36, about ten times for each popup it opens, with
+ * a pointer to memory that holds zero; it returns 0 and changes nothing the trace can see. */
+static HRESULT STDMETHODCALLTYPE dcomp_visual_private_method37(IDCompositionVisual2 *iface, void *arg1, void *arg2, void *arg3)
+{
+    TRACE("iface %p, visual private method 37: %p, %p, %p semi-stub\n", iface, arg1, arg2, arg3);
+    return S_OK;
+}
+#endif
+
 static const struct dcomp_visual_ext_vtbl dcomp_visual_vtbl =
 {
 {
@@ -3709,26 +3954,31 @@ static const struct dcomp_visual_ext_vtbl dcomp_visual_vtbl =
     dcomp_visual_SetBackFaceVisibility,
 },
 {
-    dcomp_visual_private_unimplemented22,
-    dcomp_visual_private_unimplemented23,
-    dcomp_visual_private_unimplemented24,
-    dcomp_visual_private_unimplemented25,
-    dcomp_visual_private_unimplemented26,
-    dcomp_visual_private_unimplemented27,
-    dcomp_visual_private_unimplemented28,
-    dcomp_visual_private_unimplemented29,
-    dcomp_visual_private_unimplemented30,
-    dcomp_visual_private_unimplemented31,
-    dcomp_visual_private_unimplemented32,
-    dcomp_visual_private_unimplemented33,
+    /* IDCompositionVisualDebug */
+    dcomp_visual_EnableHeatMap,
+    dcomp_visual_DisableHeatMap,
+    dcomp_visual_EnableRedrawRegions,
+    dcomp_visual_DisableRedrawRegions,
+    /* IDCompositionVisual3 */
+    dcomp_visual_SetDepthMode,
+    dcomp_visual_SetOffsetZAnimation,
+    dcomp_visual_SetOffsetZ,
+    dcomp_visual_SetOpacityAnimation,
+    dcomp_visual_SetOpacity,
+    dcomp_visual_SetTransform3DObject,
+    dcomp_visual_SetTransform3D,
+    dcomp_visual_SetVisible,
+    /* private */
     dcomp_visual_private_unimplemented34,
 #ifdef __x86_64__
     dcomp_visual_private_method35,
+    dcomp_visual_private_method36,
+    dcomp_visual_private_method37,
 #else
     dcomp_visual_private_unimplemented35,
-#endif
     dcomp_visual_private_unimplemented36,
     dcomp_visual_private_unimplemented37,
+#endif
     dcomp_visual_private_unimplemented38,
     dcomp_visual_private_unimplemented39,
     dcomp_visual_private_method40,
@@ -3779,6 +4029,8 @@ static HRESULT dcomp_visual_create(struct dcomp_device *device, struct dcomp_vis
     visual->pending.interpolation_mode = DCOMPOSITION_BITMAP_INTERPOLATION_MODE_INHERIT;
     visual->active.interpolation_mode = DCOMPOSITION_BITMAP_INTERPOLATION_MODE_INHERIT;
     visual->pending.border_mode = visual->active.border_mode = DCOMPOSITION_BORDER_MODE_INHERIT;
+    visual->pending.visual_opacity = visual->active.visual_opacity = 1.0f;
+    visual->pending.depth_mode = visual->active.depth_mode = DCOMPOSITION_DEPTH_MODE_INHERIT;
 
     *out = visual;
     return S_OK;
@@ -4243,6 +4495,8 @@ static void dcomp_collect_pending(struct dcomp_visual *visual,
         ctx->overflow = TRUE;
         return;
     }
+    /* IDCompositionVisual3::SetVisible(FALSE) hides the visual with its content, its children and what it shares */
+    if (state.hidden) return;
     if (visual->input_sink) dcomp_collect_add_sink(ctx, visual->input_sink);
 
     if (state.clip_obj)
@@ -4267,6 +4521,7 @@ static void dcomp_collect_pending(struct dcomp_visual *visual,
     if (state.effect)
         state.opacity = dcomp_effect_group_sample_opacity(
                 impl_from_IDCompositionEffectGroup((IDCompositionEffectGroup *)state.effect), now_100ns);
+    state.opacity *= dcomp_sample_animation(state.visual_opacity_animation, state.visual_opacity, now_100ns);
     if (state.transform_obj)
         dcomp_transform_matrix(impl_from_IDCompositionTransform(state.transform_obj), now_100ns, &local);
     else if (state.has_transform)
@@ -4518,44 +4773,13 @@ static HRESULT dcomp_device_internal_commit(struct dcomp_device *dev, BOOL redra
 
         if (has_surface && !has_swapchain)
         {
-            ID3D11Device *layer_device;
             if (!first_surface) first_surface = first_portal_surface;
             if (FAILED(hr = dcomp_target_ensure_aux_producer(target,
                     first_surface->rendering_device, &first_surface->rendering_device_iid)))
                 goto done;
-            /* dxgi rejects cross-device content: every surface layer must share
-             * the auxiliary producer's device. */
-            for (i = 0; i < scene->layer_count; ++i)
-            {
-                IDCompositionSurface *surface;
-                if (!scene->layers[i].content) continue;
-                if (FAILED(IUnknown_QueryInterface(scene->layers[i].content,
-                        &IID_IDCompositionSurface, (void **)&surface)))
-                    continue;
-                {
-                    struct dcomp_surface *impl = impl_from_IDCompositionSurface(surface);
-                    IDCompositionSurface_Release(surface);
-                    if (FAILED(hr = dcomp_get_d3d11_device(impl->rendering_device,
-                            &impl->rendering_device_iid, &layer_device)))
-                        goto done;
-                    if (layer_device != target->aux_device)
-                    {
-                        ID3D11Device_Release(layer_device);
-                        /* another device's portal does not fail this device's commit: its surface is left out */
-                        if (contexts[c].from_portal[i])
-                        {
-                            static LONG once;
-                            if (!InterlockedExchange(&once, 1))
-                                WARN("Leaving out a portal surface of another D3D device than target %p's producer.\n", target);
-                            scene->layers[i].content = NULL;
-                            continue;
-                        }
-                        hr = E_NOTIMPL;
-                        goto done;
-                    }
-                    ID3D11Device_Release(layer_device);
-                }
-            }
+            /* Surface layers may come from any D3D device: dxgi reads each one back through its own device when the
+             * scene is prepared. (A popup of the Windows App Runtime shows its content, drawn on the runtime's device,
+             * over a backdrop drawn on another component's device.) */
             /* Present the scene through the auxiliary producer exactly like an
              * ordinary binding. */
             binding_context[count] = c;
