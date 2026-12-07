@@ -106,7 +106,22 @@ static void wex_native_environment(void *data, struct wex_window_manager_v1 *man
     /* Native launch routing belongs to wexhost. Wine processes retain their
      * privileged socket and their own graphics-driver environment. */
 }
-static const struct wex_window_manager_v1_listener wex_manager_listener = { wex_native_environment };
+static void wex_frame(void *data, struct wex_window_manager_v1 *manager, uint32_t frame,
+                      uint32_t sec_hi, uint32_t sec_lo, uint32_t nsec)
+{
+}
+static void wex_shell_key(void *data, struct wex_window_manager_v1 *manager, uint32_t keysym,
+                          uint32_t modifiers, uint32_t state)
+{
+}
+/* At version 19 the frame event is opt-in (set_frame_events) and shell_key goes only to set_shell_keys' manager:
+ * neither reaches this binding, but a listener must not have holes. */
+static const struct wex_window_manager_v1_listener wex_manager_listener =
+{
+    wex_native_environment,
+    wex_frame,
+    wex_shell_key,
+};
 
 static void registry_handle_global(void *data, struct wl_registry *registry,
                                    uint32_t id, const char *interface,
@@ -133,7 +148,10 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
     }
     else if (strcmp(interface, "wex_window_manager_v1") == 0)
     {
-        process_wayland.wex_manager = wl_registry_bind(registry, id, &wex_window_manager_v1_interface, min(version, 11));
+        /* 19 for configure_foreign_frame (its frame event is opt-in there), else 11: never 14-18, where every frame
+         * would wake the process (wayland_layer.c binds 17 for layers only). */
+        process_wayland.wex_manager = wl_registry_bind(registry, id, &wex_window_manager_v1_interface,
+                                                       version >= 19 ? 19 : min(version, 11));
         process_wayland.wex_manager_id = id;
         process_wayland.wex_manager_version = version;
         wex_window_manager_v1_add_listener(process_wayland.wex_manager, &wex_manager_listener, NULL);
