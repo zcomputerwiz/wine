@@ -8966,7 +8966,8 @@ static void test_output_ownership_factories(void)
     check_ownership_desc.hAdapter = open_adapter_gdi_desc.hAdapter;
     check_ownership_desc.VidPnSourceId = open_adapter_gdi_desc.VidPnSourceId;
 
-    /* The first factory owns the output; the second can't take it. */
+    /* The first factory owns the output; the second can't take it. The broken() Win10 1909 results below copy those of
+     * test_output_ownership(); they were not measured for this case. */
     hr = IDXGIOutput_TakeOwnership(output[0], (IUnknown *)device[0], TRUE);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
     hr = IDXGIOutput_TakeOwnership(output[1], (IUnknown *)device[1], TRUE);
