@@ -32,6 +32,10 @@
  * AppServiceConnection (AppServiceName: the name as the caller wrote it; caller_family: the caller's package family,
  * empty for a desktop program). The callback takes its own reference if it keeps the connection.
  *
+ * A call replaces any earlier registration and stops automatic re-registration (after the broker's pipe broke, the
+ * process registers its last callback again by itself). If it fails, the process is not hosted until the caller calls
+ * again: the caller handles the failure itself (retry, or fail its activation).
+ *
  * Users: windows.applicationmodel itself, phase 4's twinapi.appcore (BackgroundActivated) and the phase 3 test
  * fixture only. Get it with GetProcAddress( module, "WexAppServiceHost" ).
  */
