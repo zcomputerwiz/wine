@@ -18,6 +18,7 @@
  */
 
 #include "d3d11_private.h"
+#include "wine/d3d11_update_rect.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d11);
 
@@ -6690,9 +6691,8 @@ D3D11_COMPOSITOR_PRIVATE_NOP(12)
  * drawing on the texture in between, ClearRenderTargetView included, is confined to the rectangle, and the device reads zero
  * outside it and, after slot 7, everywhere (measured: tests/uwp/alpc/d3d11-m6-probe.cpp of WineExplorer). XAML of the Windows App
  * SDK draws its text and icons into shared textures this way, with Direct2D, and clears the rectangle first. Here the rectangle is
- * kept as private data of the texture, where d2d1, the only known user, finds it for its scissor rectangle; Direct3D drawing is
- * not confined and the texture stays readable. */
-static const GUID wine_d3d11_update_rect = {0x7a0c5d3e, 0x51b2, 0x4f0a, {0x9c, 0x6e, 0x2b, 0x1d, 0x8f, 0x43, 0xa7, 0x65}};
+ * kept as private data of the texture (include/wine/d3d11_update_rect.h), where d2d1, the only known user, finds it for its
+ * scissor rectangle; Direct3D drawing is not confined and the texture stays readable. */
 
 static HRESULT STDMETHODCALLTYPE d3d11_compositor_private_method6(void *iface, ID3D11Texture2D *texture, const RECT *rect, void *arg3)
 {

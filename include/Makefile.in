@@ -1144,6 +1144,7 @@ SOURCES = \
 	wine/atsvc.idl \
 	wine/condrv.h \
 	wine/dcetypes.idl \
+	wine/d3d11_update_rect.h \
 	wine/d3dkmt_desc.h \
 	wine/dcomp_layer.h \
 	wine/dcomp_shared.h \
