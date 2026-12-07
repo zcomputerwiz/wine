@@ -577,6 +577,18 @@ static ULONG STDMETHODCALLTYPE dcomp_surface_AddRef(IDCompositionSurface *iface)
     return refcount;
 }
 
+/* On Windows Direct2D drawing on what BeginDraw hands out stays inside the update rectangle, even a Clear of the whole target
+ * (tests/uwp/alpc/dcomp-clear-probe.cpp of WineExplorer): the surface's content elsewhere is kept. Here the caller draws on the
+ * surface's own texture, so the rectangle goes on it as private data, which d2d1 adds to its scissor rectangle, for as long
+ * as the draw is open. NULL takes it off. */
+static void dcomp_surface_set_update_rect(struct dcomp_surface *surface, const RECT *rect)
+{
+    if (rect)
+        ID3D11Texture2D_SetPrivateData(surface->physical_surface, &wine_d3d11_update_rect, sizeof(*rect), rect);
+    else
+        ID3D11Texture2D_SetPrivateData(surface->physical_surface, &wine_d3d11_update_rect, 0, NULL);
+}
+
 static ULONG STDMETHODCALLTYPE dcomp_surface_Release(IDCompositionSurface *iface)
 {
     struct dcomp_surface *surface = impl_from_IDCompositionSurface(iface);
@@ -593,25 +605,18 @@ static ULONG STDMETHODCALLTYPE dcomp_surface_Release(IDCompositionSurface *iface
         InterlockedCompareExchangePointer((void **)&device->drawing_surface, NULL, &surface->IDCompositionSurface_iface);
 
         if (surface->physical_surface)
+        {
+            /* a caller may still hold what BeginDraw handed out; it is not confined after the surface is gone
+             * (SetPrivateData takes the texture's own lock, none of the device's) */
+            dcomp_surface_set_update_rect(surface, NULL);
             ID3D11Texture2D_Release(surface->physical_surface);
+        }
         IUnknown_Release(surface->rendering_device);
         IDCompositionDevice_Release(surface->device);
         free(surface);
     }
 
     return refcount;
-}
-
-/* On Windows Direct2D drawing on what BeginDraw hands out stays inside the update rectangle, even a Clear of the whole target
- * (tests/uwp/alpc/dcomp-clear-probe.cpp of WineExplorer): the surface's content elsewhere is kept. Here the caller draws on the
- * surface's own texture, so the rectangle goes on it as private data, which d2d1 adds to its scissor rectangle, for as long
- * as the draw is open. NULL takes it off. */
-static void dcomp_surface_set_update_rect(struct dcomp_surface *surface, const RECT *rect)
-{
-    if (rect)
-        ID3D11Texture2D_SetPrivateData(surface->physical_surface, &wine_d3d11_update_rect, sizeof(*rect), rect);
-    else
-        ID3D11Texture2D_SetPrivateData(surface->physical_surface, &wine_d3d11_update_rect, 0, NULL);
 }
 
 static HRESULT STDMETHODCALLTYPE dcomp_surface_BeginDraw(IDCompositionSurface *iface,
