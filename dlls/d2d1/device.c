@@ -1972,8 +1972,6 @@ static void d2d_device_context_draw_glyph_run_bitmap(struct d2d_device_context *
     bitmap_desc.pixelFormat.format = DXGI_FORMAT_A8_UNORM;
     bitmap_desc.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
     bitmap_desc.dpiX = 96.0f * scale_x;
-    if (texture_type == DWRITE_TEXTURE_CLEARTYPE_3x1)
-        bitmap_desc.dpiX *= 3.0f;
     bitmap_desc.dpiY = 96.0f * scale_y;
     if (FAILED(hr = d2d_device_context_CreateBitmap(&context->ID2D1DeviceContext6_iface,
             bitmap_size, opacity_values, bitmap_size.width, &bitmap_desc, &opacity_bitmap)))
@@ -1985,8 +1983,10 @@ static void d2d_device_context_draw_glyph_run_bitmap(struct d2d_device_context *
     d2d_rect_set(&run_rect, bounds.left / scale_x, bounds.top / scale_y,
             bounds.right / scale_x, bounds.bottom / scale_y);
 
+    /* A ClearType texture has three values per pixel: the brush narrows it to the run's width. (Not through the bitmap's
+     * DPI: in pixel unit mode bitmaps are drawn at their pixel size whatever their DPI.) */
     brush_desc.opacity = 1.0f;
-    brush_desc.transform._11 = 1.0f;
+    brush_desc.transform._11 = texture_type == DWRITE_TEXTURE_CLEARTYPE_3x1 ? 1.0f / 3.0f : 1.0f;
     brush_desc.transform._12 = 0.0f;
     brush_desc.transform._21 = 0.0f;
     brush_desc.transform._22 = 1.0f;
@@ -2396,6 +2396,7 @@ static void d2d_device_context_push_layer(struct d2d_device_context *context,
     if (layer->parameters.opacityBrush)
         ID2D1Brush_AddRef(layer->parameters.opacityBrush);
     layer->transform = context->drawing_state.transform;
+    layer->unit_mode = context->drawing_state.unitMode;
     layer->clip_count = context->clip_stack.count;
 
     context->target.bitmap = bitmap;
@@ -2412,6 +2413,7 @@ static void d2d_device_context_pop_layer(struct d2d_device_context *context)
 {
     ID2D1DeviceContext6 *iface = &context->ID2D1DeviceContext6_iface;
     D2D1_ANTIALIAS_MODE antialias_mode = context->drawing_state.antialiasMode;
+    D2D1_UNIT_MODE unit_mode = context->drawing_state.unitMode;
     D2D1_MATRIX_3X2_F transform = context->drawing_state.transform, world;
     D2D1_BITMAP_BRUSH_PROPERTIES1 bitmap_brush_desc;
     D2D1_BRUSH_PROPERTIES brush_desc;
@@ -2433,6 +2435,9 @@ static void d2d_device_context_pop_layer(struct d2d_device_context *context)
     /* another target of another size may be set since the push */
     pixel_size = context->pixel_size;
     context->pixel_size = layer.parent->pixel_size;
+    /* the content bounds, mask and transform are in the units of the push, also when the unit mode changed since
+     * (measured: d2d-unitmode-probe.cpp) */
+    context->drawing_state.unitMode = layer.unit_mode;
 
     world = layer.transform;
     if (layer.parameters.geometricMask)
@@ -2511,6 +2516,7 @@ static void d2d_device_context_pop_layer(struct d2d_device_context *context)
     }
 
     d2d_pushed_layer_cleanup(&layer);
+    context->drawing_state.unitMode = unit_mode;
     context->pixel_size = pixel_size;
     context->target.bitmap = d2d_device_context_drawing_bitmap(context, context->target.base);
     if (FAILED(error.code))

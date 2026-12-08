@@ -10736,8 +10736,9 @@ static void test_effect_dpi(BOOL d3d11)
     release_test_context(&ctx);
 }
 
-/* the box of pixels with alpha 0x80 or more on a 128x128 target; empty when there are none */
-static void get_drawn_box(ID2D1DeviceContext *context, ID2D1Bitmap1 *target, RECT *box)
+/* the box of drawn pixels on a 128x128 target: alpha 0x80 or more, or on a target that ignores alpha (drawn dark on
+ * white) green below 0x80; empty when there are none */
+static void get_drawn_box_count(ID2D1DeviceContext *context, ID2D1Bitmap1 *target, RECT *box, unsigned int *count)
 {
     D2D1_BITMAP_PROPERTIES1 desc = {{DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED}, 96.0f, 96.0f};
     D2D1_RECT_U all = {0, 0, 128, 128};
@@ -10746,9 +10747,14 @@ static void get_drawn_box(ID2D1DeviceContext *context, ID2D1Bitmap1 *target, REC
     D2D1_MAPPED_RECT mapped;
     ID2D1Bitmap1 *readback;
     unsigned int x, y;
+    BOOL dark;
+    DWORD p;
     HRESULT hr;
 
     SetRectEmpty(box);
+    *count = 0;
+    desc.pixelFormat = ID2D1Bitmap1_GetPixelFormat(target);
+    dark = desc.pixelFormat.alphaMode == D2D1_ALPHA_MODE_IGNORE;
     desc.bitmapOptions = D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
     hr = ID2D1DeviceContext_CreateBitmap(context, size, NULL, 0, &desc, &readback);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
@@ -10764,8 +10770,10 @@ static void get_drawn_box(ID2D1DeviceContext *context, ID2D1Bitmap1 *target, REC
     for (y = 0; y < 128; ++y)
         for (x = 0; x < 128; ++x)
         {
-            if (((DWORD *)(mapped.bits + y * mapped.pitch))[x] >> 24 < 0x80)
+            p = ((DWORD *)(mapped.bits + y * mapped.pitch))[x];
+            if (dark ? ((p >> 8) & 0xff) >= 0x80 : p >> 24 < 0x80)
                 continue;
+            ++*count;
             if (IsRectEmpty(box))
                 SetRect(box, x, y, x + 1, y + 1);
             box->left = min(box->left, x);
@@ -10775,6 +10783,13 @@ static void get_drawn_box(ID2D1DeviceContext *context, ID2D1Bitmap1 *target, REC
         }
     ID2D1Bitmap1_Unmap(readback);
     ID2D1Bitmap1_Release(readback);
+}
+
+static void get_drawn_box(ID2D1DeviceContext *context, ID2D1Bitmap1 *target, RECT *box)
+{
+    unsigned int count;
+
+    get_drawn_box_count(context, target, box, &count);
 }
 
 /* What D2D1_UNIT_MODE_PIXELS changes on a 144-DPI context: coordinates, widths, clips, layer bounds and bitmaps (at
@@ -10805,9 +10820,14 @@ static void test_unit_mode_drawing(BOOL d3d11)
         {{15, 15, 30, 30}, {10, 10, 20, 20}}, /* axis-aligned clip 10,10-20,20 */
         {{15, 15, 30, 30}, {10, 10, 20, 20}}, /* layer with content bounds 10,10-20,20 */
     };
+    static const D2D1_RECT_F infinite = {-FLT_MAX, -FLT_MAX, FLT_MAX, FLT_MAX}, wrap_rect = {0.0f, 0.0f, 64.0f, 16.0f};
+    static const D2D1_BITMAP_BRUSH_PROPERTIES1 wrap_desc = {D2D1_EXTEND_MODE_WRAP, D2D1_EXTEND_MODE_WRAP,
+            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR};
+    static const D2D1_BRUSH_PROPERTIES wrap_brush_desc = {1.0f, {{{2.0f, 0.0f, 0.0f, 1.0f, 4.0f, 0.0f}}}};
     ID2D1Bitmap1 *target, *bitmap_96, *bitmap_144, *brush_bitmap;
     D2D1_LAYER_PARAMETERS1 layer_parameters;
-    ID2D1BitmapBrush1 *bitmap_brush;
+    ID2D1BitmapBrush1 *bitmap_brush, *wrap_brush;
+    RECT expected_box;
     D2D1_SIZE_U size = {128, 128};
     ID2D1SolidColorBrush *brush;
     struct d2d1_test_context ctx;
@@ -10913,11 +10933,154 @@ static void test_unit_mode_drawing(BOOL d3d11)
         }
     }
 
+    /* pixel mode: a full-target layer, and a bitmap brush scaled by 2 and moved by 4 that wraps (opaque columns 4..19
+     * and 36..51, rows 0..7) */
+    ID2D1DeviceContext_SetUnitMode(context, D2D1_UNIT_MODE_PIXELS);
+    ID2D1DeviceContext_BeginDraw(context);
+    ID2D1DeviceContext_Clear(context, &none);
+    layer_parameters.contentBounds = infinite;
+    ID2D1DeviceContext_PushLayer(context, &layer_parameters, NULL);
+    ID2D1DeviceContext_FillRectangle(context, &small_rect, (ID2D1Brush *)brush);
+    ID2D1DeviceContext_PopLayer(context);
+    hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    get_drawn_box(context, target, &box);
+    SetRect(&expected_box, 10, 10, 20, 20);
+    ok(EqualRect(&box, &expected_box), "Got box %s.\n", wine_dbgstr_rect(&box));
+    layer_parameters.contentBounds = small_rect;
+
+    hr = ID2D1DeviceContext_CreateBitmapBrush(context, (ID2D1Bitmap *)brush_bitmap, &wrap_desc, &wrap_brush_desc,
+            &wrap_brush);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ID2D1DeviceContext_BeginDraw(context);
+    ID2D1DeviceContext_Clear(context, &none);
+    ID2D1DeviceContext_FillRectangle(context, &wrap_rect, (ID2D1Brush *)wrap_brush);
+    hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok(get_bitmap_pixel_at(context, target, 3, 4) == 0, "Got colour at (3, 4).\n");
+    ok(get_bitmap_pixel_at(context, target, 4, 4) == 0xffff0000, "Got no colour at (4, 4).\n");
+    ok(get_bitmap_pixel_at(context, target, 19, 4) == 0xffff0000, "Got no colour at (19, 4).\n");
+    ok(get_bitmap_pixel_at(context, target, 20, 4) == 0, "Got colour at (20, 4).\n");
+    ok(get_bitmap_pixel_at(context, target, 35, 4) == 0, "Got colour at (35, 4).\n");
+    ok(get_bitmap_pixel_at(context, target, 36, 4) == 0xffff0000, "Got no colour at (36, 4).\n");
+    ok(get_bitmap_pixel_at(context, target, 4, 8) == 0, "Got colour at (4, 8).\n");
+    ID2D1BitmapBrush1_Release(wrap_brush);
+
+    /* a layer keeps the unit mode of its push for its content bounds */
+    for (mode = 0; mode < 2; ++mode)
+    {
+        ID2D1DeviceContext_SetUnitMode(context, mode ? D2D1_UNIT_MODE_PIXELS : D2D1_UNIT_MODE_DIPS);
+        ID2D1DeviceContext_BeginDraw(context);
+        ID2D1DeviceContext_Clear(context, &none);
+        ID2D1DeviceContext_PushLayer(context, &layer_parameters, NULL);
+        ID2D1DeviceContext_SetUnitMode(context, mode ? D2D1_UNIT_MODE_DIPS : D2D1_UNIT_MODE_PIXELS);
+        ID2D1DeviceContext_FillRectangle(context, &all, (ID2D1Brush *)brush);
+        ID2D1DeviceContext_PopLayer(context);
+        hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        get_drawn_box(context, target, &box);
+        expected = mode ? &tests[0].pixels : &tests[0].dips;
+        ok(EqualRect(&box, expected), "Push in mode %u: got box %s.\n", mode, wine_dbgstr_rect(&box));
+    }
+
     ID2D1BitmapBrush1_Release(bitmap_brush);
     ID2D1SolidColorBrush_Release(brush);
     ID2D1Bitmap1_Release(brush_bitmap);
     ID2D1Bitmap1_Release(bitmap_96);
     ID2D1Bitmap1_Release(bitmap_144);
+    ID2D1Bitmap1_Release(target);
+    ID2D1DeviceContext_Release(context);
+    release_test_context(&ctx);
+}
+
+static BOOL compare_box(const RECT *box, const RECT *expected, int max_diff)
+{
+    return abs(box->left - expected->left) <= max_diff && abs(box->top - expected->top) <= max_diff
+            && abs(box->right - expected->right) <= max_diff && abs(box->bottom - expected->bottom) <= max_diff;
+}
+
+/* Text in both unit modes at 96 and 144 DPI (black "H" on white): on Windows 11 with WARP (d2d-unitmode-probe.cpp of
+ * WineExplorer, Arial 40) ClearType and grayscale text cover the same box with the same number of dark pixels (a
+ * ClearType texture stretched to three times its width would not); in pixel mode the text has the same size at
+ * both DPIs, in DIPS mode it is 1.5 times as large at 144 DPI. */
+static void test_unit_mode_text(BOOL d3d11)
+{
+    D2D1_BITMAP_PROPERTIES1 desc = {{DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE}, 96.0f, 96.0f};
+    static const D2D1_COLOR_F white = {1.0f, 1.0f, 1.0f, 1.0f}, black = {0.0f, 0.0f, 0.0f, 1.0f};
+    static const D2D1_RECT_F layout = {0.0f, 0.0f, 128.0f, 128.0f};
+    static const float dpis[] = {96.0f, 144.0f};
+    RECT boxes[2][2][2]; /* dpi, unit mode, ClearType */
+    unsigned int counts[2][2][2];
+    IDWriteFactory *dwrite_factory;
+    IDWriteTextFormat *text_format;
+    D2D1_SIZE_U size = {128, 128};
+    struct d2d1_test_context ctx;
+    ID2D1DeviceContext *context;
+    ID2D1SolidColorBrush *brush;
+    unsigned int d, mode, aa;
+    ID2D1Bitmap1 *target;
+    int width_96, width_144;
+    HRESULT hr;
+
+    if (!init_test_context(&ctx, d3d11))
+        return;
+    if (!(context = create_pixel_test_context(&ctx)))
+    {
+        release_test_context(&ctx);
+        return;
+    }
+    desc.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET;
+    hr = ID2D1DeviceContext_CreateBitmap(context, size, NULL, 0, &desc, &target);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = ID2D1DeviceContext_CreateSolidColorBrush(context, &black, NULL, &brush);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, &IID_IDWriteFactory, (IUnknown **)&dwrite_factory);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDWriteFactory_CreateTextFormat(dwrite_factory, L"Tahoma", NULL, DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 40.0f, L"", &text_format);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    ID2D1DeviceContext_SetTarget(context, (ID2D1Image *)target);
+    for (d = 0; d < 2; ++d)
+        for (mode = 0; mode < 2; ++mode)
+            for (aa = 0; aa < 2; ++aa)
+            {
+                ID2D1DeviceContext_SetDpi(context, dpis[d], dpis[d]);
+                ID2D1DeviceContext_SetUnitMode(context, mode ? D2D1_UNIT_MODE_PIXELS : D2D1_UNIT_MODE_DIPS);
+                ID2D1DeviceContext_SetTextAntialiasMode(context,
+                        aa ? D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE : D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                ID2D1DeviceContext_BeginDraw(context);
+                ID2D1DeviceContext_Clear(context, &white);
+                ID2D1DeviceContext_DrawText(context, L"H", 1, text_format, &layout, (ID2D1Brush *)brush,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
+                ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+                get_drawn_box_count(context, target, &boxes[d][mode][aa], &counts[d][mode][aa]);
+            }
+
+    for (d = 0; d < 2; ++d)
+        for (mode = 0; mode < 2; ++mode)
+        {
+            winetest_push_context("dpi %.0f, %s", dpis[d], mode ? "pixels" : "dips");
+            ok(!IsRectEmpty(&boxes[d][mode][0]), "Got no text.\n");
+            ok(compare_box(&boxes[d][mode][1], &boxes[d][mode][0], 1), "Got ClearType box %s, grayscale box %s.\n",
+                    wine_dbgstr_rect(&boxes[d][mode][1]), wine_dbgstr_rect(&boxes[d][mode][0]));
+            ok(counts[d][mode][1] * 4 >= counts[d][mode][0] * 3 && counts[d][mode][1] * 3 <= counts[d][mode][0] * 4,
+                    "Got %u dark pixels with ClearType, %u with grayscale.\n", counts[d][mode][1], counts[d][mode][0]);
+            winetest_pop_context();
+        }
+    ok(compare_box(&boxes[1][1][0], &boxes[0][1][0], 1), "Got pixel-mode box %s at 144 DPI, %s at 96 DPI.\n",
+            wine_dbgstr_rect(&boxes[1][1][0]), wine_dbgstr_rect(&boxes[0][1][0]));
+    ok(compare_box(&boxes[0][1][0], &boxes[0][0][0], 1), "Got pixel-mode box %s, DIPS-mode box %s at 96 DPI.\n",
+            wine_dbgstr_rect(&boxes[0][1][0]), wine_dbgstr_rect(&boxes[0][0][0]));
+    width_96 = boxes[0][0][0].right - boxes[0][0][0].left;
+    width_144 = boxes[1][0][0].right - boxes[1][0][0].left;
+    ok(abs(width_144 * 2 - width_96 * 3) <= 4, "Got DIPS-mode width %d at 144 DPI, %d at 96 DPI.\n",
+            width_144, width_96);
+
+    IDWriteTextFormat_Release(text_format);
+    IDWriteFactory_Release(dwrite_factory);
+    ID2D1SolidColorBrush_Release(brush);
     ID2D1Bitmap1_Release(target);
     ID2D1DeviceContext_Release(context);
     release_test_context(&ctx);
@@ -20404,6 +20567,7 @@ START_TEST(d2d1)
     queue_test(test_primitive_blend);
     queue_test(test_effect_dpi);
     queue_test(test_unit_mode_drawing);
+    queue_test(test_unit_mode_text);
 
     run_queued_tests();
 }

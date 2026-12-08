@@ -179,6 +179,7 @@ struct d2d_pushed_layer
     struct d2d_bitmap *bitmap;
     D2D1_LAYER_PARAMETERS1 parameters;
     D2D1_MATRIX_3X2_F transform;
+    D2D1_UNIT_MODE unit_mode;   /* the parameters are in the unit mode of the push */
     size_t clip_count;
 };
 
