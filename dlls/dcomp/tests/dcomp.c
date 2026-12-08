@@ -1386,7 +1386,8 @@ static void _expect_rendered_color(int line, HWND hwnd, int x, int y, COLORREF e
             expected_color, x, y, color);
 }
 
-static void render_surface_color(ID3D11Device *d3d11_device, IDCompositionSurface *surface,
+/* BeginDraw(rect), ClearRenderTargetView of the whole texture handed out, EndDraw */
+static void render_surface_rect_color(ID3D11Device *d3d11_device, IDCompositionSurface *surface, const RECT *rect,
         float r, float g, float b)
 {
     ID3D11DeviceContext *context;
@@ -1398,7 +1399,7 @@ static void render_surface_color(ID3D11Device *d3d11_device, IDCompositionSurfac
     POINT offset;
     HRESULT hr;
 
-    hr = IDCompositionSurface_BeginDraw(surface, NULL, &IID_ID3D11Texture2D,
+    hr = IDCompositionSurface_BeginDraw(surface, rect, &IID_ID3D11Texture2D,
             (void **)&texture, &offset);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
     if (FAILED(hr))
@@ -1425,6 +1426,12 @@ static void render_surface_color(ID3D11Device *d3d11_device, IDCompositionSurfac
     ID3D11Texture2D_Release(texture);
     hr = IDCompositionSurface_EndDraw(surface);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+}
+
+static void render_surface_color(ID3D11Device *d3d11_device, IDCompositionSurface *surface,
+        float r, float g, float b)
+{
+    render_surface_rect_color(d3d11_device, surface, NULL, r, g, b);
 }
 
 static void test_surface_suspend_scroll_virtual(void)
@@ -1855,7 +1862,7 @@ static DWORD get_texture_pixel(ID3D11Texture2D *texture, unsigned int x, unsigne
 /* BeginDraw(rect), a Direct2D Clear of the whole target it hands out (no clip), EndDraw. With subresource, the d2d target is
  * made from IDXGIResource1::CreateSubresourceSurface of the texture, as the Windows App SDK's compositor does. For a partial
  * rect the texture is read before EndDraw: the clear colour inside, something else right of the rectangle (Windows hands out
- * an atlas and reads zero there, Wine keeps the surface's earlier content). */
+ * an atlas and reads zero there, Wine a texture of its own of the surface's size). */
 static void clear_surface_d2d(ID2D1DeviceContext *context, IDCompositionSurface *surface, const RECT *rect,
         BOOL subresource, const D2D1_COLOR_F *colour, DWORD bgra)
 {
@@ -2018,6 +2025,19 @@ static void test_surface_partial_clear(void)
 
         winetest_pop_context();
     }
+
+    /* a Direct3D clear of the whole texture a partial BeginDraw hands out changes only the rectangle (BNPAD-9: Notepad's
+     * compositor redraws one item of a menu, and the other items vanished) */
+    SetRect(&rect, 60, 60, 90, 90);
+    render_surface_rect_color(d3d11_device, surface, &rect, 1.0f, 1.0f, 0.0f);
+    hr = IDCompositionDesktopDevice_Commit(desktop_device);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionDesktopDevice_WaitForCommitCompletion(desktop_device);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    expect_rendered_color(hwnd, 75, 75, RGB(0xff, 0xff, 0));
+    expect_rendered_color(hwnd, 25, 25, RGB(0, 0, 0xff));
+    expect_rendered_color(hwnd, 50, 75, RGB(0, 0, 0xff));
+    expect_rendered_color(hwnd, 95, 95, RGB(0, 0, 0xff));
 
     IDCompositionVisual_SetContent(visual, NULL);
     IDCompositionSurface_Release(surface);
