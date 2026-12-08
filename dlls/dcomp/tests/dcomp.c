@@ -1639,6 +1639,184 @@ static void test_surface_composition(void)
     DestroyWindow(hwnd);
 }
 
+/* IDCompositionVisualDebug and IDCompositionVisual3 are the visual itself; SetVisible(FALSE) and SetOpacity(0) take a visual
+ * out of the picture, and the visual behind it shows. The Windows App SDK sets the backdrop of its popups this way. */
+static void test_visual3(void)
+{
+    static const unsigned int window_size = 200, surface_size = 100;
+    static const D2D_MATRIX_4X4_F identity = {{{1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f}}};
+    IDCompositionSurface *back_surface, *front_surface;
+    IDCompositionVisual2 *back_visual, *front_visual, *kept_visual;
+    IDCompositionSurfaceFactory *surface_factory;
+    IDCompositionDesktopDevice *desktop_device;
+    IDCompositionVisualDebug *visual_debug;
+    IDCompositionVisual3 *visual3;
+    ID3D11Device *d3d11_device;
+    IDCompositionTarget *target;
+    D3D_FEATURE_LEVEL feature_level;
+    IUnknown *unknown;
+    ULONG refcount;
+    HRESULT hr;
+    HWND hwnd;
+
+    hwnd = CreateWindowExW(WS_EX_TOPMOST, L"static", L"dcomp_visual3",
+            WS_OVERLAPPED | WS_VISIBLE, 0, 0, window_size, window_size, NULL, NULL, NULL, NULL);
+    ok(hwnd != NULL, "Failed to create window.\n");
+    if (!hwnd)
+        return;
+    MoveWindow(hwnd, 0, 0, window_size, window_size, TRUE);
+
+    hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0,
+            D3D11_SDK_VERSION, &d3d11_device, &feature_level, NULL);
+    if (FAILED(hr))
+        hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_WARP, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0,
+                D3D11_SDK_VERSION, &d3d11_device, &feature_level, NULL);
+    ok(hr == S_OK, "Failed to create D3D11 device, hr %#lx.\n", hr);
+    if (FAILED(hr))
+    {
+        DestroyWindow(hwnd);
+        return;
+    }
+
+    hr = pDCompositionCreateDevice2((IUnknown *)d3d11_device, &IID_IDCompositionDesktopDevice,
+            (void **)&desktop_device);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionDesktopDevice_CreateVisual(desktop_device, &back_visual);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionDesktopDevice_CreateVisual(desktop_device, &front_visual);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    hr = IDCompositionVisual2_QueryInterface(front_visual, &IID_IDCompositionVisual3, (void **)&visual3);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok((void *)visual3 == (void *)front_visual, "Got %p, expected %p.\n", visual3, front_visual);
+    hr = IDCompositionVisual2_QueryInterface(front_visual, &IID_IDCompositionVisualDebug, (void **)&visual_debug);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok((void *)visual_debug == (void *)front_visual, "Got %p, expected %p.\n", visual_debug, front_visual);
+    IDCompositionVisualDebug_Release(visual_debug);
+    hr = IDCompositionVisual3_QueryInterface(visual3, &IID_IUnknown, (void **)&unknown);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok((void *)unknown == (void *)front_visual, "Got %p, expected %p.\n", unknown, front_visual);
+    IUnknown_Release(unknown);
+
+    hr = IDCompositionVisual3_SetDepthMode(visual3, DCOMPOSITION_DEPTH_MODE_TREE);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionVisual3_SetOffsetZ(visual3, 0.0f);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionVisual3_SetTransform3D(visual3, &identity);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    /* the Windows App SDK clears the 3D transform object of a visual with NULL */
+    hr = IDCompositionVisual3_SetTransform3D_1(visual3, NULL);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    hr = IDCompositionDesktopDevice_CreateTargetForHwnd(desktop_device, hwnd, TRUE, &target);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionDesktopDevice_CreateSurfaceFactory(desktop_device, (IUnknown *)d3d11_device, &surface_factory);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionSurfaceFactory_CreateSurface(surface_factory, surface_size, surface_size,
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &back_surface);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionSurfaceFactory_CreateSurface(surface_factory, surface_size, surface_size,
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &front_surface);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    render_surface_color(d3d11_device, back_surface, 0.0f, 1.0f, 0.0f);
+    render_surface_color(d3d11_device, front_surface, 1.0f, 1.0f, 0.0f);
+
+    /* green behind, yellow in front */
+    hr = IDCompositionVisual2_SetContent(back_visual, (IUnknown *)back_surface);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionVisual2_SetContent(front_visual, (IUnknown *)front_surface);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionVisual2_AddVisual(back_visual, (IDCompositionVisual *)front_visual, FALSE, NULL);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionTarget_SetRoot(target, (IDCompositionVisual *)back_visual);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionDesktopDevice_Commit(desktop_device);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionDesktopDevice_WaitForCommitCompletion(desktop_device);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    expect_rendered_color(hwnd, 50, 50, RGB(0xff, 0xff, 0x00));
+
+    hr = IDCompositionVisual3_SetVisible(visual3, FALSE);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionDesktopDevice_Commit(desktop_device);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionDesktopDevice_WaitForCommitCompletion(desktop_device);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    expect_rendered_color(hwnd, 50, 50, RGB(0x00, 0xff, 0x00));
+
+    hr = IDCompositionVisual3_SetVisible(visual3, TRUE);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionDesktopDevice_Commit(desktop_device);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionDesktopDevice_WaitForCommitCompletion(desktop_device);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    expect_rendered_color(hwnd, 50, 50, RGB(0xff, 0xff, 0x00));
+
+    hr = IDCompositionVisual3_SetOpacity(visual3, 0.0f);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionDesktopDevice_Commit(desktop_device);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionDesktopDevice_WaitForCommitCompletion(desktop_device);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    expect_rendered_color(hwnd, 50, 50, RGB(0x00, 0xff, 0x00));
+
+    hr = IDCompositionVisual3_SetOpacity(visual3, 1.0f);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionDesktopDevice_Commit(desktop_device);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionDesktopDevice_WaitForCommitCompletion(desktop_device);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    expect_rendered_color(hwnd, 50, 50, RGB(0xff, 0xff, 0x00));
+
+    hr = IDCompositionVisual2_RemoveVisual(back_visual, (IDCompositionVisual *)front_visual);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionDesktopDevice_Commit(desktop_device);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionDesktopDevice_WaitForCommitCompletion(desktop_device);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    expect_rendered_color(hwnd, 50, 50, RGB(0x00, 0xff, 0x00));
+
+    /* A child stays in its parent after its last Release (the Windows App Runtime releases the visual opened from a popup's
+     * backdrop handle right after adding it), and goes when it is taken out; the device's last Release below shows it went. */
+    hr = IDCompositionDesktopDevice_CreateVisual(desktop_device, &kept_visual);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionVisual2_SetContent(kept_visual, (IUnknown *)front_surface);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionVisual2_AddVisual(back_visual, (IDCompositionVisual *)kept_visual, FALSE, NULL);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    refcount = IDCompositionVisual2_Release(kept_visual);
+    ok(!refcount, "Got unexpected refcount %lu.\n", refcount);
+    hr = IDCompositionDesktopDevice_Commit(desktop_device);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionDesktopDevice_WaitForCommitCompletion(desktop_device);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    expect_rendered_color(hwnd, 50, 50, RGB(0xff, 0xff, 0x00));
+
+    hr = IDCompositionVisual2_RemoveAllVisuals(back_visual);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionDesktopDevice_Commit(desktop_device);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionDesktopDevice_WaitForCommitCompletion(desktop_device);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    expect_rendered_color(hwnd, 50, 50, RGB(0x00, 0xff, 0x00));
+
+    IDCompositionVisual3_Release(visual3);
+    IDCompositionVisual2_SetContent(front_visual, NULL);
+    IDCompositionVisual2_SetContent(back_visual, NULL);
+    IDCompositionTarget_SetRoot(target, NULL);
+    IDCompositionSurface_Release(front_surface);
+    IDCompositionSurface_Release(back_surface);
+    IDCompositionSurfaceFactory_Release(surface_factory);
+    IDCompositionTarget_Release(target);
+    IDCompositionVisual2_Release(front_visual);
+    IDCompositionVisual2_Release(back_visual);
+    refcount = IDCompositionDesktopDevice_Release(desktop_device);
+    ok(!refcount, "Device has %lu references left.\n", refcount);
+    ID3D11Device_Release(d3d11_device);
+    DestroyWindow(hwnd);
+}
+
 /* pixel (x, y) of a texture through a staging copy on its own device; 0xdeadbeef on failure */
 static DWORD get_texture_pixel(ID3D11Texture2D *texture, unsigned int x, unsigned int y)
 {
@@ -2525,6 +2703,97 @@ static void test_shared_visual_portal_cases(void)
     ok(!refcount || broken(refcount), "Device B has %lu references left.\n", refcount);
     refcount = IDCompositionDesktopDevice_Release(device_a);
     ok(!refcount || broken(refcount), "Device A has %lu references left.\n", refcount);
+    winetest_pop_context();
+
+    /* Two portals whose surfaces are drawn on two D3D devices, in one window: both show (a popup of the Windows App Runtime
+     * shows its content, drawn on the runtime's device, over a backdrop drawn on another component's device). */
+    winetest_push_context("two D3D devices");
+    {
+        IDCompositionDesktopDevice *portal_devices[2];
+        IDCompositionVisual2 *viewer_root, *shared_visuals[2], *portal_roots[2];
+        IDCompositionSurface *surfaces[2];
+        IDCompositionTarget *portals[2];
+        ID3D11Device *d3d11_devices[2];
+        HANDLE handles[2];
+        HWND hwnd2;
+
+        hwnd2 = CreateWindowExW(WS_EX_TOPMOST, L"static", L"dcomp_two_d3d_devices",
+                WS_OVERLAPPED | WS_VISIBLE, 0, 0, window_size, window_size, NULL, NULL, NULL, NULL);
+        ok(hwnd2 != NULL, "Failed to create window.\n");
+        MoveWindow(hwnd2, 0, 0, window_size, window_size, TRUE);
+        d3d11_devices[0] = d3d11_device;
+        ID3D11Device_AddRef(d3d11_device);
+        hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0,
+                D3D11_SDK_VERSION, &d3d11_devices[1], &feature_level, NULL);
+        if (FAILED(hr))
+            hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_WARP, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0,
+                    D3D11_SDK_VERSION, &d3d11_devices[1], &feature_level, NULL);
+        ok(hr == S_OK, "Failed to create D3D11 device, hr %#lx.\n", hr);
+        ok(d3d11_devices[1] != d3d11_devices[0], "Got the same device.\n");
+
+        hr = pDCompositionCreateDevice3(NULL, &IID_IDCompositionDesktopDevice, (void **)&viewer);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        hr = IDCompositionDesktopDevice_CreateTargetForHwnd(viewer, hwnd2, TRUE, &window_target);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        hr = IDCompositionDesktopDevice_CreateVisual(viewer, &viewer_root);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        for (i = 0; i < 2; ++i)
+        {
+            hr = create_handle(&handles[i]);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            hr = open_shared(viewer, handles[i], &IID_IDCompositionVisual2, (void **)&shared_visuals[i]);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            IDCompositionVisual2_SetOffsetX(shared_visuals[i], i * 100.0f);
+            hr = IDCompositionVisual2_AddVisual(viewer_root, (IDCompositionVisual *)shared_visuals[i], FALSE, NULL);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        }
+        IDCompositionTarget_SetRoot(window_target, (IDCompositionVisual *)viewer_root);
+        hr = IDCompositionDesktopDevice_Commit(viewer);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        for (i = 0; i < 2; ++i)
+        {
+            hr = pDCompositionCreateDevice3((IUnknown *)d3d11_devices[i], &IID_IDCompositionDesktopDevice,
+                    (void **)&portal_devices[i]);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            hr = open_shared(portal_devices[i], handles[i], &IID_IDCompositionTarget, (void **)&portals[i]);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            hr = IDCompositionDesktopDevice_CreateVisual(portal_devices[i], &portal_roots[i]);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            surfaces[i] = create_color_surface(portal_devices[i], d3d11_devices[i], surface_size,
+                    i ? 0.0f : 1.0f, 1.0f, i ? 1.0f : 0.0f);
+            IDCompositionVisual2_SetContent(portal_roots[i], (IUnknown *)surfaces[i]);
+            IDCompositionTarget_SetRoot(portals[i], (IDCompositionVisual *)portal_roots[i]);
+            hr = IDCompositionDesktopDevice_Commit(portal_devices[i]);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        }
+        expect_rendered_color(hwnd2, 50, 50, RGB(0xff, 0xff, 0));
+        expect_rendered_color(hwnd2, 150, 50, RGB(0, 0xff, 0xff));
+
+        for (i = 0; i < 2; ++i)
+        {
+            IDCompositionTarget_SetRoot(portals[i], NULL);
+            IDCompositionDesktopDevice_Commit(portal_devices[i]);
+            IDCompositionTarget_Release(portals[i]);
+            IDCompositionVisual2_Release(portal_roots[i]);
+            IDCompositionSurface_Release(surfaces[i]);
+            refcount = IDCompositionDesktopDevice_Release(portal_devices[i]);
+            ok(!refcount, "Device has %lu references left.\n", refcount);
+        }
+        IDCompositionTarget_SetRoot(window_target, NULL);
+        IDCompositionDesktopDevice_Commit(viewer);
+        IDCompositionTarget_Release(window_target);
+        for (i = 0; i < 2; ++i)
+        {
+            IDCompositionVisual2_Release(shared_visuals[i]);
+            CloseHandle(handles[i]);
+        }
+        IDCompositionVisual2_Release(viewer_root);
+        refcount = IDCompositionDesktopDevice_Release(viewer);
+        ok(!refcount, "Device has %lu references left.\n", refcount);
+        ID3D11Device_Release(d3d11_devices[1]);
+        ID3D11Device_Release(d3d11_devices[0]);
+        DestroyWindow(hwnd2);
+    }
     winetest_pop_context();
 
     /* The registry of shared handles: a named event of the caller's is not a shared handle, and a share leaves the registry
@@ -3741,6 +4010,7 @@ START_TEST(dcomp)
     test_surface_begin_end_Draw();
     test_surface_suspend_scroll_virtual();
     test_surface_composition();
+    test_visual3();
     test_surface_partial_clear();
     test_shared_visual_portal();
     test_shared_visual_portal_cases();

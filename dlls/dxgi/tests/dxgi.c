@@ -53,6 +53,13 @@ static PFN_D3D12_GET_DEBUG_INTERFACE pD3D12GetDebugInterface;
 
 static unsigned int use_adapter_idx;
 static BOOL use_warp_adapter;
+
+/* IDXGIOutput_TakeOwnership() takes VidPN ownership: older Windows (accepted as broken()) and Wine with
+ * WINE_EXPERIMENTAL=dxgiownership. Current Windows (Windows 10 1909 and later) takes none and returns S_OK. */
+static BOOL vidpn_ownership;
+#define ownership_ok(current, older, ...) ok(vidpn_ownership ? (older) : ((current) || broken(older)), __VA_ARGS__)
+#define ownership_status(desc) get_expected_vidpn_exclusive_ownership(desc, \
+        vidpn_ownership ? STATUS_GRAPHICS_PRESENT_OCCLUDED : STATUS_SUCCESS)
 static BOOL use_mt = TRUE;
 
 static struct test_entry
@@ -7457,35 +7464,20 @@ static void test_output_ownership(IUnknown *device, BOOL is_d3d12)
     hr = IDXGISwapChain_GetFullscreenState(swapchain, &fullscreen, NULL);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
     ok(fullscreen, "Got unexpected fullscreen state.\n");
-    /* Win10 1909 doesn't seem to grab output exclusive ownership.
-     * And all output ownership calls return S_OK on D3D10 and D3D12 with 1909. */
-    if (is_d3d12)
-    {
-        status = get_expected_vidpn_exclusive_ownership(&check_ownership_desc, STATUS_SUCCESS);
-        ok(status == STATUS_SUCCESS, "Got unexpected status %#lx, expected %#lx.\n", status,
-                STATUS_SUCCESS);
-    }
-    else
-    {
-        status = get_expected_vidpn_exclusive_ownership(&check_ownership_desc,
-                STATUS_GRAPHICS_PRESENT_OCCLUDED);
-        todo_wine ok(status == STATUS_GRAPHICS_PRESENT_OCCLUDED ||
-                broken(status == STATUS_SUCCESS), /* Win10 1909 */
-                "Got unexpected status %#lx, expected %#lx.\n", status,
-                STATUS_GRAPHICS_PRESENT_OCCLUDED);
-    }
+    /* Current Windows takes no output ownership for a fullscreen swapchain, and all output ownership calls return
+     * S_OK on D3D10 and D3D12; older Windows took exclusive ownership for D3D10. Wine never takes it here. */
+    status = get_expected_vidpn_exclusive_ownership(&check_ownership_desc, STATUS_SUCCESS);
+    ok(status == STATUS_SUCCESS || broken(!is_d3d12 && status == STATUS_GRAPHICS_PRESENT_OCCLUDED),
+            "Got unexpected status %#lx, expected %#lx.\n", status, STATUS_SUCCESS);
     hr = IDXGIOutput_TakeOwnership(output, NULL, FALSE);
-    ok(hr == DXGI_ERROR_INVALID_CALL || broken(hr == S_OK), /* Win10 1909 */
-            "Got unexpected hr %#lx.\n", hr);
+    ownership_ok(hr == S_OK, hr == DXGI_ERROR_INVALID_CALL, "Got unexpected hr %#lx.\n", hr);
     hr = IDXGIOutput_TakeOwnership(output, NULL, TRUE);
-    ok(hr == DXGI_ERROR_INVALID_CALL || broken(hr == S_OK), /* Win10 1909 */
-            "Got unexpected hr %#lx.\n", hr);
+    ownership_ok(hr == S_OK, hr == DXGI_ERROR_INVALID_CALL, "Got unexpected hr %#lx.\n", hr);
     hr = IDXGIOutput_TakeOwnership(output, device, FALSE);
     if (is_d3d12)
-        todo_wine ok(hr == E_NOINTERFACE || hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ok(hr == S_OK || broken(hr == E_NOINTERFACE), "Got unexpected hr %#lx.\n", hr);
     else
-        todo_wine ok(hr == E_INVALIDARG || broken(hr == S_OK), /* Win10 1909 */
-                "Got unexpected hr %#lx.\n", hr);
+        todo_wine_if(vidpn_ownership) ownership_ok(hr == S_OK, hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
     hr = IDXGIOutput_TakeOwnership(output, device, TRUE);
     ok(hr == E_NOINTERFACE || hr == S_OK, "Got unexpected hr %#lx.\n", hr);
     IDXGIOutput_ReleaseOwnership(output);
@@ -7493,27 +7485,33 @@ static void test_output_ownership(IUnknown *device, BOOL is_d3d12)
     ok(status == STATUS_SUCCESS, "Got unexpected status %#lx, expected %#lx.\n", status,
             STATUS_SUCCESS);
 
-    /* IDXGIOutput_TakeOwnership always returns E_NOINTERFACE for d3d12. Tests
-     * finished. */
+    /* Older Windows' IDXGIOutput_TakeOwnership always returns E_NOINTERFACE for d3d12; current Windows S_OK for the
+     * command queue, but DXGI_ERROR_INVALID_CALL for the device. Tests finished. */
     if (is_d3d12)
+    {
+        ID3D12Device *d3d12_device;
+
+        hr = ID3D12CommandQueue_GetDevice((ID3D12CommandQueue *)device, &IID_ID3D12Device, (void **)&d3d12_device);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        hr = IDXGIOutput_TakeOwnership(output, (IUnknown *)d3d12_device, TRUE);
+        ok(hr == DXGI_ERROR_INVALID_CALL || broken(hr == E_NOINTERFACE), "Got unexpected hr %#lx.\n", hr);
+        ID3D12Device_Release(d3d12_device);
         goto done;
+    }
 
     hr = IDXGIOutput_TakeOwnership(output, device, FALSE);
-    ok(hr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE || broken(hr == S_OK), /* Win10 1909 */
-            "Got unexpected hr %#lx.\n", hr);
+    ownership_ok(hr == S_OK, hr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, "Got unexpected hr %#lx.\n", hr);
     IDXGIOutput_ReleaseOwnership(output);
 
     hr = IDXGIOutput_TakeOwnership(output, device, TRUE);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
     /* Note that the "exclusive" parameter to IDXGIOutput_TakeOwnership()
      * seems to behave opposite to what's described by MSDN. */
-    status = get_expected_vidpn_exclusive_ownership(&check_ownership_desc,
-            STATUS_GRAPHICS_PRESENT_OCCLUDED);
-    ok(status == STATUS_GRAPHICS_PRESENT_OCCLUDED ||
-            broken(status == STATUS_SUCCESS), /* Win10 1909 */
-            "Got unexpected status %#lx, expected %#lx.\n", status, STATUS_GRAPHICS_PRESENT_OCCLUDED);
+    status = ownership_status(&check_ownership_desc);
+    ownership_ok(status == STATUS_SUCCESS, status == STATUS_GRAPHICS_PRESENT_OCCLUDED,
+            "Got unexpected status %#lx.\n", status);
     hr = IDXGIOutput_TakeOwnership(output, device, FALSE);
-    ok(hr == E_INVALIDARG || broken(hr == S_OK) /* Win10 1909 */, "Got unexpected hr %#lx.\n", hr);
+    ownership_ok(hr == S_OK, hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
     IDXGIOutput_ReleaseOwnership(output);
 
     /* Swapchain in windowed mode. */
@@ -7528,15 +7526,13 @@ static void test_output_ownership(IUnknown *device, BOOL is_d3d12)
             STATUS_SUCCESS);
 
     hr = IDXGIOutput_TakeOwnership(output, device, FALSE);
-    ok(hr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE || broken(hr == S_OK), /* Win10 1909 */
-            "Got unexpected hr %#lx.\n", hr);
+    ownership_ok(hr == S_OK, hr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, "Got unexpected hr %#lx.\n", hr);
 
     hr = IDXGIOutput_TakeOwnership(output, device, TRUE);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    status = get_expected_vidpn_exclusive_ownership(&check_ownership_desc,
-            STATUS_GRAPHICS_PRESENT_OCCLUDED);
-    ok(status == STATUS_GRAPHICS_PRESENT_OCCLUDED || broken(hr == S_OK), /* Win10 1909 */
-            "Got unexpected status %#lx, expected %#lx.\n", status, STATUS_GRAPHICS_PRESENT_OCCLUDED);
+    status = ownership_status(&check_ownership_desc);
+    ownership_ok(status == STATUS_SUCCESS, status == STATUS_GRAPHICS_PRESENT_OCCLUDED,
+            "Got unexpected status %#lx.\n", status);
     IDXGIOutput_ReleaseOwnership(output);
     status = get_expected_vidpn_exclusive_ownership(&check_ownership_desc, STATUS_SUCCESS);
     ok(status == STATUS_SUCCESS, "Got unexpected status %#lx, expected %#lx.\n", status,
@@ -8902,7 +8898,8 @@ static void test_zero_size(IUnknown *device, BOOL is_d3d12)
     IDXGIFactory_Release(factory);
 }
 
-/* Output ownership belongs to the factory that took it, also when several factories use the same output. */
+/* Output ownership with several factories on the same output: none on current Windows; with ownership it belongs to
+ * the factory that took it. */
 static void test_output_ownership_factories(void)
 {
     D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME open_adapter_gdi_desc;
@@ -8966,18 +8963,18 @@ static void test_output_ownership_factories(void)
     check_ownership_desc.hAdapter = open_adapter_gdi_desc.hAdapter;
     check_ownership_desc.VidPnSourceId = open_adapter_gdi_desc.VidPnSourceId;
 
-    /* The first factory owns the output; the second can't take it. The broken() Win10 1909 results below copy those of
-     * test_output_ownership(); they were not measured for this case. */
+    /* Current Windows (measured on Windows 10 19045 and Windows 11 26300) lets both factories "take" the output and
+     * owns nothing. With ownership (older Windows, WINE_EXPERIMENTAL=dxgiownership) the first factory owns the
+     * output and the second can't take it, and the second factory's ReleaseOwnership() leaves the first factory's
+     * ownership alone. */
     hr = IDXGIOutput_TakeOwnership(output[0], (IUnknown *)device[0], TRUE);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
     hr = IDXGIOutput_TakeOwnership(output[1], (IUnknown *)device[1], TRUE);
-    ok(hr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE || broken(hr == S_OK), /* Win10 1909 */
-            "Got unexpected hr %#lx.\n", hr);
+    ownership_ok(hr == S_OK, hr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, "Got unexpected hr %#lx.\n", hr);
 
-    /* The second factory's ReleaseOwnership() leaves the first factory's ownership alone. */
     IDXGIOutput_ReleaseOwnership(output[1]);
-    status = get_expected_vidpn_exclusive_ownership(&check_ownership_desc, STATUS_GRAPHICS_PRESENT_OCCLUDED);
-    ok(status == STATUS_GRAPHICS_PRESENT_OCCLUDED || broken(status == STATUS_SUCCESS), /* Win10 1909 */
+    status = ownership_status(&check_ownership_desc);
+    ownership_ok(status == STATUS_SUCCESS, status == STATUS_GRAPHICS_PRESENT_OCCLUDED,
             "Got unexpected status %#lx.\n", status);
 
     /* Ownership that is never released goes with the factory that took it. */
@@ -9320,6 +9317,58 @@ static void test_subresource_surface(void)
     ok(!refcount, "Device has %lu references left.\n", refcount);
 }
 
+/* On Wine, WINE_EXPERIMENTAL=dxgiownership turns on older Windows' output ownership. The tests set the variable
+ * themselves, so a run whose environment already names dxgiownership (or "all") still tests the default: first without
+ * it, as current Windows, then, on Wine only, with it. */
+static WCHAR saved_experimental[256];
+static DWORD saved_experimental_len;
+
+static void set_experimental(const WCHAR *value)
+{
+    saved_experimental_len = GetEnvironmentVariableW(L"WINE_EXPERIMENTAL", saved_experimental,
+            ARRAY_SIZE(saved_experimental));
+    SetEnvironmentVariableW(L"WINE_EXPERIMENTAL", value);
+}
+
+static void restore_experimental(void)
+{
+    SetEnvironmentVariableW(L"WINE_EXPERIMENTAL", saved_experimental_len
+            && saved_experimental_len < ARRAY_SIZE(saved_experimental) ? saved_experimental : NULL);
+}
+
+static void test_output_ownership_both(void)
+{
+    if (strcmp(winetest_platform, "wine"))
+    {
+        run_on_d3d10(test_output_ownership);
+        test_output_ownership_factories();
+        return;
+    }
+
+    set_experimental(L"none");
+    run_on_d3d10(test_output_ownership);
+    test_output_ownership_factories();
+    restore_experimental();
+
+    winetest_push_context("dxgiownership");
+    set_experimental(L"dxgiownership");
+    vidpn_ownership = TRUE;
+    run_on_d3d10(test_output_ownership);
+    test_output_ownership_factories();
+    vidpn_ownership = FALSE;
+    restore_experimental();
+    winetest_pop_context();
+}
+
+static void test_output_ownership_d3d12(void)
+{
+    if (!strcmp(winetest_platform, "wine"))
+        set_experimental(L"none");
+    run_on_d3d12(test_output_ownership);
+    if (!strcmp(winetest_platform, "wine"))
+        restore_experimental();
+}
+
 START_TEST(dxgi)
 {
     HMODULE dxgi_module, d3d11_module, d3d12_module, gdi32_module;
@@ -9399,8 +9448,7 @@ START_TEST(dxgi)
     run_on_d3d10(test_swapchain_present);
     run_on_d3d10(test_swapchain_backbuffer_index);
     run_on_d3d10(test_swapchain_formats);
-    run_on_d3d10(test_output_ownership);
-    test_output_ownership_factories();
+    test_output_ownership_both();
     run_on_d3d10(test_cursor_clipping);
     run_on_d3d10(test_frame_latency_event);
     run_on_d3d10(test_get_containing_output);
@@ -9435,7 +9483,7 @@ START_TEST(dxgi)
     run_on_d3d12(test_swapchain_present);
     run_on_d3d12(test_swapchain_backbuffer_index);
     run_on_d3d12(test_swapchain_formats);
-    run_on_d3d12(test_output_ownership);
+    test_output_ownership_d3d12();
     run_on_d3d12(test_cursor_clipping);
     run_on_d3d12(test_frame_latency_event);
     run_on_d3d12(test_colour_space_support);
