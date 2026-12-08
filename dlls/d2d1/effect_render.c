@@ -33,6 +33,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(d2d);
 
 /* images larger than this (in pixels) are not computed */
 #define D2D_EFFECT_MAX_PIXELS (4096 * 4096)
+/* a blur pass costing more kernel taps than this (about a second on the CPU) is not computed */
+#define D2D_EFFECT_MAX_BLUR_TAPS ((INT64)1 << 28)
 /* effects that are inputs of inputs, and so on: a limit against cycles */
 #define D2D_EFFECT_MAX_DEPTH 32
 
@@ -128,6 +130,9 @@ static BOOL d2d_effect_read_bitmap(struct d2d_device_context *context, ID2D1Bitm
         ID3D11Texture2D_Release(texture);
         return FALSE;
     }
+    /* the immediate context is shared by the contexts of a multithreaded factory */
+    if (context->cs)
+        EnterCriticalSection(context->cs);
     ID3D11Device1_GetImmediateContext(context->d3d_device, &d3d_context);
     ID3D11DeviceContext_CopySubresourceRegion(d3d_context, (ID3D11Resource *)staging, 0, 0, 0, 0,
             (ID3D11Resource *)texture, 0, NULL);
@@ -180,6 +185,8 @@ static BOOL d2d_effect_read_bitmap(struct d2d_device_context *context, ID2D1Bitm
         ID3D11DeviceContext_Unmap(d3d_context, (ID3D11Resource *)staging, 0);
     }
     ID3D11DeviceContext_Release(d3d_context);
+    if (context->cs)
+        LeaveCriticalSection(context->cs);
     ID3D11Texture2D_Release(staging);
     ID3D11Texture2D_Release(texture);
     return ret;
@@ -212,12 +219,18 @@ static BOOL d2d_effect_blur(const struct d2d_cpu_image *in, float sigma, BOOL ha
     }
     if (sigma > 250.0f) sigma = 250.0f;
     radius = (int)ceilf(3.0f * sigma);
+    /* the blur runs on the CPU in pixels times kernel width; Windows blurs a downsampled copy instead */
+    grow = hard || !in->width ? 0 : radius;
+    if ((INT64)(in->width + 2 * grow) * (in->height + 2 * grow) * (2 * radius + 1) > D2D_EFFECT_MAX_BLUR_TAPS)
+    {
+        FIXME("Blur of %dx%d pixels with deviation %.8e is too costly.\n", in->width, in->height, sigma);
+        return FALSE;
+    }
     if (!(kernel = malloc((2 * radius + 1) * sizeof(*kernel)))) return FALSE;
     for (k = -radius; k <= radius; ++k)
         sum += kernel[k + radius] = expf(-(float)(k * k) / (2.0f * sigma * sigma));
     for (k = 0; k <= 2 * radius; ++k) kernel[k] /= sum;
 
-    grow = hard || !in->width ? 0 : radius;
     /* horizontal pass: grown in x only */
     if (!d2d_cpu_image_init(&tmp, in->left - grow, in->top, in->width ? in->width + 2 * grow : 0, in->height))
     {

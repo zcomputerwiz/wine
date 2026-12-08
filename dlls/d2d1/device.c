@@ -2309,11 +2309,18 @@ static void d2d_device_context_push_layer(struct d2d_device_context *context,
         return;
     }
 
+    /* The layer's bitmap is premultiplied also on a target that ignores alpha (window, DC and many DXGI surface targets):
+     * what the layer leaves transparent must stay transparent when it is drawn back. It is GDI compatible when the target
+     * is, so GetDC works inside a layer. */
     memset(&desc, 0, sizeof(desc));
-    desc.pixelFormat = context->target.bitmap->format;
+    desc.pixelFormat.format = context->target.bitmap->format.format;
+    if (desc.pixelFormat.format == DXGI_FORMAT_B8G8R8X8_UNORM)
+        desc.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
     desc.dpiX = context->desc.dpiX;
     desc.dpiY = context->desc.dpiY;
-    desc.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET;
+    desc.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET
+            | (context->target.bitmap->options & D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE);
     if (FAILED(hr = d2d_bitmap_create(context, context->target.bitmap->pixel_size, NULL, 0, &desc, &bitmap)))
     {
         WARN("Failed to create the layer's bitmap, hr %#lx.\n", hr);
@@ -2324,7 +2331,16 @@ static void d2d_device_context_push_layer(struct d2d_device_context *context,
     if (context->cs)
         EnterCriticalSection(context->cs);
     ID3D11Device1_GetImmediateContext1(context->d3d_device, &d3d_context);
-    if (parameters->layerOptions & D2D1_LAYER_OPTIONS1_INITIALIZE_FROM_BACKGROUND)
+    if ((parameters->layerOptions & D2D1_LAYER_OPTIONS1_INITIALIZE_FROM_BACKGROUND)
+            && desc.pixelFormat.format != context->target.bitmap->format.format)
+    {
+        static const float transparent[4];
+
+        FIXME("Layer starts transparent: the background of format %#x cannot be copied.\n",
+                context->target.bitmap->format.format);
+        ID3D11DeviceContext1_ClearRenderTargetView(d3d_context, bitmap->rtv, transparent);
+    }
+    else if (parameters->layerOptions & D2D1_LAYER_OPTIONS1_INITIALIZE_FROM_BACKGROUND)
     {
         ID3D11DeviceContext1_CopySubresourceRegion(d3d_context, bitmap->resource, 0, 0, 0, 0,
                 context->target.bitmap->resource, 0, NULL);
@@ -2351,6 +2367,7 @@ static void d2d_device_context_push_layer(struct d2d_device_context *context,
     if (layer->parameters.opacityBrush)
         ID2D1Brush_AddRef(layer->parameters.opacityBrush);
     layer->transform = context->drawing_state.transform;
+    layer->clip_count = context->clip_stack.count;
 
     context->target.bitmap = bitmap;
 }
@@ -2409,11 +2426,15 @@ static void d2d_device_context_pop_layer(struct d2d_device_context *context)
             && SUCCEEDED(d2d_bitmap_brush_create(context->factory, (ID2D1Bitmap *)&layer.bitmap->ID2D1Bitmap1_iface,
             &bitmap_brush_desc, &brush_desc, &brush)))
     {
-        clip = layer.parameters.geometricMask && !d2d_rect_is_infinite(&layer.parameters.contentBounds);
-        if (clip)
+        clip = FALSE;
+        if (layer.parameters.geometricMask && !d2d_rect_is_infinite(&layer.parameters.contentBounds))
         {
+            size_t clip_count = context->clip_stack.count;
+
             ID2D1DeviceContext6_SetTransform(iface, &layer.transform);
             ID2D1DeviceContext6_PushAxisAlignedClip(iface, &layer.parameters.contentBounds, D2D1_ANTIALIAS_MODE_ALIASED);
+            /* only a clip that was pushed is popped */
+            clip = context->clip_stack.count > clip_count;
         }
         ID2D1DeviceContext6_SetTransform(iface, &world);
         context->drawing_state.antialiasMode = layer.parameters.maskAntialiasMode;
@@ -2499,6 +2520,12 @@ static void STDMETHODCALLTYPE d2d_device_context_PopLayer(ID2D1DeviceContext6 *i
             || context->layers[context->layers_count - 1].base != context->target.base)
     {
         d2d_device_context_set_error(context, D2DERR_PUSH_POP_UNBALANCED);
+        return;
+    }
+    /* clips pushed inside the layer are popped first (measured) */
+    if (context->layers[context->layers_count - 1].clip_count != context->clip_stack.count)
+    {
+        d2d_device_context_set_error(context, D2DERR_POP_CALL_DID_NOT_MATCH_PUSH);
         return;
     }
     d2d_device_context_pop_layer(context);
@@ -2609,6 +2636,12 @@ static void STDMETHODCALLTYPE d2d_device_context_PopAxisAlignedClip(ID2D1DeviceC
 
     if (context->target.type == D2D_TARGET_COMMAND_LIST)
         d2d_command_list_pop_clip(context->target.command_list);
+    /* a clip pushed before a layer that is still pushed is popped after it (measured); the clip goes all the same */
+    else if (context->layers_count && context->layers[context->layers_count - 1].clip_count >= context->clip_stack.count
+            && SUCCEEDED(context->error.code))
+    {
+        d2d_device_context_set_error(context, D2DERR_POP_CALL_DID_NOT_MATCH_PUSH);
+    }
 
     d2d_clip_stack_pop(&context->clip_stack);
 }
@@ -2710,6 +2743,12 @@ static void STDMETHODCALLTYPE d2d_device_context_BeginDraw(ID2D1DeviceContext6 *
 
     /* objects still queued stay queued (measured: the next EndDraw calls them) */
     memset(&context->error, 0, sizeof(context->error));
+    /* layers left by a frame that EndDraw did not finish (a command list target) end with it */
+    if (context->layers_count)
+    {
+        WARN("Discarding %Iu layers of the previous frame.\n", context->layers_count);
+        d2d_device_context_discard_layers(context);
+    }
 }
 
 static HRESULT STDMETHODCALLTYPE d2d_device_context_EndDraw(ID2D1DeviceContext6 *iface,
@@ -2734,7 +2773,12 @@ static HRESULT STDMETHODCALLTYPE d2d_device_context_EndDraw(ID2D1DeviceContext6 
     {
         WARN("%Iu layers were not popped.\n", context->layers_count);
         while (context->layers_count)
+        {
+            /* clips pushed inside a layer end with it */
+            if (context->clip_stack.count > context->layers[context->layers_count - 1].clip_count)
+                context->clip_stack.count = context->layers[context->layers_count - 1].clip_count;
             d2d_device_context_pop_layer(context);
+        }
         if (SUCCEEDED(context->error.code))
             d2d_device_context_set_error(context, D2DERR_PUSH_POP_UNBALANCED);
     }

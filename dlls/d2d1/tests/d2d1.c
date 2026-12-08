@@ -19423,6 +19423,7 @@ static DWORD get_bgra_pixel_at(ID2D1DeviceContext *context, ID2D1Bitmap1 *bitmap
     DWORD pixel = 0xdeadbeef;
     HRESULT hr;
 
+    desc.pixelFormat.alphaMode = ID2D1Bitmap1_GetPixelFormat(bitmap).alphaMode;
     desc.bitmapOptions = D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
     hr = ID2D1DeviceContext_CreateBitmap(context, size, NULL, 0, &desc, &readback);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
@@ -19493,12 +19494,12 @@ static void test_layers(BOOL d3d11)
     D2D1_LAYER_PARAMETERS1 parameters, bounds;
     ID2D1RectangleGeometry *mask;
     struct d2d1_test_context ctx;
-    ID2D1Bitmap1 *target, *other;
+    ID2D1Bitmap1 *target, *other, *ignore_alpha;
     ID2D1DeviceContext *context;
     D2D1_MATRIX_3X2_F matrix;
     D2D1_SIZE_U size = {64, 64};
     ID2D1Device *device;
-    D2D1_RECT_F rect;
+    D2D1_RECT_F rect, half_rect = {0.0f, 0.0f, 32.0f, 64.0f};
     unsigned int i;
     HRESULT hr;
 
@@ -19721,6 +19722,166 @@ static void test_layers(BOOL d3d11)
     {
         static const struct pixel_check checks[] = {{19, 32, 0xff0000ff}, {20, 32, 0x80800000}, {52, 32, 0xff0000ff}};
         check_pixels(context, target, checks);
+    }
+
+    /* a target that ignores alpha, as window targets do: what the layer leaves transparent stays the background */
+    desc.pixelFormat.alphaMode = D2D1_ALPHA_MODE_IGNORE;
+    hr = ID2D1DeviceContext_CreateBitmap(context, size, NULL, 0, &desc, &ignore_alpha);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    begin_layer_test(context, ignore_alpha, &blue);
+    ID2D1DeviceContext_PushLayer(context, &parameters, NULL);
+    ID2D1DeviceContext_FillRectangle(context, &rect, (ID2D1Brush *)red_brush);
+    ID2D1DeviceContext_PopLayer(context);
+    hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    {
+        static const struct pixel_check checks[] = {{19, 32, 0xff0000ff}, {20, 32, 0xffff0000}, {52, 32, 0xff0000ff}};
+        check_pixels(context, ignore_alpha, checks);
+    }
+    parameters.opacity = 0.5f;
+    begin_layer_test(context, ignore_alpha, &blue);
+    ID2D1DeviceContext_PushLayer(context, &parameters, NULL);
+    ID2D1DeviceContext_FillRectangle(context, &rect, (ID2D1Brush *)red_brush);
+    ID2D1DeviceContext_PopLayer(context);
+    hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    {
+        static const struct pixel_check checks[] = {{19, 32, 0xff0000ff}, {20, 32, 0xff80007f}, {52, 32, 0xff0000ff}};
+        check_pixels(context, ignore_alpha, checks);
+    }
+    parameters.opacity = 1.0f;
+    begin_layer_test(context, ignore_alpha, &blue);
+    ID2D1DeviceContext_PushLayer(context, &bounds, NULL);
+    ID2D1DeviceContext_FillRectangle(context, &rect, (ID2D1Brush *)red_brush);
+    ID2D1DeviceContext_PopLayer(context);
+    hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    {
+        static const struct pixel_check checks[] = {{7, 16, 0xff0000ff}, {8, 16, 0xffff0000}, {24, 16, 0xff0000ff}};
+        check_pixels(context, ignore_alpha, checks);
+    }
+    ID2D1Bitmap1_Release(ignore_alpha);
+
+    /* clips and layers nest */
+    begin_layer_test(context, target, &blue);
+    ID2D1DeviceContext_PushLayer(context, &parameters, NULL);
+    ID2D1DeviceContext_PushAxisAlignedClip(context, &half_rect, D2D1_ANTIALIAS_MODE_ALIASED);
+    ID2D1DeviceContext_FillRectangle(context, &rect, (ID2D1Brush *)red_brush);
+    ID2D1DeviceContext_PopAxisAlignedClip(context);
+    ID2D1DeviceContext_PopLayer(context);
+    hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    {
+        static const struct pixel_check checks[] = {{19, 32, 0xff0000ff}, {20, 32, 0xffff0000}, {32, 32, 0xff0000ff}};
+        check_pixels(context, target, checks);
+    }
+    begin_layer_test(context, target, &blue);
+    ID2D1DeviceContext_PushAxisAlignedClip(context, &half_rect, D2D1_ANTIALIAS_MODE_ALIASED);
+    ID2D1DeviceContext_PushLayer(context, &parameters, NULL);
+    ID2D1DeviceContext_FillRectangle(context, &rect, (ID2D1Brush *)red_brush);
+    ID2D1DeviceContext_PopLayer(context);
+    ID2D1DeviceContext_PopAxisAlignedClip(context);
+    hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    {
+        static const struct pixel_check checks[] = {{19, 32, 0xff0000ff}, {20, 32, 0xffff0000}, {32, 32, 0xff0000ff}};
+        check_pixels(context, target, checks);
+    }
+    begin_layer_test(context, target, &blue);
+    ID2D1DeviceContext_PushLayer(context, &parameters, NULL);
+    ID2D1DeviceContext_PushAxisAlignedClip(context, &half_rect, D2D1_ANTIALIAS_MODE_ALIASED);
+    ID2D1DeviceContext_FillRectangle(context, &rect, (ID2D1Brush *)red_brush);
+    ID2D1DeviceContext_PopLayer(context);
+    hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
+    ok(hr == D2DERR_POP_CALL_DID_NOT_MATCH_PUSH, "Got unexpected hr %#lx.\n", hr);
+    begin_layer_test(context, target, &blue);
+    hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    {
+        static const struct pixel_check checks[] = {{32, 32, 0xff0000ff}, {48, 32, 0xff0000ff}};
+        check_pixels(context, target, checks);
+    }
+    begin_layer_test(context, target, &blue);
+    ID2D1DeviceContext_PushAxisAlignedClip(context, &half_rect, D2D1_ANTIALIAS_MODE_ALIASED);
+    ID2D1DeviceContext_PushLayer(context, &parameters, NULL);
+    ID2D1DeviceContext_PopAxisAlignedClip(context);
+    ID2D1DeviceContext_PopLayer(context);
+    hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
+    ok(hr == D2DERR_POP_CALL_DID_NOT_MATCH_PUSH, "Got unexpected hr %#lx.\n", hr);
+
+    /* DrawImage of a shadow effect (measured on Windows 11 with WARP: the same probe, case 8); Windows blurs a
+     * downsampled copy, so blurred values are close, not equal */
+    {
+        static const struct pixel_check exact[] = {{23, 32, 0}, {24, 32, 0xff000000}, {39, 32, 0xff000000}, {40, 32, 0}};
+        static const struct pixel_check offset[] = {{27, 32, 0}, {28, 32, 0x80000080}, {43, 32, 0x80000080}, {44, 32, 0}};
+        static const struct pixel_check blurred[] =
+        {
+            {10, 32, 0}, {20, 32, 0x09000000}, {23, 32, 0x69000000}, {24, 32, 0x99000000}, {32, 32, 0xff000000},
+            {39, 32, 0x96000000}, {40, 32, 0x66000000}, {54, 32, 0},
+        };
+        D2D1_BITMAP_PROPERTIES1 source_desc = {{DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED}, 96.0f, 96.0f};
+        static const D2D_VECTOR_4F black = {0.0f, 0.0f, 0.0f, 1.0f}, half_blue = {0.0f, 0.0f, 1.0f, 0.5f};
+        D2D1_POINT_2F point = {4.0f, 0.0f};
+        ID2D1Bitmap1 *source;
+        ID2D1Effect *shadow;
+        DWORD *pixels;
+        float sigma;
+        int x, y;
+
+        pixels = calloc(64 * 64, sizeof(*pixels));
+        for (y = 24; y < 40; ++y)
+            for (x = 24; x < 40; ++x)
+                pixels[y * 64 + x] = 0xffff0000;
+        hr = ID2D1DeviceContext_CreateBitmap(context, size, pixels, 64 * 4, &source_desc, &source);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        free(pixels);
+        hr = ID2D1DeviceContext_CreateEffect(context, &CLSID_D2D1Shadow, &shadow);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ID2D1Effect_SetInput(shadow, 0, (ID2D1Image *)source, FALSE);
+
+        sigma = 0.0f;
+        hr = ID2D1Effect_SetValue(shadow, D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, D2D1_PROPERTY_TYPE_UNKNOWN,
+                (const BYTE *)&sigma, sizeof(sigma));
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        begin_layer_test(context, target, &none);
+        ID2D1DeviceContext_DrawImage(context, (ID2D1Image *)shadow, NULL, NULL,
+                D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+        hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        check_pixels(context, target, exact);
+
+        hr = ID2D1Effect_SetValue(shadow, D2D1_SHADOW_PROP_COLOR, D2D1_PROPERTY_TYPE_UNKNOWN,
+                (const BYTE *)&half_blue, sizeof(half_blue));
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        begin_layer_test(context, target, &none);
+        ID2D1DeviceContext_DrawImage(context, (ID2D1Image *)shadow, &point, NULL,
+                D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+        hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        check_pixels(context, target, offset);
+
+        sigma = 2.0f;
+        hr = ID2D1Effect_SetValue(shadow, D2D1_SHADOW_PROP_COLOR, D2D1_PROPERTY_TYPE_UNKNOWN,
+                (const BYTE *)&black, sizeof(black));
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        hr = ID2D1Effect_SetValue(shadow, D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, D2D1_PROPERTY_TYPE_UNKNOWN,
+                (const BYTE *)&sigma, sizeof(sigma));
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        begin_layer_test(context, target, &none);
+        ID2D1DeviceContext_DrawImage(context, (ID2D1Image *)shadow, NULL, NULL,
+                D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+        hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        for (i = 0; i < ARRAY_SIZE(blurred); ++i)
+        {
+            DWORD colour = get_bgra_pixel_at(context, target, blurred[i].x, blurred[i].y);
+
+            ok(compare_colour(colour, blurred[i].colour, 6), "Got colour %08lx at (%u, %u), expected %08lx.\n",
+                    colour, blurred[i].x, blurred[i].y, blurred[i].colour);
+        }
+
+        ID2D1Effect_Release(shadow);
+        ID2D1Bitmap1_Release(source);
     }
 
     ID2D1RectangleGeometry_Release(mask);
