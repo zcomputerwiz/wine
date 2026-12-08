@@ -493,8 +493,20 @@ void wayland_wex_update_hosting(struct wayland_surface *surface)
         TRACE("host %p client %s content %dx%d\n", surface->hwnd, wine_dbgstr_rect(&rect),
               surface->content_width, surface->content_height);
         NtUserSetProp(surface->hwnd, WEX_WAYLAND_GROUP_SERIAL_PROP, (HANDLE)(ULONG_PTR)(surface->wex_group_serial + 1));
-        wex_window_v1_configure_foreign(surface->wex_window, ++surface->wex_group_serial,
-                                      rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top);
+        if (wex_window_v1_get_version(surface->wex_window) >= 19)
+        {
+            /* The frame this layout goes with: the size of the window rectangle mapped exactly as the frame's viewport
+             * destination is (wayland_surface_reconfigure), and the scale both are mapped for. The compositor takes
+             * the frame's margins from it instead of inferring them from an earlier frame (D6 follow-up 1). */
+            RECT frame = map_rect_to_surface(surface, surface->window.rect);
+            wex_window_v1_configure_foreign_frame(surface->wex_window, ++surface->wex_group_serial,
+                                                  rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+                                                  frame.right - frame.left, frame.bottom - frame.top,
+                                                  (uint32_t)(surface->window.scale * 120 + 0.5));
+        }
+        else
+            wex_window_v1_configure_foreign(surface->wex_window, ++surface->wex_group_serial,
+                                          rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top);
     }
     if (surface->wex_group == WEX_WINDOW_V1_GROUP_STATUS_ACTIVE &&
         (focus = (ULONG_PTR)NtUserRemoveProp(surface->hwnd, WEX_WAYLAND_FOCUS_REQUEST_PROP)) &&
