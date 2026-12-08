@@ -477,10 +477,13 @@ void wayland_wex_update_hosting(struct wayland_surface *surface)
         }
     }
     else surface->wex_scale_wait_since = 0;   /* a wait begun before maximizing does not count after the restore */
+    /* A scale change sends a layout even when the mapped rectangle comes out the same: a compositor that refused the
+     * layout made for the old scale (D6 follow-up 2) waits for one made for the new scale. */
     if (!surface->wex_resize_pending &&
         (!surface->wex_host_attempted || !EqualRect(&rect, &surface->wex_host_rect) ||
          surface->content_width != surface->wex_host_content_width ||
-         surface->content_height != surface->wex_host_content_height))
+         surface->content_height != surface->wex_host_content_height ||
+         surface->window.scale != surface->wex_host_scale))
     {
         surface->wex_host_rect = rect;
         surface->wex_host_client = surface->window.client_rect;
