@@ -19,6 +19,7 @@
 #include "d2d1_private.h"
 #include <d3dcompiler.h>
 #include "wine/d3d11_update_rect.h"
+#include <float.h>
 
 WINE_DEFAULT_DEBUG_CHANNEL(d2d);
 
@@ -118,7 +119,54 @@ static void d2d_clip_stack_pop(struct d2d_clip_stack *stack)
 }
 
 static void d2d_device_context_run_queued_draws(struct d2d_device_context *context);
+static void d2d_device_context_discard_layers(struct d2d_device_context *context);
 
+/* The blend state of the drawing state's primitive blend (premultiplied colours). Source-over is the target's own state;
+ * the others are made when first used and kept for the context's lifetime. A partly covered edge pixel of a copied
+ * primitive gets the covered part of the source only. Measured (WineExplorer tests/uwp/alpc/d2d-layers-probe.cpp):
+ * copy, add and max are the plain operations; FIXME: Windows' min takes the minimum with the source plus its
+ * transparency, min(src + (1 - src.a), dst), so a partly transparent source darkens less; plain min is used here. */
+static ID3D11BlendState *d2d_device_context_get_blend_state(struct d2d_device_context *context)
+{
+    D2D1_PRIMITIVE_BLEND mode = context->drawing_state.primitiveBlend;
+    D3D11_BLEND_DESC desc;
+    HRESULT hr;
+
+    if (mode == D2D1_PRIMITIVE_BLEND_SOURCE_OVER || mode > D2D1_PRIMITIVE_BLEND_MAX)
+        return context->bs;
+    if (context->primitive_bs[mode])
+        return context->primitive_bs[mode];
+
+    memset(&desc, 0, sizeof(desc));
+    desc.RenderTarget[0].BlendEnable = TRUE;
+    desc.RenderTarget[0].SrcBlend = desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    switch (mode)
+    {
+        case D2D1_PRIMITIVE_BLEND_COPY:
+            desc.RenderTarget[0].DestBlend = desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
+            desc.RenderTarget[0].BlendOp = desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+            break;
+        case D2D1_PRIMITIVE_BLEND_MIN:
+            desc.RenderTarget[0].DestBlend = desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+            desc.RenderTarget[0].BlendOp = desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_MIN;
+            break;
+        case D2D1_PRIMITIVE_BLEND_ADD:
+            desc.RenderTarget[0].DestBlend = desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+            desc.RenderTarget[0].BlendOp = desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+            break;
+        default: /* D2D1_PRIMITIVE_BLEND_MAX */
+            desc.RenderTarget[0].DestBlend = desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+            desc.RenderTarget[0].BlendOp = desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_MAX;
+            break;
+    }
+    if (FAILED(hr = ID3D11Device1_CreateBlendState(context->d3d_device, &desc, &context->primitive_bs[mode])))
+    {
+        WARN("Failed to create the blend state of primitive blend %u, hr %#lx.\n", mode, hr);
+        return context->bs;
+    }
+    return context->primitive_bs[mode];
+}
 
 static void d2d_device_context_draw(struct d2d_device_context *render_target, enum d2d_shape_type shape_type,
         ID3D11Buffer *ib, unsigned int index_count, ID3D11Buffer *vb, unsigned int vb_stride,
@@ -206,7 +254,8 @@ static void d2d_device_context_draw(struct d2d_device_context *render_target, en
     ID3D11DeviceContext1_OMSetRenderTargets(context, 1, &render_target->target.bitmap->rtv, NULL);
     if (brush)
     {
-        ID3D11DeviceContext1_OMSetBlendState(context, render_target->bs, NULL, D3D11_DEFAULT_SAMPLE_MASK);
+        ID3D11DeviceContext1_OMSetBlendState(context, d2d_device_context_get_blend_state(render_target),
+                NULL, D3D11_DEFAULT_SAMPLE_MASK);
         d2d_brush_bind_resources(brush, render_target, 0);
     }
     else
@@ -625,12 +674,19 @@ static ULONG STDMETHODCALLTYPE d2d_device_context_inner_Release(IUnknown *iface)
         unsigned int i, j, k;
 
         d2d_device_context_discard_queued_draws(context);
+        d2d_device_context_discard_layers(context);
+        free(context->layers);
         d2d_clip_stack_cleanup(&context->clip_stack);
         IDWriteRenderingParams_Release(context->default_text_rendering_params);
         if (context->text_rendering_params)
             IDWriteRenderingParams_Release(context->text_rendering_params);
         if (context->bs)
             ID3D11BlendState_Release(context->bs);
+        for (i = 0; i < ARRAY_SIZE(context->primitive_bs); ++i)
+        {
+            if (context->primitive_bs[i])
+                ID3D11BlendState_Release(context->primitive_bs[i]);
+        }
         ID3D11RasterizerState_Release(context->rs);
         ID3D11Buffer_Release(context->vb);
         ID3D11Buffer_Release(context->ib);
@@ -1122,9 +1178,37 @@ static void STDMETHODCALLTYPE d2d_device_context_FillEllipse(ID2D1DeviceContext6
     ID2D1EllipseGeometry_Release(geometry);
 }
 
+/* The scale from the context's units to target pixels: DPI / 96 for DIPs, 1 in D2D1_UNIT_MODE_PIXELS, where
+ * coordinates, sizes, font sizes and bitmaps (at their pixel size, whatever their DPI) are all in pixels. */
+void d2d_device_context_get_unit_scale(const struct d2d_device_context *context, float *x, float *y)
+{
+    if (context->drawing_state.unitMode == D2D1_UNIT_MODE_PIXELS)
+    {
+        *x = *y = 1.0f;
+        return;
+    }
+    *x = context->desc.dpiX / 96.0f;
+    *y = context->desc.dpiY / 96.0f;
+}
+
+/* a bitmap's size in the context's units */
+static D2D1_SIZE_F d2d_device_context_get_bitmap_size(const struct d2d_device_context *context, ID2D1Bitmap *bitmap)
+{
+    D2D1_SIZE_U pixel_size;
+    D2D1_SIZE_F size;
+
+    if (context->drawing_state.unitMode != D2D1_UNIT_MODE_PIXELS)
+        return ID2D1Bitmap_GetSize(bitmap);
+    pixel_size = ID2D1Bitmap_GetPixelSize(bitmap);
+    size.width = pixel_size.width;
+    size.height = pixel_size.height;
+    return size;
+}
+
 static HRESULT d2d_device_context_update_ps_cb(struct d2d_device_context *context,
         struct d2d_brush *brush, struct d2d_brush *opacity_brush, BOOL outline, BOOL is_arc)
 {
+    BOOL pixel_units = context->drawing_state.unitMode == D2D1_UNIT_MODE_PIXELS;
     D3D11_MAPPED_SUBRESOURCE map_desc;
     ID3D11DeviceContext *d3d_context;
     struct d2d_ps_cb *cb_data;
@@ -1145,9 +1229,9 @@ static HRESULT d2d_device_context_update_ps_cb(struct d2d_device_context *contex
     cb_data->is_arc = is_arc;
     cb_data->pad[0] = 0;
     cb_data->pad[1] = 0;
-    if (!d2d_brush_fill_cb(brush, &cb_data->colour_brush))
+    if (!d2d_brush_fill_cb(brush, pixel_units, &cb_data->colour_brush))
         WARN("Failed to initialize colour brush buffer.\n");
-    if (!d2d_brush_fill_cb(opacity_brush, &cb_data->opacity_brush))
+    if (!d2d_brush_fill_cb(opacity_brush, pixel_units, &cb_data->opacity_brush))
         WARN("Failed to initialize opacity brush buffer.\n");
 
     ID3D11DeviceContext_Unmap(d3d_context, (ID3D11Resource *)context->ps_cb, 0);
@@ -1188,13 +1272,12 @@ static HRESULT d2d_device_context_update_vs_cb(struct d2d_device_context *contex
 
     w = &context->drawing_state.transform;
 
-    tmp_x = context->desc.dpiX / 96.0f;
+    d2d_device_context_get_unit_scale(context, &tmp_x, &tmp_y);
     cb_data->transform_rtx.x = w->_11 * tmp_x;
     cb_data->transform_rtx.y = w->_21 * tmp_x;
     cb_data->transform_rtx.z = w->_31 * tmp_x;
     cb_data->transform_rtx.w = 2.0f / context->pixel_size.width;
 
-    tmp_y = context->desc.dpiY / 96.0f;
     cb_data->transform_rty.x = w->_12 * tmp_y;
     cb_data->transform_rty.y = w->_22 * tmp_y;
     cb_data->transform_rty.z = w->_32 * tmp_y;
@@ -1531,7 +1614,7 @@ static void STDMETHODCALLTYPE d2d_device_context_FillOpacityMask(ID2D1DeviceCont
         d2d_command_list_fill_opacity_mask(context->target.command_list, context, mask, brush, dst_rect, src_rect);
 }
 
-static void d2d_device_context_draw_bitmap(struct d2d_device_context *context, ID2D1Bitmap *bitmap,
+void d2d_device_context_draw_bitmap(struct d2d_device_context *context, ID2D1Bitmap *bitmap,
         const D2D1_RECT_F *dst_rect, float opacity, D2D1_INTERPOLATION_MODE interpolation_mode,
         const D2D1_RECT_F *src_rect, const D2D1_POINT_2F *offset,
         const D2D1_MATRIX_4X4_F *perspective_transform)
@@ -1546,7 +1629,7 @@ static void d2d_device_context_draw_bitmap(struct d2d_device_context *context, I
     if (perspective_transform)
         FIXME("Perspective transform is ignored.\n");
 
-    size = ID2D1Bitmap_GetSize(bitmap);
+    size = d2d_device_context_get_bitmap_size(context, bitmap);
     d2d_rect_set(&s, 0.0f, 0.0f, size.width, size.height);
     if (src_rect && src_rect->left <= src_rect->right
             && src_rect->top <= src_rect->bottom)
@@ -1644,7 +1727,7 @@ static void STDMETHODCALLTYPE d2d_device_context_DrawText(ID2D1DeviceContext6 *i
     IDWriteTextLayout *text_layout;
     IDWriteFactory *dwrite_factory;
     D2D1_POINT_2F origin;
-    float width, height;
+    float width, height, scale_x, scale_y;
     HRESULT hr;
 
     TRACE("iface %p, string %s, string_len %u, text_format %p, layout_rect %s, "
@@ -1661,12 +1744,13 @@ static void STDMETHODCALLTYPE d2d_device_context_DrawText(ID2D1DeviceContext6 *i
 
     width = max(0.0f, layout_rect->right - layout_rect->left);
     height = max(0.0f, layout_rect->bottom - layout_rect->top);
+    d2d_device_context_get_unit_scale(render_target, &scale_x, &scale_y);
     if (measuring_mode == DWRITE_MEASURING_MODE_NATURAL)
         hr = IDWriteFactory_CreateTextLayout(dwrite_factory, string, string_len, text_format,
                 width, height, &text_layout);
     else
         hr = IDWriteFactory_CreateGdiCompatibleTextLayout(dwrite_factory, string, string_len, text_format,
-                width, height, render_target->desc.dpiX / 96.0f, (DWRITE_MATRIX *)&render_target->drawing_state.transform,
+                width, height, scale_x, (DWRITE_MATRIX *)&render_target->drawing_state.transform,
                 measuring_mode == DWRITE_MEASURING_MODE_GDI_NATURAL, &text_layout);
     IDWriteFactory_Release(dwrite_factory);
     if (FAILED(hr))
@@ -1797,12 +1881,11 @@ static HRESULT d2d_device_context_get_glyph_run_analysis(struct d2d_device_conte
 
     transform = &context->drawing_state.transform;
 
-    scale_x = context->desc.dpiX / 96.0f;
+    d2d_device_context_get_unit_scale(context, &scale_x, &scale_y);
     m.m11 = transform->_11 * scale_x;
     m.m21 = transform->_21 * scale_x;
     m.dx  = transform->_31 * scale_x;
 
-    scale_y = context->desc.dpiY / 96.0f;
     m.m12 = transform->_12 * scale_y;
     m.m22 = transform->_22 * scale_y;
     m.dy  = transform->_32 * scale_y;
@@ -1885,12 +1968,11 @@ static void d2d_device_context_draw_glyph_run_bitmap(struct d2d_device_context *
         goto done;
     }
 
+    d2d_device_context_get_unit_scale(context, &scale_x, &scale_y);
     bitmap_desc.pixelFormat.format = DXGI_FORMAT_A8_UNORM;
     bitmap_desc.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
-    bitmap_desc.dpiX = context->desc.dpiX;
-    if (texture_type == DWRITE_TEXTURE_CLEARTYPE_3x1)
-        bitmap_desc.dpiX *= 3.0f;
-    bitmap_desc.dpiY = context->desc.dpiY;
+    bitmap_desc.dpiX = 96.0f * scale_x;
+    bitmap_desc.dpiY = 96.0f * scale_y;
     if (FAILED(hr = d2d_device_context_CreateBitmap(&context->ID2D1DeviceContext6_iface,
             bitmap_size, opacity_values, bitmap_size.width, &bitmap_desc, &opacity_bitmap)))
     {
@@ -1898,13 +1980,13 @@ static void d2d_device_context_draw_glyph_run_bitmap(struct d2d_device_context *
         goto done;
     }
 
-    scale_x = context->desc.dpiX / 96.0f;
-    scale_y = context->desc.dpiY / 96.0f;
     d2d_rect_set(&run_rect, bounds.left / scale_x, bounds.top / scale_y,
             bounds.right / scale_x, bounds.bottom / scale_y);
 
+    /* A ClearType texture has three values per pixel: the brush narrows it to the run's width. (Not through the bitmap's
+     * DPI: in pixel unit mode bitmaps are drawn at their pixel size whatever their DPI.) */
     brush_desc.opacity = 1.0f;
-    brush_desc.transform._11 = 1.0f;
+    brush_desc.transform._11 = texture_type == DWRITE_TEXTURE_CLEARTYPE_3x1 ? 1.0f / 3.0f : 1.0f;
     brush_desc.transform._12 = 0.0f;
     brush_desc.transform._21 = 0.0f;
     brush_desc.transform._22 = 1.0f;
@@ -2005,8 +2087,11 @@ static HRESULT d2d_device_context_get_text_rendering_mode(struct d2d_device_cont
 
     if (*rendering_mode == DWRITE_RENDERING_MODE_DEFAULT)
     {
+        float scale_x, scale_y;
+
+        d2d_device_context_get_unit_scale(context, &scale_x, &scale_y);
         if (FAILED(hr = IDWriteFontFace_GetRecommendedRenderingMode(glyph_run->fontFace, glyph_run->fontEmSize,
-                max(context->desc.dpiX, context->desc.dpiY) / 96.0f,
+                max(scale_x, scale_y),
                 measuring_mode, rendering_params, rendering_mode)))
         {
             ERR("Failed to get recommended rendering mode, hr %#lx.\n", hr);
@@ -2185,31 +2270,305 @@ static void STDMETHODCALLTYPE d2d_device_context_GetTags(ID2D1DeviceContext6 *if
     *tag2 = render_target->drawing_state.tag2;
 }
 
+/* Layers. A layer belongs to the bitmap that was the target when it was pushed: drawing on that bitmap, Clear and the queued
+ * Direct3D objects included, goes to a transparent bitmap of the same size (or a copy of the target with
+ * D2D1_LAYER_OPTIONS1_INITIALIZE_FROM_BACKGROUND) until the layer is popped, also while another target is set in between, as
+ * the lifted compositor of the Windows App SDK does: it pushes a layer with a geometric mask on its shadow texture, sets the
+ * mask's bitmap as the target and back, and draws the shadow and the shape inside the layer, so the mask removes the shape.
+ * PopLayer draws the layer's bitmap on what was drawn on at the push through the geometric mask (in the world transform of
+ * the push, after the mask transform), the content bounds, the opacity and the opacity brush, with the current primitive
+ * blend. FIXME: D2D1_LAYER_OPTIONS1_IGNORE_ALPHA is not supported. */
+static struct d2d_bitmap *d2d_device_context_drawing_bitmap(struct d2d_device_context *context, struct d2d_bitmap *base)
+{
+    size_t i = context->layers_count;
+
+    while (i--)
+    {
+        if (context->layers[i].base == base)
+            return context->layers[i].bitmap;
+    }
+    return base;
+}
+
+static void d2d_pushed_layer_cleanup(struct d2d_pushed_layer *layer)
+{
+    if (layer->parameters.geometricMask)
+        ID2D1Geometry_Release(layer->parameters.geometricMask);
+    if (layer->parameters.opacityBrush)
+        ID2D1Brush_Release(layer->parameters.opacityBrush);
+    ID2D1Bitmap1_Release(&layer->bitmap->ID2D1Bitmap1_iface);
+    ID2D1Bitmap1_Release(&layer->parent->ID2D1Bitmap1_iface);
+    ID2D1Bitmap1_Release(&layer->base->ID2D1Bitmap1_iface);
+}
+
+static void d2d_device_context_discard_layers(struct d2d_device_context *context)
+{
+    while (context->layers_count)
+        d2d_pushed_layer_cleanup(&context->layers[--context->layers_count]);
+    if (context->target.type == D2D_TARGET_BITMAP)
+        context->target.bitmap = context->target.base;
+}
+
+static void d2d_device_context_push_layer(struct d2d_device_context *context,
+        const D2D1_LAYER_PARAMETERS1 *parameters)
+{
+    ID3D11DeviceContext1 *d3d_context;
+    D2D1_BITMAP_PROPERTIES1 desc;
+    struct d2d_bitmap *bitmap;
+    struct d2d_pushed_layer *layer;
+    HRESULT hr;
+
+    if (FAILED(context->error.code))
+        return;
+    if (context->target.type != D2D_TARGET_BITMAP)
+    {
+        d2d_device_context_set_error(context, D2DERR_WRONG_STATE);
+        return;
+    }
+    if (parameters->layerOptions & D2D1_LAYER_OPTIONS1_IGNORE_ALPHA)
+        FIXME("Ignoring D2D1_LAYER_OPTIONS1_IGNORE_ALPHA.\n");
+
+    /* objects queued before the push draw outside the layer */
+    d2d_device_context_run_queued_draws(context);
+
+    if (!d2d_array_reserve((void **)&context->layers, &context->layers_size, context->layers_count + 1,
+            sizeof(*context->layers)))
+    {
+        d2d_device_context_set_error(context, E_OUTOFMEMORY);
+        return;
+    }
+
+    /* The layer's bitmap is premultiplied also on a target that ignores alpha (window, DC and many DXGI surface targets):
+     * what the layer leaves transparent must stay transparent when it is drawn back. It is GDI compatible when the target
+     * is, so GetDC works inside a layer. */
+    memset(&desc, 0, sizeof(desc));
+    desc.pixelFormat.format = context->target.bitmap->format.format;
+    if (desc.pixelFormat.format == DXGI_FORMAT_B8G8R8X8_UNORM)
+        desc.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+    desc.dpiX = context->desc.dpiX;
+    desc.dpiY = context->desc.dpiY;
+    desc.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET
+            | (context->target.bitmap->options & D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE);
+    if (FAILED(hr = d2d_bitmap_create(context, context->target.bitmap->pixel_size, NULL, 0, &desc, &bitmap)))
+    {
+        WARN("Failed to create the layer's bitmap, hr %#lx.\n", hr);
+        d2d_device_context_set_error(context, hr);
+        return;
+    }
+
+    if (context->cs)
+        EnterCriticalSection(context->cs);
+    ID3D11Device1_GetImmediateContext1(context->d3d_device, &d3d_context);
+    if ((parameters->layerOptions & D2D1_LAYER_OPTIONS1_INITIALIZE_FROM_BACKGROUND)
+            && desc.pixelFormat.format != context->target.bitmap->format.format)
+    {
+        static const float transparent[4];
+
+        FIXME("Layer starts transparent: the background of format %#x cannot be copied.\n",
+                context->target.bitmap->format.format);
+        ID3D11DeviceContext1_ClearRenderTargetView(d3d_context, bitmap->rtv, transparent);
+    }
+    else if (parameters->layerOptions & D2D1_LAYER_OPTIONS1_INITIALIZE_FROM_BACKGROUND)
+    {
+        ID3D11DeviceContext1_CopySubresourceRegion(d3d_context, bitmap->resource, 0, 0, 0, 0,
+                context->target.bitmap->resource, 0, NULL);
+    }
+    else
+    {
+        static const float transparent[4];
+
+        ID3D11DeviceContext1_ClearRenderTargetView(d3d_context, bitmap->rtv, transparent);
+    }
+    ID3D11DeviceContext1_Release(d3d_context);
+    if (context->cs)
+        LeaveCriticalSection(context->cs);
+
+    layer = &context->layers[context->layers_count++];
+    layer->base = context->target.base;
+    ID2D1Bitmap1_AddRef(&layer->base->ID2D1Bitmap1_iface);
+    layer->parent = context->target.bitmap;
+    ID2D1Bitmap1_AddRef(&layer->parent->ID2D1Bitmap1_iface);
+    layer->bitmap = bitmap;
+    layer->parameters = *parameters;
+    if (layer->parameters.geometricMask)
+        ID2D1Geometry_AddRef(layer->parameters.geometricMask);
+    if (layer->parameters.opacityBrush)
+        ID2D1Brush_AddRef(layer->parameters.opacityBrush);
+    layer->transform = context->drawing_state.transform;
+    layer->unit_mode = context->drawing_state.unitMode;
+    layer->clip_count = context->clip_stack.count;
+
+    context->target.bitmap = bitmap;
+}
+
+static BOOL d2d_rect_is_infinite(const D2D1_RECT_F *rect)
+{
+    return rect->left <= -FLT_MAX && rect->top <= -FLT_MAX && rect->right >= FLT_MAX && rect->bottom >= FLT_MAX;
+}
+
+/* Pops the innermost layer and draws it, also when the context is in an error state (EndDraw draws the layers left after
+ * an error, measured). */
+static void d2d_device_context_pop_layer(struct d2d_device_context *context)
+{
+    ID2D1DeviceContext6 *iface = &context->ID2D1DeviceContext6_iface;
+    D2D1_ANTIALIAS_MODE antialias_mode = context->drawing_state.antialiasMode;
+    D2D1_UNIT_MODE unit_mode = context->drawing_state.unitMode;
+    D2D1_MATRIX_3X2_F transform = context->drawing_state.transform, world;
+    D2D1_BITMAP_BRUSH_PROPERTIES1 bitmap_brush_desc;
+    D2D1_BRUSH_PROPERTIES brush_desc;
+    struct d2d_pushed_layer layer;
+    struct d2d_error_state error;
+    struct d2d_brush *brush;
+    D2D1_SIZE_U pixel_size;
+    D2D1_RECT_F rect;
+    BOOL clip;
+
+    /* objects queued inside the layer draw in it */
+    d2d_device_context_run_queued_draws(context);
+
+    error = context->error;
+    memset(&context->error, 0, sizeof(context->error));
+
+    layer = context->layers[--context->layers_count];
+    context->target.bitmap = layer.parent;
+    /* another target of another size may be set since the push */
+    pixel_size = context->pixel_size;
+    context->pixel_size = layer.parent->pixel_size;
+    /* the content bounds, mask and transform are in the units of the push, also when the unit mode changed since
+     * (measured: d2d-unitmode-probe.cpp) */
+    context->drawing_state.unitMode = layer.unit_mode;
+
+    world = layer.transform;
+    if (layer.parameters.geometricMask)
+    {
+        world = layer.parameters.maskTransform;
+        d2d_matrix_multiply(&world, &layer.transform);
+    }
+    else if (d2d_rect_is_infinite(&layer.parameters.contentBounds))
+    {
+        memset(&world, 0, sizeof(world));
+        world._11 = world._22 = 1.0f;
+    }
+
+    bitmap_brush_desc.extendModeX = D2D1_EXTEND_MODE_CLAMP;
+    bitmap_brush_desc.extendModeY = D2D1_EXTEND_MODE_CLAMP;
+    bitmap_brush_desc.interpolationMode = D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
+    brush_desc.opacity = layer.parameters.opacity;
+    brush_desc.transform = world;
+    if (D2D1InvertMatrix(&brush_desc.transform)
+            && SUCCEEDED(d2d_bitmap_brush_create(context->factory, (ID2D1Bitmap *)&layer.bitmap->ID2D1Bitmap1_iface,
+            &bitmap_brush_desc, &brush_desc, &brush)))
+    {
+        clip = FALSE;
+        if (layer.parameters.geometricMask && !d2d_rect_is_infinite(&layer.parameters.contentBounds))
+        {
+            size_t clip_count = context->clip_stack.count;
+
+            ID2D1DeviceContext6_SetTransform(iface, &layer.transform);
+            ID2D1DeviceContext6_PushAxisAlignedClip(iface, &layer.parameters.contentBounds, D2D1_ANTIALIAS_MODE_ALIASED);
+            /* only a clip that was pushed is popped */
+            clip = context->clip_stack.count > clip_count;
+        }
+        ID2D1DeviceContext6_SetTransform(iface, &world);
+        context->drawing_state.antialiasMode = layer.parameters.maskAntialiasMode;
+        if (layer.parameters.geometricMask)
+        {
+            ID2D1DeviceContext6_FillGeometry(iface, layer.parameters.geometricMask, &brush->ID2D1Brush_iface,
+                    layer.parameters.opacityBrush);
+        }
+        else
+        {
+            if (d2d_rect_is_infinite(&layer.parameters.contentBounds))
+            {
+                float scale_x, scale_y;
+
+                d2d_device_context_get_unit_scale(context, &scale_x, &scale_y);
+                d2d_rect_set(&rect, 0.0f, 0.0f, layer.bitmap->pixel_size.width / scale_x,
+                        layer.bitmap->pixel_size.height / scale_y);
+            }
+            else
+                rect = layer.parameters.contentBounds;
+            if (layer.parameters.opacityBrush)
+            {
+                ID2D1RectangleGeometry *geometry;
+
+                if (SUCCEEDED(ID2D1Factory_CreateRectangleGeometry(context->factory, &rect, &geometry)))
+                {
+                    ID2D1DeviceContext6_FillGeometry(iface, (ID2D1Geometry *)geometry, &brush->ID2D1Brush_iface,
+                            layer.parameters.opacityBrush);
+                    ID2D1RectangleGeometry_Release(geometry);
+                }
+            }
+            else
+            {
+                ID2D1DeviceContext6_FillRectangle(iface, &rect, &brush->ID2D1Brush_iface);
+            }
+        }
+        context->drawing_state.antialiasMode = antialias_mode;
+        if (clip)
+        {
+            ID2D1DeviceContext6_SetTransform(iface, &layer.transform);
+            ID2D1DeviceContext6_PopAxisAlignedClip(iface);
+        }
+        ID2D1DeviceContext6_SetTransform(iface, &transform);
+        ID2D1Brush_Release(&brush->ID2D1Brush_iface);
+    }
+
+    d2d_pushed_layer_cleanup(&layer);
+    context->drawing_state.unitMode = unit_mode;
+    context->pixel_size = pixel_size;
+    context->target.bitmap = d2d_device_context_drawing_bitmap(context, context->target.base);
+    if (FAILED(error.code))
+        context->error = error;
+}
+
 static void STDMETHODCALLTYPE d2d_device_context_PushLayer(ID2D1DeviceContext6 *iface,
         const D2D1_LAYER_PARAMETERS *layer_parameters, ID2D1Layer *layer)
 {
     struct d2d_device_context *context = impl_from_ID2D1DeviceContext(iface);
+    D2D1_LAYER_PARAMETERS1 parameters;
 
-    FIXME("iface %p, layer_parameters %p, layer %p stub!\n", iface, layer_parameters, layer);
+    TRACE("iface %p, layer_parameters %p, layer %p.\n", iface, layer_parameters, layer);
+
+    memcpy(&parameters, layer_parameters, sizeof(*layer_parameters));
+    parameters.layerOptions = D2D1_LAYER_OPTIONS1_NONE;
+    if (layer_parameters->layerOptions & D2D1_LAYER_OPTIONS_INITIALIZE_FOR_CLEARTYPE)
+        parameters.layerOptions = D2D1_LAYER_OPTIONS1_INITIALIZE_FROM_BACKGROUND;
 
     if (context->target.type == D2D_TARGET_COMMAND_LIST)
-    {
-        D2D1_LAYER_PARAMETERS1 parameters;
-
-        memcpy(&parameters, layer_parameters, sizeof(*layer_parameters));
-        parameters.layerOptions = D2D1_LAYER_OPTIONS1_NONE;
         d2d_command_list_push_layer(context->target.command_list, context, &parameters);
-    }
+    else
+        d2d_device_context_push_layer(context, &parameters);
 }
 
 static void STDMETHODCALLTYPE d2d_device_context_PopLayer(ID2D1DeviceContext6 *iface)
 {
     struct d2d_device_context *context = impl_from_ID2D1DeviceContext(iface);
 
-    FIXME("iface %p stub!\n", iface);
+    TRACE("iface %p.\n", iface);
 
     if (context->target.type == D2D_TARGET_COMMAND_LIST)
+    {
         d2d_command_list_pop_layer(context->target.command_list);
+        return;
+    }
+    if (FAILED(context->error.code))
+        return;
+    /* a layer is popped on the target it was pushed on; otherwise it stays for EndDraw (measured) */
+    if (context->target.type != D2D_TARGET_BITMAP || !context->layers_count
+            || context->layers[context->layers_count - 1].base != context->target.base)
+    {
+        d2d_device_context_set_error(context, D2DERR_PUSH_POP_UNBALANCED);
+        return;
+    }
+    /* clips pushed inside the layer are popped first (measured) */
+    if (context->layers[context->layers_count - 1].clip_count != context->clip_stack.count)
+    {
+        d2d_device_context_set_error(context, D2DERR_POP_CALL_DID_NOT_MATCH_PUSH);
+        return;
+    }
+    d2d_device_context_pop_layer(context);
 }
 
 static HRESULT STDMETHODCALLTYPE d2d_device_context_Flush(ID2D1DeviceContext6 *iface, D2D1_TAG *tag1, D2D1_TAG *tag2)
@@ -2290,8 +2649,7 @@ static void STDMETHODCALLTYPE d2d_device_context_PushAxisAlignedClip(ID2D1Device
     if (antialias_mode != D2D1_ANTIALIAS_MODE_ALIASED)
         FIXME("Ignoring antialias_mode %#x.\n", antialias_mode);
 
-    x_scale = context->desc.dpiX / 96.0f;
-    y_scale = context->desc.dpiY / 96.0f;
+    d2d_device_context_get_unit_scale(context, &x_scale, &y_scale);
     d2d_point_transform(&point, &context->drawing_state.transform,
             clip_rect->left * x_scale, clip_rect->top * y_scale);
     d2d_rect_set(&transformed_rect, point.x, point.y, point.x, point.y);
@@ -2317,6 +2675,12 @@ static void STDMETHODCALLTYPE d2d_device_context_PopAxisAlignedClip(ID2D1DeviceC
 
     if (context->target.type == D2D_TARGET_COMMAND_LIST)
         d2d_command_list_pop_clip(context->target.command_list);
+    /* a clip pushed before a layer that is still pushed is popped after it (measured); the clip goes all the same */
+    else if (context->layers_count && context->layers[context->layers_count - 1].clip_count >= context->clip_stack.count
+            && SUCCEEDED(context->error.code))
+    {
+        d2d_device_context_set_error(context, D2DERR_POP_CALL_DID_NOT_MATCH_PUSH);
+    }
 
     d2d_clip_stack_pop(&context->clip_stack);
 }
@@ -2418,6 +2782,12 @@ static void STDMETHODCALLTYPE d2d_device_context_BeginDraw(ID2D1DeviceContext6 *
 
     /* objects still queued stay queued (measured: the next EndDraw calls them) */
     memset(&context->error, 0, sizeof(context->error));
+    /* layers left by a frame that EndDraw did not finish (a command list target) end with it */
+    if (context->layers_count)
+    {
+        WARN("Discarding %Iu layers of the previous frame.\n", context->layers_count);
+        d2d_device_context_discard_layers(context);
+    }
 }
 
 static HRESULT STDMETHODCALLTYPE d2d_device_context_EndDraw(ID2D1DeviceContext6 *iface,
@@ -2437,6 +2807,20 @@ static HRESULT STDMETHODCALLTYPE d2d_device_context_EndDraw(ID2D1DeviceContext6 
     d2d_device_context_run_queued_draws(context);
     /* objects that the queued ones queued in turn are released uncalled (measured) */
     d2d_device_context_discard_queued_draws(context);
+    /* layers left are drawn, and the draw fails (measured) */
+    if (context->layers_count)
+    {
+        WARN("%Iu layers were not popped.\n", context->layers_count);
+        while (context->layers_count)
+        {
+            /* clips pushed inside a layer end with it */
+            if (context->clip_stack.count > context->layers[context->layers_count - 1].clip_count)
+                context->clip_stack.count = context->layers[context->layers_count - 1].clip_count;
+            d2d_device_context_pop_layer(context);
+        }
+        if (SUCCEEDED(context->error.code))
+            d2d_device_context_set_error(context, D2DERR_PUSH_POP_UNBALANCED);
+    }
 
     if (tag1)
         *tag1 = context->error.tag1;
@@ -2818,6 +3202,18 @@ static HRESULT STDMETHODCALLTYPE d2d_device_context_GetImageLocalBounds(ID2D1Dev
 
         return S_OK;
     }
+    else if (d2d_device_context_get_effect_image_bounds(context, image, local_bounds))
+    {
+        /* computed in pixels */
+        if (context->drawing_state.unitMode == D2D1_UNIT_MODE_DIPS)
+        {
+            local_bounds->left *= 96.0f / context->desc.dpiX;
+            local_bounds->right *= 96.0f / context->desc.dpiX;
+            local_bounds->top *= 96.0f / context->desc.dpiY;
+            local_bounds->bottom *= 96.0f / context->desc.dpiY;
+        }
+        return S_OK;
+    }
     else
     {
         FIXME("Unable to get local bounds of image %p.\n", image);
@@ -2879,8 +3275,7 @@ static HRESULT STDMETHODCALLTYPE d2d_device_context_GetGlyphRunWorldBounds(ID2D1
 
         if (SUCCEEDED(hr = IDWriteGlyphRunAnalysis_GetAlphaTextureBounds(analysis, texture_type, &rect)))
         {
-            scale_x = context->desc.dpiX / 96.0f;
-            scale_y = context->desc.dpiY / 96.0f;
+            d2d_device_context_get_unit_scale(context, &scale_x, &scale_y);
             d2d_rect_set(bounds, rect.left / scale_x, rect.top / scale_y,
                     rect.right / scale_x, rect.bottom / scale_y);
         }
@@ -2955,7 +3350,8 @@ static void STDMETHODCALLTYPE d2d_device_context_SetTarget(ID2D1DeviceContext6 *
         /* Set sizes and pixel format. */
         context->pixel_size = bitmap_impl->pixel_size;
         context->desc.pixelFormat = bitmap_impl->format;
-        context->target.bitmap = bitmap_impl;
+        context->target.base = bitmap_impl;
+        context->target.bitmap = d2d_device_context_drawing_bitmap(context, bitmap_impl);
         context->target.object = target;
         context->target.type = D2D_TARGET_BITMAP;
 
@@ -3116,6 +3512,10 @@ static void STDMETHODCALLTYPE d2d_device_context_DrawImage(ID2D1DeviceContext6 *
         return;
     }
 
+    /* the output of an effect graph, computed on the CPU where its effects are supported */
+    if (d2d_device_context_draw_effect_image(context, image, target_offset, image_rect, interpolation_mode))
+        return;
+
     FIXME("Unhandled image %p.\n", image);
 }
 
@@ -3163,10 +3563,12 @@ static void STDMETHODCALLTYPE d2d_device_context_ID2D1DeviceContext_PushLayer(ID
 {
     struct d2d_device_context *context = impl_from_ID2D1DeviceContext(iface);
 
-    FIXME("iface %p, layer_parameters %p, layer %p stub!\n", iface, layer_parameters, layer);
+    TRACE("iface %p, layer_parameters %p, layer %p.\n", iface, layer_parameters, layer);
 
     if (context->target.type == D2D_TARGET_COMMAND_LIST)
         d2d_command_list_push_layer(context->target.command_list, context, layer_parameters);
+    else
+        d2d_device_context_push_layer(context, layer_parameters);
 }
 
 static HRESULT STDMETHODCALLTYPE d2d_device_context_InvalidateEffectInputRectangle(ID2D1DeviceContext6 *iface,
@@ -3757,10 +4159,11 @@ static HRESULT STDMETHODCALLTYPE d2d_text_renderer_GetCurrentTransform(IDWriteTe
 static HRESULT STDMETHODCALLTYPE d2d_text_renderer_GetPixelsPerDip(IDWriteTextRenderer *iface, void *ctx, float *ppd)
 {
     struct d2d_device_context *render_target = impl_from_IDWriteTextRenderer(iface);
+    float scale_x;
 
     TRACE("iface %p, ctx %p, ppd %p.\n", iface, ctx, ppd);
 
-    *ppd = render_target->desc.dpiY / 96.0f;
+    d2d_device_context_get_unit_scale(render_target, &scale_x, ppd);
 
     return S_OK;
 }
@@ -3886,13 +4289,14 @@ static HRESULT STDMETHODCALLTYPE d2d_text_renderer_DrawUnderline(IDWriteTextRend
     D2D1_ANTIALIAS_MODE prev_antialias_mode;
     D2D1_POINT_2F start, end;
     ID2D1Brush *brush;
-    float thickness;
+    float thickness, scale_x, scale_y;
 
     TRACE("iface %p, ctx %p, baseline_origin_x %.8e, baseline_origin_y %.8e, underline %p, effect %p\n",
             iface, ctx, baseline_origin_x, baseline_origin_y, underline, effect);
 
     /* minimal thickness in DIPs that will result in at least 1 pixel thick line */
-    thickness = max(96.0f / (render_target->desc.dpiY * sqrtf(m->_21 * m->_21 + m->_22 * m->_22)),
+    d2d_device_context_get_unit_scale(render_target, &scale_x, &scale_y);
+    thickness = max(1.0f / (scale_y * sqrtf(m->_21 * m->_21 + m->_22 * m->_22)),
             underline->thickness);
 
     brush = d2d_draw_get_text_brush(context, effect);
@@ -3919,13 +4323,14 @@ static HRESULT STDMETHODCALLTYPE d2d_text_renderer_DrawStrikethrough(IDWriteText
     D2D1_ANTIALIAS_MODE prev_antialias_mode;
     D2D1_POINT_2F start, end;
     ID2D1Brush *brush;
-    float thickness;
+    float thickness, scale_x, scale_y;
 
     TRACE("iface %p, ctx %p, baseline_origin_x %.8e, baseline_origin_y %.8e, strikethrough %p, effect %p.\n",
             iface, ctx, baseline_origin_x, baseline_origin_y, strikethrough, effect);
 
     /* minimal thickness in DIPs that will result in at least 1 pixel thick line */
-    thickness = max(96.0f / (render_target->desc.dpiY * sqrtf(m->_21 * m->_21 + m->_22 * m->_22)),
+    d2d_device_context_get_unit_scale(render_target, &scale_x, &scale_y);
+    thickness = max(1.0f / (scale_y * sqrtf(m->_21 * m->_21 + m->_22 * m->_22)),
             strikethrough->thickness);
 
     brush = d2d_draw_get_text_brush(context, effect);

@@ -170,6 +170,19 @@ struct d2d_indexed_objects
     size_t count;
 };
 
+/* A pushed layer: drawing on "base" goes to "bitmap" until the layer is popped, which draws "bitmap" on "parent" (the
+ * bitmap drawn on when it was pushed: the base, or the contents of an outer layer) through the mask. */
+struct d2d_pushed_layer
+{
+    struct d2d_bitmap *base;
+    struct d2d_bitmap *parent;
+    struct d2d_bitmap *bitmap;
+    D2D1_LAYER_PARAMETERS1 parameters;
+    D2D1_MATRIX_3X2_F transform;
+    D2D1_UNIT_MODE unit_mode;   /* the parameters are in the unit mode of the push */
+    size_t clip_count;
+};
+
 struct d2d_device_context
 {
     ID2D1DeviceContext6 ID2D1DeviceContext6_iface;
@@ -196,6 +209,8 @@ struct d2d_device_context
             struct d2d_bitmap *bitmap;
             struct d2d_command_list *command_list;
         };
+        /* the bitmap set as the target; "bitmap" is the contents of the innermost layer pushed on it, or this bitmap */
+        struct d2d_bitmap *base;
         HDC hdc;
     } target;
     struct d2d_shape_resources shape_resources[D2D_SHAPE_TYPE_COUNT];
@@ -207,6 +222,7 @@ struct d2d_device_context
     ID3D11Buffer *vb;
     ID3D11RasterizerState *rs;
     ID3D11BlendState *bs;
+    ID3D11BlendState *primitive_bs[D2D1_PRIMITIVE_BLEND_MAX + 1];
     ID3D11SamplerState *sampler_states
             [D2D_SAMPLER_INTERPOLATION_MODE_COUNT]
             [D2D_SAMPLER_EXTEND_MODE_COUNT]
@@ -230,6 +246,10 @@ struct d2d_device_context
     IUnknown **queued_draws;
     size_t queued_draws_size;
     size_t queued_draws_count;
+
+    struct d2d_pushed_layer *layers;
+    size_t layers_size;
+    size_t layers_count;
 };
 
 HRESULT d2d_d3d_create_render_target(struct d2d_device *device, IDXGISurface *surface, IUnknown *outer_unknown,
@@ -390,7 +410,7 @@ HRESULT d2d_image_brush_create(ID2D1Factory *factory, ID2D1Image *image,
         struct d2d_brush **brush);
 void d2d_brush_bind_resources(struct d2d_brush *brush, struct d2d_device_context *context,
         unsigned int brush_idx);
-BOOL d2d_brush_fill_cb(const struct d2d_brush *brush, struct d2d_brush_cb *cb);
+BOOL d2d_brush_fill_cb(const struct d2d_brush *brush, BOOL pixel_units, struct d2d_brush_cb *cb);
 struct d2d_brush *unsafe_impl_from_ID2D1Brush(ID2D1Brush *iface);
 
 struct d2d_stroke_style
@@ -881,6 +901,15 @@ struct d2d_effect
 
 HRESULT d2d_effect_create(struct d2d_device_context *context, const CLSID *effect_id,
         ID2D1Effect **effect);
+struct d2d_effect *d2d_effect_from_image(ID2D1Image *image);
+BOOL d2d_device_context_get_effect_image_bounds(struct d2d_device_context *context, ID2D1Image *image,
+        D2D1_RECT_F *bounds);
+void d2d_device_context_get_unit_scale(const struct d2d_device_context *context, float *x, float *y);
+BOOL d2d_device_context_draw_effect_image(struct d2d_device_context *context, ID2D1Image *image,
+        const D2D1_POINT_2F *target_offset, const D2D1_RECT_F *image_rect, D2D1_INTERPOLATION_MODE interpolation_mode);
+void d2d_device_context_draw_bitmap(struct d2d_device_context *context, ID2D1Bitmap *bitmap,
+        const D2D1_RECT_F *dst_rect, float opacity, D2D1_INTERPOLATION_MODE interpolation_mode,
+        const D2D1_RECT_F *src_rect, const D2D1_POINT_2F *offset, const D2D1_MATRIX_4X4_F *perspective_transform);
 void d2d_effect_init_properties(struct d2d_effect *effect, struct d2d_effect_properties *properties);
 HRESULT d2d_effect_properties_add(struct d2d_effect_properties *props, const WCHAR *name,
         UINT32 index, D2D1_PROPERTY_TYPE type, const WCHAR *value);
