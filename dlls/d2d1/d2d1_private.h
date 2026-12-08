@@ -901,6 +901,8 @@ struct d2d_effect
 HRESULT d2d_effect_create(struct d2d_device_context *context, const CLSID *effect_id,
         ID2D1Effect **effect);
 struct d2d_effect *d2d_effect_from_image(ID2D1Image *image);
+BOOL d2d_device_context_get_effect_image_bounds(struct d2d_device_context *context, ID2D1Image *image,
+        D2D1_RECT_F *bounds);
 BOOL d2d_device_context_draw_effect_image(struct d2d_device_context *context, ID2D1Image *image,
         const D2D1_POINT_2F *target_offset, const D2D1_RECT_F *image_rect, D2D1_INTERPOLATION_MODE interpolation_mode);
 void d2d_device_context_draw_bitmap(struct d2d_device_context *context, ID2D1Bitmap *bitmap,

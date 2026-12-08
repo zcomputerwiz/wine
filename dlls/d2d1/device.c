@@ -3163,6 +3163,18 @@ static HRESULT STDMETHODCALLTYPE d2d_device_context_GetImageLocalBounds(ID2D1Dev
 
         return S_OK;
     }
+    else if (d2d_device_context_get_effect_image_bounds(context, image, local_bounds))
+    {
+        /* computed in pixels */
+        if (context->drawing_state.unitMode == D2D1_UNIT_MODE_DIPS)
+        {
+            local_bounds->left *= 96.0f / context->desc.dpiX;
+            local_bounds->right *= 96.0f / context->desc.dpiX;
+            local_bounds->top *= 96.0f / context->desc.dpiY;
+            local_bounds->bottom *= 96.0f / context->desc.dpiY;
+        }
+        return S_OK;
+    }
     else
     {
         FIXME("Unable to get local bounds of image %p.\n", image);

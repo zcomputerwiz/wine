@@ -438,6 +438,121 @@ static BOOL d2d_effect_render_image(struct d2d_device_context *context, ID2D1Ima
     return FALSE;
 }
 
+static void d2d_effect_rect_set(D2D1_RECT_F *rect, float left, float top, float right, float bottom)
+{
+    rect->left = left;
+    rect->top = top;
+    rect->right = right;
+    rect->bottom = bottom;
+}
+
+/* The pixels a blur reaches beyond its input: the kernel's radius, as d2d_effect_blur uses it. Windows blurs a downsampled
+ * copy, so its bounds differ from these by a pixel or two (measured: d2d-effects-probe case 1, 2 and 5). */
+static int d2d_effect_blur_reach(float sigma)
+{
+    if (!(sigma > 0.0f)) return 0;
+    return (int)ceilf(3.0f * fminf(sigma, 250.0f));
+}
+
+/* The bounds, in pixels of image space, of what d2d_effect_render_image computes for an image; FALSE when the graph holds
+ * an effect that is not supported. An empty image has empty bounds. */
+static BOOL d2d_effect_image_bounds(ID2D1Image *image, D2D1_RECT_F *bounds, unsigned int depth)
+{
+    struct d2d_effect *effect;
+    ID2D1Bitmap *bitmap;
+    D2D1_RECT_F in;
+    UINT32 border;
+    float sigma;
+    CLSID id;
+
+    if (depth > D2D_EFFECT_MAX_DEPTH) return FALSE;
+    if (SUCCEEDED(ID2D1Image_QueryInterface(image, &IID_ID2D1Bitmap, (void **)&bitmap)))
+    {
+        D2D1_SIZE_U size = ID2D1Bitmap_GetPixelSize(bitmap);
+
+        d2d_effect_rect_set(bounds, 0.0f, 0.0f, size.width, size.height);
+        ID2D1Bitmap_Release(bitmap);
+        return TRUE;
+    }
+    if (!(effect = d2d_effect_from_image(image))) return FALSE;
+    if (FAILED(ID2D1Effect_GetValue(&effect->ID2D1Effect_iface, D2D1_PROPERTY_CLSID, D2D1_PROPERTY_TYPE_CLSID,
+            (BYTE *)&id, sizeof(id))))
+        return FALSE;
+    if (!IsEqualGUID(&id, &CLSID_D2D12DAffineTransform) && !IsEqualGUID(&id, &CLSID_D2D1GaussianBlur)
+            && !IsEqualGUID(&id, &CLSID_D2D1Shadow))
+        return FALSE;
+
+    if (!effect->input_count || !effect->inputs[0])
+        d2d_effect_rect_set(&in, 0.0f, 0.0f, 0.0f, 0.0f);
+    else if (!d2d_effect_image_bounds(effect->inputs[0], &in, depth + 1))
+        return FALSE;
+    *bounds = in;
+    if (in.left >= in.right || in.top >= in.bottom)
+    {
+        d2d_effect_rect_set(bounds, 0.0f, 0.0f, 0.0f, 0.0f);
+        return TRUE;
+    }
+
+    if (IsEqualGUID(&id, &CLSID_D2D12DAffineTransform))
+    {
+        D2D1_MATRIX_3X2_F m;
+        float px, py;
+        unsigned int i;
+
+        if (FAILED(ID2D1Effect_GetValue(&effect->ID2D1Effect_iface, D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX,
+                D2D1_PROPERTY_TYPE_UNKNOWN, (BYTE *)&m, sizeof(m))))
+            return FALSE;
+        /* the corners' bounding box, widened to whole pixels, as d2d_effect_render_affine computes it */
+        d2d_effect_rect_set(bounds, INFINITY, INFINITY, -INFINITY, -INFINITY);
+        for (i = 0; i < 4; ++i)
+        {
+            float cx = (i & 1) ? in.right : in.left, cy = (i & 2) ? in.bottom : in.top;
+
+            px = cx * m._11 + cy * m._21 + m._31;
+            py = cx * m._12 + cy * m._22 + m._32;
+            bounds->left = fminf(bounds->left, px);
+            bounds->top = fminf(bounds->top, py);
+            bounds->right = fmaxf(bounds->right, px);
+            bounds->bottom = fmaxf(bounds->bottom, py);
+        }
+        bounds->left = floorf(bounds->left);
+        bounds->top = floorf(bounds->top);
+        bounds->right = ceilf(bounds->right);
+        bounds->bottom = ceilf(bounds->bottom);
+        if (!(bounds->left < bounds->right && bounds->top < bounds->bottom))
+            d2d_effect_rect_set(bounds, 0.0f, 0.0f, 0.0f, 0.0f);
+        return TRUE;
+    }
+
+    if (IsEqualGUID(&id, &CLSID_D2D1GaussianBlur))
+    {
+        if (FAILED(ID2D1Effect_GetValue(&effect->ID2D1Effect_iface, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
+                D2D1_PROPERTY_TYPE_UNKNOWN, (BYTE *)&sigma, sizeof(sigma)))
+                || FAILED(ID2D1Effect_GetValue(&effect->ID2D1Effect_iface, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
+                D2D1_PROPERTY_TYPE_UNKNOWN, (BYTE *)&border, sizeof(border))))
+            return FALSE;
+        if (border == D2D1_BORDER_MODE_HARD) return TRUE;
+    }
+    else if (FAILED(ID2D1Effect_GetValue(&effect->ID2D1Effect_iface, D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION,
+            D2D1_PROPERTY_TYPE_UNKNOWN, (BYTE *)&sigma, sizeof(sigma))))
+    {
+        return FALSE;
+    }
+    bounds->left -= d2d_effect_blur_reach(sigma);
+    bounds->top -= d2d_effect_blur_reach(sigma);
+    bounds->right += d2d_effect_blur_reach(sigma);
+    bounds->bottom += d2d_effect_blur_reach(sigma);
+    return TRUE;
+}
+
+/* GetImageLocalBounds of an effect image, in pixels; FALSE when the graph holds an effect that is not supported. */
+BOOL d2d_device_context_get_effect_image_bounds(struct d2d_device_context *context, ID2D1Image *image,
+        D2D1_RECT_F *bounds)
+{
+    if (!d2d_effect_from_image(image)) return FALSE;
+    return d2d_effect_image_bounds(image, bounds, 0);
+}
+
 /* Draws the output of an effect graph; FALSE when the graph holds an effect that is not supported. */
 BOOL d2d_device_context_draw_effect_image(struct d2d_device_context *context, ID2D1Image *image,
         const D2D1_POINT_2F *target_offset, const D2D1_RECT_F *image_rect, D2D1_INTERPOLATION_MODE interpolation_mode)

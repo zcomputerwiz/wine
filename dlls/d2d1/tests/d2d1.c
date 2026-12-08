@@ -10418,6 +10418,199 @@ static void test_subresource_surface(BOOL d3d11)
     release_test_context(&ctx);
 }
 
+/* a pixel of a 32-bit bitmap, read back in the bitmap's own pixel format */
+static DWORD get_bitmap_pixel_at(ID2D1DeviceContext *context, ID2D1Bitmap1 *bitmap, unsigned int x, unsigned int y)
+{
+    D2D1_BITMAP_PROPERTIES1 desc = {{DXGI_FORMAT_R8G8B8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED}, 96.0f, 96.0f};
+    D2D1_RECT_U src = {x, y, x + 1, y + 1};
+    D2D1_POINT_2U origin = {0, 0};
+    D2D1_SIZE_U size = {1, 1};
+    D2D1_MAPPED_RECT mapped;
+    ID2D1Bitmap1 *readback;
+    DWORD pixel = 0xdeadbeef;
+    HRESULT hr;
+
+    desc.pixelFormat = ID2D1Bitmap1_GetPixelFormat(bitmap);
+    desc.bitmapOptions = D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
+    hr = ID2D1DeviceContext_CreateBitmap(context, size, NULL, 0, &desc, &readback);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = ID2D1Bitmap1_CopyFromBitmap(readback, &origin, (ID2D1Bitmap *)bitmap, &src);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = ID2D1Bitmap1_Map(readback, D2D1_MAP_OPTIONS_READ, &mapped);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    if (SUCCEEDED(hr))
+    {
+        pixel = *(DWORD *)mapped.bits;
+        ID2D1Bitmap1_Unmap(readback);
+    }
+    ID2D1Bitmap1_Release(readback);
+    return pixel;
+}
+
+/* Pixel tests on 64x64 B8G8R8A8 bitmap targets of a device context of their own (layers, primitive blends, effect
+ * images). */
+struct pixel_check
+{
+    unsigned int x, y;
+    DWORD colour;
+    BOOL todo;
+};
+
+static void check_pixels_(unsigned int line, ID2D1DeviceContext *context, ID2D1Bitmap1 *bitmap,
+        const struct pixel_check *checks, unsigned int count, BYTE max_diff)
+{
+    unsigned int i;
+    DWORD colour;
+
+    for (i = 0; i < count; ++i)
+    {
+        colour = get_bitmap_pixel_at(context, bitmap, checks[i].x, checks[i].y);
+        todo_wine_if(checks[i].todo)
+        ok_(__FILE__, line)(compare_colour(colour, checks[i].colour, max_diff),
+                "Got colour %08lx at (%u, %u), expected %08lx.\n", colour, checks[i].x, checks[i].y, checks[i].colour);
+    }
+}
+#define check_pixels(a, b, c) check_pixels_(__LINE__, a, b, c, ARRAY_SIZE(c), 1)
+
+static ID2D1DeviceContext *create_pixel_test_context(struct d2d1_test_context *ctx)
+{
+    ID2D1DeviceContext *context;
+    ID2D1Device *device;
+    HRESULT hr;
+
+    if (!pD2D1CreateDevice)
+    {
+        win_skip("D2D1CreateDevice() is unavailable.\n");
+        return NULL;
+    }
+    hr = pD2D1CreateDevice(ctx->device, NULL, &device);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = ID2D1Device_CreateDeviceContext(device, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &context);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ID2D1Device_Release(device);
+    ID2D1DeviceContext_SetAntialiasMode(context, D2D1_ANTIALIAS_MODE_ALIASED);
+    return context;
+}
+
+static ID2D1Bitmap1 *create_pixel_test_target(ID2D1DeviceContext *context, D2D1_ALPHA_MODE alpha_mode)
+{
+    D2D1_BITMAP_PROPERTIES1 desc = {{DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED}, 96.0f, 96.0f};
+    D2D1_SIZE_U size = {64, 64};
+    ID2D1Bitmap1 *bitmap;
+    HRESULT hr;
+
+    desc.pixelFormat.alphaMode = alpha_mode;
+    desc.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET;
+    hr = ID2D1DeviceContext_CreateBitmap(context, size, NULL, 0, &desc, &bitmap);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    return bitmap;
+}
+
+static void begin_pixel_test(ID2D1DeviceContext *context, ID2D1Bitmap1 *target, const D2D1_COLOR_F *clear)
+{
+    D2D1_MATRIX_3X2_F identity;
+
+    set_matrix_identity(&identity);
+    ID2D1DeviceContext_SetTarget(context, (ID2D1Image *)target);
+    ID2D1DeviceContext_BeginDraw(context);
+    ID2D1DeviceContext_SetTransform(context, &identity);
+    ID2D1DeviceContext_SetPrimitiveBlend(context, D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+    ID2D1DeviceContext_Clear(context, clear);
+}
+
+/* DrawImage of a blur or shadow effect whose input is a 64x64 bitmap with an opaque red 16x16 square at (24,24), on a
+ * cleared 64x64 target (measured on Windows 11 with WARP: tests/uwp/alpc/d2d-effects-probe.cpp of WineExplorer, case
+ * 5). Windows blurs a downsampled copy: blurred values are close to an exact Gaussian, not equal, and its bounds grow by
+ * a pixel more or less than the kernel's reach. */
+struct effect_draw_test
+{
+    float deviation;
+    D2D_VECTOR_4F colour;   /* shadow */
+    UINT32 border_mode;     /* blur */
+    D2D1_POINT_2F offset;
+    D2D1_RECT_F bounds;
+    BYTE max_diff;
+    unsigned int count;
+    struct pixel_check checks[8];
+};
+
+static void check_effect_draws(struct d2d1_test_context *ctx, const CLSID *clsid,
+        const struct effect_draw_test *tests, unsigned int count)
+{
+    D2D1_BITMAP_PROPERTIES1 desc = {{DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED}, 96.0f, 96.0f};
+    static const D2D1_COLOR_F none = {0.0f, 0.0f, 0.0f, 0.0f};
+    BOOL shadow = IsEqualGUID(clsid, &CLSID_D2D1Shadow);
+    ID2D1DeviceContext *context;
+    D2D1_SIZE_U size = {64, 64};
+    ID2D1Bitmap1 *source, *target;
+    D2D1_RECT_F bounds;
+    ID2D1Effect *effect;
+    ID2D1Image *output;
+    unsigned int i, x, y;
+    DWORD *pixels;
+    HRESULT hr;
+
+    if (!(context = create_pixel_test_context(ctx)))
+        return;
+    target = create_pixel_test_target(context, D2D1_ALPHA_MODE_PREMULTIPLIED);
+    pixels = calloc(64 * 64, sizeof(*pixels));
+    for (y = 24; y < 40; ++y)
+        for (x = 24; x < 40; ++x)
+            pixels[y * 64 + x] = 0xffff0000;
+    hr = ID2D1DeviceContext_CreateBitmap(context, size, pixels, 64 * 4, &desc, &source);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    free(pixels);
+    hr = ID2D1DeviceContext_CreateEffect(context, clsid, &effect);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ID2D1Effect_SetInput(effect, 0, (ID2D1Image *)source, FALSE);
+    ID2D1Effect_GetOutput(effect, &output);
+
+    for (i = 0; i < count; ++i)
+    {
+        const struct effect_draw_test *test = &tests[i];
+
+        winetest_push_context("Test %u", i);
+        if (shadow)
+        {
+            hr = ID2D1Effect_SetValue(effect, D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, D2D1_PROPERTY_TYPE_FLOAT,
+                    (const BYTE *)&test->deviation, sizeof(test->deviation));
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            hr = ID2D1Effect_SetValue(effect, D2D1_SHADOW_PROP_COLOR, D2D1_PROPERTY_TYPE_VECTOR4,
+                    (const BYTE *)&test->colour, sizeof(test->colour));
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        }
+        else
+        {
+            hr = ID2D1Effect_SetValue(effect, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_PROPERTY_TYPE_FLOAT,
+                    (const BYTE *)&test->deviation, sizeof(test->deviation));
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            hr = ID2D1Effect_SetValue(effect, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_PROPERTY_TYPE_ENUM,
+                    (const BYTE *)&test->border_mode, sizeof(test->border_mode));
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        }
+
+        hr = ID2D1DeviceContext_GetImageLocalBounds(context, output, &bounds);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ok(fabsf(bounds.left - test->bounds.left) <= 1.0f && fabsf(bounds.top - test->bounds.top) <= 1.0f
+                && fabsf(bounds.right - test->bounds.right) <= 1.0f && fabsf(bounds.bottom - test->bounds.bottom) <= 1.0f,
+                "Got unexpected bounds {%.8e, %.8e, %.8e, %.8e}.\n", bounds.left, bounds.top, bounds.right, bounds.bottom);
+
+        begin_pixel_test(context, target, &none);
+        ID2D1DeviceContext_DrawImage(context, output, &test->offset, NULL,
+                D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+        hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        check_pixels_(__LINE__, context, target, test->checks, test->count, test->max_diff);
+        winetest_pop_context();
+    }
+
+    ID2D1Image_Release(output);
+    ID2D1Effect_Release(effect);
+    ID2D1Bitmap1_Release(source);
+    ID2D1Bitmap1_Release(target);
+    ID2D1DeviceContext_Release(context);
+}
+
 #ifdef __x86_64__
 /* an object for slot 15 of the context's private interface: Direct2D calls its slot 3 when it flushes */
 struct queued_draw
@@ -10635,33 +10828,6 @@ static void test_context_private_queued_draw(ID2D1DeviceContext *context, IUnkno
     ID3D11Resource_Release(draw.expected_target);
     ID2D1Bitmap1_Release(other);
     ID2D1Bitmap1_Release(bitmap);
-}
-
-static DWORD get_bitmap_pixel_at(ID2D1DeviceContext *context, ID2D1Bitmap1 *bitmap, unsigned int x, unsigned int y)
-{
-    D2D1_BITMAP_PROPERTIES1 desc = {{DXGI_FORMAT_R8G8B8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED}, 96.0f, 96.0f};
-    D2D1_RECT_U src = {x, y, x + 1, y + 1};
-    D2D1_POINT_2U origin = {0, 0};
-    D2D1_SIZE_U size = {1, 1};
-    D2D1_MAPPED_RECT mapped;
-    ID2D1Bitmap1 *readback;
-    DWORD pixel = 0xdeadbeef;
-    HRESULT hr;
-
-    desc.bitmapOptions = D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
-    hr = ID2D1DeviceContext_CreateBitmap(context, size, NULL, 0, &desc, &readback);
-    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    hr = ID2D1Bitmap1_CopyFromBitmap(readback, &origin, (ID2D1Bitmap *)bitmap, &src);
-    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    hr = ID2D1Bitmap1_Map(readback, D2D1_MAP_OPTIONS_READ, &mapped);
-    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    if (SUCCEEDED(hr))
-    {
-        pixel = *(DWORD *)mapped.bits;
-        ID2D1Bitmap1_Unmap(readback);
-    }
-    ID2D1Bitmap1_Release(readback);
-    return pixel;
 }
 
 /* slot 9 of the private interface {2ea67ed7-...}: (bitmap, rectangle) confines drawing on that bitmap, Clear included, to the
@@ -14379,7 +14545,6 @@ static void test_effect_2d_affine(BOOL d3d11)
         ID2D1Effect_GetOutput(effect, &output);
 
         hr = ID2D1DeviceContext_GetImageLocalBounds(context, output, &output_bounds);
-        todo_wine
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
         todo_wine
         ok(compare_rect(&output_bounds, test->bounds.left, test->bounds.top, test->bounds.right, test->bounds.bottom, 1),
@@ -14624,6 +14789,18 @@ static void test_effect_gaussian_blur(BOOL d3d11)
         { L"Optimization", D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION, D2D1_PROPERTY_TYPE_ENUM },
         { L"BorderMode", D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_PROPERTY_TYPE_ENUM },
     };
+    static const struct effect_draw_test draw_tests[] =
+    {
+        {0.0f, {0.0f}, D2D1_BORDER_MODE_SOFT, {0.0f, 0.0f}, {0.0f, 0.0f, 64.0f, 64.0f}, 1, 4,
+                {{23, 32, 0}, {24, 32, 0xffff0000}, {39, 32, 0xffff0000}, {40, 32, 0}}},
+        {2.0f, {0.0f}, D2D1_BORDER_MODE_SOFT, {0.0f, 0.0f}, {-5.0f, -5.0f, 70.0f, 70.0f}, 6, 8,
+                {{10, 32, 0}, {20, 32, 0x09090000}, {23, 32, 0x69690000}, {24, 32, 0x99990000},
+                {32, 32, 0xffff0000}, {39, 32, 0x96960000}, {40, 32, 0x66660000}, {54, 32, 0}}},
+        /* a hard border keeps the input's bounds */
+        {2.0f, {0.0f}, D2D1_BORDER_MODE_HARD, {0.0f, 0.0f}, {0.0f, 0.0f, 64.0f, 64.0f}, 6, 8,
+                {{10, 32, 0}, {20, 32, 0x09090000}, {23, 32, 0x69690000}, {24, 32, 0x99990000},
+                {32, 32, 0xffff0000}, {39, 32, 0x96960000}, {40, 32, 0x66660000}, {54, 32, 0}}},
+    };
     struct d2d1_test_context ctx;
     ID2D1DeviceContext *context;
     ID2D1Properties *subprops;
@@ -14674,6 +14851,7 @@ static void test_effect_gaussian_blur(BOOL d3d11)
     ok(v == D2D1_BORDER_MODE_SOFT, "Unexpected border mode %u.\n", v);
 
     ID2D1Effect_Release(effect);
+    check_effect_draws(&ctx, &CLSID_D2D1GaussianBlur, draw_tests, ARRAY_SIZE(draw_tests));
     release_test_context(&ctx);
 }
 
@@ -14802,6 +14980,16 @@ static void test_effect_shadow(BOOL d3d11)
         { L"Color", D2D1_SHADOW_PROP_COLOR, D2D1_PROPERTY_TYPE_VECTOR4 },
         { L"Optimization", D2D1_SHADOW_PROP_OPTIMIZATION, D2D1_PROPERTY_TYPE_ENUM },
     };
+    static const struct effect_draw_test draw_tests[] =
+    {
+        {0.0f, {0.0f, 0.0f, 0.0f, 1.0f}, 0, {0.0f, 0.0f}, {0.0f, 0.0f, 64.0f, 64.0f}, 1, 4,
+                {{23, 32, 0}, {24, 32, 0xff000000}, {39, 32, 0xff000000}, {40, 32, 0}}},
+        {0.0f, {0.0f, 0.0f, 1.0f, 0.5f}, 0, {4.0f, 0.0f}, {0.0f, 0.0f, 64.0f, 64.0f}, 1, 4,
+                {{27, 32, 0}, {28, 32, 0x80000080}, {43, 32, 0x80000080}, {44, 32, 0}}},
+        {2.0f, {0.0f, 0.0f, 0.0f, 1.0f}, 0, {0.0f, 0.0f}, {-5.0f, -5.0f, 70.0f, 70.0f}, 6, 8,
+                {{10, 32, 0}, {20, 32, 0x09000000}, {23, 32, 0x69000000}, {24, 32, 0x99000000},
+                {32, 32, 0xff000000}, {39, 32, 0x96000000}, {40, 32, 0x66000000}, {54, 32, 0}}},
+    };
     struct d2d1_test_context ctx;
     ID2D1DeviceContext *context;
     unsigned int count, i;
@@ -14843,6 +15031,7 @@ static void test_effect_shadow(BOOL d3d11)
     ok(v == D2D1_SHADOW_OPTIMIZATION_BALANCED, "Unexpected value %#x.\n", v);
 
     ID2D1Effect_Release(effect);
+    check_effect_draws(&ctx, &CLSID_D2D1Shadow, draw_tests, ARRAY_SIZE(draw_tests));
     release_test_context(&ctx);
 }
 
@@ -19412,73 +19601,9 @@ static void test_private_combine(BOOL d3d11)
     ID2D1Factory_Release(factory);
 }
 
-/* a pixel of a 64x64 B8G8R8A8 bitmap */
-static DWORD get_bgra_pixel_at(ID2D1DeviceContext *context, ID2D1Bitmap1 *bitmap, unsigned int x, unsigned int y)
-{
-    D2D1_BITMAP_PROPERTIES1 desc = {{DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED}, 96.0f, 96.0f};
-    D2D1_SIZE_U size = {64, 64};
-    D2D1_POINT_2U origin = {0, 0};
-    D2D1_MAPPED_RECT mapped;
-    ID2D1Bitmap1 *readback;
-    DWORD pixel = 0xdeadbeef;
-    HRESULT hr;
-
-    desc.pixelFormat.alphaMode = ID2D1Bitmap1_GetPixelFormat(bitmap).alphaMode;
-    desc.bitmapOptions = D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
-    hr = ID2D1DeviceContext_CreateBitmap(context, size, NULL, 0, &desc, &readback);
-    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    hr = ID2D1Bitmap1_CopyFromBitmap(readback, &origin, (ID2D1Bitmap *)bitmap, NULL);
-    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    hr = ID2D1Bitmap1_Map(readback, D2D1_MAP_OPTIONS_READ, &mapped);
-    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    if (SUCCEEDED(hr))
-    {
-        pixel = ((DWORD *)(mapped.bits + y * mapped.pitch))[x];
-        ID2D1Bitmap1_Unmap(readback);
-    }
-    ID2D1Bitmap1_Release(readback);
-    return pixel;
-}
-
-struct pixel_check
-{
-    unsigned int x, y;
-    DWORD colour;
-    BOOL todo;
-};
-
-static void check_pixels_(unsigned int line, ID2D1DeviceContext *context, ID2D1Bitmap1 *bitmap,
-        const struct pixel_check *checks, unsigned int count)
-{
-    unsigned int i;
-    DWORD colour;
-
-    for (i = 0; i < count; ++i)
-    {
-        colour = get_bgra_pixel_at(context, bitmap, checks[i].x, checks[i].y);
-        todo_wine_if(checks[i].todo)
-        ok_(__FILE__, line)(compare_colour(colour, checks[i].colour, 1), "Got colour %08lx at (%u, %u), expected %08lx.\n",
-                colour, checks[i].x, checks[i].y, checks[i].colour);
-    }
-}
-#define check_pixels(a, b, c) check_pixels_(__LINE__, a, b, c, ARRAY_SIZE(c))
-
-static void begin_layer_test(ID2D1DeviceContext *context, ID2D1Bitmap1 *target, const D2D1_COLOR_F *clear)
-{
-    D2D1_MATRIX_3X2_F identity;
-
-    set_matrix_identity(&identity);
-    ID2D1DeviceContext_SetTarget(context, (ID2D1Image *)target);
-    ID2D1DeviceContext_BeginDraw(context);
-    ID2D1DeviceContext_SetTransform(context, &identity);
-    ID2D1DeviceContext_SetPrimitiveBlend(context, D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
-    ID2D1DeviceContext_Clear(context, clear);
-}
-
-/* PushLayer and PopLayer on a bitmap target, and the primitive blend modes (measured on Windows 11 with WARP:
- * tests/uwp/alpc/d2d-layers-probe.cpp of WineExplorer). The lifted compositor of the Windows App SDK draws its shadows
- * in a layer with a geometric mask, while it sets other targets in between. */
-static void test_layers(BOOL d3d11)
+/* Primitive blends: red at 0.5 on blue at 0.75 (measured on Windows 11 with WARP: tests/uwp/alpc/d2d-layers-probe.cpp
+ * of WineExplorer, case 5); min is not the plain minimum. */
+static void test_primitive_blend(BOOL d3d11)
 {
     static const D2D1_PRIMITIVE_BLEND blends[] =
     {
@@ -19486,10 +19611,54 @@ static void test_layers(BOOL d3d11)
         D2D1_PRIMITIVE_BLEND_ADD, D2D1_PRIMITIVE_BLEND_MAX,
     };
     static const DWORD blended[] = {0xdf80005f, 0x80800000, 0xbf000080, 0xff8000bf, 0xbf8000bf};
-    D2D1_BITMAP_PROPERTIES1 desc = {{DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED}, 96.0f, 96.0f};
+    static const D2D1_COLOR_F half_red = {1.0f, 0.0f, 0.0f, 0.5f}, light_blue = {0.0f, 0.0f, 1.0f, 0.75f};
+    D2D1_RECT_F rect = {16.0f, 16.0f, 48.0f, 48.0f};
+    struct d2d1_test_context ctx;
+    ID2D1DeviceContext *context;
+    ID2D1SolidColorBrush *brush;
+    ID2D1Bitmap1 *target;
+    unsigned int i;
+    HRESULT hr;
+
+    if (!init_test_context(&ctx, d3d11))
+        return;
+    if (!(context = create_pixel_test_context(&ctx)))
+    {
+        release_test_context(&ctx);
+        return;
+    }
+    target = create_pixel_test_target(context, D2D1_ALPHA_MODE_PREMULTIPLIED);
+    hr = ID2D1DeviceContext_CreateSolidColorBrush(context, &half_red, NULL, &brush);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    for (i = 0; i < ARRAY_SIZE(blends); ++i)
+    {
+        struct pixel_check checks[] = {{15, 32, 0xbf0000bf}, {16, 32, blended[i], blends[i] == D2D1_PRIMITIVE_BLEND_MIN}};
+
+        winetest_push_context("blend %u", blends[i]);
+        begin_pixel_test(context, target, &light_blue);
+        ID2D1DeviceContext_SetPrimitiveBlend(context, blends[i]);
+        ID2D1DeviceContext_FillRectangle(context, &rect, (ID2D1Brush *)brush);
+        hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        check_pixels(context, target, checks);
+        winetest_pop_context();
+    }
+
+    ID2D1SolidColorBrush_Release(brush);
+    ID2D1Bitmap1_Release(target);
+    ID2D1DeviceContext_Release(context);
+    release_test_context(&ctx);
+}
+
+/* PushLayer and PopLayer on a bitmap target (measured on Windows 11 with WARP: tests/uwp/alpc/d2d-layers-probe.cpp of
+ * WineExplorer). The lifted compositor of the Windows App SDK draws its shadows in a layer with a geometric mask, while
+ * it sets other targets in between. test_layer covers the ID2D1Layer object. */
+static void test_push_layer(BOOL d3d11)
+{
     static const D2D1_COLOR_F none = {0.0f, 0.0f, 0.0f, 0.0f}, blue = {0.0f, 0.0f, 1.0f, 1.0f};
     static const D2D1_COLOR_F red = {1.0f, 0.0f, 0.0f, 1.0f}, green = {0.0f, 1.0f, 0.0f, 1.0f};
-    static const D2D1_COLOR_F half_red = {1.0f, 0.0f, 0.0f, 0.5f}, light_blue = {0.0f, 0.0f, 1.0f, 0.75f};
+    static const D2D1_COLOR_F half_red = {1.0f, 0.0f, 0.0f, 0.5f};
     ID2D1SolidColorBrush *red_brush, *green_brush, *half_brush;
     D2D1_LAYER_PARAMETERS1 parameters, bounds;
     ID2D1RectangleGeometry *mask;
@@ -19497,31 +19666,18 @@ static void test_layers(BOOL d3d11)
     ID2D1Bitmap1 *target, *other, *ignore_alpha;
     ID2D1DeviceContext *context;
     D2D1_MATRIX_3X2_F matrix;
-    D2D1_SIZE_U size = {64, 64};
-    ID2D1Device *device;
     D2D1_RECT_F rect, half_rect = {0.0f, 0.0f, 32.0f, 64.0f};
-    unsigned int i;
     HRESULT hr;
 
-    if (!pD2D1CreateDevice)
-    {
-        win_skip("D2D1CreateDevice() is unavailable.\n");
-        return;
-    }
     if (!init_test_context(&ctx, d3d11))
         return;
-
-    hr = pD2D1CreateDevice(ctx.device, NULL, &device);
-    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    hr = ID2D1Device_CreateDeviceContext(device, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &context);
-    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    ID2D1DeviceContext_SetAntialiasMode(context, D2D1_ANTIALIAS_MODE_ALIASED);
-
-    desc.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET;
-    hr = ID2D1DeviceContext_CreateBitmap(context, size, NULL, 0, &desc, &target);
-    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    hr = ID2D1DeviceContext_CreateBitmap(context, size, NULL, 0, &desc, &other);
-    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    if (!(context = create_pixel_test_context(&ctx)))
+    {
+        release_test_context(&ctx);
+        return;
+    }
+    target = create_pixel_test_target(context, D2D1_ALPHA_MODE_PREMULTIPLIED);
+    other = create_pixel_test_target(context, D2D1_ALPHA_MODE_PREMULTIPLIED);
     hr = ID2D1DeviceContext_CreateSolidColorBrush(context, &red, NULL, &red_brush);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
     hr = ID2D1DeviceContext_CreateSolidColorBrush(context, &green, NULL, &green_brush);
@@ -19542,7 +19698,7 @@ static void test_layers(BOOL d3d11)
     set_rect(&rect, 0.0f, 0.0f, 64.0f, 64.0f);
 
     /* the mask, in the transform of the push after the mask transform */
-    begin_layer_test(context, target, &blue);
+    begin_pixel_test(context, target, &blue);
     ID2D1DeviceContext_PushLayer(context, &parameters, NULL);
     ID2D1DeviceContext_FillRectangle(context, &rect, (ID2D1Brush *)red_brush);
     ID2D1DeviceContext_PopLayer(context);
@@ -19557,7 +19713,7 @@ static void test_layers(BOOL d3d11)
         check_pixels(context, target, checks);
     }
 
-    begin_layer_test(context, target, &blue);
+    begin_pixel_test(context, target, &blue);
     set_matrix_identity(&matrix);
     translate_matrix(&matrix, -8.0f, 0.0f);
     ID2D1DeviceContext_SetTransform(context, &matrix);
@@ -19577,7 +19733,7 @@ static void test_layers(BOOL d3d11)
     }
 
     parameters.opacity = 0.5f;
-    begin_layer_test(context, target, &none);
+    begin_pixel_test(context, target, &none);
     ID2D1DeviceContext_PushLayer(context, &parameters, NULL);
     ID2D1DeviceContext_FillRectangle(context, &rect, (ID2D1Brush *)red_brush);
     ID2D1DeviceContext_PopLayer(context);
@@ -19594,7 +19750,7 @@ static void test_layers(BOOL d3d11)
     set_rect(&bounds.contentBounds, 8.0f, 8.0f, 24.0f, 24.0f);
     set_matrix_identity(&bounds.maskTransform);
     bounds.opacity = 1.0f;
-    begin_layer_test(context, target, &blue);
+    begin_pixel_test(context, target, &blue);
     ID2D1DeviceContext_PushLayer(context, &bounds, NULL);
     ID2D1DeviceContext_FillRectangle(context, &rect, (ID2D1Brush *)red_brush);
     ID2D1DeviceContext_PopLayer(context);
@@ -19609,7 +19765,7 @@ static void test_layers(BOOL d3d11)
     }
 
     /* Clear clears the layer */
-    begin_layer_test(context, target, &blue);
+    begin_pixel_test(context, target, &blue);
     ID2D1DeviceContext_PushLayer(context, &parameters, NULL);
     ID2D1DeviceContext_Clear(context, &green);
     ID2D1DeviceContext_PopLayer(context);
@@ -19619,7 +19775,7 @@ static void test_layers(BOOL d3d11)
         static const struct pixel_check checks[] = {{19, 32, 0xff0000ff}, {20, 32, 0xff00ff00}, {52, 32, 0xff0000ff}};
         check_pixels(context, target, checks);
     }
-    begin_layer_test(context, target, &blue);
+    begin_pixel_test(context, target, &blue);
     ID2D1DeviceContext_PushLayer(context, &parameters, NULL);
     ID2D1DeviceContext_Clear(context, &none);
     ID2D1DeviceContext_PopLayer(context);
@@ -19631,10 +19787,10 @@ static void test_layers(BOOL d3d11)
     }
 
     /* the layer belongs to its target: drawing on another target in between is not in it */
-    begin_layer_test(context, other, &none);
+    begin_pixel_test(context, other, &none);
     hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    begin_layer_test(context, target, &blue);
+    begin_pixel_test(context, target, &blue);
     ID2D1DeviceContext_PushLayer(context, &parameters, NULL);
     ID2D1DeviceContext_FillRectangle(context, &rect, (ID2D1Brush *)red_brush);
     ID2D1DeviceContext_SetTarget(context, (ID2D1Image *)other);
@@ -19658,7 +19814,7 @@ static void test_layers(BOOL d3d11)
     }
 
     /* popped with another target set: the pop fails, EndDraw draws the layer */
-    begin_layer_test(context, target, &blue);
+    begin_pixel_test(context, target, &blue);
     ID2D1DeviceContext_PushLayer(context, &parameters, NULL);
     ID2D1DeviceContext_FillRectangle(context, &rect, (ID2D1Brush *)red_brush);
     ID2D1DeviceContext_SetTarget(context, (ID2D1Image *)other);
@@ -19671,7 +19827,7 @@ static void test_layers(BOOL d3d11)
     }
 
     /* not popped */
-    begin_layer_test(context, target, &blue);
+    begin_pixel_test(context, target, &blue);
     ID2D1DeviceContext_PushLayer(context, &parameters, NULL);
     ID2D1DeviceContext_FillRectangle(context, &rect, (ID2D1Brush *)red_brush);
     hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
@@ -19680,7 +19836,7 @@ static void test_layers(BOOL d3d11)
         static const struct pixel_check checks[] = {{19, 32, 0xff0000ff}, {20, 32, 0xffff0000}, {52, 32, 0xff0000ff}};
         check_pixels(context, target, checks);
     }
-    begin_layer_test(context, target, &blue);
+    begin_pixel_test(context, target, &blue);
     hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
     {
@@ -19689,30 +19845,13 @@ static void test_layers(BOOL d3d11)
     }
 
     /* popped without a push */
-    begin_layer_test(context, target, &blue);
+    begin_pixel_test(context, target, &blue);
     ID2D1DeviceContext_PopLayer(context);
     hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
     ok(hr == D2DERR_PUSH_POP_UNBALANCED, "Got unexpected hr %#lx.\n", hr);
 
-    /* primitive blends: red at 0.5 on blue at 0.75; min is not the plain minimum */
-    set_rect(&rect, 16.0f, 16.0f, 48.0f, 48.0f);
-    for (i = 0; i < ARRAY_SIZE(blends); ++i)
-    {
-        struct pixel_check checks[] = {{15, 32, 0xbf0000bf}, {16, 32, blended[i], blends[i] == D2D1_PRIMITIVE_BLEND_MIN}};
-
-        winetest_push_context("blend %u", blends[i]);
-        begin_layer_test(context, target, &light_blue);
-        ID2D1DeviceContext_SetPrimitiveBlend(context, blends[i]);
-        ID2D1DeviceContext_FillRectangle(context, &rect, (ID2D1Brush *)half_brush);
-        hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
-        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-        check_pixels(context, target, checks);
-        winetest_pop_context();
-    }
-
     /* the layer is drawn with the primitive blend */
-    set_rect(&rect, 0.0f, 0.0f, 64.0f, 64.0f);
-    begin_layer_test(context, target, &blue);
+    begin_pixel_test(context, target, &blue);
     ID2D1DeviceContext_SetPrimitiveBlend(context, D2D1_PRIMITIVE_BLEND_COPY);
     ID2D1DeviceContext_PushLayer(context, &parameters, NULL);
     ID2D1DeviceContext_FillRectangle(context, &rect, (ID2D1Brush *)half_brush);
@@ -19725,10 +19864,8 @@ static void test_layers(BOOL d3d11)
     }
 
     /* a target that ignores alpha, as window targets do: what the layer leaves transparent stays the background */
-    desc.pixelFormat.alphaMode = D2D1_ALPHA_MODE_IGNORE;
-    hr = ID2D1DeviceContext_CreateBitmap(context, size, NULL, 0, &desc, &ignore_alpha);
-    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    begin_layer_test(context, ignore_alpha, &blue);
+    ignore_alpha = create_pixel_test_target(context, D2D1_ALPHA_MODE_IGNORE);
+    begin_pixel_test(context, ignore_alpha, &blue);
     ID2D1DeviceContext_PushLayer(context, &parameters, NULL);
     ID2D1DeviceContext_FillRectangle(context, &rect, (ID2D1Brush *)red_brush);
     ID2D1DeviceContext_PopLayer(context);
@@ -19739,7 +19876,7 @@ static void test_layers(BOOL d3d11)
         check_pixels(context, ignore_alpha, checks);
     }
     parameters.opacity = 0.5f;
-    begin_layer_test(context, ignore_alpha, &blue);
+    begin_pixel_test(context, ignore_alpha, &blue);
     ID2D1DeviceContext_PushLayer(context, &parameters, NULL);
     ID2D1DeviceContext_FillRectangle(context, &rect, (ID2D1Brush *)red_brush);
     ID2D1DeviceContext_PopLayer(context);
@@ -19750,7 +19887,7 @@ static void test_layers(BOOL d3d11)
         check_pixels(context, ignore_alpha, checks);
     }
     parameters.opacity = 1.0f;
-    begin_layer_test(context, ignore_alpha, &blue);
+    begin_pixel_test(context, ignore_alpha, &blue);
     ID2D1DeviceContext_PushLayer(context, &bounds, NULL);
     ID2D1DeviceContext_FillRectangle(context, &rect, (ID2D1Brush *)red_brush);
     ID2D1DeviceContext_PopLayer(context);
@@ -19763,7 +19900,7 @@ static void test_layers(BOOL d3d11)
     ID2D1Bitmap1_Release(ignore_alpha);
 
     /* clips and layers nest */
-    begin_layer_test(context, target, &blue);
+    begin_pixel_test(context, target, &blue);
     ID2D1DeviceContext_PushLayer(context, &parameters, NULL);
     ID2D1DeviceContext_PushAxisAlignedClip(context, &half_rect, D2D1_ANTIALIAS_MODE_ALIASED);
     ID2D1DeviceContext_FillRectangle(context, &rect, (ID2D1Brush *)red_brush);
@@ -19775,7 +19912,7 @@ static void test_layers(BOOL d3d11)
         static const struct pixel_check checks[] = {{19, 32, 0xff0000ff}, {20, 32, 0xffff0000}, {32, 32, 0xff0000ff}};
         check_pixels(context, target, checks);
     }
-    begin_layer_test(context, target, &blue);
+    begin_pixel_test(context, target, &blue);
     ID2D1DeviceContext_PushAxisAlignedClip(context, &half_rect, D2D1_ANTIALIAS_MODE_ALIASED);
     ID2D1DeviceContext_PushLayer(context, &parameters, NULL);
     ID2D1DeviceContext_FillRectangle(context, &rect, (ID2D1Brush *)red_brush);
@@ -19787,105 +19924,27 @@ static void test_layers(BOOL d3d11)
         static const struct pixel_check checks[] = {{19, 32, 0xff0000ff}, {20, 32, 0xffff0000}, {32, 32, 0xff0000ff}};
         check_pixels(context, target, checks);
     }
-    begin_layer_test(context, target, &blue);
+    begin_pixel_test(context, target, &blue);
     ID2D1DeviceContext_PushLayer(context, &parameters, NULL);
     ID2D1DeviceContext_PushAxisAlignedClip(context, &half_rect, D2D1_ANTIALIAS_MODE_ALIASED);
     ID2D1DeviceContext_FillRectangle(context, &rect, (ID2D1Brush *)red_brush);
     ID2D1DeviceContext_PopLayer(context);
     hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
     ok(hr == D2DERR_POP_CALL_DID_NOT_MATCH_PUSH, "Got unexpected hr %#lx.\n", hr);
-    begin_layer_test(context, target, &blue);
+    begin_pixel_test(context, target, &blue);
     hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
     {
         static const struct pixel_check checks[] = {{32, 32, 0xff0000ff}, {48, 32, 0xff0000ff}};
         check_pixels(context, target, checks);
     }
-    begin_layer_test(context, target, &blue);
+    begin_pixel_test(context, target, &blue);
     ID2D1DeviceContext_PushAxisAlignedClip(context, &half_rect, D2D1_ANTIALIAS_MODE_ALIASED);
     ID2D1DeviceContext_PushLayer(context, &parameters, NULL);
     ID2D1DeviceContext_PopAxisAlignedClip(context);
     ID2D1DeviceContext_PopLayer(context);
     hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
     ok(hr == D2DERR_POP_CALL_DID_NOT_MATCH_PUSH, "Got unexpected hr %#lx.\n", hr);
-
-    /* DrawImage of a shadow effect (measured on Windows 11 with WARP: the same probe, case 8); Windows blurs a
-     * downsampled copy, so blurred values are close, not equal */
-    {
-        static const struct pixel_check exact[] = {{23, 32, 0}, {24, 32, 0xff000000}, {39, 32, 0xff000000}, {40, 32, 0}};
-        static const struct pixel_check offset[] = {{27, 32, 0}, {28, 32, 0x80000080}, {43, 32, 0x80000080}, {44, 32, 0}};
-        static const struct pixel_check blurred[] =
-        {
-            {10, 32, 0}, {20, 32, 0x09000000}, {23, 32, 0x69000000}, {24, 32, 0x99000000}, {32, 32, 0xff000000},
-            {39, 32, 0x96000000}, {40, 32, 0x66000000}, {54, 32, 0},
-        };
-        D2D1_BITMAP_PROPERTIES1 source_desc = {{DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED}, 96.0f, 96.0f};
-        static const D2D_VECTOR_4F black = {0.0f, 0.0f, 0.0f, 1.0f}, half_blue = {0.0f, 0.0f, 1.0f, 0.5f};
-        D2D1_POINT_2F point = {4.0f, 0.0f};
-        ID2D1Bitmap1 *source;
-        ID2D1Effect *shadow;
-        ID2D1Image *output;
-        DWORD *pixels;
-        float sigma;
-        int x, y;
-
-        pixels = calloc(64 * 64, sizeof(*pixels));
-        for (y = 24; y < 40; ++y)
-            for (x = 24; x < 40; ++x)
-                pixels[y * 64 + x] = 0xffff0000;
-        hr = ID2D1DeviceContext_CreateBitmap(context, size, pixels, 64 * 4, &source_desc, &source);
-        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-        free(pixels);
-        hr = ID2D1DeviceContext_CreateEffect(context, &CLSID_D2D1Shadow, &shadow);
-        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-        ID2D1Effect_SetInput(shadow, 0, (ID2D1Image *)source, FALSE);
-        ID2D1Effect_GetOutput(shadow, &output);
-
-        sigma = 0.0f;
-        hr = ID2D1Effect_SetValue(shadow, D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, D2D1_PROPERTY_TYPE_UNKNOWN,
-                (const BYTE *)&sigma, sizeof(sigma));
-        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-        begin_layer_test(context, target, &none);
-        ID2D1DeviceContext_DrawImage(context, output,NULL, NULL,
-                D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
-        hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
-        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-        check_pixels(context, target, exact);
-
-        hr = ID2D1Effect_SetValue(shadow, D2D1_SHADOW_PROP_COLOR, D2D1_PROPERTY_TYPE_UNKNOWN,
-                (const BYTE *)&half_blue, sizeof(half_blue));
-        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-        begin_layer_test(context, target, &none);
-        ID2D1DeviceContext_DrawImage(context, output,&point, NULL,
-                D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
-        hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
-        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-        check_pixels(context, target, offset);
-
-        sigma = 2.0f;
-        hr = ID2D1Effect_SetValue(shadow, D2D1_SHADOW_PROP_COLOR, D2D1_PROPERTY_TYPE_UNKNOWN,
-                (const BYTE *)&black, sizeof(black));
-        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-        hr = ID2D1Effect_SetValue(shadow, D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, D2D1_PROPERTY_TYPE_UNKNOWN,
-                (const BYTE *)&sigma, sizeof(sigma));
-        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-        begin_layer_test(context, target, &none);
-        ID2D1DeviceContext_DrawImage(context, output,NULL, NULL,
-                D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
-        hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
-        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-        for (i = 0; i < ARRAY_SIZE(blurred); ++i)
-        {
-            DWORD colour = get_bgra_pixel_at(context, target, blurred[i].x, blurred[i].y);
-
-            ok(compare_colour(colour, blurred[i].colour, 6), "Got colour %08lx at (%u, %u), expected %08lx.\n",
-                    colour, blurred[i].x, blurred[i].y, blurred[i].colour);
-        }
-
-        ID2D1Image_Release(output);
-        ID2D1Effect_Release(shadow);
-        ID2D1Bitmap1_Release(source);
-    }
 
     ID2D1RectangleGeometry_Release(mask);
     ID2D1SolidColorBrush_Release(half_brush);
@@ -19894,7 +19953,6 @@ static void test_layers(BOOL d3d11)
     ID2D1Bitmap1_Release(other);
     ID2D1Bitmap1_Release(target);
     ID2D1DeviceContext_Release(context);
-    ID2D1Device_Release(device);
     release_test_context(&ctx);
 }
 
@@ -20030,7 +20088,8 @@ START_TEST(d2d1)
     queue_d3d10_test(test_transformed_geometry);
     queue_d3d10_test(test_glyph_run_world_bounds);
     queue_test(test_sprite_batch);
-    queue_test(test_layers);
+    queue_test(test_push_layer);
+    queue_test(test_primitive_blend);
 
     run_queued_tests();
 }
