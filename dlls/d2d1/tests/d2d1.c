@@ -19824,6 +19824,7 @@ static void test_layers(BOOL d3d11)
         D2D1_POINT_2F point = {4.0f, 0.0f};
         ID2D1Bitmap1 *source;
         ID2D1Effect *shadow;
+        ID2D1Image *output;
         DWORD *pixels;
         float sigma;
         int x, y;
@@ -19838,13 +19839,14 @@ static void test_layers(BOOL d3d11)
         hr = ID2D1DeviceContext_CreateEffect(context, &CLSID_D2D1Shadow, &shadow);
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
         ID2D1Effect_SetInput(shadow, 0, (ID2D1Image *)source, FALSE);
+        ID2D1Effect_GetOutput(shadow, &output);
 
         sigma = 0.0f;
         hr = ID2D1Effect_SetValue(shadow, D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, D2D1_PROPERTY_TYPE_UNKNOWN,
                 (const BYTE *)&sigma, sizeof(sigma));
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
         begin_layer_test(context, target, &none);
-        ID2D1DeviceContext_DrawImage(context, (ID2D1Image *)shadow, NULL, NULL,
+        ID2D1DeviceContext_DrawImage(context, output,NULL, NULL,
                 D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
         hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
@@ -19854,7 +19856,7 @@ static void test_layers(BOOL d3d11)
                 (const BYTE *)&half_blue, sizeof(half_blue));
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
         begin_layer_test(context, target, &none);
-        ID2D1DeviceContext_DrawImage(context, (ID2D1Image *)shadow, &point, NULL,
+        ID2D1DeviceContext_DrawImage(context, output,&point, NULL,
                 D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
         hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
@@ -19868,7 +19870,7 @@ static void test_layers(BOOL d3d11)
                 (const BYTE *)&sigma, sizeof(sigma));
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
         begin_layer_test(context, target, &none);
-        ID2D1DeviceContext_DrawImage(context, (ID2D1Image *)shadow, NULL, NULL,
+        ID2D1DeviceContext_DrawImage(context, output,NULL, NULL,
                 D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
         hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
@@ -19880,6 +19882,7 @@ static void test_layers(BOOL d3d11)
                     colour, blurred[i].x, blurred[i].y, blurred[i].colour);
         }
 
+        ID2D1Image_Release(output);
         ID2D1Effect_Release(shadow);
         ID2D1Bitmap1_Release(source);
     }
