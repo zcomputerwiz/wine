@@ -10611,6 +10611,132 @@ static void check_effect_draws(struct d2d1_test_context *ctx, const CLSID *clsid
     ID2D1DeviceContext_Release(context);
 }
 
+/* Effect images on a 144-DPI context: the 32x32 input (a 96-DPI bitmap with an opaque red square at 8..24) is used at
+ * its pixel size; the affine translation (8, 0), the standard deviation and the offset (10, 10) are in the unit mode's
+ * units (measured on Windows 11 with WARP: d2d-effects-probe.cpp of WineExplorer, case 6). The todo pixels: Wine
+ * scales all drawing by the DPI in D2D1_UNIT_MODE_PIXELS too. */
+static void test_effect_dpi(BOOL d3d11)
+{
+    D2D1_BITMAP_PROPERTIES1 desc = {{DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED}, 96.0f, 96.0f};
+    static const D2D1_COLOR_F none = {0.0f, 0.0f, 0.0f, 0.0f};
+    static const struct
+    {
+        D2D1_UNIT_MODE unit_mode;
+        unsigned int effect; /* 0: affine, 1: shadow sd 0, 2: shadow sd 4 (bounds only, within 1) */
+        D2D1_RECT_F bounds;
+        struct pixel_check checks[8];
+    }
+    tests[] =
+    {
+        {D2D1_UNIT_MODE_DIPS, 0, {8.0f, 0.0f, 29.333334f, 21.333334f},
+            {{34, 30, 0}, {35, 30, 0xffff0000}, {50, 30, 0xffff0000}, {51, 30, 0},
+             {40, 22, 0}, {40, 23, 0xffff0000}, {40, 38, 0xffff0000}, {40, 39, 0}}},
+        {D2D1_UNIT_MODE_DIPS, 1, {0.0f, 0.0f, 21.333334f, 21.333334f},
+            {{22, 30, 0}, {23, 30, 0xff000000}, {38, 30, 0xff000000}, {39, 30, 0},
+             {30, 22, 0}, {30, 23, 0xff000000}, {30, 38, 0xff000000}, {30, 39, 0}}},
+        {D2D1_UNIT_MODE_DIPS, 2, {-11.333333f, -11.333333f, 32.666668f, 32.666668f}},
+        {D2D1_UNIT_MODE_PIXELS, 0, {8.0f, 0.0f, 40.0f, 32.0f},
+            {{25, 20, 0}, {26, 20, 0xffff0000, TRUE}, {41, 20, 0xffff0000, TRUE}, {42, 20, 0},
+             {30, 17, 0}, {30, 18, 0xffff0000, TRUE}, {30, 33, 0xffff0000, TRUE}, {30, 34, 0}}},
+        {D2D1_UNIT_MODE_PIXELS, 1, {0.0f, 0.0f, 32.0f, 32.0f},
+            {{17, 20, 0}, {18, 20, 0xff000000, TRUE}, {33, 20, 0xff000000, TRUE}, {34, 20, 0},
+             {20, 17, 0}, {20, 18, 0xff000000, TRUE}, {20, 33, 0xff000000, TRUE}, {20, 34, 0}}},
+        {D2D1_UNIT_MODE_PIXELS, 2, {-12.0f, -12.0f, 43.0f, 43.0f}},
+    };
+    static const D2D1_MATRIX_3X2_F translation = {{{1.0f, 0.0f, 0.0f, 1.0f, 8.0f, 0.0f}}};
+    static const D2D1_POINT_2F offset = {10.0f, 10.0f};
+    UINT32 nearest = D2D1_2DAFFINETRANSFORM_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
+    struct d2d1_test_context ctx;
+    ID2D1DeviceContext *context;
+    D2D1_SIZE_U size = {32, 32};
+    ID2D1Bitmap1 *source, *target;
+    D2D1_RECT_F bounds;
+    ID2D1Effect *effect;
+    ID2D1Image *output;
+    unsigned int i, x, y;
+    DWORD *pixels;
+    float sigma;
+    HRESULT hr;
+
+    if (!init_test_context(&ctx, d3d11))
+        return;
+    if (!(context = create_pixel_test_context(&ctx)))
+    {
+        release_test_context(&ctx);
+        return;
+    }
+    target = create_pixel_test_target(context, D2D1_ALPHA_MODE_PREMULTIPLIED);
+    pixels = calloc(32 * 32, sizeof(*pixels));
+    for (y = 8; y < 24; ++y)
+        for (x = 8; x < 24; ++x)
+            pixels[y * 32 + x] = 0xffff0000;
+    hr = ID2D1DeviceContext_CreateBitmap(context, size, pixels, 32 * 4, &desc, &source);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    free(pixels);
+
+    for (i = 0; i < ARRAY_SIZE(tests); ++i)
+    {
+        winetest_push_context("Test %u", i);
+        if (!tests[i].effect)
+        {
+            hr = ID2D1DeviceContext_CreateEffect(context, &CLSID_D2D12DAffineTransform, &effect);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            hr = ID2D1Effect_SetValue(effect, D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX,
+                    D2D1_PROPERTY_TYPE_MATRIX_3X2, (const BYTE *)&translation, sizeof(translation));
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            hr = ID2D1Effect_SetValue(effect, D2D1_2DAFFINETRANSFORM_PROP_INTERPOLATION_MODE,
+                    D2D1_PROPERTY_TYPE_ENUM, (const BYTE *)&nearest, sizeof(nearest));
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        }
+        else
+        {
+            hr = ID2D1DeviceContext_CreateEffect(context, &CLSID_D2D1Shadow, &effect);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            sigma = tests[i].effect == 2 ? 4.0f : 0.0f;
+            hr = ID2D1Effect_SetValue(effect, D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, D2D1_PROPERTY_TYPE_FLOAT,
+                    (const BYTE *)&sigma, sizeof(sigma));
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        }
+        ID2D1Effect_SetInput(effect, 0, (ID2D1Image *)source, FALSE);
+        ID2D1Effect_GetOutput(effect, &output);
+
+        ID2D1DeviceContext_SetTarget(context, (ID2D1Image *)target);
+        ID2D1DeviceContext_SetDpi(context, 144.0f, 144.0f);
+        ID2D1DeviceContext_SetUnitMode(context, tests[i].unit_mode);
+        hr = ID2D1DeviceContext_GetImageLocalBounds(context, output, &bounds);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        if (tests[i].effect == 2)
+            ok(fabsf(bounds.left - tests[i].bounds.left) <= 1.0f && fabsf(bounds.top - tests[i].bounds.top) <= 1.0f
+                    && fabsf(bounds.right - tests[i].bounds.right) <= 1.0f
+                    && fabsf(bounds.bottom - tests[i].bounds.bottom) <= 1.0f,
+                    "Got unexpected bounds {%.8e, %.8e, %.8e, %.8e}.\n",
+                    bounds.left, bounds.top, bounds.right, bounds.bottom);
+        else
+            ok(compare_rect(&bounds, tests[i].bounds.left, tests[i].bounds.top, tests[i].bounds.right,
+                    tests[i].bounds.bottom, 4), "Got unexpected bounds {%.8e, %.8e, %.8e, %.8e}.\n",
+                    bounds.left, bounds.top, bounds.right, bounds.bottom);
+
+        if (tests[i].effect != 2)
+        {
+            ID2D1DeviceContext_BeginDraw(context);
+            ID2D1DeviceContext_Clear(context, &none);
+            ID2D1DeviceContext_DrawImage(context, output, &offset, NULL,
+                    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            check_pixels(context, target, tests[i].checks);
+        }
+        ID2D1Image_Release(output);
+        ID2D1Effect_Release(effect);
+        winetest_pop_context();
+    }
+
+    ID2D1Bitmap1_Release(source);
+    ID2D1Bitmap1_Release(target);
+    ID2D1DeviceContext_Release(context);
+    release_test_context(&ctx);
+}
+
 #ifdef __x86_64__
 /* an object for slot 15 of the context's private interface: Direct2D calls its slot 3 when it flushes */
 struct queued_draw
@@ -20090,6 +20216,7 @@ START_TEST(d2d1)
     queue_test(test_sprite_batch);
     queue_test(test_push_layer);
     queue_test(test_primitive_blend);
+    queue_test(test_effect_dpi);
 
     run_queued_tests();
 }

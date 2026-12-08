@@ -90,6 +90,43 @@ static const float *d2d_cpu_image_texel(const struct d2d_cpu_image *image, int x
 static BOOL d2d_effect_render_image(struct d2d_device_context *context, ID2D1Image *image,
         struct d2d_cpu_image *out, unsigned int depth);
 
+/* Effect graphs are computed in pixels, bitmap inputs at their pixel size whatever their DPI. Transform matrices,
+ * standard deviations, image rectangles and target offsets are in the context's units: DIPs, or pixels in
+ * D2D1_UNIT_MODE_PIXELS (measured: d2d-effects-probe case 6). This is the scale from those units to pixels. */
+static void d2d_effect_unit_scale(const struct d2d_device_context *context, float *x, float *y)
+{
+    if (context->drawing_state.unitMode == D2D1_UNIT_MODE_PIXELS)
+    {
+        *x = *y = 1.0f;
+        return;
+    }
+    *x = context->desc.dpiX / 96.0f;
+    *y = context->desc.dpiY / 96.0f;
+}
+
+/* an affine transform in the context's units, made to work on pixels */
+static void d2d_effect_matrix_to_pixels(const struct d2d_device_context *context, D2D1_MATRIX_3X2_F *m)
+{
+    float sx, sy;
+
+    d2d_effect_unit_scale(context, &sx, &sy);
+    m->_12 *= sy / sx;
+    m->_21 *= sx / sy;
+    m->_31 *= sx;
+    m->_32 *= sy;
+}
+
+/* a standard deviation in the context's units, in pixels */
+static float d2d_effect_sigma_to_pixels(const struct d2d_device_context *context, float sigma)
+{
+    float sx, sy;
+
+    d2d_effect_unit_scale(context, &sx, &sy);
+    if (sx != sy)
+        FIXME("Blur with different horizontal and vertical DPI (%.8e, %.8e) uses the horizontal one.\n", sx, sy);
+    return sigma * sx;
+}
+
 /* the pixels of a bitmap, read back through a staging copy */
 static BOOL d2d_effect_read_bitmap(struct d2d_device_context *context, ID2D1Bitmap *iface, struct d2d_cpu_image *out)
 {
@@ -112,9 +149,6 @@ static BOOL d2d_effect_read_bitmap(struct d2d_device_context *context, ID2D1Bitm
         ID3D11Texture2D_Release(texture);
         return FALSE;
     }
-    if (bitmap->dpi_x != 96.0f || bitmap->dpi_y != 96.0f)
-        WARN("Bitmap DPI %.8e x %.8e is taken as 96.\n", bitmap->dpi_x, bitmap->dpi_y);
-
     desc.Width = bitmap->pixel_size.width;
     desc.Height = bitmap->pixel_size.height;
     desc.MipLevels = 1;
@@ -288,6 +322,7 @@ static BOOL d2d_effect_render_affine(struct d2d_device_context *context, struct 
             || FAILED(ID2D1Effect_GetValue(&effect->ID2D1Effect_iface, D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX,
             D2D1_PROPERTY_TYPE_UNKNOWN, (BYTE *)&m, sizeof(m))))
         return FALSE;
+    d2d_effect_matrix_to_pixels(context, &m);
     if (!d2d_effect_render_input(context, effect, 0, &in, depth)) return FALSE;
     hard = border == D2D1_BORDER_MODE_HARD;
 
@@ -364,7 +399,7 @@ static BOOL d2d_effect_render_gaussian_blur(struct d2d_device_context *context, 
             D2D1_PROPERTY_TYPE_UNKNOWN, (BYTE *)&border, sizeof(border))))
         return FALSE;
     if (!d2d_effect_render_input(context, effect, 0, &in, depth)) return FALSE;
-    ret = d2d_effect_blur(&in, sigma, border == D2D1_BORDER_MODE_HARD, out);
+    ret = d2d_effect_blur(&in, d2d_effect_sigma_to_pixels(context, sigma), border == D2D1_BORDER_MODE_HARD, out);
     d2d_cpu_image_cleanup(&in);
     return ret;
 }
@@ -386,7 +421,7 @@ static BOOL d2d_effect_render_shadow(struct d2d_device_context *context, struct 
     /* only the alpha is blurred: the colour channels become the shadow colour */
     count = (size_t)in.width * in.height;
     for (i = 0; i < count; ++i) in.pixels[i * 4] = in.pixels[i * 4 + 1] = in.pixels[i * 4 + 2] = 0.0f;
-    if (!d2d_effect_blur(&in, sigma, FALSE, out))
+    if (!d2d_effect_blur(&in, d2d_effect_sigma_to_pixels(context, sigma), FALSE, out))
     {
         d2d_cpu_image_cleanup(&in);
         return FALSE;
@@ -456,7 +491,8 @@ static int d2d_effect_blur_reach(float sigma)
 
 /* The bounds, in pixels of image space, of what d2d_effect_render_image computes for an image; FALSE when the graph holds
  * an effect that is not supported. An empty image has empty bounds. */
-static BOOL d2d_effect_image_bounds(ID2D1Image *image, D2D1_RECT_F *bounds, unsigned int depth)
+static BOOL d2d_effect_image_bounds(struct d2d_device_context *context, ID2D1Image *image, D2D1_RECT_F *bounds,
+        unsigned int depth)
 {
     struct d2d_effect *effect;
     ID2D1Bitmap *bitmap;
@@ -464,6 +500,7 @@ static BOOL d2d_effect_image_bounds(ID2D1Image *image, D2D1_RECT_F *bounds, unsi
     UINT32 border;
     float sigma;
     CLSID id;
+    int reach;
 
     if (depth > D2D_EFFECT_MAX_DEPTH) return FALSE;
     if (SUCCEEDED(ID2D1Image_QueryInterface(image, &IID_ID2D1Bitmap, (void **)&bitmap)))
@@ -484,7 +521,7 @@ static BOOL d2d_effect_image_bounds(ID2D1Image *image, D2D1_RECT_F *bounds, unsi
 
     if (!effect->input_count || !effect->inputs[0])
         d2d_effect_rect_set(&in, 0.0f, 0.0f, 0.0f, 0.0f);
-    else if (!d2d_effect_image_bounds(effect->inputs[0], &in, depth + 1))
+    else if (!d2d_effect_image_bounds(context, effect->inputs[0], &in, depth + 1))
         return FALSE;
     *bounds = in;
     if (in.left >= in.right || in.top >= in.bottom)
@@ -502,6 +539,7 @@ static BOOL d2d_effect_image_bounds(ID2D1Image *image, D2D1_RECT_F *bounds, unsi
         if (FAILED(ID2D1Effect_GetValue(&effect->ID2D1Effect_iface, D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX,
                 D2D1_PROPERTY_TYPE_UNKNOWN, (BYTE *)&m, sizeof(m))))
             return FALSE;
+        d2d_effect_matrix_to_pixels(context, &m);
         /* the corners' bounding box, widened to whole pixels, as d2d_effect_render_affine computes it */
         d2d_effect_rect_set(bounds, INFINITY, INFINITY, -INFINITY, -INFINITY);
         for (i = 0; i < 4; ++i)
@@ -538,10 +576,11 @@ static BOOL d2d_effect_image_bounds(ID2D1Image *image, D2D1_RECT_F *bounds, unsi
     {
         return FALSE;
     }
-    bounds->left -= d2d_effect_blur_reach(sigma);
-    bounds->top -= d2d_effect_blur_reach(sigma);
-    bounds->right += d2d_effect_blur_reach(sigma);
-    bounds->bottom += d2d_effect_blur_reach(sigma);
+    reach = d2d_effect_blur_reach(d2d_effect_sigma_to_pixels(context, sigma));
+    bounds->left -= reach;
+    bounds->top -= reach;
+    bounds->right += reach;
+    bounds->bottom += reach;
     return TRUE;
 }
 
@@ -550,7 +589,7 @@ BOOL d2d_device_context_get_effect_image_bounds(struct d2d_device_context *conte
         D2D1_RECT_F *bounds)
 {
     if (!d2d_effect_from_image(image)) return FALSE;
-    return d2d_effect_image_bounds(image, bounds, 0);
+    return d2d_effect_image_bounds(context, image, bounds, 0);
 }
 
 /* Draws the output of an effect graph; FALSE when the graph holds an effect that is not supported. */
@@ -562,6 +601,7 @@ BOOL d2d_device_context_draw_effect_image(struct d2d_device_context *context, ID
     struct d2d_bitmap *bitmap;
     D2D1_RECT_F src, dst;
     D2D1_SIZE_U size;
+    float sx, sy;
     BYTE *data;
     size_t i, count;
     HRESULT hr;
@@ -594,7 +634,10 @@ BOOL d2d_device_context_draw_effect_image(struct d2d_device_context *context, ID
     memset(&desc, 0, sizeof(desc));
     desc.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
     desc.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
-    desc.dpiX = desc.dpiY = 96.0f;
+    /* one pixel of the result per target pixel: the bitmap's units are the context's */
+    d2d_effect_unit_scale(context, &sx, &sy);
+    desc.dpiX = 96.0f * sx;
+    desc.dpiY = 96.0f * sy;
     size.width = result.width;
     size.height = result.height;
     hr = d2d_bitmap_create(context, size, data, result.width * 4, &desc, &bitmap);
@@ -607,11 +650,11 @@ BOOL d2d_device_context_draw_effect_image(struct d2d_device_context *context, ID
     }
 
     /* the part of the image to draw, in image space, and where it goes: the image rectangle's top-left corner (the
-     * image's origin when there is none) at the target offset */
-    src.left = result.left;
-    src.top = result.top;
-    src.right = result.left + result.width;
-    src.bottom = result.top + result.height;
+     * image's origin when there is none) at the target offset, all in the context's units */
+    src.left = result.left / sx;
+    src.top = result.top / sy;
+    src.right = (result.left + result.width) / sx;
+    src.bottom = (result.top + result.height) / sy;
     if (image_rect)
     {
         src.left = fmaxf(src.left, image_rect->left);
@@ -636,10 +679,10 @@ BOOL d2d_device_context_draw_effect_image(struct d2d_device_context *context, ID
             dst.top += target_offset->y;
             dst.bottom += target_offset->y;
         }
-        src.left -= result.left;
-        src.right -= result.left;
-        src.top -= result.top;
-        src.bottom -= result.top;
+        src.left -= result.left / sx;
+        src.right -= result.left / sx;
+        src.top -= result.top / sy;
+        src.bottom -= result.top / sy;
         d2d_device_context_draw_bitmap(context, (ID2D1Bitmap *)&bitmap->ID2D1Bitmap1_iface, &dst, 1.0f,
                 interpolation_mode, &src, NULL, NULL);
     }
