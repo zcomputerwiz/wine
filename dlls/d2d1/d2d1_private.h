@@ -409,7 +409,7 @@ HRESULT d2d_image_brush_create(ID2D1Factory *factory, ID2D1Image *image,
         struct d2d_brush **brush);
 void d2d_brush_bind_resources(struct d2d_brush *brush, struct d2d_device_context *context,
         unsigned int brush_idx);
-BOOL d2d_brush_fill_cb(const struct d2d_brush *brush, struct d2d_brush_cb *cb);
+BOOL d2d_brush_fill_cb(const struct d2d_brush *brush, BOOL pixel_units, struct d2d_brush_cb *cb);
 struct d2d_brush *unsafe_impl_from_ID2D1Brush(ID2D1Brush *iface);
 
 struct d2d_stroke_style
@@ -903,6 +903,7 @@ HRESULT d2d_effect_create(struct d2d_device_context *context, const CLSID *effec
 struct d2d_effect *d2d_effect_from_image(ID2D1Image *image);
 BOOL d2d_device_context_get_effect_image_bounds(struct d2d_device_context *context, ID2D1Image *image,
         D2D1_RECT_F *bounds);
+void d2d_device_context_get_unit_scale(const struct d2d_device_context *context, float *x, float *y);
 BOOL d2d_device_context_draw_effect_image(struct d2d_device_context *context, ID2D1Image *image,
         const D2D1_POINT_2F *target_offset, const D2D1_RECT_F *image_rect, D2D1_INTERPOLATION_MODE interpolation_mode);
 void d2d_device_context_draw_bitmap(struct d2d_device_context *context, ID2D1Bitmap *bitmap,

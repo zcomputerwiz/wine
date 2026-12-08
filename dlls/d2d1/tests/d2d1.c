@@ -10613,8 +10613,7 @@ static void check_effect_draws(struct d2d1_test_context *ctx, const CLSID *clsid
 
 /* Effect images on a 144-DPI context: the 32x32 input (a 96-DPI bitmap with an opaque red square at 8..24) is used at
  * its pixel size; the affine translation (8, 0), the standard deviation and the offset (10, 10) are in the unit mode's
- * units (measured on Windows 11 with WARP: d2d-effects-probe.cpp of WineExplorer, case 6). The todo pixels: Wine
- * scales all drawing by the DPI in D2D1_UNIT_MODE_PIXELS too. */
+ * units (measured on Windows 11 with WARP: d2d-effects-probe.cpp of WineExplorer, case 6). */
 static void test_effect_dpi(BOOL d3d11)
 {
     D2D1_BITMAP_PROPERTIES1 desc = {{DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED}, 96.0f, 96.0f};
@@ -10636,11 +10635,11 @@ static void test_effect_dpi(BOOL d3d11)
              {30, 22, 0}, {30, 23, 0xff000000}, {30, 38, 0xff000000}, {30, 39, 0}}},
         {D2D1_UNIT_MODE_DIPS, 2, {-11.333333f, -11.333333f, 32.666668f, 32.666668f}},
         {D2D1_UNIT_MODE_PIXELS, 0, {8.0f, 0.0f, 40.0f, 32.0f},
-            {{25, 20, 0}, {26, 20, 0xffff0000, TRUE}, {41, 20, 0xffff0000, TRUE}, {42, 20, 0},
-             {30, 17, 0}, {30, 18, 0xffff0000, TRUE}, {30, 33, 0xffff0000, TRUE}, {30, 34, 0}}},
+            {{25, 20, 0}, {26, 20, 0xffff0000}, {41, 20, 0xffff0000}, {42, 20, 0},
+             {30, 17, 0}, {30, 18, 0xffff0000}, {30, 33, 0xffff0000}, {30, 34, 0}}},
         {D2D1_UNIT_MODE_PIXELS, 1, {0.0f, 0.0f, 32.0f, 32.0f},
-            {{17, 20, 0}, {18, 20, 0xff000000, TRUE}, {33, 20, 0xff000000, TRUE}, {34, 20, 0},
-             {20, 17, 0}, {20, 18, 0xff000000, TRUE}, {20, 33, 0xff000000, TRUE}, {20, 34, 0}}},
+            {{17, 20, 0}, {18, 20, 0xff000000}, {33, 20, 0xff000000}, {34, 20, 0},
+             {20, 17, 0}, {20, 18, 0xff000000}, {20, 33, 0xff000000}, {20, 34, 0}}},
         {D2D1_UNIT_MODE_PIXELS, 2, {-12.0f, -12.0f, 43.0f, 43.0f}},
     };
     static const D2D1_MATRIX_3X2_F translation = {{{1.0f, 0.0f, 0.0f, 1.0f, 8.0f, 0.0f}}};
@@ -10732,6 +10731,193 @@ static void test_effect_dpi(BOOL d3d11)
     }
 
     ID2D1Bitmap1_Release(source);
+    ID2D1Bitmap1_Release(target);
+    ID2D1DeviceContext_Release(context);
+    release_test_context(&ctx);
+}
+
+/* the box of pixels with alpha 0x80 or more on a 128x128 target; empty when there are none */
+static void get_drawn_box(ID2D1DeviceContext *context, ID2D1Bitmap1 *target, RECT *box)
+{
+    D2D1_BITMAP_PROPERTIES1 desc = {{DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED}, 96.0f, 96.0f};
+    D2D1_RECT_U all = {0, 0, 128, 128};
+    D2D1_POINT_2U origin = {0, 0};
+    D2D1_SIZE_U size = {128, 128};
+    D2D1_MAPPED_RECT mapped;
+    ID2D1Bitmap1 *readback;
+    unsigned int x, y;
+    HRESULT hr;
+
+    SetRectEmpty(box);
+    desc.bitmapOptions = D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
+    hr = ID2D1DeviceContext_CreateBitmap(context, size, NULL, 0, &desc, &readback);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = ID2D1Bitmap1_CopyFromBitmap(readback, &origin, (ID2D1Bitmap *)target, &all);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = ID2D1Bitmap1_Map(readback, D2D1_MAP_OPTIONS_READ, &mapped);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    if (FAILED(hr))
+    {
+        ID2D1Bitmap1_Release(readback);
+        return;
+    }
+    for (y = 0; y < 128; ++y)
+        for (x = 0; x < 128; ++x)
+        {
+            if (((DWORD *)(mapped.bits + y * mapped.pitch))[x] >> 24 < 0x80)
+                continue;
+            if (IsRectEmpty(box))
+                SetRect(box, x, y, x + 1, y + 1);
+            box->left = min(box->left, x);
+            box->top = min(box->top, y);
+            box->right = max(box->right, x + 1);
+            box->bottom = max(box->bottom, y + 1);
+        }
+    ID2D1Bitmap1_Unmap(readback);
+    ID2D1Bitmap1_Release(readback);
+}
+
+/* What D2D1_UNIT_MODE_PIXELS changes on a 144-DPI context: coordinates, widths, clips, layer bounds and bitmaps (at
+ * their pixel size, whatever their DPI) are in pixels; in DIPS mode they are scaled by 1.5 (measured on Windows 11
+ * with WARP: d2d-unitmode-probe.cpp of WineExplorer). The bitmaps are 16x16 and opaque; the brush bitmap (96 DPI) has
+ * an opaque 8x8 square in its top-left corner. */
+static void test_unit_mode_drawing(BOOL d3d11)
+{
+    D2D1_BITMAP_PROPERTIES1 desc = {{DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED}, 144.0f, 144.0f};
+    static const D2D1_COLOR_F none = {0.0f, 0.0f, 0.0f, 0.0f}, red = {1.0f, 0.0f, 0.0f, 1.0f};
+    static const D2D1_RECT_F small_rect = {10.0f, 10.0f, 20.0f, 20.0f}, all = {0.0f, 0.0f, 128.0f, 128.0f};
+    static const D2D1_RECT_F corner = {0.0f, 0.0f, 8.0f, 8.0f}, brush_rect = {0.0f, 0.0f, 64.0f, 64.0f};
+    static const D2D1_POINT_2F line_start = {10.0f, 30.0f}, line_end = {50.0f, 30.0f}, image_offset = {10.0f, 10.0f};
+    static const struct
+    {
+        RECT dips, pixels;
+    }
+    tests[] =
+    {
+        {{15, 15, 30, 30}, {10, 10, 20, 20}}, /* FillRectangle 10,10-20,20 */
+        {{15, 42, 75, 48}, {10, 28, 50, 32}}, /* DrawLine 10,30-50,30, width 4 */
+        {{ 0,  0, 24, 24}, { 0,  0, 16, 16}}, /* DrawBitmap, 96 DPI */
+        {{ 0,  0, 16, 16}, { 0,  0, 16, 16}}, /* DrawBitmap, 144 DPI */
+        {{15, 15, 30, 30}, {10, 10, 20, 20}}, /* DrawBitmap, 96 DPI, destination 10,10-20,20 */
+        {{ 0,  0, 12, 12}, { 0,  0,  8,  8}}, /* DrawBitmap, 96 DPI, source 0,0-8,8 */
+        {{15, 15, 39, 39}, {10, 10, 26, 26}}, /* DrawImage, 96 DPI, at 10,10 */
+        {{ 0,  0, 12, 12}, { 0,  0,  8,  8}}, /* bitmap brush */
+        {{15, 15, 30, 30}, {10, 10, 20, 20}}, /* axis-aligned clip 10,10-20,20 */
+        {{15, 15, 30, 30}, {10, 10, 20, 20}}, /* layer with content bounds 10,10-20,20 */
+    };
+    ID2D1Bitmap1 *target, *bitmap_96, *bitmap_144, *brush_bitmap;
+    D2D1_LAYER_PARAMETERS1 layer_parameters;
+    ID2D1BitmapBrush1 *bitmap_brush;
+    D2D1_SIZE_U size = {128, 128};
+    ID2D1SolidColorBrush *brush;
+    struct d2d1_test_context ctx;
+    ID2D1DeviceContext *context;
+    unsigned int i, mode, x, y;
+    DWORD opaque[16 * 16];
+    DWORD square[16 * 16];
+    const RECT *expected;
+    HRESULT hr;
+    RECT box;
+
+    if (!init_test_context(&ctx, d3d11))
+        return;
+    if (!(context = create_pixel_test_context(&ctx)))
+    {
+        release_test_context(&ctx);
+        return;
+    }
+
+    desc.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET;
+    hr = ID2D1DeviceContext_CreateBitmap(context, size, NULL, 0, &desc, &target);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    for (y = 0; y < 16; ++y)
+        for (x = 0; x < 16; ++x)
+        {
+            opaque[y * 16 + x] = 0xffff0000;
+            square[y * 16 + x] = x < 8 && y < 8 ? 0xffff0000 : 0;
+        }
+    desc.bitmapOptions = D2D1_BITMAP_OPTIONS_NONE;
+    size.width = size.height = 16;
+    hr = ID2D1DeviceContext_CreateBitmap(context, size, opaque, 16 * 4, &desc, &bitmap_144);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    desc.dpiX = desc.dpiY = 96.0f;
+    hr = ID2D1DeviceContext_CreateBitmap(context, size, opaque, 16 * 4, &desc, &bitmap_96);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = ID2D1DeviceContext_CreateBitmap(context, size, square, 16 * 4, &desc, &brush_bitmap);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = ID2D1DeviceContext_CreateSolidColorBrush(context, &red, NULL, &brush);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = ID2D1DeviceContext_CreateBitmapBrush(context, (ID2D1Bitmap *)brush_bitmap, NULL, NULL, &bitmap_brush);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    memset(&layer_parameters, 0, sizeof(layer_parameters));
+    layer_parameters.contentBounds = small_rect;
+    layer_parameters.maskTransform._11 = layer_parameters.maskTransform._22 = 1.0f;
+    layer_parameters.opacity = 1.0f;
+
+    ID2D1DeviceContext_SetTarget(context, (ID2D1Image *)target);
+    ID2D1DeviceContext_SetDpi(context, 144.0f, 144.0f);
+    for (mode = 0; mode < 2; ++mode)
+    {
+        ID2D1DeviceContext_SetUnitMode(context, mode ? D2D1_UNIT_MODE_PIXELS : D2D1_UNIT_MODE_DIPS);
+        for (i = 0; i < ARRAY_SIZE(tests); ++i)
+        {
+            winetest_push_context("%s test %u", mode ? "pixels" : "dips", i);
+            ID2D1DeviceContext_BeginDraw(context);
+            ID2D1DeviceContext_Clear(context, &none);
+            switch (i)
+            {
+                case 0:
+                    ID2D1DeviceContext_FillRectangle(context, &small_rect, (ID2D1Brush *)brush);
+                    break;
+                case 1:
+                    ID2D1DeviceContext_DrawLine(context, line_start, line_end, (ID2D1Brush *)brush, 4.0f, NULL);
+                    break;
+                case 2:
+                case 3:
+                    ID2D1DeviceContext_DrawBitmap(context, (ID2D1Bitmap *)(i == 2 ? bitmap_96 : bitmap_144), NULL,
+                            1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, NULL, NULL);
+                    break;
+                case 4:
+                    ID2D1DeviceContext_DrawBitmap(context, (ID2D1Bitmap *)bitmap_96, &small_rect, 1.0f,
+                            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, NULL, NULL);
+                    break;
+                case 5:
+                    ID2D1DeviceContext_DrawBitmap(context, (ID2D1Bitmap *)bitmap_96, NULL, 1.0f,
+                            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, &corner, NULL);
+                    break;
+                case 6:
+                    ID2D1DeviceContext_DrawImage(context, (ID2D1Image *)bitmap_96, &image_offset, NULL,
+                            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                    break;
+                case 7:
+                    ID2D1DeviceContext_FillRectangle(context, &brush_rect, (ID2D1Brush *)bitmap_brush);
+                    break;
+                case 8:
+                    ID2D1DeviceContext_PushAxisAlignedClip(context, &small_rect, D2D1_ANTIALIAS_MODE_ALIASED);
+                    ID2D1DeviceContext_FillRectangle(context, &all, (ID2D1Brush *)brush);
+                    ID2D1DeviceContext_PopAxisAlignedClip(context);
+                    break;
+                case 9:
+                    ID2D1DeviceContext_PushLayer(context, &layer_parameters, NULL);
+                    ID2D1DeviceContext_FillRectangle(context, &all, (ID2D1Brush *)brush);
+                    ID2D1DeviceContext_PopLayer(context);
+                    break;
+            }
+            hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            get_drawn_box(context, target, &box);
+            expected = mode ? &tests[i].pixels : &tests[i].dips;
+            ok(EqualRect(&box, expected), "Got box %s, expected %s.\n", wine_dbgstr_rect(&box),
+                    wine_dbgstr_rect(expected));
+            winetest_pop_context();
+        }
+    }
+
+    ID2D1BitmapBrush1_Release(bitmap_brush);
+    ID2D1SolidColorBrush_Release(brush);
+    ID2D1Bitmap1_Release(brush_bitmap);
+    ID2D1Bitmap1_Release(bitmap_96);
+    ID2D1Bitmap1_Release(bitmap_144);
     ID2D1Bitmap1_Release(target);
     ID2D1DeviceContext_Release(context);
     release_test_context(&ctx);
@@ -20217,6 +20403,7 @@ START_TEST(d2d1)
     queue_test(test_push_layer);
     queue_test(test_primitive_blend);
     queue_test(test_effect_dpi);
+    queue_test(test_unit_mode_drawing);
 
     run_queued_tests();
 }
