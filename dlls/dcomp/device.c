@@ -310,6 +310,9 @@ struct dcomp_surface
     IUnknown *rendering_device;
     GUID rendering_device_iid;
     ID3D11Texture2D *physical_surface;
+    /* what a partial BeginDraw handed out (dcomp_surface_create_update_texture()); EndDraw copies its draw_rect into
+     * physical_surface */
+    ID3D11Texture2D *update_texture;
     UINT width;
     UINT height;
     DXGI_FORMAT pixel_format;
@@ -395,6 +398,7 @@ static HRESULT dcomp_target_ensure_aux_producer(struct dcomp_target *target,
 static void dcomp_target_release_aux_producer(struct dcomp_target *target);
 
 static const struct IDCompositionVirtualSurfaceVtbl dcomp_virtual_surface_vtbl;
+static void dcomp_surface_drop_update_texture(struct dcomp_surface *surface);
 
 /* =====================================================================
  * Surface helpers
@@ -597,10 +601,13 @@ static ULONG STDMETHODCALLTYPE dcomp_surface_AddRef(IDCompositionSurface *iface)
  * as the draw is open. NULL takes it off. */
 static void dcomp_surface_set_update_rect(struct dcomp_surface *surface, const RECT *rect)
 {
+    /* a partial draw goes to the update texture (dcomp_surface_create_update_texture()), which is confined the same way */
+    ID3D11Texture2D *texture = surface->update_texture ? surface->update_texture : surface->physical_surface;
+
     if (rect)
-        ID3D11Texture2D_SetPrivateData(surface->physical_surface, &wine_d3d11_update_rect, sizeof(*rect), rect);
+        ID3D11Texture2D_SetPrivateData(texture, &wine_d3d11_update_rect, sizeof(*rect), rect);
     else
-        ID3D11Texture2D_SetPrivateData(surface->physical_surface, &wine_d3d11_update_rect, 0, NULL);
+        ID3D11Texture2D_SetPrivateData(texture, &wine_d3d11_update_rect, 0, NULL);
 }
 
 static ULONG STDMETHODCALLTYPE dcomp_surface_Release(IDCompositionSurface *iface)
@@ -618,6 +625,7 @@ static ULONG STDMETHODCALLTYPE dcomp_surface_Release(IDCompositionSurface *iface
          * snapshot), and the device's own users set this pointer only to surfaces with references */
         InterlockedCompareExchangePointer((void **)&device->drawing_surface, NULL, &surface->IDCompositionSurface_iface);
 
+        dcomp_surface_drop_update_texture(surface);
         if (surface->physical_surface)
         {
             /* a caller may still hold what BeginDraw handed out; it is not confined after the surface is gone
@@ -633,12 +641,118 @@ static ULONG STDMETHODCALLTYPE dcomp_surface_Release(IDCompositionSurface *iface
     return refcount;
 }
 
+/* On Windows a partial BeginDraw hands out an atlas texture with an offset, and EndDraw takes only the update rectangle from
+ * it: whatever the caller draws elsewhere, with Direct3D or Direct2D, never reaches the surface (BNPAD-9: the compositor of the
+ * Windows App SDK redraws one item of a menu, and the other items stayed only while every draw went through Direct2D's
+ * scissor rectangle). Here the texture handed out is a new one of the surface's size (on Windows the atlas is at least that
+ * large, tests), with the rectangle at its own place; the rectangle starts with the surface's pixels, as drawing in place
+ * did before, and the rest is zero, as Windows reads it.
+ * A BeginDraw nested in it hands out the same texture, and EndDraw takes both rectangles: measured on Windows 11
+ * (WineExplorer's tests/uwp/alpc/dcomp-nested-probe.cpp), what is drawn in either rectangle reaches the surface, and
+ * pixels not drawn, in the nested rectangle or in the corners of the two rectangles' bounding box, keep the surface's
+ * content. Here EndDraw takes the bounding box, and the part of it a nested BeginDraw adds is seeded from the surface.
+ * One difference remains: what a caller draws in the box's corners after a nested BeginDraw (a Direct3D clear of the
+ * whole texture) reaches the surface here, while Windows confines it to the two rectangles (the probe confines such a
+ * clear to the one rectangle of a draw that is not nested). */
+static void dcomp_copy_rect(ID3D11Texture2D *destination, ID3D11Texture2D *source, const RECT *rect)
+{
+    ID3D11DeviceContext *context;
+    ID3D11Device *d3d11_device;
+    D3D11_BOX box;
+
+    box.left = rect->left;
+    box.top = rect->top;
+    box.front = 0;
+    box.right = rect->right;
+    box.bottom = rect->bottom;
+    box.back = 1;
+    ID3D11Texture2D_GetDevice(destination, &d3d11_device);
+    ID3D11Device_GetImmediateContext(d3d11_device, &context);
+    ID3D11DeviceContext_CopySubresourceRegion(context, (ID3D11Resource *)destination, 0,
+            rect->left, rect->top, 0, (ID3D11Resource *)source, 0, &box);
+    ID3D11DeviceContext_Release(context);
+    ID3D11Device_Release(d3d11_device);
+}
+
+static HRESULT dcomp_surface_create_update_texture(struct dcomp_surface *surface, const RECT *rect,
+        ID3D11Texture2D **texture)
+{
+    struct dcomp_device *device = impl_from_IDCompositionDevice(surface->device);
+    D3D11_TEXTURE2D_DESC desc;
+    ID3D11Device *d3d11_device;
+    HRESULT hr;
+
+    /* a resize replaces physical_surface under the device's lock */
+    EnterCriticalSection(&device->cs);
+    ID3D11Texture2D_GetDesc(surface->physical_surface, &desc);
+    ID3D11Texture2D_GetDevice(surface->physical_surface, &d3d11_device);
+    LeaveCriticalSection(&device->cs);
+    hr = ID3D11Device_CreateTexture2D(d3d11_device, &desc, NULL, texture);
+    ID3D11Device_Release(d3d11_device);
+    if (FAILED(hr))
+        return hr;
+
+    EnterCriticalSection(&device->cs);
+    if (desc.Width != surface->width || desc.Height != surface->height
+            || rect->right > (LONG)desc.Width || rect->bottom > (LONG)desc.Height)
+    {
+        /* resized since the rectangle was checked (before GetDesc too: then desc has the new size) */
+        LeaveCriticalSection(&device->cs);
+        ID3D11Texture2D_Release(*texture);
+        *texture = NULL;
+        return DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED;
+    }
+    dcomp_copy_rect(*texture, surface->physical_surface, rect);
+    LeaveCriticalSection(&device->cs);
+    return S_OK;
+}
+
+/* Called with the device's lock held, or from the last Release. The update rectangle comes off the texture first: a caller
+ * may still hold it. */
+static void dcomp_surface_drop_update_texture(struct dcomp_surface *surface)
+{
+    if (!surface->update_texture)
+        return;
+    ID3D11Texture2D_SetPrivateData(surface->update_texture, &wine_d3d11_update_rect, 0, NULL);
+    ID3D11Texture2D_Release(surface->update_texture);
+    surface->update_texture = NULL;
+}
+
+/* Called with the device's lock held: a nested BeginDraw of rect grows draw_rect to the bounding box, and the part it adds
+ * (up to four strips around the old rectangle, which keeps what was drawn) is seeded from the surface. */
+static void dcomp_surface_grow_update(struct dcomp_surface *surface, const RECT *rect)
+{
+    RECT old = surface->draw_rect, grown, strip;
+
+    UnionRect(&grown, &old, rect);
+    if (EqualRect(&grown, &old))
+        return;
+    /* above and below the old rectangle, the whole width of the box */
+    SetRect(&strip, grown.left, grown.top, grown.right, old.top);
+    if (!IsRectEmpty(&strip))
+        dcomp_copy_rect(surface->update_texture, surface->physical_surface, &strip);
+    SetRect(&strip, grown.left, old.bottom, grown.right, grown.bottom);
+    if (!IsRectEmpty(&strip))
+        dcomp_copy_rect(surface->update_texture, surface->physical_surface, &strip);
+    /* left and right of it, its height */
+    SetRect(&strip, grown.left, old.top, old.left, old.bottom);
+    if (!IsRectEmpty(&strip))
+        dcomp_copy_rect(surface->update_texture, surface->physical_surface, &strip);
+    SetRect(&strip, old.right, old.top, grown.right, old.bottom);
+    if (!IsRectEmpty(&strip))
+        dcomp_copy_rect(surface->update_texture, surface->physical_surface, &strip);
+    surface->draw_rect = grown;
+    dcomp_surface_set_update_rect(surface, &grown);
+}
+
 static HRESULT STDMETHODCALLTYPE dcomp_surface_BeginDraw(IDCompositionSurface *iface,
         const RECT *rect, REFIID iid, void **object, POINT *offset)
 {
     struct dcomp_surface *surface = impl_from_IDCompositionSurface(iface);
     struct dcomp_device *device = impl_from_IDCompositionDevice(surface->device);
+    ID3D11Texture2D *update_texture = NULL;
     RECT whole_rect;
+    BOOL nested;
     HRESULT hr;
 
     TRACE("iface %p, rect %s, iid %s, object %p, offset %p.\n", iface, wine_dbgstr_rect(rect),
@@ -651,6 +765,7 @@ static HRESULT STDMETHODCALLTYPE dcomp_surface_BeginDraw(IDCompositionSurface *i
     EnterCriticalSection(&device->cs);
     hr = device->drawing_surface && device->drawing_surface != &surface->IDCompositionSurface_iface
             ? DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED : S_OK;
+    nested = device->drawing_surface == &surface->IDCompositionSurface_iface;
     LeaveCriticalSection(&device->cs);
     if (FAILED(hr))
         return hr;
@@ -686,9 +801,44 @@ static HRESULT STDMETHODCALLTYPE dcomp_surface_BeginDraw(IDCompositionSurface *i
         if (FAILED(hr))
             return hr;
     }
-    else if (FAILED(hr = IUnknown_QueryInterface((IUnknown *)surface->physical_surface, iid, object)))
+    else if (nested && surface->update_texture)
     {
-        return hr;
+        /* a BeginDraw during a draw of the same surface hands out the same object (tests), here the update texture */
+        EnterCriticalSection(&device->cs);
+        if (!surface->update_texture || rect->right > surface->width || rect->bottom > surface->height)
+        {
+            /* resized since the rectangle was checked */
+            LeaveCriticalSection(&device->cs);
+            return DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED;
+        }
+        if (FAILED(hr = IUnknown_QueryInterface((IUnknown *)surface->update_texture, iid, object)))
+        {
+            LeaveCriticalSection(&device->cs);
+            return hr;
+        }
+        dcomp_surface_grow_update(surface, rect);
+        LeaveCriticalSection(&device->cs);
+        offset->x = rect->left;
+        offset->y = rect->top;
+        return S_OK;
+    }
+    else
+    {
+        ID3D11Texture2D *texture = surface->physical_surface;
+
+        if (!nested && (rect->left || rect->top || rect->right != surface->width || rect->bottom != surface->height)
+                && !IsRectEmpty(rect))
+        {
+            if (FAILED(hr = dcomp_surface_create_update_texture(surface, rect, &update_texture)))
+                return hr;
+            texture = update_texture;
+        }
+        if (FAILED(hr = IUnknown_QueryInterface((IUnknown *)texture, iid, object)))
+        {
+            if (update_texture)
+                ID3D11Texture2D_Release(update_texture);
+            return hr;
+        }
     }
 
     EnterCriticalSection(&device->cs);
@@ -696,13 +846,20 @@ static HRESULT STDMETHODCALLTYPE dcomp_surface_BeginDraw(IDCompositionSurface *i
     {
         LeaveCriticalSection(&device->cs);
         IUnknown_Release((IUnknown *)*object);
+        if (update_texture)
+            ID3D11Texture2D_Release(update_texture);
         return DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED;
     }
     device->drawing_surface = &surface->IDCompositionSurface_iface;
     surface->drawn = TRUE;
     surface->suspended = FALSE;
-    surface->content_valid = FALSE;
     surface->draw_rect = *rect;
+    /* a draw that was suspended and not ended is dropped */
+    dcomp_surface_drop_update_texture(surface);
+    surface->update_texture = update_texture;
+    /* with an update texture the surface keeps showing its content until EndDraw */
+    if (!update_texture)
+        surface->content_valid = FALSE;
     dcomp_surface_set_update_rect(surface, rect);
     LeaveCriticalSection(&device->cs);
 
@@ -725,12 +882,17 @@ static HRESULT STDMETHODCALLTYPE dcomp_surface_EndDraw(IDCompositionSurface *ifa
         return DCOMPOSITION_ERROR_SURFACE_NOT_BEING_RENDERED;
     }
     device->drawing_surface = NULL;
+    if (surface->update_texture)
+    {
+        /* a committing thread reads physical_surface under the device's lock, held here */
+        dcomp_copy_rect(surface->physical_surface, surface->update_texture, &surface->draw_rect);
+        dcomp_surface_drop_update_texture(surface);
+    }
     surface->content_valid = TRUE;
     surface->suspended = FALSE;
     dcomp_surface_set_update_rect(surface, NULL);
-    LeaveCriticalSection(&device->cs);
-
     SetRectEmpty(&surface->draw_rect);
+    LeaveCriticalSection(&device->cs);
     return S_OK;
 }
 
@@ -1043,6 +1205,8 @@ static HRESULT dcomp_surface_resize(struct dcomp_surface *surface, UINT width, U
             surface->content_valid = FALSE;
             surface->suspended = FALSE;
             SetRectEmpty(&surface->draw_rect);
+            /* a suspended partial draw is dropped with the old size */
+            dcomp_surface_drop_update_texture(surface);
         }
         else
             ID3D11Texture2D_Release(texture);

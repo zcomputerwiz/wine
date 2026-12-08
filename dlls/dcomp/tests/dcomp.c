@@ -1386,7 +1386,8 @@ static void _expect_rendered_color(int line, HWND hwnd, int x, int y, COLORREF e
             expected_color, x, y, color);
 }
 
-static void render_surface_color(ID3D11Device *d3d11_device, IDCompositionSurface *surface,
+/* BeginDraw(rect), ClearRenderTargetView of the whole texture handed out, EndDraw */
+static void render_surface_rect_color(ID3D11Device *d3d11_device, IDCompositionSurface *surface, const RECT *rect,
         float r, float g, float b)
 {
     ID3D11DeviceContext *context;
@@ -1398,7 +1399,7 @@ static void render_surface_color(ID3D11Device *d3d11_device, IDCompositionSurfac
     POINT offset;
     HRESULT hr;
 
-    hr = IDCompositionSurface_BeginDraw(surface, NULL, &IID_ID3D11Texture2D,
+    hr = IDCompositionSurface_BeginDraw(surface, rect, &IID_ID3D11Texture2D,
             (void **)&texture, &offset);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
     if (FAILED(hr))
@@ -1425,6 +1426,12 @@ static void render_surface_color(ID3D11Device *d3d11_device, IDCompositionSurfac
     ID3D11Texture2D_Release(texture);
     hr = IDCompositionSurface_EndDraw(surface);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+}
+
+static void render_surface_color(ID3D11Device *d3d11_device, IDCompositionSurface *surface,
+        float r, float g, float b)
+{
+    render_surface_rect_color(d3d11_device, surface, NULL, r, g, b);
 }
 
 static void test_surface_suspend_scroll_virtual(void)
@@ -1855,7 +1862,7 @@ static DWORD get_texture_pixel(ID3D11Texture2D *texture, unsigned int x, unsigne
 /* BeginDraw(rect), a Direct2D Clear of the whole target it hands out (no clip), EndDraw. With subresource, the d2d target is
  * made from IDXGIResource1::CreateSubresourceSurface of the texture, as the Windows App SDK's compositor does. For a partial
  * rect the texture is read before EndDraw: the clear colour inside, something else right of the rectangle (Windows hands out
- * an atlas and reads zero there, Wine keeps the surface's earlier content). */
+ * an atlas and reads zero there, Wine a texture of its own of the surface's size). */
 static void clear_surface_d2d(ID2D1DeviceContext *context, IDCompositionSurface *surface, const RECT *rect,
         BOOL subresource, const D2D1_COLOR_F *colour, DWORD bgra)
 {
@@ -1913,6 +1920,57 @@ static void clear_surface_d2d(ID2D1DeviceContext *context, IDCompositionSurface 
         IDXGISurface_Release(dxgi_surface);
     }
     ID3D11Texture2D_Release(texture);
+    hr = IDCompositionSurface_EndDraw(surface);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+}
+
+/* fills the w x h rectangle at offset of a texture with bgra, through UpdateSubresource (nothing else is written) */
+static void fill_texture_rect(ID3D11Device *device, ID3D11Texture2D *texture, POINT offset, unsigned int w, unsigned int h,
+        DWORD bgra)
+{
+    ID3D11DeviceContext *context;
+    D3D11_BOX box;
+    DWORD *data;
+    unsigned int i;
+
+    if (!(data = malloc(w * h * sizeof(*data))))
+        return;
+    for (i = 0; i < w * h; ++i)
+        data[i] = bgra;
+    box.left = offset.x;
+    box.top = offset.y;
+    box.front = 0;
+    box.right = offset.x + w;
+    box.bottom = offset.y + h;
+    box.back = 1;
+    ID3D11Device_GetImmediateContext(device, &context);
+    ID3D11DeviceContext_UpdateSubresource(context, (ID3D11Resource *)texture, 0, &box, data, w * sizeof(*data), 0);
+    ID3D11DeviceContext_Release(context);
+    free(data);
+}
+
+/* BeginDraw(a), a filled red, a nested BeginDraw(b) (NULL: the whole surface), b filled green when fill_b, EndDraw */
+static void nested_draw(ID3D11Device *device, IDCompositionSurface *surface, const RECT *a, const RECT *b, BOOL fill_b)
+{
+    ID3D11Texture2D *first, *second;
+    POINT offset;
+    HRESULT hr;
+
+    hr = IDCompositionSurface_BeginDraw(surface, a, &IID_ID3D11Texture2D, (void **)&first, &offset);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    if (FAILED(hr))
+        return;
+    fill_texture_rect(device, first, offset, a->right - a->left, a->bottom - a->top, 0xffff0000);
+    hr = IDCompositionSurface_BeginDraw(surface, b, &IID_ID3D11Texture2D, (void **)&second, &offset);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    if (SUCCEEDED(hr))
+    {
+        ok(second == first, "Got a different texture.\n");
+        if (fill_b)
+            fill_texture_rect(device, second, offset, b->right - b->left, b->bottom - b->top, 0xff00ff00);
+        ID3D11Texture2D_Release(second);
+    }
+    ID3D11Texture2D_Release(first);
     hr = IDCompositionSurface_EndDraw(surface);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
 }
@@ -2016,6 +2074,43 @@ static void test_surface_partial_clear(void)
         expect_rendered_color(hwnd, 25, 25, RGB(0, 0, 0xff));
         expect_rendered_color(hwnd, 75, 75, RGB(0, 0, 0xff));
 
+        winetest_pop_context();
+    }
+
+    /* a Direct3D clear of the whole texture a partial BeginDraw hands out changes only the rectangle (BNPAD-9: Notepad's
+     * compositor redraws one item of a menu, and the other items vanished) */
+    SetRect(&rect, 60, 60, 90, 90);
+    render_surface_rect_color(d3d11_device, surface, &rect, 1.0f, 1.0f, 0.0f);
+    hr = IDCompositionDesktopDevice_Commit(desktop_device);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionDesktopDevice_WaitForCommitCompletion(desktop_device);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    expect_rendered_color(hwnd, 75, 75, RGB(0xff, 0xff, 0));
+    expect_rendered_color(hwnd, 25, 25, RGB(0, 0, 0xff));
+    expect_rendered_color(hwnd, 50, 75, RGB(0, 0, 0xff));
+    expect_rendered_color(hwnd, 95, 95, RGB(0, 0, 0xff));
+
+    /* A BeginDraw nested in a partial one hands out the same texture, and what is drawn in either rectangle reaches the
+     * surface; pixels drawn in neither keep the surface's content: the nested rectangle when not drawn, the corners of the
+     * two rectangles' bounding box, the rest of the surface after a nested BeginDraw(NULL). Measured on Windows 11
+     * (WineExplorer's tests/uwp/alpc/dcomp-nested-probe.cpp). */
+    for (i = 0; i < 3; ++i)
+    {
+        static const RECT a = {10, 10, 40, 40}, b = {30, 30, 70, 70};
+
+        winetest_push_context("nested %u", i);
+        render_surface_color(d3d11_device, surface, 0.0f, 0.0f, 1.0f);
+        nested_draw(d3d11_device, surface, &a, i == 2 ? NULL : &b, i == 0);
+        hr = IDCompositionDesktopDevice_Commit(desktop_device);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        hr = IDCompositionDesktopDevice_WaitForCommitCompletion(desktop_device);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        expect_rendered_color(hwnd, 15, 15, RGB(0xff, 0, 0));
+        expect_rendered_color(hwnd, 35, 35, i == 0 ? RGB(0, 0xff, 0) : RGB(0xff, 0, 0));
+        expect_rendered_color(hwnd, 60, 60, i == 0 ? RGB(0, 0xff, 0) : RGB(0, 0, 0xff));
+        expect_rendered_color(hwnd, 60, 15, RGB(0, 0, 0xff));
+        expect_rendered_color(hwnd, 15, 60, RGB(0, 0, 0xff));
+        expect_rendered_color(hwnd, 85, 85, RGB(0, 0, 0xff));
         winetest_pop_context();
     }
 
