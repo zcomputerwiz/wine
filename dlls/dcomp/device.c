@@ -650,7 +650,10 @@ static ULONG STDMETHODCALLTYPE dcomp_surface_Release(IDCompositionSurface *iface
  * A BeginDraw nested in it hands out the same texture, and EndDraw takes both rectangles: measured on Windows 11
  * (WineExplorer's tests/uwp/alpc/dcomp-nested-probe.cpp), what is drawn in either rectangle reaches the surface, and
  * pixels not drawn, in the nested rectangle or in the corners of the two rectangles' bounding box, keep the surface's
- * content. Here EndDraw takes the bounding box, and the part of it a nested BeginDraw adds is seeded from the surface. */
+ * content. Here EndDraw takes the bounding box, and the part of it a nested BeginDraw adds is seeded from the surface.
+ * One difference remains: what a caller draws in the box's corners after a nested BeginDraw (a Direct3D clear of the
+ * whole texture) reaches the surface here, while Windows confines it to the two rectangles (the probe confines such a
+ * clear to the one rectangle of a draw that is not nested). */
 static void dcomp_copy_rect(ID3D11Texture2D *destination, ID3D11Texture2D *source, const RECT *rect)
 {
     ID3D11DeviceContext *context;
@@ -690,9 +693,10 @@ static HRESULT dcomp_surface_create_update_texture(struct dcomp_surface *surface
         return hr;
 
     EnterCriticalSection(&device->cs);
-    if (desc.Width != surface->width || desc.Height != surface->height)
+    if (desc.Width != surface->width || desc.Height != surface->height
+            || rect->right > (LONG)desc.Width || rect->bottom > (LONG)desc.Height)
     {
-        /* resized since the rectangle was checked */
+        /* resized since the rectangle was checked (before GetDesc too: then desc has the new size) */
         LeaveCriticalSection(&device->cs);
         ID3D11Texture2D_Release(*texture);
         *texture = NULL;
@@ -800,9 +804,18 @@ static HRESULT STDMETHODCALLTYPE dcomp_surface_BeginDraw(IDCompositionSurface *i
     else if (nested && surface->update_texture)
     {
         /* a BeginDraw during a draw of the same surface hands out the same object (tests), here the update texture */
-        if (FAILED(hr = IUnknown_QueryInterface((IUnknown *)surface->update_texture, iid, object)))
-            return hr;
         EnterCriticalSection(&device->cs);
+        if (!surface->update_texture || rect->right > surface->width || rect->bottom > surface->height)
+        {
+            /* resized since the rectangle was checked */
+            LeaveCriticalSection(&device->cs);
+            return DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED;
+        }
+        if (FAILED(hr = IUnknown_QueryInterface((IUnknown *)surface->update_texture, iid, object)))
+        {
+            LeaveCriticalSection(&device->cs);
+            return hr;
+        }
         dcomp_surface_grow_update(surface, rect);
         LeaveCriticalSection(&device->cs);
         offset->x = rect->left;
