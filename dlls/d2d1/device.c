@@ -1178,9 +1178,37 @@ static void STDMETHODCALLTYPE d2d_device_context_FillEllipse(ID2D1DeviceContext6
     ID2D1EllipseGeometry_Release(geometry);
 }
 
+/* The scale from the context's units to target pixels: DPI / 96 for DIPs, 1 in D2D1_UNIT_MODE_PIXELS, where
+ * coordinates, sizes, font sizes and bitmaps (at their pixel size, whatever their DPI) are all in pixels. */
+void d2d_device_context_get_unit_scale(const struct d2d_device_context *context, float *x, float *y)
+{
+    if (context->drawing_state.unitMode == D2D1_UNIT_MODE_PIXELS)
+    {
+        *x = *y = 1.0f;
+        return;
+    }
+    *x = context->desc.dpiX / 96.0f;
+    *y = context->desc.dpiY / 96.0f;
+}
+
+/* a bitmap's size in the context's units */
+static D2D1_SIZE_F d2d_device_context_get_bitmap_size(const struct d2d_device_context *context, ID2D1Bitmap *bitmap)
+{
+    D2D1_SIZE_U pixel_size;
+    D2D1_SIZE_F size;
+
+    if (context->drawing_state.unitMode != D2D1_UNIT_MODE_PIXELS)
+        return ID2D1Bitmap_GetSize(bitmap);
+    pixel_size = ID2D1Bitmap_GetPixelSize(bitmap);
+    size.width = pixel_size.width;
+    size.height = pixel_size.height;
+    return size;
+}
+
 static HRESULT d2d_device_context_update_ps_cb(struct d2d_device_context *context,
         struct d2d_brush *brush, struct d2d_brush *opacity_brush, BOOL outline, BOOL is_arc)
 {
+    BOOL pixel_units = context->drawing_state.unitMode == D2D1_UNIT_MODE_PIXELS;
     D3D11_MAPPED_SUBRESOURCE map_desc;
     ID3D11DeviceContext *d3d_context;
     struct d2d_ps_cb *cb_data;
@@ -1201,9 +1229,9 @@ static HRESULT d2d_device_context_update_ps_cb(struct d2d_device_context *contex
     cb_data->is_arc = is_arc;
     cb_data->pad[0] = 0;
     cb_data->pad[1] = 0;
-    if (!d2d_brush_fill_cb(brush, &cb_data->colour_brush))
+    if (!d2d_brush_fill_cb(brush, pixel_units, &cb_data->colour_brush))
         WARN("Failed to initialize colour brush buffer.\n");
-    if (!d2d_brush_fill_cb(opacity_brush, &cb_data->opacity_brush))
+    if (!d2d_brush_fill_cb(opacity_brush, pixel_units, &cb_data->opacity_brush))
         WARN("Failed to initialize opacity brush buffer.\n");
 
     ID3D11DeviceContext_Unmap(d3d_context, (ID3D11Resource *)context->ps_cb, 0);
@@ -1244,13 +1272,12 @@ static HRESULT d2d_device_context_update_vs_cb(struct d2d_device_context *contex
 
     w = &context->drawing_state.transform;
 
-    tmp_x = context->desc.dpiX / 96.0f;
+    d2d_device_context_get_unit_scale(context, &tmp_x, &tmp_y);
     cb_data->transform_rtx.x = w->_11 * tmp_x;
     cb_data->transform_rtx.y = w->_21 * tmp_x;
     cb_data->transform_rtx.z = w->_31 * tmp_x;
     cb_data->transform_rtx.w = 2.0f / context->pixel_size.width;
 
-    tmp_y = context->desc.dpiY / 96.0f;
     cb_data->transform_rty.x = w->_12 * tmp_y;
     cb_data->transform_rty.y = w->_22 * tmp_y;
     cb_data->transform_rty.z = w->_32 * tmp_y;
@@ -1602,7 +1629,7 @@ void d2d_device_context_draw_bitmap(struct d2d_device_context *context, ID2D1Bit
     if (perspective_transform)
         FIXME("Perspective transform is ignored.\n");
 
-    size = ID2D1Bitmap_GetSize(bitmap);
+    size = d2d_device_context_get_bitmap_size(context, bitmap);
     d2d_rect_set(&s, 0.0f, 0.0f, size.width, size.height);
     if (src_rect && src_rect->left <= src_rect->right
             && src_rect->top <= src_rect->bottom)
@@ -1700,7 +1727,7 @@ static void STDMETHODCALLTYPE d2d_device_context_DrawText(ID2D1DeviceContext6 *i
     IDWriteTextLayout *text_layout;
     IDWriteFactory *dwrite_factory;
     D2D1_POINT_2F origin;
-    float width, height;
+    float width, height, scale_x, scale_y;
     HRESULT hr;
 
     TRACE("iface %p, string %s, string_len %u, text_format %p, layout_rect %s, "
@@ -1717,12 +1744,13 @@ static void STDMETHODCALLTYPE d2d_device_context_DrawText(ID2D1DeviceContext6 *i
 
     width = max(0.0f, layout_rect->right - layout_rect->left);
     height = max(0.0f, layout_rect->bottom - layout_rect->top);
+    d2d_device_context_get_unit_scale(render_target, &scale_x, &scale_y);
     if (measuring_mode == DWRITE_MEASURING_MODE_NATURAL)
         hr = IDWriteFactory_CreateTextLayout(dwrite_factory, string, string_len, text_format,
                 width, height, &text_layout);
     else
         hr = IDWriteFactory_CreateGdiCompatibleTextLayout(dwrite_factory, string, string_len, text_format,
-                width, height, render_target->desc.dpiX / 96.0f, (DWRITE_MATRIX *)&render_target->drawing_state.transform,
+                width, height, scale_x, (DWRITE_MATRIX *)&render_target->drawing_state.transform,
                 measuring_mode == DWRITE_MEASURING_MODE_GDI_NATURAL, &text_layout);
     IDWriteFactory_Release(dwrite_factory);
     if (FAILED(hr))
@@ -1853,12 +1881,11 @@ static HRESULT d2d_device_context_get_glyph_run_analysis(struct d2d_device_conte
 
     transform = &context->drawing_state.transform;
 
-    scale_x = context->desc.dpiX / 96.0f;
+    d2d_device_context_get_unit_scale(context, &scale_x, &scale_y);
     m.m11 = transform->_11 * scale_x;
     m.m21 = transform->_21 * scale_x;
     m.dx  = transform->_31 * scale_x;
 
-    scale_y = context->desc.dpiY / 96.0f;
     m.m12 = transform->_12 * scale_y;
     m.m22 = transform->_22 * scale_y;
     m.dy  = transform->_32 * scale_y;
@@ -1941,12 +1968,11 @@ static void d2d_device_context_draw_glyph_run_bitmap(struct d2d_device_context *
         goto done;
     }
 
+    d2d_device_context_get_unit_scale(context, &scale_x, &scale_y);
     bitmap_desc.pixelFormat.format = DXGI_FORMAT_A8_UNORM;
     bitmap_desc.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
-    bitmap_desc.dpiX = context->desc.dpiX;
-    if (texture_type == DWRITE_TEXTURE_CLEARTYPE_3x1)
-        bitmap_desc.dpiX *= 3.0f;
-    bitmap_desc.dpiY = context->desc.dpiY;
+    bitmap_desc.dpiX = 96.0f * scale_x;
+    bitmap_desc.dpiY = 96.0f * scale_y;
     if (FAILED(hr = d2d_device_context_CreateBitmap(&context->ID2D1DeviceContext6_iface,
             bitmap_size, opacity_values, bitmap_size.width, &bitmap_desc, &opacity_bitmap)))
     {
@@ -1954,13 +1980,13 @@ static void d2d_device_context_draw_glyph_run_bitmap(struct d2d_device_context *
         goto done;
     }
 
-    scale_x = context->desc.dpiX / 96.0f;
-    scale_y = context->desc.dpiY / 96.0f;
     d2d_rect_set(&run_rect, bounds.left / scale_x, bounds.top / scale_y,
             bounds.right / scale_x, bounds.bottom / scale_y);
 
+    /* A ClearType texture has three values per pixel: the brush narrows it to the run's width. (Not through the bitmap's
+     * DPI: in pixel unit mode bitmaps are drawn at their pixel size whatever their DPI.) */
     brush_desc.opacity = 1.0f;
-    brush_desc.transform._11 = 1.0f;
+    brush_desc.transform._11 = texture_type == DWRITE_TEXTURE_CLEARTYPE_3x1 ? 1.0f / 3.0f : 1.0f;
     brush_desc.transform._12 = 0.0f;
     brush_desc.transform._21 = 0.0f;
     brush_desc.transform._22 = 1.0f;
@@ -2061,8 +2087,11 @@ static HRESULT d2d_device_context_get_text_rendering_mode(struct d2d_device_cont
 
     if (*rendering_mode == DWRITE_RENDERING_MODE_DEFAULT)
     {
+        float scale_x, scale_y;
+
+        d2d_device_context_get_unit_scale(context, &scale_x, &scale_y);
         if (FAILED(hr = IDWriteFontFace_GetRecommendedRenderingMode(glyph_run->fontFace, glyph_run->fontEmSize,
-                max(context->desc.dpiX, context->desc.dpiY) / 96.0f,
+                max(scale_x, scale_y),
                 measuring_mode, rendering_params, rendering_mode)))
         {
             ERR("Failed to get recommended rendering mode, hr %#lx.\n", hr);
@@ -2367,6 +2396,7 @@ static void d2d_device_context_push_layer(struct d2d_device_context *context,
     if (layer->parameters.opacityBrush)
         ID2D1Brush_AddRef(layer->parameters.opacityBrush);
     layer->transform = context->drawing_state.transform;
+    layer->unit_mode = context->drawing_state.unitMode;
     layer->clip_count = context->clip_stack.count;
 
     context->target.bitmap = bitmap;
@@ -2383,6 +2413,7 @@ static void d2d_device_context_pop_layer(struct d2d_device_context *context)
 {
     ID2D1DeviceContext6 *iface = &context->ID2D1DeviceContext6_iface;
     D2D1_ANTIALIAS_MODE antialias_mode = context->drawing_state.antialiasMode;
+    D2D1_UNIT_MODE unit_mode = context->drawing_state.unitMode;
     D2D1_MATRIX_3X2_F transform = context->drawing_state.transform, world;
     D2D1_BITMAP_BRUSH_PROPERTIES1 bitmap_brush_desc;
     D2D1_BRUSH_PROPERTIES brush_desc;
@@ -2404,6 +2435,9 @@ static void d2d_device_context_pop_layer(struct d2d_device_context *context)
     /* another target of another size may be set since the push */
     pixel_size = context->pixel_size;
     context->pixel_size = layer.parent->pixel_size;
+    /* the content bounds, mask and transform are in the units of the push, also when the unit mode changed since
+     * (measured: d2d-unitmode-probe.cpp) */
+    context->drawing_state.unitMode = layer.unit_mode;
 
     world = layer.transform;
     if (layer.parameters.geometricMask)
@@ -2446,8 +2480,13 @@ static void d2d_device_context_pop_layer(struct d2d_device_context *context)
         else
         {
             if (d2d_rect_is_infinite(&layer.parameters.contentBounds))
-                d2d_rect_set(&rect, 0.0f, 0.0f, layer.bitmap->pixel_size.width * 96.0f / context->desc.dpiX,
-                        layer.bitmap->pixel_size.height * 96.0f / context->desc.dpiY);
+            {
+                float scale_x, scale_y;
+
+                d2d_device_context_get_unit_scale(context, &scale_x, &scale_y);
+                d2d_rect_set(&rect, 0.0f, 0.0f, layer.bitmap->pixel_size.width / scale_x,
+                        layer.bitmap->pixel_size.height / scale_y);
+            }
             else
                 rect = layer.parameters.contentBounds;
             if (layer.parameters.opacityBrush)
@@ -2477,6 +2516,7 @@ static void d2d_device_context_pop_layer(struct d2d_device_context *context)
     }
 
     d2d_pushed_layer_cleanup(&layer);
+    context->drawing_state.unitMode = unit_mode;
     context->pixel_size = pixel_size;
     context->target.bitmap = d2d_device_context_drawing_bitmap(context, context->target.base);
     if (FAILED(error.code))
@@ -2609,8 +2649,7 @@ static void STDMETHODCALLTYPE d2d_device_context_PushAxisAlignedClip(ID2D1Device
     if (antialias_mode != D2D1_ANTIALIAS_MODE_ALIASED)
         FIXME("Ignoring antialias_mode %#x.\n", antialias_mode);
 
-    x_scale = context->desc.dpiX / 96.0f;
-    y_scale = context->desc.dpiY / 96.0f;
+    d2d_device_context_get_unit_scale(context, &x_scale, &y_scale);
     d2d_point_transform(&point, &context->drawing_state.transform,
             clip_rect->left * x_scale, clip_rect->top * y_scale);
     d2d_rect_set(&transformed_rect, point.x, point.y, point.x, point.y);
@@ -3236,8 +3275,7 @@ static HRESULT STDMETHODCALLTYPE d2d_device_context_GetGlyphRunWorldBounds(ID2D1
 
         if (SUCCEEDED(hr = IDWriteGlyphRunAnalysis_GetAlphaTextureBounds(analysis, texture_type, &rect)))
         {
-            scale_x = context->desc.dpiX / 96.0f;
-            scale_y = context->desc.dpiY / 96.0f;
+            d2d_device_context_get_unit_scale(context, &scale_x, &scale_y);
             d2d_rect_set(bounds, rect.left / scale_x, rect.top / scale_y,
                     rect.right / scale_x, rect.bottom / scale_y);
         }
@@ -4121,10 +4159,11 @@ static HRESULT STDMETHODCALLTYPE d2d_text_renderer_GetCurrentTransform(IDWriteTe
 static HRESULT STDMETHODCALLTYPE d2d_text_renderer_GetPixelsPerDip(IDWriteTextRenderer *iface, void *ctx, float *ppd)
 {
     struct d2d_device_context *render_target = impl_from_IDWriteTextRenderer(iface);
+    float scale_x;
 
     TRACE("iface %p, ctx %p, ppd %p.\n", iface, ctx, ppd);
 
-    *ppd = render_target->desc.dpiY / 96.0f;
+    d2d_device_context_get_unit_scale(render_target, &scale_x, ppd);
 
     return S_OK;
 }
@@ -4250,13 +4289,14 @@ static HRESULT STDMETHODCALLTYPE d2d_text_renderer_DrawUnderline(IDWriteTextRend
     D2D1_ANTIALIAS_MODE prev_antialias_mode;
     D2D1_POINT_2F start, end;
     ID2D1Brush *brush;
-    float thickness;
+    float thickness, scale_x, scale_y;
 
     TRACE("iface %p, ctx %p, baseline_origin_x %.8e, baseline_origin_y %.8e, underline %p, effect %p\n",
             iface, ctx, baseline_origin_x, baseline_origin_y, underline, effect);
 
     /* minimal thickness in DIPs that will result in at least 1 pixel thick line */
-    thickness = max(96.0f / (render_target->desc.dpiY * sqrtf(m->_21 * m->_21 + m->_22 * m->_22)),
+    d2d_device_context_get_unit_scale(render_target, &scale_x, &scale_y);
+    thickness = max(1.0f / (scale_y * sqrtf(m->_21 * m->_21 + m->_22 * m->_22)),
             underline->thickness);
 
     brush = d2d_draw_get_text_brush(context, effect);
@@ -4283,13 +4323,14 @@ static HRESULT STDMETHODCALLTYPE d2d_text_renderer_DrawStrikethrough(IDWriteText
     D2D1_ANTIALIAS_MODE prev_antialias_mode;
     D2D1_POINT_2F start, end;
     ID2D1Brush *brush;
-    float thickness;
+    float thickness, scale_x, scale_y;
 
     TRACE("iface %p, ctx %p, baseline_origin_x %.8e, baseline_origin_y %.8e, strikethrough %p, effect %p.\n",
             iface, ctx, baseline_origin_x, baseline_origin_y, strikethrough, effect);
 
     /* minimal thickness in DIPs that will result in at least 1 pixel thick line */
-    thickness = max(96.0f / (render_target->desc.dpiY * sqrtf(m->_21 * m->_21 + m->_22 * m->_22)),
+    d2d_device_context_get_unit_scale(render_target, &scale_x, &scale_y);
+    thickness = max(1.0f / (scale_y * sqrtf(m->_21 * m->_21 + m->_22 * m->_22)),
             strikethrough->thickness);
 
     brush = d2d_draw_get_text_brush(context, effect);

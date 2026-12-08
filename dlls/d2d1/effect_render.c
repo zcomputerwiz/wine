@@ -95,13 +95,7 @@ static BOOL d2d_effect_render_image(struct d2d_device_context *context, ID2D1Ima
  * D2D1_UNIT_MODE_PIXELS (measured: d2d-effects-probe case 6). This is the scale from those units to pixels. */
 static void d2d_effect_unit_scale(const struct d2d_device_context *context, float *x, float *y)
 {
-    if (context->drawing_state.unitMode == D2D1_UNIT_MODE_PIXELS)
-    {
-        *x = *y = 1.0f;
-        return;
-    }
-    *x = context->desc.dpiX / 96.0f;
-    *y = context->desc.dpiY / 96.0f;
+    d2d_device_context_get_unit_scale(context, x, y);
 }
 
 /* an affine transform in the context's units, made to work on pixels */
