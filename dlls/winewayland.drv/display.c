@@ -399,46 +399,35 @@ UINT wayland_output_scale_for_rect(const RECT *rect, BOOL rechoose, uint32_t *ou
     return count;
 }
 
-/***********************************************************************
- *      wayland_output_layout_map
- *
- * Maps a point between the compositor's logical space (the zone's coordinates) and Win32's physical pixel space, output by
- * output: an output covers its logical rectangle in the first and its physical one (device pixels, as arranged for the display
- * devices above) in the second, so the point is converted from the origin of the output it is on, with that output's own scale as
- * the factor (`scale` is the surface's, used while it and the output's disagree for want of catching up: see below). One origin for the
- * whole space (a plain multiplication of the whole coordinate) is right only while every output has the same scale: with an
- * output at 150% beside one at 100% a point on the second output (logical 1340,60 on an output at logical 1280,0) is physical
- * 1370,90, not 1.5 times 1340,60. A point outside every output is taken from the nearest one. Returns FALSE when there is no output.
- * Lock order: this takes output_mutex and may be called with a window's data held (wayland_win_data_get): the window data lock
- * comes first, output_mutex is a leaf (nothing that holds it takes a window's data or calls into Win32).
- */
-BOOL wayland_output_layout_map(POINT in, BOOL to_logical, double scale, POINT *out)
+/* The outputs that count, arranged in Win32's physical pixel space (primary first). Called with output_mutex held. */
+static void output_info_array_collect(struct wl_array *output_info_array)
 {
-    struct wl_array output_info_array;
-    struct output_info *info, *best = NULL;
     struct wayland_output *output;
-    double best_distance = 0;
-    BOOL ret = FALSE;
-
-    wl_array_init(&output_info_array);
-    pthread_mutex_lock(&process_wayland.output_mutex);
+    struct output_info *info;
 
     wl_list_for_each(output, &process_wayland.output_list, link)
     {
         if (!output->current.current_mode || output->current.logical_w <= 0 ||
             output->current.logical_h <= 0) continue;
-        info = wl_array_add(&output_info_array, sizeof(*info));
+        info = wl_array_add(output_info_array, sizeof(*info));
         if (info) info->output = &output->current;
     }
-    output_info_array_arrange_physical_coords(&output_info_array);
+    output_info_array_arrange_physical_coords(output_info_array);
+}
 
-    wl_array_for_each(info, &output_info_array)
+/* The output nearest a point, in the logical space or in the physical one. */
+static struct output_info *output_info_array_nearest(struct wl_array *output_info_array, POINT in, BOOL logical)
+{
+    struct output_info *info, *best = NULL;
+    double best_distance = 0;
+
+    wl_array_for_each(info, output_info_array)
     {
         const struct wayland_output_state *o = info->output;
         int x0, y0, x1, y1;
         double dx, dy, distance;
 
-        if (to_logical)
+        if (!logical)
         {
             x0 = info->x;
             y0 = info->y;
@@ -461,6 +450,69 @@ BOOL wayland_output_layout_map(POINT in, BOOL to_logical, double scale, POINT *o
             best_distance = distance;
         }
     }
+    return best;
+}
+
+/***********************************************************************
+ *      wex_wayland_output_origins
+ *
+ * For wexhost (same process, found with dlsym; the one prototype is in wexwayland.h): the output a point of the compositor's
+ * logical space is on (the nearest one), as that output's origin in the logical space (logical_x, logical_y), its origin in
+ * Win32's physical space (physical_x, physical_y). The scale stays the event's, as in layout_map. The shell maps a native window's geometry from
+ * these, output-local, the way wayland_output_layout_map does for the zones: one set of outputs, the driver's. FALSE when
+ * there is no output. Lock order as wayland_output_layout_map.
+ */
+__attribute__((visibility("default")))
+BOOL wex_wayland_output_origins(int x, int y, int *logical_x, int *logical_y, int *physical_x, int *physical_y)
+{
+    struct wl_array output_info_array;
+    struct output_info *best, *primary;
+    POINT in = { x, y };
+    BOOL ret = FALSE;
+
+    wl_array_init(&output_info_array);
+    pthread_mutex_lock(&process_wayland.output_mutex);
+    output_info_array_collect(&output_info_array);
+    if ((best = output_info_array_nearest(&output_info_array, in, TRUE)))
+    {
+        const struct wayland_output_state *o = best->output;
+        *logical_x = o->logical_x;
+        *logical_y = o->logical_y;
+        /* the array is sorted primary first, the origin of Win32's coordinates (as in wayland_output_scale_for_rect) */
+        primary = (struct output_info *)output_info_array.data;
+        *physical_x = best->x - primary->x;
+        *physical_y = best->y - primary->y;
+        ret = TRUE;
+    }
+    pthread_mutex_unlock(&process_wayland.output_mutex);
+    wl_array_release(&output_info_array);
+    return ret;
+}
+
+/***********************************************************************
+ *      wayland_output_layout_map
+ *
+ * Maps a point between the compositor's logical space (the zone's coordinates) and Win32's physical pixel space, output by
+ * output: an output covers its logical rectangle in the first and its physical one (device pixels, as arranged for the display
+ * devices above) in the second, so the point is converted from the origin of the output it is on, with that output's own scale as
+ * the factor (`scale` is the surface's, used while it and the output's disagree for want of catching up: see below). One origin for the
+ * whole space (a plain multiplication of the whole coordinate) is right only while every output has the same scale: with an
+ * output at 150% beside one at 100% a point on the second output (logical 1340,60 on an output at logical 1280,0) is physical
+ * 1370,90, not 1.5 times 1340,60. A point outside every output is taken from the nearest one. Returns FALSE when there is no output.
+ * Lock order: this takes output_mutex and may be called with a window's data held (wayland_win_data_get): the window data lock
+ * comes first, output_mutex is a leaf (nothing that holds it takes a window's data or calls into Win32).
+ */
+BOOL wayland_output_layout_map(POINT in, BOOL to_logical, double scale, POINT *out)
+{
+    struct wl_array output_info_array;
+    struct output_info *info, *best;
+    BOOL ret = FALSE;
+
+    wl_array_init(&output_info_array);
+    pthread_mutex_lock(&process_wayland.output_mutex);
+
+    output_info_array_collect(&output_info_array);
+    best = output_info_array_nearest(&output_info_array, in, !to_logical);
 
     if (best)
     {
