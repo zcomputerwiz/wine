@@ -473,9 +473,14 @@ static void set_input_focus( struct x11drv_win_data *data )
     /* WineExplorer: in a virtual desktop no window manager takes part and wineserver has already ordered the foreground
      * changes, so the latest request must win. A timestamp derived from this process's clock offset can be older than
      * another process's focus change (a process whose first X event came late, such as the shell at boot), and the X
-     * server ignores such a request: the window became active but the keyboard stayed with the other process (B178) */
+     * server ignores such a request: the window became active but the keyboard stayed with the other process (B178).
+     * Without the timestamp only the foreground window may take the focus: a thread that has just lost the foreground
+     * keeps its focus until it hears so, and a window of it mapping then (MapNotify) would take the keys back */
     if (is_virtual_desktop())
+    {
+        if (data->hwnd != NtUserGetForegroundWindow()) return;
         timestamp = CurrentTime;
+    }
     else if (EVENT_x11_time_to_win32_time(0))
         /* ICCCM says don't use CurrentTime, so try to use last message time if possible */
         /* FIXME: this is not entirely correct */
