@@ -30,6 +30,21 @@ static const WCHAR *const resize_event_props[] = {
     WEX_WAYLAND_RESIZE_EVENT_WIDTH_PROP, WEX_WAYLAND_RESIZE_EVENT_HEIGHT_PROP,
 };
 
+/* A rectangle in the window's own coordinates (its client rectangle, the hole) in the frame's surface-local ones, rounded
+ * from absolute coordinates and then taken from the frame's origin, the way the frame itself is (wayland_surface_reconfigure
+ * maps window.rect). Mapping the window-relative rectangle on its own rounds each edge from a different origin, and at a
+ * fractional scale a box with no margin could come out one pixel larger than the frame (853 against 852 at 150%, 640
+ * against 639 at 200%; BINT-7). */
+static RECT map_client_rect_to_frame(struct wayland_surface *surface, RECT rect)
+{
+    RECT frame = map_rect_to_surface(surface, surface->window.rect);
+
+    OffsetRect(&rect, surface->window.rect.left, surface->window.rect.top);
+    rect = map_rect_to_surface(surface, rect);
+    OffsetRect(&rect, -frame.left, -frame.top);
+    return rect;
+}
+
 static BOOL hosting_enabled(struct wayland_surface *surface)
 {
     return wex_window_v1_get_version(surface->wex_window) >= 7 &&
@@ -246,7 +261,7 @@ static RECT resize_rect_from_surface(struct wayland_surface *surface, RECT nativ
 
     if (IsRectEmpty(&native)) return rect;
     OffsetRect(&physical_hole, -surface->window.rect.left, -surface->window.rect.top);
-    hole = map_rect_to_surface(surface, physical_hole);
+    hole = map_client_rect_to_frame(surface, physical_hole);
     origin.x = rect.left - physical_hole.left;
     origin.y = rect.top - physical_hole.top;
     mapped = map_point_to_surface(surface, origin);
@@ -259,7 +274,7 @@ static RECT resize_rect_from_surface(struct wayland_surface *surface, RECT nativ
 
     SetRect(&extent, physical_hole.left, physical_hole.top,
             physical_hole.left + width, physical_hole.top + height);
-    extent = map_rect_to_surface(surface, extent);
+    extent = map_client_rect_to_frame(surface, extent);
     aligned.x = hole.left + native.right - native.left;
     aligned.y = hole.top + native.bottom - native.top;
     aligned = map_point_from_surface(surface, aligned);
@@ -305,7 +320,7 @@ void wayland_wex_dispatch_resize(HWND hwnd)
         {
             surface->wex_host_rect = surface->window.client_rect;
             OffsetRect(&surface->wex_host_rect, -surface->window.rect.left, -surface->window.rect.top);
-            surface->wex_host_rect = map_rect_to_surface(surface, surface->wex_host_rect);
+            surface->wex_host_rect = map_client_rect_to_frame(surface, surface->wex_host_rect);
             surface->wex_host_content_width = surface->content_width;
             surface->wex_host_content_height = surface->content_height;
             surface->wex_resize_pending = FALSE;
@@ -357,7 +372,7 @@ static void update_resize_request(struct wayland_surface *surface)
             break;
         rect.right += rect.left;
         rect.bottom += rect.top;
-        rect = map_rect_to_surface(surface, rect);
+        rect = map_client_rect_to_frame(surface, rect);
         edges = (ULONG_PTR)NtUserGetProp(hwnd, WEX_WAYLAND_RESIZE_EDGES_PROP);
         wex_window_v1_resize_foreign(surface->wex_window, serial, edges,
                                    rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top);
@@ -365,7 +380,7 @@ static void update_resize_request(struct wayland_surface *surface)
     case WEX_WAYLAND_RESIZE_COMMIT:
         rect = surface->window.client_rect;
         OffsetRect(&rect, -surface->window.rect.left, -surface->window.rect.top);
-        rect = map_rect_to_surface(surface, rect);
+        rect = map_client_rect_to_frame(surface, rect);
         wex_window_v1_commit_foreign_resize(surface->wex_window, serial,
                                           rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top);
         break;
@@ -395,7 +410,7 @@ void wayland_wex_update_hosting(struct wayland_surface *surface)
      * hidden group intact so restore can still reach its associated native. */
     if (enabled && surface->window.minimized) return;
     OffsetRect(&rect, -surface->window.rect.left, -surface->window.rect.top);
-    rect = map_rect_to_surface(surface, rect);
+    rect = map_client_rect_to_frame(surface, rect);
     if (surface->wex_group == WEX_WINDOW_V1_GROUP_STATUS_ACTIVE &&
         !enabled)
     {
