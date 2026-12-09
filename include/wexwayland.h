@@ -104,4 +104,9 @@
 #define WEX_WAYLAND_EDGE_BOTTOM 2
 #define WEX_WAYLAND_EDGE_LEFT 3
 #define WEX_WAYLAND_EDGE_RIGHT 4
+/* Unix side, in winewayland.so, found by wexhost.so with dlsym (the same process): the output nearest a point of the compositor's
+ * logical space, as its origin in that space, its origin in Win32's physical pixel space and its own scale in 1/120. */
+#define WEX_WAYLAND_OUTPUT_ORIGINS_SYMBOL "wex_wayland_output_origins"
+typedef int (*wex_wayland_output_origins_func)( int x, int y, int *logical_x, int *logical_y, int *physical_x,
+                                                int *physical_y, unsigned int *scale120 );
 #endif
