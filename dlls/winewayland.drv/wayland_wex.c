@@ -45,6 +45,15 @@ static RECT map_client_rect_to_frame(struct wayland_surface *surface, RECT rect)
     return rect;
 }
 
+/* One edge of the above, horizontal (left and right) or vertical (top and bottom): each edge is rounded on its own. */
+static int map_client_edge_to_frame(struct wayland_surface *surface, BOOL vertical, int edge)
+{
+    RECT rect = { edge, edge, edge, edge };
+
+    rect = map_client_rect_to_frame(surface, rect);
+    return vertical ? rect.top : rect.left;
+}
+
 static BOOL hosting_enabled(struct wayland_surface *surface)
 {
     return wex_window_v1_get_version(surface->wex_window) >= 7 &&
@@ -250,40 +259,38 @@ done:
     if (notify) NtUserPostMessage(hwnd, WM_WAYLAND_WEX_RESIZE, 0, 0);
 }
 
-/* Match the frame-local hole as well as the global client position. Absolute
- * endpoint rounding alone does not preserve either at fractional scales. */
+/* One edge of a rectangle in the window's own coordinates that maps to the surface-local edge a native reports. The mapping
+ * is the frame's (map_client_rect_to_frame), so the answer is exact: the edge the window already has when it maps there (the
+ * compositor echoing our own box gives the same physical rectangle back), else the nearest physical value that does. A
+ * surface pixel is at least one physical pixel, so there is one. Mapping the offset from the hole instead rounds from another
+ * origin and can be a pixel off (BINT-7, one level down). */
+static int physical_client_edge(struct wayland_surface *surface, BOOL vertical, int native_edge, int held_edge)
+{
+    POINT base = { native_edge, native_edge };
+    int center, i, step;
+
+    if (map_client_edge_to_frame(surface, vertical, held_edge) == native_edge) return held_edge;
+    base = map_point_from_surface(surface, base);
+    center = vertical ? base.y : base.x;
+    for (i = 0; i <= 6; i++)
+    {
+        step = (i & 1) ? -((i + 1) / 2) : i / 2;   /* 0, -1, +1, -2, +2, -3, +3 */
+        if (map_client_edge_to_frame(surface, vertical, center + step) == native_edge) return center + step;
+    }
+    return center;
+}
+
+/* The native's client box (surface-local, in the frame) as the window's own physical rectangle: every edge exact. */
 static RECT resize_rect_from_surface(struct wayland_surface *surface, RECT native)
 {
-    RECT rect = map_rect_from_surface(surface, native);
-    RECT physical_hole = surface->window.client_rect, hole, extent;
-    POINT origin, mapped, aligned;
-    int width = rect.right - rect.left, height = rect.bottom - rect.top;
+    RECT rect = map_rect_from_surface(surface, native), hole = surface->window.client_rect;
 
     if (IsRectEmpty(&native)) return rect;
-    OffsetRect(&physical_hole, -surface->window.rect.left, -surface->window.rect.top);
-    hole = map_client_rect_to_frame(surface, physical_hole);
-    origin.x = rect.left - physical_hole.left;
-    origin.y = rect.top - physical_hole.top;
-    mapped = map_point_to_surface(surface, origin);
-    aligned.x = native.left - hole.left;
-    aligned.y = native.top - hole.top;
-    aligned = map_point_from_surface(surface, aligned);
-    /* Preserve the usual physical rectangle wherever it already maps exactly. */
-    if (mapped.x + hole.left != native.left) rect.left = aligned.x + physical_hole.left;
-    if (mapped.y + hole.top != native.top) rect.top = aligned.y + physical_hole.top;
-
-    SetRect(&extent, physical_hole.left, physical_hole.top,
-            physical_hole.left + width, physical_hole.top + height);
-    extent = map_client_rect_to_frame(surface, extent);
-    aligned.x = hole.left + native.right - native.left;
-    aligned.y = hole.top + native.bottom - native.top;
-    aligned = map_point_from_surface(surface, aligned);
-    if (extent.right - hole.left != native.right - native.left)
-        width = aligned.x - physical_hole.left;
-    if (extent.bottom - hole.top != native.bottom - native.top)
-        height = aligned.y - physical_hole.top;
-    rect.right = rect.left + width;
-    rect.bottom = rect.top + height;
+    OffsetRect(&hole, -surface->window.rect.left, -surface->window.rect.top);
+    rect.left = physical_client_edge(surface, FALSE, native.left, hole.left);
+    rect.top = physical_client_edge(surface, TRUE, native.top, hole.top);
+    rect.right = physical_client_edge(surface, FALSE, native.right, hole.right);
+    rect.bottom = physical_client_edge(surface, TRUE, native.bottom, hole.bottom);
     return rect;
 }
 
