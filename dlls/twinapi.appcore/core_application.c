@@ -501,6 +501,12 @@ static void wait_pumping( HANDLE event, DWORD timeout )
             break;
         while (PeekMessageW( &msg, NULL, 0, 0, PM_REMOVE ))
         {
+            if (msg.message == WM_QUIT)
+            {
+                /* the thread's own loop must see it: put it back and stop waiting */
+                PostQuitMessage( (int)msg.wParam );
+                return;
+            }
             TranslateMessage( &msg );
             DispatchMessageW( &msg );
         }

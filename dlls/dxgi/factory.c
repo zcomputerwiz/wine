@@ -511,13 +511,15 @@ static void dcomp_drop_repaints(HWND hwnd)
 }
 
 /* Coalesces a bounded burst, then renders the current retained state, never a stale target or a caller-owned packet.
- * The repaint flushes the target's window surface, and that flush asks the same sink for a repaint again: the requests
- * queued while it ran are dropped, as the repaint drew the state they ask for (else it retriggers itself, B197). */
+ * The repaint flushes the target's window surface, and that flush would ask the same sink for a repaint again (it
+ * retriggered itself, B197): while the sink's thread repaints, the window marks it, and the flushes of this thread
+ * post nothing. Requests from other threads meanwhile still arrive. */
 static void dcomp_handle_repaint(HWND hwnd)
 {
     dcomp_drop_repaints(hwnd);
+    SetPropW(hwnd, WINE_DCOMP_REPAINTING_PROP, ULongToHandle(GetCurrentThreadId()));
     dcomp_swapchain_repaint(hwnd);
-    dcomp_drop_repaints(hwnd);
+    RemovePropW(hwnd, WINE_DCOMP_REPAINTING_PROP);
 }
 
 static LRESULT CALLBACK dcomp_swapchain_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
