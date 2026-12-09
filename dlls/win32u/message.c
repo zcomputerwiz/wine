@@ -2656,6 +2656,62 @@ static DWORD pointer_message_from_mouse( const MSG *msg, WORD *flags_ret )
     return message;
 }
 
+/* Delegated input: the move that takes the pointer off an island onto a window of another thread, or onto the desktop, is
+ * retrieved by that thread and never passes the island thread's divert below (B226), so nothing would post the delegate's
+ * WM_POINTERLEAVE, which Windows sends (measured), and a menu item of Notepad stayed highlighted after the pointer left the menu
+ * for the editor (BNPAD-11). While an island has the hover, a system timer of its thread looks at the window under the cursor,
+ * as TrackMouseEvent's leave tracking does, and posts the leave once that window is not one of this thread's. Over a window of
+ * this thread the next move passes the divert, which posts the leave itself. */
+#define POINTER_LEAVE_CHECK_MS 100
+
+static void set_pointer_hover( HWND hwnd, HWND delegate )
+{
+    struct user_thread_info *thread_info = get_user_thread_info();
+
+    if (thread_info->pointer_hover_window && thread_info->pointer_hover_window != hwnd)
+        NtUserKillSystemTimer( thread_info->pointer_hover_window, SYSTEM_TIMER_POINTER_LEAVE );
+    if (hwnd && hwnd != thread_info->pointer_hover_window)
+        NtUserSetSystemTimer( hwnd, SYSTEM_TIMER_POINTER_LEAVE, POINTER_LEAVE_CHECK_MS );
+    thread_info->pointer_hover_window = hwnd;
+    thread_info->pointer_hover_delegate = delegate;
+}
+
+static void check_pointer_hover_leave( HWND hwnd )
+{
+    struct user_thread_info *thread_info = get_user_thread_info();
+    HWND hovered = thread_info->pointer_hover_delegate, under;
+    INT hittest;
+    POINT pos;
+
+    if (!hovered || hwnd != thread_info->pointer_hover_window)
+    {
+        /* a timer left over from an earlier hover */
+        NtUserKillSystemTimer( hwnd, SYSTEM_TIMER_POINTER_LEAVE );
+        if (hwnd == thread_info->pointer_hover_window) thread_info->pointer_hover_window = NULL;
+        return;
+    }
+    if (thread_info->pointer_delegate)
+    {
+        /* while a diverted button is down the delegate keeps the pointer; a press released over another thread's window
+         * leaves a stale delegate that only this thread's next move or press drops (B225), so look at the buttons */
+        if ((NtUserGetAsyncKeyState( VK_LBUTTON ) | NtUserGetAsyncKeyState( VK_RBUTTON ) |
+             NtUserGetAsyncKeyState( VK_MBUTTON ) | NtUserGetAsyncKeyState( VK_XBUTTON1 ) |
+             NtUserGetAsyncKeyState( VK_XBUTTON2 )) & 0x8000)
+            return;
+        TRACE( "dropping the stale delegate %p\n", thread_info->pointer_delegate );
+        thread_info->pointer_delegate = NULL;
+    }
+    NtUserGetCursorPos( &pos );
+    /* Without WM_NCHITTEST, a transparent (HTTRANSPARENT) window of this thread over another thread's window counts as this
+     * thread's, and an island hidden or moved away under a still pointer, with a window of this thread now under it, gets
+     * no move: in both cases the leave waits for the next move. */
+    under = window_from_point( 0, pos, &hittest, FALSE );
+    if (under && is_current_thread_window( under )) return;
+    TRACE( "pointer is over %p (another thread's window or none): leave for delegate %p\n", under, hovered );
+    NtUserPostMessage( hovered, WM_POINTERLEAVE, MAKELONG( 1, POINTER_MESSAGE_FLAG_INRANGE | POINTER_MESSAGE_FLAG_PRIMARY ), 0 );
+    set_pointer_hover( NULL, NULL );
+}
+
 /* Delegated input (DelegateInput; WineExplorer docs/uwp/DESIGN_DELEGATED_INPUT.md): a button press on a window that shows a
  * delegated composition input sink, and the thread's mouse input after it until the last button is up, go to the sink's delegate
  * as posted pointer messages, and the window gets none of it. Measured on Windows 11: left and right button presses are delegated;
@@ -2696,7 +2752,7 @@ static BOOL divert_delegated_mouse_message( const MSG *msg, UINT hw_id )
             TRACE( "pointer leaves the island of delegate %p\n", hovered );
             NtUserPostMessage( hovered, WM_POINTERLEAVE,
                                MAKELONG( 1, POINTER_MESSAGE_FLAG_INRANGE | POINTER_MESSAGE_FLAG_PRIMARY ), 0 );
-            thread_info->pointer_hover_delegate = NULL;
+            set_pointer_hover( NULL, NULL );
         }
         if (!delegate) return FALSE;
         break;
@@ -2712,11 +2768,12 @@ static BOOL divert_delegated_mouse_message( const MSG *msg, UINT hw_id )
     {
         /* the delegate is gone: input fails open to the island's own window */
         clear_composition_input_delegate( delegate );
-        thread_info->pointer_delegate = thread_info->pointer_hover_delegate = NULL;
+        thread_info->pointer_delegate = NULL;
+        set_pointer_hover( NULL, NULL );
         return FALSE;
     }
     thread_info->pointer_delegate = buttons ? delegate : NULL;
-    thread_info->pointer_hover_delegate = delegate;
+    set_pointer_hover( msg->hwnd, delegate );
     accept_hardware_message( hw_id );
     return TRUE;
 }
@@ -4493,6 +4550,10 @@ LRESULT WINAPI NtUserDispatchMessage( const MSG *msg )
 
             case SYSTEM_TIMER_TRACK_MOUSE:
                 update_mouse_tracking_info( msg->hwnd );
+                return 0;
+
+            case SYSTEM_TIMER_POINTER_LEAVE:
+                check_pointer_hover_leave( msg->hwnd );
                 return 0;
         }
     }
