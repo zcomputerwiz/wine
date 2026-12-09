@@ -4333,6 +4333,25 @@ static const struct IDCompositionTargetVtbl dcomp_target_vtbl =
     dcomp_target_SetRoot,
 };
 
+static BOOL CALLBACK foreign_child_proc(HWND child, LPARAM param)
+{
+    DWORD pid = 0;
+
+    GetWindowThreadProcessId(child, &pid);
+    if (pid == GetCurrentProcessId()) return TRUE;
+    *(BOOL *)param = TRUE;
+    return FALSE;
+}
+
+/* whether a window has a descendant window of another process */
+static BOOL has_foreign_child(HWND hwnd)
+{
+    BOOL found = FALSE;
+
+    EnumChildWindows(hwnd, foreign_child_proc, (LPARAM)&found);
+    return found;
+}
+
 static HRESULT dcomp_target_create(struct dcomp_device *device, HWND hwnd, BOOL topmost,
         struct dcomp_target **out)
 {
@@ -4387,9 +4406,11 @@ static HRESULT dcomp_target_create(struct dcomp_device *device, HWND hwnd, BOOL 
         }
         /* Where nothing blends its alpha, wined3d gives the sheet a region from its first frame; until then its window
          * surface (white) would show where Windows shows nothing: an empty region hides it (BNPAD-4). A region the
-         * application set stays. */
+         * application set stays. Only on a window that is its own root with no child of another process: an empty
+         * region would leave such a child an empty visible region after later regions (see wined3d's shape). */
         if (GetPropW(hwnd, L"__wine_dwm_sheet") && !GetPropW(hwnd, L"__wine_dwm_alpha")
-                && !GetPropW(hwnd, WINE_DCOMP_UNSHAPED_PROP))
+                && !GetPropW(hwnd, WINE_DCOMP_UNSHAPED_PROP) && GetAncestor(hwnd, GA_ROOT) == hwnd
+                && !has_foreign_child(hwnd))
         {
             HRGN current = CreateRectRgn(0, 0, 0, 0), empty;
 

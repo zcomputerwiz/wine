@@ -1843,7 +1843,17 @@ static void dcomp_update_shape(struct wined3d_swapchain *swapchain, struct wined
             return;
     }
     /* dcomp hides a sheet until its first shape (an empty region): replaced here, or removed if there is none */
-    unshaped = !!GetPropW(root, WINE_DCOMP_UNSHAPED_PROP);
+    if ((unshaped = !!GetPropW(root, WINE_DCOMP_UNSHAPED_PROP)))
+    {
+        /* only while dcomp's empty region is still there: a region the application set since then stays */
+        current = CreateRectRgn(0, 0, 0, 0);
+        if (GetWindowRgn(root, current) != NULLREGION)
+        {
+            RemovePropW(root, WINE_DCOMP_UNSHAPED_PROP);
+            unshaped = FALSE;
+        }
+        DeleteObject(current);
+    }
     if (!data && !swapchain->dcomp_shape && !unshaped) return;
     if (data && swapchain->dcomp_shape && data->rdh.nCount == swapchain->dcomp_shape->rdh.nCount
             && !memcmp(data, swapchain->dcomp_shape, sizeof(data->rdh) + data->rdh.nRgnSize))
