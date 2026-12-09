@@ -4385,6 +4385,24 @@ static HRESULT dcomp_target_create(struct dcomp_device *device, HWND hwnd, BOOL 
                 extend_frame(hwnd, &sheet);
             FreeLibrary(dwmapi);
         }
+        /* Where nothing blends its alpha, wined3d gives the sheet a region from its first frame; until then its window
+         * surface (white) would show where Windows shows nothing: an empty region hides it (BNPAD-4). A region the
+         * application set stays. */
+        if (GetPropW(hwnd, L"__wine_dwm_sheet") && !GetPropW(hwnd, L"__wine_dwm_alpha")
+                && !GetPropW(hwnd, WINE_DCOMP_UNSHAPED_PROP))
+        {
+            HRGN current = CreateRectRgn(0, 0, 0, 0), empty;
+
+            if (current && GetWindowRgn(hwnd, current) == ERROR && SetPropW(hwnd, WINE_DCOMP_UNSHAPED_PROP, (HANDLE)1))
+            {
+                if (!(empty = CreateRectRgn(0, 0, 0, 0)) || !SetWindowRgn(hwnd, empty, FALSE))
+                {
+                    if (empty) DeleteObject(empty);
+                    RemovePropW(hwnd, WINE_DCOMP_UNSHAPED_PROP);
+                }
+            }
+            if (current) DeleteObject(current);
+        }
     }
 
     target->IDCompositionTarget_iface.lpVtbl = &dcomp_target_vtbl;

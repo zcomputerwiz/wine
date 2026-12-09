@@ -23,6 +23,12 @@ static const WCHAR wine_dcomp_repaint_sinkW[] =
 static const WCHAR wine_dcomp_repaintingW[] =
         {'_','_','w','i','n','e','_','d','c','o','m','p','_','r','e','p','a','i','n','t','i','n','g',0};
 #define WINE_DCOMP_REPAINTING_PROP wine_dcomp_repaintingW
+/* Set by dcomp, with an empty window region, on a top-level glass sheet that wined3d shapes from its target's alpha
+ * (no DwmAlpha): on Windows such a window shows nothing before its first composed frame. wined3d replaces the region
+ * with the first shape (or removes it if the window is not shaped after all) and removes the prop. */
+static const WCHAR wine_dcomp_unshapedW[] =
+        {'_','_','w','i','n','e','_','d','c','o','m','p','_','u','n','s','h','a','p','e','d',0};
+#define WINE_DCOMP_UNSHAPED_PROP wine_dcomp_unshapedW
 
 /* The composition input sink (NtCreateCompositionInputSink) whose visual a window's target shows: dcomp sets it at Commit on the
  * window of its own process and removes it when no such visual is shown; win32u diverts that window's mouse input to the sink's
