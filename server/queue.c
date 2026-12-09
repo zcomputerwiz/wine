@@ -54,8 +54,13 @@
 #define WM_NCMOUSEFIRST WM_NCMOUSEMOVE
 #define WM_NCMOUSELAST  (WM_NCMOUSEFIRST+(WM_MOUSELAST-WM_MOUSEFIRST))
 
-enum message_kind { SEND_MESSAGE, POST_MESSAGE };
-#define NB_MSG_KINDS (POST_MESSAGE+1)
+/* DISPATCH_NOTIFY: dispatch notifications (ScheduleDispatchNotification, message 0x60 with wparam 0 and lparam 0).
+ * Measured on Windows 11: they are counted as sent messages (QS_SENDMESSAGE), but they reach the window procedure only
+ * after the posted messages, even those posted later, and before input, paint and timers, and only in a retrieval
+ * that takes posted messages in a range holding 0x60. */
+enum message_kind { SEND_MESSAGE, POST_MESSAGE, DISPATCH_NOTIFY };
+#define NB_MSG_KINDS (DISPATCH_NOTIFY+1)
+#define WM_DISPATCH_NOTIFY 0x0060
 
 /* list of processes registered for rawinput in the input desktop */
 static struct list rawinput_processes = LIST_INIT(rawinput_processes);
@@ -1037,7 +1042,9 @@ static void remove_queue_message( struct msg_queue *queue, struct message *msg,
     switch(kind)
     {
     case SEND_MESSAGE:
-        if (list_empty( &queue->msg_list[kind] )) clear_queue_bits( queue, QS_SENDMESSAGE );
+    case DISPATCH_NOTIFY:
+        if (list_empty( &queue->msg_list[SEND_MESSAGE] ) && list_empty( &queue->msg_list[DISPATCH_NOTIFY] ))
+            clear_queue_bits( queue, QS_SENDMESSAGE );
         break;
     case POST_MESSAGE:
         if (list_empty( &queue->msg_list[kind] ) && !queue->quit_message)
@@ -1158,7 +1165,8 @@ static void receive_message( struct msg_queue *queue, struct message *msg,
         queue->recv_result = result;
     }
     free( msg );
-    if (list_empty( &queue->msg_list[SEND_MESSAGE] )) clear_queue_bits( queue, QS_SENDMESSAGE );
+    if (list_empty( &queue->msg_list[SEND_MESSAGE] ) && list_empty( &queue->msg_list[DISPATCH_NOTIFY] ))
+        clear_queue_bits( queue, QS_SENDMESSAGE );
 }
 
 /* set the result of the current received message */
@@ -3257,7 +3265,11 @@ DECL_HANDLER(send_message)
             }
             /* fall through */
         case MSG_NOTIFY:
-            list_add_tail( &recv_queue->msg_list[SEND_MESSAGE], &msg->entry );
+            if (msg->type == MSG_NOTIFY && msg->msg == WM_DISPATCH_NOTIFY && !msg->wparam && !msg->lparam &&
+                !msg->data_size)
+                list_add_tail( &recv_queue->msg_list[DISPATCH_NOTIFY], &msg->entry );
+            else
+                list_add_tail( &recv_queue->msg_list[SEND_MESSAGE], &msg->entry );
             set_queue_bits( recv_queue, QS_SENDMESSAGE );
             break;
         case MSG_POSTED:
@@ -3426,6 +3438,20 @@ DECL_HANDLER(get_message)
     if ((filter & QS_POSTMESSAGE) && get_quit_message( queue, req->flags, reply ))
         return;
 
+    /* then dispatch notifications, delivered like sent messages */
+    if ((filter & QS_POSTMESSAGE) && (filter & QS_SENDMESSAGE) &&
+        check_msg_filter( WM_DISPATCH_NOTIFY, req->get_first, req->get_last ))
+    {
+        struct message *msg;
+
+        LIST_FOR_EACH_ENTRY( msg, &queue->msg_list[DISPATCH_NOTIFY], struct message, entry )
+        {
+            if (!match_window( get_win, msg->win )) continue;
+            receive_message( queue, msg, reply );
+            return;
+        }
+    }
+
     /* then check for any raw hardware message */
     if ((filter & QS_INPUT) &&
         filter_contains_hw_range( req->get_first, req->get_last ) &&
@@ -3457,6 +3483,15 @@ DECL_HANDLER(get_message)
         reply->wparam = timer->id;
         reply->lparam = timer->lparam;
         get_message_defaults( queue, &reply->x, &reply->y, &reply->time );
+        return;
+    }
+
+    /* a retrieval that found nothing delivers a dispatch notification its filter left out, like a sent message: on
+     * Windows it would wait (and the queue status would no longer count it), here QS_SENDMESSAGE stays set and a
+     * filtered wait would spin */
+    if ((ptr = list_head( &queue->msg_list[DISPATCH_NOTIFY] )))
+    {
+        receive_message( queue, LIST_ENTRY( ptr, struct message, entry ), reply );
         return;
     }
 

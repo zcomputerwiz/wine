@@ -6909,6 +6909,14 @@ static LPARAM schedule_dispatch_lparam;
 static DWORD schedule_dispatch_insend;
 static WNDPROC schedule_old_proc;
 
+static char schedule_order[16];
+
+static void schedule_order_add(char c)
+{
+    size_t len = strlen(schedule_order);
+    if (len < ARRAY_SIZE(schedule_order) - 1) schedule_order[len] = c;
+}
+
 static LRESULT CALLBACK schedule_dispatch_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
 {
     if (msg == 0x60)
@@ -6917,8 +6925,28 @@ static LRESULT CALLBACK schedule_dispatch_proc(HWND hwnd, UINT msg, WPARAM wpara
         schedule_dispatch_wparam = wparam;
         schedule_dispatch_lparam = lparam;
         schedule_dispatch_insend = InSendMessageEx(NULL);
+        schedule_order_add('N');
+    }
+    else if (msg == WM_TIMER)
+    {
+        schedule_order_add('T');
+        KillTimer(hwnd, wparam);
+        return 0;
     }
     return CallWindowProcW(schedule_old_proc, hwnd, msg, wparam, lparam);
+}
+
+/* retrieve everything, noting posted WM_USER as 'U' and the procedure's calls as above */
+static const char *schedule_drain(void)
+{
+    MSG msg;
+
+    while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE))
+    {
+        if (msg.message == WM_USER) schedule_order_add('U');
+        DispatchMessageW(&msg);
+    }
+    return schedule_order;
 }
 
 static void test_ScheduleDispatchNotification(void)
@@ -6962,6 +6990,51 @@ static void test_ScheduleDispatchNotification(void)
        schedule_dispatch_wparam, schedule_dispatch_lparam);
     /* Windows reports InSendMessageEx() 0 here, Wine reports ISMEX_CALLBACK: not checked */
     trace("InSendMessageEx %#lx\n", schedule_dispatch_insend);
+
+    /* two notifications are two calls */
+    memset(schedule_order, 0, sizeof(schedule_order));
+    pScheduleDispatchNotification(hwnd);
+    pScheduleDispatchNotification(hwnd);
+    ok(!strcmp(schedule_drain(), "NN"), "Got order %s.\n", schedule_order);
+
+    /* the notification comes after the posted messages, also those posted after it */
+    memset(schedule_order, 0, sizeof(schedule_order));
+    pScheduleDispatchNotification(hwnd);
+    PostMessageW(hwnd, WM_USER, 0, 0);
+    ok(!strcmp(schedule_drain(), "UN"), "Got order %s.\n", schedule_order);
+    memset(schedule_order, 0, sizeof(schedule_order));
+    PostMessageW(hwnd, WM_USER, 0, 0);
+    pScheduleDispatchNotification(hwnd);
+    ok(!strcmp(schedule_drain(), "UN"), "Got order %s.\n", schedule_order);
+
+    /* and before the timers */
+    memset(schedule_order, 0, sizeof(schedule_order));
+    SetTimer(hwnd, 7, 0, NULL);
+    Sleep(50);
+    pScheduleDispatchNotification(hwnd);
+    ok(!strcmp(schedule_drain(), "NT"), "Got order %s.\n", schedule_order);
+
+    /* a retrieval whose range leaves out 0x60 does not deliver it, and the queue status no longer counts it */
+    memset(schedule_order, 0, sizeof(schedule_order));
+    pScheduleDispatchNotification(hwnd);
+    PostMessageW(hwnd, WM_USER, 0, 0);
+    ret = PeekMessageW(&msg, NULL, WM_USER, WM_USER, PM_REMOVE);
+    ok(ret && msg.message == WM_USER, "Got %d, message %#x.\n", ret, msg.message);
+    ok(!schedule_order[0], "Got order %s.\n", schedule_order);
+    /* Wine keeps counting it, and delivers it in a filtered retrieval that finds nothing else, so that a filtered
+     * wait does not spin */
+    status = GetQueueStatus(QS_ALLINPUT);
+    todo_wine ok(!status, "Got queue status %#lx.\n", status);
+    ok(!strcmp(schedule_drain(), "N"), "Got order %s.\n", schedule_order);
+
+    /* nor does one that takes sent messages only */
+    memset(schedule_order, 0, sizeof(schedule_order));
+    pScheduleDispatchNotification(hwnd);
+    ret = PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE | PM_QS_SENDMESSAGE);
+    ok(!ret, "Got a message %#x.\n", msg.message);
+    todo_wine ok(!schedule_order[0], "Got order %s.\n", schedule_order);
+    ok(!strcmp(schedule_drain(), "N"), "Got order %s.\n", schedule_order);
+
     SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)schedule_old_proc);
     DestroyWindow(hwnd);
 }
