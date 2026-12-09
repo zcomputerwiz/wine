@@ -1827,6 +1827,7 @@ static void dcomp_update_shape(struct wined3d_swapchain *swapchain, struct wined
     POINT origin = {0, 0};
     RGNDATA *data = NULL;
     int kind, dx = 0, dy = 0;
+    BOOL unshaped;
 
     if (!root) return;
     if (dcomp_shape_root(root, hwnd))
@@ -1841,14 +1842,26 @@ static void dcomp_update_shape(struct wined3d_swapchain *swapchain, struct wined
                 && !(data = dcomp_shape_region(swapchain, context, &client, dx, dy)))
             return;
     }
-    if (!data && !swapchain->dcomp_shape) return;
+    /* dcomp hides a sheet until its first shape (an empty region): replaced here, or removed if there is none */
+    if ((unshaped = !!GetPropW(root, WINE_DCOMP_UNSHAPED_PROP)))
+    {
+        /* only while dcomp's empty region is still there: a region the application set since then stays */
+        current = CreateRectRgn(0, 0, 0, 0);
+        if (GetWindowRgn(root, current) != NULLREGION)
+        {
+            RemovePropW(root, WINE_DCOMP_UNSHAPED_PROP);
+            unshaped = FALSE;
+        }
+        DeleteObject(current);
+    }
+    if (!data && !swapchain->dcomp_shape && !unshaped) return;
     if (data && swapchain->dcomp_shape && data->rdh.nCount == swapchain->dcomp_shape->rdh.nCount
             && !memcmp(data, swapchain->dcomp_shape, sizeof(data->rdh) + data->rdh.nRgnSize))
     {
         free(data);
         return;
     }
-    if (data && !swapchain->dcomp_shape)
+    if (data && !swapchain->dcomp_shape && !unshaped)
     {
         /* a region the application set itself stays */
         current = CreateRectRgn(0, 0, 0, 0);
@@ -1870,6 +1883,7 @@ static void dcomp_update_shape(struct wined3d_swapchain *swapchain, struct wined
     TRACE("Window %p of target %p, %lu rectangles.\n", root, hwnd, data ? data->rdh.nCount : 0);
     free(swapchain->dcomp_shape);
     swapchain->dcomp_shape = data;
+    if (unshaped) RemovePropW(root, WINE_DCOMP_UNSHAPED_PROP);
     dcomp_queue_shape(root, hwnd, region);
 }
 
