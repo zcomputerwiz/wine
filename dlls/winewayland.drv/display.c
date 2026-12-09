@@ -458,13 +458,12 @@ static struct output_info *output_info_array_nearest(struct wl_array *output_inf
  *
  * For wexhost (same process, found with dlsym; the one prototype is in wexwayland.h): the output a point of the compositor's
  * logical space is on (the nearest one), as that output's origin in the logical space (logical_x, logical_y), its origin in
- * Win32's physical space (physical_x, physical_y) and its own scale in 120ths. The shell maps a native window's geometry from
+ * Win32's physical space (physical_x, physical_y). The scale stays the event's, as in layout_map. The shell maps a native window's geometry from
  * these, output-local, the way wayland_output_layout_map does for the zones: one set of outputs, the driver's. FALSE when
  * there is no output. Lock order as wayland_output_layout_map.
  */
 __attribute__((visibility("default")))
-BOOL wex_wayland_output_origins(int x, int y, int *logical_x, int *logical_y, int *physical_x, int *physical_y,
-                                unsigned int *scale120)
+BOOL wex_wayland_output_origins(int x, int y, int *logical_x, int *logical_y, int *physical_x, int *physical_y)
 {
     struct wl_array output_info_array;
     struct output_info *best, *primary;
@@ -483,7 +482,6 @@ BOOL wex_wayland_output_origins(int x, int y, int *logical_x, int *logical_y, in
         primary = (struct output_info *)output_info_array.data;
         *physical_x = best->x - primary->x;
         *physical_y = best->y - primary->y;
-        *scale120 = (unsigned int)((double)o->current_mode->width * 120.0 / o->logical_w + 0.5);
         ret = TRUE;
     }
     pthread_mutex_unlock(&process_wayland.output_mutex);
