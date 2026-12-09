@@ -486,6 +486,33 @@ static void close_current_window( void *context )
     ICoreApplicationView_Release( view );
 }
 
+/* waits for an event while the calling thread's messages keep flowing (an Exiting handler on the thread that called Run
+ * may wait for this thread, a view's UI thread: B196) */
+static void wait_pumping( HANDLE event, DWORD timeout )
+{
+    DWORD start = GetTickCount(), elapsed;
+    MSG msg;
+
+    for (;;)
+    {
+        elapsed = GetTickCount() - start;
+        if (elapsed >= timeout) break;
+        if (MsgWaitForMultipleObjectsEx( 1, &event, timeout - elapsed, QS_ALLINPUT, MWMO_INPUTAVAILABLE ) != WAIT_OBJECT_0 + 1)
+            break;
+        while (PeekMessageW( &msg, NULL, 0, 0, PM_REMOVE ))
+        {
+            if (msg.message == WM_QUIT)
+            {
+                /* the thread's own loop must see it: put it back and stop waiting */
+                PostQuitMessage( (int)msg.wParam );
+                return;
+            }
+            TranslateMessage( &msg );
+            DispatchMessageW( &msg );
+        }
+    }
+}
+
 /* Observed on Windows 11: Exit raises Exiting on the thread that called Run, then the window of the view is closed
  * (Closed is raised on the view thread, its event processing ends), the view returns from Run and is uninitialized,
  * and the process ends. */
@@ -500,12 +527,18 @@ static HRESULT WINAPI core_application_exit_Exit( ICoreApplicationExit *iface )
     EnterCriticalSection( &app_cs );
     if ((run = impl->run) && !run->exiting_raised && GetCurrentThreadId() != run->main_thread)
     {
-        exiting_done = run->exiting_done;
+        /* a handle of its own: Run closes its handles when it returns */
+        DuplicateHandle( GetCurrentProcess(), run->exiting_done, GetCurrentProcess(), &exiting_done, 0, FALSE,
+                         DUPLICATE_SAME_ACCESS );
         SetEvent( run->exit_request );
     }
     LeaveCriticalSection( &app_cs );
 
-    if (exiting_done) WaitForSingleObject( exiting_done, 10000 );
+    if (exiting_done)
+    {
+        wait_pumping( exiting_done, 10000 );
+        CloseHandle( exiting_done );
+    }
     else if (!run) raise_exiting( impl );   /* no view: nothing to close */
 
     core_view_for_each( close_current_window, NULL );

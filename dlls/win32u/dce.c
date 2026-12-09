@@ -732,7 +732,9 @@ void window_surface_flush( struct window_surface *surface )
     window_surface_unlock( surface );
     /* Asynchronous: never enter a renderer while holding the backing lock.
      * Only actual dirty flushes notify; idle windows schedule no work. */
-    if (repaint_sink) NtUserPostMessage(repaint_sink, WM_WINE_DCOMP_REPAINT, 0, 0);
+    /* not when this flush comes from the sink's own repaint (it would retrigger itself, B197) */
+    if (repaint_sink && HandleToULong( NtUserGetProp( repaint_sink, WINE_DCOMP_REPAINTING_PROP ) ) != GetCurrentThreadId())
+        NtUserPostMessage(repaint_sink, WM_WINE_DCOMP_REPAINT, 0, 0);
 }
 
 void window_surface_set_layered( struct window_surface *surface, COLORREF color_key, UINT alpha_bits, UINT alpha_mask )

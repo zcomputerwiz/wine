@@ -501,21 +501,34 @@ void dcomp_swapchain_clear_target(struct d3d11_swapchain *swapchain)
     wined3d_mutex_unlock();
 }
 
+static void dcomp_drop_repaints(HWND hwnd)
+{
+    unsigned int count;
+    MSG pending;
+
+    for (count = 0; count < 64; ++count)
+        if (!PeekMessageW(&pending, hwnd, WM_WINE_DCOMP_REPAINT, WM_WINE_DCOMP_REPAINT, PM_REMOVE)) break;
+}
+
+/* Coalesces a bounded burst, then renders the current retained state, never a stale target or a caller-owned packet.
+ * The repaint flushes the target's window surface, and that flush would ask the same sink for a repaint again (it
+ * retriggered itself, B197): while the sink's thread repaints, the window marks it, and the flushes of this thread
+ * post nothing. Requests from other threads meanwhile still arrive. */
+static void dcomp_handle_repaint(HWND hwnd)
+{
+    dcomp_drop_repaints(hwnd);
+    SetPropW(hwnd, WINE_DCOMP_REPAINTING_PROP, ULongToHandle(GetCurrentThreadId()));
+    dcomp_swapchain_repaint(hwnd);
+    RemovePropW(hwnd, WINE_DCOMP_REPAINTING_PROP);
+}
+
 static LRESULT CALLBACK dcomp_swapchain_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
 {
     switch (msg)
     {
         case WM_WINE_DCOMP_REPAINT:
-        {
-            MSG pending;
-            unsigned int count;
-            /* Coalesce a bounded burst, then render current retained state,
-             * never a stale target or a caller-owned packet. */
-            for (count = 0; count < 64; ++count)
-                if (!PeekMessageW(&pending, hwnd, WM_WINE_DCOMP_REPAINT, WM_WINE_DCOMP_REPAINT, PM_REMOVE)) break;
-            dcomp_swapchain_repaint(hwnd);
+            dcomp_handle_repaint(hwnd);
             return 0;
-        }
         case WM_ERASEBKGND:
             return 1;
         case WM_NCHITTEST:
@@ -571,12 +584,7 @@ static LRESULT CALLBACK dcomp_sink_wndproc(HWND hwnd, UINT msg, WPARAM wparam, L
 {
     if (msg == WM_WINE_DCOMP_REPAINT)
     {
-        MSG pending;
-        unsigned int count;
-
-        for (count = 0; count < 64; ++count)
-            if (!PeekMessageW(&pending, hwnd, WM_WINE_DCOMP_REPAINT, WM_WINE_DCOMP_REPAINT, PM_REMOVE)) break;
-        dcomp_swapchain_repaint(hwnd);
+        dcomp_handle_repaint(hwnd);
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wparam, lparam);

@@ -1012,6 +1012,13 @@ static ULONG WINAPI window_Release( ICoreWindow *iface )
         EnterCriticalSection( &windows_cs );
         if (impl->entry.next) list_remove( &impl->entry );
         LeaveCriticalSection( &windows_cs );
+        if (impl->hwnd)
+        {
+            /* released without being closed: the native window must not reach the freed object (B197) */
+            SetWindowLongPtrW( impl->hwnd, GWLP_USERDATA, 0 );
+            if (GetWindowThreadProcessId( impl->hwnd, NULL ) == GetCurrentThreadId()) DestroyWindow( impl->hwnd );
+            else PostMessageW( impl->hwnd, WM_CLOSE, 0, 0 );
+        }
         for (i = 0; i < EVENT_COUNT; i++) ui_handler_clear( &impl->handlers[i] );
         ICoreDispatcher_Release( impl->dispatcher );
         DeleteCriticalSection( &impl->cs );

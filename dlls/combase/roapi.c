@@ -358,21 +358,35 @@ struct agile_reference
     LONG ref;
 };
 
-static HRESULT marshal_object_in_agile_reference(struct agile_reference *ref, REFIID riid, IUnknown *obj)
+static HRESULT marshal_object_to_stream(REFIID riid, IUnknown *obj, IStream **stream)
 {
     HRESULT hr;
 
-    hr = CreateStreamOnHGlobal(0, TRUE, &ref->marshal_stream);
+    hr = CreateStreamOnHGlobal(0, TRUE, stream);
     if (FAILED(hr))
         return hr;
 
-    hr = CoMarshalInterface(ref->marshal_stream, riid, obj, MSHCTX_INPROC, NULL, MSHLFLAGS_TABLESTRONG);
+    hr = CoMarshalInterface(*stream, riid, obj, MSHCTX_INPROC, NULL, MSHLFLAGS_TABLESTRONG);
     if (FAILED(hr))
     {
-        IStream_Release(ref->marshal_stream);
-        ref->marshal_stream = NULL;
+        IStream_Release(*stream);
+        *stream = NULL;
     }
     return hr;
+}
+
+static HRESULT marshal_object_in_agile_reference(struct agile_reference *ref, REFIID riid, IUnknown *obj)
+{
+    return marshal_object_to_stream(riid, obj, &ref->marshal_stream);
+}
+
+static void release_marshal_stream(IStream *stream)
+{
+    LARGE_INTEGER zero = {0};
+
+    IStream_Seek(stream, zero, STREAM_SEEK_SET, NULL);
+    CoReleaseMarshalData(stream);
+    IStream_Release(stream);
 }
 
 static inline struct agile_reference *impl_from_IAgileReference(IAgileReference *iface)
@@ -419,13 +433,7 @@ static ULONG WINAPI agile_ref_Release(IAgileReference *iface)
             IUnknown_Release(impl->obj);
 
         if (impl->marshal_stream)
-        {
-            LARGE_INTEGER zero = {0};
-
-            IStream_Seek(impl->marshal_stream, zero, STREAM_SEEK_SET, NULL);
-            CoReleaseMarshalData(impl->marshal_stream);
-            IStream_Release(impl->marshal_stream);
-        }
+            release_marshal_stream(impl->marshal_stream);
         if (impl->ctx) IUnknown_Release(impl->ctx);
         DeleteCriticalSection(&impl->cs);
         free(impl);
@@ -440,23 +448,35 @@ struct marshal_context_params
     REFIID iid;
 };
 
+/* In the object's context, which alone may touch the object: the lock is held for the marshal there, which calls no
+ * other apartment. The first Resolve marshals; a later one finds the stream. */
 static HRESULT WINAPI marshal_object_in_context(ComCallData *arg)
 {
     struct marshal_context_params *params = (struct marshal_context_params *)arg;
-    HRESULT hr;
+    struct agile_reference *impl = params->impl;
+    IUnknown *obj = NULL;
+    HRESULT hr = S_OK;
 
+    EnterCriticalSection(&impl->cs);
     /* a failed marshal keeps the object, so that a later Resolve (another interface) can try again */
-    if (FAILED(hr = marshal_object_in_agile_reference(params->impl, params->iid, params->impl->obj)))
-        return hr;
-    IUnknown_Release(params->impl->obj);
-    params->impl->obj = NULL;
+    if (!impl->marshal_stream && SUCCEEDED(hr = marshal_object_in_agile_reference(impl, params->iid, impl->obj)))
+    {
+        obj = impl->obj;
+        impl->obj = NULL;
+    }
+    LeaveCriticalSection(&impl->cs);
+    if (obj) IUnknown_Release(obj);
     return hr;
 }
 
+/* The lock guards the reference's fields only: the call into the object's context (a delayed marshal) and the unmarshal,
+ * which may call another apartment, run without it, so that a Resolve in the object's own apartment, or a call back into
+ * this one, cannot deadlock against a Resolve that waits for that apartment (B196). */
 static HRESULT WINAPI agile_ref_Resolve(IAgileReference *iface, REFIID riid, void **obj)
 {
     struct agile_reference *impl = impl_from_IAgileReference(iface);
     LARGE_INTEGER zero = {0};
+    IStream *stream;
     void *cur_ctx;
     HRESULT hr;
 
@@ -476,26 +496,32 @@ static HRESULT WINAPI agile_ref_Resolve(IAgileReference *iface, REFIID riid, voi
         struct marshal_context_params params = { impl, riid };
         IContextCallback *ctx;
 
-        if (FAILED(hr = IUnknown_QueryInterface(impl->ctx, &IID_IContextCallback, (void **)&ctx)))
-        {
-            LeaveCriticalSection(&impl->cs);
-            return hr;
-        }
+        hr = IUnknown_QueryInterface(impl->ctx, &IID_IContextCallback, (void **)&ctx);
+        LeaveCriticalSection(&impl->cs);
+        if (FAILED(hr)) return hr;
 
         hr = IContextCallback_ContextCallback(ctx, marshal_object_in_context, (ComCallData *)&params,
                                               &IID_IContextCallback, 5, NULL);
         IContextCallback_Release(ctx);
-        if (FAILED(hr) || !impl->marshal_stream)
+        if (FAILED(hr)) return hr;
+
+        EnterCriticalSection(&impl->cs);
+        if (!impl->marshal_stream)
         {
             LeaveCriticalSection(&impl->cs);
-            return FAILED(hr) ? hr : E_UNEXPECTED;
+            return E_UNEXPECTED;
         }
     }
 
-    if (SUCCEEDED(hr = IStream_Seek(impl->marshal_stream, zero, STREAM_SEEK_SET, NULL)))
-        hr = CoUnmarshalInterface(impl->marshal_stream, riid, obj);
-
+    /* each Resolve reads the table-strong marshal data through a stream of its own */
+    hr = IStream_Clone(impl->marshal_stream, &stream);
     LeaveCriticalSection(&impl->cs);
+    if (FAILED(hr))
+        return hr;
+
+    if (SUCCEEDED(hr = IStream_Seek(stream, zero, STREAM_SEEK_SET, NULL)))
+        hr = CoUnmarshalInterface(stream, riid, obj);
+    IStream_Release(stream);
     return hr;
 }
 
@@ -632,6 +658,8 @@ HRESULT WINAPI RoGetServerActivatableClasses(HSTRING name, HSTRING **classes, DW
 {
     FIXME("(%p, %p, %p): stub\n", name, classes, count);
 
+    if (classes)
+        *classes = NULL;
     if (count)
         *count = 0;
     return S_OK;
@@ -645,6 +673,9 @@ HRESULT WINAPI RoRegisterActivationFactories(HSTRING *classes, PFNGETACTIVATIONF
 {
     FIXME("(%p, %p, %d, %p): stub\n", classes, callbacks, count, cookie);
 
+    /* the cookie is later given to RoRevokeActivationFactories */
+    if (cookie)
+        *cookie = NULL;
     return S_OK;
 }
 
@@ -654,6 +685,7 @@ HRESULT WINAPI RoRegisterActivationFactories(HSTRING *classes, PFNGETACTIVATIONF
 HRESULT WINAPI GetRestrictedErrorInfo(IRestrictedErrorInfo **info)
 {
     FIXME( "(%p)\n", info );
+    if (info) *info = NULL;
     return E_NOTIMPL;
 }
 
@@ -741,6 +773,7 @@ HRESULT WINAPI DllGetActivationFactory(HSTRING classid, IActivationFactory **fac
 {
     FIXME("(%s, %p): stub\n", debugstr_hstring(classid), factory);
 
+    if (factory) *factory = NULL;
     return REGDB_E_CLASSNOTREG;
 }
 

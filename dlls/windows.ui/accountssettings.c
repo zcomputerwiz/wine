@@ -569,7 +569,6 @@ struct args
     IAccountsSettingsPaneCommandsRequestedEventArgs2 IAccountsSettingsPaneCommandsRequestedEventArgs2_iface;
     LONG ref;
     LONG deferrals;
-    HANDLE idle;
     IVector_IInspectable *provider_commands;
     IVector_IInspectable *account_commands;
     IVector_IInspectable *credential_commands;
@@ -617,7 +616,7 @@ static const struct IAccountsSettingsPaneEventDeferralVtbl deferral_vtbl =
 
 static void args_release_deferral( struct args *args )
 {
-    if (!InterlockedDecrement( &args->deferrals )) SetEvent( args->idle );
+    if (!InterlockedDecrement( &args->deferrals )) TRACE( "args %p: every deferral is complete.\n", args );
 }
 
 static void args_destroy( struct args *impl );
@@ -650,7 +649,6 @@ static void args_destroy( struct args *impl )
     release_object( impl->credential_commands );
     release_object( impl->commands );
     WindowsDeleteString( impl->header );
-    CloseHandle( impl->idle );
     free( impl );
 }
 
@@ -712,7 +710,7 @@ static HRESULT WINAPI args_GetDeferral( IAccountsSettingsPaneCommandsRequestedEv
     object->ref = 1;
     object->args = impl;
     IAccountsSettingsPaneCommandsRequestedEventArgs_AddRef( iface );
-    if (InterlockedIncrement( &impl->deferrals ) == 1) ResetEvent( impl->idle );
+    InterlockedIncrement( &impl->deferrals );
     *deferral = &object->IAccountsSettingsPaneEventDeferral_iface;
     return S_OK;
 }
@@ -808,7 +806,6 @@ static HRESULT args_create( struct args **out )
     impl->IAccountsSettingsPaneCommandsRequestedEventArgs_iface.lpVtbl = &args_vtbl;
     impl->IAccountsSettingsPaneCommandsRequestedEventArgs2_iface.lpVtbl = &args2_vtbl;
     impl->ref = 1;
-    impl->idle = CreateEventW( NULL, TRUE, TRUE, NULL );
     if (FAILED(hr = vector_inspectable_create( &provider_command_iids, &impl->provider_commands )) ||
         FAILED(hr = vector_inspectable_create( &account_command_iids, &impl->account_commands )) ||
         FAILED(hr = vector_inspectable_create( &credential_command_iids, &impl->credential_commands )) ||
@@ -976,8 +973,9 @@ static HRESULT pane_raise( struct pane *impl )
                 handlers[i], &impl->IAccountsSettingsPane_iface,
                 &args->IAccountsSettingsPaneCommandsRequestedEventArgs_iface );
         }
-        /* a handler that took a deferral completes it from where it likes; the commands are final when all are complete */
-        if (args->deferrals) WaitForSingleObject( args->idle, 10000 );
+        /* a handler that took a deferral completes it from where it likes; the commands are final when all are complete.
+         * No pane is drawn and nothing reads the commands, so nothing waits for that: waiting here held the caller's
+         * (UI) thread without pumping messages for up to 10 s (B196). The deferral keeps the arguments alive. */
         IAccountsSettingsPaneCommandsRequestedEventArgs_Release( &args->IAccountsSettingsPaneCommandsRequestedEventArgs_iface );
     }
     for (i = 0; i < count; i++) release_object( handlers[i] );

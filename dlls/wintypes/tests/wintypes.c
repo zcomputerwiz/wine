@@ -1691,6 +1691,137 @@ done:
 }
 
 /* GetMany writes at most items_size pairs and moves on; a NULL value is a value; Split's views hold disjoint keys */
+/* a value whose last Release uses the map it was in */
+struct reentrant_value
+{
+    IInspectable IInspectable_iface;
+    LONG ref;
+    IMap_HSTRING_IInspectable *map;
+    HSTRING key;
+    HRESULT lookup_hr;
+    BOOL destroyed;
+};
+
+static struct reentrant_value *reentrant_value_from_IInspectable( IInspectable *iface )
+{
+    return CONTAINING_RECORD( iface, struct reentrant_value, IInspectable_iface );
+}
+
+static HRESULT WINAPI reentrant_value_QueryInterface( IInspectable *iface, REFIID iid, void **out )
+{
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ))
+    {
+        IInspectable_AddRef( (*out = iface) );
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI reentrant_value_AddRef( IInspectable *iface )
+{
+    return InterlockedIncrement( &reentrant_value_from_IInspectable( iface )->ref );
+}
+
+static ULONG WINAPI reentrant_value_Release( IInspectable *iface )
+{
+    struct reentrant_value *impl = reentrant_value_from_IInspectable( iface );
+    ULONG ref = InterlockedDecrement( &impl->ref );
+    IInspectable *got = NULL;
+
+    if (!ref)
+    {
+        impl->lookup_hr = IMap_HSTRING_IInspectable_Lookup( impl->map, impl->key, &got );
+        if (got) IInspectable_Release( got );
+        impl->destroyed = TRUE;
+    }
+    return ref;
+}
+
+static HRESULT WINAPI reentrant_value_GetIids( IInspectable *iface, ULONG *count, IID **iids )
+{
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI reentrant_value_GetRuntimeClassName( IInspectable *iface, HSTRING *name )
+{
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI reentrant_value_GetTrustLevel( IInspectable *iface, TrustLevel *level )
+{
+    return E_NOTIMPL;
+}
+
+static const IInspectableVtbl reentrant_value_vtbl =
+{
+    reentrant_value_QueryInterface,
+    reentrant_value_AddRef,
+    reentrant_value_Release,
+    reentrant_value_GetIids,
+    reentrant_value_GetRuntimeClassName,
+    reentrant_value_GetTrustLevel,
+};
+
+struct reentrant_params
+{
+    IMap_HSTRING_IInspectable *map;
+    HSTRING key;
+    int step;               /* 0 replaced by Insert, 1 Remove, 2 Clear */
+    struct reentrant_value value;
+};
+
+static DWORD WINAPI reentrant_thread( void *arg )
+{
+    struct reentrant_params *params = arg;
+    boolean replaced;
+
+    params->value.IInspectable_iface.lpVtbl = &reentrant_value_vtbl;
+    params->value.ref = 1;
+    params->value.map = params->map;
+    params->value.key = params->key;
+    params->value.lookup_hr = 0xdeadbeef;
+    IMap_HSTRING_IInspectable_Insert( params->map, params->key, &params->value.IInspectable_iface, &replaced );
+    IInspectable_Release( &params->value.IInspectable_iface );
+
+    if (params->step == 0) IMap_HSTRING_IInspectable_Insert( params->map, params->key, NULL, &replaced );
+    else if (params->step == 1) IMap_HSTRING_IInspectable_Remove( params->map, params->key );
+    else IMap_HSTRING_IInspectable_Clear( params->map );
+    return 0;
+}
+
+/* the map lets go of a value outside its lock, with the map consistent again (B190) */
+static void test_map_reentrant_release( IMap_HSTRING_IInspectable *map )
+{
+    static const HRESULT expect[] = { S_OK, E_BOUNDS, E_BOUNDS };
+    struct reentrant_params params;
+    HANDLE thread;
+    DWORD ret;
+
+    WindowsCreateString( L"reentrant", 9, &params.key );
+    params.map = map;
+    for (params.step = 0; params.step < 3; params.step++)
+    {
+        winetest_push_context( "step %d", params.step );
+        memset( &params.value, 0, sizeof(params.value) );
+        thread = CreateThread( NULL, 0, reentrant_thread, &params, 0, NULL );
+        ret = WaitForSingleObject( thread, 5000 );
+        ok( ret == WAIT_OBJECT_0, "the map deadlocked in the value's destructor, ret %lu.\n", ret );
+        if (ret != WAIT_OBJECT_0)
+        {
+            /* the thread holds the map's lock: leave both */
+            winetest_pop_context();
+            return;
+        }
+        CloseHandle( thread );
+        ok( params.value.destroyed, "the value was not released.\n" );
+        ok( params.value.lookup_hr == expect[params.step], "got %#lx.\n", params.value.lookup_hr );
+        winetest_pop_context();
+    }
+    IMap_HSTRING_IInspectable_Clear( map );
+    WindowsDeleteString( params.key );
+}
+
 static void test_map_iteration(void)
 {
     static const WCHAR *class_name = RuntimeClass_Windows_Foundation_Collections_PropertySet;
@@ -1778,6 +1909,8 @@ static void test_map_iteration(void)
     if (first) IMapView_HSTRING_IInspectable_Release( first );
     if (second) IMapView_HSTRING_IInspectable_Release( second );
     IMapView_HSTRING_IInspectable_Release( view );
+
+    test_map_reentrant_release( map );
 
     for (i = 0; i < 3; ++i) WindowsDeleteString( keys[i] );
     IMap_HSTRING_IInspectable_Release( map );

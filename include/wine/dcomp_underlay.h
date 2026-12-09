@@ -18,6 +18,11 @@ static const WCHAR wine_dcomp_repaint_sinkW[] =
         {'_','_','w','i','n','e','_','d','c','o','m','p','_','r','e','p','a','i','n','t','_','s','i','n','k',0};
 #define WINE_DCOMP_REPAINT_SINK_PROP wine_dcomp_repaint_sinkW
 #define WM_WINE_DCOMP_REPAINT (WM_USER + 0x103)
+/* Set by dxgi on a repaint sink while that sink's thread repaints (the value is the thread id): the window surface flush
+ * the repaint itself causes on that thread does not ask the sink for another repaint. */
+static const WCHAR wine_dcomp_repaintingW[] =
+        {'_','_','w','i','n','e','_','d','c','o','m','p','_','r','e','p','a','i','n','t','i','n','g',0};
+#define WINE_DCOMP_REPAINTING_PROP wine_dcomp_repaintingW
 
 /* The composition input sink (NtCreateCompositionInputSink) whose visual a window's target shows: dcomp sets it at Commit on the
  * window of its own process and removes it when no such visual is shown; win32u diverts that window's mouse input to the sink's

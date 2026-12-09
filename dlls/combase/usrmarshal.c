@@ -1132,6 +1132,7 @@ void __RPC_USER HSTRING_UserFree(ULONG *flags, HSTRING *str)
 {
     TRACE("%s, %s.\n", debugstr_user_flags(flags), debugstr_hstring(*str));
 
-    if (LOWORD(*flags) == MSHCTX_INPROC)
-        WindowsDeleteString(*str);
+    /* the unmarshaled string is owned in every context: the reference INPROC passed along, or the string LOCAL made
+     * (which leaked, B197) */
+    WindowsDeleteString(*str);
 }
