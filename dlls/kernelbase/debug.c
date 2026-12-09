@@ -375,9 +375,10 @@ static void trace_fail_fast( const EXCEPTION_RECORD *record )
     if (!WARN_ON(seh) || !record) return;
     __TRY
     {
-        WARN( "code %#lx flags %#lx address %p (%s), %lu parameters\n", record->ExceptionCode,
-              record->ExceptionFlags, record->ExceptionAddress, fail_fast_module( record->ExceptionAddress ),
-              record->NumberParameters );
+        WARN( "code %#lx flags %#lx address %p (%s), %lu parameters, last error %lu, last status %#lx\n",
+              record->ExceptionCode, record->ExceptionFlags, record->ExceptionAddress,
+              fail_fast_module( record->ExceptionAddress ), record->NumberParameters,
+              NtCurrentTeb()->LastErrorValue, NtCurrentTeb()->LastStatusValue );
         for (i = 0; i < record->NumberParameters && i < EXCEPTION_MAXIMUM_PARAMETERS; i++)
             WARN( "  parameter %lu: %#Ix\n", i, record->ExceptionInformation[i] );
         if (record->ExceptionCode == STATUS_STOWED_EXCEPTION && record->NumberParameters >= 2)
