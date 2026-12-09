@@ -340,6 +340,74 @@ __ASM_STDCALL_IMPORT(RaiseException,16)
 __ASM_GLOBAL_IMPORT(RaiseException)
 #endif
 
+/* the public layout of a stowed exception (STOWED_EXCEPTION_INFORMATION_V1/V2, signatures 'SE01'/'SE02') */
+struct stowed_exception
+{
+    ULONG size;
+    ULONG signature;
+    HRESULT result;
+    DWORD form_and_thread;      /* ExceptionForm:2 (1 address and stack, 2 error text), ThreadId:30 */
+    union
+    {
+        struct { void *address; ULONG word_size; ULONG words; void *stack; } trace;
+        const WCHAR *text;
+    };
+};
+
+static const char *fail_fast_module( const void *address )
+{
+    WCHAR name[MAX_PATH];
+    HMODULE module;
+    const WCHAR *base;
+
+    if (!GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                             address, &module ) || !GetModuleFileNameW( module, name, ARRAY_SIZE(name) ))
+        return "?";
+    base = wcsrchr( name, '\\' );
+    return wine_dbg_sprintf( "%s+%#Ix", debugstr_w( base ? base + 1 : name ), (char *)address - (char *)module );
+}
+
+/* What a fail-fast reports: its record and, for a stowed exception (WinRT and WIL), each stowed HRESULT. */
+static void trace_fail_fast( const EXCEPTION_RECORD *record )
+{
+    ULONG i;
+
+    if (!WARN_ON(seh) || !record) return;
+    __TRY
+    {
+        WARN( "code %#lx flags %#lx address %p (%s), %lu parameters\n", record->ExceptionCode,
+              record->ExceptionFlags, record->ExceptionAddress, fail_fast_module( record->ExceptionAddress ),
+              record->NumberParameters );
+        for (i = 0; i < record->NumberParameters && i < EXCEPTION_MAXIMUM_PARAMETERS; i++)
+            WARN( "  parameter %lu: %#Ix\n", i, record->ExceptionInformation[i] );
+        if (record->ExceptionCode == STATUS_STOWED_EXCEPTION && record->NumberParameters >= 2)
+        {
+            struct stowed_exception **stowed = (struct stowed_exception **)record->ExceptionInformation[0];
+            ULONG count = min( record->ExceptionInformation[1], 8 );
+
+            for (i = 0; i < count; i++)
+            {
+                const struct stowed_exception *info = stowed[i];
+                unsigned int form = info->form_and_thread & 3;
+
+                WARN( "  stowed %lu: signature %.4s, HRESULT %#lx, form %u, thread %#lx", i,
+                      (const char *)&info->signature, info->result, form, info->form_and_thread >> 2 );
+                if (form == 1)
+                    WARN( "  at %p (%s)\n", info->trace.address, fail_fast_module( info->trace.address ) );
+                else if (form == 2)
+                    WARN( "  %s\n", debugstr_wn( info->text, 200 ) );
+                else
+                    WARN( "\n" );
+            }
+        }
+    }
+    __EXCEPT_PAGE_FAULT
+    {
+        WARN( "fault reading the record\n" );
+    }
+    __ENDTRY
+}
+
 /*******************************************************************
  *           RaiseFailFastException  (kernelbase.@)
  */
@@ -349,6 +417,7 @@ void WINAPI DECLSPEC_HOTPATCH RaiseFailFastException( EXCEPTION_RECORD *record, 
     CONTEXT ctx;
 
     WARN( "(%p, %p, %lx)\n", record, context, flags );
+    trace_fail_fast( record );
 
     if (flags & FAIL_FAST_NO_HARD_ERROR_DLG)
         TerminateProcess( GetCurrentProcess(), STATUS_FAIL_FAST_EXCEPTION );
