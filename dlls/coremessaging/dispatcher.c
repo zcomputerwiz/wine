@@ -77,6 +77,10 @@ struct dispatcher_queue
     BOOL shutdown_posted;        /* a shutdown has been requested */
     BOOL closed;                 /* no new work is accepted */
     BOOL finished;               /* the shutdown is done, the window is gone */
+    struct list *raising;        /* the ShutdownCompleted handlers not called yet, while they are raised */
+    DWORD raising_thread;        /* the thread calling them, without the lock */
+    EventRegistrationToken invoking; /* the handler being called */
+    CONDITION_VARIABLE raised;   /* woken when it returned and was released */
     IAsyncAction *shutdown_op;
     struct shutdown_waiter *waiter;
 };
@@ -366,12 +370,15 @@ static void timer_apply( struct dispatcher_queue_timer *timer );
 static void queue_run_shutdown( struct dispatcher_queue *queue )
 {
     IDispatcherQueue *iface = &queue->IDispatcherQueue_iface;
-    struct event_handler *handler, *next_handler;
+    struct event_handler *handler;
+    struct list *head;
     struct dispatcher_queue_timer *timer, *next;
     struct shutdown_starting_args *args;
     struct list completed;
     IUnknown **handlers;
     UINT i, count;
+    HWND hwnd;
+    MSG msg;
 
     if (queue->finished) return;
     TRACE( "queue %p.\n", queue );
@@ -424,28 +431,55 @@ static void queue_run_shutdown( struct dispatcher_queue *queue )
         }
     }
 
-    /* ShutdownCompleted is raised once: the handlers leave the list and are called and released under the lock,
-     * so that a remove_ShutdownCompleted from another thread returns only once the queue let go of them */
+    /* ShutdownCompleted is raised once: the handlers leave the list and are called and released one by one without the
+     * lock (a handler that waits for another thread using the queue would deadlock under it, B196). A
+     * remove_ShutdownCompleted meanwhile takes a handler not called yet off the list, and waits for the one being
+     * called, so that it returns only once the queue let go of it. */
     EnterCriticalSection( &queue->cs );
     list_init( &completed );
     list_move_tail( &completed, &queue->completed_handlers );
-    LIST_FOR_EACH_ENTRY_SAFE( handler, next_handler, &completed, struct event_handler, entry )
+    queue->raising = &completed;
+    queue->raising_thread = GetCurrentThreadId();
+    while ((head = list_head( &completed )))
     {
+        handler = LIST_ENTRY( head, struct event_handler, entry );
         list_remove( &handler->entry );
+        queue->invoking = handler->token;
+        LeaveCriticalSection( &queue->cs );
         ITypedEventHandler_DispatcherQueue_IInspectable_Invoke( (ITypedEventHandler_DispatcherQueue_IInspectable *)handler->handler, iface, NULL );
         IUnknown_Release( handler->handler );
         free( handler );
+        EnterCriticalSection( &queue->cs );
+        queue->invoking.value = 0;
+        WakeAllConditionVariable( &queue->raised );
     }
+    queue->raising = NULL;
+    queue->raising_thread = 0;
     event_handlers_clear( &queue->starting_handlers );
     event_handlers_clear( &queue->completed_handlers );
     queue->finished = TRUE;
     LeaveCriticalSection( &queue->cs );
 
     if (queue_get_current() == queue) TlsSetValue( queue_tls, NULL );
-    SetWindowLongPtrW( queue->hwnd, GWLP_USERDATA, 0 );
-    DestroyWindow( queue->hwnd );
+    /* nothing is posted to the window once it is taken away under the lock; the messages still queued carry
+     * references, which DestroyWindow would drop with them (B197) */
+    EnterCriticalSection( &queue->cs );
+    hwnd = queue->hwnd;
     queue->hwnd = NULL;
+    LeaveCriticalSection( &queue->cs );
+    SetWindowLongPtrW( hwnd, GWLP_USERDATA, 0 );
+    /* a dropped reference may be the last but the caller's: the queue lives until the end */
+    IDispatcherQueue_AddRef( iface );
+    while (PeekMessageW( &msg, hwnd, WM_DQ_SHUTDOWN, WM_DQ_TIMER, PM_REMOVE ))
+    {
+        if (msg.message == WM_DQ_SHUTDOWN)
+            IDispatcherQueue_Release( &((struct dispatcher_queue *)msg.lParam)->IDispatcherQueue_iface );
+        else
+            IDispatcherQueueTimer_Release( &((struct dispatcher_queue_timer *)msg.lParam)->IDispatcherQueueTimer_iface );
+    }
+    DestroyWindow( hwnd );
     if (queue->dedicated) PostQuitMessage( 0 );
+    IDispatcherQueue_Release( iface );
 }
 
 static void timer_fire( struct dispatcher_queue *queue, UINT_PTR id )
@@ -717,7 +751,34 @@ static HRESULT WINAPI dispatcher_queue_remove_ShutdownCompleted( IDispatcherQueu
 
     TRACE( "iface %p, token %#I64x.\n", iface, token.value );
 
-    return event_handlers_remove( impl, &impl->completed_handlers, token );
+    event_handlers_remove( impl, &impl->completed_handlers, token );
+
+    /* while ShutdownCompleted is raised: a handler not called yet is not called, and the one being called is waited for,
+     * except on the raising thread (a handler may remove itself) */
+    EnterCriticalSection( &impl->cs );
+    if (impl->raising)
+    {
+        struct event_handler *entry, *found = NULL;
+
+        LIST_FOR_EACH_ENTRY( entry, impl->raising, struct event_handler, entry )
+        {
+            if (entry->token.value != token.value) continue;
+            list_remove( &entry->entry );
+            found = entry;
+            break;
+        }
+        if (found)
+        {
+            LeaveCriticalSection( &impl->cs );
+            IUnknown_Release( found->handler );
+            free( found );
+            return S_OK;
+        }
+        while (impl->invoking.value == token.value && token.value && impl->raising_thread != GetCurrentThreadId())
+            SleepConditionVariableCS( &impl->raised, &impl->cs, INFINITE );
+    }
+    LeaveCriticalSection( &impl->cs );
+    return S_OK;
 }
 
 static const struct IDispatcherQueueVtbl dispatcher_queue_vtbl =
@@ -789,6 +850,7 @@ static HRESULT queue_create_current( BOOL dedicated, struct dispatcher_queue **o
     impl->thread_id = GetCurrentThreadId();
     impl->dedicated = dedicated;
     InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
+    InitializeConditionVariable( &impl->raised );
     impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": dispatcher_queue.cs");
 
     if (!(impl->hwnd = CreateWindowExW( 0, queue_class_name, NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL,
@@ -892,12 +954,19 @@ HRESULT dispatcher_queue_create( DISPATCHERQUEUE_THREAD_TYPE type, DISPATCHERQUE
 
 static HRESULT queue_post_shutdown( struct dispatcher_queue *queue )
 {
+    DWORD error = 0;
+    BOOL posted;
+
     IDispatcherQueue_AddRef( &queue->IDispatcherQueue_iface );
-    if (!PostMessageW( queue->hwnd, WM_DQ_SHUTDOWN, 0, (LPARAM)queue ))
+    EnterCriticalSection( &queue->cs );
+    if (!(posted = queue->hwnd && PostMessageW( queue->hwnd, WM_DQ_SHUTDOWN, 0, (LPARAM)queue )))
+        error = queue->hwnd ? GetLastError() : ERROR_INVALID_WINDOW_HANDLE;
+    LeaveCriticalSection( &queue->cs );
+    if (!posted)
     {
-        ERR( "failed to post the shutdown of queue %p, error %lu.\n", queue, GetLastError() );
+        ERR( "failed to post the shutdown of queue %p, error %lu.\n", queue, error );
         IDispatcherQueue_Release( &queue->IDispatcherQueue_iface );
-        return HRESULT_FROM_WIN32( GetLastError() );
+        return HRESULT_FROM_WIN32( error );
     }
     return S_OK;
 }
@@ -1008,8 +1077,10 @@ static void timer_update( struct dispatcher_queue_timer *timer )
         return;
     }
     IDispatcherQueueTimer_AddRef( &timer->IDispatcherQueueTimer_iface );
-    if (!queue->hwnd || !PostMessageW( queue->hwnd, WM_DQ_TIMER, 0, (LPARAM)timer ))
-        IDispatcherQueueTimer_Release( &timer->IDispatcherQueueTimer_iface );
+    EnterCriticalSection( &queue->cs );
+    if (queue->hwnd && PostMessageW( queue->hwnd, WM_DQ_TIMER, 0, (LPARAM)timer )) timer = NULL;
+    LeaveCriticalSection( &queue->cs );
+    if (timer) IDispatcherQueueTimer_Release( &timer->IDispatcherQueueTimer_iface );
 }
 
 static HRESULT WINAPI timer_QueryInterface( IDispatcherQueueTimer *iface, REFIID iid, void **out )

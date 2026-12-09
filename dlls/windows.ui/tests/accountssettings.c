@@ -312,7 +312,7 @@ static void test_AccountsSettingsPane(void)
     IAsyncAction_Release( action );
     ok( handler.invoked == 4, "handler invoked %ld times.\n", handler.invoked );
 
-    /* a deferral holds the pane back until it is complete */
+    /* a deferral holds the pane back until it is complete; with no pane drawn the call does not wait for it */
     handler.defer = TRUE;
     hr = IAccountsSettingsPaneStatics2_ShowAddAccountAsync( statics2, &action );
     ok( hr == S_OK, "got hr %#lx.\n", hr );

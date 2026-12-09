@@ -1302,8 +1302,11 @@ HRESULT ensure_mta(void)
 
     if (FAILED(hr = com_get_tlsdata(&data)))
         return hr;
-    if ((apt = data->apt) && (data->implicit_mta_cookie || apt->multi_threaded))
+    /* one implicit reference per thread: a thread without an apartment of its own (the MTA exists) kept taking another
+     * on each call, and only the last cookie was released (B197) */
+    if (data->implicit_mta_cookie || ((apt = data->apt) && apt->multi_threaded))
         return S_OK;
+    apt = data->apt;
 
     EnterCriticalSection(&apt_cs);
     if (apt || mta)

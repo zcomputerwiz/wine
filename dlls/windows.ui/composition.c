@@ -1207,6 +1207,7 @@ static HRESULT WINAPI compositor_GetTrustLevel( ICompositor *iface, TrustLevel *
     static HRESULT WINAPI compositor_##name( ICompositor *iface, __VA_ARGS__ )           \
     {                                                                                    \
         FIXME( "iface %p stub!\n", iface );                                             \
+        if (result) *result = NULL;                                                      \
         return E_NOTIMPL;                                                                \
     }
 

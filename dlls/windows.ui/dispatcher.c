@@ -260,6 +260,7 @@ static HRESULT WINAPI async_get_Completed( IAsyncAction *iface, IAsyncActionComp
     struct async_action *impl = impl_from_IAsyncAction( iface );
     HRESULT hr = S_OK;
 
+    *handler = NULL;
     EnterCriticalSection( &impl->cs );
     if (impl->status == ASYNC_CLOSED) hr = E_ILLEGAL_METHOD_CALL;
     else if ((*handler = impl->handler)) IAsyncActionCompletedHandler_AddRef( *handler );
@@ -332,6 +333,7 @@ static HRESULT WINAPI async_info_get_Id( IAsyncInfo *iface, UINT32 *id )
     struct async_action *impl = impl_from_IAsyncInfo( iface );
     HRESULT hr = S_OK;
 
+    *id = 0;
     EnterCriticalSection( &impl->cs );
     if (impl->status == ASYNC_CLOSED) hr = E_ILLEGAL_METHOD_CALL;
     else *id = impl->id;
@@ -344,6 +346,7 @@ static HRESULT WINAPI async_info_get_Status( IAsyncInfo *iface, AsyncStatus *sta
     struct async_action *impl = impl_from_IAsyncInfo( iface );
     HRESULT hr = S_OK;
 
+    *status = Started;
     EnterCriticalSection( &impl->cs );
     if (impl->status == ASYNC_CLOSED) hr = E_ILLEGAL_METHOD_CALL;
     else *status = impl->status;

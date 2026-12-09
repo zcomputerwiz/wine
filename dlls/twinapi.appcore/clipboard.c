@@ -40,22 +40,14 @@ static struct list event_lists[EVENT_COUNT] =
     LIST_INIT( event_lists[0] ), LIST_INIT( event_lists[1] ), LIST_INIT( event_lists[2] ), LIST_INIT( event_lists[3] ),
 };
 
-/* only one thread at a time opens the clipboard */
-static CRITICAL_SECTION access_cs;
-static CRITICAL_SECTION_DEBUG access_cs_debug =
-{
-    0, 0, &access_cs,
-    { &access_cs_debug.ProcessLocksList, &access_cs_debug.ProcessLocksList },
-      0, 0, { (DWORD_PTR)(__FILE__ ": access_cs") }
-};
-static CRITICAL_SECTION access_cs = { &access_cs_debug, -1, 0, 0, 0, 0 };
-
-/* the clipboard may be held by another program for a moment */
+/* The clipboard may be held by another program or thread for a moment; opening it is what lets one thread at a time in.
+ * No lock of ours is held while it is open: GetClipboardData and EmptyClipboard send messages to the clipboard owner,
+ * which may be a window of a thread here waiting for such a lock (B196). */
 static BOOL open_clipboard(void)
 {
     int i;
 
-    for (i = 0; i < 20; i++)
+    for (i = 0; i < 50; i++)
     {
         if (OpenClipboard( NULL )) return TRUE;
         Sleep( 10 );
@@ -136,7 +128,6 @@ static HRESULT clipboard_set( IDataPackageView *view )
         GlobalUnlock( html_mem );
     }
 
-    EnterCriticalSection( &access_cs );
     if (!open_clipboard()) hr = HRESULT_FROM_WIN32( GetLastError() );
     else
     {
@@ -145,7 +136,6 @@ static HRESULT clipboard_set( IDataPackageView *view )
         if (html_mem && SetClipboardData( html_format(), html_mem )) html_mem = NULL;
         CloseClipboard();
     }
-    LeaveCriticalSection( &access_cs );
 
 done:
     if (text_mem) GlobalFree( text_mem );
@@ -164,7 +154,6 @@ static HRESULT clipboard_get( IDataPackageView **view )
 
     if (FAILED( hr = data_store_create( &store ) )) return hr;
 
-    EnterCriticalSection( &access_cs );
     if (open_clipboard())
     {
         if ((data = GetClipboardData( CF_UNICODETEXT )))
@@ -205,7 +194,6 @@ static HRESULT clipboard_get( IDataPackageView **view )
         CloseClipboard();
     }
     else WARN( "the clipboard is not available, error %lu.\n", GetLastError() );
-    LeaveCriticalSection( &access_cs );
 
     hr = data_package_view_create( store, view );
     data_store_release( store );
@@ -216,14 +204,12 @@ static HRESULT clipboard_clear(void)
 {
     HRESULT hr = S_OK;
 
-    EnterCriticalSection( &access_cs );
     if (!open_clipboard()) hr = HRESULT_FROM_WIN32( GetLastError() );
     else
     {
         EmptyClipboard();
         CloseClipboard();
     }
-    LeaveCriticalSection( &access_cs );
     return hr;
 }
 

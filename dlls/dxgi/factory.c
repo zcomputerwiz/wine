@@ -501,21 +501,32 @@ void dcomp_swapchain_clear_target(struct d3d11_swapchain *swapchain)
     wined3d_mutex_unlock();
 }
 
+static void dcomp_drop_repaints(HWND hwnd)
+{
+    unsigned int count;
+    MSG pending;
+
+    for (count = 0; count < 64; ++count)
+        if (!PeekMessageW(&pending, hwnd, WM_WINE_DCOMP_REPAINT, WM_WINE_DCOMP_REPAINT, PM_REMOVE)) break;
+}
+
+/* Coalesces a bounded burst, then renders the current retained state, never a stale target or a caller-owned packet.
+ * The repaint flushes the target's window surface, and that flush asks the same sink for a repaint again: the requests
+ * queued while it ran are dropped, as the repaint drew the state they ask for (else it retriggers itself, B197). */
+static void dcomp_handle_repaint(HWND hwnd)
+{
+    dcomp_drop_repaints(hwnd);
+    dcomp_swapchain_repaint(hwnd);
+    dcomp_drop_repaints(hwnd);
+}
+
 static LRESULT CALLBACK dcomp_swapchain_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
 {
     switch (msg)
     {
         case WM_WINE_DCOMP_REPAINT:
-        {
-            MSG pending;
-            unsigned int count;
-            /* Coalesce a bounded burst, then render current retained state,
-             * never a stale target or a caller-owned packet. */
-            for (count = 0; count < 64; ++count)
-                if (!PeekMessageW(&pending, hwnd, WM_WINE_DCOMP_REPAINT, WM_WINE_DCOMP_REPAINT, PM_REMOVE)) break;
-            dcomp_swapchain_repaint(hwnd);
+            dcomp_handle_repaint(hwnd);
             return 0;
-        }
         case WM_ERASEBKGND:
             return 1;
         case WM_NCHITTEST:
@@ -571,12 +582,7 @@ static LRESULT CALLBACK dcomp_sink_wndproc(HWND hwnd, UINT msg, WPARAM wparam, L
 {
     if (msg == WM_WINE_DCOMP_REPAINT)
     {
-        MSG pending;
-        unsigned int count;
-
-        for (count = 0; count < 64; ++count)
-            if (!PeekMessageW(&pending, hwnd, WM_WINE_DCOMP_REPAINT, WM_WINE_DCOMP_REPAINT, PM_REMOVE)) break;
-        dcomp_swapchain_repaint(hwnd);
+        dcomp_handle_repaint(hwnd);
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wparam, lparam);

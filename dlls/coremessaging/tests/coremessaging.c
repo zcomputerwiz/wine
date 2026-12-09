@@ -914,6 +914,104 @@ static void test_GetDispatcherQueueForCurrentThread(void)
     IDispatcherQueueController_Release( controller );
 }
 
+/* a ShutdownCompleted handler that waits for another thread using the queue */
+struct waiting_completed_handler
+{
+    ITypedEventHandler_DispatcherQueue_IInspectable ITypedEventHandler_DispatcherQueue_IInspectable_iface;
+    LONG ref;
+    HANDLE done;
+    DWORD wait_result;
+};
+
+static HRESULT WINAPI waiting_completed_QueryInterface( ITypedEventHandler_DispatcherQueue_IInspectable *iface, REFIID iid, void **out )
+{
+    return typed_event_handler_dispatcher_queue_QueryInterface( iface, iid, out );
+}
+
+static ULONG WINAPI waiting_completed_AddRef( ITypedEventHandler_DispatcherQueue_IInspectable *iface )
+{
+    return InterlockedIncrement( &CONTAINING_RECORD( iface, struct waiting_completed_handler,
+                                                     ITypedEventHandler_DispatcherQueue_IInspectable_iface )->ref );
+}
+
+static ULONG WINAPI waiting_completed_Release( ITypedEventHandler_DispatcherQueue_IInspectable *iface )
+{
+    return InterlockedDecrement( &CONTAINING_RECORD( iface, struct waiting_completed_handler,
+                                                     ITypedEventHandler_DispatcherQueue_IInspectable_iface )->ref );
+}
+
+static DWORD WINAPI use_queue_thread( void *arg )
+{
+    IDispatcherQueue *queue = arg;
+    ITypedEventHandler_DispatcherQueue_IInspectable *handler;
+    EventRegistrationToken token;
+
+    if (SUCCEEDED(create_typed_event_handler_dispatcher_queue( &handler )))
+    {
+        if (SUCCEEDED(IDispatcherQueue_add_ShutdownCompleted( queue, handler, &token )))
+            IDispatcherQueue_remove_ShutdownCompleted( queue, token );
+        ITypedEventHandler_DispatcherQueue_IInspectable_Release( handler );
+    }
+    return 0;
+}
+
+static HRESULT WINAPI waiting_completed_Invoke( ITypedEventHandler_DispatcherQueue_IInspectable *iface, IDispatcherQueue *queue, IInspectable *args )
+{
+    struct waiting_completed_handler *impl = CONTAINING_RECORD( iface, struct waiting_completed_handler,
+                                                                ITypedEventHandler_DispatcherQueue_IInspectable_iface );
+    HANDLE thread = CreateThread( NULL, 0, use_queue_thread, queue, 0, NULL );
+
+    impl->wait_result = WaitForSingleObject( thread, 3000 );
+    CloseHandle( thread );
+    SetEvent( impl->done );
+    return S_OK;
+}
+
+static const ITypedEventHandler_DispatcherQueue_IInspectableVtbl waiting_completed_vtbl =
+{
+    waiting_completed_QueryInterface,
+    waiting_completed_AddRef,
+    waiting_completed_Release,
+    waiting_completed_Invoke,
+};
+
+/* the ShutdownCompleted handlers are called without the queue's lock (B196) */
+static void test_shutdown_completed_handler_waits(void)
+{
+    /* Windows refuses a dedicated thread without COM (E_INVALIDARG) */
+    struct DispatcherQueueOptions options = { sizeof(options), DQTYPE_THREAD_DEDICATED, DQTAT_COM_STA };
+    struct waiting_completed_handler handler = { { &waiting_completed_vtbl }, 1 };
+    IDispatcherQueueController *controller;
+    EventRegistrationToken token;
+    IDispatcherQueue *queue;
+    IAsyncAction *operation;
+    unsigned int i;
+    HRESULT hr;
+
+    hr = CreateDispatcherQueueController( options, &controller );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = IDispatcherQueueController_get_DispatcherQueue( controller, &queue );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    handler.done = CreateEventW( NULL, TRUE, FALSE, NULL );
+    handler.wait_result = 0xdeadbeef;
+    hr = IDispatcherQueue_add_ShutdownCompleted( queue, &handler.ITypedEventHandler_DispatcherQueue_IInspectable_iface, &token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+
+    hr = IDispatcherQueueController_ShutdownQueueAsync( controller, &operation );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( !WaitForSingleObject( handler.done, 10000 ), "ShutdownCompleted was not raised.\n" );
+    ok( handler.wait_result == WAIT_OBJECT_0, "the other thread could not use the queue, wait %lu.\n", handler.wait_result );
+
+    if (SUCCEEDED(hr)) IAsyncAction_Release( operation );
+    IDispatcherQueue_Release( queue );
+    IDispatcherQueueController_Release( controller );
+    /* the queue lets go of the handler right after calling it, on its own thread */
+    for (i = 0; i < 100 && handler.ref != 1; i++) Sleep( 10 );
+    ok( handler.ref == 1, "got ref %ld.\n", handler.ref );
+    CloseHandle( handler.done );
+}
+
 START_TEST(coremessaging)
 {
     HRESULT hr;
@@ -926,6 +1024,7 @@ START_TEST(coremessaging)
     test_DispatcherQueueController_Statics();
     test_DispatcherQueue_Statics();
     test_GetDispatcherQueueForCurrentThread();
+    test_shutdown_completed_handler_waits();
 
     RoUninitialize();
 }

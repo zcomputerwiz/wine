@@ -340,7 +340,14 @@ HRESULT WINAPI DllGetClassObject(REFCLSID clsid, REFIID riid, void **out)
 
 HRESULT WINAPI DllGetActivationFactory(HSTRING classid, IActivationFactory **factory)
 {
+    const WCHAR *name = WindowsGetStringRawBuffer(classid, NULL);
+
     TRACE("classid %s, factory %p.\n", debugstr_hstring(classid), factory);
+
+    /* the only class of the module (B197: any class was answered with its factory) */
+    *factory = NULL;
+    if (wcscmp(name, RuntimeClass_Windows_ApplicationModel_DataTransfer_DragDrop_Core_CoreDragDropManager))
+        return CLASS_E_CLASSNOTAVAILABLE;
     *factory = &dataexchange.IActivationFactory_iface;
     IUnknown_AddRef(*factory);
     return S_OK;
