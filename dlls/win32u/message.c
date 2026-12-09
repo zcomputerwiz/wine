@@ -2690,8 +2690,21 @@ static void check_pointer_hover_leave( HWND hwnd )
         if (hwnd == thread_info->pointer_hover_window) thread_info->pointer_hover_window = NULL;
         return;
     }
-    if (thread_info->pointer_delegate) return;   /* a diverted button is down: its up ends it (B225) */
+    if (thread_info->pointer_delegate)
+    {
+        /* while a diverted button is down the delegate keeps the pointer; a press released over another thread's window
+         * leaves a stale delegate that only this thread's next move or press drops (B225), so look at the buttons */
+        if ((NtUserGetAsyncKeyState( VK_LBUTTON ) | NtUserGetAsyncKeyState( VK_RBUTTON ) |
+             NtUserGetAsyncKeyState( VK_MBUTTON ) | NtUserGetAsyncKeyState( VK_XBUTTON1 ) |
+             NtUserGetAsyncKeyState( VK_XBUTTON2 )) & 0x8000)
+            return;
+        TRACE( "dropping the stale delegate %p\n", thread_info->pointer_delegate );
+        thread_info->pointer_delegate = NULL;
+    }
     NtUserGetCursorPos( &pos );
+    /* Without WM_NCHITTEST, a transparent (HTTRANSPARENT) window of this thread over another thread's window counts as this
+     * thread's, and an island hidden or moved away under a still pointer, with a window of this thread now under it, gets
+     * no move: in both cases the leave waits for the next move. */
     under = window_from_point( 0, pos, &hittest, FALSE );
     if (under && is_current_thread_window( under )) return;
     TRACE( "pointer is over %p (another thread's window or none): leave for delegate %p\n", under, hovered );
