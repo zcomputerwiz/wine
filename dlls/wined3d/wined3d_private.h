@@ -494,6 +494,8 @@ struct wined3d_settings
     bool check_float_constants;
     bool cb_access_map_w;
     bool ffp_hlsl;
+    /* WINE_D3D_CS_CLIENT_YIELD=1: threads waiting on the command stream yield in a loop instead of blocking. */
+    bool cs_client_yield;
 };
 
 extern struct wined3d_settings wined3d_settings;
@@ -3719,6 +3721,8 @@ struct wined3d_cs
 
     HANDLE event;
     LONG waiting_for_event;
+    /* Client threads blocked in wined3d_cs_wait_tail(); the CS wakes them when it advances a queue's tail. */
+    LONG client_waiters;
 };
 
 static inline void wined3d_device_context_lock(struct wined3d_device_context *context)
@@ -3868,6 +3872,20 @@ static inline void wined3d_pause(unsigned int *spin_count)
         NtDelayExecution(FALSE, &timeout);
 }
 
+void wined3d_cs_block_on_tail(const struct wined3d_cs *cs, const struct wined3d_cs_queue *queue, ULONG tail);
+
+/* A client thread waits for the CS to move "queue"'s tail away from "tail". The first WINED3D_PAUSE_SPIN_COUNT calls
+ * only spin, as wined3d_pause() does; after that the thread blocks on the tail's address until the CS advances it,
+ * instead of yielding in a loop. WINE_D3D_CS_CLIENT_YIELD=1 keeps the yield loop. */
+static inline void wined3d_cs_wait_tail(const struct wined3d_cs *cs, const struct wined3d_cs_queue *queue,
+        ULONG tail, unsigned int *spin_count)
+{
+    if (wined3d_settings.cs_client_yield)
+        wined3d_pause(spin_count);
+    else if (++*spin_count >= WINED3D_PAUSE_SPIN_COUNT)
+        wined3d_cs_block_on_tail(cs, queue, tail);
+}
+
 static inline BOOL wined3d_ge_wrap(ULONG x, ULONG y)
 {
     return (x - y) < UINT_MAX / 2;
@@ -3917,7 +3935,7 @@ static inline void wined3d_resource_wait_idle(const struct wined3d_resource *res
         if (!wined3d_ge_wrap(access_time, tail) && access_time != tail)
             break;
 
-        wined3d_pause(&spin_count);
+        wined3d_cs_wait_tail(cs, &cs->queue[WINED3D_CS_QUEUE_DEFAULT], tail, &spin_count);
     }
 }
 

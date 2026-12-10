@@ -497,6 +497,12 @@ static BOOL wined3d_dll_init(HINSTANCE hInstDLL)
     if (appkey) RegCloseKey( appkey );
     if (hkey) RegCloseKey( hkey );
 
+    if ((env = getenv( "WINE_D3D_CS_CLIENT_YIELD" )) && *env && *env != '0')
+    {
+        FIXME("WINE_D3D_CS_CLIENT_YIELD: threads waiting on the command stream yield instead of blocking.\n");
+        wined3d_settings.cs_client_yield = true;
+    }
+
     if (!getenv( "VKD3D_DEBUG" ))
     {
         if (TRACE_ON(vkd3d)) putenv( "VKD3D_DEBUG=trace" );
