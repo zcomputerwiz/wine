@@ -21,7 +21,6 @@
 
 #include "xmllite.h"
 #include "wine/list.h"
-#include "wine/experimental.h"
 
 WINE_DECLARE_DEBUG_CHANNEL(winediag);
 WINE_DEFAULT_DEBUG_CHANNEL(d2d);
@@ -528,7 +527,8 @@ static HRESULT STDMETHODCALLTYPE d2d_factory_CreateDrawingStateBlock(ID2D1Factor
     return S_OK;
 }
 
-/* WINE_EXPERIMENTAL=d2ddcspare: when the process creates its first factory, a thread-pool thread creates one D3D10.1
+/* The spare device (on by default; WINE_D2D_NO_DC_SPARE=1 turns it off, read until the spare is armed; it was
+ * WINE_EXPERIMENTAL=d2ddcspare before): when the process creates its first factory, a thread-pool thread creates one D3D10.1
  * device, the kind a factory creates for its DC, HWND and WIC render targets. The first such target of a factory
  * without a device takes it, so the device creation is off the application's thread: on llvmpipe
  * about 20 ms warm, 290-330 ms cold, when it includes the first GL initialisation and library loading. A target never waits for it: if it is not ready, the factory creates its device as before, and a later
@@ -584,12 +584,26 @@ static BOOL d2d_spare_process_has_window(void)
     return search.found;
 }
 
+/* WINE_D2D_NO_DC_SPARE set to anything but empty or "0" */
+static BOOL d2d_spare_disabled(void)
+{
+    char value[8];
+    DWORD len = GetEnvironmentVariableA("WINE_D2D_NO_DC_SPARE", value, ARRAY_SIZE(value));
+
+    return len && (len >= ARRAY_SIZE(value) || value[0] != '0');
+}
+
 static void d2d_spare_device_start(void)
 {
     HMODULE module;
 
-    if (ReadNoFence(&d2d_spare_started) || !__wine_experimental_enabled(L"d2ddcspare"))
+    if (ReadNoFence(&d2d_spare_started))
         return;
+    if (d2d_spare_disabled())
+    {
+        TRACE("WINE_D2D_NO_DC_SPARE: the spare device is off.\n");
+        return;
+    }
     if (!d2d_spare_process_has_window())
     {
         TRACE("No window in the process yet: the spare device is not armed.\n");
