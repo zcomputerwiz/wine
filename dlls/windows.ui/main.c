@@ -62,6 +62,9 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
     if (!wcscmp( buffer, RuntimeClass_Windows_UI_Core_CoreWindow ))
         IActivationFactory_QueryInterface( corewindow_factory, &IID_IActivationFactory, (void **)factory );
 
+    if (!wcscmp( buffer, RuntimeClass_Windows_UI_Core_CoreCursor ))
+        IActivationFactory_QueryInterface( corecursor_factory, &IID_IActivationFactory, (void **)factory );
+
     if (!wcscmp( buffer, RuntimeClass_Windows_UI_Core_SystemNavigationManager ))
         IActivationFactory_QueryInterface( systemnavigation_factory, &IID_IActivationFactory, (void **)factory );
 

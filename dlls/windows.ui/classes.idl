@@ -68,6 +68,7 @@ namespace WindowsUdk.Foundation.Metadata {
 }
 
 namespace Windows.UI.Core {
+    runtimeclass CoreCursor;
     runtimeclass CoreWindow;
     runtimeclass SystemNavigationManager;
 }
