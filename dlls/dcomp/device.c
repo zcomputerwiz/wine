@@ -3321,6 +3321,19 @@ static HRESULT STDMETHODCALLTYPE dcomp_visual_SetOffsetXAnimation(IDCompositionV
     return S_OK;
 }
 
+/* The method NAME: NAME_locked (same arguments) run under the device lock; IMPL_FROM maps the interface to an object
+ * with a device. */
+#define DCOMP_LOCKED_METHOD(name, impl_from, params, args) \
+    static HRESULT STDMETHODCALLTYPE name params \
+    { \
+        struct dcomp_device *device = impl_from(iface)->device; \
+        HRESULT hr; \
+        EnterCriticalSection(&device->cs); \
+        hr = name##_locked args; \
+        LeaveCriticalSection(&device->cs); \
+        return hr; \
+    }
+
 static HRESULT STDMETHODCALLTYPE dcomp_visual_SetOffsetX_locked(IDCompositionVisual2 *iface, float offset_x)
 {
     struct dcomp_visual *visual = impl_from_IDCompositionVisual2(iface);
@@ -3335,16 +3348,8 @@ static HRESULT STDMETHODCALLTYPE dcomp_visual_SetOffsetX_locked(IDCompositionVis
     return S_OK;
 }
 
-static HRESULT STDMETHODCALLTYPE dcomp_visual_SetOffsetX(IDCompositionVisual2 *iface, float offset_x)
-{
-    struct dcomp_device *device = impl_from_IDCompositionVisual2(iface)->device;
-    HRESULT hr;
-
-    EnterCriticalSection(&device->cs);
-    hr = dcomp_visual_SetOffsetX_locked(iface, offset_x);
-    LeaveCriticalSection(&device->cs);
-    return hr;
-}
+DCOMP_LOCKED_METHOD(dcomp_visual_SetOffsetX, impl_from_IDCompositionVisual2,
+        (IDCompositionVisual2 *iface, float offset_x), (iface, offset_x))
 
 static HRESULT STDMETHODCALLTYPE dcomp_visual_SetOffsetYAnimation(IDCompositionVisual2 *iface,
         IDCompositionAnimation *animation)
@@ -3383,16 +3388,8 @@ static HRESULT STDMETHODCALLTYPE dcomp_visual_SetOffsetY_locked(IDCompositionVis
     return S_OK;
 }
 
-static HRESULT STDMETHODCALLTYPE dcomp_visual_SetOffsetY(IDCompositionVisual2 *iface, float offset_y)
-{
-    struct dcomp_device *device = impl_from_IDCompositionVisual2(iface)->device;
-    HRESULT hr;
-
-    EnterCriticalSection(&device->cs);
-    hr = dcomp_visual_SetOffsetY_locked(iface, offset_y);
-    LeaveCriticalSection(&device->cs);
-    return hr;
-}
+DCOMP_LOCKED_METHOD(dcomp_visual_SetOffsetY, impl_from_IDCompositionVisual2,
+        (IDCompositionVisual2 *iface, float offset_y), (iface, offset_y))
 
 static HRESULT STDMETHODCALLTYPE dcomp_visual_SetTransformObject(IDCompositionVisual2 *iface,
         IDCompositionTransform *transform)
@@ -3453,17 +3450,8 @@ static HRESULT STDMETHODCALLTYPE dcomp_visual_SetTransform_locked(IDCompositionV
     return S_OK;
 }
 
-static HRESULT STDMETHODCALLTYPE dcomp_visual_SetTransform(IDCompositionVisual2 *iface,
-        const D2D_MATRIX_3X2_F *matrix)
-{
-    struct dcomp_device *device = impl_from_IDCompositionVisual2(iface)->device;
-    HRESULT hr;
-
-    EnterCriticalSection(&device->cs);
-    hr = dcomp_visual_SetTransform_locked(iface, matrix);
-    LeaveCriticalSection(&device->cs);
-    return hr;
-}
+DCOMP_LOCKED_METHOD(dcomp_visual_SetTransform, impl_from_IDCompositionVisual2,
+        (IDCompositionVisual2 *iface, const D2D_MATRIX_3X2_F *matrix), (iface, matrix))
 
 static HRESULT STDMETHODCALLTYPE dcomp_visual_SetTransformParent(IDCompositionVisual2 *iface,
         IDCompositionVisual *visual)
@@ -3514,17 +3502,8 @@ static HRESULT STDMETHODCALLTYPE dcomp_visual_SetEffect_locked(IDCompositionVisu
     return S_OK;
 }
 
-static HRESULT STDMETHODCALLTYPE dcomp_visual_SetEffect(IDCompositionVisual2 *iface,
-        IDCompositionEffect *effect)
-{
-    struct dcomp_device *device = impl_from_IDCompositionVisual2(iface)->device;
-    HRESULT hr;
-
-    EnterCriticalSection(&device->cs);
-    hr = dcomp_visual_SetEffect_locked(iface, effect);
-    LeaveCriticalSection(&device->cs);
-    return hr;
-}
+DCOMP_LOCKED_METHOD(dcomp_visual_SetEffect, impl_from_IDCompositionVisual2,
+        (IDCompositionVisual2 *iface, IDCompositionEffect *effect), (iface, effect))
 
 static HRESULT STDMETHODCALLTYPE dcomp_visual_SetBitmapInterpolationMode(IDCompositionVisual2 *iface,
         enum DCOMPOSITION_BITMAP_INTERPOLATION_MODE interpolation_mode)
@@ -3612,17 +3591,8 @@ static HRESULT STDMETHODCALLTYPE dcomp_visual_SetClipObject_locked(IDComposition
     return S_OK;
 }
 
-static HRESULT STDMETHODCALLTYPE dcomp_visual_SetClipObject(IDCompositionVisual2 *iface,
-        IDCompositionClip *clip)
-{
-    struct dcomp_device *device = impl_from_IDCompositionVisual2(iface)->device;
-    HRESULT hr;
-
-    EnterCriticalSection(&device->cs);
-    hr = dcomp_visual_SetClipObject_locked(iface, clip);
-    LeaveCriticalSection(&device->cs);
-    return hr;
-}
+DCOMP_LOCKED_METHOD(dcomp_visual_SetClipObject, impl_from_IDCompositionVisual2,
+        (IDCompositionVisual2 *iface, IDCompositionClip *clip), (iface, clip))
 
 static HRESULT STDMETHODCALLTYPE dcomp_visual_SetClip_locked(IDCompositionVisual2 *iface,
         const D2D_RECT_F *rect)
@@ -3658,17 +3628,8 @@ static HRESULT STDMETHODCALLTYPE dcomp_visual_SetClip_locked(IDCompositionVisual
     return S_OK;
 }
 
-static HRESULT STDMETHODCALLTYPE dcomp_visual_SetClip(IDCompositionVisual2 *iface,
-        const D2D_RECT_F *rect)
-{
-    struct dcomp_device *device = impl_from_IDCompositionVisual2(iface)->device;
-    HRESULT hr;
-
-    EnterCriticalSection(&device->cs);
-    hr = dcomp_visual_SetClip_locked(iface, rect);
-    LeaveCriticalSection(&device->cs);
-    return hr;
-}
+DCOMP_LOCKED_METHOD(dcomp_visual_SetClip, impl_from_IDCompositionVisual2,
+        (IDCompositionVisual2 *iface, const D2D_RECT_F *rect), (iface, rect))
 
 static HRESULT STDMETHODCALLTYPE dcomp_visual_SetContent_locked(IDCompositionVisual2 *iface,
         IUnknown *content)
@@ -3698,17 +3659,8 @@ static HRESULT STDMETHODCALLTYPE dcomp_visual_SetContent_locked(IDCompositionVis
     return S_OK;
 }
 
-static HRESULT STDMETHODCALLTYPE dcomp_visual_SetContent(IDCompositionVisual2 *iface,
-        IUnknown *content)
-{
-    struct dcomp_device *device = impl_from_IDCompositionVisual2(iface)->device;
-    HRESULT hr;
-
-    EnterCriticalSection(&device->cs);
-    hr = dcomp_visual_SetContent_locked(iface, content);
-    LeaveCriticalSection(&device->cs);
-    return hr;
-}
+DCOMP_LOCKED_METHOD(dcomp_visual_SetContent, impl_from_IDCompositionVisual2,
+        (IDCompositionVisual2 *iface, IUnknown *content), (iface, content))
 
 static HRESULT STDMETHODCALLTYPE dcomp_visual_AddVisual_locked(IDCompositionVisual2 *iface,
         IDCompositionVisual *visual, BOOL insert_above, IDCompositionVisual *reference_visual)
@@ -3789,17 +3741,9 @@ static HRESULT STDMETHODCALLTYPE dcomp_visual_AddVisual_locked(IDCompositionVisu
     return S_OK;
 }
 
-static HRESULT STDMETHODCALLTYPE dcomp_visual_AddVisual(IDCompositionVisual2 *iface,
-        IDCompositionVisual *visual, BOOL insert_above, IDCompositionVisual *reference_visual)
-{
-    struct dcomp_device *device = impl_from_IDCompositionVisual2(iface)->device;
-    HRESULT hr;
-
-    EnterCriticalSection(&device->cs);
-    hr = dcomp_visual_AddVisual_locked(iface, visual, insert_above, reference_visual);
-    LeaveCriticalSection(&device->cs);
-    return hr;
-}
+DCOMP_LOCKED_METHOD(dcomp_visual_AddVisual, impl_from_IDCompositionVisual2,
+        (IDCompositionVisual2 *iface, IDCompositionVisual *visual, BOOL insert_above,
+        IDCompositionVisual *reference_visual), (iface, visual, insert_above, reference_visual))
 
 static HRESULT STDMETHODCALLTYPE dcomp_visual_RemoveVisual_locked(IDCompositionVisual2 *iface,
         IDCompositionVisual *visual)
@@ -3829,17 +3773,8 @@ static HRESULT STDMETHODCALLTYPE dcomp_visual_RemoveVisual_locked(IDCompositionV
     return E_INVALIDARG;
 }
 
-static HRESULT STDMETHODCALLTYPE dcomp_visual_RemoveVisual(IDCompositionVisual2 *iface,
-        IDCompositionVisual *visual)
-{
-    struct dcomp_device *device = impl_from_IDCompositionVisual2(iface)->device;
-    HRESULT hr;
-
-    EnterCriticalSection(&device->cs);
-    hr = dcomp_visual_RemoveVisual_locked(iface, visual);
-    LeaveCriticalSection(&device->cs);
-    return hr;
-}
+DCOMP_LOCKED_METHOD(dcomp_visual_RemoveVisual, impl_from_IDCompositionVisual2,
+        (IDCompositionVisual2 *iface, IDCompositionVisual *visual), (iface, visual))
 
 static HRESULT STDMETHODCALLTYPE dcomp_visual_RemoveAllVisuals_locked(IDCompositionVisual2 *iface)
 {
@@ -3859,16 +3794,8 @@ static HRESULT STDMETHODCALLTYPE dcomp_visual_RemoveAllVisuals_locked(IDComposit
     return S_OK;
 }
 
-static HRESULT STDMETHODCALLTYPE dcomp_visual_RemoveAllVisuals(IDCompositionVisual2 *iface)
-{
-    struct dcomp_device *device = impl_from_IDCompositionVisual2(iface)->device;
-    HRESULT hr;
-
-    EnterCriticalSection(&device->cs);
-    hr = dcomp_visual_RemoveAllVisuals_locked(iface);
-    LeaveCriticalSection(&device->cs);
-    return hr;
-}
+DCOMP_LOCKED_METHOD(dcomp_visual_RemoveAllVisuals, impl_from_IDCompositionVisual2,
+        (IDCompositionVisual2 *iface), (iface))
 
 static HRESULT STDMETHODCALLTYPE dcomp_visual_SetCompositeMode(IDCompositionVisual2 *iface,
         enum DCOMPOSITION_COMPOSITE_MODE composite_mode)
@@ -3897,17 +3824,8 @@ static HRESULT STDMETHODCALLTYPE dcomp_visual_SetOpacityMode_locked(IDCompositio
     return S_OK;
 }
 
-static HRESULT STDMETHODCALLTYPE dcomp_visual_SetOpacityMode(IDCompositionVisual2 *iface,
-        enum DCOMPOSITION_OPACITY_MODE opacity_mode)
-{
-    struct dcomp_device *device = impl_from_IDCompositionVisual2(iface)->device;
-    HRESULT hr;
-
-    EnterCriticalSection(&device->cs);
-    hr = dcomp_visual_SetOpacityMode_locked(iface, opacity_mode);
-    LeaveCriticalSection(&device->cs);
-    return hr;
-}
+DCOMP_LOCKED_METHOD(dcomp_visual_SetOpacityMode, impl_from_IDCompositionVisual2,
+        (IDCompositionVisual2 *iface, enum DCOMPOSITION_OPACITY_MODE opacity_mode), (iface, opacity_mode))
 
 static HRESULT STDMETHODCALLTYPE dcomp_visual_SetBackFaceVisibility(IDCompositionVisual2 *iface,
         enum DCOMPOSITION_BACKFACE_VISIBILITY visibility)
@@ -4335,17 +4253,8 @@ static HRESULT STDMETHODCALLTYPE dcomp_target_SetRoot_locked(IDCompositionTarget
     return S_OK;
 }
 
-static HRESULT STDMETHODCALLTYPE dcomp_target_SetRoot(IDCompositionTarget *iface,
-        IDCompositionVisual *visual)
-{
-    struct dcomp_device *device = impl_from_IDCompositionTarget(iface)->device;
-    HRESULT hr;
-
-    EnterCriticalSection(&device->cs);
-    hr = dcomp_target_SetRoot_locked(iface, visual);
-    LeaveCriticalSection(&device->cs);
-    return hr;
-}
+DCOMP_LOCKED_METHOD(dcomp_target_SetRoot, impl_from_IDCompositionTarget,
+        (IDCompositionTarget *iface, IDCompositionVisual *visual), (iface, visual))
 
 static const struct IDCompositionTargetVtbl dcomp_target_vtbl =
 {
