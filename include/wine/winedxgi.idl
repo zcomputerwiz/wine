@@ -31,8 +31,12 @@ import "d3d11.idl";
 ]
 interface IWineDCompSwapChain : IUnknown
 {
-    HRESULT set_target_scene([in] HWND target, [in] const void *scene);
-    HRESULT prepare_target_scene([in] HWND target, [in] const void *scene);
+    /* Converts the scene (a struct wine_dcomp_target_scene) and reads its surfaces back; NULL drops a prepared one. */
+    HRESULT prepare_scene([in] const void *scene);
+    /* Publishes the prepared scene in its target window. */
+    HRESULT activate_scene([in] HWND target);
+    /* Takes the active scene off its target; a prepared scene stays. */
+    HRESULT revoke_scene();
 }
 
 [

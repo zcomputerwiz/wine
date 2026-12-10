@@ -615,9 +615,17 @@ static HRESULT dcomp_surface_for_window(struct wined3d_swapchain *swapchain, HWN
             NULL, NULL, &wined3d_null_parent_ops, out);
 }
 
-HRESULT CDECL wined3d_swapchain_set_target_scene(struct wined3d_swapchain *swapchain,
-        const struct wined3d_dcomp_target_scene *scene, BOOL prepare)
+enum dcomp_scene_op
 {
+    DCOMP_SCENE_PREPARE,    /* snapshot SCENE (NULL: drop the prepared one) */
+    DCOMP_SCENE_ACTIVATE,   /* publish the prepared snapshot */
+    DCOMP_SCENE_REVOKE,     /* present the underlay alone and drop the active scene */
+};
+
+static HRESULT swapchain_target_scene(struct wined3d_swapchain *swapchain, enum dcomp_scene_op op,
+        const struct wined3d_dcomp_target_scene *scene)
+{
+    BOOL prepare = op == DCOMP_SCENE_PREPARE;
     struct wined3d_dcomp_scene_update *update = NULL, *revoke = NULL;
     struct wined3d_dcomp_target_scene snapshot = {0};
     struct wined3d_texture *surface = NULL;
@@ -632,14 +640,14 @@ HRESULT CDECL wined3d_swapchain_set_target_scene(struct wined3d_swapchain *swapc
     if (!prepare)
     {
         if (!(update = calloc(1, sizeof(*update)))
-                || (!scene && swapchain->app_has_scene && !(revoke = calloc(1, sizeof(*revoke)))))
+                || (op == DCOMP_SCENE_REVOKE && swapchain->app_has_scene && !(revoke = calloc(1, sizeof(*revoke)))))
         {
             free(update);
             wined3d_mutex_unlock();
             return E_OUTOFMEMORY;
         }
     }
-    if (!prepare && scene)
+    if (op == DCOMP_SCENE_ACTIVATE)
     {
         if (!swapchain->has_prepared_scene) { hr = E_UNEXPECTED; goto done; }
         snapshot = swapchain->prepared_scene;
@@ -651,7 +659,7 @@ HRESULT CDECL wined3d_swapchain_set_target_scene(struct wined3d_swapchain *swapc
         swapchain->has_prepared_scene = FALSE;
         goto publish;
     }
-    if (scene)
+    if (prepare && scene)
     {
         unsigned int ends[WINED3D_DCOMP_MAX_LAYERS], depth = 0;
         if (scene->layer_count > WINED3D_DCOMP_MAX_LAYERS)
@@ -753,7 +761,7 @@ HRESULT CDECL wined3d_swapchain_set_target_scene(struct wined3d_swapchain *swapc
 publish:
     /* All allocations succeeded before the visual tree transaction was applied. */
     dcomp_scene_reserve(swapchain);
-    dcomp_scene_publish(swapchain, update, &snapshot, surface, background, !!scene);
+    dcomp_scene_publish(swapchain, update, &snapshot, surface, background, op == DCOMP_SCENE_ACTIVATE);
     update = NULL;
     goto done;
 
@@ -766,6 +774,28 @@ done:
     free(revoke);
     wined3d_mutex_unlock();
     return hr;
+}
+
+HRESULT CDECL wined3d_swapchain_prepare_target_scene(struct wined3d_swapchain *swapchain,
+        const struct wined3d_dcomp_target_scene *scene)
+{
+    TRACE("swapchain %p, scene %p.\n", swapchain, scene);
+
+    return swapchain_target_scene(swapchain, DCOMP_SCENE_PREPARE, scene);
+}
+
+HRESULT CDECL wined3d_swapchain_activate_target_scene(struct wined3d_swapchain *swapchain)
+{
+    TRACE("swapchain %p.\n", swapchain);
+
+    return swapchain_target_scene(swapchain, DCOMP_SCENE_ACTIVATE, NULL);
+}
+
+HRESULT CDECL wined3d_swapchain_revoke_target_scene(struct wined3d_swapchain *swapchain)
+{
+    TRACE("swapchain %p.\n", swapchain);
+
+    return swapchain_target_scene(swapchain, DCOMP_SCENE_REVOKE, NULL);
 }
 
 static HRESULT dcomp_prepare_gpu_frame(struct wined3d_swapchain *swapchain)

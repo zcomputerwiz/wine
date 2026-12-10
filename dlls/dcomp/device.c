@@ -533,7 +533,7 @@ static void dcomp_target_release_aux_producer(struct dcomp_target *target)
 {
     if (target->aux_binding)
     {
-        IWineDCompSwapChain_set_target_scene(target->aux_binding, NULL, NULL);
+        IWineDCompSwapChain_revoke_scene(target->aux_binding);
         IWineDCompSwapChain_Release(target->aux_binding);
         target->aux_binding = NULL;
     }
@@ -4474,7 +4474,7 @@ static void dcomp_unbind_content(IUnknown *content)
 
     if (!content || FAILED(IUnknown_QueryInterface(content, &IID_IWineDCompSwapChain, (void **)&binding)))
         return;
-    IWineDCompSwapChain_set_target_scene(binding, NULL, NULL);
+    IWineDCompSwapChain_revoke_scene(binding);
     IWineDCompSwapChain_Release(binding);
 }
 
@@ -4992,7 +4992,7 @@ static HRESULT dcomp_device_internal_commit(struct dcomp_device *dev, BOOL redra
             binding_context[count] = c;
             binding_content[count] = scene->layers[i].content;
             bindings[count++] = binding;
-            if (FAILED(hr = IWineDCompSwapChain_prepare_target_scene(binding, scene->target_hwnd, scene)))
+            if (FAILED(hr = IWineDCompSwapChain_prepare_scene(binding, scene)))
                 goto done;
         }
 
@@ -5012,8 +5012,7 @@ static HRESULT dcomp_device_internal_commit(struct dcomp_device *dev, BOOL redra
             bindings[count] = target->aux_binding;
             IWineDCompSwapChain_AddRef(target->aux_binding);
             ++count;
-            if (FAILED(hr = IWineDCompSwapChain_prepare_target_scene(target->aux_binding,
-                    scene->target_hwnd, scene)))
+            if (FAILED(hr = IWineDCompSwapChain_prepare_scene(target->aux_binding, scene)))
                 goto done;
         }
     }
@@ -5032,12 +5031,12 @@ static HRESULT dcomp_device_internal_commit(struct dcomp_device *dev, BOOL redra
     for (i = 0; i < count; ++i)
     {
         const struct wine_dcomp_target_scene *scene = &contexts[binding_context[i]].scene;
-        if (FAILED(hr = IWineDCompSwapChain_set_target_scene(bindings[i], scene->target_hwnd, scene)))
+        if (FAILED(hr = IWineDCompSwapChain_activate_scene(bindings[i], scene->target_hwnd)))
         {
             /* Keep the commit all-or-nothing: revoke the bindings already
              * activated so none of the new scenes are published. */
             for (j = 0; j < i; ++j)
-                IWineDCompSwapChain_set_target_scene(bindings[j], NULL, NULL);
+                IWineDCompSwapChain_revoke_scene(bindings[j]);
             break;
         }
     }
@@ -5160,7 +5159,7 @@ done:
     for (i = 0; i < old_count; ++i) IDCompositionVisual2_Release(&old_nodes[i]->IDCompositionVisual2_iface);
     for (i = 0; i < count; ++i)
     {
-        IWineDCompSwapChain_prepare_target_scene(bindings[i], NULL, NULL);
+        IWineDCompSwapChain_prepare_scene(bindings[i], NULL);
         IWineDCompSwapChain_Release(bindings[i]);
     }
     if (content_device) IUnknown_Release(content_device);
