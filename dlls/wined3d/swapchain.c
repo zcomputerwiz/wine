@@ -239,6 +239,7 @@ static void dcomp_scene_publish(struct wined3d_swapchain *swapchain, struct wine
     swapchain->app_scene.layer_count = scene->layer_count;
     memcpy(swapchain->app_scene.layers, scene->layers, scene->layer_count * sizeof(*scene->layers));
     swapchain->app_has_scene = has_scene;
+    swapchain->app_layered = update->layered;
     if (surface) wined3d_texture_incref(surface);
     if (swapchain->app_surface) wined3d_texture_decref(swapchain->app_surface);
     swapchain->app_surface = surface;
@@ -303,22 +304,36 @@ static HRESULT dcomp_background_for_window(struct wined3d_swapchain *swapchain, 
 /* A deliberately narrow GL route, with no CPU readback: opaque content,
  * unit opacity, no masks, unit affine scale and integer placement.
  * More complex scenes continue to use the explicit reference compositor. */
-static BOOL dcomp_gpu_scene(const struct wined3d_dcomp_target_scene *scene)
+static BOOL dcomp_gpu_scene(const struct wined3d_dcomp_target_scene *scene, BOOL layered)
 {
     BOOL content = FALSE;
     unsigned int i;
-    if (GetWindowLongW(scene->target_hwnd, GWL_EXSTYLE) & WS_EX_LAYERED) return FALSE;
+    /* LAYERED: the target was layered when the scene was published (read once per Commit, dcomp_scene_publish) */
+    if (layered)
+    {
+        TRACE_(dcomplayers)("narrow route: hwnd %p is layered.\n", scene->target_hwnd);
+        return FALSE;
+    }
     for (i = 0; i < scene->layer_count; ++i)
     {
         const struct wined3d_dcomp_layer *layer = &scene->layers[i];
-        if (layer->opacity != 1.0f || layer->has_clip) return FALSE;
+        if (layer->opacity != 1.0f || layer->has_clip)
+        {
+            TRACE_(dcomplayers)("narrow route: layer %u, opacity %.8e, clip %d.\n", i, layer->opacity, layer->has_clip);
+            return FALSE;
+        }
         if (!layer->frame && !layer->swapchain) continue;
         if (!layer->ignore_alpha || layer->m11 != 1.0f || layer->m22 != 1.0f
                 || layer->m12 != 0.0f || layer->m21 != 0.0f
                 || floorf(layer->m31) != layer->m31 || floorf(layer->m32) != layer->m32)
+        {
+            TRACE_(dcomplayers)("narrow route: layer %u, ignore_alpha %d, matrix %.8e %.8e %.8e %.8e %.8e %.8e.\n", i,
+                    layer->ignore_alpha, layer->m11, layer->m12, layer->m21, layer->m22, layer->m31, layer->m32);
             return FALSE;
+        }
         content = TRUE;
     }
+    if (!content) TRACE_(dcomplayers)("narrow route: no content.\n");
     return content;
 }
 
@@ -896,14 +911,23 @@ HRESULT CDECL wined3d_swapchain_present(struct wined3d_swapchain *swapchain,
 
     if ((swapchain->app_has_scene || (flags & WINED3D_PRESENT_CAPTURE_ONLY)) && !(flags & WINED3D_PRESENT_CLEAR_ONLY)
             && wined3d_get_renderer() == WINED3D_RENDERER_OPENGL
-            && ((flags & WINED3D_PRESENT_CAPTURE_ONLY) || dcomp_gpu_scene(&swapchain->app_scene))
-            && FAILED(hr = dcomp_prepare_gpu_frame(swapchain)))
+            && ((flags & WINED3D_PRESENT_CAPTURE_ONLY) || dcomp_gpu_scene(&swapchain->app_scene, swapchain->app_layered))
+            && (hr = dcomp_prepare_gpu_frame(swapchain)) != S_OK)
     {
+        if (hr == S_FALSE)
+        {
+            TRACE_(dcomplayers)("swapchain %p: frame kept on the CPU, the back buffer cannot be blitted.\n", swapchain);
+            goto gpu_frame_done;
+        }
         if (!(desc->flags & WINED3D_SWAPCHAIN_FRAME_LATENCY_WAITABLE_OBJECT))
             ReleaseSemaphore(swapchain->frame_latency_semaphore, 1, NULL);
         wined3d_mutex_unlock();
         return hr;
     }
+gpu_frame_done:
+    if (TRACE_ON(dcomplayers) && swapchain->app_has_scene && !(flags & WINED3D_PRESENT_CLEAR_ONLY))
+        TRACE_(dcomplayers)("swapchain %p: bound present, frame %p, gpu texture %p.\n", swapchain,
+                swapchain->dcomp_frame, swapchain->dcomp_frame ? swapchain->dcomp_frame->gpu_texture : NULL);
 
     if (swapchain->app_has_scene && GetClientRect(swapchain->win_handle, &client)
             && client.right > 0 && client.bottom > 0
@@ -1509,7 +1533,7 @@ static BOOL swapchain_capture_frame(struct wined3d_swapchain *swapchain, struct 
     struct wined3d_dcomp_frame *frame = dcomp_cs_frame(swapchain);
 
     if (!frame) return FALSE;
-    if (wined3d_get_renderer() == WINED3D_RENDERER_OPENGL && (unbound || dcomp_gpu_scene(&swapchain->target_scene))
+    if (wined3d_get_renderer() == WINED3D_RENDERER_OPENGL && (unbound || dcomp_gpu_scene(&swapchain->target_scene, swapchain->dcomp_target_layered))
             && frame->gpu_texture && frame->gpu_texture->resource.width == texture->resource.width
             && frame->gpu_texture->resource.height == texture->resource.height
             && frame->gpu_texture->resource.format->id == texture->resource.format->id
@@ -2430,7 +2454,7 @@ static BOOL swapchain_gl_composite_opaque(struct wined3d_swapchain *swapchain,
     BOOL background_required = !!swapchain->dcomp_background;
     BOOL argb = dcomp_argb_target(swapchain->win_handle);
 
-    if (!dcomp_gpu_scene(scene) || !gl_info->fbo_ops.glBlitFramebuffer) return FALSE;
+    if (!dcomp_gpu_scene(scene, swapchain->dcomp_target_layered) || !gl_info->fbo_ops.glBlitFramebuffer) return FALSE;
     for (i = 0; i < scene->layer_count; ++i)
         if ((frame = scene->layers[i].frame) && !frame->gpu_valid && frame->pixels) return FALSE;
     if (!GetClientRect(swapchain->win_handle, &client)) return FALSE;
