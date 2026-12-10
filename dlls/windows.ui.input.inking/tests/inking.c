@@ -28,8 +28,10 @@
 #include "roapi.h"
 
 #define WIDL_using_Windows_Foundation
+#define WIDL_using_Windows_Foundation_Collections
 #define WIDL_using_Windows_Foundation_Numerics
 #define WIDL_using_Windows_UI
+#define WIDL_using_Windows_UI_Core
 #define WIDL_using_Windows_UI_Input_Inking
 #include "windows.foundation.h"
 #include "windows.ui.input.inking.h"
@@ -341,6 +343,402 @@ static void test_InkDrawingAttributes(void)
     IActivationFactory_Release( factory );
 }
 
+static void check_empty_strokes( IVectorView_InkStroke *view )
+{
+    IIterable_InkStroke *iterable;
+    IIterator_InkStroke *iterator;
+    IInkStroke *stroke;
+    boolean has_current;
+    UINT32 size;
+    HRESULT hr;
+
+    hr = IVectorView_InkStroke_get_Size( view, &size );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( size == 0, "got size %u.\n", size );
+    stroke = (IInkStroke *)0xdeadbeef;
+    hr = IVectorView_InkStroke_GetAt( view, 0, &stroke );
+    ok( hr == E_BOUNDS, "got hr %#lx.\n", hr );
+    hr = IVectorView_InkStroke_QueryInterface( view, &IID_IIterable_InkStroke, (void **)&iterable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = IIterable_InkStroke_First( iterable, &iterator );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IIterator_InkStroke_get_HasCurrent( iterator, &has_current );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( !has_current, "got has_current %d.\n", has_current );
+    IIterator_InkStroke_Release( iterator );
+    IIterable_InkStroke_Release( iterable );
+}
+
+static void test_InkStrokeContainer(void)
+{
+    static const WCHAR *name = RuntimeClass_Windows_UI_Input_Inking_InkStrokeContainer;
+    IVectorView_InkRecognitionResult *results;
+    IInkStrokeContainer2 *container2;
+    IInkStrokeContainer *container;
+    IActivationFactory *factory;
+    IVectorView_InkStroke *view;
+    IInspectable *inspectable;
+    HSTRING str;
+    UINT32 size;
+    HRESULT hr;
+    Rect rect;
+
+    hr = WindowsCreateString( name, wcslen( name ), &str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = RoGetActivationFactory( str, &IID_IActivationFactory, (void **)&factory );
+    WindowsDeleteString( str );
+    ok( hr == S_OK || broken( hr == REGDB_E_CLASSNOTREG ), "got hr %#lx.\n", hr );
+    if (hr == REGDB_E_CLASSNOTREG)
+    {
+        win_skip( "%s runtimeclass not registered, skipping tests.\n", wine_dbgstr_w( name ) );
+        return;
+    }
+    check_interface( factory, &IID_IUnknown, TRUE );
+    check_interface( factory, &IID_IInspectable, TRUE );
+    check_interface( factory, &IID_IAgileObject, FALSE );
+
+    hr = IActivationFactory_ActivateInstance( factory, &inspectable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInspectable_QueryInterface( inspectable, &IID_IInkStrokeContainer, (void **)&container );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IInspectable_Release( inspectable );
+    check_interface( container, &IID_IInkStrokeContainer2, TRUE );
+
+    memset( &rect, 0xcc, sizeof(rect) );
+    hr = IInkStrokeContainer_get_BoundingRect( container, &rect );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( rect.X == 0 && rect.Y == 0 && rect.Width == 0 && rect.Height == 0, "got rect %f,%f %fx%f.\n",
+        rect.X, rect.Y, rect.Width, rect.Height );
+
+    hr = IInkStrokeContainer_GetStrokes( container, &view );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_empty_strokes( view );
+    IVectorView_InkStroke_Release( view );
+
+    hr = IInkStrokeContainer_GetRecognitionResults( container, &results );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IVectorView_InkRecognitionResult_get_Size( results, &size );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( size == 0, "got size %u.\n", size );
+    IVectorView_InkRecognitionResult_Release( results );
+
+    memset( &rect, 0xcc, sizeof(rect) );
+    hr = IInkStrokeContainer_DeleteSelected( container, &rect );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( rect.X == 0 && rect.Y == 0 && rect.Width == 0 && rect.Height == 0, "got rect %f,%f %fx%f.\n",
+        rect.X, rect.Y, rect.Width, rect.Height );
+
+    hr = IInkStrokeContainer_AddStroke( container, NULL );
+    ok( hr == E_POINTER, "got hr %#lx.\n", hr );
+
+    hr = IInkStrokeContainer_QueryInterface( container, &IID_IInkStrokeContainer2, (void **)&container2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInkStrokeContainer2_AddStrokes( container2, NULL );
+    ok( hr == E_POINTER, "got hr %#lx.\n", hr );
+    hr = IInkStrokeContainer2_Clear( container2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IInkStrokeContainer2_Release( container2 );
+
+    IInkStrokeContainer_Release( container );
+    IActivationFactory_Release( factory );
+}
+
+/* an event handler that is never called: there is no ink input */
+static HRESULT WINAPI handler_QueryInterface( ITypedEventHandler_InkPresenter_InkStrokesCollectedEventArgs *iface, REFIID iid, void **out )
+{
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
+        IsEqualGUID( iid, &IID_ITypedEventHandler_InkPresenter_InkStrokesCollectedEventArgs ))
+    {
+        *out = iface;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static LONG handler_refs = 1;
+
+static ULONG WINAPI handler_AddRef( ITypedEventHandler_InkPresenter_InkStrokesCollectedEventArgs *iface )
+{
+    return InterlockedIncrement( &handler_refs );
+}
+
+static ULONG WINAPI handler_Release( ITypedEventHandler_InkPresenter_InkStrokesCollectedEventArgs *iface )
+{
+    return InterlockedDecrement( &handler_refs );
+}
+
+static HRESULT WINAPI handler_Invoke( ITypedEventHandler_InkPresenter_InkStrokesCollectedEventArgs *iface, IInkPresenter *sender,
+                                      IInkStrokesCollectedEventArgs *args )
+{
+    ok( 0, "unexpected call.\n" );
+    return S_OK;
+}
+
+static const struct ITypedEventHandler_InkPresenter_InkStrokesCollectedEventArgsVtbl handler_vtbl =
+{
+    handler_QueryInterface,
+    handler_AddRef,
+    handler_Release,
+    handler_Invoke,
+};
+
+static ITypedEventHandler_InkPresenter_InkStrokesCollectedEventArgs handler = { &handler_vtbl };
+
+/* the InkPresenter of an InkCanvas is made by the XAML framework, through a Wine export (WineInkCreatePresenter); the
+ * expected values are those of an InkCanvas's presenter on Windows 11 */
+static void test_InkPresenter(void)
+{
+    HRESULT (WINAPI *pWineInkCreatePresenter)( IInkPresenter ** );
+    IInkInputProcessingConfiguration *processing, *processing2;
+    IInkInputConfiguration *input_config, *input_config2;
+    IInkDrawingAttributes *attributes, *attributes2;
+    IInkUnprocessedInput *unprocessed, *unprocessed2;
+    IInkStrokeContainer *container, *container2;
+    IInkSynchronizer *synchronizer, *synchronizer2;
+    IInkStrokeInput *stroke_input, *stroke_input2;
+    InkHighContrastAdjustment high_contrast;
+    IInkPresenter *presenter, *presenter2;
+    IInkPresenter2 *presenter_2;
+    IInkPresenter3 *presenter_3;
+    InkInputRightDragAction right_drag;
+    IVectorView_InkStroke *view;
+    CoreInputDeviceTypes types;
+    EventRegistrationToken token;
+    InkInputProcessingMode mode;
+    IInspectable *inspectable;
+    boolean value;
+    HMODULE module;
+    HRESULT hr;
+    Size size;
+    int i;
+
+    module = GetModuleHandleW( L"windows.ui.input.inking.dll" );
+    if (!module) module = LoadLibraryW( L"windows.ui.input.inking.dll" );
+    pWineInkCreatePresenter = module ? (void *)GetProcAddress( module, "WineInkCreatePresenter" ) : NULL;
+    if (!pWineInkCreatePresenter)
+    {
+        win_skip( "WineInkCreatePresenter not available, skipping tests.\n" );
+        return;
+    }
+
+    hr = pWineInkCreatePresenter( &presenter );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_interface( presenter, &IID_IUnknown, TRUE );
+    check_interface( presenter, &IID_IInspectable, TRUE );
+    check_interface( presenter, &IID_IInkPresenter2, TRUE );
+    check_interface( presenter, &IID_IInkPresenter3, TRUE );
+
+    hr = IInkPresenter_get_IsInputEnabled( presenter, &value );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( value == TRUE, "got %d.\n", value );
+    hr = IInkPresenter_get_InputDeviceTypes( presenter, &types );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( types == CoreInputDeviceTypes_Pen, "got %#x.\n", types );
+
+    /* the parts are the same object each time and know their presenter */
+    hr = IInkPresenter_get_StrokeInput( presenter, &stroke_input );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInkPresenter_get_StrokeInput( presenter, &stroke_input2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( stroke_input == stroke_input2, "got different objects.\n" );
+    check_interface( stroke_input, &IID_IInkPresenter, FALSE );
+    hr = IInkStrokeInput_get_InkPresenter( stroke_input, &presenter2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( presenter2 == presenter, "got another presenter.\n" );
+    IInkPresenter_Release( presenter2 );
+    IInkStrokeInput_Release( stroke_input2 );
+
+    hr = IInkPresenter_get_UnprocessedInput( presenter, &unprocessed );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInkPresenter_get_UnprocessedInput( presenter, &unprocessed2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( unprocessed == unprocessed2, "got different objects.\n" );
+    hr = IInkUnprocessedInput_get_InkPresenter( unprocessed, &presenter2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( presenter2 == presenter, "got another presenter.\n" );
+    IInkPresenter_Release( presenter2 );
+    IInkUnprocessedInput_Release( unprocessed2 );
+
+    hr = IInkPresenter_get_InputProcessingConfiguration( presenter, &processing );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInkPresenter_get_InputProcessingConfiguration( presenter, &processing2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( processing == processing2, "got different objects.\n" );
+    IInkInputProcessingConfiguration_Release( processing2 );
+    hr = IInkInputProcessingConfiguration_get_Mode( processing, &mode );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( mode == InkInputProcessingMode_Inking, "got %d.\n", mode );
+    hr = IInkInputProcessingConfiguration_get_RightDragAction( processing, &right_drag );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( right_drag == InkInputRightDragAction_AllowProcessing, "got %d.\n", right_drag );
+
+    hr = IInkPresenter_QueryInterface( presenter, &IID_IInkPresenter2, (void **)&presenter_2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInkPresenter2_get_HighContrastAdjustment( presenter_2, &high_contrast );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( high_contrast == InkHighContrastAdjustment_UseSystemColorsWhenNecessary, "got %d.\n", high_contrast );
+    /* any value is kept */
+    hr = IInkPresenter2_put_HighContrastAdjustment( presenter_2, 3 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInkPresenter2_get_HighContrastAdjustment( presenter_2, &high_contrast );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( high_contrast == 3, "got %d.\n", high_contrast );
+    IInkPresenter2_Release( presenter_2 );
+
+    hr = IInkPresenter_QueryInterface( presenter, &IID_IInkPresenter3, (void **)&presenter_3 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInkPresenter3_get_InputConfiguration( presenter_3, &input_config );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInkPresenter3_get_InputConfiguration( presenter_3, &input_config2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( input_config == input_config2, "got different objects.\n" );
+    IInkInputConfiguration_Release( input_config2 );
+    check_interface( input_config, &IID_IInkInputConfiguration2, TRUE );
+    hr = IInkInputConfiguration_get_IsPrimaryBarrelButtonInputEnabled( input_config, &value );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( value == TRUE, "got %d.\n", value );
+    hr = IInkInputConfiguration_get_IsEraserInputEnabled( input_config, &value );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( value == TRUE, "got %d.\n", value );
+    IInkInputConfiguration_Release( input_config );
+    IInkPresenter3_Release( presenter_3 );
+
+    /* device types: touch, pen and mouse only */
+    for (i = 0; i < 16; i++)
+    {
+        winetest_push_context( "types %#x", i );
+        hr = IInkPresenter_put_InputDeviceTypes( presenter, i );
+        ok( hr == (i < 8 ? S_OK : E_INVALIDARG), "got hr %#lx.\n", hr );
+        hr = IInkPresenter_get_InputDeviceTypes( presenter, &types );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ok( types == min( i, 7 ), "got %#x.\n", types );
+        winetest_pop_context();
+    }
+    for (i = 0; i < 4; i++)
+    {
+        winetest_push_context( "mode %d", i );
+        hr = IInkInputProcessingConfiguration_put_Mode( processing, i );
+        ok( hr == (i < 3 ? S_OK : E_INVALIDARG), "got hr %#lx.\n", hr );
+        hr = IInkInputProcessingConfiguration_get_Mode( processing, &mode );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ok( mode == min( i, 2 ), "got %d.\n", mode );
+        winetest_pop_context();
+    }
+    for (i = 0; i < 4; i++)
+    {
+        winetest_push_context( "right drag %d", i );
+        hr = IInkInputProcessingConfiguration_put_RightDragAction( processing, i );
+        ok( hr == (i < 2 ? S_OK : E_INVALIDARG), "got hr %#lx.\n", hr );
+        hr = IInkInputProcessingConfiguration_get_RightDragAction( processing, &right_drag );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ok( right_drag == min( i, 1 ), "got %d.\n", right_drag );
+        winetest_pop_context();
+    }
+    IInkInputProcessingConfiguration_Release( processing );
+
+    /* the default drawing attributes are kept as a copy */
+    hr = IInkPresenter_CopyDefaultDrawingAttributes( presenter, &attributes );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_defaults( attributes, InkDrawingAttributesKind_Default );
+    hr = IInkPresenter_CopyDefaultDrawingAttributes( presenter, &attributes2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( attributes != attributes2, "got the same object.\n" );
+    IInkDrawingAttributes_Release( attributes2 );
+    size.Width = 7;
+    size.Height = 9;
+    hr = IInkDrawingAttributes_put_Size( attributes, size );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInkPresenter_UpdateDefaultDrawingAttributes( presenter, attributes );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInkPresenter_CopyDefaultDrawingAttributes( presenter, &attributes2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( attributes != attributes2, "got the same object.\n" );
+    hr = IInkDrawingAttributes_get_Size( attributes2, &size );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( size.Width == 7 && size.Height == 9, "got size %fx%f.\n", size.Width, size.Height );
+    IInkDrawingAttributes_Release( attributes2 );
+    IInkDrawingAttributes_Release( attributes );
+    hr = IInkPresenter_UpdateDefaultDrawingAttributes( presenter, NULL );
+    ok( hr == E_POINTER, "got hr %#lx.\n", hr );
+
+    /* the stroke container: a null one leaves the current one */
+    hr = IInkPresenter_get_StrokeContainer( presenter, &container );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInkPresenter_get_StrokeContainer( presenter, &container2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( container == container2, "got different objects.\n" );
+    IInkStrokeContainer_Release( container2 );
+    hr = IInkStrokeContainer_GetStrokes( container, &view );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_empty_strokes( view );
+    IVectorView_InkStroke_Release( view );
+    hr = IInkPresenter_put_StrokeContainer( presenter, NULL );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInkPresenter_get_StrokeContainer( presenter, &container2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( container == container2, "got different objects.\n" );
+    IInkStrokeContainer_Release( container2 );
+    IInkStrokeContainer_Release( container );
+
+    /* custom drying: needed for SimpleMultiplePointer; BeginDry and EndDry alternate */
+    hr = IInkPresenter_SetPredefinedConfiguration( presenter, InkPresenterPredefinedConfiguration_SimpleMultiplePointer );
+    ok( hr == E_ILLEGAL_METHOD_CALL, "got hr %#lx.\n", hr );
+    hr = IInkPresenter_SetPredefinedConfiguration( presenter, 2 );
+    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
+    hr = IInkPresenter_SetPredefinedConfiguration( presenter, InkPresenterPredefinedConfiguration_SimpleSinglePointer );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInkPresenter_ActivateCustomDrying( presenter, &synchronizer );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInkPresenter_ActivateCustomDrying( presenter, &synchronizer2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IInkSynchronizer_Release( synchronizer2 );
+    hr = IInkSynchronizer_EndDry( synchronizer );
+    ok( hr == E_ILLEGAL_METHOD_CALL, "got hr %#lx.\n", hr );
+    hr = IInkSynchronizer_BeginDry( synchronizer, &view );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_empty_strokes( view );
+    IVectorView_InkStroke_Release( view );
+    hr = IInkSynchronizer_BeginDry( synchronizer, &view );
+    ok( hr == E_ILLEGAL_METHOD_CALL, "got hr %#lx.\n", hr );
+    hr = IInkSynchronizer_EndDry( synchronizer );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInkSynchronizer_EndDry( synchronizer );
+    ok( hr == E_ILLEGAL_METHOD_CALL, "got hr %#lx.\n", hr );
+    IInkSynchronizer_Release( synchronizer );
+    hr = IInkPresenter_SetPredefinedConfiguration( presenter, InkPresenterPredefinedConfiguration_SimpleMultiplePointer );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+
+    /* events: handlers are kept until removed; removing twice is accepted */
+    hr = IInkPresenter_add_StrokesCollected( presenter, &handler, &token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( handler_refs == 2, "got %ld references.\n", handler_refs );
+    hr = IInkPresenter_remove_StrokesCollected( presenter, token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( handler_refs == 1, "got %ld references.\n", handler_refs );
+    hr = IInkPresenter_remove_StrokesCollected( presenter, token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInkPresenter_add_StrokesCollected( presenter, &handler, &token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+
+    hr = IInkPresenter_put_IsInputEnabled( presenter, FALSE );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInkPresenter_get_IsInputEnabled( presenter, &value );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( value == FALSE, "got %d.\n", value );
+
+    /* the parts keep the presenter alive; the last release frees the handlers */
+    IInkPresenter_Release( presenter );
+    ok( handler_refs == 2, "got %ld references.\n", handler_refs );
+    hr = IInkStrokeInput_QueryInterface( stroke_input, &IID_IInspectable, (void **)&inspectable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IInspectable_Release( inspectable );
+    IInkUnprocessedInput_Release( unprocessed );
+    IInkStrokeInput_Release( stroke_input );
+    ok( handler_refs == 1, "got %ld references.\n", handler_refs );
+}
+
 START_TEST(inking)
 {
     HRESULT hr;
@@ -349,6 +747,8 @@ START_TEST(inking)
     ok( hr == S_OK, "got hr %#lx.\n", hr );
 
     test_InkDrawingAttributes();
+    test_InkStrokeContainer();
+    test_InkPresenter();
 
     RoUninitialize();
 }

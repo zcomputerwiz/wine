@@ -45,6 +45,8 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
 
     if (!wcscmp( name, RuntimeClass_Windows_UI_Input_Inking_InkDrawingAttributes ))
         IActivationFactory_QueryInterface( drawing_attributes_factory, &IID_IActivationFactory, (void **)factory );
+    if (!wcscmp( name, RuntimeClass_Windows_UI_Input_Inking_InkStrokeContainer ))
+        IActivationFactory_QueryInterface( stroke_container_factory, &IID_IActivationFactory, (void **)factory );
 
     if (*factory) return S_OK;
     return CLASS_E_CLASSNOTAVAILABLE;

@@ -47,6 +47,7 @@ namespace Windows.UI.Core {
     typedef enum CoreAcceleratorKeyEventType CoreAcceleratorKeyEventType;
     typedef enum CoreCursorType CoreCursorType;
     typedef enum CoreDispatcherPriority CoreDispatcherPriority;
+    typedef enum CoreInputDeviceTypes CoreInputDeviceTypes;
     typedef enum CoreProcessEventsOption CoreProcessEventsOption;
     typedef enum CoreVirtualKeyStates CoreVirtualKeyStates;
     typedef enum CoreWindowActivationMode CoreWindowActivationMode;
@@ -173,6 +174,18 @@ namespace Windows.UI.Core {
         Low    = -1,
         Normal =  0,
         High   =  1,
+    };
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        flags
+    ]
+    enum CoreInputDeviceTypes
+    {
+        None  = 0x0,
+        Touch = 0x1,
+        Pen   = 0x2,
+        Mouse = 0x4
     };
 
     [

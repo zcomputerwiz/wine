@@ -691,6 +691,86 @@ static HRESULT attributes_create( InkDrawingAttributesKind kind, IInkDrawingAttr
     return S_OK;
 }
 
+/* a new InkDrawingAttributes with the values of src (the presenter's default attributes are kept as a copy) */
+HRESULT drawing_attributes_copy( IInkDrawingAttributes *src, IInkDrawingAttributes **out )
+{
+    IInkDrawingAttributesPencilProperties *src_pencil = NULL;
+    IInkModelerAttributes2 *src_modeler2, *modeler2;
+    IInkModelerAttributes *src_modeler = NULL;
+    InkDrawingAttributesKind kind = InkDrawingAttributesKind_Default;
+    IInkDrawingAttributes2 *src2;
+    IInkDrawingAttributes3 *src3;
+    IInkDrawingAttributes4 *src4;
+    IInkDrawingAttributes5 *src5;
+    struct attributes *impl;
+    boolean flag;
+    HRESULT hr;
+
+    if (SUCCEEDED(IInkDrawingAttributes_QueryInterface( src, &IID_IInkDrawingAttributes3, (void **)&src3 )))
+    {
+        IInkDrawingAttributes3_get_Kind( src3, &kind );
+        IInkDrawingAttributes3_get_PencilProperties( src3, &src_pencil );
+        IInkDrawingAttributes3_Release( src3 );
+    }
+    if (FAILED(hr = attributes_create( kind, out )))
+    {
+        if (src_pencil) IInkDrawingAttributesPencilProperties_Release( src_pencil );
+        return hr;
+    }
+    impl = impl_from_IInkDrawingAttributes( *out );
+
+    IInkDrawingAttributes_get_Color( src, &impl->color );
+    IInkDrawingAttributes_get_PenTip( src, &impl->pen_tip );
+    IInkDrawingAttributes_get_Size( src, &impl->size );
+    IInkDrawingAttributes_get_IgnorePressure( src, &impl->ignore_pressure );
+    IInkDrawingAttributes_get_FitToCurve( src, &impl->fit_to_curve );
+    if (SUCCEEDED(IInkDrawingAttributes_QueryInterface( src, &IID_IInkDrawingAttributes2, (void **)&src2 )))
+    {
+        IInkDrawingAttributes2_get_PenTipTransform( src2, &impl->pen_tip_transform );
+        IInkDrawingAttributes2_get_DrawAsHighlighter( src2, &impl->draw_as_highlighter );
+        IInkDrawingAttributes2_Release( src2 );
+    }
+    if (src_pencil)
+    {
+        DOUBLE opacity;
+        if (impl->pencil && SUCCEEDED(IInkDrawingAttributesPencilProperties_get_Opacity( src_pencil, &opacity )))
+            IInkDrawingAttributesPencilProperties_put_Opacity( impl->pencil, opacity );
+        IInkDrawingAttributesPencilProperties_Release( src_pencil );
+    }
+    if (SUCCEEDED(IInkDrawingAttributes_QueryInterface( src, &IID_IInkDrawingAttributes4, (void **)&src4 )))
+    {
+        if (SUCCEEDED(IInkDrawingAttributes4_get_IgnoreTilt( src4, &flag ))) impl->ignore_tilt = flag;
+        IInkDrawingAttributes4_Release( src4 );
+    }
+    if (SUCCEEDED(IInkDrawingAttributes_QueryInterface( src, &IID_IInkDrawingAttributes5, (void **)&src5 )))
+    {
+        IInkDrawingAttributes5_get_ModelerAttributes( src5, &src_modeler );
+        IInkDrawingAttributes5_Release( src5 );
+    }
+    if (src_modeler)
+    {
+        TimeSpan time;
+        FLOAT factor;
+
+        if (SUCCEEDED(IInkModelerAttributes_get_PredictionTime( src_modeler, &time )))
+            IInkModelerAttributes_put_PredictionTime( impl->modeler, time );
+        if (SUCCEEDED(IInkModelerAttributes_get_ScalingFactor( src_modeler, &factor )))
+            IInkModelerAttributes_put_ScalingFactor( impl->modeler, factor );
+        if (SUCCEEDED(IInkModelerAttributes_QueryInterface( src_modeler, &IID_IInkModelerAttributes2, (void **)&src_modeler2 )))
+        {
+            if (SUCCEEDED(IInkModelerAttributes2_get_UseVelocityBasedPressure( src_modeler2, &flag )) &&
+                SUCCEEDED(IInkModelerAttributes_QueryInterface( impl->modeler, &IID_IInkModelerAttributes2, (void **)&modeler2 )))
+            {
+                IInkModelerAttributes2_put_UseVelocityBasedPressure( modeler2, flag );
+                IInkModelerAttributes2_Release( modeler2 );
+            }
+            IInkModelerAttributes2_Release( src_modeler2 );
+        }
+        IInkModelerAttributes_Release( src_modeler );
+    }
+    return S_OK;
+}
+
 /* the class factory */
 
 struct factory
