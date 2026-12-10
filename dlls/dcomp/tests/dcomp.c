@@ -1757,6 +1757,20 @@ static UINT64 compose_rotated_soft_clip(unsigned int *distinct)
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
     IDCompositionTarget_SetRoot(target, (IDCompositionVisual *)visual);
     commit_and_wait(desktop_device);
+    /* The Commit is complete before its frame is on the screen, and an empty window reads the same twice: wait
+     * until the surface's centre, at (100, 95) after the offset and the rotation about it, shows the surface. */
+    {
+        DWORD start = GetTickCount();
+        POINT point = {100, 95};
+        COLORREF color = CLR_INVALID;
+        HDC screen = GetDC(NULL);
+
+        ClientToScreen(hwnd, &point);
+        while (GetTickCount() - start < 3000 && (color = GetPixel(screen, point.x, point.y)) != RGB(0, 0x80, 0xff))
+            Sleep(20);
+        ReleaseDC(NULL, screen);
+        ok(color == RGB(0, 0x80, 0xff), "Got %#lx at the surface's centre.\n", color);
+    }
     hash = screen_hash(hwnd, window_size, distinct);
 
     IDCompositionTarget_SetRoot(target, NULL);
