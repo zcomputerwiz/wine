@@ -39,6 +39,7 @@ struct wined3d_dcomp_frame
     uint32_t *pixels;
     struct wined3d_texture *gpu_texture;
     BOOL gpu_valid;
+    BOOL surface;                       /* a composition surface's snapshot (wined3d_dcomp_frame_create_from_texture) */
     UINT64 gpu_captures, cpu_readbacks;
     /* WINE_EXPERIMENTAL=dcomplayers: the producer's back buffers as a compositor layer (WGL_WINE_layer) */
     struct wined3d_swapchain *owner;    /* the producing swapchain, NULL once it is destroyed */
@@ -179,6 +180,8 @@ void CDECL wined3d_swapchain_get_dcomp_stats(struct wined3d_swapchain *swapchain
     }
     stats->gpu_compositions = swapchain->dcomp_gpu_compositions;
     stats->cpu_compositions = swapchain->dcomp_cpu_compositions;
+    stats->surface_snapshots = swapchain->dcomp_surface_snapshots;
+    stats->surface_downloads = swapchain->dcomp_surface_downloads;
     wined3d_mutex_unlock();
 }
 
@@ -1159,10 +1162,100 @@ struct wined3d_dcomp_frame * CDECL wined3d_dcomp_frame_create_from_pixels(const 
     return frame;
 }
 
+/* The copy is queued on the device's immediate context, behind everything the application queued before it there
+ * (the draw it ended with EndDraw), so no thread waits for rendering: the composition that uses the frame is queued
+ * later on the same command stream. A reused frame is one no scene holds: scene publication drains the command
+ * stream before it replaces frame references, so no queued composition reads it, and the CPU pixels the reference
+ * compositor downloaded from it before can be dropped here. */
+struct wined3d_dcomp_frame * CDECL wined3d_dcomp_frame_create_from_texture(struct wined3d_swapchain *swapchain,
+        struct wined3d_texture *texture, struct wined3d_dcomp_frame *reuse)
+{
+    struct wined3d_resource *source = &texture->resource;
+    struct wined3d_resource_desc desc = {0};
+    struct wined3d_dcomp_frame *frame = NULL;
+    struct wined3d_texture *copy = NULL;
+
+    TRACE("swapchain %p, texture %p, reuse %p.\n", swapchain, texture, reuse);
+
+    if (source->device != swapchain->device || source->type != WINED3D_RTYPE_TEXTURE_2D
+            || (source->format->id != WINED3DFMT_B8G8R8A8_UNORM && source->format->id != WINED3DFMT_R8G8B8A8_UNORM)
+            || source->multisample_type != WINED3D_MULTISAMPLE_NONE || !source->width || !source->height
+            || source->width > 8192 || source->height > 8192)
+        return NULL;
+
+    wined3d_mutex_lock();
+    if (reuse && reuse->refcount == 1 && reuse->gpu_texture && !reuse->owner
+            && reuse->gpu_texture->resource.width == source->width
+            && reuse->gpu_texture->resource.height == source->height
+            && reuse->gpu_texture->resource.format->id == source->format->id)
+    {
+        frame = reuse;
+        ++frame->refcount;
+    }
+    else
+    {
+        desc.resource_type = WINED3D_RTYPE_TEXTURE_2D;
+        desc.format = source->format->id;
+        desc.multisample_type = WINED3D_MULTISAMPLE_NONE;
+        desc.bind_flags = WINED3D_BIND_RENDER_TARGET | WINED3D_BIND_SHADER_RESOURCE;
+        desc.access = WINED3D_RESOURCE_ACCESS_GPU | WINED3D_RESOURCE_ACCESS_MAP_R;
+        desc.width = source->width;
+        desc.height = source->height;
+        desc.depth = 1;
+        if (!(frame = calloc(1, sizeof(*frame)))
+                || FAILED(wined3d_texture_create(swapchain->device, &desc, 1, 1, 0,
+                        NULL, NULL, &wined3d_null_parent_ops, &copy)))
+        {
+            free(frame);
+            wined3d_mutex_unlock();
+            return NULL;
+        }
+        frame->refcount = 1;
+        frame->layer_buffer = -1;
+        frame->gpu_texture = copy;
+    }
+    if (FAILED(wined3d_device_context_copy_sub_resource_region(&swapchain->device->cs->c,
+            &frame->gpu_texture->resource, 0, 0, 0, 0, source, 0, NULL, 0)))
+    {
+        dcomp_frame_release(frame);
+        wined3d_mutex_unlock();
+        return NULL;
+    }
+    free(frame->pixels);
+    frame->pixels = NULL;
+    frame->width = source->width;
+    frame->height = source->height;
+    frame->gpu_valid = TRUE;
+    frame->surface = TRUE;
+    ++swapchain->dcomp_surface_snapshots;
+    wined3d_mutex_unlock();
+    return frame;
+}
+
+BOOL CDECL wined3d_dcomp_frame_is_free(struct wined3d_dcomp_frame *frame)
+{
+    BOOL ret;
+
+    wined3d_mutex_lock();
+    ret = frame->refcount == 1;
+    wined3d_mutex_unlock();
+    return ret;
+}
+
+void CDECL wined3d_dcomp_frame_addref(struct wined3d_dcomp_frame *frame)
+{
+    TRACE("frame %p.\n", frame);
+    wined3d_mutex_lock();
+    ++frame->refcount;
+    wined3d_mutex_unlock();
+}
+
 void CDECL wined3d_dcomp_frame_release(struct wined3d_dcomp_frame *frame)
 {
     TRACE("frame %p.\n", frame);
+    wined3d_mutex_lock();
     dcomp_frame_release(frame);
+    wined3d_mutex_unlock();
 }
 
 static BOOL swapchain_capture_frame(struct wined3d_swapchain *swapchain, struct wined3d_context *context, BOOL unbound)
@@ -1448,8 +1541,8 @@ done:
 }
 
 /* CPU pixels for every layer and the inverse of each layer's transform. */
-static BOOL dcomp_prepare_layers(const struct wined3d_dcomp_target_scene *scene, struct wined3d_context *context,
-        struct dcomp_sample_transform *transforms, BOOL *soft_border)
+static BOOL dcomp_prepare_layers(struct wined3d_swapchain *swapchain, const struct wined3d_dcomp_target_scene *scene,
+        struct wined3d_context *context, struct dcomp_sample_transform *transforms, BOOL *soft_border)
 {
     unsigned int i;
 
@@ -1458,8 +1551,12 @@ static BOOL dcomp_prepare_layers(const struct wined3d_dcomp_target_scene *scene,
     {
         const struct wined3d_dcomp_layer *layer = &scene->layers[i];
         float det = layer->m11 * layer->m22 - layer->m12 * layer->m21;
+        /* on the command stream: a snapshot is downloaded once, an unchanged one keeps its pixels */
         if (layer->frame && !layer->frame->pixels && layer->frame->gpu_valid)
+        {
             if (!dcomp_read_texture(layer->frame, layer->frame->gpu_texture, context)) return FALSE;
+            if (layer->frame->surface) ++swapchain->dcomp_surface_downloads;
+        }
         transforms[i].valid = fabsf(det) >= 1e-7f;
         if (!transforms[i].valid) continue;
         transforms[i].inv11 = layer->m22 / det;
@@ -1489,7 +1586,7 @@ static BOOL swapchain_composite_layers(struct wined3d_swapchain *swapchain, stru
             || swapchain->composite_texture->resource.height != height)
         return FALSE;
 
-    if (!dcomp_prepare_layers(scene, context, transforms, &soft_border)) return FALSE;
+    if (!dcomp_prepare_layers(swapchain, scene, context, transforms, &soft_border)) return FALSE;
 
     /* A fully covering opaque retained image makes an inaccessible foreign
      * GDI backing irrelevant. Never skip it for partial/translucent scenes. */
@@ -1756,7 +1853,7 @@ static RGNDATA *dcomp_shape_region(struct wined3d_swapchain *swapchain, struct w
     BOOL soft_border, inside, same;
     int x, y, run;
 
-    if (!scene->layer_count || !dcomp_prepare_layers(scene, context, transforms, &soft_border)) return NULL;
+    if (!scene->layer_count || !dcomp_prepare_layers(swapchain, scene, context, transforms, &soft_border)) return NULL;
     if (!(rects = malloc(capacity * sizeof(*rects)))) return NULL;
     SetRectEmpty(&bound);
     for (y = 0; y < client->bottom; ++y)

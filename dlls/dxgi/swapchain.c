@@ -35,6 +35,8 @@ static SRWLOCK dcomp_binding_lock = SRWLOCK_INIT;
  * Release. No renderer / window destruction runs while this lock is held. */
 static SRWLOCK dcomp_notification_lock = SRWLOCK_INIT;
 
+static void dcomp_surface_frames_trim(struct d3d11_swapchain *swapchain, BOOL keep);
+
 static void d3d11_present_history_cleanup(struct d3d11_swapchain *swapchain)
 {
     if (swapchain->present_history) wined3d_texture_decref(swapchain->present_history);
@@ -312,6 +314,7 @@ static ULONG STDMETHODCALLTYPE d3d11_swapchain_Release(IDXGISwapChain4 *iface)
         {
             AcquireSRWLockExclusive(&dcomp_binding_lock);
             if (swapchain->target_hwnd) dcomp_remove_repaint_sink(swapchain->target_hwnd, swapchain->sink_wnd);
+            dcomp_surface_frames_trim(swapchain, FALSE);
             ReleaseSRWLockExclusive(&dcomp_binding_lock);
             if (swapchain->sink_wnd != swapchain->comp_wnd) dcomp_destroy_window(swapchain->sink_wnd);
         }
@@ -407,6 +410,8 @@ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_GetPrivateData(IDXGISwapChain4 
         if (!data) return E_INVALIDARG;
         AcquireSRWLockShared(&dcomp_binding_lock);
         wined3d_swapchain_get_dcomp_stats(swapchain->wined3d_swapchain, &stats);
+        stats.surface_reuses = swapchain->surface_reuses;
+        stats.surface_map_readbacks = swapchain->surface_map_readbacks;
         ReleaseSRWLockShared(&dcomp_binding_lock);
         memcpy(data, &stats, sizeof(stats));
         *data_size = sizeof(struct wined3d_dcomp_stats);
@@ -514,6 +519,135 @@ static HRESULT dcomp_surface_frame(ID3D11Texture2D *texture, struct wined3d_dcom
     return hr;
 }
 
+static void dcomp_surface_frames_cleanup(struct dcomp_surface_frames *entry)
+{
+    if (entry->frames[0]) wined3d_dcomp_frame_release(entry->frames[0]);
+    if (entry->frames[1]) wined3d_dcomp_frame_release(entry->frames[1]);
+    if (entry->texture) ID3D11Texture2D_Release(entry->texture);
+}
+
+/* Drops the entries of surfaces the last prepared scene did not show; with keep FALSE, all of them. */
+static void dcomp_surface_frames_trim(struct d3d11_swapchain *swapchain, BOOL keep)
+{
+    unsigned int i, j;
+
+    for (i = j = 0; i < swapchain->surface_frame_count; ++i)
+    {
+        struct dcomp_surface_frames *entry = &swapchain->surface_frames[i];
+        if (keep && entry->used)
+        {
+            entry->used = FALSE;
+            swapchain->surface_frames[j++] = *entry;
+        }
+        else
+            dcomp_surface_frames_cleanup(entry);
+    }
+    swapchain->surface_frame_count = j;
+    if (!j)
+    {
+        free(swapchain->surface_frames);
+        swapchain->surface_frames = NULL;
+        swapchain->surface_frame_capacity = 0;
+    }
+}
+
+static struct dcomp_surface_frames *dcomp_surface_frames_get(struct d3d11_swapchain *swapchain,
+        IWineDCompSurface *surface, ID3D11Texture2D *texture)
+{
+    struct dcomp_surface_frames *entry;
+    unsigned int i;
+
+    for (i = 0; i < swapchain->surface_frame_count; ++i)
+    {
+        entry = &swapchain->surface_frames[i];
+        if (entry->surface != surface) continue;
+        /* the surface was resized: frames of its old texture are no use */
+        if (entry->texture != texture)
+        {
+            dcomp_surface_frames_cleanup(entry);
+            memset(entry, 0, sizeof(*entry));
+            entry->surface = surface;
+            entry->texture = texture;
+            ID3D11Texture2D_AddRef(texture);
+        }
+        return entry;
+    }
+    if (swapchain->surface_frame_count == swapchain->surface_frame_capacity)
+    {
+        unsigned int capacity = max(16, swapchain->surface_frame_capacity * 2);
+        if (!(entry = realloc(swapchain->surface_frames, capacity * sizeof(*entry)))) return NULL;
+        swapchain->surface_frames = entry;
+        swapchain->surface_frame_capacity = capacity;
+    }
+    entry = &swapchain->surface_frames[swapchain->surface_frame_count++];
+    memset(entry, 0, sizeof(*entry));
+    entry->surface = surface;
+    entry->texture = texture;
+    ID3D11Texture2D_AddRef(texture);
+    return entry;
+}
+
+/* A retained frame of a composition surface's last ended draw, called with the committing dcomp device's lock held,
+ * so no draw on the surface begins or ends meanwhile. A surface unchanged since its last frame reuses it. Otherwise
+ * a texture on this swapchain's device is copied on its command stream, behind the draw (no CPU wait); one on
+ * another device (another component's) is read back through that device, as before. The frame returned is the
+ * caller's reference. */
+static HRESULT dcomp_surface_layer_frame(struct d3d11_swapchain *swapchain, IWineDCompSurface *surface,
+        ID3D11Texture2D *texture, struct wined3d_dcomp_frame **out)
+{
+    struct dcomp_surface_frames *entry;
+    struct wined3d_texture *wined3d_texture;
+    struct wined3d_dcomp_frame *frame = NULL, *reuse;
+    unsigned int next;
+    LONG generation = 0;
+    HRESULT hr;
+
+    *out = NULL;
+    IWineDCompSurface_get_generation(surface, &generation);
+    if (!(entry = dcomp_surface_frames_get(swapchain, surface, texture))) return dcomp_surface_frame(texture, out);
+    entry->used = TRUE;
+    if (entry->frames[entry->current] && entry->generation == generation)
+    {
+        wined3d_dcomp_frame_addref(entry->frames[entry->current]);
+        *out = entry->frames[entry->current];
+        ++swapchain->surface_reuses;
+        return S_OK;
+    }
+    next = entry->frames[entry->current] ? !entry->current : entry->current;
+    reuse = entry->frames[next] && wined3d_dcomp_frame_is_free(entry->frames[next]) ? entry->frames[next] : NULL;
+    if ((wined3d_texture = dxgi_wined3d_texture_from_unknown((IUnknown *)texture)))
+        frame = wined3d_dcomp_frame_create_from_texture(swapchain->wined3d_swapchain, wined3d_texture, reuse);
+    if (!frame)
+    {
+        if (!entry->warned)
+        {
+            static LONG once;
+            D3D11_TEXTURE2D_DESC desc;
+
+            ID3D11Texture2D_GetDesc(texture, &desc);
+            if (!InterlockedExchange(&once, 1))
+                FIXME("Reading back composition surfaces of another device (surface %p, %ux%u, format %#x).\n",
+                        surface, desc.Width, desc.Height, desc.Format);
+            else
+                WARN("Reading back composition surface %p (%ux%u, format %#x) of another device.\n",
+                        surface, desc.Width, desc.Height, desc.Format);
+            entry->warned = TRUE;
+        }
+        if (FAILED(hr = dcomp_surface_frame(texture, &frame))) return hr;
+        ++swapchain->surface_map_readbacks;
+    }
+    if (frame != entry->frames[next])
+    {
+        if (entry->frames[next]) wined3d_dcomp_frame_release(entry->frames[next]);
+        entry->frames[next] = frame;
+        wined3d_dcomp_frame_addref(frame);
+    }
+    entry->current = next;
+    entry->generation = generation;
+    *out = frame;
+    return S_OK;
+}
+
 static HRESULT dcomp_binding_target_scene(IWineDCompSwapChain *iface,
         HWND target, const void *scene, BOOL prepare)
 {
@@ -540,6 +674,7 @@ static HRESULT dcomp_binding_target_scene(IWineDCompSwapChain *iface,
         if (swapchain->target_hwnd) dcomp_remove_repaint_sink(swapchain->target_hwnd, swapchain->sink_wnd);
         hr = wined3d_swapchain_set_target_scene(swapchain->wined3d_swapchain, NULL, FALSE);
         dcomp_swapchain_clear_target(swapchain);
+        dcomp_surface_frames_trim(swapchain, FALSE);
         ReleaseSRWLockExclusive(&dcomp_binding_lock);
         return hr;
     }
@@ -585,7 +720,7 @@ static HRESULT dcomp_binding_target_scene(IWineDCompSwapChain *iface,
                 surface_layer = !content_valid;
                 if (content_valid && SUCCEEDED(IWineDCompSurface_get_physical_texture(surface, &texture)))
                 {
-                    if (FAILED(hr = dcomp_surface_frame(texture, &dst_layer->frame)))
+                    if (FAILED(hr = dcomp_surface_layer_frame(swapchain, surface, texture, &dst_layer->frame)))
                     {
                         ID3D11Texture2D_Release(texture);
                         IWineDCompSurface_Release(surface);
@@ -631,6 +766,8 @@ static HRESULT dcomp_binding_target_scene(IWineDCompSwapChain *iface,
 
     if (SUCCEEDED(hr))
         hr = wined3d_swapchain_set_target_scene(swapchain->wined3d_swapchain, &wined3d_scene, prepare);
+    /* only the surfaces of the scene just prepared keep their frames (at most two each) */
+    if (prepare && SUCCEEDED(hr)) dcomp_surface_frames_trim(swapchain, TRUE);
     /* WineD3D took its own references on the surface frames. */
     for (i = 0; i < dcomp_scene->layer_count; ++i)
         if (wined3d_scene.layers[i].frame) wined3d_dcomp_frame_release(wined3d_scene.layers[i].frame);

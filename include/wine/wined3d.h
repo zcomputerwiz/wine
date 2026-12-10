@@ -2986,6 +2986,9 @@ HRESULT __cdecl wined3d_swapchain_set_target_scene(struct wined3d_swapchain *swa
 struct wined3d_dcomp_stats
 {
     UINT64 gpu_captures, cpu_readbacks, gpu_compositions, cpu_compositions;
+    /* composition surfaces: GPU snapshots queued, unchanged surfaces whose snapshot was reused (counted by dxgi),
+     * Map readbacks of surfaces on another device (counted by dxgi), and snapshots the CPU compositor downloaded */
+    UINT64 surface_snapshots, surface_reuses, surface_map_readbacks, surface_downloads;
 };
 void __cdecl wined3d_swapchain_get_dcomp_stats(struct wined3d_swapchain *swapchain,
         struct wined3d_dcomp_stats *stats);
@@ -2994,6 +2997,15 @@ void __cdecl wined3d_swapchain_get_dcomp_stats(struct wined3d_swapchain *swapcha
  * returned frame is refcounted; release it with wined3d_dcomp_frame_release. */
 struct wined3d_dcomp_frame * __cdecl wined3d_dcomp_frame_create_from_pixels(const void *data, unsigned int pitch,
         unsigned int width, unsigned int height, BOOL rgba);
+/* A retained composition frame copied from a texture of the swapchain's device, in the device's command order: no
+ * CPU wait. reuse, if given, is a frame of an earlier call that no scene holds any more; it is refilled instead of
+ * allocating. Returns a new reference, or NULL when the texture cannot be snapshot this way (another device, an
+ * unsupported format): the caller then reads the texture back itself. */
+struct wined3d_dcomp_frame * __cdecl wined3d_dcomp_frame_create_from_texture(struct wined3d_swapchain *swapchain,
+        struct wined3d_texture *texture, struct wined3d_dcomp_frame *reuse);
+/* Whether only the caller's reference holds the frame (no scene shows or prepares it). */
+BOOL __cdecl wined3d_dcomp_frame_is_free(struct wined3d_dcomp_frame *frame);
+void __cdecl wined3d_dcomp_frame_addref(struct wined3d_dcomp_frame *frame);
 void __cdecl wined3d_dcomp_frame_release(struct wined3d_dcomp_frame *frame);
 
 HRESULT __cdecl wined3d_swapchain_state_create(const struct wined3d_swapchain_desc *desc,
