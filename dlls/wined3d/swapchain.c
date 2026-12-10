@@ -143,6 +143,102 @@ static void dcomp_scene_drain(struct wined3d_swapchain *swapchain)
     wined3d_cs_finish(swapchain->device->cs, WINED3D_CS_QUEUE_DEFAULT);
 }
 
+/* dcomp_gpu_scene's layer rule without its window check (no win32u call on the CS here) */
+static BOOL dcomp_census_narrow(const struct wined3d_dcomp_target_scene *scene)
+{
+    BOOL content = FALSE;
+    unsigned int i;
+
+    for (i = 0; i < scene->layer_count; ++i)
+    {
+        const struct wined3d_dcomp_layer *layer = &scene->layers[i];
+        if (layer->opacity != 1.0f || layer->has_clip) return FALSE;
+        if (!layer->frame && !layer->swapchain) continue;
+        if (!layer->ignore_alpha || layer->m11 != 1.0f || layer->m22 != 1.0f
+                || layer->m12 != 0.0f || layer->m21 != 0.0f
+                || floorf(layer->m31) != layer->m31 || floorf(layer->m32) != layer->m32)
+            return FALSE;
+        content = TRUE;
+    }
+    return content;
+}
+
+/* CS thread, +dcomplayers: the features of a scene the CS takes, for the census of the GPU route (WineExplorer
+ * docs/DCOMP_GPU_SCENE.md, D0). Plain data only: no win32u calls. A layer B is a descendant of A when
+ * A < B < A.subtree_end. */
+static void dcomp_scene_census(const struct wined3d_swapchain *swapchain, const struct wined3d_dcomp_target_scene *scene)
+{
+    unsigned int i, j, content = 0, soft = 0, clips = 0, rounded = 0, max_clip_depth = 0, groups = 0, max_group_depth = 0;
+    unsigned int multiply = 0, faded = 0, bilinear = 0, opaque = 0, transformed = 0, fractional = 0, gpu = 0, cpu = 0;
+    unsigned int swapchains = 0, invalid = 0;
+
+    for (i = 0; i < scene->layer_count; ++i)
+    {
+        const struct wined3d_dcomp_layer *layer = &scene->layers[i];
+        unsigned int clip_depth = 0, group_depth = 0, leaves = 0;
+
+        if (layer->frame)
+        {
+            ++content;
+            if (layer->frame->gpu_valid) ++gpu;
+            else if (layer->frame->pixels) ++cpu;
+        }
+        else if (layer->swapchain) ++swapchains;
+        soft += !!layer->soft_border;
+        if (layer->has_clip)
+        {
+            ++clips;
+            if (layer->radius_tl_x > 0.0f || layer->radius_tl_y > 0.0f || layer->radius_tr_x > 0.0f
+                    || layer->radius_tr_y > 0.0f || layer->radius_bl_x > 0.0f || layer->radius_bl_y > 0.0f
+                    || layer->radius_br_x > 0.0f || layer->radius_br_y > 0.0f)
+                ++rounded;
+        }
+        multiply += !!layer->opacity_mode;
+        faded += layer->opacity != 1.0f;
+        bilinear += !!layer->interpolation_mode;
+        opaque += !!layer->ignore_alpha;
+        if (!isfinite(layer->m11) || !isfinite(layer->m12) || !isfinite(layer->m21) || !isfinite(layer->m22)
+                || !isfinite(layer->m31) || !isfinite(layer->m32))
+            ++invalid;
+        else if (layer->m12 != 0.0f || layer->m21 != 0.0f || layer->m11 != 1.0f || layer->m22 != 1.0f)
+            ++transformed;
+        else if (floorf(layer->m31) != layer->m31 || floorf(layer->m32) != layer->m32)
+            ++fractional;
+
+        /* this layer and its ancestors: clips that apply, and isolated groups that need a temporary */
+        for (j = 0; j <= i; ++j)
+        {
+            const struct wined3d_dcomp_layer *a = &scene->layers[j];
+            if (j != i && !(i < a->subtree_end)) continue;
+            if (a->has_clip) ++clip_depth;
+        }
+        for (j = i; j < layer->subtree_end && j < scene->layer_count; ++j)
+            if (scene->layers[j].frame || scene->layers[j].swapchain) ++leaves;
+        if (!layer->opacity_mode && layer->opacity < 1.0f && leaves > 1)
+        {
+            ++groups;
+            for (j = 0; j <= i; ++j)
+            {
+                const struct wined3d_dcomp_layer *a = &scene->layers[j];
+                unsigned int k, a_leaves = 0;
+                if (j != i && !(i < a->subtree_end)) continue;
+                if (a->opacity_mode || a->opacity >= 1.0f) continue;
+                for (k = j; k < a->subtree_end && k < scene->layer_count; ++k)
+                    if (scene->layers[k].frame || scene->layers[k].swapchain) ++a_leaves;
+                if (a_leaves > 1) ++group_depth;
+            }
+        }
+        max_clip_depth = max(max_clip_depth, clip_depth);
+        max_group_depth = max(max_group_depth, group_depth);
+    }
+    TRACE_(dcomplayers)("Census: swapchain %p window %p layers %u content %u (gpu %u cpu %u swapchains %u) soft %u "
+            "clips %u rounded %u clip_depth %u groups %u group_depth %u multiply %u faded %u bilinear %u opaque %u "
+            "transformed %u fractional %u invalid %u narrow_gl %d.\n", swapchain, scene->target_hwnd,
+            scene->layer_count, content, gpu, cpu, swapchains, soft, clips, rounded, max_clip_depth, groups,
+            max_group_depth, multiply, faded, bilinear, opaque, transformed, fractional, invalid,
+            dcomp_census_narrow(scene));
+}
+
 /* CS thread. */
 static void dcomp_scene_apply(void *object)
 {
@@ -174,6 +270,8 @@ static void dcomp_scene_apply(void *object)
     update->surface = surface;
     update->background = background;
     update->has_scene = has_scene;
+    if (swapchain->has_target_scene && TRACE_ON(dcomplayers))
+        dcomp_scene_census(swapchain, &swapchain->target_scene);
 
     AcquireSRWLockExclusive(&swapchain->dcomp_retired_lock);
     list_add_tail(&swapchain->dcomp_retired, &update->entry);
