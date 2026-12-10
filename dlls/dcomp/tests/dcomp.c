@@ -2257,7 +2257,13 @@ enum gpu_scene_kind
     GPU_SCENE_SUBPIXEL,
     GPU_SCENE_SCALE,
     GPU_SCENE_GROUP,
+    GPU_SCENE_UNDERLAY,
 };
+
+/* the GDI background of the underlay scene's window (a DIB pixel 0x40a020); an earlier one is painted first */
+#define GPU_SCENE_UNDERLAY_RGB RGB(0x40, 0xa0, 0x20)
+#define GPU_SCENE_STALE_RGB RGB(0xc0, 0x20, 0x60)
+#define GPU_SCENE_BOTTOM_RGB RGB(0x20, 0x40, 0xc0)  /* the final bottom half, a DIB pixel 0x2040c0 */
 
 #define GPU_SCENE_SIZE 200
 
@@ -2318,8 +2324,29 @@ static BOOL compose_gpu_scene(enum gpu_scene_kind kind, DWORD *pixels, struct dc
     HWND hwnd;
 
     memset(stats, 0, sizeof(*stats));
-    hwnd = CreateWindowExW(WS_EX_TOPMOST, L"static", L"dcomp_gpu_scene", WS_POPUP | WS_VISIBLE,
-            0, 0, GPU_SCENE_SIZE, GPU_SCENE_SIZE, NULL, NULL, NULL, NULL);
+    if (kind == GPU_SCENE_UNDERLAY)
+    {
+        /* a window with a painted GDI background and no opaque layer over all of it: the underlay shows through A
+         * and around both layers */
+        static ATOM class;
+
+        if (!class)
+        {
+            WNDCLASSW wc = {0};
+
+            wc.lpfnWndProc = DefWindowProcW;
+            wc.hInstance = GetModuleHandleW(NULL);
+            wc.hbrBackground = CreateSolidBrush(GPU_SCENE_UNDERLAY_RGB);
+            wc.lpszClassName = L"dcomp_gpu_underlay";
+            class = RegisterClassW(&wc);
+        }
+        hwnd = CreateWindowExW(WS_EX_TOPMOST, L"dcomp_gpu_underlay", L"dcomp_gpu_scene", WS_POPUP | WS_VISIBLE,
+                0, 0, GPU_SCENE_SIZE, GPU_SCENE_SIZE, NULL, NULL, NULL, NULL);
+        UpdateWindow(hwnd);
+    }
+    else
+        hwnd = CreateWindowExW(WS_EX_TOPMOST, L"static", L"dcomp_gpu_scene", WS_POPUP | WS_VISIBLE,
+                0, 0, GPU_SCENE_SIZE, GPU_SCENE_SIZE, NULL, NULL, NULL, NULL);
     ok(hwnd != NULL, "Failed to create window.\n");
     if (!(device = create_d3d11_device()))
     {
@@ -2414,6 +2441,26 @@ static BOOL compose_gpu_scene(enum gpu_scene_kind kind, DWORD *pixels, struct dc
     /* the route compiles its program after the first frame: later Commits use it */
     for (i = 0; i < 4; ++i)
     {
+        if (kind == GPU_SCENE_UNDERLAY && i != 1)
+        {
+            /* another background first, then the final one: the last frames must not show a stale capture */
+            RECT rect = {0, 0, GPU_SCENE_SIZE, GPU_SCENE_SIZE};
+            HBRUSH brush = CreateSolidBrush(i ? GPU_SCENE_UNDERLAY_RGB : GPU_SCENE_STALE_RGB);
+            HDC dc = GetDC(hwnd);
+
+            FillRect(dc, &rect, brush);
+            DeleteObject(brush);
+            if (i)
+            {
+                /* the bottom half differs, so a flipped underlay shows */
+                rect.top = GPU_SCENE_SIZE / 2;
+                brush = CreateSolidBrush(GPU_SCENE_BOTTOM_RGB);
+                FillRect(dc, &rect, brush);
+                DeleteObject(brush);
+            }
+            GdiFlush();
+            ReleaseDC(hwnd, dc);
+        }
         render_surface_color(device, surface, 0.0f, 0.5f, 1.0f);
         commit_and_wait(desktop_device);
         Sleep(50);
@@ -2445,15 +2492,16 @@ done:
 
 static void gpu_scene_child(const char *file)
 {
-    DWORD *pixels = malloc(2 * GPU_SCENE_SIZE * GPU_SCENE_SIZE * sizeof(*pixels)), written;
+    DWORD *pixels = malloc(3 * GPU_SCENE_SIZE * GPU_SCENE_SIZE * sizeof(*pixels)), written;
     struct dcomp_stats stats;
     HANDLE h;
 
     compose_gpu_scene(GPU_SCENE_PLAIN, pixels, &stats);
     ok(stats.gpu_scene_reason == 1, "Got reason %u, expected 1 (disabled).\n", stats.gpu_scene_reason);
     compose_gpu_scene(GPU_SCENE_FADE, pixels + GPU_SCENE_SIZE * GPU_SCENE_SIZE, &stats);
+    compose_gpu_scene(GPU_SCENE_UNDERLAY, pixels + 2 * GPU_SCENE_SIZE * GPU_SCENE_SIZE, &stats);
     h = CreateFileA(file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
-    WriteFile(h, pixels, 2 * GPU_SCENE_SIZE * GPU_SCENE_SIZE * sizeof(*pixels), &written, NULL);
+    WriteFile(h, pixels, 3 * GPU_SCENE_SIZE * GPU_SCENE_SIZE * sizeof(*pixels), &written, NULL);
     CloseHandle(h);
     free(pixels);
 }
@@ -2485,6 +2533,8 @@ static void test_gpu_scene(void)
         {GPU_SCENE_SCALE, 3, "scale"},
         {GPU_SCENE_GROUP, 5, "group"},
     };
+    static const enum gpu_scene_kind compared[] = {GPU_SCENE_PLAIN, GPU_SCENE_FADE, GPU_SCENE_UNDERLAY};
+    static const char *const names[] = {"plain", "fade", "underlay"};
     char path[MAX_PATH], file[MAX_PATH], cmdline[3 * MAX_PATH];
     unsigned int size = GPU_SCENE_SIZE * GPU_SCENE_SIZE, i, j, d, max_diff, diffs;
     DWORD *gpu, *cpu, read;
@@ -2499,13 +2549,13 @@ static void test_gpu_scene(void)
         skip("The GPU scene route is Wine's.\n");
         return;
     }
-    gpu = calloc(2 * size, sizeof(*gpu));
-    cpu = calloc(2 * size, sizeof(*cpu));
+    gpu = calloc(ARRAY_SIZE(compared) * size, sizeof(*gpu));
+    cpu = calloc(ARRAY_SIZE(compared) * size, sizeof(*cpu));
 
-    for (i = 0; i < 2; ++i)
+    for (i = 0; i < ARRAY_SIZE(compared); ++i)
     {
-        winetest_push_context(i ? "fade" : "plain");
-        if (!compose_gpu_scene(i ? GPU_SCENE_FADE : GPU_SCENE_PLAIN, gpu + i * size, &stats))
+        winetest_push_context("%s", names[i]);
+        if (!compose_gpu_scene(compared[i], gpu + i * size, &stats))
         {
             win_skip("No composition counters.\n");
             winetest_pop_context();
@@ -2520,8 +2570,20 @@ static void test_gpu_scene(void)
         ok(!stats.gpu_scene_reason, "Got reason %u.\n", stats.gpu_scene_reason);
         ok(stats.gpu_compositions >= 1, "Got %I64u GPU compositions.\n", stats.gpu_compositions);
         /* B's opaque (0, 0.5, 1) inside its rectangle, A only where B is not */
-        if (!i)
-            ok(gpu[110 * GPU_SCENE_SIZE + 100] == 0x0080ff, "Got %#lx in B.\n", gpu[110 * GPU_SCENE_SIZE + 100]);
+        if (compared[i] != GPU_SCENE_FADE)
+            ok(gpu[i * size + 110 * GPU_SCENE_SIZE + 100] == 0x0080ff, "Got %#lx in B.\n",
+                    gpu[i * size + 110 * GPU_SCENE_SIZE + 100]);
+        if (compared[i] == GPU_SCENE_UNDERLAY)
+        {
+            DWORD outside = gpu[i * size + 190 * GPU_SCENE_SIZE + 190], in_a = gpu[i * size + 20 * GPU_SCENE_SIZE + 20];
+
+            /* the current background (not the earlier one) around the layers, its halves the right way up */
+            ok(outside == 0x2040c0, "Got %#lx outside the layers, bottom.\n", outside);
+            ok(gpu[i * size + 2 * GPU_SCENE_SIZE + 190] == 0x40a020, "Got %#lx at the top.\n",
+                    gpu[i * size + 2 * GPU_SCENE_SIZE + 190]);
+            /* A's premultiplied (0.25, 0, 0.5, 0.5) over it: (96, 80, 144) */
+            ok(pixel_diff(in_a, 0x605090) <= 1, "Got %#lx in A.\n", in_a);
+        }
         winetest_pop_context();
     }
     for (i = 0; i < ARRAY_SIZE(fallbacks); ++i)
@@ -2550,12 +2612,12 @@ static void test_gpu_scene(void)
     ok(h != INVALID_HANDLE_VALUE, "No result from the child.\n");
     if (h != INVALID_HANDLE_VALUE)
     {
-        ReadFile(h, cpu, 2 * size * sizeof(*cpu), &read, NULL);
+        ReadFile(h, cpu, ARRAY_SIZE(compared) * size * sizeof(*cpu), &read, NULL);
         CloseHandle(h);
-        ok(read == 2 * size * sizeof(*cpu), "Read %lu bytes.\n", read);
+        ok(read == ARRAY_SIZE(compared) * size * sizeof(*cpu), "Read %lu bytes.\n", read);
     }
     DeleteFileA(file);
-    for (i = 0; i < 2; ++i)
+    for (i = 0; i < ARRAY_SIZE(compared); ++i)
     {
         for (j = 0, max_diff = 0, diffs = 0; j < size; ++j)
         {
@@ -2563,10 +2625,10 @@ static void test_gpu_scene(void)
             if (d) ++diffs;
             if (d > max_diff) max_diff = d;
         }
-        trace("%s: %u pixels differ, by at most %u.\n", i ? "fade" : "plain", diffs, max_diff);
-        /* plain: one blend per pixel at opacity 1; fade: two layers over the underlay, 1 each */
-        if (!i)
-            ok(!diffs, "plain: %u pixels differ from the CPU compositor, by up to %u.\n", diffs, max_diff);
+        trace("%s: %u pixels differ, by at most %u.\n", names[i], diffs, max_diff);
+        /* plain and underlay: opacity 1, exact; fade: two layers over the underlay, 1 each */
+        if (compared[i] != GPU_SCENE_FADE)
+            ok(!diffs, "%s: %u pixels differ from the CPU compositor, by up to %u.\n", names[i], diffs, max_diff);
         else
             ok(max_diff <= 2, "fade: pixels differ from the CPU compositor by up to %u.\n", max_diff);
     }
