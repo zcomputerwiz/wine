@@ -2392,32 +2392,26 @@ static float dcomp_sample_animation(IDCompositionAnimation *animation, float val
     return dcomp_animation_value_at(anim, (now_100ns - anim->begin_time.QuadPart) / 10000000.0);
 }
 
-/* Sample one clip property (plain value or attached animation) at
- * `now_100ns`. Caller holds the device lock. */
-static float dcomp_clip_sample_value(struct dcomp_rectangle_clip *clip, float value,
-        IDCompositionAnimation *animation, LONGLONG now_100ns)
-{
-    return dcomp_sample_animation(animation, value, now_100ns);
-}
-
 /* Sample all clip properties at `now_100ns` into the visual state's clip and
  * radius fields. Caller holds the device lock. */
 static void dcomp_rectangle_clip_sample(struct dcomp_rectangle_clip *clip, LONGLONG now_100ns,
         struct dcomp_visual_state *state)
 {
+#define SAMPLE(field) dcomp_sample_animation(clip->field##_animation, clip->field, now_100ns)
     state->has_clip = TRUE;
-    state->clip.left = dcomp_clip_sample_value(clip, clip->left, clip->left_animation, now_100ns);
-    state->clip.top = dcomp_clip_sample_value(clip, clip->top, clip->top_animation, now_100ns);
-    state->clip.right = dcomp_clip_sample_value(clip, clip->right, clip->right_animation, now_100ns);
-    state->clip.bottom = dcomp_clip_sample_value(clip, clip->bottom, clip->bottom_animation, now_100ns);
-    state->radius_tl_x = dcomp_clip_sample_value(clip, clip->top_left_radius_x, clip->top_left_radius_x_animation, now_100ns);
-    state->radius_tl_y = dcomp_clip_sample_value(clip, clip->top_left_radius_y, clip->top_left_radius_y_animation, now_100ns);
-    state->radius_tr_x = dcomp_clip_sample_value(clip, clip->top_right_radius_x, clip->top_right_radius_x_animation, now_100ns);
-    state->radius_tr_y = dcomp_clip_sample_value(clip, clip->top_right_radius_y, clip->top_right_radius_y_animation, now_100ns);
-    state->radius_bl_x = dcomp_clip_sample_value(clip, clip->bottom_left_radius_x, clip->bottom_left_radius_x_animation, now_100ns);
-    state->radius_bl_y = dcomp_clip_sample_value(clip, clip->bottom_left_radius_y, clip->bottom_left_radius_y_animation, now_100ns);
-    state->radius_br_x = dcomp_clip_sample_value(clip, clip->bottom_right_radius_x, clip->bottom_right_radius_x_animation, now_100ns);
-    state->radius_br_y = dcomp_clip_sample_value(clip, clip->bottom_right_radius_y, clip->bottom_right_radius_y_animation, now_100ns);
+    state->clip.left = SAMPLE(left);
+    state->clip.top = SAMPLE(top);
+    state->clip.right = SAMPLE(right);
+    state->clip.bottom = SAMPLE(bottom);
+    state->radius_tl_x = SAMPLE(top_left_radius_x);
+    state->radius_tl_y = SAMPLE(top_left_radius_y);
+    state->radius_tr_x = SAMPLE(top_right_radius_x);
+    state->radius_tr_y = SAMPLE(top_right_radius_y);
+    state->radius_bl_x = SAMPLE(bottom_left_radius_x);
+    state->radius_bl_y = SAMPLE(bottom_left_radius_y);
+    state->radius_br_x = SAMPLE(bottom_right_radius_x);
+    state->radius_br_y = SAMPLE(bottom_right_radius_y);
+#undef SAMPLE
 }
 
 /* Sample the effect group's opacity at `now_100ns`, evaluating the attached
@@ -3249,27 +3243,44 @@ static void dcomp_visual_destroy(struct dcomp_visual *visual)
     IDCompositionDevice_Release(&device->IDCompositionDevice_iface);
 }
 
+/* Stores an animation for a float property of the visual; a NULL animation is refused, as for the offsets */
+static HRESULT dcomp_visual_set_float_animation(struct dcomp_visual *visual, IDCompositionAnimation **slot,
+        IDCompositionAnimation *animation)
+{
+    struct dcomp_device *device = visual->device;
+    HRESULT hr;
+
+    EnterCriticalSection(&device->cs);
+    if (SUCCEEDED(hr = dcomp_animation_check_for_property(animation, device)))
+    {
+        IDCompositionAnimation_AddRef(animation);
+        if (*slot) IDCompositionAnimation_Release(*slot);
+        *slot = animation;
+    }
+    LeaveCriticalSection(&device->cs);
+    return hr;
+}
+
+/* Sets a float property of the visual; the plain value replaces an attached animation */
+static void dcomp_visual_set_float(struct dcomp_visual *visual, float *value, IDCompositionAnimation **slot, float v)
+{
+    EnterCriticalSection(&visual->device->cs);
+    *value = v;
+    if (*slot)
+    {
+        IDCompositionAnimation_Release(*slot);
+        *slot = NULL;
+    }
+    LeaveCriticalSection(&visual->device->cs);
+}
+
 static HRESULT STDMETHODCALLTYPE dcomp_visual_SetOffsetXAnimation(IDCompositionVisual2 *iface,
         IDCompositionAnimation *animation)
 {
     struct dcomp_visual *visual = impl_from_IDCompositionVisual2(iface);
-    struct dcomp_device *device = visual->device;
-    HRESULT hr;
 
     TRACE("iface %p, animation %p.\n", iface, animation);
-
-    EnterCriticalSection(&device->cs);
-    if (FAILED(hr = dcomp_animation_check_for_property(animation, device)))
-    {
-        LeaveCriticalSection(&device->cs);
-        return hr;
-    }
-    if (visual->pending.offset_x_animation)
-        IDCompositionAnimation_Release(visual->pending.offset_x_animation);
-    visual->pending.offset_x_animation = animation;
-    IDCompositionAnimation_AddRef(animation);
-    LeaveCriticalSection(&device->cs);
-    return S_OK;
+    return dcomp_visual_set_float_animation(visual, &visual->pending.offset_x_animation, animation);
 }
 
 /* The method NAME: NAME_locked (same arguments) run under the device lock; IMPL_FROM maps the interface to an object
@@ -3285,62 +3296,32 @@ static HRESULT STDMETHODCALLTYPE dcomp_visual_SetOffsetXAnimation(IDCompositionV
         return hr; \
     }
 
-static HRESULT STDMETHODCALLTYPE dcomp_visual_SetOffsetX_locked(IDCompositionVisual2 *iface, float offset_x)
+static HRESULT STDMETHODCALLTYPE dcomp_visual_SetOffsetX(IDCompositionVisual2 *iface, float offset_x)
 {
     struct dcomp_visual *visual = impl_from_IDCompositionVisual2(iface);
+
     TRACE("iface %p, offset_x %f.\n", iface, offset_x);
-    visual->pending.offset_x = offset_x;
-    /* A plain value replaces any attached animation. */
-    if (visual->pending.offset_x_animation)
-    {
-        IDCompositionAnimation_Release(visual->pending.offset_x_animation);
-        visual->pending.offset_x_animation = NULL;
-    }
+    dcomp_visual_set_float(visual, &visual->pending.offset_x, &visual->pending.offset_x_animation, offset_x);
     return S_OK;
 }
-
-DCOMP_LOCKED_METHOD(dcomp_visual_SetOffsetX, impl_from_IDCompositionVisual2,
-        (IDCompositionVisual2 *iface, float offset_x), (iface, offset_x))
 
 static HRESULT STDMETHODCALLTYPE dcomp_visual_SetOffsetYAnimation(IDCompositionVisual2 *iface,
         IDCompositionAnimation *animation)
 {
     struct dcomp_visual *visual = impl_from_IDCompositionVisual2(iface);
-    struct dcomp_device *device = visual->device;
-    HRESULT hr;
 
     TRACE("iface %p, animation %p.\n", iface, animation);
-
-    EnterCriticalSection(&device->cs);
-    if (FAILED(hr = dcomp_animation_check_for_property(animation, device)))
-    {
-        LeaveCriticalSection(&device->cs);
-        return hr;
-    }
-    if (visual->pending.offset_y_animation)
-        IDCompositionAnimation_Release(visual->pending.offset_y_animation);
-    visual->pending.offset_y_animation = animation;
-    IDCompositionAnimation_AddRef(animation);
-    LeaveCriticalSection(&device->cs);
-    return S_OK;
+    return dcomp_visual_set_float_animation(visual, &visual->pending.offset_y_animation, animation);
 }
 
-static HRESULT STDMETHODCALLTYPE dcomp_visual_SetOffsetY_locked(IDCompositionVisual2 *iface, float offset_y)
+static HRESULT STDMETHODCALLTYPE dcomp_visual_SetOffsetY(IDCompositionVisual2 *iface, float offset_y)
 {
     struct dcomp_visual *visual = impl_from_IDCompositionVisual2(iface);
+
     TRACE("iface %p, offset_y %f.\n", iface, offset_y);
-    visual->pending.offset_y = offset_y;
-    /* A plain value replaces any attached animation. */
-    if (visual->pending.offset_y_animation)
-    {
-        IDCompositionAnimation_Release(visual->pending.offset_y_animation);
-        visual->pending.offset_y_animation = NULL;
-    }
+    dcomp_visual_set_float(visual, &visual->pending.offset_y, &visual->pending.offset_y_animation, offset_y);
     return S_OK;
 }
-
-DCOMP_LOCKED_METHOD(dcomp_visual_SetOffsetY, impl_from_IDCompositionVisual2,
-        (IDCompositionVisual2 *iface, float offset_y), (iface, offset_y))
 
 static HRESULT STDMETHODCALLTYPE dcomp_visual_SetTransformObject(IDCompositionVisual2 *iface,
         IDCompositionTransform *transform)
@@ -3844,37 +3825,6 @@ static HRESULT STDMETHODCALLTYPE dcomp_visual_SetDepthMode(IDCompositionVisual3 
     return S_OK;
 }
 
-/* Stores an animation for a float property of the visual; a NULL animation is refused, as for the offsets */
-static HRESULT dcomp_visual_set_float_animation(struct dcomp_visual *visual, IDCompositionAnimation **slot,
-        IDCompositionAnimation *animation)
-{
-    struct dcomp_device *device = visual->device;
-    HRESULT hr;
-
-    EnterCriticalSection(&device->cs);
-    if (SUCCEEDED(hr = dcomp_animation_check_for_property(animation, device)))
-    {
-        IDCompositionAnimation_AddRef(animation);
-        if (*slot) IDCompositionAnimation_Release(*slot);
-        *slot = animation;
-    }
-    LeaveCriticalSection(&device->cs);
-    return hr;
-}
-
-/* Sets a float property of the visual; the plain value replaces an attached animation */
-static void dcomp_visual_set_float(struct dcomp_visual *visual, float *value, IDCompositionAnimation **slot, float v)
-{
-    EnterCriticalSection(&visual->device->cs);
-    *value = v;
-    if (*slot)
-    {
-        IDCompositionAnimation_Release(*slot);
-        *slot = NULL;
-    }
-    LeaveCriticalSection(&visual->device->cs);
-}
-
 static HRESULT STDMETHODCALLTYPE dcomp_visual_SetOffsetZAnimation(IDCompositionVisual3 *iface, IDCompositionAnimation *animation)
 {
     struct dcomp_visual *visual = impl_from_IDCompositionVisual2(dcomp_visual2_from_visual3(iface));
@@ -4362,18 +4312,8 @@ static void dcomp_visual_apply_commit(struct dcomp_visual *visual, LONGLONG now_
 
     /* Sample attached offset animations once at the commit reference time so
      * the retained-scene renderer uses the plain floats unchanged. */
-    if (visual->active.offset_x_animation)
-    {
-        struct dcomp_animation *anim = impl_from_IDCompositionAnimation(visual->active.offset_x_animation);
-        double elapsed = (now_100ns - anim->begin_time.QuadPart) / 10000000.0;
-        visual->active.offset_x = dcomp_animation_value_at(anim, elapsed);
-    }
-    if (visual->active.offset_y_animation)
-    {
-        struct dcomp_animation *anim = impl_from_IDCompositionAnimation(visual->active.offset_y_animation);
-        double elapsed = (now_100ns - anim->begin_time.QuadPart) / 10000000.0;
-        visual->active.offset_y = dcomp_animation_value_at(anim, elapsed);
-    }
+    visual->active.offset_x = dcomp_sample_animation(visual->active.offset_x_animation, visual->active.offset_x, now_100ns);
+    visual->active.offset_y = dcomp_sample_animation(visual->active.offset_y_animation, visual->active.offset_y, now_100ns);
 
     /* Dynamically evaluate attached clip_obj and effect */
     if (visual->active.clip_obj)
@@ -4606,18 +4546,8 @@ static void dcomp_collect_pending(struct dcomp_visual *visual,
         dcomp_rectangle_clip_sample(clip, now_100ns, &state);
     }
     /* Sample attached offset animations once at the commit reference time. */
-    if (state.offset_x_animation)
-    {
-        struct dcomp_animation *anim = impl_from_IDCompositionAnimation(state.offset_x_animation);
-        double elapsed = (now_100ns - anim->begin_time.QuadPart) / 10000000.0;
-        state.offset_x = dcomp_animation_value_at(anim, elapsed);
-    }
-    if (state.offset_y_animation)
-    {
-        struct dcomp_animation *anim = impl_from_IDCompositionAnimation(state.offset_y_animation);
-        double elapsed = (now_100ns - anim->begin_time.QuadPart) / 10000000.0;
-        state.offset_y = dcomp_animation_value_at(anim, elapsed);
-    }
+    state.offset_x = dcomp_sample_animation(state.offset_x_animation, state.offset_x, now_100ns);
+    state.offset_y = dcomp_sample_animation(state.offset_y_animation, state.offset_y, now_100ns);
     if (state.effect)
         state.opacity = dcomp_effect_group_sample_opacity(
                 impl_from_IDCompositionEffectGroup((IDCompositionEffectGroup *)state.effect), now_100ns);
