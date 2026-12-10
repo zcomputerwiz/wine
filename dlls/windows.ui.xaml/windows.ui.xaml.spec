@@ -13,3 +13,6 @@
 @ stub InitializeXamlDiagnosticsEx
 @ stub OverrideXamlMetadataProvider
 @ stub OverrideXamlResourcePropertyBag
+
+# Wine internal: kernelbase starts the XAML component early (BNPAD-23)
+@ stdcall -private __wine_xaml_start_component()

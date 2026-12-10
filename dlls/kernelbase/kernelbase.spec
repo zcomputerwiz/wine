@@ -1830,3 +1830,6 @@
 @ stdcall lstrlenW(wstr) KERNELBASE_lstrlenW
 # @ stub time
 # @ stub wprintf
+
+# Wine internal: ntdll calls it once the process's DLLs are attached (BNPAD-23)
+@ stdcall -private __wine_package_process_start()
