@@ -45,6 +45,9 @@
 extern IActivationFactory *drawing_attributes_factory;
 extern IActivationFactory *stroke_container_factory;
 extern IActivationFactory *wet_stroke_source_factory;
+extern IActivationFactory *ruler_factory;
+
+HRESULT presenter_add_ruler( IInkPresenter *ink_presenter );
 
 HRESULT drawing_attributes_copy( IInkDrawingAttributes *src, IInkDrawingAttributes **out );
 HRESULT stroke_container_create( IInkStrokeContainer **out );

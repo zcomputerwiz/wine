@@ -17,6 +17,7 @@
  */
 #define COBJMACROS
 #include "initguid.h"
+#include <math.h>
 #include <stdarg.h>
 #include <string.h>
 
@@ -446,6 +447,102 @@ static void test_InkStrokeContainer(void)
     IActivationFactory_Release( factory );
 }
 
+/* a new ruler's settings are those of Windows 11 */
+static void test_ruler( IInkPresenterRuler *ruler )
+{
+    IInkPresenterStencil *stencil;
+    IInkPresenterRuler2 *ruler2;
+    InkPresenterStencilKind kind;
+    Color color;
+    Matrix3x2 m;
+    boolean value;
+    DOUBLE d;
+    HRESULT hr;
+
+    check_interface( ruler, &IID_IWeakReferenceSource, TRUE );
+    hr = IInkPresenterRuler_QueryInterface( ruler, &IID_IInkPresenterStencil, (void **)&stencil );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInkPresenterStencil_get_Kind( stencil, &kind );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( kind == InkPresenterStencilKind_Ruler, "got %d.\n", kind );
+    hr = IInkPresenterStencil_get_IsVisible( stencil, &value );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( value == FALSE, "got %d.\n", value );
+    hr = IInkPresenterStencil_get_BackgroundColor( stencil, &color );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( color.A == 0xff && color.R == 0xe6 && color.G == 0xe6 && color.B == 0xe6, "got %02x%02x%02x%02x.\n",
+        color.A, color.R, color.G, color.B );
+    hr = IInkPresenterStencil_get_ForegroundColor( stencil, &color );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( color.A == 0xff && color.R == 0 && color.G == 0 && color.B == 0, "got %02x%02x%02x%02x.\n",
+        color.A, color.R, color.G, color.B );
+    hr = IInkPresenterStencil_get_Transform( stencil, &m );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( fabsf( m.M11 - 0.707107f ) < 1e-5 && fabsf( m.M12 - 0.707107f ) < 1e-5 && fabsf( m.M21 + 0.707107f ) < 1e-5 &&
+        fabsf( m.M22 - 0.707107f ) < 1e-5 && fabsf( m.M31 + 42.4264f ) < 1e-3 && fabsf( m.M32 + 127.279f ) < 1e-3,
+        "got %f %f %f %f %f %f.\n", m.M11, m.M12, m.M21, m.M22, m.M31, m.M32 );
+    hr = IInkPresenterStencil_put_IsVisible( stencil, TRUE );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInkPresenterStencil_get_IsVisible( stencil, &value );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( value == TRUE, "got %d.\n", value );
+    IInkPresenterStencil_Release( stencil );
+
+    hr = IInkPresenterRuler_get_Length( ruler, &d );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( d == 2001.5, "got %f.\n", d );
+    hr = IInkPresenterRuler_get_Width( ruler, &d );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( d == 120, "got %f.\n", d );
+    hr = IInkPresenterRuler_put_Length( ruler, -5 );
+    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
+    hr = IInkPresenterRuler_put_Length( ruler, 0 );
+    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
+    hr = IInkPresenterRuler_get_Length( ruler, &d );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( d == 2001.5, "got %f.\n", d );
+    hr = IInkPresenterRuler_put_Width( ruler, -5 );
+    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
+    hr = IInkPresenterRuler_put_Width( ruler, 1e9 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInkPresenterRuler_get_Width( ruler, &d );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( d == 1e9, "got %f.\n", d );
+
+    hr = IInkPresenterRuler_QueryInterface( ruler, &IID_IInkPresenterRuler2, (void **)&ruler2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInkPresenterRuler2_get_AreTickMarksVisible( ruler2, &value );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( value == TRUE, "got %d.\n", value );
+    hr = IInkPresenterRuler2_get_IsCompassVisible( ruler2, &value );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( value == TRUE, "got %d.\n", value );
+    IInkPresenterRuler2_Release( ruler2 );
+}
+
+static void test_InkPresenterRuler(void)
+{
+    static const WCHAR *name = RuntimeClass_Windows_UI_Input_Inking_InkPresenterRuler;
+    IActivationFactory *factory;
+    HSTRING str;
+    HRESULT hr;
+
+    hr = WindowsCreateString( name, wcslen( name ), &str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = RoGetActivationFactory( str, &IID_IActivationFactory, (void **)&factory );
+    WindowsDeleteString( str );
+    ok( hr == S_OK || broken( hr == REGDB_E_CLASSNOTREG ), "got hr %#lx.\n", hr );
+    if (hr == REGDB_E_CLASSNOTREG)
+    {
+        win_skip( "%s runtimeclass not registered, skipping tests.\n", wine_dbgstr_w( name ) );
+        return;
+    }
+    check_interface( factory, &IID_IUnknown, TRUE );
+    check_interface( factory, &IID_IInspectable, TRUE );
+    check_interface( factory, &IID_IInkPresenterRulerFactory, TRUE );
+    IActivationFactory_Release( factory );
+}
+
 static void test_CoreWetStrokeUpdateSource(void)
 {
     static const WCHAR *name = RuntimeClass_Windows_UI_Input_Inking_Core_CoreWetStrokeUpdateSource;
@@ -526,6 +623,8 @@ static void test_InkPresenter(void)
     InkHighContrastAdjustment high_contrast;
     ICoreWetStrokeUpdateSourceStatics *wet_statics;
     ICoreWetStrokeUpdateSource *wet, *wet2;
+    IInkPresenterRulerFactory *ruler_factory;
+    IInkPresenterRuler *ruler, *ruler2;
     IWeakReferenceSource *weak_source;
     IWeakReference *weak;
     IInkPresenter *presenter, *presenter2;
@@ -769,6 +868,21 @@ static void test_InkPresenter(void)
     ok( presenter2 == presenter, "got another presenter.\n" );
     IInkPresenter_Release( presenter2 );
 
+    /* a presenter's ruler: one only */
+    hr = WindowsCreateString( RuntimeClass_Windows_UI_Input_Inking_InkPresenterRuler,
+                              wcslen( RuntimeClass_Windows_UI_Input_Inking_InkPresenterRuler ), &str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = RoGetActivationFactory( str, &IID_IInkPresenterRulerFactory, (void **)&ruler_factory );
+    WindowsDeleteString( str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInkPresenterRulerFactory_Create( ruler_factory, presenter, &ruler );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInkPresenterRulerFactory_Create( ruler_factory, presenter, &ruler2 );
+    ok( hr == E_ILLEGAL_METHOD_CALL, "got hr %#lx.\n", hr );
+    IInkPresenterRulerFactory_Release( ruler_factory );
+    test_ruler( ruler );
+    IInkPresenterRuler_Release( ruler );
+
     /* the wet strokes of a presenter: the same source each time */
     hr = WindowsCreateString( RuntimeClass_Windows_UI_Input_Inking_Core_CoreWetStrokeUpdateSource,
                               wcslen( RuntimeClass_Windows_UI_Input_Inking_Core_CoreWetStrokeUpdateSource ), &str );
@@ -824,6 +938,7 @@ START_TEST(inking)
 
     test_InkDrawingAttributes();
     test_InkStrokeContainer();
+    test_InkPresenterRuler();
     test_CoreWetStrokeUpdateSource();
     test_InkPresenter();
 

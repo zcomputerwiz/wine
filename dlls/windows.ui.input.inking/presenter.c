@@ -58,6 +58,7 @@ struct presenter
     IInkDrawingAttributes *attributes;
     BOOL custom_drying;
     BOOL drying;
+    BOOL has_ruler;
 
     struct event_handlers strokes_collected;
     struct event_handlers strokes_erased;
@@ -888,6 +889,25 @@ static struct wet_statics wet_statics =
 };
 
 IActivationFactory *wet_stroke_source_factory = &wet_statics.IActivationFactory_iface;
+
+/* a presenter has one ruler (Windows 11: a second one is an illegal call) */
+HRESULT presenter_add_ruler( IInkPresenter *ink_presenter )
+{
+    struct presenter *impl;
+    HRESULT hr = S_OK;
+
+    if (ink_presenter->lpVtbl != &presenter_vtbl)
+    {
+        FIXME( "presenter %p is not Wine's.\n", ink_presenter );
+        return E_INVALIDARG;
+    }
+    impl = impl_from_IInkPresenter( ink_presenter );
+    EnterCriticalSection( &impl->cs );
+    if (impl->has_ruler) hr = E_ILLEGAL_METHOD_CALL;
+    impl->has_ruler = TRUE;
+    LeaveCriticalSection( &impl->cs );
+    return hr;
+}
 
 /* the presenter of a new InkCanvas: input enabled for pens, inking, the default drawing attributes, an empty container */
 HRESULT WINAPI WineInkCreatePresenter( IInkPresenter **out )

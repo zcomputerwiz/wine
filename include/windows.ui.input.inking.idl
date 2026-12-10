@@ -36,6 +36,7 @@ namespace Windows.UI.Input.Inking {
     typedef enum InkInputProcessingMode InkInputProcessingMode;
     typedef enum InkInputRightDragAction InkInputRightDragAction;
     typedef enum InkPresenterPredefinedConfiguration InkPresenterPredefinedConfiguration;
+    typedef enum InkPresenterStencilKind InkPresenterStencilKind;
     typedef enum PenTipShape PenTipShape;
 
     interface IInkInputConfiguration;
@@ -46,6 +47,10 @@ namespace Windows.UI.Input.Inking {
     interface IInkPresenter;
     interface IInkPresenter2;
     interface IInkPresenter3;
+    interface IInkPresenterRuler;
+    interface IInkPresenterRuler2;
+    interface IInkPresenterRulerFactory;
+    interface IInkPresenterStencil;
     interface IInkRecognitionResult;
     interface IInkStroke;
     interface IInkStrokeContainer;
@@ -61,6 +66,7 @@ namespace Windows.UI.Input.Inking {
     runtimeclass InkInputProcessingConfiguration;
     runtimeclass InkPoint;
     runtimeclass InkPresenter;
+    runtimeclass InkPresenterRuler;
     runtimeclass InkRecognitionResult;
     runtimeclass InkStroke;
     runtimeclass InkStrokeContainer;
@@ -155,6 +161,17 @@ namespace Windows.UI.Input.Inking {
     {
         SimpleSinglePointer   = 0,
         SimpleMultiplePointer = 1
+    };
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0)
+    ]
+    enum InkPresenterStencilKind
+    {
+        Other = 0,
+        Ruler = 1,
+        [contract(Windows.Foundation.UniversalApiContract, 4.0)]
+        Protractor = 2
     };
 
     [
@@ -476,6 +493,60 @@ namespace Windows.UI.Input.Inking {
     }
 
     [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        uuid(30d12d6d-3e06-4d02-b116-277fb5d8addc)
+    ]
+    interface IInkPresenterStencil : IInspectable
+    {
+        [propget] HRESULT Kind([out, retval] Windows.UI.Input.Inking.InkPresenterStencilKind *value);
+        [propget] HRESULT IsVisible([out, retval] boolean *value);
+        [propput] HRESULT IsVisible([in] boolean value);
+        [propget] HRESULT BackgroundColor([out, retval] Windows.UI.Color *value);
+        [propput] HRESULT BackgroundColor([in] Windows.UI.Color value);
+        [propget] HRESULT ForegroundColor([out, retval] Windows.UI.Color *value);
+        [propput] HRESULT ForegroundColor([in] Windows.UI.Color value);
+        [propget] HRESULT Transform([out, retval] Windows.Foundation.Numerics.Matrix3x2 *value);
+        [propput] HRESULT Transform([in] Windows.Foundation.Numerics.Matrix3x2 value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.UI.Input.Inking.InkPresenterRuler),
+        uuid(6cda7d5a-dec7-4dd7-877a-2133f183d48a)
+    ]
+    interface IInkPresenterRuler : IInspectable
+        requires Windows.UI.Input.Inking.IInkPresenterStencil
+    {
+        [propget] HRESULT Length([out, retval] DOUBLE *value);
+        [propput] HRESULT Length([in] DOUBLE value);
+        [propget] HRESULT Width([out, retval] DOUBLE *value);
+        [propput] HRESULT Width([in] DOUBLE value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 4.0),
+        exclusiveto(Windows.UI.Input.Inking.InkPresenterRuler),
+        uuid(45130dc1-bc61-44d4-a423-54712ae671c4)
+    ]
+    interface IInkPresenterRuler2 : IInspectable
+    {
+        [propget] HRESULT AreTickMarksVisible([out, retval] boolean *value);
+        [propput] HRESULT AreTickMarksVisible([in] boolean value);
+        [propget] HRESULT IsCompassVisible([out, retval] boolean *value);
+        [propput] HRESULT IsCompassVisible([in] boolean value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.UI.Input.Inking.InkPresenterRuler),
+        uuid(34361beb-9001-4a4b-a690-69dbaf63e501)
+    ]
+    interface IInkPresenterRulerFactory : IInspectable
+    {
+        HRESULT Create([in] Windows.UI.Input.Inking.InkPresenter *ink_presenter, [out, retval] Windows.UI.Input.Inking.InkPresenterRuler **ruler);
+    }
+
+    [
         contract(Windows.Foundation.UniversalApiContract, 1.0),
         exclusiveto(Windows.UI.Input.Inking.InkSynchronizer),
         uuid(9b9ea160-ae9b-45f9-8407-4b493b163661)
@@ -692,6 +763,18 @@ namespace Windows.UI.Input.Inking {
     {
         [default] interface Windows.UI.Input.Inking.IInkPoint;
         [contract(Windows.Foundation.UniversalApiContract, 4.0)] interface Windows.UI.Input.Inking.IInkPoint2;
+    }
+
+    [
+        activatable(Windows.UI.Input.Inking.IInkPresenterRulerFactory, Windows.Foundation.UniversalApiContract, 3.0),
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        marshaling_behavior(agile)
+    ]
+    runtimeclass InkPresenterRuler
+    {
+        [default] interface Windows.UI.Input.Inking.IInkPresenterRuler;
+        interface Windows.UI.Input.Inking.IInkPresenterStencil;
+        [contract(Windows.Foundation.UniversalApiContract, 4.0)] interface Windows.UI.Input.Inking.IInkPresenterRuler2;
     }
 }
 

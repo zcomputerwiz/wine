@@ -8,4 +8,5 @@ SOURCES = \
 	drawing.c \
 	main.c \
 	presenter.c \
+	ruler.c \
 	weakref.c
