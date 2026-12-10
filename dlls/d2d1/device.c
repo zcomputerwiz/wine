@@ -4999,6 +4999,121 @@ shape_info[] =
      "curve",                       shape_vs_code_curve,          sizeof(shape_vs_code_curve) - 1},
 };
 
+/* Queue one degenerate draw for each fill shape into a 1x1 target, without waiting for it, so that the command
+ * stream compiles and links those shader programs while the application thread still does other work. A new
+ * context's first real draw (often followed at once by a GetDC that waits for it) then finds them ready.
+ * WINE_D2D_NO_WARMUP=1 turns it off. */
+static void d2d_device_context_warm_up(struct d2d_device_context *render_target)
+{
+    static const enum d2d_shape_type shapes[] = {D2D_SHAPE_TYPE_TRIANGLE, D2D_SHAPE_TYPE_CURVE};
+    static const BYTE zero[256];
+    ID3D11RenderTargetView *rtv = NULL;
+    ID3DDeviceContextState *prev_state;
+    D3D11_SUBRESOURCE_DATA buffer_data;
+    D3D11_TEXTURE2D_DESC texture_desc;
+    ID3D11DeviceContext1 *context;
+    D3D11_BUFFER_DESC buffer_desc;
+    ID3D11Texture2D *texture;
+    D3D11_RECT scissor_rect;
+    ID3D11Buffer *vb = NULL;
+    UINT stride, offset;
+    D3D11_VIEWPORT vp;
+    const char *env;
+    unsigned int i;
+    HRESULT hr;
+
+    if ((env = getenv("WINE_D2D_NO_WARMUP")) && *env && *env != '0')
+        return;
+
+    texture_desc.Width = 1;
+    texture_desc.Height = 1;
+    texture_desc.MipLevels = 1;
+    texture_desc.ArraySize = 1;
+    texture_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    texture_desc.SampleDesc.Count = 1;
+    texture_desc.SampleDesc.Quality = 0;
+    texture_desc.Usage = D3D11_USAGE_DEFAULT;
+    texture_desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+    texture_desc.CPUAccessFlags = 0;
+    texture_desc.MiscFlags = 0;
+    if (FAILED(hr = ID3D11Device1_CreateTexture2D(render_target->d3d_device, &texture_desc, NULL, &texture)))
+    {
+        WARN("Failed to create the warm-up target, hr %#lx.\n", hr);
+        return;
+    }
+    hr = ID3D11Device1_CreateRenderTargetView(render_target->d3d_device, (ID3D11Resource *)texture, NULL, &rtv);
+    ID3D11Texture2D_Release(texture);
+    if (FAILED(hr))
+    {
+        WARN("Failed to create the warm-up target view, hr %#lx.\n", hr);
+        return;
+    }
+
+    buffer_desc.ByteWidth = sizeof(zero);
+    buffer_desc.Usage = D3D11_USAGE_DEFAULT;
+    buffer_desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    buffer_desc.CPUAccessFlags = 0;
+    buffer_desc.MiscFlags = 0;
+    buffer_data.pSysMem = zero;
+    buffer_data.SysMemPitch = 0;
+    buffer_data.SysMemSlicePitch = 0;
+    if (FAILED(hr = ID3D11Device1_CreateBuffer(render_target->d3d_device, &buffer_desc, &buffer_data, &vb)))
+    {
+        WARN("Failed to create the warm-up vertex buffer, hr %#lx.\n", hr);
+        ID3D11RenderTargetView_Release(rtv);
+        return;
+    }
+
+    vp.TopLeftX = 0.0f;
+    vp.TopLeftY = 0.0f;
+    vp.Width = 1.0f;
+    vp.Height = 1.0f;
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+    scissor_rect.left = scissor_rect.top = 0;
+    scissor_rect.right = scissor_rect.bottom = 1;
+
+    if (render_target->cs)
+        EnterCriticalSection(render_target->cs);
+
+    ID3D11Device1_GetImmediateContext1(render_target->d3d_device, &context);
+    ID3D11DeviceContext1_SwapDeviceContextState(context, render_target->d3d_state, &prev_state);
+
+    ID3D11DeviceContext1_IASetPrimitiveTopology(context, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D11DeviceContext1_VSSetConstantBuffers(context, 0, 1, &render_target->vs_cb);
+    ID3D11DeviceContext1_PSSetConstantBuffers(context, 0, 1, &render_target->ps_cb);
+    ID3D11DeviceContext1_PSSetShader(context, render_target->ps, NULL, 0);
+    ID3D11DeviceContext1_RSSetViewports(context, 1, &vp);
+    ID3D11DeviceContext1_RSSetScissorRects(context, 1, &scissor_rect);
+    ID3D11DeviceContext1_RSSetState(context, render_target->rs);
+    ID3D11DeviceContext1_OMSetRenderTargets(context, 1, &rtv, NULL);
+    ID3D11DeviceContext1_OMSetBlendState(context, NULL, NULL, D3D11_DEFAULT_SAMPLE_MASK);
+    /* zero vertices: every triangle is degenerate, nothing is drawn; the stride covers every shape's layout */
+    stride = 64;
+    offset = 0;
+    ID3D11DeviceContext1_IASetVertexBuffers(context, 0, 1, &vb, &stride, &offset);
+    for (i = 0; i < ARRAY_SIZE(shapes); ++i)
+    {
+        struct d2d_shape_resources *shape_resources = &render_target->shape_resources[shapes[i]];
+
+        ID3D11DeviceContext1_IASetInputLayout(context, shape_resources->il);
+        ID3D11DeviceContext1_VSSetShader(context, shape_resources->vs, NULL, 0);
+        ID3D11DeviceContext1_Draw(context, 3, 0);
+    }
+    ID3D11DeviceContext1_Flush(context);
+
+    ID3D11DeviceContext1_SwapDeviceContextState(context, prev_state, NULL);
+    ID3D11DeviceContext1_Release(context);
+    ID3DDeviceContextState_Release(prev_state);
+
+    if (render_target->cs)
+        LeaveCriticalSection(render_target->cs);
+
+    ID3D11Buffer_Release(vb);
+    ID3D11RenderTargetView_Release(rtv);
+    TRACE("Queued %u warm-up draws.\n", (unsigned int)ARRAY_SIZE(shapes));
+}
+
 static HRESULT d2d_device_context_init(struct d2d_device_context *render_target,
         struct d2d_device *device, IUnknown *outer_unknown, const struct d2d_device_context_ops *ops)
 {
@@ -5189,6 +5304,8 @@ static HRESULT d2d_device_context_init(struct d2d_device_context *render_target,
 
     render_target->desc.dpiX = 96.0f;
     render_target->desc.dpiY = 96.0f;
+
+    d2d_device_context_warm_up(render_target);
 
     return S_OK;
 

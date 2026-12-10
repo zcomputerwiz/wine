@@ -7426,6 +7426,87 @@ static void test_dxgi_surface_target_gdi_interop(BOOL d3d11)
     release_test_context(&ctx);
 }
 
+/* The first GetDC on a new target, right after its first draws, sees them: in Wine, the draws may still wait for
+ * shader programs that the target's warm-up queued. */
+static void test_first_draw_get_dc(BOOL d3d11)
+{
+    static const D2D1_COLOR_F clear_colour = {0.0f, 0.0f, 1.0f, 1.0f}, fill_colour = {0.0f, 1.0f, 0.0f, 1.0f};
+    ID2D1GdiInteropRenderTarget *interop;
+    D2D1_RENDER_TARGET_PROPERTIES desc;
+    struct d2d1_test_context ctx;
+    ID2D1SolidColorBrush *brush;
+    D2D1_ELLIPSE ellipse;
+    ID2D1RenderTarget *rt;
+    IDXGISurface *surface;
+    COLORREF colour;
+    D2D1_RECT_F rect;
+    unsigned int i;
+    ULONG refcount;
+    HRESULT hr;
+    HDC dc;
+
+    if (!init_test_context(&ctx, d3d11))
+        return;
+
+    desc.type = D2D1_RENDER_TARGET_TYPE_DEFAULT;
+    desc.pixelFormat.format = DXGI_FORMAT_UNKNOWN;
+    desc.pixelFormat.alphaMode = D2D1_ALPHA_MODE_IGNORE;
+    desc.dpiX = 0.0f;
+    desc.dpiY = 0.0f;
+    desc.usage = D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE;
+    desc.minLevel = D2D1_FEATURE_LEVEL_DEFAULT;
+
+    /* 0: a rectangle (triangles), 1: an ellipse (curves) */
+    for (i = 0; i < 2; ++i)
+    {
+        winetest_push_context("shape %u", i);
+
+        surface = create_surface(ctx.device, 64, 64, D3D10_BIND_RENDER_TARGET,
+                D3D10_RESOURCE_MISC_GDI_COMPATIBLE, DXGI_FORMAT_B8G8R8A8_UNORM);
+        ok(!!surface, "Failed to create a surface.\n");
+        hr = ID2D1Factory_CreateDxgiSurfaceRenderTarget(ctx.factory, surface, &desc, &rt);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        hr = ID2D1RenderTarget_QueryInterface(rt, &IID_ID2D1GdiInteropRenderTarget, (void **)&interop);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        hr = ID2D1RenderTarget_CreateSolidColorBrush(rt, &fill_colour, NULL, &brush);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+        ID2D1RenderTarget_BeginDraw(rt);
+        ID2D1RenderTarget_Clear(rt, &clear_colour);
+        if (!i)
+        {
+            set_rect(&rect, 8.0f, 8.0f, 40.0f, 40.0f);
+            ID2D1RenderTarget_FillRectangle(rt, &rect, (ID2D1Brush *)brush);
+        }
+        else
+        {
+            set_point(&ellipse.point, 24.0f, 24.0f);
+            ellipse.radiusX = ellipse.radiusY = 16.0f;
+            ID2D1RenderTarget_FillEllipse(rt, &ellipse, (ID2D1Brush *)brush);
+        }
+        hr = ID2D1GdiInteropRenderTarget_GetDC(interop, D2D1_DC_INITIALIZE_MODE_COPY, &dc);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        colour = GetPixel(dc, 24, 24);
+        ok(colour == RGB(0, 255, 0), "Got unexpected colour 0x%08lx.\n", colour);
+        colour = GetPixel(dc, 56, 56);
+        ok(colour == RGB(0, 0, 255), "Got unexpected colour 0x%08lx.\n", colour);
+        hr = ID2D1GdiInteropRenderTarget_ReleaseDC(interop, NULL);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        hr = ID2D1RenderTarget_EndDraw(rt, NULL, NULL);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+        ID2D1SolidColorBrush_Release(brush);
+        ID2D1GdiInteropRenderTarget_Release(interop);
+        ID2D1RenderTarget_Release(rt);
+        refcount = IDXGISurface_Release(surface);
+        ok(!refcount, "Unexpected refcount %lu.\n", refcount);
+
+        winetest_pop_context();
+    }
+
+    release_test_context(&ctx);
+}
+
 #define test_compatible_target_size(r) test_compatible_target_size_(__LINE__, r)
 static void test_compatible_target_size_(unsigned int line, ID2D1RenderTarget *rt)
 {
@@ -20576,6 +20657,7 @@ START_TEST(d2d1)
     queue_test(test_draw_text_layout);
     queue_test(test_dc_target);
     queue_test(test_dc_target_gdi_interop);
+    queue_test(test_first_draw_get_dc);
     queue_test(test_dc_target_is_supported);
     queue_test(test_hwnd_target);
     queue_test(test_hwnd_target_gdi_interop);
