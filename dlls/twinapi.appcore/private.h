@@ -59,6 +59,7 @@
 #define WIDL_using_Windows_ApplicationModel
 #define WIDL_using_Windows_ApplicationModel_Core
 #include "windows.applicationmodel.core.h"
+#include "windows.applicationmodel.h"
 #define WIDL_using_Windows_ApplicationModel_DataTransfer
 #include "windows.applicationmodel.datatransfer.h"
 #include "windows.ui.notifications.h"   /* TileActivatedInfo, ILaunchActivatedEventArgs2 */
@@ -104,6 +105,9 @@ extern ICoreApplicationView *core_view_for_current_thread(void);
 extern ICoreApplicationView *core_view_main(void);
 extern void core_view_detach( ICoreApplicationView *view );
 extern void core_view_raise_launch( ICoreApplicationView *view, const WCHAR *arguments, const WCHAR *tile_id );
+extern HRESULT launch_args_create( const WCHAR *arguments, const WCHAR *tile_id, IActivatedEventArgs **out );
+extern const WCHAR *launch_arguments(void);
+extern BOOL get_application_id( WCHAR *id, UINT32 size );
 extern void core_view_for_each( void (*callback)( void *context ), void *context );
 
 extern IActivationFactory *application_view_factory;
@@ -142,6 +146,7 @@ extern IActivationFactory *named_policy_factory;
 extern IActivationFactory *memory_manager_factory;
 extern IActivationFactory *launcher_factory;
 extern IActivationFactory *view_mode_preferences_factory;
+extern IActivationFactory *app_instance_factory;
 HRESULT async_bool_completed( boolean result, IAsyncOperation_boolean **out );
 
 /* static_factory.c: a factory and its statics interfaces. A statics vtable starts with the static_factory_ methods. */

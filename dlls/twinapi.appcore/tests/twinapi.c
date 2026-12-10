@@ -47,8 +47,11 @@
 #include "windows.system.userprofile.h"
 #define WIDL_using_Windows_UI_ViewManagement
 #include "windows.ui.viewmanagement.h"
+#define WIDL_using_Windows_ApplicationModel
+#define WIDL_using_Windows_ApplicationModel_Activation
 #define WIDL_using_Windows_ApplicationModel_Core
 #include "windows.applicationmodel.core.h"
+#include "windows.applicationmodel.h"
 #define WIDL_using_Windows_ApplicationModel_DataTransfer
 #include "windows.applicationmodel.datatransfer.h"
 #define WIDL_using_Windows_ApplicationModel_UserActivities
@@ -551,6 +554,37 @@ static void test_MemoryManager(void)
     }
 }
 
+static void test_AppInstance(void)
+{
+    IAppInstance *instance = (IAppInstance *)0xdeadbeef;
+    IActivatedEventArgs *args = (IActivatedEventArgs *)0xdeadbeef;
+    IVector_AppInstance *instances = (IVector_AppInstance *)0xdeadbeef;
+    IAppInstanceStatics *statics;
+    HSTRING key;
+    HRESULT hr;
+
+    /* an unpackaged process: no recommended instance, no activation, no registration */
+    if (!(statics = get_statics( L"Windows.ApplicationModel.AppInstance", &IID_IAppInstanceStatics ))) return;
+    hr = IAppInstanceStatics_get_RecommendedInstance( statics, &instance );
+    ok( hr == S_OK && !instance, "got hr %#lx, instance %p.\n", hr, instance );
+    hr = IAppInstanceStatics_GetActivatedEventArgs( statics, &args );
+    ok( hr == HRESULT_FROM_NT( 0xc0000225 /* STATUS_NOT_FOUND */ ) && !args, "got hr %#lx, args %p.\n", hr, args );
+    WindowsCreateString( L"key", 3, &key );
+    instance = (IAppInstance *)0xdeadbeef;
+    hr = IAppInstanceStatics_FindOrRegisterInstanceForKey( statics, key, &instance );
+    ok( hr == HRESULT_FROM_NT( 0xc0000225 /* STATUS_NOT_FOUND */ ) && !instance, "got hr %#lx, instance %p.\n", hr, instance );
+    WindowsDeleteString( key );
+    /* checked before the key */
+    instance = (IAppInstance *)0xdeadbeef;
+    hr = IAppInstanceStatics_FindOrRegisterInstanceForKey( statics, NULL, &instance );
+    ok( hr == HRESULT_FROM_NT( 0xc0000225 /* STATUS_NOT_FOUND */ ) && !instance, "got hr %#lx, instance %p.\n", hr, instance );
+    hr = IAppInstanceStatics_GetInstances( statics, &instances );
+    ok( hr == HRESULT_FROM_WIN32( APPMODEL_ERROR_NO_APPLICATION ) && !instances, "got hr %#lx, instances %p.\n", hr, instances );
+    hr = IAppInstanceStatics_Unregister( statics );
+    ok( hr == HRESULT_FROM_WIN32( APPMODEL_ERROR_NO_APPLICATION ), "got hr %#lx.\n", hr );
+    IAppInstanceStatics_Release( statics );
+}
+
 START_TEST(twinapi)
 {
     HRESULT hr;
@@ -566,6 +600,7 @@ START_TEST(twinapi)
     test_DataTransferManager();
     test_User();
     test_MemoryManager();
+    test_AppInstance();
 
     RoUninitialize();
 }

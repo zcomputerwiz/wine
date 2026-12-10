@@ -8,6 +8,7 @@ SOURCES = \
 	advertising_manager.c \
 	analytics_info.c \
 	app_capability.c \
+	app_instance.c \
 	application_view.c \
 	async.c \
 	async_action.c \

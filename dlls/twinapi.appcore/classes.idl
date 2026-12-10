@@ -31,6 +31,7 @@ import "windows.security.exchangeactivesyncprovisioning.idl";
 import "windows.system.profile.idl";
 import "windows.system.userprofile.idl";
 import "windows.ui.viewmanagement.idl";
+import "windows.applicationmodel.idl";
 import "windows.applicationmodel.core.idl";
 import "windows.applicationmodel.datatransfer.idl";
 import "windows.applicationmodel.useractivities.idl";
@@ -104,6 +105,9 @@ namespace Windows.System.UserProfile {
 namespace Windows.UI.ViewManagement {
     runtimeclass ApplicationView;
     runtimeclass ViewModePreferences;
+}
+namespace Windows.ApplicationModel {
+    runtimeclass AppInstance;
 }
 namespace Windows.ApplicationModel.Core {
     runtimeclass CoreApplication;

@@ -31,6 +31,10 @@ namespace Windows.ApplicationModel.Core {
     runtimeclass AppListEntry;
 }
 
+namespace Windows.ApplicationModel.Activation {
+    interface IActivatedEventArgs;
+}
+
 namespace Windows.ApplicationModel {
     typedef enum AppExecutionContext AppExecutionContext;
     typedef enum LimitedAccessFeatureStatus LimitedAccessFeatureStatus;
@@ -42,6 +46,8 @@ namespace Windows.ApplicationModel {
     interface IAppInfo3;
     interface IAppInfo4;
     interface IAppInfoStatics;
+    interface IAppInstance;
+    interface IAppInstanceStatics;
     interface IDesignModeStatics;
     interface IDesignModeStatics2;
     interface IEnteredBackgroundEventArgs;
@@ -61,6 +67,7 @@ namespace Windows.ApplicationModel {
 
     runtimeclass AppDisplayInfo;
     runtimeclass AppInfo;
+    runtimeclass AppInstance;
     runtimeclass DesignMode;
     runtimeclass EnteredBackgroundEventArgs;
     runtimeclass LeavingBackgroundEventArgs;
@@ -75,9 +82,13 @@ namespace Windows.ApplicationModel {
 
     declare {
         interface Windows.Foundation.Collections.IIterable<Windows.ApplicationModel.AppInfo *>;
+        interface Windows.Foundation.Collections.IIterable<Windows.ApplicationModel.AppInstance *>;
         interface Windows.Foundation.Collections.IIterable<Windows.ApplicationModel.Package *>;
         interface Windows.Foundation.Collections.IIterator<Windows.ApplicationModel.AppInfo *>;
+        interface Windows.Foundation.Collections.IIterator<Windows.ApplicationModel.AppInstance *>;
         interface Windows.Foundation.Collections.IIterator<Windows.ApplicationModel.Package *>;
+        interface Windows.Foundation.Collections.IVector<Windows.ApplicationModel.AppInstance *>;
+        interface Windows.Foundation.Collections.IVectorView<Windows.ApplicationModel.AppInstance *>;
         interface Windows.Foundation.Collections.IVectorView<Windows.ApplicationModel.AppInfo *>;
         interface Windows.Foundation.Collections.IVectorView<Windows.ApplicationModel.Package *>;
         interface Windows.Foundation.Collections.IVectorView<Windows.ApplicationModel.Core.AppListEntry *>;
@@ -176,6 +187,32 @@ namespace Windows.ApplicationModel {
         [propget] HRESULT Current([out, retval] Windows.ApplicationModel.AppInfo **value);
         HRESULT GetFromAppUserModelId([in] HSTRING app_user_model_id, [out, retval] Windows.ApplicationModel.AppInfo **result);
         HRESULT GetFromAppUserModelIdForUser([in] Windows.System.User *user, [in] HSTRING app_user_model_id, [out, retval] Windows.ApplicationModel.AppInfo **result);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 6.0),
+        exclusiveto(Windows.ApplicationModel.AppInstance),
+        uuid(675f2b47-f25f-4532-9fd6-3633e0634d01)
+    ]
+    interface IAppInstance : IInspectable
+    {
+        [propget] HRESULT Key([out, retval] HSTRING *value);
+        [propget] HRESULT IsCurrentInstance([out, retval] boolean *value);
+        HRESULT RedirectActivationTo();
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 6.0),
+        exclusiveto(Windows.ApplicationModel.AppInstance),
+        uuid(9d11e77f-9ea6-47af-a6ec-46784c5ba254)
+    ]
+    interface IAppInstanceStatics : IInspectable
+    {
+        [propget] HRESULT RecommendedInstance([out, retval] Windows.ApplicationModel.AppInstance **value);
+        HRESULT GetActivatedEventArgs([out, retval] Windows.ApplicationModel.Activation.IActivatedEventArgs **result);
+        HRESULT FindOrRegisterInstanceForKey([in] HSTRING key, [out, retval] Windows.ApplicationModel.AppInstance **result);
+        HRESULT Unregister();
+        HRESULT GetInstances([out, retval] Windows.Foundation.Collections.IVector<Windows.ApplicationModel.AppInstance *> **result);
     }
 
     [
@@ -378,6 +415,16 @@ namespace Windows.ApplicationModel {
     ]
     runtimeclass DesignMode
     {
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 6.0),
+        marshaling_behavior(agile),
+        static(Windows.ApplicationModel.IAppInstanceStatics, Windows.Foundation.UniversalApiContract, 6.0)
+    ]
+    runtimeclass AppInstance
+    {
+        [default] interface Windows.ApplicationModel.IAppInstance;
     }
 
     [

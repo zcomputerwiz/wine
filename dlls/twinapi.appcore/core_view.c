@@ -614,7 +614,7 @@ static const IViewSwitcherProviderVtbl view_switcher_vtbl =
     view_switcher_get_ViewSwitcher,
 };
 
-static HRESULT launch_args_create( const WCHAR *arguments, const WCHAR *tile_id, IActivatedEventArgs **out )
+HRESULT launch_args_create( const WCHAR *arguments, const WCHAR *tile_id, IActivatedEventArgs **out )
 {
     struct launch_args *args;
     HRESULT hr;
