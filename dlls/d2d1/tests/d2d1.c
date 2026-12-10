@@ -1996,6 +1996,97 @@ static void geometry_sink_check_(unsigned int line, const struct geometry_sink *
     }
 }
 
+struct shader_threads_data
+{
+    BOOL d3d11;
+    HANDLE start;
+    BYTE *pixels;
+    unsigned int width, height;
+    BOOL drawn;
+};
+
+/* each thread creates its own device and draws one scene that uses the triangle, outline and curve shaders */
+static DWORD WINAPI shader_threads_proc(void *param)
+{
+    struct shader_threads_data *data = param;
+    struct d2d1_test_context ctx;
+    ID2D1SolidColorBrush *brush;
+    struct resource_readback rb;
+    D2D1_ELLIPSE ellipse;
+    D2D1_COLOR_F color;
+    D2D1_RECT_F rect;
+    unsigned int y;
+    HRESULT hr;
+
+    WaitForSingleObject(data->start, INFINITE);
+    if (!init_test_context(&ctx, data->d3d11))
+        return 0;
+    set_color(&color, 0.0f, 0.5f, 1.0f, 1.0f);
+    hr = ID2D1RenderTarget_CreateSolidColorBrush(ctx.rt, &color, NULL, &brush);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ID2D1RenderTarget_BeginDraw(ctx.rt);
+    set_color(&color, 1.0f, 1.0f, 1.0f, 1.0f);
+    ID2D1RenderTarget_Clear(ctx.rt, &color);
+    set_rect(&rect, 40.0f, 40.0f, 200.0f, 160.0f);
+    ID2D1RenderTarget_FillRectangle(ctx.rt, &rect, (ID2D1Brush *)brush);
+    set_rect(&rect, 260.0f, 40.0f, 420.0f, 160.0f);
+    ID2D1RenderTarget_DrawRectangle(ctx.rt, &rect, (ID2D1Brush *)brush, 5.0f, NULL);
+    set_ellipse(&ellipse, 320.0f, 320.0f, 120.0f, 80.0f);
+    ID2D1RenderTarget_FillEllipse(ctx.rt, &ellipse, (ID2D1Brush *)brush);
+    set_ellipse(&ellipse, 520.0f, 320.0f, 80.0f, 120.0f);
+    ID2D1RenderTarget_DrawEllipse(ctx.rt, &ellipse, (ID2D1Brush *)brush, 3.0f, NULL);
+    hr = ID2D1RenderTarget_EndDraw(ctx.rt, NULL, NULL);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    get_surface_readback(&ctx, &rb);
+    data->width = rb.width;
+    data->height = rb.height;
+    data->pixels = malloc(rb.width * rb.height * 4);
+    for (y = 0; y < rb.height; ++y)
+        memcpy(data->pixels + y * rb.width * 4, (BYTE *)rb.data + y * rb.pitch, rb.width * 4);
+    release_resource_readback(&rb);
+    data->drawn = TRUE;
+
+    ID2D1SolidColorBrush_Release(brush);
+    release_test_context(&ctx);
+    return 0;
+}
+
+/* Two devices created at once on two threads draw identically (Wine compiles the shape shaders once per process). */
+static void test_shader_threads(BOOL d3d11)
+{
+    struct shader_threads_data data[2];
+    HANDLE threads[2], start;
+    unsigned int i;
+
+    start = CreateEventW(NULL, TRUE, FALSE, NULL);
+    for (i = 0; i < ARRAY_SIZE(data); ++i)
+    {
+        memset(&data[i], 0, sizeof(data[i]));
+        data[i].d3d11 = d3d11;
+        data[i].start = start;
+        threads[i] = CreateThread(NULL, 0, shader_threads_proc, &data[i], 0, NULL);
+        ok(!!threads[i], "Failed to create a thread.\n");
+    }
+    SetEvent(start);
+    WaitForMultipleObjects(ARRAY_SIZE(threads), threads, TRUE, INFINITE);
+    for (i = 0; i < ARRAY_SIZE(threads); ++i)
+        CloseHandle(threads[i]);
+    CloseHandle(start);
+
+    if (data[0].drawn && data[1].drawn)
+    {
+        ok(data[0].width == data[1].width && data[0].height == data[1].height, "Got sizes %ux%u and %ux%u.\n",
+                data[0].width, data[0].height, data[1].width, data[1].height);
+        ok(!memcmp(data[0].pixels, data[1].pixels, data[0].width * data[0].height * 4),
+                "The two devices drew different pixels.\n");
+        /* something was drawn: the filled rectangle's green (byte 1 of BGRA) is not the cleared white's */
+        ok(data[0].pixels[(100 * data[0].width + 100) * 4 + 1] != 0xff, "The scene was not drawn.\n");
+    }
+    free(data[0].pixels);
+    free(data[1].pixels);
+}
+
 static void test_clip(BOOL d3d11)
 {
     struct d2d1_test_context ctx;
@@ -20461,6 +20552,7 @@ START_TEST(d2d1)
 
     print_adapter_info();
 
+    queue_test(test_shader_threads);
     queue_test(test_clip);
     queue_test(test_state_block);
     queue_test(test_color_brush);

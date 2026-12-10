@@ -5672,9 +5672,117 @@ struct d2d_device *unsafe_impl_from_ID2D1Device(ID2D1Device1 *iface)
     return CONTAINING_RECORD(iface, struct d2d_device, ID2D1Device6_iface);
 }
 
+/* The shape shaders are compiled once per process: every device compiles the same sources with the same entry point,
+ * profile and flags, and a compile takes several ms per shader (WineExplorer docs/DCOMP_SURFACE_FRAMES.md, E). One slot
+ * per shader; the first device to need a slot compiles it while later ones wait (INIT_ONCE), a failed compile leaves
+ * the slot empty for the next try. The key is the whole compile input, checked on every use. */
+struct d2d_shader_cache_slot
+{
+    INIT_ONCE once;
+    const char *code;
+    SIZE_T code_size;
+    UINT64 code_hash;
+    const char *entry, *profile;
+    UINT flags;
+    ID3D10Blob *blob;
+};
+
+/* zero is INIT_ONCE_STATIC_INIT; the last slot is the pixel shader */
+static struct d2d_shader_cache_slot d2d_shader_cache[D2D_SHAPE_TYPE_COUNT + 1];
+
+struct d2d_shader_compile_args
+{
+    const char *code;
+    SIZE_T code_size;
+    const char *name, *entry, *profile;
+    UINT flags;
+};
+
+static UINT64 d2d_shader_code_hash(const char *code, SIZE_T size)
+{
+    UINT64 hash = 0xcbf29ce484222325ull;
+    SIZE_T i;
+
+    for (i = 0; i < size; ++i)
+        hash = (hash ^ (unsigned char)code[i]) * 0x100000001b3ull;
+    return hash;
+}
+
+static BOOL d2d_shader_cache_enabled(void)
+{
+    static int enabled = -1;
+    const char *env;
+
+    if (enabled < 0)
+        enabled = !((env = getenv("WINE_D2D_NO_SHADER_CACHE")) && *env && *env != '0');
+    return enabled;
+}
+
+static BOOL CALLBACK d2d_shader_cache_fill(INIT_ONCE *once, void *param, void **context)
+{
+    struct d2d_shader_cache_slot *slot = CONTAINING_RECORD(once, struct d2d_shader_cache_slot, once);
+    const struct d2d_shader_compile_args *args = param;
+    ID3D10Blob *compiled;
+    HRESULT hr;
+
+    if (FAILED(hr = D3DCompile(args->code, args->code_size, args->name, NULL, NULL,
+            args->entry, args->profile, args->flags, 0, &compiled, NULL)))
+    {
+        WARN("Failed to compile shader %s, hr %#lx; not cached.\n", debugstr_a(args->name), hr);
+        return FALSE;
+    }
+    slot->code = args->code;
+    slot->code_size = args->code_size;
+    slot->code_hash = d2d_shader_code_hash(args->code, args->code_size);
+    slot->entry = args->entry;
+    slot->profile = args->profile;
+    slot->flags = args->flags;
+    slot->blob = compiled;
+    return TRUE;
+}
+
+static HRESULT d2d_compile_shape_shader(unsigned int slot_idx, const struct d2d_shader_compile_args *args,
+        ID3D10Blob **compiled)
+{
+    struct d2d_shader_cache_slot *slot = &d2d_shader_cache[slot_idx];
+
+    /* a failed fill leaves the slot uninitialized; the direct compile below then reports the error */
+    if (d2d_shader_cache_enabled())
+    {
+        if (InitOnceExecuteOnce(&slot->once, d2d_shader_cache_fill, (void *)args, NULL))
+        {
+            if (slot->code == args->code && slot->code_size == args->code_size && slot->flags == args->flags
+                    && !strcmp(slot->entry, args->entry) && !strcmp(slot->profile, args->profile)
+                    && slot->code_hash == d2d_shader_code_hash(args->code, args->code_size))
+            {
+                ID3D10Blob_AddRef(slot->blob);
+                *compiled = slot->blob;
+                return S_OK;
+            }
+            ERR("Shader cache slot %u holds another compile input.\n", slot_idx);
+        }
+    }
+
+    return D3DCompile(args->code, args->code_size, args->name, NULL, NULL,
+            args->entry, args->profile, args->flags, 0, compiled, NULL);
+}
+
+void d2d_shader_cache_cleanup(void)
+{
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(d2d_shader_cache); ++i)
+    {
+        if (d2d_shader_cache[i].blob)
+            ID3D10Blob_Release(d2d_shader_cache[i].blob);
+        d2d_shader_cache[i].blob = NULL;
+    }
+}
+
 HRESULT d2d_device_init(struct d2d_device *device, ID2D1Factory1 *factory, IDXGIDevice *dxgi_device,
     bool allow_get_dxgi_device)
 {
+    struct d2d_shader_compile_args args;
     HRESULT hr;
     ID3D10Blob *compiled;
 
@@ -5693,8 +5801,13 @@ HRESULT d2d_device_init(struct d2d_device *device, ID2D1Factory1 *factory, IDXGI
     {
         const struct shape_info *si = &shape_info[i];
 
-        if (FAILED(hr = D3DCompile(si->vs_code, si->vs_code_size, si->name, NULL, NULL,
-                "main", "vs_4_0", 0, 0, &compiled, NULL)))
+        args.code = si->vs_code;
+        args.code_size = si->vs_code_size;
+        args.name = si->name;
+        args.entry = "main";
+        args.profile = "vs_4_0";
+        args.flags = 0;
+        if (FAILED(hr = d2d_compile_shape_shader(i, &args, &compiled)))
         {
             WARN("Failed to compile shader for shape type %#x, hr %#lx.\n", si->shape_type, hr);
             return hr;
@@ -5702,8 +5815,13 @@ HRESULT d2d_device_init(struct d2d_device *device, ID2D1Factory1 *factory, IDXGI
         device->precompiled_shape_vs[i] = compiled;
     }
 
-    if (FAILED(hr = D3DCompile(shape_ps_code, sizeof(shape_ps_code) - 1, "ps", NULL, NULL,
-            "main", "ps_4_0", 0, 0, &compiled, NULL)))
+    args.code = shape_ps_code;
+    args.code_size = sizeof(shape_ps_code) - 1;
+    args.name = "ps";
+    args.entry = "main";
+    args.profile = "ps_4_0";
+    args.flags = 0;
+    if (FAILED(hr = d2d_compile_shape_shader(D2D_SHAPE_TYPE_COUNT, &args, &compiled)))
     {
         WARN("Failed to compile the pixel shader, hr %#lx.\n", hr);
         return hr;
