@@ -90,6 +90,77 @@ static void test_CoreWindow(void)
     ok( ref == 1, "Got unexpected ref %ld.\n", ref );
 }
 
+static void test_CoreCursor(void)
+{
+    static const WCHAR *class_name = RuntimeClass_Windows_UI_Core_CoreCursor;
+    static const struct
+    {
+        UINT32 type, id, expect_type, expect_id;
+    }
+    tests[] =
+    {
+        { CoreCursorType_Arrow, 0, CoreCursorType_Arrow, 0 },
+        { CoreCursorType_Hand, 0, CoreCursorType_Hand, 0 },
+        { CoreCursorType_Arrow, 5, CoreCursorType_Arrow, 5 },
+        { CoreCursorType_Custom, 101, CoreCursorType_Custom, 101 },
+        { CoreCursorType_Custom, 0, CoreCursorType_Custom, 0 },
+        { CoreCursorType_Person, 0, CoreCursorType_Person, 0 },
+        { CoreCursorType_Person + 1, 0, CoreCursorType_Person, 0 },
+        { 99, 7, CoreCursorType_Person, 0 },
+    };
+    ICoreCursorFactory *cursor_factory;
+    ICoreCursor *cursor, *cursor2;
+    IActivationFactory *factory;
+    CoreCursorType type;
+    HSTRING str;
+    unsigned int i;
+    UINT32 id;
+    HRESULT hr;
+
+    hr = WindowsCreateString( class_name, wcslen( class_name ), &str );
+    ok( hr == S_OK, "Got unexpected hr %#lx.\n", hr );
+    hr = RoGetActivationFactory( str, &IID_IActivationFactory, (void **)&factory );
+    ok( hr == S_OK || broken( hr == REGDB_E_CLASSNOTREG ), "got hr %#lx.\n", hr );
+    WindowsDeleteString( str );
+    if (FAILED( hr ))
+    {
+        win_skip( "%s runtimeclass not registered, skipping tests.\n", wine_dbgstr_w( class_name ) );
+        return;
+    }
+
+    check_interface( factory, &IID_IAgileObject, TRUE );
+    hr = IActivationFactory_QueryInterface( factory, &IID_ICoreCursorFactory, (void **)&cursor_factory );
+    ok( hr == S_OK, "Got unexpected hr %#lx.\n", hr );
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context( "%u", i );
+        hr = ICoreCursorFactory_CreateCursor( cursor_factory, tests[i].type, tests[i].id, &cursor );
+        ok( hr == S_OK, "Got unexpected hr %#lx.\n", hr );
+        check_interface( cursor, &IID_IAgileObject, TRUE );
+        hr = ICoreCursor_get_Type( cursor, &type );
+        ok( hr == S_OK, "Got unexpected hr %#lx.\n", hr );
+        ok( type == tests[i].expect_type, "Got type %d.\n", type );
+        hr = ICoreCursor_get_Id( cursor, &id );
+        ok( hr == S_OK, "Got unexpected hr %#lx.\n", hr );
+        ok( id == tests[i].expect_id, "Got id %u.\n", id );
+        ICoreCursor_Release( cursor );
+        winetest_pop_context();
+    }
+
+    /* equal arguments give separate objects */
+    hr = ICoreCursorFactory_CreateCursor( cursor_factory, CoreCursorType_Hand, 0, &cursor );
+    ok( hr == S_OK, "Got unexpected hr %#lx.\n", hr );
+    hr = ICoreCursorFactory_CreateCursor( cursor_factory, CoreCursorType_Hand, 0, &cursor2 );
+    ok( hr == S_OK, "Got unexpected hr %#lx.\n", hr );
+    ok( cursor != cursor2, "Got the same object.\n" );
+    ICoreCursor_Release( cursor2 );
+    ICoreCursor_Release( cursor );
+
+    ICoreCursorFactory_Release( cursor_factory );
+    IActivationFactory_Release( factory );
+}
+
 START_TEST(corewindow)
 {
     HRESULT hr;
@@ -98,6 +169,7 @@ START_TEST(corewindow)
     ok( hr == S_OK, "RoInitialize failed, hr %#lx\n", hr );
 
     test_CoreWindow();
+    test_CoreCursor();
 
     RoUninitialize();
 }

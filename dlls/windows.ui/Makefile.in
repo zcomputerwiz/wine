@@ -9,6 +9,7 @@ SOURCES = \
 	composition.c \
 	compositioncapabilities.c \
 	compositor_stub.c \
+	corecursor.c \
 	corewindow.c \
 	dispatcher.c \
 	fontweights.c \
