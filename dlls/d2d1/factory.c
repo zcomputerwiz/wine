@@ -21,6 +21,7 @@
 
 #include "xmllite.h"
 #include "wine/list.h"
+#include "wine/experimental.h"
 
 WINE_DECLARE_DEBUG_CHANNEL(winediag);
 WINE_DEFAULT_DEBUG_CHANNEL(d2d);
@@ -527,9 +528,58 @@ static HRESULT STDMETHODCALLTYPE d2d_factory_CreateDrawingStateBlock(ID2D1Factor
     return S_OK;
 }
 
+/* WINE_EXPERIMENTAL=d2ddcspare: when the process creates its first factory, a thread-pool thread creates one D3D10.1
+ * device, the kind a factory creates for its DC, HWND and WIC render targets. The first such target of a factory
+ * without a device takes it, so the device creation (a GL context, about 20 ms on llvmpipe) is off the application's
+ * thread. A target never waits for it: if it is not ready, the factory creates its device as before, and a later
+ * factory may take the spare. An unused spare is released when d2d1 is unloaded by FreeLibrary; at process exit it is
+ * left to the process teardown, like the shader cache (the command stream thread is already gone then). The callback
+ * holds a module reference, so the DLL cannot be unloaded while it runs. */
+static ID3D10Device1 *d2d_spare_device;
+static LONG d2d_spare_started;
+
+static void CALLBACK d2d_spare_device_create(TP_CALLBACK_INSTANCE *instance, void *context)
+{
+    ID3D10Device1 *device;
+    HRESULT hr;
+
+    if (FAILED(hr = D3D10CreateDevice1(NULL, D3D10_DRIVER_TYPE_HARDWARE, NULL, D3D10_CREATE_DEVICE_BGRA_SUPPORT,
+            D3D10_FEATURE_LEVEL_10_0, D3D10_1_SDK_VERSION, &device)))
+        WARN("Failed to create the spare device, hr %#lx.\n", hr);
+    else if (InterlockedCompareExchangePointer((void **)&d2d_spare_device, device, NULL))
+        ID3D10Device1_Release(device);
+    else
+        TRACE("Spare device %p ready.\n", device);
+    FreeLibraryWhenCallbackReturns(instance, context);
+}
+
+static void d2d_spare_device_start(void)
+{
+    HMODULE module;
+
+    if (ReadNoFence(&d2d_spare_started) || !__wine_experimental_enabled(L"d2ddcspare")
+            || InterlockedCompareExchange(&d2d_spare_started, 1, 0))
+        return;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (const WCHAR *)d2d_spare_device_create, &module))
+        return;
+    if (!TrySubmitThreadpoolCallback(d2d_spare_device_create, module, NULL))
+        FreeLibrary(module);
+}
+
+static void d2d_spare_device_cleanup(void)
+{
+    ID3D10Device1 *device;
+
+    if ((device = InterlockedExchangePointer((void **)&d2d_spare_device, NULL)))
+        ID3D10Device1_Release(device);
+}
+
 static HRESULT d2d_factory_get_device(struct d2d_factory *factory, ID3D10Device1 **device)
 {
     HRESULT hr = S_OK;
+
+    if (!factory->device && (factory->device = InterlockedExchangePointer((void **)&d2d_spare_device, NULL)))
+        TRACE("Factory %p takes the spare device %p.\n", factory, factory->device);
 
     if (!factory->device && FAILED(hr = D3D10CreateDevice1(NULL, D3D10_DRIVER_TYPE_HARDWARE, NULL, D3D10_CREATE_DEVICE_BGRA_SUPPORT,
             D3D10_FEATURE_LEVEL_10_0, D3D10_1_SDK_VERSION, &factory->device)))
@@ -1531,6 +1581,7 @@ HRESULT WINAPI D2D1CreateFactory(D2D1_FACTORY_TYPE factory_type, REFIID iid,
         return E_OUTOFMEMORY;
 
     d2d_factory_init(object, factory_type, factory_options);
+    d2d_spare_device_start();
 
     TRACE("Created factory %p.\n", object);
 
@@ -1846,6 +1897,9 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void *reserved)
     if (reason == DLL_PROCESS_ATTACH)
         d2d_settings_init();
     else if (reason == DLL_PROCESS_DETACH && !reserved)
+    {
         d2d_shader_cache_cleanup();
+        d2d_spare_device_cleanup();
+    }
     return TRUE;
 }
