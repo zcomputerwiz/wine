@@ -285,16 +285,18 @@ struct IDCompositionSurfaceUnknown
     const IDCompositionSurfaceUnknownVtbl *lpVtbl;
 };
 
+/* The interface extends IDCompositionSurface, and the surface hands out one pointer for both: its first methods are the
+ * IDCompositionSurface ones and take that interface. */
 struct IDCompositionSurfaceUnknownVtbl
 {
-    HRESULT (STDMETHODCALLTYPE *QueryInterface)(IDCompositionSurfaceUnknown *, REFIID, void **);
-    ULONG (STDMETHODCALLTYPE *AddRef)(IDCompositionSurfaceUnknown *);
-    ULONG (STDMETHODCALLTYPE *Release)(IDCompositionSurfaceUnknown *);
-    HRESULT (STDMETHODCALLTYPE *BeginDraw)(IDCompositionSurfaceUnknown *, const RECT *, REFIID, void **, POINT *);
-    HRESULT (STDMETHODCALLTYPE *EndDraw)(IDCompositionSurfaceUnknown *);
-    HRESULT (STDMETHODCALLTYPE *SuspendDraw)(IDCompositionSurfaceUnknown *);
-    HRESULT (STDMETHODCALLTYPE *ResumeDraw)(IDCompositionSurfaceUnknown *);
-    HRESULT (STDMETHODCALLTYPE *Scroll)(IDCompositionSurfaceUnknown *, const RECT *, const RECT *, int, int);
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(IDCompositionSurface *, REFIID, void **);
+    ULONG (STDMETHODCALLTYPE *AddRef)(IDCompositionSurface *);
+    ULONG (STDMETHODCALLTYPE *Release)(IDCompositionSurface *);
+    HRESULT (STDMETHODCALLTYPE *BeginDraw)(IDCompositionSurface *, const RECT *, REFIID, void **, POINT *);
+    HRESULT (STDMETHODCALLTYPE *EndDraw)(IDCompositionSurface *);
+    HRESULT (STDMETHODCALLTYPE *SuspendDraw)(IDCompositionSurface *);
+    HRESULT (STDMETHODCALLTYPE *ResumeDraw)(IDCompositionSurface *);
+    HRESULT (STDMETHODCALLTYPE *Scroll)(IDCompositionSurface *, const RECT *, const RECT *, int, int);
     HRESULT (STDMETHODCALLTYPE *Unknown[99])();
 };
 
@@ -1094,57 +1096,6 @@ static HRESULT STDMETHODCALLTYPE dcomp_wine_surface_get_generation(IWineDCompSur
     return S_OK;
 }
 
-static HRESULT STDMETHODCALLTYPE dcomp_surface_unknown_QueryInterface(IDCompositionSurfaceUnknown *iface,
-        REFIID iid, void **out)
-{
-    struct dcomp_surface *surface = impl_from_IDCompositionSurfaceUnknown(iface);
-    return dcomp_surface_QueryInterface(&surface->IDCompositionSurface_iface, iid, out);
-}
-
-static ULONG STDMETHODCALLTYPE dcomp_surface_unknown_AddRef(IDCompositionSurfaceUnknown *iface)
-{
-    struct dcomp_surface *surface = impl_from_IDCompositionSurfaceUnknown(iface);
-    return dcomp_surface_AddRef(&surface->IDCompositionSurface_iface);
-}
-
-static ULONG STDMETHODCALLTYPE dcomp_surface_unknown_Release(IDCompositionSurfaceUnknown *iface)
-{
-    struct dcomp_surface *surface = impl_from_IDCompositionSurfaceUnknown(iface);
-    return dcomp_surface_Release(&surface->IDCompositionSurface_iface);
-}
-
-static HRESULT STDMETHODCALLTYPE dcomp_surface_unknown_BeginDraw(IDCompositionSurfaceUnknown *iface,
-        const RECT *rect, REFIID iid, void **object, POINT *offset)
-{
-    struct dcomp_surface *surface = impl_from_IDCompositionSurfaceUnknown(iface);
-    return dcomp_surface_BeginDraw(&surface->IDCompositionSurface_iface, rect, iid, object, offset);
-}
-
-static HRESULT STDMETHODCALLTYPE dcomp_surface_unknown_EndDraw(IDCompositionSurfaceUnknown *iface)
-{
-    struct dcomp_surface *surface = impl_from_IDCompositionSurfaceUnknown(iface);
-    return dcomp_surface_EndDraw(&surface->IDCompositionSurface_iface);
-}
-
-static HRESULT STDMETHODCALLTYPE dcomp_surface_unknown_SuspendDraw(IDCompositionSurfaceUnknown *iface)
-{
-    struct dcomp_surface *surface = impl_from_IDCompositionSurfaceUnknown(iface);
-    return dcomp_surface_SuspendDraw(&surface->IDCompositionSurface_iface);
-}
-
-static HRESULT STDMETHODCALLTYPE dcomp_surface_unknown_ResumeDraw(IDCompositionSurfaceUnknown *iface)
-{
-    struct dcomp_surface *surface = impl_from_IDCompositionSurfaceUnknown(iface);
-    return dcomp_surface_ResumeDraw(&surface->IDCompositionSurface_iface);
-}
-
-static HRESULT STDMETHODCALLTYPE dcomp_surface_unknown_Scroll(IDCompositionSurfaceUnknown *iface,
-        const RECT *scroll, const RECT *clip, int offset_x, int offset_y)
-{
-    struct dcomp_surface *surface = impl_from_IDCompositionSurfaceUnknown(iface);
-    return dcomp_surface_Scroll(&surface->IDCompositionSurface_iface, scroll, clip, offset_x, offset_y);
-}
-
 static HRESULT STDMETHODCALLTYPE dcomp_surface_unknown_Stub(IDCompositionSurfaceUnknown *iface)
 {
     FIXME("iface %p stub.\n", iface);
@@ -1257,14 +1208,14 @@ static const struct IWineDCompSurfaceVtbl dcomp_wine_surface_vtbl =
 
 static const struct IDCompositionSurfaceUnknownVtbl dcomp_surface_unknown_vtbl =
 {
-    dcomp_surface_unknown_QueryInterface,
-    dcomp_surface_unknown_AddRef,
-    dcomp_surface_unknown_Release,
-    dcomp_surface_unknown_BeginDraw,
-    dcomp_surface_unknown_EndDraw,
-    dcomp_surface_unknown_SuspendDraw,
-    dcomp_surface_unknown_ResumeDraw,
-    dcomp_surface_unknown_Scroll,
+    dcomp_surface_QueryInterface,
+    dcomp_surface_AddRef,
+    dcomp_surface_Release,
+    dcomp_surface_BeginDraw,
+    dcomp_surface_EndDraw,
+    dcomp_surface_SuspendDraw,
+    dcomp_surface_ResumeDraw,
+    dcomp_surface_Scroll,
     .Unknown =
     {
         [0 ... 98] = dcomp_surface_unknown_Stub,
