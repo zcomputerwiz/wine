@@ -638,7 +638,8 @@ static void get_dwm_backdrop( HWND hwnd, struct dwm_backdrop *backdrop )
     int i;
 
     backdrop->sheet = FALSE;
-    if (!hwnd || !(backdrop->colour = (ULONG_PTR)NtUserGetProp( hwnd, WINE_DWM_BACKDROP_PROP ))) return;
+    backdrop->colour = 0;
+    if (!hwnd || !dwm_backdrop_used || !(backdrop->colour = (ULONG_PTR)NtUserGetProp( hwnd, WINE_DWM_BACKDROP_PROP ))) return;
     for (i = 0; i < 4; i++)
     {
         backdrop->margins[i] = (int)(ULONG_PTR)NtUserGetProp( hwnd, margin_props[i] ) - 0x10000;
