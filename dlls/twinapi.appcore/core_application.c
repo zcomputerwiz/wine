@@ -170,7 +170,7 @@ DEFINE_IINSPECTABLE( core_application_exit, ICoreApplicationExit, struct core_ap
 DEFINE_IINSPECTABLE( core_immersive, ICoreImmersiveApplication, struct core_application, IActivationFactory_iface )
 
 /* the command line after the program name, as ActivateApplication was given it */
-static const WCHAR *launch_arguments(void)
+const WCHAR *launch_arguments(void)
 {
     const WCHAR *p = GetCommandLineW();
 
@@ -185,7 +185,7 @@ static const WCHAR *launch_arguments(void)
 }
 
 /* the application id of this process, "" if it has none */
-static BOOL get_application_id( WCHAR *id, UINT32 size )
+BOOL get_application_id( WCHAR *id, UINT32 size )
 {
     WCHAR aumid[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1 + 65];
     UINT32 len = ARRAY_SIZE(aumid);
