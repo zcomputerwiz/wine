@@ -4138,10 +4138,25 @@ struct wined3d_swapchain
     struct wined3d_swapchain_state state;
     HWND win_handle;
     HDC dc;
+    /* The published scene as the command stream sees it: only the CS thread reads or replaces these, in queue order
+     * (dcomp_scene_apply); allocation and resize replace them after a drain. */
     struct wined3d_dcomp_target_scene target_scene;
     BOOL has_target_scene;
     struct wined3d_texture *composite_texture;
     struct wined3d_dcomp_background *dcomp_background;
+    /* The same scene as the application threads (any thread holding wined3d_mutex) last published it: a copy of the
+     * layers without references, and own references to the composite texture and background. */
+    struct wined3d_dcomp_target_scene app_scene;
+    BOOL app_has_scene;
+    struct wined3d_texture *app_surface;
+    struct wined3d_dcomp_background *app_background;
+    /* Scene updates queued to the CS or retired by it and not yet collected; the CS appends retired ones under the
+     * lock, which is taken after wined3d_mutex and never with anything else held. */
+    struct list dcomp_retired;
+    SRWLOCK dcomp_retired_lock;
+    HANDLE dcomp_retired_event;
+    unsigned int dcomp_scenes_pending;
+    UINT64 dcomp_scene_drains, dcomp_scene_waits;
     struct wined3d_dcomp_background *prepared_background;
     UINT64 dcomp_gpu_compositions, dcomp_cpu_compositions;
     UINT64 dcomp_surface_snapshots, dcomp_surface_downloads;

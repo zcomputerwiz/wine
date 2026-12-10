@@ -614,7 +614,9 @@ static HRESULT dcomp_surface_layer_frame(struct d3d11_swapchain *swapchain, IWin
         return S_OK;
     }
     next = entry->frames[entry->current] ? !entry->current : entry->current;
-    reuse = entry->frames[next] && wined3d_dcomp_frame_is_free(entry->frames[next]) ? entry->frames[next] : NULL;
+    /* WineD3D refills it if no scene holds it any more, after collecting the scenes the command stream retired and,
+     * if a queued scene still holds it, waiting for that scene to be taken: at most two frames per surface. */
+    reuse = entry->frames[next];
     if ((wined3d_texture = dxgi_wined3d_texture_from_unknown((IUnknown *)texture)))
         frame = wined3d_dcomp_frame_create_from_texture(swapchain->wined3d_swapchain, wined3d_texture, reuse);
     if (!frame)
