@@ -2566,6 +2566,19 @@ FEATURE_ENABLED_STATE WINAPI GetFeatureEnabledState(UINT32 feature, FEATURE_CHAN
 }
 
 /*************************************************************************
+ * GetFeatureVariant        [SHCORE.@]
+ *
+ * No feature is configured: variant and payload 0, no change notification, as Windows gives for such a feature.
+ */
+UINT32 WINAPI GetFeatureVariant(UINT32 feature, FEATURE_CHANGE_TIME change_time, UINT32 *payload_id, BOOL *has_notification)
+{
+    FIXME("(%u, %u, %p, %p) semi-stub\n", feature, change_time, payload_id, has_notification);
+    *payload_id = 0;
+    *has_notification = FALSE;
+    return 0;
+}
+
+/*************************************************************************
  * RegisterScaleChangeEvent        [SHCORE.@]
  */
 HRESULT WINAPI RegisterScaleChangeEvent(HANDLE handle, DWORD_PTR *cookie)
