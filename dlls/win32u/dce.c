@@ -1794,7 +1794,9 @@ void move_window_bits_surface( HWND hwnd, const RECT *window_rect, struct window
     UINT flags = UPDATE_NOCHILDREN | UPDATE_CLIPCHILDREN;
     HRGN rgn = get_update_region( hwnd, &flags, NULL );
     HDC hdc = NtUserGetDCEx( hwnd, rgn, DCX_CACHE | DCX_WINDOW | DCX_EXCLUDERGN );
-    void *bits;
+    void *bits, *copy = NULL;
+    int width, height, x_src, y_src, lines;
+    BOOL locked = TRUE;
 
     RECT dst = valid_rects[0];
     RECT src = valid_rects[1];
@@ -1805,11 +1807,39 @@ void move_window_bits_surface( HWND hwnd, const RECT *window_rect, struct window
 
     window_surface_lock( old_surface );
     bits = window_surface_get_color( old_surface, info );
-    NtGdiSetDIBitsToDeviceInternal( hdc, dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top,
-                                    src.left - old_surface->rect.left, old_surface->rect.bottom - src.bottom,
-                                    0, old_surface->rect.bottom - old_surface->rect.top,
+    /* The device context draws on the window's current surface, and locks it. Another thread that changes the same
+     * window at the same time (UpdateLayeredWindow and a SetWindowPos sent for SetWindowRgn) swaps the surfaces the
+     * other way round: each of the two holds the old surface the other one's device context wants. Copy the bits and
+     * let go of the old surface first, so that no thread holds two surface locks. Only the moved rectangle is copied
+     * (a resize of a full-screen window: at most the window's size, 8 MB at 1920x1080, so on the heap). */
+    width = dst.right - dst.left;
+    height = dst.bottom - dst.top;
+    x_src = src.left - old_surface->rect.left;
+    y_src = old_surface->rect.bottom - src.bottom;
+    lines = old_surface->rect.bottom - old_surface->rect.top;
+    if (bits && info->bmiHeader.biBitCount == 32 && width > 0 && height > 0 && x_src >= 0 && y_src >= 0 &&
+        x_src + width <= info->bmiHeader.biWidth && y_src + height <= abs( info->bmiHeader.biHeight ) &&
+        (copy = malloc( (size_t)width * height * 4 )))
+    {
+        /* y_src counts rows from the bottom of the image, whichever way the bitmap is stored */
+        BOOL top_down = info->bmiHeader.biHeight < 0;
+        int stride = info->bmiHeader.biWidth * 4, y, first = top_down ? -info->bmiHeader.biHeight - y_src - height : y_src;
+
+        for (y = 0; y < height; y++)
+            memcpy( (char *)copy + y * width * 4, (char *)bits + (first + y) * stride + x_src * 4, width * 4 );
+        bits = copy;
+        info->bmiHeader.biWidth = width;
+        info->bmiHeader.biHeight = top_down ? -height : height;
+        info->bmiHeader.biSizeImage = width * height * 4;
+        x_src = y_src = 0;
+        lines = height;
+        window_surface_unlock( old_surface );
+        locked = FALSE;
+    }
+    NtGdiSetDIBitsToDeviceInternal( hdc, dst.left, dst.top, width, height, x_src, y_src, 0, lines,
                                     bits, info, DIB_RGB_COLORS, 0, 0, FALSE, NULL );
-    window_surface_unlock( old_surface );
+    if (locked) window_surface_unlock( old_surface );
+    free( copy );
     NtUserReleaseDC( hwnd, hdc );
 }
 

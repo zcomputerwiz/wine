@@ -14861,6 +14861,126 @@ static void test_IsWindowInDestroy(void)
     UnregisterClassA( "in_destroy_class", GetModuleHandleA( NULL ) );
 }
 
+struct layered_threads
+{
+    HWND hwnd;
+    LONG stop;
+    LONG updates, regions;
+};
+
+static DWORD WINAPI layered_update_thread( void *arg )
+{
+    struct layered_threads *data = arg;
+    BITMAPINFO bmi = {{ sizeof(BITMAPINFOHEADER), 200, -150, 1, 32, BI_RGB }};
+    HDC screen = GetDC( NULL ), mem = CreateCompatibleDC( screen );
+    BLENDFUNCTION blend = { AC_SRC_OVER, 0, 200, AC_SRC_ALPHA };
+    SIZE size = { 200, 150 };
+    POINT zero = { 0, 0 };
+    HBITMAP bitmap;
+    DWORD *bits;
+    BOOL ret;
+
+    bitmap = CreateDIBSection( screen, &bmi, DIB_RGB_COLORS, (void **)&bits, NULL, 0 );
+    SelectObject( mem, bitmap );
+    while (!data->stop)
+    {
+        memset( bits, 0x80, 200 * 150 * 4 );
+        ret = pUpdateLayeredWindow( data->hwnd, screen, NULL, &size, mem, &zero, 0, &blend, ULW_ALPHA );
+        if (!ret) break;
+        InterlockedIncrement( &data->updates );
+    }
+    DeleteDC( mem );
+    DeleteObject( bitmap );
+    ReleaseDC( NULL, screen );
+    return 0;
+}
+
+static DWORD WINAPI layered_region_thread( void *arg )
+{
+    struct layered_threads *data = arg;
+
+    while (!data->stop)
+    {
+        HRGN region = (data->regions & 1) ? CreateRectRgn( 10, 10, 190, 140 ) : NULL;
+        SetWindowRgn( data->hwnd, region, TRUE );
+        InterlockedIncrement( &data->regions );
+    }
+    return 0;
+}
+
+/* The window's owner, here the test's own thread: it creates the window and pumps its messages while two other threads
+ * change it */
+static void layered_owner( void )
+{
+    struct layered_threads data = {0};
+    HRESULT (WINAPI *pDwmSetWindowAttribute)( HWND, DWORD, const void *, DWORD );
+    DWORD backdrop = 3; /* DWMSBT_TRANSIENTWINDOW: the window gets a system backdrop, where the driver has one */
+    HMODULE dwmapi;
+    HANDLE threads[2];
+    DWORD end, wait;
+    MSG msg;
+
+    data.hwnd = CreateWindowExA( WS_EX_LAYERED, "static", "layered", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                 100, 100, 200, 150, NULL, NULL, GetModuleHandleA( NULL ), NULL );
+    ok( !!data.hwnd, "CreateWindowExA failed, error %lu.\n", GetLastError() );
+    if ((dwmapi = LoadLibraryA( "dwmapi.dll" )) && (pDwmSetWindowAttribute = (void *)GetProcAddress( dwmapi, "DwmSetWindowAttribute" )))
+        pDwmSetWindowAttribute( data.hwnd, 38 /* DWMWA_SYSTEMBACKDROP_TYPE */, &backdrop, sizeof(backdrop) );
+    threads[0] = CreateThread( NULL, 0, layered_update_thread, &data, 0, NULL );
+    threads[1] = CreateThread( NULL, 0, layered_region_thread, &data, 0, NULL );
+    for (end = GetTickCount() + 700; GetTickCount() < end;)
+    {
+        while (PeekMessageA( &msg, NULL, 0, 0, PM_REMOVE )) DispatchMessageA( &msg );
+        Sleep( 20 );
+    }
+    data.stop = 1;
+    /* keep pumping: SetWindowRgn sends a message to this thread and waits for the reply */
+    for (end = GetTickCount() + 10000, wait = WAIT_TIMEOUT; GetTickCount() < end;)
+    {
+        while (PeekMessageA( &msg, NULL, 0, 0, PM_REMOVE )) DispatchMessageA( &msg );
+        wait = WaitForMultipleObjects( 2, threads, TRUE, 5 );
+        if (wait == WAIT_OBJECT_0) break;
+    }
+    ok( wait == WAIT_OBJECT_0, "the threads did not end: %#lx.\n", wait );
+    CloseHandle( threads[0] );
+    CloseHandle( threads[1] );
+    if (wait == WAIT_OBJECT_0) DestroyWindow( data.hwnd );
+    if (dwmapi) FreeLibrary( dwmapi );
+}
+
+static DWORD WINAPI layered_watchdog( void *arg )
+{
+    if (WaitForSingleObject( arg, 40000 ) == WAIT_TIMEOUT)
+    {
+        ok( 0, "the window's thread is stuck.\n" );
+        ExitProcess( 1 );
+    }
+    return 0;
+}
+
+/* Two threads change a layered window (UpdateLayeredWindow and SetWindowRgn, whose SetWindowPos is sent to the thread
+ * that owns the window) while the owner pumps messages. Each of them swaps the window's surface: a thread that held
+ * the old surface and then waited for the new one, while another held the new one as its old surface, never ended.
+ * The owner is the test's own thread (the first thread of the process: it did not happen with another one), so a
+ * watchdog thread reports a hang and ends the process instead of the test being one. */
+static void test_layered_window_threads(void)
+{
+    HANDLE done, watchdog;
+    int i;
+
+    if (!pUpdateLayeredWindow)
+    {
+        win_skip( "UpdateLayeredWindow is not available.\n" );
+        return;
+    }
+    done = CreateEventA( NULL, TRUE, FALSE, NULL );
+    watchdog = CreateThread( NULL, 0, layered_watchdog, done, 0, NULL );
+    for (i = 0; i < 4; i++) layered_owner();
+    SetEvent( done );
+    WaitForSingleObject( watchdog, 5000 );
+    CloseHandle( watchdog );
+    CloseHandle( done );
+}
+
 START_TEST(win)
 {
     char **argv;
@@ -15036,6 +15156,7 @@ START_TEST(win)
     test_GetUpdateRect();
     test_Expose();
     test_layered_window();
+    test_layered_window_threads();
 
     test_SetForegroundWindow(hwndMain);
     test_handles( hwndMain );
