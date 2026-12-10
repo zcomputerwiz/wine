@@ -3475,7 +3475,8 @@ void X11DRV_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
     /* A child has an X window of its own only for a layered surface. A layered child without a redirection bitmap
      * gives its surface up while it is a DirectComposition target (win32u, BNPAD-19): its X window would cover the
      * composition, which is drawn on the top-level window. */
-    if (data->whole_window && !surface && (new_style & WS_CHILD) && (ex_style & WS_EX_NOREDIRECTIONBITMAP) &&
+    if (data->whole_window && !surface && (new_style & WS_CHILD) &&
+        (ex_style & (WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED)) == (WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED) &&
         (NtUserGetProp( hwnd, WINE_DCOMP_UNDERLAY_TOP_PROP ) || NtUserGetProp( hwnd, WINE_DCOMP_UNDERLAY_BOTTOM_PROP )))
     {
         TRACE( "win %p/%lx is a layered DirectComposition target: no X window of its own\n", hwnd, data->whole_window );
