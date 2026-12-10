@@ -26,6 +26,7 @@
 #include "winstring.h"
 
 #include "roapi.h"
+#include "weakreference.h"
 
 #define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_Foundation_Collections
@@ -525,6 +526,8 @@ static void test_InkPresenter(void)
     InkHighContrastAdjustment high_contrast;
     ICoreWetStrokeUpdateSourceStatics *wet_statics;
     ICoreWetStrokeUpdateSource *wet, *wet2;
+    IWeakReferenceSource *weak_source;
+    IWeakReference *weak;
     IInkPresenter *presenter, *presenter2;
     IInkPresenter2 *presenter_2;
     HSTRING str;
@@ -755,6 +758,17 @@ static void test_InkPresenter(void)
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     ok( value == FALSE, "got %d.\n", value );
 
+    /* a weak reference resolves to the presenter while it lives */
+    hr = IInkPresenter_QueryInterface( presenter, &IID_IWeakReferenceSource, (void **)&weak_source );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IWeakReferenceSource_GetWeakReference( weak_source, &weak );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IWeakReferenceSource_Release( weak_source );
+    hr = IWeakReference_Resolve( weak, &IID_IInkPresenter, (IInspectable **)&presenter2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( presenter2 == presenter, "got another presenter.\n" );
+    IInkPresenter_Release( presenter2 );
+
     /* the wet strokes of a presenter: the same source each time */
     hr = WindowsCreateString( RuntimeClass_Windows_UI_Input_Inking_Core_CoreWetStrokeUpdateSource,
                               wcslen( RuntimeClass_Windows_UI_Input_Inking_Core_CoreWetStrokeUpdateSource ), &str );
@@ -793,6 +807,12 @@ static void test_InkPresenter(void)
     IInkUnprocessedInput_Release( unprocessed );
     IInkStrokeInput_Release( stroke_input );
     ok( handler_refs == 1, "got %ld references.\n", handler_refs );
+
+    presenter2 = (IInkPresenter *)0xdeadbeef;
+    hr = IWeakReference_Resolve( weak, &IID_IInkPresenter, (IInspectable **)&presenter2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( !presenter2, "got presenter %p.\n", presenter2 );
+    IWeakReference_Release( weak );
 }
 
 START_TEST(inking)

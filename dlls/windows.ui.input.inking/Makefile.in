@@ -7,4 +7,5 @@ SOURCES = \
 	container.c \
 	drawing.c \
 	main.c \
-	presenter.c
+	presenter.c \
+	weakref.c

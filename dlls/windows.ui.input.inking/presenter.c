@@ -18,6 +18,7 @@
  */
 
 #include "private.h"
+#include "weakref.h"
 
 #include "wine/debug.h"
 
@@ -42,7 +43,7 @@ struct presenter
     IInkInputConfiguration2 IInkInputConfiguration2_iface;
     IInkSynchronizer IInkSynchronizer_iface;
     ICoreWetStrokeUpdateSource ICoreWetStrokeUpdateSource_iface;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;
 
     CRITICAL_SECTION cs;
     boolean input_enabled;
@@ -122,6 +123,13 @@ static void presenter_destroy( struct presenter *impl )
             IInspectable_AddRef( (IInspectable *)(*out = iface) );                            \
             return S_OK;                                                                      \
         }                                                                                     \
+        if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))                                    \
+        {                                                                                     \
+            struct presenter *impl = impl_from_##iface_type( iface );                         \
+            *out = &impl->weak_reference_source.IWeakReferenceSource_iface;                   \
+            IWeakReferenceSource_AddRef( &impl->weak_reference_source.IWeakReferenceSource_iface ); \
+            return S_OK;                                                                      \
+        }                                                                                     \
         for (i = 0; i < ARRAY_SIZE(iids); i++)                                                \
             if (iids[i] && IsEqualGUID( iid, iids[i] )) return pfx##_other( iface, iid, out ); \
         FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );      \
@@ -131,12 +139,12 @@ static void presenter_destroy( struct presenter *impl )
     static ULONG WINAPI pfx##_AddRef( iface_type *iface )                                     \
     {                                                                                         \
         struct presenter *impl = impl_from_##iface_type( iface );                             \
-        return InterlockedIncrement( &impl->ref );                                            \
+        return weak_reference_strong_add_ref( &impl->weak_reference_source );                 \
     }                                                                                         \
     static ULONG WINAPI pfx##_Release( iface_type *iface )                                    \
     {                                                                                         \
         struct presenter *impl = impl_from_##iface_type( iface );                             \
-        ULONG ref = InterlockedDecrement( &impl->ref );                                       \
+        ULONG ref = weak_reference_strong_release( &impl->weak_reference_source );            \
         if (!ref) presenter_destroy( impl );                                                  \
         return ref;                                                                           \
     }                                                                                         \
@@ -902,7 +910,11 @@ HRESULT WINAPI WineInkCreatePresenter( IInkPresenter **out )
     impl->IInkInputConfiguration2_iface.lpVtbl = &input_config2_vtbl;
     impl->IInkSynchronizer_iface.lpVtbl = &synchronizer_vtbl;
     impl->ICoreWetStrokeUpdateSource_iface.lpVtbl = &wet_vtbl;
-    impl->ref = 1;
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source, (IUnknown *)&impl->IInkPresenter_iface )))
+    {
+        free( impl );
+        return hr;
+    }
     InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
     impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": presenter.cs");
 
@@ -936,7 +948,7 @@ HRESULT WINAPI WineInkCreatePresenter( IInkPresenter **out )
     if (FAILED(hr = stroke_container_create( &impl->container )) ||
         FAILED(hr = IActivationFactory_ActivateInstance( drawing_attributes_factory, (IInspectable **)&impl->attributes )))
     {
-        presenter_destroy( impl );
+        IInkPresenter_Release( &impl->IInkPresenter_iface );
         return hr;
     }
 
