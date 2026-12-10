@@ -71,6 +71,7 @@ struct core_window
 
     CRITICAL_SECTION cs;
     BOOL attached;              /* GetForCurrentThread finds it */
+    BOOL island;                /* the hidden window of a XAML Islands thread */
     BOOL visible, active, closed, input_enabled, shown;
     CoreWindowFlowDirection flow_direction;
     struct list handlers[EVENT_COUNT];
@@ -628,6 +629,11 @@ static void window_get_client_rect( struct core_window *window, RECT *rect )
         return;
     }
     rect->left = rect->top = 0;
+    if (window->island)
+    {
+        rect->right = rect->bottom = 1;
+        return;
+    }
     rect->right = min( DEFAULT_CLIENT_WIDTH, GetSystemMetrics( SM_CXSCREEN ) );
     rect->bottom = min( DEFAULT_CLIENT_HEIGHT, GetSystemMetrics( SM_CYSCREEN ) );
 }
@@ -675,6 +681,22 @@ static BOOL window_ensure_native( struct core_window *window )
     if (window->hwnd) return TRUE;
     if (window->thread_id != GetCurrentThreadId()) return FALSE;
     InitOnceExecuteOnce( &class_once, register_window_class, NULL, NULL );
+
+    /* Observed on Windows 11: the window of an islands thread is a hidden 1x1 child of the message-only window,
+     * named after the XAML source, with no redirection bitmap */
+    if (window->island)
+    {
+        window->hwnd = CreateWindowExW( WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP, CORE_WINDOW_CLASS,
+                                        L"DesktopWindowXamlSource", WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 1, 1,
+                                        HWND_MESSAGE, NULL, NULL, window );
+        if (!window->hwnd)
+        {
+            WARN( "failed to create the native window, error %lu\n", GetLastError() );
+            return FALSE;
+        }
+        window->size.cx = window->size.cy = 1;
+        return TRUE;
+    }
 
     /* the application's display name; the name of the executable for a process without a package */
     window_app_display_name( title, ARRAY_SIZE(title) );
@@ -1153,6 +1175,14 @@ static HRESULT WINAPI window_Activate( ICoreWindow *iface )
      * nothing is raised and the application carries on */
     if (!window_ensure_native( impl )) return S_OK;
 
+    /* Observed on Windows 11: an islands thread's window only shows its hidden native window; Visible stays
+     * FALSE */
+    if (impl->island)
+    {
+        ShowWindow( impl->hwnd, SW_SHOWNA );
+        return S_OK;
+    }
+
     /* Observed on Windows 11 with an unlocked desktop: Activate shows the window; VisibilityChanged(true),
      * Activated (CodeActivated) and InputEnabled(true) follow, in that order, once events are processed; no
      * SizeChanged. */
@@ -1351,11 +1381,9 @@ ICoreWindow *ui_window_get_for_current_thread(void)
     return ret;
 }
 
-/*
- * Private to twinapi.appcore: CoreApplication.Run creates the window of its view on the calling thread, which
- * becomes the thread of the window and of its dispatcher. A thread has one window.
- */
-HRESULT WINAPI WineUICreateCoreWindow( ICoreWindow **out )
+/* a new window of the calling thread, which becomes the thread of the window and of its dispatcher; a thread has
+ * one window */
+static HRESULT window_create( BOOL island, ICoreWindow **out )
 {
     struct core_window *window;
     ICoreWindow *existing;
@@ -1375,6 +1403,7 @@ HRESULT WINAPI WineUICreateCoreWindow( ICoreWindow **out )
     window->ICoreWindowInterop_iface.lpVtbl = &interop_vtbl;
     window->ref = 1;
     window->thread_id = GetCurrentThreadId();
+    window->island = island;
     window->input_enabled = TRUE;
     for (i = 0; i < EVENT_COUNT; i++) list_init( &window->handlers[i] );
     InitializeCriticalSectionEx( &window->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
@@ -1391,6 +1420,23 @@ HRESULT WINAPI WineUICreateCoreWindow( ICoreWindow **out )
     LeaveCriticalSection( &windows_cs );
     *out = &window->ICoreWindow_iface;
     return S_OK;
+}
+
+/* Private to twinapi.appcore: CoreApplication.Run creates the window of its view on the calling thread. */
+HRESULT WINAPI WineUICreateCoreWindow( ICoreWindow **out )
+{
+    return window_create( FALSE, out );
+}
+
+/*
+ * Private to the XAML host (XamlShim): WindowsXamlManager.InitializeForCurrentThread gives the calling thread a
+ * hidden window, as Windows 11 does (null from GetForCurrentThread before, a window after; Window.Current's
+ * CoreWindow is that window). Its native window is a 1x1 child of the message-only window, and Activate only
+ * shows that.
+ */
+HRESULT WINAPI WineUICreateIslandCoreWindow( ICoreWindow **out )
+{
+    return window_create( TRUE, out );
 }
 
 /* Private to twinapi.appcore: the system closes the window of the view of the calling thread (CoreApplication.Exit). */

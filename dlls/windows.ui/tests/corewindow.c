@@ -23,8 +23,11 @@
 #include "roapi.h"
 #include "wine/test.h"
 
+#define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_UI_Core
 #include "windows.ui.core.h"
+#include "initguid.h"
+#include "windows.ui.core.corewindow.interop.h"
 
 #define check_interface( obj, iid, exp ) check_interface_( __LINE__, obj, iid, exp )
 static void check_interface_( unsigned int line, void *obj, const IID *iid, BOOL supported )
@@ -90,6 +93,98 @@ static void test_CoreWindow(void)
     ok( ref == 1, "Got unexpected ref %ld.\n", ref );
 }
 
+/* the window XamlShim gives a XAML Islands thread (Wine only); its shape is the one measured on Windows 11 after
+ * WindowsXamlManager.InitializeForCurrentThread */
+static DWORD WINAPI island_window_thread( void *arg )
+{
+    HRESULT (WINAPI *create)( ICoreWindow ** ) = arg;
+    ICoreWindowStatic *statics;
+    ICoreWindowInterop *interop;
+    ICoreDispatcher *dispatcher;
+    ICoreWindow *window, *current;
+    WCHAR buffer[64];
+    HWND hwnd, message_parent, probe;
+    boolean visible;
+    HSTRING str;
+    HRESULT hr;
+    Rect rect;
+
+    hr = RoInitialize( RO_INIT_SINGLETHREADED );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = WindowsCreateString( RuntimeClass_Windows_UI_Core_CoreWindow, wcslen( RuntimeClass_Windows_UI_Core_CoreWindow ), &str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = RoGetActivationFactory( str, &IID_ICoreWindowStatic, (void **)&statics );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsDeleteString( str );
+
+    hr = create( &window );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = create( &current );
+    ok( hr == E_ILLEGAL_METHOD_CALL, "got hr %#lx.\n", hr );
+    hr = ICoreWindowStatic_GetForCurrentThread( statics, &current );
+    ok( hr == S_OK && current == window, "got hr %#lx, %p and %p.\n", hr, current, window );
+    if (current) ICoreWindow_Release( current );
+
+    hr = ICoreWindow_get_Bounds( window, &rect );
+    ok( hr == S_OK && !rect.X && !rect.Y && rect.Width == 1 && rect.Height == 1, "got hr %#lx, %f,%f %fx%f.\n", hr,
+        rect.X, rect.Y, rect.Width, rect.Height );
+    hr = ICoreWindow_get_Visible( window, &visible );
+    ok( hr == S_OK && !visible, "got hr %#lx, visible %d.\n", hr, visible );
+    hr = ICoreWindow_get_Dispatcher( window, &dispatcher );
+    ok( hr == S_OK && !!dispatcher, "got hr %#lx.\n", hr );
+    if (dispatcher) ICoreDispatcher_Release( dispatcher );
+
+    hr = ICoreWindow_QueryInterface( window, &IID_ICoreWindowInterop, (void **)&interop );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hwnd = NULL;
+    hr = ICoreWindowInterop_get_WindowHandle( interop, &hwnd );
+    ok( hr == S_OK && !!hwnd, "got hr %#lx, hwnd %p.\n", hr, hwnd );
+    ICoreWindowInterop_Release( interop );
+
+    GetClassNameW( hwnd, buffer, ARRAY_SIZE(buffer) );
+    ok( !wcscmp( buffer, L"Windows.UI.Core.CoreWindow" ), "got class %s.\n", wine_dbgstr_w( buffer ) );
+    GetWindowTextW( hwnd, buffer, ARRAY_SIZE(buffer) );
+    ok( !wcscmp( buffer, L"DesktopWindowXamlSource" ), "got title %s.\n", wine_dbgstr_w( buffer ) );
+    ok( GetWindowLongW( hwnd, GWL_STYLE ) == (WS_CHILD | WS_CLIPSIBLINGS), "got style %#lx.\n", GetWindowLongW( hwnd, GWL_STYLE ) );
+    ok( GetWindowLongW( hwnd, GWL_EXSTYLE ) == (WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP), "got exstyle %#lx.\n",
+        GetWindowLongW( hwnd, GWL_EXSTYLE ) );
+    probe = CreateWindowExW( 0, L"static", NULL, WS_CHILD, 0, 0, 1, 1, HWND_MESSAGE, NULL, NULL, NULL );
+    message_parent = GetAncestor( probe, GA_PARENT );
+    DestroyWindow( probe );
+    ok( GetAncestor( hwnd, GA_PARENT ) == message_parent, "got parent %p, message-only %p.\n", GetAncestor( hwnd, GA_PARENT ), message_parent );
+    ok( !IsWindowVisible( hwnd ), "window is visible.\n" );
+
+    hr = ICoreWindow_Activate( window );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( GetWindowLongW( hwnd, GWL_STYLE ) == (WS_CHILD | WS_CLIPSIBLINGS | WS_VISIBLE), "got style %#lx.\n",
+        GetWindowLongW( hwnd, GWL_STYLE ) );
+    hr = ICoreWindow_get_Visible( window, &visible );
+    ok( hr == S_OK && !visible, "got hr %#lx, visible %d.\n", hr, visible );
+
+    ICoreWindow_Release( window );
+    ICoreWindowStatic_Release( statics );
+    RoUninitialize();
+    return 0;
+}
+
+static void test_island_window(void)
+{
+    HRESULT (WINAPI *create)( ICoreWindow ** );
+    HMODULE module = LoadLibraryW( L"windows.ui.dll" );
+    HANDLE thread;
+
+    if (!(create = (void *)GetProcAddress( module, "WineUICreateIslandCoreWindow" )))
+    {
+        win_skip( "WineUICreateIslandCoreWindow not found.\n" );
+        FreeLibrary( module );
+        return;
+    }
+    thread = CreateThread( NULL, 0, island_window_thread, create, 0, NULL );
+    ok( !WaitForSingleObject( thread, 10000 ), "thread did not finish.\n" );
+    CloseHandle( thread );
+    FreeLibrary( module );
+}
+
 START_TEST(corewindow)
 {
     HRESULT hr;
@@ -98,6 +193,7 @@ START_TEST(corewindow)
     ok( hr == S_OK, "RoInitialize failed, hr %#lx\n", hr );
 
     test_CoreWindow();
+    test_island_window();
 
     RoUninitialize();
 }
