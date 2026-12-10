@@ -18,6 +18,7 @@
  */
 
 #include "private.h"
+#include "weakref.h"
 #include "winuser.h"
 #include "objbase.h"
 
@@ -63,7 +64,7 @@ struct dispatcher_queue
 {
     IDispatcherQueue IDispatcherQueue_iface;
     IDispatcherQueue2 IDispatcherQueue2_iface;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;
 
     CRITICAL_SECTION cs;
     struct list items[QUEUE_PRIORITY_COUNT];
@@ -88,7 +89,7 @@ struct dispatcher_queue
 struct dispatcher_queue_timer
 {
     IDispatcherQueueTimer IDispatcherQueueTimer_iface;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;
 
     struct dispatcher_queue *queue;
     struct list entry;           /* in queue->timers */
@@ -583,6 +584,12 @@ static HRESULT WINAPI dispatcher_queue_QueryInterface( IDispatcherQueue *iface, 
         return S_OK;
     }
 
+    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+    {
+        IWeakReferenceSource_AddRef( (*out = &impl->weak_reference_source.IWeakReferenceSource_iface) );
+        return S_OK;
+    }
+
     FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
     *out = NULL;
     return E_NOINTERFACE;
@@ -591,7 +598,7 @@ static HRESULT WINAPI dispatcher_queue_QueryInterface( IDispatcherQueue *iface, 
 static ULONG WINAPI dispatcher_queue_AddRef( IDispatcherQueue *iface )
 {
     struct dispatcher_queue *impl = impl_from_IDispatcherQueue( iface );
-    ULONG ref = InterlockedIncrement( &impl->ref );
+    ULONG ref = weak_reference_strong_add_ref( &impl->weak_reference_source );
     TRACE( "iface %p increasing ref to %lu.\n", iface, ref );
     return ref;
 }
@@ -599,7 +606,7 @@ static ULONG WINAPI dispatcher_queue_AddRef( IDispatcherQueue *iface )
 static ULONG WINAPI dispatcher_queue_Release( IDispatcherQueue *iface )
 {
     struct dispatcher_queue *impl = impl_from_IDispatcherQueue( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_reference_source );
     struct work_item *item, *next;
     UINT i;
 
@@ -830,6 +837,7 @@ static const struct IDispatcherQueue2Vtbl dispatcher_queue2_vtbl =
 static HRESULT queue_create_current( BOOL dedicated, struct dispatcher_queue **out )
 {
     struct dispatcher_queue *impl;
+    HRESULT hr;
     UINT i;
 
     if (!InitOnceExecuteOnce( &queue_init_once, queue_init, NULL, NULL )) return E_OUTOFMEMORY;
@@ -842,7 +850,11 @@ static HRESULT queue_create_current( BOOL dedicated, struct dispatcher_queue **o
 
     impl->IDispatcherQueue_iface.lpVtbl = &dispatcher_queue_vtbl;
     impl->IDispatcherQueue2_iface.lpVtbl = &dispatcher_queue2_vtbl;
-    impl->ref = 1;
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source, (IUnknown *)&impl->IDispatcherQueue_iface )))
+    {
+        free( impl );
+        return hr;
+    }
     for (i = 0; i < QUEUE_PRIORITY_COUNT; i++) list_init( &impl->items[i] );
     list_init( &impl->starting_handlers );
     list_init( &impl->completed_handlers );
@@ -859,6 +871,7 @@ static HRESULT queue_create_current( BOOL dedicated, struct dispatcher_queue **o
         ERR( "failed to create the queue window, error %lu.\n", GetLastError() );
         impl->cs.DebugInfo->Spare[0] = 0;
         DeleteCriticalSection( &impl->cs );
+        weak_reference_strong_release( &impl->weak_reference_source );
         free( impl );
         return E_FAIL;
     }
@@ -1085,6 +1098,8 @@ static void timer_update( struct dispatcher_queue_timer *timer )
 
 static HRESULT WINAPI timer_QueryInterface( IDispatcherQueueTimer *iface, REFIID iid, void **out )
 {
+    struct dispatcher_queue_timer *impl = impl_from_IDispatcherQueueTimer( iface );
+
     TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
 
     if (IsEqualGUID( iid, &IID_IUnknown ) ||
@@ -1096,6 +1111,12 @@ static HRESULT WINAPI timer_QueryInterface( IDispatcherQueueTimer *iface, REFIID
         return S_OK;
     }
 
+    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+    {
+        IWeakReferenceSource_AddRef( (*out = &impl->weak_reference_source.IWeakReferenceSource_iface) );
+        return S_OK;
+    }
+
     FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
     *out = NULL;
     return E_NOINTERFACE;
@@ -1104,13 +1125,13 @@ static HRESULT WINAPI timer_QueryInterface( IDispatcherQueueTimer *iface, REFIID
 static ULONG WINAPI timer_AddRef( IDispatcherQueueTimer *iface )
 {
     struct dispatcher_queue_timer *impl = impl_from_IDispatcherQueueTimer( iface );
-    return InterlockedIncrement( &impl->ref );
+    return weak_reference_strong_add_ref( &impl->weak_reference_source );
 }
 
 static ULONG WINAPI timer_Release( IDispatcherQueueTimer *iface )
 {
     struct dispatcher_queue_timer *impl = impl_from_IDispatcherQueueTimer( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_reference_source );
 
     if (!ref)
     {
@@ -1277,10 +1298,15 @@ static const struct IDispatcherQueueTimerVtbl timer_vtbl =
 static HRESULT timer_create( struct dispatcher_queue *queue, IDispatcherQueueTimer **out )
 {
     struct dispatcher_queue_timer *impl;
+    HRESULT hr;
 
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
     impl->IDispatcherQueueTimer_iface.lpVtbl = &timer_vtbl;
-    impl->ref = 1;
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source, (IUnknown *)&impl->IDispatcherQueueTimer_iface )))
+    {
+        free( impl );
+        return hr;
+    }
     impl->repeating = TRUE;
     list_init( &impl->tick_handlers );
     IDispatcherQueue_AddRef( &queue->IDispatcherQueue_iface );

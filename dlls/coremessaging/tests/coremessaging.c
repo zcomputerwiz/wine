@@ -31,6 +31,7 @@
 #include "windows.system.h"
 
 #include "dispatcherqueue.h"
+#include "weakreference.h"
 
 #include "wine/test.h"
 
@@ -356,6 +357,87 @@ static void check_create_dispatcher_queue_controller_( unsigned int line, DWORD 
     IDispatcherQueue_Release( dispatcher_queue );
 done:
     IDispatcherQueueController_Release( dispatcher_queue_controller );
+}
+
+static void check_weak_reference_( unsigned int line, IUnknown *object, IWeakReference **out )
+{
+    IWeakReferenceSource *source;
+    IInspectable *resolved;
+    IUnknown *unk, *identity;
+    HRESULT hr;
+
+    *out = NULL;
+    hr = IUnknown_QueryInterface( object, &IID_IWeakReferenceSource, (void **)&source );
+    ok_(__FILE__, line)( hr == S_OK, "got IWeakReferenceSource hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = IWeakReferenceSource_GetWeakReference( source, out );
+    ok_(__FILE__, line)( hr == S_OK, "got GetWeakReference hr %#lx.\n", hr );
+    IWeakReferenceSource_Release( source );
+    if (FAILED(hr)) return;
+
+    resolved = NULL;
+    hr = IWeakReference_Resolve( *out, &IID_IInspectable, &resolved );
+    ok_(__FILE__, line)( hr == S_OK && resolved, "got Resolve hr %#lx, object %p.\n", hr, resolved );
+    if (!resolved) return;
+    IUnknown_QueryInterface( object, &IID_IUnknown, (void **)&identity );
+    IInspectable_QueryInterface( resolved, &IID_IUnknown, (void **)&unk );
+    ok_(__FILE__, line)( unk == identity, "resolved %p, expected %p.\n", unk, identity );
+    IUnknown_Release( unk );
+    IUnknown_Release( identity );
+    IInspectable_Release( resolved );
+}
+#define check_weak_reference( object, out ) check_weak_reference_( __LINE__, (IUnknown *)(object), out )
+
+static void check_weak_reference_gone_( unsigned int line, IWeakReference *weak )
+{
+    IInspectable *resolved = (void *)0xdeadbeef;
+    HRESULT hr;
+
+    if (!weak) return;
+    hr = IWeakReference_Resolve( weak, &IID_IInspectable, &resolved );
+    ok_(__FILE__, line)( hr == S_OK, "got Resolve hr %#lx.\n", hr );
+    ok_(__FILE__, line)( !resolved, "got object %p.\n", resolved );
+    IWeakReference_Release( weak );
+}
+#define check_weak_reference_gone( weak ) check_weak_reference_gone_( __LINE__, weak )
+
+/* the controller, its queue and the queue's timers are weakly referenceable (C++/WinRT programs take weak
+ * references of them: Snipping Tool's timer); a weak reference resolves to nothing once the object is gone */
+static DWORD WINAPI weak_references_thread( void *arg )
+{
+    struct DispatcherQueueOptions options = { sizeof(options), DQTYPE_THREAD_CURRENT, DQTAT_COM_NONE };
+    IWeakReference *weak_controller, *weak_queue, *weak_timer;
+    IDispatcherQueueController *controller;
+    IDispatcherQueueTimer *timer;
+    IDispatcherQueue *queue;
+    HRESULT hr;
+
+    hr = CreateDispatcherQueueController( options, &controller );
+    ok( hr == S_OK, "got CreateDispatcherQueueController hr %#lx.\n", hr );
+    if (FAILED(hr)) return 0;
+    hr = IDispatcherQueueController_get_DispatcherQueue( controller, &queue );
+    ok( hr == S_OK, "got get_DispatcherQueue hr %#lx.\n", hr );
+    hr = IDispatcherQueue_CreateTimer( queue, &timer );
+    ok( hr == S_OK, "got CreateTimer hr %#lx.\n", hr );
+
+    check_weak_reference( controller, &weak_controller );
+    check_weak_reference( queue, &weak_queue );
+    check_weak_reference( timer, &weak_timer );
+
+    IDispatcherQueueTimer_Release( timer );
+    check_weak_reference_gone( weak_timer );
+    IDispatcherQueue_Release( queue );
+    IDispatcherQueueController_Release( controller );
+    check_weak_reference_gone( weak_controller );
+    check_weak_reference_gone( weak_queue );
+    return 0;
+}
+
+static void test_weak_references(void)
+{
+    HANDLE thread = CreateThread( NULL, 0, weak_references_thread, NULL, 0, NULL );
+    ok( !WaitForSingleObject( thread, 10000 ), "the thread did not end.\n" );
+    CloseHandle( thread );
 }
 
 /* a work item releases the last controller of a queue of the current thread, and nothing else references the queue:
@@ -1025,6 +1107,7 @@ START_TEST(coremessaging)
     test_DispatcherQueue_Statics();
     test_GetDispatcherQueueForCurrentThread();
     test_shutdown_completed_handler_waits();
+    test_weak_references();
 
     RoUninitialize();
 }
