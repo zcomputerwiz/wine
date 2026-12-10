@@ -530,8 +530,8 @@ static HRESULT STDMETHODCALLTYPE d2d_factory_CreateDrawingStateBlock(ID2D1Factor
 
 /* WINE_EXPERIMENTAL=d2ddcspare: when the process creates its first factory, a thread-pool thread creates one D3D10.1
  * device, the kind a factory creates for its DC, HWND and WIC render targets. The first such target of a factory
- * without a device takes it, so the device creation (a GL context, about 20 ms on llvmpipe) is off the application's
- * thread. A target never waits for it: if it is not ready, the factory creates its device as before, and a later
+ * without a device takes it, so the device creation is off the application's thread: on llvmpipe
+ * about 20 ms warm, 290-330 ms cold, when it includes the first GL initialisation and library loading. A target never waits for it: if it is not ready, the factory creates its device as before, and a later
  * factory may take the spare. An unused spare is released when d2d1 is unloaded by FreeLibrary; at process exit it is
  * left to the process teardown, like the shader cache (the command stream thread is already gone then). The callback
  * holds a module reference, so the DLL cannot be unloaded while it runs. */
