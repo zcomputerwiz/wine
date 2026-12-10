@@ -534,7 +534,10 @@ static HRESULT STDMETHODCALLTYPE d2d_factory_CreateDrawingStateBlock(ID2D1Factor
  * about 20 ms warm, 290-330 ms cold, when it includes the first GL initialisation and library loading. A target never waits for it: if it is not ready, the factory creates its device as before, and a later
  * factory may take the spare. An unused spare is released when d2d1 is unloaded by FreeLibrary; at process exit it is
  * left to the process teardown, like the shader cache (the command stream thread is already gone then). The callback
- * holds a module reference, so the DLL cannot be unloaded while it runs. */
+ * holds a module reference, so the DLL cannot be unloaded while it runs.
+ * The spare is armed only in a process with a window (a process without one, a console tool or a service, would keep
+ * an unused device, about 170 MB on llvmpipe); a later factory checks again. Most of that is the GL stack the first
+ * device loads, not the device, so releasing an unused spare later gives almost nothing back: none is made. */
 static ID3D10Device1 *d2d_spare_device;
 static LONG d2d_spare_started;
 
@@ -553,12 +556,46 @@ static void CALLBACK d2d_spare_device_create(TP_CALLBACK_INSTANCE *instance, voi
     FreeLibraryWhenCallbackReturns(instance, context);
 }
 
+struct d2d_spare_window_search
+{
+    BOOL process;   /* top-level windows of any process are enumerated: keep only this process's */
+    BOOL found;
+};
+
+static BOOL CALLBACK d2d_spare_find_window(HWND hwnd, LPARAM param)
+{
+    struct d2d_spare_window_search *search = (struct d2d_spare_window_search *)param;
+    DWORD pid;
+
+    if (search->process && (GetWindowThreadProcessId(hwnd, &pid), pid != GetCurrentProcessId())) return TRUE;
+    search->found = TRUE;
+    return FALSE;
+}
+
+/* The current thread owns a window, or the process has a top-level window */
+static BOOL d2d_spare_process_has_window(void)
+{
+    struct d2d_spare_window_search search = {FALSE, FALSE};
+
+    EnumThreadWindows(GetCurrentThreadId(), d2d_spare_find_window, (LPARAM)&search);
+    if (search.found) return TRUE;
+    search.process = TRUE;
+    EnumWindows(d2d_spare_find_window, (LPARAM)&search);
+    return search.found;
+}
+
 static void d2d_spare_device_start(void)
 {
     HMODULE module;
 
-    if (ReadNoFence(&d2d_spare_started) || !__wine_experimental_enabled(L"d2ddcspare")
-            || InterlockedCompareExchange(&d2d_spare_started, 1, 0))
+    if (ReadNoFence(&d2d_spare_started) || !__wine_experimental_enabled(L"d2ddcspare"))
+        return;
+    if (!d2d_spare_process_has_window())
+    {
+        TRACE("No window in the process yet: the spare device is not armed.\n");
+        return;
+    }
+    if (InterlockedCompareExchange(&d2d_spare_started, 1, 0))
         return;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (const WCHAR *)d2d_spare_device_create, &module))
         return;
