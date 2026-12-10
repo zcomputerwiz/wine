@@ -61,7 +61,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(hid);
 #ifdef SONAME_LIBSDL2
 
 static pthread_mutex_t sdl_cs = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t sdl_idle_cond = PTHREAD_COND_INITIALIZER;  /* wakes the idle wait of sdl_bus_wait */
+static pthread_cond_t sdl_idle_cond;  /* wakes the idle wait of sdl_bus_wait; CLOCK_MONOTONIC, set up in sdl_bus_init */
+static BOOL sdl_idle_cond_ready;
 static BOOL sdl_stopping;
 static const struct bus_options *options;
 
@@ -1169,7 +1170,19 @@ NTSTATUS sdl_bus_init(void *args)
         goto failed;
     }
 
+    pthread_mutex_lock(&sdl_cs);
+    if (!sdl_idle_cond_ready)
+    {
+        pthread_condattr_t attr;
+        /* a deadline on the wall clock would wait out a backward step of it (the time is set after boot) */
+        pthread_condattr_init(&attr);
+        pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+        pthread_cond_init(&sdl_idle_cond, &attr);
+        pthread_condattr_destroy(&attr);
+        sdl_idle_cond_ready = TRUE;
+    }
     sdl_stopping = FALSE;
+    pthread_mutex_unlock(&sdl_cs);
     pSDL_JoystickEventState(SDL_ENABLE);
     pSDL_GameControllerEventState(SDL_ENABLE);
 
@@ -1212,7 +1225,7 @@ static int sdl_next_event(SDL_Event *event)
     if (!idle) return pSDL_WaitEventTimeout(event, 10);
 
     if (pSDL_PollEvent(event)) return 1;
-    clock_gettime(CLOCK_REALTIME, &until);
+    clock_gettime(CLOCK_MONOTONIC, &until);
     until.tv_nsec += 100000000;
     if (until.tv_nsec >= 1000000000) { until.tv_nsec -= 1000000000; until.tv_sec++; }
     pthread_mutex_lock(&sdl_cs);
