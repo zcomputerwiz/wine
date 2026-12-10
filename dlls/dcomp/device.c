@@ -4474,6 +4474,31 @@ static void dcomp_visual_apply_commit(struct dcomp_visual *visual, LONGLONG now_
     }
 }
 
+/* The composition surface CONTENT is, or NULL (no content, or a swap chain). No reference is kept: the caller's visual
+ * state, layer or snapshot holds the content. */
+static struct dcomp_surface *dcomp_content_surface(IUnknown *content)
+{
+    IDCompositionSurface *surface;
+
+    if (!content || FAILED(IUnknown_QueryInterface(content, &IID_IDCompositionSurface, (void **)&surface))) return NULL;
+    IDCompositionSurface_Release(surface);
+    return impl_from_IDCompositionSurface(surface);
+}
+
+/* LOCAL then PARENT (row vectors): the world matrix of a visual whose local matrix is LOCAL under PARENT */
+static D2D_MATRIX_3X2_F dcomp_matrix_multiply(const D2D_MATRIX_3X2_F *local, const D2D_MATRIX_3X2_F *parent)
+{
+    D2D_MATRIX_3X2_F ret;
+
+    ret._11 = local->_11 * parent->_11 + local->_12 * parent->_21;
+    ret._12 = local->_11 * parent->_12 + local->_12 * parent->_22;
+    ret._21 = local->_21 * parent->_11 + local->_22 * parent->_21;
+    ret._22 = local->_21 * parent->_12 + local->_22 * parent->_22;
+    ret._31 = local->_31 * parent->_11 + local->_32 * parent->_21 + parent->_31;
+    ret._32 = local->_31 * parent->_12 + local->_32 * parent->_22 + parent->_32;
+    return ret;
+}
+
 /* active: the committed state and children of the visual (a redraw of committed scenes), else the pending ones */
 static HRESULT dcomp_validate_pending(struct dcomp_visual *visual, unsigned int *contents,
         unsigned int *visuals, struct dcomp_visual **seen, IUnknown **content_device, enum DCOMPOSITION_OPACITY_MODE parent_mode,
@@ -4505,28 +4530,18 @@ static HRESULT dcomp_validate_pending(struct dcomp_visual *visual, unsigned int 
     loc_mat._31 += state->offset_x;
     loc_mat._32 += state->offset_y;
 
-    cur_mat._11 = loc_mat._11 * parent_mat->_11 + loc_mat._12 * parent_mat->_21;
-    cur_mat._12 = loc_mat._11 * parent_mat->_12 + loc_mat._12 * parent_mat->_22;
-    cur_mat._21 = loc_mat._21 * parent_mat->_11 + loc_mat._22 * parent_mat->_21;
-    cur_mat._22 = loc_mat._21 * parent_mat->_12 + loc_mat._22 * parent_mat->_22;
-    cur_mat._31 = loc_mat._31 * parent_mat->_11 + loc_mat._32 * parent_mat->_21 + parent_mat->_31;
-    cur_mat._32 = loc_mat._31 * parent_mat->_12 + loc_mat._32 * parent_mat->_22 + parent_mat->_32;
-
+    cur_mat = dcomp_matrix_multiply(&loc_mat, parent_mat);
     if (!isfinite(cur_mat._11) || !isfinite(cur_mat._12) ||
         !isfinite(cur_mat._21) || !isfinite(cur_mat._22) ||
         !isfinite(cur_mat._31) || !isfinite(cur_mat._32))
         return E_INVALIDARG;
 
-
     if (state->content)
     {
-        IDCompositionSurface *surface;
+        struct dcomp_surface *impl;
         if (++*contents > WINE_DCOMP_MAX_CONTENTS) return E_NOTIMPL;
-        if (SUCCEEDED(IUnknown_QueryInterface(state->content,
-                &IID_IDCompositionSurface, (void **)&surface)))
+        if ((impl = dcomp_content_surface(state->content)))
         {
-            struct dcomp_surface *impl = impl_from_IDCompositionSurface(surface);
-            IDCompositionSurface_Release(surface);
             /* Only B8G8R8A8 and R8G8B8A8 are composed; R16G16B16A16_FLOAT
              * stays rejected with E_NOTIMPL. */
             if (impl->pixel_format != DXGI_FORMAT_B8G8R8A8_UNORM
@@ -4662,12 +4677,7 @@ static void dcomp_collect_pending(struct dcomp_visual *visual,
         local = state.transform;
     local._31 += state.offset_x;
     local._32 += state.offset_y;
-    matrix._11 = local._11 * parent->_11 + local._12 * parent->_21;
-    matrix._12 = local._11 * parent->_12 + local._12 * parent->_22;
-    matrix._21 = local._21 * parent->_11 + local._22 * parent->_21;
-    matrix._22 = local._21 * parent->_12 + local._22 * parent->_22;
-    matrix._31 = local._31 * parent->_11 + local._32 * parent->_21 + parent->_31;
-    matrix._32 = local._31 * parent->_12 + local._32 * parent->_22 + parent->_32;
+    matrix = dcomp_matrix_multiply(&local, parent);
     if (state.opacity_mode != DCOMPOSITION_OPACITY_MODE_INHERIT) mode = state.opacity_mode;
     if (state.interpolation_mode != DCOMPOSITION_BITMAP_INTERPOLATION_MODE_INHERIT)
         interpolation = state.interpolation_mode;
@@ -4683,14 +4693,12 @@ static void dcomp_collect_pending(struct dcomp_visual *visual,
         layer->m31 = matrix._31; layer->m32 = matrix._32;
         if (state.content)
         {
-            IDCompositionSurface *surface;
-            if (SUCCEEDED(IUnknown_QueryInterface(state.content, &IID_IDCompositionSurface, (void **)&surface)))
+            struct dcomp_surface *impl;
+            if ((impl = dcomp_content_surface(state.content)))
             {
-                struct dcomp_surface *impl = impl_from_IDCompositionSurface(surface);
                 layer->width = impl->width;
                 layer->height = impl->height;
                 layer->ignore_alpha = impl->alpha_mode == DXGI_ALPHA_MODE_IGNORE;
-                IDCompositionSurface_Release(surface);
             }
             else if (SUCCEEDED(IUnknown_QueryInterface(state.content, &IID_IDXGISwapChain1, (void **)&sc)))
             {
@@ -4871,13 +4879,10 @@ static HRESULT dcomp_device_internal_commit(struct dcomp_device *dev, BOOL redra
         for (i = 0; i < scene->layer_count; ++i)
         {
             IWineDCompSwapChain *binding;
-            IDCompositionSurface *surface;
+            struct dcomp_surface *impl;
             if (!scene->layers[i].content) continue;
-            if (SUCCEEDED(IUnknown_QueryInterface(scene->layers[i].content,
-                    &IID_IDCompositionSurface, (void **)&surface)))
+            if ((impl = dcomp_content_surface(scene->layers[i].content)))
             {
-                struct dcomp_surface *impl = impl_from_IDCompositionSurface(surface);
-                IDCompositionSurface_Release(surface);
                 has_surface = TRUE;
                 /* the producer is made for the device's own surfaces first, portal surfaces have to match it */
                 if (contexts[c].from_portal[i])
@@ -6237,14 +6242,13 @@ static void dcomp_collect_share(struct dcomp_visual *visual, const D2D_MATRIX_3X
     {
         const struct wine_dcomp_layer_desc *src = &snapshot->layers[i];
         struct wine_dcomp_layer_desc *dst = &ctx->scene.layers[base + i];
+        D2D_MATRIX_3X2_F world = {src->m11, src->m12, src->m21, src->m22, src->m31, src->m32};
 
         *dst = *src;
-        dst->m11 = src->m11 * matrix->_11 + src->m12 * matrix->_21;
-        dst->m12 = src->m11 * matrix->_12 + src->m12 * matrix->_22;
-        dst->m21 = src->m21 * matrix->_11 + src->m22 * matrix->_21;
-        dst->m22 = src->m21 * matrix->_12 + src->m22 * matrix->_22;
-        dst->m31 = src->m31 * matrix->_11 + src->m32 * matrix->_21 + matrix->_31;
-        dst->m32 = src->m31 * matrix->_12 + src->m32 * matrix->_22 + matrix->_32;
+        world = dcomp_matrix_multiply(&world, matrix);
+        dst->m11 = world._11; dst->m12 = world._12;
+        dst->m21 = world._21; dst->m22 = world._22;
+        dst->m31 = world._31; dst->m32 = world._32;
         dst->subtree_end = base + min(src->subtree_end, count);
         ctx->from_portal[base + i] = TRUE;
     }
@@ -6288,14 +6292,9 @@ static void dcomp_portal_publish(struct dcomp_target *target, LONGLONG now_100ns
             for (i = 0; i < snapshot->layer_count; ++i)
             {
                 IUnknown *content = snapshot->layers[i].content;
-                IDCompositionSurface *surface;
 
                 if (!content) continue;
-                if (SUCCEEDED(IUnknown_QueryInterface(content, &IID_IDCompositionSurface, (void **)&surface)))
-                {
-                    IDCompositionSurface_Release(surface);
-                    IUnknown_AddRef(content);
-                }
+                if (dcomp_content_surface(content)) IUnknown_AddRef(content);
                 else
                 {
                     /* a viewer would bind the portal device's producer to its window, where that device could revoke it;
