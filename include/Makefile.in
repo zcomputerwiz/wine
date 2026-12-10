@@ -1126,6 +1126,7 @@ SOURCES = \
 	windows.ui.shell.idl \
 	windows.ui.startscreen.idl \
 	windows.ui.input.idl \
+	windows.ui.input.inking.idl \
 	windows.ui.notifications.idl \
 	windows.ui.popups.idl \
 	windows.ui.text.core.idl \
