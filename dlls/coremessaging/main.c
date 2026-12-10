@@ -20,6 +20,7 @@
 #include "initguid.h"
 #include "private.h"
 #include "dispatcherqueue.h"
+#include "weakref.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(messaging);
 
@@ -119,7 +120,7 @@ static const struct IActivationFactoryVtbl factory_vtbl =
 struct dispatcher_queue_controller
 {
     IDispatcherQueueController IDispatcherQueueController_iface;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;
 
     IDispatcherQueue *queue;
 };
@@ -145,6 +146,13 @@ static HRESULT WINAPI dispatcher_queue_controller_QueryInterface( IDispatcherQue
         return S_OK;
     }
 
+    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+    {
+        *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
+        IWeakReferenceSource_AddRef( *out );
+        return S_OK;
+    }
+
     FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
     *out = NULL;
     return E_NOINTERFACE;
@@ -153,7 +161,7 @@ static HRESULT WINAPI dispatcher_queue_controller_QueryInterface( IDispatcherQue
 static ULONG WINAPI dispatcher_queue_controller_AddRef( IDispatcherQueueController *iface )
 {
     struct dispatcher_queue_controller *impl = impl_from_IDispatcherQueueController( iface );
-    ULONG ref = InterlockedIncrement( &impl->ref );
+    ULONG ref = weak_reference_strong_add_ref( &impl->weak_reference_source );
     TRACE( "iface %p increasing ref to %lu.\n", iface, ref );
     return ref;
 }
@@ -161,7 +169,7 @@ static ULONG WINAPI dispatcher_queue_controller_AddRef( IDispatcherQueueControll
 static ULONG WINAPI dispatcher_queue_controller_Release( IDispatcherQueueController *iface )
 {
     struct dispatcher_queue_controller *impl = impl_from_IDispatcherQueueController( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_reference_source );
 
     TRACE( "iface %p decreasing ref to %lu.\n", iface, ref );
 
@@ -236,14 +244,18 @@ static HRESULT controller_create( DISPATCHERQUEUE_THREAD_TYPE type, DISPATCHERQU
     HRESULT hr;
 
     if (!(impl = calloc( 1, sizeof( *impl ) ))) return E_OUTOFMEMORY;
-    if (FAILED(hr = dispatcher_queue_create( type, apartment, &impl->queue )))
+    impl->IDispatcherQueueController_iface.lpVtbl = &dispatcher_queue_controller_vtbl;
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source, (IUnknown *)&impl->IDispatcherQueueController_iface )))
     {
         free( impl );
         return hr;
     }
-
-    impl->IDispatcherQueueController_iface.lpVtbl = &dispatcher_queue_controller_vtbl;
-    impl->ref = 1;
+    if (FAILED(hr = dispatcher_queue_create( type, apartment, &impl->queue )))
+    {
+        weak_reference_strong_release( &impl->weak_reference_source );
+        free( impl );
+        return hr;
+    }
 
     *out = &impl->IDispatcherQueueController_iface;
     TRACE( "created IDispatcherQueueController %p, queue %p.\n", *out, impl->queue );

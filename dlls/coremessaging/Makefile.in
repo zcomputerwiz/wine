@@ -8,4 +8,5 @@ SOURCES = \
 	classes.idl \
 	coreui.c \
 	dispatcher.c \
-	main.c
+	main.c \
+	weakref.c
