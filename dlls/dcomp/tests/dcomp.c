@@ -2706,13 +2706,14 @@ static void test_gpu_scene_layered(void)
         unsigned int reason;
         DWORD in_a, in_b;
         const char *name;
+        BOOL todo;  /* Wine shows the UpdateLayeredWindow bitmap (BNPAD-19) and no window alpha (BNPAD-20) */
     }
     tests[] =
     {
         /* A: premultiplied (0.25, 0, 0.5, 0.5) over white; B: opaque (0, 0.5, 1) */
         {GPU_SCENE_LAYERED, 0, 0xbf80ff, 0x0080ff, "no attributes"},
-        {GPU_SCENE_LAYERED_ULW, 0, 0xbf80ff, 0x0080ff, "UpdateLayeredWindow"},
-        {GPU_SCENE_LAYERED_ALPHA, 9, 0xdfc0ff, 0x80c0ff, "alpha 128"},
+        {GPU_SCENE_LAYERED_ULW, 0, 0xbf80ff, 0x0080ff, "UpdateLayeredWindow", TRUE},
+        {GPU_SCENE_LAYERED_ALPHA, 9, 0xdfc0ff, 0x80c0ff, "alpha 128", TRUE},
         {GPU_SCENE_LAYERED_OPAQUE, 0, 0xbf80ff, 0x0080ff, "alpha 255"},
     };
     unsigned int size = GPU_SCENE_SIZE * GPU_SCENE_SIZE, i;
@@ -2726,11 +2727,14 @@ static void test_gpu_scene_layered(void)
         winetest_push_context("%s", tests[i].name);
         have_stats = compose_gpu_scene(tests[i].kind, pixels, &stats);
         pixel = pixels[20 * GPU_SCENE_SIZE + 20];
+        todo_wine_if(tests[i].todo)
         ok(pixel_diff(pixel, tests[i].in_a) <= 2, "Got %#lx in A, expected %#lx.\n", pixel, tests[i].in_a);
         pixel = pixels[110 * GPU_SCENE_SIZE + 100];
+        todo_wine_if(tests[i].todo)
         ok(pixel_diff(pixel, tests[i].in_b) <= 2, "Got %#lx in B, expected %#lx.\n", pixel, tests[i].in_b);
         /* nothing of the tree here: the parent shows, never the UpdateLayeredWindow bitmap */
         pixel = pixels[190 * GPU_SCENE_SIZE + 190];
+        todo_wine_if(tests[i].todo)
         ok(pixel == 0xffffff, "Got %#lx outside the layers.\n", pixel);
         if (have_stats && stats.gpu_scene_reason != 1 && stats.gpu_scene_reason != 2)
         {
