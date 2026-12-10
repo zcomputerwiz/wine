@@ -44,6 +44,11 @@
 
 extern IActivationFactory *captions_factory;
 extern IActivationFactory *media_transcoder_factory;
+extern IActivationFactory *encoding_profile_factory;
+extern IActivationFactory *audio_properties_factory;
+extern IActivationFactory *video_properties_factory;
+extern IActivationFactory *container_properties_factory;
+extern IActivationFactory *property_set_factory;
 
 #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
     static inline impl_type *impl_from( iface_type *iface )                                        \
