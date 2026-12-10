@@ -1530,6 +1530,57 @@ static BOOL dcomp_inside_corner(float u, float v, float cx, float cy, float rx, 
     return x * x + y * y <= 1.0f;
 }
 
+/* F (WineExplorer docs/DCOMP_SURFACE_FRAMES.md): the CPU compositor's per-pixel paths called ucrtbase's fminf and
+ * fmaxf, which are not inlined in a PE build. These helpers are the same functions (musl's, as ucrtbase uses: a NaN
+ * argument returns the other one, signed zeros per C99 F.9.9.2), so the output is identical by construction.
+ * WINE_DCOMP_CPU_FAST=0 restores the calls and the per-pixel antialiasing test everywhere. */
+static BOOL dcomp_cpu_fast(void)
+{
+    static int fast = -1;
+    const char *env;
+
+    if (fast < 0)
+    {
+        fast = !((env = getenv("WINE_DCOMP_CPU_FAST")) && *env == '0');
+        if (!fast) FIXME("WINE_DCOMP_CPU_FAST=0: the CPU compositor calls fminf/fmaxf and tests every pixel.\n");
+    }
+    return fast;
+}
+
+static inline BOOL dcomp_signbitf(float f)
+{
+    uint32_t bits;
+
+    memcpy(&bits, &f, sizeof(bits));
+    return bits >> 31;
+}
+
+static inline float dcomp_fmaxf_inline(float x, float y)
+{
+    if (x != x) return y;
+    if (y != y) return x;
+    if (dcomp_signbitf(x) != dcomp_signbitf(y)) return dcomp_signbitf(x) ? y : x;
+    return x < y ? y : x;
+}
+
+static inline float dcomp_fminf_inline(float x, float y)
+{
+    if (x != x) return y;
+    if (y != y) return x;
+    if (dcomp_signbitf(x) != dcomp_signbitf(y)) return dcomp_signbitf(x) ? x : y;
+    return x < y ? x : y;
+}
+
+static inline float dcomp_fmaxf(BOOL fast, float x, float y)
+{
+    return fast ? dcomp_fmaxf_inline(x, y) : fmaxf(x, y);
+}
+
+static inline float dcomp_fminf(BOOL fast, float x, float y)
+{
+    return fast ? dcomp_fminf_inline(x, y) : fminf(x, y);
+}
+
 static BOOL dcomp_inside_clip(const struct wined3d_dcomp_layer *layer, float u, float v)
 {
     const struct wined3d_dcomp_clip_rect *rect = &layer->clip_rect;
@@ -1632,8 +1683,10 @@ static void dcomp_render_pixel(const struct wined3d_dcomp_target_scene *scene,
     {
         /* Edge coverage must not change the selected bitmap interpolation.
          * Partial pixels extend the nearest texel at the bitmap boundary. */
-        color = dcomp_sample_bitmap(layer, fmaxf(0.0f, fminf(frame->width - 0.5f, center_u)),
-                fmaxf(0.0f, fminf(frame->height - 0.5f, center_v)));
+        BOOL fast = dcomp_cpu_fast();
+
+        color = dcomp_sample_bitmap(layer, dcomp_fmaxf(fast, 0.0f, dcomp_fminf(fast, frame->width - 0.5f, center_u)),
+                dcomp_fmaxf(fast, 0.0f, dcomp_fminf(fast, frame->height - 0.5f, center_v)));
         dcomp_blend(output, &color, content_opacity);
     }
     for (child = index + 1; child < layer->subtree_end; child = scene->layers[child].subtree_end)
@@ -1648,6 +1701,7 @@ static void dcomp_render_pixel(const struct wined3d_dcomp_target_scene *scene,
 static BOOL dcomp_pixel_needs_aa(const struct wined3d_dcomp_target_scene *scene,
         const struct dcomp_sample_transform *transforms, float x, float y)
 {
+    BOOL fast = dcomp_cpu_fast();
     unsigned int i, j;
     for (i = 0; i < scene->layer_count; ++i)
     {
@@ -1660,8 +1714,8 @@ static BOOL dcomp_pixel_needs_aa(const struct wined3d_dcomp_target_scene *scene,
             float px = x + (j & 1) - layer->m31, py = y + (j >> 1) - layer->m32;
             u[j] = px * t->inv11 + py * t->inv21;
             v[j] = px * t->inv12 + py * t->inv22;
-            left = fminf(left,u[j]); right = fmaxf(right,u[j]);
-            top = fminf(top,v[j]); bottom = fmaxf(bottom,v[j]);
+            left = dcomp_fminf(fast, left, u[j]); right = dcomp_fmaxf(fast, right, u[j]);
+            top = dcomp_fminf(fast, top, v[j]); bottom = dcomp_fmaxf(fast, bottom, v[j]);
         }
         if (layer->frame && right > 0 && bottom > 0 && left < layer->frame->width && top < layer->frame->height
                 && (left < 0 || top < 0 || right > layer->frame->width || bottom > layer->frame->height))
@@ -1671,6 +1725,116 @@ static BOOL dcomp_pixel_needs_aa(const struct wined3d_dcomp_target_scene *scene,
             for (j = 0; j < 4; ++j) if (!dcomp_inside_clip(layer,u[j],v[j])) return TRUE;
     }
     return FALSE;
+}
+
+/* F: which pixels of row y can need antialiasing, as a mask for dcomp_pixel_needs_aa. Along a row each corner of a
+ * pixel's footprint maps to u, v linear in x, so "the footprint's u/v box overlaps a rectangle" and "it lies inside a
+ * rectangle" are x intervals. dcomp_pixel_needs_aa can only say yes where the box overlaps the frame or clip but is
+ * not inside it (inside a rounded clip's inner rectangle, every corner is inside the clip). The intervals are padded
+ * by 2 px for rounding, and a pixel in the mask still gets the full test, so the decision is the same as before. */
+struct dcomp_interval
+{
+    double lo, hi;
+};
+
+/* the x where a * x + k > t, within *i */
+static void dcomp_interval_gt(struct dcomp_interval *i, double a, double k, double t)
+{
+    if (a > 0.0) i->lo = max(i->lo, (t - k) / a);
+    else if (a < 0.0) i->hi = min(i->hi, (t - k) / a);
+    else if (!(k > t)) i->hi = -INFINITY;
+}
+
+static void dcomp_mask_fill(BYTE *mask, unsigned int width, double lo, double hi)
+{
+    int a, b;
+
+    if (!(hi >= lo)) return;
+    a = lo < 0.0 ? 0 : lo > width ? width : (int)floor(lo);
+    b = hi < 0.0 ? -1 : hi >= width - 1 ? width - 1 : (int)ceil(hi);
+    if (a <= b) memset(mask + a, 1, b - a + 1);
+}
+
+/* left/right/top/bottom of the footprint box as k + slope * x; rect L,T,R,B; inner rect for "inside" */
+static void dcomp_mask_rect(BYTE *mask, unsigned int width, double au, double ku_min, double ku_max,
+        double av, double kv_min, double kv_max, double L, double T, double R, double B,
+        double iL, double iT, double iR, double iB)
+{
+    struct dcomp_interval o = {-INFINITY, INFINITY}, in = {-INFINITY, INFINITY};
+
+    /* overlap: right > L, left < R, bottom > T, top < B */
+    dcomp_interval_gt(&o, au, ku_max, L);
+    dcomp_interval_gt(&o, -au, -ku_min, -R);
+    dcomp_interval_gt(&o, av, kv_max, T);
+    dcomp_interval_gt(&o, -av, -kv_min, -B);
+    if (!(o.hi >= o.lo)) return;
+    /* inside: left > iL, right < iR, top > iT, bottom < iB (strict here; the padding covers the boundary) */
+    if (iR > iL && iB > iT)
+    {
+        dcomp_interval_gt(&in, au, ku_min, iL);
+        dcomp_interval_gt(&in, -au, -ku_max, -iR);
+        dcomp_interval_gt(&in, av, kv_min, iT);
+        dcomp_interval_gt(&in, -av, -kv_max, -iB);
+    }
+    else
+    {
+        in.lo = INFINITY;
+        in.hi = -INFINITY;
+    }
+    if (in.hi - in.lo > 4.0)
+    {
+        dcomp_mask_fill(mask, width, o.lo - 2.0, min(o.hi + 2.0, in.lo + 2.0));
+        dcomp_mask_fill(mask, width, max(o.lo - 2.0, in.hi - 2.0), o.hi + 2.0);
+    }
+    else
+    {
+        dcomp_mask_fill(mask, width, o.lo - 2.0, o.hi + 2.0);
+    }
+}
+
+static void dcomp_aa_row_mask(const struct wined3d_dcomp_target_scene *scene,
+        const struct dcomp_sample_transform *transforms, unsigned int y, unsigned int width, BYTE *mask)
+{
+    unsigned int i;
+
+    memset(mask, 0, width);
+    for (i = 0; i < scene->layer_count; ++i)
+    {
+        const struct wined3d_dcomp_layer *layer = &scene->layers[i];
+        const struct dcomp_sample_transform *t = &transforms[i];
+        double au, av, ku, kv, mu, Mu, mv, Mv, rx_l, rx_r, ry_t, ry_b;
+
+        if (!layer->soft_border || !t->valid) continue;
+        /* corner (dx, dy) of pixel (x, y): u = inv11 * (x + dx - m31) + inv21 * (y + dy - m32) */
+        au = t->inv11;
+        av = t->inv12;
+        ku = -(double)layer->m31 * t->inv11 + ((double)y - layer->m32) * t->inv21;
+        kv = -(double)layer->m31 * t->inv12 + ((double)y - layer->m32) * t->inv22;
+        mu = min(min(0.0, (double)t->inv11), min((double)t->inv21, (double)t->inv11 + t->inv21));
+        Mu = max(max(0.0, (double)t->inv11), max((double)t->inv21, (double)t->inv11 + t->inv21));
+        mv = min(min(0.0, (double)t->inv12), min((double)t->inv22, (double)t->inv12 + t->inv22));
+        Mv = max(max(0.0, (double)t->inv12), max((double)t->inv22, (double)t->inv12 + t->inv22));
+        if (!isfinite(ku) || !isfinite(kv) || !isfinite(mu + Mu + mv + Mv))
+        {
+            memset(mask, 1, width);
+            return;
+        }
+        if (layer->frame)
+            dcomp_mask_rect(mask, width, au, ku + mu, ku + Mu, av, kv + mv, kv + Mv,
+                    0.0, 0.0, layer->frame->width, layer->frame->height,
+                    0.0, 0.0, layer->frame->width, layer->frame->height);
+        if (layer->has_clip)
+        {
+            rx_l = max(0.0f, max(layer->radius_tl_x, layer->radius_bl_x));
+            rx_r = max(0.0f, max(layer->radius_tr_x, layer->radius_br_x));
+            ry_t = max(0.0f, max(layer->radius_tl_y, layer->radius_tr_y));
+            ry_b = max(0.0f, max(layer->radius_bl_y, layer->radius_br_y));
+            dcomp_mask_rect(mask, width, au, ku + mu, ku + Mu, av, kv + mv, kv + Mv,
+                    layer->clip_rect.left, layer->clip_rect.top, layer->clip_rect.right, layer->clip_rect.bottom,
+                    layer->clip_rect.left + rx_l, layer->clip_rect.top + ry_t,
+                    layer->clip_rect.right - rx_r, layer->clip_rect.bottom - ry_b);
+        }
+    }
 }
 
 /* Read the window's GDI backing bitmap, not the screen / GL drawable that
@@ -1783,7 +1947,8 @@ static BOOL swapchain_composite_layers(struct wined3d_swapchain *swapchain, stru
     struct dcomp_sample_transform transforms[WINED3D_DCOMP_MAX_LAYERS];
     unsigned int width, height, pitch, slice_pitch, x, y, sx, sy;
     struct dcomp_color color, background, sample;
-    BOOL soft_border;
+    BOOL soft_border, fast = dcomp_cpu_fast();
+    BYTE *aa_mask = NULL;
     uint32_t *row;
     RECT client;
 
@@ -1801,14 +1966,16 @@ static BOOL swapchain_composite_layers(struct wined3d_swapchain *swapchain, stru
      * GDI backing irrelevant. Never skip it for partial/translucent scenes. */
     if (!dcomp_capture_background(swapchain, context, !dcomp_has_opaque_cover(scene, &client))) return FALSE;
     wined3d_texture_get_pitch(swapchain->composite_texture, 0, &pitch, &slice_pitch);
+    if (soft_border && fast && !(aa_mask = malloc(width))) fast = FALSE;
     for (y = 0; y < height; ++y)
     {
         row = (uint32_t *)((BYTE *)swapchain->composite_texture->resource.heap_memory + y * pitch);
+        if (aa_mask) dcomp_aa_row_mask(scene, transforms, y, width, aa_mask);
         for (x = 0; x < width; ++x)
         {
             color = (struct dcomp_color){((row[x] >> 16) & 0xff) / 255.0f,
                     ((row[x] >> 8) & 0xff) / 255.0f, (row[x] & 0xff) / 255.0f, (row[x] >> 24) / 255.0f};
-            if (soft_border && dcomp_pixel_needs_aa(scene, transforms, x, y))
+            if (soft_border && (!aa_mask || aa_mask[x]) && dcomp_pixel_needs_aa(scene, transforms, x, y))
             {
                 background = color;
                 color = (struct dcomp_color){0};
@@ -1825,11 +1992,25 @@ static BOOL swapchain_composite_layers(struct wined3d_swapchain *swapchain, stru
             else if (scene->layer_count)
                 dcomp_render_pixel(scene, transforms, 0, x + 0.5f, y + 0.5f,
                         x + 0.5f, y + 0.5f, 1.0f, &color);
-            row[x] = (uint32_t)(fminf(1.0f, color.b) * 255.0f + 0.5f)
-                    | ((uint32_t)(fminf(1.0f, color.g) * 255.0f + 0.5f) << 8)
-                    | ((uint32_t)(fminf(1.0f, color.r) * 255.0f + 0.5f) << 16)
-                    | ((uint32_t)(fminf(1.0f, color.a) * 255.0f + 0.5f) << 24);
+            row[x] = (uint32_t)(dcomp_fminf(fast, 1.0f, color.b) * 255.0f + 0.5f)
+                    | ((uint32_t)(dcomp_fminf(fast, 1.0f, color.g) * 255.0f + 0.5f) << 8)
+                    | ((uint32_t)(dcomp_fminf(fast, 1.0f, color.r) * 255.0f + 0.5f) << 16)
+                    | ((uint32_t)(dcomp_fminf(fast, 1.0f, color.a) * 255.0f + 0.5f) << 24);
         }
+    }
+    free(aa_mask);
+    if (TRACE_ON(dcomplayers))
+    {
+        /* lets WINE_DCOMP_CPU_FAST=0 and 1 be compared frame by frame */
+        uint64_t hash = 0xcbf29ce484222325ull;
+
+        for (y = 0; y < height; ++y)
+        {
+            row = (uint32_t *)((BYTE *)swapchain->composite_texture->resource.heap_memory + y * pitch);
+            for (x = 0; x < width; ++x) hash = (hash ^ row[x]) * 0x100000001b3ull;
+        }
+        TRACE_(dcomplayers)("CPU composition %ux%u fast %d hash %s.\n", width, height, fast,
+                wine_dbgstr_longlong(hash));
     }
     wined3d_texture_validate_location(swapchain->composite_texture, 0, WINED3D_LOCATION_SYSMEM);
     wined3d_texture_invalidate_location(swapchain->composite_texture, 0, ~WINED3D_LOCATION_SYSMEM);
