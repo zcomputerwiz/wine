@@ -3538,17 +3538,51 @@ static void *wined3d_cs_mt_require_space(struct wined3d_device_context *context,
     return wined3d_cs_queue_require_space(&cs->queue[queue_id], size, cs);
 }
 
+/* The blocking part of wined3d_cs_wait_tail(). The timeout is only a safety net: while a client is registered, every
+ * tail change wakes it (wined3d_cs_wake_clients()). The caller re-checks and waits again. */
+void wined3d_cs_block_on_tail(const struct wined3d_cs *cs, const struct wined3d_cs_queue *queue, ULONG tail)
+{
+    static const LARGE_INTEGER timeout = {.QuadPart = -100 * 10000};
+    LONG *waiters = (LONG *)&cs->client_waiters;
+
+    /* Pairs with the barrier in wined3d_cs_wake_clients(): either the CS sees the count, or this thread sees the new
+     * tail; RtlWaitOnAddress() also returns at once if the tail is no longer "tail". */
+    InterlockedIncrement(waiters);
+    if (*(volatile ULONG *)&queue->tail == tail
+            && RtlWaitOnAddress(&queue->tail, &tail, sizeof(tail), &timeout) == STATUS_TIMEOUT)
+    {
+        ULONG now = *(volatile ULONG *)&queue->tail;
+
+        /* An unchanged tail is one long command; a changed one means a wake was missed. */
+        if (now != tail)
+            ERR("Missed a command stream wake-up, tail %lu, now %lu.\n", tail, now);
+        else
+            TRACE_(d3d_perf)("Still waiting for the command stream, tail %lu, head %lu.\n",
+                    tail, *(volatile ULONG *)&queue->head);
+    }
+    InterlockedDecrement(waiters);
+}
+
+/* Called by the CS after it changes a queue's tail. */
+static inline void wined3d_cs_wake_clients(struct wined3d_cs *cs, struct wined3d_cs_queue *queue)
+{
+    MemoryBarrier();
+    if (ReadNoFence(&cs->client_waiters))
+        RtlWakeAddressAll(&queue->tail);
+}
+
 static void wined3d_cs_mt_finish(struct wined3d_device_context *context, enum wined3d_cs_queue_id queue_id)
 {
     struct wined3d_cs *cs = wined3d_cs_from_context(context);
     unsigned int spin_count = 0;
+    ULONG tail;
 
     if (cs->thread_id == GetCurrentThreadId())
         return wined3d_cs_st_finish(context, queue_id);
 
     TRACE_(d3d_perf)("Waiting for queue %u to be empty.\n", queue_id);
-    while (cs->queue[queue_id].head != *(volatile ULONG *)&cs->queue[queue_id].tail)
-        wined3d_pause(&spin_count);
+    while (cs->queue[queue_id].head != (tail = *(volatile ULONG *)&cs->queue[queue_id].tail))
+        wined3d_cs_wait_tail(cs, &cs->queue[queue_id], tail, &spin_count);
     TRACE_(d3d_perf)("Queue is now empty.\n");
 }
 
@@ -3648,6 +3682,7 @@ static inline bool wined3d_cs_execute_next(struct wined3d_cs *cs, struct wined3d
     }
 
     WriteRelease((LONG *)&queue->tail, tail);
+    wined3d_cs_wake_clients(cs, queue);
     return true;
 }
 
@@ -3732,6 +3767,10 @@ static DWORD WINAPI wined3d_cs_run(void *ctx)
 
     cs->queue[WINED3D_CS_QUEUE_MAP].tail = cs->queue[WINED3D_CS_QUEUE_MAP].head;
     cs->queue[WINED3D_CS_QUEUE_DEFAULT].tail = cs->queue[WINED3D_CS_QUEUE_DEFAULT].head;
+    /* teardown: no client may stay blocked on a queue the CS no longer runs */
+    MemoryBarrier();
+    RtlWakeAddressAll(&cs->queue[WINED3D_CS_QUEUE_MAP].tail);
+    RtlWakeAddressAll(&cs->queue[WINED3D_CS_QUEUE_DEFAULT].tail);
     TRACE("Stopped.\n");
     FreeLibraryAndExitThread(wined3d_module, 0);
 }
