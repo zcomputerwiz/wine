@@ -91,6 +91,7 @@ interface IWineDCompSurface : IUnknown
 {
     HRESULT get_physical_texture([out] ID3D11Texture2D **texture);
     HRESULT get_content_valid([out] BOOL *valid);
+    HRESULT get_generation([out] LONG *generation);
 }
 
 struct wine_dxgi_adapter_info

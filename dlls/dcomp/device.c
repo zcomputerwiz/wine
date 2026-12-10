@@ -325,8 +325,16 @@ struct dcomp_surface
      * is the last ended draw. A never-drawn surface (or one with a draw in
      * progress) composes as fully transparent. */
     BOOL content_valid;
+    /* changes whenever the pixels a Commit would show may have changed (BeginDraw, EndDraw, Scroll, Resize, Trim):
+     * dxgi copies a surface again only when it differs from the copy it made last */
+    LONG generation;
     LONG refcount;
 };
+
+static void dcomp_surface_changed(struct dcomp_surface *surface)
+{
+    InterlockedIncrement(&surface->generation);
+}
 
 static inline struct dcomp_device *impl_from_IDCompositionDevice(IDCompositionDevice *iface)
 {
@@ -860,6 +868,7 @@ static HRESULT STDMETHODCALLTYPE dcomp_surface_BeginDraw(IDCompositionSurface *i
     /* with an update texture the surface keeps showing its content until EndDraw */
     if (!update_texture)
         surface->content_valid = FALSE;
+    dcomp_surface_changed(surface);
     dcomp_surface_set_update_rect(surface, rect);
     LeaveCriticalSection(&device->cs);
 
@@ -890,6 +899,7 @@ static HRESULT STDMETHODCALLTYPE dcomp_surface_EndDraw(IDCompositionSurface *ifa
     }
     surface->content_valid = TRUE;
     surface->suspended = FALSE;
+    dcomp_surface_changed(surface);
     dcomp_surface_set_update_rect(surface, NULL);
     SetRectEmpty(&surface->draw_rect);
     LeaveCriticalSection(&device->cs);
@@ -1027,6 +1037,7 @@ static HRESULT STDMETHODCALLTYPE dcomp_surface_Scroll(IDCompositionSurface *ifac
         ID3D11Resource_Release(source_resource);
         ID3D11Texture2D_Release(temporary);
         surface->content_valid = TRUE;
+        dcomp_surface_changed(surface);
     }
     ID3D11Device_Release(d3d11_device);
     return hr;
@@ -1073,6 +1084,13 @@ static HRESULT STDMETHODCALLTYPE dcomp_wine_surface_get_content_valid(IWineDComp
 {
     struct dcomp_surface *surface = impl_from_IWineDCompSurface(iface);
     *valid = surface->content_valid;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE dcomp_wine_surface_get_generation(IWineDCompSurface *iface, LONG *generation)
+{
+    struct dcomp_surface *surface = impl_from_IWineDCompSurface(iface);
+    *generation = ReadNoFence(&surface->generation);
     return S_OK;
 }
 
@@ -1204,6 +1222,7 @@ static HRESULT dcomp_surface_resize(struct dcomp_surface *surface, UINT width, U
             surface->drawn = FALSE;
             surface->content_valid = FALSE;
             surface->suspended = FALSE;
+            dcomp_surface_changed(surface);
             SetRectEmpty(&surface->draw_rect);
             /* a suspended partial draw is dropped with the old size */
             dcomp_surface_drop_update_texture(surface);
@@ -1233,6 +1252,7 @@ static const struct IWineDCompSurfaceVtbl dcomp_wine_surface_vtbl =
     /* IWineDCompSurface methods */
     dcomp_wine_surface_get_physical_texture,
     dcomp_wine_surface_get_content_valid,
+    dcomp_wine_surface_get_generation,
 };
 
 static const struct IDCompositionSurfaceUnknownVtbl dcomp_surface_unknown_vtbl =
@@ -1279,6 +1299,8 @@ static HRESULT STDMETHODCALLTYPE dcomp_virtual_surface_Trim(IDCompositionVirtual
                 || rect->top >= rect->bottom)
             return E_INVALIDARG;
     }
+    /* the pixels outside the rectangles may be dropped (they are kept here) */
+    dcomp_surface_changed(surface);
     return S_OK;
 }
 

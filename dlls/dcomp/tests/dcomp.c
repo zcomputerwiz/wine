@@ -23,7 +23,7 @@
 #include <math.h>
 #include <d2d1_1.h>
 #include <d3d10_1.h>
-#include <d3d11.h>
+#include <d3d11_4.h>
 #include <dxgi1_2.h>
 #include <psapi.h>
 #include "dcomp.h"
@@ -1640,6 +1640,366 @@ static void test_surface_composition(void)
     IDCompositionTarget_Release(target);
     IDCompositionVisual_Release(visual);
     IDCompositionDevice_Release(dcomp_device);
+    IDCompositionDesktopDevice_Release(desktop_device);
+    refcount = ID3D11Device_Release(d3d11_device);
+    ok(!refcount, "Device has %lu references left.\n", refcount);
+    DestroyWindow(hwnd);
+}
+
+static ID3D11Device *create_d3d11_device(void)
+{
+    ID3D11Device *device = NULL;
+    HRESULT hr;
+
+    hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &device, NULL, NULL);
+    if (FAILED(hr))
+        hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_WARP, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &device, NULL, NULL);
+    return SUCCEEDED(hr) ? device : NULL;
+}
+
+static void commit_and_wait(IDCompositionDesktopDevice *device)
+{
+    HRESULT hr;
+
+    hr = IDCompositionDesktopDevice_Commit(device);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionDesktopDevice_WaitForCommitCompletion(device);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+}
+
+/* the window is repainted without a Commit; what it shows must not change */
+#define expect_kept_color(a, b, c, d) _expect_kept_color(__LINE__, a, b, c, d)
+static void _expect_kept_color(int line, HWND hwnd, int x, int y, COLORREF expected_color)
+{
+    DWORD start = GetTickCount();
+    MSG msg;
+
+    RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    while (GetTickCount() - start < 100)
+    {
+        while (PeekMessageW(&msg, 0, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+        Sleep(10);
+    }
+    _expect_rendered_color(line, hwnd, x, y, expected_color);
+}
+
+struct snapshot_draw_thread
+{
+    ID3D11Device *device;
+    IDCompositionSurface *surface;
+    HANDLE drawn, begun, end;
+};
+
+static DWORD WINAPI snapshot_draw_thread_proc(void *param)
+{
+    struct snapshot_draw_thread *t = param;
+    static const RECT rect = {0, 0, 50, 50};
+    ID3D11DeviceContext *context;
+    ID3D11RenderTargetView *rtv;
+    ID3D11Texture2D *texture;
+    static const float red[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+    POINT offset;
+    HRESULT hr;
+
+    render_surface_color(t->device, t->surface, 0.0f, 0.0f, 1.0f);
+    SetEvent(t->drawn);
+    /* a partial draw begun and not ended: the surface keeps showing what it showed */
+    hr = IDCompositionSurface_BeginDraw(t->surface, &rect, &IID_ID3D11Texture2D, (void **)&texture, &offset);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    if (SUCCEEDED(hr))
+    {
+        hr = ID3D11Device_CreateRenderTargetView(t->device, (ID3D11Resource *)texture, NULL, &rtv);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        if (SUCCEEDED(hr))
+        {
+            ID3D11Device_GetImmediateContext(t->device, &context);
+            ID3D11DeviceContext_ClearRenderTargetView(context, rtv, red);
+            ID3D11DeviceContext_Release(context);
+            ID3D11RenderTargetView_Release(rtv);
+        }
+        ID3D11Texture2D_Release(texture);
+    }
+    SetEvent(t->begun);
+    WaitForSingleObject(t->end, INFINITE);
+    if (SUCCEEDED(hr))
+    {
+        hr = IDCompositionSurface_EndDraw(t->surface);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    }
+    return 0;
+}
+
+/* Wine's private composition counters (dxgi's swap chain private data; not on Windows) */
+struct dcomp_stats
+{
+    UINT64 gpu_captures, cpu_readbacks, gpu_compositions, cpu_compositions;
+    UINT64 surface_snapshots, surface_reuses, surface_map_readbacks, surface_downloads;
+};
+
+static BOOL get_dcomp_stats(IDXGISwapChain1 *swapchain, struct dcomp_stats *stats)
+{
+    static const GUID dcomp_stats_guid = {0xa1042da3,0x2ea1,0x4d9a,{0xa4,0x03,0x01,0x1e,0xd3,0x61,0x83,0xfb}};
+    UINT size = sizeof(*stats);
+
+    memset(stats, 0, sizeof(*stats));
+    return SUCCEEDED(IDXGISwapChain1_GetPrivateData(swapchain, &dcomp_stats_guid, &size, stats))
+            && size == sizeof(*stats);
+}
+
+/* What a Commit shows is the surfaces' content at the Commit: a draw after it (on the same or another thread) shows only
+ * after the next Commit, even when the window is repainted meanwhile. Unchanged surfaces are not copied again. */
+static void test_surface_snapshots(void)
+{
+    static const unsigned int window_size = 200, surface_size = 100;
+    IDCompositionSurfaceFactory *surface_factory, *surface_factory2;
+    IDCompositionVirtualSurface *virtual_surface;
+    IDCompositionDesktopDevice *desktop_device;
+    IDCompositionVisual2 *visual, *visual2, *visual3;
+    struct snapshot_draw_thread thread_data;
+    struct dcomp_stats stats, stats2;
+    ID3D11Device *d3d11_device, *d3d11_device2;
+    IDCompositionSurface *surface, *surface2;
+    ID3D11Multithread *multithread;
+    IDXGISwapChain1 *swapchain = NULL;
+    IDCompositionTarget *target;
+    ID3D11Texture2D *texture;
+    HANDLE thread;
+    POINT offset;
+    ULONG refcount;
+    HRESULT hr;
+    HWND hwnd;
+
+    hwnd = CreateWindowExW(WS_EX_TOPMOST, L"static", L"dcomp_surface_snapshots",
+            WS_OVERLAPPED | WS_VISIBLE, 0, 0, window_size, window_size, NULL, NULL, NULL, NULL);
+    ok(hwnd != NULL, "Failed to create window.\n");
+    MoveWindow(hwnd, 0, 0, window_size, window_size, TRUE);
+    /* the window's first paint, before anything is composed over it */
+    UpdateWindow(hwnd);
+    {
+        MSG msg;
+        while (PeekMessageW(&msg, 0, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+    }
+    if (!(d3d11_device = create_d3d11_device()))
+    {
+        skip("No D3D11 device.\n");
+        DestroyWindow(hwnd);
+        return;
+    }
+    if (SUCCEEDED(ID3D11Device_QueryInterface(d3d11_device, &IID_ID3D11Multithread, (void **)&multithread)))
+    {
+        ID3D11Multithread_SetMultithreadProtected(multithread, TRUE);
+        ID3D11Multithread_Release(multithread);
+    }
+    hr = pDCompositionCreateDevice2((IUnknown *)d3d11_device, &IID_IDCompositionDesktopDevice, (void **)&desktop_device);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionDesktopDevice_CreateTargetForHwnd(desktop_device, hwnd, TRUE, &target);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionDesktopDevice_CreateVisual(desktop_device, &visual);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionDesktopDevice_CreateSurfaceFactory(desktop_device, (IUnknown *)d3d11_device, &surface_factory);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionSurfaceFactory_CreateSurface(surface_factory, surface_size, surface_size,
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &surface);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    IDCompositionVisual2_SetContent(visual, (IUnknown *)surface);
+    IDCompositionTarget_SetRoot(target, (IDCompositionVisual *)visual);
+
+    winetest_push_context("snapshot");
+    render_surface_color(d3d11_device, surface, 0.0f, 1.0f, 0.0f);
+    commit_and_wait(desktop_device);
+    expect_rendered_color(hwnd, 50, 50, RGB(0, 0xff, 0));
+    /* Wine: the first repaint after the first composition shows the window's own paint instead (BNPAD-16); a Commit
+     * shows the scene again, and later repaints keep it */
+    todo_wine expect_kept_color(hwnd, 50, 50, RGB(0, 0xff, 0));
+    commit_and_wait(desktop_device);
+    expect_rendered_color(hwnd, 50, 50, RGB(0, 0xff, 0));
+    /* a whole-surface draw goes to the surface's own texture: the shown frame is a copy */
+    render_surface_color(d3d11_device, surface, 1.0f, 0.0f, 0.0f);
+    expect_kept_color(hwnd, 50, 50, RGB(0, 0xff, 0));
+    commit_and_wait(desktop_device);
+    expect_rendered_color(hwnd, 50, 50, RGB(0xff, 0, 0));
+    /* a draw begun and not ended */
+    hr = IDCompositionSurface_BeginDraw(surface, NULL, &IID_ID3D11Texture2D, (void **)&texture, &offset);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    if (SUCCEEDED(hr)) ID3D11Texture2D_Release(texture);
+    expect_kept_color(hwnd, 50, 50, RGB(0xff, 0, 0));
+    hr = IDCompositionSurface_EndDraw(surface);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    winetest_pop_context();
+
+    /* the draw on another thread, the Commit on this one, the device's immediate context shared between them */
+    winetest_push_context("threads");
+    thread_data.device = d3d11_device;
+    thread_data.surface = surface;
+    thread_data.drawn = CreateEventW(NULL, FALSE, FALSE, NULL);
+    thread_data.begun = CreateEventW(NULL, FALSE, FALSE, NULL);
+    thread_data.end = CreateEventW(NULL, FALSE, FALSE, NULL);
+    thread = CreateThread(NULL, 0, snapshot_draw_thread_proc, &thread_data, 0, NULL);
+    ok(thread != NULL, "Failed to create a thread.\n");
+    WaitForSingleObject(thread_data.drawn, 5000);
+    WaitForSingleObject(thread_data.begun, 5000);
+    commit_and_wait(desktop_device);
+    expect_rendered_color(hwnd, 25, 25, RGB(0, 0, 0xff));
+    expect_kept_color(hwnd, 25, 25, RGB(0, 0, 0xff));
+    SetEvent(thread_data.end);
+    WaitForSingleObject(thread, 5000);
+    CloseHandle(thread);
+    expect_kept_color(hwnd, 25, 25, RGB(0, 0, 0xff));
+    commit_and_wait(desktop_device);
+    expect_rendered_color(hwnd, 25, 25, RGB(0xff, 0, 0));
+    expect_rendered_color(hwnd, 75, 75, RGB(0, 0, 0xff));
+    CloseHandle(thread_data.drawn);
+    CloseHandle(thread_data.begun);
+    CloseHandle(thread_data.end);
+    winetest_pop_context();
+
+    /* a virtual surface: Trim keeps what is shown, after Resize the next draw shows */
+    winetest_push_context("virtual");
+    hr = IDCompositionSurfaceFactory_CreateVirtualSurface(surface_factory, surface_size, surface_size,
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &virtual_surface);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    if (SUCCEEDED(hr))
+    {
+        RECT rect = {0, 0, surface_size, surface_size};
+
+        render_surface_color(d3d11_device, (IDCompositionSurface *)virtual_surface, 0.0f, 0.0f, 1.0f);
+        IDCompositionVisual2_SetContent(visual, (IUnknown *)virtual_surface);
+        commit_and_wait(desktop_device);
+        expect_rendered_color(hwnd, 50, 50, RGB(0, 0, 0xff));
+        hr = IDCompositionVirtualSurface_Trim(virtual_surface, &rect, 1);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        commit_and_wait(desktop_device);
+        expect_rendered_color(hwnd, 50, 50, RGB(0, 0, 0xff));
+        hr = IDCompositionVirtualSurface_Resize(virtual_surface, 60, 60);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        render_surface_color(d3d11_device, (IDCompositionSurface *)virtual_surface, 1.0f, 1.0f, 0.0f);
+        commit_and_wait(desktop_device);
+        expect_rendered_color(hwnd, 30, 30, RGB(0xff, 0xff, 0));
+        IDCompositionVisual2_SetContent(visual, (IUnknown *)surface);
+        IDCompositionVirtualSurface_Release(virtual_surface);
+    }
+    winetest_pop_context();
+
+    /* a scene with a swap chain is presented through it: its counters show what was copied; a surface of another
+     * device is read back */
+    winetest_push_context("counters");
+    d3d11_device2 = create_d3d11_device();
+    {
+        DXGI_SWAP_CHAIN_DESC1 desc = {64, 64, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE, {1, 0}, DXGI_USAGE_RENDER_TARGET_OUTPUT, 2,
+                DXGI_SCALING_STRETCH, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_ALPHA_MODE_PREMULTIPLIED, 0};
+        static const float magenta[4] = {1.0f, 0.0f, 1.0f, 1.0f};
+        ID3D11DeviceContext *context;
+        ID3D11RenderTargetView *rtv;
+        IDXGIFactory2 *factory = NULL;
+        ID3D11Texture2D *buffer;
+        IDXGIAdapter *adapter;
+        IDXGIDevice *dxgi_device;
+
+        ID3D11Device_QueryInterface(d3d11_device, &IID_IDXGIDevice, (void **)&dxgi_device);
+        IDXGIDevice_GetAdapter(dxgi_device, &adapter);
+        IDXGIAdapter_GetParent(adapter, &IID_IDXGIFactory2, (void **)&factory);
+        hr = IDXGIFactory2_CreateSwapChainForComposition(factory, (IUnknown *)d3d11_device, &desc, NULL, &swapchain);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        IDXGIFactory2_Release(factory);
+        IDXGIAdapter_Release(adapter);
+        IDXGIDevice_Release(dxgi_device);
+        if (swapchain && SUCCEEDED(IDXGISwapChain1_GetBuffer(swapchain, 0, &IID_ID3D11Texture2D, (void **)&buffer)))
+        {
+            if (SUCCEEDED(ID3D11Device_CreateRenderTargetView(d3d11_device, (ID3D11Resource *)buffer, NULL, &rtv)))
+            {
+                ID3D11Device_GetImmediateContext(d3d11_device, &context);
+                ID3D11DeviceContext_ClearRenderTargetView(context, rtv, magenta);
+                ID3D11DeviceContext_Release(context);
+                ID3D11RenderTargetView_Release(rtv);
+            }
+            ID3D11Texture2D_Release(buffer);
+            hr = IDXGISwapChain1_Present(swapchain, 0, 0);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        }
+    }
+    if (swapchain && d3d11_device2)
+    {
+        hr = IDCompositionDesktopDevice_CreateSurfaceFactory(desktop_device, (IUnknown *)d3d11_device2, &surface_factory2);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        hr = IDCompositionSurfaceFactory_CreateSurface(surface_factory2, 50, 50,
+                DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &surface2);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        render_surface_color(d3d11_device2, surface2, 1.0f, 1.0f, 0.0f);
+        IDCompositionDesktopDevice_CreateVisual(desktop_device, &visual2);
+        IDCompositionVisual2_SetOffsetX(visual2, 120.0f);
+        IDCompositionVisual2_SetContent(visual2, (IUnknown *)swapchain);
+        IDCompositionVisual2_AddVisual(visual, (IDCompositionVisual *)visual2, FALSE, NULL);
+        IDCompositionDesktopDevice_CreateVisual(desktop_device, &visual3);
+        IDCompositionVisual2_SetOffsetY(visual3, 120.0f);
+        IDCompositionVisual2_SetContent(visual3, (IUnknown *)surface2);
+        IDCompositionVisual2_AddVisual(visual, (IDCompositionVisual *)visual3, FALSE, NULL);
+        render_surface_color(d3d11_device, surface, 0.0f, 1.0f, 0.0f);
+        commit_and_wait(desktop_device);
+        /* Wine: the scene moves from dcomp's own producer to the swap chain, and revoking the former presents the
+         * window's underlay over the swap chain's first frame (BNPAD-15); the next Commit shows */
+        todo_wine expect_rendered_color(hwnd, 50, 50, RGB(0, 0xff, 0));
+        todo_wine expect_rendered_color(hwnd, 140, 20, RGB(0xff, 0, 0xff));
+        todo_wine expect_rendered_color(hwnd, 20, 140, RGB(0xff, 0xff, 0));
+        commit_and_wait(desktop_device);
+        expect_rendered_color(hwnd, 50, 50, RGB(0, 0xff, 0));
+        expect_rendered_color(hwnd, 140, 20, RGB(0xff, 0, 0xff));
+        expect_rendered_color(hwnd, 20, 140, RGB(0xff, 0xff, 0));
+        if (!get_dcomp_stats(swapchain, &stats))
+        {
+            win_skip("No composition counters.\n");
+        }
+        else
+        {
+            ok(stats.surface_snapshots >= 1, "Got %I64u snapshots.\n", stats.surface_snapshots);
+            ok(stats.surface_map_readbacks >= 1, "Got %I64u readbacks.\n", stats.surface_map_readbacks);
+            /* nothing drawn: both surfaces are reused */
+            commit_and_wait(desktop_device);
+            get_dcomp_stats(swapchain, &stats2);
+            ok(stats2.surface_snapshots == stats.surface_snapshots, "Got %I64u snapshots, expected %I64u.\n",
+                    stats2.surface_snapshots, stats.surface_snapshots);
+            ok(stats2.surface_map_readbacks == stats.surface_map_readbacks, "Got %I64u readbacks, expected %I64u.\n",
+                    stats2.surface_map_readbacks, stats.surface_map_readbacks);
+            ok(stats2.surface_reuses >= stats.surface_reuses + 2, "Got %I64u reuses, expected at least %I64u.\n",
+                    stats2.surface_reuses, stats.surface_reuses + 2);
+            /* one surface drawn: one copy */
+            render_surface_color(d3d11_device, surface, 0.0f, 0.0f, 1.0f);
+            commit_and_wait(desktop_device);
+            expect_rendered_color(hwnd, 50, 50, RGB(0, 0, 0xff));
+            get_dcomp_stats(swapchain, &stats);
+            ok(stats.surface_snapshots == stats2.surface_snapshots + 1, "Got %I64u snapshots, expected %I64u.\n",
+                    stats.surface_snapshots, stats2.surface_snapshots + 1);
+            ok(stats.surface_map_readbacks == stats2.surface_map_readbacks, "Got %I64u readbacks, expected %I64u.\n",
+                    stats.surface_map_readbacks, stats2.surface_map_readbacks);
+            /* the other device's surface drawn: one readback */
+            render_surface_color(d3d11_device2, surface2, 0.0f, 1.0f, 1.0f);
+            commit_and_wait(desktop_device);
+            expect_rendered_color(hwnd, 20, 140, RGB(0, 0xff, 0xff));
+            get_dcomp_stats(swapchain, &stats2);
+            ok(stats2.surface_snapshots == stats.surface_snapshots, "Got %I64u snapshots, expected %I64u.\n",
+                    stats2.surface_snapshots, stats.surface_snapshots);
+            ok(stats2.surface_map_readbacks == stats.surface_map_readbacks + 1, "Got %I64u readbacks, expected %I64u.\n",
+                    stats2.surface_map_readbacks, stats.surface_map_readbacks + 1);
+        }
+        IDCompositionVisual2_RemoveAllVisuals(visual);
+        IDCompositionVisual2_SetContent(visual2, NULL);
+        IDCompositionVisual2_SetContent(visual3, NULL);
+        commit_and_wait(desktop_device);
+        IDCompositionVisual2_Release(visual3);
+        IDCompositionVisual2_Release(visual2);
+        IDCompositionSurface_Release(surface2);
+        IDCompositionSurfaceFactory_Release(surface_factory2);
+    }
+    if (swapchain) IDXGISwapChain1_Release(swapchain);
+    if (d3d11_device2) ID3D11Device_Release(d3d11_device2);
+    winetest_pop_context();
+
+    IDCompositionVisual2_SetContent(visual, NULL);
+    IDCompositionTarget_SetRoot(target, NULL);
+    commit_and_wait(desktop_device);
+    IDCompositionSurface_Release(surface);
+    IDCompositionSurfaceFactory_Release(surface_factory);
+    IDCompositionTarget_Release(target);
+    IDCompositionVisual2_Release(visual);
     IDCompositionDesktopDevice_Release(desktop_device);
     refcount = ID3D11Device_Release(d3d11_device);
     ok(!refcount, "Device has %lu references left.\n", refcount);
@@ -4105,6 +4465,7 @@ START_TEST(dcomp)
     test_surface_begin_end_Draw();
     test_surface_suspend_scroll_virtual();
     test_surface_composition();
+    test_surface_snapshots();
     test_visual3();
     test_surface_partial_clear();
     test_shared_visual_portal();

@@ -1094,6 +1094,27 @@ static const struct IDXGIResource1Vtbl dxgi_resource_vtbl =
     dxgi_resource_CreateSharedHandle,
 };
 
+/* The WineD3D texture behind a D3D10/D3D11 2D texture of this dxgi (not a subresource surface), or NULL. The caller
+ * keeps the D3D texture, which keeps the WineD3D texture. */
+struct wined3d_texture *dxgi_wined3d_texture_from_unknown(IUnknown *object)
+{
+    struct wined3d_texture *texture = NULL;
+    struct wined3d_resource_desc desc;
+    struct dxgi_resource *resource;
+    IDXGIResource1 *iface;
+
+    if (FAILED(IUnknown_QueryInterface(object, &IID_IDXGIResource1, (void **)&iface))) return NULL;
+    if (iface->lpVtbl == &dxgi_resource_vtbl)
+    {
+        resource = impl_from_IDXGIResource1(iface);
+        wined3d_resource_get_desc(resource->wined3d_resource, &desc);
+        if (!resource->parent_resource && desc.resource_type == WINED3D_RTYPE_TEXTURE_2D)
+            texture = wined3d_texture_from_resource(resource->wined3d_resource);
+    }
+    IDXGIResource1_Release(iface);
+    return texture;
+}
+
 static const struct IUnknownVtbl dxgi_resource_inner_unknown_vtbl =
 {
     /* IUnknown methods */

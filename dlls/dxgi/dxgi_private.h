@@ -225,6 +225,23 @@ struct d3d11_swapchain
     struct wined3d_device *present_device;
     struct wined3d_texture *present_history, *present_next;
     BOOL present_history_valid;
+    /* The composition surfaces of the scene this swapchain presents, with at most two frames each (the one shown and
+     * the one being prepared); entries of surfaces that left the scene are dropped. Under dcomp_binding_lock. */
+    struct dcomp_surface_frames *surface_frames;
+    unsigned int surface_frame_count, surface_frame_capacity;
+    UINT64 surface_reuses, surface_map_readbacks;
+};
+
+struct dcomp_surface_frames
+{
+    /* Not a reference: a surface keeps its dcomp device, which keeps the target whose producer this swapchain may be.
+     * The texture reference keeps the pair unique: a later surface at the same address has another texture. */
+    IWineDCompSurface *surface;
+    ID3D11Texture2D *texture;           /* the physical texture the frames were made from */
+    LONG generation;
+    struct wined3d_dcomp_frame *frames[2];
+    unsigned int current;
+    BOOL used, warned;
 };
 
 struct d3d11_swapchain *d3d11_swapchain_from_composition_candidate(IDXGISwapChain1 *iface);
@@ -289,5 +306,6 @@ struct dxgi_resource
 HRESULT dxgi_resource_init(struct dxgi_resource *resource, IDXGIDevice *device,
         IUnknown *outer, BOOL needs_surface, struct wined3d_resource *wined3d_resource,
         IDXGIResource1 *parent_resource, unsigned int subresource_index);
+struct wined3d_texture *dxgi_wined3d_texture_from_unknown(IUnknown *object);
 
 #endif /* __WINE_DXGI_PRIVATE_H */
