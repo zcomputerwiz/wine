@@ -37,6 +37,7 @@
 #endif
 
 #include <pthread.h>
+#include <time.h>
 
 #include "ntstatus.h"
 #include "windef.h"
@@ -60,6 +61,9 @@ WINE_DEFAULT_DEBUG_CHANNEL(hid);
 #ifdef SONAME_LIBSDL2
 
 static pthread_mutex_t sdl_cs = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t sdl_idle_cond;  /* wakes the idle wait of sdl_bus_wait; CLOCK_MONOTONIC, set up in sdl_bus_init */
+static BOOL sdl_idle_cond_ready;
+static BOOL sdl_stopping;
 static const struct bus_options *options;
 
 static void *sdl_handle = NULL;
@@ -116,6 +120,7 @@ MAKE_FUNCPTR(SDL_GameControllerAddMapping);
 MAKE_FUNCPTR(SDL_RegisterEvents);
 MAKE_FUNCPTR(SDL_PushEvent);
 MAKE_FUNCPTR(SDL_GetTicks);
+MAKE_FUNCPTR(SDL_PollEvent);
 static int (*pSDL_JoystickRumble)(SDL_Joystick *joystick, Uint16 low_frequency_rumble, Uint16 high_frequency_rumble, Uint32 duration_ms);
 static int (*pSDL_JoystickRumbleTriggers)(SDL_Joystick *joystick, Uint16 left_rumble, Uint16 right_rumble, Uint32 duration_ms);
 static Uint16 (*pSDL_JoystickGetProduct)(SDL_Joystick * joystick);
@@ -1141,6 +1146,7 @@ NTSTATUS sdl_bus_init(void *args)
     LOAD_FUNCPTR(SDL_RegisterEvents);
     LOAD_FUNCPTR(SDL_PushEvent);
     LOAD_FUNCPTR(SDL_GetTicks);
+    LOAD_FUNCPTR(SDL_PollEvent);
 #undef LOAD_FUNCPTR
     pSDL_JoystickRumble = dlsym(sdl_handle, "SDL_JoystickRumble");
     pSDL_JoystickRumbleTriggers = dlsym(sdl_handle, "SDL_JoystickRumbleTriggers");
@@ -1164,6 +1170,19 @@ NTSTATUS sdl_bus_init(void *args)
         goto failed;
     }
 
+    pthread_mutex_lock(&sdl_cs);
+    if (!sdl_idle_cond_ready)
+    {
+        pthread_condattr_t attr;
+        /* a deadline on the wall clock would wait out a backward step of it (the time is set after boot) */
+        pthread_condattr_init(&attr);
+        pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+        pthread_cond_init(&sdl_idle_cond, &attr);
+        pthread_condattr_destroy(&attr);
+        sdl_idle_cond_ready = TRUE;
+    }
+    sdl_stopping = FALSE;
+    pthread_mutex_unlock(&sdl_cs);
     pSDL_JoystickEventState(SDL_ENABLE);
     pSDL_GameControllerEventState(SDL_ENABLE);
 
@@ -1192,6 +1211,29 @@ failed:
     return STATUS_UNSUCCESSFUL;
 }
 
+/* SDL2 implements SDL_WaitEventTimeout() as a loop of 1 ms sleeps, about 1000 wakeups a second. That is only worth it
+ * while a device is served (effects are checked every 10 ms); with no device in our own list the loop polls SDL (which
+ * is where its hotplug events come from) every 100 ms instead, and sdl_bus_stop wakes it at once. */
+static int sdl_next_event(SDL_Event *event)
+{
+    struct timespec until;
+    BOOL idle;
+
+    pthread_mutex_lock(&sdl_cs);
+    idle = list_empty(&device_list);
+    pthread_mutex_unlock(&sdl_cs);
+    if (!idle) return pSDL_WaitEventTimeout(event, 10);
+
+    if (pSDL_PollEvent(event)) return 1;
+    clock_gettime(CLOCK_MONOTONIC, &until);
+    until.tv_nsec += 100000000;
+    if (until.tv_nsec >= 1000000000) { until.tv_nsec -= 1000000000; until.tv_sec++; }
+    pthread_mutex_lock(&sdl_cs);
+    if (!sdl_stopping) pthread_cond_timedwait(&sdl_idle_cond, &sdl_cs, &until);
+    pthread_mutex_unlock(&sdl_cs);
+    return 0;
+}
+
 NTSTATUS sdl_bus_wait(void *args)
 {
     struct bus_event *result = args;
@@ -1200,10 +1242,11 @@ NTSTATUS sdl_bus_wait(void *args)
     /* cleanup previously returned event */
     bus_event_cleanup(result);
 
+    event.type = 0;
     do
     {
         if (bus_event_queue_pop(&event_queue, result)) return STATUS_PENDING;
-        if (pSDL_WaitEventTimeout(&event, 10) != 0) process_device_event(&event);
+        if (sdl_next_event(&event) != 0) process_device_event(&event);
         else check_all_devices_effects_state();
     } while (event.type != quit_event);
 
@@ -1226,6 +1269,11 @@ NTSTATUS sdl_bus_stop(void *args)
         ERR("error pushing quit event\n");
         return STATUS_UNSUCCESSFUL;
     }
+
+    pthread_mutex_lock(&sdl_cs);
+    sdl_stopping = TRUE;
+    pthread_cond_broadcast(&sdl_idle_cond);
+    pthread_mutex_unlock(&sdl_cs);
 
     return STATUS_SUCCESS;
 }
