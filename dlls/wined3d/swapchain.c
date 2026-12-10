@@ -118,6 +118,7 @@ struct wined3d_dcomp_scene_update
     struct wined3d_texture *surface;
     struct wined3d_dcomp_background *background;
     BOOL has_scene;
+    BOOL layered;   /* the target window was WS_EX_LAYERED when the scene was published */
 };
 
 /* Scenes per swap chain besides the one the CS shows: queued, or retired and not yet collected. */
@@ -171,6 +172,7 @@ static void dcomp_scene_apply(void *object)
     swapchain->composite_texture = update->surface;
     swapchain->dcomp_background = update->background;
     swapchain->has_target_scene = update->has_scene;
+    swapchain->dcomp_target_layered = update->layered;
     update->surface = surface;
     update->background = background;
     update->has_scene = has_scene;
@@ -229,6 +231,8 @@ static void dcomp_scene_publish(struct wined3d_swapchain *swapchain, struct wine
     update->surface = surface;
     update->background = background;
     update->has_scene = has_scene;
+    /* read here, once per Commit, so the CS's GPU scene route makes no win32u call per present */
+    update->layered = scene->target_hwnd && (GetWindowLongW(scene->target_hwnd, GWL_EXSTYLE) & WS_EX_LAYERED);
 
     /* the application side's view: geometry only, its own references to the surface and background */
     swapchain->app_scene.target_hwnd = scene->target_hwnd;
@@ -2092,7 +2096,7 @@ static unsigned int dcomp_gpu_scene_qualify(const struct wined3d_swapchain *swap
     *count = 0;
     if (!dcomp_gpu_scene_enabled()) return WINED3D_DCOMP_GPU_DISABLED;
     if (gl_info->glsl_version < MAKEDWORD_VERSION(1, 30)) return WINED3D_DCOMP_GPU_RENDERER;
-    if (GetWindowLongW(scene->target_hwnd, GWL_EXSTYLE) & WS_EX_LAYERED) return WINED3D_DCOMP_GPU_WINDOW;
+    if (swapchain->dcomp_target_layered) return WINED3D_DCOMP_GPU_WINDOW;
     for (i = 0; i < scene->layer_count; ++i)
     {
         const struct wined3d_dcomp_layer *layer = &scene->layers[i];
