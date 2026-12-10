@@ -2727,13 +2727,13 @@ static void test_gpu_scene_layered(void)
         unsigned int reason;
         DWORD in_a, in_b;
         const char *name;
-        BOOL todo;  /* Wine shows the UpdateLayeredWindow bitmap (BNPAD-19) and no window alpha (BNPAD-20) */
+        BOOL todo;  /* Wine composes child windows without window alpha (BNPAD-20) */
     }
     tests[] =
     {
         /* A: premultiplied (0.25, 0, 0.5, 0.5) over white; B: opaque (0, 0.5, 1) */
         {GPU_SCENE_LAYERED, 0, 0xbf80ff, 0x0080ff, "no attributes"},
-        {GPU_SCENE_LAYERED_ULW, 0, 0xbf80ff, 0x0080ff, "UpdateLayeredWindow", TRUE},
+        {GPU_SCENE_LAYERED_ULW, 0, 0xbf80ff, 0x0080ff, "UpdateLayeredWindow"},
         {GPU_SCENE_LAYERED_ULW_AFTER, 0, 0xbf80ff, 0x0080ff, "UpdateLayeredWindow after the Commit"},
         {GPU_SCENE_LAYERED_ALPHA, 9, 0xdfc0ff, 0x80c0ff, "alpha 128", TRUE},
         {GPU_SCENE_LAYERED_OPAQUE, 0, 0xbf80ff, 0x0080ff, "alpha 255"},

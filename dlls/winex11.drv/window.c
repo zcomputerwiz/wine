@@ -52,6 +52,7 @@
 
 #include "wine/debug.h"
 #include "wine/server.h"
+#include "wine/dcomp_underlay.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(x11drv);
 WINE_DECLARE_DEBUG_CHANNEL(systray);
@@ -3470,6 +3471,19 @@ void X11DRV_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
     }
 
     XFlush( gdi_display );  /* make sure painting is done before we move the window */
+
+    /* A child has an X window of its own only for a layered surface. A layered child without a redirection bitmap
+     * gives its surface up while it is a DirectComposition target (win32u, BNPAD-19): its X window would cover the
+     * composition, which is drawn on the top-level window. */
+    if (data->whole_window && !surface && (new_style & WS_CHILD) && (ex_style & WS_EX_NOREDIRECTIONBITMAP) &&
+        (NtUserGetProp( hwnd, WINE_DCOMP_UNDERLAY_TOP_PROP ) || NtUserGetProp( hwnd, WINE_DCOMP_UNDERLAY_BOTTOM_PROP )))
+    {
+        TRACE( "win %p/%lx is a layered DirectComposition target: no X window of its own\n", hwnd, data->whole_window );
+        destroy_whole_window( data, FALSE );
+        data->vis = default_visual;
+        data->use_alpha = FALSE;
+        data->layered = FALSE;
+    }
 
     if (!data->whole_window)
     {
