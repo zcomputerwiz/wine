@@ -2259,9 +2259,11 @@ enum gpu_scene_kind
     GPU_SCENE_GROUP,
     GPU_SCENE_UNDERLAY,
     /* the target is a NOREDIRECTIONBITMAP | LAYERED child covering a white parent: no layered call, one
-     * UpdateLayeredWindow call before the target, SetLayeredWindowAttributes alpha 128, alpha 255 */
+     * UpdateLayeredWindow call before the target, one after the first Commit, SetLayeredWindowAttributes alpha
+     * 128, alpha 255 */
     GPU_SCENE_LAYERED,
     GPU_SCENE_LAYERED_ULW,
+    GPU_SCENE_LAYERED_ULW_AFTER,
     GPU_SCENE_LAYERED_ALPHA,
     GPU_SCENE_LAYERED_OPAQUE,
 };
@@ -2301,6 +2303,27 @@ static void screen_pixels(HWND hwnd, unsigned int size, DWORD *pixels)
     DeleteDC(memory);
     DeleteObject(bitmap);
     ReleaseDC(NULL, screen);
+}
+
+/* an opaque green UpdateLayeredWindow bitmap: while the window is a target, Windows shows the composition tree */
+static void update_layered_green(HWND hwnd)
+{
+    BITMAPINFO info = {{sizeof(BITMAPINFOHEADER), GPU_SCENE_SIZE, -GPU_SCENE_SIZE, 1, 32, BI_RGB}};
+    BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    SIZE size = {GPU_SCENE_SIZE, GPU_SCENE_SIZE};
+    HDC memory = CreateCompatibleDC(NULL);
+    POINT origin = {0, 0};
+    HBITMAP bitmap;
+    unsigned int i;
+    DWORD *bits;
+
+    bitmap = CreateDIBSection(memory, &info, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+    SelectObject(memory, bitmap);
+    for (i = 0; i < GPU_SCENE_SIZE * GPU_SCENE_SIZE; ++i) bits[i] = 0xff00ff00;
+    ok(UpdateLayeredWindow(hwnd, NULL, NULL, &size, memory, &origin, 0, &blend, ULW_ALPHA),
+            "UpdateLayeredWindow failed, error %lu.\n", GetLastError());
+    DeleteDC(memory);
+    DeleteObject(bitmap);
 }
 
 static BOOL compose_gpu_scene(enum gpu_scene_kind kind, DWORD *pixels, struct dcomp_stats *stats)
@@ -2357,25 +2380,8 @@ static BOOL compose_gpu_scene(enum gpu_scene_kind kind, DWORD *pixels, struct dc
             return FALSE;
         }
         if (kind == GPU_SCENE_LAYERED_ULW)
-        {
-            /* an opaque green bitmap: Windows shows the composition tree instead */
-            BITMAPINFO info = {{sizeof(BITMAPINFOHEADER), GPU_SCENE_SIZE, -GPU_SCENE_SIZE, 1, 32, BI_RGB}};
-            BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-            SIZE size = {GPU_SCENE_SIZE, GPU_SCENE_SIZE};
-            POINT origin = {0, 0};
-            HDC memory = CreateCompatibleDC(NULL);
-            HBITMAP bitmap;
-            DWORD *bits;
-
-            bitmap = CreateDIBSection(memory, &info, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
-            SelectObject(memory, bitmap);
-            for (i = 0; i < GPU_SCENE_SIZE * GPU_SCENE_SIZE; ++i) bits[i] = 0xff00ff00;
-            ok(UpdateLayeredWindow(hwnd, NULL, NULL, &size, memory, &origin, 0, &blend, ULW_ALPHA),
-                    "UpdateLayeredWindow failed, error %lu.\n", GetLastError());
-            DeleteDC(memory);
-            DeleteObject(bitmap);
-        }
-        else if (kind != GPU_SCENE_LAYERED)
+            update_layered_green(hwnd);
+        else if (kind == GPU_SCENE_LAYERED_ALPHA || kind == GPU_SCENE_LAYERED_OPAQUE)
             ok(SetLayeredWindowAttributes(hwnd, 0, kind == GPU_SCENE_LAYERED_ALPHA ? 128 : 255, LWA_ALPHA),
                     "SetLayeredWindowAttributes failed.\n");
     }
@@ -2517,6 +2523,7 @@ static BOOL compose_gpu_scene(enum gpu_scene_kind kind, DWORD *pixels, struct dc
             GdiFlush();
             ReleaseDC(hwnd, dc);
         }
+        if (kind == GPU_SCENE_LAYERED_ULW_AFTER && i == 1) update_layered_green(hwnd);
         render_surface_color(device, surface, 0.0f, 0.5f, 1.0f);
         commit_and_wait(desktop_device);
         Sleep(50);
@@ -2727,6 +2734,7 @@ static void test_gpu_scene_layered(void)
         /* A: premultiplied (0.25, 0, 0.5, 0.5) over white; B: opaque (0, 0.5, 1) */
         {GPU_SCENE_LAYERED, 0, 0xbf80ff, 0x0080ff, "no attributes"},
         {GPU_SCENE_LAYERED_ULW, 0, 0xbf80ff, 0x0080ff, "UpdateLayeredWindow", TRUE},
+        {GPU_SCENE_LAYERED_ULW_AFTER, 0, 0xbf80ff, 0x0080ff, "UpdateLayeredWindow after the Commit"},
         {GPU_SCENE_LAYERED_ALPHA, 9, 0xdfc0ff, 0x80c0ff, "alpha 128", TRUE},
         {GPU_SCENE_LAYERED_OPAQUE, 0, 0xbf80ff, 0x0080ff, "alpha 255"},
     };
