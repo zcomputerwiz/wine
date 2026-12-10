@@ -2989,6 +2989,9 @@ struct wined3d_dcomp_stats
     /* composition surfaces: GPU snapshots queued, unchanged surfaces whose snapshot was reused (counted by dxgi),
      * Map readbacks of surfaces on another device (counted by dxgi), and snapshots the CPU compositor downloaded */
     UINT64 surface_snapshots, surface_reuses, surface_map_readbacks, surface_downloads;
+    /* command-stream drains on the scene publication paths (allocation, resize, WINE_DCOMP_DRAIN=1), and waits for
+     * the CS to take a queued scene when the swap chain had too many in flight */
+    UINT64 scene_drains, scene_waits;
 };
 void __cdecl wined3d_swapchain_get_dcomp_stats(struct wined3d_swapchain *swapchain,
         struct wined3d_dcomp_stats *stats);

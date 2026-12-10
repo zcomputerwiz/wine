@@ -71,6 +71,12 @@ static void dcomp_frame_release(struct wined3d_dcomp_frame *frame)
     }
 }
 
+/* CS thread: a producer's frame, published with a release store by the application side (C, claim 5). */
+static struct wined3d_dcomp_frame *dcomp_cs_frame(struct wined3d_swapchain *swapchain)
+{
+    return ReadPointerAcquire((void **)&swapchain->dcomp_frame);
+}
+
 static void dcomp_scene_cleanup(struct wined3d_dcomp_target_scene *scene)
 {
     unsigned int i;
@@ -96,10 +102,155 @@ static void dcomp_background_release(struct wined3d_dcomp_background *background
     }
 }
 
+/* Scene publication without command-stream drains (WineExplorer docs/DCOMP_SURFACE_FRAMES.md, C).
+ *
+ * The CS reads the published scene from swapchain->target_scene, composite_texture and dcomp_background when a
+ * present runs. Those fields are replaced only on the CS thread, in queue order, by dcomp_scene_apply: a present
+ * queued after a publication sees the new scene, one queued before sees the old one. The replaced scene goes back to
+ * the application side on the swap chain's retired list, and only a thread holding wined3d_mutex releases it
+ * (dcomp_scene_collect); its textures are then destroyed in queue order like any WineD3D resource. Frame and
+ * background reference counts change only under wined3d_mutex. */
+struct wined3d_dcomp_scene_update
+{
+    struct list entry;
+    struct wined3d_swapchain *swapchain;
+    struct wined3d_dcomp_target_scene scene;
+    struct wined3d_texture *surface;
+    struct wined3d_dcomp_background *background;
+    BOOL has_scene;
+};
+
+/* Scenes per swap chain besides the one the CS shows: queued, or retired and not yet collected. */
+#define DCOMP_MAX_PENDING_SCENES 2
+
+static BOOL dcomp_drain_mode(void)
+{
+    static LONG drain = -1;
+
+    if (drain < 0)
+    {
+        const char *value = getenv("WINE_DCOMP_DRAIN");
+        drain = value && *value == '1';
+        if (drain) FIXME("WINE_DCOMP_DRAIN=1: scene publication drains the command stream.\n");
+    }
+    return drain;
+}
+
+/* Under wined3d_mutex. A drain on the scene paths, counted for the tests (no drain per Commit after warm-up). */
+static void dcomp_scene_drain(struct wined3d_swapchain *swapchain)
+{
+    ++swapchain->dcomp_scene_drains;
+    wined3d_cs_finish(swapchain->device->cs, WINED3D_CS_QUEUE_DEFAULT);
+}
+
+/* CS thread. */
+static void dcomp_scene_apply(void *object)
+{
+    struct wined3d_dcomp_scene_update *update = object;
+    struct wined3d_swapchain *swapchain = update->swapchain;
+    struct wined3d_texture *surface = swapchain->composite_texture;
+    struct wined3d_dcomp_background *background = swapchain->dcomp_background;
+    BOOL has_scene = swapchain->has_target_scene;
+    unsigned int i;
+
+    /* swap in place: the scenes are large, and only the layers in use are copied */
+    for (i = 0; i < max(update->scene.layer_count, swapchain->target_scene.layer_count); ++i)
+    {
+        struct wined3d_dcomp_layer layer = swapchain->target_scene.layers[i];
+        swapchain->target_scene.layers[i] = update->scene.layers[i];
+        update->scene.layers[i] = layer;
+    }
+    i = swapchain->target_scene.layer_count;
+    swapchain->target_scene.layer_count = update->scene.layer_count;
+    update->scene.layer_count = i;
+    {
+        HWND hwnd = swapchain->target_scene.target_hwnd;
+        swapchain->target_scene.target_hwnd = update->scene.target_hwnd;
+        update->scene.target_hwnd = hwnd;
+    }
+    swapchain->composite_texture = update->surface;
+    swapchain->dcomp_background = update->background;
+    swapchain->has_target_scene = update->has_scene;
+    update->surface = surface;
+    update->background = background;
+    update->has_scene = has_scene;
+
+    AcquireSRWLockExclusive(&swapchain->dcomp_retired_lock);
+    list_add_tail(&swapchain->dcomp_retired, &update->entry);
+    ReleaseSRWLockExclusive(&swapchain->dcomp_retired_lock);
+    SetEvent(swapchain->dcomp_retired_event);
+}
+
+/* Under wined3d_mutex: releases the scenes the CS has handed back. */
+static void dcomp_scene_collect(struct wined3d_swapchain *swapchain)
+{
+    struct wined3d_dcomp_scene_update *update, *next;
+    struct list retired;
+
+    list_init(&retired);
+    AcquireSRWLockExclusive(&swapchain->dcomp_retired_lock);
+    list_move_tail(&retired, &swapchain->dcomp_retired);
+    ReleaseSRWLockExclusive(&swapchain->dcomp_retired_lock);
+    LIST_FOR_EACH_ENTRY_SAFE(update, next, &retired, struct wined3d_dcomp_scene_update, entry)
+    {
+        list_remove(&update->entry);
+        dcomp_scene_cleanup(&update->scene);
+        if (update->surface) wined3d_texture_decref(update->surface);
+        dcomp_background_release(update->background);
+        free(update);
+        --swapchain->dcomp_scenes_pending;
+    }
+}
+
+/* Under wined3d_mutex: room for one more queued scene. Collects first; if the CS is still too far behind, waits
+ * until it has taken a queued scene (each apply sets the event), never for the whole queue. The CS does not need
+ * wined3d_mutex to run, as for wined3d_cs_finish. */
+static void dcomp_scene_reserve(struct wined3d_swapchain *swapchain)
+{
+    for (;;)
+    {
+        dcomp_scene_collect(swapchain);
+        if (swapchain->dcomp_scenes_pending < DCOMP_MAX_PENDING_SCENES) return;
+        ++swapchain->dcomp_scene_waits;
+        WaitForSingleObject(swapchain->dcomp_retired_event, INFINITE);
+    }
+}
+
+/* Under wined3d_mutex, after dcomp_scene_reserve. Takes over the references in scene, surface and background, and
+ * queues them to the CS; update is a preallocated object. */
+static void dcomp_scene_publish(struct wined3d_swapchain *swapchain, struct wined3d_dcomp_scene_update *update,
+        const struct wined3d_dcomp_target_scene *scene, struct wined3d_texture *surface,
+        struct wined3d_dcomp_background *background, BOOL has_scene)
+{
+    update->swapchain = swapchain;
+    update->scene.target_hwnd = scene->target_hwnd;
+    update->scene.layer_count = scene->layer_count;
+    memcpy(update->scene.layers, scene->layers, scene->layer_count * sizeof(*scene->layers));
+    update->surface = surface;
+    update->background = background;
+    update->has_scene = has_scene;
+
+    /* the application side's view: geometry only, its own references to the surface and background */
+    swapchain->app_scene.target_hwnd = scene->target_hwnd;
+    swapchain->app_scene.layer_count = scene->layer_count;
+    memcpy(swapchain->app_scene.layers, scene->layers, scene->layer_count * sizeof(*scene->layers));
+    swapchain->app_has_scene = has_scene;
+    if (surface) wined3d_texture_incref(surface);
+    if (swapchain->app_surface) wined3d_texture_decref(swapchain->app_surface);
+    swapchain->app_surface = surface;
+    if (background) ++background->refcount;
+    dcomp_background_release(swapchain->app_background);
+    swapchain->app_background = background;
+
+    ++swapchain->dcomp_scenes_pending;
+    wined3d_cs_destroy_object(swapchain->device->cs, dcomp_scene_apply, update);
+    if (dcomp_drain_mode()) dcomp_scene_drain(swapchain);
+}
+
 static HRESULT dcomp_background_for_window(struct wined3d_swapchain *swapchain, HWND hwnd,
         unsigned int width, unsigned int height, struct wined3d_dcomp_background **out)
 {
-    struct wined3d_dcomp_background *background = swapchain->dcomp_background;
+    struct wined3d_dcomp_background *background = swapchain->app_background;
     BITMAPINFO info = {{sizeof(BITMAPINFOHEADER)}};
     DWORD ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
     BOOL from_parent = FALSE;
@@ -172,7 +323,10 @@ void CDECL wined3d_swapchain_get_dcomp_stats(struct wined3d_swapchain *swapchain
 {
     wined3d_mutex_lock();
     wined3d_cs_finish(swapchain->device->cs, WINED3D_CS_QUEUE_DEFAULT);
+    dcomp_scene_collect(swapchain);
     memset(stats, 0, sizeof(*stats));
+    stats->scene_drains = swapchain->dcomp_scene_drains;
+    stats->scene_waits = swapchain->dcomp_scene_waits;
     if (swapchain->dcomp_frame)
     {
         stats->gpu_captures = swapchain->dcomp_frame->gpu_captures;
@@ -205,6 +359,14 @@ void wined3d_swapchain_cleanup(struct wined3d_swapchain *swapchain)
 
     TRACE("Destroying swapchain %p.\n", swapchain);
 
+    /* the CS was drained (wined3d_swapchain_decref): every queued scene update has run and is on the retired list */
+    if (swapchain->dcomp_retired.next) dcomp_scene_collect(swapchain);
+    if (swapchain->app_surface) wined3d_texture_decref(swapchain->app_surface);
+    swapchain->app_surface = NULL;
+    dcomp_background_release(swapchain->app_background);
+    swapchain->app_background = NULL;
+    if (swapchain->dcomp_retired_event) CloseHandle(swapchain->dcomp_retired_event);
+    swapchain->dcomp_retired_event = NULL;
     dcomp_scene_cleanup(&swapchain->target_scene);
     dcomp_scene_cleanup(&swapchain->prepared_scene);
     if (swapchain->dcomp_frame) swapchain->dcomp_frame->owner = NULL;
@@ -428,10 +590,10 @@ static HRESULT dcomp_surface_for_window(struct wined3d_swapchain *swapchain, HWN
     if (!width || !height) return S_OK;
     /* Bound this deliberately CPU reference path to 64 MiB per target surface. */
     if (width > 8192 || height > 8192 || (size_t)width * height > 16777216) return E_NOTIMPL;
-    if (swapchain->composite_texture && swapchain->composite_texture->resource.width == width
-            && swapchain->composite_texture->resource.height == height)
+    if (swapchain->app_surface && swapchain->app_surface->resource.width == width
+            && swapchain->app_surface->resource.height == height)
     {
-        *out = swapchain->composite_texture;
+        *out = swapchain->app_surface;
         wined3d_texture_incref(*out);
         return S_OK;
     }
@@ -450,6 +612,7 @@ static HRESULT dcomp_surface_for_window(struct wined3d_swapchain *swapchain, HWN
 HRESULT CDECL wined3d_swapchain_set_target_scene(struct wined3d_swapchain *swapchain,
         const struct wined3d_dcomp_target_scene *scene, BOOL prepare)
 {
+    struct wined3d_dcomp_scene_update *update = NULL, *revoke = NULL;
     struct wined3d_dcomp_target_scene snapshot = {0};
     struct wined3d_texture *surface = NULL;
     struct wined3d_dcomp_background *background = NULL;
@@ -457,7 +620,19 @@ HRESULT CDECL wined3d_swapchain_set_target_scene(struct wined3d_swapchain *swapc
     HRESULT hr = S_OK;
 
     wined3d_mutex_lock();
-    wined3d_cs_finish(swapchain->device->cs, WINED3D_CS_QUEUE_DEFAULT);
+    /* No drain here (C): prepare touches only the application side's objects, and publication is queued. */
+    if (dcomp_drain_mode()) dcomp_scene_drain(swapchain);
+    dcomp_scene_collect(swapchain);
+    if (!prepare)
+    {
+        if (!(update = calloc(1, sizeof(*update)))
+                || (!scene && swapchain->app_has_scene && !(revoke = calloc(1, sizeof(*revoke)))))
+        {
+            free(update);
+            wined3d_mutex_unlock();
+            return E_OUTOFMEMORY;
+        }
+    }
     if (!prepare && scene)
     {
         if (!swapchain->has_prepared_scene) { hr = E_UNEXPECTED; goto done; }
@@ -518,15 +693,20 @@ HRESULT CDECL wined3d_swapchain_set_target_scene(struct wined3d_swapchain *swapc
             }
             if (!source->dcomp_frame)
             {
-                if (!(source->dcomp_frame = calloc(1, sizeof(*source->dcomp_frame))))
+                struct wined3d_dcomp_frame *frame;
+
+                if (!(frame = calloc(1, sizeof(*frame))))
                 {
                     hr = E_OUTOFMEMORY;
                     snapshot.layer_count = acquired;
                     goto failed;
                 }
-                source->dcomp_frame->refcount = 1;
-                source->dcomp_frame->owner = source;
-                source->dcomp_frame->layer_buffer = -1;
+                frame->refcount = 1;
+                frame->owner = source;
+                frame->layer_buffer = -1;
+                /* The producer's queued presents may be running on the CS: they see either no frame or this one,
+                 * whole (release store here, acquire load in dcomp_cs_frame). */
+                InterlockedExchangePointer((void **)&source->dcomp_frame, frame);
             }
             snapshot.layers[i].frame = source->dcomp_frame;
             ++snapshot.layers[i].frame->refcount;
@@ -545,29 +725,30 @@ HRESULT CDECL wined3d_swapchain_set_target_scene(struct wined3d_swapchain *swapc
         swapchain->has_prepared_scene = !!scene;
         goto done;
     }
-    if (!scene && swapchain->has_target_scene && swapchain->composite_texture
-            && IsWindow(swapchain->win_handle))
+    if (revoke && swapchain->app_surface && IsWindow(swapchain->win_handle))
     {
-        unsigned int layer_count = swapchain->target_scene.layer_count;
+        struct wined3d_dcomp_target_scene empty = {0};
+
         /* Revoke the active visual tree by presenting only its underlay before
          * releasing the resources. Do NOT replace/consume prepared_scene: a
          * Commit may have already prepared this producer's next placement.
-         * The CS was drained above; CLEAR_ONLY drains its own delivery without
-         * capturing or rotating an unpresented producer back buffer. */
-        swapchain->target_scene.layer_count = 0;
+         * The underlay is a scene of its own with no layers, so its present takes the composed path and updates
+         * the window's shape (dcomp_update_shape replaces or removes the region) before the scene is dropped.
+         * CLEAR_ONLY presents without capturing or rotating an unpresented producer back buffer. */
+        empty.target_hwnd = swapchain->app_scene.target_hwnd;
+        wined3d_texture_incref(swapchain->app_surface);
+        if (swapchain->app_background) ++swapchain->app_background->refcount;
+        dcomp_scene_reserve(swapchain);
+        dcomp_scene_publish(swapchain, revoke, &empty, swapchain->app_surface, swapchain->app_background, TRUE);
+        revoke = NULL;
         hr = wined3d_swapchain_present(swapchain, NULL, NULL, swapchain->win_handle,
                 0, WINED3D_PRESENT_CLEAR_ONLY);
-        swapchain->target_scene.layer_count = layer_count;
     }
 publish:
     /* All allocations succeeded before the visual tree transaction was applied. */
-    dcomp_scene_cleanup(&swapchain->target_scene);
-    if (swapchain->composite_texture) wined3d_texture_decref(swapchain->composite_texture);
-    dcomp_background_release(swapchain->dcomp_background);
-    swapchain->composite_texture = surface;
-    swapchain->dcomp_background = background;
-    swapchain->target_scene = snapshot;
-    swapchain->has_target_scene = !!scene;
+    dcomp_scene_reserve(swapchain);
+    dcomp_scene_publish(swapchain, update, &snapshot, surface, background, !!scene);
+    update = NULL;
     goto done;
 
 failed:
@@ -575,6 +756,8 @@ failed:
     if (surface) wined3d_texture_decref(surface);
     dcomp_background_release(background);
 done:
+    free(update);
+    free(revoke);
     wined3d_mutex_unlock();
     return hr;
 }
@@ -594,7 +777,7 @@ static HRESULT dcomp_prepare_gpu_frame(struct wined3d_swapchain *swapchain)
             && frame->gpu_texture->resource.format->id == source->format->id) return S_OK;
     /* Only allocation/resize drains the CS. Ordinary frames copy in the ordered
      * GPU stream, with no new per-frame CPU completion/readback barrier. */
-    wined3d_cs_finish(swapchain->device->cs, WINED3D_CS_QUEUE_DEFAULT);
+    dcomp_scene_drain(swapchain);
     desc.resource_type = WINED3D_RTYPE_TEXTURE_2D;
     desc.format = source->format->id;
     desc.multisample_type = WINED3D_MULTISAMPLE_NONE;
@@ -626,7 +809,7 @@ HRESULT CDECL wined3d_swapchain_present(struct wined3d_swapchain *swapchain,
             swapchain, wine_dbgstr_rect(src_rect), wine_dbgstr_rect(dst_rect),
             dst_window_override, swap_interval, flags);
 
-    if ((swapchain->has_target_scene || (flags & WINED3D_PRESENT_CAPTURE_ONLY)) &&
+    if ((swapchain->app_has_scene || (flags & WINED3D_PRESENT_CAPTURE_ONLY)) &&
             ((desc->backbuffer_format != WINED3DFMT_B8G8R8A8_UNORM
                 && desc->backbuffer_format != WINED3DFMT_R8G8B8A8_UNORM)
              || desc->backbuffer_width > 8192 || desc->backbuffer_height > 8192
@@ -648,18 +831,24 @@ HRESULT CDECL wined3d_swapchain_present(struct wined3d_swapchain *swapchain,
 
     wined3d_mutex_lock();
 
+    dcomp_scene_collect(swapchain);
+
     if ((flags & WINED3D_PRESENT_CAPTURE_ONLY) && !swapchain->dcomp_frame)
     {
-        if (!(swapchain->dcomp_frame = calloc(1, sizeof(*swapchain->dcomp_frame))))
+        struct wined3d_dcomp_frame *frame;
+
+        if (!(frame = calloc(1, sizeof(*frame))))
         {
             if (!(desc->flags & WINED3D_SWAPCHAIN_FRAME_LATENCY_WAITABLE_OBJECT))
                 ReleaseSemaphore(swapchain->frame_latency_semaphore, 1, NULL);
             wined3d_mutex_unlock();
             return E_OUTOFMEMORY;
         }
-        swapchain->dcomp_frame->refcount = 1;
-        swapchain->dcomp_frame->owner = swapchain;
-        swapchain->dcomp_frame->layer_buffer = -1;
+        frame->refcount = 1;
+        frame->owner = swapchain;
+        frame->layer_buffer = -1;
+        /* earlier presents of this swap chain may still run on the CS: release store, see dcomp_cs_frame */
+        InterlockedExchangePointer((void **)&swapchain->dcomp_frame, frame);
     }
 
     if (!swapchain->back_buffers)
@@ -669,9 +858,9 @@ HRESULT CDECL wined3d_swapchain_present(struct wined3d_swapchain *swapchain,
         return WINED3DERR_INVALIDCALL;
     }
 
-    if ((swapchain->has_target_scene || (flags & WINED3D_PRESENT_CAPTURE_ONLY)) && !(flags & WINED3D_PRESENT_CLEAR_ONLY)
+    if ((swapchain->app_has_scene || (flags & WINED3D_PRESENT_CAPTURE_ONLY)) && !(flags & WINED3D_PRESENT_CLEAR_ONLY)
             && wined3d_get_renderer() == WINED3D_RENDERER_OPENGL
-            && ((flags & WINED3D_PRESENT_CAPTURE_ONLY) || dcomp_gpu_scene(&swapchain->target_scene))
+            && ((flags & WINED3D_PRESENT_CAPTURE_ONLY) || dcomp_gpu_scene(&swapchain->app_scene))
             && FAILED(hr = dcomp_prepare_gpu_frame(swapchain)))
     {
         if (!(desc->flags & WINED3D_SWAPCHAIN_FRAME_LATENCY_WAITABLE_OBJECT))
@@ -680,13 +869,15 @@ HRESULT CDECL wined3d_swapchain_present(struct wined3d_swapchain *swapchain,
         return hr;
     }
 
-    if (swapchain->has_target_scene && GetClientRect(swapchain->win_handle, &client)
+    if (swapchain->app_has_scene && GetClientRect(swapchain->win_handle, &client)
             && client.right > 0 && client.bottom > 0
-            && (!swapchain->composite_texture
-                || swapchain->composite_texture->resource.width != (unsigned int)client.right
-                || swapchain->composite_texture->resource.height != (unsigned int)client.bottom))
+            && (!swapchain->app_surface
+                || swapchain->app_surface->resource.width != (unsigned int)client.right
+                || swapchain->app_surface->resource.height != (unsigned int)client.bottom))
     {
-        wined3d_cs_finish(swapchain->device->cs, WINED3D_CS_QUEUE_DEFAULT);
+        /* resize: the CS's composite texture is replaced in place, so the CS must be idle (once per size) */
+        dcomp_scene_drain(swapchain);
+        dcomp_scene_collect(swapchain);
         if (FAILED(hr = dcomp_surface_for_window(swapchain, swapchain->win_handle, &surface)))
         {
             if (!(desc->flags & WINED3D_SWAPCHAIN_FRAME_LATENCY_WAITABLE_OBJECT))
@@ -707,6 +898,13 @@ HRESULT CDECL wined3d_swapchain_present(struct wined3d_swapchain *swapchain,
         dcomp_background_release(swapchain->dcomp_background);
         swapchain->composite_texture = surface;
         swapchain->dcomp_background = background;
+        /* the application side's own references to the same objects */
+        if (surface) wined3d_texture_incref(surface);
+        if (swapchain->app_surface) wined3d_texture_decref(swapchain->app_surface);
+        swapchain->app_surface = surface;
+        if (background) ++background->refcount;
+        dcomp_background_release(swapchain->app_background);
+        swapchain->app_background = background;
     }
 
     if (!src_rect)
@@ -726,8 +924,10 @@ HRESULT CDECL wined3d_swapchain_present(struct wined3d_swapchain *swapchain,
 
     hr = wined3d_cs_emit_present(swapchain->device->cs, swapchain, src_rect,
             dst_rect, dst_window_override, swap_interval, flags);
-    if (swapchain->has_target_scene && (flags & WINED3D_PRESENT_CLEAR_ONLY))
-        wined3d_cs_finish(swapchain->device->cs, WINED3D_CS_QUEUE_DEFAULT);
+    /* No drain after a clear-only present (C): the scene it composes is the CS's own, released only after the CS
+     * hands it back. WINE_DCOMP_DRAIN=1 restores the drain. */
+    if (swapchain->app_has_scene && (flags & WINED3D_PRESENT_CLEAR_ONLY) && dcomp_drain_mode())
+        dcomp_scene_drain(swapchain);
 
     wined3d_mutex_unlock();
 
@@ -1184,6 +1384,15 @@ struct wined3d_dcomp_frame * CDECL wined3d_dcomp_frame_create_from_texture(struc
         return NULL;
 
     wined3d_mutex_lock();
+    /* Frames the CS has finished with come back with their retired scenes. If a scene still queued holds the frame
+     * to refill, wait for the CS to take it (C, condition 1): two frames per surface, without a drain. */
+    dcomp_scene_collect(swapchain);
+    while (reuse && reuse->refcount > 1 && swapchain->dcomp_scenes_pending)
+    {
+        ++swapchain->dcomp_scene_waits;
+        WaitForSingleObject(swapchain->dcomp_retired_event, INFINITE);
+        dcomp_scene_collect(swapchain);
+    }
     if (reuse && reuse->refcount == 1 && reuse->gpu_texture && !reuse->owner
             && reuse->gpu_texture->resource.width == source->width
             && reuse->gpu_texture->resource.height == source->height
@@ -1261,7 +1470,7 @@ void CDECL wined3d_dcomp_frame_release(struct wined3d_dcomp_frame *frame)
 static BOOL swapchain_capture_frame(struct wined3d_swapchain *swapchain, struct wined3d_context *context, BOOL unbound)
 {
     struct wined3d_texture *texture = swapchain->back_buffers[0];
-    struct wined3d_dcomp_frame *frame = swapchain->dcomp_frame;
+    struct wined3d_dcomp_frame *frame = dcomp_cs_frame(swapchain);
 
     if (!frame) return FALSE;
     if (wined3d_get_renderer() == WINED3D_RENDERER_OPENGL && (unbound || dcomp_gpu_scene(&swapchain->target_scene))
@@ -2303,7 +2512,7 @@ static BOOL swapchain_gl_present_layers(struct wined3d_swapchain *swapchain, str
     const struct wined3d_dcomp_target_scene *scene = &swapchain->target_scene;
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
     struct dcomp_layer_plan plans[WINED3D_DCOMP_MAX_LAYERS];
-    struct wined3d_dcomp_frame *frame, *own = swapchain->dcomp_frame;
+    struct wined3d_dcomp_frame *frame, *own = dcomp_cs_frame(swapchain);
     struct wined3d_texture *texture;
     unsigned int i, contents = 0;
     BOOL own_shown = FALSE, ret = FALSE;
@@ -2454,7 +2663,7 @@ static BOOL swapchain_gl_present_layers(struct wined3d_swapchain *swapchain, str
         GLint presented = -1, released = 0;
         int next;
 
-        frame = swapchain->dcomp_frame;
+        frame = dcomp_cs_frame(swapchain);
         /* a sync interval waits until the compositor presented the frame (wp_presentation); FALSE: unknown */
         for (i = 0; swap_interval && i < 50 && presented != frame->layer_buffer; ++i)
         {
@@ -2658,8 +2867,10 @@ frame_done:
 
     if (!(flags & WINED3D_PRESENT_CLEAR_ONLY))
     {
+        struct wined3d_dcomp_frame *own = dcomp_cs_frame(swapchain);
+
         wined3d_swapchain_gl_rotate(swapchain, context);
-        if (swapchain->dcomp_frame) swapchain->dcomp_frame->presented = TRUE;
+        if (own) own->presented = TRUE;
     }
 
     TRACE("SwapBuffers called, Starting new frame\n");
@@ -3721,6 +3932,14 @@ static HRESULT wined3d_swapchain_init(struct wined3d_swapchain *swapchain, struc
         hr = HRESULT_FROM_WIN32(GetLastError());
         goto err;
     }
+    list_init(&swapchain->dcomp_retired);
+    InitializeSRWLock(&swapchain->dcomp_retired_lock);
+    if (!(swapchain->dcomp_retired_event = CreateEventW(NULL, FALSE, FALSE, NULL)))
+    {
+        ERR("Failed to create the scene retirement event, error %lu.\n", GetLastError());
+        hr = HRESULT_FROM_WIN32(GetLastError());
+        goto err;
+    }
 
     if (!(swapchain->dc = GetDCEx(swapchain->win_handle, 0, DCX_USESTYLE | DCX_CACHE)))
         WARN("Failed to retrieve device context, trying swapchain backup.\n");
@@ -3859,6 +4078,8 @@ err:
         wined3d_release_dc(swapchain->win_handle, swapchain->dc);
 
     CloseHandle(swapchain->frame_latency_semaphore);
+    if (swapchain->dcomp_retired_event) CloseHandle(swapchain->dcomp_retired_event);
+    swapchain->dcomp_retired_event = NULL;
 
     wined3d_swapchain_state_cleanup(&swapchain->state);
     wined3d_mutex_unlock();

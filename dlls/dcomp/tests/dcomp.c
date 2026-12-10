@@ -1734,7 +1734,29 @@ struct dcomp_stats
 {
     UINT64 gpu_captures, cpu_readbacks, gpu_compositions, cpu_compositions;
     UINT64 surface_snapshots, surface_reuses, surface_map_readbacks, surface_downloads;
+    UINT64 scene_drains, scene_waits;
 };
+
+struct stress_draw_thread
+{
+    ID3D11Device *device;
+    IDCompositionSurface *surface;
+    LONG stop;
+    unsigned int draws;
+};
+
+static DWORD WINAPI stress_draw_thread_proc(void *param)
+{
+    struct stress_draw_thread *t = param;
+
+    while (!ReadAcquire(&t->stop))
+    {
+        render_surface_color(t->device, t->surface, (t->draws & 1) ? 1.0f : 0.0f, 0.5f, (t->draws & 2) ? 1.0f : 0.0f);
+        ++t->draws;
+        Sleep(1);
+    }
+    return 0;
+}
 
 static BOOL get_dcomp_stats(IDXGISwapChain1 *swapchain, struct dcomp_stats *stats)
 {
@@ -1979,6 +2001,42 @@ static void test_surface_snapshots(void)
                     stats2.surface_snapshots, stats.surface_snapshots);
             ok(stats2.surface_map_readbacks == stats.surface_map_readbacks + 1, "Got %I64u readbacks, expected %I64u.\n",
                     stats2.surface_map_readbacks, stats.surface_map_readbacks + 1);
+            /* after warm-up, a Commit drains the command stream nowhere (WineExplorer DCOMP_SURFACE_FRAMES.md, C) */
+            ok(stats2.scene_drains == stats.scene_drains, "Got %I64u scene drains, expected %I64u.\n",
+                    stats2.scene_drains, stats.scene_drains);
+
+            /* 200 Commits while another thread draws, the swap chain leaving the scene and coming back halfway */
+            winetest_push_context("stress");
+            {
+                struct stress_draw_thread stress = {d3d11_device, surface, 0, 0};
+                unsigned int i;
+
+                get_dcomp_stats(swapchain, &stats);
+                thread = CreateThread(NULL, 0, stress_draw_thread_proc, &stress, 0, NULL);
+                ok(thread != NULL, "Failed to create a thread.\n");
+                for (i = 0; i < 200; ++i)
+                {
+                    if (i == 100) IDCompositionVisual2_SetContent(visual2, NULL);
+                    if (i == 110) IDCompositionVisual2_SetContent(visual2, (IUnknown *)swapchain);
+                    hr = IDCompositionDesktopDevice_Commit(desktop_device);
+                    ok(hr == S_OK, "Commit %u: got unexpected hr %#lx.\n", i, hr);
+                    /* let the drawing thread in between Commits (the device is multithread protected) */
+                    Sleep(1);
+                }
+                WriteRelease(&stress.stop, 1);
+                WaitForSingleObject(thread, 10000);
+                CloseHandle(thread);
+                ok(stress.draws >= 10, "Only %u draws during 200 Commits.\n", stress.draws);
+                render_surface_color(d3d11_device, surface, 1.0f, 0.0f, 0.0f);
+                commit_and_wait(desktop_device);
+                expect_rendered_color(hwnd, 50, 50, RGB(0xff, 0, 0));
+                expect_rendered_color(hwnd, 140, 20, RGB(0xff, 0, 0xff));
+                get_dcomp_stats(swapchain, &stats2);
+                ok(stats2.scene_drains == stats.scene_drains, "Got %I64u scene drains, expected %I64u.\n",
+                        stats2.scene_drains, stats.scene_drains);
+                trace("%I64u waits for a queued scene.\n", stats2.scene_waits - stats.scene_waits);
+            }
+            winetest_pop_context();
         }
         IDCompositionVisual2_RemoveAllVisuals(visual);
         IDCompositionVisual2_SetContent(visual2, NULL);
