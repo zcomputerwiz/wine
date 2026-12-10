@@ -2521,6 +2521,20 @@ static BOOL compose_gpu_scene(enum gpu_scene_kind kind, DWORD *pixels, struct dc
         commit_and_wait(desktop_device);
         Sleep(50);
     }
+    /* A completed Commit may not be on the screen yet, and an empty window reads the same twice: wait until B's
+     * centre differs from the window outside both layers, as it does in every one of these scenes. */
+    {
+        POINT inside = {100, 110}, outside = {195, 5};
+        DWORD start = GetTickCount();
+        HDC screen = GetDC(NULL);
+
+        ClientToScreen(hwnd, &inside);
+        ClientToScreen(hwnd, &outside);
+        while (GetTickCount() - start < 3000
+                && GetPixel(screen, inside.x, inside.y) == GetPixel(screen, outside.x, outside.y))
+            Sleep(20);
+        ReleaseDC(NULL, screen);
+    }
     screen_pixels(hwnd, GPU_SCENE_SIZE, pixels);
     ret = get_dcomp_stats(swapchain, stats);
 
