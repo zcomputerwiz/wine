@@ -232,7 +232,50 @@ static BOOL dcomp_window_layered(HWND hwnd, DWORD ex_style)
     if (!(ex_style & WS_EX_LAYERED)) return FALSE;
     if (!(ex_style & WS_EX_NOREDIRECTIONBITMAP)) return TRUE;
     if (!GetLayeredWindowAttributes(hwnd, &key, &alpha, &flags)) return FALSE;
+    /* a child's alpha alone is applied to the tree (dcomp_child_window_alpha): it is drawn as plain */
+    if ((flags & (LWA_ALPHA | LWA_COLORKEY)) == LWA_ALPHA && (GetWindowLongW(hwnd, GWL_STYLE) & WS_CHILD)) return FALSE;
     return (flags & LWA_COLORKEY) || ((flags & LWA_ALPHA) && alpha != 0xff);
+}
+
+/* SetLayeredWindowAttributes alpha (without a colour key) on a child target without a redirection bitmap: Windows
+ * multiplies the whole tree by it over the parent (host probe, BNPAD-20). Nothing composes a child window's alpha
+ * on X, so the tree takes it. 0xff: none. */
+static BYTE dcomp_child_window_alpha(HWND hwnd, DWORD ex_style)
+{
+    DWORD flags;
+    COLORREF key;
+    BYTE alpha;
+
+    if ((ex_style & (WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP)) != (WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP))
+        return 0xff;
+    if (!(GetWindowLongW(hwnd, GWL_STYLE) & WS_CHILD)) return 0xff;
+    if (!GetLayeredWindowAttributes(hwnd, &key, &alpha, &flags)) return 0xff;
+    return (flags & (LWA_ALPHA | LWA_COLORKEY)) == LWA_ALPHA ? alpha : 0xff;
+}
+
+/* The window alpha as an isolated (LAYER) root group around the whole tree, as Windows applies it once to the
+ * composed window. With no room for another layer, the top-level layers take it instead: the same unless they
+ * overlap. */
+static void dcomp_scene_apply_window_alpha(struct wined3d_dcomp_target_scene *scene, BYTE alpha)
+{
+    unsigned int i, count = scene->layer_count;
+    struct wined3d_dcomp_layer *root;
+
+    if (alpha == 0xff || !count) return;
+    if (count == WINED3D_DCOMP_MAX_LAYERS)
+    {
+        for (i = 0; i < count; i = scene->layers[i].subtree_end) scene->layers[i].opacity *= alpha / 255.0f;
+        return;
+    }
+    memmove(&scene->layers[1], &scene->layers[0], count * sizeof(*scene->layers));
+    for (i = 1; i <= count; ++i) ++scene->layers[i].subtree_end;
+    root = &scene->layers[0];
+    memset(root, 0, sizeof(*root));
+    root->subtree_end = count + 1;
+    root->m11 = root->m22 = 1.0f;
+    root->opacity = alpha / 255.0f;
+    root->opacity_mode = 0; /* DCOMPOSITION_OPACITY_MODE_LAYER */
+    scene->layer_count = count + 1;
 }
 
 /* Under wined3d_mutex, after dcomp_scene_reserve. Takes over the references in scene, surface and background, and
@@ -248,14 +291,21 @@ static void dcomp_scene_publish(struct wined3d_swapchain *swapchain, struct wine
     update->surface = surface;
     update->background = background;
     update->has_scene = has_scene;
-    /* read here, once per Commit, so the CS's GPU scene route makes no win32u call per present */
-    update->layered = scene->target_hwnd
-            && dcomp_window_layered(scene->target_hwnd, GetWindowLongW(scene->target_hwnd, GWL_EXSTYLE));
+    /* read here, once per Commit, so the CS's GPU scene route makes no win32u call per present; so is a child's
+     * window alpha, which the tree takes (BNPAD-20) */
+    if (scene->target_hwnd)
+    {
+        DWORD ex_style = GetWindowLongW(scene->target_hwnd, GWL_EXSTYLE);
+
+        update->layered = dcomp_window_layered(scene->target_hwnd, ex_style);
+        dcomp_scene_apply_window_alpha(&update->scene, dcomp_child_window_alpha(scene->target_hwnd, ex_style));
+    }
+    else update->layered = FALSE;
 
     /* the application side's view: geometry only, its own references to the surface and background */
-    swapchain->app_scene.target_hwnd = scene->target_hwnd;
-    swapchain->app_scene.layer_count = scene->layer_count;
-    memcpy(swapchain->app_scene.layers, scene->layers, scene->layer_count * sizeof(*scene->layers));
+    swapchain->app_scene.target_hwnd = update->scene.target_hwnd;
+    swapchain->app_scene.layer_count = update->scene.layer_count;
+    memcpy(swapchain->app_scene.layers, update->scene.layers, update->scene.layer_count * sizeof(*scene->layers));
     swapchain->app_has_scene = has_scene;
     swapchain->app_layered = update->layered;
     if (surface) wined3d_texture_incref(surface);
