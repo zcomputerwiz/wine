@@ -41,6 +41,8 @@ namespace Windows.UI.Input.Inking {
     interface IInkInputConfiguration;
     interface IInkInputConfiguration2;
     interface IInkInputProcessingConfiguration;
+    interface IInkPoint;
+    interface IInkPoint2;
     interface IInkPresenter;
     interface IInkPresenter2;
     interface IInkPresenter3;
@@ -57,6 +59,7 @@ namespace Windows.UI.Input.Inking {
 
     runtimeclass InkInputConfiguration;
     runtimeclass InkInputProcessingConfiguration;
+    runtimeclass InkPoint;
     runtimeclass InkPresenter;
     runtimeclass InkRecognitionResult;
     runtimeclass InkStroke;
@@ -74,6 +77,10 @@ namespace Windows.UI.Input.Inking {
         interface Windows.Foundation.IAsyncActionWithProgress<UINT64>;
         interface Windows.Foundation.Collections.IIterable<Windows.Foundation.Point>;
         interface Windows.Foundation.Collections.IIterator<Windows.Foundation.Point>;
+        interface Windows.Foundation.Collections.IIterable<Windows.UI.Input.Inking.InkPoint *>;
+        interface Windows.Foundation.Collections.IIterator<Windows.UI.Input.Inking.InkPoint *>;
+        interface Windows.Foundation.Collections.IVectorView<Windows.UI.Input.Inking.InkPoint *>;
+        interface Windows.Foundation.Collections.IVector<Windows.UI.Input.Inking.InkPoint *>;
         interface Windows.Foundation.Collections.IIterable<Windows.UI.Input.Inking.InkRecognitionResult *>;
         interface Windows.Foundation.Collections.IIterator<Windows.UI.Input.Inking.InkRecognitionResult *>;
         interface Windows.Foundation.Collections.IVectorView<Windows.UI.Input.Inking.InkRecognitionResult *>;
@@ -447,6 +454,29 @@ namespace Windows.UI.Input.Inking {
 
     [
         contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.UI.Input.Inking.InkPoint),
+        uuid(9f87272b-858c-46a5-9b41-d195970459fd)
+    ]
+    interface IInkPoint : IInspectable
+    {
+        [propget] HRESULT Position([out, retval] Windows.Foundation.Point *value);
+        [propget] HRESULT Pressure([out, retval] FLOAT *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 4.0),
+        exclusiveto(Windows.UI.Input.Inking.InkPoint),
+        uuid(fba9c3f7-ae56-4d5c-bd2f-0ac45f5e4af9)
+    ]
+    interface IInkPoint2 : IInspectable
+    {
+        [propget] HRESULT TiltX([out, retval] FLOAT *value);
+        [propget] HRESULT TiltY([out, retval] FLOAT *value);
+        [propget] HRESULT Timestamp([out, retval] UINT64 *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
         exclusiveto(Windows.UI.Input.Inking.InkSynchronizer),
         uuid(9b9ea160-ae9b-45f9-8407-4b493b163661)
     ]
@@ -652,5 +682,102 @@ namespace Windows.UI.Input.Inking {
     runtimeclass InkUnprocessedInput
     {
         [default] interface Windows.UI.Input.Inking.IInkUnprocessedInput;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile)
+    ]
+    runtimeclass InkPoint
+    {
+        [default] interface Windows.UI.Input.Inking.IInkPoint;
+        [contract(Windows.Foundation.UniversalApiContract, 4.0)] interface Windows.UI.Input.Inking.IInkPoint2;
+    }
+}
+
+namespace Windows.UI.Input.Inking.Core {
+    typedef enum CoreWetStrokeDisposition CoreWetStrokeDisposition;
+
+    interface ICoreWetStrokeUpdateEventArgs;
+    interface ICoreWetStrokeUpdateSource;
+    interface ICoreWetStrokeUpdateSourceStatics;
+
+    runtimeclass CoreWetStrokeUpdateEventArgs;
+    runtimeclass CoreWetStrokeUpdateSource;
+
+    declare {
+        interface Windows.Foundation.TypedEventHandler<Windows.UI.Input.Inking.Core.CoreWetStrokeUpdateSource *, Windows.UI.Input.Inking.Core.CoreWetStrokeUpdateEventArgs *>;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0)
+    ]
+    enum CoreWetStrokeDisposition
+    {
+        Inking    = 0,
+        Completed = 1,
+        Canceled  = 2
+    };
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.UI.Input.Inking.Core.CoreWetStrokeUpdateEventArgs),
+        uuid(fb07d14c-3380-457a-a987-991357896c1b)
+    ]
+    interface ICoreWetStrokeUpdateEventArgs : IInspectable
+    {
+        [propget] HRESULT NewInkPoints([out, retval] Windows.Foundation.Collections.IVector<Windows.UI.Input.Inking.InkPoint *> **value);
+        [propget] HRESULT PointerId([out, retval] UINT32 *value);
+        [propget] HRESULT Disposition([out, retval] Windows.UI.Input.Inking.Core.CoreWetStrokeDisposition *value);
+        [propput] HRESULT Disposition([in] Windows.UI.Input.Inking.Core.CoreWetStrokeDisposition value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.UI.Input.Inking.Core.CoreWetStrokeUpdateSource),
+        uuid(1f718e22-ee52-4e00-8209-4c3e5b21a3cc)
+    ]
+    interface ICoreWetStrokeUpdateSource : IInspectable
+    {
+        [eventadd] HRESULT WetStrokeStarting([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.Inking.Core.CoreWetStrokeUpdateSource *, Windows.UI.Input.Inking.Core.CoreWetStrokeUpdateEventArgs *> *handler, [out, retval] EventRegistrationToken *cookie);
+        [eventremove] HRESULT WetStrokeStarting([in] EventRegistrationToken cookie);
+        [eventadd] HRESULT WetStrokeContinuing([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.Inking.Core.CoreWetStrokeUpdateSource *, Windows.UI.Input.Inking.Core.CoreWetStrokeUpdateEventArgs *> *handler, [out, retval] EventRegistrationToken *cookie);
+        [eventremove] HRESULT WetStrokeContinuing([in] EventRegistrationToken cookie);
+        [eventadd] HRESULT WetStrokeStopping([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.Inking.Core.CoreWetStrokeUpdateSource *, Windows.UI.Input.Inking.Core.CoreWetStrokeUpdateEventArgs *> *handler, [out, retval] EventRegistrationToken *cookie);
+        [eventremove] HRESULT WetStrokeStopping([in] EventRegistrationToken cookie);
+        [eventadd] HRESULT WetStrokeCompleted([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.Inking.Core.CoreWetStrokeUpdateSource *, Windows.UI.Input.Inking.Core.CoreWetStrokeUpdateEventArgs *> *handler, [out, retval] EventRegistrationToken *cookie);
+        [eventremove] HRESULT WetStrokeCompleted([in] EventRegistrationToken cookie);
+        [eventadd] HRESULT WetStrokeCanceled([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.Inking.Core.CoreWetStrokeUpdateSource *, Windows.UI.Input.Inking.Core.CoreWetStrokeUpdateEventArgs *> *handler, [out, retval] EventRegistrationToken *cookie);
+        [eventremove] HRESULT WetStrokeCanceled([in] EventRegistrationToken cookie);
+        [propget] HRESULT InkPresenter([out, retval] Windows.UI.Input.Inking.InkPresenter **value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.UI.Input.Inking.Core.CoreWetStrokeUpdateSource),
+        uuid(3dad9cba-1d3d-46ae-ab9d-8647486c6f90)
+    ]
+    interface ICoreWetStrokeUpdateSourceStatics : IInspectable
+    {
+        HRESULT Create([in] Windows.UI.Input.Inking.InkPresenter *ink_presenter, [out, retval] Windows.UI.Input.Inking.Core.CoreWetStrokeUpdateSource **source);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        marshaling_behavior(agile)
+    ]
+    runtimeclass CoreWetStrokeUpdateEventArgs
+    {
+        [default] interface Windows.UI.Input.Inking.Core.ICoreWetStrokeUpdateEventArgs;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        marshaling_behavior(agile),
+        static(Windows.UI.Input.Inking.Core.ICoreWetStrokeUpdateSourceStatics, Windows.Foundation.UniversalApiContract, 3.0)
+    ]
+    runtimeclass CoreWetStrokeUpdateSource
+    {
+        [default] interface Windows.UI.Input.Inking.Core.ICoreWetStrokeUpdateSource;
     }
 }

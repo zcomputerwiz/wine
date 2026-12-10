@@ -27,3 +27,7 @@ namespace Windows.UI.Input.Inking {
     runtimeclass InkDrawingAttributes;
     runtimeclass InkStrokeContainer;
 }
+
+namespace Windows.UI.Input.Inking.Core {
+    runtimeclass CoreWetStrokeUpdateSource;
+}

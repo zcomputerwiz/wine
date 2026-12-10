@@ -33,6 +33,7 @@
 #define WIDL_using_Windows_UI
 #define WIDL_using_Windows_UI_Core
 #define WIDL_using_Windows_UI_Input_Inking
+#define WIDL_using_Windows_UI_Input_Inking_Core
 #include "windows.foundation.h"
 #include "windows.ui.input.inking.h"
 
@@ -444,6 +445,29 @@ static void test_InkStrokeContainer(void)
     IActivationFactory_Release( factory );
 }
 
+static void test_CoreWetStrokeUpdateSource(void)
+{
+    static const WCHAR *name = RuntimeClass_Windows_UI_Input_Inking_Core_CoreWetStrokeUpdateSource;
+    IActivationFactory *factory;
+    HSTRING str;
+    HRESULT hr;
+
+    hr = WindowsCreateString( name, wcslen( name ), &str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = RoGetActivationFactory( str, &IID_IActivationFactory, (void **)&factory );
+    WindowsDeleteString( str );
+    ok( hr == S_OK || broken( hr == REGDB_E_CLASSNOTREG ), "got hr %#lx.\n", hr );
+    if (hr == REGDB_E_CLASSNOTREG)
+    {
+        win_skip( "%s runtimeclass not registered, skipping tests.\n", wine_dbgstr_w( name ) );
+        return;
+    }
+    check_interface( factory, &IID_IUnknown, TRUE );
+    check_interface( factory, &IID_IInspectable, TRUE );
+    check_interface( factory, &IID_ICoreWetStrokeUpdateSourceStatics, TRUE );
+    IActivationFactory_Release( factory );
+}
+
 /* an event handler that is never called: there is no ink input */
 static HRESULT WINAPI handler_QueryInterface( ITypedEventHandler_InkPresenter_InkStrokesCollectedEventArgs *iface, REFIID iid, void **out )
 {
@@ -499,8 +523,11 @@ static void test_InkPresenter(void)
     IInkSynchronizer *synchronizer, *synchronizer2;
     IInkStrokeInput *stroke_input, *stroke_input2;
     InkHighContrastAdjustment high_contrast;
+    ICoreWetStrokeUpdateSourceStatics *wet_statics;
+    ICoreWetStrokeUpdateSource *wet, *wet2;
     IInkPresenter *presenter, *presenter2;
     IInkPresenter2 *presenter_2;
+    HSTRING str;
     IInkPresenter3 *presenter_3;
     InkInputRightDragAction right_drag;
     IVectorView_InkStroke *view;
@@ -728,6 +755,35 @@ static void test_InkPresenter(void)
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     ok( value == FALSE, "got %d.\n", value );
 
+    /* the wet strokes of a presenter: the same source each time */
+    hr = WindowsCreateString( RuntimeClass_Windows_UI_Input_Inking_Core_CoreWetStrokeUpdateSource,
+                              wcslen( RuntimeClass_Windows_UI_Input_Inking_Core_CoreWetStrokeUpdateSource ), &str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = RoGetActivationFactory( str, &IID_ICoreWetStrokeUpdateSourceStatics, (void **)&wet_statics );
+    WindowsDeleteString( str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = ICoreWetStrokeUpdateSourceStatics_Create( wet_statics, presenter, &wet );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = ICoreWetStrokeUpdateSourceStatics_Create( wet_statics, presenter, &wet2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( wet == wet2, "got different objects.\n" );
+    ICoreWetStrokeUpdateSource_Release( wet2 );
+    hr = ICoreWetStrokeUpdateSource_get_InkPresenter( wet, &presenter2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( presenter2 == presenter, "got another presenter.\n" );
+    IInkPresenter_Release( presenter2 );
+    hr = ICoreWetStrokeUpdateSource_add_WetStrokeStarting( wet, (void *)&handler, &token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = ICoreWetStrokeUpdateSource_remove_WetStrokeStarting( wet, token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = ICoreWetStrokeUpdateSource_remove_WetStrokeStarting( wet, token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ICoreWetStrokeUpdateSource_Release( wet );
+    /* Windows 11 crashes on a null presenter */
+    hr = ICoreWetStrokeUpdateSourceStatics_Create( wet_statics, NULL, &wet );
+    ok( hr == E_POINTER, "got hr %#lx.\n", hr );
+    ICoreWetStrokeUpdateSourceStatics_Release( wet_statics );
+
     /* the parts keep the presenter alive; the last release frees the handlers */
     IInkPresenter_Release( presenter );
     ok( handler_refs == 2, "got %ld references.\n", handler_refs );
@@ -748,6 +804,7 @@ START_TEST(inking)
 
     test_InkDrawingAttributes();
     test_InkStrokeContainer();
+    test_CoreWetStrokeUpdateSource();
     test_InkPresenter();
 
     RoUninitialize();

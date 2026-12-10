@@ -36,6 +36,7 @@
 #define WIDL_using_Windows_UI
 #define WIDL_using_Windows_UI_Core
 #define WIDL_using_Windows_UI_Input_Inking
+#define WIDL_using_Windows_UI_Input_Inking_Core
 #include "windows.foundation.h"
 #include "windows.ui.input.inking.h"
 
@@ -43,6 +44,7 @@
 
 extern IActivationFactory *drawing_attributes_factory;
 extern IActivationFactory *stroke_container_factory;
+extern IActivationFactory *wet_stroke_source_factory;
 
 HRESULT drawing_attributes_copy( IInkDrawingAttributes *src, IInkDrawingAttributes **out );
 HRESULT stroke_container_create( IInkStrokeContainer **out );

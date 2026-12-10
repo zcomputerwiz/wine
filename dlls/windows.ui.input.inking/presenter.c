@@ -41,6 +41,7 @@ struct presenter
     IInkInputConfiguration IInkInputConfiguration_iface;
     IInkInputConfiguration2 IInkInputConfiguration2_iface;
     IInkSynchronizer IInkSynchronizer_iface;
+    ICoreWetStrokeUpdateSource ICoreWetStrokeUpdateSource_iface;
     LONG ref;
 
     CRITICAL_SECTION cs;
@@ -70,6 +71,11 @@ struct presenter
     struct event_handlers pointer_moved;
     struct event_handlers pointer_released;
     struct event_handlers pointer_lost;
+    struct event_handlers wet_starting;
+    struct event_handlers wet_continuing;
+    struct event_handlers wet_stopping;
+    struct event_handlers wet_completed;
+    struct event_handlers wet_canceled;
 };
 
 static void presenter_destroy( struct presenter *impl )
@@ -87,6 +93,11 @@ static void presenter_destroy( struct presenter *impl )
     event_handlers_clear( &impl->pointer_moved );
     event_handlers_clear( &impl->pointer_released );
     event_handlers_clear( &impl->pointer_lost );
+    event_handlers_clear( &impl->wet_starting );
+    event_handlers_clear( &impl->wet_continuing );
+    event_handlers_clear( &impl->wet_stopping );
+    event_handlers_clear( &impl->wet_completed );
+    event_handlers_clear( &impl->wet_canceled );
     if (impl->container) IInkStrokeContainer_Release( impl->container );
     if (impl->attributes) IInkDrawingAttributes_Release( impl->attributes );
     impl->cs.DebugInfo->Spare[0] = 0;
@@ -700,6 +711,176 @@ static const struct IInkSynchronizerVtbl synchronizer_vtbl =
     synchronizer_EndDry,
 };
 
+/* CoreWetStrokeUpdateSource: a presenter's wet strokes, the same object for the same presenter; there are none */
+
+static HRESULT wet_other( ICoreWetStrokeUpdateSource *iface, REFIID iid, void **out ) { return E_NOINTERFACE; }
+
+DEFINE_PART( wet, ICoreWetStrokeUpdateSource, RuntimeClass_Windows_UI_Input_Inking_Core_CoreWetStrokeUpdateSource, NULL )
+DEFINE_EVENT( wet, ICoreWetStrokeUpdateSource, WetStrokeStarting, ITypedEventHandler_CoreWetStrokeUpdateSource_CoreWetStrokeUpdateEventArgs, wet_starting )
+DEFINE_EVENT( wet, ICoreWetStrokeUpdateSource, WetStrokeContinuing, ITypedEventHandler_CoreWetStrokeUpdateSource_CoreWetStrokeUpdateEventArgs, wet_continuing )
+DEFINE_EVENT( wet, ICoreWetStrokeUpdateSource, WetStrokeStopping, ITypedEventHandler_CoreWetStrokeUpdateSource_CoreWetStrokeUpdateEventArgs, wet_stopping )
+DEFINE_EVENT( wet, ICoreWetStrokeUpdateSource, WetStrokeCompleted, ITypedEventHandler_CoreWetStrokeUpdateSource_CoreWetStrokeUpdateEventArgs, wet_completed )
+DEFINE_EVENT( wet, ICoreWetStrokeUpdateSource, WetStrokeCanceled, ITypedEventHandler_CoreWetStrokeUpdateSource_CoreWetStrokeUpdateEventArgs, wet_canceled )
+
+static HRESULT WINAPI wet_get_InkPresenter( ICoreWetStrokeUpdateSource *iface, IInkPresenter **value )
+{
+    struct presenter *impl = impl_from_ICoreWetStrokeUpdateSource( iface );
+    TRACE( "iface %p, value %p.\n", iface, value );
+    IInkPresenter_AddRef( (*value = &impl->IInkPresenter_iface) );
+    return S_OK;
+}
+
+static const struct ICoreWetStrokeUpdateSourceVtbl wet_vtbl =
+{
+    wet_QueryInterface,
+    wet_AddRef,
+    wet_Release,
+    /* IInspectable methods */
+    wet_GetIids,
+    wet_GetRuntimeClassName,
+    wet_GetTrustLevel,
+    /* ICoreWetStrokeUpdateSource methods */
+    wet_add_WetStrokeStarting,
+    wet_remove_WetStrokeStarting,
+    wet_add_WetStrokeContinuing,
+    wet_remove_WetStrokeContinuing,
+    wet_add_WetStrokeStopping,
+    wet_remove_WetStrokeStopping,
+    wet_add_WetStrokeCompleted,
+    wet_remove_WetStrokeCompleted,
+    wet_add_WetStrokeCanceled,
+    wet_remove_WetStrokeCanceled,
+    wet_get_InkPresenter,
+};
+
+struct wet_statics
+{
+    IActivationFactory IActivationFactory_iface;
+    ICoreWetStrokeUpdateSourceStatics ICoreWetStrokeUpdateSourceStatics_iface;
+    LONG ref;
+};
+
+static inline struct wet_statics *impl_from_IActivationFactory( IActivationFactory *iface )
+{
+    return CONTAINING_RECORD( iface, struct wet_statics, IActivationFactory_iface );
+}
+
+static HRESULT WINAPI wet_factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
+{
+    struct wet_statics *impl = impl_from_IActivationFactory( iface );
+
+    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
+
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
+        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
+    {
+        IInspectable_AddRef( (*out = &impl->IActivationFactory_iface) );
+        return S_OK;
+    }
+    if (IsEqualGUID( iid, &IID_ICoreWetStrokeUpdateSourceStatics ))
+    {
+        IInspectable_AddRef( (*out = &impl->ICoreWetStrokeUpdateSourceStatics_iface) );
+        return S_OK;
+    }
+
+    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI wet_factory_AddRef( IActivationFactory *iface )
+{
+    struct wet_statics *impl = impl_from_IActivationFactory( iface );
+    return InterlockedIncrement( &impl->ref );
+}
+
+static ULONG WINAPI wet_factory_Release( IActivationFactory *iface )
+{
+    struct wet_statics *impl = impl_from_IActivationFactory( iface );
+    return InterlockedDecrement( &impl->ref );
+}
+
+static HRESULT WINAPI wet_factory_GetIids( IActivationFactory *iface, ULONG *iid_count, IID **iids )
+{
+    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI wet_factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *class_name )
+{
+    FIXME( "iface %p, class_name %p stub!\n", iface, class_name );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI wet_factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *trust_level )
+{
+    FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI wet_factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
+{
+    FIXME( "iface %p, instance %p: not activatable.\n", iface, instance );
+    return E_NOTIMPL;
+}
+
+static const struct IActivationFactoryVtbl wet_factory_vtbl =
+{
+    wet_factory_QueryInterface,
+    wet_factory_AddRef,
+    wet_factory_Release,
+    /* IInspectable methods */
+    wet_factory_GetIids,
+    wet_factory_GetRuntimeClassName,
+    wet_factory_GetTrustLevel,
+    /* IActivationFactory methods */
+    wet_factory_ActivateInstance,
+};
+
+DEFINE_IINSPECTABLE( wet_statics, ICoreWetStrokeUpdateSourceStatics, struct wet_statics, IActivationFactory_iface )
+
+/* only Wine's presenters have wet strokes (Windows 11 crashes on a null presenter) */
+static HRESULT WINAPI wet_statics_Create( ICoreWetStrokeUpdateSourceStatics *iface, IInkPresenter *ink_presenter,
+                                          ICoreWetStrokeUpdateSource **source )
+{
+    struct presenter *impl;
+
+    TRACE( "iface %p, ink_presenter %p, source %p.\n", iface, ink_presenter, source );
+
+    if (!ink_presenter || !source) return E_POINTER;
+    if (ink_presenter->lpVtbl != &presenter_vtbl)
+    {
+        FIXME( "presenter %p is not Wine's.\n", ink_presenter );
+        *source = NULL;
+        return E_INVALIDARG;
+    }
+    impl = impl_from_IInkPresenter( ink_presenter );
+    ICoreWetStrokeUpdateSource_AddRef( (*source = &impl->ICoreWetStrokeUpdateSource_iface) );
+    return S_OK;
+}
+
+static const struct ICoreWetStrokeUpdateSourceStaticsVtbl wet_statics_vtbl =
+{
+    wet_statics_QueryInterface,
+    wet_statics_AddRef,
+    wet_statics_Release,
+    /* IInspectable methods */
+    wet_statics_GetIids,
+    wet_statics_GetRuntimeClassName,
+    wet_statics_GetTrustLevel,
+    /* ICoreWetStrokeUpdateSourceStatics methods */
+    wet_statics_Create,
+};
+
+static struct wet_statics wet_statics =
+{
+    {&wet_factory_vtbl},
+    {&wet_statics_vtbl},
+    1,
+};
+
+IActivationFactory *wet_stroke_source_factory = &wet_statics.IActivationFactory_iface;
+
 /* the presenter of a new InkCanvas: input enabled for pens, inking, the default drawing attributes, an empty container */
 HRESULT WINAPI WineInkCreatePresenter( IInkPresenter **out )
 {
@@ -720,6 +901,7 @@ HRESULT WINAPI WineInkCreatePresenter( IInkPresenter **out )
     impl->IInkInputConfiguration_iface.lpVtbl = &input_config_vtbl;
     impl->IInkInputConfiguration2_iface.lpVtbl = &input_config2_vtbl;
     impl->IInkSynchronizer_iface.lpVtbl = &synchronizer_vtbl;
+    impl->ICoreWetStrokeUpdateSource_iface.lpVtbl = &wet_vtbl;
     impl->ref = 1;
     InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
     impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": presenter.cs");
@@ -745,6 +927,11 @@ HRESULT WINAPI WineInkCreatePresenter( IInkPresenter **out )
     event_handlers_init( &impl->pointer_moved );
     event_handlers_init( &impl->pointer_released );
     event_handlers_init( &impl->pointer_lost );
+    event_handlers_init( &impl->wet_starting );
+    event_handlers_init( &impl->wet_continuing );
+    event_handlers_init( &impl->wet_stopping );
+    event_handlers_init( &impl->wet_completed );
+    event_handlers_init( &impl->wet_canceled );
 
     if (FAILED(hr = stroke_container_create( &impl->container )) ||
         FAILED(hr = IActivationFactory_ActivateInstance( drawing_attributes_factory, (IInspectable **)&impl->attributes )))
