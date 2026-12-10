@@ -116,6 +116,18 @@ static BOOL CALLBACK start_component( INIT_ONCE *once, void *param, void **conte
     return TRUE;
 }
 
+/***********************************************************************
+ *           __wine_xaml_start_component   (windows.ui.xaml.@)
+ *
+ * Start the component now. kernelbase calls this on the main thread of a package on the system XAML, before the
+ * entry point and outside the loader lock: started from a DllMain (a package DLL's static initializers creating a
+ * XAML object), the .NET runtime's new threads would wait for the loader lock that DllMain holds (BNPAD-23).
+ */
+void WINAPI __wine_xaml_start_component(void)
+{
+    InitOnceExecuteOnce( &start_once, start_component, NULL, NULL );
+}
+
 HRESULT component_get_activation_factory( HSTRING classid, IActivationFactory **factory )
 {
     HRESULT hr;

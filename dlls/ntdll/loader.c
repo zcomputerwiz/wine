@@ -4442,6 +4442,20 @@ static void release_address_space(void)
 #endif
 }
 
+/* kernelbase's start of a packaged process, on the main thread once the DLLs are attached and the loader lock is
+ * released (it starts the XAML runtime for a package on the system XAML; BNPAD-23); nothing without kernelbase */
+static void call_package_process_start(void)
+{
+    UNICODE_STRING name = RTL_CONSTANT_STRING( L"kernelbase.dll" );
+    ANSI_STRING function = RTL_CONSTANT_STRING( "__wine_package_process_start" );
+    void (WINAPI *start)(void);
+    HMODULE module;
+
+    if (LdrGetDllHandle( NULL, 0, &name, &module )) return;
+    if (LdrGetProcedureAddress( module, &function, 0, (void **)&start )) return;
+    start();
+}
+
 /******************************************************************
  *		loader_init
  *
@@ -4451,6 +4465,7 @@ static void release_address_space(void)
 void loader_init( CONTEXT *context, void **entry )
 {
     static int attach_done;
+    BOOL first = FALSE;
     NTSTATUS status;
     ULONG_PTR cookie, port = 0;
     WINE_MODREF *wm;
@@ -4590,6 +4605,7 @@ void loader_init( CONTEXT *context, void **entry )
 
         NtQueryInformationProcess( GetCurrentProcess(), ProcessDebugPort, &port, sizeof(port), NULL );
         if (port) process_breakpoint();
+        first = TRUE;
     }
     else
     {
@@ -4600,6 +4616,7 @@ void loader_init( CONTEXT *context, void **entry )
     }
 
     RtlLeaveCriticalSection( &loader_section );
+    if (first) call_package_process_start();
 }
 
 

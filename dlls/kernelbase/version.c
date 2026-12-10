@@ -2790,3 +2790,57 @@ LONG WINAPI GetCurrentPackageInfo( const UINT32 flags, UINT32 *buffer_size, BYTE
     pkg_free( rec );
     return err;
 }
+
+/* a direct dependency of the current package is a WinUI 2 framework (Microsoft.UI.Xaml.2.x), which runs on the
+ * system XAML */
+static BOOL package_uses_system_xaml(void)
+{
+    static const WCHAR prefix[] = L"Microsoft.UI.Xaml.2.";
+    const PACKAGE_INFO *info;
+    UINT32 size = 0, count = 0, i;
+    BOOL found = FALSE;
+    BYTE *buffer;
+
+    if (GetCurrentPackageInfo( PACKAGE_FILTER_DIRECT, &size, NULL, &count ) != ERROR_INSUFFICIENT_BUFFER) return FALSE;
+    if (!(buffer = HeapAlloc( GetProcessHeap(), 0, size ))) return FALSE;
+    if (!GetCurrentPackageInfo( PACKAGE_FILTER_DIRECT, &size, buffer, &count ))
+    {
+        info = (const PACKAGE_INFO *)buffer;
+        for (i = 0; i < count && !found; i++)
+            found = info[i].packageFamilyName &&
+                    !wcsnicmp( info[i].packageFamilyName, prefix, ARRAY_SIZE(prefix) - 1 );
+    }
+    HeapFree( GetProcessHeap(), 0, buffer );
+    return found;
+}
+
+/***********************************************************************
+ *         __wine_package_process_start   (kernelbase.@)
+ *
+ * Called by ntdll on the main thread once the process's DLLs are attached and the loader lock is released, before
+ * the entry point. A package on the system XAML gets the XAML component started here: windows.ui.xaml starts the
+ * component's .NET runtime, whose new threads need the loader lock for their thread attach, so starting it from a
+ * DllMain (a package DLL's static initializers creating a XAML object) would deadlock (BNPAD-23). Any other process,
+ * and any process when no component is installed, returns at once.
+ */
+void WINAPI __wine_package_process_start(void)
+{
+    void (WINAPI *start)(void);
+    UINT32 len = 0;
+    HMODULE module;
+
+    if (GetCurrentPackageFullName( &len, NULL ) != ERROR_INSUFFICIENT_BUFFER) return;
+    if (!package_uses_system_xaml()) return;
+    if (RegGetValueW( HKEY_LOCAL_MACHINE, L"Software\\Wine\\Xaml", L"ComponentPath", RRF_RT_REG_SZ, NULL, NULL, NULL ))
+    {
+        TRACE( "no XAML component installed\n" );
+        return;
+    }
+    if (!(module = LoadLibraryW( L"windows.ui.xaml.dll" ))) return;
+    if ((start = (void *)GetProcAddress( module, "__wine_xaml_start_component" )))
+    {
+        TRACE( "starting the XAML component\n" );
+        start();
+        TRACE( "XAML component started\n" );
+    }
+}
