@@ -750,6 +750,7 @@ void wined3d_context_gl_apply_fbo_state_explicit(struct wined3d_context_gl *cont
 void wined3d_context_gl_bind_bo(struct wined3d_context_gl *context_gl, GLenum binding, GLuint name);
 void wined3d_context_gl_bind_dummy_textures(const struct wined3d_context_gl *context_gl);
 void wined3d_context_gl_bind_texture(struct wined3d_context_gl *context_gl, GLenum target, GLuint name);
+void wined3d_context_gl_unload_numbered_arrays(struct wined3d_context_gl *context_gl);
 void wined3d_context_gl_check_fbo_status(const struct wined3d_context_gl *context_gl, GLenum target);
 void wined3d_context_gl_copy_bo_address(struct wined3d_context_gl *context_gl,
         const struct wined3d_bo_address *dst, const struct wined3d_bo_address *src,
@@ -883,7 +884,13 @@ struct wined3d_device_gl
 
     HWND backup_wnd;
     HDC backup_dc;
+
+    /* DirectComposition GPU scene route (D-GPU 1a): one program per number of content layers, ~0u when it failed */
+#define WINED3D_DCOMP_GPU_MAX_LAYERS 8
+    GLuint dcomp_scene_programs[WINED3D_DCOMP_GPU_MAX_LAYERS + 1];
 };
+
+void wined3d_device_gl_destroy_dcomp_programs(struct wined3d_device_gl *device_gl, struct wined3d_context_gl *context_gl);
 
 static inline struct wined3d_device_gl *wined3d_device_gl(struct wined3d_device *device)
 {

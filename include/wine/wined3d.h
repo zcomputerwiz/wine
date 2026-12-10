@@ -2992,7 +2992,21 @@ struct wined3d_dcomp_stats
     /* command-stream drains on the scene publication paths (allocation, resize, WINE_DCOMP_DRAIN=1), and waits for
      * the CS to take a queued scene when the swap chain had too many in flight */
     UINT64 scene_drains, scene_waits;
+    /* GPU scene route (D-GPU 1a): scenes it turned down, and the reason for the last one (WINED3D_DCOMP_GPU_*) */
+    UINT64 gpu_scene_fallbacks;
+    UINT32 gpu_scene_reason, reserved;
 };
+#define WINED3D_DCOMP_GPU_OK        0
+#define WINED3D_DCOMP_GPU_DISABLED  1   /* WINE_DCOMP_GPU=0 */
+#define WINED3D_DCOMP_GPU_RENDERER  2   /* not GL, or no GLSL 1.30 */
+#define WINED3D_DCOMP_GPU_TRANSFORM 3   /* not a whole-pixel translation */
+#define WINED3D_DCOMP_GPU_CLIP      4
+#define WINED3D_DCOMP_GPU_GROUP     5   /* an isolated (LAYER) group of several layers below opacity 1 */
+#define WINED3D_DCOMP_GPU_LAYERS    6   /* more content layers than the route takes */
+#define WINED3D_DCOMP_GPU_FRAME     7   /* a frame not on the GPU, or of another format */
+#define WINED3D_DCOMP_GPU_PROGRAM   8   /* the program is not compiled yet */
+#define WINED3D_DCOMP_GPU_WINDOW    9   /* a layered window */
+#define WINED3D_DCOMP_GPU_EMPTY     10  /* no content */
 void __cdecl wined3d_swapchain_get_dcomp_stats(struct wined3d_swapchain *swapchain,
         struct wined3d_dcomp_stats *stats);
 
