@@ -1,0 +1,7 @@
+MODULE  = windows.ui.input.inking.dll
+IMPORTS = combase
+
+SOURCES = \
+	classes.idl \
+	drawing.c \
+	main.c

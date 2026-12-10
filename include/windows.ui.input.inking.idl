@@ -1,0 +1,211 @@
+/*
+ * Copyright (C) 2026 WineExplorer contributors
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+ */
+
+#ifdef __WIDL__
+#pragma winrt ns_prefix
+#endif
+
+import "inspectable.idl";
+import "asyncinfo.idl";
+import "eventtoken.idl";
+import "windowscontracts.idl";
+import "windows.foundation.idl";
+import "windows.foundation.numerics.idl";
+import "windows.ui.idl";
+
+namespace Windows.UI.Input.Inking {
+    typedef enum InkDrawingAttributesKind InkDrawingAttributesKind;
+    typedef enum PenTipShape PenTipShape;
+
+    interface IInkDrawingAttributes;
+    interface IInkDrawingAttributes2;
+    interface IInkDrawingAttributes3;
+    interface IInkDrawingAttributes4;
+    interface IInkDrawingAttributes5;
+    interface IInkDrawingAttributesPencilProperties;
+    interface IInkDrawingAttributesStatics;
+    interface IInkModelerAttributes;
+    interface IInkModelerAttributes2;
+
+    runtimeclass InkDrawingAttributes;
+    runtimeclass InkDrawingAttributesPencilProperties;
+    runtimeclass InkModelerAttributes;
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0)
+    ]
+    enum InkDrawingAttributesKind
+    {
+        Default = 0,
+        Pencil  = 1
+    };
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0)
+    ]
+    enum PenTipShape
+    {
+        Circle    = 0,
+        Rectangle = 1
+    };
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.UI.Input.Inking.InkDrawingAttributes),
+        uuid(97a2176c-6774-48ad-84f0-48f5a9be74f9)
+    ]
+    interface IInkDrawingAttributes : IInspectable
+    {
+        [propget] HRESULT Color([out, retval] Windows.UI.Color *value);
+        [propput] HRESULT Color([in] Windows.UI.Color value);
+        [propget] HRESULT PenTip([out, retval] Windows.UI.Input.Inking.PenTipShape *value);
+        [propput] HRESULT PenTip([in] Windows.UI.Input.Inking.PenTipShape value);
+        [propget] HRESULT Size([out, retval] Windows.Foundation.Size *value);
+        [propput] HRESULT Size([in] Windows.Foundation.Size value);
+        [propget] HRESULT IgnorePressure([out, retval] boolean *value);
+        [propput] HRESULT IgnorePressure([in] boolean value);
+        [propget] HRESULT FitToCurve([out, retval] boolean *value);
+        [propput] HRESULT FitToCurve([in] boolean value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.UI.Input.Inking.InkDrawingAttributes),
+        uuid(7cab6508-8ec4-42fd-a5a5-e4b7d1d5316d)
+    ]
+    interface IInkDrawingAttributes2 : IInspectable
+    {
+        [propget] HRESULT PenTipTransform([out, retval] Windows.Foundation.Numerics.Matrix3x2 *value);
+        [propput] HRESULT PenTipTransform([in] Windows.Foundation.Numerics.Matrix3x2 value);
+        [propget] HRESULT DrawAsHighlighter([out, retval] boolean *value);
+        [propput] HRESULT DrawAsHighlighter([in] boolean value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.UI.Input.Inking.InkDrawingAttributes),
+        uuid(72020002-7d5b-4690-8af4-e664cbe2b74f)
+    ]
+    interface IInkDrawingAttributes3 : IInspectable
+    {
+        [propget] HRESULT Kind([out, retval] Windows.UI.Input.Inking.InkDrawingAttributesKind *value);
+        [propget] HRESULT PencilProperties([out, retval] Windows.UI.Input.Inking.InkDrawingAttributesPencilProperties **value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 4.0),
+        exclusiveto(Windows.UI.Input.Inking.InkDrawingAttributes),
+        uuid(ef65dc25-9f19-456d-91a3-bc3a3d91c5fb)
+    ]
+    interface IInkDrawingAttributes4 : IInspectable
+    {
+        [propget] HRESULT IgnoreTilt([out, retval] boolean *value);
+        [propput] HRESULT IgnoreTilt([in] boolean value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 6.0),
+        exclusiveto(Windows.UI.Input.Inking.InkDrawingAttributes),
+        uuid(d11aa0bb-0775-4852-ae64-41143a7ae6c9)
+    ]
+    interface IInkDrawingAttributes5 : IInspectable
+    {
+        [propget] HRESULT ModelerAttributes([out, retval] Windows.UI.Input.Inking.InkModelerAttributes **value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.UI.Input.Inking.InkDrawingAttributesPencilProperties),
+        uuid(4f2534cb-2d86-41bb-b0e8-e4c2a0253c52)
+    ]
+    interface IInkDrawingAttributesPencilProperties : IInspectable
+    {
+        [propget] HRESULT Opacity([out, retval] DOUBLE *value);
+        [propput] HRESULT Opacity([in] DOUBLE value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.UI.Input.Inking.InkDrawingAttributes),
+        uuid(f731e03f-1a65-4862-96cb-6e1665e17f6d)
+    ]
+    interface IInkDrawingAttributesStatics : IInspectable
+    {
+        HRESULT CreateForPencil([out, retval] Windows.UI.Input.Inking.InkDrawingAttributes **result);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 6.0),
+        exclusiveto(Windows.UI.Input.Inking.InkModelerAttributes),
+        uuid(bad31f27-0cd9-4bfd-b6f3-9e03ba8d7454)
+    ]
+    interface IInkModelerAttributes : IInspectable
+    {
+        [propget] HRESULT PredictionTime([out, retval] Windows.Foundation.TimeSpan *value);
+        [propput] HRESULT PredictionTime([in] Windows.Foundation.TimeSpan value);
+        [propget] HRESULT ScalingFactor([out, retval] FLOAT *value);
+        [propput] HRESULT ScalingFactor([in] FLOAT value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 10.0),
+        exclusiveto(Windows.UI.Input.Inking.InkModelerAttributes),
+        uuid(86d1d09a-4ef8-5e25-b7bc-b65424f16bb3)
+    ]
+    interface IInkModelerAttributes2 : IInspectable
+    {
+        [propget] HRESULT UseVelocityBasedPressure([out, retval] boolean *value);
+        [propput] HRESULT UseVelocityBasedPressure([in] boolean value);
+    }
+
+    [
+        activatable(Windows.Foundation.UniversalApiContract, 1.0),
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile),
+        static(Windows.UI.Input.Inking.IInkDrawingAttributesStatics, Windows.Foundation.UniversalApiContract, 3.0),
+        threading(both)
+    ]
+    runtimeclass InkDrawingAttributes
+    {
+        [default] interface Windows.UI.Input.Inking.IInkDrawingAttributes;
+        [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.UI.Input.Inking.IInkDrawingAttributes2;
+        [contract(Windows.Foundation.UniversalApiContract, 3.0)] interface Windows.UI.Input.Inking.IInkDrawingAttributes3;
+        [contract(Windows.Foundation.UniversalApiContract, 4.0)] interface Windows.UI.Input.Inking.IInkDrawingAttributes4;
+        [contract(Windows.Foundation.UniversalApiContract, 6.0)] interface Windows.UI.Input.Inking.IInkDrawingAttributes5;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        marshaling_behavior(agile),
+        threading(both)
+    ]
+    runtimeclass InkDrawingAttributesPencilProperties
+    {
+        [default] interface Windows.UI.Input.Inking.IInkDrawingAttributesPencilProperties;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 6.0),
+        marshaling_behavior(agile)
+    ]
+    runtimeclass InkModelerAttributes
+    {
+        [default] interface Windows.UI.Input.Inking.IInkModelerAttributes;
+        [contract(Windows.Foundation.UniversalApiContract, 10.0)] interface Windows.UI.Input.Inking.IInkModelerAttributes2;
+    }
+}
