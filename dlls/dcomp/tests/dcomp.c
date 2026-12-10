@@ -1646,6 +1646,186 @@ static void test_surface_composition(void)
     DestroyWindow(hwnd);
 }
 
+static ID3D11Device *create_d3d11_device(void);
+static void commit_and_wait(IDCompositionDesktopDevice *device);
+
+/* FNV-1a of the window's client area as shown on the screen, once two reads 50 ms apart agree */
+static UINT64 screen_hash(HWND hwnd, unsigned int size, unsigned int *distinct)
+{
+    BITMAPINFO info = {{sizeof(BITMAPINFOHEADER), size, -(int)size, 1, 32, BI_RGB}};
+    UINT64 hash = 0, last = 1;
+    DWORD start = GetTickCount();
+    HDC screen, memory;
+    HBITMAP bitmap;
+    DWORD *bits;
+    POINT point = {0, 0};
+    unsigned int i, j;
+
+    ClientToScreen(hwnd, &point);
+    screen = GetDC(NULL);
+    memory = CreateCompatibleDC(screen);
+    bitmap = CreateDIBSection(memory, &info, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+    SelectObject(memory, bitmap);
+    while (GetTickCount() - start < 3000)
+    {
+        BitBlt(memory, 0, 0, size, size, screen, point.x, point.y, SRCCOPY);
+        GdiFlush();
+        hash = 0xcbf29ce484222325ull;
+        for (i = 0; i < size * size; ++i)
+            hash = (hash ^ (bits[i] & 0xffffff)) * 0x100000001b3ull;
+        if (hash == last) break;
+        last = hash;
+        Sleep(50);
+    }
+    /* colours that are neither the window's nor the surface's: the antialiased edge */
+    *distinct = 0;
+    for (i = 0; i < size * size; ++i)
+    {
+        DWORD c = bits[i] & 0xffffff;
+        for (j = 0; j < i && j < 4096; ++j) if ((bits[j] & 0xffffff) == c) break;
+        if (j == i || j == 4096) ++*distinct;
+        if (*distinct > 16) break;
+    }
+    DeleteDC(memory);
+    DeleteObject(bitmap);
+    ReleaseDC(NULL, screen);
+    return hash;
+}
+
+/* A rotated soft-border visual clipped by a rounded rectangle, composed on the CPU (WineExplorer's F): its pixels
+ * must not depend on WINE_DCOMP_CPU_FAST. The child process composes the same scene with F off and writes its hash. */
+static UINT64 compose_rotated_soft_clip(unsigned int *distinct)
+{
+    static const unsigned int window_size = 200, surface_size = 120;
+    IDCompositionSurfaceFactory *surface_factory;
+    IDCompositionDesktopDevice *desktop_device;
+    IDCompositionRotateTransform *rotate;
+    IDCompositionRectangleClip *clip;
+    IDCompositionSurface *surface;
+    IDCompositionVisual2 *visual;
+    IDCompositionTarget *target;
+    ID3D11Device *d3d11_device;
+    UINT64 hash = 0;
+    HRESULT hr;
+    HWND hwnd;
+
+    *distinct = 0;
+    hwnd = CreateWindowExW(WS_EX_TOPMOST, L"static", L"dcomp_cpu_fast", WS_POPUP | WS_VISIBLE,
+            0, 0, window_size, window_size, NULL, NULL, NULL, NULL);
+    ok(hwnd != NULL, "Failed to create window.\n");
+    if (!(d3d11_device = create_d3d11_device()))
+    {
+        skip("No D3D11 device.\n");
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    hr = pDCompositionCreateDevice2((IUnknown *)d3d11_device, &IID_IDCompositionDesktopDevice, (void **)&desktop_device);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionDesktopDevice_CreateTargetForHwnd(desktop_device, hwnd, TRUE, &target);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionDesktopDevice_CreateVisual(desktop_device, &visual);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionDesktopDevice_CreateSurfaceFactory(desktop_device, (IUnknown *)d3d11_device, &surface_factory);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionSurfaceFactory_CreateSurface(surface_factory, surface_size, surface_size,
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &surface);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    render_surface_color(d3d11_device, surface, 0.0f, 0.5f, 1.0f);
+
+    hr = IDCompositionDesktopDevice_CreateRotateTransform(desktop_device, &rotate);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    IDCompositionRotateTransform_SetAngle(rotate, 27.0f);
+    IDCompositionRotateTransform_SetCenterX(rotate, 60.0f);
+    IDCompositionRotateTransform_SetCenterY(rotate, 60.0f);
+    hr = IDCompositionDesktopDevice_CreateRectangleClip(desktop_device, &clip);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    IDCompositionRectangleClip_SetLeft(clip, 10.0f);
+    IDCompositionRectangleClip_SetTop(clip, 8.0f);
+    IDCompositionRectangleClip_SetRight(clip, 112.5f);
+    IDCompositionRectangleClip_SetBottom(clip, 104.25f);
+    IDCompositionRectangleClip_SetTopLeftRadiusX(clip, 12.0f);
+    IDCompositionRectangleClip_SetTopLeftRadiusY(clip, 12.0f);
+    IDCompositionRectangleClip_SetBottomRightRadiusX(clip, 20.0f);
+    IDCompositionRectangleClip_SetBottomRightRadiusY(clip, 9.0f);
+
+    IDCompositionVisual2_SetContent(visual, (IUnknown *)surface);
+    IDCompositionVisual2_SetOffsetX(visual, 40.0f);
+    IDCompositionVisual2_SetOffsetY(visual, 35.0f);
+    IDCompositionVisual2_SetTransform_1(visual, (IDCompositionTransform *)rotate);
+    IDCompositionVisual2_SetClip_1(visual, (IDCompositionClip *)clip);
+    hr = IDCompositionVisual2_SetBorderMode(visual, DCOMPOSITION_BORDER_MODE_SOFT);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    IDCompositionTarget_SetRoot(target, (IDCompositionVisual *)visual);
+    commit_and_wait(desktop_device);
+    hash = screen_hash(hwnd, window_size, distinct);
+
+    IDCompositionTarget_SetRoot(target, NULL);
+    commit_and_wait(desktop_device);
+    IDCompositionVisual2_Release(visual);
+    IDCompositionRectangleClip_Release(clip);
+    IDCompositionRotateTransform_Release(rotate);
+    IDCompositionSurface_Release(surface);
+    IDCompositionSurfaceFactory_Release(surface_factory);
+    IDCompositionTarget_Release(target);
+    IDCompositionDesktopDevice_Release(desktop_device);
+    ID3D11Device_Release(d3d11_device);
+    DestroyWindow(hwnd);
+    return hash;
+}
+
+static void test_cpu_composition_fast(void)
+{
+    char path[MAX_PATH], file[MAX_PATH], cmdline[3 * MAX_PATH];
+    PROCESS_INFORMATION pi;
+    STARTUPINFOA si = {sizeof(si)};
+    UINT64 hash, child_hash = 0;
+    unsigned int distinct;
+    char **argv;
+    HANDLE h;
+    DWORD read;
+
+    if (strcmp(winetest_platform, "wine"))
+    {
+        skip("WINE_DCOMP_CPU_FAST is Wine's.\n");
+        return;
+    }
+    hash = compose_rotated_soft_clip(&distinct);
+    if (!hash) return;
+    ok(distinct > 2, "Got %u distinct colours: the edge is not antialiased.\n", distinct);
+
+    winetest_get_mainargs(&argv);
+    GetTempPathA(MAX_PATH, path);
+    GetTempFileNameA(path, "dcf", 0, file);
+    sprintf(cmdline, "\"%s\" dcomp cpu_fast_child \"%s\"", argv[0], file);
+    SetEnvironmentVariableA("WINE_DCOMP_CPU_FAST", "0");
+    ok(CreateProcessA(NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), "CreateProcess failed.\n");
+    SetEnvironmentVariableA("WINE_DCOMP_CPU_FAST", NULL);
+    wait_child_process(&pi);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    h = CreateFileA(file, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    ok(h != INVALID_HANDLE_VALUE, "No result from the child.\n");
+    if (h != INVALID_HANDLE_VALUE)
+    {
+        ReadFile(h, &child_hash, sizeof(child_hash), &read, NULL);
+        CloseHandle(h);
+    }
+    DeleteFileA(file);
+    ok(hash == child_hash, "F on and off composed different pixels: %#I64x, %#I64x.\n", hash, child_hash);
+}
+
+static void cpu_fast_child(const char *file)
+{
+    unsigned int distinct;
+    UINT64 hash = compose_rotated_soft_clip(&distinct);
+    DWORD written;
+    HANDLE h;
+
+    h = CreateFileA(file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    WriteFile(h, &hash, sizeof(hash), &written, NULL);
+    CloseHandle(h);
+}
+
 static ID3D11Device *create_d3d11_device(void)
 {
     ID3D11Device *device = NULL;
@@ -4504,6 +4684,15 @@ START_TEST(dcomp)
     pDCompositionCreateDevice2 = (void *)GetProcAddress(module, "DCompositionCreateDevice2");
     pDCompositionCreateDevice3 = (void *)GetProcAddress(module, "DCompositionCreateDevice3");
 
+    {
+        char **argv;
+        if (winetest_get_mainargs(&argv) >= 4 && !strcmp(argv[2], "cpu_fast_child"))
+        {
+            cpu_fast_child(argv[3]);
+            return;
+        }
+    }
+
     if (!pDCompositionCreateDevice)
     {
         win_skip("DCompositionCreateDevice() is unavailable.\n");
@@ -4524,6 +4713,7 @@ START_TEST(dcomp)
     test_surface_suspend_scroll_virtual();
     test_surface_composition();
     test_surface_snapshots();
+    test_cpu_composition_fast();
     test_visual3();
     test_surface_partial_clear();
     test_shared_visual_portal();
