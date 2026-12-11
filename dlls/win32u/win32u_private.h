@@ -68,7 +68,6 @@ extern LRESULT default_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
                                     BOOL ansi );
 extern LRESULT desktop_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, BOOL ansi );
 extern void draw_menu_button( HWND hwnd, HDC dc, RECT *r, enum NONCLIENT_BUTTON_TYPE, BOOL down, BOOL grayed );
-extern void drop_theme_frame_region( HWND hwnd );
 extern BOOL draw_frame_menu( HDC dc, RECT *r, UINT flags );
 extern BOOL draw_nc_sys_button( HWND hwnd, HDC hdc, BOOL down );
 extern BOOL draw_rect_edge( HDC hdc, RECT *rc, UINT uType, UINT uFlags, UINT width );
@@ -312,6 +311,7 @@ extern BOOL is_service_process(void);
 /* window.c */
 struct tagWND;
 extern BOOL client_to_screen( HWND hwnd, POINT *pt );
+extern void drop_theme_frame_region( HWND hwnd );
 extern void destroy_thread_windows(void);
 extern LRESULT destroy_window( HWND hwnd );
 extern BOOL get_client_rect( HWND hwnd, RECT *rect, UINT dpi );
