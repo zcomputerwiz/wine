@@ -4166,6 +4166,7 @@ struct wined3d_swapchain
      * layers without references, and own references to the composite texture and background. */
     struct wined3d_dcomp_target_scene app_scene;
     BOOL app_has_scene;
+    BOOL app_layered;           /* the published scene's target was layered when it was published */
     struct wined3d_texture *app_surface;
     struct wined3d_dcomp_background *app_background;
     /* Scene updates queued to the CS or retired by it and not yet collected; the CS appends retired ones under the

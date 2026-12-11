@@ -650,8 +650,9 @@ static HRESULT dcomp_surface_layer_frame(struct d3d11_swapchain *swapchain, IWin
     return S_OK;
 }
 
-static HRESULT dcomp_binding_target_scene(IWineDCompSwapChain *iface,
-        HWND target, const void *scene, BOOL prepare)
+/* The layers are translated, and every composition surface read back, once, here; activation publishes the snapshot
+ * WineD3D saved. */
+static HRESULT STDMETHODCALLTYPE dcomp_binding_prepare_scene(IWineDCompSwapChain *iface, const void *scene)
 {
     struct d3d11_swapchain *swapchain = impl_from_IWineDCompSwapChain(iface);
     const struct wine_dcomp_target_scene *dcomp_scene = (const struct wine_dcomp_target_scene *)scene;
@@ -659,37 +660,21 @@ static HRESULT dcomp_binding_target_scene(IWineDCompSwapChain *iface,
     unsigned int i;
     HRESULT hr = S_OK;
 
-    if (dcomp_scene && (dcomp_scene->layer_count > WINED3D_DCOMP_MAX_LAYERS
-            || dcomp_scene->target_hwnd != target)) return E_INVALIDARG;
+    if (dcomp_scene && dcomp_scene->layer_count > WINED3D_DCOMP_MAX_LAYERS) return E_INVALIDARG;
 
     AcquireSRWLockExclusive(&dcomp_binding_lock);
-    if (!target || !dcomp_scene)
+    if (!dcomp_scene || !dcomp_scene->target_hwnd)
     {
-        if (prepare)
-        {
-            hr = wined3d_swapchain_set_target_scene(swapchain->wined3d_swapchain, NULL, TRUE);
-            ReleaseSRWLockExclusive(&dcomp_binding_lock);
-            return hr;
-        }
-        /* WineD3D restores the current application underlay while revoking
-         * this scene, without consuming another transaction's prepared scene. */
-        if (swapchain->target_hwnd) dcomp_remove_repaint_sink(swapchain->target_hwnd, swapchain->sink_wnd);
-        hr = wined3d_swapchain_set_target_scene(swapchain->wined3d_swapchain, NULL, FALSE);
-        dcomp_swapchain_clear_target(swapchain);
-        dcomp_surface_frames_trim(swapchain, FALSE);
+        hr = wined3d_swapchain_prepare_target_scene(swapchain->wined3d_swapchain, NULL);
         ReleaseSRWLockExclusive(&dcomp_binding_lock);
         return hr;
     }
 
     memset(&wined3d_scene, 0, sizeof(wined3d_scene));
-    wined3d_scene.target_hwnd = target;
+    wined3d_scene.target_hwnd = dcomp_scene->target_hwnd;
     wined3d_scene.layer_count = dcomp_scene->layer_count;
 
-    /* The layers are translated, and every composition surface read back, once, when the scene is prepared.
-     * Activation takes the snapshot WineD3D saved then and ignores the content of the scene it is given (it needs
-     * it to be non-NULL), so converting the layers again would read every surface back a second time and add a
-     * second way for the publication to fail. */
-    for (i = 0; prepare && i < dcomp_scene->layer_count; ++i)
+    for (i = 0; i < dcomp_scene->layer_count; ++i)
     {
         const struct wine_dcomp_layer_desc *src_layer = &dcomp_scene->layers[i];
         struct wined3d_dcomp_layer *dst_layer = &wined3d_scene.layers[i];
@@ -767,15 +752,28 @@ static HRESULT dcomp_binding_target_scene(IWineDCompSwapChain *iface,
     }
 
     if (SUCCEEDED(hr))
-        hr = wined3d_swapchain_set_target_scene(swapchain->wined3d_swapchain, &wined3d_scene, prepare);
+        hr = wined3d_swapchain_prepare_target_scene(swapchain->wined3d_swapchain, &wined3d_scene);
     /* only the surfaces of the scene just prepared keep their frames (at most two each) */
-    if (prepare && SUCCEEDED(hr)) dcomp_surface_frames_trim(swapchain, TRUE);
+    if (SUCCEEDED(hr)) dcomp_surface_frames_trim(swapchain, TRUE);
     /* WineD3D took its own references on the surface frames. */
     for (i = 0; i < dcomp_scene->layer_count; ++i)
         if (wined3d_scene.layers[i].frame) wined3d_dcomp_frame_release(wined3d_scene.layers[i].frame);
-    if (SUCCEEDED(hr) && !prepare)
+
+    ReleaseSRWLockExclusive(&dcomp_binding_lock);
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE dcomp_binding_activate_scene(IWineDCompSwapChain *iface, HWND target)
+{
+    struct d3d11_swapchain *swapchain = impl_from_IWineDCompSwapChain(iface);
+    RECT empty = {0};
+    HRESULT hr;
+
+    if (!target) return E_INVALIDARG;
+
+    AcquireSRWLockExclusive(&dcomp_binding_lock);
+    if (SUCCEEDED(hr = wined3d_swapchain_activate_target_scene(swapchain->wined3d_swapchain)))
     {
-        RECT empty = {0};
         if (swapchain->target_hwnd && swapchain->target_hwnd != target)
             dcomp_remove_repaint_sink(swapchain->target_hwnd, swapchain->sink_wnd);
         swapchain->target_hwnd = target;
@@ -785,21 +783,24 @@ static HRESULT dcomp_binding_target_scene(IWineDCompSwapChain *iface,
         hr = wined3d_swapchain_present(swapchain->wined3d_swapchain, &empty, &empty,
                 target, 0, WINED3D_PRESENT_CLEAR | WINED3D_PRESENT_CLEAR_ONLY);
     }
-
     ReleaseSRWLockExclusive(&dcomp_binding_lock);
     return hr;
 }
 
-static HRESULT STDMETHODCALLTYPE dcomp_binding_set_target_scene(IWineDCompSwapChain *iface,
-        HWND target, const void *scene)
+/* WineD3D restores the current application underlay while revoking the scene, without consuming another
+ * transaction's prepared scene. */
+static HRESULT STDMETHODCALLTYPE dcomp_binding_revoke_scene(IWineDCompSwapChain *iface)
 {
-    return dcomp_binding_target_scene(iface, target, scene, FALSE);
-}
+    struct d3d11_swapchain *swapchain = impl_from_IWineDCompSwapChain(iface);
+    HRESULT hr;
 
-static HRESULT STDMETHODCALLTYPE dcomp_binding_prepare_target_scene(IWineDCompSwapChain *iface,
-        HWND target, const void *scene)
-{
-    return dcomp_binding_target_scene(iface, target, scene, TRUE);
+    AcquireSRWLockExclusive(&dcomp_binding_lock);
+    if (swapchain->target_hwnd) dcomp_remove_repaint_sink(swapchain->target_hwnd, swapchain->sink_wnd);
+    hr = wined3d_swapchain_revoke_target_scene(swapchain->wined3d_swapchain);
+    dcomp_swapchain_clear_target(swapchain);
+    dcomp_surface_frames_trim(swapchain, FALSE);
+    ReleaseSRWLockExclusive(&dcomp_binding_lock);
+    return hr;
 }
 
 static const struct IWineDCompSwapChainVtbl dcomp_binding_vtbl =
@@ -807,8 +808,9 @@ static const struct IWineDCompSwapChainVtbl dcomp_binding_vtbl =
     dcomp_binding_QueryInterface,
     dcomp_binding_AddRef,
     dcomp_binding_Release,
-    dcomp_binding_set_target_scene,
-    dcomp_binding_prepare_target_scene,
+    dcomp_binding_prepare_scene,
+    dcomp_binding_activate_scene,
+    dcomp_binding_revoke_scene,
 };
 
 static void STDMETHODCALLTYPE dxgi_present_texture_destroyed(void *parent) {}
