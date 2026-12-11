@@ -17,17 +17,16 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
-/* A GDI pixel source: one thread per started session copies the item's pixels with BitBlt (a monitor from the screen,
- * a window from its own window DC, so windows above it do not show; see grab_window and compose_monitor for desktop
- * composition on and off), compares them with the last copy and, when they
- * changed, makes a frame. It looks every 33 ms (up to 30 frames a second) while the picture changes, and every 200 ms
+/* A GDI pixel source: one thread per started session copies the item's pixels with BitBlt (a monitor from the screen
+ * DC, which holds what is on the screen with desktop composition on and off; a window from its own window DC with its
+ * visible part from the screen, see grab_window), compares them with the last copy and, when they changed, makes a
+ * frame. It looks every 33 ms (up to 30 frames a second) while the picture changes, and every 200 ms
  * once it has not changed for a second, so an idle session costs a few small copies a second.
  * Not done: the cursor is not drawn into the frames, no border is drawn around the item. */
 
 #include <math.h>
 
 #include "private.h"
-#include "dwmapi.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(capture);
@@ -48,7 +47,6 @@ struct capture_source
     LONG detached;
     struct frame_pool *pool;
     struct capture_item *item;
-    BOOL composition;   /* desktop composition, read when the session starts */
 
     HDC mem_dc;
     HBITMAP bitmap;
@@ -107,58 +105,9 @@ static void copy_screen( struct capture_source *source, const RECT *area, int wi
     ReleaseDC( NULL, dc );
 }
 
-struct window_list
-{
-    HWND *windows;
-    UINT count, size;
-};
-
-static BOOL CALLBACK add_window( HWND window, LPARAM param )
-{
-    struct window_list *list = (struct window_list *)param;
-
-    if (list->count == list->size)
-    {
-        UINT size = max( 64, list->size * 2 );
-        HWND *windows = realloc( list->windows, size * sizeof(*windows) );
-
-        if (!windows) return FALSE;
-        list->windows = windows;
-        list->size = size;
-    }
-    list->windows[list->count++] = window;
-    return TRUE;
-}
-
-/* With desktop composition the screen DC does not hold the composed picture: a monitor's frame is put together from
- * the top-level windows' own pictures, bottom to top, over the screen DC. Translucency and shadows are not blended. */
-static void compose_monitor( struct capture_source *source, const RECT *area, int width, int height )
-{
-    struct window_list list = {0};
-    RECT rect, visible;
-    BOOL cloaked;
-    HDC dc;
-    UINT i;
-
-    copy_screen( source, area, width, height );
-    EnumWindows( add_window, (LPARAM)&list );
-    for (i = list.count; i--;)
-    {
-        HWND window = list.windows[i];
-
-        if (!IsWindowVisible( window ) || IsIconic( window )) continue;
-        if (SUCCEEDED(DwmGetWindowAttribute( window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked) )) && cloaked) continue;
-        if (!GetWindowRect( window, &rect ) || !IntersectRect( &visible, &rect, area )) continue;
-        if (!(dc = GetWindowDC( window ))) continue;
-        BitBlt( source->mem_dc, visible.left - area->left, visible.top - area->top, visible.right - visible.left,
-                visible.bottom - visible.top, dc, visible.left - rect.left, visible.top - rect.top, SRCCOPY );
-        ReleaseDC( window, dc );
-    }
-    free( list.windows );
-}
-
-/* A window's own picture; without composition, content drawn past GDI (OpenGL, Vulkan, DirectComposition) is only on
- * the screen, so the part of the window that is visible there is taken from the screen. */
+/* A window's own picture, with the part of the window that is visible on the screen taken from the screen: without
+ * composition, content drawn past GDI (OpenGL, Vulkan, DirectComposition) is only there, and with it the screen
+ * holds the window as composed. */
 static BOOL grab_window( struct capture_source *source, HWND window, const RECT *area, int width, int height )
 {
     RECT window_rect;
@@ -169,7 +118,7 @@ static BOOL grab_window( struct capture_source *source, HWND window, const RECT 
     if (!(dc = GetWindowDC( window ))) return FALSE;
     if (!BitBlt( source->mem_dc, 0, 0, width, height, dc, area->left - window_rect.left, area->top - window_rect.top, SRCCOPY ))
         WARN( "BitBlt failed, error %lu.\n", GetLastError() );
-    if (!source->composition && (visible = CreateRectRgn( 0, 0, 0, 0 )) && GetRandomRgn( dc, visible, SYSRGN ) != 1)
+    if ((visible = CreateRectRgn( 0, 0, 0, 0 )) && GetRandomRgn( dc, visible, SYSRGN ) != 1)
     {
         DeleteObject( visible );
         visible = NULL;
@@ -202,7 +151,6 @@ static BOOL grab( struct capture_source *source, int *width, int *height )
     GdiFlush();
 
     if (window) ret = grab_window( source, window, &area, *width, *height );
-    else if (source->composition) compose_monitor( source, &area, *width, *height );
     else copy_screen( source, &area, *width, *height );
     GdiFlush();
     return ret;
@@ -393,7 +341,6 @@ HRESULT capture_source_start( struct frame_pool *pool, struct capture_item *item
     if (!(source = calloc( 1, sizeof(*source) ))) return E_OUTOFMEMORY;
     source->pool = pool;
     source->item = item;
-    if (FAILED(DwmIsCompositionEnabled( &source->composition ))) source->composition = FALSE;
     if (!(source->stop = CreateEventW( NULL, TRUE, FALSE, NULL )) || !(source->mem_dc = CreateCompatibleDC( NULL )))
     {
         if (source->stop) CloseHandle( source->stop );
