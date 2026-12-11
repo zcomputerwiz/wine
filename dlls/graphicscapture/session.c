@@ -159,7 +159,7 @@ struct capture_session
     IGraphicsCaptureSession3 IGraphicsCaptureSession3_iface;
     IClosable IClosable_iface;
     IUnknown *marshal;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;   /* holds the strong count */
 
     SRWLOCK lock;
     struct frame_pool *pool;
@@ -190,6 +190,8 @@ static HRESULT WINAPI capture_session_QueryInterface( IGraphicsCaptureSession *i
         *out = &impl->IGraphicsCaptureSession3_iface;
     else if (IsEqualGUID( iid, &IID_IClosable ))
         *out = &impl->IClosable_iface;
+    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+        *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
     else if (IsEqualGUID( iid, &IID_IMarshal ))
         return IUnknown_QueryInterface( impl->marshal, iid, out );
     else
@@ -204,7 +206,7 @@ static HRESULT WINAPI capture_session_QueryInterface( IGraphicsCaptureSession *i
 static ULONG WINAPI capture_session_AddRef( IGraphicsCaptureSession *iface )
 {
     struct capture_session *impl = impl_from_IGraphicsCaptureSession( iface );
-    ULONG ref = InterlockedIncrement( &impl->ref );
+    ULONG ref = weak_reference_strong_add_ref( &impl->weak_reference_source );
     TRACE( "iface %p increasing refcount to %lu.\n", iface, ref );
     return ref;
 }
@@ -225,7 +227,7 @@ static void capture_session_close( struct capture_session *impl )
 static ULONG WINAPI capture_session_Release( IGraphicsCaptureSession *iface )
 {
     struct capture_session *impl = impl_from_IGraphicsCaptureSession( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_reference_source );
 
     TRACE( "iface %p decreasing refcount to %lu.\n", iface, ref );
 
@@ -406,12 +408,18 @@ HRESULT create_capture_session( struct frame_pool *pool, IGraphicsCaptureItem *i
     impl->IGraphicsCaptureSession2_iface.lpVtbl = &capture_session2_vtbl;
     impl->IGraphicsCaptureSession3_iface.lpVtbl = &capture_session3_vtbl;
     impl->IClosable_iface.lpVtbl = &capture_session_closable_vtbl;
-    impl->ref = 1;
     InitializeSRWLock( &impl->lock );
     impl->cursor = TRUE;
     impl->border = TRUE;
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source,
+                                                (IUnknown *)&impl->IGraphicsCaptureSession_iface )))
+    {
+        free( impl );
+        return hr;
+    }
     if (FAILED(hr = CoCreateFreeThreadedMarshaler( (IUnknown *)&impl->IGraphicsCaptureSession_iface, &impl->marshal )))
     {
+        weak_reference_strong_release( &impl->weak_reference_source );
         free( impl );
         return hr;
     }

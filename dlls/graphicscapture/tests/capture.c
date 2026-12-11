@@ -27,6 +27,7 @@
 #include "d3d11.h"
 #include "dxgi.h"
 #include "dwmapi.h"
+#include "dcomp.h"
 
 #include "initguid.h"
 #include "inspectable.h"
@@ -42,10 +43,15 @@
 #include "windows.foundation.h"
 #include "windows.graphics.capture.h"
 #include "windows.graphics.capture.interop.h"
+#include "windows.graphics.directx.direct3d11.interop.h"
+
+/* dcomp.h comes before initguid.h (it pulls in headers whose GUIDs dxguid and uuid have); no library has this one */
+DEFINE_GUID(IID_test_IDCompositionDevice, 0xc37ea93a, 0xe7aa, 0x450d, 0xb1, 0x6f, 0x97, 0x46, 0xcb, 0x04, 0x07, 0xf3);
 
 #include "wine/test.h"
 
 static HRESULT (WINAPI *pCreateDirect3D11DeviceFromDXGIDevice)( IDXGIDevice *, IInspectable ** );
+static HRESULT (WINAPI *pDCompositionCreateDevice)( IDXGIDevice *, REFIID, void ** );
 
 #define check_interface( a, b, c ) check_interface_( __LINE__, a, b, c )
 static void check_interface_( unsigned int line, void *obj, const IID *iid, BOOL supported )
@@ -169,7 +175,15 @@ struct arrived_handler
 {
     ITypedEventHandler_Direct3D11CaptureFramePool_IInspectable ITypedEventHandler_Direct3D11CaptureFramePool_IInspectable_iface;
     LONG ref;
+    LONG count;
+    DWORD thread;
+    HANDLE event;
 };
+
+static inline struct arrived_handler *impl_from_arrived( ITypedEventHandler_Direct3D11CaptureFramePool_IInspectable *iface )
+{
+    return CONTAINING_RECORD( iface, struct arrived_handler, ITypedEventHandler_Direct3D11CaptureFramePool_IInspectable_iface );
+}
 
 static HRESULT WINAPI arrived_QueryInterface( ITypedEventHandler_Direct3D11CaptureFramePool_IInspectable *iface, REFIID iid, void **out )
 {
@@ -190,6 +204,13 @@ static ULONG WINAPI arrived_Release( ITypedEventHandler_Direct3D11CaptureFramePo
 static HRESULT WINAPI arrived_Invoke( ITypedEventHandler_Direct3D11CaptureFramePool_IInspectable *iface,
                                       IDirect3D11CaptureFramePool *sender, IInspectable *args )
 {
+    struct arrived_handler *impl = impl_from_arrived( iface );
+
+    if (InterlockedIncrement( &impl->count ) == 1)
+    {
+        impl->thread = GetCurrentThreadId();
+        if (impl->event) SetEvent( impl->event );
+    }
     return S_OK;
 }
 
@@ -452,6 +473,7 @@ static void test_pool( IGraphicsCaptureItemInterop *interop, IDirect3DDevice *de
     check_class_name( pool, L"Windows.Graphics.Capture.Direct3D11CaptureFramePool" );
     check_interface( pool, &IID_IAgileObject, TRUE );
     check_interface( pool, &IID_IClosable, TRUE );
+    check_interface( pool, &IID_IWeakReferenceSource, TRUE );
     queue = (void *)0xdeadbeef;
     hr = IDirect3D11CaptureFramePool_get_DispatcherQueue( pool, &queue );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
@@ -476,6 +498,7 @@ static void test_pool( IGraphicsCaptureItemInterop *interop, IDirect3DDevice *de
     check_class_name( session, L"Windows.Graphics.Capture.GraphicsCaptureSession" );
     check_interface( session, &IID_IAgileObject, TRUE );
     check_interface( session, &IID_IClosable, TRUE );
+    check_interface( session, &IID_IWeakReferenceSource, TRUE );
     hr = IDirect3D11CaptureFramePool_CreateCaptureSession( pool, item, &second );
     ok( hr == E_UNEXPECTED, "got hr %#lx.\n", hr );
     hr = IDirect3D11CaptureFramePool_CreateCaptureSession( pool, NULL, &second );
@@ -535,6 +558,539 @@ static void test_pool( IGraphicsCaptureItemInterop *interop, IDirect3DDevice *de
     IDirect3D11CaptureFramePoolStatics_Release( statics );
 }
 
+static const COLORREF window_color = RGB( 0x20, 0x80, 0xc0 );
+
+static LRESULT CALLBACK solid_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
+{
+    if (msg == WM_PAINT)
+    {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint( hwnd, &ps );
+        HBRUSH brush = CreateSolidBrush( window_color );
+        RECT rect;
+
+        GetClientRect( hwnd, &rect );
+        FillRect( dc, &rect, brush );
+        DeleteObject( brush );
+        EndPaint( hwnd, &ps );
+        return 0;
+    }
+    if (msg == WM_ERASEBKGND) return 1;
+    return DefWindowProcW( hwnd, msg, wparam, lparam );
+}
+
+/* waits up to 3 s for a frame, pumping messages */
+static IDirect3D11CaptureFrame *wait_frame( IDirect3D11CaptureFramePool *pool )
+{
+    IDirect3D11CaptureFrame *frame = NULL;
+    DWORD start = GetTickCount();
+    HRESULT hr;
+
+    while (GetTickCount() - start < 3000)
+    {
+        hr = IDirect3D11CaptureFramePool_TryGetNextFrame( pool, &frame );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        if (frame) break;
+        pump_messages( 20 );
+    }
+    return frame;
+}
+
+static ID3D11Texture2D *frame_texture( IDirect3D11CaptureFrame *frame )
+{
+    __x_Windows_CGraphics_CDirectX_CDirect3D11_CIDirect3DDxgiInterfaceAccess *access;
+    ID3D11Texture2D *texture = NULL;
+    IDirect3DSurface *surface;
+    HRESULT hr;
+
+    hr = IDirect3D11CaptureFrame_get_Surface( frame, &surface );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IDirect3DSurface_QueryInterface( surface,
+            &IID___x_Windows_CGraphics_CDirectX_CDirect3D11_CIDirect3DDxgiInterfaceAccess, (void **)&access );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = __x_Windows_CGraphics_CDirectX_CDirect3D11_CIDirect3DDxgiInterfaceAccess_GetInterface( access, &IID_ID3D11Texture2D,
+                                                                                               (void **)&texture );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    __x_Windows_CGraphics_CDirectX_CDirect3D11_CIDirect3DDxgiInterfaceAccess_Release( access );
+    IDirect3DSurface_Release( surface );
+    return texture;
+}
+
+/* reads 8 bytes of the texture's pixel at (x, y) */
+static void read_pixel( ID3D11Device *device, ID3D11Texture2D *texture, UINT x, UINT y, BYTE out[8] )
+{
+    D3D11_TEXTURE2D_DESC desc;
+    ID3D11DeviceContext *context;
+    D3D11_MAPPED_SUBRESOURCE map;
+    ID3D11Texture2D *staging;
+    UINT bpp;
+    HRESULT hr;
+
+    memset( out, 0xcc, 8 );
+    ID3D11Texture2D_GetDesc( texture, &desc );
+    bpp = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8 : 4;
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    desc.MiscFlags = 0;
+    hr = ID3D11Device_CreateTexture2D( device, &desc, NULL, &staging );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    ID3D11Device_GetImmediateContext( device, &context );
+    ID3D11DeviceContext_CopyResource( context, (ID3D11Resource *)staging, (ID3D11Resource *)texture );
+    hr = ID3D11DeviceContext_Map( context, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &map );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        memcpy( out, (BYTE *)map.pData + y * map.RowPitch + x * bpp, bpp );
+        ID3D11DeviceContext_Unmap( context, (ID3D11Resource *)staging, 0 );
+    }
+    ID3D11DeviceContext_Release( context );
+    ID3D11Texture2D_Release( staging );
+}
+
+/* channels within 1 (8-bit) or 2 units in the last place (halves) */
+static BOOL pixel_close( const BYTE *got, const BYTE *expected, UINT size )
+{
+    UINT i;
+
+    for (i = 0; i < size; i += size / 4)
+    {
+        int a = size == 8 ? *(const UINT16 *)(got + i) : got[i];
+        int b = size == 8 ? *(const UINT16 *)(expected + i) : expected[i];
+        if (abs( a - b ) > (size == 8 ? 2 : 1)) return FALSE;
+    }
+    return TRUE;
+}
+
+static void test_frames( IGraphicsCaptureItemInterop *interop, IDirect3DDevice *device )
+{
+    static const struct
+    {
+        DirectXPixelFormat format;
+        BYTE expected[8];
+        UINT size;
+    }
+    tests[] =
+    {
+        {DirectXPixelFormat_B8G8R8A8UIntNormalized, {0xc0, 0x80, 0x20, 0xff}, 4},
+        {DirectXPixelFormat_R8G8B8A8UIntNormalized, {0x20, 0x80, 0xc0, 0xff}, 4},
+        /* linear: the sRGB values 0x20, 0x80, 0xc0 decoded, and 1.0, as halves */
+        {DirectXPixelFormat_R16G16B16A16Float, {0x65, 0x23, 0xe8, 0x32, 0x37, 0x38, 0x00, 0x3c}, 8},
+    };
+    WNDCLASSW class = {.lpfnWndProc = solid_wndproc, .lpszClassName = L"capture_test_solid"};
+    struct arrived_handler arrived = {{&arrived_vtbl}};
+    __x_Windows_CGraphics_CDirectX_CDirect3D11_CIDirect3DDxgiInterfaceAccess *access;
+    Direct3DSurfaceDescription description;
+    IDirect3D11CaptureFramePoolStatics2 *statics2;
+    IDirect3D11CaptureFramePoolStatics *statics;
+    IDirect3D11CaptureFramePool *pool;
+    IGraphicsCaptureSession *session;
+    IDirect3D11CaptureFrame *frame;
+    IGraphicsCaptureItem *item;
+    IDirect3DSurface *surface, *surface2;
+    D3D11_TEXTURE2D_DESC desc;
+    ID3D11Texture2D *texture;
+    ID3D11Device *d3d11, *owner;
+    EventRegistrationToken token;
+    LARGE_INTEGER counter, frequency;
+    SizeInt32 size, item_size;
+    TimeSpan time;
+    INT64 before, after;
+    BYTE pixel[8];
+    HWND window;
+    HRESULT hr;
+    UINT i;
+
+    hr = get_factory( L"Windows.Graphics.Capture.Direct3D11CaptureFramePool", &IID_IDirect3D11CaptureFramePoolStatics, (void **)&statics );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = get_factory( L"Windows.Graphics.Capture.Direct3D11CaptureFramePool", &IID_IDirect3D11CaptureFramePoolStatics2, (void **)&statics2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IDirect3DDevice_QueryInterface( device, &IID___x_Windows_CGraphics_CDirectX_CDirect3D11_CIDirect3DDxgiInterfaceAccess, (void **)&access );
+    __x_Windows_CGraphics_CDirectX_CDirect3D11_CIDirect3DDxgiInterfaceAccess_GetInterface( access, &IID_ID3D11Device, (void **)&d3d11 );
+    __x_Windows_CGraphics_CDirectX_CDirect3D11_CIDirect3DDxgiInterfaceAccess_Release( access );
+
+    class.hInstance = GetModuleHandleW( NULL );
+    RegisterClassW( &class );
+    window = CreateWindowExW( WS_EX_TOPMOST, L"capture_test_solid", L"solid", WS_POPUP | WS_VISIBLE, 50, 50, 200, 150,
+                              NULL, NULL, class.hInstance, NULL );
+    UpdateWindow( window );
+    pump_messages( 300 );
+    hr = IGraphicsCaptureItemInterop_CreateForWindow( interop, window, &IID_IGraphicsCaptureItem, (void **)&item );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IGraphicsCaptureItem_get_Size( item, &item_size );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context( "format %d", tests[i].format );
+        size.Width = 64;
+        size.Height = 48;
+        arrived.count = 0;
+        arrived.event = CreateEventW( NULL, TRUE, FALSE, NULL );
+        hr = IDirect3D11CaptureFramePoolStatics2_CreateFreeThreaded( statics2, device, tests[i].format, 2, size, &pool );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = IDirect3D11CaptureFramePool_add_FrameArrived( pool,
+                &arrived.ITypedEventHandler_Direct3D11CaptureFramePool_IInspectable_iface, &token );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = IDirect3D11CaptureFramePool_CreateCaptureSession( pool, item, &session );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+
+        QueryPerformanceFrequency( &frequency );
+        QueryPerformanceCounter( &counter );
+        before = counter.QuadPart * 10000000.0 / frequency.QuadPart;
+        hr = IGraphicsCaptureSession_StartCapture( session );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ok( !WaitForSingleObject( arrived.event, 3000 ), "no FrameArrived.\n" );
+        ok( arrived.thread != GetCurrentThreadId(), "FrameArrived on the calling thread.\n" );
+        frame = wait_frame( pool );
+        ok( frame != NULL, "no frame.\n" );
+        QueryPerformanceCounter( &counter );
+        after = counter.QuadPart * 10000000.0 / frequency.QuadPart;
+        if (!frame) goto next;
+
+        if (!i)
+        {
+            check_class_name( frame, L"Windows.Graphics.Capture.Direct3D11CaptureFrame" );
+            check_interface( frame, &IID_IAgileObject, TRUE );
+            check_interface( frame, &IID_IClosable, TRUE );
+            check_interface( frame, &IID_IWeakReferenceSource, TRUE );
+        }
+        hr = IDirect3D11CaptureFrame_get_ContentSize( frame, &size );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ok( size.Width == item_size.Width && size.Height == item_size.Height, "got content %dx%d, item %dx%d.\n",
+            size.Width, size.Height, item_size.Width, item_size.Height );
+        hr = IDirect3D11CaptureFrame_get_SystemRelativeTime( frame, &time );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        /* Windows' time can lead the counter read after the frame by about 14 ms */
+        ok( time.Duration >= before - 10000000 && time.Duration <= after + 10000000, "got time %I64d, before %I64d, after %I64d.\n",
+            time.Duration, before, after );
+
+        hr = IDirect3D11CaptureFrame_get_Surface( frame, &surface );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = IDirect3D11CaptureFrame_get_Surface( frame, &surface2 );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ok( surface == surface2, "got different surfaces.\n" );
+        IDirect3DSurface_Release( surface2 );
+        hr = IDirect3DSurface_get_Description( surface, &description );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ok( description.Format == tests[i].format, "got format %d.\n", description.Format );
+        ok( description.Width == 64 && description.Height == 48, "got %dx%d.\n", description.Width, description.Height );
+
+        texture = frame_texture( frame );
+        ID3D11Texture2D_GetDesc( texture, &desc );
+        ok( desc.MipLevels == 1 && desc.ArraySize == 1 && desc.SampleDesc.Count == 1, "got mips %u array %u samples %u.\n",
+            desc.MipLevels, desc.ArraySize, desc.SampleDesc.Count );
+        ok( desc.Usage == D3D11_USAGE_DEFAULT, "got usage %d.\n", desc.Usage );
+        ok( desc.BindFlags == (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET), "got bind %#x.\n", desc.BindFlags );
+        ok( !desc.CPUAccessFlags, "got cpu %#x.\n", desc.CPUAccessFlags );
+        ID3D11Texture2D_GetDevice( texture, &owner );
+        ok( owner == d3d11, "got device %p, expected %p.\n", owner, d3d11 );
+        ID3D11Device_Release( owner );
+        read_pixel( d3d11, texture, 20, 20, pixel );
+        ok( pixel_close( pixel, tests[i].expected, tests[i].size ), "got %02x %02x %02x %02x %02x %02x %02x %02x.\n",
+            pixel[0], pixel[1], pixel[2], pixel[3], pixel[4], pixel[5], pixel[6], pixel[7] );
+        ID3D11Texture2D_Release( texture );
+
+        close_object( frame );
+        hr = IDirect3D11CaptureFrame_get_ContentSize( frame, &size );
+        ok( hr == RO_E_CLOSED, "got hr %#lx.\n", hr );
+        surface2 = (void *)0xdeadbeef;
+        hr = IDirect3D11CaptureFrame_get_Surface( frame, &surface2 );
+        ok( hr == RO_E_CLOSED, "got hr %#lx.\n", hr );
+        hr = IDirect3DSurface_get_Description( surface, &description );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        IDirect3DSurface_Release( surface );
+        IDirect3D11CaptureFrame_Release( frame );
+
+    next:
+        hr = IDirect3D11CaptureFramePool_remove_FrameArrived( pool, token );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        close_object( session );
+        IGraphicsCaptureSession_Release( session );
+        close_object( pool );
+        IDirect3D11CaptureFramePool_Release( pool );
+        CloseHandle( arrived.event );
+        arrived.event = NULL;
+        winetest_pop_context();
+    }
+
+    /* a pool from Create on a thread without a dispatcher queue raises FrameArrived through the thread's messages */
+    pump_messages( 200 );
+    arrived.count = 0;
+    arrived.thread = 0;
+    hr = IDirect3D11CaptureFramePoolStatics_Create( statics, device, DirectXPixelFormat_B8G8R8A8UIntNormalized, 2,
+                                                     (SizeInt32){64, 48}, &pool );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IDirect3D11CaptureFramePool_add_FrameArrived( pool,
+            &arrived.ITypedEventHandler_Direct3D11CaptureFramePool_IInspectable_iface, &token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IDirect3D11CaptureFramePool_CreateCaptureSession( pool, item, &session );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IGraphicsCaptureSession_StartCapture( session );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    frame = NULL;
+    for (i = 0; i < 150 && !frame; i++)
+    {
+        Sleep( 20 );
+        hr = IDirect3D11CaptureFramePool_TryGetNextFrame( pool, &frame );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+    }
+    ok( frame != NULL, "no frame.\n" );
+    ok( !arrived.count, "got %ld FrameArrived before pumping messages.\n", arrived.count );
+    pump_messages( 300 );
+    ok( arrived.count >= 1, "got %ld FrameArrived.\n", arrived.count );
+    ok( arrived.thread == GetCurrentThreadId(), "FrameArrived on another thread.\n" );
+    if (frame) IDirect3D11CaptureFrame_Release( frame );
+    close_object( session );
+    IGraphicsCaptureSession_Release( session );
+    IDirect3D11CaptureFramePool_Release( pool );
+    IGraphicsCaptureItem_Release( item );
+    DestroyWindow( window );
+
+    /* a monitor */
+    hr = IGraphicsCaptureItemInterop_CreateForMonitor( interop, NULL, &IID_IGraphicsCaptureItem, (void **)&item );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IGraphicsCaptureItem_get_Size( item, &item_size );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IDirect3D11CaptureFramePoolStatics2_CreateFreeThreaded( statics2, device, DirectXPixelFormat_B8G8R8A8UIntNormalized, 1,
+                                                                  item_size, &pool );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IDirect3D11CaptureFramePool_CreateCaptureSession( pool, item, &session );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IGraphicsCaptureSession_StartCapture( session );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    frame = wait_frame( pool );
+    ok( frame != NULL, "no frame.\n" );
+    if (frame)
+    {
+        hr = IDirect3D11CaptureFrame_get_ContentSize( frame, &size );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ok( size.Width == item_size.Width && size.Height == item_size.Height, "got %dx%d.\n", size.Width, size.Height );
+        texture = frame_texture( frame );
+        read_pixel( d3d11, texture, item_size.Width / 2, item_size.Height / 2, pixel );
+        ok( pixel[3] == 0xff, "got alpha %#x.\n", pixel[3] );
+        ID3D11Texture2D_Release( texture );
+        IDirect3D11CaptureFrame_Release( frame );
+    }
+    close_object( session );
+    IGraphicsCaptureSession_Release( session );
+    IDirect3D11CaptureFramePool_Release( pool );
+    IGraphicsCaptureItem_Release( item );
+
+    ID3D11Device_Release( d3d11 );
+    IDirect3D11CaptureFramePoolStatics2_Release( statics2 );
+    IDirect3D11CaptureFramePoolStatics_Release( statics );
+}
+
+/* a window whose only content is a DirectComposition visual; its frames show the composed picture */
+static void test_dcomp_window( IGraphicsCaptureItemInterop *interop, IDirect3DDevice *device )
+{
+    static const float green[4] = {0.0f, 1.0f, 0.0f, 1.0f};
+    __x_Windows_CGraphics_CDirectX_CDirect3D11_CIDirect3DDxgiInterfaceAccess *access;
+    MONITORINFO monitor_info;
+    BOOL on_screen;
+    HDC screen_dc;
+    RECT bounds;
+    IDirect3D11CaptureFramePoolStatics2 *statics2;
+    IDirect3D11CaptureFramePool *pool;
+    IGraphicsCaptureSession *session;
+    IDCompositionDevice *dcomp;
+    IDCompositionTarget *target;
+    IDCompositionVisual *visual;
+    IDCompositionSurface *surface;
+    IDirect3D11CaptureFrame *frame;
+    IGraphicsCaptureItem *item;
+    ID3D11RenderTargetView *rtv;
+    ID3D11DeviceContext *context;
+    ID3D11Texture2D *texture;
+    IDXGIDevice *dxgi_device;
+    ID3D11Device *d3d11;
+    SizeInt32 item_size;
+    BYTE pixel[8];
+    POINT offset;
+    HWND window;
+    HRESULT hr;
+
+    if (!pDCompositionCreateDevice)
+    {
+        win_skip( "No DCompositionCreateDevice.\n" );
+        return;
+    }
+    IDirect3DDevice_QueryInterface( device, &IID___x_Windows_CGraphics_CDirectX_CDirect3D11_CIDirect3DDxgiInterfaceAccess, (void **)&access );
+    __x_Windows_CGraphics_CDirectX_CDirect3D11_CIDirect3DDxgiInterfaceAccess_GetInterface( access, &IID_ID3D11Device, (void **)&d3d11 );
+    __x_Windows_CGraphics_CDirectX_CDirect3D11_CIDirect3DDxgiInterfaceAccess_Release( access );
+    ID3D11Device_QueryInterface( d3d11, &IID_IDXGIDevice, (void **)&dxgi_device );
+    hr = pDCompositionCreateDevice( dxgi_device, &IID_test_IDCompositionDevice, (void **)&dcomp );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IDXGIDevice_Release( dxgi_device );
+    if (FAILED(hr))
+    {
+        ID3D11Device_Release( d3d11 );
+        return;
+    }
+
+    window = CreateWindowExW( WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP, L"static", L"dcomp", WS_POPUP | WS_VISIBLE,
+                              300, 60, 160, 120, NULL, NULL, NULL, NULL );
+    hr = IDCompositionDevice_CreateTargetForHwnd( dcomp, window, TRUE, &target );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IDCompositionDevice_CreateVisual( dcomp, &visual );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IDCompositionDevice_CreateSurface( dcomp, 160, 120, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &surface );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IDCompositionSurface_BeginDraw( surface, NULL, &IID_ID3D11Texture2D, (void **)&texture, &offset );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        hr = ID3D11Device_CreateRenderTargetView( d3d11, (ID3D11Resource *)texture, NULL, &rtv );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ID3D11Device_GetImmediateContext( d3d11, &context );
+        ID3D11DeviceContext_ClearRenderTargetView( context, rtv, green );
+        ID3D11DeviceContext_Release( context );
+        ID3D11RenderTargetView_Release( rtv );
+        ID3D11Texture2D_Release( texture );
+        hr = IDCompositionSurface_EndDraw( surface );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+    }
+    IDCompositionVisual_SetContent( visual, (IUnknown *)surface );
+    IDCompositionTarget_SetRoot( target, visual );
+    hr = IDCompositionDevice_Commit( dcomp );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    pump_messages( 500 );
+
+    /* the frames show what is on the screen: with desktop composition on X11 the window's content is not shown
+     * (BNPAD-31), so the screen has what is behind it */
+    GetWindowRect( window, &bounds );
+    screen_dc = GetDC( NULL );
+    on_screen = GetPixel( screen_dc, (bounds.left + bounds.right) / 2, (bounds.top + bounds.bottom) / 2 ) == RGB( 0, 0xff, 0 );
+    ReleaseDC( NULL, screen_dc );
+
+    hr = IGraphicsCaptureItemInterop_CreateForWindow( interop, window, &IID_IGraphicsCaptureItem, (void **)&item );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IGraphicsCaptureItem_get_Size( item, &item_size );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = get_factory( L"Windows.Graphics.Capture.Direct3D11CaptureFramePool", &IID_IDirect3D11CaptureFramePoolStatics2, (void **)&statics2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IDirect3D11CaptureFramePoolStatics2_CreateFreeThreaded( statics2, device, DirectXPixelFormat_B8G8R8A8UIntNormalized, 1,
+                                                                  item_size, &pool );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IDirect3D11CaptureFramePool_CreateCaptureSession( pool, item, &session );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IGraphicsCaptureSession_StartCapture( session );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    frame = wait_frame( pool );
+    ok( frame != NULL, "no frame.\n" );
+    if (frame)
+    {
+        texture = frame_texture( frame );
+        read_pixel( d3d11, texture, item_size.Width / 2, item_size.Height / 2, pixel );
+        todo_wine_if( !on_screen )
+        ok( pixel[0] <= 1 && pixel[1] >= 0xfe && pixel[2] <= 1, "got %02x %02x %02x %02x.\n",
+            pixel[0], pixel[1], pixel[2], pixel[3] );
+        ID3D11Texture2D_Release( texture );
+        IDirect3D11CaptureFrame_Release( frame );
+    }
+    close_object( session );
+    IGraphicsCaptureSession_Release( session );
+    IDirect3D11CaptureFramePool_Release( pool );
+    IGraphicsCaptureItem_Release( item );
+
+    /* and so does a monitor's frame, where the window is (physical coordinates) */
+    if (FAILED(DwmGetWindowAttribute( window, DWMWA_EXTENDED_FRAME_BOUNDS, &bounds, sizeof(bounds) )))
+        GetWindowRect( window, &bounds );
+    hr = IGraphicsCaptureItemInterop_CreateForMonitor( interop, MonitorFromWindow( window, MONITOR_DEFAULTTOPRIMARY ),
+                                                      &IID_IGraphicsCaptureItem, (void **)&item );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    monitor_info.cbSize = sizeof(monitor_info);
+    GetMonitorInfoW( MonitorFromWindow( window, MONITOR_DEFAULTTOPRIMARY ), &monitor_info );
+    hr = IGraphicsCaptureItem_get_Size( item, &item_size );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IDirect3D11CaptureFramePoolStatics2_CreateFreeThreaded( statics2, device, DirectXPixelFormat_B8G8R8A8UIntNormalized, 1,
+                                                                  item_size, &pool );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IDirect3D11CaptureFramePool_CreateCaptureSession( pool, item, &session );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IGraphicsCaptureSession_StartCapture( session );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    frame = wait_frame( pool );
+    ok( frame != NULL, "no frame.\n" );
+    if (frame)
+    {
+        texture = frame_texture( frame );
+        read_pixel( d3d11, texture, (bounds.left + bounds.right) / 2 - monitor_info.rcMonitor.left,
+                    (bounds.top + bounds.bottom) / 2 - monitor_info.rcMonitor.top, pixel );
+        todo_wine_if( !on_screen )
+        ok( pixel[0] <= 1 && pixel[1] >= 0xfe && pixel[2] <= 1, "got %02x %02x %02x %02x.\n",
+            pixel[0], pixel[1], pixel[2], pixel[3] );
+        ID3D11Texture2D_Release( texture );
+        IDirect3D11CaptureFrame_Release( frame );
+    }
+    close_object( session );
+    IGraphicsCaptureSession_Release( session );
+    IDirect3D11CaptureFramePool_Release( pool );
+    IGraphicsCaptureItem_Release( item );
+    IDirect3D11CaptureFramePoolStatics2_Release( statics2 );
+
+    IDCompositionSurface_Release( surface );
+    IDCompositionVisual_Release( visual );
+    IDCompositionTarget_Release( target );
+    IDCompositionDevice_Release( dcomp );
+    DestroyWindow( window );
+    ID3D11Device_Release( d3d11 );
+}
+
+/* interactive only: the CPU a monitor-sized session takes while nothing on the screen changes */
+static void test_idle_cpu( IGraphicsCaptureItemInterop *interop, IDirect3DDevice *device )
+{
+    IDirect3D11CaptureFramePoolStatics2 *statics2;
+    FILETIME create, exit_time, kernel[2], user[2];
+    IDirect3D11CaptureFramePool *pool;
+    IGraphicsCaptureSession *session;
+    IDirect3D11CaptureFrame *frame;
+    IGraphicsCaptureItem *item;
+    SizeInt32 item_size;
+    ULONGLONG cpu;
+    DWORD start, frames = 0;
+    HRESULT hr;
+
+    hr = IGraphicsCaptureItemInterop_CreateForMonitor( interop, NULL, &IID_IGraphicsCaptureItem, (void **)&item );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IGraphicsCaptureItem_get_Size( item, &item_size );
+    get_factory( L"Windows.Graphics.Capture.Direct3D11CaptureFramePool", &IID_IDirect3D11CaptureFramePoolStatics2, (void **)&statics2 );
+    hr = IDirect3D11CaptureFramePoolStatics2_CreateFreeThreaded( statics2, device, DirectXPixelFormat_B8G8R8A8UIntNormalized, 2,
+                                                                  item_size, &pool );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IDirect3D11CaptureFramePool_CreateCaptureSession( pool, item, &session );
+    IGraphicsCaptureSession_StartCapture( session );
+    Sleep( 3000 ); /* past the first frame and the active period */
+    while (SUCCEEDED(IDirect3D11CaptureFramePool_TryGetNextFrame( pool, &frame )) && frame) IDirect3D11CaptureFrame_Release( frame );
+
+    GetProcessTimes( GetCurrentProcess(), &create, &exit_time, &kernel[0], &user[0] );
+    start = GetTickCount();
+    while (GetTickCount() - start < 10000)
+    {
+        Sleep( 100 );
+        while (SUCCEEDED(IDirect3D11CaptureFramePool_TryGetNextFrame( pool, &frame )) && frame)
+        {
+            frames++;
+            IDirect3D11CaptureFrame_Release( frame );
+        }
+    }
+    GetProcessTimes( GetCurrentProcess(), &create, &exit_time, &kernel[1], &user[1] );
+    cpu = (((ULONGLONG)kernel[1].dwHighDateTime << 32 | kernel[1].dwLowDateTime) -
+           ((ULONGLONG)kernel[0].dwHighDateTime << 32 | kernel[0].dwLowDateTime) +
+           ((ULONGLONG)user[1].dwHighDateTime << 32 | user[1].dwLowDateTime) -
+           ((ULONGLONG)user[0].dwHighDateTime << 32 | user[0].dwLowDateTime)) / 10000;
+    trace( "idle %dx%d monitor session: %I64u ms CPU in 10 s (%.1f%%), %lu frames.\n", item_size.Width, item_size.Height,
+           cpu, cpu / 100.0, frames );
+
+    close_object( session );
+    IGraphicsCaptureSession_Release( session );
+    IDirect3D11CaptureFramePool_Release( pool );
+    IDirect3D11CaptureFramePoolStatics2_Release( statics2 );
+    IGraphicsCaptureItem_Release( item );
+}
+
 static IDirect3DDevice *create_device(void)
 {
     IInspectable *inspectable = NULL;
@@ -569,6 +1125,7 @@ START_TEST(capture)
     HRESULT hr;
 
     pCreateDirect3D11DeviceFromDXGIDevice = (void *)GetProcAddress( GetModuleHandleW( L"d3d11.dll" ), "CreateDirect3D11DeviceFromDXGIDevice" );
+    pDCompositionCreateDevice = (void *)GetProcAddress( LoadLibraryW( L"dcomp.dll" ), "DCompositionCreateDevice" );
 
     hr = RoInitialize( RO_INIT_MULTITHREADED );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
@@ -590,6 +1147,9 @@ START_TEST(capture)
     else
     {
         test_pool( interop, device );
+        test_frames( interop, device );
+        test_dcomp_window( interop, device );
+        if (winetest_interactive) test_idle_cpu( interop, device );
         IDirect3DDevice_Release( device );
     }
 

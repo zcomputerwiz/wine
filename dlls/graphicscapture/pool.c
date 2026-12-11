@@ -19,10 +19,11 @@
 
 /* What Windows 11 does (host probes):
  * - a pool hands out at most its number of buffers; while they are all queued or held, new frames are dropped;
- * - each buffer is a texture of the pool's size and format on the caller's device, reused once its frame is closed;
+ * - each buffer is a texture of the pool's size and format on the caller's device (Windows reuses them);
  *   ContentSize is the item's size, which may differ from the texture's;
  * - FrameArrived: a pool from CreateFreeThreaded raises it on a capture thread, one from Create on the dispatcher
- *   queue of the thread that created it, and none at all when that thread had no queue; DispatcherQueue reads NULL;
+ *   queue of the thread that created it or, when that thread had no queue, through that thread's messages (so not
+ *   until it pumps them); DispatcherQueue reads NULL;
  * - after Close, TryGetNextFrame and CreateCaptureSession return RO_E_CLOSED; a session's StartCapture still succeeds. */
 
 #include "private.h"
@@ -45,7 +46,7 @@ struct frame_pool
     IDirect3D11CaptureFramePool IDirect3D11CaptureFramePool_iface;
     IClosable IClosable_iface;
     IUnknown *marshal;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;   /* holds the strong count */
 
     SRWLOCK lock;
     IDirect3DDevice *device;
@@ -55,13 +56,13 @@ struct frame_pool
     SizeInt32 size;
     UINT buffers_out;       /* textures handed out: being filled, queued or held in a frame */
     struct list queued;     /* frames not yet taken */
-    ID3D11Texture2D **free_textures;
-    UINT free_count;
     BOOL has_session;
     BOOL closed;
 
     BOOL free_threaded;
     IDispatcherQueue *queue;
+    HWND window;            /* Create on a thread without a dispatcher queue */
+    LONG posted;
     struct event_list frame_arrived;
 };
 
@@ -112,12 +113,6 @@ static HRESULT get_d3d11_device( IDirect3DDevice *device, ID3D11Device **out )
     return FAILED(hr) ? E_INVALIDARG : S_OK;
 }
 
-/* called with the lock held */
-static void pool_drop_free_textures( struct frame_pool *pool )
-{
-    while (pool->free_count) ID3D11Texture2D_Release( pool->free_textures[--pool->free_count] );
-}
-
 /* called with the lock held; returns the textures of the frames not taken */
 static void pool_drop_queued( struct frame_pool *pool, struct list *dropped )
 {
@@ -136,28 +131,12 @@ static void release_dropped( struct frame_pool *pool, struct list *dropped )
     }
 }
 
-static BOOL texture_matches( struct frame_pool *pool, ID3D11Texture2D *texture )
+/* A buffer to fill: the device and the description of the texture to create. S_FALSE when the pool is closed or all
+ * its buffers are out. Each frame is a new texture made with its pixels as initial data, so the capture thread never
+ * touches the program's immediate context; Windows instead reuses its textures, which programs cannot rely on. */
+HRESULT frame_pool_get_buffer( struct frame_pool *pool, ID3D11Device **device, D3D11_TEXTURE2D_DESC *desc )
 {
-    D3D11_TEXTURE2D_DESC desc;
-    ID3D11Device *device;
-    BOOL same;
-
-    ID3D11Texture2D_GetDesc( texture, &desc );
-    ID3D11Texture2D_GetDevice( texture, &device );
-    same = device == pool->d3d11_device && desc.Width == pool->size.Width && desc.Height == pool->size.Height &&
-           desc.Format == (DXGI_FORMAT)pool->format;
-    ID3D11Device_Release( device );
-    return same;
-}
-
-/* a buffer to fill: S_FALSE when the pool is closed or all its buffers are out */
-HRESULT frame_pool_get_buffer( struct frame_pool *pool, ID3D11Device **device, ID3D11Texture2D **texture )
-{
-    D3D11_TEXTURE2D_DESC desc = {0};
-    HRESULT hr = S_OK;
-
     *device = NULL;
-    *texture = NULL;
 
     AcquireSRWLockExclusive( &pool->lock );
     if (pool->closed || pool->buffers_out >= max( pool->buffer_count, 1 ))
@@ -165,52 +144,30 @@ HRESULT frame_pool_get_buffer( struct frame_pool *pool, ID3D11Device **device, I
         ReleaseSRWLockExclusive( &pool->lock );
         return S_FALSE;
     }
-    if (pool->free_count) *texture = pool->free_textures[--pool->free_count];
-    else
-    {
-        desc.Width = pool->size.Width;
-        desc.Height = pool->size.Height;
-        desc.MipLevels = 1;
-        desc.ArraySize = 1;
-        desc.Format = (DXGI_FORMAT)pool->format;
-        desc.SampleDesc.Count = 1;
-        desc.Usage = D3D11_USAGE_DEFAULT;
-        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-        /* Windows also sets D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE; nothing here needs them */
-        hr = ID3D11Device_CreateTexture2D( pool->d3d11_device, &desc, NULL, texture );
-    }
-    if (SUCCEEDED(hr))
-    {
-        pool->buffers_out++;
-        *device = pool->d3d11_device;
-        ID3D11Device_AddRef( *device );
-    }
+    memset( desc, 0, sizeof(*desc) );
+    desc->Width = pool->size.Width;
+    desc->Height = pool->size.Height;
+    desc->MipLevels = 1;
+    desc->ArraySize = 1;
+    desc->Format = (DXGI_FORMAT)pool->format;
+    desc->SampleDesc.Count = 1;
+    desc->Usage = D3D11_USAGE_DEFAULT;
+    desc->BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    /* Windows also sets D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE; nothing here needs them */
+    pool->buffers_out++;
+    ID3D11Device_AddRef( (*device = pool->d3d11_device) );
     ReleaseSRWLockExclusive( &pool->lock );
-
-    if (FAILED(hr)) WARN( "failed to create a %ux%u texture, hr %#lx.\n", desc.Width, desc.Height, hr );
-    return hr;
+    return S_OK;
 }
 
+/* gives back a buffer, with the texture made for it or without (NULL) */
 void frame_pool_return_buffer( struct frame_pool *pool, ID3D11Texture2D *texture )
 {
-    BOOL keep;
-
     AcquireSRWLockExclusive( &pool->lock );
     if (pool->buffers_out) pool->buffers_out--;
-    keep = !pool->closed && texture_matches( pool, texture ) && pool->free_count < max( pool->buffer_count, 1 );
-    if (keep)
-    {
-        ID3D11Texture2D **textures = realloc( pool->free_textures, (pool->free_count + 1) * sizeof(*textures) );
-        if (textures)
-        {
-            pool->free_textures = textures;
-            pool->free_textures[pool->free_count++] = texture;
-        }
-        else keep = FALSE;
-    }
     ReleaseSRWLockExclusive( &pool->lock );
 
-    if (!keep) ID3D11Texture2D_Release( texture );
+    if (texture) ID3D11Texture2D_Release( texture );
 }
 
 struct arrived_callback
@@ -272,6 +229,50 @@ static const struct IDispatcherQueueHandlerVtbl arrived_callback_vtbl =
     arrived_callback_Invoke,
 };
 
+#define WM_FRAME_ARRIVED (WM_APP + 1)
+
+static LRESULT CALLBACK pool_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
+{
+    if (msg == WM_FRAME_ARRIVED)
+    {
+        struct frame_pool *pool = (struct frame_pool *)lparam;
+
+        InterlockedExchange( &pool->posted, 0 );
+        event_list_invoke( &pool->frame_arrived, (IInspectable *)&pool->IDirect3D11CaptureFramePool_iface );
+        frame_pool_release( pool );
+        return 0;
+    }
+    return DefWindowProcW( hwnd, msg, wparam, lparam );
+}
+
+static BOOL WINAPI register_pool_window_class( INIT_ONCE *once, void *param, void **context )
+{
+    WNDCLASSW class = {0};
+
+    class.lpfnWndProc = pool_window_proc;
+    GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                        (const WCHAR *)pool_window_proc, &class.hInstance );
+    class.lpszClassName = L"WineGraphicsCaptureFramePool";
+    *context = (void *)class.hInstance;
+    return RegisterClassW( &class ) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+}
+
+/* a message-only window of the creating thread, for a pool from Create on a thread without a dispatcher queue */
+static HWND create_pool_window(void)
+{
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    HINSTANCE instance;
+
+    if (!InitOnceExecuteOnce( &once, register_pool_window_class, NULL, (void **)&instance )) return NULL;
+    return CreateWindowExW( 0, L"WineGraphicsCaptureFramePool", NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, instance, NULL );
+}
+
+static void destroy_pool_window( HWND window )
+{
+    if (GetWindowThreadProcessId( window, NULL ) == GetCurrentThreadId()) DestroyWindow( window );
+    else PostMessageW( window, WM_CLOSE, 0, 0 );
+}
+
 static void pool_raise_frame_arrived( struct frame_pool *pool )
 {
     struct arrived_callback *callback;
@@ -283,7 +284,18 @@ static void pool_raise_frame_arrived( struct frame_pool *pool )
         event_list_invoke( &pool->frame_arrived, (IInspectable *)&pool->IDirect3D11CaptureFramePool_iface );
         return;
     }
-    if (!pool->queue) return;
+    if (!pool->queue)
+    {
+        /* without a dispatcher queue, through the creating thread's messages; one message at a time */
+        if (!pool->window || InterlockedExchange( &pool->posted, 1 )) return;
+        frame_pool_add_ref( pool );
+        if (!PostMessageW( pool->window, WM_FRAME_ARRIVED, 0, (LPARAM)pool ))
+        {
+            pool->posted = 0;
+            frame_pool_release( pool );
+        }
+        return;
+    }
     if (!(callback = calloc( 1, sizeof(*callback) ))) return;
     callback->IDispatcherQueueHandler_iface.lpVtbl = &arrived_callback_vtbl;
     callback->ref = 1;
@@ -327,7 +339,7 @@ struct capture_frame
     IDirect3D11CaptureFrame IDirect3D11CaptureFrame_iface;
     IClosable IClosable_iface;
     IUnknown *marshal;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;   /* holds the strong count */
 
     SRWLOCK lock;
     struct frame_pool *pool;
@@ -353,6 +365,8 @@ static HRESULT WINAPI frame_QueryInterface( IDirect3D11CaptureFrame *iface, REFI
         *out = &impl->IDirect3D11CaptureFrame_iface;
     else if (IsEqualGUID( iid, &IID_IClosable ))
         *out = &impl->IClosable_iface;
+    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+        *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
     else if (IsEqualGUID( iid, &IID_IMarshal ))
         return IUnknown_QueryInterface( impl->marshal, iid, out );
     else
@@ -378,13 +392,13 @@ static void frame_close( struct capture_frame *impl )
 
 static ULONG WINAPI frame_AddRef( IDirect3D11CaptureFrame *iface )
 {
-    return InterlockedIncrement( &impl_from_IDirect3D11CaptureFrame( iface )->ref );
+    return weak_reference_strong_add_ref( &impl_from_IDirect3D11CaptureFrame( iface )->weak_reference_source );
 }
 
 static ULONG WINAPI frame_Release( IDirect3D11CaptureFrame *iface )
 {
     struct capture_frame *impl = impl_from_IDirect3D11CaptureFrame( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_reference_source );
 
     if (!ref)
     {
@@ -524,10 +538,17 @@ static HRESULT create_frame( struct frame_pool *pool, struct queued_frame *queue
     }
     impl->IDirect3D11CaptureFrame_iface.lpVtbl = &frame_vtbl;
     impl->IClosable_iface.lpVtbl = &frame_closable_vtbl;
-    impl->ref = 1;
     InitializeSRWLock( &impl->lock );
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source,
+                                                (IUnknown *)&impl->IDirect3D11CaptureFrame_iface )))
+    {
+        IInspectable_Release( surface );
+        free( impl );
+        return hr;
+    }
     if (FAILED(hr = CoCreateFreeThreadedMarshaler( (IUnknown *)&impl->IDirect3D11CaptureFrame_iface, &impl->marshal )))
     {
+        weak_reference_strong_release( &impl->weak_reference_source );
         IInspectable_Release( surface );
         free( impl );
         return hr;
@@ -536,6 +557,7 @@ static HRESULT create_frame( struct frame_pool *pool, struct queued_frame *queue
     IInspectable_Release( surface );
     if (FAILED(hr))
     {
+        weak_reference_strong_release( &impl->weak_reference_source );
         IUnknown_Release( impl->marshal );
         free( impl );
         return hr;
@@ -560,6 +582,8 @@ static HRESULT WINAPI pool_QueryInterface( IDirect3D11CaptureFramePool *iface, R
         *out = &impl->IDirect3D11CaptureFramePool_iface;
     else if (IsEqualGUID( iid, &IID_IClosable ))
         *out = &impl->IClosable_iface;
+    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+        *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
     else if (IsEqualGUID( iid, &IID_IMarshal ))
         return IUnknown_QueryInterface( impl->marshal, iid, out );
     else
@@ -574,7 +598,7 @@ static HRESULT WINAPI pool_QueryInterface( IDirect3D11CaptureFramePool *iface, R
 static ULONG WINAPI pool_AddRef( IDirect3D11CaptureFramePool *iface )
 {
     struct frame_pool *impl = impl_from_IDirect3D11CaptureFramePool( iface );
-    ULONG ref = InterlockedIncrement( &impl->ref );
+    ULONG ref = weak_reference_strong_add_ref( &impl->weak_reference_source );
     TRACE( "iface %p increasing refcount to %lu.\n", iface, ref );
     return ref;
 }
@@ -586,7 +610,6 @@ static void pool_close( struct frame_pool *impl )
     AcquireSRWLockExclusive( &impl->lock );
     impl->closed = TRUE;
     pool_drop_queued( impl, &dropped );
-    pool_drop_free_textures( impl );
     ReleaseSRWLockExclusive( &impl->lock );
 
     release_dropped( impl, &dropped );
@@ -595,20 +618,19 @@ static void pool_close( struct frame_pool *impl )
 static ULONG WINAPI pool_Release( IDirect3D11CaptureFramePool *iface )
 {
     struct frame_pool *impl = impl_from_IDirect3D11CaptureFramePool( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_reference_source );
 
     TRACE( "iface %p decreasing refcount to %lu.\n", iface, ref );
 
     if (!ref)
     {
         /* the frames and the queued callbacks hold the pool, so nothing is out now */
-        impl->ref = 1;
         pool_close( impl );
         event_list_clear( &impl->frame_arrived );
         if (impl->queue) IDispatcherQueue_Release( impl->queue );
+        if (impl->window) destroy_pool_window( impl->window );
         ID3D11Device_Release( impl->d3d11_device );
         IDirect3DDevice_Release( impl->device );
-        free( impl->free_textures );
         IUnknown_Release( impl->marshal );
         free( impl );
     }
@@ -667,7 +689,6 @@ static HRESULT WINAPI pool_Recreate( IDirect3D11CaptureFramePool *iface, IDirect
     impl->format = format;
     impl->buffer_count = buffer_count;
     impl->size = size;
-    pool_drop_free_textures( impl );
     ReleaseSRWLockExclusive( &impl->lock );
 
     ID3D11Device_Release( old_d3d11_device );
@@ -843,8 +864,14 @@ static HRESULT create_pool( IDirect3DDevice *device, DirectXPixelFormat format, 
     }
     impl->IDirect3D11CaptureFramePool_iface.lpVtbl = &pool_vtbl;
     impl->IClosable_iface.lpVtbl = &pool_closable_vtbl;
-    impl->ref = 1;
     InitializeSRWLock( &impl->lock );
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source,
+                                                (IUnknown *)&impl->IDirect3D11CaptureFramePool_iface )))
+    {
+        ID3D11Device_Release( impl->d3d11_device );
+        free( impl );
+        return hr;
+    }
     IDirect3DDevice_AddRef( (impl->device = device) );
     impl->format = format;
     impl->buffer_count = buffer_count;
@@ -852,10 +879,12 @@ static HRESULT create_pool( IDirect3DDevice *device, DirectXPixelFormat format, 
     list_init( &impl->queued );
     event_list_init( &impl->frame_arrived );
     impl->free_threaded = free_threaded;
-    if (!free_threaded) impl->queue = current_dispatcher_queue();
+    if (!free_threaded && !(impl->queue = current_dispatcher_queue())) impl->window = create_pool_window();
     if (FAILED(hr = CoCreateFreeThreadedMarshaler( (IUnknown *)&impl->IDirect3D11CaptureFramePool_iface, &impl->marshal )))
     {
         if (impl->queue) IDispatcherQueue_Release( impl->queue );
+        if (impl->window) DestroyWindow( impl->window );
+        weak_reference_strong_release( &impl->weak_reference_source );
         ID3D11Device_Release( impl->d3d11_device );
         IDirect3DDevice_Release( impl->device );
         free( impl );
