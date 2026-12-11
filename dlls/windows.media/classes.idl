@@ -27,6 +27,13 @@ import "windows.media.transcoding.idl";
 namespace Windows.Media.ClosedCaptioning {
     runtimeclass ClosedCaptionProperties;
 }
+namespace Windows.Media.MediaProperties {
+    runtimeclass AudioEncodingProperties;
+    runtimeclass ContainerEncodingProperties;
+    runtimeclass MediaEncodingProfile;
+    runtimeclass MediaPropertySet;
+    runtimeclass VideoEncodingProperties;
+}
 namespace Windows.Media.Transcoding {
     runtimeclass MediaTranscoder;
 }

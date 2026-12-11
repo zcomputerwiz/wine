@@ -5,4 +5,5 @@ SOURCES = \
 	captions.c \
 	classes.idl \
 	main.c \
+	mediaprops.c \
 	transcoder.c
