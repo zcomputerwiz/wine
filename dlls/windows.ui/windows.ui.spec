@@ -6,5 +6,6 @@
 @ stub CreateControlInput
 @ stub CreateControlInputEx
 @ stdcall WineUICreateCoreWindow(ptr)
+@ stdcall WineUICreateIslandCoreWindow(ptr)
 @ stdcall WineUIDetachCoreWindow(ptr)
 @ stdcall WineUIExitCoreWindow(ptr)
