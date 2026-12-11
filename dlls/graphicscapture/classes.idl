@@ -24,5 +24,8 @@
 import "windows.graphics.capture.idl";
 
 namespace Windows.Graphics.Capture {
+    runtimeclass Direct3D11CaptureFramePool;
+    runtimeclass GraphicsCaptureAccess;
+    runtimeclass GraphicsCaptureItem;
     runtimeclass GraphicsCaptureSession;
 }

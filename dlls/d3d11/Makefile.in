@@ -1,7 +1,9 @@
 MODULE    = d3d11.dll
 IMPORTLIB = d3d11
 IMPORTS   = dxguid uuid dxgi wined3d win32u
+DELAYIMPORTS = combase
 EXTRAINCL = $(VKD3D_PE_CFLAGS)
+PARENTSRC = ../coremessaging
 
 VER_FILEDESCRIPTION_STR = "Wine Direct3D"
 VER_PRODUCTVERSION      = 7,0,6002,18107
@@ -17,4 +19,6 @@ SOURCES = \
 	state.c \
 	texture.c \
 	utils.c \
-	view.c
+	view.c \
+	weakref.c \
+	winrt.c

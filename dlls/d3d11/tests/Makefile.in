@@ -1,6 +1,7 @@
 TESTDLL = d3d11.dll
-IMPORTS = d3d11 dxgi user32 gdi32 d3dcompiler
+IMPORTS = d3d11 dxgi user32 gdi32 d3dcompiler combase
 
 SOURCES = \
 	d3d11.c \
-	resource.rc
+	resource.rc \
+	winrt.c

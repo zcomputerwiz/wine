@@ -24,6 +24,12 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(capture);
 
+HRESULT create_hstring( const WCHAR *str, HSTRING *out )
+{
+    if (!out) return E_POINTER;
+    return WindowsCreateString( str, wcslen( str ), out );
+}
+
 HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **factory )
 {
     const WCHAR *buffer = WindowsGetStringRawBuffer( classid, NULL );
@@ -34,6 +40,12 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
 
     if (!wcscmp( buffer, RuntimeClass_Windows_Graphics_Capture_GraphicsCaptureSession ))
         IActivationFactory_QueryInterface( session_factory, &IID_IActivationFactory, (void **)factory );
+    if (!wcscmp( buffer, RuntimeClass_Windows_Graphics_Capture_GraphicsCaptureItem ))
+        IActivationFactory_QueryInterface( item_factory, &IID_IActivationFactory, (void **)factory );
+    if (!wcscmp( buffer, RuntimeClass_Windows_Graphics_Capture_Direct3D11CaptureFramePool ))
+        IActivationFactory_QueryInterface( pool_factory, &IID_IActivationFactory, (void **)factory );
+    if (!wcscmp( buffer, RuntimeClass_Windows_Graphics_Capture_GraphicsCaptureAccess ))
+        IActivationFactory_QueryInterface( access_factory, &IID_IActivationFactory, (void **)factory );
 
     if (*factory) return S_OK;
     return CLASS_E_CLASSNOTAVAILABLE;
