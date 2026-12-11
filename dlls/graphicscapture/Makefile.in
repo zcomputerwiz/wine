@@ -1,5 +1,5 @@
 MODULE  = graphicscapture.dll
-IMPORTS = combase user32 d3d11
+IMPORTS = combase user32 gdi32 d3d11
 DELAYIMPORTS = dwmapi
 PARENTSRC = ../coremessaging
 

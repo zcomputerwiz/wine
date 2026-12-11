@@ -88,7 +88,7 @@ struct frame_pool;
 struct frame_pool *frame_pool_from_iface( IDirect3D11CaptureFramePool *iface );
 void frame_pool_add_ref( struct frame_pool *pool );
 void frame_pool_release( struct frame_pool *pool );
-HRESULT frame_pool_get_buffer( struct frame_pool *pool, ID3D11Device **device, ID3D11Texture2D **texture );
+HRESULT frame_pool_get_buffer( struct frame_pool *pool, ID3D11Device **device, D3D11_TEXTURE2D_DESC *desc );
 void frame_pool_return_buffer( struct frame_pool *pool, ID3D11Texture2D *texture );
 void frame_pool_queue_frame( struct frame_pool *pool, ID3D11Texture2D *texture, SizeInt32 content_size, TimeSpan time );
 HRESULT create_capture_session( struct frame_pool *pool, IGraphicsCaptureItem *item, IGraphicsCaptureSession **out );
