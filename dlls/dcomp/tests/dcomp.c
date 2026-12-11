@@ -2272,6 +2272,12 @@ enum gpu_scene_kind
     GPU_SCENE_SCALE,
     GPU_SCENE_GROUP,
     GPU_SCENE_UNDERLAY,
+    /* the target is a NOREDIRECTIONBITMAP | LAYERED child covering a white parent: no layered call, one
+     * UpdateLayeredWindow call before the target, SetLayeredWindowAttributes alpha 128, alpha 255 */
+    GPU_SCENE_LAYERED,
+    GPU_SCENE_LAYERED_ULW,
+    GPU_SCENE_LAYERED_ALPHA,
+    GPU_SCENE_LAYERED_OPAQUE,
 };
 
 /* the GDI background of the underlay scene's window (a DIB pixel 0x40a020); an earlier one is painted first */
@@ -2332,13 +2338,62 @@ static BOOL compose_gpu_scene(enum gpu_scene_kind kind, DWORD *pixels, struct dc
     IDXGIDevice *dxgi_device;
     ID3D11Texture2D *buffer;
     IDXGIAdapter *adapter;
+    HWND hwnd, parent = NULL;
     BOOL ret = FALSE;
     unsigned int i;
     HRESULT hr;
-    HWND hwnd;
 
     memset(stats, 0, sizeof(*stats));
-    if (kind == GPU_SCENE_UNDERLAY)
+    if (kind >= GPU_SCENE_LAYERED)
+    {
+        static ATOM class;
+
+        if (!class)
+        {
+            WNDCLASSW wc = {0};
+
+            wc.lpfnWndProc = DefWindowProcW;
+            wc.hInstance = GetModuleHandleW(NULL);
+            wc.hbrBackground = GetStockObject(WHITE_BRUSH);
+            wc.lpszClassName = L"dcomp_gpu_white";
+            class = RegisterClassW(&wc);
+        }
+        parent = CreateWindowExW(WS_EX_TOPMOST, L"dcomp_gpu_white", L"dcomp_gpu_scene", WS_POPUP | WS_VISIBLE,
+                0, 0, GPU_SCENE_SIZE, GPU_SCENE_SIZE, NULL, NULL, NULL, NULL);
+        UpdateWindow(parent);
+        /* Windows needs a Windows 8 manifest for a layered child */
+        hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED, L"static", NULL, WS_CHILD | WS_VISIBLE,
+                0, 0, GPU_SCENE_SIZE, GPU_SCENE_SIZE, parent, NULL, NULL, NULL);
+        if (!hwnd)
+        {
+            win_skip("No layered child window.\n");
+            DestroyWindow(parent);
+            return FALSE;
+        }
+        if (kind == GPU_SCENE_LAYERED_ULW)
+        {
+            /* an opaque green bitmap: Windows shows the composition tree instead */
+            BITMAPINFO info = {{sizeof(BITMAPINFOHEADER), GPU_SCENE_SIZE, -GPU_SCENE_SIZE, 1, 32, BI_RGB}};
+            BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+            SIZE size = {GPU_SCENE_SIZE, GPU_SCENE_SIZE};
+            POINT origin = {0, 0};
+            HDC memory = CreateCompatibleDC(NULL);
+            HBITMAP bitmap;
+            DWORD *bits;
+
+            bitmap = CreateDIBSection(memory, &info, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+            SelectObject(memory, bitmap);
+            for (i = 0; i < GPU_SCENE_SIZE * GPU_SCENE_SIZE; ++i) bits[i] = 0xff00ff00;
+            ok(UpdateLayeredWindow(hwnd, NULL, NULL, &size, memory, &origin, 0, &blend, ULW_ALPHA),
+                    "UpdateLayeredWindow failed, error %lu.\n", GetLastError());
+            DeleteDC(memory);
+            DeleteObject(bitmap);
+        }
+        else if (kind != GPU_SCENE_LAYERED)
+            ok(SetLayeredWindowAttributes(hwnd, 0, kind == GPU_SCENE_LAYERED_ALPHA ? 128 : 255, LWA_ALPHA),
+                    "SetLayeredWindowAttributes failed.\n");
+    }
+    else if (kind == GPU_SCENE_UNDERLAY)
     {
         /* a window with a painted GDI background and no opaque layer over all of it: the underlay shows through A
          * and around both layers */
@@ -2366,6 +2421,7 @@ static BOOL compose_gpu_scene(enum gpu_scene_kind kind, DWORD *pixels, struct dc
     {
         skip("No D3D11 device.\n");
         DestroyWindow(hwnd);
+        if (parent) DestroyWindow(parent);
         return FALSE;
     }
     hr = pDCompositionCreateDevice2((IUnknown *)device, &IID_IDCompositionDesktopDevice, (void **)&desktop_device);
@@ -2515,6 +2571,7 @@ done:
     IDCompositionDesktopDevice_Release(desktop_device);
     ID3D11Device_Release(device);
     DestroyWindow(hwnd);
+    if (parent) DestroyWindow(parent);
     return ret;
 }
 
@@ -2663,6 +2720,62 @@ static void test_gpu_scene(void)
 done:
     free(gpu);
     free(cpu);
+}
+
+/* A NOREDIRECTIONBITMAP | LAYERED target (Chromium's DirectComposition child) shows the composition tree as a plain
+ * window does when it has no layered attributes, also after UpdateLayeredWindow, whose bitmap is not shown. Alpha
+ * from SetLayeredWindowAttributes multiplies the tree. On Wine the first two and alpha 255 take the GPU scene route;
+ * other alpha falls back with reason 9 (a layered window). Pixels are 0xRRGGBB, over the parent's white. */
+static void test_gpu_scene_layered(void)
+{
+    static const struct
+    {
+        enum gpu_scene_kind kind;
+        unsigned int reason;
+        DWORD in_a, in_b;
+        const char *name;
+        BOOL todo;  /* Wine shows the UpdateLayeredWindow bitmap (BNPAD-19) and no window alpha (BNPAD-20) */
+    }
+    tests[] =
+    {
+        /* A: premultiplied (0.25, 0, 0.5, 0.5) over white; B: opaque (0, 0.5, 1) */
+        {GPU_SCENE_LAYERED, 0, 0xbf80ff, 0x0080ff, "no attributes"},
+        {GPU_SCENE_LAYERED_ULW, 0, 0xbf80ff, 0x0080ff, "UpdateLayeredWindow", TRUE},
+        {GPU_SCENE_LAYERED_ALPHA, 9, 0xdfc0ff, 0x80c0ff, "alpha 128", TRUE},
+        {GPU_SCENE_LAYERED_OPAQUE, 0, 0xbf80ff, 0x0080ff, "alpha 255"},
+    };
+    unsigned int size = GPU_SCENE_SIZE * GPU_SCENE_SIZE, i;
+    struct dcomp_stats stats;
+    DWORD *pixels, pixel;
+    BOOL have_stats;
+
+    pixels = calloc(size, sizeof(*pixels));
+    for (i = 0; i < ARRAY_SIZE(tests); ++i)
+    {
+        winetest_push_context("%s", tests[i].name);
+        have_stats = compose_gpu_scene(tests[i].kind, pixels, &stats);
+        pixel = pixels[20 * GPU_SCENE_SIZE + 20];
+        todo_wine_if(tests[i].todo)
+        ok(pixel_diff(pixel, tests[i].in_a) <= 2, "Got %#lx in A, expected %#lx.\n", pixel, tests[i].in_a);
+        pixel = pixels[110 * GPU_SCENE_SIZE + 100];
+        todo_wine_if(tests[i].todo)
+        ok(pixel_diff(pixel, tests[i].in_b) <= 2, "Got %#lx in B, expected %#lx.\n", pixel, tests[i].in_b);
+        /* nothing of the tree here: the parent shows, never the UpdateLayeredWindow bitmap */
+        pixel = pixels[190 * GPU_SCENE_SIZE + 190];
+        todo_wine_if(tests[i].todo)
+        ok(pixel == 0xffffff, "Got %#lx outside the layers.\n", pixel);
+        if (have_stats && stats.gpu_scene_reason != 1 && stats.gpu_scene_reason != 2)
+        {
+            ok(stats.gpu_scene_reason == tests[i].reason, "Got reason %u, expected %u.\n",
+                    stats.gpu_scene_reason, tests[i].reason);
+            if (tests[i].reason)
+                ok(stats.cpu_compositions >= 1, "Got %I64u CPU compositions.\n", stats.cpu_compositions);
+            else
+                ok(stats.gpu_compositions >= 1, "Got %I64u GPU compositions.\n", stats.gpu_compositions);
+        }
+        winetest_pop_context();
+    }
+    free(pixels);
 }
 
 /* IDCompositionVisualDebug and IDCompositionVisual3 are the visual itself; SetVisible(FALSE) and SetOpacity(0) take a visual
@@ -5141,6 +5254,7 @@ START_TEST(dcomp)
     test_surface_snapshots();
     test_cpu_composition_fast();
     test_gpu_scene();
+    test_gpu_scene_layered();
     test_visual3();
     test_surface_partial_clear();
     test_shared_visual_portal();

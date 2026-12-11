@@ -118,7 +118,7 @@ struct wined3d_dcomp_scene_update
     struct wined3d_texture *surface;
     struct wined3d_dcomp_background *background;
     BOOL has_scene;
-    BOOL layered;   /* the target window was WS_EX_LAYERED when the scene was published */
+    BOOL layered;   /* the target window was shown as layered when the scene was published (dcomp_window_layered) */
 };
 
 /* Scenes per swap chain besides the one the CS shows: queued, or retired and not yet collected. */
@@ -316,6 +316,23 @@ static void dcomp_scene_reserve(struct wined3d_swapchain *swapchain)
     }
 }
 
+/* Whether a composition target window is shown as a layered window. On Windows a layered window without a
+ * redirection bitmap (Chromium's DirectComposition child) shows its composition tree as a plain window does, also
+ * after UpdateLayeredWindow, unless SetLayeredWindowAttributes applies a colour key or an alpha below 255. The
+ * server's layered info, which GetLayeredWindowAttributes reads, is set only by SetLayeredWindowAttributes: never by
+ * UpdateLayeredWindow, which fails once it is set. */
+static BOOL dcomp_window_layered(HWND hwnd, DWORD ex_style)
+{
+    DWORD flags;
+    COLORREF key;
+    BYTE alpha;
+
+    if (!(ex_style & WS_EX_LAYERED)) return FALSE;
+    if (!(ex_style & WS_EX_NOREDIRECTIONBITMAP)) return TRUE;
+    if (!GetLayeredWindowAttributes(hwnd, &key, &alpha, &flags)) return FALSE;
+    return (flags & LWA_COLORKEY) || ((flags & LWA_ALPHA) && alpha != 0xff);
+}
+
 /* Under wined3d_mutex, after dcomp_scene_reserve. Takes over the references in scene, surface and background, and
  * queues them to the CS; update is a preallocated object. */
 static void dcomp_scene_publish(struct wined3d_swapchain *swapchain, struct wined3d_dcomp_scene_update *update,
@@ -330,7 +347,8 @@ static void dcomp_scene_publish(struct wined3d_swapchain *swapchain, struct wine
     update->background = background;
     update->has_scene = has_scene;
     /* read here, once per Commit, so the CS's GPU scene route makes no win32u call per present */
-    update->layered = scene->target_hwnd && (GetWindowLongW(scene->target_hwnd, GWL_EXSTYLE) & WS_EX_LAYERED);
+    update->layered = scene->target_hwnd
+            && dcomp_window_layered(scene->target_hwnd, GetWindowLongW(scene->target_hwnd, GWL_EXSTYLE));
 
     /* the application side's view: geometry only, its own references to the surface and background */
     swapchain->app_scene.target_hwnd = scene->target_hwnd;
@@ -360,7 +378,7 @@ static HRESULT dcomp_background_for_window(struct wined3d_swapchain *swapchain, 
 
     *out = NULL;
     /* These windows have no ordinary opaque GDI redirection underlay. */
-    if (ex_style & WS_EX_LAYERED) return S_OK;
+    if (dcomp_window_layered(hwnd, ex_style)) return S_OK;
     if (ex_style & WS_EX_NOREDIRECTIONBITMAP)
     {
         /* A child target without a redirection bitmap (a WinUI island: the tab strip, menu row and status bar of a
