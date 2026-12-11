@@ -162,6 +162,7 @@ static void test_CoreCursor(void)
 
     ICoreCursorFactory_Release( cursor_factory );
     IActivationFactory_Release( factory );
+}
 
 /* the window XamlShim gives a XAML Islands thread (Wine only); its shape is the one measured on Windows 11 after
  * WindowsXamlManager.InitializeForCurrentThread */
