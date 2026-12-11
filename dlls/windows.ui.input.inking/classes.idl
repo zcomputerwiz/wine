@@ -30,5 +30,6 @@ namespace Windows.UI.Input.Inking {
 }
 
 namespace Windows.UI.Input.Inking.Core {
+    runtimeclass CoreInkIndependentInputSource;
     runtimeclass CoreWetStrokeUpdateSource;
 }

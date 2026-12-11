@@ -408,6 +408,7 @@ SOURCES = \
 	inaddr.h \
 	indexsrv.idl \
 	initguid.h \
+	inkrenderer.idl \
 	inputpaneinterop.idl \
 	inputscope.idl \
 	inseng.idl \

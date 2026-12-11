@@ -38,6 +38,7 @@
 #define WIDL_using_Windows_UI_Input_Inking_Core
 #include "windows.foundation.h"
 #include "windows.ui.input.inking.h"
+#include "inkrenderer.h"
 
 #include "wine/test.h"
 
@@ -623,6 +624,10 @@ static void test_InkPresenter(void)
     InkHighContrastAdjustment high_contrast;
     ICoreWetStrokeUpdateSourceStatics *wet_statics;
     ICoreWetStrokeUpdateSource *wet, *wet2;
+    ICoreInkIndependentInputSourceStatics *independent_statics;
+    ICoreInkIndependentInputSource *independent, *independent2;
+    ICoreInkIndependentInputSource2 *independent_2;
+    ICoreCursor *cursor;
     IInkPresenterRulerFactory *ruler_factory;
     IInkPresenterRuler *ruler, *ruler2;
     IWeakReferenceSource *weak_source;
@@ -912,6 +917,41 @@ static void test_InkPresenter(void)
     ok( hr == E_POINTER, "got hr %#lx.\n", hr );
     ICoreWetStrokeUpdateSourceStatics_Release( wet_statics );
 
+    /* the independent input of a presenter: the same source each time, no cursor until one is set */
+    hr = WindowsCreateString( RuntimeClass_Windows_UI_Input_Inking_Core_CoreInkIndependentInputSource,
+                              wcslen( RuntimeClass_Windows_UI_Input_Inking_Core_CoreInkIndependentInputSource ), &str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = RoGetActivationFactory( str, &IID_ICoreInkIndependentInputSourceStatics, (void **)&independent_statics );
+    WindowsDeleteString( str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = ICoreInkIndependentInputSourceStatics_Create( independent_statics, presenter, &independent );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = ICoreInkIndependentInputSourceStatics_Create( independent_statics, presenter, &independent2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( independent == independent2, "got different objects.\n" );
+    ICoreInkIndependentInputSource_Release( independent2 );
+    hr = ICoreInkIndependentInputSource_get_InkPresenter( independent, &presenter2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( presenter2 == presenter, "got another presenter.\n" );
+    IInkPresenter_Release( presenter2 );
+    hr = ICoreInkIndependentInputSource_add_PointerPressing( independent, (void *)&handler, &token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = ICoreInkIndependentInputSource_remove_PointerPressing( independent, token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = ICoreInkIndependentInputSource_QueryInterface( independent, &IID_ICoreInkIndependentInputSource2, (void **)&independent_2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    cursor = (ICoreCursor *)0xdeadbeef;
+    hr = ICoreInkIndependentInputSource2_get_PointerCursor( independent_2, &cursor );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( !cursor, "got cursor %p.\n", cursor );
+    hr = ICoreInkIndependentInputSource2_put_PointerCursor( independent_2, NULL );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ICoreInkIndependentInputSource2_Release( independent_2 );
+    ICoreInkIndependentInputSource_Release( independent );
+    hr = ICoreInkIndependentInputSourceStatics_Create( independent_statics, NULL, &independent );
+    ok( hr == E_POINTER, "got hr %#lx.\n", hr );
+    ICoreInkIndependentInputSourceStatics_Release( independent_statics );
+
     /* the parts keep the presenter alive; the last release frees the handlers */
     IInkPresenter_Release( presenter );
     ok( handler_refs == 2, "got %ld references.\n", handler_refs );
@@ -929,6 +969,57 @@ static void test_InkPresenter(void)
     IWeakReference_Release( weak );
 }
 
+/* InkD2DRenderer: a COM class; its argument checks come before any drawing */
+static void test_InkD2DRenderer(void)
+{
+    IInkD2DRenderer2 *renderer2;
+    IInkD2DRenderer *renderer;
+    IInkStrokeContainer *container;
+    IVectorView_InkStroke *strokes;
+    IInspectable *inspectable;
+    HSTRING str;
+    HRESULT hr;
+
+    hr = CoCreateInstance( &CLSID_InkD2DRenderer, NULL, CLSCTX_INPROC_SERVER, &IID_IInkD2DRenderer, (void **)&renderer );
+    ok( hr == S_OK || broken( hr == REGDB_E_CLASSNOTREG ), "got hr %#lx.\n", hr );
+    if (hr != S_OK)
+    {
+        win_skip( "InkD2DRenderer not registered, skipping tests.\n" );
+        return;
+    }
+    check_interface( renderer, &IID_IUnknown, TRUE );
+    check_interface( renderer, &IID_IInkD2DRenderer2, TRUE );
+    check_interface( renderer, &IID_IInspectable, FALSE );
+
+    hr = IInkD2DRenderer_Draw( renderer, NULL, NULL, FALSE );
+    ok( hr == E_POINTER, "got hr %#lx.\n", hr );
+
+    /* the strokes of an empty container, without a device context */
+    hr = WindowsCreateString( RuntimeClass_Windows_UI_Input_Inking_InkStrokeContainer,
+                              wcslen( RuntimeClass_Windows_UI_Input_Inking_InkStrokeContainer ), &str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = RoActivateInstance( str, &inspectable );
+    WindowsDeleteString( str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInspectable_QueryInterface( inspectable, &IID_IInkStrokeContainer, (void **)&container );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IInspectable_Release( inspectable );
+    hr = IInkStrokeContainer_GetStrokes( container, &strokes );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInkD2DRenderer_Draw( renderer, NULL, (IUnknown *)strokes, FALSE );
+    ok( hr == E_POINTER, "got hr %#lx.\n", hr );
+
+    hr = IInkD2DRenderer_QueryInterface( renderer, &IID_IInkD2DRenderer2, (void **)&renderer2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInkD2DRenderer2_Draw( renderer2, NULL, NULL, USE_ORIGINAL_COLORS );
+    ok( hr == E_POINTER, "got hr %#lx.\n", hr );
+    IInkD2DRenderer2_Release( renderer2 );
+
+    IVectorView_InkStroke_Release( strokes );
+    IInkStrokeContainer_Release( container );
+    IInkD2DRenderer_Release( renderer );
+}
+
 START_TEST(inking)
 {
     HRESULT hr;
@@ -941,6 +1032,7 @@ START_TEST(inking)
     test_InkPresenterRuler();
     test_CoreWetStrokeUpdateSource();
     test_InkPresenter();
+    test_InkD2DRenderer();
 
     RoUninitialize();
 }

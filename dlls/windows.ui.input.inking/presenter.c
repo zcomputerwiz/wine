@@ -43,6 +43,8 @@ struct presenter
     IInkInputConfiguration2 IInkInputConfiguration2_iface;
     IInkSynchronizer IInkSynchronizer_iface;
     ICoreWetStrokeUpdateSource ICoreWetStrokeUpdateSource_iface;
+    ICoreInkIndependentInputSource ICoreInkIndependentInputSource_iface;
+    ICoreInkIndependentInputSource2 ICoreInkIndependentInputSource2_iface;
     struct weak_reference_source weak_reference_source;
 
     CRITICAL_SECTION cs;
@@ -78,6 +80,14 @@ struct presenter
     struct event_handlers wet_stopping;
     struct event_handlers wet_completed;
     struct event_handlers wet_canceled;
+    struct event_handlers independent_entering;
+    struct event_handlers independent_hovering;
+    struct event_handlers independent_exiting;
+    struct event_handlers independent_pressing;
+    struct event_handlers independent_moving;
+    struct event_handlers independent_releasing;
+    struct event_handlers independent_lost;
+    ICoreCursor *independent_cursor;
 };
 
 static void presenter_destroy( struct presenter *impl )
@@ -100,6 +110,14 @@ static void presenter_destroy( struct presenter *impl )
     event_handlers_clear( &impl->wet_stopping );
     event_handlers_clear( &impl->wet_completed );
     event_handlers_clear( &impl->wet_canceled );
+    event_handlers_clear( &impl->independent_entering );
+    event_handlers_clear( &impl->independent_hovering );
+    event_handlers_clear( &impl->independent_exiting );
+    event_handlers_clear( &impl->independent_pressing );
+    event_handlers_clear( &impl->independent_moving );
+    event_handlers_clear( &impl->independent_releasing );
+    event_handlers_clear( &impl->independent_lost );
+    if (impl->independent_cursor) ICoreCursor_Release( impl->independent_cursor );
     if (impl->container) IInkStrokeContainer_Release( impl->container );
     if (impl->attributes) IInkDrawingAttributes_Release( impl->attributes );
     impl->cs.DebugInfo->Spare[0] = 0;
@@ -890,6 +908,232 @@ static struct wet_statics wet_statics =
 
 IActivationFactory *wet_stroke_source_factory = &wet_statics.IActivationFactory_iface;
 
+/* CoreInkIndependentInputSource: a presenter's input on the input thread, the same object for the same presenter.
+ * Wine's presenter gets no input, so the events are never raised; the cursor is kept as given. */
+
+static HRESULT independent_other( ICoreInkIndependentInputSource *iface, REFIID iid, void **out )
+{
+    struct presenter *impl = CONTAINING_RECORD( iface, struct presenter, ICoreInkIndependentInputSource_iface );
+    IInspectable_AddRef( (IInspectable *)(*out = &impl->ICoreInkIndependentInputSource2_iface) );
+    return S_OK;
+}
+
+DEFINE_PART( independent, ICoreInkIndependentInputSource, RuntimeClass_Windows_UI_Input_Inking_Core_CoreInkIndependentInputSource,
+             &IID_ICoreInkIndependentInputSource2 )
+DEFINE_EVENT( independent, ICoreInkIndependentInputSource, PointerEntering, ITypedEventHandler_CoreInkIndependentInputSource_PointerEventArgs, independent_entering )
+DEFINE_EVENT( independent, ICoreInkIndependentInputSource, PointerHovering, ITypedEventHandler_CoreInkIndependentInputSource_PointerEventArgs, independent_hovering )
+DEFINE_EVENT( independent, ICoreInkIndependentInputSource, PointerExiting, ITypedEventHandler_CoreInkIndependentInputSource_PointerEventArgs, independent_exiting )
+DEFINE_EVENT( independent, ICoreInkIndependentInputSource, PointerPressing, ITypedEventHandler_CoreInkIndependentInputSource_PointerEventArgs, independent_pressing )
+DEFINE_EVENT( independent, ICoreInkIndependentInputSource, PointerMoving, ITypedEventHandler_CoreInkIndependentInputSource_PointerEventArgs, independent_moving )
+DEFINE_EVENT( independent, ICoreInkIndependentInputSource, PointerReleasing, ITypedEventHandler_CoreInkIndependentInputSource_PointerEventArgs, independent_releasing )
+DEFINE_EVENT( independent, ICoreInkIndependentInputSource, PointerLost, ITypedEventHandler_CoreInkIndependentInputSource_PointerEventArgs, independent_lost )
+
+static HRESULT WINAPI independent_get_InkPresenter( ICoreInkIndependentInputSource *iface, IInkPresenter **value )
+{
+    struct presenter *impl = impl_from_ICoreInkIndependentInputSource( iface );
+    TRACE( "iface %p, value %p.\n", iface, value );
+    IInkPresenter_AddRef( (*value = &impl->IInkPresenter_iface) );
+    return S_OK;
+}
+
+static const struct ICoreInkIndependentInputSourceVtbl independent_vtbl =
+{
+    independent_QueryInterface,
+    independent_AddRef,
+    independent_Release,
+    /* IInspectable methods */
+    independent_GetIids,
+    independent_GetRuntimeClassName,
+    independent_GetTrustLevel,
+    /* ICoreInkIndependentInputSource methods */
+    independent_add_PointerEntering,
+    independent_remove_PointerEntering,
+    independent_add_PointerHovering,
+    independent_remove_PointerHovering,
+    independent_add_PointerExiting,
+    independent_remove_PointerExiting,
+    independent_add_PointerPressing,
+    independent_remove_PointerPressing,
+    independent_add_PointerMoving,
+    independent_remove_PointerMoving,
+    independent_add_PointerReleasing,
+    independent_remove_PointerReleasing,
+    independent_add_PointerLost,
+    independent_remove_PointerLost,
+    independent_get_InkPresenter,
+};
+
+static HRESULT independent2_other( ICoreInkIndependentInputSource2 *iface, REFIID iid, void **out )
+{
+    struct presenter *impl = CONTAINING_RECORD( iface, struct presenter, ICoreInkIndependentInputSource2_iface );
+    IInspectable_AddRef( (IInspectable *)(*out = &impl->ICoreInkIndependentInputSource_iface) );
+    return S_OK;
+}
+
+DEFINE_PART( independent2, ICoreInkIndependentInputSource2, RuntimeClass_Windows_UI_Input_Inking_Core_CoreInkIndependentInputSource,
+             &IID_ICoreInkIndependentInputSource )
+
+static HRESULT WINAPI independent2_get_PointerCursor( ICoreInkIndependentInputSource2 *iface, ICoreCursor **value )
+{
+    struct presenter *impl = impl_from_ICoreInkIndependentInputSource2( iface );
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+
+    if (!value) return E_POINTER;
+    EnterCriticalSection( &impl->cs );
+    if ((*value = impl->independent_cursor)) ICoreCursor_AddRef( *value );
+    LeaveCriticalSection( &impl->cs );
+    return S_OK;
+}
+
+static HRESULT WINAPI independent2_put_PointerCursor( ICoreInkIndependentInputSource2 *iface, ICoreCursor *value )
+{
+    struct presenter *impl = impl_from_ICoreInkIndependentInputSource2( iface );
+    ICoreCursor *old;
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+
+    if (value) ICoreCursor_AddRef( value );
+    EnterCriticalSection( &impl->cs );
+    old = impl->independent_cursor;
+    impl->independent_cursor = value;
+    LeaveCriticalSection( &impl->cs );
+    if (old) ICoreCursor_Release( old );
+    return S_OK;
+}
+
+static const struct ICoreInkIndependentInputSource2Vtbl independent2_vtbl =
+{
+    independent2_QueryInterface,
+    independent2_AddRef,
+    independent2_Release,
+    /* IInspectable methods */
+    independent2_GetIids,
+    independent2_GetRuntimeClassName,
+    independent2_GetTrustLevel,
+    /* ICoreInkIndependentInputSource2 methods */
+    independent2_get_PointerCursor,
+    independent2_put_PointerCursor,
+};
+
+struct independent_statics
+{
+    IActivationFactory IActivationFactory_iface;
+    ICoreInkIndependentInputSourceStatics ICoreInkIndependentInputSourceStatics_iface;
+};
+
+static inline struct independent_statics *independent_statics_from_IActivationFactory( IActivationFactory *iface )
+{
+    return CONTAINING_RECORD( iface, struct independent_statics, IActivationFactory_iface );
+}
+
+static HRESULT WINAPI independent_factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
+{
+    struct independent_statics *impl = independent_statics_from_IActivationFactory( iface );
+
+    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
+
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
+        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
+    {
+        *out = &impl->IActivationFactory_iface;
+        return S_OK;
+    }
+    if (IsEqualGUID( iid, &IID_ICoreInkIndependentInputSourceStatics ))
+    {
+        *out = &impl->ICoreInkIndependentInputSourceStatics_iface;
+        return S_OK;
+    }
+
+    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+/* a static object */
+static ULONG WINAPI independent_factory_AddRef( IActivationFactory *iface ) { return 2; }
+static ULONG WINAPI independent_factory_Release( IActivationFactory *iface ) { return 1; }
+
+static HRESULT WINAPI independent_factory_GetIids( IActivationFactory *iface, ULONG *iid_count, IID **iids )
+{
+    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI independent_factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *class_name )
+{
+    FIXME( "iface %p, class_name %p stub!\n", iface, class_name );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI independent_factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *trust_level )
+{
+    FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI independent_factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
+{
+    FIXME( "iface %p, instance %p: not activatable.\n", iface, instance );
+    return E_NOTIMPL;
+}
+
+static const struct IActivationFactoryVtbl independent_factory_vtbl =
+{
+    independent_factory_QueryInterface,
+    independent_factory_AddRef,
+    independent_factory_Release,
+    /* IInspectable methods */
+    independent_factory_GetIids,
+    independent_factory_GetRuntimeClassName,
+    independent_factory_GetTrustLevel,
+    /* IActivationFactory methods */
+    independent_factory_ActivateInstance,
+};
+
+DEFINE_IINSPECTABLE( independent_statics, ICoreInkIndependentInputSourceStatics, struct independent_statics, IActivationFactory_iface )
+
+/* only Wine's presenters have an independent input source */
+static HRESULT WINAPI independent_statics_Create( ICoreInkIndependentInputSourceStatics *iface, IInkPresenter *ink_presenter,
+                                                  ICoreInkIndependentInputSource **source )
+{
+    struct presenter *impl;
+
+    TRACE( "iface %p, ink_presenter %p, source %p.\n", iface, ink_presenter, source );
+
+    if (!ink_presenter || !source) return E_POINTER;
+    if (ink_presenter->lpVtbl != &presenter_vtbl)
+    {
+        FIXME( "presenter %p is not Wine's.\n", ink_presenter );
+        *source = NULL;
+        return E_INVALIDARG;
+    }
+    impl = impl_from_IInkPresenter( ink_presenter );
+    ICoreInkIndependentInputSource_AddRef( (*source = &impl->ICoreInkIndependentInputSource_iface) );
+    return S_OK;
+}
+
+static const struct ICoreInkIndependentInputSourceStaticsVtbl independent_statics_vtbl =
+{
+    independent_statics_QueryInterface,
+    independent_statics_AddRef,
+    independent_statics_Release,
+    /* IInspectable methods */
+    independent_statics_GetIids,
+    independent_statics_GetRuntimeClassName,
+    independent_statics_GetTrustLevel,
+    /* ICoreInkIndependentInputSourceStatics methods */
+    independent_statics_Create,
+};
+
+static struct independent_statics independent_statics =
+{
+    {&independent_factory_vtbl},
+    {&independent_statics_vtbl},
+};
+
+IActivationFactory *independent_input_source_factory = &independent_statics.IActivationFactory_iface;
+
 /* a presenter has one ruler (Windows 11: a second one is an illegal call) */
 HRESULT presenter_add_ruler( IInkPresenter *ink_presenter )
 {
@@ -930,6 +1174,8 @@ HRESULT WINAPI WineInkCreatePresenter( IInkPresenter **out )
     impl->IInkInputConfiguration2_iface.lpVtbl = &input_config2_vtbl;
     impl->IInkSynchronizer_iface.lpVtbl = &synchronizer_vtbl;
     impl->ICoreWetStrokeUpdateSource_iface.lpVtbl = &wet_vtbl;
+    impl->ICoreInkIndependentInputSource_iface.lpVtbl = &independent_vtbl;
+    impl->ICoreInkIndependentInputSource2_iface.lpVtbl = &independent2_vtbl;
     if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source, (IUnknown *)&impl->IInkPresenter_iface )))
     {
         free( impl );
@@ -964,6 +1210,13 @@ HRESULT WINAPI WineInkCreatePresenter( IInkPresenter **out )
     event_handlers_init( &impl->wet_stopping );
     event_handlers_init( &impl->wet_completed );
     event_handlers_init( &impl->wet_canceled );
+    event_handlers_init( &impl->independent_entering );
+    event_handlers_init( &impl->independent_hovering );
+    event_handlers_init( &impl->independent_exiting );
+    event_handlers_init( &impl->independent_pressing );
+    event_handlers_init( &impl->independent_moving );
+    event_handlers_init( &impl->independent_releasing );
+    event_handlers_init( &impl->independent_lost );
 
     if (FAILED(hr = stroke_container_create( &impl->container )) ||
         FAILED(hr = IActivationFactory_ActivateInstance( drawing_attributes_factory, (IInspectable **)&impl->attributes )))
