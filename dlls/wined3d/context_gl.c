@@ -4831,7 +4831,7 @@ static void wined3d_context_gl_unload_numbered_array(struct wined3d_context_gl *
     context_gl->c.numbered_array_mask &= ~(1u << i);
 }
 
-static void wined3d_context_gl_unload_numbered_arrays(struct wined3d_context_gl *context_gl)
+void wined3d_context_gl_unload_numbered_arrays(struct wined3d_context_gl *context_gl)
 {
     uint32_t mask = context_gl->c.numbered_array_mask;
     unsigned int i;

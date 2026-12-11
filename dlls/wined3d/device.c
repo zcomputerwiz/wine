@@ -1466,6 +1466,7 @@ void wined3d_device_gl_delete_opengl_contexts_cs(void *object)
     context = context_acquire(device, NULL, 0);
     context_gl = wined3d_context_gl(context);
     device->blitter->ops->blitter_destroy(device->blitter, context);
+    wined3d_device_gl_destroy_dcomp_programs(device_gl, context_gl);
     device->shader_backend->shader_free_private(device, context);
     wined3d_device_gl_destroy_dummy_textures(device_gl, context_gl);
 

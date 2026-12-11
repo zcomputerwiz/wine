@@ -1929,6 +1929,8 @@ struct dcomp_stats
     UINT64 gpu_captures, cpu_readbacks, gpu_compositions, cpu_compositions;
     UINT64 surface_snapshots, surface_reuses, surface_map_readbacks, surface_downloads;
     UINT64 scene_drains, scene_waits;
+    UINT64 gpu_scene_fallbacks;
+    UINT32 gpu_scene_reason, reserved;
 };
 
 struct stress_draw_thread
@@ -2256,6 +2258,411 @@ static void test_surface_snapshots(void)
     refcount = ID3D11Device_Release(d3d11_device);
     ok(!refcount, "Device has %lu references left.\n", refcount);
     DestroyWindow(hwnd);
+}
+
+/* WineExplorer's D-GPU 1a: scenes of whole-pixel translations without clips are composed by a GLSL pass that must give
+ * the CPU compositor's pixels (exactly at opacity 1, within 1 per overlapping layer with fades); every other feature
+ * falls back to the CPU with a reason (wined3d's WINED3D_DCOMP_GPU_* codes). */
+enum gpu_scene_kind
+{
+    GPU_SCENE_PLAIN,
+    GPU_SCENE_FADE,
+    GPU_SCENE_CLIP,
+    GPU_SCENE_SUBPIXEL,
+    GPU_SCENE_SCALE,
+    GPU_SCENE_GROUP,
+    GPU_SCENE_UNDERLAY,
+};
+
+/* the GDI background of the underlay scene's window (a DIB pixel 0x40a020); an earlier one is painted first */
+#define GPU_SCENE_UNDERLAY_RGB RGB(0x40, 0xa0, 0x20)
+#define GPU_SCENE_STALE_RGB RGB(0xc0, 0x20, 0x60)
+#define GPU_SCENE_BOTTOM_RGB RGB(0x20, 0x40, 0xc0)  /* the final bottom half, a DIB pixel 0x2040c0 */
+
+#define GPU_SCENE_SIZE 200
+
+static void screen_pixels(HWND hwnd, unsigned int size, DWORD *pixels)
+{
+    BITMAPINFO info = {{sizeof(BITMAPINFOHEADER), size, -(int)size, 1, 32, BI_RGB}};
+    DWORD start = GetTickCount();
+    POINT point = {0, 0};
+    HDC screen, memory;
+    HBITMAP bitmap;
+    DWORD *bits;
+    unsigned int i;
+
+    ClientToScreen(hwnd, &point);
+    screen = GetDC(NULL);
+    memory = CreateCompatibleDC(screen);
+    bitmap = CreateDIBSection(memory, &info, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+    SelectObject(memory, bitmap);
+    memset(pixels, 0, size * size * sizeof(*pixels));
+    while (GetTickCount() - start < 3000)
+    {
+        BitBlt(memory, 0, 0, size, size, screen, point.x, point.y, SRCCOPY);
+        GdiFlush();
+        for (i = 0; i < size * size; ++i) if ((bits[i] & 0xffffff) != pixels[i]) break;
+        if (i == size * size) break;
+        for (i = 0; i < size * size; ++i) pixels[i] = bits[i] & 0xffffff;
+        Sleep(50);
+    }
+    DeleteDC(memory);
+    DeleteObject(bitmap);
+    ReleaseDC(NULL, screen);
+}
+
+static BOOL compose_gpu_scene(enum gpu_scene_kind kind, DWORD *pixels, struct dcomp_stats *stats)
+{
+    DXGI_SWAP_CHAIN_DESC1 desc = {100, 100, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE, {1, 0}, DXGI_USAGE_RENDER_TARGET_OUTPUT, 2,
+            DXGI_SCALING_STRETCH, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_ALPHA_MODE_PREMULTIPLIED, 0};
+    static const float translucent[4] = {0.25f, 0.0f, 0.5f, 0.5f};
+    IDCompositionVisual2 *root, *visual_a, *visual_b;
+    IDCompositionSurfaceFactory *surface_factory;
+    IDCompositionDesktopDevice *desktop_device;
+    IDCompositionScaleTransform *scale = NULL;
+    IDCompositionRectangleClip *clip = NULL;
+    IDXGISwapChain1 *swapchain = NULL;
+    IDCompositionVisual3 *visual3;
+    IDCompositionSurface *surface;
+    ID3D11DeviceContext *context;
+    IDCompositionTarget *target;
+    ID3D11RenderTargetView *rtv;
+    IDXGIFactory2 *factory;
+    ID3D11Device *device;
+    IDXGIDevice *dxgi_device;
+    ID3D11Texture2D *buffer;
+    IDXGIAdapter *adapter;
+    BOOL ret = FALSE;
+    unsigned int i;
+    HRESULT hr;
+    HWND hwnd;
+
+    memset(stats, 0, sizeof(*stats));
+    if (kind == GPU_SCENE_UNDERLAY)
+    {
+        /* a window with a painted GDI background and no opaque layer over all of it: the underlay shows through A
+         * and around both layers */
+        static ATOM class;
+
+        if (!class)
+        {
+            WNDCLASSW wc = {0};
+
+            wc.lpfnWndProc = DefWindowProcW;
+            wc.hInstance = GetModuleHandleW(NULL);
+            wc.hbrBackground = CreateSolidBrush(GPU_SCENE_UNDERLAY_RGB);
+            wc.lpszClassName = L"dcomp_gpu_underlay";
+            class = RegisterClassW(&wc);
+        }
+        hwnd = CreateWindowExW(WS_EX_TOPMOST, L"dcomp_gpu_underlay", L"dcomp_gpu_scene", WS_POPUP | WS_VISIBLE,
+                0, 0, GPU_SCENE_SIZE, GPU_SCENE_SIZE, NULL, NULL, NULL, NULL);
+        UpdateWindow(hwnd);
+    }
+    else
+        hwnd = CreateWindowExW(WS_EX_TOPMOST, L"static", L"dcomp_gpu_scene", WS_POPUP | WS_VISIBLE,
+                0, 0, GPU_SCENE_SIZE, GPU_SCENE_SIZE, NULL, NULL, NULL, NULL);
+    ok(hwnd != NULL, "Failed to create window.\n");
+    if (!(device = create_d3d11_device()))
+    {
+        skip("No D3D11 device.\n");
+        DestroyWindow(hwnd);
+        return FALSE;
+    }
+    hr = pDCompositionCreateDevice2((IUnknown *)device, &IID_IDCompositionDesktopDevice, (void **)&desktop_device);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionDesktopDevice_CreateTargetForHwnd(desktop_device, hwnd, TRUE, &target);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    IDCompositionDesktopDevice_CreateVisual(desktop_device, &root);
+    IDCompositionDesktopDevice_CreateVisual(desktop_device, &visual_a);
+    IDCompositionDesktopDevice_CreateVisual(desktop_device, &visual_b);
+
+    /* A: a premultiplied, half-transparent swap chain (the counters are read through it) */
+    ID3D11Device_QueryInterface(device, &IID_IDXGIDevice, (void **)&dxgi_device);
+    IDXGIDevice_GetAdapter(dxgi_device, &adapter);
+    IDXGIAdapter_GetParent(adapter, &IID_IDXGIFactory2, (void **)&factory);
+    hr = IDXGIFactory2_CreateSwapChainForComposition(factory, (IUnknown *)device, &desc, NULL, &swapchain);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    IDXGIFactory2_Release(factory);
+    IDXGIAdapter_Release(adapter);
+    IDXGIDevice_Release(dxgi_device);
+    if (FAILED(hr)) goto done;
+    IDXGISwapChain1_GetBuffer(swapchain, 0, &IID_ID3D11Texture2D, (void **)&buffer);
+    ID3D11Device_CreateRenderTargetView(device, (ID3D11Resource *)buffer, NULL, &rtv);
+    ID3D11Device_GetImmediateContext(device, &context);
+    ID3D11DeviceContext_ClearRenderTargetView(context, rtv, translucent);
+    ID3D11DeviceContext_Release(context);
+    ID3D11RenderTargetView_Release(rtv);
+    ID3D11Texture2D_Release(buffer);
+    hr = IDXGISwapChain1_Present(swapchain, 0, 0);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    IDCompositionVisual2_SetContent(visual_a, (IUnknown *)swapchain);
+    IDCompositionVisual2_SetOffsetX(visual_a, 10.0f);
+    IDCompositionVisual2_SetOffsetY(visual_a, 10.0f);
+
+    /* B: an opaque surface over part of A, SOFT border and linear interpolation as XAML sets them */
+    hr = IDCompositionDesktopDevice_CreateSurfaceFactory(desktop_device, (IUnknown *)device, &surface_factory);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionSurfaceFactory_CreateSurface(surface_factory, 80, 80,
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &surface);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    render_surface_color(device, surface, 0.0f, 0.5f, 1.0f);
+    IDCompositionVisual2_SetContent(visual_b, (IUnknown *)surface);
+    IDCompositionVisual2_SetOffsetX(visual_b, kind == GPU_SCENE_SUBPIXEL ? 60.5f : 60.0f);
+    IDCompositionVisual2_SetOffsetY(visual_b, 70.0f);
+    IDCompositionVisual2_SetBorderMode(visual_b, DCOMPOSITION_BORDER_MODE_SOFT);
+    IDCompositionVisual2_SetBitmapInterpolationMode(visual_b, DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR);
+
+    switch (kind)
+    {
+        case GPU_SCENE_FADE:
+            /* MULTIPLY at the root passes 0.75 down; B is a single-leaf LAYER at 0.6 */
+            IDCompositionVisual2_SetOpacityMode(root, DCOMPOSITION_OPACITY_MODE_MULTIPLY);
+            IDCompositionVisual2_QueryInterface(root, &IID_IDCompositionVisual3, (void **)&visual3);
+            IDCompositionVisual3_SetOpacity(visual3, 0.75f);
+            IDCompositionVisual3_Release(visual3);
+            IDCompositionVisual2_QueryInterface(visual_b, &IID_IDCompositionVisual3, (void **)&visual3);
+            IDCompositionVisual3_SetOpacity(visual3, 0.6f);
+            IDCompositionVisual3_Release(visual3);
+            break;
+        case GPU_SCENE_CLIP:
+            IDCompositionDesktopDevice_CreateRectangleClip(desktop_device, &clip);
+            IDCompositionRectangleClip_SetLeft(clip, 5.0f);
+            IDCompositionRectangleClip_SetTop(clip, 5.0f);
+            IDCompositionRectangleClip_SetRight(clip, 70.0f);
+            IDCompositionRectangleClip_SetBottom(clip, 70.0f);
+            IDCompositionVisual2_SetClip_1(visual_b, (IDCompositionClip *)clip);
+            break;
+        case GPU_SCENE_SCALE:
+            IDCompositionDesktopDevice_CreateScaleTransform(desktop_device, &scale);
+            IDCompositionScaleTransform_SetScaleX(scale, 1.5f);
+            IDCompositionScaleTransform_SetScaleY(scale, 1.5f);
+            IDCompositionVisual2_SetTransform_1(visual_b, (IDCompositionTransform *)scale);
+            break;
+        case GPU_SCENE_GROUP:
+            /* an isolated group of two overlapping layers at 0.5 */
+            IDCompositionVisual2_SetOpacityMode(root, DCOMPOSITION_OPACITY_MODE_LAYER);
+            IDCompositionVisual2_QueryInterface(root, &IID_IDCompositionVisual3, (void **)&visual3);
+            IDCompositionVisual3_SetOpacity(visual3, 0.5f);
+            IDCompositionVisual3_Release(visual3);
+            break;
+        default:
+            break;
+    }
+    IDCompositionVisual2_AddVisual(root, (IDCompositionVisual *)visual_a, FALSE, NULL);
+    IDCompositionVisual2_AddVisual(root, (IDCompositionVisual *)visual_b, TRUE, (IDCompositionVisual *)visual_a);
+    IDCompositionTarget_SetRoot(target, (IDCompositionVisual *)root);
+
+    /* the route compiles its program after the first frame: later Commits use it */
+    for (i = 0; i < 4; ++i)
+    {
+        if (kind == GPU_SCENE_UNDERLAY && i != 1)
+        {
+            /* another background first, then the final one: the last frames must not show a stale capture */
+            RECT rect = {0, 0, GPU_SCENE_SIZE, GPU_SCENE_SIZE};
+            HBRUSH brush = CreateSolidBrush(i ? GPU_SCENE_UNDERLAY_RGB : GPU_SCENE_STALE_RGB);
+            HDC dc = GetDC(hwnd);
+
+            FillRect(dc, &rect, brush);
+            DeleteObject(brush);
+            if (i)
+            {
+                /* the bottom half differs, so a flipped underlay shows */
+                rect.top = GPU_SCENE_SIZE / 2;
+                brush = CreateSolidBrush(GPU_SCENE_BOTTOM_RGB);
+                FillRect(dc, &rect, brush);
+                DeleteObject(brush);
+            }
+            GdiFlush();
+            ReleaseDC(hwnd, dc);
+        }
+        render_surface_color(device, surface, 0.0f, 0.5f, 1.0f);
+        commit_and_wait(desktop_device);
+        Sleep(50);
+    }
+    /* A completed Commit may not be on the screen yet, and an empty window reads the same twice: wait until B's
+     * centre differs from the window outside both layers, as it does in every one of these scenes. */
+    {
+        POINT inside = {100, 110}, outside = {195, 5};
+        DWORD start = GetTickCount();
+        HDC screen = GetDC(NULL);
+
+        ClientToScreen(hwnd, &inside);
+        ClientToScreen(hwnd, &outside);
+        while (GetTickCount() - start < 3000
+                && GetPixel(screen, inside.x, inside.y) == GetPixel(screen, outside.x, outside.y))
+            Sleep(20);
+        ReleaseDC(NULL, screen);
+    }
+    screen_pixels(hwnd, GPU_SCENE_SIZE, pixels);
+    ret = get_dcomp_stats(swapchain, stats);
+
+    IDCompositionTarget_SetRoot(target, NULL);
+    commit_and_wait(desktop_device);
+    IDCompositionVisual2_RemoveAllVisuals(root);
+    IDCompositionVisual2_SetContent(visual_a, NULL);
+    IDCompositionVisual2_SetContent(visual_b, NULL);
+    commit_and_wait(desktop_device);
+    if (clip) IDCompositionRectangleClip_Release(clip);
+    if (scale) IDCompositionScaleTransform_Release(scale);
+    IDCompositionSurface_Release(surface);
+    IDCompositionSurfaceFactory_Release(surface_factory);
+done:
+    if (swapchain) IDXGISwapChain1_Release(swapchain);
+    IDCompositionVisual2_Release(visual_b);
+    IDCompositionVisual2_Release(visual_a);
+    IDCompositionVisual2_Release(root);
+    IDCompositionTarget_Release(target);
+    IDCompositionDesktopDevice_Release(desktop_device);
+    ID3D11Device_Release(device);
+    DestroyWindow(hwnd);
+    return ret;
+}
+
+static void gpu_scene_child(const char *file)
+{
+    DWORD *pixels = malloc(3 * GPU_SCENE_SIZE * GPU_SCENE_SIZE * sizeof(*pixels)), written;
+    struct dcomp_stats stats;
+    HANDLE h;
+
+    compose_gpu_scene(GPU_SCENE_PLAIN, pixels, &stats);
+    ok(stats.gpu_scene_reason == 1, "Got reason %u, expected 1 (disabled).\n", stats.gpu_scene_reason);
+    compose_gpu_scene(GPU_SCENE_FADE, pixels + GPU_SCENE_SIZE * GPU_SCENE_SIZE, &stats);
+    compose_gpu_scene(GPU_SCENE_UNDERLAY, pixels + 2 * GPU_SCENE_SIZE * GPU_SCENE_SIZE, &stats);
+    h = CreateFileA(file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    WriteFile(h, pixels, 3 * GPU_SCENE_SIZE * GPU_SCENE_SIZE * sizeof(*pixels), &written, NULL);
+    CloseHandle(h);
+    free(pixels);
+}
+
+static unsigned int pixel_diff(DWORD a, DWORD b)
+{
+    unsigned int i, d, max_diff = 0;
+
+    for (i = 0; i < 24; i += 8)
+    {
+        d = abs((int)((a >> i) & 0xff) - (int)((b >> i) & 0xff));
+        if (d > max_diff) max_diff = d;
+    }
+    return max_diff;
+}
+
+static void test_gpu_scene(void)
+{
+    static const struct
+    {
+        enum gpu_scene_kind kind;
+        unsigned int reason;
+        const char *name;
+    }
+    fallbacks[] =
+    {
+        {GPU_SCENE_CLIP, 4, "clip"},
+        {GPU_SCENE_SUBPIXEL, 3, "sub-pixel offset"},
+        {GPU_SCENE_SCALE, 3, "scale"},
+        {GPU_SCENE_GROUP, 5, "group"},
+    };
+    static const enum gpu_scene_kind compared[] = {GPU_SCENE_PLAIN, GPU_SCENE_FADE, GPU_SCENE_UNDERLAY};
+    static const char *const names[] = {"plain", "fade", "underlay"};
+    char path[MAX_PATH], file[MAX_PATH], cmdline[3 * MAX_PATH];
+    unsigned int size = GPU_SCENE_SIZE * GPU_SCENE_SIZE, i, j, d, max_diff, diffs;
+    DWORD *gpu, *cpu, read;
+    PROCESS_INFORMATION pi;
+    STARTUPINFOA si = {sizeof(si)};
+    struct dcomp_stats stats;
+    char **argv;
+    HANDLE h;
+
+    if (strcmp(winetest_platform, "wine"))
+    {
+        skip("The GPU scene route is Wine's.\n");
+        return;
+    }
+    gpu = calloc(ARRAY_SIZE(compared) * size, sizeof(*gpu));
+    cpu = calloc(ARRAY_SIZE(compared) * size, sizeof(*cpu));
+
+    for (i = 0; i < ARRAY_SIZE(compared); ++i)
+    {
+        winetest_push_context("%s", names[i]);
+        if (!compose_gpu_scene(compared[i], gpu + i * size, &stats))
+        {
+            win_skip("No composition counters.\n");
+            winetest_pop_context();
+            goto done;
+        }
+        if (stats.gpu_scene_reason == 1 || stats.gpu_scene_reason == 2)
+        {
+            skip("The GPU scene route is %s.\n", stats.gpu_scene_reason == 1 ? "disabled" : "not available");
+            winetest_pop_context();
+            goto done;
+        }
+        ok(!stats.gpu_scene_reason, "Got reason %u.\n", stats.gpu_scene_reason);
+        ok(stats.gpu_compositions >= 1, "Got %I64u GPU compositions.\n", stats.gpu_compositions);
+        /* B's opaque (0, 0.5, 1) inside its rectangle, A only where B is not */
+        if (compared[i] != GPU_SCENE_FADE)
+            ok(gpu[i * size + 110 * GPU_SCENE_SIZE + 100] == 0x0080ff, "Got %#lx in B.\n",
+                    gpu[i * size + 110 * GPU_SCENE_SIZE + 100]);
+        if (compared[i] == GPU_SCENE_UNDERLAY)
+        {
+            DWORD outside = gpu[i * size + 190 * GPU_SCENE_SIZE + 190], in_a = gpu[i * size + 20 * GPU_SCENE_SIZE + 20];
+
+            /* the current background (not the earlier one) around the layers, its halves the right way up */
+            ok(outside == 0x2040c0, "Got %#lx outside the layers, bottom.\n", outside);
+            ok(gpu[i * size + 2 * GPU_SCENE_SIZE + 190] == 0x40a020, "Got %#lx at the top.\n",
+                    gpu[i * size + 2 * GPU_SCENE_SIZE + 190]);
+            /* A's premultiplied (0.25, 0, 0.5, 0.5) over it: (96, 80, 144) */
+            ok(pixel_diff(in_a, 0x605090) <= 1, "Got %#lx in A.\n", in_a);
+        }
+        winetest_pop_context();
+    }
+    for (i = 0; i < ARRAY_SIZE(fallbacks); ++i)
+    {
+        winetest_push_context("%s", fallbacks[i].name);
+        compose_gpu_scene(fallbacks[i].kind, cpu, &stats);
+        ok(stats.gpu_scene_reason == fallbacks[i].reason, "Got reason %u, expected %u.\n",
+                stats.gpu_scene_reason, fallbacks[i].reason);
+        ok(stats.gpu_scene_fallbacks >= 1, "Got %I64u fallbacks.\n", stats.gpu_scene_fallbacks);
+        ok(stats.cpu_compositions >= 1, "Got %I64u CPU compositions.\n", stats.cpu_compositions);
+        winetest_pop_context();
+    }
+
+    /* the same scenes composed on the CPU in a child */
+    winetest_get_mainargs(&argv);
+    GetTempPathA(MAX_PATH, path);
+    GetTempFileNameA(path, "dgs", 0, file);
+    sprintf(cmdline, "\"%s\" dcomp gpu_scene_child \"%s\"", argv[0], file);
+    SetEnvironmentVariableA("WINE_DCOMP_GPU", "0");
+    ok(CreateProcessA(NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), "CreateProcess failed.\n");
+    SetEnvironmentVariableA("WINE_DCOMP_GPU", NULL);
+    wait_child_process(&pi);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    h = CreateFileA(file, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    ok(h != INVALID_HANDLE_VALUE, "No result from the child.\n");
+    if (h != INVALID_HANDLE_VALUE)
+    {
+        ReadFile(h, cpu, ARRAY_SIZE(compared) * size * sizeof(*cpu), &read, NULL);
+        CloseHandle(h);
+        ok(read == ARRAY_SIZE(compared) * size * sizeof(*cpu), "Read %lu bytes.\n", read);
+    }
+    DeleteFileA(file);
+    for (i = 0; i < ARRAY_SIZE(compared); ++i)
+    {
+        for (j = 0, max_diff = 0, diffs = 0; j < size; ++j)
+        {
+            d = pixel_diff(gpu[i * size + j], cpu[i * size + j]);
+            if (d) ++diffs;
+            if (d > max_diff) max_diff = d;
+        }
+        trace("%s: %u pixels differ, by at most %u.\n", names[i], diffs, max_diff);
+        /* plain and underlay: opacity 1, exact; fade: two layers over the underlay, 1 each */
+        if (compared[i] != GPU_SCENE_FADE)
+            ok(!diffs, "%s: %u pixels differ from the CPU compositor, by up to %u.\n", names[i], diffs, max_diff);
+        else
+            ok(max_diff <= 2, "fade: pixels differ from the CPU compositor by up to %u.\n", max_diff);
+    }
+done:
+    free(gpu);
+    free(cpu);
 }
 
 /* IDCompositionVisualDebug and IDCompositionVisual3 are the visual itself; SetVisible(FALSE) and SetOpacity(0) take a visual
@@ -4705,6 +5112,11 @@ START_TEST(dcomp)
             cpu_fast_child(argv[3]);
             return;
         }
+        if (winetest_get_mainargs(&argv) >= 4 && !strcmp(argv[2], "gpu_scene_child"))
+        {
+            gpu_scene_child(argv[3]);
+            return;
+        }
     }
 
     if (!pDCompositionCreateDevice)
@@ -4728,6 +5140,7 @@ START_TEST(dcomp)
     test_surface_composition();
     test_surface_snapshots();
     test_cpu_composition_fast();
+    test_gpu_scene();
     test_visual3();
     test_surface_partial_clear();
     test_shared_visual_portal();

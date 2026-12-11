@@ -4178,6 +4178,12 @@ struct wined3d_swapchain
     struct wined3d_dcomp_background *prepared_background;
     UINT64 dcomp_gpu_compositions, dcomp_cpu_compositions;
     UINT64 dcomp_surface_snapshots, dcomp_surface_downloads;
+    /* D-GPU 1a (CS thread): scenes the GPU scene route turned down, the last reason, and the program the route waits
+     * for (compiled after a present, never before the first frame) */
+    UINT64 dcomp_gpu_scene_fallbacks;
+    unsigned int dcomp_gpu_scene_reason;
+    unsigned int dcomp_gpu_scene_pending;
+    BOOL dcomp_target_layered;  /* CS: the shown scene's target was layered when it was published */
     RGNDATA *dcomp_shape;   /* region last given to a glass sheet target whose alpha cannot be blended */
     struct wined3d_dcomp_frame *dcomp_frame;
     struct wined3d_dcomp_target_scene prepared_scene;
