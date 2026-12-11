@@ -56,6 +56,8 @@ struct wine_dxgi_shared_data
     void *shared_memory;
     DWORD shared_memory_size;
     DWORD shared_pitch;
+    D3DKMT_HANDLE kmt_global;              /* the legacy handle the resource was shared or opened with */
+    D3DKMT_HANDLE kmt_keyed_mutex_global;  /* its keyed mutex's global handle */
 };
 
 struct d3dkmt_dxgi_desc

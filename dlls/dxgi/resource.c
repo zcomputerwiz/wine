@@ -377,6 +377,8 @@ static HRESULT STDMETHODCALLTYPE dxgi_resource_SetPrivateData(IDXGIResource1 *if
             resource->kmt_keyed_mutex_global = 0;
         }
         resource->kmt_keyed_mutex = sdata->kmt_keyed_mutex;
+        resource->kmt_keyed_mutex_global = sdata->kmt_keyed_mutex_global;
+        resource->kmt_global = sdata->kmt_global;
         if (sdata->kmt_keyed_mutex)
             resource->has_keyed_mutex = TRUE;
         resource->shared_mapping = sdata->shared_mapping;
@@ -420,6 +422,8 @@ static HRESULT STDMETHODCALLTYPE dxgi_resource_GetPrivateData(IDXGIResource1 *if
             return E_INVALIDARG;
         sdata.kmt_resource = resource->kmt_resource;
         sdata.kmt_keyed_mutex = resource->kmt_keyed_mutex;
+        sdata.kmt_global = resource->kmt_global;
+        sdata.kmt_keyed_mutex_global = resource->kmt_keyed_mutex_global;
         sdata.nt_handle = NULL;
         sdata.shared_mapping = resource->shared_mapping;
         sdata.shared_memory = resource->shared_memory;
