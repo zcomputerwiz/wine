@@ -3848,6 +3848,39 @@ interface IApplicationActivationManager : IUnknown
                                 [out] DWORD *processid);
 }
 
+typedef [v1_enum] enum MONITOR_APP_VISIBILITY
+{
+    MAV_UNKNOWN        = 0,
+    MAV_NO_APP_VISIBLE = 1,
+    MAV_APP_VISIBLE    = 2
+} MONITOR_APP_VISIBILITY;
+
+[
+    uuid(6584ce6b-7d82-49c2-89c9-c6bc02ba8c38),
+    object,
+    pointer_default(unique)
+]
+interface IAppVisibilityEvents : IUnknown
+{
+    HRESULT AppVisibilityOnMonitorChanged([in] HMONITOR monitor,
+                                          [in] MONITOR_APP_VISIBILITY previous,
+                                          [in] MONITOR_APP_VISIBILITY current);
+    HRESULT LauncherVisibilityChange([in] BOOL visible);
+}
+
+[
+    uuid(2246ea2d-caea-4444-a3c4-6de827e44313),
+    object,
+    pointer_default(unique)
+]
+interface IAppVisibility : IUnknown
+{
+    HRESULT GetAppVisibilityOnMonitor([in] HMONITOR monitor, [out] MONITOR_APP_VISIBILITY *mode);
+    HRESULT IsLauncherVisible([out] BOOL *visible);
+    HRESULT Advise([in] IAppVisibilityEvents *callback, [out] DWORD *cookie);
+    HRESULT Unadvise([in] DWORD cookie);
+}
+
 [
     object,
     uuid(8895b1c6-b41f-4c1c-a562-0d564250836f),
@@ -4023,6 +4056,14 @@ library ShellObjects
     coclass ApplicationActivationManager
     {
         interface IApplicationActivationManager;
+    }
+
+    [
+        uuid(7e5fe3d9-985f-4908-91f9-ee19f9fd1514)
+    ]
+    coclass AppVisibility
+    {
+        interface IAppVisibility;
     }
 
     [

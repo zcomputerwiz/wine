@@ -81,6 +81,7 @@
 #include "wine/debug.h"
 
 extern HRESULT activation_manager_get_class_object( REFCLSID clsid, REFIID iid, void **out );
+extern HRESULT app_visibility_get_class_object( REFCLSID clsid, REFIID iid, void **out );
 
 /* event handler lists and views (core_view.c) */
 extern HRESULT handler_list_add( struct list *list, CRITICAL_SECTION *cs, IUnknown *handler, EventRegistrationToken *token );

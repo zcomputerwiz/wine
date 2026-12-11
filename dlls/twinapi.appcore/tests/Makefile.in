@@ -7,4 +7,5 @@ SOURCES = \
 	datatransfer.c \
 	settings.c \
 	twinapi.c \
-	viewmode.c
+	viewmode.c \
+	visibility.c
