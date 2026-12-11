@@ -411,12 +411,15 @@ DWORD EVENT_x11_time_to_win32_time(Time time)
   }
   else
   {
-      /* If we got an event in the 'future', then our clock is clearly wrong. 
-         If we got it more than 10000 ms in the future, then it's most likely
-         that the clock has wrapped.  */
+      /* If we got an event in the 'future', then our clock is clearly wrong.
+         The offset was learned from the process's first event, which may have
+         been handled late (the shell at boot), so a correction forward is
+         accepted however far it is, up to half the 32-bit range. A real wrap
+         of the X time (every 49.7 days) moves the other way: ret - now then
+         lands in the upper half and is left alone.  */
 
       ret = time - adjust;
-      if (ret > now && ((ret - now) < 10000) && time != 0)
+      if ((LONG)(ret - now) > 0 && time != 0)
       {
         adjust += ret - now;
         ret    -= ret - now;
