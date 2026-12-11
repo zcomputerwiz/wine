@@ -39,12 +39,16 @@
 #define WIDL_using_Windows_UI_Input_Inking_Core
 #include "windows.foundation.h"
 #include "windows.ui.input.inking.h"
+#include "inkrenderer.h"
 
 #include "wine/list.h"
 
 extern IActivationFactory *drawing_attributes_factory;
 extern IActivationFactory *stroke_container_factory;
 extern IActivationFactory *wet_stroke_source_factory;
+extern IActivationFactory *independent_input_source_factory;
+
+HRESULT renderer_get_class_object( REFIID iid, void **out );
 extern IActivationFactory *ruler_factory;
 
 HRESULT presenter_add_ruler( IInkPresenter *ink_presenter );

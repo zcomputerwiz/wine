@@ -781,14 +781,19 @@ namespace Windows.UI.Input.Inking {
 namespace Windows.UI.Input.Inking.Core {
     typedef enum CoreWetStrokeDisposition CoreWetStrokeDisposition;
 
+    interface ICoreInkIndependentInputSource;
+    interface ICoreInkIndependentInputSource2;
+    interface ICoreInkIndependentInputSourceStatics;
     interface ICoreWetStrokeUpdateEventArgs;
     interface ICoreWetStrokeUpdateSource;
     interface ICoreWetStrokeUpdateSourceStatics;
 
+    runtimeclass CoreInkIndependentInputSource;
     runtimeclass CoreWetStrokeUpdateEventArgs;
     runtimeclass CoreWetStrokeUpdateSource;
 
     declare {
+        interface Windows.Foundation.TypedEventHandler<Windows.UI.Input.Inking.Core.CoreInkIndependentInputSource *, Windows.UI.Core.PointerEventArgs *>;
         interface Windows.Foundation.TypedEventHandler<Windows.UI.Input.Inking.Core.CoreWetStrokeUpdateSource *, Windows.UI.Input.Inking.Core.CoreWetStrokeUpdateEventArgs *>;
     }
 
@@ -801,6 +806,51 @@ namespace Windows.UI.Input.Inking.Core {
         Completed = 1,
         Canceled  = 2
     };
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.UI.Input.Inking.Core.CoreInkIndependentInputSource),
+        uuid(39b38da9-7639-4499-a5b5-191d00e35b16)
+    ]
+    interface ICoreInkIndependentInputSource : IInspectable
+    {
+        [eventadd] HRESULT PointerEntering([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.Inking.Core.CoreInkIndependentInputSource *, Windows.UI.Core.PointerEventArgs *> *handler, [out, retval] EventRegistrationToken *cookie);
+        [eventremove] HRESULT PointerEntering([in] EventRegistrationToken cookie);
+        [eventadd] HRESULT PointerHovering([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.Inking.Core.CoreInkIndependentInputSource *, Windows.UI.Core.PointerEventArgs *> *handler, [out, retval] EventRegistrationToken *cookie);
+        [eventremove] HRESULT PointerHovering([in] EventRegistrationToken cookie);
+        [eventadd] HRESULT PointerExiting([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.Inking.Core.CoreInkIndependentInputSource *, Windows.UI.Core.PointerEventArgs *> *handler, [out, retval] EventRegistrationToken *cookie);
+        [eventremove] HRESULT PointerExiting([in] EventRegistrationToken cookie);
+        [eventadd] HRESULT PointerPressing([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.Inking.Core.CoreInkIndependentInputSource *, Windows.UI.Core.PointerEventArgs *> *handler, [out, retval] EventRegistrationToken *cookie);
+        [eventremove] HRESULT PointerPressing([in] EventRegistrationToken cookie);
+        [eventadd] HRESULT PointerMoving([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.Inking.Core.CoreInkIndependentInputSource *, Windows.UI.Core.PointerEventArgs *> *handler, [out, retval] EventRegistrationToken *cookie);
+        [eventremove] HRESULT PointerMoving([in] EventRegistrationToken cookie);
+        [eventadd] HRESULT PointerReleasing([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.Inking.Core.CoreInkIndependentInputSource *, Windows.UI.Core.PointerEventArgs *> *handler, [out, retval] EventRegistrationToken *cookie);
+        [eventremove] HRESULT PointerReleasing([in] EventRegistrationToken cookie);
+        [eventadd] HRESULT PointerLost([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.Inking.Core.CoreInkIndependentInputSource *, Windows.UI.Core.PointerEventArgs *> *handler, [out, retval] EventRegistrationToken *cookie);
+        [eventremove] HRESULT PointerLost([in] EventRegistrationToken cookie);
+        [propget] HRESULT InkPresenter([out, retval] Windows.UI.Input.Inking.InkPresenter **value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 13.0),
+        exclusiveto(Windows.UI.Input.Inking.Core.CoreInkIndependentInputSource),
+        uuid(2846b012-0b59-5bb9-a3c5-becb7cf03a33)
+    ]
+    interface ICoreInkIndependentInputSource2 : IInspectable
+    {
+        [propget] HRESULT PointerCursor([out, retval] Windows.UI.Core.CoreCursor **value);
+        [propput] HRESULT PointerCursor([in] Windows.UI.Core.CoreCursor *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.UI.Input.Inking.Core.CoreInkIndependentInputSource),
+        uuid(73e6011b-80c0-4dfb-9b66-10ba7f3f9c84)
+    ]
+    interface ICoreInkIndependentInputSourceStatics : IInspectable
+    {
+        HRESULT Create([in] Windows.UI.Input.Inking.InkPresenter *ink_presenter, [out, retval] Windows.UI.Input.Inking.Core.CoreInkIndependentInputSource **source);
+    }
 
     [
         contract(Windows.Foundation.UniversalApiContract, 3.0),
@@ -843,6 +893,17 @@ namespace Windows.UI.Input.Inking.Core {
     interface ICoreWetStrokeUpdateSourceStatics : IInspectable
     {
         HRESULT Create([in] Windows.UI.Input.Inking.InkPresenter *ink_presenter, [out, retval] Windows.UI.Input.Inking.Core.CoreWetStrokeUpdateSource **source);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile),
+        static(Windows.UI.Input.Inking.Core.ICoreInkIndependentInputSourceStatics, Windows.Foundation.UniversalApiContract, 1.0)
+    ]
+    runtimeclass CoreInkIndependentInputSource
+    {
+        [default] interface Windows.UI.Input.Inking.Core.ICoreInkIndependentInputSource;
+        [contract(Windows.Foundation.UniversalApiContract, 13.0)] interface Windows.UI.Input.Inking.Core.ICoreInkIndependentInputSource2;
     }
 
     [
