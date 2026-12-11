@@ -473,6 +473,7 @@ static void test_pool( IGraphicsCaptureItemInterop *interop, IDirect3DDevice *de
     check_class_name( pool, L"Windows.Graphics.Capture.Direct3D11CaptureFramePool" );
     check_interface( pool, &IID_IAgileObject, TRUE );
     check_interface( pool, &IID_IClosable, TRUE );
+    check_interface( pool, &IID_IWeakReferenceSource, TRUE );
     queue = (void *)0xdeadbeef;
     hr = IDirect3D11CaptureFramePool_get_DispatcherQueue( pool, &queue );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
@@ -497,6 +498,7 @@ static void test_pool( IGraphicsCaptureItemInterop *interop, IDirect3DDevice *de
     check_class_name( session, L"Windows.Graphics.Capture.GraphicsCaptureSession" );
     check_interface( session, &IID_IAgileObject, TRUE );
     check_interface( session, &IID_IClosable, TRUE );
+    check_interface( session, &IID_IWeakReferenceSource, TRUE );
     hr = IDirect3D11CaptureFramePool_CreateCaptureSession( pool, item, &second );
     ok( hr == E_UNEXPECTED, "got hr %#lx.\n", hr );
     hr = IDirect3D11CaptureFramePool_CreateCaptureSession( pool, NULL, &second );
@@ -752,6 +754,7 @@ static void test_frames( IGraphicsCaptureItemInterop *interop, IDirect3DDevice *
             check_class_name( frame, L"Windows.Graphics.Capture.Direct3D11CaptureFrame" );
             check_interface( frame, &IID_IAgileObject, TRUE );
             check_interface( frame, &IID_IClosable, TRUE );
+            check_interface( frame, &IID_IWeakReferenceSource, TRUE );
         }
         hr = IDirect3D11CaptureFrame_get_ContentSize( frame, &size );
         ok( hr == S_OK, "got hr %#lx.\n", hr );

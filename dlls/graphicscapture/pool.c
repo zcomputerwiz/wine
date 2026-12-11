@@ -46,7 +46,7 @@ struct frame_pool
     IDirect3D11CaptureFramePool IDirect3D11CaptureFramePool_iface;
     IClosable IClosable_iface;
     IUnknown *marshal;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;   /* holds the strong count */
 
     SRWLOCK lock;
     IDirect3DDevice *device;
@@ -339,7 +339,7 @@ struct capture_frame
     IDirect3D11CaptureFrame IDirect3D11CaptureFrame_iface;
     IClosable IClosable_iface;
     IUnknown *marshal;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;   /* holds the strong count */
 
     SRWLOCK lock;
     struct frame_pool *pool;
@@ -365,6 +365,8 @@ static HRESULT WINAPI frame_QueryInterface( IDirect3D11CaptureFrame *iface, REFI
         *out = &impl->IDirect3D11CaptureFrame_iface;
     else if (IsEqualGUID( iid, &IID_IClosable ))
         *out = &impl->IClosable_iface;
+    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+        *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
     else if (IsEqualGUID( iid, &IID_IMarshal ))
         return IUnknown_QueryInterface( impl->marshal, iid, out );
     else
@@ -390,13 +392,13 @@ static void frame_close( struct capture_frame *impl )
 
 static ULONG WINAPI frame_AddRef( IDirect3D11CaptureFrame *iface )
 {
-    return InterlockedIncrement( &impl_from_IDirect3D11CaptureFrame( iface )->ref );
+    return weak_reference_strong_add_ref( &impl_from_IDirect3D11CaptureFrame( iface )->weak_reference_source );
 }
 
 static ULONG WINAPI frame_Release( IDirect3D11CaptureFrame *iface )
 {
     struct capture_frame *impl = impl_from_IDirect3D11CaptureFrame( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_reference_source );
 
     if (!ref)
     {
@@ -536,10 +538,17 @@ static HRESULT create_frame( struct frame_pool *pool, struct queued_frame *queue
     }
     impl->IDirect3D11CaptureFrame_iface.lpVtbl = &frame_vtbl;
     impl->IClosable_iface.lpVtbl = &frame_closable_vtbl;
-    impl->ref = 1;
     InitializeSRWLock( &impl->lock );
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source,
+                                                (IUnknown *)&impl->IDirect3D11CaptureFrame_iface )))
+    {
+        IInspectable_Release( surface );
+        free( impl );
+        return hr;
+    }
     if (FAILED(hr = CoCreateFreeThreadedMarshaler( (IUnknown *)&impl->IDirect3D11CaptureFrame_iface, &impl->marshal )))
     {
+        weak_reference_strong_release( &impl->weak_reference_source );
         IInspectable_Release( surface );
         free( impl );
         return hr;
@@ -548,6 +557,7 @@ static HRESULT create_frame( struct frame_pool *pool, struct queued_frame *queue
     IInspectable_Release( surface );
     if (FAILED(hr))
     {
+        weak_reference_strong_release( &impl->weak_reference_source );
         IUnknown_Release( impl->marshal );
         free( impl );
         return hr;
@@ -572,6 +582,8 @@ static HRESULT WINAPI pool_QueryInterface( IDirect3D11CaptureFramePool *iface, R
         *out = &impl->IDirect3D11CaptureFramePool_iface;
     else if (IsEqualGUID( iid, &IID_IClosable ))
         *out = &impl->IClosable_iface;
+    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+        *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
     else if (IsEqualGUID( iid, &IID_IMarshal ))
         return IUnknown_QueryInterface( impl->marshal, iid, out );
     else
@@ -586,7 +598,7 @@ static HRESULT WINAPI pool_QueryInterface( IDirect3D11CaptureFramePool *iface, R
 static ULONG WINAPI pool_AddRef( IDirect3D11CaptureFramePool *iface )
 {
     struct frame_pool *impl = impl_from_IDirect3D11CaptureFramePool( iface );
-    ULONG ref = InterlockedIncrement( &impl->ref );
+    ULONG ref = weak_reference_strong_add_ref( &impl->weak_reference_source );
     TRACE( "iface %p increasing refcount to %lu.\n", iface, ref );
     return ref;
 }
@@ -606,14 +618,13 @@ static void pool_close( struct frame_pool *impl )
 static ULONG WINAPI pool_Release( IDirect3D11CaptureFramePool *iface )
 {
     struct frame_pool *impl = impl_from_IDirect3D11CaptureFramePool( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_reference_source );
 
     TRACE( "iface %p decreasing refcount to %lu.\n", iface, ref );
 
     if (!ref)
     {
         /* the frames and the queued callbacks hold the pool, so nothing is out now */
-        impl->ref = 1;
         pool_close( impl );
         event_list_clear( &impl->frame_arrived );
         if (impl->queue) IDispatcherQueue_Release( impl->queue );
@@ -853,8 +864,14 @@ static HRESULT create_pool( IDirect3DDevice *device, DirectXPixelFormat format, 
     }
     impl->IDirect3D11CaptureFramePool_iface.lpVtbl = &pool_vtbl;
     impl->IClosable_iface.lpVtbl = &pool_closable_vtbl;
-    impl->ref = 1;
     InitializeSRWLock( &impl->lock );
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source,
+                                                (IUnknown *)&impl->IDirect3D11CaptureFramePool_iface )))
+    {
+        ID3D11Device_Release( impl->d3d11_device );
+        free( impl );
+        return hr;
+    }
     IDirect3DDevice_AddRef( (impl->device = device) );
     impl->format = format;
     impl->buffer_count = buffer_count;
@@ -867,6 +884,7 @@ static HRESULT create_pool( IDirect3DDevice *device, DirectXPixelFormat format, 
     {
         if (impl->queue) IDispatcherQueue_Release( impl->queue );
         if (impl->window) DestroyWindow( impl->window );
+        weak_reference_strong_release( &impl->weak_reference_source );
         ID3D11Device_Release( impl->d3d11_device );
         IDirect3DDevice_Release( impl->device );
         free( impl );
