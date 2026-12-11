@@ -30,13 +30,48 @@
 #include "activation.h"
 
 #define WIDL_using_Windows_Foundation
+#define WIDL_using_Windows_Foundation_Collections
 #define WIDL_using_Windows_Foundation_Numerics
+#define WIDL_using_Windows_Storage_Streams
 #define WIDL_using_Windows_UI
+#define WIDL_using_Windows_UI_Core
 #define WIDL_using_Windows_UI_Input_Inking
+#define WIDL_using_Windows_UI_Input_Inking_Core
 #include "windows.foundation.h"
 #include "windows.ui.input.inking.h"
 
+#include "wine/list.h"
+
 extern IActivationFactory *drawing_attributes_factory;
+extern IActivationFactory *stroke_container_factory;
+extern IActivationFactory *wet_stroke_source_factory;
+extern IActivationFactory *ruler_factory;
+
+HRESULT presenter_add_ruler( IInkPresenter *ink_presenter );
+
+HRESULT drawing_attributes_copy( IInkDrawingAttributes *src, IInkDrawingAttributes **out );
+HRESULT stroke_container_create( IInkStrokeContainer **out );
+
+/* a read-only vector of objects (IVectorView<T *> and IIterable<T *> of the given IIDs) */
+struct vector_iids
+{
+    const GUID *view;
+    const GUID *iterable;
+    const GUID *iterator;
+};
+extern const struct vector_iids stroke_vector_iids;
+extern const struct vector_iids recognition_vector_iids;
+HRESULT vector_view_create( const struct vector_iids *iids, IInspectable **elements, UINT32 count, void **out );
+
+/* the handlers of one event: added with a token, removed by it; never raised (there is no ink input) */
+struct event_handlers
+{
+    struct list entries;
+};
+void event_handlers_init( struct event_handlers *handlers );
+HRESULT event_handlers_add( struct event_handlers *handlers, IUnknown *handler, EventRegistrationToken *token );
+HRESULT event_handlers_remove( struct event_handlers *handlers, EventRegistrationToken token );
+void event_handlers_clear( struct event_handlers *handlers );
 
 #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )        \
     static inline impl_type *impl_from( iface_type *iface )                                   \

@@ -25,4 +25,10 @@ import "windows.ui.input.inking.idl";
 
 namespace Windows.UI.Input.Inking {
     runtimeclass InkDrawingAttributes;
+    runtimeclass InkPresenterRuler;
+    runtimeclass InkStrokeContainer;
+}
+
+namespace Windows.UI.Input.Inking.Core {
+    runtimeclass CoreWetStrokeUpdateSource;
 }

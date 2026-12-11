@@ -3,5 +3,10 @@ IMPORTS = combase
 
 SOURCES = \
 	classes.idl \
+	collections.c \
+	container.c \
 	drawing.c \
-	main.c
+	main.c \
+	presenter.c \
+	ruler.c \
+	weakref.c

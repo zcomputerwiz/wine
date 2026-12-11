@@ -19,6 +19,7 @@
 
 #include "initguid.h"
 #include "private.h"
+#include "weakref.h"
 
 #include "wine/debug.h"
 
@@ -45,6 +46,12 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
 
     if (!wcscmp( name, RuntimeClass_Windows_UI_Input_Inking_InkDrawingAttributes ))
         IActivationFactory_QueryInterface( drawing_attributes_factory, &IID_IActivationFactory, (void **)factory );
+    if (!wcscmp( name, RuntimeClass_Windows_UI_Input_Inking_InkStrokeContainer ))
+        IActivationFactory_QueryInterface( stroke_container_factory, &IID_IActivationFactory, (void **)factory );
+    if (!wcscmp( name, RuntimeClass_Windows_UI_Input_Inking_InkPresenterRuler ))
+        IActivationFactory_QueryInterface( ruler_factory, &IID_IActivationFactory, (void **)factory );
+    if (!wcscmp( name, RuntimeClass_Windows_UI_Input_Inking_Core_CoreWetStrokeUpdateSource ))
+        IActivationFactory_QueryInterface( wet_stroke_source_factory, &IID_IActivationFactory, (void **)factory );
 
     if (*factory) return S_OK;
     return CLASS_E_CLASSNOTAVAILABLE;
