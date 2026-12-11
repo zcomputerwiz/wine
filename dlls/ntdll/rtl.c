@@ -1887,12 +1887,37 @@ char WINAPI RtlQueryProcessPlaceholderCompatibilityMode(void)
 
 /*********************************************************************
  *           RtlGetDeviceFamilyInfoEnum [NTDLL.@]
+ *
+ * The version is the OS version packed as major.minor.build.revision, 16 bits each, the revision being the update
+ * build revision (UBR) of the registry; a desktop reports the device form as unknown. Programs compare the version
+ * against a minimum build (Snipping Tool shows its text-actions button only from one), so 0 hid features.
  */
 void WINAPI RtlGetDeviceFamilyInfoEnum(ULONGLONG *version, DWORD *family, DWORD *form)
 {
-    FIXME("%p %p %p: stub\n", version, family, form);
+    TRACE("%p %p %p\n", version, family, form);
 
-    if (version) *version = 0;
+    if (version)
+    {
+        UNICODE_STRING name = RTL_CONSTANT_STRING( L"\\Registry\\Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion" );
+        UNICODE_STRING value = RTL_CONSTANT_STRING( L"UBR" );
+        char buffer[offsetof( KEY_VALUE_PARTIAL_INFORMATION, Data[sizeof(DWORD)] )];
+        KEY_VALUE_PARTIAL_INFORMATION *info = (KEY_VALUE_PARTIAL_INFORMATION *)buffer;
+        PEB *peb = NtCurrentTeb()->Peb;
+        OBJECT_ATTRIBUTES attr;
+        DWORD ubr = 0, size;
+        HANDLE key;
+
+        InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, 0, NULL );
+        if (!NtOpenKey( &key, KEY_QUERY_VALUE, &attr ))
+        {
+            if (!NtQueryValueKey( key, &value, KeyValuePartialInformation, buffer, sizeof(buffer), &size ) &&
+                info->Type == REG_DWORD && info->DataLength == sizeof(DWORD))
+                memcpy( &ubr, info->Data, sizeof(DWORD) );
+            NtClose( key );
+        }
+        *version = ((ULONGLONG)peb->OSMajorVersion << 48) | ((ULONGLONG)peb->OSMinorVersion << 32) |
+                   ((ULONGLONG)(peb->OSBuildNumber & 0xffff) << 16) | (ubr & 0xffff);
+    }
     if (family) *family = DEVICEFAMILYINFOENUM_DESKTOP;
     if (form) *form = DEVICEFAMILYDEVICEFORM_UNKNOWN;
 }
