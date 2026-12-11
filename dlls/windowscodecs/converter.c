@@ -127,6 +127,143 @@ static inline float from_sRGB_component(float f)
     return powf((f + 0.055f) / 1.055f, 2.4f);
 }
 
+/* Undoes premultiplied alpha as Windows does (measured over every value and alpha): a 16.16 reciprocal of the
+ * alpha, truncated, capped at 255; alpha 0 leaves the value as it is. */
+static inline BYTE unpremultiply(BYTE value, BYTE alpha)
+{
+    UINT v;
+
+    if (!alpha) return value;
+    v = (value * ((255u << 16) / alpha)) >> 16;
+    return v > 255 ? 255 : v;
+}
+
+/* Windows' 8-bit gray: the Rec. 709 luminance of the linear (sRGB-decoded) colour, encoded back to sRGB. Its encoder
+ * is not exactly the sRGB curve, so the step from k to k + 1 happens at measured linear thresholds.
+ *
+ * How the table was derived (black box, 2026-12-11; no Windows code was read): Windows 11 converted a Bgra8 bitmap
+ * holding all 16777216 opaque colours to 8-bit gray (SoftwareBitmap.Convert, whose gray output equals the WIC format
+ * converter's for BGR, BGRA and PBGRA sources, as checked on the host). For each k, the threshold is a value between
+ * the largest linear luminance (in double precision, as computed below) that gave k and the smallest that gave
+ * k + 1, written with the fewest digits that stay between them. The 10 colours in gray_ties are those whose
+ * luminance lies on the wrong side of such a step by float rounding; Windows gives them one step lower. With them,
+ * the table matches Windows for every colour. */
+static const double gray_thresholds[255] =
+{
+    1.41231e-04, 4.48915e-04, 7.44053e-04, 1.04342e-03,
+    1.34177e-03, 1.63946e-03, 1.93821e-03, 2.23616e-03,
+    2.53439e-03, 2.83245e-03, 3.13063e-03, 3.42869e-03,
+    3.72685e-03, 4.32320e-03, 4.62139e-03, 4.91953e-03,
+    5.51580e-03, 5.81384e-03, 6.41026e-03, 6.70836e-03,
+    7.30473e-03, 7.90105e-03, 8.19923e-03, 8.79549e-03,
+    9.39182e-03, 9.98807e-03, 1.05843e-02, 1.118067e-02,
+    1.20752e-02, 1.26715e-02, 1.326775e-02, 1.41622e-02,
+    1.47585e-02, 1.565296e-02, 1.65474e-02, 1.71437e-02,
+    1.80382e-02, 1.89326e-02, 1.982706e-02, 2.07215e-02,
+    2.16160e-02, 2.28085e-02, 2.370304e-02, 2.45975e-02,
+    2.57901e-02, 2.66846e-02, 2.787717e-02, 2.906977e-02,
+    3.026236e-02, 3.11569e-02, 3.234943e-02, 3.38402e-02,
+    3.50328e-02, 3.62254e-02, 3.7418004e-02, 3.890876e-02,
+    4.010136e-02, 4.15921e-02, 4.308289e-02, 4.45736e-02,
+    4.606436e-02, 4.75552e-02, 4.90459e-02, 5.05367e-02,
+    5.20274e-02, 5.3518186e-02, 5.53071e-02, 5.70960e-02,
+    5.85868e-02, 6.037566e-02, 6.216455e-02, 6.39534e-02,
+    6.57424e-02, 6.753132e-02, 6.93202e-02, 7.140728e-02,
+    7.31962e-02, 7.528325e-02, 7.707216e-02, 7.9159213e-02,
+    8.124628e-02, 8.333333e-02, 8.54204e-02, 8.75075e-02,
+    8.989264e-02, 9.197971e-02, 9.40668e-02, 9.64520e-02,
+    9.88372e-02, 1.009242e-01, 1.033095e-01, 1.056947e-01,
+    1.0837805e-01, 1.10763271e-01, 1.1314845e-01, 1.1583184e-01,
+    1.1821705e-01, 1.209004e-01, 1.235838e-01, 1.25969e-01,
+    1.2865237e-01, 1.316339e-01, 1.3431723e-01, 1.370006e-01,
+    1.399821146e-01, 1.4266546e-01, 1.45647e-01, 1.486285e-01,
+    1.5131185e-01, 1.5429337e-01, 1.57573e-01, 1.6055455e-01,
+    1.6353606e-01, 1.668157e-01, 1.6979727e-01, 1.730769e-01,
+    1.763566e-01, 1.7963625e-01, 1.829159e-01, 1.861956e-01,
+    1.894753e-01, 1.93053e-01, 1.963327e-01, 1.999105e-01,
+    2.031902e-01, 2.0676801e-01, 2.1034586e-01, 2.1392365e-01,
+    2.177996e-01, 2.2137747e-01, 2.2495527e-01, 2.2883123e-01,
+    2.327072e-01, 2.365832e-01, 2.40459e-01, 2.443351e-01,
+    2.4821107e-01, 2.52087e-01, 2.562612e-01, 2.60137135e-01,
+    2.6431128e-01, 2.6848538e-01, 2.7265945e-01, 2.7683363e-01,
+    2.8100775e-01, 2.8518185e-01, 2.896541e-01, 2.938283e-01,
+    2.983005e-01, 3.027728e-01, 3.0724503e-01, 3.1171733e-01,
+    3.161896e-01, 3.20960e-01, 3.2543234e-01, 3.3020275e-01,
+    3.34675e-01, 3.394454e-01, 3.4421587e-01, 3.4898626e-01,
+    3.5405484e-01, 3.5882528e-01, 3.63894e-01, 3.686642e-01,
+    3.737329e-01, 3.788014e-01, 3.83870e-01, 3.8893855e-01,
+    3.943053e-01, 3.993739e-01, 4.047405e-01, 4.0980916e-01,
+    4.15176e-01, 4.205426e-01, 4.259093e-01, 4.312761e-01,
+    4.3694096e-01, 4.4230765e-01, 4.4797256e-01, 4.536374e-01,
+    4.593023e-01, 4.64967e-01, 4.706321e-01, 4.7629693e-01,
+    4.8225995e-01, 4.882229e-01, 4.938879e-01, 4.998509e-01,
+    5.058139e-01, 5.117769e-01, 5.180381e-01, 5.2400114e-01,
+    5.302624e-01, 5.362254e-01, 5.424866e-01, 5.487477e-01,
+    5.55307e-01, 5.615683e-01, 5.678296e-01, 5.743888e-01,
+    5.809481e-01, 5.872094e-01, 5.937685e-01, 6.00626e-01,
+    6.071854e-01, 6.1374477e-01, 6.206022e-01, 6.274596e-01,
+    6.3431725e-01, 6.411748e-01, 6.480321e-01, 6.548897e-01,
+    6.61747e-01, 6.689028e-01, 6.760584e-01, 6.83214e-01,
+    6.903697e-01, 6.975253e-01, 7.04681e-01, 7.121346e-01,
+    7.192903e-01, 7.267442e-01, 7.34198e-01, 7.416517e-01,
+    7.491054e-01, 7.568575e-01, 7.643113e-01, 7.720632e-01,
+    7.798151e-01, 7.87269e-01, 7.95319e-01, 8.030709e-01,
+    8.108229e-01, 8.18873e-01, 8.26625e-01, 8.34675e-01,
+    8.42725e-01, 8.510732e-01, 8.59123e-01, 8.67174e-01,
+    8.75522e-01, 8.83869e-01, 8.92218e-01, 9.00566e-01,
+    9.08915e-01, 9.17263e-01, 9.25909e-01, 9.34259e-01,
+    9.42905e-01, 9.51548e-01, 9.60200e-01, 9.69135e-01,
+    9.77774e-01, 9.86731e-01, 9.95888e-01
+};
+
+/* the 10 colours whose luminance ties a threshold within float rounding; Windows puts them one step lower */
+static const BYTE gray_ties[][3] =
+{
+    {36, 160, 135}, {67, 200, 113}, {96, 56, 189}, {143, 159, 77}, {152, 175, 128},
+    {156, 94, 151}, {183, 207, 44}, {208, 64, 114}, {234, 3, 230}, {235, 63, 132},
+};
+
+static BYTE linear_to_gray8(double linear, const BYTE *bgr)
+{
+    unsigned int i, lo = 0, hi = ARRAY_SIZE(gray_thresholds);
+
+    while (lo < hi)
+    {
+        unsigned int mid = (lo + hi) / 2;
+        if (linear >= gray_thresholds[mid]) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo && linear - gray_thresholds[lo - 1] < gray_thresholds[lo - 1] * 1e-6)
+    {
+        for (i = 0; i < ARRAY_SIZE(gray_ties); i++)
+            if (bgr[2] == gray_ties[i][0] && bgr[1] == gray_ties[i][1] && bgr[0] == gray_ties[i][2]) return lo - 1;
+    }
+    return lo;
+}
+
+static double srgb8_linear[256];
+
+static BOOL WINAPI init_srgb8_linear(INIT_ONCE *once, void *param, void **context)
+{
+    unsigned int i;
+
+    for (i = 0; i < 256; i++)
+    {
+        double f = i / 255.0;
+        srgb8_linear[i] = f <= 0.04045 ? f / 12.92 : pow((f + 0.055) / 1.055, 2.4);
+    }
+    return TRUE;
+}
+
+static BYTE bgr_to_gray8(const BYTE *bgr)
+{
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+
+    InitOnceExecuteOnce(&once, init_srgb8_linear, NULL, NULL);
+    return linear_to_gray8(srgb8_linear[bgr[2]] * 0.2126 + srgb8_linear[bgr[1]] * 0.7152 +
+                           srgb8_linear[bgr[0]] * 0.0722, bgr);
+}
+
 #if 0 /* FIXME: enable once needed */
 
 static void from_sRGB(BYTE *bgr)
@@ -781,9 +918,9 @@ static HRESULT copypixels_to_32bppBGRA(struct FormatConverter *This, const WICRe
                     BYTE alpha = pbBuffer[cbStride*y+4*x+3];
                     if (alpha != 0 && alpha != 255)
                     {
-                        pbBuffer[cbStride*y+4*x] = pbBuffer[cbStride*y+4*x] * 255 / alpha;
-                        pbBuffer[cbStride*y+4*x+1] = pbBuffer[cbStride*y+4*x+1] * 255 / alpha;
-                        pbBuffer[cbStride*y+4*x+2] = pbBuffer[cbStride*y+4*x+2] * 255 / alpha;
+                        pbBuffer[cbStride*y+4*x] = unpremultiply(pbBuffer[cbStride*y+4*x], alpha);
+                        pbBuffer[cbStride*y+4*x+1] = unpremultiply(pbBuffer[cbStride*y+4*x+1], alpha);
+                        pbBuffer[cbStride*y+4*x+2] = unpremultiply(pbBuffer[cbStride*y+4*x+2], alpha);
                     }
                 }
         }
@@ -1133,9 +1270,9 @@ static HRESULT copypixels_to_32bppRGBA(struct FormatConverter *This, const WICRe
                     BYTE alpha = pbBuffer[cbStride*y+4*x+3];
                     if (alpha != 0 && alpha != 255)
                     {
-                        pbBuffer[cbStride*y+4*x] = pbBuffer[cbStride*y+4*x] * 255 / alpha;
-                        pbBuffer[cbStride*y+4*x+1] = pbBuffer[cbStride*y+4*x+1] * 255 / alpha;
-                        pbBuffer[cbStride*y+4*x+2] = pbBuffer[cbStride*y+4*x+2] * 255 / alpha;
+                        pbBuffer[cbStride*y+4*x] = unpremultiply(pbBuffer[cbStride*y+4*x], alpha);
+                        pbBuffer[cbStride*y+4*x+1] = unpremultiply(pbBuffer[cbStride*y+4*x+1], alpha);
+                        pbBuffer[cbStride*y+4*x+2] = unpremultiply(pbBuffer[cbStride*y+4*x+2], alpha);
                     }
                 }
         }
@@ -1156,11 +1293,11 @@ static HRESULT copypixels_to_32bppBGR(struct FormatConverter *This, const WICRec
     {
     case format_32bppBGR:
     case format_32bppBGRA:
-    case format_32bppPBGRA:
         if (prc)
             return IWICBitmapSource_CopyPixels(This->source, prc, cbStride, cbBufferSize, pbBuffer);
         return S_OK;
     default:
+        /* premultiplied alpha is undone, the alpha byte kept (as on Windows) */
         return copypixels_to_32bppBGRA(This, prc, cbStride, cbBufferSize, pbBuffer, source_format);
     }
 }
@@ -1801,16 +1938,17 @@ static HRESULT copypixels_to_8bppGray(struct FormatConverter *This, const WICRec
         return hr;
     }
 
+    /* through straight BGRA: Windows undoes premultiplied alpha first and then ignores alpha */
     if (!prc)
-        return copypixels_to_24bppBGR(This, NULL, cbStride, cbBufferSize, pbBuffer, source_format);
+        return copypixels_to_32bppBGRA(This, NULL, cbStride, cbBufferSize, pbBuffer, source_format);
 
-    srcstride = 3 * prc->Width;
+    srcstride = 4 * prc->Width;
     srcdatasize = srcstride * prc->Height;
 
     srcdata = malloc(srcdatasize);
     if (!srcdata) return E_OUTOFMEMORY;
 
-    hr = copypixels_to_24bppBGR(This, prc, srcstride, srcdatasize, srcdata, source_format);
+    hr = copypixels_to_32bppBGRA(This, prc, srcstride, srcdatasize, srcdata, source_format);
     if (SUCCEEDED(hr))
     {
         INT x, y;
@@ -1822,11 +1960,8 @@ static HRESULT copypixels_to_8bppGray(struct FormatConverter *This, const WICRec
 
             for (x = 0; x < prc->Width; x++)
             {
-                float gray = (bgr[2] * 0.2126f + bgr[1] * 0.7152f + bgr[0] * 0.0722f) / 255.0f;
-
-                gray = to_sRGB_component(gray) * 255.0f;
-                dst[x] = (BYTE)floorf(gray + 0.51f);
-                bgr += 3;
+                dst[x] = bgr_to_gray8(bgr);
+                bgr += 4;
             }
             src += srcstride;
             dst += cbStride;

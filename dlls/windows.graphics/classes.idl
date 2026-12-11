@@ -22,8 +22,13 @@
 #pragma winrt ns_prefix
 
 import "windows.graphics.display.idl";
+import "windows.graphics.imaging.idl";
 
 namespace Windows.Graphics.Display {
     runtimeclass AdvancedColorInfo;
     runtimeclass DisplayInformation;
+}
+
+namespace Windows.Graphics.Imaging {
+    runtimeclass SoftwareBitmap;
 }

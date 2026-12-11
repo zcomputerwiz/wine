@@ -465,6 +465,7 @@ SOURCES = \
 	mediaerr.h \
 	mediaobj.idl \
 	medparam.idl \
+	memorybuffer.idl \
 	memoryapi.h \
 	metahost.idl \
 	mfapi.h \
@@ -1072,6 +1073,7 @@ SOURCES = \
 	windows.graphics.holographic.idl \
 	windows.graphics.idl \
 	windows.graphics.imaging.idl \
+	windows.graphics.imaging.interop.idl \
 	windows.h \
 	windows.internal.staterepository.idl \
 	windows.management.core.idl \

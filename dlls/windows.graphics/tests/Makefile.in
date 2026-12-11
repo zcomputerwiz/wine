@@ -1,5 +1,6 @@
 TESTDLL = windows.graphics.dll
-IMPORTS = combase
+IMPORTS = combase ole32 uuid
 
 SOURCES = \
-	graphics.c
+	graphics.c \
+	imaging.c

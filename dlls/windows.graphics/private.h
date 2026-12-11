@@ -25,11 +25,30 @@
 #include "winbase.h"
 #include "winstring.h"
 #include "activation.h"
+#include "objbase.h"
 #include "wine/debug.h"
+#include "wine/list.h"
 
 #define WIDL_using_Windows_Foundation
+#define WIDL_using_Windows_Storage_Streams
 #define WIDL_using_Windows_Graphics_Display
 #include "windows.graphics.display.h"
+#define WIDL_using_Windows_Graphics_DirectX_Direct3D11
+#define WIDL_using_Windows_Graphics_Imaging
+#include "windows.graphics.imaging.h"
+#include "wincodec.h"
+#include "mfobjects.h"
+#include "memorybuffer.h"
+#include "robuffer.h"
+#include "windows.graphics.imaging.interop.h"
+
+#include "weakref.h"
+
+/* exported by windowscodecs, not declared in the SDK headers */
+HRESULT WINAPI WICCreateImagingFactory_Proxy( UINT version, IWICImagingFactory **factory );
+
+extern IActivationFactory *software_bitmap_factory;
+extern IClassFactory *software_bitmap_native_class_factory;
 
 #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
     static inline impl_type *impl_from( iface_type *iface )                                        \
