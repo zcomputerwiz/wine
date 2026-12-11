@@ -3886,6 +3886,19 @@ static void test_RtlGetDeviceFamilyInfoEnum(void)
     ok( family <= DEVICEFAMILYINFOENUM_MAX, "got unexpected %lu\n", family );
     ok( form <= DEVICEFAMILYDEVICEFORM_MAX, "got unexpected %lu\n", form );
     trace( "UAP version is %#I64x, device family is %lu, form factor is %lu\n", version, family, form );
+
+    /* major.minor.build.revision, 16 bits each: the version RtlGetVersion reports, with the update revision */
+    {
+        RTL_OSVERSIONINFOEXW info = { sizeof(info) };
+        ULONGLONG only = 0;
+
+        ok( !RtlGetVersion( &info ), "RtlGetVersion failed\n" );
+        ok( (version >> 48) == info.dwMajorVersion && ((version >> 32) & 0xffff) == info.dwMinorVersion &&
+            ((version >> 16) & 0xffff) == (info.dwBuildNumber & 0xffff),
+            "got %#I64x, version %lu.%lu.%lu\n", version, info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber );
+        pRtlGetDeviceFamilyInfoEnum( &only, NULL, NULL );
+        ok( only == version, "got %#I64x, expected %#I64x\n", only, version );
+    }
 }
 
 struct test_rb_tree_entry
