@@ -42,6 +42,8 @@ typedef enum FEATURE_ENABLED_STATE
     FEATURE_ENABLED_STATE_ENABLED
 } FEATURE_ENABLED_STATE;
 
+FEATURE_ENABLED_STATE WINAPI GetFeatureEnabledState(UINT32 feature_id, FEATURE_CHANGE_TIME change_time);
+UINT32 WINAPI GetFeatureVariant(UINT32 feature_id, FEATURE_CHANGE_TIME change_time, UINT32 *payload_id, BOOL *has_notification);
 void WINAPI RecordFeatureUsage(UINT32 feature_id, UINT32 kind, UINT32 addend, const CHAR *origin_name);
 
 #ifdef __cplusplus

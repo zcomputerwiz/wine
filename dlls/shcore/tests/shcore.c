@@ -31,6 +31,7 @@
 #include "lmerr.h"
 #include "lmjoin.h"
 #include "lmapibuf.h"
+#include "featurestagingapi.h"
 
 #include "wine/test.h"
 
@@ -868,6 +869,35 @@ static void test_IsOS_domain_member(HMODULE hshcore)
        pIsOS(OS_DOMAINMEMBER), status);
 }
 
+static void test_feature_variant(HMODULE hshcore)
+{
+    static const UINT32 ids[] = { 0, 1, 12345678, 0xffffffff };
+    UINT32 (WINAPI *pGetFeatureVariant)(UINT32, FEATURE_CHANGE_TIME, UINT32 *, BOOL *);
+    UINT32 variant, payload;
+    BOOL notify;
+    int i;
+
+    pGetFeatureVariant = (void *)GetProcAddress(hshcore, "GetFeatureVariant");
+    if (!pGetFeatureVariant)
+    {
+        win_skip("GetFeatureVariant is not available.\n");
+        return;
+    }
+
+    /* no such feature is configured */
+    for (i = 0; i < ARRAY_SIZE(ids); i++)
+    {
+        payload = 0xdeadbeef;
+        notify = 0xcc;
+        SetLastError(0xdead);
+        variant = pGetFeatureVariant(ids[i], FEATURE_CHANGE_TIME_READ, &payload, &notify);
+        ok(variant == 0, "%#x: got variant %u.\n", ids[i], variant);
+        ok(payload == 0, "%#x: got payload %#x.\n", ids[i], payload);
+        ok(notify == FALSE, "%#x: got notification %d.\n", ids[i], notify);
+        ok(GetLastError() == 0xdead, "%#x: got error %lu.\n", ids[i], GetLastError());
+    }
+}
+
 START_TEST(shcore)
 {
     HMODULE hshcore = LoadLibraryA("shcore.dll");
@@ -895,4 +925,5 @@ START_TEST(shcore)
     test_SHCopyKey();
     test_stream_size();
     test_IsOS_domain_member(hshcore);
+    test_feature_variant(hshcore);
 }
