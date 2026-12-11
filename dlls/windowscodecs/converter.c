@@ -139,8 +139,15 @@ static inline BYTE unpremultiply(BYTE value, BYTE alpha)
 }
 
 /* Windows' 8-bit gray: the Rec. 709 luminance of the linear (sRGB-decoded) colour, encoded back to sRGB. Its encoder
- * is not exactly the sRGB curve, so the step from k to k + 1 happens at measured linear thresholds (taken from
- * Windows' output for all 16777216 colours; with gray_ties below, this matches every one of them). */
+ * is not exactly the sRGB curve, so the step from k to k + 1 happens at measured linear thresholds.
+ *
+ * How the table was derived (black box, 2026-12-11; no Windows code was read): Windows 11 converted a Bgra8 bitmap
+ * holding all 16777216 opaque colours to 8-bit gray (SoftwareBitmap.Convert, whose gray output equals the WIC format
+ * converter's for BGR, BGRA and PBGRA sources, as checked on the host). For each k, the threshold is a value between
+ * the largest linear luminance (in double precision, as computed below) that gave k and the smallest that gave
+ * k + 1, written with the fewest digits that stay between them. The 10 colours in gray_ties are those whose
+ * luminance lies on the wrong side of such a step by float rounding; Windows gives them one step lower. With them,
+ * the table matches Windows for every colour. */
 static const double gray_thresholds[255] =
 {
     1.41231e-04, 4.48915e-04, 7.44053e-04, 1.04342e-03,

@@ -564,7 +564,7 @@ static void test_convert_alpha(void)
 }
 
 /* Windows' 8-bit gray: the Rec. 709 luminance of the sRGB-decoded colour, with measured steps back to 8 bits (the
- * same table as windowscodecs) */
+ * same table as windowscodecs, which says how it was measured from Windows' output) */
 static const double gray_thresholds[255] =
 {
     1.41231e-04, 4.48915e-04, 7.44053e-04, 1.04342e-03,
