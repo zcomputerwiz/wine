@@ -5438,7 +5438,8 @@ static HRESULT STDMETHODCALLTYPE d3d11_device_CreateDeferredContext(ID3D11Device
 /* Creates this device's texture for a shared Texture2D opened from an NT handle or a legacy (KMT) handle: it reads
  * and writes the sharing process's memory (WineSharedTex_<pid>_<seq>) and keeps the D3DKMT resource and keyed mutex. */
 static HRESULT d3d11_device_open_shared_texture2d(ID3D11Device5 *iface, const struct d3dkmt_d3d11_desc *desc,
-        D3DKMT_HANDLE kmt_resource, D3DKMT_HANDLE kmt_keyed_mutex, HANDLE nt_handle, ID3D11Resource **out)
+        D3DKMT_HANDLE kmt_resource, D3DKMT_HANDLE kmt_keyed_mutex, D3DKMT_HANDLE kmt_global,
+        D3DKMT_HANDLE kmt_keyed_mutex_global, HANDLE nt_handle, ID3D11Resource **out)
 {
     HRESULT hr;
     ID3D11Texture2D *texture;
@@ -5526,6 +5527,8 @@ static HRESULT d3d11_device_open_shared_texture2d(ID3D11Device5 *iface, const st
             struct wine_dxgi_shared_data sdata = {0};
             sdata.kmt_resource = kmt_resource;
             sdata.kmt_keyed_mutex = kmt_keyed_mutex;
+            sdata.kmt_global = kmt_global;
+            sdata.kmt_keyed_mutex_global = kmt_keyed_mutex_global;
             sdata.nt_handle = nt_handle;
             sdata.shared_mapping = shared_mapping;
             sdata.shared_memory = shared_memory;
@@ -5667,7 +5670,7 @@ static HRESULT STDMETHODCALLTYPE d3d11_device_OpenSharedResource(ID3D11Device5 *
             }
         }
         if (FAILED(hr = d3d11_device_open_shared_texture2d(iface, &desc, open.hResource, open_mutex.hKeyedMutex,
-                NULL, &d3d_resource)))
+                HandleToULong(resource), open_mutex.hKeyedMutex ? desc.dxgi.mutex_handle : 0, NULL, &d3d_resource)))
         {
             if (open_mutex.hKeyedMutex)
             {
@@ -6420,7 +6423,7 @@ static HRESULT STDMETHODCALLTYPE d3d11_device_OpenSharedResource1(ID3D11Device5 
     else if (desc.dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D)
     {
         if (FAILED(hr = d3d11_device_open_shared_texture2d(iface, &desc, open.hResource, open.hKeyedMutex,
-                handle, &d3d_resource)))
+                0, 0, handle, &d3d_resource)))
             return hr;
     }
     else
