@@ -1,5 +1,6 @@
 TESTDLL = graphicscapture.dll
-IMPORTS = combase
+IMPORTS = combase user32 d3d11 dxgi dwmapi dxguid uuid
 
 SOURCES = \
+	capture.c \
 	graphicscapture.c
