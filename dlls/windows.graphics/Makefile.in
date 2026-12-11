@@ -1,6 +1,9 @@
 MODULE  = windows.graphics.dll
-IMPORTS = combase
+IMPORTS = combase ole32 windowscodecs
 
 SOURCES = \
 	classes.idl \
-	main.c
+	imaging.c \
+	main.c \
+	native.idl \
+	weakref.c

@@ -1,0 +1,47 @@
+/*
+ * Copyright (C) 2026 WineExplorer contributors
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+ */
+
+import "inspectable.idl";
+import "wincodec.idl";
+import "mfobjects.idl";
+
+cpp_quote("DEFINE_GUID(CLSID_SoftwareBitmapNativeFactory, 0x84e65691, 0x8602, 0x4a84, 0xbe, 0x46, 0x70, 0x8b, 0xe9, 0xcd, 0x4b, 0x74);")
+
+[
+    object,
+    uuid(94bc8415-04ea-4b2e-af13-4de95aa898eb),
+    pointer_default(unique)
+]
+interface ISoftwareBitmapNative : IInspectable
+{
+    HRESULT GetData([in] REFIID iid, [out, iid_is(iid)] void **out);
+}
+
+[
+    object,
+    uuid(c3c181ec-2914-4791-af02-02d224a10b43),
+    pointer_default(unique)
+]
+interface ISoftwareBitmapNativeFactory : IInspectable
+{
+    HRESULT CreateFromWICBitmap([in] IWICBitmap *data, [in] BOOL force_read_only, [in] REFIID iid,
+                                [out, iid_is(iid)] void **out);
+    HRESULT CreateFromMF2DBuffer2([in] IMF2DBuffer2 *data, [in] REFGUID subtype, [in] UINT32 width, [in] UINT32 height,
+                                  [in] BOOL force_read_only, [in, unique] const MFVideoArea *min_display_aperture,
+                                  [in] REFIID iid, [out, iid_is(iid)] void **out);
+}

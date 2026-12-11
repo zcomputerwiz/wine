@@ -179,7 +179,13 @@ static IActivationFactory *display_info_factory = &display_info_statics.IActivat
 
 HRESULT WINAPI DllGetClassObject( REFCLSID clsid, REFIID riid, void **out )
 {
-    FIXME( "clsid %s, riid %s, out %p stub!\n", debugstr_guid( clsid ), debugstr_guid( riid ), out );
+    TRACE( "clsid %s, riid %s, out %p.\n", debugstr_guid( clsid ), debugstr_guid( riid ), out );
+
+    *out = NULL;
+    if (IsEqualCLSID( clsid, &CLSID_SoftwareBitmapNativeFactory ))
+        return IClassFactory_QueryInterface( software_bitmap_native_class_factory, riid, out );
+
+    FIXME( "clsid %s not available.\n", debugstr_guid( clsid ) );
     return CLASS_E_CLASSNOTAVAILABLE;
 }
 
@@ -193,6 +199,8 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
 
     if (!wcscmp( name, RuntimeClass_Windows_Graphics_Display_DisplayInformation ))
         IActivationFactory_QueryInterface( display_info_factory, &IID_IActivationFactory, (void **)factory );
+    if (!wcscmp( name, RuntimeClass_Windows_Graphics_Imaging_SoftwareBitmap ))
+        IActivationFactory_QueryInterface( software_bitmap_factory, &IID_IActivationFactory, (void **)factory );
 
     return *factory ? S_OK : CLASS_E_CLASSNOTAVAILABLE;
 }
