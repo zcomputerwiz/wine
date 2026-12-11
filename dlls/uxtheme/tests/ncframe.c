@@ -304,6 +304,54 @@ static void test_dark_mode_and_caption_color(void)
     DestroyWindow(hwnd);
 }
 
+/* BNPAD-33: a window that loses its caption must lose the frame region the theme gave it; an application's own
+ * region stays. Windows shapes no frame with a window region, so there the test has nothing to check and skips. */
+static void test_caption_removed_drops_theme_region(void)
+{
+    HRGN region = CreateRectRgn(0, 0, 0, 0), app;
+    HWND hwnd;
+    int type;
+
+    hwnd = CreateWindowExA(0, "NCFrameTestClass", "region", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                           50, 50, 400, 300, NULL, NULL, NULL, NULL);
+    ok(hwnd != NULL, "CreateWindowEx failed: %lu\n", GetLastError());
+    RedrawWindow(hwnd, NULL, NULL, RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW);
+    flush_events();
+    if (GetWindowRgn(hwnd, region) == ERROR)
+    {
+        skip("the theme gives this frame no window region\n");
+        DestroyWindow(hwnd);
+        DeleteObject(region);
+        return;
+    }
+
+    SetWindowLongA(hwnd, GWL_STYLE, (GetWindowLongA(hwnd, GWL_STYLE) & ~WS_OVERLAPPEDWINDOW) | WS_POPUP);
+    SetWindowPos(hwnd, NULL, 0, 0, 640, 480, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    flush_events();
+    type = GetWindowRgn(hwnd, region);
+    ok(type == ERROR, "the theme's frame region stayed after the caption went (type %d)\n", type);
+
+    /* back to a caption: the theme shapes the frame again */
+    SetWindowLongA(hwnd, GWL_STYLE, (GetWindowLongA(hwnd, GWL_STYLE) & ~WS_POPUP) | WS_OVERLAPPEDWINDOW);
+    SetWindowPos(hwnd, NULL, 0, 0, 0, 0, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED);
+    RedrawWindow(hwnd, NULL, NULL, RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW);
+    flush_events();
+    type = GetWindowRgn(hwnd, region);
+    ok(type != ERROR, "no frame region after the caption came back\n");
+
+    /* an application's region survives losing the caption */
+    app = CreateRectRgn(0, 0, 100, 100);
+    ok(SetWindowRgn(hwnd, app, TRUE), "SetWindowRgn failed\n");
+    SetWindowLongA(hwnd, GWL_STYLE, (GetWindowLongA(hwnd, GWL_STYLE) & ~WS_OVERLAPPEDWINDOW) | WS_POPUP);
+    SetWindowPos(hwnd, NULL, 0, 0, 0, 0, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED);
+    flush_events();
+    type = GetWindowRgn(hwnd, region);
+    ok(type == SIMPLEREGION, "the application's region went with the caption (type %d)\n", type);
+
+    DestroyWindow(hwnd);
+    DeleteObject(region);
+}
+
 START_TEST(ncframe)
 {
     if (!init_dwmapi())
@@ -313,6 +361,7 @@ START_TEST(ncframe)
     }
 
     register_test_class();
+    test_caption_removed_drops_theme_region();
 
     if (!get_gate_status())
     {

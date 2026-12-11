@@ -1772,6 +1772,26 @@ static BOOL draw_themed_nc_frame( HWND hwnd, HDC hdc, const RECT *rect, DWORD st
     return ret_len == sizeof(BOOL) && *(BOOL *)ret_ptr;
 }
 
+/* BNPAD-33: the visual style (uxtheme) shapes a captioned window with a frame region it owns (the prop below), and
+ * renews it only when it draws that frame. A window that loses its caption is no longer drawn by it, so the region
+ * would stay at the old frame's shape and size and clip the window (a borderless or fullscreen window, a top-level
+ * made into an island child). Called after a GWL_STYLE change; an application's own region is never touched. */
+void drop_theme_frame_region( HWND hwnd )
+{
+    static const WCHAR ownedW[] = {'_','_','w','i','n','e','_','t','h','e','m','e','_','f','r','a','m','e','_',
+                                   'r','e','g','i','o','n',0};
+    static const WCHAR updatingW[] = {'_','_','w','i','n','e','_','t','h','e','m','e','_','f','r','a','m','e','_',
+                                      'r','e','g','i','o','n','_','u','p','d','a','t','i','n','g',0};
+
+    if ((get_window_long( hwnd, GWL_STYLE ) & WS_CAPTION) == WS_CAPTION) return;
+    if (!NtUserGetProp( hwnd, ownedW ) || NtUserGetProp( hwnd, updatingW )) return;
+    TRACE( "%p lost its caption; dropping the theme's frame region\n", hwnd );
+    NtUserSetProp( hwnd, updatingW, (HANDLE)1 );
+    NtUserRemoveProp( hwnd, ownedW );
+    NtUserSetWindowRgn( hwnd, 0, TRUE );
+    NtUserRemoveProp( hwnd, updatingW );
+}
+
 /* Paint the non-client area for windows */
 static void nc_paint( HWND hwnd, HRGN clip )
 {

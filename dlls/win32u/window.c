@@ -1712,6 +1712,8 @@ static LONG_PTR set_window_long_internal( HWND hwnd, INT offset, UINT size,
         user_driver->pSetWindowStyle( hwnd, offset, &style );
         if (made_visible || layered) update_window_state( hwnd );
         send_message( hwnd, WM_STYLECHANGED, offset, (LPARAM)&style );
+        if (offset == GWL_STYLE && (retval & WS_CAPTION) == WS_CAPTION && (newval & WS_CAPTION) != WS_CAPTION)
+            drop_theme_frame_region( hwnd );
     }
 
     if (offset == GWLP_WNDPROC) return (ULONG_PTR)get_window_proc( (WNDPROC)retval, old_ansi, ansi );
