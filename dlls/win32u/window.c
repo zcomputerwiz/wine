@@ -1860,6 +1860,30 @@ static void invalidate_dcomp_underlay_dc( HWND hwnd, const WCHAR *str )
     update_window_state(hwnd);
 }
 
+static BOOL is_layered_child_without_redirection( HWND hwnd )
+{
+    return (get_window_long( hwnd, GWL_STYLE ) & WS_CHILD) &&
+           (get_window_long( hwnd, GWL_EXSTYLE ) & (WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED)) ==
+           (WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED);
+}
+
+/* A layered child without a redirection bitmap that is a DirectComposition target shows only the composition tree:
+ * while the target exists, Windows never shows its UpdateLayeredWindow bitmap (BNPAD-19). It has no layered surface
+ * then, whose own X window would cover the tree drawn on its top-level window. */
+static BOOL is_layered_dcomp_child_target( HWND hwnd )
+{
+    return is_layered_child_without_redirection( hwnd ) &&
+           (NtUserGetProp( hwnd, WINE_DCOMP_UNDERLAY_TOP_PROP ) || NtUserGetProp( hwnd, WINE_DCOMP_UNDERLAY_BOTTOM_PROP ));
+}
+
+/* a target comes or goes: such a child gives up its layered surface, or may get one again */
+static void dcomp_target_prop_changed( HWND hwnd, const WCHAR *str )
+{
+    if (IS_INTRESOURCE(str)) return;
+    if (wcscmp( str, WINE_DCOMP_UNDERLAY_TOP_PROP ) && wcscmp( str, WINE_DCOMP_UNDERLAY_BOTTOM_PROP )) return;
+    if (is_layered_child_without_redirection( hwnd )) update_window_state( hwnd );
+}
+
 BOOL WINAPI NtUserSetProp( HWND hwnd, const WCHAR *str, HANDLE handle )
 {
     BOOL ret;
@@ -1874,6 +1898,7 @@ BOOL WINAPI NtUserSetProp( HWND hwnd, const WCHAR *str, HANDLE handle )
     }
     SERVER_END_REQ;
     if (ret) invalidate_dcomp_underlay_dc(hwnd, str);
+    if (ret) dcomp_target_prop_changed( hwnd, str );
     return ret;
 }
 
@@ -1898,6 +1923,7 @@ HANDLE WINAPI NtUserRemoveProp( HWND hwnd, const WCHAR *str )
     SERVER_END_REQ;
 
     if (ret) invalidate_dcomp_underlay_dc(hwnd, str);
+    if (ret) dcomp_target_prop_changed( hwnd, str );
     return (HANDLE)ret;
 }
 
@@ -2330,6 +2356,15 @@ static struct window_surface *get_window_surface( HWND hwnd, UINT swp_flags, BOO
 
     is_layered = new_surface && new_surface->alpha_mask;
     create_opaque = !(get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_LAYERED);
+
+    if (is_child && is_layered_dcomp_child_target( hwnd ))
+    {
+        /* no layered surface of its own: it draws on its parent's, as a plain child (BNPAD-19) */
+        if (new_surface) window_surface_release( new_surface );
+        new_surface = NULL;
+        is_layered = create_layered = FALSE;
+        create_opaque = TRUE;
+    }
 
     if ((create_opaque && is_layered) || (create_layered && !is_layered))
     {
@@ -2859,7 +2894,8 @@ BOOL WINAPI NtUserUpdateLayeredWindow( HWND hwnd, HDC hdc_dst, const POINT *pts_
 
     surface = get_window_surface( hwnd, swp_flags, TRUE, &new_rects, &surface_rect );
     apply_window_pos( hwnd, 0, swp_flags, surface, &new_rects, NULL );
-    if (!surface) return FALSE;
+    /* a layered child target takes the bitmap and does not show it (BNPAD-19) */
+    if (!surface) return is_layered_dcomp_child_target( hwnd );
 
     if (!hdc_src || surface == &dummy_surface || NtUserWindowFromDC( hdc_src ) == hwnd)
     {
@@ -5235,7 +5271,9 @@ void update_window_state( HWND hwnd )
     valid_rects[0] = valid_rects[1] = new_rects.client;
 
     surface = get_window_surface( hwnd, swp_flags, FALSE, &new_rects, &surface_rect );
-    apply_window_pos( hwnd, 0, swp_flags, surface, &new_rects, valid_rects );
+    /* the bits of the layered surface a DirectComposition target gives up stay off its parent's surface (BNPAD-19) */
+    apply_window_pos( hwnd, 0, swp_flags, surface, &new_rects,
+                      !surface && is_layered_dcomp_child_target( hwnd ) ? NULL : valid_rects );
     if (surface) window_surface_release( surface );
 
     set_thread_dpi_awareness_context( context );
