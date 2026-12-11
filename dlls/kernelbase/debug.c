@@ -409,6 +409,45 @@ static void trace_fail_fast( const EXCEPTION_RECORD *record )
     __ENDTRY
 }
 
+/* The stack of a fail-fast: a runtime that fails fast (CoreCLR, WIL) usually reports no record that says where
+ * the failure came from, and the process ends before a debugger can attach (an unhandled second-chance exception
+ * does not start the AeDebug debugger). Each frame's module and offset; frames of generated code are unwound
+ * through the function tables their runtime registered. */
+static void trace_fail_fast_stack(void)
+{
+#ifdef __x86_64__
+    CONTEXT context;
+    unsigned int i;
+
+    if (!WARN_ON(seh)) return;
+    RtlCaptureContext( &context );
+    __TRY
+    {
+        for (i = 0; i < 48 && context.Rip; i++)
+        {
+            ULONG64 base, frame;
+            RUNTIME_FUNCTION *function;
+            void *data;
+
+            WARN( "  frame %2u: %p (%s) sp %p\n", i, (void *)context.Rip, fail_fast_module( (void *)context.Rip ),
+                  (void *)context.Rsp );
+            if ((function = RtlLookupFunctionEntry( context.Rip, &base, NULL )))
+                RtlVirtualUnwind( UNW_FLAG_NHANDLER, base, context.Rip, function, &context, &data, &frame, NULL );
+            else
+            {
+                context.Rip = *(ULONG64 *)context.Rsp;     /* a leaf function */
+                context.Rsp += sizeof(ULONG64);
+            }
+        }
+    }
+    __EXCEPT_PAGE_FAULT
+    {
+        WARN( "  fault walking the stack\n" );
+    }
+    __ENDTRY
+#endif
+}
+
 /*******************************************************************
  *           RaiseFailFastException  (kernelbase.@)
  */
@@ -419,6 +458,7 @@ void WINAPI DECLSPEC_HOTPATCH RaiseFailFastException( EXCEPTION_RECORD *record, 
 
     WARN( "(%p, %p, %lx)\n", record, context, flags );
     trace_fail_fast( record );
+    trace_fail_fast_stack();
 
     if (flags & FAIL_FAST_NO_HARD_ERROR_DLG)
         TerminateProcess( GetCurrentProcess(), STATUS_FAIL_FAST_EXCEPTION );
