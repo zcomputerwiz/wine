@@ -365,6 +365,15 @@ static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID 
         *out = iface;
         return S_OK;
     }
+    if (impl->object == &compositor_object)
+    {
+        /* the compositor's instances are real objects (composition.c); its factory has no statics yet, and answering
+         * an interface it does not have with the logging stub handed callers that probe with QueryInterface a vtable
+         * that claims to be everything */
+        FIXME( "factory of %s: %s not implemented, returning E_NOINTERFACE.\n", impl->name, debugstr_guid( iid ) );
+        *out = NULL;
+        return E_NOINTERFACE;
+    }
     FIXME( "factory of %s: QueryInterface(%s): the object of the class (caller %p)\n", impl->name, debugstr_guid( iid ),
            __builtin_return_address(0) );
     *out = impl->object;

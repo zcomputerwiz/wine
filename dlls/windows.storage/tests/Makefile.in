@@ -1,5 +1,5 @@
 TESTDLL = windows.storage.dll
-IMPORTS = combase
+IMPORTS = combase shell32 ole32
 
 SOURCES = \
 	storage.c

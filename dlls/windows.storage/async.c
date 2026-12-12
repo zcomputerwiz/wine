@@ -853,6 +853,17 @@ DEFINE_IASYNCOPERATION( IAsyncOperation_StorageStreamTransaction, IAsyncOperatio
         "Windows.Storage.StorageStreamTransaction", async_transaction, IStorageStreamTransaction *, VT_UNKNOWN, punkVal,
         async_operation_transaction_create )
 
+struct async_access_status
+{
+    IAsyncOperation_KnownFoldersAccessStatus IAsyncOperation_KnownFoldersAccessStatus_iface;
+    IAsyncInfoImpl *IAsyncInfoImpl_inner;
+    LONG ref;
+};
+
+DEFINE_IASYNCOPERATION( IAsyncOperation_KnownFoldersAccessStatus, IAsyncOperationCompletedHandler_KnownFoldersAccessStatus,
+        "Windows.Storage.KnownFoldersAccessStatus", async_access_status, KnownFoldersAccessStatus, VT_I4, lVal,
+        async_operation_access_status_create )
+
 /* IAsyncAction over the same machinery (the result of the callback is not used) */
 struct async_action
 {

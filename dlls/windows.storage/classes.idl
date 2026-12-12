@@ -28,9 +28,15 @@ import "windows.foundation.idl";
 import "windowscontracts.idl";
 import "windows.system.idl";
 import "windows.storage.idl";
+import "windows.storage.accesscache.idl";
+
+namespace Windows.Storage.AccessCache {
+    runtimeclass StorageApplicationPermissions;
+}
 
 namespace Windows.Storage {
     runtimeclass FileIO;
+    runtimeclass KnownFolders;
     runtimeclass PathIO;
     runtimeclass StorageFile;
     runtimeclass StorageFolder;
@@ -39,4 +45,5 @@ namespace Windows.Storage {
 namespace Windows.Storage.Streams {
     runtimeclass RandomAccessStreamReference;
     runtimeclass InMemoryRandomAccessStream;
+    runtimeclass FileRandomAccessStream;
 }

@@ -871,3 +871,84 @@ namespace Windows.Storage {
     }
 #endif
 }
+
+#ifndef _WINDOWS_APPLICATIONDATA
+/* Windows.Storage.Streams.FileRandomAccessStream's statics: here rather than in windows.storage.streams.idl, which this
+ * file imports, since they hand out StorageStreamTransaction objects */
+namespace Windows.Storage {
+    typedef enum StorageOpenOptions StorageOpenOptions;
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        flags
+    ]
+    enum StorageOpenOptions
+    {
+        None                   = 0x0,
+        AllowOnlyReaders       = 0x1,
+        AllowReadersAndWriters = 0x2,
+    };
+}
+
+namespace Windows.Storage.Streams {
+    typedef enum FileOpenDisposition FileOpenDisposition;
+
+    interface IFileRandomAccessStreamStatics;
+    runtimeclass FileRandomAccessStream;
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 10.0)
+    ]
+    enum FileOpenDisposition
+    {
+        OpenExisting     = 0,
+        OpenAlways       = 1,
+        CreateNew        = 2,
+        CreateAlways     = 3,
+        TruncateExisting = 4,
+    };
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Storage.Streams.FileRandomAccessStream),
+        uuid(73550107-3b57-4b5d-8345-554d2fc621f0)
+    ]
+    interface IFileRandomAccessStreamStatics : IInspectable
+    {
+        HRESULT OpenAsync([in] HSTRING path, [in] Windows.Storage.FileAccessMode mode,
+                [out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.Streams.IRandomAccessStream *> **operation);
+        HRESULT OpenWithOptionsAsync([in] HSTRING path, [in] Windows.Storage.FileAccessMode mode,
+                [in] Windows.Storage.StorageOpenOptions options, [in] Windows.Storage.Streams.FileOpenDisposition disposition,
+                [out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.Streams.IRandomAccessStream *> **operation);
+        HRESULT OpenTransactedWriteAsync([in] HSTRING path,
+                [out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.StorageStreamTransaction *> **operation);
+        HRESULT OpenTransactedWriteWithOptionsAsync([in] HSTRING path, [in] Windows.Storage.StorageOpenOptions options,
+                [in] Windows.Storage.Streams.FileOpenDisposition disposition,
+                [out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.StorageStreamTransaction *> **operation);
+        HRESULT OpenForUserAsync([in] Windows.System.User *user, [in] HSTRING path, [in] Windows.Storage.FileAccessMode mode,
+                [out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.Streams.IRandomAccessStream *> **operation);
+        HRESULT OpenForUserWithOptionsAsync([in] Windows.System.User *user, [in] HSTRING path,
+                [in] Windows.Storage.FileAccessMode mode, [in] Windows.Storage.StorageOpenOptions options,
+                [in] Windows.Storage.Streams.FileOpenDisposition disposition,
+                [out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.Streams.IRandomAccessStream *> **operation);
+        HRESULT OpenTransactedWriteForUserAsync([in] Windows.System.User *user, [in] HSTRING path,
+                [out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.StorageStreamTransaction *> **operation);
+        HRESULT OpenTransactedWriteForUserWithOptionsAsync([in] Windows.System.User *user, [in] HSTRING path,
+                [in] Windows.Storage.StorageOpenOptions options, [in] Windows.Storage.Streams.FileOpenDisposition disposition,
+                [out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.StorageStreamTransaction *> **operation);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile),
+        static(Windows.Storage.Streams.IFileRandomAccessStreamStatics, Windows.Foundation.UniversalApiContract, 1.0)
+    ]
+    runtimeclass FileRandomAccessStream
+    {
+        [default] interface Windows.Storage.Streams.IRandomAccessStream;
+        interface Windows.Foundation.IClosable;
+        interface Windows.Storage.Streams.IInputStream;
+        interface Windows.Storage.Streams.IOutputStream;
+    }
+}
+#endif

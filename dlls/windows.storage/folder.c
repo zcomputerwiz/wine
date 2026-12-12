@@ -1885,6 +1885,302 @@ static HRESULT item_from_path_run( struct storage_call *call, PROPVARIANT *resul
     return S_OK;
 }
 
+/* an item of an access list (Windows.Storage.AccessCache): its stored absolute path, as it is */
+static HRESULT item_from_stored_path_run( struct storage_call *call, PROPVARIANT *result )
+{
+    struct storage_item *item;
+    HRESULT hr;
+
+    if (FAILED(hr = item_open( call->text, call->option, &item ))) return hr;
+    if (call->option == ITEM_FOLDER) set_result( result, &item->IStorageFolder_iface );
+    else if (call->option == ITEM_FILE) set_result( result, &item->IStorageFile_iface );
+    else set_result( result, &item->IStorageItem_iface );
+    return S_OK;
+}
+
+HRESULT storage_item_from_path_async( const WCHAR *path, UINT32 kind, void **operation )
+{
+    struct storage_call *call;
+    HSTRING text;
+    HRESULT hr;
+
+    *operation = NULL;
+    if (FAILED(hr = WindowsCreateString( path, wcslen( path ), &text ))) return hr;
+    call = storage_call_create( item_from_stored_path_run, NULL, NULL, text, kind == 1 ? ITEM_FILE : kind == 2 ? ITEM_FOLDER : ITEM_ANY );
+    WindowsDeleteString( text );
+    if (!call) return E_OUTOFMEMORY;
+    if (kind == 1)
+        hr = async_operation_storage_file_create( NULL, &call->IUnknown_iface, storage_call_async, (IAsyncOperation_StorageFile **)operation );
+    else if (kind == 2)
+        hr = async_operation_storage_folder_create( NULL, &call->IUnknown_iface, storage_call_async, (IAsyncOperation_StorageFolder **)operation );
+    else
+        hr = async_operation_storage_item_create( NULL, &call->IUnknown_iface, storage_call_async, (IAsyncOperation_IStorageItem **)operation );
+    IUnknown_Release( &call->IUnknown_iface );
+    return hr;
+}
+
+/* a folder of the system (Windows.Storage.KnownFolders), at once */
+HRESULT storage_folder_from_path( const WCHAR *path, IStorageFolder **folder )
+{
+    struct storage_item *item;
+    HRESULT hr;
+
+    *folder = NULL;
+    if (FAILED(hr = item_open( path, ITEM_FOLDER, &item ))) return hr;
+    *folder = &item->IStorageFolder_iface;
+    return S_OK;
+}
+
+/* ---- FileRandomAccessStream's statics: a stream over a path ------------------------------------------- */
+
+/* text: the path; option: writable; flags: STREAM_RANDOM_ACCESS or STREAM_TRANSACTION; size: the
+ * FileOpenDisposition; contents_length: the StorageOpenOptions plus one, or 0 for the sharing of StorageFile.OpenAsync */
+static HRESULT path_open_run( struct storage_call *call, PROPVARIANT *result )
+{
+    static const DWORD dispositions[] = { OPEN_EXISTING, OPEN_ALWAYS, CREATE_NEW, CREATE_ALWAYS, TRUNCATE_EXISTING };
+    IRandomAccessStreamWithContentType *stream;
+    IStorageStreamTransaction *transaction;
+    struct storage_item *item;
+    WCHAR type[128];
+    void *iface = NULL;
+    DWORD sharing;
+    HANDLE file;
+    HRESULT hr;
+
+    if (FAILED(hr = validate_absolute_path( call->text, wcslen( call->text ) ))) return hr;
+    if (call->size >= ARRAY_SIZE(dispositions)) return E_INVALIDARG;
+    if (call->size != 0)
+    {
+        file = CreateFileW( call->text, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            NULL, dispositions[call->size], FILE_ATTRIBUTE_NORMAL, NULL );
+        if (file == INVALID_HANDLE_VALUE) return last_error();
+        CloseHandle( file );
+    }
+
+    /* the content type of the stream is that of the file */
+    if (FAILED(hr = item_open( call->text, ITEM_FILE, &item ))) return hr;
+    file_content_type( item, type );
+    IStorageItem_Release( &item->IStorageItem_iface );
+
+    if (call->flags == STREAM_TRANSACTION)
+    {
+        if (SUCCEEDED(hr = stream_transaction_create( call->text, type, &transaction ))) set_result( result, transaction );
+        return hr;
+    }
+
+    if (call->contents_length == 1) sharing = 0;
+    else if (call->contents_length == 2) sharing = FILE_SHARE_READ;
+    else if (call->contents_length == 3) sharing = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    else sharing = call->option ? FILE_SHARE_READ : FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    if (FAILED(hr = file_stream_create( call->text, call->option, sharing, type, &stream ))) return hr;
+    hr = IRandomAccessStreamWithContentType_QueryInterface( stream, &IID_IRandomAccessStream, &iface );
+    IRandomAccessStreamWithContentType_Release( stream );
+    if (SUCCEEDED(hr)) set_result( result, iface );
+    return hr;
+}
+
+static struct storage_call *path_open_call( HSTRING path, BOOL writable, UINT32 kind, FileOpenDisposition disposition,
+                                           StorageOpenOptions options )
+{
+    struct storage_call *call;
+
+    if (!(call = storage_call_create( path_open_run, NULL, NULL, path, writable ))) return NULL;
+    call->flags = kind;
+    call->size = disposition;
+    call->contents_length = options + 1;
+    return call;
+}
+
+struct stream_statics
+{
+    IActivationFactory IActivationFactory_iface;
+    IFileRandomAccessStreamStatics IFileRandomAccessStreamStatics_iface;
+};
+
+static inline struct stream_statics *stream_statics_from_IActivationFactory( IActivationFactory *iface )
+{
+    return CONTAINING_RECORD( iface, struct stream_statics, IActivationFactory_iface );
+}
+
+static HRESULT WINAPI stream_factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
+{
+    struct stream_statics *impl = stream_statics_from_IActivationFactory( iface );
+
+    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
+
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
+        IsEqualGUID( iid, &IID_IActivationFactory ))
+        *out = &impl->IActivationFactory_iface;
+    else if (IsEqualGUID( iid, &IID_IFileRandomAccessStreamStatics ))
+        *out = &impl->IFileRandomAccessStreamStatics_iface;
+    else
+    {
+        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+        *out = NULL;
+        return E_NOINTERFACE;
+    }
+    IInspectable_AddRef( (IInspectable *)*out );
+    return S_OK;
+}
+
+/* the factory lives as long as the module */
+static ULONG WINAPI stream_factory_AddRef( IActivationFactory *iface )
+{
+    return 2;
+}
+
+static ULONG WINAPI stream_factory_Release( IActivationFactory *iface )
+{
+    return 1;
+}
+
+static HRESULT WINAPI stream_factory_GetIids( IActivationFactory *iface, ULONG *iid_count, IID **iids )
+{
+    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI stream_factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *class_name )
+{
+    FIXME( "iface %p, class_name %p stub!\n", iface, class_name );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI stream_factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *trust_level )
+{
+    FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI stream_factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
+{
+    TRACE( "iface %p, instance %p: not activatable.\n", iface, instance );
+    return E_NOTIMPL;
+}
+
+static const struct IActivationFactoryVtbl stream_factory_vtbl =
+{
+    stream_factory_QueryInterface,
+    stream_factory_AddRef,
+    stream_factory_Release,
+    /* IInspectable methods */
+    stream_factory_GetIids,
+    stream_factory_GetRuntimeClassName,
+    stream_factory_GetTrustLevel,
+    /* IActivationFactory methods */
+    stream_factory_ActivateInstance,
+};
+
+DEFINE_IINSPECTABLE( file_stream_statics, IFileRandomAccessStreamStatics, struct stream_statics, IActivationFactory_iface )
+
+static HRESULT WINAPI file_stream_statics_OpenWithOptionsAsync( IFileRandomAccessStreamStatics *iface, HSTRING path,
+        FileAccessMode mode, StorageOpenOptions options, FileOpenDisposition disposition,
+        IAsyncOperation_IRandomAccessStream **operation )
+{
+    TRACE( "iface %p, path %s, mode %d, options %#x, disposition %d, operation %p.\n", iface, debugstr_hstring( path ), mode,
+           options, disposition, operation );
+
+    if (!operation) return E_POINTER;
+    *operation = NULL;
+    if (options > 2) return E_INVALIDARG;
+    START_CALL( async_operation_random_access_stream_create,
+                path_open_call( path, mode == FileAccessMode_ReadWrite, STREAM_RANDOM_ACCESS, disposition, options ), operation );
+}
+
+/* without options, the file must exist: Windows fails with ERROR_FILE_NOT_FOUND for writing too */
+static HRESULT WINAPI file_stream_statics_OpenAsync( IFileRandomAccessStreamStatics *iface, HSTRING path, FileAccessMode mode,
+                                                     IAsyncOperation_IRandomAccessStream **operation )
+{
+    struct storage_call *call;
+
+    TRACE( "iface %p, path %s, mode %d, operation %p.\n", iface, debugstr_hstring( path ), mode, operation );
+
+    if (!operation) return E_POINTER;
+    *operation = NULL;
+    /* existing files only, for writing too, as on Windows */
+    if ((call = path_open_call( path, mode == FileAccessMode_ReadWrite, STREAM_RANDOM_ACCESS,
+                                FileOpenDisposition_OpenExisting, 0 )))
+        call->contents_length = 0;
+    START_CALL( async_operation_random_access_stream_create, call, operation );
+}
+
+static HRESULT WINAPI file_stream_statics_OpenTransactedWriteWithOptionsAsync( IFileRandomAccessStreamStatics *iface, HSTRING path,
+        StorageOpenOptions options, FileOpenDisposition disposition, IAsyncOperation_StorageStreamTransaction **operation )
+{
+    TRACE( "iface %p, path %s, options %#x, disposition %d, operation %p.\n", iface, debugstr_hstring( path ), options,
+           disposition, operation );
+
+    if (!operation) return E_POINTER;
+    *operation = NULL;
+    START_CALL( async_operation_transaction_create, path_open_call( path, TRUE, STREAM_TRANSACTION, disposition, options ),
+                operation );
+}
+
+static HRESULT WINAPI file_stream_statics_OpenTransactedWriteAsync( IFileRandomAccessStreamStatics *iface, HSTRING path,
+                                                                    IAsyncOperation_StorageStreamTransaction **operation )
+{
+    return file_stream_statics_OpenTransactedWriteWithOptionsAsync( iface, path, 0, 1, operation );
+}
+
+/* one user per session here */
+static HRESULT WINAPI file_stream_statics_OpenForUserAsync( IFileRandomAccessStreamStatics *iface, __x_ABI_CWindows_CSystem_CIUser *user,
+        HSTRING path, FileAccessMode mode, IAsyncOperation_IRandomAccessStream **operation )
+{
+    FIXME( "iface %p, user %p: the current user.\n", iface, user );
+    return file_stream_statics_OpenAsync( iface, path, mode, operation );
+}
+
+static HRESULT WINAPI file_stream_statics_OpenForUserWithOptionsAsync( IFileRandomAccessStreamStatics *iface,
+        __x_ABI_CWindows_CSystem_CIUser *user, HSTRING path, FileAccessMode mode, StorageOpenOptions options, FileOpenDisposition disposition,
+        IAsyncOperation_IRandomAccessStream **operation )
+{
+    FIXME( "iface %p, user %p: the current user.\n", iface, user );
+    return file_stream_statics_OpenWithOptionsAsync( iface, path, mode, options, disposition, operation );
+}
+
+static HRESULT WINAPI file_stream_statics_OpenTransactedWriteForUserAsync( IFileRandomAccessStreamStatics *iface,
+        __x_ABI_CWindows_CSystem_CIUser *user, HSTRING path, IAsyncOperation_StorageStreamTransaction **operation )
+{
+    FIXME( "iface %p, user %p: the current user.\n", iface, user );
+    return file_stream_statics_OpenTransactedWriteAsync( iface, path, operation );
+}
+
+static HRESULT WINAPI file_stream_statics_OpenTransactedWriteForUserWithOptionsAsync( IFileRandomAccessStreamStatics *iface,
+        __x_ABI_CWindows_CSystem_CIUser *user, HSTRING path, StorageOpenOptions options, FileOpenDisposition disposition,
+        IAsyncOperation_StorageStreamTransaction **operation )
+{
+    FIXME( "iface %p, user %p: the current user.\n", iface, user );
+    return file_stream_statics_OpenTransactedWriteWithOptionsAsync( iface, path, options, disposition, operation );
+}
+
+static const struct IFileRandomAccessStreamStaticsVtbl file_stream_statics_vtbl =
+{
+    file_stream_statics_QueryInterface,
+    file_stream_statics_AddRef,
+    file_stream_statics_Release,
+    /* IInspectable methods */
+    file_stream_statics_GetIids,
+    file_stream_statics_GetRuntimeClassName,
+    file_stream_statics_GetTrustLevel,
+    /* IFileRandomAccessStreamStatics methods */
+    file_stream_statics_OpenAsync,
+    file_stream_statics_OpenWithOptionsAsync,
+    file_stream_statics_OpenTransactedWriteAsync,
+    file_stream_statics_OpenTransactedWriteWithOptionsAsync,
+    file_stream_statics_OpenForUserAsync,
+    file_stream_statics_OpenForUserWithOptionsAsync,
+    file_stream_statics_OpenTransactedWriteForUserAsync,
+    file_stream_statics_OpenTransactedWriteForUserWithOptionsAsync,
+};
+
+static struct stream_statics stream_statics =
+{
+    {&stream_factory_vtbl},
+    {&file_stream_statics_vtbl},
+};
+
+IActivationFactory *file_random_access_stream_factory = &stream_statics.IActivationFactory_iface;
+
 struct item_statics
 {
     IActivationFactory IActivationFactory_iface;

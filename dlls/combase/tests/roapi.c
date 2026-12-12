@@ -923,6 +923,38 @@ static void test_RoGetErrorReportingFlags(void)
     ok(flags == RO_ERROR_REPORTING_USESETERRORINFO, "Got unexpected flag %#x.\n", flags);
 }
 
+static void test_RoTransformError(void)
+{
+    IErrorInfo *info;
+    HSTRING message;
+    HRESULT hr;
+    BOOL ret;
+
+    /* TRUE when the error changes, and the error info is set */
+    WindowsCreateString(L"transformed", 11, &message);
+    SetErrorInfo(0, NULL);
+    ret = RoTransformError(E_FAIL, E_INVALIDARG, message);
+    ok(ret == TRUE, "Got %d.\n", ret);
+    info = NULL;
+    hr = GetErrorInfo(0, &info);
+    todo_wine ok(hr == S_OK && info, "Got hr %#lx, info %p.\n", hr, info);
+    if (info) IErrorInfo_Release(info);
+    ret = RoTransformError(E_FAIL, E_INVALIDARG, NULL);
+    ok(ret == TRUE, "Got %d.\n", ret);
+    ret = RoTransformError(S_OK, E_FAIL, NULL);
+    ok(ret == TRUE, "Got %d.\n", ret);
+    ret = RoTransformError(E_FAIL, S_OK, NULL);
+    ok(ret == TRUE, "Got %d.\n", ret);
+    ret = RoTransformErrorW(E_FAIL, E_INVALIDARG, 11, L"transformed");
+    ok(ret == TRUE, "Got %d.\n", ret);
+    /* FALSE when it does not */
+    ret = RoTransformError(E_FAIL, E_FAIL, NULL);
+    ok(ret == FALSE, "Got %d.\n", ret);
+    ret = RoTransformError(S_OK, S_OK, NULL);
+    ok(ret == FALSE, "Got %d.\n", ret);
+    WindowsDeleteString(message);
+}
+
 START_TEST(roapi)
 {
     BOOL ret;
@@ -933,6 +965,7 @@ START_TEST(roapi)
     test_ActivationFactories();
     test_RoGetAgileReference();
     test_RoGetErrorReportingFlags();
+    test_RoTransformError();
 
     SetLastError(0xdeadbeef);
     ret = DeleteFileW(L"wine.combase.test.dll");

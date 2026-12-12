@@ -37,9 +37,11 @@
 #define WIDL_using_Windows_Storage
 #define WIDL_using_Windows_Storage_Streams
 #define WIDL_using_Windows_Storage_FileProperties
+#define WIDL_using_Windows_Storage_AccessCache
 #include "windows.storage.h"
 #include "windows.storage.streams.h"
 #include "windows.storage.fileproperties.h"
+#include "windows.storage.accesscache.h"
 #include "robuffer.h"
 #include "async_private.h"
 #include "storage_private.h"
@@ -122,6 +124,13 @@ HRESULT storage_call_async( IUnknown *invoker, IUnknown *param, PROPVARIANT *res
 
 /* folder.c */
 HRESULT storage_item_get_path( void *item, WCHAR **path );
+/* the item at an absolute path, as an IAsyncOperation of IStorageItem (kind 0), StorageFile (1) or StorageFolder (2) */
+HRESULT storage_item_from_path_async( const WCHAR *path, UINT32 kind, void **operation );
+HRESULT storage_folder_from_path( const WCHAR *path, IStorageFolder **folder );
+HRESULT async_operation_access_status_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
+        IAsyncOperation_KnownFoldersAccessStatus **out );
+extern IActivationFactory *known_folders_factory;
+extern IActivationFactory *file_random_access_stream_factory;
 HRESULT storage_resolve_path( const WCHAR *path, WCHAR **out );
 
 extern IActivationFactory *random_access_stream_reference_factory;
@@ -130,6 +139,7 @@ extern IActivationFactory *storage_folder_factory;
 extern IActivationFactory *storage_file_factory;
 extern IActivationFactory *file_io_factory;
 extern IActivationFactory *path_io_factory;
+extern IActivationFactory *storage_application_permissions_factory;
 
 #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
     static inline impl_type *impl_from( iface_type *iface )                                        \
