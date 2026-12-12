@@ -877,9 +877,58 @@ static void child_read_dib(void)
     DWORD elapsed, error;
     SIZE_T size;
 
+    FORMATETC format = { CF_BITMAP, NULL, DVASPECT_CONTENT, -1, TYMED_GDI };
+    LARGE_INTEGER zero = {{ 0 }};
+    IDataObject *object;
+    STGMEDIUM medium;
+    STATSTG stat;
+    BITMAP bm;
+    HRESULT hr;
+    ULONG got;
+
     ok( read_format( CF_DIB, buffer, &size, &elapsed, &error ), "OpenClipboard failed\n" );
     ok( size, "no CF_DIB, error %lu\n", error );
     if (size) check_dib( CF_DIB, buffer, size );
+
+    /* through OLE as well: Bitmap rendered already, PNG's provider first called from here */
+    OleInitialize( NULL );
+    hr = OleGetClipboard( &object );
+    ok( hr == S_OK, "OleGetClipboard got hr %#lx\n", hr );
+    if (SUCCEEDED( hr ))
+    {
+        hr = IDataObject_GetData( object, &format, &medium );
+        ok( hr == S_OK, "CF_BITMAP got hr %#lx\n", hr );
+        if (SUCCEEDED( hr ))
+        {
+            ok( medium.tymed == TYMED_GDI, "CF_BITMAP tymed %#lx\n", medium.tymed );
+            ok( GetObjectW( medium.hBitmap, sizeof(bm), &bm ) && bm.bmWidth == 4 && bm.bmHeight == 3,
+                "CF_BITMAP %dx%d\n", (int)bm.bmWidth, (int)bm.bmHeight );
+            ReleaseStgMedium( &medium );
+        }
+        format.cfFormat = RegisterClipboardFormatW( L"PNG" );
+        format.tymed = TYMED_ISTREAM;
+        hr = IDataObject_GetData( object, &format, &medium );
+        ok( hr == S_OK, "PNG got hr %#lx\n", hr );
+        if (SUCCEEDED( hr ))
+        {
+            ok( medium.tymed == TYMED_ISTREAM, "PNG tymed %#lx\n", medium.tymed );
+            if (medium.tymed == TYMED_ISTREAM)
+            {
+                memset( &stat, 0, sizeof(stat) );
+                IStream_Stat( medium.pstm, &stat, STATFLAG_NONAME );
+                memset( buffer, 0, sizeof(test_png) );
+                got = 0;
+                IStream_Seek( medium.pstm, zero, STREAM_SEEK_SET, NULL );
+                IStream_Read( medium.pstm, buffer, sizeof(test_png), &got );
+                ok( stat.cbSize.QuadPart == sizeof(test_png) && got == sizeof(test_png) &&
+                    !memcmp( buffer, test_png, sizeof(test_png) ), "PNG size %I64u, read %lu\n",
+                    stat.cbSize.QuadPart, got );
+            }
+            ReleaseStgMedium( &medium );
+        }
+        IDataObject_Release( object );
+    }
+    OleUninitialize();
 }
 
 /* what a program using OLE sees: the formats with their media, and PNG as a stream */
@@ -971,6 +1020,7 @@ static void test_delayed_render(void)
 
     read_dib_in_child();
     ok( bitmap->calls == 1, "Bitmap provider called %ld times\n", bitmap->calls );
+    ok( png_provider->calls == 1, "PNG provider called %ld times\n", png_provider->calls );
     ok( read_format( CF_DIB, buffer, &size, &elapsed, &error ), "OpenClipboard failed\n" );
     check_dib( CF_DIB, buffer, size );
     ok( bitmap->calls == 1, "Bitmap provider called %ld times\n", bitmap->calls );

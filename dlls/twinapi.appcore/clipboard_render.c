@@ -51,6 +51,11 @@ void clipboard_render_flush( BOOL start )
     flush_thread = start ? GetCurrentThreadId() : 0;
 }
 
+/* A provider is called only for WM_RENDERFORMAT (a reader's GetClipboardData, sent to ole32's clipboard window) or
+ * inside Flush. An OLE reader in another process does not come that way: ole32's clipboard snapshot first calls our
+ * GetData over COM through the "WineMarshalledDataObject", which arrives as a posted COM message (InSendMessage() is
+ * FALSE), so the provider is refused there; the snapshot then falls back to GetClipboardData, which sends
+ * WM_RENDERFORMAT. That fallback is what makes OLE readers work; the test reads through both from a child process. */
 static BOOL providers_allowed(void)
 {
     return flush_thread == GetCurrentThreadId() || InSendMessage();
