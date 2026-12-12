@@ -728,7 +728,11 @@ static HRESULT WINAPI synchronizer_BeginDry( IInkSynchronizer *iface, IVectorVie
     TRACE( "iface %p, ink_strokes %p.\n", iface, ink_strokes );
 
     EnterCriticalSection( &impl->cs );
-    if (impl->drying) hr = E_ILLEGAL_METHOD_CALL;
+    if (impl->drying)
+    {
+        hr = E_ILLEGAL_METHOD_CALL;
+        if (ink_strokes) *ink_strokes = NULL;
+    }
     else if (SUCCEEDED(hr = vector_view_create( &stroke_vector_iids, (IInspectable **)impl->wet_strokes, impl->wet_count,
                                                 (void **)ink_strokes )))
     {
@@ -1288,7 +1292,7 @@ static HRESULT WINAPI collected_args_QueryInterface( IInkStrokesCollectedEventAr
     TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
 
     if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
-        IsEqualGUID( iid, &IID_IInkStrokesCollectedEventArgs ))
+        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IInkStrokesCollectedEventArgs ))
     {
         IInspectable_AddRef( (*out = iface) );
         return S_OK;
@@ -1603,6 +1607,7 @@ static HRESULT collect_stroke( struct presenter *impl )
     struct collected_args *args;
     IInkStroke *stroke = NULL, **strokes;
     IInkStrokeContainer *container;
+    UINT64 first_time, last_time;
     HRESULT hr;
 
     EnterCriticalSection( &impl->cs );
@@ -1613,11 +1618,16 @@ static HRESULT collect_stroke( struct presenter *impl )
         LeaveCriticalSection( &impl->cs );
         return S_OK;
     }
+    first_time = impl->ink_points[0].timestamp;
+    last_time = impl->ink_points[impl->ink_count - 1].timestamp;
     hr = drawing_attributes_copy( impl->attributes, &attributes );
     if (SUCCEEDED(hr)) hr = ink_stroke_create( attributes, impl->ink_points, impl->ink_count, impl->ink_pointer, &stroke );
-    if (SUCCEEDED(hr))
-        set_stroke_times( stroke, impl->ink_points[0].timestamp, impl->ink_points[impl->ink_count - 1].timestamp );
     impl->ink_count = 0;
+    LeaveCriticalSection( &impl->cs );
+    /* outside the lock: it activates PropertyValue, which may load a module */
+    if (SUCCEEDED(hr)) set_stroke_times( stroke, first_time, last_time );
+
+    EnterCriticalSection( &impl->cs );
     container = impl->container;
     if (container) IInkStrokeContainer_AddRef( container );
     if (SUCCEEDED(hr) && impl->custom_drying)
@@ -1679,28 +1689,37 @@ struct wine_ink_input
 #define WINE_INK_INPUT_CUSTOM_DRY   0x2   /* the application draws the collected strokes (custom drying) */
 #define WINE_INK_INPUT_HIGHLIGHTER  0x4   /* the stroke is a highlighter's */
 
-/* Wine's InkPresenter inks the pointer input that its canvas gives it: a stroke from press to release, of the
- * devices that the presenter takes, while its input is enabled and it is inking. The wet stroke update source's
- * events are raised as the stroke grows (their handlers may change its new points, complete or cancel it); the
- * stroke is collected at the end. Returns S_OK when the input was inked, S_FALSE when it was not the presenter's. */
-HRESULT WINAPI WineInkPresenterInput( IInkPresenter *presenter, UINT32 kind, UINT32 device, UINT32 pointer_id,
-                                      struct wine_ink_input *input )
+static void end_stroke( struct presenter *impl )
+{
+    EnterCriticalSection( &impl->cs );
+    impl->inking = FALSE;
+    impl->ink_count = 0;
+    LeaveCriticalSection( &impl->cs );
+}
+
+static HRESULT raise_canceled( struct presenter *impl, UINT32 pointer_id )
+{
+    CoreWetStrokeDisposition disposition = CoreWetStrokeDisposition_Canceled;
+    struct ink_point_data *points = NULL;
+    UINT32 count;
+    HRESULT hr;
+
+    hr = raise_wet_update( impl, &impl->wet_canceled, NULL, 0, pointer_id, &disposition, &points, &count );
+    free( points );
+    return hr;
+}
+
+static HRESULT presenter_input( struct presenter *impl, UINT32 kind, UINT32 device, UINT32 pointer_id,
+                                struct wine_ink_input *input )
 {
     CoreWetStrokeDisposition disposition = CoreWetStrokeDisposition_Inking;
     struct ink_point_data point, *points;
     struct event_handlers *handlers;
-    struct presenter *impl;
-    BOOL take, highlighter;
+    BOOL take, highlighter, restart = FALSE;
     Color color;
     Size size;
     UINT32 count;
     HRESULT hr;
-
-    TRACE( "presenter %p, kind %u, device %#x, pointer_id %u, input %p.\n", presenter, kind, device, pointer_id, input );
-
-    if (!presenter || !input) return E_POINTER;
-    if (presenter->lpVtbl != &presenter_vtbl) return E_INVALIDARG;
-    impl = impl_from_IInkPresenter( presenter );
 
     memset( &point, 0, sizeof(point) );
     point.position.X = input->x;
@@ -1712,9 +1731,12 @@ HRESULT WINAPI WineInkPresenterInput( IInkPresenter *presenter, UINT32 kind, UIN
     EnterCriticalSection( &impl->cs );
     take = impl->input_enabled && (impl->device_types & device) && impl->mode == InkInputProcessingMode_Inking;
     if (kind != WINE_INK_INPUT_PRESSED) take = impl->inking && impl->ink_pointer == pointer_id;
+    /* another pointer (a palm under the pen) does not take over the stroke being inked */
+    else if (impl->inking && impl->ink_pointer != pointer_id) take = FALSE;
     else if (take)
     {
-        if (impl->inking) WARN( "a stroke of pointer %u was not ended.\n", impl->ink_pointer );
+        /* the same pointer again: its release was lost, the old stroke is canceled */
+        if ((restart = impl->inking)) WARN( "a stroke of pointer %u was not ended.\n", pointer_id );
         impl->inking = TRUE;
         impl->ink_pointer = pointer_id;
         impl->ink_count = 0;
@@ -1741,6 +1763,11 @@ HRESULT WINAPI WineInkPresenterInput( IInkPresenter *presenter, UINT32 kind, UIN
     }
     LeaveCriticalSection( &impl->cs );
     if (!take) return S_FALSE;
+    if (restart && FAILED(hr = raise_canceled( impl, pointer_id )))
+    {
+        end_stroke( impl );
+        return hr;
+    }
 
     switch (kind)
     {
@@ -1748,14 +1775,8 @@ HRESULT WINAPI WineInkPresenterInput( IInkPresenter *presenter, UINT32 kind, UIN
     case WINE_INK_INPUT_MOVED: handlers = &impl->wet_continuing; break;
     case WINE_INK_INPUT_RELEASED: handlers = &impl->wet_stopping; break;
     case WINE_INK_INPUT_CANCELED:
-        EnterCriticalSection( &impl->cs );
-        impl->inking = FALSE;
-        impl->ink_count = 0;
-        LeaveCriticalSection( &impl->cs );
-        disposition = CoreWetStrokeDisposition_Canceled;
-        hr = raise_wet_update( impl, &impl->wet_canceled, NULL, 0, pointer_id, &disposition, &points, &count );
-        free( points );
-        return hr;
+        end_stroke( impl );
+        return raise_canceled( impl, pointer_id );
     default:
         return E_INVALIDARG;
     }
@@ -1769,20 +1790,40 @@ HRESULT WINAPI WineInkPresenterInput( IInkPresenter *presenter, UINT32 kind, UIN
 
     if (disposition == CoreWetStrokeDisposition_Canceled)
     {
-        EnterCriticalSection( &impl->cs );
-        impl->inking = FALSE;
-        impl->ink_count = 0;
-        LeaveCriticalSection( &impl->cs );
-        hr = raise_wet_update( impl, &impl->wet_canceled, NULL, 0, pointer_id, &disposition, &points, &count );
-        free( points );
-        return hr;
+        end_stroke( impl );
+        return raise_canceled( impl, pointer_id );
     }
     if (kind == WINE_INK_INPUT_RELEASED || disposition == CoreWetStrokeDisposition_Completed)
     {
         disposition = CoreWetStrokeDisposition_Completed;
         if (SUCCEEDED(hr = raise_wet_update( impl, &impl->wet_completed, NULL, 0, pointer_id, &disposition, &points, &count )))
+        {
             free( points );
-        if (SUCCEEDED(hr)) hr = collect_stroke( impl );
+            hr = collect_stroke( impl );
+        }
+        else end_stroke( impl ); /* the stroke is over either way */
     }
+    return hr;
+}
+
+/* Wine's InkPresenter inks the pointer input that its canvas gives it: a stroke from press to release, of the
+ * devices that the presenter takes, while its input is enabled and it is inking. The wet stroke update source's
+ * events are raised as the stroke grows (their handlers may change its new points, complete or cancel it); the
+ * stroke is collected at the end. A press of another pointer during a stroke is not taken; a press of the same
+ * pointer cancels its stroke and starts a new one. Returns S_OK when the input was inked, S_FALSE when it was not the
+ * presenter's. */
+HRESULT WINAPI WineInkPresenterInput( IInkPresenter *presenter, UINT32 kind, UINT32 device, UINT32 pointer_id,
+                                      struct wine_ink_input *input )
+{
+    HRESULT hr;
+
+    TRACE( "presenter %p, kind %u, device %#x, pointer_id %u, input %p.\n", presenter, kind, device, pointer_id, input );
+
+    if (!presenter || !input) return E_POINTER;
+    if (presenter->lpVtbl != &presenter_vtbl) return E_INVALIDARG;
+    /* the handlers may let the canvas and its presenter go */
+    IInkPresenter_AddRef( presenter );
+    hr = presenter_input( impl_from_IInkPresenter( presenter ), kind, device, pointer_id, input );
+    IInkPresenter_Release( presenter );
     return hr;
 }

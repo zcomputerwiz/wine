@@ -719,11 +719,13 @@ static void test_presenter_input(void)
     IReference_TimeSpan *duration;
     IVectorView_InkPoint *ink_points;
     UINT32 size, pointer_id;
+    LONG calls, starting_calls;
     HMODULE module;
     HSTRING str;
     HRESULT hr;
 
     module = GetModuleHandleW( L"windows.ui.input.inking.dll" );
+    if (!module) module = LoadLibraryW( L"windows.ui.input.inking.dll" );
     pWineInkCreatePresenter = module ? (void *)GetProcAddress( module, "WineInkCreatePresenter" ) : NULL;
     pWineInkPresenterInput = module ? (void *)GetProcAddress( module, "WineInkPresenterInput" ) : NULL;
     if (!pWineInkCreatePresenter || !pWineInkPresenterInput)
@@ -796,6 +798,12 @@ static void test_presenter_input(void)
     /* another pointer's input is not the stroke's */
     hr = pWineInkPresenterInput( presenter, 1, CoreInputDeviceTypes_Pen, 8, &input );
     ok( hr == S_FALSE, "got hr %#lx.\n", hr );
+    /* nor does another pointer's press (a palm under the pen) take the stroke over */
+    hr = pWineInkPresenterInput( presenter, 0, CoreInputDeviceTypes_Pen, 8, &input );
+    ok( hr == S_FALSE, "got hr %#lx.\n", hr );
+    ok( !input.flags, "got flags %#x.\n", input.flags );
+    ok( starting.calls == 1, "got %ld calls.\n", starting.calls );
+    ok( !canceled.calls, "got %ld calls.\n", canceled.calls );
     input.x = 30;
     input.y = 20;
     ok( !collected.calls, "got %ld calls.\n", collected.calls );
@@ -878,6 +886,41 @@ static void test_presenter_input(void)
     hr = IInkSynchronizer_BeginDry( synchronizer, &strokes );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     ok( view_size( strokes ) == 0, "got %u strokes.\n", view_size( strokes ) );
+    IVectorView_InkStroke_Release( strokes );
+    IInkSynchronizer_EndDry( synchronizer );
+
+    /* the same pointer pressed again (its release was lost): the old stroke is canceled, a new one starts */
+    calls = canceled.calls;
+    starting_calls = starting.calls;
+    test_handler_clear( &collected );
+    hr = pWineInkPresenterInput( presenter, 0, CoreInputDeviceTypes_Pen, 7, &input );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = pWineInkPresenterInput( presenter, 1, CoreInputDeviceTypes_Pen, 7, &input );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = pWineInkPresenterInput( presenter, 0, CoreInputDeviceTypes_Pen, 7, &input );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( input.flags == 3, "got flags %#x.\n", input.flags );
+    ok( canceled.calls == calls + 1, "got %ld calls.\n", canceled.calls );
+    ok( starting.calls == starting_calls + 2, "got %ld calls.\n", starting.calls );
+    ok( !collected.calls, "got %ld calls.\n", collected.calls );
+    hr = pWineInkPresenterInput( presenter, 2, CoreInputDeviceTypes_Pen, 7, &input );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( collected.calls == 1, "got %ld calls.\n", collected.calls );
+    hr = IInkSynchronizer_BeginDry( synchronizer, &strokes );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( view_size( strokes ) == 1, "got %u strokes.\n", view_size( strokes ) );
+    hr = IVectorView_InkStroke_GetAt( strokes, 0, &stroke );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInkStroke_QueryInterface( stroke, &IID_IInkStroke2, (void **)&stroke2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInkStroke2_GetInkPoints( stroke2, &ink_points );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    /* the new stroke's press and release only */
+    hr = IVectorView_InkPoint_get_Size( ink_points, &size );
+    ok( hr == S_OK && size == 2, "got hr %#lx, size %u.\n", hr, size );
+    IVectorView_InkPoint_Release( ink_points );
+    IInkStroke2_Release( stroke2 );
+    IInkStroke_Release( stroke );
     IVectorView_InkStroke_Release( strokes );
     IInkSynchronizer_EndDry( synchronizer );
     IInkSynchronizer_Release( synchronizer );
@@ -1130,8 +1173,10 @@ static void test_InkPresenter(void)
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     check_empty_strokes( view );
     IVectorView_InkStroke_Release( view );
+    view = (void *)0xdeadbeef;
     hr = IInkSynchronizer_BeginDry( synchronizer, &view );
     ok( hr == E_ILLEGAL_METHOD_CALL, "got hr %#lx.\n", hr );
+    ok( !view, "got view %p.\n", view );
     hr = IInkSynchronizer_EndDry( synchronizer );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     hr = IInkSynchronizer_EndDry( synchronizer );

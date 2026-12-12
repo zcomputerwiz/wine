@@ -68,11 +68,12 @@ static HRESULT draw_stroke( ID2D1RenderTarget *target, ID2D1Factory *factory, II
     UINT32 i;
     HRESULT hr;
 
-    if (FAILED(hr = stroke_get_render_data( stroke, &data )))
+    if (hr = stroke_get_render_data( stroke, &data ), hr == E_INVALIDARG)
     {
         FIXME( "stroke %p is not one of Wine's; not drawn.\n", stroke );
         return S_OK;
     }
+    if (FAILED(hr)) return hr;
     if (!data.count) goto done;
 
     width = data.size.Width > 0 ? data.size.Width : 1;
