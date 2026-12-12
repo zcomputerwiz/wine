@@ -4089,6 +4089,100 @@ static void test_shared_session_growth(void)
     }
 }
 
+static ACCESS_MASK granted_access( HANDLE handle )
+{
+    OBJECT_BASIC_INFORMATION info;
+    NTSTATUS status;
+    ULONG len;
+
+    status = pNtQueryObject( handle, ObjectBasicInformation, &info, sizeof(info), &len );
+    ok( !status, "NtQueryObject failed %#lx\n", status );
+    return status ? 0 : info.GrantedAccess;
+}
+
+static DWORD WINAPI resume_access_thread( void *event )
+{
+    WaitForSingleObject( event, INFINITE );
+    return 0;
+}
+
+/* A thread handle with THREAD_SUSPEND_RESUME also gets THREAD_RESUME, as THREAD_QUERY_INFORMATION and
+ * THREAD_SET_INFORMATION get their limited rights; the type's generic mapping itself has no THREAD_RESUME for
+ * GENERIC_WRITE. Duplicates keep it, and THREAD_RESUME alone resumes but does not suspend (Windows 11, 64 and 32 bits). */
+static void test_thread_resume_access(void)
+{
+    static const struct
+    {
+        ACCESS_MASK access, granted;
+    }
+    tests[] =
+    {
+        { THREAD_SUSPEND_RESUME, THREAD_SUSPEND_RESUME | THREAD_RESUME },
+        { THREAD_TERMINATE | THREAD_SUSPEND_RESUME, THREAD_TERMINATE | THREAD_SUSPEND_RESUME | THREAD_RESUME },
+        { THREAD_SUSPEND_RESUME | SYNCHRONIZE, THREAD_SUSPEND_RESUME | THREAD_RESUME | SYNCHRONIZE },
+        { THREAD_RESUME, THREAD_RESUME },
+        { THREAD_TERMINATE, THREAD_TERMINATE },
+        { THREAD_QUERY_INFORMATION, THREAD_QUERY_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION },
+        { THREAD_SET_INFORMATION, THREAD_SET_INFORMATION | THREAD_SET_LIMITED_INFORMATION },
+        { GENERIC_READ, 0x20848 },
+        { GENERIC_WRITE, 0x21437 },
+        { GENERIC_EXECUTE, 0x121800 },
+        { GENERIC_ALL, THREAD_ALL_ACCESS },
+        { THREAD_ALL_ACCESS, THREAD_ALL_ACCESS },
+    };
+    HANDLE event, thread, handle, dup;
+    ACCESS_MASK access;
+    unsigned int i;
+    DWORD tid, ret;
+    BOOL r;
+
+    event = CreateEventW( NULL, TRUE, FALSE, NULL );
+    thread = CreateThread( NULL, 0, resume_access_thread, event, 0, &tid );
+    ok( thread != NULL, "CreateThread failed %lu\n", GetLastError() );
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context( "%#lx", tests[i].access );
+        handle = OpenThread( tests[i].access, FALSE, tid );
+        ok( handle != NULL, "OpenThread failed %lu\n", GetLastError() );
+        access = granted_access( handle );
+        ok( access == tests[i].granted, "got %#lx, expected %#lx\n", access, tests[i].granted );
+
+        r = DuplicateHandle( GetCurrentProcess(), handle, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS );
+        ok( r, "DuplicateHandle failed %lu\n", GetLastError() );
+        access = granted_access( dup );
+        ok( access == tests[i].granted, "same access: got %#lx, expected %#lx\n", access, tests[i].granted );
+        CloseHandle( dup );
+
+        r = DuplicateHandle( GetCurrentProcess(), thread, GetCurrentProcess(), &dup, tests[i].access, FALSE, 0 );
+        ok( r, "DuplicateHandle failed %lu\n", GetLastError() );
+        access = granted_access( dup );
+        ok( access == tests[i].granted, "duplicated: got %#lx, expected %#lx\n", access, tests[i].granted );
+        CloseHandle( dup );
+
+        CloseHandle( handle );
+        winetest_pop_context();
+    }
+
+    /* THREAD_RESUME alone resumes, but does not suspend */
+    handle = OpenThread( THREAD_RESUME, FALSE, tid );
+    ok( handle != NULL, "OpenThread failed %lu\n", GetLastError() );
+    SetLastError( 0xdeadbeef );
+    ret = SuspendThread( handle );
+    ok( ret == ~0u, "SuspendThread returned %lu\n", ret );
+    ok( GetLastError() == ERROR_ACCESS_DENIED, "got error %lu\n", GetLastError() );
+    ret = SuspendThread( thread );
+    ok( !ret, "SuspendThread returned %lu\n", ret );
+    ret = ResumeThread( handle );
+    ok( ret == 1, "ResumeThread returned %lu\n", ret );
+    CloseHandle( handle );
+
+    SetEvent( event );
+    WaitForSingleObject( thread, INFINITE );
+    CloseHandle( thread );
+    CloseHandle( event );
+}
+
 START_TEST(om)
 {
     HMODULE hntdll = GetModuleHandleA("ntdll.dll");
@@ -4161,4 +4255,5 @@ START_TEST(om)
     test_NtAllocateReserveObject();
     test_shared_session_section();
     test_shared_session_growth();
+    test_thread_resume_access();
 }

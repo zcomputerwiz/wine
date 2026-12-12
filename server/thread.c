@@ -662,6 +662,8 @@ static unsigned int thread_map_access( struct object *obj, unsigned int access )
     access = default_map_access( obj, access );
     if (access & THREAD_QUERY_INFORMATION) access |= THREAD_QUERY_LIMITED_INFORMATION;
     if (access & THREAD_SET_INFORMATION) access |= THREAD_SET_LIMITED_INFORMATION;
+    /* like Windows (8 and later), the right to suspend and resume implies the right to resume */
+    if (access & THREAD_SUSPEND_RESUME) access |= THREAD_RESUME;
     return access;
 }
 
