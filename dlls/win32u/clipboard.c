@@ -633,7 +633,7 @@ HANDLE WINAPI NtUserGetClipboardData( UINT format, struct get_clipboard_params *
     UINT from, data_seqno;
     size_t size;
     HWND owner;
-    BOOL render = TRUE;
+    BOOL render = TRUE, owner_asked = FALSE;
 
     for (;;)
     {
@@ -710,7 +710,9 @@ HANDLE WINAPI NtUserGetClipboardData( UINT format, struct get_clipboard_params *
         }
         if (status == STATUS_OBJECT_NAME_NOT_FOUND)
         {
-            RtlSetLastWin32Error( ERROR_NOT_FOUND ); /* no such format */
+            /* no such format; when it went away while its owner was asked to render it (the owner exited),
+             * Windows leaves the error at 0 */
+            RtlSetLastWin32Error( owner_asked ? 0 : ERROR_NOT_FOUND );
             return 0;
         }
         if (status)
@@ -734,7 +736,18 @@ HANDLE WINAPI NtUserGetClipboardData( UINT format, struct get_clipboard_params *
             if (owner)
             {
                 TRACE( "%s sending WM_RENDERFORMAT to %p\n", debugstr_format( format ), owner );
-                send_message( owner, WM_RENDERFORMAT, format, 0 );
+                /* Windows waits 30 seconds for the owner, then fails with ERROR_TIMEOUT; whatever the owner
+                 * sets later stays for later readers */
+                RtlSetLastWin32Error( 0 );
+                send_message_timeout( owner, WM_RENDERFORMAT, format, 0, SMTO_NORMAL, 30000, FALSE );
+                if (RtlGetLastWin32Error() == ERROR_TIMEOUT)
+                {
+                    TRACE( "%s owner %p did not render it in time\n", debugstr_format( format ), owner );
+                    return 0;
+                }
+                /* a send to an owner that went away fails; Windows then returns NULL with error 0 */
+                RtlSetLastWin32Error( 0 );
+                owner_asked = TRUE;
                 continue;
             }
         }
