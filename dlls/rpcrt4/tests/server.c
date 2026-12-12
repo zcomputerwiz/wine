@@ -166,6 +166,7 @@ static void (__cdecl *get_handle_by_ptr)(ctx_handle_t *r);
 static void (__cdecl *test_handle)(ctx_handle_t ctx_handle);
 static void (__cdecl *test_I_RpcBindingInqLocalClientPID)(unsigned int protseq, RPC_BINDING_HANDLE binding);
 static void (__cdecl *hold_call)(void);
+static void (__cdecl *test_RpcServerInqCallAttributes)(unsigned int protseq, RPC_BINDING_HANDLE binding);
 
 #define SERVER_FUNCTIONS \
     X(int_return) \
@@ -275,7 +276,8 @@ static void (__cdecl *hold_call)(void);
     X(get_handle_by_ptr) \
     X(test_handle) \
     X(test_I_RpcBindingInqLocalClientPID) \
-    X(hold_call)
+    X(hold_call) \
+    X(test_RpcServerInqCallAttributes)
 
 /* type check statements generated in header file */
 fnprintf *p_printf = printf;
@@ -1299,6 +1301,226 @@ void __cdecl s_test_I_RpcBindingInqLocalClientPID(unsigned int protseq, RPC_BIND
     params.protseq = protseq;
     params.binding = binding;
     thread = CreateThread(NULL, 0, test_I_RpcBindingInqLocalClientPID_thread_func, &params, 0, NULL);
+    WaitForSingleObject(thread, INFINITE);
+    CloseHandle(thread);
+
+    winetest_pop_context();
+}
+
+static DWORD CALLBACK test_RpcServerInqCallAttributes_thread_func(void *args)
+{
+    RPC_CALL_ATTRIBUTES_V2_W attrs;
+    RPC_STATUS status;
+
+    winetest_push_context("%s", client_test_name);
+
+    /* outside a call: the version is checked first */
+    memset(&attrs, 0, sizeof(attrs));
+    attrs.Version = 2;
+    status = RpcServerInqCallAttributesW(NULL, &attrs);
+    ok(status == RPC_S_NO_CALL_ACTIVE, "got %ld.\n", status);
+    status = RpcServerInqCallAttributesA(NULL, &attrs);
+    ok(status == RPC_S_NO_CALL_ACTIVE, "got %ld.\n", status);
+    attrs.Version = 4;
+    status = RpcServerInqCallAttributesW(NULL, &attrs);
+    ok(status == RPC_S_INVALID_ARG, "got %ld.\n", status);
+
+    winetest_pop_context();
+    return 0;
+}
+
+static void init_call_attributes(RPC_CALL_ATTRIBUTES_V3_W *attrs, unsigned int version, ULONG flags,
+                                 WCHAR *client, ULONG client_len, WCHAR *server, ULONG server_len)
+{
+    memset(attrs, 0xcc, sizeof(*attrs));
+    attrs->Version = version;
+    attrs->Flags = flags;
+    attrs->ClientPrincipalName = client;
+    attrs->ClientPrincipalNameBufferLength = client_len;
+    attrs->ServerPrincipalName = server;
+    attrs->ServerPrincipalNameBufferLength = server_len;
+    if (client) memset(client, 0xcc, client_len);
+    if (server) memset(server, 0xcc, server_len);
+}
+
+/* RpcServerInqCallAttributes inside a call; the values are those of a Windows 11 host probe (ncalrpc, 64 and 32 bits).
+ * Across WineExplorer's session 0 bridge ClientPID is 0, never the pid of another process: process ids are per
+ * wineserver there (docs/STOCK_CHANGES.md). This test's client is in the same session, so it sees the client's pid. */
+void __cdecl s_test_RpcServerInqCallAttributes(unsigned int protseq, RPC_BINDING_HANDLE binding)
+{
+    const RPC_SERVER_INTERFACE *mixed = s_IMixedServer_v0_0_s_ifspec, *interp = s_IInterpServer_v0_0_s_ifspec;
+    RPC_STATUS (WINAPI *pRpcServerInqBindingHandle)(RPC_BINDING_HANDLE *);
+    WCHAR client[256], server[256], expect_name[256];
+    RPC_CALL_ATTRIBUTES_V3_W attrs;
+    RPC_CALL_ATTRIBUTES_V2_A attrs_a;
+    char client_a[256];
+    unsigned int version;
+    ULONG expect_len;
+    RPC_STATUS status;
+    HANDLE thread;
+
+    /* the measured rows are ncalrpc's; the other protocol sequences are not checked against Windows yet */
+    if (protseq != RPC_PROTSEQ_LRPC) return;
+
+    winetest_push_context("%s", client_test_name);
+
+    MultiByteToWideChar(CP_ACP, 0, domain_and_user, -1, expect_name, ARRAY_SIZE(expect_name));
+    expect_len = (wcslen(expect_name) + 1) * sizeof(WCHAR);
+
+    /* invalid versions */
+    init_call_attributes(&attrs, 0, 0, NULL, 0, NULL, 0);
+    status = RpcServerInqCallAttributesW(NULL, &attrs);
+    ok(status == RPC_S_INVALID_ARG, "got %ld.\n", status);
+    init_call_attributes(&attrs, 4, 0, NULL, 0, NULL, 0);
+    status = RpcServerInqCallAttributesW(NULL, &attrs);
+    ok(status == RPC_S_INVALID_ARG, "got %ld.\n", status);
+    init_call_attributes(&attrs, 9, 0, NULL, 0, NULL, 0);
+    status = RpcServerInqCallAttributesA(NULL, &attrs);
+    ok(status == RPC_S_INVALID_ARG, "got %ld.\n", status);
+
+    /* each version: its fields are filled, those of the query flags not asked for are left alone */
+    init_call_attributes(&attrs, 1, 0, client, sizeof(client), server, sizeof(server));
+    status = RpcServerInqCallAttributesW(NULL, &attrs);
+    ok(status == RPC_S_OK, "got %ld.\n", status);
+    ok(attrs.Flags == 0, "got flags %#lx.\n", attrs.Flags);
+    ok(attrs.ClientPrincipalNameBufferLength == sizeof(client), "got %lu.\n", attrs.ClientPrincipalNameBufferLength);
+    ok(attrs.ServerPrincipalNameBufferLength == sizeof(server), "got %lu.\n", attrs.ServerPrincipalNameBufferLength);
+    ok(!attrs.NullSession, "got %d.\n", attrs.NullSession);
+    ok(attrs.KernelModeCaller == 0xcccccccc, "got %d.\n", attrs.KernelModeCaller);
+    ok(attrs.AuthenticationLevel == RPC_C_AUTHN_LEVEL_PKT_PRIVACY, "got %lu.\n", attrs.AuthenticationLevel);
+    ok(attrs.AuthenticationService == RPC_C_AUTHN_WINNT, "got %lu.\n", attrs.AuthenticationService);
+
+    for (version = 2; version <= 3; version++)
+    {
+        winetest_push_context("v%u", version);
+        init_call_attributes(&attrs, version, 0, client, sizeof(client), server, sizeof(server));
+        status = RpcServerInqCallAttributesW(NULL, &attrs);
+        ok(status == RPC_S_OK, "got %ld.\n", status);
+        ok(!attrs.KernelModeCaller, "got %d.\n", attrs.KernelModeCaller);
+        ok(attrs.ProtocolSequence == RPC_PROTSEQ_LRPC, "got %lu.\n", attrs.ProtocolSequence);
+        ok(attrs.IsClientLocal == 0xcccccccc, "got %d.\n", attrs.IsClientLocal);
+        ok(attrs.ClientPID == (HANDLE)(ULONG_PTR)(sizeof(void *) == 8 ? 0xcccccccccccccccc : 0xcccccccc),
+           "got %p.\n", attrs.ClientPID);
+        ok(!attrs.CallStatus, "got %lu.\n", attrs.CallStatus);
+        ok(attrs.CallType == rctNormal, "got %d.\n", attrs.CallType);
+        ok(attrs.OpNum == 108, "got %u.\n", attrs.OpNum);
+        ok(IsEqualGUID(&attrs.InterfaceUuid, &mixed->InterfaceId.SyntaxGUID) ||
+           IsEqualGUID(&attrs.InterfaceUuid, &interp->InterfaceId.SyntaxGUID),
+           "got %s.\n", wine_dbgstr_guid(&attrs.InterfaceUuid));
+        ok(attrs.ClientIdentifierBufferLength == 0xcccccccc, "got %lu.\n", attrs.ClientIdentifierBufferLength);
+        winetest_pop_context();
+    }
+
+    /* the client binding handle given explicitly, and the call's own from RpcServerInqBindingHandle (Windows 8) */
+    init_call_attributes(&attrs, 2, 0, NULL, 0, NULL, 0);
+    status = RpcServerInqCallAttributesW(binding, &attrs);
+    ok(status == RPC_S_OK, "got %ld.\n", status);
+    ok(attrs.ProtocolSequence == RPC_PROTSEQ_LRPC, "got %lu.\n", attrs.ProtocolSequence);
+    ok(attrs.OpNum == 108, "got %u.\n", attrs.OpNum);
+    pRpcServerInqBindingHandle = (void *)GetProcAddress(GetModuleHandleA("rpcrt4.dll"), "RpcServerInqBindingHandle");
+    if (pRpcServerInqBindingHandle)
+    {
+        RPC_BINDING_HANDLE call_binding = NULL;
+
+        status = pRpcServerInqBindingHandle(&call_binding);
+        ok(status == RPC_S_OK, "got %ld.\n", status);
+        ok(call_binding != NULL, "got no binding.\n");
+        init_call_attributes(&attrs, 2, 0, NULL, 0, NULL, 0);
+        status = RpcServerInqCallAttributesW(call_binding, &attrs);
+        ok(status == RPC_S_OK, "got %ld.\n", status);
+        ok(attrs.ProtocolSequence == RPC_PROTSEQ_LRPC, "got %lu.\n", attrs.ProtocolSequence);
+        ok(attrs.OpNum == 108, "got %u.\n", attrs.OpNum);
+    }
+    else win_skip("RpcServerInqBindingHandle is not available.\n");
+
+    /* unknown flags and RPC_QUERY_CLIENT_ID change nothing */
+    init_call_attributes(&attrs, 3, RPC_QUERY_CLIENT_ID | 0x100 | 0x1, client, sizeof(client), server, sizeof(server));
+    status = RpcServerInqCallAttributesW(NULL, &attrs);
+    ok(status == RPC_S_OK, "got %ld.\n", status);
+    ok(attrs.Flags == (RPC_QUERY_CLIENT_ID | 0x100 | 0x1), "got flags %#lx.\n", attrs.Flags);
+    ok(attrs.ClientIdentifierBufferLength == 0xcccccccc, "got %lu.\n", attrs.ClientIdentifierBufferLength);
+
+    /* the client's pid and locality */
+    init_call_attributes(&attrs, 2, RPC_QUERY_CLIENT_PID | RPC_QUERY_IS_CLIENT_LOCAL, NULL, 0, NULL, 0);
+    status = RpcServerInqCallAttributesW(NULL, &attrs);
+    ok(status == RPC_S_OK, "got %ld.\n", status);
+    ok(attrs.ClientPID == ULongToHandle(client_info.dwProcessId), "got %p, expected %#lx.\n", attrs.ClientPID,
+       client_info.dwProcessId);
+    ok(attrs.IsClientLocal == rcclLocal, "got %d.\n", attrs.IsClientLocal);
+    /* the version 1 structure has neither: the flags are accepted */
+    init_call_attributes(&attrs, 1, RPC_QUERY_CLIENT_PID | RPC_QUERY_IS_CLIENT_LOCAL, NULL, 0, NULL, 0);
+    status = RpcServerInqCallAttributesW(NULL, &attrs);
+    ok(status == RPC_S_OK, "got %ld.\n", status);
+    ok(attrs.IsClientLocal == 0xcccccccc, "got %d.\n", attrs.IsClientLocal);
+
+    /* the client's name, DOMAIN\user; its length in bytes with the terminating null */
+    init_call_attributes(&attrs, 2, RPC_QUERY_CLIENT_PRINCIPAL_NAME, client, sizeof(client), server, sizeof(server));
+    status = RpcServerInqCallAttributesW(NULL, &attrs);
+    ok(status == RPC_S_OK, "got %ld.\n", status);
+    ok(attrs.ClientPrincipalNameBufferLength == expect_len, "got %lu, expected %lu.\n",
+       attrs.ClientPrincipalNameBufferLength, expect_len);
+    ok(!wcscmp(client, expect_name), "got %s, expected %s.\n", wine_dbgstr_w(client), wine_dbgstr_w(expect_name));
+    ok(attrs.ServerPrincipalNameBufferLength == sizeof(server), "got %lu.\n", attrs.ServerPrincipalNameBufferLength);
+    ok(attrs.ProtocolSequence == RPC_PROTSEQ_LRPC, "got %lu.\n", attrs.ProtocolSequence);
+
+    /* a buffer one byte short, and none: ERROR_MORE_DATA with the length, the buffer left alone, the rest filled */
+    init_call_attributes(&attrs, 2, RPC_QUERY_CLIENT_PRINCIPAL_NAME, client, expect_len - 1, server, sizeof(server));
+    status = RpcServerInqCallAttributesW(NULL, &attrs);
+    ok(status == ERROR_MORE_DATA, "got %ld.\n", status);
+    ok(attrs.ClientPrincipalNameBufferLength == expect_len, "got %lu.\n", attrs.ClientPrincipalNameBufferLength);
+    ok(client[0] == 0xcccc, "got %#x.\n", client[0]);
+    ok(attrs.ProtocolSequence == RPC_PROTSEQ_LRPC, "got %lu.\n", attrs.ProtocolSequence);
+    ok(attrs.AuthenticationLevel == RPC_C_AUTHN_LEVEL_PKT_PRIVACY, "got %lu.\n", attrs.AuthenticationLevel);
+    init_call_attributes(&attrs, 2, RPC_QUERY_CLIENT_PRINCIPAL_NAME, client, 0, server, sizeof(server));
+    status = RpcServerInqCallAttributesW(NULL, &attrs);
+    ok(status == ERROR_MORE_DATA, "got %ld.\n", status);
+    ok(attrs.ClientPrincipalNameBufferLength == expect_len, "got %lu.\n", attrs.ClientPrincipalNameBufferLength);
+    init_call_attributes(&attrs, 2, RPC_QUERY_CLIENT_PRINCIPAL_NAME, client, expect_len, server, sizeof(server));
+    status = RpcServerInqCallAttributesW(NULL, &attrs);
+    ok(status == RPC_S_OK, "got %ld.\n", status);
+
+    /* ncalrpc has no server principal name: length 0, the buffer left alone */
+    init_call_attributes(&attrs, 2, RPC_QUERY_SERVER_PRINCIPAL_NAME | RPC_QUERY_CLIENT_PRINCIPAL_NAME,
+                         client, sizeof(client), server, 2);
+    status = RpcServerInqCallAttributesW(NULL, &attrs);
+    ok(status == RPC_S_OK, "got %ld.\n", status);
+    ok(!attrs.ServerPrincipalNameBufferLength, "got %lu.\n", attrs.ServerPrincipalNameBufferLength);
+    ok(server[0] == 0xcccc, "got %#x.\n", server[0]);
+    ok(attrs.ClientPrincipalNameBufferLength == expect_len, "got %lu.\n", attrs.ClientPrincipalNameBufferLength);
+
+    /* the call's local address is not supported over ncalrpc, and nothing is filled */
+    init_call_attributes(&attrs, 2, RPC_QUERY_CALL_LOCAL_ADDRESS, NULL, 0, NULL, 0);
+    attrs.CallLocalAddress = NULL;
+    status = RpcServerInqCallAttributesW(NULL, &attrs);
+    ok(status == RPC_S_CANNOT_SUPPORT, "got %ld.\n", status);
+    ok(attrs.AuthenticationLevel == 0xcccccccc, "got %lu.\n", attrs.AuthenticationLevel);
+    ok(attrs.ProtocolSequence == 0xcccccccc, "got %lu.\n", attrs.ProtocolSequence);
+
+    /* the ANSI form: the same values, the name's length in bytes with the terminating null */
+    memset(&attrs_a, 0, sizeof(attrs_a));
+    memset(client_a, 0xcc, sizeof(client_a));
+    attrs_a.Version = 2;
+    attrs_a.Flags = RPC_QUERY_CLIENT_PRINCIPAL_NAME | RPC_QUERY_CLIENT_PID;
+    attrs_a.ClientPrincipalName = (unsigned char *)client_a;
+    attrs_a.ClientPrincipalNameBufferLength = sizeof(client_a);
+    status = RpcServerInqCallAttributesA(NULL, &attrs_a);
+    ok(status == RPC_S_OK, "got %ld.\n", status);
+    ok(!strcmp(client_a, domain_and_user), "got %s, expected %s.\n", debugstr_a(client_a), debugstr_a(domain_and_user));
+    ok(attrs_a.ClientPrincipalNameBufferLength == strlen(domain_and_user) + 1, "got %lu.\n",
+       attrs_a.ClientPrincipalNameBufferLength);
+    ok(attrs_a.AuthenticationLevel == RPC_C_AUTHN_LEVEL_PKT_PRIVACY, "got %lu.\n", attrs_a.AuthenticationLevel);
+    ok(attrs_a.ProtocolSequence == RPC_PROTSEQ_LRPC, "got %lu.\n", attrs_a.ProtocolSequence);
+    ok(attrs_a.ClientPID == ULongToHandle(client_info.dwProcessId), "got %p.\n", attrs_a.ClientPID);
+    ok(attrs_a.OpNum == 108, "got %u.\n", attrs_a.OpNum);
+    memset(client_a, 0xcc, sizeof(client_a));
+    attrs_a.ClientPrincipalNameBufferLength = strlen(domain_and_user);
+    status = RpcServerInqCallAttributesA(NULL, &attrs_a);
+    ok(status == ERROR_MORE_DATA, "got %ld.\n", status);
+    ok(attrs_a.ClientPrincipalNameBufferLength == strlen(domain_and_user) + 1, "got %lu.\n",
+       attrs_a.ClientPrincipalNameBufferLength);
+    ok((unsigned char)client_a[0] == 0xcc, "got %#x.\n", (unsigned char)client_a[0]);
+
+    thread = CreateThread(NULL, 0, test_RpcServerInqCallAttributes_thread_func, NULL, 0, NULL);
     WaitForSingleObject(thread, INFINITE);
     CloseHandle(thread);
 
@@ -2535,6 +2757,18 @@ static void test_endpoint_sd_dacls(void)
     LocalFree(dacl);
 }
 
+/* a client's binding handle is not a call's */
+static void client_call_attributes(RPC_BINDING_HANDLE handle)
+{
+    RPC_CALL_ATTRIBUTES_V2_W attrs;
+    RPC_STATUS status;
+
+    memset(&attrs, 0, sizeof(attrs));
+    attrs.Version = 2;
+    status = RpcServerInqCallAttributesW(handle, &attrs);
+    ok(status == RPC_S_INVALID_BINDING, "got %ld.\n", status);
+}
+
 static void
 client(const char *test)
 {
@@ -2558,6 +2792,7 @@ client(const char *test)
     run_tests();
     authinfo_test(RPC_PROTSEQ_TCP, 0);
     test_I_RpcBindingInqLocalClientPID(RPC_PROTSEQ_TCP, IMixedServer_IfHandle);
+    test_RpcServerInqCallAttributes(RPC_PROTSEQ_TCP, IMixedServer_IfHandle);
     test_is_server_listening2(IMixedServer_IfHandle, RPC_S_OK, RPC_S_ACCESS_DENIED);
 
     ok(RPC_S_OK == RpcStringFreeA(&binding), "RpcStringFree\n");
@@ -2571,6 +2806,7 @@ client(const char *test)
     set_auth_info(IMixedServer_IfHandle);
     authinfo_test(RPC_PROTSEQ_TCP, 1);
     test_I_RpcBindingInqLocalClientPID(RPC_PROTSEQ_TCP, IMixedServer_IfHandle);
+    test_RpcServerInqCallAttributes(RPC_PROTSEQ_TCP, IMixedServer_IfHandle);
     test_is_server_listening(IMixedServer_IfHandle, RPC_S_ACCESS_DENIED);
 
     ok(RPC_S_OK == RpcStringFreeA(&binding), "RpcStringFree\n");
@@ -2581,9 +2817,11 @@ client(const char *test)
     ok(RPC_S_OK == RpcStringBindingComposeA(NULL, ncalrpc, NULL, guid, NULL, &binding), "RpcStringBindingCompose\n");
     ok(RPC_S_OK == RpcBindingFromStringBindingA(binding, &IMixedServer_IfHandle), "RpcBindingFromStringBinding\n");
 
+    client_call_attributes(IMixedServer_IfHandle);
     run_tests(); /* can cause RPC_X_BAD_STUB_DATA exception */
     authinfo_test(RPC_PROTSEQ_LRPC, 0);
     test_I_RpcBindingInqLocalClientPID(RPC_PROTSEQ_LRPC, IMixedServer_IfHandle);
+    test_RpcServerInqCallAttributes(RPC_PROTSEQ_LRPC, IMixedServer_IfHandle);
     test_is_server_listening(IMixedServer_IfHandle, RPC_S_OK);
 
     ok(RPC_S_OK == RpcStringFreeA(&binding), "RpcStringFree\n");
@@ -2623,6 +2861,7 @@ client(const char *test)
     run_tests();
     authinfo_test(RPC_PROTSEQ_LRPC, 0);
     test_I_RpcBindingInqLocalClientPID(RPC_PROTSEQ_LRPC, IMixedServer_IfHandle);
+    test_RpcServerInqCallAttributes(RPC_PROTSEQ_LRPC, IMixedServer_IfHandle);
     todo_wine
     test_is_server_listening(IMixedServer_IfHandle, RPC_S_NOT_LISTENING);
 
@@ -2640,6 +2879,7 @@ client(const char *test)
     set_auth_info(IMixedServer_IfHandle);
     authinfo_test(RPC_PROTSEQ_LRPC, 1);
     test_I_RpcBindingInqLocalClientPID(RPC_PROTSEQ_LRPC, IMixedServer_IfHandle);
+    test_RpcServerInqCallAttributes(RPC_PROTSEQ_LRPC, IMixedServer_IfHandle);
     test_is_server_listening(IMixedServer_IfHandle, RPC_S_OK);
 
     ok(RPC_S_OK == RpcStringFreeA(&binding), "RpcStringFree\n");
@@ -2654,6 +2894,7 @@ client(const char *test)
     run_tests();
     authinfo_test(RPC_PROTSEQ_NMP, 0);
     test_I_RpcBindingInqLocalClientPID(RPC_PROTSEQ_NMP, IMixedServer_IfHandle);
+    test_RpcServerInqCallAttributes(RPC_PROTSEQ_NMP, IMixedServer_IfHandle);
     test_is_server_listening(IMixedServer_IfHandle, RPC_S_OK);
     stop();
     test_is_server_listening(IMixedServer_IfHandle, RPC_S_NOT_LISTENING);
@@ -2672,6 +2913,7 @@ client(const char *test)
     run_tests();
     authinfo_test(RPC_PROTSEQ_NMP, 0);
     test_I_RpcBindingInqLocalClientPID(RPC_PROTSEQ_NMP, IInterpServer_IfHandle);
+    test_RpcServerInqCallAttributes(RPC_PROTSEQ_NMP, IInterpServer_IfHandle);
     test_is_server_listening(IInterpServer_IfHandle, RPC_S_OK);
 
     ok(RPC_S_OK == RpcStringFreeA(&binding), "RpcStringFree\n");

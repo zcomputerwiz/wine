@@ -805,6 +805,7 @@ static RPC_STATUS process_request_packet(RpcConnection *conn, RpcPktRequestHdr *
   exception = FALSE;
 
   /* dispatch */
+  RPCRT4_SetThreadCurrentCallOpNum(hdr->opnum);
   RPCRT4_SetThreadCurrentCallHandle(msg->Handle);
   __TRY {
     if (sif->group)

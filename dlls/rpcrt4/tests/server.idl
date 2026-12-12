@@ -526,4 +526,6 @@ cpp_quote("#endif")
   void test_I_RpcBindingInqLocalClientPID([in] unsigned int protseq, [in] handle_t binding);
 
   void hold_call(void);
+
+  void test_RpcServerInqCallAttributes([in] unsigned int protseq, [in] handle_t binding);
 }

@@ -1979,3 +1979,198 @@ RPC_STATUS WINAPI I_RpcBindingInqLocalClientPID(RPC_BINDING_HANDLE ClientBinding
 
     return connection->ops->inquire_client_pid(connection, ClientPID);
 }
+
+/* the client's account as DOMAIN\user, from its token while impersonating it; the thread's own impersonation, if any,
+ * is put back afterwards */
+static RPC_STATUS get_client_principal_name(RpcBinding *binding, WCHAR **name)
+{
+    WCHAR user[256], domain[256];
+    DWORD user_len = ARRAY_SIZE(user), domain_len = ARRAY_SIZE(domain), size;
+    HANDLE saved = NULL, token = NULL;
+    char buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    TOKEN_USER *token_user = (TOKEN_USER *)buffer;
+    SID_NAME_USE use;
+    RPC_STATUS status;
+    BOOL ret;
+
+    *name = NULL;
+    if (!OpenThreadToken(GetCurrentThread(), TOKEN_IMPERSONATE, TRUE, &saved)) saved = NULL;
+    if ((status = RpcImpersonateClient(binding)) != RPC_S_OK)
+    {
+        if (saved) CloseHandle(saved);
+        return status;
+    }
+    ret = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token);
+    RpcRevertToSelfEx(binding);
+    if (saved)
+    {
+        SetThreadToken(NULL, saved);
+        CloseHandle(saved);
+    }
+    if (!ret) return GetLastError();
+
+    ret = GetTokenInformation(token, TokenUser, token_user, sizeof(buffer), &size) &&
+          LookupAccountSidW(NULL, token_user->User.Sid, user, &user_len, domain, &domain_len, &use);
+    CloseHandle(token);
+    if (!ret) return GetLastError();
+
+    if (!(*name = malloc((domain_len + 1 + user_len + 1) * sizeof(WCHAR)))) return RPC_S_OUT_OF_MEMORY;
+    (*name)[0] = 0;
+    if (domain_len)
+    {
+        wcscpy(*name, domain);
+        wcscat(*name, L"\\");
+    }
+    wcscat(*name, user);
+    return RPC_S_OK;
+}
+
+/* a principal name into the caller's buffer, its length in bytes with the terminating null (Windows 11 for both
+ * forms); ERROR_MORE_DATA with the needed length, and the buffer left alone, when it does not fit. No name is a
+ * length of 0. */
+static RPC_STATUS copy_principal_name(const WCHAR *name, BOOL unicode, void *buffer, ULONG *length)
+{
+    ULONG needed;
+
+    if (!name)
+    {
+        *length = 0;
+        return RPC_S_OK;
+    }
+    if (unicode) needed = (wcslen(name) + 1) * sizeof(WCHAR);
+    else needed = WideCharToMultiByte(CP_ACP, 0, name, -1, NULL, 0, NULL, NULL);
+    if (*length < needed || !buffer)
+    {
+        *length = needed;
+        return ERROR_MORE_DATA;
+    }
+    if (unicode) memcpy(buffer, name, needed);
+    else WideCharToMultiByte(CP_ACP, 0, name, -1, buffer, needed, NULL, NULL);
+    *length = needed;
+    return RPC_S_OK;
+}
+
+static ULONG protocol_sequence(const char *protseq)
+{
+    if (!protseq) return 0;
+    if (!strcmp(protseq, "ncalrpc")) return RPC_PROTSEQ_LRPC;
+    if (!strcmp(protseq, "ncacn_ip_tcp")) return RPC_PROTSEQ_TCP;
+    if (!strcmp(protseq, "ncacn_np")) return RPC_PROTSEQ_NMP;
+    if (!strcmp(protseq, "ncacn_http")) return RPC_PROTSEQ_HTTP;
+    return 0;
+}
+
+/* The values follow a Windows 11 host probe (ncalrpc, 64 and 32 bits): the version is checked first (1 to 3, else
+ * RPC_S_INVALID_ARG), then the call (RPC_S_NO_CALL_ACTIVE outside one, RPC_S_INVALID_BINDING for a client binding).
+ * The version's fields are always filled; the names, the pid and the locality only for their query flags, and the
+ * others are left alone. Unknown flags and RPC_QUERY_CLIENT_ID are accepted and change nothing; the call's local
+ * address is RPC_S_CANNOT_SUPPORT with nothing filled. A name that does not fit is ERROR_MORE_DATA, the other fields
+ * still filled. */
+static RPC_STATUS inq_call_attributes(RPC_BINDING_HANDLE handle, void *attributes, BOOL unicode)
+{
+    RPC_CALL_ATTRIBUTES_V3_W *attrs = attributes;  /* the ANSI forms have the same layout */
+    RPC_STATUS status, ret = RPC_S_OK;
+    ULONG level, service, pid;
+    WCHAR *server_name = NULL, *client_name = NULL;
+    RpcConnection *conn;
+    RpcBinding *binding;
+
+    if (!attrs) return RPC_S_INVALID_ARG;
+    if (attrs->Version < 1 || attrs->Version > 3) return RPC_S_INVALID_ARG;
+
+    binding = handle ? handle : RPCRT4_GetThreadCurrentCallHandle();
+    if (!binding) return RPC_S_NO_CALL_ACTIVE;
+    if (!binding->server || !(conn = binding->FromConn)) return RPC_S_INVALID_BINDING;
+
+    if (attrs->Flags & RPC_QUERY_CALL_LOCAL_ADDRESS)
+    {
+        FIXME("the call's local address is not supported\n");
+        return RPC_S_CANNOT_SUPPORT;
+    }
+
+    status = rpcrt4_conn_inquire_auth_client(conn, NULL, (attrs->Flags & RPC_QUERY_SERVER_PRINCIPAL_NAME) ? &server_name : NULL,
+                                             &level, &service, NULL, 0);
+    if (status == RPC_S_BINDING_HAS_NO_AUTH)
+    {
+        level = RPC_C_AUTHN_LEVEL_NONE;
+        service = RPC_C_AUTHN_NONE;
+    }
+    else if (status != RPC_S_OK) return status;
+
+    if (attrs->Flags & RPC_QUERY_CLIENT_PRINCIPAL_NAME)
+    {
+        if ((status = get_client_principal_name(binding, &client_name)) != RPC_S_OK)
+        {
+            WARN("no client principal name, status %ld\n", status);
+            free(server_name);
+            return status;
+        }
+    }
+
+    attrs->AuthenticationLevel = level;
+    attrs->AuthenticationService = service;
+    attrs->NullSession = FALSE;
+    if (attrs->Flags & RPC_QUERY_SERVER_PRINCIPAL_NAME &&
+        copy_principal_name(server_name, unicode, attrs->ServerPrincipalName,
+                            &attrs->ServerPrincipalNameBufferLength) == ERROR_MORE_DATA)
+        ret = ERROR_MORE_DATA;
+    if (attrs->Flags & RPC_QUERY_CLIENT_PRINCIPAL_NAME &&
+        copy_principal_name(client_name, unicode, attrs->ClientPrincipalName,
+                            &attrs->ClientPrincipalNameBufferLength) == ERROR_MORE_DATA)
+        ret = ERROR_MORE_DATA;
+    free(server_name);
+    free(client_name);
+
+    if (attrs->Version >= 2)
+    {
+        attrs->KernelModeCaller = FALSE;
+        attrs->ProtocolSequence = protocol_sequence(binding->Protseq);
+        if (attrs->Flags & RPC_QUERY_IS_CLIENT_LOCAL)
+            attrs->IsClientLocal = attrs->ProtocolSequence == RPC_PROTSEQ_LRPC ? rcclLocal : rcclClientUnknownLocality;
+        /* the pid I_RpcBindingInqLocalClientPID gives: 0 when there is none, and 0 for a client on the other side of
+         * the session 0 bridge (process ids are per wineserver there), never another process's id */
+        if (attrs->Flags & RPC_QUERY_CLIENT_PID)
+            attrs->ClientPID = ULongToHandle(I_RpcBindingInqLocalClientPID(binding, &pid) == RPC_S_OK ? pid : 0);
+        attrs->CallStatus = 0;
+        attrs->CallType = rctNormal;
+        attrs->OpNum = RPCRT4_GetThreadCurrentCallOpNum(binding);
+        attrs->InterfaceUuid = conn->ActiveInterface.SyntaxGUID;
+    }
+    return ret;
+}
+
+/***********************************************************************
+ *             RpcServerInqBindingHandle (RPCRT4.@)
+ *
+ * The binding handle of the calling thread's server call.
+ */
+RPC_STATUS WINAPI RpcServerInqBindingHandle(RPC_BINDING_HANDLE *Binding)
+{
+    RpcBinding *binding = RPCRT4_GetThreadCurrentCallHandle();
+
+    TRACE("%p\n", Binding);
+
+    if (!binding) return RPC_S_NO_CALL_ACTIVE;
+    *Binding = binding;
+    return RPC_S_OK;
+}
+
+/***********************************************************************
+ *             RpcServerInqCallAttributesW (RPCRT4.@)
+ */
+RPC_STATUS WINAPI RpcServerInqCallAttributesW(RPC_BINDING_HANDLE ClientBinding, void *RpcCallAttributes)
+{
+    TRACE("%p %p\n", ClientBinding, RpcCallAttributes);
+
+    return inq_call_attributes(ClientBinding, RpcCallAttributes, TRUE);
+}
+
+/***********************************************************************
+ *             RpcServerInqCallAttributesA (RPCRT4.@)
+ */
+RPC_STATUS WINAPI RpcServerInqCallAttributesA(RPC_BINDING_HANDLE ClientBinding, void *RpcCallAttributes)
+{
+    TRACE("%p %p\n", ClientBinding, RpcCallAttributes);
+
+    return inq_call_attributes(ClientBinding, RpcCallAttributes, FALSE);
+}
