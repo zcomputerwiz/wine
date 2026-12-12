@@ -36,6 +36,7 @@ namespace Windows.Storage.AccessCache {
 
 namespace Windows.Storage {
     runtimeclass FileIO;
+    runtimeclass KnownFolders;
     runtimeclass PathIO;
     runtimeclass StorageFile;
     runtimeclass StorageFolder;
@@ -44,4 +45,5 @@ namespace Windows.Storage {
 namespace Windows.Storage.Streams {
     runtimeclass RandomAccessStreamReference;
     runtimeclass InMemoryRandomAccessStream;
+    runtimeclass FileRandomAccessStream;
 }

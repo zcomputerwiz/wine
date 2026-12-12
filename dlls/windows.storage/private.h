@@ -125,6 +125,11 @@ HRESULT storage_call_async( IUnknown *invoker, IUnknown *param, PROPVARIANT *res
 HRESULT storage_item_get_path( void *item, WCHAR **path );
 /* the item at an absolute path, as an IAsyncOperation of IStorageItem (kind 0), StorageFile (1) or StorageFolder (2) */
 HRESULT storage_item_from_path_async( const WCHAR *path, UINT32 kind, void **operation );
+HRESULT storage_folder_from_path( const WCHAR *path, IStorageFolder **folder );
+HRESULT async_operation_access_status_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
+        IAsyncOperation_KnownFoldersAccessStatus **out );
+extern IActivationFactory *known_folders_factory;
+extern IActivationFactory *file_random_access_stream_factory;
 HRESULT storage_resolve_path( const WCHAR *path, WCHAR **out );
 
 extern IActivationFactory *random_access_stream_reference_factory;

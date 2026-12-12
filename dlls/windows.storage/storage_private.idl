@@ -73,6 +73,54 @@ namespace Windows.Storage {
     }
 }
 
+/* Windows.Storage.Streams.FileRandomAccessStream's statics (WineExplorer: Snipping Tool saves through them); options
+ * is a Windows.Storage.StorageOpenOptions, disposition a Windows.Storage.Streams.FileOpenDisposition */
+namespace Windows.Storage.Streams {
+    interface IFileRandomAccessStreamStatics;
+    runtimeclass FileRandomAccessStream;
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Storage.Streams.FileRandomAccessStream),
+        uuid(73550107-3b57-4b5d-8345-554d2fc621f0)
+    ]
+    interface IFileRandomAccessStreamStatics : IInspectable
+    {
+        HRESULT OpenAsync([in] HSTRING path, [in] Windows.Storage.FileAccessMode mode,
+                [out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.Streams.IRandomAccessStream *> **operation);
+        HRESULT OpenWithOptionsAsync([in] HSTRING path, [in] Windows.Storage.FileAccessMode mode, [in] UINT32 options,
+                [in] INT32 disposition,
+                [out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.Streams.IRandomAccessStream *> **operation);
+        HRESULT OpenTransactedWriteAsync([in] HSTRING path,
+                [out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.StorageStreamTransaction *> **operation);
+        HRESULT OpenTransactedWriteWithOptionsAsync([in] HSTRING path, [in] UINT32 options, [in] INT32 disposition,
+                [out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.StorageStreamTransaction *> **operation);
+        HRESULT OpenForUserAsync([in] Windows.System.User *user, [in] HSTRING path, [in] Windows.Storage.FileAccessMode mode,
+                [out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.Streams.IRandomAccessStream *> **operation);
+        HRESULT OpenForUserWithOptionsAsync([in] Windows.System.User *user, [in] HSTRING path,
+                [in] Windows.Storage.FileAccessMode mode, [in] UINT32 options, [in] INT32 disposition,
+                [out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.Streams.IRandomAccessStream *> **operation);
+        HRESULT OpenTransactedWriteForUserAsync([in] Windows.System.User *user, [in] HSTRING path,
+                [out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.StorageStreamTransaction *> **operation);
+        HRESULT OpenTransactedWriteForUserWithOptionsAsync([in] Windows.System.User *user, [in] HSTRING path,
+                [in] UINT32 options, [in] INT32 disposition,
+                [out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.StorageStreamTransaction *> **operation);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile),
+        static(Windows.Storage.Streams.IFileRandomAccessStreamStatics, Windows.Foundation.UniversalApiContract, 1.0)
+    ]
+    runtimeclass FileRandomAccessStream
+    {
+        [default] interface Windows.Storage.Streams.IRandomAccessStream;
+        interface Windows.Foundation.IClosable;
+        interface Windows.Storage.Streams.IInputStream;
+        interface Windows.Storage.Streams.IOutputStream;
+    }
+}
+
 /* Windows.Storage.AccessCache (WineExplorer: Snipping Tool's FutureAccessList) */
 namespace Windows.Storage.AccessCache {
     typedef enum AccessCacheOptions AccessCacheOptions;

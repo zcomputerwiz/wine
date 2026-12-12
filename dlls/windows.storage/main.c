@@ -19,6 +19,7 @@
 
 #include "initguid.h"
 #include "private.h"
+#include "knownfolders.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(storage);
 
@@ -48,6 +49,10 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
         IActivationFactory_QueryInterface( random_access_stream_reference_factory, &IID_IActivationFactory, (void **)factory );
     if (!wcscmp( buffer, RuntimeClass_Windows_Storage_Streams_InMemoryRandomAccessStream ))
         IActivationFactory_QueryInterface( memory_stream_activation_factory, &IID_IActivationFactory, (void **)factory );
+    if (!wcscmp( buffer, RuntimeClass_Windows_Storage_KnownFolders ))
+        IActivationFactory_QueryInterface( known_folders_factory, &IID_IActivationFactory, (void **)factory );
+    if (!wcscmp( buffer, RuntimeClass_Windows_Storage_Streams_FileRandomAccessStream ))
+        IActivationFactory_QueryInterface( file_random_access_stream_factory, &IID_IActivationFactory, (void **)factory );
     if (!wcscmp( buffer, RuntimeClass_Windows_Storage_AccessCache_StorageApplicationPermissions ))
         IActivationFactory_QueryInterface( storage_application_permissions_factory, &IID_IActivationFactory, (void **)factory );
 
