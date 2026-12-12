@@ -375,7 +375,7 @@ struct data_package
     IDataPackage2 IDataPackage2_iface;
     IDataPackage3 IDataPackage3_iface;
     IDataPackage4 IDataPackage4_iface;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;   /* holds the strong count */
     struct data_store *store;
 };
 
@@ -399,6 +399,12 @@ static HRESULT WINAPI package_QueryInterface( IDataPackage *iface, REFIID iid, v
         *out = &impl->IDataPackage3_iface;
     else if (IsEqualGUID( iid, &IID_IDataPackage4 ))
         *out = &impl->IDataPackage4_iface;
+    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+    {
+        *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
+        IWeakReferenceSource_AddRef( (IWeakReferenceSource *)*out );
+        return S_OK;
+    }
     else
     {
         *out = NULL;
@@ -410,7 +416,7 @@ static HRESULT WINAPI package_QueryInterface( IDataPackage *iface, REFIID iid, v
 
 static ULONG WINAPI package_AddRef( IDataPackage *iface )
 {
-    return InterlockedIncrement( &impl_from_IDataPackage( iface )->ref );
+    return weak_reference_strong_add_ref( &impl_from_IDataPackage( iface )->weak_reference_source );
 }
 
 static ULONG WINAPI package_Release( IDataPackage *iface )
@@ -421,7 +427,7 @@ static ULONG WINAPI package_Release( IDataPackage *iface )
 
     /* the owner is cleared under the lock that takes a reference to it, so it is never taken while this is dying */
     EnterCriticalSection( &store->cs );
-    if (!(ref = InterlockedDecrement( &impl->ref ))) store->owner = NULL;
+    if (!(ref = weak_reference_strong_release( &impl->weak_reference_source ))) store->owner = NULL;
     LeaveCriticalSection( &store->cs );
     if (!ref)
     {
@@ -721,9 +727,14 @@ static HRESULT package_create( IDataPackage **out )
     impl->IDataPackage2_iface.lpVtbl = &package2_vtbl;
     impl->IDataPackage3_iface.lpVtbl = &package3_vtbl;
     impl->IDataPackage4_iface.lpVtbl = &package4_vtbl;
-    impl->ref = 1;
+    if (FAILED( hr = weak_reference_source_init( &impl->weak_reference_source, (IUnknown *)&impl->IDataPackage_iface )))
+    {
+        free( impl );
+        return hr;
+    }
     if (FAILED( hr = data_store_create( &impl->store )))
     {
+        weak_reference_strong_release( &impl->weak_reference_source );
         free( impl );
         return hr;
     }
