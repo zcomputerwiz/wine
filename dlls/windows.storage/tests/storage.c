@@ -33,7 +33,12 @@
 #define WIDL_using_Windows_Storage_Streams
 #include "windows.storage.h"
 #include "windows.storage.streams.h"
+#define WIDL_using_Windows_Storage_AccessCache
+#include "windows.storage.accesscache.h"
 #include "robuffer.h"
+#include "shlobj.h"
+#include "knownfolders.h"
+#include "appmodel.h"
 
 #include "wine/test.h"
 
@@ -221,6 +226,15 @@ DEFINE_ASYNC_COMPLETED_HANDLER( async_buffer_uint32_completed_handler, \
 
 DEFINE_ASYNC_COMPLETED_HANDLER( async_storage_folder_completed_handler, \
         IAsyncOperationCompletedHandler_StorageFolder, IAsyncOperation_StorageFolder )
+
+DEFINE_ASYNC_COMPLETED_HANDLER( async_storage_item_completed_handler, \
+        IAsyncOperationCompletedHandler_IStorageItem, IAsyncOperation_IStorageItem )
+
+DEFINE_ASYNC_COMPLETED_HANDLER( async_stream_completed_handler, \
+        IAsyncOperationCompletedHandler_IRandomAccessStream, IAsyncOperation_IRandomAccessStream )
+
+DEFINE_ASYNC_COMPLETED_HANDLER( async_access_status_completed_handler, \
+        IAsyncOperationCompletedHandler_KnownFoldersAccessStatus, IAsyncOperation_KnownFoldersAccessStatus )
 
 #define check_async_info( a, b, c ) check_async_info_( __LINE__, a, b, c )
 static void check_async_info_( int line, void *async, AsyncStatus expect_status, HRESULT expect_hr )
@@ -1107,6 +1121,475 @@ static void test_StorageFolder(void)
     RemoveDirectoryW( dir_path );
 }
 
+/* a folder for a path through StorageFolder.GetFolderFromPathAsync, as an IStorageItem */
+static IStorageItem *get_folder_item( const WCHAR *path )
+{
+    IAsyncOperation_StorageFolder *operation;
+    IStorageFolderStatics *statics;
+    IActivationFactory *factory;
+    IStorageFolder *folder;
+    IStorageItem *item = NULL;
+    HSTRING str;
+    HRESULT hr;
+
+    if (FAILED(get_activation_factory( L"Windows.Storage.StorageFolder", &factory ))) return NULL;
+    hr = IActivationFactory_QueryInterface( factory, &IID_IStorageFolderStatics, (void **)&statics );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsCreateString( path, wcslen( path ), &str );
+    hr = IStorageFolderStatics_GetFolderFromPathAsync( statics, str, &operation );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsDeleteString( str );
+    await_IAsyncOperation_StorageFolder( operation, 5000 );
+    hr = IAsyncOperation_StorageFolder_GetResults( operation, &folder );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        IStorageFolder_QueryInterface( folder, &IID_IStorageItem, (void **)&item );
+        IStorageFolder_Release( folder );
+    }
+    IAsyncOperation_StorageFolder_Release( operation );
+    IStorageFolderStatics_Release( statics );
+    IActivationFactory_Release( factory );
+    return item;
+}
+
+static BOOL item_has_path( IStorageItem *item, const WCHAR *expected )
+{
+    HSTRING path;
+    BOOL ret;
+
+    if (FAILED(IStorageItem_get_Path( item, &path ))) return FALSE;
+    ret = !wcsicmp( WindowsGetStringRawBuffer( path, NULL ), expected );
+    if (!ret) trace( "path %s, expected %s\n", debugstr_w( WindowsGetStringRawBuffer( path, NULL ) ),
+            debugstr_w( expected ) );
+    WindowsDeleteString( path );
+    return ret;
+}
+
+static BOOL is_packaged(void)
+{
+    WCHAR name[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
+    UINT32 length = ARRAY_SIZE(name);
+
+    return !GetCurrentPackageFamilyName( &length, name );
+}
+
+/* a new unique directory under the temp directory */
+static BOOL create_temp_dir( const WCHAR *prefix, WCHAR *path )
+{
+    WCHAR temp_path[MAX_PATH];
+    unsigned int attempt;
+
+    if (!GetTempPathW( MAX_PATH, temp_path )) return FALSE;
+    for (attempt = 0; attempt < 64; ++attempt)
+    {
+        UINT unique = ((GetCurrentProcessId() + GetTickCount() + attempt) % 65535) + 1;
+        if (!GetTempFileNameW( temp_path, prefix, unique, path )) return FALSE;
+        if (CreateDirectoryW( path, NULL )) return TRUE;
+        if (GetLastError() != ERROR_ALREADY_EXISTS) return FALSE;
+    }
+    return FALSE;
+}
+
+/* the tokens of an access list's entries, in order, joined by spaces */
+static void get_entry_tokens( IStorageItemAccessList *list, WCHAR *out, UINT32 *count )
+{
+    IVectorView_AccessListEntry *entries;
+    AccessListEntry entry;
+    UINT32 i, size = 0;
+    HRESULT hr;
+
+    *out = 0;
+    *count = 0;
+    hr = IStorageItemAccessList_get_Entries( list, &entries );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    IVectorView_AccessListEntry_get_Size( entries, &size );
+    for (i = 0; i < size; i++)
+    {
+        hr = IVectorView_AccessListEntry_GetAt( entries, i, &entry );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        if (FAILED(hr)) continue;
+        if (i) wcscat( out, L" " );
+        wcscat( out, WindowsGetStringRawBuffer( entry.Token, NULL ) );
+        WindowsDeleteString( entry.Token );
+        WindowsDeleteString( entry.Metadata );
+    }
+    *count = size;
+    IVectorView_AccessListEntry_Release( entries );
+}
+
+static void test_AccessCache(void)
+{
+    static const WCHAR *class_name = L"Windows.Storage.AccessCache.StorageApplicationPermissions";
+    IStorageApplicationPermissionsStatics *statics;
+    IStorageItemMostRecentlyUsedList *mru;
+    IAsyncOperation_StorageFolder *folder_operation;
+    IAsyncOperation_IStorageItem *operation;
+    IStorageItemAccessList *list, *mru_list;
+    IStorageItem *item_a, *item_b, *result;
+    IStorageFolder *folder;
+    IActivationFactory *factory;
+    HSTRING token_a, token_b, metadata, bad_token;
+    WCHAR dir_a[MAX_PATH], dir_b[MAX_PATH], tokens[256], expected[256];
+    UINT32 max_items, count;
+    boolean contains;
+    HRESULT hr;
+
+    hr = get_activation_factory( class_name, &factory );
+    if (FAILED(hr)) return;
+    hr = IActivationFactory_QueryInterface( factory, &IID_IStorageApplicationPermissionsStatics, (void **)&statics );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IActivationFactory_Release( factory );
+
+    if (!create_temp_dir( L"wac", dir_a ) || !create_temp_dir( L"wac", dir_b ))
+    {
+        win_skip( "failed to create temp directories.\n" );
+        IStorageApplicationPermissionsStatics_Release( statics );
+        return;
+    }
+    item_a = get_folder_item( dir_a );
+    item_b = get_folder_item( dir_b );
+    if (!item_a || !item_b) goto done;
+
+    /* the future access list */
+    hr = IStorageApplicationPermissionsStatics_get_FutureAccessList( statics, &list );
+    ok( hr == S_OK, "get_FutureAccessList returned %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+    hr = IStorageItemAccessList_get_MaximumItemsAllowed( list, &max_items );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( max_items == 1000, "got %u.\n", max_items );
+    /* Without package identity Windows refuses to change or read the lists; Wine keeps them for unpackaged
+     * programs too. The rest is checked with identity on Windows. */
+    hr = IStorageItemAccessList_Clear( list );
+    if (!is_packaged())
+    {
+        todo_wine ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
+        contains = TRUE;
+        WindowsCreateString( L"{00000000-0000-0000-0000-000000000000}", 38, &bad_token );
+        hr = IStorageItemAccessList_ContainsItem( list, bad_token, &contains );
+        WindowsDeleteString( bad_token );
+        ok( hr == S_OK && !contains, "got hr %#lx, contains %d.\n", hr, contains );
+        hr = IStorageItemAccessList_Clear( list );
+        if (FAILED(hr))
+        {
+            win_skip( "no package identity.\n" );
+            IStorageItemAccessList_Release( list );
+            goto done;
+        }
+    }
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+
+    WindowsCreateString( L"some metadata", 13, &metadata );
+    token_a = NULL;
+    hr = IStorageItemAccessList_Add( list, item_a, metadata, &token_a );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( WindowsGetStringLen( token_a ) > 0, "got empty token.\n" );
+    WindowsDeleteString( metadata );
+    contains = FALSE;
+    hr = IStorageItemAccessList_ContainsItem( list, token_a, &contains );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( contains, "item not in the list.\n" );
+    get_entry_tokens( list, tokens, &count );
+    ok( count == 1, "got %u entries.\n", count );
+    ok( !wcscmp( tokens, WindowsGetStringRawBuffer( token_a, NULL ) ), "got tokens %s.\n", debugstr_w( tokens ) );
+
+    /* get by token */
+    hr = IStorageItemAccessList_GetItemAsync( list, token_a, &operation );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    await_IAsyncOperation_IStorageItem( operation, 5000 );
+    check_async_info( operation, Completed, S_OK );
+    result = NULL;
+    hr = IAsyncOperation_IStorageItem_GetResults( operation, &result );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (result)
+    {
+        ok( item_has_path( result, dir_a ), "wrong item.\n" );
+        IStorageItem_Release( result );
+    }
+    IAsyncOperation_IStorageItem_Release( operation );
+    hr = IStorageItemAccessList_GetFolderAsync( list, token_a, &folder_operation );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    await_IAsyncOperation_StorageFolder( folder_operation, 5000 );
+    check_async_info( folder_operation, Completed, S_OK );
+    hr = IAsyncOperation_StorageFolder_GetResults( folder_operation, &folder );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (SUCCEEDED(hr)) IStorageFolder_Release( folder );
+    IAsyncOperation_StorageFolder_Release( folder_operation );
+
+    /* a token that is not in the list */
+    WindowsCreateString( L"{00000000-0000-0000-0000-000000000000}", 38, &bad_token );
+    contains = TRUE;
+    hr = IStorageItemAccessList_ContainsItem( list, bad_token, &contains );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( !contains, "bad token in the list.\n" );
+    operation = (void *)0xdeadbeef;
+    hr = IStorageItemAccessList_GetItemAsync( list, bad_token, &operation );
+    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
+    if (SUCCEEDED(hr)) IAsyncOperation_IStorageItem_Release( operation );
+    hr = IStorageItemAccessList_Remove( list, bad_token );
+    ok( hr == E_INVALIDARG, "Remove of a bad token returned %#lx.\n", hr );
+
+    /* remove */
+    hr = IStorageItemAccessList_Remove( list, token_a );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    contains = TRUE;
+    hr = IStorageItemAccessList_ContainsItem( list, token_a, &contains );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( !contains, "removed item in the list.\n" );
+    get_entry_tokens( list, tokens, &count );
+    ok( !count, "got %u entries.\n", count );
+    WindowsDeleteString( token_a );
+    IStorageItemAccessList_Release( list );
+
+    /* the most recently used list: the newest entry first */
+    hr = IStorageApplicationPermissionsStatics_get_MostRecentlyUsedList( statics, &mru );
+    ok( hr == S_OK, "get_MostRecentlyUsedList returned %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        hr = IStorageItemMostRecentlyUsedList_QueryInterface( mru, &IID_IStorageItemAccessList, (void **)&mru_list );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = IStorageItemAccessList_get_MaximumItemsAllowed( mru_list, &max_items );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ok( max_items == 25, "got %u.\n", max_items );
+        IStorageItemAccessList_Clear( mru_list );
+        hr = IStorageItemAccessList_AddOverloadDefaultMetadata( mru_list, item_a, &token_a );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = IStorageItemAccessList_AddOverloadDefaultMetadata( mru_list, item_b, &token_b );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        get_entry_tokens( mru_list, tokens, &count );
+        ok( count == 2, "got %u entries.\n", count );
+        swprintf( expected, ARRAY_SIZE(expected), L"%s %s", WindowsGetStringRawBuffer( token_b, NULL ),
+                WindowsGetStringRawBuffer( token_a, NULL ) );
+        ok( !wcscmp( tokens, expected ), "got %s, expected %s.\n", debugstr_w( tokens ), debugstr_w( expected ) );
+        /* using an entry again moves it to the front */
+        hr = IStorageItemAccessList_AddOrReplaceOverloadDefaultMetadata( mru_list, token_a, item_a );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        get_entry_tokens( mru_list, tokens, &count );
+        swprintf( expected, ARRAY_SIZE(expected), L"%s %s", WindowsGetStringRawBuffer( token_a, NULL ),
+                WindowsGetStringRawBuffer( token_b, NULL ) );
+        ok( !wcscmp( tokens, expected ), "got %s, expected %s.\n", debugstr_w( tokens ), debugstr_w( expected ) );
+        hr = IStorageItemAccessList_Clear( mru_list );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        WindowsDeleteString( token_a );
+        WindowsDeleteString( token_b );
+        IStorageItemAccessList_Release( mru_list );
+        IStorageItemMostRecentlyUsedList_Release( mru );
+    }
+    WindowsDeleteString( bad_token );
+
+done:
+    if (item_a) IStorageItem_Release( item_a );
+    if (item_b) IStorageItem_Release( item_b );
+    RemoveDirectoryW( dir_a );
+    RemoveDirectoryW( dir_b );
+    IStorageApplicationPermissionsStatics_Release( statics );
+}
+
+/* The pictures library (the property and GetFolderAsync) is a library folder, which has no path on Windows; Wine
+ * gives the Pictures folder. Saved Pictures is a folder under Pictures (subfolder NULL: Pictures itself). */
+static void check_known_folder( IStorageFolder *folder, BOOL library, const WCHAR *subfolder )
+{
+    WCHAR *pictures, expected[MAX_PATH];
+    IStorageItem *item;
+    HRESULT hr;
+
+    hr = IStorageFolder_QueryInterface( folder, &IID_IStorageItem, (void **)&item );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (library) todo_wine ok( item_has_path( item, L"" ), "not a library folder.\n" );
+    else
+    {
+        hr = SHGetKnownFolderPath( &FOLDERID_Pictures, 0, NULL, &pictures );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        if (SUCCEEDED(hr))
+        {
+            swprintf( expected, ARRAY_SIZE(expected), L"%s%s%s", pictures, subfolder ? L"\\" : L"",
+                    subfolder ? subfolder : L"" );
+            ok( item_has_path( item, expected ), "wrong folder.\n" );
+            CoTaskMemFree( pictures );
+        }
+    }
+    IStorageItem_Release( item );
+}
+
+static void test_KnownFolders(void)
+{
+    IAsyncOperation_KnownFoldersAccessStatus *access_operation;
+    IKnownFoldersSavedPicturesStatics *saved_pictures_statics;
+    IAsyncOperation_StorageFolder *operation;
+    IKnownFoldersStatics4 *statics4;
+    IKnownFoldersStatics *statics;
+    IActivationFactory *factory;
+    KnownFoldersAccessStatus status;
+    IStorageFolder *folder;
+    HRESULT hr;
+
+    hr = get_activation_factory( L"Windows.Storage.KnownFolders", &factory );
+    if (FAILED(hr)) return;
+    hr = IActivationFactory_QueryInterface( factory, &IID_IKnownFoldersStatics, (void **)&statics );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+
+    hr = IKnownFoldersStatics_get_PicturesLibrary( statics, &folder );
+    ok( hr == S_OK, "get_PicturesLibrary returned %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        check_known_folder( folder, TRUE, NULL );
+        IStorageFolder_Release( folder );
+    }
+    IKnownFoldersStatics_Release( statics );
+
+    hr = IActivationFactory_QueryInterface( factory, &IID_IKnownFoldersSavedPicturesStatics,
+            (void **)&saved_pictures_statics );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        hr = IKnownFoldersSavedPicturesStatics_get_SavedPictures( saved_pictures_statics, &folder );
+        ok( hr == S_OK, "get_SavedPictures returned %#lx.\n", hr );
+        if (SUCCEEDED(hr))
+        {
+            check_known_folder( folder, FALSE, L"Saved Pictures" );
+            IStorageFolder_Release( folder );
+        }
+        IKnownFoldersSavedPicturesStatics_Release( saved_pictures_statics );
+    }
+
+    hr = IActivationFactory_QueryInterface( factory, &IID_IKnownFoldersStatics4, (void **)&statics4 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        hr = IKnownFoldersStatics4_RequestAccessAsync( statics4, KnownFolderId_PicturesLibrary, &access_operation );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        await_IAsyncOperation_KnownFoldersAccessStatus( access_operation, 5000 );
+        check_async_info( access_operation, Completed, S_OK );
+        hr = IAsyncOperation_KnownFoldersAccessStatus_GetResults( access_operation, &status );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ok( status == KnownFoldersAccessStatus_Allowed, "got status %d.\n", status );
+        IAsyncOperation_KnownFoldersAccessStatus_Release( access_operation );
+
+        hr = IKnownFoldersStatics4_GetFolderAsync( statics4, KnownFolderId_PicturesLibrary, &operation );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        await_IAsyncOperation_StorageFolder( operation, 5000 );
+        check_async_info( operation, Completed, S_OK );
+        hr = IAsyncOperation_StorageFolder_GetResults( operation, &folder );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        if (SUCCEEDED(hr))
+        {
+            check_known_folder( folder, TRUE, NULL );
+            IStorageFolder_Release( folder );
+        }
+        IAsyncOperation_StorageFolder_Release( operation );
+        IKnownFoldersStatics4_Release( statics4 );
+    }
+    IActivationFactory_Release( factory );
+}
+
+static IRandomAccessStream *open_file_stream( IFileRandomAccessStreamStatics *statics, const WCHAR *path,
+        FileAccessMode mode, StorageOpenOptions options, FileOpenDisposition disposition, BOOL with_options,
+        HRESULT expect_hr )
+{
+    IAsyncOperation_IRandomAccessStream *operation;
+    IRandomAccessStream *stream = NULL;
+    HSTRING str;
+    HRESULT hr;
+
+    WindowsCreateString( path, wcslen( path ), &str );
+    if (with_options)
+        hr = IFileRandomAccessStreamStatics_OpenWithOptionsAsync( statics, str, mode, options, disposition, &operation );
+    else
+        hr = IFileRandomAccessStreamStatics_OpenAsync( statics, str, mode, &operation );
+    WindowsDeleteString( str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return NULL;
+    await_IAsyncOperation_IRandomAccessStream( operation, 5000 );
+    check_async_info( operation, expect_hr == S_OK ? Completed : Error, expect_hr );
+    if (expect_hr == S_OK)
+    {
+        hr = IAsyncOperation_IRandomAccessStream_GetResults( operation, &stream );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+    }
+    IAsyncOperation_IRandomAccessStream_Release( operation );
+    return stream;
+}
+
+static void test_FileRandomAccessStream(void)
+{
+    IFileRandomAccessStreamStatics *statics;
+    IActivationFactory *factory;
+    IRandomAccessStream *stream;
+    WCHAR dir[MAX_PATH], path[MAX_PATH + 16];
+    boolean can_read, can_write;
+    UINT64 size;
+    HRESULT hr;
+
+    hr = get_activation_factory( L"Windows.Storage.Streams.FileRandomAccessStream", &factory );
+    if (FAILED(hr)) return;
+    hr = IActivationFactory_QueryInterface( factory, &IID_IFileRandomAccessStreamStatics, (void **)&statics );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IActivationFactory_Release( factory );
+    if (FAILED(hr)) return;
+    if (!create_temp_dir( L"wfs", dir ))
+    {
+        win_skip( "failed to create a temp directory.\n" );
+        IFileRandomAccessStreamStatics_Release( statics );
+        return;
+    }
+    swprintf( path, ARRAY_SIZE(path), L"%s\\file.bin", dir );
+
+    /* OpenAsync opens existing files only, for reading and for writing */
+    stream = open_file_stream( statics, path, FileAccessMode_Read, 0, 0, FALSE,
+            HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) );
+    ok( !stream, "got a stream.\n" );
+    stream = open_file_stream( statics, path, FileAccessMode_ReadWrite, 0, 0, FALSE,
+            HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) );
+    ok( !stream, "got a stream.\n" );
+    ok( GetFileAttributesW( path ) == INVALID_FILE_ATTRIBUTES, "file created.\n" );
+
+    /* CreateNew creates it */
+    stream = open_file_stream( statics, path, FileAccessMode_ReadWrite, StorageOpenOptions_None,
+            FileOpenDisposition_CreateNew, TRUE, S_OK );
+    if (stream)
+    {
+        ok( GetFileAttributesW( path ) != INVALID_FILE_ATTRIBUTES, "file not created.\n" );
+        hr = IRandomAccessStream_get_CanRead( stream, &can_read );
+        ok( hr == S_OK && can_read, "got hr %#lx, can_read %d.\n", hr, can_read );
+        hr = IRandomAccessStream_get_CanWrite( stream, &can_write );
+        ok( hr == S_OK && can_write, "got hr %#lx, can_write %d.\n", hr, can_write );
+        hr = IRandomAccessStream_put_Size( stream, 100 );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = IRandomAccessStream_get_Size( stream, &size );
+        ok( hr == S_OK && size == 100, "got hr %#lx, size %I64u.\n", hr, size );
+        IRandomAccessStream_Release( stream );
+    }
+
+    /* read only */
+    stream = open_file_stream( statics, path, FileAccessMode_Read, 0, 0, FALSE, S_OK );
+    if (stream)
+    {
+        hr = IRandomAccessStream_get_Size( stream, &size );
+        ok( hr == S_OK && size == 100, "got hr %#lx, size %I64u.\n", hr, size );
+        hr = IRandomAccessStream_get_CanWrite( stream, &can_write );
+        ok( hr == S_OK && !can_write, "got hr %#lx, can_write %d.\n", hr, can_write );
+        IRandomAccessStream_Release( stream );
+    }
+
+    /* the other dispositions */
+    stream = open_file_stream( statics, path, FileAccessMode_ReadWrite, StorageOpenOptions_None,
+            FileOpenDisposition_CreateNew, TRUE, HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS) );
+    ok( !stream, "got a stream.\n" );
+    stream = open_file_stream( statics, path, FileAccessMode_ReadWrite, StorageOpenOptions_None,
+            FileOpenDisposition_TruncateExisting, TRUE, S_OK );
+    if (stream)
+    {
+        hr = IRandomAccessStream_get_Size( stream, &size );
+        ok( hr == S_OK && !size, "got hr %#lx, size %I64u.\n", hr, size );
+        IRandomAccessStream_Release( stream );
+    }
+
+    DeleteFileW( path );
+    RemoveDirectoryW( dir );
+    IFileRandomAccessStreamStatics_Release( statics );
+}
+
 START_TEST(storage)
 {
     HRESULT hr;
@@ -1117,6 +1600,9 @@ START_TEST(storage)
     test_RandomAccessStreamReference();
     test_InMemoryRandomAccessStream();
     test_StorageFolder();
+    test_AccessCache();
+    test_KnownFolders();
+    test_FileRandomAccessStream();
 
     RoUninitialize();
 }

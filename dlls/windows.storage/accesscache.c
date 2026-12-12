@@ -758,15 +758,23 @@ static HRESULT WINAPI access_list_Remove( IStorageItemAccessList *iface, HSTRING
 {
     struct access_list *impl = impl_from_IStorageItemAccessList( iface );
     const WCHAR *text;
+    WCHAR *path;
     HRESULT hr;
 
     TRACE( "iface %p, token %s.\n", iface, debugstr_hstring( token ) );
 
     if (FAILED(hr = check_token( token, &text ))) return hr;
     AcquireSRWLockExclusive( &lists_lock );
-    delete_entry( impl->kind, text );
+    /* a token that is not in the list is E_INVALIDARG, as on Windows */
+    if ((path = entry_path( impl->kind, text )))
+    {
+        delete_entry( impl->kind, text );
+        free( path );
+        hr = S_OK;
+    }
+    else hr = E_INVALIDARG;
     ReleaseSRWLockExclusive( &lists_lock );
-    return S_OK;
+    return hr;
 }
 
 static HRESULT WINAPI access_list_ContainsItem( IStorageItemAccessList *iface, HSTRING token, boolean *value )

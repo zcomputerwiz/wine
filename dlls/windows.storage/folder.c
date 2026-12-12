@@ -2087,7 +2087,7 @@ static HRESULT WINAPI file_stream_statics_OpenWithOptionsAsync( IFileRandomAcces
                 path_open_call( path, mode == FileAccessMode_ReadWrite, STREAM_RANDOM_ACCESS, disposition, options ), operation );
 }
 
-/* without options, a stream to write opens the file or makes it (not checked against Windows) */
+/* without options, the file must exist: Windows fails with ERROR_FILE_NOT_FOUND for writing too */
 static HRESULT WINAPI file_stream_statics_OpenAsync( IFileRandomAccessStreamStatics *iface, HSTRING path, FileAccessMode mode,
                                                      IAsyncOperation_IRandomAccessStream **operation )
 {
@@ -2097,8 +2097,9 @@ static HRESULT WINAPI file_stream_statics_OpenAsync( IFileRandomAccessStreamStat
 
     if (!operation) return E_POINTER;
     *operation = NULL;
+    /* existing files only, for writing too, as on Windows */
     if ((call = path_open_call( path, mode == FileAccessMode_ReadWrite, STREAM_RANDOM_ACCESS,
-                                mode == FileAccessMode_ReadWrite ? 1 : 0, 0 )))
+                                FileOpenDisposition_OpenExisting, 0 )))
         call->contents_length = 0;
     START_CALL( async_operation_random_access_stream_create, call, operation );
 }

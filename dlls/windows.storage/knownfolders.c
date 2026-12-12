@@ -62,8 +62,25 @@ static HRESULT known_folder_path( KnownFolderId id, WCHAR **path )
     }
     if (FAILED(hr = SHGetKnownFolderPath( guid, KF_FLAG_CREATE, NULL, &shell_path )))
     {
-        WARN( "known folder %d: %#lx.\n", id, hr );
-        return hr;
+        /* Wine's shell32 does not know these two: Windows keeps them under Pictures */
+        const WCHAR *name = id == KnownFolderId_SavedPictures ? L"Saved Pictures" :
+                            id == KnownFolderId_CameraRoll ? L"Camera Roll" : NULL;
+        WCHAR *pictures;
+        size_t size;
+
+        if (!name || FAILED(SHGetKnownFolderPath( &FOLDERID_Pictures, KF_FLAG_CREATE, NULL, &pictures )))
+        {
+            WARN( "known folder %d: %#lx.\n", id, hr );
+            return hr;
+        }
+        size = wcslen( pictures ) + wcslen( name ) + 2;
+        if ((*path = malloc( size * sizeof(WCHAR) )))
+        {
+            swprintf( *path, size, L"%s\\%s", pictures, name );
+            CreateDirectoryW( *path, NULL );
+        }
+        CoTaskMemFree( pictures );
+        return *path ? S_OK : E_OUTOFMEMORY;
     }
     *path = wcsdup( shell_path );
     CoTaskMemFree( shell_path );
