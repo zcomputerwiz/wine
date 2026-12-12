@@ -248,6 +248,21 @@ static void test_Compositor(void)
         IDispatcherQueueController_Release( controller );
         return;
     }
+    /* the factory answers the interfaces it has and refuses others */
+    hr = RoGetActivationFactory( str, &IID_IActivationFactory, (void **)&unk );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (hr == S_OK)
+    {
+        IUnknown *unk2 = (IUnknown *)0xdeadbeef;
+
+        hr = IUnknown_QueryInterface( unk, &IID_ICompositionTarget, (void **)&unk2 );
+        ok( hr == E_NOINTERFACE, "got hr %#lx.\n", hr );
+        ok( !unk2, "got %p.\n", unk2 );
+        hr = IUnknown_QueryInterface( unk, &IID_ICompositor, (void **)&unk2 );
+        ok( hr == E_NOINTERFACE, "got hr %#lx.\n", hr );
+        IUnknown_Release( unk );
+    }
+
     /* an activation makes a compositor of its own */
     hr = RoActivateInstance( str, &compositor2 );
     WindowsDeleteString( str );
