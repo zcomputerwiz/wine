@@ -130,6 +130,7 @@ HRESULT create_instance(const CLSID *clsid, const IID *iid, void **ppv);
 typedef HRESULT(*class_constructor)(REFIID,void**);
 extern HRESULT FormatConverter_CreateInstance(REFIID riid, void** ppv);
 extern HRESULT ImagingFactory_CreateInstance(REFIID riid, void** ppv);
+extern HRESULT ImageEncoder_Create(ID2D1Device *device, IWICImageEncoder **encoder);
 extern HRESULT BmpDecoder_CreateInstance(REFIID riid, void** ppv);
 extern HRESULT PngDecoder_CreateInstance(REFIID iid, void** ppv);
 extern HRESULT PngEncoder_CreateInstance(REFIID iid, void** ppv);
