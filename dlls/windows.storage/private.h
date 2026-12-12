@@ -41,6 +41,7 @@
 #include "windows.storage.h"
 #include "windows.storage.streams.h"
 #include "windows.storage.fileproperties.h"
+#include "windows.storage.accesscache.h"
 #include "robuffer.h"
 #include "async_private.h"
 #include "storage_private.h"

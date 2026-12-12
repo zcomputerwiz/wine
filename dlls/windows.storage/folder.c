@@ -1979,7 +1979,8 @@ static HRESULT path_open_run( struct storage_call *call, PROPVARIANT *result )
     return hr;
 }
 
-static struct storage_call *path_open_call( HSTRING path, BOOL writable, UINT32 kind, INT32 disposition, UINT32 options )
+static struct storage_call *path_open_call( HSTRING path, BOOL writable, UINT32 kind, FileOpenDisposition disposition,
+                                           StorageOpenOptions options )
 {
     struct storage_call *call;
 
@@ -2073,7 +2074,8 @@ static const struct IActivationFactoryVtbl stream_factory_vtbl =
 DEFINE_IINSPECTABLE( file_stream_statics, IFileRandomAccessStreamStatics, struct stream_statics, IActivationFactory_iface )
 
 static HRESULT WINAPI file_stream_statics_OpenWithOptionsAsync( IFileRandomAccessStreamStatics *iface, HSTRING path,
-        FileAccessMode mode, UINT32 options, INT32 disposition, IAsyncOperation_IRandomAccessStream **operation )
+        FileAccessMode mode, StorageOpenOptions options, FileOpenDisposition disposition,
+        IAsyncOperation_IRandomAccessStream **operation )
 {
     TRACE( "iface %p, path %s, mode %d, options %#x, disposition %d, operation %p.\n", iface, debugstr_hstring( path ), mode,
            options, disposition, operation );
@@ -2102,7 +2104,7 @@ static HRESULT WINAPI file_stream_statics_OpenAsync( IFileRandomAccessStreamStat
 }
 
 static HRESULT WINAPI file_stream_statics_OpenTransactedWriteWithOptionsAsync( IFileRandomAccessStreamStatics *iface, HSTRING path,
-        UINT32 options, INT32 disposition, IAsyncOperation_StorageStreamTransaction **operation )
+        StorageOpenOptions options, FileOpenDisposition disposition, IAsyncOperation_StorageStreamTransaction **operation )
 {
     TRACE( "iface %p, path %s, options %#x, disposition %d, operation %p.\n", iface, debugstr_hstring( path ), options,
            disposition, operation );
@@ -2128,7 +2130,7 @@ static HRESULT WINAPI file_stream_statics_OpenForUserAsync( IFileRandomAccessStr
 }
 
 static HRESULT WINAPI file_stream_statics_OpenForUserWithOptionsAsync( IFileRandomAccessStreamStatics *iface,
-        __x_ABI_CWindows_CSystem_CIUser *user, HSTRING path, FileAccessMode mode, UINT32 options, INT32 disposition,
+        __x_ABI_CWindows_CSystem_CIUser *user, HSTRING path, FileAccessMode mode, StorageOpenOptions options, FileOpenDisposition disposition,
         IAsyncOperation_IRandomAccessStream **operation )
 {
     FIXME( "iface %p, user %p: the current user.\n", iface, user );
@@ -2143,7 +2145,7 @@ static HRESULT WINAPI file_stream_statics_OpenTransactedWriteForUserAsync( IFile
 }
 
 static HRESULT WINAPI file_stream_statics_OpenTransactedWriteForUserWithOptionsAsync( IFileRandomAccessStreamStatics *iface,
-        __x_ABI_CWindows_CSystem_CIUser *user, HSTRING path, UINT32 options, INT32 disposition,
+        __x_ABI_CWindows_CSystem_CIUser *user, HSTRING path, StorageOpenOptions options, FileOpenDisposition disposition,
         IAsyncOperation_StorageStreamTransaction **operation )
 {
     FIXME( "iface %p, user %p: the current user.\n", iface, user );
