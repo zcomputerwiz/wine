@@ -43,6 +43,7 @@ SOURCES = \
 	semaphore.c \
 	serial.c \
 	signal.c \
+	stored_sd.c \
 	sock.c \
 	session0.c \
 	session0_x.c \

@@ -1,0 +1,654 @@
+/*
+ * Stored file descriptors: the descriptor a file or directory was created or set with, kept for read-back
+ *
+ * Copyright 2026 WineExplorer contributors
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program; if not, see <https://www.gnu.org/licenses/>.
+ */
+
+/*
+ * WineExplorer docs/STORED_FILE_DESCRIPTORS.md (WO-B, BWO-1), steps 1 and 2. The design follows Samba's vfs_acl_xattr
+ * (a versioned blob in an xattr, bound to the underlying permissions, falling back to the descriptor made from them);
+ * no Samba code is used.
+ *
+ * Wine has no stored descriptor for files: the server makes one from the Unix mode (mode_to_sd) whenever it is
+ * queried, and access is decided by the mode. This keeps, in the user.WINESD attribute, the descriptor a file was
+ * created or set with, and returns it to a query instead of the made one. It is used for read-back and for inheritance
+ * at creation only: the access check and the open path never read it, and obj->sd (what check_object_access sees)
+ * stays the descriptor made from the mode.
+ *
+ * Only session 0's server uses it, and only for files and directories owned by its own Unix user (the machine
+ * account). The blob is bound to the inode (dev, ino, uid, gid and permission bits) and carries an HMAC-SHA256 with a
+ * machine key that only session 0 reads (wexsd.key in its prefix, 0600). Any mismatch, an unknown version, a bad MAC,
+ * a missing key or a file system without user xattrs means "no stored descriptor", never an error: the caller falls
+ * back to the descriptor made from the mode.
+ */
+
+#include "config.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "ntstatus.h"
+#include "windef.h"
+#include "winternl.h"
+
+#include "file.h"
+#include "object.h"
+#include "process.h"
+#include "thread.h"
+#include "request.h"
+#include "security.h"
+#include "session0.h"
+
+#define STORED_SD_XATTR     "user.WINESD"
+#define STORED_SD_KEY_FILE  "wexsd.key"
+#define STORED_SD_VERSION   1
+#define STORED_SD_HASH_HMAC_SHA256 1
+#define STORED_SD_MAX       65536  /* the largest descriptor kept (Samba reads up to 64 KiB too) */
+#define STORED_SD_WARN_PER_MINUTE 10
+
+struct stored_sd_header
+{
+    char     magic[4];      /* "WXSD" */
+    uint8_t  version;       /* STORED_SD_VERSION */
+    uint8_t  hash_type;     /* STORED_SD_HASH_HMAC_SHA256 */
+    uint16_t flags;         /* 0 */
+    uint64_t dev;           /* the binding: the inode the descriptor was written for */
+    uint64_t ino;
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t perm;          /* st_mode & 07777 when written */
+    uint32_t sd_len;        /* the descriptor that follows */
+    uint8_t  mac[32];       /* HMAC-SHA256 over this header (mac zeroed) and the descriptor */
+};
+
+/* SHA-256 (FIPS 180-4) and HMAC (RFC 2104) */
+
+struct sha256
+{
+    uint32_t h[8];
+    uint64_t len;
+    unsigned char buf[64];
+    unsigned int used;
+};
+
+static const uint32_t sha256_k[64] =
+{
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+};
+
+#define ROR32(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
+
+static void sha256_block( struct sha256 *ctx, const unsigned char *p )
+{
+    uint32_t w[64], a, b, c, d, e, f, g, h, t1, t2;
+    unsigned int i;
+
+    for (i = 0; i < 16; i++)
+        w[i] = (uint32_t)p[4 * i] << 24 | (uint32_t)p[4 * i + 1] << 16 | (uint32_t)p[4 * i + 2] << 8 | p[4 * i + 3];
+    for (i = 16; i < 64; i++)
+    {
+        uint32_t s0 = ROR32( w[i - 15], 7 ) ^ ROR32( w[i - 15], 18 ) ^ (w[i - 15] >> 3);
+        uint32_t s1 = ROR32( w[i - 2], 17 ) ^ ROR32( w[i - 2], 19 ) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    a = ctx->h[0]; b = ctx->h[1]; c = ctx->h[2]; d = ctx->h[3];
+    e = ctx->h[4]; f = ctx->h[5]; g = ctx->h[6]; h = ctx->h[7];
+    for (i = 0; i < 64; i++)
+    {
+        t1 = h + (ROR32( e, 6 ) ^ ROR32( e, 11 ) ^ ROR32( e, 25 )) + ((e & f) ^ (~e & g)) + sha256_k[i] + w[i];
+        t2 = (ROR32( a, 2 ) ^ ROR32( a, 13 ) ^ ROR32( a, 22 )) + ((a & b) ^ (a & c) ^ (b & c));
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    ctx->h[0] += a; ctx->h[1] += b; ctx->h[2] += c; ctx->h[3] += d;
+    ctx->h[4] += e; ctx->h[5] += f; ctx->h[6] += g; ctx->h[7] += h;
+}
+
+static void sha256_init( struct sha256 *ctx )
+{
+    static const uint32_t init[8] =
+        { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 };
+
+    memcpy( ctx->h, init, sizeof(init) );
+    ctx->len = 0;
+    ctx->used = 0;
+}
+
+static void sha256_update( struct sha256 *ctx, const void *data, size_t size )
+{
+    const unsigned char *p = data;
+
+    ctx->len += size;
+    while (size)
+    {
+        unsigned int n = 64 - ctx->used;
+
+        if (n > size) n = size;
+        memcpy( ctx->buf + ctx->used, p, n );
+        ctx->used += n;
+        p += n;
+        size -= n;
+        if (ctx->used == 64)
+        {
+            sha256_block( ctx, ctx->buf );
+            ctx->used = 0;
+        }
+    }
+}
+
+static void sha256_final( struct sha256 *ctx, unsigned char out[32] )
+{
+    uint64_t bits = ctx->len * 8;
+    unsigned char pad = 0x80, zero = 0, len[8];
+    unsigned int i;
+
+    sha256_update( ctx, &pad, 1 );
+    while (ctx->used != 56) sha256_update( ctx, &zero, 1 );
+    for (i = 0; i < 8; i++) len[i] = bits >> (56 - 8 * i);
+    sha256_update( ctx, len, 8 );
+    for (i = 0; i < 8; i++)
+    {
+        out[4 * i]     = ctx->h[i] >> 24;
+        out[4 * i + 1] = ctx->h[i] >> 16;
+        out[4 * i + 2] = ctx->h[i] >> 8;
+        out[4 * i + 3] = ctx->h[i];
+    }
+}
+
+static unsigned char machine_key[32];
+static int key_state;  /* 0 not loaded yet, 1 loaded, -1 none (not session 0, or no usable key) */
+
+static void hmac_sha256( const void *a, size_t a_len, const void *b, size_t b_len, unsigned char out[32] )
+{
+    unsigned char pad[64], inner[32];
+    struct sha256 ctx;
+    unsigned int i;
+
+    memset( pad, 0x36, sizeof(pad) );
+    for (i = 0; i < sizeof(machine_key); i++) pad[i] ^= machine_key[i];
+    sha256_init( &ctx );
+    sha256_update( &ctx, pad, sizeof(pad) );
+    sha256_update( &ctx, a, a_len );
+    sha256_update( &ctx, b, b_len );
+    sha256_final( &ctx, inner );
+
+    memset( pad, 0x5c, sizeof(pad) );
+    for (i = 0; i < sizeof(machine_key); i++) pad[i] ^= machine_key[i];
+    sha256_init( &ctx );
+    sha256_update( &ctx, pad, sizeof(pad) );
+    sha256_update( &ctx, inner, sizeof(inner) );
+    sha256_final( &ctx, out );
+}
+
+static int mac_equal( const unsigned char *a, const unsigned char *b )
+{
+    unsigned char diff = 0;
+    unsigned int i;
+
+    for (i = 0; i < 32; i++) diff |= a[i] ^ b[i];
+    return !diff;
+}
+
+/* rate-limited across inodes, so that restoring many files cannot flood the log (session 0's stderr is the journal) */
+static void stored_sd_warn( const char *what, const struct stat *st )
+{
+    static timeout_t window;
+    static unsigned int count, dropped;
+    timeout_t now = monotonic_counter();
+
+    if (now - window >= 60 * (timeout_t)TICKS_PER_SEC)
+    {
+        if (dropped) fprintf( stderr, "wineserver: stored descriptors: %u more warnings in the last minute\n", dropped );
+        window = now;
+        count = dropped = 0;
+    }
+    if (count++ >= STORED_SD_WARN_PER_MINUTE) { dropped++; return; }
+    if (st) fprintf( stderr, "wineserver: stored descriptor of inode %llu ignored: %s\n",
+                     (unsigned long long)st->st_ino, what );
+    else fprintf( stderr, "wineserver: stored descriptors: %s\n", what );
+}
+
+static int read_random( void *buffer, size_t size )
+{
+    int fd = open( "/dev/urandom", O_RDONLY | O_CLOEXEC );
+    ssize_t ret;
+
+    if (fd == -1) return 0;
+    ret = read( fd, buffer, size );
+    close( fd );
+    return ret == (ssize_t)size;
+}
+
+/* the machine key: session 0 only, in its prefix, created on first use; anything unexpected disables the feature */
+static int load_key(void)
+{
+    struct stat st;
+    int fd;
+
+    if (key_state) return key_state > 0;
+    key_state = -1;
+    if (!session0_server || config_dir_fd == -1) return 0;
+
+    fd = openat( config_dir_fd, STORED_SD_KEY_FILE, O_RDONLY | O_NOFOLLOW | O_CLOEXEC );
+    if (fd == -1 && errno == ENOENT)
+    {
+        unsigned char key[32];
+
+        if (!read_random( key, sizeof(key) )) { stored_sd_warn( "no random source for the key", NULL ); return 0; }
+        fd = openat( config_dir_fd, STORED_SD_KEY_FILE, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600 );
+        if (fd != -1)
+        {
+            int ok = write( fd, key, sizeof(key) ) == sizeof(key) && !fsync( fd );
+            close( fd );
+            if (!ok) unlinkat( config_dir_fd, STORED_SD_KEY_FILE, 0 );
+        }
+        memset( key, 0, sizeof(key) );
+        fd = openat( config_dir_fd, STORED_SD_KEY_FILE, O_RDONLY | O_NOFOLLOW | O_CLOEXEC );
+    }
+    if (fd == -1) { stored_sd_warn( "the key cannot be opened", NULL ); return 0; }
+    if (fstat( fd, &st ) || !S_ISREG( st.st_mode ) || st.st_uid != getuid() || (st.st_mode & 077) ||
+        st.st_size != sizeof(machine_key) || read( fd, machine_key, sizeof(machine_key) ) != sizeof(machine_key))
+    {
+        close( fd );
+        memset( machine_key, 0, sizeof(machine_key) );
+        stored_sd_warn( "the key is not a private 32-byte file of this account", NULL );
+        return 0;
+    }
+    close( fd );
+    key_state = 1;
+    return 1;
+}
+
+/* only session 0's own files and directories */
+static int stored_sd_applies( const struct stat *st )
+{
+    return (S_ISREG( st->st_mode ) || S_ISDIR( st->st_mode )) && st->st_uid == getuid() && load_key();
+}
+
+static data_size_t sd_size( const struct security_descriptor *sd )
+{
+    return sizeof(*sd) + sd->owner_len + sd->group_len + sd->sacl_len + sd->dacl_len;
+}
+
+static void fill_header( struct stored_sd_header *hdr, const struct stat *st, data_size_t len )
+{
+    memset( hdr, 0, sizeof(*hdr) );
+    memcpy( hdr->magic, "WXSD", 4 );
+    hdr->version = STORED_SD_VERSION;
+    hdr->hash_type = STORED_SD_HASH_HMAC_SHA256;
+    hdr->dev = st->st_dev;
+    hdr->ino = st->st_ino;
+    hdr->uid = st->st_uid;
+    hdr->gid = st->st_gid;
+    hdr->perm = st->st_mode & 07777;
+    hdr->sd_len = len;
+}
+
+static struct security_descriptor *last_read;  /* the descriptor returned by the last stored_sd_get */
+
+/* the stored descriptor of an open file, if there is a valid one; valid until the next call */
+const struct security_descriptor *stored_sd_get( int unix_fd, const struct stat *st )
+{
+    struct stored_sd_header hdr, expect;
+    unsigned char mac[32], *blob;
+    struct security_descriptor *sd;
+    int len;
+
+    free( last_read );
+    last_read = NULL;
+    if (unix_fd == -1 || !stored_sd_applies( st )) return NULL;
+
+    len = xattr_fget( unix_fd, STORED_SD_XATTR, NULL, 0 );  /* the size; usually ENODATA, one call */
+    if (len < 0)
+    {
+        if (errno != ENODATA && errno != ENOTSUP && errno != ENOSYS) stored_sd_warn( "unreadable", st );
+        return NULL;  /* missing, no xattr support: the made descriptor */
+    }
+    if ((size_t)len > sizeof(hdr) + STORED_SD_MAX) { stored_sd_warn( "too large", st ); return NULL; }
+    if (!(blob = malloc( len ? len : 1 ))) return NULL;
+    if (xattr_fget( unix_fd, STORED_SD_XATTR, blob, len ) != len) goto invalid;
+    if ((size_t)len < sizeof(hdr)) goto invalid;
+    memcpy( &hdr, blob, sizeof(hdr) );
+    if (memcmp( hdr.magic, "WXSD", 4 ) || hdr.version != STORED_SD_VERSION ||
+        hdr.hash_type != STORED_SD_HASH_HMAC_SHA256 || hdr.flags) goto invalid;  /* unknown version: ignored */
+    if (hdr.sd_len != len - sizeof(hdr) || hdr.sd_len < sizeof(struct security_descriptor)) goto invalid;
+
+    /* the binding: a copy (another inode), chown, chgrp or chmod since the descriptor was written */
+    fill_header( &expect, st, hdr.sd_len );
+    memcpy( expect.mac, hdr.mac, sizeof(expect.mac) );
+    if (memcmp( &hdr, &expect, sizeof(hdr) )) { stored_sd_warn( "the file changed since it was written", st ); goto ignored; }
+
+    memset( expect.mac, 0, sizeof(expect.mac) );
+    hmac_sha256( &expect, sizeof(expect), blob + sizeof(hdr), hdr.sd_len, mac );
+    if (!mac_equal( mac, hdr.mac )) goto invalid;
+
+    sd = (struct security_descriptor *)(blob + sizeof(hdr));
+    if (!sd_is_valid( sd, hdr.sd_len )) goto invalid;
+    if (!(last_read = malloc( hdr.sd_len ))) goto ignored;
+    memcpy( last_read, sd, hdr.sd_len );
+    free( blob );
+    return last_read;
+
+invalid:
+    stored_sd_warn( "not a valid stored descriptor", st );
+ignored:
+    free( blob );
+    return NULL;
+}
+
+/* keep sd as the stored descriptor of an open file of session 0 (written after any chmod, bound to the result) */
+void stored_sd_store( int unix_fd, const struct security_descriptor *sd )
+{
+    static int size_warned;
+    struct stored_sd_header *hdr;
+    struct stat st;
+    data_size_t len;
+    unsigned char *blob;
+
+    if (unix_fd == -1 || fstat( unix_fd, &st ) || !stored_sd_applies( &st )) return;
+    len = sd_size( sd );
+    if (len > STORED_SD_MAX || !(blob = malloc( sizeof(*hdr) + len )))
+    {
+        if (!size_warned++) stored_sd_warn( "a descriptor too large to keep", &st );
+        xattr_fremove( unix_fd, STORED_SD_XATTR );
+        return;
+    }
+    hdr = (struct stored_sd_header *)blob;
+    fill_header( hdr, &st, len );
+    memcpy( blob + sizeof(*hdr), sd, len );
+    hmac_sha256( hdr, sizeof(*hdr), blob + sizeof(*hdr), len, hdr->mac );
+    if (xattr_fset( unix_fd, STORED_SD_XATTR, blob, sizeof(*hdr) + len ) == -1)
+    {
+        if (errno != ENOTSUP && errno != ENOSYS && !size_warned++) stored_sd_warn( "the attribute cannot be written", &st );
+        xattr_fremove( unix_fd, STORED_SD_XATTR );  /* an older one must not outlive the change */
+    }
+    free( blob );
+}
+
+/* before a SetSecurity: a copy of what a query reads back now (the stored descriptor, else the one made from the
+ * mode), for stored_sd_after_set; NULL outside session 0's own files, at no cost */
+struct security_descriptor *stored_sd_before_set( int unix_fd, const struct stat *st,
+                                                  const struct security_descriptor *made )
+{
+    const struct security_descriptor *stored;
+
+    if (unix_fd == -1 || !stored_sd_applies( st )) return NULL;
+    if ((stored = stored_sd_get( unix_fd, st ))) return memdup( stored, sd_size( stored ) );
+    return made ? memdup( made, sd_size( made ) ) : NULL;
+}
+
+/* after a SetSecurity that the mode took: store the merged descriptor (as default_set_sd would make it) */
+void stored_sd_after_set( int unix_fd, const struct security_descriptor *before,
+                          const struct security_descriptor *sd, unsigned int set_info )
+{
+    static const struct object_ops ops = { .type = &file_type };
+    const unsigned int kept = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    struct object tmp = { .ops = &ops };
+    struct security_descriptor *packed;
+    const struct sid *owner, *group;
+    const struct acl *dacl;
+    struct stat st;
+    int present;
+    char *ptr;
+
+    if (!(set_info & kept)) return;
+    if (unix_fd == -1 || fstat( unix_fd, &st ) || !stored_sd_applies( &st )) return;
+    if (before && !(tmp.sd = memdup( before, sd_size( before ) ))) goto failed;
+    if (!set_sd_defaults_from_token( &tmp, sd, set_info & kept, current->process->token )) goto failed;
+
+    /* kept without a SACL: owner, group and DACL only */
+    owner = sd_get_owner( tmp.sd );
+    group = sd_get_group( tmp.sd );
+    dacl = sd_get_dacl( tmp.sd, &present );
+    if (!(packed = mem_alloc( sizeof(*packed) + tmp.sd->owner_len + tmp.sd->group_len + tmp.sd->dacl_len )))
+        goto failed;
+    *packed = *tmp.sd;
+    packed->control &= ~SE_SACL_PRESENT;
+    packed->sacl_len = 0;
+    ptr = (char *)(packed + 1);
+    ptr = mem_append( ptr, owner, packed->owner_len );
+    ptr = mem_append( ptr, group, packed->group_len );
+    mem_append( ptr, dacl, packed->dacl_len );
+    stored_sd_store( unix_fd, packed );
+    free( packed );
+    free( tmp.sd );
+    return;
+
+failed:
+    free( tmp.sd );
+    xattr_fremove( unix_fd, STORED_SD_XATTR );
+}
+
+/* does a create of name need a stored descriptor: session 0, a disposition that can create, and no entry yet */
+static int parent_may_have_sd( int dir_fd, const char *name );
+
+int stored_sd_create_wanted( int dir_fd, const char *name, unsigned int disposition, int have_sd )
+{
+    struct stat st;
+
+    if (disposition == FILE_OPEN || disposition == FILE_OVERWRITE) return 0;
+    if (!session0_server || !load_key()) return 0;
+    if (!have_sd && !parent_may_have_sd( dir_fd, name )) return 0;  /* the usual case: one getxattr */
+    if (!fstatat( dir_fd, name, &st, AT_SYMLINK_NOFOLLOW )) return 0;
+    return errno == ENOENT;
+}
+
+static const struct sid creator_owner_sid = { SID_REVISION, 1, SECURITY_CREATOR_SID_AUTHORITY, { SECURITY_CREATOR_OWNER_RID } };
+static const struct sid creator_group_sid = { SID_REVISION, 1, SECURITY_CREATOR_SID_AUTHORITY, { SECURITY_CREATOR_GROUP_RID } };
+
+static struct security_descriptor *build_sd( unsigned int control, const struct sid *owner, const struct sid *group,
+                                             const struct acl *dacl )
+{
+    struct security_descriptor *sd;
+    char *ptr;
+
+    if (!(sd = mem_alloc( sizeof(*sd) + sid_len( owner ) + sid_len( group ) + dacl->size ))) return NULL;
+    sd->control = control;
+    sd->owner_len = sid_len( owner );
+    sd->group_len = sid_len( group );
+    sd->sacl_len = 0;
+    sd->dacl_len = dacl->size;
+    ptr = (char *)(sd + 1);
+    ptr = mem_append( ptr, owner, sd->owner_len );
+    ptr = mem_append( ptr, group, sd->group_len );
+    mem_append( ptr, dacl, dacl->size );
+    return sd;
+}
+
+/* append an ACE (sid may replace the original's) when out is not NULL; returns its size */
+static size_t put_ace( char *out, const struct ace *ace, unsigned char flags, unsigned int mask, const struct sid *sid )
+{
+    size_t size = sizeof(*ace) + sid_len( sid );
+
+    if (out)
+    {
+        struct ace *dst = (struct ace *)out;
+        dst->type = ace->type;
+        dst->flags = flags;
+        dst->size = size;
+        dst->mask = mask;
+        copy_sid( (struct sid *)(dst + 1), sid );
+    }
+    return size;
+}
+
+/* the ACEs a new child inherits from its parent's DACL (two passes: sizing, then filling) */
+static size_t inherit_aces( const struct acl *dacl, int is_dir, const struct sid *owner, const struct sid *group,
+                            char *out, unsigned int *count )
+{
+    const unsigned char inherit = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+    const struct ace *ace;
+    size_t size = 0;
+    unsigned int i;
+
+    *count = 0;
+    for (i = 0, ace = ace_first( dacl ); i < dacl->count; i++, ace = ace_next( ace ))
+    {
+        const struct sid *sid = (const struct sid *)(ace + 1), *eff = sid;
+        unsigned int mapped = map_access( ace->mask, &file_type.mapping );
+        int creator = 0;
+
+        if (ace->type != ACCESS_ALLOWED_ACE_TYPE && ace->type != ACCESS_DENIED_ACE_TYPE) continue;
+        if (equal_sid( sid, &creator_owner_sid )) { eff = owner; creator = 1; }
+        else if (equal_sid( sid, &creator_group_sid )) { eff = group; creator = 1; }
+
+        if (!is_dir)
+        {
+            if (!(ace->flags & OBJECT_INHERIT_ACE)) continue;
+            size += put_ace( out ? out + size : NULL, ace, INHERITED_ACE, mapped, eff );
+            (*count)++;
+        }
+        else if (ace->flags & CONTAINER_INHERIT_ACE)
+        {
+            if ((ace->flags & NO_PROPAGATE_INHERIT_ACE) || creator)
+            {
+                /* the effective ACE for the child itself */
+                size += put_ace( out ? out + size : NULL, ace, INHERITED_ACE, mapped, eff );
+                (*count)++;
+                if (ace->flags & NO_PROPAGATE_INHERIT_ACE) continue;
+                /* CREATOR OWNER / GROUP: also kept, inherit-only, for the child's own children */
+                size += put_ace( out ? out + size : NULL, ace,
+                                 (ace->flags & inherit) | INHERIT_ONLY_ACE | INHERITED_ACE, ace->mask, sid );
+                (*count)++;
+            }
+            else
+            {
+                size += put_ace( out ? out + size : NULL, ace, (ace->flags & inherit) | INHERITED_ACE, mapped, sid );
+                (*count)++;
+            }
+        }
+        else if ((ace->flags & OBJECT_INHERIT_ACE) && !(ace->flags & NO_PROPAGATE_INHERIT_ACE))
+        {
+            /* for the files below the new directory only */
+            size += put_ace( out ? out + size : NULL, ace, OBJECT_INHERIT_ACE | INHERIT_ONLY_ACE | INHERITED_ACE,
+                             ace->mask, sid );
+            (*count)++;
+        }
+    }
+    return size;
+}
+
+/* the parent of name, relative to dir_fd, if it has a valid stored descriptor */
+/* the parent directory of a name relative to dir_fd: a new string, or NULL when it is dir_fd itself */
+static char *parent_name( const char *name, int *failed )
+{
+    char *parent, *slash;
+    size_t end;
+
+    *failed = 0;
+    if (!(parent = strdup( name ))) { *failed = 1; return NULL; }
+    end = strlen( parent );
+    while (end > 1 && parent[end - 1] == '/') parent[--end] = 0;
+    if (!(slash = strrchr( parent, '/' ))) { free( parent ); return NULL; }
+    if (slash == parent) slash[1] = 0;
+    else *slash = 0;
+    return parent;
+}
+
+/* whether the parent may have a stored descriptor: one getxattr, so that a create in a directory without one costs
+ * a single system call; the trusted read (stored_sd_get, through an open descriptor) follows only on a yes */
+static int parent_may_have_sd( int dir_fd, const char *name )
+{
+    char *parent;
+    int failed, len;
+
+    parent = parent_name( name, &failed );
+    if (failed) return 0;
+    if (!parent) len = dir_fd == AT_FDCWD ? xattr_get( ".", STORED_SD_XATTR, NULL, 0 )
+                                          : xattr_fget( dir_fd, STORED_SD_XATTR, NULL, 0 );
+    else if (parent[0] == '/' || dir_fd == AT_FDCWD) len = xattr_get( parent, STORED_SD_XATTR, NULL, 0 );
+    else len = 0;  /* relative to another directory: no path to probe, take the full read */
+    free( parent );
+    return len >= 0;
+}
+
+static struct security_descriptor *parent_stored_sd( int dir_fd, const char *name )
+{
+    const struct security_descriptor *stored;
+    struct security_descriptor *ret = NULL;
+    char *parent;
+    struct stat st;
+    int fd, failed;
+
+    parent = parent_name( name, &failed );
+    if (failed) return NULL;
+    fd = openat( dir_fd, parent ? parent : ".", O_RDONLY | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC );
+    free( parent );
+    if (fd == -1) return NULL;
+    if (!fstat( fd, &st ) && (stored = stored_sd_get( fd, &st ))) ret = memdup( stored, sd_size( stored ) );
+    close( fd );
+    return ret;
+}
+
+/* the descriptor to keep for a new file or directory of session 0: the one supplied (its DACL protected, as Windows
+ * reads it back), or the ACEs it inherits from a parent with a stored descriptor; NULL when there is nothing to keep.
+ * The caller derives the new entry's mode from the result, as it does for a supplied descriptor. */
+struct security_descriptor *stored_sd_for_create( int dir_fd, const char *name, int is_dir,
+                                                  const struct security_descriptor *sd )
+{
+    struct token *token = current->process->token;
+    const struct sid *owner = NULL, *group = NULL;
+    struct security_descriptor *parent, *ret = NULL;
+    const struct acl *dacl;
+    struct acl *acl;
+    unsigned int count;
+    size_t size;
+    int present = 0;
+
+    if (sd)
+    {
+        owner = sd_get_owner( sd );
+        group = sd_get_group( sd );
+    }
+    if (!owner) owner = token_get_owner( token );
+    if (!group) group = token_get_primary_group( token );
+
+    if (sd && (dacl = sd_get_dacl( sd, &present )) && present)
+        return build_sd( SE_DACL_PRESENT | SE_DACL_PROTECTED, owner, group, dacl );
+
+    /* step 2: inheritance from a parent with a stored descriptor */
+    if (!(parent = parent_stored_sd( dir_fd, name ))) return NULL;
+    if (!(dacl = sd_get_dacl( parent, &present )) || !present) goto done;
+    size = inherit_aces( dacl, is_dir, owner, group, NULL, &count );
+    if (!count) goto done;  /* nothing inheritable: the made descriptor, as before */
+    if (!(acl = mem_alloc( sizeof(*acl) + size ))) goto done;
+    acl->revision = ACL_REVISION;
+    acl->pad1 = 0;
+    acl->size = sizeof(*acl) + size;
+    acl->count = count;
+    acl->pad2 = 0;
+    inherit_aces( dacl, is_dir, owner, group, (char *)(acl + 1), &count );
+    ret = build_sd( SE_DACL_PRESENT, owner, group, acl );
+    free( acl );
+done:
+    free( parent );
+    return ret;
+}

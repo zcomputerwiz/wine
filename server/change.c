@@ -100,6 +100,8 @@ static struct fd *dir_get_fd( struct object *obj );
 static struct security_descriptor *dir_get_sd( struct object *obj );
 static int dir_set_sd( struct object *obj, const struct security_descriptor *sd,
                        unsigned int set_info );
+static int dir_set_sd_mode( struct object *obj, const struct security_descriptor *sd, unsigned int set_info,
+                            int unix_fd, const struct stat *st );
 static void dir_dump( struct object *obj, int verbose );
 static int dir_close_handle( struct object *obj, struct process *process, obj_handle_t handle );
 static void dir_destroy( struct object *obj );
@@ -318,6 +320,7 @@ static int get_dir_unix_fd( struct dir *dir )
 static struct security_descriptor *dir_get_sd( struct object *obj )
 {
     struct dir *dir = (struct dir *)obj;
+    const struct security_descriptor *stored;
     int unix_fd;
     struct stat st;
     struct security_descriptor *sd;
@@ -328,31 +331,34 @@ static struct security_descriptor *dir_get_sd( struct object *obj )
     if (unix_fd == -1 || fstat( unix_fd, &st ) == -1)
         return obj->sd;
 
+    /* WineExplorer stored descriptors: returned to the query (get_security_object) only; obj->sd stays the one made
+     * from the mode, which is what check_object_access uses */
+    stored = stored_sd_get( unix_fd, &st );
+
     /* mode and uid the same? if so, no need to re-generate security descriptor */
     if (obj->sd &&
         (st.st_mode & (S_IRWXU|S_IRWXO)) == (dir->mode & (S_IRWXU|S_IRWXO)) &&
         (st.st_uid == dir->uid))
-        return obj->sd;
+        return stored ? (struct security_descriptor *)stored : obj->sd;
 
     sd = mode_to_sd( st.st_mode,
                      security_unix_uid_to_sid( st.st_uid ),
                      token_get_primary_group( current->process->token ));
-    if (!sd) return obj->sd;
+    if (!sd) return stored ? (struct security_descriptor *)stored : obj->sd;
 
     dir->mode = st.st_mode;
     dir->uid = st.st_uid;
     free( obj->sd );
     obj->sd = sd;
-    return sd;
+    return stored ? (struct security_descriptor *)stored : sd;
 }
 
 static int dir_set_sd( struct object *obj, const struct security_descriptor *sd,
                        unsigned int set_info )
 {
     struct dir *dir = (struct dir *)obj;
-    const struct sid *owner;
+    struct security_descriptor *before;
     struct stat st;
-    mode_t mode;
     int unix_fd;
 
     assert( obj->ops == &dir_ops );
@@ -360,6 +366,25 @@ static int dir_set_sd( struct object *obj, const struct security_descriptor *sd,
     unix_fd = get_dir_unix_fd( dir );
 
     if (unix_fd == -1 || fstat( unix_fd, &st ) == -1) return 1;
+
+    /* WineExplorer stored descriptors (session 0): the read-back before the change, merged with it afterwards */
+    before = stored_sd_before_set( unix_fd, &st, obj->sd );
+    if (!dir_set_sd_mode( obj, sd, set_info, unix_fd, &st ))
+    {
+        free( before );
+        return 0;
+    }
+    stored_sd_after_set( unix_fd, before, sd, set_info );
+    free( before );
+    return 1;
+}
+
+static int dir_set_sd_mode( struct object *obj, const struct security_descriptor *sd, unsigned int set_info,
+                            int unix_fd, const struct stat *pst )
+{
+    const struct sid *owner;
+    struct stat st = *pst;
+    mode_t mode;
 
     if (set_info & OWNER_SECURITY_INFORMATION)
     {

@@ -170,6 +170,24 @@ extern struct security_descriptor *mode_to_sd( mode_t mode, const struct sid *us
 extern mode_t sd_to_mode( const struct security_descriptor *sd, const struct sid *owner );
 extern mode_t sd_system_group_mode( const struct security_descriptor *sd, gid_t gid, mode_t mode );
 extern int sysrun_fchmod( int fd, mode_t mode );
+
+/* the xattr helpers of fd.c (user.DOSATTRIB, user.WINEREPARSE), shared with stored_sd.c */
+extern int xattr_fset( int filedes, const char *name, const void *value, size_t size );
+extern int xattr_get( const char *path, const char *name, void *value, size_t size );
+extern int xattr_fget( int filedes, const char *name, void *value, size_t size );
+extern int xattr_fremove( int filedes, const char *name );
+
+/* WineExplorer stored descriptors (stored_sd.c, docs/STORED_FILE_DESCRIPTORS.md): read-back only */
+struct stat;
+extern const struct security_descriptor *stored_sd_get( int unix_fd, const struct stat *st );
+extern void stored_sd_store( int unix_fd, const struct security_descriptor *sd );
+extern struct security_descriptor *stored_sd_before_set( int unix_fd, const struct stat *st,
+                                                          const struct security_descriptor *made );
+extern void stored_sd_after_set( int unix_fd, const struct security_descriptor *current,
+                                 const struct security_descriptor *sd, unsigned int set_info );
+extern int stored_sd_create_wanted( int dir_fd, const char *name, unsigned int disposition, int have_sd );
+extern struct security_descriptor *stored_sd_for_create( int dir_fd, const char *name, int is_dir,
+                                                         const struct security_descriptor *sd );
 extern int is_file_executable( const char *name );
 
 /* file mapping functions */
