@@ -597,6 +597,14 @@ void wined3d_swapchain_cleanup(struct wined3d_swapchain *swapchain)
     /* the window keeps its last region: a new swapchain of the same window may already have queued its own */
     free(swapchain->dcomp_shape);
     swapchain->dcomp_shape = NULL;
+    if (swapchain->dcomp_gdi_cs_init)
+    {
+        /* dxgi holds a reference of the swapchain across wined3d_swapchain_repaint_gdi, so none is running now */
+        if (swapchain->dcomp_gdi_flagged) RemovePropW(swapchain->win_handle, WINE_DCOMP_GDI_PRESENT_PROP);
+        free(swapchain->dcomp_gdi_bits);
+        DeleteCriticalSection(&swapchain->dcomp_gdi_cs);
+        swapchain->dcomp_gdi_cs_init = FALSE;
+    }
 
     /* Restore the screen resolution if we rendered in fullscreen.
      * This will restore the screen resolution to what it was before creating
@@ -3470,10 +3478,60 @@ static BOOL swapchain_dcomp_present_gdi(struct wined3d_swapchain *swapchain, str
     info.bmiHeader.biPlanes = 1;
     info.bmiHeader.biBitCount = 32;
     info.bmiHeader.biCompression = BI_RGB;
-    if (!(dc = GetDC(swapchain->win_handle))) return FALSE;
+    /* the kept copy is what a repaint from another thread draws (wined3d_swapchain_repaint_gdi) */
+    EnterCriticalSection(&swapchain->dcomp_gdi_cs);
+    if (swapchain->dcomp_gdi_width != width || swapchain->dcomp_gdi_height != height
+            || swapchain->dcomp_gdi_pitch != pitch || !swapchain->dcomp_gdi_bits)
+    {
+        free(swapchain->dcomp_gdi_bits);
+        swapchain->dcomp_gdi_bits = malloc((size_t)pitch * height);
+        swapchain->dcomp_gdi_width = width;
+        swapchain->dcomp_gdi_height = height;
+        swapchain->dcomp_gdi_pitch = pitch;
+    }
+    if (swapchain->dcomp_gdi_bits)
+        memcpy(swapchain->dcomp_gdi_bits, swapchain->composite_texture->resource.heap_memory, (size_t)pitch * height);
+    if (!(dc = GetDC(swapchain->win_handle)))
+    {
+        LeaveCriticalSection(&swapchain->dcomp_gdi_cs);
+        return FALSE;
+    }
     ret = SetDIBitsToDevice(dc, 0, 0, width, height, 0, 0, 0, height,
             swapchain->composite_texture->resource.heap_memory, &info, DIB_RGB_COLORS) == height;
     ReleaseDC(swapchain->win_handle, dc);
+    LeaveCriticalSection(&swapchain->dcomp_gdi_cs);
+    return ret;
+}
+
+/* The last composition presented through GDI, drawn again at the window's origin, never stretched and never beyond
+ * the kept copy: the window's own GDI painting (a class that paints its background) lands on the same window surface
+ * and wins otherwise (BNPAD-31). No device, context or renderer is used, so any thread may call it; the swapchain's
+ * lock keeps it apart from a present and from the cleanup, and the caller holds a reference of the swapchain.
+ * FALSE when the window's content is not presented through GDI. */
+BOOL CDECL wined3d_swapchain_repaint_gdi(struct wined3d_swapchain *swapchain)
+{
+    BITMAPINFO info = {{ sizeof(BITMAPINFOHEADER) }};
+    BOOL ret = FALSE;
+    HDC dc;
+
+    if (!swapchain->dcomp_gdi_cs_init) return FALSE;
+    EnterCriticalSection(&swapchain->dcomp_gdi_cs);
+    if (swapchain->dcomp_gdi_flagged && swapchain->dcomp_gdi_bits)
+    {
+        info.bmiHeader.biWidth = swapchain->dcomp_gdi_pitch / 4;
+        info.bmiHeader.biHeight = -(int)swapchain->dcomp_gdi_height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        if ((dc = GetDC(swapchain->win_handle)))
+        {
+            SetDIBitsToDevice(dc, 0, 0, swapchain->dcomp_gdi_width, swapchain->dcomp_gdi_height, 0, 0, 0,
+                    swapchain->dcomp_gdi_height, swapchain->dcomp_gdi_bits, &info, DIB_RGB_COLORS);
+            ReleaseDC(swapchain->win_handle, dc);
+        }
+        ret = TRUE;
+    }
+    LeaveCriticalSection(&swapchain->dcomp_gdi_cs);
     return ret;
 }
 
@@ -3520,8 +3578,21 @@ static void swapchain_gl_present(struct wined3d_swapchain *swapchain,
         dcomp_update_shape(swapchain, context);
         if (dcomp_alpha_window(swapchain))
         {
+            /* before the first draw: its flush asks the repaint sink at once */
+            if (!swapchain->dcomp_gdi_flagged && SetPropW(swapchain->win_handle, WINE_DCOMP_GDI_PRESENT_PROP, (HANDLE)1))
+                swapchain->dcomp_gdi_flagged = TRUE;
             if (!swapchain_dcomp_present_gdi(swapchain, context)) ERR("Failed to present transparent composition.\n");
             goto frame_done;
+        }
+        if (swapchain->dcomp_gdi_flagged)
+        {
+            /* another path presents now: the offscreen surface is the window's content again */
+            RemovePropW(swapchain->win_handle, WINE_DCOMP_GDI_PRESENT_PROP);
+            swapchain->dcomp_gdi_flagged = FALSE;
+            EnterCriticalSection(&swapchain->dcomp_gdi_cs);
+            free(swapchain->dcomp_gdi_bits);
+            swapchain->dcomp_gdi_bits = NULL;
+            LeaveCriticalSection(&swapchain->dcomp_gdi_cs);
         }
         if (swapchain_gl_composite_opaque(swapchain, context_gl))
         {
@@ -4672,6 +4743,8 @@ static HRESULT wined3d_swapchain_init(struct wined3d_swapchain *swapchain, struc
     swapchain->parent_ops = parent_ops;
     swapchain->ref = 1;
     swapchain->win_handle = window;
+    InitializeCriticalSection(&swapchain->dcomp_gdi_cs);
+    swapchain->dcomp_gdi_cs_init = TRUE;
     swapchain->swap_interval = WINED3D_SWAP_INTERVAL_DEFAULT;
     if (desc->flags & WINED3D_SWAPCHAIN_FRAME_LATENCY_WAITABLE_OBJECT)
         swapchain->max_frame_latency = 1;

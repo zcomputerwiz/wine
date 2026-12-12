@@ -2783,6 +2783,221 @@ static void test_gpu_scene_layered(void)
     free(pixels);
 }
 
+static void pump_for(DWORD ms)
+{
+    DWORD end = GetTickCount() + ms;
+    MSG msg;
+
+    while (GetTickCount() < end)
+    {
+        while (PeekMessageW(&msg, 0, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+        Sleep(10);
+    }
+}
+
+static COLORREF screen_pixel(HWND hwnd)
+{
+    RECT rect;
+    COLORREF color;
+    HDC dc;
+
+    GetWindowRect(hwnd, &rect);
+    dc = GetDC(NULL);
+    color = GetPixel(dc, (rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
+    ReleaseDC(NULL, dc);
+    return color;
+}
+
+/* the pixel at the window's centre on the screen, waiting for the frame (the first one of a process compiles its shaders) */
+static COLORREF wait_screen_pixel(HWND hwnd, COLORREF expected)
+{
+    COLORREF color;
+    unsigned int i;
+
+    for (i = 0; i < 60; ++i)
+    {
+        pump_for(50);
+        if ((color = screen_pixel(hwnd)) == expected) break;
+    }
+    return color;
+}
+
+/* A top-level NOREDIRECTIONBITMAP popup whose only content is a composition target shows the composition on the screen,
+ * also on Wine with per-pixel alpha windows (the __wine_dwm_alpha property DwmExtendFrameIntoClientArea sets, DwmAlpha) and
+ * whatever the window class paints in the window itself (BNPAD-31). A window that renders GL into its own drawable keeps
+ * showing that, and gets no GDI presentation. */
+static void test_dwm_alpha_toplevel(void)
+{
+    static const float green[4] = {0.0f, 1.0f, 0.0f, 1.0f};
+    static const DXGI_SWAP_CHAIN_DESC1 swapchain_desc =
+    {
+        .Width = 160, .Height = 120, .Format = DXGI_FORMAT_B8G8R8A8_UNORM, .SampleDesc.Count = 1,
+        .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 2, .SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        .AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED,
+    };
+    static const char *names[] = {"surface", "swap chain"};
+    IDCompositionDesktopDevice *desktop_device;
+    IDCompositionSurfaceFactory *surface_factory;
+    IDCompositionSurface *surface;
+    IDCompositionVisual2 *visual;
+    IDCompositionTarget *target;
+    ID3D11RenderTargetView *rtv;
+    ID3D11DeviceContext *context;
+    IDXGISwapChain1 *swapchain;
+    IDXGIDevice *dxgi_device;
+    IDXGIFactory2 *factory;
+    IDXGIAdapter *adapter;
+    ID3D11Texture2D *buffer;
+    ID3D11Device *device;
+    unsigned int i;
+    COLORREF color;
+    HWND hwnd;
+    HRESULT hr;
+
+    if (!pDCompositionCreateDevice2)
+    {
+        win_skip("DCompositionCreateDevice2() is unavailable.\n");
+        return;
+    }
+    if (!(device = create_d3d11_device()))
+    {
+        skip("No D3D11 device.\n");
+        return;
+    }
+
+    for (i = 0; i < 2; ++i)
+    {
+        winetest_push_context("%s", names[i]);
+        hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP, L"static", L"dwm_alpha_toplevel",
+                WS_POPUP | WS_VISIBLE, 300, 60, 160, 120, NULL, NULL, NULL, NULL);
+        ok(hwnd != NULL, "Failed to create window.\n");
+        SetPropW(hwnd, L"__wine_dwm_alpha", (HANDLE)1);
+
+        hr = pDCompositionCreateDevice2((IUnknown *)device, &IID_IDCompositionDesktopDevice, (void **)&desktop_device);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        hr = IDCompositionDesktopDevice_CreateTargetForHwnd(desktop_device, hwnd, TRUE, &target);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        IDCompositionDesktopDevice_CreateVisual(desktop_device, &visual);
+        if (!i)
+        {
+            hr = IDCompositionDesktopDevice_CreateSurfaceFactory(desktop_device, (IUnknown *)device, &surface_factory);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            hr = IDCompositionSurfaceFactory_CreateSurface(surface_factory, 160, 120, DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_ALPHA_MODE_PREMULTIPLIED, &surface);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            render_surface_color(device, surface, 0.0f, 1.0f, 0.0f);
+            IDCompositionVisual2_SetContent(visual, (IUnknown *)surface);
+            IDCompositionSurface_Release(surface);
+            IDCompositionSurfaceFactory_Release(surface_factory);
+        }
+        else
+        {
+            ID3D11Device_QueryInterface(device, &IID_IDXGIDevice, (void **)&dxgi_device);
+            IDXGIDevice_GetAdapter(dxgi_device, &adapter);
+            IDXGIAdapter_GetParent(adapter, &IID_IDXGIFactory2, (void **)&factory);
+            hr = IDXGIFactory2_CreateSwapChainForComposition(factory, (IUnknown *)device, &swapchain_desc, NULL, &swapchain);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            IDXGIFactory2_Release(factory);
+            IDXGIAdapter_Release(adapter);
+            IDXGIDevice_Release(dxgi_device);
+            IDXGISwapChain1_GetBuffer(swapchain, 0, &IID_ID3D11Texture2D, (void **)&buffer);
+            ID3D11Device_CreateRenderTargetView(device, (ID3D11Resource *)buffer, NULL, &rtv);
+            ID3D11Device_GetImmediateContext(device, &context);
+            ID3D11DeviceContext_ClearRenderTargetView(context, rtv, green);
+            ID3D11DeviceContext_Release(context);
+            ID3D11RenderTargetView_Release(rtv);
+            ID3D11Texture2D_Release(buffer);
+            hr = IDXGISwapChain1_Present(swapchain, 0, 0);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            IDCompositionVisual2_SetContent(visual, (IUnknown *)swapchain);
+            IDXGISwapChain1_Release(swapchain);
+        }
+        IDCompositionTarget_SetRoot(target, (IDCompositionVisual *)visual);
+        commit_and_wait(desktop_device);
+        color = wait_screen_pixel(hwnd, RGB(0, 0xff, 0));
+        ok(color == RGB(0, 0xff, 0), "Got screen pixel %06lx.\n", color);
+
+        /* the window paints itself again, late: its class paints the background, and the composition is back after it */
+        pump_for(100);
+        InvalidateRect(hwnd, NULL, TRUE);
+        UpdateWindow(hwnd);
+        color = wait_screen_pixel(hwnd, RGB(0, 0xff, 0));
+        ok(color == RGB(0, 0xff, 0), "Got screen pixel %06lx after a late paint.\n", color);
+
+        IDCompositionVisual2_Release(visual);
+        IDCompositionTarget_Release(target);
+        IDCompositionDesktopDevice_Release(desktop_device);
+        DestroyWindow(hwnd);
+        winetest_pop_context();
+    }
+    ID3D11Device_Release(device);
+}
+
+static void test_dwm_alpha_gl(void)
+{
+    PIXELFORMATDESCRIPTOR pfd = {.nSize = sizeof(pfd), .nVersion = 1,
+            .dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER, .iPixelType = PFD_TYPE_RGBA,
+            .cColorBits = 32, .cAlphaBits = 8};
+    WNDCLASSW wc = {0};
+    HGLRC (WINAPI *pwglCreateContext)(HDC);
+    BOOL (WINAPI *pwglMakeCurrent)(HDC, HGLRC);
+    BOOL (WINAPI *pwglDeleteContext)(HGLRC);
+    void (WINAPI *pglClearColor)(float, float, float, float);
+    void (WINAPI *pglClear)(unsigned int);
+    HMODULE opengl32;
+    COLORREF color;
+    HGLRC ctx;
+    HWND hwnd;
+    int format;
+    HDC dc;
+
+    if (!(opengl32 = LoadLibraryW(L"opengl32.dll")))
+    {
+        skip("No opengl32.\n");
+        return;
+    }
+    /* a class that paints nothing itself: the GL content is all there is */
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"dwm_alpha_gl_class";
+    RegisterClassW(&wc);
+    pwglCreateContext = (void *)GetProcAddress(opengl32, "wglCreateContext");
+    pwglMakeCurrent = (void *)GetProcAddress(opengl32, "wglMakeCurrent");
+    pwglDeleteContext = (void *)GetProcAddress(opengl32, "wglDeleteContext");
+    pglClearColor = (void *)GetProcAddress(opengl32, "glClearColor");
+    pglClear = (void *)GetProcAddress(opengl32, "glClear");
+
+    hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP, L"dwm_alpha_gl_class", L"dwm_alpha_gl",
+            WS_POPUP | WS_VISIBLE, 300, 60, 160, 120, NULL, NULL, NULL, NULL);
+    ok(hwnd != NULL, "Failed to create window.\n");
+    SetPropW(hwnd, L"__wine_dwm_alpha", (HANDLE)1);
+    dc = GetDC(hwnd);
+    format = ChoosePixelFormat(dc, &pfd);
+    if (!format || !SetPixelFormat(dc, format, &pfd) || !(ctx = pwglCreateContext(dc)))
+    {
+        skip("No OpenGL context.\n");
+        goto done;
+    }
+    ok(pwglMakeCurrent(dc, ctx), "wglMakeCurrent failed.\n");
+    pglClearColor(0.0f, 1.0f, 0.0f, 1.0f);
+    pglClear(0x4000 /* GL_COLOR_BUFFER_BIT */);
+    SwapBuffers(dc);
+    pglClear(0x4000);
+    SwapBuffers(dc);
+    color = wait_screen_pixel(hwnd, RGB(0, 0xff, 0));
+    ok(color == RGB(0, 0xff, 0), "Got screen pixel %06lx.\n", color);
+    /* the window is not presented through GDI: its client surface keeps being copied to it */
+    ok(!GetPropW(hwnd, L"__wine_dcomp_gdi_present"), "The window is marked as presented through GDI.\n");
+    pwglMakeCurrent(NULL, NULL);
+    pwglDeleteContext(ctx);
+
+done:
+    ReleaseDC(hwnd, dc);
+    DestroyWindow(hwnd);
+    UnregisterClassW(L"dwm_alpha_gl_class", GetModuleHandleW(NULL));
+    FreeLibrary(opengl32);
+}
+
 /* IDCompositionVisualDebug and IDCompositionVisual3 are the visual itself; SetVisible(FALSE) and SetOpacity(0) take a visual
  * out of the picture, and the visual behind it shows. The Windows App SDK sets the backdrop of its popups this way. */
 static void test_visual3(void)
@@ -5260,6 +5475,8 @@ START_TEST(dcomp)
     test_cpu_composition_fast();
     test_gpu_scene();
     test_gpu_scene_layered();
+    test_dwm_alpha_gl();
+    test_dwm_alpha_toplevel();
     test_visual3();
     test_surface_partial_clear();
     test_shared_visual_portal();

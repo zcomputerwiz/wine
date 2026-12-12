@@ -320,6 +320,7 @@
 @ cdecl wined3d_swapchain_prepare_target_scene(ptr ptr)
 @ cdecl wined3d_swapchain_activate_target_scene(ptr)
 @ cdecl wined3d_swapchain_revoke_target_scene(ptr)
+@ cdecl wined3d_swapchain_repaint_gdi(ptr)
 @ cdecl wined3d_swapchain_get_dcomp_stats(ptr ptr)
 @ cdecl wined3d_dcomp_frame_create_from_pixels(ptr long long long long)
 @ cdecl wined3d_dcomp_frame_create_from_texture(ptr ptr ptr)

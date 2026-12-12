@@ -339,8 +339,9 @@ static ULONG STDMETHODCALLTYPE d3d11_swapchain_Release(IDXGISwapChain4 *iface)
     return refcount;
 }
 
-void dcomp_swapchain_repaint(HWND window)
+BOOL dcomp_swapchain_repaint(HWND window)
 {
+    BOOL gdi = FALSE;
     struct d3d11_swapchain *swapchain;
     IDXGISwapChain4 *iface;
     RECT empty = {0};
@@ -349,7 +350,7 @@ void dcomp_swapchain_repaint(HWND window)
     iface = GetPropW(window, L"__wine_dcomp_swapchain");
     if (iface) IDXGISwapChain4_AddRef(iface);
     ReleaseSRWLockShared(&dcomp_notification_lock);
-    if (!iface) return;
+    if (!iface) return FALSE;
     swapchain = d3d11_swapchain_from_IDXGISwapChain4(iface);
     TRACE("window %p, swapchain %p, target %p.\n", window, swapchain, swapchain->target_hwnd);
     AcquireSRWLockShared(&dcomp_binding_lock);
@@ -359,13 +360,17 @@ void dcomp_swapchain_repaint(HWND window)
          * the retained frames are drawn again, but only on the application's own thread: the device's immediate
          * context is not to be used from another thread (dxgi's composition window thread) while the application
          * uses it. */
+        /* A window whose composition is presented through GDI draws its kept last composition again (the
+         * application's own painting of the window covered it); it has no rendered offscreen surface to copy. */
         if (!NtUserCallHwnd(swapchain->target_hwnd, NtUserCallHwnd_PresentClientSurfaces)
+                && !(gdi = wined3d_swapchain_repaint_gdi(swapchain->wined3d_swapchain))
                 && !dcomp_window_on_helper_thread(window))
             wined3d_swapchain_present(swapchain->wined3d_swapchain, &empty, &empty,
                     swapchain->target_hwnd, 0, WINED3D_PRESENT_CLEAR_ONLY);
     }
     ReleaseSRWLockShared(&dcomp_binding_lock);
     IDXGISwapChain4_Release(iface);
+    return gdi;
 }
 
 /* IDXGIObject methods */

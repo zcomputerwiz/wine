@@ -889,8 +889,9 @@ static void test_dcomp_window( IGraphicsCaptureItemInterop *interop, IDirect3DDe
     static const float green[4] = {0.0f, 1.0f, 0.0f, 1.0f};
     __x_Windows_CGraphics_CDirectX_CDirect3D11_CIDirect3DDxgiInterfaceAccess *access;
     MONITORINFO monitor_info;
-    BOOL on_screen;
     HDC screen_dc;
+    COLORREF color;
+    int i;
     RECT bounds;
     IDirect3D11CaptureFramePoolStatics2 *statics2;
     IDirect3D11CaptureFramePool *pool;
@@ -958,12 +959,18 @@ static void test_dcomp_window( IGraphicsCaptureItemInterop *interop, IDirect3DDe
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     pump_messages( 500 );
 
-    /* the frames show what is on the screen: with desktop composition on X11 the window's content is not shown
-     * (BNPAD-31), so the screen has what is behind it */
+    /* the frames show what is on the screen, which is the window's content also with desktop composition on X11
+     * (BNPAD-31) */
     GetWindowRect( window, &bounds );
     screen_dc = GetDC( NULL );
-    on_screen = GetPixel( screen_dc, (bounds.left + bounds.right) / 2, (bounds.top + bounds.bottom) / 2 ) == RGB( 0, 0xff, 0 );
+    for (i = 0; i < 10; ++i)
+    {
+        color = GetPixel( screen_dc, (bounds.left + bounds.right) / 2, (bounds.top + bounds.bottom) / 2 );
+        if (color == RGB( 0, 0xff, 0 )) break;
+        pump_messages( 300 );
+    }
     ReleaseDC( NULL, screen_dc );
+    ok( color == RGB( 0, 0xff, 0 ), "got screen pixel %06lx.\n", color );
 
     hr = IGraphicsCaptureItemInterop_CreateForWindow( interop, window, &IID_IGraphicsCaptureItem, (void **)&item );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
@@ -984,7 +991,6 @@ static void test_dcomp_window( IGraphicsCaptureItemInterop *interop, IDirect3DDe
     {
         texture = frame_texture( frame );
         read_pixel( d3d11, texture, item_size.Width / 2, item_size.Height / 2, pixel );
-        todo_wine_if( !on_screen )
         ok( pixel[0] <= 1 && pixel[1] >= 0xfe && pixel[2] <= 1, "got %02x %02x %02x %02x.\n",
             pixel[0], pixel[1], pixel[2], pixel[3] );
         ID3D11Texture2D_Release( texture );
@@ -1019,7 +1025,6 @@ static void test_dcomp_window( IGraphicsCaptureItemInterop *interop, IDirect3DDe
         texture = frame_texture( frame );
         read_pixel( d3d11, texture, (bounds.left + bounds.right) / 2 - monitor_info.rcMonitor.left,
                     (bounds.top + bounds.bottom) / 2 - monitor_info.rcMonitor.top, pixel );
-        todo_wine_if( !on_screen )
         ok( pixel[0] <= 1 && pixel[1] >= 0xfe && pixel[2] <= 1, "got %02x %02x %02x %02x.\n",
             pixel[0], pixel[1], pixel[2], pixel[3] );
         ID3D11Texture2D_Release( texture );

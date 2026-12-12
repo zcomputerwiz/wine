@@ -29,6 +29,13 @@ static const WCHAR wine_dcomp_repaintingW[] =
 static const WCHAR wine_dcomp_unshapedW[] =
         {'_','_','w','i','n','e','_','d','c','o','m','p','_','u','n','s','h','a','p','e','d',0};
 #define WINE_DCOMP_UNSHAPED_PROP wine_dcomp_unshapedW
+/* Set by wined3d on a window whose composition is presented through GDI (a top-level target with per-pixel alpha,
+ * DwmAlpha), removed when it is presented another way. Its offscreen client surface, if it has one, was never rendered
+ * to: copying it to the window (win32u PresentClientSurfaces) would erase the GDI content, so the repaint draws the
+ * retained frames again instead (BNPAD-31). */
+static const WCHAR wine_dcomp_gdi_presentW[] =
+        {'_','_','w','i','n','e','_','d','c','o','m','p','_','g','d','i','_','p','r','e','s','e','n','t',0};
+#define WINE_DCOMP_GDI_PRESENT_PROP wine_dcomp_gdi_presentW
 
 /* The composition input sink (NtCreateCompositionInputSink) whose visual a window's target shows: dcomp sets it at Commit on the
  * window of its own process and removes it when no such visual is shown; win32u diverts that window's mouse input to the sink's
