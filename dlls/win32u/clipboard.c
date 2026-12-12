@@ -737,7 +737,8 @@ HANDLE WINAPI NtUserGetClipboardData( UINT format, struct get_clipboard_params *
             {
                 TRACE( "%s sending WM_RENDERFORMAT to %p\n", debugstr_format( format ), owner );
                 /* Windows waits 30 seconds for the owner, then fails with ERROR_TIMEOUT; whatever the owner
-                 * sets later stays for later readers */
+                 * sets later stays for later readers. send_message_timeout returns the owner's LRESULT, so a
+                 * timeout shows only in the last error */
                 RtlSetLastWin32Error( 0 );
                 send_message_timeout( owner, WM_RENDERFORMAT, format, 0, SMTO_NORMAL, 30000, FALSE );
                 if (RtlGetLastWin32Error() == ERROR_TIMEOUT)
