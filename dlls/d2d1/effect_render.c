@@ -20,8 +20,8 @@
 
 /* The output of an effect graph is computed on the CPU: bitmap inputs are read back, each effect works on premultiplied
  * floating-point pixels in image space (one unit per pixel), and the result is drawn as a bitmap. Supported: the 2D affine
- * transform (nearest and linear interpolation, soft and hard borders), the Gaussian blur and the shadow; a graph with any
- * other effect is not drawn. Behaviour measured on Windows 11 (WineExplorer tests/uwp/alpc/d2d-effects-probe.cpp): the
+ * transform (nearest and linear interpolation, soft and hard borders), the Gaussian blur, the shadow and the crop; a graph
+ * with any other effect is not drawn. Behaviour measured on Windows 11 (WineExplorer tests/uwp/alpc/d2d-effects-probe.cpp): the
  * image's origin goes to the target offset, less the image rectangle's top-left corner when one is given; a soft border
  * grows the bounds by the blur's reach; the shadow is the blurred alpha in the shadow colour (straight colour,
  * premultiplied by the blurred alpha). Windows blurs a downsampled copy, so its values differ slightly from the exact
@@ -89,6 +89,7 @@ static const float *d2d_cpu_image_texel(const struct d2d_cpu_image *image, int x
 
 static BOOL d2d_effect_render_image(struct d2d_device_context *context, ID2D1Image *image,
         struct d2d_cpu_image *out, unsigned int depth);
+static void d2d_effect_rect_set(D2D1_RECT_F *rect, float left, float top, float right, float bottom);
 
 /* Effect graphs are computed in pixels, bitmap inputs at their pixel size whatever their DPI. Transform matrices,
  * standard deviations, image rectangles and target offsets are in the context's units: DIPs, or pixels in
@@ -434,6 +435,88 @@ static BOOL d2d_effect_render_shadow(struct d2d_device_context *context, struct 
     return TRUE;
 }
 
+/* the crop rectangle in pixels: the property is in the context's units, unbounded by default */
+static BOOL d2d_effect_crop_rect(struct d2d_device_context *context, struct d2d_effect *effect, D2D1_RECT_F *rect,
+        UINT32 *border)
+{
+    D2D_VECTOR_4F value;
+    float sx, sy;
+
+    if (FAILED(ID2D1Effect_GetValue(&effect->ID2D1Effect_iface, D2D1_CROP_PROP_RECT, D2D1_PROPERTY_TYPE_UNKNOWN,
+            (BYTE *)&value, sizeof(value)))
+            || FAILED(ID2D1Effect_GetValue(&effect->ID2D1Effect_iface, D2D1_CROP_PROP_BORDER_MODE,
+            D2D1_PROPERTY_TYPE_UNKNOWN, (BYTE *)border, sizeof(*border))))
+        return FALSE;
+    d2d_effect_unit_scale(context, &sx, &sy);
+    d2d_effect_rect_set(rect, value.x * sx, value.y * sy, value.z * sx, value.w * sy);
+    return TRUE;
+}
+
+/* The input inside the crop rectangle. A soft border weights the pixels the rectangle's edges cut by the part of them
+ * inside; a hard one keeps the pixels whose centre is inside, whole. (Pixel-aligned rectangles, the common case, give
+ * the same result either way; the weighting of cut pixels is not checked against Windows.) */
+static BOOL d2d_effect_render_crop(struct d2d_device_context *context, struct d2d_effect *effect,
+        struct d2d_cpu_image *out, unsigned int depth)
+{
+    struct d2d_cpu_image in;
+    D2D1_RECT_F rect;
+    UINT32 border;
+    int left, top, right, bottom, x, y, c;
+    BOOL hard;
+
+    if (!d2d_effect_crop_rect(context, effect, &rect, &border)) return FALSE;
+    if (!d2d_effect_render_input(context, effect, 0, &in, depth)) return FALSE;
+    hard = border == D2D1_BORDER_MODE_HARD;
+
+    left = in.left;
+    top = in.top;
+    right = in.left + in.width;
+    bottom = in.top + in.height;
+    if (hard)
+    {
+        /* the pixels whose centre is inside */
+        if (rect.left > -INFINITY) left = max(left, (int)ceilf(rect.left - 0.5f));
+        if (rect.top > -INFINITY) top = max(top, (int)ceilf(rect.top - 0.5f));
+        if (rect.right < INFINITY) right = min(right, (int)ceilf(rect.right - 0.5f));
+        if (rect.bottom < INFINITY) bottom = min(bottom, (int)ceilf(rect.bottom - 0.5f));
+    }
+    else
+    {
+        if (rect.left > -INFINITY) left = max(left, (int)floorf(rect.left));
+        if (rect.top > -INFINITY) top = max(top, (int)floorf(rect.top));
+        if (rect.right < INFINITY) right = min(right, (int)ceilf(rect.right));
+        if (rect.bottom < INFINITY) bottom = min(bottom, (int)ceilf(rect.bottom));
+    }
+    if (!in.width || left >= right || top >= bottom)
+    {
+        d2d_cpu_image_cleanup(&in);
+        return d2d_cpu_image_init(out, 0, 0, 0, 0);
+    }
+    if (!d2d_cpu_image_init(out, left, top, right - left, bottom - top))
+    {
+        d2d_cpu_image_cleanup(&in);
+        return FALSE;
+    }
+    for (y = 0; y < out->height; ++y)
+    {
+        float cover_y = 1.0f;
+
+        if (!hard)
+            cover_y = fmaxf(0.0f, fminf(top + y + 1.0f, rect.bottom) - fmaxf(top + y, rect.top));
+        for (x = 0; x < out->width; ++x)
+        {
+            const float *src = d2d_cpu_image_texel(&in, left + x, top + y, FALSE);
+            float *dst = &out->pixels[((size_t)y * out->width + x) * 4], cover = cover_y;
+
+            if (!hard)
+                cover *= fmaxf(0.0f, fminf(left + x + 1.0f, rect.right) - fmaxf(left + x, rect.left));
+            for (c = 0; c < 4; ++c) dst[c] = src[c] * cover;
+        }
+    }
+    d2d_cpu_image_cleanup(&in);
+    return TRUE;
+}
+
 static BOOL d2d_effect_render_image(struct d2d_device_context *context, ID2D1Image *image,
         struct d2d_cpu_image *out, unsigned int depth)
 {
@@ -463,6 +546,8 @@ static BOOL d2d_effect_render_image(struct d2d_device_context *context, ID2D1Ima
         return d2d_effect_render_gaussian_blur(context, effect, out, depth);
     if (IsEqualGUID(&id, &CLSID_D2D1Shadow))
         return d2d_effect_render_shadow(context, effect, out, depth);
+    if (IsEqualGUID(&id, &CLSID_D2D1Crop))
+        return d2d_effect_render_crop(context, effect, out, depth);
     FIXME("Effect %s is not drawn.\n", debugstr_guid(&id));
     return FALSE;
 }
@@ -510,7 +595,7 @@ static BOOL d2d_effect_image_bounds(struct d2d_device_context *context, ID2D1Ima
             (BYTE *)&id, sizeof(id))))
         return FALSE;
     if (!IsEqualGUID(&id, &CLSID_D2D12DAffineTransform) && !IsEqualGUID(&id, &CLSID_D2D1GaussianBlur)
-            && !IsEqualGUID(&id, &CLSID_D2D1Shadow))
+            && !IsEqualGUID(&id, &CLSID_D2D1Shadow) && !IsEqualGUID(&id, &CLSID_D2D1Crop))
         return FALSE;
 
     if (!effect->input_count || !effect->inputs[0])
@@ -551,6 +636,26 @@ static BOOL d2d_effect_image_bounds(struct d2d_device_context *context, ID2D1Ima
         bounds->top = floorf(bounds->top);
         bounds->right = ceilf(bounds->right);
         bounds->bottom = ceilf(bounds->bottom);
+        if (!(bounds->left < bounds->right && bounds->top < bounds->bottom))
+            d2d_effect_rect_set(bounds, 0.0f, 0.0f, 0.0f, 0.0f);
+        return TRUE;
+    }
+
+    if (IsEqualGUID(&id, &CLSID_D2D1Crop))
+    {
+        /* the input's bounds within the rectangle, in whole pixels, as d2d_effect_render_crop computes them */
+        D2D1_RECT_F rect;
+
+        if (!d2d_effect_crop_rect(context, effect, &rect, &border)) return FALSE;
+        if (border == D2D1_BORDER_MODE_HARD)
+            d2d_effect_rect_set(&rect, ceilf(rect.left - 0.5f), ceilf(rect.top - 0.5f), ceilf(rect.right - 0.5f),
+                    ceilf(rect.bottom - 0.5f));
+        else
+            d2d_effect_rect_set(&rect, floorf(rect.left), floorf(rect.top), ceilf(rect.right), ceilf(rect.bottom));
+        bounds->left = fmaxf(in.left, rect.left);
+        bounds->top = fmaxf(in.top, rect.top);
+        bounds->right = fminf(in.right, rect.right);
+        bounds->bottom = fminf(in.bottom, rect.bottom);
         if (!(bounds->left < bounds->right && bounds->top < bounds->bottom))
             d2d_effect_rect_set(bounds, 0.0f, 0.0f, 0.0f, 0.0f);
         return TRUE;
