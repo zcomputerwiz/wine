@@ -195,7 +195,8 @@ static const GUID wic_factory_clsid = {0xcacaf262, 0x9370, 0x4615, {0xa1, 0x3b, 
 static const GUID wic_factory_iid = {0xec5ec8a9, 0xc395, 0x4314, {0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0xff, 0x70}};
 static const GUID wic_format_bgra32 = {0x6fddc324, 0x4e03, 0x4bfe, {0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0f}};
 
-/* a 32-bit DIB section of the image in a stream, decoded with WIC */
+/* a 32-bit bitmap of the image in a stream, decoded with WIC; not a DIB section, because the clipboard does not
+ * carry those to other processes */
 static HRESULT bitmap_from_stream( IStream *stream, HBITMAP *out )
 {
     IWICImagingFactory *factory;
@@ -203,9 +204,7 @@ static HRESULT bitmap_from_stream( IStream *stream, HBITMAP *out )
     IWICBitmapFrameDecode *frame = NULL;
     IWICFormatConverter *converter = NULL;
     IWICBitmapSource *source = NULL;
-    BITMAPINFO info = {{ sizeof(BITMAPINFOHEADER) }};
     UINT width, height;
-    HBITMAP bitmap;
     void *bits;
     HRESULT hr;
 
@@ -221,15 +220,16 @@ static HRESULT bitmap_from_stream( IStream *stream, HBITMAP *out )
                                                         WICBitmapPaletteTypeCustom ) ) &&
         SUCCEEDED( hr = IWICBitmapSource_GetSize( (source = (IWICBitmapSource *)converter), &width, &height ) ))
     {
-        info.bmiHeader.biWidth = width;
-        info.bmiHeader.biHeight = -(LONG)height;
-        info.bmiHeader.biPlanes = 1;
-        info.bmiHeader.biBitCount = 32;
-        info.bmiHeader.biCompression = BI_RGB;
-        if (!(bitmap = CreateDIBSection( NULL, &info, DIB_RGB_COLORS, &bits, NULL, 0 ))) hr = E_OUTOFMEMORY;
-        else if (FAILED( hr = IWICBitmapSource_CopyPixels( source, NULL, width * 4, width * height * 4, bits ) ))
-            DeleteObject( bitmap );
-        else *out = bitmap;
+        /* 32-bit rows are top-down BGRA, as CreateBitmap takes them */
+        if (!width || !height || (UINT64)width * height * 4 > MAXLONG) hr = WINCODEC_ERR_IMAGESIZEOUTOFRANGE;
+        else if (!(bits = malloc( (SIZE_T)width * height * 4 ))) hr = E_OUTOFMEMORY;
+        else
+        {
+            if (SUCCEEDED( hr = IWICBitmapSource_CopyPixels( source, NULL, width * 4, width * height * 4, bits ) ) &&
+                !(*out = CreateBitmap( width, height, 1, 32, bits )))
+                hr = E_OUTOFMEMORY;
+            free( bits );
+        }
     }
     if (converter) IWICFormatConverter_Release( converter );
     if (frame) IWICBitmapFrameDecode_Release( frame );

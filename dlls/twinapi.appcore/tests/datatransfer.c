@@ -18,6 +18,8 @@
 
 #include <stdarg.h>
 #include <stddef.h>
+#include <stdio.h>
+#include <string.h>
 
 #include "windef.h"
 #include "winbase.h"
@@ -853,6 +855,33 @@ static void check_dib( UINT format, const BYTE *data, SIZE_T size )
         data[size - 48], data[size - 47], data[size - 46], data[size - 45] );
 }
 
+/* another program reads CF_DIB: the bitmap has to cross processes (Snipping Tool's snip is pasted elsewhere) */
+static void read_dib_in_child(void)
+{
+    PROCESS_INFORMATION info;
+    STARTUPINFOA startup = { sizeof(startup) };
+    char cmdline[MAX_PATH + 32], **argv;
+
+    winetest_get_mainargs( &argv );
+    sprintf( cmdline, "\"%s\" datatransfer read_dib", argv[0] );
+    ok( CreateProcessA( NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &info ),
+        "CreateProcess failed, error %lu\n", GetLastError() );
+    winetest_wait_child_process( &info );
+    CloseHandle( info.hProcess );
+    CloseHandle( info.hThread );
+}
+
+static void child_read_dib(void)
+{
+    static BYTE buffer[4096];
+    DWORD elapsed, error;
+    SIZE_T size;
+
+    ok( read_format( CF_DIB, buffer, &size, &elapsed, &error ), "OpenClipboard failed\n" );
+    ok( size, "no CF_DIB, error %lu\n", error );
+    if (size) check_dib( CF_DIB, buffer, size );
+}
+
 /* what a program using OLE sees: the formats with their media, and PNG as a stream */
 struct ole_read
 {
@@ -940,6 +969,8 @@ static void test_delayed_render(void)
     ok( !png_provider->calls, "PNG provider called %ld times\n", png_provider->calls );
     ok( !bitmap->calls || broken( bitmap->calls == 1 ) /* msrdc */, "Bitmap provider called %ld times\n", bitmap->calls );
 
+    read_dib_in_child();
+    ok( bitmap->calls == 1, "Bitmap provider called %ld times\n", bitmap->calls );
     ok( read_format( CF_DIB, buffer, &size, &elapsed, &error ), "OpenClipboard failed\n" );
     check_dib( CF_DIB, buffer, size );
     ok( bitmap->calls == 1, "Bitmap provider called %ld times\n", bitmap->calls );
@@ -1074,6 +1105,13 @@ static void test_delayed_render(void)
 START_TEST(datatransfer)
 {
     HRESULT hr;
+    char **argv;
+
+    if (winetest_get_mainargs( &argv ) >= 3 && !strcmp( argv[2], "read_dib" ))
+    {
+        child_read_dib();
+        return;
+    }
 
     hr = RoInitialize( RO_INIT_MULTITHREADED );
     ok( hr == S_OK, "RoInitialize failed, hr %#lx\n", hr );
