@@ -15188,6 +15188,24 @@ static void test_effect_crop(BOOL d3d11)
         {{-1.0f,  -1.0f, 20.0f, 20.0f}, {0.0f,  0.0f,  16.0f, 16.0f}},
         {{-5.0f,  -5.0f, -1.0f, -1.0f}, {0.0f,  0.0f,  0.0f,  0.0f}},
     };
+    static const struct crop_pixel_test
+    {
+        D2D_VECTOR_4F crop_rect;
+        BOOL hard;
+        D2D_RECT_F bounds;
+        struct { unsigned int x, y, blue; } pixels[7];
+    }
+    crop_pixel_tests[] =
+    {
+        {{2.5f, 2.5f, 6.5f, 6.5f}, FALSE, {3.0f, 3.0f, 7.0f, 7.0f},
+                {{2, 2, 0x00}, {2, 3, 0x00}, {3, 3, 0xff}, {6, 3, 0x80}, {3, 6, 0x80}, {6, 6, 0x40}, {7, 7, 0x00}}},
+        {{2.5f, 2.5f, 6.5f, 6.5f}, TRUE, {3.0f, 3.0f, 7.0f, 7.0f},
+                {{2, 2, 0x00}, {2, 3, 0x00}, {3, 3, 0xff}, {6, 3, 0xff}, {3, 6, 0xff}, {6, 6, 0xff}, {7, 6, 0x00}}},
+        {{2.25f, 2.75f, 6.25f, 6.75f}, FALSE, {2.0f, 3.0f, 6.0f, 7.0f},
+                {{2, 2, 0x00}, {2, 3, 0xbf}, {2, 6, 0x8f}, {5, 6, 0xbf}, {5, 5, 0xff}, {6, 3, 0x00}, {5, 7, 0x00}}},
+        {{1.6f, 1.4f, 3.4f, 3.6f}, FALSE, {2.0f, 1.0f, 3.0f, 4.0f},
+                {{2, 0, 0x00}, {2, 1, 0x99}, {2, 2, 0xff}, {2, 3, 0x99}, {1, 2, 0x00}, {3, 2, 0x00}, {2, 4, 0x00}}},
+    };
     memset(image, 0xff, sizeof(image));
 
     if (!init_test_context(&ctx, d3d11))
@@ -15249,9 +15267,7 @@ static void test_effect_crop(BOOL d3d11)
 
         set_rect(&output_bounds, -1.0f, -1.0f, -1.0f, -1.0f);
         hr = ID2D1DeviceContext_GetImageLocalBounds(context, output, &output_bounds);
-        todo_wine
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-        todo_wine
         ok(compare_rect(&output_bounds, test->bounds.left, test->bounds.top, test->bounds.right, test->bounds.bottom, 0),
                 "Got unexpected output bounds {%.8e, %.8e, %.8e, %.8e}, expected {%.8e, %.8e, %.8e, %.8e}.\n",
                 output_bounds.left, output_bounds.top, output_bounds.right, output_bounds.bottom,
@@ -15261,6 +15277,61 @@ static void test_effect_crop(BOOL d3d11)
         ID2D1Bitmap1_Release(bitmap);
         winetest_pop_context();
     }
+
+    /* Fractional rectangles: each edge is rounded to the nearest pixel edge (halves up); a soft border weights the
+     * pixels the rectangle cuts by the part inside it. An opaque white input is drawn on black; the blue channel is
+     * checked. */
+    bitmap_desc.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    bitmap_desc.pixelFormat.alphaMode = D2D1_ALPHA_MODE_IGNORE;
+    bitmap_desc.dpiX = 96.0f;
+    bitmap_desc.dpiY = 96.0f;
+    bitmap_desc.bitmapOptions = D2D1_BITMAP_OPTIONS_NONE;
+    bitmap_desc.colorContext = NULL;
+    set_size_u(&input_size, 16, 16);
+    hr = ID2D1DeviceContext_CreateBitmap(context, input_size, image, sizeof(*image) * 16, &bitmap_desc, &bitmap);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ID2D1Effect_SetInput(effect, 0, (ID2D1Image *)bitmap, FALSE);
+    for (i = 0; i < ARRAY_SIZE(crop_pixel_tests); ++i)
+    {
+        const struct crop_pixel_test *test = &crop_pixel_tests[i];
+        struct resource_readback rb;
+        unsigned int j;
+
+        winetest_push_context("Pixel test %u", i);
+        v = test->hard ? D2D1_BORDER_MODE_HARD : D2D1_BORDER_MODE_SOFT;
+        hr = ID2D1Effect_SetValue(effect, D2D1_CROP_PROP_BORDER_MODE, D2D1_PROPERTY_TYPE_ENUM, (const BYTE *)&v,
+                sizeof(v));
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        hr = ID2D1Effect_SetValue(effect, D2D1_CROP_PROP_RECT, D2D1_PROPERTY_TYPE_VECTOR4,
+                (const BYTE *)&test->crop_rect, sizeof(test->crop_rect));
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ID2D1Effect_GetOutput(effect, &output);
+
+        set_rect(&output_bounds, -1.0f, -1.0f, -1.0f, -1.0f);
+        hr = ID2D1DeviceContext_GetImageLocalBounds(context, output, &output_bounds);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ok(compare_rect(&output_bounds, test->bounds.left, test->bounds.top, test->bounds.right, test->bounds.bottom, 0),
+                "Got unexpected output bounds {%.8e, %.8e, %.8e, %.8e}.\n",
+                output_bounds.left, output_bounds.top, output_bounds.right, output_bounds.bottom);
+
+        ID2D1DeviceContext_BeginDraw(context);
+        ID2D1DeviceContext_Clear(context, 0);
+        ID2D1DeviceContext_DrawImage(context, output, NULL, NULL, 0, 0);
+        hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        get_surface_readback(&ctx, &rb);
+        for (j = 0; j < ARRAY_SIZE(test->pixels); ++j)
+        {
+            DWORD blue = get_readback_colour(&rb, test->pixels[j].x, test->pixels[j].y) & 0xff;
+
+            ok(abs((int)blue - (int)test->pixels[j].blue) <= 1, "Got %#lx at (%u,%u), expected %#x.\n", blue,
+                    test->pixels[j].x, test->pixels[j].y, test->pixels[j].blue);
+        }
+        release_resource_readback(&rb);
+        ID2D1Image_Release(output);
+        winetest_pop_context();
+    }
+    ID2D1Bitmap1_Release(bitmap);
 
     ID2D1Effect_Release(effect);
     release_test_context(&ctx);

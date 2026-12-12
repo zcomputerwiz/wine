@@ -452,9 +452,9 @@ static BOOL d2d_effect_crop_rect(struct d2d_device_context *context, struct d2d_
     return TRUE;
 }
 
-/* The input inside the crop rectangle. A soft border weights the pixels the rectangle's edges cut by the part of them
- * inside; a hard one keeps the pixels whose centre is inside, whole. (Pixel-aligned rectangles, the common case, give
- * the same result either way; the weighting of cut pixels is not checked against Windows.) */
+/* The input inside the crop rectangle, each edge rounded to the nearest pixel edge (halves up). A soft border also
+ * weights the pixels the rectangle's edges cut by the part of them inside; a hard one keeps them whole. Matches what
+ * Windows draws (WARP) for whole, half and quarter pixel rectangles. */
 static BOOL d2d_effect_render_crop(struct d2d_device_context *context, struct d2d_effect *effect,
         struct d2d_cpu_image *out, unsigned int depth)
 {
@@ -472,21 +472,11 @@ static BOOL d2d_effect_render_crop(struct d2d_device_context *context, struct d2
     top = in.top;
     right = in.left + in.width;
     bottom = in.top + in.height;
-    if (hard)
-    {
-        /* the pixels whose centre is inside */
-        if (rect.left > -INFINITY) left = max(left, (int)ceilf(rect.left - 0.5f));
-        if (rect.top > -INFINITY) top = max(top, (int)ceilf(rect.top - 0.5f));
-        if (rect.right < INFINITY) right = min(right, (int)ceilf(rect.right - 0.5f));
-        if (rect.bottom < INFINITY) bottom = min(bottom, (int)ceilf(rect.bottom - 0.5f));
-    }
-    else
-    {
-        if (rect.left > -INFINITY) left = max(left, (int)floorf(rect.left));
-        if (rect.top > -INFINITY) top = max(top, (int)floorf(rect.top));
-        if (rect.right < INFINITY) right = min(right, (int)ceilf(rect.right));
-        if (rect.bottom < INFINITY) bottom = min(bottom, (int)ceilf(rect.bottom));
-    }
+    /* each edge rounded to the nearest pixel edge, halves up */
+    if (rect.left > -INFINITY) left = max(left, (int)floorf(rect.left + 0.5f));
+    if (rect.top > -INFINITY) top = max(top, (int)floorf(rect.top + 0.5f));
+    if (rect.right < INFINITY) right = min(right, (int)floorf(rect.right + 0.5f));
+    if (rect.bottom < INFINITY) bottom = min(bottom, (int)floorf(rect.bottom + 0.5f));
     if (!in.width || left >= right || top >= bottom)
     {
         d2d_cpu_image_cleanup(&in);
@@ -643,15 +633,12 @@ static BOOL d2d_effect_image_bounds(struct d2d_device_context *context, ID2D1Ima
 
     if (IsEqualGUID(&id, &CLSID_D2D1Crop))
     {
-        /* the input's bounds within the rectangle, in whole pixels, as d2d_effect_render_crop computes them */
+        /* the input's bounds within the rectangle rounded to whole pixels, as d2d_effect_render_crop draws them */
         D2D1_RECT_F rect;
 
         if (!d2d_effect_crop_rect(context, effect, &rect, &border)) return FALSE;
-        if (border == D2D1_BORDER_MODE_HARD)
-            d2d_effect_rect_set(&rect, ceilf(rect.left - 0.5f), ceilf(rect.top - 0.5f), ceilf(rect.right - 0.5f),
-                    ceilf(rect.bottom - 0.5f));
-        else
-            d2d_effect_rect_set(&rect, floorf(rect.left), floorf(rect.top), ceilf(rect.right), ceilf(rect.bottom));
+        d2d_effect_rect_set(&rect, floorf(rect.left + 0.5f), floorf(rect.top + 0.5f), floorf(rect.right + 0.5f),
+                floorf(rect.bottom + 0.5f));
         bounds->left = fmaxf(in.left, rect.left);
         bounds->top = fmaxf(in.top, rect.top);
         bounds->right = fminf(in.right, rect.right);
