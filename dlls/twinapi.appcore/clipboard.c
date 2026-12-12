@@ -1,4 +1,5 @@
-/* Windows.ApplicationModel.DataTransfer.Clipboard, on the Win32 clipboard (text and HTML)
+/* Windows.ApplicationModel.DataTransfer.Clipboard, on the OLE clipboard (clipboard_render.c), or on the Win32 clipboard
+ * (text and HTML) on threads without OLE
  *
  * Copyright 2026 WineExplorer contributors
  *
@@ -19,6 +20,7 @@
 
 #include "private.h"
 #include "winuser.h"
+#include "ole2.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
 
@@ -82,12 +84,65 @@ static HRESULT view_get_string( IDataPackageView *view, const WCHAR *format, HST
     return hr;
 }
 
-/* the clipboard becomes the text and the HTML of the package */
+static DWORD ole_tls = TLS_OUT_OF_INDEXES;
+
+static BOOL WINAPI init_ole_tls( INIT_ONCE *once, void *param, void **context )
+{
+    ole_tls = TlsAlloc();
+    return TRUE;
+}
+
+/* OLE on this thread, for the clipboard's data object. Only a single-threaded apartment can own an OLE clipboard;
+ * Windows refuses the Clipboard elsewhere, and other threads keep the immediate text and HTML below. */
+static BOOL thread_has_ole(void)
+{
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    APTTYPEQUALIFIER qualifier;
+    APTTYPE type;
+
+    if (FAILED( CoGetApartmentType( &type, &qualifier ) ) || (type != APTTYPE_STA && type != APTTYPE_MAINSTA))
+        return FALSE;
+    InitOnceExecuteOnce( &once, init_ole_tls, NULL, NULL );
+    if (ole_tls == TLS_OUT_OF_INDEXES) return FALSE;
+    if (TlsGetValue( ole_tls )) return TRUE;
+    if (FAILED( OleInitialize( NULL ) )) return FALSE;
+    TlsSetValue( ole_tls, (void *)1 );   /* kept for the life of the thread */
+    return TRUE;
+}
+
+/* the clipboard becomes the package, rendered when a program asks for a format */
+static HRESULT clipboard_set_ole( struct data_store *store )
+{
+    IDataObject *object;
+    HRESULT hr;
+    int i;
+
+    if (FAILED( hr = clipboard_data_object_create( store, &object ) )) return hr;
+    for (i = 0; i < 50; i++)
+    {
+        if ((hr = OleSetClipboard( object )) != CLIPBRD_E_CANT_OPEN) break;
+        Sleep( 10 );
+    }
+    IDataObject_Release( object );
+    return hr;
+}
+
+/* the clipboard becomes the package; on a thread without OLE, its text and its HTML */
 static HRESULT clipboard_set( IDataPackageView *view )
 {
     HSTRING text = NULL, html = NULL;
     HGLOBAL text_mem = NULL, html_mem = NULL;
+    struct data_store *store;
     HRESULT hr = S_OK;
+
+    if ((store = data_package_view_store( view )))
+    {
+        if (thread_has_ole()) hr = clipboard_set_ole( store );
+        else hr = S_FALSE;
+        data_store_release( store );
+        if (hr != S_FALSE) return hr;
+        hr = S_OK;
+    }
 
     if (view)
     {
@@ -320,10 +375,18 @@ static HRESULT WINAPI statics_SetContent( IClipboardStatics *iface, IDataPackage
     return hr;
 }
 
+/* the formats not rendered yet are rendered now, providers included, so they stay when the program exits */
 static HRESULT WINAPI statics_Flush( IClipboardStatics *iface )
 {
+    HRESULT hr;
+
     TRACE( "iface %p.\n", iface );
-    return S_OK;
+
+    if (!thread_has_ole()) return S_OK;
+    clipboard_render_flush( TRUE );
+    hr = OleFlushClipboard();
+    clipboard_render_flush( FALSE );
+    return hr;
 }
 
 static HRESULT WINAPI statics_Clear( IClipboardStatics *iface )

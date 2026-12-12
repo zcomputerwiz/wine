@@ -29,8 +29,11 @@
 #define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_Foundation_Collections
 #include "windows.foundation.h"
+#define WIDL_using_Windows_Storage_Streams
 #define WIDL_using_Windows_ApplicationModel_DataTransfer
 #include "windows.applicationmodel.datatransfer.h"
+#include "ole2.h"
+#include "shcore.h"
 #include "initguid.h"
 #include "weakreference.h"
 
@@ -478,6 +481,596 @@ static void test_ClipboardContentOptions(void)
     IClipboardContentOptions_Release( options );
 }
 
+/* ---- delayed rendering: a provider is called when another thread or program asks for its format ---- */
+
+/* a 4x3 PNG: pixel (x, y) is blue 10x, green 50y, red 200, alpha 255 */
+static const BYTE test_png[] =
+{
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x03, 0x08, 0x06, 0x00, 0x00, 0x00, 0xb4, 0xf4, 0xae,
+    0xc6, 0x00, 0x00, 0x00, 0x01, 0x73, 0x52, 0x47, 0x42, 0x00, 0xae, 0xce, 0x1c, 0xe9, 0x00, 0x00,
+    0x00, 0x04, 0x67, 0x41, 0x4d, 0x41, 0x00, 0x00, 0xb1, 0x8f, 0x0b, 0xfc, 0x61, 0x05, 0x00, 0x00,
+    0x00, 0x09, 0x70, 0x48, 0x59, 0x73, 0x00, 0x00, 0x0e, 0xc3, 0x00, 0x00, 0x0e, 0xc3, 0x01, 0xc7,
+    0x6f, 0xa8, 0x64, 0x00, 0x00, 0x00, 0x2e, 0x49, 0x44, 0x41, 0x54, 0x18, 0x57, 0x15, 0xc8, 0xb1,
+    0x11, 0x00, 0x30, 0x08, 0xc4, 0xb0, 0xaf, 0xa9, 0xa9, 0x19, 0x82, 0x99, 0x18, 0xd6, 0x5b, 0x39,
+    0x17, 0x95, 0x0a, 0x89, 0xa4, 0x24, 0x2d, 0x19, 0xc3, 0x46, 0xb6, 0x64, 0x5b, 0xf6, 0xc7, 0x45,
+    0xae, 0xe4, 0x5a, 0x6e, 0x7c, 0x4d, 0xed, 0x18, 0x61, 0x46, 0x06, 0x21, 0x7b, 0x00, 0x00, 0x00,
+    0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+};
+
+static const GUID iid_data_provider_handler = {0xe7ecd720, 0xf2f4, 0x4a2d, {0x92, 0x0e, 0x17, 0x0a, 0x2f, 0x48, 0x2a, 0x27}};
+static const GUID iid_random_access_stream = {0x905a0fe1, 0xbc53, 0x11df, {0x8c, 0x49, 0x00, 0x1e, 0x4f, 0xc6, 0x86, 0xda}};
+static const GUID iid_stream_reference_statics = {0x857309dc, 0x3fbf, 0x4e7d, {0x98, 0x6f, 0xef, 0x3b, 0x1a, 0x07, 0xa9, 0x64}};
+static const GUID iid_agile_object = {0x94ea2b94, 0xe9cc, 0x49e0, {0xc0, 0xff, 0xee, 0x64, 0xca, 0x8f, 0x5b, 0x90}};
+
+/* an InMemoryRandomAccessStream holding the PNG, at its start */
+static IRandomAccessStream *png_stream(void)
+{
+    IRandomAccessStream *stream = NULL;
+    IActivationFactory *factory;
+    IInspectable *inspectable;
+    LARGE_INTEGER zero = {{ 0 }};
+    IStream *com_stream;
+    ULONG written;
+    HRESULT hr;
+
+    factory = get_factory( L"Windows.Storage.Streams.InMemoryRandomAccessStream", &IID_IActivationFactory );
+    if (!factory) return NULL;
+    hr = IActivationFactory_ActivateInstance( factory, &inspectable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IActivationFactory_Release( factory );
+    IInspectable_QueryInterface( inspectable, &iid_random_access_stream, (void **)&stream );
+    IInspectable_Release( inspectable );
+    hr = CreateStreamOverRandomAccessStream( (IUnknown *)stream, &IID_IStream, (void **)&com_stream );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IStream_Write( com_stream, test_png, sizeof(test_png), &written );
+    ok( hr == S_OK && written == sizeof(test_png), "got hr %#lx, %lu written.\n", hr, written );
+    IStream_Seek( com_stream, zero, STREAM_SEEK_SET, NULL );
+    IStream_Release( com_stream );
+    return stream;
+}
+
+static IRandomAccessStreamReference *png_reference(void)
+{
+    IRandomAccessStreamReferenceStatics *statics;
+    IRandomAccessStreamReference *reference = NULL;
+    IRandomAccessStream *stream;
+    HSTRING str;
+    HRESULT hr;
+
+    str = hstr( L"Windows.Storage.Streams.RandomAccessStreamReference" );
+    hr = RoGetActivationFactory( str, &iid_stream_reference_statics, (void **)&statics );
+    WindowsDeleteString( str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED( hr )) return NULL;
+    stream = png_stream();
+    hr = IRandomAccessStreamReferenceStatics_CreateFromStream( statics, stream, &reference );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IRandomAccessStream_Release( stream );
+    IRandomAccessStreamReferenceStatics_Release( statics );
+    return reference;
+}
+
+/* how a provider answers: with a stream reference, with the stream itself, with the stream half a second later
+ * through a deferral, or with a deferral it never completes */
+enum provide { PROVIDE_REFERENCE, PROVIDE_STREAM, PROVIDE_LATE, PROVIDE_NEVER };
+
+struct provider
+{
+    IDataProviderHandler IDataProviderHandler_iface;
+    LONG ref;
+    enum provide how;
+    LONG calls;
+    DWORD thread;   /* of the last call */
+    IDataProviderDeferral *kept;
+};
+
+static inline struct provider *impl_from_IDataProviderHandler( IDataProviderHandler *iface )
+{
+    return CONTAINING_RECORD( iface, struct provider, IDataProviderHandler_iface );
+}
+
+static HRESULT WINAPI provider_QueryInterface( IDataProviderHandler *iface, REFIID iid, void **out )
+{
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &iid_agile_object ) ||
+        IsEqualGUID( iid, &iid_data_provider_handler ))
+    {
+        IDataProviderHandler_AddRef( iface );
+        *out = iface;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI provider_AddRef( IDataProviderHandler *iface )
+{
+    return InterlockedIncrement( &impl_from_IDataProviderHandler( iface )->ref );
+}
+
+static ULONG WINAPI provider_Release( IDataProviderHandler *iface )
+{
+    return InterlockedDecrement( &impl_from_IDataProviderHandler( iface )->ref );
+}
+
+struct late_args
+{
+    IDataProviderRequest *request;
+    IDataProviderDeferral *deferral;
+};
+
+static DWORD WINAPI late_thread( void *arg )
+{
+    struct late_args *args = arg;
+    IRandomAccessStream *stream;
+    HRESULT hr;
+
+    RoInitialize( RO_INIT_MULTITHREADED );
+    Sleep( 500 );
+    stream = png_stream();
+    hr = IDataProviderRequest_SetData( args->request, (IInspectable *)stream );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IRandomAccessStream_Release( stream );
+    hr = IDataProviderDeferral_Complete( args->deferral );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IDataProviderDeferral_Release( args->deferral );
+    IDataProviderRequest_Release( args->request );
+    free( args );
+    RoUninitialize();
+    return 0;
+}
+
+static HRESULT WINAPI provider_Invoke( IDataProviderHandler *iface, IDataProviderRequest *request )
+{
+    struct provider *impl = impl_from_IDataProviderHandler( iface );
+    IDataProviderDeferral *deferral;
+    struct late_args *args;
+    IInspectable *data;
+    DateTime deadline;
+    FILETIME now;
+    HSTRING id;
+    HRESULT hr;
+
+    InterlockedIncrement( &impl->calls );
+    impl->thread = GetCurrentThreadId();
+
+    hr = IDataProviderRequest_get_FormatId( request, &id );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsDeleteString( id );
+    /* Windows gives six minutes, though the program asking gives up after 30 seconds */
+    hr = IDataProviderRequest_get_Deadline( request, &deadline );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    GetSystemTimeAsFileTime( &now );
+    deadline.UniversalTime -= (ULONGLONG)now.dwHighDateTime << 32 | now.dwLowDateTime;
+    ok( deadline.UniversalTime > 3500 * (INT64)1000000 && deadline.UniversalTime <= 3600 * (INT64)1000000,
+        "deadline in %I64d\n", deadline.UniversalTime );
+
+    switch (impl->how)
+    {
+    case PROVIDE_REFERENCE:
+    case PROVIDE_STREAM:
+        data = impl->how == PROVIDE_STREAM ? (IInspectable *)png_stream() : (IInspectable *)png_reference();
+        hr = IDataProviderRequest_SetData( request, data );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        if (data) IInspectable_Release( data );
+        break;
+    case PROVIDE_LATE:
+        hr = IDataProviderRequest_GetDeferral( request, &deferral );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        args = malloc( sizeof(*args) );
+        args->request = request;
+        IDataProviderRequest_AddRef( request );
+        args->deferral = deferral;
+        CloseHandle( CreateThread( NULL, 0, late_thread, args, 0, NULL ) );
+        break;
+    case PROVIDE_NEVER:
+        hr = IDataProviderRequest_GetDeferral( request, &impl->kept );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        break;
+    }
+    return S_OK;
+}
+
+static const IDataProviderHandlerVtbl provider_vtbl =
+{
+    provider_QueryInterface,
+    provider_AddRef,
+    provider_Release,
+    provider_Invoke,
+};
+
+/* a new provider for each case: a clipboard that an owner left behind may release its provider much later */
+static struct provider *new_provider( enum provide how )
+{
+    static struct provider providers[16];
+    static unsigned int used;
+    struct provider *provider = &providers[used++ % ARRAY_SIZE(providers)];
+
+    memset( provider, 0, sizeof(*provider) );
+    provider->IDataProviderHandler_iface.lpVtbl = &provider_vtbl;
+    provider->ref = 1;
+    provider->how = how;
+    return provider;
+}
+
+/* the program that copies: a single-threaded apartment that puts a package on the clipboard, pumps its messages until
+ * it is told to stop (after DELAY ms without pumping), maybe flushes, and exits */
+struct owner
+{
+    struct provider *bitmap, *png;   /* the providers of Bitmap and PNG, if any */
+    BOOL text, flush;
+    DWORD delay;
+    HANDLE ready, stop, thread;
+    DWORD thread_id;
+    HRESULT hr;
+};
+
+static DWORD WINAPI owner_thread( void *arg )
+{
+    struct owner *owner = arg;
+    IClipboardStatics *statics;
+    IActivationFactory *factory;
+    IInspectable *inspectable;
+    IDataPackage *package;
+    HSTRING str;
+    HRESULT hr;
+    MSG msg;
+
+    RoInitialize( RO_INIT_SINGLETHREADED );
+    str = hstr( RuntimeClass_Windows_ApplicationModel_DataTransfer_Clipboard );
+    owner->hr = RoGetActivationFactory( str, &IID_IClipboardStatics, (void **)&statics );
+    WindowsDeleteString( str );
+    if (FAILED( owner->hr ))
+    {
+        SetEvent( owner->ready );
+        RoUninitialize();
+        return 0;
+    }
+
+    factory = get_factory( RuntimeClass_Windows_ApplicationModel_DataTransfer_DataPackage, &IID_IActivationFactory );
+    IActivationFactory_ActivateInstance( factory, &inspectable );
+    IInspectable_QueryInterface( inspectable, &IID_IDataPackage, (void **)&package );
+    IInspectable_Release( inspectable );
+    IActivationFactory_Release( factory );
+    if (owner->text)
+    {
+        str = hstr( L"owner text" );
+        hr = IDataPackage_SetText( package, str );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        WindowsDeleteString( str );
+    }
+    if (owner->bitmap)
+    {
+        str = hstr( L"Bitmap" );
+        hr = IDataPackage_SetDataProvider( package, str, &owner->bitmap->IDataProviderHandler_iface );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        WindowsDeleteString( str );
+    }
+    if (owner->png)
+    {
+        str = hstr( L"PNG" );
+        hr = IDataPackage_SetDataProvider( package, str, &owner->png->IDataProviderHandler_iface );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        WindowsDeleteString( str );
+    }
+    owner->hr = IClipboardStatics_SetContent( statics, package );
+    IDataPackage_Release( package );
+    SetEvent( owner->ready );
+
+    if (owner->delay) Sleep( owner->delay );
+    while (MsgWaitForMultipleObjects( 1, &owner->stop, FALSE, INFINITE, QS_ALLINPUT ) != WAIT_OBJECT_0)
+        while (PeekMessageW( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
+    if (owner->flush)
+    {
+        hr = IClipboardStatics_Flush( statics );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+    }
+    IClipboardStatics_Release( statics );
+    RoUninitialize();
+    return 0;
+}
+
+static BOOL start_owner( struct owner *owner )
+{
+    owner->ready = CreateEventW( NULL, FALSE, FALSE, NULL );
+    owner->stop = CreateEventW( NULL, FALSE, FALSE, NULL );
+    owner->thread = CreateThread( NULL, 0, owner_thread, owner, 0, &owner->thread_id );
+    ok( !WaitForSingleObject( owner->ready, 10000 ), "the owner did not start\n" );
+    ok( owner->hr == S_OK, "SetContent: got hr %#lx.\n", owner->hr );
+    return owner->hr == S_OK;
+}
+
+static void stop_owner( struct owner *owner )
+{
+    SetEvent( owner->stop );
+    ok( !WaitForSingleObject( owner->thread, 40000 ), "the owner did not exit\n" );
+    CloseHandle( owner->thread );
+    CloseHandle( owner->ready );
+    CloseHandle( owner->stop );
+}
+
+/* The readers retry OpenClipboard: on Windows hosts with WSLg, msrdc.exe asks for each new delayed format at once and
+ * keeps the clipboard open while it waits, up to 30 seconds. It asks for the bitmap formats, so a Bitmap provider may
+ * have been called before a reader here asks. */
+static BOOL open_clipboard_patiently(void)
+{
+    DWORD start = GetTickCount();
+
+    while (!OpenClipboard( NULL ))
+    {
+        if (GetLastError() != ERROR_ACCESS_DENIED || GetTickCount() - start > 40000) return FALSE;
+        Sleep( 50 );
+    }
+    return TRUE;
+}
+
+/* asks for a format with GetClipboardData; *size is that of the data (0 for none) */
+static BOOL read_format( UINT format, BYTE *buffer, SIZE_T *size, DWORD *elapsed, DWORD *error )
+{
+    HANDLE data;
+    DWORD start;
+    BYTE *ptr;
+
+    *size = 0;
+    memset( buffer, 0, sizeof(WCHAR) );
+    if (!open_clipboard_patiently()) return FALSE;
+    start = GetTickCount();
+    SetLastError( 0xdeadbeef );
+    data = GetClipboardData( format );
+    *error = GetLastError();
+    *elapsed = GetTickCount() - start;
+    if (data && format == CF_BITMAP)
+    {
+        BITMAP bm;
+        *size = GetObjectW( data, sizeof(bm), &bm ) ? sizeof(bm) : 0;
+        memcpy( buffer, &bm, *size );
+    }
+    else if (data && (ptr = GlobalLock( data )))
+    {
+        *size = min( GlobalSize( data ), 4096 );
+        memcpy( buffer, ptr, *size );
+        GlobalUnlock( data );
+    }
+    CloseClipboard();
+    return TRUE;
+}
+
+static void check_dib( UINT format, const BYTE *data, SIZE_T size )
+{
+    const BITMAPINFOHEADER *header = (const BITMAPINFOHEADER *)data;
+    static const BYTE top_right[] = { 30, 0, 200, 255 }, bottom_left[] = { 0, 100, 200, 255 };
+
+    ok( size >= sizeof(*header) + 48, "%04x: size %Iu\n", format, size );
+    if (size < sizeof(*header) + 48) return;
+    ok( header->biSize == (format == CF_DIBV5 ? sizeof(BITMAPV5HEADER) : sizeof(BITMAPINFOHEADER)),
+        "%04x: header size %lu\n", format, header->biSize );
+    ok( header->biWidth == 4 && header->biHeight == 3 && header->biBitCount == 32, "%04x: %ldx%ld, %u bpp\n",
+        format, header->biWidth, header->biHeight, header->biBitCount );
+    /* bottom-up: the bits end with the top row */
+    ok( !memcmp( data + size - 4, top_right, 4 ), "%04x: top right pixel %02x %02x %02x %02x\n", format,
+        data[size - 4], data[size - 3], data[size - 2], data[size - 1] );
+    ok( !memcmp( data + size - 48, bottom_left, 4 ), "%04x: bottom left pixel %02x %02x %02x %02x\n", format,
+        data[size - 48], data[size - 47], data[size - 46], data[size - 45] );
+}
+
+/* what a program using OLE sees: the formats with their media, and PNG as a stream */
+struct ole_read
+{
+    DWORD bitmap_tymed, png_tymed;
+    SIZE_T png_size;
+    BYTE png_start[8];
+    HRESULT hr;
+};
+
+static DWORD WINAPI ole_reader_thread( void *arg )
+{
+    struct ole_read *read = arg;
+    UINT png = RegisterClipboardFormatW( L"PNG" );
+    FORMATETC format = { png, NULL, DVASPECT_CONTENT, -1, TYMED_ISTREAM };
+    IEnumFORMATETC *formats;
+    IDataObject *object;
+    STGMEDIUM medium;
+    STATSTG stat;
+    LARGE_INTEGER zero = {{ 0 }};
+    ULONG got;
+
+    OleInitialize( NULL );
+    if (FAILED( read->hr = OleGetClipboard( &object ) ))
+    {
+        OleUninitialize();
+        return 0;
+    }
+    if (SUCCEEDED( IDataObject_EnumFormatEtc( object, DATADIR_GET, &formats ) ))
+    {
+        FORMATETC each;
+        while (IEnumFORMATETC_Next( formats, 1, &each, NULL ) == S_OK)
+        {
+            if (each.cfFormat == CF_BITMAP) read->bitmap_tymed = each.tymed;
+            if (each.cfFormat == png) read->png_tymed = each.tymed;
+        }
+        IEnumFORMATETC_Release( formats );
+    }
+    if (SUCCEEDED( read->hr = IDataObject_GetData( object, &format, &medium ) ))
+    {
+        ok( medium.tymed == TYMED_ISTREAM, "got tymed %#lx\n", medium.tymed );
+        if (medium.tymed == TYMED_ISTREAM)
+        {
+            IStream_Stat( medium.pstm, &stat, STATFLAG_NONAME );
+            read->png_size = stat.cbSize.QuadPart;
+            IStream_Seek( medium.pstm, zero, STREAM_SEEK_SET, NULL );
+            IStream_Read( medium.pstm, read->png_start, sizeof(read->png_start), &got );
+        }
+        ReleaseStgMedium( &medium );
+    }
+    IDataObject_Release( object );
+    OleUninitialize();
+    return 0;
+}
+
+static void test_delayed_render(void)
+{
+    UINT png = RegisterClipboardFormatW( L"PNG" );
+    struct provider *bitmap, *png_provider;
+    struct owner owner;
+    struct ole_read ole;
+    static BYTE buffer[4096];
+    DWORD elapsed, error;
+    SIZE_T size;
+    HANDLE thread;
+    LONG calls;
+
+    /* Bitmap and PNG offered before any provider runs; each runs once, on another thread, when asked */
+    bitmap = new_provider( PROVIDE_REFERENCE );
+    png_provider = new_provider( PROVIDE_STREAM );
+    memset( &owner, 0, sizeof(owner) );
+    owner.bitmap = bitmap;
+    owner.png = png_provider;
+    owner.text = TRUE;
+    if (!start_owner( &owner ))
+    {
+        win_skip( "no Clipboard in a single-threaded apartment\n" );
+        stop_owner( &owner );
+        return;
+    }
+    ok( IsClipboardFormatAvailable( CF_BITMAP ), "no CF_BITMAP\n" );
+    ok( IsClipboardFormatAvailable( CF_DIB ), "no CF_DIB\n" );
+    ok( IsClipboardFormatAvailable( CF_DIBV5 ), "no CF_DIBV5\n" );
+    ok( IsClipboardFormatAvailable( png ), "no PNG\n" );
+    ok( IsClipboardFormatAvailable( CF_UNICODETEXT ), "no text\n" );
+    ok( !png_provider->calls, "PNG provider called %ld times\n", png_provider->calls );
+    ok( !bitmap->calls || broken( bitmap->calls == 1 ) /* msrdc */, "Bitmap provider called %ld times\n", bitmap->calls );
+
+    ok( read_format( CF_DIB, buffer, &size, &elapsed, &error ), "OpenClipboard failed\n" );
+    check_dib( CF_DIB, buffer, size );
+    ok( bitmap->calls == 1, "Bitmap provider called %ld times\n", bitmap->calls );
+    ok( bitmap->thread != owner.thread_id && bitmap->thread != GetCurrentThreadId(), "called on thread %04lx\n",
+        bitmap->thread );
+    read_format( CF_DIBV5, buffer, &size, &elapsed, &error );
+    check_dib( CF_DIBV5, buffer, size );
+    read_format( CF_BITMAP, buffer, &size, &elapsed, &error );
+    ok( size == sizeof(BITMAP) && ((BITMAP *)buffer)->bmWidth == 4 && ((BITMAP *)buffer)->bmHeight == 3,
+        "got CF_BITMAP size %Iu\n", size );
+    ok( bitmap->calls == 1, "Bitmap provider called %ld times\n", bitmap->calls );
+
+    read_format( png, buffer, &size, &elapsed, &error );
+    ok( size == sizeof(test_png) && !memcmp( buffer, test_png, size ), "got PNG size %Iu\n", size );
+    ok( png_provider->calls == 1, "PNG provider called %ld times\n", png_provider->calls );
+    read_format( CF_UNICODETEXT, buffer, &size, &elapsed, &error );
+    ok( size >= sizeof(L"owner text") && !wcscmp( (WCHAR *)buffer, L"owner text" ), "got text %s\n",
+        debugstr_w( (WCHAR *)buffer ) );
+
+    memset( &ole, 0, sizeof(ole) );
+    thread = CreateThread( NULL, 0, ole_reader_thread, &ole, 0, NULL );
+    ok( !WaitForSingleObject( thread, 40000 ), "the OLE reader did not finish\n" );
+    CloseHandle( thread );
+    ok( ole.hr == S_OK, "got hr %#lx\n", ole.hr );
+    ok( ole.bitmap_tymed == TYMED_GDI, "CF_BITMAP tymed %#lx\n", ole.bitmap_tymed );
+    ok( ole.png_tymed == TYMED_ISTREAM, "PNG tymed %#lx\n", ole.png_tymed );
+    ok( ole.png_size == sizeof(test_png) && !memcmp( ole.png_start, test_png, sizeof(ole.png_start) ),
+        "OLE PNG size %Iu\n", ole.png_size );
+    ok( png_provider->calls == 1, "PNG provider called %ld times\n", png_provider->calls );
+    stop_owner( &owner );
+
+    /* PNG is the bytes of a stream; a stream reference gives nothing */
+    png_provider = new_provider( PROVIDE_REFERENCE );
+    memset( &owner, 0, sizeof(owner) );
+    owner.png = png_provider;
+    if (start_owner( &owner ))
+    {
+        read_format( png, buffer, &size, &elapsed, &error );
+        ok( !size, "got PNG size %Iu\n", size );
+        ok( png_provider->calls == 1, "PNG provider called %ld times\n", png_provider->calls );
+    }
+    stop_owner( &owner );
+
+    /* a deferral completed later; an owner that pumps only after a second */
+    png_provider = new_provider( PROVIDE_LATE );
+    memset( &owner, 0, sizeof(owner) );
+    owner.png = png_provider;
+    owner.delay = 1000;
+    if (start_owner( &owner ))
+    {
+        read_format( png, buffer, &size, &elapsed, &error );
+        ok( size == sizeof(test_png), "got PNG size %Iu\n", size );
+        ok( elapsed >= 1200 && elapsed < 10000, "took %lu ms\n", elapsed );
+    }
+    stop_owner( &owner );
+
+    /* another program takes the clipboard: the provider is not called, and it is released */
+    png_provider = new_provider( PROVIDE_STREAM );
+    memset( &owner, 0, sizeof(owner) );
+    owner.png = png_provider;
+    if (start_owner( &owner ))
+    {
+        ok( png_provider->ref > 1, "provider ref %ld\n", png_provider->ref );
+        ok( open_clipboard_patiently(), "OpenClipboard failed\n" );
+        ok( EmptyClipboard(), "EmptyClipboard failed, error %lu\n", GetLastError() );
+        CloseClipboard();
+        for (elapsed = 0; png_provider->ref > 1 && elapsed < 2000; elapsed += 50) Sleep( 50 );
+        ok( png_provider->ref == 1, "provider ref %ld\n", png_provider->ref );
+        ok( !png_provider->calls, "PNG provider called %ld times\n", png_provider->calls );
+    }
+    stop_owner( &owner );
+
+    /* the owner exits without Flush: a provider not called yet is not called now, and every format is gone, the text
+     * given up front too */
+    png_provider = new_provider( PROVIDE_STREAM );
+    memset( &owner, 0, sizeof(owner) );
+    owner.png = png_provider;
+    owner.text = TRUE;
+    if (start_owner( &owner ))
+    {
+        stop_owner( &owner );
+        ok( !png_provider->calls, "PNG provider called %ld times\n", png_provider->calls );
+        read_format( png, buffer, &size, &elapsed, &error );
+        ok( !size, "got PNG size %Iu\n", size );
+        read_format( CF_UNICODETEXT, buffer, &size, &elapsed, &error );
+        ok( !size, "got text %s\n", debugstr_w( (WCHAR *)buffer ) );
+    }
+    else stop_owner( &owner );
+
+    /* Flush calls the provider on the owner's own thread, and the data stays after it exits */
+    png_provider = new_provider( PROVIDE_STREAM );
+    memset( &owner, 0, sizeof(owner) );
+    owner.png = png_provider;
+    owner.flush = TRUE;
+    if (start_owner( &owner ))
+    {
+        stop_owner( &owner );
+        ok( png_provider->calls == 1, "PNG provider called %ld times\n", png_provider->calls );
+        ok( png_provider->thread == owner.thread_id, "called on thread %04lx, owner %04lx\n", png_provider->thread,
+            owner.thread_id );
+        read_format( png, buffer, &size, &elapsed, &error );
+        ok( size == sizeof(test_png) && !memcmp( buffer, test_png, size ), "got PNG size %Iu\n", size );
+    }
+    else stop_owner( &owner );
+
+    /* a deferral never completed: the program asking gives up after 30 seconds */
+    if (!winetest_interactive)
+    {
+        skip( "a deferral never completed: takes over 30 seconds, interactive only\n" );
+        return;
+    }
+    png_provider = new_provider( PROVIDE_NEVER );
+    memset( &owner, 0, sizeof(owner) );
+    owner.png = png_provider;
+    if (start_owner( &owner ))
+    {
+        read_format( png, buffer, &size, &elapsed, &error );
+        ok( !size, "got PNG size %Iu\n", size );
+        ok( error == ERROR_TIMEOUT, "got error %lu\n", error );
+        ok( elapsed >= 29000 && elapsed < 35000, "took %lu ms\n", elapsed );
+        calls = png_provider->calls;
+        ok( calls == 1, "PNG provider called %ld times\n", calls );
+        if (png_provider->kept)
+        {
+            IDataProviderDeferral_Complete( png_provider->kept );
+            IDataProviderDeferral_Release( png_provider->kept );
+        }
+    }
+    stop_owner( &owner );
+}
+
 START_TEST(datatransfer)
 {
     HRESULT hr;
@@ -490,6 +1083,7 @@ START_TEST(datatransfer)
     test_DataPackage();
     test_Clipboard();
     test_ClipboardContentOptions();
+    test_delayed_render();
 
     RoUninitialize();
 }

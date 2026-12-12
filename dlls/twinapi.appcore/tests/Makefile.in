@@ -1,5 +1,5 @@
 TESTDLL = twinapi.appcore.dll
-IMPORTS = combase advapi32 user32
+IMPORTS = combase advapi32 user32 ole32 gdi32 shcore
 
 SOURCES = \
 	activities.c \

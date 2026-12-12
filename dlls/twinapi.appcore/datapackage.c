@@ -222,6 +222,26 @@ static void format_copy_clear( struct format *copy )
     if (copy->object) IUnknown_Release( copy->object );
 }
 
+/* for the clipboard: the format FORMAT_ID of a store, S_FALSE if it has none. The string and the object are the
+ * caller's; for a delayed renderer *provider is set and *object is its handler. */
+HRESULT data_store_lookup( struct data_store *store, const WCHAR *format_id, HSTRING *string, IUnknown **object,
+                           BOOL *provider )
+{
+    struct format copy;
+    HRESULT hr;
+
+    *string = NULL;
+    *object = NULL;
+    *provider = FALSE;
+    hr = store_get_const( store, format_id, &copy );
+    if (hr == HRESULT_FROM_WIN32( ERROR_NOT_FOUND )) return S_FALSE;
+    if (FAILED( hr )) return hr;
+    *string = copy.string;
+    *object = copy.object;
+    *provider = copy.kind == FORMAT_PROVIDER;
+    return S_OK;
+}
+
 /* ---- the event args of OperationCompleted ---- */
 
 struct operation_args
@@ -540,7 +560,7 @@ static HRESULT WINAPI package_SetData( IDataPackage *iface, HSTRING format_id, I
 
 static HRESULT WINAPI package_SetDataProvider( IDataPackage *iface, HSTRING format_id, IDataProviderHandler *handler )
 {
-    FIXME( "iface %p, format_id %s, handler %p: kept, never called.\n", iface, debugstr_hstring( format_id ), handler );
+    TRACE( "iface %p, format_id %s, handler %p.\n", iface, debugstr_hstring( format_id ), handler );
     return store_set( impl_from_IDataPackage( iface )->store, format_id, FORMAT_PROVIDER, NULL, (IUnknown *)handler );
 }
 
@@ -577,8 +597,9 @@ static HRESULT WINAPI package_SetRtf( IDataPackage *iface, HSTRING value )
 
 static HRESULT WINAPI package_SetBitmap( IDataPackage *iface, IRandomAccessStreamReference *value )
 {
-    FIXME( "iface %p, value %p stub!\n", iface, value );
-    return E_NOTIMPL;
+    TRACE( "iface %p, value %p.\n", iface, value );
+    if (!value) return E_POINTER;
+    return store_set_const( impl_from_IDataPackage( iface )->store, DATA_FORMAT_BITMAP, NULL, (IUnknown *)value );
 }
 
 static HRESULT WINAPI package_SetStorageItemsReadOnly( IDataPackage *iface, IIterable_IStorageItem *value )
@@ -1157,6 +1178,17 @@ HRESULT data_package_view_create( struct data_store *store, IDataPackageView **o
     data_store_addref( store );
     *out = &impl->IDataPackageView_iface;
     return S_OK;
+}
+
+/* the store behind a view of ours, referenced; NULL for any other object */
+struct data_store *data_package_view_store( IDataPackageView *view )
+{
+    struct data_store *store;
+
+    if (!view || view->lpVtbl != &view_vtbl) return NULL;
+    store = impl_from_IDataPackageView( view )->store;
+    data_store_addref( store );
+    return store;
 }
 
 /* ---- the activation factory ---- */

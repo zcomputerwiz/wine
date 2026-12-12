@@ -30,6 +30,7 @@
 #include "appnotify.h"
 #include "activation.h"
 #include "shlobj.h"
+#include "objidl.h"
 #include "wine/list.h"
 #include "weakref.h"
 
@@ -278,6 +279,13 @@ void data_store_addref( struct data_store *store );
 void data_store_release( struct data_store *store );
 HRESULT data_store_set_string( struct data_store *store, const WCHAR *format, const WCHAR *value );
 HRESULT data_package_view_create( struct data_store *store, IDataPackageView **out );
+struct data_store *data_package_view_store( IDataPackageView *view );
+HRESULT data_store_lookup( struct data_store *store, const WCHAR *format_id, HSTRING *string, IUnknown **object,
+                           BOOL *provider );
+
+/* clipboard_render.c: the clipboard's data object over a store (OLE delayed rendering), and Clipboard.Flush */
+HRESULT clipboard_data_object_create( struct data_store *store, IDataObject **out );
+void clipboard_render_flush( BOOL start );
 
 /* datapackage_props.c: DataPackagePropertySet and its view */
 HRESULT data_props_create( IDataPackagePropertySet **out );
