@@ -73,6 +73,10 @@ namespace Windows.UI.Core {
     runtimeclass SystemNavigationManager;
 }
 
+namespace Windows.UI.Input {
+    runtimeclass PointerPoint;
+}
+
 namespace Windows.UI.Text {
     runtimeclass FontWeights;
 }

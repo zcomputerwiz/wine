@@ -74,6 +74,8 @@ struct core_window
     BOOL island;                /* the hidden window of a XAML Islands thread */
     BOOL visible, active, closed, input_enabled, shown;
     CoreWindowFlowDirection flow_direction;
+    ICoreCursor *cursor;        /* PointerCursor: an arrow until set; NULL once set to none */
+    BOOL cursor_set;
     struct list handlers[EVENT_COUNT];
 };
 
@@ -1042,6 +1044,7 @@ static ULONG WINAPI window_Release( ICoreWindow *iface )
             else PostMessageW( impl->hwnd, WM_CLOSE, 0, 0 );
         }
         for (i = 0; i < EVENT_COUNT; i++) ui_handler_clear( &impl->handlers[i] );
+        if (impl->cursor) ICoreCursor_Release( impl->cursor );
         ICoreDispatcher_Release( impl->dispatcher );
         DeleteCriticalSection( &impl->cs );
         free( impl );
@@ -1129,16 +1132,50 @@ static HRESULT WINAPI window_put_IsInputEnabled( ICoreWindow *iface, boolean val
     return S_OK;
 }
 
+/* PointerCursor: an arrow cursor until the program sets one, as on Windows (programs read it back to restore it).
+ * The cursor is kept; FIXME: the pointer's shape over the window does not follow it. */
 static HRESULT WINAPI window_get_PointerCursor( ICoreWindow *iface, ICoreCursor **value )
 {
-    FIXME( "iface %p, value %p stub!\n", iface, value );
-    *value = NULL;
-    return S_OK;
+    struct core_window *impl = impl_from_ICoreWindow( iface );
+    ICoreCursorFactory *factory;
+    ICoreCursor *arrow;
+    HRESULT hr = S_OK;
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+
+    if (!value) return E_POINTER;
+    EnterCriticalSection( &impl->cs );
+    if (!impl->cursor && !impl->cursor_set)
+    {
+        LeaveCriticalSection( &impl->cs );
+        if (FAILED(hr = IActivationFactory_QueryInterface( corecursor_factory, &IID_ICoreCursorFactory, (void **)&factory )))
+            return hr;
+        hr = ICoreCursorFactory_CreateCursor( factory, CoreCursorType_Arrow, 0, &arrow );
+        ICoreCursorFactory_Release( factory );
+        if (FAILED(hr)) return hr;
+        EnterCriticalSection( &impl->cs );
+        if (!impl->cursor && !impl->cursor_set) impl->cursor = arrow;
+        else ICoreCursor_Release( arrow );
+    }
+    if ((*value = impl->cursor)) ICoreCursor_AddRef( *value );
+    LeaveCriticalSection( &impl->cs );
+    return hr;
 }
 
 static HRESULT WINAPI window_put_PointerCursor( ICoreWindow *iface, ICoreCursor *value )
 {
-    FIXME( "iface %p, value %p stub!\n", iface, value );
+    struct core_window *impl = impl_from_ICoreWindow( iface );
+    ICoreCursor *old;
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+
+    if (value) ICoreCursor_AddRef( value );
+    EnterCriticalSection( &impl->cs );
+    old = impl->cursor;
+    impl->cursor = value;
+    impl->cursor_set = TRUE;
+    LeaveCriticalSection( &impl->cs );
+    if (old) ICoreCursor_Release( old );
     return S_OK;
 }
 

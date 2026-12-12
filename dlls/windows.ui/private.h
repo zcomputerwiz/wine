@@ -88,6 +88,7 @@ extern IActivationFactory *uiviewsettings_factory;
 extern IActivationFactory *inputpane_factory;
 extern IActivationFactory *corewindow_factory;
 extern IActivationFactory *corecursor_factory;
+extern IActivationFactory *pointer_point_factory;
 extern IActivationFactory *systemnavigation_factory;
 extern IActivationFactory *fontweights_factory;
 extern IActivationFactory *systemnavigation_factory;
@@ -113,6 +114,7 @@ struct ui_pointer_state
     BOOL horizontal_wheel;
     PointerUpdateKind update_kind;
     VirtualKeyModifiers modifiers;
+    BOOL pen, touch;            /* the device; a mouse when neither */
 };
 extern IPointerEventArgs *ui_pointer_args_create( const struct ui_pointer_state *state );
 extern BOOL ui_pointer_args_handled( IPointerEventArgs *args );
