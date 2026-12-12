@@ -16,6 +16,7 @@ SOURCES = \
 	async_value.c \
 	boxed_string.c \
 	clipboard.c \
+	clipboard_options.c \
 	classes.idl \
 	client_device_information.c \
 	core_application.c \
@@ -45,4 +46,5 @@ SOURCES = \
 	user.c \
 	user_activities.c \
 	user_activity.c \
-	view_mode_preferences.c
+	view_mode_preferences.c \
+	weakref.c

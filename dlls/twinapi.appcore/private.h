@@ -31,6 +31,7 @@
 #include "activation.h"
 #include "shlobj.h"
 #include "wine/list.h"
+#include "weakref.h"
 
 #define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_UI
@@ -250,6 +251,7 @@ HRESULT async_action_completed( HRESULT hr, IAsyncAction **out );
 
 /* Windows.ApplicationModel.DataTransfer */
 extern IActivationFactory *clipboard_factory;
+extern IActivationFactory *clipboard_content_options_factory;
 extern IActivationFactory *data_package_factory;
 extern IActivationFactory *html_format_helper_factory;
 extern IActivationFactory *standard_data_formats_factory;
