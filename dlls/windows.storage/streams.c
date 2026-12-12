@@ -1000,18 +1000,27 @@ static HRESULT WINAPI memory_stream_output_WriteAsync( IOutputStream *iface, IBu
     return async_operation_uint32_uint32_create( (IUnknown *)iface, (IUnknown *)buffer, memory_stream_output_async, operation );
 }
 
+/* the data is in memory already: a flush completes at once with TRUE */
+static HRESULT memory_stream_output_flush( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async )
+{
+    result->vt = VT_UI1;
+    result->bVal = TRUE;
+    return S_OK;
+}
+
 static HRESULT WINAPI memory_stream_output_FlushAsync( IOutputStream *iface, IAsyncOperation_boolean **operation )
 {
     struct memory_stream *impl = impl_from_IOutputStream( iface );
 
-    FIXME( "iface %p, operation %p stub!\n", iface, operation );
+    TRACE( "iface %p, operation %p.\n", iface, operation );
 
+    if (!operation) return E_POINTER;
     *operation = NULL;
 
     if (impl->closed)
         return RO_E_CLOSED;
 
-    return E_NOTIMPL;
+    return async_operation_boolean_create( (IUnknown *)iface, NULL, memory_stream_output_flush, operation );
 }
 
 static const struct IOutputStreamVtbl memory_stream_output_vtbl =

@@ -993,9 +993,9 @@ static void test_CreateStreamOverRandomAccessStream(void)
     ok(hr == S_OK, "Got hr %#lx.\n", hr);
     ok(ras_size == 4, "Got size %I64u.\n", ras_size);
 
-    /* Commit flushes the stream (Wine's InMemoryRandomAccessStream has no FlushAsync) */
+    /* Commit flushes the stream */
     hr = IStream_Commit(stream, STGC_DEFAULT);
-    todo_wine ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
 
     clone = NULL;
     hr = IStream_Clone(stream, &clone);

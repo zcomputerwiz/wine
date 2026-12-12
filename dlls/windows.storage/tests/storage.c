@@ -1124,6 +1124,9 @@ static void test_StorageFolder(void)
 DEFINE_ASYNC_COMPLETED_HANDLER( async_typed_stream_completed_handler, \
         IAsyncOperationCompletedHandler_IRandomAccessStreamWithContentType, IAsyncOperation_IRandomAccessStreamWithContentType )
 
+DEFINE_ASYNC_COMPLETED_HANDLER( async_boolean_completed_handler, \
+        IAsyncOperationCompletedHandler_boolean, IAsyncOperation_boolean )
+
 /* a reference to a stream opens to that stream's data, from its start */
 static void test_RandomAccessStreamReference_stream(void)
 {
@@ -1137,6 +1140,8 @@ static void test_RandomAccessStreamReference_stream(void)
     IRandomAccessStream *stream, *opened;
     IOutputStream *output_stream;
     IBufferFactory *buffer_factory;
+    IAsyncOperation_boolean *flush;
+    boolean flushed;
     IBuffer *buffer;
     HSTRING content_type;
     UINT64 value64;
@@ -1158,6 +1163,18 @@ static void test_RandomAccessStreamReference_stream(void)
     memcpy( buffer_get_data( buffer ), "hello", 5 );
     IRandomAccessStream_QueryInterface( stream, &IID_IOutputStream, (void **)&output_stream );
     output_stream_write( output_stream, buffer, 5 );
+    /* a flush completes with TRUE (Snipping Tool flushes the stream it encodes its snip into) */
+    hr = IOutputStream_FlushAsync( output_stream, &flush );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        await_IAsyncOperation_boolean( flush, 5000 );
+        check_async_info( flush, Completed, S_OK );
+        flushed = FALSE;
+        hr = IAsyncOperation_boolean_GetResults( flush, &flushed );
+        ok( hr == S_OK && flushed == TRUE, "got hr %#lx, flushed %d.\n", hr, flushed );
+        IAsyncOperation_boolean_Release( flush );
+    }
     IOutputStream_Release( output_stream );
     IBuffer_Release( buffer );
 
