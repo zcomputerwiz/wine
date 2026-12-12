@@ -1107,6 +1107,88 @@ static void test_StorageFolder(void)
     RemoveDirectoryW( dir_path );
 }
 
+DEFINE_ASYNC_COMPLETED_HANDLER( async_typed_stream_completed_handler, \
+        IAsyncOperationCompletedHandler_IRandomAccessStreamWithContentType, IAsyncOperation_IRandomAccessStreamWithContentType )
+
+/* a reference to a stream opens to that stream's data, from its start */
+static void test_RandomAccessStreamReference_stream(void)
+{
+    IAsyncOperation_IRandomAccessStreamWithContentType *operation;
+    IRandomAccessStreamReferenceStatics *statics;
+    IRandomAccessStreamWithContentType *typed;
+    IRandomAccessStreamReference *reference;
+    IContentTypeProvider *provider;
+    IActivationFactory *factory;
+    IInspectable *inspectable;
+    IRandomAccessStream *stream, *opened;
+    IOutputStream *output_stream;
+    IBufferFactory *buffer_factory;
+    IBuffer *buffer;
+    HSTRING content_type;
+    UINT64 value64;
+    HRESULT hr;
+
+    if (FAILED(get_activation_factory( L"Windows.Storage.Streams.InMemoryRandomAccessStream", &factory ))) return;
+    hr = IActivationFactory_ActivateInstance( factory, &inspectable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IActivationFactory_Release( factory );
+    IInspectable_QueryInterface( inspectable, &IID_IRandomAccessStream, (void **)&stream );
+    IInspectable_Release( inspectable );
+
+    if (FAILED(get_activation_factory( L"Windows.Storage.Streams.Buffer", &factory ))) return;
+    IActivationFactory_QueryInterface( factory, &IID_IBufferFactory, (void **)&buffer_factory );
+    IActivationFactory_Release( factory );
+    hr = IBufferFactory_Create( buffer_factory, 5, &buffer );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IBufferFactory_Release( buffer_factory );
+    memcpy( buffer_get_data( buffer ), "hello", 5 );
+    IRandomAccessStream_QueryInterface( stream, &IID_IOutputStream, (void **)&output_stream );
+    output_stream_write( output_stream, buffer, 5 );
+    IOutputStream_Release( output_stream );
+    IBuffer_Release( buffer );
+
+    if (FAILED(get_activation_factory( L"Windows.Storage.Streams.RandomAccessStreamReference", &factory ))) return;
+    IActivationFactory_QueryInterface( factory, &IID_IRandomAccessStreamReferenceStatics, (void **)&statics );
+    IActivationFactory_Release( factory );
+    hr = IRandomAccessStreamReferenceStatics_CreateFromStream( statics, stream, &reference );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IRandomAccessStreamReferenceStatics_Release( statics );
+    if (FAILED(hr))
+    {
+        IRandomAccessStream_Release( stream );
+        return;
+    }
+    check_interface( reference, &IID_IAgileObject, FALSE );
+
+    hr = IRandomAccessStreamReference_OpenReadAsync( reference, &operation );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    await_IAsyncOperation_IRandomAccessStreamWithContentType( operation, 5000 );
+    check_async_info( operation, Completed, S_OK );
+    hr = IAsyncOperation_IRandomAccessStreamWithContentType_GetResults( operation, &typed );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IAsyncOperation_IRandomAccessStreamWithContentType_Release( operation );
+
+    hr = IRandomAccessStreamWithContentType_QueryInterface( typed, &IID_IRandomAccessStream, (void **)&opened );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IRandomAccessStream_get_Size( opened, &value64 );
+    ok( hr == S_OK && value64 == 5, "got hr %#lx, size %I64u.\n", hr, value64 );
+    hr = IRandomAccessStream_get_Position( opened, &value64 );
+    ok( hr == S_OK && !value64, "got hr %#lx, position %I64u.\n", hr, value64 );
+    hr = IRandomAccessStreamWithContentType_QueryInterface( typed, &IID_IContentTypeProvider, (void **)&provider );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IContentTypeProvider_get_ContentType( provider, &content_type );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( !WindowsGetStringLen( content_type ), "got content type %s\n",
+        debugstr_w( WindowsGetStringRawBuffer( content_type, NULL ) ) );
+    WindowsDeleteString( content_type );
+    IContentTypeProvider_Release( provider );
+    IRandomAccessStream_Release( opened );
+    IRandomAccessStreamWithContentType_Release( typed );
+
+    IRandomAccessStreamReference_Release( reference );
+    IRandomAccessStream_Release( stream );
+}
+
 START_TEST(storage)
 {
     HRESULT hr;
@@ -1116,6 +1198,7 @@ START_TEST(storage)
 
     test_RandomAccessStreamReference();
     test_InMemoryRandomAccessStream();
+    test_RandomAccessStreamReference_stream();
     test_StorageFolder();
 
     RoUninitialize();
