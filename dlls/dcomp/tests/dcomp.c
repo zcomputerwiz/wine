@@ -2026,9 +2026,9 @@ static void test_surface_snapshots(void)
     render_surface_color(d3d11_device, surface, 0.0f, 1.0f, 0.0f);
     commit_and_wait(desktop_device);
     expect_rendered_color(hwnd, 50, 50, RGB(0, 0xff, 0));
-    /* Wine: the first repaint after the first composition shows the window's own paint instead (BNPAD-16); a Commit
-     * shows the scene again, and later repaints keep it */
-    todo_wine expect_kept_color(hwnd, 50, 50, RGB(0, 0xff, 0));
+    /* the first repaint after the first composition shows the scene: the repaint presents the retained frames from
+     * dxgi's own thread too (BINT-15; it showed the window's own paint before, BNPAD-16) */
+    expect_kept_color(hwnd, 50, 50, RGB(0, 0xff, 0));
     commit_and_wait(desktop_device);
     expect_rendered_color(hwnd, 50, 50, RGB(0, 0xff, 0));
     /* a whole-surface draw goes to the surface's own texture: the shown frame is a copy */
@@ -2925,8 +2925,9 @@ static void test_plain_toplevel(void)
     color = plain_popup_color(device, TRUE, "plain_first_surface");
     ok(color == RGB(0, 0xff, 0), "Got screen pixel %06lx for the first popup.\n", color);
     color = plain_popup_color(device, FALSE, "plain_second_swapchain");
-    /* black in 11 of 12 runs, green in the rest: a race, so flaky and not todo (a todo that passes is a failure); a plain ok() once BINT-15 is fixed */
-    flaky_wine ok(color == RGB(0, 0xff, 0), "Got screen pixel %06lx for the second popup on the same device.\n", color);
+    /* The first present can land before the window's client window is exposed and its content is lost; the repaint the
+     * expose asks for presents the scene again (BINT-15), the application never presents a second time here. */
+    ok(color == RGB(0, 0xff, 0), "Got screen pixel %06lx for the second popup on the same device.\n", color);
     ID3D11Device_Release(device);
 
     /* the same two popups, each on a device of its own, or a swap chain first, are shown */

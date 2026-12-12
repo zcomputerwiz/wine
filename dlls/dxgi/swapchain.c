@@ -357,16 +357,28 @@ BOOL dcomp_swapchain_repaint(HWND window)
     if (swapchain->target_hwnd && GetPropW(swapchain->target_hwnd, WINE_DCOMP_REPAINT_SINK_PROP) == window)
     {
         /* The last frame of an offscreen target is kept: copying it to the window again needs no renderer. Otherwise
-         * the retained frames are drawn again, but only on the application's own thread: the device's immediate
-         * context is not to be used from another thread (dxgi's composition window thread) while the application
-         * uses it. */
+         * the retained frames are drawn again, on whatever thread the repaint arrives on, dxgi's own included: the
+         * present is a clear-only present, which takes the wined3d mutex and hands the composition to the command
+         * stream, and touches nothing of the device's immediate context or of the swapchain's Present state
+         * (present_lock, the present history). Commit makes the same call on the application's thread. Lock order
+         * is that of Present and Commit: dcomp_binding_lock, then the wined3d mutex. Drawing the frames again only
+         * on the application's own thread (7c95637d) left a window black whose content was lost between its first
+         * present and its first expose when the application never presented again (WineExplorer BINT-15).
+         *
+         * The repaint thread is shared by every window, so it does not wait for the command stream without a
+         * bound: when no slot of the frame latency frees up in WINED3D_PRESENT_TRY_WAIT_MS, nothing was submitted
+         * (WINED3DOK_PRESENT_BUSY) and the repaint is requested again, the burst of requests coalesced as for any
+         * other. A request is never dropped. */
         /* A window whose composition is presented through GDI draws its kept last composition again (the
          * application's own painting of the window covered it); it has no rendered offscreen surface to copy. */
         if (!NtUserCallHwnd(swapchain->target_hwnd, NtUserCallHwnd_PresentClientSurfaces)
                 && !(gdi = wined3d_swapchain_repaint_gdi(swapchain->wined3d_swapchain))
-                && !dcomp_window_on_helper_thread(window))
-            wined3d_swapchain_present(swapchain->wined3d_swapchain, &empty, &empty,
-                    swapchain->target_hwnd, 0, WINED3D_PRESENT_CLEAR_ONLY);
+                && wined3d_swapchain_present(swapchain->wined3d_swapchain, &empty, &empty, swapchain->target_hwnd,
+                        0, WINED3D_PRESENT_CLEAR_ONLY | WINED3D_PRESENT_TRY_WAIT) == WINED3DOK_PRESENT_BUSY)
+        {
+            TRACE("The frame latency has no free slot, the repaint of %p is requested again.\n", window);
+            PostMessageW(window, WM_WINE_DCOMP_REPAINT, 0, 0);
+        }
     }
     ReleaseSRWLockShared(&dcomp_binding_lock);
     IDXGISwapChain4_Release(iface);

@@ -36,6 +36,7 @@
 #define MAKE_WINED3DSTATUS(code)                                MAKE_HRESULT(0, _FACWINED3D, code)
 #define WINED3DOK_NOMIPGEN                                      MAKE_WINED3DSTATUS(2159)
 #define WINED3DOK_PRESENT_OCCLUDED                              MAKE_WINED3DSTATUS(2168)
+#define WINED3DOK_PRESENT_BUSY                                  MAKE_WINED3DSTATUS(2169)
 
 #define MAKE_WINED3DHRESULT(code)                               MAKE_HRESULT(1, _FACWINED3D, code)
 #define WINED3DERR_CONFLICTINGRENDERSTATE                       MAKE_WINED3DHRESULT(2081)
@@ -1359,6 +1360,12 @@ enum wined3d_memory_segment_group
 #define WINED3D_PRESENT_CAPTURE_ONLY                            0x20000000
 #define WINED3D_PRESENT_CLEAR                                   0x40000000
 #define WINED3D_PRESENT_CLEAR_ONLY                              0x80000000
+/* Set only by the repaint of a composition target, on a thread shared by many windows: wait at most
+ * WINED3D_PRESENT_TRY_WAIT_MS for a free slot of the frame latency, and if none frees up submit nothing and return
+ * WINED3DOK_PRESENT_BUSY, so the caller asks for the repaint again. */
+#define WINED3D_PRESENT_TRY_WAIT                                0x10000000
+/* A wait for a slot of the CS, not a delay before painting: a free slot ends it at once. */
+#define WINED3D_PRESENT_TRY_WAIT_MS                             100
 #define WINED3D_RESTORE_MODE_ON_ACTIVATE                        0x00000010
 #define WINED3D_FOCUS_MESSAGES                                  0x00000020
 #define WINED3D_HANDLE_RESTORE                                  0x00000040
