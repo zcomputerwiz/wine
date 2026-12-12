@@ -1309,6 +1309,7 @@ void __cdecl s_test_I_RpcBindingInqLocalClientPID(unsigned int protseq, RPC_BIND
 
 static DWORD CALLBACK test_RpcServerInqCallAttributes_thread_func(void *args)
 {
+    RPC_STATUS (WINAPI *pRpcServerInqBindingHandle)(RPC_BINDING_HANDLE *);
     RPC_CALL_ATTRIBUTES_V2_W attrs;
     RPC_STATUS status;
 
@@ -1324,6 +1325,20 @@ static DWORD CALLBACK test_RpcServerInqCallAttributes_thread_func(void *args)
     attrs.Version = 4;
     status = RpcServerInqCallAttributesW(NULL, &attrs);
     ok(status == RPC_S_INVALID_ARG, "got %ld.\n", status);
+
+    /* RpcServerInqBindingHandle (Windows 8) checks for the call first: outside one even a NULL pointer is
+     * RPC_S_NO_CALL_ACTIVE, and the handle is left alone */
+    pRpcServerInqBindingHandle = (void *)GetProcAddress(GetModuleHandleA("rpcrt4.dll"), "RpcServerInqBindingHandle");
+    if (pRpcServerInqBindingHandle)
+    {
+        RPC_BINDING_HANDLE binding = (RPC_BINDING_HANDLE)0xdeadbeef;
+
+        status = pRpcServerInqBindingHandle(&binding);
+        ok(status == RPC_S_NO_CALL_ACTIVE, "got %ld.\n", status);
+        ok(binding == (RPC_BINDING_HANDLE)0xdeadbeef, "got %p.\n", binding);
+        status = pRpcServerInqBindingHandle(NULL);
+        ok(status == RPC_S_NO_CALL_ACTIVE, "got %ld.\n", status);
+    }
 
     winetest_pop_context();
     return 0;
@@ -1430,6 +1445,9 @@ void __cdecl s_test_RpcServerInqCallAttributes(unsigned int protseq, RPC_BINDING
         ok(status == RPC_S_OK, "got %ld.\n", status);
         ok(attrs.ProtocolSequence == RPC_PROTSEQ_LRPC, "got %lu.\n", attrs.ProtocolSequence);
         ok(attrs.OpNum == 108, "got %u.\n", attrs.OpNum);
+
+        /* a NULL pointer in a call: an access violation on Windows 11 (64 and 32 bits), no check */
+        if (0) pRpcServerInqBindingHandle(NULL);
     }
     else win_skip("RpcServerInqBindingHandle is not available.\n");
 

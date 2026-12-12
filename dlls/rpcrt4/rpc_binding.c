@@ -2142,7 +2142,8 @@ static RPC_STATUS inq_call_attributes(RPC_BINDING_HANDLE handle, void *attribute
 /***********************************************************************
  *             RpcServerInqBindingHandle (RPCRT4.@)
  *
- * The binding handle of the calling thread's server call.
+ * The binding handle of the calling thread's server call. As on Windows 11 the call is checked first (a NULL
+ * pointer outside a call is RPC_S_NO_CALL_ACTIVE) and the pointer is not checked (in a call NULL faults).
  */
 RPC_STATUS WINAPI RpcServerInqBindingHandle(RPC_BINDING_HANDLE *Binding)
 {
