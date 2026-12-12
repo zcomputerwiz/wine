@@ -1028,8 +1028,10 @@ static HRESULT WINAPI ImagingFactory_CreateQueryWriterFromReader(IWICImagingFact
 
 static HRESULT WINAPI ImagingFactory_CreateImageEncoder(IWICImagingFactory2 *iface, ID2D1Device *device, IWICImageEncoder **encoder)
 {
-    FIXME("%p,%p,%p stub.\n", iface, device, encoder);
-    return E_NOTIMPL;
+    TRACE("%p,%p,%p\n", iface, device, encoder);
+
+    if (!device || !encoder) return E_INVALIDARG;
+    return ImageEncoder_Create(device, encoder);
 }
 
 static const IWICImagingFactory2Vtbl ImagingFactory_Vtbl = {

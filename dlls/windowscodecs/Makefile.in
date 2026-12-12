@@ -21,6 +21,7 @@ SOURCES = \
 	fliprotate.c \
 	gifformat.c \
 	icoformat.c \
+	imageencoder.c \
 	imgfactory.c \
 	info.c \
 	libjpeg.c \

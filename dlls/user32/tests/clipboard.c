@@ -2366,6 +2366,168 @@ static void test_string_data_process( int i )
     winetest_pop_context();
 }
 
+/* A delayed-render owner in its own process, for test_render_timeout. "answer" pumps and renders at once, "late"
+ * renders 32 seconds after it is asked, "nopump" never pumps, and "exit" exits when it is asked, without rendering. */
+static const char *render_mode;
+static HANDLE render_done_event;
+
+static LRESULT CALLBACK render_owner_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
+{
+    if (msg == WM_RENDERFORMAT)
+    {
+        HGLOBAL mem;
+
+        if (!strcmp( render_mode, "exit" )) ExitProcess( 0 );
+        if (!strcmp( render_mode, "late" )) Sleep( 32000 );
+        mem = GlobalAlloc( GMEM_FIXED, sizeof("rendered") );
+        strcpy( mem, "rendered" );
+        ok( SetClipboardData( wp, mem ) != 0, "%s: SetClipboardData failed, error %lu\n", render_mode, GetLastError() );
+        SetEvent( render_done_event );
+        return 0;
+    }
+    return DefWindowProcA( hwnd, msg, wp, lp );
+}
+
+static void render_owner_process( const char *mode )
+{
+    WNDCLASSA cls = { .lpfnWndProc = render_owner_proc, .lpszClassName = "wine_test_render_owner" };
+    UINT format = RegisterClipboardFormatA( "wine_test_render_timeout" );
+    HANDLE ready = OpenEventA( EVENT_ALL_ACCESS, FALSE, "wine_test_render_ready" );
+    HANDLE go = OpenEventA( EVENT_ALL_ACCESS, FALSE, "wine_test_render_go" );
+    HWND hwnd;
+    MSG msg;
+
+    render_mode = mode;
+    render_done_event = OpenEventA( EVENT_ALL_ACCESS, FALSE, "wine_test_render_done" );
+    RegisterClassA( &cls );
+    hwnd = CreateWindowA( "wine_test_render_owner", NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, 0, 0, 0 );
+    ok( open_clipboard( hwnd ), "%s: OpenClipboard failed, error %lu\n", mode, GetLastError() );
+    ok( EmptyClipboard(), "%s: EmptyClipboard failed, error %lu\n", mode, GetLastError() );
+    SetClipboardData( format, 0 );
+    ok( CloseClipboard(), "%s: CloseClipboard failed, error %lu\n", mode, GetLastError() );
+    SetEvent( ready );
+
+    if (!strcmp( mode, "nopump" ))
+    {
+        WaitForSingleObject( go, INFINITE );
+        return;
+    }
+    while (MsgWaitForMultipleObjects( 1, &go, FALSE, INFINITE, QS_ALLINPUT ) != WAIT_OBJECT_0)
+        while (PeekMessageA( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageA( &msg );
+    DestroyWindow( hwnd );
+}
+
+/* The readers here retry OpenClipboard for longer than open_clipboard() does: on Windows hosts with WSLg, msrdc.exe
+ * asks for each new delayed format at once and keeps the clipboard open while it waits for the owner, up to the
+ * same 30 second timeout. */
+static BOOL open_clipboard_patiently( HWND hwnd )
+{
+    DWORD start = GetTickCount();
+
+    while (!OpenClipboard( hwnd ))
+    {
+        if (GetLastError() != ERROR_ACCESS_DENIED || GetTickCount() - start > 40000) return FALSE;
+        Sleep( 50 );
+    }
+    return TRUE;
+}
+
+static void check_rendered( HANDLE data, int line )
+{
+    char *text;
+
+    ok_(__FILE__, line)( data != 0, "no data, error %lu\n", GetLastError() );
+    if (!data) return;
+    text = GlobalLock( data );
+    ok_(__FILE__, line)( text && !strcmp( text, "rendered" ), "got %s\n", debugstr_a( text ));
+    GlobalUnlock( data );
+}
+
+/* GetClipboardData waits 30 seconds for an owner to render a delayed format, then fails with ERROR_TIMEOUT; what
+ * the owner sets later stays for later readers. When the owner exits meanwhile, it fails at once with error 0. */
+static void test_render_timeout(void)
+{
+    static const struct
+    {
+        const char *mode;
+        BOOL slow;
+    }
+    tests[] =
+    {
+        { "answer" },
+        { "exit" },
+        { "nopump", TRUE },
+        { "late", TRUE },
+    };
+    UINT format = RegisterClipboardFormatA( "wine_test_render_timeout" );
+    HANDLE ready = CreateEventA( NULL, FALSE, FALSE, "wine_test_render_ready" );
+    HANDLE go = CreateEventA( NULL, TRUE, FALSE, "wine_test_render_go" );
+    HANDLE done = CreateEventA( NULL, FALSE, FALSE, "wine_test_render_done" );
+    PROCESS_INFORMATION info;
+    STARTUPINFOA startup;
+    char cmd[MAX_PATH];
+    DWORD start, elapsed, i;
+    HANDLE data;
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        const char *mode = tests[i].mode;
+
+        if (tests[i].slow && !winetest_interactive)
+        {
+            skip( "%s: takes over 30 seconds, interactive only\n", mode );
+            continue;
+        }
+        winetest_push_context( "%s", mode );
+        ResetEvent( go );
+        ResetEvent( done );
+        sprintf( cmd, "%s clipboard render_owner %s", argv0, mode );
+        memset( &startup, 0, sizeof(startup) );
+        startup.cb = sizeof(startup);
+        ok( CreateProcessA( NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &info ),
+            "CreateProcess %s failed\n", cmd );
+        ok( !WaitForSingleObject( ready, 10000 ), "the owner did not start\n" );
+        ok( open_clipboard_patiently( NULL ), "OpenClipboard failed, error %lu\n", GetLastError() );
+
+        start = GetTickCount();
+        SetLastError( 0xdeadbeef );
+        data = GetClipboardData( format );
+        elapsed = GetTickCount() - start;
+
+        if (!strcmp( mode, "answer" ))
+        {
+            check_rendered( data, __LINE__ );
+            ok( elapsed < 5000, "took %lu ms\n", elapsed );
+        }
+        else if (!strcmp( mode, "exit" ))
+        {
+            ok( !data, "got data %p\n", data );
+            ok( !GetLastError(), "got error %lu\n", GetLastError() );
+            ok( elapsed < 10000, "took %lu ms\n", elapsed );
+        }
+        else
+        {
+            ok( !data, "got data %p\n", data );
+            ok( GetLastError() == ERROR_TIMEOUT, "got error %lu\n", GetLastError() );
+            ok( elapsed >= 29000 && elapsed < 35000, "took %lu ms\n", elapsed );
+        }
+        if (!strcmp( mode, "late" ))
+        {
+            ok( !WaitForSingleObject( done, 10000 ), "the owner did not render\n" );
+            check_rendered( GetClipboardData( format ), __LINE__ );
+        }
+
+        CloseClipboard();
+        SetEvent( go );
+        wait_child_process( &info );
+        winetest_pop_context();
+    }
+
+    CloseHandle( ready );
+    CloseHandle( go );
+    CloseHandle( done );
+}
+
 START_TEST(clipboard)
 {
     char **argv;
@@ -2413,6 +2575,11 @@ START_TEST(clipboard)
         get_clipboard_data_process( );
         return;
     }
+    if (argc == 4 && !strcmp( argv[2], "render_owner" ))
+    {
+        render_owner_process( argv[3] );
+        return;
+    }
 
     test_RegisterClipboardFormatA();
     test_ClipboardOwner();
@@ -2421,4 +2588,5 @@ START_TEST(clipboard)
     test_data_handles();
     test_GetUpdatedClipboardFormats();
     test_string_data();
+    test_render_timeout();
 }

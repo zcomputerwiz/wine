@@ -1,7 +1,7 @@
 EXTRADEFS = -D_CONTRACT_GEN
 MODULE    = twinapi.appcore.dll
 IMPORTS   = combase advapi32 kernelbase bcrypt user32
-DELAYIMPORTS = shell32
+DELAYIMPORTS = shell32 ole32 gdi32 shcore
 
 SOURCES = \
 	activation_manager.c \
@@ -17,6 +17,7 @@ SOURCES = \
 	boxed_string.c \
 	clipboard.c \
 	clipboard_options.c \
+	clipboard_render.c \
 	classes.idl \
 	client_device_information.c \
 	core_application.c \
