@@ -514,6 +514,11 @@ static void dcomp_drop_repaints(HWND hwnd)
  * The repaint flushes the target's window surface, and that flush would ask the same sink for a repaint again (it
  * retriggered itself, B197): while the sink's thread repaints, the window marks it, and the flushes of this thread
  * post nothing. Requests from other threads meanwhile still arrive. */
+/* One settle repaint after a GDI repaint, and only for the flush the repaint itself swallowed: the sink's flush can carry the
+ * application's own paint (it lands on the same window surface while the repaint runs) and a flush cannot tell the two
+ * apart, so no repaint is requested for it. Any later paint of the application is flushed by its own thread, which requests
+ * its repaint as usual (dcomp test_dwm_alpha_toplevel paints again at 100 ms). The delay is not a bound on when the
+ * application paints: do not raise it to catch later paints. */
 #define DCOMP_SETTLE_TIMER 0x31
 #define DCOMP_SETTLE_MS 25
 
