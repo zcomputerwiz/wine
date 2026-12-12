@@ -2822,6 +2822,167 @@ static COLORREF wait_screen_pixel(HWND hwnd, COLORREF expected)
     return color;
 }
 
+/* BINT-15: a plain NOREDIRECTIONBITMAP composition popup (no DwmAlpha) that is not the first dcomp window of the process is
+ * sometimes black. Not understood yet, so the colour is never a failure here: a read that is not green is traced, and with
+ * WEX_BINT15_CAPTURE set it also writes bint15-<case>.txt and a marker bint15-hold-<case>.txt (window title, hold time) in
+ * the working directory and keeps the window up for BINT15_HOLD_MS, so a watcher outside the test (scripts/wexbuild-root/
+ * bint15-watch.sh) can take the X window tree and an image of the window. */
+#define BINT15_HOLD_MS 5000
+
+static void bint15_write(const char *name, const char *text)
+{
+    DWORD written;
+    HANDLE file = CreateFileA(name, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+
+    if (file == INVALID_HANDLE_VALUE) return;
+    WriteFile(file, text, strlen(text), &written, NULL);
+    CloseHandle(file);
+}
+
+static void bint15_capture(HWND hwnd, const char *name, const char *title, unsigned int index, COLORREF color)
+{
+    char buffer[2048], file[MAX_PATH], *p = buffer;
+    RECT window, client;
+    HDC dc, screen;
+    int x, y, cx, cy;
+
+    trace("%s: centre pixel %06lx, dcomp top-level %u of the process.\n", name, color, index);
+    if (!GetEnvironmentVariableA("WEX_BINT15_CAPTURE", file, sizeof(file))) return;
+
+    GetWindowRect(hwnd, &window);
+    GetClientRect(hwnd, &client);
+    cx = (window.left + window.right) / 2;
+    cy = (window.top + window.bottom) / 2;
+    p += sprintf(p, "case %s\ntitle %s\nwindow %u of this case (the process created other dcomp windows before it)\n", name, title, index);
+    p += sprintf(p, "centre pixel %06lx\nstyle %08lx exstyle %08lx visible %d\n", color,
+            GetWindowLongW(hwnd, GWL_STYLE), GetWindowLongW(hwnd, GWL_EXSTYLE), IsWindowVisible(hwnd));
+    p += sprintf(p, "window %ld,%ld-%ld,%ld client %ldx%ld\n", window.left, window.top, window.right, window.bottom,
+            client.right, client.bottom);
+    p += sprintf(p, "prop __wine_dcomp_gdi_present %p (GDI present path) __wine_dwm_alpha %p\n",
+            GetPropW(hwnd, L"__wine_dcomp_gdi_present"), GetPropW(hwnd, L"__wine_dwm_alpha"));
+    dc = GetDC(hwnd);
+    screen = GetDC(NULL);
+    p += sprintf(p, "pixel format %d\n", GetPixelFormat(dc));
+    for (y = -1; y <= 1; ++y)
+        for (x = -1; x <= 1; ++x)
+            p += sprintf(p, "offset %d,%d: window dc %06lx screen %06lx\n", x * 8, y * 8,
+                    GetPixel(dc, client.right / 2 + x * 8, client.bottom / 2 + y * 8),
+                    GetPixel(screen, cx + x * 8, cy + y * 8));
+    ReleaseDC(NULL, screen);
+    ReleaseDC(hwnd, dc);
+
+    sprintf(file, "bint15-%s.txt", name);
+    bint15_write(file, buffer);
+    sprintf(buffer, "title %s\nhold_ms %u\n", title, BINT15_HOLD_MS);
+    sprintf(file, "bint15-hold-%s.txt", name);
+    bint15_write(file, buffer);
+    pump_for(BINT15_HOLD_MS);
+}
+
+/* two plain popups in a row, the second one's swap chain being the case that is seen black */
+static void test_plain_toplevel(void)
+{
+    static const float green[4] = {0.0f, 1.0f, 0.0f, 1.0f};
+    static const DXGI_SWAP_CHAIN_DESC1 swapchain_desc =
+    {
+        .Width = 160, .Height = 120, .Format = DXGI_FORMAT_B8G8R8A8_UNORM, .SampleDesc.Count = 1,
+        .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 2, .SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        .AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED,
+    };
+    static const char *names[] = {"surface", "swapchain"};
+    IDCompositionDesktopDevice *desktop_device;
+    IDCompositionSurfaceFactory *surface_factory;
+    IDCompositionSurface *surface;
+    IDCompositionVisual2 *visual;
+    IDCompositionTarget *target;
+    ID3D11RenderTargetView *rtv;
+    ID3D11DeviceContext *context;
+    IDXGISwapChain1 *swapchain;
+    IDXGIDevice *dxgi_device;
+    IDXGIFactory2 *factory;
+    IDXGIAdapter *adapter;
+    ID3D11Texture2D *buffer;
+    ID3D11Device *device;
+    char title[64];
+    unsigned int i;
+    COLORREF color;
+    WCHAR wtitle[64];
+    HWND hwnd;
+    HRESULT hr;
+
+    if (!pDCompositionCreateDevice2)
+    {
+        win_skip("DCompositionCreateDevice2() is unavailable.\n");
+        return;
+    }
+    if (!(device = create_d3d11_device()))
+    {
+        skip("No D3D11 device.\n");
+        return;
+    }
+
+    for (i = 0; i < 2; ++i)
+    {
+        winetest_push_context("%s", names[i]);
+        sprintf(title, "bint15_%s", names[i]);
+        MultiByteToWideChar(CP_ACP, 0, title, -1, wtitle, ARRAY_SIZE(wtitle));
+        hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP, L"static", wtitle,
+                WS_POPUP | WS_VISIBLE, 300, 60, 160, 120, NULL, NULL, NULL, NULL);
+        ok(hwnd != NULL, "Failed to create window.\n");
+
+        hr = pDCompositionCreateDevice2((IUnknown *)device, &IID_IDCompositionDesktopDevice, (void **)&desktop_device);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        hr = IDCompositionDesktopDevice_CreateTargetForHwnd(desktop_device, hwnd, TRUE, &target);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        IDCompositionDesktopDevice_CreateVisual(desktop_device, &visual);
+        if (!i)
+        {
+            hr = IDCompositionDesktopDevice_CreateSurfaceFactory(desktop_device, (IUnknown *)device, &surface_factory);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            hr = IDCompositionSurfaceFactory_CreateSurface(surface_factory, 160, 120, DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_ALPHA_MODE_PREMULTIPLIED, &surface);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            render_surface_color(device, surface, 0.0f, 1.0f, 0.0f);
+            IDCompositionVisual2_SetContent(visual, (IUnknown *)surface);
+            IDCompositionSurface_Release(surface);
+            IDCompositionSurfaceFactory_Release(surface_factory);
+        }
+        else
+        {
+            ID3D11Device_QueryInterface(device, &IID_IDXGIDevice, (void **)&dxgi_device);
+            IDXGIDevice_GetAdapter(dxgi_device, &adapter);
+            IDXGIAdapter_GetParent(adapter, &IID_IDXGIFactory2, (void **)&factory);
+            hr = IDXGIFactory2_CreateSwapChainForComposition(factory, (IUnknown *)device, &swapchain_desc, NULL, &swapchain);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            IDXGIFactory2_Release(factory);
+            IDXGIAdapter_Release(adapter);
+            IDXGIDevice_Release(dxgi_device);
+            IDXGISwapChain1_GetBuffer(swapchain, 0, &IID_ID3D11Texture2D, (void **)&buffer);
+            ID3D11Device_CreateRenderTargetView(device, (ID3D11Resource *)buffer, NULL, &rtv);
+            ID3D11Device_GetImmediateContext(device, &context);
+            ID3D11DeviceContext_ClearRenderTargetView(context, rtv, green);
+            ID3D11DeviceContext_Release(context);
+            ID3D11RenderTargetView_Release(rtv);
+            ID3D11Texture2D_Release(buffer);
+            hr = IDXGISwapChain1_Present(swapchain, 0, 0);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            IDCompositionVisual2_SetContent(visual, (IUnknown *)swapchain);
+            IDXGISwapChain1_Release(swapchain);
+        }
+        IDCompositionTarget_SetRoot(target, (IDCompositionVisual *)visual);
+        commit_and_wait(desktop_device);
+        color = wait_screen_pixel(hwnd, RGB(0, 0xff, 0));
+        if (color != RGB(0, 0xff, 0)) bint15_capture(hwnd, names[i], title, i + 1, color);
+
+        IDCompositionVisual2_Release(visual);
+        IDCompositionTarget_Release(target);
+        IDCompositionDesktopDevice_Release(desktop_device);
+        DestroyWindow(hwnd);
+        winetest_pop_context();
+    }
+    ID3D11Device_Release(device);
+}
+
 /* A top-level NOREDIRECTIONBITMAP popup whose only content is a composition target shows the composition on the screen,
  * also on Wine with per-pixel alpha windows (the __wine_dwm_alpha property DwmExtendFrameIntoClientArea sets, DwmAlpha) and
  * whatever the window class paints in the window itself (BNPAD-31). A window that renders GL into its own drawable keeps
@@ -5475,6 +5636,7 @@ START_TEST(dcomp)
     test_cpu_composition_fast();
     test_gpu_scene();
     test_gpu_scene_layered();
+    test_plain_toplevel();
     test_dwm_alpha_gl();
     test_dwm_alpha_toplevel();
     test_visual3();
