@@ -28,6 +28,8 @@
 #include "winternl.h"
 #include "initguid.h"
 #include "ocidl.h"
+#include "windows.storage.streams.h"
+#include "robuffer.h"
 #include "featurestagingapi.h"
 #include "shellscalingapi.h"
 #include "shcore.h"
