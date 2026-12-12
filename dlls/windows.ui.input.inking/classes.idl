@@ -25,7 +25,9 @@ import "windows.ui.input.inking.idl";
 
 namespace Windows.UI.Input.Inking {
     runtimeclass InkDrawingAttributes;
+    runtimeclass InkPoint;
     runtimeclass InkPresenterRuler;
+    runtimeclass InkStrokeBuilder;
     runtimeclass InkStrokeContainer;
 }
 

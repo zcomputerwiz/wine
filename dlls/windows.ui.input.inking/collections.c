@@ -394,6 +394,51 @@ HRESULT event_handlers_remove( struct event_handlers *handlers, EventRegistratio
     return S_OK;
 }
 
+/* every ITypedEventHandler<TSender, TResult> has this layout */
+typedef struct typed_handler typed_handler;
+struct typed_handler_vtbl
+{
+    HRESULT (WINAPI *QueryInterface)( typed_handler *iface, REFIID iid, void **out );
+    ULONG (WINAPI *AddRef)( typed_handler *iface );
+    ULONG (WINAPI *Release)( typed_handler *iface );
+    HRESULT (WINAPI *Invoke)( typed_handler *iface, IInspectable *sender, IInspectable *args );
+};
+struct typed_handler
+{
+    const struct typed_handler_vtbl *lpVtbl;
+};
+
+void event_handlers_invoke( struct event_handlers *handlers, CRITICAL_SECTION *cs, IInspectable *sender, IInspectable *args )
+{
+    struct event_entry *entry;
+    IUnknown **snapshot = NULL;
+    UINT32 i, count = 0;
+    HRESULT hr;
+
+    EnterCriticalSection( cs );
+    count = list_count( &handlers->entries );
+    if (count && (snapshot = calloc( count, sizeof(*snapshot) )))
+    {
+        i = 0;
+        LIST_FOR_EACH_ENTRY( entry, &handlers->entries, struct event_entry, entry )
+        {
+            snapshot[i] = entry->handler;
+            IUnknown_AddRef( snapshot[i] );
+            i++;
+        }
+    }
+    LeaveCriticalSection( cs );
+    if (!snapshot) return;
+
+    for (i = 0; i < count; i++)
+    {
+        typed_handler *handler = (typed_handler *)snapshot[i];
+        if (FAILED(hr = handler->lpVtbl->Invoke( handler, sender, args ))) WARN( "handler %p failed, hr %#lx.\n", handler, hr );
+        IUnknown_Release( snapshot[i] );
+    }
+    free( snapshot );
+}
+
 void event_handlers_clear( struct event_handlers *handlers )
 {
     struct event_entry *entry, *next;

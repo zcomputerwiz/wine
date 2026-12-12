@@ -35,6 +35,7 @@
 #define WIDL_using_Windows_Storage_Streams
 #define WIDL_using_Windows_UI
 #define WIDL_using_Windows_UI_Core
+#define WIDL_using_Windows_UI_Input
 #define WIDL_using_Windows_UI_Input_Inking
 #define WIDL_using_Windows_UI_Input_Inking_Core
 #include "windows.foundation.h"
@@ -50,6 +51,46 @@ extern IActivationFactory *independent_input_source_factory;
 
 HRESULT renderer_get_class_object( REFIID iid, void **out );
 extern IActivationFactory *ruler_factory;
+extern IActivationFactory *stroke_builder_factory;
+extern IActivationFactory *ink_point_factory;
+
+/* a point of a stroke, and a segment of its rendering */
+struct ink_point_data
+{
+    Point position;
+    FLOAT pressure;
+    FLOAT tilt_x;
+    FLOAT tilt_y;
+    UINT64 timestamp;
+};
+
+struct ink_segment_data
+{
+    Point position;
+    Point control1;
+    Point control2;
+    FLOAT pressure;
+    FLOAT tilt_x;
+    FLOAT tilt_y;
+    FLOAT twist;
+};
+
+/* what the renderer needs of a stroke of this module: its segments (freed by the caller) and attributes */
+struct ink_render_data
+{
+    struct ink_segment_data *segments;
+    UINT32 count;
+    Size size;
+    Color color;
+    PenTipShape pen_tip;
+    BOOL fit_to_curve;
+    BOOL highlighter;
+};
+
+HRESULT stroke_get_render_data( IInkStroke *stroke, struct ink_render_data *data );
+HRESULT ink_stroke_create( IInkDrawingAttributes *attributes, const struct ink_point_data *points, UINT32 count,
+                           UINT32 pointer_id, IInkStroke **out );
+HRESULT pointer_point_data( IPointerPoint *pointer_point, struct ink_point_data *data, UINT32 *pointer_id );
 
 HRESULT presenter_add_ruler( IInkPresenter *ink_presenter );
 
@@ -65,6 +106,8 @@ struct vector_iids
 };
 extern const struct vector_iids stroke_vector_iids;
 extern const struct vector_iids recognition_vector_iids;
+extern const struct vector_iids point_vector_iids;
+extern const struct vector_iids segment_vector_iids;
 HRESULT vector_view_create( const struct vector_iids *iids, IInspectable **elements, UINT32 count, void **out );
 
 /* the handlers of one event: added with a token, removed by it; never raised (there is no ink input) */
@@ -76,6 +119,9 @@ void event_handlers_init( struct event_handlers *handlers );
 HRESULT event_handlers_add( struct event_handlers *handlers, IUnknown *handler, EventRegistrationToken *token );
 HRESULT event_handlers_remove( struct event_handlers *handlers, EventRegistrationToken token );
 void event_handlers_clear( struct event_handlers *handlers );
+/* calls each handler of an event (ITypedEventHandler<sender, args>) with the sender and arguments, taking the list
+ * under cs and calling outside it; a failing handler does not stop the others */
+void event_handlers_invoke( struct event_handlers *handlers, CRITICAL_SECTION *cs, IInspectable *sender, IInspectable *args );
 
 #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )        \
     static inline impl_type *impl_from( iface_type *iface )                                   \

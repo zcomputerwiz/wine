@@ -1,5 +1,5 @@
 MODULE  = windows.ui.input.inking.dll
-IMPORTS = combase
+IMPORTS = combase uuid
 
 SOURCES = \
 	classes.idl \
@@ -11,4 +11,5 @@ SOURCES = \
 	renderer.c \
 	renderer_classes.idl \
 	ruler.c \
+	stroke.c \
 	weakref.c
