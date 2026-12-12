@@ -1,5 +1,5 @@
 TESTDLL   = windowscodecs.dll
-IMPORTS   = windowscodecs propsys oleaut32 ole32 user32 gdi32 shlwapi uuid
+IMPORTS   = windowscodecs propsys oleaut32 ole32 user32 gdi32 shlwapi d2d1 d3d11 dxguid uuid
 
 SOURCES = \
 	bitmap.c \
@@ -8,6 +8,7 @@ SOURCES = \
 	ddsformat.c \
 	gifformat.c \
 	icoformat.c \
+	imageencoder.c \
 	info.c \
 	jpegformat.c \
 	metadata.c \
