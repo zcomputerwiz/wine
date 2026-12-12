@@ -2,6 +2,7 @@ MODULE  = windows.storage.dll
 IMPORTS = shell32 combase advapi32
 
 SOURCES = \
+	accesscache.c \
 	async.c \
 	async_private.idl \
 	classes.idl \

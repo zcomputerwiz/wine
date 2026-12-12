@@ -1885,6 +1885,40 @@ static HRESULT item_from_path_run( struct storage_call *call, PROPVARIANT *resul
     return S_OK;
 }
 
+/* an item of an access list (Windows.Storage.AccessCache): its stored absolute path, as it is */
+static HRESULT item_from_stored_path_run( struct storage_call *call, PROPVARIANT *result )
+{
+    struct storage_item *item;
+    HRESULT hr;
+
+    if (FAILED(hr = item_open( call->text, call->option, &item ))) return hr;
+    if (call->option == ITEM_FOLDER) set_result( result, &item->IStorageFolder_iface );
+    else if (call->option == ITEM_FILE) set_result( result, &item->IStorageFile_iface );
+    else set_result( result, &item->IStorageItem_iface );
+    return S_OK;
+}
+
+HRESULT storage_item_from_path_async( const WCHAR *path, UINT32 kind, void **operation )
+{
+    struct storage_call *call;
+    HSTRING text;
+    HRESULT hr;
+
+    *operation = NULL;
+    if (FAILED(hr = WindowsCreateString( path, wcslen( path ), &text ))) return hr;
+    call = storage_call_create( item_from_stored_path_run, NULL, NULL, text, kind == 1 ? ITEM_FILE : kind == 2 ? ITEM_FOLDER : ITEM_ANY );
+    WindowsDeleteString( text );
+    if (!call) return E_OUTOFMEMORY;
+    if (kind == 1)
+        hr = async_operation_storage_file_create( NULL, &call->IUnknown_iface, storage_call_async, (IAsyncOperation_StorageFile **)operation );
+    else if (kind == 2)
+        hr = async_operation_storage_folder_create( NULL, &call->IUnknown_iface, storage_call_async, (IAsyncOperation_StorageFolder **)operation );
+    else
+        hr = async_operation_storage_item_create( NULL, &call->IUnknown_iface, storage_call_async, (IAsyncOperation_IStorageItem **)operation );
+    IUnknown_Release( &call->IUnknown_iface );
+    return hr;
+}
+
 struct item_statics
 {
     IActivationFactory IActivationFactory_iface;
