@@ -202,7 +202,7 @@ static const struct IInkPoint2Vtbl point2_vtbl =
     point2_get_Timestamp,
 };
 
-static HRESULT point_create( const struct ink_point_data *data, IInkPoint **out )
+HRESULT point_create( const struct ink_point_data *data, IInkPoint **out )
 {
     struct point *impl;
 
@@ -216,7 +216,7 @@ static HRESULT point_create( const struct ink_point_data *data, IInkPoint **out 
 }
 
 /* reads a point of any implementation */
-static HRESULT point_get_data( IInkPoint *point, struct ink_point_data *data )
+HRESULT point_get_data( IInkPoint *point, struct ink_point_data *data )
 {
     IInkPoint2 *point2;
     HRESULT hr;

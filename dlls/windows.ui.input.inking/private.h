@@ -28,6 +28,7 @@
 #include "winbase.h"
 #include "winstring.h"
 #include "activation.h"
+#include "roapi.h"
 
 #define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_Foundation_Collections
@@ -91,6 +92,8 @@ HRESULT stroke_get_render_data( IInkStroke *stroke, struct ink_render_data *data
 HRESULT ink_stroke_create( IInkDrawingAttributes *attributes, const struct ink_point_data *points, UINT32 count,
                            UINT32 pointer_id, IInkStroke **out );
 HRESULT pointer_point_data( IPointerPoint *pointer_point, struct ink_point_data *data, UINT32 *pointer_id );
+HRESULT point_create( const struct ink_point_data *data, IInkPoint **out );
+HRESULT point_get_data( IInkPoint *point, struct ink_point_data *data );
 
 HRESULT presenter_add_ruler( IInkPresenter *ink_presenter );
 
@@ -109,8 +112,13 @@ extern const struct vector_iids recognition_vector_iids;
 extern const struct vector_iids point_vector_iids;
 extern const struct vector_iids segment_vector_iids;
 HRESULT vector_view_create( const struct vector_iids *iids, IInspectable **elements, UINT32 count, void **out );
+/* an IVector<T> of objects that its user may change; vector is the IID of IVector<T>, the view's IIDs those of its
+ * IVectorView<T> */
+HRESULT vector_create( const GUID *vector, const struct vector_iids *iids, IInspectable **elements, UINT32 count, void **out );
+/* the elements of such a vector, each with a reference */
+HRESULT vector_get_elements( void *vector, IInspectable ***elements, UINT32 *count );
 
-/* the handlers of one event: added with a token, removed by it; never raised (there is no ink input) */
+/* the handlers of one event: added with a token, removed by it */
 struct event_handlers
 {
     struct list entries;

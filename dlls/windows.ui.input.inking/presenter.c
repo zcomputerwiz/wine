@@ -24,8 +24,10 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(inking);
 
-/* The InkPresenter of an InkCanvas, made by the XAML framework (WineInkCreatePresenter). There is no ink input: the
- * presenter keeps its settings and the handlers of its events, which are never raised. Its parts (stroke input,
+/* The InkPresenter of an InkCanvas, made by the XAML framework (WineInkCreatePresenter), which gives it the canvas'
+ * pointer input (WineInkPresenterInput): strokes are inked with the wet stroke update events and collected
+ * (StrokesCollected), into the presenter's container or, under custom drying, for the synchronizer. The other events
+ * (stroke input, unprocessed input, the independent input source's) are kept and not raised. Its parts (stroke input,
  * unprocessed input, the processing and input configurations, the synchronizer of custom drying) are the same object
  * each time and live as long as the presenter. Values and errors are those of Windows 11 (black-box): device types
  * other than touch, pen and mouse, an unknown processing mode or right-drag action are refused; a high contrast
@@ -88,7 +90,25 @@ struct presenter
     struct event_handlers independent_releasing;
     struct event_handlers independent_lost;
     ICoreCursor *independent_cursor;
+
+    /* the stroke being inked (WineInkPresenterInput) */
+    BOOL inking;
+    UINT32 ink_pointer;
+    struct ink_point_data *ink_points;
+    UINT32 ink_count;
+    UINT32 ink_capacity;
+    /* strokes collected under custom drying, not yet given out by BeginDry; those given out, until EndDry */
+    IInkStroke **wet_strokes;
+    UINT32 wet_count;
+    IInkStroke **drying_strokes;
+    UINT32 drying_count;
 };
+
+static void release_strokes( IInkStroke **strokes, UINT32 count )
+{
+    while (count) IInkStroke_Release( strokes[--count] );
+    free( strokes );
+}
 
 static void presenter_destroy( struct presenter *impl )
 {
@@ -118,6 +138,9 @@ static void presenter_destroy( struct presenter *impl )
     event_handlers_clear( &impl->independent_releasing );
     event_handlers_clear( &impl->independent_lost );
     if (impl->independent_cursor) ICoreCursor_Release( impl->independent_cursor );
+    release_strokes( impl->wet_strokes, impl->wet_count );
+    release_strokes( impl->drying_strokes, impl->drying_count );
+    free( impl->ink_points );
     if (impl->container) IInkStrokeContainer_Release( impl->container );
     if (impl->attributes) IInkDrawingAttributes_Release( impl->attributes );
     impl->cs.DebugInfo->Spare[0] = 0;
@@ -690,7 +713,8 @@ static const struct IInkInputConfiguration2Vtbl input_config2_vtbl =
     input_config2_put_IsPenHapticFeedbackEnabled,
 };
 
-/* InkSynchronizer: there are never wet strokes to dry */
+/* InkSynchronizer: BeginDry gives out the strokes collected since the last one, which the presenter keeps until
+ * EndDry */
 
 static HRESULT synchronizer_other( IInkSynchronizer *iface, REFIID iid, void **out ) { return E_NOINTERFACE; }
 
@@ -705,7 +729,15 @@ static HRESULT WINAPI synchronizer_BeginDry( IInkSynchronizer *iface, IVectorVie
 
     EnterCriticalSection( &impl->cs );
     if (impl->drying) hr = E_ILLEGAL_METHOD_CALL;
-    else if (SUCCEEDED(hr = vector_view_create( &stroke_vector_iids, NULL, 0, (void **)ink_strokes ))) impl->drying = TRUE;
+    else if (SUCCEEDED(hr = vector_view_create( &stroke_vector_iids, (IInspectable **)impl->wet_strokes, impl->wet_count,
+                                                (void **)ink_strokes )))
+    {
+        impl->drying = TRUE;
+        impl->drying_strokes = impl->wet_strokes;
+        impl->drying_count = impl->wet_count;
+        impl->wet_strokes = NULL;
+        impl->wet_count = 0;
+    }
     LeaveCriticalSection( &impl->cs );
     return hr;
 }
@@ -713,6 +745,8 @@ static HRESULT WINAPI synchronizer_BeginDry( IInkSynchronizer *iface, IVectorVie
 static HRESULT WINAPI synchronizer_EndDry( IInkSynchronizer *iface )
 {
     struct presenter *impl = impl_from_IInkSynchronizer( iface );
+    IInkStroke **strokes;
+    UINT32 count;
     HRESULT hr = S_OK;
 
     TRACE( "iface %p.\n", iface );
@@ -720,7 +754,12 @@ static HRESULT WINAPI synchronizer_EndDry( IInkSynchronizer *iface )
     EnterCriticalSection( &impl->cs );
     if (!impl->drying) hr = E_ILLEGAL_METHOD_CALL;
     impl->drying = FALSE;
+    strokes = impl->drying_strokes;
+    count = impl->drying_count;
+    impl->drying_strokes = NULL;
+    impl->drying_count = 0;
     LeaveCriticalSection( &impl->cs );
+    release_strokes( strokes, count );
     return hr;
 }
 
@@ -1228,4 +1267,522 @@ HRESULT WINAPI WineInkCreatePresenter( IInkPresenter **out )
     *out = &impl->IInkPresenter_iface;
     TRACE( "created %p.\n", *out );
     return S_OK;
+}
+
+/* the arguments of StrokesCollected */
+
+struct collected_args
+{
+    IInkStrokesCollectedEventArgs IInkStrokesCollectedEventArgs_iface;
+    LONG ref;
+    IVectorView_InkStroke *strokes;
+};
+
+static inline struct collected_args *impl_from_IInkStrokesCollectedEventArgs( IInkStrokesCollectedEventArgs *iface )
+{
+    return CONTAINING_RECORD( iface, struct collected_args, IInkStrokesCollectedEventArgs_iface );
+}
+
+static HRESULT WINAPI collected_args_QueryInterface( IInkStrokesCollectedEventArgs *iface, REFIID iid, void **out )
+{
+    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
+
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
+        IsEqualGUID( iid, &IID_IInkStrokesCollectedEventArgs ))
+    {
+        IInspectable_AddRef( (*out = iface) );
+        return S_OK;
+    }
+    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI collected_args_AddRef( IInkStrokesCollectedEventArgs *iface )
+{
+    struct collected_args *impl = impl_from_IInkStrokesCollectedEventArgs( iface );
+    return InterlockedIncrement( &impl->ref );
+}
+
+static ULONG WINAPI collected_args_Release( IInkStrokesCollectedEventArgs *iface )
+{
+    struct collected_args *impl = impl_from_IInkStrokesCollectedEventArgs( iface );
+    ULONG ref = InterlockedDecrement( &impl->ref );
+
+    if (!ref)
+    {
+        IVectorView_InkStroke_Release( impl->strokes );
+        free( impl );
+    }
+    return ref;
+}
+
+static HRESULT WINAPI collected_args_GetIids( IInkStrokesCollectedEventArgs *iface, ULONG *iid_count, IID **iids )
+{
+    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI collected_args_GetRuntimeClassName( IInkStrokesCollectedEventArgs *iface, HSTRING *name )
+{
+    static const WCHAR *class_name = RuntimeClass_Windows_UI_Input_Inking_InkStrokesCollectedEventArgs;
+    TRACE( "iface %p, name %p.\n", iface, name );
+    return WindowsCreateString( class_name, wcslen( class_name ), name );
+}
+
+static HRESULT WINAPI collected_args_GetTrustLevel( IInkStrokesCollectedEventArgs *iface, TrustLevel *trust_level )
+{
+    FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI collected_args_get_Strokes( IInkStrokesCollectedEventArgs *iface, IVectorView_InkStroke **value )
+{
+    struct collected_args *impl = impl_from_IInkStrokesCollectedEventArgs( iface );
+    TRACE( "iface %p, value %p.\n", iface, value );
+    IVectorView_InkStroke_AddRef( (*value = impl->strokes) );
+    return S_OK;
+}
+
+static const struct IInkStrokesCollectedEventArgsVtbl collected_args_vtbl =
+{
+    collected_args_QueryInterface,
+    collected_args_AddRef,
+    collected_args_Release,
+    /* IInspectable methods */
+    collected_args_GetIids,
+    collected_args_GetRuntimeClassName,
+    collected_args_GetTrustLevel,
+    /* IInkStrokesCollectedEventArgs methods */
+    collected_args_get_Strokes,
+};
+
+/* the arguments of a wet stroke update: its new points, which the handlers may change, and what becomes of it */
+
+struct wet_args
+{
+    ICoreWetStrokeUpdateEventArgs ICoreWetStrokeUpdateEventArgs_iface;
+    LONG ref;
+    IVector_InkPoint *points;
+    UINT32 pointer_id;
+    CoreWetStrokeDisposition disposition;
+};
+
+static inline struct wet_args *impl_from_ICoreWetStrokeUpdateEventArgs( ICoreWetStrokeUpdateEventArgs *iface )
+{
+    return CONTAINING_RECORD( iface, struct wet_args, ICoreWetStrokeUpdateEventArgs_iface );
+}
+
+static HRESULT WINAPI wet_args_QueryInterface( ICoreWetStrokeUpdateEventArgs *iface, REFIID iid, void **out )
+{
+    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
+
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
+        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_ICoreWetStrokeUpdateEventArgs ))
+    {
+        IInspectable_AddRef( (*out = iface) );
+        return S_OK;
+    }
+    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI wet_args_AddRef( ICoreWetStrokeUpdateEventArgs *iface )
+{
+    struct wet_args *impl = impl_from_ICoreWetStrokeUpdateEventArgs( iface );
+    return InterlockedIncrement( &impl->ref );
+}
+
+static ULONG WINAPI wet_args_Release( ICoreWetStrokeUpdateEventArgs *iface )
+{
+    struct wet_args *impl = impl_from_ICoreWetStrokeUpdateEventArgs( iface );
+    ULONG ref = InterlockedDecrement( &impl->ref );
+
+    if (!ref)
+    {
+        IVector_InkPoint_Release( impl->points );
+        free( impl );
+    }
+    return ref;
+}
+
+static HRESULT WINAPI wet_args_GetIids( ICoreWetStrokeUpdateEventArgs *iface, ULONG *iid_count, IID **iids )
+{
+    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI wet_args_GetRuntimeClassName( ICoreWetStrokeUpdateEventArgs *iface, HSTRING *name )
+{
+    static const WCHAR *class_name = RuntimeClass_Windows_UI_Input_Inking_Core_CoreWetStrokeUpdateEventArgs;
+    TRACE( "iface %p, name %p.\n", iface, name );
+    return WindowsCreateString( class_name, wcslen( class_name ), name );
+}
+
+static HRESULT WINAPI wet_args_GetTrustLevel( ICoreWetStrokeUpdateEventArgs *iface, TrustLevel *trust_level )
+{
+    FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI wet_args_get_NewInkPoints( ICoreWetStrokeUpdateEventArgs *iface, IVector_InkPoint **value )
+{
+    struct wet_args *impl = impl_from_ICoreWetStrokeUpdateEventArgs( iface );
+    TRACE( "iface %p, value %p.\n", iface, value );
+    IVector_InkPoint_AddRef( (*value = impl->points) );
+    return S_OK;
+}
+
+static HRESULT WINAPI wet_args_get_PointerId( ICoreWetStrokeUpdateEventArgs *iface, UINT32 *value )
+{
+    struct wet_args *impl = impl_from_ICoreWetStrokeUpdateEventArgs( iface );
+    TRACE( "iface %p, value %p.\n", iface, value );
+    *value = impl->pointer_id;
+    return S_OK;
+}
+
+static HRESULT WINAPI wet_args_get_Disposition( ICoreWetStrokeUpdateEventArgs *iface, CoreWetStrokeDisposition *value )
+{
+    struct wet_args *impl = impl_from_ICoreWetStrokeUpdateEventArgs( iface );
+    TRACE( "iface %p, value %p.\n", iface, value );
+    *value = impl->disposition;
+    return S_OK;
+}
+
+static HRESULT WINAPI wet_args_put_Disposition( ICoreWetStrokeUpdateEventArgs *iface, CoreWetStrokeDisposition value )
+{
+    struct wet_args *impl = impl_from_ICoreWetStrokeUpdateEventArgs( iface );
+    TRACE( "iface %p, value %d.\n", iface, value );
+    if (value > CoreWetStrokeDisposition_Canceled) return E_INVALIDARG;
+    impl->disposition = value;
+    return S_OK;
+}
+
+static const struct ICoreWetStrokeUpdateEventArgsVtbl wet_args_vtbl =
+{
+    wet_args_QueryInterface,
+    wet_args_AddRef,
+    wet_args_Release,
+    /* IInspectable methods */
+    wet_args_GetIids,
+    wet_args_GetRuntimeClassName,
+    wet_args_GetTrustLevel,
+    /* ICoreWetStrokeUpdateEventArgs methods */
+    wet_args_get_NewInkPoints,
+    wet_args_get_PointerId,
+    wet_args_get_Disposition,
+    wet_args_put_Disposition,
+};
+
+/* raises a wet stroke update with the given points; returns the points the handlers left (to be freed) and the
+ * disposition they chose */
+static HRESULT raise_wet_update( struct presenter *impl, struct event_handlers *handlers, const struct ink_point_data *points,
+                                 UINT32 count, UINT32 pointer_id, CoreWetStrokeDisposition *disposition,
+                                 struct ink_point_data **out, UINT32 *out_count )
+{
+    IInspectable **elements = NULL;
+    struct wet_args *args;
+    IInkPoint *point;
+    HRESULT hr = S_OK;
+    UINT32 i, size;
+
+    *out = NULL;
+    *out_count = 0;
+    if (!(args = calloc( 1, sizeof(*args) ))) return E_OUTOFMEMORY;
+    args->ICoreWetStrokeUpdateEventArgs_iface.lpVtbl = &wet_args_vtbl;
+    args->ref = 1;
+    args->pointer_id = pointer_id;
+    args->disposition = *disposition;
+    if (FAILED(hr = vector_create( &IID_IVector_InkPoint, &point_vector_iids, NULL, 0, (void **)&args->points )))
+    {
+        free( args );
+        return hr;
+    }
+    for (i = 0; SUCCEEDED(hr) && i < count; i++)
+    {
+        if (FAILED(hr = point_create( &points[i], &point ))) break;
+        hr = IVector_InkPoint_Append( args->points, point );
+        IInkPoint_Release( point );
+    }
+
+    if (SUCCEEDED(hr))
+        event_handlers_invoke( handlers, &impl->cs, (IInspectable *)&impl->ICoreWetStrokeUpdateSource_iface,
+                               (IInspectable *)&args->ICoreWetStrokeUpdateEventArgs_iface );
+
+    if (SUCCEEDED(hr)) hr = vector_get_elements( args->points, &elements, &size );
+    if (SUCCEEDED(hr) && size && !(*out = calloc( size, sizeof(**out) ))) hr = E_OUTOFMEMORY;
+    for (i = 0; SUCCEEDED(hr) && i < size; i++)
+        if (SUCCEEDED(point_get_data( (IInkPoint *)elements[i], &(*out)[*out_count] ))) (*out_count)++;
+    if (elements)
+    {
+        for (i = 0; i < size; i++) IInspectable_Release( elements[i] );
+        free( elements );
+    }
+    *disposition = args->disposition;
+    ICoreWetStrokeUpdateEventArgs_Release( &args->ICoreWetStrokeUpdateEventArgs_iface );
+    return hr;
+}
+
+static HRESULT append_ink_points( struct presenter *impl, const struct ink_point_data *points, UINT32 count )
+{
+    struct ink_point_data *grown;
+    UINT32 capacity;
+
+    if (impl->ink_count + count > impl->ink_capacity)
+    {
+        capacity = max( max( 64, impl->ink_capacity * 2 ), impl->ink_count + count );
+        if (!(grown = realloc( impl->ink_points, capacity * sizeof(*grown) ))) return E_OUTOFMEMORY;
+        impl->ink_points = grown;
+        impl->ink_capacity = capacity;
+    }
+    memcpy( impl->ink_points + impl->ink_count, points, count * sizeof(*points) );
+    impl->ink_count += count;
+    return S_OK;
+}
+
+/* an inked stroke has the time it started and its duration (a built one has neither) */
+static void set_stroke_times( IInkStroke *stroke, UINT64 first_us, UINT64 last_us )
+{
+    static const WCHAR *class_name = RuntimeClass_Windows_Foundation_PropertyValue;
+    IPropertyValueStatics *statics;
+    IReference_DateTime *started;
+    IReference_TimeSpan *duration;
+    IInspectable *boxed;
+    IInkStroke3 *stroke3;
+    FILETIME now;
+    DateTime start;
+    TimeSpan span;
+    HSTRING str;
+    HRESULT hr;
+
+    if (FAILED(IInkStroke_QueryInterface( stroke, &IID_IInkStroke3, (void **)&stroke3 ))) return;
+    if (FAILED(WindowsCreateString( class_name, wcslen( class_name ), &str )))
+    {
+        IInkStroke3_Release( stroke3 );
+        return;
+    }
+    hr = RoGetActivationFactory( str, &IID_IPropertyValueStatics, (void **)&statics );
+    WindowsDeleteString( str );
+    if (FAILED(hr))
+    {
+        WARN( "no PropertyValue, hr %#lx.\n", hr );
+        IInkStroke3_Release( stroke3 );
+        return;
+    }
+    span.Duration = last_us > first_us ? (last_us - first_us) * 10 : 0;
+    GetSystemTimeAsFileTime( &now );
+    start.UniversalTime = (((UINT64)now.dwHighDateTime << 32) | now.dwLowDateTime) - span.Duration;
+    if (SUCCEEDED(IPropertyValueStatics_CreateDateTime( statics, start, &boxed )))
+    {
+        if (SUCCEEDED(IInspectable_QueryInterface( boxed, &IID_IReference_DateTime, (void **)&started )))
+        {
+            IInkStroke3_put_StrokeStartedTime( stroke3, started );
+            IReference_DateTime_Release( started );
+        }
+        IInspectable_Release( boxed );
+    }
+    if (SUCCEEDED(IPropertyValueStatics_CreateTimeSpan( statics, span, &boxed )))
+    {
+        if (SUCCEEDED(IInspectable_QueryInterface( boxed, &IID_IReference_TimeSpan, (void **)&duration )))
+        {
+            IInkStroke3_put_StrokeDuration( stroke3, duration );
+            IReference_TimeSpan_Release( duration );
+        }
+        IInspectable_Release( boxed );
+    }
+    IPropertyValueStatics_Release( statics );
+    IInkStroke3_Release( stroke3 );
+}
+
+/* the stroke ends: it is made of the points inked, with the presenter's drawing attributes, kept for custom drying or
+ * added to the presenter's container, and StrokesCollected is raised */
+static HRESULT collect_stroke( struct presenter *impl )
+{
+    IInkDrawingAttributes *attributes = NULL;
+    struct collected_args *args;
+    IInkStroke *stroke = NULL, **strokes;
+    IInkStrokeContainer *container;
+    HRESULT hr;
+
+    EnterCriticalSection( &impl->cs );
+    impl->inking = FALSE;
+    if (!impl->ink_count)
+    {
+        /* the handlers took all its points */
+        LeaveCriticalSection( &impl->cs );
+        return S_OK;
+    }
+    hr = drawing_attributes_copy( impl->attributes, &attributes );
+    if (SUCCEEDED(hr)) hr = ink_stroke_create( attributes, impl->ink_points, impl->ink_count, impl->ink_pointer, &stroke );
+    if (SUCCEEDED(hr))
+        set_stroke_times( stroke, impl->ink_points[0].timestamp, impl->ink_points[impl->ink_count - 1].timestamp );
+    impl->ink_count = 0;
+    container = impl->container;
+    if (container) IInkStrokeContainer_AddRef( container );
+    if (SUCCEEDED(hr) && impl->custom_drying)
+    {
+        if (!(strokes = realloc( impl->wet_strokes, (impl->wet_count + 1) * sizeof(*strokes) ))) hr = E_OUTOFMEMORY;
+        else
+        {
+            impl->wet_strokes = strokes;
+            IInkStroke_AddRef( (strokes[impl->wet_count++] = stroke) );
+        }
+        if (container) IInkStrokeContainer_Release( container );
+        container = NULL;
+    }
+    LeaveCriticalSection( &impl->cs );
+    if (attributes) IInkDrawingAttributes_Release( attributes );
+
+    if (SUCCEEDED(hr) && container) hr = IInkStrokeContainer_AddStroke( container, stroke );
+    if (container) IInkStrokeContainer_Release( container );
+
+    if (SUCCEEDED(hr) && !(args = calloc( 1, sizeof(*args) ))) hr = E_OUTOFMEMORY;
+    if (SUCCEEDED(hr))
+    {
+        args->IInkStrokesCollectedEventArgs_iface.lpVtbl = &collected_args_vtbl;
+        args->ref = 1;
+        if (SUCCEEDED(hr = vector_view_create( &stroke_vector_iids, (IInspectable **)&stroke, 1, (void **)&args->strokes )))
+        {
+            event_handlers_invoke( &impl->strokes_collected, &impl->cs, (IInspectable *)&impl->IInkPresenter_iface,
+                                   (IInspectable *)&args->IInkStrokesCollectedEventArgs_iface );
+            IInkStrokesCollectedEventArgs_Release( &args->IInkStrokesCollectedEventArgs_iface );
+        }
+        else free( args );
+    }
+    if (stroke) IInkStroke_Release( stroke );
+    return hr;
+}
+
+/* pointer input of an InkCanvas, from the XAML framework: kinds, as the framework raises them */
+enum wine_ink_input_kind
+{
+    WINE_INK_INPUT_PRESSED = 0,
+    WINE_INK_INPUT_MOVED = 1,
+    WINE_INK_INPUT_RELEASED = 2,
+    WINE_INK_INPUT_CANCELED = 3,
+};
+
+/* a point of it, in the canvas' coordinates (device-independent pixels); the presenter fills in the out members */
+struct wine_ink_input
+{
+    FLOAT x;
+    FLOAT y;
+    FLOAT pressure;
+    UINT64 timestamp;
+    UINT32 color;          /* out: the colour of the stroke being inked, ARGB */
+    FLOAT width;           /* out: its pen's width */
+    UINT32 flags;          /* out: WINE_INK_INPUT_* */
+};
+
+#define WINE_INK_INPUT_INKED        0x1   /* the presenter took the input for a stroke */
+#define WINE_INK_INPUT_CUSTOM_DRY   0x2   /* the application draws the collected strokes (custom drying) */
+#define WINE_INK_INPUT_HIGHLIGHTER  0x4   /* the stroke is a highlighter's */
+
+/* Wine's InkPresenter inks the pointer input that its canvas gives it: a stroke from press to release, of the
+ * devices that the presenter takes, while its input is enabled and it is inking. The wet stroke update source's
+ * events are raised as the stroke grows (their handlers may change its new points, complete or cancel it); the
+ * stroke is collected at the end. Returns S_OK when the input was inked, S_FALSE when it was not the presenter's. */
+HRESULT WINAPI WineInkPresenterInput( IInkPresenter *presenter, UINT32 kind, UINT32 device, UINT32 pointer_id,
+                                      struct wine_ink_input *input )
+{
+    CoreWetStrokeDisposition disposition = CoreWetStrokeDisposition_Inking;
+    struct ink_point_data point, *points;
+    struct event_handlers *handlers;
+    struct presenter *impl;
+    BOOL take, highlighter;
+    Color color;
+    Size size;
+    UINT32 count;
+    HRESULT hr;
+
+    TRACE( "presenter %p, kind %u, device %#x, pointer_id %u, input %p.\n", presenter, kind, device, pointer_id, input );
+
+    if (!presenter || !input) return E_POINTER;
+    if (presenter->lpVtbl != &presenter_vtbl) return E_INVALIDARG;
+    impl = impl_from_IInkPresenter( presenter );
+
+    memset( &point, 0, sizeof(point) );
+    point.position.X = input->x;
+    point.position.Y = input->y;
+    point.pressure = input->pressure;
+    point.timestamp = input->timestamp;
+    input->flags = 0;
+
+    EnterCriticalSection( &impl->cs );
+    take = impl->input_enabled && (impl->device_types & device) && impl->mode == InkInputProcessingMode_Inking;
+    if (kind != WINE_INK_INPUT_PRESSED) take = impl->inking && impl->ink_pointer == pointer_id;
+    else if (take)
+    {
+        if (impl->inking) WARN( "a stroke of pointer %u was not ended.\n", impl->ink_pointer );
+        impl->inking = TRUE;
+        impl->ink_pointer = pointer_id;
+        impl->ink_count = 0;
+    }
+    IInkDrawingAttributes_get_Color( impl->attributes, &color );
+    IInkDrawingAttributes_get_Size( impl->attributes, &size );
+    highlighter = FALSE;
+    {
+        IInkDrawingAttributes2 *attributes2;
+        if (SUCCEEDED(IInkDrawingAttributes_QueryInterface( impl->attributes, &IID_IInkDrawingAttributes2, (void **)&attributes2 )))
+        {
+            boolean value = FALSE;
+            IInkDrawingAttributes2_get_DrawAsHighlighter( attributes2, &value );
+            highlighter = value;
+            IInkDrawingAttributes2_Release( attributes2 );
+        }
+    }
+    if (take)
+    {
+        input->flags = WINE_INK_INPUT_INKED | (impl->custom_drying ? WINE_INK_INPUT_CUSTOM_DRY : 0) |
+                       (highlighter ? WINE_INK_INPUT_HIGHLIGHTER : 0);
+        input->color = (color.A << 24) | (color.R << 16) | (color.G << 8) | color.B;
+        input->width = size.Width;
+    }
+    LeaveCriticalSection( &impl->cs );
+    if (!take) return S_FALSE;
+
+    switch (kind)
+    {
+    case WINE_INK_INPUT_PRESSED: handlers = &impl->wet_starting; break;
+    case WINE_INK_INPUT_MOVED: handlers = &impl->wet_continuing; break;
+    case WINE_INK_INPUT_RELEASED: handlers = &impl->wet_stopping; break;
+    case WINE_INK_INPUT_CANCELED:
+        EnterCriticalSection( &impl->cs );
+        impl->inking = FALSE;
+        impl->ink_count = 0;
+        LeaveCriticalSection( &impl->cs );
+        disposition = CoreWetStrokeDisposition_Canceled;
+        hr = raise_wet_update( impl, &impl->wet_canceled, NULL, 0, pointer_id, &disposition, &points, &count );
+        free( points );
+        return hr;
+    default:
+        return E_INVALIDARG;
+    }
+
+    if (FAILED(hr = raise_wet_update( impl, handlers, &point, 1, pointer_id, &disposition, &points, &count ))) return hr;
+    EnterCriticalSection( &impl->cs );
+    hr = append_ink_points( impl, points, count );
+    LeaveCriticalSection( &impl->cs );
+    free( points );
+    if (FAILED(hr)) return hr;
+
+    if (disposition == CoreWetStrokeDisposition_Canceled)
+    {
+        EnterCriticalSection( &impl->cs );
+        impl->inking = FALSE;
+        impl->ink_count = 0;
+        LeaveCriticalSection( &impl->cs );
+        hr = raise_wet_update( impl, &impl->wet_canceled, NULL, 0, pointer_id, &disposition, &points, &count );
+        free( points );
+        return hr;
+    }
+    if (kind == WINE_INK_INPUT_RELEASED || disposition == CoreWetStrokeDisposition_Completed)
+    {
+        disposition = CoreWetStrokeDisposition_Completed;
+        if (SUCCEEDED(hr = raise_wet_update( impl, &impl->wet_completed, NULL, 0, pointer_id, &disposition, &points, &count )))
+            free( points );
+        if (SUCCEEDED(hr)) hr = collect_stroke( impl );
+    }
+    return hr;
 }

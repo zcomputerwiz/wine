@@ -2,3 +2,4 @@
 @ stdcall -private DllCanUnloadNow()
 @ stdcall -private DllGetClassObject(ptr ptr ptr)
 @ stdcall WineInkCreatePresenter(ptr)
+@ stdcall WineInkPresenterInput(ptr long long long ptr)

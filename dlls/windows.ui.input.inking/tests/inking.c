@@ -611,6 +611,300 @@ static const struct ITypedEventHandler_InkPresenter_InkStrokesCollectedEventArgs
 
 static ITypedEventHandler_InkPresenter_InkStrokesCollectedEventArgs handler = { &handler_vtbl };
 
+/* a handler of any typed event: counts the calls, keeps the last arguments, may cancel a wet stroke */
+struct test_handler
+{
+    IUnknown IUnknown_iface;
+    LONG calls;
+    IInspectable *sender;
+    IInspectable *args;
+    BOOL cancel;
+};
+
+typedef struct test_handler_vtbl
+{
+    HRESULT (WINAPI *QueryInterface)( IUnknown *iface, REFIID iid, void **out );
+    ULONG (WINAPI *AddRef)( IUnknown *iface );
+    ULONG (WINAPI *Release)( IUnknown *iface );
+    HRESULT (WINAPI *Invoke)( IUnknown *iface, IInspectable *sender, IInspectable *args );
+} test_handler_vtbl;
+
+static HRESULT WINAPI test_handler_QueryInterface( IUnknown *iface, REFIID iid, void **out )
+{
+    *out = iface;
+    return S_OK;
+}
+
+static ULONG WINAPI test_handler_AddRef( IUnknown *iface ) { return 2; }
+static ULONG WINAPI test_handler_Release( IUnknown *iface ) { return 1; }
+
+static HRESULT WINAPI test_handler_Invoke( IUnknown *iface, IInspectable *sender, IInspectable *args )
+{
+    struct test_handler *impl = CONTAINING_RECORD( iface, struct test_handler, IUnknown_iface );
+    ICoreWetStrokeUpdateEventArgs *wet_args;
+
+    impl->calls++;
+    if (impl->args) IInspectable_Release( impl->args );
+    if ((impl->args = args)) IInspectable_AddRef( args );
+    impl->sender = sender;
+    if (impl->cancel && SUCCEEDED(IInspectable_QueryInterface( args, &IID_ICoreWetStrokeUpdateEventArgs, (void **)&wet_args )))
+    {
+        ICoreWetStrokeUpdateEventArgs_put_Disposition( wet_args, CoreWetStrokeDisposition_Canceled );
+        ICoreWetStrokeUpdateEventArgs_Release( wet_args );
+    }
+    return S_OK;
+}
+
+static const test_handler_vtbl test_handler_vtbl_impl =
+{
+    test_handler_QueryInterface,
+    test_handler_AddRef,
+    test_handler_Release,
+    test_handler_Invoke,
+};
+
+static void test_handler_init( struct test_handler *handler )
+{
+    memset( handler, 0, sizeof(*handler) );
+    handler->IUnknown_iface.lpVtbl = (IUnknownVtbl *)&test_handler_vtbl_impl;
+}
+
+static void test_handler_clear( struct test_handler *handler )
+{
+    if (handler->args) IInspectable_Release( handler->args );
+    handler->args = NULL;
+    handler->calls = 0;
+}
+
+/* WineInkPresenterInput's point (presenter.c) */
+struct wine_ink_input
+{
+    FLOAT x, y, pressure;
+    UINT64 timestamp;
+    UINT32 color;
+    FLOAT width;
+    UINT32 flags;
+};
+
+static UINT32 view_size( IVectorView_InkStroke *view )
+{
+    UINT32 size = 0xdeadbeef;
+    HRESULT hr = IVectorView_InkStroke_get_Size( view, &size );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    return size;
+}
+
+/* pointer input of the canvas, as the XAML framework gives it: strokes are inked, raising the wet stroke updates, and
+ * collected into the container, or for custom drying */
+static void test_presenter_input(void)
+{
+    HRESULT (WINAPI *pWineInkCreatePresenter)( IInkPresenter ** );
+    HRESULT (WINAPI *pWineInkPresenterInput)( IInkPresenter *, UINT32, UINT32, UINT32, struct wine_ink_input * );
+    struct test_handler collected, starting, continuing, stopping, completed, canceled;
+    ICoreWetStrokeUpdateSourceStatics *wet_statics;
+    ICoreWetStrokeUpdateEventArgs *wet_args;
+    IInkStrokesCollectedEventArgs *collected_args;
+    EventRegistrationToken tokens[6];
+    IInkStrokeContainer *container;
+    IInkSynchronizer *synchronizer;
+    IVectorView_InkStroke *strokes;
+    IVector_InkPoint *points;
+    ICoreWetStrokeUpdateSource *wet;
+    struct wine_ink_input input;
+    IInkPresenter *presenter;
+    IInkStroke *stroke;
+    IInkStroke2 *stroke2;
+    IInkStroke3 *stroke3;
+    IReference_DateTime *started;
+    IReference_TimeSpan *duration;
+    IVectorView_InkPoint *ink_points;
+    UINT32 size, pointer_id;
+    HMODULE module;
+    HSTRING str;
+    HRESULT hr;
+
+    module = GetModuleHandleW( L"windows.ui.input.inking.dll" );
+    pWineInkCreatePresenter = module ? (void *)GetProcAddress( module, "WineInkCreatePresenter" ) : NULL;
+    pWineInkPresenterInput = module ? (void *)GetProcAddress( module, "WineInkPresenterInput" ) : NULL;
+    if (!pWineInkCreatePresenter || !pWineInkPresenterInput)
+    {
+        win_skip( "WineInkPresenterInput not available, skipping tests.\n" );
+        return;
+    }
+
+    hr = pWineInkCreatePresenter( &presenter );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = WindowsCreateString( RuntimeClass_Windows_UI_Input_Inking_Core_CoreWetStrokeUpdateSource,
+                              wcslen( RuntimeClass_Windows_UI_Input_Inking_Core_CoreWetStrokeUpdateSource ), &str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = RoGetActivationFactory( str, &IID_ICoreWetStrokeUpdateSourceStatics, (void **)&wet_statics );
+    WindowsDeleteString( str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = ICoreWetStrokeUpdateSourceStatics_Create( wet_statics, presenter, &wet );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ICoreWetStrokeUpdateSourceStatics_Release( wet_statics );
+
+    test_handler_init( &collected );
+    test_handler_init( &starting );
+    test_handler_init( &continuing );
+    test_handler_init( &stopping );
+    test_handler_init( &completed );
+    test_handler_init( &canceled );
+    hr = IInkPresenter_add_StrokesCollected( presenter, (void *)&collected.IUnknown_iface, &tokens[0] );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ICoreWetStrokeUpdateSource_add_WetStrokeStarting( wet, (void *)&starting.IUnknown_iface, &tokens[1] );
+    ICoreWetStrokeUpdateSource_add_WetStrokeContinuing( wet, (void *)&continuing.IUnknown_iface, &tokens[2] );
+    ICoreWetStrokeUpdateSource_add_WetStrokeStopping( wet, (void *)&stopping.IUnknown_iface, &tokens[3] );
+    ICoreWetStrokeUpdateSource_add_WetStrokeCompleted( wet, (void *)&completed.IUnknown_iface, &tokens[4] );
+    ICoreWetStrokeUpdateSource_add_WetStrokeCanceled( wet, (void *)&canceled.IUnknown_iface, &tokens[5] );
+
+    memset( &input, 0, sizeof(input) );
+    input.pressure = 0.5;
+
+    /* the presenter takes pens only */
+    input.x = input.y = 10;
+    hr = pWineInkPresenterInput( presenter, 0, CoreInputDeviceTypes_Mouse, 1, &input );
+    ok( hr == S_FALSE, "got hr %#lx.\n", hr );
+    ok( !input.flags, "got flags %#x.\n", input.flags );
+    ok( !starting.calls, "got %ld calls.\n", starting.calls );
+    hr = pWineInkPresenterInput( presenter, 1, CoreInputDeviceTypes_Pen, 1, &input );
+    ok( hr == S_FALSE, "got hr %#lx.\n", hr );
+
+    /* a stroke: pressed, moved, released */
+    hr = pWineInkPresenterInput( presenter, 0, CoreInputDeviceTypes_Pen, 7, &input );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( input.flags == 1, "got flags %#x.\n", input.flags );
+    ok( input.color == 0xff000000, "got color %#x.\n", input.color );
+    ok( input.width == 2, "got width %f.\n", input.width );
+    ok( starting.calls == 1, "got %ld calls.\n", starting.calls );
+    ok( starting.sender == (IInspectable *)wet, "got sender %p.\n", starting.sender );
+    hr = IInspectable_QueryInterface( starting.args, &IID_ICoreWetStrokeUpdateEventArgs, (void **)&wet_args );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = ICoreWetStrokeUpdateEventArgs_get_PointerId( wet_args, &pointer_id );
+    ok( hr == S_OK && pointer_id == 7, "got hr %#lx, pointer id %u.\n", hr, pointer_id );
+    hr = ICoreWetStrokeUpdateEventArgs_get_NewInkPoints( wet_args, &points );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IVector_InkPoint_get_Size( points, &size );
+    ok( hr == S_OK && size == 1, "got hr %#lx, size %u.\n", hr, size );
+    IVector_InkPoint_Release( points );
+    ICoreWetStrokeUpdateEventArgs_Release( wet_args );
+
+    input.x = 20;
+    hr = pWineInkPresenterInput( presenter, 1, CoreInputDeviceTypes_Pen, 7, &input );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( continuing.calls == 1, "got %ld calls.\n", continuing.calls );
+    /* another pointer's input is not the stroke's */
+    hr = pWineInkPresenterInput( presenter, 1, CoreInputDeviceTypes_Pen, 8, &input );
+    ok( hr == S_FALSE, "got hr %#lx.\n", hr );
+    input.x = 30;
+    input.y = 20;
+    ok( !collected.calls, "got %ld calls.\n", collected.calls );
+    hr = pWineInkPresenterInput( presenter, 2, CoreInputDeviceTypes_Pen, 7, &input );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( stopping.calls == 1, "got %ld calls.\n", stopping.calls );
+    ok( completed.calls == 1, "got %ld calls.\n", completed.calls );
+    ok( collected.calls == 1, "got %ld calls.\n", collected.calls );
+    ok( collected.sender == (IInspectable *)presenter, "got sender %p.\n", collected.sender );
+
+    hr = IInspectable_QueryInterface( collected.args, &IID_IInkStrokesCollectedEventArgs, (void **)&collected_args );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInkStrokesCollectedEventArgs_get_Strokes( collected_args, &strokes );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( view_size( strokes ) == 1, "got %u strokes.\n", view_size( strokes ) );
+    hr = IVectorView_InkStroke_GetAt( strokes, 0, &stroke );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInkStroke_QueryInterface( stroke, &IID_IInkStroke2, (void **)&stroke2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInkStroke2_GetInkPoints( stroke2, &ink_points );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IVectorView_InkPoint_get_Size( ink_points, &size );
+    ok( hr == S_OK && size == 3, "got hr %#lx, size %u.\n", hr, size );
+    IVectorView_InkPoint_Release( ink_points );
+    IInkStroke2_Release( stroke2 );
+    /* an inked stroke has a start time and a duration (a built one has neither) */
+    hr = IInkStroke_QueryInterface( stroke, &IID_IInkStroke3, (void **)&stroke3 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    started = NULL;
+    hr = IInkStroke3_get_StrokeStartedTime( stroke3, &started );
+    ok( hr == S_OK && !!started, "got hr %#lx, started %p.\n", hr, started );
+    if (started) IReference_DateTime_Release( started );
+    duration = NULL;
+    hr = IInkStroke3_get_StrokeDuration( stroke3, &duration );
+    ok( hr == S_OK && !!duration, "got hr %#lx, duration %p.\n", hr, duration );
+    if (duration) IReference_TimeSpan_Release( duration );
+    IInkStroke3_Release( stroke3 );
+    IInkStroke_Release( stroke );
+    IVectorView_InkStroke_Release( strokes );
+    IInkStrokesCollectedEventArgs_Release( collected_args );
+
+    /* without custom drying the stroke is in the presenter's container */
+    hr = IInkPresenter_get_StrokeContainer( presenter, &container );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInkStrokeContainer_GetStrokes( container, &strokes );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( view_size( strokes ) == 1, "got %u strokes.\n", view_size( strokes ) );
+    IVectorView_InkStroke_Release( strokes );
+
+    /* a handler cancels the stroke */
+    test_handler_clear( &collected );
+    starting.cancel = TRUE;
+    hr = pWineInkPresenterInput( presenter, 0, CoreInputDeviceTypes_Pen, 7, &input );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( canceled.calls == 1, "got %ld calls.\n", canceled.calls );
+    hr = pWineInkPresenterInput( presenter, 2, CoreInputDeviceTypes_Pen, 7, &input );
+    ok( hr == S_FALSE, "got hr %#lx.\n", hr );
+    ok( !collected.calls, "got %ld calls.\n", collected.calls );
+    starting.cancel = FALSE;
+
+    /* under custom drying the strokes wait for the synchronizer */
+    hr = IInkPresenter_ActivateCustomDrying( presenter, &synchronizer );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = pWineInkPresenterInput( presenter, 0, CoreInputDeviceTypes_Pen, 7, &input );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( input.flags == 3, "got flags %#x.\n", input.flags );
+    hr = pWineInkPresenterInput( presenter, 2, CoreInputDeviceTypes_Pen, 7, &input );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( collected.calls == 1, "got %ld calls.\n", collected.calls );
+    hr = IInkStrokeContainer_GetStrokes( container, &strokes );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( view_size( strokes ) == 1, "got %u strokes.\n", view_size( strokes ) );
+    IVectorView_InkStroke_Release( strokes );
+    hr = IInkSynchronizer_BeginDry( synchronizer, &strokes );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( view_size( strokes ) == 1, "got %u strokes.\n", view_size( strokes ) );
+    IVectorView_InkStroke_Release( strokes );
+    hr = IInkSynchronizer_EndDry( synchronizer );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInkSynchronizer_BeginDry( synchronizer, &strokes );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( view_size( strokes ) == 0, "got %u strokes.\n", view_size( strokes ) );
+    IVectorView_InkStroke_Release( strokes );
+    IInkSynchronizer_EndDry( synchronizer );
+    IInkSynchronizer_Release( synchronizer );
+
+    /* input disabled */
+    hr = IInkPresenter_put_IsInputEnabled( presenter, FALSE );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = pWineInkPresenterInput( presenter, 0, CoreInputDeviceTypes_Pen, 7, &input );
+    ok( hr == S_FALSE, "got hr %#lx.\n", hr );
+
+    IInkStrokeContainer_Release( container );
+    IInkPresenter_remove_StrokesCollected( presenter, tokens[0] );
+    ICoreWetStrokeUpdateSource_remove_WetStrokeStarting( wet, tokens[1] );
+    ICoreWetStrokeUpdateSource_remove_WetStrokeContinuing( wet, tokens[2] );
+    ICoreWetStrokeUpdateSource_remove_WetStrokeStopping( wet, tokens[3] );
+    ICoreWetStrokeUpdateSource_remove_WetStrokeCompleted( wet, tokens[4] );
+    ICoreWetStrokeUpdateSource_remove_WetStrokeCanceled( wet, tokens[5] );
+    test_handler_clear( &collected );
+    test_handler_clear( &starting );
+    test_handler_clear( &continuing );
+    test_handler_clear( &stopping );
+    test_handler_clear( &completed );
+    test_handler_clear( &canceled );
+    ICoreWetStrokeUpdateSource_Release( wet );
+    IInkPresenter_Release( presenter );
+}
+
 /* the InkPresenter of an InkCanvas is made by the XAML framework, through a Wine export (WineInkCreatePresenter); the
  * expected values are those of an InkCanvas's presenter on Windows 11 */
 static void test_InkPresenter(void)
@@ -1627,6 +1921,7 @@ START_TEST(inking)
     test_InkPresenterRuler();
     test_CoreWetStrokeUpdateSource();
     test_InkPresenter();
+    test_presenter_input();
     test_InkStrokeBuilder();
     test_InkPoint();
     test_InkD2DRenderer();
