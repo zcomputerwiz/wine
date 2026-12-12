@@ -2,12 +2,14 @@ MODULE  = windows.storage.dll
 IMPORTS = shell32 combase advapi32
 
 SOURCES = \
+	accesscache.c \
 	async.c \
 	async_private.idl \
 	classes.idl \
 	fileio.c \
 	filestream.c \
 	folder.c \
+	knownfolders.c \
 	main.c \
 	storage_private.idl \
 	streams.c \

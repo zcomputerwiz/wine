@@ -726,6 +726,27 @@ BOOL WINAPI RoOriginateErrorW(HRESULT error, UINT max_len, const WCHAR *message)
 }
 
 /***********************************************************************
+ *      RoTransformError (combase.@)
+ *
+ * TRUE when the error changes, FALSE when it does not, as on Windows. Like RoOriginateError, no error information is
+ * kept (Windows sets it).
+ */
+BOOL WINAPI RoTransformError(HRESULT old_error, HRESULT new_error, HSTRING message)
+{
+    FIXME("%#lx, %#lx, %s: error information not kept\n", old_error, new_error, debugstr_hstring(message));
+    return old_error != new_error;
+}
+
+/***********************************************************************
+ *      RoTransformErrorW (combase.@)
+ */
+BOOL WINAPI RoTransformErrorW(HRESULT old_error, HRESULT new_error, UINT max_len, const WCHAR *message)
+{
+    FIXME("%#lx, %#lx, %u, %p: error information not kept\n", old_error, new_error, max_len, message);
+    return old_error != new_error;
+}
+
+/***********************************************************************
  *      RoReportUnhandledError (combase.@)
  */
 HRESULT WINAPI RoReportUnhandledError(IRestrictedErrorInfo *info)
