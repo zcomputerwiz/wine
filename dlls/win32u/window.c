@@ -442,6 +442,8 @@ void client_surface_present( struct client_surface *surface )
     pthread_mutex_unlock( &surfaces_lock );
 }
 
+static void update_surface_region( HWND hwnd );
+
 /* Copy the kept last frame of the window's offscreen client surfaces to the window again, without their renderer:
  * the window's pixels were lost (uncovered, reshaped) and the application may not draw again. Any thread may call
  * this; the surfaces lock keeps it apart from the renderer's own presents. Returns whether a surface was drawn. */
@@ -450,6 +452,14 @@ static BOOL present_client_surfaces( HWND hwnd )
     struct client_surface *surface;
     BOOL ret = FALSE;
     HDC hdc;
+
+    /* the content is presented through GDI: the offscreen surface was never rendered to and would erase it, and the
+     * window surface must reach the screen where a pixel format would cut it out (BNPAD-31) */
+    if (NtUserGetProp( hwnd, WINE_DCOMP_GDI_PRESENT_PROP ))
+    {
+        update_surface_region( hwnd );
+        return FALSE;
+    }
 
     pthread_mutex_lock( &surfaces_lock );
     LIST_FOR_EACH_ENTRY( surface, &client_surfaces, struct client_surface, entry )
@@ -2218,6 +2228,15 @@ static void update_surface_region( HWND hwnd )
         NtGdiDeleteObjectApp( region );
     }
     window_surface_set_shape( win->surface, shape );
+
+    /* a window whose content is presented through GDI (BNPAD-31): its pixel format would cut the client area out of
+     * the surface, and there is no drawable of the pixel format to show there */
+    if (NtUserGetProp( hwnd, WINE_DCOMP_GDI_PRESENT_PROP ))
+    {
+        window_surface_set_clip( win->surface, shape );
+        goto done;
+    }
+
 
     if (get_window_region( hwnd, TRUE, &region, &visible )) goto done;
     if (!region) window_surface_set_clip( win->surface, shape );

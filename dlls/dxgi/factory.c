@@ -514,12 +514,30 @@ static void dcomp_drop_repaints(HWND hwnd)
  * The repaint flushes the target's window surface, and that flush would ask the same sink for a repaint again (it
  * retriggered itself, B197): while the sink's thread repaints, the window marks it, and the flushes of this thread
  * post nothing. Requests from other threads meanwhile still arrive. */
-static void dcomp_handle_repaint(HWND hwnd)
+/* One settle repaint after a GDI repaint, and only for the flush the repaint itself swallowed: the sink's flush can carry the
+ * application's own paint (it lands on the same window surface while the repaint runs) and a flush cannot tell the two
+ * apart, so no repaint is requested for it. Any later paint of the application is flushed by its own thread, which requests
+ * its repaint as usual (dcomp test_dwm_alpha_toplevel paints again at 100 ms). The delay is not a bound on when the
+ * application paints: do not raise it to catch later paints. */
+#define DCOMP_SETTLE_TIMER 0x31
+#define DCOMP_SETTLE_MS 25
+
+static void dcomp_handle_repaint(HWND hwnd, BOOL settle)
 {
+    MSG pending;
+    BOOL gdi;
+
     dcomp_drop_repaints(hwnd);
     SetPropW(hwnd, WINE_DCOMP_REPAINTING_PROP, ULongToHandle(GetCurrentThreadId()));
-    dcomp_swapchain_repaint(hwnd);
+    gdi = dcomp_swapchain_repaint(hwnd);
+    /* Drawing through GDI (wined3d_swapchain_repaint_gdi) leaves the window surface dirty until the thread's next idle
+     * flush, which would come after the mark is gone and ask for another repaint, for ever: a message peek that finds
+     * nothing flushes the surfaces now. */
+    PeekMessageW(&pending, hwnd, WM_NULL, WM_NULL, PM_NOREMOVE);
     RemovePropW(hwnd, WINE_DCOMP_REPAINTING_PROP);
+    /* The window's own painting may have written to the surface while this repaint ran, and its flush is the one
+     * flush the mark swallowed: draw once more when it has settled (BNPAD-31). */
+    if (gdi && settle) SetTimer(hwnd, DCOMP_SETTLE_TIMER, DCOMP_SETTLE_MS, NULL);
 }
 
 static LRESULT CALLBACK dcomp_swapchain_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
@@ -527,7 +545,12 @@ static LRESULT CALLBACK dcomp_swapchain_wndproc(HWND hwnd, UINT msg, WPARAM wpar
     switch (msg)
     {
         case WM_WINE_DCOMP_REPAINT:
-            dcomp_handle_repaint(hwnd);
+            dcomp_handle_repaint(hwnd, TRUE);
+            return 0;
+        case WM_TIMER:
+            if (wparam != DCOMP_SETTLE_TIMER) break;
+            KillTimer(hwnd, DCOMP_SETTLE_TIMER);
+            dcomp_handle_repaint(hwnd, FALSE);
             return 0;
         case WM_ERASEBKGND:
             return 1;
@@ -584,7 +607,13 @@ static LRESULT CALLBACK dcomp_sink_wndproc(HWND hwnd, UINT msg, WPARAM wparam, L
 {
     if (msg == WM_WINE_DCOMP_REPAINT)
     {
-        dcomp_handle_repaint(hwnd);
+        dcomp_handle_repaint(hwnd, TRUE);
+        return 0;
+    }
+    if (msg == WM_TIMER && wparam == DCOMP_SETTLE_TIMER)
+    {
+        KillTimer(hwnd, DCOMP_SETTLE_TIMER);
+        dcomp_handle_repaint(hwnd, FALSE);
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wparam, lparam);
