@@ -444,6 +444,26 @@ void client_surface_present( struct client_surface *surface )
 
 static void update_surface_region( HWND hwnd );
 
+/* Flush the surface of the top-level window of hwnd now, and no other: the flush of a thread that is not idle does
+ * nothing for 50 ms after its last idle (flush_window_surfaces), and the flush of its next idle comes later, when
+ * what held back a repaint request of the window's repaint sink is gone (dxgi, BINT-16). */
+static BOOL flush_window_surface_of( HWND hwnd )
+{
+    struct window_surface *surface = NULL;
+    HWND top = NtUserGetAncestor( hwnd, GA_ROOT );
+    WND *win;
+
+    if (!top) top = hwnd;
+    if (!(win = get_win_ptr( top )) || win == WND_DESKTOP || win == WND_OTHER_PROCESS) return FALSE;
+    if ((surface = win->surface)) window_surface_add_ref( surface );
+    release_win_ptr( win );
+    if (!surface) return FALSE;
+
+    if (surface != &dummy_surface) window_surface_flush( surface );
+    window_surface_release( surface );
+    return TRUE;
+}
+
 /* Copy the kept last frame of the window's offscreen client surfaces to the window again, without their renderer:
  * the window's pixels were lost (uncovered, reshaped) and the application may not draw again. Any thread may call
  * this; the surfaces lock keeps it apart from the renderer's own presents. Returns whether a surface was drawn. */
@@ -6740,6 +6760,9 @@ ULONG_PTR WINAPI NtUserCallHwnd( HWND hwnd, DWORD code )
 
     case NtUserCallHwnd_IsWindowInDestroy:
         return is_window_in_destroy( hwnd );
+
+    case NtUserCallHwnd_FlushWindowSurface:
+        return flush_window_surface_of( hwnd );
 
     /* temporary exports */
     case NtUserGetFullWindowHandle:

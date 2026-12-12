@@ -1337,6 +1337,7 @@ enum
     /* WineExplorer: last, so that the values above stay */
     NtUserCallHwnd_PresentClientSurfaces,
     NtUserCallHwnd_IsWindowInDestroy,
+    NtUserCallHwnd_FlushWindowSurface,
 };
 
 static inline void NtUserActivateOtherWindow( HWND hwnd )

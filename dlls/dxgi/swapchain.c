@@ -339,7 +339,8 @@ static ULONG STDMETHODCALLTYPE d3d11_swapchain_Release(IDXGISwapChain4 *iface)
     return refcount;
 }
 
-BOOL dcomp_swapchain_repaint(HWND window)
+/* Returns whether the repaint drew through GDI, and then sets gdi_target to the window it drew into. */
+BOOL dcomp_swapchain_repaint(HWND window, HWND *gdi_target)
 {
     BOOL gdi = FALSE;
     struct d3d11_swapchain *swapchain;
@@ -379,6 +380,8 @@ BOOL dcomp_swapchain_repaint(HWND window)
             TRACE("The frame latency has no free slot, the repaint of %p is requested again.\n", window);
             PostMessageW(window, WM_WINE_DCOMP_REPAINT, 0, 0);
         }
+        /* only when the GDI path drew: the present above runs only when it did not */
+        if (gdi && gdi_target) *gdi_target = swapchain->target_hwnd;
     }
     ReleaseSRWLockShared(&dcomp_binding_lock);
     IDXGISwapChain4_Release(iface);
