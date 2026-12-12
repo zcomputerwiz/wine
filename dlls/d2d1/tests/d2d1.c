@@ -15188,6 +15188,33 @@ static void test_effect_crop(BOOL d3d11)
         {{-1.0f,  -1.0f, 20.0f, 20.0f}, {0.0f,  0.0f,  16.0f, 16.0f}},
         {{-5.0f,  -5.0f, -1.0f, -1.0f}, {0.0f,  0.0f,  0.0f,  0.0f}},
     };
+    /* The expected values come from this host probe on Windows 11 (WARP device, pixel units, C++), a 16x16 opaque
+     * white input drawn at (0,0) into a cleared 16x16 B8G8R8A8 premultiplied target:
+     *
+     *     D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_WARP, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 1,
+     *                       D3D11_SDK_VERSION, &d3d, NULL, NULL);
+     *     factory->CreateDevice(dxgi, &device);
+     *     device->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &ctx);
+     *     ctx->SetUnitMode(D2D1_UNIT_MODE_PIXELS);
+     *     ctx->CreateEffect(CLSID_D2D1Crop, &effect);
+     *     effect->SetInput(0, input);
+     *     for (mode in soft, hard) for (rect in the rectangles below)
+     *     {
+     *         effect->SetValue(D2D1_CROP_PROP_BORDER_MODE, mode);
+     *         effect->SetValue(D2D1_CROP_PROP_RECT, D2D1::Vector4F(rect.l, rect.t, rect.r, rect.b));
+     *         effect->GetOutput(&out);
+     *         ctx->GetImageLocalBounds(out, &bounds);
+     *         ctx->SetTarget(target);
+     *         ctx->BeginDraw();
+     *         ctx->Clear(D2D1::ColorF(0, 0, 0, 0));
+     *         ctx->DrawImage(out);
+     *         ctx->EndDraw();
+     *         readback->CopyFromBitmap(&origin, target, &all);   (a CPU_READ | CANNOT_DRAW bitmap)
+     *         readback->Map(D2D1_MAP_OPTIONS_READ, &map);       (the bounds and each pixel's alpha are printed)
+     *     }
+     *
+     * Each edge is rounded to the nearest pixel edge, halves up, in both modes; the soft border also weights the pixels
+     * the rectangle cuts by the part inside it. White premultiplied pixels have blue equal to alpha. */
     static const struct crop_pixel_test
     {
         D2D_VECTOR_4F crop_rect;
