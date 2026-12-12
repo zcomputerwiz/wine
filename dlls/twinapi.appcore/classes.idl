@@ -114,6 +114,7 @@ namespace Windows.ApplicationModel.Core {
 }
 namespace Windows.ApplicationModel.DataTransfer {
     runtimeclass Clipboard;
+    runtimeclass ClipboardContentOptions;
     runtimeclass DataPackage;
     runtimeclass DataTransferManager;
     runtimeclass HtmlFormatHelper;

@@ -31,6 +31,8 @@
 #include "windows.foundation.h"
 #define WIDL_using_Windows_ApplicationModel_DataTransfer
 #include "windows.applicationmodel.datatransfer.h"
+#include "initguid.h"
+#include "weakreference.h"
 
 #include "wine/test.h"
 
@@ -59,6 +61,34 @@ static void check_string( HSTRING value, const WCHAR *expected, const char *what
     ok( !wcscmp( WindowsGetStringRawBuffer( value, NULL ), expected ), "%s: got %s.\n", what,
         debugstr_w( WindowsGetStringRawBuffer( value, NULL ) ) );
     WindowsDeleteString( value );
+}
+
+/* takes the only reference to object: its weak reference resolves to it, and to NULL once it is released */
+static void check_weak_reference( IInspectable *object, const char *what )
+{
+    IWeakReferenceSource *source;
+    IWeakReference *weak;
+    IInspectable *resolved;
+    HRESULT hr;
+
+    hr = IInspectable_QueryInterface( object, &IID_IWeakReferenceSource, (void **)&source );
+    ok( hr == S_OK, "%s: got hr %#lx.\n", what, hr );
+    if (FAILED( hr ))
+    {
+        IInspectable_Release( object );
+        return;
+    }
+    hr = IWeakReferenceSource_GetWeakReference( source, &weak );
+    ok( hr == S_OK, "%s: got hr %#lx.\n", what, hr );
+    IWeakReferenceSource_Release( source );
+    hr = IWeakReference_Resolve( weak, &IID_IInspectable, &resolved );
+    ok( hr == S_OK && resolved == object, "%s: got hr %#lx, %p.\n", what, hr, resolved );
+    if (resolved) IInspectable_Release( resolved );
+    IInspectable_Release( object );
+    resolved = (IInspectable *)0xdeadbeef;
+    hr = IWeakReference_Resolve( weak, &IID_IInspectable, &resolved );
+    ok( hr == S_OK && !resolved, "%s: got hr %#lx, %p.\n", what, hr, resolved );
+    IWeakReference_Release( weak );
 }
 
 static void test_StandardDataFormats(void)
@@ -258,6 +288,10 @@ static void test_DataPackage(void)
 
     IDataPackageView_Release( view );
     IDataPackage_Release( package );
+
+    hr = IActivationFactory_ActivateInstance( factory, &inspectable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_weak_reference( inspectable, "DataPackage" );
     IActivationFactory_Release( factory );
 }
 
@@ -334,6 +368,116 @@ static void test_Clipboard(void)
     IClipboardStatics_Release( statics );
 }
 
+static void test_ClipboardContentOptions(void)
+{
+    IVector_HSTRING *roaming, *roaming2, *history;
+    IClipboardContentOptions *options;
+    IClipboardStatics2 *statics2;
+    IActivationFactory *factory;
+    IInspectable *inspectable;
+    IDataPackage *package;
+    IUnknown *unknown;
+    TrustLevel trust;
+    HSTRING str;
+    boolean flag;
+    UINT32 size;
+    HRESULT hr;
+
+    if (!(factory = get_factory( RuntimeClass_Windows_ApplicationModel_DataTransfer_ClipboardContentOptions,
+                                 &IID_IActivationFactory ))) return;
+    hr = IActivationFactory_QueryInterface( factory, &IID_IAgileObject, (void **)&unknown );
+    ok( hr == E_NOINTERFACE, "got hr %#lx.\n", hr );
+
+    hr = IActivationFactory_ActivateInstance( factory, &inspectable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInspectable_QueryInterface( inspectable, &IID_IAgileObject, (void **)&unknown );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IUnknown_Release( unknown );
+    hr = IInspectable_GetRuntimeClassName( inspectable, &str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_string( str, L"Windows.ApplicationModel.DataTransfer.ClipboardContentOptions", "class name" );
+    hr = IInspectable_GetTrustLevel( inspectable, &trust );
+    ok( hr == S_OK && trust == BaseTrust, "got hr %#lx, trust %d.\n", hr, trust );
+    hr = IInspectable_QueryInterface( inspectable, &IID_IClipboardContentOptions, (void **)&options );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IInspectable_Release( inspectable );
+
+    flag = FALSE;
+    hr = IClipboardContentOptions_get_IsRoamable( options, &flag );
+    ok( hr == S_OK && flag == TRUE, "got hr %#lx, flag %d.\n", hr, flag );
+    flag = FALSE;
+    hr = IClipboardContentOptions_get_IsAllowedInHistory( options, &flag );
+    ok( hr == S_OK && flag == TRUE, "got hr %#lx, flag %d.\n", hr, flag );
+    hr = IClipboardContentOptions_put_IsRoamable( options, FALSE );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IClipboardContentOptions_put_IsAllowedInHistory( options, FALSE );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IClipboardContentOptions_get_IsRoamable( options, &flag );
+    ok( hr == S_OK && flag == FALSE, "got hr %#lx, flag %d.\n", hr, flag );
+    hr = IClipboardContentOptions_get_IsAllowedInHistory( options, &flag );
+    ok( hr == S_OK && flag == FALSE, "got hr %#lx, flag %d.\n", hr, flag );
+    /* any nonzero value reads back as TRUE */
+    hr = IClipboardContentOptions_put_IsRoamable( options, 2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IClipboardContentOptions_get_IsRoamable( options, &flag );
+    ok( hr == S_OK && flag == TRUE, "got hr %#lx, flag %d.\n", hr, flag );
+
+    /* each format list is one vector, empty at first, and the same object on every get */
+    hr = IClipboardContentOptions_get_RoamingFormats( options, &roaming );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IClipboardContentOptions_get_RoamingFormats( options, &roaming2 );
+    ok( hr == S_OK && roaming == roaming2, "got hr %#lx, %p, %p.\n", hr, roaming, roaming2 );
+    hr = IClipboardContentOptions_get_HistoryFormats( options, &history );
+    ok( hr == S_OK && history != roaming, "got hr %#lx, %p.\n", hr, history );
+    hr = IVector_HSTRING_get_Size( roaming, &size );
+    ok( hr == S_OK && !size, "got hr %#lx, size %u.\n", hr, size );
+    hr = IVector_HSTRING_get_Size( history, &size );
+    ok( hr == S_OK && !size, "got hr %#lx, size %u.\n", hr, size );
+    str = hstr( L"Text" );
+    hr = IVector_HSTRING_Append( roaming, str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsDeleteString( str );
+    IVector_HSTRING_Release( roaming );
+    IVector_HSTRING_Release( roaming2 );
+    hr = IClipboardContentOptions_get_RoamingFormats( options, &roaming );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IVector_HSTRING_get_Size( roaming, &size );
+    ok( hr == S_OK && size == 1, "got hr %#lx, size %u.\n", hr, size );
+    IVector_HSTRING_Release( roaming );
+    hr = IVector_HSTRING_get_Size( history, &size );
+    ok( hr == S_OK && !size, "got hr %#lx, size %u.\n", hr, size );
+    IVector_HSTRING_Release( history );
+    hr = IActivationFactory_ActivateInstance( factory, &inspectable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_weak_reference( inspectable, "ClipboardContentOptions" );
+    IActivationFactory_Release( factory );
+
+    /* the options go to SetContentWithOptions (Snipping Tool copies its snip with them) */
+    factory = get_factory( RuntimeClass_Windows_ApplicationModel_DataTransfer_DataPackage, &IID_IActivationFactory );
+    hr = IActivationFactory_ActivateInstance( factory, &inspectable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IInspectable_QueryInterface( inspectable, &IID_IDataPackage, (void **)&package );
+    IInspectable_Release( inspectable );
+    IActivationFactory_Release( factory );
+    str = hstr( L"with options" );
+    hr = IDataPackage_SetText( package, str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsDeleteString( str );
+    /* Windows refuses the Clipboard statics to this test process (0x8000001d), which test_Clipboard reports */
+    str = hstr( RuntimeClass_Windows_ApplicationModel_DataTransfer_Clipboard );
+    hr = RoGetActivationFactory( str, &IID_IClipboardStatics2, (void **)&statics2 );
+    WindowsDeleteString( str );
+    if (SUCCEEDED( hr ))
+    {
+        flag = FALSE;
+        hr = IClipboardStatics2_SetContentWithOptions( statics2, package, options, &flag );
+        ok( hr == S_OK && flag == TRUE, "got hr %#lx, flag %d.\n", hr, flag );
+        IClipboardStatics2_Release( statics2 );
+    }
+    IDataPackage_Release( package );
+    IClipboardContentOptions_Release( options );
+}
+
 START_TEST(datatransfer)
 {
     HRESULT hr;
@@ -345,6 +489,7 @@ START_TEST(datatransfer)
     test_HtmlFormatHelper();
     test_DataPackage();
     test_Clipboard();
+    test_ClipboardContentOptions();
 
     RoUninitialize();
 }
