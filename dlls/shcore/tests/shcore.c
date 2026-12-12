@@ -32,6 +32,11 @@
 #include "lmjoin.h"
 #include "lmapibuf.h"
 #include "featurestagingapi.h"
+#include "winstring.h"
+#include "roapi.h"
+#define WIDL_using_Windows_Foundation
+#define WIDL_using_Windows_Storage_Streams
+#include "windows.storage.streams.h"
 
 #include "wine/test.h"
 
@@ -53,6 +58,7 @@ static DWORD (WINAPI *pSHRegGetPathA)(HKEY, const char *, const char *, char *, 
 static DWORD (WINAPI *pSHCopyKeyA)(HKEY, const char *, HKEY, DWORD);
 static HRESULT (WINAPI *pSHCreateStreamOnFileA)(const char *path, DWORD mode, IStream **stream);
 static HRESULT (WINAPI *pIStream_Size)(IStream *stream, ULARGE_INTEGER *size);
+static HRESULT (WINAPI *pCreateStreamOverRandomAccessStream)(IUnknown *, REFIID, void **);
 
 /* Keys used for testing */
 #define REG_TEST_KEY        "Software\\Wine\\Test"
@@ -88,6 +94,7 @@ static void init(HMODULE hshcore)
     X(SHCopyKeyA);
     X(SHCreateStreamOnFileA);
     X(IStream_Size);
+    X(CreateStreamOverRandomAccessStream);
 #undef X
 }
 
@@ -898,6 +905,145 @@ static void test_feature_variant(HMODULE hshcore)
     }
 }
 
+static void test_CreateStreamOverRandomAccessStream(void)
+{
+    static const WCHAR class_name[] = L"Windows.Storage.Streams.InMemoryRandomAccessStream";
+    LARGE_INTEGER move;
+    ULARGE_INTEGER pos, size;
+    IRandomAccessStream *ras;
+    IStream *stream, *clone;
+    IInspectable *inspectable;
+    UINT64 ras_size, ras_pos;
+    char buffer[16];
+    HSTRING name;
+    STATSTG stat;
+    ULONG count;
+    HRESULT hr;
+
+    if (!pCreateStreamOverRandomAccessStream)
+    {
+        win_skip("CreateStreamOverRandomAccessStream is not available.\n");
+        return;
+    }
+
+    hr = RoInitialize(RO_INIT_MULTITHREADED);
+    ok(hr == S_OK || hr == S_FALSE, "RoInitialize returned %#lx.\n", hr);
+    WindowsCreateString(class_name, wcslen(class_name), &name);
+    hr = RoActivateInstance(name, &inspectable);
+    WindowsDeleteString(name);
+    if (FAILED(hr))
+    {
+        win_skip("InMemoryRandomAccessStream is not available, hr %#lx.\n", hr);
+        RoUninitialize();
+        return;
+    }
+    hr = IInspectable_QueryInterface(inspectable, &IID_IRandomAccessStream, (void **)&ras);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    IInspectable_Release(inspectable);
+
+    /* a NULL stream crashes on Windows */
+    hr = pCreateStreamOverRandomAccessStream((IUnknown *)ras, &IID_IStream, (void **)&stream);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+
+    hr = IStream_Write(stream, "hello world", 11, &count);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok(count == 11, "Got count %lu.\n", count);
+    /* the writes reach the WinRT stream */
+    hr = IRandomAccessStream_get_Size(ras, &ras_size);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok(ras_size == 11, "Got size %I64u.\n", ras_size);
+    /* the wrapper's position is its own */
+    hr = IRandomAccessStream_get_Position(ras, &ras_pos);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok(ras_pos == 0, "Got position %I64u.\n", ras_pos);
+
+    memset(&stat, 0xcc, sizeof(stat));
+    hr = IStream_Stat(stream, &stat, STATFLAG_NONAME);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok(stat.type == STGTY_STREAM, "Got type %lu.\n", stat.type);
+    ok(stat.cbSize.QuadPart == 11, "Got size %I64u.\n", stat.cbSize.QuadPart);
+
+    move.QuadPart = 0;
+    hr = IStream_Seek(stream, move, STREAM_SEEK_SET, &pos);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok(pos.QuadPart == 0, "Got position %I64u.\n", pos.QuadPart);
+    memset(buffer, 0, sizeof(buffer));
+    hr = IStream_Read(stream, buffer, 5, &count);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok(count == 5 && !memcmp(buffer, "hello", 5), "Got %lu bytes %s.\n", count, debugstr_an(buffer, count));
+
+    move.QuadPart = 1;
+    hr = IStream_Seek(stream, move, STREAM_SEEK_CUR, &pos);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok(pos.QuadPart == 6, "Got position %I64u.\n", pos.QuadPart);
+    move.QuadPart = -3;
+    hr = IStream_Seek(stream, move, STREAM_SEEK_END, &pos);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok(pos.QuadPart == 8, "Got position %I64u.\n", pos.QuadPart);
+    /* a read past the end returns what there is */
+    memset(buffer, 0, sizeof(buffer));
+    hr = IStream_Read(stream, buffer, sizeof(buffer), &count);
+    ok(hr == S_OK || hr == S_FALSE, "Got hr %#lx.\n", hr);
+    ok(count == 3 && !memcmp(buffer, "rld", 3), "Got %lu bytes %s.\n", count, debugstr_an(buffer, count));
+
+    size.QuadPart = 4;
+    hr = IStream_SetSize(stream, size);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    hr = IRandomAccessStream_get_Size(ras, &ras_size);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok(ras_size == 4, "Got size %I64u.\n", ras_size);
+
+    /* Commit flushes the stream (Wine's InMemoryRandomAccessStream has no FlushAsync) */
+    hr = IStream_Commit(stream, STGC_DEFAULT);
+    todo_wine ok(hr == S_OK, "Got hr %#lx.\n", hr);
+
+    clone = NULL;
+    hr = IStream_Clone(stream, &clone);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    if (clone)
+    {
+        move.QuadPart = 0;
+        IStream_Seek(clone, move, STREAM_SEEK_SET, NULL);
+        memset(buffer, 0, sizeof(buffer));
+        hr = IStream_Read(clone, buffer, sizeof(buffer), &count);
+        ok(hr == S_OK || hr == S_FALSE, "Got hr %#lx.\n", hr);
+        ok(count == 4 && !memcmp(buffer, "hell", 4), "Got %lu bytes %s.\n", count, debugstr_an(buffer, count));
+        IStream_Release(clone);
+    }
+
+    IStream_Release(stream);
+
+    /* a new wrapper starts at 0 whatever the stream's position, and its seeks and reads leave the stream's alone */
+    hr = IRandomAccessStream_Seek(ras, 2);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    hr = pCreateStreamOverRandomAccessStream((IUnknown *)ras, &IID_IStream, (void **)&stream);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    move.QuadPart = 0;
+    hr = IStream_Seek(stream, move, STREAM_SEEK_CUR, &pos);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok(pos.QuadPart == 0, "Got position %I64u.\n", pos.QuadPart);
+    move.QuadPart = 3;
+    hr = IStream_Seek(stream, move, STREAM_SEEK_SET, &pos);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    IRandomAccessStream_get_Position(ras, &ras_pos);
+    ok(ras_pos == 2, "Got position %I64u.\n", ras_pos);
+    memset(buffer, 0, sizeof(buffer));
+    hr = IStream_Read(stream, buffer, 1, &count);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok(count == 1 && buffer[0] == 'l', "Got %lu bytes %s.\n", count, debugstr_an(buffer, count));
+    IRandomAccessStream_get_Position(ras, &ras_pos);
+    ok(ras_pos == 2, "Got position %I64u.\n", ras_pos);
+    IRandomAccessStream_Seek(ras, 0);
+    move.QuadPart = 0;
+    hr = IStream_Seek(stream, move, STREAM_SEEK_CUR, &pos);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok(pos.QuadPart == 4, "Got position %I64u.\n", pos.QuadPart);
+    IStream_Release(stream);
+
+    IRandomAccessStream_Release(ras);
+    RoUninitialize();
+}
+
 START_TEST(shcore)
 {
     HMODULE hshcore = LoadLibraryA("shcore.dll");
@@ -926,4 +1072,5 @@ START_TEST(shcore)
     test_stream_size();
     test_IsOS_domain_member(hshcore);
     test_feature_variant(hshcore);
+    test_CreateStreamOverRandomAccessStream();
 }

@@ -20,7 +20,8 @@
 
 /* Every call of the IStream waits for the asynchronous call of the stream it wraps. Reads and writes go through a
  * buffer over the caller's memory (IBufferByteAccess), so no data is copied unless the stream answers a read with a
- * buffer of its own. The position is the stream's own: the wrapper and the stream move together. */
+ * buffer of its own. As on Windows, the wrapper has a position of its own, starting at 0, and leaves the stream's
+ * position where it was: each read or write seeks the stream to the wrapper's position and back. */
 
 #include <stdarg.h>
 
@@ -297,6 +298,7 @@ struct ras_stream
     IRandomAccessStream *stream;
     IInputStream *input;
     IOutputStream *output;
+    UINT64 position;
 };
 
 static inline struct ras_stream *impl_from_IStream(IStream *iface)
@@ -304,7 +306,23 @@ static inline struct ras_stream *impl_from_IStream(IStream *iface)
     return CONTAINING_RECORD(iface, struct ras_stream, IStream_iface);
 }
 
-static HRESULT ras_stream_create(IRandomAccessStream *stream, IStream **out);
+static HRESULT ras_stream_create(IRandomAccessStream *stream, UINT64 position, IStream **out);
+
+/* move the stream to the wrapper's position, keeping the stream's own */
+static HRESULT stream_enter(struct ras_stream *impl, UINT64 *saved)
+{
+    HRESULT hr;
+
+    if (FAILED(hr = IRandomAccessStream_get_Position(impl->stream, saved))) return hr;
+    return IRandomAccessStream_Seek(impl->stream, impl->position);
+}
+
+/* take the position the call left the stream at as the wrapper's, and put the stream's back */
+static void stream_leave(struct ras_stream *impl, UINT64 saved)
+{
+    IRandomAccessStream_get_Position(impl->stream, &impl->position);
+    IRandomAccessStream_Seek(impl->stream, saved);
+}
 
 static HRESULT WINAPI ras_stream_QueryInterface(IStream *iface, REFIID iid, void **out)
 {
@@ -355,6 +373,7 @@ static HRESULT WINAPI ras_stream_Read(IStream *iface, void *data, ULONG size, UL
     struct waiter *waiter;
     IBuffer *result;
     UINT32 length = 0;
+    UINT64 saved;
     BYTE *bytes;
     HRESULT hr;
 
@@ -368,6 +387,12 @@ static HRESULT WINAPI ras_stream_Read(IStream *iface, void *data, ULONG size, UL
     {
         IBuffer_Release(&buffer->IBuffer_iface);
         return E_OUTOFMEMORY;
+    }
+    if (FAILED(hr = stream_enter(impl, &saved)))
+    {
+        IUnknown_Release(&waiter->IUnknown_iface);
+        IBuffer_Release(&buffer->IBuffer_iface);
+        return hr;
     }
     if (SUCCEEDED(hr = IInputStream_ReadAsync(impl->input, &buffer->IBuffer_iface, size, InputStreamOptions_None, &operation)))
     {
@@ -392,6 +417,7 @@ static HRESULT WINAPI ras_stream_Read(IStream *iface, void *data, ULONG size, UL
         }
         IAsyncOperationWithProgress_IBuffer_UINT32_Release(operation);
     }
+    stream_leave(impl, saved);
     IUnknown_Release(&waiter->IUnknown_iface);
     IBuffer_Release(&buffer->IBuffer_iface);
     if (FAILED(hr)) return hr;
@@ -406,6 +432,7 @@ static HRESULT WINAPI ras_stream_Write(IStream *iface, const void *data, ULONG s
     struct memory_buffer *buffer;
     struct waiter *waiter;
     UINT32 done = 0;
+    UINT64 saved;
     HRESULT hr;
 
     TRACE("iface %p, data %p, size %lu, written %p.\n", iface, data, size, written);
@@ -419,6 +446,12 @@ static HRESULT WINAPI ras_stream_Write(IStream *iface, const void *data, ULONG s
         IBuffer_Release(&buffer->IBuffer_iface);
         return E_OUTOFMEMORY;
     }
+    if (FAILED(hr = stream_enter(impl, &saved)))
+    {
+        IUnknown_Release(&waiter->IUnknown_iface);
+        IBuffer_Release(&buffer->IBuffer_iface);
+        return hr;
+    }
     if (SUCCEEDED(hr = IOutputStream_WriteAsync(impl->output, &buffer->IBuffer_iface, &operation)))
     {
         if (SUCCEEDED(hr = IAsyncOperationWithProgress_UINT32_UINT32_put_Completed(operation,
@@ -430,6 +463,7 @@ static HRESULT WINAPI ras_stream_Write(IStream *iface, const void *data, ULONG s
         }
         IAsyncOperationWithProgress_UINT32_UINT32_Release(operation);
     }
+    stream_leave(impl, saved);
     IUnknown_Release(&waiter->IUnknown_iface);
     IBuffer_Release(&buffer->IBuffer_iface);
     if (FAILED(hr)) return hr;
@@ -449,13 +483,13 @@ static HRESULT WINAPI ras_stream_Seek(IStream *iface, LARGE_INTEGER move, DWORD 
     switch (origin)
     {
     case STREAM_SEEK_SET: break;
-    case STREAM_SEEK_CUR: if (FAILED(hr = IRandomAccessStream_get_Position(impl->stream, &base))) return hr; break;
+    case STREAM_SEEK_CUR: base = impl->position; break;
     case STREAM_SEEK_END: if (FAILED(hr = IRandomAccessStream_get_Size(impl->stream, &base))) return hr; break;
     default: return STG_E_INVALIDFUNCTION;
     }
     target = (LONGLONG)base + move.QuadPart;
     if (target < 0) return STG_E_INVALIDFUNCTION;
-    if (FAILED(hr = IRandomAccessStream_Seek(impl->stream, target))) return hr;
+    impl->position = target;
     if (position) position->QuadPart = target;
     return S_OK;
 }
@@ -561,17 +595,12 @@ static HRESULT WINAPI ras_stream_Stat(IStream *iface, STATSTG *stat, DWORD flags
 static HRESULT WINAPI ras_stream_Clone(IStream *iface, IStream **out)
 {
     struct ras_stream *impl = impl_from_IStream(iface);
-    IRandomAccessStream *clone;
-    HRESULT hr;
 
     TRACE("iface %p, out %p.\n", iface, out);
 
     if (!out) return STG_E_INVALIDPOINTER;
-    *out = NULL;
-    if (FAILED(hr = IRandomAccessStream_CloneStream(impl->stream, &clone))) return hr;
-    hr = ras_stream_create(clone, out);
-    IRandomAccessStream_Release(clone);
-    return hr;
+    /* another wrapper over the same stream, at the same position */
+    return ras_stream_create(impl->stream, impl->position, out);
 }
 
 static const IStreamVtbl ras_stream_vtbl =
@@ -592,7 +621,7 @@ static const IStreamVtbl ras_stream_vtbl =
     ras_stream_Clone,
 };
 
-static HRESULT ras_stream_create(IRandomAccessStream *stream, IStream **out)
+static HRESULT ras_stream_create(IRandomAccessStream *stream, UINT64 position, IStream **out)
 {
     struct ras_stream *impl;
     boolean can_read = FALSE, can_write = FALSE;
@@ -600,6 +629,7 @@ static HRESULT ras_stream_create(IRandomAccessStream *stream, IStream **out)
     if (!(impl = calloc(1, sizeof(*impl)))) return E_OUTOFMEMORY;
     impl->IStream_iface.lpVtbl = &ras_stream_vtbl;
     impl->ref = 1;
+    impl->position = position;
     IRandomAccessStream_AddRef((impl->stream = stream));
     IRandomAccessStream_get_CanRead(stream, &can_read);
     IRandomAccessStream_get_CanWrite(stream, &can_write);
@@ -624,7 +654,7 @@ HRESULT WINAPI CreateStreamOverRandomAccessStream(IUnknown *random_access_stream
     *ppv = NULL;
     if (!random_access_stream) return E_INVALIDARG;
     if (FAILED(hr = IUnknown_QueryInterface(random_access_stream, &IID_IRandomAccessStream, (void **)&stream))) return hr;
-    hr = ras_stream_create(stream, &wrapper);
+    hr = ras_stream_create(stream, 0, &wrapper);
     IRandomAccessStream_Release(stream);
     if (FAILED(hr)) return hr;
     hr = IStream_QueryInterface(wrapper, riid, ppv);
