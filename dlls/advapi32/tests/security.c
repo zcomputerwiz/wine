@@ -10448,6 +10448,119 @@ static void test_primary_thread_token(void)
     CloseHandle( process );
 }
 
+static void test_GetEffectiveRightsFromAcl(void)
+{
+    /* Rows measured on Windows 11 at both widths (scripts/probe-effective-rights.c in WineExplorer). */
+    static const struct
+    {
+        const char *dacl;
+        const char *trustee;
+        DWORD err;
+        ACCESS_MASK mask;
+    }
+    tests[] =
+    {
+        { "(A;;0x1301bf;;;S-1-5-80-1-2-3-4-5)", "S-1-5-80-1-2-3-4-5", ERROR_SUCCESS, 0x1301bf },
+        { "(A;;FA;;;SY)(A;;FA;;;BA)", "S-1-5-80-1-2-3-4-5", ERROR_SUCCESS, 0 },
+        { "(A;;FR;;;S-1-5-80-1-2-3-4-5)(A;;0x2;;;S-1-5-80-1-2-3-4-5)", "S-1-5-80-1-2-3-4-5", ERROR_SUCCESS, 0x12008b },
+        { "(D;;0x2;;;S-1-5-80-1-2-3-4-5)(A;;FA;;;S-1-5-80-1-2-3-4-5)", "S-1-5-80-1-2-3-4-5", ERROR_SUCCESS, 0x1f01fd },
+        { "(A;;FA;;;S-1-5-80-1-2-3-4-5)(D;;0x2;;;S-1-5-80-1-2-3-4-5)", "S-1-5-80-1-2-3-4-5", ERROR_INVALID_ACL, 0 },
+        { "(A;;FR;;;WD)", "S-1-5-80-1-2-3-4-5", ERROR_SUCCESS, 0x120089 },
+        { "(A;;FR;;;AU)", "S-1-5-80-1-2-3-4-5", ERROR_SUCCESS, 0 },
+        { "(A;;FR;;;BU)", "S-1-5-80-1-2-3-4-5", ERROR_SUCCESS, 0 },
+        { "(D;;0x2;;;WD)(A;;FA;;;S-1-5-80-1-2-3-4-5)", "S-1-5-80-1-2-3-4-5", ERROR_SUCCESS, 0x1f01fd },
+        { "(A;;GA;;;S-1-5-80-1-2-3-4-5)", "S-1-5-80-1-2-3-4-5", ERROR_SUCCESS, 0 },
+        { "(A;;GR;;;S-1-5-80-1-2-3-4-5)", "S-1-5-80-1-2-3-4-5", ERROR_SUCCESS, 0 },
+        { "(A;CIIO;FA;;;S-1-5-80-1-2-3-4-5)", "S-1-5-80-1-2-3-4-5", ERROR_SUCCESS, 0 },
+        { "(A;ID;FR;;;S-1-5-80-1-2-3-4-5)", "S-1-5-80-1-2-3-4-5", ERROR_SUCCESS, 0x120089 },
+        { "(A;CI;FR;;;S-1-5-80-1-2-3-4-5)", "S-1-5-80-1-2-3-4-5", ERROR_SUCCESS, 0x120089 },
+        { "(A;;FA;;;CO)", "S-1-5-80-1-2-3-4-5", ERROR_SUCCESS, 0 },
+        { "(A;;FA;;;BA)(A;;FR;;;BU)", "S-1-5-32-544", ERROR_SUCCESS, 0x1f01ff },
+        { "(A;;FR;;;WD)(A;;FA;;;BA)", "S-1-1-0", ERROR_SUCCESS, 0x120089 },
+        { "(A;;0x1;;;SY)(A;;0x2;;;BU)(A;;0x4;;;BA)(A;;0x8;;;AU)(A;;0x20;;;WD)", "S-1-5-18", ERROR_SUCCESS, 0x21 },
+        { "(A;;0x2;;;BU)(A;;0x4;;;BA)(A;;0x8;;;AU)(A;;0x20;;;WD)", "S-1-5-32-544", ERROR_SUCCESS, 0x24 },
+        { "", "S-1-5-80-1-2-3-4-5", ERROR_SUCCESS, 0 },
+    };
+    static const GUID object_type = {0xbf967aba, 0x0de6, 0x11d0, {0xa2, 0x85, 0x00, 0xaa, 0x00, 0x30, 0x49, 0xe2}};
+    DWORD acl_buf[64], ace_buf[16];
+    ACE_HEADER *ace = (ACE_HEADER *)ace_buf;
+    PSECURITY_DESCRIPTOR sd;
+    BOOL present, defaulted;
+    WCHAR everyone[] = L"Everyone", bogus[] = L"NoSuchAccount-wex";
+    char sddl[512];
+    TRUSTEEW trustee;
+    ACCESS_MASK mask;
+    PACL acl;
+    PSID sid;
+    DWORD err, i;
+    BOOL ret;
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context( "%lu", i );
+        sprintf( sddl, "D:%s", tests[i].dacl );
+        ret = ConvertStringSecurityDescriptorToSecurityDescriptorA( sddl, SDDL_REVISION_1, &sd, NULL );
+        ok( ret, "got error %lu\n", GetLastError() );
+        acl = NULL;
+        ret = GetSecurityDescriptorDacl( sd, &present, &acl, &defaulted );
+        ok( ret && present, "no DACL\n" );
+        ret = ConvertStringSidToSidA( tests[i].trustee, &sid );
+        ok( ret, "got error %lu\n", GetLastError() );
+        BuildTrusteeWithSidW( &trustee, sid );
+        mask = 0xdeadbeef;
+        err = GetEffectiveRightsFromAclW( acl, &trustee, &mask );
+        ok( err == tests[i].err, "got error %lu\n", err );
+        if (!err) ok( mask == tests[i].mask, "got mask %#lx\n", mask );
+        LocalFree( sid );
+        LocalFree( sd );
+        winetest_pop_context();
+    }
+
+    /* by name */
+    ret = ConvertStringSecurityDescriptorToSecurityDescriptorA( "D:(A;;FR;;;WD)(A;;FA;;;BA)", SDDL_REVISION_1,
+                                                                &sd, NULL );
+    ok( ret, "got error %lu\n", GetLastError() );
+    GetSecurityDescriptorDacl( sd, &present, &acl, &defaulted );
+    BuildTrusteeWithNameW( &trustee, everyone );
+    mask = 0xdeadbeef;
+    err = GetEffectiveRightsFromAclW( acl, &trustee, &mask );
+    ok( !err, "got error %lu\n", err );
+    ok( mask == 0x120089, "got mask %#lx\n", mask );
+    BuildTrusteeWithNameW( &trustee, bogus );
+    mask = 0xdeadbeef;
+    err = GetEffectiveRightsFromAclW( acl, &trustee, &mask );
+    ok( err == ERROR_NONE_MAPPED, "got error %lu\n", err );
+    LocalFree( sd );
+
+    ConvertStringSidToSidA( "S-1-5-80-1-2-3-4-5", &sid );
+    BuildTrusteeWithSidW( &trustee, sid );
+
+    /* an object ACE */
+    acl = (PACL)acl_buf;
+    /* built by hand: RtlAddAccessAllowedObjectAce is a stub */
+    memset( ace_buf, 0, sizeof(ace_buf) );
+    ace->AceType = ACCESS_ALLOWED_OBJECT_ACE_TYPE;
+    ace_buf[1] = 0x1; /* Mask */
+    ace_buf[2] = ACE_OBJECT_TYPE_PRESENT; /* Flags */
+    memcpy( &ace_buf[3], &object_type, sizeof(object_type) );
+    memcpy( &ace_buf[7], sid, GetLengthSid( sid ) );
+    ace->AceSize = 7 * sizeof(DWORD) + GetLengthSid( sid );
+    ret = InitializeAcl( acl, sizeof(acl_buf), ACL_REVISION4 );
+    ok( ret, "got error %lu\n", GetLastError() );
+    ret = AddAce( acl, ACL_REVISION4, MAXDWORD, ace, ace->AceSize );
+    ok( ret, "got error %lu\n", GetLastError() );
+    mask = 0xdeadbeef;
+    err = GetEffectiveRightsFromAclW( acl, &trustee, &mask );
+    ok( err == ERROR_UNKNOWN_PROPERTY, "got error %lu\n", err );
+
+    /* a NULL ACL grants everything */
+    mask = 0xdeadbeef;
+    err = GetEffectiveRightsFromAclW( NULL, &trustee, &mask );
+    ok( !err, "got error %lu\n", err );
+    ok( mask == 0x3ffffff, "got mask %#lx\n", mask );
+    LocalFree( sid );
+}
+
 START_TEST(security)
 {
     init();
@@ -10541,6 +10654,7 @@ START_TEST(security)
     test_restricted_token_empty_intersection_access_check();
     test_claim_security_attributes();
     test_revoke_access_acl();
+    test_GetEffectiveRightsFromAcl();
     test_primary_thread_token();
 
     /* Must be the last test, modifies process token */
