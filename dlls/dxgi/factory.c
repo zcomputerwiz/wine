@@ -18,6 +18,7 @@
  */
 
 #include "dxgi_private.h"
+#include "ntuser.h"
 #include "wine/dcomp_underlay.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(dxgi);
@@ -525,15 +526,19 @@ static void dcomp_drop_repaints(HWND hwnd)
 static void dcomp_handle_repaint(HWND hwnd, BOOL settle)
 {
     MSG pending;
+    HWND target = NULL;
     BOOL gdi;
 
     dcomp_drop_repaints(hwnd);
     SetPropW(hwnd, WINE_DCOMP_REPAINTING_PROP, ULongToHandle(GetCurrentThreadId()));
-    gdi = dcomp_swapchain_repaint(hwnd);
+    gdi = dcomp_swapchain_repaint(hwnd, &target);
     /* Drawing through GDI (wined3d_swapchain_repaint_gdi) leaves the window surface dirty until the thread's next idle
-     * flush, which would come after the mark is gone and ask for another repaint, for ever: a message peek that finds
-     * nothing flushes the surfaces now. */
-    PeekMessageW(&pending, hwnd, WM_NULL, WM_NULL, PM_NOREMOVE);
+     * flush, which would come after the mark is gone and ask for another repaint, for ever (BINT-16, B197): this
+     * thread is idle between two repaints, and a message peek flushes only when 50 ms have passed since the last
+     * idle (flush_window_surfaces), so the peek that stood here flushed nothing. The window's own surface is flushed
+     * now, while the mark is set, and no other. */
+    if (gdi && target) NtUserCallHwnd(target, NtUserCallHwnd_FlushWindowSurface);
+    else PeekMessageW(&pending, hwnd, WM_NULL, WM_NULL, PM_NOREMOVE);
     RemovePropW(hwnd, WINE_DCOMP_REPAINTING_PROP);
     /* The window's own painting may have written to the surface while this repaint ran, and its flush is the one
      * flush the mark swallowed: draw once more when it has settled (BNPAD-31). */
