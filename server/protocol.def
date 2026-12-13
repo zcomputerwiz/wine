@@ -2312,6 +2312,9 @@ struct process_info
 /* Flush a registry key */
 @REQ(flush_key)
     obj_handle_t hkey;         /* handle to the key */
+    unsigned int wait;         /* WineExplorer B273: 0 to flush, else a reply's pending value to check */
+@REPLY
+    unsigned int pending;      /* B273: a save of a hive session 0 holds that its user's server has not yet written */
 @END
 
 
