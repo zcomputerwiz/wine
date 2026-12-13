@@ -38,6 +38,7 @@
 #include "iads.h"
 #include "advapi32_misc.h"
 #include "lmcons.h"
+#include "lmaccess.h"
 #include "userenv.h"
 
 #include "wine/debug.h"
@@ -262,22 +263,210 @@ BOOL ADVAPI_GetComputerSid(PSID sid)
     return TRUE;
 }
 
+/* GetEffectiveRightsFromAcl (WineExplorer WO-B follow-up). Rules measured on Windows 11 26300, 64- and 32-bit
+ * (scripts/probe-effective-rights.c): the trustee's own ACEs, Everyone's and those of the local groups the account
+ * is a direct member of count (not Authenticated Users, Interactive or Users through them, not CREATOR OWNER); deny
+ * ACEs remove what a later allow would give; inherit-only ACEs and generic bits do not count; an explicit deny after
+ * an explicit allow is ERROR_INVALID_ACL; an object ACE is ERROR_UNKNOWN_PROPERTY; a NULL ACL grants everything.
+ * Windows' A variant also answers ERROR_NONE_MAPPED for a SID trustee with no account name that has no ACE of its
+ * own; here A converts the trustee and calls W, which does not. */
+
+/* Windows answers 0x3ffffff for a NULL ACL: every bit below the generic rights. */
+#define EFFECTIVE_RIGHTS_MASK 0x03ffffff
+#define EFFECTIVE_RIGHTS_MAX_SIDS 64
+
+struct effective_sids
+{
+    DWORD count;
+    PSID sid[EFFECTIVE_RIGHTS_MAX_SIDS];
+};
+
+static void effective_sids_add( struct effective_sids *list, const SID *sid )
+{
+    DWORD i, len = GetLengthSid( (PSID)sid );
+
+    for (i = 0; i < list->count; i++) if (EqualSid( list->sid[i], (PSID)sid )) return;
+    if (list->count == EFFECTIVE_RIGHTS_MAX_SIDS) return;
+    if (!(list->sid[list->count] = malloc( len ))) return;
+    CopySid( len, list->sid[list->count++], (PSID)sid );
+}
+
+static void effective_sids_free( struct effective_sids *list )
+{
+    while (list->count) free( list->sid[--list->count] );
+}
+
+/* the local groups a user account is a direct member of, through netapi32 (loaded on demand: it imports us) */
+static void effective_sids_add_groups( struct effective_sids *list, const SID *sid )
+{
+    NET_API_STATUS (WINAPI *pNetUserGetLocalGroups)( LPCWSTR, LPCWSTR, DWORD, DWORD, BYTE **, DWORD, DWORD *, DWORD * );
+    NET_API_STATUS (WINAPI *pNetApiBufferFree)( void * );
+    WCHAR name[256], domain[256];
+    DWORD name_len = ARRAY_SIZE(name), domain_len = ARRAY_SIZE(domain), read = 0, total = 0, i;
+    LOCALGROUP_USERS_INFO_0 *groups = NULL;
+    SID_NAME_USE use;
+    HMODULE netapi;
+
+    if (!LookupAccountSidW( NULL, (PSID)sid, name, &name_len, domain, &domain_len, &use ) || use != SidTypeUser)
+        return;
+    if (!(netapi = LoadLibraryW( L"netapi32.dll" ))) return;
+    pNetUserGetLocalGroups = (void *)GetProcAddress( netapi, "NetUserGetLocalGroups" );
+    pNetApiBufferFree = (void *)GetProcAddress( netapi, "NetApiBufferFree" );
+    if (pNetUserGetLocalGroups && pNetApiBufferFree &&
+        !pNetUserGetLocalGroups( NULL, name, 0, 0, (BYTE **)&groups, MAX_PREFERRED_LENGTH, &read, &total ))
+    {
+        for (i = 0; i < read; i++)
+        {
+            BYTE buffer[SECURITY_MAX_SID_SIZE];
+            DWORD size = sizeof(buffer);
+
+            domain_len = ARRAY_SIZE(domain);
+            if (LookupAccountNameW( NULL, groups[i].lgrui0_name, buffer, &size, domain, &domain_len, &use ))
+                effective_sids_add( list, (SID *)buffer );
+        }
+        pNetApiBufferFree( groups );
+    }
+    FreeLibrary( netapi );
+}
+
+static DWORD effective_rights( const ACL *acl, const SID *trustee, ACCESS_MASK *rights )
+{
+    static const SID world = { SID_REVISION, 1, { SECURITY_WORLD_SID_AUTHORITY }, { SECURITY_WORLD_RID } };
+    struct effective_sids sids = { 0 };
+    ACCESS_MASK allowed = 0, denied = 0;
+    BOOL seen_allow = FALSE, seen_inherited = FALSE;
+    DWORD i, ret = ERROR_SUCCESS;
+
+    effective_sids_add( &sids, trustee );
+    effective_sids_add( &sids, &world );
+    effective_sids_add_groups( &sids, trustee );
+
+    for (i = 0; i < acl->AceCount; i++)
+    {
+        ACE_HEADER *ace;
+        ACCESS_MASK mask;
+        PSID sid;
+        DWORD j;
+
+        if (!GetAce( (PACL)acl, i, (void **)&ace )) { ret = ERROR_INVALID_ACL; break; }
+        if (ace->AceType == ACCESS_ALLOWED_OBJECT_ACE_TYPE || ace->AceType == ACCESS_DENIED_OBJECT_ACE_TYPE)
+        {
+            ret = ERROR_UNKNOWN_PROPERTY;
+            break;
+        }
+        if (ace->AceType != ACCESS_ALLOWED_ACE_TYPE && ace->AceType != ACCESS_DENIED_ACE_TYPE) continue;
+        /* canonical order: explicit denies, explicit allows, then inherited ACEs */
+        if (ace->AceFlags & INHERITED_ACE) seen_inherited = TRUE;
+        else if (seen_inherited) { ret = ERROR_INVALID_ACL; break; }
+        else if (ace->AceType == ACCESS_ALLOWED_ACE_TYPE) seen_allow = TRUE;
+        else if (seen_allow) { ret = ERROR_INVALID_ACL; break; }
+
+        if (ace->AceFlags & INHERIT_ONLY_ACE) continue;
+        sid = &((ACCESS_ALLOWED_ACE *)ace)->SidStart;
+        mask = ((ACCESS_ALLOWED_ACE *)ace)->Mask & EFFECTIVE_RIGHTS_MASK;
+        for (j = 0; j < sids.count; j++) if (EqualSid( sid, sids.sid[j] )) break;
+        if (j == sids.count) continue;
+        if (ace->AceType == ACCESS_ALLOWED_ACE_TYPE) allowed |= mask & ~denied;
+        else denied |= mask & ~allowed;
+    }
+    effective_sids_free( &sids );
+    if (!ret) *rights = allowed;
+    return ret;
+}
+
+static DWORD effective_rights_trustee_sid( TRUSTEE_FORM form, const WCHAR *name, const SID *sid, BYTE *buffer,
+                                           DWORD size, const SID **out )
+{
+    WCHAR domain[256];
+    DWORD domain_len = ARRAY_SIZE(domain);
+    SID_NAME_USE use;
+    HANDLE token;
+    DWORD len;
+
+    switch (form)
+    {
+    case TRUSTEE_IS_SID:
+        if (!sid || !IsValidSid( (PSID)sid )) return ERROR_INVALID_PARAMETER;
+        *out = sid;
+        return ERROR_SUCCESS;
+    case TRUSTEE_IS_NAME:
+        if (!name) return ERROR_INVALID_PARAMETER;
+        if (!wcscmp( name, L"CURRENT_USER" ))
+        {
+            if (!OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY, &token )) return GetLastError();
+            len = size;
+            if (!GetTokenInformation( token, TokenUser, buffer, size, &len ))
+            {
+                CloseHandle( token );
+                return GetLastError();
+            }
+            CloseHandle( token );
+            *out = ((TOKEN_USER *)buffer)->User.Sid;
+            return ERROR_SUCCESS;
+        }
+        len = size;
+        if (!LookupAccountNameW( NULL, name, buffer, &len, domain, &domain_len, &use )) return GetLastError();
+        *out = (SID *)buffer;
+        return ERROR_SUCCESS;
+    default:
+        FIXME( "trustee form %u not supported\n", form );
+        return ERROR_INVALID_PARAMETER;
+    }
+}
+
 DWORD WINAPI
 GetEffectiveRightsFromAclA( PACL pacl, PTRUSTEEA pTrustee, PACCESS_MASK pAccessRights )
 {
-    FIXME("%p %p %p - stub\n", pacl, pTrustee, pAccessRights);
+    TRUSTEEW trustee;
+    WCHAR *name = NULL;
+    DWORD ret;
 
-    *pAccessRights = STANDARD_RIGHTS_ALL | SPECIFIC_RIGHTS_ALL;
-    return 0;
+    TRACE( "%p %p %p\n", pacl, pTrustee, pAccessRights );
+
+    if (!pacl)
+    {
+        *pAccessRights = EFFECTIVE_RIGHTS_MASK;
+        return ERROR_SUCCESS;
+    }
+    if (!pTrustee) return ERROR_INVALID_PARAMETER;
+    memset( &trustee, 0, sizeof(trustee) );
+    trustee.TrusteeForm = pTrustee->TrusteeForm;
+    trustee.TrusteeType = pTrustee->TrusteeType;
+    if (pTrustee->TrusteeForm == TRUSTEE_IS_NAME)
+    {
+        if (pTrustee->ptstrName)
+        {
+            int len = MultiByteToWideChar( CP_ACP, 0, pTrustee->ptstrName, -1, NULL, 0 );
+            if (!(name = malloc( len * sizeof(WCHAR) ))) return ERROR_NOT_ENOUGH_MEMORY;
+            MultiByteToWideChar( CP_ACP, 0, pTrustee->ptstrName, -1, name, len );
+        }
+        trustee.ptstrName = name;
+    }
+    else trustee.ptstrName = (WCHAR *)pTrustee->ptstrName;
+    ret = GetEffectiveRightsFromAclW( pacl, &trustee, pAccessRights );
+    free( name );
+    return ret;
 }
 
 DWORD WINAPI
 GetEffectiveRightsFromAclW( PACL pacl, PTRUSTEEW pTrustee, PACCESS_MASK pAccessRights )
 {
-    FIXME("%p %p %p - stub\n", pacl, pTrustee, pAccessRights);
+    BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    const SID *sid = NULL;
+    DWORD ret;
 
-    *pAccessRights = STANDARD_RIGHTS_ALL | SPECIFIC_RIGHTS_ALL;
-    return 0;
+    TRACE( "%p %p %p\n", pacl, pTrustee, pAccessRights );
+
+    if (!pacl)
+    {
+        *pAccessRights = EFFECTIVE_RIGHTS_MASK;
+        return ERROR_SUCCESS;
+    }
+    if (!pTrustee) return ERROR_INVALID_PARAMETER;
+    if ((ret = effective_rights_trustee_sid( pTrustee->TrusteeForm, pTrustee->ptstrName,
+                                             (const SID *)pTrustee->ptstrName, buffer, sizeof(buffer), &sid )))
+        return ret;
+    return effective_rights( pacl, sid, pAccessRights );
 }
 
 /*	##############################################
