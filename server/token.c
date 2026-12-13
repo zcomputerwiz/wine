@@ -2541,6 +2541,31 @@ static int token_access_is_query( unsigned int access )
     return !(access & ~(TOKEN_QUERY | TOKEN_QUERY_SOURCE | READ_CONTROL));
 }
 
+/* BWO-9: a handle to the token of owner (its primary token, or a thread's) for the current process. A holder that
+ * does not dominate a protected owner is held to its token mask (protection_token_mask): a right outside it asked
+ * for explicitly refuses the open (5), MAXIMUM_ALLOWED resolves inside it; within the mask the token's descriptor
+ * decides as for any token. Lab builds only in effect: no shipped process is protected. */
+static obj_handle_t open_token_handle( struct process *owner, struct token *token, unsigned int access,
+                                       unsigned int attr )
+{
+    unsigned int mask = protection_token_mask( owner, current->process );
+
+    if (mask == ~0u) return alloc_handle( current->process, token, access, attr );
+    access = map_obj_access( &token->obj, access );
+    if (!access || (access & ~(mask | MAXIMUM_ALLOWED)))
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        return 0;
+    }
+    if (!check_object_access( NULL, &token->obj, &access )) return 0;
+    if (!(access &= mask))
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        return 0;
+    }
+    return alloc_handle_no_access_check( current->process, token, access, attr );
+}
+
 /* open a security token */
 DECL_HANDLER(open_token)
 {
@@ -2575,7 +2600,7 @@ DECL_HANDLER(open_token)
                      * impersonating at identification level (a pipe server reading its client's identity) */
                     struct token *target = thread->token, *impersonated = current->token;
                     if (req->flags & OPEN_TOKEN_AS_SELF) current->token = NULL;
-                    reply->token = alloc_handle( current->process, target, req->access, req->attributes );
+                    reply->token = open_token_handle( thread->process, target, req->access, req->attributes );
                     current->token = impersonated;
                 }
             }
@@ -2596,8 +2621,7 @@ DECL_HANDLER(open_token)
         if (process)
         {
             if (process->token)
-                reply->token = alloc_handle( current->process, process->token, req->access,
-                                             req->attributes );
+                reply->token = open_token_handle( process, process->token, req->access, req->attributes );
             else
                 set_error( STATUS_NO_TOKEN );
             release_object( process );
