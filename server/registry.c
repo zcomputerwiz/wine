@@ -3752,8 +3752,17 @@ DECL_HANDLER(open_key)
 /* delete a registry key */
 DECL_HANDLER(delete_key)
 {
-    struct key *key = get_hkey_obj( req->hkey, DELETE ), *parent;
+    struct key *key = (struct key *)get_handle_obj( current->process, req->hkey, DELETE, &key_ops ), *parent;
 
+    if (!key) return;
+    /* deleting a key that is already deleted succeeds, as on Windows (B275); get_hkey_obj refuses a deleted key */
+    if (key->flags & KEY_DELETED)
+    {
+        release_object( key );
+        return;
+    }
+    release_object( key );
+    key = get_hkey_obj( req->hkey, DELETE );
     if (key)
     {
         /* a profile below HKEY_USERS is a hive root on Windows, which nobody can delete: the service accounts have
