@@ -4184,7 +4184,7 @@ struct wined3d_swapchain
      * of the present that last used each */
     UINT64 dcomp_layer_scenes, dcomp_layers_shown, dcomp_surface_layers_shown;
     struct list dcomp_pairs;
-    GLuint dcomp_shown_layers[WINED3D_DCOMP_MAX_LAYERS];    /* CS: the composition surface layers last shown */
+    unsigned int dcomp_shown_layers[WINED3D_DCOMP_MAX_LAYERS];    /* CS: the composition surface layers last shown */
     unsigned int dcomp_shown_count;
     /* D-GPU 1a (CS thread): scenes the GPU scene route turned down, the last reason, and the program the route waits
      * for (compiled after a present, never before the first frame) */
