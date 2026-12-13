@@ -78,6 +78,8 @@ static void file_dump( struct object *obj, int verbose );
 static struct fd *file_get_fd( struct object *obj );
 static struct security_descriptor *file_get_sd( struct object *obj );
 static int file_set_sd( struct object *obj, const struct security_descriptor *sd, unsigned int set_info );
+static int file_set_sd_mode( struct object *obj, const struct security_descriptor *sd, unsigned int set_info,
+                             int unix_fd, const struct stat *st );
 static struct object *file_lookup_name( struct object *obj, struct unicode_str *name,
                                       unsigned int attr, struct object *root );
 static struct object *file_open_file( struct object *obj, unsigned int access,
@@ -214,9 +216,11 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
                                    const struct security_descriptor *sd )
 {
     struct object *obj = NULL;
+    struct security_descriptor *stored = NULL;
     struct fd *fd;
     char *name;
     mode_t mode;
+    int stored_root;
 
     if (!len || ((nameptr[0] == '/') ^ !root) || (nt_name.len && ((nt_name.str[0] == '\\') ^ !root)))
     {
@@ -226,6 +230,14 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
     if (!(name = mem_alloc( len + 1 ))) return NULL;
     memcpy( name, nameptr, len );
     name[len] = 0;
+
+    /* WineExplorer stored descriptors (session 0 only): the supplied descriptor, or what a new entry inherits from a
+     * parent with a stored one, is kept for read-back; the new entry's mode is made from it as from a supplied one */
+    stored_root = root ? get_unix_fd( root ) : AT_FDCWD;
+    if (stored_root == -1) clear_error();  /* open_fd reports a bad root itself */
+    else if (stored_sd_create_wanted( stored_root, name, disposition, sd != NULL ) &&
+             (stored = stored_sd_for_create( stored_root, name, !!(options & FILE_DIRECTORY_FILE), sd )))
+        sd = stored;
 
     if (sd)
     {
@@ -286,6 +298,7 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
 
     fd = open_fd( root, name, nt_name, &mode, access, sharing, disposition, options );
     if (!fd) goto done;
+    if (stored) stored_sd_store( get_unix_fd( fd ), stored );
 
     if (S_ISDIR(mode))
         obj = create_dir_obj( fd, access, mode );
@@ -297,6 +310,7 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
     release_object( fd );
 
 done:
+    free( stored );
     free( name );
     return obj;
 }
@@ -405,6 +419,7 @@ struct security_descriptor *mode_to_sd( mode_t mode, const struct sid *user, con
 static struct security_descriptor *file_get_sd( struct object *obj )
 {
     struct file *file = (struct file *)obj;
+    const struct security_descriptor *stored;
     struct stat st;
     int unix_fd;
     struct security_descriptor *sd;
@@ -420,21 +435,25 @@ static struct security_descriptor *file_get_sd( struct object *obj )
     if (unix_fd == -1 || fstat( unix_fd, &st ) == -1)
         return obj->sd;
 
+    /* WineExplorer stored descriptors: returned to the query (get_security_object) only; obj->sd stays the one made
+     * from the mode, which is what check_object_access uses */
+    stored = stored_sd_get( unix_fd, &st );
+
     /* mode and uid the same? if so, no need to re-generate security descriptor */
     if (obj->sd && (st.st_mode & (S_IRWXU|S_IRWXO)) == (file->mode & (S_IRWXU|S_IRWXO)) &&
         (st.st_uid == file->uid))
-        return obj->sd;
+        return stored ? (struct security_descriptor *)stored : obj->sd;
 
     sd = mode_to_sd( st.st_mode,
                      security_unix_uid_to_sid( st.st_uid ),
                      token_get_primary_group( current->process->token ));
-    if (!sd) return obj->sd;
+    if (!sd) return stored ? (struct security_descriptor *)stored : obj->sd;
 
     file->mode = st.st_mode;
     file->uid = st.st_uid;
     free( obj->sd );
     obj->sd = sd;
-    return sd;
+    return stored ? (struct security_descriptor *)stored : sd;
 }
 
 static mode_t file_access_to_mode( unsigned int access )
@@ -551,9 +570,8 @@ static int file_set_sd( struct object *obj, const struct security_descriptor *sd
                         unsigned int set_info )
 {
     struct file *file = (struct file *)obj;
-    const struct sid *owner;
+    struct security_descriptor *before;
     struct stat st;
-    mode_t mode;
     int unix_fd;
     int managed;
 
@@ -564,6 +582,25 @@ static int file_set_sd( struct object *obj, const struct security_descriptor *sd
     if (managed) { set_error( STATUS_ACCESS_DENIED ); return 0; }
 
     if (unix_fd == -1 || fstat( unix_fd, &st ) == -1) return 1;
+
+    /* WineExplorer stored descriptors (session 0): the read-back before the change, merged with it afterwards */
+    before = stored_sd_before_set( unix_fd, &st, obj->sd );
+    if (!file_set_sd_mode( obj, sd, set_info, unix_fd, &st ))
+    {
+        free( before );
+        return 0;
+    }
+    stored_sd_after_set( unix_fd, before, sd, set_info );
+    free( before );
+    return 1;
+}
+
+static int file_set_sd_mode( struct object *obj, const struct security_descriptor *sd, unsigned int set_info,
+                             int unix_fd, const struct stat *pst )
+{
+    const struct sid *owner;
+    struct stat st = *pst;
+    mode_t mode;
 
     if (set_info & OWNER_SECURITY_INFORMATION)
     {

@@ -2501,7 +2501,7 @@ static void unmount_device( dev_t dev )
 
 #define XATTR_REPARSE XATTR_USER_PREFIX "WINEREPARSE"
 
-static int xattr_fset( int filedes, const char *name, const void *value, size_t size )
+int xattr_fset( int filedes, const char *name, const void *value, size_t size )
 {
 #ifdef HAVE_SYS_XATTR_H
 # ifdef XATTR_ADDITIONAL_OPTIONS
@@ -2518,7 +2518,24 @@ static int xattr_fset( int filedes, const char *name, const void *value, size_t 
 #endif
 }
 
-static int xattr_fget( int filedes, const char *name, void *value, size_t size )
+/* xattr_fget by path (WineExplorer stored descriptors: a one-call probe of a parent directory) */
+int xattr_get( const char *path, const char *name, void *value, size_t size )
+{
+#ifdef HAVE_SYS_XATTR_H
+# ifdef XATTR_ADDITIONAL_OPTIONS
+    return getxattr( path, name, value, size, 0, 0 );
+# else
+    return getxattr( path, name, value, size );
+# endif
+#elif defined(HAVE_SYS_EXTATTR_H)
+    return extattr_get_file( path, EXTATTR_NAMESPACE_USER, &name[XATTR_USER_PREFIX_LEN], value, size );
+#else
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+int xattr_fget( int filedes, const char *name, void *value, size_t size )
 {
 #ifdef HAVE_SYS_XATTR_H
 # ifdef XATTR_ADDITIONAL_OPTIONS
@@ -2549,7 +2566,7 @@ static int dir_is_readonly( int unix_fd )
     return !*end && (val & FILE_ATTRIBUTE_READONLY);
 }
 
-static int xattr_fremove( int filedes, const char *name )
+int xattr_fremove( int filedes, const char *name )
 {
 #ifdef HAVE_SYS_XATTR_H
 # ifdef XATTR_ADDITIONAL_OPTIONS
