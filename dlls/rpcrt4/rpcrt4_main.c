@@ -91,6 +91,7 @@ struct threaddata
     DWORD thread_id;
     RpcConnection *connection;
     RpcBinding *server_binding;
+    unsigned short server_opnum;    /* the operation of the server call (server_binding's) */
     struct context_handle_list *context_handle_list;
 };
 
@@ -987,6 +988,23 @@ RpcBinding *RPCRT4_GetThreadCurrentCallHandle(void)
     if (!tdata) return NULL;
 
     return tdata->server_binding;
+}
+
+void RPCRT4_SetThreadCurrentCallOpNum(unsigned short opnum)
+{
+    struct threaddata *tdata = get_or_create_threaddata();
+    if (!tdata) return;
+
+    tdata->server_opnum = opnum;
+}
+
+/* the operation number of this thread's server call on the binding, 0 when the binding is not its call's */
+unsigned short RPCRT4_GetThreadCurrentCallOpNum(RpcBinding *binding)
+{
+    struct threaddata *tdata = get_or_create_threaddata();
+    if (!tdata || tdata->server_binding != binding) return 0;
+
+    return tdata->server_opnum;
 }
 
 void RPCRT4_PushThreadContextHandle(NDR_SCONTEXT SContext)

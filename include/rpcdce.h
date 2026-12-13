@@ -440,6 +440,9 @@ RPCRTAPI RPC_STATUS RPC_ENTRY
   RpcServerInqBindings( RPC_BINDING_VECTOR** BindingVector );
 
 RPCRTAPI RPC_STATUS RPC_ENTRY
+  RpcServerInqBindingHandle( RPC_BINDING_HANDLE *Binding );
+
+RPCRTAPI RPC_STATUS RPC_ENTRY
   RpcServerListen( unsigned int MinimumCallThreads, unsigned int MaxCalls, unsigned int DontWait );
 
 RPCRTAPI RPC_STATUS RPC_ENTRY
