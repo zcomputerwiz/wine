@@ -901,12 +901,6 @@ static void dump_rdw_flags(UINT flags)
 #undef RDW_FLAGS
 }
 
-/***********************************************************************
- *           update_visible_region
- *
- * Set the visible region and X11 drawable for the DC associated to
- * a given window.
- */
 /* Whether WineExplorer's composition is on: the same rule as dwmapi's DwmIsCompositionEnabled (the Composition and
  * DwmService values of Software\WineExplorer\Shell when both exist, otherwise Windows 8.1 and later). Without it
  * nothing hides a window without a redirection bitmap, so GDI output to it stays visible. */
@@ -946,6 +940,12 @@ static BOOL dwm_composition_enabled(void)
     return enabled != 0;
 }
 
+/***********************************************************************
+ *           update_visible_region
+ *
+ * Set the visible region and X11 drawable for the DC associated to
+ * a given window.
+ */
 static void update_visible_region( struct dce *dce )
 {
     struct window_surface *surface = NULL;
