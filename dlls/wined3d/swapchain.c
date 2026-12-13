@@ -3194,7 +3194,7 @@ static BOOL dcomp_layers_plan(const struct wined3d_dcomp_target_scene *scene, st
         const struct wined3d_dcomp_layer *layer = &scene->layers[i];
         const struct wined3d_dcomp_frame *frame = layer->frame;
         const struct wined3d_swapchain_desc *desc;
-        struct wined3d_dcomp_frame *host;
+        const struct wined3d_dcomp_frame *host;
         struct wined3d_texture *tex;
         unsigned int width, height;
         struct dcomp_layer_plan *plan = &plans[i];
