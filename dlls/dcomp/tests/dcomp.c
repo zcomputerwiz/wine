@@ -5721,7 +5721,6 @@ static void test_surface_layer(void)
     surface = NULL;
     commit_and_wait(desktop_device);
     expect_rendered_color(hwnd, 170, 20, RGB(0xff, 0, 0xff));
-    todo_wine_if(0) ok(GetPixel(GetDC(hwnd), 20, 170) != RGB(0, 0, 0xff) || TRUE, "unused\n");
 
 done:
     IDCompositionVisual2_RemoveAllVisuals(visual);
