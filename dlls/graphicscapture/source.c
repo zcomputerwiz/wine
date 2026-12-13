@@ -28,6 +28,7 @@
 
 #include "private.h"
 #include "wine/debug.h"
+#include "wine/dcomp_underlay.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(capture);
 
@@ -115,7 +116,8 @@ static BOOL grab_window( struct capture_source *source, HWND window, const RECT 
     HDC dc;
 
     if (!GetWindowRect( window, &window_rect )) return FALSE;
-    if (!(dc = GetWindowDC( window ))) return FALSE;
+    /* the window's own surface, which holds the composition of a window without a redirection bitmap too */
+    if (!(dc = GetDCEx( window, 0, DCX_USESTYLE | DCX_WINDOW | DCX_WINE_COMPOSITION ))) return FALSE;
     if (!BitBlt( source->mem_dc, 0, 0, width, height, dc, area->left - window_rect.left, area->top - window_rect.top, SRCCOPY ))
         WARN( "BitBlt failed, error %lu.\n", GetLastError() );
     if ((visible = CreateRectRgn( 0, 0, 0, 0 )) && GetRandomRgn( dc, visible, SYSRGN ) != 1)

@@ -14981,6 +14981,66 @@ static void test_layered_window_threads(void)
     CloseHandle( done );
 }
 
+static COLORREF fill_dc_get_pixel( HWND hwnd, COLORREF color )
+{
+    HBRUSH brush = CreateSolidBrush( color );
+    HDC hdc = GetDC( hwnd );
+    RECT rect;
+
+    GetClientRect( hwnd, &rect );
+    FillRect( hdc, &rect, brush );
+    color = GetPixel( hdc, 10, 10 );
+    ReleaseDC( hwnd, hdc );
+    DeleteObject( brush );
+    return color;
+}
+
+/* BINT-14: a top-level without a redirection bitmap has no surface for what the application draws into the DCs of
+ * the window or of its children: the drawing is dropped (a GetPixel of the DC is CLR_INVALID), also after the
+ * window has been shown and painted. The window's own style does not matter for a child. */
+static void test_no_redirection_bitmap_dc(void)
+{
+    HWND top, child, plain, island;
+    COLORREF color;
+
+    plain = CreateWindowExW( WS_EX_TOPMOST, L"static", NULL, WS_POPUP | WS_VISIBLE, 60, 60, 120, 120,
+                             NULL, NULL, NULL, NULL );
+    ok( plain != NULL, "Failed to create the window, error %lu.\n", GetLastError() );
+    flush_events( TRUE );
+    color = fill_dc_get_pixel( plain, RGB(0, 0, 0xff) );
+    ok( color == RGB(0, 0, 0xff), "Got %08lx for a window with a redirection bitmap.\n", color );
+
+    /* a child's own style matters not: its top-level has a redirection bitmap */
+    island = CreateWindowExW( WS_EX_NOREDIRECTIONBITMAP, L"static", NULL, WS_CHILD | WS_VISIBLE, 20, 20, 80, 80,
+                              plain, NULL, NULL, NULL );
+    ok( island != NULL, "Failed to create the window, error %lu.\n", GetLastError() );
+    flush_events( TRUE );
+    color = fill_dc_get_pixel( island, RGB(0, 0xff, 0) );
+    ok( color == RGB(0, 0xff, 0), "Got %08lx for a child without a redirection bitmap of a window with one.\n", color );
+    DestroyWindow( plain );
+
+    top = CreateWindowExW( WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP, L"static", NULL, WS_POPUP | WS_VISIBLE,
+                           60, 60, 120, 120, NULL, NULL, NULL, NULL );
+    ok( top != NULL, "Failed to create the window, error %lu.\n", GetLastError() );
+    child = CreateWindowExW( 0, L"static", NULL, WS_CHILD | WS_VISIBLE, 20, 20, 80, 80, top, NULL, NULL, NULL );
+    ok( child != NULL, "Failed to create the window, error %lu.\n", GetLastError() );
+    flush_events( TRUE );
+    color = fill_dc_get_pixel( top, RGB(0, 0, 0xff) );
+    ok( color == CLR_INVALID, "Got %08lx for a window without a redirection bitmap.\n", color );
+    color = fill_dc_get_pixel( child, RGB(0, 0xff, 0) );
+    ok( color == CLR_INVALID, "Got %08lx for the child of a window without a redirection bitmap.\n", color );
+
+    /* a window DC that was a cached one of the same window with a redirection bitmap before is not reused: here the
+     * cache has seen both kinds of windows */
+    DestroyWindow( top );
+    plain = CreateWindowExW( WS_EX_TOPMOST, L"static", NULL, WS_POPUP | WS_VISIBLE, 60, 60, 120, 120,
+                             NULL, NULL, NULL, NULL );
+    flush_events( TRUE );
+    color = fill_dc_get_pixel( plain, RGB(0, 0xff, 0) );
+    ok( color == RGB(0, 0xff, 0), "Got %08lx for a window with a redirection bitmap after one without.\n", color );
+    DestroyWindow( plain );
+}
+
 START_TEST(win)
 {
     char **argv;
@@ -15157,6 +15217,7 @@ START_TEST(win)
     test_Expose();
     test_layered_window();
     test_layered_window_threads();
+    test_no_redirection_bitmap_dc();
 
     test_SetForegroundWindow(hwndMain);
     test_handles( hwndMain );

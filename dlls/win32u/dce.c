@@ -971,7 +971,21 @@ static void update_visible_region( struct dce *dce )
         }
     }
 
-    if (surface)
+    /* A window that GL paints directly has no surface and is left as it is: OpenGL presents through its DC (dcomp
+     * test_dwm_alpha_gl, graphicscapture), and a window with a pixel format is not drawn with GDI by applications. */
+    if (surface && !(flags & DCX_WINE_COMPOSITION)
+            && (get_window_long( top_win, GWL_EXSTYLE ) & WS_EX_NOREDIRECTIONBITMAP))
+    {
+        /* The top-level has no redirection bitmap: what the application draws into any of its windows' DCs reaches
+         * no screen, as on Windows (host probe: GetPixel gives CLR_INVALID, BitBlt from the DC copies black). The
+         * DC keeps an empty visible region and the dummy surface; the composition's own DCs (DCX_WINE_COMPOSITION)
+         * keep the window's surface. A child's own style does not matter: only the top-level's. */
+        user_driver->pGetDC( dce->hdc, dce->hwnd, top_win, &win_rect, &top_rect, flags );
+        NtGdiDeleteObjectApp( vis_rgn );
+        set_visible_region( dce->hdc, 0, &dummy_surface.rect, &dummy_surface.rect, &dummy_surface, 0, no_dpi );
+        window_surface_release( surface );
+    }
+    else if (surface)
     {
         user_driver->pGetDC( dce->hdc, dce->hwnd, top_win, &win_rect, &top_rect, flags );
         set_visible_region( dce->hdc, vis_rgn, &win_rect, &top_rect, surface, 0, no_dpi );
@@ -1371,7 +1385,8 @@ static INT release_dc( HWND hwnd, HDC hdc, BOOL end_paint )
  */
 HDC WINAPI NtUserGetDCEx( HWND hwnd, HRGN clip_rgn, DWORD flags )
 {
-    const DWORD clip_flags = DCX_PARENTCLIP | DCX_CLIPSIBLINGS | DCX_CLIPCHILDREN | DCX_WINDOW;
+    /* DCX_WINE_COMPOSITION is part of the cache match: it decides whether the DC has the window's surface */
+    const DWORD clip_flags = DCX_PARENTCLIP | DCX_CLIPSIBLINGS | DCX_CLIPCHILDREN | DCX_WINDOW | DCX_WINE_COMPOSITION;
     const DWORD user_flags = clip_flags | DCX_NORESETATTRS; /* flags that can be set by user */
     BOOL update_vis_rgn = TRUE;
     struct dce *dce;
@@ -1480,7 +1495,7 @@ HDC WINAPI NtUserGetDCEx( HWND hwnd, HRGN clip_rgn, DWORD flags )
             dce->flags &= ~(DCX_EXCLUDERGN | DCX_INTERSECTRGN);
             dce->clip_rgn = 0;
         }
-        else update_vis_rgn = FALSE; /* updated automatically, via DCHook() */
+        else update_vis_rgn = !!((dce->flags ^ flags) & DCX_WINE_COMPOSITION); /* else updated automatically, via DCHook() */
     }
 
     if (flags & (DCX_INTERSECTRGN | DCX_EXCLUDERGN))

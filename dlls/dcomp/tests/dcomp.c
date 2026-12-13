@@ -2823,7 +2823,7 @@ static COLORREF wait_screen_pixel(HWND hwnd, COLORREF expected)
 }
 
 /* A plain NOREDIRECTIONBITMAP composition popup (no DwmAlpha) shows its composition on the screen. */
-static COLORREF plain_popup_color(ID3D11Device *device, BOOL use_surface, const char *title)
+static COLORREF plain_popup_color(ID3D11Device *device, BOOL use_surface, const char *title, COLORREF *after_gdi)
 {
     static const float green[4] = {0.0f, 1.0f, 0.0f, 1.0f};
     static const DXGI_SWAP_CHAIN_DESC1 swapchain_desc =
@@ -2896,6 +2896,20 @@ static COLORREF plain_popup_color(ID3D11Device *device, BOOL use_surface, const 
     IDCompositionTarget_SetRoot(target, (IDCompositionVisual *)visual);
     commit_and_wait(desktop_device);
     color = wait_screen_pixel(hwnd, RGB(0, 0xff, 0));
+    if (after_gdi)
+    {
+        /* BINT-14: the window has no redirection bitmap, what the application draws into its DC is dropped (Windows
+         * shows only the composition) */
+        HDC dc = GetDC(hwnd);
+        HBRUSH brush = CreateSolidBrush(RGB(0, 0, 0xff));
+        RECT rect = {0, 0, 160, 120};
+
+        FillRect(dc, &rect, brush);
+        DeleteObject(brush);
+        ReleaseDC(hwnd, dc);
+        pump_for(400);
+        *after_gdi = screen_pixel(hwnd);
+    }
 
     IDCompositionVisual2_Release(visual);
     IDCompositionTarget_Release(target);
@@ -2909,7 +2923,7 @@ static COLORREF plain_popup_color(ID3D11Device *device, BOOL use_surface, const 
 static void test_plain_toplevel(void)
 {
     ID3D11Device *device, *fresh;
-    COLORREF color;
+    COLORREF color, after_gdi;
 
     if (!pDCompositionCreateDevice2)
     {
@@ -2922,9 +2936,10 @@ static void test_plain_toplevel(void)
         return;
     }
 
-    color = plain_popup_color(device, TRUE, "plain_first_surface");
+    color = plain_popup_color(device, TRUE, "plain_first_surface", &after_gdi);
     ok(color == RGB(0, 0xff, 0), "Got screen pixel %06lx for the first popup.\n", color);
-    color = plain_popup_color(device, FALSE, "plain_second_swapchain");
+    ok(after_gdi == RGB(0, 0xff, 0), "Got screen pixel %06lx after GDI output to the first popup.\n", after_gdi);
+    color = plain_popup_color(device, FALSE, "plain_second_swapchain", NULL);
     /* The first present can land before the window's client window is exposed and its content is lost; the repaint the
      * expose asks for presents the scene again (BINT-15), the application never presents a second time here. */
     ok(color == RGB(0, 0xff, 0), "Got screen pixel %06lx for the second popup on the same device.\n", color);
@@ -2932,11 +2947,11 @@ static void test_plain_toplevel(void)
 
     /* the same two popups, each on a device of its own, or a swap chain first, are shown */
     fresh = create_d3d11_device();
-    color = plain_popup_color(fresh, FALSE, "plain_swapchain_first");
+    color = plain_popup_color(fresh, FALSE, "plain_swapchain_first", NULL);
     ok(color == RGB(0, 0xff, 0), "Got screen pixel %06lx for a first swap chain popup.\n", color);
     ID3D11Device_Release(fresh);
     fresh = create_d3d11_device();
-    color = plain_popup_color(fresh, FALSE, "plain_second_fresh_device");
+    color = plain_popup_color(fresh, FALSE, "plain_second_fresh_device", NULL);
     ok(color == RGB(0, 0xff, 0), "Got screen pixel %06lx for a popup on a fresh device.\n", color);
     ID3D11Device_Release(fresh);
 }

@@ -767,7 +767,7 @@ void CDECL wined3d_swapchain_set_window(struct wined3d_swapchain *swapchain, HWN
 
     swapchain->win_handle = window;
 
-    if (!(swapchain->dc = GetDCEx(swapchain->win_handle, 0, DCX_USESTYLE | DCX_CACHE)))
+    if (!(swapchain->dc = GetDCEx(swapchain->win_handle, 0, DCX_USESTYLE | DCX_CACHE | DCX_WINE_COMPOSITION)))
         WARN("Failed to retrieve device context, trying swapchain backup.\n");
 }
 
@@ -2142,7 +2142,7 @@ static BOOL dcomp_capture_background(struct wined3d_swapchain *swapchain, struct
             source_hwnd = GetAncestor(swapchain->win_handle, GA_PARENT);
             MapWindowPoints(swapchain->win_handle, source_hwnd, &origin, 1);
         }
-        if (!(source = GetDC(source_hwnd)) || !(memory = CreateCompatibleDC(NULL))) goto done;
+        if (!(source = GetDCEx(source_hwnd, 0, DCX_USESTYLE | DCX_WINE_COMPOSITION)) || !(memory = CreateCompatibleDC(NULL))) goto done;
         if (!(previous = SelectObject(memory, background->bitmap)) || previous == HGDI_ERROR) goto done;
         if (!BitBlt(memory, 0, 0, width, height, source, origin.x, origin.y, SRCCOPY)) goto done;
         GdiFlush();
@@ -3300,7 +3300,7 @@ static BOOL swapchain_gl_present_layers(struct wined3d_swapchain *swapchain, str
         return FALSE;
     }
     /* the producer's context may draw to its own composition window: layers and commits use the target's DC */
-    if (!(dc = GetDC(scene->target_hwnd)))
+    if (!(dc = GetDCEx(scene->target_hwnd, 0, DCX_USESTYLE | DCX_WINE_COMPOSITION)))
     {
         why = "no DC for the target window";
         goto compose;
@@ -3511,7 +3511,7 @@ static BOOL swapchain_dcomp_present_gdi(struct wined3d_swapchain *swapchain, str
     }
     if (swapchain->dcomp_gdi_bits)
         memcpy(swapchain->dcomp_gdi_bits, swapchain->composite_texture->resource.heap_memory, (size_t)pitch * height);
-    if (!(dc = GetDC(swapchain->win_handle)))
+    if (!(dc = GetDCEx(swapchain->win_handle, 0, DCX_USESTYLE | DCX_WINE_COMPOSITION)))
     {
         LeaveCriticalSection(&swapchain->dcomp_gdi_cs);
         return FALSE;
@@ -3543,7 +3543,7 @@ BOOL CDECL wined3d_swapchain_repaint_gdi(struct wined3d_swapchain *swapchain)
         info.bmiHeader.biPlanes = 1;
         info.bmiHeader.biBitCount = 32;
         info.bmiHeader.biCompression = BI_RGB;
-        if ((dc = GetDC(swapchain->win_handle)))
+        if ((dc = GetDCEx(swapchain->win_handle, 0, DCX_USESTYLE | DCX_WINE_COMPOSITION)))
         {
             SetDIBitsToDevice(dc, 0, 0, swapchain->dcomp_gdi_width, swapchain->dcomp_gdi_height, 0, 0, 0,
                     swapchain->dcomp_gdi_height, swapchain->dcomp_gdi_bits, &info, DIB_RGB_COLORS);
@@ -4786,7 +4786,7 @@ static HRESULT wined3d_swapchain_init(struct wined3d_swapchain *swapchain, struc
         goto err;
     }
 
-    if (!(swapchain->dc = GetDCEx(swapchain->win_handle, 0, DCX_USESTYLE | DCX_CACHE)))
+    if (!(swapchain->dc = GetDCEx(swapchain->win_handle, 0, DCX_USESTYLE | DCX_CACHE | DCX_WINE_COMPOSITION)))
         WARN("Failed to retrieve device context, trying swapchain backup.\n");
 
     if (!swapchain->state.desc.windowed)
