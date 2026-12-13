@@ -619,6 +619,7 @@ struct security_descriptor *stored_sd_for_create( int dir_fd, const char *name, 
     struct security_descriptor *parent, *ret = NULL;
     const struct acl *dacl;
     struct acl *acl;
+    struct ace *ace;
     unsigned int count;
     size_t size;
     int present = 0;
@@ -632,7 +633,20 @@ struct security_descriptor *stored_sd_for_create( int dir_fd, const char *name, 
     if (!group) group = token_get_primary_group( token );
 
     if (sd && (dacl = sd_get_dacl( sd, &present )) && present)
-        return build_sd( SE_DACL_PRESENT | SE_DACL_PROTECTED, owner, group, dacl );
+    {
+        /* generic rights are mapped in the ACEs that apply to the new entry itself; inherit-only ACEs keep them
+         * (measured on Windows 11) */
+        if (dacl->size < sizeof(*dacl) || !(acl = memdup( dacl, dacl->size ))) return NULL;
+        for (count = 0, ace = ace_first( acl ); count < acl->count; count++, ace = ace_next( ace ))
+        {
+            if (ace->type != ACCESS_ALLOWED_ACE_TYPE && ace->type != ACCESS_DENIED_ACE_TYPE) continue;
+            if (ace->flags & INHERIT_ONLY_ACE) continue;
+            ace->mask = map_access( ace->mask, &file_type.mapping );
+        }
+        ret = build_sd( SE_DACL_PRESENT | SE_DACL_PROTECTED, owner, group, acl );
+        free( acl );
+        return ret;
+    }
 
     /* step 2: inheritance from a parent with a stored descriptor */
     if (!(parent = parent_stored_sd( dir_fd, name ))) return NULL;

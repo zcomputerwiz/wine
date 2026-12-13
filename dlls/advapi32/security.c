@@ -3224,6 +3224,70 @@ static void add_inherited_ace(ACL *acl, const ACE_HEADER *ace, BYTE flags, DWORD
         WARN("error adding inherited ACE\n");
 }
 
+/* WineExplorer: add a file's new (explicit) ACEs as Windows 11 stores them: generic rights are mapped in an ACE
+ * that applies to the object itself, and one that is also inheritable is split into that mapped ACE (without the
+ * inheritance flags) and, on a directory, an inherit-only copy that keeps the generic rights for the children */
+static void add_explicit_aces(ACL *acl, ACL *child, BOOL is_dir)
+{
+    static GENERIC_MAPPING mapping = { FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS };
+    const BYTE inherit = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+    const DWORD generic = GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE | GENERIC_ALL;
+    int i;
+
+    for (i=0; i<child->AceCount; i++)
+    {
+        ACCESS_ALLOWED_ACE *ace;
+        DWORD mapped;
+        BYTE flags;
+
+        if (!GetAce(child, i, (void*)&ace))
+            continue;
+        flags = ace->Header.AceFlags;
+        if ((ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE && ace->Header.AceType != ACCESS_DENIED_ACE_TYPE) ||
+            (flags & INHERIT_ONLY_ACE) || !(ace->Mask & generic))
+        {
+            if (!AddAce(acl, ACL_REVISION, MAXDWORD, ace, ace->Header.AceSize))
+                WARN("error adding new ACE\n");
+            continue;
+        }
+        mapped = ace->Mask;
+        MapGenericMask(&mapped, &mapping);
+        if (!(flags & inherit))
+        {
+            add_inherited_ace(acl, &ace->Header, flags, mapped, &ace->SidStart);
+            continue;
+        }
+        add_inherited_ace(acl, &ace->Header, flags & ~(inherit | NO_PROPAGATE_INHERIT_ACE), mapped, &ace->SidStart);
+        if (is_dir)
+            add_inherited_ace(acl, &ace->Header, flags | INHERIT_ONLY_ACE, ace->Mask, &ace->SidStart);
+    }
+}
+
+/* WineExplorer: a file's new DACL alone (PROTECTED_DACL_SECURITY_INFORMATION), with add_explicit_aces' rules */
+static NTSTATUS explicit_dacl(ACL *child, BOOL is_dir, ACL **result)
+{
+    DWORD size = 2 * child->AclSize;
+    ACL *acl;
+    NTSTATUS status;
+
+    if (size > 0xffff) size = 0xfffc;
+    if (!(acl = calloc(1, size)))
+        return STATUS_NO_MEMORY;
+    if ((status = RtlCreateAcl(acl, size, ACL_REVISION)))
+    {
+        free(acl);
+        return status;
+    }
+    add_explicit_aces(acl, child, is_dir);
+    {
+        ACL_SIZE_INFORMATION info;
+        if (GetAclInformation(acl, &info, sizeof(info), AclSizeInformation))
+            acl->AclSize = info.AclBytesInUse;
+    }
+    *result = acl;
+    return STATUS_SUCCESS;
+}
+
 /* WineExplorer: the new ACEs, then the ones the object inherits from its parent's DACL, with the rules Windows
  * uses (the server's stored descriptors use the same ones for a new file or directory): a file takes the
  * object-inherit ACEs; a directory takes the container-inherit ACEs, keeps object-inherit-only ones as inherit-only
@@ -3241,7 +3305,7 @@ static NTSTATUS combine_dacls(ACL *parent, ACL *child, BOOL is_dir, PSID owner, 
     int i;
 
     /* each parent ACE gives at most two, and a creator SID may become a longer one */
-    size = child->AclSize + 2 * (parent->AclSize + parent->AceCount * SECURITY_MAX_SID_SIZE);
+    size = 2 * child->AclSize + 2 * (parent->AclSize + parent->AceCount * SECURITY_MAX_SID_SIZE);
     if (size > 0xffff) size = 0xfffc;
     combined = calloc(1, size);
     if (!combined)
@@ -3254,16 +3318,8 @@ static NTSTATUS combine_dacls(ACL *parent, ACL *child, BOOL is_dir, PSID owner, 
         return status;
     }
 
-    /* copy the new ACEs */
-    for (i=0; i<child->AceCount; i++)
-    {
-        ACE_HEADER *ace;
-
-        if (!GetAce(child, i, (void*)&ace))
-            continue;
-        if (!AddAce(combined, ACL_REVISION, MAXDWORD, ace, ace->AceSize))
-            WARN("error adding new ACE\n");
-    }
+    /* the new ACEs */
+    add_explicit_aces(combined, child, is_dir);
 
     /* add the inherited ACEs */
     for (i=0; i<parent->AceCount; i++)
@@ -3349,9 +3405,19 @@ DWORD WINAPI SetSecurityInfo(HANDLE handle, SE_OBJECT_TYPE ObjectType,
     if (SecurityInfo & DACL_SECURITY_INFORMATION)
     {
         if (ObjectType == SE_FILE_OBJECT && pDacl && (SecurityInfo & PROTECTED_DACL_SECURITY_INFORMATION))
+        {
             /* nothing inherited, and still marked auto-inherited (0x9404 on Windows 11) */
+            FILE_STANDARD_INFORMATION std;
+            IO_STATUS_BLOCK std_io;
+            BOOL is_dir = !NtQueryInformationFile(handle, &std_io, &std, sizeof(std), FileStandardInformation) &&
+                          std.Directory;
+
+            status = explicit_dacl(pDacl, is_dir, &dacl);
+            if (status != STATUS_SUCCESS)
+                return RtlNtStatusToDosError(status);
             SetSecurityDescriptorControl(&sd, SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED,
                                          SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED);
+        }
         else if (ObjectType == SE_FILE_OBJECT && pDacl)
         {
             /* WineExplorer: as on Windows, setting a DACL without PROTECTED_DACL_SECURITY_INFORMATION makes it
@@ -3456,6 +3522,13 @@ DWORD WINAPI SetSecurityInfo(HANDLE handle, SE_OBJECT_TYPE ObjectType,
                 }
                 else
                     free(name_info);
+            }
+            /* no parent DACL to inherit: the new ACEs alone, with the same mapping */
+            if (dacl == pDacl)
+            {
+                status = explicit_dacl(pDacl, is_dir, &dacl);
+                if (status != STATUS_SUCCESS)
+                    return RtlNtStatusToDosError(status);
             }
             /* the DACL takes part in automatic inheritance, as on Windows */
             SetSecurityDescriptorControl(&sd, SE_DACL_AUTO_INHERITED, SE_DACL_AUTO_INHERITED);
