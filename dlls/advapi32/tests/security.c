@@ -4043,6 +4043,13 @@ static void test_GetNamedSecurityInfoA(void)
     }
     ok(!error, "GetNamedSecurityInfo failed with error %ld\n", error);
 
+    /* the DACL set without PROTECTED_DACL_SECURITY_INFORMATION takes part in automatic inheritance; Wine reads it
+     * back from the file's mode outside a stored descriptor */
+    bret = GetSecurityDescriptorControl(pSD, &control, &revision);
+    ok(bret, "GetSecurityDescriptorControl failed\n");
+    todo_wine ok((control & (SE_DACL_AUTO_INHERITED|SE_DACL_PROTECTED)) == SE_DACL_AUTO_INHERITED,
+                 "unexpected control 0x%x\n", control);
+
     bret = GetAclInformation(pDacl, &acl_size, sizeof(acl_size), AclSizeInformation);
     ok(bret, "GetAclInformation failed\n");
     if (acl_size.AceCount > 0)

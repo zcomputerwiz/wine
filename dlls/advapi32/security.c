@@ -3015,18 +3015,50 @@ BOOL WINAPI FileEncryptionStatusA(LPCSTR lpFileName, LPDWORD lpStatus)
     return TRUE;
 }
 
-static NTSTATUS combine_dacls(ACL *parent, ACL *child, ACL **result)
+#ifndef PROTECTED_DACL_SECURITY_INFORMATION
+#define PROTECTED_DACL_SECURITY_INFORMATION 0x80000000
+#endif
+
+/* WineExplorer: add one inherited ACE (allowed and denied ACEs share the header, mask, SID layout) */
+static void add_inherited_ace(ACL *acl, const ACE_HEADER *ace, BYTE flags, DWORD mask, PSID sid)
 {
+    BYTE buffer[sizeof(ACCESS_ALLOWED_ACE) + SECURITY_MAX_SID_SIZE];
+    ACCESS_ALLOWED_ACE *copy = (ACCESS_ALLOWED_ACE *)buffer;
+    DWORD sid_len = GetLengthSid(sid);
+
+    copy->Header.AceType = ace->AceType;
+    copy->Header.AceFlags = flags;
+    copy->Header.AceSize = offsetof(ACCESS_ALLOWED_ACE, SidStart) + sid_len;
+    copy->Mask = mask;
+    CopySid(sid_len, &copy->SidStart, sid);
+    if (!AddAce(acl, ACL_REVISION, MAXDWORD, copy, copy->Header.AceSize))
+        WARN("error adding inherited ACE\n");
+}
+
+/* WineExplorer: the new ACEs, then the ones the object inherits from its parent's DACL, with the rules Windows
+ * uses (the server's stored descriptors use the same ones for a new file or directory): a file takes the
+ * object-inherit ACEs; a directory takes the container-inherit ACEs, keeps object-inherit-only ones as inherit-only
+ * for its files, and drops the inheritance flags of a no-propagate ACE; CREATOR OWNER and CREATOR GROUP become ACEs
+ * for the object's owner and group, a directory keeping an inherit-only copy */
+static NTSTATUS combine_dacls(ACL *parent, ACL *child, BOOL is_dir, PSID owner, PSID group, ACL **result)
+{
+    static GENERIC_MAPPING mapping = { FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS };
+    static SID creator_owner = { SID_REVISION, 1, { SECURITY_CREATOR_SID_AUTHORITY }, { SECURITY_CREATOR_OWNER_RID } };
+    static SID creator_group = { SID_REVISION, 1, { SECURITY_CREATOR_SID_AUTHORITY }, { SECURITY_CREATOR_GROUP_RID } };
+    const BYTE inherit = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+    DWORD size;
     NTSTATUS status;
     ACL *combined;
     int i;
 
-    /* initialize a combined DACL containing both inherited and new ACEs */
-    combined = calloc(1, child->AclSize + parent->AclSize);
+    /* each parent ACE gives at most two, and a creator SID may become a longer one */
+    size = child->AclSize + 2 * (parent->AclSize + parent->AceCount * SECURITY_MAX_SID_SIZE);
+    if (size > 0xffff) size = 0xfffc;
+    combined = calloc(1, size);
     if (!combined)
         return STATUS_NO_MEMORY;
 
-    status = RtlCreateAcl(combined, parent->AclSize+child->AclSize, ACL_REVISION);
+    status = RtlCreateAcl(combined, size, ACL_REVISION);
     if (status != STATUS_SUCCESS)
     {
         free(combined);
@@ -3044,29 +3076,59 @@ static NTSTATUS combine_dacls(ACL *parent, ACL *child, ACL **result)
             WARN("error adding new ACE\n");
     }
 
-    /* copy the inherited ACEs */
+    /* add the inherited ACEs */
     for (i=0; i<parent->AceCount; i++)
     {
-        ACE_HEADER *ace;
+        ACCESS_ALLOWED_ACE *ace;
+        PSID sid, eff;
+        DWORD mapped;
+        BYTE flags;
+        BOOL creator = FALSE;
 
         if (!GetAce(parent, i, (void*)&ace))
             continue;
-        if (!(ace->AceFlags & (OBJECT_INHERIT_ACE|CONTAINER_INHERIT_ACE)))
+        if (ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE && ace->Header.AceType != ACCESS_DENIED_ACE_TYPE)
             continue;
-        if ((ace->AceFlags & (OBJECT_INHERIT_ACE|CONTAINER_INHERIT_ACE)) !=
-                (OBJECT_INHERIT_ACE|CONTAINER_INHERIT_ACE))
+        flags = ace->Header.AceFlags;
+        sid = eff = &ace->SidStart;
+        mapped = ace->Mask;
+        MapGenericMask(&mapped, &mapping);
+        if (EqualSid(sid, &creator_owner)) { eff = owner; creator = TRUE; }
+        else if (EqualSid(sid, &creator_group)) { eff = group; creator = TRUE; }
+
+        if (!is_dir)
         {
-            FIXME("unsupported flags: %x\n", ace->AceFlags);
-            continue;
+            if ((flags & OBJECT_INHERIT_ACE) && eff)
+                add_inherited_ace(combined, &ace->Header, INHERITED_ACE, mapped, eff);
         }
+        else if (flags & CONTAINER_INHERIT_ACE)
+        {
+            if ((flags & NO_PROPAGATE_INHERIT_ACE) || creator)
+            {
+                /* the effective ACE for the directory itself */
+                if (eff)
+                    add_inherited_ace(combined, &ace->Header, INHERITED_ACE, mapped, eff);
+                /* CREATOR OWNER / GROUP: also kept, inherit-only, for the directory's own children */
+                if (!(flags & NO_PROPAGATE_INHERIT_ACE))
+                    add_inherited_ace(combined, &ace->Header, (flags & inherit) | INHERIT_ONLY_ACE | INHERITED_ACE,
+                                      ace->Mask, sid);
+            }
+            else
+                add_inherited_ace(combined, &ace->Header, (flags & inherit) | INHERITED_ACE, mapped, sid);
+        }
+        else if ((flags & OBJECT_INHERIT_ACE) && !(flags & NO_PROPAGATE_INHERIT_ACE))
+        {
+            /* for the files below the directory only */
+            add_inherited_ace(combined, &ace->Header, OBJECT_INHERIT_ACE | INHERIT_ONLY_ACE | INHERITED_ACE,
+                              ace->Mask, sid);
+        }
+    }
 
-        if (ace->AceFlags & NO_PROPAGATE_INHERIT_ACE)
-            ace->AceFlags &= ~(OBJECT_INHERIT_ACE|CONTAINER_INHERIT_ACE|NO_PROPAGATE_INHERIT_ACE);
-        ace->AceFlags &= ~INHERIT_ONLY_ACE;
-        ace->AceFlags |= INHERITED_ACE;
-
-        if (!AddAce(combined, ACL_REVISION, MAXDWORD, ace, ace->AceSize))
-            WARN("error adding inherited ACE\n");
+    /* no unused space at the end, as Windows keeps it */
+    {
+        ACL_SIZE_INFORMATION info;
+        if (GetAclInformation(combined, &info, sizeof(info), AclSizeInformation))
+            combined->AclSize = info.AclBytesInUse;
     }
 
     *result = combined;
@@ -3097,14 +3159,23 @@ DWORD WINAPI SetSecurityInfo(HANDLE handle, SE_OBJECT_TYPE ObjectType,
         SetSecurityDescriptorGroup(&sd, psidGroup, FALSE);
     if (SecurityInfo & DACL_SECURITY_INFORMATION)
     {
-        if (ObjectType == SE_FILE_OBJECT && pDacl)
+        if (ObjectType == SE_FILE_OBJECT && pDacl && (SecurityInfo & PROTECTED_DACL_SECURITY_INFORMATION))
+            SetSecurityDescriptorControl(&sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED);
+        else if (ObjectType == SE_FILE_OBJECT && pDacl)
         {
-            SECURITY_DESCRIPTOR_CONTROL control;
+            /* WineExplorer: as on Windows, setting a DACL without PROTECTED_DACL_SECURITY_INFORMATION makes it
+             * take part in inheritance again, also on an object that was protected */
+            const SECURITY_INFORMATION who = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION;
+            FILE_STANDARD_INFORMATION std;
             PSECURITY_DESCRIPTOR psd;
             OBJECT_NAME_INFORMATION *name_info;
-            DWORD size, rev;
+            IO_STATUS_BLOCK std_io;
+            PSID owner = NULL, group = NULL;
+            MAX_SID owner_buf, group_buf;
+            BOOL defaulted, is_dir = FALSE;
+            DWORD size;
 
-            status = NtQuerySecurityObject(handle, SecurityInfo, NULL, 0, &size);
+            status = NtQuerySecurityObject(handle, who, NULL, 0, &size);
             if (status != STATUS_BUFFER_TOO_SMALL)
                 return RtlNtStatusToDosError(status);
 
@@ -3112,21 +3183,28 @@ DWORD WINAPI SetSecurityInfo(HANDLE handle, SE_OBJECT_TYPE ObjectType,
             if (!psd)
                 return ERROR_NOT_ENOUGH_MEMORY;
 
-            status = NtQuerySecurityObject(handle, SecurityInfo, psd, size, &size);
+            status = NtQuerySecurityObject(handle, who, psd, size, &size);
             if (status)
             {
                 free(psd);
                 return RtlNtStatusToDosError(status);
             }
-
-            status = RtlGetControlSecurityDescriptor(psd, &control, &rev);
+            if (GetSecurityDescriptorOwner(psd, &owner, &defaulted) && owner &&
+                CopySid(sizeof(owner_buf), &owner_buf, owner))
+                owner = &owner_buf;
+            else
+                owner = NULL;
+            if (GetSecurityDescriptorGroup(psd, &group, &defaulted) && group &&
+                CopySid(sizeof(group_buf), &group_buf, group))
+                group = &group_buf;
+            else
+                group = NULL;
             free(psd);
-            if (status)
-                return RtlNtStatusToDosError(status);
-            /* TODO: copy some control flags to new sd */
+
+            if (!NtQueryInformationFile(handle, &std_io, &std, sizeof(std), FileStandardInformation))
+                is_dir = std.Directory;
 
             /* inherit parent directory DACL */
-            if (!(control & SE_DACL_PROTECTED))
             {
                 status = NtQueryObject(handle, ObjectNameInformation, NULL, 0, &size);
                 if (status != STATUS_INFO_LENGTH_MISMATCH)
@@ -3175,9 +3253,11 @@ DWORD WINAPI SetSecurityInfo(HANDLE handle, SE_OBJECT_TYPE ObjectType,
                         CloseHandle(parent);
                     }
 
-                    if (!err)
+                    if (!err && !parent_dacl)
+                        LocalFree(parent_sd);
+                    else if (!err)
                     {
-                        status = combine_dacls(parent_dacl, pDacl, &dacl);
+                        status = combine_dacls(parent_dacl, pDacl, is_dir, owner, group, &dacl);
                         LocalFree(parent_sd);
                         if (status != STATUS_SUCCESS)
                             return RtlNtStatusToDosError(status);
@@ -3186,6 +3266,8 @@ DWORD WINAPI SetSecurityInfo(HANDLE handle, SE_OBJECT_TYPE ObjectType,
                 else
                     free(name_info);
             }
+            /* the DACL takes part in automatic inheritance, as on Windows */
+            SetSecurityDescriptorControl(&sd, SE_DACL_AUTO_INHERITED, SE_DACL_AUTO_INHERITED);
         }
 
         SetSecurityDescriptorDacl(&sd, TRUE, dacl, FALSE);
