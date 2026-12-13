@@ -163,6 +163,29 @@ int protection_duplicate_access( struct object *obj, unsigned int *access, struc
     return protection_permits( obj, *access, dst );
 }
 
+/* WO-D (B238 follow-up): the PS_PROTECTION bytes Windows takes from NtCreateUserProcess are exactly the ten of the
+ * PROTECTION_LEVEL_* values; every other type and signer pair (PPL Authenticode 0x11, PP CodeGen 0x22,
+ * PP Antimalware 0x32, PP Lsa 0x42, PPL WinSystem 0x71, PP App 0x82, type 3, signer 0, the audit bit) gives
+ * STATUS_INVALID_PARAMETER before any image decision (measured on Windows 11 26300, 64- and 32-bit) */
+static int protection_byte_valid( unsigned int b )
+{
+    switch (b)
+    {
+    case 0x12:  /* PP Authenticode */
+    case 0x21:  /* PPL CodeGen */
+    case 0x31:  /* PPL Antimalware */
+    case 0x41:  /* PPL Lsa */
+    case 0x51:  /* PPL Windows */
+    case 0x52:  /* PP Windows */
+    case 0x61:  /* PPL WinTcb */
+    case 0x62:  /* PP WinTcb */
+    case 0x72:  /* PP WinSystem */
+    case 0x81:  /* PPL App */
+        return 1;
+    }
+    return 0;
+}
+
 /* the protection a new process gets (section 1, "Who may create a protected process"). request is new_process's
  * field: a PS_PROTECTION byte (kernelbase maps the PROTECTION_LEVEL_* values to bytes), or
  * NEW_PROCESS_PROTECTION_SAME (PROTECTION_LEVEL_SAME, resolved here from the creating process, never by the
@@ -194,18 +217,17 @@ unsigned int protection_for_new_process( struct process *creator, unsigned int f
         if (!(flags & PROCESS_CREATE_FLAGS_PROTECTED_PROCESS)) return STATUS_SUCCESS;
         return STATUS_INVALID_IMAGE_HASH;
     }
-    else if (!(requested & ~0xf7) && PP_TYPE( requested ) <= 2 &&
-             PP_SIGNER( requested ) >= SIGNER_AUTHENTICODE && PP_SIGNER( requested ) <= SIGNER_APP)
+    else if (protection_byte_valid( requested ))
     {
         /* kernelbase maps the PROTECTION_LEVEL_* values to these bytes, as Windows does. The CodeGen, WinTcb and
-         * WinSystem signers (levels 0, 5 and 6): 577 on Windows for every image that could be tried (measured);
-         * no Wine image reaches them, except through PROTECTION_LEVEL_SAME */
+         * WinSystem signers (levels 0, 5 and 6, and PP WinSystem): 577 on Windows for every image that could be
+         * tried (measured); no Wine image reaches them, except through PROTECTION_LEVEL_SAME */
         if (PP_SIGNER( requested ) == SIGNER_CODEGEN || PP_SIGNER( requested ) == SIGNER_WINTCB ||
             PP_SIGNER( requested ) == SIGNER_WINSYSTEM)
             return STATUS_INVALID_IMAGE_HASH;
         byte = requested;
     }
-    else return STATUS_INVALID_PARAMETER;
+    else return STATUS_INVALID_PARAMETER;  /* checked before any image or admission decision, as on Windows */
 
 #ifdef WEX_B238_PP_LAB_TEST
     /* the lab simulation: any creator gets the level it asks for, except that a protected creator may only ask

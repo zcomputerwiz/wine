@@ -276,6 +276,69 @@ static void test_NtCreateUserProcess(void)
     CloseHandle( thread );
 }
 
+/* WO-D (B238 follow-up): NtCreateUserProcess takes only the PS_PROTECTION bytes of the PROTECTION_LEVEL_* values;
+ * every other type and signer pair is STATUS_INVALID_PARAMETER before any image decision. A valid level fails with
+ * STATUS_INVALID_IMAGE_HASH for this unsigned test program, on Windows and in a shipped Wine build. */
+static void test_NtCreateUserProcess_protection(void)
+{
+    static const BYTE refused[] = { 0x11, 0x22, 0x32, 0x42, 0x71, 0x82, 0x01, 0x13, 0x93 };
+    static const BYTE valid[] = { 0x51, 0x12, 0x81 };
+    struct
+    {
+        SIZE_T TotalLength;
+        PS_ATTRIBUTE Attributes[2];
+    } ps_attr;
+    RTL_USER_PROCESS_PARAMETERS *params;
+    PS_CREATE_INFO create_info;
+    WCHAR path[MAX_PATH + 4];
+    HANDLE process, thread;
+    UNICODE_STRING imageW;
+    NTSTATUS status;
+    unsigned int i;
+
+    lstrcpyW( path, L"\\??\\" );
+    GetModuleFileNameW( NULL, path + 4, MAX_PATH );
+    RtlInitUnicodeString( &imageW, path );
+    status = RtlCreateProcessParametersEx( &params, &imageW, NULL, NULL, NULL, NULL, NULL, NULL,
+                                           NULL, NULL, PROCESS_PARAMS_FLAG_NORMALIZED );
+    ok( status == STATUS_SUCCESS, "Got unexpected status %#lx.\n", status );
+
+    memset( &ps_attr, 0, sizeof(ps_attr) );
+    ps_attr.TotalLength = sizeof(ps_attr);
+    ps_attr.Attributes[0].Attribute = PS_ATTRIBUTE_IMAGE_NAME;
+    ps_attr.Attributes[0].Size = lstrlenW(path) * sizeof(WCHAR);
+    ps_attr.Attributes[0].ValuePtr = path;
+    ps_attr.Attributes[1].Attribute = PS_ATTRIBUTE_PROTECTION_LEVEL;
+    ps_attr.Attributes[1].Size = 1;
+
+    for (i = 0; i < ARRAY_SIZE(refused) + ARRAY_SIZE(valid); i++)
+    {
+        BOOL is_valid = i >= ARRAY_SIZE(refused);
+        BYTE byte = is_valid ? valid[i - ARRAY_SIZE(refused)] : refused[i];
+
+        winetest_push_context( "byte %#x", byte );
+        ps_attr.Attributes[1].Value = byte;
+        memset( &create_info, 0, sizeof(create_info) );
+        create_info.Size = sizeof(create_info);
+        process = thread = NULL;
+        status = NtCreateUserProcess( &process, &thread, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, NULL, NULL,
+                                      PROCESS_CREATE_FLAGS_PROTECTED_PROCESS, THREAD_CREATE_FLAGS_CREATE_SUSPENDED,
+                                      params, &create_info, (PS_ATTRIBUTE_LIST *)&ps_attr );
+        if (is_valid)
+            ok( status == STATUS_INVALID_IMAGE_HASH, "Got unexpected status %#lx.\n", status );
+        else
+            ok( status == STATUS_INVALID_PARAMETER, "Got unexpected status %#lx.\n", status );
+        if (!status)
+        {
+            NtTerminateProcess( process, 0 );
+            CloseHandle( process );
+            CloseHandle( thread );
+        }
+        winetest_pop_context();
+    }
+    RtlDestroyProcessParameters( params );
+}
+
 static void terminate_subprocess( int phase )
 {
     NTSTATUS status;
@@ -608,6 +671,7 @@ START_TEST(thread)
     test_unique_teb();
     test_errno();
     test_NtCreateUserProcess();
+    test_NtCreateUserProcess_protection();
     test_NtTerminateProcess();
     test_thread_bypass_process_freeze();
     test_NtQueueApcThreadEx();
