@@ -3160,7 +3160,9 @@ DWORD WINAPI SetSecurityInfo(HANDLE handle, SE_OBJECT_TYPE ObjectType,
     if (SecurityInfo & DACL_SECURITY_INFORMATION)
     {
         if (ObjectType == SE_FILE_OBJECT && pDacl && (SecurityInfo & PROTECTED_DACL_SECURITY_INFORMATION))
-            SetSecurityDescriptorControl(&sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED);
+            /* nothing inherited, and still marked auto-inherited (0x9404 on Windows 11) */
+            SetSecurityDescriptorControl(&sd, SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED,
+                                         SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED);
         else if (ObjectType == SE_FILE_OBJECT && pDacl)
         {
             /* WineExplorer: as on Windows, setting a DACL without PROTECTED_DACL_SECURITY_INFORMATION makes it
