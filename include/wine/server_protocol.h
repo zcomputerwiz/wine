@@ -2927,10 +2927,14 @@ struct flush_key_request
 {
     struct request_header __header;
     obj_handle_t hkey;
+    unsigned int wait;
+    char __pad_20[4];
 };
 struct flush_key_reply
 {
     struct reply_header __header;
+    unsigned int pending;
+    char __pad_12[4];
 };
 
 
@@ -8242,6 +8246,6 @@ union generic_reply
     struct set_user_shared_data_version_reply set_user_shared_data_version_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1015
+#define SERVER_PROTOCOL_VERSION 1016
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

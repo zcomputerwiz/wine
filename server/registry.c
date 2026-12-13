@@ -219,6 +219,8 @@ struct save_branch_info
     struct security_descriptor *policy_sd; /* the same for the hive's policy trees: the user reads */
     struct key     *classes_alias;        /* T4a: \Registry\User\<SID>_Classes */
     unsigned int    save_pending;         /* T4a: saves sent to the agent that it has not yet answered */
+    unsigned int    save_sent;            /* T4a (B273): saves sent to the agent, and those it answered: a */
+    unsigned int    save_answered;        /*   RegFlushKey waits until the save it caused is answered */
 };
 
 #define MAX_SAVE_BRANCH_INFO (11 + 64) /* three startup branches, eight managed profiles, 64 users' hives (session 0) */
@@ -3197,6 +3199,7 @@ static int session0_save_user_hive( struct save_branch_info *info )
             /* clean from now on; HIVE_SAVED with a failure, or none, makes it dirty again */
             make_clean( info->key );
             info->save_pending++;
+            info->save_sent++;
             ret = 1;
         }
         fclose( f );
@@ -3212,6 +3215,7 @@ void session0_user_hive_saved( void *agent, int ok )
 
     if (!info || !info->save_pending) return;
     info->save_pending--;
+    info->save_answered++;
     if (!ok) info->key->flags |= KEY_DIRTY;  /* the whole hive is sent again at the next period */
 }
 
@@ -3773,15 +3777,30 @@ DECL_HANDLER(flush_key)
             if (!m) set_error( STATUS_REGISTRY_CORRUPT );
             else e1s_save_hive( m );
         }
+        else if (req->wait)
+        {
+            /* B273: whether the agent answered the saves up to req->wait. Done also when the hive is no longer held
+             * here (its server ended) or is held again (the counters started over): nothing more can be waited for */
+            struct save_branch_info *info = find_branch_info( key );
+            if (info && info->kind == HIVE_AGENT && (int)(info->save_sent - req->wait) >= 0 &&
+                (int)(info->save_answered - req->wait) < 0)
+                reply->pending = req->wait;
+        }
         else
         {
             /* RegFlushKey writes the key's branch now (stock Wine leaves it to the periodic and the exit save, which
-             * a server that is killed does not get to run) */
+             * a server that is killed does not get to run). B273: a user's hive held by session 0 is only sent to
+             * the user's server here, which writes it; the caller waits for that answer (reply->pending), as
+             * RegFlushKey returns when the hive is on disk: the logon dialog's last user was lost when its server
+             * was killed right after (systemd ends the greeter's whole session) */
             struct save_branch_info *info = find_branch_info( key );
             if (info && fchdir( config_dir_fd ) != -1)
             {
                 save_branch( info );
                 if (fchdir( server_dir_fd ) == -1) fatal_error( "chdir to server dir: %s\n", strerror( errno ));
+                /* also a save sent earlier (the periodic one) that may hold the caller's change */
+                if (info->kind == HIVE_AGENT && info->save_answered != info->save_sent)
+                    reply->pending = info->save_sent;
             }
         }
         release_object( key );

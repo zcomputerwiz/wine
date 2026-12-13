@@ -774,16 +774,35 @@ NTSTATUS WINAPI NtNotifyChangeKey( HANDLE key, HANDLE event, PIO_APC_ROUTINE apc
 NTSTATUS WINAPI NtFlushKey( HANDLE key )
 {
     key = wexkey_underlying( key );  /* T2b */
-    unsigned int ret;
+    unsigned int ret, pending = 0, i;
 
     TRACE( "key=%p\n", key );
 
     SERVER_START_REQ( flush_key )
     {
 	req->hkey = wine_server_obj_handle( key );
+	req->wait = 0;
 	ret = wexkey_server_call( req, key, &req->hkey );
+	if (!ret) pending = reply->pending;
     }
     SERVER_END_REQ;
+
+    /* WineExplorer B273: a user's hive held by session 0 is written by the user's own server; return when it was,
+     * as RegFlushKey returns when the key is on disk (checked every 10 ms, for up to 5 s) */
+    for (i = 0; pending && i < 500; i++)
+    {
+        LARGE_INTEGER timeout = { .QuadPart = -10 * 10000 };
+
+        NtDelayExecution( FALSE, &timeout );
+        SERVER_START_REQ( flush_key )
+        {
+            req->hkey = wine_server_obj_handle( key );
+            req->wait = pending;
+            pending = wexkey_server_call( req, key, &req->hkey ) ? 0 : reply->pending;
+        }
+        SERVER_END_REQ;
+    }
+    if (pending) WARN( "key=%p: the hive was not written within 5 s\n", key );
     return ret;
 }
 
