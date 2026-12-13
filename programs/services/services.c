@@ -59,7 +59,7 @@ static const BOOL is_win64 = (sizeof(void *) > sizeof(int));
 /* Set when the server gave this services.exe the system role (SYSTEM token, ELEVATION_SYSTEM_ROLE_WORKORDER.md C3).
  * Only then are services started with the token of their account; otherwise they run with the caller's token. */
 static BOOL system_role;
-static BOOL in_session0;   /* WineExplorer: this service manager is session 0's own (session 0, with the system role) */
+BOOL in_session0;          /* WineExplorer: this service manager is session 0's own (session 0, with the system role) */
 
 static BOOL has_system_role(void)
 {
@@ -371,6 +371,8 @@ static DWORD load_service_config(HKEY hKey, struct service_entry *entry)
     if (load_reg_dword(hKey, L"ServiceSidType", &value) == 0 &&
         (value == SERVICE_SID_TYPE_UNRESTRICTED || value == SERVICE_SID_TYPE_RESTRICTED))
         entry->sid_type = value;
+    if (load_reg_dword(hKey, L"LaunchProtected", &value) == 0 && value <= SERVICE_LAUNCH_PROTECTED_ANTIMALWARE_LIGHT)
+        entry->launch_protected = value;
     load_session_service(hKey, entry);
     load_session0_start_only(hKey, entry);
 
@@ -473,6 +475,13 @@ DWORD save_service_config(struct service_entry *entry)
         err = reg_set_dword_value(hKey, L"ServiceSidType", entry->sid_type);
     else
         err = RegDeleteValueW(hKey, L"ServiceSidType");
+    if (err != 0 && err != ERROR_FILE_NOT_FOUND)
+        goto cleanup;
+
+    if (entry->launch_protected)
+        err = reg_set_dword_value(hKey, L"LaunchProtected", entry->launch_protected);
+    else
+        err = RegDeleteValueW(hKey, L"LaunchProtected");
     if (err != 0 && err != ERROR_FILE_NOT_FOUND)
         goto cleanup;
 
@@ -1084,6 +1093,7 @@ DWORD service_reload_config(struct service_entry *entry)
     TAKE(is_wow64);
     TAKE(delayed_autostart);
     TAKE(sid_type);
+    TAKE(launch_protected);
     TAKE(session_service);
     TAKE(session0_start_only);
     TAKE(security_size);
@@ -1336,6 +1346,109 @@ static BOOL create_service_environment(HANDLE token, void **block)
     return TRUE;
 }
 
+/* BWO-10: start a launch-protected service's process at the level its LaunchProtected value names, through the
+ * protection attribute of the process creation, as any protected creator does */
+static BOOL create_protected_service_process(HANDLE token, WCHAR *path, void *environment, const STARTUPINFOW *si,
+                                             DWORD launch_protected, PROCESS_INFORMATION *pi)
+{
+    static const DWORD levels[] =
+    {
+        0,
+        PROTECTION_LEVEL_WINDOWS,           /* SERVICE_LAUNCH_PROTECTED_WINDOWS */
+        PROTECTION_LEVEL_WINDOWS_LIGHT,     /* SERVICE_LAUNCH_PROTECTED_WINDOWS_LIGHT */
+        PROTECTION_LEVEL_ANTIMALWARE_LIGHT, /* SERVICE_LAUNCH_PROTECTED_ANTIMALWARE_LIGHT */
+    };
+    const DWORD flags = CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS | CREATE_PROTECTED_PROCESS |
+                        EXTENDED_STARTUPINFO_PRESENT;
+    STARTUPINFOEXW six;
+    DWORD level, err;
+    SIZE_T size = 0;
+    BOOL r;
+
+    if (!launch_protected || launch_protected >= ARRAY_SIZE(levels))
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    level = levels[launch_protected];
+
+    memset(&six, 0, sizeof(six));
+    six.StartupInfo = *si;
+    six.StartupInfo.cb = sizeof(six);
+    InitializeProcThreadAttributeList(NULL, 1, 0, &size);
+    if (!(six.lpAttributeList = malloc(size)))
+    {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    if (!InitializeProcThreadAttributeList(six.lpAttributeList, 1, 0, &size) ||
+        !UpdateProcThreadAttribute(six.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_PROTECTION_LEVEL, &level,
+                                   sizeof(level), NULL, NULL))
+    {
+        err = GetLastError();
+        free(six.lpAttributeList);
+        SetLastError(err);
+        return FALSE;
+    }
+    if (token)
+        r = CreateProcessAsUserW(token, NULL, path, NULL, NULL, FALSE, flags, environment, NULL,
+                                 &six.StartupInfo, pi);
+    else
+        r = CreateProcessW(NULL, path, NULL, NULL, FALSE, flags, environment, NULL, &six.StartupInfo, pi);
+    err = GetLastError();
+    DeleteProcThreadAttributeList(six.lpAttributeList);
+    free(six.lpAttributeList);
+    SetLastError(err);
+    return r;
+}
+
+struct protected_exit_watch
+{
+    HANDLE process;
+    DWORD pid;
+};
+
+static void CALLBACK protected_exit_callback(TP_CALLBACK_INSTANCE *instance, void *context, TP_WAIT *wait,
+                                             TP_WAIT_RESULT result)
+{
+    struct protected_exit_watch *watch = context;
+
+    /* the same message the job posts for its processes (process_monitor_thread_proc) */
+    PostQueuedCompletionStatus(job_completion_port, JOB_OBJECT_MSG_EXIT_PROCESS, (ULONG_PTR)job_object,
+                               (OVERLAPPED *)(ULONG_PTR)watch->pid);
+    CloseHandle(watch->process);
+    free(watch);
+    CloseThreadpoolWait(wait);
+}
+
+/* BWO-10: report a protected service process's exit as the job does for the others; the wait has its own handle, so
+ * that the process entry may close its handle first. An error if the wait cannot be set up: the caller then ends the
+ * process and fails the start, since an exit nobody reports would leave the service RUNNING for good */
+static DWORD watch_protected_exit(HANDLE process, DWORD pid)
+{
+    struct protected_exit_watch *watch;
+    TP_WAIT *wait;
+    DWORD err;
+
+    if (!(watch = malloc(sizeof(*watch)))) return ERROR_NOT_ENOUGH_MEMORY;
+    watch->pid = pid;
+    if (!DuplicateHandle(GetCurrentProcess(), process, GetCurrentProcess(), &watch->process, SYNCHRONIZE, FALSE, 0))
+    {
+        err = GetLastError();
+        free(watch);
+        return err;
+    }
+    if (!(wait = CreateThreadpoolWait(protected_exit_callback, watch, NULL)))
+    {
+        err = GetLastError();
+        CloseHandle(watch->process);
+        free(watch);
+        return err;
+    }
+    SetThreadpoolWait(wait, watch->process, NULL);
+    return ERROR_SUCCESS;
+}
+
 static DWORD service_start_process(struct service_entry *service_entry, struct process_entry **new_process,
                                    BOOL *shared_process)
 {
@@ -1346,6 +1459,7 @@ static DWORD service_start_process(struct service_entry *service_entry, struct p
     HANDLE token, service_token = NULL;
     const WCHAR *sddl;
     void *service_environment = NULL;
+    DWORD launch_protected;
     WCHAR *path;
     DWORD err;
     BOOL r;
@@ -1444,6 +1558,16 @@ found:
         return ERROR_SUCCESS;
     }
 
+    /* BWO-10: a protected service starts in session 0 only (B238 scope); elsewhere it fails as a refused
+     * protection request does */
+    if ((launch_protected = service_entry->launch_protected) && !in_session0)
+    {
+        WINE_ERR("%s is launch-protected: started in session 0 only\n", wine_dbgstr_w(service_entry->name));
+        service_unlock(service_entry);
+        free(path);
+        return ERROR_INVALID_IMAGE_HASH;
+    }
+
     if ((err = get_service_token(service_entry->config.lpServiceStartName, service_entry->name,
                                  service_entry->sid_type, service_is_session_service(service_entry),
                                  &service_token, &sddl)))
@@ -1499,7 +1623,15 @@ found:
     process->use_count++;
     service_unlock(service_entry);
 
-    if (service_token)
+    if (launch_protected)
+    {
+        /* BWO-10: the protection level goes to the process creation, which decides (a shipped server refuses
+         * every level with 577; lab servers grant it) */
+        r = create_protected_service_process(service_token, path,
+                                             service_environment ? service_environment : environment,
+                                             &si, launch_protected, &pi);
+    }
+    else if (service_token)
         r = CreateProcessAsUserW(service_token, NULL, path, NULL, NULL, FALSE,
                                  CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS,
                                  service_environment ? service_environment : environment, NULL, &si, &pi);
@@ -1511,16 +1643,30 @@ found:
     free(path);
     if (!r)
     {
+        WINE_ERR("cannot start %s, error = %lu\n", wine_dbgstr_w(service_entry->name), err);
         process_terminate(process);
         release_process(process);
         return err;
     }
-    if (!AssignProcessToJobObject(job_object, pi.hProcess))
-        WINE_ERR("Could not add object to job.\n");
-
+    /* the creator's handle to a protected process has no SET_QUOTA, so it cannot join the job that reports exits:
+     * its exit is reported by a wait on the handle instead (SYNCHRONIZE stays) */
     process->process_id = pi.dwProcessId;
     process->process = pi.hProcess;
     CloseHandle( pi.hThread );
+    if (launch_protected)
+    {
+        if ((err = watch_protected_exit(pi.hProcess, pi.dwProcessId)))
+        {
+            /* the creator keeps TERMINATE on its protected child */
+            WINE_ERR("cannot watch protected process %04lx of %s for its exit, error %lu: start failed\n",
+                     pi.dwProcessId, wine_dbgstr_w(service_entry->name), err);
+            process_terminate(process);
+            release_process(process);
+            return err;
+        }
+    }
+    else if (!AssignProcessToJobObject(job_object, pi.hProcess))
+        WINE_ERR("Could not add object to job.\n");
 
     *new_process = process;
     return ERROR_SUCCESS;
