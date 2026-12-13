@@ -51,6 +51,22 @@ struct wined3d_dcomp_frame
     unsigned int layer_count, layer_width, layer_height;
     GLint layer_effects, layer_buffer;
     BOOL layer_opaque;                  /* the buffers were imported opaque (DXGI_ALPHA_MODE_IGNORE) */
+    /* A composition surface's two snapshot frames, paired (struct dcomp_pair): one layer with the two textures as its
+     * buffers. The layer fields above, in the pair's own frame, belong to the pair. */
+    struct dcomp_pair *pair;            /* NULL, or published (release) under wined3d_mutex; the CS reads it once */
+    unsigned int pair_index;            /* 0 or 1: the frame's buffer in the pair's layer */
+    struct wined3d_swapchain *home;     /* the swap chain a surface frame was made for */
+    struct wined3d_texture *pair_textures[2];   /* in the pair's frame: the buffers */
+    BOOL (WINAPI *layer_query)(GLuint, GLenum, GLint *);
+};
+
+struct dcomp_pair
+{
+    unsigned int refcount;                      /* one per paired frame; under wined3d_mutex */
+    struct list entry;                          /* in the swap chain's dcomp_pairs */
+    struct wined3d_swapchain *swapchain;        /* NULL once the swap chain is destroyed (its layer is gone then) */
+    struct wined3d_dcomp_frame *frames[2];      /* weak, under wined3d_mutex */
+    struct wined3d_dcomp_frame host;            /* the layer's state: only the layer fields and the buffers are used */
 };
 
 static BOOL dcomp_layers_enabled(void)
@@ -61,10 +77,79 @@ static BOOL dcomp_layers_enabled(void)
     return enabled;
 }
 
+/* On the CS thread: the swap chain is going away. */
+static void dcomp_pair_layer_destroy_object(void *object)
+{
+    struct dcomp_pair *pair = object;
+    struct wined3d_context *context = context_acquire(pair->swapchain->device, NULL, 0);
+    const struct wined3d_gl_info *gl_info = wined3d_context_gl(context)->gl_info;
+
+    GL_EXTCALL(wglDestroyLayerWINE(pair->host.layer));
+    context_release(context);
+    pair->host.layer = 0;
+}
+
+/* On the CS thread, which the layer calls dispatch through: the last reference to a pair is gone (queued behind every
+ * present that shows it). The textures the frames released go after it. */
+static void dcomp_pair_free_object(void *object)
+{
+    struct dcomp_pair *pair = object;
+
+    if (pair->host.layer)
+    {
+        struct wined3d_context *context = context_acquire(pair->swapchain->device, NULL, 0);
+        const struct wined3d_gl_info *gl_info = wined3d_context_gl(context)->gl_info;
+
+        struct wined3d_swapchain *swapchain = pair->swapchain;
+        unsigned int i;
+
+        GL_EXTCALL(wglDestroyLayerWINE(pair->host.layer));
+        context_release(context);
+        for (i = 0; i < swapchain->dcomp_shown_count; ++i)
+        {
+            if (swapchain->dcomp_shown_layers[i] != pair->host.layer) continue;
+            swapchain->dcomp_shown_layers[i] = swapchain->dcomp_shown_layers[--swapchain->dcomp_shown_count];
+            break;
+        }
+    }
+    free(pair);
+}
+
+/* Under wined3d_mutex. */
+static void dcomp_pair_unref(struct dcomp_pair *pair)
+{
+    if (--pair->refcount) return;
+    list_remove(&pair->entry);
+    /* always through the CS: a present in flight may have just made the layer */
+    if (pair->swapchain)
+        wined3d_cs_destroy_object(pair->swapchain->device->cs, dcomp_pair_free_object, pair);
+    else
+        free(pair);
+}
+
+/* Under wined3d_mutex. Either frame going away unpairs both: the layer's buffers include its texture. */
+static void dcomp_frame_unpair(struct wined3d_dcomp_frame *frame)
+{
+    struct dcomp_pair *pair = frame->pair;
+    struct wined3d_dcomp_frame *other;
+
+    if (!pair) return;
+    pair->frames[frame->pair_index] = NULL;
+    frame->pair = NULL;
+    if ((other = pair->frames[!frame->pair_index]))
+    {
+        pair->frames[!frame->pair_index] = NULL;
+        WritePointerRelease((void **)&other->pair, NULL);
+        dcomp_pair_unref(pair);
+    }
+    dcomp_pair_unref(pair);
+}
+
 static void dcomp_frame_release(struct wined3d_dcomp_frame *frame)
 {
     if (frame && !--frame->refcount)
     {
+        dcomp_frame_unpair(frame);
         if (frame->gpu_texture) wined3d_texture_decref(frame->gpu_texture);
         free(frame->pixels);
         free(frame);
@@ -523,6 +608,9 @@ void CDECL wined3d_swapchain_get_dcomp_stats(struct wined3d_swapchain *swapchain
     stats->surface_downloads = swapchain->dcomp_surface_downloads;
     stats->gpu_scene_fallbacks = swapchain->dcomp_gpu_scene_fallbacks;
     stats->gpu_scene_reason = swapchain->dcomp_gpu_scene_reason;
+    stats->layer_scenes = swapchain->dcomp_layer_scenes;
+    stats->layers_shown = swapchain->dcomp_layers_shown;
+    stats->surface_layers_shown = swapchain->dcomp_surface_layers_shown;
     wined3d_mutex_unlock();
 }
 
@@ -724,6 +812,25 @@ ULONG CDECL wined3d_swapchain_decref(struct wined3d_swapchain *swapchain)
             wined3d_cs_finish(device->cs, WINED3D_CS_QUEUE_DEFAULT);
             if (swapchain->dcomp_frame->layer)
                 wined3d_cs_destroy_object(device->cs, dcomp_layer_destroy_object, swapchain);
+        }
+        if (!list_empty(&swapchain->dcomp_pairs))
+        {
+            struct dcomp_pair *pair, *next;
+
+            /* the layers of composition surfaces go before the device's contexts do; frames that outlive the swap
+             * chain find no layer and no swap chain */
+            wined3d_cs_finish(device->cs, WINED3D_CS_QUEUE_DEFAULT);
+            LIST_FOR_EACH_ENTRY(pair, &swapchain->dcomp_pairs, struct dcomp_pair, entry)
+            {
+                if (pair->host.layer) wined3d_cs_destroy_object(device->cs, dcomp_pair_layer_destroy_object, pair);
+            }
+            wined3d_cs_finish(device->cs, WINED3D_CS_QUEUE_DEFAULT);
+            LIST_FOR_EACH_ENTRY_SAFE(pair, next, &swapchain->dcomp_pairs, struct dcomp_pair, entry)
+            {
+                list_remove(&pair->entry);
+                list_init(&pair->entry);
+                pair->swapchain = NULL;
+            }
         }
         if (device->swapchain_count && device->swapchains[0] == swapchain)
             wined3d_device_uninit_3d(device);
@@ -1616,6 +1723,24 @@ struct wined3d_dcomp_frame * CDECL wined3d_dcomp_frame_create_from_pixels(const 
     return frame;
 }
 
+/* Under wined3d_mutex. Whether the compositor is done with the buffer of a paired frame, so its texture may be drawn
+ * into again (WGL_LAYER_RELEASED_BUFFERS_WINE; the query takes no GL context). A frame with no layer is free. A buffer
+ * the last present showed, or one the compositor still holds, is not: the caller then fills a new frame, and the scene
+ * is composed on the CPU until the pair is made again. Nothing waits. */
+static BOOL dcomp_frame_buffer_released(struct wined3d_dcomp_frame *frame)
+{
+    struct wined3d_dcomp_frame *host;
+    GLint released = 0;
+
+    if (!frame->pair) return TRUE;
+    host = &frame->pair->host;
+    if (!host->layer) return TRUE;
+    if (host->layer_buffer == (int)frame->pair_index) return FALSE;
+    if (!host->layer_query || !host->layer_query(host->layer, WGL_LAYER_RELEASED_BUFFERS_WINE, &released))
+        return FALSE;
+    return (released >> frame->pair_index) & 1;
+}
+
 /* The copy is queued on the device's immediate context, behind everything the application queued before it there
  * (the draw it ended with EndDraw), so no thread waits for rendering: the composition that uses the frame is queued
  * later on the same command stream. A reused frame is one no scene holds: scene publication drains the command
@@ -1650,7 +1775,8 @@ struct wined3d_dcomp_frame * CDECL wined3d_dcomp_frame_create_from_texture(struc
     if (reuse && reuse->refcount == 1 && reuse->gpu_texture && !reuse->owner
             && reuse->gpu_texture->resource.width == source->width
             && reuse->gpu_texture->resource.height == source->height
-            && reuse->gpu_texture->resource.format->id == source->format->id)
+            && reuse->gpu_texture->resource.format->id == source->format->id
+            && dcomp_frame_buffer_released(reuse))
     {
         frame = reuse;
         ++frame->refcount;
@@ -1675,6 +1801,7 @@ struct wined3d_dcomp_frame * CDECL wined3d_dcomp_frame_create_from_texture(struc
         }
         frame->refcount = 1;
         frame->layer_buffer = -1;
+        frame->home = swapchain;
         frame->gpu_texture = copy;
     }
     if (FAILED(wined3d_device_context_copy_sub_resource_region(&swapchain->device->cs->c,
@@ -1693,6 +1820,43 @@ struct wined3d_dcomp_frame * CDECL wined3d_dcomp_frame_create_from_texture(struc
     ++swapchain->dcomp_surface_snapshots;
     wined3d_mutex_unlock();
     return frame;
+}
+
+/* The pair's frames must be composition surface snapshots of one swap chain and one size and format, both unpaired
+ * or already each other's. The first is buffer 0. */
+void CDECL wined3d_dcomp_frame_pair(struct wined3d_dcomp_frame *first, struct wined3d_dcomp_frame *second)
+{
+    struct dcomp_pair *pair;
+
+    TRACE("first %p, second %p.\n", first, second);
+
+    if (!dcomp_layers_enabled() || !first || !second || first == second) return;
+    wined3d_mutex_lock();
+    if (first->pair && first->pair == second->pair) goto done;
+    if (first->pair || second->pair || !first->surface || !second->surface || first->owner || second->owner
+            || !first->gpu_texture || !second->gpu_texture || !first->home || first->home != second->home
+            || first->width != second->width || first->height != second->height
+            || first->gpu_texture->resource.format->id != second->gpu_texture->resource.format->id
+            || !(pair = calloc(1, sizeof(*pair))))
+        goto done;
+    pair->refcount = 2;
+    pair->swapchain = first->home;
+    pair->frames[0] = first;
+    pair->frames[1] = second;
+    pair->host.refcount = 1;
+    pair->host.width = first->width;
+    pair->host.height = first->height;
+    pair->host.layer_buffer = -1;
+    pair->host.pair_textures[0] = first->gpu_texture;
+    pair->host.pair_textures[1] = second->gpu_texture;
+    first->pair_index = 0;
+    second->pair_index = 1;
+    list_add_tail(&pair->swapchain->dcomp_pairs, &pair->entry);
+    WritePointerRelease((void **)&first->pair, pair);
+    WritePointerRelease((void **)&second->pair, pair);
+    TRACE_(dcomplayers)("Frames %p and %p of swap chain %p are a pair.\n", first, second, pair->swapchain);
+done:
+    wined3d_mutex_unlock();
 }
 
 BOOL CDECL wined3d_dcomp_frame_is_free(struct wined3d_dcomp_frame *frame)
@@ -3030,6 +3194,9 @@ static BOOL dcomp_layers_plan(const struct wined3d_dcomp_target_scene *scene, st
         const struct wined3d_dcomp_layer *layer = &scene->layers[i];
         const struct wined3d_dcomp_frame *frame = layer->frame;
         const struct wined3d_swapchain_desc *desc;
+        struct wined3d_dcomp_frame *host;
+        struct wined3d_texture *tex;
+        unsigned int width, height;
         struct dcomp_layer_plan *plan = &plans[i];
         BOOL rounded = FALSE;
 
@@ -3081,13 +3248,55 @@ static BOOL dcomp_layers_plan(const struct wined3d_dcomp_target_scene *scene, st
         ends[depth++] = layer->subtree_end;
 
         if (!frame) continue;
-        /* retained frames (composition surfaces) are CPU copies; DXGI_ALPHA_MODE_IGNORE needs an opaque import */
+        /* retained frames (composition surfaces) are CPU copies, unless the surface's two snapshot frames are a pair
+         * (dxgi, wined3d_dcomp_frame_pair): then the pair is one layer. First slice: one such surface in a scene. */
         if (!frame->owner)
         {
-            *why = "a retained frame (composition surface)";
-            return FALSE;
+            struct dcomp_pair *pair = ReadPointerAcquire((void **)&frame->pair);
+
+            if (!frame->surface || !pair || !frame->gpu_texture)
+            {
+                *why = "a retained frame (composition surface) that is not one of a pair";
+                return FALSE;
+            }
+            for (j = 0; j < scene->layer_count; ++j)
+            {
+                if (j != i && scene->layers[j].frame && !scene->layers[j].frame->owner)
+                {
+                    *why = "more than one composition surface";
+                    return FALSE;
+                }
+            }
+            host = &pair->host;
+            tex = frame->gpu_texture;
+            if ((tex->resource.format->id != WINED3DFMT_B8G8R8A8_UNORM && tex->resource.format->id != WINED3DFMT_R8G8B8A8_UNORM)
+                    || tex->resource.multisample_type != WINED3D_MULTISAMPLE_NONE
+                    || tex->resource.draw_binding != WINED3D_LOCATION_TEXTURE_RGB
+                    || wined3d_texture_gl(tex)->target != GL_TEXTURE_2D)
+            {
+                *why = "the surface's format, sample count or texture target";
+                return FALSE;
+            }
+            width = frame->width;
+            height = frame->height;
         }
-        if (frame->layer_failed)
+        else
+        {
+            host = frame;
+            desc = &frame->owner->state.desc;
+            if ((desc->backbuffer_format != WINED3DFMT_B8G8R8A8_UNORM && desc->backbuffer_format != WINED3DFMT_R8G8B8A8_UNORM)
+                    || desc->multisample_type != WINED3D_MULTISAMPLE_NONE
+                    || desc->backbuffer_count < 2 || desc->backbuffer_count > ARRAY_SIZE(frame->layer_textures)
+                    || frame->owner->back_buffers[0]->resource.draw_binding != WINED3D_LOCATION_TEXTURE_RGB
+                    || wined3d_texture_gl(frame->owner->back_buffers[0])->target != GL_TEXTURE_2D)
+            {
+                *why = "the producer's format, sample count, buffer count or texture target";
+                return FALSE;
+            }
+            width = desc->backbuffer_width;
+            height = desc->backbuffer_height;
+        }
+        if (host->layer_failed)
         {
             *why = "the producer's buffers could not be exported or imported";
             return FALSE;
@@ -3099,21 +3308,10 @@ static BOOL dcomp_layers_plan(const struct wined3d_dcomp_target_scene *scene, st
             *why = "a swapchain shown twice";
             return FALSE;
         }
-        desc = &frame->owner->state.desc;
-        if ((desc->backbuffer_format != WINED3DFMT_B8G8R8A8_UNORM && desc->backbuffer_format != WINED3DFMT_R8G8B8A8_UNORM)
-                || desc->multisample_type != WINED3D_MULTISAMPLE_NONE
-                || desc->backbuffer_count < 2 || desc->backbuffer_count > ARRAY_SIZE(frame->layer_textures)
-                || frame->owner->back_buffers[0]->resource.draw_binding != WINED3D_LOCATION_TEXTURE_RGB
-                || wined3d_texture_gl(frame->owner->back_buffers[0])->target != GL_TEXTURE_2D)
-        {
-            *why = "the producer's format, sample count, buffer count or texture target";
-            return FALSE;
-        }
-
         own.left = layer->m31;
         own.top = layer->m32;
-        own.right = layer->m31 + layer->m11 * desc->backbuffer_width;
-        own.bottom = layer->m32 + layer->m22 * desc->backbuffer_height;
+        own.right = layer->m31 + layer->m11 * width;
+        own.bottom = layer->m32 + layer->m22 * height;
         dcomp_rectf_intersect(&d, &own);
         /* ponytail: whole client pixels; fractional placement rounds (sub-pixel shift), wl_fixed sources would not */
         /* WGL_WINE_layer takes coordinates within +-2^20 */
@@ -3169,22 +3367,38 @@ static int dcomp_layer_index(const struct wined3d_dcomp_frame *frame, struct win
     return -1;
 }
 
-/* Export the producer's back buffers as the layer's buffers, once per set of buffers (again after ResizeBuffers). */
+/* Export the producer's back buffers as the layer's buffers, once per set of buffers (again after ResizeBuffers). For a
+ * composition surface, frame is the pair's host and the buffers are the two snapshot textures. */
 static BOOL dcomp_layer_export(struct wined3d_dcomp_frame *frame, struct wined3d_context_gl *context_gl,
         HWND hwnd, HDC dc, BOOL opaque)
 {
     const GLint opaque_attribs[] = {WGL_LAYER_OPAQUE_WINE, opaque, 0};
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
     struct wined3d_swapchain *owner = frame->owner;
-    unsigned int i, count = owner->state.desc.backbuffer_count;
-    unsigned int width = owner->state.desc.backbuffer_width, height = owner->state.desc.backbuffer_height;
+    struct wined3d_texture *buffers[ARRAY_SIZE(frame->layer_textures)];
+    unsigned int i, count, width, height;
     GLuint textures[ARRAY_SIZE(frame->layer_textures)];
 
+    if (owner)
+    {
+        count = owner->state.desc.backbuffer_count;
+        width = owner->state.desc.backbuffer_width;
+        height = owner->state.desc.backbuffer_height;
+        for (i = 0; i < count; ++i) buffers[i] = owner->back_buffers[i];
+    }
+    else
+    {
+        count = 2;
+        width = frame->width;
+        height = frame->height;
+        buffers[0] = frame->pair_textures[0];
+        buffers[1] = frame->pair_textures[1];
+    }
     for (i = 0; i < count; ++i)
     {
-        if (!wined3d_texture_prepare_location(owner->back_buffers[i], 0, &context_gl->c, WINED3D_LOCATION_TEXTURE_RGB))
+        if (!wined3d_texture_prepare_location(buffers[i], 0, &context_gl->c, WINED3D_LOCATION_TEXTURE_RGB))
             return FALSE;
-        textures[i] = wined3d_texture_gl(owner->back_buffers[i])->texture_rgb.name;
+        textures[i] = wined3d_texture_gl(buffers[i])->texture_rgb.name;
     }
     if (frame->layer && frame->layer_hwnd != hwnd)
     {
@@ -3194,7 +3408,7 @@ static BOOL dcomp_layer_export(struct wined3d_dcomp_frame *frame, struct wined3d
     if (frame->layer && frame->layer_count == count && frame->layer_width == width && frame->layer_height == height
             && frame->layer_opaque == opaque)
     {
-        for (i = 0; i < count && dcomp_layer_index(frame, owner->back_buffers[i]) >= 0; ++i) {}
+        for (i = 0; i < count && dcomp_layer_index(frame, buffers[i]) >= 0; ++i) {}
         if (i == count) return TRUE;
     }
     if (!frame->layer)
@@ -3215,12 +3429,15 @@ static BOOL dcomp_layer_export(struct wined3d_dcomp_frame *frame, struct wined3d
     frame->layer_width = width;
     frame->layer_height = height;
     frame->layer_buffer = -1;
+    frame->layer_query = gl_info->gl_ops.ext.p_wglQueryLayerWINE;
     TRACE_(dcomplayers)("Swapchain %p: %u %ux%u buffers exported as %slayer %u of window %p, effects %#x.\n",
-            owner, count, width, height, opaque ? "opaque " : "", frame->layer, hwnd, frame->layer_effects);
+            owner ? (void *)owner : (void *)frame, count, width, height, opaque ? "opaque " : "", frame->layer, hwnd,
+            frame->layer_effects);
     return TRUE;
 
 failed:
-    WARN_(dcomplayers)("Swapchain %p cannot be a compositor layer; it is composed as before.\n", owner);
+    WARN_(dcomplayers)("Swapchain %p cannot be a compositor layer; it is composed as before.\n",
+            owner ? (void *)owner : (void *)frame);
     if (frame->layer) GL_EXTCALL(wglDestroyLayerWINE(frame->layer));
     frame->layer = 0;
     frame->layer_failed = TRUE;
@@ -3283,9 +3500,10 @@ static BOOL swapchain_gl_present_layers(struct wined3d_swapchain *swapchain, str
     const struct wined3d_dcomp_target_scene *scene = &swapchain->target_scene;
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
     struct dcomp_layer_plan plans[WINED3D_DCOMP_MAX_LAYERS];
-    struct wined3d_dcomp_frame *frame, *own = dcomp_cs_frame(swapchain);
+    struct wined3d_dcomp_frame *frame, *own = dcomp_cs_frame(swapchain), *hosts[WINED3D_DCOMP_MAX_LAYERS];
+    GLuint shown[WINED3D_DCOMP_MAX_LAYERS];
+    unsigned int i, j, contents = 0, shown_count = 0, surface_layers = 0;
     struct wined3d_texture *texture;
-    unsigned int i, contents = 0;
     BOOL own_shown = FALSE, ret = FALSE;
     const char *why = NULL;
     HDC dc = NULL;
@@ -3308,20 +3526,34 @@ static BOOL swapchain_gl_present_layers(struct wined3d_swapchain *swapchain, str
     if (!dcomp_layers_plan(scene, plans, &why)) goto compose;
     for (i = 0; i < scene->layer_count; ++i)
     {
+        hosts[i] = NULL;
         if (!(frame = scene->layers[i].frame)) continue;
         ++contents;
-        if (!dcomp_layer_export(frame, context_gl, scene->target_hwnd, dc, plans[i].opaque))
+        if (frame->owner) hosts[i] = frame;
+        else
+        {
+            struct dcomp_pair *pair = ReadPointerAcquire((void **)&frame->pair);
+
+            /* its partner was released since the plan: the frame is composed again */
+            if (!pair)
+            {
+                why = "a retained frame (composition surface) that is not one of a pair";
+                goto compose;
+            }
+            hosts[i] = &pair->host;
+        }
+        if (!dcomp_layer_export(hosts[i], context_gl, scene->target_hwnd, dc, plans[i].opaque))
         {
             why = plans[i].opaque ? "a producer's buffers could not be exported or imported opaque (X format)"
                     : "a producer's buffers could not be exported or imported";
             goto compose;
         }
-        if (plans[i].effects & ~frame->layer_effects)
+        if (plans[i].effects & ~hosts[i]->layer_effects)
         {
             static LONG once;
             if (!InterlockedExchange(&once, 1))
                 WARN_(dcomplayers)("The compositor lacks effects %#x; such scenes are composed as before.\n",
-                        plans[i].effects & ~frame->layer_effects);
+                        plans[i].effects & ~hosts[i]->layer_effects);
             why = "the compositor lacks an effect the scene needs";
             goto compose;
         }
@@ -3346,10 +3578,34 @@ static BOOL swapchain_gl_present_layers(struct wined3d_swapchain *swapchain, str
         };
 
         if (!(frame = scene->layers[i].frame)) continue;
-        if (!GL_EXTCALL(wglSetLayerAttribsWINE(frame->layer, attribs)))
+        if (!GL_EXTCALL(wglSetLayerAttribsWINE(hosts[i]->layer, attribs)))
         {
             why = "the layer attributes were refused";
             goto compose;
+        }
+        if (hosts[i] != frame)
+        {
+            /* a composition surface: its pair's buffer for this frame. The snapshot rule keeps the other buffer free
+             * for the next draw; a Commit that changed the surface flipped the index. */
+            index = frame->pair_index;
+            if (!wined3d_texture_load_location(frame->gpu_texture, 0, &context_gl->c, WINED3D_LOCATION_TEXTURE_RGB))
+            {
+                why = "a surface's snapshot could not be loaded";
+                goto compose;
+            }
+            if (hosts[i]->layer_buffer != index)
+            {
+                /* the copy's commands must reach the GPU before the compositor reads the buffer */
+                gl_info->gl_ops.gl.p_glFlush();
+                if (!dcomp_layer_show(hosts[i], context_gl, index))
+                {
+                    why = "a surface's buffer could not be shown";
+                    goto compose;
+                }
+            }
+            shown[shown_count++] = hosts[i]->layer;
+            ++surface_layers;
+            continue;
         }
         if (frame == own && !(flags & WINED3D_PRESENT_CLEAR_ONLY))
         {
@@ -3388,6 +3644,14 @@ static BOOL swapchain_gl_present_layers(struct wined3d_swapchain *swapchain, str
     }
     /* a producer that left the scene (or a revoked one) hides its layer */
     if (own && own->layer) dcomp_layer_show(own, context_gl, -1);
+    /* so does a composition surface that left it */
+    for (i = 0; i < swapchain->dcomp_shown_count; ++i)
+    {
+        for (j = 0; j < shown_count && shown[j] != swapchain->dcomp_shown_layers[i]; ++j) {}
+        if (j == shown_count) GL_EXTCALL(wglShowLayerBufferWINE(swapchain->dcomp_shown_layers[i], -1));
+    }
+    memcpy(swapchain->dcomp_shown_layers, shown, shown_count * sizeof(*shown));
+    swapchain->dcomp_shown_count = shown_count;
 
     if (!swapchain->dcomp_layered && contents)
     {
@@ -3424,6 +3688,12 @@ static BOOL swapchain_gl_present_layers(struct wined3d_swapchain *swapchain, str
     }
     /* an emptied (revoked) scene leaves the layered route: the next scene starts afresh */
     swapchain->dcomp_layered = contents != 0;
+    if (contents)
+    {
+        ++swapchain->dcomp_layer_scenes;
+        swapchain->dcomp_layers_shown += contents;
+        swapchain->dcomp_surface_layers_shown += surface_layers;
+    }
     if (!GL_EXTCALL(wglCommitLayersWINE(dc))) ERR_(dcomplayers)("Failed to commit the layers.\n");
     TRACE_(dcomplayers)("Swapchain %p, flags %#x: %u layers committed%s.\n", swapchain, flags, contents,
             own_shown ? ", new frame shown" : "");
@@ -3474,6 +3744,9 @@ compose:
         for (i = 0; i < scene->layer_count; ++i)
             if ((frame = scene->layers[i].frame) && frame->layer) dcomp_layer_show(frame, context_gl, -1);
         if (own && own->layer) dcomp_layer_show(own, context_gl, -1);
+        for (i = 0; i < swapchain->dcomp_shown_count; ++i)
+            GL_EXTCALL(wglShowLayerBufferWINE(swapchain->dcomp_shown_layers[i], -1));
+        swapchain->dcomp_shown_count = 0;
         if (dc) GL_EXTCALL(wglCommitLayersWINE(dc));
         swapchain->dcomp_layered = FALSE;
     }
@@ -4778,6 +5051,7 @@ static HRESULT wined3d_swapchain_init(struct wined3d_swapchain *swapchain, struc
         goto err;
     }
     list_init(&swapchain->dcomp_retired);
+    list_init(&swapchain->dcomp_pairs);
     InitializeSRWLock(&swapchain->dcomp_retired_lock);
     if (!(swapchain->dcomp_retired_event = CreateEventW(NULL, FALSE, FALSE, NULL)))
     {
