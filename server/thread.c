@@ -1897,7 +1897,7 @@ DECL_HANDLER(new_thread)
             process->running_threads == 1 && !!(req->flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED);
         process->e1s_profile_thread_seen = 1;
         reply->tid = get_thread_id( thread );
-        /* B238: the creator of a protected process gets the allowed set plus THREAD_TERMINATE on its first thread */
+        /* B238: the creator of a protected process gets the allowed set on its first thread, within the creation mask */
         if ((reply->handle = alloc_handle_no_access_check( current->process, thread,
                                                            protection_creator_access( &thread->obj, req->access,
                                                                                       current->process ),

@@ -63,12 +63,14 @@ static unsigned int allowed_access( unsigned char prot, int thread )
 {
     switch (PP_SIGNER( prot ))
     {
+    /* processes: the set every genuinely protected process on the elevated Windows 11 host opens with, with and
+     * without SeDebugPrivilege (smss, csrss, services, wininit, MsMpEng; the SPP reviewer's rows, 2026-12-13);
+     * TERMINATE and SET_QUOTA, which this lab allowed before, open on none of them. Windows 8 has no open-path mask
+     * (the target's descriptor alone). Threads: unchanged, not measured again */
     case SIGNER_WINDOWS:      /* PP and PPL Windows */
     case SIGNER_APP:          /* PPL App */
-        return thread ? PP_THREAD_BASE | THREAD_SUSPEND_RESUME
-                      : PP_PROCESS_BASE | PROCESS_TERMINATE | PROCESS_SET_QUOTA;
     case SIGNER_AUTHENTICODE: /* PP Authenticode */
-        return thread ? PP_THREAD_BASE | THREAD_SUSPEND_RESUME : PP_PROCESS_BASE | PROCESS_TERMINATE;
+        return thread ? PP_THREAD_BASE | THREAD_SUSPEND_RESUME : PP_PROCESS_BASE;
     case SIGNER_WINSYSTEM:    /* PP WinSystem */
         return thread ? THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE
                       : PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
@@ -133,16 +135,31 @@ int protection_permits( struct object *obj, unsigned int access, struct process 
     return 0;
 }
 
+/* the creation mask: what a creator below the new process's level gets for MAXIMUM_ALLOWED on its process and first
+ * thread handles (the SPP reviewer's Windows 8 answer, 2026-12-13): TERMINATE, SUSPEND_RESUME, QUERY_LIMITED and
+ * SYNCHRONIZE on the process; SUSPEND_RESUME, SET_LIMITED, QUERY_LIMITED and SYNCHRONIZE on the thread */
+#define PP_CREATOR_PROCESS_MASK  (PROCESS_TERMINATE | PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION | \
+                                  SYNCHRONIZE)
+#define PP_CREATOR_THREAD_MASK   (THREAD_SUSPEND_RESUME | THREAD_SET_LIMITED_INFORMATION | \
+                                  THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE)
+
 /* the creator's handles to a new protected process and its first thread (section 2: "Creation"): the requested
- * access narrowed to the allowed set plus the creator's rights, unless the creator dominates the new process */
+ * access narrowed to the allowed set plus the creator's rights, then to the creation mask, unless the creator
+ * dominates the new process. Wine's CreateProcess asks for *_ALL_ACCESS where Windows asks for MAXIMUM_ALLOWED,
+ * so the mask applies to every request. A light level whose thread set lacks THREAD_SUSPEND_RESUME (Antimalware,
+ * Lsa; no Windows 8 counterpart) keeps THREAD_RESUME, the only right its creator can resume the thread with. */
 unsigned int protection_creator_access( struct object *obj, unsigned int access, struct process *creator )
 {
     struct process *target = protected_target( obj );
+    unsigned int granted;
 
     if (access & MAXIMUM_ALLOWED) access = GENERIC_ALL;
     access = map_obj_access( obj, access );
     if (!target || protection_dominates( creator->protection, target->protection )) return access;
-    return access & holder_allowed( obj, target, creator );
+    granted = access & holder_allowed( obj, target, creator );
+    if (obj->ops->type != &thread_type) return granted & PP_CREATOR_PROCESS_MASK;
+    if (granted & THREAD_SUSPEND_RESUME) return granted & PP_CREATOR_THREAD_MASK;
+    return granted & (PP_CREATOR_THREAD_MASK | THREAD_RESUME);
 }
 
 /* D1: a duplicate of a handle to a protected process or thread gets what the destination may hold, as Windows' open
