@@ -1385,7 +1385,8 @@ static INT release_dc( HWND hwnd, HDC hdc, BOOL end_paint )
  */
 HDC WINAPI NtUserGetDCEx( HWND hwnd, HRGN clip_rgn, DWORD flags )
 {
-    /* DCX_WINE_COMPOSITION is part of the cache match: it decides whether the DC has the window's surface */
+    /* DCX_WINE_COMPOSITION is part of the cache match: it decides whether the DC has the window's surface (it is
+     * always a cache DC) */
     const DWORD clip_flags = DCX_PARENTCLIP | DCX_CLIPSIBLINGS | DCX_CLIPCHILDREN | DCX_WINDOW | DCX_WINE_COMPOSITION;
     const DWORD user_flags = clip_flags | DCX_NORESETATTRS; /* flags that can be set by user */
     BOOL update_vis_rgn = TRUE;
@@ -1403,6 +1404,10 @@ HDC WINAPI NtUserGetDCEx( HWND hwnd, HRGN clip_rgn, DWORD flags )
     /* fixup flags */
 
     if (flags & (DCX_WINDOW | DCX_PARENTCLIP)) flags |= DCX_CACHE;
+
+    /* The composition's DC is never a window's own or class DC: it would give the application's long-held DC the
+     * window's surface */
+    if (flags & DCX_WINE_COMPOSITION) flags |= DCX_CACHE;
 
     if (flags & DCX_USESTYLE)
     {
@@ -1495,7 +1500,7 @@ HDC WINAPI NtUserGetDCEx( HWND hwnd, HRGN clip_rgn, DWORD flags )
             dce->flags &= ~(DCX_EXCLUDERGN | DCX_INTERSECTRGN);
             dce->clip_rgn = 0;
         }
-        else update_vis_rgn = !!((dce->flags ^ flags) & DCX_WINE_COMPOSITION); /* else updated automatically, via DCHook() */
+        else update_vis_rgn = FALSE; /* updated automatically, via DCHook() */
     }
 
     if (flags & (DCX_INTERSECTRGN | DCX_EXCLUDERGN))

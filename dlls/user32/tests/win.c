@@ -15039,6 +15039,37 @@ static void test_no_redirection_bitmap_dc(void)
     color = fill_dc_get_pixel( plain, RGB(0, 0xff, 0) );
     ok( color == RGB(0, 0xff, 0), "Got %08lx for a window with a redirection bitmap after one without.\n", color );
     DestroyWindow( plain );
+
+    /* The window's own DC, held by the application, stays dropped while the composition draws into the window
+     * (Wine's private DC flag, which the composition passes: it never gets the window's own or class DC) */
+    if (GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "wine_get_version" ))
+    {
+        WNDCLASSW cls = {0};
+        HDC own, comp;
+
+        cls.style = CS_OWNDC;
+        cls.lpfnWndProc = DefWindowProcW;
+        cls.hInstance = GetModuleHandleW( NULL );
+        cls.lpszClassName = L"bint14_owndc";
+        RegisterClassW( &cls );
+        top = CreateWindowExW( WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP, L"bint14_owndc", NULL, WS_POPUP | WS_VISIBLE,
+                               60, 60, 120, 120, NULL, NULL, cls.hInstance, NULL );
+        ok( top != NULL, "Failed to create the window, error %lu.\n", GetLastError() );
+        flush_events( TRUE );
+        own = GetDC( top );
+        color = fill_dc_get_pixel( top, RGB(0, 0, 0xff) );
+        ok( color == CLR_INVALID, "Got %08lx for an own DC of a window without a redirection bitmap.\n", color );
+        comp = GetDCEx( top, 0, DCX_USESTYLE | 0x08000000 /* DCX_WINE_COMPOSITION */ );
+        ok( comp != NULL, "GetDCEx failed.\n" );
+        ok( comp != own, "The composition got the window's own DC.\n" );
+        ReleaseDC( top, comp );
+        SetPixel( own, 10, 10, RGB(0, 0xff, 0) );
+        color = GetPixel( own, 10, 10 );
+        ok( color == CLR_INVALID, "Got %08lx for the held own DC after the composition's.\n", color );
+        ReleaseDC( top, own );
+        DestroyWindow( top );
+        UnregisterClassW( L"bint14_owndc", cls.hInstance );
+    }
 }
 
 START_TEST(win)
