@@ -1481,8 +1481,10 @@ static void x_serve_open( struct x_conn *conn, const struct wex_x_header *hdr, c
         x_reply( conn, hdr, STATUS_NOT_SUPPORTED, 0, NULL, 0 );
         return;
     }
-    /* condition 1: the only way a description in an X request becomes a token */
-    if (!(token = link_bound_token( peer->uid, peer->session, body + sizeof(open), hdr->desc_size, &status )))
+    /* condition 1: the only way a description in an X request becomes a token; a process open also takes a token of
+     * this server's own session (BWO-11: session 0 impersonating a client of this session) */
+    if (!(token = link_bound_token_own( peer->uid, peer->session, body + sizeof(open), hdr->desc_size,
+                                        open.kind == WEX_X_KIND_PROCESS, &status )))
     {
         fprintf( stderr, "x0: OPEN refused for uid %u, session %u: the described token (%x)\n",
                  (unsigned int)peer->uid, peer->session, status );
@@ -1743,9 +1745,10 @@ static void x_serve( struct x_conn *conn, const struct wex_x_header *hdr, const 
             struct token *caller;
 
             memcpy( &tk, body, sizeof(tk) );
-            /* condition 1: the caller's description becomes a token only through link_bound_token */
-            if ((caller = link_bound_token( conn->peer->uid, conn->peer->session, body + sizeof(tk), hdr->desc_size,
-                                            &status )))
+            /* condition 1: the caller's description becomes a token only through link_bound_token; as for the
+             * process open, a token of this server's own session too (BWO-11: only the process kind has a token) */
+            if ((caller = link_bound_token_own( conn->peer->uid, conn->peer->session, body + sizeof(tk),
+                                                hdr->desc_size, 1, &status )))
             {
                 status = ref->ops->token ? ref->ops->token( ref->obj, ref->access, caller, tk.access,
                                                             &granted_reply.granted, &data, &data_size )

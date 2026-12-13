@@ -2127,8 +2127,10 @@ static RPC_STATUS inq_call_attributes(RPC_BINDING_HANDLE handle, void *attribute
         attrs->ProtocolSequence = protocol_sequence(binding->Protseq);
         if (attrs->Flags & RPC_QUERY_IS_CLIENT_LOCAL)
             attrs->IsClientLocal = attrs->ProtocolSequence == RPC_PROTSEQ_LRPC ? rcclLocal : rcclClientUnknownLocality;
-        /* the pid I_RpcBindingInqLocalClientPID gives: 0 when there is none, and 0 for a client on the other side of
-         * the session 0 bridge (process ids are per wineserver there), never another process's id */
+        /* the pid I_RpcBindingInqLocalClientPID gives (the pipe's client process id), 0 when there is none. A client
+         * on the other side of the session 0 bridge has its real id: ids come from blocks session 0 leases to each
+         * server, and the bridge keeps the opener's id only while its block is still that server's, else 0, never
+         * another process's id */
         if (attrs->Flags & RPC_QUERY_CLIENT_PID)
             attrs->ClientPID = ULongToHandle(I_RpcBindingInqLocalClientPID(binding, &pid) == RPC_S_OK ? pid : 0);
         attrs->CallStatus = 0;

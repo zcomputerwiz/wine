@@ -89,6 +89,10 @@ extern unsigned int pipe_bridge_accept( struct token *token, const WCHAR *name, 
  * (session0.c, docs/SESSION0_CROSS_SERVER.md, condition 1) */
 extern struct token *link_bound_token( uid_t uid, unsigned int session, const void *desc, data_size_t size,
                                        unsigned int *status );
+/* the same; with own_session, a user's server also takes a token of its own session (BWO-11: M3's process open and
+ * its token call, for a session 0 program impersonating a client of this session) */
+extern struct token *link_bound_token_own( uid_t uid, unsigned int session, const void *desc, data_size_t size,
+                                           int own_session, unsigned int *status );
 /* R6, session 0: the lease an opener's id came from is still its block's */
 extern int session0_id_lease_current( unsigned int id, unsigned int serial );
 /* X1, session 0: is a thread id in a block leased to the server with this pid, account and start time? */

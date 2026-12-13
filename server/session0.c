@@ -1229,6 +1229,20 @@ static struct token *create_bound_token( const void *desc, data_size_t size, uid
     return NULL;
 }
 
+/* the described token's session for a link of SESSION: the link's. With OWN_SESSION, a user's server also takes its
+ * own session's (M3 process opens and their token call only): session 0 describes a token of that session when one
+ * of its programs impersonates a client of this session (BWO-11; a pipe client's token, bridged to session 0), and
+ * Windows lets the client's own token open the client's process. Session 0 binds what a user's server describes to
+ * that server's own user and session (described_token_bound), so such a token came from this session, never from
+ * another user's server: no relay between user servers (condition 4) */
+static int link_token_session_ok( struct token *token, unsigned int session, int own_session )
+{
+    unsigned int token_session = token_get_session_id( token );
+
+    if (token_session == session) return 1;
+    return own_session && !session0_server && default_session_id && token_session == default_session_id;
+}
+
 /* X0 (docs/SESSION0_CROSS_SERVER.md, condition 1): the only way an X request turns a token description into a
  * token. Session 0 binds a user's server to that server's own user or its session's system role
  * (described_token_bound); a user's server believes session 0, its one peer (checked by connect_session0), for any
@@ -1237,11 +1251,20 @@ static struct token *create_bound_token( const void *desc, data_size_t size, uid
 struct token *link_bound_token( uid_t uid, unsigned int session, const void *desc, data_size_t size,
                                 unsigned int *status )
 {
+    return link_bound_token_own( uid, session, desc, size, 0, status );
+}
+
+/* link_bound_token, and with OWN_SESSION a user's server also takes a token of its own session (M3's process open
+ * and its token call: link_token_session_ok) */
+struct token *link_bound_token_own( uid_t uid, unsigned int session, const void *desc, data_size_t size,
+                                    int own_session, unsigned int *status )
+{
     struct token *token = token_create_described( desc, size );
 
     *status = STATUS_INVALID_PARAMETER;
     if (!token) return NULL;
-    if ((session0_server && !described_token_bound( token, uid )) || token_get_session_id( token ) != session ||
+    if ((session0_server && !described_token_bound( token, uid )) ||
+        !link_token_session_ok( token, session, own_session ) ||
         (session0_server && !session0_dev && !link_policy( token, uid )))
     {
         release_object( token );
