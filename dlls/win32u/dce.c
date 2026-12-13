@@ -907,6 +907,45 @@ static void dump_rdw_flags(UINT flags)
  * Set the visible region and X11 drawable for the DC associated to
  * a given window.
  */
+/* Whether WineExplorer's composition is on: the same rule as dwmapi's DwmIsCompositionEnabled (the Composition and
+ * DwmService values of Software\WineExplorer\Shell when both exist, otherwise Windows 8.1 and later). Without it
+ * nothing hides a window without a redirection bitmap, so GDI output to it stays visible. */
+static BOOL dwm_composition_enabled(void)
+{
+    static int enabled = -1;
+
+    if (enabled == -1)
+    {
+        HKEY hkey = reg_open_hkcu_key( "Software\\WineExplorer\\Shell" );
+        char buf[offsetof(KEY_VALUE_PARTIAL_INFORMATION, Data[sizeof(DWORD)])];
+        KEY_VALUE_PARTIAL_INFORMATION *info = (void *)buf;
+        BOOL have_service = FALSE, have_comp = FALSE;
+        DWORD service = 0, comp = 0;
+
+        if (hkey)
+        {
+            if (query_reg_ascii_value( hkey, "DwmService", info, sizeof(buf) ) && info->Type == REG_DWORD)
+            {
+                have_service = TRUE;
+                service = *(const DWORD *)info->Data;
+            }
+            if (query_reg_ascii_value( hkey, "Composition", info, sizeof(buf) ) && info->Type == REG_DWORD)
+            {
+                have_comp = TRUE;
+                comp = *(const DWORD *)info->Data;
+            }
+            NtClose( hkey );
+        }
+        if (have_service && have_comp) enabled = service && comp;
+        else
+        {
+            const PEB *peb = NtCurrentTeb()->Peb;
+            enabled = peb->OSMajorVersion > 6 || (peb->OSMajorVersion == 6 && peb->OSMinorVersion >= 3);
+        }
+    }
+    return enabled != 0;
+}
+
 static void update_visible_region( struct dce *dce )
 {
     struct window_surface *surface = NULL;
@@ -971,7 +1010,22 @@ static void update_visible_region( struct dce *dce )
         }
     }
 
-    if (surface)
+    /* A window that GL paints directly has no surface and is left as it is: OpenGL presents through its DC (dcomp
+     * test_dwm_alpha_gl, graphicscapture), and a window with a pixel format is not drawn with GDI by applications. */
+    if (surface && !(flags & DCX_WINE_COMPOSITION)
+            && (get_window_long( top_win, GWL_EXSTYLE ) & WS_EX_NOREDIRECTIONBITMAP)
+            && dwm_composition_enabled())
+    {
+        /* The top-level has no redirection bitmap: what the application draws into any of its windows' DCs reaches
+         * no screen, as on Windows (host probe: GetPixel gives CLR_INVALID, BitBlt from the DC copies black). The
+         * DC keeps an empty visible region and the dummy surface; the composition's own DCs (DCX_WINE_COMPOSITION)
+         * keep the window's surface. A child's own style does not matter: only the top-level's. */
+        user_driver->pGetDC( dce->hdc, dce->hwnd, top_win, &win_rect, &top_rect, flags );
+        NtGdiDeleteObjectApp( vis_rgn );
+        set_visible_region( dce->hdc, 0, &dummy_surface.rect, &dummy_surface.rect, &dummy_surface, 0, no_dpi );
+        window_surface_release( surface );
+    }
+    else if (surface)
     {
         user_driver->pGetDC( dce->hdc, dce->hwnd, top_win, &win_rect, &top_rect, flags );
         set_visible_region( dce->hdc, vis_rgn, &win_rect, &top_rect, surface, 0, no_dpi );
@@ -1371,7 +1425,9 @@ static INT release_dc( HWND hwnd, HDC hdc, BOOL end_paint )
  */
 HDC WINAPI NtUserGetDCEx( HWND hwnd, HRGN clip_rgn, DWORD flags )
 {
-    const DWORD clip_flags = DCX_PARENTCLIP | DCX_CLIPSIBLINGS | DCX_CLIPCHILDREN | DCX_WINDOW;
+    /* DCX_WINE_COMPOSITION is part of the cache match: it decides whether the DC has the window's surface (it is
+     * always a cache DC) */
+    const DWORD clip_flags = DCX_PARENTCLIP | DCX_CLIPSIBLINGS | DCX_CLIPCHILDREN | DCX_WINDOW | DCX_WINE_COMPOSITION;
     const DWORD user_flags = clip_flags | DCX_NORESETATTRS; /* flags that can be set by user */
     BOOL update_vis_rgn = TRUE;
     struct dce *dce;
@@ -1388,6 +1444,10 @@ HDC WINAPI NtUserGetDCEx( HWND hwnd, HRGN clip_rgn, DWORD flags )
     /* fixup flags */
 
     if (flags & (DCX_WINDOW | DCX_PARENTCLIP)) flags |= DCX_CACHE;
+
+    /* The composition's DC is never a window's own or class DC: it would give the application's long-held DC the
+     * window's surface */
+    if (flags & DCX_WINE_COMPOSITION) flags |= DCX_CACHE;
 
     if (flags & DCX_USESTYLE)
     {

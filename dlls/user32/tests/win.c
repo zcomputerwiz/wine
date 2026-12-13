@@ -14981,6 +14981,113 @@ static void test_layered_window_threads(void)
     CloseHandle( done );
 }
 
+static COLORREF fill_dc_get_pixel( HWND hwnd, COLORREF color )
+{
+    HBRUSH brush = CreateSolidBrush( color );
+    HDC hdc = GetDC( hwnd );
+    RECT rect;
+
+    GetClientRect( hwnd, &rect );
+    FillRect( hdc, &rect, brush );
+    color = GetPixel( hdc, 10, 10 );
+    ReleaseDC( hwnd, hdc );
+    DeleteObject( brush );
+    return color;
+}
+
+/* BINT-14: a top-level without a redirection bitmap has no surface for what the application draws into the DCs of
+ * the window or of its children: the drawing is dropped (a GetPixel of the DC is CLR_INVALID), also after the
+ * window has been shown and painted. The window's own style does not matter for a child. */
+static void test_no_redirection_bitmap_dc(void)
+{
+    HWND top, child, plain, island;
+    COLORREF color;
+    BOOL off = FALSE;
+
+    /* WineExplorer's composition switched off (the Composition or DwmService value is 0): nothing hides a window
+     * without a redirection bitmap, so GDI output to it stays visible. Run with the registry values set to see it. */
+    if (GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "wine_get_version" ))
+    {
+        DWORD service = 1, comp = 1, size = sizeof(DWORD);
+        BOOL have_service, have_comp;
+
+        have_service = !RegGetValueA( HKEY_CURRENT_USER, "Software\\WineExplorer\\Shell", "DwmService", RRF_RT_REG_DWORD,
+                                      NULL, &service, &size );
+        size = sizeof(DWORD);
+        have_comp = !RegGetValueA( HKEY_CURRENT_USER, "Software\\WineExplorer\\Shell", "Composition", RRF_RT_REG_DWORD,
+                                   NULL, &comp, &size );
+        off = have_service && have_comp && (!service || !comp);
+    }
+
+    plain = CreateWindowExW( WS_EX_TOPMOST, L"static", NULL, WS_POPUP | WS_VISIBLE, 60, 60, 120, 120,
+                             NULL, NULL, NULL, NULL );
+    ok( plain != NULL, "Failed to create the window, error %lu.\n", GetLastError() );
+    flush_events( TRUE );
+    color = fill_dc_get_pixel( plain, RGB(0, 0, 0xff) );
+    ok( color == RGB(0, 0, 0xff), "Got %08lx for a window with a redirection bitmap.\n", color );
+
+    /* a child's own style matters not: its top-level has a redirection bitmap */
+    island = CreateWindowExW( WS_EX_NOREDIRECTIONBITMAP, L"static", NULL, WS_CHILD | WS_VISIBLE, 20, 20, 80, 80,
+                              plain, NULL, NULL, NULL );
+    ok( island != NULL, "Failed to create the window, error %lu.\n", GetLastError() );
+    flush_events( TRUE );
+    color = fill_dc_get_pixel( island, RGB(0, 0xff, 0) );
+    ok( color == RGB(0, 0xff, 0), "Got %08lx for a child without a redirection bitmap of a window with one.\n", color );
+    DestroyWindow( plain );
+
+    top = CreateWindowExW( WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP, L"static", NULL, WS_POPUP | WS_VISIBLE,
+                           60, 60, 120, 120, NULL, NULL, NULL, NULL );
+    ok( top != NULL, "Failed to create the window, error %lu.\n", GetLastError() );
+    child = CreateWindowExW( 0, L"static", NULL, WS_CHILD | WS_VISIBLE, 20, 20, 80, 80, top, NULL, NULL, NULL );
+    ok( child != NULL, "Failed to create the window, error %lu.\n", GetLastError() );
+    flush_events( TRUE );
+    color = fill_dc_get_pixel( top, RGB(0, 0, 0xff) );
+    ok( color == (off ? RGB(0, 0, 0xff) : CLR_INVALID), "Got %08lx for a window without a redirection bitmap (composition off %d).\n", color, off );
+    color = fill_dc_get_pixel( child, RGB(0, 0xff, 0) );
+    ok( color == (off ? RGB(0, 0xff, 0) : CLR_INVALID), "Got %08lx for the child of a window without a redirection bitmap (composition off %d).\n", color, off );
+
+    /* a window DC that was a cached one of the same window with a redirection bitmap before is not reused: here the
+     * cache has seen both kinds of windows */
+    DestroyWindow( top );
+    plain = CreateWindowExW( WS_EX_TOPMOST, L"static", NULL, WS_POPUP | WS_VISIBLE, 60, 60, 120, 120,
+                             NULL, NULL, NULL, NULL );
+    flush_events( TRUE );
+    color = fill_dc_get_pixel( plain, RGB(0, 0xff, 0) );
+    ok( color == RGB(0, 0xff, 0), "Got %08lx for a window with a redirection bitmap after one without.\n", color );
+    DestroyWindow( plain );
+
+    /* The window's own DC, held by the application, stays dropped while the composition draws into the window
+     * (Wine's private DC flag, which the composition passes: it never gets the window's own or class DC) */
+    if (!off && GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "wine_get_version" ))
+    {
+        WNDCLASSW cls = {0};
+        HDC own, comp;
+
+        cls.style = CS_OWNDC;
+        cls.lpfnWndProc = DefWindowProcW;
+        cls.hInstance = GetModuleHandleW( NULL );
+        cls.lpszClassName = L"bint14_owndc";
+        RegisterClassW( &cls );
+        top = CreateWindowExW( WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP, L"bint14_owndc", NULL, WS_POPUP | WS_VISIBLE,
+                               60, 60, 120, 120, NULL, NULL, cls.hInstance, NULL );
+        ok( top != NULL, "Failed to create the window, error %lu.\n", GetLastError() );
+        flush_events( TRUE );
+        own = GetDC( top );
+        color = fill_dc_get_pixel( top, RGB(0, 0, 0xff) );
+        ok( color == CLR_INVALID, "Got %08lx for an own DC of a window without a redirection bitmap.\n", color );
+        comp = GetDCEx( top, 0, DCX_USESTYLE | 0x08000000 /* DCX_WINE_COMPOSITION */ );
+        ok( comp != NULL, "GetDCEx failed.\n" );
+        ok( comp != own, "The composition got the window's own DC.\n" );
+        ReleaseDC( top, comp );
+        SetPixel( own, 10, 10, RGB(0, 0xff, 0) );
+        color = GetPixel( own, 10, 10 );
+        ok( color == CLR_INVALID, "Got %08lx for the held own DC after the composition's.\n", color );
+        ReleaseDC( top, own );
+        DestroyWindow( top );
+        UnregisterClassW( L"bint14_owndc", cls.hInstance );
+    }
+}
+
 START_TEST(win)
 {
     char **argv;
@@ -15157,6 +15264,7 @@ START_TEST(win)
     test_Expose();
     test_layered_window();
     test_layered_window_threads();
+    test_no_redirection_bitmap_dc();
 
     test_SetForegroundWindow(hwndMain);
     test_handles( hwndMain );

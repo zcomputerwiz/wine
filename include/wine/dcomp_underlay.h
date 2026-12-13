@@ -64,4 +64,11 @@ static const WCHAR wine_dwm_backdrop_bottomW[] =
 #define WINE_DWM_BACKDROP_TOP_PROP wine_dwm_backdrop_topW
 #define WINE_DWM_BACKDROP_BOTTOM_PROP wine_dwm_backdrop_bottomW
 
+/* A device context flag (GetDCEx) private to the composition's own users (wined3d's GDI presentation of a swap chain
+ * or a DirectComposition target). The application device contexts of a window whose top-level has no redirection
+ * bitmap (WS_EX_NOREDIRECTIONBITMAP) have no surface, as on Windows: what is drawn into them is dropped (WineExplorer
+ * BINT-14). A device context with this flag keeps the window's surface, where the composition draws. Not defined by
+ * Windows' headers or by winuser.h; a caller outside the composition that passes it gets only what it got before. */
+#define DCX_WINE_COMPOSITION 0x08000000
+
 #endif
