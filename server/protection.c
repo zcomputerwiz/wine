@@ -135,6 +135,22 @@ int protection_permits( struct object *obj, unsigned int access, struct process 
     return 0;
 }
 
+/* BWO-9: the token rights a holder that does not dominate a protected process may get on that process's token (or
+ * on a token of one of its threads), by protection type: a light (PPL) process's token reads, duplicates and
+ * impersonates, a full (PP) process's token gives its descriptor only. Within the mask the token's own descriptor
+ * decides, as for any token. The light mask is the widest Windows gives on its own light system processes; it
+ * gives some other light processes (antimalware-type) less, query only, so for those this rule is wider than
+ * Windows and leans on the token's descriptor. ~0 means no mask. */
+#define PP_TOKEN_LIGHT_MASK  (TOKEN_QUERY | TOKEN_QUERY_SOURCE | TOKEN_DUPLICATE | TOKEN_IMPERSONATE | READ_CONTROL)
+#define PP_TOKEN_FULL_MASK   (READ_CONTROL)
+
+unsigned int protection_token_mask( struct process *owner, struct process *holder )
+{
+    if (!PP_TYPE( owner->protection )) return ~0u;
+    if (holder && protection_dominates( holder->protection, owner->protection )) return ~0u;
+    return PP_TYPE( owner->protection ) >= 2 ? PP_TOKEN_FULL_MASK : PP_TOKEN_LIGHT_MASK;
+}
+
 /* the creation mask: what a creator below the new process's level gets for MAXIMUM_ALLOWED on its process and first
  * thread handles (the SPP reviewer's Windows 8 answer, 2026-12-13): TERMINATE, SUSPEND_RESUME, QUERY_LIMITED and
  * SYNCHRONIZE on the process; SUSPEND_RESUME, SET_LIMITED, QUERY_LIMITED and SYNCHRONIZE on the thread */

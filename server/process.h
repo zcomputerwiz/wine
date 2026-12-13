@@ -226,6 +226,7 @@ extern int protection_dominates( unsigned char a, unsigned char b );
 extern int object_is_protected( struct object *obj );
 extern int protection_permits( struct object *obj, unsigned int access, struct process *holder );
 extern unsigned int protection_creator_access( struct object *obj, unsigned int access, struct process *creator );
+extern unsigned int protection_token_mask( struct process *owner, struct process *holder );
 extern int protection_duplicate_access( struct object *obj, unsigned int *access, struct process *dst,
                                         int same_access );
 extern unsigned int protection_for_new_process( struct process *creator, unsigned int flags, unsigned int requested,
