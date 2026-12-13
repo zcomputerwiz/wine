@@ -263,7 +263,6 @@ BOOL dxgi_validate_swapchain_fullscreen_desc(const DXGI_SWAP_CHAIN_FULLSCREEN_DE
 void dcomp_swapchain_clear_target(struct d3d11_swapchain *swapchain);
 BOOL dcomp_swapchain_repaint(HWND window);
 void dcomp_destroy_window(HWND window);
-BOOL dcomp_window_on_helper_thread(HWND window);
 HWND dcomp_create_repaint_sink(void);
 
 /* IDXGISurface/IDXGIResource */

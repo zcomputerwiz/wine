@@ -688,11 +688,6 @@ HWND dcomp_create_repaint_sink(void)
     return (HWND)sink;
 }
 
-BOOL dcomp_window_on_helper_thread(HWND window)
-{
-    return dcomp_helper && GetWindowThreadProcessId(window, NULL) == GetWindowThreadProcessId(dcomp_helper, NULL);
-}
-
 /* Only the window's own thread can destroy it, so another thread posts it WM_CLOSE and does not wait. Waiting in
  * SendMessage would let the releasing thread handle the messages other threads send to it, and run the application's
  * window procedures inside a swapchain release: Notepad's UI thread released a swapchain while it tore its menu flyouts

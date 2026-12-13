@@ -1043,16 +1043,36 @@ HRESULT CDECL wined3d_swapchain_present(struct wined3d_swapchain *swapchain,
 
     if ((flags & WINED3D_PRESENT_CAPTURE_ONLY) && wined3d_get_renderer() != WINED3D_RENDERER_OPENGL
             && wined3d_get_renderer() != WINED3D_RENDERER_VULKAN) return E_NOTIMPL;
-    if (flags & ~(WINED3D_PRESENT_CLEAR | WINED3D_PRESENT_CLEAR_ONLY | WINED3D_PRESENT_CAPTURE_ONLY))
+    if (flags & ~(WINED3D_PRESENT_CLEAR | WINED3D_PRESENT_CLEAR_ONLY | WINED3D_PRESENT_CAPTURE_ONLY
+            | WINED3D_PRESENT_TRY_WAIT))
         FIXME("Ignoring flags %#x.\n", flags);
 
     if (!(swapchain->state.desc.flags & WINED3D_SWAPCHAIN_FRAME_LATENCY_WAITABLE_OBJECT))
     {
         /* Limit input latency by limiting the number of presents that we can
          * get ahead of the worker thread. Avoid holding the D3D mutex across
-         * to not block other threads. */
-        WaitForSingleObject(swapchain->frame_latency_semaphore, INFINITE);
+         * to not block other threads.
+         *
+         * The repaint of a composition target (dxgi) runs on a thread shared by many windows, and presents the CS may
+         * need that thread's windows to finish: it must not wait for the CS without a bound (WineExplorer
+         * BINT-15). It waits WINED3D_PRESENT_TRY_WAIT_MS for a slot, and when none frees up it submits nothing and
+         * returns WINED3DOK_PRESENT_BUSY (nothing was taken from the semaphore), and the caller asks for the repaint
+         * again. Every other caller waits as before. */
+        if (flags & WINED3D_PRESENT_TRY_WAIT)
+        {
+            if (WaitForSingleObject(swapchain->frame_latency_semaphore, WINED3D_PRESENT_TRY_WAIT_MS) == WAIT_TIMEOUT)
+            {
+                TRACE_(dcomplayers)("swapchain %p: no slot of the frame latency in %u ms.\n", swapchain,
+                        WINED3D_PRESENT_TRY_WAIT_MS);
+                return WINED3DOK_PRESENT_BUSY;
+            }
+        }
+        else
+        {
+            WaitForSingleObject(swapchain->frame_latency_semaphore, INFINITE);
+        }
     }
+    flags &= ~WINED3D_PRESENT_TRY_WAIT;
 
     wined3d_mutex_lock();
 
