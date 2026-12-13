@@ -15002,6 +15002,22 @@ static void test_no_redirection_bitmap_dc(void)
 {
     HWND top, child, plain, island;
     COLORREF color;
+    BOOL off = FALSE;
+
+    /* WineExplorer's composition switched off (the Composition or DwmService value is 0): nothing hides a window
+     * without a redirection bitmap, so GDI output to it stays visible. Run with the registry values set to see it. */
+    if (GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "wine_get_version" ))
+    {
+        DWORD service = 1, comp = 1, size = sizeof(DWORD);
+        BOOL have_service, have_comp;
+
+        have_service = !RegGetValueA( HKEY_CURRENT_USER, "Software\\WineExplorer\\Shell", "DwmService", RRF_RT_REG_DWORD,
+                                      NULL, &service, &size );
+        size = sizeof(DWORD);
+        have_comp = !RegGetValueA( HKEY_CURRENT_USER, "Software\\WineExplorer\\Shell", "Composition", RRF_RT_REG_DWORD,
+                                   NULL, &comp, &size );
+        off = have_service && have_comp && (!service || !comp);
+    }
 
     plain = CreateWindowExW( WS_EX_TOPMOST, L"static", NULL, WS_POPUP | WS_VISIBLE, 60, 60, 120, 120,
                              NULL, NULL, NULL, NULL );
@@ -15026,9 +15042,9 @@ static void test_no_redirection_bitmap_dc(void)
     ok( child != NULL, "Failed to create the window, error %lu.\n", GetLastError() );
     flush_events( TRUE );
     color = fill_dc_get_pixel( top, RGB(0, 0, 0xff) );
-    ok( color == CLR_INVALID, "Got %08lx for a window without a redirection bitmap.\n", color );
+    ok( color == (off ? RGB(0, 0, 0xff) : CLR_INVALID), "Got %08lx for a window without a redirection bitmap (composition off %d).\n", color, off );
     color = fill_dc_get_pixel( child, RGB(0, 0xff, 0) );
-    ok( color == CLR_INVALID, "Got %08lx for the child of a window without a redirection bitmap.\n", color );
+    ok( color == (off ? RGB(0, 0xff, 0) : CLR_INVALID), "Got %08lx for the child of a window without a redirection bitmap (composition off %d).\n", color, off );
 
     /* a window DC that was a cached one of the same window with a redirection bitmap before is not reused: here the
      * cache has seen both kinds of windows */
@@ -15042,7 +15058,7 @@ static void test_no_redirection_bitmap_dc(void)
 
     /* The window's own DC, held by the application, stays dropped while the composition draws into the window
      * (Wine's private DC flag, which the composition passes: it never gets the window's own or class DC) */
-    if (GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "wine_get_version" ))
+    if (!off && GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "wine_get_version" ))
     {
         WNDCLASSW cls = {0};
         HDC own, comp;
