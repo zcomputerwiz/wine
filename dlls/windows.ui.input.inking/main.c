@@ -32,7 +32,11 @@ HRESULT WINAPI DllCanUnloadNow(void)
 
 HRESULT WINAPI DllGetClassObject( REFCLSID clsid, REFIID riid, void **out )
 {
-    FIXME( "clsid %s, riid %s, out %p stub!\n", debugstr_guid( clsid ), debugstr_guid( riid ), out );
+    TRACE( "clsid %s, riid %s, out %p.\n", debugstr_guid( clsid ), debugstr_guid( riid ), out );
+
+    *out = NULL;
+    if (IsEqualGUID( clsid, &CLSID_InkD2DRenderer )) return renderer_get_class_object( riid, out );
+    FIXME( "clsid %s not available.\n", debugstr_guid( clsid ) );
     return CLASS_E_CLASSNOTAVAILABLE;
 }
 
@@ -48,10 +52,16 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
         IActivationFactory_QueryInterface( drawing_attributes_factory, &IID_IActivationFactory, (void **)factory );
     if (!wcscmp( name, RuntimeClass_Windows_UI_Input_Inking_InkStrokeContainer ))
         IActivationFactory_QueryInterface( stroke_container_factory, &IID_IActivationFactory, (void **)factory );
+    if (!wcscmp( name, RuntimeClass_Windows_UI_Input_Inking_InkStrokeBuilder ))
+        IActivationFactory_QueryInterface( stroke_builder_factory, &IID_IActivationFactory, (void **)factory );
+    if (!wcscmp( name, RuntimeClass_Windows_UI_Input_Inking_InkPoint ))
+        IActivationFactory_QueryInterface( ink_point_factory, &IID_IActivationFactory, (void **)factory );
     if (!wcscmp( name, RuntimeClass_Windows_UI_Input_Inking_InkPresenterRuler ))
         IActivationFactory_QueryInterface( ruler_factory, &IID_IActivationFactory, (void **)factory );
     if (!wcscmp( name, RuntimeClass_Windows_UI_Input_Inking_Core_CoreWetStrokeUpdateSource ))
         IActivationFactory_QueryInterface( wet_stroke_source_factory, &IID_IActivationFactory, (void **)factory );
+    if (!wcscmp( name, RuntimeClass_Windows_UI_Input_Inking_Core_CoreInkIndependentInputSource ))
+        IActivationFactory_QueryInterface( independent_input_source_factory, &IID_IActivationFactory, (void **)factory );
 
     if (*factory) return S_OK;
     return CLASS_E_CLASSNOTAVAILABLE;

@@ -394,6 +394,372 @@ HRESULT event_handlers_remove( struct event_handlers *handlers, EventRegistratio
     return S_OK;
 }
 
+/* a vector its user may change (the new points of a wet stroke update) */
+
+struct vector
+{
+    IVector_IInspectable IVector_IInspectable_iface;
+    IIterable_IInspectable IIterable_IInspectable_iface;
+    const GUID *iid;
+    struct vector_iids iids;
+    LONG ref;
+
+    UINT32 size;
+    UINT32 capacity;
+    IInspectable **elements;
+};
+
+static inline struct vector *impl_from_IVector_IInspectable( IVector_IInspectable *iface )
+{
+    return CONTAINING_RECORD( iface, struct vector, IVector_IInspectable_iface );
+}
+
+static HRESULT WINAPI vector_QueryInterface( IVector_IInspectable *iface, REFIID iid, void **out )
+{
+    struct vector *impl = impl_from_IVector_IInspectable( iface );
+
+    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
+
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
+        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, impl->iid ))
+    {
+        IInspectable_AddRef( (*out = &impl->IVector_IInspectable_iface) );
+        return S_OK;
+    }
+    if (IsEqualGUID( iid, impl->iids.iterable ))
+    {
+        IInspectable_AddRef( (*out = &impl->IIterable_IInspectable_iface) );
+        return S_OK;
+    }
+
+    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI vector_AddRef( IVector_IInspectable *iface )
+{
+    struct vector *impl = impl_from_IVector_IInspectable( iface );
+    return InterlockedIncrement( &impl->ref );
+}
+
+static ULONG WINAPI vector_Release( IVector_IInspectable *iface )
+{
+    struct vector *impl = impl_from_IVector_IInspectable( iface );
+    ULONG ref = InterlockedDecrement( &impl->ref );
+    UINT32 i;
+
+    if (!ref)
+    {
+        for (i = 0; i < impl->size; i++) IInspectable_Release( impl->elements[i] );
+        free( impl->elements );
+        free( impl );
+    }
+    return ref;
+}
+
+static HRESULT WINAPI vector_GetIids( IVector_IInspectable *iface, ULONG *iid_count, IID **iids )
+{
+    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI vector_GetRuntimeClassName( IVector_IInspectable *iface, HSTRING *class_name )
+{
+    FIXME( "iface %p, class_name %p stub!\n", iface, class_name );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI vector_GetTrustLevel( IVector_IInspectable *iface, TrustLevel *trust_level )
+{
+    FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI vector_GetAt( IVector_IInspectable *iface, UINT32 index, IInspectable **value )
+{
+    struct vector *impl = impl_from_IVector_IInspectable( iface );
+
+    TRACE( "iface %p, index %u, value %p.\n", iface, index, value );
+
+    *value = NULL;
+    if (index >= impl->size) return E_BOUNDS;
+    IInspectable_AddRef( (*value = impl->elements[index]) );
+    return S_OK;
+}
+
+static HRESULT WINAPI vector_get_Size( IVector_IInspectable *iface, UINT32 *value )
+{
+    struct vector *impl = impl_from_IVector_IInspectable( iface );
+    TRACE( "iface %p, value %p.\n", iface, value );
+    *value = impl->size;
+    return S_OK;
+}
+
+static HRESULT WINAPI vector_GetView( IVector_IInspectable *iface, IVectorView_IInspectable **value )
+{
+    struct vector *impl = impl_from_IVector_IInspectable( iface );
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return vector_view_create( &impl->iids, impl->elements, impl->size, (void **)value );
+}
+
+static HRESULT WINAPI vector_IndexOf( IVector_IInspectable *iface, IInspectable *element, UINT32 *index, boolean *found )
+{
+    struct vector *impl = impl_from_IVector_IInspectable( iface );
+    UINT32 i;
+
+    TRACE( "iface %p, element %p, index %p, found %p.\n", iface, element, index, found );
+
+    for (i = 0; i < impl->size; i++) if (impl->elements[i] == element) break;
+    *found = i < impl->size;
+    *index = *found ? i : 0;
+    return S_OK;
+}
+
+static HRESULT WINAPI vector_SetAt( IVector_IInspectable *iface, UINT32 index, IInspectable *value )
+{
+    struct vector *impl = impl_from_IVector_IInspectable( iface );
+
+    TRACE( "iface %p, index %u, value %p.\n", iface, index, value );
+
+    if (index >= impl->size) return E_BOUNDS;
+    if (!value) return E_POINTER;
+    IInspectable_AddRef( value );
+    IInspectable_Release( impl->elements[index] );
+    impl->elements[index] = value;
+    return S_OK;
+}
+
+static HRESULT WINAPI vector_InsertAt( IVector_IInspectable *iface, UINT32 index, IInspectable *value )
+{
+    struct vector *impl = impl_from_IVector_IInspectable( iface );
+    IInspectable **elements;
+    UINT32 capacity;
+
+    TRACE( "iface %p, index %u, value %p.\n", iface, index, value );
+
+    if (index > impl->size) return E_BOUNDS;
+    if (!value) return E_POINTER;
+    if (impl->size == impl->capacity)
+    {
+        capacity = max( 8, impl->capacity * 2 );
+        if (!(elements = realloc( impl->elements, capacity * sizeof(*elements) ))) return E_OUTOFMEMORY;
+        impl->elements = elements;
+        impl->capacity = capacity;
+    }
+    memmove( impl->elements + index + 1, impl->elements + index, (impl->size - index) * sizeof(*impl->elements) );
+    IInspectable_AddRef( (impl->elements[index] = value) );
+    impl->size++;
+    return S_OK;
+}
+
+static HRESULT WINAPI vector_RemoveAt( IVector_IInspectable *iface, UINT32 index )
+{
+    struct vector *impl = impl_from_IVector_IInspectable( iface );
+
+    TRACE( "iface %p, index %u.\n", iface, index );
+
+    if (index >= impl->size) return E_BOUNDS;
+    IInspectable_Release( impl->elements[index] );
+    memmove( impl->elements + index, impl->elements + index + 1, (impl->size - index - 1) * sizeof(*impl->elements) );
+    impl->size--;
+    return S_OK;
+}
+
+static HRESULT WINAPI vector_Append( IVector_IInspectable *iface, IInspectable *value )
+{
+    struct vector *impl = impl_from_IVector_IInspectable( iface );
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return IVector_IInspectable_InsertAt( iface, impl->size, value );
+}
+
+static HRESULT WINAPI vector_RemoveAtEnd( IVector_IInspectable *iface )
+{
+    struct vector *impl = impl_from_IVector_IInspectable( iface );
+    TRACE( "iface %p.\n", iface );
+    if (!impl->size) return E_BOUNDS;
+    return IVector_IInspectable_RemoveAt( iface, impl->size - 1 );
+}
+
+static HRESULT WINAPI vector_Clear( IVector_IInspectable *iface )
+{
+    struct vector *impl = impl_from_IVector_IInspectable( iface );
+
+    TRACE( "iface %p.\n", iface );
+
+    while (impl->size) IInspectable_Release( impl->elements[--impl->size] );
+    return S_OK;
+}
+
+static HRESULT WINAPI vector_GetMany( IVector_IInspectable *iface, UINT32 start, UINT32 items_size,
+                                      IInspectable **items, UINT32 *count )
+{
+    struct vector *impl = impl_from_IVector_IInspectable( iface );
+    UINT32 i;
+
+    TRACE( "iface %p, start %u, items_size %u, items %p, count %p.\n", iface, start, items_size, items, count );
+
+    *count = 0;
+    if (start >= impl->size) return S_OK;
+    for (i = start; i < impl->size && *count < items_size; i++)
+        IInspectable_AddRef( (items[(*count)++] = impl->elements[i]) );
+    return S_OK;
+}
+
+static HRESULT WINAPI vector_ReplaceAll( IVector_IInspectable *iface, UINT32 count, IInspectable **items )
+{
+    HRESULT hr = S_OK;
+    UINT32 i;
+
+    TRACE( "iface %p, count %u, items %p.\n", iface, count, items );
+
+    IVector_IInspectable_Clear( iface );
+    for (i = 0; SUCCEEDED(hr) && i < count; i++) hr = IVector_IInspectable_Append( iface, items[i] );
+    return hr;
+}
+
+static const struct IVector_IInspectableVtbl vector_vtbl =
+{
+    vector_QueryInterface,
+    vector_AddRef,
+    vector_Release,
+    /* IInspectable methods */
+    vector_GetIids,
+    vector_GetRuntimeClassName,
+    vector_GetTrustLevel,
+    /* IVector<T> methods */
+    vector_GetAt,
+    vector_get_Size,
+    vector_GetView,
+    vector_IndexOf,
+    vector_SetAt,
+    vector_InsertAt,
+    vector_RemoveAt,
+    vector_Append,
+    vector_RemoveAtEnd,
+    vector_Clear,
+    vector_GetMany,
+    vector_ReplaceAll,
+};
+
+DEFINE_IINSPECTABLE_( vector_iterable, IIterable_IInspectable, struct vector, vector_from_IIterable_IInspectable,
+                      IIterable_IInspectable_iface, &impl->IVector_IInspectable_iface )
+
+/* iterates over a snapshot of the elements */
+static HRESULT WINAPI vector_iterable_First( IIterable_IInspectable *iface, IIterator_IInspectable **value )
+{
+    struct vector *impl = vector_from_IIterable_IInspectable( iface );
+    IVectorView_IInspectable *view;
+    IIterable_IInspectable *iterable;
+    HRESULT hr;
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+
+    if (FAILED(hr = vector_view_create( &impl->iids, impl->elements, impl->size, (void **)&view ))) return hr;
+    hr = IVectorView_IInspectable_QueryInterface( view, impl->iids.iterable, (void **)&iterable );
+    IVectorView_IInspectable_Release( view );
+    if (FAILED(hr)) return hr;
+    hr = IIterable_IInspectable_First( iterable, value );
+    IIterable_IInspectable_Release( iterable );
+    return hr;
+}
+
+static const struct IIterable_IInspectableVtbl vector_iterable_vtbl =
+{
+    vector_iterable_QueryInterface,
+    vector_iterable_AddRef,
+    vector_iterable_Release,
+    /* IInspectable methods */
+    vector_iterable_GetIids,
+    vector_iterable_GetRuntimeClassName,
+    vector_iterable_GetTrustLevel,
+    /* IIterable<T> methods */
+    vector_iterable_First,
+};
+
+HRESULT vector_create( const GUID *iid, const struct vector_iids *iids, IInspectable **elements, UINT32 count, void **out )
+{
+    struct vector *impl;
+    UINT32 i;
+
+    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+    impl->IVector_IInspectable_iface.lpVtbl = &vector_vtbl;
+    impl->IIterable_IInspectable_iface.lpVtbl = &vector_iterable_vtbl;
+    impl->iid = iid;
+    impl->iids = *iids;
+    impl->ref = 1;
+    if (count && !(impl->elements = malloc( count * sizeof(*impl->elements) )))
+    {
+        free( impl );
+        return E_OUTOFMEMORY;
+    }
+    impl->capacity = count;
+    impl->size = count;
+    for (i = 0; i < count; i++) IInspectable_AddRef( (impl->elements[i] = elements[i]) );
+
+    *out = &impl->IVector_IInspectable_iface;
+    return S_OK;
+}
+
+HRESULT vector_get_elements( void *vector, IInspectable ***elements, UINT32 *count )
+{
+    struct vector *impl = impl_from_IVector_IInspectable( vector );
+    UINT32 i;
+
+    *count = 0;
+    *elements = NULL;
+    if (!impl->size) return S_OK;
+    if (!(*elements = malloc( impl->size * sizeof(**elements) ))) return E_OUTOFMEMORY;
+    for (i = 0; i < impl->size; i++) IInspectable_AddRef( ((*elements)[i] = impl->elements[i]) );
+    *count = impl->size;
+    return S_OK;
+}
+
+/* every ITypedEventHandler<TSender, TResult> has this layout */
+typedef struct typed_handler typed_handler;
+struct typed_handler_vtbl
+{
+    HRESULT (WINAPI *QueryInterface)( typed_handler *iface, REFIID iid, void **out );
+    ULONG (WINAPI *AddRef)( typed_handler *iface );
+    ULONG (WINAPI *Release)( typed_handler *iface );
+    HRESULT (WINAPI *Invoke)( typed_handler *iface, IInspectable *sender, IInspectable *args );
+};
+struct typed_handler
+{
+    const struct typed_handler_vtbl *lpVtbl;
+};
+
+void event_handlers_invoke( struct event_handlers *handlers, CRITICAL_SECTION *cs, IInspectable *sender, IInspectable *args )
+{
+    struct event_entry *entry;
+    IUnknown **snapshot = NULL;
+    UINT32 i, count = 0;
+    HRESULT hr;
+
+    EnterCriticalSection( cs );
+    count = list_count( &handlers->entries );
+    if (count && (snapshot = calloc( count, sizeof(*snapshot) )))
+    {
+        i = 0;
+        LIST_FOR_EACH_ENTRY( entry, &handlers->entries, struct event_entry, entry )
+        {
+            snapshot[i] = entry->handler;
+            IUnknown_AddRef( snapshot[i] );
+            i++;
+        }
+    }
+    LeaveCriticalSection( cs );
+    if (!snapshot) return;
+
+    for (i = 0; i < count; i++)
+    {
+        typed_handler *handler = (typed_handler *)snapshot[i];
+        if (FAILED(hr = handler->lpVtbl->Invoke( handler, sender, args ))) WARN( "handler %p failed, hr %#lx.\n", handler, hr );
+        IUnknown_Release( snapshot[i] );
+    }
+    free( snapshot );
+}
+
 void event_handlers_clear( struct event_handlers *handlers )
 {
     struct event_entry *entry, *next;

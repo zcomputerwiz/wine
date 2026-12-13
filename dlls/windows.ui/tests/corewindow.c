@@ -25,7 +25,9 @@
 
 #define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_UI_Core
+#define WIDL_using_Windows_UI_Input
 #include "windows.ui.core.h"
+#include "windows.ui.input.h"
 #include "initguid.h"
 #include "windows.ui.core.corewindow.interop.h"
 
@@ -173,6 +175,8 @@ static DWORD WINAPI island_window_thread( void *arg )
     ICoreWindowInterop *interop;
     ICoreDispatcher *dispatcher;
     ICoreWindow *window, *current;
+    ICoreCursor *cursor, *cursor2;
+    CoreCursorType type;
     WCHAR buffer[64];
     HWND hwnd, message_parent, probe;
     boolean visible;
@@ -232,10 +236,54 @@ static DWORD WINAPI island_window_thread( void *arg )
     hr = ICoreWindow_get_Visible( window, &visible );
     ok( hr == S_OK && !visible, "got hr %#lx, visible %d.\n", hr, visible );
 
+    /* an arrow until set; programs read it back to restore it (Snipping Tool's crop handles) */
+    cursor = NULL;
+    hr = ICoreWindow_get_PointerCursor( window, &cursor );
+    ok( hr == S_OK && !!cursor, "got hr %#lx, cursor %p.\n", hr, cursor );
+    if (cursor)
+    {
+        hr = ICoreCursor_get_Type( cursor, &type );
+        ok( hr == S_OK && type == CoreCursorType_Arrow, "got hr %#lx, type %d.\n", hr, type );
+        hr = ICoreWindow_get_PointerCursor( window, &cursor2 );
+        ok( hr == S_OK && cursor2 == cursor, "got hr %#lx, %p and %p.\n", hr, cursor2, cursor );
+        if (cursor2) ICoreCursor_Release( cursor2 );
+        ICoreCursor_Release( cursor );
+    }
+    hr = ICoreWindow_put_PointerCursor( window, NULL );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    cursor = (void *)0xdeadbeef;
+    hr = ICoreWindow_get_PointerCursor( window, &cursor );
+    ok( hr == S_OK && !cursor, "got hr %#lx, cursor %p.\n", hr, cursor );
+
     ICoreWindow_Release( window );
     ICoreWindowStatic_Release( statics );
     RoUninitialize();
     return 0;
+}
+
+/* PointerPoint's statics read a pointer's information: a pointer without any (here, one this thread never saw) is an
+ * invalid argument (Windows 11) */
+static void test_PointerPoint(void)
+{
+    static const WCHAR *class_name = RuntimeClass_Windows_UI_Input_PointerPoint;
+    IPointerPointStatics *statics;
+    IPointerPoint *point;
+    HSTRING str;
+    HRESULT hr;
+
+    hr = WindowsCreateString( class_name, wcslen( class_name ), &str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = RoGetActivationFactory( str, &IID_IPointerPointStatics, (void **)&statics );
+    WindowsDeleteString( str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+
+    point = (void *)0xdeadbeef;
+    hr = IPointerPointStatics_GetCurrentPoint( statics, 4242, &point );
+    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
+    ok( point == (void *)0xdeadbeef, "got point %p.\n", point );
+
+    IPointerPointStatics_Release( statics );
 }
 
 static void test_island_window(void)
@@ -266,6 +314,7 @@ START_TEST(corewindow)
     test_CoreWindow();
     test_CoreCursor();
 
+    test_PointerPoint();
     test_island_window();
 
     RoUninitialize();

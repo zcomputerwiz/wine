@@ -147,7 +147,9 @@ static HRESULT WINAPI device_GetTrustLevel( IPointerDevice *iface, TrustLevel *l
 
 static HRESULT WINAPI device_get_PointerDeviceType( IPointerDevice *iface, PointerDeviceType *value )
 {
-    *value = PointerDeviceType_Mouse;
+    struct pointer_event *impl = impl_from_IPointerDevice( iface );
+
+    *value = impl->state.pen ? PointerDeviceType_Pen : impl->state.touch ? PointerDeviceType_Touch : PointerDeviceType_Mouse;
     return S_OK;
 }
 
@@ -605,3 +607,216 @@ BOOL ui_pointer_args_handled( IPointerEventArgs *args )
 {
     return impl_from_IPointerEventArgs( args )->handled;
 }
+
+/* ---- PointerPoint's statics: a pointer's current point, from GetPointerInfo; a pointer without information is an
+ * invalid argument, as on Windows 11 (a console thread's pointer 1 included). Positions are in the client area of the
+ * pointer's target window, in DIPs. ---------------------------------------------------------------------------- */
+
+static HRESULT pointer_state_from_info( UINT32 pointer_id, IPointerPointTransform *transform, struct ui_pointer_state *state )
+{
+    POINTER_INFO info;
+    boolean ok = TRUE;
+    Point in, out;
+    POINT pt;
+    float scale;
+    UINT dpi;
+
+    if (!GetPointerInfo( pointer_id, &info )) return E_INVALIDARG;
+    memset( state, 0, sizeof(*state) );
+    pt = info.ptPixelLocation;
+    if (info.hwndTarget) ScreenToClient( info.hwndTarget, &pt );
+    dpi = info.hwndTarget ? GetDpiForWindow( info.hwndTarget ) : 0;
+    scale = dpi ? dpi / 96.0f : 1.0f;
+    state->x = pt.x / scale;
+    state->y = pt.y / scale;
+    state->pointer_id = pointer_id;
+    state->frame_id = info.frameId;
+    state->timestamp = (UINT64)info.dwTime * 1000;
+    state->left = !!(info.pointerFlags & POINTER_FLAG_FIRSTBUTTON);
+    state->right = !!(info.pointerFlags & POINTER_FLAG_SECONDBUTTON);
+    state->middle = !!(info.pointerFlags & POINTER_FLAG_THIRDBUTTON);
+    state->x1 = !!(info.pointerFlags & POINTER_FLAG_FOURTHBUTTON);
+    state->x2 = !!(info.pointerFlags & POINTER_FLAG_FIFTHBUTTON);
+    /* POINTER_BUTTON_CHANGE_TYPE and PointerUpdateKind list the same changes in the same order */
+    state->update_kind = info.ButtonChangeType <= POINTER_CHANGE_FIFTHBUTTON_UP ? (PointerUpdateKind)info.ButtonChangeType
+                                                                               : PointerUpdateKind_Other;
+    state->pen = info.pointerType == PT_PEN;
+    state->touch = info.pointerType == PT_TOUCH;
+    if (transform)
+    {
+        in.X = state->x;
+        in.Y = state->y;
+        if (FAILED(IPointerPointTransform_TryTransform( transform, in, &out, &ok )) || !ok) return E_INVALIDARG;
+        state->x = out.X;
+        state->y = out.Y;
+    }
+    return S_OK;
+}
+
+static HRESULT pointer_point_create( UINT32 pointer_id, IPointerPointTransform *transform, IPointerPoint **point )
+{
+    struct ui_pointer_state state;
+    IPointerEventArgs *args;
+    HRESULT hr;
+
+    if (!point) return E_POINTER;
+    /* a failure leaves the point as it was (Windows 11) */
+    if (FAILED(hr = pointer_state_from_info( pointer_id, transform, &state ))) return hr;
+    if (!(args = ui_pointer_args_create( &state ))) return E_OUTOFMEMORY;
+    hr = IPointerEventArgs_get_CurrentPoint( args, point );
+    IPointerEventArgs_Release( args );
+    return hr;
+}
+
+struct point_statics
+{
+    IActivationFactory IActivationFactory_iface;
+    IPointerPointStatics IPointerPointStatics_iface;
+};
+
+static inline struct point_statics *impl_from_IActivationFactory( IActivationFactory *iface )
+{
+    return CONTAINING_RECORD( iface, struct point_statics, IActivationFactory_iface );
+}
+
+static HRESULT WINAPI point_factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
+{
+    struct point_statics *impl = impl_from_IActivationFactory( iface );
+
+    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
+
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
+        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
+        *out = &impl->IActivationFactory_iface;
+    else if (IsEqualGUID( iid, &IID_IPointerPointStatics ))
+        *out = &impl->IPointerPointStatics_iface;
+    else
+    {
+        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+        *out = NULL;
+        return E_NOINTERFACE;
+    }
+    IUnknown_AddRef( (IUnknown *)*out );
+    return S_OK;
+}
+
+static ULONG WINAPI point_factory_AddRef( IActivationFactory *iface ) { return 2; }
+static ULONG WINAPI point_factory_Release( IActivationFactory *iface ) { return 1; }
+
+static HRESULT WINAPI point_factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids )
+{
+    FIXME( "iface %p, count %p, iids %p stub!\n", iface, count, iids );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI point_factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name )
+{
+    FIXME( "iface %p, name %p stub!\n", iface, name );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI point_factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level )
+{
+    return pointer_trust_level( level );
+}
+
+static HRESULT WINAPI point_factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
+{
+    TRACE( "iface %p, instance %p.\n", iface, instance );
+    *instance = NULL;
+    return E_NOTIMPL;
+}
+
+static const IActivationFactoryVtbl point_factory_vtbl =
+{
+    point_factory_QueryInterface,
+    point_factory_AddRef,
+    point_factory_Release,
+    point_factory_GetIids,
+    point_factory_GetRuntimeClassName,
+    point_factory_GetTrustLevel,
+    point_factory_ActivateInstance,
+};
+
+static inline struct point_statics *impl_from_IPointerPointStatics( IPointerPointStatics *iface )
+{
+    return CONTAINING_RECORD( iface, struct point_statics, IPointerPointStatics_iface );
+}
+
+static HRESULT WINAPI point_statics_QueryInterface( IPointerPointStatics *iface, REFIID iid, void **out )
+{
+    return IActivationFactory_QueryInterface( &impl_from_IPointerPointStatics( iface )->IActivationFactory_iface, iid, out );
+}
+
+static ULONG WINAPI point_statics_AddRef( IPointerPointStatics *iface ) { return 2; }
+static ULONG WINAPI point_statics_Release( IPointerPointStatics *iface ) { return 1; }
+
+static HRESULT WINAPI point_statics_GetIids( IPointerPointStatics *iface, ULONG *count, IID **iids )
+{
+    FIXME( "iface %p, count %p, iids %p stub!\n", iface, count, iids );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI point_statics_GetRuntimeClassName( IPointerPointStatics *iface, HSTRING *name )
+{
+    FIXME( "iface %p, name %p stub!\n", iface, name );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI point_statics_GetTrustLevel( IPointerPointStatics *iface, TrustLevel *level )
+{
+    return pointer_trust_level( level );
+}
+
+static HRESULT WINAPI point_statics_GetCurrentPoint( IPointerPointStatics *iface, UINT32 pointer_id, IPointerPoint **point )
+{
+    TRACE( "iface %p, pointer_id %u, point %p.\n", iface, pointer_id, point );
+    return pointer_point_create( pointer_id, NULL, point );
+}
+
+static HRESULT WINAPI point_statics_GetIntermediatePoints( IPointerPointStatics *iface, UINT32 pointer_id,
+                                                           IVector_PointerPoint **points )
+{
+    FIXME( "iface %p, pointer_id %u, points %p stub!\n", iface, pointer_id, points );
+    *points = NULL;
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI point_statics_GetCurrentPointTransformed( IPointerPointStatics *iface, UINT32 pointer_id,
+                                                               IPointerPointTransform *transform, IPointerPoint **point )
+{
+    TRACE( "iface %p, pointer_id %u, transform %p, point %p.\n", iface, pointer_id, transform, point );
+    if (!transform) return E_INVALIDARG;
+    return pointer_point_create( pointer_id, transform, point );
+}
+
+static HRESULT WINAPI point_statics_GetIntermediatePointsTransformed( IPointerPointStatics *iface, UINT32 pointer_id,
+                                                                      IPointerPointTransform *transform,
+                                                                      IVector_PointerPoint **points )
+{
+    FIXME( "iface %p, pointer_id %u, transform %p, points %p stub!\n", iface, pointer_id, transform, points );
+    *points = NULL;
+    return E_NOTIMPL;
+}
+
+static const IPointerPointStaticsVtbl point_statics_vtbl =
+{
+    point_statics_QueryInterface,
+    point_statics_AddRef,
+    point_statics_Release,
+    point_statics_GetIids,
+    point_statics_GetRuntimeClassName,
+    point_statics_GetTrustLevel,
+    point_statics_GetCurrentPoint,
+    point_statics_GetIntermediatePoints,
+    point_statics_GetCurrentPointTransformed,
+    point_statics_GetIntermediatePointsTransformed,
+};
+
+static struct point_statics point_statics =
+{
+    {&point_factory_vtbl},
+    {&point_statics_vtbl},
+};
+
+IActivationFactory *pointer_point_factory = &point_statics.IActivationFactory_iface;
