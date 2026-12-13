@@ -1341,6 +1341,24 @@ static const struct knownFolderDef known_folders[] = {
                  NULL,
                  0,
                  KFDF_PRECREATE | KFDF_ROAMABLE),
+    KNOWN_FOLDER(FOLDERID_SavedPictures,
+                 NO_CSIDL,
+                 "SavedPictures",
+                 KF_CATEGORY_PERUSER,
+                 FOLDERID_Pictures, GUID_NULL,
+                 "Saved Pictures",
+                 NULL,
+                 0,
+                 0),
+    KNOWN_FOLDER(FOLDERID_CameraRoll,
+                 NO_CSIDL,
+                 "Camera Roll",
+                 KF_CATEGORY_PERUSER,
+                 FOLDERID_Pictures, GUID_NULL,
+                 "Camera Roll",
+                 NULL,
+                 0,
+                 0),
 };
 #undef KNOWN_FOLDER
 BOOL known_folder_found[ARRAY_SIZE(known_folders)];
@@ -3170,6 +3188,65 @@ static void test_PathResolve(void)
     CloseHandle(file2);
 }
 
+static void test_pictures_subfolders(void)
+{
+    static const struct
+    {
+        const KNOWNFOLDERID *id;
+        const WCHAR *name;
+    }
+    tests[] =
+    {
+        { &FOLDERID_SavedPictures, L"Saved Pictures" },
+        { &FOLDERID_CameraRoll, L"Camera Roll" },
+    };
+    WCHAR *pictures, *path, expect[MAX_PATH];
+    unsigned int i;
+    HRESULT hr;
+    int csidl;
+    IKnownFolderManager *mgr;
+
+    if (!pSHGetKnownFolderPath)
+    {
+        win_skip("SHGetKnownFolderPath is not available\n");
+        return;
+    }
+    hr = pSHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DONT_VERIFY, NULL, &pictures);
+    ok(hr == S_OK, "got %#lx\n", hr);
+    if (FAILED(hr)) return;
+
+    CoInitialize(NULL);
+    hr = CoCreateInstance(&CLSID_KnownFolderManager, NULL, CLSCTX_INPROC_SERVER, &IID_IKnownFolderManager,
+                          (void **)&mgr);
+    ok(hr == S_OK, "got %#lx\n", hr);
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context("%s", wine_dbgstr_w(tests[i].name));
+        swprintf(expect, ARRAY_SIZE(expect), L"%s\\%s", pictures, tests[i].name);
+        path = NULL;
+        hr = pSHGetKnownFolderPath(tests[i].id, KF_FLAG_DONT_VERIFY, NULL, &path);
+        ok(hr == S_OK, "got %#lx\n", hr);
+        if (SUCCEEDED(hr))
+        {
+            ok(!wcsicmp(path, expect), "got %s, expected %s\n", wine_dbgstr_w(path), wine_dbgstr_w(expect));
+            CoTaskMemFree(path);
+        }
+        if (mgr)
+        {
+            /* these folders have no CSIDL */
+            csidl = 0xdead;
+            hr = IKnownFolderManager_FolderIdToCsidl(mgr, tests[i].id, &csidl);
+            todo_wine ok(hr == E_INVALIDARG, "got %#lx\n", hr);
+        }
+        winetest_pop_context();
+    }
+
+    if (mgr) IKnownFolderManager_Release(mgr);
+    CoUninitialize();
+    CoTaskMemFree(pictures);
+}
+
 START_TEST(shellpath)
 {
     if (!init()) return;
@@ -3197,5 +3274,6 @@ START_TEST(shellpath)
         test_PathYetAnotherMakeUniqueName();
         test_SHGetKnownFolderIDList();
         test_PathResolve();
+        test_pictures_subfolders();
     }
 }

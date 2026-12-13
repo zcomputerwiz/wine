@@ -2106,6 +2106,22 @@ static const CSIDL_DATA CSIDL_Data[] =
         .path       = L"Documents",
         .flags      = KFDF_PRECREATE | KFDF_ROAMABLE,
     },
+    { /* 0x76 */
+        .id         = &FOLDERID_SavedPictures,
+        .type       = CSIDL_Type_User,
+        .category   = KF_CATEGORY_PERUSER,
+        .name       = L"SavedPictures",
+        .parent     = &FOLDERID_Pictures,
+        .path       = L"Saved Pictures",
+    },
+    { /* 0x77 */
+        .id         = &FOLDERID_CameraRoll,
+        .type       = CSIDL_Type_User,
+        .category   = KF_CATEGORY_PERUSER,
+        .name       = L"Camera Roll",
+        .parent     = &FOLDERID_Pictures,
+        .path       = L"Camera Roll",
+    },
 };
 
 static int csidl_from_id( const KNOWNFOLDERID *id )
