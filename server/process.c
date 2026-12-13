@@ -1963,7 +1963,7 @@ DECL_HANDLER(new_process)
     info->process = (struct process *)grab_object( process );
     reply->info = alloc_handle( current->process, info, SYNCHRONIZE, 0 );
     reply->pid = get_process_id( process );
-    /* B238: the creator of a protected process gets the allowed set plus PROCESS_TERMINATE (measured) */
+    /* B238: the creator of a protected process gets the allowed set plus PROCESS_TERMINATE, within the creation mask */
     reply->handle = alloc_handle_no_access_check( current->process, process,
                                                   protection_creator_access( &process->obj, req->access,
                                                                              current->process ),
