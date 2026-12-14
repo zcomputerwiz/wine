@@ -47,6 +47,7 @@ extern IActivationFactory *app_info_factory;
 extern IActivationFactory *design_mode_factory;
 extern IActivationFactory *limited_access_features_factory;
 extern IActivationFactory *app_service_connection_factory;
+extern IActivationFactory *fulltrust_launcher_factory;
 extern IActivationFactory *state_repository_package_factory;
 
 #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \

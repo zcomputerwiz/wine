@@ -749,6 +749,7 @@ static void dispatch( const struct appservice_header *hdr, const BYTE *payload, 
     {
     case APPSERVICE_OPENED:
     case APPSERVICE_HOSTED:
+    case APPSERVICE_LAUNCHED:
         if (!(ctl = find_ctl( hdr->request_id, hdr->kind ))) break;
         list_remove( &ctl->entry );
         list_init( &ctl->entry );
@@ -1046,6 +1047,25 @@ UINT32 as_link_open( struct as_end *end, const WCHAR *family, UINT32 family_len,
         return APPSERVICE_STATUS_APP_UNAVAILABLE;
     TRACE( "open of %s in %s: %u (end %u)\n", debugstr_wn( name, name_len ), debugstr_wn( family, family_len ),
            status, end->id );
+    return status;
+}
+
+/* FullTrustProcessLauncher: the broker starts the full-trust process of application app (empty: this process's
+ * own) of this package, parameter group group (empty: the default). The broker's HRESULT. */
+HRESULT as_link_launch( const WCHAR *app, UINT32 app_len, const WCHAR *group, UINT32 group_len )
+{
+    WCHAR payload[APPSERVICE_NAME_MAX + APPSERVICE_GROUP_MAX];
+    UINT32 status = E_FAIL;
+
+    if (app_len > APPSERVICE_NAME_MAX || group_len > APPSERVICE_GROUP_MAX) return E_INVALIDARG;
+    if (!link_get( &status )) return E_FAIL;
+    status = E_FAIL;
+    if (app_len) memcpy( payload, app, app_len * sizeof(WCHAR) );
+    if (group_len) memcpy( payload + app_len, group, group_len * sizeof(WCHAR) );
+    if (!control( APPSERVICE_LAUNCH, APPSERVICE_LAUNCHED, payload, (app_len + group_len) * sizeof(WCHAR),
+                  app_len * sizeof(WCHAR), NULL, &status, NULL ))
+        return E_FAIL;
+    TRACE( "launch of %s group %s: %#x\n", debugstr_wn( app, app_len ), debugstr_wn( group, group_len ), status );
     return status;
 }
 

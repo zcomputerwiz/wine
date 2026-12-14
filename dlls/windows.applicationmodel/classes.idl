@@ -34,6 +34,7 @@ namespace Windows.ApplicationModel {
     runtimeclass Package;
     runtimeclass AppInfo;
     runtimeclass DesignMode;
+    runtimeclass FullTrustProcessLauncher;
     runtimeclass LimitedAccessFeatures;
 }
 

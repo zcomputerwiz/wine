@@ -417,6 +417,43 @@ namespace Windows.ApplicationModel {
     {
     }
 
+    [contractversion(1.0)]
+    apicontract FullTrustAppContract
+    {
+    }
+
+    runtimeclass FullTrustProcessLauncher;
+
+    [
+        contract(Windows.ApplicationModel.FullTrustAppContract, 1.0),
+        exclusiveto(Windows.ApplicationModel.FullTrustProcessLauncher),
+        uuid(d784837f-1100-3c6b-a455-f6262cc331b6)
+    ]
+    interface IFullTrustProcessLauncherStatics : IInspectable
+    {
+        [overload("LaunchFullTrustProcessForCurrentAppAsync")]
+        HRESULT LaunchFullTrustProcessForCurrentAppAsync([out, retval] Windows.Foundation.IAsyncAction **operation);
+        [overload("LaunchFullTrustProcessForCurrentAppAsync")]
+        HRESULT LaunchFullTrustProcessForCurrentAppWithParameterGroupIdAsync([in] HSTRING group_id,
+                [out, retval] Windows.Foundation.IAsyncAction **operation);
+        [overload("LaunchFullTrustProcessForAppAsync")]
+        HRESULT LaunchFullTrustProcessForAppAsync([in] HSTRING app_id,
+                [out, retval] Windows.Foundation.IAsyncAction **operation);
+        [overload("LaunchFullTrustProcessForAppAsync")]
+        HRESULT LaunchFullTrustProcessForAppWithParameterGroupIdAsync([in] HSTRING app_id, [in] HSTRING group_id,
+                [out, retval] Windows.Foundation.IAsyncAction **operation);
+    }
+
+    [
+        contract(Windows.ApplicationModel.FullTrustAppContract, 1.0),
+        marshaling_behavior(agile),
+        static(Windows.ApplicationModel.IFullTrustProcessLauncherStatics, Windows.ApplicationModel.FullTrustAppContract, 1.0),
+        threading(both)
+    ]
+    runtimeclass FullTrustProcessLauncher
+    {
+    }
+
     [
         contract(Windows.Foundation.UniversalApiContract, 6.0),
         marshaling_behavior(agile),

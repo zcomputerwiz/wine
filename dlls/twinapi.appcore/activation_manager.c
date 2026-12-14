@@ -231,10 +231,11 @@ static ULONG WINAPI manager_Release( IApplicationActivationManager *iface )
 }
 
 /* Start the application aumid with a duplicate of this process's token, its package context from the server's
- * catalog; background: for an app service (the marker in its environment). On success *process (if given) is the
- * process handle. */
-static HRESULT activate_application( const WCHAR *aumid, const WCHAR *arguments, BOOL background, HANDLE *process,
-                                     DWORD *pid )
+ * catalog; background: for an app service (the marker in its environment); group (not NULL, "" for the default):
+ * the application's full-trust process of that parameter group instead (its own executable, from the catalog). On
+ * success *process (if given) is the process handle. */
+static HRESULT activate_application( const WCHAR *aumid, const WCHAR *group, const WCHAR *arguments, BOOL background,
+                                     HANDLE *process, DWORD *pid )
 {
     WINE_TOKEN_PACKAGE_INFORMATION *info = NULL;
     HANDLE process_token = NULL, token = NULL;
@@ -262,8 +263,32 @@ static HRESULT activate_application( const WCHAR *aumid, const WCHAR *arguments,
         goto done;
     }
 
-    /* the server finds the application in its catalog; nothing but its name is passed */
-    status = NtSetInformationToken( token, TokenWinePackage, (void *)aumid, wcslen( aumid ) * sizeof(WCHAR) );
+    /* the server finds the application in its catalog; nothing but its name (and the group) is passed */
+    if (group)
+    {
+        size_t aumid_len = wcslen( aumid ), group_len = wcslen( group );
+        WCHAR *data;
+
+        if (!(data = malloc( (aumid_len + 1 + group_len) * sizeof(WCHAR) )))
+        {
+            hr = E_OUTOFMEMORY;
+            goto done;
+        }
+        memcpy( data, aumid, aumid_len * sizeof(WCHAR) );
+        data[aumid_len] = 0;
+        memcpy( data + aumid_len + 1, group, group_len * sizeof(WCHAR) );
+        status = NtSetInformationToken( token, TokenWinePackageFullTrust, data,
+                                        (aumid_len + 1 + group_len) * sizeof(WCHAR) );
+        free( data );
+        if (status == STATUS_INVALID_PARAMETER)
+        {
+            /* as Windows: an unknown parameter group (or none at all) */
+            WARN( "No full-trust process %s of %s, status %#lx.\n", debugstr_w( group ), debugstr_w( aumid ), status );
+            hr = E_INVALIDARG;
+            goto done;
+        }
+    }
+    else status = NtSetInformationToken( token, TokenWinePackage, (void *)aumid, wcslen( aumid ) * sizeof(WCHAR) );
     if (status == STATUS_NOT_FOUND || status == STATUS_INVALID_PARAMETER)
     {
         WARN( "No application %s in the package catalog, status %#lx.\n", debugstr_w( aumid ), status );
@@ -358,7 +383,7 @@ static HRESULT WINAPI manager_ActivateApplication( IApplicationActivationManager
     if (!aumid || !pid) return E_INVALIDARG;
     *pid = 0;
     if (options) FIXME( "options %#x are ignored.\n", options );
-    return activate_application( aumid, arguments, FALSE, NULL, pid );
+    return activate_application( aumid, NULL, arguments, FALSE, NULL, pid );
 }
 
 /* the app-service broker's start of a provider (wine/appservice_host.h): the same path, the marker, the handle */
@@ -371,7 +396,7 @@ HRESULT WINAPI WexActivateForAppService( const WCHAR *aumid, const WCHAR *argume
 
     if (!aumid || !process) return E_INVALIDARG;
     *process = NULL;
-    if (FAILED(hr = activate_application( aumid, arguments, TRUE, &handle, NULL ))) return hr;
+    if (FAILED(hr = activate_application( aumid, NULL, arguments, TRUE, &handle, NULL ))) return hr;
     /* only what the broker needs: wait for it, end it, ask who it is */
     if (!DuplicateHandle( GetCurrentProcess(), handle, GetCurrentProcess(), process,
                           SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 0 ))
@@ -379,6 +404,28 @@ HRESULT WINAPI WexActivateForAppService( const WCHAR *aumid, const WCHAR *argume
         hr = HRESULT_FROM_WIN32( GetLastError() );
         TerminateProcess( handle, 1 );
     }
+    CloseHandle( handle );
+    return hr;
+}
+
+/* the app-service broker's start of a full-trust process (FullTrustProcessLauncher, wine/appservice_host.h): the
+ * application's full-trust executable of the parameter group (group "" for the default), with the arguments the
+ * broker built ("/InvokerPRAID: AppId" and the group's parameters). *process: a handle to wait on, or NULL. */
+HRESULT WINAPI WexActivateFullTrust( const WCHAR *aumid, const WCHAR *group, const WCHAR *arguments, HANDLE *process )
+{
+    HANDLE handle = NULL;
+    HRESULT hr;
+
+    TRACE( "aumid %s, group %s, arguments %s, process %p.\n", debugstr_w( aumid ), debugstr_w( group ),
+           debugstr_w( arguments ), process );
+
+    if (!aumid || !group) return E_INVALIDARG;
+    if (process) *process = NULL;
+    if (FAILED(hr = activate_application( aumid, group, arguments, FALSE, &handle, NULL ))) return hr;
+    /* the process runs either way: a missing handle only means the caller cannot wait on it */
+    if (process && !DuplicateHandle( GetCurrentProcess(), handle, GetCurrentProcess(), process,
+                                     SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 0 ))
+        WARN( "No handle to the full-trust process, error %lu.\n", GetLastError() );
     CloseHandle( handle );
     return hr;
 }
