@@ -617,6 +617,7 @@ static struct surface_held
     const char *func;
     const struct window_surface *surface;
 } surface_held[SURFACE_HELD_MAX];
+static unsigned int surface_held_dropped;  /* records that found the table full */
 static pthread_mutex_t surface_held_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void surface_held_add( const struct window_surface *surface, const char *func )
@@ -632,6 +633,7 @@ static void surface_held_add( const struct window_surface *surface, const char *
         surface_held[i].func = func;
         surface_held[i].surface = surface;
     }
+    else surface_held_dropped++;
     pthread_mutex_unlock( &surface_held_lock );
 }
 
@@ -663,6 +665,8 @@ void window_surface_diag_held( DWORD tid, char *buf, size_t size )
         len += snprintf( buf + len, size - len, "%swindow %p in %s", len ? ", " : "",
                          surface_held[i].hwnd, surface_held[i].func );
     }
+    if (surface_held_dropped && len + 1 < size)
+        len += snprintf( buf + len, size - len, "%s%u records dropped (table full)", len ? ", " : "", surface_held_dropped );
     pthread_mutex_unlock( &surface_held_lock );
     if (!len) snprintf( buf, size, "none" );
 }
@@ -682,7 +686,7 @@ void window_surface_lock_diag( struct window_surface *surface, const char *func 
             char theirs[256], mine[256];
             const char *owner_func = "?";
             DWORD owner_tid = 0;
-            unsigned int i;
+            unsigned int i, dropped;
 
             pthread_mutex_lock( &surface_held_lock );
             for (i = 0; i < SURFACE_HELD_MAX; i++)
@@ -692,12 +696,13 @@ void window_surface_lock_diag( struct window_surface *surface, const char *func 
                 owner_func = surface_held[i].func;
                 break;
             }
+            dropped = surface_held_dropped;
             pthread_mutex_unlock( &surface_held_lock );
             window_surface_diag_held( owner_tid, theirs, sizeof(theirs) );
             window_surface_diag_held( tid, mine, sizeof(mine) );
             ERR( "BNPAD-44: thread %04x in %s waited over 10 s for the surface lock of window %p, held by thread %04x"
-                 " in %s; surface locks of the owner: %s; of the waiter: %s\n", (unsigned int)tid, func,
-                 surface->hwnd, (unsigned int)owner_tid, owner_func, theirs, mine );
+                 " in %s; surface locks of the owner: %s; of the waiter: %s; %u records dropped (table full)\n",
+                 (unsigned int)tid, func, surface->hwnd, (unsigned int)owner_tid, owner_func, theirs, mine, dropped );
             pthread_mutex_lock( &surface->mutex );
         }
     }
