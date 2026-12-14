@@ -342,8 +342,8 @@ static struct x_qframe *x_build( unsigned int type, unsigned int call, unsigned 
     hdr.type = type;
     hdr.call = call;
     hdr.status = status;
-    /* X4: the token's caller too; B216 step 2: a launch's caller */
-    hdr.desc_size = (type == WEX_X_OPEN || type == WEX_X_TOKEN || type == WEX_X_LAUNCH) ? s2 : 0;
+    /* X4: the token's caller too; B216 step 2: a launch's caller; BWO-13: a duplicate's caller and destination */
+    hdr.desc_size = (type == WEX_X_OPEN || type == WEX_X_TOKEN || type == WEX_X_LAUNCH || type == WEX_X_DUP) ? s2 : 0;
     hdr.ref = ref;
     p = q->data;
     memcpy( p, &hdr, sizeof(hdr) );
@@ -1816,9 +1816,19 @@ static void x_serve( struct x_conn *conn, const struct wex_x_header *hdr, const 
         struct wex_x_dup_reply dup_reply;
         struct object *dup_obj = NULL;
         struct x_ref *dup_ref = NULL;
+        struct token *caller = NULL, *dest = NULL;
         int fd = -1;
 
-        if (size != sizeof(dup) || hdr->desc_size)
+        if (size < sizeof(dup) || hdr->desc_size != size - sizeof(dup))
+        {
+            x_reply( conn, hdr, STATUS_INVALID_PARAMETER, hdr->ref, NULL, 0 );
+            return;
+        }
+        memcpy( &dup, body, sizeof(dup) );
+        /* BWO-13: an explicit access comes with the caller's description (and the destination's when they differ);
+         * DUPLICATE_SAME_ACCESS with none */
+        if ((dup.options & DUPLICATE_SAME_ACCESS) ? (dup.caller_size || hdr->desc_size)
+                                                  : (!dup.caller_size || dup.caller_size > hdr->desc_size))
         {
             x_reply( conn, hdr, STATUS_INVALID_PARAMETER, hdr->ref, NULL, 0 );
             return;
@@ -1828,10 +1838,22 @@ static void x_serve( struct x_conn *conn, const struct wex_x_header *hdr, const 
             x_reply( conn, hdr, STATUS_INVALID_HANDLE, hdr->ref, NULL, 0 );
             return;
         }
-        memcpy( &dup, body, sizeof(dup) );
+        status = STATUS_SUCCESS;
+        /* condition 1: descriptions become tokens only through link_bound_token; of this server's own session too, as
+         * for the process open and its token call (BWO-11: session 0 impersonating a client of this session) */
+        if (dup.caller_size)
+            caller = link_bound_token_own( conn->peer->uid, conn->peer->session, body + sizeof(dup), dup.caller_size,
+                                           1, &status );
+        if (caller && hdr->desc_size > dup.caller_size)
+            dest = link_bound_token_own( conn->peer->uid, conn->peer->session, body + sizeof(dup) + dup.caller_size,
+                                         hdr->desc_size - dup.caller_size, 1, &status );
         memset( &dup_reply, 0, sizeof(dup_reply) );
-        status = ref->ops->dup ? ref->ops->dup( ref->obj, ref->access, &dup, &dup_reply, &fd, &dup_obj )
-                               : STATUS_NOT_SUPPORTED;
+        if (!status)
+            status = ref->ops->dup ? ref->ops->dup( ref->obj, ref->access, &dup, caller, dest, &dup_reply, &fd,
+                                                    &dup_obj )
+                                   : STATUS_NOT_SUPPORTED;
+        if (caller) release_object( caller );
+        if (dest) release_object( dest );
         /* an event: a reference of this server's for session 0 with the duplicate's rights; X1's SYNC and WAIT serve
          * it here, so its state stays in this server */
         if (!status && dup_obj)
