@@ -40,6 +40,9 @@ WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
  * context gets an error: only a packaged process is an application.
  * Not implemented: presentation and input (the window has no native window), suspend and resume, more than one
  * view, the application properties.
+ *
+ * A process the app-service broker started for an open (appservice_task.c) stops after Initialize: it serves its
+ * app services, raised as BackgroundActivated, and gets no window.
  */
 
 struct run_state
@@ -312,6 +315,7 @@ static DWORD WINAPI view_thread( void *param )
     void (WINAPI *detach_window)( ICoreWindow *window );
     ICoreApplicationView *view = NULL;
     IFrameworkView *framework = NULL;
+    ICoreDispatcher *dispatcher = NULL;
     ICoreWindow *window = NULL;
     WCHAR id[65];
     HSTRING entry;
@@ -342,20 +346,31 @@ static DWORD WINAPI view_thread( void *param )
     lifecycle_watch_window( window ); /* before the application gets the window: its handlers come after ours */
 
     hr = IFrameworkView_Initialize( framework, view );
-    if (SUCCEEDED(hr)) hr = IFrameworkView_SetWindow( framework, window );
-    if (SUCCEEDED(hr))
+    if (SUCCEEDED(hr) && SUCCEEDED(ICoreWindow_get_Dispatcher( window, &dispatcher )) &&
+        appservice_started_for_background( dispatcher ))
     {
-        entry = get_entry_point();
-        hr = IFrameworkView_Load( framework, entry );
-        WindowsDeleteString( entry );
+        /* started by the app-service broker for an open (measured): no SetWindow, Load, Run or launch activation,
+         * no window; the view's thread dispatches (Suspending, Resuming) until the process ends */
+        hr = ICoreDispatcher_ProcessEvents( dispatcher, CoreProcessEventsOption_ProcessUntilQuit );
     }
-    if (SUCCEEDED(hr))
+    else
     {
-        /* raised here, after Load and before Run */
-        if (!get_application_id( id, ARRAY_SIZE(id) )) id[0] = 0;
-        core_view_raise_launch( view, launch_arguments(), id );
-        hr = IFrameworkView_Run( framework );
+        if (SUCCEEDED(hr)) hr = IFrameworkView_SetWindow( framework, window );
+        if (SUCCEEDED(hr))
+        {
+            entry = get_entry_point();
+            hr = IFrameworkView_Load( framework, entry );
+            WindowsDeleteString( entry );
+        }
+        if (SUCCEEDED(hr))
+        {
+            /* raised here, after Load and before Run */
+            if (!get_application_id( id, ARRAY_SIZE(id) )) id[0] = 0;
+            core_view_raise_launch( view, launch_arguments(), id );
+            hr = IFrameworkView_Run( framework );
+        }
     }
+    if (dispatcher) ICoreDispatcher_Release( dispatcher );
     remember_error( state, hr );
     remember_error( state, IFrameworkView_Uninitialize( framework ) );
 
@@ -619,8 +634,13 @@ DEFINE_IINSPECTABLE( core_application2, ICoreApplication2, struct core_applicati
 static HRESULT WINAPI core_application2_add_BackgroundActivated( ICoreApplication2 *iface,
         IEventHandler_BackgroundActivatedEventArgs *handler, EventRegistrationToken *token )
 {
-    FIXME( "iface %p, handler %p, token %p: never raised.\n", iface, handler, token );
-    return lifecycle_add( LIFECYCLE_BACKGROUND_ACTIVATED, (IUnknown *)handler, token );
+    HRESULT hr;
+
+    TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
+    /* raised for app services (appservice_task.c); other background tasks are not implemented */
+    if (SUCCEEDED(hr = lifecycle_add( LIFECYCLE_BACKGROUND_ACTIVATED, (IUnknown *)handler, token )))
+        appservice_host_if_declared();
+    return hr;
 }
 
 static HRESULT WINAPI core_application2_remove_BackgroundActivated( ICoreApplication2 *iface, EventRegistrationToken token )

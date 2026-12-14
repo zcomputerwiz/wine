@@ -21,6 +21,17 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
 
+BOOL WINAPI DllMain( HINSTANCE instance, DWORD reason, void *reserved )
+{
+    if (reason == DLL_PROCESS_ATTACH)
+    {
+        DisableThreadLibraryCalls( instance );
+        /* the app-service broker's start marker: read once, and gone before the application can start a child */
+        appservice_read_marker();
+    }
+    return TRUE;
+}
+
 /***********************************************************************
  *           RegisterAppConstrainedChangeNotification (twinapi.appcore.@)
  */

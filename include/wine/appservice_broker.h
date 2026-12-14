@@ -39,7 +39,10 @@
  *              hdr.connection, the id of the new connection on this pipe.
  * Providing (the application that hosts the package's in-process services):
  *   HOST       no payload; the broker takes the application from the caller's token and accepts it only when that
- *              application hosts the package's in-process services. Answer: HOSTED with hdr.status 0 or an HRESULT.
+ *              application hosts the package's in-process services. Answer: HOSTED with hdr.status 0 or an HRESULT;
+ *              on success hdr.flags has APPSERVICE_HOSTED_BACKGROUND when the broker started this process itself for
+ *              an open (a background start, phase 4). The process learns it only from here: the environment marker
+ *              its start carries is a hint, never trusted.
  *   INCOMING   broker to provider: a new connection hdr.connection; payload: the service name as the caller wrote it,
  *              then the caller's package family name (empty for a desktop program; hdr.total = the name's length in
  *              bytes).
@@ -86,6 +89,11 @@ enum appservice_kind
 #define APPSERVICE_FLAG_FIRST       0x0001
 #define APPSERVICE_FLAG_LAST        0x0002
 #define APPSERVICE_FLAG_RESPONSE    0x0004
+
+#define APPSERVICE_HOSTED_BACKGROUND    0x0001  /* HOSTED: a process the broker started for an open */
+
+/* The environment marker of a background start (a hint: "ask the broker"); twinapi.appcore reads and removes it */
+#define APPSERVICE_BACKGROUND_VARIABLE  L"WINE_APPSERVICE_BACKGROUND"
 
 struct appservice_header
 {
