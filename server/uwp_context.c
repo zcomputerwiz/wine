@@ -83,20 +83,65 @@ static int split_full_name( const char *name, size_t len, size_t *name_len, size
     return 1;
 }
 
-/* Open a regular file below a directory of the prefix; a symbolic link in the last component is refused. -1 with
- * errno set on failure: ENOENT or ENOTDIR when nothing is there, anything else (ELOOP for a link, EACCES, EINVAL for
- * a directory or another file type) when something is there that cannot be read as a file. */
+/* Open a regular file below a directory of the prefix (dir itself may be a link, as dosdevices/c: is); a symbolic
+ * link in any component below it is refused. The walk opens each directory relative to the descriptor of the one
+ * before (O_DIRECTORY | O_NOFOLLOW), never by a path string, so nothing can be swapped between a check and its use.
+ * -1 with errno set on failure: ENOENT or ENOTDIR when nothing is there, anything else (ELOOP for a link, EACCES,
+ * EINVAL for a directory or another file type, a "." or ".." component) when something is there that cannot be
+ * read as a file. */
 static int open_prefix_file( const char *dir, const char *name, struct stat *st )
 {
-    char path[sizeof(DRIVE_C_DIR) + FULL_NAME_MAX + 2 * REL_PATH_MAX + 16];
-    int fd;
+    char component[256];
+    const char *pos = name, *slash;
+    int dir_fd, fd, err;
+    struct stat link_st;
 
-    if ((unsigned int)snprintf( path, sizeof(path), "%s/%s", dir, name ) >= sizeof(path))
+    if (strlen( name ) > FULL_NAME_MAX + 2 * REL_PATH_MAX + 16)
     {
         errno = ENAMETOOLONG;
         return -1;
     }
-    if ((fd = openat( config_dir_fd, path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC )) == -1) return -1;
+    if ((dir_fd = openat( config_dir_fd, dir, O_RDONLY | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC )) == -1) return -1;
+    for (;;)
+    {
+        size_t len;
+
+        slash = strchr( pos, '/' );
+        len = slash ? (size_t)(slash - pos) : strlen( pos );
+        if (!len || len >= sizeof(component))
+        {
+            close( dir_fd );
+            errno = !len ? EINVAL : ENAMETOOLONG;
+            return -1;
+        }
+        memcpy( component, pos, len );
+        component[len] = 0;
+        if (!strcmp( component, "." ) || !strcmp( component, ".." ))
+        {
+            close( dir_fd );
+            errno = EINVAL;
+            return -1;
+        }
+        if (!slash) break;
+        fd = openat( dir_fd, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC );
+        if (fd == -1)
+        {
+            /* a link to a directory may give ENOTDIR here: it is something that is there, refused as a link */
+            err = errno;
+            if (!fstatat( dir_fd, component, &link_st, AT_SYMLINK_NOFOLLOW ) && S_ISLNK( link_st.st_mode )) err = ELOOP;
+            close( dir_fd );
+            errno = err;
+            return -1;
+        }
+        close( dir_fd );
+        dir_fd = fd;
+        pos = slash + 1;
+    }
+    fd = openat( dir_fd, component, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC );
+    err = errno;
+    close( dir_fd );
+    errno = err;
+    if (fd == -1) return -1;
     if (fstat( fd, st ) || !S_ISREG( st->st_mode ))
     {
         close( fd );
