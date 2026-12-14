@@ -56,7 +56,8 @@ extern void move_window_bits_surface( HWND hwnd, const RECT *window_rect, struct
 extern void register_window_surface( struct window_surface *old,
                                      struct window_surface *new );
 
-extern void window_surface_lock( struct window_surface *surface );
+extern void window_surface_lock_diag( struct window_surface *surface, const char *func );
+#define window_surface_lock( surface ) window_surface_lock_diag( (surface), __func__ )
 extern void window_surface_unlock( struct window_surface *surface );
 extern void window_surface_flush( struct window_surface *surface );
 extern void window_surface_set_clip( struct window_surface *surface, HRGN clip_region );

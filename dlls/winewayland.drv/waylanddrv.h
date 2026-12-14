@@ -500,7 +500,8 @@ struct wayland_win_data
     BOOL layered_attribs_set;
 };
 
-struct wayland_win_data *wayland_win_data_get(HWND hwnd);
+struct wayland_win_data *wayland_win_data_get_diag(HWND hwnd, const char *func);
+#define wayland_win_data_get(hwnd) wayland_win_data_get_diag((hwnd), __func__)
 void wayland_win_data_release(struct wayland_win_data *data);
 
 struct wayland_client_surface *get_client_surface(HWND hwnd);

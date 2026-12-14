@@ -25,7 +25,9 @@
 #include "config.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <stdlib.h>
+#include <time.h>
 
 #include "ntstatus.h"
 
@@ -52,17 +54,71 @@ static int wayland_win_data_cmp_rb(const void *key,
 static pthread_mutex_t win_data_mutex;
 static struct rb_tree win_data_rb = { wayland_win_data_cmp_rb };
 
+/* BNPAD-44 diagnostic: a thread that waits for win_data_mutex more than 10 s reports it once, with the owner's thread and
+ * the function that took it and the window surface locks (win32u) both threads hold, then keeps waiting. The mutex is
+ * recursive: the owner is recorded by the outermost lock. */
+static struct
+{
+    DWORD tid;
+    const char *func;
+    HWND hwnd;
+    unsigned int depth;
+} win_data_owner;
+
+static void win_data_lock(const char *func, HWND hwnd)
+{
+    DWORD tid = HandleToULong(NtCurrentTeb()->ClientId.UniqueThread);
+    struct timespec ts;
+
+    if (pthread_mutex_trylock(&win_data_mutex))
+    {
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec += 10;
+        if (pthread_mutex_timedlock(&win_data_mutex, &ts) == ETIMEDOUT)
+        {
+            char theirs[256], mine[256];
+            DWORD owner = win_data_owner.tid;
+            const char *owner_func = win_data_owner.func ? win_data_owner.func : "?";
+            HWND owner_hwnd = win_data_owner.hwnd;
+
+            window_surface_diag_held(owner, theirs, sizeof(theirs));
+            window_surface_diag_held(tid, mine, sizeof(mine));
+            ERR("BNPAD-44: thread %04x in %s (window %p) waited over 10 s for win_data_mutex, held by thread %04x in %s"
+                " (window %p); surface locks of the owner: %s; of the waiter: %s\n", (unsigned int)tid, func, hwnd,
+                (unsigned int)owner, owner_func, owner_hwnd, theirs, mine);
+            pthread_mutex_lock(&win_data_mutex);
+        }
+    }
+    if (!win_data_owner.depth++)
+    {
+        win_data_owner.tid = tid;
+        win_data_owner.func = func;
+        win_data_owner.hwnd = hwnd;
+    }
+}
+
+static void win_data_unlock(void)
+{
+    if (!--win_data_owner.depth)
+    {
+        win_data_owner.tid = 0;
+        win_data_owner.func = NULL;
+        win_data_owner.hwnd = NULL;
+    }
+    pthread_mutex_unlock(&win_data_mutex);
+}
+
 void wayland_zones_reposition(void)
 {
     struct wayland_win_data *data;
-    pthread_mutex_lock(&win_data_mutex);
+    win_data_lock(__func__, NULL);
     RB_FOR_EACH_ENTRY(data, &win_data_rb, struct wayland_win_data, entry)
     {
         if (!data->wayland_surface || !data->wayland_surface->zone_item) continue;
         wayland_zone_place(data->wayland_surface);
         wl_surface_commit(data->wayland_surface->wl_surface);
     }
-    pthread_mutex_unlock(&win_data_mutex);
+    win_data_unlock();
 }
 
 /* An output's state changed (its scale, mode or place): choose every toplevel's scale again (wayland_surface_update_scale,
@@ -72,7 +128,7 @@ void wayland_zones_reposition(void)
 void wayland_surfaces_choose_scale(void)
 {
     struct wayland_win_data *data;
-    pthread_mutex_lock(&win_data_mutex);
+    win_data_lock(__func__, NULL);
     RB_FOR_EACH_ENTRY(data, &win_data_rb, struct wayland_win_data, entry)
     {
         if (!data->wayland_surface || data->wayland_surface->preferred_scale <= 0 ||
@@ -82,7 +138,7 @@ void wayland_surfaces_choose_scale(void)
         if (wayland_experimental_dpi()) continue;
         NtUserPostMessage(data->hwnd, WM_WAYLAND_CHOOSE_SCALE, 0, 0);
     }
-    pthread_mutex_unlock(&win_data_mutex);
+    win_data_unlock();
 }
 
 /***********************************************************************
@@ -106,7 +162,7 @@ static struct wayland_win_data *wayland_win_data_create(HWND hwnd, const struct 
     data->hwnd = hwnd;
     data->rects = *rects;
 
-    pthread_mutex_lock(&win_data_mutex);
+    win_data_lock(__func__, hwnd);
 
     /* Check that another thread hasn't already created the wayland_win_data. */
     if ((rb_entry = rb_get(&win_data_rb, hwnd)))
@@ -131,7 +187,7 @@ static void wayland_win_data_destroy(struct wayland_win_data *data)
 
     rb_remove(&win_data_rb, &data->entry);
 
-    pthread_mutex_unlock(&win_data_mutex);
+    win_data_unlock();
 
     if (data->wayland_surface) wayland_surface_destroy(data->wayland_surface);
     if (data->window_contents) wayland_shm_buffer_unref(data->window_contents);
@@ -143,14 +199,14 @@ static void wayland_win_data_destroy(struct wayland_win_data *data)
  *
  * Lock and return the data structure associated with a window.
  */
-struct wayland_win_data *wayland_win_data_get(HWND hwnd)
+struct wayland_win_data *wayland_win_data_get_diag(HWND hwnd, const char *func)
 {
     struct rb_entry *entry;
 
-    pthread_mutex_lock(&win_data_mutex);
+    win_data_lock(func, hwnd);
     if ((entry = rb_get(&win_data_rb, hwnd)))
         return RB_ENTRY_VALUE(entry, struct wayland_win_data, entry);
-    pthread_mutex_unlock(&win_data_mutex);
+    win_data_unlock();
 
     return NULL;
 }
@@ -163,7 +219,7 @@ struct wayland_win_data *wayland_win_data_get(HWND hwnd)
 void wayland_win_data_release(struct wayland_win_data *data)
 {
     assert(data);
-    pthread_mutex_unlock(&win_data_mutex);
+    win_data_unlock();
 }
 
 static void wayland_win_data_get_config(struct wayland_win_data *data,
