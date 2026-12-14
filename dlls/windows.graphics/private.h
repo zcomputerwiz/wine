@@ -42,6 +42,7 @@
 #include "robuffer.h"
 #include "windows.graphics.imaging.interop.h"
 
+#include "async_private.h"
 #include "weakref.h"
 
 /* exported by windowscodecs, not declared in the SDK headers */
@@ -49,6 +50,17 @@ HRESULT WINAPI WICCreateImagingFactory_Proxy( UINT version, IWICImagingFactory *
 
 extern IActivationFactory *software_bitmap_factory;
 extern IClassFactory *software_bitmap_native_class_factory;
+extern IActivationFactory *bitmap_decoder_factory;
+extern IActivationFactory *bitmap_encoder_factory;
+extern IActivationFactory *bitmap_transform_factory;
+
+extern IWICImagingFactory *get_wic_factory(void);
+extern const GUID *wic_format( BitmapPixelFormat format, BitmapAlphaMode alpha );
+extern BOOL format_from_wic( const GUID *wic, BitmapPixelFormat *format, BitmapAlphaMode *alpha );
+
+extern HRESULT async_operation_inspectable_create( const GUID *iid, IUnknown *invoker, IUnknown *param,
+                                                   async_operation_callback callback, IAsyncOperation_IInspectable **out );
+extern HRESULT async_action_create( IUnknown *invoker, async_operation_callback callback, IAsyncAction **out );
 
 #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
     static inline impl_type *impl_from( iface_type *iface )                                        \
@@ -88,3 +100,6 @@ extern IClassFactory *software_bitmap_native_class_factory;
 
 #define DEFINE_IINSPECTABLE( pfx, iface_type, impl_type, base_iface )                              \
     DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from_##iface_type, iface_type##_iface, &impl->base_iface )
+
+#define DEFINE_IINSPECTABLE_OUTER( pfx, iface_type, impl_type, outer_iface )                       \
+    DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from_##iface_type, iface_type##_iface, impl->outer_iface )

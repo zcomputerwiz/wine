@@ -31,20 +31,75 @@ import "windows.storage.streams.idl";
 namespace Windows.Graphics.Imaging {
     typedef enum BitmapAlphaMode BitmapAlphaMode;
     typedef enum BitmapBufferAccessMode BitmapBufferAccessMode;
+    typedef enum BitmapFlip BitmapFlip;
+    typedef enum BitmapInterpolationMode BitmapInterpolationMode;
     typedef enum BitmapPixelFormat BitmapPixelFormat;
+    typedef enum BitmapRotation BitmapRotation;
+    typedef enum ColorManagementMode ColorManagementMode;
+    typedef enum ExifOrientationMode ExifOrientationMode;
+    typedef enum JpegSubsamplingMode JpegSubsamplingMode;
+    typedef enum PngFilterMode PngFilterMode;
+    typedef enum TiffCompressionMode TiffCompressionMode;
     typedef struct BitmapBounds BitmapBounds;
     typedef struct BitmapPlaneDescription BitmapPlaneDescription;
     typedef struct BitmapSize BitmapSize;
 
     interface IBitmapBuffer;
+    interface IBitmapCodecInformation;
+    interface IBitmapDecoder;
+    interface IBitmapDecoderStatics;
+    interface IBitmapDecoderStatics2;
+    interface IBitmapEncoder;
+    interface IBitmapEncoderStatics;
+    interface IBitmapEncoderStatics2;
+    interface IBitmapEncoderWithSoftwareBitmap;
+    interface IBitmapFrame;
+    interface IBitmapFrameWithSoftwareBitmap;
+    interface IBitmapProperties;
+    interface IBitmapPropertiesView;
+    interface IBitmapTransform;
+    interface IBitmapTypedValue;
+    interface IBitmapTypedValueFactory;
+    interface IPixelDataProvider;
     interface ISoftwareBitmap;
     interface ISoftwareBitmapFactory;
     interface ISoftwareBitmapStatics;
 
     runtimeclass BitmapBuffer;
+    runtimeclass BitmapCodecInformation;
+    runtimeclass BitmapDecoder;
+    runtimeclass BitmapEncoder;
+    runtimeclass BitmapFrame;
+    runtimeclass BitmapProperties;
+    runtimeclass BitmapPropertiesView;
+    runtimeclass BitmapPropertySet;
+    runtimeclass BitmapTransform;
+    runtimeclass BitmapTypedValue;
+    runtimeclass ImageStream;
+    runtimeclass PixelDataProvider;
     runtimeclass SoftwareBitmap;
 
     declare {
+        interface Windows.Foundation.Collections.IKeyValuePair<HSTRING, Windows.Graphics.Imaging.BitmapTypedValue *>;
+        interface Windows.Foundation.Collections.IIterator<Windows.Foundation.Collections.IKeyValuePair<HSTRING, Windows.Graphics.Imaging.BitmapTypedValue *> *>;
+        interface Windows.Foundation.Collections.IIterable<Windows.Foundation.Collections.IKeyValuePair<HSTRING, Windows.Graphics.Imaging.BitmapTypedValue *> *>;
+        interface Windows.Foundation.Collections.IIterator<Windows.Graphics.Imaging.BitmapCodecInformation *>;
+        interface Windows.Foundation.Collections.IIterable<Windows.Graphics.Imaging.BitmapCodecInformation *>;
+        interface Windows.Foundation.Collections.IMapView<HSTRING, Windows.Graphics.Imaging.BitmapTypedValue *>;
+        interface Windows.Foundation.Collections.IMap<HSTRING, Windows.Graphics.Imaging.BitmapTypedValue *>;
+        interface Windows.Foundation.Collections.IVectorView<Windows.Graphics.Imaging.BitmapCodecInformation *>;
+        interface Windows.Foundation.IAsyncOperation<Windows.Graphics.Imaging.BitmapDecoder *>;
+        interface Windows.Foundation.IAsyncOperation<Windows.Graphics.Imaging.BitmapEncoder *>;
+        interface Windows.Foundation.IAsyncOperation<Windows.Graphics.Imaging.BitmapFrame *>;
+        interface Windows.Foundation.IAsyncOperation<Windows.Graphics.Imaging.BitmapPropertySet *>;
+        interface Windows.Foundation.IAsyncOperation<Windows.Graphics.Imaging.ImageStream *>;
+        interface Windows.Foundation.IAsyncOperation<Windows.Graphics.Imaging.PixelDataProvider *>;
+        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Graphics.Imaging.BitmapDecoder *>;
+        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Graphics.Imaging.BitmapEncoder *>;
+        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Graphics.Imaging.BitmapFrame *>;
+        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Graphics.Imaging.BitmapPropertySet *>;
+        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Graphics.Imaging.ImageStream *>;
+        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Graphics.Imaging.PixelDataProvider *>;
         interface Windows.Foundation.Collections.IIterable<Windows.Graphics.Imaging.BitmapPixelFormat>;
         interface Windows.Foundation.Collections.IIterable<Windows.Graphics.Imaging.SoftwareBitmap *>;
         interface Windows.Foundation.Collections.IIterator<Windows.Graphics.Imaging.BitmapPixelFormat>;
@@ -72,6 +127,23 @@ namespace Windows.Graphics.Imaging {
     };
 
     [contract(Windows.Foundation.UniversalApiContract, 1.0)]
+    enum BitmapFlip
+    {
+        None       = 0,
+        Horizontal = 1,
+        Vertical   = 2,
+    };
+
+    [contract(Windows.Foundation.UniversalApiContract, 1.0)]
+    enum BitmapInterpolationMode
+    {
+        NearestNeighbor = 0,
+        Linear          = 1,
+        Cubic           = 2,
+        Fant            = 3,
+    };
+
+    [contract(Windows.Foundation.UniversalApiContract, 1.0)]
     enum BitmapPixelFormat
     {
         Unknown = 0,
@@ -88,6 +160,63 @@ namespace Windows.Graphics.Imaging {
         P010    = 104,
         [contract(Windows.Foundation.UniversalApiContract, 1.0)]
         Yuy2    = 107,
+    };
+
+    [contract(Windows.Foundation.UniversalApiContract, 1.0)]
+    enum BitmapRotation
+    {
+        None                = 0,
+        Clockwise90Degrees  = 1,
+        Clockwise180Degrees = 2,
+        Clockwise270Degrees = 3,
+    };
+
+    [contract(Windows.Foundation.UniversalApiContract, 1.0)]
+    enum ColorManagementMode
+    {
+        DoNotColorManage  = 0,
+        ColorManageToSRgb = 1,
+    };
+
+    [contract(Windows.Foundation.UniversalApiContract, 1.0)]
+    enum ExifOrientationMode
+    {
+        IgnoreExifOrientation  = 0,
+        RespectExifOrientation = 1,
+    };
+
+    [contract(Windows.Foundation.UniversalApiContract, 1.0)]
+    enum JpegSubsamplingMode
+    {
+        Default  = 0,
+        Y4Cb2Cr0 = 1,
+        Y4Cb2Cr2 = 2,
+        Y4Cb4Cr4 = 3,
+    };
+
+    [contract(Windows.Foundation.UniversalApiContract, 1.0)]
+    enum PngFilterMode
+    {
+        Automatic = 0,
+        None      = 1,
+        Sub       = 2,
+        Up        = 3,
+        Average   = 4,
+        Paeth     = 5,
+        Adaptive  = 6,
+    };
+
+    [contract(Windows.Foundation.UniversalApiContract, 1.0)]
+    enum TiffCompressionMode
+    {
+        Automatic        = 0,
+        None             = 1,
+        Ccitt3           = 2,
+        Ccitt4           = 3,
+        Lzw              = 4,
+        Rle              = 5,
+        Zip              = 6,
+        LzwhDifferencing = 7,
     };
 
     [contract(Windows.Foundation.UniversalApiContract, 1.0)]
@@ -125,6 +254,268 @@ namespace Windows.Graphics.Imaging {
     {
         HRESULT GetPlaneCount([out, retval] INT32 *value);
         HRESULT GetPlaneDescription([in] INT32 index, [out, retval] Windows.Graphics.Imaging.BitmapPlaneDescription *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Graphics.Imaging.BitmapCodecInformation),
+        uuid(400caaf2-c4b0-4392-a3b0-6f6f9ba95cb4)
+    ]
+    interface IBitmapCodecInformation : IInspectable
+    {
+        [propget] HRESULT CodecId([out, retval] GUID *value);
+        [propget] HRESULT FileExtensions([out, retval] Windows.Foundation.Collections.IVectorView<HSTRING> **value);
+        [propget] HRESULT FriendlyName([out, retval] HSTRING *value);
+        [propget] HRESULT MimeTypes([out, retval] Windows.Foundation.Collections.IVectorView<HSTRING> **value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Graphics.Imaging.BitmapDecoder),
+        uuid(acef22ba-1d74-4c91-9dfc-9620745233e6)
+    ]
+    interface IBitmapDecoder : IInspectable
+    {
+        [propget] HRESULT BitmapContainerProperties([out, retval] Windows.Graphics.Imaging.BitmapPropertiesView **value);
+        [propget] HRESULT DecoderInformation([out, retval] Windows.Graphics.Imaging.BitmapCodecInformation **value);
+        [propget] HRESULT FrameCount([out, retval] UINT32 *value);
+        HRESULT GetPreviewAsync([out, retval] Windows.Foundation.IAsyncOperation<Windows.Graphics.Imaging.ImageStream *> **operation);
+        HRESULT GetFrameAsync([in] UINT32 index,
+            [out, retval] Windows.Foundation.IAsyncOperation<Windows.Graphics.Imaging.BitmapFrame *> **operation);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Graphics.Imaging.BitmapDecoder),
+        uuid(438ccb26-bcef-4e95-bad6-23a822e58d01)
+    ]
+    interface IBitmapDecoderStatics : IInspectable
+    {
+        [propget] HRESULT BmpDecoderId([out, retval] GUID *value);
+        [propget] HRESULT JpegDecoderId([out, retval] GUID *value);
+        [propget] HRESULT PngDecoderId([out, retval] GUID *value);
+        [propget] HRESULT TiffDecoderId([out, retval] GUID *value);
+        [propget] HRESULT GifDecoderId([out, retval] GUID *value);
+        [propget] HRESULT JpegXRDecoderId([out, retval] GUID *value);
+        [propget] HRESULT IcoDecoderId([out, retval] GUID *value);
+        HRESULT GetDecoderInformationEnumerator(
+            [out, retval] Windows.Foundation.Collections.IVectorView<Windows.Graphics.Imaging.BitmapCodecInformation *> **value);
+        [overload("CreateAsync")]
+        HRESULT CreateAsync([in] Windows.Storage.Streams.IRandomAccessStream *stream,
+            [out, retval] Windows.Foundation.IAsyncOperation<Windows.Graphics.Imaging.BitmapDecoder *> **operation);
+        [overload("CreateAsync")]
+        HRESULT CreateWithIdAsync([in] GUID id, [in] Windows.Storage.Streams.IRandomAccessStream *stream,
+            [out, retval] Windows.Foundation.IAsyncOperation<Windows.Graphics.Imaging.BitmapDecoder *> **operation);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 7.0),
+        exclusiveto(Windows.Graphics.Imaging.BitmapDecoder),
+        uuid(50ba68ea-99a1-40c4-80d9-aef0dafa6c3f)
+    ]
+    interface IBitmapDecoderStatics2 : IInspectable
+    {
+        [propget] HRESULT HeifDecoderId([out, retval] GUID *value);
+        [propget] HRESULT WebpDecoderId([out, retval] GUID *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Graphics.Imaging.BitmapEncoder),
+        uuid(2bc468e3-e1f8-4b54-95e8-32919551ce62)
+    ]
+    interface IBitmapEncoder : IInspectable
+    {
+        [propget] HRESULT EncoderInformation([out, retval] Windows.Graphics.Imaging.BitmapCodecInformation **value);
+        [propget] HRESULT BitmapProperties([out, retval] Windows.Graphics.Imaging.BitmapProperties **value);
+        [propget] HRESULT BitmapContainerProperties([out, retval] Windows.Graphics.Imaging.BitmapProperties **value);
+        [propget] HRESULT IsThumbnailGenerated([out, retval] boolean *value);
+        [propput] HRESULT IsThumbnailGenerated([in] boolean value);
+        [propget] HRESULT GeneratedThumbnailWidth([out, retval] UINT32 *value);
+        [propput] HRESULT GeneratedThumbnailWidth([in] UINT32 value);
+        [propget] HRESULT GeneratedThumbnailHeight([out, retval] UINT32 *value);
+        [propput] HRESULT GeneratedThumbnailHeight([in] UINT32 value);
+        [propget] HRESULT BitmapTransform([out, retval] Windows.Graphics.Imaging.BitmapTransform **value);
+        HRESULT SetPixelData([in] Windows.Graphics.Imaging.BitmapPixelFormat format,
+            [in] Windows.Graphics.Imaging.BitmapAlphaMode alpha, [in] UINT32 width, [in] UINT32 height,
+            [in] DOUBLE dpi_x, [in] DOUBLE dpi_y, [in] UINT32 size, [in, size_is(size)] BYTE *pixels);
+        [overload("GoToNextFrameAsync")]
+        HRESULT GoToNextFrameAsync([out, retval] Windows.Foundation.IAsyncAction **operation);
+        [overload("GoToNextFrameAsync")]
+        HRESULT GoToNextFrameWithEncodingOptionsAsync(
+            [in] Windows.Foundation.Collections.IIterable<Windows.Foundation.Collections.IKeyValuePair<HSTRING, Windows.Graphics.Imaging.BitmapTypedValue *> *> *options,
+            [out, retval] Windows.Foundation.IAsyncAction **operation);
+        HRESULT FlushAsync([out, retval] Windows.Foundation.IAsyncAction **operation);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Graphics.Imaging.BitmapEncoder),
+        uuid(a74356a7-a4e4-4eb9-8e40-564de7e1ccb2)
+    ]
+    interface IBitmapEncoderStatics : IInspectable
+    {
+        [propget] HRESULT BmpEncoderId([out, retval] GUID *value);
+        [propget] HRESULT JpegEncoderId([out, retval] GUID *value);
+        [propget] HRESULT PngEncoderId([out, retval] GUID *value);
+        [propget] HRESULT TiffEncoderId([out, retval] GUID *value);
+        [propget] HRESULT GifEncoderId([out, retval] GUID *value);
+        [propget] HRESULT JpegXREncoderId([out, retval] GUID *value);
+        HRESULT GetEncoderInformationEnumerator(
+            [out, retval] Windows.Foundation.Collections.IVectorView<Windows.Graphics.Imaging.BitmapCodecInformation *> **value);
+        [overload("CreateAsync")]
+        HRESULT CreateAsync([in] GUID id, [in] Windows.Storage.Streams.IRandomAccessStream *stream,
+            [out, retval] Windows.Foundation.IAsyncOperation<Windows.Graphics.Imaging.BitmapEncoder *> **operation);
+        [overload("CreateAsync")]
+        HRESULT CreateWithEncodingOptionsAsync([in] GUID id, [in] Windows.Storage.Streams.IRandomAccessStream *stream,
+            [in] Windows.Foundation.Collections.IIterable<Windows.Foundation.Collections.IKeyValuePair<HSTRING, Windows.Graphics.Imaging.BitmapTypedValue *> *> *options,
+            [out, retval] Windows.Foundation.IAsyncOperation<Windows.Graphics.Imaging.BitmapEncoder *> **operation);
+        HRESULT CreateForTranscodingAsync([in] Windows.Storage.Streams.IRandomAccessStream *stream,
+            [in] Windows.Graphics.Imaging.BitmapDecoder *decoder,
+            [out, retval] Windows.Foundation.IAsyncOperation<Windows.Graphics.Imaging.BitmapEncoder *> **operation);
+        HRESULT CreateForInPlacePropertyEncodingAsync([in] Windows.Graphics.Imaging.BitmapDecoder *decoder,
+            [out, retval] Windows.Foundation.IAsyncOperation<Windows.Graphics.Imaging.BitmapEncoder *> **operation);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 7.0),
+        exclusiveto(Windows.Graphics.Imaging.BitmapEncoder),
+        uuid(33cbc259-fe31-41b1-b812-086d21e87e16)
+    ]
+    interface IBitmapEncoderStatics2 : IInspectable
+    {
+        [propget] HRESULT HeifEncoderId([out, retval] GUID *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Graphics.Imaging.BitmapEncoder),
+        uuid(686cd241-4330-4c77-ace4-0334968b1768)
+    ]
+    interface IBitmapEncoderWithSoftwareBitmap : IInspectable
+    {
+        HRESULT SetSoftwareBitmap([in] Windows.Graphics.Imaging.SoftwareBitmap *bitmap);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        uuid(72a49a1c-8081-438d-91bc-94ecfc8185c6)
+    ]
+    interface IBitmapFrame : IInspectable
+    {
+        HRESULT GetThumbnailAsync([out, retval] Windows.Foundation.IAsyncOperation<Windows.Graphics.Imaging.ImageStream *> **operation);
+        [propget] HRESULT BitmapProperties([out, retval] Windows.Graphics.Imaging.BitmapPropertiesView **value);
+        [propget] HRESULT BitmapPixelFormat([out, retval] Windows.Graphics.Imaging.BitmapPixelFormat *value);
+        [propget] HRESULT BitmapAlphaMode([out, retval] Windows.Graphics.Imaging.BitmapAlphaMode *value);
+        [propget] HRESULT DpiX([out, retval] DOUBLE *value);
+        [propget] HRESULT DpiY([out, retval] DOUBLE *value);
+        [propget] HRESULT PixelWidth([out, retval] UINT32 *value);
+        [propget] HRESULT PixelHeight([out, retval] UINT32 *value);
+        [propget] HRESULT OrientedPixelWidth([out, retval] UINT32 *value);
+        [propget] HRESULT OrientedPixelHeight([out, retval] UINT32 *value);
+        [overload("GetPixelDataAsync")]
+        HRESULT GetPixelDataAsync([out, retval] Windows.Foundation.IAsyncOperation<Windows.Graphics.Imaging.PixelDataProvider *> **operation);
+        [overload("GetPixelDataAsync")]
+        HRESULT GetPixelDataTransformedAsync([in] Windows.Graphics.Imaging.BitmapPixelFormat format,
+            [in] Windows.Graphics.Imaging.BitmapAlphaMode alpha, [in] Windows.Graphics.Imaging.BitmapTransform *transform,
+            [in] Windows.Graphics.Imaging.ExifOrientationMode orientation, [in] Windows.Graphics.Imaging.ColorManagementMode color,
+            [out, retval] Windows.Foundation.IAsyncOperation<Windows.Graphics.Imaging.PixelDataProvider *> **operation);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        uuid(fe287c9a-420c-4963-87ad-691436e08383)
+    ]
+    interface IBitmapFrameWithSoftwareBitmap : IInspectable
+        requires Windows.Graphics.Imaging.IBitmapFrame
+    {
+        [overload("GetSoftwareBitmapAsync")]
+        HRESULT GetSoftwareBitmapAsync([out, retval] Windows.Foundation.IAsyncOperation<Windows.Graphics.Imaging.SoftwareBitmap *> **operation);
+        [overload("GetSoftwareBitmapAsync")]
+        HRESULT GetSoftwareBitmapConvertedAsync([in] Windows.Graphics.Imaging.BitmapPixelFormat format,
+            [in] Windows.Graphics.Imaging.BitmapAlphaMode alpha,
+            [out, retval] Windows.Foundation.IAsyncOperation<Windows.Graphics.Imaging.SoftwareBitmap *> **operation);
+        [overload("GetSoftwareBitmapAsync")]
+        HRESULT GetSoftwareBitmapTransformedAsync([in] Windows.Graphics.Imaging.BitmapPixelFormat format,
+            [in] Windows.Graphics.Imaging.BitmapAlphaMode alpha, [in] Windows.Graphics.Imaging.BitmapTransform *transform,
+            [in] Windows.Graphics.Imaging.ExifOrientationMode orientation, [in] Windows.Graphics.Imaging.ColorManagementMode color,
+            [out, retval] Windows.Foundation.IAsyncOperation<Windows.Graphics.Imaging.SoftwareBitmap *> **operation);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        uuid(7e0fe87a-3a70-48f8-9c55-196cf5a545f5)
+    ]
+    interface IBitmapPropertiesView : IInspectable
+    {
+        HRESULT GetPropertiesAsync([in] Windows.Foundation.Collections.IIterable<HSTRING> *names,
+            [out, retval] Windows.Foundation.IAsyncOperation<Windows.Graphics.Imaging.BitmapPropertySet *> **operation);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Graphics.Imaging.BitmapProperties),
+        uuid(ea9f4f1b-b505-4450-a4d1-e8ca94529d8d)
+    ]
+    interface IBitmapProperties : IInspectable
+        requires Windows.Graphics.Imaging.IBitmapPropertiesView
+    {
+        HRESULT SetPropertiesAsync(
+            [in] Windows.Foundation.Collections.IIterable<Windows.Foundation.Collections.IKeyValuePair<HSTRING, Windows.Graphics.Imaging.BitmapTypedValue *> *> *values,
+            [out, retval] Windows.Foundation.IAsyncAction **operation);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Graphics.Imaging.BitmapTransform),
+        uuid(ae755344-e268-4d35-adcf-e995d31a8d34)
+    ]
+    interface IBitmapTransform : IInspectable
+    {
+        [propget] HRESULT ScaledWidth([out, retval] UINT32 *value);
+        [propput] HRESULT ScaledWidth([in] UINT32 value);
+        [propget] HRESULT ScaledHeight([out, retval] UINT32 *value);
+        [propput] HRESULT ScaledHeight([in] UINT32 value);
+        [propget] HRESULT InterpolationMode([out, retval] Windows.Graphics.Imaging.BitmapInterpolationMode *value);
+        [propput] HRESULT InterpolationMode([in] Windows.Graphics.Imaging.BitmapInterpolationMode value);
+        [propget] HRESULT Flip([out, retval] Windows.Graphics.Imaging.BitmapFlip *value);
+        [propput] HRESULT Flip([in] Windows.Graphics.Imaging.BitmapFlip value);
+        [propget] HRESULT Rotation([out, retval] Windows.Graphics.Imaging.BitmapRotation *value);
+        [propput] HRESULT Rotation([in] Windows.Graphics.Imaging.BitmapRotation value);
+        [propget] HRESULT Bounds([out, retval] Windows.Graphics.Imaging.BitmapBounds *value);
+        [propput] HRESULT Bounds([in] Windows.Graphics.Imaging.BitmapBounds value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Graphics.Imaging.BitmapTypedValue),
+        uuid(cd8044a9-2443-4000-b0cd-79316c56f589)
+    ]
+    interface IBitmapTypedValue : IInspectable
+    {
+        [propget] HRESULT Value([out, retval] IInspectable **value);
+        [propget] HRESULT Type([out, retval] Windows.Foundation.PropertyType *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Graphics.Imaging.BitmapTypedValue),
+        uuid(92dbb599-ce13-46bb-9545-cb3a3f63eb8b)
+    ]
+    interface IBitmapTypedValueFactory : IInspectable
+    {
+        HRESULT Create([in] IInspectable *value, [in] Windows.Foundation.PropertyType type,
+            [out, retval] Windows.Graphics.Imaging.BitmapTypedValue **result);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Graphics.Imaging.PixelDataProvider),
+        uuid(dd831f25-185c-4595-9fb9-ccbe6ec18a6f)
+    ]
+    interface IPixelDataProvider : IInspectable
+    {
+        HRESULT DetachPixelData([out] UINT32 *size, [out, retval, size_is(, *size)] BYTE **data);
     }
 
     [
@@ -229,6 +620,125 @@ namespace Windows.Graphics.Imaging {
         [default] interface Windows.Graphics.Imaging.IBitmapBuffer;
         interface Windows.Foundation.IMemoryBuffer;
         interface Windows.Foundation.IClosable;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile)
+    ]
+    runtimeclass BitmapCodecInformation
+    {
+        [default] interface Windows.Graphics.Imaging.IBitmapCodecInformation;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile),
+        static(Windows.Graphics.Imaging.IBitmapDecoderStatics, Windows.Foundation.UniversalApiContract, 1.0),
+        static(Windows.Graphics.Imaging.IBitmapDecoderStatics2, Windows.Foundation.UniversalApiContract, 7.0)
+    ]
+    runtimeclass BitmapDecoder
+    {
+        [default] interface Windows.Graphics.Imaging.IBitmapDecoder;
+        interface Windows.Graphics.Imaging.IBitmapFrame;
+        [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Graphics.Imaging.IBitmapFrameWithSoftwareBitmap;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile),
+        static(Windows.Graphics.Imaging.IBitmapEncoderStatics, Windows.Foundation.UniversalApiContract, 1.0),
+        static(Windows.Graphics.Imaging.IBitmapEncoderStatics2, Windows.Foundation.UniversalApiContract, 7.0)
+    ]
+    runtimeclass BitmapEncoder
+    {
+        [default] interface Windows.Graphics.Imaging.IBitmapEncoder;
+        [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Graphics.Imaging.IBitmapEncoderWithSoftwareBitmap;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile)
+    ]
+    runtimeclass BitmapFrame
+    {
+        [default] interface Windows.Graphics.Imaging.IBitmapFrame;
+        [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Graphics.Imaging.IBitmapFrameWithSoftwareBitmap;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile)
+    ]
+    runtimeclass BitmapProperties
+    {
+        [default] interface Windows.Graphics.Imaging.IBitmapProperties;
+        interface Windows.Graphics.Imaging.IBitmapPropertiesView;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile)
+    ]
+    runtimeclass BitmapPropertiesView
+    {
+        [default] interface Windows.Graphics.Imaging.IBitmapPropertiesView;
+    }
+
+    [
+        activatable(Windows.Foundation.UniversalApiContract, 1.0),
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile),
+        threading(both)
+    ]
+    runtimeclass BitmapPropertySet
+    {
+        [default] interface Windows.Foundation.Collections.IMap<HSTRING, Windows.Graphics.Imaging.BitmapTypedValue *>;
+        interface Windows.Foundation.Collections.IIterable<Windows.Foundation.Collections.IKeyValuePair<HSTRING, Windows.Graphics.Imaging.BitmapTypedValue *> *>;
+    }
+
+    [
+        activatable(Windows.Foundation.UniversalApiContract, 1.0),
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile)
+    ]
+    runtimeclass BitmapTransform
+    {
+        [default] interface Windows.Graphics.Imaging.IBitmapTransform;
+    }
+
+    [
+        activatable(Windows.Graphics.Imaging.IBitmapTypedValueFactory, Windows.Foundation.UniversalApiContract, 1.0),
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile),
+        threading(both)
+    ]
+    runtimeclass BitmapTypedValue
+    {
+        [default] interface Windows.Graphics.Imaging.IBitmapTypedValue;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile)
+    ]
+    runtimeclass ImageStream
+    {
+        [default] interface Windows.Storage.Streams.IRandomAccessStreamWithContentType;
+        interface Windows.Storage.Streams.IContentTypeProvider;
+        interface Windows.Storage.Streams.IRandomAccessStream;
+        interface Windows.Storage.Streams.IOutputStream;
+        interface Windows.Foundation.IClosable;
+        interface Windows.Storage.Streams.IInputStream;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile)
+    ]
+    runtimeclass PixelDataProvider
+    {
+        [default] interface Windows.Graphics.Imaging.IPixelDataProvider;
     }
 
     [

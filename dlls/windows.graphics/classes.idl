@@ -30,5 +30,8 @@ namespace Windows.Graphics.Display {
 }
 
 namespace Windows.Graphics.Imaging {
+    runtimeclass BitmapDecoder;
+    runtimeclass BitmapEncoder;
+    runtimeclass BitmapTransform;
     runtimeclass SoftwareBitmap;
 }
