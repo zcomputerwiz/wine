@@ -278,13 +278,20 @@ static struct x_rsync *create_rsync( unsigned int type, struct x_held *held, con
         release_object( rs );
         return NULL;
     }
-    if ((rs->name = malloc( sizeof(bno_prefix) + leaf_len )))
+    if (leaf && (rs->name = malloc( sizeof(bno_prefix) + leaf_len )))  /* (a duplicate has no name) */
     {
         memcpy( rs->name, bno_prefix, sizeof(bno_prefix) );
         memcpy( (char *)rs->name + sizeof(bno_prefix), leaf, leaf_len );
         rs->name_len = sizeof(bno_prefix) + leaf_len;
     }
     return rs;
+}
+
+/* BWO-12, session 0: a stand-in for an event of a session's server, duplicated out of one of its processes (no name;
+ * Set, Reset, Pulse, queries and waits go to the owner, which keeps the state) */
+struct object *x_rsync_from_dup( struct x_held *held )
+{
+    return (struct object *)create_rsync( WEX_X_TYPE_EVENT, held, NULL, 0 );
 }
 
 /* ---- a session's server: the call of a creation or open ---- */
@@ -1253,7 +1260,15 @@ struct object *x_wait_route( struct object **objects, unsigned int count, const 
         struct x_held *held = ((struct x_rsync *)objects[i])->held;
         if (!held || !held->peer) dead = 1;
         else if (!peer) peer = held->peer;
-        else if (peer != held->peer) dead = 1;  /* (one session 0: cannot happen) */
+        else if (peer != held->peer)
+        {
+            /* BWO-12, session 0: stand-ins of two sessions' servers (duplicated events); one wait call goes to one
+             * server. (In a session's server the only peer is session 0: cannot happen.) */
+            static int warned;
+            if (!warned++) fprintf( stderr, "x1: a wait on objects of two sessions' servers is not supported\n" );
+            *error = STATUS_NOT_SUPPORTED;
+            return NULL;
+        }
     }
     /* the same whole wait selected again (the kernel-APC loop, the loop after a user APC): its pending call */
     LIST_FOR_EACH_ENTRY( wc, &pending_wcalls, struct x_wcall, entry )
