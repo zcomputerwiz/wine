@@ -3202,6 +3202,8 @@ static BOOL dcomp_layers_plan(const struct wined3d_dcomp_target_scene *scene, st
 
         while (depth && ends[depth - 1] <= i) --depth;
         memset(plan, 0, sizeof(*plan));
+        /* a leaf with no content draws nothing, whatever its transform or clip: structure only (a XAML tree has many) */
+        if (!frame && layer->subtree_end == i + 1) continue;
         if (layer->m12 != 0.0f || layer->m21 != 0.0f || !(layer->m11 > 0.0f) || !(layer->m22 > 0.0f)
                 || layer->soft_border)
         {
@@ -3227,8 +3229,6 @@ static BOOL dcomp_layers_plan(const struct wined3d_dcomp_target_scene *scene, st
                     || (layer->radius_tl_x && layer->radius_tl_x != r) || (layer->radius_tr_x && layer->radius_tr_x != r)
                     || (layer->radius_bl_x && layer->radius_bl_x != r) || (layer->radius_br_x && layer->radius_br_x != r)))
             {
-                /* a contentless leaf draws nothing, rounded or not */
-                if (layer->subtree_end == i + 1 && !frame) continue;
                 *why = "a rounded clip that is not one circular radius on a leaf";
                 return FALSE;
             }
@@ -3249,7 +3249,8 @@ static BOOL dcomp_layers_plan(const struct wined3d_dcomp_target_scene *scene, st
 
         if (!frame) continue;
         /* retained frames (composition surfaces) are CPU copies, unless the surface's two snapshot frames are a pair
-         * (dxgi, wined3d_dcomp_frame_pair): then the pair is one layer. First slice: one such surface in a scene. */
+         * (dxgi, wined3d_dcomp_frame_pair): then the pair is one layer. Every surface of the scene has its own pair (dxgi keeps
+         * the frames per presenting swap chain, so a surface in two targets has a pair in each). */
         if (!frame->owner)
         {
             struct dcomp_pair *pair = ReadPointerAcquire((void **)&frame->pair);
@@ -3258,14 +3259,6 @@ static BOOL dcomp_layers_plan(const struct wined3d_dcomp_target_scene *scene, st
             {
                 *why = "a retained frame (composition surface) that is not one of a pair";
                 return FALSE;
-            }
-            for (j = 0; j < scene->layer_count; ++j)
-            {
-                if (j != i && scene->layers[j].frame && !scene->layers[j].frame->owner)
-                {
-                    *why = "more than one composition surface";
-                    return FALSE;
-                }
             }
             host = &pair->host;
             tex = frame->gpu_texture;
