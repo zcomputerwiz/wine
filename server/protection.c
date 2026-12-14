@@ -284,7 +284,9 @@ unsigned int protection_for_new_process( struct process *creator, unsigned int f
     fprintf( stderr, "wex-b238-lab: %04x creates a process protected %02x\n", creator->id, byte );
     return STATUS_SUCCESS;
 #else
-    /* no real admission before image policy, wexci and the sandbox are in (C13): B206's refusal stays */
+    /* no real admission before image policy, wexci and the sandbox are in (C13): B206's refusal stays; the level is
+     * decided above only so that its errors match the lab's */
+    (void)byte;
     return STATUS_INVALID_IMAGE_HASH;
 #endif
 }
