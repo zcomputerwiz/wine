@@ -6731,9 +6731,9 @@ static const struct ID3D11Device5Vtbl d3d11_device_vtbl =
 
 /* The private interface {26c5dc23-e49c-4b0a-8f79-e7b1ac804d32} of the device. The compositor of the Windows App SDK (dcompi.dll)
  * asks the device for it and calls it without checking the result. Measured black box on 64-bit Windows 11: the device answers it
- * with an object of its own (not the device); the compositor of Notepad calls slots 3, 6, 7, 8 and 12. Each returns 0 and writes
- * nothing through its arguments (slots 6 to 8 take a resource of the device; slot 12 takes small numbers such as the width of a
- * window); what they change is state of the device and of the resource. Here they do nothing and return S_OK. The other slots are
+ * with an object of its own (not the device); the compositor of Notepad calls slots 3, 6, 7, 8 and 12, and slot 4 at close. Each
+ * returns 0 and writes nothing through its arguments (slots 6 to 8 take a resource of the device; slot 12 takes small numbers such
+ * as the width of a window); what they change is state of the device and of the resource. Here they do nothing and return S_OK. The other slots are
  * not known: calling one raises the stub exception. The argument sizes are not measured on i386, so 32-bit callers do not get the
  * interface. */
 #ifdef __x86_64__
@@ -6775,7 +6775,11 @@ static HRESULT STDMETHODCALLTYPE d3d11_compositor_private_method##n(void *iface,
     FIXME("iface %p, private method " #n ": %p, %p, %p, semi-stub.\n", iface, arg1, arg2, arg3); \
     return S_OK; \
 }
-D3D11_COMPOSITOR_PRIVATE_NOP(3) D3D11_COMPOSITOR_PRIVATE_NOP(8)
+/* Slot 3 (object, 2 more) registers an object of the caller and slot 4 (object, 2 more) unregisters it: dcomp and the Windows App
+ * SDK framework register theirs at start and unregister the same ones at close. On Windows neither slot calls the object (no
+ * AddRef, Release or QueryInterface) or writes through its arguments, both return 0, and slot 4 takes an object that is not
+ * registered and NULL (measured: tests/uwp/alpc/d3d11-slot34-probe.c of WineExplorer). Here nothing is kept. */
+D3D11_COMPOSITOR_PRIVATE_NOP(3) D3D11_COMPOSITOR_PRIVATE_NOP(4) D3D11_COMPOSITOR_PRIVATE_NOP(8)
 D3D11_COMPOSITOR_PRIVATE_NOP(12)
 
 /* Slot 6 (texture, rectangle, 0) begins an update of that rectangle of a texture and slot 7 (texture) ends it: on Windows all
@@ -6819,7 +6823,7 @@ static void STDMETHODCALLTYPE d3d11_compositor_private_unimplemented##n(void) \
     ERR("compositor private method " #n " is not implemented.\n"); \
     RaiseException(0x80000100 /* EXCEPTION_WINE_STUB */, EXCEPTION_NONCONTINUABLE, 2, args); \
 }
-D3D11_COMPOSITOR_PRIVATE_STUB(4)  D3D11_COMPOSITOR_PRIVATE_STUB(5)  D3D11_COMPOSITOR_PRIVATE_STUB(9)  D3D11_COMPOSITOR_PRIVATE_STUB(10)
+D3D11_COMPOSITOR_PRIVATE_STUB(5)  D3D11_COMPOSITOR_PRIVATE_STUB(9)  D3D11_COMPOSITOR_PRIVATE_STUB(10)
 D3D11_COMPOSITOR_PRIVATE_STUB(11) D3D11_COMPOSITOR_PRIVATE_STUB(13) D3D11_COMPOSITOR_PRIVATE_STUB(14) D3D11_COMPOSITOR_PRIVATE_STUB(15)
 D3D11_COMPOSITOR_PRIVATE_STUB(16) D3D11_COMPOSITOR_PRIVATE_STUB(17) D3D11_COMPOSITOR_PRIVATE_STUB(18) D3D11_COMPOSITOR_PRIVATE_STUB(19)
 D3D11_COMPOSITOR_PRIVATE_STUB(20) D3D11_COMPOSITOR_PRIVATE_STUB(21) D3D11_COMPOSITOR_PRIVATE_STUB(22) D3D11_COMPOSITOR_PRIVATE_STUB(23)
@@ -6834,7 +6838,7 @@ static const void * const d3d11_compositor_private_vtbl[] =
     d3d11_compositor_private_AddRef,
     d3d11_compositor_private_Release,
     d3d11_compositor_private_method3,
-    d3d11_compositor_private_unimplemented4,
+    d3d11_compositor_private_method4,
     d3d11_compositor_private_unimplemented5,
     d3d11_compositor_private_method6,
     d3d11_compositor_private_method7,
