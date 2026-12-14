@@ -443,7 +443,10 @@ static BOOL wayland_window_surface_flush(struct window_surface *window_surface, 
         copy_from_window_region = shm_buffer->damage_region;
     }
 
-    if (dwm_alpha && !wws->layered && !shape_bits)  /* a shape zeroes pixels outside it: no opaque claim */
+    /* GDI leaves the alpha of the client pixels at 0 and the compositor blends premultiplied (out = src + dst * (1 - a)),
+     * so the desktop would be added to the client of a DwmAlpha window (BINT-21): the pixels outside the glass margins are
+     * forced opaque below, with or without a shape (a shape zeroes the pixels outside it afterwards) */
+    if (dwm_alpha && !wws->layered)
         dwm_opaque_region = wayland_window_get_dwm_opaque_region(window_surface->hwnd, &surface_rect);
 
     wayland_shm_buffer_copy_data(shm_buffer, color_bits, &surface_rect, copy_from_window_region,
@@ -486,6 +489,13 @@ static BOOL wayland_window_surface_flush(struct window_surface *window_surface, 
     if (shape_bits) wayland_shm_buffer_copy_shape(shm_buffer, rect, shape_info, shape_bits);
 
     NtGdiSetRectRgn(shm_buffer->damage_region, 0, 0, 0, 0);
+
+    /* a shape zeroes pixels outside it: no opaque claim to the compositor */
+    if (shape_bits && dwm_opaque_region)
+    {
+        NtGdiDeleteObjectApp(dwm_opaque_region);
+        dwm_opaque_region = NULL;
+    }
 
     flushed = set_window_surface_contents(window_surface->hwnd, shm_buffer, surface_damage_region, dwm_opaque_region);
     wl_display_flush(process_wayland.wl_display);

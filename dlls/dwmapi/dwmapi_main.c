@@ -309,8 +309,9 @@ static void update_backdrop(HWND hwnd)
         WINE_DWM_BACKDROP_LEFT_PROP, WINE_DWM_BACKDROP_RIGHT_PROP, WINE_DWM_BACKDROP_TOP_PROP, WINE_DWM_BACKDROP_BOTTOM_PROP
     };
     DWORD type = 0, mica = 0, dark = 0;
-    BOOL margins = FALSE, on;
+    BOOL margins = FALSE, on, alpha;
     COLORREF color;
+    DWORD flags;
     int i;
 
     get_attribute_value(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &type);
@@ -318,11 +319,16 @@ static void update_backdrop(HWND hwnd)
     get_attribute_value(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark);
     for (i = 0; i < 4; i++)
         if ((ULONG_PTR)GetPropW(hwnd, margin_props[i]) != 0x10000 && GetPropW(hwnd, margin_props[i])) margins = TRUE;
-    on = (type == 2 || type == 3 || type == 4 || mica) && margins && !GetPropW(hwnd, L"__wine_dwm_alpha");
+    /* with DwmAlpha and materials the compositor draws the material; with DwmAlpha and no materials nothing does (the
+     * bridge asks for no backdrop), so the frame stays transparent over the desktop (BINT-19): the flat colour then fills
+     * the transparent pixels opaquely (flag 0x02000000) */
+    alpha = GetPropW(hwnd, L"__wine_dwm_alpha") != NULL;
+    on = (type == 2 || type == 3 || type == 4 || mica) && margins && (!alpha || !dwm_materials_is_enabled());
     color = dark ? RGB(0x20, 0x20, 0x20) : RGB(0xf3, 0xf3, 0xf3);
-    if (on && (ULONG_PTR)GetPropW(hwnd, WINE_DWM_BACKDROP_PROP) == (0x01000000 | color)) return;
+    flags = alpha ? 0x03000000 : 0x01000000;
+    if (on && (ULONG_PTR)GetPropW(hwnd, WINE_DWM_BACKDROP_PROP) == (flags | color)) return;
     if (!on && !GetPropW(hwnd, WINE_DWM_BACKDROP_PROP)) return;
-    if (on) SetPropW(hwnd, WINE_DWM_BACKDROP_PROP, (HANDLE)(ULONG_PTR)(0x01000000 | color));
+    if (on) SetPropW(hwnd, WINE_DWM_BACKDROP_PROP, (HANDLE)(ULONG_PTR)(flags | color));
     else RemovePropW(hwnd, WINE_DWM_BACKDROP_PROP);
     RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 }
