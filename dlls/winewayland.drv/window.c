@@ -434,6 +434,12 @@ static BOOL is_window_managed(HWND hwnd, UINT swp_flags, BOOL fullscreen)
      * overlays independently. Explorer's Alt+Tab UI must not become a
      * subsurface clipped by a hosted native frame's client hole. */
     if (process_wayland.wex_manager && (ex_style & WS_EX_TOPMOST)) return TRUE;
+    /* With the shell compositor an owned popup stays a toplevel it places above the owner (unmanaged here only means
+     * no activation). As a subsurface of its owner it would share the owner's stack with the owner's other
+     * subsurfaces (WinUI islands, client surfaces), which are all placed directly above the owner on every update,
+     * so an update of the popup or of any of them reorders them: the popup lands under an island placed before it
+     * (Notepad's menu under its status bar, BINT-18). */
+    if (process_wayland.wex_manager && (style & WS_POPUP) && NtUserGetWindowRelative(hwnd, GW_OWNER)) return TRUE;
     /* windows that own popups are managed */
     if (has_owned_popups(hwnd)) return TRUE;
     /* default: not managed */
