@@ -5736,6 +5736,79 @@ static void test_surface_layer(void)
             stats.surface_layers_shown, stats2.surface_layers_shown);
     expect_rendered_color(hwnd, 20, 170, RGB(0, 0, 0xff));
 
+    /* a tree shaped like a XAML island's: most of its layers are empty (structure only), few carry a surface. The empty
+     * ones must not send the scene to the composed route, and every surface of the scene is a layer */
+    {
+        IDCompositionVisual2 *empty[6], *visual4;
+        IDCompositionSurface *surface2;
+        unsigned int k;
+
+        for (k = 0; k < ARRAY_SIZE(empty); ++k) IDCompositionDesktopDevice_CreateVisual(desktop_device, &empty[k]);
+        IDCompositionVisual2_AddVisual(visual, (IDCompositionVisual *)empty[0], FALSE, NULL);
+        IDCompositionVisual2_AddVisual(empty[0], (IDCompositionVisual *)empty[1], FALSE, NULL);
+        IDCompositionVisual2_SetOffsetX(empty[1], 10.0f);
+        IDCompositionVisual2_AddVisual(empty[1], (IDCompositionVisual *)empty[2], FALSE, NULL);
+        for (k = 3; k < ARRAY_SIZE(empty); ++k)
+        {
+            IDCompositionVisual2_SetOffsetY(empty[k], 5.0f * k);
+            IDCompositionVisual2_AddVisual(visual, (IDCompositionVisual *)empty[k], FALSE, NULL);
+        }
+        get_dcomp_stats(swapchain, &stats2);
+        render_surface_color(d3d11_device, surface, 1.0f, 0.0f, 0.0f);
+        commit_and_wait(desktop_device);
+        get_dcomp_stats(swapchain, &stats);
+        ok(stats.cpu_compositions == stats2.cpu_compositions, "Got %I64u CPU compositions with empty layers, expected %I64u.\n",
+                stats.cpu_compositions, stats2.cpu_compositions);
+        ok(stats.surface_layers_shown > stats2.surface_layers_shown, "Got %I64u surface layers with empty layers, expected more than %I64u.\n",
+                stats.surface_layers_shown, stats2.surface_layers_shown);
+
+        /* a second surface in the same scene, under the empty structure */
+        hr = IDCompositionSurfaceFactory_CreateSurface(surface_factory, 100, 100,
+                DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &surface2);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        IDCompositionDesktopDevice_CreateVisual(desktop_device, &visual4);
+        IDCompositionVisual2_SetOffsetX(visual4, 150.0f);
+        IDCompositionVisual2_SetOffsetY(visual4, 150.0f);
+        IDCompositionVisual2_SetContent(visual4, (IUnknown *)surface2);
+        IDCompositionVisual2_AddVisual(empty[2], (IDCompositionVisual *)visual4, FALSE, NULL);
+        for (i = 0; i < 4; ++i)
+        {
+            render_surface_color(d3d11_device, surface2, 1.0f, 1.0f, i & 1 ? 1.0f : 0.0f);
+            render_surface_color(d3d11_device, surface, 0.0f, 0.0f, 1.0f);
+            commit_and_wait(desktop_device);
+        }
+        render_surface_color(d3d11_device, surface2, 1.0f, 1.0f, 0.0f);
+        commit_and_wait(desktop_device);
+        get_dcomp_stats(swapchain, &stats2);
+        render_surface_color(d3d11_device, surface2, 1.0f, 1.0f, 0.0f);
+        render_surface_color(d3d11_device, surface, 0.0f, 0.0f, 1.0f);
+        commit_and_wait(desktop_device);
+        get_dcomp_stats(swapchain, &stats);
+        ok(stats.cpu_compositions == stats2.cpu_compositions, "Got %I64u CPU compositions with two surfaces, expected %I64u.\n",
+                stats.cpu_compositions, stats2.cpu_compositions);
+        ok(stats.surface_layers_shown >= stats2.surface_layers_shown + 2, "Got %I64u surface layers with two surfaces, expected %I64u.\n",
+                stats.surface_layers_shown, stats2.surface_layers_shown + 2);
+        expect_rendered_color(hwnd, 20, 170, RGB(0, 0, 0xff));
+        expect_rendered_color(hwnd, 170, 170, RGB(0xff, 0xff, 0));
+        hold_frame();
+
+        /* one of the two goes away while its layer is shown */
+        IDCompositionVisual2_SetContent(visual4, NULL);
+        IDCompositionSurface_Release(surface2);
+        commit_and_wait(desktop_device);
+        expect_rendered_color(hwnd, 20, 170, RGB(0, 0, 0xff));
+        IDCompositionVisual2_Release(visual4);
+        IDCompositionVisual2_RemoveAllVisuals(visual);
+        for (k = 0; k < ARRAY_SIZE(empty); ++k)
+        {
+            IDCompositionVisual2_RemoveAllVisuals(empty[k]);
+            IDCompositionVisual2_Release(empty[k]);
+        }
+        IDCompositionVisual2_AddVisual(visual, (IDCompositionVisual *)visual2, FALSE, NULL);
+        IDCompositionVisual2_AddVisual(visual, (IDCompositionVisual *)visual3, FALSE, NULL);
+        commit_and_wait(desktop_device);
+    }
+
     /* the surface goes away while its layer is shown: the window shows what is left, and nothing breaks */
     IDCompositionVisual2_SetContent(visual3, NULL);
     IDCompositionSurface_Release(surface);
