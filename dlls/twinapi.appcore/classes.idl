@@ -79,6 +79,9 @@ namespace Windows.System.UserProfile {
 namespace Windows.Web.Http {
     runtimeclass HttpClient;
 }
+namespace Windows.Web.Http.Filters {
+    runtimeclass HttpBaseProtocolFilter;
+}
 namespace Windows.System.Display {
     runtimeclass DisplayRequest;
 }
