@@ -375,16 +375,22 @@ struct wex_x_token_reply
  * stand-in and uses WEX_X_SYNC, WEX_X_WAIT and WEX_X_RELEASE on it, as X1 does for its own events the other way) */
 #define WEX_X_DUP_FILE        1
 #define WEX_X_DUP_EVENT       2
+/* BWO-13: without DUPLICATE_SAME_ACCESS the request carries, after this struct, the description of session 0's caller
+ * (its thread's token if impersonating, else its process's: caller_size bytes) and, when the thread impersonates, of
+ * session 0's process (the destination: the rest of the header's desc_size). A request for more than the source
+ * handle holds is checked against the object's descriptor for both, as duplicate_handle does in one server. */
 struct wex_x_dup_req
 {
     unsigned long long handle;     /* the handle value in the owner's process */
     unsigned int       access;     /* asked for (generic rights mapped by the owner), unless DUPLICATE_SAME_ACCESS */
     unsigned int       options;    /* DUPLICATE_SAME_ACCESS or 0 */
+    unsigned int       caller_size; /* BWO-13: the caller's description's size (0 with DUPLICATE_SAME_ACCESS) */
+    unsigned int       reserved;
 };
 
 struct wex_x_dup_reply
 {
-    unsigned int       granted;    /* the source handle's access, intersected with the request */
+    unsigned int       granted;    /* the source handle's access, or the request (BWO-13: checked if it grows it) */
     unsigned int       type;       /* WEX_X_DUP_* */
     unsigned int       sharing;    /* the file's sharing (information) */
     unsigned int       reserved;

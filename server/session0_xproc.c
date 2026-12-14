@@ -216,13 +216,15 @@ static unsigned int xproc_token( struct object *obj, unsigned int granted, struc
 /* BWO-12: a handle of the process for session 0 (DuplicateHandle with this process as the source and session 0's
  * caller as the destination), by its value in the process's table. The reference must hold PROCESS_DUP_HANDLE
  * (decided at the open for the opener's token: an impersonated client's, BWO-11). The duplicate gets the source
- * handle's access, intersected with the request: never more. A disk file: its descriptor is re-opened with the
+ * handle's access with DUPLICATE_SAME_ACCESS, else the request, checked for more than the source holds (BWO-13). A
+ * disk file (BWO-13's rule follows the event's, inferred: unmeasured on Windows): its descriptor is re-opened with the
  * access that gives (read, write, append, or neither), so session 0 holds nothing the handle did not. An event:
  * the caller makes a reference to it for session 0 with that access, and the event stays here (session 0's
  * stand-in sends Set, Reset, Pulse, queries and waits). Any other type (a directory opened as a file too):
  * STATUS_NOT_SUPPORTED, with a FIXME once per type. */
 static unsigned int xproc_dup( struct object *obj, unsigned int granted, const struct wex_x_dup_req *req,
-                               struct wex_x_dup_reply *reply, int *fd_out, struct object **dup_out )
+                               struct token *caller, struct token *dest, struct wex_x_dup_reply *reply, int *fd_out,
+                               struct object **dup_out )
 {
     static const struct type_descr *warned[32];
     struct process *process = (struct process *)obj;
@@ -249,7 +251,27 @@ static unsigned int xproc_dup( struct object *obj, unsigned int granted, const s
         return status ? status : STATUS_INVALID_HANDLE;
     }
     src_access = get_handle_access( process, handle );
-    access = (req->options & DUPLICATE_SAME_ACCESS) ? src_access : map_obj_access( src, req->access ) & src_access;
+    if (req->options & DUPLICATE_SAME_ACCESS) access = src_access;
+    else
+    {
+        /* BWO-13: as duplicate_handle in one server: the request, not the source handle's access, decides; a request
+         * for more than the source holds is checked against the object's descriptor for the caller and for the
+         * destination (Windows 11 measured for an event: a QUERY-only client handle duplicated with
+         * QUERY_STATE | MODIFY_STATE gives both) */
+        access = map_obj_access( src, req->access ) & (map_obj_access( src, GENERIC_ALL ) | MAXIMUM_ALLOWED);
+        if (access & ~src_access)
+        {
+            clear_error();
+            if (!caller || !check_object_access( caller, src, &access ) ||
+                (dest && !check_object_access( dest, src, &access )))
+            {
+                status = get_error();
+                clear_error();
+                release_object( src );
+                return status ? status : STATUS_ACCESS_DENIED;
+            }
+        }
+    }
     /* an event: this server keeps it, session 0 gets a reference with these rights (the caller makes it) */
     if (src->ops->type == &event_type && !is_x_rsync( src ))
     {
@@ -1456,7 +1478,7 @@ static void pcall_token_done( void *ctx, unsigned int status, const struct wex_x
 
 /* BWO-12: the owner's answer to a duplicate: for a disk file, a file object over the descriptor it sent. The owner is
  * a user's server: what it sends is checked here too (a regular file, opened for no more than the rights given), and
- * the handle's rights are the owner's, never more than were asked for */
+ * the handle's rights are the owner's, never more than were asked for (all the type's with MAXIMUM_ALLOWED, BWO-13) */
 static void pcall_dup_done( void *ctx, unsigned int status, const struct wex_x_header *reply, const void *body,
                             size_t body_size )
 {
@@ -1478,7 +1500,8 @@ static void pcall_dup_done( void *ctx, unsigned int status, const struct wex_x_h
          * never more than were asked for, and only an event's */
         memcpy( &dr, body, sizeof(dr) );
         access = dr.granted & EVENT_ALL_ACCESS;
-        if (!(call->data_size & DUPLICATE_SAME_ACCESS)) access &= map_access( call->access, &event_type.mapping );
+        if (!(call->data_size & DUPLICATE_SAME_ACCESS) && !(call->access & MAXIMUM_ALLOWED))
+            access &= map_access( call->access, &event_type.mapping );
         if (fd != -1 || !event_ref || !peer || event_ref == call->rproc->held->id) status = STATUS_INVALID_PARAMETER;
         else if (!(held = x_held_add( peer, event_ref, access ))) status = STATUS_NO_MEMORY;
         else if (!(rs = x_rsync_from_dup( held )))
@@ -1502,8 +1525,8 @@ static void pcall_dup_done( void *ctx, unsigned int status, const struct wex_x_h
         if (!status)
         {
             memcpy( &dr, body, sizeof(dr) );
-            access = dr.granted;
-            if (!(call->data_size & DUPLICATE_SAME_ACCESS))
+            access = dr.granted & FILE_ALL_ACCESS;
+            if (!(call->data_size & DUPLICATE_SAME_ACCESS) && !(call->access & MAXIMUM_ALLOWED))
                 access &= map_access( call->access, &file_type.mapping );
             mode = fcntl( fd, F_GETFL );
             if (dr.type != WEX_X_DUP_FILE || fstat( fd, &st ) == -1 || !S_ISREG( st.st_mode ) || mode == -1)
@@ -1604,12 +1627,35 @@ DECL_HANDLER(x_process_call)
     if (req->op == WEX_PCALL_DUP)
     {
         struct wex_x_dup_req dup;
+        data_size_t caller_size = 0, dest_size = 0;
+        void *desc = NULL, *dest = NULL, *both = NULL;
 
         dup.handle = req->addr;
         dup.access = req->access;
         dup.options = req->size;
-        status = x_call_fd( rproc->held->peer, WEX_X_DUP, rproc->held->id, &dup, sizeof(dup), NULL, 0, NULL, 0,
-                            pcall_dup_done, call );
+        dup.reserved = 0;
+        status = STATUS_SUCCESS;
+        /* BWO-13: an explicit access may ask for more than the source holds; the owner checks it against the object's
+         * descriptor for the caller (its thread's token if impersonating) and the destination (this process), as
+         * duplicate_handle does, so both are described (the destination only when it differs) */
+        if (!(req->size & DUPLICATE_SAME_ACCESS))
+        {
+            if (!(desc = x_describe_caller( current, &caller_size, &status ))) ;
+            else if (current->token && !(dest = x_describe_token( current->process->token, &dest_size, &status ))) ;
+            else if (!(both = malloc( caller_size + dest_size ))) status = STATUS_NO_MEMORY;
+            else
+            {
+                memcpy( both, desc, caller_size );
+                if (dest_size) memcpy( (char *)both + caller_size, dest, dest_size );
+            }
+        }
+        dup.caller_size = caller_size;
+        if (!status)
+            status = x_call_fd( rproc->held->peer, WEX_X_DUP, rproc->held->id, &dup, sizeof(dup), both,
+                                both ? caller_size + dest_size : 0, NULL, 0, pcall_dup_done, call );
+        free( both );
+        free( dest );
+        free( desc );
     }
     else if (req->op == WEX_PCALL_READ)
     {
