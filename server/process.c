@@ -1590,7 +1590,7 @@ DECL_HANDLER(new_process)
     const obj_handle_t *job_handles = NULL;
     unsigned int i, job_handle_count, status;
     struct job *job;
-    int isolate = 0, dialog = 0;
+    int isolate = 0, dialog = 0, pp_job_check;
     struct object *dialog_objs[4] = { NULL };
     char *wex_env = NULL;
     data_size_t wex_env_size = 0;
@@ -1879,11 +1879,15 @@ DECL_HANDLER(new_process)
             process->cmdlinelen = info->data->cmdline_len;
     }
 
-    /* B238: a protected process joins a job only if its creator could assign it, that is, may hold
-     * PROCESS_SET_QUOTA | PROCESS_TERMINATE on it (section 2, "Jobs"). An explicit job list fails with 5; so does
-     * an inherited job that would keep the process (D2: asking for a protected level must not leave a job that
-     * forbids breakaway). Where breakaway lets the process leave the chain anyway, nothing is joined. */
-    if (protection && job_handle_count &&
+    /* B238: job membership at creation does not depend on protection: an explicit job list and an inherited job
+     * that would keep the process are joined whatever the creator may hold on the new process (BWO-8; the
+     * creator's own job assignment later, by handle, is limited by the creation clamp instead). The one refusal,
+     * inferred (the exact Windows condition is unconfirmed): a protected creator that does not dominate the new
+     * protected process may not place it in a job, judged as an open by that creator for
+     * PROCESS_SET_QUOTA | PROCESS_TERMINATE; it fails with 5. Where breakaway lets the process leave the chain
+     * anyway, nothing is joined. */
+    pp_job_check = protection && current->process->protection;
+    if (pp_job_check && job_handle_count &&
         !protection_permits( &process->obj, PROCESS_SET_QUOTA | PROCESS_TERMINATE, current->process ))
         goto done;
     job = isolate ? NULL : parent->job;
@@ -1897,7 +1901,7 @@ DECL_HANDLER(new_process)
     }
     if (job)
     {
-        if (protection &&
+        if (pp_job_check &&
             !protection_permits( &process->obj, PROCESS_SET_QUOTA | PROCESS_TERMINATE, current->process ))
             goto done;
         add_job_process( job, process );
