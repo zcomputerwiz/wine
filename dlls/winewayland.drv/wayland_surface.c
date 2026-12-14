@@ -26,7 +26,10 @@
 
 #include <assert.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
+
+#include "ntstatus.h"
 
 #include "waylanddrv.h"
 #include "wexwayland.h"
@@ -484,6 +487,10 @@ void wayland_surface_destroy(struct wayland_surface *surface)
         surface->wp_viewport = NULL;
     }
 
+    free(surface->sub_stack);
+    surface->sub_stack = NULL;
+    surface->sub_stack_count = 0;
+
     if (surface->wl_surface)
     {
         wayland_layers_detach(surface->wl_surface);
@@ -629,6 +636,7 @@ void wayland_surface_make_subsurface(struct wayland_surface *surface,
 
     surface->role = WAYLAND_SURFACE_ROLE_SUBSURFACE;
     surface->owner_hwnd = owner->hwnd;
+    owner->sub_stack_count = 0;   /* a new subsurface starts on top: place the stack again */
 
     /* Present contents independently of the owner surface. */
     wl_subsurface_set_desync(surface->wl_subsurface);
@@ -923,6 +931,133 @@ static void wayland_surface_reconfigure_size(struct wayland_surface *surface,
         wp_viewport_set_destination(surface->wp_viewport, -1, -1);
 }
 
+struct subsurface_stack
+{
+    HWND toplevel;
+    struct wayland_subsurface_entry *entries;
+    UINT count, size;
+};
+
+static void subsurface_stack_add(struct subsurface_stack *stack, struct wl_surface *wl_surface,
+                                 struct wl_subsurface *wl_subsurface)
+{
+    if (stack->count == stack->size)
+    {
+        UINT size = stack->size ? stack->size * 2 : 8;
+        struct wayland_subsurface_entry *entries = realloc(stack->entries, size * sizeof(*entries));
+        if (!entries) return;
+        stack->entries = entries;
+        stack->size = size;
+    }
+    stack->entries[stack->count].wl_surface = wl_surface;
+    stack->entries[stack->count].wl_subsurface = wl_subsurface;
+    stack->count++;
+}
+
+/* the window at first and the windows below it with the same parent, topmost first, ending with HWND_BOTTOM */
+static HWND *list_siblings_from(HWND first)
+{
+    ULONG count = 32;
+    NTSTATUS status;
+    HWND *list;
+
+    for (;;)
+    {
+        if (!(list = malloc(count * sizeof(*list)))) return NULL;
+        status = NtUserBuildHwndList(0, first, FALSE, TRUE, 0, count, list, &count);
+        if (!status) return list;
+        free(list);
+        if (status != STATUS_BUFFER_TOO_SMALL) return NULL;
+    }
+}
+
+static void subsurface_stack_add_client(struct subsurface_stack *stack, HWND hwnd)
+{
+    struct wayland_win_data *data;
+    struct wayland_client_surface *client;
+
+    if (!(data = wayland_win_data_get(hwnd))) return;
+    if ((client = data->client_surface) && client->wl_subsurface && client->toplevel == stack->toplevel)
+        subsurface_stack_add(stack, client->wl_surface, client->wl_subsurface);
+    wayland_win_data_release(data);
+}
+
+/* the client surfaces of the descendants of parent in Win32 paint order: a window, then its own children, above the
+ * sibling below it */
+static void subsurface_stack_add_children(struct subsurface_stack *stack, HWND parent)
+{
+    HWND first, *list;
+    UINT i, count;
+
+    if (!(first = NtUserGetWindowRelative(parent, GW_CHILD))) return;
+    if (!(list = list_siblings_from(first))) return;
+    for (count = 0; list[count] != HWND_BOTTOM; count++) {}
+    for (i = count; i; i--)
+    {
+        subsurface_stack_add_client(stack, list[i - 1]);
+        subsurface_stack_add_children(stack, list[i - 1]);
+    }
+    free(list);
+}
+
+/**********************************************************************
+ *          wayland_surface_restack_subsurfaces
+ *
+ * Orders the subsurfaces of a toplevel surface as Win32 stacks the windows they show: the toplevel's own client
+ * surface, then its child windows' client surfaces in the child windows' z-order (a window below its own children,
+ * above the sibling below it), then the owned popups that are subsurfaces of it in the top-level z-order. Each one is
+ * placed above the previous one. The compositor is asked only when the order or the set of subsurfaces differs from
+ * what it was last asked for: a subsurface placed directly above its parent on every update (as every one used to be)
+ * ends up below any sibling that was placed before it, whatever the Win32 order.
+ */
+void wayland_surface_restack_subsurfaces(struct wayland_surface *surface)
+{
+    struct subsurface_stack stack = {.toplevel = surface->hwnd};
+    struct wl_surface *prev;
+    HWND *list;
+    UINT i, count;
+
+    subsurface_stack_add_client(&stack, surface->hwnd);
+    subsurface_stack_add_children(&stack, surface->hwnd);
+
+    if ((list = list_siblings_from(NtUserGetWindowRelative(NtUserGetDesktopWindow(), GW_CHILD))))
+    {
+        for (count = 0; list[count] != HWND_BOTTOM; count++) {}
+        for (i = count; i; i--)
+        {
+            struct wayland_win_data *data;
+            struct wayland_surface *popup;
+
+            if (list[i - 1] == surface->hwnd || NtUserGetWindowRelative(list[i - 1], GW_OWNER) != surface->hwnd) continue;
+            if (!(data = wayland_win_data_get(list[i - 1]))) continue;
+            if ((popup = data->wayland_surface) && popup->role == WAYLAND_SURFACE_ROLE_SUBSURFACE &&
+                popup->wl_subsurface && popup->owner_hwnd == surface->hwnd)
+                subsurface_stack_add(&stack, popup->wl_surface, popup->wl_subsurface);
+            wayland_win_data_release(data);
+        }
+        free(list);
+    }
+
+    if (stack.count == surface->sub_stack_count &&
+        (!stack.count || !memcmp(stack.entries, surface->sub_stack, stack.count * sizeof(*stack.entries))))
+    {
+        free(stack.entries);
+        return;
+    }
+
+    TRACE("hwnd=%p %u subsurfaces\n", surface->hwnd, stack.count);
+    for (i = 0; i < stack.count; i++) TRACE("  %u: %p\n", i, stack.entries[i].wl_surface);
+    prev = surface->wl_surface;
+    for (i = 0; i < stack.count; i++)
+    {
+        wl_subsurface_place_above(stack.entries[i].wl_subsurface, prev);
+        prev = stack.entries[i].wl_surface;
+    }
+    free(surface->sub_stack);
+    surface->sub_stack = stack.entries;
+    surface->sub_stack_count = stack.count;
+}
+
 /**********************************************************************
  *          wayland_surface_reconfigure_client
  *
@@ -942,7 +1077,7 @@ static void wayland_surface_reconfigure_client(struct wayland_surface *surface,
     if (client->wl_subsurface)
     {
         wl_subsurface_set_position(client->wl_subsurface, rect.left, rect.top);
-        wl_subsurface_place_above(client->wl_subsurface, surface->wl_surface);
+        wayland_surface_restack_subsurfaces(surface);
     }
 
     if (rect.left != rect.right && rect.top != rect.bottom)
@@ -1019,10 +1154,7 @@ static void wayland_surface_reconfigure_subsurface(struct wayland_surface *surfa
         TRACE("hwnd=%p rect=%s\n", surface->hwnd, wine_dbgstr_rect(&rect));
 
         wl_subsurface_set_position(surface->wl_subsurface, rect.left, rect.top);
-        if (owner_data->client_surface && owner_data->client_surface->wl_subsurface)
-            wl_subsurface_place_above(surface->wl_subsurface, owner_data->client_surface->wl_surface);
-        else
-            wl_subsurface_place_above(surface->wl_subsurface, owner_surface->wl_surface);
+        wayland_surface_restack_subsurfaces(owner_surface);
         wl_surface_commit(owner_surface->wl_surface);
 
         memset(&surface->processing, 0, sizeof(surface->processing));
@@ -1688,6 +1820,7 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
                                             surface->wl_surface);
         if (!client->wl_subsurface) goto done;
         client->had_subsurface = TRUE;
+        surface->sub_stack_count = 0;   /* a new subsurface starts on top: place the stack again */
 
         /* Present contents independently of the parent surface. */
         wl_subsurface_set_desync(client->wl_subsurface);
@@ -1698,6 +1831,7 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
     wayland_surface_reconfigure_client(surface, client, rect);
     /* Commit to apply subsurface positioning. */
     wl_surface_commit(surface->wl_surface);
+    wl_display_flush(process_wayland.wl_display);
 
 done:
     wayland_win_data_release(toplevel_data);

@@ -299,6 +299,12 @@ struct wayland_shm_buffer
     HRGN damage_region;
 };
 
+struct wayland_subsurface_entry
+{
+    struct wl_surface *wl_surface;
+    struct wl_subsurface *wl_subsurface;
+};
+
 struct wayland_surface
 {
     HWND hwnd;
@@ -327,6 +333,10 @@ struct wayland_surface
     };
     struct wp_alpha_modifier_surface_v1 *wp_alpha_modifier_surface_v1;
     struct xx_zone_item_v1 *zone_item;
+    /* the subsurfaces of this surface (client surfaces of its child windows, owned popups) in the order last asked of the
+     * compositor, bottom first (wayland_surface_restack_subsurfaces) */
+    struct wayland_subsurface_entry *sub_stack;
+    UINT sub_stack_count;
     RECT zone_frame;
     POINT window_geometry_offset;
     /* a toplevel's scale follows the output it is on by Windows' rule (wayland_output_scale_for_rect), not the
@@ -453,6 +463,7 @@ UINT wayland_output_scale_for_rect(const RECT *rect, BOOL rechoose, uint32_t *ou
 void wayland_surface_update_scale(HWND hwnd);
 void wayland_surfaces_choose_scale(void);
 void wayland_client_surface_attach(struct wayland_client_surface *client, HWND toplevel, const RECT *rect);
+void wayland_surface_restack_subsurfaces(struct wayland_surface *surface);
 void wayland_surface_ensure_contents(struct wayland_surface *surface);
 void wayland_surface_set_title(struct wayland_surface *surface, LPCWSTR title);
 void wayland_surface_assign_icon(struct wayland_surface *surface);
