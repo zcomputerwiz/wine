@@ -3005,7 +3005,12 @@ struct wined3d_dcomp_stats
     /* GPU scene route (D-GPU 1a): scenes it turned down, and the reason for the last one (WINED3D_DCOMP_GPU_*) */
     UINT64 gpu_scene_fallbacks;
     UINT32 gpu_scene_reason, reserved;
+    /* WINE_EXPERIMENTAL=dcomplayers: scenes shown as compositor layers (no composition, no readback), the layers
+     * they held, and composition surface frames shown as layers. Not part of the first 96 bytes: a caller that asks
+     * for 96 gets only those. */
+    UINT64 layer_scenes, layers_shown, surface_layers_shown;
 };
+#define WINED3D_DCOMP_STATS_V1_SIZE 96
 #define WINED3D_DCOMP_GPU_OK        0
 #define WINED3D_DCOMP_GPU_DISABLED  1   /* WINE_DCOMP_GPU=0 */
 #define WINED3D_DCOMP_GPU_RENDERER  2   /* not GL, or no GLSL 1.30 */
@@ -3032,6 +3037,9 @@ struct wined3d_dcomp_frame * __cdecl wined3d_dcomp_frame_create_from_texture(str
         struct wined3d_texture *texture, struct wined3d_dcomp_frame *reuse);
 /* Whether only the caller's reference holds the frame (no scene shows or prepares it). */
 BOOL __cdecl wined3d_dcomp_frame_is_free(struct wined3d_dcomp_frame *frame);
+/* WINE_EXPERIMENTAL=dcomplayers: the two frames of one composition surface (a ring) become one compositor layer.
+ * Idempotent; frames that cannot be a pair stay composed. Releasing either frame unpairs the other. */
+void __cdecl wined3d_dcomp_frame_pair(struct wined3d_dcomp_frame *first, struct wined3d_dcomp_frame *second);
 void __cdecl wined3d_dcomp_frame_addref(struct wined3d_dcomp_frame *frame);
 void __cdecl wined3d_dcomp_frame_release(struct wined3d_dcomp_frame *frame);
 
