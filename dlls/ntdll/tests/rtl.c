@@ -5928,6 +5928,162 @@ static void test_appdefaults_version(void)
     DeleteFileA( copy );
 }
 
+static void set_correlation_vector( CORRELATION_VECTOR *cv, CHAR version, const char *vector )
+{
+    memset( cv, 0, sizeof(*cv) );
+    cv->Version = version;
+    strcpy( cv->Vector, vector );
+}
+
+static void test_correlation_vector(void)
+{
+    static const GUID guid = {0x01234567, 0x89ab, 0xcdef, {0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef}};
+    static const GUID guid_ff = {0xffffffff, 0xffff, 0xffff, {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}};
+    static const char v1[] = "Z0UjAauJ780BI0Vn", v2[] = "Z0UjAauJ780BI0VniavN7w";
+    static const struct
+    {
+        CHAR version;
+        const char *vector;
+        NTSTATUS status;
+    }
+    tests[] =
+    {
+        {1, "ASNFZ4mrze8BI0Vn.0", STATUS_SUCCESS},
+        {1, "ASNFZ4mrze8BI0Vn.0.1", STATUS_SUCCESS},
+        {1, "+/NFZ4mrze8BI0Vn.01", STATUS_SUCCESS},
+        {1, "ASNFZ4mrze8BI0Vn.0999999999", STATUS_SUCCESS},
+        {1, "ASNFZ4mrze8BI0Vn.2147483647", STATUS_SUCCESS},
+        {1, "ASNFZ4mrze8BI0Vn", STATUS_INVALID_PARAMETER},
+        {1, "ASNFZ4mrze8BI0V.0", STATUS_INVALID_PARAMETER},
+        {1, "ASNF_4mrze8BI0Vn.0", STATUS_INVALID_PARAMETER},
+        {1, "ASNFZ4mrze8BI0Vn.x", STATUS_INVALID_PARAMETER},
+        {1, "ASNFZ4mrze8BI0Vn..0", STATUS_INVALID_PARAMETER},
+        {1, "ASNFZ4mrze8BI0Vn.0.", STATUS_INVALID_PARAMETER},
+        {1, "ASNFZ4mrze8BI0Vn.-1", STATUS_INVALID_PARAMETER},
+        {1, "ASNFZ4mrze8BI0Vn.2147483648", STATUS_INVALID_PARAMETER},
+        {1, "ASNFZ4mrze8BI0Vn.00999999999", STATUS_INVALID_PARAMETER},
+        {1, "ASNFZ4mrze8BI0Vn.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0", STATUS_SUCCESS},
+        {1, "Z0UjAavNie8BI0VniavN7w.0", STATUS_INVALID_PARAMETER},
+        {2, "Z0UjAavNie8BI0VniavN7x.0.5", STATUS_SUCCESS},
+        {2, "Z0UjAavNie8BI0VniavN7w.0!", STATUS_INVALID_PARAMETER},
+        {2, "ASNFZ4mrze8BI0Vn.0", STATUS_INVALID_PARAMETER},
+        {2, "Z0UjAavNie8BI0VniavN7w.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.1",
+         STATUS_SUCCESS},
+        {2, "Z0UjAavNie8BI0VniavN7w.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.10",
+         STATUS_INVALID_PARAMETER},
+        {0, "ASNFZ4mrze8BI0Vn.0", STATUS_INVALID_PARAMETER},
+        {3, "ASNFZ4mrze8BI0Vn.0", STATUS_INVALID_PARAMETER},
+    };
+    NTSTATUS (WINAPI *pRtlInitializeCorrelationVector)(CORRELATION_VECTOR *, int, const GUID *);
+    NTSTATUS (WINAPI *pRtlIncrementCorrelationVector)(CORRELATION_VECTOR *);
+    NTSTATUS (WINAPI *pRtlExtendCorrelationVector)(CORRELATION_VECTOR *);
+    NTSTATUS (WINAPI *pRtlValidateCorrelationVector)(CORRELATION_VECTOR *);
+    CORRELATION_VECTOR cv;
+    char expect[RTL_CORRELATION_VECTOR_STRING_LENGTH];
+    NTSTATUS status;
+    unsigned int i;
+    int version;
+
+    pRtlInitializeCorrelationVector = (void *)GetProcAddress( hntdll, "RtlInitializeCorrelationVector" );
+    pRtlIncrementCorrelationVector = (void *)GetProcAddress( hntdll, "RtlIncrementCorrelationVector" );
+    pRtlExtendCorrelationVector = (void *)GetProcAddress( hntdll, "RtlExtendCorrelationVector" );
+    pRtlValidateCorrelationVector = (void *)GetProcAddress( hntdll, "RtlValidateCorrelationVector" );
+    if (!pRtlInitializeCorrelationVector)
+    {
+        win_skip( "correlation vectors are not supported.\n" );
+        return;
+    }
+
+    for (version = 0; version <= 3; version++)
+    {
+        memset( &cv, 0xcc, sizeof(cv) );
+        status = pRtlInitializeCorrelationVector( &cv, version, &guid );
+        if (version == 1 || version == 2)
+        {
+            ok( !status, "version %d: got %#lx.\n", version, status );
+            ok( cv.Version == version, "version %d: got version %d.\n", version, cv.Version );
+            sprintf( expect, "%s.0", version == 1 ? v1 : v2 );
+            ok( !strcmp( cv.Vector, expect ), "version %d: got %s.\n", version, debugstr_a(cv.Vector) );
+        }
+        else
+        {
+            ok( status == STATUS_INVALID_PARAMETER, "version %d: got %#lx.\n", version, status );
+            ok( cv.Version == (CHAR)0xcc, "version %d: got version %d.\n", version, cv.Version );
+        }
+    }
+    status = pRtlInitializeCorrelationVector( &cv, 2, &guid_ff );
+    ok( !status, "got %#lx.\n", status );
+    ok( !strcmp( cv.Vector, "/////////////////////w.0" ), "got %s.\n", debugstr_a(cv.Vector) );
+    status = pRtlInitializeCorrelationVector( &cv, 1, &guid_ff );
+    ok( !status, "got %#lx.\n", status );
+    ok( !strcmp( cv.Vector, "////////////////.0" ), "got %s.\n", debugstr_a(cv.Vector) );
+    memset( &cv, 0xcc, sizeof(cv) );
+    status = pRtlInitializeCorrelationVector( &cv, 2, NULL );
+    ok( status == STATUS_INVALID_PARAMETER, "got %#lx.\n", status );
+    ok( cv.Version == (CHAR)0xcc, "got version %d.\n", cv.Version );
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        set_correlation_vector( &cv, tests[i].version, tests[i].vector );
+        status = pRtlValidateCorrelationVector( &cv );
+        ok( status == tests[i].status, "%u: got %#lx.\n", i, status );
+    }
+    status = pRtlValidateCorrelationVector( NULL );
+    ok( status == STATUS_INVALID_PARAMETER, "got %#lx.\n", status );
+
+    /* Increment and Extend stay below the version's length; Increment validates first, Extend does not */
+    pRtlInitializeCorrelationVector( &cv, 1, &guid );
+    status = pRtlIncrementCorrelationVector( &cv );
+    ok( !status, "got %#lx.\n", status );
+    status = pRtlExtendCorrelationVector( &cv );
+    ok( !status, "got %#lx.\n", status );
+    ok( !strcmp( cv.Vector, "Z0UjAauJ780BI0Vn.1.0" ), "got %s.\n", debugstr_a(cv.Vector) );
+    for (i = 0; i < 12; i++) pRtlIncrementCorrelationVector( &cv );
+    ok( !strcmp( cv.Vector, "Z0UjAauJ780BI0Vn.1.12" ), "got %s.\n", debugstr_a(cv.Vector) );
+    while (!(status = pRtlExtendCorrelationVector( &cv )));
+    ok( status == STATUS_BUFFER_OVERFLOW, "got %#lx.\n", status );
+    ok( strlen( cv.Vector ) == RTL_CORRELATION_VECTOR_V1_LENGTH - 1, "got length %Iu.\n", strlen( cv.Vector ) );
+    for (i = 0; i < 9; i++)
+    {
+        status = pRtlIncrementCorrelationVector( &cv );
+        ok( !status, "%u: got %#lx.\n", i, status );
+    }
+    status = pRtlIncrementCorrelationVector( &cv );
+    ok( status == STATUS_BUFFER_OVERFLOW, "got %#lx.\n", status );
+    ok( cv.Vector[strlen( cv.Vector ) - 1] == '9', "got %s.\n", debugstr_a(cv.Vector) );
+
+    pRtlInitializeCorrelationVector( &cv, 2, &guid );
+    while (!(status = pRtlExtendCorrelationVector( &cv )));
+    ok( status == STATUS_BUFFER_OVERFLOW, "got %#lx.\n", status );
+    ok( strlen( cv.Vector ) == RTL_CORRELATION_VECTOR_V2_LENGTH - 2, "got length %Iu.\n", strlen( cv.Vector ) );
+    pRtlInitializeCorrelationVector( &cv, 2, &guid );
+    pRtlExtendCorrelationVector( &cv );
+    for (i = 0; i < 12; i++) pRtlIncrementCorrelationVector( &cv );
+    while (!(status = pRtlExtendCorrelationVector( &cv )));
+    ok( status == STATUS_BUFFER_OVERFLOW, "got %#lx.\n", status );
+    ok( strlen( cv.Vector ) == RTL_CORRELATION_VECTOR_V2_LENGTH - 1, "got length %Iu.\n", strlen( cv.Vector ) );
+
+    set_correlation_vector( &cv, 2, "Z0UjAavNie8BI0VniavN7w.007" );
+    status = pRtlIncrementCorrelationVector( &cv );
+    ok( !status, "got %#lx.\n", status );
+    ok( !strcmp( cv.Vector, "Z0UjAavNie8BI0VniavN7w.8" ), "got %s.\n", debugstr_a(cv.Vector) );
+    set_correlation_vector( &cv, 2, "Z0UjAavNie8BI0VniavN7w.2147483647" );
+    status = pRtlIncrementCorrelationVector( &cv );
+    ok( !status, "got %#lx.\n", status );
+    ok( !strcmp( cv.Vector, "Z0UjAavNie8BI0VniavN7w.-2147483648" ), "got %s.\n", debugstr_a(cv.Vector) );
+    status = pRtlIncrementCorrelationVector( &cv );
+    ok( status == STATUS_INVALID_PARAMETER, "got %#lx.\n", status );
+    set_correlation_vector( &cv, 2, "bad" );
+    status = pRtlIncrementCorrelationVector( &cv );
+    ok( status == STATUS_INVALID_PARAMETER, "got %#lx.\n", status );
+    status = pRtlExtendCorrelationVector( &cv );
+    ok( !status, "got %#lx.\n", status );
+    ok( !strcmp( cv.Vector, "bad.0" ), "got %s.\n", debugstr_a(cv.Vector) );
+    set_correlation_vector( &cv, 5, "Z0UjAavNie8BI0VniavN7w.1" );
+    status = pRtlExtendCorrelationVector( &cv );
+    ok( status == STATUS_BUFFER_OVERFLOW, "got %#lx.\n", status );
+}
+
 START_TEST(rtl)
 {
     char **argv;
@@ -6015,4 +6171,5 @@ START_TEST(rtl)
     test_RtlCreateServiceSid();
     test_RtlDeriveCapabilitySidsFromName();
     test_pointer_encoding();
+    test_correlation_vector();
 }

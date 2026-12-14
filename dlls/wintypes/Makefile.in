@@ -1,6 +1,6 @@
 MODULE    = wintypes.dll
 IMPORTLIB = wintypes
-IMPORTS   = combase kernelbase bcrypt
+IMPORTS   = combase kernelbase bcrypt rpcrt4 uuid
 
 SOURCES = \
 	buffer.c \
@@ -12,4 +12,7 @@ SOURCES = \
 	map.c \
 	propertyset.c \
 	storage.c \
-	wintypes_private.idl
+	wintypes_private.idl \
+	wintypes_proxy.idl
+
+dlldata_EXTRADEFS = -DENTRY_PREFIX=WINTYPES_ -DWINE_REGISTER_DLL -DPROXY_DELEGATION -DPROXY_CLSID=CLSID_PSFactoryBuffer

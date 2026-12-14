@@ -1815,10 +1815,13 @@ static struct property_value_statics property_value_statics =
     1
 };
 
+extern HRESULT WINAPI WINTYPES_DllGetClassObject(REFCLSID clsid, REFIID riid, void **out);
+
 HRESULT WINAPI DllGetClassObject(REFCLSID clsid, REFIID riid, void **out)
 {
-    FIXME("clsid %s, riid %s, out %p stub!\n", debugstr_guid(clsid), debugstr_guid(riid), out);
-    return CLASS_E_CLASSNOTAVAILABLE;
+    TRACE("clsid %s, riid %s, out %p.\n", debugstr_guid(clsid), debugstr_guid(riid), out);
+    /* the proxy/stub factory of wintypes_proxy.idl */
+    return WINTYPES_DllGetClassObject(clsid, riid, out);
 }
 
 HRESULT WINAPI DllGetActivationFactory(HSTRING classid, IActivationFactory **factory)

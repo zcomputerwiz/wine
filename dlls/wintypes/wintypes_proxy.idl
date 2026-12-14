@@ -1,0 +1,68 @@
+/*
+ * Proxies and stubs for Windows Runtime interfaces that wintypes.dll registers
+ *
+ * Copyright 2026 WineExplorer contributors
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program; if not, see <https://www.gnu.org/licenses/>.
+ */
+
+/* Windows registers marshalers for the common Windows.Foundation instantiations, so a non-agile delegate of
+ * these types can be put in an agile reference (C++/WinRT's event sources do that) and called from another
+ * apartment. Instantiations whose methods pass arrays (IVector<T>.GetMany, ReplaceAll and the like) are left
+ * out until their IDL carries the array sizes. */
+
+#pragma makedep ident
+#pragma makedep proxy
+#pragma makedep register
+#pragma winrt ns_prefix
+
+import "windows.foundation.idl";
+
+/* IInspectable and IVectorChangedEventArgs come from imported files, which get no proxies here; these
+ * declarations have the same IIDs and methods. */
+[
+    object,
+    uuid(af86e2e0-b12d-4c6a-9c5a-d7aa65101e90),
+    pointer_default(unique)
+]
+interface IInspectable_wintypes_proxy : IUnknown
+{
+    HRESULT GetIids([out] ULONG *count, [out, size_is(,*count)] IID **iids);
+    HRESULT GetRuntimeClassName([out] HSTRING *name);
+    HRESULT GetTrustLevel([out] TrustLevel *level);
+}
+
+[
+    object,
+    uuid(575933df-34fe-4480-af15-07691f3d5d9b),
+    pointer_default(unique)
+]
+interface IVectorChangedEventArgs_wintypes_proxy : IInspectable
+{
+    [propget] HRESULT CollectionChange([out, retval] Windows.Foundation.Collections.CollectionChange *value);
+    [propget] HRESULT Index([out, retval] UINT32 *value);
+}
+
+namespace Windows.Foundation.Collections {
+    declare {
+        interface Windows.Foundation.Collections.VectorChangedEventHandler<IInspectable *>;
+        interface Windows.Foundation.Collections.IObservableVector<IInspectable *>;
+    }
+}
+
+[
+    threading(both),
+    uuid(dc1adf60-254f-4f68-8210-ebf2798e1cd1)
+]
+coclass PSFactoryBuffer { interface IPSFactoryBuffer; }

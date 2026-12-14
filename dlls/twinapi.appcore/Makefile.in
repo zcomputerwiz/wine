@@ -30,6 +30,7 @@ SOURCES = \
 	display_request.c \
 	hstring_vector.c \
 	http_client.c \
+	http_filter.c \
 	htmlformathelper.c \
 	jumplist.c \
 	jumplist_vector.c \

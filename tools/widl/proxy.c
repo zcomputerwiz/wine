@@ -195,14 +195,14 @@ static void gen_proxy(type_t *iface, const var_t *func, int idx,
   {
       if (!is_callas( func->attrs )) return;
       write_type_decl_left(proxy, &retval->declspec);
-      print_proxy( " %s %s_%s_Proxy(\n", callconv, iface->name, get_name(func));
-      write_args(proxy, args, iface->name, 1, TRUE, NAME_DEFAULT);
+      print_proxy( " %s %s_%s_Proxy(\n", callconv, iface->c_name, get_name(func));
+      write_args(proxy, args, iface->c_name, 1, TRUE, NAME_DEFAULT);
       print_proxy( ")\n");
       write_client_call_routine( proxy, iface, func, "Object", proc_offset );
       return;
   }
   print_proxy( "static void __finally_%s_%s_Proxy( struct __proxy_frame *__frame )\n",
-               iface->name, get_name(func) );
+               iface->c_name, get_name(func) );
   print_proxy( "{\n");
   indent++;
   if (has_full_pointer) write_full_pointer_free(proxy, indent, func);
@@ -212,8 +212,8 @@ static void gen_proxy(type_t *iface, const var_t *func, int idx,
   print_proxy( "\n");
 
   write_type_decl_left(proxy, &retval->declspec);
-  print_proxy( " %s %s_%s_Proxy(\n", callconv, iface->name, get_name(func));
-  write_args(proxy, args, iface->name, 1, TRUE, NAME_DEFAULT);
+  print_proxy( " %s %s_%s_Proxy(\n", callconv, iface->c_name, get_name(func));
+  write_args(proxy, args, iface->c_name, 1, TRUE, NAME_DEFAULT);
   print_proxy( ")\n");
   print_proxy( "{\n");
   indent ++;
@@ -231,7 +231,7 @@ static void gen_proxy(type_t *iface, const var_t *func, int idx,
   }
   print_proxy( "\n");
 
-  print_proxy( "RpcExceptionInit( __proxy_filter, __finally_%s_%s_Proxy );\n", iface->name, get_name(func) );
+  print_proxy( "RpcExceptionInit( __proxy_filter, __finally_%s_%s_Proxy );\n", iface->c_name, get_name(func) );
   print_proxy( "__frame->This = This;\n" );
 
   if (has_full_pointer)
@@ -283,7 +283,7 @@ static void gen_proxy(type_t *iface, const var_t *func, int idx,
   print_proxy( "RpcFinally\n" );
   print_proxy( "{\n" );
   indent++;
-  print_proxy( "__finally_%s_%s_Proxy( __frame );\n", iface->name, get_name(func) );
+  print_proxy( "__finally_%s_%s_Proxy( __frame );\n", iface->c_name, get_name(func) );
   indent--;
   print_proxy( "}\n");
   print_proxy( "RpcEndFinally\n" );
@@ -319,17 +319,17 @@ static void gen_stub(type_t *iface, const var_t *func, const char *cas,
   if (is_interpreted_func( iface, func )) return;
 
   indent = 0;
-  print_proxy( "struct __frame_%s_%s_Stub\n{\n", iface->name, get_name(func));
+  print_proxy( "struct __frame_%s_%s_Stub\n{\n", iface->c_name, get_name(func));
   indent++;
   print_proxy( "__DECL_EXCEPTION_FRAME\n" );
   print_proxy( "MIDL_STUB_MESSAGE _StubMsg;\n");
-  print_proxy( "%s * _This;\n", iface->name );
+  print_proxy( "%s * _This;\n", iface->c_name );
   declare_stub_args( proxy, indent, func );
   indent--;
   print_proxy( "};\n\n" );
 
-  print_proxy( "static void __finally_%s_%s_Stub(", iface->name, get_name(func) );
-  print_proxy( " struct __frame_%s_%s_Stub *__frame )\n{\n", iface->name, get_name(func) );
+  print_proxy( "static void __finally_%s_%s_Stub(", iface->c_name, get_name(func) );
+  print_proxy( " struct __frame_%s_%s_Stub *__frame )\n{\n", iface->c_name, get_name(func) );
   indent++;
   write_remoting_arguments(proxy, indent, func, "__frame->", PASS_OUT, PHASE_FREE);
   if (has_full_pointer)
@@ -337,7 +337,7 @@ static void gen_stub(type_t *iface, const var_t *func, const char *cas,
   indent--;
   print_proxy( "}\n\n" );
 
-  print_proxy( "void __RPC_STUB %s_%s_Stub(\n", iface->name, get_name(func));
+  print_proxy( "void __RPC_STUB %s_%s_Stub(\n", iface->c_name, get_name(func));
   indent++;
   print_proxy( "IRpcStubBuffer* This,\n");
   print_proxy( "IRpcChannelBuffer *_pRpcChannelBuffer,\n");
@@ -347,15 +347,15 @@ static void gen_stub(type_t *iface, const var_t *func, const char *cas,
   print_proxy( "{\n");
   indent++;
   print_proxy( "struct __frame_%s_%s_Stub __f, * const __frame = &__f;\n\n",
-               iface->name, get_name(func) );
+               iface->c_name, get_name(func) );
 
-  print_proxy("__frame->_This = (%s*)((CStdStubBuffer*)This)->pvServerObject;\n\n", iface->name);
+  print_proxy("__frame->_This = (%s*)((CStdStubBuffer*)This)->pvServerObject;\n\n", iface->c_name);
 
   /* FIXME: trace */
 
   print_proxy("NdrStubInitialize(_pRpcMessage, &__frame->_StubMsg, &Object_StubDesc, _pRpcChannelBuffer);\n");
   fprintf(proxy, "\n");
-  print_proxy( "RpcExceptionInit( 0, __finally_%s_%s_Stub );\n", iface->name, get_name(func) );
+  print_proxy( "RpcExceptionInit( 0, __finally_%s_%s_Stub );\n", iface->c_name, get_name(func) );
 
   write_parameters_init(proxy, indent, func, "__frame->");
 
@@ -378,7 +378,7 @@ static void gen_stub(type_t *iface, const var_t *func, const char *cas,
   print_proxy("*_pdwStubPhase = STUB_CALL_SERVER;\n");
   fprintf(proxy, "\n");
   print_proxy( "%s", has_ret ? "__frame->_RetVal = " : "" );
-  if (cas) fprintf(proxy, "%s_%s_Stub", iface->name, cas);
+  if (cas) fprintf(proxy, "%s_%s_Stub", iface->c_name, cas);
   else fprintf(proxy, "__frame->_This->lpVtbl->%s", get_name(func));
   fprintf(proxy, "(__frame->_This");
 
@@ -411,7 +411,7 @@ static void gen_stub(type_t *iface, const var_t *func, const char *cas,
   print_proxy("RpcFinally\n");
   print_proxy("{\n");
   indent++;
-  print_proxy( "__finally_%s_%s_Stub( __frame );\n", iface->name, get_name(func) );
+  print_proxy( "__finally_%s_%s_Stub( __frame );\n", iface->c_name, get_name(func) );
   indent--;
   print_proxy("}\n");
   print_proxy("RpcEndFinally\n");
@@ -431,13 +431,13 @@ static void gen_stub_thunk( type_t *iface, const var_t *func, unsigned int proc_
 
     indent = 0;
     print_proxy( "void __RPC_API %s_%s_Thunk( PMIDL_STUB_MESSAGE pStubMsg )\n",
-                 iface->name, get_name(func) );
+                 iface->c_name, get_name(func) );
     print_proxy( "{\n");
     indent++;
     write_func_param_struct( proxy, iface, func->declspec.type,
                              "*pParamStruct = (struct _PARAM_STRUCT *)pStubMsg->StackTop", has_ret );
     print_proxy( "%s%s_%s_Stub( pParamStruct->This",
-                 has_ret ? "pParamStruct->_RetVal = " : "", iface->name, callas->name );
+                 has_ret ? "pParamStruct->_RetVal = " : "", iface->c_name, callas->name );
     indent++;
     if (args) LIST_FOR_EACH_ENTRY( arg, args, const var_t, entry )
     {
@@ -499,9 +499,9 @@ static void write_proxy_procformatstring_offsets( const type_t *iface, int skip 
                 func = callas_source->u.var;
         }
         if (skip || missing)
-            print_proxy( "(unsigned short)-1,  /* %s::%s */\n", iface->name, get_name(func));
+            print_proxy( "(unsigned short)-1,  /* %s::%s */\n", iface->c_name, get_name(func));
         else
-            print_proxy( "%u,  /* %s::%s */\n", func->procstring_offset, iface->name, get_name(func));
+            print_proxy( "%u,  /* %s::%s */\n", func->procstring_offset, iface->c_name, get_name(func));
     }
 }
 
@@ -517,13 +517,13 @@ static int write_proxy_methods(type_t *iface, int skip)
     const var_t *func = stmt->u.var;
     if (!is_callas(func->attrs)) {
       if (skip || (is_local(func->attrs) && !get_callas_source(iface, func)))
-          print_proxy( "0,  /* %s::%s */\n", iface->name, get_name(func));
+          print_proxy( "0,  /* %s::%s */\n", iface->c_name, get_name(func));
       else if (is_interpreted_func( iface, func ) &&
                !is_local( func->attrs ) &&
                type_iface_get_inherit(iface))
-          print_proxy( "(void *)-1,  /* %s::%s */\n", iface->name, get_name(func));
+          print_proxy( "(void *)-1,  /* %s::%s */\n", iface->c_name, get_name(func));
       else
-          print_proxy( "%s_%s_Proxy,\n", iface->name, get_name(func));
+          print_proxy( "%s_%s_Proxy,\n", iface->c_name, get_name(func));
       i++;
     }
   }
@@ -556,7 +556,7 @@ static int write_stub_methods(type_t *iface, int skip)
       if (skip || missing) print_proxy("STUB_FORWARDING_FUNCTION");
       else if (is_interpreted_func( iface, func ))
           print_proxy( "(PRPC_STUB_FUNCTION)%s", interpreted_mode ? "NdrStubCall2" : "NdrStubCall" );
-      else print_proxy( "%s_%s_Stub", iface->name, fname);
+      else print_proxy( "%s_%s_Stub", iface->c_name, fname);
       i++;
     }
   }
@@ -581,9 +581,9 @@ static void write_thunk_methods( type_t *iface, int skip )
         if (is_local(func->attrs)) callas_source = get_callas_source(iface, func);
 
         if (!skip && callas_source && is_interpreted_func( iface, func ))
-            print_proxy( "%s_%s_Thunk,\n", iface->name, get_name(callas_source->u.var) );
+            print_proxy( "%s_%s_Thunk,\n", iface->c_name, get_name(callas_source->u.var) );
         else
-            print_proxy( "0, /* %s::%s */\n", iface->name, get_name(func) );
+            print_proxy( "0, /* %s::%s */\n", iface->c_name, get_name(func) );
     }
 }
 
@@ -599,7 +599,7 @@ static void write_proxy(type_t *iface, unsigned int *proc_offset)
     var_t *func = stmt->u.var;
     if (first_func) {
       fprintf(proxy, "/*****************************************************************************\n");
-      fprintf(proxy, " * %s interface\n", iface->name);
+      fprintf(proxy, " * %s interface\n", iface->c_name);
       fprintf(proxy, " */\n");
       first_func = 0;
     }
@@ -632,7 +632,7 @@ static void write_proxy(type_t *iface, unsigned int *proc_offset)
 
   count = count_methods(iface);
 
-  print_proxy( "static const unsigned short %s_FormatStringOffsetTable[] =\n", iface->name );
+  print_proxy( "static const unsigned short %s_FormatStringOffsetTable[] =\n", iface->c_name );
   print_proxy( "{\n" );
   indent++;
   write_proxy_procformatstring_offsets( iface, 0 );
@@ -642,12 +642,12 @@ static void write_proxy(type_t *iface, unsigned int *proc_offset)
   /* proxy info */
   if (interpreted_mode)
   {
-      print_proxy( "static const MIDL_STUBLESS_PROXY_INFO %s_ProxyInfo =\n", iface->name );
+      print_proxy( "static const MIDL_STUBLESS_PROXY_INFO %s_ProxyInfo =\n", iface->c_name );
       print_proxy( "{\n" );
       indent++;
       print_proxy( "&Object_StubDesc,\n" );
       print_proxy( "__MIDL_ProcFormatString.Format,\n" );
-      print_proxy( "&%s_FormatStringOffsetTable[-3],\n", iface->name );
+      print_proxy( "&%s_FormatStringOffsetTable[-3],\n", iface->c_name );
       print_proxy( "0,\n" );
       print_proxy( "0,\n" );
       print_proxy( "0\n" );
@@ -658,13 +658,13 @@ static void write_proxy(type_t *iface, unsigned int *proc_offset)
   /* proxy vtable */
   print_proxy( "static %sCINTERFACE_PROXY_VTABLE(%d) _%sProxyVtbl =\n",
                (interpreted_mode || need_delegation_indirect(iface)) ? "" : "const ",
-               count, iface->name);
+               count, iface->c_name);
   print_proxy( "{\n");
   indent++;
   print_proxy( "{\n");
   indent++;
-  if (interpreted_mode) print_proxy( "&%s_ProxyInfo,\n", iface->name );
-  print_proxy( "&IID_%s,\n", iface->name);
+  if (interpreted_mode) print_proxy( "&%s_ProxyInfo,\n", iface->c_name );
+  print_proxy( "&IID_%s,\n", iface->c_name);
   indent--;
   print_proxy( "},\n");
   print_proxy( "{\n");
@@ -678,7 +678,7 @@ static void write_proxy(type_t *iface, unsigned int *proc_offset)
   /* stub thunk table */
   if (needs_stub_thunks)
   {
-      print_proxy( "static const STUB_THUNK %s_StubThunkTable[] =\n", iface->name);
+      print_proxy( "static const STUB_THUNK %s_StubThunkTable[] =\n", iface->c_name);
       print_proxy( "{\n");
       indent++;
       write_thunk_methods( iface, 0 );
@@ -687,15 +687,15 @@ static void write_proxy(type_t *iface, unsigned int *proc_offset)
   }
 
   /* server info */
-  print_proxy( "static const MIDL_SERVER_INFO %s_ServerInfo =\n", iface->name );
+  print_proxy( "static const MIDL_SERVER_INFO %s_ServerInfo =\n", iface->c_name );
   print_proxy( "{\n" );
   indent++;
   print_proxy( "&Object_StubDesc,\n" );
   print_proxy( "0,\n" );
   print_proxy( "__MIDL_ProcFormatString.Format,\n" );
-  print_proxy( "&%s_FormatStringOffsetTable[-3],\n", iface->name );
+  print_proxy( "&%s_FormatStringOffsetTable[-3],\n", iface->c_name );
   if (needs_stub_thunks)
-      print_proxy( "&%s_StubThunkTable[-3],\n", iface->name );
+      print_proxy( "&%s_StubThunkTable[-3],\n", iface->c_name );
   else
       print_proxy( "0,\n" );
   print_proxy( "0,\n" );
@@ -707,7 +707,7 @@ static void write_proxy(type_t *iface, unsigned int *proc_offset)
   /* stub vtable */
   if (needs_inline_stubs)
   {
-      print_proxy( "static const PRPC_STUB_FUNCTION %s_table[] =\n", iface->name);
+      print_proxy( "static const PRPC_STUB_FUNCTION %s_table[] =\n", iface->c_name);
       print_proxy( "{\n");
       indent++;
       write_stub_methods(iface, FALSE);
@@ -716,15 +716,15 @@ static void write_proxy(type_t *iface, unsigned int *proc_offset)
       fprintf(proxy, "};\n\n");
   }
   print_proxy( "static %sCInterfaceStubVtbl _%sStubVtbl =\n",
-               need_delegation_indirect(iface) ? "" : "const ", iface->name);
+               need_delegation_indirect(iface) ? "" : "const ", iface->c_name);
   print_proxy( "{\n");
   indent++;
   print_proxy( "{\n");
   indent++;
-  print_proxy( "&IID_%s,\n", iface->name);
-  print_proxy( "&%s_ServerInfo,\n", iface->name );
+  print_proxy( "&IID_%s,\n", iface->c_name);
+  print_proxy( "&%s_ServerInfo,\n", iface->c_name );
   print_proxy( "%d,\n", count);
-  if (needs_inline_stubs) print_proxy( "&%s_table[-3]\n", iface->name );
+  if (needs_inline_stubs) print_proxy( "&%s_table[-3]\n", iface->c_name );
   else print_proxy( "0\n" );
   indent--;
   print_proxy( "},\n");
@@ -945,7 +945,7 @@ static void write_proxy_routines(const statement_list_t *stmts)
   fprintf(proxy, "static const CInterfaceProxyVtbl* const _%s_ProxyVtblList[] =\n", file_id);
   fprintf(proxy, "{\n");
   for (i = 0; i < count; i++)
-      fprintf(proxy, "    (const CInterfaceProxyVtbl*)&_%sProxyVtbl,\n", interfaces[i]->name);
+      fprintf(proxy, "    (const CInterfaceProxyVtbl*)&_%sProxyVtbl,\n", interfaces[i]->c_name);
   fprintf(proxy, "    0\n");
   fprintf(proxy, "};\n");
   fprintf(proxy, "\n");
@@ -953,7 +953,7 @@ static void write_proxy_routines(const statement_list_t *stmts)
   fprintf(proxy, "static const CInterfaceStubVtbl* const _%s_StubVtblList[] =\n", file_id);
   fprintf(proxy, "{\n");
   for (i = 0; i < count; i++)
-      fprintf(proxy, "    &_%sStubVtbl,\n", interfaces[i]->name);
+      fprintf(proxy, "    &_%sStubVtbl,\n", interfaces[i]->c_name);
   fprintf(proxy, "    0\n");
   fprintf(proxy, "};\n");
   fprintf(proxy, "\n");
@@ -976,7 +976,7 @@ static void write_proxy_routines(const statement_list_t *stmts)
       for (i = 0; i < count; i++)
       {
           if (get_delegation_indirect(interfaces[i], &delegate_to))
-              fprintf( proxy, "    &IID_%s,  /* %s */\n", delegate_to->name, interfaces[i]->name );
+              fprintf( proxy, "    &IID_%s,  /* %s */\n", delegate_to->c_name, interfaces[i]->name );
           else
               fprintf( proxy, "    0,\n" );
       }
@@ -1011,7 +1011,7 @@ static void write_proxy_routines(const statement_list_t *stmts)
           fprintf(proxy, "{\n");
           table_version = 6;
       }
-      fprintf(proxy, "    &IID_%s,\n", interfaces[i]->name);
+      fprintf(proxy, "    &IID_%s,\n", interfaces[i]->c_name);
       fprintf(proxy, "    (IID*)(LONG_PTR)-1,\n");
   }
   if (table_version == 6)

@@ -1,7 +1,8 @@
 TESTDLL = wintypes.dll
-IMPORTS = wintypes combase uuid
+IMPORTS = wintypes combase uuid user32
 
 SOURCES = \
 	diagnostics.c \
+	marshal.c \
 	wintypes.c \
 	wintypes_test.idl
