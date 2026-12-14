@@ -4179,6 +4179,13 @@ struct wined3d_swapchain
     struct wined3d_dcomp_background *prepared_background;
     UINT64 dcomp_gpu_compositions, dcomp_cpu_compositions;
     UINT64 dcomp_surface_snapshots, dcomp_surface_downloads;
+    /* WINE_EXPERIMENTAL=dcomplayers (CS thread, counters read under a drained stream): scenes shown as layers, layers
+     * shown, surface frames among them; the paired surface frames whose layer this swap chain destroys, and the serial
+     * of the present that last used each */
+    UINT64 dcomp_layer_scenes, dcomp_layers_shown, dcomp_surface_layers_shown;
+    struct list dcomp_pairs;
+    unsigned int dcomp_shown_layers[WINED3D_DCOMP_MAX_LAYERS];    /* CS: the composition surface layers last shown */
+    unsigned int dcomp_shown_count;
     /* D-GPU 1a (CS thread): scenes the GPU scene route turned down, the last reason, and the program the route waits
      * for (compiled after a present, never before the first frame) */
     UINT64 dcomp_gpu_scene_fallbacks;

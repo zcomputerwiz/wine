@@ -422,7 +422,8 @@ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_GetPrivateData(IDXGISwapChain4 
     {
         struct wined3d_dcomp_stats stats;
         if (!data_size) return E_INVALIDARG;
-        if (*data_size < sizeof(struct wined3d_dcomp_stats))
+        /* callers of the first version of the structure get its first WINED3D_DCOMP_STATS_V1_SIZE bytes */
+        if (*data_size < WINED3D_DCOMP_STATS_V1_SIZE)
         {
             *data_size = sizeof(struct wined3d_dcomp_stats);
             return DXGI_ERROR_MORE_DATA;
@@ -433,8 +434,9 @@ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_GetPrivateData(IDXGISwapChain4 
         stats.surface_reuses = swapchain->surface_reuses;
         stats.surface_map_readbacks = swapchain->surface_map_readbacks;
         ReleaseSRWLockShared(&dcomp_binding_lock);
-        memcpy(data, &stats, sizeof(stats));
-        *data_size = sizeof(struct wined3d_dcomp_stats);
+        if (*data_size < sizeof(stats)) *data_size = WINED3D_DCOMP_STATS_V1_SIZE;
+        else *data_size = sizeof(stats);
+        memcpy(data, &stats, *data_size);
         return S_OK;
     }
 
@@ -631,6 +633,7 @@ static HRESULT dcomp_surface_layer_frame(struct d3d11_swapchain *swapchain, IWin
         wined3d_dcomp_frame_addref(entry->frames[entry->current]);
         *out = entry->frames[entry->current];
         ++swapchain->surface_reuses;
+        if (entry->frames[0] && entry->frames[1]) wined3d_dcomp_frame_pair(entry->frames[0], entry->frames[1]);
         return S_OK;
     }
     next = entry->frames[entry->current] ? !entry->current : entry->current;
@@ -666,6 +669,8 @@ static HRESULT dcomp_surface_layer_frame(struct d3d11_swapchain *swapchain, IWin
     }
     entry->current = next;
     entry->generation = generation;
+    /* WINE_EXPERIMENTAL=dcomplayers: the surface's two frames are one compositor layer */
+    if (entry->frames[0] && entry->frames[1]) wined3d_dcomp_frame_pair(entry->frames[0], entry->frames[1]);
     *out = frame;
     return S_OK;
 }
