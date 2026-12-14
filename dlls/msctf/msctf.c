@@ -610,19 +610,23 @@ HRESULT WINAPI TF_GetThreadMgr(ITfThreadMgr **pptim)
 /***********************************************************************
  *              RegisterHandwritingInputRoutingCallback(MSCTF.@)
  *
- * Undocumented. Measured on 64-bit Windows 11 (WineExplorer wintrace in Notepad of the Windows App SDK, whose input state manager
- * calls it once): a callback object, a pointer that receives a cookie (1 for the first registration) and a narrow string that
- * names the caller; it returns S_OK. The input state manager takes another input path when the export is missing, which fails on
- * Wine. Wine has no handwriting input to route, so the callback is never called. Its argument sizes are not measured on i386.
+ * Undocumented. Measured on 64-bit Windows 11 (WineExplorer wintrace in Notepad of the Windows App SDK, and
+ * tests/uwp/alpc/msctf-hwroute-probe.c): the input state manager calls it at start with a callback object, a pointer and a
+ * narrow string that names the caller, and at close with a NULL callback (then 4, a pointer and 1). There is one registered
+ * callback: a call adds a reference to the new one and releases the one it replaces, and a NULL callback releases it. Nothing is
+ * written through the other arguments, and it returns S_OK. The input state manager takes another input path when the export is
+ * missing, which fails on Wine. Wine has no handwriting input to route, so the callback is never called. Its argument sizes are
+ * not measured on i386.
  */
-HRESULT WINAPI RegisterHandwritingInputRoutingCallback(IUnknown *callback, DWORD *cookie, const char *tag)
+HRESULT WINAPI RegisterHandwritingInputRoutingCallback(IUnknown *callback, void *arg2, void *arg3, ULONG_PTR arg4)
 {
-    static LONG next_cookie;
+    static IUnknown *registered;
+    IUnknown *old;
 
-    FIXME("callback %p, cookie %p, tag %s semi-stub.\n", callback, cookie, debugstr_a(tag));
+    FIXME("callback %p, %p, %p, %#Ix semi-stub.\n", callback, arg2, arg3, arg4);
 
-    if (!cookie) return E_POINTER;
-    *cookie = InterlockedIncrement(&next_cookie);
+    if (callback) IUnknown_AddRef(callback);
+    if ((old = InterlockedExchangePointer((void **)&registered, callback))) IUnknown_Release(old);
     return S_OK;
 }
 #endif
