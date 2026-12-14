@@ -501,7 +501,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH ChangeServiceConfig2A( SC_HANDLE service, DWORD le
         free( faw.lpCommand );
     }
     else if (level == SERVICE_CONFIG_PRESHUTDOWN_INFO || level == SERVICE_CONFIG_DELAYED_AUTO_START_INFO ||
-             level == SERVICE_CONFIG_SERVICE_SID_INFO)
+             level == SERVICE_CONFIG_SERVICE_SID_INFO || level == SERVICE_CONFIG_LAUNCH_PROTECTED)
     {
         r = ChangeServiceConfig2W( service, level, info );
     }
@@ -801,6 +801,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH QueryServiceConfig2A( SC_HANDLE service, DWORD lev
         case SERVICE_CONFIG_PRESHUTDOWN_INFO:
         case SERVICE_CONFIG_DELAYED_AUTO_START_INFO:
         case SERVICE_CONFIG_SERVICE_SID_INFO:
+        case SERVICE_CONFIG_LAUNCH_PROTECTED:
             if (buffer && bufferW && *ret_size <= size)
                 memcpy(buffer, bufferW, *ret_size);
             break;
@@ -853,6 +854,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH QueryServiceConfig2W( SC_HANDLE service, DWORD lev
     case SERVICE_CONFIG_PRESHUTDOWN_INFO:
     case SERVICE_CONFIG_DELAYED_AUTO_START_INFO:
     case SERVICE_CONFIG_SERVICE_SID_INFO:
+    case SERVICE_CONFIG_LAUNCH_PROTECTED:
         bufptr = buffer;
         break;
 
@@ -975,6 +977,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH QueryServiceConfig2W( SC_HANDLE service, DWORD lev
     }
     case SERVICE_CONFIG_PRESHUTDOWN_INFO:
     case SERVICE_CONFIG_DELAYED_AUTO_START_INFO:
+    case SERVICE_CONFIG_LAUNCH_PROTECTED:
         return set_error( err );
 
     default:

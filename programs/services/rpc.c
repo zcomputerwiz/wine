@@ -81,6 +81,29 @@ static BOOL access_checks_enforced(void)
     return __wine_elevation_enforced();
 }
 
+/* BWO-10: whether the RPC client is SYSTEM or an enabled member of Administrators (while access checks are off,
+ * every client is, as for check_client_access). Anything that cannot be checked is not. */
+static BOOL caller_is_administrator(void)
+{
+    BYTE admins[SECURITY_MAX_SID_SIZE], system[SECURITY_MAX_SID_SIZE];
+    DWORD admins_size = sizeof(admins), system_size = sizeof(system);
+    BOOL is_admin = FALSE, is_system = FALSE, have_token;
+    HANDLE token;
+
+    if (!access_checks_enforced()) return TRUE;
+    if (!CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, admins, &admins_size) ||
+        !CreateWellKnownSid(WinLocalSystemSid, NULL, system, &system_size))
+        return FALSE;
+    if (RpcImpersonateClient(NULL) != RPC_S_OK) return FALSE;
+    have_token = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY | TOKEN_DUPLICATE, TRUE, &token);
+    RpcRevertToSelf();
+    if (!have_token) return FALSE;
+    if (!CheckTokenMembership(token, admins, &is_admin)) is_admin = FALSE;
+    if (!CheckTokenMembership(token, system, &is_system)) is_system = FALSE;
+    CloseHandle(token);
+    return is_admin || is_system;
+}
+
 /* While enforced, check the access the client asks for against a default descriptor, using the client's token.
  * On success *access holds the granted rights. Anything that cannot be checked is denied. */
 static DWORD check_client_access(struct service_entry *entry, BOOL service, const GENERIC_MAPPING *mapping, DWORD *access)
@@ -1421,6 +1444,17 @@ DWORD __cdecl svcctl_ChangeServiceConfig2W( SC_RPC_HANDLE hService, SC_RPC_CONFI
         save_service_config( service->service_entry );
         service_unlock( service->service_entry );
         break;
+    case SERVICE_CONFIG_LAUNCH_PROTECTED:
+        /* WineExplorer (BWO-10): the protection a service's process is started with; set by administrators only,
+         * whatever the service's descriptor grants, and the service starts protected in session 0 only */
+        if (config.launchprotected->dwLaunchProtected > SERVICE_LAUNCH_PROTECTED_ANTIMALWARE_LIGHT)
+            return ERROR_INVALID_PARAMETER;
+        if (!caller_is_administrator()) return ERROR_ACCESS_DENIED;
+        service_lock( service->service_entry );
+        service->service_entry->launch_protected = config.launchprotected->dwLaunchProtected;
+        save_service_config( service->service_entry );
+        service_unlock( service->service_entry );
+        break;
     default:
         WINE_FIXME("level %lu not implemented\n", config.dwInfoLevel);
         err = ERROR_INVALID_LEVEL;
@@ -1532,6 +1566,17 @@ DWORD __cdecl svcctl_QueryServiceConfig2W( SC_RPC_HANDLE hService, DWORD level,
         *needed = sizeof(SERVICE_SID_INFO);
         if (size >= *needed)
             ((SERVICE_SID_INFO *)buffer)->dwServiceSidType = service->service_entry->sid_type;
+        else err = ERROR_INSUFFICIENT_BUFFER;
+
+        service_unlock(service->service_entry);
+        break;
+
+    case SERVICE_CONFIG_LAUNCH_PROTECTED:
+        service_lock(service->service_entry);
+
+        *needed = sizeof(SERVICE_LAUNCH_PROTECTED_INFO);
+        if (size >= *needed)
+            ((SERVICE_LAUNCH_PROTECTED_INFO *)buffer)->dwLaunchProtected = service->service_entry->launch_protected;
         else err = ERROR_INSUFFICIENT_BUFFER;
 
         service_unlock(service->service_entry);

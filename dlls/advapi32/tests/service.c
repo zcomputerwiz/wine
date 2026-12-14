@@ -2306,6 +2306,7 @@ static void test_queryconfig2(void)
     SERVICE_PRESHUTDOWN_INFO preshutdown_info;
     SERVICE_DELAYED_AUTO_START_INFO auto_start_info;
     SERVICE_SID_INFO sid_info;
+    SERVICE_LAUNCH_PROTECTED_INFO launch_info;
     static const CHAR servicename [] = "winetest_query_config2";
     static const CHAR displayname [] = "Winetest dummy service";
     static const CHAR pathname    [] = "we_dont_care.exe";
@@ -2614,6 +2615,49 @@ static void test_queryconfig2(void)
     ok(needed == sizeof(sid_info), "needed = %ld\n", needed);
     ok(sid_info.dwServiceSidType == SERVICE_SID_TYPE_UNRESTRICTED, "dwServiceSidType = %ld\n",
        sid_info.dwServiceSidType);
+
+    /* SERVICE_CONFIG_LAUNCH_PROTECTED: stored and read back; the protection applies when the service starts */
+    SetLastError(0xdeadbeef);
+    needed = 0;
+    launch_info.dwLaunchProtected = 0xdeadbeef;
+    ret = pQueryServiceConfig2W(svc_handle, SERVICE_CONFIG_LAUNCH_PROTECTED,
+            (LPBYTE)&launch_info, sizeof(launch_info), &needed);
+    ok(ret, "expected QueryServiceConfig2W to succeed (%ld)\n", GetLastError());
+    ok(needed == sizeof(launch_info), "needed = %ld\n", needed);
+    ok(launch_info.dwLaunchProtected == SERVICE_LAUNCH_PROTECTED_NONE, "dwLaunchProtected = %ld\n",
+       launch_info.dwLaunchProtected);
+
+    SetLastError(0xdeadbeef);
+    launch_info.dwLaunchProtected = SERVICE_LAUNCH_PROTECTED_ANTIMALWARE_LIGHT + 1;
+    ret = pChangeServiceConfig2A(svc_handle, SERVICE_CONFIG_LAUNCH_PROTECTED, (LPBYTE)&launch_info);
+    ok(!ret, "expected ChangeServiceConfig2A to fail\n");
+    ok(GetLastError() == ERROR_INVALID_PARAMETER, "got %ld\n", GetLastError());
+
+    launch_info.dwLaunchProtected = SERVICE_LAUNCH_PROTECTED_NONE;
+    ret = pChangeServiceConfig2W(svc_handle, SERVICE_CONFIG_LAUNCH_PROTECTED, (LPBYTE)&launch_info);
+    ok(ret, "expected ChangeServiceConfig2W to succeed (%ld)\n", GetLastError());
+
+    /* a protected level on an unsigned test binary: not measured on Windows, which may refuse it */
+    SetLastError(0xdeadbeef);
+    launch_info.dwLaunchProtected = SERVICE_LAUNCH_PROTECTED_WINDOWS_LIGHT;
+    ret = pChangeServiceConfig2W(svc_handle, SERVICE_CONFIG_LAUNCH_PROTECTED, (LPBYTE)&launch_info);
+    ok(ret || broken(GetLastError() == ERROR_INVALID_PARAMETER || GetLastError() == ERROR_ACCESS_DENIED),
+       "expected ChangeServiceConfig2W to succeed (%ld)\n", GetLastError());
+    if (ret)
+    {
+        needed = 0;
+        launch_info.dwLaunchProtected = 0xdeadbeef;
+        ret = pQueryServiceConfig2A(svc_handle, SERVICE_CONFIG_LAUNCH_PROTECTED,
+                (LPBYTE)&launch_info, sizeof(launch_info), &needed);
+        ok(ret, "expected QueryServiceConfig2A to succeed (%ld)\n", GetLastError());
+        ok(needed == sizeof(launch_info), "needed = %ld\n", needed);
+        ok(launch_info.dwLaunchProtected == SERVICE_LAUNCH_PROTECTED_WINDOWS_LIGHT, "dwLaunchProtected = %ld\n",
+           launch_info.dwLaunchProtected);
+
+        launch_info.dwLaunchProtected = SERVICE_LAUNCH_PROTECTED_NONE;
+        ret = pChangeServiceConfig2W(svc_handle, SERVICE_CONFIG_LAUNCH_PROTECTED, (LPBYTE)&launch_info);
+        ok(ret, "expected ChangeServiceConfig2W to succeed (%ld)\n", GetLastError());
+    }
 
 cleanup:
     DeleteService(svc_handle);

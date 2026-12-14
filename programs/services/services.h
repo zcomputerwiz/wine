@@ -73,6 +73,7 @@ struct service_entry
     ULONGLONG last_failure;            /* GetTickCount64() of the last failure */
     TP_TIMER *restart_timer;           /* a restart waiting for its delay (holds a reference), under the database lock */
     DWORD sid_type;                    /* WineExplorer (B114): SERVICE_SID_TYPE_*, the ServiceSidType value */
+    DWORD launch_protected;            /* WineExplorer (BWO-10): SERVICE_LAUNCH_PROTECTED_*, the LaunchProtected value */
     int session_service;               /* WineExplorer: the WexSessionService value, SESSION_SERVICE_* */
     BOOL session0_start_only;          /* WineExplorer: the WexStartInSession0Only value: auto-started only in session 0 */
     BYTE *security;                    /* self-relative security descriptor of the "Security" value, NULL for the native default */
@@ -124,6 +125,7 @@ BOOL service_is_session_service(const struct service_entry *entry);
 BOOL service_is_session0s(const struct service_entry *entry);
 BOOL is_session_service_name(struct scmdatabase *db, const WCHAR *name, DWORD type);
 extern BOOL forward_mode;
+extern BOOL in_session0;
 void notify_service_state(struct service_entry *service);
 
 /* Process functions */
