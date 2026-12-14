@@ -4072,7 +4072,7 @@ DECL_HANDLER(set_token_package)
     else if (req->flags & ~TOKEN_PACKAGE_FULLTRUST) set_error( STATUS_INVALID_PARAMETER );
     /* a full-trust process has the identity without an AppContainer, at the user's own integrity level */
     else if ((req->flags & TOKEN_PACKAGE_FULLTRUST) && token->app_container) set_error( STATUS_ACCESS_DENIED );
-    else if (req->aumid_len > get_req_data_size() ||
+    else if (req->aumid_len > get_req_data_size() || (req->aumid_len & 1) ||  /* the group follows WCHAR-aligned */
              (!(req->flags & TOKEN_PACKAGE_FULLTRUST) && req->aumid_len != get_req_data_size()))
         set_error( STATUS_INVALID_PARAMETER );
     else if (!uwp_compatibility_enabled( token_get_user_sid( token ) )) set_error( STATUS_NOT_SUPPORTED );  /* the gate is off */
