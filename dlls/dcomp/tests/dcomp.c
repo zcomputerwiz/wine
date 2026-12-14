@@ -5767,7 +5767,7 @@ static void test_surface_layer(void)
                 DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &surface2);
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
         IDCompositionDesktopDevice_CreateVisual(desktop_device, &visual4);
-        IDCompositionVisual2_SetOffsetX(visual4, 150.0f);
+        IDCompositionVisual2_SetOffsetX(visual4, 140.0f);   /* plus the 10 of its parent */
         IDCompositionVisual2_SetOffsetY(visual4, 150.0f);
         IDCompositionVisual2_SetContent(visual4, (IUnknown *)surface2);
         IDCompositionVisual2_AddVisual(empty[2], (IDCompositionVisual *)visual4, FALSE, NULL);
