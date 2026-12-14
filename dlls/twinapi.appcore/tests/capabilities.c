@@ -41,6 +41,7 @@
 #define WIDL_using_Windows_System_Display
 #include "windows.system.display.h"
 #define WIDL_using_Windows_Web_Http
+#define WIDL_using_Windows_Web_Http_Filters
 #include "windows.web.http.h"
 #define WIDL_using_Windows_System_Power
 #include "windows.system.power.h"
@@ -297,6 +298,135 @@ static void test_HttpClient(void)
     IInspectable_Release( instance );
 }
 
+static void test_HttpBaseProtocolFilter(void)
+{
+    IHttpCacheControl *cache, *cache2;
+    IHttpBaseProtocolFilter2 *filter2;
+    IHttpBaseProtocolFilter3 *filter3;
+    IHttpBaseProtocolFilter5 *filter5;
+    IHttpBaseProtocolFilter *filter;
+    HttpCacheWriteBehavior write;
+    HttpCookieUsageBehavior cookies;
+    HttpCacheReadBehavior read;
+    IInspectable *instance, *object;
+    IHttpFilter *http_filter;
+    IClosable *closable;
+    HttpVersion version;
+    boolean value;
+    HSTRING name;
+    UINT32 count;
+    HRESULT hr;
+
+    if (!(instance = activate( L"Windows.Web.Http.Filters.HttpBaseProtocolFilter" )))
+    {
+        win_skip( "HttpBaseProtocolFilter runtimeclass not registered, skipping tests.\n" );
+        return;
+    }
+    hr = IInspectable_QueryInterface( instance, &IID_IHttpBaseProtocolFilter, (void **)&filter );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInspectable_QueryInterface( instance, &IID_IHttpFilter, (void **)&http_filter );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IHttpFilter_Release( http_filter );
+    hr = IInspectable_QueryInterface( instance, &IID_IClosable, (void **)&closable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IClosable_Release( closable );
+
+    hr = IHttpBaseProtocolFilter_GetRuntimeClassName( filter, &name );
+    ok( hr == S_OK && !wcscmp( WindowsGetStringRawBuffer( name, NULL ), L"Windows.Web.Http.Filters.HttpBaseProtocolFilter" ),
+        "got hr %#lx.\n", hr );
+    WindowsDeleteString( name );
+
+    /* the defaults */
+    value = FALSE;
+    hr = IHttpBaseProtocolFilter_get_AllowAutoRedirect( filter, &value );
+    ok( hr == S_OK && value == TRUE, "got hr %#lx, value %d.\n", hr, value );
+    value = FALSE;
+    hr = IHttpBaseProtocolFilter_get_AllowUI( filter, &value );
+    ok( hr == S_OK && value == TRUE, "got hr %#lx, value %d.\n", hr, value );
+    value = FALSE;
+    hr = IHttpBaseProtocolFilter_get_AutomaticDecompression( filter, &value );
+    ok( hr == S_OK && value == TRUE, "got hr %#lx, value %d.\n", hr, value );
+    value = FALSE;
+    hr = IHttpBaseProtocolFilter_get_UseProxy( filter, &value );
+    ok( hr == S_OK && value == TRUE, "got hr %#lx, value %d.\n", hr, value );
+    count = 0;
+    hr = IHttpBaseProtocolFilter_get_MaxConnectionsPerServer( filter, &count );
+    ok( hr == S_OK && count == 6, "got hr %#lx, count %u.\n", hr, count );
+    object = (void *)0xdeadbeef;
+    hr = IHttpBaseProtocolFilter_get_ClientCertificate( filter, &object );
+    ok( hr == S_OK && !object, "got hr %#lx, object %p.\n", hr, object );
+    object = (void *)0xdeadbeef;
+    hr = IHttpBaseProtocolFilter_get_ProxyCredential( filter, &object );
+    ok( hr == S_OK && !object, "got hr %#lx, object %p.\n", hr, object );
+    object = (void *)0xdeadbeef;
+    hr = IHttpBaseProtocolFilter_get_ServerCredential( filter, &object );
+    ok( hr == S_OK && !object, "got hr %#lx, object %p.\n", hr, object );
+
+    /* the settings are kept */
+    hr = IHttpBaseProtocolFilter_put_AllowUI( filter, FALSE );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    value = TRUE;
+    hr = IHttpBaseProtocolFilter_get_AllowUI( filter, &value );
+    ok( hr == S_OK && value == FALSE, "got hr %#lx, value %d.\n", hr, value );
+    hr = IHttpBaseProtocolFilter_put_MaxConnectionsPerServer( filter, 3 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    count = 0;
+    hr = IHttpBaseProtocolFilter_get_MaxConnectionsPerServer( filter, &count );
+    ok( hr == S_OK && count == 3, "got hr %#lx, count %u.\n", hr, count );
+
+    /* one cache control per filter */
+    hr = IHttpBaseProtocolFilter_get_CacheControl( filter, &cache );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IHttpBaseProtocolFilter_get_CacheControl( filter, &cache2 );
+    ok( hr == S_OK && cache2 == cache, "got hr %#lx, %p and %p.\n", hr, cache, cache2 );
+    IHttpCacheControl_Release( cache2 );
+    read = -1;
+    hr = IHttpCacheControl_get_ReadBehavior( cache, &read );
+    ok( hr == S_OK && read == HttpCacheReadBehavior_Default, "got hr %#lx, read %d.\n", hr, read );
+    write = -1;
+    hr = IHttpCacheControl_get_WriteBehavior( cache, &write );
+    ok( hr == S_OK && write == HttpCacheWriteBehavior_Default, "got hr %#lx, write %d.\n", hr, write );
+    hr = IHttpCacheControl_put_ReadBehavior( cache, HttpCacheReadBehavior_MostRecent );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IHttpBaseProtocolFilter_get_CacheControl( filter, &cache2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    read = -1;
+    hr = IHttpCacheControl_get_ReadBehavior( cache2, &read );
+    ok( hr == S_OK && read == HttpCacheReadBehavior_MostRecent, "got hr %#lx, read %d.\n", hr, read );
+    IHttpCacheControl_Release( cache2 );
+    IHttpCacheControl_Release( cache );
+
+    /* the cookie manager is not implemented */
+    object = NULL;
+    hr = IHttpBaseProtocolFilter_get_CookieManager( filter, &object );
+    todo_wine ok( hr == S_OK && object, "got hr %#lx, object %p.\n", hr, object );
+    if (object) IInspectable_Release( object );
+
+    hr = IInspectable_QueryInterface( instance, &IID_IHttpBaseProtocolFilter2, (void **)&filter2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    version = -1;
+    hr = IHttpBaseProtocolFilter2_get_MaxVersion( filter2, &version );
+    ok( hr == S_OK && version == HttpVersion_Http20, "got hr %#lx, version %d.\n", hr, version );
+    IHttpBaseProtocolFilter2_Release( filter2 );
+
+    hr = IInspectable_QueryInterface( instance, &IID_IHttpBaseProtocolFilter3, (void **)&filter3 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    cookies = -1;
+    hr = IHttpBaseProtocolFilter3_get_CookieUsageBehavior( filter3, &cookies );
+    ok( hr == S_OK && cookies == HttpCookieUsageBehavior_Default, "got hr %#lx, cookies %d.\n", hr, cookies );
+    IHttpBaseProtocolFilter3_Release( filter3 );
+
+    hr = IInspectable_QueryInterface( instance, &IID_IHttpBaseProtocolFilter5, (void **)&filter5 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    object = (void *)0xdeadbeef;
+    hr = IHttpBaseProtocolFilter5_get_User( filter5, (void *)&object );
+    ok( hr == S_OK && !object, "got hr %#lx, object %p.\n", hr, object );
+    IHttpBaseProtocolFilter5_Release( filter5 );
+
+    IHttpBaseProtocolFilter_Release( filter );
+    IInspectable_Release( instance );
+}
+
 START_TEST(capabilities)
 {
     HRESULT hr;
@@ -307,6 +437,7 @@ START_TEST(capabilities)
     test_capabilities();
     test_DisplayRequest();
     test_HttpClient();
+    test_HttpBaseProtocolFilter();
     test_PowerManager();
     test_AppCapability();
 
