@@ -3009,6 +3009,10 @@ struct wined3d_dcomp_stats
      * they held, and composition surface frames shown as layers. Not part of the first 96 bytes: a caller that asks
      * for 96 gets only those. */
     UINT64 layer_scenes, layers_shown, surface_layers_shown;
+    /* the compositor still held the buffer a swap chain layer's next frame would be drawn into: another released
+     * buffer was taken (layer_buffer_swaps), or the frame was drawn into a buffer that is not shown and composed on the
+     * CPU (layer_buffers_held); a held buffer handed out anyway, nothing else free (layer_buffers_forced) */
+    UINT64 layer_buffer_swaps, layer_buffers_held, layer_buffers_forced;
 };
 #define WINED3D_DCOMP_STATS_V1_SIZE 96
 #define WINED3D_DCOMP_GPU_OK        0

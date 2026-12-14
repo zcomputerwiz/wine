@@ -4183,6 +4183,10 @@ struct wined3d_swapchain
      * shown, surface frames among them; the paired surface frames whose layer this swap chain destroys, and the serial
      * of the present that last used each */
     UINT64 dcomp_layer_scenes, dcomp_layers_shown, dcomp_surface_layers_shown;
+    UINT64 dcomp_buffer_swaps, dcomp_buffers_held, dcomp_buffers_forced;
+    struct wined3d_texture *dcomp_spare;    /* CS: a texture of the back buffers' kind, its names given to the application while the compositor holds a buffer */
+    unsigned int dcomp_spare_name;          /* CS: the spare's own GL name, while it is in the ring */
+    int dcomp_spare_held;                   /* CS: the held buffer's index (its names are in the spare texture), or -1 */
     struct list dcomp_pairs;
     unsigned int dcomp_shown_layers[WINED3D_DCOMP_MAX_LAYERS];    /* CS: the composition surface layers last shown */
     unsigned int dcomp_shown_count;

@@ -1932,6 +1932,7 @@ struct dcomp_stats
     UINT64 gpu_scene_fallbacks;
     UINT32 gpu_scene_reason, reserved;
     UINT64 layer_scenes, layers_shown, surface_layers_shown;
+    UINT64 layer_buffer_swaps, layer_buffers_held, layer_buffers_forced;
 };
 
 struct stress_draw_thread
@@ -6013,6 +6014,151 @@ done:
     for (i = 0; i < 2; ++i) DestroyWindow(hwnd[i]);
 }
 
+/* BINT-17: a swap chain layer's buffer the compositor still holds is never drawn into. The compositor's hold is
+ * simulated (WINED3D_DCOMP_TEST_HOLD, see wined3d's dcomp_test_hold): with only the next buffer held another released
+ * buffer takes its place (a swap); with every buffer held the application gets a spare and that frame is composed on
+ * the CPU, instead of waiting 100 ms and drawing into a held buffer. */
+static void present_colour(ID3D11Device *device, IDXGISwapChain1 *swapchain, const float *colour)
+{
+    ID3D11RenderTargetView *rtv;
+    ID3D11DeviceContext *context;
+    ID3D11Texture2D *buffer;
+
+    if (SUCCEEDED(IDXGISwapChain1_GetBuffer(swapchain, 0, &IID_ID3D11Texture2D, (void **)&buffer)))
+    {
+        if (SUCCEEDED(ID3D11Device_CreateRenderTargetView(device, (ID3D11Resource *)buffer, NULL, &rtv)))
+        {
+            ID3D11Device_GetImmediateContext(device, &context);
+            ID3D11DeviceContext_ClearRenderTargetView(context, rtv, colour);
+            ID3D11DeviceContext_Release(context);
+            ID3D11RenderTargetView_Release(rtv);
+        }
+        ID3D11Texture2D_Release(buffer);
+    }
+    IDXGISwapChain1_Present(swapchain, 0, 0);
+}
+
+static void test_swapchain_layer_held_buffers(void)
+{
+    DXGI_SWAP_CHAIN_DESC1 desc = {64, 64, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE, {1, 0}, DXGI_USAGE_RENDER_TARGET_OUTPUT, 4,
+            DXGI_SCALING_STRETCH, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_ALPHA_MODE_PREMULTIPLIED, 0};
+    static const float colours[3][4] = {{1.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 1.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f, 1.0f}};
+    IDCompositionDesktopDevice *desktop_device;
+    struct dcomp_stats stats, stats2;
+    ID3D11Device *d3d11_device;
+    IDXGIDevice *dxgi_device;
+    IDCompositionTarget *target;
+    IDCompositionVisual2 *visual;
+    IDXGISwapChain1 *swapchain;
+    IDXGIFactory2 *factory;
+    IDXGIAdapter *adapter;
+    DWORD start, elapsed;
+    char env[64];
+    HWND hwnd;
+    HRESULT hr;
+    int i;
+
+    if (!GetProcAddress(GetModuleHandleA("ntdll.dll"), "wine_get_version")
+            || !GetEnvironmentVariableA("WINE_EXPERIMENTAL", env, sizeof(env)) || !strstr(env, "dcomplayers"))
+    {
+        skip("WINE_EXPERIMENTAL=dcomplayers is not set.\n");
+        return;
+    }
+    hwnd = CreateWindowExW(WS_EX_TOPMOST, L"static", L"dcomp_held_buffers",
+            WS_OVERLAPPED | WS_VISIBLE, 0, 0, 200, 200, NULL, NULL, NULL, NULL);
+    ok(hwnd != NULL, "Failed to create window.\n");
+    {
+        MSG msg;
+        while (PeekMessageW(&msg, 0, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+    }
+    if (!(d3d11_device = create_d3d11_device()))
+    {
+        skip("No D3D11 device.\n");
+        DestroyWindow(hwnd);
+        return;
+    }
+    hr = pDCompositionCreateDevice2((IUnknown *)d3d11_device, &IID_IDCompositionDesktopDevice, (void **)&desktop_device);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionDesktopDevice_CreateTargetForHwnd(desktop_device, hwnd, TRUE, &target);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ID3D11Device_QueryInterface(d3d11_device, &IID_IDXGIDevice, (void **)&dxgi_device);
+    IDXGIDevice_GetAdapter(dxgi_device, &adapter);
+    IDXGIAdapter_GetParent(adapter, &IID_IDXGIFactory2, (void **)&factory);
+    hr = IDXGIFactory2_CreateSwapChainForComposition(factory, (IUnknown *)d3d11_device, &desc, NULL, &swapchain);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    IDXGIFactory2_Release(factory);
+    IDXGIAdapter_Release(adapter);
+    IDXGIDevice_Release(dxgi_device);
+    IDCompositionDesktopDevice_CreateVisual(desktop_device, &visual);
+    IDCompositionTarget_SetRoot(target, (IDCompositionVisual *)visual);
+    IDCompositionVisual2_SetContent(visual, (IUnknown *)swapchain);
+    present_colour(d3d11_device, swapchain, colours[0]);
+    commit_and_wait(desktop_device);
+    for (i = 0; i < 4; ++i) present_colour(d3d11_device, swapchain, colours[i % 3]);
+    if (!get_dcomp_stats(swapchain, &stats))
+    {
+        win_skip("No composition counters.\n");
+        goto done;
+    }
+    if (!stats.layer_scenes)
+    {
+        skip("The scene is not shown as compositor layers here.\n");
+        goto done;
+    }
+    ok(!stats.layer_buffers_held && !stats.layer_buffers_forced, "Got %I64u held, %I64u forced.\n",
+            stats.layer_buffers_held, stats.layer_buffers_forced);
+
+    /* only the next buffer is held: another one takes its place, still layers, nothing composed */
+    SetEnvironmentVariableA("WINED3D_DCOMP_TEST_HOLD", "next");
+    for (i = 0; i < 8; ++i) present_colour(d3d11_device, swapchain, colours[i % 3]);
+    get_dcomp_stats(swapchain, &stats2);
+    SetEnvironmentVariableA("WINED3D_DCOMP_TEST_HOLD", NULL);
+    ok(stats2.layer_buffer_swaps > stats.layer_buffer_swaps, "Got %I64u swaps, expected more than %I64u.\n",
+            stats2.layer_buffer_swaps, stats.layer_buffer_swaps);
+    ok(stats2.layer_buffers_held == stats.layer_buffers_held, "Got %I64u spares, expected %I64u.\n",
+            stats2.layer_buffers_held, stats.layer_buffers_held);
+    ok(stats2.cpu_compositions == stats.cpu_compositions, "Got %I64u CPU compositions, expected %I64u.\n",
+            stats2.cpu_compositions, stats.cpu_compositions);
+    ok(stats2.layer_buffers_forced == 0, "Got %I64u held buffers handed out.\n", stats2.layer_buffers_forced);
+
+    /* every buffer held: the application gets a spare, that frame is composed on the CPU, and nothing waits 100 ms
+     * for a compositor that holds the buffer */
+    stats = stats2;
+    SetEnvironmentVariableA("WINED3D_DCOMP_TEST_HOLD", "all");
+    start = GetTickCount();
+    for (i = 0; i < 8; ++i) present_colour(d3d11_device, swapchain, colours[i % 3]);
+    elapsed = GetTickCount() - start;
+    SetEnvironmentVariableA("WINED3D_DCOMP_TEST_HOLD", NULL);
+    get_dcomp_stats(swapchain, &stats2);
+    ok(stats2.layer_buffers_held > stats.layer_buffers_held, "Got %I64u spares, expected more than %I64u.\n",
+            stats2.layer_buffers_held, stats.layer_buffers_held);
+    ok(stats2.cpu_compositions + stats2.gpu_compositions > stats.cpu_compositions + stats.gpu_compositions,
+            "Got %I64u compositions, expected more than %I64u.\n", stats2.cpu_compositions + stats2.gpu_compositions,
+            stats.cpu_compositions + stats.gpu_compositions);
+    ok(stats2.layer_buffers_forced == 0, "Got %I64u held buffers handed out.\n", stats2.layer_buffers_forced);
+    ok(elapsed < 8 * 100, "Eight Presents took %lu ms.\n", elapsed);
+
+    /* the compositor lets go: layers again */
+    Sleep(300);
+    stats = stats2;
+    for (i = 0; i < 8; ++i) present_colour(d3d11_device, swapchain, colours[i % 3]);
+    get_dcomp_stats(swapchain, &stats2);
+    ok(stats2.layers_shown > stats.layers_shown, "Got %I64u layers, expected more than %I64u.\n",
+            stats2.layers_shown, stats.layers_shown);
+    ok(stats2.layer_buffers_forced == 0, "Got %I64u held buffers handed out.\n", stats2.layer_buffers_forced);
+
+done:
+    SetEnvironmentVariableA("WINED3D_DCOMP_TEST_HOLD", NULL);
+    IDCompositionVisual2_SetContent(visual, NULL);
+    commit_and_wait(desktop_device);
+    IDXGISwapChain1_Release(swapchain);
+    IDCompositionVisual2_Release(visual);
+    IDCompositionTarget_Release(target);
+    IDCompositionDesktopDevice_Release(desktop_device);
+    ID3D11Device_Release(d3d11_device);
+    DestroyWindow(hwnd);
+}
+
 START_TEST(dcomp)
 {
     HMODULE module;
@@ -6064,6 +6210,7 @@ START_TEST(dcomp)
     test_surface_snapshots();
     test_surface_layer();
     test_surface_two_targets();
+    test_swapchain_layer_held_buffers();
     test_cpu_composition_fast();
     test_gpu_scene();
     test_gpu_scene_layered();
