@@ -3048,7 +3048,8 @@ static void check_statements(const statement_list_t *stmts, int is_inside_librar
                 check_functions(stmt->u.type, is_inside_library);
                 break;
             case TYPE_COCLASS:
-                if(winrt_mode)
+                /* a proxy file names its proxy/stub factory with a PSFactoryBuffer coclass */
+                if(winrt_mode && strcmp(stmt->u.type->name, "PSFactoryBuffer"))
                     error_loc("coclass is not allowed in Windows Runtime mode\n");
                 break;
             case TYPE_RUNTIMECLASS:
