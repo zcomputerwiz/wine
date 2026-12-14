@@ -37,6 +37,8 @@ namespace Windows.ApplicationModel.AppService {
     interface IAppServiceRequest;
     interface IAppServiceRequestReceivedEventArgs;
     interface IAppServiceResponse;
+    interface IAppServiceTriggerDetails;
+    interface IAppServiceTriggerDetails2;
 
     runtimeclass AppServiceClosedEventArgs;
     runtimeclass AppServiceConnection;
@@ -44,6 +46,7 @@ namespace Windows.ApplicationModel.AppService {
     runtimeclass AppServiceRequest;
     runtimeclass AppServiceRequestReceivedEventArgs;
     runtimeclass AppServiceResponse;
+    runtimeclass AppServiceTriggerDetails;
 
     declare {
         interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.ApplicationModel.AppService.AppServiceConnectionStatus>;
@@ -178,6 +181,28 @@ namespace Windows.ApplicationModel.AppService {
 
     [
         contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.ApplicationModel.AppService.AppServiceTriggerDetails),
+        uuid(88a2dcac-ad28-41b8-80bb-bdf1b2169e19)
+    ]
+    interface IAppServiceTriggerDetails : IInspectable
+    {
+        [propget] HRESULT Name([out, retval] HSTRING *value);
+        [propget] HRESULT CallerPackageFamilyName([out, retval] HSTRING *value);
+        [propget] HRESULT AppServiceConnection([out, retval] Windows.ApplicationModel.AppService.AppServiceConnection **value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.ApplicationModel.AppService.AppServiceTriggerDetails),
+        uuid(e83d54b2-28cc-43f2-b465-c0482e59e2dc)
+    ]
+    interface IAppServiceTriggerDetails2 : IInspectable
+    {
+        [propget] HRESULT IsRemoteSystemConnection([out, retval] boolean *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
         marshaling_behavior(agile)
     ]
     runtimeclass AppServiceClosedEventArgs
@@ -231,5 +256,15 @@ namespace Windows.ApplicationModel.AppService {
     runtimeclass AppServiceResponse
     {
         [default] interface Windows.ApplicationModel.AppService.IAppServiceResponse;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile)
+    ]
+    runtimeclass AppServiceTriggerDetails
+    {
+        [default] interface Windows.ApplicationModel.AppService.IAppServiceTriggerDetails;
+        [contract(Windows.Foundation.UniversalApiContract, 3.0)] interface Windows.ApplicationModel.AppService.IAppServiceTriggerDetails2;
     }
 }

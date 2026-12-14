@@ -37,6 +37,7 @@
 #include "appmodel.h"
 
 #include "wine/debug.h"
+#include "wine/appservice_broker.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
 
@@ -80,49 +81,63 @@ static BOOL uwp_compatibility_enabled(void)
     return type == REG_DWORD && size == sizeof(value) && value == 1;
 }
 
+static BOOL is_background_marker( const WCHAR *var )
+{
+    size_t len = wcslen( APPSERVICE_BACKGROUND_VARIABLE );
+
+    return !wcsnicmp( var, APPSERVICE_BACKGROUND_VARIABLE, len ) && var[len] == '=';
+}
+
 /*
  * The environment of the started process: that of the caller, with the folders of the packages the application
  * depends on (its direct dependencies, the framework packages) in front of PATH, so that the libraries of a framework
- * are found by name like those of the application. NULL (the caller's environment) when there are none.
+ * are found by name like those of the application. The background marker (APPSERVICE_BACKGROUND_VARIABLE) is never
+ * passed on from the caller; a start for an app service (background) gets it. NULL (the caller's environment) when
+ * nothing changes.
  */
-static WCHAR *build_environment( const WCHAR *full_name )
+static WCHAR *build_environment( const WCHAR *full_name, BOOL background )
 {
-    PACKAGE_INFO_REFERENCE reference;
+    static const WCHAR marker[] = APPSERVICE_BACKGROUND_VARIABLE L"=1";
+    PACKAGE_INFO_REFERENCE reference = NULL;
     UINT32 length = 0, count = 0, i;
     BYTE *buffer = NULL;
     WCHAR *env = NULL, *old_env, *new_env = NULL, *p, *dirs = NULL, *old_path = NULL;
     SIZE_T dirs_len = 0, env_len = 0;
+    BOOL have_marker = FALSE;
     PACKAGE_INFO *infos;
 
-    if (OpenPackageInfoByFullName( full_name, 0, &reference )) return NULL;
-    if (GetPackageInfo( reference, PACKAGE_FILTER_DIRECT, &length, NULL, &count ) != ERROR_INSUFFICIENT_BUFFER || !count)
-        goto done;
-    if (!(buffer = malloc( length )) || GetPackageInfo( reference, PACKAGE_FILTER_DIRECT, &length, buffer, &count ))
-        goto done;
-    infos = (PACKAGE_INFO *)buffer;
-    for (i = 0; i < count; i++) dirs_len += wcslen( infos[i].path ) + 1;
-    if (!(dirs = malloc( (dirs_len + 1) * sizeof(WCHAR) ))) goto done;
-    dirs[0] = 0;
-    for (i = 0; i < count; i++)
+    if (!OpenPackageInfoByFullName( full_name, 0, &reference ) &&
+        GetPackageInfo( reference, PACKAGE_FILTER_DIRECT, &length, NULL, &count ) == ERROR_INSUFFICIENT_BUFFER && count &&
+        (buffer = malloc( length )) && !GetPackageInfo( reference, PACKAGE_FILTER_DIRECT, &length, buffer, &count ))
     {
-        wcscat( dirs, infos[i].path );
-        wcscat( dirs, L";" );
+        infos = (PACKAGE_INFO *)buffer;
+        for (i = 0; i < count; i++) dirs_len += wcslen( infos[i].path ) + 1;
+        if (!(dirs = malloc( (dirs_len + 1) * sizeof(WCHAR) ))) goto done;
+        dirs[0] = 0;
+        for (i = 0; i < count; i++)
+        {
+            wcscat( dirs, infos[i].path );
+            wcscat( dirs, L";" );
+        }
     }
 
     if (!(old_env = GetEnvironmentStringsW())) goto done;
     for (p = old_env; *p; p += wcslen( p ) + 1)
     {
         if (!wcsnicmp( p, L"PATH=", 5 )) old_path = p + 5;
+        if (is_background_marker( p )) have_marker = TRUE;
         env_len += wcslen( p ) + 1;
     }
-    if ((new_env = malloc( (env_len + dirs_len + 16) * sizeof(WCHAR) )))
+    if ((dirs || background || have_marker) &&
+        (new_env = malloc( (env_len + dirs_len + ARRAY_SIZE(marker) + 16) * sizeof(WCHAR) )))
     {
         WCHAR *out = new_env;
         BOOL have_path = FALSE;
 
         for (p = old_env; *p; p += wcslen( p ) + 1)
         {
-            if (!wcsnicmp( p, L"PATH=", 5 ))
+            if (is_background_marker( p )) continue;
+            if (dirs && !wcsnicmp( p, L"PATH=", 5 ))
             {
                 have_path = TRUE;
                 wcscpy( out, L"PATH=" );
@@ -132,10 +147,15 @@ static WCHAR *build_environment( const WCHAR *full_name )
             else wcscpy( out, p );
             out += wcslen( out ) + 1;
         }
-        if (!have_path)
+        if (dirs && !have_path)
         {
             wcscpy( out, L"PATH=" );
             wcscat( out, dirs );
+            out += wcslen( out ) + 1;
+        }
+        if (background)
+        {
+            wcscpy( out, marker );
             out += wcslen( out ) + 1;
         }
         *out = 0;
@@ -148,7 +168,7 @@ done:
     free( new_env );
     free( dirs );
     free( buffer );
-    ClosePackageInfo( reference );
+    if (reference) ClosePackageInfo( reference );
     return env;
 }
 
@@ -210,8 +230,11 @@ static ULONG WINAPI manager_Release( IApplicationActivationManager *iface )
     return ref;
 }
 
-static HRESULT WINAPI manager_ActivateApplication( IApplicationActivationManager *iface, const WCHAR *aumid,
-                                                   const WCHAR *arguments, ACTIVATEOPTIONS options, DWORD *pid )
+/* Start the application aumid with a duplicate of this process's token, its package context from the server's
+ * catalog; background: for an app service (the marker in its environment). On success *process (if given) is the
+ * process handle. */
+static HRESULT activate_application( const WCHAR *aumid, const WCHAR *arguments, BOOL background, HANDLE *process,
+                                     DWORD *pid )
 {
     WINE_TOKEN_PACKAGE_INFORMATION *info = NULL;
     HANDLE process_token = NULL, token = NULL;
@@ -223,18 +246,11 @@ static HRESULT WINAPI manager_ActivateApplication( IApplicationActivationManager
     NTSTATUS status;
     HRESULT hr;
 
-    TRACE( "iface %p, aumid %s, arguments %s, options %#x, pid %p.\n", iface, debugstr_w( aumid ),
-           debugstr_w( arguments ), options, pid );
-
-    if (!aumid || !pid) return E_INVALIDARG;
-    *pid = 0;
-
     if (!uwp_compatibility_enabled())
     {
         WARN( "UWP compatibility is not enabled.\n" );
         return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED );
     }
-    if (options) FIXME( "options %#x are ignored.\n", options );
 
     if (!OpenProcessToken( GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &process_token ))
         return HRESULT_FROM_WIN32( GetLastError() );
@@ -305,7 +321,7 @@ static HRESULT WINAPI manager_ActivateApplication( IApplicationActivationManager
         {
             memcpy( full_name, info->data, info->full_name_len );
             full_name[info->full_name_len / sizeof(WCHAR)] = 0;
-            environment = build_environment( full_name );
+            environment = build_environment( full_name, background );
             free( full_name );
         }
     }
@@ -316,9 +332,10 @@ static HRESULT WINAPI manager_ActivateApplication( IApplicationActivationManager
         WARN( "Failed to start %s, error %lu.\n", debugstr_w( path ), GetLastError() );
         goto done;
     }
-    *pid = pi.dwProcessId;
+    if (pid) *pid = pi.dwProcessId;
     CloseHandle( pi.hThread );
-    CloseHandle( pi.hProcess );
+    if (process) *process = pi.hProcess;
+    else CloseHandle( pi.hProcess );
     hr = S_OK;
 
 done:
@@ -329,6 +346,40 @@ done:
     free( info );
     if (token) CloseHandle( token );
     CloseHandle( process_token );
+    return hr;
+}
+
+static HRESULT WINAPI manager_ActivateApplication( IApplicationActivationManager *iface, const WCHAR *aumid,
+                                                   const WCHAR *arguments, ACTIVATEOPTIONS options, DWORD *pid )
+{
+    TRACE( "iface %p, aumid %s, arguments %s, options %#x, pid %p.\n", iface, debugstr_w( aumid ),
+           debugstr_w( arguments ), options, pid );
+
+    if (!aumid || !pid) return E_INVALIDARG;
+    *pid = 0;
+    if (options) FIXME( "options %#x are ignored.\n", options );
+    return activate_application( aumid, arguments, FALSE, NULL, pid );
+}
+
+/* the app-service broker's start of a provider (wine/appservice_host.h): the same path, the marker, the handle */
+HRESULT WINAPI WexActivateForAppService( const WCHAR *aumid, const WCHAR *arguments, HANDLE *process )
+{
+    HANDLE handle = NULL;
+    HRESULT hr;
+
+    TRACE( "aumid %s, arguments %s, process %p.\n", debugstr_w( aumid ), debugstr_w( arguments ), process );
+
+    if (!aumid || !process) return E_INVALIDARG;
+    *process = NULL;
+    if (FAILED(hr = activate_application( aumid, arguments, TRUE, &handle, NULL ))) return hr;
+    /* only what the broker needs: wait for it, end it, ask who it is */
+    if (!DuplicateHandle( GetCurrentProcess(), handle, GetCurrentProcess(), process,
+                          SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 0 ))
+    {
+        hr = HRESULT_FROM_WIN32( GetLastError() );
+        TerminateProcess( handle, 1 );
+    }
+    CloseHandle( handle );
     return hr;
 }
 

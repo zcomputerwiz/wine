@@ -27,6 +27,7 @@
 #include "wine/list.h"
 #include "wine/appservice_broker.h"
 #include "wine/appservice_host.h"
+#include "wine/wex_appx_record.h"
 
 /* One request of this end that waits for the other end's response. */
 struct as_wait
@@ -66,6 +67,10 @@ struct as_end
     /* a provider's end: its requests and its close wait until the host's callback has returned */
     BOOL                incoming_done;
     struct list         held_work;
+    /* a provider's end given to a WexAppServiceHostEx host: the broker's close goes to task_closed (its background
+     * task ends) instead of ServiceClosed */
+    WEX_APPSERVICE_CLOSED task_closed;
+    void               *task_context;
 };
 
 /* Bytes of received messages a process holds (from their first chunk until the buffer, or the request made of it,

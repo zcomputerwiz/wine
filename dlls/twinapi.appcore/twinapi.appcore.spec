@@ -125,3 +125,4 @@
 @ stdcall RegisterAppStateChangeNotification(ptr ptr ptr)
 @ stdcall UnregisterAppConstrainedChangeNotification(ptr)
 @ stdcall UnregisterAppStateChangeNotification(ptr)
+@ stdcall -private WexActivateForAppService(wstr wstr ptr)

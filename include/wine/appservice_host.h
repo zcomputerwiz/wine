@@ -1,6 +1,6 @@
 /*
- * The provider side of Windows.ApplicationModel.AppService before background activation (WineExplorer
- * docs/uwp/APP_SERVICES.md, phase 3): a private export of windows.applicationmodel.dll
+ * The provider side of Windows.ApplicationModel.AppService (WineExplorer docs/uwp/APP_SERVICES.md, phases 3 and 4):
+ * private exports of windows.applicationmodel.dll, and twinapi.appcore's start of a provider for an open
  *
  * Copyright 2026 WineExplorer contributors
  *
@@ -36,11 +36,49 @@
  * process registers its last callback again by itself). If it fails, the process is not hosted until the caller calls
  * again: the caller handles the failure itself (retry, or fail its activation).
  *
- * Users: windows.applicationmodel itself, phase 4's twinapi.appcore (BackgroundActivated) and the phase 3 test
- * fixture only. Get it with GetProcAddress( module, "WexAppServiceHost" ).
+ * Users: windows.applicationmodel itself, twinapi.appcore (BackgroundActivated, through WexAppServiceHostEx) and the
+ * phase 3 test fixture only. Get it with GetProcAddress( module, "WexAppServiceHost" ).
  */
 
 typedef void (CALLBACK *WEX_APPSERVICE_INCOMING)( void *context, IInspectable *connection, HSTRING caller_family );
 typedef HRESULT (WINAPI *PFN_WexAppServiceHost)( WEX_APPSERVICE_INCOMING callback, void *context );
+
+/*
+ * WexAppServiceHostEx (phase 4, twinapi.appcore's background activation): WexAppServiceHost, and
+ *
+ *   closed   when the broker closes a connection that came to callback (the caller closed it, or the caller's process
+ *            ended), closed is called for it on a threadpool thread, after callback has returned and after the
+ *            connection's earlier requests were queued, INSTEAD of the connection's ServiceClosed: on Windows the
+ *            provider's background task is canceled and ServiceClosed is not raised (measured, APP_SERVICES.md).
+ *            NULL: ServiceClosed as before. Not called when the provider closes the connection itself.
+ *   flags    WEX_APPSERVICE_HOST_IF_DECLARED: register only when this process's own catalog record makes its
+ *            application the host of the package's in-process services; otherwise S_FALSE, and no broker is started
+ *            or asked (a packaged application that only adds a BackgroundActivated handler costs nothing).
+ *   hosted   if not NULL, the HOSTED flags on success (APPSERVICE_HOSTED_BACKGROUND: the broker started this
+ *            process for an open), 0 otherwise.
+ *
+ * While a registration from WexAppServiceHostEx is under way, an OpenAsync of the same process waits for it (at most
+ * the control wait), so that an application's open of its own service finds it hosted.
+ * Get it with GetProcAddress( module, "WexAppServiceHostEx" ).
+ */
+#define WEX_APPSERVICE_HOST_IF_DECLARED     0x0001
+/* register on a threadpool thread and return at once (S_OK when it was queued); hosted must be NULL. An open of
+ * this process waits for it (see above). */
+#define WEX_APPSERVICE_HOST_ASYNC           0x0002
+
+typedef void (CALLBACK *WEX_APPSERVICE_CLOSED)( void *context, IInspectable *connection, UINT32 status );
+typedef HRESULT (WINAPI *PFN_WexAppServiceHostEx)( WEX_APPSERVICE_INCOMING callback, WEX_APPSERVICE_CLOSED closed,
+                                                   void *context, UINT32 flags, UINT32 *hosted );
+
+/*
+ * WexActivateForAppService (twinapi.appcore, for the app-service broker only): start the application aumid
+ * (PackageFamilyName!AppId) for an open of one of its package's in-process services, as
+ * IApplicationActivationManager::ActivateApplication starts an application (the caller's own token duplicated, the
+ * package context from the server's catalog, the dependency PATH), with arguments as its command line and
+ * APPSERVICE_BACKGROUND_VARIABLE in its environment. On success *process is a handle to the new process
+ * (SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION). Inherits no handle of the caller.
+ * Get it with GetProcAddress( module, "WexActivateForAppService" ).
+ */
+typedef HRESULT (WINAPI *PFN_WexActivateForAppService)( const WCHAR *aumid, const WCHAR *arguments, HANDLE *process );
 
 #endif /* __WINE_WINE_APPSERVICE_HOST_H */

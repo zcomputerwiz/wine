@@ -52,6 +52,43 @@ static struct list handlers[LIFECYCLE_EVENT_COUNT] =
 static enum lifecycle_state state = STATE_BACKGROUND;
 static BOOL exiting;
 
+/* A process the app-service broker started (background_*, under lifecycle_cs): no window drives the events, its tasks
+ * do. Suspending and Resuming are raised on the thread of the view (measured), and Resuming only once the Suspending
+ * handlers and their deferrals are done or their deadline passed (APP_SERVICES.md §4). resume_cs: one resume at a
+ * time. */
+enum background_state { BG_NONE, BG_RUNNING, BG_SUSPEND_QUEUED, BG_SUSPENDED };
+static enum background_state bg_state = BG_NONE;
+static ICoreDispatcher *bg_dispatcher;
+static CRITICAL_SECTION resume_cs;
+static CRITICAL_SECTION_DEBUG resume_cs_debug =
+{
+    0, 0, &resume_cs,
+    { &resume_cs_debug.ProcessLocksList, &resume_cs_debug.ProcessLocksList },
+      0, 0, { (DWORD_PTR)(__FILE__ ": resume_cs") }
+};
+static CRITICAL_SECTION resume_cs = { &resume_cs_debug, -1, 0, 0, 0, 0 };
+static LONG suspend_gen;            /* the background suspension under way (lifecycle_cs) */
+static LONG suspend_outstanding;    /* its handlers' phase, plus each of its deferrals not yet complete */
+static HANDLE suspend_settled;      /* manual reset: suspend_outstanding is 0 */
+static DWORD suspend_deadline;      /* GetTickCount */
+
+/* a deferral of an older suspension (completed after Resuming went on at its deadline) counts for nothing */
+static void suspend_release( LONG gen )
+{
+    EnterCriticalSection( &lifecycle_cs );
+    if (gen == suspend_gen && suspend_outstanding && !--suspend_outstanding) SetEvent( suspend_settled );
+    LeaveCriticalSection( &lifecycle_cs );
+}
+
+static LONG suspend_hold( LONG gen )
+{
+    EnterCriticalSection( &lifecycle_cs );
+    if (gen != suspend_gen || !suspend_outstanding) gen = 0;
+    else suspend_outstanding++;
+    LeaveCriticalSection( &lifecycle_cs );
+    return gen;
+}
+
 HRESULT lifecycle_add( enum lifecycle_event event, IUnknown *handler, EventRegistrationToken *token )
 {
     if (!handler || !token) return E_INVALIDARG;
@@ -72,6 +109,7 @@ struct deferral
     IClosable IClosable_iface;
     LONG ref;
     LONG completed;
+    LONG gen;           /* a Suspending deferral of background suspension gen: Resuming waits for it (0: none) */
 };
 
 static inline struct deferral *impl_from_ISuspendingDeferral( ISuspendingDeferral *iface )
@@ -135,7 +173,7 @@ static HRESULT WINAPI deferral_Complete( ISuspendingDeferral *iface )
     struct deferral *impl = impl_from_ISuspendingDeferral( iface );
 
     TRACE( "iface %p.\n", iface );
-    InterlockedExchange( &impl->completed, TRUE );
+    if (!InterlockedExchange( &impl->completed, TRUE ) && impl->gen) suspend_release( impl->gen );
     return S_OK;
 }
 
@@ -215,6 +253,7 @@ struct lifecycle_args
     LONG ref;
     enum lifecycle_event event;
     DateTime deadline;
+    LONG gen;           /* background suspension gen: its deferrals hold Resuming back (0: none) */
 };
 
 static inline struct lifecycle_args *impl_from_ISuspendingEventArgs( ISuspendingEventArgs *iface )
@@ -312,6 +351,7 @@ static HRESULT WINAPI operation_GetDeferral( ISuspendingOperation *iface, ISuspe
 
     if (!deferral) return E_POINTER;
     if (!(impl = deferral_create())) return E_OUTOFMEMORY;
+    if (impl_from_ISuspendingOperation( iface )->gen) impl->gen = suspend_hold( impl_from_ISuspendingOperation( iface )->gen );
     *deferral = &impl->ISuspendingDeferral_iface;
     return S_OK;
 }
@@ -406,7 +446,7 @@ static struct lifecycle_args *args_create( enum lifecycle_event event )
 
 /* ---- raising the events ------------------------------------------------------------------------------------ */
 
-static void raise( enum lifecycle_event event )
+static void raise_ex( enum lifecycle_event event, LONG gen )
 {
     struct lifecycle_args *args = NULL;
     IUnknown **list;
@@ -420,6 +460,7 @@ static void raise( enum lifecycle_event event )
         handler_list_snapshot_free( list, count );
         return;
     }
+    if (args) args->gen = gen;
     for (i = 0; i < count; i++)
     {
         switch (event)
@@ -446,6 +487,11 @@ static void raise( enum lifecycle_event event )
     if (args) ISuspendingEventArgs_Release( &args->ISuspendingEventArgs_iface );
 }
 
+static void raise( enum lifecycle_event event )
+{
+    raise_ex( event, 0 );
+}
+
 /* Suspending comes from the dispatcher of the view, after the handlers of the change of visibility */
 static void suspend_callback( void *context )
 {
@@ -463,6 +509,154 @@ void lifecycle_stop(void)
     EnterCriticalSection( &lifecycle_cs );
     exiting = TRUE;
     LeaveCriticalSection( &lifecycle_cs );
+}
+
+/* ---- a process the app-service broker started (appservice_task.c) ------------------------------------------ */
+
+/* on the view's thread: a queued suspension, unless a task came first */
+static void background_suspend_callback( void *context )
+{
+    LONG gen;
+
+    EnterCriticalSection( &lifecycle_cs );
+    if (bg_state != BG_SUSPEND_QUEUED || exiting)
+    {
+        LeaveCriticalSection( &lifecycle_cs );
+        return;
+    }
+    bg_state = BG_SUSPENDED;
+    if (!++suspend_gen) suspend_gen = 1;
+    gen = suspend_gen;
+    suspend_outstanding = 1;
+    ResetEvent( suspend_settled );
+    suspend_deadline = GetTickCount() + SUSPEND_DEADLINE_MS;
+    LeaveCriticalSection( &lifecycle_cs );
+    raise_ex( LIFECYCLE_SUSPENDING, gen );
+    suspend_release( gen );
+}
+
+/* On the view's thread, after Initialize: the process serves only its app services and has no window. It starts
+ * suspended, as measured: Suspending here, Resuming before its first BackgroundActivated. */
+BOOL lifecycle_background_start( ICoreDispatcher *dispatcher )
+{
+    HANDLE event;
+
+    if (!(event = CreateEventW( NULL, TRUE, TRUE, NULL ))) return FALSE;
+    EnterCriticalSection( &lifecycle_cs );
+    suspend_settled = event;
+    ICoreDispatcher_AddRef( (bg_dispatcher = dispatcher) );
+    bg_state = BG_SUSPEND_QUEUED;
+    LeaveCriticalSection( &lifecycle_cs );
+    background_suspend_callback( NULL );
+    return TRUE;
+}
+
+/* the last task ended: Suspending on the view's thread, soon (measured: in the same millisecond) */
+void lifecycle_background_suspend(void)
+{
+    ICoreDispatcher *dispatcher = NULL;
+
+    EnterCriticalSection( &lifecycle_cs );
+    if (bg_state == BG_RUNNING && !exiting)
+    {
+        bg_state = BG_SUSPEND_QUEUED;
+        ICoreDispatcher_AddRef( (dispatcher = bg_dispatcher) );
+    }
+    LeaveCriticalSection( &lifecycle_cs );
+    if (!dispatcher) return;
+    if (FAILED(dispatch_callback( dispatcher, background_suspend_callback, NULL )))
+    {
+        EnterCriticalSection( &lifecycle_cs );
+        if (bg_state == BG_SUSPEND_QUEUED) bg_state = BG_RUNNING;
+        LeaveCriticalSection( &lifecycle_cs );
+    }
+    ICoreDispatcher_Release( dispatcher );
+}
+
+struct resume_call
+{
+    HANDLE done;
+    LONG ref;
+};
+
+static void resume_call_release( struct resume_call *call )
+{
+    if (InterlockedDecrement( &call->ref )) return;
+    CloseHandle( call->done );
+    free( call );
+}
+
+static void background_resume_callback( void *context )
+{
+    struct resume_call *call = context;
+
+    raise( LIFECYCLE_RESUMING );
+    EnterCriticalSection( &lifecycle_cs );
+    if (bg_state == BG_SUSPENDED) bg_state = BG_RUNNING;
+    LeaveCriticalSection( &lifecycle_cs );
+    SetEvent( call->done );
+    resume_call_release( call );
+}
+
+/* A task comes (any thread but the view's): a suspended process gets Resuming on the view's thread first, once the
+ * Suspending handlers and their deferrals are done or the deadline passed; returns when Resuming was raised. A
+ * suspension still queued is dropped: no Suspending, no Resuming. */
+void lifecycle_background_resume(void)
+{
+    ICoreDispatcher *dispatcher = NULL;
+    struct resume_call *call;
+    DWORD wait;
+
+    EnterCriticalSection( &resume_cs );
+    EnterCriticalSection( &lifecycle_cs );
+    if (bg_state == BG_SUSPEND_QUEUED) bg_state = BG_RUNNING;
+    else if (bg_state == BG_SUSPENDED) ICoreDispatcher_AddRef( (dispatcher = bg_dispatcher) );
+    wait = suspend_deadline - GetTickCount();
+    LeaveCriticalSection( &lifecycle_cs );
+    if (!dispatcher)
+    {
+        LeaveCriticalSection( &resume_cs );
+        return;
+    }
+    if ((LONG)wait > 0 && WaitForSingleObject( suspend_settled, wait ) == WAIT_TIMEOUT)
+        WARN( "Suspending was not done by its deadline: resuming\n" );
+    if ((call = calloc( 1, sizeof(*call) )) && (call->done = CreateEventW( NULL, TRUE, FALSE, NULL )))
+    {
+        call->ref = 2;
+        if (SUCCEEDED(dispatch_callback( dispatcher, background_resume_callback, call )))
+        {
+            /* the view's thread is gone only when the process ends: do not wait for ever */
+            if (WaitForSingleObject( call->done, 30000 )) WARN( "Resuming was not raised\n" );
+        }
+        else call->ref--;
+        resume_call_release( call );
+    }
+    else free( call );
+    ICoreDispatcher_Release( dispatcher );
+    LeaveCriticalSection( &resume_cs );
+}
+
+/* the handlers of CoreApplication.BackgroundActivated, on the calling thread (measured: not the view's) */
+void lifecycle_raise_background_activated( IBackgroundActivatedEventArgs *args )
+{
+    IUnknown **list;
+    unsigned int i, count;
+
+    list = handler_list_snapshot( &handlers[LIFECYCLE_BACKGROUND_ACTIVATED], &lifecycle_cs, &count );
+    for (i = 0; i < count; i++)
+        IEventHandler_BackgroundActivatedEventArgs_Invoke( (IEventHandler_BackgroundActivatedEventArgs *)list[i], NULL,
+                                                           args );
+    handler_list_snapshot_free( list, count );
+}
+
+BOOL lifecycle_has_background_handlers(void)
+{
+    BOOL ret;
+
+    EnterCriticalSection( &lifecycle_cs );
+    ret = !list_empty( &handlers[LIFECYCLE_BACKGROUND_ACTIVATED] );
+    LeaveCriticalSection( &lifecycle_cs );
+    return ret;
 }
 
 static void visibility_changed( ICoreWindow *window, BOOL visible )

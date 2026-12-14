@@ -39,6 +39,8 @@
 #define WIDL_using_Windows_Security_EnterpriseData
 #define WIDL_using_Windows_UI_Core
 #define WIDL_using_Windows_ApplicationModel_Activation
+#define WIDL_using_Windows_ApplicationModel_Background
+#define WIDL_using_Windows_ApplicationModel_AppService
 #define WIDL_using_Windows_System
 #define WIDL_using_Windows_Storage_Streams
 #define WIDL_using_Windows_Foundation_Collections
@@ -62,6 +64,8 @@
 #define WIDL_using_Windows_ApplicationModel_Core
 #include "windows.applicationmodel.core.h"
 #include "windows.applicationmodel.h"
+#include "windows.applicationmodel.background.h"
+#include "windows.applicationmodel.appservice.h"
 #define WIDL_using_Windows_ApplicationModel_DataTransfer
 #include "windows.applicationmodel.datatransfer.h"
 #include "windows.ui.notifications.h"   /* TileActivatedInfo, ILaunchActivatedEventArgs2 */
@@ -104,6 +108,16 @@ extern HRESULT lifecycle_add( enum lifecycle_event event, IUnknown *handler, Eve
 extern HRESULT lifecycle_remove( enum lifecycle_event event, EventRegistrationToken token );
 extern void lifecycle_watch_window( ICoreWindow *window );
 extern void lifecycle_stop(void);
+extern BOOL lifecycle_background_start( ICoreDispatcher *dispatcher );
+extern void lifecycle_background_suspend(void);
+extern void lifecycle_background_resume(void);
+extern void lifecycle_raise_background_activated( IBackgroundActivatedEventArgs *args );
+extern BOOL lifecycle_has_background_handlers(void);
+
+/* appservice_task.c: BackgroundActivated for app services (WineExplorer APP_SERVICES.md §4) */
+extern void appservice_read_marker(void);
+extern BOOL appservice_started_for_background( ICoreDispatcher *dispatcher );
+extern void appservice_host_if_declared(void);
 extern ICoreApplicationView *core_view_for_current_thread(void);
 extern ICoreApplicationView *core_view_main(void);
 extern void core_view_detach( ICoreApplicationView *view );

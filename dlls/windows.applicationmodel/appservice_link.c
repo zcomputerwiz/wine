@@ -40,6 +40,9 @@
  *  - A provider's end holds its requests and its close until the host's callback for it has returned, so the
  *    callback subscribes RequestReceived before any request is raised.
  *  - After the pipe breaks, a process that hosted registers again once (a new broker, started by whoever may).
+ *  - Phase 4: twinapi.appcore hosts through WexAppServiceHostEx. Its connections end as background tasks (the
+ *    broker's close cancels the task instead of raising ServiceClosed), it learns from HOSTED whether the broker
+ *    started the process for an open, and an open of the same process waits for its registration under way.
  *  - Sending keeps at most APPSERVICE_WINDOW bytes unacknowledged per end; one message at a time per end.
  *  - When the pipe breaks, every open end is closed as if the broker had sent CLOSED Unknown.
  */
@@ -47,6 +50,7 @@
 #include "appservice_private.h"
 
 #include <sddl.h>
+#include "appmodel.h"
 
 #include "wine/debug.h"
 #include "wine/wex_pipe.h"
@@ -95,6 +99,7 @@ struct ctl_wait
     HANDLE         event;
     BOOL           done;
     UINT32         status;
+    UINT32         flags;           /* HOSTED: APPSERVICE_HOSTED_BACKGROUND */
     struct as_end *end;             /* OPEN: the end the reader opens on success */
 };
 
@@ -106,6 +111,12 @@ static struct list ctl_waits = LIST_INIT( ctl_waits );       /* as_cs */
 static UINT32 next_ctl_request = 1;
 static WEX_APPSERVICE_INCOMING host_callback;                 /* as_cs */
 static void *host_context;
+/* the end of a connection that came to the host (WexAppServiceHostEx): set by the app's last registration, kept across
+ * re-registrations after a broken pipe (they register the same callback and context) */
+static WEX_APPSERVICE_CLOSED host_closed;                     /* as_cs */
+/* registrations of WexAppServiceHostEx under way: an open of this process waits for them (as_cs) */
+static unsigned int host_pending;
+static CONDITION_VARIABLE host_pending_done = CONDITION_VARIABLE_INIT;
 static UINT64 recv_held;            /* as_cs: bytes of received messages held (APPSERVICE_RECEIVER_BUDGET) */
 static UINT64 recv_complete;        /* as_cs: the part of them in complete messages (requests, responses) */
 static UINT64 recv_seq;             /* as_cs: counts first chunks */
@@ -430,7 +441,11 @@ static void CALLBACK work_proc( TP_CALLBACK_INSTANCE *instance, void *arg )
         as_connection_request( work->connection, work->request_id, work->data, work->size );
         break;
     case WORK_CLOSED:
-        as_connection_closed( work->connection, work->status );
+        /* a background task's connection: its task is canceled, ServiceClosed is not raised (measured) */
+        if (work->end && work->end->task_closed)
+            work->end->task_closed( work->end->task_context, (IInspectable *)work->connection, work->status );
+        else
+            as_connection_closed( work->connection, work->status );
         break;
     case WORK_INCOMING:
         work->callback( work->context, (IInspectable *)work->connection, work->family );
@@ -666,6 +681,7 @@ static void handle_incoming( const struct appservice_header *hdr, const BYTE *pa
 {
     IAppServiceConnection *connection;
     WEX_APPSERVICE_INCOMING callback;
+    WEX_APPSERVICE_CLOSED closed;
     struct as_end *end;
     struct work *work;
     void *context;
@@ -678,6 +694,7 @@ static void handle_incoming( const struct appservice_header *hdr, const BYTE *pa
     EnterCriticalSection( &as_cs );
     callback = host_callback;
     context = host_context;
+    closed = host_closed;
     LeaveCriticalSection( &as_cs );
     /* no host here: the broker closes the connection when this process ends */
     if (!callback || FAILED(as_connection_create_provider( (const WCHAR *)payload, name_len, &end, &connection )))
@@ -697,6 +714,8 @@ static void handle_incoming( const struct appservice_header *hdr, const BYTE *pa
     end->id = hdr->connection;
     end->open = TRUE;
     end->provider = TRUE;
+    end->task_closed = closed;
+    end->task_context = context;
     end->incoming_done = FALSE;                 /* its requests wait for the callback */
     list_add_tail( &link_ends, &end->entry );   /* the link keeps the creation reference */
     LeaveCriticalSection( &as_cs );
@@ -734,6 +753,7 @@ static void dispatch( const struct appservice_header *hdr, const BYTE *payload, 
         list_remove( &ctl->entry );
         list_init( &ctl->entry );
         ctl->status = hdr->status;
+        ctl->flags = hdr->flags;
         /* the end opens here, before any chunk of its can be read */
         if (hdr->kind == APPSERVICE_OPENED && !hdr->status && ctl->end)
         {
@@ -762,6 +782,7 @@ static void dispatch( const struct appservice_header *hdr, const BYTE *payload, 
         {
             work->kind = WORK_CLOSED;
             work->connection = closed;     /* the link's reference goes to the work */
+            work->end = end;
             work->status = hdr->status;
             closed = NULL;
             /* after the provider's callback and the requests that came before */
@@ -816,6 +837,7 @@ static void link_broken(void)
         {
             work->kind = WORK_CLOSED;
             work->connection = closed;
+            work->end = end;
             work->status = APPSERVICE_CLOSED_UNKNOWN;
             if (!hold_work( end, work )) list_add_tail( &later, &work->entry );
         }
@@ -947,9 +969,9 @@ failed:
     return FALSE;
 }
 
-/* send a control message and wait for its answer: the answer's status, or *status untouched on failure */
+/* send a control message and wait for its answer: the answer's status (and flags), or *status untouched on failure */
 static BOOL control( UINT16 kind, UINT16 answer, const void *payload, UINT32 len, UINT64 total, struct as_end *end,
-                     UINT32 *status )
+                     UINT32 *status, UINT32 *flags )
 {
     struct ctl_wait wait = { 0 };
     BOOL ok;
@@ -967,6 +989,7 @@ static BOOL control( UINT16 kind, UINT16 answer, const void *payload, UINT32 len
     EnterCriticalSection( &as_cs );
     list_remove( &wait.entry );
     if (wait.done) *status = wait.status;
+    if (wait.done && flags) *flags = wait.flags;
     ok = ok && wait.done;
     LeaveCriticalSection( &as_cs );
     CloseHandle( wait.event );
@@ -995,6 +1018,18 @@ void as_end_cleanup( struct as_end *end )
     DeleteCriticalSection( &end->send_cs );
 }
 
+/* an application that hosts its own services and opens one of them right after adding its BackgroundActivated handler
+ * (WexAppServiceHostEx, asynchronous) must find itself hosted, or the broker would start a second process for it */
+static void wait_host_pending(void)
+{
+    DWORD start = GetTickCount(), spent;
+
+    EnterCriticalSection( &as_cs );
+    while (host_pending && (spent = GetTickCount() - start) < LINK_CONTROL_WAIT_MS)
+        SleepConditionVariableCS( &host_pending_done, &as_cs, LINK_CONTROL_WAIT_MS - spent );
+    LeaveCriticalSection( &as_cs );
+}
+
 UINT32 as_link_open( struct as_end *end, const WCHAR *family, UINT32 family_len, const WCHAR *name, UINT32 name_len )
 {
     WCHAR payload[APPSERVICE_FAMILY_MAX + APPSERVICE_NAME_MAX];
@@ -1002,11 +1037,12 @@ UINT32 as_link_open( struct as_end *end, const WCHAR *family, UINT32 family_len,
 
     /* the broker answers anything longer with Unknown too; nothing is sent for it */
     if (family_len > APPSERVICE_FAMILY_MAX || name_len > APPSERVICE_NAME_MAX) return APPSERVICE_STATUS_UNKNOWN;
+    wait_host_pending();
     if (!link_get( &status )) return status;
     memcpy( payload, family, family_len * sizeof(WCHAR) );
     memcpy( payload + family_len, name, name_len * sizeof(WCHAR) );
     if (!control( APPSERVICE_OPEN, APPSERVICE_OPENED, payload, (family_len + name_len) * sizeof(WCHAR),
-                  family_len * sizeof(WCHAR), end, &status ))
+                  family_len * sizeof(WCHAR), end, &status, NULL ))
         return APPSERVICE_STATUS_APP_UNAVAILABLE;
     TRACE( "open of %s in %s: %u (end %u)\n", debugstr_wn( name, name_len ), debugstr_wn( family, family_len ),
            status, end->id );
@@ -1082,14 +1118,15 @@ void as_link_close( struct as_end *end )
     IAppServiceConnection_Release( closed );
 }
 
-/* ---- the provider (phase 3: before BackgroundActivated) ---- */
+/* ---- the provider (WexAppServiceHost; twinapi.appcore's BackgroundActivated through WexAppServiceHostEx) ---- */
 
 /* register callback with the broker; for the rehoster (gen set) only while no host is registered and the app has not
- * called WexAppServiceHost since, else S_FALSE without sending anything */
-static HRESULT host_register( WEX_APPSERVICE_INCOMING callback, void *context, const LONG *gen )
+ * called WexAppServiceHost since, else S_FALSE without sending anything. *hosted: the HOSTED flags. */
+static HRESULT host_register_flags( WEX_APPSERVICE_INCOMING callback, void *context, const LONG *gen, UINT32 *hosted )
 {
-    UINT32 status = E_FAIL;
+    UINT32 status = E_FAIL, flags = 0;
 
+    if (hosted) *hosted = 0;
     if (!link_get( &status )) return HRESULT_FROM_WIN32( ERROR_SERVICE_NOT_ACTIVE );
     /* set first: an INCOMING may come right after HOSTED */
     EnterCriticalSection( &as_cs );
@@ -1102,26 +1139,164 @@ static HRESULT host_register( WEX_APPSERVICE_INCOMING callback, void *context, c
     host_context = context;
     LeaveCriticalSection( &as_cs );
     status = E_FAIL;
-    if (!control( APPSERVICE_HOST, APPSERVICE_HOSTED, NULL, 0, 0, NULL, &status ) || status)
+    if (!control( APPSERVICE_HOST, APPSERVICE_HOSTED, NULL, 0, 0, NULL, &status, &flags ) || status)
     {
         EnterCriticalSection( &as_cs );
         if (host_callback == callback && host_context == context) host_callback = NULL;
         LeaveCriticalSection( &as_cs );
         return status ? (HRESULT)status : E_FAIL;
     }
+    if (hosted) *hosted = flags;
     return S_OK;
+}
+
+static HRESULT host_register( WEX_APPSERVICE_INCOMING callback, void *context, const LONG *gen )
+{
+    return host_register_flags( callback, context, gen, NULL );
+}
+
+/* the app's own registration replaces whatever was lost or is being re-registered: a lost callback must not be
+ * re-armed by this call's link_get, and a running rehoster stops (host_gen) */
+static void host_replace( WEX_APPSERVICE_CLOSED closed )
+{
+    EnterCriticalSection( &as_cs );
+    host_gen++;
+    lost_callback = NULL;
+    lost_context = NULL;
+    host_closed = closed;
+    LeaveCriticalSection( &as_cs );
 }
 
 HRESULT WINAPI WexAppServiceHost( WEX_APPSERVICE_INCOMING callback, void *context )
 {
     TRACE( "callback %p, context %p.\n", callback, context );
     if (!callback) return E_POINTER;
-    /* the app's own registration replaces whatever was lost or is being re-registered: a lost callback must not be
-     * re-armed by this call's link_get, and a running rehoster stops (host_gen) */
-    EnterCriticalSection( &as_cs );
-    host_gen++;
-    lost_callback = NULL;
-    lost_context = NULL;
-    LeaveCriticalSection( &as_cs );
+    host_replace( NULL );
     return host_register( callback, context, NULL );
+}
+
+/* The catalog directories, as the Wine server and kernelbase read them: the user's in the prefix, then the machine's */
+static BOOL catalog_record_path( BOOL machine, const WCHAR *full_name, WCHAR *path, size_t size )
+{
+    WCHAR dir[MAX_PATH];
+    DWORD len;
+
+    if (machine) return swprintf( path, size, L"\\\\?\\%s\\%s.wexappx", WEX_RECORD_MACHINE_CATALOG, full_name ) > 0;
+    len = GetEnvironmentVariableW( L"WINECONFIGDIR", dir, ARRAY_SIZE(dir) );
+    if (!len || len >= ARRAY_SIZE(dir) || wcsncmp( dir, L"\\??\\", 4 )) return FALSE;
+    return swprintf( path, size, L"\\\\?\\%s\\appx-catalog\\%s.wexappx", dir + 4, full_name ) > 0;
+}
+
+/* ordinal, ignoring ASCII case: the broker's compare of application ids (letters, digits and dots) */
+static int compare_app_ids( const struct wex_record_field *a, const struct wex_record_field *b )
+{
+    size_t i;
+
+    for (i = 0; i < a->len && i < b->len; i++)
+    {
+        WCHAR ca = wex_record_lower( a->str[i] ), cb = wex_record_lower( b->str[i] );
+        if (ca != cb) return ca < cb ? -1 : 1;
+    }
+    return a->len < b->len ? -1 : a->len > b->len ? 1 : 0;
+}
+
+/* WEX_APPSERVICE_HOST_IF_DECLARED: whether this process's application hosts its package's in-process services, by its
+ * own catalog record (the broker's rule: the first in-process declarer by Id, ordinal, ignoring case). Only a hint
+ * against starting a broker for nothing: the broker checks HOST again. */
+static BOOL host_declared(void)
+{
+    WCHAR full_name[WEX_RECORD_FULL_NAME_MAX + 1], aumid[WEX_RECORD_FULL_NAME_MAX + WEX_RECORD_APP_ID_MAX + 2];
+    WCHAR path[MAX_PATH + WEX_RECORD_FULL_NAME_MAX + 32], *text = NULL, *bang;
+    struct wex_record_field name_field, root, root_rel, fields[4], host = { NULL, 0 }, own;
+    const WCHAR *pos, *end;
+    UINT32 len = ARRAY_SIZE(full_name);
+    LARGE_INTEGER size;
+    DWORD done;
+    HANDLE file = INVALID_HANDLE_VALUE;
+    BOOL ret = FALSE;
+    size_t text_len = 0;
+    int machine, count;
+
+    if (GetCurrentPackageFullName( &len, full_name )) return FALSE;
+    len = ARRAY_SIZE(aumid);
+    if (GetCurrentApplicationUserModelId( &len, aumid ) || !(bang = wcschr( aumid, '!' ))) return FALSE;
+    own.str = bang + 1;
+    own.len = wcslen( own.str );
+    for (machine = 0; machine < 2 && file == INVALID_HANDLE_VALUE; machine++)
+    {
+        if (!catalog_record_path( machine, full_name, path, ARRAY_SIZE(path) )) continue;
+        file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL );
+    }
+    if (file == INVALID_HANDLE_VALUE) return FALSE;
+    if (GetFileSizeEx( file, &size ) && size.QuadPart > 0 && size.QuadPart <= WEX_RECORD_MAX_BYTES &&
+        !(size.QuadPart & 1) && (text = malloc( size.QuadPart )) &&
+        ReadFile( file, text, size.QuadPart, &done, NULL ) && done == size.QuadPart)
+        text_len = size.QuadPart / sizeof(WCHAR);
+    CloseHandle( file );
+    name_field.str = full_name;
+    name_field.len = wcslen( full_name );
+    if (text_len && wex_record_check( text, text_len, &name_field, &root, &root_rel ))
+    {
+        pos = text;
+        end = text + text_len;
+        while ((count = wex_record_next_line( &pos, end, fields )) > 0)
+        {
+            if (!wex_record_is_keyword( &fields[0], "appservice" ) || count != 3) continue;
+            if (!host.str || compare_app_ids( &fields[1], &host ) < 0) host = fields[1];
+        }
+        ret = host.str && !compare_app_ids( &host, &own );
+    }
+    free( text );
+    TRACE( "%s hosts the in-process services of %s: %d\n", debugstr_w( own.str ), debugstr_w( full_name ), ret );
+    return ret;
+}
+
+struct host_async
+{
+    WEX_APPSERVICE_INCOMING callback;
+    void *context;
+};
+
+static void CALLBACK host_async_proc( TP_CALLBACK_INSTANCE *instance, void *arg )
+{
+    struct host_async *async = arg;
+    HRESULT hr = host_register( async->callback, async->context, NULL );
+
+    if (FAILED(hr)) WARN( "registration as the host failed: %#lx\n", hr );
+    free( async );
+    EnterCriticalSection( &as_cs );
+    host_pending--;
+    WakeAllConditionVariable( &host_pending_done );
+    LeaveCriticalSection( &as_cs );
+}
+
+HRESULT WINAPI WexAppServiceHostEx( WEX_APPSERVICE_INCOMING callback, WEX_APPSERVICE_CLOSED closed, void *context,
+                                    UINT32 flags, UINT32 *hosted )
+{
+    struct host_async *async;
+    HRESULT hr;
+
+    TRACE( "callback %p, closed %p, context %p, flags %#x, hosted %p.\n", callback, closed, context, flags, hosted );
+    if (hosted) *hosted = 0;
+    if (!callback) return E_POINTER;
+    if (flags & ~(WEX_APPSERVICE_HOST_IF_DECLARED | WEX_APPSERVICE_HOST_ASYNC)) return E_INVALIDARG;
+    if ((flags & WEX_APPSERVICE_HOST_ASYNC) && hosted) return E_INVALIDARG;
+    if ((flags & WEX_APPSERVICE_HOST_IF_DECLARED) && !host_declared()) return S_FALSE;
+    host_replace( closed );
+    if (!(flags & WEX_APPSERVICE_HOST_ASYNC)) return host_register_flags( callback, context, NULL, hosted );
+
+    if (!(async = malloc( sizeof(*async) ))) return E_OUTOFMEMORY;
+    async->callback = callback;
+    async->context = context;
+    EnterCriticalSection( &as_cs );
+    host_pending++;
+    LeaveCriticalSection( &as_cs );
+    if (TrySubmitThreadpoolCallback( host_async_proc, async, NULL )) return S_OK;
+    hr = HRESULT_FROM_WIN32( GetLastError() );
+    free( async );
+    EnterCriticalSection( &as_cs );
+    host_pending--;
+    WakeAllConditionVariable( &host_pending_done );
+    LeaveCriticalSection( &as_cs );
+    return hr;
 }
