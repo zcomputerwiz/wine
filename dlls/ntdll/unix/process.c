@@ -2278,6 +2278,16 @@ NTSTATUS remote_process_token( HANDLE process, ACCESS_MASK access, ULONG attribu
     return remote_process_call( process, WEX_PCALL_TOKEN, access, attributes, NULL, 0, NULL, handle );
 }
 
+/* WineExplorer BWO-12: NtDuplicateObject from session 0 with a session's process as the source and the caller as
+ * the destination (the source handle's value travels as the address, the options as the size) */
+NTSTATUS remote_process_dup( HANDLE process, HANDLE source, ACCESS_MASK access, ULONG attributes, ULONG options,
+                             HANDLE *handle )
+{
+    return remote_process_call( process, WEX_PCALL_DUP, access, attributes,
+                                (const void *)(ULONG_PTR)wine_server_obj_handle( source ),
+                                options & DUPLICATE_SAME_ACCESS, NULL, handle );
+}
+
 NTSTATUS WINAPI NtOpenProcess( HANDLE *handle, ACCESS_MASK access,
                                const OBJECT_ATTRIBUTES *attr, const CLIENT_ID *id )
 {

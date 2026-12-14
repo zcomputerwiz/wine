@@ -1438,18 +1438,19 @@ static void session0_link_event( struct fd *fd, int event )
         /* a session link: answers to orders, or the session's server is gone (end of file) */
         struct wex_session0_order_reply *answer = buf;
 
+        /* X0: an X frame. A descriptor goes with it to x_conn_frame, which keeps one only on the reply to a call of
+         * session 0 that asked for one (BWO-12, a duplicated file) and otherwise closes it and drops the frame as
+         * malformed (C4) */
+        if (n >= (ssize_t)sizeof(unsigned int) && link->x && *(const unsigned int *)buf == WEX_X_MAGIC)
+        {
+            x_conn_frame( link->x, buf, n, bad, channel );
+            free( buf );
+            return;
+        }
         if (channel != -1)
         {
             close( channel );
             bad = 1;
-        }
-        /* X0: an X frame */
-        if (n >= (ssize_t)sizeof(unsigned int) && link->x && *(const unsigned int *)buf == WEX_X_MAGIC)
-        {
-            /* (any descriptor was closed above and the frame marked bad: session 0 takes none, C4) */
-            x_conn_frame( link->x, buf, n, bad, -1 );
-            free( buf );
-            return;
         }
         /* exactly one answer per order sent; anything else is ignored */
         if (n == sizeof(*answer) && answer->magic == WEX_SESSION0_MAGIC && link->outstanding &&

@@ -147,6 +147,10 @@ struct wex_session0_order_reply
                                    * (as an OPEN of WEX_X_KIND_PROCESS: struct wex_x_granted), struct wex_x_launch_reply */
 #define WEX_X_LAUNCH_CTL      17  /* B216 step 2: session 0 to a user's server: struct wex_x_launch_ctl (resume the
                                    * launch, or end it while it never ran); reply: status */
+#define WEX_X_DUP             18  /* BWO-12: session 0 to a user's server: struct wex_x_dup_req on a process reference
+                                   * (PROCESS_DUP_HANDLE); reply: struct wex_x_dup_reply and, for a file, its descriptor
+                                   * re-opened for the rights given (an owner without the frame answers
+                                   * STATUS_NOT_SUPPORTED, so the version stays) */
 #define WEX_X_REPLY           0x80000000
 
 /* OPEN kinds; the lab build has its counter */
@@ -339,6 +343,8 @@ struct wex_x_info_req
 #define WEX_PCALL_READ        1   /* NtReadVirtualMemory (X4) */
 #define WEX_PCALL_TOKEN       2   /* NtOpenProcessTokenEx (X4) */
 #define WEX_PCALL_LAUNCH      3   /* B216 step 2: a process started in a linked session (new_process, session 0) */
+#define WEX_PCALL_DUP         4   /* BWO-12: NtDuplicateObject out of a session's process into the caller (addr: the
+                                   * handle value, size: the options) */
 
 /* X4: a read of a process's memory (PROCESS_VM_READ in the reference): at most WEX_X_MAX_READ bytes a request, so the
  * reply stays in one frame; larger reads are split by the holder */
@@ -360,6 +366,23 @@ struct wex_x_token_req
 struct wex_x_token_reply
 {
     unsigned int       granted;    /* the rights the owner's check of the token's descriptor gave */
+    unsigned int       reserved;
+};
+
+/* BWO-12: a handle of the process duplicated into session 0 (a disk file only, for now) */
+#define WEX_X_DUP_FILE        1
+struct wex_x_dup_req
+{
+    unsigned long long handle;     /* the handle value in the owner's process */
+    unsigned int       access;     /* asked for (generic rights mapped by the owner), unless DUPLICATE_SAME_ACCESS */
+    unsigned int       options;    /* DUPLICATE_SAME_ACCESS or 0 */
+};
+
+struct wex_x_dup_reply
+{
+    unsigned int       granted;    /* the source handle's access, intersected with the request */
+    unsigned int       type;       /* WEX_X_DUP_* */
+    unsigned int       sharing;    /* the file's sharing (information) */
     unsigned int       reserved;
 };
 

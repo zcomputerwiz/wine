@@ -2023,6 +2023,11 @@ NTSTATUS WINAPI NtDuplicateObject( HANDLE source_process, HANDLE source, HANDLE 
     server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
 
     if (fd != -1) close( fd );
+    /* WineExplorer BWO-12: in session 0, a session's process as the source (its server serves the duplicate), into
+     * this process only, without DUPLICATE_CLOSE_SOURCE */
+    if (ret == STATUS_NOT_SUPPORTED && dest && dest_process == NtCurrentProcess() &&
+        !(options & DUPLICATE_CLOSE_SOURCE) && source_process != NtCurrentProcess())
+        ret = remote_process_dup( source_process, source, access, attributes, options, dest );
     return ret;
 }
 

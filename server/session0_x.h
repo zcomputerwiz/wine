@@ -81,6 +81,10 @@ struct x_kind_ops
      * struct wex_x_granted (malloc'ed in *data) and the descriptor it sends (*fd, the caller's to close; -1: none) */
     unsigned int (*reply)( struct object *obj, unsigned int granted, int created, void **data, size_t *size,
                            int *fd );
+    /* BWO-12, WEX_X_DUP (may be NULL: STATUS_NOT_SUPPORTED): a handle of obj (a process) for session 0: the reply
+     * and the descriptor it sends (*fd, the caller's to close) */
+    unsigned int (*dup)( struct object *obj, unsigned int granted, const struct wex_x_dup_req *req,
+                         struct wex_x_dup_reply *reply, int *fd );
 };
 extern void x_register_kind( const struct x_kind_ops *ops );
 /* the object may have become ready: armed subscriptions on it get their notice */

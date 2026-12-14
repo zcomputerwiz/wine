@@ -33,6 +33,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 
 #include "ntstatus.h"
@@ -210,6 +213,93 @@ static unsigned int xproc_token( struct object *obj, unsigned int granted, struc
     return STATUS_SUCCESS;
 }
 
+/* BWO-12: a handle of the process for session 0 (DuplicateHandle with this process as the source and session 0's
+ * caller as the destination), by its value in the process's table. The reference must hold PROCESS_DUP_HANDLE
+ * (decided at the open for the opener's token: an impersonated client's, BWO-11). The duplicate gets the source
+ * handle's access, intersected with the request: never more. Only a disk file is served: its descriptor is re-opened
+ * with the access that gives (read, write, append, or neither), so session 0 holds nothing the handle did not.
+ * Any other type: STATUS_NOT_SUPPORTED, with a FIXME once per type. */
+static unsigned int xproc_dup( struct object *obj, unsigned int granted, const struct wex_x_dup_req *req,
+                               struct wex_x_dup_reply *reply, int *fd_out )
+{
+    static const struct type_descr *warned[32];
+    struct process *process = (struct process *)obj;
+    obj_handle_t handle = (obj_handle_t)req->handle;
+    unsigned int src_access, access, status, i;
+    struct object *src;
+    struct fd *fd;
+    struct stat st;
+    char path[32];
+    int unix_fd, flags, read_ok, write_ok, append_ok;
+
+    *fd_out = -1;
+    if (!(granted & PROCESS_DUP_HANDLE)) return STATUS_ACCESS_DENIED;
+    if (req->options & ~DUPLICATE_SAME_ACCESS) return STATUS_NOT_SUPPORTED;
+    /* no pseudo-handles: they would name this server's own caller, not the process */
+    if (!handle || req->handle != handle || handle >= 0xfffffff0) return STATUS_INVALID_HANDLE;
+    if (!process->running_threads) return STATUS_PROCESS_IS_TERMINATING;
+    clear_error();
+    if (!(src = get_handle_obj( process, handle, 0, NULL )))
+    {
+        status = get_error();
+        clear_error();
+        return status ? status : STATUS_INVALID_HANDLE;
+    }
+    if (src->ops->type != &file_type)
+    {
+        for (i = 0; i < ARRAY_SIZE(warned) && warned[i] && warned[i] != src->ops->type; i++) ;
+        if (i < ARRAY_SIZE(warned) && !warned[i])
+        {
+            const struct unicode_str *name = &src->ops->type->name;
+            char type_name[32];
+            unsigned int j, n = min( name->len / sizeof(WCHAR), sizeof(type_name) - 1 );
+
+            for (j = 0; j < n; j++) type_name[j] = name->str[j] < 0x80 ? (char)name->str[j] : '?';
+            type_name[n] = 0;
+            warned[i] = src->ops->type;
+            fprintf( stderr, "x0: FIXME: a duplicate for session 0 of a %s handle is not supported\n", type_name );
+        }
+        release_object( src );
+        return STATUS_NOT_SUPPORTED;
+    }
+    src_access = get_handle_access( process, handle );
+    access = (req->options & DUPLICATE_SAME_ACCESS) ? src_access : map_obj_access( src, req->access ) & src_access;
+    fd = get_obj_fd( src );
+    release_object( src );
+    if (!fd) return STATUS_OBJECT_TYPE_MISMATCH;
+    unix_fd = get_unix_fd( fd );
+    release_object( fd );
+    if (unix_fd == -1 || fstat( unix_fd, &st ) == -1 || !S_ISREG( st.st_mode ))
+    {
+        clear_error();
+        return STATUS_NOT_SUPPORTED;  /* a directory, a device or a pipe opened as a file: not sent */
+    }
+    read_ok = !!(access & (FILE_READ_DATA | FILE_EXECUTE));
+    write_ok = !!(access & FILE_WRITE_DATA);
+    append_ok = !write_ok && (access & FILE_APPEND_DATA);
+    if (read_ok && (write_ok || append_ok)) flags = O_RDWR;
+    else if (write_ok || append_ok) flags = O_WRONLY;
+    else if (read_ok) flags = O_RDONLY;
+#ifdef O_PATH
+    else flags = O_PATH;  /* neither: a descriptor that can neither read nor write */
+#else
+    else flags = O_RDONLY;
+#endif
+    if (append_ok) flags |= O_APPEND;
+    snprintf( path, sizeof(path), "/proc/self/fd/%d", unix_fd );
+    if ((*fd_out = open( path, flags | O_CLOEXEC | O_NOCTTY )) == -1)
+    {
+        file_set_error();
+        status = get_error();
+        clear_error();
+        return status ? status : STATUS_ACCESS_DENIED;
+    }
+    reply->granted = access;
+    reply->type = WEX_X_DUP_FILE;
+    reply->sharing = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    return STATUS_SUCCESS;
+}
+
 static const struct x_kind_ops process_kind =
 {
     .kind        = WEX_X_KIND_PROCESS,
@@ -220,6 +310,7 @@ static const struct x_kind_ops process_kind =
     .info        = xproc_info,
     .read        = xproc_read,
     .token       = xproc_token,
+    .dup         = xproc_dup,
 };
 
 /* a process of this server ended: session 0's subscriptions to it get their death notice */
@@ -269,6 +360,8 @@ struct x_pcall
     unsigned int               data_size; /* the bytes asked for */
     struct token              *token;     /* the token, built here from the owner's description */
     unsigned int               token_access;
+    struct object             *dup;       /* BWO-12: the duplicated object, made here from the owner's reply */
+    unsigned int               dup_access;
     unsigned int               tid;       /* B216 step 2, a launch: its first thread */
     unsigned int               launch_flags;  /* ... WEX_LAUNCH_* */
 };
@@ -388,6 +481,7 @@ static void pcall_destroy( struct object *obj )
     if (call->caller) release_object( call->caller );
     if (call->sync) release_object( call->sync );
     if (call->token) release_object( call->token );
+    if (call->dup) release_object( call->dup );
     free( call->data );
 }
 
@@ -487,7 +581,8 @@ static void pcall_deadline( void *private )
 
     call->timeout = NULL;
     fprintf( stderr, "x3: the %s of process %04x got no answer from its server in %u s\n",
-             call->op == WEX_PCALL_READ ? "read" : call->op == WEX_PCALL_TOKEN ? "token" : "open",
+             call->op == WEX_PCALL_READ ? "read" : call->op == WEX_PCALL_TOKEN ? "token" :
+             call->op == WEX_PCALL_DUP ? "duplicate" : "open",
              call->rproc->info.pid, X_OPEN_DEADLINE );
     /* an open: the id counts as unreachable, as before X3; a read or a token: a time-out (an error status, unlike
      * STATUS_TIMEOUT, which counts as success) */
@@ -1001,6 +1096,8 @@ int x_launch_start( struct token *token, unsigned int session, const struct star
     call->data_size = 0;
     call->token = NULL;
     call->token_access = 0;
+    call->dup = NULL;
+    call->dup_access = 0;
     call->tid = 0;
     call->launch_flags = lreq.flags;
     call->sync = NULL;
@@ -1167,6 +1264,8 @@ int x_open_remote_process( process_id_t pid, unsigned int access, unsigned int a
     call->data_size = 0;
     call->token = NULL;
     call->token_access = 0;
+    call->dup = NULL;
+    call->dup_access = 0;
     call->tid = 0;
     call->launch_flags = 0;
     if (!(rproc->sync = create_internal_sync( 1, 0 )) || !(call->sync = create_internal_sync( 1, 0 )))
@@ -1335,6 +1434,53 @@ static void pcall_token_done( void *ctx, unsigned int status, const struct wex_x
     release_object( call );
 }
 
+/* BWO-12: the owner's answer to a duplicate: for a disk file, a file object over the descriptor it sent. The owner is
+ * a user's server: what it sends is checked here too (a regular file, opened for no more than the rights given), and
+ * the handle's rights are the owner's, never more than were asked for */
+static void pcall_dup_done( void *ctx, unsigned int status, const struct wex_x_header *reply, const void *body,
+                            size_t body_size )
+{
+    struct x_pcall *call = ctx;
+    struct wex_x_dup_reply dr;
+    struct stat st;
+    struct file *file;
+    int fd = x_reply_take_fd(), mode;
+    unsigned int access, writes = FILE_WRITE_DATA | FILE_APPEND_DATA;
+
+    if (call->status == STATUS_PENDING)
+    {
+        if (!status && (body_size != sizeof(dr) || fd == -1)) status = STATUS_INVALID_PARAMETER;
+        if (!status)
+        {
+            memcpy( &dr, body, sizeof(dr) );
+            access = dr.granted;
+            if (!(call->data_size & DUPLICATE_SAME_ACCESS))
+                access &= map_access( call->access, &file_type.mapping );
+            mode = fcntl( fd, F_GETFL );
+            if (dr.type != WEX_X_DUP_FILE || fstat( fd, &st ) == -1 || !S_ISREG( st.st_mode ) || mode == -1)
+                status = STATUS_INVALID_PARAMETER;
+            else if ((mode & O_ACCMODE) != O_RDONLY && !(access & writes))
+                status = STATUS_INVALID_PARAMETER;  /* a descriptor that writes for a handle that may not */
+            else if ((file = create_file_for_fd( fd, access, dr.sharing )))
+            {
+                fd = -1;  /* taken */
+                call->dup = (struct object *)file;  /* (struct file is opaque here; obj comes first) */
+                call->dup_access = access;
+            }
+            else
+            {
+                fd = -1;  /* closed by create_file_for_fd */
+                status = get_error();
+                clear_error();
+                if (!status) status = STATUS_NO_MEMORY;
+            }
+        }
+        pcall_end( call, status );
+    }
+    if (fd != -1) close( fd );
+    release_object( call );
+}
+
 /* X4: a read of a remote process's memory or its token: answers the call (a handle, signaled when it has ended), as
  * open_process's remote branch does; ntdll uses it when the ordinary request gives STATUS_NOT_SUPPORTED */
 DECL_HANDLER(x_process_call)
@@ -1350,6 +1496,7 @@ DECL_HANDLER(x_process_call)
     {
     case WEX_PCALL_READ:  needed = PROCESS_VM_READ; break;
     case WEX_PCALL_TOKEN: needed = PROCESS_QUERY_LIMITED_INFORMATION; break;
+    case WEX_PCALL_DUP:   needed = PROCESS_DUP_HANDLE; break;
     default: set_error( STATUS_INVALID_PARAMETER ); return;
     }
     if (!(rproc = x_remote_process_from_handle( req->handle, needed, &remote )))
@@ -1361,6 +1508,14 @@ DECL_HANDLER(x_process_call)
     {
         release_object( rproc );
         set_error( STATUS_INVALID_PARAMETER );
+        return;
+    }
+    /* BWO-12: into the caller only (ntdll sends nothing else), never closing the source (a write in another server's
+     * process that is not modelled), and never a pseudo-handle of the owner's process */
+    if (req->op == WEX_PCALL_DUP && ((req->size & ~DUPLICATE_SAME_ACCESS) || !req->addr || req->addr >= 0xfffffff0))
+    {
+        release_object( rproc );
+        set_error( (req->size & ~DUPLICATE_SAME_ACCESS) ? STATUS_NOT_SUPPORTED : STATUS_INVALID_HANDLE );
         return;
     }
     if (!rproc->held || !rproc->held->peer)
@@ -1385,6 +1540,8 @@ DECL_HANDLER(x_process_call)
     call->data_size = req->size;
     call->token = NULL;
     call->token_access = 0;
+    call->dup = NULL;
+    call->dup_access = 0;
     call->tid = 0;
     call->launch_flags = 0;
     if (!(call->sync = create_internal_sync( 1, 0 )))
@@ -1393,7 +1550,17 @@ DECL_HANDLER(x_process_call)
         return;
     }
     grab_object( call );  /* for the call in flight */
-    if (req->op == WEX_PCALL_READ)
+    if (req->op == WEX_PCALL_DUP)
+    {
+        struct wex_x_dup_req dup;
+
+        dup.handle = req->addr;
+        dup.access = req->access;
+        dup.options = req->size;
+        status = x_call_fd( rproc->held->peer, WEX_X_DUP, rproc->held->id, &dup, sizeof(dup), NULL, 0, NULL, 0,
+                            pcall_dup_done, call );
+    }
+    else if (req->op == WEX_PCALL_READ)
     {
         rd.addr = req->addr;
         rd.size = req->size;
@@ -1447,6 +1614,9 @@ DECL_HANDLER(x_process_result)
         set_reply_data( call->data, min( call->data_size, get_reply_max_size() ));
     else if (call->op == WEX_PCALL_TOKEN)
         reply->handle = alloc_handle_no_access_check( current->process, call->token, call->token_access,
+                                                      call->attributes );
+    else if (call->op == WEX_PCALL_DUP)
+        reply->handle = alloc_handle_no_access_check( current->process, call->dup, call->dup_access,
                                                       call->attributes );
     else if (call->op == WEX_PCALL_LAUNCH) set_error( STATUS_INVALID_HANDLE );  /* x_launch_result's */
     else if (!call->rproc->obj.sd && !rproc_set_sd( call->rproc, call->rproc->granted )) set_error( STATUS_NO_MEMORY );

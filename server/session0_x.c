@@ -1770,6 +1770,33 @@ static void x_serve( struct x_conn *conn, const struct wex_x_header *hdr, const 
         free( data );
         return;
     }
+    case WEX_X_DUP:    /* BWO-12: a handle of the object's process, for the rights in the entry */
+    {
+        struct wex_x_dup_req dup;
+        struct wex_x_dup_reply dup_reply;
+        int fd = -1;
+
+        if (size != sizeof(dup) || hdr->desc_size)
+        {
+            x_reply( conn, hdr, STATUS_INVALID_PARAMETER, hdr->ref, NULL, 0 );
+            return;
+        }
+        if (!(ref = x_ref_lookup( conn->peer, hdr->ref )))
+        {
+            x_reply( conn, hdr, STATUS_INVALID_HANDLE, hdr->ref, NULL, 0 );
+            return;
+        }
+        memcpy( &dup, body, sizeof(dup) );
+        memset( &dup_reply, 0, sizeof(dup_reply) );
+        status = ref->ops->dup ? ref->ops->dup( ref->obj, ref->access, &dup, &dup_reply, &fd ) : STATUS_NOT_SUPPORTED;
+        if (status)
+        {
+            if (fd != -1) close( fd );
+            x_reply( conn, hdr, status, ref->id, NULL, 0 );
+        }
+        else x_reply_fd( conn, hdr, ref->id, &dup_reply, sizeof(dup_reply), NULL, 0, fd );
+        return;
+    }
     case WEX_X_QUERY:
     case WEX_X_RELEASE:
     case WEX_X_SUBSCRIBE:
