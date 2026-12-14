@@ -53,32 +53,35 @@
 enum { SIGNER_NONE, SIGNER_AUTHENTICODE, SIGNER_CODEGEN, SIGNER_ANTIMALWARE, SIGNER_LSA, SIGNER_WINDOWS,
        SIGNER_WINTCB, SIGNER_WINSYSTEM, SIGNER_APP };
 
-/* the process and thread rights a non-dominating caller may get, by the target's signer (section 2, measured on the
- * Windows 11 host; SeDebugPrivilege made no difference) */
+/* the process and thread rights a non-dominating caller may get, by the target's signer. Provisional: the masks
+ * follow the Windows 11 host measurements per signer (an elevated caller, with and without SeDebugPrivilege; the
+ * SPP reviewer's survey, 2026-12-13), the mechanism behind them is not confirmed, and signers with no measured
+ * process (App, Authenticode, Lsa, CodeGen) are not modelled: they keep this lab's earlier sets. Windows 8 masks
+ * its protected processes with one set, the creation mask's 0x101801 on the process and 0x100c02 on the thread
+ * (token: query only); that is not modelled: the Windows 10+ per-signer values are the default. */
 #define PP_PROCESS_BASE  (PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_LIMITED_INFORMATION | \
                           SYNCHRONIZE)
-#define PP_THREAD_BASE   (THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION | THREAD_RESUME | SYNCHRONIZE)
+#define PP_THREAD_BASE   (THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE)
 
 static unsigned int allowed_access( unsigned char prot, int thread )
 {
     switch (PP_SIGNER( prot ))
     {
-    /* processes: the set every genuinely protected process on the elevated Windows 11 host opens with, with and
-     * without SeDebugPrivilege (smss, csrss, services, wininit, MsMpEng; the SPP reviewer's rows, 2026-12-13);
-     * TERMINATE and SET_QUOTA, which this lab allowed before, open on none of them. Windows 8 has no open-path mask
-     * (the target's descriptor alone). Threads: unchanged, not measured again */
-    case SIGNER_WINDOWS:      /* PP and PPL Windows */
-    case SIGNER_APP:          /* PPL App */
-    case SIGNER_AUTHENTICODE: /* PP Authenticode */
-        return thread ? PP_THREAD_BASE | THREAD_SUSPEND_RESUME : PP_PROCESS_BASE;
-    case SIGNER_WINSYSTEM:    /* PP WinSystem */
+    case SIGNER_WINDOWS:      /* PP and PPL Windows, measured: 0x103901 and 0x100c02 */
+        return thread ? PP_THREAD_BASE | THREAD_SUSPEND_RESUME
+                      : PP_PROCESS_BASE | PROCESS_TERMINATE | PROCESS_SET_QUOTA;
+    case SIGNER_WINTCB:       /* PPL WinTcb, measured: 0x103800 and 0x100c00 (PP WinTcb: Wine never creates it) */
+    case SIGNER_ANTIMALWARE:  /* PPL Antimalware, measured: the same */
+        return thread ? PP_THREAD_BASE : PP_PROCESS_BASE;
+    case SIGNER_WINSYSTEM:    /* PP WinSystem, measured: 0x101000 and 0x100800 */
         return thread ? THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE
                       : PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
-    case SIGNER_ANTIMALWARE:  /* PPL Antimalware, PPL Lsa, PPL WinTcb: measured */
-    case SIGNER_LSA:
-    case SIGNER_WINTCB:       /* PP WinTcb unmeasured (Wine never creates it): the PPL WinTcb row */
-    default:                  /* PPL CodeGen unmeasured (Wine never creates it): the most limited PPL row */
-        return thread ? PP_THREAD_BASE : PP_PROCESS_BASE;
+    case SIGNER_APP:          /* PPL App, not measured */
+    case SIGNER_AUTHENTICODE: /* PP Authenticode, not measured */
+        return thread ? PP_THREAD_BASE | THREAD_RESUME | THREAD_SUSPEND_RESUME : PP_PROCESS_BASE;
+    case SIGNER_LSA:          /* PPL Lsa, not measured */
+    default:                  /* PPL CodeGen, not measured (Wine never creates it) */
+        return thread ? PP_THREAD_BASE | THREAD_RESUME : PP_PROCESS_BASE;
     }
 }
 
@@ -135,6 +138,31 @@ int protection_permits( struct object *obj, unsigned int access, struct process 
     return 0;
 }
 
+/* BWO-9: the token rights a holder that does not dominate a protected process may get on that process's token (or
+ * on a token of one of its threads), by the owner's signer. Provisional, like allowed_access: the masks follow the
+ * Windows 11 host measurements per signer, the mechanism is not confirmed. Windows and Antimalware: query only;
+ * WinTcb: query, source, duplicate, impersonate and the descriptor; WinSystem: the descriptor only. Signers with no
+ * measured process are not modelled and fail closed (the descriptor only). Within the mask the token's own
+ * descriptor decides, as for any token. ~0 means no mask. */
+#define PP_TOKEN_WINTCB_MASK  (TOKEN_QUERY | TOKEN_QUERY_SOURCE | TOKEN_DUPLICATE | TOKEN_IMPERSONATE | READ_CONTROL)
+
+unsigned int protection_token_mask( struct process *owner, struct process *holder )
+{
+    if (!PP_TYPE( owner->protection )) return ~0u;
+    if (holder && protection_dominates( holder->protection, owner->protection )) return ~0u;
+    switch (PP_SIGNER( owner->protection ))
+    {
+    case SIGNER_WINDOWS:     /* measured at PP Windows */
+    case SIGNER_ANTIMALWARE:
+        return TOKEN_QUERY;
+    case SIGNER_WINTCB:
+        return PP_TOKEN_WINTCB_MASK;
+    case SIGNER_WINSYSTEM:
+    default:                 /* not measured */
+        return READ_CONTROL;
+    }
+}
+
 /* the creation mask: what a creator below the new process's level gets for MAXIMUM_ALLOWED on its process and first
  * thread handles (the SPP reviewer's Windows 8 answer, 2026-12-13): TERMINATE, SUSPEND_RESUME, QUERY_LIMITED and
  * SYNCHRONIZE on the process; SUSPEND_RESUME, SET_LIMITED, QUERY_LIMITED and SYNCHRONIZE on the thread */
@@ -147,7 +175,8 @@ int protection_permits( struct object *obj, unsigned int access, struct process 
  * access narrowed to the allowed set plus the creator's rights, then to the creation mask, unless the creator
  * dominates the new process. Wine's CreateProcess asks for *_ALL_ACCESS where Windows asks for MAXIMUM_ALLOWED,
  * so the mask applies to every request. A light level whose thread set lacks THREAD_SUSPEND_RESUME (Antimalware,
- * Lsa; no Windows 8 counterpart) keeps THREAD_RESUME, the only right its creator can resume the thread with. */
+ * WinTcb, Lsa; no Windows 8 counterpart) keeps THREAD_RESUME for its creator, the only right it can resume the
+ * thread with, whether or not the open-path set has it. */
 unsigned int protection_creator_access( struct object *obj, unsigned int access, struct process *creator )
 {
     struct process *target = protected_target( obj );
@@ -159,7 +188,7 @@ unsigned int protection_creator_access( struct object *obj, unsigned int access,
     granted = access & holder_allowed( obj, target, creator );
     if (obj->ops->type != &thread_type) return granted & PP_CREATOR_PROCESS_MASK;
     if (granted & THREAD_SUSPEND_RESUME) return granted & PP_CREATOR_THREAD_MASK;
-    return granted & (PP_CREATOR_THREAD_MASK | THREAD_RESUME);
+    return (granted & PP_CREATOR_THREAD_MASK) | (access & THREAD_RESUME);
 }
 
 /* D1: a duplicate of a handle to a protected process or thread gets what the destination may hold, as Windows' open
