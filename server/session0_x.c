@@ -649,6 +649,34 @@ static void x_unsubscribe( struct x_ref *ref )
     x_account_note( ref->peer->account, CAP_SUBS, ref->peer->account->subs );
 }
 
+/* BWO-12: a reference of this server's to obj for peer, with access, made here rather than by an OPEN (an event
+ * duplicated into session 0); NULL and *status when the cap or memory refuses it */
+static struct x_ref *x_ref_add( struct x_peer *peer, struct object *obj, const struct x_kind_ops *ops,
+                                unsigned int access, unsigned int *status )
+{
+    struct x_ref *ref;
+
+    if (!ops) *status = STATUS_NOT_SUPPORTED;
+    else if (peer->account->refs >= WEX_X_MAX_REFS) *status = STATUS_INSUFFICIENT_RESOURCES;
+    else if (!(ref = calloc( 1, sizeof(*ref) ))) *status = STATUS_NO_MEMORY;
+    else
+    {
+        do x_random( &ref->id, sizeof(ref->id) ); while (!ref->id || x_ref_find_any( ref->id ));
+        ref->peer = peer;
+        ref->obj = grab_object( obj );
+        ref->ops = ops;
+        ref->access = access;
+        ref->token = NULL;
+        list_add_tail( &peer->refs, &ref->peer_entry );
+        list_add_tail( x_bucket( ref->id ), &ref->hash_entry );
+        peer->ref_count++;
+        peer->account->refs++;
+        x_account_note( peer->account, CAP_REFS, peer->account->refs );
+        return ref;
+    }
+    return NULL;
+}
+
 static void x_ref_free( struct x_ref *ref )
 {
     x_unsubscribe( ref );
@@ -1450,6 +1478,18 @@ struct x_peer *x_opening_peer(void)
 /* X1: does the thread id belong to the peer's server (a block session 0 leased to it, R6)? */
 int x_peer_owns_id( const struct x_peer *peer, unsigned int id )
 {
+    /* BWO-12: in a session's server the only peer is session 0, whose blocks (block 0 and any it took for itself)
+     * this server does not know: any id outside this server's own blocks (a wait session 0 sends on an event of
+     * this server's) */
+    if (!session0_server)
+    {
+        unsigned int i, block, mine;
+
+        if (!id) return 0;
+        block = id / 4 / WEX_ID_BLOCK_SIZE;
+        for (i = 0; (mine = ptid_block( i )); i++) if (mine == block) return 0;
+        return 1;
+    }
     return session0_id_leased_to( id, peer->epoch.pid, peer->uid, peer->epoch.start );
 }
 
@@ -1774,6 +1814,8 @@ static void x_serve( struct x_conn *conn, const struct wex_x_header *hdr, const 
     {
         struct wex_x_dup_req dup;
         struct wex_x_dup_reply dup_reply;
+        struct object *dup_obj = NULL;
+        struct x_ref *dup_ref = NULL;
         int fd = -1;
 
         if (size != sizeof(dup) || hdr->desc_size)
@@ -1788,13 +1830,19 @@ static void x_serve( struct x_conn *conn, const struct wex_x_header *hdr, const 
         }
         memcpy( &dup, body, sizeof(dup) );
         memset( &dup_reply, 0, sizeof(dup_reply) );
-        status = ref->ops->dup ? ref->ops->dup( ref->obj, ref->access, &dup, &dup_reply, &fd ) : STATUS_NOT_SUPPORTED;
+        status = ref->ops->dup ? ref->ops->dup( ref->obj, ref->access, &dup, &dup_reply, &fd, &dup_obj )
+                               : STATUS_NOT_SUPPORTED;
+        /* an event: a reference of this server's for session 0 with the duplicate's rights; X1's SYNC and WAIT serve
+         * it here, so its state stays in this server */
+        if (!status && dup_obj)
+            dup_ref = x_ref_add( conn->peer, dup_obj, x_find_kind( WEX_X_KIND_GLOBAL ), dup_reply.granted, &status );
+        if (dup_obj) release_object( dup_obj );
         if (status)
         {
             if (fd != -1) close( fd );
             x_reply( conn, hdr, status, ref->id, NULL, 0 );
         }
-        else x_reply_fd( conn, hdr, ref->id, &dup_reply, sizeof(dup_reply), NULL, 0, fd );
+        else x_reply_fd( conn, hdr, dup_ref ? dup_ref->id : ref->id, &dup_reply, sizeof(dup_reply), NULL, 0, fd );
         return;
     }
     case WEX_X_QUERY:

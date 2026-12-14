@@ -1169,8 +1169,9 @@ static int wait_on_handles( const union select_op *select_op, unsigned int count
         if (!(objects[i] = get_handle_obj( current->process, handles[i], SYNCHRONIZE, NULL )))
             break;
 
-    /* WineExplorer X1: in a session, a wait on stand-ins for session 0's objects is a wait on one remote wait call */
-    if (i == count && session0_client)
+    /* WineExplorer X1: in a session, a wait on stand-ins for session 0's objects is a wait on one remote wait call;
+     * BWO-12: in session 0, on stand-ins for events duplicated out of a session's process */
+    if (i == count && (session0_client || session0_server))
     {
         unsigned int error;
         struct object *route = x_wait_route( objects, count, handles, select_op->op == SELECT_WAIT_ALL, flags, &error );
@@ -1775,7 +1776,7 @@ void kill_thread( struct thread *thread, int violent_death )
     }
     kill_console_processes( thread, 0 );
     abandon_mutexes( thread );
-    if (session0_client) x_thread_end( thread );  /* WineExplorer X1: its remote waits and mutexes */
+    if (session0_client || session0_server) x_thread_end( thread );  /* WineExplorer X1: its remote waits and mutexes */
     signal_sync( thread->sync );
     if (violent_death) send_thread_signal( thread, SIGQUIT );
     cleanup_thread( thread );

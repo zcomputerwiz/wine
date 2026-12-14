@@ -216,11 +216,13 @@ static unsigned int xproc_token( struct object *obj, unsigned int granted, struc
 /* BWO-12: a handle of the process for session 0 (DuplicateHandle with this process as the source and session 0's
  * caller as the destination), by its value in the process's table. The reference must hold PROCESS_DUP_HANDLE
  * (decided at the open for the opener's token: an impersonated client's, BWO-11). The duplicate gets the source
- * handle's access, intersected with the request: never more. Only a disk file is served: its descriptor is re-opened
- * with the access that gives (read, write, append, or neither), so session 0 holds nothing the handle did not.
- * Any other type: STATUS_NOT_SUPPORTED, with a FIXME once per type. */
+ * handle's access, intersected with the request: never more. A disk file: its descriptor is re-opened with the
+ * access that gives (read, write, append, or neither), so session 0 holds nothing the handle did not. An event:
+ * the caller makes a reference to it for session 0 with that access, and the event stays here (session 0's
+ * stand-in sends Set, Reset, Pulse, queries and waits). Any other type (a directory opened as a file too):
+ * STATUS_NOT_SUPPORTED, with a FIXME once per type. */
 static unsigned int xproc_dup( struct object *obj, unsigned int granted, const struct wex_x_dup_req *req,
-                               struct wex_x_dup_reply *reply, int *fd_out )
+                               struct wex_x_dup_reply *reply, int *fd_out, struct object **dup_out )
 {
     static const struct type_descr *warned[32];
     struct process *process = (struct process *)obj;
@@ -233,6 +235,7 @@ static unsigned int xproc_dup( struct object *obj, unsigned int granted, const s
     int unix_fd, flags, read_ok, write_ok, append_ok;
 
     *fd_out = -1;
+    *dup_out = NULL;
     if (!(granted & PROCESS_DUP_HANDLE)) return STATUS_ACCESS_DENIED;
     if (req->options & ~DUPLICATE_SAME_ACCESS) return STATUS_NOT_SUPPORTED;
     /* no pseudo-handles: they would name this server's own caller, not the process */
@@ -244,6 +247,22 @@ static unsigned int xproc_dup( struct object *obj, unsigned int granted, const s
         status = get_error();
         clear_error();
         return status ? status : STATUS_INVALID_HANDLE;
+    }
+    src_access = get_handle_access( process, handle );
+    access = (req->options & DUPLICATE_SAME_ACCESS) ? src_access : map_obj_access( src, req->access ) & src_access;
+    /* an event: this server keeps it, session 0 gets a reference with these rights (the caller makes it) */
+    if (src->ops->type == &event_type && !is_x_rsync( src ))
+    {
+        *dup_out = src;  /* taken */
+        reply->granted = access;
+        reply->type = WEX_X_DUP_EVENT;
+        return STATUS_SUCCESS;
+    }
+    /* a stand-in for one of session 0's own Global objects: session 0 opens it by name */
+    if (is_x_rsync( src ))
+    {
+        release_object( src );
+        return STATUS_NOT_SUPPORTED;
     }
     if (src->ops->type != &file_type)
     {
@@ -262,8 +281,6 @@ static unsigned int xproc_dup( struct object *obj, unsigned int granted, const s
         release_object( src );
         return STATUS_NOT_SUPPORTED;
     }
-    src_access = get_handle_access( process, handle );
-    access = (req->options & DUPLICATE_SAME_ACCESS) ? src_access : map_obj_access( src, req->access ) & src_access;
     fd = get_obj_fd( src );
     release_object( src );
     if (!fd) return STATUS_OBJECT_TYPE_MISMATCH;
@@ -286,6 +303,9 @@ static unsigned int xproc_dup( struct object *obj, unsigned int granted, const s
     else flags = O_RDONLY;
 #endif
     if (append_ok) flags |= O_APPEND;
+    /* a new open of the same inode, with this server's credentials (the source's owner): the Windows rights decided
+     * above limit it, not the file's Unix mode. A source on a file unlinked since works too (/proc keeps the inode),
+     * as a duplicate of the handle does on Windows: intended */
     snprintf( path, sizeof(path), "/proc/self/fd/%d", unix_fd );
     if ((*fd_out = open( path, flags | O_CLOEXEC | O_NOCTTY )) == -1)
     {
@@ -1444,10 +1464,39 @@ static void pcall_dup_done( void *ctx, unsigned int status, const struct wex_x_h
     struct wex_x_dup_reply dr;
     struct stat st;
     struct file *file;
+    struct x_held *held;
+    struct object *rs;
     int fd = x_reply_take_fd(), mode;
     unsigned int access, writes = FILE_WRITE_DATA | FILE_APPEND_DATA;
+    struct x_peer *peer = call->rproc->held ? call->rproc->held->peer : NULL;
+    int event = !status && body_size == sizeof(dr) && ((const struct wex_x_dup_reply *)body)->type == WEX_X_DUP_EVENT;
+    unsigned long long event_ref = event && reply ? reply->ref : 0;
 
-    if (call->status == STATUS_PENDING)
+    if (event && call->status == STATUS_PENDING)
+    {
+        /* an event: the reply's header names the owner's new reference; no descriptor. The rights are the owner's,
+         * never more than were asked for, and only an event's */
+        memcpy( &dr, body, sizeof(dr) );
+        access = dr.granted & EVENT_ALL_ACCESS;
+        if (!(call->data_size & DUPLICATE_SAME_ACCESS)) access &= map_access( call->access, &event_type.mapping );
+        if (fd != -1 || !event_ref || !peer || event_ref == call->rproc->held->id) status = STATUS_INVALID_PARAMETER;
+        else if (!(held = x_held_add( peer, event_ref, access ))) status = STATUS_NO_MEMORY;
+        else if (!(rs = x_rsync_from_dup( held )))
+        {
+            x_held_free( held );
+            status = STATUS_NO_MEMORY;
+        }
+        else
+        {
+            event_ref = 0;  /* the stand-in holds it (its end releases it) */
+            call->dup = rs;
+            call->dup_access = access;
+        }
+        pcall_end( call, status );
+    }
+    else if (event)
+        ;  /* too late (the deadline): the reference is given back below */
+    else if (call->status == STATUS_PENDING)
     {
         if (!status && (body_size != sizeof(dr) || fd == -1)) status = STATUS_INVALID_PARAMETER;
         if (!status)
@@ -1477,6 +1526,8 @@ static void pcall_dup_done( void *ctx, unsigned int status, const struct wex_x_h
         }
         pcall_end( call, status );
     }
+    if (event_ref && peer && (!call->rproc->held || event_ref != call->rproc->held->id))
+        x_call( peer, WEX_X_RELEASE, event_ref, NULL, 0, NULL, 0, NULL, 0, 0, x_ignore_reply, NULL );
     if (fd != -1) close( fd );
     release_object( call );
 }

@@ -149,7 +149,8 @@ struct wex_session0_order_reply
                                    * launch, or end it while it never ran); reply: status */
 #define WEX_X_DUP             18  /* BWO-12: session 0 to a user's server: struct wex_x_dup_req on a process reference
                                    * (PROCESS_DUP_HANDLE); reply: struct wex_x_dup_reply and, for a file, its descriptor
-                                   * re-opened for the rights given (an owner without the frame answers
+                                   * re-opened for the rights given, for an event a new reference in the reply's
+                                   * header (an owner without the frame answers
                                    * STATUS_NOT_SUPPORTED, so the version stays) */
 #define WEX_X_REPLY           0x80000000
 
@@ -369,8 +370,11 @@ struct wex_x_token_reply
     unsigned int       reserved;
 };
 
-/* BWO-12: a handle of the process duplicated into session 0 (a disk file only, for now) */
+/* BWO-12: a handle of the process duplicated into session 0: a disk file (its descriptor comes with the reply) or an
+ * event (the reply's header names a new reference of the owner's for it, with the rights given: session 0 holds a
+ * stand-in and uses WEX_X_SYNC, WEX_X_WAIT and WEX_X_RELEASE on it, as X1 does for its own events the other way) */
 #define WEX_X_DUP_FILE        1
+#define WEX_X_DUP_EVENT       2
 struct wex_x_dup_req
 {
     unsigned long long handle;     /* the handle value in the owner's process */
