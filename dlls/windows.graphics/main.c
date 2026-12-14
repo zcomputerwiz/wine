@@ -201,6 +201,12 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
         IActivationFactory_QueryInterface( display_info_factory, &IID_IActivationFactory, (void **)factory );
     if (!wcscmp( name, RuntimeClass_Windows_Graphics_Imaging_SoftwareBitmap ))
         IActivationFactory_QueryInterface( software_bitmap_factory, &IID_IActivationFactory, (void **)factory );
+    if (!wcscmp( name, RuntimeClass_Windows_Graphics_Imaging_BitmapDecoder ))
+        IActivationFactory_QueryInterface( bitmap_decoder_factory, &IID_IActivationFactory, (void **)factory );
+    if (!wcscmp( name, RuntimeClass_Windows_Graphics_Imaging_BitmapEncoder ))
+        IActivationFactory_QueryInterface( bitmap_encoder_factory, &IID_IActivationFactory, (void **)factory );
+    if (!wcscmp( name, RuntimeClass_Windows_Graphics_Imaging_BitmapTransform ))
+        IActivationFactory_QueryInterface( bitmap_transform_factory, &IID_IActivationFactory, (void **)factory );
 
     return *factory ? S_OK : CLASS_E_CLASSNOTAVAILABLE;
 }

@@ -55,7 +55,7 @@ pixel_formats[] =
     {BitmapPixelFormat_Rgba16, BitmapAlphaMode_Ignore, &GUID_WICPixelFormat64bppRGB},
 };
 
-static const GUID *wic_format( BitmapPixelFormat format, BitmapAlphaMode alpha )
+const GUID *wic_format( BitmapPixelFormat format, BitmapAlphaMode alpha )
 {
     unsigned int i;
 
@@ -64,7 +64,7 @@ static const GUID *wic_format( BitmapPixelFormat format, BitmapAlphaMode alpha )
     return NULL;
 }
 
-static BOOL format_from_wic( const GUID *wic, BitmapPixelFormat *format, BitmapAlphaMode *alpha )
+BOOL format_from_wic( const GUID *wic, BitmapPixelFormat *format, BitmapAlphaMode *alpha )
 {
     unsigned int i;
 
@@ -112,7 +112,7 @@ static BOOL WINAPI init_wic_factory( INIT_ONCE *once, void *param, void **contex
     return SUCCEEDED(hr);
 }
 
-static IWICImagingFactory *get_wic_factory(void)
+IWICImagingFactory *get_wic_factory(void)
 {
     static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
     InitOnceExecuteOnce( &once, init_wic_factory, NULL, NULL );
