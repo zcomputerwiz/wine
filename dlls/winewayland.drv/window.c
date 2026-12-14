@@ -85,7 +85,14 @@ static BOOL win_data_lock_wait(const char *func, HWND hwnd, unsigned int ms)
         ts.tv_nsec += (long)ms * 1000000;
         ts.tv_sec += ts.tv_nsec / 1000000000;
         ts.tv_nsec %= 1000000000;
-        if (pthread_mutex_timedlock(&win_data_mutex, &ts)) return FALSE;
+        if (pthread_mutex_timedlock(&win_data_mutex, &ts))
+        {
+            /* the owner is read without the lock: it is a log line */
+            WARN("win_data_mutex busy for %u ms, thread %04x in %s (window %p) not flushing window %p now, held by thread %04x in %s (window %p)\n",
+                 ms, (unsigned int)HandleToULong(NtCurrentTeb()->ClientId.UniqueThread), func, hwnd, hwnd,
+                 (unsigned int)win_data_owner.tid, win_data_owner.func ? win_data_owner.func : "?", win_data_owner.hwnd);
+            return FALSE;
+        }
     }
     if (!win_data_owner.depth++)
     {
@@ -1182,11 +1189,7 @@ BOOL set_window_surface_contents(HWND hwnd, struct wayland_shm_buffer *shm_buffe
     struct rb_entry *entry;
     BOOL committed = FALSE;
 
-    if (!win_data_lock_wait(__func__, hwnd, FLUSH_WAIT_MS))
-    {
-        WARN("win_data_mutex busy for %u ms, not flushing window %p now\n", FLUSH_WAIT_MS, hwnd);
-        return FALSE;
-    }
+    if (!win_data_lock_wait(__func__, hwnd, FLUSH_WAIT_MS)) return FALSE;
     if (!(entry = rb_get(&win_data_rb, hwnd)))
     {
         win_data_unlock();
@@ -1247,11 +1250,7 @@ BOOL get_window_surface_contents(HWND hwnd, struct wayland_shm_buffer **buffer)
     struct rb_entry *entry;
 
     *buffer = NULL;
-    if (!win_data_lock_wait(__func__, hwnd, FLUSH_WAIT_MS))
-    {
-        WARN("win_data_mutex busy for %u ms, not flushing window %p now\n", FLUSH_WAIT_MS, hwnd);
-        return FALSE;
-    }
+    if (!win_data_lock_wait(__func__, hwnd, FLUSH_WAIT_MS)) return FALSE;
     if ((entry = rb_get(&win_data_rb, hwnd)))
     {
         struct wayland_win_data *data = RB_ENTRY_VALUE(entry, struct wayland_win_data, entry);
