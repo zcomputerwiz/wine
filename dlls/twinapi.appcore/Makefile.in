@@ -9,6 +9,7 @@ SOURCES = \
 	analytics_info.c \
 	app_capability.c \
 	app_instance.c \
+	app_visibility.c \
 	application_view.c \
 	async.c \
 	async_action.c \

@@ -58,6 +58,7 @@ void WINAPI UnregisterAppStateChangeNotification( PAPPSTATE_REGISTRATION reg )
 HRESULT WINAPI DllGetClassObject( REFCLSID clsid, REFIID riid, void **out )
 {
     TRACE( "clsid %s, riid %s, out %p.\n", debugstr_guid(clsid), debugstr_guid(riid), out );
+    if (IsEqualGUID( clsid, &CLSID_AppVisibility )) return app_visibility_get_class_object( clsid, riid, out );
     return activation_manager_get_class_object( clsid, riid, out );
 }
 
