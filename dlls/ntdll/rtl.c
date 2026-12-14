@@ -1990,3 +1990,136 @@ DWORD WINAPI RtlConvertDeviceFamilyInfoToString(DWORD *device_family_size, DWORD
     memcpy(device_form, unknown_form, form_length);
     return STATUS_SUCCESS;
 }
+
+/* Correlation vectors: a base64 prefix (of the first 12 bytes of a GUID for version 1, of all 16 for version 2),
+ * then dot-separated decimal extensions, each at most 10 digits and at most INT_MAX. Increment and Extend keep the
+ * vector below the version's length, Validate allows the length itself. */
+
+static ULONG correlation_vector_prefix( CHAR version )
+{
+    if (version == RTL_CORRELATION_VECTOR_VERSION_1) return RTL_CORRELATION_VECTOR_V1_PREFIX_LENGTH;
+    if (version == RTL_CORRELATION_VECTOR_VERSION_2) return RTL_CORRELATION_VECTOR_V2_PREFIX_LENGTH;
+    return 0;
+}
+
+static ULONG correlation_vector_length( CHAR version )
+{
+    if (version == RTL_CORRELATION_VECTOR_VERSION_1) return RTL_CORRELATION_VECTOR_V1_LENGTH;
+    if (version == RTL_CORRELATION_VECTOR_VERSION_2) return RTL_CORRELATION_VECTOR_V2_LENGTH;
+    return 0;
+}
+
+static ULONG correlation_vector_strlen( const CORRELATION_VECTOR *cv )
+{
+    ULONG len = 0;
+
+    while (len < RTL_CORRELATION_VECTOR_STRING_LENGTH && cv->Vector[len]) len++;
+    return len;
+}
+
+static BOOL is_base64_char( char c )
+{
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/';
+}
+
+/*********************************************************************
+ *           RtlInitializeCorrelationVector [NTDLL.@]
+ */
+NTSTATUS WINAPI RtlInitializeCorrelationVector( CORRELATION_VECTOR *cv, int version, const GUID *guid )
+{
+    static const char base64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const BYTE *bytes = (const BYTE *)guid;
+    ULONG prefix = correlation_vector_prefix( version ), len = 0, pos = 0, bits = 0, value = 0;
+
+    TRACE( "%p, %d, %s.\n", cv, version, debugstr_guid(guid) );
+
+    if (!guid || !prefix) return STATUS_INVALID_PARAMETER;
+
+    while (len < prefix)
+    {
+        if (bits < 6)
+        {
+            value = (value << 8) | (pos < sizeof(*guid) ? bytes[pos] : 0);
+            pos++;
+            bits += 8;
+        }
+        bits -= 6;
+        cv->Vector[len++] = base64[(value >> bits) & 0x3f];
+    }
+    memcpy( cv->Vector + len, ".0", 3 );
+    cv->Version = version;
+    return STATUS_SUCCESS;
+}
+
+/*********************************************************************
+ *           RtlValidateCorrelationVector [NTDLL.@]
+ */
+NTSTATUS WINAPI RtlValidateCorrelationVector( CORRELATION_VECTOR *cv )
+{
+    ULONG prefix, len, i, digits;
+    const char *p;
+
+    TRACE( "%p.\n", cv );
+
+    if (!cv || !(prefix = correlation_vector_prefix( cv->Version ))) return STATUS_INVALID_PARAMETER;
+    len = correlation_vector_strlen( cv );
+    if (len > correlation_vector_length( cv->Version )) return STATUS_INVALID_PARAMETER;
+    for (i = 0; i < prefix; i++)
+        if (!is_base64_char( cv->Vector[i] )) return STATUS_INVALID_PARAMETER;
+
+    p = cv->Vector + prefix;
+    if (!*p) return STATUS_INVALID_PARAMETER;
+    while (*p)
+    {
+        LONGLONG value = 0;
+
+        if (*p++ != '.') return STATUS_INVALID_PARAMETER;
+        for (digits = 0; *p >= '0' && *p <= '9'; p++)
+        {
+            if (++digits > 10) return STATUS_INVALID_PARAMETER;
+            value = value * 10 + *p - '0';
+        }
+        if (!digits || value > 0x7fffffff) return STATUS_INVALID_PARAMETER;
+    }
+    return STATUS_SUCCESS;
+}
+
+/*********************************************************************
+ *           RtlIncrementCorrelationVector [NTDLL.@]
+ */
+NTSTATUS WINAPI RtlIncrementCorrelationVector( CORRELATION_VECTOR *cv )
+{
+    char number[16], *last;
+    NTSTATUS status;
+    ULONG value = 0;
+    const char *p;
+
+    TRACE( "%p.\n", cv );
+
+    if ((status = RtlValidateCorrelationVector( cv ))) return status;
+
+    last = strrchr( cv->Vector, '.' ) + 1;
+    for (p = last; *p; p++) value = value * 10 + *p - '0';
+    /* the extension is a signed 32-bit number: INT_MAX + 1 is written as INT_MIN */
+    sprintf( number, "%d", (int)(value + 1) );
+    if ((last - cv->Vector) + strlen( number ) >= correlation_vector_length( cv->Version ))
+        return STATUS_BUFFER_OVERFLOW;
+    strcpy( last, number );
+    return STATUS_SUCCESS;
+}
+
+/*********************************************************************
+ *           RtlExtendCorrelationVector [NTDLL.@]
+ */
+NTSTATUS WINAPI RtlExtendCorrelationVector( CORRELATION_VECTOR *cv )
+{
+    ULONG len;
+
+    TRACE( "%p.\n", cv );
+
+    if (!cv) return STATUS_INVALID_PARAMETER;
+    len = correlation_vector_strlen( cv );
+    if (len + 2 >= correlation_vector_length( cv->Version )) return STATUS_BUFFER_OVERFLOW;
+    memcpy( cv->Vector + len, ".0", 3 );
+    return STATUS_SUCCESS;
+}
