@@ -43,6 +43,7 @@ struct wined3d_dcomp_frame
     UINT64 gpu_captures, cpu_readbacks;
     /* WINE_EXPERIMENTAL=dcomplayers: the producer's back buffers as a compositor layer (WGL_WINE_layer) */
     struct wined3d_swapchain *owner;    /* the producing swapchain, NULL once it is destroyed */
+    DWORD shown_tick;                   /* the last time a buffer was shown (GetTickCount) */
     BOOL presented;                     /* the producer presented, so its last back buffer holds a frame */
     BOOL layer_failed;                  /* export or import failed: composed as before for the producer's life */
     GLuint layer;
@@ -611,6 +612,9 @@ void CDECL wined3d_swapchain_get_dcomp_stats(struct wined3d_swapchain *swapchain
     stats->layer_scenes = swapchain->dcomp_layer_scenes;
     stats->layers_shown = swapchain->dcomp_layers_shown;
     stats->surface_layers_shown = swapchain->dcomp_surface_layers_shown;
+    stats->layer_buffer_swaps = swapchain->dcomp_buffer_swaps;
+    stats->layer_buffers_held = swapchain->dcomp_buffers_held;
+    stats->layer_buffers_forced = swapchain->dcomp_buffers_forced;
     wined3d_mutex_unlock();
 }
 
@@ -661,6 +665,13 @@ void wined3d_swapchain_cleanup(struct wined3d_swapchain *swapchain)
         if (wined3d_texture_decref(swapchain->front_buffer))
             WARN("Something's still holding the front buffer (%p).\n", swapchain->front_buffer);
         swapchain->front_buffer = NULL;
+    }
+
+    if (swapchain->dcomp_spare)
+    {
+        wined3d_texture_decref(swapchain->dcomp_spare);
+        swapchain->dcomp_spare = NULL;
+        swapchain->dcomp_spare_held = -1;
     }
 
     if (swapchain->back_buffers)
@@ -1072,10 +1083,27 @@ done:
     return hr;
 }
 
+static HRESULT swapchain_create_texture(struct wined3d_swapchain *swapchain,
+        bool front, bool depth, struct wined3d_texture **texture);
+
+/* The spare texture of BINT-17 (dcomp_next_buffer_free) is made here, in the application's thread: a texture cannot be
+ * created on the command stream. It holds no storage until it is used. */
+static void dcomp_ensure_spare(struct wined3d_swapchain *swapchain)
+{
+    if (swapchain->dcomp_spare || !dcomp_layers_enabled() || swapchain->state.desc.backbuffer_count < 2) return;
+    if (FAILED(swapchain_create_texture(swapchain, false, false, &swapchain->dcomp_spare))) return;
+    wined3d_texture_set_swapchain(swapchain->dcomp_spare, NULL);
+}
+
 HRESULT CDECL wined3d_swapchain_prepare_target_scene(struct wined3d_swapchain *swapchain,
         const struct wined3d_dcomp_target_scene *scene)
 {
+    unsigned int i;
+
     TRACE("swapchain %p, scene %p.\n", swapchain, scene);
+
+    for (i = 0; scene && i < scene->layer_count; ++i)
+        if (scene->layers[i].swapchain) dcomp_ensure_spare(scene->layers[i].swapchain);
 
     return swapchain_target_scene(swapchain, DCOMP_SCENE_PREPARE, scene);
 }
@@ -1140,6 +1168,8 @@ HRESULT CDECL wined3d_swapchain_present(struct wined3d_swapchain *swapchain,
     TRACE("swapchain %p, src_rect %s, dst_rect %s, dst_window_override %p, swap_interval %u, flags %#x.\n",
             swapchain, wine_dbgstr_rect(src_rect), wine_dbgstr_rect(dst_rect),
             dst_window_override, swap_interval, flags);
+
+    dcomp_ensure_spare(swapchain);
 
     if ((swapchain->app_has_scene || (flags & WINED3D_PRESENT_CAPTURE_ONLY)) &&
             ((desc->backbuffer_format != WINED3DFMT_B8G8R8A8_UNORM
@@ -3401,7 +3431,9 @@ static BOOL dcomp_layer_export(struct wined3d_dcomp_frame *frame, struct wined3d
     if (frame->layer && frame->layer_count == count && frame->layer_width == width && frame->layer_height == height
             && frame->layer_opaque == opaque)
     {
-        for (i = 0; i < count && dcomp_layer_index(frame, buffers[i]) >= 0; ++i) {}
+        /* the spare's names, in the ring while the compositor holds a buffer, are not exported and stay out of the set */
+        for (i = 0; i < count && (dcomp_layer_index(frame, buffers[i]) >= 0 || (owner && owner->dcomp_spare_held >= 0
+                && textures[i] == owner->dcomp_spare_name)); ++i) {}
         if (i == count) return TRUE;
     }
     if (!frame->layer)
@@ -3443,6 +3475,7 @@ static BOOL dcomp_layer_show(struct wined3d_dcomp_frame *frame, struct wined3d_c
 
     if (!GL_EXTCALL(wglShowLayerBufferWINE(frame->layer, index))) return FALSE;
     frame->layer_buffer = index;
+    if (index >= 0) frame->shown_tick = GetTickCount();
     return TRUE;
 }
 
@@ -3487,6 +3520,136 @@ done:
 }
 
 /* Present the target scene as compositor layers. FALSE: it is composed as before. */
+/* Test hook, WINED3D_DCOMP_TEST_HOLD=all|next with WINED3D_DCOMP_TEST_HOLD_MS (default 200): the buffers shown more
+ * recently than that are reported as still held by the compositor: every buffer (all) or only the one the application
+ * would get next (next). Off when unset. */
+static BOOL dcomp_test_hold(int index, int next, DWORD shown_tick)
+{
+    DWORD hold_ms = 200;
+    char env[32];
+    int mode = 0;
+
+    /* read at each check, so that a test can switch it on and off; the checks are few */
+    if (GetEnvironmentVariableA("WINED3D_DCOMP_TEST_HOLD", env, sizeof(env)))
+        mode = !strcmp(env, "all") ? 1 : !strcmp(env, "next") ? 2 : 0;
+    if (!mode) return FALSE;
+    if (GetEnvironmentVariableA("WINED3D_DCOMP_TEST_HOLD_MS", env, sizeof(env))) hold_ms = atoi(env);
+    if ( GetTickCount() - shown_tick >= hold_ms) return FALSE;
+    return mode == 1 || index == next;
+}
+
+/* Whether the compositor released buffer index of the producer's layer (it may be drawn into); a failed query counts as
+ * held. next: the buffer the application gets after this Present, for the test hook. */
+static BOOL dcomp_buffer_released(struct wined3d_context_gl *context_gl, struct wined3d_dcomp_frame *frame,
+        int index, int next)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    GLint released = 0;
+
+    if (dcomp_test_hold(index, next, frame->shown_tick)) return FALSE;
+    return GL_EXTCALL(wglQueryLayerWINE(frame->layer, WGL_LAYER_RELEASED_BUFFERS_WINE, &released))
+            && (released & (1 << index));
+}
+
+/* Gives two textures each other's GL names and contents, as the rotation of the back buffers does. */
+static void dcomp_swap_texture_names(struct wined3d_texture *a, struct wined3d_texture *b, struct wined3d_context *context)
+{
+    static const DWORD supported = WINED3D_LOCATION_TEXTURE_RGB | WINED3D_LOCATION_RB_MULTISAMPLE;
+    struct wined3d_texture_gl *ta = wined3d_texture_gl(a), *tb = wined3d_texture_gl(b);
+    struct gl_texture tex;
+    GLuint rb;
+    DWORD la, lb;
+
+    if (!(ta->t.sub_resources[0].locations & supported))
+        wined3d_texture_load_location(&ta->t, 0, context, ta->t.resource.draw_binding);
+    if (!(tb->t.sub_resources[0].locations & supported))
+        wined3d_texture_load_location(&tb->t, 0, context, tb->t.resource.draw_binding);
+    la = ta->t.sub_resources[0].locations & supported;
+    lb = tb->t.sub_resources[0].locations & supported;
+    tex = ta->texture_rgb; ta->texture_rgb = tb->texture_rgb; tb->texture_rgb = tex;
+    rb = ta->rb_multisample; ta->rb_multisample = tb->rb_multisample; tb->rb_multisample = rb;
+    wined3d_texture_validate_location(&ta->t, 0, lb);
+    wined3d_texture_invalidate_location(&ta->t, 0, ~lb);
+    wined3d_texture_validate_location(&tb->t, 0, la);
+    wined3d_texture_invalidate_location(&tb->t, 0, ~la);
+    device_invalidate_state(a->resource.device, STATE_FRAMEBUFFER);
+}
+
+/* BINT-17: a buffer the compositor holds is never drawn into. The buffer the application gets after this Present
+ * (back buffer 1, before the rotation) is checked; held after a short wait, another released buffer takes its place in
+ * the order, and if none is free the application gets a buffer that is not shown (a spare) and that frame is composed
+ * on the CPU, as for any buffer the layer route cannot show. Nothing waits for the compositor beyond the short bound. */
+static void dcomp_next_buffer_free(struct wined3d_swapchain *swapchain, struct wined3d_context_gl *context_gl,
+        struct wined3d_dcomp_frame *frame)
+{
+    unsigned int count = swapchain->state.desc.backbuffer_count, k;
+    int next, other, i;
+
+    if ((next = dcomp_layer_index(frame, swapchain->back_buffers[1])) < 0) return;
+    for (i = 0; i < 20; ++i)
+    {
+        if (dcomp_buffer_released(context_gl, frame, next, next)) return;
+        Sleep(1);
+    }
+    for (k = 2; k < count; ++k)
+    {
+        if ((other = dcomp_layer_index(frame, swapchain->back_buffers[k])) < 0
+                || !dcomp_buffer_released(context_gl, frame, other, next))
+            continue;
+        dcomp_swap_texture_names(swapchain->back_buffers[1], swapchain->back_buffers[k], &context_gl->c);
+        ++swapchain->dcomp_buffer_swaps;
+        return;
+    }
+    /* none free: the application draws into a buffer that is not shown (the spare's names, which may be in the ring
+     * already); its frame cannot be a layer */
+    for (k = 0; k < count; ++k)
+    {
+        if (k == 1 || dcomp_layer_index(frame, swapchain->back_buffers[k]) >= 0) continue;
+        dcomp_swap_texture_names(swapchain->back_buffers[1], swapchain->back_buffers[k], &context_gl->c);
+        ++swapchain->dcomp_buffers_held;
+        return;
+    }
+    if (dcomp_layer_index(frame, swapchain->back_buffers[1]) < 0)
+    {
+        ++swapchain->dcomp_buffers_held;
+        return;
+    }
+    if (swapchain->dcomp_spare_held < 0 && swapchain->dcomp_spare)
+    {
+        wined3d_texture_load_location(swapchain->dcomp_spare, 0, &context_gl->c,
+                swapchain->dcomp_spare->resource.draw_binding);
+        swapchain->dcomp_spare_name = wined3d_texture_gl(swapchain->dcomp_spare)->texture_rgb.name;
+        dcomp_swap_texture_names(swapchain->back_buffers[1], swapchain->dcomp_spare, &context_gl->c);
+        swapchain->dcomp_spare_held = next;
+        ++swapchain->dcomp_buffers_held;
+        return;
+    }
+    {
+        static LONG once;
+        if (!InterlockedExchange(&once, 1))
+            WARN_(dcomplayers)("The compositor holds every buffer and there is no spare; handing out buffer %d anyway.\n", next);
+    }
+    ++swapchain->dcomp_buffers_forced;
+}
+
+/* After a Present: the held buffer the spare keeps goes back into the ring in place of the spare's names, once the
+ * compositor released it and the application is not drawing into the spare's names. */
+static void dcomp_spare_restore(struct wined3d_swapchain *swapchain, struct wined3d_context_gl *context_gl)
+{
+    struct wined3d_dcomp_frame *frame = dcomp_cs_frame(swapchain);
+    unsigned int k;
+
+    if (swapchain->dcomp_spare_held < 0 || !frame || !frame->layer) return;
+    if (!dcomp_buffer_released(context_gl, frame, swapchain->dcomp_spare_held, -1)) return;
+    for (k = 1; k < swapchain->state.desc.backbuffer_count; ++k)
+    {
+        if (wined3d_texture_gl(swapchain->back_buffers[k])->texture_rgb.name != swapchain->dcomp_spare_name) continue;
+        dcomp_swap_texture_names(swapchain->back_buffers[k], swapchain->dcomp_spare, &context_gl->c);
+        swapchain->dcomp_spare_held = -1;
+        return;
+    }
+}
+
 static BOOL swapchain_gl_present_layers(struct wined3d_swapchain *swapchain, struct wined3d_context_gl *context_gl,
         unsigned int swap_interval, uint32_t flags)
 {
@@ -3694,8 +3857,7 @@ static BOOL swapchain_gl_present_layers(struct wined3d_swapchain *swapchain, str
     /* ponytail: polls the layer state (1 ms steps, bounded); an event to wait on would spare the polling */
     if (own_shown)
     {
-        GLint presented = -1, released = 0;
-        int next;
+        GLint presented = -1;
 
         frame = dcomp_cs_frame(swapchain);
         /* a sync interval waits until the compositor presented the frame (wp_presentation); FALSE: unknown */
@@ -3704,23 +3866,9 @@ static BOOL swapchain_gl_present_layers(struct wined3d_swapchain *swapchain, str
             if (!GL_EXTCALL(wglQueryLayerWINE(frame->layer, WGL_LAYER_PRESENTED_BUFFER_WINE, &presented))) break;
             if (presented != frame->layer_buffer) Sleep(1);
         }
-        /* rotation hands the application back buffer 1 next: the compositor must have released it */
-        if ((next = dcomp_layer_index(frame, swapchain->back_buffers[1])) >= 0)
-        {
-            for (i = 0; i < 100; ++i)
-            {
-                if (!GL_EXTCALL(wglQueryLayerWINE(frame->layer, WGL_LAYER_RELEASED_BUFFERS_WINE, &released))
-                        || (released & (1 << next)))
-                    break;
-                Sleep(1);
-            }
-            if (i == 100)
-            {
-                static LONG once;
-                if (!InterlockedExchange(&once, 1))
-                    WARN_(dcomplayers)("The compositor still holds buffer %d after 100 ms; drawing into it.\n", next);
-            }
-        }
+        /* rotation hands the application back buffer 1 next: the compositor must have released it, or the
+         * application gets another buffer (BINT-17) */
+        dcomp_next_buffer_free(swapchain, context_gl, frame);
     }
     swapchain->dcomp_layers_why = NULL;
     ret = TRUE;
@@ -3743,6 +3891,10 @@ compose:
         if (dc) GL_EXTCALL(wglCommitLayersWINE(dc));
         swapchain->dcomp_layered = FALSE;
     }
+    /* the frame was composed, and rotation hands the application back buffer 1 next: if the compositor still holds it
+     * (a buffer shown earlier), the application gets another one (BINT-17) */
+    if (own && own->layer && own->layer_count && !(flags & WINED3D_PRESENT_CLEAR_ONLY) && dc)
+        dcomp_next_buffer_free(swapchain, context_gl, own);
 done:
     if (dc) ReleaseDC(scene->target_hwnd, dc);
     return ret;
@@ -3980,6 +4132,7 @@ frame_done:
 
         wined3d_swapchain_gl_rotate(swapchain, context);
         if (own) own->presented = TRUE;
+        dcomp_spare_restore(swapchain, wined3d_context_gl(context));
     }
 
     TRACE("SwapBuffers called, Starting new frame\n");
@@ -5045,6 +5198,7 @@ static HRESULT wined3d_swapchain_init(struct wined3d_swapchain *swapchain, struc
     }
     list_init(&swapchain->dcomp_retired);
     list_init(&swapchain->dcomp_pairs);
+    swapchain->dcomp_spare_held = -1;
     InitializeSRWLock(&swapchain->dcomp_retired_lock);
     if (!(swapchain->dcomp_retired_event = CreateEventW(NULL, FALSE, FALSE, NULL)))
     {
@@ -5537,6 +5691,12 @@ HRESULT CDECL wined3d_swapchain_resize_buffers(struct wined3d_swapchain *swapcha
             wined3d_texture_invalidate_location(swapchain->front_buffer, 0, ~WINED3D_LOCATION_DRAWABLE);
         }
 
+        if (swapchain->dcomp_spare)
+        {
+            wined3d_texture_decref(swapchain->dcomp_spare);
+            swapchain->dcomp_spare = NULL;
+            swapchain->dcomp_spare_held = -1;
+        }
         for (i = 0; i < desc->backbuffer_count; ++i)
         {
             if (FAILED(hr = swapchain_create_texture(swapchain, false, false, &new_texture)))
