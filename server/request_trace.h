@@ -3459,7 +3459,10 @@ static void dump_get_token_info_reply( const struct get_token_info_reply *req )
 static void dump_set_token_package_request( const struct set_token_package_request *req )
 {
     fprintf( stderr, " handle=%04x", req->handle );
-    dump_varargs_unicode_str( ", aumid=", cur_size );
+    fprintf( stderr, ", flags=%08x", req->flags );
+    fprintf( stderr, ", aumid_len=%u", req->aumid_len );
+    dump_varargs_unicode_str( ", aumid=", min( cur_size, req->aumid_len ));
+    dump_varargs_unicode_str( ", group=", cur_size );
 }
 
 static void dump_get_token_package_request( const struct get_token_package_request *req )

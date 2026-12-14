@@ -53,8 +53,11 @@ struct fd;
  *   appservice <tab> ApplicationId <tab> app service name [<tab> entry point of a background task]
  *   fulltrust <tab> ApplicationId <tab> relative path of the executable [<tab> GroupId=Parameters]
  *
- * "appservice" and "fulltrust" lines are information for the app-service broker and FullTrustProcessLauncher; the
- * server checks their form and does not use them. A line whose keyword starts with "x-" is reserved for later
+ * "appservice" lines are information for the app-service broker; the server checks their form and does not use
+ * them. A "fulltrust" line is the executable of an application's full-trust process, bound by the context of a
+ * full-trust token (TOKEN_PACKAGE_FULLTRUST); its parameters are the broker's. Only wexappx writes records, and it
+ * writes "fulltrust" lines only for a package that declares the runFullTrust capability (MakeAppx refuses the
+ * extension without it), so a "fulltrust" line also stands for that capability. A line whose keyword starts with "x-" is reserved for later
  * additions and ignored, so that a new kind of line can be written before every reader knows it; a reader that later
  * gives such a keyword a meaning checks it as strictly as any other. Any other unknown keyword makes the record
  * corrupt.
@@ -96,8 +99,11 @@ struct uwp_context_sizes
                                * directory, or absolute (X:\...) for a class of a dependency */
 };
 
-/* build the context of an application ("FamilyName!ApplicationId") from the catalog; NULL with the error set */
-extern struct uwp_context *uwp_context_from_aumid( const WCHAR *aumid, data_size_t len );
+/* build the context of an application ("FamilyName!ApplicationId") from the catalog; NULL with the error set. With
+ * a group (not NULL; group_len 0 for the default group) the context of the application's full-trust process: the
+ * application's identity, with the record's full-trust executable for that group as the executable. */
+extern struct uwp_context *uwp_context_from_aumid( const WCHAR *aumid, data_size_t len, const WCHAR *group,
+                                                   data_size_t group_len );
 extern struct uwp_context *uwp_context_retain( struct uwp_context *ctx );
 extern void uwp_context_release( struct uwp_context *ctx );
 /* is this file the executable of the context's application? */

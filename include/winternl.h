@@ -2023,6 +2023,11 @@ typedef enum _PROCESSINFOCLASS {
  * Setting takes "FamilyName!ApplicationId" (WCHARs, not terminated) and gives a primary token that no
  * process runs with the context of that application of the prefix catalog. */
 #define TokenWinePackage ((TOKEN_INFORMATION_CLASS)1000)
+/* Setting only: "FamilyName!ApplicationId", a NUL, then a parameter group id (empty for the default group), and
+ * the token gets the context of that application's full-trust process (FullTrustProcessLauncher): the application's
+ * identity, bound to the full-trust executable its catalog record names for that group. Not for an AppContainer
+ * token: a full-trust process has the identity without the container. */
+#define TokenWinePackageFullTrust ((TOKEN_INFORMATION_CLASS)1001)
 
 typedef struct _WINE_TOKEN_PACKAGE_INFORMATION
 {

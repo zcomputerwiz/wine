@@ -786,13 +786,28 @@ NTSTATUS WINAPI NtSetInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS cla
 
     TRACE( "%p %d %p %u\n", token, class, info, length );
 
-    if (class == TokenWinePackage)
+    if (class == TokenWinePackage || class == TokenWinePackageFullTrust)
     {
-        if (!info || !length) return STATUS_INVALID_PARAMETER;
+        const WCHAR *str = info;
+        data_size_t aumid_len = length;
+
+        if (!info || !length || (length & 1)) return STATUS_INVALID_PARAMETER;
+        if (class == TokenWinePackageFullTrust)
+        {
+            /* the AUMID ends at the first NUL, the group id follows it */
+            for (aumid_len = 0; aumid_len < length / sizeof(WCHAR); aumid_len++) if (!str[aumid_len]) break;
+            if (aumid_len == length / sizeof(WCHAR)) return STATUS_INVALID_PARAMETER;
+            aumid_len *= sizeof(WCHAR);
+        }
         SERVER_START_REQ( set_token_package )
         {
-            req->handle = wine_server_obj_handle( token );
-            wine_server_add_data( req, info, length );
+            req->handle    = wine_server_obj_handle( token );
+            req->flags     = class == TokenWinePackageFullTrust ? TOKEN_PACKAGE_FULLTRUST : 0;
+            req->aumid_len = aumid_len;
+            wine_server_add_data( req, info, aumid_len );
+            if (class == TokenWinePackageFullTrust)
+                wine_server_add_data( req, str + aumid_len / sizeof(WCHAR) + 1,
+                                      length - aumid_len - sizeof(WCHAR) );
             ret = wine_server_call( req );
         }
         SERVER_END_REQ;

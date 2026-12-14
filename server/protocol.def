@@ -4310,8 +4310,12 @@ struct handle_info
 /* Give a token the package context of an application of the prefix catalog */
 @REQ(set_token_package)
     obj_handle_t   handle;        /* handle to the token */
-    VARARG(aumid,unicode_str);    /* application: FamilyName!ApplicationId */
+    unsigned int   flags;         /* TOKEN_PACKAGE_* */
+    data_size_t    aumid_len;     /* length of the application's name */
+    VARARG(aumid,unicode_str,aumid_len); /* application: FamilyName!ApplicationId */
+    VARARG(group,unicode_str);    /* TOKEN_PACKAGE_FULLTRUST: parameter group id, empty for the default */
 @END
+#define TOKEN_PACKAGE_FULLTRUST 0x0001  /* the context of the application's full-trust process */
 
 
 /* Get the package context of a token */
