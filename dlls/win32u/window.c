@@ -426,6 +426,9 @@ void client_surface_release( struct client_surface *surface )
     pthread_mutex_unlock( &surfaces_lock );
 }
 
+/* The window's own client surface (a swap chain or GL window) is presented to the window through its DC: not what the
+ * application draws with GDI, which a window without redirection bitmap drops (update_visible_region), so the DC
+ * keeps the window's surface (B277). */
 void client_surface_present( struct client_surface *surface )
 {
     HDC hdc = 0;
@@ -435,7 +438,7 @@ void client_surface_present( struct client_surface *surface )
     if ((hwnd = surface->hwnd))
     {
         client_surface_update_locked( surface );
-        if (surface->offscreen) hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE | DCX_USESTYLE );
+        if (surface->offscreen) hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE | DCX_USESTYLE | DCX_WINE_COMPOSITION );
         surface->funcs->present( surface, hdc );
         if (hdc) NtUserReleaseDC( hwnd, hdc );
     }
@@ -486,7 +489,7 @@ static BOOL present_client_surfaces( HWND hwnd )
     {
         if (surface->hwnd != hwnd || !surface->offscreen) continue;
         client_surface_update_locked( surface );
-        if (!(hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE | DCX_USESTYLE ))) continue;
+        if (!(hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE | DCX_USESTYLE | DCX_WINE_COMPOSITION ))) continue;
         surface->funcs->present( surface, hdc );
         NtUserReleaseDC( hwnd, hdc );
         ret = TRUE;
