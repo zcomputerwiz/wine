@@ -47,7 +47,8 @@ static const WCHAR wine_dcomp_input_sinkW[] =
 /* A system backdrop (DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_MICA_EFFECT) in a window's extended frame where nothing composes
  * alpha: dwmapi publishes the backdrop colour (0x01000000 | COLORREF) and the app's margins (each + 0x10000, -1 for a
  * sheet), and win32u's window surface flush shows the colour where GDI left black inside them, which is what DWM shows
- * through GDI's zero alpha. */
+ * through GDI's zero alpha. With DwmAlpha and no materials (nothing draws a material behind the transparent frame)
+ * the colour is published as 0x03000000 | COLORREF and the fill is opaque (BINT-19). */
 static const WCHAR wine_dwm_backdropW[] =
         {'_','_','w','i','n','e','_','d','w','m','_','b','a','c','k','d','r','o','p',0};
 static const WCHAR wine_dwm_backdrop_leftW[] =

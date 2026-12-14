@@ -659,6 +659,7 @@ static void apply_dwm_backdrop( struct window_surface *surface, const struct dwm
     int width, height, x, y, i;
     RECT client, strips[4];
     DWORD pixel, *row;
+    BOOL opaque = !!(colour & 0x02000000);   /* a DwmAlpha window without materials: the fill is opaque, not transparent */
 
     if (!colour || info->bmiHeader.biBitCount != 32 || info->bmiHeader.biCompression != BI_RGB) return;
     client = backdrop->rects.client;
@@ -683,7 +684,7 @@ static void apply_dwm_backdrop( struct window_surface *surface, const struct dwm
         {
             row = (DWORD *)bits + (info->bmiHeader.biHeight < 0 ? y : height - 1 - y) * width;
             for (x = max( strip.left, 0 ); x < min( strip.right, width ); x++)
-                if (!(row[x] & 0xffffff)) row[x] = (row[x] & 0xff000000) | pixel;
+                if (!(row[x] & 0xffffff)) row[x] = (opaque ? 0xff000000 : (row[x] & 0xff000000)) | pixel;
         }
     }
 }
