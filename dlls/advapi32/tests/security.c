@@ -10232,14 +10232,63 @@ static int token_privilege_state( HANDLE token, const char *name )  /* 0 absent,
     return state;
 }
 
+/* below High, enabling SeImpersonatePrivilege succeeds with ERROR_NOT_ALL_ASSIGNED and leaves it disabled (measured
+ * on Windows 10 with Low and Medium copies of an elevated administrator's token, on the token and on a duplicate) */
+static void check_cannot_enable_impersonate( const char *what, HANDLE token )
+{
+    TOKEN_PRIVILEGES tp;
+    int before = token_privilege_state( token, "SeImpersonatePrivilege" );
+    BOOL ret;
+
+    ok( before != 2, "%s: SeImpersonatePrivilege is enabled below High\n", what );
+    tp.PrivilegeCount = 1;
+    LookupPrivilegeValueA( NULL, "SeImpersonatePrivilege", &tp.Privileges[0].Luid );
+    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    SetLastError( 0xdeadbeef );
+    ret = AdjustTokenPrivileges( token, FALSE, &tp, 0, NULL, NULL );
+    ok( ret, "%s: AdjustTokenPrivileges failed with error %lu\n", what, GetLastError() );
+    ok( GetLastError() == ERROR_NOT_ALL_ASSIGNED, "%s: got error %lu\n", what, GetLastError() );
+    ok( token_privilege_state( token, "SeImpersonatePrivilege" ) == before, "%s: SeImpersonatePrivilege is %d\n", what,
+        token_privilege_state( token, "SeImpersonatePrivilege" ) );
+}
+
 /* run one integrity level below the parent (which connects as the client): a pipe server whose
- * SeImpersonatePrivilege the lowering disabled gets identification of a client of higher integrity */
-static void test_impersonation_cap_pipe_child( const char *name )
+ * SeImpersonatePrivilege the lowering disabled, and which cannot enable it again on its own token or a duplicate,
+ * gets identification of its higher-integrity parent, through a pipe and by SetThreadToken of the parent's token */
+static void test_impersonation_cap_pipe_child( const char *name, const char *parent_handle )
 {
     char path[MAX_PATH], byte;
-    HANDLE pipe;
+    HANDLE pipe, own, dup;
     DWORD n;
     BOOL ret;
+
+    ret = OpenProcessToken( GetCurrentProcess(), TOKEN_ALL_ACCESS, &own );
+    ok( ret, "OpenProcessToken failed with error %lu\n", GetLastError() );
+    if (ret)
+    {
+        ret = DuplicateTokenEx( own, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &dup );
+        ok( ret, "DuplicateTokenEx failed with error %lu\n", GetLastError() );
+        if (ret)
+        {
+            check_cannot_enable_impersonate( "duplicate", dup );
+            CloseHandle( dup );
+        }
+        check_cannot_enable_impersonate( "own token", own );
+        CloseHandle( own );
+    }
+    if (parent_handle)
+    {
+        HANDLE parent = (HANDLE)(ULONG_PTR)strtoull( parent_handle, NULL, 0 );
+        ret = SetThreadToken( NULL, parent );
+        ok( ret, "SetThreadToken failed with error %lu\n", GetLastError() );
+        if (ret)
+        {
+            ok( thread_token_level() == SecurityIdentification, "SetThreadToken: got level %d\n",
+                thread_token_level() );
+            RevertToSelf();
+        }
+        CloseHandle( parent );
+    }
 
     sprintf( path, "\\\\.\\pipe\\%s", name );
     pipe = CreateNamedPipeA( path, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 64, 64, 0, NULL );
@@ -10269,8 +10318,8 @@ static void test_impersonation_cap_pipe(void)
     TOKEN_MANDATORY_LABEL label = {{0}};
     PROCESS_INFORMATION info;
     STARTUPINFOA startup;
-    HANDLE token, copy, pipe = INVALID_HANDLE_VALUE;
-    char cmd[MAX_PATH + 64], name[64], path[MAX_PATH], byte = 1;
+    HANDLE token, copy, inherited = NULL, pipe = INVALID_HANDLE_VALUE;
+    char cmd[MAX_PATH + 96], name[64], path[MAX_PATH], byte = 1;
     DWORD own, n, i;
     int before;
     BOOL ret;
@@ -10302,15 +10351,35 @@ static void test_impersonation_cap_pipe(void)
             token_privilege_state( copy, "SeImpersonatePrivilege" ) );
     ok( token_privilege_state( copy, "SeChangeNotifyPrivilege" ) == 2, "SeChangeNotifyPrivilege is %d\n",
         token_privilege_state( copy, "SeChangeNotifyPrivilege" ) );
+    /* nor can the higher-integrity parent enable it on the lowered copy */
+    {
+        HANDLE c;
+        if (DuplicateTokenEx( copy, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenPrimary, &c ))
+        {
+            check_cannot_enable_impersonate( "lowered copy", c );
+            CloseHandle( c );
+        }
+    }
+    /* the parent's own token, handed down for SetThreadToken */
+    {
+        SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+        ret = OpenProcessToken( GetCurrentProcess(), TOKEN_DUPLICATE, &token );
+        ok( ret, "OpenProcessToken failed with error %lu\n", GetLastError() );
+        ret = DuplicateTokenEx( token, TOKEN_QUERY | TOKEN_IMPERSONATE, &sa, SecurityImpersonation,
+                                TokenImpersonation, &inherited );
+        ok( ret, "DuplicateTokenEx failed with error %lu\n", GetLastError() );
+        CloseHandle( token );
+    }
 
     sprintf( name, "wine_impersonation_cap_%lu", GetCurrentProcessId() );
     sprintf( path, "\\\\.\\pipe\\%s", name );
     memset( &startup, 0, sizeof(startup) );
     startup.cb = sizeof(startup);
-    sprintf( cmd, "%s security impersonation_cap_pipe %s", myARGV[0], name );
-    ret = CreateProcessAsUserA( copy, NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &info );
+    sprintf( cmd, "%s security impersonation_cap_pipe %s %#Ix", myARGV[0], name, (ULONG_PTR)inherited );
+    ret = CreateProcessAsUserA( copy, NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &startup, &info );
     ok( ret, "CreateProcessAsUser failed with error %lu\n", GetLastError() );
     CloseHandle( copy );
+    CloseHandle( inherited );
     if (ret)
     {
         /* the child makes the pipe once it runs */
@@ -10704,7 +10773,7 @@ START_TEST(security)
         else if (!strcmp(myARGV[2], "impersonation_cap") && myARGC >= 4)
             test_impersonation_cap_child( strtoul( myARGV[3], NULL, 10 ) );
         else if (!strcmp(myARGV[2], "impersonation_cap_pipe") && myARGC >= 4)
-            test_impersonation_cap_pipe_child( myARGV[3] );
+            test_impersonation_cap_pipe_child( myARGV[3], myARGC >= 5 ? myARGV[4] : NULL );
         return;
     }
     test_kernel_objects_security();
