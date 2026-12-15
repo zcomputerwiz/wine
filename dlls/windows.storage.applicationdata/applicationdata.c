@@ -27,6 +27,10 @@
 #include "winreg.h"
 #include "appmodel.h"
 #include "roapi.h"
+#include "objbase.h"
+#include "shlwapi.h"
+#include "initguid.h"
+#include "xmllite.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(data);
@@ -121,7 +125,8 @@ static HRESULT WINAPI action_get_Completed( IAsyncAction *iface, IAsyncActionCom
     return S_OK;
 }
 
-static HRESULT WINAPI action_GetResults( IAsyncAction *iface, void *unused )
+/* no arguments: a stdcall function with another one would take one too many from the 32-bit stack */
+static HRESULT WINAPI action_GetResults( IAsyncAction *iface )
 {
     return impl_from_IAsyncAction( iface )->result;
 }
@@ -134,9 +139,9 @@ static const IAsyncActionVtbl action_vtbl =
     action_GetIids,
     action_GetRuntimeClassName,
     action_GetTrustLevel,
-    (void *)action_put_Completed,
-    (void *)action_get_Completed,
-    (void *)action_GetResults,
+    action_put_Completed,
+    action_get_Completed,
+    action_GetResults,
 };
 
 static HRESULT WINAPI info_QueryInterface( IAsyncInfo *iface, REFIID iid, void **out )
@@ -931,19 +936,16 @@ static void ensure_directory( const WCHAR *path )
 }
 
 /* the StorageFolder of a directory, created when it is not there */
-static HRESULT folder_for( struct application_data *impl, const WCHAR *leaf, IStorageFolder **folder )
+static HRESULT folder_at( const WCHAR *path, IStorageFolder **folder )
 {
     IStorageFolderStatics *statics;
     IAsyncOperation_StorageFolder *operation;
     IAsyncInfo *info;
-    WCHAR path[MAX_PATH];
     HSTRING name, hpath;
     AsyncStatus status = Started;
     DWORD start = GetTickCount();
     HRESULT hr;
 
-    swprintf( path, ARRAY_SIZE(path), L"%s\\%s", impl->base, leaf );
-    ensure_directory( path );
     if (FAILED(hr = WindowsCreateString( L"Windows.Storage.StorageFolder", 29, &name ))) return hr;
     hr = RoGetActivationFactory( name, &IID_IStorageFolderStatics, (void **)&statics );
     WindowsDeleteString( name );
@@ -964,6 +966,81 @@ static HRESULT folder_for( struct application_data *impl, const WCHAR *leaf, ISt
     }
     IAsyncOperation_StorageFolder_Release( operation );
     return hr;
+}
+
+static HRESULT folder_for( struct application_data *impl, const WCHAR *leaf, IStorageFolder **folder )
+{
+    WCHAR path[MAX_PATH];
+
+    swprintf( path, ARRAY_SIZE(path), L"%s\\%s", impl->base, leaf );
+    ensure_directory( path );
+    return folder_at( path, folder );
+}
+
+/* %LOCALAPPDATA%\Publishers\<publisher id>\<name>; the publisher id is the end of the family name */
+static HRESULT publisher_cache_path( struct application_data *impl, HSTRING name, WCHAR *path, size_t size )
+{
+    const WCHAR *text = WindowsGetStringRawBuffer( name, NULL ), *publisher, *p;
+    WCHAR local[MAX_PATH];
+
+    if (!text || !text[0] || !wcscmp( text, L"." ) || !wcscmp( text, L".." )) return E_INVALIDARG;
+    for (p = text; *p; p++) if (*p < ' ' || wcschr( L"\\/:*?\"<>|", *p )) return E_INVALIDARG;
+    if (!(publisher = wcsrchr( impl->family, '_' ))) return E_UNEXPECTED;
+    if (!GetEnvironmentVariableW( L"LOCALAPPDATA", local, ARRAY_SIZE(local) )) return E_FAIL;
+    if (swprintf( path, size, L"%s\\Publishers\\%s\\%s", local, publisher + 1, text ) < 0) return E_INVALIDARG;
+    return S_OK;
+}
+
+/* whether the manifest of the package declares the publisher cache folder (Extension Category
+ * "windows.publisherCacheFolders", PublisherCacheFolders, Folder Name; names ignore case) */
+static BOOL publisher_cache_declared( HSTRING name )
+{
+    WCHAR path[MAX_PATH + 32];
+    UINT32 length = MAX_PATH;
+    const WCHAR *wanted = WindowsGetStringRawBuffer( name, NULL ), *local, *value;
+    BOOL in_extension = FALSE, in_folders = FALSE, found = FALSE;
+    IXmlReader *reader;
+    IStream *stream;
+    XmlNodeType type;
+
+    if (GetCurrentPackagePath( &length, path )) return FALSE;
+    wcscat( path, L"\\AppxManifest.xml" );
+    if (FAILED(SHCreateStreamOnFileW( path, STGM_READ | STGM_SHARE_DENY_NONE, &stream ))) return FALSE;
+    if (FAILED(CreateXmlReader( &IID_IXmlReader, (void **)&reader, NULL )))
+    {
+        IStream_Release( stream );
+        return FALSE;
+    }
+    IXmlReader_SetProperty( reader, XmlReaderProperty_DtdProcessing, DtdProcessing_Prohibit );
+    if (SUCCEEDED(IXmlReader_SetInput( reader, (IUnknown *)stream )))
+    {
+        while (!found && IXmlReader_Read( reader, &type ) == S_OK)
+        {
+            if (type != XmlNodeType_Element || FAILED(IXmlReader_GetLocalName( reader, &local, NULL ))) continue;
+            if (!wcscmp( local, L"Extension" ))
+            {
+                in_folders = FALSE;
+                in_extension = IXmlReader_MoveToAttributeByName( reader, L"Category", NULL ) == S_OK &&
+                               SUCCEEDED(IXmlReader_GetValue( reader, &value, NULL )) &&
+                               !wcscmp( value, L"windows.publisherCacheFolders" );
+            }
+            else if (!wcscmp( local, L"PublisherCacheFolders" )) in_folders = in_extension;
+            else if (!wcscmp( local, L"Folder" ) && in_folders &&
+                     IXmlReader_MoveToAttributeByName( reader, L"Name", NULL ) == S_OK &&
+                     SUCCEEDED(IXmlReader_GetValue( reader, &value, NULL )) && !wcsicmp( value, wanted ))
+                found = TRUE;
+        }
+    }
+    IXmlReader_Release( reader );
+    IStream_Release( stream );
+    return found;
+}
+
+/* installing the package creates its declared folders (Windows); here the first use does */
+static void publisher_cache_create( HSTRING name, const WCHAR *path )
+{
+    if (GetFileAttributesW( path ) != INVALID_FILE_ATTRIBUTES || !publisher_cache_declared( name )) return;
+    ensure_directory( path );
 }
 
 static HRESULT WINAPI application_data_QueryInterface( IApplicationData *iface, REFIID iid, void **out )
@@ -1284,18 +1361,55 @@ static const IApplicationData2Vtbl application_data2_vtbl =
 
 DEFINE_IINSPECTABLE( application_data3, IApplicationData3, struct application_data, IApplicationData_iface )
 
+/* The folder of a name, whether or not the manifest declares it: installing the package creates the declared ones
+ * (here their first use), and the folder of another name does not exist (Windows 11, tests/uwp/u1_1 mode storage). */
 static HRESULT WINAPI application_data3_GetPublisherCacheFolder( IApplicationData3 *iface, HSTRING name, IStorageFolder **value )
 {
-    FIXME( "iface %p, name %s, value %p stub!\n", iface, debugstr_hstring( name ), value );
+    struct application_data *impl = CONTAINING_RECORD( iface, struct application_data, IApplicationData3_iface );
+    WCHAR path[MAX_PATH];
+    BOOL created = FALSE;
+    HRESULT hr;
+
+    TRACE( "iface %p, name %s, value %p.\n", iface, debugstr_hstring( name ), value );
+
+    if (!value) return E_POINTER;
     *value = NULL;
-    return E_NOTIMPL;
+    if (FAILED(hr = publisher_cache_path( impl, name, path, ARRAY_SIZE(path) ))) return hr;
+    publisher_cache_create( name, path );
+    /* a StorageFolder is made only for a folder that exists: one that does not is created for that moment */
+    if (GetFileAttributesW( path ) == INVALID_FILE_ATTRIBUTES)
+    {
+        WCHAR parent[MAX_PATH], *slash;
+
+        wcscpy( parent, path );
+        if ((slash = wcsrchr( parent, '\\' ))) *slash = 0;
+        ensure_directory( parent );
+        created = CreateDirectoryW( path, NULL );
+    }
+    hr = folder_at( path, value );
+    if (created) RemoveDirectoryW( path );
+    return hr;
 }
 
+/* removes what the folder holds and keeps the folder; a folder that does not exist is ERROR_PATH_NOT_FOUND */
 static HRESULT WINAPI application_data3_ClearPublisherCacheFolderAsync( IApplicationData3 *iface, HSTRING name,
                                                                         IAsyncAction **operation )
 {
-    FIXME( "iface %p, name %s, operation %p stub!\n", iface, debugstr_hstring( name ), operation );
-    return E_NOTIMPL;
+    struct application_data *impl = CONTAINING_RECORD( iface, struct application_data, IApplicationData3_iface );
+    WCHAR path[MAX_PATH];
+    DWORD attributes;
+    HRESULT hr;
+
+    TRACE( "iface %p, name %s, operation %p.\n", iface, debugstr_hstring( name ), operation );
+
+    if (!operation) return E_POINTER;
+    if (FAILED(hr = publisher_cache_path( impl, name, path, ARRAY_SIZE(path) ))) return hr;
+    publisher_cache_create( name, path );
+    attributes = GetFileAttributesW( path );
+    if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY))
+        return completed_action_create( HRESULT_FROM_WIN32( ERROR_PATH_NOT_FOUND ), operation );
+    delete_tree( path, FALSE );
+    return completed_action_create( S_OK, operation );
 }
 
 static HRESULT WINAPI application_data3_get_SharedLocalFolder( IApplicationData3 *iface, IStorageFolder **value )

@@ -1290,6 +1290,151 @@ static BOOL create_temp_dir( const WCHAR *prefix, WCHAR *path )
     return FALSE;
 }
 
+static IStorageItem *get_child_item( IStorageItem *folder_item, const WCHAR *name )
+{
+    IAsyncOperation_IStorageItem *operation;
+    IStorageFolder *folder;
+    IStorageItem *item = NULL;
+    HSTRING str;
+    HRESULT hr;
+
+    hr = IStorageItem_QueryInterface( folder_item, &IID_IStorageFolder, (void **)&folder );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return NULL;
+    WindowsCreateString( name, wcslen( name ), &str );
+    hr = IStorageFolder_GetItemAsync( folder, str, &operation );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsDeleteString( str );
+    IStorageFolder_Release( folder );
+    if (FAILED(hr)) return NULL;
+    await_IAsyncOperation_IStorageItem( operation, 5000 );
+    hr = IAsyncOperation_IStorageItem_GetResults( operation, &item );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IAsyncOperation_IStorageItem_Release( operation );
+    return item;
+}
+
+/* the parent through IStorageItem2.GetParentAsync; *found is FALSE for a null result */
+static IStorageItem *get_parent( IStorageItem *item, BOOL *found )
+{
+    IAsyncOperation_StorageFolder *operation;
+    IStorageItem2 *item2;
+    IStorageFolder *parent = NULL;
+    IStorageItem *result = NULL;
+    HRESULT hr;
+
+    *found = FALSE;
+    hr = IStorageItem_QueryInterface( item, &IID_IStorageItem2, (void **)&item2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return NULL;
+    hr = IStorageItem2_GetParentAsync( item2, &operation );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IStorageItem2_Release( item2 );
+    if (FAILED(hr)) return NULL;
+    await_IAsyncOperation_StorageFolder( operation, 5000 );
+    hr = IAsyncOperation_StorageFolder_GetResults( operation, &parent );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IAsyncOperation_StorageFolder_Release( operation );
+    if (parent)
+    {
+        *found = TRUE;
+        IStorageFolder_QueryInterface( parent, &IID_IStorageItem, (void **)&result );
+        IStorageFolder_Release( parent );
+    }
+    return result;
+}
+
+static BOOL items_equal( IStorageItem *a, IStorageItem *b, HRESULT *hr )
+{
+    IStorageItem2 *item2;
+    boolean value = FALSE;
+
+    *hr = IStorageItem_QueryInterface( a, &IID_IStorageItem2, (void **)&item2 );
+    if (FAILED(*hr)) return FALSE;
+    *hr = IStorageItem2_IsEqual( item2, b, &value );
+    IStorageItem2_Release( item2 );
+    return value;
+}
+
+/* GetParentAsync and IsEqual of an unpackaged process (a packaged one sees no parent outside its own folders) */
+static void test_StorageItem2(void)
+{
+    IStorageItem *folder, *upper, *file, *file2, *sub, *parent, *root;
+    WCHAR path[MAX_PATH], child[MAX_PATH], *p;
+    HANDLE handle;
+    BOOL found;
+    HRESULT hr;
+
+    if (is_packaged())
+    {
+        skip( "packaged process.\n" );
+        return;
+    }
+    if (!create_temp_dir( L"si2", path ))
+    {
+        skip( "no temporary directory.\n" );
+        return;
+    }
+    swprintf( child, ARRAY_SIZE(child), L"%s\\f.txt", path );
+    handle = CreateFileW( child, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL );
+    ok( handle != INVALID_HANDLE_VALUE, "CreateFileW failed, error %lu.\n", GetLastError() );
+    CloseHandle( handle );
+    swprintf( child, ARRAY_SIZE(child), L"%s\\s", path );
+    ok( CreateDirectoryW( child, NULL ), "CreateDirectoryW failed, error %lu.\n", GetLastError() );
+
+    if (!(folder = get_folder_item( path ))) goto done;
+    file = get_child_item( folder, L"f.txt" );
+    file2 = get_child_item( folder, L"f.txt" );
+    sub = get_child_item( folder, L"s" );
+    ok( file && file2 && sub, "missing items.\n" );
+    if (!file || !file2 || !sub) goto done;
+    check_interface( file, &IID_IStorageItem2, FALSE );
+    check_interface( folder, &IID_IStorageItem2, FALSE );
+
+    parent = get_parent( file, &found );
+    ok( found && parent && item_has_path( parent, path ), "wrong parent of the file.\n" );
+    if (parent)
+    {
+        ok( items_equal( parent, folder, &hr ) && hr == S_OK, "the parent is not the folder, hr %#lx.\n", hr );
+        IStorageItem_Release( parent );
+    }
+    parent = get_parent( sub, &found );
+    ok( found && parent && item_has_path( parent, path ), "wrong parent of the subfolder.\n" );
+    if (parent) IStorageItem_Release( parent );
+
+    ok( items_equal( file, file2, &hr ) && hr == S_OK, "the same file is not equal, hr %#lx.\n", hr );
+    ok( !items_equal( file, folder, &hr ) && hr == S_OK, "a file equals a folder, hr %#lx.\n", hr );
+    ok( !items_equal( file, sub, &hr ) && hr == S_OK, "a file equals a subfolder, hr %#lx.\n", hr );
+    items_equal( file, NULL, &hr );
+    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
+    for (p = path; *p; p++) *p = towupper( *p );
+    if ((upper = get_folder_item( path )))
+    {
+        ok( items_equal( folder, upper, &hr ) && hr == S_OK, "the upper-case path is not equal, hr %#lx.\n", hr );
+        IStorageItem_Release( upper );
+    }
+
+    GetWindowsDirectoryW( child, ARRAY_SIZE(child) );
+    child[3] = 0;
+    if ((root = get_folder_item( child )))
+    {
+        parent = get_parent( root, &found );
+        ok( !found && !parent, "a drive root has a parent.\n" );
+        IStorageItem_Release( root );
+    }
+
+    IStorageItem_Release( file );
+    IStorageItem_Release( file2 );
+    IStorageItem_Release( sub );
+    IStorageItem_Release( folder );
+done:
+    swprintf( child, ARRAY_SIZE(child), L"%s\\f.txt", path );
+    DeleteFileW( child );
+    swprintf( child, ARRAY_SIZE(child), L"%s\\s", path );
+    RemoveDirectoryW( child );
+    RemoveDirectoryW( path );
+}
+
 /* the tokens of an access list's entries, in order, joined by spaces */
 static void get_entry_tokens( IStorageItemAccessList *list, WCHAR *out, UINT32 *count )
 {
@@ -1701,6 +1846,7 @@ START_TEST(storage)
     test_RandomAccessStreamReference_stream();
     test_StorageFolder();
     test_AccessCache();
+    test_StorageItem2();
     test_KnownFolders();
     test_FileRandomAccessStream();
 

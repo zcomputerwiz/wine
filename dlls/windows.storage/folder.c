@@ -42,6 +42,7 @@ struct storage_item
     IStorageFile IStorageFile_iface;
     IStorageFolder IStorageFolder_iface;
     IStorageFolder2 IStorageFolder2_iface;
+    IStorageItem2 IStorageItem2_iface;
     IStorageItemProperties IStorageItemProperties_iface;
     IStorageFilePropertiesWithAvailability IStorageFilePropertiesWithAvailability_iface;
     IRandomAccessStreamReference IRandomAccessStreamReference_iface;
@@ -993,6 +994,8 @@ static HRESULT item_query_interface( struct storage_item *impl, REFIID iid, void
         *out = &impl->IStorageItem_iface;
     else if (IsEqualGUID( iid, &IID_IStorageItemProperties ))
         *out = &impl->IStorageItemProperties_iface;
+    else if (IsEqualGUID( iid, &IID_IStorageItem2 ))
+        *out = &impl->IStorageItem2_iface;
     else if (impl->folder && IsEqualGUID( iid, &IID_IStorageFolder ))
         *out = &impl->IStorageFolder_iface;
     else if (impl->folder && IsEqualGUID( iid, &IID_IStorageFolder2 ))
@@ -1038,8 +1041,9 @@ static ULONG item_release( struct storage_item *impl )
 
 static HRESULT item_get_iids( struct storage_item *impl, ULONG *iid_count, IID **iids )
 {
-    const IID *folder_iids[] = { &IID_IStorageFolder, &IID_IStorageItem, &IID_IStorageItemProperties, &IID_IStorageFolder2 };
-    const IID *file_iids[] = { &IID_IStorageFile, &IID_IStorageItem, &IID_IStorageItemProperties,
+    const IID *folder_iids[] = { &IID_IStorageFolder, &IID_IStorageItem, &IID_IStorageItemProperties, &IID_IStorageItem2,
+                                 &IID_IStorageFolder2 };
+    const IID *file_iids[] = { &IID_IStorageFile, &IID_IStorageItem, &IID_IStorageItemProperties, &IID_IStorageItem2,
                                &IID_IStorageFilePropertiesWithAvailability, &IID_IRandomAccessStreamReference,
                                &IID_IInputStreamReference };
     const IID **list = impl->folder ? folder_iids : file_iids;
@@ -1102,6 +1106,7 @@ DEFINE_ITEM_IFACE( storage_item, IStorageItem )
 DEFINE_ITEM_IFACE( storage_file, IStorageFile )
 DEFINE_ITEM_IFACE( storage_folder, IStorageFolder )
 DEFINE_ITEM_IFACE( storage_folder2, IStorageFolder2 )
+DEFINE_ITEM_IFACE( storage_item2, IStorageItem2 )
 DEFINE_ITEM_IFACE( item_properties, IStorageItemProperties )
 DEFINE_ITEM_IFACE( file_availability, IStorageFilePropertiesWithAvailability )
 DEFINE_ITEM_IFACE( stream_reference, IRandomAccessStreamReference )
@@ -1415,6 +1420,126 @@ static const struct IStorageFolder2Vtbl storage_folder2_vtbl =
     storage_folder2_GetTrustLevel,
     /* IStorageFolder2 methods */
     storage_folder2_TryGetItemAsync,
+};
+
+/* IStorageItem2 */
+
+/* path is the folder itself or inside it */
+static BOOL path_within( const WCHAR *path, const WCHAR *folder )
+{
+    size_t len = wcslen( folder );
+
+    while (len && folder[len - 1] == '\\') len--;
+    if (!len || wcsnicmp( path, folder, len )) return FALSE;
+    return !path[len] || path[len] == '\\';
+}
+
+/* A packaged application sees the parent of an item only inside its own folders: the parent of LocalState,
+ * TempState, LocalCache, the install folder or a publisher cache folder is null (Windows 11, tests/uwp/u1_1 mode
+ * storage). An unpackaged process sees every parent but the one of a drive or share root. */
+static BOOL parent_visible( const WCHAR *parent )
+{
+    static const WCHAR *leaves[] = { L"LocalState", L"RoamingState", L"TempState", L"LocalCache" };
+    WCHAR family[256], local[MAX_PATH], root[MAX_PATH * 2];
+    UINT32 length = ARRAY_SIZE(family);
+    const WCHAR *publisher, *rest;
+    unsigned int i;
+
+    if (GetCurrentPackageFamilyName( &length, family )) return TRUE;
+    length = ARRAY_SIZE(root);
+    if (!GetCurrentPackagePath( &length, root ) && path_within( parent, root )) return TRUE;
+    if (!GetEnvironmentVariableW( L"LOCALAPPDATA", local, ARRAY_SIZE(local) )) return FALSE;
+    for (i = 0; i < ARRAY_SIZE(leaves); i++)
+    {
+        swprintf( root, ARRAY_SIZE(root), L"%s\\Packages\\%s\\%s", local, family, leaves[i] );
+        if (path_within( parent, root )) return TRUE;
+    }
+    /* %LOCALAPPDATA%\Publishers\<publisher id>\<folder>: the publisher id ends the family name */
+    if (!(publisher = wcsrchr( family, '_' ))) return FALSE;
+    swprintf( root, ARRAY_SIZE(root), L"%s\\Publishers\\%s", local, publisher + 1 );
+    if (!path_within( parent, root )) return FALSE;
+    rest = parent + wcslen( root );
+    return rest[0] == '\\' && rest[1];
+}
+
+static HRESULT item_parent_run( struct storage_call *call, PROPVARIANT *result )
+{
+    struct storage_item *impl = item_from_call( call ), *parent;
+    WCHAR *path, *parent_path;
+    HRESULT hr;
+
+    if (!(path = item_path( impl ))) return E_OUTOFMEMORY;
+    if (path_name( path ) == path || !(parent_path = path_parent( path )))
+    {
+        BOOL root = path_name( path ) == path;
+        free( path );
+        if (!root) return E_OUTOFMEMORY;
+        set_result( result, NULL );
+        return S_OK;
+    }
+    free( path );
+    if (!parent_visible( parent_path ))
+    {
+        free( parent_path );
+        set_result( result, NULL );
+        return S_OK;
+    }
+    hr = item_open( parent_path, ITEM_FOLDER, &parent );
+    free( parent_path );
+    if (FAILED(hr)) return hr;
+    set_result( result, &parent->IStorageFolder_iface );
+    return S_OK;
+}
+
+static HRESULT WINAPI storage_item2_GetParentAsync( IStorageItem2 *iface, IAsyncOperation_StorageFolder **operation )
+{
+    struct storage_item *impl = impl_from_IStorageItem2( iface );
+
+    TRACE( "iface %p, operation %p.\n", iface, operation );
+
+    if (!operation) return E_POINTER;
+    START_CALL( async_operation_storage_folder_create, storage_call_create( item_parent_run, ITEM_OBJECT( impl ), NULL, NULL, 0 ),
+                operation );
+}
+
+/* the same path, ignoring case, and the same kind (Windows 11) */
+static HRESULT WINAPI storage_item2_IsEqual( IStorageItem2 *iface, IStorageItem *item, boolean *value )
+{
+    struct storage_item *impl = impl_from_IStorageItem2( iface );
+    WCHAR *path, *other;
+    boolean folder;
+    HRESULT hr;
+
+    TRACE( "iface %p, item %p, value %p.\n", iface, item, value );
+
+    if (!value) return E_POINTER;
+    *value = FALSE;
+    if (!item) return E_INVALIDARG;
+    if (FAILED(hr = IStorageItem_IsOfType( item, StorageItemTypes_Folder, &folder ))) return hr;
+    if (FAILED(hr = storage_item_get_path( item, &other ))) return hr;
+    if (!(path = item_path( impl )))
+    {
+        free( other );
+        return E_OUTOFMEMORY;
+    }
+    *value = !folder == !impl->folder && !wcsicmp( path, other );
+    free( path );
+    free( other );
+    return S_OK;
+}
+
+static const struct IStorageItem2Vtbl storage_item2_vtbl =
+{
+    storage_item2_QueryInterface,
+    storage_item2_AddRef,
+    storage_item2_Release,
+    /* IInspectable methods */
+    storage_item2_GetIids,
+    storage_item2_GetRuntimeClassName,
+    storage_item2_GetTrustLevel,
+    /* IStorageItem2 methods */
+    storage_item2_GetParentAsync,
+    storage_item2_IsEqual,
 };
 
 /* IStorageFile */
@@ -1840,6 +1965,7 @@ static struct storage_item *item_create( const WCHAR *path, BOOL folder )
     impl->IStorageFile_iface.lpVtbl = &storage_file_vtbl;
     impl->IStorageFolder_iface.lpVtbl = &storage_folder_vtbl;
     impl->IStorageFolder2_iface.lpVtbl = &storage_folder2_vtbl;
+    impl->IStorageItem2_iface.lpVtbl = &storage_item2_vtbl;
     impl->IStorageItemProperties_iface.lpVtbl = &item_properties_vtbl;
     impl->IStorageFilePropertiesWithAvailability_iface.lpVtbl = &file_availability_vtbl;
     impl->IRandomAccessStreamReference_iface.lpVtbl = &stream_reference_vtbl;

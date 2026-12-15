@@ -22,6 +22,8 @@
 
 #include "pathcch.h"
 #include "appmodel.h"
+#include "roapi.h"
+#include "asyncinfo.h"
 #include "initguid.h"
 #include "xmllite.h"
 #include "shlwapi.h"
@@ -640,6 +642,44 @@ static HRESULT WINAPI package_get_Id( IPackage *iface, IPackageId **value )
     return S_OK;
 }
 
+/* a StorageFolder of Windows.Storage for the folder of the program, so that the install location has every
+ * StorageFolder method (opening the package's files, IStorageItem2); NULL if it cannot be made */
+static IStorageFolder *storage_folder_of_program(void)
+{
+    IAsyncOperation_StorageFolder *operation;
+    IStorageFolderStatics *statics;
+    IStorageFolder *folder = NULL;
+    IAsyncInfo *info;
+    AsyncStatus status = Started;
+    WCHAR buffer[MAX_PATH];
+    DWORD start = GetTickCount();
+    HSTRING name, path;
+    HRESULT hr;
+
+    if (!GetModuleFileNameW( NULL, buffer, MAX_PATH ) || FAILED(PathCchRemoveFileSpec( buffer, ARRAY_SIZE(buffer) )))
+        return NULL;
+    if (FAILED(WindowsCreateString( L"Windows.Storage.StorageFolder", 29, &name ))) return NULL;
+    hr = RoGetActivationFactory( name, &IID_IStorageFolderStatics, (void **)&statics );
+    WindowsDeleteString( name );
+    if (FAILED(hr)) return NULL;
+    if (SUCCEEDED(hr = WindowsCreateString( buffer, wcslen( buffer ), &path )))
+    {
+        hr = IStorageFolderStatics_GetFolderFromPathAsync( statics, path, &operation );
+        WindowsDeleteString( path );
+    }
+    IStorageFolderStatics_Release( statics );
+    if (FAILED(hr)) return NULL;
+    if (SUCCEEDED(IAsyncOperation_StorageFolder_QueryInterface( operation, &IID_IAsyncInfo, (void **)&info )))
+    {
+        while (SUCCEEDED(IAsyncInfo_get_Status( info, &status )) && status == Started && GetTickCount() - start < 10000)
+            Sleep( 1 );
+        IAsyncInfo_Release( info );
+        if (status != Completed || FAILED(IAsyncOperation_StorageFolder_GetResults( operation, &folder ))) folder = NULL;
+    }
+    IAsyncOperation_StorageFolder_Release( operation );
+    return folder;
+}
+
 static HRESULT WINAPI package_get_InstalledLocation( IPackage *iface, IStorageFolder **value )
 {
     struct storage_folder *impl;
@@ -647,6 +687,8 @@ static HRESULT WINAPI package_get_InstalledLocation( IPackage *iface, IStorageFo
     TRACE( "iface %p, value %p\n", iface, value );
 
     if (!value) return E_INVALIDARG;
+    if ((*value = storage_folder_of_program())) return S_OK;
+    WARN( "no Windows.Storage folder, returning the minimal one.\n" );
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
 
     impl->IStorageFolder_iface.lpVtbl = &storage_folder_vtbl;

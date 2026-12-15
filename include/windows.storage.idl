@@ -75,6 +75,7 @@ namespace Windows.Storage {
     interface IStorageFolderStatics;
     interface IStorageFolderStatics2;
     interface IStorageItem;
+    interface IStorageItem2;
 
     runtimeclass AppDataPaths;
     runtimeclass ApplicationData;
@@ -678,6 +679,17 @@ namespace Windows.Storage {
 
     [
         contract(Windows.Foundation.UniversalApiContract, 1.0),
+        uuid(53f926d2-083c-4283-b45b-81c007237e44)
+    ]
+    interface IStorageItem2 : IInspectable
+        requires Windows.Storage.IStorageItem
+    {
+        HRESULT GetParentAsync([out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.StorageFolder *> **operation);
+        HRESULT IsEqual([in] Windows.Storage.IStorageItem *item, [out, retval] boolean *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
         exclusiveto(Windows.Storage.StorageStreamTransaction),
         uuid(f67cf363-a53d-4d94-ae2c-67232d93acdd)
     ]
@@ -836,7 +848,7 @@ namespace Windows.Storage {
         interface Windows.Storage.IStorageItem;
         /* interface Windows.Storage.IStorageItemProperties; */
         /* [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Storage.IStorageItemProperties2; */
-        /* [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Storage.IStorageItem2; */
+        [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Storage.IStorageItem2;
         /* [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Storage.IStorageItemPropertiesWithProvider; */
         /* [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Storage.IStorageFilePropertiesWithAvailability; */
         /* [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Storage.IStorageFile2; */
@@ -855,7 +867,7 @@ namespace Windows.Storage {
         /* interface Windows.Storage.Search.IStorageFolderQueryOperations; */
         /* interface Windows.Storage.IStorageItemProperties; */
         /* [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Storage.IStorageItemProperties2; */
-        /* [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Storage.IStorageItem2; */
+        [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Storage.IStorageItem2;
         /* [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Storage.IStorageFolder2; */
         /* [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Storage.IStorageItemPropertiesWithProvider; */
         /* [contract(Windows.Foundation.UniversalApiContract, 6.0)] interface Windows.Storage.IStorageFolder3; */
