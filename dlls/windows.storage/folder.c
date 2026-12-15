@@ -20,7 +20,8 @@
 
 /* A storage item is a path. The behaviour follows what Windows 11 did with the probe of WineExplorer
  * (tests/uwp/u1_1 in that repository): names that are relative paths, "name (2).ext" for unique names, the
- * error codes. The streams of a file are in filestream.c. Thumbnails and the extra properties are not implemented. */
+ * error codes. The streams of a file are in filestream.c, thumbnails in thumbnail.c. The extra properties are not
+ * implemented. */
 
 #include <assert.h>
 #include <stdlib.h>
@@ -2036,31 +2037,52 @@ static const struct IStorageFileVtbl storage_file_vtbl =
 
 /* IStorageItemProperties */
 
-static HRESULT WINAPI item_properties_GetThumbnailAsyncOverloadDefaultSizeDefaultOptions( IStorageItemProperties *iface,
-        INT32 mode, IInspectable **operation )
+/* option: the mode; flags: the options; size: the size asked */
+static HRESULT item_thumbnail_run( struct storage_call *call, PROPVARIANT *result )
 {
-    FIXME( "iface %p, mode %d, operation %p stub!\n", iface, mode, operation );
-    if (!operation) return E_POINTER;
-    *operation = NULL;
-    return E_NOTIMPL;
-}
+    struct storage_item *impl = item_from_call( call );
+    IUnknown *thumbnail;
+    WCHAR *path;
+    HRESULT hr;
 
-static HRESULT WINAPI item_properties_GetThumbnailAsyncOverloadDefaultOptions( IStorageItemProperties *iface, INT32 mode,
-        UINT32 size, IInspectable **operation )
-{
-    FIXME( "iface %p, mode %d, size %u, operation %p stub!\n", iface, mode, size, operation );
-    if (!operation) return E_POINTER;
-    *operation = NULL;
-    return E_NOTIMPL;
+    if (!(path = item_path( impl ))) return E_OUTOFMEMORY;
+    hr = thumbnail_create( path, impl->folder, call->option, call->size, call->flags, &thumbnail );
+    free( path );
+    if (FAILED(hr)) return hr;
+    set_result( result, thumbnail );
+    return S_OK;
 }
 
 static HRESULT WINAPI item_properties_GetThumbnailAsync( IStorageItemProperties *iface, INT32 mode, UINT32 size,
         UINT32 options, IInspectable **operation )
 {
-    FIXME( "iface %p, mode %d, size %u, options %#x, operation %p stub!\n", iface, mode, size, options, operation );
+    struct storage_item *impl = impl_from_IStorageItemProperties( iface );
+    struct storage_call *call;
+    HRESULT hr;
+
+    TRACE( "iface %p, mode %d, size %u, options %#x, operation %p.\n", iface, mode, size, options, operation );
+
     if (!operation) return E_POINTER;
     *operation = NULL;
-    return E_NOTIMPL;
+    if (FAILED(hr = thumbnail_options_check( mode, size, options ))) return hr;
+    if ((call = storage_call_create( item_thumbnail_run, ITEM_OBJECT( impl ), NULL, NULL, mode )))
+    {
+        call->size = size;
+        call->flags = options;
+    }
+    START_CALL( async_operation_thumbnail_create, call, (IAsyncOperation_StorageItemThumbnail **)operation );
+}
+
+static HRESULT WINAPI item_properties_GetThumbnailAsyncOverloadDefaultSizeDefaultOptions( IStorageItemProperties *iface,
+        INT32 mode, IInspectable **operation )
+{
+    return item_properties_GetThumbnailAsync( iface, mode, 0, ThumbnailOptions_UseCurrentScale, operation );
+}
+
+static HRESULT WINAPI item_properties_GetThumbnailAsyncOverloadDefaultOptions( IStorageItemProperties *iface, INT32 mode,
+        UINT32 size, IInspectable **operation )
+{
+    return item_properties_GetThumbnailAsync( iface, mode, size, ThumbnailOptions_UseCurrentScale, operation );
 }
 
 /* Windows 11 gave the name with its extension for a file in the data folder of a package */

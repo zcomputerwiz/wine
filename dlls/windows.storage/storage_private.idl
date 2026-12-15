@@ -31,8 +31,9 @@ import "windows.foundation.idl";
 import "windows.system.idl";
 import "windows.storage.idl";
 
-/* The interface identifiers and the order of the methods are those of the public Windows SDK. The methods whose
- * types Wine does not declare (thumbnails, streamed files) take IInspectable pointers here and are not implemented. */
+/* The interface identifiers and the order of the methods are those of the public Windows SDK. The thumbnail
+ * methods give an IAsyncOperation<StorageItemThumbnail> through an IInspectable pointer here (this file does not
+ * import the file properties); Properties is not implemented. */
 namespace Windows.Storage {
     interface IStorageFolder2;
     interface IStorageItemProperties;

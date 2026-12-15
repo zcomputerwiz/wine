@@ -34,6 +34,7 @@ namespace Windows.Storage.FileProperties {
     typedef enum PropertyPrefetchOptions PropertyPrefetchOptions;
     typedef enum ThumbnailMode ThumbnailMode;
     typedef enum ThumbnailOptions ThumbnailOptions;
+    typedef enum ThumbnailType ThumbnailType;
     typedef enum VideoOrientation VideoOrientation;
 
     interface IBasicProperties;
@@ -42,6 +43,7 @@ namespace Windows.Storage.FileProperties {
     interface IMusicProperties;
     interface IStorageItemExtraProperties;
     interface IStorageItemContentProperties;
+    interface IThumbnailProperties;
     interface IVideoProperties;
 
     runtimeclass BasicProperties;
@@ -49,6 +51,7 @@ namespace Windows.Storage.FileProperties {
     runtimeclass ImageProperties;
     runtimeclass MusicProperties;
     runtimeclass StorageItemContentProperties;
+    runtimeclass StorageItemThumbnail;
     runtimeclass VideoProperties;
 
     declare {
@@ -58,6 +61,7 @@ namespace Windows.Storage.FileProperties {
         interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Storage.FileProperties.DocumentProperties *>;
         interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Storage.FileProperties.ImageProperties *>;
         interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Storage.FileProperties.MusicProperties *>;
+        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Storage.FileProperties.StorageItemThumbnail *>;
         interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Storage.FileProperties.VideoProperties *>;
         interface Windows.Foundation.Collections.IIterable<HSTRING>;
         interface Windows.Foundation.IAsyncOperation<Windows.Foundation.Collections.IMap<HSTRING, IInspectable *> *>;
@@ -65,6 +69,7 @@ namespace Windows.Storage.FileProperties {
         interface Windows.Foundation.IAsyncOperation<Windows.Storage.FileProperties.DocumentProperties *>;
         interface Windows.Foundation.IAsyncOperation<Windows.Storage.FileProperties.ImageProperties *>;
         interface Windows.Foundation.IAsyncOperation<Windows.Storage.FileProperties.MusicProperties *>;
+        interface Windows.Foundation.IAsyncOperation<Windows.Storage.FileProperties.StorageItemThumbnail *>;
         interface Windows.Foundation.IAsyncOperation<Windows.Storage.FileProperties.VideoProperties *>;
     }
 
@@ -121,6 +126,15 @@ namespace Windows.Storage.FileProperties {
         ReturnOnlyIfCached = 0x1,
         ResizeThumbnail    = 0x2,
         UseCurrentScale    = 0x4
+    };
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0)
+    ]
+    enum ThumbnailType
+    {
+        Image = 0,
+        Icon  = 1
     };
 
     [
@@ -262,6 +276,19 @@ namespace Windows.Storage.FileProperties {
 
     [
         contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Storage.FileProperties.StorageItemThumbnail),
+        uuid(693dd42f-dbe7-49b5-b3b3-2893ac5d3423)
+    ]
+    interface IThumbnailProperties : IInspectable
+    {
+        [propget] HRESULT OriginalWidth([out, retval] UINT32 *value);
+        [propget] HRESULT OriginalHeight([out, retval] UINT32 *value);
+        [propget] HRESULT ReturnedSmallerCachedSize([out, retval] boolean *value);
+        [propget] HRESULT Type([out, retval] Windows.Storage.FileProperties.ThumbnailType *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
         exclusiveto(Windows.Storage.FileProperties.VideoProperties),
         uuid(719ae507-68de-4db8-97de-49998c059f2f)
     ]
@@ -334,6 +361,20 @@ namespace Windows.Storage.FileProperties {
     {
         [default] interface Windows.Storage.FileProperties.IStorageItemContentProperties;
         interface Windows.Storage.FileProperties.IStorageItemExtraProperties;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0)
+    ]
+    runtimeclass StorageItemThumbnail
+    {
+        [default] interface Windows.Storage.Streams.IRandomAccessStreamWithContentType;
+        interface Windows.Storage.Streams.IContentTypeProvider;
+        interface Windows.Storage.Streams.IRandomAccessStream;
+        interface Windows.Storage.Streams.IOutputStream;
+        interface Windows.Foundation.IClosable;
+        interface Windows.Storage.Streams.IInputStream;
+        interface Windows.Storage.FileProperties.IThumbnailProperties;
     }
 
     [

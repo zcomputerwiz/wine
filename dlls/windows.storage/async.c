@@ -853,6 +853,17 @@ DEFINE_IASYNCOPERATION( IAsyncOperation_IRandomAccessStreamWithContentType,
         IRandomAccessStreamWithContentType *, VT_UNKNOWN, punkVal,
         async_operation_typed_stream_create )
 
+struct async_thumbnail
+{
+    IAsyncOperation_StorageItemThumbnail IAsyncOperation_StorageItemThumbnail_iface;
+    IAsyncInfoImpl *IAsyncInfoImpl_inner;
+    LONG ref;
+};
+
+DEFINE_IASYNCOPERATION( IAsyncOperation_StorageItemThumbnail, IAsyncOperationCompletedHandler_StorageItemThumbnail,
+        "Windows.Storage.FileProperties.StorageItemThumbnail", async_thumbnail, IRandomAccessStreamWithContentType *,
+        VT_UNKNOWN, punkVal, async_operation_thumbnail_create )
+
 struct async_input_stream
 {
     IAsyncOperation_IInputStream IAsyncOperation_IInputStream_iface;

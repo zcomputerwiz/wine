@@ -22,6 +22,7 @@
 
 #include "windef.h"
 #include "winbase.h"
+#include "wingdi.h"
 #include "winstring.h"
 
 #include "roapi.h"
@@ -32,8 +33,10 @@
 #define WIDL_using_Windows_Storage
 #define WIDL_using_Windows_Storage_Streams
 #define WIDL_using_Windows_Storage_Search
+#define WIDL_using_Windows_Storage_FileProperties
 #include "windows.storage.h"
 #include "windows.storage.streams.h"
+#include "windows.storage.fileproperties.h"
 #define WIDL_using_Windows_Storage_AccessCache
 #include "windows.storage.accesscache.h"
 #include "robuffer.h"
@@ -2434,6 +2437,326 @@ static void test_FileRandomAccessStream(void)
     IFileRandomAccessStreamStatics_Release( statics );
 }
 
+/* Windows.Storage.IStorageItemProperties, which the headers of Wine do not declare yet */
+DEFINE_GUID( IID_IStorageItemProperties_test, 0x86664478, 0x8029, 0x46fe, 0xa7, 0x89, 0x1c, 0x2f, 0x3e, 0x2f, 0xfb, 0x5c );
+typedef struct item_properties { const struct item_properties_vtbl *lpVtbl; } item_properties;
+struct item_properties_vtbl
+{
+    HRESULT (WINAPI *QueryInterface)( item_properties *iface, REFIID iid, void **out );
+    ULONG (WINAPI *AddRef)( item_properties *iface );
+    ULONG (WINAPI *Release)( item_properties *iface );
+    HRESULT (WINAPI *GetIids)( item_properties *iface, ULONG *count, IID **iids );
+    HRESULT (WINAPI *GetRuntimeClassName)( item_properties *iface, HSTRING *name );
+    HRESULT (WINAPI *GetTrustLevel)( item_properties *iface, TrustLevel *level );
+    HRESULT (WINAPI *GetThumbnailAsyncOverloadDefaultSizeDefaultOptions)( item_properties *iface, INT32 mode,
+            IAsyncOperation_StorageItemThumbnail **operation );
+    HRESULT (WINAPI *GetThumbnailAsyncOverloadDefaultOptions)( item_properties *iface, INT32 mode, UINT32 size,
+            IAsyncOperation_StorageItemThumbnail **operation );
+    HRESULT (WINAPI *GetThumbnailAsync)( item_properties *iface, INT32 mode, UINT32 size, UINT32 options,
+            IAsyncOperation_StorageItemThumbnail **operation );
+};
+
+#define BMP_HEADERS 150
+
+/* overload: 0 mode only, 1 mode and size, 2 all; *call_hr: the hr of the call itself */
+static IRandomAccessStreamWithContentType *get_thumbnail( IStorageItem *item, int overload, INT32 mode, UINT32 size,
+                                                          UINT32 options, HRESULT *call_hr, HRESULT *hr )
+{
+    IAsyncOperation_StorageItemThumbnail *operation = NULL;
+    IRandomAccessStreamWithContentType *thumbnail = NULL;
+    item_properties *properties;
+
+    *hr = IStorageItem_QueryInterface( item, &IID_IStorageItemProperties_test, (void **)&properties );
+    ok( *hr == S_OK, "got hr %#lx.\n", *hr );
+    *call_hr = *hr;
+    if (FAILED(*hr)) return NULL;
+    if (overload == 0) *call_hr = properties->lpVtbl->GetThumbnailAsyncOverloadDefaultSizeDefaultOptions( properties, mode, &operation );
+    else if (overload == 1) *call_hr = properties->lpVtbl->GetThumbnailAsyncOverloadDefaultOptions( properties, mode, size, &operation );
+    else *call_hr = properties->lpVtbl->GetThumbnailAsync( properties, mode, size, options, &operation );
+    properties->lpVtbl->Release( properties );
+    *hr = *call_hr;
+    if (FAILED(*call_hr)) return NULL;
+    wait_async( operation );
+    *hr = IAsyncOperation_StorageItemThumbnail_GetResults( operation, &thumbnail );
+    IAsyncOperation_StorageItemThumbnail_Release( operation );
+    return thumbnail;
+}
+
+/* checks a thumbnail of type, width and height; with bmp, also its bytes; releases it */
+#define check_thumbnail( a, b, c, d, e ) check_thumbnail_( __LINE__, a, b, c, d, e )
+static void check_thumbnail_( int line, IRandomAccessStreamWithContentType *thumbnail, ThumbnailType type,
+                              UINT32 width, UINT32 height, BOOL bmp )
+{
+    IThumbnailProperties *properties;
+    IContentTypeProvider *provider;
+    IRandomAccessStream *stream;
+    IInputStream *input;
+    IAsyncOperationWithProgress_IBuffer_UINT32 *read;
+    IBufferFactory *buffer_factory;
+    IActivationFactory *factory;
+    IBuffer *buffer, *result;
+    ThumbnailType got_type;
+    UINT32 got_width, got_height;
+    UINT64 size, position;
+    boolean value;
+    HSTRING str;
+    HRESULT hr;
+
+    ok_(__FILE__, line)( thumbnail != NULL, "no thumbnail.\n" );
+    if (!thumbnail) return;
+    hr = IRandomAccessStreamWithContentType_GetRuntimeClassName( thumbnail, &str );
+    ok_(__FILE__, line)( hr == S_OK && hstring_equals( str, L"Windows.Storage.FileProperties.StorageItemThumbnail" ),
+                         "got hr %#lx, class %s.\n", hr, debugstr_w( WindowsGetStringRawBuffer( str, NULL ) ) );
+    WindowsDeleteString( str );
+    hr = IRandomAccessStreamWithContentType_QueryInterface( thumbnail, &IID_IThumbnailProperties, (void **)&properties );
+    ok_(__FILE__, line)( hr == S_OK, "got hr %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        IThumbnailProperties_get_Type( properties, &got_type );
+        IThumbnailProperties_get_OriginalWidth( properties, &got_width );
+        IThumbnailProperties_get_OriginalHeight( properties, &got_height );
+        IThumbnailProperties_get_ReturnedSmallerCachedSize( properties, &value );
+        ok_(__FILE__, line)( got_type == type && got_width == width && got_height == height && !value,
+                             "got type %d, %ux%u, smaller %d.\n", got_type, got_width, got_height, value );
+        IThumbnailProperties_Release( properties );
+    }
+    hr = IRandomAccessStreamWithContentType_QueryInterface( thumbnail, &IID_IContentTypeProvider, (void **)&provider );
+    ok_(__FILE__, line)( hr == S_OK, "got hr %#lx.\n", hr );
+    if (bmp && SUCCEEDED(hr))
+    {
+        hr = IContentTypeProvider_get_ContentType( provider, &str );
+        ok_(__FILE__, line)( hr == S_OK && hstring_equals( str, L"image/bmp" ), "got hr %#lx, type %s.\n", hr,
+                             debugstr_w( WindowsGetStringRawBuffer( str, NULL ) ) );
+        WindowsDeleteString( str );
+    }
+    if (SUCCEEDED(hr)) IContentTypeProvider_Release( provider );
+
+    IRandomAccessStreamWithContentType_QueryInterface( thumbnail, &IID_IRandomAccessStream, (void **)&stream );
+    IRandomAccessStream_get_Size( stream, &size );
+    IRandomAccessStream_get_Position( stream, &position );
+    IRandomAccessStream_get_CanWrite( stream, &value );
+    ok_(__FILE__, line)( !position && !value, "got position %I64u, can write %d.\n", position, value );
+    if (bmp)
+    {
+        ok_(__FILE__, line)( size == BMP_HEADERS + (UINT64)width * height * 4, "got size %I64u.\n", size );
+        get_activation_factory( L"Windows.Storage.Streams.Buffer", &factory );
+        IActivationFactory_QueryInterface( factory, &IID_IBufferFactory, (void **)&buffer_factory );
+        IBufferFactory_Create( buffer_factory, BMP_HEADERS, &buffer );
+        IRandomAccessStream_QueryInterface( stream, &IID_IInputStream, (void **)&input );
+        hr = IInputStream_ReadAsync( input, buffer, BMP_HEADERS, InputStreamOptions_None, &read );
+        ok_(__FILE__, line)( hr == S_OK, "got hr %#lx.\n", hr );
+        if (SUCCEEDED(hr))
+        {
+            wait_async( read );
+            hr = IAsyncOperationWithProgress_IBuffer_UINT32_GetResults( read, &result );
+            ok_(__FILE__, line)( hr == S_OK, "got hr %#lx.\n", hr );
+            if (SUCCEEDED(hr))
+            {
+                const BYTE *bytes = buffer_get_data( result );
+                const BITMAPFILEHEADER *file = (const BITMAPFILEHEADER *)bytes;
+                const BITMAPV5HEADER *info = (const BITMAPV5HEADER *)(file + 1);
+                const DWORD *masks = (const DWORD *)(info + 1);
+
+                ok_(__FILE__, line)( file->bfType == 0x4d42 && file->bfSize == size && file->bfOffBits == BMP_HEADERS &&
+                                     info->bV5Size == sizeof(*info) && info->bV5Width == width &&
+                                     info->bV5Height == height && info->bV5BitCount == 32 &&
+                                     info->bV5Compression == BI_BITFIELDS && info->bV5AlphaMask == 0xff000000 &&
+                                     info->bV5RedMask == 0xff0000 && info->bV5GreenMask == 0xff00 &&
+                                     info->bV5BlueMask == 0xff && info->bV5CSType == LCS_WINDOWS_COLOR_SPACE &&
+                                     masks[0] == 0xff && masks[1] == 0xff00 && masks[2] == 0xff0000,
+                                     "got bitmap %#x %lu %lu, header %lu %ldx%ld, bpp %u, compression %lu, cs %#lx.\n",
+                                     file->bfType, file->bfSize, file->bfOffBits, info->bV5Size, info->bV5Width,
+                                     info->bV5Height, info->bV5BitCount, info->bV5Compression, info->bV5CSType );
+                IBuffer_Release( result );
+            }
+            IAsyncOperationWithProgress_IBuffer_UINT32_Release( read );
+        }
+        IRandomAccessStream_get_Position( stream, &position );
+        ok_(__FILE__, line)( position == BMP_HEADERS, "got position %I64u.\n", position );
+        IInputStream_Release( input );
+        IBuffer_Release( buffer );
+        IBufferFactory_Release( buffer_factory );
+        IActivationFactory_Release( factory );
+    }
+    IRandomAccessStream_Release( stream );
+    IRandomAccessStreamWithContentType_Release( thumbnail );
+}
+
+/* a 300x200 red bitmap of 24 bits */
+static void create_test_bitmap( const WCHAR *folder, const WCHAR *name )
+{
+    BITMAPFILEHEADER file = { .bfType = 0x4d42 };
+    BITMAPINFOHEADER info = { .biSize = sizeof(info), .biWidth = 300, .biHeight = 200, .biPlanes = 1, .biBitCount = 24 };
+    WCHAR path[MAX_PATH];
+    BYTE row[900];
+    HANDLE handle;
+    DWORD written;
+    int i;
+
+    file.bfOffBits = sizeof(file) + sizeof(info);
+    file.bfSize = file.bfOffBits + sizeof(row) * 200;
+    for (i = 0; i < 300; i++) { row[i * 3] = 0; row[i * 3 + 1] = 0; row[i * 3 + 2] = 0xff; }
+    swprintf( path, ARRAY_SIZE(path), L"%s\\%s", folder, name );
+    handle = CreateFileW( path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL );
+    ok( handle != INVALID_HANDLE_VALUE, "CreateFileW %s failed, error %lu.\n", debugstr_w( path ), GetLastError() );
+    WriteFile( handle, &file, sizeof(file), &written, NULL );
+    WriteFile( handle, &info, sizeof(info), &written, NULL );
+    for (i = 0; i < 200; i++) WriteFile( handle, row, sizeof(row), &written, NULL );
+    CloseHandle( handle );
+}
+
+/* StorageFile and StorageFolder GetThumbnailAsync, as Windows 11 answered */
+static void test_StorageItemThumbnail(void)
+{
+    IStorageItem *folder, *text, *sub, *empty, *picture, *gone;
+    IRandomAccessStreamWithContentType *thumbnail;
+    IRandomAccessStream *stream, *clone;
+    IOutputStream *output;
+    IAsyncOperationWithProgress_UINT32_UINT32 *write;
+    IClosable *closable;
+    WCHAR path[MAX_PATH], child[MAX_PATH];
+    HRESULT hr, call_hr;
+    UINT64 size;
+    HSTRING str;
+
+    if (!create_temp_dir( L"th", path ))
+    {
+        skip( "no temp directory.\n" );
+        return;
+    }
+    create_test_file( path, L"t.txt", 5 );
+    create_test_file( path, L"e.bmp", 0 );
+    create_test_file( path, L"g.txt", 5 );
+    create_test_bitmap( path, L"p.bmp" );
+    swprintf( child, ARRAY_SIZE(child), L"%s\\sub", path );
+    CreateDirectoryW( child, NULL );
+
+    if (!(folder = get_folder_item( path ))) goto done;
+    text = get_child_item( folder, L"t.txt" );
+    empty = get_child_item( folder, L"e.bmp" );
+    picture = get_child_item( folder, L"p.bmp" );
+    gone = get_child_item( folder, L"g.txt" );
+    sub = get_child_item( folder, L"sub" );
+    if (!text || !empty || !picture || !gone || !sub) goto release;
+
+    /* an icon, square, of the size of the mode or the size asked */
+    thumbnail = get_thumbnail( text, 0, ThumbnailMode_ListView, 0, 0, &call_hr, &hr );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_thumbnail( thumbnail, ThumbnailType_Icon, 40, 40, TRUE );
+    thumbnail = get_thumbnail( text, 0, ThumbnailMode_DocumentsView, 0, 0, &call_hr, &hr );
+    check_thumbnail( thumbnail, ThumbnailType_Icon, 40, 40, TRUE );
+    thumbnail = get_thumbnail( text, 0, ThumbnailMode_MusicView, 0, 0, &call_hr, &hr );
+    check_thumbnail( thumbnail, ThumbnailType_Icon, 40, 40, TRUE );
+    thumbnail = get_thumbnail( text, 0, ThumbnailMode_PicturesView, 0, 0, &call_hr, &hr );
+    check_thumbnail( thumbnail, ThumbnailType_Icon, 190, 190, TRUE );
+    thumbnail = get_thumbnail( text, 0, ThumbnailMode_VideosView, 0, 0, &call_hr, &hr );
+    check_thumbnail( thumbnail, ThumbnailType_Icon, 190, 190, TRUE );
+    thumbnail = get_thumbnail( text, 0, ThumbnailMode_SingleItem, 0, 0, &call_hr, &hr );
+    check_thumbnail( thumbnail, ThumbnailType_Icon, 256, 256, TRUE );
+    thumbnail = get_thumbnail( text, 1, ThumbnailMode_ListView, 16, 0, &call_hr, &hr );
+    check_thumbnail( thumbnail, ThumbnailType_Icon, 16, 16, TRUE );
+    thumbnail = get_thumbnail( text, 1, ThumbnailMode_ListView, 1, 0, &call_hr, &hr );
+    check_thumbnail( thumbnail, ThumbnailType_Icon, 1, 1, TRUE );
+    thumbnail = get_thumbnail( text, 2, ThumbnailMode_SingleItem, 100, ThumbnailOptions_ResizeThumbnail, &call_hr, &hr );
+    check_thumbnail( thumbnail, ThumbnailType_Icon, 100, 100, TRUE );
+    thumbnail = get_thumbnail( text, 2, ThumbnailMode_SingleItem, 100, ThumbnailOptions_ReturnOnlyIfCached, &call_hr, &hr );
+    check_thumbnail( thumbnail, ThumbnailType_Icon, 100, 100, TRUE );
+    thumbnail = get_thumbnail( text, 1, ThumbnailMode_ListView, 2000, 0, &call_hr, &hr );
+    check_thumbnail( thumbnail, ThumbnailType_Icon, 1600, 1600, TRUE );
+
+    /* invalid arguments */
+    thumbnail = get_thumbnail( text, 2, ThumbnailMode_ListView, 2000, ThumbnailOptions_ResizeThumbnail, &call_hr, &hr );
+    ok( call_hr == E_INVALIDARG && hr == E_INVALIDARG && !thumbnail, "got call hr %#lx, hr %#lx.\n", call_hr, hr );
+    thumbnail = get_thumbnail( text, 2, 6, 100, 0, &call_hr, &hr );
+    ok( call_hr == E_INVALIDARG && hr == E_INVALIDARG && !thumbnail, "got call hr %#lx, hr %#lx.\n", call_hr, hr );
+    thumbnail = get_thumbnail( text, 2, -1, 100, 0, &call_hr, &hr );
+    ok( call_hr == E_INVALIDARG && hr == E_INVALIDARG && !thumbnail, "got call hr %#lx, hr %#lx.\n", call_hr, hr );
+    thumbnail = get_thumbnail( text, 2, ThumbnailMode_SingleItem, 100, 8, &call_hr, &hr );
+    ok( call_hr == E_INVALIDARG && hr == E_INVALIDARG && !thumbnail, "got call hr %#lx, hr %#lx.\n", call_hr, hr );
+
+    /* a folder has no thumbnail in the pictures and videos views */
+    thumbnail = get_thumbnail( sub, 0, ThumbnailMode_ListView, 0, 0, &call_hr, &hr );
+    check_thumbnail( thumbnail, ThumbnailType_Icon, 40, 40, TRUE );
+    thumbnail = get_thumbnail( sub, 0, ThumbnailMode_MusicView, 0, 0, &call_hr, &hr );
+    check_thumbnail( thumbnail, ThumbnailType_Icon, 40, 40, TRUE );
+    thumbnail = get_thumbnail( sub, 0, ThumbnailMode_SingleItem, 0, 0, &call_hr, &hr );
+    check_thumbnail( thumbnail, ThumbnailType_Icon, 256, 256, TRUE );
+    thumbnail = get_thumbnail( sub, 0, ThumbnailMode_PicturesView, 0, 0, &call_hr, &hr );
+    ok( hr == S_OK && !thumbnail, "got hr %#lx, thumbnail %p.\n", hr, thumbnail );
+    thumbnail = get_thumbnail( sub, 0, ThumbnailMode_VideosView, 0, 0, &call_hr, &hr );
+    ok( hr == S_OK && !thumbnail, "got hr %#lx, thumbnail %p.\n", hr, thumbnail );
+
+    /* a picture that cannot be read: no thumbnail, but the icon for a single item */
+    thumbnail = get_thumbnail( empty, 0, ThumbnailMode_ListView, 0, 0, &call_hr, &hr );
+    ok( hr == S_OK && !thumbnail, "got hr %#lx, thumbnail %p.\n", hr, thumbnail );
+    thumbnail = get_thumbnail( empty, 0, ThumbnailMode_PicturesView, 0, 0, &call_hr, &hr );
+    ok( hr == S_OK && !thumbnail, "got hr %#lx, thumbnail %p.\n", hr, thumbnail );
+    thumbnail = get_thumbnail( empty, 0, ThumbnailMode_SingleItem, 0, 0, &call_hr, &hr );
+    check_thumbnail( thumbnail, ThumbnailType_Icon, 256, 256, TRUE );
+
+    /* a picture: scaled into the size, not enlarged without ResizeThumbnail */
+    thumbnail = get_thumbnail( picture, 2, ThumbnailMode_SingleItem, 64, ThumbnailOptions_ResizeThumbnail, &call_hr, &hr );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_thumbnail( thumbnail, ThumbnailType_Image, 64, 43, FALSE );
+    thumbnail = get_thumbnail( picture, 1, ThumbnailMode_SingleItem, 1000, 0, &call_hr, &hr );
+    check_thumbnail( thumbnail, ThumbnailType_Image, 300, 200, FALSE );
+    thumbnail = get_thumbnail( picture, 0, ThumbnailMode_SingleItem, 0, 0, &call_hr, &hr );
+    check_thumbnail( thumbnail, ThumbnailType_Image, 256, 171, FALSE );
+    thumbnail = get_thumbnail( picture, 0, ThumbnailMode_MusicView, 0, 0, &call_hr, &hr );
+    check_thumbnail( thumbnail, ThumbnailType_Image, 40, 40, FALSE );
+
+    /* the stream: read-only, cloned as a thumbnail */
+    thumbnail = get_thumbnail( text, 1, ThumbnailMode_ListView, 16, 0, &call_hr, &hr );
+    ok( thumbnail != NULL, "no thumbnail, hr %#lx.\n", hr );
+    if (thumbnail)
+    {
+        IRandomAccessStreamWithContentType_QueryInterface( thumbnail, &IID_IRandomAccessStream, (void **)&stream );
+        hr = IRandomAccessStream_CloneStream( stream, &clone );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        if (SUCCEEDED(hr))
+        {
+            IRandomAccessStream_GetRuntimeClassName( clone, &str );
+            ok( hstring_equals( str, L"Windows.Storage.FileProperties.StorageItemThumbnail" ), "got class %s.\n",
+                debugstr_w( WindowsGetStringRawBuffer( str, NULL ) ) );
+            WindowsDeleteString( str );
+            IRandomAccessStream_get_Size( clone, &size );
+            ok( size == BMP_HEADERS + 16 * 16 * 4, "got size %I64u.\n", size );
+            IRandomAccessStream_Release( clone );
+        }
+        IRandomAccessStream_QueryInterface( stream, &IID_IOutputStream, (void **)&output );
+        hr = IOutputStream_WriteAsync( output, NULL, &write );
+        ok( hr == E_POINTER, "got hr %#lx.\n", hr );
+        IOutputStream_Release( output );
+        hr = IRandomAccessStream_put_Size( stream, 4 );
+        ok( hr == STG_E_ACCESSDENIED, "got hr %#lx.\n", hr );
+        IRandomAccessStream_QueryInterface( stream, &IID_IClosable, (void **)&closable );
+        hr = IClosable_Close( closable );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = IRandomAccessStream_get_Size( stream, &size );
+        ok( hr == RO_E_CLOSED, "got hr %#lx.\n", hr );
+        IClosable_Release( closable );
+        IRandomAccessStream_Release( stream );
+        IRandomAccessStreamWithContentType_Release( thumbnail );
+    }
+
+    /* a file that is gone still has the icon of its kind */
+    swprintf( child, ARRAY_SIZE(child), L"%s\\g.txt", path );
+    DeleteFileW( child );
+    thumbnail = get_thumbnail( gone, 0, ThumbnailMode_ListView, 0, 0, &call_hr, &hr );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_thumbnail( thumbnail, ThumbnailType_Icon, 40, 40, TRUE );
+
+release:
+    if (text) IStorageItem_Release( text );
+    if (empty) IStorageItem_Release( empty );
+    if (picture) IStorageItem_Release( picture );
+    if (gone) IStorageItem_Release( gone );
+    if (sub) IStorageItem_Release( sub );
+    IStorageItem_Release( folder );
+done:
+    remove_tree( path );
+}
+
 START_TEST(storage)
 {
     HRESULT hr;
@@ -2448,6 +2771,7 @@ START_TEST(storage)
     test_AccessCache();
     test_StorageItem2();
     test_StorageQueries();
+    test_StorageItemThumbnail();
     test_KnownFolders();
     test_FileRandomAccessStream();
 

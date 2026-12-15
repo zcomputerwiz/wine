@@ -1,5 +1,5 @@
 MODULE  = windows.storage.dll
-IMPORTS = shell32 combase advapi32
+IMPORTS = shell32 combase user32 gdi32 advapi32
 
 SOURCES = \
 	accesscache.c \
@@ -14,4 +14,5 @@ SOURCES = \
 	query.c \
 	storage_private.idl \
 	streams.c \
+	thumbnail.c \
 	vector.c
