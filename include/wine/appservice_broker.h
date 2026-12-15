@@ -46,6 +46,11 @@
  *   INCOMING   broker to provider: a new connection hdr.connection; payload: the service name as the caller wrote it,
  *              then the caller's package family name (empty for a desktop program; hdr.total = the name's length in
  *              bytes).
+ *   ACCEPT     provider to broker: the activation of connection hdr.connection has reached the application (its
+ *              BackgroundActivated is being raised; a XAML application's App exists), no payload. The broker answers
+ *              the caller's OPEN only now: Success, or AppUnavailable when the provider's pipe goes (or it closes the
+ *              connection) before it accepts. Windows answers an open once the activation reaches the application,
+ *              before its handler runs; a provider whose App cannot be created never accepts.
  * Talking (both ends, per connection):
  *   DATA       one chunk of a message. FIRST on the first chunk, with hdr.total the message's whole length (at most
  *              APPSERVICE_MAX_MESSAGE); LAST on the last. RESPONSE marks the answer to the other end's message
@@ -96,6 +101,7 @@ enum appservice_kind
     APPSERVICE_CLOSED,
     APPSERVICE_LAUNCH,
     APPSERVICE_LAUNCHED,
+    APPSERVICE_ACCEPT,
 };
 
 /* the longest parameter group id, in characters (the catalog's limit) */

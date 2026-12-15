@@ -67,6 +67,8 @@ struct as_end
     /* a provider's end: its requests and its close wait until the host's callback has returned */
     BOOL                incoming_done;
     struct list         held_work;
+    /* a provider's end: ACCEPT sent (its activation reached the application; WexAppServiceAccept) */
+    BOOL                accepted;
     /* a provider's end given to a WexAppServiceHostEx host: the broker's close goes to task_closed (its background
      * task ends) instead of ServiceClosed */
     WEX_APPSERVICE_CLOSED task_closed;
@@ -103,6 +105,8 @@ extern void as_link_received_free( SIZE_T size );
 /* appservice.c, called by the link on a threadpool thread (with a reference on the connection). The request takes
  * data and calls as_link_received_free( size ) when it is done with it. */
 extern void as_connection_request( IAppServiceConnection *connection, UINT32 request_id, BYTE *data, SIZE_T size );
+/* the end of one of this module's connections (NULL for any other object) */
+extern struct as_end *as_connection_end( IAppServiceConnection *connection );
 extern void as_connection_closed( IAppServiceConnection *connection, UINT32 status );
 extern HRESULT as_connection_create_provider( const WCHAR *name, UINT32 name_len, struct as_end **end,
                                               IAppServiceConnection **out );

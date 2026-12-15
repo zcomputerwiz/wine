@@ -57,6 +57,7 @@ static unsigned int task_count;
 static BOOL marker;             /* the start carried APPSERVICE_BACKGROUND_VARIABLE */
 static HANDLE startup_done;     /* with the marker: set once the view's thread knows what the start was */
 static BOOL background;         /* the broker started this process for an open */
+static BOOL defer_accept;       /* the XAML component accepts activations itself (WexBackgroundActivationDeferAccept) */
 static LONG host_asked;
 
 /* ---- AppServiceTriggerDetails ---- */
@@ -631,6 +632,8 @@ static const struct IBackgroundActivatedEventArgsVtbl activated_args_vtbl =
 
 /* ---- the host's callbacks (windows.applicationmodel, threadpool threads) ---- */
 
+static void task_accept( struct task *task );
+
 /* a connection to a service of the package: a task, raised as BackgroundActivated on this thread (measured) */
 static void CALLBACK task_incoming( void *context, IInspectable *connection, HSTRING caller_family )
 {
@@ -664,11 +667,60 @@ static void CALLBACK task_incoming( void *context, IInspectable *connection, HST
         args->IBackgroundActivatedEventArgs_iface.lpVtbl = &activated_args_vtbl;
         args->ref = 1;
         IBackgroundTaskInstance_AddRef( &(args->task = task)->IBackgroundTaskInstance_iface );
+        /* the activation reaches the application now: Windows answers the caller's open here, before the handlers
+         * run (measured). A XAML component accepts once its App exists (WexBackgroundActivationDeferAccept). */
+        if (!defer_accept) task_accept( task );
         lifecycle_raise_background_activated( &args->IBackgroundActivatedEventArgs_iface );
         IBackgroundActivatedEventArgs_Release( &args->IBackgroundActivatedEventArgs_iface );
     }
     task_release_outstanding( task );   /* the handlers have returned */
     IBackgroundTaskInstance_Release( &task->IBackgroundTaskInstance_iface );
+}
+
+static PFN_WexAppServiceAccept get_accept(void)
+{
+    static PFN_WexAppServiceAccept accept;
+    HMODULE module;
+
+    if (!accept && (module = GetModuleHandleW( L"windows.applicationmodel.dll" )))
+        accept = (PFN_WexAppServiceAccept)GetProcAddress( module, "WexAppServiceAccept" );
+    return accept;
+}
+
+/* the activation reached the application: the broker answers the caller's open (Success) */
+static void task_accept( struct task *task )
+{
+    PFN_WexAppServiceAccept accept = get_accept();
+    HRESULT hr;
+
+    if (!accept) return;   /* a link without ACCEPT accepts when the host's callback returns */
+    hr = accept( (IInspectable *)task->connection );
+    TRACE( "task %s accepted, hr %#lx\n", debugstr_guid( &task->id ), hr );
+}
+
+void WINAPI WexBackgroundActivationDeferAccept(void)
+{
+    TRACE( "\n" );
+    defer_accept = TRUE;
+}
+
+HRESULT WINAPI WexBackgroundActivationAccept( IInspectable *args )
+{
+    IBackgroundActivatedEventArgs *iface;
+    struct activated_args *impl;
+
+    TRACE( "args %p.\n", args );
+    if (!args || FAILED(IInspectable_QueryInterface( args, &IID_IBackgroundActivatedEventArgs, (void **)&iface )))
+        return E_INVALIDARG;
+    if (iface->lpVtbl != &activated_args_vtbl)
+    {
+        IBackgroundActivatedEventArgs_Release( iface );
+        return E_INVALIDARG;
+    }
+    impl = impl_from_IBackgroundActivatedEventArgs( iface );
+    task_accept( impl->task );
+    IBackgroundActivatedEventArgs_Release( iface );
+    return S_OK;
 }
 
 /* the broker closed a task's connection: the task is canceled (measured: SystemPolicy, no ServiceClosed) */

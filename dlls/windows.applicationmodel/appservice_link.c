@@ -88,7 +88,7 @@ static CRITICAL_SECTION connect_cs = { &connect_cs_debug, -1, 0, 0, 0, 0 };
 
 #define LINK_WRITE_TIMEOUT_MS   30000
 #define LINK_START_WAIT_MS      10000   /* a broker the session starter starts is a new Wine process */
-#define LINK_CONTROL_WAIT_MS    40000   /* an open waits up to 25 s at the broker for its provider */
+#define LINK_CONTROL_WAIT_MS    75000   /* an open waits up to 60 s at the broker for its provider to accept */
 
 /* an OPEN or HOST waiting for its answer */
 struct ctl_wait
@@ -430,6 +430,45 @@ static BOOL rehost_start( WEX_APPSERVICE_INCOMING callback, void *context, DWORD
     return TRUE;
 }
 
+/* ACCEPT for a provider's end, once: the broker answers the caller's open now. FALSE when it was accepted before, or
+ * is closed. Never called with as_cs held. */
+static BOOL end_accept( struct as_end *end )
+{
+    UINT32 id;
+
+    EnterCriticalSection( &as_cs );
+    if (!end->provider || end->accepted || !end->open)
+    {
+        LeaveCriticalSection( &as_cs );
+        return FALSE;
+    }
+    end->accepted = TRUE;
+    id = end->id;
+    LeaveCriticalSection( &as_cs );
+    TRACE( "connection %u accepted\n", id );
+    link_write( APPSERVICE_ACCEPT, id, 0, 0, 0, 0, NULL, 0 );
+    return TRUE;
+}
+
+HRESULT WINAPI WexAppServiceAccept( IInspectable *connection )
+{
+    IAppServiceConnection *conn;
+    struct as_end *end;
+    BOOL done;
+
+    TRACE( "connection %p.\n", connection );
+    if (!connection || FAILED(IInspectable_QueryInterface( connection, &IID_IAppServiceConnection, (void **)&conn )))
+        return E_INVALIDARG;
+    if (!(end = as_connection_end( conn )) || !end->provider)
+    {
+        IAppServiceConnection_Release( conn );
+        return E_INVALIDARG;
+    }
+    done = end_accept( end );
+    IAppServiceConnection_Release( conn );
+    return done ? S_OK : S_FALSE;
+}
+
 static void CALLBACK work_proc( TP_CALLBACK_INSTANCE *instance, void *arg )
 {
     struct work *work = arg, *held, *next;
@@ -450,6 +489,8 @@ static void CALLBACK work_proc( TP_CALLBACK_INSTANCE *instance, void *arg )
     case WORK_INCOMING:
         work->callback( work->context, (IInspectable *)work->connection, work->family );
         WindowsDeleteString( work->family );
+        /* a host that did not accept the connection itself: it has taken it now */
+        end_accept( work->end );
         /* the host has subscribed what it wanted: the requests (and a close) that came meanwhile go, in order */
         list_init( &ready );
         EnterCriticalSection( &as_cs );
