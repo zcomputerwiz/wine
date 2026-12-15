@@ -10214,6 +10214,124 @@ static void test_impersonation_cap(void)
     CloseHandle( low );
 }
 
+static int token_privilege_state( HANDLE token, const char *name )  /* 0 absent, 1 disabled, 2 enabled */
+{
+    TOKEN_PRIVILEGES *privs;
+    DWORD size = 0, i;
+    LUID luid;
+    int state = 0;
+
+    if (!LookupPrivilegeValueA( NULL, name, &luid )) return -1;
+    GetTokenInformation( token, TokenPrivileges, NULL, 0, &size );
+    if (!(privs = malloc( size ))) return -1;
+    if (GetTokenInformation( token, TokenPrivileges, privs, size, &size ))
+        for (i = 0; i < privs->PrivilegeCount; i++)
+            if (!memcmp( &privs->Privileges[i].Luid, &luid, sizeof(luid) ))
+                state = (privs->Privileges[i].Attributes & SE_PRIVILEGE_ENABLED) ? 2 : 1;
+    free( privs );
+    return state;
+}
+
+/* run one integrity level below the parent (which connects as the client): a pipe server whose
+ * SeImpersonatePrivilege the lowering disabled gets identification of a client of higher integrity */
+static void test_impersonation_cap_pipe_child( const char *name )
+{
+    char path[MAX_PATH], byte;
+    HANDLE pipe;
+    DWORD n;
+    BOOL ret;
+
+    sprintf( path, "\\\\.\\pipe\\%s", name );
+    pipe = CreateNamedPipeA( path, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 64, 64, 0, NULL );
+    ok( pipe != INVALID_HANDLE_VALUE, "CreateNamedPipe failed with error %lu\n", GetLastError() );
+    if (pipe == INVALID_HANDLE_VALUE) return;
+    ret = ConnectNamedPipe( pipe, NULL ) || GetLastError() == ERROR_PIPE_CONNECTED;
+    ok( ret, "ConnectNamedPipe failed with error %lu\n", GetLastError() );
+    ret = ReadFile( pipe, &byte, 1, &n, NULL );
+    ok( ret, "ReadFile failed with error %lu\n", GetLastError() );
+    ret = ImpersonateNamedPipeClient( pipe );
+    ok( ret, "ImpersonateNamedPipeClient failed with error %lu\n", GetLastError() );
+    if (ret)
+    {
+        ok( thread_token_level() == SecurityIdentification, "got level %d\n", thread_token_level() );
+        RevertToSelf();
+    }
+    WriteFile( pipe, &byte, 1, &n, NULL );
+    CloseHandle( pipe );
+}
+
+/* lowering a token's integrity level disables SeImpersonatePrivilege (measured on Windows 10: an elevated
+ * administrator's token copied and set to Medium or Low; SeChangeNotifyPrivilege stays enabled), so a server run
+ * with such a copy gets identification of its higher-integrity parent through a pipe, as by SetThreadToken */
+static void test_impersonation_cap_pipe(void)
+{
+    static SID level_sid = {SID_REVISION, 1, {SECURITY_MANDATORY_LABEL_AUTHORITY}, {0}};
+    TOKEN_MANDATORY_LABEL label = {{0}};
+    PROCESS_INFORMATION info;
+    STARTUPINFOA startup;
+    HANDLE token, copy, pipe = INVALID_HANDLE_VALUE;
+    char cmd[MAX_PATH + 64], name[64], path[MAX_PATH], byte = 1;
+    DWORD own, n, i;
+    int before;
+    BOOL ret;
+
+    ret = OpenProcessToken( GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT |
+                            TOKEN_ASSIGN_PRIMARY, &token );
+    ok( ret, "OpenProcessToken failed with error %lu\n", GetLastError() );
+    if (!ret) return;
+    own = token_integrity( token );
+    if (own < SECURITY_MANDATORY_MEDIUM_RID)
+    {
+        skip( "the test runs below Medium integrity\n" );
+        CloseHandle( token );
+        return;
+    }
+    ret = DuplicateTokenEx( token, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenPrimary, &copy );
+    ok( ret, "DuplicateTokenEx failed with error %lu\n", GetLastError() );
+    CloseHandle( token );
+    if (!ret) return;
+    before = token_privilege_state( copy, "SeImpersonatePrivilege" );
+    level_sid.SubAuthority[0] = own >= SECURITY_MANDATORY_HIGH_RID ? SECURITY_MANDATORY_MEDIUM_RID
+                                                                    : SECURITY_MANDATORY_LOW_RID;
+    label.Label.Attributes = SE_GROUP_INTEGRITY;
+    label.Label.Sid = &level_sid;
+    ret = SetTokenInformation( copy, TokenIntegrityLevel, &label, sizeof(label) + GetLengthSid( &level_sid ) );
+    ok( ret, "SetTokenInformation failed with error %lu\n", GetLastError() );
+    if (before == 2)
+        ok( token_privilege_state( copy, "SeImpersonatePrivilege" ) == 1, "SeImpersonatePrivilege is %d\n",
+            token_privilege_state( copy, "SeImpersonatePrivilege" ) );
+    ok( token_privilege_state( copy, "SeChangeNotifyPrivilege" ) == 2, "SeChangeNotifyPrivilege is %d\n",
+        token_privilege_state( copy, "SeChangeNotifyPrivilege" ) );
+
+    sprintf( name, "wine_impersonation_cap_%lu", GetCurrentProcessId() );
+    sprintf( path, "\\\\.\\pipe\\%s", name );
+    memset( &startup, 0, sizeof(startup) );
+    startup.cb = sizeof(startup);
+    sprintf( cmd, "%s security impersonation_cap_pipe %s", myARGV[0], name );
+    ret = CreateProcessAsUserA( copy, NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &info );
+    ok( ret, "CreateProcessAsUser failed with error %lu\n", GetLastError() );
+    CloseHandle( copy );
+    if (ret)
+    {
+        /* the child makes the pipe once it runs */
+        for (i = 0; i < 100 && pipe == INVALID_HANDLE_VALUE; i++)
+        {
+            pipe = CreateFileA( path, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                                SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION, NULL );
+            if (pipe == INVALID_HANDLE_VALUE && GetLastError() != ERROR_FILE_NOT_FOUND) break;
+            if (pipe == INVALID_HANDLE_VALUE) Sleep( 100 );
+        }
+        ok( pipe != INVALID_HANDLE_VALUE, "CreateFile failed with error %lu\n", GetLastError() );
+        if (pipe != INVALID_HANDLE_VALUE)
+        {
+            WriteFile( pipe, &byte, 1, &n, NULL );
+            ReadFile( pipe, &byte, 1, &n, NULL );
+            CloseHandle( pipe );
+        }
+        wait_child_process( &info );
+    }
+}
+
 /* B201: a restricted token whose user SID is disabled (deny-only), as measured on Windows 11: TokenUser says so,
  * the owner stays as it was, but an allow ACE for the user grants nothing and the owner's implicit rights do not
  * apply; a deny ACE for the user still denies, and Everyone still grants */
@@ -10585,6 +10703,8 @@ START_TEST(security)
             test_create_process_token_child();
         else if (!strcmp(myARGV[2], "impersonation_cap") && myARGC >= 4)
             test_impersonation_cap_child( strtoul( myARGV[3], NULL, 10 ) );
+        else if (!strcmp(myARGV[2], "impersonation_cap_pipe") && myARGC >= 4)
+            test_impersonation_cap_pipe_child( myARGV[3] );
         return;
     }
     test_kernel_objects_security();
@@ -10607,6 +10727,7 @@ START_TEST(security)
     test_process_security();
     test_impersonation_level();
     test_impersonation_cap();
+    test_impersonation_cap_pipe();
     test_SetEntriesInAclW();
     test_SetEntriesInAclA();
     test_CreateDirectoryA();
