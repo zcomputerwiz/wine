@@ -627,8 +627,9 @@ static HRESULT WINAPI container_get_Values( IApplicationDataContainer *iface, IP
 {
     struct container *impl = impl_from_IApplicationDataContainer( iface );
 
-    IPropertySet_AddRef( *value = impl->values );
-    return S_OK;
+    /* a new object each time over the same settings, with MapChanged handlers of its own (Windows 11) */
+    if (!value) return E_POINTER;
+    return property_set_create_view( impl->values, value );
 }
 
 /* IMapView<HSTRING, ApplicationDataContainer *>: a snapshot of the sub-containers */

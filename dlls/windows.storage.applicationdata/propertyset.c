@@ -28,6 +28,12 @@ WINE_DEFAULT_DEBUG_CHANNEL(data);
  * A map of strings to inspectable values that is also an IPropertySet: the values of an application data container
  * (LocalSettings.Values), and the ApplicationDataCompositeValue. Every change is reported to the owner through a
  * callback, which writes the settings to the registry; the callback may refuse a value.
+ *
+ * The entries live in a store that several objects can share: each Values of a container is a new object over the
+ * container's store, with MapChanged handlers of its own (Windows 11: Values twice gives two objects, and a change
+ * made through one does not raise the handlers of the other). A change raises the handlers of the object it was made
+ * through at once, on the caller's thread, with null event arguments; Clear raises one event per entry and one more
+ * (Windows 11, x64 and x86, tests/uwp/u1_1 mode appdata).
  */
 
 struct entry
@@ -37,6 +43,23 @@ struct entry
     IInspectable *value;
 };
 
+struct store
+{
+    LONG ref;
+    CRITICAL_SECTION cs;
+    struct list entries;
+    UINT32 size;
+    property_set_callback callback;
+    void *context;
+};
+
+struct handler
+{
+    struct list entry;
+    INT64 token;
+    IMapChangedEventHandler_HSTRING_IInspectable *handler;
+};
+
 struct property_set
 {
     IPropertySet IPropertySet_iface;
@@ -44,12 +67,11 @@ struct property_set
     IMap_HSTRING_IInspectable IMap_HSTRING_IInspectable_iface;
     IIterable_IKeyValuePair_HSTRING_IInspectable IIterable_IKeyValuePair_HSTRING_IInspectable_iface;
     LONG ref;
-    CRITICAL_SECTION cs;
-    struct list entries;
-    UINT32 size;
+    struct store *store;
     const WCHAR *class_name;
-    property_set_callback callback;
-    void *context;
+    SRWLOCK handlers_lock;
+    struct list handlers;
+    INT64 next_token;
 };
 
 static inline struct property_set *impl_from_IPropertySet( IPropertySet *iface )
@@ -86,29 +108,44 @@ static ULONG WINAPI property_set_AddRef( IPropertySet *iface )
     return InterlockedIncrement( &impl_from_IPropertySet( iface )->ref );
 }
 
-static void entries_clear( struct property_set *impl )
+static void entries_clear( struct store *store )
 {
     struct entry *e, *next;
 
-    LIST_FOR_EACH_ENTRY_SAFE( e, next, &impl->entries, struct entry, entry )
+    LIST_FOR_EACH_ENTRY_SAFE( e, next, &store->entries, struct entry, entry )
     {
         list_remove( &e->entry );
         WindowsDeleteString( e->key );
         if (e->value) IInspectable_Release( e->value );
         free( e );
     }
-    impl->size = 0;
+    store->size = 0;
+}
+
+static void store_release( struct store *store )
+{
+    if (InterlockedDecrement( &store->ref )) return;
+    entries_clear( store );
+    store->cs.DebugInfo->Spare[0] = 0;
+    DeleteCriticalSection( &store->cs );
+    free( store );
 }
 
 static ULONG WINAPI property_set_Release( IPropertySet *iface )
 {
     struct property_set *impl = impl_from_IPropertySet( iface );
     ULONG ref = InterlockedDecrement( &impl->ref );
+    struct handler *h, *next;
 
     if (!ref)
     {
-        entries_clear( impl );
-        DeleteCriticalSection( &impl->cs );
+        LIST_FOR_EACH_ENTRY_SAFE( h, next, &impl->handlers, struct handler, entry )
+        {
+            list_remove( &h->entry );
+            IMapChangedEventHandler_HSTRING_IInspectable_Release( h->handler );
+            free( h );
+        }
+        store_release( impl->store );
         free( impl );
     }
     return ref;
@@ -145,19 +182,44 @@ static const IPropertySetVtbl property_set_vtbl =
 
 /* ---- the entries ------------------------------------------------------------------------------------- */
 
-static struct entry *find_entry( struct property_set *impl, HSTRING key )
+static struct entry *find_entry( struct store *store, HSTRING key )
 {
     struct entry *e;
     const WCHAR *wanted = WindowsGetStringRawBuffer( key, NULL );
 
-    LIST_FOR_EACH_ENTRY( e, &impl->entries, struct entry, entry )
+    LIST_FOR_EACH_ENTRY( e, &store->entries, struct entry, entry )
         if (!wcscmp( WindowsGetStringRawBuffer( e->key, NULL ), wanted )) return e;
     return NULL;
 }
 
 static void notify( struct property_set *impl )
 {
-    if (impl->callback) impl->callback( impl->context, &impl->IPropertySet_iface );
+    struct store *store = impl->store;
+
+    if (store->callback) store->callback( store->context, &impl->IPropertySet_iface );
+}
+
+/* raises the MapChanged handlers of this object count times; called without the lock of the store, so that a
+ * handler can read and change the settings */
+static void raise_map_changed( struct property_set *impl, UINT32 count )
+{
+    IMapChangedEventHandler_HSTRING_IInspectable **handlers = NULL;
+    UINT32 i, j, n = 0;
+    struct handler *h;
+
+    AcquireSRWLockExclusive( &impl->handlers_lock );
+    if (!list_empty( &impl->handlers ) && (handlers = malloc( list_count( &impl->handlers ) * sizeof(*handlers) )))
+    {
+        LIST_FOR_EACH_ENTRY( h, &impl->handlers, struct handler, entry )
+            IMapChangedEventHandler_HSTRING_IInspectable_AddRef( handlers[n++] = h->handler );
+    }
+    ReleaseSRWLockExclusive( &impl->handlers_lock );
+
+    for (i = 0; i < count; i++)
+        for (j = 0; j < n; j++)
+            IMapChangedEventHandler_HSTRING_IInspectable_Invoke( handlers[j], &impl->IObservableMap_HSTRING_IInspectable_iface, NULL );
+    for (j = 0; j < n; j++) IMapChangedEventHandler_HSTRING_IInspectable_Release( handlers[j] );
+    free( handlers );
 }
 
 /* IObservableMap<HSTRING, IInspectable *> */
@@ -168,14 +230,43 @@ static HRESULT WINAPI observable_map_add_MapChanged( IObservableMap_HSTRING_IIns
                                                      IMapChangedEventHandler_HSTRING_IInspectable *handler,
                                                      EventRegistrationToken *token )
 {
-    FIXME( "iface %p, handler %p, token %p: registered, never raised.\n", iface, handler, token );
-    if (!token) return E_POINTER;
-    token->value = 1;
+    struct property_set *impl = impl_from_IObservableMap_HSTRING_IInspectable( iface );
+    struct handler *h;
+
+    TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
+
+    if (!handler || !token) return E_POINTER;
+    if (!(h = calloc( 1, sizeof(*h) ))) return E_OUTOFMEMORY;
+    IMapChangedEventHandler_HSTRING_IInspectable_AddRef( h->handler = handler );
+    AcquireSRWLockExclusive( &impl->handlers_lock );
+    h->token = ++impl->next_token;
+    list_add_tail( &impl->handlers, &h->entry );
+    ReleaseSRWLockExclusive( &impl->handlers_lock );
+    token->value = h->token;
     return S_OK;
 }
 
 static HRESULT WINAPI observable_map_remove_MapChanged( IObservableMap_HSTRING_IInspectable *iface, EventRegistrationToken token )
 {
+    struct property_set *impl = impl_from_IObservableMap_HSTRING_IInspectable( iface );
+    struct handler *h, *found = NULL;
+
+    TRACE( "iface %p, token %s.\n", iface, wine_dbgstr_longlong( token.value ) );
+
+    AcquireSRWLockExclusive( &impl->handlers_lock );
+    LIST_FOR_EACH_ENTRY( h, &impl->handlers, struct handler, entry )
+    {
+        if (h->token != token.value) continue;
+        list_remove( &h->entry );
+        found = h;
+        break;
+    }
+    ReleaseSRWLockExclusive( &impl->handlers_lock );
+    if (found)
+    {
+        IMapChangedEventHandler_HSTRING_IInspectable_Release( found->handler );
+        free( found );
+    }
     return S_OK;
 }
 
@@ -197,7 +288,7 @@ DEFINE_IINSPECTABLE( map, IMap_HSTRING_IInspectable, struct property_set, IPrope
 
 static HRESULT WINAPI map_Lookup( IMap_HSTRING_IInspectable *iface, HSTRING key, IInspectable **value )
 {
-    struct property_set *impl = impl_from_IMap_HSTRING_IInspectable( iface );
+    struct store *store = impl_from_IMap_HSTRING_IInspectable( iface )->store;
     struct entry *e;
 
     TRACE( "iface %p, key %s, value %p.\n", iface, debugstr_hstring( key ), value );
@@ -205,31 +296,31 @@ static HRESULT WINAPI map_Lookup( IMap_HSTRING_IInspectable *iface, HSTRING key,
     if (!value) return E_POINTER;
     *value = NULL;
     /* a key never set gives null, not E_BOUNDS, for settings and composite values alike (Windows 11) */
-    EnterCriticalSection( &impl->cs );
-    if ((e = find_entry( impl, key )) && (*value = e->value)) IInspectable_AddRef( *value );
-    LeaveCriticalSection( &impl->cs );
+    EnterCriticalSection( &store->cs );
+    if ((e = find_entry( store, key )) && (*value = e->value)) IInspectable_AddRef( *value );
+    LeaveCriticalSection( &store->cs );
     return S_OK;
 }
 
 static HRESULT WINAPI map_get_Size( IMap_HSTRING_IInspectable *iface, UINT32 *size )
 {
-    struct property_set *impl = impl_from_IMap_HSTRING_IInspectable( iface );
+    struct store *store = impl_from_IMap_HSTRING_IInspectable( iface )->store;
 
     if (!size) return E_POINTER;
-    EnterCriticalSection( &impl->cs );
-    *size = impl->size;
-    LeaveCriticalSection( &impl->cs );
+    EnterCriticalSection( &store->cs );
+    *size = store->size;
+    LeaveCriticalSection( &store->cs );
     return S_OK;
 }
 
 static HRESULT WINAPI map_HasKey( IMap_HSTRING_IInspectable *iface, HSTRING key, boolean *found )
 {
-    struct property_set *impl = impl_from_IMap_HSTRING_IInspectable( iface );
+    struct store *store = impl_from_IMap_HSTRING_IInspectable( iface )->store;
 
     if (!found) return E_POINTER;
-    EnterCriticalSection( &impl->cs );
-    *found = find_entry( impl, key ) != NULL;
-    LeaveCriticalSection( &impl->cs );
+    EnterCriticalSection( &store->cs );
+    *found = find_entry( store, key ) != NULL;
+    LeaveCriticalSection( &store->cs );
     return S_OK;
 }
 
@@ -242,6 +333,7 @@ static HRESULT WINAPI map_GetView( IMap_HSTRING_IInspectable *iface, IMapView_HS
 static HRESULT WINAPI map_Insert( IMap_HSTRING_IInspectable *iface, HSTRING key, IInspectable *value, boolean *replaced )
 {
     struct property_set *impl = impl_from_IMap_HSTRING_IInspectable( iface );
+    struct store *store = impl->store;
     struct entry *e;
     IInspectable *old = NULL;
     HRESULT hr = S_OK;
@@ -250,8 +342,8 @@ static HRESULT WINAPI map_Insert( IMap_HSTRING_IInspectable *iface, HSTRING key,
     TRACE( "iface %p, key %s, value %p, replaced %p.\n", iface, debugstr_hstring( key ), value, replaced );
 
     if (!WindowsGetStringRawBuffer( key, NULL )) return E_INVALIDARG;
-    EnterCriticalSection( &impl->cs );
-    if ((e = find_entry( impl, key )))
+    EnterCriticalSection( &store->cs );
+    if ((e = find_entry( store, key )))
     {
         old = e->value;
         e->value = value;
@@ -265,15 +357,15 @@ static HRESULT WINAPI map_Insert( IMap_HSTRING_IInspectable *iface, HSTRING key,
         else
         {
             if ((e->value = value)) IInspectable_AddRef( value );
-            list_add_tail( &impl->entries, &e->entry );
-            impl->size++;
+            list_add_tail( &store->entries, &e->entry );
+            store->size++;
         }
         was_there = FALSE;
     }
     if (SUCCEEDED(hr))
     {
         /* the owner can refuse the value (a type that cannot be stored); then the map is as it was */
-        if (impl->callback && FAILED(hr = impl->callback( impl->context, &impl->IPropertySet_iface )))
+        if (store->callback && FAILED(hr = store->callback( store->context, &impl->IPropertySet_iface )))
         {
             if (was_there)
             {
@@ -284,7 +376,7 @@ static HRESULT WINAPI map_Insert( IMap_HSTRING_IInspectable *iface, HSTRING key,
             else
             {
                 list_remove( &e->entry );
-                impl->size--;
+                store->size--;
                 WindowsDeleteString( e->key );
                 if (e->value) IInspectable_Release( e->value );
                 free( e );
@@ -292,42 +384,51 @@ static HRESULT WINAPI map_Insert( IMap_HSTRING_IInspectable *iface, HSTRING key,
         }
         else if (replaced) *replaced = was_there;
     }
-    LeaveCriticalSection( &impl->cs );
+    LeaveCriticalSection( &store->cs );
     if (old) IInspectable_Release( old );
+    if (SUCCEEDED(hr)) raise_map_changed( impl, 1 );
     return hr;
 }
 
 static HRESULT WINAPI map_Remove( IMap_HSTRING_IInspectable *iface, HSTRING key )
 {
     struct property_set *impl = impl_from_IMap_HSTRING_IInspectable( iface );
+    struct store *store = impl->store;
     struct entry *e;
     HRESULT hr = S_OK;
 
     TRACE( "iface %p, key %s.\n", iface, debugstr_hstring( key ) );
 
-    EnterCriticalSection( &impl->cs );
-    if (!(e = find_entry( impl, key ))) hr = E_BOUNDS;
+    EnterCriticalSection( &store->cs );
+    if (!(e = find_entry( store, key ))) hr = E_BOUNDS;
     else
     {
         list_remove( &e->entry );
-        impl->size--;
+        store->size--;
         WindowsDeleteString( e->key );
         if (e->value) IInspectable_Release( e->value );
         free( e );
         notify( impl );
     }
-    LeaveCriticalSection( &impl->cs );
+    LeaveCriticalSection( &store->cs );
+    if (SUCCEEDED(hr)) raise_map_changed( impl, 1 );
     return hr;
 }
 
 static HRESULT WINAPI map_Clear( IMap_HSTRING_IInspectable *iface )
 {
     struct property_set *impl = impl_from_IMap_HSTRING_IInspectable( iface );
+    struct store *store = impl->store;
+    UINT32 count;
 
-    EnterCriticalSection( &impl->cs );
-    entries_clear( impl );
+    TRACE( "iface %p.\n", iface );
+
+    EnterCriticalSection( &store->cs );
+    count = store->size + 1;
+    entries_clear( store );
     notify( impl );
-    LeaveCriticalSection( &impl->cs );
+    LeaveCriticalSection( &store->cs );
+    raise_map_changed( impl, count );
     return S_OK;
 }
 
@@ -560,7 +661,7 @@ DEFINE_IINSPECTABLE( iterable, IIterable_IKeyValuePair_HSTRING_IInspectable, str
 static HRESULT WINAPI iterable_First( IIterable_IKeyValuePair_HSTRING_IInspectable *iface,
                                       IIterator_IKeyValuePair_HSTRING_IInspectable **iterator )
 {
-    struct property_set *impl = impl_from_IIterable_IKeyValuePair_HSTRING_IInspectable( iface );
+    struct store *store = impl_from_IIterable_IKeyValuePair_HSTRING_IInspectable( iface )->store;
     struct iterator *it;
     struct entry *e;
     HRESULT hr = S_OK;
@@ -568,9 +669,9 @@ static HRESULT WINAPI iterable_First( IIterable_IKeyValuePair_HSTRING_IInspectab
     if (!(it = calloc( 1, sizeof(*it) ))) return E_OUTOFMEMORY;
     it->IIterator_iface.lpVtbl = &iterator_vtbl;
     it->ref = 1;
-    EnterCriticalSection( &impl->cs );
-    it->pairs = calloc( impl->size ? impl->size : 1, sizeof(*it->pairs) );
-    LIST_FOR_EACH_ENTRY( e, &impl->entries, struct entry, entry )
+    EnterCriticalSection( &store->cs );
+    it->pairs = calloc( store->size ? store->size : 1, sizeof(*it->pairs) );
+    LIST_FOR_EACH_ENTRY( e, &store->entries, struct entry, entry )
     {
         struct pair *pair;
 
@@ -581,7 +682,7 @@ static HRESULT WINAPI iterable_First( IIterable_IKeyValuePair_HSTRING_IInspectab
         if ((pair->value = e->value)) IInspectable_AddRef( pair->value );
         it->pairs[it->count++] = pair;
     }
-    LeaveCriticalSection( &impl->cs );
+    LeaveCriticalSection( &store->cs );
     if (FAILED(hr))
     {
         IIterator_IKeyValuePair_HSTRING_IInspectable_Release( &it->IIterator_iface );
@@ -604,7 +705,7 @@ static const IIterable_IKeyValuePair_HSTRING_IInspectableVtbl iterable_vtbl =
 
 /* ---- creation and the access of the owner ------------------------------------------------------------ */
 
-HRESULT property_set_create( const WCHAR *class_name, property_set_callback callback, void *context, IPropertySet **out )
+static HRESULT object_create( struct store *store, const WCHAR *class_name, IPropertySet **out )
 {
     struct property_set *impl;
 
@@ -614,38 +715,74 @@ HRESULT property_set_create( const WCHAR *class_name, property_set_callback call
     impl->IMap_HSTRING_IInspectable_iface.lpVtbl = &map_vtbl;
     impl->IIterable_IKeyValuePair_HSTRING_IInspectable_iface.lpVtbl = &iterable_vtbl;
     impl->ref = 1;
+    impl->store = store;
     impl->class_name = class_name;
-    impl->callback = callback;
-    impl->context = context;
-    list_init( &impl->entries );
-    InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
-    impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": property_set.cs");
+    InitializeSRWLock( &impl->handlers_lock );
+    list_init( &impl->handlers );
+    InterlockedIncrement( &store->ref );
     *out = &impl->IPropertySet_iface;
     return S_OK;
 }
 
-/* the callback is not called: the owner fills the set while it loads it */
-HRESULT property_set_load( IPropertySet *iface, HSTRING key, IInspectable *value )
+HRESULT property_set_create( const WCHAR *class_name, property_set_callback callback, void *context, IPropertySet **out )
 {
-    struct property_set *impl = impl_from_IPropertySet( iface );
-    property_set_callback callback = impl->callback;
-    boolean replaced;
+    struct store *store;
     HRESULT hr;
 
-    impl->callback = NULL;
-    hr = IMap_HSTRING_IInspectable_Insert( &impl->IMap_HSTRING_IInspectable_iface, key, value, &replaced );
-    impl->callback = callback;
+    if (!(store = calloc( 1, sizeof(*store) ))) return E_OUTOFMEMORY;
+    store->ref = 1;
+    store->callback = callback;
+    store->context = context;
+    list_init( &store->entries );
+    InitializeCriticalSectionEx( &store->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
+    store->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": store.cs");
+    hr = object_create( store, class_name, out );
+    store_release( store );
+    return hr;
+}
+
+/* another object over the entries of a set, with handlers of its own (the Values of a container) */
+HRESULT property_set_create_view( IPropertySet *iface, IPropertySet **out )
+{
+    struct property_set *impl = impl_from_IPropertySet( iface );
+
+    return object_create( impl->store, impl->class_name, out );
+}
+
+/* the callback is not called and no handler is raised: the owner fills the set while it loads it */
+HRESULT property_set_load( IPropertySet *iface, HSTRING key, IInspectable *value )
+{
+    struct store *store = impl_from_IPropertySet( iface )->store;
+    struct entry *e;
+    HRESULT hr = S_OK;
+
+    if (!WindowsGetStringRawBuffer( key, NULL )) return E_INVALIDARG;
+    EnterCriticalSection( &store->cs );
+    if ((e = find_entry( store, key )))
+    {
+        if (e->value) IInspectable_Release( e->value );
+        if ((e->value = value)) IInspectable_AddRef( value );
+    }
+    else if (!(e = calloc( 1, sizeof(*e) ))) hr = E_OUTOFMEMORY;
+    else if (FAILED(hr = WindowsDuplicateString( key, &e->key ))) free( e );
+    else
+    {
+        if ((e->value = value)) IInspectable_AddRef( value );
+        list_add_tail( &store->entries, &e->entry );
+        store->size++;
+    }
+    LeaveCriticalSection( &store->cs );
     return hr;
 }
 
 /* the entries at this moment, for the owner to write them; the keys and values are the set's own, not referenced */
 void property_set_enum( IPropertySet *iface, property_set_enum_callback enumerate, void *context )
 {
-    struct property_set *impl = impl_from_IPropertySet( iface );
+    struct store *store = impl_from_IPropertySet( iface )->store;
     struct entry *e;
 
-    EnterCriticalSection( &impl->cs );
-    LIST_FOR_EACH_ENTRY( e, &impl->entries, struct entry, entry )
+    EnterCriticalSection( &store->cs );
+    LIST_FOR_EACH_ENTRY( e, &store->entries, struct entry, entry )
         enumerate( context, WindowsGetStringRawBuffer( e->key, NULL ), e->value );
-    LeaveCriticalSection( &impl->cs );
+    LeaveCriticalSection( &store->cs );
 }
