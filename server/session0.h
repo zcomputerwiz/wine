@@ -107,6 +107,7 @@ extern void x_pipe_remember( const WCHAR *name, data_size_t len, struct process 
 extern struct object *x_pipe_open( struct object *pipe, const WCHAR *name, data_size_t len, unsigned int access,
                                    unsigned int options );
 extern void x_pipe_wait( const WCHAR *name, data_size_t len, struct async *async, timeout_t timeout );
+extern void x_pipe_process_ended( unsigned int pid );
 struct x_peer;
 struct wex_x_header;
 extern void x_pipe_serve( struct x_peer *peer, const struct wex_x_header *hdr, const char *body, size_t size );

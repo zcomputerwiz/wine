@@ -28,7 +28,10 @@
  * create_file answers at once: the first open starts the call and fails with STATUS_PIPE_NOT_AVAILABLE
  * (ERROR_PIPE_BUSY); rpcrt4 then waits (NMPWAIT_USE_DEFAULT_WAIT), the wait ends with the call, and the open again
  * takes the connected end held for it. R2 picks the session: the one the opener launched into (B216's record), else
- * the only linked session that has the name. A presence answer serves the polls of the next second (A2).
+ * the only linked session that has the name. A found answer serves the polls of the next second (A2, S10); an
+ * absent one serves no later poll. An outcome held for the opener goes only to its retry of the same name with no
+ * more access and the same quality of service (the orchestrator's condition 1); unclaimed it is closed after 5 s or
+ * when the process ends, logged once per name (condition 2).
  *
  * A user's server's side: WEX_X_PIPE_WAIT asks whether it has the name, WEX_X_PIPE_OPEN joins a stream socket to a
  * listening instance with pipe_bridge_accept (the function session 0 uses for T5.2, C2) and sends session 0's end
@@ -38,6 +41,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -212,6 +216,35 @@ struct xp_qcall
 };
 
 static struct list queries = LIST_INIT( queries );
+static struct xp_query absent_query = { .done = 1 };  /* query_get's answer when no session could be asked */
+
+/* names already logged for one kind of event (bounded: past the bound every event is logged) */
+struct xp_logged
+{
+    struct list  entry;
+    data_size_t  len;
+    WCHAR        name[1];
+};
+
+static struct list logged_shared = LIST_INIT( logged_shared );    /* two holders, no record */
+static struct list logged_unclaimed = LIST_INIT( logged_unclaimed ); /* a held end nobody took */
+
+static int log_once( struct list *seen, const WCHAR *name, data_size_t len )
+{
+    struct xp_logged *l;
+    unsigned int count = 0;
+
+    LIST_FOR_EACH_ENTRY( l, seen, struct xp_logged, entry )
+    {
+        if (same_name( l->name, l->len, name, len )) return 0;
+        count++;
+    }
+    if (count >= 256 || !(l = malloc( offsetof( struct xp_logged, name[0] ) + len ))) return 1;
+    l->len = len;
+    memcpy( l->name, name, len );
+    list_add_tail( seen, &l->entry );
+    return 1;
+}
 
 static void open_query_done( struct xp_query *query );
 
@@ -239,12 +272,20 @@ static void query_finish( struct xp_query *query )
     if (query->timeout) remove_timeout_user( query->timeout );
     query->timeout = NULL;
     query->done = 1;
-    if (query->present > 1)
+    if (query->present > 1 && log_once( &logged_shared, query->name, query->len ))
         log_name( "held by more than one session and no launch record: not found", query->name, query->len );
     /* R5: success once a session has it; a name nobody holds is not found at once, as W2 measured */
     async_wake_up( &query->waiters, query->present == 1 ? STATUS_SUCCESS : STATUS_OBJECT_NAME_NOT_FOUND );
     open_query_done( query );
-    query->timeout = add_timeout_user( -XP_CACHE_TICKS, query_expire, query );
+    /* A2: a found name (one holder, or two) serves the next second (S10: up to 1 s stale); an absent answer serves
+     * nobody after this, so a 1 ms poll sees the endpoint at most two polls after it listens */
+    if (query->present)
+        query->timeout = add_timeout_user( -XP_CACHE_TICKS, query_expire, query );
+    else
+    {
+        query->expired = 1;
+        if (!query->calls) query_free( query );
+    }
 }
 
 static void query_reply_timeout( void *private )
@@ -313,9 +354,12 @@ static struct xp_query *query_get( const WCHAR *name, data_size_t len, unsigned 
             free( qc );
         }
     }
-    if (!query->calls) query_finish( query );
-    else query->timeout = add_timeout_user( -(timeout_t)XP_REPLY_SECONDS * TICKS_PER_SEC, query_reply_timeout,
-                                            query );
+    if (!query->calls)  /* nobody was asked: absent now, and nothing is kept */
+    {
+        query_free( query );
+        return &absent_query;
+    }
+    query->timeout = add_timeout_user( -(timeout_t)XP_REPLY_SECONDS * TICKS_PER_SEC, query_reply_timeout, query );
     return query;
 }
 
@@ -385,7 +429,21 @@ static void open_hold_expire( void *private )
     struct xp_open *op = private;
 
     op->timeout = NULL;
-    open_free( op );  /* nobody opened again: the connection, if any, is closed (the session's instance is freed) */
+    /* nobody opened again: the connection is closed, which frees the session's instance; a client that never comes
+     * back shows up once per name */
+    if (op->sock != -1 && log_once( &logged_unclaimed, op->name, op->len ))
+        log_name( "a connected end nobody claimed within 5 s was closed", op->name, op->len );
+    open_free( op );
+}
+
+/* the process that opened has ended: what was held for it goes (session0_xproc.c's x_process_ended) */
+void x_pipe_process_ended( unsigned int pid )
+{
+    struct xp_open *op, *next;
+
+    if (!session0_server) return;
+    LIST_FOR_EACH_ENTRY_SAFE( op, next, &opens, struct xp_open, entry )
+        if (op->pid == pid) open_free( op );
 }
 
 static void open_done( struct xp_open *op, unsigned int status )
@@ -547,17 +605,23 @@ struct object *x_pipe_open( struct object *pipe, const WCHAR *name, data_size_t 
             set_error( STATUS_PIPE_NOT_AVAILABLE );
             return NULL;
         }
-        status = op->status;
-        op->sock = -1;
-        open_free( op );
-        if (status)
+        /* the orchestrator's condition 1: the held end goes only to the same process's open of the same name with
+         * no more access and the same quality of service; any other open drops it and starts afresh */
+        if (!(access & ~op->access) && open_file_sqos == op->sqos)
         {
-            set_error( status );
-            return NULL;
+            status = op->status;
+            op->sock = -1;
+            open_free( op );
+            if (status)
+            {
+                set_error( status );
+                return NULL;
+            }
+            /* GetNamedPipeServerProcessId: 0, the session's ids are not session 0's (S6); the session's server
+             * end's session for GetNamedPipeServerSessionId */
+            return pipe_bridge_client( pipe, sock, access, granted, 0, server_session, options );
         }
-        /* GetNamedPipeServerProcessId: 0, the session's ids are not session 0's (S6); the session's server end's
-         * session for GetNamedPipeServerSessionId */
-        return pipe_bridge_client( pipe, sock, access, granted, 0, server_session, options );
+        open_free( op );
     }
     if (!pipe_bridge_request_ok( pipe, access )) return NULL;
     if (xp_ops >= XP_MAX_OPS)

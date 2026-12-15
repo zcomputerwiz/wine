@@ -362,6 +362,7 @@ void x_process_ended( struct process *process )
 {
     x_object_changed( &process->obj );
     launch_records_ended( process->id );  /* B284 (R2): a launcher's records end with it */
+    x_pipe_process_ended( process->id );  /* B284 (A1): and the pipe ends held for it */
 }
 
 /* ---- session 0's side: the remote process ---- */

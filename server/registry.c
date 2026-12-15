@@ -4153,14 +4153,23 @@ static struct key *lrpc_names_key( int create )
     return key;
 }
 
-/* the set is written at once, not at the next 5 s save (a crash just after the name was made keeps it) */
-static void lrpc_names_save(void)
+/* the set is written within a second, not at the next 5 s save (a crash soon after the name was made keeps it);
+ * names made in a burst share one save */
+static struct timeout_user *lrpc_names_timer;
+
+static void lrpc_names_save_now( void *private )
 {
     int i;
 
+    lrpc_names_timer = NULL;
     if (fchdir( config_dir_fd ) == -1) return;
     for (i = 0; i < save_branch_count; i++) save_branch( &save_branch_info[i] );
     if (fchdir( server_dir_fd ) == -1) fatal_error( "chdir to server dir: %s\n", strerror( errno ));
+}
+
+static void lrpc_names_save(void)
+{
+    if (!lrpc_names_timer) lrpc_names_timer = add_timeout_user( -TICKS_PER_SEC, lrpc_names_save_now, NULL );
 }
 
 /* is NAME in the set? Its image into image (NUL-terminated, cut to size) */
