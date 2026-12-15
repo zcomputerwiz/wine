@@ -265,6 +265,9 @@ struct wayland_window_config
     BOOL managed;
     BOOL minimized;
     BOOL resizeable;
+    /* size of the window surface win32u created for the window (win32u crops it to the virtual screen and rounds it
+     * up to 128), 0 when the driver has not been given one */
+    int surface_width, surface_height;
 };
 
 struct wayland_client_surface
@@ -512,6 +515,8 @@ struct wayland_win_data
     BOOL resizeable;
     BOOL managed;
     BOOL layered_attribs_set;
+    /* size of the window surface win32u last created for the window (WAYLAND_CreateWindowSurface) */
+    int surface_width, surface_height;
 };
 
 struct wayland_win_data *wayland_win_data_get_diag(HWND hwnd, const char *func);

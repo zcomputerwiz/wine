@@ -291,6 +291,8 @@ static void wayland_win_data_get_config(struct wayland_win_data *data,
     conf->state = window_state;
     conf->visible = (style & WS_VISIBLE) == WS_VISIBLE;
     conf->managed = data->managed;
+    conf->surface_width = data->surface_width;
+    conf->surface_height = data->surface_height;
 }
 
 static void reapply_cursor_clipping(void)
