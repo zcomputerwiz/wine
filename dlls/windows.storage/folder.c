@@ -2045,6 +2045,7 @@ static HRESULT item_thumbnail_run( struct storage_call *call, PROPVARIANT *resul
     WCHAR *path;
     HRESULT hr;
 
+    if (FAILED(hr = thumbnail_options_check( call->option, call->size, call->flags ))) return hr;
     if (!(path = item_path( impl ))) return E_OUTOFMEMORY;
     hr = thumbnail_create( path, impl->folder, call->option, call->size, call->flags, &thumbnail );
     free( path );
@@ -2064,7 +2065,13 @@ static HRESULT WINAPI item_properties_GetThumbnailAsync( IStorageItemProperties 
 
     if (!operation) return E_POINTER;
     *operation = NULL;
-    if (FAILED(hr = thumbnail_options_check( mode, size, options ))) return hr;
+    /* Windows 11 failed the call of an unpackaged process, and the operation of a packaged one */
+    if (FAILED(hr = thumbnail_options_check( mode, size, options )))
+    {
+        WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
+        UINT32 length = ARRAY_SIZE(family);
+        if (GetCurrentPackageFamilyName( &length, family )) return hr;
+    }
     if ((call = storage_call_create( item_thumbnail_run, ITEM_OBJECT( impl ), NULL, NULL, mode )))
     {
         call->size = size;

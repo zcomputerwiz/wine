@@ -28,7 +28,8 @@
  *     views (never enlarged without ResizeThumbnail), square for the other views;
  *   - a picture that cannot be read gives no thumbnail (null) except for a single item, which gives the icon;
  *     a folder has no thumbnail in the pictures and videos views;
- *   - a mode over SingleItem or an unknown option is E_INVALIDARG, from the call itself;
+ *   - a mode over SingleItem or an unknown option is E_INVALIDARG: from the call in an unpackaged process, from
+ *     the operation in a packaged one;
  *   - a file deleted after the item was made still gives its icon;
  *   - writing is STG_E_ACCESSDENIED; CloneStream gives another StorageItemThumbnail. */
 
