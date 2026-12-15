@@ -322,17 +322,47 @@ static void x_update_events( struct x_conn *conn )
     set_fd_events( conn->fd, x_conn_events( conn ));
 }
 
+/* every request type, by number: 1 when its second part is the caller's description (header's desc_size), 0 when it
+ * has none. B284: WEX_X_PIPE_OPEN was missing from a list here, and its description went out with a desc_size of 0;
+ * a type missing from this table now fails to compile, and an unknown type fails to build, loudly */
+static const unsigned char x_type_desc[] =
+{
+    [WEX_X_HELLO] = 0, [WEX_X_OPEN] = 1, [WEX_X_QUERY] = 0, [WEX_X_RELEASE] = 0, [WEX_X_SUBSCRIBE] = 0,
+    [WEX_X_CANCEL] = 0, [WEX_X_TRY] = 0, [WEX_X_NOTICE] = 0, [WEX_X_PING] = 0, [WEX_X_INFO] = 0, [WEX_X_READ] = 0,
+    [WEX_X_TOKEN] = 1,  /* X4: the token's caller */
+    [WEX_X_SYNC] = 0, [WEX_X_WAIT] = 0, [WEX_X_ACK] = 0,
+    [WEX_X_LAUNCH] = 1, /* B216 step 2: a launch's caller */
+    [WEX_X_LAUNCH_CTL] = 0,
+    [WEX_X_DUP] = 1,    /* BWO-13: a duplicate's caller and destination */
+    [WEX_X_PIPE_WAIT] = 0,
+    [WEX_X_PIPE_OPEN] = 1, /* B284: the session 0 opener */
+};
+C_ASSERT( ARRAY_SIZE(x_type_desc) == WEX_X_LAST_TYPE + 1 );
+
 /* build a frame: the header, then up to three parts; NULL when it does not fit (raw: a little over the limit, for
- * the lab's test of the limit) */
+ * the lab's test of the limit) or its type is unknown */
 static struct x_qframe *x_build( unsigned int type, unsigned int call, unsigned int status, unsigned long long ref,
                                  const void *p1, size_t s1, const void *p2, size_t s2, const void *p3, size_t s3,
                                  int raw )
 {
     size_t size = sizeof(struct wex_x_header) + s1 + s2 + s3;
+    unsigned int base = type & ~WEX_X_REPLY;
     struct wex_x_header hdr;
     struct x_qframe *q;
     char *p;
 
+    /* a request of a type this table lacks is a programming error (the lab, raw, sends unknown types on purpose; a
+     * reply echoes the peer's type, known or not, so its error reply still goes out) */
+    if (!raw && !(type & WEX_X_REPLY) && (!base || base > WEX_X_LAST_TYPE))
+    {
+        fprintf( stderr, "x0: err: a frame of unknown type %#x not built (add it to x_type_desc)\n", type );
+        return NULL;
+    }
+    if (!raw && !(type & WEX_X_REPLY) && s2 && !x_type_desc[base])
+    {
+        fprintf( stderr, "x0: err: a description for type %u, which carries none, not built (x_type_desc)\n", base );
+        return NULL;
+    }
     if (size > WEX_SESSION0_MAX_MSG + (raw ? 4096 : 0)) return NULL;
     if (!(q = malloc( offsetof( struct x_qframe, data[size] )))) return NULL;
     q->size = size;
@@ -342,8 +372,7 @@ static struct x_qframe *x_build( unsigned int type, unsigned int call, unsigned 
     hdr.type = type;
     hdr.call = call;
     hdr.status = status;
-    /* X4: the token's caller too; B216 step 2: a launch's caller; BWO-13: a duplicate's caller and destination */
-    hdr.desc_size = (type == WEX_X_OPEN || type == WEX_X_TOKEN || type == WEX_X_LAUNCH || type == WEX_X_DUP) ? s2 : 0;
+    hdr.desc_size = (!(type & WEX_X_REPLY) && base <= WEX_X_LAST_TYPE && x_type_desc[base]) ? s2 : 0;
     hdr.ref = ref;
     p = q->data;
     memcpy( p, &hdr, sizeof(hdr) );

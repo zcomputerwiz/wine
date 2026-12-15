@@ -74,6 +74,7 @@
 #define XP_MAX_PEERS      256    /* the sessions one fan-out asks */
 #define XP_IMAGE_MAX      4096
 #define XP_NAME_MAX       512    /* WCHARs of a name the eviction reads back */
+#define XP_BUSY_PAUSE     (TICKS_PER_SEC / 10)  /* no free instance in the session: asked again after this */
 
 static unsigned int xp_ops;
 
@@ -385,7 +386,9 @@ struct xp_open
     int                  sock;      /* XP_DONE, a success: session 0's end */
     unsigned int         granted;
     unsigned int         server_session;
-    struct timeout_user *timeout;   /* the reply timeout, then the hold */
+    unsigned int         session;   /* XP_CALL: the session asked */
+    timeout_t            deadline;  /* the open's one 5 s reply window (absolute), over every OPEN it sends */
+    struct timeout_user *timeout;   /* the reply timeout (or the pause before asking again), then the hold */
     struct async_queue   waiters;
 };
 
@@ -446,6 +449,26 @@ void x_pipe_process_ended( unsigned int pid )
         if (op->pid == pid) open_free( op );
 }
 
+/* how the opener's wait ends, by the open's outcome, as Windows' waits end (W1/W2): a connected end or a refusal of
+ * an existing pipe (denied) ends it successfully, and the next open gets the outcome (so rpcrt4 reports access
+ * denied, not RPC_S_SERVER_TOO_BUSY); a name nobody holds fails it with not found, as R5 does an absent name (W2:
+ * error 2 at once); no free instance until the window closed is a wait's timeout */
+static unsigned int open_wait_status( unsigned int status )
+{
+    switch (status)
+    {
+    case STATUS_SUCCESS:
+    case STATUS_ACCESS_DENIED:
+        return STATUS_SUCCESS;
+    case STATUS_OBJECT_NAME_NOT_FOUND:
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    case STATUS_PIPE_NOT_AVAILABLE:
+        return STATUS_IO_TIMEOUT;
+    default:
+        return status;
+    }
+}
+
 static void open_done( struct xp_open *op, unsigned int status )
 {
     if (op->timeout) remove_timeout_user( op->timeout );
@@ -454,7 +477,7 @@ static void open_done( struct xp_open *op, unsigned int status )
     op->query = NULL;
     free( op->desc );
     op->desc = NULL;
-    async_wake_up( &op->waiters, status );
+    async_wake_up( &op->waiters, open_wait_status( status ) );
     op->timeout = add_timeout_user( -(timeout_t)XP_HOLD_SECONDS * TICKS_PER_SEC, open_hold_expire, op );
 }
 
@@ -465,6 +488,16 @@ static void open_reply_timeout( void *private )
     op->timeout = NULL;
     log_name( "a session's server did not answer the open in time: not found", op->name, op->len );
     open_done( op, STATUS_OBJECT_NAME_NOT_FOUND );  /* a late reply is dropped, its descriptor closed */
+}
+
+static void open_call( struct xp_open *op, unsigned int session );
+
+static void open_busy_retry( void *private )
+{
+    struct xp_open *op = private;
+
+    op->timeout = NULL;
+    open_call( op, op->session );
 }
 
 static void open_call_done( void *ctx, unsigned int status, const struct wex_x_header *reply, const void *body,
@@ -481,10 +514,29 @@ static void open_call_done( void *ctx, unsigned int status, const struct wex_x_h
         if (op->abandoned) open_destroy( op );
         return;
     }
-    if (!status && (body_size != sizeof(rep) || fd == -1)) status = STATUS_INVALID_PARAMETER;
-    if (status)
+    if (!status && (body_size != sizeof(rep) || fd == -1))
+    {
+        fprintf( stderr, "session0: pipe open from session 0: malformed reply (%u bytes, descriptor %d)\n",
+                 (unsigned int)body_size, fd );
+        status = STATUS_INVALID_PARAMETER;
+    }
+    /* the name is there but no instance is free (none listens yet, or all are connected): as a local wait on a busy
+     * pipe, the opener's pending wait goes on and a timer asks again, inside the open's one 5 s window (each OPEN is
+     * an X call under the peer's in-flight cap); no session 0 thread waits */
+    if (status == STATUS_PIPE_NOT_AVAILABLE && current_time + XP_BUSY_PAUSE < op->deadline)
     {
         if (fd != -1) close( fd );
+        if (op->timeout) remove_timeout_user( op->timeout );
+        op->timeout = add_timeout_user( -XP_BUSY_PAUSE, open_busy_retry, op );
+        return;
+    }
+    if (status)
+    {
+        char what[64];
+
+        if (fd != -1) close( fd );
+        snprintf( what, sizeof(what), "the session's server refused the open (%08x)", status );
+        if (status != STATUS_OBJECT_NAME_NOT_FOUND && status != STATUS_ACCESS_DENIED) log_name( what, op->name, op->len );
         open_done( op, status );
         return;
     }
@@ -513,6 +565,8 @@ static void open_call( struct xp_open *op, unsigned int session )
     req.client_pid = op->pid;
     req.name_len = op->len;
     op->phase = XP_CALL;
+    op->session = session;
+    if (!op->deadline) op->deadline = current_time + (timeout_t)XP_REPLY_SECONDS * TICKS_PER_SEC;
     status = x_call_fd( peer, WEX_X_PIPE_OPEN, 0, &req, sizeof(req), op->desc, op->desc_size, op->name, op->len,
                         open_call_done, op );
     if (status != STATUS_PENDING)
@@ -523,7 +577,7 @@ static void open_call( struct xp_open *op, unsigned int session )
         return;
     }
     op->in_call = 1;
-    op->timeout = add_timeout_user( -(timeout_t)XP_REPLY_SECONDS * TICKS_PER_SEC, open_reply_timeout, op );
+    op->timeout = add_timeout_user( op->deadline, open_reply_timeout, op );  /* absolute: the open's one window */
 }
 
 /* C3: the fan-out an open waited for has its answer: one OPEN to the one holder, else not found. A holder that lost
@@ -540,15 +594,18 @@ static void open_query_done( struct xp_query *query )
     }
 }
 
-/* the wait of an opener whose open is in flight (A1): it ends with the call; a refusal ends it with the refusal */
+/* the wait of an opener whose open is in flight (A1): it ends with the call (open_wait_status); a connected end or a
+ * denial goes to the opener's next open (held 5 s); a wait that fails ends the open (rpcrt4 does not open again) */
 static void open_wait( struct xp_open *op, struct async *async, timeout_t timeout )
 {
     if (op->phase == XP_DONE)
     {
-        if (op->status)
+        unsigned int status = open_wait_status( op->status );
+
+        if (status)
         {
-            set_error( op->status );
-            open_free( op );  /* the opener gives up (rpcrt4 does not open again after a failed wait) */
+            set_error( status );
+            open_free( op );
         }
         return;
     }
@@ -706,6 +763,8 @@ void x_pipe_serve( struct x_peer *peer, const struct wex_x_header *hdr, const ch
     }
     if (size < sizeof(req) || hdr->desc_size > size - sizeof(req))
     {
+        fprintf( stderr, "session0: pipe open from session 0 refused: %u bytes, description %u\n",
+                 (unsigned int)size, (unsigned int)hdr->desc_size );
         x_peer_reply( peer, type, hdr->call, STATUS_INVALID_PARAMETER, 0, NULL, 0 );
         return;
     }
@@ -713,6 +772,8 @@ void x_pipe_serve( struct x_peer *peer, const struct wex_x_header *hdr, const ch
     if (!req.name_len || req.name_len % sizeof(WCHAR) || req.name_len != size - sizeof(req) - hdr->desc_size ||
         (req.sqos & ~(OPEN_SQOS_LEVEL_MASK | OPEN_SQOS_DYNAMIC | OPEN_SQOS_EFFECTIVE | OPEN_SQOS_PRESENT)))
     {
+        fprintf( stderr, "session0: pipe open from session 0 refused: name %u of %u bytes (description %u), "
+                 "sqos %x\n", req.name_len, (unsigned int)size, (unsigned int)hdr->desc_size, req.sqos );
         x_peer_reply( peer, type, hdr->call, STATUS_INVALID_PARAMETER, 0, NULL, 0 );
         return;
     }

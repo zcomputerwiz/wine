@@ -158,6 +158,7 @@ struct wex_session0_order_reply
 #define WEX_X_PIPE_OPEN       20  /* B284: session 0 to a user's server: struct wex_x_pipe_open, the session 0 caller's
                                    * description, then the name (WCHARs); reply: struct wex_x_pipe_open_reply and one
                                    * descriptor, session 0's end of a stream socket joined to a listening instance */
+#define WEX_X_LAST_TYPE       20  /* a new type goes into session0_x.c's x_type_desc too (checked at compile time) */
 #define WEX_X_REPLY           0x80000000
 
 /* OPEN kinds; the lab build has its counter */
