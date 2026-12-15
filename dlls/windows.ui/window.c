@@ -20,6 +20,7 @@
 
 #include "private.h"
 #include "roapi.h"
+#include "dispatcherqueue.h"
 
 #include "wine/debug.h"
 
@@ -68,6 +69,7 @@ struct core_window
     struct list entry;          /* the windows of the process */
     DWORD thread_id;
     ICoreDispatcher *dispatcher;
+    IUnknown *queue_controller; /* the DispatcherQueue of the view's thread, if this window gave the thread one */
 
     CRITICAL_SECTION cs;
     BOOL attached;              /* GetForCurrentThread finds it */
@@ -1045,6 +1047,7 @@ static ULONG WINAPI window_Release( ICoreWindow *iface )
         }
         for (i = 0; i < EVENT_COUNT; i++) ui_handler_clear( &impl->handlers[i] );
         if (impl->cursor) ICoreCursor_Release( impl->cursor );
+        if (impl->queue_controller) IUnknown_Release( impl->queue_controller );
         ICoreDispatcher_Release( impl->dispatcher );
         DeleteCriticalSection( &impl->cs );
         free( impl );
@@ -1418,6 +1421,39 @@ ICoreWindow *ui_window_get_for_current_thread(void)
     return ret;
 }
 
+/*
+ * The thread of a view's window has a DispatcherQueue on Windows (DispatcherQueue.GetForCurrentThread is not null on
+ * a CoreWindow thread): the Store takes the view's thread queue in OnLaunched and ends itself without one. The view's
+ * window gives its thread a queue unless the thread has one already; the queue runs from the thread's messages, which
+ * the window's dispatcher pumps. Returns the controller, kept with the window, or NULL.
+ */
+static IUnknown *create_thread_queue(void)
+{
+    HRESULT (WINAPI *pGetDispatcherQueueForCurrentThread)( IUnknown ** );
+    HRESULT (WINAPI *pCreateDispatcherQueueController)( DispatcherQueueOptions, IUnknown ** );
+    DispatcherQueueOptions options = { sizeof(options), DQTYPE_THREAD_CURRENT, DQTAT_COM_NONE };
+    IUnknown *queue = NULL, *controller = NULL;
+    HMODULE module;
+    HRESULT hr;
+
+    if (!(module = LoadLibraryW( L"coremessaging.dll" ))) return NULL;
+    pGetDispatcherQueueForCurrentThread = (void *)GetProcAddress( module, "GetDispatcherQueueForCurrentThread" );
+    pCreateDispatcherQueueController = (void *)GetProcAddress( module, "CreateDispatcherQueueController" );
+    if (pGetDispatcherQueueForCurrentThread && SUCCEEDED(pGetDispatcherQueueForCurrentThread( &queue )) && queue)
+    {
+        IUnknown_Release( queue );
+        TRACE( "thread %04lx has a queue already\n", GetCurrentThreadId() );
+    }
+    else if (pCreateDispatcherQueueController)
+    {
+        hr = pCreateDispatcherQueueController( options, &controller );
+        TRACE( "thread %04lx: queue controller %p, hr %#lx\n", GetCurrentThreadId(), controller, hr );
+        if (FAILED(hr)) controller = NULL;
+    }
+    /* coremessaging stays loaded: the queue belongs to it */
+    return controller;
+}
+
 /* a new window of the calling thread, which becomes the thread of the window and of its dispatcher; a thread has
  * one window */
 static HRESULT window_create( BOOL island, ICoreWindow **out )
@@ -1451,6 +1487,7 @@ static HRESULT window_create( BOOL island, ICoreWindow **out )
         free( window );
         return hr;
     }
+    if (!island) window->queue_controller = create_thread_queue();
     window->attached = TRUE;
     EnterCriticalSection( &windows_cs );
     list_add_tail( &windows, &window->entry );
