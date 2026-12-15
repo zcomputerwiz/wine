@@ -38,6 +38,7 @@
 #define WIDL_using_Windows_Storage_Streams
 #define WIDL_using_Windows_Storage_FileProperties
 #define WIDL_using_Windows_Storage_AccessCache
+#define WIDL_using_Windows_Storage_Search
 #include "windows.storage.h"
 #include "windows.storage.streams.h"
 #include "windows.storage.fileproperties.h"
@@ -45,6 +46,10 @@
 #include "robuffer.h"
 #include "async_private.h"
 #include "storage_private.h"
+
+#ifndef UINT32_MAX
+#define UINT32_MAX 0xffffffffu
+#endif
 
 HRESULT async_operation_buffer_uint32_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
         IAsyncOperationWithProgress_IBuffer_UINT32 **out );
@@ -81,7 +86,25 @@ HRESULT async_operation_input_stream_create( IUnknown *invoker, IUnknown *param,
         IAsyncOperation_IInputStream **out );
 HRESULT async_operation_transaction_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
         IAsyncOperation_StorageStreamTransaction **out );
+HRESULT async_operation_uint32_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
+        IAsyncOperation_UINT32 **out );
+HRESULT async_operation_indexed_state_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
+        IAsyncOperation_IndexedState **out );
+HRESULT async_operation_thumbnail_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
+        IAsyncOperation_StorageItemThumbnail **out );
 HRESULT async_action_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback, IAsyncAction **out );
+
+/* thumbnail.c */
+HRESULT thumbnail_options_check( INT32 mode, UINT32 size, UINT32 options );
+HRESULT thumbnail_create( const WCHAR *path, BOOL folder, INT32 mode, UINT32 size, UINT32 options, IUnknown **out );
+
+/* query.c: Windows.Storage.Search. kind: 0 items, 1 files, 2 folders (as enum item_kind of folder.c) */
+extern IActivationFactory *query_options_factory;
+HRESULT query_options_create_file( CommonFileQuery query, IIterable_HSTRING *file_types, IQueryOptions **out );
+HRESULT query_options_create_folder( CommonFolderQuery query, IQueryOptions **out );
+boolean query_options_supported( IQueryOptions *options );
+HRESULT query_result_create( IStorageFolder *folder, IQueryOptions *options, UINT32 kind, void **out );
+HRESULT query_indexed_state_async( IAsyncOperation_IndexedState **operation );
 
 /* filestream.c */
 HRESULT file_stream_create( const WCHAR *path, BOOL writable, DWORD sharing, const WCHAR *content_type,
@@ -127,6 +150,7 @@ HRESULT storage_item_get_path( void *item, WCHAR **path );
 /* the item at an absolute path, as an IAsyncOperation of IStorageItem (kind 0), StorageFile (1) or StorageFolder (2) */
 HRESULT storage_item_from_path_async( const WCHAR *path, UINT32 kind, void **operation );
 HRESULT storage_folder_from_path( const WCHAR *path, IStorageFolder **folder );
+HRESULT storage_items_view( WCHAR **paths, const BOOL *folders, UINT32 count, UINT32 kind, void **view );
 HRESULT async_operation_access_status_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
         IAsyncOperation_KnownFoldersAccessStatus **out );
 extern IActivationFactory *known_folders_factory;

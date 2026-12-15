@@ -807,6 +807,28 @@ DEFINE_IASYNCOPERATION( IAsyncOperation_boolean, IAsyncOperationCompletedHandler
         "Boolean", async_boolean, boolean, VT_UI1, bVal,
         async_operation_boolean_create )
 
+struct async_uint32
+{
+    IAsyncOperation_UINT32 IAsyncOperation_UINT32_iface;
+    IAsyncInfoImpl *IAsyncInfoImpl_inner;
+    LONG ref;
+};
+
+DEFINE_IASYNCOPERATION( IAsyncOperation_UINT32, IAsyncOperationCompletedHandler_UINT32,
+        "UInt32", async_uint32, UINT32, VT_UI4, ulVal,
+        async_operation_uint32_create )
+
+struct async_indexed_state
+{
+    IAsyncOperation_IndexedState IAsyncOperation_IndexedState_iface;
+    IAsyncInfoImpl *IAsyncInfoImpl_inner;
+    LONG ref;
+};
+
+DEFINE_IASYNCOPERATION( IAsyncOperation_IndexedState, IAsyncOperationCompletedHandler_IndexedState,
+        "Windows.Storage.Search.IndexedState", async_indexed_state, IndexedState, VT_UI4, ulVal,
+        async_operation_indexed_state_create )
+
 struct async_random_access_stream
 {
     IAsyncOperation_IRandomAccessStream IAsyncOperation_IRandomAccessStream_iface;
@@ -830,6 +852,17 @@ DEFINE_IASYNCOPERATION( IAsyncOperation_IRandomAccessStreamWithContentType,
         "Windows.Storage.Streams.IRandomAccessStreamWithContentType", async_typed_stream,
         IRandomAccessStreamWithContentType *, VT_UNKNOWN, punkVal,
         async_operation_typed_stream_create )
+
+struct async_thumbnail
+{
+    IAsyncOperation_StorageItemThumbnail IAsyncOperation_StorageItemThumbnail_iface;
+    IAsyncInfoImpl *IAsyncInfoImpl_inner;
+    LONG ref;
+};
+
+DEFINE_IASYNCOPERATION( IAsyncOperation_StorageItemThumbnail, IAsyncOperationCompletedHandler_StorageItemThumbnail,
+        "Windows.Storage.FileProperties.StorageItemThumbnail", async_thumbnail, IRandomAccessStreamWithContentType *,
+        VT_UNKNOWN, punkVal, async_operation_thumbnail_create )
 
 struct async_input_stream
 {

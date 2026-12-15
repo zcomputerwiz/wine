@@ -1,6 +1,6 @@
 MODULE  = windows.storage.applicationdata.dll
 IMPORTS = combase advapi32
-DELAYIMPORTS = shell32
+DELAYIMPORTS = shell32 shlwapi xmllite
 
 SOURCES = \
 	appdatapaths.c \

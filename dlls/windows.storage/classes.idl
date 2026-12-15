@@ -42,6 +42,10 @@ namespace Windows.Storage {
     runtimeclass StorageFolder;
 }
 
+namespace Windows.Storage.Search {
+    runtimeclass QueryOptions;
+}
+
 namespace Windows.Storage.Streams {
     runtimeclass RandomAccessStreamReference;
     runtimeclass InMemoryRandomAccessStream;
