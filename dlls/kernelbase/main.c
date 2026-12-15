@@ -107,15 +107,70 @@ LONG WINAPI AppPolicyGetProcessTerminationMethod(HANDLE token, AppPolicyProcessT
     return ERROR_SUCCESS;
 }
 
+/* Whether a token belongs to a Universal Windows application: it has a package context (the server's, see
+ * TokenWinePackage) whose application has an entry point of its own, as a UWP application's manifest gives it. A
+ * full-trust process of a package (the server gives its context the entry point Windows.FullTrustApplication), a
+ * partial-trust Win32 application and a program without a package are classic desktop programs, as on Windows. The
+ * pseudo handles of the current process's and thread's tokens stand for the process: the policy is the process's. */
+static BOOL is_universal_app_token( HANDLE token )
+{
+    static const WCHAR full_trust[] = L"Windows.FullTrustApplication";
+    static const WCHAR partial_trust[] = L"Windows.PartialTrustApplication";
+    WINE_TOKEN_PACKAGE_INFORMATION *info = NULL;
+    HANDLE process_token = NULL;
+    const WCHAR *entry;
+    ULONG size = 0, len;
+    NTSTATUS status;
+    BOOL ret = FALSE;
+
+    static LONG current = -1;   /* the answer for the current process: its package context never changes */
+
+    if (token == GetCurrentProcessToken() || token == GetCurrentThreadToken() ||
+        token == GetCurrentThreadEffectiveToken())
+    {
+        if (ReadAcquire( &current ) >= 0) return current;
+        if (NtOpenProcessToken( GetCurrentProcess(), TOKEN_QUERY, &process_token )) return FALSE;
+        token = process_token;
+    }
+
+    status = NtQueryInformationToken( token, TokenWinePackage, NULL, 0, &size );
+    while (status == STATUS_BUFFER_TOO_SMALL)
+    {
+        HeapFree( GetProcessHeap(), 0, info );
+        if (!(info = HeapAlloc( GetProcessHeap(), 0, size ))) break;
+        status = NtQueryInformationToken( token, TokenWinePackage, info, size, &size );
+    }
+    if (!status && info && info->entry_point_len)
+    {
+        entry = info->data + (info->full_name_len + info->family_name_len + info->app_id_len + info->root_len +
+                              info->executable_len) / sizeof(WCHAR);
+        len = info->entry_point_len / sizeof(WCHAR);
+        ret = !(len == ARRAY_SIZE(full_trust) - 1 && !wcsnicmp( entry, full_trust, len )) &&
+              !(len == ARRAY_SIZE(partial_trust) - 1 && !wcsnicmp( entry, partial_trust, len ));
+    }
+    HeapFree( GetProcessHeap(), 0, info );
+    if (process_token)
+    {
+        /* a failed query (no memory) is not remembered */
+        if (!status || status == STATUS_NOT_FOUND) WriteRelease( &current, ret );
+        NtClose( process_token );
+    }
+    return ret;
+}
+
 /***********************************************************************
  *          AppPolicyGetThreadInitializationType (KERNELBASE.@)
+ *
+ * A Universal Windows application's threads start with the Windows Runtime initialized (the C runtime's thread
+ * start reads this); other programs' threads start with nothing initialized.
  */
 LONG WINAPI AppPolicyGetThreadInitializationType(HANDLE token, AppPolicyThreadInitializationType *policy)
 {
-    FIXME("%p, %p\n", token, policy);
+    TRACE("%p, %p\n", token, policy);
 
     if(policy)
-        *policy = AppPolicyThreadInitializationType_None;
+        *policy = is_universal_app_token( token ) ? AppPolicyThreadInitializationType_InitializeWinRT
+                                                  : AppPolicyThreadInitializationType_None;
 
     return ERROR_SUCCESS;
 }
@@ -135,16 +190,18 @@ LONG WINAPI AppPolicyGetShowDeveloperDiagnostic(HANDLE token, AppPolicyShowDevel
 
 /***********************************************************************
  *          AppPolicyGetWindowingModel (KERNELBASE.@)
+ *
+ * Universal for a Universal Windows application (a CoreWindow application), classic desktop for the others. An
+ * application that sees the classic desktop model takes itself for a desktop program: the Store then acts as its own
+ * desktop extension and opens the extension's app service before it starts.
  */
 LONG WINAPI AppPolicyGetWindowingModel(HANDLE token, AppPolicyWindowingModel *policy)
 {
-    static int once;
-
-    if(!once++)
-        FIXME("%p, %p\n", token, policy);
+    TRACE("%p, %p\n", token, policy);
 
     if(policy)
-        *policy = AppPolicyWindowingModel_ClassicDesktop;
+        *policy = is_universal_app_token( token ) ? AppPolicyWindowingModel_Universal
+                                                  : AppPolicyWindowingModel_ClassicDesktop;
 
     return ERROR_SUCCESS;
 }
