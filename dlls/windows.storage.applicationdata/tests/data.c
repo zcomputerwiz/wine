@@ -122,6 +122,159 @@ static void test_ApplicationDataCompositeValue(void)
     IMap_HSTRING_IInspectable_Release( map );
 }
 
+struct map_changed_handler
+{
+    IMapChangedEventHandler_HSTRING_IInspectable IMapChangedEventHandler_HSTRING_IInspectable_iface;
+    LONG ref;
+    void *sender;
+    unsigned int invoked, args_not_null, other_sender, other_thread;
+    DWORD thread;
+};
+
+static inline struct map_changed_handler *impl_from_IMapChangedEventHandler( IMapChangedEventHandler_HSTRING_IInspectable *iface )
+{
+    return CONTAINING_RECORD( iface, struct map_changed_handler, IMapChangedEventHandler_HSTRING_IInspectable_iface );
+}
+
+static HRESULT WINAPI map_changed_handler_QueryInterface( IMapChangedEventHandler_HSTRING_IInspectable *iface, REFIID iid, void **out )
+{
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
+        IsEqualGUID( iid, &IID_IMapChangedEventHandler_HSTRING_IInspectable ))
+    {
+        IMapChangedEventHandler_HSTRING_IInspectable_AddRef( (*out = iface) );
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI map_changed_handler_AddRef( IMapChangedEventHandler_HSTRING_IInspectable *iface )
+{
+    return InterlockedIncrement( &impl_from_IMapChangedEventHandler( iface )->ref );
+}
+
+static ULONG WINAPI map_changed_handler_Release( IMapChangedEventHandler_HSTRING_IInspectable *iface )
+{
+    return InterlockedDecrement( &impl_from_IMapChangedEventHandler( iface )->ref );
+}
+
+static HRESULT WINAPI map_changed_handler_Invoke( IMapChangedEventHandler_HSTRING_IInspectable *iface,
+        IObservableMap_HSTRING_IInspectable *sender, IMapChangedEventArgs_HSTRING *args )
+{
+    struct map_changed_handler *impl = impl_from_IMapChangedEventHandler( iface );
+
+    impl->invoked++;
+    if (args) impl->args_not_null++;
+    if ((void *)sender != impl->sender) impl->other_sender++;
+    if (GetCurrentThreadId() != impl->thread) impl->other_thread++;
+    return S_OK;
+}
+
+static const IMapChangedEventHandler_HSTRING_IInspectableVtbl map_changed_handler_vtbl =
+{
+    map_changed_handler_QueryInterface,
+    map_changed_handler_AddRef,
+    map_changed_handler_Release,
+    map_changed_handler_Invoke,
+};
+
+static IInspectable *create_int32( INT32 value )
+{
+    static const WCHAR *name = L"Windows.Foundation.PropertyValue";
+    IPropertyValueStatics *statics;
+    IInspectable *result = NULL;
+    HSTRING str;
+    HRESULT hr;
+
+    WindowsCreateString( name, wcslen( name ), &str );
+    hr = RoGetActivationFactory( str, &IID_IPropertyValueStatics, (void **)&statics );
+    WindowsDeleteString( str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (hr != S_OK) return NULL;
+    hr = IPropertyValueStatics_CreateInt32( statics, value, &result );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IPropertyValueStatics_Release( statics );
+    return result;
+}
+
+/* MapChanged of a composite value: raised at once on the caller's thread with null arguments, once per change, and
+ * Clear once per entry and once more (Windows 11, x64 and x86, tests/uwp/u1_1 mode appdata) */
+static void test_composite_MapChanged(void)
+{
+    static const WCHAR *class_name = L"Windows.Storage.ApplicationDataCompositeValue";
+    struct map_changed_handler handler = {{&map_changed_handler_vtbl}, 1};
+    IObservableMap_HSTRING_IInspectable *observable;
+    IMap_HSTRING_IInspectable *map;
+    EventRegistrationToken token;
+    IInspectable *inspectable, *one, *two;
+    boolean replaced;
+    HSTRING str, x, y;
+    HRESULT hr;
+
+    hr = WindowsCreateString( class_name, wcslen( class_name ), &str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = RoActivateInstance( str, &inspectable );
+    WindowsDeleteString( str );
+    ok( hr == S_OK || broken( hr == REGDB_E_CLASSNOTREG ), "got hr %#lx.\n", hr );
+    if (hr != S_OK) return;
+    hr = IInspectable_QueryInterface( inspectable, &IID_IMap_HSTRING_IInspectable, (void **)&map );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInspectable_QueryInterface( inspectable, &IID_IObservableMap_HSTRING_IInspectable, (void **)&observable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IInspectable_Release( inspectable );
+    if (!(one = create_int32( 1 )) || !(two = create_int32( 2 ))) return;
+
+    hr = IObservableMap_HSTRING_IInspectable_add_MapChanged( observable, NULL, &token );
+    ok( hr == E_POINTER, "got hr %#lx.\n", hr );
+    handler.sender = observable;
+    handler.thread = GetCurrentThreadId();
+    hr = IObservableMap_HSTRING_IInspectable_add_MapChanged( observable, &handler.IMapChangedEventHandler_HSTRING_IInspectable_iface, &token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( handler.ref > 1, "the handler was not referenced.\n" );
+
+    WindowsCreateString( L"x", 1, &x );
+    WindowsCreateString( L"y", 1, &y );
+    hr = IMap_HSTRING_IInspectable_Insert( map, x, one, &replaced );
+    ok( hr == S_OK && !replaced, "got hr %#lx, replaced %d.\n", hr, replaced );
+    ok( handler.invoked == 1, "insert: invoked %u times.\n", handler.invoked );
+    hr = IMap_HSTRING_IInspectable_Insert( map, x, two, &replaced );
+    ok( hr == S_OK && replaced, "got hr %#lx, replaced %d.\n", hr, replaced );
+    ok( handler.invoked == 2, "replace: invoked %u times.\n", handler.invoked );
+    hr = IMap_HSTRING_IInspectable_Remove( map, x );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( handler.invoked == 3, "remove: invoked %u times.\n", handler.invoked );
+    hr = IMap_HSTRING_IInspectable_Remove( map, x );
+    ok( hr == E_BOUNDS, "got hr %#lx.\n", hr );
+    ok( handler.invoked == 3, "remove of a missing key: invoked %u times.\n", handler.invoked );
+
+    IMap_HSTRING_IInspectable_Insert( map, x, one, &replaced );
+    IMap_HSTRING_IInspectable_Insert( map, y, two, &replaced );
+    handler.invoked = 0;
+    hr = IMap_HSTRING_IInspectable_Clear( map );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( handler.invoked == 3, "clear of 2: invoked %u times.\n", handler.invoked );
+    handler.invoked = 0;
+    IMap_HSTRING_IInspectable_Clear( map );
+    ok( handler.invoked == 1, "clear of 0: invoked %u times.\n", handler.invoked );
+    ok( !handler.args_not_null, "%u events had arguments.\n", handler.args_not_null );
+    ok( !handler.other_sender, "%u events had another sender.\n", handler.other_sender );
+    ok( !handler.other_thread, "%u events came on another thread.\n", handler.other_thread );
+
+    hr = IObservableMap_HSTRING_IInspectable_remove_MapChanged( observable, token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( handler.ref == 1, "got ref %ld.\n", handler.ref );
+    handler.invoked = 0;
+    IMap_HSTRING_IInspectable_Insert( map, x, one, &replaced );
+    ok( !handler.invoked, "after removal: invoked %u times.\n", handler.invoked );
+
+    WindowsDeleteString( x );
+    WindowsDeleteString( y );
+    IInspectable_Release( one );
+    IInspectable_Release( two );
+    IObservableMap_HSTRING_IInspectable_Release( observable );
+    IMap_HSTRING_IInspectable_Release( map );
+}
+
 static void check_known_folder( const char *name, HSTRING value, REFKNOWNFOLDERID id )
 {
     WCHAR *path = NULL;
@@ -207,6 +360,7 @@ START_TEST(data)
     test_ApplicationDataStatics();
     test_AppDataPaths();
     test_ApplicationDataCompositeValue();
+    test_composite_MapChanged();
 
     RoUninitialize();
 }

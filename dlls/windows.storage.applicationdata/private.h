@@ -46,6 +46,7 @@ extern IActivationFactory *composite_value_factory;
 typedef HRESULT (*property_set_callback)( void *context, IPropertySet *set );
 typedef void (*property_set_enum_callback)( void *context, const WCHAR *key, IInspectable *value );
 extern HRESULT property_set_create( const WCHAR *class_name, property_set_callback callback, void *context, IPropertySet **out );
+extern HRESULT property_set_create_view( IPropertySet *set, IPropertySet **out );
 extern HRESULT property_set_load( IPropertySet *set, HSTRING key, IInspectable *value );
 extern void property_set_enum( IPropertySet *set, property_set_enum_callback enumerate, void *context );
 
