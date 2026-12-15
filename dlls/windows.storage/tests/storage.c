@@ -1999,6 +1999,32 @@ static void test_StorageQueries(void)
 
         IStorageQueryResultBase_Release( base );
         IStorageItemQueryResult_Release( items );
+
+        /* a result released while ContentsChanged still has a handler releases it and raises the event no more */
+        hr = IStorageFolderQueryOperations_CreateFileQuery( operations, CommonFileQuery_DefaultQuery, &files );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        if (SUCCEEDED(hr))
+        {
+            IStorageFileQueryResult_QueryInterface( files, &IID_IStorageQueryResultBase, (void **)&base );
+            hr = IStorageFileQueryResult_GetFilesAsyncDefaultStartAndCount( files, &file_operation );
+            names = file_names( file_operation, &hr );
+            handler.invoked = 0;
+            handler.ref = 1;
+            handler.event = CreateEventW( NULL, FALSE, FALSE, NULL );
+            hr = IStorageQueryResultBase_add_ContentsChanged( base, &handler.iface, &token );
+            ok( hr == S_OK, "got hr %#lx.\n", hr );
+            ok( handler.ref == 2, "got handler ref %ld.\n", handler.ref );
+            IStorageQueryResultBase_Release( base );
+            IStorageFileQueryResult_Release( files );
+            Sleep( 200 );
+            ok( handler.ref == 1, "got handler ref %ld.\n", handler.ref );
+            create_test_file( path, L"g.txt", 1 );
+            WaitForSingleObject( handler.event, 2000 );
+            Sleep( 300 );
+            ok( !handler.invoked, "ContentsChanged raised %ld times after the result was released.\n", handler.invoked );
+            CloseHandle( handler.event );
+            handler.event = NULL;
+        }
     }
 
 done:

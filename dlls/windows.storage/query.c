@@ -1963,10 +1963,14 @@ struct query_result
     struct watcher *watcher;         /* while ContentsChanged has handlers */
 };
 
-/* watches the folder for ContentsChanged; it holds a reference to the result while it runs */
+/* watches the folder for ContentsChanged. It does not keep the result alive: as on Windows 11, a result released
+ * while the event still has handlers raises it no more (and releases the handlers). The result's final Release and
+ * the removal of the last handler clear the link; the thread takes a reference only while the result lives. */
 struct watcher
 {
-    struct query_result *result;
+    LONG ref;                        /* the result's link and the thread */
+    SRWLOCK lock;                    /* result */
+    struct query_result *result;     /* NULL once the result stopped watching or is gone */
     HANDLE change;
     HANDLE stop;
 };
@@ -2033,6 +2037,8 @@ static void handlers_clear( struct handlers *list )
     memset( list, 0, sizeof(*list) );
 }
 
+static void watcher_stop( struct query_result *impl );
+
 static ULONG WINAPI result_base_Release( IStorageQueryResultBase *iface )
 {
     struct query_result *impl = impl_from_IStorageQueryResultBase( iface );
@@ -2042,6 +2048,7 @@ static ULONG WINAPI result_base_Release( IStorageQueryResultBase *iface )
 
     if (!ref)
     {
+        watcher_stop( impl );
         handlers_clear( &impl->contents_changed );
         handlers_clear( &impl->options_changed );
         IQueryOptions_Release( &impl->options->IQueryOptions_iface );
@@ -2188,11 +2195,30 @@ static void handlers_raise( struct query_result *impl, struct handlers *list )
     free( copy );
 }
 
+static void watcher_release( struct watcher *watcher )
+{
+    if (InterlockedDecrement( &watcher->ref )) return;
+    FindCloseChangeNotification( watcher->change );
+    CloseHandle( watcher->stop );
+    free( watcher );
+}
+
+/* a reference to a result whose count has not reached 0 */
+static BOOL result_try_addref( struct query_result *impl )
+{
+    LONG ref;
+
+    while ((ref = ReadNoFence( &impl->ref )))
+        if (InterlockedCompareExchange( &impl->ref, ref + 1, ref ) == ref) return TRUE;
+    return FALSE;
+}
+
 /* raises ContentsChanged once for changes coming within 100 ms of each other, until it is stopped */
 static DWORD WINAPI watcher_thread( void *context )
 {
     struct watcher *watcher = context;
     HANDLE handles[2] = { watcher->stop, watcher->change };
+    struct query_result *result;
     BOOL changed = FALSE;
 
     SetThreadDescription( GetCurrentThread(), L"wine_storage_query_watcher" );
@@ -2207,17 +2233,19 @@ static DWORD WINAPI watcher_thread( void *context )
         }
         else if (ret == WAIT_TIMEOUT)
         {
-            TRACE( "folder %s changed.\n", debugstr_w( watcher->result->path ) );
             changed = FALSE;
-            handlers_raise( watcher->result, &watcher->result->contents_changed );
+            AcquireSRWLockExclusive( &watcher->lock );
+            if ((result = watcher->result) && !result_try_addref( result )) result = NULL;
+            ReleaseSRWLockExclusive( &watcher->lock );
+            if (!result) break;
+            TRACE( "folder %s changed.\n", debugstr_w( result->path ) );
+            handlers_raise( result, &result->contents_changed );
+            IStorageQueryResultBase_Release( &result->IStorageQueryResultBase_iface );
         }
         else break;
     }
 
-    FindCloseChangeNotification( watcher->change );
-    CloseHandle( watcher->stop );
-    IStorageQueryResultBase_Release( &watcher->result->IStorageQueryResultBase_iface );
-    free( watcher );
+    watcher_release( watcher );
     return 0;
 }
 
@@ -2238,18 +2266,18 @@ static void watcher_start( struct query_result *impl )
         return;
     }
     watcher->result = impl;
+    InitializeSRWLock( &watcher->lock );
+    watcher->ref = 2;
     if (!(watcher->stop = CreateEventW( NULL, TRUE, FALSE, NULL )))
     {
         FindCloseChangeNotification( watcher->change );
         free( watcher );
         return;
     }
-    IStorageQueryResultBase_AddRef( &impl->IStorageQueryResultBase_iface );
     if (!(thread = CreateThread( NULL, 0, watcher_thread, watcher, 0, NULL )))
     {
         FindCloseChangeNotification( watcher->change );
         CloseHandle( watcher->stop );
-        IStorageQueryResultBase_Release( &impl->IStorageQueryResultBase_iface );
         free( watcher );
         return;
     }
@@ -2257,14 +2285,19 @@ static void watcher_start( struct query_result *impl )
     impl->watcher = watcher;
 }
 
-/* called under the lock; the thread ends on its own, also when a handler of the event stops it */
+/* called under the lock, or from the final Release; the thread ends on its own, also when a handler of the event
+ * stops it */
 static void watcher_stop( struct query_result *impl )
 {
     struct watcher *watcher = impl->watcher;
 
     if (!watcher) return;
     impl->watcher = NULL;
+    AcquireSRWLockExclusive( &watcher->lock );
+    watcher->result = NULL;
+    ReleaseSRWLockExclusive( &watcher->lock );
     SetEvent( watcher->stop );
+    watcher_release( watcher );
 }
 
 static HRESULT WINAPI result_base_add_ContentsChanged( IStorageQueryResultBase *iface,
