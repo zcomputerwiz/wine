@@ -4069,8 +4069,17 @@ DECL_HANDLER(set_token_package)
      * that has no context. A process gets a context by being started with such a token from the executable
      * of the application (token_package_check_image), never by changing the token it runs with. */
     if (!token->primary || token->package || is_process_token( token )) set_error( STATUS_ACCESS_DENIED );
+    else if (req->flags & ~TOKEN_PACKAGE_FULLTRUST) set_error( STATUS_INVALID_PARAMETER );
+    /* a full-trust process has the identity without an AppContainer, at the user's own integrity level */
+    else if ((req->flags & TOKEN_PACKAGE_FULLTRUST) && token->app_container) set_error( STATUS_ACCESS_DENIED );
+    else if (req->aumid_len > get_req_data_size() || (req->aumid_len & 1) ||  /* the group follows WCHAR-aligned */
+             (!(req->flags & TOKEN_PACKAGE_FULLTRUST) && req->aumid_len != get_req_data_size()))
+        set_error( STATUS_INVALID_PARAMETER );
     else if (!uwp_compatibility_enabled( token_get_user_sid( token ) )) set_error( STATUS_NOT_SUPPORTED );  /* the gate is off */
-    else if ((ctx = uwp_context_from_aumid( get_req_data(), get_req_data_size() )))
+    else if ((ctx = uwp_context_from_aumid( get_req_data(), req->aumid_len,
+                                            (req->flags & TOKEN_PACKAGE_FULLTRUST) ?
+                                                (const WCHAR *)((const char *)get_req_data() + req->aumid_len) : NULL,
+                                            get_req_data_size() - req->aumid_len )))
     {
         token->package = ctx;
         token->package_pending = 1;

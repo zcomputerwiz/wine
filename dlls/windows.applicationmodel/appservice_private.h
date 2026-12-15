@@ -86,6 +86,8 @@ extern void as_end_cleanup( struct as_end *end );
 /* OPEN; returns an AppServiceConnectionStatus, and on success the end is open */
 extern UINT32 as_link_open( struct as_end *end, const WCHAR *family, UINT32 family_len, const WCHAR *name,
                             UINT32 name_len );
+/* LAUNCH (FullTrustProcessLauncher): the broker's HRESULT */
+extern HRESULT as_link_launch( const WCHAR *app, UINT32 app_len, const WCHAR *group, UINT32 group_len );
 /* send one message (a request when response is FALSE); FALSE when the end is closed or the pipe broke */
 extern BOOL as_link_send( struct as_end *end, UINT32 request_id, BOOL response, UINT32 status, const BYTE *data,
                           SIZE_T size );

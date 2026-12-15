@@ -630,8 +630,9 @@ NTSTATUS WINAPI wow64_NtSetInformationToken( UINT *args )
     void *ptr = get_ptr( &args );
     ULONG len = get_ulong( &args );
 
-    /* WCHAR string: nothing to map */
-    if (class == TokenWinePackage) return NtSetInformationToken( handle, class, ptr, len );
+    /* WCHAR strings: nothing to map */
+    if (class == TokenWinePackage || class == TokenWinePackageFullTrust)
+        return NtSetInformationToken( handle, class, ptr, len );
 
     switch (class)
     {

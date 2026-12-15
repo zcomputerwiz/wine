@@ -6119,12 +6119,16 @@ struct set_token_package_request
 {
     struct request_header __header;
     obj_handle_t   handle;
-    /* VARARG(aumid,unicode_str); */
+    unsigned int   flags;
+    data_size_t    aumid_len;
+    /* VARARG(aumid,unicode_str,aumid_len); */
+    /* VARARG(group,unicode_str); */
 };
 struct set_token_package_reply
 {
     struct reply_header __header;
 };
+#define TOKEN_PACKAGE_FULLTRUST 0x0001
 
 
 
@@ -8246,6 +8250,6 @@ union generic_reply
     struct set_user_shared_data_version_reply set_user_shared_data_version_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1016
+#define SERVER_PROTOCOL_VERSION 1017
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

@@ -81,4 +81,16 @@ typedef HRESULT (WINAPI *PFN_WexAppServiceHostEx)( WEX_APPSERVICE_INCOMING callb
  */
 typedef HRESULT (WINAPI *PFN_WexActivateForAppService)( const WCHAR *aumid, const WCHAR *arguments, HANDLE *process );
 
+/*
+ * WexActivateFullTrust (twinapi.appcore, for the app-service broker only): start the full-trust process of the
+ * application aumid for FullTrustProcessLauncher: the executable its catalog record names for the parameter group
+ * (group "" for the default; group ids are compared exactly), with the application's package identity and the
+ * caller's own token otherwise (no AppContainer), and arguments as its command line after the quoted executable
+ * (the broker's "/InvokerPRAID: AppId" and the group's parameters). E_INVALIDARG for an unknown group. On success
+ * *process (if not NULL) is a handle to wait on (SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION), or NULL.
+ * Get it with GetProcAddress( module, "WexActivateFullTrust" ).
+ */
+typedef HRESULT (WINAPI *PFN_WexActivateFullTrust)( const WCHAR *aumid, const WCHAR *group, const WCHAR *arguments,
+                                                   HANDLE *process );
+
 #endif /* __WINE_WINE_APPSERVICE_HOST_H */

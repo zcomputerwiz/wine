@@ -83,20 +83,65 @@ static int split_full_name( const char *name, size_t len, size_t *name_len, size
     return 1;
 }
 
-/* Open a regular file below a directory of the prefix; a symbolic link in the last component is refused. -1 with
- * errno set on failure: ENOENT or ENOTDIR when nothing is there, anything else (ELOOP for a link, EACCES, EINVAL for
- * a directory or another file type) when something is there that cannot be read as a file. */
+/* Open a regular file below a directory of the prefix (dir itself may be a link, as dosdevices/c: is); a symbolic
+ * link in any component below it is refused. The walk opens each directory relative to the descriptor of the one
+ * before (O_DIRECTORY | O_NOFOLLOW), never by a path string, so nothing can be swapped between a check and its use.
+ * -1 with errno set on failure: ENOENT or ENOTDIR when nothing is there, anything else (ELOOP for a link, EACCES,
+ * EINVAL for a directory or another file type, a "." or ".." component) when something is there that cannot be
+ * read as a file. */
 static int open_prefix_file( const char *dir, const char *name, struct stat *st )
 {
-    char path[sizeof(DRIVE_C_DIR) + FULL_NAME_MAX + 2 * REL_PATH_MAX + 16];
-    int fd;
+    char component[256];
+    const char *pos = name, *slash;
+    int dir_fd, fd, err;
+    struct stat link_st;
 
-    if ((unsigned int)snprintf( path, sizeof(path), "%s/%s", dir, name ) >= sizeof(path))
+    if (strlen( name ) > FULL_NAME_MAX + 2 * REL_PATH_MAX + 16)
     {
         errno = ENAMETOOLONG;
         return -1;
     }
-    if ((fd = openat( config_dir_fd, path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC )) == -1) return -1;
+    if ((dir_fd = openat( config_dir_fd, dir, O_RDONLY | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC )) == -1) return -1;
+    for (;;)
+    {
+        size_t len;
+
+        slash = strchr( pos, '/' );
+        len = slash ? (size_t)(slash - pos) : strlen( pos );
+        if (!len || len >= sizeof(component))
+        {
+            close( dir_fd );
+            errno = !len ? EINVAL : ENAMETOOLONG;
+            return -1;
+        }
+        memcpy( component, pos, len );
+        component[len] = 0;
+        if (!strcmp( component, "." ) || !strcmp( component, ".." ))
+        {
+            close( dir_fd );
+            errno = EINVAL;
+            return -1;
+        }
+        if (!slash) break;
+        fd = openat( dir_fd, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC );
+        if (fd == -1)
+        {
+            /* a link to a directory may give ENOTDIR here: it is something that is there, refused as a link */
+            err = errno;
+            if (!fstatat( dir_fd, component, &link_st, AT_SYMLINK_NOFOLLOW ) && S_ISLNK( link_st.st_mode )) err = ELOOP;
+            close( dir_fd );
+            errno = err;
+            return -1;
+        }
+        close( dir_fd );
+        dir_fd = fd;
+        pos = slash + 1;
+    }
+    fd = openat( dir_fd, component, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC );
+    err = errno;
+    close( dir_fd );
+    errno = err;
+    if (fd == -1) return -1;
     if (fstat( fd, st ) || !S_ISREG( st->st_mode ))
     {
         close( fd );
@@ -390,12 +435,27 @@ fail:
     return status;
 }
 
-struct uwp_context *uwp_context_from_aumid( const WCHAR *aumid, data_size_t len )
+/* the parameter group id of a "fulltrust" line: the text before the '=' of its fourth field, empty without one */
+static struct wex_record_field fulltrust_group( const struct wex_record_field *fields, int count )
 {
+    struct wex_record_field group = { NULL, 0 };
+
+    if (count < 4) return group;
+    group.str = fields[3].str;
+    while (group.len < fields[3].len && fields[3].str[group.len] != '=') group.len++;
+    return group;
+}
+
+struct uwp_context *uwp_context_from_aumid( const WCHAR *aumid, data_size_t len, const WCHAR *group,
+                                           data_size_t group_len )
+{
+    static const WCHAR fulltrust_entry[] = {'W','i','n','d','o','w','s','.','F','u','l','l','T','r','u','s','t',
+                                            'A','p','p','l','i','c','a','t','i','o','n'};
     char full_name[FULL_NAME_MAX + 1], exe_path[2 * REL_PATH_MAX + 2];
     const char *catalog;
     struct wex_record_field family, app_id, fields[4], app = { NULL, 0 }, exe = { NULL, 0 }, entry = { NULL, 0 }, root, root_rel,
-                            name_field;
+                            name_field, ft_exe = { NULL, 0 };
+    size_t group_count = group_len / sizeof(WCHAR);
     WCHAR name_buffer[FULL_NAME_MAX];
     const WCHAR *pos, *end;
     struct uwp_context *ctx = NULL;
@@ -414,6 +474,7 @@ struct uwp_context *uwp_context_from_aumid( const WCHAR *aumid, data_size_t len 
     app_id.str = aumid + i + 1;
     app_id.len = count - i - 1;
     if (!family.len || !wex_record_valid_app_id( &app_id )) goto invalid;
+    if (group && (group_len & 1)) goto invalid;
     for (i = 0; i < family.len; i++) if (!wex_record_name_char( family.str[i] ) && family.str[i] != '_') goto invalid;
 
     /* the user's own packages first, then those installed for every user (the machine catalog, which only an
@@ -453,6 +514,18 @@ struct uwp_context *uwp_context_from_aumid( const WCHAR *aumid, data_size_t len 
             exe = fields[2];
             if (ret == 4) entry = fields[3];
         }
+        else if (group && wex_record_is_keyword( &fields[0], "fulltrust" ))
+        {
+            /* application ids ignore case; group ids are compared exactly, as Windows does (a group id in another
+             * case is an unknown group). The record's own line names the executable, whatever the caller's
+             * casing; one default and unique group ids per application in a good record. */
+            struct wex_record_field line_group = fulltrust_group( fields, ret );
+            size_t k;
+
+            if (!wex_record_equal_field( &fields[1], &app_id ) || line_group.len != group_count) continue;
+            for (k = 0; k < group_count; k++) if (line_group.str[k] != group[k]) break;
+            if (k == group_count) ft_exe = fields[2];
+        }
         else if (wex_record_is_keyword( &fields[0], "class" ))
             classes += (fields[1].len + fields[2].len + 2) * sizeof(WCHAR);
     }
@@ -461,6 +534,22 @@ struct uwp_context *uwp_context_from_aumid( const WCHAR *aumid, data_size_t len 
         free( text );
         set_error( STATUS_NOT_FOUND );
         return NULL;
+    }
+    if (group)
+    {
+        /* the full-trust process: the application's identity (with the caller's casing of its id, as Windows
+         * gives it), bound to the full-trust executable, which lies below the package root by the same rule as
+         * an application's (a relative path without "." or ".." components, wex_record_valid_relative_path) */
+        if (!ft_exe.str)
+        {
+            free( text );
+            set_error( STATUS_INVALID_PARAMETER );   /* no such group, or no full-trust process at all */
+            return NULL;
+        }
+        app = app_id;
+        exe = ft_exe;
+        entry.str = fulltrust_entry;
+        entry.len = sizeof(fulltrust_entry) / sizeof(fulltrust_entry[0]);
     }
 
     /* the executable the application has to be started from */

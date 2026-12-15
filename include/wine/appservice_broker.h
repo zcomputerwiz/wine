@@ -58,6 +58,16 @@
  *   CLOSED     broker to the other end: the connection is gone (hdr.status an AppServiceClosedStatus). A message
  *              whose last chunk had not arrived is dropped, never decoded.
  *
+ * Full-trust processes (FullTrustProcessLauncher, phase 5):
+ *   LAUNCH     payload: an application id of the caller's own package (empty: the caller's own application), then a
+ *              parameter group id (empty: the default group; hdr.total = the application id's length in bytes). The
+ *              package always comes from the caller's token; a desktop program is refused. The broker starts the
+ *              application's full-trust executable of that group with the group's parameters as the record has them
+ *              and answers LAUNCHED (hdr.request_id the LAUNCH's) with hdr.status 0 or an HRESULT: E_ACCESSDENIED for
+ *              a caller without a package or with APPSERVICE_LAUNCHES_MAX launches in flight, 0x80070490 for an
+ *              unknown application, 0x80080204 for an application without a full-trust process, E_INVALIDARG for
+ *              an unknown group (group ids are compared exactly, application ids ignoring case).
+ *
  * The payload of a message is opaque to the broker: the ends encode a ValueSet (wine/appservice_valueset.h) and
  * check every length against the bytes they actually received.
  */
@@ -84,7 +94,14 @@ enum appservice_kind
     APPSERVICE_ACK,
     APPSERVICE_CLOSE,
     APPSERVICE_CLOSED,
+    APPSERVICE_LAUNCH,
+    APPSERVICE_LAUNCHED,
 };
+
+/* the longest parameter group id, in characters (the catalog's limit) */
+#define APPSERVICE_GROUP_MAX        255
+/* the full-trust launches one caller process may have in flight at once (LAUNCH) */
+#define APPSERVICE_LAUNCHES_MAX     4
 
 #define APPSERVICE_FLAG_FIRST       0x0001
 #define APPSERVICE_FLAG_LAST        0x0002
