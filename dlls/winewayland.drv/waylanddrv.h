@@ -382,6 +382,9 @@ struct wayland_surface
     BOOL resizing;
     struct wayland_window_config window;
     int content_width, content_height;
+    /* size of the last attached buffer: a window wider or taller than its (screen-cropped) buffer keeps content_* at
+     * the buffer's size, and that is not a missing content (wayland_surface_ensure_contents, B288) */
+    int content_buffer_width, content_buffer_height;
     BOOL has_opaque_region;
     HCURSOR hcursor;
 };

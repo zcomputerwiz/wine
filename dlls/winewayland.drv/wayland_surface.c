@@ -728,6 +728,8 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
 
     surface->content_width = 0;
     surface->content_height = 0;
+    surface->content_buffer_width = 0;
+    surface->content_buffer_height = 0;
 
     wl_display_flush(process_wayland.wl_display);
 }
@@ -790,6 +792,8 @@ void wayland_surface_attach_shm(struct wayland_surface *surface,
 
     surface->content_width = win_width;
     surface->content_height = win_height;
+    surface->content_buffer_width = shm_buffer->width;
+    surface->content_buffer_height = shm_buffer->height;
 }
 
 /**********************************************************************
@@ -1867,14 +1871,19 @@ void wayland_surface_ensure_contents(struct wayland_surface *surface)
 {
     struct wayland_shm_buffer *dummy_shm_buffer;
     HRGN damage;
-    int width, height;
+    int width, height, held_width, held_height;
     BOOL needs_contents;
 
     width = surface->window.rect.right - surface->window.rect.left;
     height = surface->window.rect.bottom - surface->window.rect.top;
+    held_width = surface->content_buffer_width ? min(width, surface->content_buffer_width) : width;
+    held_height = surface->content_buffer_height ? min(height, surface->content_buffer_height) : height;
+    /* A window larger than the virtual screen has a surface cropped to it (win32u get_surface_rect), so its buffer
+     * and content_* are smaller than the window rect for good: compare with what the buffer can hold, or every
+     * DComp Commit or client surface attach replaces the real content with a transparent dummy (B288) */
     needs_contents = surface->window.visible &&
-                     (surface->content_width != width ||
-                      surface->content_height != height);
+                     (surface->content_width != held_width ||
+                      surface->content_height != held_height);
 
     TRACE("surface=%p hwnd=%p needs_contents=%d\n",
           surface, surface->hwnd, needs_contents);
