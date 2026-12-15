@@ -587,6 +587,8 @@ BOOL WAYLAND_CreateWindowSurface(HWND hwnd, BOOL layered, const RECT *surface_re
 
     if (layered) data->layered_attribs_set = TRUE;
     *surface = wayland_window_surface_create(data->hwnd, surface_rect, layered, dwm_alpha);
+    data->surface_width = surface_rect->right - surface_rect->left;
+    data->surface_height = surface_rect->bottom - surface_rect->top;
 
     wayland_win_data_release(data);
     return TRUE;
