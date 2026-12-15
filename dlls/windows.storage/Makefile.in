@@ -11,6 +11,7 @@ SOURCES = \
 	folder.c \
 	knownfolders.c \
 	main.c \
+	query.c \
 	storage_private.idl \
 	streams.c \
 	vector.c

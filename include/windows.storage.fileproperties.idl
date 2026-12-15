@@ -31,6 +31,9 @@ import "windows.storage.streams.idl";
 
 namespace Windows.Storage.FileProperties {
     typedef enum PhotoOrientation PhotoOrientation;
+    typedef enum PropertyPrefetchOptions PropertyPrefetchOptions;
+    typedef enum ThumbnailMode ThumbnailMode;
+    typedef enum ThumbnailOptions ThumbnailOptions;
     typedef enum VideoOrientation VideoOrientation;
 
     interface IBasicProperties;
@@ -79,6 +82,45 @@ namespace Windows.Storage.FileProperties {
         Rotate270      = 6,
         Transverse     = 7,
         Rotate90       = 8
+    };
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        flags
+    ]
+    enum PropertyPrefetchOptions
+    {
+        None               = 0x0,
+        MusicProperties    = 0x1,
+        VideoProperties    = 0x2,
+        ImageProperties    = 0x4,
+        DocumentProperties = 0x8,
+        BasicProperties    = 0x10
+    };
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0)
+    ]
+    enum ThumbnailMode
+    {
+        PicturesView  = 0,
+        VideosView    = 1,
+        MusicView     = 2,
+        DocumentsView = 3,
+        ListView      = 4,
+        SingleItem    = 5
+    };
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        flags
+    ]
+    enum ThumbnailOptions
+    {
+        None               = 0x0,
+        ReturnOnlyIfCached = 0x1,
+        ResizeThumbnail    = 0x2,
+        UseCurrentScale    = 0x4
     };
 
     [

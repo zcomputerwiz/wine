@@ -31,6 +31,7 @@
 #include "windows.foundation.h"
 #define WIDL_using_Windows_Storage
 #define WIDL_using_Windows_Storage_Streams
+#define WIDL_using_Windows_Storage_Search
 #include "windows.storage.h"
 #include "windows.storage.streams.h"
 #define WIDL_using_Windows_Storage_AccessCache
@@ -1435,6 +1436,579 @@ done:
     RemoveDirectoryW( path );
 }
 
+/* waits for an operation through IAsyncInfo; FALSE if it did not complete */
+static BOOL wait_async( void *operation )
+{
+    AsyncStatus status = Started;
+    IAsyncInfo *info;
+    DWORD start = GetTickCount();
+
+    if (FAILED(IInspectable_QueryInterface( (IInspectable *)operation, &IID_IAsyncInfo, (void **)&info ))) return FALSE;
+    while (SUCCEEDED(IAsyncInfo_get_Status( info, &status )) && status == Started && GetTickCount() - start < 10000)
+        Sleep( 10 );
+    IAsyncInfo_Release( info );
+    return status == Completed;
+}
+
+static void append_name( WCHAR *out, IInspectable *object )
+{
+    IStorageItem *item;
+    HSTRING name;
+
+    if (FAILED(IInspectable_QueryInterface( object, &IID_IStorageItem, (void **)&item ))) return;
+    if (SUCCEEDED(IStorageItem_get_Name( item, &name )))
+    {
+        if (*out) wcscat( out, L"," );
+        wcscat( out, WindowsGetStringRawBuffer( name, NULL ) );
+        WindowsDeleteString( name );
+    }
+    IStorageItem_Release( item );
+}
+
+/* the names of a query's results, joined by commas; the operation is released */
+static const WCHAR *file_names( IAsyncOperation_IVectorView_StorageFile *operation, HRESULT *hr )
+{
+    static WCHAR out[512];
+    IVectorView_StorageFile *view;
+    IStorageFile *file;
+    UINT32 size = 0, i;
+
+    out[0] = 0;
+    wait_async( operation );
+    *hr = IAsyncOperation_IVectorView_StorageFile_GetResults( operation, &view );
+    IAsyncOperation_IVectorView_StorageFile_Release( operation );
+    if (FAILED(*hr)) return out;
+    IVectorView_StorageFile_get_Size( view, &size );
+    for (i = 0; i < size; i++)
+    {
+        if (FAILED(IVectorView_StorageFile_GetAt( view, i, &file ))) continue;
+        append_name( out, (IInspectable *)file );
+        IStorageFile_Release( file );
+    }
+    IVectorView_StorageFile_Release( view );
+    return out;
+}
+
+static const WCHAR *folder_names( IAsyncOperation_IVectorView_StorageFolder *operation, HRESULT *hr )
+{
+    static WCHAR out[512];
+    IVectorView_StorageFolder *view;
+    IStorageFolder *folder;
+    UINT32 size = 0, i;
+
+    out[0] = 0;
+    wait_async( operation );
+    *hr = IAsyncOperation_IVectorView_StorageFolder_GetResults( operation, &view );
+    IAsyncOperation_IVectorView_StorageFolder_Release( operation );
+    if (FAILED(*hr)) return out;
+    IVectorView_StorageFolder_get_Size( view, &size );
+    for (i = 0; i < size; i++)
+    {
+        if (FAILED(IVectorView_StorageFolder_GetAt( view, i, &folder ))) continue;
+        append_name( out, (IInspectable *)folder );
+        IStorageFolder_Release( folder );
+    }
+    IVectorView_StorageFolder_Release( view );
+    return out;
+}
+
+static const WCHAR *item_names( IAsyncOperation_IVectorView_IStorageItem *operation, HRESULT *hr )
+{
+    static WCHAR out[512];
+    IVectorView_IStorageItem *view;
+    IStorageItem *item;
+    UINT32 size = 0, i;
+
+    out[0] = 0;
+    wait_async( operation );
+    *hr = IAsyncOperation_IVectorView_IStorageItem_GetResults( operation, &view );
+    IAsyncOperation_IVectorView_IStorageItem_Release( operation );
+    if (FAILED(*hr)) return out;
+    IVectorView_IStorageItem_get_Size( view, &size );
+    for (i = 0; i < size; i++)
+    {
+        if (FAILED(IVectorView_IStorageItem_GetAt( view, i, &item ))) continue;
+        append_name( out, (IInspectable *)item );
+        IStorageItem_Release( item );
+    }
+    IVectorView_IStorageItem_Release( view );
+    return out;
+}
+
+static UINT32 uint32_result( IAsyncOperation_UINT32 *operation, HRESULT *hr )
+{
+    UINT32 value = 0xdeadbeef;
+
+    wait_async( operation );
+    *hr = IAsyncOperation_UINT32_GetResults( operation, &value );
+    IAsyncOperation_UINT32_Release( operation );
+    return value;
+}
+
+struct query_handler
+{
+    ITypedEventHandler_IStorageQueryResultBase_IInspectable iface;
+    LONG ref;
+    LONG invoked;
+    HANDLE event;
+};
+
+static HRESULT WINAPI query_handler_QueryInterface( ITypedEventHandler_IStorageQueryResultBase_IInspectable *iface,
+                                                    REFIID iid, void **out )
+{
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
+        IsEqualGUID( iid, &IID_ITypedEventHandler_IStorageQueryResultBase_IInspectable ))
+    {
+        ITypedEventHandler_IStorageQueryResultBase_IInspectable_AddRef( (*out = iface) );
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI query_handler_AddRef( ITypedEventHandler_IStorageQueryResultBase_IInspectable *iface )
+{
+    return InterlockedIncrement( &CONTAINING_RECORD( iface, struct query_handler, iface )->ref );
+}
+
+static ULONG WINAPI query_handler_Release( ITypedEventHandler_IStorageQueryResultBase_IInspectable *iface )
+{
+    return InterlockedDecrement( &CONTAINING_RECORD( iface, struct query_handler, iface )->ref );
+}
+
+static HRESULT WINAPI query_handler_Invoke( ITypedEventHandler_IStorageQueryResultBase_IInspectable *iface,
+                                           IStorageQueryResultBase *sender, IInspectable *args )
+{
+    struct query_handler *impl = CONTAINING_RECORD( iface, struct query_handler, iface );
+
+    ok( !!sender, "no sender.\n" );
+    InterlockedIncrement( &impl->invoked );
+    if (impl->event) SetEvent( impl->event );
+    return S_OK;
+}
+
+static const ITypedEventHandler_IStorageQueryResultBase_IInspectableVtbl query_handler_vtbl =
+{
+    query_handler_QueryInterface,
+    query_handler_AddRef,
+    query_handler_Release,
+    query_handler_Invoke,
+};
+
+static void create_test_file( const WCHAR *folder, const WCHAR *name, DWORD size )
+{
+    static const char data[] = "0123456789abcdef";
+    WCHAR path[MAX_PATH];
+    HANDLE handle;
+    DWORD written;
+
+    swprintf( path, ARRAY_SIZE(path), L"%s\\%s", folder, name );
+    handle = CreateFileW( path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL );
+    ok( handle != INVALID_HANDLE_VALUE, "CreateFileW %s failed, error %lu.\n", debugstr_w( path ), GetLastError() );
+    if (size) WriteFile( handle, data, size, &written, NULL );
+    CloseHandle( handle );
+}
+
+static void remove_tree( const WCHAR *path )
+{
+    WIN32_FIND_DATAW data;
+    WCHAR pattern[MAX_PATH], child[MAX_PATH];
+    HANDLE find;
+
+    swprintf( pattern, ARRAY_SIZE(pattern), L"%s\\*", path );
+    if ((find = FindFirstFileW( pattern, &data )) != INVALID_HANDLE_VALUE)
+    {
+        do
+        {
+            if (!wcscmp( data.cFileName, L"." ) || !wcscmp( data.cFileName, L".." )) continue;
+            swprintf( child, ARRAY_SIZE(child), L"%s\\%s", path, data.cFileName );
+            if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) remove_tree( child );
+            else DeleteFileW( child );
+        } while (FindNextFileW( find, &data ));
+        FindClose( find );
+    }
+    RemoveDirectoryW( path );
+}
+
+static void set_single_sort( IQueryOptions *options, const WCHAR *name, boolean ascending )
+{
+    IVector_SortEntry *sort;
+    SortEntry entry;
+    HRESULT hr;
+
+    hr = IQueryOptions_get_SortOrder( options, &sort );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IVector_SortEntry_Clear( sort );
+    WindowsCreateString( name, wcslen( name ), &entry.PropertyName );
+    entry.AscendingOrder = ascending;
+    hr = IVector_SortEntry_Append( sort, entry );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsDeleteString( entry.PropertyName );
+    IVector_SortEntry_Release( sort );
+}
+
+/* Windows.Storage.Search on a folder that is not indexed, as Windows 11 answered for the same tree */
+static void test_StorageQueries(void)
+{
+    IStorageFolderQueryOperations *operations = NULL;
+    IStorageQueryResultBase *base;
+    IStorageFileQueryResult *files;
+    IStorageItemQueryResult *items;
+    IQueryOptionsFactory *options_factory = NULL;
+    IAsyncOperation_IndexedState *state_operation;
+    IAsyncOperation_UINT32 *count_operation;
+    IPropertyValueStatics *values = NULL;
+    IActivationFactory *factory = NULL, *value_factory;
+    IQueryOptions *options, *current, *current2;
+    IVector_HSTRING *types;
+    IVector_SortEntry *sort;
+    IStorageItem *folder = NULL;
+    IInspectable *object;
+    struct query_handler handler = {{&query_handler_vtbl}, 1};
+    EventRegistrationToken token;
+    WCHAR path[MAX_PATH], child[MAX_PATH];
+    const WCHAR *names;
+    IndexedState state;
+    SortEntry entry;
+    boolean supported;
+    FolderDepth depth;
+    IndexerOption indexer;
+    HSTRING str;
+    UINT32 size, value;
+    HRESULT hr;
+
+    if (is_packaged())
+    {
+        skip( "packaged process.\n" );
+        return;
+    }
+    if (FAILED(get_activation_factory( L"Windows.Storage.Search.QueryOptions", &factory ))) return;
+    if (!create_temp_dir( L"sq", path ))
+    {
+        skip( "no temporary directory.\n" );
+        IActivationFactory_Release( factory );
+        return;
+    }
+    create_test_file( path, L"b.txt", 0 );
+    create_test_file( path, L"a.txt", 12 );
+    create_test_file( path, L"C.log", 2 );
+    swprintf( child, ARRAY_SIZE(child), L"%s\\sub", path );
+    CreateDirectoryW( child, NULL );
+    create_test_file( child, L"d.txt", 1 );
+    create_test_file( child, L"e.log", 1 );
+    swprintf( child, ARRAY_SIZE(child), L"%s\\sub\\inner", path );
+    CreateDirectoryW( child, NULL );
+    swprintf( child, ARRAY_SIZE(child), L"%s\\empty", path );
+    CreateDirectoryW( child, NULL );
+
+    /* QueryOptions */
+    hr = IActivationFactory_QueryInterface( factory, &IID_IQueryOptionsFactory, (void **)&options_factory );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IActivationFactory_ActivateInstance( factory, &object );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInspectable_QueryInterface( object, &IID_IQueryOptions, (void **)&options );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IInspectable_Release( object );
+    check_interface( options, &IID_IQueryOptionsWithProviderFilter, FALSE );
+    IQueryOptions_get_FolderDepth( options, &depth );
+    IQueryOptions_get_IndexerOption( options, &indexer );
+    ok( depth == FolderDepth_Shallow && indexer == IndexerOption_DoNotUseIndexer, "got depth %d, indexer %d.\n", depth, indexer );
+    hr = IQueryOptions_get_SortOrder( options, &sort );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    size = 0;
+    IVector_SortEntry_get_Size( sort, &size );
+    ok( size == 1, "got %u sort entries.\n", size );
+    hr = IVector_SortEntry_GetAt( sort, 0, &entry );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (hr == S_OK)
+    {
+        ok( hstring_equals( entry.PropertyName, L"System.ItemNameDisplay" ) && entry.AscendingOrder, "wrong sort entry.\n" );
+        WindowsDeleteString( entry.PropertyName );
+    }
+    hr = IVector_SortEntry_GetRuntimeClassName( sort, &str );
+    ok( hr == S_OK && hstring_equals( str, L"Windows.Storage.Search.SortEntryVector" ), "got hr %#lx.\n", hr );
+    WindowsDeleteString( str );
+    IVector_SortEntry_Release( sort );
+    hr = IQueryOptions_get_FileTypeFilter( options, &types );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IVector_HSTRING_GetRuntimeClassName( types, &str );
+    ok( hr == S_OK && hstring_equals( str, L"Windows.Storage.Pickers.FileExtensionVector" ), "got hr %#lx.\n", hr );
+    WindowsDeleteString( str );
+    WindowsCreateString( L"txt", 3, &str );
+    hr = IVector_HSTRING_Append( types, str );
+    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
+    WindowsDeleteString( str );
+    WindowsCreateString( L".txt", 4, &str );
+    hr = IVector_HSTRING_Append( types, str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsDeleteString( str );
+    IVector_HSTRING_Release( types );
+    IQueryOptions_Release( options );
+
+    hr = IQueryOptionsFactory_CreateCommonFileQuery( options_factory, CommonFileQuery_OrderByName, NULL, &options );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IQueryOptions_get_FolderDepth( options, &depth );
+    IQueryOptions_get_IndexerOption( options, &indexer );
+    ok( depth == FolderDepth_Deep && indexer == IndexerOption_UseIndexerWhenAvailable, "got depth %d, indexer %d.\n", depth, indexer );
+    IQueryOptions_Release( options );
+    hr = IQueryOptionsFactory_CreateCommonFileQuery( options_factory, CommonFileQuery_OrderByDate, NULL, &options );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IQueryOptions_get_IndexerOption( options, &indexer );
+    ok( indexer == IndexerOption_OnlyUseIndexer, "got indexer %d.\n", indexer );
+    IQueryOptions_Release( options );
+    hr = IQueryOptionsFactory_CreateCommonFolderQuery( options_factory, CommonFolderQuery_GroupByType, &options );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IQueryOptions_get_GroupPropertyName( options, &str );
+    ok( hr == S_OK && hstring_equals( str, L"System.ItemTypeText" ), "got hr %#lx.\n", hr );
+    WindowsDeleteString( str );
+    IQueryOptions_Release( options );
+
+    /* the queries of a folder */
+    if (!(folder = get_folder_item( path ))) goto done;
+    hr = IStorageItem_QueryInterface( folder, &IID_IStorageFolderQueryOperations, (void **)&operations );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) goto done;
+
+    hr = IStorageFolderQueryOperations_IsCommonFileQuerySupported( operations, CommonFileQuery_DefaultQuery, &supported );
+    ok( hr == S_OK && supported, "got hr %#lx, supported %d.\n", hr, supported );
+    hr = IStorageFolderQueryOperations_IsCommonFileQuerySupported( operations, CommonFileQuery_OrderByDate, &supported );
+    ok( hr == S_OK && !supported, "got hr %#lx, supported %d.\n", hr, supported );
+    hr = IStorageFolderQueryOperations_IsCommonFolderQuerySupported( operations, CommonFolderQuery_GroupByType, &supported );
+    ok( hr == S_OK && !supported, "got hr %#lx, supported %d.\n", hr, supported );
+    hr = IStorageFolderQueryOperations_GetIndexedStateAsync( operations, &state_operation );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    wait_async( state_operation );
+    hr = IAsyncOperation_IndexedState_GetResults( state_operation, &state );
+    ok( hr == S_OK && state == IndexedState_NotIndexed, "got hr %#lx, state %d.\n", hr, state );
+    IAsyncOperation_IndexedState_Release( state_operation );
+
+    {
+        IAsyncOperation_IVectorView_StorageFile *file_operation;
+        IAsyncOperation_IVectorView_StorageFolder *folder_operation;
+        IAsyncOperation_IVectorView_IStorageItem *item_operation;
+
+        hr = IStorageFolderQueryOperations_GetFilesAsync( operations, CommonFileQuery_DefaultQuery, 0, 100, &file_operation );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        names = file_names( file_operation, &hr );
+        ok( hr == S_OK && !wcscmp( names, L"a.txt,b.txt,C.log" ), "got hr %#lx, %s.\n", hr, debugstr_w( names ) );
+        hr = IStorageFolderQueryOperations_GetFilesAsync( operations, CommonFileQuery_DefaultQuery, 1, 2, &file_operation );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        names = file_names( file_operation, &hr );
+        ok( hr == S_OK && !wcscmp( names, L"b.txt,C.log" ), "got hr %#lx, %s.\n", hr, debugstr_w( names ) );
+        hr = IStorageFolderQueryOperations_GetFilesAsync( operations, CommonFileQuery_DefaultQuery, 5, 2, &file_operation );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        names = file_names( file_operation, &hr );
+        ok( hr == S_OK && !*names, "got hr %#lx, %s.\n", hr, debugstr_w( names ) );
+        hr = IStorageFolderQueryOperations_GetFilesAsync( operations, CommonFileQuery_OrderByName, 0, 100, &file_operation );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        names = file_names( file_operation, &hr );
+        ok( hr == S_OK && !wcscmp( names, L"a.txt,b.txt,C.log,d.txt,e.log" ), "got hr %#lx, %s.\n", hr, debugstr_w( names ) );
+        hr = IStorageFolderQueryOperations_GetFilesAsync( operations, CommonFileQuery_OrderByDate, 0, 100, &file_operation );
+        ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
+        if (SUCCEEDED(hr)) IAsyncOperation_IVectorView_StorageFile_Release( file_operation );
+
+        hr = IStorageFolderQueryOperations_GetFoldersAsync( operations, CommonFolderQuery_DefaultQuery, 0, 100, &folder_operation );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        names = folder_names( folder_operation, &hr );
+        ok( hr == S_OK && !wcscmp( names, L"empty,sub" ), "got hr %#lx, %s.\n", hr, debugstr_w( names ) );
+        hr = IStorageFolderQueryOperations_GetFoldersAsync( operations, CommonFolderQuery_GroupByType, 0, 100, &folder_operation );
+        ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
+        if (SUCCEEDED(hr)) IAsyncOperation_IVectorView_StorageFolder_Release( folder_operation );
+
+        hr = IStorageFolderQueryOperations_GetItemsAsync( operations, 0, 100, &item_operation );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        names = item_names( item_operation, &hr );
+        ok( hr == S_OK && !wcscmp( names, L"empty,sub,a.txt,b.txt,C.log" ), "got hr %#lx, %s.\n", hr, debugstr_w( names ) );
+        hr = IStorageFolderQueryOperations_GetItemsAsync( operations, 1, 2, &item_operation );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        names = item_names( item_operation, &hr );
+        ok( hr == S_OK && !wcscmp( names, L"sub,a.txt" ), "got hr %#lx, %s.\n", hr, debugstr_w( names ) );
+
+        /* sorting and filters */
+        hr = IActivationFactory_ActivateInstance( factory, &object );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        IInspectable_QueryInterface( object, &IID_IQueryOptions, (void **)&options );
+        IInspectable_Release( object );
+        set_single_sort( options, L"System.Size", FALSE );
+        hr = IStorageFolderQueryOperations_CreateFileQueryWithOptions( operations, options, &files );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = IStorageFileQueryResult_GetFilesAsyncDefaultStartAndCount( files, &file_operation );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        names = file_names( file_operation, &hr );
+        ok( hr == S_OK && !wcscmp( names, L"a.txt,C.log,b.txt" ), "got hr %#lx, %s.\n", hr, debugstr_w( names ) );
+        hr = IStorageFileQueryResult_GetRuntimeClassName( files, &str );
+        ok( hr == S_OK && hstring_equals( str, L"Windows.Storage.Search.StorageFileQueryResult" ), "got hr %#lx.\n", hr );
+        WindowsDeleteString( str );
+        IStorageFileQueryResult_Release( files );
+
+        set_single_sort( options, L"System.FileName", FALSE );
+        hr = IStorageFolderQueryOperations_AreQueryOptionsSupported( operations, options, &supported );
+        ok( hr == S_OK && !supported, "got hr %#lx, supported %d.\n", hr, supported );
+        /* an unsupported query is made, and fails when it is read */
+        hr = IStorageFolderQueryOperations_CreateFileQueryWithOptions( operations, options, &files );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        if (SUCCEEDED(hr))
+        {
+            IStorageFileQueryResult_QueryInterface( files, &IID_IStorageQueryResultBase, (void **)&base );
+            hr = IStorageFileQueryResult_GetFilesAsyncDefaultStartAndCount( files, &file_operation );
+            ok( hr == S_OK, "got hr %#lx.\n", hr );
+            if (SUCCEEDED(hr))
+            {
+                ok( !wait_async( file_operation ), "the operation completed.\n" );
+                check_async_info( file_operation, Error, E_INVALIDARG );
+                names = file_names( file_operation, &hr );
+                ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
+            }
+            hr = IStorageQueryResultBase_GetItemCountAsync( base, &count_operation );
+            ok( hr == S_OK, "got hr %#lx.\n", hr );
+            if (SUCCEEDED(hr))
+            {
+                uint32_result( count_operation, &hr );
+                ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
+            }
+            IStorageQueryResultBase_Release( base );
+            IStorageFileQueryResult_Release( files );
+        }
+        hr = IStorageFolderQueryOperations_CreateItemQuery( operations, &items );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        if (SUCCEEDED(hr))
+        {
+            IStorageItemQueryResult_QueryInterface( items, &IID_IStorageQueryResultBase, (void **)&base );
+            hr = IStorageQueryResultBase_ApplyNewQueryOptions( base, options );
+            ok( hr == S_OK, "got hr %#lx.\n", hr );
+            IStorageQueryResultBase_Release( base );
+            IStorageItemQueryResult_Release( items );
+        }
+        hr = IStorageFolderQueryOperations_CreateFileQuery( operations, CommonFileQuery_OrderByDate, &files );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        if (SUCCEEDED(hr)) IStorageFileQueryResult_Release( files );
+        set_single_sort( options, L"System.ItemNameDisplay", TRUE );
+
+        WindowsCreateString( L"a", 1, &str );
+        IQueryOptions_put_UserSearchFilter( options, str );
+        WindowsDeleteString( str );
+        hr = IStorageFolderQueryOperations_CreateFileQueryWithOptions( operations, options, &files );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = IStorageFileQueryResult_GetFilesAsyncDefaultStartAndCount( files, &file_operation );
+        names = file_names( file_operation, &hr );
+        ok( hr == S_OK && !wcscmp( names, L"a.txt" ), "got hr %#lx, %s.\n", hr, debugstr_w( names ) );
+        IStorageFileQueryResult_Release( files );
+        IQueryOptions_put_UserSearchFilter( options, NULL );
+
+        WindowsCreateString( L"System.FileName:~<\"b\"", 21, &str );
+        IQueryOptions_put_ApplicationSearchFilter( options, str );
+        WindowsDeleteString( str );
+        hr = IStorageFolderQueryOperations_CreateFileQueryWithOptions( operations, options, &files );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = IStorageFileQueryResult_GetFilesAsyncDefaultStartAndCount( files, &file_operation );
+        names = file_names( file_operation, &hr );
+        ok( hr == S_OK && !wcscmp( names, L"b.txt" ), "got hr %#lx, %s.\n", hr, debugstr_w( names ) );
+        IStorageFileQueryResult_Release( files );
+        IQueryOptions_Release( options );
+
+        hr = IStorageFolderQueryOperations_CreateFileQueryWithOptions( operations, NULL, &files );
+        ok( hr == E_POINTER, "got hr %#lx.\n", hr );
+
+        /* a deep query of text files: a result, its count, its options and events */
+        WindowsCreateString( L".txt", 4, &str );
+        hr = IQueryOptionsFactory_CreateCommonFileQuery( options_factory, CommonFileQuery_OrderByName, NULL, &options );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        IQueryOptions_get_FileTypeFilter( options, &types );
+        IVector_HSTRING_Append( types, str );
+        IVector_HSTRING_Release( types );
+        WindowsDeleteString( str );
+
+        hr = IStorageFolderQueryOperations_CreateItemQuery( operations, &items );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = IStorageItemQueryResult_QueryInterface( items, &IID_IStorageQueryResultBase, (void **)&base );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = IStorageQueryResultBase_add_OptionsChanged( base, &handler.iface, &token );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = IStorageQueryResultBase_ApplyNewQueryOptions( base, options );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ok( handler.invoked == 1, "OptionsChanged raised %ld times.\n", handler.invoked );
+        IStorageQueryResultBase_remove_OptionsChanged( base, token );
+        hr = IStorageQueryResultBase_ApplyNewQueryOptions( base, NULL );
+        ok( hr == E_POINTER, "got hr %#lx.\n", hr );
+        IQueryOptions_Release( options );
+
+        hr = IStorageItemQueryResult_GetItemsAsyncDefaultStartAndCount( items, &item_operation );
+        names = item_names( item_operation, &hr );
+        ok( hr == S_OK && !wcscmp( names, L"empty,inner,sub,a.txt,b.txt,d.txt" ), "got hr %#lx, %s.\n", hr, debugstr_w( names ) );
+        hr = IStorageQueryResultBase_GetItemCountAsync( base, &count_operation );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        value = uint32_result( count_operation, &hr );
+        ok( hr == S_OK && value == 6, "got hr %#lx, count %u.\n", hr, value );
+
+        hr = IStorageQueryResultBase_GetCurrentQueryOptions( base, &current );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = IStorageQueryResultBase_GetCurrentQueryOptions( base, &current2 );
+        ok( hr == S_OK && current != current2, "got hr %#lx, the same options.\n", hr );
+        IQueryOptions_get_FolderDepth( current, &depth );
+        ok( depth == FolderDepth_Deep, "got depth %d.\n", depth );
+        IQueryOptions_Release( current );
+        IQueryOptions_Release( current2 );
+
+        /* FindStartIndexAsync on the files a.txt, b.txt, C.log */
+        if (SUCCEEDED(get_activation_factory( L"Windows.Foundation.PropertyValue", &value_factory )))
+        {
+            IActivationFactory_QueryInterface( value_factory, &IID_IPropertyValueStatics, (void **)&values );
+            IActivationFactory_Release( value_factory );
+        }
+        if (values && SUCCEEDED(IStorageFolderQueryOperations_CreateFileQuery( operations, CommonFileQuery_DefaultQuery, &files )))
+        {
+            static const struct { const WCHAR *value; UINT32 index; } finds[] =
+            {
+                { L"b", 1 }, { L"zz", ~0u }, { L"bb", 2 }, { L"B", 2 }, { L"c.log", ~0u },
+            };
+            IStorageQueryResultBase *file_base;
+            IInspectable *boxed;
+            unsigned int i;
+
+            IStorageFileQueryResult_QueryInterface( files, &IID_IStorageQueryResultBase, (void **)&file_base );
+            for (i = 0; i < ARRAY_SIZE(finds); i++)
+            {
+                WindowsCreateString( finds[i].value, wcslen( finds[i].value ), &str );
+                IPropertyValueStatics_CreateString( values, str, &boxed );
+                WindowsDeleteString( str );
+                hr = IStorageQueryResultBase_FindStartIndexAsync( file_base, boxed, &count_operation );
+                ok( hr == S_OK, "got hr %#lx.\n", hr );
+                value = uint32_result( count_operation, &hr );
+                ok( hr == S_OK && value == finds[i].index, "%s: got hr %#lx, index %#x.\n",
+                    debugstr_w( finds[i].value ), hr, value );
+                IInspectable_Release( boxed );
+            }
+            IStorageQueryResultBase_Release( file_base );
+            IStorageFileQueryResult_Release( files );
+        }
+        if (values) IPropertyValueStatics_Release( values );
+
+        handler.invoked = 0;
+        handler.event = CreateEventW( NULL, FALSE, FALSE, NULL );
+        hr = IStorageQueryResultBase_add_ContentsChanged( base, &handler.iface, &token );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        create_test_file( path, L"f.txt", 1 );
+        ok( !WaitForSingleObject( handler.event, 5000 ), "ContentsChanged not raised.\n" );
+        Sleep( 500 );
+        ok( handler.invoked == 1, "ContentsChanged raised %ld times.\n", handler.invoked );
+        hr = IStorageQueryResultBase_remove_ContentsChanged( base, token );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        Sleep( 200 );
+        CloseHandle( handler.event );
+        handler.event = NULL;
+
+        IStorageQueryResultBase_Release( base );
+        IStorageItemQueryResult_Release( items );
+    }
+
+done:
+    if (operations) IStorageFolderQueryOperations_Release( operations );
+    if (folder) IStorageItem_Release( folder );
+    if (options_factory) IQueryOptionsFactory_Release( options_factory );
+    IActivationFactory_Release( factory );
+    remove_tree( path );
+}
+
 /* the tokens of an access list's entries, in order, joined by spaces */
 static void get_entry_tokens( IStorageItemAccessList *list, WCHAR *out, UINT32 *count )
 {
@@ -1847,6 +2421,7 @@ START_TEST(storage)
     test_StorageFolder();
     test_AccessCache();
     test_StorageItem2();
+    test_StorageQueries();
     test_KnownFolders();
     test_FileRandomAccessStream();
 

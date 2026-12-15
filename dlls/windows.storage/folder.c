@@ -43,6 +43,7 @@ struct storage_item
     IStorageFolder IStorageFolder_iface;
     IStorageFolder2 IStorageFolder2_iface;
     IStorageItem2 IStorageItem2_iface;
+    IStorageFolderQueryOperations IStorageFolderQueryOperations_iface;
     IStorageItemProperties IStorageItemProperties_iface;
     IStorageFilePropertiesWithAvailability IStorageFilePropertiesWithAvailability_iface;
     IRandomAccessStreamReference IRandomAccessStreamReference_iface;
@@ -1000,6 +1001,8 @@ static HRESULT item_query_interface( struct storage_item *impl, REFIID iid, void
         *out = &impl->IStorageFolder_iface;
     else if (impl->folder && IsEqualGUID( iid, &IID_IStorageFolder2 ))
         *out = &impl->IStorageFolder2_iface;
+    else if (impl->folder && IsEqualGUID( iid, &IID_IStorageFolderQueryOperations ))
+        *out = &impl->IStorageFolderQueryOperations_iface;
     else if (!impl->folder && IsEqualGUID( iid, &IID_IStorageFile ))
         *out = &impl->IStorageFile_iface;
     else if (!impl->folder && IsEqualGUID( iid, &IID_IStorageFilePropertiesWithAvailability ))
@@ -1041,8 +1044,8 @@ static ULONG item_release( struct storage_item *impl )
 
 static HRESULT item_get_iids( struct storage_item *impl, ULONG *iid_count, IID **iids )
 {
-    const IID *folder_iids[] = { &IID_IStorageFolder, &IID_IStorageItem, &IID_IStorageItemProperties, &IID_IStorageItem2,
-                                 &IID_IStorageFolder2 };
+    const IID *folder_iids[] = { &IID_IStorageFolder, &IID_IStorageItem, &IID_IStorageFolderQueryOperations,
+                                 &IID_IStorageItemProperties, &IID_IStorageItem2, &IID_IStorageFolder2 };
     const IID *file_iids[] = { &IID_IStorageFile, &IID_IStorageItem, &IID_IStorageItemProperties, &IID_IStorageItem2,
                                &IID_IStorageFilePropertiesWithAvailability, &IID_IRandomAccessStreamReference,
                                &IID_IInputStreamReference };
@@ -1107,6 +1110,7 @@ DEFINE_ITEM_IFACE( storage_file, IStorageFile )
 DEFINE_ITEM_IFACE( storage_folder, IStorageFolder )
 DEFINE_ITEM_IFACE( storage_folder2, IStorageFolder2 )
 DEFINE_ITEM_IFACE( storage_item2, IStorageItem2 )
+DEFINE_ITEM_IFACE( folder_query, IStorageFolderQueryOperations )
 DEFINE_ITEM_IFACE( item_properties, IStorageItemProperties )
 DEFINE_ITEM_IFACE( file_availability, IStorageFilePropertiesWithAvailability )
 DEFINE_ITEM_IFACE( stream_reference, IRandomAccessStreamReference )
@@ -1542,6 +1546,254 @@ static const struct IStorageItem2Vtbl storage_item2_vtbl =
     storage_item2_IsEqual,
 };
 
+/* IStorageFolderQueryOperations: the queries are in query.c */
+
+static HRESULT WINAPI folder_query_GetIndexedStateAsync( IStorageFolderQueryOperations *iface, IAsyncOperation_IndexedState **operation )
+{
+    TRACE( "iface %p, operation %p.\n", iface, operation );
+    return query_indexed_state_async( operation );
+}
+
+static HRESULT folder_query_create( struct storage_item *impl, IQueryOptions *options, UINT32 kind, void **value )
+{
+    if (!value) return E_POINTER;
+    *value = NULL;
+    return query_result_create( &impl->IStorageFolder_iface, options, kind, value );
+}
+
+/* checked: an unsupported query fails now (the folder's GetFilesAsync), not when it is read (CreateFileQuery) */
+static HRESULT folder_query_create_file( struct storage_item *impl, CommonFileQuery query, BOOL checked, IStorageFileQueryResult **value )
+{
+    IQueryOptions *options;
+    HRESULT hr;
+
+    if (FAILED(hr = query_options_create_file( query, NULL, &options ))) return hr;
+    if (checked && !query_options_supported( options )) hr = E_INVALIDARG;
+    else hr = folder_query_create( impl, options, ITEM_FILE, (void **)value );
+    IQueryOptions_Release( options );
+    return hr;
+}
+
+static HRESULT folder_query_create_folder( struct storage_item *impl, CommonFolderQuery query, BOOL checked, IStorageFolderQueryResult **value )
+{
+    IQueryOptions *options;
+    HRESULT hr;
+
+    if (FAILED(hr = query_options_create_folder( query, &options ))) return hr;
+    if (checked && !query_options_supported( options )) hr = E_INVALIDARG;
+    else hr = folder_query_create( impl, options, ITEM_FOLDER, (void **)value );
+    IQueryOptions_Release( options );
+    return hr;
+}
+
+static HRESULT WINAPI folder_query_CreateFileQueryOverloadDefault( IStorageFolderQueryOperations *iface, IStorageFileQueryResult **value )
+{
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return folder_query_create( impl_from_IStorageFolderQueryOperations( iface ), NULL, ITEM_FILE, (void **)value );
+}
+
+static HRESULT WINAPI folder_query_CreateFileQuery( IStorageFolderQueryOperations *iface, CommonFileQuery query,
+                                                    IStorageFileQueryResult **value )
+{
+    TRACE( "iface %p, query %d, value %p.\n", iface, query, value );
+    return folder_query_create_file( impl_from_IStorageFolderQueryOperations( iface ), query, FALSE, value );
+}
+
+static HRESULT WINAPI folder_query_CreateFileQueryWithOptions( IStorageFolderQueryOperations *iface, IQueryOptions *options,
+                                                               IStorageFileQueryResult **value )
+{
+    TRACE( "iface %p, options %p, value %p.\n", iface, options, value );
+    if (!options) return E_POINTER;
+    return folder_query_create( impl_from_IStorageFolderQueryOperations( iface ), options, ITEM_FILE, (void **)value );
+}
+
+static HRESULT WINAPI folder_query_CreateFolderQueryOverloadDefault( IStorageFolderQueryOperations *iface, IStorageFolderQueryResult **value )
+{
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return folder_query_create( impl_from_IStorageFolderQueryOperations( iface ), NULL, ITEM_FOLDER, (void **)value );
+}
+
+static HRESULT WINAPI folder_query_CreateFolderQuery( IStorageFolderQueryOperations *iface, CommonFolderQuery query,
+                                                      IStorageFolderQueryResult **value )
+{
+    TRACE( "iface %p, query %d, value %p.\n", iface, query, value );
+    return folder_query_create_folder( impl_from_IStorageFolderQueryOperations( iface ), query, FALSE, value );
+}
+
+static HRESULT WINAPI folder_query_CreateFolderQueryWithOptions( IStorageFolderQueryOperations *iface, IQueryOptions *options,
+                                                                 IStorageFolderQueryResult **value )
+{
+    TRACE( "iface %p, options %p, value %p.\n", iface, options, value );
+    if (!options) return E_POINTER;
+    return folder_query_create( impl_from_IStorageFolderQueryOperations( iface ), options, ITEM_FOLDER, (void **)value );
+}
+
+static HRESULT WINAPI folder_query_CreateItemQuery( IStorageFolderQueryOperations *iface, IStorageItemQueryResult **value )
+{
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return folder_query_create( impl_from_IStorageFolderQueryOperations( iface ), NULL, ITEM_ANY, (void **)value );
+}
+
+static HRESULT WINAPI folder_query_CreateItemQueryWithOptions( IStorageFolderQueryOperations *iface, IQueryOptions *options,
+                                                               IStorageItemQueryResult **value )
+{
+    TRACE( "iface %p, options %p, value %p.\n", iface, options, value );
+    if (!options) return E_POINTER;
+    return folder_query_create( impl_from_IStorageFolderQueryOperations( iface ), options, ITEM_ANY, (void **)value );
+}
+
+static HRESULT WINAPI folder_query_GetFilesAsync( IStorageFolderQueryOperations *iface, CommonFileQuery query, UINT32 start, UINT32 count,
+                                                  IAsyncOperation_IVectorView_StorageFile **operation )
+{
+    IStorageFileQueryResult *result;
+    HRESULT hr;
+
+    TRACE( "iface %p, query %d, start %u, count %u, operation %p.\n", iface, query, start, count, operation );
+
+    if (!operation) return E_POINTER;
+    if (FAILED(hr = folder_query_create_file( impl_from_IStorageFolderQueryOperations( iface ), query, TRUE, &result ))) return hr;
+    hr = IStorageFileQueryResult_GetFilesAsync( result, start, count, operation );
+    IStorageFileQueryResult_Release( result );
+    return hr;
+}
+
+static HRESULT WINAPI folder_query_GetFilesAsyncOverloadDefaultStartAndCount( IStorageFolderQueryOperations *iface, CommonFileQuery query,
+                                                                              IAsyncOperation_IVectorView_StorageFile **operation )
+{
+    return folder_query_GetFilesAsync( iface, query, 0, UINT32_MAX, operation );
+}
+
+static HRESULT WINAPI folder_query_GetFoldersAsync( IStorageFolderQueryOperations *iface, CommonFolderQuery query, UINT32 start, UINT32 count,
+                                                    IAsyncOperation_IVectorView_StorageFolder **operation )
+{
+    IStorageFolderQueryResult *result;
+    HRESULT hr;
+
+    TRACE( "iface %p, query %d, start %u, count %u, operation %p.\n", iface, query, start, count, operation );
+
+    if (!operation) return E_POINTER;
+    if (FAILED(hr = folder_query_create_folder( impl_from_IStorageFolderQueryOperations( iface ), query, TRUE, &result ))) return hr;
+    hr = IStorageFolderQueryResult_GetFoldersAsync( result, start, count, operation );
+    IStorageFolderQueryResult_Release( result );
+    return hr;
+}
+
+static HRESULT WINAPI folder_query_GetFoldersAsyncOverloadDefaultStartAndCount( IStorageFolderQueryOperations *iface, CommonFolderQuery query,
+                                                                                IAsyncOperation_IVectorView_StorageFolder **operation )
+{
+    return folder_query_GetFoldersAsync( iface, query, 0, UINT32_MAX, operation );
+}
+
+static HRESULT WINAPI folder_query_GetItemsAsync( IStorageFolderQueryOperations *iface, UINT32 start, UINT32 count,
+                                                  IAsyncOperation_IVectorView_IStorageItem **operation )
+{
+    IStorageItemQueryResult *result;
+    HRESULT hr;
+
+    TRACE( "iface %p, start %u, count %u, operation %p.\n", iface, start, count, operation );
+
+    if (!operation) return E_POINTER;
+    if (FAILED(hr = folder_query_create( impl_from_IStorageFolderQueryOperations( iface ), NULL, ITEM_ANY, (void **)&result ))) return hr;
+    hr = IStorageItemQueryResult_GetItemsAsync( result, start, count, operation );
+    IStorageItemQueryResult_Release( result );
+    return hr;
+}
+
+static HRESULT WINAPI folder_query_AreQueryOptionsSupported( IStorageFolderQueryOperations *iface, IQueryOptions *options, boolean *value )
+{
+    TRACE( "iface %p, options %p, value %p.\n", iface, options, value );
+
+    if (!options || !value) return E_POINTER;
+    *value = query_options_supported( options );
+    return S_OK;
+}
+
+static HRESULT WINAPI folder_query_IsCommonFolderQuerySupported( IStorageFolderQueryOperations *iface, CommonFolderQuery query, boolean *value )
+{
+    IQueryOptions *options;
+    HRESULT hr;
+
+    TRACE( "iface %p, query %d, value %p.\n", iface, query, value );
+
+    if (!value) return E_POINTER;
+    *value = FALSE;
+    if (FAILED(hr = query_options_create_folder( query, &options ))) return hr == E_INVALIDARG ? S_OK : hr;
+    *value = query_options_supported( options );
+    IQueryOptions_Release( options );
+    return S_OK;
+}
+
+static HRESULT WINAPI folder_query_IsCommonFileQuerySupported( IStorageFolderQueryOperations *iface, CommonFileQuery query, boolean *value )
+{
+    IQueryOptions *options;
+    HRESULT hr;
+
+    TRACE( "iface %p, query %d, value %p.\n", iface, query, value );
+
+    if (!value) return E_POINTER;
+    *value = FALSE;
+    if (FAILED(hr = query_options_create_file( query, NULL, &options ))) return hr == E_INVALIDARG ? S_OK : hr;
+    *value = query_options_supported( options );
+    IQueryOptions_Release( options );
+    return S_OK;
+}
+
+static const struct IStorageFolderQueryOperationsVtbl folder_query_vtbl =
+{
+    folder_query_QueryInterface,
+    folder_query_AddRef,
+    folder_query_Release,
+    /* IInspectable methods */
+    folder_query_GetIids,
+    folder_query_GetRuntimeClassName,
+    folder_query_GetTrustLevel,
+    /* IStorageFolderQueryOperations methods */
+    folder_query_GetIndexedStateAsync,
+    folder_query_CreateFileQueryOverloadDefault,
+    folder_query_CreateFileQuery,
+    folder_query_CreateFileQueryWithOptions,
+    folder_query_CreateFolderQueryOverloadDefault,
+    folder_query_CreateFolderQuery,
+    folder_query_CreateFolderQueryWithOptions,
+    folder_query_CreateItemQuery,
+    folder_query_CreateItemQueryWithOptions,
+    folder_query_GetFilesAsync,
+    folder_query_GetFilesAsyncOverloadDefaultStartAndCount,
+    folder_query_GetFoldersAsync,
+    folder_query_GetFoldersAsyncOverloadDefaultStartAndCount,
+    folder_query_GetItemsAsync,
+    folder_query_AreQueryOptionsSupported,
+    folder_query_IsCommonFolderQuerySupported,
+    folder_query_IsCommonFileQuerySupported,
+};
+
+/* the items of a list of paths, as a vector view of StorageFile (kind 1), StorageFolder (2) or IStorageItem (0) */
+HRESULT storage_items_view( WCHAR **paths, const BOOL *folders, UINT32 count, UINT32 kind, void **view )
+{
+    IVector_IInspectable *vector;
+    struct storage_item *item;
+    HRESULT hr;
+    UINT32 i;
+
+    if (FAILED(hr = vector_inspectable_create( kind == ITEM_FILE ? &file_view_iids :
+                                               kind == ITEM_FOLDER ? &folder_view_iids : &item_view_iids, &vector )))
+        return hr;
+    for (i = 0; i < count && SUCCEEDED(hr); i++)
+    {
+        IInspectable *element;
+
+        if (!(item = item_create( paths[i], folders[i] ))) { hr = E_OUTOFMEMORY; break; }
+        if (kind == ITEM_FILE) element = (IInspectable *)&item->IStorageFile_iface;
+        else if (kind == ITEM_FOLDER) element = (IInspectable *)&item->IStorageFolder_iface;
+        else element = (IInspectable *)&item->IStorageItem_iface;
+        hr = IVector_IInspectable_Append( vector, element );
+        IInspectable_Release( element );
+    }
+    if (SUCCEEDED(hr)) hr = IVector_IInspectable_GetView( vector, (IVectorView_IInspectable **)view );
+    IVector_IInspectable_Release( vector );
+    return hr;
+}
+
 /* IStorageFile */
 
 static HRESULT WINAPI storage_file_get_FileType( IStorageFile *iface, HSTRING *value )
@@ -1966,6 +2218,7 @@ static struct storage_item *item_create( const WCHAR *path, BOOL folder )
     impl->IStorageFolder_iface.lpVtbl = &storage_folder_vtbl;
     impl->IStorageFolder2_iface.lpVtbl = &storage_folder2_vtbl;
     impl->IStorageItem2_iface.lpVtbl = &storage_item2_vtbl;
+    impl->IStorageFolderQueryOperations_iface.lpVtbl = &folder_query_vtbl;
     impl->IStorageItemProperties_iface.lpVtbl = &item_properties_vtbl;
     impl->IStorageFilePropertiesWithAvailability_iface.lpVtbl = &file_availability_vtbl;
     impl->IRandomAccessStreamReference_iface.lpVtbl = &stream_reference_vtbl;
