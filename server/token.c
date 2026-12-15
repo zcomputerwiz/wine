@@ -1151,6 +1151,8 @@ int token_set_process_sd( struct object *obj, struct token *token )
     return ret;
 }
 
+static void token_disable_privileges_for_level( struct token *token, unsigned int integrity_rid );
+
 int token_assign_label( struct token *token, const struct sid *label )
 {
     struct security_descriptor *sd;
@@ -1159,9 +1161,17 @@ int token_assign_label( struct token *token, const struct sid *label )
     if ((sd = create_security_label_sd( token, label, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP )))
     {
         ret = set_sd_defaults_from_token( &token->obj, sd, LABEL_SECURITY_INFORMATION, token );
+        if (ret && label->sub_count > 0)
+        {
+            unsigned int rid = label->sub_auth[label->sub_count - 1];
+
+            /* every lowering path (SetTokenInformation, AppContainer tokens, filtered and session tokens) disables
+             * the enabled privileges the new level could not enable (privilege_allowed_at), as Windows does */
+            if (rid < token->integrity_rid) token_disable_privileges_for_level( token, rid );
+            token->integrity_rid = rid;
+        }
         if (ret)
         {
-            if (label->sub_count > 0) token->integrity_rid = label->sub_auth[label->sub_count - 1];
             allocate_luid( &token->modified_id );
         }
         free( sd );
@@ -3077,8 +3087,17 @@ DECL_HANDLER(create_lowbox_token)
         {
             unsigned int access;
 
+            struct privilege *priv, *next_priv;
+
             token->app_container = memdup( package_sid, sid_len( package_sid ) );
             token_assign_label( token, &low_label_sid );
+            /* an AppContainer token keeps only SeChangeNotifyPrivilege and SeIncreaseWorkingSetPrivilege, whatever
+             * its source held (measured on Windows 10: NtCreateLowBoxToken from an elevated administrator's token
+             * of 24 privileges gives 2, SeChangeNotify enabled, SeIncreaseWorkingSet disabled) */
+            LIST_FOR_EACH_ENTRY_SAFE( priv, next_priv, &token->privileges, struct privilege, entry )
+                if (!is_equal_luid( priv->luid, SeChangeNotifyPrivilege ) &&
+                    !is_equal_luid( priv->luid, SeIncreaseWorkingSetPrivilege ))
+                    privilege_remove( priv );
 
             /* Add capabilities */
             while (capabilities_size > 0)
@@ -3317,10 +3336,8 @@ DECL_HANDLER(set_token_integrity_level)
             return;
         }
         kept = token_keeps_system_group( token );
-        /* lowering a token disables what its new level could not enable (privilege_allowed_at), so a Low copy of an
-         * elevated token no longer impersonates its High parent (token_impersonation_level, WineExplorer B99) */
-        if (req->integrity_rid < token->integrity_rid)
-            token_disable_privileges_for_level( token, req->integrity_rid );
+        /* lowering disables what the new level could not enable (token_assign_label), so a Low copy of an elevated
+         * token no longer impersonates its High parent (token_impersonation_level, WineExplorer B99) */
         token_assign_label( token, &label_sid );
         if (kept && !token_keeps_system_group( token )) processes_lose_system_group( token );
         release_object( token );

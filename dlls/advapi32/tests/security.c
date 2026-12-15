@@ -10252,6 +10252,100 @@ static void check_cannot_enable_impersonate( const char *what, HANDLE token )
         token_privilege_state( token, "SeImpersonatePrivilege" ) );
 }
 
+/* runs with an AppContainer (Low) token made from the elevated parent's: it cannot enable SeImpersonatePrivilege
+ * and gets identification of its parent's token */
+static void test_lowbox_privileges_child( const char *parent_handle )
+{
+    HANDLE own, parent = (HANDLE)(ULONG_PTR)strtoull( parent_handle, NULL, 0 );
+    BOOL ret;
+
+    ret = OpenProcessToken( GetCurrentProcess(), TOKEN_ALL_ACCESS, &own );
+    ok( ret, "OpenProcessToken failed with error %lu\n", GetLastError() );
+    if (ret)
+    {
+        check_cannot_enable_impersonate( "AppContainer token", own );
+        CloseHandle( own );
+    }
+    ret = SetThreadToken( NULL, parent );
+    ok( ret, "SetThreadToken failed with error %lu\n", GetLastError() );
+    if (ret)
+    {
+        ok( thread_token_level() == SecurityIdentification, "got level %d\n", thread_token_level() );
+        RevertToSelf();
+    }
+    CloseHandle( parent );
+}
+
+/* an AppContainer token is Low: made from an elevated token it has SeImpersonatePrivilege disabled, as every
+ * lowering does, and cannot enable it again */
+static void test_lowbox_privileges(void)
+{
+    SID_IDENTIFIER_AUTHORITY sia_app = {SECURITY_APP_PACKAGE_AUTHORITY};
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    PROCESS_INFORMATION info;
+    STARTUPINFOA startup;
+    HANDLE token, lowbox = NULL, inherited;
+    PSID package_sid;
+    char cmd[MAX_PATH + 96];
+    NTSTATUS status;
+    BOOL ret;
+
+    if (!pNtCreateLowBoxToken)
+    {
+        win_skip( "NtCreateLowBoxToken not available\n" );
+        return;
+    }
+    ret = OpenProcessToken( GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &token );
+    ok( ret, "OpenProcessToken failed with error %lu\n", GetLastError() );
+    if (!ret) return;
+    if (token_privilege_state( token, "SeImpersonatePrivilege" ) != 2 ||
+        token_integrity( token ) < SECURITY_MANDATORY_HIGH_RID)
+    {
+        skip( "not elevated\n" );
+        CloseHandle( token );
+        return;
+    }
+    AllocateAndInitializeSid( &sia_app, 8, 2, 1, 2, 3, 4, 5, 6, 8, &package_sid );
+    status = pNtCreateLowBoxToken( &lowbox, token, TOKEN_ALL_ACCESS, NULL, package_sid, 0, NULL, 0, NULL );
+    ok( !status, "NtCreateLowBoxToken failed with status %#lx\n", status );
+    FreeSid( package_sid );
+    if (status)
+    {
+        CloseHandle( token );
+        return;
+    }
+    ok( token_integrity( lowbox ) == SECURITY_MANDATORY_LOW_RID, "integrity %#lx\n", token_integrity( lowbox ) );
+    /* measured on Windows 10: of the elevated token's privileges only these two remain */
+    ok( token_privilege_state( lowbox, "SeImpersonatePrivilege" ) == 0, "SeImpersonatePrivilege is %d\n",
+        token_privilege_state( lowbox, "SeImpersonatePrivilege" ) );
+    ok( token_privilege_state( lowbox, "SeShutdownPrivilege" ) == 0, "SeShutdownPrivilege is %d\n",
+        token_privilege_state( lowbox, "SeShutdownPrivilege" ) );
+    ok( token_privilege_state( lowbox, "SeChangeNotifyPrivilege" ) == 2, "SeChangeNotifyPrivilege is %d\n",
+        token_privilege_state( lowbox, "SeChangeNotifyPrivilege" ) );
+    if (token_privilege_state( token, "SeIncreaseWorkingSetPrivilege" ))
+        ok( token_privilege_state( lowbox, "SeIncreaseWorkingSetPrivilege" ) >= 1,
+            "SeIncreaseWorkingSetPrivilege is %d\n", token_privilege_state( lowbox, "SeIncreaseWorkingSetPrivilege" ) );
+    check_cannot_enable_impersonate( "AppContainer token (parent)", lowbox );
+
+    ret = DuplicateTokenEx( token, TOKEN_QUERY | TOKEN_IMPERSONATE, &sa, SecurityImpersonation, TokenImpersonation,
+                            &inherited );
+    ok( ret, "DuplicateTokenEx failed with error %lu\n", GetLastError() );
+    CloseHandle( token );
+    if (!ret)
+    {
+        CloseHandle( lowbox );
+        return;
+    }
+    memset( &startup, 0, sizeof(startup) );
+    startup.cb = sizeof(startup);
+    sprintf( cmd, "%s security lowbox_privileges %#Ix", myARGV[0], (ULONG_PTR)inherited );
+    ret = CreateProcessAsUserA( lowbox, NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &startup, &info );
+    ok( ret, "CreateProcessAsUser failed with error %lu\n", GetLastError() );
+    if (ret) wait_child_process( &info );
+    CloseHandle( inherited );
+    CloseHandle( lowbox );
+}
+
 /* which privileges a lowered copy can enable, by level (measured on Windows 10, every privilege of an elevated
  * administrator's token): Medium refuses seven of them, Low allows three; refused is success with
  * ERROR_NOT_ALL_ASSIGNED and the privilege left as it was */
@@ -10853,6 +10947,8 @@ START_TEST(security)
             test_impersonation_cap_child( strtoul( myARGV[3], NULL, 10 ) );
         else if (!strcmp(myARGV[2], "impersonation_cap_pipe") && myARGC >= 4)
             test_impersonation_cap_pipe_child( myARGV[3], myARGC >= 5 ? myARGV[4] : NULL );
+        else if (!strcmp(myARGV[2], "lowbox_privileges") && myARGC >= 4)
+            test_lowbox_privileges_child( myARGV[3] );
         return;
     }
     test_kernel_objects_security();
@@ -10877,6 +10973,7 @@ START_TEST(security)
     test_impersonation_cap();
     test_impersonation_cap_pipe();
     test_privilege_levels();
+    test_lowbox_privileges();
     test_SetEntriesInAclW();
     test_SetEntriesInAclA();
     test_CreateDirectoryA();
