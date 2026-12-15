@@ -415,6 +415,9 @@ void wayland_layer_bind_dmabuf(struct wl_registry *registry, uint32_t id, uint32
 void wayland_layer_bind_presentation(struct wl_registry *registry, uint32_t id, uint32_t version);
 BOOL wayland_layers_supported(void);
 void wayland_layers_detach(struct wl_surface *parent);
+void wayland_layers_stack(HWND target, struct wl_surface *parent,
+                          void (*add)(void *context, struct wl_surface *wl_surface, struct wl_subsurface *wl_subsurface),
+                          void *context);
 void wayland_layers_window_destroyed(HWND hwnd);
 void *wayland_layer_create(HWND hwnd);
 BOOL wayland_layer_set_buffers(void *layer, UINT count, const struct opengl_layer_buffer *buffers, SIZE size,
