@@ -38,6 +38,8 @@ static LONG (WINAPI * pGetPackageFullName)(HANDLE, UINT32 *, WCHAR *);
 static LONG (WINAPI * pGetPackageFullNameFromToken)(HANDLE, UINT32 *, WCHAR *);
 static LONG (WINAPI * pPackageFullNameFromId)(const PACKAGE_ID *, UINT32 *, WCHAR *);
 static LONG (WINAPI * pPackageIdFromFullName)(const WCHAR *, UINT32, UINT32 *, BYTE *);
+static LONG (WINAPI * pAppPolicyGetWindowingModel)(HANDLE, AppPolicyWindowingModel *);
+static LONG (WINAPI * pAppPolicyGetThreadInitializationType)(HANDLE, AppPolicyThreadInitializationType *);
 
 static NTSTATUS (WINAPI * pNtQuerySystemInformation)(SYSTEM_INFORMATION_CLASS, void *, ULONG, ULONG *);
 static NTSTATUS (WINAPI * pRtlGetVersion)(RTL_OSVERSIONINFOEXW *);
@@ -73,6 +75,8 @@ static void init_function_pointers(void)
     {
         GET_PROC(GetPackageFamilyNameFromToken);
         GET_PROC(GetPackageFullNameFromToken);
+        GET_PROC(AppPolicyGetWindowingModel);
+        GET_PROC(AppPolicyGetThreadInitializationType);
     }
 
     hmod = GetModuleHandleA("ntdll.dll");
@@ -1384,6 +1388,41 @@ static void check_explicit_package_call(const char *api_name, const char *handle
             "%s(%s, 64, buffer) modified buffer.\n", api_name, handle_desc);
 }
 
+/* A program without a package is a classic desktop program whose threads start with nothing initialized, for the
+ * pseudo handles of the current tokens and for a real token handle. */
+static void test_app_policy_unpackaged(void)
+{
+    HANDLE tokens[4], token;
+    AppPolicyThreadInitializationType init;
+    AppPolicyWindowingModel model;
+    unsigned int i;
+    LONG ret;
+
+    if (!pAppPolicyGetWindowingModel || !pAppPolicyGetThreadInitializationType)
+    {
+        win_skip("AppPolicy functions are not available.\n");
+        return;
+    }
+    ret = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token);
+    ok(ret, "OpenProcessToken failed: %lu.\n", GetLastError());
+    tokens[0] = GetCurrentProcessToken();
+    tokens[1] = GetCurrentThreadToken();
+    tokens[2] = GetCurrentThreadEffectiveToken();
+    tokens[3] = token;
+    for (i = 0; i < ARRAY_SIZE(tokens); ++i)
+    {
+        model = 0xdead;
+        ret = pAppPolicyGetWindowingModel(tokens[i], &model);
+        ok(ret == ERROR_SUCCESS, "%u: AppPolicyGetWindowingModel returned %ld.\n", i, ret);
+        ok(model == AppPolicyWindowingModel_ClassicDesktop, "%u: got windowing model %d.\n", i, model);
+        init = 0xdead;
+        ret = pAppPolicyGetThreadInitializationType(tokens[i], &init);
+        ok(ret == ERROR_SUCCESS, "%u: AppPolicyGetThreadInitializationType returned %ld.\n", i, ret);
+        ok(init == AppPolicyThreadInitializationType_None, "%u: got thread initialization %d.\n", i, init);
+    }
+    CloseHandle(token);
+}
+
 static void test_package_identity_unpackaged(void)
 {
     static const struct
@@ -1568,4 +1607,5 @@ START_TEST(version)
     test_PackageIdFromFullName();
     test_PackageFullNameFromId();
     test_package_identity_unpackaged();
+    test_app_policy_unpackaged();
 }
