@@ -475,8 +475,7 @@ static void open_done( struct xp_open *op, unsigned int status )
     op->phase = XP_DONE;
     op->status = status;
     op->query = NULL;
-    free( op->desc );
-    op->desc = NULL;
+    /* op->desc stays: the held end goes only to an open by the same identity (R1) */
     async_wake_up( &op->waiters, open_wait_status( status ) );
     op->timeout = add_timeout_user( -(timeout_t)XP_HOLD_SECONDS * TICKS_PER_SEC, open_hold_expire, op );
 }
@@ -663,9 +662,16 @@ struct object *x_pipe_open( struct object *pipe, const WCHAR *name, data_size_t 
             return NULL;
         }
         /* the orchestrator's condition 1: the held end goes only to the same process's open of the same name with
-         * no more access and the same quality of service; any other open drops it and starts afresh */
-        if (!(access & ~op->access) && open_file_sqos == op->sqos)
+         * no more access and the same quality of service, and (the reviewer's R1) by the same identity: the
+         * caller's token described now must match, byte for byte, the one the open was made with, so a thread
+         * impersonating someone else cannot take an end bound to another thread's token; any other open drops it
+         * and starts afresh */
+        if (!(access & ~op->access) && open_file_sqos == op->sqos && op->desc &&
+            (desc = x_describe_caller( current, &desc_size, &status )))
         {
+            int same = desc_size == op->desc_size && !memcmp( desc, op->desc, desc_size );
+            free( desc );
+            if (!same) goto fresh;
             status = op->status;
             op->sock = -1;
             open_free( op );
@@ -678,6 +684,7 @@ struct object *x_pipe_open( struct object *pipe, const WCHAR *name, data_size_t 
              * end's session for GetNamedPipeServerSessionId */
             return pipe_bridge_client( pipe, sock, access, granted, 0, server_session, options );
         }
+    fresh:
         open_free( op );
     }
     if (!pipe_bridge_request_ok( pipe, access )) return NULL;
