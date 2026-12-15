@@ -1687,15 +1687,15 @@ static struct privilege *token_find_privilege( struct token *token, struct luid 
     return NULL;
 }
 
-/* may a token of this integrity level enable the privilege? Measured on Windows 10 with High, Medium and Low copies
- * of an elevated administrator's token, every privilege that token holds (docs/STOCK_CHANGES.md, "B99 correction",
- * row G):
- * - High and above: all.
- * - Medium: all except SeTakeOwnership, SeLoadDriver, SeBackup, SeRestore, SeDebug, SeImpersonate and
+/* may a token of this integrity level enable the privilege? Measured on Windows 10 with System, High, Medium and Low
+ * copies of an elevated administrator's token and of SYSTEM's, every privilege those tokens hold
+ * (docs/STOCK_CHANGES.md, "B99 correction", table G):
+ * - High and System: all.
+ * - Medium: all except SeTcb, SeTakeOwnership, SeLoadDriver, SeBackup, SeRestore, SeDebug, SeImpersonate and
  *   SeDelegateSessionUserImpersonate.
  * - Below Medium: only SeChangeNotify, SeUndock and SeIncreaseWorkingSet.
- * Privileges the administrator's token does not hold (SeCreateToken, SeAssignPrimaryToken, SeLockMemory, SeTcb,
- * SeCreatePermanent, SeAudit, SeRelabel and the rest) were not measured and are refused below High (fail closed).
+ * Privileges neither token holds (SeCreateToken, SeRelabel, SeMachineAccount, SeSyncAgent, SeEnableDelegation,
+ * SeTrustedCredManAccess) could not be measured and are refused below High (fail closed).
  * Without this, a Low copy whose SeImpersonatePrivilege the lowering disabled could enable it again and impersonate
  * its High parent */
 static int privilege_allowed_at( struct luid luid, unsigned int integrity_rid )
@@ -1708,6 +1708,10 @@ static int privilege_allowed_at( struct luid luid, unsigned int integrity_rid )
     case 25: /* SeUndockPrivilege */
     case 33: /* SeIncreaseWorkingSetPrivilege */
         return 1;
+    case 3:  /* SeAssignPrimaryTokenPrivilege */
+    case 4:  /* SeLockMemoryPrivilege */
+    case 16: /* SeCreatePermanentPrivilege */
+    case 21: /* SeAuditPrivilege */
     case 5:  /* SeIncreaseQuotaPrivilege */
     case 8:  /* SeSecurityPrivilege */
     case 11: /* SeSystemProfilePrivilege */
@@ -1723,7 +1727,7 @@ static int privilege_allowed_at( struct luid luid, unsigned int integrity_rid )
     case 34: /* SeTimeZonePrivilege */
     case 35: /* SeCreateSymbolicLinkPrivilege */
         return integrity_rid >= SECURITY_MANDATORY_MEDIUM_RID;
-    default: /* High only: 9, 10, 17, 18, 20, 29, 36 measured; the rest not measured */
+    default: /* High only: 7, 9, 10, 17, 18, 20, 29, 36 measured; 2, 6, 26, 27, 31, 32 not measurable */
         return 0;
     }
 }

@@ -10264,6 +10264,9 @@ static void test_privilege_levels(void)
     }
     tests[] =
     {
+        { "SeTcbPrivilege", FALSE, FALSE },
+        { "SeAssignPrimaryTokenPrivilege", TRUE, FALSE },
+        { "SeAuditPrivilege", TRUE, FALSE },
         { "SeTakeOwnershipPrivilege", FALSE, FALSE },
         { "SeLoadDriverPrivilege", FALSE, FALSE },
         { "SeBackupPrivilege", FALSE, FALSE },
