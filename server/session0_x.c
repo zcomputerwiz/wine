@@ -1206,6 +1206,17 @@ unsigned int x_peer_session( const struct x_peer *peer )
     return peer->session;
 }
 
+/* B284 (R2's fan-out): session 0's peers whose link is up now; a lost one is not asked */
+unsigned int x_peers_list( struct x_peer **list, unsigned int max )
+{
+    struct x_peer *peer;
+    unsigned int count = 0;
+
+    LIST_FOR_EACH_ENTRY( peer, &peers, struct x_peer, entry )
+        if (peer->conn && count < max) list[count++] = peer;
+    return count;
+}
+
 uid_t x_peer_uid( const struct x_peer *peer )
 {
     return peer->uid;
@@ -1604,6 +1615,17 @@ void x_peer_reply( struct x_peer *peer, unsigned int type, unsigned int call, un
     if (peer->conn) x_reply( peer->conn, &hdr, status, ref, body, size );
 }
 
+/* B284 (session0_xpipe.c): a successful reply with one descriptor (taken), on peer's current link */
+void x_peer_reply_fd( struct x_peer *peer, const struct wex_x_header *req, const void *body, size_t size, int fd )
+{
+    if (!peer->conn)
+    {
+        if (fd != -1) close( fd );
+        return;
+    }
+    x_reply_fd( peer->conn, req, 0, body, size, NULL, 0, fd );
+}
+
 /* B216 step 2: a reference for peer to a process of this server, as an OPEN of WEX_X_KIND_PROCESS makes, with
  * exactly the rights given and the caller's token; its id, or 0 */
 unsigned long long x_issue_process_ref( struct x_peer *peer, struct object *process, unsigned int access,
@@ -1648,6 +1670,10 @@ static void x_serve( struct x_conn *conn, const struct wex_x_header *hdr, const 
         return;
     case WEX_X_LAUNCH_CTL:  /* B216 step 2: resume or end a launch */
         x_reply( conn, hdr, x_launch_ctl_serve( conn->peer, body, size ), 0, NULL, 0 );
+        return;
+    case WEX_X_PIPE_WAIT:   /* B284: session 0 to a user's server (session0_xpipe.c) */
+    case WEX_X_PIPE_OPEN:
+        x_pipe_serve( conn->peer, hdr, body, size );
         return;
     case WEX_X_WAIT:  /* X1 */
         x_serve_wait( conn, hdr, body, size );

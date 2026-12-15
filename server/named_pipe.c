@@ -147,6 +147,8 @@ struct named_pipe
     struct async_queue  waiters;     /* list of clients waiting to connect */
     WCHAR              *s0_name;     /* WineExplorer T5.2: a pipe of session 0 (opening it bridges there) */
     data_size_t         s0_len;
+    int                 s0_reverse;  /* B284, session 0: s0_name is an ncalrpc endpoint of a linked session's server
+                                      * (session0_xpipe.c opens it there) */
     struct process     *creator;     /* B162: the process that made the first instance (it may add instances) */
 };
 
@@ -302,6 +304,8 @@ static void pipe_bridge_update_events( struct pipe_end *end );
 static void pipe_bridge_closed( struct pipe_end *end, unsigned int status );
 static struct object *pipe_bridge_open_remote( struct named_pipe *pipe, unsigned int access, unsigned int options );
 static struct object *pipe_bridge_lookup( struct unicode_str *name );
+static struct object *pipe_reverse_lookup( struct unicode_str *name );
+static int is_lrpc_pipe_name( const WCHAR *name, data_size_t len );
 
 static void named_pipe_device_dump( struct object *obj, int verbose );
 static bool named_pipe_device_init( struct object *obj, const void *init_data );
@@ -674,6 +678,8 @@ static struct object *named_pipe_device_lookup_name( struct object *obj, struct 
     if ((found = find_object( device->pipes, *name, attr | OBJ_CASE_INSENSITIVE )))
         name->len = 0;
     else if (session0_client && (found = pipe_bridge_lookup( name )))
+        name->len = 0;
+    else if (session0_server && (found = pipe_reverse_lookup( name )))  /* B284 */
         name->len = 0;
 
     return found;
@@ -1957,6 +1963,8 @@ static struct object *named_pipe_open_file( struct object *obj, unsigned int acc
             set_error( STATUS_BAD_IMPERSONATION_LEVEL );
             return NULL;
         }
+        /* B284: in session 0, an endpoint of a linked session's server (its X call, then the open again) */
+        if (pipe->s0_reverse) return x_pipe_open( &pipe->obj, pipe->s0_name, pipe->s0_len, access, options );
         return pipe_bridge_open_remote( pipe, access, options );
     }
     /* the pipe's descriptor decides who may open it (B159, by Windows' client rules since B179): the client end has
@@ -2054,6 +2062,14 @@ static void named_pipe_dir_ioctl( struct fd *fd, ioctl_code_t code, struct async
             params.name.str = buffer->Name;
             params.name.len = (buffer->NameLength / sizeof(WCHAR)) * sizeof(WCHAR);
             if (!(pipe = open_named_object( &params ))) return;
+            if (pipe->s0_name && pipe->s0_reverse)
+            {
+                /* B284 (R5): an endpoint of a linked session's server; the async waits for its X call */
+                x_pipe_wait( pipe->s0_name, pipe->s0_len, async,
+                             buffer->TimeoutSpecified ? buffer->Timeout.QuadPart : pipe->timeout );
+                release_object( pipe );
+                return;
+            }
             if (pipe->s0_name)
             {
                 /* T5.2: a pipe of session 0. A missing one is not found, as on Windows, else an RPC client's
@@ -2192,6 +2208,15 @@ DECL_HANDLER(create_named_pipe)
             release_object( pipe );
             return;
         }
+    }
+    /* B284 (R1): a service's ncalrpc name made in session 0 stays session 0's (the remembered set); is_lrpc_pipe_name
+     * leaves out the dynamic LRPC<pid>.<n> names (C1) */
+    if (reply->created && session0_server)
+    {
+        data_size_t name_len;
+        const WCHAR *name = get_object_name( &pipe->obj, &name_len );
+
+        if (name && is_lrpc_pipe_name( name, name_len )) x_pipe_remember( name, name_len, current->process );
     }
 
     if (!reply->created)
@@ -2686,14 +2711,32 @@ static int is_lrpc_pipe_name( const WCHAR *name, data_size_t len )
 /* a user's server: a name under WexSession0\ names a pipe of session 0. So does an ncalrpc endpoint (lrpc\...) that
  * this server does not have: on Windows one namespace serves every session, and a service in session 0 offers its
  * RPC interface to the users' programs that way (B17). The object stands for the pipe in the open. */
-static struct object *pipe_bridge_lookup( struct unicode_str *name )
+/* the object that stands for a pipe of another server in an open or a wait (T5.2, B284): name in that server */
+static struct object *pipe_bridge_placeholder( const WCHAR *name, data_size_t len, int reverse )
 {
-    static const WCHAR prefix[] = {'W','e','x','S','e','s','s','i','o','n','0','\\'};
-    data_size_t prefix_len = sizeof(prefix);
     struct named_pipe_init_data data = { .maxinstances = 1, .outsize = 65536, .insize = 65536,
                                          .sharing = FILE_SHARE_READ | FILE_SHARE_WRITE,
                                          .flags = NAMED_PIPE_MESSAGE_STREAM_WRITE };
     struct named_pipe *pipe;
+
+    /* B284: NMPWAIT_USE_DEFAULT_WAIT (rpcrt4's wait after ERROR_PIPE_BUSY) outlasts the X call's reply timeout */
+    if (reverse) data.timeout = -(timeout_t)X_PIPE_DEFAULT_WAIT * TICKS_PER_SEC;
+    if (!(pipe = alloc_object( &named_pipe_ops ))) return NULL;
+    named_pipe_init( &pipe->obj, &data );
+    if (!(pipe->s0_name = memdup( name, len )))
+    {
+        release_object( pipe );
+        return NULL;
+    }
+    pipe->s0_len = len;
+    pipe->s0_reverse = reverse;
+    return &pipe->obj;
+}
+
+static struct object *pipe_bridge_lookup( struct unicode_str *name )
+{
+    static const WCHAR prefix[] = {'W','e','x','S','e','s','s','i','o','n','0','\\'};
+    data_size_t prefix_len = sizeof(prefix);
 
     if (is_lrpc_pipe_name( name->str, name->len ))
     {
@@ -2701,27 +2744,44 @@ static struct object *pipe_bridge_lookup( struct unicode_str *name )
         prefix_len = 0;  /* the same name there */
     }
     else if (name->len <= prefix_len || memicmp_strW( name->str, prefix, prefix_len )) return NULL;
-    if (!(pipe = alloc_object( &named_pipe_ops ))) return NULL;
-    named_pipe_init( &pipe->obj, &data );
-    if (!(pipe->s0_name = memdup( (const char *)name->str + prefix_len, name->len - prefix_len )))
-    {
-        release_object( pipe );
+    return pipe_bridge_placeholder( (const WCHAR *)((const char *)name->str + prefix_len), name->len - prefix_len, 0 );
+}
+
+/* B284, session 0: an ncalrpc endpoint that session 0 does not have may be a linked session's (R1: never a name that
+ * is session 0's; a creation here makes its own) */
+static struct object *pipe_reverse_lookup( struct unicode_str *name )
+{
+    if (creating_pipe || !is_lrpc_pipe_name( name->str, name->len ) ||
+        !x_pipe_reverse_allowed( name->str, name->len ))
         return NULL;
-    }
-    pipe->s0_len = name->len - prefix_len;
-    return &pipe->obj;
+    return pipe_bridge_placeholder( name->str, name->len, 1 );
 }
 
 /* a user's server: open a pipe of session 0 for the current thread */
 
-static struct object *pipe_bridge_open_remote( struct named_pipe *pipe, unsigned int access, unsigned int options )
+/* B164: rights that could only change a bridged client's proxy end, never the other server's pipe, are not given:
+ * refused when asked by name (a FIXME once), dropped from MAXIMUM_ALLOWED by pipe_bridge_client. 0 when refused, with
+ * the error set (either direction, B284 C2) */
+int pipe_bridge_request_ok( struct object *obj, unsigned int access )
 {
     static const unsigned int proxy_rights = WRITE_DAC | WRITE_OWNER | ACCESS_SYSTEM_SECURITY;
+    unsigned int instance, asked = pipe_client_request( obj, access, &instance ) | instance;
+
+    if (!(access & MAXIMUM_ALLOWED) && (asked & proxy_rights))
+    {
+        static int warned;
+        if (!warned++) fprintf( stderr, "FIXME: a bridged pipe's client end refuses %#x (a proxy's descriptor)\n",
+                                asked & proxy_rights );
+        set_error( STATUS_ACCESS_DENIED );
+        return 0;
+    }
+    return 1;
+}
+
+static struct object *pipe_bridge_open_remote( struct named_pipe *pipe, unsigned int access, unsigned int options )
+{
     struct token *token = current->token ? current->token : current->process->token;
-    unsigned int granted = 0, server_pid = 0, asked, instance;
-    struct security_descriptor *sd;
-    struct pipe_bridge *bridge;
-    struct pipe_end *client;
+    unsigned int granted = 0, server_pid = 0;
     int sock;
 
     if (!token)
@@ -2729,23 +2789,33 @@ static struct object *pipe_bridge_open_remote( struct named_pipe *pipe, unsigned
         set_error( STATUS_ACCESS_DENIED );
         return NULL;
     }
-    /* B164: rights that could only change this proxy end, never session 0's pipe, are not given: refused when asked
-     * by name (a FIXME once), dropped from MAXIMUM_ALLOWED below */
-    asked = pipe_client_request( &pipe->obj, access, &instance ) | instance;
-    if (!(access & MAXIMUM_ALLOWED) && (asked & proxy_rights))
-    {
-        static int warned;
-        if (!warned++) fprintf( stderr, "FIXME: a session 0 pipe's client end refuses %#x (a proxy's descriptor)\n",
-                                asked & proxy_rights );
-        set_error( STATUS_ACCESS_DENIED );
-        return NULL;
-    }
+    if (!pipe_bridge_request_ok( &pipe->obj, access )) return NULL;
     /* B104: the opener's quality of service goes with it; session 0's server impersonates it no higher */
     if ((sock = session0_open_pipe( token, pipe->s0_name, pipe->s0_len, access, open_file_sqos, &granted,
                                     &server_pid )) == -1)
         return NULL;
-    /* session 0 checked the request as a local open is checked (pipe_client_check); its grant is narrowed to what
-     * was asked all the same (cheap, and it catches our own bugs) */
+    /* GetNamedPipeServerProcessId: session 0's process, as session 0 answered. Session 0's ids come from blocks no
+     * session's server has (R6), so it names no process here; it stays after the server closes, as a local one.
+     * GetNamedPipeServerSessionId: the pipe is session 0's */
+    return pipe_bridge_client( &pipe->obj, sock, access, granted, server_pid, 0, options );
+}
+
+/* the client end of a bridged open, either direction (T5.2, B284 C2): its peer is a bridge over sock (owned from now
+ * on), its grant what the other server granted, narrowed to what was asked (B164), its descriptor the proxy's (B183) */
+struct object *pipe_bridge_client( struct object *obj, int sock, unsigned int access, unsigned int granted,
+                                   unsigned int server_pid, unsigned int server_session, unsigned int options )
+{
+    static const unsigned int proxy_rights = WRITE_DAC | WRITE_OWNER | ACCESS_SYSTEM_SECURITY;
+    struct named_pipe *pipe = (struct named_pipe *)obj;
+    struct security_descriptor *sd;
+    struct pipe_bridge *bridge;
+    struct pipe_end *client;
+    unsigned int asked, instance;
+
+    assert( obj->ops == &named_pipe_ops );
+    asked = pipe_client_request( &pipe->obj, access, &instance ) | instance;
+    /* the other server checked the request as a local open is checked (pipe_client_check); its grant is narrowed to
+     * what was asked all the same (cheap, and it catches our own bugs) */
     if (!(access & MAXIMUM_ALLOWED)) granted &= asked;
     granted &= ~proxy_rights;
     if (!(sd = make_proxy_sd( granted )))  /* B183: the one proxy descriptor */
@@ -2765,9 +2835,7 @@ static struct object *pipe_bridge_open_remote( struct named_pipe *pipe, unsigned
         return NULL;
     }
     client->bridged_sd = sd;
-    client->server_session = 0;  /* GetNamedPipeServerSessionId: the pipe is session 0's */
-    /* GetNamedPipeServerProcessId: session 0's process, as session 0 answered. Session 0's ids come from blocks no
-     * session's server has (R6), so it names no process here; it stays after the server closes, as a local one */
+    client->server_session = server_session;
     client->server_pid = server_pid;
     client->connection = &bridge->pipe_end;
     bridge->pipe_end.connection = client;
@@ -2799,7 +2867,7 @@ static int pipe_bridge_allowed( const WCHAR *name, data_size_t len )
  * (owned from now on); the status for the session's server */
 /* session 0: the pipe NAME that a session's program may reach (a name on the list, or an ncalrpc endpoint of a
  * linked session's server); NULL with *status set */
-static struct named_pipe *pipe_bridge_find( const WCHAR *name, data_size_t len, uid_t uid, int session,
+static struct named_pipe *pipe_bridge_find( const WCHAR *name, data_size_t len, uid_t uid, int session, int reverse,
                                             unsigned int *status )
 {
     static const WCHAR device[] = {'\\','D','e','v','i','c','e','\\','N','a','m','e','d','P','i','p','e','\\'};
@@ -2808,7 +2876,9 @@ static struct named_pipe *pipe_bridge_find( const WCHAR *name, data_size_t len, 
     WCHAR *path;
     int allowed = 0;
 
-    if (!len || len % sizeof(WCHAR) || !(allowed = pipe_bridge_allowed( name, len )) ||
+    /* B284 (R6): towards a session's server only ncalrpc endpoints, never session 0's own list */
+    if (reverse) allowed = len && !(len % sizeof(WCHAR)) && is_lrpc_pipe_name( name, len );
+    if (!len || len % sizeof(WCHAR) || !(allowed = reverse ? allowed : pipe_bridge_allowed( name, len )) ||
         (allowed >= 2 && session < 0))
     {
         fprintf( stderr, "session0: pipe open refused for uid %u: %s\n", (unsigned int)uid,
@@ -2829,6 +2899,14 @@ static struct named_pipe *pipe_bridge_find( const WCHAR *name, data_size_t len, 
     pipe = open_named_object( &params );
     free( path );
     if (!pipe) *status = get_error() ? get_error() : STATUS_OBJECT_NAME_NOT_FOUND;
+    /* B284 (R6): never a pipe of a third server: a stand-in that this server's lookup made (T5.2's in a user's
+     * server, B284's in session 0) is not here; a bridged open is never bridged on */
+    else if (pipe->s0_name)
+    {
+        release_object( pipe );
+        *status = STATUS_OBJECT_NAME_NOT_FOUND;
+        return NULL;
+    }
     /* an ncalrpc endpoint that a per-session service's process made (its token's marker, set by services.exe):
      * every session runs its own instance, so a session that lacks its own must not reach session 0's (Wine's
      * per-session services check no callers, and on Windows they are one service). As if it were not here. The
@@ -2852,15 +2930,30 @@ static struct named_pipe *pipe_bridge_find( const WCHAR *name, data_size_t len, 
 unsigned int pipe_bridge_query( const WCHAR *name, data_size_t len, uid_t uid, int session )
 {
     unsigned int status = STATUS_SUCCESS;
-    struct named_pipe *pipe = pipe_bridge_find( name, len, uid, session, &status );
+    struct named_pipe *pipe = pipe_bridge_find( name, len, uid, session, 0, &status );
 
     if (pipe) release_object( pipe );
     return status;
 }
 
+/* B284, a user's server: whether it has the ncalrpc endpoint NAME, for session 0's wait (no instance is taken) */
+unsigned int pipe_reverse_query( const WCHAR *name, data_size_t len, uid_t uid )
+{
+    unsigned int status = STATUS_SUCCESS;
+    struct named_pipe *pipe = pipe_bridge_find( name, len, uid, 0, 1, &status );
+
+    if (pipe) release_object( pipe );
+    return status;
+}
+
+/* connect an opener of another server (its token as this server bound it) to a listening instance of the pipe NAME
+ * here, over sock (owned from now on). T5.2: session 0, for a session's opener (session: the opener's server's);
+ * B284 (reverse, C2): a user's server, for session 0's opener (session 0, client_pid one of session 0's ids, no
+ * lease). *server_session: the session of the server end's process */
 unsigned int pipe_bridge_accept( struct token *token, const WCHAR *name, data_size_t len, int sock, uid_t uid,
-                                 int session, unsigned int client_pid, unsigned int lease, unsigned int access,
-                                 unsigned int sqos, unsigned int *granted, unsigned int *server_pid )
+                                 int session, int reverse, unsigned int client_pid, unsigned int lease,
+                                 unsigned int access, unsigned int sqos, unsigned int *granted,
+                                 unsigned int *server_pid, unsigned int *server_session )
 {
     /* B164: the client's own request (access), checked as a local open is (pipe_client_check, B179), with the
      * link-bound token; before, a fixed mask */
@@ -2876,7 +2969,7 @@ unsigned int pipe_bridge_accept( struct token *token, const WCHAR *name, data_si
         close( sock );
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    if (!(pipe = pipe_bridge_find( name, len, uid, session, &status )))
+    if (!(pipe = pipe_bridge_find( name, len, uid, session, reverse, &status )))
     {
         close( sock );
         return status;
@@ -2884,7 +2977,7 @@ unsigned int pipe_bridge_accept( struct token *token, const WCHAR *name, data_si
     /* a pipe for a session's system role only: what session 0 mapped (WEX_CALLER_SESSION_SYSTEM). Development mode
      * maps nothing and trusts its own uid (T1 runs every session as one account and opens the name from a program as
      * a carrier for the bridge's checks): there the name stays a rule 2 pipe, as before B132 */
-    if (pipe_bridge_allowed( name, len ) == 3 && !session0_dev_mode() &&
+    if (!reverse && pipe_bridge_allowed( name, len ) == 3 && !session0_dev_mode() &&
         token_caller_class( token ) != WEX_CALLER_SESSION_SYSTEM)
     {
         fprintf( stderr, "session0: pipe open refused for uid %u: only a session's system role opens this pipe\n",
@@ -2924,6 +3017,7 @@ unsigned int pipe_bridge_accept( struct token *token, const WCHAR *name, data_si
     bridge->pipe_end.connection = &server->pipe_end;
     bridge->pipe_end.server_pid = server->pipe_end.server_pid;
     *server_pid = server->pipe_end.server_pid;  /* for the session's client end (the reply's flags) */
+    *server_session = server->pipe_end.server_session;
     bridge->pipe_end.server_session = server->pipe_end.server_session;
     /* B147: the server end keeps the bridged client's bound token too, for impersonation after it leaves */
     if (server->pipe_end.imp_token) release_object( server->pipe_end.imp_token );
@@ -2941,7 +3035,8 @@ unsigned int pipe_bridge_accept( struct token *token, const WCHAR *name, data_si
     server->pipe_end.client_held = NULL;  /* the lease guards a bridged id */
     bridge->pipe_end.client_lease = client_pid ? lease : 0;
     server->pipe_end.client_lease = bridge->pipe_end.client_lease;
-    bridge->pipe_end.client_session = session > 0 ? session : PIPE_SESSION_UNKNOWN;
+    /* B284: session 0's opener is of session 0 */
+    bridge->pipe_end.client_session = reverse ? 0 : session > 0 ? session : PIPE_SESSION_UNKNOWN;
     server->pipe_end.client_session = bridge->pipe_end.client_session;  /* R9: the session of the opener's server */
     list_remove( &server->entry );
     release_object( pipe );

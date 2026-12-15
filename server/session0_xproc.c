@@ -355,10 +355,13 @@ static const struct x_kind_ops process_kind =
     .dup         = xproc_dup,
 };
 
+static void launch_records_ended( unsigned int launcher );
+
 /* a process of this server ended: session 0's subscriptions to it get their death notice */
 void x_process_ended( struct process *process )
 {
     x_object_changed( &process->obj );
+    launch_records_ended( process->id );  /* B284 (R2): a launcher's records end with it */
 }
 
 /* ---- session 0's side: the remote process ---- */
@@ -820,7 +823,60 @@ struct x_launch
     unsigned int   holders;  /* the process stand-in and the thread stand-in */
     int            resumed;
     struct launch_audit *audit;  /* until the session's answer */
+    /* B284 (R2, C2): B216's record is the lookup table of the reverse pipe lookup. Once the session answered, the
+     * launch answers it for its launcher (newest launch wins) until the launcher ends, the session's link is gone or
+     * the launch ended before it ran; it outlives its stand-ins for that, without counting as a holder (A1) */
+    unsigned int   launcher;
+    int            recorded;
+    int            released;  /* no holder is left: freed when the record goes */
+    struct list    record_entry;
 };
+
+static struct list launch_records = LIST_INIT( launch_records );
+
+static void launch_unrecord( struct x_launch *launch )
+{
+    if (!launch->recorded) return;
+    list_remove( &launch->record_entry );
+    launch->recorded = 0;
+    if (launch->released) free( launch );
+}
+
+static void launch_record( struct x_launch *launch, unsigned int launcher )
+{
+    struct x_launch *old, *next;
+
+    LIST_FOR_EACH_ENTRY_SAFE( old, next, &launch_records, struct x_launch, record_entry )
+        if (old->launcher == launcher) launch_unrecord( old );
+    launch->launcher = launcher;
+    launch->recorded = 1;
+    list_add_tail( &launch_records, &launch->record_entry );
+}
+
+static void launch_records_ended( unsigned int launcher )
+{
+    struct x_launch *launch, *next;
+
+    LIST_FOR_EACH_ENTRY_SAFE( launch, next, &launch_records, struct x_launch, record_entry )
+        if (launch->launcher == launcher) launch_unrecord( launch );
+}
+
+/* B284 (R2 step 1): the session the process LAUNCHER launched into last, while that session is linked; 0: none */
+unsigned int x_launch_session_of( unsigned int launcher )
+{
+    struct x_launch *launch, *next;
+
+    LIST_FOR_EACH_ENTRY_SAFE( launch, next, &launch_records, struct x_launch, record_entry )
+    {
+        if (!x_peer_of_session( launch->session ))  /* the session logged off */
+        {
+            launch_unrecord( launch );
+            continue;
+        }
+        if (launch->launcher == launcher) return launch->session;
+    }
+    return 0;
+}
 
 static void launch_ctl( struct x_launch *launch, unsigned int op )
 {
@@ -846,9 +902,16 @@ static void launch_release( struct x_launch *launch )
         fprintf( stderr, "session0: launch %04x in session %u closed before it ran: ended there (A1)\n",
                  launch->pid, launch->session );
         launch_ctl( launch, WEX_LAUNCH_END );
+        launch_unrecord( launch );  /* B284: it never ran, so it serves nothing there */
     }
     /* never answered (session 0's link went, or it was past its deadline): refused, as far as the audit knows */
     launch_audit_queue( launch->audit, STATUS_TIMEOUT );
+    launch->audit = NULL;
+    if (launch->recorded)  /* B284: the record keeps it until the launcher ends or launches again */
+    {
+        launch->released = 1;
+        return;
+    }
     free( launch );
 }
 
@@ -1017,6 +1080,7 @@ static void pcall_launch_done( void *ctx, unsigned int status, const struct wex_
     }
     fprintf( stderr, "session0: launch into session %u started: pid %04x tid %04x\n", x_peer_session( rproc->peer ),
              lr.pid, lr.tid );
+    launch_record( rproc->launch, call->caller->id );  /* B284 (R2): the launcher looks in this session */
     /* the rights are capped here too, whatever the session's server answered (section 6) */
     granted.access &= SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
     pcall_open_granted( call, reply->ref, &granted );
