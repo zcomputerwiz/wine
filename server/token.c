@@ -1687,14 +1687,55 @@ static struct privilege *token_find_privilege( struct token *token, struct luid 
     return NULL;
 }
 
-/* privileges a token below High integrity cannot enable (measured on Windows 10 with Low and Medium copies of an
- * elevated administrator's token: SeImpersonatePrivilege, SeDebugPrivilege and SeBackupPrivilege are refused,
- * SeShutdownPrivilege is enabled; the others are not measured and stay adjustable). Without this, a Low copy whose
- * SeImpersonatePrivilege the lowering disabled could enable it again and impersonate its High parent */
-static int privilege_needs_high( struct luid luid )
+/* may a token of this integrity level enable the privilege? Measured on Windows 10 with High, Medium and Low copies
+ * of an elevated administrator's token, every privilege that token holds (docs/STOCK_CHANGES.md, "B99 correction",
+ * row G):
+ * - High and above: all.
+ * - Medium: all except SeTakeOwnership, SeLoadDriver, SeBackup, SeRestore, SeDebug, SeImpersonate and
+ *   SeDelegateSessionUserImpersonate.
+ * - Below Medium: only SeChangeNotify, SeUndock and SeIncreaseWorkingSet.
+ * Privileges the administrator's token does not hold (SeCreateToken, SeAssignPrimaryToken, SeLockMemory, SeTcb,
+ * SeCreatePermanent, SeAudit, SeRelabel and the rest) were not measured and are refused below High (fail closed).
+ * Without this, a Low copy whose SeImpersonatePrivilege the lowering disabled could enable it again and impersonate
+ * its High parent */
+static int privilege_allowed_at( struct luid luid, unsigned int integrity_rid )
 {
-    return is_equal_luid( luid, SeImpersonatePrivilege ) || is_equal_luid( luid, SeDebugPrivilege ) ||
-           is_equal_luid( luid, SeBackupPrivilege );
+    if (integrity_rid >= SECURITY_MANDATORY_HIGH_RID) return 1;
+    if (luid.high_part) return 0;
+    switch (luid.low_part)
+    {
+    case 23: /* SeChangeNotifyPrivilege */
+    case 25: /* SeUndockPrivilege */
+    case 33: /* SeIncreaseWorkingSetPrivilege */
+        return 1;
+    case 5:  /* SeIncreaseQuotaPrivilege */
+    case 8:  /* SeSecurityPrivilege */
+    case 11: /* SeSystemProfilePrivilege */
+    case 12: /* SeSystemtimePrivilege */
+    case 13: /* SeProfileSingleProcessPrivilege */
+    case 14: /* SeIncreaseBasePriorityPrivilege */
+    case 15: /* SeCreatePagefilePrivilege */
+    case 19: /* SeShutdownPrivilege */
+    case 22: /* SeSystemEnvironmentPrivilege */
+    case 24: /* SeRemoteShutdownPrivilege */
+    case 28: /* SeManageVolumePrivilege */
+    case 30: /* SeCreateGlobalPrivilege */
+    case 34: /* SeTimeZonePrivilege */
+    case 35: /* SeCreateSymbolicLinkPrivilege */
+        return integrity_rid >= SECURITY_MANDATORY_MEDIUM_RID;
+    default: /* High only: 9, 10, 17, 18, 20, 29, 36 measured; the rest not measured */
+        return 0;
+    }
+}
+
+/* lowering a token disables the enabled privileges its new level could not enable (measured: SeImpersonate and
+ * SeDebug at Medium and Low, SeCreateGlobal at Low; SeChangeNotify stays enabled at both) */
+static void token_disable_privileges_for_level( struct token *token, unsigned int integrity_rid )
+{
+    struct privilege *privilege;
+
+    LIST_FOR_EACH_ENTRY( privilege, &token->privileges, struct privilege, entry )
+        if (privilege->enabled && !privilege_allowed_at( privilege->luid, integrity_rid )) privilege->enabled = FALSE;
 }
 
 static unsigned int token_adjust_privileges( struct token *token, const struct luid_attr *privs,
@@ -1717,9 +1758,9 @@ static unsigned int token_adjust_privileges( struct token *token, const struct l
 
         if (privs[i].attrs & SE_PRIVILEGE_REMOVED) privilege_remove( privilege );
         else if ((privs[i].attrs & SE_PRIVILEGE_ENABLED) && !privilege->enabled &&
-                 token->integrity_rid < SECURITY_MANDATORY_HIGH_RID && privilege_needs_high( privs[i].luid ))
+                 !privilege_allowed_at( privs[i].luid, token->integrity_rid ))
         {
-            /* below High, Windows does not enable it: success with ERROR_NOT_ALL_ASSIGNED, it stays disabled */
+            /* Windows does not enable it at this level: success with ERROR_NOT_ALL_ASSIGNED, it stays disabled */
             set_error( STATUS_NOT_ALL_ASSIGNED );
         }
         else
@@ -3272,17 +3313,10 @@ DECL_HANDLER(set_token_integrity_level)
             return;
         }
         kept = token_keeps_system_group( token );
-        /* lowering a token below High disables SeImpersonatePrivilege and SeDebugPrivilege; SeChangeNotifyPrivilege
-         * stays enabled (measured on Windows 10, Medium and Low copies of an elevated administrator's token; the
-         * other privileges are not measured and keep their state). So a Low copy of an elevated token no longer
-         * impersonates its High parent (token_impersonation_level, WineExplorer B99) */
-        if (req->integrity_rid < SECURITY_MANDATORY_HIGH_RID)
-        {
-            struct privilege *priv;
-
-            if ((priv = token_find_privilege( token, SeImpersonatePrivilege, FALSE ))) priv->enabled = FALSE;
-            if ((priv = token_find_privilege( token, SeDebugPrivilege, FALSE ))) priv->enabled = FALSE;
-        }
+        /* lowering a token disables what its new level could not enable (privilege_allowed_at), so a Low copy of an
+         * elevated token no longer impersonates its High parent (token_impersonation_level, WineExplorer B99) */
+        if (req->integrity_rid < token->integrity_rid)
+            token_disable_privileges_for_level( token, req->integrity_rid );
         token_assign_label( token, &label_sid );
         if (kept && !token_keeps_system_group( token )) processes_lose_system_group( token );
         release_object( token );

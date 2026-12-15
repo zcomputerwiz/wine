@@ -10252,6 +10252,82 @@ static void check_cannot_enable_impersonate( const char *what, HANDLE token )
         token_privilege_state( token, "SeImpersonatePrivilege" ) );
 }
 
+/* which privileges a lowered copy can enable, by level (measured on Windows 10, every privilege of an elevated
+ * administrator's token): Medium refuses seven of them, Low allows three; refused is success with
+ * ERROR_NOT_ALL_ASSIGNED and the privilege left as it was */
+static void test_privilege_levels(void)
+{
+    static const struct
+    {
+        const char *name;
+        BOOL medium, low;
+    }
+    tests[] =
+    {
+        { "SeTakeOwnershipPrivilege", FALSE, FALSE },
+        { "SeLoadDriverPrivilege", FALSE, FALSE },
+        { "SeBackupPrivilege", FALSE, FALSE },
+        { "SeRestorePrivilege", FALSE, FALSE },
+        { "SeDebugPrivilege", FALSE, FALSE },
+        { "SeImpersonatePrivilege", FALSE, FALSE },
+        { "SeShutdownPrivilege", TRUE, FALSE },
+        { "SeSecurityPrivilege", TRUE, FALSE },
+        { "SeSystemtimePrivilege", TRUE, FALSE },
+        { "SeIncreaseQuotaPrivilege", TRUE, FALSE },
+        { "SeCreateGlobalPrivilege", TRUE, FALSE },
+        { "SeUndockPrivilege", TRUE, TRUE },
+        { "SeIncreaseWorkingSetPrivilege", TRUE, TRUE },
+        { "SeChangeNotifyPrivilege", TRUE, TRUE },
+    };
+    static SID level_sid = {SID_REVISION, 1, {SECURITY_MANDATORY_LABEL_AUTHORITY}, {0}};
+    static const DWORD levels[] = { SECURITY_MANDATORY_MEDIUM_RID, SECURITY_MANDATORY_LOW_RID };
+    TOKEN_MANDATORY_LABEL label = {{0}};
+    TOKEN_PRIVILEGES tp;
+    HANDLE token, copy;
+    DWORD own, i, j;
+    int before;
+    BOOL ret, allowed;
+
+    ret = OpenProcessToken( GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &token );
+    ok( ret, "OpenProcessToken failed with error %lu\n", GetLastError() );
+    if (!ret) return;
+    own = token_integrity( token );
+    for (j = 0; j < ARRAY_SIZE(levels); j++)
+    {
+        if (levels[j] >= own) continue;
+        for (i = 0; i < ARRAY_SIZE(tests); i++)
+        {
+            if (!DuplicateTokenEx( token, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenPrimary, &copy ))
+                continue;
+            level_sid.SubAuthority[0] = levels[j];
+            label.Label.Attributes = SE_GROUP_INTEGRITY;
+            label.Label.Sid = &level_sid;
+            ret = SetTokenInformation( copy, TokenIntegrityLevel, &label, sizeof(label) + GetLengthSid( &level_sid ) );
+            ok( ret, "SetTokenInformation failed with error %lu\n", GetLastError() );
+            before = token_privilege_state( copy, tests[i].name );
+            allowed = levels[j] == SECURITY_MANDATORY_LOW_RID ? tests[i].low : tests[i].medium;
+            if (before == 2)
+                ok( allowed, "%#lx %s: enabled after the lowering\n", levels[j], tests[i].name );
+            if (before == 1)
+            {
+                tp.PrivilegeCount = 1;
+                LookupPrivilegeValueA( NULL, tests[i].name, &tp.Privileges[0].Luid );
+                tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+                SetLastError( 0xdeadbeef );
+                ret = AdjustTokenPrivileges( copy, FALSE, &tp, 0, NULL, NULL );
+                ok( ret, "%#lx %s: AdjustTokenPrivileges failed with error %lu\n", levels[j], tests[i].name,
+                    GetLastError() );
+                ok( GetLastError() == (allowed ? ERROR_SUCCESS : ERROR_NOT_ALL_ASSIGNED), "%#lx %s: got error %lu\n",
+                    levels[j], tests[i].name, GetLastError() );
+                ok( token_privilege_state( copy, tests[i].name ) == (allowed ? 2 : 1), "%#lx %s: state %d\n",
+                    levels[j], tests[i].name, token_privilege_state( copy, tests[i].name ) );
+            }
+            CloseHandle( copy );
+        }
+    }
+    CloseHandle( token );
+}
+
 /* run one integrity level below the parent (which connects as the client): a pipe server whose
  * SeImpersonatePrivilege the lowering disabled, and which cannot enable it again on its own token or a duplicate,
  * gets identification of its higher-integrity parent, through a pipe and by SetThreadToken of the parent's token */
@@ -10797,6 +10873,7 @@ START_TEST(security)
     test_impersonation_level();
     test_impersonation_cap();
     test_impersonation_cap_pipe();
+    test_privilege_levels();
     test_SetEntriesInAclW();
     test_SetEntriesInAclA();
     test_CreateDirectoryA();
