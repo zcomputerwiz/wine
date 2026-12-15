@@ -30,6 +30,7 @@ struct wayland_layer
     HWND hwnd;                          /* the DComp target, its client surface is below the layers */
     struct wl_surface *wl_surface;
     struct wl_surface *parent;          /* the window surface the subsurface belongs to, NULL: none */
+    UINT order;                         /* its place in the z order of the last commit (the layers of one target stack in it) */
     struct wl_subsurface *wl_subsurface;
     struct wp_viewport *wp_viewport;
     struct wp_alpha_modifier_surface_v1 *alpha;
@@ -550,6 +551,34 @@ static void layer_apply(struct wayland_layer *layer, struct wayland_surface *sur
     wl_surface_commit(layer->wl_surface);
 }
 
+/* The layers of target that are subsurfaces of parent, in the z order of their last commit: wayland_surface_restack_subsurfaces
+ * puts them directly above the target's client surface, where wayland_layer_commit placed them (BINT-22). */
+void wayland_layers_stack(HWND target, struct wl_surface *parent,
+                          void (*add)(void *context, struct wl_surface *wl_surface, struct wl_subsurface *wl_subsurface),
+                          void *context)
+{
+    struct wayland_layer *layer, **found = NULL;
+    UINT i, j, count = 0;
+
+    pthread_mutex_lock(&layers_mutex);
+    LIST_FOR_EACH_ENTRY(layer, &layers, struct wayland_layer, entry)
+        if (layer->hwnd == target && layer->parent == parent && layer->wl_subsurface) count++;
+    if (count && (found = malloc(count * sizeof(*found))))
+    {
+        count = 0;
+        LIST_FOR_EACH_ENTRY(layer, &layers, struct wayland_layer, entry)
+        {
+            if (layer->hwnd != target || layer->parent != parent || !layer->wl_subsurface) continue;
+            for (i = count; i && found[i - 1]->order > layer->order; i--) found[i] = found[i - 1];
+            found[i] = layer;
+            count++;
+        }
+        for (j = 0; j < count; j++) add(context, found[j]->wl_surface, found[j]->wl_subsurface);
+        free(found);
+    }
+    pthread_mutex_unlock(&layers_mutex);
+}
+
 BOOL wayland_layer_commit(HWND toplevel, UINT count, void **layers, const struct opengl_layer_state *states)
 {
     struct wayland_client_surface *client;
@@ -603,6 +632,7 @@ BOOL wayland_layer_commit(HWND toplevel, UINT count, void **layers, const struct
                 continue;
             layer->parent = surface->wl_surface;
         }
+        layer->order = i;
         layer_apply(layer, surface, states + i, below);
     }
     pthread_mutex_unlock(&layers_mutex);
