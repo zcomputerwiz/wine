@@ -2230,15 +2230,30 @@ static NTSTATUS get_window_region( HWND hwnd, BOOL surface, HRGN *region, RECT *
     return status;
 }
 
+/* What update_surface_region sets on a window surface: read under the WND pointer by get_surface_region, applied by
+ * apply_surface_region. Applying flushes the surface into the driver, and a driver may take a lock of its own for that
+ * (the Wayland driver's win_data_mutex) while holding it across calls into win32u, which take the user lock: so the flush
+ * must not run with the user lock held (B283). The user lock is the WND pointer's lock, recursive, hence apply_window_pos
+ * applies after its own release_win_ptr. The surface's own lock covers the shape and clip. */
+struct surface_region
+{
+    struct window_surface *surface;  /* a reference, NULL: nothing to apply */
+    HRGN shape;
+    HRGN clip;
+    BOOL has_clip;                   /* clip is to be set */
+    BOOL clip_is_shape;              /* the clip is the shape (a window with a GDI-presented content, or no window region) */
+};
+
 /***********************************************************************
- *           update_surface_region
+ *           get_surface_region
  */
-static void update_surface_region( HWND hwnd )
+static void get_surface_region( HWND hwnd, struct surface_region *sr )
 {
     WND *win = get_win_ptr( hwnd );
     HRGN region, shape = 0;
     RECT visible;
 
+    memset( sr, 0, sizeof(*sr) );
     if (!win || win == WND_DESKTOP || win == WND_OTHER_PROCESS) return;
     if (!win->surface) goto done;
 
@@ -2250,30 +2265,61 @@ static void update_surface_region( HWND hwnd )
         if (win->dwExStyle & WS_EX_LAYOUTRTL) NtUserMirrorRgn( hwnd, shape );
         NtGdiDeleteObjectApp( region );
     }
-    window_surface_set_shape( win->surface, shape );
+    window_surface_add_ref( win->surface );
+    sr->surface = win->surface;
+    sr->shape = shape;
+    shape = 0;
 
     /* a window whose content is presented through GDI (BNPAD-31): its pixel format would cut the client area out of
      * the surface, and there is no drawable of the pixel format to show there */
     if (NtUserGetProp( hwnd, WINE_DCOMP_GDI_PRESENT_PROP ))
     {
-        window_surface_set_clip( win->surface, shape );
+        sr->has_clip = sr->clip_is_shape = TRUE;
         goto done;
     }
 
-
     if (get_window_region( hwnd, TRUE, &region, &visible )) goto done;
-    if (!region) window_surface_set_clip( win->surface, shape );
+    sr->has_clip = TRUE;
+    if (!region) sr->clip_is_shape = TRUE;
     else
     {
         NtGdiOffsetRgn( region, -visible.left, -visible.top );
-        if (shape) NtGdiCombineRgn( region, region, shape, RGN_AND );
-        window_surface_set_clip( win->surface, region );
-        NtGdiDeleteObjectApp( region );
+        if (sr->shape) NtGdiCombineRgn( region, region, sr->shape, RGN_AND );
+        sr->clip = region;
     }
 
 done:
     if (shape) NtGdiDeleteObjectApp( shape );
     release_win_ptr( win );
+}
+
+/***********************************************************************
+ *           apply_surface_region
+ */
+static void apply_surface_region( struct surface_region *sr )
+{
+    if (sr->surface)
+    {
+        window_surface_set_shape( sr->surface, sr->shape );
+        if (sr->has_clip) window_surface_set_clip( sr->surface, sr->clip_is_shape ? sr->shape : sr->clip );
+        window_surface_release( sr->surface );
+    }
+    if (sr->shape) NtGdiDeleteObjectApp( sr->shape );
+    if (sr->clip) NtGdiDeleteObjectApp( sr->clip );
+    memset( sr, 0, sizeof(*sr) );
+}
+
+/***********************************************************************
+ *           update_surface_region
+ *
+ * For callers that hold no WND pointer; apply_window_pos reads and applies separately.
+ */
+static void update_surface_region( HWND hwnd )
+{
+    struct surface_region sr;
+
+    get_surface_region( hwnd, &sr );
+    apply_surface_region( &sr );
 }
 
 
@@ -2486,6 +2532,7 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
     struct window_rects old_rects;
     RECT extra_rects[3];
     struct window_surface *old_surface;
+    struct surface_region region = {0};
     HICON icon, icon_small;
     ICONINFO ii, ii_small;
 
@@ -2559,7 +2606,7 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
 
     if (ret)
     {
-        update_surface_region( surface_win );
+        get_surface_region( surface_win, &region );
         if (((swp_flags & SWP_AGG_NOPOSCHANGE) != SWP_AGG_NOPOSCHANGE) ||
             (swp_flags & (SWP_HIDEWINDOW | SWP_SHOWWINDOW | SWP_STATECHANGED | SWP_FRAMECHANGED)))
             invalidate_dce( win, &old_rects.window );
@@ -2596,6 +2643,9 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
     {
         TRACE( "win %p surface %p -> %p\n", hwnd, old_surface, new_surface );
         register_window_surface( old_surface, new_surface );
+        /* with the user lock released (B283), and after the registration: the flush lets other threads change the
+         * window's surface, which would find new_surface not registered yet */
+        apply_surface_region( &region );
         if (old_surface)
         {
             RECT kept[2];
