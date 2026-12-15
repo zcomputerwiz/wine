@@ -181,6 +181,11 @@ extern void x_peer_reply( struct x_peer *peer, unsigned int type, unsigned int c
                           unsigned long long ref, const void *body, size_t size );
 extern unsigned long long x_issue_process_ref( struct x_peer *peer, struct object *process, unsigned int access,
                                                struct token *token );
+/* B284: a successful reply on peer's current link with one descriptor (taken; closed when the link is lost) */
+extern void x_peer_reply_fd( struct x_peer *peer, const struct wex_x_header *req, const void *body, size_t size,
+                             int fd );
+/* B284: the peers session 0 has now (a linked session's server each), for a fan-out: up to max, their count */
+extern unsigned int x_peers_list( struct x_peer **peers, unsigned int max );
 /* B216 step 2 (session0_xlaunch.c, a user's server): a LAUNCH from session 0 (its reply comes later), a LAUNCH_CTL
  * (its status), and the end of session 0's epoch (its launches that never ran are ended) */
 struct wex_x_header;

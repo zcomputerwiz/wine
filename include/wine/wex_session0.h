@@ -30,9 +30,10 @@
 /* the link message from a user's server to session 0: header, then the token description; SCM_RIGHTS carries
  * the channel. Session 0 answers with a reply. One message per connection. */
 #define WEX_SESSION0_MAGIC    0x30535857  /* "WXS0" */
-#define WEX_SESSION0_VERSION  16  /* 10: X5; 11: B164, PIPE carries the opener's access; 12: X1; 13: B84, the
+#define WEX_SESSION0_VERSION  17  /* 10: X5; 11: B164, PIPE carries the opener's access; 12: X1; 13: B84, the
                                    * elevation policy in the SESSION_ID reply; 14: B104, PIPE carries the
-                                   * opener's quality of service; 15: B216, LAUNCH; 16: B241, ROOT_LAUNCH */
+                                   * opener's quality of service; 15: B216, LAUNCH; 16: B241, ROOT_LAUNCH;
+                                   * 17: B284, PIPE_OPEN and PIPE_WAIT X calls from session 0 */
 #define WEX_SESSION0_MAX_MSG  65536
 
 struct wex_session0_request
@@ -152,6 +153,12 @@ struct wex_session0_order_reply
                                    * re-opened for the rights given, for an event a new reference in the reply's
                                    * header (an owner without the frame answers
                                    * STATUS_NOT_SUPPORTED, so the version stays) */
+#define WEX_X_PIPE_WAIT       19  /* B284: session 0 to a user's server: the name of an lrpc\ pipe (WCHARs); reply:
+                                   * status only (success: the server has the name; no instance is taken) */
+#define WEX_X_PIPE_OPEN       20  /* B284: session 0 to a user's server: struct wex_x_pipe_open, the session 0 caller's
+                                   * description, then the name (WCHARs); reply: struct wex_x_pipe_open_reply and one
+                                   * descriptor, session 0's end of a stream socket joined to a listening instance */
+#define WEX_X_LAST_TYPE       20  /* a new type goes into session0_x.c's x_type_desc too (checked at compile time) */
 #define WEX_X_REPLY           0x80000000
 
 /* OPEN kinds; the lab build has its counter */
@@ -192,6 +199,20 @@ struct wex_x_launch_ctl
 {
     unsigned int       op;          /* WEX_LAUNCH_* */
     unsigned int       pid;
+};
+
+/* B284 (docs/SESSION0_REVERSE_PIPES.md): session 0 opens an ncalrpc endpoint of a linked session's server */
+struct wex_x_pipe_open
+{
+    unsigned int       access;      /* as the opener asked (B164) */
+    unsigned int       sqos;        /* the opener's quality of service (B104, OPEN_SQOS_*) */
+    unsigned int       client_pid;  /* the opener's process in session 0 */
+    unsigned int       name_len;    /* bytes of the name after the description */
+};
+struct wex_x_pipe_open_reply
+{
+    unsigned int       granted;     /* what the user's server granted (pipe_client_check) */
+    unsigned int       server_session; /* the server end's session (GetNamedPipeServerSessionId in session 0) */
 };
 
 /* X5 (M1, C1): the object types of WEX_X_KIND_GLOBAL, each one entry of the routing's table */

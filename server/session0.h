@@ -80,11 +80,45 @@ extern int session0_open_pipe( struct token *token, const WCHAR *name, data_size
 extern unsigned int session0_wait_pipe( struct token *token, const WCHAR *name, data_size_t len );
 extern unsigned int pipe_bridge_query( const WCHAR *name, data_size_t len, uid_t uid, int session );
 /* T5.2, session 0 (named_pipe.c): connect a session's opener to a pipe here over sock (owned from now on);
- * client_pid: the opener's process id, unique across servers (R6), or 0; lease: the serial of the lease of its block */
+ * client_pid: the opener's process id, unique across servers (R6), or 0; lease: the serial of the lease of its block.
+ * B284 (reverse): the same in a user's server, for session 0's opener */
 extern unsigned int pipe_bridge_accept( struct token *token, const WCHAR *name, data_size_t len, int sock,
-                                        uid_t uid, int session, unsigned int client_pid, unsigned int lease,
-                                        unsigned int access, unsigned int sqos, unsigned int *granted,
-                                        unsigned int *server_pid );
+                                        uid_t uid, int session, int reverse, unsigned int client_pid,
+                                        unsigned int lease, unsigned int access, unsigned int sqos,
+                                        unsigned int *granted, unsigned int *server_pid,
+                                        unsigned int *server_session );
+
+/* B284 (docs/SESSION0_REVERSE_PIPES.md): session 0 reaches an ncalrpc endpoint of a linked session's server.
+ * named_pipe.c: a user's server answers session 0's wait; either direction's client end over sock (owned) and the
+ * check of its request */
+struct object;
+struct async;
+struct process;
+#define X_PIPE_DEFAULT_WAIT   6   /* seconds: a reverse placeholder's default wait (NMPWAIT_USE_DEFAULT_WAIT) */
+extern unsigned int pipe_reverse_query( const WCHAR *name, data_size_t len, uid_t uid );
+extern struct object *pipe_bridge_client( struct object *pipe, int sock, unsigned int access, unsigned int granted,
+                                          unsigned int server_pid, unsigned int server_session,
+                                          unsigned int options );
+extern int pipe_bridge_request_ok( struct object *pipe, unsigned int access );
+/* session0_xpipe.c, session 0: R1 (may a name be looked up in the sessions? a name a session 0 process made), the
+ * open and the wait of a placeholder; a user's server: the two X calls */
+extern int x_pipe_reverse_allowed( const WCHAR *name, data_size_t len );
+extern void x_pipe_remember( const WCHAR *name, data_size_t len, struct process *process );
+extern struct object *x_pipe_open( struct object *pipe, const WCHAR *name, data_size_t len, unsigned int access,
+                                   unsigned int options );
+extern void x_pipe_wait( const WCHAR *name, data_size_t len, struct async *async, timeout_t timeout );
+extern void x_pipe_process_ended( unsigned int pid );
+struct x_peer;
+struct wex_x_header;
+extern void x_pipe_serve( struct x_peer *peer, const struct wex_x_header *hdr, const char *body, size_t size );
+/* registry.c (R1): the remembered set, a key of session 0's machine registry */
+extern int lrpc_names_find( const WCHAR *name, data_size_t len, char *image, size_t size );
+extern unsigned int lrpc_names_count(void);
+extern int lrpc_names_at( unsigned int index, WCHAR *name, data_size_t *len, char *image, size_t size );
+extern int lrpc_names_add( const WCHAR *name, data_size_t len, const char *image );
+extern void lrpc_names_remove( const WCHAR *name, data_size_t len );
+/* session0_xproc.c (R2, C2): the session the calling process launched into last (B216's launch record), or 0 */
+extern unsigned int x_launch_session_of( unsigned int launcher_pid );
 /* X0: a token from a description received on the link of the peer of account uid and session; NULL with *status set
  * (session0.c, docs/SESSION0_CROSS_SERVER.md, condition 1) */
 extern struct token *link_bound_token( uid_t uid, unsigned int session, const void *desc, data_size_t size,

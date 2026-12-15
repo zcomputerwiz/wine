@@ -510,6 +510,18 @@ static int get_view_nt_name( const struct memory_view *view, struct unicode_str 
     return 1;
 }
 
+/* WineExplorer B284: the file of the process's main exe (add_process_view puts its view first), or NULL (a builtin
+ * .so exe, or none yet) */
+struct fd *get_process_image_fd( struct process *process )
+{
+    struct memory_view *view;
+
+    if (list_empty( &process->views )) return NULL;
+    view = LIST_ENTRY( list_head( &process->views ), struct memory_view, entry );
+    if (!(view->flags & SEC_IMAGE) || (view->image.image_charact & IMAGE_FILE_DLL)) return NULL;
+    return view->fd;
+}
+
 /* add a view to the process list */
 /* return 1 if this is the main exe view */
 static int add_process_view( struct thread *thread, struct memory_view *view )
