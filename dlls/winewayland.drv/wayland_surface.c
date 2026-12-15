@@ -1867,14 +1867,21 @@ void wayland_surface_ensure_contents(struct wayland_surface *surface)
 {
     struct wayland_shm_buffer *dummy_shm_buffer;
     HRGN damage;
-    int width, height;
+    int width, height, held_width, held_height;
     BOOL needs_contents;
 
     width = surface->window.rect.right - surface->window.rect.left;
     height = surface->window.rect.bottom - surface->window.rect.top;
+    /* win32u crops the surface of a window larger than the virtual screen to the screen (get_surface_rect), so for
+     * such a window the buffer, and with it content_*, is smaller than the window rect for good: compare with what the
+     * surface win32u made for the window can hold, or every DComp Commit or client surface attach replaces the real
+     * content with a transparent dummy (B288). A window that merely grew has a larger surface, so it is still short
+     * of contents. The size comes from the driver's own record of CreateWindowSurface: no user lock is taken here. */
+    held_width = surface->window.surface_width ? min(width, surface->window.surface_width) : width;
+    held_height = surface->window.surface_height ? min(height, surface->window.surface_height) : height;
     needs_contents = surface->window.visible &&
-                     (surface->content_width != width ||
-                      surface->content_height != height);
+                     (surface->content_width != held_width ||
+                      surface->content_height != held_height);
 
     TRACE("surface=%p hwnd=%p needs_contents=%d\n",
           surface, surface->hwnd, needs_contents);
