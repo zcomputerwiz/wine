@@ -1341,6 +1341,12 @@ static const struct IAppServiceConnectionVtbl connection_vtbl =
     connection_remove_ServiceClosed,
 };
 
+struct as_end *as_connection_end( IAppServiceConnection *iface )
+{
+    if (!iface || iface->lpVtbl != &connection_vtbl) return NULL;
+    return &impl_from_IAppServiceConnection( iface )->end;
+}
+
 static HRESULT WINAPI closable_QueryInterface( IClosable *iface, REFIID iid, void **out )
 {
     return connection_QueryInterface( &impl_from_IClosable( iface )->IAppServiceConnection_iface, iid, out );

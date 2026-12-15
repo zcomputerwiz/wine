@@ -3,3 +3,4 @@
 @ stdcall -private DllGetClassObject(ptr ptr ptr)
 @ stdcall -private WexAppServiceHost(ptr ptr)
 @ stdcall -private WexAppServiceHostEx(ptr ptr ptr long ptr)
+@ stdcall -private WexAppServiceAccept(ptr)

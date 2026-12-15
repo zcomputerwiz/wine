@@ -71,6 +71,31 @@ typedef HRESULT (WINAPI *PFN_WexAppServiceHostEx)( WEX_APPSERVICE_INCOMING callb
                                                    void *context, UINT32 flags, UINT32 *hosted );
 
 /*
+ * WexAppServiceAccept (windows.applicationmodel): connection, one that came to a host's callback, has reached the
+ * application: the broker may answer the caller's open (ACCEPT; Success). Once per connection, later calls do
+ * nothing; S_FALSE for a connection already accepted or closed, E_INVALIDARG for one that is not a provider's.
+ * Windows answers an open once the activation reaches the application, before its handler runs (measured: tens of
+ * milliseconds while BackgroundActivated blocks for minutes), and never when the application's App cannot be made.
+ * twinapi.appcore accepts right before it raises BackgroundActivated (or when a XAML component tells it, see
+ * WexBackgroundActivationDeferAccept); a connection whose callback returned without an accept is accepted then.
+ * Get it with GetProcAddress( module, "WexAppServiceAccept" ).
+ */
+typedef HRESULT (WINAPI *PFN_WexAppServiceAccept)( IInspectable *connection );
+
+/*
+ * WexBackgroundActivationDeferAccept and WexBackgroundActivationAccept (twinapi.appcore, for the XAML component): a
+ * XAML application gets OnBackgroundActivated only once its App exists, which in a process started for an app service
+ * is made from the first activation. After WexBackgroundActivationDeferAccept, twinapi.appcore no longer accepts a
+ * connection before it raises BackgroundActivated; the component calls WexBackgroundActivationAccept with the event's
+ * arguments once App exists (right before OnBackgroundActivated). An activation the component never accepts is
+ * accepted when the BackgroundActivated handlers have returned, unless the process ended first (then the caller's open
+ * fails with AppUnavailable, as on Windows when App cannot be made). E_INVALIDARG for arguments that are not
+ * twinapi.appcore's. Get them with GetProcAddress.
+ */
+typedef void (WINAPI *PFN_WexBackgroundActivationDeferAccept)(void);
+typedef HRESULT (WINAPI *PFN_WexBackgroundActivationAccept)( IInspectable *args );
+
+/*
  * WexActivateForAppService (twinapi.appcore, for the app-service broker only): start the application aumid
  * (PackageFamilyName!AppId) for an open of one of its package's in-process services, as
  * IApplicationActivationManager::ActivateApplication starts an application (the caller's own token duplicated, the
