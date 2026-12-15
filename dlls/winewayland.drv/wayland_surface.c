@@ -934,6 +934,7 @@ static void wayland_surface_reconfigure_size(struct wayland_surface *surface,
 struct subsurface_stack
 {
     HWND toplevel;
+    struct wl_surface *parent;     /* the toplevel's surface: its layers are subsurfaces of it */
     struct wayland_subsurface_entry *entries;
     UINT count, size;
 };
@@ -971,6 +972,11 @@ static HWND *list_siblings_from(HWND first)
     }
 }
 
+static void subsurface_stack_add_layer(void *context, struct wl_surface *wl_surface, struct wl_subsurface *wl_subsurface)
+{
+    subsurface_stack_add(context, wl_surface, wl_subsurface);
+}
+
 static void subsurface_stack_add_client(struct subsurface_stack *stack, HWND hwnd)
 {
     struct wayland_win_data *data;
@@ -980,6 +986,8 @@ static void subsurface_stack_add_client(struct subsurface_stack *stack, HWND hwn
     if ((client = data->client_surface) && client->wl_subsurface && client->toplevel == stack->toplevel)
         subsurface_stack_add(stack, client->wl_surface, client->wl_subsurface);
     wayland_win_data_release(data);
+    /* the DirectComposition layers of the window follow its client surface, as wayland_layer_commit placed them (BINT-22) */
+    wayland_layers_stack(hwnd, stack->parent, subsurface_stack_add_layer, stack);
 }
 
 /* the client surfaces of the descendants of parent in Win32 paint order: a window, then its own children, above the
@@ -1012,7 +1020,7 @@ static void subsurface_stack_add_children(struct subsurface_stack *stack, HWND p
  */
 void wayland_surface_restack_subsurfaces(struct wayland_surface *surface)
 {
-    struct subsurface_stack stack = {.toplevel = surface->hwnd};
+    struct subsurface_stack stack = {.toplevel = surface->hwnd, .parent = surface->wl_surface};
     struct wl_surface *prev;
     HWND *list;
     UINT i, count;
