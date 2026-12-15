@@ -25,7 +25,9 @@
 #include "config.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <stdlib.h>
+#include <time.h>
 
 #include "ntstatus.h"
 
@@ -52,17 +54,109 @@ static int wayland_win_data_cmp_rb(const void *key,
 static pthread_mutex_t win_data_mutex;
 static struct rb_tree win_data_rb = { wayland_win_data_cmp_rb };
 
+/* BNPAD-44 diagnostic: a thread that waits for win_data_mutex more than 10 s reports it once, with the owner's thread and
+ * the function that took it and the window surface locks (win32u) both threads hold, then keeps waiting. The mutex is
+ * recursive: the owner is recorded by the outermost lock. */
+static struct
+{
+    DWORD tid;
+    const char *func;
+    HWND hwnd;
+    unsigned int depth;
+} win_data_owner;
+
+/* A window surface flush runs under win32u's user lock (update_surface_region keeps the window locked while it sets
+ * the shape, and the shape flushes), and the driver's own paths call into win32u with win_data_mutex held (a window
+ * thread in WindowPosChanged takes the user lock for a style or a property). The flush waiting for win_data_mutex
+ * without a limit is the other half of that cycle (BNPAD-44), so it waits at most FLUSH_WAIT_MS. That is a deadlock
+ * breaker, not a contention policy: only a cycle holds the lock for a second. The surface keeps its bounds when the
+ * flush gives up (they are only reset after a flush succeeded) and the next flush draws them. */
+#define FLUSH_WAIT_MS 1000
+
+static void win_data_lock(const char *func, HWND hwnd);
+
+static BOOL win_data_lock_wait(const char *func, HWND hwnd, unsigned int ms)
+{
+    struct timespec ts;
+
+    if (pthread_mutex_trylock(&win_data_mutex))
+    {
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += (long)ms * 1000000;
+        ts.tv_sec += ts.tv_nsec / 1000000000;
+        ts.tv_nsec %= 1000000000;
+        if (pthread_mutex_timedlock(&win_data_mutex, &ts))
+        {
+            /* the owner is read without the lock: it is a log line */
+            WARN("win_data_mutex busy for %u ms, thread %04x in %s (window %p) not flushing window %p now, held by thread %04x in %s (window %p)\n",
+                 ms, (unsigned int)HandleToULong(NtCurrentTeb()->ClientId.UniqueThread), func, hwnd, hwnd,
+                 (unsigned int)win_data_owner.tid, win_data_owner.func ? win_data_owner.func : "?", win_data_owner.hwnd);
+            return FALSE;
+        }
+    }
+    if (!win_data_owner.depth++)
+    {
+        win_data_owner.tid = HandleToULong(NtCurrentTeb()->ClientId.UniqueThread);
+        win_data_owner.func = func;
+        win_data_owner.hwnd = hwnd;
+    }
+    return TRUE;
+}
+
+static void win_data_lock(const char *func, HWND hwnd)
+{
+    DWORD tid = HandleToULong(NtCurrentTeb()->ClientId.UniqueThread);
+    struct timespec ts;
+
+    if (pthread_mutex_trylock(&win_data_mutex))
+    {
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec += 10;
+        if (pthread_mutex_timedlock(&win_data_mutex, &ts) == ETIMEDOUT)
+        {
+            char theirs[256], mine[256];
+            DWORD owner = win_data_owner.tid;
+            const char *owner_func = win_data_owner.func ? win_data_owner.func : "?";
+            HWND owner_hwnd = win_data_owner.hwnd;
+
+            window_surface_diag_held(owner, theirs, sizeof(theirs));
+            window_surface_diag_held(tid, mine, sizeof(mine));
+            ERR("BNPAD-44: thread %04x in %s (window %p) waited over 10 s for win_data_mutex, held by thread %04x in %s"
+                " (window %p); surface locks of the owner: %s; of the waiter: %s\n", (unsigned int)tid, func, hwnd,
+                (unsigned int)owner, owner_func, owner_hwnd, theirs, mine);
+            pthread_mutex_lock(&win_data_mutex);
+        }
+    }
+    if (!win_data_owner.depth++)
+    {
+        win_data_owner.tid = tid;
+        win_data_owner.func = func;
+        win_data_owner.hwnd = hwnd;
+    }
+}
+
+static void win_data_unlock(void)
+{
+    if (!--win_data_owner.depth)
+    {
+        win_data_owner.tid = 0;
+        win_data_owner.func = NULL;
+        win_data_owner.hwnd = NULL;
+    }
+    pthread_mutex_unlock(&win_data_mutex);
+}
+
 void wayland_zones_reposition(void)
 {
     struct wayland_win_data *data;
-    pthread_mutex_lock(&win_data_mutex);
+    win_data_lock(__func__, NULL);
     RB_FOR_EACH_ENTRY(data, &win_data_rb, struct wayland_win_data, entry)
     {
         if (!data->wayland_surface || !data->wayland_surface->zone_item) continue;
         wayland_zone_place(data->wayland_surface);
         wl_surface_commit(data->wayland_surface->wl_surface);
     }
-    pthread_mutex_unlock(&win_data_mutex);
+    win_data_unlock();
 }
 
 /* An output's state changed (its scale, mode or place): choose every toplevel's scale again (wayland_surface_update_scale,
@@ -72,7 +166,7 @@ void wayland_zones_reposition(void)
 void wayland_surfaces_choose_scale(void)
 {
     struct wayland_win_data *data;
-    pthread_mutex_lock(&win_data_mutex);
+    win_data_lock(__func__, NULL);
     RB_FOR_EACH_ENTRY(data, &win_data_rb, struct wayland_win_data, entry)
     {
         if (!data->wayland_surface || data->wayland_surface->preferred_scale <= 0 ||
@@ -82,7 +176,7 @@ void wayland_surfaces_choose_scale(void)
         if (wayland_experimental_dpi()) continue;
         NtUserPostMessage(data->hwnd, WM_WAYLAND_CHOOSE_SCALE, 0, 0);
     }
-    pthread_mutex_unlock(&win_data_mutex);
+    win_data_unlock();
 }
 
 /***********************************************************************
@@ -106,7 +200,7 @@ static struct wayland_win_data *wayland_win_data_create(HWND hwnd, const struct 
     data->hwnd = hwnd;
     data->rects = *rects;
 
-    pthread_mutex_lock(&win_data_mutex);
+    win_data_lock(__func__, hwnd);
 
     /* Check that another thread hasn't already created the wayland_win_data. */
     if ((rb_entry = rb_get(&win_data_rb, hwnd)))
@@ -131,7 +225,7 @@ static void wayland_win_data_destroy(struct wayland_win_data *data)
 
     rb_remove(&win_data_rb, &data->entry);
 
-    pthread_mutex_unlock(&win_data_mutex);
+    win_data_unlock();
 
     if (data->wayland_surface) wayland_surface_destroy(data->wayland_surface);
     if (data->window_contents) wayland_shm_buffer_unref(data->window_contents);
@@ -143,14 +237,14 @@ static void wayland_win_data_destroy(struct wayland_win_data *data)
  *
  * Lock and return the data structure associated with a window.
  */
-struct wayland_win_data *wayland_win_data_get(HWND hwnd)
+struct wayland_win_data *wayland_win_data_get_diag(HWND hwnd, const char *func)
 {
     struct rb_entry *entry;
 
-    pthread_mutex_lock(&win_data_mutex);
+    win_data_lock(func, hwnd);
     if ((entry = rb_get(&win_data_rb, hwnd)))
         return RB_ENTRY_VALUE(entry, struct wayland_win_data, entry);
-    pthread_mutex_unlock(&win_data_mutex);
+    win_data_unlock();
 
     return NULL;
 }
@@ -163,7 +257,7 @@ struct wayland_win_data *wayland_win_data_get(HWND hwnd)
 void wayland_win_data_release(struct wayland_win_data *data)
 {
     assert(data);
-    pthread_mutex_unlock(&win_data_mutex);
+    win_data_unlock();
 }
 
 static void wayland_win_data_get_config(struct wayland_win_data *data,
@@ -1091,14 +1185,23 @@ void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
     wayland_win_data_release(data);
 }
 
+/* Both functions below run in a window surface flush: they give up (return FALSE) when win_data_mutex stays taken for
+ * FLUSH_WAIT_MS, see win_data_lock_wait. */
 BOOL set_window_surface_contents(HWND hwnd, struct wayland_shm_buffer *shm_buffer,
                                  HRGN damage_region, HRGN opaque_region)
 {
     struct wayland_surface *wayland_surface;
     struct wayland_win_data *data;
+    struct rb_entry *entry;
     BOOL committed = FALSE;
 
-    if (!(data = wayland_win_data_get(hwnd))) return FALSE;
+    if (!win_data_lock_wait(__func__, hwnd, FLUSH_WAIT_MS)) return FALSE;
+    if (!(entry = rb_get(&win_data_rb, hwnd)))
+    {
+        win_data_unlock();
+        return FALSE;
+    }
+    data = RB_ENTRY_VALUE(entry, struct wayland_win_data, entry);
 
     /* Hosted native groups retain the normal frame buffer while minimized.
      * Painting Wine's iconic caption would shrink it and detach the native,
@@ -1147,16 +1250,22 @@ BOOL set_window_surface_contents(HWND hwnd, struct wayland_shm_buffer *shm_buffe
     return committed;
 }
 
-struct wayland_shm_buffer *get_window_surface_contents(HWND hwnd)
+BOOL get_window_surface_contents(HWND hwnd, struct wayland_shm_buffer **buffer)
 {
-    struct wayland_shm_buffer *shm_buffer;
-    struct wayland_win_data *data;
+    struct wayland_shm_buffer *shm_buffer = NULL;
+    struct rb_entry *entry;
 
-    if (!(data = wayland_win_data_get(hwnd))) return NULL;
-    if ((shm_buffer = data->window_contents)) wayland_shm_buffer_ref(shm_buffer);
-    wayland_win_data_release(data);
+    *buffer = NULL;
+    if (!win_data_lock_wait(__func__, hwnd, FLUSH_WAIT_MS)) return FALSE;
+    if ((entry = rb_get(&win_data_rb, hwnd)))
+    {
+        struct wayland_win_data *data = RB_ENTRY_VALUE(entry, struct wayland_win_data, entry);
+        if ((shm_buffer = data->window_contents)) wayland_shm_buffer_ref(shm_buffer);
+    }
+    win_data_unlock();
 
-    return shm_buffer;
+    *buffer = shm_buffer;
+    return TRUE;
 }
 
 void wayland_window_init(void)

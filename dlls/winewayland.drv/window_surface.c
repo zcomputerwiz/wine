@@ -411,7 +411,8 @@ static BOOL wayland_window_surface_flush(struct window_surface *window_surface, 
         goto done;
     }
 
-    if ((latest_buffer = get_window_surface_contents(window_surface->hwnd)))
+    if (!get_window_surface_contents(window_surface->hwnd, &latest_buffer)) goto done;
+    if (latest_buffer)
     {
         TRACE("latest_window_buffer=%p\n", latest_buffer);
         /* If we have a latest buffer, use it as the source of all pixel

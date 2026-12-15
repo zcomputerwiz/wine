@@ -511,13 +511,14 @@ struct wayland_win_data
     BOOL layered_attribs_set;
 };
 
-struct wayland_win_data *wayland_win_data_get(HWND hwnd);
+struct wayland_win_data *wayland_win_data_get_diag(HWND hwnd, const char *func);
+#define wayland_win_data_get(hwnd) wayland_win_data_get_diag((hwnd), __func__)
 void wayland_win_data_release(struct wayland_win_data *data);
 
 struct wayland_client_surface *get_client_surface(HWND hwnd);
 void set_client_surface(HWND hwnd, struct wayland_client_surface *client);
 BOOL set_window_surface_contents(HWND hwnd, struct wayland_shm_buffer *shm_buffer, HRGN damage_region, HRGN opaque_region);
-struct wayland_shm_buffer *get_window_surface_contents(HWND hwnd);
+BOOL get_window_surface_contents(HWND hwnd, struct wayland_shm_buffer **buffer);
 void wayland_window_init(void);
 BOOL wayland_window_dwm_alpha(HWND hwnd);
 HRGN wayland_window_get_dwm_opaque_region(HWND hwnd, const RECT *surface_rect);

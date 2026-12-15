@@ -335,6 +335,8 @@ W32KAPI struct window_surface *window_surface_create( const struct window_surfac
 W32KAPI void window_surface_add_ref( struct window_surface *surface );
 W32KAPI void window_surface_release( struct window_surface *surface );
 W32KAPI void window_surface_set_shape( struct window_surface *surface, HRGN shape_region );
+/* diagnostic (BNPAD-44): the window surface locks a thread holds, as text */
+W32KAPI void window_surface_diag_held( DWORD tid, char *buf, size_t size );
 
 /* display manager interface, used to initialize display device registry data */
 
