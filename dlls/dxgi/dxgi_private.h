@@ -217,6 +217,7 @@ struct d3d11_swapchain
     HWND comp_wnd;
     HWND sink_wnd;   /* receives WM_WINE_DCOMP_REPAINT for the target: on dxgi's own thread, or comp_wnd */
     DXGI_ALPHA_MODE composition_alpha_mode;
+    DXGI_MATRIX_3X2_F composition_matrix;   /* under the wined3d mutex */
     /* The composition target window whose scene shows this swapchain; Present reads it under the wined3d mutex. */
     HWND target_hwnd;
     /* Serializes Present/Present1 history with ResizeBuffers. The device is

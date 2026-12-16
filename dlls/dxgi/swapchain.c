@@ -1610,17 +1610,39 @@ static HANDLE STDMETHODCALLTYPE d3d11_swapchain_GetFrameLatencyWaitableObject(ID
 static HRESULT STDMETHODCALLTYPE d3d11_swapchain_SetMatrixTransform(IDXGISwapChain4 *iface,
         const DXGI_MATRIX_3X2_F *matrix)
 {
-    FIXME("iface %p, matrix %p stub!\n", iface, matrix);
+    struct d3d11_swapchain *swapchain = d3d11_swapchain_from_IDXGISwapChain4(iface);
 
-    return E_NOTIMPL;
+    TRACE("iface %p, matrix %p.\n", iface, matrix);
+
+    /* only a composition swapchain has one, and it scales and translates only */
+    if (!matrix || !swapchain->comp_wnd || matrix->_12 != 0.0f || matrix->_21 != 0.0f)
+        return DXGI_ERROR_INVALID_CALL;
+
+    /* The owner of the content reads it with GetMatrixTransform; DirectComposition visuals do not apply it yet. */
+    if (matrix->_11 != 1.0f || matrix->_22 != 1.0f || matrix->_31 != 0.0f || matrix->_32 != 0.0f)
+        FIXME("Scale %.8e,%.8e, offset %.8e,%.8e not applied to DirectComposition visuals.\n",
+                matrix->_11, matrix->_22, matrix->_31, matrix->_32);
+
+    wined3d_mutex_lock();
+    swapchain->composition_matrix = *matrix;
+    wined3d_mutex_unlock();
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE d3d11_swapchain_GetMatrixTransform(IDXGISwapChain4 *iface,
         DXGI_MATRIX_3X2_F *matrix)
 {
-    FIXME("iface %p, matrix %p stub!\n", iface, matrix);
+    struct d3d11_swapchain *swapchain = d3d11_swapchain_from_IDXGISwapChain4(iface);
 
-    return E_NOTIMPL;
+    TRACE("iface %p, matrix %p.\n", iface, matrix);
+
+    if (!matrix || !swapchain->comp_wnd)
+        return DXGI_ERROR_INVALID_CALL;
+
+    wined3d_mutex_lock();
+    *matrix = swapchain->composition_matrix;
+    wined3d_mutex_unlock();
+    return S_OK;
 }
 
 /* IDXGISwapChain3 methods */
@@ -1825,6 +1847,7 @@ HRESULT d3d11_swapchain_init(struct d3d11_swapchain *swapchain, struct dxgi_devi
     IWineDXGIDevice_AddRef(swapchain->device = &device->IWineDXGIDevice_iface);
     swapchain->present_device = device->wined3d_device;
     InitializeSRWLock(&swapchain->present_lock);
+    swapchain->composition_matrix._11 = swapchain->composition_matrix._22 = 1.0f;
 
     swapchain->IDXGISwapChain4_iface.lpVtbl = &d3d11_swapchain_vtbl;
     swapchain->IWineDCompSwapChain_iface.lpVtbl = &dcomp_binding_vtbl;

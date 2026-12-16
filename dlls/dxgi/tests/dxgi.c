@@ -5971,6 +5971,111 @@ static void test_maximum_frame_latency(void)
     ok(!refcount, "Device has %lu references left.\n", refcount);
 }
 
+static void test_swapchain_matrix(void)
+{
+    static const DXGI_MATRIX_3X2_F identity = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+    static const struct
+    {
+        DXGI_MATRIX_3X2_F matrix;
+        HRESULT hr;
+    }
+    tests[] =
+    {
+        {{0.5f, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f}, S_OK},
+        {{2.0f, 0.0f, 0.0f, 3.0f, 4.0f, 5.0f}, S_OK},
+        {{1.0f, 0.5f, 0.0f, 1.0f, 0.0f, 0.0f}, DXGI_ERROR_INVALID_CALL},
+        {{1.0f, 0.0f, 0.5f, 1.0f, 0.0f, 0.0f}, DXGI_ERROR_INVALID_CALL},
+        {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}, S_OK},
+        {{-1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f}, S_OK},
+    };
+    DXGI_SWAP_CHAIN_DESC1 desc = {0};
+    DXGI_MATRIX_3X2_F matrix, expected = identity;
+    IDXGISwapChain1 *swapchain1;
+    IDXGISwapChain2 *swapchain;
+    IDXGIFactory2 *factory;
+    IDXGIAdapter *adapter;
+    IDXGIDevice *device;
+    ULONG refcount;
+    unsigned int i;
+    HWND window;
+    HRESULT hr;
+
+    if (!(device = create_device(D3D11_CREATE_DEVICE_BGRA_SUPPORT)))
+    {
+        skip("Failed to create device.\n");
+        return;
+    }
+    hr = IDXGIDevice_GetAdapter(device, &adapter);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDXGIAdapter_GetParent(adapter, &IID_IDXGIFactory2, (void **)&factory);
+    IDXGIAdapter_Release(adapter);
+    if (FAILED(hr))
+    {
+        win_skip("IDXGIFactory2 is not available.\n");
+        IDXGIDevice_Release(device);
+        return;
+    }
+
+    desc.Width = desc.Height = 64;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    desc.BufferCount = 2;
+    desc.Scaling = DXGI_SCALING_STRETCH;
+    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+
+    hr = IDXGIFactory2_CreateSwapChainForComposition(factory, (IUnknown *)device, &desc, NULL, &swapchain1);
+    ok(hr == S_OK || broken(hr == DXGI_ERROR_UNSUPPORTED), "Got unexpected hr %#lx.\n", hr);
+    if (SUCCEEDED(hr) && SUCCEEDED(IDXGISwapChain1_QueryInterface(swapchain1, &IID_IDXGISwapChain2, (void **)&swapchain)))
+    {
+        hr = IDXGISwapChain2_GetMatrixTransform(swapchain, &matrix);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ok(!memcmp(&matrix, &expected, sizeof(matrix)), "Got unexpected initial matrix.\n");
+
+        for (i = 0; i < ARRAY_SIZE(tests); ++i)
+        {
+            winetest_push_context("Test %u", i);
+            hr = IDXGISwapChain2_SetMatrixTransform(swapchain, &tests[i].matrix);
+            ok(hr == tests[i].hr, "Got unexpected hr %#lx.\n", hr);
+            if (SUCCEEDED(tests[i].hr)) expected = tests[i].matrix;
+            hr = IDXGISwapChain2_GetMatrixTransform(swapchain, &matrix);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            ok(!memcmp(&matrix, &expected, sizeof(matrix)), "Got unexpected matrix.\n");
+            winetest_pop_context();
+        }
+
+        hr = IDXGISwapChain2_ResizeBuffers(swapchain, 2, 32, 32, DXGI_FORMAT_UNKNOWN, 0);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        hr = IDXGISwapChain2_GetMatrixTransform(swapchain, &matrix);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ok(!memcmp(&matrix, &expected, sizeof(matrix)), "Got unexpected matrix after a resize.\n");
+        IDXGISwapChain2_Release(swapchain);
+    }
+    if (SUCCEEDED(hr)) IDXGISwapChain1_Release(swapchain1);
+
+    window = CreateWindowA("static", "dxgi_test", WS_OVERLAPPEDWINDOW, 0, 0, 64, 64, NULL, NULL, NULL, NULL);
+    hr = IDXGIFactory2_CreateSwapChainForHwnd(factory, (IUnknown *)device, window, &desc, NULL, NULL, &swapchain1);
+    ok(hr == S_OK || broken(hr == DXGI_ERROR_UNSUPPORTED), "Got unexpected hr %#lx.\n", hr);
+    if (SUCCEEDED(hr))
+    {
+        if (SUCCEEDED(IDXGISwapChain1_QueryInterface(swapchain1, &IID_IDXGISwapChain2, (void **)&swapchain)))
+        {
+            hr = IDXGISwapChain2_SetMatrixTransform(swapchain, &identity);
+            ok(hr == DXGI_ERROR_INVALID_CALL, "Got unexpected hr %#lx.\n", hr);
+            hr = IDXGISwapChain2_GetMatrixTransform(swapchain, &matrix);
+            ok(hr == DXGI_ERROR_INVALID_CALL, "Got unexpected hr %#lx.\n", hr);
+            IDXGISwapChain2_Release(swapchain);
+        }
+        IDXGISwapChain1_Release(swapchain1);
+    }
+    DestroyWindow(window);
+
+    IDXGIFactory2_Release(factory);
+    refcount = IDXGIDevice_Release(device);
+    ok(!refcount, "Device has %lu references left.\n", refcount);
+}
+
 static void test_output_desc(void)
 {
     IDXGIAdapter *adapter, *adapter2;
@@ -9425,6 +9530,7 @@ START_TEST(dxgi)
     queue_test(test_create_factory);
     queue_test(test_private_data);
     queue_test(test_maximum_frame_latency);
+    queue_test(test_swapchain_matrix);
     queue_test(test_output_desc);
     queue_test(test_object_wrapping);
     queue_test(test_factory_check_feature_support);
