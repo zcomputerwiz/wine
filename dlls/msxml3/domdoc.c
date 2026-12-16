@@ -1958,9 +1958,11 @@ static HRESULT WINAPI domdoc_validateNode(IXMLDOMDocument3 *iface, IXMLDOMNode *
 
 static HRESULT WINAPI domdoc_importNode(IXMLDOMDocument3 *iface, IXMLDOMNode *node, VARIANT_BOOL deep, IXMLDOMNode **clone)
 {
-    FIXME("%p, %p, %d, %p: stub\n", iface, node, deep, clone);
+    domdoc *doc = impl_from_IXMLDOMDocument3(iface);
 
-    return E_NOTIMPL;
+    TRACE("%p, %p, %d, %p.\n", iface, node, deep, clone);
+
+    return node_import(doc->node, node, deep, clone);
 }
 
 static const struct IXMLDOMDocument3Vtbl XMLDOMDocument3Vtbl =

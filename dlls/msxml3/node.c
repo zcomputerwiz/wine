@@ -1463,6 +1463,9 @@ HRESULT node_clone_domnode(struct domnode *node, bool deep, struct domnode **clo
         return hr;
     }
     object->flags |= node->flags & DOMNODE_USE_EMPTY_TAG;
+    /* a copy without the children is written as an empty element, an element that had none keeps its form */
+    if (!deep && !list_empty(&node->children))
+        object->flags |= DOMNODE_USE_EMPTY_TAG;
 
     if (node->type == NODE_DOCUMENT)
         object->properties = domdoc_properties_clone(node->properties);
@@ -1507,6 +1510,67 @@ HRESULT node_clone(struct domnode *node, VARIANT_BOOL deep, IXMLDOMNode **out)
 
     if (FAILED(hr = create_node(cloned_node, out)))
         domnode_destroy_tree(cloned_node);
+
+    return hr;
+}
+
+/* Joins text nodes that follow each other, in the whole tree. */
+HRESULT node_normalize(struct domnode *node)
+{
+    struct domnode *child, *next;
+    HRESULT hr;
+
+    child = domnode_get_first_child(node);
+    while (child)
+    {
+        next = domnode_get_next_sibling(child);
+
+        if (child->type == NODE_TEXT && next && next->type == NODE_TEXT)
+        {
+            if (FAILED(hr = node_append_data(child, next->data)))
+                return hr;
+            domnode_unlink_child(next);
+            continue;
+        }
+
+        if (child->type == NODE_ELEMENT && FAILED(hr = node_normalize(child)))
+            return hr;
+
+        child = next;
+    }
+
+    return S_OK;
+}
+
+/* Creates a copy of another document's node that belongs to this one, without a parent. */
+HRESULT node_import(struct domnode *doc, IXMLDOMNode *source, VARIANT_BOOL deep, IXMLDOMNode **out)
+{
+    struct domnode *node, *copy;
+    HRESULT hr;
+
+    if (!source || !out)
+        return E_INVALIDARG;
+
+    *out = NULL;
+
+    if (!(node = get_node_obj(source)))
+        return E_FAIL;
+
+    if (node->type == NODE_DOCUMENT
+            || node->type == NODE_DOCUMENT_TYPE
+            || node->type == NODE_ENTITY
+            || node->type == NODE_NOTATION)
+    {
+        return E_INVALIDARG;
+    }
+
+    if (FAILED(hr = node_clone_domnode(node, !!deep, &copy)))
+        return hr;
+
+    domnode_set_owner(copy, doc);
+
+    if (FAILED(hr = create_node(copy, out)))
+        domnode_destroy_tree(copy);
 
     return hr;
 }
@@ -2195,10 +2259,13 @@ HRESULT node_get_xml(struct domnode *node, BSTR *ret)
 
     if (node->type == NODE_DOCUMENT)
     {
+        bool newlines = !node->properties->preserving || node->properties->version < MSXML6;
+
         LIST_FOR_EACH_ENTRY(n, &node->children, struct domnode, entry)
         {
             node_dump(n, &context);
-            node_dump_append(&context, L"\r\n", 2);
+            if (newlines)
+                node_dump_append(&context, L"\r\n", 2);
         }
     }
     else
@@ -3828,6 +3895,7 @@ struct parse_context
 
     MSXML_VERSION version;
     HRESULT status;
+    bool prohibit_dtd;
     int max_depth;
     int depth;
 };
@@ -4431,6 +4499,9 @@ static HRESULT WINAPI parse_lexical_handler_startDTD(ISAXLexicalHandler *iface,
     struct parse_context *c = impl_from_ISAXLexicalHandler(iface);
     struct domnode *dtd;
 
+    if (c->prohibit_dtd)
+        return E_SAX_DTD_PROHIBITED;
+
     parse_context_node_create(c, NODE_DOCUMENT_TYPE, name, name_len, NULL, 0, c->root, &dtd);
     parse_context_append_child(c, c->root, dtd);
     c->node = dtd;
@@ -4516,6 +4587,7 @@ static HRESULT parse_context_init(struct parse_context *c, const struct domdoc_p
     c->buffer.status = &c->status;
     c->max_depth = properties->max_element_depth;
     c->version = properties->version;
+    c->prohibit_dtd = properties->prohibit_dtd && properties->version >= MSXML6;
 
     if (FAILED(hr = SAXXMLReader_create(MSXML3, (void **)&unk)))
         return hr;
@@ -4542,7 +4614,8 @@ static HRESULT parse_context_init(struct parse_context *c, const struct domdoc_p
     V_VT(&v) = VT_I4;
     V_I4(&v) = 0;
     ISAXXMLReader_putProperty(c->reader, L"max-element-depth", v);
-    ISAXXMLReader_putFeature(c->reader, L"prohibit-dtd", properties->prohibit_dtd ? VARIANT_TRUE : VARIANT_FALSE);
+    /* MSXML6 documents have their own error for it, from the startDTD() handler. */
+    ISAXXMLReader_putFeature(c->reader, L"prohibit-dtd", properties->prohibit_dtd && !c->prohibit_dtd ? VARIANT_TRUE : VARIANT_FALSE);
     ISAXXMLReader_putFeature(c->reader, L"normalize-attribute-values", VARIANT_FALSE);
 
     domnode_create(NODE_DOCUMENT, NULL, 0, NULL, 0, NULL, &c->root);
@@ -5322,7 +5395,10 @@ HRESULT node_substring_data(struct domnode *node, LONG offset, LONG count, BSTR 
     if (offset < 0 || count < 0)
         return E_INVALIDARG;
 
-    if (count == 0 || offset >= length)
+    if (count && offset > length)
+        return E_INVALIDARG;
+
+    if (count == 0 || offset == length)
         return S_FALSE;
 
     if (offset + count > length)

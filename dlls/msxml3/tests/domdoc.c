@@ -13980,7 +13980,6 @@ static void test_newline_normalization(void)
         if (IsEqualGUID(table->clsid, &CLSID_DOMDocument60))
         {
             /* DOMDocument60 does the newline normalization but does not insert line breaks around the root node */
-            todo_wine
             ok(!lstrcmpW(s, L"<?xml version=\"1.0\"?><root>foo\r\n\r\n\r\n\r\nbar</root>"),
                "got %s\n", wine_dbgstr_w(s));
         }

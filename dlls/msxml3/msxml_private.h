@@ -80,6 +80,7 @@ enum error_codes
     E_SAX_WHITESPACEORQUESTIONMARK = 0xc00ce520,
     E_SAX_UNEXPECTEDENDTAG = 0xc00ce552,
     E_SAX_DUPLICATEATTRIBUTE = 0xc00ce554,
+    E_SAX_MULTIPLEROOTS = 0xc00ce555,
     E_SAX_INVALIDATROOTLEVEL = 0xc00ce556,
     E_SAX_BAD_XMLDECL = 0xc00ce557,
     E_SAX_MISSINGROOT = 0xc00ce558,
@@ -98,7 +99,9 @@ enum error_codes
     E_SAX_INVALID_TYPE = 0xc00ce572,
     E_SAX_BADXMLCASE = 0xc00ce576,
     E_SAX_INVALID_STANDALONE = 0xc00ce579,
+    E_SAX_UNEXPECTED_DOCTYPE = 0xc00ce57e,
     E_SAX_INVALID_VERSION = 0xc00ce57f,
+    E_SAX_DTD_PROHIBITED = 0xc00ce584,
     E_DOM_MAX_ELEMENT_DEPTH = 0xc00ce586,
 
     E_SAX_MAX_ELEMENT_DEPTH = 0xc00cee92,
@@ -435,6 +438,8 @@ extern HRESULT node_insert_before(struct domnode*,IXMLDOMNode*,const VARIANT*,IX
 extern HRESULT node_replace_child(struct domnode*,IXMLDOMNode*,IXMLDOMNode*,IXMLDOMNode**);
 extern HRESULT node_get_xml(struct domnode *, BSTR*);
 extern HRESULT node_clone(struct domnode*,VARIANT_BOOL,IXMLDOMNode**);
+extern HRESULT node_normalize(struct domnode*);
+extern HRESULT node_import(struct domnode*,IXMLDOMNode*,VARIANT_BOOL,IXMLDOMNode**);
 extern HRESULT node_get_prefix(struct domnode*,BSTR*);
 extern HRESULT node_get_base_name(struct domnode*,BSTR*);
 extern HRESULT node_get_namespaceURI(struct domnode*, BSTR *);
