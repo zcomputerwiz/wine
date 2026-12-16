@@ -672,9 +672,10 @@ struct object *get_obj_sync( struct object *obj )
 
 /* functions for unimplemented/default object operations */
 
-/* B297: a copy of a token's default DACL for an object of the given type: the generic rights of the ACEs that apply to
- * the object are the type's own, as Windows stores them; the access they give is the same */
-static struct acl *map_default_dacl( const struct acl *dacl, const struct type_descr *type )
+/* B297: a copy of a token's default DACL for an object: the generic rights of the ACEs that apply to the object are its
+ * own, as Windows stores them. This is the object's mapping, with the rights it implies (map_access of processes and
+ * threads), as an access check does it: the check adds the implied rights to what is asked for, so they have to be here */
+static struct acl *map_default_dacl( const struct acl *dacl, struct object *obj )
 {
     struct acl *ret = memdup( dacl, dacl->size );
     struct ace *ace;
@@ -685,7 +686,7 @@ static struct acl *map_default_dacl( const struct acl *dacl, const struct type_d
     {
         if (ace->type != ACCESS_ALLOWED_ACE_TYPE && ace->type != ACCESS_DENIED_ACE_TYPE) continue;
         if (ace->flags & INHERIT_ONLY_ACE) continue;
-        ace->mask = map_access( ace->mask, &type->mapping );
+        ace->mask = map_obj_access( obj, ace->mask );
     }
     return ret;
 }
@@ -788,7 +789,7 @@ int set_sd_defaults_from_token( struct object *obj, const struct security_descri
             new_sd.dacl_len = 0;  /* a token without a default DACL: a NULL DACL */
             if (dacl)
             {
-                if (!(default_dacl = map_default_dacl( dacl, obj->ops->type )))
+                if (!(default_dacl = map_default_dacl( dacl, obj )))
                 {
                     free( replaced_sacl );
                     return 0;

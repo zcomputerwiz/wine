@@ -7334,6 +7334,107 @@ static void test_null_default_dacl(void)
 }
 
 /* LocalSystem's token, measured on Windows 10 in a service, 64- and 32-bit */
+/* a default DACL with a single generic right also gives the rights implied by the ones it stands for */
+static void test_default_dacl_generic_rights(void)
+{
+    static const struct
+    {
+        DWORD generic, process, thread;
+    }
+    tests[] =
+    {
+        { GENERIC_READ, PROCESS_QUERY_INFORMATION, THREAD_QUERY_INFORMATION },
+        { GENERIC_WRITE, PROCESS_SET_INFORMATION, THREAD_SET_INFORMATION },
+        { GENERIC_WRITE, PROCESS_VM_OPERATION | PROCESS_VM_WRITE, THREAD_SUSPEND_RESUME },
+    };
+    char user_buffer[256], prev_buffer[1024], acl_buffer[256], priv_buffer[256], cmdline[MAX_PATH];
+    TOKEN_USER *user = (TOKEN_USER *)user_buffer;
+    TOKEN_DEFAULT_DACL *prev = (TOKEN_DEFAULT_DACL *)prev_buffer, new_dacl;
+    TOKEN_PRIVILEGES debug, *prev_debug = (TOKEN_PRIVILEGES *)priv_buffer;
+    PROCESS_INFORMATION pi;
+    STARTUPINFOA si = { sizeof(si) };
+    PSECURITY_DESCRIPTOR sd;
+    ACCESS_ALLOWED_ACE *ace;
+    HANDLE token, handle;
+    ACL *acl = (ACL *)acl_buffer, *dacl;
+    DWORD size, err;
+    unsigned int i;
+    BOOL ret;
+
+    ret = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_PRIVILEGES, &token);
+    ok(ret, "got error %lu\n", GetLastError());
+    ret = GetTokenInformation(token, TokenUser, user, sizeof(user_buffer), &size);
+    ok(ret, "got error %lu\n", GetLastError());
+    ret = GetTokenInformation(token, TokenDefaultDacl, prev, sizeof(prev_buffer), &size);
+    ok(ret, "got error %lu\n", GetLastError());
+
+    /* the DACL is not looked at with this privilege */
+    debug.PrivilegeCount = 1;
+    debug.Privileges[0].Attributes = 0;
+    ret = LookupPrivilegeValueA(NULL, SE_DEBUG_NAME, &debug.Privileges[0].Luid);
+    ok(ret, "got error %lu\n", GetLastError());
+    prev_debug->PrivilegeCount = 0;
+    ret = AdjustTokenPrivileges(token, FALSE, &debug, sizeof(priv_buffer), prev_debug, &size);
+    ok(ret, "got error %lu\n", GetLastError());
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context("%u", i);
+        InitializeAcl(acl, sizeof(acl_buffer), ACL_REVISION);
+        ret = AddAccessAllowedAce(acl, ACL_REVISION, tests[i].generic, user->User.Sid);
+        ok(ret, "got error %lu\n", GetLastError());
+        new_dacl.DefaultDacl = acl;
+        ret = SetTokenInformation(token, TokenDefaultDacl, &new_dacl, sizeof(new_dacl));
+        ok(ret, "got error %lu\n", GetLastError());
+        sprintf(cmdline, "%s security", myARGV[0]);
+        ret = CreateProcessA(NULL, cmdline, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi);
+        ok(ret, "got error %lu\n", GetLastError());
+        SetTokenInformation(token, TokenDefaultDacl, prev, sizeof(*prev));
+        if (!ret)
+        {
+            winetest_pop_context();
+            continue;
+        }
+
+        handle = OpenProcess(tests[i].process, FALSE, pi.dwProcessId);
+        ok(!!handle, "process: got error %lu\n", GetLastError());
+        CloseHandle(handle);
+        handle = OpenThread(tests[i].thread, FALSE, pi.dwThreadId);
+        ok(!!handle, "thread: got error %lu\n", GetLastError());
+        CloseHandle(handle);
+
+        err = GetSecurityInfo(pi.hProcess, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &dacl, NULL, &sd);
+        ok(!err, "got error %lu\n", err);
+        if (!err)
+        {
+            ret = GetAce(dacl, 0, (void **)&ace);
+            ok(ret, "got error %lu\n", GetLastError());
+            ok(!(ace->Mask & 0xf0000000), "process: got mask %#lx\n", ace->Mask);
+            trace("process mask %#lx\n", ace->Mask);
+            LocalFree(sd);
+        }
+        err = GetSecurityInfo(pi.hThread, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &dacl, NULL, &sd);
+        ok(!err, "got error %lu\n", err);
+        if (!err)
+        {
+            ret = GetAce(dacl, 0, (void **)&ace);
+            ok(ret, "got error %lu\n", GetLastError());
+            ok(!(ace->Mask & 0xf0000000), "thread: got mask %#lx\n", ace->Mask);
+            trace("thread mask %#lx\n", ace->Mask);
+            LocalFree(sd);
+        }
+
+        TerminateProcess(pi.hProcess, 0);
+        WaitForSingleObject(pi.hProcess, 5000);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+        winetest_pop_context();
+    }
+
+    if (prev_debug->PrivilegeCount) AdjustTokenPrivileges(token, FALSE, prev_debug, 0, NULL, NULL);
+    CloseHandle(token);
+}
+
 static void test_system_token(void)
 {
     char buffer[1024];
@@ -11209,6 +11310,7 @@ START_TEST(security)
     test_primary_group_name();
     test_null_default_dacl();
     test_system_token();
+    test_default_dacl_generic_rights();
     test_EqualDomainSid();
     test_GetSecurityInfo();
     test_GetSidSubAuthority();
