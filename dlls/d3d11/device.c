@@ -6512,9 +6512,37 @@ static HRESULT STDMETHODCALLTYPE d3d11_device_CreateTexture2D1(ID3D11Device5 *if
         const D3D11_TEXTURE2D_DESC1 *desc, const D3D11_SUBRESOURCE_DATA *initial_data,
         ID3D11Texture2D1 **texture)
 {
-    FIXME("iface %p, desc %p, initial_data %p, texture %p stub!\n", iface, desc, initial_data, texture);
+    struct d3d_device *device = impl_from_ID3D11Device5(iface);
+    D3D11_TEXTURE2D_DESC base;
+    struct d3d_texture2d *object;
+    HRESULT hr;
 
-    return E_NOTIMPL;
+    TRACE("iface %p, desc %p, initial_data %p, texture %p.\n", iface, desc, initial_data, texture);
+
+    if (!desc)
+        return E_INVALIDARG;
+    if (desc->TextureLayout != D3D11_TEXTURE_LAYOUT_UNDEFINED)
+    {
+        FIXME("Unsupported texture layout %#x.\n", desc->TextureLayout);
+        return E_INVALIDARG;
+    }
+
+    base.Width = desc->Width;
+    base.Height = desc->Height;
+    base.MipLevels = desc->MipLevels;
+    base.ArraySize = desc->ArraySize;
+    base.Format = desc->Format;
+    base.SampleDesc = desc->SampleDesc;
+    base.Usage = desc->Usage;
+    base.BindFlags = desc->BindFlags;
+    base.CPUAccessFlags = desc->CPUAccessFlags;
+    base.MiscFlags = desc->MiscFlags;
+    if (FAILED(hr = d3d_texture2d_create(device, &base, NULL, initial_data, &object)))
+        return hr;
+
+    *texture = (ID3D11Texture2D1 *)&object->ID3D11Texture2D_iface;
+
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE d3d11_device_CreateTexture3D1(ID3D11Device5 *iface,
@@ -6568,9 +6596,35 @@ static HRESULT STDMETHODCALLTYPE d3d11_device_CreateRenderTargetView1(ID3D11Devi
         ID3D11Resource *resource, const D3D11_RENDER_TARGET_VIEW_DESC1 *desc,
         ID3D11RenderTargetView1 **view)
 {
-    FIXME("iface %p, resource %p, desc %p, view %p stub!\n", iface, resource, desc, view);
+    struct d3d_device *device = impl_from_ID3D11Device5(iface);
+    struct d3d_rendertarget_view *object;
+    D3D11_RENDER_TARGET_VIEW_DESC base;
+    HRESULT hr;
 
-    return E_NOTIMPL;
+    TRACE("iface %p, resource %p, desc %p, view %p.\n", iface, resource, desc, view);
+
+    *view = NULL;
+
+    if (!resource)
+        return E_INVALIDARG;
+
+    if (desc)
+    {
+        if ((desc->ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2D && desc->Texture2D.PlaneSlice)
+                || (desc->ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2DARRAY && desc->Texture2DArray.PlaneSlice))
+        {
+            FIXME("Plane slices are not supported.\n");
+            return E_INVALIDARG;
+        }
+        /* Apart from the plane slices the description begins with the older one. */
+        memcpy(&base, desc, sizeof(base));
+    }
+    if (FAILED(hr = d3d_rendertarget_view_create(device, resource, desc ? &base : NULL, &object)))
+        return hr;
+
+    *view = (ID3D11RenderTargetView1 *)&object->ID3D11RenderTargetView_iface;
+
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE d3d11_device_CreateQuery1(ID3D11Device5 *iface,

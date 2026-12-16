@@ -2969,6 +2969,119 @@ static void test_texture1d_interfaces(void)
     ok(!refcount, "Device has %lu references left.\n", refcount);
 }
 
+static void test_create_texture2d1(void)
+{
+    D3D11_RENDER_TARGET_VIEW_DESC1 rtv_desc, rtv_desc2;
+    D3D11_TEXTURE2D_DESC1 desc, desc2;
+    ID3D11RenderTargetView1 *rtv1;
+    ID3D11RenderTargetView *rtv;
+    D3D11_TEXTURE2D_DESC base;
+    ID3D11Texture2D1 *texture1;
+    ID3D11Texture2D *texture;
+    ID3D11Device3 *device3;
+    ID3D11Device *device;
+    ULONG refcount;
+    HRESULT hr;
+
+    if (!(device = create_device(NULL)))
+    {
+        skip("Failed to create device.\n");
+        return;
+    }
+    if (FAILED(ID3D11Device_QueryInterface(device, &IID_ID3D11Device3, (void **)&device3)))
+    {
+        win_skip("ID3D11Device3 is not available.\n");
+        ID3D11Device_Release(device);
+        return;
+    }
+
+    memset(&desc, 0, sizeof(desc));
+    desc.Width = 64;
+    desc.Height = 32;
+    desc.MipLevels = 1;
+    desc.ArraySize = 2;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+    desc.TextureLayout = D3D11_TEXTURE_LAYOUT_UNDEFINED;
+    hr = ID3D11Device3_CreateTexture2D1(device3, &desc, NULL, &texture1);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    memset(&desc2, 0xcc, sizeof(desc2));
+    ID3D11Texture2D1_GetDesc1(texture1, &desc2);
+    ok(!memcmp(&desc, &desc2, sizeof(desc)), "Got unexpected description.\n");
+    ID3D11Texture2D1_GetDesc(texture1, &base);
+    ok(base.Width == 64 && base.Height == 32 && base.ArraySize == 2, "Got unexpected %ux%u, array size %u.\n",
+            base.Width, base.Height, base.ArraySize);
+    hr = ID3D11Texture2D1_QueryInterface(texture1, &IID_ID3D11Texture2D, (void **)&texture);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok(texture == (ID3D11Texture2D *)texture1, "Got texture %p, expected %p.\n", texture, texture1);
+
+    hr = ID3D11Device3_CreateRenderTargetView1(device3, NULL, NULL, &rtv1);
+    ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
+
+    hr = ID3D11Device3_CreateRenderTargetView1(device3, (ID3D11Resource *)texture1, NULL, &rtv1);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    memset(&rtv_desc2, 0xcc, sizeof(rtv_desc2));
+    ID3D11RenderTargetView1_GetDesc1(rtv1, &rtv_desc2);
+    ok(rtv_desc2.Format == desc.Format, "Got unexpected format %#x.\n", rtv_desc2.Format);
+    ok(rtv_desc2.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2DARRAY, "Got unexpected dimension %#x.\n",
+            rtv_desc2.ViewDimension);
+    ok(!rtv_desc2.Texture2DArray.MipSlice && !rtv_desc2.Texture2DArray.FirstArraySlice
+            && rtv_desc2.Texture2DArray.ArraySize == 2 && !rtv_desc2.Texture2DArray.PlaneSlice,
+            "Got unexpected mip %u, slice %u, size %u, plane %u.\n", rtv_desc2.Texture2DArray.MipSlice,
+            rtv_desc2.Texture2DArray.FirstArraySlice, rtv_desc2.Texture2DArray.ArraySize,
+            rtv_desc2.Texture2DArray.PlaneSlice);
+    ID3D11RenderTargetView1_Release(rtv1);
+
+    memset(&rtv_desc, 0, sizeof(rtv_desc));
+    rtv_desc.Format = desc.Format;
+    rtv_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
+    rtv_desc.Texture2DArray.FirstArraySlice = 1;
+    rtv_desc.Texture2DArray.ArraySize = 1;
+    hr = ID3D11Device3_CreateRenderTargetView1(device3, (ID3D11Resource *)texture1, &rtv_desc, &rtv1);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ID3D11RenderTargetView1_GetDesc1(rtv1, &rtv_desc2);
+    ok(rtv_desc2.Texture2DArray.FirstArraySlice == 1 && rtv_desc2.Texture2DArray.ArraySize == 1
+            && !rtv_desc2.Texture2DArray.PlaneSlice, "Got unexpected slice %u, size %u, plane %u.\n",
+            rtv_desc2.Texture2DArray.FirstArraySlice, rtv_desc2.Texture2DArray.ArraySize,
+            rtv_desc2.Texture2DArray.PlaneSlice);
+    ID3D11RenderTargetView1_Release(rtv1);
+
+    rtv_desc.Texture2DArray.PlaneSlice = 1;
+    hr = ID3D11Device3_CreateRenderTargetView1(device3, (ID3D11Resource *)texture1, &rtv_desc, &rtv1);
+    ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
+    ok(!rtv1, "Got unexpected view %p.\n", rtv1);
+
+    ID3D11Texture2D_Release(texture);
+    ID3D11Texture2D1_Release(texture1);
+
+    /* objects made by the older methods have the newer interfaces too */
+    base.ArraySize = 1;
+    hr = ID3D11Device_CreateTexture2D(device, &base, NULL, &texture);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = ID3D11Texture2D_QueryInterface(texture, &IID_ID3D11Texture2D1, (void **)&texture1);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ID3D11Texture2D1_Release(texture1);
+    hr = ID3D11Device_CreateRenderTargetView(device, (ID3D11Resource *)texture, NULL, &rtv);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = ID3D11RenderTargetView_QueryInterface(rtv, &IID_ID3D11RenderTargetView1, (void **)&rtv1);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    memset(&rtv_desc2, 0xcc, sizeof(rtv_desc2));
+    ID3D11RenderTargetView1_GetDesc1(rtv1, &rtv_desc2);
+    ok(rtv_desc2.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2D, "Got unexpected dimension %#x.\n",
+            rtv_desc2.ViewDimension);
+    ok(!rtv_desc2.Texture2D.MipSlice && !rtv_desc2.Texture2D.PlaneSlice, "Got unexpected mip %u, plane %u.\n",
+            rtv_desc2.Texture2D.MipSlice, rtv_desc2.Texture2D.PlaneSlice);
+    ID3D11RenderTargetView1_Release(rtv1);
+    ID3D11RenderTargetView_Release(rtv);
+    ID3D11Texture2D_Release(texture);
+
+    ID3D11Device3_Release(device3);
+    refcount = ID3D11Device_Release(device);
+    ok(!refcount, "Device has %lu references left.\n", refcount);
+}
+
 static void test_create_texture2d(void)
 {
     ULONG refcount, expected_refcount;
@@ -38310,6 +38423,7 @@ START_TEST(d3d11)
     queue_test(test_create_texture1d);
     queue_test(test_texture1d_interfaces);
     queue_test(test_create_texture2d);
+    queue_test(test_create_texture2d1);
     queue_test(test_texture2d_interfaces);
     queue_test(test_create_texture3d);
     queue_test(test_texture3d_interfaces);

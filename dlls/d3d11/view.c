@@ -1365,7 +1365,8 @@ static HRESULT STDMETHODCALLTYPE d3d11_rendertarget_view_QueryInterface(ID3D11Re
 
     TRACE("iface %p, riid %s, object %p.\n", iface, debugstr_guid(riid), object);
 
-    if (IsEqualGUID(riid, &IID_ID3D11RenderTargetView)
+    if (IsEqualGUID(riid, &IID_ID3D11RenderTargetView1)
+            || IsEqualGUID(riid, &IID_ID3D11RenderTargetView)
             || IsEqualGUID(riid, &IID_ID3D11View)
             || IsEqualGUID(riid, &IID_ID3D11DeviceChild)
             || IsEqualGUID(riid, &IID_IUnknown))
@@ -1485,8 +1486,28 @@ static void STDMETHODCALLTYPE d3d11_rendertarget_view_GetDesc(ID3D11RenderTarget
     *desc = view->desc;
 }
 
-static const struct ID3D11RenderTargetViewVtbl d3d11_rendertarget_view_vtbl =
+static void STDMETHODCALLTYPE d3d11_rendertarget_view_GetDesc1(ID3D11RenderTargetView1 *iface,
+        D3D11_RENDER_TARGET_VIEW_DESC1 *desc)
 {
+    struct d3d_rendertarget_view *view = impl_from_ID3D11RenderTargetView((ID3D11RenderTargetView *)iface);
+
+    TRACE("iface %p, desc %p.\n", iface, desc);
+
+    /* The description begins with the older one; the plane slices that follow it are 0. */
+    memset(desc, 0, sizeof(*desc));
+    memcpy(desc, &view->desc, sizeof(view->desc));
+    if (desc->ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2D)
+        desc->Texture2D.PlaneSlice = 0;
+}
+
+/* ID3D11RenderTargetView1 extends ID3D11RenderTargetView: the same object answers both. */
+static const struct
+{
+    ID3D11RenderTargetViewVtbl base;
+    void (STDMETHODCALLTYPE *GetDesc1)(ID3D11RenderTargetView1 *iface, D3D11_RENDER_TARGET_VIEW_DESC1 *desc);
+}
+d3d11_rendertarget_view_vtbl =
+{{
     /* IUnknown methods */
     d3d11_rendertarget_view_QueryInterface,
     d3d11_rendertarget_view_AddRef,
@@ -1500,6 +1521,9 @@ static const struct ID3D11RenderTargetViewVtbl d3d11_rendertarget_view_vtbl =
     d3d11_rendertarget_view_GetResource,
     /* ID3D11RenderTargetView methods */
     d3d11_rendertarget_view_GetDesc,
+},
+    /* ID3D11RenderTargetView1 methods */
+    d3d11_rendertarget_view_GetDesc1,
 };
 
 /* ID3D10RenderTargetView methods */
@@ -1711,7 +1735,7 @@ static HRESULT d3d_rendertarget_view_init(struct d3d_rendertarget_view *view, st
     struct wined3d_view_desc wined3d_desc;
     HRESULT hr;
 
-    view->ID3D11RenderTargetView_iface.lpVtbl = &d3d11_rendertarget_view_vtbl;
+    view->ID3D11RenderTargetView_iface.lpVtbl = &d3d11_rendertarget_view_vtbl.base;
     view->ID3D10RenderTargetView_iface.lpVtbl = &d3d10_rendertarget_view_vtbl;
     view->refcount = 1;
 
@@ -1778,7 +1802,7 @@ struct d3d_rendertarget_view *unsafe_impl_from_ID3D11RenderTargetView(ID3D11Rend
 {
     if (!iface)
         return NULL;
-    assert(iface->lpVtbl == &d3d11_rendertarget_view_vtbl);
+    assert(iface->lpVtbl == &d3d11_rendertarget_view_vtbl.base);
 
     return impl_from_ID3D11RenderTargetView(iface);
 }
@@ -2814,7 +2838,7 @@ void wined3d_view_desc_from_d3d11_view(ID3D11View *iface, struct wined3d_view_de
 
         wined3d_depth_stencil_view_desc_from_d3d11(desc, &view->desc);
     }
-    else if (iface->lpVtbl == (ID3D11ViewVtbl *)&d3d11_rendertarget_view_vtbl)
+    else if (iface->lpVtbl == (ID3D11ViewVtbl *)&d3d11_rendertarget_view_vtbl.base)
     {
         struct d3d_rendertarget_view *view = impl_from_ID3D11RenderTargetView((ID3D11RenderTargetView *)iface);
 
