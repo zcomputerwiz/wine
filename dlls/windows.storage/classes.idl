@@ -29,6 +29,7 @@ import "windowscontracts.idl";
 import "windows.system.idl";
 import "windows.storage.idl";
 import "windows.storage.accesscache.idl";
+import "windows.storage.pickers.idl";
 
 namespace Windows.Storage.AccessCache {
     runtimeclass StorageApplicationPermissions;
@@ -40,6 +41,12 @@ namespace Windows.Storage {
     runtimeclass PathIO;
     runtimeclass StorageFile;
     runtimeclass StorageFolder;
+}
+
+namespace Windows.Storage.Pickers {
+    runtimeclass FileOpenPicker;
+    runtimeclass FileSavePicker;
+    runtimeclass FolderPicker;
 }
 
 namespace Windows.Storage.Search {

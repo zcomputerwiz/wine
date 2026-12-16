@@ -39,6 +39,8 @@
 #include "windows.storage.fileproperties.h"
 #define WIDL_using_Windows_Storage_AccessCache
 #include "windows.storage.accesscache.h"
+#define WIDL_using_Windows_Storage_Pickers
+#include "windows.storage.pickers.h"
 #include "robuffer.h"
 #include "shlobj.h"
 #include "knownfolders.h"
@@ -2757,6 +2759,577 @@ done:
     remove_tree( path );
 }
 
+/* the pickers' dialogs are answered by a thread of the test: Windows 11 shows them in PickerHost.exe, Wine in this
+ * process; either way they belong to the window given with IInitializeWithWindow */
+static HWND picker_owner;
+static WCHAR picker_answer[2 * MAX_PATH];  /* empty: cancel */
+static HANDLE picker_stop;
+static LONG picker_dialogs;
+
+static BOOL CALLBACK find_name_box( HWND hwnd, LPARAM param )
+{
+    int id = GetDlgCtrlID( hwnd );
+    WCHAR name[64];
+    HWND edit = hwnd;
+
+    if (id != 0x47c && id != 0x3e9 && id != 0x480) return TRUE;
+    GetClassNameW( hwnd, name, ARRAY_SIZE(name) );
+    if (!wcscmp( name, L"ComboBoxEx32" )) edit = FindWindowExW( FindWindowExW( hwnd, 0, L"ComboBox", NULL ), 0, L"Edit", NULL );
+    else if (!wcscmp( name, L"ComboBox" )) edit = FindWindowExW( hwnd, 0, L"Edit", NULL );
+    else if (wcscmp( name, L"Edit" )) return TRUE;
+    if (!edit || !IsWindowVisible( edit )) return TRUE;
+    *(HWND *)param = edit;
+    return FALSE;
+}
+
+static BOOL CALLBACK find_picker_dialog( HWND hwnd, LPARAM param )
+{
+    WCHAR name[64];
+
+    GetClassNameW( hwnd, name, ARRAY_SIZE(name) );
+    if (GetWindow( hwnd, GW_OWNER ) != picker_owner || wcscmp( name, L"#32770" ) || !IsWindowVisible( hwnd )) return TRUE;
+    *(HWND *)param = hwnd;
+    return FALSE;
+}
+
+static DWORD WINAPI picker_driver( void *arg )
+{
+    while (WaitForSingleObject( picker_stop, 50 ))
+    {
+        HWND dialog = NULL, edit = NULL;
+        int i;
+
+        EnumWindows( find_picker_dialog, (LPARAM)&dialog );
+        if (!dialog) continue;
+        InterlockedIncrement( &picker_dialogs );
+        Sleep( 700 );
+        if (!picker_answer[0]) PostMessageW( dialog, WM_COMMAND, IDCANCEL, 0 );
+        else
+        {
+            EnumChildWindows( dialog, find_name_box, (LPARAM)&edit );
+            if (!edit) PostMessageW( dialog, WM_COMMAND, IDCANCEL, 0 );
+            else
+            {
+                SendMessageW( edit, WM_SETTEXT, 0, (LPARAM)picker_answer );
+                Sleep( 300 );
+                PostMessageW( dialog, WM_COMMAND, MAKEWPARAM( IDOK, BN_CLICKED ), (LPARAM)GetDlgItem( dialog, IDOK ) );
+            }
+        }
+        for (i = 0; i < 50 && IsWindow( dialog ); i++) Sleep( 100 );
+        if (IsWindow( dialog )) PostMessageW( dialog, WM_COMMAND, IDCANCEL, 0 );
+        for (i = 0; i < 20 && IsWindow( dialog ); i++) Sleep( 100 );
+    }
+    return 0;
+}
+
+static DWORD WINAPI picker_window_thread( void *arg )
+{
+    MSG msg;
+
+    picker_owner = CreateWindowExW( 0, L"static", L"picker owner", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 50, 50, 300, 200,
+                                    NULL, NULL, NULL, NULL );
+    SetEvent( arg );
+    while (GetMessageW( &msg, NULL, 0, 0 ))
+    {
+        TranslateMessage( &msg );
+        DispatchMessageW( &msg );
+    }
+    DestroyWindow( picker_owner );
+    return 0;
+}
+
+static IInspectable *create_picker( const WCHAR *name, const IID *iid )
+{
+    IActivationFactory *factory;
+    IInspectable *object, *picker = NULL;
+    HSTRING class_name;
+    HRESULT hr;
+
+    if (FAILED(get_activation_factory( name, &factory ))) return NULL;
+    hr = IActivationFactory_ActivateInstance( factory, &object );
+    ok( hr == S_OK, "ActivateInstance %s returned %#lx\n", debugstr_w( name ), hr );
+    IActivationFactory_Release( factory );
+    if (FAILED(hr)) return NULL;
+    hr = IInspectable_GetRuntimeClassName( object, &class_name );
+    ok( hr == S_OK && hstring_equals( class_name, name ), "got hr %#lx, class %s\n", hr,
+        debugstr_w( WindowsGetStringRawBuffer( class_name, NULL ) ) );
+    WindowsDeleteString( class_name );
+    check_interface( object, &IID_IInitializeWithWindow, FALSE );
+    hr = IInspectable_QueryInterface( object, &IID_IAgileObject, (void **)&picker );
+    ok( hr == E_NOINTERFACE, "the picker is agile: got hr %#lx\n", hr );
+    if (SUCCEEDED(hr)) IInspectable_Release( picker );
+    picker = NULL;
+    hr = IInspectable_QueryInterface( object, iid, (void **)&picker );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    IInspectable_Release( object );
+    return picker;
+}
+
+static void bind_picker( void *picker )
+{
+    IInitializeWithWindow *init;
+    HRESULT hr;
+
+    hr = IInspectable_QueryInterface( (IInspectable *)picker, &IID_IInitializeWithWindow, (void **)&init );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    hr = IInitializeWithWindow_Initialize( init, picker_owner );
+    ok( hr == S_OK, "Initialize returned %#lx\n", hr );
+    IInitializeWithWindow_Release( init );
+}
+
+static HRESULT vector_append( IVector_HSTRING *vector, const WCHAR *value )
+{
+    HSTRING str;
+    HRESULT hr;
+
+    WindowsCreateString( value, wcslen( value ), &str );
+    hr = IVector_HSTRING_Append( vector, str );
+    WindowsDeleteString( str );
+    return hr;
+}
+
+static IVector_HSTRING *string_list( const WCHAR *first, const WCHAR *second )
+{
+    IVector_HSTRING *vector = NULL;
+    IFileOpenPicker *helper;
+
+    /* a plain vector of strings: the filter vector of a picker would check the values */
+    if (!(helper = (IFileOpenPicker *)create_picker( L"Windows.Storage.Pickers.FileOpenPicker", &IID_IFileOpenPicker )))
+        return NULL;
+    IFileOpenPicker_get_FileTypeFilter( helper, &vector );
+    IFileOpenPicker_Release( helper );
+    if (!vector) return NULL;
+    IVector_HSTRING_Clear( vector );
+    if (first) { HSTRING s; WindowsCreateString( first, wcslen( first ), &s ); IVector_HSTRING_ReplaceAll( vector, 1, &s ); WindowsDeleteString( s ); }
+    if (second) { HSTRING s[2]; WindowsCreateString( first, wcslen( first ), &s[0] ); WindowsCreateString( second, wcslen( second ), &s[1] );
+                  IVector_HSTRING_ReplaceAll( vector, 2, s ); WindowsDeleteString( s[0] ); WindowsDeleteString( s[1] ); }
+    return vector;
+}
+
+static HRESULT insert_choice( IMap_HSTRING_IVector_HSTRING *map, const WCHAR *name, const WCHAR *first, const WCHAR *second )
+{
+    IVector_HSTRING *list = string_list( first, second );
+    boolean replaced;
+    HSTRING key;
+    HRESULT hr;
+
+    if (!list) return E_FAIL;
+    WindowsCreateString( name, wcslen( name ), &key );
+    replaced = 0xcc;
+    hr = IMap_HSTRING_IVector_HSTRING_Insert( map, key, list, &replaced );
+    ok( !replaced, "%s: got replaced %#x\n", debugstr_w( name ), replaced );
+    WindowsDeleteString( key );
+    IVector_HSTRING_Release( list );
+    return hr;
+}
+
+/* the path of a picked item, or NULL */
+static const WCHAR *picked_path( void *item )
+{
+    static WCHAR buffer[MAX_PATH];
+    IStorageItem *storage_item;
+    HSTRING path;
+
+    if (!item) return NULL;
+    if (FAILED(IInspectable_QueryInterface( (IInspectable *)item, &IID_IStorageItem, (void **)&storage_item ))) return NULL;
+    buffer[0] = 0;
+    if (SUCCEEDED(IStorageItem_get_Path( storage_item, &path )))
+    {
+        lstrcpynW( buffer, WindowsGetStringRawBuffer( path, NULL ), MAX_PATH );
+        WindowsDeleteString( path );
+    }
+    IStorageItem_Release( storage_item );
+    return buffer;
+}
+
+static void set_answer( const WCHAR *dir, const WCHAR *name )
+{
+    if (!dir) picker_answer[0] = 0;
+    else swprintf( picker_answer, ARRAY_SIZE(picker_answer), L"%s\\%s", dir, name );
+}
+
+static IStorageFile *pick_file( IFileOpenPicker *picker, IFileSavePicker *save, const WCHAR *dir, const WCHAR *name, BOOL *ok_ )
+{
+    IAsyncOperation_StorageFile *operation = NULL;
+    IStorageFile *file = NULL;
+    HRESULT hr;
+
+    set_answer( dir, name );
+    hr = picker ? IFileOpenPicker_PickSingleFileAsync( picker, &operation ) : IFileSavePicker_PickSaveFileAsync( save, &operation );
+    *ok_ = hr == S_OK && wait_async( operation );
+    if (*ok_) *ok_ = SUCCEEDED(IAsyncOperation_StorageFile_GetResults( operation, &file ));
+    if (operation) IAsyncOperation_StorageFile_Release( operation );
+    return file;
+}
+
+static void test_Pickers(void)
+{
+    static const struct { const WCHAR *value; HRESULT hr; } extensions[] =
+    {
+        { L"txt", E_INVALIDARG }, { L".txt", S_OK }, { L"*", S_OK }, { L"*.txt", E_INVALIDARG }, { L"", E_INVALIDARG },
+        { L".", S_OK }, { L".t xt", S_OK }, { L".TXT", S_OK }, { L".tar.gz", E_INVALIDARG },
+    };
+    IAsyncOperation_IVectorView_StorageFile *files_operation;
+    IAsyncOperation_StorageFolder *folder_operation;
+    IAsyncOperation_StorageFile *file_operation;
+    IMap_HSTRING_IVector_HSTRING *choices;
+    IVectorView_StorageFile *files;
+    IFileOpenPicker *open;
+    IVector_HSTRING *filter, *list;
+    HANDLE window_thread, driver, ready;
+    IStorageFolder *folder;
+    IFileSavePicker *save;
+    IFolderPicker *folders;
+    PickerLocationId start;
+    PickerViewMode mode;
+    WCHAR dir[MAX_PATH], path[MAX_PATH];
+    IStorageFile *file;
+    HSTRING str, key;
+    IInspectable *object;
+    boolean found;
+    UINT32 size, i;
+    BOOL done;
+    HRESULT hr;
+
+    if (!(open = (IFileOpenPicker *)create_picker( L"Windows.Storage.Pickers.FileOpenPicker", &IID_IFileOpenPicker ))) return;
+
+    /* the open picker: defaults, the file type filter */
+    hr = IFileOpenPicker_get_ViewMode( open, &mode );
+    ok( hr == S_OK && mode == PickerViewMode_List, "got hr %#lx, mode %d\n", hr, mode );
+    hr = IFileOpenPicker_get_SuggestedStartLocation( open, &start );
+    ok( hr == S_OK && start == PickerLocationId_DocumentsLibrary, "got hr %#lx, start %d\n", hr, start );
+    hr = IFileOpenPicker_get_CommitButtonText( open, &str );
+    ok( hr == S_OK && !WindowsGetStringLen( str ), "got hr %#lx\n", hr );
+    WindowsDeleteString( str );
+    hr = IFileOpenPicker_get_SettingsIdentifier( open, &str );
+    ok( hr == S_OK && !WindowsGetStringLen( str ), "got hr %#lx\n", hr );
+    WindowsDeleteString( str );
+    hr = IFileOpenPicker_get_FileTypeFilter( open, &filter );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    hr = IVector_HSTRING_GetRuntimeClassName( filter, &str );
+    ok( hr == S_OK && hstring_equals( str, L"Windows.Storage.Pickers.FileExtensionVector" ), "got hr %#lx, class %s\n", hr,
+        debugstr_w( WindowsGetStringRawBuffer( str, NULL ) ) );
+    WindowsDeleteString( str );
+    check_interface( filter, &IID_IIterable_HSTRING, FALSE );
+
+    file_operation = (void *)0xdeadbeef;
+    hr = IFileOpenPicker_PickSingleFileAsync( open, &file_operation );
+    ok( hr == E_FAIL, "PickSingleFileAsync with no file type returned %#lx\n", hr );
+    ok( !file_operation, "got operation %p\n", file_operation );
+    hr = IFileOpenPicker_PickMultipleFilesAsync( open, &files_operation );
+    ok( hr == E_FAIL, "PickMultipleFilesAsync with no file type returned %#lx\n", hr );
+
+    for (i = 0; i < ARRAY_SIZE(extensions); i++)
+    {
+        hr = vector_append( filter, extensions[i].value );
+        ok( hr == extensions[i].hr, "%s: got hr %#lx\n", debugstr_w( extensions[i].value ), hr );
+    }
+    hr = IVector_HSTRING_get_Size( filter, &size );
+    ok( hr == S_OK && size == 5, "got hr %#lx, size %u\n", hr, size );
+    WindowsCreateString( L"txt", 3, &str );
+    hr = IVector_HSTRING_InsertAt( filter, 0, str );
+    ok( hr == E_INVALIDARG, "InsertAt returned %#lx\n", hr );
+    hr = IVector_HSTRING_SetAt( filter, 0, str );
+    ok( hr == E_INVALIDARG, "SetAt returned %#lx\n", hr );
+    hr = IVector_HSTRING_ReplaceAll( filter, 1, &str );
+    ok( hr == S_OK, "ReplaceAll returned %#lx\n", hr );
+    WindowsDeleteString( str );
+    IVector_HSTRING_Release( filter );
+
+    hr = IFileOpenPicker_put_ViewMode( open, 7 );
+    ok( hr == E_INVALIDARG, "got hr %#lx\n", hr );
+    hr = IFileOpenPicker_put_ViewMode( open, PickerViewMode_Thumbnail );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    hr = IFileOpenPicker_put_SuggestedStartLocation( open, 99 );
+    ok( hr == E_INVALIDARG, "got hr %#lx\n", hr );
+    hr = IFileOpenPicker_put_SuggestedStartLocation( open, -1 );
+    ok( hr == E_INVALIDARG, "got hr %#lx\n", hr );
+    hr = IFileOpenPicker_put_SuggestedStartLocation( open, PickerLocationId_Unspecified );
+    ok( hr == E_INVALIDARG, "Unspecified: got hr %#lx\n", hr );
+    hr = IFileOpenPicker_get_SuggestedStartLocation( open, &start );
+    ok( hr == S_OK && start == PickerLocationId_DocumentsLibrary, "got hr %#lx, start %d\n", hr, start );
+    hr = IFileOpenPicker_put_SuggestedStartLocation( open, PickerLocationId_Downloads );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    for (i = 0; i < 100; i++) path[i] = 'a';
+    path[100] = 0;
+    WindowsCreateString( path, 100, &str );
+    hr = IFileOpenPicker_put_SettingsIdentifier( open, str );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    WindowsDeleteString( str );
+    IFileOpenPicker_Release( open );
+
+    /* a pick with no window to own the dialog fails in the operation */
+    if ((open = (IFileOpenPicker *)create_picker( L"Windows.Storage.Pickers.FileOpenPicker", &IID_IFileOpenPicker )))
+    {
+        IFileOpenPicker_get_FileTypeFilter( open, &filter );
+        vector_append( filter, L".txt" );
+        IVector_HSTRING_Release( filter );
+        hr = IFileOpenPicker_PickSingleFileAsync( open, &file_operation );
+        ok( hr == S_OK, "got hr %#lx\n", hr );
+        if (hr == S_OK)
+        {
+            wait_async( file_operation );
+            check_async_info( file_operation, Error, HRESULT_FROM_WIN32( ERROR_INVALID_WINDOW_HANDLE ) );
+            IAsyncOperation_StorageFile_Release( file_operation );
+        }
+        IFileOpenPicker_Release( open );
+    }
+
+    /* the save picker and its choices */
+    if (!(save = (IFileSavePicker *)create_picker( L"Windows.Storage.Pickers.FileSavePicker", &IID_IFileSavePicker ))) return;
+    hr = IFileSavePicker_get_FileTypeChoices( save, &choices );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    hr = IMap_HSTRING_IVector_HSTRING_GetRuntimeClassName( choices, &str );
+    ok( hr == S_OK && hstring_equals( str, L"Windows.Storage.Pickers.FilePickerFileTypesOrderedMap" ), "got hr %#lx, class %s\n",
+        hr, debugstr_w( WindowsGetStringRawBuffer( str, NULL ) ) );
+    WindowsDeleteString( str );
+    hr = IFileSavePicker_get_SuggestedSaveFile( save, &file );
+    ok( hr == S_OK && !file, "got hr %#lx, file %p\n", hr, file );
+    hr = IFileSavePicker_PickSaveFileAsync( save, &file_operation );
+    ok( hr == E_FAIL, "PickSaveFileAsync with no choice returned %#lx\n", hr );
+
+    hr = insert_choice( choices, L"Text", L"txt", NULL );
+    ok( hr == E_INVALIDARG, "got hr %#lx\n", hr );
+    hr = insert_choice( choices, L"Empty", NULL, NULL );
+    ok( hr == E_FAIL, "got hr %#lx\n", hr );
+    hr = insert_choice( choices, L"", L".a", NULL );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    hr = insert_choice( choices, L"Star", L"*", NULL );
+    ok( hr == E_INVALIDARG, "got hr %#lx\n", hr );
+    hr = insert_choice( choices, L"Text2", L".txt", NULL );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    hr = insert_choice( choices, L"Text2", L".md", NULL );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    /* a name given again is another entry */
+    hr = IMap_HSTRING_IVector_HSTRING_get_Size( choices, &size );
+    ok( hr == S_OK && size == 3, "got hr %#lx, size %u\n", hr, size );
+    hr = insert_choice( choices, L"Text2", L".txt", NULL );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    hr = IMap_HSTRING_IVector_HSTRING_get_Size( choices, &size );
+    ok( hr == S_OK && size == 4, "got hr %#lx, size %u\n", hr, size );
+    hr = IMap_HSTRING_IVector_HSTRING_QueryInterface( choices, &IID_IAgileObject, (void **)&object );
+    ok( hr == E_NOINTERFACE, "the choices are agile: got hr %#lx\n", hr );
+    if (SUCCEEDED(hr)) IInspectable_Release( object );
+    hr = IMap_HSTRING_IVector_HSTRING_QueryInterface( choices, &IID_IIterable_IKeyValuePair_HSTRING_IVector_HSTRING, (void **)&object );
+    ok( hr == E_NOINTERFACE, "got hr %#lx\n", hr );
+    hr = IMap_HSTRING_IVector_HSTRING_GetView( choices, (void *)&object );
+    ok( hr == E_NOTIMPL, "GetView returned %#lx\n", hr );
+    WindowsCreateString( L"Text2", 5, &key );
+    hr = IMap_HSTRING_IVector_HSTRING_Lookup( choices, key, &list );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    WindowsDeleteString( key );
+    if (hr == S_OK)
+    {
+        hr = IVector_HSTRING_get_Size( list, &size );
+        ok( hr == S_OK && size == 1, "got hr %#lx, size %u\n", hr, size );
+        hr = IVector_HSTRING_GetAt( list, 0, &str );
+        ok( hr == S_OK && hstring_equals( str, L".txt" ), "the first insert stays: got %s\n",
+            debugstr_w( WindowsGetStringRawBuffer( str, NULL ) ) );
+        WindowsDeleteString( str );
+        hr = IVector_HSTRING_GetRuntimeClassName( list, &str );
+        ok( hr == S_OK && hstring_equals( str, L"Windows.Storage.Pickers.FileExtensionVector" ), "got class %s\n",
+            debugstr_w( WindowsGetStringRawBuffer( str, NULL ) ) );
+        WindowsDeleteString( str );
+        hr = vector_append( list, L"x" );
+        ok( hr == E_INVALIDARG, "got hr %#lx\n", hr );
+        check_interface( list, &IID_IAgileObject, FALSE );
+        IVector_HSTRING_Release( list );
+    }
+    /* Remove takes out the first entry of a name */
+    WindowsCreateString( L"Text2", 5, &key );
+    hr = IMap_HSTRING_IVector_HSTRING_Remove( choices, key );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    hr = IMap_HSTRING_IVector_HSTRING_get_Size( choices, &size );
+    ok( hr == S_OK && size == 3, "got hr %#lx, size %u\n", hr, size );
+    hr = IMap_HSTRING_IVector_HSTRING_Lookup( choices, key, &list );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    if (hr == S_OK)
+    {
+        hr = IVector_HSTRING_GetAt( list, 0, &str );
+        ok( hr == S_OK && hstring_equals( str, L".md" ), "got %s\n", debugstr_w( WindowsGetStringRawBuffer( str, NULL ) ) );
+        WindowsDeleteString( str );
+        IVector_HSTRING_Release( list );
+    }
+    WindowsDeleteString( key );
+    WindowsCreateString( L"Text", 4, &key );
+    hr = IMap_HSTRING_IVector_HSTRING_HasKey( choices, key, &found );
+    ok( hr == S_OK && !found, "got hr %#lx, found %d\n", hr, found );
+    WindowsDeleteString( key );
+    hr = IMap_HSTRING_IVector_HSTRING_HasKey( choices, NULL, &found );
+    ok( hr == S_OK && found, "got hr %#lx, found %d\n", hr, found );
+    hr = IMap_HSTRING_IVector_HSTRING_Remove( choices, NULL );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    WindowsCreateString( L"none", 4, &key );
+    hr = IMap_HSTRING_IVector_HSTRING_Remove( choices, key );
+    ok( hr == E_FAIL, "Remove of a missing name returned %#lx\n", hr );
+    WindowsDeleteString( key );
+    hr = IMap_HSTRING_IVector_HSTRING_Clear( choices );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    hr = IMap_HSTRING_IVector_HSTRING_get_Size( choices, &size );
+    ok( hr == S_OK && !size, "got hr %#lx, size %u\n", hr, size );
+    IMap_HSTRING_IVector_HSTRING_Release( choices );
+
+    WindowsCreateString( L"txt", 3, &str );
+    hr = IFileSavePicker_put_DefaultFileExtension( save, str );
+    ok( hr == E_INVALIDARG, "got hr %#lx\n", hr );
+    WindowsDeleteString( str );
+    WindowsCreateString( L".txt", 4, &str );
+    hr = IFileSavePicker_put_DefaultFileExtension( save, str );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    WindowsDeleteString( str );
+    hr = IFileSavePicker_get_DefaultFileExtension( save, &str );
+    ok( hr == S_OK && hstring_equals( str, L".txt" ), "DefaultFileExtension reads back %s\n",
+        debugstr_w( WindowsGetStringRawBuffer( str, NULL ) ) );
+    WindowsDeleteString( str );
+    WindowsCreateString( L"a\\b", 3, &str );
+    hr = IFileSavePicker_put_SuggestedFileName( save, str );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    WindowsDeleteString( str );
+    hr = IFileSavePicker_put_SuggestedStartLocation( save, 99 );
+    ok( hr == E_INVALIDARG, "got hr %#lx\n", hr );
+    IFileSavePicker_Release( save );
+
+    if (!(folders = (IFolderPicker *)create_picker( L"Windows.Storage.Pickers.FolderPicker", &IID_IFolderPicker ))) return;
+    hr = IFolderPicker_get_FileTypeFilter( folders, &filter );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    hr = vector_append( filter, L"txt" );
+    ok( hr == E_INVALIDARG, "got hr %#lx\n", hr );
+    IVector_HSTRING_Release( filter );
+    IFolderPicker_Release( folders );
+
+    /* picks answered in the dialog */
+    if (!create_temp_dir( L"pck", dir )) { skip( "no temporary directory\n" ); return; }
+    create_test_file( dir, L"a.txt", 5 );
+    create_test_file( dir, L"b.txt", 4 );
+    create_test_file( dir, L"c.md", 5 );
+    ready = CreateEventW( NULL, TRUE, FALSE, NULL );
+    picker_stop = CreateEventW( NULL, TRUE, FALSE, NULL );
+    window_thread = CreateThread( NULL, 0, picker_window_thread, ready, 0, NULL );
+    WaitForSingleObject( ready, 5000 );
+    CloseHandle( ready );
+    driver = CreateThread( NULL, 0, picker_driver, NULL, 0, NULL );
+
+    open = (IFileOpenPicker *)create_picker( L"Windows.Storage.Pickers.FileOpenPicker", &IID_IFileOpenPicker );
+    if (!open) goto done;
+    bind_picker( open );
+    IFileOpenPicker_get_FileTypeFilter( open, &filter );
+    vector_append( filter, L".txt" );
+    IVector_HSTRING_Release( filter );
+
+    file = pick_file( open, NULL, NULL, NULL, &done );
+    ok( done && !file, "cancelled: done %d, file %p\n", done, file );
+    if (!picker_dialogs) { skip( "no picker dialog seen\n" ); IFileOpenPicker_Release( open ); goto done; }
+    file = pick_file( open, NULL, dir, L"a.txt", &done );
+    swprintf( path, MAX_PATH, L"%s\\a.txt", dir );
+    ok( done && file && !wcsicmp( picked_path( file ), path ), "got done %d, path %s\n", done, debugstr_w( picked_path( file ) ) );
+    if (file) IStorageFile_Release( file );
+    /* a full path gets past the filter */
+    file = pick_file( open, NULL, dir, L"c.md", &done );
+    swprintf( path, MAX_PATH, L"%s\\c.md", dir );
+    ok( done && file && !wcsicmp( picked_path( file ), path ), "got done %d, path %s\n", done, debugstr_w( picked_path( file ) ) );
+    if (file) IStorageFile_Release( file );
+
+    set_answer( NULL, NULL );
+    hr = IFileOpenPicker_PickMultipleFilesAsync( open, &files_operation );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    if (hr == S_OK)
+    {
+        ok( wait_async( files_operation ), "not completed\n" );
+        hr = IAsyncOperation_IVectorView_StorageFile_GetResults( files_operation, &files );
+        ok( hr == S_OK && files, "got hr %#lx, files %p\n", hr, files );
+        if (files)
+        {
+            hr = IVectorView_StorageFile_get_Size( files, &size );
+            ok( hr == S_OK && !size, "a cancelled pick of files gives an empty list: size %u\n", size );
+            IVectorView_StorageFile_Release( files );
+        }
+        IAsyncOperation_IVectorView_StorageFile_Release( files_operation );
+    }
+    swprintf( picker_answer, ARRAY_SIZE(picker_answer), L"\"%s\\a.txt\" \"%s\\b.txt\"", dir, dir );
+    hr = IFileOpenPicker_PickMultipleFilesAsync( open, &files_operation );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    if (hr == S_OK)
+    {
+        ok( wait_async( files_operation ), "not completed\n" );
+        files = NULL;
+        IAsyncOperation_IVectorView_StorageFile_GetResults( files_operation, &files );
+        size = 0;
+        if (files) IVectorView_StorageFile_get_Size( files, &size );
+        ok( size == 2, "got %u files\n", size );
+        if (files) IVectorView_StorageFile_Release( files );
+        IAsyncOperation_IVectorView_StorageFile_Release( files_operation );
+    }
+    IFileOpenPicker_Release( open );
+
+    /* the save picker creates the file, and gives a name the extension of the chosen type */
+    if ((save = (IFileSavePicker *)create_picker( L"Windows.Storage.Pickers.FileSavePicker", &IID_IFileSavePicker )))
+    {
+        bind_picker( save );
+        IFileSavePicker_get_FileTypeChoices( save, &choices );
+        insert_choice( choices, L"Text", L".txt", NULL );
+        IMap_HSTRING_IVector_HSTRING_Release( choices );
+
+        file = pick_file( NULL, save, NULL, NULL, &done );
+        ok( done && !file, "cancelled: done %d, file %p\n", done, file );
+        file = pick_file( NULL, save, dir, L"new.txt", &done );
+        swprintf( path, MAX_PATH, L"%s\\new.txt", dir );
+        ok( done && file && !wcsicmp( picked_path( file ), path ), "got done %d, path %s\n", done, debugstr_w( picked_path( file ) ) );
+        ok( GetFileAttributesW( path ) != INVALID_FILE_ATTRIBUTES, "the picked file was not created\n" );
+        if (file) IStorageFile_Release( file );
+        file = pick_file( NULL, save, dir, L"new2", &done );
+        swprintf( path, MAX_PATH, L"%s\\new2.txt", dir );
+        ok( done && file && !wcsicmp( picked_path( file ), path ), "got done %d, path %s\n", done, debugstr_w( picked_path( file ) ) );
+        ok( GetFileAttributesW( path ) != INVALID_FILE_ATTRIBUTES, "the picked file was not created\n" );
+        if (file) IStorageFile_Release( file );
+        file = pick_file( NULL, save, dir, L"new3.md", &done );
+        swprintf( path, MAX_PATH, L"%s\\new3.md.txt", dir );
+        ok( done && file && !wcsicmp( picked_path( file ), path ), "got done %d, path %s\n", done, debugstr_w( picked_path( file ) ) );
+        if (file) IStorageFile_Release( file );
+        IFileSavePicker_Release( save );
+    }
+
+    if ((folders = (IFolderPicker *)create_picker( L"Windows.Storage.Pickers.FolderPicker", &IID_IFolderPicker )))
+    {
+        bind_picker( folders );
+        set_answer( NULL, NULL );
+        hr = IFolderPicker_PickSingleFolderAsync( folders, &folder_operation );
+        ok( hr == S_OK, "a folder picker needs no file type: got hr %#lx\n", hr );
+        if (hr == S_OK)
+        {
+            ok( wait_async( folder_operation ), "not completed\n" );
+            folder = (void *)0xdeadbeef;
+            hr = IAsyncOperation_StorageFolder_GetResults( folder_operation, &folder );
+            ok( hr == S_OK && !folder, "cancelled: got hr %#lx, folder %p\n", hr, folder );
+            IAsyncOperation_StorageFolder_Release( folder_operation );
+        }
+        /* the folder typed in the dialog; Windows 11 may only navigate there, and the driver then cancels */
+        lstrcpynW( picker_answer, dir, ARRAY_SIZE(picker_answer) );
+        hr = IFolderPicker_PickSingleFolderAsync( folders, &folder_operation );
+        ok( hr == S_OK, "got hr %#lx\n", hr );
+        if (hr == S_OK)
+        {
+            ok( wait_async( folder_operation ), "not completed\n" );
+            folder = NULL;
+            hr = IAsyncOperation_StorageFolder_GetResults( folder_operation, &folder );
+            ok( hr == S_OK && (folder || broken( !folder )), "got hr %#lx, folder %p\n", hr, folder );
+            if (folder) trace( "picked folder %s\n", debugstr_w( picked_path( folder ) ) );
+            if (folder) IStorageFolder_Release( folder );
+            IAsyncOperation_StorageFolder_Release( folder_operation );
+        }
+        IFolderPicker_Release( folders );
+    }
+
+done:
+    SetEvent( picker_stop );
+    WaitForSingleObject( driver, 10000 );
+    CloseHandle( driver );
+    PostThreadMessageW( GetThreadId( window_thread ), WM_QUIT, 0, 0 );
+    WaitForSingleObject( window_thread, 5000 );
+    CloseHandle( window_thread );
+    CloseHandle( picker_stop );
+    remove_tree( dir );
+}
+
 START_TEST(storage)
 {
     HRESULT hr;
@@ -2774,6 +3347,7 @@ START_TEST(storage)
     test_StorageItemThumbnail();
     test_KnownFolders();
     test_FileRandomAccessStream();
+    test_Pickers();
 
     RoUninitialize();
 }

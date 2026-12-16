@@ -2339,6 +2339,18 @@ HRESULT storage_folder_from_path( const WCHAR *path, IStorageFolder **folder )
     return S_OK;
 }
 
+/* a file chosen in a picker (pickers.c), at once */
+HRESULT storage_file_from_path( const WCHAR *path, IStorageFile **file )
+{
+    struct storage_item *item;
+    HRESULT hr;
+
+    *file = NULL;
+    if (FAILED(hr = item_open( path, ITEM_FILE, &item ))) return hr;
+    *file = &item->IStorageFile_iface;
+    return S_OK;
+}
+
 /* ---- FileRandomAccessStream's statics: a stream over a path ------------------------------------------- */
 
 /* text: the path; option: writable; flags: STREAM_RANDOM_ACCESS or STREAM_TRANSACTION; size: the
