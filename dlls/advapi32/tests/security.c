@@ -4389,6 +4389,24 @@ static void test_named_security_info_label(void)
 
 static void test_ConvertStringSecurityDescriptor(void)
 {
+    static const struct
+    {
+        const char *rights;
+        BOOL        ret;
+        DWORD       mask;
+    } zero_rights[] =
+    {
+        { "0x0",   TRUE },
+        { "0",     TRUE },
+        { "00",    TRUE },
+        { "",      TRUE },
+        { "0x0GA", TRUE, GENERIC_ALL },
+        { "GA0x0", TRUE, GENERIC_ALL },
+        { "0x",    FALSE },
+        { "0x0 ",  FALSE },
+        { "0x0x0", FALSE },
+        { "GAZZ",  FALSE },
+    };
     BOOL ret;
     PSECURITY_DESCRIPTOR pSD;
     static const WCHAR Blank[] = { 0 };
@@ -4558,6 +4576,28 @@ static void test_ConvertStringSecurityDescriptor(void)
     ok(!acl->AceCount, "got %u\n", acl->AceCount);
     ok(!acl->Sbz2, "got %u\n", acl->Sbz2);
     LocalFree(pSD);
+
+    /* access rights given as 0 */
+    for (i = 0; i < ARRAY_SIZE(zero_rights); i++)
+    {
+        ACCESS_ALLOWED_ACE *ace;
+        char sddl[64];
+
+        sprintf(sddl, "D:(A;;%s;;;WD)", zero_rights[i].rights);
+        SetLastError(0xdeadbeef);
+        ret = ConvertStringSecurityDescriptorToSecurityDescriptorA(sddl, SDDL_REVISION_1, &pSD, NULL);
+        ok(ret == zero_rights[i].ret, "%s: got %d, error %lu\n", sddl, ret, GetLastError());
+        if (!ret)
+        {
+            ok(GetLastError() == ERROR_INVALID_ACL, "%s: got error %lu\n", sddl, GetLastError());
+            continue;
+        }
+        acl = (ACL *)((char *)pSD + sizeof(SECURITY_DESCRIPTOR_RELATIVE));
+        ok(acl->AceCount == 1, "%s: got %u entries\n", sddl, acl->AceCount);
+        ace = (ACCESS_ALLOWED_ACE *)(acl + 1);
+        ok(ace->Mask == zero_rights[i].mask, "%s: got mask %#lx\n", sddl, ace->Mask);
+        LocalFree(pSD);
+    }
 }
 
 static void test_ConvertSecurityDescriptorToString(void)
