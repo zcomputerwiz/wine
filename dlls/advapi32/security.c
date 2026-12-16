@@ -178,7 +178,8 @@ static inline DWORD get_security_file( LPCWSTR full_file_name, DWORD access, HAN
     attr.Attributes = OBJ_CASE_INSENSITIVE;
     attr.ObjectName = &file_nameW;
     attr.SecurityDescriptor = NULL;
-    status = NtCreateFile( file, access|SYNCHRONIZE, &attr, &io, NULL, FILE_FLAG_BACKUP_SEMANTICS,
+    /* not SYNCHRONIZE: Windows does not ask for it, and refuses it to the owner of a file whose DACL gives it nothing */
+    status = NtCreateFile( file, access, &attr, &io, NULL, FILE_FLAG_BACKUP_SEMANTICS,
                            FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE, FILE_OPEN,
                            FILE_OPEN_FOR_BACKUP_INTENT, NULL, 0 );
     RtlFreeUnicodeString( &file_nameW );
@@ -3118,6 +3119,7 @@ DWORD WINAPI GetNamedSecurityInfoW( const WCHAR *name, SE_OBJECT_TYPE type,
         }
         break;
     case SE_FILE_OBJECT:
+        if (!access) access = READ_CONTROL;  /* as on Windows, which succeeds without any information asked for */
         if (!(err = get_security_file( name, access, &handle )))
         {
             err = GetSecurityInfo( handle, type, info, owner, group, dacl, sacl, descriptor );

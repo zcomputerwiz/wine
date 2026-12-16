@@ -26,7 +26,8 @@
  * queried, and access is decided by the mode. This keeps, in the user.WINESD attribute, the descriptor a file was
  * created or set with, and returns it to a query instead of the made one. It is used for read-back and for inheritance
  * at creation only: the access check and the open path never read it, and obj->sd (what check_object_access sees)
- * stays the descriptor made from the mode.
+ * stays the descriptor made from the mode. One exception, and no other: an open that the mode has already refused and
+ * that asks for nothing but READ_CONTROL and WRITE_DAC (B300, file_owner_rights, docs/OWNER_RIGHTS_FILES.md).
  *
  * Only session 0's server uses it, and only for files and directories owned by its own Unix user (the machine
  * account). The blob is bound to the inode (dev, ino, uid, gid and permission bits) and carries an HMAC-SHA256 with a
@@ -315,12 +316,44 @@ static void fill_header( struct stored_sd_header *hdr, const struct stat *st, da
     hdr->sd_len = len;
 }
 
+/* the attribute of an open file, also through a descriptor opened for the owner's rights only (B300, path_fd_name) */
+static int get_attr( int unix_fd, void *value, size_t size )
+{
+    char name[32];
+    const char *path = path_fd_name( unix_fd, name );
+
+    return path ? xattr_get( path, STORED_SD_XATTR, value, size ) : xattr_fget( unix_fd, STORED_SD_XATTR, value, size );
+}
+
+static int set_attr( int unix_fd, const void *value, size_t size )
+{
+#if defined(HAVE_SYS_XATTR_H) && defined(__linux__)
+    char name[32];
+    const char *path = path_fd_name( unix_fd, name );
+
+    if (path) return setxattr( path, STORED_SD_XATTR, value, size, 0 );
+#endif
+    return xattr_fset( unix_fd, STORED_SD_XATTR, value, size );
+}
+
+static int remove_attr( int unix_fd )
+{
+#if defined(HAVE_SYS_XATTR_H) && defined(__linux__)
+    char name[32];
+    const char *path = path_fd_name( unix_fd, name );
+
+    if (path) return removexattr( path, STORED_SD_XATTR );
+#endif
+    return xattr_fremove( unix_fd, STORED_SD_XATTR );
+}
+
 /* whether the file has the attribute; the names can be listed whatever the mode is */
 static int has_stored_sd( int unix_fd )
 {
-#ifdef HAVE_SYS_XATTR_H
-    char names[1024], *p;
-    ssize_t len = flistxattr( unix_fd, names, sizeof(names) );
+#if defined(HAVE_SYS_XATTR_H) && defined(__linux__)
+    char names[1024], name[32], *p;
+    const char *path = path_fd_name( unix_fd, name );
+    ssize_t len = path ? listxattr( path, names, sizeof(names) ) : flistxattr( unix_fd, names, sizeof(names) );
 
     if (len == -1) return errno == ERANGE;  /* a long list: let the read find out */
     for (p = names; p < names + len; p += strlen( p ) + 1) if (!strcmp( p, STORED_SD_XATTR )) return 1;
@@ -338,7 +371,7 @@ const struct security_descriptor *stored_sd_get( int unix_fd, struct stat *st )
 {
     const struct security_descriptor *ret;
     mode_t mode = st->st_mode & 07777;
-    int lent;
+    int lent = 0;
 
     free( last_read );
     last_read = NULL;
@@ -346,7 +379,11 @@ const struct security_descriptor *stored_sd_get( int unix_fd, struct stat *st )
 
     /* B292: Linux lets even the owner read a user attribute only with the owner's read bit. A file of session 0 that
      * has a stored descriptor and not that bit (an empty DACL) gets it for the read. */
-    lent = !(mode & S_IRUSR) && has_stored_sd( unix_fd ) && !sysrun_fchmod( unix_fd, mode | S_IRUSR );
+    if (!(mode & S_IRUSR))
+    {
+        if (!has_stored_sd( unix_fd )) return NULL;
+        lent = !sysrun_fchmod( unix_fd, mode | S_IRUSR );
+    }
     ret = read_stored_sd( unix_fd, st );
     if ((lent || (st->st_mode & 07777) != mode) && sysrun_fchmod( unix_fd, st->st_mode & 07777 ) == -1)
     {
@@ -376,7 +413,7 @@ static const struct security_descriptor *read_stored_sd( int unix_fd, struct sta
     struct security_descriptor *sd;
     int len;
 
-    len = xattr_fget( unix_fd, STORED_SD_XATTR, NULL, 0 );  /* the size; usually ENODATA, one call */
+    len = get_attr( unix_fd, NULL, 0 );  /* the size; usually ENODATA, one call */
     if (len < 0)
     {
         if (errno != ENODATA && errno != ENOTSUP && errno != ENOSYS) stored_sd_warn( "unreadable", st );
@@ -384,7 +421,7 @@ static const struct security_descriptor *read_stored_sd( int unix_fd, struct sta
     }
     if ((size_t)len > sizeof(hdr) + STORED_SD_MAX) { stored_sd_warn( "too large", st ); return NULL; }
     if (!(blob = malloc( len ? len : 1 ))) return NULL;
-    if (xattr_fget( unix_fd, STORED_SD_XATTR, blob, len ) != len) goto invalid;
+    if (get_attr( unix_fd, blob, len ) != len) goto invalid;
     if ((size_t)len < sizeof(hdr)) goto invalid;
     memcpy( &hdr, blob, sizeof(hdr) );
     if (memcmp( hdr.magic, "WXSD", 4 ) || hdr.version != STORED_SD_VERSION ||
@@ -446,7 +483,7 @@ static int write_stored_sd( int unix_fd, const struct security_descriptor *sd, c
     fill_header( hdr, st, len );
     memcpy( blob + sizeof(*hdr), sd, len );
     hmac_sha256( hdr, sizeof(*hdr), blob + sizeof(*hdr), len, hdr->mac );
-    ret = !xattr_fset( unix_fd, STORED_SD_XATTR, blob, sizeof(*hdr) + len );
+    ret = !set_attr( unix_fd, blob, sizeof(*hdr) + len );
     if (!ret && errno != ENOTSUP && errno != ENOSYS) stored_sd_warn( "the attribute cannot be written", st );
     free( blob );
     return ret;
@@ -471,7 +508,7 @@ int stored_sd_store( int unix_fd, const struct security_descriptor *sd, const mo
 
     st.st_mode = (st.st_mode & ~07777) | mode;
     if (!sd || !write_stored_sd( unix_fd, sd, &st ))  /* an older one must not outlive the change */
-        stale = xattr_fremove( unix_fd, STORED_SD_XATTR ) == -1 && errno != ENODATA && errno != ENOTSUP && errno != ENOSYS;
+        stale = remove_attr( unix_fd ) == -1 && errno != ENODATA && errno != ENOTSUP && errno != ENOSYS;
 
     if (now != mode && sysrun_fchmod( unix_fd, mode ) == -1)
     {
@@ -671,11 +708,13 @@ static char *parent_name( const char *name, int *failed )
 }
 
 /* whether the parent may have a stored descriptor: one getxattr, so that a create in a directory without one costs
- * a single system call; the trusted read (stored_sd_get, through an open descriptor) follows only on a yes */
+ * a single system call; the trusted read (stored_sd_get, through an open descriptor) follows only on a yes. A parent whose
+ * attribute cannot be read here (its owner may add to it but not read it, or the root handle is an O_PATH one) may have
+ * one: the trusted read finds out (BXSRV-3) */
 static int parent_may_have_sd( int dir_fd, const char *name )
 {
     char *parent;
-    int failed, len;
+    int failed, len, ret;
 
     parent = parent_name( name, &failed );
     if (failed) return 0;
@@ -683,8 +722,9 @@ static int parent_may_have_sd( int dir_fd, const char *name )
                                           : xattr_fget( dir_fd, STORED_SD_XATTR, NULL, 0 );
     else if (parent[0] == '/' || dir_fd == AT_FDCWD) len = xattr_get( parent, STORED_SD_XATTR, NULL, 0 );
     else len = 0;  /* relative to another directory: no path to probe, take the full read */
+    ret = len >= 0 || errno == EACCES || errno == EBADF;
     free( parent );
-    return len >= 0;
+    return ret;
 }
 
 static struct security_descriptor *parent_stored_sd( int dir_fd, const char *name )
@@ -698,6 +738,16 @@ static struct security_descriptor *parent_stored_sd( int dir_fd, const char *nam
     parent = parent_name( name, &failed );
     if (failed) return NULL;
     fd = openat( dir_fd, parent ? parent : ".", O_RDONLY | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC );
+#ifdef O_PATH
+    /* BXSRV-3: the owner may add to the directory but not read it; stored_sd_get lends itself the read bit */
+    if (fd == -1 && errno == EACCES &&
+        (fd = openat( dir_fd, parent ? parent : ".", O_PATH | O_DIRECTORY | O_CLOEXEC )) != -1 &&
+        (fstat( fd, &st ) || !path_fd_is_safe( fd, &st )))
+    {
+        close( fd );
+        fd = -1;
+    }
+#endif
     free( parent );
     if (fd == -1) return NULL;
     if (!fstat( fd, &st ) && (stored = stored_sd_get( fd, &st ))) ret = memdup( stored, sd_size( stored ) );
