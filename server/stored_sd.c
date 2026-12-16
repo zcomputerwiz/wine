@@ -371,7 +371,7 @@ const struct security_descriptor *stored_sd_get( int unix_fd, struct stat *st )
 {
     const struct security_descriptor *ret;
     mode_t mode = st->st_mode & 07777;
-    int lent;
+    int lent = 0;
 
     free( last_read );
     last_read = NULL;
@@ -379,7 +379,11 @@ const struct security_descriptor *stored_sd_get( int unix_fd, struct stat *st )
 
     /* B292: Linux lets even the owner read a user attribute only with the owner's read bit. A file of session 0 that
      * has a stored descriptor and not that bit (an empty DACL) gets it for the read. */
-    lent = !(mode & S_IRUSR) && has_stored_sd( unix_fd ) && !sysrun_fchmod( unix_fd, mode | S_IRUSR );
+    if (!(mode & S_IRUSR))
+    {
+        if (!has_stored_sd( unix_fd )) return NULL;
+        lent = !sysrun_fchmod( unix_fd, mode | S_IRUSR );
+    }
     ret = read_stored_sd( unix_fd, st );
     if ((lent || (st->st_mode & 07777) != mode) && sysrun_fchmod( unix_fd, st->st_mode & 07777 ) == -1)
     {
@@ -736,7 +740,13 @@ static struct security_descriptor *parent_stored_sd( int dir_fd, const char *nam
     fd = openat( dir_fd, parent ? parent : ".", O_RDONLY | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC );
 #ifdef O_PATH
     /* BXSRV-3: the owner may add to the directory but not read it; stored_sd_get lends itself the read bit */
-    if (fd == -1 && errno == EACCES) fd = openat( dir_fd, parent ? parent : ".", O_PATH | O_DIRECTORY | O_CLOEXEC );
+    if (fd == -1 && errno == EACCES &&
+        (fd = openat( dir_fd, parent ? parent : ".", O_PATH | O_DIRECTORY | O_CLOEXEC )) != -1 &&
+        (fstat( fd, &st ) || !path_fd_is_safe( fd, &st )))
+    {
+        close( fd );
+        fd = -1;
+    }
 #endif
     free( parent );
     if (fd == -1) return NULL;

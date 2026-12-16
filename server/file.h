@@ -173,6 +173,7 @@ struct stat;
 extern int sysrun_fchmod( int fd, mode_t mode );
 /* WineExplorer B300 (docs/OWNER_RIGHTS_FILES.md): a file opened for its owner's rights only */
 extern const char *path_fd_name( int fd, char name[32] );
+extern int path_fd_is_safe( int fd, const struct stat *st );
 extern unsigned int file_owner_rights( int unix_fd, struct stat *st );
 extern unsigned int fd_owner_limit( struct fd *fd );
 extern unsigned int file_owner_limit( struct object *obj );

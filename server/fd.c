@@ -1959,13 +1959,9 @@ static int open_file_or_dir( const char *name, unsigned int access, int flags, m
 
 static int dir_is_readonly( int unix_fd );
 
-/* WineExplorer B300 (docs/OWNER_RIGHTS_FILES.md): the owner of a file may always read and set its descriptor, as on
- * Windows, but the Unix mode made from an empty or deny-all DACL does not even let it open the file. After such a failed
- * open, one for nothing but those rights gets an O_PATH descriptor: it needs no permission on the file, changes nothing
- * and can neither read nor write data. *limit is what the object, and so every handle to it, is limited to: the rights
- * asked for, because on Windows a duplicate of a file handle never gets more, not even what its owner could open the file
- * for. Returns -1 with the first open's EACCES when this route does not apply. */
-static int open_for_owner( const char *name, unsigned int access, unsigned int disposition, unsigned int *limit )
+/* WineExplorer B300, BXSRV-3: whether path_fd_name leads to the file opened as fd (with O_PATH) and to no other, also after a
+ * rename. Without it nothing may be read or changed by that path. st is the file's, from fstat */
+int path_fd_is_safe( int fd, const struct stat *st )
 {
 #if defined(O_PATH) && defined(__linux__)
     /* local file systems on which /proc/self/fd/N stays with the opened inode. 9p (DrvFs) was measured not to; FUSE,
@@ -1981,24 +1977,41 @@ static int open_for_owner( const char *name, unsigned int access, unsigned int d
         0x2fc12fc1,  /* ZFS */
         0xca451a4e,  /* bcachefs */
     };
-    const unsigned int named = access & ~MAXIMUM_ALLOWED;
-    unsigned int rights;
-    struct stat st, st_path;
+    struct stat st_path;
     struct statfs fs;
     char path[32];
     unsigned int i;
+
+    if (fstatfs( fd, &fs )) return 0;
+    for (i = 0; i < ARRAY_SIZE(file_systems); i++) if (file_systems[i] == (unsigned int)fs.f_type) break;
+    if (i == ARRAY_SIZE(file_systems)) return 0;
+    /* it needs /proc */
+    return path_fd_name( fd, path ) && !stat( path, &st_path ) &&
+           st_path.st_dev == st->st_dev && st_path.st_ino == st->st_ino;
+#else
+    return 0;
+#endif
+}
+
+/* WineExplorer B300 (docs/OWNER_RIGHTS_FILES.md): the owner of a file may always read and set its descriptor, as on
+ * Windows, but the Unix mode made from an empty or deny-all DACL does not even let it open the file. After such a failed
+ * open, one for nothing but those rights gets an O_PATH descriptor: it needs no permission on the file, changes nothing
+ * and can neither read nor write data. *limit is what the object, and so every handle to it, is limited to: the rights
+ * asked for, because on Windows a duplicate of a file handle never gets more, not even what its owner could open the file
+ * for. Returns -1 with the first open's EACCES when this route does not apply. */
+static int open_for_owner( const char *name, unsigned int access, unsigned int disposition, unsigned int *limit )
+{
+#if defined(O_PATH) && defined(__linux__)
+    const unsigned int named = access & ~MAXIMUM_ALLOWED;
+    unsigned int rights;
+    struct stat st;
     int fd;
 
     if (disposition != FILE_OPEN && disposition != FILE_OPEN_IF) goto failed;
     if (!access || (named & ~(READ_CONTROL | WRITE_DAC))) goto failed;
     if ((fd = sysrun_open( name, O_PATH, 0 )) == -1) goto failed;
     if (fstat( fd, &st ) || st.st_uid != getuid() || (!S_ISREG( st.st_mode ) && !S_ISDIR( st.st_mode ))) goto close;
-    if (fstatfs( fd, &fs )) goto close;
-    for (i = 0; i < ARRAY_SIZE(file_systems); i++) if (file_systems[i] == (unsigned int)fs.f_type) break;
-    if (i == ARRAY_SIZE(file_systems)) goto close;
-    /* without /proc the descriptor could be neither read nor set later */
-    if (!path_fd_name( fd, path ) || stat( path, &st_path ) ||
-        st_path.st_dev != st.st_dev || st_path.st_ino != st.st_ino) goto close;
+    if (!path_fd_is_safe( fd, &st )) goto close;  /* the descriptor could be neither read nor set later */
 
     rights = file_owner_rights( fd, &st );
     if (rights && !(named & ~rights))
