@@ -7111,6 +7111,25 @@ static void test_system_security_access(void)
 
 static void test_GetWindowsAccountDomainSid(void)
 {
+    static const struct
+    {
+        const char *sid, *domain;
+    }
+    tests[] =
+    {
+        { "S-1-5-18" },
+        { "S-1-1-0" },
+        { "S-1-5-32-544" },
+        { "S-1-5-21-1-2" },
+        { "S-1-5-80-1-2-3-4-5" },
+        { "S-1-5-22-1-2-3-4" },
+        { "S-1-1-21-1-2-3-4" },
+        { "S-1-5-21-1-2-3", "S-1-5-21-1-2-3" },
+        { "S-1-5-21-1-2-3-500", "S-1-5-21-1-2-3" },
+        { "S-1-5-21-1-2-3-4-5", "S-1-5-21-1-2-3" },
+    };
+    PSID test_sid;
+    char *str;
     char *user, buffer1[SECURITY_MAX_SID_SIZE], buffer2[SECURITY_MAX_SID_SIZE];
     SID_IDENTIFIER_AUTHORITY domain_ident = { SECURITY_NT_AUTHORITY };
     PSID domain_sid = (PSID *)&buffer1;
@@ -7118,9 +7137,48 @@ static void test_GetWindowsAccountDomainSid(void)
     DWORD sid_size;
     PSID user_sid;
     HANDLE token;
-    BOOL bret = TRUE;
+    BOOL bret;
     int i;
 
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context("%s", tests[i].sid);
+        bret = ConvertStringSidToSidA(tests[i].sid, &test_sid);
+        ok(bret, "got error %lu\n", GetLastError());
+
+        SetLastError(0xdeadbeef);
+        bret = GetWindowsAccountDomainSid(test_sid, domain_sid, NULL);
+        ok(!bret && GetLastError() == ERROR_INVALID_PARAMETER, "got %d, error %lu\n", bret, GetLastError());
+
+        sid_size = 1;
+        SetLastError(0xdeadbeef);
+        bret = GetWindowsAccountDomainSid(test_sid, domain_sid, &sid_size);
+        ok(!bret, "succeeded\n");
+        ok(GetLastError() == (tests[i].domain ? ERROR_INSUFFICIENT_BUFFER : ERROR_NON_ACCOUNT_SID),
+           "got error %lu\n", GetLastError());
+        ok(sid_size == (tests[i].domain ? GetSidLengthRequired(4) : 1), "got size %lu\n", sid_size);
+
+        sid_size = SECURITY_MAX_SID_SIZE;
+        SetLastError(0xdeadbeef);
+        bret = GetWindowsAccountDomainSid(test_sid, domain_sid, &sid_size);
+        if (tests[i].domain)
+        {
+            ok(bret, "got error %lu\n", GetLastError());
+            ok(sid_size == GetSidLengthRequired(4), "got size %lu\n", sid_size);
+            ConvertSidToStringSidA(domain_sid, &str);
+            ok(!strcmp(str, tests[i].domain), "got %s\n", str);
+            LocalFree(str);
+        }
+        else
+        {
+            ok(!bret && GetLastError() == ERROR_NON_ACCOUNT_SID, "got %d, error %lu\n", bret, GetLastError());
+            ok(sid_size == SECURITY_MAX_SID_SIZE, "got size %lu\n", sid_size);
+        }
+        LocalFree(test_sid);
+        winetest_pop_context();
+    }
+
+    bret = TRUE;
     if (!OpenThreadToken(GetCurrentThread(), TOKEN_READ, TRUE, &token))
     {
         if (GetLastError() != ERROR_NO_TOKEN) bret = FALSE;
@@ -7150,6 +7208,13 @@ static void test_GetWindowsAccountDomainSid(void)
     bret = GetWindowsAccountDomainSid(user_sid, 0, 0);
     ok(!bret, "GetWindowsAccountDomainSid succeeded\n");
     ok(GetLastError() == ERROR_INVALID_PARAMETER, "expected ERROR_INVALID_PARAMETER, got %ld\n", GetLastError());
+
+    if (*GetSidSubAuthority(user_sid, 0) != SECURITY_NT_NON_UNIQUE)
+    {
+        skip("the user (%s) has no account domain\n", debugstr_sid(user_sid));
+        free(user);
+        return;
+    }
 
     sid_size = SECURITY_MAX_SID_SIZE;
     SetLastError(0xdeadbeef);
