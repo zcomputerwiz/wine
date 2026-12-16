@@ -180,11 +180,12 @@ extern int xattr_fremove( int filedes, const char *name );
 /* WineExplorer stored descriptors (stored_sd.c, docs/STORED_FILE_DESCRIPTORS.md): read-back only */
 struct stat;
 extern const struct security_descriptor *stored_sd_get( int unix_fd, const struct stat *st );
-extern void stored_sd_store( int unix_fd, const struct security_descriptor *sd );
+extern int stored_sd_store( int unix_fd, const struct security_descriptor *sd, const mode_t *final );
 extern struct security_descriptor *stored_sd_before_set( int unix_fd, const struct stat *st,
                                                           const struct security_descriptor *made );
-extern void stored_sd_after_set( int unix_fd, const struct security_descriptor *current,
-                                 const struct security_descriptor *sd, unsigned int set_info );
+extern mode_t stored_sd_first_mode( const struct stat *st, mode_t mode );
+extern int stored_sd_after_set( int unix_fd, const struct security_descriptor *current,
+                                const struct security_descriptor *sd, unsigned int set_info, mode_t final );
 extern int stored_sd_create_wanted( int dir_fd, const char *name, unsigned int disposition, int have_sd );
 extern struct security_descriptor *stored_sd_for_create( int dir_fd, const char *name, int is_dir,
                                                          const struct security_descriptor *sd );

@@ -364,33 +364,72 @@ ignored:
     return NULL;
 }
 
-/* keep sd as the stored descriptor of an open file of session 0 (written after any chmod, bound to the result) */
-void stored_sd_store( int unix_fd, const struct security_descriptor *sd )
+/* B292: Linux lets even the owner write or remove a user attribute only with the owner's write bit, so a restrictive
+ * mode must come after the attribute. A SetSecurity keeps that bit in its first chmod (this is the mode for it) and
+ * stored_sd_store takes it away once the descriptor is written. */
+mode_t stored_sd_first_mode( const struct stat *st, mode_t mode )
 {
-    static int size_warned;
-    struct stored_sd_header *hdr;
-    struct stat st;
-    data_size_t len;
-    unsigned char *blob;
+    return stored_sd_applies( st ) ? mode | S_IWUSR : mode;
+}
 
-    if (unix_fd == -1 || fstat( unix_fd, &st ) || !stored_sd_applies( &st )) return;
-    len = sd_size( sd );
+/* write the blob, bound to the mode in st (the file may get that mode only afterwards) */
+static int write_stored_sd( int unix_fd, const struct security_descriptor *sd, const struct stat *st )
+{
+    struct stored_sd_header *hdr;
+    data_size_t len = sd_size( sd );
+    unsigned char *blob;
+    int ret;
+
     if (len > STORED_SD_MAX || !(blob = malloc( sizeof(*hdr) + len )))
     {
-        if (!size_warned++) stored_sd_warn( "a descriptor too large to keep", &st );
-        xattr_fremove( unix_fd, STORED_SD_XATTR );
-        return;
+        stored_sd_warn( "a descriptor too large to keep", st );
+        return 0;
     }
     hdr = (struct stored_sd_header *)blob;
-    fill_header( hdr, &st, len );
+    fill_header( hdr, st, len );
     memcpy( blob + sizeof(*hdr), sd, len );
     hmac_sha256( hdr, sizeof(*hdr), blob + sizeof(*hdr), len, hdr->mac );
-    if (xattr_fset( unix_fd, STORED_SD_XATTR, blob, sizeof(*hdr) + len ) == -1)
-    {
-        if (errno != ENOTSUP && errno != ENOSYS && !size_warned++) stored_sd_warn( "the attribute cannot be written", &st );
-        xattr_fremove( unix_fd, STORED_SD_XATTR );  /* an older one must not outlive the change */
-    }
+    ret = !xattr_fset( unix_fd, STORED_SD_XATTR, blob, sizeof(*hdr) + len );
+    if (!ret && errno != ENOTSUP && errno != ENOSYS) stored_sd_warn( "the attribute cannot be written", st );
     free( blob );
+    return ret;
+}
+
+/* keep sd as the stored descriptor of an open file of session 0, or none when sd is NULL, and leave the file with the
+ * permission bits of *final (NULL: those it has). A mode without the owner's write bit gets it for the write only: a
+ * new file, whose mode came with its creation, and one that was locked before. When the descriptor cannot be written,
+ * the one made from the mode is read back. Returns 0, with errno, when the mode cannot be set or an older descriptor
+ * that can no longer be removed would still be taken for the file's: the change must then fail. */
+int stored_sd_store( int unix_fd, const struct security_descriptor *sd, const mode_t *final )
+{
+    const mode_t perm = S_IRWXU | S_IRWXG | S_IRWXO;
+    struct stat st;
+    mode_t now, mode;
+    int stale = 0;
+
+    if (unix_fd == -1 || fstat( unix_fd, &st ) || !stored_sd_applies( &st )) return 1;
+    now = st.st_mode & 07777;
+    mode = final ? (now & ~perm) | (*final & perm) : now;
+    if (!(now & S_IWUSR) && !sysrun_fchmod( unix_fd, now | S_IWUSR )) now |= S_IWUSR;
+
+    st.st_mode = (st.st_mode & ~07777) | mode;
+    if (!sd || !write_stored_sd( unix_fd, sd, &st ))  /* an older one must not outlive the change */
+        stale = xattr_fremove( unix_fd, STORED_SD_XATTR ) == -1 && errno != ENODATA && errno != ENOTSUP && errno != ENOSYS;
+
+    if (now != mode && sysrun_fchmod( unix_fd, mode ) == -1)
+    {
+        int err = errno;
+        stored_sd_warn( "the mode cannot be set", &st );
+        errno = err;
+        return 0;
+    }
+    if (stale && stored_sd_get( unix_fd, &st ))
+    {
+        stored_sd_warn( "an older descriptor cannot be removed", &st );
+        errno = EACCES;
+        return 0;
+    }
+    return 1;
 }
 
 /* before a SetSecurity: a copy of what a query reads back now (the stored descriptor, else the one made from the
@@ -405,9 +444,10 @@ struct security_descriptor *stored_sd_before_set( int unix_fd, const struct stat
     return made ? memdup( made, sd_size( made ) ) : NULL;
 }
 
-/* after a SetSecurity that the mode took: store the merged descriptor (as default_set_sd would make it) */
-void stored_sd_after_set( int unix_fd, const struct security_descriptor *before,
-                          const struct security_descriptor *sd, unsigned int set_info )
+/* after a SetSecurity that the mode took: store the merged descriptor (as default_set_sd would make it) and give the
+ * file its final mode; 0 with errno when that fails (stored_sd_store) */
+int stored_sd_after_set( int unix_fd, const struct security_descriptor *before,
+                         const struct security_descriptor *sd, unsigned int set_info, mode_t final )
 {
     static const struct object_ops ops = { .type = &file_type };
     const unsigned int kept = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
@@ -416,11 +456,11 @@ void stored_sd_after_set( int unix_fd, const struct security_descriptor *before,
     const struct sid *owner, *group;
     const struct acl *dacl;
     struct stat st;
-    int present;
+    int present, ret;
     char *ptr;
 
-    if (!(set_info & kept)) return;
-    if (unix_fd == -1 || fstat( unix_fd, &st ) || !stored_sd_applies( &st )) return;
+    if (!(set_info & kept)) return 1;
+    if (unix_fd == -1 || fstat( unix_fd, &st ) || !stored_sd_applies( &st )) return 1;
     if (before && !(tmp.sd = memdup( before, sd_size( before ) ))) goto failed;
     if (!set_sd_defaults_from_token( &tmp, sd, set_info & kept, current->process->token )) goto failed;
 
@@ -437,14 +477,14 @@ void stored_sd_after_set( int unix_fd, const struct security_descriptor *before,
     ptr = mem_append( ptr, owner, packed->owner_len );
     ptr = mem_append( ptr, group, packed->group_len );
     mem_append( ptr, dacl, packed->dacl_len );
-    stored_sd_store( unix_fd, packed );
+    ret = stored_sd_store( unix_fd, packed, &final );
     free( packed );
     free( tmp.sd );
-    return;
+    return ret;
 
 failed:
     free( tmp.sd );
-    xattr_fremove( unix_fd, STORED_SD_XATTR );
+    return stored_sd_store( unix_fd, NULL, &final );
 }
 
 /* does a create of name need a stored descriptor: session 0, a disposition that can create, and no entry yet */
