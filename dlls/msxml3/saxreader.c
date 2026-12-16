@@ -2832,6 +2832,7 @@ static void saxreader_shrink(struct saxlocator *locator)
 
         buffer->written = size;
         buffer->cur = 0;
+        *(WCHAR *)&buffer->data[buffer->written] = 0;
     }
 }
 
@@ -5075,7 +5076,7 @@ static void saxreader_push_entity(struct saxlocator *locator, const struct text_
     if (needed)
     {
         if (!saxreader_array_reserve(locator, (void **)&buffer->data, &buffer->allocated,
-                buffer->written + needed * sizeof(WCHAR), sizeof(*buffer->data)))
+                buffer->written + (needed + 1) * sizeof(WCHAR), sizeof(*buffer->data)))
         {
             return saxreader_set_error(locator, E_OUTOFMEMORY);
         }
@@ -5094,6 +5095,7 @@ static void saxreader_push_entity(struct saxlocator *locator, const struct text_
         memcpy(dst, src, size);
 
         buffer->written += needed * sizeof(WCHAR);
+        *(WCHAR *)&buffer->data[buffer->written] = 0;
     }
 
     entity->visited = true;
@@ -6518,6 +6520,29 @@ static void saxreader_detect_encoding(struct saxlocator *locator, bool force_utf
     }
 }
 
+/* Only comments, processing instructions and spaces may follow the root element. */
+static bool saxreader_parse_epilog_error(struct saxlocator *locator)
+{
+    const WCHAR *ptr;
+
+    if (locator->status != S_OK)
+        return true;
+
+    ptr = saxreader_get_ptr(locator);
+    if (!*ptr)
+        return false;
+
+    if (saxreader_peek(locator, L"<!DOCTYPE", 9))
+        saxreader_set_error(locator, E_SAX_UNEXPECTED_DOCTYPE);
+    else if (saxreader_peek(locator, L"</", 2))
+        saxreader_set_error(locator, E_SAX_UNEXPECTEDENDTAG);
+    else if (*ptr == '<' && xml_is_ncname_startchar(ptr[1]))
+        saxreader_set_error(locator, E_SAX_MULTIPLEROOTS);
+    else
+        saxreader_set_error(locator, E_SAX_INVALIDATROOTLEVEL);
+    return true;
+}
+
 static HRESULT saxreader_parse_stream(struct saxreader *reader, ISequentialStream *stream,
         bool force_utf16, bool vbInterface)
 {
@@ -6578,6 +6603,8 @@ static HRESULT saxreader_parse_stream(struct saxreader *reader, ISequentialStrea
 
                 if (locator->state == SAX_PARSER_EPILOG)
                 {
+                    if (saxreader_parse_epilog_error(locator))
+                        break;
                     locator->state = SAX_PARSER_EOF;
                     saxlocator_end_document(locator);
                 }

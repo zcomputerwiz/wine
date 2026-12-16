@@ -1102,9 +1102,11 @@ static HRESULT WINAPI domelem_getElementsByTagName(IXMLDOMElement *iface, BSTR n
 
 static HRESULT WINAPI domelem_normalize(IXMLDOMElement *iface)
 {
-    FIXME("%p.\n", iface);
+    domelem *element = impl_from_IXMLDOMElement(iface);
 
-    return E_NOTIMPL;
+    TRACE("%p.\n", iface);
+
+    return node_normalize(element->node);
 }
 
 static const struct IXMLDOMElementVtbl domelem_vtbl =

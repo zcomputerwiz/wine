@@ -298,8 +298,8 @@ static HRESULT domdoc_load_from_stream(domdoc *doc, ISequentialStream *stream)
 
     if (!node)
     {
-        ERR("Failed to parse xml\n");
-        return E_FAIL;
+        WARN("Failed to parse xml, hr %#lx.\n", hr);
+        return FAILED(hr) ? hr : E_FAIL;
     }
 
     attach_doc_node(doc, node);
@@ -1265,7 +1265,6 @@ static HRESULT WINAPI domdoc_load(IXMLDOMDocument3 *iface, VARIANT source, VARIA
                 }
                 else
                 {
-                    doc->error = E_FAIL;
                     TRACE("failed to parse document\n");
                 }
 
@@ -1287,7 +1286,7 @@ static HRESULT WINAPI domdoc_load(IXMLDOMDocument3 *iface, VARIANT source, VARIA
             if (SUCCEEDED(hr))
                 *result = VARIANT_TRUE;
             ISequentialStream_Release(stream);
-            return hr;
+            return hr == S_OK ? S_OK : S_FALSE;
         }
         else if (IUnknown_QueryInterface(V_UNKNOWN(&source), &IID_IPersistStream, (void **)&unk) == S_OK)
         {
@@ -1958,9 +1957,11 @@ static HRESULT WINAPI domdoc_validateNode(IXMLDOMDocument3 *iface, IXMLDOMNode *
 
 static HRESULT WINAPI domdoc_importNode(IXMLDOMDocument3 *iface, IXMLDOMNode *node, VARIANT_BOOL deep, IXMLDOMNode **clone)
 {
-    FIXME("%p, %p, %d, %p: stub\n", iface, node, deep, clone);
+    domdoc *doc = impl_from_IXMLDOMDocument3(iface);
 
-    return E_NOTIMPL;
+    TRACE("%p, %p, %d, %p.\n", iface, node, deep, clone);
+
+    return node_import(doc->node, node, deep, clone);
 }
 
 static const struct IXMLDOMDocument3Vtbl XMLDOMDocument3Vtbl =

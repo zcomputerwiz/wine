@@ -851,7 +851,6 @@ static void test_leading_spaces(void)
         V_UNKNOWN(&var) = (IUnknown *)stream;
         b = 0xc;
         hr = IXMLDOMDocument_load(doc, var, &b);
-        todo_wine
         ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
         ok(b == VARIANT_FALSE, "Unexpected %d.\n", b);
 
