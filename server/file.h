@@ -169,7 +169,15 @@ extern void file_set_error(void);
 extern struct security_descriptor *mode_to_sd( mode_t mode, const struct sid *user, const struct sid *group );
 extern mode_t sd_to_mode( const struct security_descriptor *sd, const struct sid *owner );
 extern mode_t sd_system_group_mode( const struct security_descriptor *sd, gid_t gid, mode_t mode );
+struct stat;
 extern int sysrun_fchmod( int fd, mode_t mode );
+/* WineExplorer B300 (docs/OWNER_RIGHTS_FILES.md): a file opened for its owner's rights only */
+extern const char *path_fd_name( int fd, char name[32] );
+extern int path_fd_is_safe( int fd, const struct stat *st );
+extern unsigned int file_owner_rights( int unix_fd, struct stat *st );
+extern unsigned int fd_owner_limit( struct fd *fd );
+extern unsigned int file_owner_limit( struct object *obj );
+extern unsigned int dir_owner_limit( struct object *obj );
 
 /* the xattr helpers of fd.c (user.DOSATTRIB, user.WINEREPARSE), shared with stored_sd.c */
 extern int xattr_fset( int filedes, const char *name, const void *value, size_t size );
@@ -178,7 +186,6 @@ extern int xattr_fget( int filedes, const char *name, void *value, size_t size )
 extern int xattr_fremove( int filedes, const char *name );
 
 /* WineExplorer stored descriptors (stored_sd.c, docs/STORED_FILE_DESCRIPTORS.md): read-back only */
-struct stat;
 extern const struct security_descriptor *stored_sd_get( int unix_fd, struct stat *st );
 extern int stored_sd_store( int unix_fd, const struct security_descriptor *sd, const mode_t *final );
 extern struct security_descriptor *stored_sd_before_set( int unix_fd, struct stat *st,

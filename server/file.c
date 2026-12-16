@@ -647,10 +647,58 @@ static int file_set_sd_mode( struct object *obj, const struct security_descripto
  * setgid bit of a machine-root directory (it clears it for a caller outside the file's group) */
 int sysrun_fchmod( int fd, mode_t mode )
 {
-    int raised = sysrun_raise_for_current(), ret = fchmod( fd, mode );
+    char name[32];
+    const char *path = path_fd_name( fd, name );
+    int raised = sysrun_raise_for_current(), ret = path ? chmod( path, mode ) : fchmod( fd, mode );
 
+    if (ret == -1 && path && errno == ENOENT) errno = EACCES;  /* no /proc: never the file's own name instead */
     sysrun_drop( raised );
     return ret;
+}
+
+/* WineExplorer B300: the calls that change or read a file through its descriptor do not take an O_PATH one; the same
+ * calls by this path reach the opened inode. NULL for any other descriptor */
+const char *path_fd_name( int fd, char name[32] )
+{
+#if defined(O_PATH) && defined(__linux__)
+    int flags = fcntl( fd, F_GETFL );
+
+    if (flags != -1 && (flags & O_PATH))
+    {
+        snprintf( name, 32, "/proc/self/fd/%d", fd );
+        return name;
+    }
+#endif
+    return NULL;
+}
+
+/* WineExplorer B300 (docs/OWNER_RIGHTS_FILES.md): which of READ_CONTROL and WRITE_DAC the current thread gets on a file
+ * of this server's account that the Unix mode does not let it open, by Windows' rules (owner rights, OWNER RIGHTS ACEs).
+ * The only place where a stored descriptor (session 0) takes part in a decision. No error is set */
+unsigned int file_owner_rights( int unix_fd, struct stat *st )
+{
+    static const struct object_ops ops = { .type = &file_type, .map_access = default_map_access };
+    struct token *token = current->token ? current->token : current->process->token;
+    unsigned int access = MAXIMUM_ALLOWED, rights = token_implicit_owner_rights( token );
+    const struct security_descriptor *stored;
+    struct security_descriptor *made = NULL;
+    struct object obj = { .ops = &ops };
+
+    if (!rights) return 0;
+    if (!(stored = stored_sd_get( unix_fd, st )))
+        made = mode_to_sd( st->st_mode, security_unix_uid_to_sid( st->st_uid ),
+                           token_get_primary_group( current->process->token ));
+    obj.sd = stored ? (struct security_descriptor *)stored : made;
+    if (!obj.sd || !check_object_access( NULL, &obj, &access )) rights = 0;
+    clear_error();
+    free( made );
+    return rights & access;
+}
+
+/* the rights a file opened for its owner's rights only is limited to; 0 for any other object */
+unsigned int file_owner_limit( struct object *obj )
+{
+    return obj->ops == &file_ops && ((struct file *)obj)->fd ? fd_owner_limit( ((struct file *)obj)->fd ) : 0;
 }
 
 static struct object *file_lookup_name( struct object *obj, struct unicode_str *name,
@@ -810,8 +858,12 @@ DECL_HANDLER(lock_file)
 
     if ((file = get_file_obj( current->process, req->handle, 0 )))
     {
-        reply->handle = lock_fd( file->fd, req->offset, req->count, req->shared, req->wait );
-        reply->overlapped = is_fd_overlapped( file->fd );
+        if (fd_owner_limit( file->fd )) set_error( STATUS_ACCESS_DENIED );  /* B300 */
+        else
+        {
+            reply->handle = lock_fd( file->fd, req->offset, req->count, req->shared, req->wait );
+            reply->overlapped = is_fd_overlapped( file->fd );
+        }
         release_object( file );
     }
 }
@@ -823,7 +875,9 @@ DECL_HANDLER(unlock_file)
 
     if ((file = get_file_obj( current->process, req->handle, 0 )))
     {
-        unlock_fd( file->fd, req->offset, req->count );
+        if (fd_owner_limit( file->fd )) set_error( STATUS_ACCESS_DENIED );  /* B300 */
+        else
+            unlock_fd( file->fd, req->offset, req->count );
         release_object( file );
     }
 }

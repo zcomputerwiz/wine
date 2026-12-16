@@ -479,6 +479,23 @@ struct dir *get_dir_obj( struct process *process, obj_handle_t handle, unsigned 
     return (struct dir *)get_handle_obj( process, handle, access, &dir_ops );
 }
 
+/* WineExplorer B300: the rights a directory opened for its owner's rights only is limited to; 0 for any other object */
+unsigned int dir_owner_limit( struct object *obj )
+{
+    return obj->ops == &dir_ops ? fd_owner_limit( ((struct dir *)obj)->fd ) : 0;
+}
+
+/* a directory for a request that needs FILE_LIST_DIRECTORY on Windows, which the request itself does not check */
+static struct dir *get_listable_dir( obj_handle_t handle )
+{
+    struct dir *dir = get_dir_obj( current->process, handle, 0 );
+
+    if (!dir || !fd_owner_limit( dir->fd )) return dir;
+    set_error( STATUS_ACCESS_DENIED );
+    release_object( dir );
+    return NULL;
+}
+
 static int dir_get_poll_events( struct fd *fd )
 {
     return 0;
@@ -1184,7 +1201,7 @@ DECL_HANDLER(get_directory_cache_entry)
     int *free_entries;
     data_size_t free_size;
 
-    if (!(dir = get_dir_obj( current->process, req->handle, 0 ))) return;
+    if (!(dir = get_listable_dir( req->handle ))) return;
 
     if (!dir->client_process)
     {
@@ -1215,7 +1232,7 @@ DECL_HANDLER(read_directory_changes)
         return;
     }
 
-    dir = get_dir_obj( current->process, req->async.handle, 0 );
+    dir = get_listable_dir( req->async.handle );
     if (!dir)
         return;
 
@@ -1256,7 +1273,7 @@ DECL_HANDLER(read_change)
     char *data, *event;
     int size = 0;
 
-    dir = get_dir_obj( current->process, req->handle, 0 );
+    dir = get_listable_dir( req->handle );
     if (!dir)
         return;
 
