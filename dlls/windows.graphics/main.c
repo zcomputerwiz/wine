@@ -113,42 +113,47 @@ static const struct IActivationFactoryVtbl factory_vtbl =
     factory_ActivateInstance,
 };
 
+static DisplayOrientations auto_rotation_preferences;
+
 DEFINE_IINSPECTABLE( display_info_statics, IDisplayInformationStatics, struct display_info_statics,
                      IActivationFactory_iface )
 
 static HRESULT WINAPI display_info_statics_GetForCurrentView( IDisplayInformationStatics *iface,
         IDisplayInformation **current )
 {
-    FIXME( "iface %p, current %p stub!\n", iface, current );
-    return E_NOTIMPL;
+    TRACE( "iface %p, current %p.\n", iface, current );
+    return display_info_for_current_view( current );
 }
 
 static HRESULT WINAPI display_info_statics_get_AutoRotationPreferences( IDisplayInformationStatics *iface,
         DisplayOrientations *value )
 {
-    FIXME( "iface %p, value %p stub!\n", iface, value );
-    return E_NOTIMPL;
+    TRACE( "iface %p, value %p.\n", iface, value );
+    *value = auto_rotation_preferences;
+    return S_OK;
 }
 
 static HRESULT WINAPI display_info_statics_put_AutoRotationPreferences( IDisplayInformationStatics *iface,
         DisplayOrientations value )
 {
-    FIXME( "iface %p, value %#x stub!\n", iface, value );
-    return E_NOTIMPL;
+    /* the display is never rotated for an application */
+    TRACE( "iface %p, value %#x.\n", iface, value );
+    auto_rotation_preferences = value;
+    return S_OK;
 }
 
 static HRESULT WINAPI display_info_statics_add_DisplayContentsInvalidated( IDisplayInformationStatics *iface,
         ITypedEventHandler_DisplayInformation_IInspectable *handler, EventRegistrationToken *token )
 {
-    FIXME( "iface %p, handler %p, token %p stub!\n", iface, handler, token );
-    return E_NOTIMPL;
+    TRACE( "iface %p, handler %p, token %p: never raised.\n", iface, handler, token );
+    return display_info_add_handler( token );
 }
 
 static HRESULT WINAPI display_info_statics_remove_DisplayContentsInvalidated( IDisplayInformationStatics *iface,
         EventRegistrationToken token )
 {
-    FIXME( "iface %p, token %I64x stub!\n", iface, token.value );
-    return E_NOTIMPL;
+    TRACE( "iface %p, token %I64x.\n", iface, token.value );
+    return S_OK;
 }
 
 static const struct IDisplayInformationStaticsVtbl display_info_statics_vtbl =
