@@ -1213,7 +1213,8 @@ static struct security_descriptor *process_get_sd( struct object *obj )
         struct ace *ace;
         struct acl *dacl;
         struct sid *sid;
-        size_t users_sid_len = sid_len( &domain_users_sid );
+        const struct sid *users_sid = security_server_users_sid();
+        size_t users_sid_len = sid_len( users_sid );
         size_t admins_sid_len = sid_len( &builtin_admins_sid );
         size_t dacl_len = sizeof(*dacl) + 2 * sizeof(*ace) + users_sid_len + admins_sid_len;
 
@@ -1226,7 +1227,7 @@ static struct security_descriptor *process_get_sd( struct object *obj )
         process_default_sd->dacl_len  = dacl_len;
         sid = (struct sid *)(process_default_sd + 1);
         sid = copy_sid( sid, &builtin_admins_sid );
-        copy_sid( sid, &domain_users_sid );
+        copy_sid( sid, users_sid );
 
         dacl = (struct acl *)((char *)(process_default_sd + 1) + admins_sid_len + users_sid_len);
         dacl->revision = ACL_REVISION;
@@ -1234,7 +1235,7 @@ static struct security_descriptor *process_get_sd( struct object *obj )
         dacl->size     = dacl_len;
         dacl->count    = 2;
         dacl->pad2     = 0;
-        ace = set_ace( ace_first( dacl ), &domain_users_sid, ACCESS_ALLOWED_ACE_TYPE,
+        ace = set_ace( ace_first( dacl ), users_sid, ACCESS_ALLOWED_ACE_TYPE,
                        INHERIT_ONLY_ACE | CONTAINER_INHERIT_ACE, GENERIC_READ );
         set_ace( ace_next( ace ), &builtin_admins_sid, ACCESS_ALLOWED_ACE_TYPE, 0, PROCESS_ALL_ACCESS );
     }

@@ -2016,6 +2016,8 @@ static void test_token_attr(void)
     ret = GetTokenInformation(Token, TokenLogonSid, NULL, 0, &Size);
     if (!ret && (GetLastError() == ERROR_INVALID_PARAMETER))
         todo_wine win_skip("TokenLogonSid not supported. Skipping tests\n");
+    else if (!ret && GetLastError() == ERROR_NOT_FOUND)
+        skip("The token has no logon SID.\n");  /* LocalSystem */
     else
     {
         ok(!ret && (GetLastError() == ERROR_INSUFFICIENT_BUFFER),
@@ -7111,6 +7113,25 @@ static void test_system_security_access(void)
 
 static void test_GetWindowsAccountDomainSid(void)
 {
+    static const struct
+    {
+        const char *sid, *domain;
+    }
+    tests[] =
+    {
+        { "S-1-5-18" },
+        { "S-1-1-0" },
+        { "S-1-5-32-544" },
+        { "S-1-5-21-1-2" },
+        { "S-1-5-80-1-2-3-4-5" },
+        { "S-1-5-22-1-2-3-4" },
+        { "S-1-1-21-1-2-3-4" },
+        { "S-1-5-21-1-2-3", "S-1-5-21-1-2-3" },
+        { "S-1-5-21-1-2-3-500", "S-1-5-21-1-2-3" },
+        { "S-1-5-21-1-2-3-4-5", "S-1-5-21-1-2-3" },
+    };
+    PSID test_sid;
+    char *str;
     char *user, buffer1[SECURITY_MAX_SID_SIZE], buffer2[SECURITY_MAX_SID_SIZE];
     SID_IDENTIFIER_AUTHORITY domain_ident = { SECURITY_NT_AUTHORITY };
     PSID domain_sid = (PSID *)&buffer1;
@@ -7118,9 +7139,48 @@ static void test_GetWindowsAccountDomainSid(void)
     DWORD sid_size;
     PSID user_sid;
     HANDLE token;
-    BOOL bret = TRUE;
+    BOOL bret;
     int i;
 
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context("%s", tests[i].sid);
+        bret = ConvertStringSidToSidA(tests[i].sid, &test_sid);
+        ok(bret, "got error %lu\n", GetLastError());
+
+        SetLastError(0xdeadbeef);
+        bret = GetWindowsAccountDomainSid(test_sid, domain_sid, NULL);
+        ok(!bret && GetLastError() == ERROR_INVALID_PARAMETER, "got %d, error %lu\n", bret, GetLastError());
+
+        sid_size = 1;
+        SetLastError(0xdeadbeef);
+        bret = GetWindowsAccountDomainSid(test_sid, domain_sid, &sid_size);
+        ok(!bret, "succeeded\n");
+        ok(GetLastError() == (tests[i].domain ? ERROR_INSUFFICIENT_BUFFER : ERROR_NON_ACCOUNT_SID),
+           "got error %lu\n", GetLastError());
+        ok(sid_size == (tests[i].domain ? GetSidLengthRequired(4) : 1), "got size %lu\n", sid_size);
+
+        sid_size = SECURITY_MAX_SID_SIZE;
+        SetLastError(0xdeadbeef);
+        bret = GetWindowsAccountDomainSid(test_sid, domain_sid, &sid_size);
+        if (tests[i].domain)
+        {
+            ok(bret, "got error %lu\n", GetLastError());
+            ok(sid_size == GetSidLengthRequired(4), "got size %lu\n", sid_size);
+            ConvertSidToStringSidA(domain_sid, &str);
+            ok(!strcmp(str, tests[i].domain), "got %s\n", str);
+            LocalFree(str);
+        }
+        else
+        {
+            ok(!bret && GetLastError() == ERROR_NON_ACCOUNT_SID, "got %d, error %lu\n", bret, GetLastError());
+            ok(sid_size == SECURITY_MAX_SID_SIZE, "got size %lu\n", sid_size);
+        }
+        LocalFree(test_sid);
+        winetest_pop_context();
+    }
+
+    bret = TRUE;
     if (!OpenThreadToken(GetCurrentThread(), TOKEN_READ, TRUE, &token))
     {
         if (GetLastError() != ERROR_NO_TOKEN) bret = FALSE;
@@ -7150,6 +7210,13 @@ static void test_GetWindowsAccountDomainSid(void)
     bret = GetWindowsAccountDomainSid(user_sid, 0, 0);
     ok(!bret, "GetWindowsAccountDomainSid succeeded\n");
     ok(GetLastError() == ERROR_INVALID_PARAMETER, "expected ERROR_INVALID_PARAMETER, got %ld\n", GetLastError());
+
+    if (*GetSidSubAuthority(user_sid, 0) != SECURITY_NT_NON_UNIQUE)
+    {
+        skip("the user (%s) has no account domain\n", debugstr_sid(user_sid));
+        free(user);
+        return;
+    }
 
     sid_size = SECURITY_MAX_SID_SIZE;
     SetLastError(0xdeadbeef);
@@ -7181,6 +7248,266 @@ static void test_GetWindowsAccountDomainSid(void)
        debugstr_sid(domain_sid), debugstr_sid(domain_sid2));
 
     free(user);
+}
+
+/* the primary group of a local account is the computer's "None", of the same domain as the account */
+static void test_primary_group_name(void)
+{
+    char user_buf[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE], group_buf[sizeof(TOKEN_PRIMARY_GROUP) + SECURITY_MAX_SID_SIZE];
+    char name[256], domain[256], computer[MAX_COMPUTERNAME_LENGTH + 1];
+    DWORD size, name_len = sizeof(name), domain_len = sizeof(domain);
+    SID_NAME_USE use = 0;
+    HANDLE token;
+    PSID user, group;
+    BOOL ret;
+
+    ret = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token);
+    ok(ret, "got error %lu\n", GetLastError());
+    ret = GetTokenInformation(token, TokenUser, user_buf, sizeof(user_buf), &size);
+    ok(ret, "got error %lu\n", GetLastError());
+    ret = GetTokenInformation(token, TokenPrimaryGroup, group_buf, sizeof(group_buf), &size);
+    ok(ret, "got error %lu\n", GetLastError());
+    CloseHandle(token);
+    user = ((TOKEN_USER *)user_buf)->User.Sid;
+    group = ((TOKEN_PRIMARY_GROUP *)group_buf)->PrimaryGroup;
+
+    if (*GetSidSubAuthority(user, 0) != SECURITY_NT_NON_UNIQUE)
+    {
+        skip("the user (%s) is not an account of a domain\n", debugstr_sid(user));
+        return;
+    }
+    ok(EqualPrefixSid(user, group), "got user %s, group %s\n", debugstr_sid(user), debugstr_sid(group));
+
+    ret = LookupAccountSidA(NULL, group, name, &name_len, domain, &domain_len, &use);
+    ok(ret, "%s: got error %lu\n", debugstr_sid(group), GetLastError());
+    size = sizeof(computer);
+    GetComputerNameA(computer, &size);
+    if (!ret || lstrcmpiA(domain, computer))
+    {
+        skip("%s is not a group of this computer\n", debugstr_sid(group));
+        return;
+    }
+    ok(use == SidTypeGroup, "got use %d\n", use);
+    if (PRIMARYLANGID(GetSystemDefaultLangID()) == LANG_ENGLISH)
+        ok(!strcmp(name, "None"), "got name %s\n", name);
+}
+
+/* an object whose descriptor has no DACL, made with a token that has no default DACL */
+static void test_null_default_dacl(void)
+{
+    TOKEN_DEFAULT_DACL none = { NULL };
+    SECURITY_ATTRIBUTES sa = { sizeof(sa) };
+    BOOL ret, present, defaulted;
+    SECURITY_DESCRIPTOR sd;
+    PSECURITY_DESCRIPTOR psd;
+    HANDLE token, event;
+    char buffer[1024];
+    DWORD size, err;
+    ACL *dacl;
+
+    ret = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_DEFAULT, &token);
+    ok(ret, "got error %lu\n", GetLastError());
+    ret = GetTokenInformation(token, TokenDefaultDacl, buffer, sizeof(buffer), &size);
+    ok(ret, "got error %lu\n", GetLastError());
+    ret = SetTokenInformation(token, TokenDefaultDacl, &none, sizeof(none));
+    ok(ret, "got error %lu\n", GetLastError());
+
+    InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
+    sa.lpSecurityDescriptor = &sd;
+    event = CreateEventA(&sa, TRUE, FALSE, NULL);
+    ok(!!event, "got error %lu\n", GetLastError());
+
+    ret = SetTokenInformation(token, TokenDefaultDacl, buffer, sizeof(TOKEN_DEFAULT_DACL));
+    ok(ret, "got error %lu\n", GetLastError());
+
+    err = GetSecurityInfo(event, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &dacl, NULL, &psd);
+    ok(!err, "got error %lu\n", err);
+    if (!err)
+    {
+        ret = GetSecurityDescriptorDacl(psd, &present, &dacl, &defaulted);
+        ok(ret, "got error %lu\n", GetLastError());
+        ok(!present || !dacl, "got a DACL\n");
+        LocalFree(psd);
+    }
+    CloseHandle(event);
+    CloseHandle(token);
+}
+
+/* a default DACL with a single generic right also gives the rights implied by the ones it stands for */
+static void test_default_dacl_generic_rights(void)
+{
+    static const struct
+    {
+        DWORD generic, process, thread;
+    }
+    tests[] =
+    {
+        { GENERIC_READ, PROCESS_QUERY_INFORMATION, THREAD_QUERY_INFORMATION },
+        { GENERIC_WRITE, PROCESS_SET_INFORMATION, THREAD_SET_INFORMATION },
+        { GENERIC_WRITE, PROCESS_VM_OPERATION | PROCESS_VM_WRITE, THREAD_SUSPEND_RESUME },
+    };
+    char user_buffer[256], prev_buffer[1024], acl_buffer[256], priv_buffer[256], cmdline[MAX_PATH];
+    TOKEN_USER *user = (TOKEN_USER *)user_buffer;
+    TOKEN_DEFAULT_DACL *prev = (TOKEN_DEFAULT_DACL *)prev_buffer, new_dacl;
+    TOKEN_PRIVILEGES debug, *prev_debug = (TOKEN_PRIVILEGES *)priv_buffer;
+    PROCESS_INFORMATION pi;
+    STARTUPINFOA si = { sizeof(si) };
+    PSECURITY_DESCRIPTOR sd;
+    ACCESS_ALLOWED_ACE *ace;
+    HANDLE token, handle;
+    ACL *acl = (ACL *)acl_buffer, *dacl;
+    DWORD size, err;
+    unsigned int i, j;
+    BOOL ret;
+
+    ret = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_PRIVILEGES, &token);
+    ok(ret, "got error %lu\n", GetLastError());
+    ret = GetTokenInformation(token, TokenUser, user, sizeof(user_buffer), &size);
+    ok(ret, "got error %lu\n", GetLastError());
+    ret = GetTokenInformation(token, TokenDefaultDacl, prev, sizeof(prev_buffer), &size);
+    ok(ret, "got error %lu\n", GetLastError());
+
+    /* the DACL is not looked at with this privilege */
+    debug.PrivilegeCount = 1;
+    debug.Privileges[0].Attributes = 0;
+    ret = LookupPrivilegeValueA(NULL, SE_DEBUG_NAME, &debug.Privileges[0].Luid);
+    ok(ret, "got error %lu\n", GetLastError());
+    prev_debug->PrivilegeCount = 0;
+    ret = AdjustTokenPrivileges(token, FALSE, &debug, sizeof(priv_buffer), prev_debug, &size);
+    ok(ret, "got error %lu\n", GetLastError());
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context("%u", i);
+        InitializeAcl(acl, sizeof(acl_buffer), ACL_REVISION);
+        ret = AddAccessAllowedAce(acl, ACL_REVISION, tests[i].generic, user->User.Sid);
+        ok(ret, "got error %lu\n", GetLastError());
+        new_dacl.DefaultDacl = acl;
+        ret = SetTokenInformation(token, TokenDefaultDacl, &new_dacl, sizeof(new_dacl));
+        ok(ret, "got error %lu\n", GetLastError());
+        sprintf(cmdline, "%s security", myARGV[0]);
+        ret = CreateProcessA(NULL, cmdline, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi);
+        ok(ret, "got error %lu\n", GetLastError());
+        SetTokenInformation(token, TokenDefaultDacl, prev, sizeof(*prev));
+        if (!ret)
+        {
+            winetest_pop_context();
+            continue;
+        }
+
+        handle = OpenProcess(tests[i].process, FALSE, pi.dwProcessId);
+        ok(!!handle, "process: got error %lu\n", GetLastError());
+        CloseHandle(handle);
+        handle = OpenThread(tests[i].thread, FALSE, pi.dwThreadId);
+        ok(!!handle, "thread: got error %lu\n", GetLastError());
+        CloseHandle(handle);
+
+        err = GetSecurityInfo(pi.hProcess, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &dacl, NULL, &sd);
+        ok(!err, "got error %lu\n", err);
+        if (!err)
+        {
+            /* without enforced elevation Wine has no DACL for a thread, and its own one for a process */
+            for (j = 0; dacl && j < dacl->AceCount; j++)
+            {
+                ret = GetAce(dacl, j, (void **)&ace);
+                ok(ret, "got error %lu\n", GetLastError());
+                if (ace->Header.AceFlags & INHERIT_ONLY_ACE) continue;
+                ok(!(ace->Mask & 0xf0000000), "process: got mask %#lx\n", ace->Mask);
+            }
+            LocalFree(sd);
+        }
+        err = GetSecurityInfo(pi.hThread, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &dacl, NULL, &sd);
+        ok(!err, "got error %lu\n", err);
+        if (!err)
+        {
+            /* without enforced elevation Wine has no DACL for a thread, and its own one for a process */
+            for (j = 0; dacl && j < dacl->AceCount; j++)
+            {
+                ret = GetAce(dacl, j, (void **)&ace);
+                ok(ret, "got error %lu\n", GetLastError());
+                if (ace->Header.AceFlags & INHERIT_ONLY_ACE) continue;
+                ok(!(ace->Mask & 0xf0000000), "thread: got mask %#lx\n", ace->Mask);
+            }
+            LocalFree(sd);
+        }
+
+        TerminateProcess(pi.hProcess, 0);
+        WaitForSingleObject(pi.hProcess, 5000);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+        winetest_pop_context();
+    }
+
+    if (prev_debug->PrivilegeCount) AdjustTokenPrivileges(token, FALSE, prev_debug, 0, NULL, NULL);
+    CloseHandle(token);
+}
+
+/* LocalSystem's token, measured on Windows 10 in a service, 64- and 32-bit */
+static void test_system_token(void)
+{
+    char buffer[1024];
+    TOKEN_LINKED_TOKEN linked;
+    PSECURITY_DESCRIPTOR sd;
+    ACCESS_ALLOWED_ACE *ace;
+    HANDLE token;
+    DWORD size, err;
+    ACL *dacl;
+    BOOL ret;
+    int i;
+
+    /* the generic rights of a process' DACL are the process' own, for every token */
+    err = GetSecurityInfo(GetCurrentProcess(), SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &dacl, NULL, &sd);
+    ok(!err, "got error %lu\n", err);
+    if (!err)
+    {
+        for (i = 0; dacl && i < dacl->AceCount; i++)
+        {
+            ret = GetAce(dacl, i, (void **)&ace);
+            ok(ret, "got error %lu\n", GetLastError());
+            if (ace->Header.AceFlags & INHERIT_ONLY_ACE) continue;
+            ok(!(ace->Mask & 0xf0000000), "%d: got mask %#lx for %s\n", i, ace->Mask, debugstr_sid(&ace->SidStart));
+        }
+        LocalFree(sd);
+    }
+
+    ret = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token);
+    ok(ret, "got error %lu\n", GetLastError());
+    ret = GetTokenInformation(token, TokenUser, buffer, sizeof(buffer), &size);
+    ok(ret, "got error %lu\n", GetLastError());
+    if (!IsWellKnownSid(((TOKEN_USER *)buffer)->User.Sid, WinLocalSystemSid))
+    {
+        skip("the user is not SYSTEM\n");
+        CloseHandle(token);
+        return;
+    }
+
+    ret = GetTokenInformation(token, TokenPrimaryGroup, buffer, sizeof(buffer), &size);
+    ok(ret, "got error %lu\n", GetLastError());
+    ok(IsWellKnownSid(((TOKEN_PRIMARY_GROUP *)buffer)->PrimaryGroup, WinLocalSystemSid), "got group %s\n",
+       debugstr_sid(((TOKEN_PRIMARY_GROUP *)buffer)->PrimaryGroup));
+
+    ret = GetTokenInformation(token, TokenOwner, buffer, sizeof(buffer), &size);
+    ok(ret, "got error %lu\n", GetLastError());
+    ok(IsWellKnownSid(((TOKEN_OWNER *)buffer)->Owner, WinBuiltinAdministratorsSid) ||
+       broken(IsWellKnownSid(((TOKEN_OWNER *)buffer)->Owner, WinLocalSystemSid)), /* Task Scheduler */
+       "got owner %s\n", debugstr_sid(((TOKEN_OWNER *)buffer)->Owner));
+
+    SetLastError(0xdeadbeef);
+    ret = GetTokenInformation(token, TokenLinkedToken, &linked, sizeof(linked), &size);
+    ok(!ret && GetLastError() == ERROR_NO_SUCH_LOGON_SESSION, "got %d, error %lu\n", ret, GetLastError());
+
+    size = 0xdeadbeef;
+    SetLastError(0xdeadbeef);
+    ret = GetTokenInformation(token, TokenLogonSid, buffer, sizeof(buffer), &size);
+    ok((!ret && GetLastError() == ERROR_NOT_FOUND && !size) || broken(ret), /* Task Scheduler */
+       "got %d, error %lu, size %lu\n", ret, GetLastError(), size);
+
+    size = 0xdeadbeef;
+    SetLastError(0xdeadbeef);
+    ret = GetTokenInformation(token, TokenLogonSid, NULL, 0, &size);
+    ok(!ret && ((GetLastError() == ERROR_NOT_FOUND && !size) || broken(GetLastError() == ERROR_INSUFFICIENT_BUFFER)),
+       "got %d, error %lu, size %lu\n", ret, GetLastError(), size);
+    CloseHandle(token);
 }
 
 static void test_GetSidIdentifierAuthority(void)
@@ -7441,15 +7768,19 @@ static void test_token_label(void)
 
     free(sd);
 
-    /* Test the linked token. */
+    /* Test the linked token. Standard users and services have none. */
 
+    linked.LinkedToken = NULL;
     ret = GetTokenInformation(token, TokenLinkedToken, &linked, sizeof(linked), &size);
-    ok(ret, "Failed to get linked token, error %lu\n", GetLastError());
+    ok(ret || GetLastError() == ERROR_NO_SUCH_LOGON_SESSION, "Failed to get linked token, error %lu\n", GetLastError());
 
-    check_token_label(linked.LinkedToken, &level2, TRUE);
-    ok(level2 == level, "Expected level %#lx, got %#lx.\n", level, level2);
-
-    CloseHandle(linked.LinkedToken);
+    if (ret && linked.LinkedToken)
+    {
+        check_token_label(linked.LinkedToken, &level2, TRUE);
+        ok(level2 == level, "Expected level %#lx, got %#lx.\n", level, level2);
+        CloseHandle(linked.LinkedToken);
+    }
+    else skip("The token has no linked token.\n");
 
     CloseHandle(token);
 }
@@ -11174,6 +11505,10 @@ START_TEST(security)
     test_malformed_aces();
     test_large_key_dacl();
     test_GetWindowsAccountDomainSid();
+    test_primary_group_name();
+    test_null_default_dacl();
+    test_system_token();
+    test_default_dacl_generic_rights();
     test_EqualDomainSid();
     test_GetSecurityInfo();
     test_GetSidSubAuthority();

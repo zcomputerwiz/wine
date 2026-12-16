@@ -466,6 +466,8 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
 
             count = reply->attr_len / sizeof(unsigned int);
             needed_size = offsetof( TOKEN_GROUPS, Groups[count] ) + reply->sid_len;
+            /* B298: a token without a logon SID (LocalSystem's) */
+            if (status == STATUS_SUCCESS && class == TokenLogonSid && !count) status = STATUS_NOT_FOUND;
             if (status == STATUS_SUCCESS && needed_size > length) status = STATUS_BUFFER_TOO_SMALL;
 
             if (status == STATUS_SUCCESS)

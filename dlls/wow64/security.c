@@ -525,6 +525,7 @@ NTSTATUS WINAPI wow64_NtQueryInformationToken( UINT *args )
         ULONG i, group_len, group32_len;
 
         status = NtQueryInformationToken( handle, class, NULL, 0, &ret_size );
+        if (status == STATUS_NOT_FOUND && retlen) *retlen = 0;  /* B298: TokenLogonSid of a token without one */
         if (status != STATUS_BUFFER_TOO_SMALL) return status;
         groups = Wow64AllocateTemp( ret_size );
         status = NtQueryInformationToken( handle, class, groups, ret_size, &ret_size );
