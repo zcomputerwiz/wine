@@ -303,7 +303,8 @@ static void reapply_cursor_clipping(void)
     NtUserSetThreadDpiAwarenessContext(context);
 }
 
-static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *data, struct wayland_surface *owner_surface)
+static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *data, struct wayland_surface *owner_surface,
+                                                    struct wayland_surface **retired)
 {
     struct wayland_surface *surface;
     enum wayland_surface_role role;
@@ -325,12 +326,14 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
     /* we can temporarily clear the role of a surface but cannot assign a different one after it's set */
     if ((surface = data->wayland_surface) && role && surface->role && surface->role != role)
     {
-        /* Make sure any attached client surface is detached before we destroy the surface.
-         * They will be reattached when win32u updates them again after WindowPosChanged.
+        /* The old surface is destroyed by the caller, after it released win_data_mutex, and only once the client
+         * surfaces were updated: update_client_surfaces takes win32u's surfaces_lock, and a thread holding that lock
+         * calls the driver's client surface update, which takes win_data_mutex (B290, the order of
+         * wayland_surface_update_scale). The client surfaces are reattached when win32u updates them again after
+         * WindowPosChanged.
          */
         data->wayland_surface = NULL;
-        update_client_surfaces(data->hwnd);
-        wayland_surface_destroy(surface);
+        *retired = surface;
     }
 
     if (!(surface = data->wayland_surface) && !(surface = wayland_surface_create(data->hwnd))) return FALSE;
@@ -583,6 +586,7 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
     struct wayland_win_data *data, *owner_data;
     BOOL managed, fullscreen = swp_flags & WINE_SWP_FULLSCREEN;
     BOOL dpi_toplevel = FALSE;
+    struct wayland_surface *retired = NULL;
 
     TRACE("hwnd %p new_rects %s after %p flags %08x\n", hwnd, debugstr_window_rects(new_rects), insert_after, swp_flags);
 
@@ -608,7 +612,7 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
             data->wayland_surface = NULL;
         }
     }
-    else if (wayland_win_data_create_wayland_surface(data, owner_surface))
+    else if (wayland_win_data_create_wayland_surface(data, owner_surface, &retired))
     {
         wayland_win_data_update_wayland_state(data);
         /* A CSD host's entire client is a hole, so changing its size need not
@@ -643,6 +647,12 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
 
     if (owner_data) wayland_win_data_release(owner_data);
     wayland_win_data_release(data);
+    /* a surface whose role changed: detach the client surfaces from it, then destroy it, without win_data_mutex */
+    if (retired)
+    {
+        update_client_surfaces(hwnd);
+        wayland_surface_destroy(retired);
+    }
     /* With the switch on, a top-level window's scale is the effective DPI of the window's monitor: set it here, on the
      * same path as the compositor's preferred scale, so the viewport and buffers update as they do today. */
     if (dpi_toplevel && wayland_experimental_dpi())
