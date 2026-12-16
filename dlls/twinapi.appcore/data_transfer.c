@@ -20,10 +20,154 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
 
+/* the DataTransferManager of a view: it keeps the handlers. There is no share UI here, so nothing raises the events;
+ * IsSupported says so. */
+struct data_transfer_manager
+{
+    IDataTransferManager IDataTransferManager_iface;
+    LONG ref;
+    struct list entry;
+    DWORD thread_id;
+    struct list data_requested;
+    struct list target_chosen;
+};
+
+static struct list managers = LIST_INIT( managers );
+static CRITICAL_SECTION managers_cs;
+static CRITICAL_SECTION_DEBUG managers_cs_debug =
+{
+    0, 0, &managers_cs,
+    { &managers_cs_debug.ProcessLocksList, &managers_cs_debug.ProcessLocksList },
+      0, 0, { (DWORD_PTR)(__FILE__ ": managers_cs") }
+};
+static CRITICAL_SECTION managers_cs = { &managers_cs_debug, -1, 0, 0, 0, 0 };
+
+static inline struct data_transfer_manager *impl_from_IDataTransferManager( IDataTransferManager *iface )
+{
+    return CONTAINING_RECORD( iface, struct data_transfer_manager, IDataTransferManager_iface );
+}
+
+static HRESULT WINAPI manager_QueryInterface( IDataTransferManager *iface, REFIID iid, void **out )
+{
+    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
+
+    if (IsEqualGUID( iid, &IID_IUnknown ) ||
+        IsEqualGUID( iid, &IID_IInspectable ) ||
+        IsEqualGUID( iid, &IID_IDataTransferManager ))
+    {
+        IDataTransferManager_AddRef( (*out = iface) );
+        return S_OK;
+    }
+
+    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI manager_AddRef( IDataTransferManager *iface )
+{
+    return InterlockedIncrement( &impl_from_IDataTransferManager( iface )->ref );
+}
+
+/* the list holds a reference for the life of the process, as for the ApplicationView */
+static ULONG WINAPI manager_Release( IDataTransferManager *iface )
+{
+    return InterlockedDecrement( &impl_from_IDataTransferManager( iface )->ref );
+}
+
+static HRESULT WINAPI manager_GetIids( IDataTransferManager *iface, ULONG *iid_count, IID **iids )
+{
+    FIXME( "iface %p, iid_count %p, iids %p\n", iface, iid_count, iids );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI manager_GetRuntimeClassName( IDataTransferManager *iface, HSTRING *class_name )
+{
+    static const WCHAR *name = RuntimeClass_Windows_ApplicationModel_DataTransfer_DataTransferManager;
+    return WindowsCreateString( name, wcslen( name ), class_name );
+}
+
+static HRESULT WINAPI manager_GetTrustLevel( IDataTransferManager *iface, TrustLevel *trust_level )
+{
+    *trust_level = BaseTrust;
+    return S_OK;
+}
+
+static HRESULT WINAPI manager_add_DataRequested( IDataTransferManager *iface,
+        ITypedEventHandler_DataTransferManager_DataRequestedEventArgs *handler, EventRegistrationToken *token )
+{
+    struct data_transfer_manager *impl = impl_from_IDataTransferManager( iface );
+
+    TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
+    return handler_list_add( &impl->data_requested, &managers_cs, (IUnknown *)handler, token );
+}
+
+static HRESULT WINAPI manager_remove_DataRequested( IDataTransferManager *iface, EventRegistrationToken token )
+{
+    return handler_list_remove( &impl_from_IDataTransferManager( iface )->data_requested, &managers_cs, token );
+}
+
+static HRESULT WINAPI manager_add_TargetApplicationChosen( IDataTransferManager *iface,
+        ITypedEventHandler_DataTransferManager_TargetApplicationChosenEventArgs *handler, EventRegistrationToken *token )
+{
+    struct data_transfer_manager *impl = impl_from_IDataTransferManager( iface );
+
+    TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
+    return handler_list_add( &impl->target_chosen, &managers_cs, (IUnknown *)handler, token );
+}
+
+static HRESULT WINAPI manager_remove_TargetApplicationChosen( IDataTransferManager *iface, EventRegistrationToken token )
+{
+    return handler_list_remove( &impl_from_IDataTransferManager( iface )->target_chosen, &managers_cs, token );
+}
+
+static const struct IDataTransferManagerVtbl manager_vtbl =
+{
+    manager_QueryInterface,
+    manager_AddRef,
+    manager_Release,
+    /* IInspectable methods */
+    manager_GetIids,
+    manager_GetRuntimeClassName,
+    manager_GetTrustLevel,
+    /* IDataTransferManager methods */
+    manager_add_DataRequested,
+    manager_remove_DataRequested,
+    manager_add_TargetApplicationChosen,
+    manager_remove_TargetApplicationChosen,
+};
+
+static HRESULT manager_for_current_thread( IDataTransferManager **out )
+{
+    ICoreApplicationView *view = core_view_for_current_thread();
+    struct data_transfer_manager *manager, *found = NULL;
+
+    *out = NULL;
+    if (!view) return HRESULT_FROM_WIN32( ERROR_NOT_FOUND );   /* as on Windows */
+    ICoreApplicationView_Release( view );
+
+    EnterCriticalSection( &managers_cs );
+    LIST_FOR_EACH_ENTRY( manager, &managers, struct data_transfer_manager, entry )
+        if (manager->thread_id == GetCurrentThreadId()) { found = manager; break; }
+    if (!found && (found = calloc( 1, sizeof(*found) )))
+    {
+        found->IDataTransferManager_iface.lpVtbl = &manager_vtbl;
+        found->ref = 1;   /* the list's */
+        found->thread_id = GetCurrentThreadId();
+        list_init( &found->data_requested );
+        list_init( &found->target_chosen );
+        list_add_tail( &managers, &found->entry );
+    }
+    if (found) IDataTransferManager_AddRef( (*out = &found->IDataTransferManager_iface) );
+    LeaveCriticalSection( &managers_cs );
+    return found ? S_OK : E_OUTOFMEMORY;
+}
+
 struct data_transfer_manager_statics
 {
     IActivationFactory IActivationFactory_iface;
     IDataTransferManagerStatics IDataTransferManagerStatics_iface;
+    IDataTransferManagerStatics2 IDataTransferManagerStatics2_iface;
     IDataTransferManagerInterop IDataTransferManagerInterop_iface;
     LONG ref;
 };
@@ -61,6 +205,12 @@ static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID 
     if (IsEqualGUID( iid, &IID_IDataTransferManagerStatics ))
     {
         IInspectable_AddRef( (*out = &impl->IDataTransferManagerStatics_iface) );
+        return S_OK;
+    }
+
+    if (IsEqualGUID( iid, &IID_IDataTransferManagerStatics2 ))
+    {
+        IInspectable_AddRef( (*out = &impl->IDataTransferManagerStatics2_iface) );
         return S_OK;
     }
 
@@ -143,9 +293,7 @@ static HRESULT WINAPI data_transfer_manager_statics_QueryInterface( IDataTransfe
         return S_OK;
     }
 
-    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
-    *out = NULL;
-    return E_NOINTERFACE;
+    return IActivationFactory_QueryInterface( &impl->IActivationFactory_iface, iid, out );
 }
 
 static ULONG WINAPI data_transfer_manager_statics_AddRef( IDataTransferManagerStatics *iface )
@@ -184,14 +332,15 @@ static HRESULT WINAPI data_transfer_manager_statics_GetTrustLevel( IDataTransfer
 
 static HRESULT WINAPI data_transfer_manager_statics_ShowShareUI( IDataTransferManagerStatics *iface )
 {
-    FIXME( "iface %p\n", iface );
-    return E_NOTIMPL;
+    /* there is no share UI: the error applications expect while it cannot be shown (a .NET one does not catch E_NOTIMPL) */
+    FIXME( "iface %p: no share UI.\n", iface );
+    return RPC_E_SERVERCALL_RETRYLATER;
 }
 
 static HRESULT WINAPI data_transfer_manager_statics_GetForCurrentView( IDataTransferManagerStatics *iface, IDataTransferManager **result )
 {
-    FIXME( "iface %p, result %p\n", iface, result );
-    return E_NOTIMPL;
+    TRACE( "iface %p, result %p.\n", iface, result );
+    return manager_for_current_thread( result );
 }
 
 static IDataTransferManagerStaticsVtbl data_transfer_manager_statics_vtbl =
@@ -206,6 +355,28 @@ static IDataTransferManagerStaticsVtbl data_transfer_manager_statics_vtbl =
     /* IDataTransferManagerStatics methods */
     data_transfer_manager_statics_ShowShareUI,
     data_transfer_manager_statics_GetForCurrentView
+};
+
+DEFINE_IINSPECTABLE( statics2, IDataTransferManagerStatics2, struct data_transfer_manager_statics, IActivationFactory_iface )
+
+static HRESULT WINAPI statics2_IsSupported( IDataTransferManagerStatics2 *iface, boolean *result )
+{
+    TRACE( "iface %p, result %p.\n", iface, result );
+    *result = FALSE;   /* no share UI */
+    return S_OK;
+}
+
+static const struct IDataTransferManagerStatics2Vtbl statics2_vtbl =
+{
+    statics2_QueryInterface,
+    statics2_AddRef,
+    statics2_Release,
+    /* IInspectable methods */
+    statics2_GetIids,
+    statics2_GetRuntimeClassName,
+    statics2_GetTrustLevel,
+    /* IDataTransferManagerStatics2 methods */
+    statics2_IsSupported,
 };
 
 static HRESULT WINAPI data_transfer_manager_interop_QueryInterface( IDataTransferManagerInterop *iface,
@@ -268,6 +439,7 @@ static struct data_transfer_manager_statics data_transfer_manager_statics =
 {
     {&factory_vtbl},
     {&data_transfer_manager_statics_vtbl},
+    {&statics2_vtbl},
     {&data_transfer_manager_interop_vtbl},
     0,
 };
