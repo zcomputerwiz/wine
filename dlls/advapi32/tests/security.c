@@ -7506,15 +7506,19 @@ static void test_token_label(void)
 
     free(sd);
 
-    /* Test the linked token. */
+    /* Test the linked token. Standard users and services have none. */
 
+    linked.LinkedToken = NULL;
     ret = GetTokenInformation(token, TokenLinkedToken, &linked, sizeof(linked), &size);
-    ok(ret, "Failed to get linked token, error %lu\n", GetLastError());
+    ok(ret || GetLastError() == ERROR_NO_SUCH_LOGON_SESSION, "Failed to get linked token, error %lu\n", GetLastError());
 
-    check_token_label(linked.LinkedToken, &level2, TRUE);
-    ok(level2 == level, "Expected level %#lx, got %#lx.\n", level, level2);
-
-    CloseHandle(linked.LinkedToken);
+    if (ret && linked.LinkedToken)
+    {
+        check_token_label(linked.LinkedToken, &level2, TRUE);
+        ok(level2 == level, "Expected level %#lx, got %#lx.\n", level, level2);
+        CloseHandle(linked.LinkedToken);
+    }
+    else skip("The token has no linked token.\n");
 
     CloseHandle(token);
 }
