@@ -902,13 +902,13 @@ static HRESULT WINAPI accel_GetTrustLevel( ICoreAcceleratorKeys *iface, TrustLev
     return S_OK;
 }
 
-/* accepted and kept; nothing raises it before input is implemented (U1.1b) */
+/* raised by the CoreWindow of the dispatcher's thread for its key and character messages (window.c) */
 static HRESULT WINAPI accel_add_AcceleratorKeyActivated( ICoreAcceleratorKeys *iface,
         ITypedEventHandler_CoreDispatcher_AcceleratorKeyEventArgs *handler, EventRegistrationToken *cookie )
 {
     struct dispatcher *impl = impl_from_ICoreAcceleratorKeys( iface );
 
-    FIXME( "iface %p, handler %p, cookie %p: the event is never raised.\n", iface, handler, cookie );
+    TRACE( "iface %p, handler %p, cookie %p.\n", iface, handler, cookie );
     return ui_handler_add( &impl->accelerator_handlers, &impl->cs, (IUnknown *)handler, cookie );
 }
 
@@ -929,6 +929,13 @@ static const ICoreAcceleratorKeysVtbl accel_vtbl =
     accel_add_AcceleratorKeyActivated,
     accel_remove_AcceleratorKeyActivated,
 };
+
+/* the AcceleratorKeyActivated handlers of a dispatcher, as a snapshot (ui_handler_snapshot_free) */
+IUnknown **ui_dispatcher_accelerator_handlers( ICoreDispatcher *iface, unsigned int *count )
+{
+    struct dispatcher *impl = impl_from_ICoreDispatcher( iface );
+    return ui_handler_snapshot( &impl->accelerator_handlers, &impl->cs, count );
+}
 
 /* the dispatcher of the current thread */
 HRESULT ui_dispatcher_create( ICoreDispatcher **out )
