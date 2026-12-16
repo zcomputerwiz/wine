@@ -401,7 +401,7 @@ static int acl_is_valid( const struct acl *acl, data_size_t size )
 
     for (i = 0, ace = ace_first( acl ); i < acl->count; i++, ace = ace_next( ace ))
     {
-        if (size < sizeof(*ace) || size < ace->size) return FALSE;
+        if (size < sizeof(*ace) || ace->size < sizeof(*ace) || size < ace->size) return FALSE;
         size -= ace->size;
         switch (ace->type)
         {
