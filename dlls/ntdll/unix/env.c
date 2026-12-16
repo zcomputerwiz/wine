@@ -1250,11 +1250,20 @@ static void add_registry_environment( WCHAR **env, SIZE_T *pos, SIZE_T *size )
         add_registry_variables( env, pos, size, key );
         NtClose( key );
     }
+    /* The per-user variables (USERPROFILE, APPDATA, ...) are in the volatile key: set them first, as Windows'
+     * CreateEnvironmentBlock does, so that the expand strings of the user's own Environment key (a template profile's
+     * TEMP is %USERPROFILE%\AppData\Local\Temp) can refer to them. */
+    if (!open_hkcu_key( "Volatile Environment", &key ))
+    {
+        add_registry_variables( env, pos, size, key );
+        NtClose( key );
+    }
     if (!open_hkcu_key( "Environment", &key ))
     {
         add_registry_variables( env, pos, size, key );
         NtClose( key );
     }
+    /* ... and once more after it, since the volatile values win over the user's own (as on Windows) */
     if (!open_hkcu_key( "Volatile Environment", &key ))
     {
         add_registry_variables( env, pos, size, key );
