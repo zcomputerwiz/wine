@@ -101,7 +101,7 @@ static struct security_descriptor *dir_get_sd( struct object *obj );
 static int dir_set_sd( struct object *obj, const struct security_descriptor *sd,
                        unsigned int set_info );
 static int dir_set_sd_mode( struct object *obj, const struct security_descriptor *sd, unsigned int set_info,
-                            int unix_fd, const struct stat *st );
+                            int unix_fd, const struct stat *st, mode_t *final );
 static void dir_dump( struct object *obj, int verbose );
 static int dir_close_handle( struct object *obj, struct process *process, obj_handle_t handle );
 static void dir_destroy( struct object *obj );
@@ -359,7 +359,8 @@ static int dir_set_sd( struct object *obj, const struct security_descriptor *sd,
     struct dir *dir = (struct dir *)obj;
     struct security_descriptor *before;
     struct stat st;
-    int unix_fd;
+    mode_t final;
+    int unix_fd, ret;
 
     assert( obj->ops == &dir_ops );
 
@@ -369,18 +370,20 @@ static int dir_set_sd( struct object *obj, const struct security_descriptor *sd,
 
     /* WineExplorer stored descriptors (session 0): the read-back before the change, merged with it afterwards */
     before = stored_sd_before_set( unix_fd, &st, obj->sd );
-    if (!dir_set_sd_mode( obj, sd, set_info, unix_fd, &st ))
+    final = st.st_mode;
+    if (!dir_set_sd_mode( obj, sd, set_info, unix_fd, &st, &final ))
     {
         free( before );
         return 0;
     }
-    stored_sd_after_set( unix_fd, before, sd, set_info );
+    if (!(ret = stored_sd_after_set( unix_fd, before, sd, set_info, final ))) file_set_error();
     free( before );
-    return 1;
+    return ret;
 }
 
+/* *final is the mode the file must end with: the owner's write bit may still be there (stored_sd_first_mode) */
 static int dir_set_sd_mode( struct object *obj, const struct security_descriptor *sd, unsigned int set_info,
-                            int unix_fd, const struct stat *pst )
+                            int unix_fd, const struct stat *pst, mode_t *final )
 {
     const struct sid *owner;
     struct stat st = *pst;
@@ -410,6 +413,8 @@ static int dir_set_sd_mode( struct object *obj, const struct security_descriptor
         mode = st.st_mode & (S_ISUID|S_ISGID|S_ISVTX);
         mode |= sd_to_mode( sd, owner );
         mode = sd_system_group_mode( sd, st.st_gid, mode );
+        *final = mode;
+        mode = stored_sd_first_mode( &st, mode );
 
         if (((st.st_mode ^ mode) & (S_IRWXU|S_IRWXG|S_IRWXO)) && sysrun_fchmod( unix_fd, mode ) == -1)
         {
