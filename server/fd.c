@@ -1941,6 +1941,34 @@ struct unicode_str get_nt_name( struct fd *fd )
     return name;
 }
 
+/* WineExplorer BXSRV-4: a directory made with a descriptor that does not let its owner read it (an empty DACL) could not be
+ * opened by its own create, which then failed and left it behind. It is made with the owner's read bit, which this takes
+ * away once it is open, starting from the mode it got (umask, setgid). mode is the one wanted. When that fails, the new
+ * directory is removed, so that a failed create leaves nothing. */
+static int open_new_locked_dir( const char *name, mode_t mode )
+{
+    struct stat st;
+    int err, fd = sysrun_open( name, O_RDONLY | O_NONBLOCK | O_DIRECTORY | O_NOFOLLOW, 0 );
+
+    if (fd != -1 && !fstat( fd, &st ))
+    {
+        /* bits nobody asked for: a file system without Unix modes (FAT, a Windows drive), where the directory can be opened */
+        if (st.st_mode & 0777 & ~(mode | S_IRUSR)) return fd;
+        if (st.st_uid != getuid())  /* not the one just made: left alone */
+        {
+            close( fd );
+            errno = EACCES;
+            return -1;
+        }
+        if (!sysrun_fchmod( fd, st.st_mode & 07777 & ~S_IRUSR )) return fd;
+    }
+    err = errno;
+    if (fd != -1) close( fd );
+    sysrun_rmdir( name );
+    errno = err;
+    return -1;
+}
+
 static int open_file_or_dir( const char *name, unsigned int access, int flags, mode_t mode )
 {
     int fd, rw_mode = O_RDONLY;
@@ -2040,7 +2068,7 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
     struct stat st;
     struct closed_fd *closed_fd;
     struct fd *fd;
-    int root_fd = -1;
+    int root_fd = -1, locked_dir = 0;
     struct e1s_profile_parent e1s_parent = { -1, NULL };
     char *path;
 
@@ -2086,7 +2114,11 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
         case FILE_CREATE:
         case FILE_OPEN_IF:
             if (e1s_parent.fd >= 0) *mode = 0700;
-            if (sysrun_mkdir( name, *mode ) != -1) break;
+            if (sysrun_mkdir( name, *mode | S_IRUSR ) != -1)
+            {
+                locked_dir = !(*mode & S_IRUSR);
+                break;
+            }
             if (errno == EEXIST && disposition == FILE_OPEN_IF) break;
             file_set_error();
             goto error;
@@ -2098,7 +2130,7 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
             set_error( STATUS_INVALID_PARAMETER );
             goto error;
         }
-        fd->unix_fd = sysrun_open( name, O_RDONLY | O_NONBLOCK, *mode );
+        fd->unix_fd = locked_dir ? open_new_locked_dir( name, *mode ) : sysrun_open( name, O_RDONLY | O_NONBLOCK, *mode );
     }
     else
     {

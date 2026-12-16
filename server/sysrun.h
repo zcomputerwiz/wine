@@ -100,6 +100,7 @@ extern int sysrun_check_process_access( struct process *target, unsigned int acc
 
 /* file operations on a Unix path, run with the system group if the requesting client has it */
 extern int sysrun_mkdir( const char *path, mode_t mode );
+extern int sysrun_rmdir( const char *path );
 extern int sysrun_open( const char *path, int flags, mode_t mode );
 extern int sysrun_rename( const char *old, const char *new );
 extern int sysrun_link( const char *old, const char *new );
