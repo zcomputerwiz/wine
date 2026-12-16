@@ -53,10 +53,181 @@ typedef struct
     LONG refCount;
 
     IPropertySetStorage *property_set_storage;
+    IPropertyStorage *property_storage;     /* FMTID_Intshcut, open as long as the object exists */
     WCHAR *url;
     BOOLEAN isDirty;
     LPOLESTR currentFile;
 } InternetShortcut;
+
+/* What IPropertySetStorage::Open() returns for FMTID_Intshcut. The storage below can be open only once, but a shortcut's
+ * properties can be opened any number of times in any mode, and saved while they are open. */
+struct property_storage
+{
+    IPropertyStorage IPropertyStorage_iface;
+    LONG refcount;
+    BOOL readonly;
+    IPropertySetStorage *set;
+    IPropertyStorage *storage;
+};
+
+static inline struct property_storage *impl_from_IPropertyStorage(IPropertyStorage *iface)
+{
+    return CONTAINING_RECORD(iface, struct property_storage, IPropertyStorage_iface);
+}
+
+static HRESULT WINAPI property_storage_QueryInterface(IPropertyStorage *iface, REFIID riid, void **obj)
+{
+    TRACE("(%p, %s, %p)\n", iface, debugstr_guid(riid), obj);
+
+    if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_IPropertyStorage))
+    {
+        IPropertyStorage_AddRef(iface);
+        *obj = iface;
+        return S_OK;
+    }
+
+    *obj = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI property_storage_AddRef(IPropertyStorage *iface)
+{
+    struct property_storage *This = impl_from_IPropertyStorage(iface);
+    return InterlockedIncrement(&This->refcount);
+}
+
+static ULONG WINAPI property_storage_Release(IPropertyStorage *iface)
+{
+    struct property_storage *This = impl_from_IPropertyStorage(iface);
+    ULONG refcount = InterlockedDecrement(&This->refcount);
+
+    if (!refcount)
+    {
+        IPropertyStorage_Release(This->storage);
+        IPropertySetStorage_Release(This->set);
+        free(This);
+    }
+    return refcount;
+}
+
+static HRESULT WINAPI property_storage_ReadMultiple(IPropertyStorage *iface, ULONG count, const PROPSPEC *specs,
+        PROPVARIANT *values)
+{
+    struct property_storage *This = impl_from_IPropertyStorage(iface);
+    return IPropertyStorage_ReadMultiple(This->storage, count, specs, values);
+}
+
+static HRESULT WINAPI property_storage_WriteMultiple(IPropertyStorage *iface, ULONG count, const PROPSPEC *specs,
+        const PROPVARIANT *values, PROPID first)
+{
+    struct property_storage *This = impl_from_IPropertyStorage(iface);
+    if (This->readonly) return STG_E_ACCESSDENIED;
+    return IPropertyStorage_WriteMultiple(This->storage, count, specs, values, first);
+}
+
+static HRESULT WINAPI property_storage_DeleteMultiple(IPropertyStorage *iface, ULONG count, const PROPSPEC *specs)
+{
+    TRACE("(%p, %lu, %p)\n", iface, count, specs);
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI property_storage_ReadPropertyNames(IPropertyStorage *iface, ULONG count, const PROPID *ids,
+        LPOLESTR *names)
+{
+    struct property_storage *This = impl_from_IPropertyStorage(iface);
+    return IPropertyStorage_ReadPropertyNames(This->storage, count, ids, names);
+}
+
+static HRESULT WINAPI property_storage_WritePropertyNames(IPropertyStorage *iface, ULONG count, const PROPID *ids,
+        const LPOLESTR *names)
+{
+    struct property_storage *This = impl_from_IPropertyStorage(iface);
+    if (This->readonly) return STG_E_ACCESSDENIED;
+    return IPropertyStorage_WritePropertyNames(This->storage, count, ids, names);
+}
+
+static HRESULT WINAPI property_storage_DeletePropertyNames(IPropertyStorage *iface, ULONG count, const PROPID *ids)
+{
+    struct property_storage *This = impl_from_IPropertyStorage(iface);
+    if (This->readonly) return STG_E_ACCESSDENIED;
+    return IPropertyStorage_DeletePropertyNames(This->storage, count, ids);
+}
+
+static HRESULT WINAPI property_storage_Commit(IPropertyStorage *iface, DWORD flags)
+{
+    struct property_storage *This = impl_from_IPropertyStorage(iface);
+    return IPropertyStorage_Commit(This->storage, flags);
+}
+
+static HRESULT WINAPI property_storage_Revert(IPropertyStorage *iface)
+{
+    TRACE("(%p)\n", iface);
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI property_storage_Enum(IPropertyStorage *iface, IEnumSTATPROPSTG **enumerator)
+{
+    struct property_storage *This = impl_from_IPropertyStorage(iface);
+    return IPropertyStorage_Enum(This->storage, enumerator);
+}
+
+static HRESULT WINAPI property_storage_SetTimes(IPropertyStorage *iface, const FILETIME *creation,
+        const FILETIME *access, const FILETIME *modification)
+{
+    struct property_storage *This = impl_from_IPropertyStorage(iface);
+    if (This->readonly) return STG_E_ACCESSDENIED;
+    return IPropertyStorage_SetTimes(This->storage, creation, access, modification);
+}
+
+static HRESULT WINAPI property_storage_SetClass(IPropertyStorage *iface, REFCLSID clsid)
+{
+    struct property_storage *This = impl_from_IPropertyStorage(iface);
+    if (This->readonly) return STG_E_ACCESSDENIED;
+    return IPropertyStorage_SetClass(This->storage, clsid);
+}
+
+static HRESULT WINAPI property_storage_Stat(IPropertyStorage *iface, STATPROPSETSTG *stat)
+{
+    struct property_storage *This = impl_from_IPropertyStorage(iface);
+    return IPropertyStorage_Stat(This->storage, stat);
+}
+
+static const IPropertyStorageVtbl property_storage_vtbl =
+{
+    property_storage_QueryInterface,
+    property_storage_AddRef,
+    property_storage_Release,
+    property_storage_ReadMultiple,
+    property_storage_WriteMultiple,
+    property_storage_DeleteMultiple,
+    property_storage_ReadPropertyNames,
+    property_storage_WritePropertyNames,
+    property_storage_DeletePropertyNames,
+    property_storage_Commit,
+    property_storage_Revert,
+    property_storage_Enum,
+    property_storage_SetTimes,
+    property_storage_SetClass,
+    property_storage_Stat
+};
+
+static HRESULT open_property_storage(InternetShortcut *shortcut, BOOL readonly, IPropertyStorage **ret)
+{
+    struct property_storage *object;
+
+    *ret = NULL;
+    if (!(object = calloc(1, sizeof(*object))))
+        return E_OUTOFMEMORY;
+
+    object->IPropertyStorage_iface.lpVtbl = &property_storage_vtbl;
+    object->refcount = 1;
+    object->readonly = readonly;
+    IPropertySetStorage_AddRef(object->set = shortcut->property_set_storage);
+    IPropertyStorage_AddRef(object->storage = shortcut->property_storage);
+
+    *ret = &object->IPropertyStorage_iface;
+    return S_OK;
+}
 
 /* utility functions */
 
@@ -190,6 +361,7 @@ static ULONG Unknown_Release(InternetShortcut *This)
     {
         CoTaskMemFree(This->url);
         CoTaskMemFree(This->currentFile);
+        IPropertyStorage_Release(This->property_storage);
         IPropertySetStorage_Release(This->property_set_storage);
         free(This);
         unlock_module();
@@ -457,7 +629,6 @@ static HRESULT WINAPI PersistFile_Load(IPersistFile *pFile, LPCOLESTR pszFileNam
     WCHAR *filename = NULL;
     WCHAR *url;
     HRESULT hr;
-    IPropertyStorage *pPropStg;
     WCHAR *iconfile;
     WCHAR *iconindexstring;
 
@@ -473,15 +644,6 @@ static HRESULT WINAPI PersistFile_Load(IPersistFile *pFile, LPCOLESTR pszFileNam
     if (FAILED(hr = get_profile_string(L"InternetShortcut", L"URL", pszFileName, &url)))
     {
         CoTaskMemFree(filename);
-        return hr;
-    }
-
-    hr = IPropertySetStorage_Open(This->property_set_storage, &FMTID_Intshcut,
-                STGM_READWRITE | STGM_SHARE_EXCLUSIVE, &pPropStg);
-    if (FAILED(hr))
-    {
-        CoTaskMemFree(filename);
-        CoTaskMemFree(url);
         return hr;
     }
 
@@ -503,7 +665,7 @@ static HRESULT WINAPI PersistFile_Load(IPersistFile *pFile, LPCOLESTR pszFileNam
         ps.propid = PID_IS_ICONFILE;
         pv.vt = VT_LPWSTR;
         pv.pwszVal = iconfile;
-        hr = IPropertyStorage_WriteMultiple(pPropStg, 1, &ps, &pv, 0);
+        hr = IPropertyStorage_WriteMultiple(This->property_storage, 1, &ps, &pv, 0);
         if (FAILED(hr))
             TRACE("Failed to store the iconfile to our property storage.  hr = 0x%lx\n", hr);
     }
@@ -518,14 +680,13 @@ static HRESULT WINAPI PersistFile_Load(IPersistFile *pFile, LPCOLESTR pszFileNam
         ps.ulKind = PRSPEC_PROPID;
         ps.propid = PID_IS_ICONINDEX;
         pv.vt = VT_I4;
-        pv.iVal = iconindex;
-        hr = IPropertyStorage_WriteMultiple(pPropStg, 1, &ps, &pv, 0);
+        pv.lVal = iconindex;
+        hr = IPropertyStorage_WriteMultiple(This->property_storage, 1, &ps, &pv, 0);
         if (FAILED(hr))
            TRACE("Failed to store the iconindex to our property storage.  hr = 0x%lx\n", hr);
     }
     CoTaskMemFree(iconindexstring);
 
-    IPropertyStorage_Release(pPropStg);
     return hr;
 }
 
@@ -572,7 +733,6 @@ static HRESULT WINAPI PersistFile_Save(IPersistFile *pFile, LPCOLESTR pszFileNam
             static const char str_eol[] = "\r\n";
             DWORD bytesWritten;
             char *iconfile;
-            IPropertyStorage *pPropStgRead;
             PROPSPEC ps[2];
             PROPVARIANT pvread[2];
             ps[0].ulKind = PRSPEC_PROPID;
@@ -586,19 +746,18 @@ static HRESULT WINAPI PersistFile_Save(IPersistFile *pFile, LPCOLESTR pszFileNam
             WriteFile(file, url, lstrlenA(url), &bytesWritten, NULL);
             WriteFile(file, str_eol, ARRAY_SIZE(str_eol) - 1, &bytesWritten, NULL);
 
-            hr = IPropertySetStorage_Open(This->property_set_storage, &FMTID_Intshcut, STGM_READ|STGM_SHARE_EXCLUSIVE, &pPropStgRead);
-            if (SUCCEEDED(hr))
+            hr = IPropertyStorage_ReadMultiple(This->property_storage, 2, ps, pvread);
+            if (hr == S_FALSE)
             {
-                hr = IPropertyStorage_ReadMultiple(pPropStgRead, 2, ps, pvread);
-                if (hr == S_FALSE)
+                /* None of the properties are present, that's ok */
+                hr = S_OK;
+            }
+            else if (SUCCEEDED(hr))
+            {
+                char indexString[50];
+
+                if (pvread[0].vt == VT_LPWSTR)
                 {
-                    /* None of the properties are present, that's ok */
-                    hr = S_OK;
-                    IPropertyStorage_Release(pPropStgRead);
-                }
-                else if (SUCCEEDED(hr))
-                {
-                    char indexString[50];
                     len = WideCharToMultiByte(CP_UTF8, 0, pvread[0].pwszVal, -1, NULL, 0, 0, 0);
                     iconfile = malloc(len);
                     if (iconfile != NULL)
@@ -609,23 +768,21 @@ static HRESULT WINAPI PersistFile_Save(IPersistFile *pFile, LPCOLESTR pszFileNam
                         WriteFile(file, str_eol, lstrlenA(str_eol), &bytesWritten, NULL);
                         free(iconfile);
                     }
+                }
 
-                    sprintf(indexString, "ICONINDEX=%d", pvread[1].iVal);
+                if (pvread[1].vt != VT_EMPTY)
+                {
+                    sprintf(indexString, "ICONINDEX=%ld", pvread[1].vt == VT_I2 ? pvread[1].iVal : pvread[1].lVal);
                     WriteFile(file, indexString, lstrlenA(indexString), &bytesWritten, NULL);
                     WriteFile(file, str_eol, lstrlenA(str_eol), &bytesWritten, NULL);
+                }
 
-                    IPropertyStorage_Release(pPropStgRead);
-                    PropVariantClear(&pvread[0]);
-                    PropVariantClear(&pvread[1]);
-                }
-                else
-                {
-                    TRACE("Unable to read properties.\n");
-                }
+                PropVariantClear(&pvread[0]);
+                PropVariantClear(&pvread[1]);
             }
             else
             {
-               TRACE("Unable to get the IPropertyStorage.\n");
+                TRACE("Unable to read properties.\n");
             }
 
             CloseHandle(file);
@@ -697,6 +854,12 @@ static HRESULT WINAPI PropertySetStorage_Create(
     InternetShortcut *This = impl_from_IPropertySetStorage(iface);
     TRACE("(%s, %p, 0x%lx, 0x%lx, %p)\n", debugstr_guid(rfmtid), pclsid, grfFlags, grfMode, ppprstg);
 
+    if (IsEqualGUID(rfmtid, &FMTID_Intshcut))
+    {
+        *ppprstg = NULL;
+        return E_NOTIMPL;
+    }
+
     return IPropertySetStorage_Create(This->property_set_storage,
                                       rfmtid,
                                       pclsid,
@@ -715,6 +878,9 @@ static HRESULT WINAPI PropertySetStorage_Open(
     InternetShortcut *This = impl_from_IPropertySetStorage(iface);
     TRACE("(%s, 0x%lx, %p)\n", debugstr_guid(rfmtid), grfMode, ppprstg);
 
+    if (IsEqualGUID(rfmtid, &FMTID_Intshcut))
+        return open_property_storage(This, (grfMode & STGM_ACCESS_MASK) == STGM_READ, ppprstg);
+
     /* ole32 doesn't like STGM_WRITE */
     if ((grfMode & STGM_ACCESS_MASK) == STGM_WRITE)
         grfMode = (grfMode & ~STGM_ACCESS_MASK) | STGM_READWRITE;
@@ -731,6 +897,8 @@ static HRESULT WINAPI PropertySetStorage_Delete(IPropertySetStorage *iface, REFF
     InternetShortcut *This = impl_from_IPropertySetStorage(iface);
     TRACE("(%s)\n", debugstr_guid(rfmtid));
 
+    if (IsEqualGUID(rfmtid, &FMTID_Intshcut))
+        return STG_E_ACCESSDENIED;
 
     return IPropertySetStorage_Delete(This->property_set_storage,
                                       rfmtid);
@@ -790,7 +958,6 @@ static InternetShortcut *create_shortcut(void)
     if (newshortcut)
     {
         HRESULT hr;
-        IPropertyStorage *dummy;
 
         newshortcut->IUniformResourceLocatorA_iface.lpVtbl = &uniformResourceLocatorAVtbl;
         newshortcut->IUniformResourceLocatorW_iface.lpVtbl = &uniformResourceLocatorWVtbl;
@@ -806,7 +973,7 @@ static InternetShortcut *create_shortcut(void)
             return NULL;
         }
 
-        hr = IPropertySetStorage_Create(newshortcut->property_set_storage, &FMTID_Intshcut, NULL, PROPSETFLAG_DEFAULT, STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, &dummy);
+        hr = IPropertySetStorage_Create(newshortcut->property_set_storage, &FMTID_Intshcut, NULL, PROPSETFLAG_DEFAULT, STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, &newshortcut->property_storage);
         if (FAILED(hr))
         {
             TRACE("Failed to create the property object needed for the shortcut.\n");
@@ -814,7 +981,6 @@ static InternetShortcut *create_shortcut(void)
             free(newshortcut);
             return NULL;
         }
-        IPropertyStorage_Release(dummy);
     }
 
     return newshortcut;
