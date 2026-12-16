@@ -286,6 +286,7 @@ static void reserve_session_ids(void)
 #define ID_BLOCKS_PER_SERVER 64
 
 static int connect_session0( int nonblock );
+static int session0_absent( int err );
 static ssize_t link_receive( int sock, void *buf, size_t size, int *fd, int *bad );
 static int link_request( int sock, unsigned int type, unsigned int last, const void *desc, data_size_t desc_size,
                          const void *extra, data_size_t extra_size, int fd, struct wex_session0_reply *answer );
@@ -486,22 +487,42 @@ int session0_id_owner( unsigned int id, unsigned int *pid, unsigned long long *s
 }
 
 /* A new block of ids for this server's own processes, or block again after session 0 restarted; 0 when there is
- * none. Session 0 grants its own blocks; a user's server asks session 0. */
-unsigned int session0_new_id_block( unsigned int wanted )
+ * none. Session 0 grants its own blocks; a user's server asks session 0. *why says what a 0 means. */
+enum no_block { BLOCK_REFUSED, BLOCK_NO_ANSWER, BLOCK_SESSION0_GONE };
+
+static unsigned int ask_id_block( unsigned int wanted, enum no_block *why )
 {
     struct wex_session0_reply answer;
     int sock;
 
+    *why = BLOCK_REFUSED;
     if (session0_server) return grant_id_block( getuid(), 0, getpid(), wanted );
     /* non-blocking, as the pipe and channel requests: a session 0 that does not answer within link_request's 2 s
      * costs this request, never the server's loop. A grant whose answer is lost stays counted for this server in
      * session 0's table until the server ends (at most ID_BLOCKS_PER_SERVER) */
-    if (!session0_client || (sock = connect_session0( 1 )) == -1) return 0;
-    if (link_request( sock, WEX_SESSION0_BLOCK, wanted, NULL, 0, NULL, 0, -1, &answer ) ||
-        answer.status || !answer.value || answer.value >= WEX_ID_BLOCK_COUNT || (wanted && answer.value != wanted))
+    if (!session0_client) return 0;
+    if ((sock = connect_session0( 1 )) == -1)
+    {
+        if (session0_absent( errno )) *why = BLOCK_SESSION0_GONE;
+        else if (errno == EAGAIN) *why = BLOCK_NO_ANSWER;  /* its queue of connections is full */
+        return 0;
+    }
+    if (link_request( sock, WEX_SESSION0_BLOCK, wanted, NULL, 0, NULL, 0, -1, &answer ))
+    {
+        answer.value = 0;
+        *why = BLOCK_NO_ANSWER;
+    }
+    else if (answer.status || !answer.value || answer.value >= WEX_ID_BLOCK_COUNT || (wanted && answer.value != wanted))
         answer.value = 0;
     close( sock );
     return answer.value;
+}
+
+unsigned int session0_new_id_block( unsigned int wanted )
+{
+    enum no_block why;
+
+    return ask_id_block( wanted, &why );
 }
 
 static void init_link( struct session0_socket *link )
@@ -714,6 +735,13 @@ static uid_t session0_peer_uid = (uid_t)-1;
 static gid_t session0_peer_gid = (gid_t)-1;
 static pid_t session0_peer_pid;  /* session 0's Unix pid, from the last link's SO_PEERCRED */
 
+/* connect_session0 failed with ERR because session 0 is not there: no socket, one that nobody serves, or one just
+ * bound that session 0 has not opened to the users yet (EACCES; another account's socket is EPERM) */
+static int session0_absent( int err )
+{
+    return err == ENOENT || err == ECONNREFUSED || err == EACCES;
+}
+
 /* a link to session 0, after checking that the configured account serves the socket; -1 if not */
 static int connect_session0( int nonblock )
 {
@@ -730,7 +758,10 @@ static int connect_session0( int nonblock )
         return -1;
     if (connect( sock, (struct sockaddr *)&addr, sizeof(addr) ) == -1)
     {
+        int err = errno;
+
         close( sock );
+        errno = err;
         return -1;
     }
     if (getsockopt( sock, SOL_SOCKET, SO_PEERCRED, &cred, &len ) || cred.uid != session0_peer_uid ||
@@ -739,7 +770,7 @@ static int connect_session0( int nonblock )
         if (!refused_logged++)
             fprintf( stderr, "wineserver: %s is not served by session 0's account; not used\n", session0_path );
         close( sock );
-        errno = EACCES;
+        errno = EPERM;
         return -1;
     }
     session0_peer_pid = cred.pid;  /* X0: the epoch session 0 claims in its HELLO must be this process's */
@@ -948,6 +979,33 @@ static int open_session_link( int sock )
     return 1;
 }
 
+/* B291: how long a new server waits for session 0, in ms: while it is busy (B26: one thread, and writing a user's
+ * policy or hive can take seconds) and, for a server the launcher started, while it is stopped or starting again. Only
+ * a session 0 that is not there is waited for: an answer, or a socket of another account, is final at once. */
+#define SESSION0_STARTUP_WAIT 30000
+
+static unsigned int startup_wait_left = SESSION0_STARTUP_WAIT;  /* for the next answer to a new registration */
+static int registration_unanswered;  /* the last registration found no session 0, or lost it before an answer */
+
+static unsigned long long monotonic_ms(void)
+{
+    struct timespec ts;
+
+    clock_gettime( CLOCK_MONOTONIC, &ts );
+    return ts.tv_sec * 1000ull + ts.tv_nsec / 1000000;
+}
+
+/* a pause before the next try, 50 ms at first and up to half a second; 0 when the time is over */
+static int startup_pause( unsigned long long deadline, unsigned int *delay )
+{
+    unsigned long long now = monotonic_ms();
+
+    if (now >= deadline) return 0;
+    poll( NULL, 0, min( *delay, deadline - now ));
+    *delay = min( *delay * 2, 500 );
+    return 1;
+}
+
 /* T6.1: the session id of this server's logon from session 0 (wanted 0), or this server's own id again after
  * session 0 restarted; T6.2: the link stays as the session link. 1 when linked; -1 when session 0 came back with
  * another elevation policy than the one this server took at its registration (B84: the session must end) */
@@ -957,17 +1015,29 @@ static int request_session_id( unsigned int wanted )
     struct wex_session0_reply answer;
     struct pollfd pfd;
     unsigned int enforced;
-    int sock;
+    int sock, ret;
 
-    if ((sock = connect_session0( 0 )) == -1) return 0;
+    registration_unanswered = 0;
+    if ((sock = connect_session0( 0 )) == -1)
+    {
+        registration_unanswered = session0_absent( errno );
+        return 0;
+    }
     pfd.fd = sock;
     pfd.events = POLLIN;
     /* a new server waits for session 0 as long as a logon may take (B26: session 0 is one thread, and writing a
      * user's policy or hive can keep it busy for seconds); linking again runs in the server's own loop, so it
      * waits briefly and tries again later */
-    if (send( sock, &hdr, sizeof(hdr), MSG_NOSIGNAL ) == sizeof(hdr) &&
-        poll( &pfd, 1, wanted ? 2000 : 30000 ) == 1 &&
-        recv( sock, &answer, sizeof(answer), 0 ) == sizeof(answer) && answer.magic == WEX_SESSION0_MAGIC &&
+    send( sock, &hdr, sizeof(hdr), MSG_NOSIGNAL );
+    if ((ret = poll( &pfd, 1, wanted ? 2000 : startup_wait_left )) == 1)
+    {
+        /* a refusal may be there although session 0 closed the link before it read the request: the send then failed, or
+         * the first read gives the reset and the next one the answer */
+        if ((ret = recv( sock, &answer, sizeof(answer), 0 )) < 0 && errno == ECONNRESET)
+            ret = recv( sock, &answer, sizeof(answer), MSG_DONTWAIT );
+        if (ret <= 0) registration_unanswered = 1;  /* session 0 ended before it answered */
+    }
+    if (ret == sizeof(answer) && answer.magic == WEX_SESSION0_MAGIC &&
         !answer.status && answer.value && (!wanted || answer.value == wanted))
     {
         /* B84, B115: the policy is exactly 0 or WEX_SESSION0_ELEVATION_ENFORCED; any other bit is not a registration */
@@ -1053,20 +1123,34 @@ void session0_init( int server_mode )
      * (an id it made up could be another session's); a development server keeps 1 */
     if (session0_client)
     {
-        unsigned int block;
+        unsigned long long deadline = monotonic_ms() + SESSION0_STARTUP_WAIT;
+        unsigned int block, delay = 50;
+        int linked, waiting = 0;
 
-        if (!request_session_id( 0 ))
+        while (!(linked = request_session_id( 0 )) && registration_unanswered && sysrun_active &&
+               startup_pause( deadline, &delay ))
+        {
+            unsigned long long now = monotonic_ms();
+
+            if (!waiting++) fprintf( stderr, "wineserver: waiting for session 0 at %s\n", session0_path );
+            startup_wait_left = now < deadline ? deadline - now : 0;
+        }
+        if (!linked)
         {
             if (sysrun_active) fatal_error( "session 0 at %s did not register this session\n", session0_path );
         }
         /* R6: the ids of this server's processes and threads come from blocks that session 0 leases to it, so they
-         * never name another server's. Session 0 may be busy for seconds at a logon (B26): a few tries. A development
-         * server without one keeps the stock numbering, and says so */
+         * never name another server's. Session 0 may be busy for seconds at a logon (B26): tries for as long as the
+         * registration may take. When the session 0 that registered this server has ended, more tries cannot help: the
+         * next one has no link of this server, so it gives it no block. A development server without one keeps the
+         * stock numbering, and says so */
         else
         {
-            unsigned int i;
+            enum no_block why;
 
-            for (i = 0, block = 0; i < 15 && !block; i++) block = session0_new_id_block( 0 );
+            deadline = monotonic_ms() + SESSION0_STARTUP_WAIT;
+            delay = 50;
+            while (!(block = ask_id_block( 0, &why )) && why == BLOCK_NO_ANSWER && startup_pause( deadline, &delay )) ;
             if (!block || !ptid_add_block( block ))
             {
                 if (sysrun_active) fatal_error( "session 0 at %s gave this session no block of ids\n", session0_path );
