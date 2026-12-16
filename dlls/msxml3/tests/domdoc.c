@@ -2268,10 +2268,10 @@ static void test_persiststream(void)
 
     istream = SHCreateMemStream((const BYTE*)"", 0);
     hr = IPersistStreamInit_Load(streaminit, istream);
-    todo_wine ok(hr == XML_E_MISSINGROOT, "Unexpected hr %#lx.\n", hr);
+    ok(hr == XML_E_MISSINGROOT, "Unexpected hr %#lx.\n", hr);
     ok(FAILED(hr), "got success\n");
     IStream_Release(istream);
-    EXPECT_PARSE_ERROR(doc, XML_E_MISSINGROOT, TRUE);
+    EXPECT_PARSE_ERROR(doc, XML_E_MISSINGROOT, FALSE);
 
     IPersistStreamInit_Release(streaminit);
     IXMLDOMDocument_Release(doc);
@@ -11917,9 +11917,9 @@ static void test_load(void)
     V_UNKNOWN(&src) = (IUnknown*)stream;
     b = VARIANT_TRUE;
     hr = IXMLDOMDocument_load(doc, src, &b);
-    todo_wine ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
+    ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
     ok(b == VARIANT_FALSE, "got %d\n", b);
-    EXPECT_PARSE_ERROR(doc, XML_E_INVALIDATROOTLEVEL, TRUE);
+    EXPECT_PARSE_ERROR(doc, XML_E_INVALIDATROOTLEVEL, FALSE);
     VariantClear(&src);
 
     /* test istream with valid xml */

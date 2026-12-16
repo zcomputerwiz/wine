@@ -298,8 +298,8 @@ static HRESULT domdoc_load_from_stream(domdoc *doc, ISequentialStream *stream)
 
     if (!node)
     {
-        ERR("Failed to parse xml\n");
-        return E_FAIL;
+        WARN("Failed to parse xml, hr %#lx.\n", hr);
+        return FAILED(hr) ? hr : E_FAIL;
     }
 
     attach_doc_node(doc, node);
@@ -1265,7 +1265,6 @@ static HRESULT WINAPI domdoc_load(IXMLDOMDocument3 *iface, VARIANT source, VARIA
                 }
                 else
                 {
-                    doc->error = E_FAIL;
                     TRACE("failed to parse document\n");
                 }
 
@@ -1287,7 +1286,7 @@ static HRESULT WINAPI domdoc_load(IXMLDOMDocument3 *iface, VARIANT source, VARIA
             if (SUCCEEDED(hr))
                 *result = VARIANT_TRUE;
             ISequentialStream_Release(stream);
-            return hr;
+            return hr == S_OK ? S_OK : S_FALSE;
         }
         else if (IUnknown_QueryInterface(V_UNKNOWN(&source), &IID_IPersistStream, (void **)&unk) == S_OK)
         {

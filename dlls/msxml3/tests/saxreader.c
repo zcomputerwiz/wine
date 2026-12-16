@@ -6485,6 +6485,132 @@ static void test_mxwriter_interfaces(void)
     IMXWriter_Release(writer);
 }
 
+static void test_content_after_root(void)
+{
+    static const GUID clsid_saxreader60 = {0x88d96a0c,0xf192,0x11d4,{0xa6,0x5f,0x00,0x40,0x96,0x32,0x51,0xe5}};
+    static const struct
+    {
+        const GUID *document, *reader;
+    }
+    classes[] =
+    {
+        { &CLSID_DOMDocument30, &CLSID_SAXXMLReader30 },
+        { &CLSID_DOMDocument60, &clsid_saxreader60 },
+    };
+    static const struct
+    {
+        const char *xml;
+        HRESULT hr, sax60_hr;
+    }
+    tests[] =
+    {
+        { "<a/>", S_OK, S_OK },
+        { "<a/> \r\n", S_OK, S_OK },
+        { "<a/><!-- c -->", S_OK, S_OK },
+        { "<a/><?p d?>", S_OK, S_OK },
+        { "<a/>text", 0xc00ce556, 0xc00cee2d },
+        { "<a/><b/>", 0xc00ce555, 0xc00cee3a },
+        { "<a/></a>", 0xc00ce552, 0xc00cee3a },
+        { "<a/><![CDATA[x]]>", 0xc00ce556, 0xc00cee3a },
+        { "<a/>&#32;", 0xc00ce556, 0xc00cee3a },
+        { "<a/>x<!-- c -->", 0xc00ce556, 0xc00cee2d },
+    };
+    IPersistStreamInit *persist;
+    IXMLDOMParseError *error;
+    IXMLDOMDocument *doc;
+    ISAXXMLReader *reader;
+    VARIANT_BOOL loaded;
+    unsigned int i, j;
+    IStream *stream;
+    VARIANT var;
+    LONG code;
+    HRESULT hr;
+    BSTR str;
+
+    for (i = 0; i < ARRAY_SIZE(classes); ++i)
+    {
+        hr = CoCreateInstance(classes[i].document, NULL, CLSCTX_INPROC_SERVER, &IID_IXMLDOMDocument, (void **)&doc);
+        if (FAILED(hr))
+        {
+            win_skip("No document class %u.\n", i);
+            continue;
+        }
+        hr = CoCreateInstance(classes[i].reader, NULL, CLSCTX_INPROC_SERVER, &IID_ISAXXMLReader, (void **)&reader);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+        hr = IXMLDOMDocument_put_async(doc, VARIANT_FALSE);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+        for (j = 0; j < ARRAY_SIZE(tests); ++j)
+        {
+            HRESULT sax_hr = i ? tests[j].sax60_hr : tests[j].hr;
+
+            winetest_push_context("class %u, %s", i, debugstr_a(tests[j].xml));
+
+            str = SysAllocStringLen(NULL, strlen(tests[j].xml));
+            MultiByteToWideChar(CP_ACP, 0, tests[j].xml, -1, str, strlen(tests[j].xml) + 1);
+
+            loaded = 0xdead;
+            hr = IXMLDOMDocument_loadXML(doc, str, &loaded);
+            ok(hr == (tests[j].hr ? S_FALSE : S_OK), "Unexpected hr %#lx.\n", hr);
+            ok(loaded == (tests[j].hr ? VARIANT_FALSE : VARIANT_TRUE), "Unexpected result %#x.\n", loaded);
+            hr = IXMLDOMDocument_get_parseError(doc, &error);
+            ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+            IXMLDOMParseError_get_errorCode(error, &code);
+            ok(code == tests[j].hr, "Unexpected error %#lx.\n", code);
+            IXMLDOMParseError_Release(error);
+
+            stream = create_test_stream(tests[j].xml, -1);
+            V_VT(&var) = VT_UNKNOWN;
+            V_UNKNOWN(&var) = (IUnknown *)stream;
+            loaded = 0xdead;
+            hr = IXMLDOMDocument_load(doc, var, &loaded);
+            ok(hr == (tests[j].hr ? S_FALSE : S_OK), "Unexpected hr %#lx.\n", hr);
+            ok(loaded == (tests[j].hr ? VARIANT_FALSE : VARIANT_TRUE), "Unexpected result %#x.\n", loaded);
+            hr = IXMLDOMDocument_get_parseError(doc, &error);
+            ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+            IXMLDOMParseError_get_errorCode(error, &code);
+            ok(code == tests[j].hr, "Unexpected error %#lx.\n", code);
+            IXMLDOMParseError_Release(error);
+            VariantClear(&var);
+
+            V_VT(&var) = VT_ARRAY | VT_UI1;
+            V_ARRAY(&var) = SafeArrayCreateVector(VT_UI1, 0, strlen(tests[j].xml));
+            memcpy(V_ARRAY(&var)->pvData, tests[j].xml, strlen(tests[j].xml));
+            loaded = 0xdead;
+            hr = IXMLDOMDocument_load(doc, var, &loaded);
+            ok(hr == (tests[j].hr ? S_FALSE : S_OK), "Unexpected hr %#lx.\n", hr);
+            ok(loaded == (tests[j].hr ? VARIANT_FALSE : VARIANT_TRUE), "Unexpected result %#x.\n", loaded);
+            hr = IXMLDOMDocument_get_parseError(doc, &error);
+            ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+            IXMLDOMParseError_get_errorCode(error, &code);
+            ok(code == tests[j].hr, "Unexpected error %#lx.\n", code);
+            IXMLDOMParseError_Release(error);
+            VariantClear(&var);
+
+            hr = IXMLDOMDocument_QueryInterface(doc, &IID_IPersistStreamInit, (void **)&persist);
+            ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+            stream = create_test_stream(tests[j].xml, -1);
+            hr = IPersistStreamInit_Load(persist, stream);
+            ok(hr == tests[j].hr, "Unexpected hr %#lx.\n", hr);
+            IStream_Release(stream);
+            IPersistStreamInit_Release(persist);
+
+            V_VT(&var) = VT_BSTR;
+            V_BSTR(&var) = str;
+            hr = ISAXXMLReader_parse(reader, var);
+            ok(FAILED(hr) == FAILED(sax_hr), "Unexpected hr %#lx.\n", hr);
+            todo_wine_if(sax_hr != tests[j].hr)
+            ok(hr == sax_hr, "Unexpected hr %#lx.\n", hr);
+            VariantClear(&var);
+
+            winetest_pop_context();
+        }
+
+        ISAXXMLReader_Release(reader);
+        IXMLDOMDocument_Release(doc);
+    }
+}
+
 START_TEST(saxreader)
 {
     ISAXXMLReader *reader;
@@ -6523,6 +6649,7 @@ START_TEST(saxreader)
     test_saxreader_dtd();
     test_saxreader_parse_input();
     test_saxreader_max_element_depth();
+    test_content_after_root();
 
     /* MXXMLWriter tests */
     get_class_support_data(mxwriter_support_data, &IID_IMXWriter);
