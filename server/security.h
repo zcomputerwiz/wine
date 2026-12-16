@@ -178,6 +178,7 @@ extern const struct sid *security_unix_uid_to_sid( uid_t uid );
 extern void security_init_server_user(void);
 extern const struct sid *security_server_user_sid(void);
 extern int check_object_access( struct token *token, struct object *obj, unsigned int *access );
+extern unsigned int token_implicit_owner_rights( struct token *token );
 extern struct security_descriptor *make_proxy_sd( unsigned int granted );
 extern struct security_descriptor *make_pipe_default_sd( struct token *token );
 extern int proxy_set_sd( struct object *obj, const struct security_descriptor *sd, unsigned int set_info );

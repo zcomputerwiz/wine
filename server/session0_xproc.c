@@ -303,6 +303,11 @@ static unsigned int xproc_dup( struct object *obj, unsigned int granted, const s
         release_object( src );
         return STATUS_NOT_SUPPORTED;
     }
+    if (file_owner_limit( src ))  /* B300: the object session 0 makes would not carry the limit */
+    {
+        release_object( src );
+        return STATUS_NOT_SUPPORTED;
+    }
     fd = get_obj_fd( src );
     release_object( src );
     if (!fd) return STATUS_OBJECT_TYPE_MISMATCH;

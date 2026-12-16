@@ -2083,6 +2083,13 @@ DECL_HANDLER(create_mapping)
             if (params.root) release_object( params.root );
             return;
         }
+        if (file_owner_limit( (struct object *)file ))  /* B300: the request may have asked for no right on the file */
+        {
+            set_error( STATUS_ACCESS_DENIED );
+            release_object( file );
+            if (params.root) release_object( params.root );
+            return;
+        }
         data.fd = get_obj_fd( (struct object *)file );
     }
 

@@ -154,6 +154,7 @@ struct fd
     unsigned int         access;      /* file access (FILE_READ_DATA etc.) */
     unsigned int         options;     /* file options (FILE_DELETE_ON_CLOSE, FILE_SYNCHRONOUS...) */
     unsigned int         sharing;     /* file sharing mode */
+    unsigned int         owner_limit; /* B300: opened for the owner's rights only: these */
     char                *unix_name;   /* unix file name */
     WCHAR               *nt_name;     /* NT file name */
     data_size_t          nt_namelen;  /* length of NT file name */
@@ -1731,6 +1732,7 @@ static struct fd *alloc_fd_object(void)
     fd->access     = 0;
     fd->options    = 0;
     fd->sharing    = 0;
+    fd->owner_limit = 0;
     fd->unix_fd    = -1;
     fd->unix_name  = NULL;
     fd->nt_name    = NULL;
@@ -1777,6 +1779,7 @@ struct fd *alloc_pseudo_fd( const struct fd_ops *fd_user_ops, struct object *use
     fd->access     = 0;
     fd->options    = options;
     fd->sharing    = 0;
+    fd->owner_limit = 0;
     fd->unix_name  = NULL;
     fd->nt_name    = NULL;
     fd->nt_namelen = 0;
@@ -1815,6 +1818,7 @@ struct fd *dup_fd_object( struct fd *orig, unsigned int access, unsigned int sha
 
     fd->options    = options;
     fd->cacheable  = orig->cacheable;
+    fd->owner_limit = orig->owner_limit;
 
     if (orig->unix_name)
     {
@@ -1955,6 +1959,66 @@ static int open_file_or_dir( const char *name, unsigned int access, int flags, m
 
 static int dir_is_readonly( int unix_fd );
 
+/* WineExplorer B300 (docs/OWNER_RIGHTS_FILES.md): the owner of a file may always read and set its descriptor, as on
+ * Windows, but the Unix mode made from an empty or deny-all DACL does not even let it open the file. After such a failed
+ * open, one for nothing but those rights gets an O_PATH descriptor: it needs no permission on the file, changes nothing
+ * and can neither read nor write data. *limit is what the object, and so every handle to it, is limited to: the rights
+ * asked for, because on Windows a duplicate of a file handle never gets more, not even what its owner could open the file
+ * for. Returns -1 with the first open's EACCES when this route does not apply. */
+static int open_for_owner( const char *name, unsigned int access, unsigned int disposition, unsigned int *limit )
+{
+#if defined(O_PATH) && defined(__linux__)
+    /* local file systems on which /proc/self/fd/N stays with the opened inode. 9p (DrvFs) was measured not to; FUSE,
+     * CIFS and the like may not either */
+    static const unsigned int file_systems[] =
+    {
+        0xef53,      /* ext2, ext3, ext4 */
+        0x9123683e,  /* btrfs */
+        0x58465342,  /* XFS */
+        0xf2f52010,  /* F2FS */
+        0x01021994,  /* tmpfs */
+        0x794c7630,  /* overlayfs */
+        0x2fc12fc1,  /* ZFS */
+        0xca451a4e,  /* bcachefs */
+    };
+    const unsigned int named = access & ~MAXIMUM_ALLOWED;
+    unsigned int rights;
+    struct stat st, st_path;
+    struct statfs fs;
+    char path[32];
+    unsigned int i;
+    int fd;
+
+    if (disposition != FILE_OPEN && disposition != FILE_OPEN_IF) goto failed;
+    if (!access || (named & ~(READ_CONTROL | WRITE_DAC))) goto failed;
+    if ((fd = sysrun_open( name, O_PATH, 0 )) == -1) goto failed;
+    if (fstat( fd, &st ) || st.st_uid != getuid() || (!S_ISREG( st.st_mode ) && !S_ISDIR( st.st_mode ))) goto close;
+    if (fstatfs( fd, &fs )) goto close;
+    for (i = 0; i < ARRAY_SIZE(file_systems); i++) if (file_systems[i] == (unsigned int)fs.f_type) break;
+    if (i == ARRAY_SIZE(file_systems)) goto close;
+    /* without /proc the descriptor could be neither read nor set later */
+    if (!path_fd_name( fd, path ) || stat( path, &st_path ) ||
+        st_path.st_dev != st.st_dev || st_path.st_ino != st.st_ino) goto close;
+
+    rights = file_owner_rights( fd, &st );
+    if (rights && !(named & ~rights))
+    {
+        *limit = (access & MAXIMUM_ALLOWED) ? rights : named;
+        return fd;
+    }
+close:
+    close( fd );
+failed:
+#endif
+    errno = EACCES;
+    return -1;
+}
+
+unsigned int fd_owner_limit( struct fd *fd )
+{
+    return fd->owner_limit;
+}
+
 /* open() wrapper that returns a struct fd with no fd user set */
 struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_name,
                     mode_t *mode, unsigned int access, unsigned int sharing,
@@ -2061,6 +2125,12 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
             else errno = EACCES;
             free( link_path );
         }
+    }
+
+    if (fd->unix_fd == -1 && errno == EACCES)
+    {
+        fd->unix_fd = open_for_owner( name, access, disposition, &fd->owner_limit );
+        if (fd->owner_limit && (access & MAXIMUM_ALLOWED)) access = fd->owner_limit;
     }
 
     if (fd->unix_fd == -1)
@@ -2924,6 +2994,18 @@ static struct fd *get_handle_fd_obj( struct process *process, obj_handle_t handl
     return fd;
 }
 
+/* WineExplorer B300: the same for a request that does something without asking for a right on the handle: refused on a file
+ * opened for its owner's rights only */
+static struct fd *get_unlimited_fd_obj( struct process *process, obj_handle_t handle, unsigned int access )
+{
+    struct fd *fd = get_handle_fd_obj( process, handle, access );
+
+    if (!fd || !fd->owner_limit) return fd;
+    set_error( STATUS_ACCESS_DENIED );
+    release_object( fd );
+    return NULL;
+}
+
 /* set disposition for the fd */
 static void set_fd_disposition( struct fd *fd, unsigned int flags )
 {
@@ -3158,7 +3240,7 @@ void fd_copy_completion( struct fd *src, struct fd *dst )
 /* flush a file buffers */
 DECL_HANDLER(flush)
 {
-    struct fd *fd = get_handle_fd_obj( current->process, req->async.handle, 0 );
+    struct fd *fd = get_unlimited_fd_obj( current->process, req->async.handle, 0 );
     struct async *async;
 
     if (!fd) return;
@@ -3198,7 +3280,7 @@ static unsigned int get_set_info_class_access( unsigned int class )
 /* set file info */
 DECL_HANDLER(set_file_info)
 {
-    struct fd *fd = get_handle_fd_obj( current->process, req->handle, get_set_info_class_access( req->info_class ));
+    struct fd *fd = get_unlimited_fd_obj( current->process, req->handle, get_set_info_class_access( req->info_class ));
     struct async *async;
 
     if (!fd) return;
@@ -3360,7 +3442,7 @@ DECL_HANDLER(write)
 DECL_HANDLER(ioctl)
 {
     unsigned int access = (req->code >> 14) & (FILE_READ_DATA|FILE_WRITE_DATA);
-    struct fd *fd = get_handle_fd_obj( current->process, req->async.handle, access );
+    struct fd *fd = get_unlimited_fd_obj( current->process, req->async.handle, access );
     struct async *async;
 
     if (!fd) return;
@@ -3473,7 +3555,7 @@ DECL_HANDLER(set_fd_name_info)
         if (!root_fd) return;
     }
 
-    if ((fd = get_handle_fd_obj( current->process, req->handle, 0 )))
+    if ((fd = get_unlimited_fd_obj( current->process, req->handle, 0 )))
     {
         set_fd_name( fd, root_fd, (const char *)get_req_data() + req->namelen,
                      get_req_data_size() - req->namelen, nt_name, req->link, req->flags );

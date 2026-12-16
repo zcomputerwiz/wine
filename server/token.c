@@ -35,6 +35,7 @@
 #include "windef.h"
 #include "winternl.h"
 
+#include "file.h"
 #include "handle.h"
 #include "thread.h"
 #include "process.h"
@@ -2385,11 +2386,23 @@ int proxy_set_sd( struct object *obj, const struct security_descriptor *sd, unsi
     return 0;
 }
 
+/* WineExplorer B300: the most a file's owner may get where the Unix mode gives it nothing, for this token. A file has no
+ * integrity label here, so Windows' default one (Medium, no write up) is applied: measured, a Low owner gets
+ * READ_CONTROL only. An AppContainer gets nothing (not measured). */
+unsigned int token_implicit_owner_rights( struct token *token )
+{
+    if (token->app_container) return 0;
+    /* whether or not elevation is enforced: this only ever adds rights to an open that has already failed */
+    if (!token->primary && token->impersonation_level < SecurityImpersonation) return 0;
+    if (token->integrity_rid < SECURITY_MANDATORY_MEDIUM_RID) return READ_CONTROL;
+    return READ_CONTROL | WRITE_DAC;
+}
+
 int check_object_access(struct token *token, struct object *obj, unsigned int *access)
 {
     struct generic_map mapping;
     struct security_descriptor *sd;
-    unsigned int status, pipe_instance = 0;
+    unsigned int status, limit, pipe_instance = 0;
     int res;
 
     if (!token)
@@ -2401,6 +2414,18 @@ int check_object_access(struct token *token, struct object *obj, unsigned int *a
     {
         set_error( object_is_registry_key( obj ) ? STATUS_ACCESS_DENIED : STATUS_BAD_IMPERSONATION_LEVEL );
         return FALSE;
+    }
+
+    /* WineExplorer B300: a file opened for its owner's rights only never gives more than it was opened with, to any
+     * handle: the first one, a duplicate or a reopened one. Before the descriptor, which a file may not have yet */
+    if ((limit = file_owner_limit( obj )) || (limit = dir_owner_limit( obj )))
+    {
+        if (*access & ~(limit | MAXIMUM_ALLOWED))
+        {
+            set_error( STATUS_ACCESS_DENIED );
+            return FALSE;
+        }
+        if (*access & MAXIMUM_ALLOWED) *access = limit;
     }
 
     mapping.all = map_obj_access( obj, GENERIC_ALL );
