@@ -47,6 +47,9 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef HAVE_SYS_XATTR_H
+# include <sys/xattr.h>
+#endif
 
 #include "ntstatus.h"
 #include "windef.h"
@@ -312,19 +315,48 @@ static void fill_header( struct stored_sd_header *hdr, const struct stat *st, da
     hdr->sd_len = len;
 }
 
+/* whether the file has the attribute; the names can be listed whatever the mode is */
+static int has_stored_sd( int unix_fd )
+{
+#ifdef HAVE_SYS_XATTR_H
+    char names[1024], *p;
+    ssize_t len = flistxattr( unix_fd, names, sizeof(names) );
+
+    if (len == -1) return errno == ERANGE;  /* a long list: let the read find out */
+    for (p = names; p < names + len; p += strlen( p ) + 1) if (!strcmp( p, STORED_SD_XATTR )) return 1;
+#endif
+    return 0;
+}
+
 static struct security_descriptor *last_read;  /* the descriptor returned by the last stored_sd_get */
+
+static const struct security_descriptor *read_stored_sd( int unix_fd, const struct stat *st );
 
 /* the stored descriptor of an open file, if there is a valid one; valid until the next call */
 const struct security_descriptor *stored_sd_get( int unix_fd, const struct stat *st )
+{
+    const struct security_descriptor *ret;
+    mode_t mode = st->st_mode & 07777;
+    int lent;
+
+    free( last_read );
+    last_read = NULL;
+    if (unix_fd == -1 || !stored_sd_applies( st )) return NULL;
+
+    /* B292: Linux lets even the owner read a user attribute only with the owner's read bit. A file of session 0 that
+     * has a stored descriptor and not that bit (an empty DACL) gets it for the read. */
+    lent = !(mode & S_IRUSR) && has_stored_sd( unix_fd ) && !sysrun_fchmod( unix_fd, mode | S_IRUSR );
+    ret = read_stored_sd( unix_fd, st );
+    if (lent && sysrun_fchmod( unix_fd, mode ) == -1) stored_sd_warn( "the mode cannot be set back", st );
+    return ret;
+}
+
+static const struct security_descriptor *read_stored_sd( int unix_fd, const struct stat *st )
 {
     struct stored_sd_header hdr, expect;
     unsigned char mac[32], *blob;
     struct security_descriptor *sd;
     int len;
-
-    free( last_read );
-    last_read = NULL;
-    if (unix_fd == -1 || !stored_sd_applies( st )) return NULL;
 
     len = xattr_fget( unix_fd, STORED_SD_XATTR, NULL, 0 );  /* the size; usually ENODATA, one call */
     if (len < 0)
