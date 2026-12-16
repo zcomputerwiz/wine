@@ -379,8 +379,10 @@ static int acl_is_valid( const struct acl *acl, data_size_t size )
     const struct ace *ace;
 
     if (size < sizeof(*acl)) return FALSE;
+    /* the ACL's own size is what copies of it are made with: it must hold all its ACEs, and fit in the data */
+    if (acl->size < sizeof(*acl) || acl->size > size) return FALSE;
 
-    size = min(size, MAX_ACL_LEN);
+    size = min(acl->size, MAX_ACL_LEN);
     size -= sizeof(*acl);
 
     for (i = 0, ace = ace_first( acl ); i < acl->count; i++, ace = ace_next( ace ))
