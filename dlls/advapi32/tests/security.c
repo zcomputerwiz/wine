@@ -28,6 +28,7 @@
 #include "winbase.h"
 #include "winerror.h"
 #include "winternl.h"
+#include "winioctl.h"
 #include "aclapi.h"
 #include "winnt.h"
 #include "sddl.h"
@@ -50,6 +51,10 @@
 
 #ifndef SEMAPHORE_QUERY_STATE
 #define SEMAPHORE_QUERY_STATE 0x0001
+#endif
+
+#ifndef PROTECTED_DACL_SECURITY_INFORMATION
+#define PROTECTED_DACL_SECURITY_INFORMATION 0x80000000
 #endif
 
 #ifndef UNPROTECTED_DACL_SECURITY_INFORMATION
@@ -3898,6 +3903,295 @@ done:
     free(user);
     bret = RemoveDirectoryA(tmpdir);
     ok(bret == TRUE, "RemoveDirectoryA should always succeed\n");
+}
+
+static NTSTATUS open_for_rights( const WCHAR *path, HANDLE root, ACCESS_MASK access, HANDLE *handle )
+{
+    UNICODE_STRING name = { 0 };
+    OBJECT_ATTRIBUTES attr;
+    IO_STATUS_BLOCK io;
+    NTSTATUS status;
+
+    if (path) RtlDosPathNameToNtPathName_U( path, &name, NULL, NULL );
+    InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, root, NULL );
+    *handle = 0;
+    status = NtOpenFile( handle, access, &attr, &io, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         FILE_OPEN_FOR_BACKUP_INTENT );
+    if (path) RtlFreeUnicodeString( &name );
+    return status;
+}
+
+static ACCESS_MASK granted_access( HANDLE handle )
+{
+    OBJECT_BASIC_INFORMATION info = { 0 };
+    NTSTATUS status = NtQueryObject( handle, ObjectBasicInformation, &info, sizeof(info), NULL );
+
+    ok( !status, "NtQueryObject failed %#lx\n", status );
+    return info.GrantedAccess;
+}
+
+/* replaces the DACL of a file through a handle with WRITE_DAC; protected, so that nothing is inherited */
+static DWORD set_file_dacl( WCHAR *path, ACL *acl )
+{
+    return SetNamedSecurityInfoW( path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                                  NULL, NULL, acl, NULL );
+}
+
+/* the owner of a file may read and set its descriptor whatever the DACL says, and nothing else */
+static void test_file_owner_rights(void)
+{
+    static const struct { ACCESS_MASK access; BOOL allowed; } opens[] =
+    {
+        { READ_CONTROL, TRUE },
+        { WRITE_DAC, TRUE },
+        { READ_CONTROL | WRITE_DAC, TRUE },
+        { READ_CONTROL | SYNCHRONIZE, FALSE },
+        { WRITE_DAC | SYNCHRONIZE, FALSE },
+        { READ_CONTROL | WRITE_OWNER, FALSE },
+        { READ_CONTROL | FILE_READ_DATA, FALSE },
+        { WRITE_DAC | FILE_WRITE_DATA, FALSE },
+        { READ_CONTROL | FILE_READ_ATTRIBUTES, TRUE },  /* this one and DELETE come from the parent directory */
+        { READ_CONTROL | DELETE, TRUE },
+        { FILE_READ_DATA, FALSE },
+        { 0, FALSE },
+    };
+    static const DWORD levels[] = { SecurityIdentification, SecurityImpersonation };
+    char acl_buf[256], owner_rights[SECURITY_MAX_SID_SIZE], low_sid[SECURITY_MAX_SID_SIZE], info_buf[600], user_buf[256];
+    SECURITY_DESCRIPTOR dacl_sd;
+    BOOL local_system;
+    WCHAR dir[MAX_PATH], path[MAX_PATH], other[MAX_PATH];
+    ACL empty_acl, *acl = (ACL *)acl_buf;
+    FILE_RENAME_INFORMATION *rename = (FILE_RENAME_INFORMATION *)info_buf;
+    FILE_LINK_INFORMATION *link = (FILE_LINK_INFORMATION *)info_buf;
+    /* a REPARSE_GUID_DATA_BUFFER: the tag, 4 bytes of data, the GUID and the data */
+    DWORD reparse[] = { 0x2a, 4, 0x12345678, 0, 0, 0, 0 };
+    TOKEN_MANDATORY_LABEL label;
+    HANDLE handle, handle2, process_token, token;
+    PSECURITY_DESCRIPTOR sd;
+    UNICODE_STRING nt_name;
+    IO_STATUS_BLOCK io;
+    NTSTATUS status;
+    ACCESS_MASK access;
+    DWORD i, kind, size, err;
+    BOOL ret;
+
+    GetTempPathW( ARRAY_SIZE(dir), dir );
+    lstrcatW( dir, L"wine_owner_rights" );
+    ret = CreateDirectoryW( dir, NULL );
+    ok( ret, "CreateDirectoryW error %lu\n", GetLastError() );
+    InitializeAcl( &empty_acl, sizeof(empty_acl), ACL_REVISION );
+    ret = OpenProcessToken( GetCurrentProcess(), TOKEN_ALL_ACCESS, &process_token );
+    ok( ret, "OpenProcessToken error %lu\n", GetLastError() );
+    ret = GetTokenInformation( process_token, TokenUser, user_buf, sizeof(user_buf), &size );
+    ok( ret, "TokenUser error %lu\n", GetLastError() );
+    local_system = IsWellKnownSid( ((TOKEN_USER *)user_buf)->User.Sid, WinLocalSystemSid );
+
+    for (kind = 0; kind < 2; kind++)  /* a file, then a directory */
+    {
+        winetest_push_context( kind ? "directory" : "file" );
+        lstrcpyW( path, dir );
+        lstrcatW( path, kind ? L"\\dir" : L"\\file" );
+        lstrcpyW( other, dir );
+        lstrcatW( other, L"\\other" );
+        if (kind) ret = CreateDirectoryW( path, NULL );
+        else
+        {
+            handle = CreateFileW( path, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, 0 );
+            if ((ret = (handle != INVALID_HANDLE_VALUE))) CloseHandle( handle );
+        }
+        ok( ret, "create error %lu\n", GetLastError() );
+        err = set_file_dacl( path, &empty_acl );
+        ok( !err, "set empty DACL error %lu\n", err );
+
+        if (!open_for_rights( path, 0, FILE_READ_DATA | SYNCHRONIZE, &handle ))
+        {
+            CloseHandle( handle );
+            skip( "file permissions do not stop this user here\n" );
+            goto next;
+        }
+
+        for (i = 0; i < ARRAY_SIZE(opens); i++)
+        {
+            status = open_for_rights( path, 0, opens[i].access, &handle );
+            todo_wine_if( opens[i].access & (FILE_READ_ATTRIBUTES | DELETE) )
+            ok( opens[i].allowed ? !status : status == STATUS_ACCESS_DENIED, "%#lx: got %#lx\n", opens[i].access, status );
+            if (status) continue;
+            access = granted_access( handle );
+            ok( access == opens[i].access, "%#lx: granted %#lx\n", opens[i].access, access );
+            CloseHandle( handle );
+        }
+        status = open_for_rights( path, 0, MAXIMUM_ALLOWED, &handle );
+        ok( !status, "MAXIMUM_ALLOWED: got %#lx\n", status );
+        if (!status)
+        {
+            access = granted_access( handle );
+            ok( (access & (READ_CONTROL | WRITE_DAC)) == (READ_CONTROL | WRITE_DAC), "granted %#lx\n", access );
+            ok( !(access & (FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | WRITE_OWNER)), "granted %#lx\n", access );
+            CloseHandle( handle );
+        }
+        /* CreateFile adds SYNCHRONIZE and FILE_READ_ATTRIBUTES */
+        handle = CreateFileW( path, READ_CONTROL, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0 );
+        ok( handle == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED, "got %p, error %lu\n",
+            handle, GetLastError() );
+        if (handle != INVALID_HANDLE_VALUE) CloseHandle( handle );
+
+        /* a handle gives no other rights to a duplicate, before and after the file's descriptor was read; not even one
+         * that the owner could open the file for */
+        status = open_for_rights( path, 0, READ_CONTROL, &handle );
+        ok( !status, "got %#lx\n", status );
+        for (i = 0; i < 2; i++)
+        {
+            winetest_push_context( i ? "after a query" : "before a query" );
+            SetLastError( 0xdeadbeef );
+            ret = DuplicateHandle( GetCurrentProcess(), handle, GetCurrentProcess(), &handle2, WRITE_DAC, FALSE, 0 );
+            ok( !ret && GetLastError() == ERROR_ACCESS_DENIED, "WRITE_DAC: got %d, error %lu\n", ret, GetLastError() );
+            if (ret) CloseHandle( handle2 );
+            SetLastError( 0xdeadbeef );
+            ret = DuplicateHandle( GetCurrentProcess(), handle, GetCurrentProcess(), &handle2, FILE_READ_DATA, FALSE, 0 );
+            ok( !ret && GetLastError() == ERROR_ACCESS_DENIED, "FILE_READ_DATA: got %d, error %lu\n", ret, GetLastError() );
+            if (ret) CloseHandle( handle2 );
+            SetLastError( 0xdeadbeef );
+            ret = DuplicateHandle( GetCurrentProcess(), handle, GetCurrentProcess(), &handle2, WRITE_OWNER, FALSE, 0 );
+            ok( !ret && GetLastError() == ERROR_ACCESS_DENIED, "WRITE_OWNER: got %d, error %lu\n", ret, GetLastError() );
+            if (ret) CloseHandle( handle2 );
+
+            /* nor to a handle opened from it with an empty name */
+            status = open_for_rights( NULL, handle, MAXIMUM_ALLOWED, &handle2 );
+            /* Linux does not look anything up in a directory without the search permission, not even itself */
+            todo_wine_if( kind )
+            ok( !status, "reopen: got %#lx\n", status );
+            if (!status)
+            {
+                access = granted_access( handle2 );
+                ok( !(access & (FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | WRITE_OWNER)), "granted %#lx\n", access );
+                ok( (access & (READ_CONTROL | WRITE_DAC)) == (READ_CONTROL | WRITE_DAC), "granted %#lx\n", access );
+                CloseHandle( handle2 );
+            }
+            status = open_for_rights( NULL, handle, FILE_READ_DATA, &handle2 );
+            todo_wine_if( kind )
+            ok( status == STATUS_ACCESS_DENIED, "reopen FILE_READ_DATA: got %#lx\n", status );
+            if (!status) CloseHandle( handle2 );
+
+            size = 0;
+            GetKernelObjectSecurity( handle, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, NULL, 0, &size );
+            sd = malloc( size );
+            ret = GetKernelObjectSecurity( handle, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, sd, size, &size );
+            ok( ret, "GetKernelObjectSecurity error %lu\n", GetLastError() );
+            free( sd );
+            winetest_pop_context();
+        }
+
+        /* nor does it change the file by a request */
+        RtlDosPathNameToNtPathName_U( other, &nt_name, NULL, NULL );
+        memset( info_buf, 0, sizeof(info_buf) );
+        rename->FileNameLength = nt_name.Length;
+        memcpy( rename->FileName, nt_name.Buffer, nt_name.Length );
+        status = NtSetInformationFile( handle, &io, rename, sizeof(*rename) + nt_name.Length, FileRenameInformation );
+        ok( status == STATUS_ACCESS_DENIED, "rename: got %#lx\n", status );
+        if (!kind)
+        {
+            memset( info_buf, 0, sizeof(info_buf) );
+            link->FileNameLength = nt_name.Length;
+            memcpy( link->FileName, nt_name.Buffer, nt_name.Length );
+            status = NtSetInformationFile( handle, &io, link, sizeof(*link) + nt_name.Length, FileLinkInformation );
+            ok( status == STATUS_ACCESS_DENIED, "link: got %#lx\n", status );
+        }
+        ok( GetFileAttributesW( other ) == INVALID_FILE_ATTRIBUTES, "the new name exists\n" );
+        RtlFreeUnicodeString( &nt_name );
+        status = NtFsControlFile( handle, 0, NULL, NULL, &io, FSCTL_SET_REPARSE_POINT, reparse, sizeof(reparse), NULL, 0 );
+        ok( status == STATUS_ACCESS_DENIED, "set reparse point: got %#lx\n", status );
+        CloseHandle( handle );
+
+        /* the functions that take a name */
+        sd = NULL;
+        err = GetNamedSecurityInfoW( path, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                                     NULL, NULL, NULL, NULL, &sd );
+        ok( !err, "GetNamedSecurityInfoW error %lu\n", err );
+        LocalFree( sd );
+        sd = NULL;
+        err = GetNamedSecurityInfoW( path, SE_FILE_OBJECT, 0, NULL, NULL, NULL, NULL, &sd );
+        ok( !err, "GetNamedSecurityInfoW without information: error %lu\n", err );
+        LocalFree( sd );
+        err = SetNamedSecurityInfoW( path, SE_FILE_OBJECT, 0, NULL, NULL, NULL, NULL );
+        ok( err == ERROR_ACCESS_DENIED, "SetNamedSecurityInfoW without information: error %lu\n", err );
+        ret = GetFileSecurityW( path, DACL_SECURITY_INFORMATION, NULL, 0, &size );
+        ok( !ret && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "GetFileSecurityW: got %d, error %lu\n", ret, GetLastError() );
+
+        /* the thread's token decides */
+        for (i = 0; i < ARRAY_SIZE(levels); i++)
+        {
+            ret = DuplicateTokenEx( process_token, TOKEN_ALL_ACCESS, NULL, levels[i], TokenImpersonation, &token );
+            ok( ret, "DuplicateTokenEx error %lu\n", GetLastError() );
+            ret = SetThreadToken( NULL, token );
+            ok( ret, "SetThreadToken error %lu\n", GetLastError() );
+            status = open_for_rights( path, 0, READ_CONTROL | WRITE_DAC, &handle );
+            RevertToSelf();
+            if (levels[i] == SecurityIdentification) ok( !NT_SUCCESS(status), "identification level: got %#lx\n", status );
+            else ok( !status, "impersonation level: got %#lx\n", status );
+            if (!status) CloseHandle( handle );
+            if (levels[i] != SecurityImpersonation)
+            {
+                CloseHandle( token );
+                continue;
+            }
+            size = sizeof(low_sid);
+            CreateWellKnownSid( WinLowLabelSid, NULL, low_sid, &size );
+            label.Label.Sid = low_sid;
+            label.Label.Attributes = SE_GROUP_INTEGRITY;
+            ret = SetTokenInformation( token, TokenIntegrityLevel, &label, sizeof(label) );
+            ok( ret, "TokenIntegrityLevel error %lu\n", GetLastError() );
+            ret = SetThreadToken( NULL, token );
+            ok( ret, "SetThreadToken error %lu\n", GetLastError() );
+            status = open_for_rights( path, 0, READ_CONTROL, &handle );
+            if (!status) CloseHandle( handle );
+            err = open_for_rights( path, 0, WRITE_DAC, &handle2 );
+            if (!err) CloseHandle( handle2 );
+            RevertToSelf();
+            ok( !status, "low, READ_CONTROL: got %#lx\n", status );
+            ok( err == STATUS_ACCESS_DENIED, "low, WRITE_DAC: got %#lx\n", err );
+            CloseHandle( token );
+        }
+
+        /* an OWNER RIGHTS ACE replaces the implicit rights. Outside session 0 the server keeps a file's mode only, which
+         * cannot hold the ACE. Afterwards the DACL can only be set through a handle opened before */
+        if (kind) goto next;
+        status = open_for_rights( path, 0, WRITE_DAC, &handle2 );
+        ok( !status, "got %#lx\n", status );
+        size = sizeof(owner_rights);
+        CreateWellKnownSid( WinCreatorOwnerRightsSid, NULL, owner_rights, &size );
+        InitializeAcl( acl, sizeof(acl_buf), ACL_REVISION );
+        AddAccessAllowedAce( acl, ACL_REVISION, READ_CONTROL, owner_rights );
+        err = set_file_dacl( path, acl );
+        ok( !err, "set OWNER RIGHTS error %lu\n", err );
+        status = open_for_rights( path, 0, READ_CONTROL, &handle );
+        ok( !status, "OWNER RIGHTS, READ_CONTROL: got %#lx\n", status );
+        if (!status) CloseHandle( handle );
+        status = open_for_rights( path, 0, WRITE_DAC, &handle );
+        todo_wine_if( !local_system )
+        ok( status == STATUS_ACCESS_DENIED, "OWNER RIGHTS, WRITE_DAC: got %#lx\n", status );
+        if (!status) CloseHandle( handle );
+        InitializeSecurityDescriptor( &dacl_sd, SECURITY_DESCRIPTOR_REVISION );
+        SetSecurityDescriptorDacl( &dacl_sd, TRUE, &empty_acl, FALSE );
+        ret = SetKernelObjectSecurity( handle2, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, &dacl_sd );
+        ok( ret, "SetKernelObjectSecurity error %lu\n", GetLastError() );
+        CloseHandle( handle2 );
+        status = open_for_rights( path, 0, WRITE_DAC, &handle );
+        ok( !status, "without OWNER RIGHTS, WRITE_DAC: got %#lx\n", status );
+        if (!status) CloseHandle( handle );
+
+next:
+        size = sizeof(owner_rights);
+        CreateWellKnownSid( WinWorldSid, NULL, owner_rights, &size );
+        InitializeAcl( acl, sizeof(acl_buf), ACL_REVISION );
+        AddAccessAllowedAce( acl, ACL_REVISION, GENERIC_ALL, owner_rights );
+        set_file_dacl( path, acl );  /* RemoveDirectory needs more than the parent's permission */
+        ret = kind ? RemoveDirectoryW( path ) : DeleteFileW( path );
+        ok( ret, "delete error %lu\n", GetLastError() );
+        winetest_pop_context();
+    }
+    CloseHandle( process_token );
+    ret = RemoveDirectoryW( dir );
+    ok( ret, "RemoveDirectoryW error %lu\n", GetLastError() );
 }
 
 static void test_GetNamedSecurityInfoA(void)
@@ -11392,6 +11686,7 @@ START_TEST(security)
     test_lookupPrivilegeValue();
     test_CreateWellKnownSid();
     test_FileSecurity();
+    test_file_owner_rights();
     test_AccessCheck();
     test_accesscheck_owner_rights();
     test_accesscheck_inherit_only_label();

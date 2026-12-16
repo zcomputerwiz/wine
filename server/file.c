@@ -79,7 +79,7 @@ static struct fd *file_get_fd( struct object *obj );
 static struct security_descriptor *file_get_sd( struct object *obj );
 static int file_set_sd( struct object *obj, const struct security_descriptor *sd, unsigned int set_info );
 static int file_set_sd_mode( struct object *obj, const struct security_descriptor *sd, unsigned int set_info,
-                             int unix_fd, const struct stat *st );
+                             int unix_fd, const struct stat *st, mode_t *final );
 static struct object *file_lookup_name( struct object *obj, struct unicode_str *name,
                                       unsigned int attr, struct object *root );
 static struct object *file_open_file( struct object *obj, unsigned int access,
@@ -298,7 +298,7 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
 
     fd = open_fd( root, name, nt_name, &mode, access, sharing, disposition, options );
     if (!fd) goto done;
-    if (stored) stored_sd_store( get_unix_fd( fd ), stored );
+    if (stored) stored_sd_store( get_unix_fd( fd ), stored, NULL );  /* a failure is logged; the made one is read back */
 
     if (S_ISDIR(mode))
         obj = create_dir_obj( fd, access, mode );
@@ -572,7 +572,8 @@ static int file_set_sd( struct object *obj, const struct security_descriptor *sd
     struct file *file = (struct file *)obj;
     struct security_descriptor *before;
     struct stat st;
-    int unix_fd;
+    mode_t final;
+    int unix_fd, ret;
     int managed;
 
     assert( obj->ops == &file_ops );
@@ -585,18 +586,20 @@ static int file_set_sd( struct object *obj, const struct security_descriptor *sd
 
     /* WineExplorer stored descriptors (session 0): the read-back before the change, merged with it afterwards */
     before = stored_sd_before_set( unix_fd, &st, obj->sd );
-    if (!file_set_sd_mode( obj, sd, set_info, unix_fd, &st ))
+    final = st.st_mode;
+    if (!file_set_sd_mode( obj, sd, set_info, unix_fd, &st, &final ))
     {
         free( before );
         return 0;
     }
-    stored_sd_after_set( unix_fd, before, sd, set_info );
+    if (!(ret = stored_sd_after_set( unix_fd, before, sd, set_info, final ))) file_set_error();
     free( before );
-    return 1;
+    return ret;
 }
 
+/* *final is the mode the file must end with: the owner's write bit may still be there (stored_sd_first_mode) */
 static int file_set_sd_mode( struct object *obj, const struct security_descriptor *sd, unsigned int set_info,
-                             int unix_fd, const struct stat *pst )
+                             int unix_fd, const struct stat *pst, mode_t *final )
 {
     const struct sid *owner;
     struct stat st = *pst;
@@ -628,6 +631,8 @@ static int file_set_sd_mode( struct object *obj, const struct security_descripto
         mode = st.st_mode & (S_ISUID|S_ISGID|S_ISVTX);
         mode |= sd_to_mode( sd, owner );
         mode = sd_system_group_mode( sd, st.st_gid, mode );
+        *final = mode;
+        mode = stored_sd_first_mode( &st, mode );
 
         if (((st.st_mode ^ mode) & (S_IRWXU|S_IRWXG|S_IRWXO)) && sysrun_fchmod( unix_fd, mode ) == -1)
         {
@@ -642,10 +647,58 @@ static int file_set_sd_mode( struct object *obj, const struct security_descripto
  * setgid bit of a machine-root directory (it clears it for a caller outside the file's group) */
 int sysrun_fchmod( int fd, mode_t mode )
 {
-    int raised = sysrun_raise_for_current(), ret = fchmod( fd, mode );
+    char name[32];
+    const char *path = path_fd_name( fd, name );
+    int raised = sysrun_raise_for_current(), ret = path ? chmod( path, mode ) : fchmod( fd, mode );
 
+    if (ret == -1 && path && errno == ENOENT) errno = EACCES;  /* no /proc: never the file's own name instead */
     sysrun_drop( raised );
     return ret;
+}
+
+/* WineExplorer B300: the calls that change or read a file through its descriptor do not take an O_PATH one; the same
+ * calls by this path reach the opened inode. NULL for any other descriptor */
+const char *path_fd_name( int fd, char name[32] )
+{
+#if defined(O_PATH) && defined(__linux__)
+    int flags = fcntl( fd, F_GETFL );
+
+    if (flags != -1 && (flags & O_PATH))
+    {
+        snprintf( name, 32, "/proc/self/fd/%d", fd );
+        return name;
+    }
+#endif
+    return NULL;
+}
+
+/* WineExplorer B300 (docs/OWNER_RIGHTS_FILES.md): which of READ_CONTROL and WRITE_DAC the current thread gets on a file
+ * of this server's account that the Unix mode does not let it open, by Windows' rules (owner rights, OWNER RIGHTS ACEs).
+ * The only place where a stored descriptor (session 0) takes part in a decision. No error is set */
+unsigned int file_owner_rights( int unix_fd, struct stat *st )
+{
+    static const struct object_ops ops = { .type = &file_type, .map_access = default_map_access };
+    struct token *token = current->token ? current->token : current->process->token;
+    unsigned int access = MAXIMUM_ALLOWED, rights = token_implicit_owner_rights( token );
+    const struct security_descriptor *stored;
+    struct security_descriptor *made = NULL;
+    struct object obj = { .ops = &ops };
+
+    if (!rights) return 0;
+    if (!(stored = stored_sd_get( unix_fd, st )))
+        made = mode_to_sd( st->st_mode, security_unix_uid_to_sid( st->st_uid ),
+                           token_get_primary_group( current->process->token ));
+    obj.sd = stored ? (struct security_descriptor *)stored : made;
+    if (!obj.sd || !check_object_access( NULL, &obj, &access )) rights = 0;
+    clear_error();
+    free( made );
+    return rights & access;
+}
+
+/* the rights a file opened for its owner's rights only is limited to; 0 for any other object */
+unsigned int file_owner_limit( struct object *obj )
+{
+    return obj->ops == &file_ops && ((struct file *)obj)->fd ? fd_owner_limit( ((struct file *)obj)->fd ) : 0;
 }
 
 static struct object *file_lookup_name( struct object *obj, struct unicode_str *name,
@@ -805,8 +858,12 @@ DECL_HANDLER(lock_file)
 
     if ((file = get_file_obj( current->process, req->handle, 0 )))
     {
-        reply->handle = lock_fd( file->fd, req->offset, req->count, req->shared, req->wait );
-        reply->overlapped = is_fd_overlapped( file->fd );
+        if (fd_owner_limit( file->fd )) set_error( STATUS_ACCESS_DENIED );  /* B300 */
+        else
+        {
+            reply->handle = lock_fd( file->fd, req->offset, req->count, req->shared, req->wait );
+            reply->overlapped = is_fd_overlapped( file->fd );
+        }
         release_object( file );
     }
 }
@@ -818,7 +875,9 @@ DECL_HANDLER(unlock_file)
 
     if ((file = get_file_obj( current->process, req->handle, 0 )))
     {
-        unlock_fd( file->fd, req->offset, req->count );
+        if (fd_owner_limit( file->fd )) set_error( STATUS_ACCESS_DENIED );  /* B300 */
+        else
+            unlock_fd( file->fd, req->offset, req->count );
         release_object( file );
     }
 }
