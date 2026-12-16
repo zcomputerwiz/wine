@@ -969,7 +969,16 @@ static LRESULT CALLBACK core_window_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM
      * plain key-up that ends a key pressed as a system key (the Alt key itself after Alt+1). */
     case WM_KEYDOWN:
         window->system_keys[(wp & 0xff) / 8] &= ~(1 << (wp & 7));
-        if (window_raise_accelerator( window, msg, wp, lp )) return 0;
+        if (window_raise_accelerator( window, msg, wp, lp ))
+        {
+            /* a handled key has no character either (Windows 10 19045). TranslateMessage has posted it already, with the
+             * key's own lparam; any other character in the queue is not this key's and stays */
+            MSG character;
+            while (PeekMessageW( &character, hwnd, WM_CHAR, WM_DEADCHAR, PM_NOREMOVE | PM_NOYIELD ) &&
+                   character.lParam == lp)
+                PeekMessageW( &character, hwnd, character.message, character.message, PM_REMOVE | PM_NOYIELD );
+            return 0;
+        }
         window_raise_key( window, EVENT_KEY_DOWN, ARGS_KEY, wp, lp, FALSE, &handled );
         if (handled) return 0;
         break;
@@ -1002,8 +1011,9 @@ static LRESULT CALLBACK core_window_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM
         break;
     case WM_SYSCHAR:
         if (window_raise_accelerator( window, msg, wp, lp )) return 0;
-        /* the window has no menu bar: only Alt+Space (the system menu) goes on. DefWindowProc would track the menu for
-         * any other character, and that makes winex11 synchronize, and release, the keys in the middle of Alt+1 */
+        /* our choice, not measured: the window has no menu bar, so only Alt+Space (the system menu) goes on.
+         * DefWindowProc would track the menu for any other character, and that makes winex11 synchronize, and release,
+         * the keys in the middle of Alt+1 */
         if (wp != ' ') return 0;
         break;
 
