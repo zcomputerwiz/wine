@@ -150,6 +150,7 @@ HRESULT storage_item_get_path( void *item, WCHAR **path );
 /* the item at an absolute path, as an IAsyncOperation of IStorageItem (kind 0), StorageFile (1) or StorageFolder (2) */
 HRESULT storage_item_from_path_async( const WCHAR *path, UINT32 kind, void **operation );
 HRESULT storage_folder_from_path( const WCHAR *path, IStorageFolder **folder );
+HRESULT storage_file_from_path( const WCHAR *path, IStorageFile **file );
 HRESULT storage_items_view( WCHAR **paths, const BOOL *folders, UINT32 count, UINT32 kind, void **view );
 HRESULT async_operation_access_status_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
         IAsyncOperation_KnownFoldersAccessStatus **out );
@@ -164,6 +165,10 @@ extern IActivationFactory *storage_file_factory;
 extern IActivationFactory *file_io_factory;
 extern IActivationFactory *path_io_factory;
 extern IActivationFactory *storage_application_permissions_factory;
+/* pickers.c: Windows.Storage.Pickers */
+extern IActivationFactory *file_open_picker_factory;
+extern IActivationFactory *file_save_picker_factory;
+extern IActivationFactory *folder_picker_factory;
 
 #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
     static inline impl_type *impl_from( iface_type *iface )                                        \

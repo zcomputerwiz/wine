@@ -2908,6 +2908,19 @@ interface IModalWindow : IUnknown
         [in, unique] HWND hwndOwner);
 }
 
+/*****************************************************************************
+ * IInitializeWithWindow interface
+ */
+[
+ object,
+ uuid(3e68d4bd-7135-4d10-8018-9fb6d9f33fa1),
+ pointer_default(unique)
+]
+interface IInitializeWithWindow : IUnknown
+{
+    HRESULT Initialize([in] HWND hwnd);
+}
+
 typedef [v1_enum] enum FDAP
 {
     FDAP_BOTTOM    = 0,
