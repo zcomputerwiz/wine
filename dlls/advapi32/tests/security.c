@@ -7333,7 +7333,6 @@ static void test_null_default_dacl(void)
     CloseHandle(token);
 }
 
-/* LocalSystem's token, measured on Windows 10 in a service, 64- and 32-bit */
 /* a default DACL with a single generic right also gives the rights implied by the ones it stands for */
 static void test_default_dacl_generic_rights(void)
 {
@@ -7358,7 +7357,7 @@ static void test_default_dacl_generic_rights(void)
     HANDLE token, handle;
     ACL *acl = (ACL *)acl_buffer, *dacl;
     DWORD size, err;
-    unsigned int i;
+    unsigned int i, j;
     BOOL ret;
 
     ret = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_PRIVILEGES, &token);
@@ -7407,20 +7406,28 @@ static void test_default_dacl_generic_rights(void)
         ok(!err, "got error %lu\n", err);
         if (!err)
         {
-            ret = GetAce(dacl, 0, (void **)&ace);
-            ok(ret, "got error %lu\n", GetLastError());
-            ok(!(ace->Mask & 0xf0000000), "process: got mask %#lx\n", ace->Mask);
-            trace("process mask %#lx\n", ace->Mask);
+            /* without enforced elevation Wine has no DACL for a thread, and its own one for a process */
+            for (j = 0; dacl && j < dacl->AceCount; j++)
+            {
+                ret = GetAce(dacl, j, (void **)&ace);
+                ok(ret, "got error %lu\n", GetLastError());
+                if (ace->Header.AceFlags & INHERIT_ONLY_ACE) continue;
+                ok(!(ace->Mask & 0xf0000000), "process: got mask %#lx\n", ace->Mask);
+            }
             LocalFree(sd);
         }
         err = GetSecurityInfo(pi.hThread, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &dacl, NULL, &sd);
         ok(!err, "got error %lu\n", err);
         if (!err)
         {
-            ret = GetAce(dacl, 0, (void **)&ace);
-            ok(ret, "got error %lu\n", GetLastError());
-            ok(!(ace->Mask & 0xf0000000), "thread: got mask %#lx\n", ace->Mask);
-            trace("thread mask %#lx\n", ace->Mask);
+            /* without enforced elevation Wine has no DACL for a thread, and its own one for a process */
+            for (j = 0; dacl && j < dacl->AceCount; j++)
+            {
+                ret = GetAce(dacl, j, (void **)&ace);
+                ok(ret, "got error %lu\n", GetLastError());
+                if (ace->Header.AceFlags & INHERIT_ONLY_ACE) continue;
+                ok(!(ace->Mask & 0xf0000000), "thread: got mask %#lx\n", ace->Mask);
+            }
             LocalFree(sd);
         }
 
@@ -7435,6 +7442,7 @@ static void test_default_dacl_generic_rights(void)
     CloseHandle(token);
 }
 
+/* LocalSystem's token, measured on Windows 10 in a service, 64- and 32-bit */
 static void test_system_token(void)
 {
     char buffer[1024];
