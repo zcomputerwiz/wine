@@ -454,6 +454,24 @@ static void test_IApiInformationStatics(void)
     {
         { L"Windows.Foundation.UniversalApiContract", 10, },
     };
+    static const struct
+    {
+        const WCHAR *name;
+        HRESULT hr;
+        BOOLEAN present;
+    }
+    types[] =
+    {
+        { L"Windows.Foundation.Uri", S_OK, TRUE },
+        { L"Windows.Foundation.PropertyValue", S_OK, TRUE },
+        { L"Windows.Foundation.UniversalApiContract", S_OK, TRUE },
+        { L"Windows.Foundation", S_OK, FALSE },
+        { L"Windows.Foundation.Nope", S_OK, FALSE },
+        /* looked up in the process's package */
+        { L"windows.foundation.uri", __HRESULT_FROM_WIN32(APPMODEL_ERROR_NO_PACKAGE) },
+        { L"System.String", __HRESULT_FROM_WIN32(APPMODEL_ERROR_NO_PACKAGE) },
+        { L"Object", __HRESULT_FROM_WIN32(APPMODEL_ERROR_NO_PACKAGE) },
+    };
 
     static const WCHAR *class_name = L"Windows.Foundation.Metadata.ApiInformation";
     IAgileObject *agile_object = NULL, *tmp_agile_object = NULL;
@@ -518,12 +536,23 @@ static void test_IApiInformationStatics(void)
 
     ret = FALSE;
     hr = IApiInformationStatics_IsTypePresent(statics, str, &ret);
-    todo_wine
     ok(hr == S_OK, "IsTypePresent failed, hr %#lx.\n", hr);
-    todo_wine
     ok(ret == TRUE, "IsTypePresent returned FALSE.\n");
 
     WindowsDeleteString(str);
+
+    for (i = 0; i < ARRAY_SIZE(types); ++i)
+    {
+        winetest_push_context("%s", debugstr_w(types[i].name));
+        hr = WindowsCreateString(types[i].name, wcslen(types[i].name), &str);
+        ok(hr == S_OK, "got hr %#lx.\n", hr);
+        ret = !types[i].present;
+        hr = IApiInformationStatics_IsTypePresent(statics, str, &ret);
+        ok(hr == types[i].hr, "got hr %#lx.\n", hr);
+        if (SUCCEEDED(hr)) ok(ret == types[i].present, "got %d.\n", ret);
+        WindowsDeleteString(str);
+        winetest_pop_context();
+    }
 
     /* IsMethodPresent() */
     hr = WindowsCreateString(L"Windows.Foundation.Metadata.IApiInformationStatics",
@@ -558,23 +587,17 @@ static void test_IApiInformationStatics(void)
 
     ret = TRUE;
     hr = IApiInformationStatics_IsMethodPresentWithArity(statics, str, NULL, 1, &ret);
-    todo_wine
     ok(hr == S_OK, "IsMethodPresentWithArity failed, hr %#lx.\n", hr);
-    todo_wine
     ok(ret == FALSE, "IsMethodPresentWithArity returned FALSE.\n");
 
     ret = TRUE;
     hr = IApiInformationStatics_IsMethodPresentWithArity(statics, str, str2, 0, &ret);
-    todo_wine
     ok(hr == S_OK, "IsMethodPresentWithArity failed, hr %#lx.\n", hr);
-    todo_wine
     ok(ret == FALSE, "IsMethodPresentWithArity returned FALSE.\n");
 
     ret = TRUE;
     hr = IApiInformationStatics_IsMethodPresentWithArity(statics, str, str2, 2, &ret);
-    todo_wine
     ok(hr == S_OK, "IsMethodPresentWithArity failed, hr %#lx.\n", hr);
-    todo_wine
     ok(ret == FALSE, "IsMethodPresentWithArity returned FALSE.\n");
 
     if (0) /* Crash on Windows */
@@ -585,7 +608,6 @@ static void test_IApiInformationStatics(void)
 
     ret = FALSE;
     hr = IApiInformationStatics_IsMethodPresentWithArity(statics, str, str2, 1, &ret);
-    todo_wine
     ok(hr == S_OK, "IsMethodPresentWithArity failed, hr %#lx.\n", hr);
     todo_wine
     ok(ret == TRUE, "IsMethodPresentWithArity returned FALSE.\n");
@@ -605,9 +627,7 @@ static void test_IApiInformationStatics(void)
 
     ret = TRUE;
     hr = IApiInformationStatics_IsEventPresent(statics, str, NULL, &ret);
-    todo_wine
     ok(hr == S_OK, "IsEventPresent failed, hr %#lx.\n", hr);
-    todo_wine
     ok(ret == FALSE, "IsEventPresent returned FALSE.\n");
 
     if (0) /* Crash on Windows */
@@ -618,7 +638,6 @@ static void test_IApiInformationStatics(void)
 
     ret = FALSE;
     hr = IApiInformationStatics_IsEventPresent(statics, str, str2, &ret);
-    todo_wine
     ok(hr == S_OK, "IsEventPresent failed, hr %#lx.\n", hr);
     todo_wine
     ok(ret == TRUE, "IsEventPresent returned FALSE.\n");
@@ -638,9 +657,7 @@ static void test_IApiInformationStatics(void)
 
     ret = TRUE;
     hr = IApiInformationStatics_IsPropertyPresent(statics, str, NULL, &ret);
-    todo_wine
     ok(hr == S_OK, "IsPropertyPresent failed, hr %#lx.\n", hr);
-    todo_wine
     ok(ret == FALSE, "IsPropertyPresent returned TRUE.\n");
 
     if (0) /* Crash on Windows */
@@ -651,7 +668,6 @@ static void test_IApiInformationStatics(void)
 
     ret = FALSE;
     hr = IApiInformationStatics_IsPropertyPresent(statics, str, str2, &ret);
-    todo_wine
     ok(hr == S_OK, "IsPropertyPresent failed, hr %#lx.\n", hr);
     todo_wine
     ok(ret == TRUE, "IsPropertyPresent returned FALSE.\n");
@@ -671,9 +687,7 @@ static void test_IApiInformationStatics(void)
 
     ret = TRUE;
     hr = IApiInformationStatics_IsReadOnlyPropertyPresent(statics, str, NULL, &ret);
-    todo_wine
     ok(hr == S_OK, "IsReadOnlyPropertyPresent failed, hr %#lx.\n", hr);
-    todo_wine
     ok(ret == FALSE, "IsReadOnlyPropertyPresent returned TRUE.\n");
 
     if (0) /* Crash on Windows */
@@ -684,9 +698,7 @@ static void test_IApiInformationStatics(void)
 
     ret = TRUE;
     hr = IApiInformationStatics_IsReadOnlyPropertyPresent(statics, str, str2, &ret);
-    todo_wine
     ok(hr == S_OK, "IsReadOnlyPropertyPresent failed, hr %#lx.\n", hr);
-    todo_wine
     ok(ret == FALSE, "IsReadOnlyPropertyPresent returned TRUE.\n");
 
     WindowsDeleteString(str2);
@@ -704,9 +716,7 @@ static void test_IApiInformationStatics(void)
 
     ret = TRUE;
     hr = IApiInformationStatics_IsWriteablePropertyPresent(statics, str, NULL, &ret);
-    todo_wine
     ok(hr == S_OK, "IsWriteablePropertyPresent failed, hr %#lx.\n", hr);
-    todo_wine
     ok(ret == FALSE, "IsWriteablePropertyPresent returned TRUE.\n");
 
     if (0) /* Crash on Windows */
@@ -717,7 +727,6 @@ static void test_IApiInformationStatics(void)
 
     ret = FALSE;
     hr = IApiInformationStatics_IsWriteablePropertyPresent(statics, str, str2, &ret);
-    todo_wine
     ok(hr == S_OK, "IsWriteablePropertyPresent failed, hr %#lx.\n", hr);
     todo_wine
     ok(ret == TRUE || broken(ret == FALSE) /* Win10 1507 */,
@@ -738,9 +747,7 @@ static void test_IApiInformationStatics(void)
 
     ret = TRUE;
     hr = IApiInformationStatics_IsEnumNamedValuePresent(statics, str, NULL, &ret);
-    todo_wine
     ok(hr == S_OK, "IsEnumNamedValuePresent failed, hr %#lx.\n", hr);
-    todo_wine
     ok(ret == FALSE, "IsEnumNamedValuePresent returned TRUE.\n");
 
     if (0) /* Crash on Windows */
@@ -751,16 +758,13 @@ static void test_IApiInformationStatics(void)
 
     ret = FALSE;
     hr = IApiInformationStatics_IsEnumNamedValuePresent(statics, str, str2, &ret);
-    todo_wine
     ok(hr == S_OK, "IsEnumNamedValuePresent failed, hr %#lx.\n", hr);
     todo_wine
     ok(ret == TRUE, "IsEnumNamedValuePresent returned FALSE.\n");
 
     ret = TRUE;
     hr = IApiInformationStatics_IsEnumNamedValuePresent(statics, str, str, &ret);
-    todo_wine
     ok(hr == S_OK, "IsEnumNamedValuePresent failed, hr %#lx.\n", hr);
-    todo_wine
     ok(ret == FALSE, "IsEnumNamedValuePresent returned TRUE.\n");
 
     WindowsDeleteString(str2);
@@ -783,13 +787,11 @@ static void test_IApiInformationStatics(void)
     ret = FALSE;
     hr = IApiInformationStatics_IsApiContractPresentByMajor(statics, str, 1, &ret);
     ok(hr == S_OK, "IsApiContractPresentByMajor failed, hr %#lx.\n", hr);
-    todo_wine
     ok(ret == TRUE, "IsApiContractPresentByMajor returned FALSE.\n");
 
     ret = FALSE;
     hr = IApiInformationStatics_IsApiContractPresentByMajor(statics, str, 0, &ret);
     ok(hr == S_OK, "IsApiContractPresentByMajor failed, hr %#lx.\n", hr);
-    todo_wine
     ok(ret == TRUE, "IsApiContractPresentByMajor returned FALSE.\n");
 
     ret = TRUE;
@@ -815,31 +817,23 @@ static void test_IApiInformationStatics(void)
 
     ret = FALSE;
     hr = IApiInformationStatics_IsApiContractPresentByMajorAndMinor(statics, str, 1, 0, &ret);
-    todo_wine
     ok(hr == S_OK, "IsApiContractPresentByMajorAndMinor failed, hr %#lx.\n", hr);
-    todo_wine
     ok(ret == TRUE, "IsApiContractPresentByMajorAndMinor returned FALSE.\n");
 
     ret = FALSE;
     hr = IApiInformationStatics_IsApiContractPresentByMajorAndMinor(statics, str, 0, 999, &ret);
-    todo_wine
     ok(hr == S_OK, "IsApiContractPresentByMajorAndMinor failed, hr %#lx.\n", hr);
-    todo_wine
     ok(ret == TRUE, "IsApiContractPresentByMajorAndMinor returned FALSE.\n");
 
     ret = FALSE;
     hr = IApiInformationStatics_IsApiContractPresentByMajorAndMinor(statics, str, 1, 999, &ret);
-    todo_wine
     ok(hr == S_OK, "IsApiContractPresentByMajorAndMinor failed, hr %#lx.\n", hr);
-    todo_wine
     ok(ret == TRUE || broken(ret == FALSE) /* Win10 1507 */,
             "IsApiContractPresentByMajorAndMinor returned FALSE.\n");
 
     ret = TRUE;
     hr = IApiInformationStatics_IsApiContractPresentByMajorAndMinor(statics, str, 999, 999, &ret);
-    todo_wine
     ok(hr == S_OK, "IsApiContractPresentByMajorAndMinor failed, hr %#lx.\n", hr);
-    todo_wine
     ok(ret == FALSE, "IsApiContractPresentByMajorAndMinor returned TRUE.\n");
 
     WindowsDeleteString(str);
