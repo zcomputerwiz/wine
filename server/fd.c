@@ -1950,8 +1950,13 @@ static int open_new_locked_dir( const char *name, mode_t mode )
     {
         /* bits nobody asked for: a file system without Unix modes (FAT, a Windows drive), where the directory can be opened */
         if (st.st_mode & 0777 & ~(mode | S_IRUSR)) return fd;
-        if (st.st_uid != getuid()) errno = EACCES;  /* not the one just made */
-        else if (!sysrun_fchmod( fd, st.st_mode & 07777 & ~S_IRUSR )) return fd;
+        if (st.st_uid != getuid())  /* not the one just made: left alone */
+        {
+            close( fd );
+            errno = EACCES;
+            return -1;
+        }
+        if (!sysrun_fchmod( fd, st.st_mode & 07777 & ~S_IRUSR )) return fd;
     }
     err = errno;
     if (fd != -1) close( fd );
