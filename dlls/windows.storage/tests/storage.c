@@ -2765,6 +2765,7 @@ static HWND picker_owner;
 static WCHAR picker_answer[2 * MAX_PATH];  /* empty: cancel */
 static HANDLE picker_stop;
 static LONG picker_dialogs;
+static BOOL picker_stuck;
 
 static BOOL CALLBACK find_name_box( HWND hwnd, LPARAM param )
 {
@@ -2948,15 +2949,55 @@ static void set_answer( const WCHAR *dir, const WCHAR *name )
     else swprintf( picker_answer, ARRAY_SIZE(picker_answer), L"%s\\%s", dir, name );
 }
 
+static void close_picker_dialogs(void)
+{
+    HWND dialog;
+    int i;
+
+    for (i = 0; i < 20; i++)
+    {
+        dialog = NULL;
+        EnumWindows( find_picker_dialog, (LPARAM)&dialog );
+        if (!dialog) return;
+        PostMessageW( dialog, WM_COMMAND, IDCANCEL, 0 );
+        Sleep( 100 );
+    }
+}
+
+/* waits up to 10 s for a pick. One that does not end in time (its dialog never shown, or never dismissed) fails;
+ * it is cancelled, its dialog closed, and every later pick is skipped, so that the test ends within about 30 s */
+static BOOL wait_pick( void *operation )
+{
+    AsyncStatus status = Started;
+    DWORD start = GetTickCount();
+    IAsyncInfo *info;
+
+    if (picker_stuck) return FALSE;
+    if (FAILED(IInspectable_QueryInterface( (IInspectable *)operation, &IID_IAsyncInfo, (void **)&info ))) return FALSE;
+    while (SUCCEEDED(IAsyncInfo_get_Status( info, &status )) && status == Started && GetTickCount() - start < 10000)
+        Sleep( 10 );
+    if (status == Started)
+    {
+        ok( 0, "the pick did not end within 10 s (%ld dialogs seen); the other picks are skipped\n", picker_dialogs );
+        picker_stuck = TRUE;
+        IAsyncInfo_Cancel( info );
+        close_picker_dialogs();
+    }
+    IAsyncInfo_Release( info );
+    return status == Completed;
+}
+
 static IStorageFile *pick_file( IFileOpenPicker *picker, IFileSavePicker *save, const WCHAR *dir, const WCHAR *name, BOOL *ok_ )
 {
     IAsyncOperation_StorageFile *operation = NULL;
     IStorageFile *file = NULL;
     HRESULT hr;
 
+    *ok_ = FALSE;
+    if (picker_stuck) return NULL;
     set_answer( dir, name );
     hr = picker ? IFileOpenPicker_PickSingleFileAsync( picker, &operation ) : IFileSavePicker_PickSaveFileAsync( save, &operation );
-    *ok_ = hr == S_OK && wait_async( operation );
+    *ok_ = hr == S_OK && wait_pick( operation );
     if (*ok_) *ok_ = SUCCEEDED(IAsyncOperation_StorageFile_GetResults( operation, &file ));
     if (operation) IAsyncOperation_StorageFile_Release( operation );
     return file;
@@ -3218,23 +3259,25 @@ static void test_Pickers(void)
 
     file = pick_file( open, NULL, NULL, NULL, &done );
     ok( done && !file, "cancelled: done %d, file %p\n", done, file );
-    if (!picker_dialogs) { skip( "no picker dialog seen\n" ); IFileOpenPicker_Release( open ); goto done; }
+    if (!picker_dialogs) skip( "no picker dialog seen\n" );
+    if (!picker_dialogs || picker_stuck) { IFileOpenPicker_Release( open ); goto done; }
     file = pick_file( open, NULL, dir, L"a.txt", &done );
     swprintf( path, MAX_PATH, L"%s\\a.txt", dir );
     ok( done && file && !wcsicmp( picked_path( file ), path ), "got done %d, path %s\n", done, debugstr_w( picked_path( file ) ) );
     if (file) IStorageFile_Release( file );
     /* a full path gets past the filter */
+    if (picker_stuck) { IFileOpenPicker_Release( open ); goto done; }
     file = pick_file( open, NULL, dir, L"c.md", &done );
     swprintf( path, MAX_PATH, L"%s\\c.md", dir );
     ok( done && file && !wcsicmp( picked_path( file ), path ), "got done %d, path %s\n", done, debugstr_w( picked_path( file ) ) );
     if (file) IStorageFile_Release( file );
 
     set_answer( NULL, NULL );
-    hr = IFileOpenPicker_PickMultipleFilesAsync( open, &files_operation );
-    ok( hr == S_OK, "got hr %#lx\n", hr );
-    if (hr == S_OK)
+    hr = picker_stuck ? E_ABORT : IFileOpenPicker_PickMultipleFilesAsync( open, &files_operation );
+    ok( hr == S_OK || picker_stuck, "got hr %#lx\n", hr );
+    if (hr == S_OK && !wait_pick( files_operation )) IAsyncOperation_IVectorView_StorageFile_Release( files_operation );
+    else if (hr == S_OK)
     {
-        ok( wait_async( files_operation ), "not completed\n" );
         hr = IAsyncOperation_IVectorView_StorageFile_GetResults( files_operation, &files );
         ok( hr == S_OK && files, "got hr %#lx, files %p\n", hr, files );
         if (files)
@@ -3246,11 +3289,11 @@ static void test_Pickers(void)
         IAsyncOperation_IVectorView_StorageFile_Release( files_operation );
     }
     swprintf( picker_answer, ARRAY_SIZE(picker_answer), L"\"%s\\a.txt\" \"%s\\b.txt\"", dir, dir );
-    hr = IFileOpenPicker_PickMultipleFilesAsync( open, &files_operation );
-    ok( hr == S_OK, "got hr %#lx\n", hr );
-    if (hr == S_OK)
+    hr = picker_stuck ? E_ABORT : IFileOpenPicker_PickMultipleFilesAsync( open, &files_operation );
+    ok( hr == S_OK || picker_stuck, "got hr %#lx\n", hr );
+    if (hr == S_OK && !wait_pick( files_operation )) IAsyncOperation_IVectorView_StorageFile_Release( files_operation );
+    else if (hr == S_OK)
     {
-        ok( wait_async( files_operation ), "not completed\n" );
         files = NULL;
         IAsyncOperation_IVectorView_StorageFile_GetResults( files_operation, &files );
         size = 0;
@@ -3262,7 +3305,7 @@ static void test_Pickers(void)
     IFileOpenPicker_Release( open );
 
     /* the save picker creates the file, and gives a name the extension of the chosen type */
-    if ((save = (IFileSavePicker *)create_picker( L"Windows.Storage.Pickers.FileSavePicker", &IID_IFileSavePicker )))
+    if (!picker_stuck && (save = (IFileSavePicker *)create_picker( L"Windows.Storage.Pickers.FileSavePicker", &IID_IFileSavePicker )))
     {
         bind_picker( save );
         IFileSavePicker_get_FileTypeChoices( save, &choices );
@@ -3271,32 +3314,36 @@ static void test_Pickers(void)
 
         file = pick_file( NULL, save, NULL, NULL, &done );
         ok( done && !file, "cancelled: done %d, file %p\n", done, file );
+        if (picker_stuck) goto save_done;
         file = pick_file( NULL, save, dir, L"new.txt", &done );
         swprintf( path, MAX_PATH, L"%s\\new.txt", dir );
         ok( done && file && !wcsicmp( picked_path( file ), path ), "got done %d, path %s\n", done, debugstr_w( picked_path( file ) ) );
         ok( GetFileAttributesW( path ) != INVALID_FILE_ATTRIBUTES, "the picked file was not created\n" );
         if (file) IStorageFile_Release( file );
+        if (picker_stuck) goto save_done;
         file = pick_file( NULL, save, dir, L"new2", &done );
         swprintf( path, MAX_PATH, L"%s\\new2.txt", dir );
         ok( done && file && !wcsicmp( picked_path( file ), path ), "got done %d, path %s\n", done, debugstr_w( picked_path( file ) ) );
         ok( GetFileAttributesW( path ) != INVALID_FILE_ATTRIBUTES, "the picked file was not created\n" );
         if (file) IStorageFile_Release( file );
+        if (picker_stuck) goto save_done;
         file = pick_file( NULL, save, dir, L"new3.md", &done );
         swprintf( path, MAX_PATH, L"%s\\new3.md.txt", dir );
         ok( done && file && !wcsicmp( picked_path( file ), path ), "got done %d, path %s\n", done, debugstr_w( picked_path( file ) ) );
         if (file) IStorageFile_Release( file );
+save_done:
         IFileSavePicker_Release( save );
     }
 
-    if ((folders = (IFolderPicker *)create_picker( L"Windows.Storage.Pickers.FolderPicker", &IID_IFolderPicker )))
+    if (!picker_stuck && (folders = (IFolderPicker *)create_picker( L"Windows.Storage.Pickers.FolderPicker", &IID_IFolderPicker )))
     {
         bind_picker( folders );
         set_answer( NULL, NULL );
         hr = IFolderPicker_PickSingleFolderAsync( folders, &folder_operation );
         ok( hr == S_OK, "a folder picker needs no file type: got hr %#lx\n", hr );
-        if (hr == S_OK)
+        if (hr == S_OK && !wait_pick( folder_operation )) IAsyncOperation_StorageFolder_Release( folder_operation );
+        else if (hr == S_OK)
         {
-            ok( wait_async( folder_operation ), "not completed\n" );
             folder = (void *)0xdeadbeef;
             hr = IAsyncOperation_StorageFolder_GetResults( folder_operation, &folder );
             ok( hr == S_OK && !folder, "cancelled: got hr %#lx, folder %p\n", hr, folder );
@@ -3304,11 +3351,11 @@ static void test_Pickers(void)
         }
         /* the folder typed in the dialog; Windows 11 may only navigate there, and the driver then cancels */
         lstrcpynW( picker_answer, dir, ARRAY_SIZE(picker_answer) );
-        hr = IFolderPicker_PickSingleFolderAsync( folders, &folder_operation );
-        ok( hr == S_OK, "got hr %#lx\n", hr );
-        if (hr == S_OK)
+        hr = picker_stuck ? E_ABORT : IFolderPicker_PickSingleFolderAsync( folders, &folder_operation );
+        ok( hr == S_OK || picker_stuck, "got hr %#lx\n", hr );
+        if (hr == S_OK && !wait_pick( folder_operation )) IAsyncOperation_StorageFolder_Release( folder_operation );
+        else if (hr == S_OK)
         {
-            ok( wait_async( folder_operation ), "not completed\n" );
             folder = NULL;
             hr = IAsyncOperation_StorageFolder_GetResults( folder_operation, &folder );
             ok( hr == S_OK && (folder || broken( !folder )), "got hr %#lx, folder %p\n", hr, folder );
@@ -3320,6 +3367,7 @@ static void test_Pickers(void)
     }
 
 done:
+    close_picker_dialogs();
     SetEvent( picker_stop );
     WaitForSingleObject( driver, 10000 );
     CloseHandle( driver );

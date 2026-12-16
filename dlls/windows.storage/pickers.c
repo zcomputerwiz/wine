@@ -34,8 +34,8 @@
  *  - a cancelled pick gives null, or an empty list for PickMultipleFilesAsync. The save picker creates the chosen
  *    file (empty) if it is missing, and adds the first extension of the chosen type to a name whose extension is not
  *    one of the type's ("new" and "new.md" become "new.txt" and "new.md.txt").
- * Windows shows the dialog in another process (PickerHost.exe); here it is shown on a thread of its own, while the
- * calling thread pumps its messages, so that the owner window keeps answering.
+ * Windows shows the dialog in another process (PickerHost.exe); here it is shown on a thread of its own, started from
+ * the thread pool once the pick call has returned, so that the owner window's thread keeps answering.
  */
 
 #include <stdlib.h>
@@ -833,7 +833,7 @@ static DWORD WINAPI dialog_thread( void *arg )
     return 0;
 }
 
-/* the dialog has a thread of its own; this one keeps answering its messages, as the owner may be one of its windows */
+/* the dialog has a thread of its own (an STA); this thread pool thread waits for it, answering any messages */
 static HRESULT pick_run( struct pick_params *params )
 {
     HANDLE thread;
@@ -863,6 +863,9 @@ static HRESULT pick_async( IUnknown *invoker, IUnknown *param, PROPVARIANT *resu
     HRESULT hr;
 
     if (!params->owner) return HRESULT_FROM_WIN32( ERROR_INVALID_WINDOW_HANDLE );
+    /* the pick call returns at once and the dialog runs from the thread pool, as the caller's thread must stay free
+     * to answer for the owner window (and may itself wait on the operation) */
+    if (!called_async) return STATUS_PENDING;
     if (FAILED(hr = pick_run( params ))) return hr;
     TRACE( "%u item(s) picked.\n", params->path_count );
 
