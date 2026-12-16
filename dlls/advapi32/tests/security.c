@@ -11450,6 +11450,76 @@ static void test_GetEffectiveRightsFromAcl(void)
     LocalFree( sid );
 }
 
+/* an ACE that gives a size smaller than its own header is refused, when a key is created and when its DACL is set */
+static void test_malformed_aces(void)
+{
+    static const WORD sizes[] = { 0, 4, 0xffff /* the right one */ };
+    NTSTATUS (WINAPI *pNtCreateKey)(HANDLE *, ACCESS_MASK, const OBJECT_ATTRIBUTES *, ULONG, const UNICODE_STRING *, ULONG, ULONG *);
+    NTSTATUS (WINAPI *pNtSetSecurityObject)(HANDLE, SECURITY_INFORMATION, PSECURITY_DESCRIPTOR);
+    static WCHAR nameW[] = L"sub";
+    UNICODE_STRING name = { sizeof(nameW) - sizeof(WCHAR), sizeof(nameW), nameW };
+    SID world = { SID_REVISION, 1, { SECURITY_WORLD_SID_AUTHORITY }, { SECURITY_WORLD_RID } };
+    char sd_buffer[SECURITY_DESCRIPTOR_MIN_LENGTH];
+    OBJECT_ATTRIBUTES attr;
+    DWORD acl_buffer[64];
+    ACL *acl = (ACL *)acl_buffer;
+    ACE_HEADER *ace;
+    NTSTATUS status, expect;
+    HKEY parent, key;
+    HANDLE sub;
+    unsigned int i;
+    LONG err;
+    BOOL ret;
+
+    pNtCreateKey = (void *)GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "NtCreateKey" );
+    pNtSetSecurityObject = (void *)GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "NtSetSecurityObject" );
+
+    err = RegCreateKeyExA( HKEY_CURRENT_USER, "Software\\WineTestMalformedAces", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &parent, NULL );
+    ok( !err, "got error %ld\n", err );
+    if (err) return;
+    err = RegCreateKeyExA( parent, "set", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &key, NULL );
+    ok( !err, "got error %ld\n", err );
+
+    for (i = 0; i < ARRAY_SIZE(sizes); i++)
+    {
+        winetest_push_context( "size %#x", sizes[i] );
+        memset( acl_buffer, 0, sizeof(acl_buffer) );
+        InitializeAcl( acl, sizeof(acl_buffer), ACL_REVISION );
+        ret = AddAccessAllowedAce( acl, ACL_REVISION, KEY_ALL_ACCESS, &world );
+        ok( ret, "got error %lu\n", GetLastError() );
+        ret = AddAccessAllowedAce( acl, ACL_REVISION, KEY_READ, &world );
+        ok( ret, "got error %lu\n", GetLastError() );
+        ret = GetAce( acl, 0, (void **)&ace );
+        ok( ret, "got error %lu\n", GetLastError() );
+        if (sizes[i] != 0xffff) ace->AceSize = sizes[i];
+        expect = sizes[i] == 0xffff ? STATUS_SUCCESS : STATUS_INVALID_ACL;
+        InitializeSecurityDescriptor( sd_buffer, SECURITY_DESCRIPTOR_REVISION );
+        ret = SetSecurityDescriptorDacl( sd_buffer, TRUE, acl, FALSE );
+        ok( ret, "got error %lu\n", GetLastError() );
+
+        InitializeObjectAttributes( &attr, &name, 0, parent, sd_buffer );
+        sub = NULL;
+        status = pNtCreateKey( &sub, KEY_ALL_ACCESS, &attr, 0, NULL, REG_OPTION_VOLATILE, NULL );
+        ok( !status == !expect, "NtCreateKey returned %#lx\n", status );
+        todo_wine_if( expect ) ok( status == expect, "NtCreateKey returned %#lx\n", status );
+        if (!status)
+        {
+            CloseHandle( sub );
+            RegDeleteKeyA( parent, "sub" );
+        }
+        status = pNtSetSecurityObject( key, DACL_SECURITY_INFORMATION, sd_buffer );
+        ok( !status == !expect, "NtSetSecurityObject returned %#lx\n", status );
+        todo_wine_if( expect ) ok( status == expect, "NtSetSecurityObject returned %#lx\n", status );
+        winetest_pop_context();
+    }
+
+    RegCloseKey( key );
+    RegDeleteKeyA( parent, "set" );
+    RegCloseKey( parent );
+    err = RegDeleteKeyA( HKEY_CURRENT_USER, "Software\\WineTestMalformedAces" );
+    ok( !err, "got error %ld\n", err );
+}
+
 START_TEST(security)
 {
     init();
@@ -11505,6 +11575,7 @@ START_TEST(security)
     test_ConvertSecurityDescriptorToString();
     test_PrivateObjectSecurity();
     test_InitializeAcl();
+    test_malformed_aces();
     test_GetWindowsAccountDomainSid();
     test_primary_group_name();
     test_null_default_dacl();
