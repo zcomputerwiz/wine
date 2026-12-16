@@ -1435,7 +1435,7 @@ struct token *token_create_service_sid( unsigned int account, unsigned int sessi
     case SERVICE_ACCOUNT_SYSTEM:
         user = &local_system_sid;
         owner = &builtin_admins_sid;
-        primary_group = &builtin_admins_sid;
+        primary_group = &local_system_sid;  /* B295: measured on Windows 10, a LocalSystem service */
         group_count = ARRAY_SIZE( service_groups );
         privs = system_privs;
         priv_count = ARRAY_SIZE( system_privs );
