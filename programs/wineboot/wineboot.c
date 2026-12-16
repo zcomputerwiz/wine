@@ -985,6 +985,11 @@ static void create_volatile_environment_registry_key(void)
     if (SUCCEEDED(hr))
         set_reg_value( hkey, L"LOCALAPPDATA", path );
 
+    /* WineExplorer: the folder that TEMP and TMP name (%USERPROFILE%\AppData\Local\Temp, as in Windows' default profile)
+     * exists before the first program of a new account asks for it. shell32 creates it only when it writes TEMP itself,
+     * which it skips when the template prefix already holds the expand strings (B221). */
+    SHGetFolderPathAndSubDirW( NULL, CSIDL_LOCAL_APPDATA | CSIDL_FLAG_CREATE, NULL, SHGFP_TYPE_CURRENT, L"Temp", path );
+
     size = ARRAY_SIZE(computername) - 2;
     if (GetComputerNameW(&computername[2], &size))
     {
