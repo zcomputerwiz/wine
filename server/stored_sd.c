@@ -357,17 +357,16 @@ const struct security_descriptor *stored_sd_get( int unix_fd, struct stat *st )
     return ret;
 }
 
-/* B292: a server killed while it lent a file the owner's read or write bit leaves the bit behind. The file then differs
- * from what the descriptor was written for by such bits only, all of them more than it had, and the descriptor's own DACL
- * does not give them to the owner. Programs that add bits the DACL does give (clearing the read-only attribute) are not
- * taken for it. Any other difference leaves the descriptor ignored. */
-static int interrupted_mode( const struct stored_sd_header *hdr, const struct security_descriptor *sd,
-                             const struct stat *st )
+/* B292: a server killed while it lent a file the owner's read or write bit leaves that one bit behind. ntdll clears the
+ * read-only attribute by adding both, which adds the write bit alone to a file that has the read bit: neither is taken for
+ * a leftover, so a write bit left on a file the owner may read is not recognized. Any other difference than a leftover
+ * leaves the descriptor ignored. */
+static int interrupted_mode( const struct stored_sd_header *hdr, const struct stat *st )
 {
     mode_t now = st->st_mode & 07777, extra = now & ~hdr->perm;
 
-    return extra && !(hdr->perm & ~now) && !(extra & ~(S_IRUSR | S_IWUSR)) &&
-           !(sd_to_mode( sd, security_unix_uid_to_sid( st->st_uid ) ) & extra);
+    if (hdr->perm & ~now) return 0;
+    return extra == S_IRUSR || (extra == S_IWUSR && !(hdr->perm & S_IRUSR));
 }
 
 static const struct security_descriptor *read_stored_sd( int unix_fd, struct stat *st )
@@ -406,7 +405,7 @@ static const struct security_descriptor *read_stored_sd( int unix_fd, struct sta
     if (!sd_is_valid( sd, hdr.sd_len )) goto invalid;
     if (hdr.perm != (st->st_mode & 07777))
     {
-        if (!interrupted_mode( &hdr, sd, st )) { stored_sd_warn( "the file changed since it was written", st ); goto ignored; }
+        if (!interrupted_mode( &hdr, st )) { stored_sd_warn( "the file changed since it was written", st ); goto ignored; }
         stored_sd_warn( "an interrupted change is finished", st );
         st->st_mode = (st->st_mode & ~07777) | hdr.perm;  /* set by the caller */
     }
