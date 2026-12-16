@@ -41,6 +41,9 @@ static void _check_interface( unsigned int line, void *obj, const IID *iid, BOOL
 
 static void test_DisplayInformationStatics(void)
 {
+    IDisplayInformationStatics *statics;
+    DisplayOrientations orientations;
+    IDisplayInformation *display;
     IActivationFactory *factory;
     HSTRING str = NULL;
     HRESULT hr;
@@ -64,6 +67,19 @@ static void test_DisplayInformationStatics(void)
     check_interface( factory, &IID_IActivationFactory, TRUE );
     check_interface( factory, &IID_IDisplayInformationStatics, TRUE );
     check_interface( factory, &IID_IAgileObject, FALSE );
+
+    hr = IActivationFactory_QueryInterface( factory, &IID_IDisplayInformationStatics, (void **)&statics );
+    ok( hr == S_OK, "Got unexpected hr %#lx.\n", hr );
+    /* no view on this thread */
+    display = (void *)0xdeadbeef;
+    hr = IDisplayInformationStatics_GetForCurrentView( statics, &display );
+    ok( hr == HRESULT_FROM_WIN32( ERROR_NOT_FOUND ), "Got unexpected hr %#lx.\n", hr );
+    ok( !display, "Got unexpected display %p.\n", display );
+    orientations = 0xdeadbeef;
+    hr = IDisplayInformationStatics_get_AutoRotationPreferences( statics, &orientations );
+    ok( hr == S_OK, "Got unexpected hr %#lx.\n", hr );
+    ok( orientations == DisplayOrientations_None, "Got unexpected orientations %#x.\n", orientations );
+    IDisplayInformationStatics_Release( statics );
 
     ref = IActivationFactory_Release( factory );
     ok(ref == 1, "Got unexpected refcount %ld.\n", ref);

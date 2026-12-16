@@ -1,11 +1,12 @@
 MODULE  = windows.graphics.dll
-IMPORTS = combase ole32 shcore windowscodecs
+IMPORTS = combase ole32 shcore user32 windowscodecs
 
 SOURCES = \
 	async.c \
 	async_private.idl \
 	classes.idl \
 	codec.c \
+	display.c \
 	imaging.c \
 	main.c \
 	native.idl \

@@ -48,6 +48,9 @@
 /* exported by windowscodecs, not declared in the SDK headers */
 HRESULT WINAPI WICCreateImagingFactory_Proxy( UINT version, IWICImagingFactory **factory );
 
+extern HRESULT display_info_for_current_view( IDisplayInformation **out );
+extern HRESULT display_info_add_handler( EventRegistrationToken *token );
+
 extern IActivationFactory *software_bitmap_factory;
 extern IClassFactory *software_bitmap_native_class_factory;
 extern IActivationFactory *bitmap_decoder_factory;
