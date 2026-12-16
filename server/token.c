@@ -2394,6 +2394,18 @@ int proxy_set_sd( struct object *obj, const struct security_descriptor *sd, unsi
     return 0;
 }
 
+/* The rights to check for a request: what was asked for, with the generic rights mapped. A process's and a thread's
+ * rights that imply others (process_map_access, thread_map_access) are left as asked: Windows compares exactly those with
+ * the descriptor and adds the implied ones to what it granted, so the caller adds them with map_obj_access after the
+ * check (BXSRV-6). For every other type this is map_obj_access. */
+unsigned int map_request_access( struct object *obj, unsigned int access )
+{
+    if (obj->ops->type == &process_type || obj->ops->type == &thread_type) return default_map_access( obj, access );
+    return map_obj_access( obj, access );
+}
+
+/* check the rights asked for, as map_request_access gives them; a process's and a thread's granted rights come back
+ * without the implied ones */
 int check_object_access(struct token *token, struct object *obj, unsigned int *access)
 {
     struct generic_map mapping;
@@ -2412,7 +2424,7 @@ int check_object_access(struct token *token, struct object *obj, unsigned int *a
         return FALSE;
     }
 
-    mapping.all = map_obj_access( obj, GENERIC_ALL );
+    mapping.all = map_request_access( obj, GENERIC_ALL );
 
     /* as on Windows, an enabled SeDebugPrivilege opens any process or thread, whatever its descriptor says; the
      * descriptors of the system role's processes would otherwise shut out an administrator */
@@ -2441,9 +2453,9 @@ int check_object_access(struct token *token, struct object *obj, unsigned int *a
         return TRUE;
     }
 
-    mapping.read  = map_obj_access( obj, GENERIC_READ );
-    mapping.write = map_obj_access( obj, GENERIC_WRITE );
-    mapping.exec  = map_obj_access( obj, GENERIC_EXECUTE );
+    mapping.read  = map_request_access( obj, GENERIC_READ );
+    mapping.write = map_request_access( obj, GENERIC_WRITE );
+    mapping.exec  = map_request_access( obj, GENERIC_EXECUTE );
 
     /* Mandatory integrity check: check if object has a mandatory label */
     {

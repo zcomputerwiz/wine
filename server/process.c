@@ -207,7 +207,6 @@ struct type_descr process_type =
 
 static void process_dump( struct object *obj, int verbose );
 static struct object *process_get_sync( struct object *obj );
-static unsigned int process_map_access( struct object *obj, unsigned int access );
 static struct security_descriptor *process_get_sd( struct object *obj );
 static void process_poll_event( struct fd *fd, int event );
 
@@ -1186,7 +1185,8 @@ static struct object *process_get_sync( struct object *obj )
     return grab_object( process->sync );
 }
 
-static unsigned int process_map_access( struct object *obj, unsigned int access )
+/* also a process stand-in's (session0_xproc.c) */
+unsigned int process_map_access( struct object *obj, unsigned int access )
 {
     access = default_map_access( obj, access );
     if (access & PROCESS_QUERY_INFORMATION) access |= PROCESS_QUERY_LIMITED_INFORMATION;
