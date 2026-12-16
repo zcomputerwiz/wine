@@ -3569,6 +3569,9 @@ DECL_HANDLER(create_linked_token)
             elevation = TokenElevationTypeFull;
             break;
         default:
+            /* B296: LocalSystem has no linked token and Windows says so (measured, a service and a scheduled task); another
+             * account with the default elevation gets success and no handle (advapi32:security) */
+            if (equal_sid( token->user, &local_system_sid )) set_error( STATUS_NO_SUCH_LOGON_SESSION );
             release_object( token );
             return;
         }
