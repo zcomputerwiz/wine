@@ -704,11 +704,13 @@ static char *parent_name( const char *name, int *failed )
 }
 
 /* whether the parent may have a stored descriptor: one getxattr, so that a create in a directory without one costs
- * a single system call; the trusted read (stored_sd_get, through an open descriptor) follows only on a yes */
+ * a single system call; the trusted read (stored_sd_get, through an open descriptor) follows only on a yes. A parent whose
+ * attribute cannot be read here (its owner may add to it but not read it, or the root handle is an O_PATH one) may have
+ * one: the trusted read finds out (BXSRV-3) */
 static int parent_may_have_sd( int dir_fd, const char *name )
 {
     char *parent;
-    int failed, len;
+    int failed, len, ret;
 
     parent = parent_name( name, &failed );
     if (failed) return 0;
@@ -716,8 +718,9 @@ static int parent_may_have_sd( int dir_fd, const char *name )
                                           : xattr_fget( dir_fd, STORED_SD_XATTR, NULL, 0 );
     else if (parent[0] == '/' || dir_fd == AT_FDCWD) len = xattr_get( parent, STORED_SD_XATTR, NULL, 0 );
     else len = 0;  /* relative to another directory: no path to probe, take the full read */
+    ret = len >= 0 || errno == EACCES || errno == EBADF;
     free( parent );
-    return len >= 0;
+    return ret;
 }
 
 static struct security_descriptor *parent_stored_sd( int dir_fd, const char *name )
@@ -731,6 +734,10 @@ static struct security_descriptor *parent_stored_sd( int dir_fd, const char *nam
     parent = parent_name( name, &failed );
     if (failed) return NULL;
     fd = openat( dir_fd, parent ? parent : ".", O_RDONLY | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC );
+#ifdef O_PATH
+    /* BXSRV-3: the owner may add to the directory but not read it; stored_sd_get lends itself the read bit */
+    if (fd == -1 && errno == EACCES) fd = openat( dir_fd, parent ? parent : ".", O_PATH | O_DIRECTORY | O_CLOEXEC );
+#endif
     free( parent );
     if (fd == -1) return NULL;
     if (!fstat( fd, &st ) && (stored = stored_sd_get( fd, &st ))) ret = memdup( stored, sd_size( stored ) );
