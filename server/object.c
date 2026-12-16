@@ -679,14 +679,19 @@ static int is_unmeasured_type( const struct type_descr *type )
            type == &dxgk_shared_sync_type || type == &dxgk_shared_resource_type;
 }
 
-/* B297, BXSRV-1: a copy of a DACL as Windows stores it for an object: the generic rights of the ACEs that apply to the
- * object are replaced by its type's mapping, and the masks cut to the rights that GENERIC_ALL stands for. The rights a
- * process's or a thread's rights imply are not added: the access check adds them to what it grants (map_request_access).
- * Inherit-only ACEs stay as given. */
-static struct acl *map_dacl( const struct acl *dacl, struct object *obj )
+/* BXSRV-1: the mask of an ACE that applies to an object of this type, as Windows stores it: the generic rights are
+ * replaced by the type's mapping, and the result cut to the rights that GENERIC_ALL stands for. The rights a process's or a
+ * thread's rights imply are not added: the access check adds them to what it grants (map_request_access). */
+unsigned int map_ace_mask( const struct type_descr *type, unsigned int mask )
+{
+    mask = map_access( mask, &type->mapping );
+    return is_unmeasured_type( type ) ? mask : mask & type->mapping.all;
+}
+
+/* B297, BXSRV-1: a copy of a DACL as Windows stores it for an object of this type; inherit-only ACEs stay as given */
+struct acl *map_dacl( const struct acl *dacl, const struct type_descr *type )
 {
     struct acl *ret = memdup( dacl, dacl->size );
-    unsigned int valid = is_unmeasured_type( obj->ops->type ) ? ~0u : obj->ops->type->mapping.all;
     struct ace *ace;
     unsigned int i;
 
@@ -695,7 +700,7 @@ static struct acl *map_dacl( const struct acl *dacl, struct object *obj )
     {
         if (ace->type != ACCESS_ALLOWED_ACE_TYPE && ace->type != ACCESS_DENIED_ACE_TYPE) continue;
         if (ace->flags & INHERIT_ONLY_ACE) continue;
-        ace->mask = default_map_access( obj, ace->mask ) & valid;
+        ace->mask = map_ace_mask( type, ace->mask );
     }
     return ret;
 }
@@ -783,7 +788,7 @@ int set_sd_defaults_from_token( struct object *obj, const struct security_descri
         new_sd.dacl_len = 0;
         if (dacl)
         {
-            if (!(mapped_dacl = map_dacl( dacl, obj ))) goto failed;
+            if (!(mapped_dacl = map_dacl( dacl, obj->ops->type ))) goto failed;
             new_sd.dacl_len = dacl->size;
         }
     }
@@ -803,7 +808,7 @@ int set_sd_defaults_from_token( struct object *obj, const struct security_descri
             new_sd.dacl_len = 0;  /* a token without a default DACL: a NULL DACL */
             if (dacl)
             {
-                if (!(mapped_dacl = map_dacl( dacl, obj ))) goto failed;
+                if (!(mapped_dacl = map_dacl( dacl, obj->ops->type ))) goto failed;
                 new_sd.dacl_len = dacl->size;
             }
         }

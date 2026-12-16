@@ -188,6 +188,8 @@ extern struct object *find_object_index( const struct namespace *namespace, unsi
 extern struct fd *get_obj_fd( struct object *obj );
 extern struct object *get_obj_sync( struct object *obj );
 extern int default_set_sd( struct object *obj, const struct security_descriptor *sd, unsigned int set_info );
+extern unsigned int map_ace_mask( const struct type_descr *type, unsigned int mask );
+extern struct acl *map_dacl( const struct acl *dacl, const struct type_descr *type );
 extern int set_sd_defaults_from_token( struct object *obj, const struct security_descriptor *sd,
                                        unsigned int set_info, struct token *token );
 #ifdef DEBUG_OBJECTS
