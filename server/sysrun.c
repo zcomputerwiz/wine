@@ -545,6 +545,13 @@ int sysrun_mkdir( const char *path, mode_t mode )
     return ret;
 }
 
+int sysrun_rmdir( const char *path )
+{
+    int raised = sysrun_raise_for_current(), ret = rmdir( path );
+    sysrun_drop( raised );
+    return ret;
+}
+
 int sysrun_open( const char *path, int flags, mode_t mode )
 {
     int raised = sysrun_raise_for_current(), ret = open( path, flags, mode );
