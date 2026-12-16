@@ -967,9 +967,9 @@ static DWORD parse_ace_rights( const WCHAR **string_ptr )
 
     while (*string != ';')
     {
-        DWORD right = parse_ace_right( &string );
-        if (!right) return 0;
-        rights |= right;
+        const WCHAR *start = string;
+        rights |= parse_ace_right( &string );
+        if (string == start) return 0;  /* not a right; a number may be 0 */
     }
 
     *string_ptr = string;
