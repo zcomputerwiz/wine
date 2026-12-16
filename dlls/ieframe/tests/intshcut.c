@@ -540,7 +540,8 @@ static void test_open_properties(void)
         winetest_pop_context();
     }
 
-    /* only an icon index */
+    /* only an icon index, which does not fit in 16 bits */
+    values[1].lVal = 70000;
     hr = CoCreateInstance(&CLSID_InternetShortcut, NULL, CLSCTX_ALL, &IID_IUniformResourceLocatorW, (void **)&url);
     ok(hr == S_OK, "got 0x%08lx\n", hr);
     url->lpVtbl->SetURL(url, L"http://www.winehq.org/", 0);
@@ -553,7 +554,7 @@ static void test_open_properties(void)
     IPropertyStorage_Release(storage);
     hr = IPersistFile_Save(file, path, TRUE);
     ok(hr == S_OK, "got 0x%08lx\n", hr);
-    check_shortcut_file(path, L"none", L"4");
+    check_shortcut_file(path, L"none", L"70000");
     DeleteFileW(path);
     IPersistFile_Release(file);
     IPropertySetStorage_Release(set);

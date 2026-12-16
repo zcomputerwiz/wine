@@ -772,7 +772,7 @@ static HRESULT WINAPI PersistFile_Save(IPersistFile *pFile, LPCOLESTR pszFileNam
 
                 if (pvread[1].vt != VT_EMPTY)
                 {
-                    sprintf(indexString, "ICONINDEX=%d", pvread[1].iVal);
+                    sprintf(indexString, "ICONINDEX=%ld", pvread[1].vt == VT_I2 ? pvread[1].iVal : pvread[1].lVal);
                     WriteFile(file, indexString, lstrlenA(indexString), &bytesWritten, NULL);
                     WriteFile(file, str_eol, lstrlenA(str_eol), &bytesWritten, NULL);
                 }
