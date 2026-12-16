@@ -428,6 +428,138 @@ static void test_SetURLFlags(void)
     urlA->lpVtbl->Release(urlA);
 }
 
+#define check_shortcut_file(a,b,c) check_shortcut_file_(__LINE__,a,b,c)
+static void check_shortcut_file_(unsigned int line, const WCHAR *path, const WCHAR *icon, const WCHAR *index)
+{
+    WCHAR buffer[MAX_PATH];
+
+    GetPrivateProfileStringW(L"InternetShortcut", L"URL", L"none", buffer, ARRAY_SIZE(buffer), path);
+    ok_(__FILE__,line)(!wcscmp(buffer, L"http://www.winehq.org/"), "got URL %s\n", wine_dbgstr_w(buffer));
+    GetPrivateProfileStringW(L"InternetShortcut", L"IconFile", L"none", buffer, ARRAY_SIZE(buffer), path);
+    ok_(__FILE__,line)(!wcscmp(buffer, icon), "got icon %s\n", wine_dbgstr_w(buffer));
+    GetPrivateProfileStringW(L"InternetShortcut", L"IconIndex", L"none", buffer, ARRAY_SIZE(buffer), path);
+    ok_(__FILE__,line)(!wcscmp(buffer, index), "got index %s\n", wine_dbgstr_w(buffer));
+}
+
+/* the properties of a shortcut can be opened several times, and the shortcut can be saved while they are open */
+static void test_open_properties(void)
+{
+    static const DWORD modes[] =
+    {
+        STGM_WRITE, STGM_READWRITE, STGM_READ,
+        STGM_WRITE | STGM_SHARE_EXCLUSIVE, STGM_READWRITE | STGM_SHARE_EXCLUSIVE, STGM_READ | STGM_SHARE_EXCLUSIVE,
+    };
+    IPropertyStorage *storage, *storage2;
+    IUniformResourceLocatorW *url;
+    IPropertySetStorage *set;
+    PROPVARIANT values[2], v;
+    IPersistFile *file;
+    WCHAR path[MAX_PATH];
+    unsigned int i, j;
+    PROPSPEC specs[2];
+    ULONG refcount;
+    HRESULT hr;
+
+    GetTempPathW(MAX_PATH, path);
+    lstrcatW(path, L"testopen.url");
+
+    specs[0].ulKind = PRSPEC_PROPID;
+    specs[0].propid = PID_IS_ICONFILE;
+    specs[1].ulKind = PRSPEC_PROPID;
+    specs[1].propid = PID_IS_ICONINDEX;
+
+    for (i = 0; i < ARRAY_SIZE(modes); ++i)
+    {
+        BOOL readonly = (modes[i] & 0xf) == STGM_READ;
+
+        winetest_push_context("mode %#lx", modes[i]);
+
+        hr = CoCreateInstance(&CLSID_InternetShortcut, NULL, CLSCTX_ALL, &IID_IUniformResourceLocatorW, (void **)&url);
+        ok(hr == S_OK, "got 0x%08lx\n", hr);
+        hr = url->lpVtbl->SetURL(url, L"http://www.winehq.org/", 0);
+        ok(hr == S_OK, "got 0x%08lx\n", hr);
+        hr = url->lpVtbl->QueryInterface(url, &IID_IPropertySetStorage, (void **)&set);
+        ok(hr == S_OK, "got 0x%08lx\n", hr);
+        hr = url->lpVtbl->QueryInterface(url, &IID_IPersistFile, (void **)&file);
+        ok(hr == S_OK, "got 0x%08lx\n", hr);
+
+        hr = IPropertySetStorage_Open(set, &FMTID_Intshcut, modes[i], &storage);
+        ok(hr == S_OK, "got 0x%08lx\n", hr);
+
+        values[0].vt = VT_LPWSTR;
+        values[0].pwszVal = (WCHAR *)L"C:\\test.ico";
+        values[1].vt = VT_I4;
+        values[1].lVal = 3;
+        hr = IPropertyStorage_WriteMultiple(storage, 2, specs, values, 0);
+        ok(hr == (readonly ? STG_E_ACCESSDENIED : S_OK), "got 0x%08lx\n", hr);
+
+        for (j = 0; j < ARRAY_SIZE(modes); ++j)
+        {
+            storage2 = NULL;
+            hr = IPropertySetStorage_Open(set, &FMTID_Intshcut, modes[j], &storage2);
+            ok(hr == S_OK, "mode %#lx: got 0x%08lx\n", modes[j], hr);
+            if (hr != S_OK) continue;
+            ok(storage2 != storage, "got the same object\n");
+            PropVariantInit(&v);
+            hr = IPropertyStorage_ReadMultiple(storage2, 1, &specs[1], &v);
+            ok(hr == (readonly ? S_FALSE : S_OK), "got 0x%08lx\n", hr);
+            if (!readonly) ok(v.vt == VT_I4 && v.lVal == 3, "got type %d, %ld\n", v.vt, v.lVal);
+            IPropertyStorage_Release(storage2);
+        }
+
+        hr = IPersistFile_Save(file, path, TRUE);
+        ok(hr == S_OK, "got 0x%08lx\n", hr);
+        if (readonly) check_shortcut_file(path, L"none", L"none");
+        else check_shortcut_file(path, L"C:\\test.ico", L"3");
+
+        hr = IPropertyStorage_DeleteMultiple(storage, 1, specs);
+        ok(hr == E_NOTIMPL, "got 0x%08lx\n", hr);
+        hr = IPropertyStorage_Revert(storage);
+        ok(hr == E_NOTIMPL, "got 0x%08lx\n", hr);
+        hr = IPropertySetStorage_Delete(set, &FMTID_Intshcut);
+        ok(hr == STG_E_ACCESSDENIED, "got 0x%08lx\n", hr);
+        hr = IPropertySetStorage_Create(set, &FMTID_Intshcut, NULL, PROPSETFLAG_DEFAULT,
+                STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, &storage2);
+        ok(hr == E_NOTIMPL, "got 0x%08lx\n", hr);
+
+        IPersistFile_Release(file);
+        IPropertySetStorage_Release(set);
+        refcount = url->lpVtbl->Release(url);
+        ok(!refcount, "got refcount %lu\n", refcount);
+
+        values[1].lVal = 4;
+        hr = IPropertyStorage_WriteMultiple(storage, 1, &specs[1], &values[1], 0);
+        ok(hr == (readonly ? STG_E_ACCESSDENIED : S_OK), "got 0x%08lx\n", hr);
+        PropVariantInit(&v);
+        hr = IPropertyStorage_ReadMultiple(storage, 1, &specs[1], &v);
+        ok(hr == (readonly ? S_FALSE : S_OK), "got 0x%08lx\n", hr);
+        if (!readonly) ok(v.vt == VT_I4 && v.lVal == 4, "got type %d, %ld\n", v.vt, v.lVal);
+        IPropertyStorage_Release(storage);
+
+        DeleteFileW(path);
+        winetest_pop_context();
+    }
+
+    /* only an icon index */
+    hr = CoCreateInstance(&CLSID_InternetShortcut, NULL, CLSCTX_ALL, &IID_IUniformResourceLocatorW, (void **)&url);
+    ok(hr == S_OK, "got 0x%08lx\n", hr);
+    url->lpVtbl->SetURL(url, L"http://www.winehq.org/", 0);
+    url->lpVtbl->QueryInterface(url, &IID_IPropertySetStorage, (void **)&set);
+    url->lpVtbl->QueryInterface(url, &IID_IPersistFile, (void **)&file);
+    hr = IPropertySetStorage_Open(set, &FMTID_Intshcut, STGM_WRITE, &storage);
+    ok(hr == S_OK, "got 0x%08lx\n", hr);
+    hr = IPropertyStorage_WriteMultiple(storage, 1, &specs[1], &values[1], 0);
+    ok(hr == S_OK, "got 0x%08lx\n", hr);
+    IPropertyStorage_Release(storage);
+    hr = IPersistFile_Save(file, path, TRUE);
+    ok(hr == S_OK, "got 0x%08lx\n", hr);
+    check_shortcut_file(path, L"none", L"4");
+    DeleteFileW(path);
+    IPersistFile_Release(file);
+    IPropertySetStorage_Release(set);
+    url->lpVtbl->Release(url);
+}
+
 static void test_InternetShortcut(void)
 {
     IUniformResourceLocatorA *url;
@@ -444,6 +576,7 @@ static void test_InternetShortcut(void)
     test_NullURLs();
     test_SetURLFlags();
     test_ReadAndWriteProperties();
+    test_open_properties();
     test_Load();
 }
 
