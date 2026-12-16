@@ -4097,3 +4097,173 @@ int object_is_registry_key( struct object *obj )
 {
     return obj->ops == &key_ops;
 }
+
+/* WineExplorer B284 (R1, docs/SESSION0_REVERSE_PIPES.md): session 0's remembered set of ncalrpc names, in its machine
+ * registry under HKLM\System\WineExplorer\Session0LrpcNames. One REG_SZ value per name; its data is the Unix path of
+ * the image that made the name, one byte per character (empty: no image known). SYSTEM and Administrators only. */
+static const WCHAR lrpc_names_path[] = {'M','a','c','h','i','n','e','\\','S','y','s','t','e','m','\\',
+                                        'W','i','n','e','E','x','p','l','o','r','e','r','\\',
+                                        'S','e','s','s','i','o','n','0','L','r','p','c','N','a','m','e','s'};
+
+static struct security_descriptor *lrpc_names_sd(void)
+{
+    size_t sys_len = sid_len( &local_system_sid ), admins_len = sid_len( &builtin_admins_sid );
+    size_t dacl_len = sizeof(struct acl) + 2 * sizeof(struct ace) + sys_len + admins_len;
+    struct security_descriptor *sd;
+    struct acl *dacl;
+    struct sid *sid;
+
+    if (!(sd = mem_alloc( sizeof(*sd) + 2 * sys_len + dacl_len ))) return NULL;
+    sd->control   = SE_DACL_PRESENT | SE_DACL_PROTECTED;
+    sd->owner_len = sys_len;
+    sd->group_len = sys_len;
+    sd->sacl_len  = 0;
+    sd->dacl_len  = dacl_len;
+    sid = copy_sid( (struct sid *)(sd + 1), &local_system_sid );
+    copy_sid( sid, &local_system_sid );
+    dacl = (struct acl *)((char *)(sd + 1) + 2 * sys_len);
+    dacl->revision = ACL_REVISION;
+    dacl->pad1     = 0;
+    dacl->size     = dacl_len;
+    dacl->count    = 2;
+    dacl->pad2     = 0;
+    set_ace( set_ace( ace_first( dacl ), &local_system_sid, ACCESS_ALLOWED_ACE_TYPE, 0, KEY_ALL_ACCESS ),
+             &builtin_admins_sid, ACCESS_ALLOWED_ACE_TYPE, 0, KEY_ALL_ACCESS );
+    return sd;
+}
+
+/* the set's key (a reference), made with its descriptor when create is set; NULL when there is none */
+static struct key *lrpc_names_key( int create )
+{
+    struct unicode_str path = { lrpc_names_path, sizeof(lrpc_names_path) };
+    struct security_descriptor *sd;
+    struct key *key;
+
+    if (!root_key) return NULL;
+    if ((key = find_subkey_by_path( root_key, lrpc_names_path, sizeof(lrpc_names_path) )))
+        return (struct key *)grab_object( key );
+    if (!create || !(key = create_key_recursive( root_key, path, current_time ))) return NULL;
+    if ((sd = lrpc_names_sd()))
+    {
+        default_set_sd( &key->obj, sd, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
+                        DACL_SECURITY_INFORMATION );
+        free( sd );
+    }
+    make_dirty( key );
+    return key;
+}
+
+/* the set is written within a second, not at the next 5 s save (a crash soon after the name was made keeps it);
+ * names made in a burst share one save */
+static struct timeout_user *lrpc_names_timer;
+
+static void lrpc_names_save_now( void *private )
+{
+    int i;
+
+    lrpc_names_timer = NULL;
+    if (fchdir( config_dir_fd ) == -1) return;
+    for (i = 0; i < save_branch_count; i++) save_branch( &save_branch_info[i] );
+    if (fchdir( server_dir_fd ) == -1) fatal_error( "chdir to server dir: %s\n", strerror( errno ));
+}
+
+static void lrpc_names_save(void)
+{
+    if (!lrpc_names_timer) lrpc_names_timer = add_timeout_user( -TICKS_PER_SEC, lrpc_names_save_now, NULL );
+}
+
+/* is NAME in the set? Its image into image (NUL-terminated, cut to size) */
+int lrpc_names_find( const WCHAR *name, data_size_t len, char *image, size_t size )
+{
+    struct unicode_str value_name = { name, len };
+    struct key_value *value;
+    struct key *key;
+    size_t i, n;
+    int index;
+
+    if (!size || !(key = lrpc_names_key( 0 ))) return 0;
+    if (!(value = find_value( key, value_name, &index )))
+    {
+        release_object( key );
+        return 0;
+    }
+    n = value->type == REG_SZ ? value->len / sizeof(WCHAR) : 0;
+    for (i = 0; i < n && i < size - 1 && ((const WCHAR *)value->data)[i]; i++)
+        image[i] = (char)((const WCHAR *)value->data)[i];
+    image[i] = 0;
+    release_object( key );
+    return 1;
+}
+
+/* the number of names in the set, and the name and image at index (for the eviction of gone images) */
+unsigned int lrpc_names_count(void)
+{
+    struct key *key = lrpc_names_key( 0 );
+    unsigned int count = key ? key->last_value + 1 : 0;
+
+    if (key) release_object( key );
+    return count;
+}
+
+int lrpc_names_at( unsigned int index, WCHAR *name, data_size_t *len, char *image, size_t size )
+{
+    struct key_value *value;
+    struct key *key;
+    size_t i, n;
+
+    if (!size || !(key = lrpc_names_key( 0 ))) return 0;
+    if ((int)index > key->last_value || key->values[index].namelen > *len)
+    {
+        release_object( key );
+        return 0;
+    }
+    value = &key->values[index];
+    memcpy( name, value->name, value->namelen );
+    *len = value->namelen;
+    n = value->type == REG_SZ ? value->len / sizeof(WCHAR) : 0;
+    for (i = 0; i < n && i < size - 1 && ((const WCHAR *)value->data)[i]; i++)
+        image[i] = (char)((const WCHAR *)value->data)[i];
+    image[i] = 0;
+    release_object( key );
+    return 1;
+}
+
+/* add NAME with its image (or update its image), and save; 0 when it could not be stored */
+int lrpc_names_add( const WCHAR *name, data_size_t len, const char *image )
+{
+    struct unicode_str value_name = { name, len };
+    size_t i, n = strlen( image );
+    struct key *key;
+    WCHAR *data;
+    int ok;
+
+    if (!(data = mem_alloc( (n + 1) * sizeof(WCHAR) ))) return 0;
+    for (i = 0; i <= n; i++) data[i] = (unsigned char)image[i];
+    if (!(key = lrpc_names_key( 1 )))
+    {
+        free( data );
+        return 0;
+    }
+    clear_error();
+    set_value( key, value_name, REG_SZ, data, (n + 1) * sizeof(WCHAR) );
+    ok = !get_error();
+    make_dirty( key );
+    release_object( key );
+    free( data );
+    lrpc_names_save();
+    return ok;
+}
+
+void lrpc_names_remove( const WCHAR *name, data_size_t len )
+{
+    struct unicode_str value_name = { name, len };
+    struct key *key = lrpc_names_key( 0 );
+
+    if (!key) return;
+    clear_error();
+    delete_value( key, value_name );
+    clear_error();
+    make_dirty( key );
+    release_object( key );
+    lrpc_names_save();
+}

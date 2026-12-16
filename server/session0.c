@@ -1615,7 +1615,7 @@ static void session0_link_event( struct fd *fd, int event )
         else
         {
             int session = peer_session( link );  /* R9: the session of the bridge's peer server */
-            unsigned int client_pid, lease, access, sqos, granted = 0, server_pid = 0;
+            unsigned int client_pid, lease, access, sqos, granted = 0, server_pid = 0, server_session = 0;
             const char *extra = (const char *)(hdr + 1) + hdr->desc_size + hdr->name_size;
 
             memcpy( name, (const char *)(hdr + 1) + hdr->desc_size, hdr->name_size );
@@ -1635,8 +1635,9 @@ static void session0_link_event( struct fd *fd, int event )
             else
             {
                 fcntl( channel, F_SETFL, O_NONBLOCK );
-                reply.status = pipe_bridge_accept( token, name, hdr->name_size, channel, link->peer_uid, session,
-                                                   client_pid, lease, access, sqos, &granted, &server_pid );
+                reply.status = pipe_bridge_accept( token, name, hdr->name_size, channel, link->peer_uid, session, 0,
+                                                   client_pid, lease, access, sqos, &granted, &server_pid,
+                                                   &server_session );
             }
             if (!reply.status)
             {
