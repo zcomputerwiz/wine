@@ -121,6 +121,7 @@ extern BOOL ui_pointer_args_handled( IPointerEventArgs *args );
 
 /* the dispatcher of a window (dispatcher.c) */
 extern HRESULT ui_dispatcher_create( ICoreDispatcher **out );
+extern IUnknown **ui_dispatcher_accelerator_handlers( ICoreDispatcher *dispatcher, unsigned int *count );
 extern HRESULT ui_dispatcher_post( ICoreDispatcher *dispatcher, CoreDispatcherPriority priority,
                                    void (*callback)( void *context ), void *context );
 extern void ui_dispatcher_quit( ICoreDispatcher *dispatcher );

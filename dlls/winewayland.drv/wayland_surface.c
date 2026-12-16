@@ -350,9 +350,6 @@ void wayland_surface_update_scale(HWND hwnd)
         surface->wex_host_attempted = FALSE;
     }
 
-    /* reattach client surfaces as their rects have changed */
-    update_client_surfaces(hwnd);
-
     /* the subsurface rect has changed */
     if (surface->role == WAYLAND_SURFACE_ROLE_SUBSURFACE)
     {
@@ -361,6 +358,11 @@ void wayland_surface_update_scale(HWND hwnd)
     }
 
     wayland_win_data_release(data);
+
+    /* Reattach the client surfaces as their rects have changed. Not under win_data_mutex: update_client_surfaces takes
+     * win32u's surfaces_lock, and a thread that holds that lock calls the driver's client surface update, which takes
+     * win_data_mutex (B290: the two orders deadlocked a window creating an owned popup while the scale arrived). */
+    update_client_surfaces(hwnd);
 
     NtUserExposeWindowSurface(hwnd, 0, NULL);
 }

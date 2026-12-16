@@ -11814,6 +11814,124 @@ static void test_malformed_aces(void)
     ok( !err, "got error %ld\n", err );
 }
 
+/* a new key whose DACL, with what it inherits, does not fit into an ACL is not created */
+static void test_large_key_dacl(void)
+{
+    static const struct
+    {
+        const char *name;
+        unsigned int parent;    /* inherit-only entries with a generic right in the parent: each gives the new key two */
+        unsigned int given;     /* plain entries given at creation */
+        unsigned int given_gen; /* inheritable entries with a generic right given at creation */
+        LONG err;
+        BOOL todo;
+    }
+    tests[] =
+    {
+        { "fits",                       909,    0,    0, ERROR_SUCCESS },
+        { "one too many",               910,    0,    0, ERROR_BAD_INHERITANCE_ACL },
+        { "far too many",              1800,    0,    0, ERROR_BAD_INHERITANCE_ACL },
+        { "given and inherited fit",    500,  818,    0, ERROR_SUCCESS },
+        /* Windows adds nothing inherited to a DACL that is given */
+        { "given and inherited",        500,  819,    0, ERROR_SUCCESS, TRUE },
+        { "given fits",                   0,    0,  900, ERROR_SUCCESS },
+        /* Windows gives the key one entry for each of these, Wine two */
+        { "given",                        0,    0, 1800, ERROR_SUCCESS, TRUE },
+    };
+    SID_IDENTIFIER_AUTHORITY nt = { SECURITY_NT_AUTHORITY };
+    char sd_buffer[SECURITY_DESCRIPTOR_MIN_LENGTH], user_buffer[256];
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), sd_buffer };
+    TOKEN_USER *user = (TOKEN_USER *)user_buffer;
+    HKEY parent, key;
+    DWORD size, count;
+    HANDLE token;
+    unsigned int i, j;
+    LONG err;
+    BOOL ret;
+    ACL *acl;
+    PSID sid;
+
+    ret = OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY, &token );
+    ok( ret, "got error %lu\n", GetLastError() );
+    ret = GetTokenInformation( token, TokenUser, user, sizeof(user_buffer), &size );
+    ok( ret, "got error %lu\n", GetLastError() );
+    CloseHandle( token );
+    if (GetLengthSid( user->User.Sid ) != 28)
+    {
+        skip( "the user's SID has %lu bytes\n", GetLengthSid( user->User.Sid ) );
+        return;
+    }
+    ret = AllocateAndInitializeSid( &nt, 5, 21, 1, 1, 1, 0, 0, 0, 0, &sid );
+    ok( ret, "got error %lu\n", GetLastError() );
+    acl = malloc( 0xfffc );
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context( "%s", tests[i].name );
+
+        /* every entry has 36 bytes; a DACL has 8 more, and here an entry for the user */
+        InitializeAcl( acl, 0xfffc, ACL_REVISION );
+        ret = AddAccessAllowedAceEx( acl, ACL_REVISION, CONTAINER_INHERIT_ACE, KEY_ALL_ACCESS, user->User.Sid );
+        for (j = 0; ret && j < tests[i].parent; j++)
+        {
+            *GetSidSubAuthority( sid, 4 ) = 1000 + j;
+            ret = AddAccessAllowedAceEx( acl, ACL_REVISION, CONTAINER_INHERIT_ACE | INHERIT_ONLY_ACE, GENERIC_READ, sid );
+        }
+        ok( ret, "got error %lu\n", GetLastError() );
+        InitializeSecurityDescriptor( sd_buffer, SECURITY_DESCRIPTOR_REVISION );
+        SetSecurityDescriptorDacl( sd_buffer, TRUE, acl, FALSE );
+        SetSecurityDescriptorControl( sd_buffer, SE_DACL_PROTECTED, SE_DACL_PROTECTED );
+        err = RegCreateKeyExA( HKEY_CURRENT_USER, "Software\\WineTestLargeDacl", 0, NULL, REG_OPTION_VOLATILE, KEY_ALL_ACCESS,
+                               &sa, &parent, NULL );
+        ok( !err, "got error %ld\n", err );
+        if (err)
+        {
+            winetest_pop_context();
+            continue;
+        }
+
+        InitializeAcl( acl, 0xfffc, ACL_REVISION );
+        ret = AddAccessAllowedAceEx( acl, ACL_REVISION, 0, KEY_ALL_ACCESS, user->User.Sid );
+        for (j = 0; ret && j < tests[i].given + tests[i].given_gen; j++)
+        {
+            *GetSidSubAuthority( sid, 4 ) = 5000 + j;
+            if (j < tests[i].given) ret = AddAccessAllowedAceEx( acl, ACL_REVISION, 0, KEY_QUERY_VALUE, sid );
+            else ret = AddAccessAllowedAceEx( acl, ACL_REVISION, CONTAINER_INHERIT_ACE, GENERIC_READ, sid );
+        }
+        ok( ret, "got error %lu\n", GetLastError() );
+        InitializeSecurityDescriptor( sd_buffer, SECURITY_DESCRIPTOR_REVISION );
+        SetSecurityDescriptorDacl( sd_buffer, TRUE, acl, FALSE );
+        key = NULL;
+        err = RegCreateKeyExA( parent, "sub", 0, NULL, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, j ? &sa : NULL, &key, NULL );
+        todo_wine_if( tests[i].todo ) ok( err == tests[i].err, "got error %ld\n", err );
+        if (!err)
+        {
+            size = 0;
+            err = RegGetKeySecurity( key, DACL_SECURITY_INFORMATION, NULL, &size );
+            ok( err == ERROR_INSUFFICIENT_BUFFER, "got error %ld\n", err );
+            count = 1 + (j ? j : 2 * tests[i].parent);
+            ok( size >= sizeof(SECURITY_DESCRIPTOR_RELATIVE) + sizeof(ACL) + count * 36, "got size %lu\n", size );
+            RegCloseKey( key );
+            err = RegDeleteKeyA( parent, "sub" );
+            ok( !err, "got error %ld\n", err );
+        }
+        else
+        {
+            count = ~0u;
+            err = RegQueryInfoKeyA( parent, NULL, NULL, NULL, &count, NULL, NULL, NULL, NULL, NULL, NULL, NULL );
+            ok( !err && !count, "got error %ld, %lu keys\n", err, count );
+            err = RegOpenKeyExA( parent, "sub", 0, MAXIMUM_ALLOWED, &key );
+            ok( err == ERROR_FILE_NOT_FOUND, "got error %ld\n", err );
+        }
+        RegCloseKey( parent );
+        err = RegDeleteKeyA( HKEY_CURRENT_USER, "Software\\WineTestLargeDacl" );
+        ok( !err, "got error %ld\n", err );
+        winetest_pop_context();
+    }
+    free( acl );
+    FreeSid( sid );
+}
+
 START_TEST(security)
 {
     init();
@@ -11871,6 +11989,7 @@ START_TEST(security)
     test_PrivateObjectSecurity();
     test_InitializeAcl();
     test_malformed_aces();
+    test_large_key_dacl();
     test_GetWindowsAccountDomainSid();
     test_primary_group_name();
     test_null_default_dacl();
