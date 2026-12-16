@@ -339,6 +339,8 @@ static void test_CoreApplication(void)
 static void test_DataTransferManager(void)
 {
     static const WCHAR *class_name = RuntimeClass_Windows_ApplicationModel_DataTransfer_DataTransferManager;
+    IDataTransferManagerStatics *statics;
+    IDataTransferManager *manager;
     IActivationFactory *factory;
     HSTRING str;
     HRESULT hr;
@@ -361,6 +363,16 @@ static void test_DataTransferManager(void)
     check_interface( factory, &IID_IActivationFactory, TRUE );
     check_interface( factory, &IID_IDataTransferManagerInterop, TRUE );
     check_interface( factory, &IID_IDataTransferManagerStatics, TRUE );
+    check_interface( factory, &IID_IDataTransferManagerStatics2, TRUE );
+
+    hr = IActivationFactory_QueryInterface( factory, &IID_IDataTransferManagerStatics, (void **)&statics );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    /* no view on this thread */
+    manager = (void *)0xdeadbeef;
+    hr = IDataTransferManagerStatics_GetForCurrentView( statics, &manager );
+    ok( hr == HRESULT_FROM_WIN32( ERROR_NOT_FOUND ), "got hr %#lx.\n", hr );
+    ok( !manager, "got manager %p.\n", manager );
+    IDataTransferManagerStatics_Release( statics );
 
     IActivationFactory_Release( factory );
 }
