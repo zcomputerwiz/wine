@@ -516,7 +516,8 @@ static HRESULT STDMETHODCALLTYPE d3d11_texture2d_QueryInterface(ID3D11Texture2D 
 
     TRACE("iface %p, riid %s, object %p.\n", iface, debugstr_guid(riid), object);
 
-    if (IsEqualGUID(riid, &IID_ID3D11Texture2D)
+    if (IsEqualGUID(riid, &IID_ID3D11Texture2D1)
+            || IsEqualGUID(riid, &IID_ID3D11Texture2D)
             || IsEqualGUID(riid, &IID_ID3D11Resource)
             || IsEqualGUID(riid, &IID_ID3D11DeviceChild)
             || IsEqualGUID(riid, &IID_IUnknown))
@@ -698,8 +699,34 @@ static void STDMETHODCALLTYPE d3d11_texture2d_GetDesc(ID3D11Texture2D *iface, D3
     desc->SampleDesc.Quality = wined3d_desc.multisample_quality;
 }
 
-static const struct ID3D11Texture2DVtbl d3d11_texture2d_vtbl =
+static void STDMETHODCALLTYPE d3d11_texture2d_GetDesc1(ID3D11Texture2D1 *iface, D3D11_TEXTURE2D_DESC1 *desc)
 {
+    D3D11_TEXTURE2D_DESC base;
+
+    TRACE("iface %p, desc %p.\n", iface, desc);
+
+    d3d11_texture2d_GetDesc((ID3D11Texture2D *)iface, &base);
+    desc->Width = base.Width;
+    desc->Height = base.Height;
+    desc->MipLevels = base.MipLevels;
+    desc->ArraySize = base.ArraySize;
+    desc->Format = base.Format;
+    desc->SampleDesc = base.SampleDesc;
+    desc->Usage = base.Usage;
+    desc->BindFlags = base.BindFlags;
+    desc->CPUAccessFlags = base.CPUAccessFlags;
+    desc->MiscFlags = base.MiscFlags;
+    desc->TextureLayout = D3D11_TEXTURE_LAYOUT_UNDEFINED;
+}
+
+/* ID3D11Texture2D1 extends ID3D11Texture2D: the same object answers both. */
+static const struct
+{
+    ID3D11Texture2DVtbl base;
+    void (STDMETHODCALLTYPE *GetDesc1)(ID3D11Texture2D1 *iface, D3D11_TEXTURE2D_DESC1 *desc);
+}
+d3d11_texture2d_vtbl =
+{{
     /* IUnknown methods */
     d3d11_texture2d_QueryInterface,
     d3d11_texture2d_AddRef,
@@ -715,13 +742,16 @@ static const struct ID3D11Texture2DVtbl d3d11_texture2d_vtbl =
     d3d11_texture2d_GetEvictionPriority,
     /* ID3D11Texture2D methods */
     d3d11_texture2d_GetDesc,
+},
+    /* ID3D11Texture2D1 methods */
+    d3d11_texture2d_GetDesc1,
 };
 
 struct d3d_texture2d *unsafe_impl_from_ID3D11Texture2D(ID3D11Texture2D *iface)
 {
     if (!iface)
         return NULL;
-    assert(iface->lpVtbl == &d3d11_texture2d_vtbl);
+    assert(iface->lpVtbl == &d3d11_texture2d_vtbl.base);
     return CONTAINING_RECORD(iface, struct d3d_texture2d, ID3D11Texture2D_iface);
 }
 
@@ -980,7 +1010,7 @@ HRESULT d3d_texture2d_create(struct d3d_device *device, const D3D11_TEXTURE2D_DE
     if (!(texture = calloc(1, sizeof(*texture))))
         return E_OUTOFMEMORY;
 
-    texture->ID3D11Texture2D_iface.lpVtbl = &d3d11_texture2d_vtbl;
+    texture->ID3D11Texture2D_iface.lpVtbl = &d3d11_texture2d_vtbl.base;
     texture->ID3D10Texture2D_iface.lpVtbl = &d3d10_texture2d_vtbl;
     texture->refcount = 1;
     wined3d_mutex_lock();
