@@ -63,6 +63,7 @@ struct core_window
     HWND hwnd;                  /* the native window, created on first need, on the thread of the window */
     SIZE size;                  /* its client size, for SizeChanged */
     BOOL pointer_inside;        /* the mouse is over the window (PointerEntered raised) */
+    BYTE system_keys[32];       /* bit per virtual key: pressed as a system key (WM_SYSKEYDOWN), until released */
     struct ui_pointer_state last_pointer;
     UINT32 frame_id;
 
@@ -98,7 +99,8 @@ static inline struct core_window *impl_from_ICoreWindow( ICoreWindow *iface )
 
 /* ---- the event arguments ------------------------------------------------------------------------ */
 
-enum args_kind { ARGS_CLOSED, ARGS_ACTIVATED, ARGS_VISIBILITY, ARGS_INPUT_ENABLED, ARGS_KEY, ARGS_CHARACTER, ARGS_SIZE };
+enum args_kind { ARGS_CLOSED, ARGS_ACTIVATED, ARGS_VISIBILITY, ARGS_INPUT_ENABLED, ARGS_KEY, ARGS_CHARACTER, ARGS_SIZE,
+                 ARGS_ACCELERATOR };
 
 struct event_args
 {
@@ -109,6 +111,7 @@ struct event_args
     IKeyEventArgs IKeyEventArgs_iface;
     ICharacterReceivedEventArgs ICharacterReceivedEventArgs_iface;
     IWindowSizeChangedEventArgs IWindowSizeChangedEventArgs_iface;
+    IAcceleratorKeyEventArgs IAcceleratorKeyEventArgs_iface;
     LONG ref;
     enum args_kind kind;
     boolean handled;
@@ -117,6 +120,7 @@ struct event_args
     VirtualKey virtual_key;
     UINT32 key_code;
     CorePhysicalKeyStatus key_status;
+    CoreAcceleratorKeyEventType accelerator_type;
     Size size;
 };
 
@@ -152,6 +156,8 @@ static HRESULT args_query( struct event_args *args, REFIID iid, void **out )
         *out = &args->ICharacterReceivedEventArgs_iface;
     else if (args->kind == ARGS_SIZE && IsEqualGUID( iid, &IID_IWindowSizeChangedEventArgs ))
         *out = &args->IWindowSizeChangedEventArgs_iface;
+    else if (args->kind == ARGS_ACCELERATOR && IsEqualGUID( iid, &IID_IAcceleratorKeyEventArgs ))
+        *out = &args->IAcceleratorKeyEventArgs_iface;
     else
     {
         *out = NULL;
@@ -186,6 +192,7 @@ static HRESULT args_class_name( struct event_args *args, HSTRING *name )
     case ARGS_KEY: class_name = L"Windows.UI.Core.KeyEventArgs"; break;
     case ARGS_CHARACTER: class_name = L"Windows.UI.Core.CharacterReceivedEventArgs"; break;
     case ARGS_SIZE: class_name = L"Windows.UI.Core.WindowSizeChangedEventArgs"; break;
+    case ARGS_ACCELERATOR: class_name = L"Windows.UI.Core.AcceleratorKeyEventArgs"; break;
     default: class_name = L"Windows.UI.Core.CoreWindowEventArgs"; break;
     }
     return WindowsCreateString( class_name, wcslen( class_name ), name );
@@ -378,6 +385,7 @@ ARGS_COMMON( input_enabled, IInputEnabledEventArgs, IInputEnabledEventArgs_iface
 ARGS_COMMON( key, IKeyEventArgs, IKeyEventArgs_iface )
 ARGS_COMMON( character, ICharacterReceivedEventArgs, ICharacterReceivedEventArgs_iface )
 ARGS_COMMON( size, IWindowSizeChangedEventArgs, IWindowSizeChangedEventArgs_iface )
+ARGS_COMMON( accelerator, IAcceleratorKeyEventArgs, IAcceleratorKeyEventArgs_iface )
 
 static HRESULT WINAPI input_enabled_args_get_InputEnabled( IInputEnabledEventArgs *iface, boolean *value )
 {
@@ -461,11 +469,43 @@ static const IWindowSizeChangedEventArgsVtbl size_args_vtbl =
     size_args_get_Size,
 };
 
+static HRESULT WINAPI accelerator_args_get_EventType( IAcceleratorKeyEventArgs *iface, CoreAcceleratorKeyEventType *value )
+{
+    *value = args_from_accelerator( iface )->accelerator_type;
+    return S_OK;
+}
+
+static HRESULT WINAPI accelerator_args_get_VirtualKey( IAcceleratorKeyEventArgs *iface, VirtualKey *value )
+{
+    *value = args_from_accelerator( iface )->virtual_key;
+    return S_OK;
+}
+
+static HRESULT WINAPI accelerator_args_get_KeyStatus( IAcceleratorKeyEventArgs *iface, CorePhysicalKeyStatus *value )
+{
+    *value = args_from_accelerator( iface )->key_status;
+    return S_OK;
+}
+
+static const IAcceleratorKeyEventArgsVtbl accelerator_args_vtbl =
+{
+    accelerator_args_QueryInterface,
+    accelerator_args_AddRef,
+    accelerator_args_Release,
+    accelerator_args_GetIids,
+    accelerator_args_GetRuntimeClassName,
+    accelerator_args_GetTrustLevel,
+    accelerator_args_get_EventType,
+    accelerator_args_get_VirtualKey,
+    accelerator_args_get_KeyStatus,
+};
+
 static struct event_args *args_create( enum args_kind kind )
 {
     struct event_args *args;
 
     if (!(args = calloc( 1, sizeof(*args) ))) return NULL;
+    args->IAcceleratorKeyEventArgs_iface.lpVtbl = &accelerator_args_vtbl;
     args->IInputEnabledEventArgs_iface.lpVtbl = &input_enabled_args_vtbl;
     args->IKeyEventArgs_iface.lpVtbl = &key_args_vtbl;
     args->ICharacterReceivedEventArgs_iface.lpVtbl = &character_args_vtbl;
@@ -763,6 +803,54 @@ static void window_raise_key( struct core_window *window, enum window_event even
     args_release( args );
 }
 
+/* AcceleratorKeyActivated of the window's dispatcher, raised for each key and character message before the window's
+ * own key events (KeyDown, KeyUp, CharacterReceived); returns whether a handler marked it handled, in which case the
+ * window's events are not raised for the message */
+static BOOL window_raise_accelerator( struct core_window *window, UINT msg, WPARAM wp, LPARAM lp )
+{
+    CoreAcceleratorKeyEventType type;
+    struct event_args *args;
+    unsigned int i, count;
+    IUnknown **handlers;
+    BOOL handled;
+
+    switch (msg)
+    {
+    case WM_KEYDOWN:     type = CoreAcceleratorKeyEventType_KeyDown; break;
+    case WM_KEYUP:       type = CoreAcceleratorKeyEventType_KeyUp; break;
+    case WM_CHAR:        type = CoreAcceleratorKeyEventType_Character; break;
+    case WM_DEADCHAR:    type = CoreAcceleratorKeyEventType_DeadCharacter; break;
+    case WM_SYSKEYDOWN:  type = CoreAcceleratorKeyEventType_SystemKeyDown; break;
+    case WM_SYSKEYUP:    type = CoreAcceleratorKeyEventType_SystemKeyUp; break;
+    case WM_SYSCHAR:     type = CoreAcceleratorKeyEventType_SystemCharacter; break;
+    case WM_SYSDEADCHAR: type = CoreAcceleratorKeyEventType_SystemDeadCharacter; break;
+    default: return FALSE;
+    }
+
+    handlers = ui_dispatcher_accelerator_handlers( window->dispatcher, &count );
+    if (!count || !(args = args_create( ARGS_ACCELERATOR )))
+    {
+        ui_handler_snapshot_free( handlers, count );
+        return FALSE;
+    }
+    args->accelerator_type = type;
+    args->virtual_key = wp;
+    args->key_status.RepeatCount = LOWORD( lp );
+    args->key_status.ScanCode = (lp >> 16) & 0xff;
+    args->key_status.IsExtendedKey = !!(lp & (1 << 24));
+    args->key_status.IsMenuKeyDown = !!(lp & (1 << 29));
+    args->key_status.WasKeyDown = !!(lp & (1 << 30));
+    args->key_status.IsKeyReleased = !!(lp & (1u << 31));
+    for (i = 0; i < count; i++)
+        ITypedEventHandler_CoreDispatcher_AcceleratorKeyEventArgs_Invoke(
+            (ITypedEventHandler_CoreDispatcher_AcceleratorKeyEventArgs *)handlers[i], window->dispatcher,
+            &args->IAcceleratorKeyEventArgs_iface );
+    ui_handler_snapshot_free( handlers, count );
+    handled = args->handled;
+    args_release( args );
+    return handled;
+}
+
 static VirtualKeyModifiers current_modifiers(void)
 {
     VirtualKeyModifiers modifiers = VirtualKeyModifiers_None;
@@ -875,19 +963,59 @@ static LRESULT CALLBACK core_window_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM
         }
         break;
 
+    /* Observed on Windows 10 19045 (tests/uwp/u1_1, present mode): every key and character message raises the
+     * dispatcher's AcceleratorKeyActivated first; KeyDown, KeyUp and CharacterReceived follow only for plain keys. A
+     * system key (Alt held: SystemKeyDown, SystemCharacter, SystemKeyUp) raises no window event, and neither does the
+     * plain key-up that ends a key pressed as a system key (the Alt key itself after Alt+1). */
     case WM_KEYDOWN:
-    case WM_SYSKEYDOWN:
+        window->system_keys[(wp & 0xff) / 8] &= ~(1 << (wp & 7));
+        if (window_raise_accelerator( window, msg, wp, lp ))
+        {
+            /* a handled key has no character either (Windows 10 19045). TranslateMessage has posted it already, with the
+             * key's own lparam; any other character in the queue is not this key's and stays */
+            MSG character;
+            while (PeekMessageW( &character, hwnd, WM_CHAR, WM_DEADCHAR, PM_NOREMOVE | PM_NOYIELD ) &&
+                   character.lParam == lp)
+                PeekMessageW( &character, hwnd, character.message, character.message, PM_REMOVE | PM_NOYIELD );
+            return 0;
+        }
         window_raise_key( window, EVENT_KEY_DOWN, ARGS_KEY, wp, lp, FALSE, &handled );
-        if (handled && msg == WM_KEYDOWN) return 0;
+        if (handled) return 0;
+        break;
+    case WM_SYSKEYDOWN:
+        window->system_keys[(wp & 0xff) / 8] |= 1 << (wp & 7);
+        if (window_raise_accelerator( window, msg, wp, lp )) return 0;
         break;
     case WM_KEYUP:
-    case WM_SYSKEYUP:
+        if (window->system_keys[(wp & 0xff) / 8] & (1 << (wp & 7)))
+        {
+            window->system_keys[(wp & 0xff) / 8] &= ~(1 << (wp & 7));
+            if (window_raise_accelerator( window, msg, wp, lp )) return 0;
+            break;
+        }
+        if (window_raise_accelerator( window, msg, wp, lp )) return 0;
         window_raise_key( window, EVENT_KEY_UP, ARGS_KEY, wp, lp, TRUE, &handled );
-        if (handled && msg == WM_KEYUP) return 0;
+        if (handled) return 0;
+        break;
+    case WM_SYSKEYUP:
+        window->system_keys[(wp & 0xff) / 8] &= ~(1 << (wp & 7));
+        if (window_raise_accelerator( window, msg, wp, lp )) return 0;
         break;
     case WM_CHAR:
+        if (window_raise_accelerator( window, msg, wp, lp )) return 0;
         window_raise_key( window, EVENT_CHARACTER_RECEIVED, ARGS_CHARACTER, wp, lp, FALSE, &handled );
         return 0;
+    case WM_DEADCHAR:
+    case WM_SYSDEADCHAR:
+        if (window_raise_accelerator( window, msg, wp, lp )) return 0;
+        break;
+    case WM_SYSCHAR:
+        if (window_raise_accelerator( window, msg, wp, lp )) return 0;
+        /* our choice, not measured: the window has no menu bar, so only Alt+Space (the system menu) goes on.
+         * DefWindowProc would track the menu for any other character, and that makes winex11 synchronize, and release,
+         * the keys in the middle of Alt+1 */
+        if (wp != ' ') return 0;
+        break;
 
     case WM_MOUSEMOVE:
         if (!window->pointer_inside)
