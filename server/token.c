@@ -257,21 +257,21 @@ void security_set_thread_token( struct thread *thread, obj_handle_t handle )
         }
         if (token && thread->process->token)
         {
-            /* WineExplorer B99, from Windows' SeTokenCanImpersonate: a token of a higher integrity than the thread's
-             * process, also with SeImpersonatePrivilege, and without that privilege an elevated token while the
+            /* WineExplorer B99, from Windows' SeTokenCanImpersonate: without an enabled SeImpersonatePrivilege in the
+             * thread's process, a token of a higher integrity than the process, or an elevated token while the
              * process is not elevated, goes to the thread as an identification-level copy. Measured: on Windows 11 a
              * Low integrity process may open and duplicate a Medium token of its user, but SetThreadToken and
              * ImpersonateLoggedOnUser with it give its thread an identification token; on Windows 10 the same holds
-             * for a Low copy of an elevated administrator's token (SeImpersonatePrivilege enabled) and its High
-             * parent. The rule's other part (another user's token) is left to the pipe servers
-             * (token_impersonation_level): Windows lets a process impersonate a token it got from LogonUser. */
+             * for a Low copy of an elevated administrator's token and its High parent (the lowering disabled the
+             * privilege, set_token_integrity_level), while the elevated administrator itself (privilege enabled)
+             * gets impersonation of a SYSTEM token. The rule's other part (another user's token) is left to the pipe
+             * servers (token_impersonation_level): Windows lets a process impersonate a token it got from LogonUser. */
             struct token *process_token = thread->process->token;
             int had = token->impersonation_level;
 
-            if (had > SecurityIdentification &&
+            if (had > SecurityIdentification && !token_has_privilege( process_token, SeImpersonatePrivilege ) &&
                 (token->integrity_rid > process_token->integrity_rid ||
-                 (!token_has_privilege( process_token, SeImpersonatePrivilege ) &&
-                  token_full_elevated( token ) && !token_full_elevated( process_token ))))
+                 (token_full_elevated( token ) && !token_full_elevated( process_token ))))
             {
                 struct token *copy = token_duplicate( token, FALSE, SecurityIdentification, NULL, NULL, 0, NULL, 0, FALSE );
 
@@ -1151,6 +1151,8 @@ int token_set_process_sd( struct object *obj, struct token *token )
     return ret;
 }
 
+static void token_disable_privileges_for_level( struct token *token, unsigned int integrity_rid );
+
 int token_assign_label( struct token *token, const struct sid *label )
 {
     struct security_descriptor *sd;
@@ -1159,9 +1161,17 @@ int token_assign_label( struct token *token, const struct sid *label )
     if ((sd = create_security_label_sd( token, label, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP )))
     {
         ret = set_sd_defaults_from_token( &token->obj, sd, LABEL_SECURITY_INFORMATION, token );
+        if (ret && label->sub_count > 0)
+        {
+            unsigned int rid = label->sub_auth[label->sub_count - 1];
+
+            /* every lowering path (SetTokenInformation, AppContainer tokens, filtered and session tokens) disables
+             * the enabled privileges the new level could not enable (privilege_allowed_at), as Windows does */
+            if (rid < token->integrity_rid) token_disable_privileges_for_level( token, rid );
+            token->integrity_rid = rid;
+        }
         if (ret)
         {
-            if (label->sub_count > 0) token->integrity_rid = label->sub_auth[label->sub_count - 1];
             allocate_luid( &token->modified_id );
         }
         free( sd );
@@ -1687,6 +1697,61 @@ static struct privilege *token_find_privilege( struct token *token, struct luid 
     return NULL;
 }
 
+/* may a token of this integrity level enable the privilege? Measured on Windows 10 with System, High, Medium and Low
+ * copies of an elevated administrator's token and of SYSTEM's, every privilege those tokens hold
+ * (docs/STOCK_CHANGES.md, "B99 correction", table G):
+ * - High and System: all.
+ * - Medium: all except SeTcb, SeTakeOwnership, SeLoadDriver, SeBackup, SeRestore, SeDebug, SeImpersonate and
+ *   SeDelegateSessionUserImpersonate.
+ * - Below Medium: only SeChangeNotify, SeUndock and SeIncreaseWorkingSet.
+ * Privileges neither token holds (SeCreateToken, SeRelabel, SeMachineAccount, SeSyncAgent, SeEnableDelegation,
+ * SeTrustedCredManAccess) could not be measured and are refused below High (fail closed).
+ * Without this, a Low copy whose SeImpersonatePrivilege the lowering disabled could enable it again and impersonate
+ * its High parent */
+static int privilege_allowed_at( struct luid luid, unsigned int integrity_rid )
+{
+    if (integrity_rid >= SECURITY_MANDATORY_HIGH_RID) return 1;
+    if (luid.high_part) return 0;
+    switch (luid.low_part)
+    {
+    case 23: /* SeChangeNotifyPrivilege */
+    case 25: /* SeUndockPrivilege */
+    case 33: /* SeIncreaseWorkingSetPrivilege */
+        return 1;
+    case 3:  /* SeAssignPrimaryTokenPrivilege */
+    case 4:  /* SeLockMemoryPrivilege */
+    case 16: /* SeCreatePermanentPrivilege */
+    case 21: /* SeAuditPrivilege */
+    case 5:  /* SeIncreaseQuotaPrivilege */
+    case 8:  /* SeSecurityPrivilege */
+    case 11: /* SeSystemProfilePrivilege */
+    case 12: /* SeSystemtimePrivilege */
+    case 13: /* SeProfileSingleProcessPrivilege */
+    case 14: /* SeIncreaseBasePriorityPrivilege */
+    case 15: /* SeCreatePagefilePrivilege */
+    case 19: /* SeShutdownPrivilege */
+    case 22: /* SeSystemEnvironmentPrivilege */
+    case 24: /* SeRemoteShutdownPrivilege */
+    case 28: /* SeManageVolumePrivilege */
+    case 30: /* SeCreateGlobalPrivilege */
+    case 34: /* SeTimeZonePrivilege */
+    case 35: /* SeCreateSymbolicLinkPrivilege */
+        return integrity_rid >= SECURITY_MANDATORY_MEDIUM_RID;
+    default: /* High only: 7, 9, 10, 17, 18, 20, 29, 36 measured; 2, 6, 26, 27, 31, 32 not measurable */
+        return 0;
+    }
+}
+
+/* lowering a token disables the enabled privileges its new level could not enable (measured: SeImpersonate and
+ * SeDebug at Medium and Low, SeCreateGlobal at Low; SeChangeNotify stays enabled at both) */
+static void token_disable_privileges_for_level( struct token *token, unsigned int integrity_rid )
+{
+    struct privilege *privilege;
+
+    LIST_FOR_EACH_ENTRY( privilege, &token->privileges, struct privilege, entry )
+        if (privilege->enabled && !privilege_allowed_at( privilege->luid, integrity_rid )) privilege->enabled = FALSE;
+}
+
 static unsigned int token_adjust_privileges( struct token *token, const struct luid_attr *privs,
                                              unsigned int count, struct luid_attr *mod_privs,
                                              unsigned int mod_privs_count )
@@ -1706,6 +1771,12 @@ static unsigned int token_adjust_privileges( struct token *token, const struct l
         }
 
         if (privs[i].attrs & SE_PRIVILEGE_REMOVED) privilege_remove( privilege );
+        else if ((privs[i].attrs & SE_PRIVILEGE_ENABLED) && !privilege->enabled &&
+                 !privilege_allowed_at( privs[i].luid, token->integrity_rid ))
+        {
+            /* Windows does not enable it at this level: success with ERROR_NOT_ALL_ASSIGNED, it stays disabled */
+            set_error( STATUS_NOT_ALL_ASSIGNED );
+        }
         else
         {
             /* save previous state for caller */
@@ -1785,18 +1856,21 @@ int token_below_impersonation( struct token *token )
     return token && !token->primary && token->impersonation_level < SecurityImpersonation;
 }
 
-/* Impersonation level a pipe server gets for a client token (Windows SeTokenCanImpersonate).
- * A client of higher integrity than the server gives identification, also with SeImpersonatePrivilege (B99: measured
- * on Windows 10 for SetThreadToken, which uses the same check). Without SeImpersonatePrivilege in the server's primary
- * token the level drops to identification too, unless the client has the server's user and is not elevated while
- * the server is not. The pipe server lowers it further to the level the client's quality of service allows. */
+/* Impersonation level a server gets for a client token (Windows SeTokenCanImpersonate), for SetThreadToken and a
+ * pipe's or port's client alike. An enabled SeImpersonatePrivilege in the server's primary token gives the client's
+ * level, also for a client of higher integrity (measured on Windows 10: an elevated administrator's process gets
+ * impersonation of SYSTEM both by SetThreadToken and by ImpersonateNamedPipeClient). Without it, a client of higher
+ * integrity gives identification, and so does any other client unless it has the server's user and is not elevated
+ * while the server is not. B99's Low copy of an elevated token gets identification of its parent because lowering
+ * the integrity level disables the privilege (set_token_integrity_level). The pipe server lowers the level further
+ * to what the client's quality of service allows. */
 int token_impersonation_level( struct token *client, struct token *server )
 {
     int level = client->primary ? SecurityImpersonation : client->impersonation_level;
 
     if (level > SecurityImpersonation) level = SecurityImpersonation;
-    if (client->integrity_rid > server->integrity_rid) return level < SecurityIdentification ? level : SecurityIdentification;
     if (token_has_privilege( server, SeImpersonatePrivilege )) return level;
+    if (client->integrity_rid > server->integrity_rid) return level < SecurityIdentification ? level : SecurityIdentification;
     /* identity, not access: a deny-only user (B201) is still that user here, as Windows' same-user rule compares the
      * user SIDs; a restriction narrows what the token is granted, not who it is */
     if (equal_sid( client->user, server->user ) && client->integrity_rid <= server->integrity_rid &&
@@ -3013,8 +3087,17 @@ DECL_HANDLER(create_lowbox_token)
         {
             unsigned int access;
 
+            struct privilege *priv, *next_priv;
+
             token->app_container = memdup( package_sid, sid_len( package_sid ) );
             token_assign_label( token, &low_label_sid );
+            /* an AppContainer token keeps only SeChangeNotifyPrivilege and SeIncreaseWorkingSetPrivilege, whatever
+             * its source held (measured on Windows 10: NtCreateLowBoxToken from an elevated administrator's token
+             * of 24 privileges gives 2, SeChangeNotify enabled, SeIncreaseWorkingSet disabled) */
+            LIST_FOR_EACH_ENTRY_SAFE( priv, next_priv, &token->privileges, struct privilege, entry )
+                if (!is_equal_luid( priv->luid, SeChangeNotifyPrivilege ) &&
+                    !is_equal_luid( priv->luid, SeIncreaseWorkingSetPrivilege ))
+                    privilege_remove( priv );
 
             /* Add capabilities */
             while (capabilities_size > 0)
@@ -3253,6 +3336,8 @@ DECL_HANDLER(set_token_integrity_level)
             return;
         }
         kept = token_keeps_system_group( token );
+        /* lowering disables what the new level could not enable (token_assign_label), so a Low copy of an elevated
+         * token no longer impersonates its High parent (token_impersonation_level, WineExplorer B99) */
         token_assign_label( token, &label_sid );
         if (kept && !token_keeps_system_group( token )) processes_lose_system_group( token );
         release_object( token );
