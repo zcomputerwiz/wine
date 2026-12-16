@@ -330,10 +330,11 @@ static int has_stored_sd( int unix_fd )
 
 static struct security_descriptor *last_read;  /* the descriptor returned by the last stored_sd_get */
 
-static const struct security_descriptor *read_stored_sd( int unix_fd, const struct stat *st );
+static const struct security_descriptor *read_stored_sd( int unix_fd, struct stat *st );
 
-/* the stored descriptor of an open file, if there is a valid one; valid until the next call */
-const struct security_descriptor *stored_sd_get( int unix_fd, const struct stat *st )
+/* the stored descriptor of an open file, if there is a valid one; valid until the next call. st gets the file's mode
+ * when an interrupted change is finished here (interrupted_mode). */
+const struct security_descriptor *stored_sd_get( int unix_fd, struct stat *st )
 {
     const struct security_descriptor *ret;
     mode_t mode = st->st_mode & 07777;
@@ -347,11 +348,29 @@ const struct security_descriptor *stored_sd_get( int unix_fd, const struct stat 
      * has a stored descriptor and not that bit (an empty DACL) gets it for the read. */
     lent = !(mode & S_IRUSR) && has_stored_sd( unix_fd ) && !sysrun_fchmod( unix_fd, mode | S_IRUSR );
     ret = read_stored_sd( unix_fd, st );
-    if (lent && sysrun_fchmod( unix_fd, mode ) == -1) stored_sd_warn( "the mode cannot be set back", st );
+    if ((lent || (st->st_mode & 07777) != mode) && sysrun_fchmod( unix_fd, st->st_mode & 07777 ) == -1)
+    {
+        stored_sd_warn( "the mode cannot be set back", st );
+        fstat( unix_fd, st );
+        return NULL;  /* not the mode the descriptor was written for */
+    }
     return ret;
 }
 
-static const struct security_descriptor *read_stored_sd( int unix_fd, const struct stat *st )
+/* B292: a server killed while it lent a file the owner's read or write bit leaves the bit behind. The file then differs
+ * from what the descriptor was written for by such bits only, all of them more than it had, and the descriptor's own DACL
+ * does not give them to the owner. Programs that add bits the DACL does give (clearing the read-only attribute) are not
+ * taken for it. Any other difference leaves the descriptor ignored. */
+static int interrupted_mode( const struct stored_sd_header *hdr, const struct security_descriptor *sd,
+                             const struct stat *st )
+{
+    mode_t now = st->st_mode & 07777, extra = now & ~hdr->perm;
+
+    return extra && !(hdr->perm & ~now) && !(extra & ~(S_IRUSR | S_IWUSR)) &&
+           !(sd_to_mode( sd, security_unix_uid_to_sid( st->st_uid ) ) & extra);
+}
+
+static const struct security_descriptor *read_stored_sd( int unix_fd, struct stat *st )
 {
     struct stored_sd_header hdr, expect;
     unsigned char mac[32], *blob;
@@ -376,6 +395,7 @@ static const struct security_descriptor *read_stored_sd( int unix_fd, const stru
     /* the binding: a copy (another inode), chown, chgrp or chmod since the descriptor was written */
     fill_header( &expect, st, hdr.sd_len );
     memcpy( expect.mac, hdr.mac, sizeof(expect.mac) );
+    expect.perm = hdr.perm;  /* compared below, once the descriptor is known to be the server's own */
     if (memcmp( &hdr, &expect, sizeof(hdr) )) { stored_sd_warn( "the file changed since it was written", st ); goto ignored; }
 
     memset( expect.mac, 0, sizeof(expect.mac) );
@@ -384,6 +404,12 @@ static const struct security_descriptor *read_stored_sd( int unix_fd, const stru
 
     sd = (struct security_descriptor *)(blob + sizeof(hdr));
     if (!sd_is_valid( sd, hdr.sd_len )) goto invalid;
+    if (hdr.perm != (st->st_mode & 07777))
+    {
+        if (!interrupted_mode( &hdr, sd, st )) { stored_sd_warn( "the file changed since it was written", st ); goto ignored; }
+        stored_sd_warn( "an interrupted change is finished", st );
+        st->st_mode = (st->st_mode & ~07777) | hdr.perm;  /* set by the caller */
+    }
     if (!(last_read = malloc( hdr.sd_len ))) goto ignored;
     memcpy( last_read, sd, hdr.sd_len );
     free( blob );
@@ -455,7 +481,7 @@ int stored_sd_store( int unix_fd, const struct security_descriptor *sd, const mo
         errno = err;
         return 0;
     }
-    if (stale && stored_sd_get( unix_fd, &st ))
+    if (stale && stored_sd_get( unix_fd, &st ))  /* this may take the file back to the older one's mode */
     {
         stored_sd_warn( "an older descriptor cannot be removed", &st );
         errno = EACCES;
@@ -466,7 +492,7 @@ int stored_sd_store( int unix_fd, const struct security_descriptor *sd, const mo
 
 /* before a SetSecurity: a copy of what a query reads back now (the stored descriptor, else the one made from the
  * mode), for stored_sd_after_set; NULL outside session 0's own files, at no cost */
-struct security_descriptor *stored_sd_before_set( int unix_fd, const struct stat *st,
+struct security_descriptor *stored_sd_before_set( int unix_fd, struct stat *st,
                                                   const struct security_descriptor *made )
 {
     const struct security_descriptor *stored;
