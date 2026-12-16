@@ -399,6 +399,8 @@ extern struct type_descr keyed_event_type;
 extern struct type_descr winstation_type;
 extern struct type_descr desktop_type;
 extern struct type_descr device_type;
+extern struct type_descr dxgk_shared_sync_type;
+extern struct type_descr dxgk_shared_resource_type;
 extern struct type_descr completion_type;
 extern struct type_descr file_type;
 extern struct type_descr mapping_type;

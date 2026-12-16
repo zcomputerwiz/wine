@@ -109,23 +109,15 @@ unsigned int x_sync_open( const struct wex_x_global_open *go, const struct unico
     clear_error();
     if (*created)
     {
-        struct security_descriptor *def = NULL;
-        const struct security_descriptor *use = sd;
+        static const struct security_descriptor empty_sd;  /* all of it from the token */
         unsigned int info = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
 
-        if (!use && !(use = def = x_default_creation_sd( token )))
-        {
-            release_object( obj );
-            return STATUS_NO_MEMORY;
-        }
         if (sd && (sd->control & SE_SACL_PRESENT)) info |= SACL_SECURITY_INFORMATION;
-        if (!set_sd_defaults_from_token( obj, use, info, token ))
+        if (!set_sd_defaults_from_token( obj, sd ? sd : &empty_sd, info, token ))
         {
-            free( def );
             release_object( obj );
             return get_error() ? get_error() : STATUS_NO_MEMORY;
         }
-        free( def );
         if (go->type == WEX_X_TYPE_MUTEX && go->sync_init)
         {
             struct remote_owner owner = { peer, go->sync_init };

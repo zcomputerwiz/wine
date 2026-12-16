@@ -672,12 +672,21 @@ struct object *get_obj_sync( struct object *obj )
 
 /* functions for unimplemented/default object operations */
 
-/* B297: a copy of a token's default DACL for an object: the generic rights of the ACEs that apply to the object are its
- * own, as Windows stores them. This is the object's mapping, with the rights it implies (map_access of processes and
- * threads), as an access check does it: the check adds the implied rights to what is asked for, so they have to be here */
-static struct acl *map_default_dacl( const struct acl *dacl, struct object *obj )
+/* the types whose stored masks were not measured on Windows: their masks are mapped, but not cut */
+static int is_unmeasured_type( const struct type_descr *type )
+{
+    return type == &no_type || type == &objtype_type || type == &device_type ||
+           type == &dxgk_shared_sync_type || type == &dxgk_shared_resource_type;
+}
+
+/* B297, BXSRV-1: a copy of a DACL as Windows stores it for an object: the generic rights of the ACEs that apply to the
+ * object are replaced by its type's mapping, and the masks cut to the rights that GENERIC_ALL stands for. The rights a
+ * process's or a thread's rights imply are not added: the access check adds them to what it grants (map_request_access).
+ * Inherit-only ACEs stay as given. */
+static struct acl *map_dacl( const struct acl *dacl, struct object *obj )
 {
     struct acl *ret = memdup( dacl, dacl->size );
+    unsigned int valid = is_unmeasured_type( obj->ops->type ) ? ~0u : obj->ops->type->mapping.all;
     struct ace *ace;
     unsigned int i;
 
@@ -686,7 +695,7 @@ static struct acl *map_default_dacl( const struct acl *dacl, struct object *obj 
     {
         if (ace->type != ACCESS_ALLOWED_ACE_TYPE && ace->type != ACCESS_DENIED_ACE_TYPE) continue;
         if (ace->flags & INHERIT_ONLY_ACE) continue;
-        ace->mask = map_obj_access( obj, ace->mask );
+        ace->mask = default_map_access( obj, ace->mask ) & valid;
     }
     return ret;
 }
@@ -698,7 +707,7 @@ int set_sd_defaults_from_token( struct object *obj, const struct security_descri
     int present;
     const struct sid *owner = NULL, *group = NULL;
     const struct acl *sacl, *dacl;
-    struct acl *replaced_sacl = NULL, *default_dacl = NULL;
+    struct acl *replaced_sacl = NULL, *mapped_dacl = NULL;
     char *ptr;
 
     if (!set_info) return 1;
@@ -771,7 +780,12 @@ int set_sd_defaults_from_token( struct object *obj, const struct security_descri
     if (set_info & DACL_SECURITY_INFORMATION && present)
     {
         new_sd.control |= SE_DACL_PRESENT;
-        new_sd.dacl_len = sd->dacl_len;
+        new_sd.dacl_len = 0;
+        if (dacl)
+        {
+            if (!(mapped_dacl = map_dacl( dacl, obj ))) goto failed;
+            new_sd.dacl_len = dacl->size;
+        }
     }
     else
     {
@@ -789,12 +803,7 @@ int set_sd_defaults_from_token( struct object *obj, const struct security_descri
             new_sd.dacl_len = 0;  /* a token without a default DACL: a NULL DACL */
             if (dacl)
             {
-                if (!(default_dacl = map_default_dacl( dacl, obj )))
-                {
-                    free( replaced_sacl );
-                    return 0;
-                }
-                dacl = default_dacl;
+                if (!(mapped_dacl = map_dacl( dacl, obj ))) goto failed;
                 new_sd.dacl_len = dacl->size;
             }
         }
@@ -803,25 +812,25 @@ int set_sd_defaults_from_token( struct object *obj, const struct security_descri
 
     ptr = mem_alloc( sizeof(new_sd) + new_sd.owner_len + new_sd.group_len +
                      new_sd.sacl_len + new_sd.dacl_len );
-    if (!ptr)
-    {
-        free( default_dacl );
-        free( replaced_sacl );
-        return 0;
-    }
+    if (!ptr) goto failed;
     new_sd_ptr = (struct security_descriptor*)ptr;
 
     ptr = mem_append( ptr, &new_sd, sizeof(new_sd) );
     ptr = mem_append( ptr, owner, new_sd.owner_len );
     ptr = mem_append( ptr, group, new_sd.group_len );
     ptr = mem_append( ptr, sacl, new_sd.sacl_len );
-    mem_append( ptr, dacl, new_sd.dacl_len );
+    mem_append( ptr, mapped_dacl ? mapped_dacl : dacl, new_sd.dacl_len );
 
-    free( default_dacl );
+    free( mapped_dacl );
     free( replaced_sacl );
     free( obj->sd );
     obj->sd = new_sd_ptr;
     return 1;
+
+failed:
+    free( mapped_dacl );
+    free( replaced_sacl );
+    return 0;
 }
 
 /** Set the security descriptor using the current primary token for defaults. */
