@@ -4243,8 +4243,8 @@ static void elevate_token(void)
 
     if (type == TokenElevationTypeFull) return;
 
-    NtQueryInformationToken( GetCurrentThreadEffectiveToken(),
-                             TokenLinkedToken, &linked, sizeof(linked), NULL );
+    if (NtQueryInformationToken( GetCurrentThreadEffectiveToken(),
+                                 TokenLinkedToken, &linked, sizeof(linked), NULL ) || !linked.LinkedToken) return;
     NtDuplicateToken( linked.LinkedToken, 0, NULL, FALSE, TokenPrimary, &token.Token );
 
     token.Thread = NULL;

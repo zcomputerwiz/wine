@@ -1171,7 +1171,8 @@ LookupAccountSidW(
     /* WineExplorer: with the system tier every Unix account has a SID of its own (the accounts map), which the
      * table above does not know: it has the first user account, RID 1000 of the computer's fixed SID, only. The
      * account that is always asked for is the caller's own (GetUserName, the profile path, USERNAME): the user
-     * of the process token is WINEUSERNAME on this computer. Other accounts of the map are not resolved here. */
+     * of the process token is WINEUSERNAME on this computer. Other accounts of the map are not resolved here.
+     * B293: a local user's primary group, RID 513 of the same machine SID, is the computer's "None". */
     if (dm == NULL) {
         char token_buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
         DWORD token_len;
@@ -1198,6 +1199,21 @@ LookupAccountSidW(
                         if (wex_domain_of_sid( sid, computer_name, MAX_COMPUTERNAME_LENGTH + 1 ))
                             dm = computer_name;
                     }
+                }
+            }
+            else if (((SID *)sid)->SubAuthorityCount == 5 && ((SID *)sid)->SubAuthority[4] == DOMAIN_GROUP_RID_USERS &&
+                     GetTokenInformation(token, TokenUser, token_buffer, sizeof(token_buffer), &token_len) &&
+                     EqualPrefixSid(sid, ((TOKEN_USER *)token_buffer)->User.Sid)) {
+                DWORD size = MAX_COMPUTERNAME_LENGTH + 1;
+
+                free(computer_name);
+                computer_name = malloc(size * sizeof(WCHAR));
+                /* not a domain's group: that one is not the computer's */
+                if (computer_name && !wex_domain_of_sid( sid, computer_name, size ) &&
+                    GetComputerNameW(computer_name, &size)) {
+                    ac = L"None";
+                    dm = computer_name;
+                    use = SidTypeGroup;
                 }
             }
             CloseHandle(token);

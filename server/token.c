@@ -302,6 +302,9 @@ static const struct sid *server_user_sid = &local_user_sid;
 #define DOMAIN_GROUPS_MAX 1024
 static int server_user_domain;
 static struct sid server_domain_users_sid;
+/* B293: the primary group of the server's user: RID 513 of the same domain as the user's SID ("None" of the machine for a
+ * local account, Domain Users for a domain account), as on Windows */
+static const struct sid *server_users_sid = &domain_users_sid;
 static struct sid *server_domain_groups;
 static unsigned int server_domain_group_count;
 
@@ -344,6 +347,7 @@ void security_init_server_user(void)
     {
         server_user_domain = 1;
         make_domain_sid( &server_domain_users_sid, subauth, DOMAIN_GROUP_RID_USERS );
+        server_users_sid = &server_domain_users_sid;
         if (count && (server_domain_groups = malloc( count * sizeof(*server_domain_groups) )))
         {
             for (i = 0; i < count; i++) make_domain_sid( &server_domain_groups[i], subauth, rids[i] );
@@ -357,6 +361,16 @@ void security_init_server_user(void)
     memcpy( mapped_user_sid.id_auth, local_user_sid.id_auth, sizeof(mapped_user_sid.id_auth) );
     for (i = 0; i < 5; i++) mapped_user_sid.sub_auth[i] = subauth[i];
     server_user_sid = &mapped_user_sid;
+    if (!server_user_domain)
+    {
+        make_domain_sid( &server_domain_users_sid, subauth, DOMAIN_GROUP_RID_USERS );
+        server_users_sid = &server_domain_users_sid;
+    }
+}
+
+const struct sid *security_server_users_sid(void)
+{
+    return server_users_sid;
 }
 
 const struct sid *security_server_user_sid(void)
@@ -1231,7 +1245,7 @@ struct token *token_create_admin( unsigned primary, int impersonation_level, int
         { &local_sid, SE_GROUP_ENABLED|SE_GROUP_ENABLED_BY_DEFAULT|SE_GROUP_MANDATORY },
         { &interactive_sid, SE_GROUP_ENABLED|SE_GROUP_ENABLED_BY_DEFAULT|SE_GROUP_MANDATORY },
         { &authenticated_user_sid, SE_GROUP_ENABLED|SE_GROUP_ENABLED_BY_DEFAULT|SE_GROUP_MANDATORY },
-        { &domain_users_sid, SE_GROUP_ENABLED|SE_GROUP_ENABLED_BY_DEFAULT|SE_GROUP_MANDATORY|SE_GROUP_OWNER },
+        { server_users_sid, SE_GROUP_ENABLED|SE_GROUP_ENABLED_BY_DEFAULT|SE_GROUP_MANDATORY|SE_GROUP_OWNER },
         { &alias_admins_sid, SE_GROUP_ENABLED|SE_GROUP_ENABLED_BY_DEFAULT|SE_GROUP_MANDATORY|SE_GROUP_OWNER },
         { &alias_users_sid, SE_GROUP_ENABLED|SE_GROUP_ENABLED_BY_DEFAULT|SE_GROUP_MANDATORY },
         { &logon_sid, SE_GROUP_ENABLED|SE_GROUP_ENABLED_BY_DEFAULT|SE_GROUP_MANDATORY|SE_GROUP_LOGON_ID },
@@ -1252,12 +1266,7 @@ struct token *token_create_admin( unsigned primary, int impersonation_level, int
             free( default_dacl );
             return NULL;
         }
-        for (i = 0; i < ARRAY_SIZE( admin_groups ); i++)
-        {
-            groups[n] = admin_groups[i];
-            if (admin_groups[i].sid == &domain_users_sid) groups[n].sid = &server_domain_users_sid;
-            n++;
-        }
+        for (i = 0; i < ARRAY_SIZE( admin_groups ); i++) groups[n++] = admin_groups[i];
         for (i = 0; i < server_domain_group_count; i++)
         {
             if (equal_sid( &server_domain_groups[i], &server_domain_users_sid )) continue;
@@ -1271,7 +1280,7 @@ struct token *token_create_admin( unsigned primary, int impersonation_level, int
         free( groups );
     }
     else
-        token = create_token( primary, session_id, user_sid, owner_sid, &domain_users_sid,
+        token = create_token( primary, session_id, user_sid, owner_sid, server_users_sid,
                               admin_groups, ARRAY_SIZE( admin_groups ), admin_privs, ARRAY_SIZE( admin_privs ),
                               default_dacl, NULL, impersonation_level, elevation );
 
@@ -1428,7 +1437,7 @@ struct token *token_create_service_sid( unsigned int account, unsigned int sessi
     case SERVICE_ACCOUNT_SYSTEM:
         user = &local_system_sid;
         owner = &builtin_admins_sid;
-        primary_group = &builtin_admins_sid;
+        primary_group = &local_system_sid;  /* B295: measured on Windows 10, a LocalSystem service */
         group_count = ARRAY_SIZE( service_groups );
         privs = system_privs;
         priv_count = ARRAY_SIZE( system_privs );
@@ -3562,6 +3571,9 @@ DECL_HANDLER(create_linked_token)
             elevation = TokenElevationTypeFull;
             break;
         default:
+            /* B296: LocalSystem has no linked token and Windows says so (measured, a service and a scheduled task); another
+             * account with the default elevation gets success and no handle (advapi32:security) */
+            if (equal_sid( token->user, &local_system_sid )) set_error( STATUS_NO_SUCH_LOGON_SESSION );
             release_object( token );
             return;
         }
