@@ -2016,6 +2016,8 @@ static void test_token_attr(void)
     ret = GetTokenInformation(Token, TokenLogonSid, NULL, 0, &Size);
     if (!ret && (GetLastError() == ERROR_INVALID_PARAMETER))
         todo_wine win_skip("TokenLogonSid not supported. Skipping tests\n");
+    else if (!ret && GetLastError() == ERROR_NOT_FOUND)
+        skip("The token has no logon SID.\n");  /* LocalSystem */
     else
     {
         ok(!ret && (GetLastError() == ERROR_INSUFFICIENT_BUFFER),
