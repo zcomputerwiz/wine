@@ -3587,7 +3587,9 @@ static struct ace *new_key_ace( struct ace *out, const struct ace *ace, BOOL inh
     return inherit_ace( out, ace, inherited ? (ace->flags & inherit) | mark : ace->flags, ace->mask, NULL );
 }
 
-static void key_inherit_sd( struct key *key, const struct security_descriptor *explicit_sd )
+/* returns 0, with the error set, when the new key cannot get its DACL: it must not stay, as the default descriptor it has
+ * until then can give more than the DACL would */
+static int key_inherit_sd( struct key *key, const struct security_descriptor *explicit_sd )
 {
     const unsigned int inherit = CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE;
     struct token *token = current->token ? current->token : current->process->token;
@@ -3600,19 +3602,19 @@ static void key_inherit_sd( struct key *key, const struct security_descriptor *e
     struct ace *out;
     unsigned int i, count = 0;
     data_size_t size = sizeof(struct acl), extra;
-    int present = 0;
+    int ret, present = 0;
 
     if (explicit_sd)
     {
         explicit_dacl = sd_get_dacl( explicit_sd, &present );
-        if (present && !explicit_dacl) return;  /* a NULL DACL: no access check, nothing to add */
+        if (present && !explicit_dacl) return 1;  /* a NULL DACL: no access check, nothing to add */
         if (!present) explicit_dacl = NULL;
     }
     if (parent && parent->obj.sd && !(explicit_sd && (explicit_sd->control & SE_DACL_PROTECTED)))
     {
         if (!(parent_dacl = sd_get_dacl( parent->obj.sd, &present )) || !present) parent_dacl = NULL;
     }
-    if (!explicit_dacl && !parent_dacl) return;
+    if (!explicit_dacl && !parent_dacl) return 1;
     owner = key->obj.sd && key->obj.sd->owner_len ? sd_get_owner( key->obj.sd ) : token_get_owner( token );
     group = key->obj.sd && key->obj.sd->group_len ? sd_get_group( key->obj.sd ) : token_get_primary_group( token );
     extra = max( sid_len( owner ), sid_len( group ) );
@@ -3624,7 +3626,7 @@ static void key_inherit_sd( struct key *key, const struct security_descriptor *e
     if (parent_dacl)
         for (i = 0, ace = ace_first( parent_dacl ); i < parent_dacl->count; i++, ace = ace_next( ace ))
             if (ace->flags & inherit) size += 2 * ace->size + extra;
-    if (!(sd = mem_alloc( sizeof(*sd) + size ))) return;
+    if (!(sd = mem_alloc( sizeof(*sd) + size ))) return 0;
     memset( sd, 0, sizeof(*sd) );
     sd->control = SE_DACL_PRESENT | (parent_dacl ? SE_DACL_AUTO_INHERITED : 0) |
                   (explicit_sd ? explicit_sd->control & SE_DACL_PROTECTED : 0);
@@ -3644,13 +3646,20 @@ static void key_inherit_sd( struct key *key, const struct security_descriptor *e
         /* nothing given and nothing inherited: the key keeps the default it has (Windows: the creator's default
          * DACL), never an empty DACL that would deny everyone */
         free( sd );
-        return;
+        return 1;
+    }
+    if ((char *)out - (char *)dacl > 0xffff)  /* an ACL's size has 16 bits */
+    {
+        free( sd );
+        set_error( STATUS_BAD_INHERITANCE_ACL );
+        return 0;
     }
     dacl->count = count;
     dacl->size = (char *)out - (char *)dacl;
     sd->dacl_len = dacl->size;
-    default_set_sd( &key->obj, sd, DACL_SECURITY_INFORMATION );
+    ret = default_set_sd( &key->obj, sd, DACL_SECURITY_INFORMATION );
     free( sd );
+    return ret;
 }
 
 DECL_HANDLER(create_key)
@@ -3702,9 +3711,9 @@ DECL_HANDLER(create_key)
             if (!(access & KEY_WOW64_64KEY)) key = grab_wow6432node( key );
             reply->hkey = e1s_alloc_key_handle( key, access, params.attr );
         }
+        else if (!mapped && !key->e1s_sd && !key_inherit_sd( key, params.sd )) delete_key( key, 0 );
         else
         {
-            if (!mapped && !key->e1s_sd) key_inherit_sd( key, params.sd );
             reply->hkey = key->e1s_sd ? e1s_alloc_key_handle( key, access, params.attr ) :
                 alloc_handle_no_access_check( current->process, key, access, params.attr );
             if (parent)
