@@ -7250,6 +7250,157 @@ static void test_GetWindowsAccountDomainSid(void)
     free(user);
 }
 
+/* the primary group of a local account is the computer's "None", of the same domain as the account */
+static void test_primary_group_name(void)
+{
+    char user_buf[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE], group_buf[sizeof(TOKEN_PRIMARY_GROUP) + SECURITY_MAX_SID_SIZE];
+    char name[256], domain[256], computer[MAX_COMPUTERNAME_LENGTH + 1];
+    DWORD size, name_len = sizeof(name), domain_len = sizeof(domain);
+    SID_NAME_USE use = 0;
+    HANDLE token;
+    PSID user, group;
+    BOOL ret;
+
+    ret = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token);
+    ok(ret, "got error %lu\n", GetLastError());
+    ret = GetTokenInformation(token, TokenUser, user_buf, sizeof(user_buf), &size);
+    ok(ret, "got error %lu\n", GetLastError());
+    ret = GetTokenInformation(token, TokenPrimaryGroup, group_buf, sizeof(group_buf), &size);
+    ok(ret, "got error %lu\n", GetLastError());
+    CloseHandle(token);
+    user = ((TOKEN_USER *)user_buf)->User.Sid;
+    group = ((TOKEN_PRIMARY_GROUP *)group_buf)->PrimaryGroup;
+
+    if (*GetSidSubAuthority(user, 0) != SECURITY_NT_NON_UNIQUE)
+    {
+        skip("the user (%s) is not an account of a domain\n", debugstr_sid(user));
+        return;
+    }
+    ok(EqualPrefixSid(user, group), "got user %s, group %s\n", debugstr_sid(user), debugstr_sid(group));
+
+    ret = LookupAccountSidA(NULL, group, name, &name_len, domain, &domain_len, &use);
+    ok(ret, "%s: got error %lu\n", debugstr_sid(group), GetLastError());
+    size = sizeof(computer);
+    GetComputerNameA(computer, &size);
+    if (!ret || lstrcmpiA(domain, computer))
+    {
+        skip("%s is not a group of this computer\n", debugstr_sid(group));
+        return;
+    }
+    ok(use == SidTypeGroup, "got use %d\n", use);
+    if (PRIMARYLANGID(GetSystemDefaultLangID()) == LANG_ENGLISH)
+        ok(!strcmp(name, "None"), "got name %s\n", name);
+}
+
+/* an object whose descriptor has no DACL, made with a token that has no default DACL */
+static void test_null_default_dacl(void)
+{
+    TOKEN_DEFAULT_DACL none = { NULL };
+    SECURITY_ATTRIBUTES sa = { sizeof(sa) };
+    BOOL ret, present, defaulted;
+    SECURITY_DESCRIPTOR sd;
+    PSECURITY_DESCRIPTOR psd;
+    HANDLE token, event;
+    char buffer[1024];
+    DWORD size, err;
+    ACL *dacl;
+
+    ret = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_DEFAULT, &token);
+    ok(ret, "got error %lu\n", GetLastError());
+    ret = GetTokenInformation(token, TokenDefaultDacl, buffer, sizeof(buffer), &size);
+    ok(ret, "got error %lu\n", GetLastError());
+    ret = SetTokenInformation(token, TokenDefaultDacl, &none, sizeof(none));
+    ok(ret, "got error %lu\n", GetLastError());
+
+    InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
+    sa.lpSecurityDescriptor = &sd;
+    event = CreateEventA(&sa, TRUE, FALSE, NULL);
+    ok(!!event, "got error %lu\n", GetLastError());
+
+    ret = SetTokenInformation(token, TokenDefaultDacl, buffer, sizeof(TOKEN_DEFAULT_DACL));
+    ok(ret, "got error %lu\n", GetLastError());
+
+    err = GetSecurityInfo(event, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &dacl, NULL, &psd);
+    ok(!err, "got error %lu\n", err);
+    if (!err)
+    {
+        ret = GetSecurityDescriptorDacl(psd, &present, &dacl, &defaulted);
+        ok(ret, "got error %lu\n", GetLastError());
+        ok(!present || !dacl, "got a DACL\n");
+        LocalFree(psd);
+    }
+    CloseHandle(event);
+    CloseHandle(token);
+}
+
+/* LocalSystem's token, measured on Windows 10 in a service, 64- and 32-bit */
+static void test_system_token(void)
+{
+    char buffer[1024];
+    TOKEN_LINKED_TOKEN linked;
+    PSECURITY_DESCRIPTOR sd;
+    ACCESS_ALLOWED_ACE *ace;
+    HANDLE token;
+    DWORD size, err;
+    ACL *dacl;
+    BOOL ret;
+    int i;
+
+    /* the generic rights of a process' DACL are the process' own, for every token */
+    err = GetSecurityInfo(GetCurrentProcess(), SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &dacl, NULL, &sd);
+    ok(!err, "got error %lu\n", err);
+    if (!err)
+    {
+        for (i = 0; dacl && i < dacl->AceCount; i++)
+        {
+            ret = GetAce(dacl, i, (void **)&ace);
+            ok(ret, "got error %lu\n", GetLastError());
+            if (ace->Header.AceFlags & INHERIT_ONLY_ACE) continue;
+            ok(!(ace->Mask & 0xf0000000), "%d: got mask %#lx for %s\n", i, ace->Mask, debugstr_sid(&ace->SidStart));
+        }
+        LocalFree(sd);
+    }
+
+    ret = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token);
+    ok(ret, "got error %lu\n", GetLastError());
+    ret = GetTokenInformation(token, TokenUser, buffer, sizeof(buffer), &size);
+    ok(ret, "got error %lu\n", GetLastError());
+    if (!IsWellKnownSid(((TOKEN_USER *)buffer)->User.Sid, WinLocalSystemSid))
+    {
+        skip("the user is not SYSTEM\n");
+        CloseHandle(token);
+        return;
+    }
+
+    ret = GetTokenInformation(token, TokenPrimaryGroup, buffer, sizeof(buffer), &size);
+    ok(ret, "got error %lu\n", GetLastError());
+    ok(IsWellKnownSid(((TOKEN_PRIMARY_GROUP *)buffer)->PrimaryGroup, WinLocalSystemSid), "got group %s\n",
+       debugstr_sid(((TOKEN_PRIMARY_GROUP *)buffer)->PrimaryGroup));
+
+    ret = GetTokenInformation(token, TokenOwner, buffer, sizeof(buffer), &size);
+    ok(ret, "got error %lu\n", GetLastError());
+    ok(IsWellKnownSid(((TOKEN_OWNER *)buffer)->Owner, WinBuiltinAdministratorsSid) ||
+       broken(IsWellKnownSid(((TOKEN_OWNER *)buffer)->Owner, WinLocalSystemSid)), /* Task Scheduler */
+       "got owner %s\n", debugstr_sid(((TOKEN_OWNER *)buffer)->Owner));
+
+    SetLastError(0xdeadbeef);
+    ret = GetTokenInformation(token, TokenLinkedToken, &linked, sizeof(linked), &size);
+    ok(!ret && GetLastError() == ERROR_NO_SUCH_LOGON_SESSION, "got %d, error %lu\n", ret, GetLastError());
+
+    size = 0xdeadbeef;
+    SetLastError(0xdeadbeef);
+    ret = GetTokenInformation(token, TokenLogonSid, buffer, sizeof(buffer), &size);
+    ok((!ret && GetLastError() == ERROR_NOT_FOUND && !size) || broken(ret), /* Task Scheduler */
+       "got %d, error %lu, size %lu\n", ret, GetLastError(), size);
+
+    size = 0xdeadbeef;
+    SetLastError(0xdeadbeef);
+    ret = GetTokenInformation(token, TokenLogonSid, NULL, 0, &size);
+    ok(!ret && ((GetLastError() == ERROR_NOT_FOUND && !size) || broken(GetLastError() == ERROR_INSUFFICIENT_BUFFER)),
+       "got %d, error %lu, size %lu\n", ret, GetLastError(), size);
+    CloseHandle(token);
+}
+
 static void test_GetSidIdentifierAuthority(void)
 {
     char buffer[SECURITY_MAX_SID_SIZE];
@@ -11055,6 +11206,9 @@ START_TEST(security)
     test_PrivateObjectSecurity();
     test_InitializeAcl();
     test_GetWindowsAccountDomainSid();
+    test_primary_group_name();
+    test_null_default_dacl();
+    test_system_token();
     test_EqualDomainSid();
     test_GetSecurityInfo();
     test_GetSidSubAuthority();
