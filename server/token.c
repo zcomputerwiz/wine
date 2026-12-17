@@ -4299,3 +4299,40 @@ unsigned int sd_check_new_object( struct token *token, const struct security_des
     }
     return STATUS_SUCCESS;
 }
+
+
+/* WineExplorer (docs/SID_TO_NAME.md): the name of an account of the accounts map by SID. Names are not secret (the
+ * logon screen lists them), so any caller may ask; only session 0's server can read the map. */
+DECL_HANDLER(lookup_account_sid)
+{
+    unsigned int subauth[5], i;
+    const struct sid *sid = get_req_data();
+    char name[WEX_ACCOUNT_NAME_MAX + 1];
+    WCHAR *out;
+    int domain = 0;
+
+    if (!session0_server)
+    {
+        set_error( STATUS_NOT_SUPPORTED );
+        return;
+    }
+    if (!sid_valid_size( sid, get_req_data_size() ) || sid->sub_count != 5 || !sid_in_nt_authority( sid ))
+    {
+        set_error( STATUS_NONE_MAPPED );
+        return;
+    }
+    for (i = 0; i < 5; i++) subauth[i] = sid->sub_auth[i];
+    if (!accounts_name_of_sid( subauth, name, sizeof(name), &domain ))
+    {
+        set_error( STATUS_NONE_MAPPED );
+        return;
+    }
+    reply->domain = domain;
+    if (strlen( name ) * sizeof(WCHAR) > get_reply_max_size())
+    {
+        set_error( STATUS_BUFFER_OVERFLOW );
+        return;
+    }
+    if ((out = set_reply_data_size( strlen( name ) * sizeof(WCHAR) )))
+        for (i = 0; name[i]; i++) out[i] = (unsigned char)name[i];
+}

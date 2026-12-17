@@ -7180,6 +7180,24 @@ struct set_user_shared_data_version_reply
 };
 
 
+/* WineExplorer (docs/SID_TO_NAME.md): the name of the account of the machine's account map with this SID, answered
+   by session 0's server (the only one that can read the map); STATUS_NOT_SUPPORTED elsewhere, STATUS_NONE_MAPPED for
+   a SID that is not an active account of the map */
+struct lookup_account_sid_request
+{
+    struct request_header __header;
+    /* VARARG(sid,sid); */
+    char __pad_12[4];
+};
+struct lookup_account_sid_reply
+{
+    struct reply_header __header;
+    unsigned int   domain;
+    /* VARARG(name,unicode_str); */
+    char __pad_12[4];
+};
+
+
 enum request
 {
     REQ_new_process,
@@ -7540,6 +7558,7 @@ enum request
     REQ_get_elevation_policy,
     REQ_set_user_shared_data,
     REQ_set_user_shared_data_version,
+    REQ_lookup_account_sid,
     REQ_NB_REQUESTS
 };
 
@@ -7905,6 +7924,7 @@ union generic_request
     struct get_elevation_policy_request get_elevation_policy_request;
     struct set_user_shared_data_request set_user_shared_data_request;
     struct set_user_shared_data_version_request set_user_shared_data_version_request;
+    struct lookup_account_sid_request lookup_account_sid_request;
 };
 union generic_reply
 {
@@ -8268,6 +8288,7 @@ union generic_reply
     struct get_elevation_policy_reply get_elevation_policy_reply;
     struct set_user_shared_data_reply set_user_shared_data_reply;
     struct set_user_shared_data_version_reply set_user_shared_data_version_reply;
+    struct lookup_account_sid_reply lookup_account_sid_reply;
 };
 
 #define SERVER_PROTOCOL_VERSION 1018
