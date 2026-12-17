@@ -794,6 +794,20 @@ static struct security_descriptor *key_alloc_default_sd( const struct default_ac
 
 static WCHAR *format_user_registry_path( const struct sid *sid, struct unicode_str *path );
 
+/* Session 0: which keys directly below \Registry\User every user may read, as on Windows: .Default, and the links
+ * <SID>_Classes, which say nothing. Nothing else: S-1-5-18 is SYSTEM's HKCU, where advapi32 keeps saved credentials
+ * with their key and rsaenh private keys, and a hive loaded under another name is somebody's too. */
+static int key_user_tree_public( struct key *sub )
+{
+    static const WCHAR def[] = {'.','D','e','f','a','u','l','t'};
+    const WCHAR *name;
+    data_size_t len;
+    int i;
+
+    for (i = 0; i < save_branch_count; i++) if (save_branch_info[i].classes_alias == sub) return 1;
+    return (name = get_object_name( &sub->obj, &len )) && len == sizeof(def) && !memicmp_strW( name, def, sizeof(def) );
+}
+
 /* is the key in the \Registry\User tree (HKCU, HKU\.Default)? */
 static int key_in_user_tree( struct key *key )
 {
@@ -810,6 +824,7 @@ static int key_in_user_tree( struct key *key )
     if (len != sizeof(user) || memicmp_strW( name, user, sizeof(user) )) return FALSE;
     /* With a system role server only the token user's own subtree and its _Classes belong to the user: HKU\S-1-5-18,
      * S-1-5-19, S-1-5-20 and .DEFAULT get the machine default descriptor. */
+    if (session0_server) return !sub || !key_user_tree_public( sub );
     if (!sysrun_active || !elevation_enforced() || !sub) return TRUE;
     if (!own_name)
     {
@@ -3251,8 +3266,12 @@ unsigned int session0_load_user_hive( const struct sid *sid, int fd, void *agent
 {
     static const WCHAR classes_link[] = {'\\','R','e','g','i','s','t','r','y','\\','U','s','e','r','\\'};
     struct save_branch_info *info;
+    /* (not L"": a wide character has four bytes here) */
+    static const WCHAR alias_suffix[] = {'_','C','l','a','s','s','e','s'};
+    static const WCHAR classes_name[] = {'\\','S','o','f','t','w','a','r','e','\\','C','l','a','s','s','e','s'};
+    static const struct unicode_str classes_path = { classes_name + 1, sizeof(classes_name) - sizeof(WCHAR) };
     struct unicode_str path, alias_path, target;
-    struct key *key = NULL, *alias = NULL;
+    struct key *key = NULL, *alias = NULL, *classes;
     WCHAR *name = NULL, *alias_name = NULL, *link = NULL;
     data_size_t len;
     FILE *f = NULL;
@@ -3290,39 +3309,44 @@ unsigned int session0_load_user_hive( const struct sid *sid, int fd, void *agent
         goto done;
     }
     clear_error();
-    if (!(key = create_key_recursive( root_key, path, current_time )))
+    for (;;)
     {
-        status = get_error() ? get_error() : STATUS_NO_MEMORY;
-        goto done;
+        if (!(key = create_key_recursive( root_key, path, current_time )))
+        {
+            status = get_error() ? get_error() : STATUS_NO_MEMORY;
+            goto done;
+        }
+        if (!(info = find_branch_info( key )) || info->key != key) break;
+        if (info->kind != HIVE_AGENT || !session0_hive_replaceable( info->agent, agent ))
+        {
+            status = STATUS_OBJECT_NAME_COLLISION;  /* held for another server of the same user */
+            goto done;
+        }
+        release_object( key );
+        key = NULL;
+        session0_unload_user_hive( info->agent, 0 );
     }
-    if (find_branch_info( key ) && find_branch_info( key )->key == key)
-    {
-        status = STATUS_OBJECT_NAME_COLLISION;  /* held for another server of the same user */
-        goto done;
-    }
-    if (f)
-    {
-        load_nofollow = 1;
-        load_keys( key, "<user hive>", f, 0 );
-        load_nofollow = 0;
-    }
+    load_nofollow = 1;
+    if (f) load_keys( key, "<user hive>", f, 0 );
+    /* the target of the link below, which a name under <sid>_Classes needs; each user has a classes hive on Windows */
+    if ((classes = create_key_recursive( key, classes_path, current_time ))) release_object( classes );
+    load_nofollow = 0;
     clear_error();
 
     /* \Registry\User\<sid>_Classes is a link to the hive's Software\Classes, as in the E1 profile hives */
-    alias_path.len = path.len + 8 * sizeof(WCHAR);
-    len = sizeof(classes_link) + (path.len - 5 * sizeof(WCHAR)) + sizeof(L"\\Software\\Classes") - sizeof(WCHAR);
+    alias_path.len = path.len + sizeof(alias_suffix);
+    len = sizeof(classes_link) + (path.len - 5 * sizeof(WCHAR)) + sizeof(classes_name);
     if (!(alias_name = mem_alloc( alias_path.len )) || !(link = mem_alloc( len )))
     {
         status = STATUS_NO_MEMORY;
         goto done;
     }
     memcpy( alias_name, path.str, path.len );
-    memcpy( (char *)alias_name + path.len, L"_Classes", 8 * sizeof(WCHAR) );
+    memcpy( (char *)alias_name + path.len, alias_suffix, sizeof(alias_suffix) );
     alias_path.str = alias_name;
     memcpy( link, classes_link, sizeof(classes_link) );
     memcpy( (char *)link + sizeof(classes_link), path.str + 5, path.len - 5 * sizeof(WCHAR) );
-    memcpy( (char *)link + sizeof(classes_link) + path.len - 5 * sizeof(WCHAR), L"\\Software\\Classes",
-            sizeof(L"\\Software\\Classes") - sizeof(WCHAR) );
+    memcpy( (char *)link + sizeof(classes_link) + path.len - 5 * sizeof(WCHAR), classes_name, sizeof(classes_name) );
     target.str = link;
     target.len = len;
     if ((alias = create_key_recursive( root_key, alias_path, current_time )))

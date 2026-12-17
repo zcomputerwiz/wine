@@ -1395,6 +1395,18 @@ static void dump_get_registry_channel_reply( const struct get_registry_channel_r
 {
     fprintf( stderr, " cookie=%04x", req->cookie );
     fprintf( stderr, ", user_hive=%d", req->user_hive );
+    dump_varargs_sid( ", sid=", cur_size );
+}
+
+static void dump_get_session0_user_hive_request( const struct get_session0_user_hive_request *req )
+{
+}
+
+static void dump_get_session0_user_hive_reply( const struct get_session0_user_hive_reply *req )
+{
+    fprintf( stderr, " user_hive=%d", req->user_hive );
+    fprintf( stderr, ", wait=%d", req->wait );
+    dump_varargs_sid( ", sid=", cur_size );
 }
 
 static void dump_get_session0_use_request( const struct get_session0_use_request *req )
@@ -4246,6 +4258,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_set_registry_notification_request,
     (dump_func)dump_rename_key_request,
     (dump_func)dump_get_registry_channel_request,
+    (dump_func)dump_get_session0_user_hive_request,
     (dump_func)dump_get_session0_use_request,
     (dump_func)dump_get_session0_sessions_request,
     (dump_func)dump_get_session_user_token_request,
@@ -4607,6 +4620,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     NULL,
     NULL,
     (dump_func)dump_get_registry_channel_reply,
+    (dump_func)dump_get_session0_user_hive_reply,
     (dump_func)dump_get_session0_use_reply,
     (dump_func)dump_get_session0_sessions_reply,
     (dump_func)dump_get_session_user_token_reply,
@@ -4968,6 +4982,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "set_registry_notification",
     "rename_key",
     "get_registry_channel",
+    "get_session0_user_hive",
     "get_session0_use",
     "get_session0_sessions",
     "get_session_user_token",
@@ -5228,6 +5243,7 @@ static const struct
     { "ALREADY_COMMITTED",           STATUS_ALREADY_COMMITTED },
     { "BAD_DEVICE_TYPE",             STATUS_BAD_DEVICE_TYPE },
     { "BAD_IMPERSONATION_LEVEL",     STATUS_BAD_IMPERSONATION_LEVEL },
+    { "BAD_INHERITANCE_ACL",         STATUS_BAD_INHERITANCE_ACL },
     { "BAD_TOKEN_TYPE",              STATUS_BAD_TOKEN_TYPE },
     { "BUFFER_OVERFLOW",             STATUS_BUFFER_OVERFLOW },
     { "BUFFER_TOO_SMALL",            STATUS_BUFFER_TOO_SMALL },

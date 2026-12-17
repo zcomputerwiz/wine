@@ -79,6 +79,7 @@
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "ntstatus.h"
@@ -207,17 +208,12 @@ static WCHAR *copy_path( const WCHAR *path, USHORT len )
  * The user's key path
  */
 
-/* "\Registry\User\S-..." for the user of a token, in ASCII; *len is its length */
-NTSTATUS wexkey_user_key_path( HANDLE token, char *buffer, size_t size, unsigned int *len )
+/* "\Registry\User\S-..." for a SID, in ASCII; *len is its length */
+static NTSTATUS sid_key_path( const SID *sid, char *buffer, size_t size, unsigned int *len )
 {
-    DWORD_PTR sid_data[(sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE) / sizeof(DWORD_PTR)];
-    DWORD i, ret_len = sizeof(sid_data);
-    NTSTATUS status;
-    SID *sid;
+    DWORD i;
     int n;
 
-    if ((status = NtQueryInformationToken( token, TokenUser, sid_data, sizeof(sid_data), &ret_len ))) return status;
-    sid = ((TOKEN_USER *)sid_data)->User.Sid;
     n = snprintf( buffer, size, "\\Registry\\User\\S-%u-%u", sid->Revision,
                   MAKELONG( MAKEWORD( sid->IdentifierAuthority.Value[5], sid->IdentifierAuthority.Value[4] ),
                             MAKEWORD( sid->IdentifierAuthority.Value[3], sid->IdentifierAuthority.Value[2] )));
@@ -226,6 +222,17 @@ NTSTATUS wexkey_user_key_path( HANDLE token, char *buffer, size_t size, unsigned
     if (n < 0 || (size_t)n >= size) return STATUS_BUFFER_TOO_SMALL;
     *len = n;
     return STATUS_SUCCESS;
+}
+
+/* the same for the user of a token */
+NTSTATUS wexkey_user_key_path( HANDLE token, char *buffer, size_t size, unsigned int *len )
+{
+    DWORD_PTR sid_data[(sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE) / sizeof(DWORD_PTR)];
+    DWORD ret_len = sizeof(sid_data);
+    NTSTATUS status;
+
+    if ((status = NtQueryInformationToken( token, TokenUser, sid_data, sizeof(sid_data), &ret_len ))) return status;
+    return sid_key_path( ((TOKEN_USER *)sid_data)->User.Sid, buffer, size, len );
 }
 
 
@@ -256,19 +263,45 @@ static BOOL s0_machine_path( const WCHAR *path, USHORT len )
     return FALSE;
 }
 
-/* T4a: when session 0 also holds this process's user hive, the absolute paths of \Registry\User\<SID> and
- * <SID>_Classes for the process token's user go there too (ASCII, set at each new channel) */
-static int s0_user_hive;
-static char s0_user_prefix[160];
-
-static void s0_set_user_prefix(void)
+/* T4a: session 0 also holds the hive of the server's user. \Registry\User\<SID> and <SID>_Classes of that user go
+ * there once this process knows it, from its first answer or a later one, and from then on for good: when session 0 is
+ * gone the calls fail, as for the machine trees, since the copy here is old. The same holds for the process token's
+ * user, but only when the first answer said so: what another user's process (the elevation broker, SYSTEM) has begun to
+ * use here must not move under it. A prefix is ASCII, written once with the mutex held, before its flag. */
+struct s0_prefix
 {
+    int  active;
+    char path[160];
+};
+static struct s0_prefix s0_held, s0_own;
+static int s0_hive_state = WEX_USER_HIVE_NOT_YET;  /* the server's last answer */
+static int s0_hive_late;  /* the hive was not session 0's when this process asked first: it may have keys of it here */
+
+static void s0_set_prefix( struct s0_prefix *prefix, const SID *sid )
+{
+    const size_t size = sizeof(prefix->path) - 9;  /* room for "_Classes" */
     unsigned int len;
 
-    /* room for "_Classes" */
-    if (wexkey_user_key_path( (HANDLE)~(ULONG_PTR)3 /* the process token */, s0_user_prefix,
-                              sizeof(s0_user_prefix) - 9, &len ))
-        s0_user_prefix[0] = 0;
+    if (prefix->active) return;
+    if (sid ? sid_key_path( sid, prefix->path, size, &len )
+            : wexkey_user_key_path( (HANDLE)~(ULONG_PTR)3 /* the process token */, prefix->path, size, &len )) return;
+    __atomic_store_n( &prefix->active, 1, __ATOMIC_RELEASE );
+}
+
+/* the server's answer about the hive; with the mutex held */
+static void s0_hive_answer( int state, const SID *sid, data_size_t size )
+{
+    static BOOL answered;
+
+    if (size >= offsetof( SID, SubAuthority ) && sid->SubAuthorityCount <= SID_MAX_SUB_AUTHORITIES &&
+        size >= offsetof( SID, SubAuthority[sid->SubAuthorityCount] ))
+    {
+        s0_set_prefix( &s0_held, sid );
+        if (!answered) s0_set_prefix( &s0_own, NULL );
+    }
+    else if (state == WEX_USER_HIVE_NOT_YET) s0_hive_late = 1;
+    s0_hive_state = state;
+    answered = TRUE;
 }
 
 /* a path below \Registry\User\S-: perhaps this process's user hive */
@@ -289,16 +322,77 @@ static BOOL s0_user_candidate( const WCHAR *path, USHORT len )
     return TRUE;
 }
 
-/* this process's user hive (or its _Classes), held by session 0 */
-static BOOL s0_user_path( const WCHAR *path, USHORT len )
+/* the path is the user key PREFIX or its _Classes, or below them */
+static BOOL s0_match_user( const WCHAR *path, USHORT len, const char *prefix )
 {
     char classes[176];
     unsigned int count = len / sizeof(WCHAR);
 
-    if (!s0_user_hive || !s0_user_prefix[0] || !path) return FALSE;
-    if (wex_session_key_match( path, count, s0_user_prefix )) return TRUE;
-    snprintf( classes, sizeof(classes), "%s_Classes", s0_user_prefix );
+    if (!path) return FALSE;
+    if (wex_session_key_match( path, count, prefix )) return TRUE;
+    snprintf( classes, sizeof(classes), "%s_Classes", prefix );
     return wex_session_key_match( path, count, classes ) != 0;
+}
+
+/* a user's hive (or its _Classes) that is session 0's for this process */
+static BOOL s0_user_path( const WCHAR *path, USHORT len )
+{
+    if (__atomic_load_n( &s0_held.active, __ATOMIC_ACQUIRE ) && s0_match_user( path, len, s0_held.path )) return TRUE;
+    return __atomic_load_n( &s0_own.active, __ATOMIC_ACQUIRE ) && s0_match_user( path, len, s0_own.path );
+}
+
+/* the time since *START, which begins now when it is not set */
+static unsigned int s0_elapsed_ms( struct timespec *start )
+{
+    struct timespec now;
+
+    clock_gettime( CLOCK_MONOTONIC, &now );
+    if (!start->tv_sec && !start->tv_nsec) *start = now;
+    return (now.tv_sec - start->tv_sec) * 1000 + (now.tv_nsec - start->tv_nsec) / 1000000;
+}
+
+/* ask the server again whether session 0 has the hive, which makes it try to hand it over when this process is its own
+ * user's; returns whether it is worth waiting for. With the mutex held */
+static BOOL s0_ask_hive(void)
+{
+    DWORD_PTR sid[SECURITY_MAX_SID_SIZE / sizeof(DWORD_PTR) + 1];
+    BOOL wait = FALSE;
+
+    SERVER_START_REQ( get_session0_user_hive )
+    {
+        wine_server_set_reply( req, sid, sizeof(sid) );
+        if (!wine_server_call( req ))
+        {
+            wait = reply->wait;
+            s0_hive_answer( reply->user_hive, (SID *)sid, wine_server_reply_size( reply ));
+        }
+    }
+    SERVER_END_REQ;
+    return wait;
+}
+
+/* A name of a user's hive is about to be opened and session 0 does not have the hive yet: ask again. A program of the
+ * server's own user also waits a little before it opens its own hive here for the first time, since its
+ * HKEY_CURRENT_USER would stay the copy here; once per process, up to 5 s. */
+static void s0_settle_hive( const WCHAR *path, USHORT len )
+{
+    static struct timespec start;  /* of the one wait */
+    char own_path[160];
+    unsigned int own_len;
+    sigset_t sigset;
+    BOOL again;
+
+    if (wexkey_user_key_path( (HANDLE)~(ULONG_PTR)3, own_path, sizeof(own_path) - 9, &own_len )) own_path[0] = 0;
+    do
+    {
+        wexkey_lock( &sigset );
+        /* no question when the answer is final, or is about another user's hive than this path */
+        again = s0_hive_state == WEX_USER_HIVE_NOT_YET && (!s0_held.active || s0_match_user( path, len, s0_held.path )) &&
+                s0_ask_hive() && own_path[0] && s0_match_user( path, len, own_path );
+        if (again) again = s0_elapsed_ms( &start ) < 5000;
+        wexkey_unlock( &sigset );
+        if (again) usleep( 250 * 1000 );
+    } while (again);
 }
 
 static void s0_disconnect(void)
@@ -412,26 +506,45 @@ static BOOL s0_send_fd( int sock, int fd )
     return ret == sizeof(data);
 }
 
+/* Session 0 does not answer this process's server now (STATUS_RETRY): wait a little here, where it costs only this
+ * program, and ask again; FALSE when 15 s of this silence have passed in all, however many calls were made in it */
+static struct timespec s0_silence;
+
+static BOOL s0_wait_for_session0(void)
+{
+    if (s0_elapsed_ms( &s0_silence ) >= 15000) return FALSE;
+    usleep( 250 * 1000 );
+    return TRUE;
+}
+
 /* ask this process's server for a channel and make the client handshake on it; with the mutex held */
 static BOOL s0_connect(void)
 {
+    DWORD_PTR sid[SECURITY_MAX_SID_SIZE / sizeof(DWORD_PTR) + 1];
+    data_size_t sid_size = 0;
     obj_handle_t cookie = 0, handle = 0, version = 0;
-    int user_hive = 0;
+    int user_hive = WEX_USER_HIVE_NOT_YET;
     int sock = -1, request = -1, reply_pipe[2] = { -1, -1 }, wait_pipe[2] = { -1, -1 };
     unsigned int status;
     WORD machines[8];
     sigset_t sigset;
 
-    server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
-    SERVER_START_REQ( get_registry_channel )
+    do
     {
-        status = wine_server_call( req );
-        cookie = reply->cookie;
-        user_hive = reply->user_hive;
-    }
-    SERVER_END_REQ;
-    if (!status) sock = wine_server_receive_fd( &handle );
-    server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
+        server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
+        SERVER_START_REQ( get_registry_channel )
+        {
+            wine_server_set_reply( req, sid, sizeof(sid) );
+            status = wine_server_call( req );
+            cookie = reply->cookie;
+            user_hive = reply->user_hive;
+            sid_size = wine_server_reply_size( reply );
+        }
+        SERVER_END_REQ;
+        if (!status) sock = wine_server_receive_fd( &handle );
+        server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
+    } while (status == STATUS_RETRY && s0_wait_for_session0());
+    if (status != STATUS_RETRY) memset( &s0_silence, 0, sizeof(s0_silence) );
 
     if (status == STATUS_NOT_SUPPORTED || status == STATUS_NOT_IMPLEMENTED)
     {
@@ -439,7 +552,7 @@ static BOOL s0_connect(void)
         return FALSE;
     }
     s0_state = 1;  /* from now on the machine trees are session 0's, reachable or not */
-    if ((s0_user_hive = !status && user_hive)) s0_set_user_prefix();
+    s0_hive_answer( user_hive, (SID *)sid, sid_size );  /* also without a channel */
     if (status || sock == -1 || handle != cookie) goto error;
 
     if ((request = s0_receive_fd( sock, &version )) == -1 || version != SERVER_PROTOCOL_VERSION) goto error;
@@ -506,7 +619,10 @@ static BOOL s0_route_path( const WCHAR *path, USHORT len )
         if (!s0_state) s0_connect();
         wexkey_unlock( &sigset );
     }
-    return s0_state > 0 && (machine || s0_user_path( path, len ));
+    if (s0_state <= 0) return FALSE;
+    if (machine) return TRUE;
+    if (s0_hive_state == WEX_USER_HIVE_NOT_YET) s0_settle_hive( path, len );
+    return s0_user_path( path, len );
 }
 
 /* open a session 0 key again by its path on this channel; with the mutex held and a channel */
@@ -557,6 +673,8 @@ unsigned int wexkey_session0_call( void *req_ptr, HANDLE handle, obj_handle_t *f
         {
             if (key->generation != s0_generation)
             {
+                /* a new session 0 that has not got the hive back yet */
+                if (s0_hive_state == WEX_USER_HIVE_NOT_YET && s0_user_path( key->path, key->len )) s0_ask_hive();
                 if (!s0_reopen( key, &status ))
                 {
                     s0_disconnect();
@@ -676,8 +794,82 @@ static NTSTATUS full_path( HANDLE parent, enum wexkey_kind kind, const UNICODE_S
     return status;
 }
 
+/* the first component of a name is COMPONENT, or starts with it (PART) */
+static BOOL name_starts( const UNICODE_STRING *name, const char *component, BOOL part )
+{
+    unsigned int i, count = name->Length / sizeof(WCHAR);
+
+    for (i = 0; component[i]; i++)
+    {
+        WCHAR ch;
+
+        if (i >= count) return FALSE;
+        ch = name->Buffer[i];
+        if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+        if (ch != (unsigned char)component[i]) return FALSE;
+    }
+    return part || i == count || name->Buffer[i] == '\\';
+}
+
+static BOOL name_is( const WCHAR *path, unsigned int len, const char *name )
+{
+    unsigned int count = len / sizeof(WCHAR);
+
+    return count == strlen( name ) && wex_session_key_match( path, count, name );
+}
+
+/* A name relative to a key of this process's server is session 0's all the same when the key is \Registry\User or
+ * \Registry (HKEY_USERS is a key here: it shows this server's list of hives, with those loaded by RegLoadKey), or a key
+ * of the user's hive that was opened before session 0 got the hive. The key's path is asked for only when the name can
+ * be one of the first kind, or when this process can have keys of the second. TRUE with the absolute path, which the
+ * caller frees. */
+static BOOL s0_local_parent( HANDLE parent, const UNICODE_STRING *name, UNICODE_STRING *path )
+{
+    BOOL below_user = name_starts( name, "s-1-", TRUE ) || name_starts( name, ".default", FALSE );
+    BOOL below_root = name_starts( name, "user", FALSE ) || name_starts( name, "machine", FALSE );
+    char buffer[offsetof( KEY_NAME_INFORMATION, Name[256] )];
+    KEY_NAME_INFORMATION *info = (KEY_NAME_INFORMATION *)buffer;
+    DWORD size = sizeof(buffer);
+    unsigned int len;
+    NTSTATUS status;
+    BOOL ret = FALSE;
+
+    if (s0_state < 0 || (name->Length & 1) || (name->Length && name->Buffer[0] == '\\')) return FALSE;
+    if (!below_user && !below_root && !s0_hive_late) return FALSE;
+
+    status = NtQueryKey( parent, KeyNameInformation, info, size, &size );
+    if (status == STATUS_BUFFER_OVERFLOW && s0_hive_late)
+    {
+        if (!(info = malloc( size ))) return FALSE;
+        status = NtQueryKey( parent, KeyNameInformation, info, size, &size );
+    }
+    if (status) goto done;
+
+    len = info->NameLength + (name->Length ? sizeof(WCHAR) + name->Length : 0);
+    if (len > 0xfffe || !(path->Buffer = malloc( max( len, sizeof(WCHAR) )))) goto done;
+    memcpy( path->Buffer, info->Name, info->NameLength );
+    if (name->Length)
+    {
+        path->Buffer[info->NameLength / sizeof(WCHAR)] = '\\';
+        memcpy( path->Buffer + info->NameLength / sizeof(WCHAR) + 1, name->Buffer, name->Length );
+    }
+    path->Length = path->MaximumLength = len;
+
+    if ((below_user && name_is( info->Name, info->NameLength, "\\Registry\\User" )) ||
+        (below_root && name_is( info->Name, info->NameLength, "\\Registry" )))
+        ret = s0_route_path( path->Buffer, path->Length );
+    else if (s0_hive_late && s0_user_candidate( info->Name, info->NameLength ))
+        ret = s0_route_path( path->Buffer, path->Length );
+    if (!ret) free( path->Buffer );
+
+done:
+    if ((char *)info != buffer) free( info );
+    return ret;
+}
+
 /* where a create or an open goes. A machine key goes to session 0, and the absolute path is kept with its handle
- * there; a per-session key below a session 0 key is opened in this process's server by its absolute path. */
+ * there; a per-session key below a session 0 key is opened in this process's server by its absolute path. A key of
+ * session 0's below a key of this process's server goes there by its absolute path. */
 NTSTATUS wexkey_target_init( const OBJECT_ATTRIBUTES *attr, struct wexkey_target *t )
 {
     NTSTATUS status;
@@ -687,6 +879,7 @@ NTSTATUS wexkey_target_init( const OBJECT_ATTRIBUTES *attr, struct wexkey_target
     {
         if ((status = full_path( attr->RootDirectory, WEXKEY_SESSION0, attr->ObjectName, &t->path ))) return status;
         t->owned = TRUE;
+        t->parent = attr->RootDirectory;
         if (!(t->remote = s0_route_path( t->path.Buffer, t->path.Length )))
         {
             t->abs = *attr;
@@ -700,6 +893,14 @@ NTSTATUS wexkey_target_init( const OBJECT_ATTRIBUTES *attr, struct wexkey_target
     {
         t->path = *attr->ObjectName;
         t->remote = TRUE;
+    }
+    else if (attr->RootDirectory && attr->ObjectName &&
+             s0_local_parent( attr->RootDirectory, attr->ObjectName, &t->path ))
+    {
+        t->owned = t->remote = t->use_abs = TRUE;
+        t->abs = *attr;
+        t->abs.RootDirectory = 0;
+        t->abs.ObjectName = &t->path;
     }
     return STATUS_SUCCESS;
 }
