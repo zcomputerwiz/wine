@@ -33,6 +33,9 @@
  * property changes at once and the rest later: SizeChanged, then LayoutMetricsChanged, then IsVisibleChanged, each with
  * null arguments. The metrics are there before the window is shown, IsVisible is set when it is shown.
  * IsVisibleChanged follows every change of the metrics of a visible window, also when IsVisible stays the same.
+ *
+ * Windows' view grows by the strip only (800x600 to 800x632). Here the whole window becomes the view, so it is also
+ * wider by the side borders and higher by the bottom one.
  */
 
 #include "private.h"
@@ -141,6 +144,15 @@ static void core_title_bar_raise( struct core_title_bar *bar, struct list *list 
     handler_list_snapshot_free( handlers, count );
 }
 
+/* uxtheme gives a themed frame rounded corners with a window region of the frame's size, which nothing keeps up to date
+ * once the frame is not painted any more */
+static void remove_frame_region( HWND hwnd )
+{
+    RECT rect;
+
+    if (GetWindowRgnBox( hwnd, &rect ) != ERROR) SetWindowRgn( hwnd, NULL, TRUE );
+}
+
 /* take the frame off the window, or put it back: the window keeps its size, its client area changes */
 static void core_title_bar_apply( struct core_title_bar *bar )
 {
@@ -149,7 +161,11 @@ static void core_title_bar_apply( struct core_title_bar *bar )
     if (bar->extended == extended) return;
     TRACE( "hwnd %p, extended %d.\n", bar->hwnd, extended );
     bar->extended = extended;
-    if (extended) view_title_bar_send_colors( bar->hwnd );
+    if (extended)
+    {
+        view_title_bar_send_colors( bar->hwnd );
+        remove_frame_region( bar->hwnd );
+    }
     SendMessageW( bar->hwnd, title_bar_message(), TITLE_BAR_EXTENDED, extended );
     SetWindowPos( bar->hwnd, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED );
 }
@@ -233,13 +249,20 @@ static LRESULT CALLBACK core_title_bar_proc( HWND hwnd, UINT msg, WPARAM wp, LPA
             MONITORINFO info = { sizeof(info) };
 
             /* All of it is client area. A shell compositor makes a maximized window larger than the work area by the sizing
-             * borders whatever WM_GETMINMAXINFO says: these stay outside. */
+             * borders whatever WM_GETMINMAXINFO says: these stay outside. Its size may differ from the work area's by the
+             * rounding of a fractional scale, so only the position tells. */
             if (IsZoomed( hwnd ) && GetMonitorInfoW( MonitorFromRect( rect, MONITOR_DEFAULTTONEAREST ), &info ))
             {
                 RECT outer = info.rcWork;
 
                 AdjustWindowRectExForDpi( &outer, WS_THICKFRAME | WS_BORDER, FALSE, 0, GetDpiForWindow( hwnd ) );
-                if (EqualRect( rect, &outer )) *rect = info.rcWork;
+                if (rect->left == outer.left && rect->top == outer.top)
+                {
+                    rect->left += info.rcWork.left - outer.left;
+                    rect->top += info.rcWork.top - outer.top;
+                    rect->right += info.rcWork.right - outer.right;
+                    rect->bottom += info.rcWork.bottom - outer.bottom;
+                }
             }
             return 0;
         }
@@ -248,7 +271,8 @@ static LRESULT CALLBACK core_title_bar_proc( HWND hwnd, UINT msg, WPARAM wp, LPA
         if (bar->extended) return 0;
         break;
     case WM_NCACTIVATE:
-        if (bar->extended) return TRUE;
+        /* -1: the state changes, for the frame to come back with, and nothing is painted */
+        if (bar->extended) return DefWindowProcW( hwnd, msg, wp, -1 );
         break;
     case WM_NCHITTEST:
         if (bar->extended) return core_title_bar_hit_test( hwnd, (short)LOWORD( lp ), (short)HIWORD( lp ) );
@@ -275,7 +299,11 @@ static LRESULT CALLBACK core_title_bar_proc( HWND hwnd, UINT msg, WPARAM wp, LPA
     case WM_SETICON:
         ret = CallWindowProcW( proc, hwnd, msg, wp, lp );
         /* DefWindowProc draws the caption itself, over the client area */
-        if (bar->extended) RedrawWindow( hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN );
+        if (bar->extended)
+        {
+            remove_frame_region( hwnd );
+            RedrawWindow( hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN );
+        }
         return ret;
     case WM_WINDOWPOSCHANGED:
         ret = CallWindowProcW( proc, hwnd, msg, wp, lp );
@@ -335,10 +363,13 @@ static HRESULT WINAPI core_title_bar_put_ExtendViewIntoTitleBar( ICoreApplicatio
 {
     struct core_title_bar *impl = impl_from_ICoreApplicationViewTitleBar( iface );
 
+    HWND hwnd = impl->hwnd;
+    BOOL changed = impl->extend != !!value;
+
     TRACE( "iface %p, value %d.\n", iface, value );
-    if (impl->extend == !!value) return S_OK;
     impl->extend = !!value;
-    if (value) core_title_bar_attach( impl );
+    if (value) core_title_bar_attach( impl );   /* an earlier call may have had no window or been on another thread */
+    if (!changed && impl->hwnd == hwnd) return S_OK;
     if (impl->hwnd) PostMessageW( impl->hwnd, title_bar_message(), TITLE_BAR_UPDATE, 0 );
     return S_OK;
 }

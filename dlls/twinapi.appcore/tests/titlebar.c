@@ -1,0 +1,461 @@
+/*
+ * Tests of a view extended into the title bar (Wine only)
+ *
+ * Copyright (C) 2026 WineExplorer contributors
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+ */
+
+#define COBJMACROS
+#include <stdarg.h>
+#include "windef.h"
+#include "winbase.h"
+#include "wingdi.h"
+#include "winuser.h"
+#include "winstring.h"
+#include "appmodel.h"
+#include "roapi.h"
+
+#define WIDL_using_Windows_Foundation
+#define WIDL_using_Windows_UI_Core
+#define WIDL_using_Windows_ApplicationModel_Core
+#include "windows.foundation.h"
+#include "windows.ui.core.h"
+#include "windows.applicationmodel.core.h"
+#include "windows.ui.core.corewindow.interop.h"
+
+#include "wine/test.h"
+
+/* twinapi.c defines the common GUIDs (initguid.h); this is this file's own */
+static const GUID iid_core_window_interop = {0x45d64a29, 0xa63e, 0x4cb6, {0xb4, 0x98, 0x57, 0x81, 0xd2, 0x98, 0xcb, 0x4f}};
+
+/* wParam of the message between the title bar and the XAML host (title_bar.c) */
+#define TITLE_BAR_HOSTED 2
+
+static ICoreApplicationViewTitleBar *title_bar;
+static HWND core_hwnd;
+
+static void flush_events(void)
+{
+    DWORD end = GetTickCount() + 300;
+    MSG msg;
+
+    while ((int)(end - GetTickCount()) > 0)
+    {
+        while (PeekMessageW( &msg, NULL, 0, 0, PM_REMOVE ))
+        {
+            TranslateMessage( &msg );
+            DispatchMessageW( &msg );
+        }
+        MsgWaitForMultipleObjects( 0, NULL, FALSE, 50, QS_ALLINPUT );
+    }
+}
+
+static void get_client_rect( RECT *rect )
+{
+    GetClientRect( core_hwnd, rect );
+    MapWindowPoints( core_hwnd, 0, (POINT *)rect, 2 );
+}
+
+#define check_frame( a ) check_frame_( __LINE__, a )
+static void check_frame_( unsigned int line, BOOL framed )
+{
+    RECT window, client;
+    boolean visible;
+    DOUBLE height, left, right;
+    HRESULT hr;
+
+    GetWindowRect( core_hwnd, &window );
+    get_client_rect( &client );
+    ok_(__FILE__, line)( EqualRect( &window, &client ) == !framed, "got window %s, client %s.\n",
+                         wine_dbgstr_rect( &window ), wine_dbgstr_rect( &client ) );
+    hr = ICoreApplicationViewTitleBar_get_Height( title_bar, &height );
+    ok_(__FILE__, line)( hr == S_OK && height == (framed ? 0 : 32), "got hr %#lx, height %f.\n", hr, height );
+    hr = ICoreApplicationViewTitleBar_get_SystemOverlayLeftInset( title_bar, &left );
+    ok_(__FILE__, line)( hr == S_OK && !left, "got hr %#lx, left inset %f.\n", hr, left );
+    hr = ICoreApplicationViewTitleBar_get_SystemOverlayRightInset( title_bar, &right );
+    ok_(__FILE__, line)( hr == S_OK && right == (framed ? 0 : 188), "got hr %#lx, right inset %f.\n", hr, right );
+    if (!framed)
+    {
+        hr = ICoreApplicationViewTitleBar_get_IsVisible( title_bar, &visible );
+        ok_(__FILE__, line)( hr == S_OK && visible, "got hr %#lx, visible %d.\n", hr, visible );
+    }
+}
+
+static void put_extend( boolean value )
+{
+    boolean extend = !value;
+    HRESULT hr;
+
+    hr = ICoreApplicationViewTitleBar_put_ExtendViewIntoTitleBar( title_bar, value );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = ICoreApplicationViewTitleBar_get_ExtendViewIntoTitleBar( title_bar, &extend );
+    ok( hr == S_OK && extend == value, "got hr %#lx, extend %d.\n", hr, extend );
+}
+
+static DWORD WINAPI other_thread( void *arg )
+{
+    put_extend( TRUE );
+    return 0;
+}
+
+static BOOL has_region(void)
+{
+    RECT rect;
+    return GetWindowRgnBox( core_hwnd, &rect ) != ERROR;
+}
+
+static void set_region(void)
+{
+    BOOL ret = SetWindowRgn( core_hwnd, CreateRoundRectRgn( 0, 0, 200, 200, 10, 10 ), TRUE );
+    ok( ret, "SetWindowRgn failed.\n" );
+    ok( has_region(), "no region.\n" );
+}
+
+/* maximized at the work area with the sizing borders outside of it, and the same with other sizes */
+static void test_maximized(void)
+{
+    static const int smaller[] = { 0, 1, -1 };
+    MONITORINFO info = { sizeof(info) };
+    RECT outer, window, client, expect;
+    unsigned int i;
+
+    ShowWindow( core_hwnd, SW_MAXIMIZE );
+    flush_events();
+    ok( IsZoomed( core_hwnd ), "not maximized.\n" );
+    GetMonitorInfoW( MonitorFromWindow( core_hwnd, MONITOR_DEFAULTTONEAREST ), &info );
+    GetWindowRect( core_hwnd, &window );
+    ok( EqualRect( &window, &info.rcWork ), "got window %s, work area %s.\n", wine_dbgstr_rect( &window ),
+        wine_dbgstr_rect( &info.rcWork ) );
+    check_frame( FALSE );
+
+    outer = info.rcWork;
+    AdjustWindowRectExForDpi( &outer, WS_THICKFRAME | WS_BORDER, FALSE, 0, GetDpiForWindow( core_hwnd ) );
+    for (i = 0; i < ARRAY_SIZE(smaller); i++)
+    {
+        winetest_push_context( "%d", smaller[i] );
+        SetWindowPos( core_hwnd, NULL, outer.left, outer.top, outer.right - outer.left - smaller[i],
+                      outer.bottom - outer.top - smaller[i], SWP_NOZORDER | SWP_NOSENDCHANGING | SWP_FRAMECHANGED );
+        GetWindowRect( core_hwnd, &window );
+        get_client_rect( &client );
+        expect = info.rcWork;
+        expect.right -= smaller[i];
+        expect.bottom -= smaller[i];
+        if (window.left == outer.left && window.right == outer.right - smaller[i])
+            ok( EqualRect( &client, &expect ), "got client %s, expected %s, window %s.\n", wine_dbgstr_rect( &client ),
+                wine_dbgstr_rect( &expect ), wine_dbgstr_rect( &window ) );
+        else skip( "the window manager moved the window to %s.\n", wine_dbgstr_rect( &window ) );
+        winetest_pop_context();
+    }
+    ShowWindow( core_hwnd, SW_RESTORE );
+    flush_events();
+    check_frame( FALSE );
+}
+
+static void test_title_bar(void)
+{
+    UINT message = RegisterWindowMessageW( L"WineCoreTitleBar" );
+    HANDLE thread;
+    LRESULT ret;
+    BOOL themed;
+
+    check_frame( TRUE );
+    /* a visual style with rounded captions gives the frame a region */
+    if ((themed = has_region())) trace( "the frame has a region.\n" );
+
+    /* kept, but another thread does not reach the window */
+    thread = CreateThread( NULL, 0, other_thread, NULL, 0, NULL );
+    WaitForSingleObject( thread, 10000 );
+    CloseHandle( thread );
+    ret = SendMessageW( core_hwnd, message, TITLE_BAR_HOSTED, 0 );
+    ok( !ret, "got %Id.\n", ret );
+
+    /* the thread of the window does, with the same value; nobody draws the caption buttons: the frame stays */
+    put_extend( TRUE );
+    flush_events();
+    check_frame( TRUE );
+
+    ret = SendMessageW( core_hwnd, message, TITLE_BAR_HOSTED, 0 );
+    ok( ret == TRUE, "got %Id.\n", ret );
+    flush_events();
+    check_frame( FALSE );
+    ok( (GetWindowLongW( core_hwnd, GWL_STYLE ) & (WS_CAPTION | WS_THICKFRAME)) == (WS_CAPTION | WS_THICKFRAME),
+        "got style %#lx.\n", GetWindowLongW( core_hwnd, GWL_STYLE ) );
+    ok( !has_region(), "the region is still there.\n" );
+    SetWindowTextW( core_hwnd, L"text" );
+    ok( !has_region(), "the region is still there.\n" );
+
+    put_extend( FALSE );
+    flush_events();
+    check_frame( TRUE );
+    ok( has_region() == themed, "got region %d.\n", has_region() );
+
+    /* the region of a themed frame does not outlive the frame, and does not come back with the title */
+    set_region();
+    put_extend( TRUE );
+    flush_events();
+    check_frame( FALSE );
+    ok( !has_region(), "the region is still there.\n" );
+    set_region();
+    SetWindowTextW( core_hwnd, L"title" );
+    ok( !has_region(), "the region is still there.\n" );
+
+    test_maximized();
+    ok( !has_region(), "the region is still there.\n" );
+
+    put_extend( FALSE );
+    flush_events();
+    check_frame( TRUE );
+}
+
+/* ---- the application ---- */
+
+static HRESULT WINAPI view_QueryInterface( IFrameworkView *iface, REFIID iid, void **out )
+{
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
+        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IFrameworkView ))
+    {
+        *out = iface;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI view_AddRef( IFrameworkView *iface )
+{
+    return 2;
+}
+
+static ULONG WINAPI view_Release( IFrameworkView *iface )
+{
+    return 1;
+}
+
+static HRESULT WINAPI view_GetIids( IFrameworkView *iface, ULONG *count, IID **iids )
+{
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI view_GetRuntimeClassName( IFrameworkView *iface, HSTRING *name )
+{
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI view_GetTrustLevel( IFrameworkView *iface, TrustLevel *level )
+{
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI view_Initialize( IFrameworkView *iface, ICoreApplicationView *view )
+{
+    ICoreApplicationView3 *view3;
+    HRESULT hr;
+
+    hr = ICoreApplicationView_QueryInterface( view, &IID_ICoreApplicationView3, (void **)&view3 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return hr;
+    hr = ICoreApplicationView3_get_TitleBar( view3, &title_bar );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ICoreApplicationView3_Release( view3 );
+    return hr;
+}
+
+static HRESULT WINAPI view_SetWindow( IFrameworkView *iface, ICoreWindow *window )
+{
+    ICoreWindowInterop *interop;
+    HRESULT hr;
+
+    hr = ICoreWindow_QueryInterface( window, &iid_core_window_interop, (void **)&interop );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return hr;
+    hr = ICoreWindowInterop_get_WindowHandle( interop, &core_hwnd );
+    ok( hr == S_OK && core_hwnd, "got hr %#lx, hwnd %p.\n", hr, core_hwnd );
+    ICoreWindowInterop_Release( interop );
+    return hr;
+}
+
+static HRESULT WINAPI view_Load( IFrameworkView *iface, HSTRING entry )
+{
+    return S_OK;
+}
+
+static HRESULT WINAPI view_Run( IFrameworkView *iface )
+{
+    ShowWindow( core_hwnd, SW_SHOWNORMAL );
+    SetWindowPos( core_hwnd, NULL, 100, 80, 500, 400, SWP_NOZORDER );
+    flush_events();
+    test_title_bar();
+    /* Run ends the process with 0: the failures are for the parent */
+    fflush( stdout );
+    ExitProcess( min( winetest_get_failures(), 255 ) );
+}
+
+static HRESULT WINAPI view_Uninitialize( IFrameworkView *iface )
+{
+    return S_OK;
+}
+
+static const IFrameworkViewVtbl view_vtbl =
+{
+    view_QueryInterface,
+    view_AddRef,
+    view_Release,
+    view_GetIids,
+    view_GetRuntimeClassName,
+    view_GetTrustLevel,
+    view_Initialize,
+    view_SetWindow,
+    view_Load,
+    view_Run,
+    view_Uninitialize,
+};
+
+static IFrameworkView framework_view = { &view_vtbl };
+
+static HRESULT WINAPI source_QueryInterface( IFrameworkViewSource *iface, REFIID iid, void **out )
+{
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
+        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IFrameworkViewSource ))
+    {
+        *out = iface;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI source_AddRef( IFrameworkViewSource *iface )
+{
+    return 2;
+}
+
+static ULONG WINAPI source_Release( IFrameworkViewSource *iface )
+{
+    return 1;
+}
+
+static HRESULT WINAPI source_GetIids( IFrameworkViewSource *iface, ULONG *count, IID **iids )
+{
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI source_GetRuntimeClassName( IFrameworkViewSource *iface, HSTRING *name )
+{
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI source_GetTrustLevel( IFrameworkViewSource *iface, TrustLevel *level )
+{
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI source_CreateView( IFrameworkViewSource *iface, IFrameworkView **view )
+{
+    *view = &framework_view;
+    return S_OK;
+}
+
+static const IFrameworkViewSourceVtbl source_vtbl =
+{
+    source_QueryInterface,
+    source_AddRef,
+    source_Release,
+    source_GetIids,
+    source_GetRuntimeClassName,
+    source_GetTrustLevel,
+    source_CreateView,
+};
+
+static IFrameworkViewSource view_source = { &source_vtbl };
+
+static LONG WINAPI fake_GetCurrentPackageFullName( UINT32 *length, WCHAR *name )
+{
+    *length = 64;
+    return ERROR_INSUFFICIENT_BUFFER;
+}
+
+/* CoreApplication.Run needs a packaged process; a package needs an installation. Only twinapi.appcore's own import is
+ * changed, in this process. */
+static BOOL fake_package(void)
+{
+    char *module = (char *)GetModuleHandleW( L"twinapi.appcore.dll" );
+    void *function = GetProcAddress( GetModuleHandleW( L"kernelbase.dll" ), "GetCurrentPackageFullName" );
+    const IMAGE_NT_HEADERS *nt = (void *)(module + ((IMAGE_DOS_HEADER *)module)->e_lfanew);
+    const IMAGE_IMPORT_DESCRIPTOR *import = (void *)(module +
+        nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress);
+    BOOL found = FALSE;
+
+    for (; import->Name; import++)
+    {
+        void **thunk = (void **)(module + import->FirstThunk);
+        DWORD protect;
+
+        for (; *thunk; thunk++)
+        {
+            if (*thunk != function) continue;
+            VirtualProtect( thunk, sizeof(*thunk), PAGE_READWRITE, &protect );
+            *thunk = fake_GetCurrentPackageFullName;
+            VirtualProtect( thunk, sizeof(*thunk), protect, &protect );
+            found = TRUE;
+        }
+    }
+    return found;
+}
+
+static void run_application(void)
+{
+    ICoreApplication *application;
+    HSTRING str;
+    HRESULT hr;
+
+    hr = RoInitialize( RO_INIT_MULTITHREADED );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsCreateString( RuntimeClass_Windows_ApplicationModel_Core_CoreApplication,
+                         wcslen( RuntimeClass_Windows_ApplicationModel_Core_CoreApplication ), &str );
+    hr = RoGetActivationFactory( str, &IID_ICoreApplication, (void **)&application );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsDeleteString( str );
+    if (FAILED(hr)) return;
+    ok( fake_package(), "the import was not found.\n" );
+    hr = ICoreApplication_Run( application, &view_source );
+    ok( 0, "Run returned %#lx.\n", hr );
+}
+
+START_TEST(titlebar)
+{
+    PROCESS_INFORMATION pi;
+    STARTUPINFOA si = { sizeof(si) };
+    char **argv, cmdline[MAX_PATH + 32];
+    int argc = winetest_get_mainargs( &argv );
+
+    if (strcmp( winetest_platform, "wine" ))
+    {
+        skip( "the title bar's host is Wine's own.\n" );
+        return;
+    }
+    if (argc > 2)
+    {
+        run_application();
+        return;
+    }
+    sprintf( cmdline, "\"%s\" titlebar run", argv[0] );
+    if (!CreateProcessA( NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi ))
+    {
+        ok( 0, "CreateProcess failed, error %lu.\n", GetLastError() );
+        return;
+    }
+    wait_child_process( &pi );
+}
