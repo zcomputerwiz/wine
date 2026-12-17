@@ -129,12 +129,13 @@ static void env_set( void **env, const WCHAR *name, const WCHAR *value )
     RtlSetEnvironmentVariable( (WCHAR **)env, &n, &v );
 }
 
-/* The user's profile variables, as ntdll gives the user's own programs (the profiles directory and the session
- * user's name, which the user's server gives): only those the block lacks, each on its own. CreateEnvironmentBlock
- * names USERNAME through LookupAccountSid, which can fail here for the session's account, and gives USERPROFILE
- * alone when the profile is in ProfileList (B221); APPDATA and LOCALAPPDATA would come from the user's
- * Volatile Environment, which the block does not carry here. So a block with USERPROFILE still gets the others, from
- * it (s0_userlaunch's ul_launch_env_is_the_users failed without them once the suite registered its profiles). */
+/* The fallback for the user's profile variables, as ntdll gives the user's own programs (the profiles directory and
+ * the session user's name, which the user's server gives): only those the block lacks, each on its own. Normally the
+ * block has them all from HKEY_USERS\<sid>\Volatile Environment, which HKEY_USERS routing (step 3) reads where the
+ * user's hive is, in session 0. Without it this process does not see that key: CreateEnvironmentBlock then names
+ * USERNAME through LookupAccountSid, which can fail here for the session's account, and gives USERPROFILE alone when
+ * the profile is in ProfileList (B221), so a block with USERPROFILE still gets the others, from it (s0_userlaunch's
+ * ul_launch_env_is_the_users failed without them once the suite registered its profiles). */
 static void env_add_profile( void **env, const WCHAR *user )
 {
     WCHAR dir[MAX_PATH], profile[MAX_PATH], buf[MAX_PATH + 32];
