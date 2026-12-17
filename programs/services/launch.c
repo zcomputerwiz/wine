@@ -159,11 +159,12 @@ static void env_add_profile( void **env, const WCHAR *user )
         wcscat( profile, user );
         env_set( env, L"USERPROFILE", profile );
     }
-    if (profile[1] == ':')
+    /* a pair: a block with only one of them keeps it alone rather than mixing two folders */
+    if (profile[1] == ':' && !env_value( *env, L"HOMEDRIVE" ) && !env_value( *env, L"HOMEPATH" ))
     {
         WCHAR drive[3] = { profile[0], ':', 0 };
-        if (!env_value( *env, L"HOMEDRIVE" )) env_set( env, L"HOMEDRIVE", drive );
-        if (!env_value( *env, L"HOMEPATH" )) env_set( env, L"HOMEPATH", profile + 2 );
+        env_set( env, L"HOMEDRIVE", drive );
+        env_set( env, L"HOMEPATH", profile + 2 );
     }
     if (!env_value( *env, L"APPDATA" ))
     {
