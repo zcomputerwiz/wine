@@ -318,7 +318,7 @@
 @ stdcall RoTransformError(long long ptr)
 @ stdcall RoTransformErrorW(long long long ptr)
 @ stdcall RoUninitialize()
-@ stub RoUnregisterForApartmentShutdown
+@ stdcall RoUnregisterForApartmentShutdown(ptr)
 @ stub SetCleanupFlag
 @ stdcall SetErrorInfo(long ptr)
 @ stdcall SetRestrictedErrorInfo(ptr)
