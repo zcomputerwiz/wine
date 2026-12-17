@@ -6,6 +6,7 @@ SOURCES = \
 	capabilities.c \
 	datatransfer.c \
 	settings.c \
+	titlebar.c \
 	twinapi.c \
 	viewmode.c \
 	visibility.c
