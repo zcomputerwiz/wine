@@ -2171,7 +2171,7 @@ NTSTATUS WINAPI RtlDeriveCapabilitySidsFromName( UNICODE_STRING *cap_name, PSID 
 
 /* WineExplorer (docs/SID_TO_NAME.md) private export: the name of the account of the machine's accounts map that has
  * this SID. name receives *size bytes at most (no terminator is added), *size gets the length in bytes; *domain is 1
- * for a domain account. Only session 0's server can answer: STATUS_NOT_SUPPORTED elsewhere, STATUS_NONE_MAPPED for a
+ * for a domain account. Only session 0's server answers (the guard is session0_server, not access to the map): STATUS_NOT_SUPPORTED elsewhere, STATUS_NONE_MAPPED for a
  * SID that is no active account of the map. Same PE wine_server_call transport as the other private exports. */
 NTSTATUS WINAPI NtLookupWexAccountSid( PSID sid, WCHAR *name, ULONG *size, ULONG *domain )
 {

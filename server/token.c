@@ -4302,7 +4302,7 @@ unsigned int sd_check_new_object( struct token *token, const struct security_des
 
 
 /* WineExplorer (docs/SID_TO_NAME.md): the name of an account of the accounts map by SID. Names are not secret (the
- * logon screen lists them), so any caller may ask; only session 0's server can read the map. */
+ * logon screen lists them), so any caller may ask; only session 0's server answers (the guard is session0_server: a user's server can read the map too). */
 DECL_HANDLER(lookup_account_sid)
 {
     unsigned int subauth[5], i;
