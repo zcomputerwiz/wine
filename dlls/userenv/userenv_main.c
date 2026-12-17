@@ -235,6 +235,22 @@ static void set_wow64_environment(WCHAR **env)
     RegCloseKey(hkey);
 }
 
+/* The profile directory of a SID by HKLM\Software\Microsoft\Windows NT\CurrentVersion\ProfileList\<sid>\
+ * ProfileImagePath, as Windows' GetUserProfileDirectory and CreateEnvironmentBlock find it. SIZE is in bytes. */
+static BOOL get_profile_list_path( WCHAR *env, const WCHAR *sid_str, WCHAR *path, DWORD size )
+{
+    WCHAR key_name[MAX_PATH];
+    HKEY key;
+    BOOL ret;
+
+    lstrcpyW( key_name, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\" );
+    lstrcatW( key_name, sid_str );
+    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, key_name, 0, KEY_READ, &key )) return FALSE;
+    ret = get_reg_value( env, key, L"ProfileImagePath", path, size ) && path[0];
+    RegCloseKey( key );
+    return ret;
+}
+
 BOOL WINAPI CreateEnvironmentBlock( LPVOID* lpEnvironment,
                      HANDLE hToken, BOOL bInherit )
 {
@@ -246,7 +262,7 @@ BOOL WINAPI CreateEnvironmentBlock( LPVOID* lpEnvironment,
     HKEY hkey, hsubkey;
     HANDLE tok = hToken;
     HANDLE eff_to_close = NULL;
-    BOOL is_managed = FALSE;
+    BOOL is_managed = FALSE, have_profile = FALSE;
 
     TRACE("%p %p %d\n", lpEnvironment, hToken, bInherit );
 
@@ -402,6 +418,19 @@ BOOL WINAPI CreateEnvironmentBlock( LPVOID* lpEnvironment,
             return FALSE;
         }
 
+        /* As on Windows, the profile of a token is where HKLM\...\ProfileList\<sid>\ProfileImagePath says: a process
+         * that cannot name the account (a service building the block of another user's token) still finds it, and
+         * the user's own Environment values (TEMP is %USERPROFILE%\AppData\Local\Temp) expand against it. */
+        {
+            WCHAR image[MAX_PATH];
+
+            if (get_profile_list_path( env, sidW, image, sizeof(image) ))
+            {
+                set_env_var( &env, L"USERPROFILE", image );
+                have_profile = TRUE;
+            }
+        }
+
         size = ARRAY_SIZE(username);
         if (LookupAccountSidW(NULL, token_user->User.Sid, username, &size, domain, &domain_size, &use))
         {
@@ -459,7 +488,7 @@ BOOL WINAPI CreateEnvironmentBlock( LPVOID* lpEnvironment,
                 set_env_var(&env, L"TMP", sub);
             }
 #endif
-            else if (profiles_dir[0])
+            else if (!have_profile && profiles_dir[0])
             {
                 wcscpy(buf, profiles_dir);
                 wcscat(buf, username);
@@ -756,6 +785,31 @@ BOOL WINAPI GetUserProfileDirectoryW( HANDLE hToken, LPWSTR lpProfileDir,
     if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) return FALSE;
     if (!(t = HeapAlloc( GetProcessHeap(), 0, len ))) return FALSE;
     if (!GetTokenInformation( hToken, TokenUser, t, len, &len )) goto done;
+
+    {
+        WCHAR *sid_str, listed[MAX_PATH];
+        BOOL found = FALSE;
+
+        if (ConvertSidToStringSidW( t->User.Sid, &sid_str ))
+        {
+            found = get_profile_list_path( NULL, sid_str, listed, sizeof(listed) );
+            LocalFree( sid_str );
+        }
+        if (found)
+        {
+            len = lstrlenW( listed ) + 1;
+            if (*lpcchSize < len || !lpProfileDir)
+            {
+                SetLastError( ERROR_INSUFFICIENT_BUFFER );
+                *lpcchSize = len;
+                goto done;
+            }
+            lstrcpyW( lpProfileDir, listed );
+            *lpcchSize = len;
+            ret = TRUE;
+            goto done;
+        }
+    }
 
     len = domain_len = 0;
     LookupAccountSidW( NULL, t->User.Sid, NULL, &len, NULL, &domain_len, NULL );
