@@ -2770,6 +2770,20 @@ static int load_init_registry_from_file( const char *filename, struct key *key, 
             return 1;
         }
     }
+    else if (errno != ENOENT)
+    {
+        /* Users cannot read the machine's hives (mode 0660, the system group's); only a server that the launcher
+         * started can. Without this check a server started any other way for a prefix linked to them would take
+         * the hive for missing and run on an empty machine registry. Any link to a hive that exists counts, not
+         * only one into the default machine root (is_shared_machine_file): the server need not know the root,
+         * which an invalid sysrun.conf does not give. */
+        struct stat lst;
+        char target[PATH_MAX];
+        int err = errno;
+
+        if (!lstat( filename, &lst ) && S_ISLNK( lst.st_mode ) && realpath( filename, target ))
+            fatal_error( "cannot open the machine hive %s: %s\n", target, strerror( err ));
+    }
 
     info->filename = filename;
     info->key = (struct key *)grab_object( key );
@@ -3108,8 +3122,9 @@ static void save_registry( struct key *key, obj_handle_t handle )
 }
 
 /* Save a branch of the server's own (HIVE_FILE) to its file: a hive reached through a symbolic link is written
- * where the link points; a temporary file next to it, with the old file's mode, is renamed over it. A file or
- * directory that this server may not write is left as it is and the changes stay in memory (as before R4c). */
+ * where the link points; a temporary file next to it, with the old file's mode (session 0: always 0660), is
+ * renamed over it. A file or directory that this server may not write is left as it is and the changes stay in
+ * memory (as before R4c). */
 static int do_save_branch( struct save_branch_info *info )
 {
     struct key *key = info->key;
@@ -3149,6 +3164,9 @@ static int do_save_branch( struct save_branch_info *info )
 
     exists = !stat( target_path, &st );
     if (exists) mode = st.st_mode & 0777;
+    /* session 0's own hives hold what users may not read: never open to them, whatever mode an older version or an
+     * administrator left on the file */
+    if (session0_server) mode = 0660;
     if ((exists && access( target_path, W_OK ) && (errno == EACCES || errno == EROFS)) ||
         (access( target_dir, W_OK ) && (errno == EACCES || errno == EROFS)))
     {
