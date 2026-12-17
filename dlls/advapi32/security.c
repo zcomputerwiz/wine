@@ -1042,23 +1042,33 @@ static BOOL wex_domain_of_sid( PSID sid, WCHAR *flat, DWORD chars )
     return ret;
 }
 
-/* WineExplorer (docs/SID_TO_NAME.md): the name of any account of the machine's accounts map, from session 0's server
- * (ntdll's private NtLookupWexAccountSid). TRUE with the name in account (at most UNLEN characters) and, for a domain
- * account, *domain_account TRUE */
-static BOOL wex_lookup_account_sid( PSID sid, WCHAR *account, BOOL *domain_account )
+/* WineExplorer (docs/SID_TO_NAME.md): a SID of the shape of the accounts map's, S-1-5-21-a-b-c-rid */
+static BOOL wex_is_account_sid( PSID sid )
+{
+    static const SID_IDENTIFIER_AUTHORITY nt_auth = {SECURITY_NT_AUTHORITY};
+
+    return IsValidSid( sid ) && *GetSidSubAuthorityCount( sid ) == 5 && *GetSidSubAuthority( sid, 0 ) == 21 &&
+           !memcmp( GetSidIdentifierAuthority( sid ), &nt_auth, sizeof(nt_auth) );
+}
+
+/* STATUS_SUCCESS with the name in account (at most UNLEN characters) and, for a domain account, *domain_account TRUE;
+ * STATUS_NONE_MAPPED when session 0's server has no such active account; STATUS_NOT_SUPPORTED when this server cannot
+ * answer (a user's own server) or ntdll has no such export */
+static NTSTATUS wex_lookup_account_sid( PSID sid, WCHAR *account, BOOL *domain_account )
 {
     static NTSTATUS (WINAPI *lookup)( PSID, WCHAR *, ULONG *, ULONG * );
     ULONG size = UNLEN * sizeof(WCHAR), domain = 0;
+    NTSTATUS status;
 
     if (!lookup)
     {
         HMODULE ntdll = GetModuleHandleW( L"ntdll.dll" );
-        if (!ntdll || !(lookup = (void *)GetProcAddress( ntdll, "NtLookupWexAccountSid" ))) return FALSE;
+        if (!ntdll || !(lookup = (void *)GetProcAddress( ntdll, "NtLookupWexAccountSid" ))) return STATUS_NOT_SUPPORTED;
     }
-    if (!IsValidSid( sid ) || lookup( sid, account, &size, &domain )) return FALSE;
+    if ((status = lookup( sid, account, &size, &domain ))) return status;
     account[size / sizeof(WCHAR)] = 0;
     *domain_account = domain != 0;
-    return account[0] != 0;
+    return account[0] ? STATUS_SUCCESS : STATUS_NONE_MAPPED;
 }
 
 BOOL WINAPI
@@ -1077,6 +1087,7 @@ LookupAccountSidW(
     SID_NAME_USE use = 0;
     LPWSTR computer_name = NULL;
     LPWSTR account_name = NULL;
+    NTSTATUS lookup_status = STATUS_NOT_SUPPORTED;
 
     TRACE("(%s,sid=%s,%p,%p(%lu),%p,%p(%lu),%p)\n",
 	  debugstr_w(system),debugstr_sid(sid),
@@ -1101,6 +1112,30 @@ LookupAccountSidW(
                 }
             }
             break;
+        }
+    }
+
+    /* WineExplorer (docs/SID_TO_NAME.md): an account of the machine's accounts map is named by session 0's server
+     * before anything that answers with WINEUSERNAME (in session 0 that is the Unix user of the server, wexsys, not
+     * the account asked for). STATUS_NOT_SUPPORTED (a user's own server): the code below as before. */
+    if (dm == NULL && wex_is_account_sid(sid)) {
+        DWORD csize = MAX_COMPUTERNAME_LENGTH + 1;
+        BOOL domain_account = FALSE;
+
+        computer_name = malloc(csize * sizeof(WCHAR));
+        account_name = malloc((UNLEN + 1) * sizeof(WCHAR));
+        if (computer_name && account_name && GetComputerNameW(computer_name, &csize) &&
+            !(lookup_status = wex_lookup_account_sid(sid, account_name, &domain_account))) {
+            ac = account_name;
+            dm = computer_name;
+            use = SidTypeUser;
+            /* a domain account: the joined domain's flat name, never the computer's when it is not known */
+            if (domain_account && !wex_domain_of_sid(sid, computer_name, MAX_COMPUTERNAME_LENGTH + 1))
+                computer_name[0] = 0;
+        } else {
+            free(computer_name);
+            free(account_name);
+            computer_name = account_name = NULL;
         }
     }
 
@@ -1171,7 +1206,7 @@ LookupAccountSidW(
                             size = UNLEN + 1;
                             account_name = malloc(size * sizeof(WCHAR));
                             length = GetEnvironmentVariableW( L"WINEUSERNAME", account_name, size );
-                            if (length && length < size)
+                            if (lookup_status != STATUS_NONE_MAPPED && length && length < size)
                                 ac = account_name;
                             else
                                 dm = NULL;
@@ -1237,25 +1272,6 @@ LookupAccountSidW(
                 }
             }
             CloseHandle(token);
-        }
-    }
-
-    /* any other account of the machine's accounts map: session 0's server names it (a SYSTEM process in session 0
-     * naming the user it acts for); an unmapped SID, a deleted account and a user's own server give no name */
-    if (dm == NULL) {
-        DWORD size = MAX_COMPUTERNAME_LENGTH + 1;
-        BOOL domain_account;
-
-        free(computer_name);
-        computer_name = malloc(size * sizeof(WCHAR));
-        free(account_name);
-        account_name = malloc((UNLEN + 1) * sizeof(WCHAR));
-        if (computer_name && account_name && GetComputerNameW(computer_name, &size) &&
-            wex_lookup_account_sid(sid, account_name, &domain_account)) {
-            ac = account_name;
-            dm = computer_name;
-            use = SidTypeUser;
-            if (domain_account) wex_domain_of_sid( sid, computer_name, MAX_COMPUTERNAME_LENGTH + 1 );
         }
     }
 

@@ -832,9 +832,10 @@ int accounts_name_of_sid( const unsigned int subauth[5], char *name, size_t size
     char *buf = NULL;
     size_t length;
     unsigned int i;
-    int dir, found = 0, raised = sysrun_raise();
+    int dir, found = 0, raised;
 
     if (subauth[0] != 21) return 0;
+    raised = sysrun_raise();
     if ((dir = protected_directory( account_directory, &status )) == -1) goto done;
     if (read_policy( dir, &policy ) || read_protected( dir, "accounts.map", policy.system_gid, &buf, &length ))
         goto done;
