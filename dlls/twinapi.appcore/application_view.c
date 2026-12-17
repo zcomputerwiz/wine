@@ -369,11 +369,16 @@ static HRESULT WINAPI application_view2_get_VisibleBounds( IApplicationView2 *if
     HWND hwnd = current_core_hwnd();
     RECT rect = { 0 };
 
-    if (hwnd) GetClientRect( hwnd, &rect );
-    value->X = 0;
-    value->Y = 0;
-    value->Width = rect.right;
-    value->Height = rect.bottom;
+    if (hwnd)
+    {
+        /* on the screen, as CoreWindow.Bounds */
+        GetClientRect( hwnd, &rect );
+        MapWindowPoints( hwnd, 0, (POINT *)&rect, 2 );
+    }
+    value->X = rect.left;
+    value->Y = rect.top;
+    value->Width = rect.right - rect.left;
+    value->Height = rect.bottom - rect.top;
     return S_OK;
 }
 
