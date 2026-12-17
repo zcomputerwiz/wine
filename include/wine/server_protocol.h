@@ -3110,6 +3110,23 @@ struct get_registry_channel_reply
     struct reply_header __header;
     obj_handle_t cookie;
     int          user_hive;
+    /* VARARG(sid,sid); */
+};
+
+
+/* WineExplorer system tier: ask again about the user's hive, for a program that got WEX_USER_HIVE_NOT_YET. Asked by
+   a program of the server's own user, the server tries to hand the hive over */
+struct get_session0_user_hive_request
+{
+    struct request_header __header;
+    char __pad_12[4];
+};
+struct get_session0_user_hive_reply
+{
+    struct reply_header __header;
+    int          user_hive;
+    int          wait;
+    /* VARARG(sid,sid); */
 };
 
 
@@ -7279,6 +7296,7 @@ enum request
     REQ_set_registry_notification,
     REQ_rename_key,
     REQ_get_registry_channel,
+    REQ_get_session0_user_hive,
     REQ_get_session0_use,
     REQ_get_session0_sessions,
     REQ_get_session_user_token,
@@ -7643,6 +7661,7 @@ union generic_request
     struct set_registry_notification_request set_registry_notification_request;
     struct rename_key_request rename_key_request;
     struct get_registry_channel_request get_registry_channel_request;
+    struct get_session0_user_hive_request get_session0_user_hive_request;
     struct get_session0_use_request get_session0_use_request;
     struct get_session0_sessions_request get_session0_sessions_request;
     struct get_session_user_token_request get_session_user_token_request;
@@ -8005,6 +8024,7 @@ union generic_reply
     struct set_registry_notification_reply set_registry_notification_reply;
     struct rename_key_reply rename_key_reply;
     struct get_registry_channel_reply get_registry_channel_reply;
+    struct get_session0_user_hive_reply get_session0_user_hive_reply;
     struct get_session0_use_reply get_session0_use_reply;
     struct get_session0_sessions_reply get_session0_sessions_reply;
     struct get_session_user_token_reply get_session_user_token_reply;
@@ -8250,6 +8270,6 @@ union generic_reply
     struct set_user_shared_data_version_reply set_user_shared_data_version_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1017
+#define SERVER_PROTOCOL_VERSION 1021
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

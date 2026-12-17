@@ -274,6 +274,7 @@ struct wexkey_target
     BOOL              remote;   /* session 0 */
     BOOL              use_abs;  /* open here by the absolute path */
     OBJECT_ATTRIBUTES abs;
+    HANDLE            parent;   /* remote: the session 0 key that the name is relative to, or 0 */
 };
 extern BOOL wexkey_is_handle( HANDLE handle );
 extern BOOL wexkey_is_virtual( HANDLE handle );

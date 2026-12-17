@@ -464,6 +464,13 @@ struct wex_session0_hive_save
 typedef char wex_session0_hive_save_size_check[sizeof(struct wex_session0_hive_save) ==
                                                sizeof(struct wex_session0_reply) ? 1 : -1];
 
+/* T4a: what a user's server answers about its user's hive (get_registry_channel, get_session0_user_hive). With
+ * NOT_YET the reply has a SID when session 0 has had the hive before: the copy here is old then, and the hive's names
+ * stay session 0's. */
+#define WEX_USER_HIVE_NOT_YET 0   /* session 0 does not have it now; ask again */
+#define WEX_USER_HIVE_HELD    1   /* session 0 has it */
+#define WEX_USER_HIVE_NEVER   2   /* this server keeps it for its life */
+
 /* Keys that stay in each session's own server: per-session state that differs between sessions (devices,
  * display, drive and port mappings, computer name state, the service manager's instance counter, Safe Mode's
  * SafeBoot\Option, which each session's wineboot writes from the boot mode, the volatile hardware tree).

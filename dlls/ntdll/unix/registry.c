@@ -97,7 +97,7 @@ NTSTATUS WINAPI NtCreateKey( HANDLE *key, ACCESS_MASK access, const OBJECT_ATTRI
         if (target.remote)
         {
             req->access = wexkey_view( access );
-            ret = wexkey_session0_call( req, attr->RootDirectory, &objattr->rootdir, &generation );
+            ret = wexkey_session0_call( req, target.parent, &objattr->rootdir, &generation );
             if ((ret == STATUS_SUCCESS || ret == STATUS_OBJECT_NAME_EXISTS) &&
                 !(*key = wexkey_add_session0( reply->hkey, generation, &target.path, wexkey_view( access ),
                                               objattr->attributes | ((options & REG_OPTION_OPEN_LINK) ? OBJ_OPENLINK : 0) )))
@@ -175,7 +175,7 @@ NTSTATUS WINAPI NtOpenKeyEx( HANDLE *key, ACCESS_MASK access, const OBJECT_ATTRI
         if (target.remote)
         {
             req->access = wexkey_view( access );
-            ret = wexkey_session0_call( req, attr->RootDirectory, &req->parent, &generation );
+            ret = wexkey_session0_call( req, target.parent, &req->parent, &generation );
             if (!ret && !(*key = wexkey_add_session0( reply->hkey, generation, &target.path, wexkey_view( access ), attributes )))
                 ret = STATUS_NO_MEMORY;
         }

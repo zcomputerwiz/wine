@@ -2423,7 +2423,18 @@ struct process_info
 @REQ(get_registry_channel)
 @REPLY
     obj_handle_t cookie;       /* the channel fd is in flight with this value */
-    int          user_hive;    /* T4a: session 0 also holds the user's hive (HKEY_USERS of its SID) */
+    int          user_hive;    /* T4a: whether session 0 holds the server's user's hive (WEX_USER_HIVE_*) */
+    VARARG(sid,sid);           /* the user whose hive session 0 has or has had */
+@END
+
+
+/* WineExplorer system tier: ask again about the user's hive, for a program that got WEX_USER_HIVE_NOT_YET. Asked by
+   a program of the server's own user, the server tries to hand the hive over */
+@REQ(get_session0_user_hive)
+@REPLY
+    int          user_hive;    /* as in get_registry_channel */
+    int          wait;         /* the caller may wait for it: session 0 did not answer its server's last offer */
+    VARARG(sid,sid);           /* as in get_registry_channel */
 @END
 
 

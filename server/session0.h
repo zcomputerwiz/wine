@@ -65,6 +65,7 @@ extern void session0_relay_release( struct process *process );
 struct sid;
 extern unsigned int session0_load_user_hive( const struct sid *sid, int fd, void *agent );
 extern void session0_unload_user_hive( void *agent, int save );
+extern int session0_hive_replaceable( void *agent, void *asking );
 extern int session0_send_hive( void *agent, int fd );
 /* the agent wrote (ok) or failed to write the hive it was sent last; a failure makes it dirty again */
 extern void session0_user_hive_saved( void *agent, int ok );

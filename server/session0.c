@@ -1487,6 +1487,24 @@ static int link_request( int sock, unsigned int type, unsigned int last, const v
     return 0;
 }
 
+/* the other end of a link has closed it (also with a message of its still to be read) */
+static int link_ended( const struct session0_socket *link )
+{
+    struct pollfd pfd = { get_unix_fd( link->fd ), 0, 0 };
+
+    return poll( &pfd, 1, 0 ) == 1;  /* POLLHUP, POLLERR */
+}
+
+/* T4a, session 0: AGENT holds the hive that the server of the link ASKING wants to hand over. Only a running server's
+ * link keeps it. An attempt that timed out at its server is still handled here when session 0 wakes up, and its link's
+ * end perhaps after the next attempt: that one is not another server's. */
+int session0_hive_replaceable( void *agent, void *asking )
+{
+    const struct session0_socket *holder = agent, *link = asking;
+
+    return holder->peer_pid == link->peer_pid || link_ended( holder );
+}
+
 static void session0_link_event( struct fd *fd, int event )
 {
     struct session0_socket *link = get_fd_user( fd );
@@ -1736,8 +1754,17 @@ static void session0_link_event( struct fd *fd, int event )
     else if (hdr->type == WEX_SESSION0_USER_HIVE)
     {
         /* T4a: hold the user's hive (channel is the user.reg descriptor, or none) for this link's server */
-        struct token *token = create_bound_token( hdr + 1, hdr->desc_size, link->peer_uid, &reply.status );
+        struct token *token;
 
+        /* given up by its server, whose later attempt may have been served already: that hive stays */
+        if (link_ended( link ))
+        {
+            if (channel != -1) close( channel );
+            free( buf );
+            release_object( link );
+            return;
+        }
+        token = create_bound_token( hdr + 1, hdr->desc_size, link->peer_uid, &reply.status );
         if (token)  /* else reply.status says why */
         {
             reply.status = session0_load_user_hive( token_get_user_sid( token ), channel, link );
@@ -1986,6 +2013,42 @@ static struct session0_socket *hive_link;
 static int hive_kept_here;  /* user.reg could not be given to session 0 */
 static int hive_given;      /* session 0 has had the hive: the copy here is old from then on, for this server's life */
 
+static time_t monotonic_seconds(void)
+{
+    struct timespec now;
+
+    clock_gettime( CLOCK_MONOTONIC, &now );
+    return now.tv_sec;
+}
+
+/* A request for the hive or for a registry channel blocks this server for up to 2 s when session 0 does not answer (busy
+ * at a logon, B26, or stopped). After such a one the next waits 1, 2, 4, then 8 s, however many programs ask meanwhile:
+ * they get "not yet" and STATUS_RETRY at once and wait by themselves, while the server serves the others. */
+#define SILENCE_MAX_PAUSE 8
+static unsigned int silence_pause;  /* the last pause in seconds, 0 after an answer */
+static time_t silence_end;
+
+static int session0_silent(void)
+{
+    return silence_pause && monotonic_seconds() < silence_end;
+}
+
+static void session0_answered( int answered )
+{
+    if (answered) silence_pause = 0;
+    else
+    {
+        silence_pause = silence_pause ? min( silence_pause * 2, SILENCE_MAX_PAUSE ) : 1;
+        silence_end = monotonic_seconds() + silence_pause;
+        fprintf( stderr, "wineserver: session 0 does not answer: asked again in %u s\n", silence_pause );
+    }
+}
+
+/* Another failure to hand the hive over costs little: a new program tries at once, and one that asks again, perhaps at
+ * each key it opens, after 1 s. */
+static time_t hive_next_try;
+static int hive_unanswered;        /* the last attempt failed because session 0 was silent or away */
+
 static void hive_link_event( struct fd *fd, int event );
 static const struct fd_ops hive_link_fd_ops = { .poll_event = hive_link_event };
 
@@ -2142,27 +2205,29 @@ failed:
     return -1;
 }
 
-/* hold this user's hive in session 0, for a program of the server's own user; 1 when held */
-static int ensure_user_hive( struct token *token )
+/* hold this user's hive in session 0, for a program of the server's own user, which asks for the first time or AGAIN;
+ * WEX_USER_HIVE_* */
+static int ensure_user_hive( struct token *token, int again )
 {
     struct wex_session0_reply answer;
     struct session0_socket *link;
     data_size_t size;
     void *desc = NULL;
-    int sock = -1, hive = -1, ok = 0, readable;
+    int sock = -1, hive = -1, ret = WEX_USER_HIVE_NOT_YET, pause = 1, unanswered = 0, readable;
 
-    if (hive_link) return 1;
-    if (hive_kept_here) return 0;
-    if (!equal_sid( token_get_user_sid( token ), security_server_user_sid() )) return 0;  /* SYSTEM, services */
+    if (hive_link) return WEX_USER_HIVE_HELD;
+    if (hive_kept_here) return WEX_USER_HIVE_NEVER;
+    if (!equal_sid( token_get_user_sid( token ), security_server_user_sid() )) return ret;  /* SYSTEM, services */
+    if (session0_silent() || (again && monotonic_seconds() < hive_next_try)) return ret;
     /* what was changed here before the first hand-over goes with the file; when it cannot be written the hive is not
      * given, and the next request tries again */
     if (!hive_given && !session0_save_own_user_hive())
     {
         fprintf( stderr, "wineserver: user.reg is not given to session 0: the changes made here could not be saved\n" );
-        return 0;
+        goto done;
     }
     size = token_describe( token, NULL, 0 );
-    if (size > WEX_SESSION0_MAX_MSG - sizeof(struct wex_session0_request) || !(desc = malloc( size ))) return 0;
+    if (size > WEX_SESSION0_MAX_MSG - sizeof(struct wex_session0_request) || !(desc = malloc( size ))) goto done;
     token_describe( token, desc, size );
     hive = user_hive_snapshot( &readable );  /* none: a new hive */
     if (hive == -1 && !readable)
@@ -2173,9 +2238,30 @@ static int ensure_user_hive( struct token *token )
         goto done;
     }
 
-    if ((sock = connect_session0( 1 )) == -1) goto done;
-    if (link_request( sock, WEX_SESSION0_USER_HIVE, 0, desc, size, NULL, 0, hive, &answer ) || answer.status)
+    if ((sock = connect_session0( 1 )) == -1)
+    {
+        pause = !session0_absent( errno );  /* found out at once, and a new session 0 gets the hive at once */
+        unanswered = 1;
         goto done;
+    }
+    if (link_request( sock, WEX_SESSION0_USER_HIVE, 0, desc, size, NULL, 0, hive, &answer ))
+    {
+        session0_answered( 0 );
+        unanswered = 1;
+        goto done;
+    }
+    session0_answered( 1 );
+    if (answer.status)
+    {
+        /* another running server of this user has it: this one's programs use the hive here from now on, and a later
+         * hand-over would change it under them */
+        if (answer.status == STATUS_OBJECT_NAME_COLLISION && !hive_given)
+        {
+            fprintf( stderr, "wineserver: session 0 holds the user's hive for another server: it stays here\n" );
+            hive_kept_here = 1;
+        }
+        goto done;
+    }
     if (!(link = alloc_object( &session0_socket_ops ))) goto done;
     init_link( link );
     link->trusted = 1;
@@ -2190,13 +2276,43 @@ static int ensure_user_hive( struct token *token )
     hive_link = link;
     hive_given = 1;
     set_fd_events( link->fd, POLLIN );
-    ok = 1;
+    ret = WEX_USER_HIVE_HELD;
 
 done:
+    hive_unanswered = unanswered;
+    hive_next_try = ret == WEX_USER_HIVE_HELD || !pause ? 0 : monotonic_seconds() + 1;
+    if (hive_kept_here) ret = WEX_USER_HIVE_NEVER;
     if (sock != -1) close( sock );
     if (hive != -1) close( hive );
     free( desc );
-    return ok;
+    return ret;
+}
+
+/* the user whose hive session 0 has or has had, for a reply */
+static void reply_hive_sid(void)
+{
+    const struct sid *sid = security_server_user_sid();
+
+    if (hive_given) set_reply_data( sid, min( sid_len( sid ), get_reply_max_size() ));
+}
+
+/* T4a: a program that got "not yet" asks again */
+DECL_HANDLER(get_session0_user_hive)
+{
+    struct token *token = current->process->token;
+
+    if (!session0_client || current->process->wex_registry_client)
+    {
+        set_error( STATUS_NOT_SUPPORTED );
+        return;
+    }
+    reply->user_hive = ensure_user_hive( token, 1 );
+    clear_error();  /* the answer says it all */
+    /* not for a failure that may last (user.reg cannot be written): the program uses the hive here then, as without
+     * session 0. Once session 0 has had the hive there is nothing to use here */
+    reply->wait = reply->user_hive == WEX_USER_HIVE_NOT_YET && (hive_unanswered || hive_given || session0_silent()) &&
+                  equal_sid( token_get_user_sid( token ), security_server_user_sid() );
+    reply_hive_sid();
 }
 
 /* at the server's exit: session 0 sends the last changes and drops the hive */
@@ -2425,7 +2541,13 @@ DECL_HANDLER(get_registry_channel)
         return;
     }
     /* T4a: the user's hive goes to session 0 with the first program of the server's user */
-    reply->user_hive = ensure_user_hive( current->process->token );
+    reply->user_hive = ensure_user_hive( current->process->token, 0 );
+    reply_hive_sid();  /* also when there is no channel */
+    if (session0_silent())
+    {
+        set_error( STATUS_RETRY );
+        return;
+    }
     size = token_describe( current->process->token, NULL, 0 );
     if (size > WEX_SESSION0_MAX_MSG - sizeof(struct wex_session0_request) || !(desc = mem_alloc( size ))) return;
     token_describe( current->process->token, desc, size );
@@ -2441,12 +2563,14 @@ DECL_HANDLER(get_registry_channel)
         set_error( STATUS_PIPE_NOT_AVAILABLE );
         goto done;
     }
-    /* session 0 answers at once; a session 0 that does not is treated as absent */
+    /* session 0 answers at once, unless it is busy; the program asks again then (STATUS_RETRY) */
     if (link_request( link, WEX_SESSION0_CHANNEL, current->process->machine, desc, size, NULL, 0, sv[0], &answer ))
     {
-        set_error( STATUS_PIPE_DISCONNECTED );
+        session0_answered( 0 );
+        set_error( STATUS_RETRY );
         goto done;
     }
+    session0_answered( 1 );
     if (answer.status)
     {
         set_error( answer.status );
