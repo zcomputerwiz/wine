@@ -34,6 +34,8 @@
  * null arguments. The metrics are there before the window is shown, IsVisible is set when it is shown.
  * IsVisibleChanged follows every change of the metrics of a visible window, also when IsVisible stays the same.
  *
+ * Full screen mode (application_view.c) hides the title bar: IsVisible changes, the metrics stay.
+ *
  * Windows' view grows by the strip only (800x600 to 800x632). Here the whole window becomes the view, so it is also
  * wider by the side borders and higher by the bottom one.
  */
@@ -54,6 +56,7 @@ enum title_bar_message
     TITLE_BAR_HOSTED,           /* from the host: it draws them from now on */
     TITLE_BAR_EXTENDED,         /* to the host: whether the view is extended, in lparam */
     TITLE_BAR_UPDATE,           /* posted to ourselves: apply ExtendViewIntoTitleBar and raise the events */
+    TITLE_BAR_SHOW,             /* to the host: whether the caption buttons are shown, in lparam; not in full screen mode */
     TITLE_BAR_COLOR = 0x100,    /* to the host: plus enum title_bar_color, 0xaarrggbb in lparam */
     TITLE_BAR_NO_COLOR = 0x200, /* to the host: plus enum title_bar_color, the default colour */
 };
@@ -146,7 +149,7 @@ static void core_title_bar_raise( struct core_title_bar *bar, struct list *list 
 
 /* uxtheme gives a themed frame rounded corners with a window region of the frame's size, which nothing keeps up to date
  * once the frame is not painted any more */
-static void remove_frame_region( HWND hwnd )
+void remove_frame_region( HWND hwnd )
 {
     RECT rect;
 
@@ -164,6 +167,8 @@ static void core_title_bar_apply( struct core_title_bar *bar )
     if (extended)
     {
         view_title_bar_send_colors( bar->hwnd );
+        if (application_view_is_full_screen( bar->hwnd ))
+            SendMessageW( bar->hwnd, title_bar_message(), TITLE_BAR_SHOW, FALSE );
         remove_frame_region( bar->hwnd );
     }
     SendMessageW( bar->hwnd, title_bar_message(), TITLE_BAR_EXTENDED, extended );
@@ -178,9 +183,9 @@ static void core_title_bar_update( struct core_title_bar *bar )
     core_title_bar_apply( bar );
     if (!bar->hosted) return;
     height = bar->extended ? TITLE_BAR_HEIGHT : 0;
-    visible = IsWindowVisible( bar->hwnd );
+    visible = IsWindowVisible( bar->hwnd ) && !application_view_is_full_screen( bar->hwnd );
     metrics_changed = height != bar->height;
-    visible_changed = visible != bar->visible || (visible && metrics_changed);
+    visible_changed = visible != bar->visible || (IsWindowVisible( bar->hwnd ) && metrics_changed);
 
     InterlockedExchange( &bar->height, height );
     if (metrics_changed) core_title_bar_raise( bar, &bar->metrics_handlers );
@@ -195,6 +200,7 @@ static LRESULT core_title_bar_hit_test( HWND hwnd, int x, int y )
     UINT dpi = GetDpiForWindow( hwnd );
     RECT rect;
 
+    if (application_view_is_full_screen( hwnd )) return HTCLIENT;
     GetWindowRect( hwnd, &rect );
     if (!IsZoomed( hwnd ) && (GetWindowLongW( hwnd, GWL_STYLE ) & WS_THICKFRAME))
     {
@@ -332,6 +338,13 @@ static void core_title_bar_attach( struct core_title_bar *bar )
     bar->hwnd = hwnd;
     bar->proc = (WNDPROC)SetWindowLongPtrW( hwnd, GWLP_WNDPROC, (LONG_PTR)core_title_bar_proc );
     bar->hosted = SendMessageW( hwnd, title_bar_message(), TITLE_BAR_QUERY_HOST, 0 ) != 0;
+}
+
+/* full screen mode hides the title bar, its metrics stay: to the host now, to the application after the change of size */
+void core_title_bar_show( HWND hwnd, BOOL show )
+{
+    SendMessageW( hwnd, title_bar_message(), TITLE_BAR_SHOW, show );
+    PostMessageW( hwnd, title_bar_message(), TITLE_BAR_UPDATE, 0 );
 }
 
 /* whether the view of the window covers its title bar */
