@@ -794,6 +794,20 @@ static struct security_descriptor *key_alloc_default_sd( const struct default_ac
 
 static WCHAR *format_user_registry_path( const struct sid *sid, struct unicode_str *path );
 
+/* Session 0: which keys directly below \Registry\User every user may read, as on Windows: .Default, and the links
+ * <SID>_Classes, which say nothing. Nothing else: S-1-5-18 is SYSTEM's HKCU, where advapi32 keeps saved credentials
+ * with their key and rsaenh private keys, and a hive loaded under another name is somebody's too. */
+static int key_user_tree_public( struct key *sub )
+{
+    static const WCHAR def[] = {'.','D','e','f','a','u','l','t'};
+    const WCHAR *name;
+    data_size_t len;
+    int i;
+
+    for (i = 0; i < save_branch_count; i++) if (save_branch_info[i].classes_alias == sub) return 1;
+    return (name = get_object_name( &sub->obj, &len )) && len == sizeof(def) && !memicmp_strW( name, def, sizeof(def) );
+}
+
 /* is the key in the \Registry\User tree (HKCU, HKU\.Default)? */
 static int key_in_user_tree( struct key *key )
 {
@@ -809,9 +823,9 @@ static int key_in_user_tree( struct key *key )
     if (!parent || !(name = get_object_name( &key->obj, &len ))) return FALSE;
     if (len != sizeof(user) || memicmp_strW( name, user, sizeof(user) )) return FALSE;
     /* With a system role server only the token user's own subtree and its _Classes belong to the user: HKU\S-1-5-18,
-     * S-1-5-19, S-1-5-20 and .DEFAULT get the machine default descriptor. Session 0 (SYSTEM) does the same: every user
-     * reads HKU\.DEFAULT there, as on Windows */
-    if (!sub || (!session0_server && (!sysrun_active || !elevation_enforced()))) return TRUE;
+     * S-1-5-19, S-1-5-20 and .DEFAULT get the machine default descriptor. */
+    if (session0_server) return !sub || !key_user_tree_public( sub );
+    if (!sysrun_active || !elevation_enforced() || !sub) return TRUE;
     if (!own_name)
     {
         struct unicode_str path;

@@ -2240,6 +2240,7 @@ static int ensure_user_hive( struct token *token, int again )
 
     if ((sock = connect_session0( 1 )) == -1)
     {
+        if (errno == EAGAIN) session0_answered( 0 );  /* its queue of connections is full */
         pause = !session0_absent( errno );  /* found out at once, and a new session 0 gets the hive at once */
         unanswered = 1;
         goto done;
@@ -2560,7 +2561,12 @@ DECL_HANDLER(get_registry_channel)
     }
     if ((link = connect_session0( 1 )) == -1)
     {
-        set_error( STATUS_PIPE_NOT_AVAILABLE );
+        if (errno == EAGAIN)  /* its queue of connections is full */
+        {
+            session0_answered( 0 );
+            set_error( STATUS_RETRY );
+        }
+        else set_error( STATUS_PIPE_NOT_AVAILABLE );
         goto done;
     }
     /* session 0 answers at once, unless it is busy; the program asks again then (STATUS_RETRY) */
