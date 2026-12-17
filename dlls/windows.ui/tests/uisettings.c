@@ -110,7 +110,7 @@ static DWORD set_accent_palette( DWORD *colors, DWORD len )
     HKEY hkey;
 
     if (RegOpenKeyExW( HKEY_CURRENT_USER,  L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent", 0, KEY_SET_VALUE, &hkey )) return 0;
-    if (RegSetValueExW( hkey, L"AccentPalette", 0, REG_BINARY, (const BYTE *)&colors, len )) ret = 0;
+    if (RegSetValueExW( hkey, L"AccentPalette", 0, REG_BINARY, (const BYTE *)colors, len )) ret = 0;
     RegCloseKey( hkey );
     return ret;
 }
