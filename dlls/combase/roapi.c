@@ -652,6 +652,16 @@ HRESULT WINAPI RoRegisterForApartmentShutdown(IApartmentShutdown *callback,
 }
 
 /***********************************************************************
+ *      RoUnregisterForApartmentShutdown (combase.@)
+ */
+HRESULT WINAPI RoUnregisterForApartmentShutdown(APARTMENT_SHUTDOWN_REGISTRATION_COOKIE cookie)
+{
+    /* nothing was registered: the callbacks are not called yet */
+    FIXME("(%p): stub\n", cookie);
+    return S_OK;
+}
+
+/***********************************************************************
  *      RoGetServerActivatableClasses (combase.@)
  */
 HRESULT WINAPI RoGetServerActivatableClasses(HSTRING name, HSTRING **classes, DWORD *count)
