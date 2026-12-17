@@ -272,12 +272,13 @@ obj_handle_t alloc_handle( struct process *process, void *ptr, unsigned int acce
 {
     struct object *obj = ptr;
 
-    if (!(access = map_obj_access( obj, access ) & ~RESERVED_ALL))
+    if (!(access = map_request_access( obj, access ) & ~RESERVED_ALL))
     {
         set_error( STATUS_ACCESS_DENIED );
         return 0;
     }
     if (!check_object_access( NULL, obj, &access )) return 0;
+    access = map_obj_access( obj, access );  /* the implied rights, after the check (BXSRV-6) */
     /* B238: the final mask, after the descriptor and SeDebugPrivilege, judged whole for the process that will
      * hold it (docs/PROTECTED_PROCESSES.md, section 2) */
     if (!protection_permits( obj, access, process )) return 0;
@@ -308,7 +309,7 @@ static obj_handle_t alloc_global_handle_no_access_check( void *obj, unsigned int
 static obj_handle_t alloc_global_handle( void *obj, unsigned int access )
 {
     if (access && !check_object_access( NULL, obj, &access )) return 0;
-    return alloc_global_handle_no_access_check( obj, access );
+    return alloc_global_handle_no_access_check( obj, map_obj_access( obj, access ));
 }
 
 /* return a handle entry, or NULL if the handle is invalid */
@@ -614,7 +615,7 @@ obj_handle_t duplicate_handle( struct process *src, obj_handle_t src_handle, str
 {
     obj_handle_t res;
     struct handle_entry *entry;
-    unsigned int src_access, src_flags;
+    unsigned int src_access, src_flags, request;
     struct object *obj = get_handle_obj( src, src_handle, 0, NULL );
 
     if (!obj) return 0;
@@ -634,9 +635,12 @@ obj_handle_t duplicate_handle( struct process *src, obj_handle_t src_handle, str
     src_access &= ~RESERVED_ALL;
 
     if (options & DUPLICATE_SAME_ACCESS)
-        access = src_access;
+        request = access = src_access;
     else
-        access = map_obj_access( obj, access ) & ~RESERVED_ALL;
+    {
+        request = map_request_access( obj, access ) & ~RESERVED_ALL;  /* what the descriptor is asked for */
+        access = map_obj_access( obj, request );                      /* what the handle gets: the implied rights too */
+    }
 
     /* B238 D1: the destination gets only what it may hold on a protected target, whatever the source holds (a
      * global handle to a protected target was refused above) */
@@ -650,10 +654,16 @@ obj_handle_t duplicate_handle( struct process *src, obj_handle_t src_handle, str
     /* asking for the more access rights than src_access? */
     if (access & ~src_access)
     {
-        if ((current->token && !check_object_access( current->token, obj, &access )) ||
-            !check_object_access( dst->token, obj, &access ) ||
-            /* B238: the grown mask must be allowed for the caller and for the destination */
-            !protection_permits( obj, access, current->process ) ||
+        /* BXSRV-6: the implied rights are added once every check has passed, or the next one would ask for them */
+        if ((current->token && !check_object_access( current->token, obj, &request )) ||
+            !check_object_access( dst->token, obj, &request ))
+        {
+            release_object( obj );
+            return 0;
+        }
+        access = map_obj_access( obj, request );
+        /* B238: the grown mask must be allowed for the caller and for the destination */
+        if (!protection_permits( obj, access, current->process ) ||
             !protection_permits( obj, access, dst ))
         {
             release_object( obj );
@@ -661,7 +671,7 @@ obj_handle_t duplicate_handle( struct process *src, obj_handle_t src_handle, str
         }
 
         if (options & DUPLICATE_MAKE_GLOBAL)
-            res = alloc_global_handle( obj, access );
+            res = alloc_global_handle( obj, request );  /* checks again, and adds the implied rights itself */
         else
             res = alloc_handle_no_access_check( dst, obj, access, attr );
     }

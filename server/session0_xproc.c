@@ -85,9 +85,11 @@ static unsigned int xproc_open( const void *name, unsigned int size, unsigned in
     memcpy( &pid, name, sizeof(pid) );
     clear_error();
     if (!(process = get_process_from_id( pid ))) return get_error();
-    mapped = map_obj_access( &process->obj, access );
-    /* B238: a holder in another server never dominates a protected process */
-    if (!check_object_access( token, &process->obj, &mapped ) || !protection_permits( &process->obj, mapped, NULL ))
+    mapped = map_request_access( &process->obj, access );
+    /* B238: a holder in another server never dominates a protected process. The implied rights come after the check
+     * (BXSRV-6) */
+    if (!check_object_access( token, &process->obj, &mapped ) ||
+        !protection_permits( &process->obj, mapped = map_obj_access( &process->obj, mapped ), NULL ))
     {
         unsigned int status = get_error();
 
@@ -438,7 +440,6 @@ static struct type_descr rproc_type =
 
 static void rproc_dump( struct object *obj, int verbose );
 static struct object *rproc_get_sync( struct object *obj );
-static unsigned int rproc_map_access( struct object *obj, unsigned int access );
 static void rproc_destroy( struct object *obj );
 
 static const struct object_ops rproc_ops =
@@ -447,7 +448,7 @@ static const struct object_ops rproc_ops =
     .type       = &rproc_type,
     .dump       = rproc_dump,
     .get_sync   = rproc_get_sync,
-    .map_access = rproc_map_access,
+    .map_access = process_map_access,
     .set_sd     = proxy_set_sd,  /* B183 */
     .destroy    = rproc_destroy,
 };
@@ -475,14 +476,6 @@ static struct object *rproc_get_sync( struct object *obj )
 {
     struct x_rproc *rproc = (struct x_rproc *)obj;
     return grab_object( rproc->sync );
-}
-
-static unsigned int rproc_map_access( struct object *obj, unsigned int access )
-{
-    access = default_map_access( obj, access );
-    if (access & PROCESS_QUERY_INFORMATION) access |= PROCESS_QUERY_LIMITED_INFORMATION;
-    if (access & PROCESS_SET_INFORMATION) access |= PROCESS_SET_LIMITED_INFORMATION;
-    return access;
 }
 
 static void x_ignore_reply( void *ctx, unsigned int status, const struct wex_x_header *reply, const void *body,
