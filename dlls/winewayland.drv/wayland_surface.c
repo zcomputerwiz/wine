@@ -800,6 +800,18 @@ void wayland_surface_attach_shm(struct wayland_surface *surface,
 }
 
 /**********************************************************************
+ *          wayland_surface_ack_current
+ *
+ * Acknowledges the current config, unless it is one that was applied again.
+ */
+void wayland_surface_ack_current(struct wayland_surface *surface)
+{
+    if (surface->current.acked) return;
+    xdg_surface_ack_configure(surface->xdg_surface, surface->current.serial);
+    surface->current.acked = TRUE;
+}
+
+/**********************************************************************
  *          wayland_surface_config_is_compatible
  *
  * Checks whether a wayland_surface_config object is compatible with the
@@ -1120,7 +1132,7 @@ static BOOL wayland_surface_reconfigure_xdg(struct wayland_surface *surface, REC
     {
         surface->current = surface->processing;
         memset(&surface->processing, 0, sizeof(surface->processing));
-        xdg_surface_ack_configure(surface->xdg_surface, surface->current.serial);
+        wayland_surface_ack_current(surface);
     }
     /* If this is the initial configure, and we have a compatible requested
      * config, use that, in order to draw windows that don't go through the
@@ -1131,7 +1143,7 @@ static BOOL wayland_surface_reconfigure_xdg(struct wayland_surface *surface, REC
     {
         surface->current = surface->requested;
         memset(&surface->requested, 0, sizeof(surface->requested));
-        xdg_surface_ack_configure(surface->xdg_surface, surface->current.serial);
+        wayland_surface_ack_current(surface);
     }
     else if (!surface->current.serial ||
              !wayland_surface_config_is_compatible(&surface->current, rect,
