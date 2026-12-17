@@ -317,6 +317,10 @@ HRESULT data_props_view_create( IDataPackagePropertySet *props, IDataPackageProp
 #define DATA_FORMAT_STORAGE   L"Shell IDList Array"
 HRESULT core_title_bar_create( ICoreApplicationViewTitleBar **out );
 HRESULT view_title_bar_create( IApplicationViewTitleBar **out );
+void view_title_bar_send( IApplicationViewTitleBar *iface, HWND hwnd );
+void view_title_bar_send_colors( HWND hwnd );
+BOOL core_title_bar_is_extended( HWND hwnd );
+HWND current_core_hwnd(void);
 
 #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
     static inline impl_type *impl_from( iface_type *iface )                                        \
