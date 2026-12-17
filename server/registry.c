@@ -822,8 +822,9 @@ static int key_in_user_tree( struct key *key )
     while ((parent = get_parent( key )) && parent != root_key) { sub = key; key = parent; }
     if (!parent || !(name = get_object_name( &key->obj, &len ))) return FALSE;
     if (len != sizeof(user) || memicmp_strW( name, user, sizeof(user) )) return FALSE;
-    /* With a system role server only the token user's own subtree and its _Classes belong to the user: .DEFAULT gets
-     * the machine default descriptor, the service accounts' profiles their own (key_service_profile_sid). */
+    /* With a system role server only the token user's own subtree and its _Classes belong to the user: S-1-5-18 and
+     * .DEFAULT get the machine default descriptor (but see key_holds_secrets), S-1-5-19 and S-1-5-20 their own
+     * (key_service_profile_sid). */
     if (session0_server) return !sub || !key_user_tree_public( sub );
     if (!sysrun_active || !elevation_enforced() || !sub) return TRUE;
     if (!own_name)
@@ -852,11 +853,7 @@ static int key_is_user_root( struct key *key )
 }
 
 /* The service accounts' own profiles below User (S-1-5-19 LocalService, S-1-5-20 NetworkService, and their _Classes):
- * Windows gives each account full control of its own HKCU. Returns the account's SID, NULL for other keys.
- *
- * Also S-1-5-18 in a user's server while elevation is enforced: the HKCU of programs that run as SYSTEM there. Users can
- * read it on Windows, where it is the same hive as .DEFAULT; here saved credentials and private keys go to the HKCU. In
- * session 0 it is the server's own user's and private already (key_in_user_tree). */
+ * Windows gives each account full control of its own HKCU. Returns the account's SID, NULL for other keys. */
 /* RESTRICTED: a restricted token (a sandbox such as Chromium's GPU and utility processes) must also pass a second
  * check against its restricting SIDs; on Windows a user's hive grants this SID read access, so such a process can
  * read its user's settings (win32u needs HKCU\Software\Wine for the display configuration) */
@@ -869,7 +866,6 @@ static const struct sid *key_service_profile_sid( struct key *key )
     static const WCHAR user[] = {'U','s','e','r'};
     static const WCHAR ls[] = {'S','-','1','-','5','-','1','9'};
     static const WCHAR ns[] = {'S','-','1','-','5','-','2','0'};
-    static const WCHAR sys[] = {'S','-','1','-','5','-','1','8'};
     static const WCHAR classes[] = {'_','C','l','a','s','s','e','s'};
     const WCHAR *name;
     data_size_t len;
@@ -884,9 +880,39 @@ static const struct sid *key_service_profile_sid( struct key *key )
     if (len != sizeof(ls)) return NULL;
     if (!memicmp_strW( name, ls, sizeof(ls) )) return &local_service;
     if (!memicmp_strW( name, ns, sizeof(ns) )) return &network_service;
-    if (!memicmp_strW( name, sys, sizeof(sys) ) && !session0_server && sysrun_active && elevation_enforced())
-        return &local_system_sid;
     return NULL;
+}
+
+static int key_name_is( const struct key *key, const char *name )
+{
+    const WCHAR *str;
+    data_size_t len, i;
+
+    if (!(str = get_object_name( (struct object *)&key->obj, &len )) || len != strlen( name ) * sizeof(WCHAR)) return FALSE;
+    for (i = 0; i < len / sizeof(WCHAR); i++)
+        if (str[i] >= 128 || tolower( str[i] ) != tolower( (unsigned char)name[i] )) return FALSE;
+    return TRUE;
+}
+
+/* Is the key at or below one where Wine keeps secrets that Windows keeps in files for their owner: saved credentials
+ * (advapi32, with the key they are encrypted with) and private keys (rsaenh, dssenh), in Software\Wine of any hive
+ * below User? On Windows no user reads SYSTEM's. The rest of such a hive is as readable as on Windows. */
+static int key_holds_secrets( struct key *key )
+{
+    struct key *top[5] = { NULL }, *parent;  /* the five keys nearest to the root, the highest first */
+    unsigned int i;
+
+    for (;;)
+    {
+        for (i = ARRAY_SIZE(top) - 1; i; i--) top[i] = top[i - 1];
+        top[0] = key;
+        if (!(parent = get_parent( key ))) return FALSE;
+        if (parent == root_key) break;
+        key = parent;
+    }
+    if (!top[4] || !key_name_is( top[0], "User" )) return FALSE;
+    return key_name_is( top[2], "Software" ) && key_name_is( top[3], "Wine" ) &&
+           (key_name_is( top[4], "Crypto" ) || key_name_is( top[4], "Credential Manager" ));
 }
 
 /* Keys under HKLM that win32u's prepare_devices rewrites on every GUI process start (the display device
@@ -1065,8 +1091,8 @@ static void reset_policy_trees( struct key *hive )
  * Administrators and SYSTEM have full control. */
 static struct security_descriptor *key_get_sd( struct object *obj )
 {
-    static struct security_descriptor *key_default_sd, *key_user_sd, *key_display_sd, *key_ls_sd, *key_ns_sd, *key_system_sd,
-                                      *key_users_sd;
+    static struct security_descriptor *key_default_sd, *key_user_sd, *key_display_sd, *key_ls_sd, *key_ns_sd, *key_users_sd,
+                                      *key_secret_sd;
     const struct sid *service_sid;
 
     if (obj->sd) return obj->sd;
@@ -1098,9 +1124,7 @@ static struct security_descriptor *key_get_sd( struct object *obj )
 
     if ((service_sid = key_service_profile_sid( (struct key *)obj )))
     {
-        const int is_system = service_sid->sub_auth[0] == SECURITY_LOCAL_SYSTEM_RID;
-        struct security_descriptor **sd = is_system ? &key_system_sd :
-                                          service_sid->sub_auth[0] == SECURITY_LOCAL_SERVICE_RID ? &key_ls_sd : &key_ns_sd;
+        struct security_descriptor **sd = (service_sid->sub_auth[0] == SECURITY_LOCAL_SERVICE_RID) ? &key_ls_sd : &key_ns_sd;
 
         if (!*sd)
         {
@@ -1110,8 +1134,7 @@ static struct security_descriptor *key_get_sd( struct object *obj )
                 { &local_system_sid,          CONTAINER_INHERIT_ACE, KEY_ALL_ACCESS },
                 { &builtin_admins_sid,        CONTAINER_INHERIT_ACE, KEY_ALL_ACCESS },
             };
-            /* for SYSTEM the account's own entry would be there twice */
-            *sd = key_alloc_default_sd( aces + is_system, ARRAY_SIZE(aces) - is_system );
+            *sd = key_alloc_default_sd( aces, ARRAY_SIZE(aces) );
         }
         return *sd;
     }
@@ -1145,6 +1168,21 @@ static struct security_descriptor *key_get_sd( struct object *obj )
             key_display_sd = key_alloc_default_sd( aces, ARRAY_SIZE(aces) );
         }
         return key_display_sd;
+    }
+
+    /* (session 0 is not started by the launcher: sysrun_active is 0 there) */
+    if ((session0_server || sysrun_active) && elevation_enforced() && key_holds_secrets( (struct key *)obj ))
+    {
+        if (!key_secret_sd)
+        {
+            const struct default_ace aces[] =
+            {
+                { &local_system_sid,   CONTAINER_INHERIT_ACE, KEY_ALL_ACCESS },
+                { &builtin_admins_sid, CONTAINER_INHERIT_ACE, KEY_ALL_ACCESS },
+            };
+            key_secret_sd = key_alloc_default_sd( aces, ARRAY_SIZE(aces) );
+        }
+        return key_secret_sd;
     }
 
     if (!key_default_sd)
@@ -3028,8 +3066,8 @@ void init_registry(void)
     if (session0_server) elevation_fix( !elevation_helper_unset_live() );
 
     /* With a system role server the service profiles exist from the start, so that a limited user cannot create
-     * them (and their subkeys) through its create access to the User key; their descriptors are each account's own
-     * (key_service_profile_sid). */
+     * them (and their subkeys) through its create access to the User key; S-1-5-19 and S-1-5-20 get their own
+     * descriptor (key_service_profile_sid), S-1-5-18 the machine default one. */
     if (sysrun_active)
     {
         static const char * const service_profiles[] = { "User\\S-1-5-18", "User\\S-1-5-19", "User\\S-1-5-20" };
