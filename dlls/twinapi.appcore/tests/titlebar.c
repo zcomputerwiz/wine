@@ -30,9 +30,11 @@
 
 #define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_UI_Core
+#define WIDL_using_Windows_UI_ViewManagement
 #define WIDL_using_Windows_ApplicationModel_Core
 #include "windows.foundation.h"
 #include "windows.ui.core.h"
+#include "windows.ui.viewmanagement.h"
 #include "windows.applicationmodel.core.h"
 #include "windows.ui.core.corewindow.interop.h"
 
@@ -239,6 +241,128 @@ static void test_title_bar(void)
     check_frame( TRUE );
 }
 
+static void check_full_( unsigned int line, IApplicationView3 *view, BOOL mode, BOOL full, BOOL visible )
+{
+    MONITORINFO info = { sizeof(info) };
+    boolean value;
+    RECT client;
+    HRESULT hr;
+
+    hr = IApplicationView3_get_IsFullScreenMode( view, &value );
+    ok_(__FILE__, line)( hr == S_OK && value == mode, "got hr %#lx, mode %d.\n", hr, value );
+    if (full)
+    {
+        GetMonitorInfoW( MonitorFromWindow( core_hwnd, MONITOR_DEFAULTTONEAREST ), &info );
+        get_client_rect( &client );
+        ok_(__FILE__, line)( EqualRect( &client, &info.rcMonitor ), "got client %s, monitor %s.\n",
+                             wine_dbgstr_rect( &client ), wine_dbgstr_rect( &info.rcMonitor ) );
+    }
+    hr = ICoreApplicationViewTitleBar_get_IsVisible( title_bar, &value );
+    ok_(__FILE__, line)( hr == S_OK && value == visible, "got hr %#lx, visible %d.\n", hr, value );
+}
+#define check_full( a, b, c, d ) check_full_( __LINE__, a, b, c, d )
+
+/* from a state of the window into full screen mode and back */
+static void test_full_screen_from( IApplicationView3 *view, BOOL extended )
+{
+    Size size = { 300, 200 };
+    RECT before, after;
+    WINDOWPLACEMENT old = { sizeof(old) }, new = { sizeof(new) };
+    DWORD style = GetWindowLongW( core_hwnd, GWL_STYLE );
+    boolean success;
+    DOUBLE height;
+    HRESULT hr;
+
+    GetWindowRect( core_hwnd, &before );
+    GetWindowPlacement( core_hwnd, &old );
+
+    success = FALSE;
+    hr = IApplicationView3_TryEnterFullScreenMode( view, &success );
+    ok( hr == S_OK && success, "got hr %#lx, success %d.\n", hr, success );
+    check_full( view, TRUE, FALSE, TRUE );   /* the window follows */
+    GetWindowRect( core_hwnd, &after );
+    ok( EqualRect( &before, &after ), "got window %s.\n", wine_dbgstr_rect( &after ) );
+    flush_events();
+    check_full( view, TRUE, TRUE, FALSE );
+    ok( !has_region(), "the region is still there.\n" );
+    hr = ICoreApplicationViewTitleBar_get_Height( title_bar, &height );
+    ok( hr == S_OK && height == (extended ? 32 : 0), "got hr %#lx, height %f.\n", hr, height );
+    ok( SendMessageW( core_hwnd, WM_NCHITTEST, 0, MAKELPARAM( 200, 1 ) ) == HTCLIENT, "got no client area.\n" );
+
+    success = TRUE;
+    hr = IApplicationView3_TryEnterFullScreenMode( view, &success );
+    ok( hr == S_OK && !success, "got hr %#lx, success %d.\n", hr, success );
+    success = TRUE;
+    hr = IApplicationView3_TryResizeView( view, size, &success );
+    ok( hr == S_OK && !success, "got hr %#lx, success %d.\n", hr, success );
+    SendMessageW( core_hwnd, WM_SYSCOMMAND, SC_RESTORE, 0 );
+    SetWindowPos( core_hwnd, NULL, 10, 10, 200, 200, SWP_NOZORDER );
+    flush_events();
+    check_full( view, TRUE, TRUE, FALSE );
+
+    hr = IApplicationView3_ExitFullScreenMode( view );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_full( view, FALSE, FALSE, FALSE );
+    flush_events();
+    check_full( view, FALSE, FALSE, TRUE );
+    GetWindowRect( core_hwnd, &after );
+    GetWindowPlacement( core_hwnd, &new );
+    ok( EqualRect( &before, &after ), "got window %s, expected %s.\n", wine_dbgstr_rect( &after ), wine_dbgstr_rect( &before ) );
+    ok( EqualRect( &old.rcNormalPosition, &new.rcNormalPosition ), "got normal position %s, expected %s.\n",
+        wine_dbgstr_rect( &new.rcNormalPosition ), wine_dbgstr_rect( &old.rcNormalPosition ) );
+    ok( GetWindowLongW( core_hwnd, GWL_STYLE ) == style, "got style %#lx, expected %#lx.\n",
+        GetWindowLongW( core_hwnd, GWL_STYLE ), style );
+    hr = IApplicationView3_ExitFullScreenMode( view );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+}
+
+static void test_full_screen(void)
+{
+    static const WCHAR name[] = L"Windows.UI.ViewManagement.ApplicationView";
+    IApplicationViewStatics2 *statics;
+    IApplicationView3 *view3;
+    IApplicationView *view;
+    HSTRING str;
+    HRESULT hr;
+
+    WindowsCreateString( name, ARRAY_SIZE(name) - 1, &str );
+    hr = RoGetActivationFactory( str, &IID_IApplicationViewStatics2, (void **)&statics );
+    WindowsDeleteString( str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = IApplicationViewStatics2_GetForCurrentView( statics, &view );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IApplicationViewStatics2_Release( statics );
+    if (FAILED(hr)) return;
+    hr = IApplicationView_QueryInterface( view, &IID_IApplicationView3, (void **)&view3 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IApplicationView_Release( view );
+    if (FAILED(hr)) return;
+
+    winetest_push_context( "standard" );
+    test_full_screen_from( view3, FALSE );
+    check_frame( TRUE );
+    winetest_pop_context();
+
+    put_extend( TRUE );
+    flush_events();
+    winetest_push_context( "extended" );
+    test_full_screen_from( view3, TRUE );
+    check_frame( FALSE );
+    winetest_pop_context();
+
+    ShowWindow( core_hwnd, SW_MAXIMIZE );
+    flush_events();
+    winetest_push_context( "maximized" );
+    test_full_screen_from( view3, TRUE );
+    winetest_pop_context();
+    ShowWindow( core_hwnd, SW_RESTORE );
+    put_extend( FALSE );
+    flush_events();
+    check_frame( TRUE );
+    IApplicationView3_Release( view3 );
+}
+
 /* ---- the application ---- */
 
 static HRESULT WINAPI view_QueryInterface( IFrameworkView *iface, REFIID iid, void **out )
@@ -317,6 +441,7 @@ static HRESULT WINAPI view_Run( IFrameworkView *iface )
     SetWindowPos( core_hwnd, NULL, 100, 80, 500, 400, SWP_NOZORDER );
     flush_events();
     test_title_bar();
+    test_full_screen();
     /* Run ends the process with 0: the failures are for the parent */
     fflush( stdout );
     ExitProcess( min( winetest_get_failures(), 255 ) );

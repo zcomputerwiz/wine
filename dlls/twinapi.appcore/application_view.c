@@ -145,7 +145,11 @@ static const struct IActivationFactoryVtbl activation_factory_vtbl =
  *
  * One per view thread, made by GetForCurrentView. As on Windows 11 (tests/uwp/xaml/cx-probe, LaunchProbe.cpp): the
  * same object for every call on the view's thread, an empty title, not full screen, SetPreferredMinSize accepted and
- * TryResizeView succeeding before the window is shown. TryResizeView sizes the CoreWindow's client area. */
+ * TryResizeView succeeding before the window is shown. TryResizeView sizes the CoreWindow's client area.
+ *
+ * Full screen mode as measured on Windows 10 19045 (TitleBarProbe.cpp there): IsFullScreenMode changes at once, the
+ * window and IsFullScreen later; entering it twice and resizing the view in it fail; it can be entered before the
+ * window is shown; leaving gives the old size back. Here the CoreWindow loses its frame and covers its monitor. */
 
 struct application_view
 {
@@ -162,6 +166,14 @@ struct application_view
     boolean screen_capture;
     Size min_size;
     IApplicationViewTitleBar *title_bar;    /* made on first use, kept with the view */
+
+    /* full screen mode; all but the first on the thread of the window */
+    boolean full_screen_mode;               /* as asked for by the application */
+    boolean full_screen;                    /* the window covers its monitor */
+    HWND hwnd;                              /* the subclassed CoreWindow */
+    WNDPROC proc;
+    DWORD style;                            /* the window's before it covered the monitor */
+    RECT rect;
 };
 
 static CRITICAL_SECTION application_views_cs;
@@ -253,7 +265,7 @@ static HRESULT WINAPI application_view_get_AdjacentToRightDisplayEdge( IApplicat
 
 static HRESULT WINAPI application_view_get_IsFullScreen( IApplicationView *iface, boolean *value )
 {
-    *value = FALSE;
+    *value = impl_from_IApplicationView( iface )->full_screen;
     return S_OK;
 }
 
@@ -362,6 +374,141 @@ HWND current_core_hwnd(void)
     if (window) ICoreWindow_Release( window );
     ICoreApplicationView_Release( view );
     return hwnd;
+}
+
+/* ---- full screen mode ---- */
+
+static const WCHAR full_screen_prop[] = L"__wine_application_view";
+
+static UINT full_screen_message(void)
+{
+    static UINT message;
+
+    if (!message) message = RegisterWindowMessageW( L"WineViewFullScreen" );
+    return message;
+}
+
+BOOL application_view_is_full_screen( HWND hwnd )
+{
+    struct application_view *view = GetPropW( hwnd, full_screen_prop );
+    return view && view->full_screen;
+}
+
+static BOOL get_monitor_rect( HWND hwnd, RECT *rect )
+{
+    MONITORINFO info = { sizeof(info) };
+
+    if (!GetMonitorInfoW( MonitorFromWindow( hwnd, MONITOR_DEFAULTTONEAREST ), &info )) return FALSE;
+    *rect = info.rcMonitor;
+    return TRUE;
+}
+
+/* A maximized window keeps WS_MAXIMIZE, and with it the position it is restored to; without a caption the drivers take
+ * it for a full screen window all the same. */
+static void full_screen_apply( struct application_view *view )
+{
+    static const DWORD frame = WS_CAPTION | WS_THICKFRAME;
+    DWORD style = GetWindowLongW( view->hwnd, GWL_STYLE );
+    HWND hwnd = view->hwnd;
+    RECT rect;
+
+    if (view->full_screen == view->full_screen_mode) return;
+    if (!view->full_screen)
+    {
+        if (IsIconic( hwnd )) ShowWindow( hwnd, SW_RESTORE );
+        if (!get_monitor_rect( hwnd, &rect )) return;
+        style = view->style = GetWindowLongW( hwnd, GWL_STYLE );
+        GetWindowRect( hwnd, &view->rect );
+        style &= ~frame;
+        remove_frame_region( hwnd );
+    }
+    else
+    {
+        rect = view->rect;
+        style |= view->style & frame;
+    }
+    TRACE( "hwnd %p, full screen %d, rect %s.\n", hwnd, view->full_screen_mode, wine_dbgstr_rect( &rect ) );
+    view->full_screen = view->full_screen_mode;
+    core_title_bar_show( hwnd, !view->full_screen );
+    SetWindowLongW( hwnd, GWL_STYLE, style );
+    SetWindowPos( hwnd, NULL, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+                  SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED );
+}
+
+static LRESULT CALLBACK full_screen_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
+{
+    struct application_view *view = GetPropW( hwnd, full_screen_prop );
+    WNDPROC proc;
+    RECT rect;
+
+    if (!view) return DefWindowProcW( hwnd, msg, wp, lp );
+    proc = view->proc;
+
+    if (msg == full_screen_message())
+    {
+        full_screen_apply( view );
+        return 0;
+    }
+    if (msg == WM_NCDESTROY)
+    {
+        RemovePropW( hwnd, full_screen_prop );
+        view->hwnd = NULL;
+        view->full_screen = view->full_screen_mode = FALSE;
+    }
+    else if (view->full_screen) switch (msg)
+    {
+    case WM_WINDOWPOSCHANGING:
+    {
+        WINDOWPOS *pos = (WINDOWPOS *)lp;
+
+        /* also when it comes back from the taskbar, or the desktop restores it */
+        if (!IsIconic( hwnd ) && (pos->flags & (SWP_NOMOVE | SWP_NOSIZE)) != (SWP_NOMOVE | SWP_NOSIZE) &&
+            get_monitor_rect( hwnd, &rect ))
+        {
+            pos->x = rect.left;
+            pos->y = rect.top;
+            pos->cx = rect.right - rect.left;
+            pos->cy = rect.bottom - rect.top;
+            pos->flags &= ~(SWP_NOMOVE | SWP_NOSIZE);
+        }
+        break;
+    }
+    case WM_SYSCOMMAND:
+        switch (wp & 0xfff0)
+        {
+        case SC_RESTORE:
+            if (IsIconic( hwnd )) break;
+            /* fall through */
+        case SC_MAXIMIZE:
+        case SC_MOVE:
+        case SC_SIZE:
+            return 0;
+        }
+        break;
+    case WM_DISPLAYCHANGE:
+        if (!IsIconic( hwnd ) && get_monitor_rect( hwnd, &rect ))
+            SetWindowPos( hwnd, NULL, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+                          SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE );
+        break;
+    }
+    return CallWindowProcW( proc, hwnd, msg, wp, lp );
+}
+
+/* asks for the mode; the window follows from its message queue, as on Windows */
+static BOOL application_view_set_full_screen_mode( struct application_view *view, boolean mode )
+{
+    HWND hwnd = current_core_hwnd();
+
+    if (!hwnd || view->full_screen_mode == mode) return FALSE;
+    if (!view->hwnd)
+    {
+        if (!SetPropW( hwnd, full_screen_prop, view )) return FALSE;
+        view->hwnd = hwnd;
+        view->proc = (WNDPROC)SetWindowLongPtrW( hwnd, GWLP_WNDPROC, (LONG_PTR)full_screen_proc );
+    }
+    view->full_screen_mode = mode;
+    PostMessageW( hwnd, full_screen_message(), 0, 0 );
+    return TRUE;
 }
 
 static HRESULT WINAPI application_view2_get_VisibleBounds( IApplicationView2 *iface, Rect *value )
@@ -480,19 +627,21 @@ static HRESULT WINAPI application_view3_put_FullScreenSystemOverlayMode( IApplic
 
 static HRESULT WINAPI application_view3_get_IsFullScreenMode( IApplicationView3 *iface, boolean *value )
 {
-    *value = FALSE;
+    *value = impl_from_IApplicationView3( iface )->full_screen_mode;
     return S_OK;
 }
 
 static HRESULT WINAPI application_view3_TryEnterFullScreenMode( IApplicationView3 *iface, boolean *success )
 {
-    FIXME( "iface %p, success %p stub!\n", iface, success );
-    *success = FALSE;
+    TRACE( "iface %p, success %p.\n", iface, success );
+    *success = application_view_set_full_screen_mode( impl_from_IApplicationView3( iface ), TRUE );
     return S_OK;
 }
 
 static HRESULT WINAPI application_view3_ExitFullScreenMode( IApplicationView3 *iface )
 {
+    TRACE( "iface %p.\n", iface );
+    application_view_set_full_screen_mode( impl_from_IApplicationView3( iface ), FALSE );
     return S_OK;
 }
 
@@ -509,7 +658,7 @@ static HRESULT WINAPI application_view3_TryResizeView( IApplicationView3 *iface,
 
     TRACE( "iface %p, size %.1fx%.1f, success %p.\n", iface, value.Width, value.Height, success );
     *success = FALSE;
-    if (!hwnd) return S_OK;
+    if (!hwnd || impl_from_IApplicationView3( iface )->full_screen_mode) return S_OK;
     if (!core_title_bar_is_extended( hwnd ))   /* else the view is the whole window */
         AdjustWindowRectEx( &rect, GetWindowLongW( hwnd, GWL_STYLE ), FALSE, GetWindowLongW( hwnd, GWL_EXSTYLE ) );
     *success = SetWindowPos( hwnd, NULL, 0, 0, rect.right - rect.left, rect.bottom - rect.top,
