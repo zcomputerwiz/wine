@@ -729,6 +729,19 @@ static void wayland_configure_window(HWND hwnd)
         return;
     }
 
+    /* Only a config that is applied again is acknowledged already. The window
+     * may have been minimized or restored since it was posted. */
+    if (surface->requested.acked &&
+        (surface->window.minimized ||
+         (surface->window.state & (WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED |
+                                   WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN)) != WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED))
+    {
+        TRACE("hwnd=%p no longer maximized, returning\n", hwnd);
+        memset(&surface->requested, 0, sizeof(surface->requested));
+        wayland_win_data_release(data);
+        return;
+    }
+
     surface->processing = surface->requested;
     memset(&surface->requested, 0, sizeof(surface->requested));
 
