@@ -2763,9 +2763,9 @@ static void test_endpoint_sd_dacls(void)
     HANDLE token;
     DWORD size;
 
-    /* Windows maps the generic rights of the ACEs when the pipe is made; Wine keeps them (access checks map them) */
+    /* the generic rights of the ACEs are mapped when the pipe is made */
     dacl = endpoint_pipe_dacl(SD_EP_NP_RW);
-    todo_wine ok(dacl && !strcmp(dacl, "D:(A;;0x12019f;;;WD)"), "ncacn_np, the pipe has %s\n", debugstr_a(dacl));
+    ok(dacl && !strcmp(dacl, "D:(A;;0x12019f;;;WD)"), "ncacn_np, the pipe has %s\n", debugstr_a(dacl));
     LocalFree(dacl);
 
     OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token);

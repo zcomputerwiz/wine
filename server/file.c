@@ -235,9 +235,15 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
      * parent with a stored one, is kept for read-back; the new entry's mode is made from it as from a supplied one */
     stored_root = root ? get_unix_fd( root ) : AT_FDCWD;
     if (stored_root == -1) clear_error();  /* open_fd reports a bad root itself */
-    else if (stored_sd_create_wanted( stored_root, name, disposition, sd != NULL ) &&
-             (stored = stored_sd_for_create( stored_root, name, !!(options & FILE_DIRECTORY_FILE), sd )))
-        sd = stored;
+    else if (stored_sd_create_wanted( stored_root, name, disposition, sd != NULL ))
+    {
+        if ((stored = stored_sd_for_create( stored_root, name, !!(options & FILE_DIRECTORY_FILE), sd ))) sd = stored;
+        else if (get_error() == STATUS_BAD_INHERITANCE_ACL)
+        {
+            free( name );
+            return NULL;
+        }
+    }
 
     if (sd)
     {

@@ -143,9 +143,7 @@ extern struct x_peer *x_peer_of_server( unsigned int pid, unsigned long long sta
 extern unsigned int x_peer_session( const struct x_peer *peer );
 /* the account of a peer's server */
 extern uid_t x_peer_uid( const struct x_peer *peer );
-/* X5 helpers X1 shares: a creation's descriptor of only the token's default DACL; a holder object's descriptor
- * granting exactly the rights given (B183: make_proxy_sd) */
-extern struct security_descriptor *x_default_creation_sd( struct token *token );
+/* X5 helper X1 shares: a holder object's descriptor granting exactly the rights given (B183: make_proxy_sd) */
 extern int x_proxy_set_sd( struct object *obj, unsigned int granted );
 
 /* X1 (session0_xsync.c): the global kind's open for events, mutexes and semaphores (session 0); the result of a

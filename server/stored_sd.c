@@ -647,7 +647,7 @@ static size_t inherit_aces( const struct acl *dacl, int is_dir, const struct sid
     for (i = 0, ace = ace_first( dacl ); i < dacl->count; i++, ace = ace_next( ace ))
     {
         const struct sid *sid = (const struct sid *)(ace + 1), *eff = sid;
-        unsigned int mapped = map_access( ace->mask, &file_type.mapping );
+        unsigned int mapped = map_ace_mask( &file_type, ace->mask );
         int creator = 0;
 
         if (ace->type != ACCESS_ALLOWED_ACE_TYPE && ace->type != ACCESS_DENIED_ACE_TYPE) continue;
@@ -662,13 +662,14 @@ static size_t inherit_aces( const struct acl *dacl, int is_dir, const struct sid
         }
         else if (ace->flags & CONTAINER_INHERIT_ACE)
         {
-            if ((ace->flags & NO_PROPAGATE_INHERIT_ACE) || creator)
+            if ((ace->flags & NO_PROPAGATE_INHERIT_ACE) || creator || mapped != ace->mask)
             {
                 /* the effective ACE for the child itself */
                 size += put_ace( out ? out + size : NULL, ace, INHERITED_ACE, mapped, eff );
                 (*count)++;
                 if (ace->flags & NO_PROPAGATE_INHERIT_ACE) continue;
-                /* CREATOR OWNER / GROUP: also kept, inherit-only, for the child's own children */
+                /* CREATOR OWNER / GROUP, and a mask that the mapping changes (BXSRV-1, measured on Windows 11): also
+                 * kept as it is, inherit-only, for the child's own children */
                 size += put_ace( out ? out + size : NULL, ace,
                                  (ace->flags & inherit) | INHERIT_ONLY_ACE | INHERITED_ACE, ace->mask, sid );
                 (*count)++;
@@ -757,7 +758,8 @@ static struct security_descriptor *parent_stored_sd( int dir_fd, const char *nam
 
 /* the descriptor to keep for a new file or directory of session 0: the one supplied (its DACL protected, as Windows
  * reads it back), or the ACEs it inherits from a parent with a stored descriptor; NULL when there is nothing to keep.
- * The caller derives the new entry's mode from the result, as it does for a supplied descriptor. */
+ * The caller derives the new entry's mode from the result, as it does for a supplied descriptor. NULL with the error
+ * STATUS_BAD_INHERITANCE_ACL: what it inherits does not fit into an ACL, and the create has to fail, as on Windows. */
 struct security_descriptor *stored_sd_for_create( int dir_fd, const char *name, int is_dir,
                                                   const struct security_descriptor *sd )
 {
@@ -766,7 +768,6 @@ struct security_descriptor *stored_sd_for_create( int dir_fd, const char *name, 
     struct security_descriptor *parent, *ret = NULL;
     const struct acl *dacl;
     struct acl *acl;
-    struct ace *ace;
     unsigned int count;
     size_t size;
     int present = 0;
@@ -781,15 +782,7 @@ struct security_descriptor *stored_sd_for_create( int dir_fd, const char *name, 
 
     if (sd && (dacl = sd_get_dacl( sd, &present )) && present)
     {
-        /* generic rights are mapped in the ACEs that apply to the new entry itself; inherit-only ACEs keep them
-         * (measured on Windows 11) */
-        if (dacl->size < sizeof(*dacl) || !(acl = memdup( dacl, dacl->size ))) return NULL;
-        for (count = 0, ace = ace_first( acl ); count < acl->count; count++, ace = ace_next( ace ))
-        {
-            if (ace->type != ACCESS_ALLOWED_ACE_TYPE && ace->type != ACCESS_DENIED_ACE_TYPE) continue;
-            if (ace->flags & INHERIT_ONLY_ACE) continue;
-            ace->mask = map_access( ace->mask, &file_type.mapping );
-        }
+        if (!(acl = map_dacl( dacl, &file_type ))) return NULL;
         ret = build_sd( SE_DACL_PRESENT | SE_DACL_PROTECTED, owner, group, acl );
         free( acl );
         return ret;
@@ -800,6 +793,11 @@ struct security_descriptor *stored_sd_for_create( int dir_fd, const char *name, 
     if (!(dacl = sd_get_dacl( parent, &present )) || !present) goto done;
     size = inherit_aces( dacl, is_dir, owner, group, NULL, &count );
     if (!count) goto done;  /* nothing inheritable: the made descriptor, as before */
+    if (sizeof(*acl) + size > 0xffff)  /* acl->size is 16 bits, and one ACE can become two */
+    {
+        set_error( STATUS_BAD_INHERITANCE_ACL );
+        goto done;
+    }
     if (!(acl = mem_alloc( sizeof(*acl) + size ))) goto done;
     acl->revision = ACL_REVISION;
     acl->pad1 = 0;
