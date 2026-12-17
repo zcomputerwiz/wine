@@ -320,6 +320,9 @@ HRESULT view_title_bar_create( IApplicationViewTitleBar **out );
 void view_title_bar_send( IApplicationViewTitleBar *iface, HWND hwnd );
 void view_title_bar_send_colors( HWND hwnd );
 BOOL core_title_bar_is_extended( HWND hwnd );
+void core_title_bar_show( HWND hwnd, BOOL show );
+void remove_frame_region( HWND hwnd );
+BOOL application_view_is_full_screen( HWND hwnd );
 HWND current_core_hwnd(void);
 
 #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
