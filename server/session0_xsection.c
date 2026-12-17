@@ -107,23 +107,6 @@ void x_section_uncharge( uid_t uid, mem_size_t size )
 
 /* ---- session 0: the kind WEX_X_KIND_GLOBAL ---- */
 
-/* a security descriptor of only the token's default DACL (owner and group are filled from the token) */
-struct security_descriptor *x_default_creation_sd( struct token *token )
-{
-    const struct acl *dacl = token_get_default_dacl( token );
-    struct security_descriptor *sd;
-
-    if (!(sd = mem_alloc( sizeof(*sd) + (dacl ? dacl->size : 0) ))) return NULL;
-    memset( sd, 0, sizeof(*sd) );
-    sd->control = SE_DACL_PRESENT;
-    if (dacl)
-    {
-        sd->dacl_len = dacl->size;
-        memcpy( sd + 1, dacl, dacl->size );
-    }
-    return sd;
-}
-
 /* the rights a caller gets on a section; never SECTION_MAP_EXECUTE (C5: no executable mapping across servers).
  * STATUS_ACCESS_DENIED when it asked for that right by name */
 static unsigned int section_rights( struct object *obj, unsigned int asked, unsigned int allowed, unsigned int *granted )
@@ -174,24 +157,16 @@ static unsigned int section_open( const struct wex_x_global_open *go, const stru
             if (!(obj = x_create_global_section( leaf, attr, go->size, go->sec_flags, created ))) return get_error();
             if (*created)
             {
-                struct security_descriptor *def = NULL;
-                const struct security_descriptor *use = sd;
+                static const struct security_descriptor empty_sd;  /* all of it from the token */
                 unsigned int info = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
                                     DACL_SECURITY_INFORMATION;
 
-                if (!use && !(use = def = x_default_creation_sd( token )))
-                {
-                    release_object( obj );
-                    return STATUS_NO_MEMORY;
-                }
                 if (sd && (sd->control & SE_SACL_PRESENT)) info |= SACL_SECURITY_INFORMATION;
-                if (!set_sd_defaults_from_token( obj, use, info, token ))
+                if (!set_sd_defaults_from_token( obj, sd ? sd : &empty_sd, info, token ))
                 {
-                    free( def );
                     release_object( obj );
                     return get_error() ? get_error() : STATUS_NO_MEMORY;
                 }
-                free( def );
                 x_section_set_charge( obj, uid );
                 c->bytes += size;
                 c->count++;

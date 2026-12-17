@@ -6882,6 +6882,95 @@ static void test_implied_rights(void)
     free( user );
 }
 
+/* The generic rights of a DACL given to an object are stored as the ones they stand for, and the masks are cut to the
+ * rights of GENERIC_ALL. Inherit-only entries stay as given. */
+static void test_stored_dacl_masks(void)
+{
+    static const struct { DWORD flags, mask; } aces[] =
+    {
+        { 0, GENERIC_READ },
+        { 0, GENERIC_WRITE },
+        { 0, GENERIC_EXECUTE },
+        { 0, 0x80000002 },
+        { 0, 0x1fffff },
+        { CONTAINER_INHERIT_ACE, GENERIC_READ },
+        { OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE | INHERIT_ONLY_ACE, GENERIC_ALL },
+        { 0, GENERIC_ALL },
+    };
+    static const struct { const char *name; DWORD masks[ARRAY_SIZE(aces)]; } tests[] =
+    {
+        { "event", { 0x20001, 0x20002, 0x120000, 0x20003, 0x1f0003, 0x20001, GENERIC_ALL, 0x1f0003 } },
+        { "mutex", { 0x20001, 0x20000, 0x120000, 0x20001, 0x1f0001, 0x20001, GENERIC_ALL, 0x1f0001 } },
+        { "section", { 0x20005, 0x20002, 0x20008, 0x20007, 0xf001f, 0x20005, GENERIC_ALL, 0xf001f } },
+        { "token", { 0x2001a, 0x201e0, 0x20005, 0x2001a, 0xf01ff, 0x2001a, GENERIC_ALL, 0xf01ff } },
+        { "process", { 0x20410, 0x20bea, 0x121001, 0x20412, 0x1fffff, 0x20410, GENERIC_ALL, 0x1fffff } },
+        { "thread", { 0x20048, 0x20437, 0x121800, 0x2004a, 0x1fffff, 0x20048, GENERIC_ALL, 0x1fffff } },
+    };
+    char cmdline[] = "winver.exe", acl_buffer[512], buffer[2048], sd_buffer[SECURITY_DESCRIPTOR_MIN_LENGTH];
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), sd_buffer };
+    STARTUPINFOA si = { sizeof(si) };
+    ACL *acl = (ACL *)acl_buffer, *dacl;
+    HANDLE objects[ARRAY_SIZE(tests)], token;
+    BOOL ret, present, defaulted;
+    ACCESS_ALLOWED_ACE *ace;
+    PROCESS_INFORMATION pi;
+    TOKEN_USER *user;
+    unsigned int i, j, set;
+    DWORD size;
+
+    ret = OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &token );
+    ok( ret, "got error %lu\n", GetLastError() );
+    user = get_alloc_token_user( token );
+    InitializeAcl( acl, sizeof(acl_buffer), ACL_REVISION );
+    for (i = 0; i < ARRAY_SIZE(aces); i++)
+    {
+        ret = AddAccessAllowedAceEx( acl, ACL_REVISION, aces[i].flags, aces[i].mask, user->User.Sid );
+        ok( ret, "got error %lu\n", GetLastError() );
+    }
+    InitializeSecurityDescriptor( sd_buffer, SECURITY_DESCRIPTOR_REVISION );
+    SetSecurityDescriptorDacl( sd_buffer, TRUE, acl, FALSE );
+
+    objects[0] = CreateEventA( &sa, TRUE, FALSE, NULL );
+    objects[1] = CreateMutexA( &sa, FALSE, NULL );
+    objects[2] = CreateFileMappingA( INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, 4096, NULL );
+    ret = DuplicateTokenEx( token, MAXIMUM_ALLOWED, &sa, SecurityImpersonation, TokenImpersonation, &objects[3] );
+    ok( ret, "got error %lu\n", GetLastError() );
+    ret = CreateProcessA( NULL, cmdline, &sa, &sa, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi );
+    ok( ret, "got error %lu\n", GetLastError() );
+    objects[4] = pi.hProcess;
+    objects[5] = pi.hThread;
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        for (set = 0; set < 2; set++)
+        {
+            winetest_push_context( "%s, %s", tests[i].name, set ? "set" : "created" );
+            if (set)
+            {
+                ret = SetKernelObjectSecurity( objects[i], DACL_SECURITY_INFORMATION, sd_buffer );
+                ok( ret, "got error %lu\n", GetLastError() );
+            }
+            dacl = NULL;
+            ret = GetKernelObjectSecurity( objects[i], DACL_SECURITY_INFORMATION, buffer, sizeof(buffer), &size );
+            ok( ret, "got error %lu\n", GetLastError() );
+            if (ret) GetSecurityDescriptorDacl( buffer, &present, &dacl, &defaulted );
+            ok( dacl && dacl->AceCount == ARRAY_SIZE(aces), "got %d entries\n", dacl ? dacl->AceCount : -1 );
+            for (j = 0; dacl && j < min( dacl->AceCount, ARRAY_SIZE(aces) ); j++)
+            {
+                GetAce( dacl, j, (void **)&ace );
+                ok( ace->Header.AceFlags == aces[j].flags, "%u: got flags %#x\n", j, ace->Header.AceFlags );
+                ok( ace->Mask == tests[i].masks[j], "%u: got mask %#lx, expected %#lx\n", j, ace->Mask, tests[i].masks[j] );
+            }
+            winetest_pop_context();
+        }
+    }
+
+    TerminateProcess( pi.hProcess, 0 );
+    for (i = 0; i < ARRAY_SIZE(objects); i++) CloseHandle( objects[i] );
+    CloseHandle( token );
+    free( user );
+}
+
 static BOOL validate_impersonation_token(HANDLE token, DWORD *token_type)
 {
     DWORD ret, needed;
@@ -6961,6 +7050,7 @@ static void test_kernel_objects_security(void)
     test_thread_security();
     test_process_access();
     test_implied_rights();
+    test_stored_dacl_masks();
     /* FIXME: test other kernel object types */
 
     CloseHandle(process_token);
