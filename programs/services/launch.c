@@ -130,32 +130,51 @@ static void env_set( void **env, const WCHAR *name, const WCHAR *value )
 }
 
 /* The user's profile variables, as ntdll gives the user's own programs (the profiles directory and the session
- * user's name, which the user's server gives): only those the block lacks (CreateEnvironmentBlock names the profile
- * through LookupAccountSid, which can fail here for the session's account) */
+ * user's name, which the user's server gives): only those the block lacks, each on its own. CreateEnvironmentBlock
+ * names USERNAME through LookupAccountSid, which can fail here for the session's account, and gives USERPROFILE
+ * alone when the profile is in ProfileList (B221); APPDATA and LOCALAPPDATA would come from the user's
+ * Volatile Environment, which the block does not carry here. So a block with USERPROFILE still gets the others, from
+ * it (s0_userlaunch's ul_launch_env_is_the_users failed without them once the suite registered its profiles). */
 static void env_add_profile( void **env, const WCHAR *user )
 {
     WCHAR dir[MAX_PATH], profile[MAX_PATH], buf[MAX_PATH + 32];
+    const WCHAR *have;
     DWORD len = ARRAY_SIZE(dir);
 
-    if (!user[0] || env_value( *env, L"USERPROFILE" ) || !GetProfilesDirectoryW( dir, &len )) return;
-    /* the profile list keeps it as REG_EXPAND_SZ (%SystemDrive%\users) */
-    len = ExpandEnvironmentStringsW( dir, profile, ARRAY_SIZE(profile) );
-    if (!len || len > ARRAY_SIZE(profile) || profile[0] == '%') return;
-    if (wcslen( profile ) + 1 + wcslen( user ) >= ARRAY_SIZE(profile)) return;
-    wcscat( profile, L"\\" );
-    wcscat( profile, user );
+    if (!user[0]) return;
     if (!env_value( *env, L"USERNAME" )) env_set( env, L"USERNAME", user );
-    env_set( env, L"USERPROFILE", profile );
+    if ((have = env_value( *env, L"USERPROFILE" )))
+    {
+        if (wcslen( have ) >= ARRAY_SIZE(profile)) return;
+        wcscpy( profile, have );
+    }
+    else
+    {
+        if (!GetProfilesDirectoryW( dir, &len )) return;
+        /* the profile list keeps it as REG_EXPAND_SZ (%SystemDrive%\users) */
+        len = ExpandEnvironmentStringsW( dir, profile, ARRAY_SIZE(profile) );
+        if (!len || len > ARRAY_SIZE(profile) || profile[0] == '%') return;
+        if (wcslen( profile ) + 1 + wcslen( user ) >= ARRAY_SIZE(profile)) return;
+        wcscat( profile, L"\\" );
+        wcscat( profile, user );
+        env_set( env, L"USERPROFILE", profile );
+    }
     if (profile[1] == ':')
     {
         WCHAR drive[3] = { profile[0], ':', 0 };
-        env_set( env, L"HOMEDRIVE", drive );
-        env_set( env, L"HOMEPATH", profile + 2 );
+        if (!env_value( *env, L"HOMEDRIVE" )) env_set( env, L"HOMEDRIVE", drive );
+        if (!env_value( *env, L"HOMEPATH" )) env_set( env, L"HOMEPATH", profile + 2 );
     }
-    swprintf( buf, ARRAY_SIZE(buf), L"%s\\AppData\\Roaming", profile );
-    env_set( env, L"APPDATA", buf );
-    swprintf( buf, ARRAY_SIZE(buf), L"%s\\AppData\\Local", profile );
-    env_set( env, L"LOCALAPPDATA", buf );
+    if (!env_value( *env, L"APPDATA" ))
+    {
+        swprintf( buf, ARRAY_SIZE(buf), L"%s\\AppData\\Roaming", profile );
+        env_set( env, L"APPDATA", buf );
+    }
+    if (!env_value( *env, L"LOCALAPPDATA" ))
+    {
+        swprintf( buf, ARRAY_SIZE(buf), L"%s\\AppData\\Local", profile );
+        env_set( env, L"LOCALAPPDATA", buf );
+    }
 }
 
 static BOOL is_dir( const WCHAR *path )
