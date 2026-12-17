@@ -345,7 +345,7 @@ static HRESULT WINAPI application_view2_put_SuppressSystemOverlays( IApplication
 }
 
 /* the window handle of the calling thread's CoreWindow, or NULL */
-static HWND current_core_hwnd(void)
+HWND current_core_hwnd(void)
 {
     ICoreApplicationView *view = core_view_for_current_thread();
     ICoreWindowInterop *interop;
@@ -443,6 +443,25 @@ static HRESULT WINAPI application_view3_get_TitleBar( IApplicationView3 *iface, 
     return S_OK;
 }
 
+/* the colours the application has set on the calling thread's view, if it has */
+void view_title_bar_send_colors( HWND hwnd )
+{
+    IApplicationViewTitleBar *bar = NULL;
+    struct application_view *view;
+
+    EnterCriticalSection( &application_views_cs );
+    LIST_FOR_EACH_ENTRY( view, &application_views, struct application_view, entry )
+        if (view->thread_id == GetCurrentThreadId())
+        {
+            if ((bar = view->title_bar)) IApplicationViewTitleBar_AddRef( bar );
+            break;
+        }
+    LeaveCriticalSection( &application_views_cs );
+    if (!bar) return;
+    view_title_bar_send( bar, hwnd );
+    IApplicationViewTitleBar_Release( bar );
+}
+
 static HRESULT WINAPI application_view3_get_FullScreenSystemOverlayMode( IApplicationView3 *iface, FullScreenSystemOverlayMode *value )
 {
     *value = FullScreenSystemOverlayMode_Standard;
@@ -486,7 +505,8 @@ static HRESULT WINAPI application_view3_TryResizeView( IApplicationView3 *iface,
     TRACE( "iface %p, size %.1fx%.1f, success %p.\n", iface, value.Width, value.Height, success );
     *success = FALSE;
     if (!hwnd) return S_OK;
-    AdjustWindowRectEx( &rect, GetWindowLongW( hwnd, GWL_STYLE ), FALSE, GetWindowLongW( hwnd, GWL_EXSTYLE ) );
+    if (!core_title_bar_is_extended( hwnd ))   /* else the view is the whole window */
+        AdjustWindowRectEx( &rect, GetWindowLongW( hwnd, GWL_STYLE ), FALSE, GetWindowLongW( hwnd, GWL_EXSTYLE ) );
     *success = SetWindowPos( hwnd, NULL, 0, 0, rect.right - rect.left, rect.bottom - rect.top,
                              SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE );
     return S_OK;
