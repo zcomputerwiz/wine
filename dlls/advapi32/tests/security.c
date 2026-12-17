@@ -6782,6 +6782,106 @@ static void test_process_access(void)
     CloseHandle(process);
 }
 
+/* Some rights of a process or a thread imply others. The access check compares what was asked for, and the implied
+ * rights are added to what it granted, whatever the descriptor says about them. */
+static void test_implied_rights(void)
+{
+    static const struct
+    {
+        BOOL  thread;
+        DWORD denied, allowed;  /* generic rights in the DACL are mapped plainly */
+        DWORD asked, granted;   /* 0: access denied */
+    }
+    tests[] =
+    {
+        { FALSE, 0, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_INFORMATION,
+          PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION },
+        { FALSE, 0, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, 0 },
+        { FALSE, 0, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, 0 },
+        { FALSE, 0, PROCESS_QUERY_INFORMATION, MAXIMUM_ALLOWED,
+          READ_CONTROL | WRITE_DAC | PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION },
+        { FALSE, 0, GENERIC_READ, PROCESS_QUERY_LIMITED_INFORMATION, 0 },
+        { FALSE, 0, GENERIC_READ, GENERIC_READ, READ_CONTROL | PROCESS_VM_READ | PROCESS_QUERY_INFORMATION |
+                                                PROCESS_QUERY_LIMITED_INFORMATION },
+        { FALSE, PROCESS_QUERY_LIMITED_INFORMATION, GENERIC_ALL, PROCESS_QUERY_INFORMATION,
+          PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION },
+        { FALSE, PROCESS_QUERY_LIMITED_INFORMATION, GENERIC_ALL, PROCESS_QUERY_LIMITED_INFORMATION, 0 },
+        { FALSE, PROCESS_QUERY_INFORMATION, GENERIC_ALL, PROCESS_QUERY_LIMITED_INFORMATION,
+          PROCESS_QUERY_LIMITED_INFORMATION },
+        { TRUE, 0, THREAD_QUERY_INFORMATION, THREAD_QUERY_INFORMATION,
+          THREAD_QUERY_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION },
+        { TRUE, 0, THREAD_QUERY_INFORMATION, THREAD_QUERY_LIMITED_INFORMATION, 0 },
+        { TRUE, 0, THREAD_SET_INFORMATION, THREAD_SET_INFORMATION,
+          THREAD_SET_INFORMATION | THREAD_SET_LIMITED_INFORMATION },
+        { TRUE, 0, GENERIC_READ, THREAD_QUERY_LIMITED_INFORMATION, 0 },
+        { TRUE, THREAD_QUERY_LIMITED_INFORMATION, GENERIC_ALL, THREAD_QUERY_INFORMATION,
+          THREAD_QUERY_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION },
+    };
+    char cmdline[] = "winver.exe", acl_buffer[256], sd_buffer[SECURITY_DESCRIPTOR_MIN_LENGTH];
+    SECURITY_DESCRIPTOR *sd = (SECURITY_DESCRIPTOR *)sd_buffer;
+    STARTUPINFOA si = { sizeof(si) };
+    ACL *acl = (ACL *)acl_buffer;
+    PROCESS_INFORMATION pi;
+    HANDLE handle, source, token;
+    TOKEN_USER *user;
+    DWORD access;
+    unsigned int i;
+    BOOL ret;
+
+    ret = OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY, &token );
+    ok( ret, "got error %lu\n", GetLastError() );
+    user = get_alloc_token_user( token );
+    CloseHandle( token );
+    ret = CreateProcessA( NULL, cmdline, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi );
+    ok( ret, "got error %lu\n", GetLastError() );
+    InitializeSecurityDescriptor( sd, SECURITY_DESCRIPTOR_REVISION );
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context( "%u", i );
+        InitializeAcl( acl, sizeof(acl_buffer), ACL_REVISION );
+        if (tests[i].denied) AddAccessDeniedAce( acl, ACL_REVISION, tests[i].denied, user->User.Sid );
+        AddAccessAllowedAce( acl, ACL_REVISION, tests[i].allowed, user->User.Sid );
+        SetSecurityDescriptorDacl( sd, TRUE, acl, FALSE );
+        ret = SetKernelObjectSecurity( tests[i].thread ? pi.hThread : pi.hProcess, DACL_SECURITY_INFORMATION, sd );
+        ok( ret, "got error %lu\n", GetLastError() );
+        SetLastError( 0xdeadbeef );
+        if (tests[i].thread) handle = OpenThread( tests[i].asked, FALSE, pi.dwThreadId );
+        else handle = OpenProcess( tests[i].asked, FALSE, pi.dwProcessId );
+        if (tests[i].granted)
+        {
+            ok( !!handle, "got error %lu\n", GetLastError() );
+            access = handle ? get_obj_access( handle ) : 0;
+            ok( access == tests[i].granted, "got access %#lx, expected %#lx\n", access, tests[i].granted );
+        }
+        else ok( !handle && GetLastError() == ERROR_ACCESS_DENIED, "got %p, error %lu\n", handle, GetLastError() );
+        if (handle) CloseHandle( handle );
+        winetest_pop_context();
+    }
+
+    /* a duplicate that asks for more than its source has is checked in the same way */
+    ret = DuplicateHandle( GetCurrentProcess(), pi.hProcess, GetCurrentProcess(), &source,
+                           PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 0 );
+    ok( ret, "got error %lu\n", GetLastError() );
+    InitializeAcl( acl, sizeof(acl_buffer), ACL_REVISION );
+    AddAccessAllowedAce( acl, ACL_REVISION, PROCESS_QUERY_INFORMATION, user->User.Sid );
+    SetSecurityDescriptorDacl( sd, TRUE, acl, FALSE );
+    ret = SetKernelObjectSecurity( pi.hProcess, DACL_SECURITY_INFORMATION, sd );
+    ok( ret, "got error %lu\n", GetLastError() );
+    handle = NULL;
+    ret = DuplicateHandle( GetCurrentProcess(), source, GetCurrentProcess(), &handle, PROCESS_QUERY_INFORMATION, FALSE, 0 );
+    ok( ret, "got error %lu\n", GetLastError() );
+    access = ret ? get_obj_access( handle ) : 0;
+    ok( access == (PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION), "got access %#lx\n", access );
+    if (ret) CloseHandle( handle );
+    CloseHandle( source );
+
+    TerminateProcess( pi.hProcess, 0 );
+    CloseHandle( pi.hThread );
+    CloseHandle( pi.hProcess );
+    free( user );
+}
+
 static BOOL validate_impersonation_token(HANDLE token, DWORD *token_type)
 {
     DWORD ret, needed;
@@ -6860,6 +6960,7 @@ static void test_kernel_objects_security(void)
     test_filemap_security();
     test_thread_security();
     test_process_access();
+    test_implied_rights();
     /* FIXME: test other kernel object types */
 
     CloseHandle(process_token);
