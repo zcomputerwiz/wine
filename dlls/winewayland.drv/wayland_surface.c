@@ -182,6 +182,7 @@ static void xdg_toplevel_handle_configure(void *private,
     uint32_t *state;
     enum wayland_surface_config_state config_state = 0;
     struct wayland_win_data *data;
+    BOOL activated = FALSE;
 
     wl_array_for_each(state, states)
     {
@@ -202,12 +203,15 @@ static void xdg_toplevel_handle_configure(void *private,
         case XDG_TOPLEVEL_STATE_FULLSCREEN:
             config_state |= WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN;
             break;
+        case XDG_TOPLEVEL_STATE_ACTIVATED:
+            activated = TRUE;
+            break;
         default:
             break;
         }
     }
 
-    TRACE("hwnd=%p %dx%d,%#x\n", hwnd, width, height, config_state);
+    TRACE("hwnd=%p %dx%d,%#x activated=%d\n", hwnd, width, height, config_state, activated);
 
     if (!(data = wayland_win_data_get(hwnd))) return;
 
@@ -219,6 +223,7 @@ static void xdg_toplevel_handle_configure(void *private,
         if ((config_state ^ surface->pending.state) & ~WAYLAND_SURFACE_CONFIG_STATE_RESIZING)
             surface->zone_has_reported = FALSE;
         surface->pending.state = config_state;
+        surface->pending.activated = activated;
     }
 
     wayland_win_data_release(data);

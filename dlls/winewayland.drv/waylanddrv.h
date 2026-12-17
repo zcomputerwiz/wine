@@ -252,6 +252,7 @@ struct wayland_surface_config
     enum wayland_surface_config_state state;
     uint32_t serial;
     BOOL processed;
+    BOOL activated; /* the compositor shows the window as the active one */
 };
 
 struct wayland_window_config

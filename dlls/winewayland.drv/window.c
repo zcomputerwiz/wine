@@ -785,19 +785,22 @@ static void wayland_configure_window(HWND hwnd)
      * the configure to avoid a protocol violation and send SC_RESTORE so
      * Win32 runs the full restore sequence (clearing WS_MINIMIZE, restoring
      * position/size, sending WM_SIZE, etc.), which triggers a new configure
-     * cycle. */
+     * cycle. Only a window that becomes active is being restored: minimizing
+     * the active one brings a configure too, which says that it no longer is. */
     restoring_from_minimize = surface->window.rect.left <= -32000 &&
                               surface->window.rect.top  <= -32000 &&
                               surface->window.minimized;
     if (restoring_from_minimize)
     {
-        TRACE("hwnd=%p restoring from minimize\n", hwnd);
+        BOOL activated = surface->processing.activated;
+
+        TRACE("hwnd=%p configure while minimized, activated=%d\n", hwnd, activated);
         surface->current = surface->processing;
         memset(&surface->processing, 0, sizeof(surface->processing));
         xdg_surface_ack_configure(surface->xdg_surface,
                                   surface->current.serial);
         wayland_win_data_release(data);
-        send_message(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
+        if (activated) send_message(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
         return;
     }
 
