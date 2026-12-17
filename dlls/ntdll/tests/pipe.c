@@ -2644,7 +2644,7 @@ static void test_security_info(void)
     status = NtSetSecurityObject(client, GROUP_SECURITY_INFORMATION, sec_desc);
     ok(status == STATUS_PIPE_DISCONNECTED, "NtQuerySecurityObject returned %08lx\n", status);
 
-    /* attempting to create another pipe instance with specified sd fails */
+    /* WRITE_OWNER is FILE_FLAG_FIRST_PIPE_INSTANCE for CreateNamedPipe, so another instance fails, with or without sd */
     sec_attr.nLength = sizeof(sec_attr);
     sec_attr.lpSecurityDescriptor = sec_desc;
     sec_attr.bInheritHandle = FALSE;
@@ -2652,7 +2652,6 @@ static void test_security_info(void)
     ok(ret, "SetSecurityDescriptorGroup failed\n");
     server2 = CreateNamedPipeA(PIPENAME, PIPE_ACCESS_DUPLEX | WRITE_OWNER, PIPE_TYPE_BYTE, 10,
                                0x20000, 0x20000, 0, &sec_attr);
-    todo_wine
     ok(server2 == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED,
        "CreateNamedPipe failed: %lu\n", GetLastError());
     if (server2 != INVALID_HANDLE_VALUE) CloseHandle(server2);
