@@ -11882,6 +11882,39 @@ static void test_large_key_dacl(void)
     FreeSid( sid );
 }
 
+/* WineExplorer (docs/SID_TO_NAME.md): a machine SID of no account is not named, and the private lookup of session 0's
+ * accounts map never succeeds for it (STATUS_NOT_SUPPORTED on a server that is not session 0). The positive case needs
+ * session 0's map and is in the WineExplorer suite (s0_token). */
+static void test_LookupAccountSid_unmapped(void)
+{
+    static const SID_IDENTIFIER_AUTHORITY nt_auth = {SECURITY_NT_AUTHORITY};
+    NTSTATUS (WINAPI *pNtLookupWexAccountSid)( PSID, WCHAR *, ULONG *, ULONG * );
+    WCHAR name[256], domain[256];
+    DWORD nsize = ARRAY_SIZE(name), dsize = ARRAY_SIZE(domain);
+    SID_NAME_USE use;
+    NTSTATUS status;
+    ULONG size, is_domain;
+    PSID sid;
+    BOOL ret;
+
+    ret = AllocateAndInitializeSid( &nt_auth, 5, 21, 111, 222, 333, 4242, 0, 0, 0, &sid );
+    ok( ret, "AllocateAndInitializeSid failed %lu\n", GetLastError() );
+    SetLastError( 0xdeadbeef );
+    ret = LookupAccountSidW( NULL, sid, name, &nsize, domain, &dsize, &use );
+    ok( !ret, "LookupAccountSid succeeded\n" );
+    ok( GetLastError() == ERROR_NONE_MAPPED, "got %lu\n", GetLastError() );
+
+    pNtLookupWexAccountSid = (void *)GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "NtLookupWexAccountSid" );
+    if (pNtLookupWexAccountSid)
+    {
+        size = sizeof(name);
+        status = pNtLookupWexAccountSid( sid, name, &size, &is_domain );
+        ok( status == STATUS_NOT_SUPPORTED || status == STATUS_NONE_MAPPED, "got %#lx\n", status );
+    }
+    else win_skip( "NtLookupWexAccountSid not available\n" );
+    FreeSid( sid );
+}
+
 START_TEST(security)
 {
     init();
@@ -11921,6 +11954,7 @@ START_TEST(security)
     test_token_attr();
     test_GetTokenInformation();
     test_LookupAccountSid();
+    test_LookupAccountSid_unmapped();
     test_LookupAccountName();
     test_security_descriptor();
     test_process_security();
