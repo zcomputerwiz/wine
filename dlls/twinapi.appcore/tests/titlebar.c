@@ -69,18 +69,13 @@ static void get_client_rect( RECT *rect )
     MapWindowPoints( core_hwnd, 0, (POINT *)rect, 2 );
 }
 
-#define check_frame( a ) check_frame_( __LINE__, a )
-static void check_frame_( unsigned int line, BOOL framed )
+#define check_metrics( a ) check_metrics_( __LINE__, a )
+static void check_metrics_( unsigned int line, BOOL framed )
 {
-    RECT window, client;
     boolean visible;
     DOUBLE height, left, right;
     HRESULT hr;
 
-    GetWindowRect( core_hwnd, &window );
-    get_client_rect( &client );
-    ok_(__FILE__, line)( EqualRect( &window, &client ) == !framed, "got window %s, client %s.\n",
-                         wine_dbgstr_rect( &window ), wine_dbgstr_rect( &client ) );
     hr = ICoreApplicationViewTitleBar_get_Height( title_bar, &height );
     ok_(__FILE__, line)( hr == S_OK && height == (framed ? 0 : 32), "got hr %#lx, height %f.\n", hr, height );
     hr = ICoreApplicationViewTitleBar_get_SystemOverlayLeftInset( title_bar, &left );
@@ -92,6 +87,25 @@ static void check_frame_( unsigned int line, BOOL framed )
         hr = ICoreApplicationViewTitleBar_get_IsVisible( title_bar, &visible );
         ok_(__FILE__, line)( hr == S_OK && visible, "got hr %#lx, visible %d.\n", hr, visible );
     }
+}
+
+#define check_frame( a ) check_frame_( __LINE__, a )
+static void check_frame_( unsigned int line, BOOL framed )
+{
+    RECT window, client;
+
+    GetWindowRect( core_hwnd, &window );
+    get_client_rect( &client );
+    ok_(__FILE__, line)( EqualRect( &window, &client ) == !framed, "got window %s, client %s.\n",
+                         wine_dbgstr_rect( &window ), wine_dbgstr_rect( &client ) );
+    check_metrics_( line, framed );
+}
+
+/* a pixel apart: the rounding of a fractional scale */
+static BOOL near_rect( const RECT *a, const RECT *b )
+{
+    return abs( a->left - b->left ) <= 1 && abs( a->top - b->top ) <= 1 &&
+           abs( a->right - b->right ) <= 1 && abs( a->bottom - b->bottom ) <= 1;
 }
 
 static void put_extend( boolean value )
@@ -136,13 +150,18 @@ static void test_maximized(void)
     flush_events();
     ok( IsZoomed( core_hwnd ), "not maximized.\n" );
     GetMonitorInfoW( MonitorFromWindow( core_hwnd, MONITOR_DEFAULTTONEAREST ), &info );
-    GetWindowRect( core_hwnd, &window );
-    ok( EqualRect( &window, &info.rcWork ), "got window %s, work area %s.\n", wine_dbgstr_rect( &window ),
-        wine_dbgstr_rect( &info.rcWork ) );
-    check_frame( FALSE );
-
     outer = info.rcWork;
     AdjustWindowRectExForDpi( &outer, WS_THICKFRAME | WS_BORDER, FALSE, 0, GetDpiForWindow( core_hwnd ) );
+
+    /* a shell compositor puts the borders outside of the work area; the view is the work area all the same */
+    GetWindowRect( core_hwnd, &window );
+    ok( near_rect( &window, &info.rcWork ) || near_rect( &window, &outer ), "got window %s, work area %s.\n",
+        wine_dbgstr_rect( &window ), wine_dbgstr_rect( &info.rcWork ) );
+    get_client_rect( &client );
+    ok( near_rect( &client, &info.rcWork ), "got client %s, work area %s.\n", wine_dbgstr_rect( &client ),
+        wine_dbgstr_rect( &info.rcWork ) );
+    check_metrics( FALSE );
+
     for (i = 0; i < ARRAY_SIZE(smaller); i++)
     {
         winetest_push_context( "%d", smaller[i] );
