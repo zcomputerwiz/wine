@@ -174,6 +174,7 @@ struct application_view
     WNDPROC proc;
     DWORD style;                            /* the window's before it covered the monitor */
     RECT rect;
+    RECT work;                              /* the work area of its monitor then */
 };
 
 static CRITICAL_SECTION application_views_cs;
@@ -403,12 +404,41 @@ static BOOL get_monitor_rect( HWND hwnd, RECT *rect )
     return TRUE;
 }
 
+/* where the window goes when it leaves full screen mode: the displays may have changed since it entered it */
+static RECT get_restored_rect( struct application_view *view, BOOL maximized )
+{
+    MONITORINFO info = { sizeof(info) };
+    RECT rect = view->rect;
+
+    if (maximized)
+    {
+        /* as far around the work area as it was */
+        if (GetMonitorInfoW( MonitorFromWindow( view->hwnd, MONITOR_DEFAULTTONEAREST ), &info ))
+        {
+            rect.left += info.rcWork.left - view->work.left;
+            rect.top += info.rcWork.top - view->work.top;
+            rect.right += info.rcWork.right - view->work.right;
+            rect.bottom += info.rcWork.bottom - view->work.bottom;
+        }
+    }
+    else if (!MonitorFromRect( &rect, MONITOR_DEFAULTTONULL ) &&
+             GetMonitorInfoW( MonitorFromRect( &rect, MONITOR_DEFAULTTONEAREST ), &info ))
+    {
+        int x = max( info.rcWork.left, min( rect.left, info.rcWork.right - (rect.right - rect.left) ) );
+        int y = max( info.rcWork.top, min( rect.top, info.rcWork.bottom - (rect.bottom - rect.top) ) );
+        OffsetRect( &rect, x - rect.left, y - rect.top );
+    }
+    return rect;
+}
+
 /* A maximized window keeps WS_MAXIMIZE, and with it the position it is restored to; without a caption the drivers take
  * it for a full screen window all the same. */
 static void full_screen_apply( struct application_view *view )
 {
     static const DWORD frame = WS_CAPTION | WS_THICKFRAME;
     DWORD style = GetWindowLongW( view->hwnd, GWL_STYLE );
+    WINDOWPLACEMENT placement = { sizeof(placement) };
+    MONITORINFO info = { sizeof(info) };
     HWND hwnd = view->hwnd;
     RECT rect;
 
@@ -416,21 +446,37 @@ static void full_screen_apply( struct application_view *view )
     if (!view->full_screen)
     {
         if (IsIconic( hwnd )) ShowWindow( hwnd, SW_RESTORE );
-        if (!get_monitor_rect( hwnd, &rect )) return;
+        if (!GetMonitorInfoW( MonitorFromWindow( hwnd, MONITOR_DEFAULTTONEAREST ), &info )) return;
+        rect = info.rcMonitor;
+        view->work = info.rcWork;
         style = view->style = GetWindowLongW( hwnd, GWL_STYLE );
         GetWindowRect( hwnd, &view->rect );
         style &= ~frame;
-        remove_frame_region( hwnd );
     }
     else
     {
-        rect = view->rect;
+        rect = get_restored_rect( view, (style & (WS_MAXIMIZE | WS_MINIMIZE)) == WS_MAXIMIZE );
         style |= view->style & frame;
     }
     TRACE( "hwnd %p, full screen %d, rect %s.\n", hwnd, view->full_screen_mode, wine_dbgstr_rect( &rect ) );
     view->full_screen = view->full_screen_mode;
     core_title_bar_show( hwnd, !view->full_screen );
     SetWindowLongW( hwnd, GWL_STYLE, style );
+    if (view->full_screen) remove_frame_region( hwnd );   /* after the style: painting the frame sets it */
+    if (IsIconic( hwnd ))
+    {
+        /* Left while minimized: it stays so, and is restored to what it was. The position it would be restored to is the
+         * monitor's, taken when it was minimized; that of a maximized window is still its own. */
+        SetWindowPos( hwnd, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER |
+                      SWP_NOACTIVATE | SWP_FRAMECHANGED );
+        if (!(view->style & WS_MAXIMIZE) && GetWindowPlacement( hwnd, &placement ))
+        {
+            placement.rcNormalPosition = rect;
+            placement.showCmd = SW_SHOWMINNOACTIVE;
+            SetWindowPlacement( hwnd, &placement );
+        }
+        return;
+    }
     SetWindowPos( hwnd, NULL, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
                   SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED );
 }
