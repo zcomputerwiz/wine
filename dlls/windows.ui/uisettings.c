@@ -329,14 +329,10 @@ static DWORD get_app_theme(void)
     return ret;
 }
 
-static DWORD initialize_accent_palette( HKEY hkey, DWORD offset )
+static const DWORD default_accent_palette[7] =
 {
-    DWORD palette[7] = { 0x00ffd8a6, 0x00edb976, 0x00e39c42, 0x00d77800, 0x009e5a00, 0x00754200, 0x00422600 };
-    DWORD len = sizeof(palette);
-
-    RegSetValueExW( hkey, L"AccentPalette", 0, REG_BINARY, (const BYTE *)&palette, len );
-    return palette[offset];
-}
+    0x00ffd8a6, 0x00edb976, 0x00e39c42, 0x00d77800, 0x009e5a00, 0x00754200, 0x00422600
+};
 
 static void dword_to_color( DWORD color, Color *out )
 {
@@ -348,16 +344,25 @@ static void dword_to_color( DWORD color, Color *out )
 
 static void get_accent_palette_color( DWORD offset, Color *out )
 {
-    DWORD palette[7];
-    DWORD ret = 0, len = sizeof(palette), type;
+    DWORD palette[8];   /* Windows' value has an eighth color, which is not one of UIColorType */
+    DWORD ret = default_accent_palette[offset], len = sizeof(palette), type = REG_NONE;
+    LSTATUS status;
     HKEY hkey;
 
     if (!RegCreateKeyW( HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent", &hkey ))
     {
-        if (RegQueryValueExW( hkey, L"AccentPalette", NULL, &type, (BYTE *)&palette, &len ) || type != REG_BINARY)
-            ret = initialize_accent_palette( hkey, offset );
-        else
-            ret = palette[offset];
+        BYTE *data = (BYTE *)palette;
+
+        status = RegQueryValueExW( hkey, L"AccentPalette", NULL, &type, data, &len );
+        if (status == ERROR_MORE_DATA && type == REG_BINARY && (data = malloc( len )))
+            status = RegQueryValueExW( hkey, L"AccentPalette", NULL, &type, data, &len );
+        if (!status && type == REG_BINARY && len >= sizeof(default_accent_palette))
+            memcpy( &ret, data + offset * sizeof(ret), sizeof(ret) );
+        /* the user's own value is never replaced, whatever its size */
+        else if (status == ERROR_FILE_NOT_FOUND || ((!status || status == ERROR_MORE_DATA) && type != REG_BINARY))
+            RegSetValueExW( hkey, L"AccentPalette", 0, REG_BINARY, (const BYTE *)default_accent_palette,
+                            sizeof(default_accent_palette) );
+        if (data != (BYTE *)palette) free( data );
         RegCloseKey( hkey );
     }
     dword_to_color( ret, out );
