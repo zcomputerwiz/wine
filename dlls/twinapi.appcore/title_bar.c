@@ -191,6 +191,8 @@ static LRESULT core_title_bar_hit_test( HWND hwnd, int x, int y )
         if (left) return HTLEFT;
         if (right) return HTRIGHT;
     }
+    GetClientRect( hwnd, &rect );
+    MapWindowPoints( hwnd, 0, (POINT *)&rect, 2 );
     if (y < rect.top + MulDiv( TITLE_BAR_HEIGHT, dpi, USER_DEFAULT_SCREEN_DPI )) return HTCAPTION;
     return HTCLIENT;
 }
@@ -225,7 +227,22 @@ static LRESULT CALLBACK core_title_bar_proc( HWND hwnd, UINT msg, WPARAM wp, LPA
     switch (msg)
     {
     case WM_NCCALCSIZE:
-        if (bar->extended && !IsIconic( hwnd )) return 0;   /* all of it is client area */
+        if (bar->extended && !IsIconic( hwnd ))
+        {
+            RECT *rect = (RECT *)lp;   /* the first of NCCALCSIZE_PARAMS too */
+            MONITORINFO info = { sizeof(info) };
+
+            /* All of it is client area. A shell compositor makes a maximized window larger than the work area by the sizing
+             * borders whatever WM_GETMINMAXINFO says: these stay outside. */
+            if (IsZoomed( hwnd ) && GetMonitorInfoW( MonitorFromRect( rect, MONITOR_DEFAULTTONEAREST ), &info ))
+            {
+                RECT outer = info.rcWork;
+
+                AdjustWindowRectExForDpi( &outer, WS_THICKFRAME | WS_BORDER, FALSE, 0, GetDpiForWindow( hwnd ) );
+                if (EqualRect( rect, &outer )) *rect = info.rcWork;
+            }
+            return 0;
+        }
         break;
     case WM_NCPAINT:
         if (bar->extended) return 0;
