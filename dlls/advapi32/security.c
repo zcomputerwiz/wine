@@ -1115,9 +1115,10 @@ LookupAccountSidW(
         }
     }
 
-    /* WineExplorer (docs/SID_TO_NAME.md): an account of the machine's accounts map is named by session 0's server
-     * before anything that answers with WINEUSERNAME (in session 0 that is the Unix user of the server, wexsys, not
-     * the account asked for). STATUS_NOT_SUPPORTED (a user's own server): the code below as before. */
+    /* WineExplorer (docs/SID_TO_NAME.md): an account of the machine's accounts map is named by the server
+     * before anything that answers with WINEUSERNAME (the Unix user of the server: wexsys in session 0, the user's own
+     * in a user's server, not the account asked for). STATUS_NOT_SUPPORTED (the server cannot read the map): the code
+     * below as before. */
     if (dm == NULL && wex_is_account_sid(sid)) {
         DWORD csize = MAX_COMPUTERNAME_LENGTH + 1;
         BOOL domain_account = FALSE;

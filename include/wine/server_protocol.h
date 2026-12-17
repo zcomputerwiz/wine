@@ -7164,8 +7164,8 @@ struct set_user_shared_data_version_reply
 
 
 /* WineExplorer (docs/SID_TO_NAME.md): the name of the account of the machine's account map with this SID, answered
-   by session 0's server only (the guard is session0_server, not access to the map); STATUS_NOT_SUPPORTED elsewhere, NONE_MAPPED for
-   a SID that is not an active account of the map */
+   by any server that can read the map; STATUS_NOT_SUPPORTED when it cannot, NONE_MAPPED for a SID that is not an
+   active account of the map */
 struct lookup_account_sid_request
 {
     struct request_header __header;
@@ -8271,6 +8271,6 @@ union generic_reply
     struct lookup_account_sid_reply lookup_account_sid_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1019
+#define SERVER_PROTOCOL_VERSION 1020
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
