@@ -47,6 +47,8 @@ static const char *progname, *client_test_name;
 static BOOL old_windows_version;
 
 static HANDLE stop_event, stop_wait_event;
+static LONG stop_calls;
+static DWORD stop_call_tick;
 static PROCESS_INFORMATION client_info;
 
 static void (WINAPI *pNDRSContextMarshall2)(RPC_BINDING_HANDLE, NDR_SCONTEXT, void*, NDR_RUNDOWN, void*, ULONG);
@@ -1160,6 +1162,8 @@ void __cdecl s_full_pointer_null_test(int *a, int *b)
 
 void __cdecl s_stop(void)
 {
+  InterlockedIncrement(&stop_calls);
+  stop_call_tick = GetTickCount();
   if (!stop_wait_event)
   {
     ok(RPC_S_OK == RpcMgmtStopServerListening(NULL), "RpcMgmtStopServerListening\n");
@@ -3279,6 +3283,86 @@ static void create_server_process(PROCESS_INFORMATION *info)
     ok(CloseHandle(ready_event), "CloseHandle\n");
 }
 
+/* B272: the server process of test_reconnect sometimes gives up waiting for the client's stop() call.  Nothing is
+ * printed unless that wait times out; then the listening state, the bindings, whether s_stop was ever entered, and
+ * the threads of the process go to the log, so the next failure explains itself.  Wine does not report thread wait
+ * states or start addresses there (every thread reads "initialized"): the thread count and ids are what it gives. */
+static const char *thread_state_name(DWORD state)
+{
+    static const char *const names[] = { "initialized", "ready", "running", "standby", "terminated", "waiting",
+                                         "transition", "deferred-ready", "gate-wait" };
+    return state < ARRAY_SIZE(names) ? names[state] : "unknown";
+}
+
+static void dump_server_threads(void)
+{
+    /* SystemProcessInformation record, offsets as in include/winternl.h (win32/win64) */
+    const BOOL w64 = sizeof(void *) == 8;
+    const unsigned int proc_pid = w64 ? 0x50 : 0x44, proc_threads = w64 ? 0x100 : 0xb8, thread_size = w64 ? 0x50 : 0x40;
+    const unsigned int thread_start = w64 ? 0x20 : 0x1c, thread_id = w64 ? 0x30 : 0x24;
+    const unsigned int thread_state = w64 ? 0x44 : 0x34, thread_wait = thread_state + 4;
+    LONG (WINAPI *pNtQuerySystemInformation)(ULONG, void *, ULONG, ULONG *);
+    ULONG size = 0x40000, len = 0;
+    BYTE *buf, *proc;
+    LONG status;
+
+    pNtQuerySystemInformation = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQuerySystemInformation");
+    if (!pNtQuerySystemInformation) { trace("B272: no NtQuerySystemInformation\n"); return; }
+
+    for (;;)
+    {
+        if (!(buf = malloc(size))) return;
+        status = pNtQuerySystemInformation(5 /* SystemProcessInformation */, buf, size, &len);
+        if (status != 0xc0000004 /* STATUS_INFO_LENGTH_MISMATCH */) break;
+        free(buf);
+        size = len + 0x4000;
+    }
+    if (status) { trace("B272: NtQuerySystemInformation failed %08lx\n", status); free(buf); return; }
+
+    for (proc = buf;; proc += *(ULONG *)proc)
+    {
+        if (*(HANDLE *)(proc + proc_pid) == ULongToHandle(GetCurrentProcessId()))
+        {
+            DWORD i, count = *(DWORD *)(proc + 4);
+            trace("B272: %lu threads in process %lu\n", count, GetCurrentProcessId());
+            for (i = 0; i < count; i++)
+            {
+                BYTE *t = proc + proc_threads + i * thread_size;
+                DWORD state = *(DWORD *)(t + thread_state);
+                trace("B272: thread %p start %p state %s wait reason %lu\n",
+                      *(HANDLE *)(t + thread_id), *(void **)(t + thread_start), thread_state_name(state),
+                      *(DWORD *)(t + thread_wait));
+            }
+            break;
+        }
+        if (!*(ULONG *)proc) break;
+    }
+    free(buf);
+}
+
+static void dump_server_state(void)
+{
+    RPC_BINDING_VECTOR *vector = NULL;
+    RPC_STATUS status;
+    ULONG i;
+
+    trace("B272: stop_event not set after 5000 ms in process %lu\n", GetCurrentProcessId());
+    trace("B272: RpcMgmtIsServerListening: %ld\n", RpcMgmtIsServerListening(NULL));
+    trace("B272: s_stop entered %ld times, last %lu ms ago\n", stop_calls,
+          stop_calls ? GetTickCount() - stop_call_tick : 0ul);
+    status = RpcServerInqBindings(&vector);
+    trace("B272: RpcServerInqBindings: %ld (%lu bindings)\n", status, status == RPC_S_OK ? vector->Count : 0ul);
+    for (i = 0; status == RPC_S_OK && i < vector->Count; i++)
+    {
+        unsigned char *str = NULL;
+        RPC_STATUS ret = RpcBindingToStringBindingA(vector->BindingH[i], &str);
+        trace("B272: binding %lu: %s (%ld)\n", i, ret == RPC_S_OK ? (char *)str : "?", ret);
+        if (str) RpcStringFreeA(&str);
+    }
+    if (status == RPC_S_OK) RpcBindingVectorFree(&vector);
+    dump_server_threads();
+}
+
 static void run_server(HANDLE ready_event)
 {
     static unsigned char np[] = "ncacn_np";
@@ -3304,6 +3388,7 @@ static void run_server(HANDLE ready_event)
 
     ret = WaitForSingleObject(stop_event, 5000);
     ok(WAIT_OBJECT_0 == ret, "WaitForSingleObject\n");
+    if (ret != WAIT_OBJECT_0) dump_server_state();
 
     status = RpcMgmtWaitServerListen();
     ok(status == RPC_S_OK, "RpcMgmtWaitServerListening failed with status %ld\n", status);
