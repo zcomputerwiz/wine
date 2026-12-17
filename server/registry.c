@@ -896,7 +896,8 @@ static int key_name_is( const struct key *key, const char *name )
 
 /* Is the key at or below one where Wine keeps secrets that Windows keeps in files for their owner: saved credentials
  * (advapi32, with the key they are encrypted with) and private keys (rsaenh, dssenh), in Software\Wine of any hive
- * below User? On Windows no user reads SYSTEM's. The rest of such a hive is as readable as on Windows. */
+ * below User, and of Machine (CRYPT_MACHINE_KEYSET; 32-bit programs' are below Wow6432Node)? On Windows no user reads
+ * SYSTEM's or an administrator's. The rest of such a hive is as readable as on Windows. */
 static int key_holds_secrets( struct key *key )
 {
     struct key *top[5] = { NULL }, *parent;  /* the five keys nearest to the root, the highest first */
@@ -910,9 +911,13 @@ static int key_holds_secrets( struct key *key )
         if (parent == root_key) break;
         key = parent;
     }
-    if (!top[4] || !key_name_is( top[0], "User" )) return FALSE;
-    return key_name_is( top[2], "Software" ) && key_name_is( top[3], "Wine" ) &&
-           (key_name_is( top[4], "Crypto" ) || key_name_is( top[4], "Credential Manager" ));
+    if (!top[3]) return FALSE;
+    i = key_name_is( top[0], "Machine" ) ? 1 : 2;
+    if (i == 2 && !key_name_is( top[0], "User" )) return FALSE;
+    if (!key_name_is( top[i++], "Software" )) return FALSE;
+    if (i == 2 && key_name_is( top[i], "Wow6432Node" )) i++;
+    if (!key_name_is( top[i++], "Wine" ) || i == ARRAY_SIZE(top) || !top[i]) return FALSE;
+    return key_name_is( top[i], "Crypto" ) || key_name_is( top[i], "Credential Manager" );
 }
 
 /* Keys under HKLM that win32u's prepare_devices rewrites on every GUI process start (the display device
