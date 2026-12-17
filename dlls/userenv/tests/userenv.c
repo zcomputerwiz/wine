@@ -257,6 +257,16 @@ static void test_profile_list_env(void)
     HANDLE htok;
     WCHAR *env;
     BOOL r;
+    DWORD disposition;
+    WCHAR profile_dir[MAX_PATH];
+
+    /* the profile list as a source of the profile path is what Windows does too, but this test rewrites a machine
+     * key that a real system's services read: Wine's lab machines only */
+    if (!GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "wine_get_version" ))
+    {
+        skip( "not on Wine\n" );
+        return;
+    }
 
     r = OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &htok );
     ok( r, "OpenProcessToken failed %lu\n", GetLastError() );
@@ -272,7 +282,7 @@ static void test_profile_list_env(void)
     wcscat( key_name, sidW );
     LocalFree( sidW );
 
-    ret = RegCreateKeyExW( HKEY_LOCAL_MACHINE, key_name, 0, NULL, 0, KEY_READ | KEY_WRITE, NULL, &pkey, NULL );
+    ret = RegCreateKeyExW( HKEY_LOCAL_MACHINE, key_name, 0, NULL, 0, KEY_READ | KEY_WRITE, NULL, &pkey, &disposition );
     if (ret)
     {
         skip( "cannot write the profile list (%lu)\n", ret );
@@ -306,11 +316,18 @@ static void test_profile_list_env(void)
         DestroyEnvironmentBlock( env );
     }
 
+    /* GetUserProfileDirectory finds the same entry */
+    len = ARRAY_SIZE(profile_dir);
+    r = GetUserProfileDirectoryW( htok, profile_dir, &len );
+    ok( r, "GetUserProfileDirectory failed %lu\n", GetLastError() );
+    if (r) ok( !wcscmp( profile_dir, path ), "got %s\n", wine_dbgstr_w( profile_dir ) );
+
     RegDeleteValueW( ekey, L"WINETEST_PROFILE_TEMP" );
     RegCloseKey( ekey );
     if (had_old) RegSetValueExW( pkey, L"ProfileImagePath", 0, old_type, (BYTE *)old_path, old_size );
     else RegDeleteValueW( pkey, L"ProfileImagePath" );
     RegCloseKey( pkey );
+    if (disposition == REG_CREATED_NEW_KEY) RegDeleteKeyW( HKEY_LOCAL_MACHINE, key_name );
     CloseHandle( htok );
 }
 
