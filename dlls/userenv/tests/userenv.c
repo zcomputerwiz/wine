@@ -244,6 +244,93 @@ static void test_create_env(void)
     }
 }
 
+static void test_profile_list_env(void)
+{
+    static const WCHAR path[] = L"C:\\winetest_userenv_profile";
+    static const WCHAR expand[] = L"%USERPROFILE%\\AppData\\Local\\Temp";
+    char *st, expected[200];
+    WCHAR *sidW, key_name[MAX_PATH], old_path[MAX_PATH];
+    HKEY pkey, ekey;
+    TOKEN_USER *user;
+    DWORD len, old_size, old_type, ret;
+    BOOL had_old = FALSE;
+    HANDLE htok;
+    WCHAR *env;
+    BOOL r;
+    DWORD disposition;
+    WCHAR profile_dir[MAX_PATH];
+
+    /* the profile list as a source of the profile path is what Windows does too, but this test rewrites a machine
+     * key that a real system's services read: Wine's lab machines only */
+    if (!GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "wine_get_version" ))
+    {
+        skip( "not on Wine\n" );
+        return;
+    }
+
+    r = OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &htok );
+    ok( r, "OpenProcessToken failed %lu\n", GetLastError() );
+    GetTokenInformation( htok, TokenUser, NULL, 0, &len );
+    user = HeapAlloc( GetProcessHeap(), 0, len );
+    r = GetTokenInformation( htok, TokenUser, user, len, &len );
+    ok( r, "GetTokenInformation failed %lu\n", GetLastError() );
+    r = ConvertSidToStringSidW( user->User.Sid, &sidW );
+    ok( r, "ConvertSidToStringSid failed %lu\n", GetLastError() );
+    HeapFree( GetProcessHeap(), 0, user );
+
+    wcscpy( key_name, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\" );
+    wcscat( key_name, sidW );
+    LocalFree( sidW );
+
+    ret = RegCreateKeyExW( HKEY_LOCAL_MACHINE, key_name, 0, NULL, 0, KEY_READ | KEY_WRITE, NULL, &pkey, &disposition );
+    if (ret)
+    {
+        skip( "cannot write the profile list (%lu)\n", ret );
+        CloseHandle( htok );
+        return;
+    }
+    old_size = sizeof(old_path);
+    had_old = !RegQueryValueExW( pkey, L"ProfileImagePath", NULL, &old_type, (BYTE *)old_path, &old_size );
+    ret = RegSetValueExW( pkey, L"ProfileImagePath", 0, REG_EXPAND_SZ, (const BYTE *)path, sizeof(path) );
+    ok( !ret, "RegSetValueEx failed %lu\n", ret );
+
+    ret = RegCreateKeyExW( HKEY_CURRENT_USER, L"Environment", 0, NULL, 0, KEY_WRITE, NULL, &ekey, NULL );
+    ok( !ret, "RegCreateKeyEx failed %lu\n", ret );
+    ret = RegSetValueExW( ekey, L"WINETEST_PROFILE_TEMP", 0, REG_EXPAND_SZ, (const BYTE *)expand, sizeof(expand) );
+    ok( !ret, "RegSetValueEx failed %lu\n", ret );
+
+    /* the profile path comes from the profile list entry of the token's SID, and the user's own expand strings use it */
+    r = CreateEnvironmentBlock( (void **)&env, htok, FALSE );
+    ok( r, "CreateEnvironmentBlock failed %lu\n", GetLastError() );
+    if (r)
+    {
+        /* USERPROFILE itself may be overridden by the user's Volatile Environment, the expand string is not */
+        strcpy( expected, "WINETEST_PROFILE_TEMP=C:\\winetest_userenv_profile\\AppData\\Local\\Temp" );
+        r = get_env( env, "WINETEST_PROFILE_TEMP", &st );
+        ok( r, "WINETEST_PROFILE_TEMP not set\n" );
+        if (r)
+        {
+            ok( !strcmp( st, expected ), "got %s\n", st );
+            HeapFree( GetProcessHeap(), 0, st );
+        }
+        DestroyEnvironmentBlock( env );
+    }
+
+    /* GetUserProfileDirectory finds the same entry */
+    len = ARRAY_SIZE(profile_dir);
+    r = GetUserProfileDirectoryW( htok, profile_dir, &len );
+    ok( r, "GetUserProfileDirectory failed %lu\n", GetLastError() );
+    if (r) ok( !wcscmp( profile_dir, path ), "got %s\n", wine_dbgstr_w( profile_dir ) );
+
+    RegDeleteValueW( ekey, L"WINETEST_PROFILE_TEMP" );
+    RegCloseKey( ekey );
+    if (had_old) RegSetValueExW( pkey, L"ProfileImagePath", 0, old_type, (BYTE *)old_path, old_size );
+    else RegDeleteValueW( pkey, L"ProfileImagePath" );
+    RegCloseKey( pkey );
+    if (disposition == REG_CREATED_NEW_KEY) RegDeleteKeyW( HKEY_LOCAL_MACHINE, key_name );
+    CloseHandle( htok );
+}
+
 static void test_get_profiles_dir(void)
 {
     static const char ProfileListA[] = "Software\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList";
@@ -958,6 +1045,7 @@ START_TEST(userenv)
     pIsWow64Process = (void*)GetProcAddress(GetModuleHandleA("kernel32.dll"), "IsWow64Process");
 
     test_create_env();
+    test_profile_list_env();
     test_get_profiles_dir();
     test_get_user_profile_dir();
     test_appcontainer_sid();
