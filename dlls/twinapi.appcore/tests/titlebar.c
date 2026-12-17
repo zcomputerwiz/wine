@@ -316,6 +316,46 @@ static void test_full_screen_from( IApplicationView3 *view, BOOL extended )
     ok( hr == S_OK, "got hr %#lx.\n", hr );
 }
 
+/* minimized and restored in full screen mode; then left while minimized */
+static void test_full_screen_minimized( IApplicationView3 *view )
+{
+    DWORD style = GetWindowLongW( core_hwnd, GWL_STYLE );
+    WINDOWPLACEMENT old = { sizeof(old) }, new = { sizeof(new) };
+    RECT before, after;
+    boolean success;
+    HRESULT hr;
+
+    GetWindowRect( core_hwnd, &before );
+    GetWindowPlacement( core_hwnd, &old );
+    hr = IApplicationView3_TryEnterFullScreenMode( view, &success );
+    ok( hr == S_OK && success, "got hr %#lx, success %d.\n", hr, success );
+    flush_events();
+    ShowWindow( core_hwnd, SW_MINIMIZE );
+    flush_events();
+    ok( IsIconic( core_hwnd ), "not minimized.\n" );
+    ShowWindow( core_hwnd, SW_RESTORE );
+    flush_events();
+    ok( !IsIconic( core_hwnd ), "still minimized.\n" );
+    check_full( view, TRUE, TRUE, FALSE );
+
+    ShowWindow( core_hwnd, SW_MINIMIZE );
+    flush_events();
+    hr = IApplicationView3_ExitFullScreenMode( view );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    flush_events();
+    ok( IsIconic( core_hwnd ), "not minimized.\n" );
+    ShowWindow( core_hwnd, SW_RESTORE );
+    flush_events();
+    check_full( view, FALSE, FALSE, TRUE );
+    GetWindowRect( core_hwnd, &after );
+    GetWindowPlacement( core_hwnd, &new );
+    ok( EqualRect( &before, &after ), "got window %s, expected %s.\n", wine_dbgstr_rect( &after ), wine_dbgstr_rect( &before ) );
+    ok( EqualRect( &old.rcNormalPosition, &new.rcNormalPosition ), "got normal position %s, expected %s.\n",
+        wine_dbgstr_rect( &new.rcNormalPosition ), wine_dbgstr_rect( &old.rcNormalPosition ) );
+    ok( GetWindowLongW( core_hwnd, GWL_STYLE ) == style, "got style %#lx, expected %#lx.\n",
+        GetWindowLongW( core_hwnd, GWL_STYLE ), style );
+}
+
 static void test_full_screen(void)
 {
     static const WCHAR name[] = L"Windows.UI.ViewManagement.ApplicationView";
@@ -342,6 +382,8 @@ static void test_full_screen(void)
     winetest_push_context( "standard" );
     test_full_screen_from( view3, FALSE );
     check_frame( TRUE );
+    test_full_screen_minimized( view3 );
+    check_frame( TRUE );
     winetest_pop_context();
 
     put_extend( TRUE );
@@ -349,15 +391,26 @@ static void test_full_screen(void)
     winetest_push_context( "extended" );
     test_full_screen_from( view3, TRUE );
     check_frame( FALSE );
+    test_full_screen_minimized( view3 );
+    check_frame( FALSE );
     winetest_pop_context();
 
     ShowWindow( core_hwnd, SW_MAXIMIZE );
     flush_events();
     winetest_push_context( "maximized" );
     test_full_screen_from( view3, TRUE );
+    test_full_screen_minimized( view3 );
     winetest_pop_context();
     ShowWindow( core_hwnd, SW_RESTORE );
     put_extend( FALSE );
+    flush_events();
+    ShowWindow( core_hwnd, SW_MAXIMIZE );
+    flush_events();
+    winetest_push_context( "maximized standard" );
+    test_full_screen_from( view3, FALSE );
+    test_full_screen_minimized( view3 );
+    winetest_pop_context();
+    ShowWindow( core_hwnd, SW_RESTORE );
     flush_events();
     check_frame( TRUE );
     IApplicationView3_Release( view3 );
