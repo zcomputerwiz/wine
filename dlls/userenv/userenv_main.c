@@ -246,7 +246,7 @@ BOOL WINAPI CreateEnvironmentBlock( LPVOID* lpEnvironment,
     HKEY hkey, hsubkey;
     HANDLE tok = hToken;
     HANDLE eff_to_close = NULL;
-    BOOL is_managed = FALSE;
+    BOOL is_managed = FALSE, have_profile = FALSE;
 
     TRACE("%p %p %d\n", lpEnvironment, hToken, bInherit );
 
@@ -402,6 +402,27 @@ BOOL WINAPI CreateEnvironmentBlock( LPVOID* lpEnvironment,
             return FALSE;
         }
 
+        /* As on Windows, the profile of a token is where HKLM\...\ProfileList\<sid>\ProfileImagePath says: a process
+         * that cannot name the account (a service building the block of another user's token) still finds it, and
+         * the user's own Environment values (TEMP is %USERPROFILE%\AppData\Local\Temp) expand against it. */
+        {
+            WCHAR key_name[MAX_PATH], image[MAX_PATH];
+            HKEY pkey;
+
+            lstrcpyW( key_name, profile_keyW );
+            lstrcatW( key_name, L"\\" );
+            lstrcatW( key_name, sidW );
+            if (!RegOpenKeyExW( HKEY_LOCAL_MACHINE, key_name, 0, KEY_READ, &pkey ))
+            {
+                if (get_reg_value( env, pkey, L"ProfileImagePath", image, sizeof(image) ) && image[0])
+                {
+                    set_env_var( &env, L"USERPROFILE", image );
+                    have_profile = TRUE;
+                }
+                RegCloseKey( pkey );
+            }
+        }
+
         size = ARRAY_SIZE(username);
         if (LookupAccountSidW(NULL, token_user->User.Sid, username, &size, domain, &domain_size, &use))
         {
@@ -459,7 +480,7 @@ BOOL WINAPI CreateEnvironmentBlock( LPVOID* lpEnvironment,
                 set_env_var(&env, L"TMP", sub);
             }
 #endif
-            else if (profiles_dir[0])
+            else if (!have_profile && profiles_dir[0])
             {
                 wcscpy(buf, profiles_dir);
                 wcscat(buf, username);
