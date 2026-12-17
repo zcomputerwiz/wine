@@ -1984,13 +1984,16 @@ DECL_HANDLER(relay_registry_notification)
  * written to user.reg, since its account cannot write in the user's home. */
 static struct session0_socket *hive_link;
 static int hive_kept_here;  /* user.reg could not be given to session 0 */
+static int hive_given;      /* session 0 has had the hive: the copy here is old from then on, for this server's life */
 
 static void hive_link_event( struct fd *fd, int event );
 static const struct fd_ops hive_link_fd_ops = { .poll_event = hive_link_event };
 
-int session0_user_hive_remote(void)
+/* not hive_link: that is gone at the server's exit and when session 0 goes away, and the old copy must not be saved over
+ * what session 0 sent then either */
+int session0_user_hive_given(void)
 {
-    return hive_link != NULL;
+    return hive_given;
 }
 
 #define USER_HIVE_TMP "user.reg.wex-session0"
@@ -2151,13 +2154,22 @@ static int ensure_user_hive( struct token *token )
     if (hive_link) return 1;
     if (hive_kept_here) return 0;
     if (!equal_sid( token_get_user_sid( token ), security_server_user_sid() )) return 0;  /* SYSTEM, services */
+    /* what was changed here before the first hand-over goes with the file; when it cannot be written the hive is not
+     * given, and the next request tries again */
+    if (!hive_given && !session0_save_own_user_hive())
+    {
+        fprintf( stderr, "wineserver: user.reg is not given to session 0: the changes made here could not be saved\n" );
+        return 0;
+    }
     size = token_describe( token, NULL, 0 );
     if (size > WEX_SESSION0_MAX_MSG - sizeof(struct wex_session0_request) || !(desc = malloc( size ))) return 0;
     token_describe( token, desc, size );
     hive = user_hive_snapshot( &readable );  /* none: a new hive */
     if (hive == -1 && !readable)
     {
-        hive_kept_here = 1;  /* this server keeps the hive for its life */
+        /* this server keeps the hive for its life; not once session 0 has had it (the copy here is old and never
+         * saved): the next request tries again */
+        if (!hive_given) hive_kept_here = 1;
         goto done;
     }
 
@@ -2176,6 +2188,7 @@ static int ensure_user_hive( struct token *token )
     }
     sock = -1;
     hive_link = link;
+    hive_given = 1;
     set_fd_events( link->fd, POLLIN );
     ok = 1;
 

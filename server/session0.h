@@ -68,8 +68,10 @@ extern void session0_unload_user_hive( void *agent, int save );
 extern int session0_send_hive( void *agent, int fd );
 /* the agent wrote (ok) or failed to write the hive it was sent last; a failure makes it dirty again */
 extern void session0_user_hive_saved( void *agent, int ok );
-/* T4a, a user's server: its user hive is held by session 0 (its own copy is not saved); flush it at exit */
-extern int session0_user_hive_remote(void);
+/* T4a, a user's server: session 0 has had its user hive (its own copy is never saved again); save that copy before the
+ * first hand-over (registry.c; 0 when it could not be written); flush the hive at exit */
+extern int session0_user_hive_given(void);
+extern int session0_save_own_user_hive(void);
 extern void session0_client_exit(void);
 
 /* T5.2, a user's server (session0.c): a stream socket bridged to the named pipe of session 0 for the token, or

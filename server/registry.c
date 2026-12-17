@@ -3405,9 +3405,23 @@ static int save_branch( struct save_branch_info *info )
     }
     /* development mode: session 0 (of the server's own account) holds the prefix's machine hives too */
     if (session0_client && (info == &save_branch_info[0] || info == &save_branch_info[1])) return 1;
-    /* T4a: the user's hive once session 0 holds it; session 0 sends it back to be written */
-    if (session0_user_hive_remote() && info == &save_branch_info[2]) return 1;
+    /* T4a: the user's hive once session 0 has had it; only what session 0 sends back is written. The copy here is the
+     * one of the server's start: saved, it would undo the session's changes */
+    if (session0_user_hive_given() && info == &save_branch_info[2]) return 1;
     return do_save_branch( info );
+}
+
+/* T4a, a user's server: write the changes made to the user's hive here before session 0 gets user.reg; 1 when there
+ * are none or they are written */
+int session0_save_own_user_hive(void)
+{
+    int ret;
+
+    if (save_branch_count <= 2) return 1;
+    if (fchdir( config_dir_fd ) == -1) return 0;
+    ret = save_branch( &save_branch_info[2] );
+    if (fchdir( server_dir_fd ) == -1) fatal_error( "chdir to server dir: %s\n", strerror( errno ));
+    return ret;
 }
 
 /* periodic saving of the registry */
