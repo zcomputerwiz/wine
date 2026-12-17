@@ -1052,8 +1052,8 @@ static BOOL wex_is_account_sid( PSID sid )
 }
 
 /* STATUS_SUCCESS with the name in account (at most UNLEN characters) and, for a domain account, *domain_account TRUE;
- * STATUS_NONE_MAPPED when session 0's server has no such active account; STATUS_NOT_SUPPORTED when this server cannot
- * answer (a user's own server) or ntdll has no such export */
+ * STATUS_NONE_MAPPED when the server read the map and has no such active account; STATUS_NOT_SUPPORTED when it
+ * cannot read the map (no launcher, no accounts) or ntdll has no such export */
 static NTSTATUS wex_lookup_account_sid( PSID sid, WCHAR *account, BOOL *domain_account )
 {
     static NTSTATUS (WINAPI *lookup)( PSID, WCHAR *, ULONG *, ULONG * );
