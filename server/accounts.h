@@ -50,6 +50,9 @@ enum wex_account_status lookup_account( const char *name, uid_t uid, uint64_t ne
 
 /* System tier T4-0: the mapped SID (subauthorities after S-1-5) of the local account with this uid */
 int accounts_own_sid( uid_t uid, unsigned int subauth[5] );
+/* docs/SID_TO_NAME.md: the account name of an active account of the map by SID subauthorities (after S-1-5);
+ * name is without the domain, *domain says a domain account. 1 when found */
+int accounts_name_of_sid( const unsigned int subauth[5], char *name, size_t size, int *domain );
 /* WO 2 (docs/DOMAIN_LOGON.md): the user's SID, and its recorded domain groups (RIDs), when it is a domain account */
 int accounts_own_domain( uid_t uid, unsigned int subauth[5], uint32_t *rids, unsigned int max, unsigned int *count );
 

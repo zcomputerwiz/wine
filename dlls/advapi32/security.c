@@ -1042,6 +1042,25 @@ static BOOL wex_domain_of_sid( PSID sid, WCHAR *flat, DWORD chars )
     return ret;
 }
 
+/* WineExplorer (docs/SID_TO_NAME.md): the name of any account of the machine's accounts map, from session 0's server
+ * (ntdll's private NtLookupWexAccountSid). TRUE with the name in account (at most UNLEN characters) and, for a domain
+ * account, *domain_account TRUE */
+static BOOL wex_lookup_account_sid( PSID sid, WCHAR *account, BOOL *domain_account )
+{
+    static NTSTATUS (WINAPI *lookup)( PSID, WCHAR *, ULONG *, ULONG * );
+    ULONG size = UNLEN * sizeof(WCHAR), domain = 0;
+
+    if (!lookup)
+    {
+        HMODULE ntdll = GetModuleHandleW( L"ntdll.dll" );
+        if (!ntdll || !(lookup = (void *)GetProcAddress( ntdll, "NtLookupWexAccountSid" ))) return FALSE;
+    }
+    if (!IsValidSid( sid ) || lookup( sid, account, &size, &domain )) return FALSE;
+    account[size / sizeof(WCHAR)] = 0;
+    *domain_account = domain != 0;
+    return account[0] != 0;
+}
+
 BOOL WINAPI
 LookupAccountSidW(
 	IN LPCWSTR system,
@@ -1218,6 +1237,25 @@ LookupAccountSidW(
                 }
             }
             CloseHandle(token);
+        }
+    }
+
+    /* any other account of the machine's accounts map: session 0's server names it (a SYSTEM process in session 0
+     * naming the user it acts for); an unmapped SID, a deleted account and a user's own server give no name */
+    if (dm == NULL) {
+        DWORD size = MAX_COMPUTERNAME_LENGTH + 1;
+        BOOL domain_account;
+
+        free(computer_name);
+        computer_name = malloc(size * sizeof(WCHAR));
+        free(account_name);
+        account_name = malloc((UNLEN + 1) * sizeof(WCHAR));
+        if (computer_name && account_name && GetComputerNameW(computer_name, &size) &&
+            wex_lookup_account_sid(sid, account_name, &domain_account)) {
+            ac = account_name;
+            dm = computer_name;
+            use = SidTypeUser;
+            if (domain_account) wex_domain_of_sid( sid, computer_name, MAX_COMPUTERNAME_LENGTH + 1 );
         }
     }
 

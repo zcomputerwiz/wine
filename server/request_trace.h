@@ -4128,6 +4128,17 @@ static void dump_set_user_shared_data_version_request( const struct set_user_sha
     fprintf( stderr, ", suite_mask=%08x", req->suite_mask );
 }
 
+static void dump_lookup_account_sid_request( const struct lookup_account_sid_request *req )
+{
+    dump_varargs_sid( " sid=", cur_size );
+}
+
+static void dump_lookup_account_sid_reply( const struct lookup_account_sid_reply *req )
+{
+    fprintf( stderr, " domain=%08x", req->domain );
+    dump_varargs_unicode_str( ", name=", cur_size );
+}
+
 typedef void (*dump_func)( const void *req );
 
 static const dump_func req_dumpers[REQ_NB_REQUESTS] =
@@ -4489,6 +4500,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_get_elevation_policy_request,
     (dump_func)dump_set_user_shared_data_request,
     (dump_func)dump_set_user_shared_data_version_request,
+    (dump_func)dump_lookup_account_sid_request,
 };
 
 static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
@@ -4850,6 +4862,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_get_elevation_policy_reply,
     NULL,
     NULL,
+    (dump_func)dump_lookup_account_sid_reply,
 };
 
 static const char * const req_names[REQ_NB_REQUESTS] =
@@ -5211,6 +5224,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "get_elevation_policy",
     "set_user_shared_data",
     "set_user_shared_data_version",
+    "lookup_account_sid",
 };
 
 static const struct
@@ -5228,6 +5242,7 @@ static const struct
     { "ALREADY_COMMITTED",           STATUS_ALREADY_COMMITTED },
     { "BAD_DEVICE_TYPE",             STATUS_BAD_DEVICE_TYPE },
     { "BAD_IMPERSONATION_LEVEL",     STATUS_BAD_IMPERSONATION_LEVEL },
+    { "BAD_INHERITANCE_ACL",         STATUS_BAD_INHERITANCE_ACL },
     { "BAD_TOKEN_TYPE",              STATUS_BAD_TOKEN_TYPE },
     { "BUFFER_OVERFLOW",             STATUS_BUFFER_OVERFLOW },
     { "BUFFER_TOO_SMALL",            STATUS_BUFFER_TOO_SMALL },
@@ -5319,6 +5334,7 @@ static const struct
     { "NAME_TOO_LONG",               STATUS_NAME_TOO_LONG },
     { "NETWORK_BUSY",                STATUS_NETWORK_BUSY },
     { "NETWORK_UNREACHABLE",         STATUS_NETWORK_UNREACHABLE },
+    { "NONE_MAPPED",                 STATUS_NONE_MAPPED },
     { "NOT_ALL_ASSIGNED",            STATUS_NOT_ALL_ASSIGNED },
     { "NOT_A_DIRECTORY",             STATUS_NOT_A_DIRECTORY },
     { "NOT_A_REPARSE_POINT",         STATUS_NOT_A_REPARSE_POINT },

@@ -821,6 +821,47 @@ done:
     sysrun_drop( raised );
     return found;
 }
+/* The name of the active account of the map with this SID (subauthorities after S-1-5), for LookupAccountSid in a
+ * process that is not the account's own (docs/SID_TO_NAME.md). A tombstone and an unmapped SID are not found.
+ * name gets the account name without a domain; *domain is 1 for a domain account. 1 when found. */
+int accounts_name_of_sid( const unsigned int subauth[5], char *name, size_t size, int *domain )
+{
+    struct account_map *map = NULL;
+    struct account_policy policy;
+    enum wex_account_status status;
+    char *buf = NULL;
+    size_t length;
+    unsigned int i;
+    int dir, found = 0, raised = sysrun_raise();
+
+    if (subauth[0] != 21) return 0;
+    if ((dir = protected_directory( account_directory, &status )) == -1) goto done;
+    if (read_policy( dir, &policy ) || read_protected( dir, "accounts.map", policy.system_gid, &buf, &length ))
+        goto done;
+    if (!(map = malloc( sizeof(*map) )) || parse_map( buf, map )) goto done;
+    for (i = 0; i < map->count; i++)
+    {
+        const struct account_record *r = &map->records[i];
+        const char *n = r->name;
+
+        if (!r->active || r->rid != subauth[4] || r->sid[0] != subauth[1] || r->sid[1] != subauth[2] ||
+            r->sid[2] != subauth[3]) continue;
+        if (r->domain && (n = strchr( n, '\\' ))) n++;
+        else if (r->domain) break;
+        if (strlen( n ) >= size) break;
+        strcpy( name, n );
+        *domain = r->domain;
+        found = 1;
+        break;
+    }
+done:
+    free( map );
+    free( buf );
+    if (dir != -1) close( dir );
+    sysrun_drop( raised );
+    return found;
+}
+
 #endif
 
 #ifdef WEX_E1S6_TRANSPORT_TEST
