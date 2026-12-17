@@ -4972,8 +4972,8 @@ struct fd_desc
 
 
 /* WineExplorer (docs/SID_TO_NAME.md): the name of the account of the machine's account map with this SID, answered
-   by session 0's server only (the guard is session0_server, not access to the map); STATUS_NOT_SUPPORTED elsewhere, NONE_MAPPED for
-   a SID that is not an active account of the map */
+   by any server that can read the map; STATUS_NOT_SUPPORTED when it cannot, NONE_MAPPED for a SID that is not an
+   active account of the map */
 @REQ(lookup_account_sid)
     VARARG(sid,sid);              /* the account's SID */
 @REPLY
