@@ -788,12 +788,22 @@ static unsigned long long monotonic_ms(void);
 
 /* BXSRV-18: how long, in ms, a server may stay unlinked while session 0 answers its relinks without linking it. Past
  * that the session ends as on a policy mismatch: session 0 is back, so the server would otherwise go on serving
- * under a policy session 0 may no longer have, backing off for ever. A session 0 that is not there (no socket, or no
- * answer) does not count: its return is watched, and the mismatch check runs at the link. */
+ * under a policy session 0 may no longer have, backing off for ever. A try that does not link has one of three
+ * outcomes (registration_outcome):
+ * - session 0 is absent (no socket, or nobody serves it): the bound is cleared; the backoff and the watch of the
+ *   socket directory apply, and the mismatch check runs at the link. A session 0 that crashes in a loop is absent
+ *   between its runs and so clears the bound each time; that is accepted (it is not a session 0 that is back);
+ * - session 0 answered without a link (a refused id, or another answer): the first such answer starts the bound, and
+ *   one past it ends the session;
+ * - connected, but no usable answer (a timeout, the link closed, or session 0 busy: STATUS_INSUFFICIENT_RESOURCES,
+ *   which it answers for too many pending links or sessions, as at a restart when every server relinks at once): the
+ *   bound is left as it is; the next try is not later than its end, but such a try never ends the session.
+ * Only a link, or session 0 being gone, clears the bound. */
 #define SESSION0_RELINK_BOUND 60000
 
-static int registration_answered;  /* the last registration got an answer from session 0, linked or not */
-static unsigned long long relink_refused_since;  /* monotonic ms of the first answered relink that did not link */
+enum registration_outcome { REG_ABSENT, REG_REFUSED, REG_NO_ANSWER };
+static enum registration_outcome registration_outcome;  /* of the last registration that did not link */
+static unsigned long long relink_refused_since;  /* monotonic ms of the first refusal since the bound was cleared */
 
 /* B84, B115: this server took session 0's elevation policy at its registration (and keeps it for its life) */
 static int policy_from_session0;
@@ -838,15 +848,15 @@ static void relink( void *private )
         return;
     }
     next = relink_delay < 30 ? relink_delay * 2 : 60;
-    if (!registration_answered) relink_refused_since = 0;  /* session 0 is not there: the backoff alone */
-    else
+    if (registration_outcome == REG_ABSENT) relink_refused_since = 0;  /* session 0 is gone: the backoff alone */
+    else if (registration_outcome == REG_REFUSED || relink_refused_since)
     {
-        /* BXSRV-18: session 0 is there and does not link this server (it refused the id, or answered something
-         * else): bounded, and the last try falls on the bound */
+        /* BXSRV-18: session 0 is there and does not link this server: bounded, and the last try falls on the bound;
+         * only a refusal ends the session */
         unsigned long long now = monotonic_ms(), left;
 
         if (!relink_refused_since) relink_refused_since = now;
-        if (now - relink_refused_since >= SESSION0_RELINK_BOUND)
+        if (registration_outcome == REG_REFUSED && now - relink_refused_since >= SESSION0_RELINK_BOUND)
         {
             fprintf( stderr, "wineserver: session 0 has answered without linking this session for %llu s; the "
                      "session ends\n", (now - relink_refused_since) / 1000 );
@@ -854,7 +864,9 @@ static void relink( void *private )
             shutdown_master_socket();
             return;
         }
-        left = (SESSION0_RELINK_BOUND - (now - relink_refused_since) + 999) / 1000;
+        /* past the bound (a try without an answer): the next try soon, a second as the shortest delay */
+        left = now - relink_refused_since >= SESSION0_RELINK_BOUND ? 1 :
+               (SESSION0_RELINK_BOUND - (now - relink_refused_since) + 999) / 1000;
         if (next > left) next = left;
     }
     schedule_relink( next );
@@ -1049,10 +1061,12 @@ static int request_session_id( unsigned int wanted )
     unsigned int enforced;
     int sock, ret;
 
-    registration_unanswered = registration_answered = 0;
+    registration_unanswered = 0;
+    registration_outcome = REG_NO_ANSWER;
     if ((sock = connect_session0( 0 )) == -1)
     {
         registration_unanswered = session0_absent( errno );
+        if (registration_unanswered) registration_outcome = REG_ABSENT;
         return 0;
     }
     pfd.fd = sock;
@@ -1069,7 +1083,12 @@ static int request_session_id( unsigned int wanted )
             ret = recv( sock, &answer, sizeof(answer), MSG_DONTWAIT );
         if (ret <= 0) registration_unanswered = 1;  /* session 0 ended before it answered */
     }
-    if (ret == sizeof(answer) && answer.magic == WEX_SESSION0_MAGIC) registration_answered = 1;
+    /* BXSRV-18: an answer that gives no id is a refusal, except "busy" (too many pending links or sessions), which is
+     * no answer, as for the id blocks (BLOCK_NO_ANSWER) */
+    if (ret == sizeof(answer) && answer.magic == WEX_SESSION0_MAGIC &&
+        answer.status != STATUS_INSUFFICIENT_RESOURCES &&
+        (answer.status || !answer.value || (wanted && answer.value != wanted)))
+        registration_outcome = REG_REFUSED;
     if (ret == sizeof(answer) && answer.magic == WEX_SESSION0_MAGIC &&
         !answer.status && answer.value && (!wanted || answer.value == wanted))
     {
