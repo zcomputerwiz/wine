@@ -672,6 +672,47 @@ static void notify_service_ready(void)
     unsetenv( "NOTIFY_SOCKET" );
 }
 
+/* BXSRV-18 (1): the elevation switch is a boot setting, as EnableLUA is: a change takes a restart. Session 0 records
+ * the value it fixed in session0.elevation ("0" or "1", mode 0644, in its directory next to session0.ids) before it
+ * tells systemd it is ready, so that root's step after it (wex-session0-switch, run by wex-session0-services.service)
+ * reads this run's value: when it differs from the one root applied last, root ends the sessions whose servers are
+ * older than this session 0 (they took the old value; session 0 cannot signal other accounts' processes). The users'
+ * servers that relink end by themselves as well (B84): root's step covers those that do not link again. A change
+ * from the previous session 0's record is said here. */
+void session0_switch_fixed( int enforced )
+{
+    static const char name[] = "session0.elevation", tmp[] = "session0.elevation.tmp";
+    char buf[4], value = enforced ? '1' : '0';
+    ssize_t n = -1;
+    int fd, ok = 0;
+
+    if (!session0_server) return;
+    if ((fd = openat( config_dir_fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC )) != -1)
+    {
+        n = read( fd, buf, sizeof(buf) );
+        close( fd );
+    }
+    if (n >= 1 && (buf[0] == '0' || buf[0] == '1') && buf[0] != value)
+        fprintf( stderr, "session0: the elevation switch is %s since the previous session 0 (it was %s): the sessions "
+                 "that ran under it end\n", enforced ? "on" : "off", buf[0] == '1' ? "on" : "off" );
+    buf[0] = value;
+    buf[1] = '\n';
+    if ((fd = openat( config_dir_fd, tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644 )) != -1)
+    {
+        ok = write( fd, buf, 2 ) == 2 && !fchmod( fd, 0644 ) && !fsync( fd );
+        close( fd );
+        ok = ok && !renameat( config_dir_fd, tmp, config_dir_fd, name );
+        if (!ok) unlinkat( config_dir_fd, tmp, 0 );
+    }
+    if (!ok)
+    {
+        /* root's step then finds no record of this run and ends nothing; the relinks' own check still applies */
+        fprintf( stderr, "session0: cannot record the elevation switch in %s: %s\n", name, strerror( errno ));
+        unlinkat( config_dir_fd, name, 0 );
+    }
+    notify_service_ready();
+}
+
 static void init_listener(void)
 {
     struct sockaddr_un addr;
@@ -725,7 +766,7 @@ static void init_listener(void)
         fatal_error( "--session0: no listener object\n" );
     set_fd_events( listener->fd, POLLIN );  /* the listener keeps its reference for the life of the server */
     master_socket_timeout = TIMEOUT_INFINITE;  /* session 0 runs until it is stopped */
-    notify_service_ready();
+    /* ready only once the registry is loaded and the elevation switch is fixed (session0_switch_fixed) */
 }
 
 /* T6.2, a user's server: who must serve session 0's socket. With the configuration, session 0's account and
