@@ -797,7 +797,8 @@ static unsigned long long monotonic_ms(void);
  *   one past it ends the session;
  * - connected, but no usable answer (a timeout, the link closed, or session 0 busy: STATUS_INSUFFICIENT_RESOURCES,
  *   which it answers for too many pending links or sessions, as at a restart when every server relinks at once): the
- *   bound is left as it is; the next try is not later than its end, but such a try never ends the session.
+ *   bound is left as it is; before its end the next try is not later than the end, past it the ordinary backoff
+ *   applies; such a try never ends the session.
  * Only a link, or session 0 being gone, clears the bound. */
 #define SESSION0_RELINK_BOUND 60000
 
@@ -864,10 +865,15 @@ static void relink( void *private )
             shutdown_master_socket();
             return;
         }
-        /* past the bound (a try without an answer): the next try soon, a second as the shortest delay */
-        left = now - relink_refused_since >= SESSION0_RELINK_BOUND ? 1 :
-               (SESSION0_RELINK_BOUND - (now - relink_refused_since) + 999) / 1000;
-        if (next > left) next = left;
+        /* before the bound's end the next try falls on it at the latest; past it (tries without an answer) the
+         * ordinary backoff goes on, doubling from the last delay up to a minute: each try blocks this server for up to
+         * 2 s, and a busy session 0 gets no try a second from every server. A refusal then ends the session at the
+         * next answered try. */
+        if (now - relink_refused_since < SESSION0_RELINK_BOUND)
+        {
+            left = (SESSION0_RELINK_BOUND - (now - relink_refused_since) + 999) / 1000;
+            if (next > left) next = left;
+        }
     }
     schedule_relink( next );
 }
