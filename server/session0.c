@@ -720,7 +720,8 @@ void session0_switch_fixed( int enforced )
     if (!ok)
     {
         /* root's step then finds no record of this run and ends nothing; the relinks' own check still applies */
-        fprintf( stderr, "session0: cannot record the elevation switch in %s: %s\n", name, strerror( errno ));
+        fprintf( stderr, "session0: cannot record the elevation switch in %s: %s\n", name,
+                 start ? strerror( errno ) : "no start time of its own" );
         unlinkat( config_dir_fd, name, 0 );
     }
     notify_service_ready();
