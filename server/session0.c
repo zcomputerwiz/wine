@@ -784,6 +784,16 @@ static unsigned int relink_delay;  /* seconds, doubled after each failed try up 
 
 static int request_session_id( unsigned int wanted );
 static void schedule_relink( unsigned int delay );
+static unsigned long long monotonic_ms(void);
+
+/* BXSRV-18: how long, in ms, a server may stay unlinked while session 0 answers its relinks without linking it. Past
+ * that the session ends as on a policy mismatch: session 0 is back, so the server would otherwise go on serving
+ * under a policy session 0 may no longer have, backing off for ever. A session 0 that is not there (no socket, or no
+ * answer) does not count: its return is watched, and the mismatch check runs at the link. */
+#define SESSION0_RELINK_BOUND 60000
+
+static int registration_answered;  /* the last registration got an answer from session 0, linked or not */
+static unsigned long long relink_refused_since;  /* monotonic ms of the first answered relink that did not link */
 
 /* B84, B115: this server took session 0's elevation policy at its registration (and keeps it for its life) */
 static int policy_from_session0;
@@ -795,6 +805,7 @@ static int lab_relink_held;  /* the lab keeps the link down (past the owner's bo
 
 static void relink( void *private )
 {
+    unsigned int next;
     int linked;
 
     relink_timeout = NULL;
@@ -819,13 +830,34 @@ static void relink( void *private )
 
         fprintf( stderr, "wineserver: linked to session 0 again as session %u\n", default_session_id );
         relink_delay = 0;
+        relink_refused_since = 0;
         /* R6: the blocks of ids this server holds are its own again in session 0's table */
         for (i = 0; (block = ptid_block( i )); i++)
             if (session0_new_id_block( block ) != block)
                 fprintf( stderr, "wineserver: session 0 did not give back the id block %u\n", block );
         return;
     }
-    schedule_relink( relink_delay < 30 ? relink_delay * 2 : 60 );
+    next = relink_delay < 30 ? relink_delay * 2 : 60;
+    if (!registration_answered) relink_refused_since = 0;  /* session 0 is not there: the backoff alone */
+    else
+    {
+        /* BXSRV-18: session 0 is there and does not link this server (it refused the id, or answered something
+         * else): bounded, and the last try falls on the bound */
+        unsigned long long now = monotonic_ms(), left;
+
+        if (!relink_refused_since) relink_refused_since = now;
+        if (now - relink_refused_since >= SESSION0_RELINK_BOUND)
+        {
+            fprintf( stderr, "wineserver: session 0 has answered without linking this session for %llu s; the "
+                     "session ends\n", (now - relink_refused_since) / 1000 );
+            session_ending = 1;
+            shutdown_master_socket();
+            return;
+        }
+        left = (SESSION0_RELINK_BOUND - (now - relink_refused_since) + 999) / 1000;
+        if (next > left) next = left;
+    }
+    schedule_relink( next );
 }
 
 static void schedule_relink( unsigned int delay )
@@ -1017,7 +1049,7 @@ static int request_session_id( unsigned int wanted )
     unsigned int enforced;
     int sock, ret;
 
-    registration_unanswered = 0;
+    registration_unanswered = registration_answered = 0;
     if ((sock = connect_session0( 0 )) == -1)
     {
         registration_unanswered = session0_absent( errno );
@@ -1037,6 +1069,7 @@ static int request_session_id( unsigned int wanted )
             ret = recv( sock, &answer, sizeof(answer), MSG_DONTWAIT );
         if (ret <= 0) registration_unanswered = 1;  /* session 0 ended before it answered */
     }
+    if (ret == sizeof(answer) && answer.magic == WEX_SESSION0_MAGIC) registration_answered = 1;
     if (ret == sizeof(answer) && answer.magic == WEX_SESSION0_MAGIC &&
         !answer.status && answer.value && (!wanted || answer.value == wanted))
     {
