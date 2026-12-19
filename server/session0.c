@@ -678,28 +678,41 @@ static void notify_service_ready(void)
  * reads this run's value: when it differs from the one root applied last, root ends the sessions whose servers are
  * older than this session 0 (they took the old value; session 0 cannot signal other accounts' processes). The users'
  * servers that relink end by themselves as well (B84): root's step covers those that do not link again. A change
- * from the previous session 0's record is said here. */
+ * from the previous session 0's record is said here.
+ * The record is "VALUE PID STARTTIME\n": this process's pid and its start time in clock ticks after boot (field 22 of
+ * /proc/self/stat), by which root tells this run's record from an earlier one without a wall clock. */
 void session0_switch_fixed( int enforced )
 {
     static const char name[] = "session0.elevation", tmp[] = "session0.elevation.tmp";
-    char buf[4], value = enforced ? '1' : '0';
+    char buf[512], value = enforced ? '1' : '0', *p;
+    unsigned long long start = 0;
     ssize_t n = -1;
-    int fd, ok = 0;
+    int fd, ok = 0, i, len;
 
     if (!session0_server) return;
     if ((fd = openat( config_dir_fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC )) != -1)
     {
-        n = read( fd, buf, sizeof(buf) );
+        n = read( fd, buf, 1 );
         close( fd );
     }
     if (n >= 1 && (buf[0] == '0' || buf[0] == '1') && buf[0] != value)
         fprintf( stderr, "session0: the elevation switch is %s since the previous session 0 (it was %s): the sessions "
                  "that ran under it end\n", enforced ? "on" : "off", buf[0] == '1' ? "on" : "off" );
-    buf[0] = value;
-    buf[1] = '\n';
-    if ((fd = openat( config_dir_fd, tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644 )) != -1)
+    /* the start time: the 20th field after the command's closing parenthesis */
+    if ((fd = open( "/proc/self/stat", O_RDONLY | O_CLOEXEC )) != -1)
     {
-        ok = write( fd, buf, 2 ) == 2 && !fchmod( fd, 0644 ) && !fsync( fd );
+        n = read( fd, buf, sizeof(buf) - 1 );
+        close( fd );
+        if (n > 0 && (buf[n] = 0, p = strrchr( buf, ')' )))
+        {
+            for (i = 0; p && i < 20; i++) p = strchr( p + 1, ' ' );
+            if (p) start = strtoull( p + 1, NULL, 10 );
+        }
+    }
+    len = snprintf( buf, sizeof(buf), "%c %d %llu\n", value, (int)getpid(), start );
+    if (start && (fd = openat( config_dir_fd, tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644 )) != -1)
+    {
+        ok = write( fd, buf, len ) == len && !fchmod( fd, 0644 ) && !fsync( fd );
         close( fd );
         ok = ok && !renameat( config_dir_fd, tmp, config_dir_fd, name );
         if (!ok) unlinkat( config_dir_fd, tmp, 0 );

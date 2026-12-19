@@ -3080,7 +3080,7 @@ void init_registry(void)
     if (session0_server)
     {
         elevation_fix( !elevation_helper_unset_live() );
-        session0_switch_fixed( !elevation_helper_unset() );  /* BXSRV-18 (1): recorded, then ready */
+        session0_switch_fixed( elevation_enforced() );  /* BXSRV-18 (1): recorded, then ready */
     }
 
     /* With a system role server the service profiles exist from the start, so that a limited user cannot create
