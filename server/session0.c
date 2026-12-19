@@ -191,24 +191,43 @@ static int add_id_owner( unsigned int id, uid_t uid )
     return 1;
 }
 
-static void load_id_owners(void)
+/* BXSRV-19: 1 when the owners are known (read, or there is no file yet: ENOENT), 0 when the file could not be read
+ * (any other error: too many open files, an I/O error, no memory). Then nothing is taken as known; the next request
+ * tries again, and meanwhile ids are neither given back nor given out (the requests are answered busy). */
+static int load_id_owners(void)
 {
     char line[64];
     unsigned int id, uid;
     FILE *file;
-    int fd;
+    int fd, err;
 
-    id_owners_loaded = 1;
+    if (id_owners_loaded) return 1;
     if ((fd = openat( config_dir_fd, "session0.owners", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC )) == -1)
-        return;
+    {
+        if (errno == ENOENT) return (id_owners_loaded = 1);
+        err = errno;
+        goto failed;
+    }
     if (!(file = fdopen( fd, "r" )))
     {
+        err = errno;
         close( fd );
-        return;
+        goto failed;
     }
     while (fgets( line, sizeof(line), file ))
-        if (sscanf( line, "%u %u", &id, &uid ) == 2 && id) add_id_owner( id, uid );
+        if (sscanf( line, "%u %u", &id, &uid ) == 2 && id && !add_id_owner( id, uid ))
+        {
+            errno = ENOMEM;
+            break;
+        }
+    err = ferror( file ) || !feof( file ) ? (errno ? errno : EIO) : 0;
     fclose( file );
+    if (!err) return (id_owners_loaded = 1);
+failed:
+    id_owner_count = 0;  /* a part read is not the file: nothing is known */
+    fprintf( stderr, "session0: cannot read the session owners in session0.owners (%s); tried again at the next "
+             "request\n", strerror( err ));
+    return 0;
 }
 
 /* record a new id's owner before it is given out; 0 if it cannot be recorded (the id is then not given) */
@@ -217,7 +236,7 @@ static int record_id_owner( unsigned int id, uid_t uid )
     char line[64];
     int fd, len, ok;
 
-    if (!id_owners_loaded) load_id_owners();
+    if (!load_id_owners()) return 0;
     len = snprintf( line, sizeof(line), "%u %u\n", id, (unsigned int)uid );
     if ((fd = openat( config_dir_fd, "session0.owners", O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC,
                       0600 )) == -1)
@@ -230,41 +249,61 @@ static int record_id_owner( unsigned int id, uid_t uid )
     return ok && add_id_owner( id, uid );
 }
 
-/* 1 when uid may have id back (it is recorded as that account's), 0 otherwise */
+/* 1 when uid may have id back (it is recorded as that account's), 0 otherwise; -1 when the owners cannot be read now
+ * (BXSRV-19: the request is answered busy, not refused) */
 static int reclaim_session_id( unsigned int id, uid_t uid )
 {
     unsigned int i;
 
-    if (!id_owners_loaded) load_id_owners();
+    if (!load_id_owners()) return -1;
     for (i = 0; i < id_owner_count; i++)
         if (id_owners[i].id == id) return id_owners[i].uid == uid;
     return 0;
 }
 
-static void reserve_session_ids(void)
+/* the next session id is known and reserved in session0.ids; 0 when session0.ids could not be read (BXSRV-19): only
+ * ENOENT means a first start (ids from 1); any other error, or a file that holds no id, leaves the ids unknown, the
+ * request is answered busy and the next one reads again, so that no id is given out from 1 again while servers of
+ * an earlier session 0 hold ids */
+static int reserve_session_ids(void)
 {
     static const char name[] = "session0.ids", tmp[] = "session0.ids.tmp";
-    char buf[32];
+    char buf[32], *end;
     unsigned int reserved;
     ssize_t n;
     int fd, ok = 0;
 
     if (!next_session_id)
     {
-        unsigned long value = 0;
+        unsigned long value = 1;
 
         if ((fd = openat( config_dir_fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC )) != -1)
         {
+            value = 0;
             if ((n = read( fd, buf, sizeof(buf) - 1 )) > 0)
             {
                 buf[n] = 0;
-                value = strtoul( buf, NULL, 10 );
+                value = strtoul( buf, &end, 10 );
+                if (end == buf || (*end && *end != '\n')) value = 0;
             }
+            else if (!n) errno = ENODATA;
             close( fd );
+            if (!value || value >= 0x80000000)
+            {
+                fprintf( stderr, "session0: %s holds no session id (%s); no ids are given out until it can be "
+                         "read\n", name, n < 0 ? strerror( errno ) : "its content");
+                return 0;
+            }
         }
-        next_session_id = reserved_session_id = (value && value < 0x80000000) ? value : 1;
+        else if (errno != ENOENT)
+        {
+            fprintf( stderr, "session0: cannot read %s (%s); no ids are given out until it can be read\n", name,
+                     strerror( errno ));
+            return 0;
+        }
+        next_session_id = reserved_session_id = value;
     }
-    if (next_session_id < reserved_session_id) return;
+    if (next_session_id < reserved_session_id) return 1;
     reserved = next_session_id + SESSION_ID_BLOCK;
     n = snprintf( buf, sizeof(buf), "%u\n", reserved );
     if ((fd = openat( config_dir_fd, tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600 )) != -1)
@@ -276,6 +315,7 @@ static void reserve_session_ids(void)
     }
     if (!ok) fprintf( stderr, "session0: cannot keep the next session id in %s: %s\n", name, strerror( errno ));
     reserved_session_id = reserved;  /* without the file, ids are still unique for this run */
+    return 1;
 }
 
 /* ---- R6 (docs/SESSION0_PROCESS_IDS.md): blocks of process and thread ids ---------------------------------------
@@ -1095,6 +1135,9 @@ static int request_session_id( unsigned int wanted )
         answer.status != STATUS_INSUFFICIENT_RESOURCES &&
         (answer.status || !answer.value || (wanted && answer.value != wanted)))
         registration_outcome = REG_REFUSED;
+    /* BXSRV-19: busy is no answer for a new server too: it waits as for a session 0 that is not there yet */
+    if (ret == sizeof(answer) && answer.magic == WEX_SESSION0_MAGIC && answer.status == STATUS_INSUFFICIENT_RESOURCES)
+        registration_unanswered = 1;
     if (ret == sizeof(answer) && answer.magic == WEX_SESSION0_MAGIC &&
         !answer.status && answer.value && (!wanted || answer.value == wanted))
     {
@@ -1698,16 +1741,20 @@ static void session0_link_event( struct fd *fd, int event )
         unsigned int wanted = hdr->session_id;
         struct session0_socket *other;
         unsigned int count = 0, in_use = 0;
+        int ids_known = reserve_session_ids(), reclaim = 0;
 
-        reserve_session_ids();
         LIST_FOR_EACH_ENTRY( other, &session_links, struct session0_socket, entry )
         {
             if (other->peer_uid == link->peer_uid) count++;
             if (wanted && other->session_id == wanted) in_use = 1;
         }
-        if (count >= SESSION0_MAX_SESSIONS_PER_USER) reply.status = STATUS_INSUFFICIENT_RESOURCES;
-        else if (wanted && (wanted >= next_session_id || in_use || !reclaim_session_id( wanted, link->peer_uid )))
-            reply.status = STATUS_OBJECT_NAME_COLLISION;  /* R9: an id goes back only to its own account */
+        /* BXSRV-19: with session0.ids or session0.owners unreadable for now the answer is busy, which a relinking
+         * server takes as no answer (it is not refused, and its session does not end on the BXSRV-18 bound) */
+        if (!ids_known || count >= SESSION0_MAX_SESSIONS_PER_USER) reply.status = STATUS_INSUFFICIENT_RESOURCES;
+        else if (wanted && (wanted >= next_session_id || in_use ||
+                            (reclaim = reclaim_session_id( wanted, link->peer_uid )) != 1))
+            /* R9: an id goes back only to its own account */
+            reply.status = reclaim < 0 ? STATUS_INSUFFICIENT_RESOURCES : STATUS_OBJECT_NAME_COLLISION;
         else if (!wanted && !record_id_owner( next_session_id, link->peer_uid ))
             reply.status = STATUS_INSUFFICIENT_RESOURCES;
         else
