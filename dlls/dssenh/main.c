@@ -161,12 +161,15 @@ static struct container *create_key_container( const char *name, DWORD flags, DW
     if (!(flags & CRYPT_VERIFYCONTEXT))
     {
         HKEY hkey;
+        DWORD error = GetLastError();
+
         if (create_container_regkey( ret, KEY_WRITE, &hkey )) RegCloseKey( hkey );
         else if (new)
         {
             free( ret );
             return NULL;
         }
+        else SetLastError( error );  /* an existing set opened: the ignored failure leaves no error behind */
     }
     return ret;
 }

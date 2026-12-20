@@ -1073,6 +1073,18 @@ static int policy_write_allowed( struct key *hive )
     return ret;
 }
 
+/* delete every link below the key, with all below each */
+static void delete_links_below( struct key *key )
+{
+    int i;
+
+    for (i = key->last_subkey; i >= 0; i--)  /* backwards: a deletion moves only the keys after it */
+    {
+        if (key->subkeys[i]->flags & KEY_SYMLINK) delete_key( key->subkeys[i], 1 );
+        else delete_links_below( key->subkeys[i] );
+    }
+}
+
 /* The hive file is the user's own, so what it says in the policy trees is not policy: a hive that session 0
  * loads gets the trees empty, and the Group Policy service (wexpolicy) writes the user's policy into them. The
  * roots always exist; a create below them then meets a parent with the policy descriptor. */
@@ -3135,7 +3147,32 @@ void init_registry(void)
 
             if (i >= 2 && supported_machines_count < 2) break;  /* no 32-bit view */
             if (!(path = ascii_to_unicode_str( keyset_dirs[i], &name ))) continue;
-            if ((key = create_key_recursive( hklm, name, current_time ))) release_object( key );
+            /* review N1: no link on the way or below (only SYSTEM may make one there since M1, and the CSPs make
+             * none; this also ends one that a user made before M1): such a key goes, with all below it */
+            for (key = hklm; key && name.len; )
+            {
+                struct unicode_str part = name;
+                int index;
+
+                part.len = get_path_element( name.str, name.len );
+                if (!(key = find_subkey( key, part, &index ))) break;
+                if (key->flags & KEY_SYMLINK)
+                {
+                    delete_key( key, 1 );
+                    break;
+                }
+                if (part.len < name.len) part.len += sizeof(WCHAR);
+                name.str += part.len / sizeof(WCHAR);
+                name.len -= part.len;
+            }
+            free( path );
+            path = ascii_to_unicode_str( keyset_dirs[i], &name );
+            if (path && (key = create_key_recursive( hklm, name, current_time )))
+            {
+                delete_links_below( key );
+                release_object( key );
+            }
+            clear_error();
             free( path );
         }
     }
