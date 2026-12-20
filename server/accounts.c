@@ -821,16 +821,24 @@ done:
     sysrun_drop( raised );
     return found;
 }
-/* The names of the map (docs/SID_TO_NAME.md, SID_TO_NAME_USER_SERVER.md): only the records are kept, not the whole
- * struct account_map (26214 records, 3.4 MB), and only for names. accounts_own_sid and every access decision read the
- * file as before. The cache is valid while the file is the same one (device, inode, size, mtime and ctime with
- * nanoseconds); a reload does all the protection checks and a failed reload drops the old map. */
+/* The names of the map (docs/SID_TO_NAME.md, SID_TO_NAME_USER_SERVER.md): only what naming needs is kept, for the
+ * active records only: name, RID, machine or domain SID and the domain flag; never uid or key (review S2), and not the
+ * whole struct account_map (26214 records, 3.4 MB). accounts_own_sid and every access decision read the file as
+ * before. The cache is valid while the file is the same one (device, inode, size, mtime and ctime with nanoseconds); a
+ * reload does all the protection checks and a failed reload drops the old map. */
+struct name_record
+{
+    char name[64];
+    uint32_t rid, sid[3];
+    int domain;
+};
+
 static struct
 {
     int valid;
     struct stat st;
     unsigned int count;
-    struct account_record *records;
+    struct name_record *records;
 } name_cache;
 
 static void name_cache_drop(void)
@@ -856,6 +864,7 @@ static int name_cache_load( const char *path, const struct stat *st )
     struct stat after;
     char *buf = NULL;
     size_t length;
+    unsigned int i;
     int dir, ret = -1;
 
     name_cache_drop();
@@ -864,8 +873,18 @@ static int name_cache_load( const char *path, const struct stat *st )
         goto done;
     if (!(map = malloc( sizeof(*map) )) || parse_map( buf, map )) goto done;
     if (!(name_cache.records = malloc( (map->count ? map->count : 1) * sizeof(*name_cache.records) ))) goto done;
-    memcpy( name_cache.records, map->records, map->count * sizeof(*name_cache.records) );
-    name_cache.count = map->count;
+    for (i = 0; i < map->count; i++)
+    {
+        const struct account_record *r = &map->records[i];
+        struct name_record *n = &name_cache.records[name_cache.count];
+
+        if (!r->active) continue;
+        memcpy( n->name, r->name, sizeof(n->name) );
+        n->rid = r->rid;
+        memcpy( n->sid, r->sid, sizeof(n->sid) );
+        n->domain = r->domain;
+        name_cache.count++;
+    }
     if (!stat( path, &after ) && same_file( st, &after ))
     {
         name_cache.st = *st;
@@ -903,10 +922,10 @@ int accounts_name_of_sid( const unsigned int subauth[5], char *name, size_t size
     result = 0;
     for (i = 0; i < name_cache.count; i++)
     {
-        const struct account_record *r = &name_cache.records[i];
+        const struct name_record *r = &name_cache.records[i];
         const char *n = r->name;
 
-        if (!r->active || r->rid != subauth[4] || r->sid[0] != subauth[1] || r->sid[1] != subauth[2] ||
+        if (r->rid != subauth[4] || r->sid[0] != subauth[1] || r->sid[1] != subauth[2] ||
             r->sid[2] != subauth[3]) continue;
         if (r->domain && (n = strchr( n, '\\' ))) n++;
         else if (r->domain) break;
