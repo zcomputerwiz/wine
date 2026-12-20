@@ -1199,7 +1199,7 @@ static void store_key_permissions(HCRYPTKEY hCryptKey, HKEY hKey, DWORD dwKeySpe
  *  sam           [I] Desired registry access
  *  phKey         [O] Returned key
  */
-static BOOL create_container_key(KEYCONTAINER *pKeyContainer, REGSAM sam, HKEY *phKey)
+static LONG create_container_key_error(KEYCONTAINER *pKeyContainer, REGSAM sam, HKEY *phKey)
 {
     CHAR szRSABase[sizeof(RSAENH_REGKEY) + MAX_PATH];
     HKEY hRootKey;
@@ -1214,8 +1214,12 @@ static BOOL create_container_key(KEYCONTAINER *pKeyContainer, REGSAM sam, HKEY *
     /* @@ Wine registry key: HKLM\Software\Wine\Crypto\RSA */
     /* @@ Wine registry key: HKCU\Software\Wine\Crypto\RSA */
     return RegCreateKeyExA(hRootKey, szRSABase, 0, NULL,
-                           REG_OPTION_NON_VOLATILE, sam, NULL, phKey, NULL)
-                           == ERROR_SUCCESS;
+                           REG_OPTION_NON_VOLATILE, sam, NULL, phKey, NULL);
+}
+
+static BOOL create_container_key(KEYCONTAINER *pKeyContainer, REGSAM sam, HKEY *phKey)
+{
+    return create_container_key_error(pKeyContainer, sam, phKey) == ERROR_SUCCESS;
 }
 
 /******************************************************************************
@@ -2227,6 +2231,26 @@ BOOL WINAPI RSAENH_CPAcquireContext(HCRYPTPROV *phProv, LPSTR pszContainer,
                 return FALSE;
             }
             *phProv = new_key_container(szKeyContainerName, dwFlags, pVTable);
+            if (*phProv != (HCRYPTPROV)INVALID_HANDLE_VALUE)
+            {
+                KEYCONTAINER *pKeyContainer;
+                HKEY hKey;
+                LONG err = ERROR_INVALID_HANDLE;
+
+                /* a key set that cannot be stored is not made: its keys would be lost when it is released */
+                if (lookup_handle(&handle_table, *phProv, RSAENH_MAGIC_CONTAINER, (OBJECTHDR **)&pKeyContainer) &&
+                    !(err = create_container_key_error(pKeyContainer, KEY_WRITE, &hKey)))
+                    RegCloseKey(hKey);
+                else
+                {
+                    if (err != ERROR_INVALID_HANDLE)
+                        pKeyContainer->dwFlags |= CRYPT_VERIFYCONTEXT;  /* nothing to store when it is released */
+                    release_handle(&handle_table, *phProv, RSAENH_MAGIC_CONTAINER);
+                    *phProv = (HCRYPTPROV)INVALID_HANDLE_VALUE;
+                    SetLastError(err);
+                    return FALSE;
+                }
+            }
             break;
 
         case CRYPT_VERIFYCONTEXT|CRYPT_NEWKEYSET:

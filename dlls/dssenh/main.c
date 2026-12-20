@@ -129,6 +129,7 @@ static BOOL create_container_regkey( struct container *container, REGSAM sam, HK
 {
     char path[sizeof(dss_path_fmt) + MAX_PATH];
     HKEY rootkey;
+    LONG err;
 
     sprintf( path, dss_path_fmt, container->name );
 
@@ -139,7 +140,9 @@ static BOOL create_container_regkey( struct container *container, REGSAM sam, HK
 
     /* @@ Wine registry key: HKLM\Software\Wine\Crypto\DSS */
     /* @@ Wine registry key: HKCU\Software\Wine\Crypto\DSS */
-    return !RegCreateKeyExA( rootkey, path, 0, NULL, REG_OPTION_NON_VOLATILE, sam, NULL, hkey, NULL );
+    if ((err = RegCreateKeyExA( rootkey, path, 0, NULL, REG_OPTION_NON_VOLATILE, sam, NULL, hkey, NULL )))
+        SetLastError( err );
+    return !err;
 }
 
 static struct container *create_key_container( const char *name, DWORD flags, DWORD type )
@@ -403,7 +406,18 @@ BOOL WINAPI CPAcquireContext( HCRYPTPROV *ret_prov, LPSTR container, DWORD flags
             SetLastError( NTE_EXISTS );
             return FALSE;
         }
-        ret = create_key_container( name, flags, vtable->dwProvType );
+        if ((ret = create_key_container( name, flags, vtable->dwProvType )))
+        {
+            HKEY hkey;
+
+            /* a key set that cannot be stored is not made: its keys would be lost when it is released */
+            if (!create_container_regkey( ret, KEY_WRITE, &hkey ))
+            {
+                free( ret );
+                return FALSE;
+            }
+            RegCloseKey( hkey );
+        }
         break;
 
     case CRYPT_VERIFYCONTEXT:

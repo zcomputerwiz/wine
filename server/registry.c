@@ -920,6 +920,22 @@ static int key_holds_secrets( struct key *key )
     return key_name_is( top[i], "Crypto" ) || key_name_is( top[i], "Credential Manager" );
 }
 
+/* Is the key the one that holds the machine's key sets of rsaenh or dssenh, Machine\Software[\Wow6432Node]\Wine\Crypto\
+ * RSA or DSS? It stands for MachineKeys\RSA and DSS on Windows, where everyone may add a key set (BXSRV-17). */
+static int key_is_keyset_dir( struct key *key )
+{
+    struct key *k;
+
+    if (!key_name_is( key, "RSA" ) && !key_name_is( key, "DSS" )) return FALSE;
+    if (!(k = get_parent( key )) || !key_name_is( k, "Crypto" )) return FALSE;
+    if (!(k = get_parent( k )) || !key_name_is( k, "Wine" )) return FALSE;
+    if (!(k = get_parent( k ))) return FALSE;
+    if (key_name_is( k, "Wow6432Node" ) && !(k = get_parent( k ))) return FALSE;
+    if (!key_name_is( k, "Software" )) return FALSE;
+    if (!(k = get_parent( k )) || !key_name_is( k, "Machine" )) return FALSE;
+    return get_parent( k ) == root_key;
+}
+
 /* Keys under HKLM that win32u's prepare_devices rewrites on every GUI process start (the display device
  * cache). Windows has SYSTEM components do this; here every process does, so while elevation is enforced these
  * keys and their subkeys default to Users full control. Deviation from Windows, see STOCK_CHANGES.md. */
@@ -1173,6 +1189,29 @@ static struct security_descriptor *key_get_sd( struct object *obj )
             key_display_sd = key_alloc_default_sd( aces, ARRAY_SIZE(aces) );
         }
         return key_display_sd;
+    }
+
+    /* BXSRV-17: as MachineKeys\RSA and DSS on Windows, everyone may add a key set, but not list or open the others'; a
+     * new key set is its creator's and SYSTEM's alone (key_inherit_sd; saved with the key), not the administrators' */
+    if ((session0_server || sysrun_active) && elevation_enforced() && key_is_keyset_dir( (struct key *)obj ))
+    {
+        static struct security_descriptor *key_keyset_dir_sd;
+
+        if (!key_keyset_dir_sd)
+        {
+            static const struct sid creator_owner = { SID_REVISION, 1, SECURITY_CREATOR_SID_AUTHORITY,
+                                                      { SECURITY_CREATOR_OWNER_RID } };
+            const struct default_ace aces[] =
+            {
+                { &local_system_sid,   0, KEY_ALL_ACCESS },
+                { &builtin_admins_sid, 0, KEY_ALL_ACCESS },
+                { &world_sid,          0, KEY_CREATE_SUB_KEY },
+                { &creator_owner,      INHERIT_ONLY_ACE | CONTAINER_INHERIT_ACE, KEY_ALL_ACCESS },
+                { &local_system_sid,   INHERIT_ONLY_ACE | CONTAINER_INHERIT_ACE, KEY_ALL_ACCESS },
+            };
+            key_keyset_dir_sd = key_alloc_default_sd( aces, ARRAY_SIZE(aces) );
+        }
+        return key_keyset_dir_sd;
     }
 
     /* (session 0 is not started by the launcher: sysrun_active is 0 there) */
@@ -3071,6 +3110,28 @@ void init_registry(void)
         release_object( key );
     }
 
+    /* BXSRV-17: the keys of the machine's key sets exist from the start, so that a user who may add a key set there
+     * (key_is_keyset_dir) need not create them, which needs rights in Software\Wine */
+    if (session0_server)
+    {
+        static const char * const keyset_dirs[] =
+        {
+            "Software\\Wine\\Crypto\\RSA", "Software\\Wine\\Crypto\\DSS",
+            "Software\\Wow6432Node\\Wine\\Crypto\\RSA", "Software\\Wow6432Node\\Wine\\Crypto\\DSS",
+        };
+
+        for (i = 0; i < ARRAY_SIZE(keyset_dirs); i++)
+        {
+            struct unicode_str name;
+            WCHAR *path;
+
+            if (i >= 2 && supported_machines_count < 2) break;  /* no 32-bit view */
+            if (!(path = ascii_to_unicode_str( keyset_dirs[i], &name ))) continue;
+            if ((key = create_key_recursive( hklm, name, current_time ))) release_object( key );
+            free( path );
+        }
+    }
+
     release_object( hklm );
     release_object( hkcu );
 
@@ -3705,6 +3766,7 @@ static int key_inherit_sd( struct key *key, const struct security_descriptor *ex
     const unsigned int inherit = CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE;
     struct token *token = current->token ? current->token : current->process->token;
     const struct acl *parent_dacl = NULL, *explicit_dacl = NULL;
+    const struct security_descriptor *parent_sd = NULL;
     const struct sid *owner, *group;
     const struct ace *ace;
     struct security_descriptor *sd;
@@ -3721,9 +3783,15 @@ static int key_inherit_sd( struct key *key, const struct security_descriptor *ex
         if (present && !explicit_dacl) return 1;  /* a NULL DACL: no access check, nothing to add */
         if (!present) explicit_dacl = NULL;
     }
-    if (parent && parent->obj.sd && !(explicit_sd && (explicit_sd->control & SE_DACL_PROTECTED)))
+    /* a parent with a descriptor of its own, or the key sets' key, whose built-in one passes on (BXSRV-17) */
+    if (parent && !parent->obj.sd && (session0_server || sysrun_active) && elevation_enforced() &&
+        key_is_keyset_dir( parent ))
+        parent_sd = key_get_sd( &parent->obj );
+    else if (parent)
+        parent_sd = parent->obj.sd;
+    if (parent_sd && !(explicit_sd && (explicit_sd->control & SE_DACL_PROTECTED)))
     {
-        if (!(parent_dacl = sd_get_dacl( parent->obj.sd, &present )) || !present) parent_dacl = NULL;
+        if (!(parent_dacl = sd_get_dacl( parent_sd, &present )) || !present) parent_dacl = NULL;
     }
     if (!explicit_dacl && !parent_dacl) return 1;
     owner = key->obj.sd && key->obj.sd->owner_len ? sd_get_owner( key->obj.sd ) : token_get_owner( token );
