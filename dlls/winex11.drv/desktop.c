@@ -196,23 +196,28 @@ static void destroy_dead_children( Display *display, Window desktop )
         int format;
         unsigned long nitems, left;
         unsigned char *data;
-        long pid;
+        long pid = 0;
 
         X11DRV_expect_error( display, ignore_x_error, NULL );
         if (!XGetWindowProperty( display, children[i], x11drv_atom(_NET_WM_PID), 0, 1, False, XA_CARDINAL,
                                  &type, &format, &nitems, &left, &data ) && data)
         {
-            pid = (nitems == 1 && format == 32) ? *(long *)data : 0;
+            if (nitems == 1 && format == 32) pid = *(long *)data;
             XFree( data );
-            if (pid > 0 && pid != getpid() && window_is_from_this_host( display, children[i] ) &&
-                kill( pid, 0 ) == -1 && errno == ESRCH)
-            {
-                TRACE( "destroying %lx of the dead process %ld\n", children[i], pid );
-                XDestroyWindow( display, children[i] );
-            }
         }
         XSync( display, False );
         X11DRV_check_error();
+        /* after the expectation above has ended: window_is_from_this_host sets its own, and the two must not nest (the
+         * desktop thread hung in the first version, B121 review) */
+        if (pid > 0 && pid != getpid() && window_is_from_this_host( display, children[i] ) &&
+            kill( pid, 0 ) == -1 && errno == ESRCH)
+        {
+            TRACE( "destroying %lx of the dead process %ld\n", children[i], pid );
+            X11DRV_expect_error( display, ignore_x_error, NULL );
+            XDestroyWindow( display, children[i] );
+            XSync( display, False );
+            X11DRV_check_error();
+        }
     }
     if (children) XFree( children );
 }
