@@ -936,6 +936,14 @@ static int key_is_keyset_dir( struct key *key )
     return get_parent( k ) == root_key;
 }
 
+/* is the key one of the key sets' keys (key_is_keyset_dir) or below one? */
+static int key_in_keyset_tree( struct key *key )
+{
+    for (; key && key != root_key; key = get_parent( key ))
+        if (key_is_keyset_dir( key )) return TRUE;
+    return FALSE;
+}
+
 /* Keys under HKLM that win32u's prepare_devices rewrites on every GUI process start (the display device
  * cache). Windows has SYSTEM components do this; here every process does, so while elevation is enforced these
  * keys and their subkeys default to Users full control. Deviation from Windows, see STOCK_CHANGES.md. */
@@ -3669,6 +3677,19 @@ static int check_create_subkey( const struct object_params *params )
     if (!params->name.len) return TRUE;
     /* a lookup failure is reported by the create itself */
     if (!(parent = lookup_named_object( params->root, params->name, params->attr, &left ))) return TRUE;
+    if (left.len && parent->ops == &key_ops && (params->attr & OBJ_OPENLINK) && key_in_keyset_tree( (struct key *)parent ))
+    {
+        /* BXSRV-17 M1: no link among the machine's key sets, but SYSTEM's: a user's link there would send what SYSTEM
+         * later stores in, or deletes from, a key set of that name to any key of the machine. The CSPs make none */
+        struct token *token = current->token ? current->token : current->process->token;
+
+        if (!token || !equal_sid( token_get_user_sid( token ), &local_system_sid ))
+        {
+            set_error( STATUS_ACCESS_DENIED );
+            release_object( parent );
+            return FALSE;
+        }
+    }
     if (left.len && parent->ops == &key_ops && !check_object_access( NULL, parent, &access ))
     {
         /* never a link: a profile key made a link would send the account's HKEY_CURRENT_USER, and whatever a

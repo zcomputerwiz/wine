@@ -145,7 +145,9 @@ static BOOL create_container_regkey( struct container *container, REGSAM sam, HK
     return !err;
 }
 
-static struct container *create_key_container( const char *name, DWORD flags, DWORD type )
+/* new: a new key set, which is not made (NULL, with the registry's error) when its key cannot be created: its keys
+ * would be lost when it is released */
+static struct container *create_key_container( const char *name, DWORD flags, DWORD type, BOOL new )
 {
     struct container *ret;
 
@@ -160,6 +162,11 @@ static struct container *create_key_container( const char *name, DWORD flags, DW
     {
         HKEY hkey;
         if (create_container_regkey( ret, KEY_WRITE, &hkey )) RegCloseKey( hkey );
+        else if (new)
+        {
+            free( ret );
+            return NULL;
+        }
     }
     return ret;
 }
@@ -345,7 +352,7 @@ static struct container *read_key_container( const char *name, DWORD flags, DWOR
 
     if (!open_container_regkey( name, flags, KEY_READ, &hkey )) return NULL;
 
-    if ((ret = create_key_container( name, flags, type )))
+    if ((ret = create_key_container( name, flags, type, FALSE )))
     {
         ret->exch_key = read_key( hkey, AT_KEYEXCHANGE, protect_flags );
         ret->sign_key = read_key( hkey, AT_SIGNATURE, protect_flags );
@@ -406,24 +413,13 @@ BOOL WINAPI CPAcquireContext( HCRYPTPROV *ret_prov, LPSTR container, DWORD flags
             SetLastError( NTE_EXISTS );
             return FALSE;
         }
-        if ((ret = create_key_container( name, flags, vtable->dwProvType )))
-        {
-            HKEY hkey;
-
-            /* a key set that cannot be stored is not made: its keys would be lost when it is released */
-            if (!create_container_regkey( ret, KEY_WRITE, &hkey ))
-            {
-                free( ret );
-                return FALSE;
-            }
-            RegCloseKey( hkey );
-        }
+        if (!(ret = create_key_container( name, flags, vtable->dwProvType, TRUE ))) return FALSE;
         break;
 
     case CRYPT_VERIFYCONTEXT:
     case CRYPT_VERIFYCONTEXT | CRYPT_MACHINE_KEYSET:
     case CRYPT_VERIFYCONTEXT | CRYPT_NEWKEYSET:
-        ret = create_key_container( "", flags, vtable->dwProvType );
+        ret = create_key_container( "", flags, vtable->dwProvType, FALSE );
         break;
 
     case CRYPT_DELETEKEYSET:

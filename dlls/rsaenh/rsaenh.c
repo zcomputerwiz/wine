@@ -2235,15 +2235,16 @@ BOOL WINAPI RSAENH_CPAcquireContext(HCRYPTPROV *phProv, LPSTR pszContainer,
             {
                 KEYCONTAINER *pKeyContainer;
                 HKEY hKey;
-                LONG err = ERROR_INVALID_HANDLE;
+                BOOL found;
+                LONG err = NTE_BAD_UID;
 
                 /* a key set that cannot be stored is not made: its keys would be lost when it is released */
-                if (lookup_handle(&handle_table, *phProv, RSAENH_MAGIC_CONTAINER, (OBJECTHDR **)&pKeyContainer) &&
-                    !(err = create_container_key_error(pKeyContainer, KEY_WRITE, &hKey)))
+                found = lookup_handle(&handle_table, *phProv, RSAENH_MAGIC_CONTAINER, (OBJECTHDR **)&pKeyContainer);
+                if (found && !(err = create_container_key_error(pKeyContainer, KEY_WRITE, &hKey)))
                     RegCloseKey(hKey);
                 else
                 {
-                    if (err != ERROR_INVALID_HANDLE)
+                    if (found)
                         pKeyContainer->dwFlags |= CRYPT_VERIFYCONTEXT;  /* nothing to store when it is released */
                     release_handle(&handle_table, *phProv, RSAENH_MAGIC_CONTAINER);
                     *phProv = (HCRYPTPROV)INVALID_HANDLE_VALUE;
