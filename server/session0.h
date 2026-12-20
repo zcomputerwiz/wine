@@ -44,6 +44,9 @@ extern int session0_dev_mode( void );   /* development trust (WEX_SESSION0_DEV):
 
 /* after sysrun_init and the options, before the registry is loaded */
 extern void session0_init( int server_mode );
+/* BXSRV-18 (1), session 0 only: the elevation switch is fixed (end of init_registry): it is recorded for root's
+ * session step (session0.elevation), and the service manager is told that session 0 is ready */
+extern void session0_switch_fixed( int enforced );
 /* the account session 0 runs as (session0_user= in the configuration), whose saved machine hives a user's
  * server accepts; (uid_t)-1 when there is none */
 extern uid_t session0_hive_owner(void);

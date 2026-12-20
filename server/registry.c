@@ -3189,7 +3189,11 @@ void init_registry(void)
     registry_loaded = true;
 
     /* B84, B115: session 0 fixes the elevation switch now, before its main loop answers any user's server */
-    if (session0_server) elevation_fix( !elevation_helper_unset_live() );
+    if (session0_server)
+    {
+        elevation_fix( !elevation_helper_unset_live() );
+        session0_switch_fixed( elevation_enforced() );  /* BXSRV-18 (1): recorded, then ready */
+    }
 
     /* With a system role server the service profiles exist from the start, so that a limited user cannot create
      * them (and their subkeys) through its create access to the User key; S-1-5-19 and S-1-5-20 get their own
