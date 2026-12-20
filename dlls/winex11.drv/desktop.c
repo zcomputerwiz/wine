@@ -47,11 +47,13 @@ static BOOL window_is_from_this_host( Display *display, Window win );
 
 /* B121 review (M1): the desktop windows this feature retains carry a mark, so that the orphan scan finds only them: not by
  * a title (translated, and a Wine of another container or session can have a desktop with the same one) and not by a pid
- * alone (another pid namespace). The mark is the user id and this boot's id. */
+ * alone. The mark is the user id, this boot's id and the pid namespace: a Wine of another container on the same X display
+ * has the same user and boot ids but its own processes, whose pids mean nothing here (B121 follow-up, S1'). */
 static BOOL retained_mark( char *buf, size_t size )
 {
-    char boot[64] = "";
+    char boot[64] = "", ns[64] = "";
     FILE *f;
+    ssize_t nslen;
     size_t len;
 
     if ((f = fopen( "/proc/sys/kernel/random/boot_id", "r" )))
@@ -62,7 +64,11 @@ static BOOL retained_mark( char *buf, size_t size )
     len = strlen( boot );
     while (len && (boot[len - 1] == '\n' || boot[len - 1] == '\r')) boot[--len] = 0;
     if (!boot[0]) return FALSE;   /* no boot id: no mark, and so nothing is retained or destroyed */
-    snprintf( buf, size, "%u:%s", (unsigned int)getuid(), boot );
+    /* "pid:[4026531836]": the same for every process of one pid namespace. Unreadable: no mark, like a missing boot id (a
+     * mark that could match another namespace's windows would be the very thing this check is for) */
+    if ((nslen = readlink( "/proc/self/ns/pid", ns, sizeof(ns) - 1 )) <= 0) return FALSE;
+    ns[nslen] = 0;
+    snprintf( buf, size, "%u:%s:%s", (unsigned int)getuid(), boot, ns );
     return TRUE;
 }
 
@@ -71,7 +77,7 @@ static void mark_retained_desktop( Display *display, Window win )
     char mark[128];
 
     if (!retained_mark( mark, sizeof(mark) )) return;
-    XChangeProperty( display, win, XInternAtom( display, "_WEX_RETAINED_DESKTOP", False ), XA_STRING, 8, PropModeReplace,
+    XChangeProperty( display, win, x11drv_atom( _WEX_RETAINED_DESKTOP ), XA_STRING, 8, PropModeReplace,
                      (unsigned char *)mark, strlen( mark ));
 }
 
@@ -86,7 +92,7 @@ static BOOL window_has_retained_mark( Display *display, Window win )
 
     if (!retained_mark( mark, sizeof(mark) )) return FALSE;
     X11DRV_expect_error( display, ignore_x_error, NULL );
-    if (!XGetWindowProperty( display, win, XInternAtom( display, "_WEX_RETAINED_DESKTOP", False ), 0, 32, False, XA_STRING,
+    if (!XGetWindowProperty( display, win, x11drv_atom( _WEX_RETAINED_DESKTOP ), 0, 32, False, XA_STRING,
                              &type, &format, &nitems, &left, &data ) && data)
     {
         ret = type == XA_STRING && format == 8 && !left && nitems == strlen( mark ) && !memcmp( data, mark, nitems );
@@ -297,7 +303,9 @@ static void destroy_orphans_in( Display *display, Window parent, Window ours, in
  * With the X server keeping a dead manager's resources (WINE_X11_RETAIN_DESKTOP), a manager that died together with its
  * wineserver (no other Wine program held the server) leaves no stored window id to take over, and its desktop window,
  * taskbar and desktop view would stay on screen, orphaned, above the new desktop. The new manager destroys the windows
- * titled "Wine Desktop" whose _NET_WM_PID is a process that no longer exists (with their children), except its own.
+ * that carry this session's retained-desktop mark (_WEX_RETAINED_DESKTOP: user, boot and pid namespace) and whose
+ * _NET_WM_PID is a process that no longer exists (with their children), except its own. Not by title: a title is translated,
+ * and a Wine of another container has the same one.
  */
 void X11DRV_destroy_orphan_desktops( Window ours )
 {

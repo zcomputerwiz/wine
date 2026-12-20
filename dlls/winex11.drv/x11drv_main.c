@@ -160,6 +160,7 @@ const char * const X11DRV_atom_names[NB_XATOMS - FIRST_XATOM] =
     "_GTK_WORKAREAS_D0",
     "_XEMBED",
     "_XEMBED_INFO",
+    "_WEX_RETAINED_DESKTOP",
     "XdndAware",
     "XdndEnter",
     "XdndPosition",
