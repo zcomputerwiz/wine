@@ -29,8 +29,8 @@
  *   entry keeps the key's absolute path, so that it survives a new channel: when the channel is lost, the next call
  *   gets a new one and opens each key again by its path before using it.
  * - virtual store (T2b): UAC registry virtualization. For a 32-bit program with a limited token (not elevated, not
- *   SYSTEM or a service account), keys under HKLM\Software other than Classes, Microsoft\Windows and
- *   Microsoft\Windows NT are virtualized, as on Windows since Vista: a write that session 0 refuses goes to the
+ *   SYSTEM or a service account), keys under HKLM\Software other than Classes, Microsoft\Windows,
+ *   Microsoft\Windows NT and the machine key sets (Wine\Crypto\RSA and DSS) are virtualized, as on Windows since Vista: a write that session 0 refuses goes to the
  *   user's own HKCU\Software\Classes\VirtualStore\Machine\Software\Wow6432Node\<rest>, and reads see the store
  *   first, then the real key. The entry holds a handle of the real key (a session 0 key, or none) and of the store
  *   key (or none until the first write). Not done: a manifest's requestedExecutionLevel (not known to ntdll, so
@@ -945,7 +945,10 @@ static BOOL virt_qualifies(void)
  * FALSE outside the scope */
 static BOOL virt_scope( const UNICODE_STRING *path, const WCHAR **rest, unsigned int *rest_count )
 {
-    static const char * const excluded[] = { "Classes", "Microsoft\\Windows", "Microsoft\\Windows NT" };
+    /* (BXSRV-17: machine key sets, Windows' MachineKeys, get no private stand-in: a set of a taken name is
+     * NTE_EXISTS, not a new one in the store) */
+    static const char * const excluded[] = { "Classes", "Microsoft\\Windows", "Microsoft\\Windows NT",
+                                             "Wine\\Crypto\\RSA", "Wine\\Crypto\\DSS" };
     unsigned int count = path->Length / sizeof(WCHAR), n, i;
     const WCHAR *p = path->Buffer;
 
