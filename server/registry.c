@@ -1211,8 +1211,9 @@ static struct security_descriptor *key_get_sd( struct object *obj )
         return key_display_sd;
     }
 
-    /* BXSRV-17: as MachineKeys\RSA and DSS on Windows, everyone may add a key set, but not list or open the others'; a
-     * new key set is its creator's and SYSTEM's alone (key_inherit_sd; saved with the key), not the administrators' */
+    /* BXSRV-17: as MachineKeys\RSA and DSS on Windows, everyone may list the key sets and add one, but not open the
+     * others'; a new key set is its creator's and SYSTEM's alone (key_inherit_sd; saved with the key), not the
+     * administrators' */
     if ((session0_server || sysrun_active) && elevation_enforced() && key_is_keyset_dir( (struct key *)obj ))
     {
         static struct security_descriptor *key_keyset_dir_sd;
@@ -1225,8 +1226,8 @@ static struct security_descriptor *key_get_sd( struct object *obj )
             {
                 { &local_system_sid,   0, KEY_ALL_ACCESS },
                 { &builtin_admins_sid, 0, KEY_ALL_ACCESS },
-                { &world_sid,          0, KEY_CREATE_SUB_KEY },
-                { &creator_owner,      INHERIT_ONLY_ACE | CONTAINER_INHERIT_ACE, KEY_ALL_ACCESS },
+                { &world_sid,          0, KEY_READ | KEY_CREATE_SUB_KEY },
+                { &creator_owner,     INHERIT_ONLY_ACE | CONTAINER_INHERIT_ACE, KEY_ALL_ACCESS },
                 { &local_system_sid,   INHERIT_ONLY_ACE | CONTAINER_INHERIT_ACE, KEY_ALL_ACCESS },
             };
             key_keyset_dir_sd = key_alloc_default_sd( aces, ARRAY_SIZE(aces) );

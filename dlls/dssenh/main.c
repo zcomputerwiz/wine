@@ -129,7 +129,6 @@ static BOOL create_container_regkey( struct container *container, REGSAM sam, HK
 {
     char path[sizeof(dss_path_fmt) + MAX_PATH];
     HKEY rootkey;
-    LONG err;
 
     sprintf( path, dss_path_fmt, container->name );
 
@@ -140,36 +139,75 @@ static BOOL create_container_regkey( struct container *container, REGSAM sam, HK
 
     /* @@ Wine registry key: HKLM\Software\Wine\Crypto\DSS */
     /* @@ Wine registry key: HKCU\Software\Wine\Crypto\DSS */
-    if ((err = RegCreateKeyExA( rootkey, path, 0, NULL, REG_OPTION_NON_VOLATILE, sam, NULL, hkey, NULL )))
-        SetLastError( err );
-    return !err;
+    return !RegCreateKeyExA( rootkey, path, 0, NULL, REG_OPTION_NON_VOLATILE, sam, NULL, hkey, NULL );
 }
 
-/* new: a new key set, which is not made (NULL, with the registry's error) when its key cannot be created: its keys
- * would be lost when it is released */
+/* Creates the key of a new key set, which must not exist yet: ERROR_SUCCESS when it was created, NTE_EXISTS when the
+ * name is taken (the key was there to be opened, or is there but closed to the caller), else the registry's error. */
+static LONG create_new_container_regkey( const char *name, DWORD flags )
+{
+    char path[sizeof(dss_path_fmt) + MAX_PATH];
+    HKEY rootkey, hkey;
+    DWORD disposition;
+    LONG err, probe;
+
+    sprintf( path, dss_path_fmt, name );
+
+    if (flags & CRYPT_MACHINE_KEYSET)
+        rootkey = HKEY_LOCAL_MACHINE;
+    else
+        rootkey = HKEY_CURRENT_USER;
+
+    /* @@ Wine registry key: HKLM\Software\Wine\Crypto\DSS */
+    /* @@ Wine registry key: HKCU\Software\Wine\Crypto\DSS */
+    err = RegCreateKeyExA( rootkey, path, 0, NULL, REG_OPTION_NON_VOLATILE, KEY_WRITE, NULL, &hkey, &disposition );
+    if (!err)
+    {
+        RegCloseKey( hkey );
+        return disposition == REG_CREATED_NEW_KEY ? ERROR_SUCCESS : NTE_EXISTS;
+    }
+    if (err != ERROR_ACCESS_DENIED) return err;
+
+    /* another account's key set: the key is there, but the caller may not open it */
+    probe = RegOpenKeyExA( rootkey, path, 0, KEY_QUERY_VALUE, &hkey );
+    if (!probe) RegCloseKey( hkey );
+    return (!probe || probe == ERROR_ACCESS_DENIED) ? NTE_EXISTS : err;
+}
+
+static void delete_key_container( const char *name, DWORD flags );
+
+/* new: a new key set, made only if its key is new (a name taken in the meantime is not opened and written to) and
+ * can be created (its keys would be lost when it is released); else NULL with NTE_EXISTS or the registry's error */
 static struct container *create_key_container( const char *name, DWORD flags, DWORD type, BOOL new )
 {
     struct container *ret;
 
-    if (!(ret = calloc( 1, sizeof(*ret) ))) return NULL;
+    if (new)
+    {
+        LONG err = create_new_container_regkey( name, flags );
+
+        if (err)
+        {
+            SetLastError( err );
+            return NULL;
+        }
+    }
+
+    if (!(ret = calloc( 1, sizeof(*ret) )))
+    {
+        if (new) delete_key_container( name, flags );  /* the key made above */
+        return NULL;
+    }
     ret->magic = MAGIC_CONTAINER;
     ret->flags = flags;
     ret->type = type;
     if (name) strcpy( ret->name, name );
     ret->alg_idx = 0;
 
-    if (!(flags & CRYPT_VERIFYCONTEXT))
+    if (!(flags & CRYPT_VERIFYCONTEXT) && !new)
     {
         HKEY hkey;
-        DWORD error = GetLastError();
-
         if (create_container_regkey( ret, KEY_WRITE, &hkey )) RegCloseKey( hkey );
-        else if (new)
-        {
-            free( ret );
-            return NULL;
-        }
-        else SetLastError( error );  /* an existing set opened: the ignored failure leaves no error behind */
     }
     return ret;
 }

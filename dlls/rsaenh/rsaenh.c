@@ -1199,7 +1199,7 @@ static void store_key_permissions(HCRYPTKEY hCryptKey, HKEY hKey, DWORD dwKeySpe
  *  sam           [I] Desired registry access
  *  phKey         [O] Returned key
  */
-static LONG create_container_key_error(KEYCONTAINER *pKeyContainer, REGSAM sam, HKEY *phKey)
+static BOOL create_container_key(KEYCONTAINER *pKeyContainer, REGSAM sam, HKEY *phKey)
 {
     CHAR szRSABase[sizeof(RSAENH_REGKEY) + MAX_PATH];
     HKEY hRootKey;
@@ -1214,12 +1214,49 @@ static LONG create_container_key_error(KEYCONTAINER *pKeyContainer, REGSAM sam, 
     /* @@ Wine registry key: HKLM\Software\Wine\Crypto\RSA */
     /* @@ Wine registry key: HKCU\Software\Wine\Crypto\RSA */
     return RegCreateKeyExA(hRootKey, szRSABase, 0, NULL,
-                           REG_OPTION_NON_VOLATILE, sam, NULL, phKey, NULL);
+                           REG_OPTION_NON_VOLATILE, sam, NULL, phKey, NULL)
+                           == ERROR_SUCCESS;
 }
 
-static BOOL create_container_key(KEYCONTAINER *pKeyContainer, REGSAM sam, HKEY *phKey)
+/******************************************************************************
+ * create_new_container_key [Internal]
+ *
+ * Creates the registry key of a new key container, which must not exist yet.
+ *
+ * RETURNS
+ *  ERROR_SUCCESS when the key was created; NTE_EXISTS when the name is taken
+ *  (the key was there to be opened, or is there but closed to the caller);
+ *  otherwise the registry's error.
+ */
+static LONG create_new_container_key(LPCSTR pszContainerName, DWORD dwFlags)
 {
-    return create_container_key_error(pKeyContainer, sam, phKey) == ERROR_SUCCESS;
+    CHAR szRSABase[sizeof(RSAENH_REGKEY) + MAX_PATH];
+    HKEY hRootKey, hKey;
+    DWORD disposition;
+    LONG err, probe;
+
+    sprintf(szRSABase, RSAENH_REGKEY, pszContainerName);
+
+    if (dwFlags & CRYPT_MACHINE_KEYSET)
+        hRootKey = HKEY_LOCAL_MACHINE;
+    else
+        hRootKey = HKEY_CURRENT_USER;
+
+    /* @@ Wine registry key: HKLM\Software\Wine\Crypto\RSA */
+    /* @@ Wine registry key: HKCU\Software\Wine\Crypto\RSA */
+    err = RegCreateKeyExA(hRootKey, szRSABase, 0, NULL, REG_OPTION_NON_VOLATILE,
+                          KEY_WRITE, NULL, &hKey, &disposition);
+    if (!err)
+    {
+        RegCloseKey(hKey);
+        return disposition == REG_CREATED_NEW_KEY ? ERROR_SUCCESS : NTE_EXISTS;
+    }
+    if (err != ERROR_ACCESS_DENIED) return err;
+
+    /* another account's key set: the key is there, but the caller may not open it */
+    probe = RegOpenKeyExA(hRootKey, szRSABase, 0, KEY_QUERY_VALUE, &hKey);
+    if (!probe) RegCloseKey(hKey);
+    return (!probe || probe == ERROR_ACCESS_DENIED) ? NTE_EXISTS : err;
 }
 
 /******************************************************************************
@@ -1420,8 +1457,9 @@ static HCRYPTPROV new_key_container(PCCH pszContainerName, DWORD dwFlags, const 
         }
 
         /* The new key container has to be inserted into the CSP immediately 
-         * after creation to be available for CPGetProvParam's PP_ENUMCONTAINERS. */
-        if (!(dwFlags & CRYPT_VERIFYCONTEXT)) {
+         * after creation to be available for CPGetProvParam's PP_ENUMCONTAINERS.
+         * (CRYPT_NEWKEYSET: CPAcquireContext made it, and only if it was new) */
+        if (!(dwFlags & (CRYPT_VERIFYCONTEXT | CRYPT_NEWKEYSET))) {
             HKEY hKey;
 
             if (create_container_key(pKeyContainer, KEY_WRITE, &hKey))
@@ -2230,27 +2268,26 @@ BOOL WINAPI RSAENH_CPAcquireContext(HCRYPTPROV *phProv, LPSTR pszContainer,
                 SetLastError(NTE_EXISTS);
                 return FALSE;
             }
-            *phProv = new_key_container(szKeyContainerName, dwFlags, pVTable);
-            if (*phProv != (HCRYPTPROV)INVALID_HANDLE_VALUE)
+            /* The key is made here, and only if it is new: a name taken in the meantime is not opened and written
+             * to, and a key set that cannot be stored is not made, as its keys would be lost when it is released. */
             {
-                KEYCONTAINER *pKeyContainer;
-                HKEY hKey;
-                BOOL found;
-                LONG err = NTE_BAD_UID;
+                LONG err = create_new_container_key(szKeyContainerName, dwFlags);
 
-                /* a key set that cannot be stored is not made: its keys would be lost when it is released */
-                found = lookup_handle(&handle_table, *phProv, RSAENH_MAGIC_CONTAINER, (OBJECTHDR **)&pKeyContainer);
-                if (found && !(err = create_container_key_error(pKeyContainer, KEY_WRITE, &hKey)))
-                    RegCloseKey(hKey);
-                else
+                if (err)
                 {
-                    if (found)
-                        pKeyContainer->dwFlags |= CRYPT_VERIFYCONTEXT;  /* nothing to store when it is released */
-                    release_handle(&handle_table, *phProv, RSAENH_MAGIC_CONTAINER);
+                    TRACE("Can't create new keyset: %08lx\n", err);
                     *phProv = (HCRYPTPROV)INVALID_HANDLE_VALUE;
                     SetLastError(err);
                     return FALSE;
                 }
+            }
+            *phProv = new_key_container(szKeyContainerName, dwFlags, pVTable);
+            if (*phProv == (HCRYPTPROV)INVALID_HANDLE_VALUE)
+            {
+                DWORD error = GetLastError();
+
+                delete_container_key(szKeyContainerName, dwFlags);  /* the key made above */
+                SetLastError(error);
             }
             break;
 
@@ -4253,7 +4290,9 @@ BOOL WINAPI RSAENH_CPGetProvParam(HCRYPTPROV hProv, DWORD dwParam, BYTE *pbData,
                 return TRUE;
             }
 
-            if (!open_container_key("", dwFlags, KEY_READ, &hKey))
+            /* the machine's key sets for a context acquired with CRYPT_MACHINE_KEYSET; listing needs no more */
+            if (!open_container_key("", dwFlags | (pKeyContainer->dwFlags & CRYPT_MACHINE_KEYSET),
+                                    KEY_ENUMERATE_SUB_KEYS, &hKey))
             {
                 SetLastError(ERROR_NO_MORE_ITEMS);
                 return FALSE;
