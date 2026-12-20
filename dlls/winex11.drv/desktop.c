@@ -66,9 +66,11 @@ static BOOL retained_mark( char *buf, size_t size )
     if (!boot[0]) return FALSE;   /* no boot id: no mark, and so nothing is retained or destroyed */
     /* "pid:[4026531836]": the same for every process of one pid namespace. Unreadable: no mark, like a missing boot id (a
      * mark that could match another namespace's windows would be the very thing this check is for) */
-    if ((nslen = readlink( "/proc/self/ns/pid", ns, sizeof(ns) - 1 )) <= 0) return FALSE;
+    nslen = readlink( "/proc/self/ns/pid", ns, sizeof(ns) );
+    /* a link that does not fit (no room for the terminator) or is not "pid:[...]" gives no mark rather than a shortened one */
+    if (nslen <= 0 || nslen >= (ssize_t)sizeof(ns) || strncmp( ns, "pid:[", 5 )) return FALSE;
     ns[nslen] = 0;
-    snprintf( buf, size, "%u:%s:%s", (unsigned int)getuid(), boot, ns );
+    if (snprintf( buf, size, "%u:%s:%s", (unsigned int)getuid(), boot, ns ) >= (int)size) return FALSE;
     return TRUE;
 }
 
