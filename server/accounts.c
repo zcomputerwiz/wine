@@ -821,6 +821,125 @@ done:
     sysrun_drop( raised );
     return found;
 }
+/* The names of the map (docs/SID_TO_NAME.md, SID_TO_NAME_USER_SERVER.md): only what naming needs is kept, for the
+ * active records only: name, RID, machine or domain SID and the domain flag; never uid or key (review S2), and not the
+ * whole struct account_map (26214 records, 3.4 MB). accounts_own_sid and every access decision read the file as
+ * before. The cache is valid while the file is the same one (device, inode, size, mtime and ctime with nanoseconds); a
+ * reload does all the protection checks and a failed reload drops the old map. */
+struct name_record
+{
+    char name[64];
+    uint32_t rid, sid[3];
+    int domain;
+};
+
+static struct
+{
+    int valid;
+    struct stat st;
+    unsigned int count;
+    struct name_record *records;
+} name_cache;
+
+static void name_cache_drop(void)
+{
+    free( name_cache.records );
+    memset( &name_cache, 0, sizeof(name_cache) );
+}
+
+static int same_file( const struct stat *a, const struct stat *b )
+{
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino && a->st_size == b->st_size &&
+           a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec &&
+           a->st_ctim.tv_sec == b->st_ctim.tv_sec && a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
+}
+
+/* 0 when the cache holds the map as of st (or, when the file changed while it was read, as read: used once, not kept
+ * valid), -1 when the map cannot be read or is not protected */
+static int name_cache_load( const char *path, const struct stat *st )
+{
+    struct account_map *map = NULL;
+    struct account_policy policy;
+    enum wex_account_status status;
+    struct stat after;
+    char *buf = NULL;
+    size_t length;
+    unsigned int i;
+    int dir, ret = -1;
+
+    name_cache_drop();
+    if ((dir = protected_directory( account_directory, &status )) == -1) goto done;
+    if (read_policy( dir, &policy ) || read_protected( dir, "accounts.map", policy.system_gid, &buf, &length ))
+        goto done;
+    if (!(map = malloc( sizeof(*map) )) || parse_map( buf, map )) goto done;
+    if (!(name_cache.records = malloc( (map->count ? map->count : 1) * sizeof(*name_cache.records) ))) goto done;
+    for (i = 0; i < map->count; i++)
+    {
+        const struct account_record *r = &map->records[i];
+        struct name_record *n = &name_cache.records[name_cache.count];
+
+        if (!r->active) continue;
+        memcpy( n->name, r->name, sizeof(n->name) );
+        n->rid = r->rid;
+        memcpy( n->sid, r->sid, sizeof(n->sid) );
+        n->domain = r->domain;
+        name_cache.count++;
+    }
+    if (!stat( path, &after ) && same_file( st, &after ))
+    {
+        name_cache.st = *st;
+        name_cache.valid = 1;
+    }
+    ret = 0;
+done:
+    free( map );
+    free( buf );
+    if (dir != -1) close( dir );
+    return ret;
+}
+
+/* The name of the active account of the map with this SID (subauthorities after S-1-5), for LookupAccountSid in a
+ * process that is not the account's own. A tombstone and an unmapped SID are not found. name gets the account name
+ * without a domain; *domain is 1 for a domain account. Returns 1 when found, 0 when the map was read and has no such
+ * active account, -1 when the map cannot be read or is not protected (no launcher, no accounts: the caller says
+ * STATUS_NOT_SUPPORTED, not "no such account"). */
+int accounts_name_of_sid( const unsigned int subauth[5], char *name, size_t size, int *domain )
+{
+    char path[PATH_MAX];
+    struct stat st;
+    unsigned int i;
+    int result = -1, raised;
+
+    if (subauth[0] != 21) return 0;
+    snprintf( path, sizeof(path), "%s/accounts.map", account_directory );
+    raised = sysrun_raise();
+    if (stat( path, &st ))
+    {
+        name_cache_drop();
+        goto done;
+    }
+    if ((!name_cache.valid || !same_file( &name_cache.st, &st )) && name_cache_load( path, &st )) goto done;
+    result = 0;
+    for (i = 0; i < name_cache.count; i++)
+    {
+        const struct name_record *r = &name_cache.records[i];
+        const char *n = r->name;
+
+        if (r->rid != subauth[4] || r->sid[0] != subauth[1] || r->sid[1] != subauth[2] ||
+            r->sid[2] != subauth[3]) continue;
+        if (r->domain && (n = strchr( n, '\\' ))) n++;
+        else if (r->domain) break;
+        if (strlen( n ) >= size) break;
+        strcpy( name, n );
+        *domain = r->domain;
+        result = 1;
+        break;
+    }
+done:
+    sysrun_drop( raised );
+    return result;
+}
+
 #endif
 
 #ifdef WEX_E1S6_TRANSPORT_TEST
