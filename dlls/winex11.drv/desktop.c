@@ -26,6 +26,7 @@
 #include "config.h"
 #include <errno.h>
 #include <signal.h>
+#include <stdio.h>
 #include <unistd.h>
 #include <X11/Xatom.h>
 #include <X11/cursorfont.h>
@@ -41,6 +42,60 @@ WINE_DEFAULT_DEBUG_CHANNEL(x11drv);
 
 static RECT host_primary_rect;
 static BOOL retain_desktop( const WCHAR *name );
+static int ignore_x_error( Display *display, XErrorEvent *event, void *arg );
+static BOOL window_is_from_this_host( Display *display, Window win );
+
+/* B121 review (M1): the desktop windows this feature retains carry a mark, so that the orphan scan finds only them: not by
+ * a title (translated, and a Wine of another container or session can have a desktop with the same one) and not by a pid
+ * alone (another pid namespace). The mark is the user id and this boot's id. */
+static BOOL retained_mark( char *buf, size_t size )
+{
+    char boot[64] = "";
+    FILE *f;
+    size_t len;
+
+    if ((f = fopen( "/proc/sys/kernel/random/boot_id", "r" )))
+    {
+        if (!fgets( boot, sizeof(boot), f )) boot[0] = 0;
+        fclose( f );
+    }
+    len = strlen( boot );
+    while (len && (boot[len - 1] == '\n' || boot[len - 1] == '\r')) boot[--len] = 0;
+    if (!boot[0]) return FALSE;   /* no boot id: no mark, and so nothing is retained or destroyed */
+    snprintf( buf, size, "%u:%s", (unsigned int)getuid(), boot );
+    return TRUE;
+}
+
+static void mark_retained_desktop( Display *display, Window win )
+{
+    char mark[128];
+
+    if (!retained_mark( mark, sizeof(mark) )) return;
+    XChangeProperty( display, win, XInternAtom( display, "_WEX_RETAINED_DESKTOP", False ), XA_STRING, 8, PropModeReplace,
+                     (unsigned char *)mark, strlen( mark ));
+}
+
+static BOOL window_has_retained_mark( Display *display, Window win )
+{
+    char mark[128];
+    Atom type;
+    int format;
+    unsigned long nitems, left;
+    unsigned char *data;
+    BOOL ret = FALSE;
+
+    if (!retained_mark( mark, sizeof(mark) )) return FALSE;
+    X11DRV_expect_error( display, ignore_x_error, NULL );
+    if (!XGetWindowProperty( display, win, XInternAtom( display, "_WEX_RETAINED_DESKTOP", False ), 0, 32, False, XA_STRING,
+                             &type, &format, &nitems, &left, &data ) && data)
+    {
+        ret = type == XA_STRING && format == 8 && !left && nitems == strlen( mark ) && !memcmp( data, mark, nitems );
+        XFree( data );
+    }
+    XSync( display, False );
+    X11DRV_check_error();
+    return ret;
+}
 
 #define _NET_WM_STATE_REMOVE 0
 #define _NET_WM_STATE_ADD 1
@@ -94,7 +149,11 @@ BOOL X11DRV_CreateDesktop( const WCHAR *name, UINT width, UINT height )
     if (!win) return FALSE;
 
     x11drv_xinput2_enable( display, win );
-    if (retain_desktop( name )) XSetCloseDownMode( display, RetainTemporary );
+    if (retain_desktop( name ))
+    {
+        mark_retained_desktop( display, win );
+        XSetCloseDownMode( display, RetainTemporary );
+    }
     XFlush( display );
 
     X11DRV_init_desktop( win );
@@ -129,6 +188,7 @@ static void destroy_dead_children( Display *display, Window desktop )
     Window root, parent, *children;
     unsigned int i, count;
 
+    if (!window_has_retained_mark( display, desktop )) return;   /* only the desktop this feature retained */
     if (!XQueryTree( display, desktop, &root, &parent, &children, &count )) return;
     for (i = 0; i < count; i++)
     {
@@ -144,7 +204,8 @@ static void destroy_dead_children( Display *display, Window desktop )
         {
             pid = (nitems == 1 && format == 32) ? *(long *)data : 0;
             XFree( data );
-            if (pid > 0 && pid != getpid() && kill( pid, 0 ) == -1 && errno == ESRCH)
+            if (pid > 0 && pid != getpid() && window_is_from_this_host( display, children[i] ) &&
+                kill( pid, 0 ) == -1 && errno == ESRCH)
             {
                 TRACE( "destroying %lx of the dead process %ld\n", children[i], pid );
                 XDestroyWindow( display, children[i] );
@@ -154,25 +215,6 @@ static void destroy_dead_children( Display *display, Window desktop )
         X11DRV_check_error();
     }
     if (children) XFree( children );
-}
-
-static BOOL window_title_is_desktop( Display *display, Window win )
-{
-    static const char suffix[] = "Wine Desktop";
-    char *name = NULL;
-    size_t len;
-    BOOL ret = FALSE;
-
-    X11DRV_expect_error( display, ignore_x_error, NULL );
-    if (XFetchName( display, win, &name ) && name)
-    {
-        len = strlen( name );
-        ret = len >= sizeof(suffix) - 1 && !strcmp( name + len - (sizeof(suffix) - 1), suffix );
-        XFree( name );
-    }
-    XSync( display, False );
-    X11DRV_check_error();
-    return ret;
 }
 
 /* the pid in _NET_WM_PID is only ours to judge when the client runs on this machine (WM_CLIENT_MACHINE) */
@@ -187,7 +229,8 @@ static BOOL window_is_from_this_host( Display *display, Window win )
     X11DRV_expect_error( display, ignore_x_error, NULL );
     if (XGetWMClientMachine( display, win, &prop ))
     {
-        if (prop.value && prop.nitems && prop.format == 8) same = !strncmp( (char *)prop.value, host, prop.nitems ) && !host[prop.nitems];
+        if (prop.value && prop.nitems && prop.nitems < sizeof(host) && prop.format == 8)
+            same = !strncmp( (char *)prop.value, host, prop.nitems ) && !host[prop.nitems];
         XFree( prop.value );
     }
     XSync( display, False );
@@ -230,7 +273,7 @@ static void destroy_orphans_in( Display *display, Window parent, Window ours, in
     for (i = 0; i < count; i++)
     {
         if (children[i] == ours) continue;
-        if (window_title_is_desktop( display, children[i] ) && window_owner_is_dead( display, children[i] ))
+        if (window_has_retained_mark( display, children[i] ) && window_owner_is_dead( display, children[i] ))
         {
             WARN( "destroying the desktop window %lx of a manager that is gone\n", children[i] );
             X11DRV_expect_error( display, ignore_x_error, NULL );
