@@ -4557,8 +4557,6 @@ static BOOL is_fullscreen_candidate( HWND hwnd, UINT style )
 
     if ((style & (WS_VISIBLE | WS_MINIMIZE | WS_CHILD)) != WS_VISIBLE || (style & WS_CAPTION) == WS_CAPTION) return FALSE;
     if (NtUserGetAncestor( hwnd, GA_PARENT ) != get_desktop_window()) return FALSE;
-    /* tool windows and owned windows without WS_EX_APPWINDOW are never announced (Windows 10, probes a5-a15) */
-    if (!shell_listed_window( hwnd, style, get_window_long( hwnd, GWL_EXSTYLE ) )) return FALSE;
     if (!get_window_rect( hwnd, &rect, dpi )) return FALSE;
     if (!(monitor = monitor_from_window( hwnd, MONITOR_DEFAULTTONEAREST, dpi )) || !NtUserGetMonitorInfo( monitor, &info )) return FALSE;
     return rect.left <= info.rcMonitor.left && rect.top <= info.rcMonitor.top &&
