@@ -629,11 +629,22 @@ static unsigned int window_layer(HWND hwnd)
 }
 
 /* the layer stacking compares: a shell window that is not topmost stacks with the normal windows (set_topmost) */
-static unsigned int stack_layer(HWND hwnd)
+static unsigned int stack_layer(struct wayland_surface *surface)
+{
+    unsigned int layer = window_layer(surface->hwnd);
+    /* what was sent, not the property: exact against a compositor without set_topmost (the property alone says nothing there) */
+    if (layer == WEX_WINDOW_V1_LAYER_SHELL && surface->wex_notopmost == 1)
+        return WEX_WINDOW_V1_LAYER_NORMAL;
+    return layer;
+}
+
+static unsigned int hwnd_stack_layer(HWND hwnd)
 {
     unsigned int layer = window_layer(hwnd);
-    if (layer == WEX_WINDOW_V1_LAYER_SHELL && NtUserGetProp(hwnd, WEX_WAYLAND_NOTOPMOST_PROP))
-        return WEX_WINDOW_V1_LAYER_NORMAL;
+    struct wayland_win_data *data;
+    if (layer != WEX_WINDOW_V1_LAYER_SHELL || !(data = wayland_win_data_get(hwnd))) return layer;
+    if (data->wayland_surface && data->wayland_surface->wex_notopmost == 1) layer = WEX_WINDOW_V1_LAYER_NORMAL;
+    wayland_win_data_release(data);
     return layer;
 }
 
@@ -658,7 +669,7 @@ static BOOL stack_with_sibling(struct wayland_surface *surface, HWND hwnd, BOOL 
     struct wayland_win_data *data;
     struct wayland_surface *sibling;
     BOOL placed = FALSE;
-    if (stack_layer(hwnd) != stack_layer(surface->hwnd)) return FALSE;
+    if (hwnd_stack_layer(hwnd) != stack_layer(surface)) return FALSE;
     if (wex_window_v1_get_version(surface->wex_window) >= 2)
     {
         union { ATOM_BASIC_INFORMATION info; char buffer[sizeof(ATOM_BASIC_INFORMATION) + 66]; } atom;
@@ -678,7 +689,7 @@ static BOOL stack_with_sibling(struct wayland_surface *surface, HWND hwnd, BOOL 
     /* v1 compositors accept objects only from this process's connection. */
     if (!(data = wayland_win_data_get(hwnd))) return FALSE;
     sibling = data->wayland_surface;
-    if (sibling && sibling->wex_window && stack_layer(sibling->hwnd) == stack_layer(surface->hwnd))
+    if (sibling && sibling->wex_window && stack_layer(sibling) == stack_layer(surface))
     {
         if (above) wex_window_v1_place_above(surface->wex_window, sibling->wex_window);
         else wex_window_v1_place_below(surface->wex_window, sibling->wex_window);
