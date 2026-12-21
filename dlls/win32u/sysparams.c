@@ -2294,8 +2294,20 @@ static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEV
     {
         /* A rotated monitor changes its current mode, as on Windows: an emulated mode of the old orientation would
          * filter out every mode of the new one (EnumDisplaySettings without EDS_ROTATEDMODE). */
+        /* The host's layout changed under the stored mode (an output was added or removed, moved, rescaled): the stored
+         * position and size are those of the old layout and the mode is discarded. With the host's mode unchanged the
+         * stored one stays, an application's ChangeDisplaySettingsEx mode and position with it (BINT-38). No stored
+         * physical mode (the first run): as before. */
+        DEVMODEW stored = { .dmSize = sizeof(stored) };
+        BOOL layout_changed = read_source_mode( source->key, WINE_ENUM_PHYSICAL_SETTINGS, &stored ) &&
+            (stored.dmPelsWidth != physical.dmPelsWidth || stored.dmPelsHeight != physical.dmPelsHeight ||
+             devmode_get( &stored, DM_DISPLAYORIENTATION ) != devmode_get( &physical, DM_DISPLAYORIENTATION ) ||
+             ((stored.dmFields & physical.dmFields & DM_POSITION) &&
+              (stored.dmPosition.x != physical.dmPosition.x || stored.dmPosition.y != physical.dmPosition.y)));
+
         if (!read_source_mode( source->key, ENUM_CURRENT_SETTINGS, &virtual ) || is_detached_mode( &virtual ) ||
-            devmode_get( &virtual, DM_DISPLAYORIENTATION ) != devmode_get( current, DM_DISPLAYORIENTATION ))
+            devmode_get( &virtual, DM_DISPLAYORIENTATION ) != devmode_get( current, DM_DISPLAYORIENTATION ) ||
+            layout_changed)
             virtual = physical;
 
         if ((virtual_modes = get_virtual_modes( current, &physical, host_modes, host_modes_count, &virtual_count )))
