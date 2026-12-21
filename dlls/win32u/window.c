@@ -4524,6 +4524,17 @@ void notify_dpi_change( HWND hwnd, UINT old_dpi )
 }
 
 /* NtUserSetWindowPos implementation */
+/* the "IME" window of a thread (Wine only; Windows' own is not announced either) */
+static BOOL is_default_ime_class( HWND hwnd )
+{
+    static const WCHAR imeW[] = {'I','M','E'};
+    WCHAR nameW[MAX_ATOM_LEN + 1];
+    UNICODE_STRING name = RTL_CONSTANT_STRING(nameW);
+
+    name.Length = NtUserGetClassName( hwnd, FALSE, &name ) * sizeof(WCHAR);
+    return name.Length == sizeof(imeW) && !memcmp( name.Buffer, imeW, sizeof(imeW) );
+}
+
 /* BINT-37: what the shell hook window is told about a top-level window, as Windows 10 19045 does (probes a5-a15).
  * HSHELL_WINDOWCREATED when a window the taskbar lists (unowned and not a tool window, or owned with WS_EX_APPWINDOW) is
  * shown, HSHELL_WINDOWDESTROYED when it is hidden or destroyed after that (a hidden window that was never shown, or a style
@@ -6763,7 +6774,7 @@ HWND WINAPI NtUserCreateWindowEx( DWORD ex_style, UNICODE_STRING *class_name,
     {
         call_hooks( WH_SHELL, HSHELL_WINDOWCREATED, (WPARAM)hwnd, 0, 0 );
         /* the shell hook window is told at the show (shell_window_changed), and of the monitor now (BINT-37) */
-        if (!(get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_TOOLWINDOW))
+        if (!(get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_TOOLWINDOW) && !is_default_ime_class( hwnd ))
             notify_shell_hook( HSHELL_MONITORCHANGED_WEX, hwnd );
     }
 
