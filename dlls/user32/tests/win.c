@@ -15122,6 +15122,35 @@ static const char *shellhook_codes( void )
     return buf;
 }
 
+static LRESULT CALLBACK shellhook_child_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
+{
+    if (msg == WM_CLOSE) { DestroyWindow( hwnd ); PostQuitMessage( 0 ); return 0; }
+    return DefWindowProcA( hwnd, msg, wp, lp );
+}
+
+/* the helper process of test_shell_hook_notifications: a hidden window of its own that waits for WM_CLOSE */
+static void test_shell_hook_child(void)
+{
+    WNDCLASSA cls = { 0 };
+    DWORD start = GetTickCount();
+    MSG msg;
+
+    cls.lpfnWndProc = shellhook_child_proc;
+    cls.hInstance = GetModuleHandleA( NULL );
+    cls.lpszClassName = "ShellHookChild";
+    RegisterClassA( &cls );
+    CreateWindowA( "ShellHookChild", "child", WS_POPUP, 300, 300, 100, 100, 0, 0, cls.hInstance, NULL );
+    while (GetTickCount() - start < 15000)
+    {
+        if (PeekMessageA( &msg, 0, 0, 0, PM_REMOVE ))
+        {
+            if (msg.message == WM_QUIT) break;
+            DispatchMessageA( &msg );
+        }
+        else Sleep( 20 );
+    }
+}
+
 static void test_shell_hook_notifications(void)
 {
     static const struct
@@ -15197,6 +15226,41 @@ static void test_shell_hook_notifications(void)
     got = shellhook_codes();
     ok( !strcmp( got, "" ), "destroy of a hidden window: got \"%s\"\n", got );
 
+    /* a window of another process, shown and hidden from here: the owner's thread does the change and the shell hook window
+     * hears of it all the same */
+    {
+        char **argv, cmd[MAX_PATH + 32];
+        PROCESS_INFORMATION pi;
+        STARTUPINFOA si = { sizeof(si) };
+        HWND child = 0;
+        int n, argc = winetest_get_mainargs( &argv );
+
+        sprintf( cmd, "\"%s\" win shellhook_child", argv[0] );
+        shellhook_pump();
+        shellhook_count = 0;
+        ok( CreateProcessA( NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi ), "CreateProcess failed %lu\n", GetLastError() );
+        for (n = 0; n < 50 && !child; n++) { Sleep( 100 ); child = FindWindowA( "ShellHookChild", NULL ); }
+        ok( child != 0 && argc >= 1, "the child's window was not found\n" );
+        if (child)
+        {
+            shellhook_pump();
+            got = shellhook_codes();
+            ok( !strcmp( got, "10" ), "other process, create: got \"%s\"\n", got );
+            ShowWindow( child, SW_SHOWNA );
+            shellhook_pump();
+            got = shellhook_codes();
+            ok( !strcmp( got, "1" ), "other process, show: got \"%s\"\n", got );
+            ShowWindow( child, SW_HIDE );
+            shellhook_pump();
+            got = shellhook_codes();
+            ok( !strcmp( got, "2" ), "other process, hide: got \"%s\"\n", got );
+            PostMessageA( child, WM_CLOSE, 0, 0 );
+        }
+        wait_child_process( &pi );
+        CloseHandle( pi.hProcess );
+        CloseHandle( pi.hThread );
+    }
+
     /* the activation always tells the shell hook window */
     hwnd = CreateWindowA( "ShellHookTest", "test", WS_POPUP | WS_VISIBLE, 100, 100, 100, 100, 0, 0, cls.hInstance, NULL );
     owner2 = CreateWindowA( "ShellHookTest", "test2", WS_POPUP | WS_VISIBLE, 300, 100, 100, 100, 0, 0, cls.hInstance, NULL );
@@ -15261,6 +15325,12 @@ START_TEST(win)
             other_process_proc(hwnd);
             return;
         }
+    }
+
+    if (argc == 3 && !strcmp(argv[2], "shellhook_child"))
+    {
+        test_shell_hook_child();
+        return;
     }
 
     if (argc == 3 && !strcmp(argv[2], "winproc_limit"))
