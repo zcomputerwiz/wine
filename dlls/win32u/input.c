@@ -2179,7 +2179,6 @@ BOOL set_active_window( HWND hwnd, HWND *prev, BOOL mouse, BOOL focus, DWORD new
     if (hwnd)
     {
         NtUserNotifyWinEvent( EVENT_SYSTEM_FOREGROUND, hwnd, 0, 0 );
-        notify_shell_hook( HSHELL_WINDOWACTIVATED, hwnd );
 
         /* send palette messages */
         if (send_message( hwnd, WM_QUERYNEWPALETTE, 0, 0 ))
@@ -2201,10 +2200,11 @@ BOOL set_active_window( HWND hwnd, HWND *prev, BOOL mouse, BOOL focus, DWORD new
             if (!is_window(hwnd)) return FALSE;
         }
 
-        /* the taskbar re-evaluates on this one (Windows 10 19045), with the window already raised. A tool window tells nothing
-         * (probe a15: measured for a full-screen one, and for a small one that does not take the foreground; unmeasured: a small
-         * tool window activated, and TOOLWINDOW together with APPWINDOW) */
-        if (!(get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_TOOLWINDOW)) notify_shell_hook( HSHELL_RUDEAPPACTIVATED, hwnd );
+        /* the taskbar re-evaluates on this one (Windows 10 19045, probe a15: this is the only activation code, no
+         * HSHELL_WINDOWACTIVATED), with the window already raised. A tool window that is not WS_EX_APPWINDOW tells nothing
+         * (measured for a full-screen one; unmeasured: TOOLWINDOW together with APPWINDOW, treated as a normal window) */
+        if (!(get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_TOOLWINDOW) || (get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_APPWINDOW))
+            notify_shell_hook( HSHELL_RUDEAPPACTIVATED, hwnd );
     }
 
     old_thread = previous ? get_window_thread( previous, NULL ) : 0;

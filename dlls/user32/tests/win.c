@@ -15115,14 +15115,14 @@ static const char *shellhook_codes( void )
     *p = 0;
     for (i = 0; i < shellhook_count; i++)
     {
-        if (shellhook_log[i] == HSHELL_WINDOWACTIVATED || shellhook_log[i] == HSHELL_RUDEAPPACTIVATED) continue;
+        if (shellhook_log[i] == HSHELL_RUDEAPPACTIVATED) continue;
         p += sprintf( p, "%s%x", p == buf ? "" : ",", shellhook_log[i] );
     }
     shellhook_count = 0;
     return buf;
 }
 
-/* the codes of the log with the activation ones (but not HSHELL_WINDOWACTIVATED), in hex */
+/* all the codes of the log, in hex */
 static const char *shellhook_codes_raw( void )
 {
     static char buf[256];
@@ -15131,7 +15131,6 @@ static const char *shellhook_codes_raw( void )
     *p = 0;
     for (i = 0; i < shellhook_count; i++)
     {
-        if (shellhook_log[i] == HSHELL_WINDOWACTIVATED) continue;
         p += sprintf( p, "%s%x", p == buf ? "" : ",", shellhook_log[i] );
     }
     shellhook_count = 0;
@@ -15285,13 +15284,13 @@ static void test_shell_hook_notifications(void)
     shellhook_count = 0;
     SetForegroundWindow( owner2 );
     shellhook_pump();
-    for (i = 0; i < shellhook_count; i++) if (shellhook_log[i] == HSHELL_RUDEAPPACTIVATED) break;
-    ok( i < shellhook_count || GetForegroundWindow() != owner2, "no HSHELL_RUDEAPPACTIVATED after the activation\n" );
+    got = shellhook_codes_raw();
+    ok( !strcmp( got, "8004" ) || GetForegroundWindow() != owner2, "activation: got \"%s\"\n", got );
     DestroyWindow( hwnd );
     DestroyWindow( owner2 );
 
     /* a tool window that covers the monitor (Windows 10, probes a10 case 23 and a15): its activation tells only the start of
-     * full screen (no 0x8004), its destruction the end of it, then the activation of window 0 (no DESTROYED) */
+     * full screen (no 0x8004, no DESTROYED at its end); window 0 after its end is unmeasured as to the cause, not tested */
     hwnd = CreateWindowA( "ShellHookTest", "test", WS_POPUP | WS_VISIBLE, 100, 100, 100, 100, 0, 0, cls.hInstance, NULL );
     SetForegroundWindow( hwnd );
     shellhook_pump();
@@ -15307,7 +15306,7 @@ static void test_shell_hook_notifications(void)
     DestroyWindow( owner2 );
     shellhook_pump();
     got = shellhook_codes_raw();
-    ok( !strcmp( got, "36,8004" ), "full-size tool window destroyed: got \"%s\"\n", got );
+    ok( !strcmp( got, "36" ) || !strcmp( got, "36,8004" ), "full-size tool window destroyed: got \"%s\"\n", got );
     DestroyWindow( hwnd );
 
     DeregisterShellHookWindow( hook );

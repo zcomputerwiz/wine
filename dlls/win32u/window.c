@@ -4544,8 +4544,9 @@ static BOOL is_default_ime_class( HWND hwnd )
 static BOOL shell_listed_window( HWND hwnd, UINT style, UINT ex_style )
 {
     if ((style & WS_CHILD) || NtUserGetAncestor( hwnd, GA_PARENT ) != get_desktop_window()) return FALSE;
-    if (get_window_relative( hwnd, GW_OWNER )) return (ex_style & WS_EX_APPWINDOW) != 0;
-    return !(ex_style & WS_EX_TOOLWINDOW);
+    /* WS_EX_APPWINDOW forces a taskbar button; else an unowned window that is not a tool window (Windows 10, probes a15) */
+    if (ex_style & WS_EX_APPWINDOW) return TRUE;
+    return !get_window_relative( hwnd, GW_OWNER ) && !(ex_style & WS_EX_TOOLWINDOW);
 }
 
 static BOOL is_fullscreen_candidate( HWND hwnd, UINT style )
@@ -6123,12 +6124,7 @@ static BOOL user_destroy_window( HWND hwnd, BOOL winevent )
         UINT wf = win_get_flags( hwnd );
         win_set_flags( hwnd, 0, WIN_SHELL_NOTIFIED | WIN_FULLSCREEN_CANDIDATE );
         if (wf & WIN_SHELL_NOTIFIED) notify_shell_hook( HSHELL_WINDOWDESTROYED, hwnd );
-        if (wf & WIN_FULLSCREEN_CANDIDATE)
-        {
-            notify_shell_hook( HSHELL_FULLSCREENEXIT_WEX, hwnd );
-            /* a full-screen tool window: the foreground went to the tray, which is told with window 0 (probe a10, case 23) */
-            if (get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_TOOLWINDOW) notify_shell_hook( HSHELL_RUDEAPPACTIVATED, 0 );
-        }
+        if (wf & WIN_FULLSCREEN_CANDIDATE) notify_shell_hook( HSHELL_FULLSCREENEXIT_WEX, hwnd );
     }
 
     if (is_child)
