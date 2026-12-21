@@ -30,7 +30,8 @@
  *  - any other SID, and every SID in a server without session 0: <prefix>/wex/protect/<SID>, 16 bytes of id and
  *    32 of secret;
  *  - the machine (CRYPTPROTECT_LOCAL_MACHINE): <prefix>/wex/protect/machine in session 0's prefix, or in the one prefix
- *    of a server without session 0. A user's server never makes one (C3): it asks session 0.
+ *    of a server without session 0. A user's server never makes one (C3): it asks session 0 (WEX_X_PROTECT).
+ * Session 0 asks a user's own server for the key of a thread impersonating that user. Only a derived key crosses.
  * Secrets are made at first use, atomically (C4). An identification or anonymous impersonation token is refused (C2).
  */
 
@@ -63,7 +64,11 @@
 #include "session0.h"
 #include "e1s_token.h"
 #include "wex_secret.h"
-#include "wex_protect.h"
+#include "accounts.h"
+#include "file.h"
+#include "handle.h"
+#include "process.h"
+#include "session0_x.h"
 
 #define PREFIX_PROTECT_DIR  "wex/protect"
 #define HOME_PROTECT_DIR    ".local/share/wineexplorer/protect"
@@ -409,35 +414,274 @@ static unsigned int prefix_secret( const struct sid *sid, int make, unsigned cha
 }
 
 /* a SID that session 0 serves itself: its own accounts (SYSTEM, LocalService, NetworkService, the machine account's
- * user) and anything that is no account of a user; a user's SID is forwarded to that user's server (step 1's third part) */
+ * user) and anything that is no account of a user; a user's SID is forwarded to that user's server (4.2) */
 static int session0_own_sid( const struct sid *sid )
 {
     return !(sid->sub_count == 5 && sid->sub_auth[0] == 21) || equal_sid( sid, security_server_user_sid() );
 }
 
-unsigned int wex_protect_secret( struct token *token, unsigned int scope, int make, const unsigned char *want_id,
-                                 unsigned char id[WEX_PROTECT_ID_SIZE], unsigned char secret[SECRET_SIZE] )
+/* the key of a blob from this server's own secrets (4.1): the machine's when SID is NULL. WANT_ID is the blob's
+ * secret id, or NULL for a new blob (MAKE) */
+static unsigned int local_key( const struct sid *sid, unsigned int scope, int make, const unsigned char *want_id,
+                               const unsigned char salt[WEX_PROTECT_SALT_SIZE], struct wex_protect_key *out )
 {
-    const struct sid *sid;
+    unsigned char secret[SECRET_SIZE];
+    unsigned int status;
 
-    if (scope == WEX_PROTECT_SCOPE_MACHINE)
+    if (!sid) status = prefix_secret( NULL, make, out->id, secret );
+    else if (session0_client && equal_sid( sid, security_server_user_sid() ))
+        status = own_secret( sid, make, want_id, out->id, secret );
+    else status = prefix_secret( sid, make, out->id, secret );
+    if (status) return status;
+    /* N3: a blob whose secret id is not this secret's gets the error, not a key */
+    if (!make && memcmp( out->id, want_id, WEX_PROTECT_ID_SIZE ))
     {
-        if (session0_client) return STATUS_NOT_IMPLEMENTED;  /* asked of session 0 (4.3); never a local file (C3) */
-        return prefix_secret( NULL, make, id, secret );
+        wex_secret_wipe( secret, sizeof(secret) );
+        return STATUS_NOT_FOUND;
     }
-    if (!(sid = token_get_user_sid( token ))) return STATUS_NO_TOKEN;
-    if (session0_client && equal_sid( sid, security_server_user_sid() ))
-        return own_secret( sid, make, want_id, id, secret );
-    if (session0_server && !session0_own_sid( sid )) return STATUS_NOT_IMPLEMENTED;  /* forwarded by SID (4.2) */
-    return prefix_secret( sid, make, id, secret );
+    memcpy( out->salt, salt, WEX_PROTECT_SALT_SIZE );
+    derive_key( secret, scope, salt, out->key );
+    wex_secret_wipe( secret, sizeof(secret) );
+    return STATUS_SUCCESS;
 }
+
+/* ---- a request another server answers (4.2, 4.3) ---- */
+
+#define PROTECT_DEADLINE 30  /* seconds: the linked server answers at once; this only ends a call to a stuck one */
+
+struct protect_call
+{
+    struct object          obj;
+    struct object         *sync;      /* signaled when the call has ended */
+    struct process        *caller;    /* only this process takes the key */
+    struct timeout_user   *timeout;
+    unsigned int           status;    /* STATUS_PENDING while it runs */
+    int                    make;
+    int                    taken;
+    struct wex_x_protect_req req;
+    struct wex_protect_key key;
+};
+
+static void protect_call_dump( struct object *obj, int verbose );
+static struct object *protect_call_get_sync( struct object *obj );
+static void protect_call_destroy( struct object *obj );
+
+static const struct object_ops protect_call_ops =
+{
+    .size     = sizeof(struct protect_call),
+    .type     = &no_type,
+    .dump     = protect_call_dump,
+    .get_sync = protect_call_get_sync,
+    .destroy  = protect_call_destroy,
+};
+
+static void protect_call_dump( struct object *obj, int verbose )
+{
+    struct protect_call *call = (struct protect_call *)obj;
+    fprintf( stderr, "Protect key call scope=%u status=%08x\n", call->req.scope, call->status );
+}
+
+static struct object *protect_call_get_sync( struct object *obj )
+{
+    struct protect_call *call = (struct protect_call *)obj;
+    return grab_object( call->sync );
+}
+
+static void protect_call_destroy( struct object *obj )
+{
+    struct protect_call *call = (struct protect_call *)obj;
+
+    if (call->timeout) remove_timeout_user( call->timeout );
+    if (call->caller) release_object( call->caller );
+    if (call->sync) release_object( call->sync );
+    wex_secret_wipe( &call->key, sizeof(call->key) );
+}
+
+static void protect_call_end( struct protect_call *call, unsigned int status )
+{
+    if (call->status != STATUS_PENDING) return;
+    if (call->timeout) remove_timeout_user( call->timeout );
+    call->timeout = NULL;
+    call->status = status;
+    signal_sync( call->sync );
+}
+
+static void protect_call_done( void *ctx, unsigned int status, const struct wex_x_header *reply, const void *body,
+                               size_t body_size )
+{
+    struct protect_call *call = ctx;
+    struct wex_x_protect_reply rep;
+
+    if (!status)
+    {
+        if (body_size != sizeof(rep)) status = STATUS_INVALID_PARAMETER;
+        else
+        {
+            memcpy( &rep, body, sizeof(rep) );
+            /* the answer is for this blob: the salt sent, and the secret id asked for */
+            if (memcmp( rep.salt, call->req.salt, sizeof(rep.salt) ) ||
+                (!call->make && memcmp( rep.id, call->req.id, sizeof(rep.id) )))
+                status = STATUS_INVALID_PARAMETER;
+            else if (call->status == STATUS_PENDING)
+            {
+                memcpy( call->key.key, rep.key, sizeof(call->key.key) );
+                memcpy( call->key.id, rep.id, sizeof(call->key.id) );
+                memcpy( call->key.salt, rep.salt, sizeof(call->key.salt) );
+            }
+            wex_secret_wipe( &rep, sizeof(rep) );
+        }
+    }
+    protect_call_end( call, status );
+    release_object( call );
+}
+
+static void protect_call_deadline( void *private )
+{
+    struct protect_call *call = private;
+
+    call->timeout = NULL;
+    fprintf( stderr, "wex_protect: a linked server did not answer a key request in %u s\n", PROTECT_DEADLINE );
+    protect_call_end( call, STATUS_IO_TIMEOUT );
+}
+
+/* ask PEER for the key; always handled: STATUS_PENDING with the call in *wait, or the error set */
+static void forward_key( struct x_peer *peer, const struct wex_x_protect_req *req, const struct sid *sid,
+                         obj_handle_t *wait )
+{
+    unsigned char body[sizeof(struct wex_x_protect_req) + sizeof(struct sid)];
+    data_size_t size = sizeof(*req);
+    struct protect_call *call;
+    unsigned int status;
+
+    if (sid)
+    {
+        if (sid_len( sid ) > sizeof(body) - sizeof(*req))
+        {
+            set_error( STATUS_INVALID_SID );
+            return;
+        }
+        memcpy( body + sizeof(*req), sid, sid_len( sid ));
+        size += sid_len( sid );
+    }
+    memcpy( body, req, sizeof(*req) );
+    if (!(call = alloc_object( &protect_call_ops ))) return;
+    call->sync = NULL;
+    call->caller = (struct process *)grab_object( current->process );
+    call->timeout = NULL;
+    call->status = STATUS_PENDING;
+    call->make = !!(req->flags & WEX_PROTECT_NEW);
+    call->taken = 0;
+    call->req = *req;
+    memset( &call->key, 0, sizeof(call->key) );
+    if (!(call->sync = create_internal_sync( 1, 0 )))
+    {
+        release_object( call );
+        return;
+    }
+    grab_object( call );  /* for the call in flight */
+    status = x_call( peer, WEX_X_PROTECT, 0, body, size, NULL, 0, NULL, 0, 0, protect_call_done, call );
+    if (status != STATUS_PENDING)
+    {
+        release_object( call );
+        set_error( status );
+        release_object( call );
+        return;
+    }
+    call->timeout = add_timeout_user( -(timeout_t)PROTECT_DEADLINE * TICKS_PER_SEC, protect_call_deadline, call );
+    if ((*wait = alloc_handle_no_access_check( current->process, call, SYNCHRONIZE, 0 )))
+        set_error( STATUS_PENDING );
+    release_object( call );
+}
+
+/* session 0: the linked server of the user whose SID this is (its own account, never an O2 copy), or NULL */
+static struct x_peer *peer_of_sid( const struct sid *sid )
+{
+    struct x_peer *peers[64];
+    unsigned int i, j, count, subauth[5];
+
+    static const unsigned char nt_authority[6] = { 0, 0, 0, 0, 0, 5 };
+
+    if (sid->sub_count != 5 || sid->sub_auth[0] != 21 || memcmp( sid->id_auth, nt_authority, sizeof(nt_authority) ))
+        return NULL;
+    count = x_peers_list( peers, ARRAY_SIZE(peers) );
+    for (i = 0; i < count; i++)
+    {
+        if (!accounts_own_sid( x_peer_uid( peers[i] ), subauth )) continue;
+        for (j = 0; j < 5; j++) if (subauth[j] != sid->sub_auth[j]) break;
+        if (j == 5) return peers[i];
+    }
+    return NULL;
+}
+
+/* ---- the linked server's side ---- */
+
+void x_protect_serve( struct x_peer *peer, const struct wex_x_header *hdr, const char *body, size_t size )
+{
+    unsigned int type = hdr->type | WEX_X_REPLY, status;
+    struct wex_x_protect_req req;
+    struct wex_x_protect_reply rep;
+    struct wex_protect_key key;
+    struct sid sid;
+    size_t sid_size;
+    int make;
+
+    if (size < sizeof(req) || hdr->desc_size || size - sizeof(req) > sizeof(sid))
+    {
+        x_peer_reply( peer, type, hdr->call, STATUS_INVALID_PARAMETER, 0, NULL, 0 );
+        return;
+    }
+    memcpy( &req, body, sizeof(req) );
+    sid_size = size - sizeof(req);
+    make = !!(req.flags & WEX_PROTECT_NEW);
+    if (req.flags & ~WEX_PROTECT_NEW)
+    {
+        x_peer_reply( peer, type, hdr->call, STATUS_INVALID_PARAMETER, 0, NULL, 0 );
+        return;
+    }
+    if (session0_server)
+    {
+        /* a user's server asks for the machine's key only (4.3): any user of the computer may */
+        if (req.scope != WEX_PROTECT_SCOPE_MACHINE || sid_size)
+        {
+            x_peer_reply( peer, type, hdr->call, STATUS_ACCESS_DENIED, 0, NULL, 0 );
+            return;
+        }
+        status = local_key( NULL, req.scope, make, req.id, req.salt, &key );
+    }
+    else
+    {
+        /* session 0 asks for this server's user's key only (4.2): the channel is session 0's alone */
+        if (sid_size) memcpy( &sid, body + sizeof(req), sid_size );
+        if (req.scope != WEX_PROTECT_SCOPE_USER || !sid_size || !sid_valid_size( &sid, sid_size ) ||
+            !equal_sid( &sid, security_server_user_sid() ))
+        {
+            x_peer_reply( peer, type, hdr->call, STATUS_ACCESS_DENIED, 0, NULL, 0 );
+            return;
+        }
+        status = local_key( &sid, req.scope, make, req.id, req.salt, &key );
+    }
+    if (status)
+    {
+        x_peer_reply( peer, type, hdr->call, status, 0, NULL, 0 );
+        return;
+    }
+    memcpy( rep.key, key.key, sizeof(rep.key) );
+    memcpy( rep.id, key.id, sizeof(rep.id) );
+    memcpy( rep.salt, key.salt, sizeof(rep.salt) );
+    x_peer_reply( peer, type, hdr->call, STATUS_SUCCESS, 0, &rep, sizeof(rep) );
+    wex_secret_wipe( &key, sizeof(key) );
+    wex_secret_wipe( &rep, sizeof(rep) );
+}
+
+/* ---- the requests ---- */
 
 DECL_HANDLER(get_protect_key)
 {
     struct token *token = thread_get_impersonation_token( current );
+    struct wex_x_protect_req fwd;
     struct wex_protect_key out;
-    unsigned char id[WEX_PROTECT_ID_SIZE], secret[SECRET_SIZE];
     const unsigned char *in = get_req_data();
+    const struct sid *sid = NULL;
     int make = !!(req->flags & WEX_PROTECT_NEW);
     unsigned int status;
 
@@ -459,43 +703,83 @@ DECL_HANDLER(get_protect_key)
         set_error( STATUS_NO_TOKEN );
         return;
     }
-    /* C2: a service holding only an identification or anonymous token gets no keys, in every server */
+    /* C2: a service holding only an identification or anonymous token gets no keys, in every server, and in session 0
+     * before anything is forwarded */
     if (token_below_impersonation( token ))
     {
         set_error( STATUS_BAD_IMPERSONATION_LEVEL );
         return;
     }
+    memset( &fwd, 0, sizeof(fwd) );
+    fwd.scope = req->scope;
+    fwd.flags = req->flags;
     if (make)
     {
-        if (!wex_random( out.salt, sizeof(out.salt) ))
+        if (!wex_random( fwd.salt, sizeof(fwd.salt) ))
         {
             set_error( STATUS_INTERNAL_ERROR );
             return;
         }
     }
-    else memcpy( out.salt, in + WEX_PROTECT_ID_SIZE, WEX_PROTECT_SALT_SIZE );
+    else
+    {
+        memcpy( fwd.id, in, WEX_PROTECT_ID_SIZE );
+        memcpy( fwd.salt, in + WEX_PROTECT_ID_SIZE, WEX_PROTECT_SALT_SIZE );
+    }
 
-    status = wex_protect_secret( token, req->scope, make, make ? NULL : in, id, secret );
+    if (req->scope == WEX_PROTECT_SCOPE_MACHINE)
+    {
+        if (session0_client)  /* asked of session 0 (4.3); never a local file (C3) */
+        {
+            struct x_peer *peer = x_peer_of_session( 0 );
+
+            if (!peer) set_error( STATUS_CONNECTION_DISCONNECTED );
+            else forward_key( peer, &fwd, NULL, &reply->wait );
+            return;
+        }
+    }
+    else
+    {
+        if (!(sid = token_get_user_sid( token )))
+        {
+            set_error( STATUS_NO_TOKEN );
+            return;
+        }
+        if (session0_server && !session0_own_sid( sid ))  /* forwarded by SID to the user's own server (4.2) */
+        {
+            struct x_peer *peer = peer_of_sid( sid );
+
+            /* no server of the user's: as Windows without the user's profile loaded (measurements 4, 8) */
+            if (!peer) set_error( STATUS_NO_SUCH_LOGON_SESSION );
+            else forward_key( peer, &fwd, sid, &reply->wait );
+            return;
+        }
+    }
+    status = local_key( sid, req->scope, make, make ? NULL : fwd.id, fwd.salt, &out );
     if (status)
     {
         set_error( status );
         return;
     }
-    /* N3: a blob whose secret id is not this secret's gets the error, not a key */
-    if (!make && memcmp( id, in, WEX_PROTECT_ID_SIZE ))
-    {
-        wex_secret_wipe( secret, sizeof(secret) );
-        set_error( STATUS_NOT_FOUND );
-        return;
-    }
-    memcpy( out.id, id, sizeof(out.id) );
-    derive_key( secret, req->scope, out.salt, out.key );
-    wex_secret_wipe( secret, sizeof(secret) );
     set_reply_data( &out, sizeof(out) );
     wex_secret_wipe( &out, sizeof(out) );
 }
 
 DECL_HANDLER(get_protect_key_result)
 {
-    set_error( STATUS_INVALID_HANDLE );  /* nothing is forwarded yet */
+    struct protect_call *call;
+
+    if (!(call = (struct protect_call *)get_handle_obj( current->process, req->wait, 0, &protect_call_ops ))) return;
+    if (call->caller != current->process) set_error( STATUS_ACCESS_DENIED );
+    else if (call->status == STATUS_PENDING) set_error( STATUS_PENDING );
+    else if (call->status) set_error( call->status );
+    else if (call->taken) set_error( STATUS_INVALID_HANDLE );  /* a key is handed out once */
+    else if (get_reply_max_size() < sizeof(call->key)) set_error( STATUS_BUFFER_TOO_SMALL );
+    else
+    {
+        set_reply_data( &call->key, sizeof(call->key) );
+        wex_secret_wipe( &call->key, sizeof(call->key) );
+        call->taken = 1;
+    }
+    release_object( call );
 }

@@ -74,7 +74,6 @@ SOURCES = \
 	wex_profile_storage.c \
 	wex_profile_storage.h \
 	wex_protect.c \
-	wex_protect.h \
 	wex_secret.c \
 	wex_secret.h \
 	window.c \
