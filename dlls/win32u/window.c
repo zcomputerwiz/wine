@@ -6775,7 +6775,8 @@ HWND WINAPI NtUserCreateWindowEx( DWORD ex_style, UNICODE_STRING *class_name,
     {
         call_hooks( WH_SHELL, HSHELL_WINDOWCREATED, (WPARAM)hwnd, 0, 0 );
         /* the shell hook window is told at the show (shell_window_changed), and of the monitor now (BINT-37) */
-        if (!(get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_TOOLWINDOW) && !is_default_ime_class( hwnd ))
+        if ((!(get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_TOOLWINDOW) || (get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_APPWINDOW)) &&
+            !is_default_ime_class( hwnd ))
             notify_shell_hook( HSHELL_MONITORCHANGED_WEX, hwnd );
     }
 

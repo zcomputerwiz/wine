@@ -2200,11 +2200,11 @@ BOOL set_active_window( HWND hwnd, HWND *prev, BOOL mouse, BOOL focus, DWORD new
             if (!is_window(hwnd)) return FALSE;
         }
 
-        /* the taskbar re-evaluates on this one (Windows 10 19045, probe a15: this is the only activation code, no
-         * HSHELL_WINDOWACTIVATED), with the window already raised. A tool window that is not WS_EX_APPWINDOW tells nothing
-         * (measured for a full-screen one; unmeasured: TOOLWINDOW together with APPWINDOW, treated as a normal window) */
-        if (!(get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_TOOLWINDOW) || (get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_APPWINDOW))
-            notify_shell_hook( HSHELL_RUDEAPPACTIVATED, hwnd );
+        /* the taskbar re-evaluates on this one (Windows 10 19045, probes a15, a16: this is the only activation code, no
+         * HSHELL_WINDOWACTIVATED), with the window already raised. A window the taskbar does not track (a tool window that is
+         * not WS_EX_APPWINDOW, which overrides it) is told as window 0 */
+        UINT ex_style = get_window_long( hwnd, GWL_EXSTYLE );
+        notify_shell_hook( HSHELL_RUDEAPPACTIVATED, (ex_style & WS_EX_TOOLWINDOW) && !(ex_style & WS_EX_APPWINDOW) ? 0 : hwnd );
     }
 
     old_thread = previous ? get_window_thread( previous, NULL ) : 0;

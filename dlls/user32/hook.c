@@ -47,7 +47,7 @@
  *       HSHELL_WINDOWDESTROYED     OK (the SHELLHOOK window at the hide or the destroy after that show)
  *       HSHELL_ACTIVATESHELLWINDOW Not implemented
  *       HSHELL_WINDOWACTIVATED     Not posted (Windows 10 posts HSHELL_RUDEAPPACTIVATED only, SHELLHOOK window)
- *       HSHELL_RUDEAPPACTIVATED    SHELLHOOK window only, on every activation except of a tool window
+ *       HSHELL_RUDEAPPACTIVATED    SHELLHOOK window only, on every activation (window 0 for a tool window the taskbar does not list)
  *       HSHELL_GETMINRECT          Not implemented
  *       HSHELL_REDRAW              Not implemented
  *       HSHELL_TASKMAN             Not implemented
