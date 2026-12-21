@@ -15419,7 +15419,9 @@ static void test_shell_hook_notifications(void)
     }
 
     /* an owned tool window that is not WS_EX_APPWINDOW is told as its owner, not as window 0, which is for an unowned tool window
-     * (Windows 10, probe a22, case 51; probe a16 for the unowned one) */
+     * (Windows 10, probe a22, case 51, measured for a WS_POPUP palette; probe a16 for the unowned one). Not measured: the owned
+     * non-popup tool window and the owned captioned frame below; they follow from the listing rule (owned and not WS_EX_APPWINDOW:
+     * not listed, told as the top of the owner chain) and from a22's note that GA_ROOTOWNER is not what Windows uses. */
     hwnd = CreateWindowA( "ShellHookTest", "owner", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 200, 200, 0, 0, cls.hInstance, NULL );
     SetForegroundWindow( hwnd );
     shellhook_pump();
