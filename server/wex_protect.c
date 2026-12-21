@@ -646,7 +646,7 @@ void x_protect_serve( struct x_peer *peer, const struct wex_x_header *hdr, const
             x_peer_reply( peer, type, hdr->call, STATUS_ACCESS_DENIED, 0, NULL, 0 );
             return;
         }
-        status = local_key( NULL, req.scope, make, req.id, req.salt, &key );
+        status = local_key( NULL, req.scope, make, make ? NULL : req.id, req.salt, &key );
     }
     else
     {
@@ -658,7 +658,7 @@ void x_protect_serve( struct x_peer *peer, const struct wex_x_header *hdr, const
             x_peer_reply( peer, type, hdr->call, STATUS_ACCESS_DENIED, 0, NULL, 0 );
             return;
         }
-        status = local_key( &sid, req.scope, make, req.id, req.salt, &key );
+        status = local_key( &sid, req.scope, make, make ? NULL : req.id, req.salt, &key );
     }
     if (status)
     {
