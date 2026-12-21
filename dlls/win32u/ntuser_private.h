@@ -111,6 +111,7 @@ struct user_thread_info
     HANDLE                        server_queue;           /* Handle to server-side queue */
     HANDLE                        idle_event;             /* Handle to the process idle event */
     LONGLONG                      last_driver_time;       /* Get/PeekMessage driver event time */
+    HWND                          activating;             /* window being raised by set_active_window */
     HWND                          top_window;             /* desktop window */
     HWND                          msg_window;             /* HWND_MESSAGE parent window */
     WORD                          msg_call_depth;         /* SendMessage recursion counter */

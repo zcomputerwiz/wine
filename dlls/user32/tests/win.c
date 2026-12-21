@@ -11980,10 +11980,8 @@ static void test_hide_window(void)
                             100, 100, 200, 200, hwnd, 0, GetModuleHandleA(NULL), NULL);
     ShowWindow(hwnd3, SW_HIDE);
     check_active_state(hwnd, hwnd, hwnd);
-    todo_wine {
     ok(GetWindow(hwnd3, GW_HWNDNEXT) == hwnd, "expected %p, got %p\n", hwnd, GetWindow(hwnd3, GW_HWNDNEXT));
     ok(GetWindow(hwnd, GW_HWNDNEXT) == hwnd2, "expected %p, got %p\n", hwnd2, GetWindow(hwnd, GW_HWNDNEXT));
-    }
 
     /* hide an owner window */
     ShowWindow(hwnd, SW_SHOW);
