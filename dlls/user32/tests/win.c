@@ -15122,6 +15122,22 @@ static const char *shellhook_codes( void )
     return buf;
 }
 
+/* the codes of the log with the activation ones (but not HSHELL_WINDOWACTIVATED), in hex */
+static const char *shellhook_codes_raw( void )
+{
+    static char buf[256];
+    unsigned int i;
+    char *p = buf;
+    *p = 0;
+    for (i = 0; i < shellhook_count; i++)
+    {
+        if (shellhook_log[i] == HSHELL_WINDOWACTIVATED) continue;
+        p += sprintf( p, "%s%x", p == buf ? "" : ",", shellhook_log[i] );
+    }
+    shellhook_count = 0;
+    return buf;
+}
+
 static LRESULT CALLBACK shellhook_child_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
 {
     if (msg == WM_CLOSE) { DestroyWindow( hwnd ); PostQuitMessage( 0 ); return 0; }
@@ -15273,6 +15289,26 @@ static void test_shell_hook_notifications(void)
     ok( i < shellhook_count || GetForegroundWindow() != owner2, "no HSHELL_RUDEAPPACTIVATED after the activation\n" );
     DestroyWindow( hwnd );
     DestroyWindow( owner2 );
+
+    /* a tool window that covers the monitor (Windows 10, probes a10 case 23 and a15): its activation tells only the start of
+     * full screen (no 0x8004), its destruction the end of it, then the activation of window 0 (no DESTROYED) */
+    hwnd = CreateWindowA( "ShellHookTest", "test", WS_POPUP | WS_VISIBLE, 100, 100, 100, 100, 0, 0, cls.hInstance, NULL );
+    SetForegroundWindow( hwnd );
+    shellhook_pump();
+    shellhook_count = 0;
+    owner2 = CreateWindowExA( WS_EX_TOOLWINDOW, "ShellHookTest", "tool", WS_POPUP, 0, 0, GetSystemMetrics( SM_CXSCREEN ),
+                              GetSystemMetrics( SM_CYSCREEN ), 0, 0, cls.hInstance, NULL );
+    ShowWindow( owner2, SW_SHOWNA );
+    shellhook_pump();
+    SetForegroundWindow( owner2 );
+    shellhook_pump();
+    got = shellhook_codes_raw();
+    ok( !strcmp( got, "35" ), "full-size tool window shown and activated: got \"%s\"\n", got );
+    DestroyWindow( owner2 );
+    shellhook_pump();
+    got = shellhook_codes_raw();
+    ok( !strcmp( got, "36,8004" ), "full-size tool window destroyed: got \"%s\"\n", got );
+    DestroyWindow( hwnd );
 
     DeregisterShellHookWindow( hook );
 done:

@@ -2201,8 +2201,10 @@ BOOL set_active_window( HWND hwnd, HWND *prev, BOOL mouse, BOOL focus, DWORD new
             if (!is_window(hwnd)) return FALSE;
         }
 
-        /* the taskbar re-evaluates on this one (Windows 10 19045), with the window already raised */
-        notify_shell_hook( HSHELL_RUDEAPPACTIVATED, hwnd );
+        /* the taskbar re-evaluates on this one (Windows 10 19045), with the window already raised. A tool window tells nothing
+         * (probe a15: measured for a full-screen one, and for a small one that does not take the foreground; unmeasured: a small
+         * tool window activated, and TOOLWINDOW together with APPWINDOW) */
+        if (!(get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_TOOLWINDOW)) notify_shell_hook( HSHELL_RUDEAPPACTIVATED, hwnd );
     }
 
     old_thread = previous ? get_window_thread( previous, NULL ) : 0;

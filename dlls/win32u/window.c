@@ -6123,7 +6123,12 @@ static BOOL user_destroy_window( HWND hwnd, BOOL winevent )
         UINT wf = win_get_flags( hwnd );
         win_set_flags( hwnd, 0, WIN_SHELL_NOTIFIED | WIN_FULLSCREEN_CANDIDATE );
         if (wf & WIN_SHELL_NOTIFIED) notify_shell_hook( HSHELL_WINDOWDESTROYED, hwnd );
-        if (wf & WIN_FULLSCREEN_CANDIDATE) notify_shell_hook( HSHELL_FULLSCREENEXIT_WEX, hwnd );
+        if (wf & WIN_FULLSCREEN_CANDIDATE)
+        {
+            notify_shell_hook( HSHELL_FULLSCREENEXIT_WEX, hwnd );
+            /* a full-screen tool window: the foreground went to the tray, which is told with window 0 (probe a10, case 23) */
+            if (get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_TOOLWINDOW) notify_shell_hook( HSHELL_RUDEAPPACTIVATED, 0 );
+        }
     }
 
     if (is_child)
