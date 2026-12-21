@@ -2609,7 +2609,8 @@ static HRESULT _SHGetProfilesValue(HKEY profilesKey, LPCWSTR szValueName,
         lRet = RegSetValueExW(profilesKey, szValueName, 0, REG_EXPAND_SZ,
                               (LPBYTE)szValue,
                               (lstrlenW(szValue) + 1) * sizeof(WCHAR));
-        if (lRet)
+        /* a process that opened the key read-only (_SHOpenProfilesKey) cannot save the default: it still uses it */
+        if (lRet && lRet != ERROR_ACCESS_DENIED)
             hr = HRESULT_FROM_WIN32(lRet);
         else
             hr = S_OK;
