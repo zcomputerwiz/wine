@@ -213,6 +213,124 @@ static void test_simpleroundtrip(const char *plaintext)
     LocalFree(encrypted.pbData);
 }
 
+/* Wine's v2 blob: "Wine Crypt32 v2" in info0 (after count0), the secret id in info1 (after count1) */
+static BOOL is_wine_v2(const DATA_BLOB *blob)
+{
+    return blob->cbData > 40 && !memcmp(blob->pbData + 4, "Wine Crypt32 v2", 16);
+}
+
+static void test_scopes_and_changes(void)
+{
+    static const char text[] = "protected in both scopes";
+    DATA_BLOB plain, user1, user2, machine, out;
+    BOOL ret;
+    DWORD i;
+
+    plain.pbData = (BYTE *)text;
+    plain.cbData = sizeof(text);
+
+    ret = CryptProtectData(&plain, L"one", NULL, NULL, NULL, 0, &user1);
+    ok(ret, "CryptProtectData failed, error %lu\n", GetLastError());
+    ret = CryptProtectData(&plain, L"one", NULL, NULL, NULL, 0, &user2);
+    ok(ret, "CryptProtectData failed, error %lu\n", GetLastError());
+    /* a new salt, so a new key, every time */
+    ok(user1.cbData != user2.cbData || memcmp(user1.pbData, user2.pbData, user1.cbData),
+       "two blobs of the same data are the same\n");
+
+    SetLastError(0xdeadbeef);
+    ret = CryptProtectData(&plain, L"machine", NULL, NULL, NULL, CRYPTPROTECT_LOCAL_MACHINE, &machine);
+    ok(ret, "CryptProtectData (machine) failed, error %lu\n", GetLastError());
+    out.pbData = NULL;
+    ret = CryptUnprotectData(&machine, NULL, NULL, NULL, NULL, 0, &out);
+    ok(ret, "CryptUnprotectData (machine) failed, error %lu\n", GetLastError());
+    ok(ret && out.cbData == sizeof(text) && !memcmp(out.pbData, text, sizeof(text)), "machine round trip\n");
+    LocalFree(out.pbData);
+
+    /* a fresh blob needs no new protection */
+    SetLastError(0xdeadbeef);
+    out.pbData = NULL;
+    ret = CryptUnprotectData(&user1, NULL, NULL, NULL, NULL, CRYPTPROTECT_VERIFY_PROTECTION, &out);
+    ok(ret, "CryptUnprotectData (verify) failed, error %lu\n", GetLastError());
+    ok(GetLastError() == ERROR_SUCCESS, "verify: last error %#lx\n", GetLastError());
+    LocalFree(out.pbData);
+
+    /* any changed byte of the encrypted part or the MAC fails as a wrong entropy does */
+    for (i = user1.cbData - 70; i < user1.cbData; i += 23)
+    {
+        user1.pbData[i] ^= 0x40;
+        SetLastError(0xdeadbeef);
+        out.pbData = NULL;
+        ret = CryptUnprotectData(&user1, NULL, NULL, NULL, NULL, 0, &out);
+        ok(!ret, "a blob changed at %lu was decrypted\n", i);
+        ok(GetLastError() == ERROR_INVALID_DATA, "changed at %lu: error %lu\n", i, GetLastError());
+        if (ret) LocalFree(out.pbData);
+        user1.pbData[i] ^= 0x40;
+    }
+
+    if (is_wine_v2(&user2))
+    {
+        /* the scope is covered by the MAC: a machine blob relabelled as a user blob fails */
+        DWORD scope_off = 4 + 16 + 4 + 16 + 4, desc_len;
+
+        /* a blob whose secret id is not among the caller's: "no such key" (DPAPI_SECRETS.md 4.4) */
+        user2.pbData[4 + 16 + 4] ^= 0x01;
+        SetLastError(0xdeadbeef);
+        out.pbData = NULL;
+        ret = CryptUnprotectData(&user2, NULL, NULL, NULL, NULL, 0, &out);
+        ok(!ret, "a blob of an unknown secret id was decrypted\n");
+        ok(GetLastError() == NTE_BAD_KEY_STATE, "unknown secret id: error %#lx\n", GetLastError());
+        user2.pbData[4 + 16 + 4] ^= 0x01;
+
+        memcpy(&desc_len, machine.pbData + scope_off, sizeof(desc_len));
+        scope_off = 4 + 16 + 4 + 16 + 4 + 4 + desc_len + 4 + 4 + 4;  /* the scope inside data0 */
+        ok(machine.pbData[scope_off] == 1, "machine scope not found at %lu\n", scope_off);
+        machine.pbData[scope_off] = 0;
+        SetLastError(0xdeadbeef);
+        ret = CryptUnprotectData(&machine, NULL, NULL, NULL, NULL, 0, &out);
+        ok(!ret, "a relabelled machine blob was decrypted\n");
+        ok(GetLastError() == NTE_BAD_KEY_STATE || GetLastError() == ERROR_INVALID_DATA,
+           "relabelled: error %lu\n", GetLastError());
+        machine.pbData[scope_off] = 1;
+    }
+    LocalFree(user1.pbData);
+    LocalFree(user2.pbData);
+    LocalFree(machine.pbData);
+}
+
+/* a caller that holds only an identification or anonymous token gets no keys (measured on Windows) */
+static void test_impersonation_level(void)
+{
+    static const char text[] = "level";
+    DATA_BLOB plain, blob, out;
+    BOOL ret;
+
+    plain.pbData = (BYTE *)text;
+    plain.cbData = sizeof(text);
+    ret = CryptProtectData(&plain, NULL, NULL, NULL, NULL, 0, &blob);
+    ok(ret, "CryptProtectData failed, error %lu\n", GetLastError());
+    if (!ret) return;
+
+    ret = ImpersonateSelf(SecurityIdentification);
+    ok(ret, "ImpersonateSelf failed, error %lu\n", GetLastError());
+    SetLastError(0xdeadbeef);
+    out.pbData = NULL;
+    ret = CryptProtectData(&plain, NULL, NULL, NULL, NULL, 0, &out);
+    ok(!ret, "protected at the identification level\n");
+    ok(GetLastError() == ERROR_ENCRYPTION_FAILED, "identification, protect: error %lu\n", GetLastError());
+    if (ret) LocalFree(out.pbData);
+    SetLastError(0xdeadbeef);
+    ret = CryptUnprotectData(&blob, NULL, NULL, NULL, NULL, 0, &out);
+    ok(!ret, "unprotected at the identification level\n");
+    ok(GetLastError() == ERROR_ACCESS_DENIED, "identification, unprotect: error %lu\n", GetLastError());
+    if (ret) LocalFree(out.pbData);
+    RevertToSelf();
+
+    ret = CryptUnprotectData(&blob, NULL, NULL, NULL, NULL, 0, &out);
+    ok(ret, "CryptUnprotectData after RevertToSelf failed, error %lu\n", GetLastError());
+    if (ret) LocalFree(out.pbData);
+    LocalFree(blob.pbData);
+}
+
 START_TEST(protectdata)
 {
     protected = FALSE;
@@ -220,6 +338,8 @@ START_TEST(protectdata)
     test_cryptunprotectdata();
     test_simpleroundtrip("");
     test_simpleroundtrip("hello");
+    test_scopes_and_changes();
+    test_impersonation_level();
 
     /* deinit globals here */
     if (cipher.pbData) LocalFree(cipher.pbData);

@@ -366,6 +366,8 @@ DECL_HANDLER(get_elevation_policy);
 DECL_HANDLER(set_user_shared_data);
 DECL_HANDLER(set_user_shared_data_version);
 DECL_HANDLER(lookup_account_sid);
+DECL_HANDLER(get_protect_key);
+DECL_HANDLER(get_protect_key_result);
 
 typedef void (*req_handler)( const void *req, void *reply );
 static const req_handler req_handlers[REQ_NB_REQUESTS] =
@@ -729,6 +731,8 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_set_user_shared_data,
     (req_handler)req_set_user_shared_data_version,
     (req_handler)req_lookup_account_sid,
+    (req_handler)req_get_protect_key,
+    (req_handler)req_get_protect_key_result,
 };
 
 C_ASSERT( sizeof(abstime_t) == 8 );
@@ -2802,3 +2806,11 @@ C_ASSERT( sizeof(struct set_user_shared_data_version_request) == 32 );
 C_ASSERT( sizeof(struct lookup_account_sid_request) == 16 );
 C_ASSERT( offsetof(struct lookup_account_sid_reply, domain) == 8 );
 C_ASSERT( sizeof(struct lookup_account_sid_reply) == 16 );
+C_ASSERT( offsetof(struct get_protect_key_request, scope) == 12 );
+C_ASSERT( offsetof(struct get_protect_key_request, flags) == 16 );
+C_ASSERT( sizeof(struct get_protect_key_request) == 24 );
+C_ASSERT( offsetof(struct get_protect_key_reply, wait) == 8 );
+C_ASSERT( sizeof(struct get_protect_key_reply) == 16 );
+C_ASSERT( offsetof(struct get_protect_key_result_request, wait) == 12 );
+C_ASSERT( sizeof(struct get_protect_key_result_request) == 16 );
+C_ASSERT( sizeof(struct get_protect_key_result_reply) == 8 );

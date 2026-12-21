@@ -2192,3 +2192,46 @@ NTSTATUS WINAPI NtLookupWexAccountSid( PSID sid, WCHAR *name, ULONG *size, ULONG
     SERVER_END_REQ;
     return status;
 }
+
+
+/* WineExplorer (docs/DPAPI_SECRETS.md 4.2) private export for crypt32: the key of a CryptProtectData blob. scope is
+ * WEX_PROTECT_SCOPE_USER or _MACHINE; flags WEX_PROTECT_NEW for a new blob (in is NULL), else in holds the blob's
+ * secret id (16 bytes) then its salt (16). out receives the key (32), the secret id (16) and the salt (16). A request
+ * that another server answers comes back pending with a handle: wait for it, then fetch the answer. */
+NTSTATUS WINAPI NtWexGetProtectKey( ULONG scope, ULONG flags, const UCHAR *in, UCHAR *out )
+{
+    struct wex_protect_key key;
+    HANDLE wait = 0;
+    NTSTATUS status;
+
+    if (!out || (!(flags & WEX_PROTECT_NEW) && !in)) return STATUS_INVALID_PARAMETER;
+    SERVER_START_REQ( get_protect_key )
+    {
+        req->scope = scope;
+        req->flags = flags;
+        if (!(flags & WEX_PROTECT_NEW)) wine_server_add_data( req, in, WEX_PROTECT_ID_SIZE + WEX_PROTECT_SALT_SIZE );
+        wine_server_set_reply( req, &key, sizeof(key) );
+        status = wine_server_call( req );
+        if (status == STATUS_PENDING) wait = wine_server_ptr_handle( reply->wait );
+        else if (!status && wine_server_reply_size( reply ) != sizeof(key)) status = STATUS_INTERNAL_ERROR;
+    }
+    SERVER_END_REQ;
+    if (status == STATUS_PENDING)
+    {
+        if (!(status = NtWaitForSingleObject( wait, FALSE, NULL )))
+        {
+            SERVER_START_REQ( get_protect_key_result )
+            {
+                req->wait = wine_server_obj_handle( wait );
+                wine_server_set_reply( req, &key, sizeof(key) );
+                status = wine_server_call( req );
+                if (!status && wine_server_reply_size( reply ) != sizeof(key)) status = STATUS_INTERNAL_ERROR;
+            }
+            SERVER_END_REQ;
+        }
+        NtClose( wait );
+    }
+    if (!status) memcpy( out, &key, sizeof(key) );
+    RtlSecureZeroMemory( &key, sizeof(key) );
+    return status;
+}
