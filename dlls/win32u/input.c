@@ -2134,6 +2134,24 @@ static BOOL needs_activation_raise( HWND hwnd )
     return FALSE;
 }
 
+/* a window the taskbar does not track: a tool window that is not WS_EX_APPWINDOW, the shell's own windows. The activation of one
+ * is told to the shell hook window as window 0 (Windows 10, probes a16, a17). Not measured: a MessageBox's own activation tells
+ * nothing on Windows (probe a19, 48a), here it is told as its root owner like any owned window. */
+static BOOL is_untracked_window( HWND hwnd )
+{
+    static const WCHAR tray_class[] = {'S','h','e','l','l','_','T','r','a','y','W','n','d'};
+    static const WCHAR view_class[] = {'S','H','E','L','L','D','L','L','_','D','e','f','V','i','e','w'};
+    WCHAR nameW[MAX_ATOM_LEN + 1];
+    UNICODE_STRING name = RTL_CONSTANT_STRING( nameW );
+    UINT ex_style = get_window_long( hwnd, GWL_EXSTYLE );
+
+    if ((ex_style & WS_EX_TOOLWINDOW) && !(ex_style & WS_EX_APPWINDOW)) return TRUE;
+    if (hwnd == get_shell_window()) return TRUE;
+    name.Length = NtUserGetClassName( hwnd, FALSE, &name ) * sizeof(WCHAR);
+    return (name.Length == sizeof(tray_class) && !memcmp( name.Buffer, tray_class, sizeof(tray_class) )) ||
+           (name.Length == sizeof(view_class) && !memcmp( name.Buffer, view_class, sizeof(view_class) ));
+}
+
 /*******************************************************************
  *		set_active_window
  */
@@ -2179,7 +2197,6 @@ BOOL set_active_window( HWND hwnd, HWND *prev, BOOL mouse, BOOL focus, DWORD new
     if (hwnd)
     {
         NtUserNotifyWinEvent( EVENT_SYSTEM_FOREGROUND, hwnd, 0, 0 );
-        notify_shell_hook( HSHELL_WINDOWACTIVATED, hwnd );
 
         /* send palette messages */
         if (send_message( hwnd, WM_QUERYNEWPALETTE, 0, 0 ))
@@ -2199,6 +2216,24 @@ BOOL set_active_window( HWND hwnd, HWND *prev, BOOL mouse, BOOL focus, DWORD new
             NtUserSetWindowPos( hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE );
             info->activating = old_marker;
             if (!is_window(hwnd)) return FALSE;
+        }
+
+        /* the taskbar re-evaluates on this one (Windows 10 19045, probes a15, a16: this is the only activation code, no
+         * HSHELL_WINDOWACTIVATED), with the window already raised. A window the taskbar does not track (a tool window that is
+         * not WS_EX_APPWINDOW, which overrides it, or a window of the shell) is told as window 0 */
+        if (get_window_long( hwnd, GWL_STYLE ) & WS_VISIBLE)   /* a window activated while hidden tells nothing, nor at its show (a21) */
+        {
+            HWND reported = hwnd;
+
+            /* an owned window that the taskbar does not list is told as the top of its owner chain (probes a19, a22). Not
+             * GA_ROOTOWNER, which follows the parent and gives the owner of a WS_POPUP window only */
+            if (get_window_relative( hwnd, GW_OWNER ) && !(get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_APPWINDOW))
+            {
+                HWND owner;
+
+                while ((owner = get_window_relative( reported, GW_OWNER ))) reported = owner;
+            }
+            notify_shell_hook( HSHELL_RUDEAPPACTIVATED, is_untracked_window( reported ) ? 0 : reported );
         }
     }
 
