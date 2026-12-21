@@ -894,24 +894,26 @@ struct dedicated_start
 static DWORD WINAPI dedicated_thread_proc( void *arg )
 {
     struct dedicated_start *start = arg;
+    DISPATCHERQUEUE_THREAD_APARTMENTTYPE apartment = start->apartment;
     struct dispatcher_queue *queue;
-    HRESULT init_hr = E_FAIL;
+    HRESULT init_hr = E_FAIL, hr;
     MSG msg;
 
     SetThreadDescription( GetCurrentThread(), L"wine_dispatcherqueue" );
 
-    if (start->apartment == DQTAT_COM_STA) init_hr = CoInitializeEx( NULL, COINIT_APARTMENTTHREADED );
-    else if (start->apartment == DQTAT_COM_ASTA) init_hr = RoInitialize( RO_INIT_SINGLETHREADED );
+    if (apartment == DQTAT_COM_STA) init_hr = CoInitializeEx( NULL, COINIT_APARTMENTTHREADED );
+    else if (apartment == DQTAT_COM_ASTA) init_hr = RoInitialize( RO_INIT_SINGLETHREADED );
 
-    if (SUCCEEDED(start->hr = queue_create_current( TRUE, &queue )))
+    if (SUCCEEDED(hr = queue_create_current( TRUE, &queue )))
     {
         /* one reference for this thread, one for the creator */
         IDispatcherQueue_AddRef( &queue->IDispatcherQueue_iface );
         start->queue = queue;
     }
+    start->hr = hr;
     SetEvent( start->ready );
 
-    if (SUCCEEDED(start->hr))
+    if (SUCCEEDED(hr))
     {
         while (GetMessageW( &msg, NULL, 0, 0 ) > 0)
         {
@@ -923,7 +925,7 @@ static DWORD WINAPI dedicated_thread_proc( void *arg )
 
     if (SUCCEEDED(init_hr))
     {
-        if (start->apartment == DQTAT_COM_ASTA) RoUninitialize();
+        if (apartment == DQTAT_COM_ASTA) RoUninitialize();
         else CoUninitialize();
     }
     return 0;
@@ -948,7 +950,12 @@ HRESULT dispatcher_queue_create( DISPATCHERQUEUE_THREAD_TYPE type, DISPATCHERQUE
 
     if (!(start = calloc( 1, sizeof(*start) ))) return E_OUTOFMEMORY;
     start->apartment = apartment;
-    start->ready = CreateEventW( NULL, TRUE, FALSE, NULL );
+    if (!(start->ready = CreateEventW( NULL, TRUE, FALSE, NULL )))
+    {
+        hr = HRESULT_FROM_WIN32( GetLastError() );
+        free( start );
+        return hr;
+    }
     if (!(thread = CreateThread( NULL, 0, dedicated_thread_proc, start, 0, NULL )))
     {
         hr = HRESULT_FROM_WIN32( GetLastError() );

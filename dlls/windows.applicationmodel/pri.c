@@ -363,7 +363,8 @@ static HRESULT read_map( const struct reader *r, const struct section *sections,
         if (decision >= d->decision_count) continue;
         set_first = get16( r, d->decisions + 4 * (UINT64)decision );
         set_count = get16( r, d->decisions + 4 * (UINT64)decision + 2 );
-        if ((UINT64)first + set_count > candidate_count || (UINT64)set_first + set_count > d->index_count) continue;
+        if ((UINT64)first + set_count > candidate_count || (UINT64)set_first + set_count > d->index_count ||
+            (UINT64)done + set_count > candidate_count) continue;
 
         item->name = names[i];
         names[i] = NULL;

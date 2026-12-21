@@ -1119,23 +1119,32 @@ static HRESULT WINAPI application_data_SetVersionAsync( IApplicationData *iface,
 
 static void delete_tree( const WCHAR *directory, BOOL remove_directory )
 {
-    WCHAR pattern[MAX_PATH], path[MAX_PATH];
+    size_t dir_len = wcslen( directory ), path_len;
+    WCHAR *pattern, *path;
     WIN32_FIND_DATAW data;
     HANDLE find;
 
-    swprintf( pattern, ARRAY_SIZE(pattern), L"%s\\*", directory );
-    if ((find = FindFirstFileW( pattern, &data )) != INVALID_HANDLE_VALUE)
+    if (!(pattern = malloc( (dir_len + 3) * sizeof(WCHAR) ))) return;
+    swprintf( pattern, dir_len + 3, L"%s\\*", directory );
+    find = FindFirstFileW( pattern, &data );
+    free( pattern );
+    if (find != INVALID_HANDLE_VALUE)
     {
         do
         {
             if (!wcscmp( data.cFileName, L"." ) || !wcscmp( data.cFileName, L".." )) continue;
-            swprintf( path, ARRAY_SIZE(path), L"%s\\%s", directory, data.cFileName );
-            if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) delete_tree( path, TRUE );
+            path_len = dir_len + wcslen( data.cFileName ) + 2;
+            if (!(path = malloc( path_len * sizeof(WCHAR) ))) continue;
+            swprintf( path, path_len, L"%s\\%s", directory, data.cFileName );
+            if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+                delete_tree( path, TRUE );
             else
             {
-                SetFileAttributesW( path, FILE_ATTRIBUTE_NORMAL );
-                DeleteFileW( path );
+                if (data.dwFileAttributes & FILE_ATTRIBUTE_READONLY) SetFileAttributesW( path, FILE_ATTRIBUTE_NORMAL );
+                if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) RemoveDirectoryW( path );
+                else DeleteFileW( path );
             }
+            free( path );
         }
         while (FindNextFileW( find, &data ));
         FindClose( find );
