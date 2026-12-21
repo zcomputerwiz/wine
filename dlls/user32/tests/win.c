@@ -15479,6 +15479,222 @@ done:
     UnregisterClassA( "ShellHookTest", cls.hInstance );
 }
 
+/* activation, the z-order and the shell hook: only a window that comes to the foreground is raised and told */
+static HWND raise_hook;
+#define WM_RAISE_SETACTIVE     (WM_APP + 1)
+#define WM_RAISE_SETFOREGROUND (WM_APP + 2)
+#define WM_RAISE_GETACTIVE     (WM_APP + 3)
+
+static LRESULT CALLBACK raise_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
+{
+    switch (msg)
+    {
+    case WM_RAISE_SETACTIVE: SetActiveWindow( hwnd ); return (LRESULT)GetActiveWindow();
+    case WM_RAISE_SETFOREGROUND: return SetForegroundWindow( (HWND)wparam );
+    case WM_RAISE_GETACTIVE: return (LRESULT)GetActiveWindow();
+    case WM_CLOSE: PostQuitMessage( 0 ); return 0;
+    }
+    return DefWindowProcA( hwnd, msg, wparam, lparam );
+}
+
+static HWND create_raise_window( const char *name, int x )
+{
+    HWND hwnd = CreateWindowExA( 0, "ActivationRaise", name, WS_POPUP, x, 100, 200, 200, 0, 0, GetModuleHandleA( NULL ), NULL );
+    ok( hwnd != 0, "failed to create a window\n" );
+    ShowWindow( hwnd, SW_SHOWNOACTIVATE );
+    return hwnd;
+}
+
+static void register_raise_class(void)
+{
+    WNDCLASSA cls = {0};
+    cls.lpfnWndProc = raise_wndproc;
+    cls.hInstance = GetModuleHandleA( NULL );
+    cls.hbrBackground = GetStockObject( WHITE_BRUSH );
+    cls.lpszClassName = "ActivationRaise";
+    RegisterClassA( &cls );
+}
+
+static void raise_message_loop(void)
+{
+    MSG msg;
+    while (GetMessageA( &msg, 0, 0, 0 ) > 0) { TranslateMessage( &msg ); DispatchMessageA( &msg ); }
+}
+
+/* the helper process: one window that is shown without being activated */
+static void test_activation_raise_child(void)
+{
+    HWND hwnd;
+    register_raise_class();
+    hwnd = create_raise_window( "raise process", 200 );
+    raise_message_loop();
+    DestroyWindow( hwnd );
+}
+
+static DWORD WINAPI raise_thread_proc( void *param )
+{
+    HWND hwnd = create_raise_window( "raise thread", 200 );
+    SetEvent( param );
+    raise_message_loop();
+    DestroyWindow( hwnd );
+    return 0;
+}
+
+/* how often hwnd was told as activated; anything else that was told as activated is a failure */
+static void check_activated( HWND hwnd, unsigned int expect, const char *what, const char *step )
+{
+    unsigned int i, count = 0, others = 0;
+
+    shellhook_pump();
+    for (i = 0; i < shellhook_count; i++)
+    {
+        if ((shellhook_log[i] & ~0x8000) != HSHELL_WINDOWACTIVATED) continue;
+        if ((HWND)shellhook_lp[i] == hwnd) count++;
+        else others++;
+    }
+    shellhook_count = 0;
+    if (!raise_hook) return;
+    ok( count == expect, "%s: %s: told %u times, expected %u\n", what, step, count, expect );
+    ok( !others, "%s: %s: another window was told %u times\n", what, step, others );
+}
+
+static BOOL is_above( HWND hwnd, HWND below )
+{
+    while ((hwnd = GetWindow( hwnd, GW_HWNDNEXT ))) if (hwnd == below) return TRUE;
+    return FALSE;
+}
+
+/* main and hwnd overlap; hwnd belongs to another thread or process, and is the active window of its thread at the end */
+static void check_activation_raise( HWND main, HWND hwnd, const char *what )
+{
+    HWND active;
+    POINT pos;
+
+    SetForegroundWindow( main );
+    SetWindowPos( main, HWND_TOP, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE );
+    flush_events( TRUE );
+    ok( GetForegroundWindow() == main, "%s: got foreground %p, expected %p\n", what, GetForegroundWindow(), main );
+    ok( is_above( main, hwnd ), "%s: the foreground window is not on top at the start\n", what );
+    shellhook_pump();
+    shellhook_count = 0;
+
+    /* it becomes the active window of its thread in the background */
+    active = (HWND)SendMessageA( hwnd, WM_RAISE_SETACTIVE, 0, 0 );
+    flush_events( TRUE );
+    ok( active == hwnd, "%s: got active %p, expected %p\n", what, active, hwnd );
+    ok( GetForegroundWindow() == main, "%s: got foreground %p, expected %p\n", what, GetForegroundWindow(), main );
+    ok( is_above( main, hwnd ), "%s: a window activated in the background covers the foreground window\n", what );
+    check_activated( hwnd, 0, what, "active in the background" );
+
+    /* it comes to the front, with the thread's active window unchanged */
+    SetForegroundWindow( hwnd );
+    flush_events( TRUE );
+    ok( GetForegroundWindow() == hwnd, "%s: got foreground %p, expected %p\n", what, GetForegroundWindow(), hwnd );
+    ok( is_above( hwnd, main ), "%s: a window already active was not raised when it came to the foreground\n", what );
+    check_activated( hwnd, 1, what, "brought to the front" );
+
+    SendMessageA( hwnd, WM_RAISE_SETACTIVE, 0, 0 );
+    flush_events( TRUE );
+    check_activated( hwnd, 0, what, "activated again" );
+
+    /* the foreground thread gives the foreground back */
+    SendMessageA( hwnd, WM_RAISE_SETFOREGROUND, (WPARAM)main, 0 );
+    flush_events( TRUE );
+    ok( GetForegroundWindow() == main, "%s: got foreground %p, expected %p\n", what, GetForegroundWindow(), main );
+    ok( is_above( main, hwnd ), "%s: the window was not raised when the foreground came back\n", what );
+    check_activated( main, 1, what, "the foreground came back" );
+
+    /* a click on the part of it that can be seen; its thread has no active window now */
+    active = (HWND)SendMessageA( hwnd, WM_RAISE_GETACTIVE, 0, 0 );
+    ok( !active, "%s: got active %p\n", what, active );
+    GetCursorPos( &pos );
+    SetCursorPos( 350, 200 );
+    mouse_event( MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0 );
+    mouse_event( MOUSEEVENTF_LEFTUP, 0, 0, 0, 0 );
+    flush_events( TRUE );
+    ok( GetForegroundWindow() == hwnd, "%s: got foreground %p after the click, expected %p\n", what, GetForegroundWindow(), hwnd );
+    ok( is_above( hwnd, main ), "%s: the clicked window was not raised\n", what );
+    check_activated( hwnd, 1, what, "clicked" );
+    SetCursorPos( pos.x, pos.y );
+}
+
+static void test_activation_raise( char **argv )
+{
+    PROCESS_INFORMATION info;
+    STARTUPINFOA startup = { sizeof(startup) };
+    HWND main, main2, hwnd;
+    WNDCLASSA cls = {0};
+    HANDLE thread, event;
+    char cmd[MAX_PATH];
+    unsigned int i;
+
+    register_raise_class();
+    cls.lpfnWndProc = shellhook_proc;
+    cls.hInstance = GetModuleHandleA( NULL );
+    cls.lpszClassName = "ActivationRaiseHook";
+    RegisterClassA( &cls );
+    shellhook_msg = RegisterWindowMessageA( "SHELLHOOK" );
+    raise_hook = CreateWindowA( "ActivationRaiseHook", "hook", WS_POPUP, 0, 0, 10, 10, 0, 0, cls.hInstance, NULL );
+    if (!RegisterShellHookWindow( raise_hook ))
+    {
+        win_skip( "RegisterShellHookWindow failed, error %lu\n", GetLastError() );
+        DestroyWindow( raise_hook );
+        raise_hook = 0;
+    }
+    main = create_raise_window( "raise main", 100 );
+
+    /* the same thread */
+    main2 = create_raise_window( "raise main 2", 200 );
+    SetForegroundWindow( main );
+    SetWindowPos( main, HWND_TOP, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE );
+    flush_events( TRUE );
+    SetForegroundWindow( main2 );
+    flush_events( TRUE );
+    ok( is_above( main2, main ), "the window was not raised by SetForegroundWindow\n" );
+    SetActiveWindow( main );
+    ok( is_above( main, main2 ), "the window was not raised by SetActiveWindow in the foreground thread\n" );
+    DestroyWindow( main2 );
+
+    event = CreateEventA( NULL, FALSE, FALSE, NULL );
+    thread = CreateThread( NULL, 0, raise_thread_proc, event, 0, NULL );
+    WaitForSingleObject( event, 5000 );
+    hwnd = FindWindowA( "ActivationRaise", "raise thread" );
+    ok( hwnd != 0, "no window of the thread\n" );
+    check_activation_raise( main, hwnd, "thread" );
+    PostMessageA( hwnd, WM_CLOSE, 0, 0 );
+    WaitForSingleObject( thread, 5000 );
+    CloseHandle( thread );
+    CloseHandle( event );
+
+    sprintf( cmd, "\"%s\" win activation_raise_child", argv[0] );
+    ok( CreateProcessA( NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &info ), "CreateProcess failed\n" );
+    for (i = 0, hwnd = 0; i < 100 && !hwnd; i++)
+    {
+        flush_events( FALSE );
+        Sleep( 100 );
+        hwnd = FindWindowA( "ActivationRaise", "raise process" );
+    }
+    ok( hwnd != 0, "no window of the other process\n" );
+    if (hwnd)
+    {
+        Sleep( 200 );
+        check_activation_raise( main, hwnd, "process" );
+        PostMessageA( hwnd, WM_CLOSE, 0, 0 );
+    }
+    wait_child_process( &info );
+    CloseHandle( info.hProcess );
+    CloseHandle( info.hThread );
+
+    DestroyWindow( main );
+    if (raise_hook)
+    {
+        DeregisterShellHookWindow( raise_hook );
+        DestroyWindow( raise_hook );
+    }
+    UnregisterClassA( "ActivationRaiseHook", GetModuleHandleA( NULL ) );
+    UnregisterClassA( "ActivationRaise", GetModuleHandleA( NULL ) );
+}
+
 START_TEST(win)
 {
     char **argv;
@@ -15523,6 +15739,12 @@ START_TEST(win)
             other_process_proc(hwnd);
             return;
         }
+    }
+
+    if (argc == 3 && !strcmp(argv[2], "activation_raise_child"))
+    {
+        test_activation_raise_child();
+        return;
     }
 
     if (argc == 3 && !strcmp(argv[2], "shellhook_child"))
@@ -15711,4 +15933,5 @@ START_TEST(win)
     test_shell_window();
     test_shell_tray();
     test_shell_hook_notifications();
+    test_activation_raise( argv );
 }
