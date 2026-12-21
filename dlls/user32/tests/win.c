@@ -11999,9 +11999,78 @@ static void test_hide_window(void)
     DestroyWindow(hwnd);
 }
 
+struct minimize_thread_data
+{
+    HANDLE ready, go, done;
+    HWND w1, w2, active_before, active_after, focus_before, focus_after, fg_before, fg_after;
+};
+
+static DWORD WINAPI minimize_thread_proc( void *param )
+{
+    struct minimize_thread_data *data = param;
+    MSG msg;
+
+    data->w1 = CreateWindowExA(0, "MainWindowClass", "Minimize thread 1", WS_POPUP | WS_VISIBLE,
+                               100, 100, 100, 100, 0, 0, GetModuleHandleA(NULL), NULL);
+    data->w2 = CreateWindowExA(0, "MainWindowClass", "Minimize thread 2", WS_POPUP | WS_VISIBLE,
+                               100, 100, 100, 100, 0, 0, GetModuleHandleA(NULL), NULL);
+    SetEvent(data->ready);
+    WaitForSingleObject(data->go, 5000);
+    /* the thread lost its active window when the main window became the foreground window */
+    SetActiveWindow(data->w2);
+    data->active_before = GetActiveWindow();
+    data->focus_before = GetFocus();
+    data->fg_before = GetForegroundWindow();
+    ShowWindow(data->w2, SW_MINIMIZE);
+    data->active_after = GetActiveWindow();
+    data->focus_after = GetFocus();
+    data->fg_after = GetForegroundWindow();
+    SetEvent(data->done);
+    while (PeekMessageA(&msg, 0, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
+    DestroyWindow(data->w1);
+    DestroyWindow(data->w2);
+    return 0;
+}
+
+/* a thread that is not the foreground one minimizes its active window: the window stays the active one, the thread has no
+ * focus window any more, and the foreground stays where it was */
+static void test_minimize_background_thread(HWND hwndMain)
+{
+    struct minimize_thread_data data = {0};
+    HANDLE thread;
+
+    data.ready = CreateEventA(NULL, FALSE, FALSE, NULL);
+    data.go = CreateEventA(NULL, FALSE, FALSE, NULL);
+    data.done = CreateEventA(NULL, FALSE, FALSE, NULL);
+    thread = CreateThread(NULL, 0, minimize_thread_proc, &data, 0, NULL);
+    WaitForSingleObject(data.ready, 5000);
+    SetForegroundWindow(hwndMain);
+    SetEvent(data.go);
+    WaitForSingleObject(data.done, 5000);
+    ok(data.active_before == data.w2, "got active %p, expected %p\n", data.active_before, data.w2);
+    ok(data.fg_before == hwndMain, "got foreground %p, expected %p\n", data.fg_before, hwndMain);
+    ok(data.active_after == data.w2, "got active %p, expected %p\n", data.active_after, data.w2);
+    ok(data.focus_before == data.w2, "got focus %p, expected %p\n", data.focus_before, data.w2);
+    ok(data.focus_after == 0, "got focus %p, expected 0\n", data.focus_after);
+    ok(data.fg_after == hwndMain, "foreground changed from %p to %p\n", hwndMain, data.fg_after);
+    WaitForSingleObject(thread, 5000);
+    CloseHandle(thread);
+    CloseHandle(data.ready);
+    CloseHandle(data.go);
+    CloseHandle(data.done);
+}
+
+static LRESULT WINAPI ignore_parent_closing_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
+{
+    if (msg == WM_SHOWWINDOW && lparam == SW_PARENTCLOSING) return 0;
+    return DefWindowProcA(hwnd, msg, wparam, lparam);
+}
+
 static void test_minimize_window(HWND hwndMain)
 {
+    static const UINT minimize_cmds[] = { SW_MINIMIZE, SW_FORCEMINIMIZE, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE };
     HWND hwnd, hwnd2, hwnd3;
+    UINT i;
 
     hwnd = CreateWindowExA(0, "MainWindowClass", "Main window", WS_POPUP | WS_VISIBLE,
                            100, 100, 200, 200, 0, 0, GetModuleHandleA(NULL), NULL);
@@ -12012,7 +12081,6 @@ static void test_minimize_window(HWND hwndMain)
 
     /* test hiding two normal windows */
     ShowWindow(hwnd2, SW_MINIMIZE);
-    todo_wine
     check_active_state(hwnd, hwnd, hwnd);
 
     ShowWindow(hwnd, SW_MINIMIZE);
@@ -12044,7 +12112,6 @@ static void test_minimize_window(HWND hwndMain)
                             100, 100, 200, 200, 0, 0, GetModuleHandleA(NULL), NULL);
     SetActiveWindow(hwnd2);
     ShowWindow(hwnd2, SW_MINIMIZE);
-    todo_wine
     check_active_state(hwnd3, hwnd3, hwnd3);
 
     DestroyWindow(hwnd3);
@@ -12056,7 +12123,6 @@ static void test_minimize_window(HWND hwndMain)
     ShowWindow(hwnd2, SW_RESTORE);
     check_active_state(hwnd2, hwnd2, hwnd2);
     ShowWindow(hwnd2, SW_MINIMIZE);
-    todo_wine
     check_active_state(hwnd3, hwnd3, hwnd3);
 
     /* hide a topmost window */
@@ -12073,7 +12139,6 @@ static void test_minimize_window(HWND hwndMain)
     hwnd3 = CreateWindowExA(0, "MainWindowClass", "Owned window 3", WS_POPUP|WS_VISIBLE,
                             100, 100, 200, 200, hwnd, 0, GetModuleHandleA(NULL), NULL);
     ShowWindow(hwnd3, SW_MINIMIZE);
-    todo_wine
     check_active_state(hwnd2, hwnd2, hwnd2);
 
     /* with SW_SHOWMINIMIZED */
@@ -12085,9 +12150,34 @@ static void test_minimize_window(HWND hwndMain)
     ShowWindow(hwnd, SW_RESTORE);
     ShowWindow(hwnd2, SW_RESTORE);
     ShowWindow(hwnd3, SW_RESTORE);
+    check_active_state(hwnd3, hwnd3, hwnd3);
     ShowWindow(hwnd, SW_MINIMIZE);
-    todo_wine
     check_active_state(hwnd2, hwnd2, hwnd2);
+    ok(!IsWindowVisible(hwnd3), "owned window is visible\n");
+    ShowWindow(hwnd, SW_RESTORE);
+    check_active_state(hwnd, hwnd, hwnd);
+    ok(IsWindowVisible(hwnd3), "owned window is hidden\n");
+
+    /* every way to minimize the owner hides the owned window */
+    for (i = 0; i < ARRAY_SIZE(minimize_cmds); i++)
+    {
+        winetest_push_context("cmd %u", minimize_cmds[i]);
+        ShowWindow(hwnd, minimize_cmds[i]);
+        ok(IsIconic(hwnd), "owner is not iconic\n");
+        ok(!IsWindowVisible(hwnd3), "owned window is visible\n");
+        ShowWindow(hwnd, SW_RESTORE);
+        ok(IsWindowVisible(hwnd3), "owned window is hidden\n");
+        winetest_pop_context();
+    }
+
+    /* an owned window that stays visible is not activated */
+    SetWindowLongPtrA(hwnd3, GWLP_WNDPROC, (LONG_PTR)ignore_parent_closing_proc);
+    SetActiveWindow(hwnd3);
+    check_active_state(hwnd3, hwnd3, hwnd3);
+    ShowWindow(hwnd, SW_MINIMIZE);
+    check_active_state(hwnd2, hwnd2, hwnd2);
+    ok(IsIconic(hwnd), "owner is not iconic\n");
+    ok(IsWindowVisible(hwnd3), "owned window is hidden\n");
 
     DestroyWindow(hwnd3);
 
@@ -15282,6 +15372,7 @@ START_TEST(win)
     test_display_affinity(hwndMain);
     test_hide_window();
     test_minimize_window(hwndMain);
+    test_minimize_background_thread(hwndMain);
     test_destroy_quit();
     test_IsWindowEnabled();
     test_window_placement();
