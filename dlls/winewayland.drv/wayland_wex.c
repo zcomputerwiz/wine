@@ -642,7 +642,15 @@ static unsigned int hwnd_stack_layer(HWND hwnd)
 {
     unsigned int layer = window_layer(hwnd);
     struct wayland_win_data *data;
-    if (layer != WEX_WINDOW_V1_LAYER_SHELL || !(data = wayland_win_data_get(hwnd))) return layer;
+    if (layer != WEX_WINDOW_V1_LAYER_SHELL) return layer;
+    if (!(data = wayland_win_data_get(hwnd)))
+    {
+        /* a window of another process (the taskbar, from a program's point of view): what its process sent is not known here,
+         * the property it sets first is, and a compositor of version 21 or later is the one that acts on it */
+        if (process_wayland.wex_manager_version >= 21 && NtUserGetProp(hwnd, WEX_WAYLAND_NOTOPMOST_PROP))
+            layer = WEX_WINDOW_V1_LAYER_NORMAL;
+        return layer;
+    }
     if (data->wayland_surface && data->wayland_surface->wex_notopmost == 1) layer = WEX_WINDOW_V1_LAYER_NORMAL;
     wayland_win_data_release(data);
     return layer;
