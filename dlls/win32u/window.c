@@ -5074,6 +5074,41 @@ static void activate_other_window( HWND hwnd )
     notify_foreground_gone( hwnd_to );
 }
 
+/* whether owner is in the owner chain of hwnd */
+static BOOL is_owned_by( HWND hwnd, HWND owner )
+{
+    while ((hwnd = get_window_relative( hwnd, GW_OWNER )))
+        if (hwnd == owner) return TRUE;
+    return FALSE;
+}
+
+/*******************************************************************
+ *         activate_after_minimize
+ *
+ * Activates another window after hwnd was minimized, when hwnd or a window that it owns is the active one (Windows 10: user32
+ * test_minimize_window). Unlike activate_other_window, the first activatable window from the top of the z-order is taken, the
+ * owner is not tried first, and windows owned by hwnd are skipped. Nothing changes when the thread is not the foreground one:
+ * the minimized window stays its active window, as on Windows.
+ */
+static void activate_after_minimize( HWND hwnd )
+{
+    HWND hwnd_to, active = get_active_window(), fg = NtUserGetForegroundWindow();
+
+    if (!active || (active != hwnd && !is_owned_by( active, hwnd ))) return;
+    if (fg && fg != active) return;
+
+    for (hwnd_to = get_window_relative( get_desktop_window(), GW_CHILD ); hwnd_to;
+         hwnd_to = get_window_relative( hwnd_to, GW_HWNDNEXT ))
+    {
+        if (hwnd_to == hwnd || is_owned_by( hwnd_to, hwnd )) continue;
+        if (can_activate_window( hwnd_to )) break;
+    }
+
+    TRACE( "win = %p fg = %p\n", hwnd_to, fg );
+    if (!set_foreground_window( hwnd_to, FALSE, FALSE )) NtUserSetActiveWindow( hwnd_to );
+    notify_foreground_gone( hwnd_to );
+}
+
 /*******************************************************************
  *           send_parent_notify
  */
@@ -5359,6 +5394,9 @@ static UINT window_min_maximize( HWND hwnd, UINT cmd, RECT *rect )
     case SW_SHOWMINIMIZED:
     case SW_FORCEMINIMIZE:
     case SW_MINIMIZE:
+        /* Windows hides the owned windows before the owner changes */
+        NtUserShowOwnedPopups( hwnd, FALSE );
+
         if (is_zoomed( hwnd )) win_set_flags( hwnd, WIN_RESTORE_MAX, 0 );
         else win_set_flags( hwnd, 0, WIN_RESTORE_MAX );
 
@@ -5636,6 +5674,12 @@ static BOOL show_window( HWND hwnd, INT cmd )
         else
             NtUserNotifyWinEvent( EVENT_SYSTEM_MINIMIZEEND, hwnd, OBJID_WINDOW, 0 );
     }
+
+    /* the owned windows that the minimize hid */
+    if ((style & WS_MINIMIZE) && !(new_style & WS_MINIMIZE)) NtUserShowOwnedPopups( hwnd, TRUE );
+
+    if ((cmd == SW_MINIMIZE || cmd == SW_FORCEMINIMIZE) && (new_style & WS_MINIMIZE) && !(style & WS_CHILD))
+        activate_after_minimize( hwnd );
 
     if (cmd == SW_HIDE)
     {

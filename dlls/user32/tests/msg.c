@@ -15649,7 +15649,7 @@ static const struct message WmRestore_3[] = {
     { WM_WINDOWPOSCHANGING, sent|wparam, SWP_FRAMECHANGED|SWP_NOCOPYBITS|SWP_STATECHANGED },
     { EVENT_OBJECT_REORDER, winevent_hook|wparam|lparam|msg_todo, 0, 0 },
     { HCBT_ACTIVATE, hook|optional }, /* win2003 doesn't send it */
-    { EVENT_SYSTEM_FOREGROUND, winevent_hook|wparam|lparam|msg_todo, 0, 0 },
+    { EVENT_SYSTEM_FOREGROUND, winevent_hook|wparam|lparam, 0, 0 },
     { WM_WINDOWPOSCHANGING, sent|wparam|optional, SWP_NOSIZE|SWP_NOMOVE }, /* win2003 doesn't send it */
     { WM_WINDOWPOSCHANGED, sent|optional }, /* Win8+ sometimes sends this. */
     { HCBT_SETFOCUS, hook|optional }, /* win2003 doesn't send it */
@@ -15838,6 +15838,7 @@ static const struct message WmShowMaximized_2[] = {
     { WM_GETMINMAXINFO, sent },
     { WM_WINDOWPOSCHANGING, sent|optional },
     { HCBT_ACTIVATE, hook|optional },
+    { EVENT_SYSTEM_FOREGROUND, winevent_hook|wparam|lparam, 0, 0 },
     { WM_WINDOWPOSCHANGED, sent|optional },
     { EVENT_OBJECT_REORDER, winevent_hook|wparam|lparam|optional, 0, 0 },
     { WM_MOVE, sent|optional }, /* Win9x doesn't send it */
@@ -15870,6 +15871,93 @@ static const struct message WmShowMaximized_3[] = {
     { EVENT_OBJECT_LOCATIONCHANGE, winevent_hook|wparam|lparam|optional, 0, 0 }, /* Win7 seems to send this twice. */
     { 0 }
 };
+
+static const struct message WmMinimizeOwnerSeq[] =
+{
+    { HCBT_SYSCOMMAND, hook|wparam|optional, SC_MINIMIZE },
+    { WM_SHOWWINDOW, sent|wparam|lparam, FALSE, SW_PARENTCLOSING }, /* owned window */
+    { WM_SHOWWINDOW, sent|wparam|lparam, FALSE, 0 }, /* owned window */
+    { WM_SIZE, sent|wparam|lparam, SIZE_MINIMIZED, 0 }, /* owner */
+    { 0 }
+};
+
+static const struct message WmRestoreOwnerSeq[] =
+{
+    { HCBT_SYSCOMMAND, hook|wparam|optional, SC_RESTORE },
+    { WM_SIZE, sent|wparam, SIZE_RESTORED }, /* owner */
+    { WM_SHOWWINDOW, sent|wparam|lparam, TRUE, SW_PARENTOPENING }, /* owned window */
+    { WM_SHOWWINDOW, sent|wparam|lparam, TRUE, 0 }, /* owned window */
+    { 0 }
+};
+
+/* records only the messages of the sequences above; the class is not one that the hooks record */
+static LRESULT WINAPI minimize_owner_proc( HWND hwnd, UINT message, WPARAM wp, LPARAM lp )
+{
+    if (message == WM_SHOWWINDOW || message == WM_SIZE)
+    {
+        struct recvd_message msg = { 0 };
+
+        msg.hwnd = hwnd;
+        msg.message = message;
+        msg.flags = sent|wparam|lparam;
+        msg.wParam = wp;
+        msg.lParam = lp;
+        msg.descr = "minimize_owner";
+        add_message( &msg );
+    }
+    return DefWindowProcA( hwnd, message, wp, lp );
+}
+
+static void test_minimize_owner(void)
+{
+    static const struct { UINT message; WPARAM minimize, restore; } tests[] =
+    {
+        { 0, SW_MINIMIZE, SW_RESTORE },
+        { 0, SW_SHOWMINIMIZED, SW_RESTORE },
+        { 0, SW_SHOWMINNOACTIVE, SW_RESTORE },
+        { WM_SYSCOMMAND, SC_MINIMIZE, SC_RESTORE },
+    };
+    WNDCLASSA cls = { 0 };
+    HWND owner, owned;
+    UINT i;
+
+    cls.lpfnWndProc = minimize_owner_proc;
+    cls.hInstance = GetModuleHandleA( NULL );
+    cls.lpszClassName = "minimize_owner_class";
+    RegisterClassA( &cls );
+
+    owner = CreateWindowExA( 0, cls.lpszClassName, NULL, WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                             100, 100, 200, 200, 0, 0, 0, NULL );
+    ok( !!owner, "CreateWindowEx failed: %lu\n", GetLastError() );
+    owned = CreateWindowExA( 0, cls.lpszClassName, NULL, WS_POPUP | WS_VISIBLE,
+                             120, 120, 100, 100, owner, 0, 0, NULL );
+    ok( !!owned, "CreateWindowEx failed: %lu\n", GetLastError() );
+    flush_events();
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context( "%u", i );
+        flush_sequence();
+        if (tests[i].message) SendMessageA( owner, tests[i].message, tests[i].minimize, 0 );
+        else ShowWindow( owner, tests[i].minimize );
+        ok_sequence( WmMinimizeOwnerSeq, "minimize an owner", FALSE );
+        ok( !IsWindowVisible( owned ), "owned window is visible\n" );
+        flush_events();
+
+        flush_sequence();
+        if (tests[i].message) SendMessageA( owner, tests[i].message, tests[i].restore, 0 );
+        else ShowWindow( owner, tests[i].restore );
+        ok_sequence( WmRestoreOwnerSeq, "restore an owner", FALSE );
+        ok( IsWindowVisible( owned ), "owned window is hidden\n" );
+        flush_events();
+        winetest_pop_context();
+    }
+
+    DestroyWindow( owned );
+    DestroyWindow( owner );
+    UnregisterClassA( cls.lpszClassName, cls.hInstance );
+    flush_sequence();
+}
 
 static void test_ShowWindow(void)
 {
@@ -22556,6 +22644,7 @@ START_TEST(msg)
     test_PostMessage();
     test_broadcast();
     test_ShowWindow();
+    test_minimize_owner();
     test_IsGUIThread();
     test_PeekMessage();
     test_PeekMessage2();
