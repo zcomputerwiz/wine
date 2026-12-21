@@ -2258,6 +2258,7 @@ static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEV
     UINT virtual_count, modes_count = host_modes_count;
     const DEVMODEW *modes = host_modes;
     struct source *source;
+    BOOL layout_changed = FALSE;
 
     TRACE( "current %s, host_modes_count %u, host_modes %p, param %p\n", debugstr_devmodew( current ),
            host_modes_count, host_modes, param );
@@ -2299,7 +2300,7 @@ static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEV
          * stored one stays, an application's ChangeDisplaySettingsEx mode and position with it (BINT-38). No stored
          * physical mode (the first run): as before. */
         DEVMODEW stored = { .dmSize = sizeof(stored) };
-        BOOL layout_changed = read_source_mode( source->key, WINE_ENUM_PHYSICAL_SETTINGS, &stored ) &&
+        layout_changed = read_source_mode( source->key, WINE_ENUM_PHYSICAL_SETTINGS, &stored ) &&
             (stored.dmPelsWidth != physical.dmPelsWidth || stored.dmPelsHeight != physical.dmPelsHeight ||
              devmode_get( &stored, DM_DISPLAYORIENTATION ) != devmode_get( &physical, DM_DISPLAYORIENTATION ) ||
              ((stored.dmFields & physical.dmFields & DM_POSITION) &&
@@ -2320,7 +2321,8 @@ static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEV
         }
     }
 
-    if (current == &detached || !read_source_mode( source->key, ENUM_REGISTRY_SETTINGS, &dummy ))
+    /* the saved mode is of the old layout as well: written again, or a reset to it would put the monitor back */
+    if (current == &detached || layout_changed || !read_source_mode( source->key, ENUM_REGISTRY_SETTINGS, &dummy ))
         write_source_mode( source->key, ENUM_REGISTRY_SETTINGS, current );
     write_source_mode( source->key, ENUM_CURRENT_SETTINGS, current );
 
