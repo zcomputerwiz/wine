@@ -2120,6 +2120,20 @@ static HWND set_focus_window( HWND hwnd )
     return previous;
 }
 
+/* whether a window that becomes active still has to be raised: not when nothing visible but topmost windows (for a window
+ * that is not topmost itself) or nothing visible at all (for a topmost one) is above it, as then HWND_TOP changes nothing
+ * that can be seen (hidden windows keep their place) */
+static BOOL needs_activation_raise( HWND hwnd )
+{
+    BOOL topmost = (get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_TOPMOST) != 0;
+    HWND above;
+
+    for (above = get_window_relative( hwnd, GW_HWNDPREV ); above; above = get_window_relative( above, GW_HWNDPREV ))
+        if ((get_window_long( above, GWL_STYLE ) & WS_VISIBLE) &&
+            (topmost || !(get_window_long( above, GWL_EXSTYLE ) & WS_EX_TOPMOST))) return TRUE;
+    return FALSE;
+}
+
 /*******************************************************************
  *		set_active_window
  */
@@ -2172,6 +2186,20 @@ BOOL set_active_window( HWND hwnd, HWND *prev, BOOL mouse, BOOL focus, DWORD new
             send_message_timeout( HWND_BROADCAST, WM_PALETTEISCHANGING, (WPARAM)hwnd, 0,
                                   SMTO_ABORTIFHUNG, 2000, FALSE );
         if (!is_window(hwnd)) return FALSE;
+
+        /* a top-level window that becomes active is raised, as on Windows (after WM_QUERYNEWPALETTE, before
+         * WM_ACTIVATEAPP); the marker keeps the raise from activating the window a second time */
+        if (NtUserGetAncestor( hwnd, GA_PARENT ) == get_desktop_window() && !(get_window_long( hwnd, GWL_STYLE ) & WS_CHILD) &&
+            needs_activation_raise( hwnd ))
+        {
+            struct user_thread_info *info = get_user_thread_info();
+            HWND old_marker = info->activating;
+
+            info->activating = hwnd;
+            NtUserSetWindowPos( hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE );
+            info->activating = old_marker;
+            if (!is_window(hwnd)) return FALSE;
+        }
     }
 
     old_thread = previous ? get_window_thread( previous, NULL ) : 0;

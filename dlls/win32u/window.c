@@ -4612,7 +4612,7 @@ BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y )
         NtUserShowCaret( winpos->hwnd );
     }
 
-    if (!(winpos->flags & (SWP_NOACTIVATE|SWP_HIDEWINDOW)))
+    if (!(winpos->flags & (SWP_NOACTIVATE|SWP_HIDEWINDOW)) && get_user_thread_info()->activating != winpos->hwnd)
     {
         UINT style = get_window_long( winpos->hwnd, GWL_STYLE );
         /* child windows get WM_CHILDACTIVATE message */
