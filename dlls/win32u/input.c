@@ -2225,9 +2225,14 @@ BOOL set_active_window( HWND hwnd, HWND *prev, BOOL mouse, BOOL focus, DWORD new
         {
             HWND reported = hwnd;
 
-            /* an owned window that the taskbar does not list is told as its root owner (probe a19) */
+            /* an owned window that the taskbar does not list is told as the top of its owner chain (probes a19, a22). Not
+             * GA_ROOTOWNER, which follows the parent and gives the owner of a WS_POPUP window only */
             if (get_window_relative( hwnd, GW_OWNER ) && !(get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_APPWINDOW))
-                reported = NtUserGetAncestor( hwnd, GA_ROOTOWNER );
+            {
+                HWND owner;
+
+                while ((owner = get_window_relative( reported, GW_OWNER ))) reported = owner;
+            }
             notify_shell_hook( HSHELL_RUDEAPPACTIVATED, is_untracked_window( reported ) ? 0 : reported );
         }
     }

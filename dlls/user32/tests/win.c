@@ -15418,6 +15418,44 @@ static void test_shell_hook_notifications(void)
         }
     }
 
+    /* an owned tool window that is not WS_EX_APPWINDOW is told as its owner, not as window 0, which is for an unowned tool window
+     * (Windows 10, probe a22, case 51; probe a16 for the unowned one) */
+    hwnd = CreateWindowA( "ShellHookTest", "owner", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 200, 200, 0, 0, cls.hInstance, NULL );
+    SetForegroundWindow( hwnd );
+    shellhook_pump();
+    owner2 = CreateWindowExA( WS_EX_TOOLWINDOW, "ShellHookTest", "palette", WS_POPUP | WS_CAPTION, 150, 150, 100, 100, hwnd, 0, cls.hInstance, NULL );
+    ShowWindow( owner2, SW_SHOWNA );
+    shellhook_pump();
+    shellhook_count = 0;
+    SetForegroundWindow( owner2 );
+    shellhook_pump();
+    ok( shellhook_count && shellhook_lp[shellhook_count - 1] == (LPARAM)hwnd, "owned tool window activated: told window %#lx, expected its owner %p\n",
+        shellhook_count ? (long)shellhook_lp[shellhook_count - 1] : 0, hwnd );
+    DestroyWindow( owner2 );
+
+    /* the same with an owned window that is not a popup (GetAncestor(GA_ROOTOWNER) gives the window itself for it) */
+    owner2 = CreateWindowExA( WS_EX_TOOLWINDOW, "ShellHookTest", "palette", WS_OVERLAPPEDWINDOW, 150, 150, 100, 100, hwnd, 0, cls.hInstance, NULL );
+    ShowWindow( owner2, SW_SHOWNA );
+    shellhook_pump();
+    shellhook_count = 0;
+    SetForegroundWindow( owner2 );
+    shellhook_pump();
+    ok( shellhook_count && shellhook_lp[shellhook_count - 1] == (LPARAM)hwnd, "owned non-popup tool window activated: told window %#lx, expected its owner %p\n",
+        shellhook_count ? (long)shellhook_lp[shellhook_count - 1] : 0, hwnd );
+    DestroyWindow( owner2 );
+
+    /* a secondary frame: a captioned overlapped window with an owner, no tool style */
+    owner2 = CreateWindowA( "ShellHookTest", "frame", WS_OVERLAPPEDWINDOW, 150, 150, 100, 100, hwnd, 0, cls.hInstance, NULL );
+    ShowWindow( owner2, SW_SHOWNA );
+    shellhook_pump();
+    shellhook_count = 0;
+    SetForegroundWindow( owner2 );
+    shellhook_pump();
+    ok( shellhook_count && shellhook_lp[shellhook_count - 1] == (LPARAM)hwnd, "owned frame activated: told window %#lx, expected its owner %p\n",
+        shellhook_count ? (long)shellhook_lp[shellhook_count - 1] : 0, hwnd );
+    DestroyWindow( owner2 );
+    DestroyWindow( hwnd );
+
     /* an owned popup activated while hidden tells nothing, nor at its show (Windows 10, probe a21, c-e) */
     hwnd = CreateWindowA( "ShellHookTest", "owner", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 200, 200, 0, 0, cls.hInstance, NULL );
     SetForegroundWindow( hwnd );
