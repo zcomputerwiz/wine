@@ -2180,7 +2180,6 @@ BOOL set_active_window( HWND hwnd, HWND *prev, BOOL mouse, BOOL focus, DWORD new
     {
         NtUserNotifyWinEvent( EVENT_SYSTEM_FOREGROUND, hwnd, 0, 0 );
         notify_shell_hook( HSHELL_WINDOWACTIVATED, hwnd );
-        notify_shell_hook( HSHELL_RUDEAPPACTIVATED, hwnd );   /* the taskbar re-evaluates on this one (Windows 10 19045) */
 
         /* send palette messages */
         if (send_message( hwnd, WM_QUERYNEWPALETTE, 0, 0 ))
@@ -2201,6 +2200,9 @@ BOOL set_active_window( HWND hwnd, HWND *prev, BOOL mouse, BOOL focus, DWORD new
             info->activating = old_marker;
             if (!is_window(hwnd)) return FALSE;
         }
+
+        /* the taskbar re-evaluates on this one (Windows 10 19045), with the window already raised */
+        notify_shell_hook( HSHELL_RUDEAPPACTIVATED, hwnd );
     }
 
     old_thread = previous ? get_window_thread( previous, NULL ) : 0;
