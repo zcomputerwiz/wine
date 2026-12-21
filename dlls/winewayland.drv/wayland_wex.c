@@ -628,12 +628,37 @@ static unsigned int window_layer(HWND hwnd)
            WEX_WINDOW_V1_LAYER_TOPMOST : WEX_WINDOW_V1_LAYER_NORMAL;
 }
 
+/* the layer stacking compares: a shell window that is not topmost stacks with the normal windows (set_topmost) */
+static unsigned int stack_layer(HWND hwnd)
+{
+    unsigned int layer = window_layer(hwnd);
+    if (layer == WEX_WINDOW_V1_LAYER_SHELL && NtUserGetProp(hwnd, WEX_WAYLAND_NOTOPMOST_PROP))
+        return WEX_WINDOW_V1_LAYER_NORMAL;
+    return layer;
+}
+
+/* the output the surface is on, for set_topmost: the one its scale was chosen for, else the first */
+static struct wl_output *topmost_output(struct wayland_surface *surface, uint32_t *id)
+{
+    struct wayland_output *output, *found = NULL;
+    pthread_mutex_lock(&process_wayland.output_mutex);
+    LIST_FOR_EACH_ENTRY(output, &process_wayland.output_list, struct wayland_output, link)
+    {
+        if (!found || output->global_id == surface->scale_output_id) found = output;
+        if (output->global_id == surface->scale_output_id) break;
+    }
+    pthread_mutex_unlock(&process_wayland.output_mutex);
+    if (!found) return NULL;
+    *id = found->global_id;
+    return found->wl_output;
+}
+
 static BOOL stack_with_sibling(struct wayland_surface *surface, HWND hwnd, BOOL above)
 {
     struct wayland_win_data *data;
     struct wayland_surface *sibling;
     BOOL placed = FALSE;
-    if (window_layer(hwnd) != surface->wex_layer) return FALSE;
+    if (stack_layer(hwnd) != stack_layer(surface->hwnd)) return FALSE;
     if (wex_window_v1_get_version(surface->wex_window) >= 2)
     {
         union { ATOM_BASIC_INFORMATION info; char buffer[sizeof(ATOM_BASIC_INFORMATION) + 66]; } atom;
@@ -653,7 +678,7 @@ static BOOL stack_with_sibling(struct wayland_surface *surface, HWND hwnd, BOOL 
     /* v1 compositors accept objects only from this process's connection. */
     if (!(data = wayland_win_data_get(hwnd))) return FALSE;
     sibling = data->wayland_surface;
-    if (sibling && sibling->wex_window && sibling->wex_layer == surface->wex_layer)
+    if (sibling && sibling->wex_window && stack_layer(sibling->hwnd) == stack_layer(surface->hwnd))
     {
         if (above) wex_window_v1_place_above(surface->wex_window, sibling->wex_window);
         else wex_window_v1_place_below(surface->wex_window, sibling->wex_window);
@@ -675,6 +700,7 @@ void wayland_wex_create(struct wayland_surface *surface)
         NtUserSetProp(surface->hwnd, WEX_WAYLAND_RESIZE_PROTOCOL_PROP, (HANDLE)10);
     surface->wex_layer = ~0u;
     surface->wex_edge = ~0u;
+    surface->wex_notopmost = ~0u;   /* a re-created surface sends the state again (set_topmost) */
     surface->wex_activation_pending = surface->hwnd == NtUserGetForegroundWindow();
     wayland_wex_update(surface, HWND_TOP, SWP_NOZORDER);
 }
@@ -704,6 +730,32 @@ void wayland_wex_update(struct wayland_surface *surface, HWND insert_after, UINT
     {
         wex_window_v1_set_layer(surface->wex_window, layer);
         surface->wex_layer = layer;
+    }
+    if (wex_window_v1_get_version(surface->wex_window) >= 21)
+    {
+        /* before the stacking below: the compositor puts a not-topmost shell window among the normal ones first */
+        unsigned int notopmost = layer == WEX_WINDOW_V1_LAYER_SHELL && NtUserGetProp(surface->hwnd, WEX_WAYLAND_NOTOPMOST_PROP) ? 1 : 0;
+        uint32_t output_id = 0;
+        struct wl_output *wl_output = topmost_output(surface, &output_id);
+        if (wl_output && (notopmost != surface->wex_notopmost || (notopmost && output_id != surface->wex_notopmost_output)))
+        {
+            if (surface->wex_notopmost == 1 && output_id != surface->wex_notopmost_output)
+            {
+                /* the window moved to another output: topmost again on the old one */
+                struct wayland_output *old;
+                pthread_mutex_lock(&process_wayland.output_mutex);
+                LIST_FOR_EACH_ENTRY(old, &process_wayland.output_list, struct wayland_output, link)
+                    if (old->global_id == surface->wex_notopmost_output)
+                    {
+                        wex_window_v1_set_topmost(surface->wex_window, old->wl_output, 1);
+                        break;
+                    }
+                pthread_mutex_unlock(&process_wayland.output_mutex);
+            }
+            if (notopmost || surface->wex_notopmost == 1) wex_window_v1_set_topmost(surface->wex_window, wl_output, !notopmost);
+            surface->wex_notopmost = notopmost;
+            surface->wex_notopmost_output = output_id;
+        }
     }
     if (layer == WEX_WINDOW_V1_LAYER_SHELL)
     {

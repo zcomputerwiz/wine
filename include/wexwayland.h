@@ -9,6 +9,10 @@
 #define WEX_WAYLAND_ROLE_PROP u"__wine_wayland_role"
 #define WEX_WAYLAND_EDGE_PROP u"__wine_wayland_exclusive_edge"
 #define WEX_WAYLAND_SIZE_PROP u"__wine_wayland_exclusive_size"
+/* A shell-role window (the taskbar) that is not topmost on the output it is on (a full-screen window is in front of it): nonzero.
+ * Set before the SetWindowPos that changes its z-order; the driver sends wex_window_v1.set_topmost and stacks the window
+ * with the normal windows. */
+#define WEX_WAYLAND_NOTOPMOST_PROP u"__wine_wayland_not_topmost"
 /* Global atom IDs, owned by the bridge. Set before ShowWindow. */
 #define WEX_WAYLAND_NATIVE_PROP u"__wine_wayland_native_token"
 #define WEX_WAYLAND_CONTROLLER_PROP u"__wine_wayland_native_controller"
