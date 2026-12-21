@@ -15091,11 +15091,12 @@ static void test_no_redirection_bitmap_dc(void)
  * creation of an unowned non-tool window, nothing for tool windows and for owned windows without WS_EX_APPWINDOW. */
 static UINT shellhook_msg;
 static UINT shellhook_log[64];
+static LPARAM shellhook_lp[64];
 static unsigned int shellhook_count;
 
 static LRESULT CALLBACK shellhook_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
 {
-    if (msg == shellhook_msg && shellhook_count < ARRAY_SIZE(shellhook_log)) shellhook_log[shellhook_count++] = wp;
+    if (msg == shellhook_msg && shellhook_count < ARRAY_SIZE(shellhook_log)) { shellhook_lp[shellhook_count] = lp; shellhook_log[shellhook_count++] = wp; }
     return DefWindowProcA( hwnd, msg, wp, lp );
 }
 
@@ -15135,6 +15136,32 @@ static const char *shellhook_codes_raw( void )
     }
     shellhook_count = 0;
     return buf;
+}
+
+static char shellhook_mb_open[64];
+
+static void CALLBACK shellhook_mb_timer( HWND hwnd, UINT msg, UINT_PTR id, DWORD time )
+{
+    HWND box = FindWindowA( "#32770", NULL );
+
+    KillTimer( 0, id );
+    lstrcpynA( shellhook_mb_open, shellhook_codes_raw(), sizeof(shellhook_mb_open) );
+    if (box) EndDialog( box, IDOK );
+}
+
+static BOOL shellhook_destroy_dialog;
+
+static INT_PTR CALLBACK shellhook_dlg_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
+{
+    if (msg == WM_INITDIALOG) { SetTimer( hwnd, 1, 500, NULL ); return TRUE; }
+    if (msg == WM_TIMER)
+    {
+        KillTimer( hwnd, wp );
+        lstrcpynA( shellhook_mb_open, shellhook_codes_raw(), sizeof(shellhook_mb_open) );
+        if (shellhook_destroy_dialog) DestroyWindow( hwnd ); else EndDialog( hwnd, IDOK );
+        return TRUE;
+    }
+    return FALSE;
 }
 
 static LRESULT CALLBACK shellhook_child_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
@@ -15289,8 +15316,8 @@ static void test_shell_hook_notifications(void)
     DestroyWindow( hwnd );
     DestroyWindow( owner2 );
 
-    /* a tool window that covers the monitor (Windows 10, probes a10 case 23 and a15): its activation tells only the start of
-     * full screen (no 0x8004, no DESTROYED at its end); window 0 after its end is unmeasured as to the cause, not tested */
+    /* a tool window that covers the monitor (Windows 10, probes a10 case 23, a15, a18): it tells the start of
+     * full screen, then the activation (window 0, not recorded here; probe a18), no CREATED, no DESTROYED at its end */
     hwnd = CreateWindowA( "ShellHookTest", "test", WS_POPUP | WS_VISIBLE, 100, 100, 100, 100, 0, 0, cls.hInstance, NULL );
     SetForegroundWindow( hwnd );
     shellhook_pump();
@@ -15302,11 +15329,107 @@ static void test_shell_hook_notifications(void)
     SetForegroundWindow( owner2 );
     shellhook_pump();
     got = shellhook_codes_raw();
-    ok( !strcmp( got, "35" ), "full-size tool window shown and activated: got \"%s\"\n", got );
+    ok( !strcmp( got, "35,8004" ), "full-size tool window shown and activated: got \"%s\"\n", got );
     DestroyWindow( owner2 );
     shellhook_pump();
     got = shellhook_codes_raw();
     ok( !strcmp( got, "36" ) || !strcmp( got, "36,8004" ), "full-size tool window destroyed: got \"%s\"\n", got );
+    DestroyWindow( hwnd );
+
+    /* the foreground window goes away: the activation follows the DESTROYED (Windows 10, probe a17). A minimize is not tested:
+     * Wine's SW_MINIMIZE leaves the window the foreground window, where Windows activates another one (0x8004 only, no DESTROYED). */
+    hwnd = CreateWindowA( "ShellHookTest", "test", WS_POPUP | WS_VISIBLE, 100, 100, 100, 100, 0, 0, cls.hInstance, NULL );
+    SetForegroundWindow( hwnd );
+    shellhook_pump();
+    shellhook_count = 0;
+    ShowWindow( hwnd, SW_HIDE );
+    shellhook_pump();
+    got = shellhook_codes_raw();
+    ok( !strcmp( got, "2,8004" ), "foreground window hidden: got \"%s\"\n", got );
+    ShowWindow( hwnd, SW_SHOW );
+    SetForegroundWindow( hwnd );
+    shellhook_pump();
+    shellhook_count = 0;
+    DestroyWindow( hwnd );
+    shellhook_pump();
+    got = shellhook_codes_raw();
+    ok( !strcmp( got, "2,8004" ), "foreground window destroyed: got \"%s\"\n", got );
+
+    /* an owned popup that the taskbar does not list (Windows 10, probe a19): no CREATED, no 0x10, no DESTROYED; its activation is
+     * told as its root owner, and so is the owner's return */
+    hwnd = CreateWindowA( "ShellHookTest", "owner", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 200, 200, 0, 0, cls.hInstance, NULL );
+    SetForegroundWindow( hwnd );
+    shellhook_pump();
+    shellhook_count = 0;
+    owner2 = CreateWindowA( "ShellHookTest", "popup", WS_POPUP | WS_CAPTION | WS_SYSMENU, 150, 150, 100, 100, hwnd, 0, cls.hInstance, NULL );
+    ShowWindow( owner2, SW_SHOWNA );
+    shellhook_pump();
+    got = shellhook_codes();
+    ok( !strcmp( got, "" ), "owned popup shown: got \"%s\"\n", got );
+    SetForegroundWindow( owner2 );
+    shellhook_pump();
+    ok( shellhook_count && shellhook_lp[shellhook_count - 1] == (LPARAM)hwnd, "owned popup activated: told window %#lx, expected its owner %p\n",
+        shellhook_count ? (long)shellhook_lp[shellhook_count - 1] : 0, hwnd );
+    got = shellhook_codes_raw();
+    ok( !strcmp( got, "8004" ), "owned popup activated: got \"%s\"\n", got );
+    shellhook_count = 0;
+    DestroyWindow( owner2 );
+    shellhook_pump();
+    got = shellhook_codes_raw();
+    ok( !strcmp( got, "8004" ), "owned popup destroyed: got \"%s\"\n", got );
+    DestroyWindow( hwnd );
+
+    /* MessageBox over a listed owner: Windows 10 posts nothing while it opens (the dialog is activated while hidden, a21) and
+     * 0x8004(owner) when it closes (probe a19, 48a) */
+    hwnd = CreateWindowA( "ShellHookTest", "owner", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 200, 200, 0, 0, cls.hInstance, NULL );
+    SetForegroundWindow( hwnd );
+    shellhook_pump();
+    shellhook_count = 0;
+    shellhook_mb_open[0] = 0;
+    SetTimer( 0, 0, 500, shellhook_mb_timer );
+    MessageBoxA( hwnd, "text", "caption", MB_OK );
+    shellhook_pump();
+    got = shellhook_codes_raw();
+    ok( !shellhook_mb_open[0], "MessageBox open: got \"%s\"\n", shellhook_mb_open );
+    ok( !strcmp( got, "8004" ), "MessageBox closed: got \"%s\"\n", got );
+    DestroyWindow( hwnd );
+
+    /* DialogBox: nothing at the open, 0x8004(owner) at EndDialog; destroyed by DestroyWindow with the owner still disabled by the
+     * modal loop, nothing is left to activate (Windows 10, probes a20 v, v-b): 0x8004(0), here the owner is enabled again first,
+     * so only the post at all is checked */
+    {
+        static const struct { DLGTEMPLATE t; WORD menu, cls, title; } tmpl = { { WS_POPUP | WS_CAPTION | DS_MODALFRAME, 0, 0, 0, 0, 100, 50 }, 0, 0, 0 };
+        int round;
+
+        for (round = 0; round < 2; round++)
+        {
+            hwnd = CreateWindowA( "ShellHookTest", "owner", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 200, 200, 0, 0, cls.hInstance, NULL );
+            SetForegroundWindow( hwnd );
+            shellhook_pump();
+            shellhook_count = 0;
+            shellhook_mb_open[0] = 0;
+            shellhook_destroy_dialog = round;
+            DialogBoxIndirectParamA( cls.hInstance, (DLGTEMPLATE *)&tmpl, hwnd, shellhook_dlg_proc, 0 );
+            shellhook_pump();
+            got = shellhook_codes_raw();
+            ok( !shellhook_mb_open[0], "DialogBox open (%d): got \"%s\"\n", round, shellhook_mb_open );
+            ok( !strcmp( got, "8004" ), "DialogBox closed (%d): got \"%s\"\n", round, got );
+            DestroyWindow( hwnd );
+        }
+    }
+
+    /* an owned popup activated while hidden tells nothing, nor at its show (Windows 10, probe a21, c-e) */
+    hwnd = CreateWindowA( "ShellHookTest", "owner", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 200, 200, 0, 0, cls.hInstance, NULL );
+    SetForegroundWindow( hwnd );
+    shellhook_pump();
+    owner2 = CreateWindowA( "ShellHookTest", "popup", WS_POPUP | WS_CAPTION | WS_SYSMENU, 150, 150, 100, 100, hwnd, 0, cls.hInstance, NULL );
+    shellhook_count = 0;
+    SetActiveWindow( owner2 );
+    ShowWindow( owner2, SW_SHOW );
+    shellhook_pump();
+    got = shellhook_codes_raw();
+    ok( !strcmp( got, "" ), "owned popup activated while hidden: got \"%s\"\n", got );
+    DestroyWindow( owner2 );
     DestroyWindow( hwnd );
 
     DeregisterShellHookWindow( hook );

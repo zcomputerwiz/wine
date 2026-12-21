@@ -4564,7 +4564,11 @@ static BOOL is_fullscreen_candidate( HWND hwnd, UINT style )
            rect.right >= info.rcMonitor.right && rect.bottom >= info.rcMonitor.bottom;
 }
 
-/* flags: the SWP_* flags of the change (0 for a style change), or SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE for a destroy */
+/* flags: the SWP_* flags of the change (0 for a style change), or SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE for a destroy.
+ * SHELL_NO_FULLSCREEN leaves the full-screen notices to a later call with SHELL_ONLY_FULLSCREEN: a window shown and activated
+ * by one SetWindowPos tells its FULLSCREENENTER after the activation, so that the taskbar sees it as the foreground window */
+#define SHELL_NO_FULLSCREEN 0x40000000
+#define SHELL_ONLY_FULLSCREEN 0x20000000
 static void shell_window_changed( HWND hwnd, UINT flags )
 {
     UINT style, ex_style, wflags;
@@ -4577,7 +4581,7 @@ static void shell_window_changed( HWND hwnd, UINT flags )
     wflags = win_get_flags( hwnd );
     visible = (style & WS_VISIBLE) != 0;
 
-    if (flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW))
+    if ((flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW)) && !(flags & SHELL_ONLY_FULLSCREEN))
     {
         BOOL listed = visible && shell_listed_window( hwnd, style, ex_style );
         if (listed && !(wflags & WIN_SHELL_NOTIFIED))
@@ -4592,6 +4596,7 @@ static void shell_window_changed( HWND hwnd, UINT flags )
         }
     }
 
+    if (flags & SHELL_NO_FULLSCREEN) return;
     /* a z-order change alone cannot change what covers the monitor */
     if (!(flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW | SWP_FRAMECHANGED | SWP_STATECHANGED)) &&
         (flags & (SWP_NOMOVE | SWP_NOSIZE)) == (SWP_NOMOVE | SWP_NOSIZE) && flags) return;
@@ -4609,7 +4614,7 @@ BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y )
     struct window_surface *surface;
     struct window_rects old_rects, new_rects;
     UINT orig_flags, context, old_dpi = 0;
-    BOOL ret = FALSE;
+    BOOL ret = FALSE, activates;
 
     orig_flags = winpos->flags;
 
@@ -4693,9 +4698,10 @@ BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y )
 
         NtUserShowCaret( winpos->hwnd );
     }
-    shell_window_changed( winpos->hwnd, winpos->flags );
+    activates = !(winpos->flags & (SWP_NOACTIVATE|SWP_HIDEWINDOW)) && get_user_thread_info()->activating != winpos->hwnd;
+    shell_window_changed( winpos->hwnd, activates ? winpos->flags | SHELL_NO_FULLSCREEN : winpos->flags );
 
-    if (!(winpos->flags & (SWP_NOACTIVATE|SWP_HIDEWINDOW)) && get_user_thread_info()->activating != winpos->hwnd)
+    if (activates)
     {
         UINT style = get_window_long( winpos->hwnd, GWL_STYLE );
         /* child windows get WM_CHILDACTIVATE message */
@@ -4703,6 +4709,7 @@ BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y )
             send_message( winpos->hwnd, WM_CHILDACTIVATE, 0, 0 );
         else if (!(style & WS_MINIMIZE))
             set_foreground_window( winpos->hwnd, FALSE, FALSE );
+        if (is_window( winpos->hwnd )) shell_window_changed( winpos->hwnd, winpos->flags | SHELL_ONLY_FULLSCREEN );
     }
 
     if(!(orig_flags & SWP_DEFERERASE))
@@ -5010,6 +5017,13 @@ static BOOL can_activate_window( HWND hwnd )
     return !(style & WS_DISABLED);
 }
 
+/* the foreground went to no window (destroy, hide or minimize of the foreground window with no successor): the taskbar is told
+ * as window 0, after the DESTROYED/FULLSCREENEXIT of the window (Windows 10, probes a10, a15, a17) */
+static void notify_foreground_gone( HWND to )
+{
+    if (!to && !NtUserGetForegroundWindow()) notify_shell_hook( HSHELL_RUDEAPPACTIVATED, 0 );
+}
+
 /*******************************************************************
  *         activate_other_window
  *
@@ -5050,9 +5064,14 @@ static void activate_other_window( HWND hwnd )
     TRACE( "win = %p fg = %p\n", hwnd_to, fg );
     if (!fg || hwnd == fg)
     {
-        if (set_foreground_window( hwnd_to, FALSE, FALSE )) return;
+        if (set_foreground_window( hwnd_to, FALSE, FALSE ))
+        {
+            notify_foreground_gone( hwnd_to );
+            return;
+        }
     }
     if (NtUserSetActiveWindow( hwnd_to )) NtUserSetActiveWindow( 0 );
+    notify_foreground_gone( hwnd_to );
 }
 
 /*******************************************************************
