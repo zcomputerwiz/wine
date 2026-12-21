@@ -2258,7 +2258,7 @@ static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEV
     UINT virtual_count, modes_count = host_modes_count;
     const DEVMODEW *modes = host_modes;
     struct source *source;
-    BOOL layout_changed = FALSE, pos_changed = FALSE, shape_changed = FALSE;
+    BOOL pos_changed = FALSE, shape_changed = FALSE;
 
     TRACE( "current %s, host_modes_count %u, host_modes %p, param %p\n", debugstr_devmodew( current ),
            host_modes_count, host_modes, param );
@@ -2295,10 +2295,11 @@ static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEV
     {
         /* A rotated monitor changes its current mode, as on Windows: an emulated mode of the old orientation would
          * filter out every mode of the new one (EnumDisplaySettings without EDS_ROTATEDMODE). */
-        /* The host's layout changed under the stored mode (an output was added or removed, moved, rescaled): the stored
-         * position and size are those of the old layout and the mode is discarded. With the host's mode unchanged the
-         * stored one stays, an application's ChangeDisplaySettingsEx mode and position with it (BINT-38). No stored
-         * physical mode (the first run): as before. */
+        /* The host's layout changed under the stored mode (an output was added or removed, moved, rescaled). A changed
+         * size or orientation of the host's mode discards the stored one (its size is that of the old layout). A moved
+         * monitor only gives it the new position: the resolution an application set stays, as the saved one does. With the
+         * host's mode and place unchanged the stored one stays as it is (BINT-38). No stored physical mode (the first
+         * run): as before. */
         DEVMODEW stored = { .dmSize = sizeof(stored) };
         if (read_source_mode( source->key, WINE_ENUM_PHYSICAL_SETTINGS, &stored ))
         {
@@ -2306,13 +2307,17 @@ static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEV
                 devmode_get( &stored, DM_DISPLAYORIENTATION ) != devmode_get( &physical, DM_DISPLAYORIENTATION );
             pos_changed = (stored.dmFields & physical.dmFields & DM_POSITION) &&
                 (stored.dmPosition.x != physical.dmPosition.x || stored.dmPosition.y != physical.dmPosition.y);
-            layout_changed = shape_changed || pos_changed;
         }
 
         if (!read_source_mode( source->key, ENUM_CURRENT_SETTINGS, &virtual ) || is_detached_mode( &virtual ) ||
             devmode_get( &virtual, DM_DISPLAYORIENTATION ) != devmode_get( current, DM_DISPLAYORIENTATION ) ||
-            layout_changed)
+            shape_changed)
             virtual = physical;
+        else if (pos_changed)
+        {
+            virtual.dmPosition = physical.dmPosition;
+            virtual.dmFields |= DM_POSITION;
+        }
 
         if ((virtual_modes = get_virtual_modes( current, &physical, host_modes, host_modes_count, &virtual_count )))
         {
