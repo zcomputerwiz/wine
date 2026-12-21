@@ -15219,6 +15219,19 @@ static void test_shell_hook_notifications(void)
         ok( !strcmp( got, tests[i].destroy ), "%s: destroy: got \"%s\", expected \"%s\"\n", tests[i].name, got, tests[i].destroy );
     }
 
+    /* a tool window that covers the monitor: no notifications at all, full-screen ones (53, 54) included */
+    hwnd = CreateWindowExA( WS_EX_TOOLWINDOW, "ShellHookTest", "test", WS_POPUP, 0, 0, GetSystemMetrics( SM_CXSCREEN ),
+                            GetSystemMetrics( SM_CYSCREEN ), 0, 0, cls.hInstance, NULL );
+    ok( hwnd != 0, "creating the full-size tool window failed\n" );
+    shellhook_pump();
+    shellhook_count = 0;
+    ShowWindow( hwnd, SW_SHOWNA );
+    ShowWindow( hwnd, SW_HIDE );
+    DestroyWindow( hwnd );
+    shellhook_pump();
+    got = shellhook_codes();
+    ok( !strcmp( got, "" ), "full-size tool window: got \"%s\"\n", got );
+
     /* destroyed while hidden: nothing for a window the shell was never told of */
     hwnd = CreateWindowA( "ShellHookTest", "test", WS_POPUP, 100, 100, 100, 100, 0, 0, cls.hInstance, NULL );
     shellhook_pump();
