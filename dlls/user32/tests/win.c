@@ -15086,6 +15086,137 @@ static void test_no_redirection_bitmap_dc(void)
     }
 }
 
+/* The messages the shell hook window gets for top-level windows (BINT-37; measured on Windows 10 19045): HSHELL_WINDOWCREATED
+ * at the show of a window the taskbar lists, HSHELL_WINDOWDESTROYED at its hide or destroy, HSHELL_MONITORCHANGED at the
+ * creation of an unowned non-tool window, nothing for tool windows and for owned windows without WS_EX_APPWINDOW. */
+static UINT shellhook_msg;
+static UINT shellhook_log[64];
+static unsigned int shellhook_count;
+
+static LRESULT CALLBACK shellhook_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
+{
+    if (msg == shellhook_msg && shellhook_count < ARRAY_SIZE(shellhook_log)) shellhook_log[shellhook_count++] = wp;
+    return DefWindowProcA( hwnd, msg, wp, lp );
+}
+
+static void shellhook_pump( void )
+{
+    MSG msg;
+    Sleep( 100 );
+    while (PeekMessageA( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageA( &msg );
+}
+
+/* the codes of the log, without the activation ones, as "a,b,c" in hex */
+static const char *shellhook_codes( void )
+{
+    static char buf[256];
+    unsigned int i;
+    char *p = buf;
+    *p = 0;
+    for (i = 0; i < shellhook_count; i++)
+    {
+        if (shellhook_log[i] == HSHELL_WINDOWACTIVATED || shellhook_log[i] == HSHELL_RUDEAPPACTIVATED) continue;
+        p += sprintf( p, "%s%x", p == buf ? "" : ",", shellhook_log[i] );
+    }
+    shellhook_count = 0;
+    return buf;
+}
+
+static void test_shell_hook_notifications(void)
+{
+    static const struct
+    {
+        const char *name;
+        DWORD ex_style;
+        BOOL owned;
+        const char *create, *show, *hide, *show2, *destroy;
+    } tests[] =
+    {
+        { "unowned",       0,                  FALSE, "10", "1", "2", "1", "2" },
+        { "tool",          WS_EX_TOOLWINDOW,   FALSE, "",   "",  "",  "",  ""  },
+        { "owned",         0,                  TRUE,  "",   "",  "",  "",  ""  },
+        { "owned appwin",  WS_EX_APPWINDOW,    TRUE,  "",   "1", "2", "1", "2" },
+    };
+    WNDCLASSA cls = { 0 };
+    HWND hook, owner, owner2, hwnd;
+    unsigned int i;
+    const char *got;
+    BOOL ret;
+
+    cls.lpfnWndProc = shellhook_proc;
+    cls.hInstance = GetModuleHandleA( NULL );
+    cls.lpszClassName = "ShellHookTest";
+    RegisterClassA( &cls );
+    shellhook_msg = RegisterWindowMessageA( "SHELLHOOK" );
+
+    hook = CreateWindowA( "ShellHookTest", "hook", WS_POPUP, 0, 0, 10, 10, 0, 0, cls.hInstance, NULL );
+    owner = CreateWindowA( "ShellHookTest", "owner", WS_POPUP, 0, 0, 10, 10, 0, 0, cls.hInstance, NULL );
+    ok( hook && owner, "creating windows failed\n" );
+    SetLastError( 0xdeadbeef );
+    ret = RegisterShellHookWindow( hook );
+    if (!ret)
+    {
+        win_skip( "RegisterShellHookWindow failed, error %lu\n", GetLastError() );
+        goto done;
+    }
+    shellhook_pump();
+    shellhook_count = 0;
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        hwnd = CreateWindowExA( tests[i].ex_style, "ShellHookTest", "test", WS_POPUP, 100, 100, 100, 100,
+                                tests[i].owned ? owner : 0, 0, cls.hInstance, NULL );
+        ok( hwnd != 0, "%s: creating the window failed\n", tests[i].name );
+        shellhook_pump();
+        got = shellhook_codes();
+        ok( !strcmp( got, tests[i].create ), "%s: create: got \"%s\", expected \"%s\"\n", tests[i].name, got, tests[i].create );
+        ShowWindow( hwnd, SW_SHOWNA );
+        shellhook_pump();
+        got = shellhook_codes();
+        ok( !strcmp( got, tests[i].show ), "%s: show: got \"%s\", expected \"%s\"\n", tests[i].name, got, tests[i].show );
+        ShowWindow( hwnd, SW_HIDE );
+        shellhook_pump();
+        got = shellhook_codes();
+        ok( !strcmp( got, tests[i].hide ), "%s: hide: got \"%s\", expected \"%s\"\n", tests[i].name, got, tests[i].hide );
+        ShowWindow( hwnd, SW_SHOWNA );
+        shellhook_pump();
+        got = shellhook_codes();
+        ok( !strcmp( got, tests[i].show2 ), "%s: show again: got \"%s\", expected \"%s\"\n", tests[i].name, got, tests[i].show2 );
+        DestroyWindow( hwnd );
+        shellhook_pump();
+        got = shellhook_codes();
+        ok( !strcmp( got, tests[i].destroy ), "%s: destroy: got \"%s\", expected \"%s\"\n", tests[i].name, got, tests[i].destroy );
+    }
+
+    /* destroyed while hidden: nothing for a window the shell was never told of */
+    hwnd = CreateWindowA( "ShellHookTest", "test", WS_POPUP, 100, 100, 100, 100, 0, 0, cls.hInstance, NULL );
+    shellhook_pump();
+    shellhook_count = 0;
+    DestroyWindow( hwnd );
+    shellhook_pump();
+    got = shellhook_codes();
+    ok( !strcmp( got, "" ), "destroy of a hidden window: got \"%s\"\n", got );
+
+    /* the activation always tells the shell hook window */
+    hwnd = CreateWindowA( "ShellHookTest", "test", WS_POPUP | WS_VISIBLE, 100, 100, 100, 100, 0, 0, cls.hInstance, NULL );
+    owner2 = CreateWindowA( "ShellHookTest", "test2", WS_POPUP | WS_VISIBLE, 300, 100, 100, 100, 0, 0, cls.hInstance, NULL );
+    SetForegroundWindow( hwnd );
+    shellhook_pump();
+    shellhook_count = 0;
+    SetForegroundWindow( owner2 );
+    shellhook_pump();
+    for (i = 0; i < shellhook_count; i++) if (shellhook_log[i] == HSHELL_RUDEAPPACTIVATED) break;
+    ok( i < shellhook_count || GetForegroundWindow() != owner2, "no HSHELL_RUDEAPPACTIVATED after the activation\n" );
+    DestroyWindow( hwnd );
+    DestroyWindow( owner2 );
+
+    DeregisterShellHookWindow( hook );
+done:
+    DestroyWindow( owner );
+    DestroyWindow( hook );
+    UnregisterClassA( "ShellHookTest", cls.hInstance );
+}
+
 START_TEST(win)
 {
     char **argv;
@@ -15311,4 +15442,5 @@ START_TEST(win)
 
     test_shell_window();
     test_shell_tray();
+    test_shell_hook_notifications();
 }
