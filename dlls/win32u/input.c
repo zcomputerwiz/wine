@@ -2129,8 +2129,8 @@ static BOOL needs_activation_raise( HWND hwnd )
     HWND above;
 
     for (above = get_window_relative( hwnd, GW_HWNDPREV ); above; above = get_window_relative( above, GW_HWNDPREV ))
-        if ((get_window_long( above, GWL_STYLE ) & WS_VISIBLE) &&
-            (topmost || !(get_window_long( above, GWL_EXSTYLE ) & WS_EX_TOPMOST))) return TRUE;
+        if ((get_window_long( above, GWL_STYLE ) & WS_VISIBLE) && get_window_relative( above, GW_OWNER ) != hwnd &&
+            (topmost || !(get_window_long( above, GWL_EXSTYLE ) & WS_EX_TOPMOST))) return TRUE;   /* its own windows stay above it */
     return FALSE;
 }
 
@@ -2195,7 +2195,7 @@ BOOL set_active_window( HWND hwnd, HWND *prev, BOOL mouse, BOOL focus, DWORD new
             struct user_thread_info *info = get_user_thread_info();
             HWND old_marker = info->activating;
 
-            info->activating = hwnd;
+            info->activating = get_full_window_handle( hwnd );
             NtUserSetWindowPos( hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE );
             info->activating = old_marker;
             if (!is_window(hwnd)) return FALSE;
