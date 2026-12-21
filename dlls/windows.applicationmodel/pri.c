@@ -316,7 +316,7 @@ static HRESULT read_map( const struct reader *r, const struct section *sections,
     UINT32 env_length = get16( r, p ), schema_ref_length = get16( r, p + 6 ), type_count = get16( r, p + 10 );
     UINT32 item_group_count = get16( r, p + 12 ), group_count = get16( r, p + 14 ), info_count = get32( r, p + 16 );
     UINT32 candidate_count = get32( r, p + 20 ), embedded_length = get32( r, p + 24 ), extension_length = get32( r, p + 28 );
-    UINT32 *info_of_item, i, j, done = 0, sets_used = 0;
+    UINT32 *info_of_item, i, j, done = 0, sets_used = 0, skipped = 0;
 
     types = p + 32 + env_length + schema_ref_length;
     item_groups = types + 8 * (UINT64)type_count;
@@ -367,8 +367,9 @@ static HRESULT read_map( const struct reader *r, const struct section *sections,
         if ((UINT64)done + set_count > candidate_count)
         {
             /* items that share candidates: more candidates in all than the table holds */
-            FIXME( "item %s skipped: %u candidates used, %u more, the table has %u\n", debugstr_w( names[i] ), done,
+            TRACE( "item %s skipped: %u candidates used, %u more, the table has %u\n", debugstr_w( names[i] ), done,
                    set_count, candidate_count );
+            skipped++;
             continue;
         }
 
@@ -423,6 +424,7 @@ static HRESULT read_map( const struct reader *r, const struct section *sections,
         pri->item_count++;
     }
     pri->candidate_count = done;
+    if (skipped) FIXME( "%u items skipped: their candidates do not fit the table's %u\n", skipped, candidate_count );
     free( info_of_item );
     return S_OK;
 }
