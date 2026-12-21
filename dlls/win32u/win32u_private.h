@@ -363,6 +363,10 @@ extern HWND get_progman_window(void);
 extern HWND get_taskman_window(void);
 extern HWND get_client_surface_window( struct client_surface *surface );
 extern void notify_shell_hook( WPARAM code, HWND hwnd );
+/* HSHELL codes the shell hook window gets besides the ones of winuser.h (Windows 10 19045, BINT-37) */
+#define HSHELL_MONITORCHANGED_WEX    0x10
+#define HSHELL_FULLSCREENENTER_WEX   53
+#define HSHELL_FULLSCREENEXIT_WEX    54
 static inline BOOL is_client_surface_window( struct client_surface *surface, HWND hwnd )
 {
     return get_client_surface_window( surface ) == hwnd;
