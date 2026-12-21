@@ -2196,6 +2196,7 @@ static void show_foreground_activation( HWND hwnd )
 BOOL set_active_window( HWND hwnd, HWND *prev, BOOL mouse, BOOL focus, DWORD new_active_thread_id )
 {
     HWND previous = get_active_window();
+    HWND full_hwnd = get_full_window_handle( hwnd );
     BOOL ret;
     DWORD old_thread, new_thread;
     CBTACTIVATESTRUCT cbt;
@@ -2208,9 +2209,9 @@ BOOL set_active_window( HWND hwnd, HWND *prev, BOOL mouse, BOOL focus, DWORD new
     {
         if (prev) *prev = hwnd;
         /* the window became active in the background and is in front only now */
-        if (hwnd && info->active_in_background && hwnd == NtUserGetForegroundWindow())
+        if (hwnd && info->active_in_background == full_hwnd && full_hwnd == NtUserGetForegroundWindow())
         {
-            info->active_in_background = FALSE;
+            info->active_in_background = 0;
             show_foreground_activation( hwnd );
             if (!is_window(hwnd)) return FALSE;
         }
@@ -2239,7 +2240,7 @@ BOOL set_active_window( HWND hwnd, HWND *prev, BOOL mouse, BOOL focus, DWORD new
     if (!ret) return FALSE;
     if (prev) *prev = previous;
     if (previous == hwnd) goto done;
-    info->active_in_background = FALSE;
+    info->active_in_background = 0;
 
     if (hwnd)
     {
@@ -2252,8 +2253,8 @@ BOOL set_active_window( HWND hwnd, HWND *prev, BOOL mouse, BOOL focus, DWORD new
         if (!is_window(hwnd)) return FALSE;
 
         /* only the window that is in front now is raised and told to the taskbar */
-        if (get_full_window_handle( hwnd ) == NtUserGetForegroundWindow()) show_foreground_activation( hwnd );
-        else if (get_full_window_handle( hwnd ) == get_active_window()) info->active_in_background = TRUE;
+        if (full_hwnd == NtUserGetForegroundWindow()) show_foreground_activation( hwnd );
+        else if (full_hwnd == get_active_window()) info->active_in_background = full_hwnd;
         if (!is_window(hwnd)) return FALSE;
     }
 
