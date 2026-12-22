@@ -445,6 +445,7 @@ static void full_screen_apply( struct application_view *view )
     if (view->full_screen == view->full_screen_mode) return;
     if (!view->full_screen)
     {
+        /* chosen, not measured on Windows: a minimized window is restored to go to full screen */
         if (IsIconic( hwnd )) ShowWindow( hwnd, SW_RESTORE );
         if (!GetMonitorInfoW( MonitorFromWindow( hwnd, MONITOR_DEFAULTTONEAREST ), &info )) return;
         rect = info.rcMonitor;
