@@ -5043,6 +5043,13 @@ static void notify_foreground_gone( HWND to )
     if (!to && !NtUserGetForegroundWindow()) notify_shell_hook( HSHELL_RUDEAPPACTIVATED, 0 );
 }
 
+/* whether another window than hwnd, the active window of this thread, is in front */
+static BOOL is_active_in_background( HWND hwnd )
+{
+    HWND fg = NtUserGetForegroundWindow();
+    return fg && fg != hwnd;
+}
+
 /*******************************************************************
  *         activate_other_window
  *
@@ -5050,18 +5057,21 @@ static void notify_foreground_gone( HWND to )
  */
 static void activate_other_window( HWND hwnd, UINT reason )
 {
-    HWND hwnd_to = get_next_active_window( hwnd, reason ), fg = NtUserGetForegroundWindow();
+    HWND hwnd_to = get_next_active_window( hwnd, reason );
 
-    TRACE( "win = %p fg = %p\n", hwnd_to, fg );
-    if (!fg || hwnd == fg)
+    TRACE( "hwnd %p, reason %u, next %p\n", hwnd, reason, hwnd_to );
+    if (is_active_in_background( hwnd ))
     {
-        if (set_foreground_window( hwnd_to, FALSE, FALSE ))
-        {
-            notify_foreground_gone( hwnd_to );
-            return;
-        }
+        /* one of the thread's own windows, and the foreground stays where it is. With none nothing is told: the server clears the
+         * active window with hwnd (Windows 10, minimize-probe.c, run m5) */
+        if (hwnd_to) NtUserSetActiveWindow( hwnd_to );
+        return;
     }
-    if (NtUserSetActiveWindow( hwnd_to )) NtUserSetActiveWindow( 0 );
+    if (!set_foreground_window( hwnd_to, FALSE, FALSE ))
+    {
+        /* the "!" as in wine-6.0's WINPOS_ActivateOtherWindow: no window is active when hwnd_to cannot be */
+        if (!hwnd_to || !NtUserSetActiveWindow( hwnd_to )) NtUserSetActiveWindow( 0 );
+    }
     notify_foreground_gone( hwnd_to );
 }
 
@@ -5674,7 +5684,8 @@ static BOOL show_window( HWND hwnd, INT cmd )
          * asynchronously.
          */
 
-        if (hwnd == get_active_window()) activate_other_window( hwnd, NEXT_WINDOW_HIDE );
+        /* in a thread that is not the foreground one the hidden window stays the active one, as on Windows; the focus goes */
+        if (hwnd == get_active_window() && !is_active_in_background( hwnd )) activate_other_window( hwnd, NEXT_WINDOW_HIDE );
 
         /* Revert focus to parent */
         hFocus = get_focus();
@@ -6904,7 +6915,10 @@ ULONG_PTR WINAPI NtUserCallHwnd( HWND hwnd, DWORD code )
     switch (code)
     {
     case NtUserCallHwnd_ActivateOtherWindow:
-        activate_other_window( hwnd, NEXT_WINDOW_HIDE );
+        /* EndDialog of an active dialog without an owner. In a thread that is not the foreground one Windows activates no other
+         * window, unlike DestroyWindow, and sends nothing (minimize-probe.c, run m5) */
+        if (is_active_in_background( hwnd )) clear_active_window();
+        else activate_other_window( hwnd, NEXT_WINDOW_HIDE );
         return 0;
 
     case NtUserCallHwnd_SetForegroundWindowInternal:

@@ -712,6 +712,15 @@ user_handle_t get_thread_foreground_window( struct thread *thread )
     return 0;
 }
 
+/* check if the active window of another thread is the foreground window */
+bool is_background_thread( struct thread *thread )
+{
+    struct thread_input *foreground, *input = thread->queue ? thread->queue->input : NULL;
+
+    if (!input || !input->desktop || !(foreground = input->desktop->foreground_input)) return false;
+    return foreground != input && foreground->shared->active;
+}
+
 /* give the foreground to a window; its thread activates it when it gets the message */
 void set_desktop_foreground_window( struct desktop *desktop, user_handle_t window )
 {
