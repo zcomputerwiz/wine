@@ -1172,12 +1172,13 @@ static void handle_net_wm_state_notify( HWND hwnd, XPropertyEvent *event )
 static void handle_wm_hints_notify( HWND hwnd, XPropertyEvent *event )
 {
     struct x11drv_win_data *data;
-    XWMHints empty = {0}, *hints;
+    XWMHints empty = {0}, *hints = NULL;
 
     if (!(data = get_win_data( hwnd ))) return;
-    hints = event->state == PropertyNewValue ? XGetWMHints( event->display, event->window ) : &empty;
-    window_wm_hints_notify( data, event->serial, hints );
-    if (hints != &empty) XFree( hints );
+    /* there are no hints when the property is gone again, or when the event is for an X window that was replaced */
+    if (event->state == PropertyNewValue) hints = XGetWMHints( event->display, event->window );
+    window_wm_hints_notify( data, event->serial, hints ? hints : &empty );
+    if (hints) XFree( hints );
     release_win_data( data );
 }
 
