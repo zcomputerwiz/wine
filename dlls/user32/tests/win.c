@@ -11980,8 +11980,10 @@ static void test_hide_window(void)
                             100, 100, 200, 200, hwnd, 0, GetModuleHandleA(NULL), NULL);
     ShowWindow(hwnd3, SW_HIDE);
     check_active_state(hwnd, hwnd, hwnd);
+    todo_wine {
     ok(GetWindow(hwnd3, GW_HWNDNEXT) == hwnd, "expected %p, got %p\n", hwnd, GetWindow(hwnd3, GW_HWNDNEXT));
     ok(GetWindow(hwnd, GW_HWNDNEXT) == hwnd2, "expected %p, got %p\n", hwnd2, GetWindow(hwnd, GW_HWNDNEXT));
+    }
 
     /* hide an owner window */
     ShowWindow(hwnd, SW_SHOW);
@@ -15589,9 +15591,9 @@ static void check_activation_raise( HWND main, HWND hwnd, const char *what )
     /* it comes to the front, with the thread's active window unchanged */
     SetForegroundWindow( hwnd );
     flush_events( TRUE );
-    SendMessageA( hwnd, WM_NULL, 0, 0 );  /* its thread has handled the activation, which raises it */
+    SendMessageA( hwnd, WM_NULL, 0, 0 );  /* its thread has handled the activation */
     ok( GetForegroundWindow() == hwnd, "%s: got foreground %p, expected %p\n", what, GetForegroundWindow(), hwnd );
-    ok( is_above( hwnd, main ), "%s: a window already active was not raised when it came to the foreground\n", what );
+    todo_wine ok( is_above( hwnd, main ), "%s: a window already active was not raised when it came to the foreground\n", what );
     check_activated( hwnd, 1, what, "brought to the front" );
 
     SendMessageA( hwnd, WM_RAISE_SETACTIVE, 0, 0 );
@@ -15614,7 +15616,7 @@ static void check_activation_raise( HWND main, HWND hwnd, const char *what )
     mouse_event( MOUSEEVENTF_LEFTUP, 0, 0, 0, 0 );
     flush_events( TRUE );
     ok( GetForegroundWindow() == hwnd, "%s: got foreground %p after the click, expected %p\n", what, GetForegroundWindow(), hwnd );
-    ok( is_above( hwnd, main ), "%s: the clicked window was not raised\n", what );
+    todo_wine ok( is_above( hwnd, main ), "%s: the clicked window was not raised\n", what );
     check_activated( hwnd, 1, what, "clicked" );
     SetCursorPos( pos.x, pos.y );
 }
@@ -15651,7 +15653,7 @@ static void test_activation_raise( char **argv )
     flush_events( TRUE );
     SetForegroundWindow( main2 );
     flush_events( TRUE );
-    ok( is_above( main2, main ), "the window was not raised by SetForegroundWindow\n" );
+    todo_wine ok( is_above( main2, main ), "the window was not raised by SetForegroundWindow\n" );
     SetActiveWindow( main );
     ok( is_above( main, main2 ), "the window was not raised by SetActiveWindow in the foreground thread\n" );
     DestroyWindow( main2 );

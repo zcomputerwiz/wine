@@ -4698,7 +4698,7 @@ BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y )
 
         NtUserShowCaret( winpos->hwnd );
     }
-    activates = !(winpos->flags & (SWP_NOACTIVATE|SWP_HIDEWINDOW)) && get_user_thread_info()->activating != winpos->hwnd;
+    activates = !(winpos->flags & (SWP_NOACTIVATE|SWP_HIDEWINDOW));
     shell_window_changed( winpos->hwnd, activates ? winpos->flags | SHELL_NO_FULLSCREEN : winpos->flags );
 
     if (activates)

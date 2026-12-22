@@ -2120,20 +2120,6 @@ static HWND set_focus_window( HWND hwnd )
     return previous;
 }
 
-/* whether a window that becomes active still has to be raised: not when nothing visible but topmost windows (for a window
- * that is not topmost itself) or nothing visible at all (for a topmost one) is above it, as then HWND_TOP changes nothing
- * that can be seen (hidden windows keep their place) */
-static BOOL needs_activation_raise( HWND hwnd )
-{
-    BOOL topmost = (get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_TOPMOST) != 0;
-    HWND above;
-
-    for (above = get_window_relative( hwnd, GW_HWNDPREV ); above; above = get_window_relative( above, GW_HWNDPREV ))
-        if ((get_window_long( above, GWL_STYLE ) & WS_VISIBLE) && get_window_relative( above, GW_OWNER ) != hwnd &&
-            (topmost || !(get_window_long( above, GWL_EXSTYLE ) & WS_EX_TOPMOST))) return TRUE;   /* its own windows stay above it */
-    return FALSE;
-}
-
 /* a window the taskbar does not track: a tool window that is not WS_EX_APPWINDOW, the shell's own windows. The activation of one
  * is told to the shell hook window as window 0 (Windows 10, probes a16, a17). Not measured: a MessageBox's own activation tells
  * nothing on Windows (probe a19, 48a), here it is told as its root owner like any owned window. */
@@ -2155,30 +2141,17 @@ static BOOL is_untracked_window( HWND hwnd )
 /*******************************************************************
  *		show_foreground_activation
  *
- * Raises hwnd, the active window of this thread and the foreground window, and tells the taskbar about it. A window that becomes
- * active in a thread that is not the foreground one is neither raised nor told on Windows 10 (WineExplorer minimize-probe.c, runs
- * m1 and m5). It gets both when it is brought to the front later (active_in_background); that part is not measured on Windows.
+ * Tells the taskbar about hwnd, the active window of this thread and the foreground window. A window that becomes active in a
+ * thread that is not the foreground one is not told on Windows 10 (WineExplorer minimize-probe.c, runs m1 and m5). It is told
+ * when it is brought to the front later (active_in_background); that part is not measured on Windows. Windows also raises the
+ * window here; Wine does not yet (BINT-41: with a frame of the shell below it, the raise left no window in front).
  */
 static void show_foreground_activation( HWND hwnd )
 {
-    struct user_thread_info *info = get_user_thread_info();
     HWND owner, reported = hwnd;
 
-    /* a top-level window is raised, as on Windows (after WM_QUERYNEWPALETTE, before WM_ACTIVATEAPP); the marker keeps the raise
-     * from activating the window a second time */
-    if (NtUserGetAncestor( hwnd, GA_PARENT ) == get_desktop_window() && !(get_window_long( hwnd, GWL_STYLE ) & WS_CHILD) &&
-        needs_activation_raise( hwnd ))
-    {
-        HWND old_marker = info->activating;
-
-        info->activating = get_full_window_handle( hwnd );
-        NtUserSetWindowPos( hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE );
-        info->activating = old_marker;
-        if (!is_window(hwnd)) return;
-    }
-
     /* the taskbar re-evaluates on this one (Windows 10 19045, probes a15, a16: this is the only activation code, no
-     * HSHELL_WINDOWACTIVATED), with the window already raised. A window the taskbar does not track (a tool window that is
+     * HSHELL_WINDOWACTIVATED). A window the taskbar does not track (a tool window that is
      * not WS_EX_APPWINDOW, which overrides it, or a window of the shell) is told as window 0. A window activated while hidden tells
      * nothing, nor at its show (a21) */
     if (!(get_window_long( hwnd, GWL_STYLE ) & WS_VISIBLE)) return;
@@ -2252,7 +2225,7 @@ BOOL set_active_window( HWND hwnd, HWND *prev, BOOL mouse, BOOL focus, DWORD new
                                   SMTO_ABORTIFHUNG, 2000, FALSE );
         if (!is_window(hwnd)) return FALSE;
 
-        /* only the window that is in front now is raised and told to the taskbar */
+        /* only the window that is in front now is told to the taskbar */
         if (full_hwnd == NtUserGetForegroundWindow()) show_foreground_activation( hwnd );
         else if (full_hwnd == get_active_window()) info->active_in_background = full_hwnd;
         if (!is_window(hwnd)) return FALSE;
