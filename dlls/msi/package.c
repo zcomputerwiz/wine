@@ -1447,9 +1447,8 @@ BOOL msi_is_frozen_file_path( const WCHAR *file )
 }
 
 /* a package in the Installer cache (%windir%\Installer): the cached package of an installed product, which /i
- * {product-code} PATCH=... opens. Only administrators can add files there, but the file itself is, for now, the user's
- * whose elevated install made it, and any program of that user can change it (BXSRV-25). msi_copy_is_frozen_file trusts
- * it all the same: there is nothing yet to check it against */
+ * {product-code} PATCH=... opens. Only administrators can add or change files there: what an elevated install makes in the
+ * folder belongs to the account that stands for Administrators (BXSRV-25), so msi_copy_is_frozen_file trusts it */
 static BOOL is_cached_package( const WCHAR *file )
 {
     WCHAR dir[MAX_PATH], full[MAX_PATH];
