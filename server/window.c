@@ -936,9 +936,21 @@ static bool is_last_choice_window( const struct window *win, const struct thread
     return win->thread->process == thread->process || (shell && shell->thread && win->thread->process == shell->thread->process);
 }
 
-/* find the window to activate when the windows of a thread, the active one among them, are destroyed by the server: the owner of a
- * popup, the windows below in the z-order, then those from the top. The last choice goes from the top, so that the taskbar comes
+/* find the first window from the top that can be activated. The last choice goes from the top too, so that the taskbar comes
  * before the desktop. */
+static user_handle_t find_top_window_to_activate( struct window *parent, const struct thread *thread )
+{
+    struct window *win;
+
+    for (win = get_first_child( parent ); win; win = get_next_window( win ))
+        if (can_activate_window( win, thread ) && !is_last_choice_window( win, thread )) return win->handle;
+    for (win = get_first_child( parent ); win; win = get_next_window( win ))
+        if (can_activate_window( win, thread )) return win->handle;
+    return 0;
+}
+
+/* find the window to activate when the windows of a thread, the active one among them, are destroyed by the server: the owner of a
+ * popup, the windows below in the z-order, then those from the top. */
 static user_handle_t find_window_to_activate( struct window *active, const struct thread *thread )
 {
     struct window *owner, *win;
@@ -953,11 +965,7 @@ static user_handle_t find_window_to_activate( struct window *active, const struc
 
     for (win = active->is_linked ? get_next_window( active ) : NULL; win; win = get_next_window( win ))
         if (can_activate_window( win, thread ) && !is_last_choice_window( win, thread )) return win->handle;
-    for (win = get_first_child( active->parent ); win && win != active; win = get_next_window( win ))
-        if (can_activate_window( win, thread ) && !is_last_choice_window( win, thread )) return win->handle;
-    for (win = get_first_child( active->parent ); win; win = get_next_window( win ))
-        if (can_activate_window( win, thread )) return win->handle;
-    return 0;
+    return find_top_window_to_activate( active->parent, thread );
 }
 
 /* destroy all windows belonging to a given thread */
@@ -995,7 +1003,10 @@ void destroy_thread_windows( struct thread *thread )
 
     if (desktop)
     {
-        set_desktop_foreground_window( desktop, next );
+        /* the chosen window may have gone meanwhile, when its process was killed too */
+        if (!get_user_object( next, NTUSER_OBJ_WINDOW ) && desktop->top_window)
+            next = find_top_window_to_activate( desktop->top_window, thread );
+        if (next) set_desktop_foreground_window( desktop, next );
         release_object( desktop );
     }
 }
