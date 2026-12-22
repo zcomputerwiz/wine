@@ -5053,6 +5053,22 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
                 status = fd_set_file_info( fd, info->FileAttributes,
                                            unix_name && is_hidden_file( unix_name ));
 
+            /* WineExplorer BXSRV-25: a file that an elevated program made in the machine root is not this uid's. The
+             * server, which made it, sets both for an elevated program and refuses anybody else */
+            if (status == STATUS_ACCESS_DENIED && sysrun_client_is_system())
+            {
+                SERVER_START_REQ( set_owned_file_info )
+                {
+                    req->handle      = wine_server_obj_handle( handle );
+                    req->attributes  = info->FileAttributes;
+                    req->atime       = atime.QuadPart;
+                    req->mtime       = mtime.QuadPart;
+                    req->force_xattr = unix_name && is_hidden_file( unix_name );
+                    status = wine_server_call( req );
+                }
+                SERVER_END_REQ;
+            }
+
             free( unix_name );
         }
         else status = STATUS_INVALID_PARAMETER_3;

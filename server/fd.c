@@ -1954,7 +1954,7 @@ static int open_new_locked_dir( const char *name, mode_t mode )
     {
         /* bits nobody asked for: a file system without Unix modes (FAT, a Windows drive), where the directory can be opened */
         if (st.st_mode & 0777 & ~(mode | S_IRUSR)) return fd;
-        if (st.st_uid != getuid())  /* not the one just made: left alone */
+        if (st.st_uid != getuid() && !sysrun_owns_for_current( &st ))  /* not the one just made: left alone */
         {
             close( fd );
             errno = EACCES;
@@ -2038,7 +2038,7 @@ static int open_for_owner( const char *name, unsigned int access, unsigned int d
     if (disposition != FILE_OPEN && disposition != FILE_OPEN_IF) goto failed;
     if (!access || (named & ~(READ_CONTROL | WRITE_DAC))) goto failed;
     if ((fd = sysrun_open( name, O_PATH, 0 )) == -1) goto failed;
-    if (fstat( fd, &st ) || st.st_uid != getuid() || (!S_ISREG( st.st_mode ) && !S_ISDIR( st.st_mode ))) goto close;
+    if (fstat( fd, &st ) || (st.st_uid != getuid() && !sysrun_owns_for_current( &st )) || (!S_ISREG( st.st_mode ) && !S_ISDIR( st.st_mode ))) goto close;
     if (!path_fd_is_safe( fd, &st )) goto close;  /* the descriptor could be neither read nor set later */
 
     rights = file_owner_rights( fd, &st );
@@ -3236,6 +3236,8 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
     {
         if (sysrun_link( fd->unix_name, name ))
             file_set_error();
+        else if (!fstat( fd->unix_fd, &st ))
+            sysrun_log_user_file( &st, name, 1 );
         free( name );
         return;
     }
@@ -3246,6 +3248,8 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
         goto failed;
     }
 
+    if (!fstat( fd->unix_fd, &st )) sysrun_log_user_file( &st, name, 0 );
+
     if (is_file_executable( fd->unix_name ) != is_file_executable( name ) && !fstat( fd->unix_fd, &st ))
     {
         if (is_file_executable( name ))
@@ -3253,7 +3257,7 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
             st.st_mode |= (st.st_mode & 0444) >> 2;
         else
             st.st_mode &= ~0111;
-        fchmod( fd->unix_fd, st.st_mode );
+        sysrun_fchmod( fd->unix_fd, st.st_mode );
     }
 
     free( fd->nt_name );

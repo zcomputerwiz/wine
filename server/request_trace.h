@@ -3631,6 +3631,15 @@ static void dump_set_fd_disp_info_request( const struct set_fd_disp_info_request
     fprintf( stderr, ", flags=%08x", req->flags );
 }
 
+static void dump_set_owned_file_info_request( const struct set_owned_file_info_request *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+    fprintf( stderr, ", attributes=%08x", req->attributes );
+    dump_timeout( ", atime=", &req->atime );
+    dump_timeout( ", mtime=", &req->mtime );
+    fprintf( stderr, ", force_xattr=%d", req->force_xattr );
+}
+
 static void dump_set_fd_name_info_request( const struct set_fd_name_info_request *req )
 {
     fprintf( stderr, " handle=%04x", req->handle );
@@ -4466,6 +4475,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_cancel_completion_packet_request,
     (dump_func)dump_add_fd_completion_request,
     (dump_func)dump_set_fd_disp_info_request,
+    (dump_func)dump_set_owned_file_info_request,
     (dump_func)dump_set_fd_name_info_request,
     (dump_func)dump_get_window_layered_info_request,
     (dump_func)dump_set_window_layered_info_request,
@@ -4826,6 +4836,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     NULL,
     (dump_func)dump_create_completion_packet_reply,
     (dump_func)dump_associate_completion_packet_reply,
+    NULL,
     NULL,
     NULL,
     NULL,
@@ -5192,6 +5203,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "cancel_completion_packet",
     "add_fd_completion",
     "set_fd_disp_info",
+    "set_owned_file_info",
     "set_fd_name_info",
     "get_window_layered_info",
     "set_window_layered_info",

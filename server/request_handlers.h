@@ -318,6 +318,7 @@ DECL_HANDLER(associate_completion_packet);
 DECL_HANDLER(cancel_completion_packet);
 DECL_HANDLER(add_fd_completion);
 DECL_HANDLER(set_fd_disp_info);
+DECL_HANDLER(set_owned_file_info);
 DECL_HANDLER(set_fd_name_info);
 DECL_HANDLER(get_window_layered_info);
 DECL_HANDLER(set_window_layered_info);
@@ -681,6 +682,7 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_cancel_completion_packet,
     (req_handler)req_add_fd_completion,
     (req_handler)req_set_fd_disp_info,
+    (req_handler)req_set_owned_file_info,
     (req_handler)req_set_fd_name_info,
     (req_handler)req_get_window_layered_info,
     (req_handler)req_set_window_layered_info,
@@ -2540,6 +2542,12 @@ C_ASSERT( sizeof(struct add_fd_completion_request) == 40 );
 C_ASSERT( offsetof(struct set_fd_disp_info_request, handle) == 12 );
 C_ASSERT( offsetof(struct set_fd_disp_info_request, flags) == 16 );
 C_ASSERT( sizeof(struct set_fd_disp_info_request) == 24 );
+C_ASSERT( offsetof(struct set_owned_file_info_request, handle) == 12 );
+C_ASSERT( offsetof(struct set_owned_file_info_request, attributes) == 16 );
+C_ASSERT( offsetof(struct set_owned_file_info_request, atime) == 24 );
+C_ASSERT( offsetof(struct set_owned_file_info_request, mtime) == 32 );
+C_ASSERT( offsetof(struct set_owned_file_info_request, force_xattr) == 40 );
+C_ASSERT( sizeof(struct set_owned_file_info_request) == 48 );
 C_ASSERT( offsetof(struct set_fd_name_info_request, handle) == 12 );
 C_ASSERT( offsetof(struct set_fd_name_info_request, rootdir) == 16 );
 C_ASSERT( offsetof(struct set_fd_name_info_request, namelen) == 20 );

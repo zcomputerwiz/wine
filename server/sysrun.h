@@ -98,6 +98,18 @@ extern int sysrun_desktops_enforced(void);
 /* access check of a request that names another process or thread by id instead of by handle */
 extern int sysrun_check_process_access( struct process *target, unsigned int access );
 
+/* Elevated programs' files in the machine root belong to the account admins_user (docs/ELEVATED_FILE_OWNERSHIP.md):
+ * its uid, (uid_t)-1 when there is none, in a user's server and in session 0's */
+extern uid_t sysrun_admins_uid(void);
+/* is this a file or folder of that account in the machine root, which an elevated client may change as its owner? */
+struct stat;
+extern int sysrun_owns_for_current( const struct stat *st );
+/* the file system uid becomes that account's for a change by its owner; returns 1 for sysrun_owner_drop() */
+extern int sysrun_owner_raise( const struct stat *st );
+extern void sysrun_owner_drop( int raised );
+/* an elevated program moved or linked a file of the user's own into the machine root: say so in the log */
+extern void sysrun_log_user_file( const struct stat *st, const char *name, int link );
+
 /* file operations on a Unix path, run with the system group if the requesting client has it */
 extern int sysrun_mkdir( const char *path, mode_t mode );
 extern int sysrun_rmdir( const char *path );
@@ -105,7 +117,6 @@ extern int sysrun_open( const char *path, int flags, mode_t mode );
 extern int sysrun_rename( const char *old, const char *new );
 extern int sysrun_link( const char *old, const char *new );
 extern int sysrun_unlink( const char *path );
-struct stat;
 extern int sysrun_stat( const char *path, struct stat *st );
 extern int sysrun_lstat( const char *path, struct stat *st );
 extern char *sysrun_realpath( const char *path );

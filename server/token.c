@@ -384,6 +384,8 @@ const struct sid *security_unix_uid_to_sid( uid_t uid )
     /* very simple mapping: either the current user or not the current user */
     if (uid == getuid())
         return server_user_sid;
+    else if (uid != (uid_t)-1 && uid == sysrun_admins_uid())
+        return &builtin_admins_sid;  /* what an elevated program made in the machine root (sysrun.c) */
     else
         return &anonymous_logon_sid;
 }

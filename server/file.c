@@ -37,6 +37,10 @@
 #endif
 #include <poll.h>
 
+#ifdef __linux__
+# include <sys/xattr.h>
+#endif
+
 #include "ntstatus.h"
 #include "windef.h"
 #include "winternl.h"
@@ -220,7 +224,7 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
     struct fd *fd;
     char *name;
     mode_t mode;
-    int stored_root;
+    int stored_root, new_dir = 0;
 
     if (!len || ((nameptr[0] == '/') ^ !root) || (nt_name.len && ((nt_name.str[0] == '\\') ^ !root)))
     {
@@ -302,8 +306,17 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
 
     access = map_access( access, &file_type.mapping );
 
+    if (sd && (options & FILE_DIRECTORY_FILE))
+    {
+        struct stat st_old;
+        int dir_fd = root ? get_unix_fd( root ) : AT_FDCWD;
+
+        if (dir_fd == -1) clear_error();
+        else new_dir = fstatat( dir_fd, name, &st_old, AT_SYMLINK_NOFOLLOW ) == -1 && errno == ENOENT;
+    }
     fd = open_fd( root, name, nt_name, &mode, access, sharing, disposition, options );
     if (!fd) goto done;
+    if (new_dir) sd_set_inherited_users( get_unix_fd( fd ), sd );
     if (stored) stored_sd_store( get_unix_fd( fd ), stored, NULL );  /* a failure is logged; the made one is read back */
 
     if (S_ISDIR(mode))
@@ -541,15 +554,74 @@ mode_t sd_to_mode( const struct security_descriptor *sd, const struct sid *owner
     return new_mode;
 }
 
+/* the groups that every user is in: in the machine root their ACEs give the others' bits */
+static int is_users_sid( const struct sid *sid )
+{
+    static const struct sid authenticated_users = { SID_REVISION, 1, SECURITY_NT_AUTHORITY, { SECURITY_AUTHENTICATED_USER_RID } };
+    static const struct sid interactive = { SID_REVISION, 1, SECURITY_NT_AUTHORITY, { SECURITY_INTERACTIVE_RID } };
+
+    return equal_sid( sid, &builtin_users_sid ) || equal_sid( sid, &world_sid ) ||
+           equal_sid( sid, &authenticated_users ) || equal_sid( sid, &interactive );
+}
+
+/* WineExplorer BXSRV-25: a folder of the machine root got a descriptor with ACEs for what is made in it later. Files and
+ * folders made there by Unix rules take the folder's default ACL, whose entry for others is set to what those ACEs give
+ * every user: with "Users: modify" a second user can change what the first one made. Without a default ACL, or without
+ * inheritable ACEs, nothing changes. unix_fd is the folder's. */
+void sd_set_inherited_users( int unix_fd, const struct security_descriptor *sd )
+{
+#ifdef __linux__
+    static const char name[] = "system.posix_acl_default";
+    struct { unsigned int version; struct { unsigned short tag, perm; unsigned int id; } entry[64]; } posix;
+    mode_t bits, users = 0, denied = 0;
+    int present, inheritable = 0, raised, owner;
+    const struct acl *dacl;
+    const struct ace *ace;
+    struct stat st;
+    unsigned int i;
+    ssize_t size;
+
+    if (!sysrun_machine_root() || fstat( unix_fd, &st ) || !S_ISDIR( st.st_mode ) || st.st_gid != sysrun_group()) return;
+    if (!(dacl = sd_get_dacl( sd, &present )) || !present) return;
+    for (i = 0, ace = ace_first( dacl ); i < dacl->count; i++, ace = ace_next( ace ))
+    {
+        if (!(ace->flags & OBJECT_INHERIT_ACE)) continue;
+        inheritable = 1;
+        if (!is_users_sid( (const struct sid *)(ace + 1) )) continue;
+        bits = file_access_to_mode( ace->mask );
+        if (ace->type == ACCESS_DENIED_ACE_TYPE) denied |= bits;
+        else if (ace->type == ACCESS_ALLOWED_ACE_TYPE) users |= bits & ~denied;
+    }
+    if (!inheritable) return;
+
+    raised = sysrun_raise_for_current();
+    if ((size = fgetxattr( unix_fd, name, &posix, sizeof(posix) )) >= (ssize_t)sizeof(posix.version) && posix.version == 2)
+    {
+        for (i = 0; i < (size - sizeof(posix.version)) / sizeof(posix.entry[0]); i++)
+        {
+            if (posix.entry[i].tag != 0x20 /* ACL_OTHER */ || posix.entry[i].perm == users) continue;
+            posix.entry[i].perm = users;
+            owner = sysrun_owner_raise( &st );
+            if (fsetxattr( unix_fd, name, &posix, size, 0 ))
+                fprintf( stderr, "wineserver: a folder's rights for new files were not set: %s\n", strerror( errno ));
+            sysrun_owner_drop( owner );
+        }
+    }
+    sysrun_drop( raised );
+#endif
+}
+
 /* WineExplorer system tier (B41): on a file of the machine root whose group is the system group, that group stands
  * for SYSTEM, the service accounts and Administrators (an elevated program), none of which has a Unix account of its
- * own. Their ACEs give the group bits, which sd_to_mode would derive from the owner instead; the owner and Everyone
- * keep the user and other bits. Without the system role, or for any other group, the mode is as sd_to_mode makes it. */
+ * own. Their ACEs give the group bits, which sd_to_mode would derive from the owner instead; the owner keeps the user
+ * bits. Users, Authenticated Users, Interactive and Everyone give the others' bits (BXSRV-25): sd_to_mode gives those of
+ * the first three to the owner and the group, so that a grant to Users reached only the user who installed the program.
+ * Without the system role, or for any other group, the mode is as sd_to_mode makes it. */
 mode_t sd_system_group_mode( const struct security_descriptor *sd, gid_t gid, mode_t mode )
 {
     static const struct sid local_service = { SID_REVISION, 1, SECURITY_NT_AUTHORITY, { SECURITY_LOCAL_SERVICE_RID } };
     static const struct sid network_service = { SID_REVISION, 1, SECURITY_NT_AUTHORITY, { SECURITY_NETWORK_SERVICE_RID } };
-    mode_t group = 0, denied = 0, bits;
+    mode_t group = 0, denied = 0, other = 0, other_denied = 0, bits;
     const struct acl *dacl;
     const struct ace *ace;
     unsigned int i;
@@ -562,6 +634,12 @@ mode_t sd_system_group_mode( const struct security_descriptor *sd, gid_t gid, mo
         const struct sid *sid = (const struct sid *)(ace + 1);
 
         if (ace->flags & INHERIT_ONLY_ACE) continue;
+        if (is_users_sid( sid ))
+        {
+            bits = file_access_to_mode( ace->mask );
+            if (ace->type == ACCESS_DENIED_ACE_TYPE) other_denied |= bits;
+            else if (ace->type == ACCESS_ALLOWED_ACE_TYPE) other |= bits & ~other_denied;
+        }
         if (!equal_sid( sid, &local_system_sid ) && !equal_sid( sid, &builtin_admins_sid ) &&
             !equal_sid( sid, &local_service ) && !equal_sid( sid, &network_service ) && !equal_sid( sid, &world_sid ))
             continue;
@@ -569,7 +647,7 @@ mode_t sd_system_group_mode( const struct security_descriptor *sd, gid_t gid, mo
         if (ace->type == ACCESS_DENIED_ACE_TYPE) denied |= bits;
         else if (ace->type == ACCESS_ALLOWED_ACE_TYPE) group |= bits & ~denied;
     }
-    return (mode & ~S_IRWXG) | group;
+    return (mode & ~(S_IRWXG | S_IRWXO)) | group | other;
 }
 
 static int file_set_sd( struct object *obj, const struct security_descriptor *sd,
@@ -645,8 +723,73 @@ static int file_set_sd_mode( struct object *obj, const struct security_descripto
             file_set_error();
             return 0;
         }
+        sd_set_inherited_users( unix_fd, sd );
     }
     return 1;
+}
+
+/* times and attributes of a file that belongs to admins_user (BXSRV-25). The handle's FILE_WRITE_ATTRIBUTES proves
+ * nothing, since such an open is read-only for Linux and any program that can read the file gets it: the caller must be
+ * of the system role (sysrun_owner_raise). It names attributes, never mode bits. */
+DECL_HANDLER(set_owned_file_info)
+{
+#ifdef __linux__
+    static const char name[] = "user.DOSATTRIB";
+    const timeout_t unix_epoch = (timeout_t)(369 * 365 + 89) * 86400 * 10000000;
+    struct timespec times[2] = { { 0, UTIME_OMIT }, { 0, UTIME_OMIT } };
+    unsigned int stored = req->attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+    int unix_fd, raised, owner, len, ok;
+    struct file *file;
+    struct stat st;
+    char data[16];
+    mode_t mode;
+
+    if (!(file = get_file_obj( current->process, req->handle, FILE_WRITE_ATTRIBUTES ))) return;
+    if ((unix_fd = get_file_unix_fd( file )) == -1 || fstat( unix_fd, &st ) ||
+        (!S_ISREG( st.st_mode ) && !S_ISDIR( st.st_mode )) || !sysrun_owns_for_current( &st ))
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        release_object( file );
+        return;
+    }
+    if (req->atime)
+    {
+        times[0].tv_sec = (req->atime - unix_epoch) / 10000000;
+        times[0].tv_nsec = (req->atime % 10000000) * 100;
+    }
+    if (req->mtime)
+    {
+        times[1].tv_sec = (req->mtime - unix_epoch) / 10000000;
+        times[1].tv_nsec = (req->mtime % 10000000) * 100;
+    }
+    /* as ntdll's fd_set_file_info; the system group, whose members elevated programs are, gets the write bit back too */
+    mode = st.st_mode & 07777 & ~S_ISUID;
+    if (S_ISDIR( st.st_mode )) stored |= req->attributes & FILE_ATTRIBUTE_READONLY;
+    else mode &= ~S_ISGID;
+    if (!S_ISDIR( st.st_mode ) && (req->attributes & FILE_ATTRIBUTE_READONLY)) mode &= ~0222;
+    else mode |= 0600 | ((mode & 040) >> 1);
+
+    raised = sysrun_raise_for_current();
+    if ((owner = sysrun_owner_raise( &st )))
+    {
+        /* the attribute first: with the write bits gone nobody may set it */
+        len = snprintf( data, sizeof(data), "0x%x", stored );
+        ok = !((mode ^ st.st_mode) & 0200) || (mode & 0200) == 0 || !fchmod( unix_fd, mode );
+        if (ok && ((stored || req->force_xattr || st.st_nlink > 1) ? fsetxattr( unix_fd, name, data, len, 0 )
+                                                                    : fremovexattr( unix_fd, name )) &&
+            errno != ENODATA && errno != ENOTSUP && errno != EACCES)
+            ok = 0;
+        if (ok && (mode ^ st.st_mode) & 07777) ok = !fchmod( unix_fd, mode );
+        if (ok && (req->atime || req->mtime)) ok = !futimens( unix_fd, times );
+        if (!ok) file_set_error();
+        sysrun_owner_drop( owner );
+    }
+    else set_error( STATUS_ACCESS_DENIED );
+    sysrun_drop( raised );
+    release_object( file );
+#else
+    set_error( STATUS_ACCESS_DENIED );
+#endif
 }
 
 /* fchmod for a DACL change: an elevated caller's change runs with the system group, so that the kernel keeps the
@@ -655,8 +798,12 @@ int sysrun_fchmod( int fd, mode_t mode )
 {
     char name[32];
     const char *path = path_fd_name( fd, name );
-    int raised = sysrun_raise_for_current(), ret = path ? chmod( path, mode ) : fchmod( fd, mode );
+    struct stat st = { 0 };
+    int raised = sysrun_raise_for_current(), owner = raised && !fstat( fd, &st ) && sysrun_owner_raise( &st ), ret;
 
+    if (raised) mode &= ~(S_ISUID | (S_ISDIR( st.st_mode ) ? 0 : S_ISGID));  /* no program ever makes such a file here */
+    ret = path ? chmod( path, mode ) : fchmod( fd, mode );
+    sysrun_owner_drop( owner );
     if (ret == -1 && path && errno == ENOENT) errno = EACCES;  /* no /proc: never the file's own name instead */
     sysrun_drop( raised );
     return ret;

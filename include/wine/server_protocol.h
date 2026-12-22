@@ -6380,6 +6380,24 @@ struct set_fd_disp_info_reply
 
 
 
+struct set_owned_file_info_request
+{
+    struct request_header __header;
+    obj_handle_t handle;
+    unsigned int attributes;
+    char __pad_20[4];
+    timeout_t    atime;
+    timeout_t    mtime;
+    int          force_xattr;
+    char __pad_44[4];
+};
+struct set_owned_file_info_reply
+{
+    struct reply_header __header;
+};
+
+
+
 struct set_fd_name_info_request
 {
     struct request_header __header;
@@ -7511,6 +7529,7 @@ enum request
     REQ_cancel_completion_packet,
     REQ_add_fd_completion,
     REQ_set_fd_disp_info,
+    REQ_set_owned_file_info,
     REQ_set_fd_name_info,
     REQ_get_window_layered_info,
     REQ_set_window_layered_info,
@@ -7877,6 +7896,7 @@ union generic_request
     struct cancel_completion_packet_request cancel_completion_packet_request;
     struct add_fd_completion_request add_fd_completion_request;
     struct set_fd_disp_info_request set_fd_disp_info_request;
+    struct set_owned_file_info_request set_owned_file_info_request;
     struct set_fd_name_info_request set_fd_name_info_request;
     struct get_window_layered_info_request get_window_layered_info_request;
     struct set_window_layered_info_request set_window_layered_info_request;
@@ -8241,6 +8261,7 @@ union generic_reply
     struct cancel_completion_packet_reply cancel_completion_packet_reply;
     struct add_fd_completion_reply add_fd_completion_reply;
     struct set_fd_disp_info_reply set_fd_disp_info_reply;
+    struct set_owned_file_info_reply set_owned_file_info_reply;
     struct set_fd_name_info_reply set_fd_name_info_reply;
     struct get_window_layered_info_reply get_window_layered_info_reply;
     struct set_window_layered_info_reply set_window_layered_info_reply;
@@ -8291,6 +8312,6 @@ union generic_reply
     struct lookup_account_sid_reply lookup_account_sid_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1020
+#define SERVER_PROTOCOL_VERSION 1021
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
