@@ -4523,7 +4523,6 @@ void notify_dpi_change( HWND hwnd, UINT old_dpi )
     send_message( hwnd, WM_DPICHANGED, MAKEWPARAM( new_dpi, new_dpi ), (LPARAM)&rect );
 }
 
-/* NtUserSetWindowPos implementation */
 /* the "IME" window of a thread (Wine only; Windows' own is not announced either) */
 static BOOL is_default_ime_class( HWND hwnd )
 {
@@ -4608,6 +4607,7 @@ static void shell_window_changed( HWND hwnd, UINT flags )
     }
 }
 
+/* NtUserSetWindowPos implementation */
 BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y )
 {
     RECT valid_rects[2], surface_rect;
@@ -5069,6 +5069,7 @@ static void activate_after_minimize( HWND hwnd )
     hwnd_to = get_next_active_window( hwnd, NEXT_WINDOW_MINIMIZE );
     TRACE( "win = %p fg = %p\n", hwnd_to, fg );
     if (!set_foreground_window( hwnd_to, FALSE, FALSE )) NtUserSetActiveWindow( hwnd_to );
+    notify_foreground_gone( hwnd_to );
 }
 
 /*******************************************************************
