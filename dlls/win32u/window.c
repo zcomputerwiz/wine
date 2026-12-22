@@ -4927,6 +4927,20 @@ static BOOL can_activate_window( HWND hwnd )
     return !(style & WS_DISABLED);
 }
 
+/* a window the taskbar does not track: a tool window that is not WS_EX_APPWINDOW, the shell's own windows */
+static BOOL is_untracked_window( HWND hwnd )
+{
+    static const WCHAR tray_class[] = {'S','h','e','l','l','_','T','r','a','y','W','n','d'};
+    WCHAR nameW[MAX_ATOM_LEN + 1];
+    UNICODE_STRING name = RTL_CONSTANT_STRING( nameW );
+    UINT ex_style = get_window_long( hwnd, GWL_EXSTYLE );
+
+    if ((ex_style & WS_EX_TOOLWINDOW) && !(ex_style & WS_EX_APPWINDOW)) return TRUE;
+    if (hwnd == get_shell_window()) return TRUE;
+    name.Length = NtUserGetClassName( hwnd, FALSE, &name ) * sizeof(WCHAR);
+    return name.Length == sizeof(tray_class) && !memcmp( name.Buffer, tray_class, sizeof(tray_class) );
+}
+
 /*******************************************************************
  *         activate_other_window
  *
@@ -4935,6 +4949,7 @@ static BOOL can_activate_window( HWND hwnd )
 static void activate_other_window( HWND hwnd )
 {
     HWND hwnd_to, fg;
+    int untracked;
 
     if ((get_window_long( hwnd, GWL_STYLE ) & WS_POPUP) &&
         (hwnd_to = get_window_relative( hwnd, GW_OWNER )))
@@ -4943,24 +4958,18 @@ static void activate_other_window( HWND hwnd )
         if (can_activate_window( hwnd_to )) goto done;
     }
 
-    hwnd_to = hwnd;
-    for (;;)
+    /* first without the windows the taskbar does not track: the taskbar can be the next or the topmost window */
+    for (untracked = 0; untracked < 2; untracked++)
     {
-        if (!(hwnd_to = get_window_relative( hwnd_to, GW_HWNDNEXT ))) break;
-        if (can_activate_window( hwnd_to )) goto done;
-    }
+        for (hwnd_to = get_window_relative( hwnd, GW_HWNDNEXT ); hwnd_to;
+             hwnd_to = get_window_relative( hwnd_to, GW_HWNDNEXT ))
+            if (can_activate_window( hwnd_to ) && (untracked || !is_untracked_window( hwnd_to ))) goto done;
 
-    hwnd_to = get_window_relative( get_desktop_window(), GW_CHILD );
-    for (;;)
-    {
-        if (hwnd_to == hwnd)
-        {
-            hwnd_to = 0;
-            break;
-        }
-        if (can_activate_window( hwnd_to )) goto done;
-        if (!(hwnd_to = get_window_relative( hwnd_to, GW_HWNDNEXT ))) break;
+        for (hwnd_to = get_window_relative( get_desktop_window(), GW_CHILD ); hwnd_to && hwnd_to != hwnd;
+             hwnd_to = get_window_relative( hwnd_to, GW_HWNDNEXT ))
+            if (can_activate_window( hwnd_to ) && (untracked || !is_untracked_window( hwnd_to ))) goto done;
     }
+    hwnd_to = 0;
 
  done:
     fg = NtUserGetForegroundWindow();
@@ -4985,21 +4994,26 @@ static BOOL is_owned_by( HWND hwnd, HWND owner )
  *
  * Activates another window after hwnd was minimized, when hwnd or a window that it owns is the active one (Windows 10: user32
  * test_minimize_window). Unlike activate_other_window, the first activatable window from the top of the z-order is taken, the
- * owner is not tried first, and windows owned by hwnd are skipped. Nothing changes when the thread is not the foreground one:
+ * owner is not tried first, and windows owned by hwnd are skipped. Windows the taskbar does not track (the taskbar itself
+ * is one) come last. Nothing changes when the thread is not the foreground one:
  * the minimized window stays its active window, as on Windows.
  */
 static void activate_after_minimize( HWND hwnd )
 {
-    HWND hwnd_to, active = get_active_window(), fg = NtUserGetForegroundWindow();
+    HWND hwnd_to = 0, active = get_active_window(), fg = NtUserGetForegroundWindow();
+    int untracked;
 
     if (!active || (active != hwnd && !is_owned_by( active, hwnd ))) return;
     if (fg && fg != active) return;
 
-    for (hwnd_to = get_window_relative( get_desktop_window(), GW_CHILD ); hwnd_to;
-         hwnd_to = get_window_relative( hwnd_to, GW_HWNDNEXT ))
+    for (untracked = 0; !hwnd_to && untracked < 2; untracked++)
     {
-        if (hwnd_to == hwnd || is_owned_by( hwnd_to, hwnd )) continue;
-        if (can_activate_window( hwnd_to )) break;
+        for (hwnd_to = get_window_relative( get_desktop_window(), GW_CHILD ); hwnd_to;
+             hwnd_to = get_window_relative( hwnd_to, GW_HWNDNEXT ))
+        {
+            if (hwnd_to == hwnd || is_owned_by( hwnd_to, hwnd )) continue;
+            if (can_activate_window( hwnd_to ) && (untracked || !is_untracked_window( hwnd_to ))) break;
+        }
     }
 
     TRACE( "win = %p fg = %p\n", hwnd_to, fg );
