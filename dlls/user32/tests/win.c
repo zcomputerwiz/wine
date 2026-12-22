@@ -13757,7 +13757,7 @@ static void test_ended_process( const char *argv0 )
     STARTUPINFOA startup;
     char cmd[MAX_PATH];
     DWORD ret, time;
-    HWND hwnd, tool, next;
+    HWND hwnd, tool, next, other;
     int i, mode;
 
     ready = CreateEventA( NULL, FALSE, FALSE, "test_ended_process_ready" );
@@ -13774,13 +13774,9 @@ static void test_ended_process( const char *argv0 )
                                 100, 100, 200, 200, 0, 0, NULL, NULL );
         ok( !!hwnd, "CreateWindowEx failed.\n" );
         tool = CreateWindowExA( WS_EX_TOOLWINDOW, "MainWindowClass", "tool window", WS_POPUP | WS_VISIBLE,
-                                100, 100, 200, 200, 0, 0, NULL, NULL );
+                                400, 100, 200, 200, 0, 0, NULL, NULL );
         ok( !!tool, "CreateWindowEx failed.\n" );
         SetForegroundWindow( hwnd );
-        /* the tool window of another process is not passed over */
-        next = i & 2 ? tool : hwnd;
-        SetWindowPos( i & 2 ? hwnd : tool, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE );
-        SetWindowPos( next, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE );
         flush_events( TRUE );
 
         sprintf( cmd, "%s win ended_process %d", argv0, mode );
@@ -13793,6 +13789,14 @@ static void test_ended_process( const char *argv0 )
         flush_events( TRUE );
         ok( GetForegroundWindow() != hwnd, "the window is still in the foreground\n" );
         ok( !GetActiveWindow(), "got active window %p\n", GetActiveWindow() );
+
+        /* the tool window of another process is not passed over */
+        next = i & 2 ? tool : hwnd;
+        other = i & 2 ? hwnd : tool;
+        SetWindowPos( next, GetForegroundWindow(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE );
+        SetWindowPos( other, next, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE );
+        flush_events( TRUE );
+        ok( GetWindow( next, GW_HWNDNEXT ) == other, "wrong z-order\n" );
 
         if (mode) SetEvent( end );
         else TerminateProcess( info.hProcess, 0 );
