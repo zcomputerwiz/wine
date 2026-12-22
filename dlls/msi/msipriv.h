@@ -450,7 +450,8 @@ typedef struct tagMSIPACKAGE
     HANDLE custom_server_64_process;
     HANDLE custom_server_32_pipe;
     HANDLE custom_server_64_pipe;
-    struct msi_syshost *syshost[2];  /* WineExplorer: the SYSTEM hosts, 32 and 64 bit (syshost.c) */
+    struct msi_syshost *syshost[4];  /* WineExplorer: the SYSTEM hosts, 32 and 64 bit (syshost.c); [2] and [3]: the
+                                        dead ones that a rollback replaced, kept until the end */
 
     LPWSTR PackagePath;
     LPWSTR ProductCode;

@@ -78,6 +78,7 @@ enum wex_msisys_type
 #define WEX_MSISYS_MAX_FRAME    (1u << 20)    /* any frame: a binary is streamed in chunks (Edge's is about 290 MB) */
 #define WEX_MSISYS_MAX_CHUNK    (1u << 20)
 #define WEX_MSISYS_MAX_BINARY   0x7fffffffu
+#define WEX_MSISYS_MAX_ACTION   256           /* an action's name, with its 0: longer is malformed */
 
 struct wex_msisys_frame
 {

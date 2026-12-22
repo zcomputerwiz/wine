@@ -199,6 +199,7 @@ struct msi_syshost
 
 BOOL msi_syshost_wanted( MSIPACKAGE *package, UINT type )
 {
+    BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
     TOKEN_ELEVATION_TYPE elevation;
     DWORD size;
 
@@ -212,6 +213,11 @@ BOOL msi_syshost_wanted( MSIPACKAGE *package, UINT type )
     if (package->Context != MSIINSTALLCONTEXT_MACHINE) return FALSE;
     if (!GetTokenInformation( GetCurrentThreadEffectiveToken(), TokenElevationType, &elevation, sizeof(elevation),
                               &size ) || elevation == TokenElevationTypeLimited)
+        return FALSE;
+    /* an install that is SYSTEM already (a session's system role) runs its actions as what it is; the service serves
+     * administrators only and would refuse it */
+    if (!GetTokenInformation( GetCurrentThreadEffectiveToken(), TokenUser, buffer, sizeof(buffer), &size ) ||
+            IsWellKnownSid( ((TOKEN_USER *)buffer)->User.Sid, WinLocalSystemSid ))
         return FALSE;
     return TRUE;
 }
@@ -556,7 +562,16 @@ UINT msi_syshost_connect( MSIPACKAGE *package, DWORD arch )
     HANDLE pipe;
 
     if (package->syshost[index] && !package->syshost[index]->dead) return ERROR_SUCCESS;
-    if (package->syshost[index]) return ERROR_BROKEN_PIPE;  /* the host died: the install fails, no fallback */
+    if (package->syshost[index])
+    {
+        /* the host died: the install fails, no fallback. Its rollback gets one new host, or what the SYSTEM rollback
+         * actions should undo would stay (the same gate, the same identity). Other threads may still look at the dead
+         * one, so it is kept */
+        if (package->script != SCRIPT_ROLLBACK || package->syshost[index + 2]) return ERROR_BROKEN_PIPE;
+        WARN( "the SYSTEM host %04lx died: a new one for the rollback\n", package->syshost[index]->pid );
+        package->syshost[index + 2] = package->syshost[index];
+        package->syshost[index] = NULL;
+    }
     if (package->syshost_unavailable) return ERROR_NOT_SUPPORTED;
 
     /* Only a prefix without session 0 runs the actions as the user. With session 0 a missing pipe (the service
@@ -1204,6 +1219,8 @@ static BOOL host_start_run( const BYTE *data, UINT32 size )
             !job->run.binary_size || job->run.binary_size > WEX_MSISYS_MAX_BINARY ||
             (job->run.kind != WEX_MSISYS_KIND_DLL && job->run.kind != WEX_MSISYS_KIND_EXE) ||
             (job->run.flags & ~WEX_MSISYS_RUN_ASYNC) ||
+            /* a name the event log would not take would run without its audit; msi's identifiers have 72 characters */
+            job->run.action_size > WEX_MSISYS_MAX_ACTION * sizeof(WCHAR) ||
             /* the entry: a function name, or arguments */
             (job->run.kind == WEX_MSISYS_KIND_DLL ? (!job->run.entry_size || p[job->run.entry_size - 1])
                                                   : !wide_terminated( p, job->run.entry_size )) ||
@@ -1284,6 +1301,9 @@ UINT CDECL __wine_msi_syshost( HANDLE pipe )
     WCHAR hex[40];
     BYTE *data;
 
+    /* the service passed the connection by inheritance; an action's own child must not get it too, or the client would
+     * never see this host end */
+    SetHandleInformation( pipe, HANDLE_FLAG_INHERIT, 0 );
     syshost.pipe = pipe;
     InitializeCriticalSection( &syshost.write_cs );
     InitializeCriticalSection( &syshost.cs );
