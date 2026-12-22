@@ -15487,10 +15487,31 @@ static HWND raise_hook;
 #define WM_RAISE_SETFOREGROUND (WM_APP + 2)
 #define WM_RAISE_GETACTIVE     (WM_APP + 3)
 
+/* what the WM_ACTIVATE handler of a window does, once */
+static HWND nested_from, nested_to;                 /* activates nested_to */
+static BOOL nested_default;                         /* and leaves the message to DefWindowProc, which sets the focus back */
+static HWND taken_from;                             /* lets the other thread take the foreground and waits for that */
+static HANDLE taken_event, taken_done, back_event;
+
 static LRESULT CALLBACK raise_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
 {
     switch (msg)
     {
+    case WM_ACTIVATE:
+        if (LOWORD(wparam) == WA_INACTIVE) break;
+        if (hwnd == nested_from)
+        {
+            nested_from = 0;
+            SetActiveWindow( nested_to );
+            if (!nested_default) return 0;
+        }
+        else if (hwnd == taken_from)
+        {
+            taken_from = 0;
+            SetEvent( taken_event );
+            WaitForSingleObject( taken_done, 5000 );
+        }
+        break;
     case WM_RAISE_SETACTIVE: SetActiveWindow( hwnd ); return (LRESULT)GetActiveWindow();
     case WM_RAISE_SETFOREGROUND: return SetForegroundWindow( (HWND)wparam );
     case WM_RAISE_GETACTIVE: return (LRESULT)GetActiveWindow();
@@ -15621,6 +15642,112 @@ static void check_activation_raise( HWND main, HWND hwnd, const char *what )
     SetCursorPos( pos.x, pos.y );
 }
 
+static HWND taken_window;
+
+static DWORD WINAPI taken_thread( void *arg )
+{
+    HWND hwnd = arg;
+    MSG msg;
+
+    taken_window = create_raise_window( "raise taker", 350 );
+    SetEvent( taken_done );
+    WaitForSingleObject( taken_event, 5000 );
+    SetForegroundWindow( taken_window );
+    SetEvent( taken_done );
+    WaitForSingleObject( back_event, 5000 );
+    SetForegroundWindow( hwnd );
+    SetEvent( taken_done );
+    WaitForSingleObject( back_event, 5000 );
+    while (PeekMessageA( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageA( &msg );
+    DestroyWindow( taken_window );
+    return 0;
+}
+
+/* The taskbar is told about an activation once it is complete, so what a WM_ACTIVATE handler does comes first. Not measured
+ * on Windows. */
+static void test_activation_in_handler( HWND main )
+{
+    HWND first, second;
+    HANDLE thread;
+    DWORD ret;
+    unsigned int i, count;
+
+    first = create_raise_window( "raise first", 150 );
+    second = create_raise_window( "raise second", 250 );
+    SetForegroundWindow( main );
+    flush_events( TRUE );
+    shellhook_pump();
+    shellhook_count = 0;
+
+    /* the handler activates another window of the thread */
+    nested_to = second;
+    nested_from = first;
+    SetForegroundWindow( first );
+    ok( !nested_from, "the first window was not activated\n" );
+    flush_events( TRUE );
+    ok( GetForegroundWindow() == second, "got foreground %p, expected %p\n", GetForegroundWindow(), second );
+    ok( GetActiveWindow() == second, "got active %p, expected %p\n", GetActiveWindow(), second );
+    check_activated( second, 1, "handler", "activated another window" );
+
+    /* the same, and back to the first one: told in this order, once each */
+    SetForegroundWindow( main );
+    flush_events( TRUE );
+    shellhook_pump();
+    shellhook_count = 0;
+    nested_from = first;
+    nested_default = TRUE;
+    SetForegroundWindow( first );
+    nested_default = FALSE;
+    flush_events( TRUE );
+    shellhook_pump();
+    ok( GetForegroundWindow() == first, "got foreground %p, expected %p\n", GetForegroundWindow(), first );
+    for (i = 0, count = 0; i < shellhook_count; i++)
+    {
+        if (shellhook_log[i] != HSHELL_RUDEAPPACTIVATED) continue;
+        ok( (HWND)shellhook_lp[i] == (count ? first : second), "notice %u is for %p\n", count, (HWND)shellhook_lp[i] );
+        count++;
+    }
+    ok( count == 2, "there and back: told %u times\n", count );
+    SetForegroundWindow( main );
+
+    /* another thread takes the foreground during the handler and gives it back before this thread handles its deactivation */
+    taken_event = CreateEventA( NULL, FALSE, FALSE, NULL );
+    taken_done = CreateEventA( NULL, FALSE, FALSE, NULL );
+    back_event = CreateEventA( NULL, FALSE, FALSE, NULL );
+    thread = CreateThread( NULL, 0, taken_thread, first, 0, NULL );
+    ret = WaitForSingleObject( taken_done, 5000 );
+    ok( !ret, "the other thread did not start\n" );
+    flush_events( TRUE );
+    shellhook_pump();
+    shellhook_count = 0;
+    taken_from = first;
+    SetForegroundWindow( first );
+    ok( !taken_from, "the first window was not activated\n" );
+    ok( GetForegroundWindow() == taken_window, "got foreground %p, expected %p\n", GetForegroundWindow(), taken_window );
+    ok( GetActiveWindow() == first, "got active %p, expected %p\n", GetActiveWindow(), first );
+    SetEvent( back_event );
+    for (i = 0; i < 100 && GetForegroundWindow() != first; i++) Sleep( 20 );   /* handles no messages */
+    ok( GetForegroundWindow() == first, "got foreground %p, expected %p\n", GetForegroundWindow(), first );
+    flush_events( TRUE );
+    shellhook_pump();
+    ok( GetActiveWindow() == first, "got active %p, expected %p\n", GetActiveWindow(), first );
+    /* the other window is told too, it was in front */
+    for (i = 0, count = 0; i < shellhook_count; i++)
+        if (shellhook_log[i] == HSHELL_RUDEAPPACTIVATED && (HWND)shellhook_lp[i] == first) count++;
+    ok( count == 1, "taken and given back: told %u times\n", count );
+    shellhook_count = 0;
+    SetEvent( back_event );
+    ret = WaitForSingleObject( thread, 10000 );
+    ok( !ret, "the other thread did not end\n" );
+    CloseHandle( thread );
+    CloseHandle( taken_event );
+    CloseHandle( taken_done );
+    CloseHandle( back_event );
+    DestroyWindow( first );
+    DestroyWindow( second );
+    flush_events( TRUE );
+}
+
 static void test_activation_raise( char **argv )
 {
     PROCESS_INFORMATION info;
@@ -15653,9 +15780,9 @@ static void test_activation_raise( char **argv )
     flush_events( TRUE );
     SetForegroundWindow( main2 );
     flush_events( TRUE );
-    todo_wine ok( is_above( main2, main ), "the window was not raised by SetForegroundWindow\n" );
+    ok( is_above( main2, main ), "the window was not raised by SetForegroundWindow\n" );
     SetActiveWindow( main );
-    ok( is_above( main, main2 ), "the window was not raised by SetActiveWindow in the foreground thread\n" );
+    todo_wine ok( is_above( main, main2 ), "the window was not raised by SetActiveWindow in the foreground thread\n" );
     DestroyWindow( main2 );
 
     event = CreateEventA( NULL, FALSE, FALSE, NULL );
@@ -15688,6 +15815,7 @@ static void test_activation_raise( char **argv )
     CloseHandle( info.hProcess );
     CloseHandle( info.hThread );
 
+    if (raise_hook) test_activation_in_handler( main );
     DestroyWindow( main );
     if (raise_hook)
     {
