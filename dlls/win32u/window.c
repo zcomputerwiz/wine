@@ -4548,7 +4548,7 @@ static BOOL shell_listed_window( HWND hwnd, UINT style, UINT ex_style )
     return !get_window_relative( hwnd, GW_OWNER ) && !(ex_style & WS_EX_TOOLWINDOW);
 }
 
-static BOOL is_fullscreen_candidate( HWND hwnd, UINT style )
+static BOOL is_fullscreen_candidate( HWND hwnd, UINT style, RECT *covered )
 {
     MONITORINFO info = { .cbSize = sizeof(info) };
     UINT dpi = get_thread_dpi();
@@ -4559,8 +4559,34 @@ static BOOL is_fullscreen_candidate( HWND hwnd, UINT style )
     if (NtUserGetAncestor( hwnd, GA_PARENT ) != get_desktop_window()) return FALSE;
     if (!get_window_rect( hwnd, &rect, dpi )) return FALSE;
     if (!(monitor = monitor_from_window( hwnd, MONITOR_DEFAULTTONEAREST, dpi )) || !NtUserGetMonitorInfo( monitor, &info )) return FALSE;
+    *covered = info.rcMonitor;
     return rect.left <= info.rcMonitor.left && rect.top <= info.rcMonitor.top &&
            rect.right >= info.rcMonitor.right && rect.bottom >= info.rcMonitor.bottom;
+}
+
+/* Remember what the window covers and tell the shell hook window. A window that goes from one monitor to another, or follows a
+ * change of the display mode, covers a monitor before and after: the taskbar has to look again, so that is an EXIT and an ENTER
+ * (not measured on Windows). */
+static void update_fullscreen_candidate( HWND hwnd, UINT style )
+{
+    UINT context = set_thread_dpi_awareness_context( get_window_dpi_awareness_context( hwnd ));  /* covered_rect has one DPI */
+    RECT covered = { 0 };
+    BOOL candidate = is_fullscreen_candidate( hwnd, style, &covered ), was, changed;
+    WND *win;
+
+    set_thread_dpi_awareness_context( context );
+
+    if (!(win = get_win_ptr( hwnd )) || win == WND_OTHER_PROCESS || win == WND_DESKTOP) return;
+    was = !!(win->flags & WIN_FULLSCREEN_CANDIDATE);
+    changed = was != candidate || (candidate && !EqualRect( &win->covered_rect, &covered ));
+    if (candidate) win->flags |= WIN_FULLSCREEN_CANDIDATE;
+    else win->flags &= ~WIN_FULLSCREEN_CANDIDATE;
+    win->covered_rect = covered;
+    release_win_ptr( win );
+
+    if (!changed) return;
+    if (was) notify_shell_hook( HSHELL_FULLSCREENEXIT_WEX, hwnd );
+    if (candidate) notify_shell_hook( HSHELL_FULLSCREENENTER_WEX, hwnd );
 }
 
 /* flags: the SWP_* flags of the change (0 for a style change), or SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE for a destroy.
@@ -4571,7 +4597,7 @@ static BOOL is_fullscreen_candidate( HWND hwnd, UINT style )
 static void shell_window_changed( HWND hwnd, UINT flags )
 {
     UINT style, ex_style, wflags;
-    BOOL visible, candidate;
+    BOOL visible;
 
     if (hwnd == get_desktop_window()) return;
     style = get_window_long( hwnd, GWL_STYLE );
@@ -4599,12 +4625,7 @@ static void shell_window_changed( HWND hwnd, UINT flags )
     /* a z-order change alone cannot change what covers the monitor */
     if (!(flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW | SWP_FRAMECHANGED | SWP_STATECHANGED)) &&
         (flags & (SWP_NOMOVE | SWP_NOSIZE)) == (SWP_NOMOVE | SWP_NOSIZE) && flags) return;
-    candidate = is_fullscreen_candidate( hwnd, style );
-    if (candidate != !!(wflags & WIN_FULLSCREEN_CANDIDATE))
-    {
-        win_set_flags( hwnd, candidate ? WIN_FULLSCREEN_CANDIDATE : 0, candidate ? 0 : WIN_FULLSCREEN_CANDIDATE );
-        notify_shell_hook( candidate ? HSHELL_FULLSCREENENTER_WEX : HSHELL_FULLSCREENEXIT_WEX, hwnd );
-    }
+    update_fullscreen_candidate( hwnd, style );
 }
 
 /* NtUserSetWindowPos implementation */
