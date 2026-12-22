@@ -1098,43 +1098,52 @@ static LPCSTR map_key_spec_to_key_pair_name(DWORD dwKeySpec)
  *  hKey          [I] Registry key where the key pair is to be stored
  *  dwKeySpec     [I] AT_KEYEXCHANGE or AT_SIGNATURE
  *  dwFlags       [I] Flags for protecting the key
+ *
+ * RETURNS
+ *  TRUE when the key pair is stored, or when there is none.
+ *  FALSE with the last error set otherwise; what was stored before is still there.
  */
-static void store_key_pair(HCRYPTKEY hCryptKey, HKEY hKey, DWORD dwKeySpec, DWORD dwFlags)
+static BOOL store_key_pair(HCRYPTKEY hCryptKey, HKEY hKey, DWORD dwKeySpec, DWORD dwFlags)
 {
     LPCSTR szValueName;
     DATA_BLOB blobIn, blobOut;
     CRYPTKEY *pKey;
-    DWORD dwLen;
+    DWORD dwLen, err = ERROR_SUCCESS;
     BYTE *pbKey;
 
     if (!(szValueName = map_key_spec_to_key_pair_name(dwKeySpec)))
-        return;
-    if (lookup_handle(&handle_table, hCryptKey, RSAENH_MAGIC_KEY,
-                      (OBJECTHDR**)&pKey))
+        return FALSE;
+    if (!lookup_handle(&handle_table, hCryptKey, RSAENH_MAGIC_KEY,
+                       (OBJECTHDR**)&pKey))
+        return TRUE;
+    if (!crypt_export_key(pKey, 0, PRIVATEKEYBLOB, 0, TRUE, 0, &dwLen))
+        return FALSE;
+    if (!(pbKey = malloc(dwLen)))
     {
-        if (crypt_export_key(pKey, 0, PRIVATEKEYBLOB, 0, TRUE, 0, &dwLen))
-        {
-            pbKey = malloc(dwLen);
-            if (pbKey)
-            {
-                if (crypt_export_key(pKey, 0, PRIVATEKEYBLOB, 0, TRUE, pbKey,
-                    &dwLen))
-                {
-                    blobIn.pbData = pbKey;
-                    blobIn.cbData = dwLen;
-
-                    if (CryptProtectData(&blobIn, NULL, NULL, NULL, NULL,
-                        dwFlags, &blobOut))
-                    {
-                        RegSetValueExA(hKey, szValueName, 0, REG_BINARY,
-                                       blobOut.pbData, blobOut.cbData);
-                        LocalFree(blobOut.pbData);
-                    }
-                }
-                free(pbKey);
-            }
-        }
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
     }
+    if (!crypt_export_key(pKey, 0, PRIVATEKEYBLOB, 0, TRUE, pbKey, &dwLen)) err = GetLastError();
+    else
+    {
+        blobIn.pbData = pbKey;
+        blobIn.cbData = dwLen;
+
+        if (CryptProtectData(&blobIn, NULL, NULL, NULL, NULL,
+            dwFlags, &blobOut))
+        {
+            err = RegSetValueExA(hKey, szValueName, 0, REG_BINARY,
+                                 blobOut.pbData, blobOut.cbData);
+            LocalFree(blobOut.pbData);
+        }
+        else err = GetLastError();
+    }
+    SecureZeroMemory(pbKey, dwLen);
+    free(pbKey);
+    if (!err) return TRUE;
+    WARN("the key pair %s is not stored, error %#lx\n", debugstr_a(szValueName), err);
+    SetLastError(err);
+    return FALSE;
 }
 
 /******************************************************************************
@@ -1207,6 +1216,7 @@ static BOOL create_container_key(KEYCONTAINER *pKeyContainer, REGSAM sam, HKEY *
 {
     CHAR szRSABase[sizeof(RSAENH_REGKEY) + MAX_PATH];
     HKEY hRootKey;
+    LONG err;
 
     sprintf(szRSABase, RSAENH_REGKEY, pKeyContainer->szName);
 
@@ -1217,9 +1227,10 @@ static BOOL create_container_key(KEYCONTAINER *pKeyContainer, REGSAM sam, HKEY *
 
     /* @@ Wine registry key: HKLM\Software\Wine\Crypto\RSA */
     /* @@ Wine registry key: HKCU\Software\Wine\Crypto\RSA */
-    return RegCreateKeyExA(hRootKey, szRSABase, 0, NULL,
-                           REG_OPTION_NON_VOLATILE, sam, NULL, phKey, NULL)
-                           == ERROR_SUCCESS;
+    err = RegCreateKeyExA(hRootKey, szRSABase, 0, NULL,
+                          REG_OPTION_NON_VOLATILE, sam, NULL, phKey, NULL);
+    if (err) SetLastError(err);
+    return !err;
 }
 
 /******************************************************************************
@@ -1329,11 +1340,15 @@ static BOOL delete_container_key(LPCSTR pszContainerName, DWORD dwFlags)
  *
  * PARAMS
  *  pKeyContainer [I] Pointer to the key container whose keys are to be saved
+ *
+ * RETURNS
+ *  FALSE with the last error set when a key pair of the container is not stored.
  */
-static void store_key_container_keys(KEYCONTAINER *pKeyContainer)
+static BOOL store_key_container_keys(KEYCONTAINER *pKeyContainer)
 {
     HKEY hKey;
-    DWORD dwFlags;
+    DWORD dwFlags, err;
+    BOOL ret;
 
     /* On WinXP, persistent keys are stored in a file located at:
      * $AppData$\\Microsoft\\Crypto\\RSA\\$SID$\\some_hex_string
@@ -1344,14 +1359,17 @@ static void store_key_container_keys(KEYCONTAINER *pKeyContainer)
     else
         dwFlags = 0;
 
-    if (create_container_key(pKeyContainer, KEY_WRITE, &hKey))
-    {
-        store_key_pair(pKeyContainer->hKeyExchangeKeyPair, hKey,
-                       AT_KEYEXCHANGE, dwFlags);
-        store_key_pair(pKeyContainer->hSignatureKeyPair, hKey,
-                       AT_SIGNATURE, dwFlags);
-        RegCloseKey(hKey);
-    }
+    if (!create_container_key(pKeyContainer, KEY_WRITE, &hKey)) return FALSE;
+    /* both are tried, whatever becomes of the first */
+    ret = store_key_pair(pKeyContainer->hKeyExchangeKeyPair, hKey,
+                         AT_KEYEXCHANGE, dwFlags);
+    err = GetLastError();
+    if (store_key_pair(pKeyContainer->hSignatureKeyPair, hKey,
+                       AT_SIGNATURE, dwFlags))
+        SetLastError(err);
+    else ret = FALSE;
+    RegCloseKey(hKey);
+    return ret;
 }
 
 /******************************************************************************
@@ -3180,22 +3198,34 @@ BOOL WINAPI RSAENH_CPExportKey(HCRYPTPROV hProv, HCRYPTKEY hKey, HCRYPTKEY hPubK
  *  src       [I] Key which will replace *dest
  *  dest      [I] Points to key to be released and replaced with src
  *  fStoreKey [I] If TRUE, the newly installed key is stored to the registry.
+ *
+ * RETURNS
+ *  FALSE with the last error set when the key is to be stored and cannot be; the container then has the key that it had.
  */
-static void release_and_install_key(HCRYPTPROV hProv, HCRYPTKEY src,
+static BOOL release_and_install_key(HCRYPTPROV hProv, HCRYPTKEY src,
                                     HCRYPTKEY *dest, DWORD fStoreKey)
 {
-    RSAENH_CPDestroyKey(hProv, *dest);
-    copy_handle(&handle_table, src, RSAENH_MAGIC_KEY, dest);
-    if (fStoreKey)
-    {
-        KEYCONTAINER *pKeyContainer;
+    KEYCONTAINER *pKeyContainer;
+    HCRYPTKEY prior = *dest;
 
-        if ((pKeyContainer = get_key_container(hProv)))
+    copy_handle(&handle_table, src, RSAENH_MAGIC_KEY, dest);
+    if (fStoreKey && (pKeyContainer = get_key_container(hProv)) && !(pKeyContainer->dwFlags & CRYPT_VERIFYCONTEXT))
+    {
+        /* WineExplorer (BXSRV-12): a program that is told its key exists uses it, for a certificate for example. When the
+         * protecting key is out of reach the key would be gone with the container, so the call fails instead */
+        if (!store_key_container_keys(pKeyContainer))
         {
-            store_key_container_keys(pKeyContainer);
-            store_key_container_permissions(pKeyContainer);
+            DWORD err = GetLastError();
+
+            RSAENH_CPDestroyKey(hProv, *dest);
+            *dest = prior;
+            SetLastError(err);
+            return FALSE;
         }
+        store_key_container_permissions(pKeyContainer);
     }
+    if (prior != (HCRYPTKEY)INVALID_HANDLE_VALUE) RSAENH_CPDestroyKey(hProv, prior);
+    return TRUE;
 }
 
 /* WineExplorer (BXSRV-12): may a key pair of this algorithm be put into the container? Not over one that is stored but
@@ -3300,15 +3330,23 @@ static BOOL import_private_key(HCRYPTPROV hProv, const BYTE *pbData, DWORD dwDat
         case AT_SIGNATURE:
         case CALG_RSA_SIGN:
             TRACE("installing signing key\n");
-            release_and_install_key(hProv, *phKey, &pKeyContainer->hSignatureKeyPair,
-                                    fStoreKey);
+            ret = release_and_install_key(hProv, *phKey, &pKeyContainer->hSignatureKeyPair,
+                                          fStoreKey);
             break;
         case AT_KEYEXCHANGE:
         case CALG_RSA_KEYX:
             TRACE("installing key exchange key\n");
-            release_and_install_key(hProv, *phKey, &pKeyContainer->hKeyExchangeKeyPair,
-                                    fStoreKey);
+            ret = release_and_install_key(hProv, *phKey, &pKeyContainer->hKeyExchangeKeyPair,
+                                          fStoreKey);
             break;
+        }
+        if (!ret)
+        {
+            DWORD err = GetLastError();
+
+            RSAENH_CPDestroyKey(hProv, *phKey);
+            *phKey = (HCRYPTKEY)INVALID_HANDLE_VALUE;
+            SetLastError(err);
         }
     }
     return ret;
@@ -3676,6 +3714,7 @@ BOOL WINAPI RSAENH_CPGenKey(HCRYPTPROV hProv, ALG_ID Algid, DWORD dwFlags, HCRYP
 {
     KEYCONTAINER *pKeyContainer;
     CRYPTKEY *pCryptKey;
+    BOOL stored = TRUE;
 
     TRACE("(hProv=%08Ix, aiAlgid=%d, dwFlags=%08lx, phKey=%p)\n", hProv, Algid, dwFlags, phKey);
 
@@ -3694,9 +3733,9 @@ BOOL WINAPI RSAENH_CPGenKey(HCRYPTPROV hProv, ALG_ID Algid, DWORD dwFlags, HCRYP
             if (pCryptKey) { 
                 new_key_impl(pCryptKey->aiAlgid, &pCryptKey->context, pCryptKey->dwKeyLen);
                 setup_key(pCryptKey);
-                release_and_install_key(hProv, *phKey,
-                                        &pKeyContainer->hSignatureKeyPair,
-                                        FALSE);
+                stored = release_and_install_key(hProv, *phKey,
+                                                 &pKeyContainer->hSignatureKeyPair,
+                                                 TRUE);
             }
             break;
 
@@ -3706,9 +3745,9 @@ BOOL WINAPI RSAENH_CPGenKey(HCRYPTPROV hProv, ALG_ID Algid, DWORD dwFlags, HCRYP
             if (pCryptKey) { 
                 new_key_impl(pCryptKey->aiAlgid, &pCryptKey->context, pCryptKey->dwKeyLen);
                 setup_key(pCryptKey);
-                release_and_install_key(hProv, *phKey,
-                                        &pKeyContainer->hKeyExchangeKeyPair,
-                                        FALSE);
+                stored = release_and_install_key(hProv, *phKey,
+                                                 &pKeyContainer->hKeyExchangeKeyPair,
+                                                 TRUE);
             }
             break;
 
@@ -3752,6 +3791,14 @@ BOOL WINAPI RSAENH_CPGenKey(HCRYPTPROV hProv, ALG_ID Algid, DWORD dwFlags, HCRYP
             return FALSE;
     }
 
+    if (!stored)
+    {
+        DWORD err = GetLastError();
+
+        RSAENH_CPDestroyKey(hProv, *phKey);
+        *phKey = (HCRYPTKEY)INVALID_HANDLE_VALUE;
+        SetLastError(err);
+    }
     return *phKey != (HCRYPTKEY)INVALID_HANDLE_VALUE;
 }
 
