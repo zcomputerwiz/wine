@@ -1476,13 +1476,13 @@ static HCRYPTPROV new_key_container(PCCH pszContainerName, DWORD dwFlags, const 
     return hKeyContainer;
 }
 
-/* WineExplorer (BXSRV-12): is this crypt32's current format ("Wine Crypt32 v2", protectdata.c)? Its key comes from the
- * server and may be out of reach for a while; anything else that does not open is no key at all */
+/* WineExplorer (BXSRV-12): is this a format of crypt32's whose key comes from the server ("Wine Crypt32 v2" or a later
+ * version, protectdata.c)? That key may be out of reach for a while; anything else that does not open is no key at all */
 static BOOL is_server_protected(const BYTE *data, DWORD len)
 {
-    static const char magic[16] = "Wine Crypt32 v2";
+    static const char magic[] = "Wine Crypt32 v";
 
-    return len > sizeof(DWORD) + sizeof(magic) && !memcmp(data + sizeof(DWORD), magic, sizeof(magic));
+    return len > sizeof(DWORD) + sizeof(magic) && !memcmp(data + sizeof(DWORD), magic, sizeof(magic) - 1);
 }
 
 /******************************************************************************

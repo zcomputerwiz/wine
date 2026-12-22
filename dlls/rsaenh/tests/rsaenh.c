@@ -4590,8 +4590,8 @@ static void test_pp_provtype(void)
 static void test_closed_key(void)
 {
     static const char container[] = "wex closed key", path[] = "Software\\Wine\\Crypto\\RSA\\wex closed key";
-    BYTE stored[8192], changed[8192], now[8192], pub1[1024], pub2[1024];
-    DWORD size, size1, size2, type, sig, i;
+    BYTE stored[8192], changed[8192], now[8192], pub1[1024], pub2[1024], priv[2048];
+    DWORD size, size1, size2, size_priv, type, sig, i;
     HCRYPTPROV prov;
     HCRYPTKEY hkey;
     HKEY reg;
@@ -4606,10 +4606,13 @@ static void test_closed_key(void)
     ret = CryptAcquireContextA(&prov, container, MS_ENHANCED_PROV_A, PROV_RSA_FULL, CRYPT_NEWKEYSET);
     ok(ret, "CryptAcquireContextA failed, error %#lx\n", GetLastError());
     if (!ret) return;
-    ret = CryptGenKey(prov, AT_SIGNATURE, 1024 << 16, &hkey);
+    ret = CryptGenKey(prov, AT_SIGNATURE, 1024 << 16 | CRYPT_EXPORTABLE, &hkey);
     ok(ret, "CryptGenKey failed, error %#lx\n", GetLastError());
     size1 = sizeof(pub1);
     ret = CryptExportKey(hkey, 0, PUBLICKEYBLOB, 0, pub1, &size1);
+    ok(ret, "CryptExportKey failed, error %#lx\n", GetLastError());
+    size_priv = sizeof(priv);
+    ret = CryptExportKey(hkey, 0, PRIVATEKEYBLOB, 0, priv, &size_priv);
     ok(ret, "CryptExportKey failed, error %#lx\n", GetLastError());
     CryptDestroyKey(hkey);
     CryptReleaseContext(prov, 0);
@@ -4626,6 +4629,7 @@ static void test_closed_key(void)
     /* another secret id: crypt32 finds no such key, as when the keys are not open */
     memcpy(changed, stored, sig);
     changed[24] ^= 0xff;
+    changed[18] = '3';  /* and a later version, which these readers must not take for no key either */
     RegSetValueExA(reg, "SignatureKeyPair", 0, REG_BINARY, changed, sig);
     ret = CryptAcquireContextA(&prov, container, MS_ENHANCED_PROV_A, PROV_RSA_FULL, 0);
     ok(ret, "CryptAcquireContextA failed, error %#lx\n", GetLastError());
@@ -4637,6 +4641,10 @@ static void test_closed_key(void)
         SetLastError(0xdeadbeef);
         ret = CryptGenKey(prov, AT_SIGNATURE, 1024 << 16, &hkey);
         ok(!ret && GetLastError() == NTE_BAD_KEY_STATE, "%lu: CryptGenKey: %d, error %#lx\n", i, ret, GetLastError());
+        if (ret) CryptDestroyKey(hkey);
+        SetLastError(0xdeadbeef);
+        ret = CryptImportKey(prov, priv, size_priv, 0, 0, &hkey);
+        ok(!ret && GetLastError() == NTE_BAD_KEY_STATE, "%lu: CryptImportKey: %d, error %#lx\n", i, ret, GetLastError());
         if (ret) CryptDestroyKey(hkey);
     }
     SetLastError(0xdeadbeef);

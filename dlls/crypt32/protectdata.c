@@ -541,6 +541,8 @@ BYTE *convert_str_to_blob(LPCSTR str, DATA_BLOB *blob)
  *                K_mac = HMAC-SHA-512(K, "mac" || entropy); checked before decrypting
  * The zero IV is safe because K_enc encrypts one message only: the server draws a new salt for every blob.
  */
+/* rsaenh and dssenh (is_server_protected) know the format by "Wine Crypt32 v": a later version keeps that beginning, or
+ * they take a stored key that does not open now for no key, and it is overwritten */
 static const char crypt_magic_v2[] = "Wine Crypt32 v2";
 #define V2_MAC_LEN 64
 /* the errors when the caller's keys cannot be opened in this logon (the secret is password-bound and not loaded),
