@@ -1446,8 +1446,10 @@ BOOL msi_is_frozen_file_path( const WCHAR *file )
     return !wcsicmp( full_src, full_want );
 }
 
-/* a package in the Installer cache (%windir%\Installer), which only administrators can write: the cached package of an
- * installed product, which /i {product-code} PATCH=... opens */
+/* a package in the Installer cache (%windir%\Installer): the cached package of an installed product, which /i
+ * {product-code} PATCH=... opens. Only administrators can add files there, but the file itself is, for now, the user's
+ * whose elevated install made it, and any program of that user can change it (BXSRV-25). msi_copy_is_frozen_file trusts
+ * it all the same: there is nothing yet to check it against */
 static BOOL is_cached_package( const WCHAR *file )
 {
     WCHAR dir[MAX_PATH], full[MAX_PATH];
@@ -1518,7 +1520,7 @@ UINT MSI_OpenPackageW(LPCWSTR szPackage, DWORD dwOptions, MSIPACKAGE **pPackage)
     LPCWSTR file = szPackage;
     DWORD index = 0;
     MSISUMMARYINFO *si;
-    BOOL delete_on_close = FALSE;
+    BOOL delete_on_close = FALSE, recached = FALSE;
     WCHAR *info_template, *productname, *product_code;
     MSIINSTALLCONTEXT context;
 
@@ -1621,6 +1623,7 @@ UINT MSI_OpenPackageW(LPCWSTR szPackage, DWORD dwOptions, MSIPACKAGE **pPackage)
                 msiobj_release( &db->hdr );
                 return r;
             }
+            recached = TRUE;
         }
         else
             package_code = msi_get_package_code( db );
@@ -1635,7 +1638,7 @@ UINT MSI_OpenPackageW(LPCWSTR szPackage, DWORD dwOptions, MSIPACKAGE **pPackage)
         /* The copy is a file of the user's uid, which a program of the user that is not elevated may write while nobody
          * has it open. The database keeps it open without sharing that from here on, so what counts is that it is the
          * frozen file now, not only before (BXSRV-24) */
-        if (delete_on_close && !msi_copy_is_frozen_file( file, localfile ))
+        if ((delete_on_close || recached) && !msi_copy_is_frozen_file( file, localfile ))
         {
             msiobj_release( &db->hdr );
             DeleteFileW( localfile );
