@@ -6,11 +6,13 @@
  * the launcher itself (WineExplorer R2 of docs/SESSION0_SPLIT_REVIEW.md).
  *
  * Only a program run through a setgid program of the system group has that group as its saved group while its other
- * ids are the user's own; the launcher runs only the configured wineserver and the machine root's loader, and such a
+ * group ids are the user's own; the launcher runs only the configured wineserver and the machine root's loader, and such a
  * process is not dumpable, so the user cannot take it over. Its executable cannot be compared: /proc/<pid>/exe of a
  * non-dumpable process is not readable. The pid from SO_PEERCRED is pinned through a pidfd taken before /proc is
  * read: when that process is still alive afterwards, /proc described it and not a later process given the same pid.
  * Kernels before 6.5 (no SO_PEERPIDFD) get the check without the pin.
+ *
+ * The server alone also has the account of elevated programs' files (admins_user, BXSRV-25) as its saved uid.
  *
  * Users compile with _GNU_SOURCE (struct ucred).
  */
@@ -32,7 +34,8 @@
 /* what the peer must be; a field of (uid_t)-1 or (gid_t)-1 is not checked unless said otherwise */
 struct wex_sysrun_peer_rule
 {
-    uid_t uid;          /* the peer's real, effective, saved and file system uid (always checked) */
+    uid_t uid;          /* the peer's real and effective uid (always checked) */
+    uid_t admins_uid;   /* its saved uid (always checked); the file system uid is uid or this one */
     gid_t real_gid;     /* its real gid; (gid_t)-1: any gid but sys_gid */
     gid_t sys_gid;      /* its saved gid (always checked); the effective gid is the real one or this one */
     int server_name;    /* the process name is "wineserver" */
@@ -68,11 +71,14 @@ static inline int wex_sysrun_peer_pid_ok( pid_t pid, int pin, const struct wex_s
 {
     unsigned int uid[4], gid[4];
     struct pollfd pfd;
-    int server_name, ok, i;
+    int server_name, ok;
 
-    if (pid <= 0 || rule->sys_gid == (gid_t)-1 || !wex_sysrun_peer_status( pid, uid, gid, &server_name )) return 0;
+    if (pid <= 0 || rule->sys_gid == (gid_t)-1 || rule->admins_uid == (uid_t)-1 || rule->admins_uid == rule->uid ||
+        !wex_sysrun_peer_status( pid, uid, gid, &server_name )) return 0;
     ok = !rule->server_name || server_name;
-    for (i = 0; i < 4; i++) if (uid[i] != rule->uid) ok = 0;
+    /* the file system uid changes only while the server makes a file for an elevated program */
+    if (uid[0] != rule->uid || uid[1] != rule->uid || uid[2] != rule->admins_uid ||
+        (uid[3] != rule->uid && uid[3] != rule->admins_uid)) ok = 0;
     /* real, effective, saved: the saved gid is the system group, the real one is not (or is the given one), the
      * effective one is either (the server raises it while it writes the machine root) */
     if (gid[2] != rule->sys_gid) ok = 0;

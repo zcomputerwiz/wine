@@ -157,14 +157,17 @@ void sysrun_warn_refused( const char *mode )
 
 /* Is the process at the other end of the socket the system role server of this user? It has no write access
  * to the machine root unless it is raised, so the check is on the saved group: only a process that the launcher
- * started has the system group as its saved group and the user's own ids otherwise (wine/wex_sysrun_peer.h, with
- * the pidfd pin). The caller must run with the system group, so a server that a user started without the launcher
+ * started has the system group as its saved group, the account of elevated programs' files as its saved user and the
+ * user's own ids otherwise (wine/wex_sysrun_peer.h, with the pidfd pin). The caller must run with the system group, so a server that a user started without the launcher
  * is never trusted. */
 BOOL sysrun_server_ok( int fd )
 {
     struct wex_sysrun_peer_rule rule;
+    struct wex_sysrun_conf conf;
 
+    wex_sysrun_conf_load( SYSRUN_CONF, &conf );
     rule.uid = getuid();
+    rule.admins_uid = wex_sysrun_conf_admins_uid( &conf );
     rule.real_gid = getgid();
     rule.sys_gid = get_system_gid();
     rule.server_name = 0;

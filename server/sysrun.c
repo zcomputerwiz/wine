@@ -27,6 +27,9 @@
  *  - for opening, creating, renaming and unlinking Unix paths that a client requests, if that client itself runs
  *    with the system group (SO_PEERCRED at connect time, struct process::peer_gid).
  * Without this a client with limited rights could make the server write the machine root for it.
+ *
+ * It also gives the server the account of elevated programs' files (admins_user, BXSRV-25) as effective and saved user.
+ * The server makes the user its effective one at once, too, and keeps the account as the saved one only.
  */
 
 #include "config.h"
@@ -77,22 +80,29 @@ static void set_not_dumpable(void)
 #endif
 }
 
-/* setegid, then not dumpable again, with every signal held in between (B106): the credential change sets the flag to
- * fs.suid_dumpable, and with 1 the user, who may signal this server, could time a SIGQUIT into that window and get
- * a core of it. A signal sent meanwhile is delivered once the flag is 0 again. Returns setegid's result. */
-static int set_egid( gid_t gid )
+/* seteuid (when uid is not -1) and setegid, then not dumpable again, with every signal held in between (B106): the
+ * credential change sets the flag to fs.suid_dumpable, and with 1 the user, who may signal this server, could time a
+ * SIGQUIT into that window and get a core of it. A signal sent meanwhile is delivered once the flag is 0 again.
+ * Returns 0, or -1 when one of them failed. */
+static int set_effective_ids( uid_t uid, gid_t gid )
 {
     sigset_t all, old;
     int ret, err;
 
     sigfillset( &all );
     sigprocmask( SIG_BLOCK, &all, &old );
-    ret = setegid( gid );
+    ret = uid == (uid_t)-1 ? 0 : seteuid( uid );
+    if (!ret) ret = setegid( gid );
     err = errno;
     set_not_dumpable();
     sigprocmask( SIG_SETMASK, &old, NULL );
     errno = err;
     return ret;
+}
+
+static int set_egid( gid_t gid )
+{
+    return set_effective_ids( -1, gid );
 }
 
 enum sysrun_conf sysrun_conf_get( const char *key, char *value, size_t size )
@@ -108,8 +118,8 @@ enum sysrun_conf sysrun_conf_get( const char *key, char *value, size_t size )
     }
 }
 
-/* "group" and "machine_root" of the configuration, each given exactly once */
-static int read_config( char *group, size_t group_size )
+/* "group" and "machine_root" of the configuration, each given exactly once, and the number of its "admins_user" */
+static int read_config( char *group, size_t group_size, uid_t *admins )
 {
     struct wex_sysrun_conf conf;
 
@@ -121,6 +131,7 @@ static int read_config( char *group, size_t group_size )
         machine_root[0] = 0;
         return 0;
     }
+    *admins = wex_sysrun_conf_admins_uid( &conf );
     return machine_root[0] == '/';
 }
 
@@ -131,11 +142,27 @@ void sysrun_init(void)
     char group[64];
     struct group *gr;
     gid_t rgid, egid, sgid;
+    uid_t ruid, euid, suid, admins = -1;
 
+    if (getresgid( &rgid, &egid, &sgid ) || getresuid( &ruid, &euid, &suid ))
+        fatal_error( "cannot read the ids: %s\n", strerror( errno ));
+    /* the user's own rights first: nothing below, the group's name service included, runs with the account's */
+    if (euid != ruid && set_effective_ids( ruid, egid ))
+        fatal_error( "cannot drop the effective user: %s\n", strerror( errno ));
     /* only the launcher gives a process an effective and saved group that differs from the real one */
-    if (getresgid( &rgid, &egid, &sgid ) || rgid == sgid || egid != sgid) return;
-    if (!read_config( group, sizeof(group) )) return;
-    if (!(gr = getgrnam( group )) || gr->gr_gid != sgid) return;
+    if (rgid == sgid || egid != sgid || !read_config( group, sizeof(group), &admins ) ||
+        !(gr = getgrnam( group )) || gr->gr_gid != sgid)
+    {
+        /* not a server of the system role: a second user id has no use here and must not stay */
+        if (ruid != suid) fatal_error( "started with a second user id (%u, saved %u), but not by wex-sysrun\n",
+                                       (unsigned int)ruid, (unsigned int)suid );
+        return;
+    }
+    if (admins == (uid_t)-1)
+        fatal_error( "admins_user in %s names no account of /etc/passwd\n", SYSRUN_CONF );
+    if (admins == ruid || euid != admins || suid != admins)
+        fatal_error( "started with the system group but without the account of admins_user (user ids %u, %u, %u): "
+                     "only wex-sysrun may start this server\n", (unsigned int)ruid, (unsigned int)euid, (unsigned int)suid );
     system_gid = sgid;
     user_gid = rgid;
     if (set_egid( user_gid )) fatal_error( "cannot drop the system group: %s\n", strerror( errno ));
