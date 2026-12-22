@@ -593,7 +593,8 @@ static void test_DispatcherQueueController_Statics(void)
         ok( hr == S_OK, "got hr %#lx.\n", hr );
         ok( result == FALSE, "got result %d.\n", result );
         ref = IDispatcherQueue2_Release( dispatcher_queue2 );
-        ok( ref == 3, "got ref %ld.\n", ref );
+        /* one more when the queue's thread runs the work item already */
+        ok( ref == 3 || ref == 4, "got ref %ld.\n", ref );
     }
 
     hr = create_typed_event_handler_dispatcher_queue( &event_handler_iface );
