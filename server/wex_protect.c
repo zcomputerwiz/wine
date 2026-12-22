@@ -601,21 +601,19 @@ static void forward_key( struct x_peer *peer, const struct wex_x_protect_req *re
     release_object( call );
 }
 
-/* session 0: the linked server of the user whose SID this is (its own account, never an O2 copy), or NULL */
-static struct x_peer *peer_of_sid( const struct sid *sid )
+/* session 0: the server to ask for the keys of the user a thread impersonates, or NULL. The gate for tokens without a
+ * logon (DPAPI_SECRETS.md 4.10.2): only a link-bound token, which came from that user's session or was made for it, and
+ * only the server of that very session, if it is the server of the token's user. A token that session 0 made itself
+ * (NtCreateToken, an S4U logon one day) opens nobody's keys, as on Windows */
+static struct x_peer *peer_of_token( struct token *token, const struct sid *sid )
 {
-    struct x_peer *peers[64];
-    unsigned int i, j, count, subauth[5];
+    unsigned int i, subauth[5], session = token_link_session( token );
+    struct x_peer *peer;
 
-    if (!is_user_account_sid( sid )) return NULL;
-    count = x_peers_list( peers, ARRAY_SIZE(peers) );
-    for (i = 0; i < count; i++)
-    {
-        if (!accounts_own_sid( x_peer_uid( peers[i] ), subauth )) continue;
-        for (j = 0; j < 5; j++) if (subauth[j] != sid->sub_auth[j]) break;
-        if (j == 5) return peers[i];
-    }
-    return NULL;
+    if (!session || !is_user_account_sid( sid ) || !(peer = x_peer_of_session( session ))) return NULL;
+    if (!accounts_own_sid( x_peer_uid( peer ), subauth )) return NULL;
+    for (i = 0; i < 5; i++) if (subauth[i] != sid->sub_auth[i]) return NULL;
+    return peer;
 }
 
 /* ---- the linked server's side ---- */
@@ -750,11 +748,11 @@ DECL_HANDLER(get_protect_key)
             set_error( STATUS_NO_TOKEN );
             return;
         }
-        if (session0_server && !session0_own_sid( sid ))  /* forwarded by SID to the user's own server (4.2) */
+        if (session0_server && !session0_own_sid( sid ))  /* forwarded to the user's own server (4.2) */
         {
-            struct x_peer *peer = peer_of_sid( sid );
+            struct x_peer *peer = peer_of_token( token, sid );
 
-            /* no server of the user's: as Windows without the user's profile loaded (measurements 4, 8) */
+            /* no server of the user's, or a token without a logon: the keys are closed (measurements 4, 8) */
             if (!peer) set_error( STATUS_NO_SUCH_LOGON_SESSION );
             else forward_key( peer, &fwd, sid, &reply->wait );
             return;
