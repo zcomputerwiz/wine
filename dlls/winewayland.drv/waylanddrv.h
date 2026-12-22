@@ -253,6 +253,8 @@ struct wayland_surface_config
     enum wayland_surface_config_state state;
     uint32_t serial;
     BOOL processed;
+    BOOL activated; /* the compositor shows the window as the active one */
+    BOOL acked; /* the serial has been acknowledged, which must not happen twice */
 };
 
 struct wayland_window_config
@@ -462,6 +464,7 @@ void wayland_surface_attach_shm(struct wayland_surface *surface,
                                 struct wayland_shm_buffer *shm_buffer,
                                 HRGN surface_damage_region);
 BOOL wayland_surface_reconfigure(struct wayland_surface *surface);
+void wayland_surface_ack_current(struct wayland_surface *surface);
 BOOL wayland_surface_config_is_compatible(struct wayland_surface_config *conf, RECT rect,
                                           enum wayland_surface_config_state state);
 RECT map_rect_to_surface(struct wayland_surface *surface, RECT rect);

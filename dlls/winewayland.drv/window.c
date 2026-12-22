@@ -576,6 +576,38 @@ BOOL WAYLAND_WindowPosChanging(HWND hwnd, UINT swp_flags, BOOL shaped, const str
 }
 
 /***********************************************************************
+ *           wayland_surface_reapply_maximized
+ *
+ * Win32 restores a minimized window to the maximized size of the monitor. The
+ * compositor's size may be smaller (panels), and as the window never stopped
+ * being maximized for it, no configure comes: apply the last one again.
+ * Returns whether WM_WAYLAND_CONFIGURE has to be posted.
+ */
+static BOOL wayland_surface_reapply_maximized(struct wayland_surface *surface)
+{
+    const enum wayland_surface_config_state mask = WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED |
+                                                   WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN;
+    const RECT *config = &surface->current.rect;
+    RECT rect;
+
+    if (!wayland_surface_is_toplevel(surface) || surface->wex_window) return FALSE;
+    if (surface->window.minimized || !surface->current.serial) return FALSE;
+    if (surface->requested.serial || surface->processing.serial) return FALSE; /* a newer one */
+    if ((surface->window.state & mask) != WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED ||
+        (surface->current.state & mask) != WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) return FALSE;
+    if (IsRectEmpty(config)) return FALSE;
+
+    rect = map_rect_to_surface(surface, surface->window.rect);
+    if (rect.right - rect.left == config->right - config->left &&
+        rect.bottom - rect.top == config->bottom - config->top) return FALSE;
+
+    TRACE("hwnd=%p size %s, maximized config %s\n", surface->hwnd, wine_dbgstr_rect(&rect), wine_dbgstr_rect(config));
+    surface->requested = surface->current;
+    surface->requested.processed = FALSE;
+    return TRUE;
+}
+
+/***********************************************************************
  *           WAYLAND_WindowPosChanged
  */
 void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
@@ -585,7 +617,7 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
     struct wayland_surface *owner_surface;
     struct wayland_win_data *data, *owner_data;
     BOOL managed, fullscreen = swp_flags & WINE_SWP_FULLSCREEN;
-    BOOL dpi_toplevel = FALSE;
+    BOOL dpi_toplevel = FALSE, was_minimized, reapply = FALSE;
     struct wayland_surface *retired = NULL;
 
     TRACE("hwnd %p new_rects %s after %p flags %08x\n", hwnd, debugstr_window_rects(new_rects), insert_after, swp_flags);
@@ -603,6 +635,7 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
     data->is_fullscreen = fullscreen;
     data->resizeable = swp_flags & WINE_SWP_RESIZABLE;
     data->managed = managed;
+    was_minimized = data->wayland_surface && data->wayland_surface->window.minimized;
 
     if (!surface)
     {
@@ -615,6 +648,7 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
     else if (wayland_win_data_create_wayland_surface(data, owner_surface, &retired))
     {
         wayland_win_data_update_wayland_state(data);
+        if (was_minimized) reapply = wayland_surface_reapply_maximized(data->wayland_surface);
         /* A CSD host's entire client is a hole, so changing its size need not
          * produce any GDI damage. Real gedit shrinks to the 150% work area
          * during startup; keep its transparent proxy extent current using the
@@ -647,6 +681,7 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
 
     if (owner_data) wayland_win_data_release(owner_data);
     wayland_win_data_release(data);
+    if (reapply) NtUserPostMessage(hwnd, WM_WAYLAND_CONFIGURE, 0, 0);
     /* a surface whose role changed: detach the client surfaces from it, then destroy it, without win_data_mutex */
     if (retired)
     {
@@ -694,6 +729,19 @@ static void wayland_configure_window(HWND hwnd)
         return;
     }
 
+    /* Only a config that is applied again is acknowledged already. The window
+     * may have been minimized or restored since it was posted. */
+    if (surface->requested.acked &&
+        (surface->window.minimized ||
+         (surface->window.state & (WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED |
+                                   WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN)) != WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED))
+    {
+        TRACE("hwnd=%p no longer maximized, returning\n", hwnd);
+        memset(&surface->requested, 0, sizeof(surface->requested));
+        wayland_win_data_release(data);
+        return;
+    }
+
     surface->processing = surface->requested;
     memset(&surface->requested, 0, sizeof(surface->requested));
 
@@ -703,7 +751,7 @@ static void wayland_configure_window(HWND hwnd)
     {
         surface->current = surface->processing;
         memset(&surface->processing, 0, sizeof(surface->processing));
-        xdg_surface_ack_configure(surface->xdg_surface, surface->current.serial);
+        wayland_surface_ack_current(surface);
         wayland_win_data_release(data);
         return;
     }
@@ -785,19 +833,21 @@ static void wayland_configure_window(HWND hwnd)
      * the configure to avoid a protocol violation and send SC_RESTORE so
      * Win32 runs the full restore sequence (clearing WS_MINIMIZE, restoring
      * position/size, sending WM_SIZE, etc.), which triggers a new configure
-     * cycle. */
+     * cycle. Only a window that becomes active is being restored: minimizing
+     * the active one brings a configure too, which says that it no longer is. */
     restoring_from_minimize = surface->window.rect.left <= -32000 &&
                               surface->window.rect.top  <= -32000 &&
                               surface->window.minimized;
     if (restoring_from_minimize)
     {
-        TRACE("hwnd=%p restoring from minimize\n", hwnd);
+        BOOL activated = surface->processing.activated;
+
+        TRACE("hwnd=%p configure while minimized, activated=%d\n", hwnd, activated);
         surface->current = surface->processing;
         memset(&surface->processing, 0, sizeof(surface->processing));
-        xdg_surface_ack_configure(surface->xdg_surface,
-                                  surface->current.serial);
+        wayland_surface_ack_current(surface);
         wayland_win_data_release(data);
-        send_message(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
+        if (activated) send_message(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
         return;
     }
 
