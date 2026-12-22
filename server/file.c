@@ -742,9 +742,10 @@ static int file_set_sd_mode( struct object *obj, const struct security_descripto
     return 1;
 }
 
-/* times and attributes of a file that belongs to admins_user (BXSRV-25). The handle's FILE_WRITE_ATTRIBUTES proves
- * nothing, since such an open is read-only for Linux and any program that can read the file gets it: the caller must be
- * of the system role (sysrun_owner_raise). It names attributes, never mode bits. */
+/* times and attributes of a file or folder that belongs to admins_user (BXSRV-25). The caller must be of the system role
+ * (sysrun_owns_for_current), and that is the check: a handle's FILE_WRITE_ATTRIBUTES proves nothing, since such an open is
+ * read-only for Linux and any program that can read the file gets it, and kernelbase's SetFileAttributes opens without
+ * it. The caller names attributes, never mode bits. */
 DECL_HANDLER(set_owned_file_info)
 {
 #ifdef __linux__
@@ -753,17 +754,21 @@ DECL_HANDLER(set_owned_file_info)
     struct timespec times[2] = { { 0, UTIME_OMIT }, { 0, UTIME_OMIT } };
     unsigned int stored = req->attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
     int unix_fd, raised, owner, len, ok;
-    struct file *file;
+    struct object *obj;
+    struct fd *fd;
     struct stat st;
     char data[16];
     mode_t mode;
 
-    if (!(file = get_file_obj( current->process, req->handle, FILE_WRITE_ATTRIBUTES ))) return;
-    if ((unix_fd = get_file_unix_fd( file )) == -1 || fstat( unix_fd, &st ) ||
+    if (!(obj = get_handle_obj( current->process, req->handle, 0, NULL ))) return;
+    fd = get_obj_fd( obj );
+    release_object( obj );
+    if (!fd) return;
+    if ((unix_fd = get_unix_fd( fd )) == -1 || fstat( unix_fd, &st ) ||
         (!S_ISREG( st.st_mode ) && !S_ISDIR( st.st_mode )) || !sysrun_owns_for_current( &st ))
     {
         set_error( STATUS_ACCESS_DENIED );
-        release_object( file );
+        release_object( fd );
         return;
     }
     if (req->atime)
@@ -800,7 +805,7 @@ DECL_HANDLER(set_owned_file_info)
     }
     else set_error( STATUS_ACCESS_DENIED );
     sysrun_drop( raised );
-    release_object( file );
+    release_object( fd );
 #else
     set_error( STATUS_ACCESS_DENIED );
 #endif
