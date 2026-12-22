@@ -4927,6 +4927,13 @@ static BOOL can_activate_window( HWND hwnd )
     return !(style & WS_DISABLED);
 }
 
+/* Windows 10 passes over tool windows, with or without WS_EX_APPWINDOW, when a window goes away. The taskbar and the desktop
+ * window are tool windows too. */
+static BOOL is_tool_window( HWND hwnd )
+{
+    return !!(get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_TOOLWINDOW);
+}
+
 /*******************************************************************
  *         activate_other_window
  *
@@ -4935,6 +4942,7 @@ static BOOL can_activate_window( HWND hwnd )
 static void activate_other_window( HWND hwnd )
 {
     HWND hwnd_to, fg;
+    int tools;
 
     if ((get_window_long( hwnd, GWL_STYLE ) & WS_POPUP) &&
         (hwnd_to = get_window_relative( hwnd, GW_OWNER )))
@@ -4943,24 +4951,18 @@ static void activate_other_window( HWND hwnd )
         if (can_activate_window( hwnd_to )) goto done;
     }
 
-    hwnd_to = hwnd;
-    for (;;)
+    /* tool windows come last: the taskbar can be the next window (it lies directly below a full-screen one) or the topmost one */
+    for (tools = 0; tools < 2; tools++)
     {
-        if (!(hwnd_to = get_window_relative( hwnd_to, GW_HWNDNEXT ))) break;
-        if (can_activate_window( hwnd_to )) goto done;
-    }
+        for (hwnd_to = get_window_relative( hwnd, GW_HWNDNEXT ); hwnd_to;
+             hwnd_to = get_window_relative( hwnd_to, GW_HWNDNEXT ))
+            if (can_activate_window( hwnd_to ) && (tools || !is_tool_window( hwnd_to ))) goto done;
 
-    hwnd_to = get_window_relative( get_desktop_window(), GW_CHILD );
-    for (;;)
-    {
-        if (hwnd_to == hwnd)
-        {
-            hwnd_to = 0;
-            break;
-        }
-        if (can_activate_window( hwnd_to )) goto done;
-        if (!(hwnd_to = get_window_relative( hwnd_to, GW_HWNDNEXT ))) break;
+        for (hwnd_to = get_window_relative( get_desktop_window(), GW_CHILD ); hwnd_to && hwnd_to != hwnd;
+             hwnd_to = get_window_relative( hwnd_to, GW_HWNDNEXT ))
+            if (can_activate_window( hwnd_to ) && (tools || !is_tool_window( hwnd_to ))) goto done;
     }
+    hwnd_to = 0;
 
  done:
     fg = NtUserGetForegroundWindow();
@@ -4970,6 +4972,45 @@ static void activate_other_window( HWND hwnd )
         if (set_foreground_window( hwnd_to, FALSE, FALSE )) return;
     }
     if (NtUserSetActiveWindow( hwnd_to )) NtUserSetActiveWindow( 0 );
+}
+
+/* whether owner is in the owner chain of hwnd */
+static BOOL is_owned_by( HWND hwnd, HWND owner )
+{
+    while ((hwnd = get_window_relative( hwnd, GW_OWNER )))
+        if (hwnd == owner) return TRUE;
+    return FALSE;
+}
+
+/*******************************************************************
+ *         activate_after_minimize
+ *
+ * Activates another window after hwnd was minimized, when hwnd or a window that it owns is the active one (Windows 10: user32
+ * test_minimize_window). Unlike activate_other_window, the first activatable window from the top of the z-order is taken, the
+ * owner is not tried first, and windows owned by hwnd are skipped. Tool windows (the taskbar
+ * is one) come last. Nothing changes when the thread is not the foreground one: the minimized window stays its active window,
+ * as on Windows.
+ */
+static void activate_after_minimize( HWND hwnd )
+{
+    HWND hwnd_to = 0, active = get_active_window(), fg = NtUserGetForegroundWindow();
+    int tools;
+
+    if (!active || (active != hwnd && !is_owned_by( active, hwnd ))) return;
+    if (fg && fg != active) return;
+
+    for (tools = 0; !hwnd_to && tools < 2; tools++)
+    {
+        for (hwnd_to = get_window_relative( get_desktop_window(), GW_CHILD ); hwnd_to;
+             hwnd_to = get_window_relative( hwnd_to, GW_HWNDNEXT ))
+        {
+            if (hwnd_to == hwnd || is_owned_by( hwnd_to, hwnd )) continue;
+            if (can_activate_window( hwnd_to ) && (tools || !is_tool_window( hwnd_to ))) break;
+        }
+    }
+
+    TRACE( "win = %p fg = %p\n", hwnd_to, fg );
+    if (!set_foreground_window( hwnd_to, FALSE, FALSE )) NtUserSetActiveWindow( hwnd_to );
 }
 
 /*******************************************************************
@@ -5257,6 +5298,9 @@ static UINT window_min_maximize( HWND hwnd, UINT cmd, RECT *rect )
     case SW_SHOWMINIMIZED:
     case SW_FORCEMINIMIZE:
     case SW_MINIMIZE:
+        /* Windows hides the owned windows before the owner changes */
+        NtUserShowOwnedPopups( hwnd, FALSE );
+
         if (is_zoomed( hwnd )) win_set_flags( hwnd, WIN_RESTORE_MAX, 0 );
         else win_set_flags( hwnd, 0, WIN_RESTORE_MAX );
 
@@ -5534,6 +5578,12 @@ static BOOL show_window( HWND hwnd, INT cmd )
         else
             NtUserNotifyWinEvent( EVENT_SYSTEM_MINIMIZEEND, hwnd, OBJID_WINDOW, 0 );
     }
+
+    /* the owned windows that the minimize hid */
+    if ((style & WS_MINIMIZE) && !(new_style & WS_MINIMIZE)) NtUserShowOwnedPopups( hwnd, TRUE );
+
+    if ((cmd == SW_MINIMIZE || cmd == SW_FORCEMINIMIZE) && (new_style & WS_MINIMIZE) && !(style & WS_CHILD))
+        activate_after_minimize( hwnd );
 
     if (cmd == SW_HIDE)
     {
