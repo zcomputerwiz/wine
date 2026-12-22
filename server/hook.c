@@ -67,6 +67,7 @@ struct hook_table
 
 static void hook_table_dump( struct object *obj, int verbose );
 static void hook_table_destroy( struct object *obj );
+static void release_hook_chain( struct hook_table *table, int index );
 
 static const struct object_ops hook_table_ops =
 {
@@ -230,7 +231,7 @@ static inline struct hook *get_first_valid_hook( struct hook_table *table, int i
 
                 /* only winevent hooks may be out of context */
                 assert(hook->index + WH_MINHOOK == WH_WINEVENT);
-                post_win_event( hook->owner, event, win, object_id, child_id,
+                post_win_event( hook->owner, current, event, win, object_id, child_id,
                                 hook->proc, hook->module, hook->module_size,
                                 hook->handle );
             }
@@ -258,7 +259,7 @@ static struct hook *get_next_hook( struct thread *thread, struct hook *hook, int
 
                 /* only winevent hooks may be out of context */
                 assert(hook->index + WH_MINHOOK == WH_WINEVENT);
-                post_win_event( hook->owner, event, win, object_id, child_id,
+                post_win_event( hook->owner, current, event, win, object_id, child_id,
                                 hook->proc, hook->module, hook->module_size,
                                 hook->handle );
             }
@@ -268,6 +269,33 @@ static struct hook *get_next_hook( struct thread *thread, struct hook *hook, int
     if (!global_hooks || global_hooks == table) return NULL;
     /* now search through the global table */
     return get_first_valid_hook( global_hooks, index, event, win, object_id, child_id );
+}
+
+/* post an event about a window whose thread cannot do it any more; only hooks that run out of context get it */
+void post_window_event( struct desktop *desktop, struct thread *thread, unsigned int event, user_handle_t win )
+{
+    struct hook_table *table = desktop->global_hooks;
+    const int index = WH_WINEVENT - WH_MINHOOK;
+    struct msg_queue *queue;
+    struct hook *hook;
+
+    if (!table) return;
+
+    /* waking up a thread whose process was killed cleans it up at once, with its hooks and its queue */
+    grab_object( table );
+    table->counts[index]++;
+    LIST_FOR_EACH_ENTRY( hook, &table->hooks[index], struct hook, chain )
+    {
+        if (!hook->proc || (hook->flags & WINEVENT_INCONTEXT)) continue;
+        if (hook->owner == thread || !run_hook_in_thread( hook, thread )) continue;
+        if (event < hook->event_min || event > hook->event_max) continue;
+        if (hook->owner->process->is_terminating || !(queue = hook->owner->queue)) continue;
+        grab_object( queue );
+        post_win_event( hook->owner, thread, event, win, OBJID_WINDOW, 0, hook->proc, hook->module, hook->module_size, hook->handle );
+        release_object( queue );
+    }
+    release_hook_chain( table, index );
+    release_object( table );
 }
 
 static void hook_table_dump( struct object *obj, int verbose )

@@ -697,6 +697,39 @@ static void set_foreground_input( struct desktop *desktop, struct process *proce
     SHARED_WRITE_END;
 }
 
+/* get the active window of a thread if the thread has the foreground, or the one that it has been told to activate */
+user_handle_t get_thread_foreground_window( struct thread *thread )
+{
+    struct thread_input *input = thread->queue ? thread->queue->input : NULL;
+    struct message *msg;
+
+    if (!input || !input->desktop || input->desktop->foreground_input != input) return 0;
+    if (input->shared->active) return input->shared->active;
+
+    /* the thread hangs or was killed before it could handle the message */
+    LIST_FOR_EACH_ENTRY_REV( msg, &thread->queue->msg_list[SEND_MESSAGE], struct message, entry )
+        if (msg->msg == WM_WINE_SETACTIVEWINDOW && msg->type != MSG_WINEVENT) return msg->wparam;
+    return 0;
+}
+
+/* give the foreground to a window; its thread activates it when it gets the message */
+void set_desktop_foreground_window( struct desktop *desktop, user_handle_t window )
+{
+    struct thread *thread = get_window_thread( window );
+    struct msg_queue *queue;
+
+    if (!thread) return;
+    if ((queue = thread->queue) && queue->input && queue->input->desktop == desktop)
+    {
+        /* the message can wake a thread that was killed and is cleaned up at once, with its queue */
+        grab_object( queue );
+        set_foreground_input( desktop, thread->process, queue->input );
+        send_notify_message( window, WM_WINE_SETACTIVEWINDOW, window, 0 );
+        release_object( queue );
+    }
+    release_object( thread );
+}
+
 /* get the hook table for a given thread */
 struct hook_table *get_queue_hooks( struct thread *thread )
 {
@@ -2954,7 +2987,7 @@ void send_notify_message( user_handle_t win, unsigned int message, lparam_t wpar
 }
 
 /* post a win event */
-void post_win_event( struct thread *thread, unsigned int event,
+void post_win_event( struct thread *thread, struct thread *source, unsigned int event,
                      user_handle_t win, unsigned int object_id,
                      unsigned int child_id, client_ptr_t hook_proc,
                      const WCHAR *module, data_size_t module_size,
@@ -2977,7 +3010,7 @@ void post_win_event( struct thread *thread, unsigned int event,
         if ((data = malloc( sizeof(*data) + module_size )))
         {
             data->hook = hook;
-            data->tid  = get_thread_id( current );
+            data->tid  = get_thread_id( source );
             data->hook_proc = hook_proc;
             memcpy( data + 1, module, module_size );
 

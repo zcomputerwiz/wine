@@ -49,6 +49,8 @@ static void *client_objects[MAX_USER_HANDLES];
 #define SWP_AGG_NOCLIENTCHANGE \
         (SWP_NOCLIENTSIZE | SWP_NOCLIENTMOVE)
 
+static void shell_window_changed( HWND hwnd, UINT flags );
+
 #define PLACE_MIN		0x0001
 #define PLACE_MAX		0x0002
 #define PLACE_RECT		0x0004
@@ -1747,6 +1749,7 @@ static LONG_PTR set_window_long_internal( HWND hwnd, INT offset, UINT size,
         send_message( hwnd, WM_STYLECHANGED, offset, (LPARAM)&style );
         if (offset == GWL_STYLE && (retval & WS_CAPTION) == WS_CAPTION && (newval & WS_CAPTION) != WS_CAPTION)
             drop_theme_frame_region( hwnd );
+        if (offset == GWL_STYLE) shell_window_changed( hwnd, 0 );
     }
 
     if (offset == GWLP_WNDPROC) return (ULONG_PTR)get_window_proc( (WNDPROC)retval, old_ansi, ansi );
@@ -4520,6 +4523,111 @@ void notify_dpi_change( HWND hwnd, UINT old_dpi )
     send_message( hwnd, WM_DPICHANGED, MAKEWPARAM( new_dpi, new_dpi ), (LPARAM)&rect );
 }
 
+/* the "IME" window of a thread (Wine only; Windows' own is not announced either) */
+static BOOL is_default_ime_class( HWND hwnd )
+{
+    static const WCHAR imeW[] = {'I','M','E'};
+    WCHAR nameW[MAX_ATOM_LEN + 1];
+    UNICODE_STRING name = RTL_CONSTANT_STRING(nameW);
+
+    name.Length = NtUserGetClassName( hwnd, FALSE, &name ) * sizeof(WCHAR);
+    return name.Length == sizeof(imeW) && !memcmp( name.Buffer, imeW, sizeof(imeW) );
+}
+
+/* BINT-37: what the shell hook window is told about a top-level window, as Windows 10 19045 does (probes a5-a15).
+ * HSHELL_WINDOWCREATED when a window the taskbar lists (unowned and not a tool window, or owned with WS_EX_APPWINDOW) is
+ * shown, HSHELL_WINDOWDESTROYED when it is hidden or destroyed after that (a hidden window that was never shown, or a style
+ * change while shown, tell nothing). HSHELL_FULLSCREENENTER/EXIT when a visible, not iconic, caption-less top-level window
+ * starts or stops containing its monitor; at a hide or destroy the DESTROYED goes first. The WH_SHELL hooks (call_hooks) are
+ * unchanged; the flags live in the window's own data, which the owning process updates for every change made to it. */
+static BOOL shell_listed_window( HWND hwnd, UINT style, UINT ex_style )
+{
+    if ((style & WS_CHILD) || NtUserGetAncestor( hwnd, GA_PARENT ) != get_desktop_window()) return FALSE;
+    /* WS_EX_APPWINDOW forces a taskbar button; else an unowned window that is not a tool window (Windows 10, probes a15) */
+    if (ex_style & WS_EX_APPWINDOW) return TRUE;
+    return !get_window_relative( hwnd, GW_OWNER ) && !(ex_style & WS_EX_TOOLWINDOW);
+}
+
+static BOOL is_fullscreen_candidate( HWND hwnd, UINT style, RECT *covered )
+{
+    MONITORINFO info = { .cbSize = sizeof(info) };
+    UINT dpi = get_thread_dpi();
+    HMONITOR monitor;
+    RECT rect;
+
+    if ((style & (WS_VISIBLE | WS_MINIMIZE | WS_CHILD)) != WS_VISIBLE || (style & WS_CAPTION) == WS_CAPTION) return FALSE;
+    if (NtUserGetAncestor( hwnd, GA_PARENT ) != get_desktop_window()) return FALSE;
+    if (!get_window_rect( hwnd, &rect, dpi )) return FALSE;
+    if (!(monitor = monitor_from_window( hwnd, MONITOR_DEFAULTTONEAREST, dpi )) || !NtUserGetMonitorInfo( monitor, &info )) return FALSE;
+    *covered = info.rcMonitor;
+    return rect.left <= info.rcMonitor.left && rect.top <= info.rcMonitor.top &&
+           rect.right >= info.rcMonitor.right && rect.bottom >= info.rcMonitor.bottom;
+}
+
+/* Remember what the window covers and tell the shell hook window. A window that goes from one monitor to another, or follows a
+ * change of the display mode, covers a monitor before and after: the taskbar has to look again, so that is an EXIT and an ENTER
+ * (not measured on Windows). */
+static void update_fullscreen_candidate( HWND hwnd, UINT style )
+{
+    UINT context = set_thread_dpi_awareness_context( get_window_dpi_awareness_context( hwnd ));  /* covered_rect has one DPI */
+    RECT covered = { 0 };
+    BOOL candidate = is_fullscreen_candidate( hwnd, style, &covered ), was, changed;
+    WND *win;
+
+    set_thread_dpi_awareness_context( context );
+
+    if (!(win = get_win_ptr( hwnd )) || win == WND_OTHER_PROCESS || win == WND_DESKTOP) return;
+    was = !!(win->flags & WIN_FULLSCREEN_CANDIDATE);
+    changed = was != candidate || (candidate && !EqualRect( &win->covered_rect, &covered ));
+    if (candidate) win->flags |= WIN_FULLSCREEN_CANDIDATE;
+    else win->flags &= ~WIN_FULLSCREEN_CANDIDATE;
+    win->covered_rect = covered;
+    release_win_ptr( win );
+
+    if (!changed) return;
+    if (was) notify_shell_hook( HSHELL_FULLSCREENEXIT_WEX, hwnd );
+    if (candidate) notify_shell_hook( HSHELL_FULLSCREENENTER_WEX, hwnd );
+}
+
+/* flags: the SWP_* flags of the change (0 for a style change), or SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE for a destroy.
+ * SHELL_NO_FULLSCREEN leaves the full-screen notices to a later call with SHELL_ONLY_FULLSCREEN: a window shown and activated
+ * by one SetWindowPos tells its FULLSCREENENTER after the activation, so that the taskbar sees it as the foreground window */
+#define SHELL_NO_FULLSCREEN 0x40000000
+#define SHELL_ONLY_FULLSCREEN 0x20000000
+static void shell_window_changed( HWND hwnd, UINT flags )
+{
+    UINT style, ex_style, wflags;
+    BOOL visible;
+
+    if (hwnd == get_desktop_window()) return;
+    style = get_window_long( hwnd, GWL_STYLE );
+    if (style & WS_CHILD) return;
+    ex_style = get_window_long( hwnd, GWL_EXSTYLE );
+    wflags = win_get_flags( hwnd );
+    visible = (style & WS_VISIBLE) != 0;
+
+    if ((flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW)) && !(flags & SHELL_ONLY_FULLSCREEN))
+    {
+        BOOL listed = visible && shell_listed_window( hwnd, style, ex_style );
+        if (listed && !(wflags & WIN_SHELL_NOTIFIED))
+        {
+            win_set_flags( hwnd, WIN_SHELL_NOTIFIED, 0 );
+            notify_shell_hook( HSHELL_WINDOWCREATED, hwnd );
+        }
+        else if (!visible && (wflags & WIN_SHELL_NOTIFIED))
+        {
+            win_set_flags( hwnd, 0, WIN_SHELL_NOTIFIED );
+            notify_shell_hook( HSHELL_WINDOWDESTROYED, hwnd );
+        }
+    }
+
+    if (flags & SHELL_NO_FULLSCREEN) return;
+    /* a z-order change alone cannot change what covers the monitor */
+    if (!(flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW | SWP_FRAMECHANGED | SWP_STATECHANGED)) &&
+        (flags & (SWP_NOMOVE | SWP_NOSIZE)) == (SWP_NOMOVE | SWP_NOSIZE) && flags) return;
+    update_fullscreen_candidate( hwnd, style );
+}
+
 /* NtUserSetWindowPos implementation */
 BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y )
 {
@@ -4527,7 +4635,7 @@ BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y )
     struct window_surface *surface;
     struct window_rects old_rects, new_rects;
     UINT orig_flags, context, old_dpi = 0;
-    BOOL ret = FALSE;
+    BOOL ret = FALSE, activates;
 
     orig_flags = winpos->flags;
 
@@ -4611,8 +4719,10 @@ BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y )
 
         NtUserShowCaret( winpos->hwnd );
     }
+    activates = !(winpos->flags & (SWP_NOACTIVATE|SWP_HIDEWINDOW));
+    shell_window_changed( winpos->hwnd, activates ? winpos->flags | SHELL_NO_FULLSCREEN : winpos->flags );
 
-    if (!(winpos->flags & (SWP_NOACTIVATE|SWP_HIDEWINDOW)))
+    if (activates)
     {
         UINT style = get_window_long( winpos->hwnd, GWL_STYLE );
         /* child windows get WM_CHILDACTIVATE message */
@@ -4620,6 +4730,7 @@ BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y )
             send_message( winpos->hwnd, WM_CHILDACTIVATE, 0, 0 );
         else if (!(style & WS_MINIMIZE))
             set_foreground_window( winpos->hwnd, FALSE, FALSE );
+        if (is_window( winpos->hwnd )) shell_window_changed( winpos->hwnd, winpos->flags | SHELL_ONLY_FULLSCREEN );
     }
 
     if(!(orig_flags & SWP_DEFERERASE))
@@ -4910,28 +5021,26 @@ UINT win_set_flags( HWND hwnd, UINT set_mask, UINT clear_mask )
     return ret;
 }
 
-/*******************************************************************
- *         can_activate_window
- *
- * Check if we can activate the specified window.
- */
-static BOOL can_activate_window( HWND hwnd )
+/* the window to activate when hwnd goes away; the server has the one rule for this, see find_window_to_activate() there */
+static HWND get_next_active_window( HWND hwnd, UINT reason )
 {
-    DWORD style;
+    HWND next = 0;
 
-    if (!hwnd) return FALSE;
-    style = get_window_long( hwnd, GWL_STYLE );
-    if (!(style & WS_VISIBLE)) return FALSE;
-    if ((style & (WS_POPUP|WS_CHILD)) == WS_CHILD) return FALSE;
-    if (style & WS_MINIMIZE) return FALSE;
-    return !(style & WS_DISABLED);
+    SERVER_START_REQ( get_next_active_window )
+    {
+        req->handle = wine_server_user_handle( hwnd );
+        req->reason = reason;
+        if (!wine_server_call( req )) next = wine_server_ptr_handle( reply->next );
+    }
+    SERVER_END_REQ;
+    return next;
 }
 
-/* Windows 10 passes over tool windows, with or without WS_EX_APPWINDOW, when a window goes away. The taskbar and the desktop
- * window are tool windows too. */
-static BOOL is_tool_window( HWND hwnd )
+/* the foreground went to no window (destroy, hide or minimize of the foreground window with no successor): the taskbar is told
+ * as window 0, after the DESTROYED/FULLSCREENEXIT of the window (Windows 10, probes a10, a15, a17) */
+static void notify_foreground_gone( HWND to )
 {
-    return !!(get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_TOOLWINDOW);
+    if (!to && !NtUserGetForegroundWindow()) notify_shell_hook( HSHELL_RUDEAPPACTIVATED, 0 );
 }
 
 /*******************************************************************
@@ -4939,39 +5048,21 @@ static BOOL is_tool_window( HWND hwnd )
  *
  * Activates window other than hwnd.
  */
-static void activate_other_window( HWND hwnd )
+static void activate_other_window( HWND hwnd, UINT reason )
 {
-    HWND hwnd_to, fg;
-    int tools;
+    HWND hwnd_to = get_next_active_window( hwnd, reason ), fg = NtUserGetForegroundWindow();
 
-    if ((get_window_long( hwnd, GWL_STYLE ) & WS_POPUP) &&
-        (hwnd_to = get_window_relative( hwnd, GW_OWNER )))
-    {
-        hwnd_to = NtUserGetAncestor( hwnd_to, GA_ROOT );
-        if (can_activate_window( hwnd_to )) goto done;
-    }
-
-    /* tool windows come last: the taskbar can be the next window (it lies directly below a full-screen one) or the topmost one */
-    for (tools = 0; tools < 2; tools++)
-    {
-        for (hwnd_to = get_window_relative( hwnd, GW_HWNDNEXT ); hwnd_to;
-             hwnd_to = get_window_relative( hwnd_to, GW_HWNDNEXT ))
-            if (can_activate_window( hwnd_to ) && (tools || !is_tool_window( hwnd_to ))) goto done;
-
-        for (hwnd_to = get_window_relative( get_desktop_window(), GW_CHILD ); hwnd_to && hwnd_to != hwnd;
-             hwnd_to = get_window_relative( hwnd_to, GW_HWNDNEXT ))
-            if (can_activate_window( hwnd_to ) && (tools || !is_tool_window( hwnd_to ))) goto done;
-    }
-    hwnd_to = 0;
-
- done:
-    fg = NtUserGetForegroundWindow();
     TRACE( "win = %p fg = %p\n", hwnd_to, fg );
     if (!fg || hwnd == fg)
     {
-        if (set_foreground_window( hwnd_to, FALSE, FALSE )) return;
+        if (set_foreground_window( hwnd_to, FALSE, FALSE ))
+        {
+            notify_foreground_gone( hwnd_to );
+            return;
+        }
     }
     if (NtUserSetActiveWindow( hwnd_to )) NtUserSetActiveWindow( 0 );
+    notify_foreground_gone( hwnd_to );
 }
 
 /* whether owner is in the owner chain of hwnd */
@@ -4986,31 +5077,20 @@ static BOOL is_owned_by( HWND hwnd, HWND owner )
  *         activate_after_minimize
  *
  * Activates another window after hwnd was minimized, when hwnd or a window that it owns is the active one (Windows 10: user32
- * test_minimize_window). Unlike activate_other_window, the first activatable window from the top of the z-order is taken, the
- * owner is not tried first, and windows owned by hwnd are skipped. Tool windows (the taskbar
- * is one) come last. Nothing changes when the thread is not the foreground one: the minimized window stays its active window,
+ * test_minimize_window). Nothing changes when the thread is not the foreground one: the minimized window stays its active window,
  * as on Windows.
  */
 static void activate_after_minimize( HWND hwnd )
 {
-    HWND hwnd_to = 0, active = get_active_window(), fg = NtUserGetForegroundWindow();
-    int tools;
+    HWND hwnd_to, active = get_active_window(), fg = NtUserGetForegroundWindow();
 
     if (!active || (active != hwnd && !is_owned_by( active, hwnd ))) return;
     if (fg && fg != active) return;
 
-    for (tools = 0; !hwnd_to && tools < 2; tools++)
-    {
-        for (hwnd_to = get_window_relative( get_desktop_window(), GW_CHILD ); hwnd_to;
-             hwnd_to = get_window_relative( hwnd_to, GW_HWNDNEXT ))
-        {
-            if (hwnd_to == hwnd || is_owned_by( hwnd_to, hwnd )) continue;
-            if (can_activate_window( hwnd_to ) && (tools || !is_tool_window( hwnd_to ))) break;
-        }
-    }
-
+    hwnd_to = get_next_active_window( hwnd, NEXT_WINDOW_MINIMIZE );
     TRACE( "win = %p fg = %p\n", hwnd_to, fg );
     if (!set_foreground_window( hwnd_to, FALSE, FALSE )) NtUserSetActiveWindow( hwnd_to );
+    notify_foreground_gone( hwnd_to );
 }
 
 /*******************************************************************
@@ -5594,7 +5674,7 @@ static BOOL show_window( HWND hwnd, INT cmd )
          * asynchronously.
          */
 
-        if (hwnd == get_active_window()) activate_other_window( hwnd );
+        if (hwnd == get_active_window()) activate_other_window( hwnd, NEXT_WINDOW_HIDE );
 
         /* Revert focus to parent */
         hFocus = get_focus();
@@ -5908,7 +5988,7 @@ static void send_destroy_message( HWND hwnd, BOOL winevent )
     if (NtUserGetGUIThreadInfo( GetCurrentThreadId(), &info ))
     {
         if (hwnd == info.hwndCaret) NtUserDestroyCaret();
-        if (hwnd == info.hwndActive) activate_other_window( hwnd );
+        if (hwnd == info.hwndActive) activate_other_window( hwnd, NEXT_WINDOW_DESTROY );
     }
 
     if (hwnd == NtUserGetClipboardOwner()) release_clipboard_owner( hwnd );
@@ -6093,7 +6173,6 @@ static BOOL user_destroy_window( HWND hwnd, BOOL winevent )
     else if (!get_window_relative( hwnd, GW_OWNER ))
     {
         call_hooks( WH_SHELL, HSHELL_WINDOWDESTROYED, (WPARAM)hwnd, 0, 0 );
-        notify_shell_hook( HSHELL_WINDOWDESTROYED, hwnd );
         /* FIXME: clean up palette - see "Internals" p.352 */
     }
 
@@ -6111,6 +6190,16 @@ static BOOL user_destroy_window( HWND hwnd, BOOL winevent )
     }
 
     if (!is_window( hwnd )) return TRUE;
+
+    if (!is_child && (win_get_flags( hwnd ) & (WIN_SHELL_NOTIFIED | WIN_FULLSCREEN_CANDIDATE)))
+    {
+        /* the hide above has told the shell hook window; here only when it did not. Not before the hide: the taskbar looks at
+         * the windows as soon as it is told, and would still find this one (BINT-37) */
+        UINT wf = win_get_flags( hwnd );
+        win_set_flags( hwnd, 0, WIN_SHELL_NOTIFIED | WIN_FULLSCREEN_CANDIDATE );
+        if (wf & WIN_SHELL_NOTIFIED) notify_shell_hook( HSHELL_WINDOWDESTROYED, hwnd );
+        if (wf & WIN_FULLSCREEN_CANDIDATE) notify_shell_hook( HSHELL_FULLSCREENEXIT_WEX, hwnd );
+    }
 
     /* Recursively destroy child windows */
     if (!is_child)
@@ -6733,7 +6822,10 @@ HWND WINAPI NtUserCreateWindowEx( DWORD ex_style, UNICODE_STRING *class_name,
     if (!(get_window_long( hwnd, GWL_STYLE ) & WS_CHILD) && !get_window_relative( hwnd, GW_OWNER ))
     {
         call_hooks( WH_SHELL, HSHELL_WINDOWCREATED, (WPARAM)hwnd, 0, 0 );
-        notify_shell_hook( HSHELL_WINDOWCREATED, hwnd );
+        /* the shell hook window is told at the show (shell_window_changed), and of the monitor now (BINT-37) */
+        if ((!(get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_TOOLWINDOW) || (get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_APPWINDOW)) &&
+            !is_default_ime_class( hwnd ))
+            notify_shell_hook( HSHELL_MONITORCHANGED_WEX, hwnd );
     }
 
     TRACE( "created window %p\n", hwnd );
@@ -6812,7 +6904,7 @@ ULONG_PTR WINAPI NtUserCallHwnd( HWND hwnd, DWORD code )
     switch (code)
     {
     case NtUserCallHwnd_ActivateOtherWindow:
-        activate_other_window( hwnd );
+        activate_other_window( hwnd, NEXT_WINDOW_HIDE );
         return 0;
 
     case NtUserCallHwnd_SetForegroundWindowInternal:

@@ -13729,6 +13729,98 @@ static void test_other_process_window(const char *argv0)
     DestroyWindow(hwnd);
 }
 
+static void ended_process_proc( int mode )
+{
+    HANDLE ready = OpenEventA( EVENT_ALL_ACCESS, FALSE, "test_ended_process_ready" );
+    HANDLE end = OpenEventA( EVENT_ALL_ACCESS, FALSE, "test_ended_process_end" );
+    HWND hwnd;
+
+    ok( !!ready, "OpenEvent failed.\n" );
+    ok( !!end, "OpenEvent failed.\n" );
+    hwnd = CreateWindowExA( 0, "static", "ended process", WS_POPUP | WS_VISIBLE, 0, 0,
+                            GetSystemMetrics( SM_CXSCREEN ), GetSystemMetrics( SM_CYSCREEN ), 0, 0, NULL, NULL );
+    ok( !!hwnd, "CreateWindowEx failed.\n" );
+    SetForegroundWindow( hwnd );
+    flush_events( TRUE );
+    ok( GetForegroundWindow() == hwnd, "got foreground %p, expected %p\n", GetForegroundWindow(), hwnd );
+    SetEvent( ready );
+    WaitForSingleObject( end, 10000 );
+    if (mode) ExitProcess( 0 );  /* the window still exists */
+    Sleep( 10000 );  /* the parent terminates the process */
+}
+
+/* a process that ends without destroying its foreground window: another window gets activated */
+static void test_ended_process( const char *argv0 )
+{
+    HANDLE ready, end;
+    PROCESS_INFORMATION info;
+    STARTUPINFOA startup;
+    char cmd[MAX_PATH];
+    DWORD ret, time;
+    HWND hwnd, tool, next, other;
+    int i, mode;
+
+    ready = CreateEventA( NULL, FALSE, FALSE, "test_ended_process_ready" );
+    ok( !!ready, "CreateEvent failed.\n" );
+    end = CreateEventA( NULL, FALSE, FALSE, "test_ended_process_end" );
+    ok( !!end, "CreateEvent failed.\n" );
+
+    for (i = 0; i < 4; i++)
+    {
+        mode = i & 1;
+        winetest_push_context( "%s, %s next", mode ? "ExitProcess" : "TerminateProcess", i & 2 ? "tool window" : "ordinary window" );
+
+        hwnd = CreateWindowExA( 0, "MainWindowClass", "next window", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                100, 100, 200, 200, 0, 0, NULL, NULL );
+        ok( !!hwnd, "CreateWindowEx failed.\n" );
+        tool = CreateWindowExA( WS_EX_TOOLWINDOW, "MainWindowClass", "tool window", WS_POPUP | WS_VISIBLE,
+                                400, 100, 200, 200, 0, 0, NULL, NULL );
+        ok( !!tool, "CreateWindowEx failed.\n" );
+        SetForegroundWindow( hwnd );
+        flush_events( TRUE );
+
+        sprintf( cmd, "%s win ended_process %d", argv0, mode );
+        memset( &startup, 0, sizeof(startup) );
+        startup.cb = sizeof(startup);
+        ret = CreateProcessA( NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &info );
+        ok( ret, "CreateProcess failed.\n" );
+        ret = WaitForSingleObject( ready, 10000 );
+        ok( !ret, "got %#lx\n", ret );
+        flush_events( TRUE );
+        ok( GetForegroundWindow() != hwnd, "the window is still in the foreground\n" );
+        ok( !GetActiveWindow(), "got active window %p\n", GetActiveWindow() );
+
+        /* the tool window of another process is not passed over */
+        next = i & 2 ? tool : hwnd;
+        other = i & 2 ? hwnd : tool;
+        SetWindowPos( next, GetForegroundWindow(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE );
+        SetWindowPos( other, next, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE );
+        flush_events( TRUE );
+        ok( GetWindow( next, GW_HWNDNEXT ) == other, "wrong z-order\n" );
+
+        if (mode) SetEvent( end );
+        else TerminateProcess( info.hProcess, 0 );
+        ret = WaitForSingleObject( info.hProcess, 10000 );
+        ok( !ret, "got %#lx\n", ret );
+
+        time = GetTickCount();
+        while (GetForegroundWindow() != next && GetTickCount() - time < 1000) flush_events( TRUE );
+        flush_events( TRUE );
+        ok( GetForegroundWindow() == next, "got foreground %p, expected %p\n", GetForegroundWindow(), next );
+        ok( GetActiveWindow() == next, "got active %p, expected %p\n", GetActiveWindow(), next );
+        ok( GetFocus() == next, "got focus %p, expected %p\n", GetFocus(), next );
+
+        CloseHandle( info.hThread );
+        CloseHandle( info.hProcess );
+        DestroyWindow( tool );
+        DestroyWindow( hwnd );
+        flush_events( TRUE );
+        winetest_pop_context();
+    }
+    CloseHandle( ready );
+    CloseHandle( end );
+}
+
 static void test_cancel_mode(void)
 {
     HWND hwnd1, hwnd2, child;
@@ -15178,6 +15270,862 @@ static void test_no_redirection_bitmap_dc(void)
     }
 }
 
+/* The messages the shell hook window gets for top-level windows (BINT-37; measured on Windows 10 19045): HSHELL_WINDOWCREATED
+ * at the show of a window the taskbar lists, HSHELL_WINDOWDESTROYED at its hide or destroy, HSHELL_MONITORCHANGED at the
+ * creation of an unowned non-tool window, nothing for tool windows and for owned windows without WS_EX_APPWINDOW. */
+static UINT shellhook_msg;
+static UINT shellhook_log[64];
+static LPARAM shellhook_lp[64];
+static unsigned int shellhook_count;
+
+static LRESULT CALLBACK shellhook_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
+{
+    if (msg == shellhook_msg && shellhook_count < ARRAY_SIZE(shellhook_log)) { shellhook_lp[shellhook_count] = lp; shellhook_log[shellhook_count++] = wp; }
+    return DefWindowProcA( hwnd, msg, wp, lp );
+}
+
+static void shellhook_pump( void )
+{
+    MSG msg;
+    Sleep( 100 );
+    while (PeekMessageA( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageA( &msg );
+}
+
+/* the codes of the log, without the activation ones, as "a,b,c" in hex */
+static const char *shellhook_codes( void )
+{
+    static char buf[256];
+    unsigned int i;
+    char *p = buf;
+    *p = 0;
+    for (i = 0; i < shellhook_count; i++)
+    {
+        if (shellhook_log[i] == HSHELL_RUDEAPPACTIVATED) continue;
+        p += sprintf( p, "%s%x", p == buf ? "" : ",", shellhook_log[i] );
+    }
+    shellhook_count = 0;
+    return buf;
+}
+
+/* all the codes of the log, in hex */
+static const char *shellhook_codes_raw( void )
+{
+    static char buf[256];
+    unsigned int i;
+    char *p = buf;
+    *p = 0;
+    for (i = 0; i < shellhook_count; i++)
+    {
+        p += sprintf( p, "%s%x", p == buf ? "" : ",", shellhook_log[i] );
+    }
+    shellhook_count = 0;
+    return buf;
+}
+
+static char shellhook_mb_open[64];
+
+static void CALLBACK shellhook_mb_timer( HWND hwnd, UINT msg, UINT_PTR id, DWORD time )
+{
+    HWND box = FindWindowA( "#32770", NULL );
+
+    KillTimer( 0, id );
+    lstrcpynA( shellhook_mb_open, shellhook_codes_raw(), sizeof(shellhook_mb_open) );
+    if (box) EndDialog( box, IDOK );
+}
+
+static BOOL shellhook_destroy_dialog;
+
+static INT_PTR CALLBACK shellhook_dlg_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
+{
+    if (msg == WM_INITDIALOG) { SetTimer( hwnd, 1, 500, NULL ); return TRUE; }
+    if (msg == WM_TIMER)
+    {
+        KillTimer( hwnd, wp );
+        lstrcpynA( shellhook_mb_open, shellhook_codes_raw(), sizeof(shellhook_mb_open) );
+        if (shellhook_destroy_dialog) DestroyWindow( hwnd ); else EndDialog( hwnd, IDOK );
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static unsigned int shellhook_told_at_hide;
+
+/* counts what the shell hook window has been told when the window is about to be hidden: it still is a visible window then */
+static LRESULT CALLBACK shellhook_hide_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
+{
+    if (msg == WM_WINDOWPOSCHANGING && (((WINDOWPOS *)lp)->flags & SWP_HIDEWINDOW))
+    {
+        shellhook_pump();
+        shellhook_told_at_hide = shellhook_count;
+    }
+    return DefWindowProcA( hwnd, msg, wp, lp );
+}
+
+static LRESULT CALLBACK shellhook_child_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
+{
+    if (msg == WM_CLOSE) { DestroyWindow( hwnd ); PostQuitMessage( 0 ); return 0; }
+    /* one more window, hidden: owned by this one or not, with an extended style */
+    if (msg == WM_APP) return (LRESULT)CreateWindowExA( lp, "ShellHookChild2", "child2", WS_POPUP | WS_CAPTION, 350, 350, 100, 100,
+                                                        wp ? hwnd : 0, 0, GetModuleHandleA( NULL ), NULL );
+    if (msg == WM_APP + 1) return DestroyWindow( (HWND)wp );
+    return DefWindowProcA( hwnd, msg, wp, lp );
+}
+
+/* the helper process of test_shell_hook_notifications: a hidden window of its own that waits for WM_CLOSE */
+static void test_shell_hook_child(void)
+{
+    WNDCLASSA cls = { 0 };
+    DWORD start = GetTickCount();
+    MSG msg;
+
+    cls.lpfnWndProc = shellhook_child_proc;
+    cls.hInstance = GetModuleHandleA( NULL );
+    cls.lpszClassName = "ShellHookChild";
+    RegisterClassA( &cls );
+    cls.lpfnWndProc = DefWindowProcA;
+    cls.lpszClassName = "ShellHookChild2";
+    RegisterClassA( &cls );
+    CreateWindowA( "ShellHookChild", "child", WS_POPUP, 300, 300, 100, 100, 0, 0, cls.hInstance, NULL );
+    while (GetTickCount() - start < 15000)
+    {
+        if (PeekMessageA( &msg, 0, 0, 0, PM_REMOVE ))
+        {
+            if (msg.message == WM_QUIT) break;
+            DispatchMessageA( &msg );
+        }
+        else Sleep( 20 );
+    }
+}
+
+static void test_shell_hook_notifications(void)
+{
+    static const struct
+    {
+        const char *name;
+        DWORD ex_style;
+        BOOL owned;
+        const char *create, *show, *hide, *show2, *destroy;
+    } tests[] =
+    {
+        { "unowned",       0,                  FALSE, "10", "1", "2", "1", "2" },
+        { "tool",          WS_EX_TOOLWINDOW,   FALSE, "",   "",  "",  "",  ""  },
+        { "owned",         0,                  TRUE,  "",   "",  "",  "",  ""  },
+        { "owned appwin",  WS_EX_APPWINDOW,    TRUE,  "",   "1", "2", "1", "2" },
+    };
+    WNDCLASSA cls = { 0 };
+    HWND hook, owner, owner2, hwnd;
+    unsigned int i;
+    const char *got;
+    BOOL ret;
+
+    cls.lpfnWndProc = shellhook_proc;
+    cls.hInstance = GetModuleHandleA( NULL );
+    cls.lpszClassName = "ShellHookTest";
+    RegisterClassA( &cls );
+    shellhook_msg = RegisterWindowMessageA( "SHELLHOOK" );
+
+    hook = CreateWindowA( "ShellHookTest", "hook", WS_POPUP, 0, 0, 10, 10, 0, 0, cls.hInstance, NULL );
+    owner = CreateWindowA( "ShellHookTest", "owner", WS_POPUP, 0, 0, 10, 10, 0, 0, cls.hInstance, NULL );
+    ok( hook && owner, "creating windows failed\n" );
+    SetLastError( 0xdeadbeef );
+    ret = RegisterShellHookWindow( hook );
+    if (!ret)
+    {
+        win_skip( "RegisterShellHookWindow failed, error %lu\n", GetLastError() );
+        goto done;
+    }
+    shellhook_pump();
+    shellhook_count = 0;
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        hwnd = CreateWindowExA( tests[i].ex_style, "ShellHookTest", "test", WS_POPUP, 100, 100, 100, 100,
+                                tests[i].owned ? owner : 0, 0, cls.hInstance, NULL );
+        ok( hwnd != 0, "%s: creating the window failed\n", tests[i].name );
+        shellhook_pump();
+        got = shellhook_codes();
+        ok( !strcmp( got, tests[i].create ), "%s: create: got \"%s\", expected \"%s\"\n", tests[i].name, got, tests[i].create );
+        ShowWindow( hwnd, SW_SHOWNA );
+        shellhook_pump();
+        got = shellhook_codes();
+        ok( !strcmp( got, tests[i].show ), "%s: show: got \"%s\", expected \"%s\"\n", tests[i].name, got, tests[i].show );
+        ShowWindow( hwnd, SW_HIDE );
+        shellhook_pump();
+        got = shellhook_codes();
+        ok( !strcmp( got, tests[i].hide ), "%s: hide: got \"%s\", expected \"%s\"\n", tests[i].name, got, tests[i].hide );
+        ShowWindow( hwnd, SW_SHOWNA );
+        shellhook_pump();
+        got = shellhook_codes();
+        ok( !strcmp( got, tests[i].show2 ), "%s: show again: got \"%s\", expected \"%s\"\n", tests[i].name, got, tests[i].show2 );
+        DestroyWindow( hwnd );
+        shellhook_pump();
+        got = shellhook_codes();
+        ok( !strcmp( got, tests[i].destroy ), "%s: destroy: got \"%s\", expected \"%s\"\n", tests[i].name, got, tests[i].destroy );
+    }
+
+    /* destroyed while hidden: nothing for a window the shell was never told of */
+    hwnd = CreateWindowA( "ShellHookTest", "test", WS_POPUP, 100, 100, 100, 100, 0, 0, cls.hInstance, NULL );
+    shellhook_pump();
+    shellhook_count = 0;
+    DestroyWindow( hwnd );
+    shellhook_pump();
+    got = shellhook_codes();
+    ok( !strcmp( got, "" ), "destroy of a hidden window: got \"%s\"\n", got );
+
+    /* a window of another process, shown and hidden from here: the owner's thread does the change and the shell hook window
+     * hears of it all the same */
+    {
+        char **argv, cmd[MAX_PATH + 32];
+        PROCESS_INFORMATION pi;
+        STARTUPINFOA si = { sizeof(si) };
+        HWND child = 0;
+        int n, argc = winetest_get_mainargs( &argv );
+
+        sprintf( cmd, "\"%s\" win shellhook_child", argv[0] );
+        shellhook_pump();
+        shellhook_count = 0;
+        ok( CreateProcessA( NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi ), "CreateProcess failed %lu\n", GetLastError() );
+        for (n = 0; n < 50 && !child; n++) { Sleep( 100 ); child = FindWindowA( "ShellHookChild", NULL ); }
+        ok( child != 0 && argc >= 1, "the child's window was not found\n" );
+        if (child)
+        {
+            shellhook_pump();
+            got = shellhook_codes();
+            ok( !strcmp( got, "10" ), "other process, create: got \"%s\"\n", got );
+            ShowWindow( child, SW_SHOWNA );
+            shellhook_pump();
+            got = shellhook_codes();
+            ok( !strcmp( got, "1" ), "other process, show: got \"%s\"\n", got );
+            ShowWindow( child, SW_HIDE );
+            shellhook_pump();
+            got = shellhook_codes();
+            ok( !strcmp( got, "2" ), "other process, hide: got \"%s\"\n", got );
+            /* a process that is terminated with a full-screen window: DESTROYED, then the end of full screen, as when it
+             * destroys the window itself (Windows 10, minimize-probe.c --ended, runs m11 and m12) */
+            SetWindowPos( child, HWND_TOP, 0, 0, GetSystemMetrics( SM_CXSCREEN ), GetSystemMetrics( SM_CYSCREEN ),
+                          SWP_SHOWWINDOW | SWP_NOACTIVATE );
+            shellhook_pump();
+            got = shellhook_codes();
+            ok( !strcmp( got, "1,35" ), "other process, show full screen: got \"%s\"\n", got );
+            TerminateProcess( pi.hProcess, 0 );
+            WaitForSingleObject( pi.hProcess, 5000 );
+            shellhook_pump();
+            ok( shellhook_count && shellhook_lp[0] == (LPARAM)child, "other process, terminated: told window %#lx, expected %p\n",
+                shellhook_count ? (long)shellhook_lp[0] : 0, child );
+            got = shellhook_codes();
+            ok( !strcmp( got, "2,36" ), "other process, terminated: got \"%s\"\n", got );
+        }
+        else TerminateProcess( pi.hProcess, 0 );
+        WaitForSingleObject( pi.hProcess, 5000 );
+        CloseHandle( pi.hProcess );
+        CloseHandle( pi.hThread );
+
+        /* terminated with several windows: each one that the taskbar lists is told once, and nothing for the others, among them
+         * those whose end was told before. Expected from the single window above and from the rows of tests[]. */
+        child = 0;
+        ok( CreateProcessA( NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi ), "CreateProcess failed %lu\n", GetLastError() );
+        for (n = 0; n < 50 && !child; n++) { Sleep( 100 ); child = FindWindowA( "ShellHookChild", NULL ); }
+        ok( child != 0, "the child's window was not found\n" );
+        if (child)
+        {
+            static const struct { const char *name; BOOL owned; DWORD ex_style; int end; int told; } wins[] =
+            {   /* end: 0 shown, 1 never shown, 2 hidden again, 3 destroyed */
+                { "shown",            FALSE, 0,                0, 1 },
+                { "shown too",        FALSE, 0,                0, 1 },
+                { "owned",            TRUE,  0,                0, 0 },
+                { "owned appwindow",  TRUE,  WS_EX_APPWINDOW,  0, 1 },
+                { "tool",             FALSE, WS_EX_TOOLWINDOW, 0, 0 },
+                { "never shown",      FALSE, 0,                1, 0 },
+                { "hidden again",     FALSE, 0,                2, 0 },
+                { "destroyed before", FALSE, 0,                3, 0 },
+            };
+            HWND hwnds[ARRAY_SIZE(wins)];
+            unsigned int j, count, others = 0;
+
+            ShowWindow( child, SW_SHOWNA );
+            for (i = 0; i < ARRAY_SIZE(wins); i++)
+            {
+                hwnds[i] = (HWND)SendMessageA( child, WM_APP, wins[i].owned, wins[i].ex_style );
+                ok( hwnds[i] != 0, "%s: no window\n", wins[i].name );
+                if (wins[i].end != 1) ShowWindow( hwnds[i], SW_SHOWNA );
+                if (wins[i].end == 2) ShowWindow( hwnds[i], SW_HIDE );
+                if (wins[i].end == 3) SendMessageA( child, WM_APP + 1, (WPARAM)hwnds[i], 0 );
+            }
+            shellhook_pump();
+            for (i = 0; i < ARRAY_SIZE(wins); i++) if (wins[i].end >= 2)
+            {
+                for (j = count = 0; j < shellhook_count; j++)
+                    if (shellhook_log[j] == HSHELL_WINDOWDESTROYED && (HWND)shellhook_lp[j] == hwnds[i]) count++;
+                ok( count == 1, "%s: told %u times before\n", wins[i].name, count );
+            }
+            shellhook_count = 0;
+            TerminateProcess( pi.hProcess, 0 );
+            WaitForSingleObject( pi.hProcess, 5000 );
+            shellhook_pump();
+            for (i = 0; i < ARRAY_SIZE(wins); i++)
+            {
+                for (j = count = 0; j < shellhook_count; j++) if ((HWND)shellhook_lp[j] == hwnds[i]) count++;
+                ok( count == wins[i].told, "terminated, %s: told %u times, expected %d\n", wins[i].name, count, wins[i].told );
+                others += wins[i].told;
+            }
+            for (j = count = 0; j < shellhook_count; j++) if ((HWND)shellhook_lp[j] == child) count++;
+            ok( count == 1, "terminated, main window: told %u times\n", count );
+            for (j = count = 0; j < shellhook_count; j++) if (shellhook_log[j] != HSHELL_RUDEAPPACTIVATED) count++;
+            got = shellhook_codes();
+            ok( count == others + 1, "terminated: %u notices, expected %u: \"%s\"\n", count, others + 1, got );
+        }
+        else TerminateProcess( pi.hProcess, 0 );
+        WaitForSingleObject( pi.hProcess, 5000 );
+        CloseHandle( pi.hProcess );
+        CloseHandle( pi.hThread );
+    }
+
+    /* a visible full-screen window that is destroyed: told after it was hidden, not before */
+    cls.lpfnWndProc = shellhook_hide_proc;
+    cls.lpszClassName = "ShellHookHide";
+    RegisterClassA( &cls );
+    cls.lpfnWndProc = shellhook_proc;
+    cls.lpszClassName = "ShellHookTest";
+    hwnd = CreateWindowA( "ShellHookHide", "test", WS_POPUP, 0, 0, GetSystemMetrics( SM_CXSCREEN ), GetSystemMetrics( SM_CYSCREEN ),
+                          0, 0, cls.hInstance, NULL );
+    ShowWindow( hwnd, SW_SHOWNA );
+    shellhook_pump();
+    shellhook_count = 0;
+    shellhook_told_at_hide = ~0u;
+    DestroyWindow( hwnd );
+    ok( !shellhook_told_at_hide, "told %u times before the window was hidden\n", shellhook_told_at_hide );
+    shellhook_pump();
+    got = shellhook_codes();
+    ok( !strcmp( got, "2,36" ), "destroyed while shown: got \"%s\"\n", got );
+    UnregisterClassA( "ShellHookHide", cls.hInstance );
+
+    /* the activation always tells the shell hook window */
+    hwnd = CreateWindowA( "ShellHookTest", "test", WS_POPUP | WS_VISIBLE, 100, 100, 100, 100, 0, 0, cls.hInstance, NULL );
+    owner2 = CreateWindowA( "ShellHookTest", "test2", WS_POPUP | WS_VISIBLE, 300, 100, 100, 100, 0, 0, cls.hInstance, NULL );
+    SetForegroundWindow( hwnd );
+    shellhook_pump();
+    shellhook_count = 0;
+    SetForegroundWindow( owner2 );
+    shellhook_pump();
+    got = shellhook_codes_raw();
+    ok( !strcmp( got, "8004" ) || GetForegroundWindow() != owner2, "activation: got \"%s\"\n", got );
+    DestroyWindow( hwnd );
+    DestroyWindow( owner2 );
+
+    /* a tool window that covers the monitor (Windows 10, probes a10 case 23, a15, a18): it tells the start of
+     * full screen, then the activation (window 0, not recorded here; probe a18), no CREATED, no DESTROYED at its end */
+    hwnd = CreateWindowA( "ShellHookTest", "test", WS_POPUP | WS_VISIBLE, 100, 100, 100, 100, 0, 0, cls.hInstance, NULL );
+    SetForegroundWindow( hwnd );
+    shellhook_pump();
+    shellhook_count = 0;
+    owner2 = CreateWindowExA( WS_EX_TOOLWINDOW, "ShellHookTest", "tool", WS_POPUP, 0, 0, GetSystemMetrics( SM_CXSCREEN ),
+                              GetSystemMetrics( SM_CYSCREEN ), 0, 0, cls.hInstance, NULL );
+    ShowWindow( owner2, SW_SHOWNA );
+    shellhook_pump();
+    SetForegroundWindow( owner2 );
+    shellhook_pump();
+    got = shellhook_codes_raw();
+    ok( !strcmp( got, "35,8004" ), "full-size tool window shown and activated: got \"%s\"\n", got );
+    DestroyWindow( owner2 );
+    shellhook_pump();
+    got = shellhook_codes_raw();
+    ok( !strcmp( got, "36" ) || !strcmp( got, "36,8004" ), "full-size tool window destroyed: got \"%s\"\n", got );
+    DestroyWindow( hwnd );
+
+    /* the foreground window goes away: the activation follows the DESTROYED (Windows 10, probe a17). A minimize is not tested:
+     * Wine's SW_MINIMIZE leaves the window the foreground window, where Windows activates another one (0x8004 only, no DESTROYED). */
+    hwnd = CreateWindowA( "ShellHookTest", "test", WS_POPUP | WS_VISIBLE, 100, 100, 100, 100, 0, 0, cls.hInstance, NULL );
+    SetForegroundWindow( hwnd );
+    shellhook_pump();
+    shellhook_count = 0;
+    ShowWindow( hwnd, SW_HIDE );
+    shellhook_pump();
+    got = shellhook_codes_raw();
+    ok( !strcmp( got, "2,8004" ), "foreground window hidden: got \"%s\"\n", got );
+    ShowWindow( hwnd, SW_SHOW );
+    SetForegroundWindow( hwnd );
+    shellhook_pump();
+    shellhook_count = 0;
+    DestroyWindow( hwnd );
+    shellhook_pump();
+    got = shellhook_codes_raw();
+    ok( !strcmp( got, "2,8004" ), "foreground window destroyed: got \"%s\"\n", got );
+
+    /* an owned popup that the taskbar does not list (Windows 10, probe a19): no CREATED, no 0x10, no DESTROYED; its activation is
+     * told as its root owner, and so is the owner's return */
+    hwnd = CreateWindowA( "ShellHookTest", "owner", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 200, 200, 0, 0, cls.hInstance, NULL );
+    SetForegroundWindow( hwnd );
+    shellhook_pump();
+    shellhook_count = 0;
+    owner2 = CreateWindowA( "ShellHookTest", "popup", WS_POPUP | WS_CAPTION | WS_SYSMENU, 150, 150, 100, 100, hwnd, 0, cls.hInstance, NULL );
+    ShowWindow( owner2, SW_SHOWNA );
+    shellhook_pump();
+    got = shellhook_codes();
+    ok( !strcmp( got, "" ), "owned popup shown: got \"%s\"\n", got );
+    SetForegroundWindow( owner2 );
+    shellhook_pump();
+    ok( shellhook_count && shellhook_lp[shellhook_count - 1] == (LPARAM)hwnd, "owned popup activated: told window %#lx, expected its owner %p\n",
+        shellhook_count ? (long)shellhook_lp[shellhook_count - 1] : 0, hwnd );
+    got = shellhook_codes_raw();
+    ok( !strcmp( got, "8004" ), "owned popup activated: got \"%s\"\n", got );
+    shellhook_count = 0;
+    DestroyWindow( owner2 );
+    shellhook_pump();
+    got = shellhook_codes_raw();
+    ok( !strcmp( got, "8004" ), "owned popup destroyed: got \"%s\"\n", got );
+    DestroyWindow( hwnd );
+
+    /* MessageBox over a listed owner: Windows 10 posts nothing while it opens (the dialog is activated while hidden, a21) and
+     * 0x8004(owner) when it closes (probe a19, 48a) */
+    hwnd = CreateWindowA( "ShellHookTest", "owner", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 200, 200, 0, 0, cls.hInstance, NULL );
+    SetForegroundWindow( hwnd );
+    shellhook_pump();
+    shellhook_count = 0;
+    shellhook_mb_open[0] = 0;
+    SetTimer( 0, 0, 500, shellhook_mb_timer );
+    MessageBoxA( hwnd, "text", "caption", MB_OK );
+    shellhook_pump();
+    got = shellhook_codes_raw();
+    ok( !shellhook_mb_open[0], "MessageBox open: got \"%s\"\n", shellhook_mb_open );
+    ok( !strcmp( got, "8004" ), "MessageBox closed: got \"%s\"\n", got );
+    DestroyWindow( hwnd );
+
+    /* DialogBox: nothing at the open, 0x8004(owner) at EndDialog; destroyed by DestroyWindow with the owner still disabled by the
+     * modal loop, nothing is left to activate (Windows 10, probes a20 v, v-b): 0x8004(0), here the owner is enabled again first,
+     * so only the post at all is checked */
+    {
+        static const struct { DLGTEMPLATE t; WORD menu, cls, title; } tmpl = { { WS_POPUP | WS_CAPTION | DS_MODALFRAME, 0, 0, 0, 0, 100, 50 }, 0, 0, 0 };
+        int round;
+
+        for (round = 0; round < 2; round++)
+        {
+            hwnd = CreateWindowA( "ShellHookTest", "owner", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 200, 200, 0, 0, cls.hInstance, NULL );
+            SetForegroundWindow( hwnd );
+            shellhook_pump();
+            shellhook_count = 0;
+            shellhook_mb_open[0] = 0;
+            shellhook_destroy_dialog = round;
+            DialogBoxIndirectParamA( cls.hInstance, (DLGTEMPLATE *)&tmpl, hwnd, shellhook_dlg_proc, 0 );
+            shellhook_pump();
+            got = shellhook_codes_raw();
+            ok( !shellhook_mb_open[0], "DialogBox open (%d): got \"%s\"\n", round, shellhook_mb_open );
+            ok( !strcmp( got, "8004" ), "DialogBox closed (%d): got \"%s\"\n", round, got );
+            DestroyWindow( hwnd );
+        }
+    }
+
+    /* an owned tool window that is not WS_EX_APPWINDOW is told as its owner, not as window 0, which is for an unowned tool window
+     * (Windows 10, probe a22, case 51, measured for a WS_POPUP palette; probe a16 for the unowned one). Not measured: the owned
+     * non-popup tool window and the owned captioned frame below; they follow from the listing rule (owned and not WS_EX_APPWINDOW:
+     * not listed, told as the top of the owner chain) and from a22's note that GA_ROOTOWNER is not what Windows uses. */
+    hwnd = CreateWindowA( "ShellHookTest", "owner", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 200, 200, 0, 0, cls.hInstance, NULL );
+    SetForegroundWindow( hwnd );
+    shellhook_pump();
+    owner2 = CreateWindowExA( WS_EX_TOOLWINDOW, "ShellHookTest", "palette", WS_POPUP | WS_CAPTION, 150, 150, 100, 100, hwnd, 0, cls.hInstance, NULL );
+    ShowWindow( owner2, SW_SHOWNA );
+    shellhook_pump();
+    shellhook_count = 0;
+    SetForegroundWindow( owner2 );
+    shellhook_pump();
+    ok( shellhook_count && shellhook_lp[shellhook_count - 1] == (LPARAM)hwnd, "owned tool window activated: told window %#lx, expected its owner %p\n",
+        shellhook_count ? (long)shellhook_lp[shellhook_count - 1] : 0, hwnd );
+    DestroyWindow( owner2 );
+
+    /* the same with an owned window that is not a popup (GetAncestor(GA_ROOTOWNER) gives the window itself for it) */
+    owner2 = CreateWindowExA( WS_EX_TOOLWINDOW, "ShellHookTest", "palette", WS_OVERLAPPEDWINDOW, 150, 150, 100, 100, hwnd, 0, cls.hInstance, NULL );
+    ShowWindow( owner2, SW_SHOWNA );
+    shellhook_pump();
+    shellhook_count = 0;
+    SetForegroundWindow( owner2 );
+    shellhook_pump();
+    ok( shellhook_count && shellhook_lp[shellhook_count - 1] == (LPARAM)hwnd, "owned non-popup tool window activated: told window %#lx, expected its owner %p\n",
+        shellhook_count ? (long)shellhook_lp[shellhook_count - 1] : 0, hwnd );
+    DestroyWindow( owner2 );
+
+    /* a secondary frame: a captioned overlapped window with an owner, no tool style */
+    owner2 = CreateWindowA( "ShellHookTest", "frame", WS_OVERLAPPEDWINDOW, 150, 150, 100, 100, hwnd, 0, cls.hInstance, NULL );
+    ShowWindow( owner2, SW_SHOWNA );
+    shellhook_pump();
+    shellhook_count = 0;
+    SetForegroundWindow( owner2 );
+    shellhook_pump();
+    ok( shellhook_count && shellhook_lp[shellhook_count - 1] == (LPARAM)hwnd, "owned frame activated: told window %#lx, expected its owner %p\n",
+        shellhook_count ? (long)shellhook_lp[shellhook_count - 1] : 0, hwnd );
+    DestroyWindow( owner2 );
+    DestroyWindow( hwnd );
+
+    /* an owned popup activated while hidden tells nothing, nor at its show (Windows 10, probe a21, c-e) */
+    hwnd = CreateWindowA( "ShellHookTest", "owner", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 200, 200, 0, 0, cls.hInstance, NULL );
+    SetForegroundWindow( hwnd );
+    shellhook_pump();
+    owner2 = CreateWindowA( "ShellHookTest", "popup", WS_POPUP | WS_CAPTION | WS_SYSMENU, 150, 150, 100, 100, hwnd, 0, cls.hInstance, NULL );
+    shellhook_count = 0;
+    SetActiveWindow( owner2 );
+    ShowWindow( owner2, SW_SHOW );
+    shellhook_pump();
+    got = shellhook_codes_raw();
+    ok( !strcmp( got, "" ), "owned popup activated while hidden: got \"%s\"\n", got );
+    DestroyWindow( owner2 );
+    DestroyWindow( hwnd );
+
+    DeregisterShellHookWindow( hook );
+done:
+    DestroyWindow( owner );
+    DestroyWindow( hook );
+    UnregisterClassA( "ShellHookTest", cls.hInstance );
+}
+
+/* activation, the z-order and the shell hook: only a window that comes to the foreground is raised and told */
+static HWND raise_hook;
+#define WM_RAISE_SETACTIVE     (WM_APP + 1)
+#define WM_RAISE_SETFOREGROUND (WM_APP + 2)
+#define WM_RAISE_GETACTIVE     (WM_APP + 3)
+
+/* what the WM_ACTIVATE handler of a window does, once */
+static HWND nested_from, nested_to;                 /* activates nested_to */
+static BOOL nested_default;                         /* and leaves the message to DefWindowProc, which sets the focus back */
+static HWND taken_from;                             /* lets the other thread take the foreground and waits for that */
+static HANDLE taken_event, taken_done, back_event;
+
+static LRESULT CALLBACK raise_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
+{
+    switch (msg)
+    {
+    case WM_ACTIVATE:
+        if (LOWORD(wparam) == WA_INACTIVE) break;
+        if (hwnd == nested_from)
+        {
+            nested_from = 0;
+            SetActiveWindow( nested_to );
+            if (!nested_default) return 0;
+        }
+        else if (hwnd == taken_from)
+        {
+            taken_from = 0;
+            SetEvent( taken_event );
+            WaitForSingleObject( taken_done, 5000 );
+        }
+        break;
+    case WM_RAISE_SETACTIVE: SetActiveWindow( hwnd ); return (LRESULT)GetActiveWindow();
+    case WM_RAISE_SETFOREGROUND: return SetForegroundWindow( (HWND)wparam );
+    case WM_RAISE_GETACTIVE: return (LRESULT)GetActiveWindow();
+    case WM_CLOSE: PostQuitMessage( 0 ); return 0;
+    }
+    return DefWindowProcA( hwnd, msg, wparam, lparam );
+}
+
+static HWND create_raise_window( const char *name, int x )
+{
+    HWND hwnd = CreateWindowExA( 0, "ActivationRaise", name, WS_POPUP, x, 100, 200, 200, 0, 0, GetModuleHandleA( NULL ), NULL );
+    ok( hwnd != 0, "failed to create a window\n" );
+    ShowWindow( hwnd, SW_SHOWNOACTIVATE );
+    return hwnd;
+}
+
+static void register_raise_class(void)
+{
+    WNDCLASSA cls = {0};
+    cls.lpfnWndProc = raise_wndproc;
+    cls.hInstance = GetModuleHandleA( NULL );
+    cls.hbrBackground = GetStockObject( WHITE_BRUSH );
+    cls.lpszClassName = "ActivationRaise";
+    RegisterClassA( &cls );
+}
+
+static void raise_message_loop(void)
+{
+    MSG msg;
+    while (GetMessageA( &msg, 0, 0, 0 ) > 0) { TranslateMessage( &msg ); DispatchMessageA( &msg ); }
+}
+
+/* the helper process: one window that is shown without being activated */
+static void test_activation_raise_child(void)
+{
+    HWND hwnd;
+    register_raise_class();
+    hwnd = create_raise_window( "raise process", 200 );
+    raise_message_loop();
+    DestroyWindow( hwnd );
+}
+
+static DWORD WINAPI raise_thread_proc( void *param )
+{
+    HWND hwnd = create_raise_window( "raise thread", 200 );
+    SetEvent( param );
+    raise_message_loop();
+    DestroyWindow( hwnd );
+    return 0;
+}
+
+/* how often hwnd was told as activated; anything else that was told as activated is a failure */
+static void check_activated( HWND hwnd, unsigned int expect, const char *what, const char *step )
+{
+    unsigned int i, count = 0, others = 0;
+
+    shellhook_pump();
+    for (i = 0; i < shellhook_count; i++)
+    {
+        if ((shellhook_log[i] & ~0x8000) != HSHELL_WINDOWACTIVATED) continue;
+        if ((HWND)shellhook_lp[i] == hwnd) count++;
+        else others++;
+    }
+    shellhook_count = 0;
+    if (!raise_hook) return;
+    ok( count == expect, "%s: %s: told %u times, expected %u\n", what, step, count, expect );
+    ok( !others, "%s: %s: another window was told %u times\n", what, step, others );
+}
+
+static BOOL is_above( HWND hwnd, HWND below )
+{
+    while ((hwnd = GetWindow( hwnd, GW_HWNDNEXT ))) if (hwnd == below) return TRUE;
+    return FALSE;
+}
+
+/* main and hwnd overlap; hwnd belongs to another thread or process, and is the active window of its thread at the end */
+static void check_activation_raise( HWND main, HWND hwnd, const char *what )
+{
+    HWND active;
+    POINT pos;
+
+    /* its thread has to handle the events of the new window first: X11 can raise it for a late Expose */
+    SendMessageA( hwnd, WM_NULL, 0, 0 );
+    Sleep( 200 );
+    SendMessageA( hwnd, WM_NULL, 0, 0 );
+    SetForegroundWindow( main );
+    SetWindowPos( main, HWND_TOP, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE );
+    flush_events( TRUE );
+    ok( GetForegroundWindow() == main, "%s: got foreground %p, expected %p\n", what, GetForegroundWindow(), main );
+    ok( is_above( main, hwnd ), "%s: the foreground window is not on top at the start\n", what );
+    shellhook_pump();
+    shellhook_count = 0;
+
+    /* it becomes the active window of its thread in the background */
+    active = (HWND)SendMessageA( hwnd, WM_RAISE_SETACTIVE, 0, 0 );
+    flush_events( TRUE );
+    ok( active == hwnd, "%s: got active %p, expected %p\n", what, active, hwnd );
+    ok( GetForegroundWindow() == main, "%s: got foreground %p, expected %p\n", what, GetForegroundWindow(), main );
+    ok( is_above( main, hwnd ), "%s: a window activated in the background covers the foreground window\n", what );
+    check_activated( hwnd, 0, what, "active in the background" );
+
+    /* it comes to the front, with the thread's active window unchanged */
+    SetForegroundWindow( hwnd );
+    flush_events( TRUE );
+    SendMessageA( hwnd, WM_NULL, 0, 0 );  /* its thread has handled the activation */
+    ok( GetForegroundWindow() == hwnd, "%s: got foreground %p, expected %p\n", what, GetForegroundWindow(), hwnd );
+    todo_wine ok( is_above( hwnd, main ), "%s: a window already active was not raised when it came to the foreground\n", what );
+    check_activated( hwnd, 1, what, "brought to the front" );
+
+    SendMessageA( hwnd, WM_RAISE_SETACTIVE, 0, 0 );
+    flush_events( TRUE );
+    check_activated( hwnd, 0, what, "activated again" );
+
+    /* the foreground thread gives the foreground back */
+    SendMessageA( hwnd, WM_RAISE_SETFOREGROUND, (WPARAM)main, 0 );
+    flush_events( TRUE );
+    ok( GetForegroundWindow() == main, "%s: got foreground %p, expected %p\n", what, GetForegroundWindow(), main );
+    ok( is_above( main, hwnd ), "%s: the window was not raised when the foreground came back\n", what );
+    check_activated( main, 1, what, "the foreground came back" );
+
+    /* a click on the part of it that can be seen; its thread has no active window now */
+    active = (HWND)SendMessageA( hwnd, WM_RAISE_GETACTIVE, 0, 0 );
+    ok( !active, "%s: got active %p\n", what, active );
+    GetCursorPos( &pos );
+    SetCursorPos( 350, 200 );
+    mouse_event( MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0 );
+    mouse_event( MOUSEEVENTF_LEFTUP, 0, 0, 0, 0 );
+    flush_events( TRUE );
+    ok( GetForegroundWindow() == hwnd, "%s: got foreground %p after the click, expected %p\n", what, GetForegroundWindow(), hwnd );
+    todo_wine ok( is_above( hwnd, main ), "%s: the clicked window was not raised\n", what );
+    check_activated( hwnd, 1, what, "clicked" );
+    SetCursorPos( pos.x, pos.y );
+}
+
+static HWND taken_window;
+
+static DWORD WINAPI taken_thread( void *arg )
+{
+    HWND hwnd = arg;
+    MSG msg;
+
+    taken_window = create_raise_window( "raise taker", 350 );
+    SetEvent( taken_done );
+    WaitForSingleObject( taken_event, 5000 );
+    SetForegroundWindow( taken_window );
+    SetEvent( taken_done );
+    WaitForSingleObject( back_event, 5000 );
+    SetForegroundWindow( hwnd );
+    SetEvent( taken_done );
+    WaitForSingleObject( back_event, 5000 );
+    while (PeekMessageA( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageA( &msg );
+    DestroyWindow( taken_window );
+    return 0;
+}
+
+/* The taskbar is told about an activation once it is complete, so what a WM_ACTIVATE handler does comes first. Not measured
+ * on Windows. */
+static void test_activation_in_handler( HWND main )
+{
+    HWND first, second;
+    HANDLE thread;
+    DWORD ret;
+    unsigned int i, count;
+
+    first = create_raise_window( "raise first", 150 );
+    second = create_raise_window( "raise second", 250 );
+    SetForegroundWindow( main );
+    flush_events( TRUE );
+    shellhook_pump();
+    shellhook_count = 0;
+
+    /* the handler activates another window of the thread */
+    nested_to = second;
+    nested_from = first;
+    SetForegroundWindow( first );
+    ok( !nested_from, "the first window was not activated\n" );
+    flush_events( TRUE );
+    ok( GetForegroundWindow() == second, "got foreground %p, expected %p\n", GetForegroundWindow(), second );
+    ok( GetActiveWindow() == second, "got active %p, expected %p\n", GetActiveWindow(), second );
+    check_activated( second, 1, "handler", "activated another window" );
+
+    /* the same, and back to the first one: told in this order, once each */
+    SetForegroundWindow( main );
+    flush_events( TRUE );
+    shellhook_pump();
+    shellhook_count = 0;
+    nested_from = first;
+    nested_default = TRUE;
+    SetForegroundWindow( first );
+    nested_default = FALSE;
+    flush_events( TRUE );
+    shellhook_pump();
+    ok( GetForegroundWindow() == first, "got foreground %p, expected %p\n", GetForegroundWindow(), first );
+    for (i = 0, count = 0; i < shellhook_count; i++)
+    {
+        if (shellhook_log[i] != HSHELL_RUDEAPPACTIVATED) continue;
+        ok( (HWND)shellhook_lp[i] == (count ? first : second), "notice %u is for %p\n", count, (HWND)shellhook_lp[i] );
+        count++;
+    }
+    ok( count == 2, "there and back: told %u times\n", count );
+    SetForegroundWindow( main );
+
+    /* another thread takes the foreground during the handler and gives it back before this thread handles its deactivation */
+    taken_event = CreateEventA( NULL, FALSE, FALSE, NULL );
+    taken_done = CreateEventA( NULL, FALSE, FALSE, NULL );
+    back_event = CreateEventA( NULL, FALSE, FALSE, NULL );
+    thread = CreateThread( NULL, 0, taken_thread, first, 0, NULL );
+    ret = WaitForSingleObject( taken_done, 5000 );
+    ok( !ret, "the other thread did not start\n" );
+    flush_events( TRUE );
+    shellhook_pump();
+    shellhook_count = 0;
+    taken_from = first;
+    SetForegroundWindow( first );
+    ok( !taken_from, "the first window was not activated\n" );
+    ok( GetForegroundWindow() == taken_window, "got foreground %p, expected %p\n", GetForegroundWindow(), taken_window );
+    ok( GetActiveWindow() == first, "got active %p, expected %p\n", GetActiveWindow(), first );
+    SetEvent( back_event );
+    for (i = 0; i < 100 && GetForegroundWindow() != first; i++) Sleep( 20 );   /* handles no messages */
+    ok( GetForegroundWindow() == first, "got foreground %p, expected %p\n", GetForegroundWindow(), first );
+    flush_events( TRUE );
+    shellhook_pump();
+    ok( GetActiveWindow() == first, "got active %p, expected %p\n", GetActiveWindow(), first );
+    /* the other window is told too, it was in front */
+    for (i = 0, count = 0; i < shellhook_count; i++)
+        if (shellhook_log[i] == HSHELL_RUDEAPPACTIVATED && (HWND)shellhook_lp[i] == first) count++;
+    ok( count == 1, "taken and given back: told %u times\n", count );
+    shellhook_count = 0;
+    SetEvent( back_event );
+    ret = WaitForSingleObject( thread, 10000 );
+    ok( !ret, "the other thread did not end\n" );
+    CloseHandle( thread );
+    CloseHandle( taken_event );
+    CloseHandle( taken_done );
+    CloseHandle( back_event );
+    DestroyWindow( first );
+    DestroyWindow( second );
+    flush_events( TRUE );
+}
+
+static void test_activation_raise( char **argv )
+{
+    PROCESS_INFORMATION info;
+    STARTUPINFOA startup = { sizeof(startup) };
+    HWND main, main2, hwnd;
+    WNDCLASSA cls = {0};
+    HANDLE thread, event;
+    char cmd[MAX_PATH];
+    unsigned int i;
+
+    register_raise_class();
+    cls.lpfnWndProc = shellhook_proc;
+    cls.hInstance = GetModuleHandleA( NULL );
+    cls.lpszClassName = "ActivationRaiseHook";
+    RegisterClassA( &cls );
+    shellhook_msg = RegisterWindowMessageA( "SHELLHOOK" );
+    raise_hook = CreateWindowA( "ActivationRaiseHook", "hook", WS_POPUP, 0, 0, 10, 10, 0, 0, cls.hInstance, NULL );
+    if (!RegisterShellHookWindow( raise_hook ))
+    {
+        win_skip( "RegisterShellHookWindow failed, error %lu\n", GetLastError() );
+        DestroyWindow( raise_hook );
+        raise_hook = 0;
+    }
+    main = create_raise_window( "raise main", 100 );
+
+    /* the same thread */
+    main2 = create_raise_window( "raise main 2", 200 );
+    SetForegroundWindow( main );
+    SetWindowPos( main, HWND_TOP, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE );
+    flush_events( TRUE );
+    ok( is_above( main, main2 ), "the foreground window is not on top at the start\n" );
+    SetForegroundWindow( main2 );
+    flush_events( TRUE );
+    ok( is_above( main2, main ), "the window was not raised by SetForegroundWindow\n" );
+    SetActiveWindow( main );
+    todo_wine ok( is_above( main, main2 ), "the window was not raised by SetActiveWindow in the foreground thread\n" );
+    DestroyWindow( main2 );
+
+    event = CreateEventA( NULL, FALSE, FALSE, NULL );
+    thread = CreateThread( NULL, 0, raise_thread_proc, event, 0, NULL );
+    WaitForSingleObject( event, 5000 );
+    hwnd = FindWindowA( "ActivationRaise", "raise thread" );
+    ok( hwnd != 0, "no window of the thread\n" );
+    check_activation_raise( main, hwnd, "thread" );
+    PostMessageA( hwnd, WM_CLOSE, 0, 0 );
+    WaitForSingleObject( thread, 5000 );
+    CloseHandle( thread );
+    CloseHandle( event );
+
+    sprintf( cmd, "\"%s\" win activation_raise_child", argv[0] );
+    ok( CreateProcessA( NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &info ), "CreateProcess failed\n" );
+    for (i = 0, hwnd = 0; i < 100 && !hwnd; i++)
+    {
+        flush_events( FALSE );
+        Sleep( 100 );
+        hwnd = FindWindowA( "ActivationRaise", "raise process" );
+    }
+    ok( hwnd != 0, "no window of the other process\n" );
+    if (hwnd)
+    {
+        Sleep( 200 );
+        check_activation_raise( main, hwnd, "process" );
+        PostMessageA( hwnd, WM_CLOSE, 0, 0 );
+    }
+    wait_child_process( &info );
+    CloseHandle( info.hProcess );
+    CloseHandle( info.hThread );
+
+    /* the counts and the order are Wine's own */
+    if (raise_hook && winetest_platform_is_wine) test_activation_in_handler( main );
+    DestroyWindow( main );
+    if (raise_hook)
+    {
+        DeregisterShellHookWindow( raise_hook );
+        DestroyWindow( raise_hook );
+    }
+    UnregisterClassA( "ActivationRaiseHook", GetModuleHandleA( NULL ) );
+    UnregisterClassA( "ActivationRaise", GetModuleHandleA( NULL ) );
+}
+
 START_TEST(win)
 {
     char **argv;
@@ -15224,9 +16172,27 @@ START_TEST(win)
         }
     }
 
+    if (argc == 3 && !strcmp(argv[2], "activation_raise_child"))
+    {
+        test_activation_raise_child();
+        return;
+    }
+
+    if (argc == 3 && !strcmp(argv[2], "shellhook_child"))
+    {
+        test_shell_hook_child();
+        return;
+    }
+
     if (argc == 3 && !strcmp(argv[2], "winproc_limit"))
     {
         test_winproc_limit();
+        return;
+    }
+
+    if (argc == 4 && !strcmp( argv[2], "ended_process" ))
+    {
+        ended_process_proc( atoi( argv[3] ));
         return;
     }
 
@@ -15385,6 +16351,7 @@ START_TEST(win)
     test_ReleaseCapture();
     test_SetProcessLaunchForegroundPolicy();
     test_startupinfo_showwindow(argv);
+    test_ended_process(argv[0]);
     test_cascade_windows();
     test_tile_windows();
     test_GW_ENABLEDPOPUP();
@@ -15404,4 +16371,6 @@ START_TEST(win)
 
     test_shell_window();
     test_shell_tray();
+    test_shell_hook_notifications();
+    test_activation_raise( argv );
 }

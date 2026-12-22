@@ -918,11 +918,151 @@ failed:
     return NULL;
 }
 
+/* internal reason, not used in requests: the windows of a thread are destroyed by the server */
+#define NEXT_WINDOW_THREAD_END  (~0u)
+
+/* check if a window can be activated when another one goes away */
+static bool can_activate_window( const struct window *win, const struct thread *thread, unsigned int reason )
+{
+    if (!win->thread) return false;
+    if (reason == NEXT_WINDOW_THREAD_END)
+    {
+        if (win->thread == thread) return false;
+        if (win->thread->process == thread->process && thread->process->is_terminating) return false;
+    }
+    return is_visible( win ) && !is_child( win ) && !is_minimized( win ) && !is_disabled( win );
+}
+
+/* rank of a window among those that can be activated, the lowest first. Measured on Windows 10: a window with WS_EX_NOACTIVATE is
+ * taken like any other, and so is the tool window of another program, but not after a minimize. The program's own tool window comes
+ * after all others, and when a window is only hidden or minimized the taskbar comes before it. */
+static unsigned int get_activation_rank( const struct window *win, const struct thread *thread, unsigned int reason )
+{
+    const struct window *shell = win->desktop->shell_window;
+
+    if (!(win->shared->info.style.ex & WS_EX_TOOLWINDOW)) return 0;
+    if (shell && shell->thread && win->thread->process == shell->thread->process) return 2;  /* taskbar and desktop */
+    if (win->thread->process == thread->process)
+        return (reason == NEXT_WINDOW_HIDE || reason == NEXT_WINDOW_MINIMIZE) ? 3 : 1;
+    return reason == NEXT_WINDOW_MINIMIZE ? 3 : 0;
+}
+#define MAX_ACTIVATION_RANK 3
+
+/* check if a window is in the owner chain of another one */
+static bool is_owned_by( const struct window *win, const struct window *owner )
+{
+    while ((win = get_user_object( win->owner, NTUSER_OBJ_WINDOW ))) if (win == owner) return true;
+    return false;
+}
+
+/* find the window to activate when the active window goes away: the owner of a popup, the windows below in the z-order, then those
+ * from the top. After a minimize the search starts at the top and leaves out what the window owns. The windows of the higher ranks
+ * are always taken from the top, so that the taskbar comes before the desktop. The window is NULL when it is gone already. */
+static user_handle_t find_window_to_activate( struct window *active, struct window *parent, const struct thread *thread,
+                                              unsigned int reason )
+{
+    struct window *owner, *win;
+    unsigned int rank;
+
+    if (active && reason != NEXT_WINDOW_MINIMIZE)
+    {
+        if ((active->shared->info.style.ws & WS_POPUP) && (owner = get_user_object( active->owner, NTUSER_OBJ_WINDOW )))
+        {
+            while (!is_toplevel( owner )) owner = owner->parent;
+            if (!is_desktop_window( owner ) && can_activate_window( owner, thread, reason )) return owner->handle;
+        }
+        for (win = active->is_linked && active->parent == parent ? get_next_window( active ) : NULL; win; win = get_next_window( win ))
+            if (can_activate_window( win, thread, reason ) && !get_activation_rank( win, thread, reason )) return win->handle;
+    }
+
+    for (rank = 0; rank <= MAX_ACTIVATION_RANK; rank++)
+    {
+        for (win = get_first_child( parent ); win; win = get_next_window( win ))
+        {
+            if (win == active || !can_activate_window( win, thread, reason )) continue;
+            if (get_activation_rank( win, thread, reason ) != rank) continue;
+            if (active && reason == NEXT_WINDOW_MINIMIZE && is_owned_by( win, active )) continue;
+            return win->handle;
+        }
+    }
+    return 0;
+}
+
+/* post a message to the shell hook window of a desktop, as notify_shell_hook() in win32u */
+static void post_shell_hook( struct desktop *desktop, const struct thread *thread, unsigned int code, user_handle_t handle )
+{
+    static const WCHAR shellhookW[] = {'S','H','E','L','L','H','O','O','K'};
+    static const struct unicode_str name = { shellhookW, sizeof(shellhookW) };
+    struct atom_table *table = get_user_atom_table();
+    struct window *target = desktop->taskman_window;
+    struct msg_queue *queue;
+    atom_t atom;
+
+    if (!target || !target->thread || target->thread == thread || target->thread->process->is_terminating) return;
+    if (!table || !(queue = target->thread->queue)) return;
+    if (!(atom = find_atom( table, name )))
+    {
+        clear_error();
+        return;
+    }
+    /* the message can wake a thread that was killed and is cleaned up at once, with its queue */
+    grab_object( queue );
+    post_message( target->handle, atom, code, (int)handle );  /* sign-extended, as wine_server_ptr_handle() does */
+    release_object( queue );
+}
+
+/* whether a window covers a whole monitor. Its rectangle is in its own DPI, the monitor's in the DPI of the monitor. For another
+ * DPI win32u scales a monitor around (0,0), or leaves its top left where it is when it would overlap another monitor
+ * (monitor_virt_shift there): either place counts, as one notice too many does no harm. */
+static bool covers_monitor( struct window *win )
+{
+    const struct winstation *winstation = win->desktop->winstation;
+    const struct rectangle *rect = &win->window_rect;
+    const struct monitor_info *monitor, *end;
+    unsigned int dpi = get_window_dpi( win );
+
+    for (monitor = winstation->monitors, end = monitor + winstation->monitor_count; monitor < end; monitor++)
+    {
+        struct rectangle area = monitor->virt;
+
+        if (monitor->flags & (MONITOR_FLAG_CLONE | MONITOR_FLAG_INACTIVE)) continue;
+        if (dpi && monitor->dpi) scale_dpi_rect( &area, monitor->dpi, dpi );
+        if (rect->left <= area.left && rect->top <= area.top && rect->right >= area.right && rect->bottom >= area.bottom) return true;
+        offset_rect( &area, monitor->virt.left - area.left, monitor->virt.top - area.top );
+        if (rect->left <= area.left && rect->top <= area.top && rect->right >= area.right && rect->bottom >= area.bottom) return true;
+    }
+    return false;
+}
+
+/* tell the shell hook window that a top-level window of an ended thread is gone. The thread cannot do it any more, and the shell's
+ * taskbar looks at the full-screen windows only when it is told. The conditions are those of shell_window_changed() in win32u. */
+static void notify_shell_window_destroyed( struct window *win, const struct thread *thread )
+{
+    unsigned int style = win->shared->info.style.ws, ex_style = win->shared->info.style.ex;
+    struct desktop *desktop = win->desktop;
+    user_handle_t handle = win->handle;
+    bool listed, fullscreen;
+
+    if (!is_visible( win )) return;
+    listed = (ex_style & WS_EX_APPWINDOW) || (!win->owner && !(ex_style & WS_EX_TOOLWINDOW));
+    fullscreen = !(style & WS_MINIMIZE) && (style & WS_CAPTION) != WS_CAPTION && covers_monitor( win );
+
+    if (listed) post_shell_hook( desktop, thread, 2 /* HSHELL_WINDOWDESTROYED */, handle );
+    if (fullscreen) post_shell_hook( desktop, thread, 54 /* HSHELL_FULLSCREENEXIT */, handle );
+}
+
 /* destroy all windows belonging to a given thread */
 void destroy_thread_windows( struct thread *thread )
 {
-    user_handle_t handle = 0;
+    user_handle_t handle = 0, next = 0;
+    struct desktop *desktop = NULL;
     struct window *win;
+
+    /* the thread cannot activate another window any more: if it has the foreground window, the server does it */
+    if ((win = get_user_object( get_thread_foreground_window( thread ), NTUSER_OBJ_WINDOW )) && win->thread == thread &&
+        !is_desktop_window( win ) && is_toplevel( win ) &&
+        (next = find_window_to_activate( win, win->parent, thread, NEXT_WINDOW_THREAD_END )))
+        desktop = (struct desktop *)grab_object( win->desktop );
 
     while ((win = next_user_handle( &handle, NTUSER_OBJ_WINDOW )))
     {
@@ -933,7 +1073,26 @@ void destroy_thread_windows( struct thread *thread )
             if (win == win->desktop->top_window) win->desktop->manager_died = 1;
             detach_window_thread( win );
         }
-        else free_window_handle( win );
+        else
+        {
+            if (is_toplevel( win ))
+            {
+                /* Windows sends these also when the process was terminated; the shell needs them for its taskbar */
+                if (is_visible( win )) post_window_event( win->desktop, thread, EVENT_OBJECT_HIDE, win->handle );
+                post_window_event( win->desktop, thread, EVENT_OBJECT_DESTROY, win->handle );
+                notify_shell_window_destroyed( win, thread );
+            }
+            free_window_handle( win );
+        }
+    }
+
+    if (desktop)
+    {
+        /* the chosen window may have gone meanwhile, when its process was killed too */
+        if (!get_user_object( next, NTUSER_OBJ_WINDOW ) && desktop->top_window)
+            next = find_window_to_activate( NULL, desktop->top_window, thread, NEXT_WINDOW_THREAD_END );
+        if (next) set_desktop_foreground_window( desktop, next );
+        release_object( desktop );
     }
 }
 
@@ -2785,6 +2944,24 @@ DECL_HANDLER(set_window_placement)
         shared->placement_flags = req->flags;
     }
     SHARED_WRITE_END;
+}
+
+
+/* find the window to activate when the active one goes away */
+DECL_HANDLER(get_next_active_window)
+{
+    struct window *top, *win = get_window( req->handle );
+
+    if (!win) return;
+    if (req->reason > NEXT_WINDOW_MINIMIZE)
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return;
+    }
+    /* a popup can be the active window inside another one after SetParent; the other one can be next then */
+    for (top = win; !is_toplevel( top ); top = top->parent) ;
+    if (is_desktop_window( top )) return;
+    reply->next = find_window_to_activate( win, top->parent, current, req->reason );
 }
 
 

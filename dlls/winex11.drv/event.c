@@ -881,7 +881,10 @@ static BOOL X11DRV_Expose( HWND hwnd, XEvent *xev )
         OffsetRect( &rect, data->rects.visible.left - data->rects.client.left,
                     data->rects.visible.top - data->rects.client.top );
 
-    if (event->window != root_window)
+    /* An exposed window is taken to be above the others, as a window manager may have raised it. In a virtual desktop Wine
+     * does the stacking, and an exposure says nothing: when the shell's compositor redirects a full-screen window again, X
+     * exposes all the windows below it, and they went above it in the Win32 z-order */
+    if (event->window != root_window && !is_virtual_desktop())
     {
         abs_rect = rect;
         OffsetRect( &abs_rect, data->rects.client.left, data->rects.client.top );
@@ -894,7 +897,7 @@ static BOOL X11DRV_Expose( HWND hwnd, XEvent *xev )
         }
         SERVER_END_REQ;
     }
-    else flags &= ~RDW_ALLCHILDREN;
+    if (event->window == root_window) flags &= ~RDW_ALLCHILDREN;
 
     release_win_data( data );
 

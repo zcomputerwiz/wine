@@ -42,10 +42,12 @@
  *     WH_HARDWARE	            Not supported in Win32
  *     WH_DEBUG	                    Not implemented
  *     WH_SHELL
- *       HSHELL_WINDOWCREATED       OK
- *       HSHELL_WINDOWDESTROYED     OK
+ *       HSHELL_WINDOWCREATED       OK (the WH_SHELL hook at the creation; the SHELLHOOK window, see
+ *                                  RegisterShellHookWindow, at the show of a window the taskbar lists)
+ *       HSHELL_WINDOWDESTROYED     OK (the SHELLHOOK window at the hide or the destroy after that show)
  *       HSHELL_ACTIVATESHELLWINDOW Not implemented
- *       HSHELL_WINDOWACTIVATED     Not implemented
+ *       HSHELL_WINDOWACTIVATED     Not posted (Windows 10 posts HSHELL_RUDEAPPACTIVATED only, SHELLHOOK window)
+ *       HSHELL_RUDEAPPACTIVATED    SHELLHOOK window only, on every activation (window 0 for a tool window the taskbar does not list)
  *       HSHELL_GETMINRECT          Not implemented
  *       HSHELL_REDRAW              Not implemented
  *       HSHELL_TASKMAN             Not implemented
