@@ -341,8 +341,8 @@ static ULONG get_env_size( const RTL_USER_PROCESS_PARAMETERS *params, char **win
  * file under /var/log/wineexplorer/ (root's, and session 0's services/ folder) is taken from it, with no ".."
  * component, so a caller cannot make another account create or append to a file of its choosing. A WINEDEBUGLOG
  * in the user's own Unix environment is not affected. Matched case-sensitively, as the Unix variable: a variant
- * spelling is ignored. *PRESENT tells whether the block names one at all: a block without one (an elevated
- * process's, which gets the administrator's default block, B260) means no log, not the creator's inherited one. */
+ * spelling is ignored. *PRESENT tells whether the block names one at all: a block without one (a session
+ * 0 service starting a process with an account's default block) means no log, not the creator's inherited one. */
 static char *get_debug_log_var( const RTL_USER_PROCESS_PARAMETERS *params, BOOL *present )
 {
     static const WCHAR WINEDEBUGLOG[] = {'W','I','N','E','D','E','B','U','G','L','O','G','=',0};
