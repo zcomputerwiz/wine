@@ -1007,26 +1007,45 @@ static void post_shell_hook( struct desktop *desktop, const struct thread *threa
     }
     /* the message can wake a thread that was killed and is cleaned up at once, with its queue */
     grab_object( queue );
-    post_message( target->handle, atom, code, handle );
+    post_message( target->handle, atom, code, (int)handle );  /* sign-extended, as wine_server_ptr_handle() does */
     release_object( queue );
+}
+
+/* whether a window covers a whole monitor. Its rectangle is in its own DPI, the monitor's in the DPI of the monitor. For another
+ * DPI win32u scales a monitor around (0,0), or leaves its top left where it is when it would overlap another monitor
+ * (monitor_virt_shift there): either place counts, as one notice too many does no harm. */
+static bool covers_monitor( struct window *win )
+{
+    const struct winstation *winstation = win->desktop->winstation;
+    const struct rectangle *rect = &win->window_rect;
+    const struct monitor_info *monitor, *end;
+    unsigned int dpi = get_window_dpi( win );
+
+    for (monitor = winstation->monitors, end = monitor + winstation->monitor_count; monitor < end; monitor++)
+    {
+        struct rectangle area = monitor->virt;
+
+        if (monitor->flags & (MONITOR_FLAG_CLONE | MONITOR_FLAG_INACTIVE)) continue;
+        if (dpi && monitor->dpi) scale_dpi_rect( &area, monitor->dpi, dpi );
+        if (rect->left <= area.left && rect->top <= area.top && rect->right >= area.right && rect->bottom >= area.bottom) return true;
+        offset_rect( &area, monitor->virt.left - area.left, monitor->virt.top - area.top );
+        if (rect->left <= area.left && rect->top <= area.top && rect->right >= area.right && rect->bottom >= area.bottom) return true;
+    }
+    return false;
 }
 
 /* tell the shell hook window that a top-level window of an ended thread is gone. The thread cannot do it any more, and the shell's
  * taskbar looks at the full-screen windows only when it is told. The conditions are those of shell_window_changed() in win32u. */
-static void notify_shell_window_destroyed( const struct window *win, const struct thread *thread )
+static void notify_shell_window_destroyed( struct window *win, const struct thread *thread )
 {
     unsigned int style = win->shared->info.style.ws, ex_style = win->shared->info.style.ex;
     struct desktop *desktop = win->desktop;
     user_handle_t handle = win->handle;
-    struct monitor_info *monitor;
     bool listed, fullscreen;
 
     if (!is_visible( win )) return;
     listed = (ex_style & WS_EX_APPWINDOW) || (!win->owner && !(ex_style & WS_EX_TOOLWINDOW));
-    fullscreen = !(style & WS_MINIMIZE) && (style & WS_CAPTION) != WS_CAPTION &&
-                 (monitor = get_monitor_from_rect( desktop->winstation, &win->window_rect, false )) &&
-                 win->window_rect.left <= monitor->virt.left && win->window_rect.top <= monitor->virt.top &&
-                 win->window_rect.right >= monitor->virt.right && win->window_rect.bottom >= monitor->virt.bottom;
+    fullscreen = !(style & WS_MINIMIZE) && (style & WS_CAPTION) != WS_CAPTION && covers_monitor( win );
 
     if (listed) post_shell_hook( desktop, thread, 2 /* HSHELL_WINDOWDESTROYED */, handle );
     if (fullscreen) post_shell_hook( desktop, thread, 54 /* HSHELL_FULLSCREENEXIT */, handle );
