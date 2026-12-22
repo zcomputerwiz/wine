@@ -15589,6 +15589,7 @@ static void check_activation_raise( HWND main, HWND hwnd, const char *what )
     /* it comes to the front, with the thread's active window unchanged */
     SetForegroundWindow( hwnd );
     flush_events( TRUE );
+    SendMessageA( hwnd, WM_NULL, 0, 0 );  /* its thread has handled the activation, which raises it */
     ok( GetForegroundWindow() == hwnd, "%s: got foreground %p, expected %p\n", what, GetForegroundWindow(), hwnd );
     ok( is_above( hwnd, main ), "%s: a window already active was not raised when it came to the foreground\n", what );
     check_activated( hwnd, 1, what, "brought to the front" );
