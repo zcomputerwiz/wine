@@ -43,25 +43,12 @@
 #define WIN32_NO_STATUS
 #include "windef.h"
 #include "winbase.h"
-#include "winreg.h"
 #include "wincrypt.h"
 #include "winternl.h"
 #include "bcrypt.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(crypt);
-
-#define CRYPT32_PROTECTDATA_PROV      PROV_RSA_FULL
-#define CRYPT32_PROTECTDATA_HASH_CALG CALG_SHA1
-#define CRYPT32_PROTECTDATA_HASH_LEN  160
-#define CRYPT32_PROTECTDATA_KEY_CALG  CALG_3DES
-#define CRYPT32_PROTECTDATA_KEY_LEN   168
-#define CRYPT32_PROTECTDATA_SALT_LEN  16
-
-static const BYTE crypt32_protectdata_secret[] = {
-    'I','\'','m',' ','h','u','n','t','i','n','g',' ',
-    'w','a','b','b','i','t','s',0
-};
 
 /*
  * The data format returned by the real Windows CryptProtectData seems
@@ -97,7 +84,7 @@ static const BYTE crypt32_protectdata_secret[] = {
 struct protect_data_t
 {
     DWORD       count0;
-    DATA_BLOB   info0;        /* using this to hold crypt_magic_str */
+    DATA_BLOB   info0;        /* using this to hold crypt_magic_v2 */
     DWORD       count1;
     DATA_BLOB   info1;
     DWORD       null0;
@@ -112,9 +99,6 @@ struct protect_data_t
     DATA_BLOB   cipher;
     DATA_BLOB   fingerprint;
 };
-
-/* this is used to check if an incoming structure was built by Wine */
-static const char crypt_magic_str[] = "Wine Crypt32 ok";
 
 /* debugging tool to print strings of hex chars */
 static const char *
@@ -509,54 +493,6 @@ BOOL unserialize(const DATA_BLOB *pSerial, struct protect_data_t *pInfo)
     return status;
 }
 
-/* perform sanity checks */
-static
-BOOL valid_protect_data(const struct protect_data_t *pInfo)
-{
-    BOOL status=TRUE;
-
-    TRACE("called\n");
-
-    if (pInfo->count0 != 0x0001)
-    {
-        ERR("count0 != 0x0001 !\n");
-        status=FALSE;
-    }
-    if (pInfo->count1 != 0x0001)
-    {
-        ERR("count0 != 0x0001 !\n");
-        status=FALSE;
-    }
-    if (pInfo->null0 != 0x0000)
-    {
-        ERR("null0 != 0x0000 !\n");
-        status=FALSE;
-    }
-    if (pInfo->null1 != 0x0000)
-    {
-        ERR("null1 != 0x0000 !\n");
-        status=FALSE;
-    }
-    /* since we have no idea what info0 is used for, and it seems
-     * rather constant, we can test for a Wine-specific magic string
-     * there to be reasonably sure we're using data created by the Wine
-     * implementation of CryptProtectData.
-     */
-    if (pInfo->info0.cbData!=strlen(crypt_magic_str)+1 ||
-        strcmp( (LPCSTR)pInfo->info0.pbData,crypt_magic_str) != 0)
-    {
-        ERR("info0 magic value not matched !\n");
-        status=FALSE;
-    }
-
-    if (!status)
-    {
-        ERR("unrecognized CryptProtectData block\n");
-    }
-
-    return status;
-}
-
 static
 void free_protect_data(struct protect_data_t * pInfo)
 {
@@ -589,129 +525,6 @@ BYTE *convert_str_to_blob(LPCSTR str, DATA_BLOB *blob)
     }
 
     return blob->pbData;
-}
-
-static
-BOOL convert_hash_to_blob(HCRYPTHASH hHash, DATA_BLOB * blob)
-{
-    DWORD dwSize;
-
-    TRACE("called\n");
-
-    if (!blob) return FALSE;
-
-    dwSize=sizeof(DWORD);
-    if (!CryptGetHashParam(hHash, HP_HASHSIZE, (BYTE*)&blob->cbData,
-                           &dwSize, 0))
-    {
-        ERR("failed to get hash size\n");
-        return FALSE;
-    }
-
-    if (!(blob->pbData=CryptMemAlloc(blob->cbData)))
-    {
-        ERR("failed to allocate blob memory\n");
-        return FALSE;
-    }
-
-    dwSize=blob->cbData;
-    if (!CryptGetHashParam(hHash, HP_HASHVAL, blob->pbData, &dwSize, 0))
-    {
-        ERR("failed to get hash value\n");
-        CryptMemFree(blob->pbData);
-        blob->pbData=NULL;
-        blob->cbData=0;
-        return FALSE;
-    }
-
-    return TRUE;
-}
-
-/* test that a given hash matches an exported-to-blob hash value */
-static
-BOOL hash_matches_blob(HCRYPTHASH hHash, const DATA_BLOB *two)
-{
-    BOOL rc = FALSE;
-    DATA_BLOB one;
-
-    if (!two || !two->pbData) return FALSE;
-
-    if (!convert_hash_to_blob(hHash,&one)) {
-        return FALSE;
-    }
-
-    if ( one.cbData == two->cbData &&
-         memcmp( one.pbData, two->pbData, one.cbData ) == 0 )
-    {
-        rc = TRUE;
-    }
-
-    CryptMemFree(one.pbData);
-    return rc;
-}
-
-/* create an encryption key from a given salt and optional entropy */
-static
-BOOL load_encryption_key(HCRYPTPROV hProv, DWORD key_len, const DATA_BLOB *salt,
-                         const DATA_BLOB *pOptionalEntropy, HCRYPTKEY *phKey)
-{
-    BOOL rc = TRUE;
-    HCRYPTHASH hSaltHash;
-    char * szUsername = NULL;
-    DWORD dwUsernameLen;
-    DWORD dwError;
-
-    /* create hash for salt */
-    if (!salt || !phKey ||
-        !CryptCreateHash(hProv,CRYPT32_PROTECTDATA_HASH_CALG,0,0,&hSaltHash))
-    {
-        ERR("CryptCreateHash\n");
-        return FALSE;
-    }
-
-    /* This should be the "logon credentials" instead of username */
-    dwError=GetLastError();
-    dwUsernameLen = 0;
-    if (!GetUserNameA(NULL, &dwUsernameLen) &&
-        GetLastError() == ERROR_INSUFFICIENT_BUFFER && dwUsernameLen &&
-        (szUsername = CryptMemAlloc(dwUsernameLen)))
-    {
-        szUsername[0]='\0';
-        GetUserNameA( szUsername, &dwUsernameLen );
-    }
-    SetLastError(dwError);
-
-    /* salt the hash with:
-     * - the user id
-     * - an "internal secret"
-     * - randomness (from the salt)
-     * - user-supplied entropy
-     */
-    if ((szUsername && !CryptHashData(hSaltHash,(LPBYTE)szUsername,dwUsernameLen,0)) ||
-        !CryptHashData(hSaltHash,crypt32_protectdata_secret,
-                                 sizeof(crypt32_protectdata_secret)-1,0) ||
-        !CryptHashData(hSaltHash,salt->pbData,salt->cbData,0) ||
-        (pOptionalEntropy && !CryptHashData(hSaltHash,
-                                            pOptionalEntropy->pbData,
-                                            pOptionalEntropy->cbData,0)))
-    {
-        ERR("CryptHashData\n");
-        rc = FALSE;
-    }
-
-    /* produce a symmetric key */
-    if (rc && !CryptDeriveKey(hProv,CRYPT32_PROTECTDATA_KEY_CALG,
-                              hSaltHash,key_len << 16 | CRYPT_EXPORTABLE,phKey))
-    {
-        ERR("CryptDeriveKey\n");
-        rc = FALSE;
-    }
-
-    /* clean up */
-    CryptDestroyHash(hSaltHash);
-    CryptMemFree(szUsername);
-
-    return rc;
 }
 
 /*
@@ -851,17 +664,6 @@ static BOOL v2_mac_equal( const BYTE *a, const BYTE *b )
 static BOOL is_v2( const struct protect_data_t *info )
 {
     return info->info0.cbData == sizeof(crypt_magic_v2) && !memcmp( info->info0.pbData, crypt_magic_v2, sizeof(crypt_magic_v2) );
-}
-
-/* 4.6: the old format can be forged by anyone; an administrator (or a later release) may stop reading it */
-static BOOL read_legacy_allowed(void)
-{
-    DWORD value = 1, size = sizeof(value);
-
-    if (RegGetValueW( HKEY_LOCAL_MACHINE, L"Software\\Wine\\Crypt32", L"ReadLegacyProtectedData",
-                      RRF_RT_REG_DWORD, NULL, &value, &size ))
-        value = 1;
-    return value != 0;
 }
 
 static BOOL protect_v2( const DATA_BLOB *in, LPCWSTR descr, const DATA_BLOB *entropy, DWORD flags, DATA_BLOB *out )
@@ -1131,12 +933,8 @@ BOOL WINAPI CryptUnprotectData(DATA_BLOB* pDataIn,
                                DWORD dwFlags,
                                DATA_BLOB* pDataOut)
 {
-    BOOL rc = FALSE, legacy = FALSE;
-
-    HCRYPTPROV hProv;
+    BOOL rc = FALSE;
     struct protect_data_t protect_data;
-    HCRYPTHASH hHash;
-    HCRYPTKEY hKey;
     DWORD dwLength;
 
     const char * announce_bad_opaque_data = "CryptUnprotectData received a DATA_BLOB that seems to have NOT been generated by Wine.  Please enable tracing ('export WINEDEBUG=crypt') to see details.";
@@ -1169,13 +967,21 @@ BOOL WINAPI CryptUnprotectData(DATA_BLOB* pDataIn,
         goto free_protect_data;  /* WineExplorer: the fields read before the failure (stock leaked them) */
     }
 
-    /* WineExplorer: the v2 format (DPAPI_SECRETS.md 4.4) */
-    if (is_v2(&protect_data))
+    /* WineExplorer: the v2 format only (DPAPI_SECRETS.md 4.4). Wine's old format ("Wine Crypt32 ok") was keyed by the
+     * user name and a constant, so anyone could forge such a blob: it is not read (4.6) */
+    if (!is_v2(&protect_data))
     {
-        if (!unprotect_v2(&protect_data, pOptionalEntropy, pDataOut))
-            goto free_protect_data;
-        dwLength = (lstrlenW(protect_data.szDataDescr)+1) * sizeof(WCHAR);
-        if (ppszDataDescr && !(*ppszDataDescr = LocalAlloc(LPTR,dwLength)))
+        SetLastError(ERROR_INVALID_DATA);
+        FIXME("%s\n",announce_bad_opaque_data);
+        goto free_protect_data;
+    }
+    if (!unprotect_v2(&protect_data, pOptionalEntropy, pDataOut)) goto free_protect_data;
+
+    /* Copy out the description */
+    dwLength = (lstrlenW(protect_data.szDataDescr)+1) * sizeof(WCHAR);
+    if (ppszDataDescr)
+    {
+        if (!(*ppszDataDescr = LocalAlloc(LPTR,dwLength)))
         {
             SecureZeroMemory(pDataOut->pbData, pDataOut->cbData);
             LocalFree(pDataOut->pbData);
@@ -1184,96 +990,10 @@ BOOL WINAPI CryptUnprotectData(DATA_BLOB* pDataIn,
             SetLastError(ERROR_NOT_ENOUGH_MEMORY);
             goto free_protect_data;
         }
-        if (ppszDataDescr) memcpy(*ppszDataDescr,protect_data.szDataDescr,dwLength);
-        rc = TRUE;
-        goto free_protect_data;
+        memcpy(*ppszDataDescr,protect_data.szDataDescr,dwLength);
     }
-
-    /* perform basic validation on the resulting structure */
-    if (!valid_protect_data(&protect_data))
-    {
-        SetLastError(ERROR_INVALID_DATA);
-        FIXME("%s\n",announce_bad_opaque_data);
-        goto free_protect_data;
-    }
-
-    /* the old format (4.6): keyed by the user name only, so anyone can forge it; read while allowed */
-    if (!read_legacy_allowed())
-    {
-        WARN("an old-format blob was refused (ReadLegacyProtectedData is 0)\n");
-        SetLastError(ERROR_INVALID_DATA);
-        goto free_protect_data;
-    }
-
-    /* get a crypt context */
-    if (!CryptAcquireContextW(&hProv,NULL,MS_ENHANCED_PROV_W,CRYPT32_PROTECTDATA_PROV,CRYPT_VERIFYCONTEXT))
-    {
-        ERR("CryptAcquireContextW failed\n");
-        goto free_protect_data;
-    }
-
-    /* load key */
-    if (!load_encryption_key(hProv,protect_data.cipher_key_len,&protect_data.salt,pOptionalEntropy,&hKey))
-    {
-        goto free_context;
-    }
-
-    /* create a hash for the decryption validation */
-    if (!CryptCreateHash(hProv,CRYPT32_PROTECTDATA_HASH_CALG,0,0,&hHash))
-    {
-        ERR("CryptCreateHash\n");
-        goto free_key;
-    }
-
-    /* prepare for plaintext */
-    pDataOut->cbData=protect_data.cipher.cbData;
-    if (!(pDataOut->pbData=LocalAlloc( LPTR, pDataOut->cbData)))
-    {
-        ERR("CryptMemAlloc\n");
-        goto free_hash;
-    }
-    memcpy(pDataOut->pbData,protect_data.cipher.pbData,protect_data.cipher.cbData);
-
-    /* decrypt! */
-    if (!CryptDecrypt(hKey, hHash, TRUE, 0, pDataOut->pbData,
-                      &pDataOut->cbData) ||
-        /* check the hash fingerprint */
-        pDataOut->cbData > protect_data.cipher.cbData ||
-        !hash_matches_blob(hHash, &protect_data.fingerprint))
-    {
-        SetLastError(ERROR_INVALID_DATA);
-
-        LocalFree( pDataOut->pbData );
-        pDataOut->pbData = NULL;
-        pDataOut->cbData = 0;
-
-        goto free_hash;
-    }
-
-    /* Copy out the description */
-    dwLength = (lstrlenW(protect_data.szDataDescr)+1) * sizeof(WCHAR);
-    if (ppszDataDescr)
-    {
-        if (!(*ppszDataDescr = LocalAlloc(LPTR,dwLength)))
-        {
-            ERR("LocalAlloc (ppszDataDescr)\n");
-            goto free_hash;
-        }
-        else {
-            memcpy(*ppszDataDescr,protect_data.szDataDescr,dwLength);
-        }
-    }
-
-    /* success! */
     rc = TRUE;
-    legacy = TRUE;
 
-free_hash:
-    CryptDestroyHash(hHash);
-free_key:
-    CryptDestroyKey(hKey);
-free_context:
-    CryptReleaseContext(hProv,0);
 free_protect_data:
     free_protect_data(&protect_data);
 finished:
@@ -1285,13 +1005,6 @@ finished:
 
     if (rc) {
         SetLastError(ERROR_SUCCESS);
-        if (legacy)
-        {
-            static BOOL warned;
-            if (!warned++) WARN("old-format CryptProtectData blobs are read; saving them again protects them\n");
-            if (dwFlags & CRYPTPROTECT_VERIFY_PROTECTION) SetLastError(CRYPT_I_NEW_PROTECTION_REQUIRED);
-        }
-
         if (ppszDataDescr)
         {
             TRACE("szDataDescr: %s\n",debugstr_w(*ppszDataDescr));

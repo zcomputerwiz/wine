@@ -384,6 +384,103 @@ static void test_impersonation_level(void)
     LocalFree(blob.pbData);
 }
 
+static void put_data(DATA_BLOB *blob, const void *data, DWORD size)
+{
+    memcpy(blob->pbData + blob->cbData, data, size);
+    blob->cbData += size;
+}
+
+static void put_dword(DATA_BLOB *blob, DWORD value)
+{
+    put_data(blob, &value, sizeof(value));
+}
+
+/* Wine's old format was keyed by the user name and a constant only, so anyone could make such a blob: it is made here
+ * exactly as an old Wine did, and must not open (DPAPI_SECRETS.md 4.6) */
+static void test_old_wine_format(void)
+{
+    static const char magic[16] = "Wine Crypt32 ok", constant[] = "I'm hunting wabbits", text[] = "old format";
+    static const WCHAR descr[] = L"old";
+    static const BYTE zero[16];
+    BYTE buffer[512], salt[16], hash[20], data[32];
+    DATA_BLOB plain, blob, out;
+    HCRYPTPROV prov;
+    HCRYPTHASH key_hash, text_hash;
+    HCRYPTKEY hkey;
+    char user[256];
+    DWORD size, data_len, i;
+    BOOL ret;
+
+    plain.pbData = (BYTE *)text;
+    plain.cbData = sizeof(text);
+    ret = CryptProtectData(&plain, NULL, NULL, NULL, NULL, 0, &blob);
+    ok(ret, "CryptProtectData failed, error %lu\n", GetLastError());
+    if (!ret) return;
+    ret = is_wine_v2(&blob);
+    LocalFree(blob.pbData);
+    if (!ret)
+    {
+        skip("not Wine's blobs\n");
+        return;
+    }
+
+    for (i = 0; i < sizeof(salt); i++) salt[i] = i;
+    size = sizeof(user);
+    ret = GetUserNameA(user, &size);
+    ok(ret, "GetUserNameA failed, error %lu\n", GetLastError());
+    ret = CryptAcquireContextW(&prov, NULL, MS_ENHANCED_PROV_W, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT);
+    ok(ret, "CryptAcquireContextW failed, error %lu\n", GetLastError());
+    if (!ret) return;
+    ret = CryptCreateHash(prov, CALG_SHA1, 0, 0, &key_hash) &&
+          CryptHashData(key_hash, (BYTE *)user, size, 0) &&
+          CryptHashData(key_hash, (const BYTE *)constant, sizeof(constant) - 1, 0) &&
+          CryptHashData(key_hash, salt, sizeof(salt), 0) &&
+          CryptDeriveKey(prov, CALG_3DES, key_hash, 168 << 16 | CRYPT_EXPORTABLE, &hkey) &&
+          CryptCreateHash(prov, CALG_SHA1, 0, 0, &text_hash);
+    ok(ret, "making the old key failed, error %lu\n", GetLastError());
+    memcpy(data, text, sizeof(text));
+    data_len = sizeof(text);
+    ret = CryptEncrypt(hkey, text_hash, TRUE, 0, data, &data_len, sizeof(data));
+    ok(ret, "CryptEncrypt failed, error %lu\n", GetLastError());
+    size = sizeof(hash);
+    ret = CryptGetHashParam(text_hash, HP_HASHVAL, hash, &size, 0);
+    ok(ret, "CryptGetHashParam failed, error %lu\n", GetLastError());
+    CryptDestroyHash(text_hash);
+    CryptDestroyKey(hkey);
+    CryptDestroyHash(key_hash);
+    CryptReleaseContext(prov, 0);
+
+    blob.pbData = buffer;
+    blob.cbData = 0;
+    put_dword(&blob, 1);
+    put_data(&blob, magic, sizeof(magic));
+    put_dword(&blob, 1);
+    put_data(&blob, zero, sizeof(zero));
+    put_dword(&blob, 0);
+    put_dword(&blob, sizeof(descr));
+    put_data(&blob, descr, sizeof(descr));
+    put_dword(&blob, CALG_3DES);
+    put_dword(&blob, 168);
+    put_dword(&blob, sizeof(zero));
+    put_data(&blob, zero, sizeof(zero));
+    put_dword(&blob, 0);
+    put_dword(&blob, CALG_SHA1);
+    put_dword(&blob, 160);
+    put_dword(&blob, sizeof(salt));
+    put_data(&blob, salt, sizeof(salt));
+    put_dword(&blob, data_len);
+    put_data(&blob, data, data_len);
+    put_dword(&blob, sizeof(hash));
+    put_data(&blob, hash, sizeof(hash));
+
+    SetLastError(0xdeadbeef);
+    out.pbData = NULL;
+    ret = CryptUnprotectData(&blob, NULL, NULL, NULL, NULL, 0, &out);
+    ok(!ret, "an old-format blob was opened\n");
+    ok(GetLastError() == ERROR_INVALID_DATA, "old format: error %lu\n", GetLastError());
+    if (ret) LocalFree(out.pbData);
+}
+
 START_TEST(protectdata)
 {
     protected = FALSE;
@@ -393,6 +490,7 @@ START_TEST(protectdata)
     test_simpleroundtrip("hello");
     test_scopes_and_changes();
     test_impersonation_level();
+    test_old_wine_format();
 
     /* deinit globals here */
     if (cipher.pbData) LocalFree(cipher.pbData);
