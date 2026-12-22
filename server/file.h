@@ -172,6 +172,7 @@ extern mode_t sd_system_group_mode( const struct security_descriptor *sd, gid_t 
 struct stat;
 extern int sysrun_fchmod( int fd, mode_t mode );
 extern void sd_set_inherited_users( int unix_fd, const struct security_descriptor *sd );
+extern mode_t sd_machine_folder_bits( const struct security_descriptor *sd, mode_t mode );
 /* WineExplorer B300 (docs/OWNER_RIGHTS_FILES.md): a file opened for its owner's rights only */
 extern const char *path_fd_name( int fd, char name[32] );
 extern int path_fd_is_safe( int fd, const struct stat *st );

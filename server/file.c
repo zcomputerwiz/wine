@@ -254,7 +254,7 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
         const struct sid *owner = sd ? sd_get_owner( sd ) : NULL;
         size_t end = strlen( name );
         char *slash = NULL, saved = 0;
-        int dir_fd = root ? get_unix_fd( root ) : AT_FDCWD;
+        int dir_fd = root ? get_unix_fd( root ) : AT_FDCWD, raised;
         struct stat st_dir;
 
         while (end > 1 && name[end - 1] == '/') end--;  /* "dir/" names dir, whose parent is wanted */
@@ -276,15 +276,17 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
             /* ponytail: the parent is looked up apart from the create; one who can swap a component of the creator's
              * path in between controls where the file goes anyway (a create in place would need open_fd's help) */
             if (slash) { saved = slash[1]; slash[1] = 0; }
+            raised = sysrun_raise_for_current();  /* the user may not search a folder that an elevated program locked */
             if (fstatat( dir_fd, slash ? name : ".", &st_dir, 0 )) st_dir.st_mode = 0;  /* open_fd reports it */
-            else if (!sd)
+            sysrun_drop( raised );
+            if (!sd)
                 /* BXSRV-25 (Q1), BWO-2: C:\ProgramData and the folders made there without a descriptor of their own. On
                  * Windows they inherit an entry that lets every user add files and folders, which only their maker or an
                  * administrator removes: a sticky folder that everybody may write, as setup makes ProgramData. A folder that
                  * a user's program makes stays as it is: in a sticky one an elevated program could not remove other
-                 * users' files, since the folder is the user's. */
+                 * users' files, since the folder is the user's. The setgid bit: sd_machine_folder_bits. */
                 open_folder = sysrun_is_machine_folder( &st_dir ) &&
-                              (st_dir.st_mode & (S_ISVTX | S_IWOTH)) == (S_ISVTX | S_IWOTH);
+                              (st_dir.st_mode & (S_ISVTX | S_ISGID | S_IWOTH)) == (S_ISVTX | S_IWOTH);
             else if ((in_machine = sysrun_is_machine_folder( &st_dir )) || (st_dir.st_mode & S_ISGID))
             {
                 mode = sd_system_group_mode( sd, st_dir.st_gid, mode );
@@ -317,10 +319,15 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
     if ((open_folder || (sd && sysrun_machine_root())) && disposition != FILE_OPEN && disposition != FILE_OVERWRITE)
     {
         struct stat st_old;
-        int dir_fd = root ? get_unix_fd( root ) : AT_FDCWD;
+        int dir_fd = root ? get_unix_fd( root ) : AT_FDCWD, raised;
 
         if (dir_fd == -1) clear_error();
-        else is_new = fstatat( dir_fd, name, &st_old, AT_SYMLINK_NOFOLLOW ) == -1 && errno == ENOENT;
+        else
+        {
+            raised = sysrun_raise_for_current();
+            is_new = fstatat( dir_fd, name, &st_old, AT_SYMLINK_NOFOLLOW ) == -1 && errno == ENOENT;
+            sysrun_drop( raised );
+        }
     }
     wanted = mode;
     fd = open_fd( root, name, nt_name, &mode, access, sharing, disposition, options );
@@ -339,8 +346,11 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
         }
         else if (sysrun_owns_for_current( &st_new ) || (in_machine && st_new.st_uid == getuid()))
         {
-            if ((wanted & ~st_new.st_mode & 0777) && !sysrun_fchmod( unix_fd, (st_new.st_mode & 07000) | (wanted & 0777) ) &&
-                !fstat( unix_fd, &st_new )) mode = st_new.st_mode;
+            mode_t bits = st_new.st_mode & 07000;
+
+            if (S_ISDIR( st_new.st_mode ) && sysrun_owns_for_current( &st_new )) bits = sd_machine_folder_bits( sd, wanted );
+            if (((wanted & ~st_new.st_mode & 0777) || bits != (st_new.st_mode & 07000)) &&
+                !sysrun_fchmod( unix_fd, bits | (wanted & 0777) ) && !fstat( unix_fd, &st_new )) mode = st_new.st_mode;
             sd_set_inherited_users( unix_fd, sd );
         }
     }
@@ -589,6 +599,43 @@ static int is_users_sid( const struct sid *sid )
 
     return equal_sid( sid, &builtin_users_sid ) || equal_sid( sid, &world_sid ) ||
            equal_sid( sid, &authenticated_users ) || equal_sid( sid, &interactive );
+}
+
+/* WineExplorer BXSRV-25: the sticky and setgid bits of a folder of admins_user's that has this descriptor; mode is what
+ * sd_system_group_mode made of it. Linux' write bit on a folder also allows to remove and rename everything in it. On
+ * Windows that takes FILE_DELETE_CHILD on the folder or DELETE on the entry, and an installer often lets Users only add
+ * (ProgramData's own entry for them does): such a folder is sticky, so that nobody replaces another's file.
+ * A sticky folder without the setgid bit says that folders made in it without a descriptor are open to Users too
+ * (create_file); that is so when the entry is inherited by folders. */
+mode_t sd_machine_folder_bits( const struct security_descriptor *sd, mode_t mode )
+{
+    const unsigned int add = FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY;
+    unsigned int i, access, folder = 0, folder_denied = 0, files = 0, files_denied = 0, folders = 0, folders_denied = 0;
+    const struct acl *dacl;
+    const struct ace *ace;
+    int present;
+
+    if (!(mode & S_IWOTH)) return S_ISGID;
+    if (!(dacl = sd_get_dacl( sd, &present )) || !present) return S_ISGID;  /* no DACL: full access */
+    for (i = 0, ace = ace_first( dacl ); i < dacl->count; i++, ace = ace_next( ace ))
+    {
+        if (!is_users_sid( (const struct sid *)(ace + 1) )) continue;
+        access = map_access( ace->mask, &file_type.mapping );
+        if (ace->type == ACCESS_DENIED_ACE_TYPE)
+        {
+            if (!(ace->flags & INHERIT_ONLY_ACE)) folder_denied |= access;
+            if (ace->flags & OBJECT_INHERIT_ACE) files_denied |= access;
+            if (ace->flags & CONTAINER_INHERIT_ACE) folders_denied |= access;
+        }
+        else if (ace->type == ACCESS_ALLOWED_ACE_TYPE)
+        {
+            if (!(ace->flags & INHERIT_ONLY_ACE)) folder |= access & ~folder_denied;
+            if (ace->flags & OBJECT_INHERIT_ACE) files |= access & ~files_denied;
+            if (ace->flags & CONTAINER_INHERIT_ACE) folders |= access & ~folders_denied;
+        }
+    }
+    if ((folder & FILE_DELETE_CHILD) || (files & DELETE)) return S_ISGID;
+    return S_ISVTX | ((folders & add) ? 0 : S_ISGID);
 }
 
 /* WineExplorer BXSRV-25: a folder of the machine root got a descriptor with ACEs for what is made in it later. Files and

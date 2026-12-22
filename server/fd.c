@@ -2703,6 +2703,7 @@ static void set_reparse_point( struct fd *fd, struct async *async )
     char *reparse_name;
     struct stat st;
     size_t len;
+    int raised, owner, ret;
 
     if (!fd->unix_name)
     {
@@ -2722,11 +2723,13 @@ static void set_reparse_point( struct fd *fd, struct async *async )
         return;
     }
 
-    if (xattr_fset( fd->unix_fd, XATTR_REPARSE, get_req_data(), get_req_data_size() ) < 0)
-    {
-        file_set_error();
-        return;
-    }
+    /* WineExplorer BXSRV-25: for an extended attribute the kernel asks for write access to the file, not to the descriptor */
+    raised = sysrun_raise_for_current();
+    owner = sysrun_owner_raise( &st );
+    if ((ret = xattr_fset( fd->unix_fd, XATTR_REPARSE, get_req_data(), get_req_data_size() )) < 0) file_set_error();
+    sysrun_owner_drop( owner );
+    sysrun_drop( raised );
+    if (ret < 0) return;
 
     len = strlen( fd->unix_name );
     if (fd->unix_name[len - 1] != '?')
@@ -2795,7 +2798,9 @@ static void get_reparse_point( struct fd *fd, struct async *async )
 static void delete_reparse_point( struct fd *fd, struct async *async )
 {
     const REPARSE_DATA_BUFFER *data = get_req_data();
+    int raised, owner;
     char *base_name;
+    struct stat st;
     size_t len;
 
     if (!fd->unix_name)
@@ -2844,7 +2849,11 @@ static void delete_reparse_point( struct fd *fd, struct async *async )
     free( fd->unix_name );
     fd->closed->unix_name = fd->unix_name = base_name;
 
+    raised = sysrun_raise_for_current();
+    owner = !fstat( fd->unix_fd, &st ) && sysrun_owner_raise( &st );
     xattr_fremove( fd->unix_fd, XATTR_REPARSE );
+    sysrun_owner_drop( owner );
+    sysrun_drop( raised );
 }
 
 /* default get_file_info() routine */

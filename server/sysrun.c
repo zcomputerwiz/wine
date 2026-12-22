@@ -709,8 +709,8 @@ void sysrun_log_user_file( const struct stat *st, const char *name, int link )
     int dir, raised;
     size_t i;
 
-    if (!sysrun_active || !current || !sysrun_process_privileged( current->process ) || st->st_uid != user_uid ||
-        lines >= 200) return;
+    if (!sysrun_active || !current || !sysrun_process_privileged( current->process ) || lines >= 200 || !st->st_uid ||
+        st->st_uid == admins_uid || st->st_uid == session0_hive_owner()) return;
     raised = sysrun_raise();
     dir = open_machine_folder( name, leaf );
     sysrun_drop( raised );
@@ -719,8 +719,8 @@ void sysrun_log_user_file( const struct stat *st, const char *name, int link )
     lines++;
     for (i = 0; name[i] && i < sizeof(text) - 1; i++) text[i] = (unsigned char)name[i] < 32 || name[i] == 127 ? '?' : name[i];
     text[i] = 0;
-    fprintf( stderr, "wineserver: an elevated program %s a %s of the user's into the machine root, it stays the user's: %s\n",
-             link ? "linked" : "moved", S_ISDIR( st->st_mode ) ? "folder" : "file", text );
+    fprintf( stderr, "wineserver: an elevated program %s a %s of a user's (uid %u) into the machine root, it stays theirs: %s\n",
+             link ? "linked" : "moved", S_ISDIR( st->st_mode ) ? "folder" : "file", (unsigned int)st->st_uid, text );
 }
 
 /* A file that admins_user owns and that only its owner may open so (an elevated program locked it): opened again as its
@@ -815,25 +815,31 @@ int sysrun_open( const char *path, int flags, mode_t mode )
     return ret;
 }
 
+/* a rename or hard link between two folders of the machine root as admins_user, after EPERM with the system group: in a
+ * sticky folder only an entry's owner or the folder's may rename it, and fs.protected_hardlinks lets only its owner link a
+ * file that is read-only for the others */
+static int rename_or_link_as_owner( const char *old, const char *new, int is_link )
+{
+    char old_leaf[NAME_MAX + 1], new_leaf[NAME_MAX + 1];
+    int old_dir = open_machine_folder( old, old_leaf ), new_dir = open_machine_folder( new, new_leaf ), ret = -1, err = EPERM;
+
+    if (old_dir != -1 && new_dir != -1 && set_file_uid( admins_uid ))
+    {
+        ret = is_link ? linkat( old_dir, old_leaf, new_dir, new_leaf, 0 ) : renameat( old_dir, old_leaf, new_dir, new_leaf );
+        err = errno;
+        restore_file_uid();
+    }
+    if (old_dir != -1) close( old_dir );
+    if (new_dir != -1) close( new_dir );
+    errno = err;
+    return ret;
+}
+
 int sysrun_rename( const char *old, const char *new )
 {
     int raised = sysrun_raise_for_current(), ret = rename( old, new );
 
-    if (ret == -1 && raised && errno == EPERM)  /* a sticky folder, as in sysrun_remove_raised */
-    {
-        char old_leaf[NAME_MAX + 1], new_leaf[NAME_MAX + 1];
-        int old_dir = open_machine_folder( old, old_leaf ), new_dir = open_machine_folder( new, new_leaf ), err = EPERM;
-
-        if (old_dir != -1 && new_dir != -1 && set_file_uid( admins_uid ))
-        {
-            ret = renameat( old_dir, old_leaf, new_dir, new_leaf );
-            err = errno;
-            restore_file_uid();
-        }
-        if (old_dir != -1) close( old_dir );
-        if (new_dir != -1) close( new_dir );
-        errno = err;
-    }
+    if (ret == -1 && raised && errno == EPERM) ret = rename_or_link_as_owner( old, new, 0 );
     sysrun_drop( raised );
     return ret;
 }
@@ -841,6 +847,8 @@ int sysrun_rename( const char *old, const char *new )
 int sysrun_link( const char *old, const char *new )
 {
     int raised = sysrun_raise_for_current(), ret = link( old, new );
+
+    if (ret == -1 && raised && errno == EPERM) ret = rename_or_link_as_owner( old, new, 1 );
     sysrun_drop( raised );
     return ret;
 }
