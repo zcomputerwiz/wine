@@ -926,13 +926,23 @@ static bool can_activate_window( const struct window *win, const struct thread *
     return is_visible( win ) && !is_child( win ) && !is_minimized( win ) && !is_disabled( win );
 }
 
-/* find the window to activate when the windows of a thread, the active one among them, are destroyed by the server. The order is
- * the one of activate_other_window() in win32u: the owner of a popup, the windows below in the z-order, then those from the
- * top; tool windows last. */
+/* windows that are taken only when no other window is left: tool windows of the shell (taskbar and desktop) and of the ending
+ * process. Windows 10 does take the tool window of another program when it comes next in the z-order. */
+static bool is_last_choice_window( const struct window *win, const struct thread *thread )
+{
+    const struct window *shell = win->desktop->shell_window;
+
+    if (win->shared->info.style.ex & WS_EX_NOACTIVATE) return true;
+    if (!(win->shared->info.style.ex & WS_EX_TOOLWINDOW)) return false;
+    return win->thread->process == thread->process || (shell && shell->thread && win->thread->process == shell->thread->process);
+}
+
+/* find the window to activate when the windows of a thread, the active one among them, are destroyed by the server: the owner of a
+ * popup, the windows below in the z-order, then those from the top. The last choice goes from the top, so that the taskbar comes
+ * before the desktop. */
 static user_handle_t find_window_to_activate( struct window *active, const struct thread *thread )
 {
     struct window *owner, *win;
-    int tools;
 
     if (is_desktop_window( active ) || !is_toplevel( active )) return 0;
 
@@ -942,15 +952,12 @@ static user_handle_t find_window_to_activate( struct window *active, const struc
         if (!is_desktop_window( owner ) && can_activate_window( owner, thread )) return owner->handle;
     }
 
-    for (tools = 0; tools < 2; tools++)
-    {
-        for (win = active->is_linked ? get_next_window( active ) : NULL; win; win = get_next_window( win ))
-            if (can_activate_window( win, thread ) && (tools || !(win->shared->info.style.ex & WS_EX_TOOLWINDOW)))
-                return win->handle;
-        for (win = get_first_child( active->parent ); win && win != active; win = get_next_window( win ))
-            if (can_activate_window( win, thread ) && (tools || !(win->shared->info.style.ex & WS_EX_TOOLWINDOW)))
-                return win->handle;
-    }
+    for (win = active->is_linked ? get_next_window( active ) : NULL; win; win = get_next_window( win ))
+        if (can_activate_window( win, thread ) && !is_last_choice_window( win, thread )) return win->handle;
+    for (win = get_first_child( active->parent ); win && win != active; win = get_next_window( win ))
+        if (can_activate_window( win, thread ) && !is_last_choice_window( win, thread )) return win->handle;
+    for (win = get_first_child( active->parent ); win; win = get_next_window( win ))
+        if (can_activate_window( win, thread )) return win->handle;
     return 0;
 }
 

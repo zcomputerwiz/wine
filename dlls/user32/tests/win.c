@@ -13729,6 +13729,94 @@ static void test_other_process_window(const char *argv0)
     DestroyWindow(hwnd);
 }
 
+static void ended_process_proc( int mode )
+{
+    HANDLE ready = OpenEventA( EVENT_ALL_ACCESS, FALSE, "test_ended_process_ready" );
+    HANDLE end = OpenEventA( EVENT_ALL_ACCESS, FALSE, "test_ended_process_end" );
+    HWND hwnd;
+
+    ok( !!ready, "OpenEvent failed.\n" );
+    ok( !!end, "OpenEvent failed.\n" );
+    hwnd = CreateWindowExA( 0, "static", "ended process", WS_POPUP | WS_VISIBLE, 0, 0,
+                            GetSystemMetrics( SM_CXSCREEN ), GetSystemMetrics( SM_CYSCREEN ), 0, 0, NULL, NULL );
+    ok( !!hwnd, "CreateWindowEx failed.\n" );
+    SetForegroundWindow( hwnd );
+    flush_events( TRUE );
+    ok( GetForegroundWindow() == hwnd, "got foreground %p, expected %p\n", GetForegroundWindow(), hwnd );
+    SetEvent( ready );
+    WaitForSingleObject( end, 10000 );
+    if (mode) ExitProcess( 0 );  /* the window still exists */
+    Sleep( 10000 );  /* the parent terminates the process */
+}
+
+/* a process that ends without destroying its foreground window: another window gets activated */
+static void test_ended_process( const char *argv0 )
+{
+    HANDLE ready, end;
+    PROCESS_INFORMATION info;
+    STARTUPINFOA startup;
+    char cmd[MAX_PATH];
+    DWORD ret, time;
+    HWND hwnd, tool, next;
+    int i, mode;
+
+    ready = CreateEventA( NULL, FALSE, FALSE, "test_ended_process_ready" );
+    ok( !!ready, "CreateEvent failed.\n" );
+    end = CreateEventA( NULL, FALSE, FALSE, "test_ended_process_end" );
+    ok( !!end, "CreateEvent failed.\n" );
+
+    for (i = 0; i < 4; i++)
+    {
+        mode = i & 1;
+        winetest_push_context( "%s, %s next", mode ? "ExitProcess" : "TerminateProcess", i & 2 ? "tool window" : "ordinary window" );
+
+        hwnd = CreateWindowExA( 0, "MainWindowClass", "next window", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                100, 100, 200, 200, 0, 0, NULL, NULL );
+        ok( !!hwnd, "CreateWindowEx failed.\n" );
+        tool = CreateWindowExA( WS_EX_TOOLWINDOW, "MainWindowClass", "tool window", WS_POPUP | WS_VISIBLE,
+                                100, 100, 200, 200, 0, 0, NULL, NULL );
+        ok( !!tool, "CreateWindowEx failed.\n" );
+        SetForegroundWindow( hwnd );
+        /* the tool window of another process is not passed over */
+        next = i & 2 ? tool : hwnd;
+        SetWindowPos( i & 2 ? hwnd : tool, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE );
+        SetWindowPos( next, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE );
+        flush_events( TRUE );
+
+        sprintf( cmd, "%s win ended_process %d", argv0, mode );
+        memset( &startup, 0, sizeof(startup) );
+        startup.cb = sizeof(startup);
+        ret = CreateProcessA( NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &info );
+        ok( ret, "CreateProcess failed.\n" );
+        ret = WaitForSingleObject( ready, 10000 );
+        ok( !ret, "got %#lx\n", ret );
+        flush_events( TRUE );
+        ok( GetForegroundWindow() != hwnd, "the window is still in the foreground\n" );
+        ok( !GetActiveWindow(), "got active window %p\n", GetActiveWindow() );
+
+        if (mode) SetEvent( end );
+        else TerminateProcess( info.hProcess, 0 );
+        ret = WaitForSingleObject( info.hProcess, 10000 );
+        ok( !ret, "got %#lx\n", ret );
+
+        time = GetTickCount();
+        while (GetForegroundWindow() != next && GetTickCount() - time < 1000) flush_events( TRUE );
+        flush_events( TRUE );
+        ok( GetForegroundWindow() == next, "got foreground %p, expected %p\n", GetForegroundWindow(), next );
+        ok( GetActiveWindow() == next, "got active %p, expected %p\n", GetActiveWindow(), next );
+        ok( GetFocus() == next, "got focus %p, expected %p\n", GetFocus(), next );
+
+        CloseHandle( info.hThread );
+        CloseHandle( info.hProcess );
+        DestroyWindow( tool );
+        DestroyWindow( hwnd );
+        flush_events( TRUE );
+        winetest_pop_context();
+    }
+    CloseHandle( ready );
+    CloseHandle( end );
+}
+
 static void test_cancel_mode(void)
 {
     HWND hwnd1, hwnd2, child;
@@ -15230,6 +15318,12 @@ START_TEST(win)
         return;
     }
 
+    if (argc == 4 && !strcmp( argv[2], "ended_process" ))
+    {
+        ended_process_proc( atoi( argv[3] ));
+        return;
+    }
+
     if (argc == 4 && !strcmp( argv[2], "SetActiveWindow_0" ))
     {
         test_SetActiveWindow_0_proc( argv );
@@ -15385,6 +15479,7 @@ START_TEST(win)
     test_ReleaseCapture();
     test_SetProcessLaunchForegroundPolicy();
     test_startupinfo_showwindow(argv);
+    test_ended_process(argv[0]);
     test_cascade_windows();
     test_tile_windows();
     test_GW_ENABLEDPOPUP();
