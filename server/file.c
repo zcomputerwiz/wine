@@ -223,8 +223,8 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
     struct security_descriptor *stored = NULL;
     struct fd *fd;
     char *name;
-    mode_t mode;
-    int stored_root, new_dir = 0;
+    mode_t mode, wanted;
+    int stored_root, is_new = 0;
 
     if (!len || ((nameptr[0] == '/') ^ !root) || (nt_name.len && ((nt_name.str[0] == '\\') ^ !root)))
     {
@@ -306,17 +306,31 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
 
     access = map_access( access, &file_type.mapping );
 
-    if (sd && (options & FILE_DIRECTORY_FILE))
+    if (sd && sysrun_machine_root() && disposition != FILE_OPEN && disposition != FILE_OVERWRITE)
     {
         struct stat st_old;
         int dir_fd = root ? get_unix_fd( root ) : AT_FDCWD;
 
         if (dir_fd == -1) clear_error();
-        else new_dir = fstatat( dir_fd, name, &st_old, AT_SYMLINK_NOFOLLOW ) == -1 && errno == ENOENT;
+        else is_new = fstatat( dir_fd, name, &st_old, AT_SYMLINK_NOFOLLOW ) == -1 && errno == ENOENT;
     }
+    wanted = mode;
     fd = open_fd( root, name, nt_name, &mode, access, sharing, disposition, options );
     if (!fd) goto done;
-    if (new_dir) sd_set_inherited_users( get_unix_fd( fd ), sd );
+    if (is_new)
+    {
+        /* WineExplorer BXSRV-25: in the machine root the parent's default ACL limits a new entry's mode, so the write bit
+         * that the descriptor gives every user would be lost */
+        struct stat st_new;
+        int unix_fd = get_unix_fd( fd );
+
+        if (unix_fd != -1 && !fstat( unix_fd, &st_new ) && sysrun_owns_for_current( &st_new ))
+        {
+            if ((wanted & ~st_new.st_mode & 0777) && !sysrun_fchmod( unix_fd, (st_new.st_mode & 07000) | (wanted & 0777) ) &&
+                !fstat( unix_fd, &st_new )) mode = st_new.st_mode;
+            sd_set_inherited_users( unix_fd, sd );
+        }
+    }
     if (stored) stored_sd_store( get_unix_fd( fd ), stored, NULL );  /* a failure is logged; the made one is read back */
 
     if (S_ISDIR(mode))
