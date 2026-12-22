@@ -120,6 +120,17 @@ static void test_cryptunprotectdata(void)
     plain.pbData=NULL;
     plain.cbData=0;
 
+    /* a blob with no data but a size */
+    {
+        DATA_BLOB empty = { 16, NULL };
+
+        SetLastError(0xDEADBEEF);
+        okay = CryptUnprotectData(&empty,NULL,NULL,NULL,NULL,0,&plain);
+        ok(!okay,"Decrypting a blob without data\n");
+        r = GetLastError();
+        ok(r == ERROR_INVALID_DATA, "Wrong (%lu) GetLastError seen\n", r);
+    }
+
     SetLastError(0xDEADBEEF);
     okay = CryptUnprotectData(&cipher_entropy,NULL,NULL,NULL,NULL,0,&plain);
     ok(!okay,"Decrypting without needed entropy\n");

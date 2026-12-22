@@ -1160,7 +1160,8 @@ BOOL WINAPI CryptUnprotectData(DATA_BLOB* pDataIn,
     report(pDataIn,pOptionalEntropy,pPromptStruct,dwFlags);
     TRACE("\tppszDataDescr: %p\n", ppszDataDescr);
 
-    /* take apart the opaque blob */
+    /* take apart the opaque blob; WineExplorer: zeroed first, since a failed read is freed (the caller owns it) */
+    memset(&protect_data, 0, sizeof(protect_data));
     if (!unserialize(pDataIn, &protect_data))
     {
         SetLastError(ERROR_INVALID_DATA);
