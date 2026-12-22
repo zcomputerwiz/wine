@@ -305,6 +305,7 @@ static void pipe_bridge_update_events( struct pipe_end *end );
 static void pipe_bridge_closed( struct pipe_end *end, unsigned int status );
 static int pipe_bridge_has_unacked( struct pipe_end *end );
 static void pipe_bridge_note_read( struct pipe_end *peer, data_size_t size );
+static int pipe_bridge_frame_started( struct pipe_end *end, const struct pipe_message *message );
 static struct object *pipe_bridge_open_remote( struct named_pipe *pipe, unsigned int access, unsigned int options );
 static struct object *pipe_bridge_lookup( struct unicode_str *name );
 static struct object *pipe_reverse_lookup( struct unicode_str *name );
@@ -1271,11 +1272,16 @@ static void reselect_write_queue( struct pipe_end *pipe_end )
 
     LIST_FOR_EACH_ENTRY_SAFE( message, next, &reader->message_queue, struct pipe_message, entry )
     {
+        /* a message whose frame is partly on a bridge's socket is sent to its end, or the other server would read the
+         * next one as its rest: it stays at the head of the queue without its async, and its rest still counts */
+        int frame_started = pipe_bridge_frame_started( reader, message );
+
         if (message->async && message->iosb->status != STATUS_PENDING)
         {
             release_object( message->async );
             message->async = NULL;
-            free_message( message );
+            if (!frame_started) free_message( message );
+            else avail += message->iosb->in_size - message->read_pos;
         }
         else
         {
@@ -1287,7 +1293,7 @@ static void reselect_write_queue( struct pipe_end *pipe_end )
             else if (message->async && (pipe_end->flags & NAMED_PIPE_NONBLOCKING_MODE))
             {
                 wake_message( message, message->read_pos );
-                free_message( message );
+                if (!frame_started) free_message( message );
             }
         }
     }
@@ -2445,6 +2451,8 @@ done:
 #define PIPE_BRIDGE_MAX_QUEUED       (4 * 1024 * 1024)   /* unacknowledged bytes allowed in flight (or 1 message) */
 #define PIPE_BRIDGE_MAX_UNACKED_MSGS 16384               /* unacknowledged messages allowed in flight */
 #define PIPE_BRIDGE_MAX_PER_USER     256                 /* session 0: open bridges per account */
+#define PIPE_BRIDGE_DRAIN_IDLE_SECS  10                  /* idle drain limit between ACKs */
+#define PIPE_BRIDGE_DRAIN_MAX_SECS   60                  /* total drain cap */
 
 struct pipe_bridge
 {
@@ -2452,7 +2460,9 @@ struct pipe_bridge
     struct list     entry;         /* in bridges */
     int             alive;         /* holds its own reference until the connection ends */
     int             draining;      /* its peer closed: what it wrote is still being sent */
+    int             broken;        /* protocol violation or OOM: finish immediately without draining */
     struct timeout_user *drain_timeout;
+    timeout_t       drain_deadline;/* monotonic upper limit (60 s) for drain timeout resets */
     uid_t           peer_uid;      /* session 0 (or B284 session server): the peer's account; (uid_t)-1 on client */
     unsigned char   tx_head[4];    /* the length of the message being sent */
     unsigned int    tx_head_pos;
@@ -2505,6 +2515,13 @@ static int pipe_bridge_has_unacked( struct pipe_end *end )
     return end->obj.ops == &pipe_bridge_ops && ((struct pipe_bridge *)end)->tx_unacked_msgs != 0;
 }
 
+/* whether a part of the message is already on the socket (only the first one's can be) */
+static int pipe_bridge_frame_started( struct pipe_end *end, const struct pipe_message *message )
+{
+    return end->obj.ops == &pipe_bridge_ops && ((struct pipe_bridge *)end)->tx_head_pos &&
+           list_head( &end->message_queue ) == &message->entry;
+}
+
 static int pipe_bridge_can_send( const struct pipe_bridge *bridge, data_size_t size )
 {
     if (bridge->tx_unacked_msgs >= PIPE_BRIDGE_MAX_UNACKED_MSGS) return 0;
@@ -2519,8 +2536,14 @@ static void pipe_bridge_note_read( struct pipe_end *peer, data_size_t size )
 
     if (!peer->connection || peer->connection->obj.ops != &pipe_bridge_ops) return;
     bridge = (struct pipe_bridge *)peer->connection;
-    assert( bridge->rx_unacked_msgs );
-    assert( bridge->rx_unacked_bytes >= size );
+    if (!bridge->rx_unacked_msgs || bridge->rx_unacked_bytes < size)
+    {
+        fprintf( stderr, "pipe_bridge: read accounting mismatch (unacked %llu msgs, %llu bytes, read %u)\n",
+                 (unsigned long long)bridge->rx_unacked_msgs, (unsigned long long)bridge->rx_unacked_bytes, size );
+        bridge->broken = 1;
+        if (bridge->pipe_end.fd) shutdown( get_unix_fd( bridge->pipe_end.fd ), SHUT_RDWR );
+        return;
+    }
     bridge->rx_unacked_msgs--;
     bridge->rx_unacked_bytes -= size;
     bridge->ack_msgs_pending++;
@@ -2609,14 +2632,34 @@ static void pipe_bridge_drain_timeout( void *private )
     pipe_bridge_finish( bridge );
 }
 
+/* restart the 10 s idle drain timer when an ACK arrives, capped at drain_deadline (60 s total) */
+static void pipe_bridge_reset_drain_timeout( struct pipe_bridge *bridge )
+{
+    timeout_t left;
+
+    if (!bridge->draining || !bridge->drain_timeout) return;
+    left = bridge->drain_deadline - monotonic_time;
+    if (left <= 0) return;  /* existing timeout fires at once */
+    if (left > (timeout_t)PIPE_BRIDGE_DRAIN_IDLE_SECS * TICKS_PER_SEC)
+        left = (timeout_t)PIPE_BRIDGE_DRAIN_IDLE_SECS * TICKS_PER_SEC;
+    remove_timeout_user( bridge->drain_timeout );
+    bridge->drain_timeout = add_timeout_user( -left, pipe_bridge_drain_timeout, bridge );
+}
+
 /* the connection ended. What the peer wrote before it closed, and was told was written, is sent before the socket
- * closes (T5 review); a socket that takes nothing for 10 s ends it anyway */
+ * closes (T5 review); a socket that takes nothing for 10 s (restarted by ACKs, up to 60 s total) ends it anyway.
+ * A peer that broke the rules or hit OOM (bridge->broken) is cut off immediately with no drain. */
 static void pipe_bridge_closed( struct pipe_end *end, unsigned int status )
 {
     static const unsigned char disconnect[4] = { 0xff, 0xff, 0xff, 0xff };  /* PIPE_BRIDGE_DISCONNECT */
     struct pipe_bridge *bridge = (struct pipe_bridge *)end;
 
     if (!bridge->alive || bridge->draining) return;
+    if (bridge->broken)
+    {
+        pipe_bridge_finish( bridge );
+        return;
+    }
     /* session 0's server end disconnected, which dropped what was not read: the session's client end is told so ahead
      * of the socket's end, and is disconnected as a local one is, not closed. Only a bridge of session 0's (peer_uid
      * set) sends it, and not between the parts of a message */
@@ -2634,7 +2677,9 @@ static void pipe_bridge_closed( struct pipe_end *end, unsigned int status )
     bridge->rx_data = NULL;
     bridge->draining = 1;
     pipe_bridge_update_events( end );
-    bridge->drain_timeout = add_timeout_user( -10 * TICKS_PER_SEC, pipe_bridge_drain_timeout, bridge );
+    bridge->drain_deadline = monotonic_time + (timeout_t)PIPE_BRIDGE_DRAIN_MAX_SECS * TICKS_PER_SEC;
+    bridge->drain_timeout = add_timeout_user( -(timeout_t)PIPE_BRIDGE_DRAIN_IDLE_SECS * TICKS_PER_SEC,
+                                              pipe_bridge_drain_timeout, bridge );
 }
 
 /* always read while connected (or draining queued data) so ACKs, disconnects and EOF are never blocked */
@@ -2775,7 +2820,7 @@ static void pipe_bridge_poll_event( struct fd *fd, int event )
                     pipe_end_disconnect( end, STATUS_PIPE_DISCONNECTED );  /* can free the bridge */
                     return;
                 }
-                goto closed;
+                goto broken;
             }
             if (bridge->rx_size == PIPE_BRIDGE_ACK)
             {
@@ -2786,14 +2831,14 @@ static void pipe_bridge_poll_event( struct fd *fd, int event )
             else
             {
                 bridge->rx_is_ack = 0;
-                if (bridge->rx_size > PIPE_BRIDGE_MAX_MESSAGE) goto closed;
-                if (bridge->rx_unacked_msgs >= PIPE_BRIDGE_MAX_UNACKED_MSGS) goto closed;
+                if (bridge->rx_size > PIPE_BRIDGE_MAX_MESSAGE) goto broken;
+                if (bridge->rx_unacked_msgs >= PIPE_BRIDGE_MAX_UNACKED_MSGS) goto broken;
                 if (bridge->rx_unacked_bytes && (bridge->rx_size > PIPE_BRIDGE_MAX_QUEUED ||
                                                  bridge->rx_unacked_bytes > PIPE_BRIDGE_MAX_QUEUED - bridge->rx_size))
-                    goto closed;
+                    goto broken;
                 bridge->rx_pos = 0;
                 if (!bridge->draining && !(bridge->rx_data = malloc( bridge->rx_size ? bridge->rx_size : 1 )))
-                    goto closed;
+                    goto broken;
             }
         }
         if (bridge->rx_is_ack)
@@ -2812,9 +2857,10 @@ static void pipe_bridge_poll_event( struct fd *fd, int event )
             bridge->rx_size = bridge->rx_pos = 0;
             if (!ack_msgs || ack_msgs > bridge->tx_unacked_msgs || ack_bytes > bridge->tx_in_flight_bytes ||
                 (ack_msgs == bridge->tx_unacked_msgs && ack_bytes != bridge->tx_in_flight_bytes))
-                goto closed;
+                goto broken;
             bridge->tx_unacked_msgs -= ack_msgs;
             bridge->tx_in_flight_bytes -= ack_bytes;
+            pipe_bridge_reset_drain_timeout( bridge );
             pipe_bridge_flush( end );  /* completes the peer's flush when that was the last one */
             budget--;
             continue;
@@ -2851,7 +2897,7 @@ static void pipe_bridge_poll_event( struct fd *fd, int event )
             bridge->rx_pos += ret;
             if (bridge->rx_pos < bridge->rx_size) continue;
         }
-        if (!pipe_bridge_deliver( bridge )) goto closed;
+        if (!pipe_bridge_deliver( bridge )) goto broken;
         budget--;
     }
     if (bridge->draining)
@@ -2868,6 +2914,9 @@ static void pipe_bridge_poll_event( struct fd *fd, int event )
         pipe_bridge_update_events( end );
         return;
     }
+    goto closed;
+broken:
+    bridge->broken = 1;
 closed:
     if (!bridge->alive) return;
     if (bridge->draining)
@@ -2895,7 +2944,9 @@ static struct pipe_bridge *create_pipe_bridge( struct named_pipe *pipe, int sock
     bridge->pipe_end.state = FILE_PIPE_CONNECTED_STATE;
     bridge->alive = 1;
     bridge->draining = 0;
+    bridge->broken = 0;
     bridge->drain_timeout = NULL;
+    bridge->drain_deadline = 0;
     bridge->peer_uid = (uid_t)-1;
     bridge->tx_head_pos = bridge->tx_ack_pos = bridge->rx_head_pos = 0;
     bridge->rx_is_ack = 0;
