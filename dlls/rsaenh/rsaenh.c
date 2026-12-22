@@ -131,6 +131,10 @@ typedef struct tagKEYCONTAINER
     CHAR         szProvName[MAX_PATH];
     HCRYPTKEY    hKeyExchangeKeyPair;
     HCRYPTKEY    hSignatureKeyPair;
+    /* WineExplorer (BXSRV-12): a stored key pair that did not open now (its protecting key is out of reach). It is not
+     * an empty slot: nothing may be generated or imported over it, or the stored key would be lost */
+    BOOL         fKeyExchangeClosed;
+    BOOL         fSignatureClosed;
 } KEYCONTAINER;
 
 /******************************************************************************
@@ -1440,6 +1444,8 @@ static HCRYPTPROV new_key_container(PCCH pszContainerName, DWORD dwFlags, const 
         pKeyContainer->dwEnumAlgsCtr = 0;
         pKeyContainer->hKeyExchangeKeyPair = (HCRYPTKEY)INVALID_HANDLE_VALUE;
         pKeyContainer->hSignatureKeyPair = (HCRYPTKEY)INVALID_HANDLE_VALUE;
+        pKeyContainer->fKeyExchangeClosed = FALSE;
+        pKeyContainer->fSignatureClosed = FALSE;
         if (pVTable && pVTable->pszProvName) {
             lstrcpynA(pKeyContainer->szProvName, pVTable->pszProvName, MAX_PATH);
             if (!strcmp(pVTable->pszProvName, MS_DEF_PROV_A)) {
@@ -1470,6 +1476,15 @@ static HCRYPTPROV new_key_container(PCCH pszContainerName, DWORD dwFlags, const 
     return hKeyContainer;
 }
 
+/* WineExplorer (BXSRV-12): is this crypt32's current format ("Wine Crypt32 v2", protectdata.c)? Its key comes from the
+ * server and may be out of reach for a while; anything else that does not open is no key at all */
+static BOOL is_server_protected(const BYTE *data, DWORD len)
+{
+    static const char magic[16] = "Wine Crypt32 v2";
+
+    return len > sizeof(DWORD) + sizeof(magic) && !memcmp(data + sizeof(DWORD), magic, sizeof(magic));
+}
+
 /******************************************************************************
  * read_key_value [Internal]
  *
@@ -1481,20 +1496,26 @@ static HCRYPTPROV new_key_container(PCCH pszContainerName, DWORD dwFlags, const 
  *  dwKeySpec     [I] AT_KEYEXCHANGE or AT_SIGNATURE
  *  dwFlags       [I] Flags for unprotecting the key
  *  phCryptKey    [O] Returned key
+ *  pfClosed      [O] TRUE if a key pair is stored but did not open
  */
-static BOOL read_key_value(HCRYPTPROV hKeyContainer, HKEY hKey, DWORD dwKeySpec, DWORD dwFlags, HCRYPTKEY *phCryptKey)
+static BOOL read_key_value(HCRYPTPROV hKeyContainer, HKEY hKey, DWORD dwKeySpec, DWORD dwFlags, HCRYPTKEY *phCryptKey,
+                           BOOL *pfClosed)
 {
     LPCSTR szValueName;
     DWORD dwValueType, dwLen;
     BYTE *pbKey;
     DATA_BLOB blobIn, blobOut;
     BOOL ret = FALSE;
+    LONG err;
 
+    *pfClosed = FALSE;
     if (!(szValueName = map_key_spec_to_key_pair_name(dwKeySpec)))
         return FALSE;
-    if (RegQueryValueExA(hKey, szValueName, 0, &dwValueType, NULL, &dwLen) ==
-        ERROR_SUCCESS)
+    err = RegQueryValueExA(hKey, szValueName, 0, &dwValueType, NULL, &dwLen);
+    if (err && err != ERROR_FILE_NOT_FOUND) *pfClosed = TRUE;
+    if (!err)
     {
+        *pfClosed = TRUE;  /* until it is read, or found to be no key of ours */
         pbKey = malloc(dwLen);
         if (pbKey)
         {
@@ -1511,6 +1532,8 @@ static BOOL read_key_value(HCRYPTPROV hKeyContainer, HKEY hKey, DWORD dwKeySpec,
                                      FALSE, phCryptKey);
                     LocalFree(blobOut.pbData);
                 }
+                *pfClosed = !ret && is_server_protected(pbKey, dwLen);
+                if (*pfClosed) WARN("the stored key pair %s cannot be opened now\n", debugstr_a(szValueName));
             }
             free(pbKey);
         }
@@ -1577,10 +1600,10 @@ static HCRYPTPROV read_key_container(PCHAR pszContainerName, DWORD dwFlags, cons
          * to be decremented to balance the two.
          */
         if (read_key_value(hKeyContainer, hKey, AT_KEYEXCHANGE,
-            dwProtectFlags, &hCryptKey))
+            dwProtectFlags, &hCryptKey, &pKeyContainer->fKeyExchangeClosed))
             release_handle(&handle_table, hCryptKey, RSAENH_MAGIC_KEY);
         if (read_key_value(hKeyContainer, hKey, AT_SIGNATURE,
-            dwProtectFlags, &hCryptKey))
+            dwProtectFlags, &hCryptKey, &pKeyContainer->fSignatureClosed))
             release_handle(&handle_table, hCryptKey, RSAENH_MAGIC_KEY);
     }
 
@@ -3175,6 +3198,27 @@ static void release_and_install_key(HCRYPTPROV hProv, HCRYPTKEY src,
     }
 }
 
+/* WineExplorer (BXSRV-12): may a key pair of this algorithm be put into the container? Not over one that is stored but
+ * did not open (NTE_BAD_KEY_STATE, crypt32's error for it; not NTE_NO_KEY, which tells programs to make a new key) */
+static BOOL check_key_slot(const KEYCONTAINER *pKeyContainer, ALG_ID aiAlgid)
+{
+    BOOL closed = FALSE;
+
+    switch (aiAlgid)
+    {
+    case AT_SIGNATURE:
+    case CALG_RSA_SIGN:
+        closed = pKeyContainer->fSignatureClosed;
+        break;
+    case AT_KEYEXCHANGE:
+    case CALG_RSA_KEYX:
+        closed = pKeyContainer->fKeyExchangeClosed;
+        break;
+    }
+    if (closed) SetLastError(NTE_BAD_KEY_STATE);
+    return !closed;
+}
+
 /******************************************************************************
  * import_private_key [Internal]
  *
@@ -3240,6 +3284,8 @@ static BOOL import_private_key(HCRYPTPROV hProv, const BYTE *pbData, DWORD dwDat
         SetLastError(NTE_BAD_DATA);
         return FALSE;
     }
+    /* fStoreKey: not for the container's own keys while it is read */
+    if (fStoreKey && !check_key_slot(pKeyContainer, pBlobHeader->aiKeyAlg)) return FALSE;
 
     *phKey = new_key(hProv, pBlobHeader->aiKeyAlg, MAKELONG(0,pRSAPubKey->bitlen), &pCryptKey);
     if (*phKey == (HCRYPTKEY)INVALID_HANDLE_VALUE) return FALSE;
@@ -3638,6 +3684,7 @@ BOOL WINAPI RSAENH_CPGenKey(HCRYPTPROV hProv, ALG_ID Algid, DWORD dwFlags, HCRYP
         /* MSDN: hProv not containing valid context handle */
         return FALSE;
     }
+    if (!check_key_slot(pKeyContainer, Algid)) return FALSE;
 
     switch (Algid)
     {
@@ -4631,7 +4678,7 @@ BOOL WINAPI RSAENH_CPGetUserKey(HCRYPTPROV hProv, DWORD dwKeySpec, HCRYPTKEY *ph
     if (*phUserKey == (HCRYPTKEY)INVALID_HANDLE_VALUE)
     {
         /* MSDN: dwKeySpec parameter specifies nonexistent key */
-        SetLastError(NTE_NO_KEY);
+        if (check_key_slot(pKeyContainer, dwKeySpec)) SetLastError(NTE_NO_KEY);
         return FALSE;
     }
 
