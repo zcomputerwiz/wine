@@ -185,6 +185,52 @@ static void test_maximized(void)
     check_frame( FALSE );
 }
 
+/* a window procedure from before the title bar's (set in view_SetWindow) and one from after it: the title bar must
+ * work the same between the two, as it does not know when a XAML host subclasses the window */
+static WNDPROC inner_proc, outer_proc;
+static LONG inner_ncactivate, outer_hit_tests;
+static LPARAM inner_ncactivate_lparam;
+
+static LRESULT CALLBACK inner_window_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
+{
+    if (msg == WM_NCACTIVATE)
+    {
+        inner_ncactivate++;
+        inner_ncactivate_lparam = lp;
+    }
+    return CallWindowProcW( inner_proc, hwnd, msg, wp, lp );
+}
+
+static LRESULT CALLBACK outer_window_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
+{
+    if (msg == WM_NCHITTEST) outer_hit_tests++;
+    return CallWindowProcW( outer_proc, hwnd, msg, wp, lp );
+}
+
+static void test_subclass_order(void)
+{
+    RECT rect;
+    LRESULT ret;
+    LONG count;
+
+    /* extended here; a procedure set after the title bar's passes everything on */
+    outer_proc = (WNDPROC)SetWindowLongPtrW( core_hwnd, GWLP_WNDPROC, (LONG_PTR)outer_window_proc );
+    get_client_rect( &rect );
+    ret = SendMessageW( core_hwnd, WM_NCHITTEST, 0, MAKELPARAM( (rect.left + rect.right) / 2, rect.top + 16 ) );
+    ok( ret == HTCAPTION, "strip: got %Id.\n", ret );
+    ret = SendMessageW( core_hwnd, WM_NCHITTEST, 0, MAKELPARAM( (rect.left + rect.right) / 2, rect.top + 100 ) );
+    ok( ret == HTCLIENT, "below the strip: got %Id.\n", ret );
+    ok( outer_hit_tests == 2, "got %ld hit tests.\n", outer_hit_tests );
+
+    /* the procedures before the title bar's see the activation, with the parameter that paints nothing */
+    count = inner_ncactivate;
+    SendMessageW( core_hwnd, WM_NCACTIVATE, TRUE, 0 );
+    ok( inner_ncactivate == count + 1, "got %ld activations, expected %ld.\n", inner_ncactivate, count + 1 );
+    ok( inner_ncactivate_lparam == -1, "got lparam %Id.\n", inner_ncactivate_lparam );
+
+    SetWindowLongPtrW( core_hwnd, GWLP_WNDPROC, (LONG_PTR)outer_proc );
+}
+
 static void test_title_bar(void)
 {
     UINT message = RegisterWindowMessageW( L"WineCoreTitleBar" );
@@ -217,6 +263,7 @@ static void test_title_bar(void)
     ok( !has_region(), "the region is still there.\n" );
     SetWindowTextW( core_hwnd, L"text" );
     ok( !has_region(), "the region is still there.\n" );
+    test_subclass_order();
 
     put_extend( FALSE );
     flush_events();
@@ -480,6 +527,8 @@ static HRESULT WINAPI view_SetWindow( IFrameworkView *iface, ICoreWindow *window
     hr = ICoreWindowInterop_get_WindowHandle( interop, &core_hwnd );
     ok( hr == S_OK && core_hwnd, "got hr %#lx, hwnd %p.\n", hr, core_hwnd );
     ICoreWindowInterop_Release( interop );
+    /* before the title bar subclasses the window: a procedure the title bar's must still call */
+    if (core_hwnd) inner_proc = (WNDPROC)SetWindowLongPtrW( core_hwnd, GWLP_WNDPROC, (LONG_PTR)inner_window_proc );
     return hr;
 }
 
