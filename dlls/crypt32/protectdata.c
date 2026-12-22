@@ -360,6 +360,8 @@ BOOL unserialize(const DATA_BLOB *pSerial, struct protect_data_t *pInfo)
     if (!pInfo || !pSerial || !pSerial->pbData)
         return FALSE;
 
+    /* WineExplorer: zeroed, so that the caller can free what a failed read allocated */
+    memset(pInfo, 0, sizeof(*pInfo));
     index=0;
     ptr=pSerial->pbData;
     size=pSerial->cbData;
@@ -1163,7 +1165,7 @@ BOOL WINAPI CryptUnprotectData(DATA_BLOB* pDataIn,
     {
         SetLastError(ERROR_INVALID_DATA);
         FIXME("%s\n",announce_bad_opaque_data);
-        goto finished;
+        goto free_protect_data;  /* WineExplorer: the fields read before the failure (stock leaked them) */
     }
 
     /* WineExplorer: the v2 format (DPAPI_SECRETS.md 4.4) */
