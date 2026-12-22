@@ -85,6 +85,8 @@ typedef struct tagWND
 #define WIN_HAS_IME_WIN           0x0080 /* the window has been registered with imm32 */
 #define WIN_PLACEMENT_PUSHED      0x0100 /* the server holds the restore placement of this window (set_window_placement) */
 #define WIN_IN_DESTROY            0x0200 /* the window is being destroyed (IsWindowInDestroy) */
+#define WIN_SHELL_NOTIFIED        0x0400 /* the shell hook window was told of this window (HSHELL_WINDOWCREATED), BINT-37 */
+#define WIN_FULLSCREEN_CANDIDATE  0x0800 /* the window covers its monitor without a caption (HSHELL_FULLSCREENENTER sent), BINT-37 */
 
 #define WND_OTHER_PROCESS ((WND *)1)  /* returned by get_win_ptr on unknown window handles */
 #define WND_DESKTOP       ((WND *)2)  /* returned by get_win_ptr on the desktop window */
@@ -111,6 +113,8 @@ struct user_thread_info
     HANDLE                        server_queue;           /* Handle to server-side queue */
     HANDLE                        idle_event;             /* Handle to the process idle event */
     LONGLONG                      last_driver_time;       /* Get/PeekMessage driver event time */
+    HWND                          active_in_background;   /* window (full handle) that became active while it was not in front */
+    UINT                          foreground_activations; /* activations of windows in front, to find a nested one */
     HWND                          top_window;             /* desktop window */
     HWND                          msg_window;             /* HWND_MESSAGE parent window */
     WORD                          msg_call_depth;         /* SendMessage recursion counter */
