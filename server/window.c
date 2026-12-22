@@ -927,12 +927,11 @@ static bool can_activate_window( const struct window *win, const struct thread *
 }
 
 /* windows that are taken only when no other window is left: tool windows of the shell (taskbar and desktop) and of the ending
- * process. Windows 10 does take the tool window of another program when it comes next in the z-order. */
+ * process. Windows 10 does take the tool window of another program, and a window with WS_EX_NOACTIVATE. */
 static bool is_last_choice_window( const struct window *win, const struct thread *thread )
 {
     const struct window *shell = win->desktop->shell_window;
 
-    if (win->shared->info.style.ex & WS_EX_NOACTIVATE) return true;
     if (!(win->shared->info.style.ex & WS_EX_TOOLWINDOW)) return false;
     return win->thread->process == thread->process || (shell && shell->thread && win->thread->process == shell->thread->process);
 }
