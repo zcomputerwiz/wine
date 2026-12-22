@@ -104,6 +104,8 @@ extern uid_t sysrun_admins_uid(void);
 /* is this a file or folder of that account in the machine root, which an elevated client may change as its owner? */
 struct stat;
 extern int sysrun_owns_for_current( const struct stat *st );
+/* is this a folder of the machine root: the system group's, and root's, that account's or session 0's? */
+extern int sysrun_is_machine_folder( const struct stat *st );
 /* the file system uid becomes that account's for a change by its owner; returns 1 for sysrun_owner_drop() */
 extern int sysrun_owner_raise( const struct stat *st );
 extern void sysrun_owner_drop( int raised );

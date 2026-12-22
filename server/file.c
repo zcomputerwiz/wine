@@ -224,7 +224,7 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
     struct fd *fd;
     char *name;
     mode_t mode, wanted;
-    int stored_root, is_new = 0;
+    int stored_root, is_new = 0, in_machine = 0, open_folder = 0;
 
     if (!len || ((nameptr[0] == '/') ^ !root) || (nt_name.len && ((nt_name.str[0] == '\\') ^ !root)))
     {
@@ -249,9 +249,9 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
         }
     }
 
-    if (sd)
+    if (sd || (options & FILE_DIRECTORY_FILE))
     {
-        const struct sid *owner = sd_get_owner( sd );
+        const struct sid *owner = sd ? sd_get_owner( sd ) : NULL;
         size_t end = strlen( name );
         char *slash = NULL, saved = 0;
         int dir_fd = root ? get_unix_fd( root ) : AT_FDCWD;
@@ -263,9 +263,10 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
 
         if (!owner)
             owner = token_get_owner( current->process->token );
-        mode = sd_to_mode( sd, owner );
+        /* a directory's read-only attribute goes into the xattr (ntdll); it stays writable, as on Windows */
+        mode = sd ? sd_to_mode( sd, owner ) : 0777;
 
-        /* B41: a new file or directory in a setgid directory of the system group (the machine root) takes that
+        /* B41: a new file or directory in a directory of the system group (the machine root) takes that
          * group; its ACEs for SYSTEM, the service accounts, Administrators and Everyone give the group bits, as
          * file_set_sd does for a DACL set later. Without them a folder that grants only SYSTEM and NetworkService
          * (Office's licensing folder) was made with mode 0 and could not even be opened by its creator. */
@@ -275,7 +276,16 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
             /* ponytail: the parent is looked up apart from the create; one who can swap a component of the creator's
              * path in between controls where the file goes anyway (a create in place would need open_fd's help) */
             if (slash) { saved = slash[1]; slash[1] = 0; }
-            if (!fstatat( dir_fd, slash ? name : ".", &st_dir, 0 ) && (st_dir.st_mode & S_ISGID))
+            if (fstatat( dir_fd, slash ? name : ".", &st_dir, 0 )) st_dir.st_mode = 0;  /* open_fd reports it */
+            else if (!sd)
+                /* BXSRV-25 (Q1), BWO-2: C:\ProgramData and the folders made there without a descriptor of their own. On
+                 * Windows they inherit an entry that lets every user add files and folders, which only their maker or an
+                 * administrator removes: a sticky folder that everybody may write, as setup makes ProgramData. A folder that
+                 * a user's program makes stays as it is: in a sticky one an elevated program could not remove other
+                 * users' files, since the folder is the user's. */
+                open_folder = sysrun_is_machine_folder( &st_dir ) &&
+                              (st_dir.st_mode & (S_ISVTX | S_IWOTH)) == (S_ISVTX | S_IWOTH);
+            else if ((in_machine = sysrun_is_machine_folder( &st_dir )) || (st_dir.st_mode & S_ISGID))
             {
                 mode = sd_system_group_mode( sd, st_dir.st_gid, mode );
                 /* the creator is the Unix owner and, to create here at all, a member of the system group: when
@@ -289,8 +299,6 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
             if (slash) slash[1] = saved;
         }
     }
-    else if (options & FILE_DIRECTORY_FILE)
-        mode = 0777;  /* a directory's read-only attribute goes into the xattr (ntdll); it stays writable, as on Windows */
     else
         mode = (attrs & FILE_ATTRIBUTE_READONLY) ? 0444 : 0666;
 
@@ -306,7 +314,7 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
 
     access = map_access( access, &file_type.mapping );
 
-    if (sd && sysrun_machine_root() && disposition != FILE_OPEN && disposition != FILE_OVERWRITE)
+    if ((open_folder || (sd && sysrun_machine_root())) && disposition != FILE_OPEN && disposition != FILE_OVERWRITE)
     {
         struct stat st_old;
         int dir_fd = root ? get_unix_fd( root ) : AT_FDCWD;
@@ -320,11 +328,16 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
     if (is_new)
     {
         /* WineExplorer BXSRV-25: in the machine root the parent's default ACL limits a new entry's mode, so the write bit
-         * that the descriptor gives every user would be lost */
+         * that the descriptor gives every user would be lost. A user's program can do that only to what is its own. */
         struct stat st_new;
         int unix_fd = get_unix_fd( fd );
 
-        if (unix_fd != -1 && !fstat( unix_fd, &st_new ) && sysrun_owns_for_current( &st_new ))
+        if (unix_fd == -1 || fstat( unix_fd, &st_new )) clear_error();
+        else if (open_folder)
+        {
+            if (sysrun_is_machine_folder( &st_new )) sysrun_fchmod( unix_fd, S_ISVTX | 0777 );
+        }
+        else if (sysrun_owns_for_current( &st_new ) || (in_machine && st_new.st_uid == getuid()))
         {
             if ((wanted & ~st_new.st_mode & 0777) && !sysrun_fchmod( unix_fd, (st_new.st_mode & 07000) | (wanted & 0777) ) &&
                 !fstat( unix_fd, &st_new )) mode = st_new.st_mode;
@@ -595,7 +608,8 @@ void sd_set_inherited_users( int unix_fd, const struct security_descriptor *sd )
     unsigned int i;
     ssize_t size;
 
-    if (!sysrun_machine_root() || fstat( unix_fd, &st ) || !S_ISDIR( st.st_mode ) || st.st_gid != sysrun_group()) return;
+    if (!sysrun_machine_root() || fstat( unix_fd, &st ) || !S_ISDIR( st.st_mode )) return;
+    if (st.st_gid != sysrun_group() && st.st_uid != getuid()) return;
     if (!(dacl = sd_get_dacl( sd, &present )) || !present) return;
     for (i = 0, ace = ace_first( dacl ); i < dacl->count; i++, ace = ace_next( ace ))
     {
@@ -611,11 +625,14 @@ void sd_set_inherited_users( int unix_fd, const struct security_descriptor *sd )
     raised = sysrun_raise_for_current();
     if ((size = fgetxattr( unix_fd, name, &posix, sizeof(posix) )) >= (ssize_t)sizeof(posix.version) && posix.version == 2)
     {
-        for (i = 0; i < (size - sizeof(posix.version)) / sizeof(posix.entry[0]); i++)
+        /* a user's folder: only when its default ACL comes from the machine root */
+        for (i = 0; st.st_gid != sysrun_group() && i < (size - sizeof(posix.version)) / sizeof(posix.entry[0]); i++)
+            if (posix.entry[i].tag == 0x08 /* ACL_GROUP */ && posix.entry[i].id == sysrun_group()) st.st_gid = sysrun_group();
+        for (i = 0; st.st_gid == sysrun_group() && i < (size - sizeof(posix.version)) / sizeof(posix.entry[0]); i++)
         {
             if (posix.entry[i].tag != 0x20 /* ACL_OTHER */ || posix.entry[i].perm == users) continue;
             posix.entry[i].perm = users;
-            owner = sysrun_owner_raise( &st );
+            owner = st.st_uid != getuid() && sysrun_owner_raise( &st );
             if (fsetxattr( unix_fd, name, &posix, size, 0 ))
                 fprintf( stderr, "wineserver: a folder's rights for new files were not set: %s\n", strerror( errno ));
             sysrun_owner_drop( owner );
@@ -737,7 +754,6 @@ static int file_set_sd_mode( struct object *obj, const struct security_descripto
             file_set_error();
             return 0;
         }
-        sd_set_inherited_users( unix_fd, sd );
     }
     return 1;
 }

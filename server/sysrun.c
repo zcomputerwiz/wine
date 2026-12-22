@@ -638,6 +638,12 @@ void sysrun_owner_drop( int raised )
     if (raised) restore_file_uid();
 }
 
+int sysrun_is_machine_folder( const struct stat *st )
+{
+    return sysrun_active && S_ISDIR( st->st_mode ) && st->st_gid == system_gid &&
+           (!st->st_uid || st->st_uid == sysrun_admins_uid() || st->st_uid == session0_hive_owner());
+}
+
 /* The folder that path names an entry of, opened (O_PATH), and the entry's name in leaf; -1 when it is not a folder of
  * the machine root as described above. errno is kept. The caller has the system group raised. */
 static int open_machine_folder( const char *path, char leaf[NAME_MAX + 1] )
@@ -656,8 +662,7 @@ static int open_machine_folder( const char *path, char leaf[NAME_MAX + 1] )
     memcpy( dir, path, start );
     strcpy( dir + start, start ? "" : "." );
     if ((fd = open( dir, O_PATH | O_DIRECTORY | O_CLOEXEC )) == -1) goto done;
-    if (!fstat( fd, &st ) && st.st_gid == system_gid &&
-        (!st.st_uid || st.st_uid == admins_uid || st.st_uid == session0_hive_owner())) goto done;
+    if (!fstat( fd, &st ) && sysrun_is_machine_folder( &st )) goto done;
     close( fd );
     fd = -1;
 done:
@@ -776,7 +781,15 @@ int sysrun_open( const char *path, int flags, mode_t mode )
 {
     int raised = sysrun_raise_for_current(), ret = -1, done, tries;
 
-    if (!raised) return open( path, flags, mode );
+    if (!raised)
+    {
+        ret = open( path, flags, mode );
+        /* another user's file in a sticky folder, opened to read by a program that would make it if it were not there:
+         * fs.protected_regular refuses that with O_CREAT */
+        if (ret == -1 && errno == EACCES && sysrun_active && (flags & O_CREAT) && !(flags & (O_ACCMODE | O_EXCL | O_TRUNC)) &&
+            (ret = open( path, flags & ~O_CREAT )) == -1) errno = EACCES;
+        return ret;
+    }
     if (flags & O_CREAT)
     {
         /* what is there is opened without O_CREAT (fs.protected_regular refuses that on another user's file in a sticky

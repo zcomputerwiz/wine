@@ -421,6 +421,7 @@ static int dir_set_sd_mode( struct object *obj, const struct security_descriptor
             file_set_error();
             return 0;
         }
+        sd_set_inherited_users( unix_fd, sd );
     }
     return 1;
 }
