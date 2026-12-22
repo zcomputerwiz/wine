@@ -85,6 +85,7 @@
 #define PROTECTOR_DOMAIN_BACKUP 3
 #define PROTECTOR_ACTIVE        0
 #define PROTECTOR_PENDING       1
+#define PROTECTOR_KEPT          2  /* a "file" protector that stays beside a password on purpose (4.8.5) */
 
 static const char derive_label[] = "WineDPAPI1";
 static const char kcv_label[] = "wex-kcv";
@@ -230,7 +231,7 @@ static int wexprot_find( const unsigned char *data, size_t size, const struct si
             if (!take_u16( &r, &type ) || !take_u16( &r, &state ) || !take_u32( &r, &len ) ||
                 !(payload = take( &r, len )))
                 return 0;
-            if (type == PROTECTOR_FILE && (state == PROTECTOR_ACTIVE || state == PROTECTOR_PENDING) &&
+            if (type == PROTECTOR_FILE && state <= PROTECTOR_KEPT &&
                 len == SECRET_SIZE && !cur.file_secret)
                 cur.file_secret = payload;
             /* PROTECTOR_PASSWORD and PROTECTOR_DOMAIN_BACKUP are opened by the logon step, not here; unknown types
