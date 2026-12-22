@@ -9,6 +9,7 @@
 #include "config.h"
 #include <stdlib.h>
 #include <stdio.h>
+#include <string.h>
 #include "ntstatus.h"
 #include "waylanddrv.h"
 #include "wexwayland.h"
@@ -45,6 +46,78 @@ static NTSTATUS open_current_user(HANDLE *key)
     RtlInitUnicodeString(&name, path_w);
     InitializeObjectAttributes(&attr, &name, OBJ_CASE_INSENSITIVE, NULL, NULL);
     return NtOpenKey(key, KEY_ALL_ACCESS, &attr);
+}
+
+/* The name of a value of Software\\Wine\\Wayland, one per socket: the runtime directory and the socket's name.
+ * wexhost (waylandwm.c, wm_shell_socket) computes the same for the shell's value. */
+static void socket_value_name(const char *prefix, const char *socket, WCHAR value_name[64])
+{
+    const char *p, *runtime = getenv("XDG_RUNTIME_DIR");
+    unsigned int i, hash = 2166136261u;
+    char buffer[64];
+
+    for (p = runtime ? runtime : ""; *p; ++p) hash = (hash ^ (unsigned char)*p) * 16777619u;
+    for (p = socket; *p; ++p) hash = (hash ^ (unsigned char)*p) * 16777619u;
+    snprintf(buffer, sizeof(buffer), "%s_%08x", prefix, hash);
+    for (i = 0; (value_name[i] = buffer[i]); ++i) {}
+}
+
+static BOOL is_elevated(void)
+{
+    TOKEN_ELEVATION elevation;
+    HANDLE token;
+    ULONG size;
+    NTSTATUS status;
+
+    if (NtOpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return TRUE;
+    status = NtQueryInformationToken(token, TokenElevation, &elevation, sizeof(elevation), &size);
+    NtClose(token);
+    return status || elevation.TokenIsElevated;
+}
+
+/* The socket the shell of this Wine server is on, when this process was given the ordinary socket of the same session.
+ * The shell publishes three strings: its runtime directory, the ordinary socket and its own. Any program of the user can
+ * write there: only a plain name is taken, which means a socket in our own runtime directory, and an elevated program,
+ * whose launcher gave it a checked name, does not look. */
+BOOL wayland_get_shell_socket(char *name, unsigned int size)
+{
+    const char *display = getenv("WAYLAND_DISPLAY"), *runtime = getenv("XDG_RUNTIME_DIR");
+    char buffer[512];
+    KEY_VALUE_PARTIAL_INFORMATION *info = (void *)buffer;
+    const char *str[3], *p, *end;
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING key_name, value;
+    WCHAR value_name[64];
+    HANDLE user, key;
+    NTSTATUS status;
+    unsigned int i;
+    ULONG len;
+
+    if (!display) display = "wayland-0";
+    if (!runtime || strchr(display, '/') || is_elevated() || open_current_user(&user)) return FALSE;
+    RtlInitUnicodeString(&key_name, u"Software\\Wine\\Wayland");
+    InitializeObjectAttributes(&attr, &key_name, OBJ_CASE_INSENSITIVE, user, NULL);
+    status = NtOpenKey(&key, KEY_QUERY_VALUE, &attr);
+    NtClose(user);
+    if (status) return FALSE;
+    socket_value_name("Shell", display, value_name);
+    RtlInitUnicodeString(&value, value_name);
+    status = NtQueryValueKey(key, &value, KeyValuePartialInformation, info, sizeof(buffer), &len);
+    NtClose(key);
+    if (status || info->Type != REG_BINARY) return FALSE;
+
+    p = (const char *)info->Data;
+    end = p + info->DataLength;
+    for (i = 0; i < ARRAY_SIZE(str); ++i)
+    {
+        str[i] = p;
+        if (!(p = memchr(p, 0, end - p))) return FALSE;
+        ++p;
+    }
+    if (p != end || strcmp(str[0], runtime) || strcmp(str[1], display)) return FALSE;
+    if (!*str[2] || strlen(str[2]) >= size || strchr(str[2], '/') || !strcmp(str[2], display)) return FALSE;
+    strcpy(name, str[2]);
+    return TRUE;
 }
 
 static void zone_size(void *data, struct xx_zone_v1 *zone, int32_t width, int32_t height)
@@ -102,22 +175,17 @@ void wayland_zones_init(void)
     OBJECT_ATTRIBUTES attr;
     UNICODE_STRING name, value;
     WCHAR value_name[64], lock_name[96];
-    char buffer[4096], *display = getenv("WAYLAND_DISPLAY"), *runtime = getenv("XDG_RUNTIME_DIR");
+    char buffer[4096];
     KEY_VALUE_PARTIAL_INFORMATION *info = (void *)buffer;
     ULONG size;
-    unsigned int hash = 2166136261u;
     unsigned int i;
-    const char *p;
     struct wayland_output *output;
     struct wl_output *primary = NULL;
 
     if (!process_wayland.zone_manager) return;
     /* Serialize creation across Wine processes, including terminal launches.
-     * Values are scoped to the socket path, not inherited environment tokens. */
-    for (p = runtime ? runtime : ""; *p; ++p) hash = (hash ^ (unsigned char)*p) * 16777619u;
-    for (p = display ? display : "wayland-0"; *p; ++p) hash = (hash ^ (unsigned char)*p) * 16777619u;
-    snprintf(buffer, sizeof(buffer), "Zone_%08x", hash);
-    for (i = 0; (value_name[i] = buffer[i]); ++i) {}
+     * Values are scoped to the socket this process is connected to, not to inherited environment tokens. */
+    socket_value_name("Zone", process_wayland.socket_name, value_name);
     RtlInitUnicodeString(&value, value_name);
     /* one of Wine's internal locks (wine/internal_lock.h), out of \BaseNamedObjects */
     snprintf(buffer, sizeof(buffer), WINE_INTERNAL_LOCK_DIR_FMT "WineWaylandZones", NtCurrentTeb()->Peb->SessionId);

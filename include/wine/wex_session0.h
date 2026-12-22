@@ -474,6 +474,7 @@ typedef char wex_session0_hive_save_size_check[sizeof(struct wex_session0_hive_s
 /* Keys that stay in each session's own server: per-session state that differs between sessions (devices,
  * display, drive and port mappings, computer name state, the service manager's instance counter, Safe Mode's
  * SafeBoot\Option, which each session's wineboot writes from the boot mode, the volatile hardware tree).
+ * ProfileList is not one of them: a profile is the machine's, and one registered later must be seen at once (B302).
  * Paths relative to \Registry\Machine and \Registry\User\.Default; a key matches
  * when its path equals an entry or continues it with a backslash (wex_session_key_match). Compared without regard
  * to case.
@@ -501,7 +502,6 @@ typedef char wex_session0_hive_save_size_check[sizeof(struct wex_session0_hive_s
     "System\\CurrentControlSet\\Control\\SafeBoot\\Option", \
     "System\\ControlSet001\\Services\\Tcpip\\Parameters", \
     "System\\CurrentControlSet\\Services\\Tcpip\\Parameters", \
-    "Software\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList", \
     "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders", \
     "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders", \
     "Software\\Wine\\Drives", \

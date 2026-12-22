@@ -173,6 +173,66 @@ static void test_AccentColor( IUISettings3 *uisettings3 )
     if (default_palette_len) set_accent_palette( default_palette, default_palette_len );
 }
 
+/* A palette of the user's is read and stays as it is, whatever its size (Wine only: it writes the user's settings) */
+static void test_user_palette( IUISettings3 *uisettings3 )
+{
+    static const WCHAR accent_key[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent";
+    static const DWORD sizes[] = { 28, 32, 40, 8 };
+    DWORD saved[16], saved_len = sizeof(saved), palette[10], read[10], len, type, i;
+    BOOL had_palette;
+    LSTATUS res;
+    Color value;
+    HRESULT hr;
+    HKEY hkey;
+
+    if (strcmp( winetest_platform, "wine" ))
+    {
+        skip( "the user's accent palette is left alone on Windows.\n" );
+        return;
+    }
+
+    res = RegCreateKeyExW( HKEY_CURRENT_USER, accent_key, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &hkey, NULL );
+    ok( !res, "RegCreateKeyExW failed, error %ld.\n", res );
+    if (res) return;
+    had_palette = !RegQueryValueExW( hkey, L"AccentPalette", NULL, &type, (BYTE *)saved, &saved_len ) && type == REG_BINARY;
+
+    for (i = 0; i < ARRAY_SIZE(palette); i++) palette[i] = 0x00102030 + i * 0x00010101;
+    for (i = 0; i < ARRAY_SIZE(sizes); i++)
+    {
+        winetest_push_context( "%lu bytes", sizes[i] );
+        res = RegSetValueExW( hkey, L"AccentPalette", 0, REG_BINARY, (const BYTE *)palette, sizes[i] );
+        ok( !res, "RegSetValueExW failed, error %ld.\n", res );
+        if (sizes[i] >= 28)
+        {
+            test_single_accent( uisettings3, UIColorType_Accent, palette[3] );
+            test_single_accent( uisettings3, UIColorType_AccentDark3, palette[6] );
+            test_single_accent( uisettings3, UIColorType_AccentLight3, palette[0] );
+        }
+        else
+        {
+            hr = IUISettings3_GetColorValue( uisettings3, UIColorType_Accent, &value );
+            ok( hr == S_OK, "got hr %#lx.\n", hr );
+        }
+        len = sizeof(read);
+        res = RegQueryValueExW( hkey, L"AccentPalette", NULL, &type, (BYTE *)read, &len );
+        ok( !res && type == REG_BINARY && len == sizes[i], "got error %ld, type %lu, size %lu.\n", res, type, len );
+        ok( !memcmp( read, palette, min( len, sizes[i] ) ), "the palette changed.\n" );
+        winetest_pop_context();
+    }
+
+    /* a value of another type is no palette */
+    RegSetValueExW( hkey, L"AccentPalette", 0, REG_SZ, (const BYTE *)L"x", sizeof(L"x") );
+    hr = IUISettings3_GetColorValue( uisettings3, UIColorType_Accent, &value );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    len = sizeof(read);
+    res = RegQueryValueExW( hkey, L"AccentPalette", NULL, &type, (BYTE *)read, &len );
+    ok( !res && type == REG_BINARY && len >= 28, "got error %ld, type %lu, size %lu.\n", res, type, len );
+
+    if (had_palette) RegSetValueExW( hkey, L"AccentPalette", 0, REG_BINARY, (const BYTE *)saved, saved_len );
+    else RegDeleteValueW( hkey, L"AccentPalette" );
+    RegCloseKey( hkey );
+}
+
 static void test_UIElementColor( IUISettings *uisettings )
 {
     static const struct
@@ -342,6 +402,7 @@ static void test_UISettings(void)
 
     test_AnimationsEnabled( uisettings );
     test_AccentColor( uisettings3 );
+    test_user_palette( uisettings3 );
 
     default_theme = get_app_theme();
 

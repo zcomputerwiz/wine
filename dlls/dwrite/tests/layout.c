@@ -5586,8 +5586,16 @@ static void test_system_fallback(void)
     tests[] =
     {
         { { 0x25d4, 0}, L"Segoe UI Symbol;Meiryo UI" },
+        { { 0x03c0, 0}, L"Segoe UI" },
+        { { 0x2044, 0}, L"Segoe UI" },
+        { { 0x2080, 0}, L"Segoe UI" },
+        { { 0x207b, 0}, L"Segoe UI" },
+        { { 0x20ac, 0}, L"Segoe UI" },
+        { { 0x2211, 0}, L"Segoe UI;Segoe UI Symbol" },
     };
+    IDWriteFontCollection *collection;
     IDWriteFontFallback *fallback;
+    BOOL has_fonts = FALSE;
     IDWriteFactory2 *factory;
     IDWriteFont *font;
     UINT32 i, length;
@@ -5605,6 +5613,12 @@ static void test_system_fallback(void)
     hr = IDWriteFactory2_GetSystemFontFallback(factory, &fallback);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
 
+    hr = IDWriteFactory_GetSystemFontCollection((IDWriteFactory *)factory, &collection, FALSE);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    IDWriteFontCollection_FindFamilyName(collection, L"Segoe UI Symbol", &i, &has_fonts);
+    if (!has_fonts) IDWriteFontCollection_FindFamilyName(collection, L"DejaVu Sans", &i, &has_fonts);
+    IDWriteFontCollection_Release(collection);
+
     for (i = 0; i < ARRAY_SIZE(tests); ++i)
     {
         font = NULL;
@@ -5616,6 +5630,7 @@ static void test_system_fallback(void)
         if (hr != S_OK) continue;
         ok(length == 1, "Unexpected length %u\n", length);
         ok(scale == 1.0f, "got %f\n", scale);
+        ok(font || !has_fonts, "No font for %#x.\n", tests[i].text[0]);
         if (!font) continue;
 
         get_font_name(font, name, ARRAY_SIZE(name));
@@ -5624,7 +5639,6 @@ static void test_system_fallback(void)
 
         hr = IDWriteFont_HasCharacter(font, g_source[0], &exists);
         ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
-        todo_wine
         ok(exists, "%s missing character %#x\n", wine_dbgstr_w(name), g_source[0]);
 
         IDWriteFont_Release(font);

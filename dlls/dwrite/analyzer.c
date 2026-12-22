@@ -232,12 +232,21 @@ static const struct fallback_description
 }
 system_fallback_config[] =
 {
+    /* Control characters are not drawn. Noto Sans has glyphs for some, and
+       its metrics would make the line higher. The same goes for the invisible
+       characters of General Punctuation below, and U+FFFC. */
+    { "0000-001F, 007F-009F",   L"Tahoma" },
+
     /* Latin, Combining Diacritical Marks */
-    { "0000-007F, 0080-00FF, 0100-017F, 0180-024F, "
-      "0250-02AF, 02B0-02FF, 0300-036F", L"Tahoma" },
+    { "0020-007E, 00A0-00FF, 0100-017F, 0180-024F, "
+      "0250-02AF, 02B0-02FF, 0300-036F", L"Tahoma, Noto Sans, DejaVu Sans" },
+
+    /* Greek and Coptic - 0370-03FF
+       Greek Extended   - 1F00-1FFF */
+    { "0370-03FF, 1F00-1FFF",   L"Noto Sans, DejaVu Sans, Tahoma" },
 
     /* Cyrillic, Cyrillic Supplement */
-    { "0400-052F",              L"Tahoma" },
+    { "0400-052F",              L"Tahoma, Noto Sans, DejaVu Sans" },
 
     { "0530-058F, FB10-FB1C",   L"Noto Sans Armenian" },
 
@@ -312,20 +321,64 @@ system_fallback_config[] =
        Phonetic Extensions Supplement - 1D80-1DBF
        Latin Extended Additional      - 1E00-1EFF */
     { "1D00-1D7F, 1D80-1DBF, "
-      "1E00-1EFF",              L"Noto Sans" },
+      "1E00-1EFF",              L"Noto Sans, DejaVu Sans" },
+
+    /* General Punctuation         - 2000-205F (202F is with Mongolian)
+       Superscripts and Subscripts - 2070-209F
+       Currency Symbols            - 20A0-20CF
+       Letterlike Symbols          - 2100-214F
+       Number Forms                - 2150-218F
+       Supplemental Punctuation    - 2E00-2E7F
+       Latin Extended-D            - A720-A7FF, with Modifier Tone Letters
+       Latin ligatures             - FB00-FB06 */
+    { "2000-200A, 2010-2027, 2030-205F, 2070-209F, "
+      "20A0-20CF, 2100-214F, 2150-218F, "
+      "2E00-2E7F, A700-A7FF, FB00-FB06, "
+      "FFFD",                   L"Noto Sans, DejaVu Sans, Noto Sans Math, Noto Sans Symbols" },
+
+    /* Combining Diacritical Marks for Symbols - 20D0-20FF */
+    { "20D0-20FF",              L"Noto Sans Symbols, Noto Sans Math, DejaVu Sans" },
 
     /* Arrows - 2190-21FF */
-    { "2190-21FF",              L"Noto Sans Symbols" },
+    { "2190-21FF",              L"Noto Sans Symbols, Noto Sans Math, DejaVu Sans" },
+
+    /* Mathematical Operators - 2200-22FF */
+    { "2200-22FF",              L"Noto Sans Math, DejaVu Sans, Tahoma" },
+
+    /* Miscellaneous Mathematical Symbols-A  - 27C0-27EF
+       Supplemental Arrows-A                 - 27F0-27FF
+       Supplemental Arrows-B                 - 2900-297F
+       Miscellaneous Mathematical Symbols-B  - 2980-29FF
+       Supplemental Mathematical Operators   - 2A00-2AFF
+       Mathematical Alphanumeric Symbols     - 1D400-1D7FF */
+    { "27C0-27EF, 27F0-27FF, "
+      "2900-297F, 2980-29FF, 2A00-2AFF, "
+      "1D400-1D7FF",            L"Noto Sans Math, DejaVu Sans" },
+
+    /* Miscellaneous Technical - 2300-23FF
+       Control Pictures        - 2400-243F
+       OCR                     - 2440-245F
+       Box Drawing             - 2500-257F
+       Block Elements          - 2580-259F
+       Geometric Shapes        - 25A0-25FF
+       Braille Patterns        - 2800-28FF */
+    { "2300-23FF, 2400-243F, 2440-245F, "
+      "2500-257F, 2580-259F, 25A0-25FF, "
+      "2800-28FF",              L"Noto Sans Symbols2, Noto Sans Symbols 2, DejaVu Sans, Noto Sans Math" },
+
+    /* Enclosed Alphanumerics           - 2460-24FF
+       Enclosed Alphanumeric Supplement - 1F100-1F1FF */
+    { "2460-24FF, 1F100-1F1FF", L"Noto Sans Symbols, Noto Sans Symbols2, Noto Sans Symbols 2, DejaVu Sans" },
 
     /* Miscellaneous Symbols - 2600-26FF */
-    { "2600-26FF",              L"Noto Sans Symbols2, Noto Sans Symbols 2, Noto Sans Symbols" },
+    { "2600-26FF",              L"Noto Sans Symbols2, Noto Sans Symbols 2, Noto Sans Symbols, DejaVu Sans" },
 
     /* Dingbats - 2700-27BF */
-    { "2700-27BF",              L"Noto Sans Symbols2, Noto Sans Symbols 2" },
+    { "2700-27BF",              L"Noto Sans Symbols2, Noto Sans Symbols 2, DejaVu Sans" },
 
     /* Misc Symbols and Arrows - 2B00-2BFF
        Supplemental Arrows-C   - 1F800-1F8FF */
-    { "2B00-2BFF, 1F800-1F8FF", L"Noto Sans Symbols2, Noto Sans Symbols 2" },
+    { "2B00-2BFF, 1F800-1F8FF", L"Noto Sans Symbols2, Noto Sans Symbols 2, Noto Sans Math, DejaVu Sans" },
 
     { "2C80-2CFF",              L"Noto Sans Coptic" },
     { "2D30-2D7F",              L"Noto Sans Tifinagh" },
@@ -2686,7 +2739,7 @@ static HRESULT fallback_map_characters(const struct dwrite_fontfallback *fallbac
 
     /* Mapping was found, but either font couldn't be created or there's no font that supports given input. */
     *ret_font = NULL;
-    *ret_length = length;
+    *ret_length = mapped;
 
     return S_OK;
 }

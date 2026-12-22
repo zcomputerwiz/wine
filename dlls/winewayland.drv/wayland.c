@@ -327,6 +327,36 @@ static const struct wl_registry_listener registry_listener = {
 };
 
 /**********************************************************************
+ *          connect_display
+ *
+ * A Windows program started from a native one has inherited the ordinary socket, where it may not ask for the focus.
+ * When the shell of this Wine server runs in the same session, use the socket the shell is on. In every other case,
+ * and when that socket does not answer, connect as usual.
+ */
+static struct wl_display *connect_display(void)
+{
+    struct wl_display *display;
+    char name[108];
+
+    if (!getenv("WAYLAND_SOCKET") && wayland_get_shell_socket(name, sizeof(name)))
+    {
+        if ((display = wl_display_connect(name)))
+        {
+            /* one plain roundtrip before anything is bound: nothing has to be undone when it fails */
+            if (wl_display_roundtrip(display) >= 0 && (process_wayland.socket_name = strdup(name)))
+            {
+                TRACE("using the shell's socket %s\n", debugstr_a(name));
+                return display;
+            }
+            wl_display_disconnect(display);
+        }
+        WARN("the shell's socket %s does not answer\n", debugstr_a(name));
+    }
+    if (!(process_wayland.socket_name = getenv("WAYLAND_DISPLAY"))) process_wayland.socket_name = "wayland-0";
+    return wl_display_connect(NULL);
+}
+
+/**********************************************************************
  *          wayland_process_init
  *
  *  Initialise the per process wayland objects.
@@ -336,7 +366,7 @@ BOOL wayland_process_init(void)
 {
     struct wl_display *wl_display_wrapper;
 
-    process_wayland.wl_display = wl_display_connect(NULL);
+    process_wayland.wl_display = connect_display();
     if (!process_wayland.wl_display)
         return FALSE;
 
