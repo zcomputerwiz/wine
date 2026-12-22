@@ -6144,15 +6144,6 @@ static BOOL user_destroy_window( HWND hwnd, BOOL winevent )
 
     is_child = (get_window_long( hwnd, GWL_STYLE ) & WS_CHILD) != 0;
 
-    if (!is_child && (win_get_flags( hwnd ) & (WIN_SHELL_NOTIFIED | WIN_FULLSCREEN_CANDIDATE)))
-    {
-        /* destroyed while shown with the hide missed: DESTROYED, then the end of full screen (BINT-37) */
-        UINT wf = win_get_flags( hwnd );
-        win_set_flags( hwnd, 0, WIN_SHELL_NOTIFIED | WIN_FULLSCREEN_CANDIDATE );
-        if (wf & WIN_SHELL_NOTIFIED) notify_shell_hook( HSHELL_WINDOWDESTROYED, hwnd );
-        if (wf & WIN_FULLSCREEN_CANDIDATE) notify_shell_hook( HSHELL_FULLSCREENEXIT_WEX, hwnd );
-    }
-
     if (is_child)
     {
         if (!is_exiting_thread( GetCurrentThreadId() ))
@@ -6178,6 +6169,16 @@ static BOOL user_destroy_window( HWND hwnd, BOOL winevent )
     }
 
     if (!is_window( hwnd )) return TRUE;
+
+    if (!is_child && (win_get_flags( hwnd ) & (WIN_SHELL_NOTIFIED | WIN_FULLSCREEN_CANDIDATE)))
+    {
+        /* the hide above has told the shell hook window; here only when it did not. Not before the hide: the taskbar looks at
+         * the windows as soon as it is told, and would still find this one (BINT-37) */
+        UINT wf = win_get_flags( hwnd );
+        win_set_flags( hwnd, 0, WIN_SHELL_NOTIFIED | WIN_FULLSCREEN_CANDIDATE );
+        if (wf & WIN_SHELL_NOTIFIED) notify_shell_hook( HSHELL_WINDOWDESTROYED, hwnd );
+        if (wf & WIN_FULLSCREEN_CANDIDATE) notify_shell_hook( HSHELL_FULLSCREENEXIT_WEX, hwnd );
+    }
 
     /* Recursively destroy child windows */
     if (!is_child)

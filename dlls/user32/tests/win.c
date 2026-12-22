@@ -15348,6 +15348,19 @@ static INT_PTR CALLBACK shellhook_dlg_proc( HWND hwnd, UINT msg, WPARAM wp, LPAR
     return FALSE;
 }
 
+static unsigned int shellhook_told_at_hide;
+
+/* counts what the shell hook window has been told when the window is about to be hidden: it still is a visible window then */
+static LRESULT CALLBACK shellhook_hide_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
+{
+    if (msg == WM_WINDOWPOSCHANGING && (((WINDOWPOS *)lp)->flags & SWP_HIDEWINDOW))
+    {
+        shellhook_pump();
+        shellhook_told_at_hide = shellhook_count;
+    }
+    return DefWindowProcA( hwnd, msg, wp, lp );
+}
+
 static LRESULT CALLBACK shellhook_child_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
 {
     if (msg == WM_CLOSE) { DestroyWindow( hwnd ); PostQuitMessage( 0 ); return 0; }
@@ -15566,6 +15579,25 @@ static void test_shell_hook_notifications(void)
         CloseHandle( pi.hProcess );
         CloseHandle( pi.hThread );
     }
+
+    /* a visible full-screen window that is destroyed: told after it was hidden, not before */
+    cls.lpfnWndProc = shellhook_hide_proc;
+    cls.lpszClassName = "ShellHookHide";
+    RegisterClassA( &cls );
+    cls.lpfnWndProc = shellhook_proc;
+    cls.lpszClassName = "ShellHookTest";
+    hwnd = CreateWindowA( "ShellHookHide", "test", WS_POPUP, 0, 0, GetSystemMetrics( SM_CXSCREEN ), GetSystemMetrics( SM_CYSCREEN ),
+                          0, 0, cls.hInstance, NULL );
+    ShowWindow( hwnd, SW_SHOWNA );
+    shellhook_pump();
+    shellhook_count = 0;
+    shellhook_told_at_hide = ~0u;
+    DestroyWindow( hwnd );
+    ok( !shellhook_told_at_hide, "told %u times before the window was hidden\n", shellhook_told_at_hide );
+    shellhook_pump();
+    got = shellhook_codes();
+    ok( !strcmp( got, "2,36" ), "destroyed while shown: got \"%s\"\n", got );
+    UnregisterClassA( "ShellHookHide", cls.hInstance );
 
     /* the activation always tells the shell hook window */
     hwnd = CreateWindowA( "ShellHookTest", "test", WS_POPUP | WS_VISIBLE, 100, 100, 100, 100, 0, 0, cls.hInstance, NULL );
