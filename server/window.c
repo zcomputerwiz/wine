@@ -971,7 +971,7 @@ static user_handle_t find_window_to_activate( struct window *active, struct wind
             while (!is_toplevel( owner )) owner = owner->parent;
             if (!is_desktop_window( owner ) && can_activate_window( owner, thread, reason )) return owner->handle;
         }
-        for (win = active->is_linked ? get_next_window( active ) : NULL; win; win = get_next_window( win ))
+        for (win = active->is_linked && active->parent == parent ? get_next_window( active ) : NULL; win; win = get_next_window( win ))
             if (can_activate_window( win, thread, reason ) && !get_activation_rank( win, thread, reason )) return win->handle;
     }
 
@@ -2886,7 +2886,7 @@ DECL_HANDLER(set_window_placement)
 /* find the window to activate when the active one goes away */
 DECL_HANDLER(get_next_active_window)
 {
-    struct window *win = get_window( req->handle );
+    struct window *top, *win = get_window( req->handle );
 
     if (!win) return;
     if (req->reason > NEXT_WINDOW_MINIMIZE)
@@ -2894,9 +2894,10 @@ DECL_HANDLER(get_next_active_window)
         set_error( STATUS_INVALID_PARAMETER );
         return;
     }
-    while (!is_toplevel( win )) win = win->parent;
-    if (is_desktop_window( win )) return;
-    reply->next = find_window_to_activate( win, win->parent, current, req->reason );
+    /* a popup can be the active window inside another one after SetParent; the other one can be next then */
+    for (top = win; !is_toplevel( top ); top = top->parent) ;
+    if (is_desktop_window( top )) return;
+    reply->next = find_window_to_activate( win, top->parent, current, req->reason );
 }
 
 
