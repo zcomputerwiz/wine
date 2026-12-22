@@ -918,11 +918,53 @@ failed:
     return NULL;
 }
 
+/* check if a window can be activated when the windows of a thread go away; the same conditions as can_activate_window() in win32u */
+static bool can_activate_window( const struct window *win, const struct thread *thread )
+{
+    if (!win->thread || win->thread == thread) return false;
+    if (win->thread->process == thread->process && thread->process->is_terminating) return false;
+    return is_visible( win ) && !is_child( win ) && !is_minimized( win ) && !is_disabled( win );
+}
+
+/* find the window to activate when the windows of a thread, the active one among them, are destroyed by the server. The order is
+ * the one of activate_other_window() in win32u: the owner of a popup, the windows below in the z-order, then those from the
+ * top; tool windows last. */
+static user_handle_t find_window_to_activate( struct window *active, const struct thread *thread )
+{
+    struct window *owner, *win;
+    int tools;
+
+    if (is_desktop_window( active ) || !is_toplevel( active )) return 0;
+
+    if ((active->shared->info.style.ws & WS_POPUP) && (owner = get_user_object( active->owner, NTUSER_OBJ_WINDOW )))
+    {
+        while (!is_toplevel( owner )) owner = owner->parent;
+        if (!is_desktop_window( owner ) && can_activate_window( owner, thread )) return owner->handle;
+    }
+
+    for (tools = 0; tools < 2; tools++)
+    {
+        for (win = active->is_linked ? get_next_window( active ) : NULL; win; win = get_next_window( win ))
+            if (can_activate_window( win, thread ) && (tools || !(win->shared->info.style.ex & WS_EX_TOOLWINDOW)))
+                return win->handle;
+        for (win = get_first_child( active->parent ); win && win != active; win = get_next_window( win ))
+            if (can_activate_window( win, thread ) && (tools || !(win->shared->info.style.ex & WS_EX_TOOLWINDOW)))
+                return win->handle;
+    }
+    return 0;
+}
+
 /* destroy all windows belonging to a given thread */
 void destroy_thread_windows( struct thread *thread )
 {
-    user_handle_t handle = 0;
+    user_handle_t handle = 0, next = 0;
+    struct desktop *desktop = NULL;
     struct window *win;
+
+    /* the thread cannot activate another window any more: if it has the foreground window, the server does it */
+    if ((win = get_user_object( get_thread_foreground_window( thread ), NTUSER_OBJ_WINDOW )) && win->thread == thread &&
+        (next = find_window_to_activate( win, thread )))
+        desktop = (struct desktop *)grab_object( win->desktop );
 
     while ((win = next_user_handle( &handle, NTUSER_OBJ_WINDOW )))
     {
@@ -934,6 +976,12 @@ void destroy_thread_windows( struct thread *thread )
             detach_window_thread( win );
         }
         else free_window_handle( win );
+    }
+
+    if (desktop)
+    {
+        set_desktop_foreground_window( desktop, next );
+        release_object( desktop );
     }
 }
 

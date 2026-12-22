@@ -136,6 +136,8 @@ extern void post_message( user_handle_t win, unsigned int message,
                           lparam_t wparam, lparam_t lparam );
 extern void send_notify_message( user_handle_t win, unsigned int message,
                                  lparam_t wparam, lparam_t lparam );
+extern user_handle_t get_thread_foreground_window( struct thread *thread );
+extern void set_desktop_foreground_window( struct desktop *desktop, user_handle_t window );
 extern void post_win_event( struct thread *thread, unsigned int event,
                             user_handle_t win, unsigned int object_id,
                             unsigned int child_id, client_ptr_t proc,

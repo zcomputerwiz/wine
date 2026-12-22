@@ -697,6 +697,29 @@ static void set_foreground_input( struct desktop *desktop, struct process *proce
     SHARED_WRITE_END;
 }
 
+/* get the active window of a thread if the thread has the foreground */
+user_handle_t get_thread_foreground_window( struct thread *thread )
+{
+    struct thread_input *input = thread->queue ? thread->queue->input : NULL;
+
+    if (!input || !input->desktop || input->desktop->foreground_input != input) return 0;
+    return input->shared->active;
+}
+
+/* give the foreground to a window; its thread activates it when it gets the message */
+void set_desktop_foreground_window( struct desktop *desktop, user_handle_t window )
+{
+    struct thread *thread = get_window_thread( window );
+
+    if (!thread) return;
+    if (thread->queue && thread->queue->input && thread->queue->input->desktop == desktop)
+    {
+        set_foreground_input( desktop, thread->process, thread->queue->input );
+        send_notify_message( window, WM_WINE_SETACTIVEWINDOW, window, 0 );
+    }
+    release_object( thread );
+}
+
 /* get the hook table for a given thread */
 struct hook_table *get_queue_hooks( struct thread *thread )
 {
