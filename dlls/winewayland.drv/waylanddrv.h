@@ -368,6 +368,7 @@ struct wayland_surface
     RTL_ATOM wex_handle_atom;
     RTL_ATOM wex_native_atom, wex_controller_atom;
     BOOL wex_association_pending;
+    unsigned int wex_foreign_pid;        /* Unix pid of the hosted window's client while associated, 0: unknown */
     BOOL wex_minimized;
     BOOL wex_activation_pending;
     unsigned int wex_group, wex_focus, wex_focus_epoch;

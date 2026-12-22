@@ -175,6 +175,16 @@ done:
     if (update) NtUserPostMessage(hwnd, WM_WAYLAND_WEX_UPDATE, 0, 0);
 }
 
+static void wex_foreign_client(void *user_data, struct wex_window_v1 *window, uint32_t pid)
+{
+    struct wayland_win_data *data = wayland_win_data_get(user_data);
+    struct wayland_surface *surface;
+    if (!data) return;
+    surface = data->wayland_surface;
+    if (surface && surface->wex_window == window) surface->wex_foreign_pid = pid;
+    wayland_win_data_release(data);
+}
+
 static void wex_association(void *user_data, struct wex_window_v1 *window, uint32_t status)
 {
     HWND hwnd = user_data;
@@ -189,6 +199,8 @@ static void wex_association(void *user_data, struct wex_window_v1 *window, uint3
          * its atoms in the meantime, suppress the old response and send the
          * new pair after completing this one. */
         surface->wex_association_pending = FALSE;
+        /* The pid may be used again once the hosted window is gone. */
+        if (status != WEX_WINDOW_V1_ASSOCIATION_STATUS_PREPARED) surface->wex_foreign_pid = 0;
         surface->wex_host_attempted = FALSE;
         if ((ULONG_PTR)NtUserGetProp(hwnd, WEX_WAYLAND_NATIVE_PROP) == surface->wex_native_atom &&
             (ULONG_PTR)NtUserGetProp(hwnd, WEX_WAYLAND_CONTROLLER_PROP) == surface->wex_controller_atom)
@@ -403,6 +415,7 @@ static const struct wex_window_v1_listener wex_listener = {
     .configured_foreign = wex_configured,
     .foreign_pointer_capture = wex_pointer_capture,
     .foreign_resize = wex_resize,
+    .foreign_client = wex_foreign_client,
 };
 
 void wayland_wex_update_hosting(struct wayland_surface *surface)
@@ -586,6 +599,7 @@ static void update_foreign_association(struct wayland_surface *surface)
     surface->wex_native_atom = native;
     surface->wex_controller_atom = controller;
     surface->wex_association_pending = TRUE;
+    surface->wex_foreign_pid = 0;
     NtUserRemoveProp(surface->hwnd, WEX_WAYLAND_ASSOCIATION_PROP);
     NtUserRemoveProp(surface->hwnd, WEX_WAYLAND_GROUP_PROP);
     NtUserRemoveProp(surface->hwnd, WEX_WAYLAND_FOCUS_PROP);

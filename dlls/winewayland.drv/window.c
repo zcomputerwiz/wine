@@ -35,6 +35,7 @@
 #include "wexwayland.h"
 
 #include "wine/debug.h"
+#include "wine/server.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(waylanddrv);
 
@@ -886,12 +887,38 @@ static void wayland_scale_restore_rect(HWND hwnd, UINT old_scale, UINT new_scale
     NtUserSetWindowPlacement(hwnd, &wpl);
 }
 
+/* Whether the Unix process with this pid owns the window. The server knows only its own processes, so the client of another
+ * prefix, a process of its own there, matches none of them. FALSE when the owner cannot be opened. */
+static BOOL window_has_unix_pid(HWND hwnd, unsigned int unix_pid)
+{
+    OBJECT_ATTRIBUTES attr = { .Length = sizeof(attr) };
+    CLIENT_ID cid;
+    HANDLE thread;
+    DWORD pid, tid;
+    BOOL ret = FALSE;
+
+    if (!hwnd || !unix_pid || !(tid = NtUserGetWindowThread(hwnd, &pid))) return FALSE;
+    cid.UniqueProcess = 0;
+    cid.UniqueThread = ULongToHandle(tid);
+    if (NtOpenThread(&thread, THREAD_QUERY_LIMITED_INFORMATION, &attr, &cid)) return FALSE;
+    SERVER_START_REQ( get_thread_times )
+    {
+        req->handle = wine_server_obj_handle( thread );
+        if (!wine_server_call( req )) ret = reply->unix_pid > 0 && (unsigned int)reply->unix_pid == unix_pid;
+    }
+    SERVER_END_REQ;
+    NtClose(thread);
+    return ret;
+}
+
 /**********************************************************************
  *           WAYLAND_WindowMessage
  */
 LRESULT WAYLAND_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     struct wayland_win_data *data;
+    unsigned int client = 0;
+    HWND foreground;
     BOOL clear;
     switch (msg)
     {
@@ -971,9 +998,13 @@ LRESULT WAYLAND_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 data->wayland_surface->wex_group == WEX_WINDOW_V1_GROUP_STATUS_ACTIVE &&
                 data->wayland_surface->wex_focus == WEX_WINDOW_V1_FOCUS_TARGET_NATIVE &&
                 !(NtUserGetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE)) clear = TRUE;
+            if (data->wayland_surface) client = data->wayland_surface->wex_foreign_pid;
             wayland_win_data_release(data);
         }
-        if (clear && NtUserGetForegroundWindow() != hwnd) NtUserSetForegroundWindowInternal(hwnd);
+        /* A hosted Wine program of this session takes the foreground for its own window when it gets the keyboard. The
+         * frame must not take it back: the keys would go to the shell. */
+        if (clear && (foreground = NtUserGetForegroundWindow()) != hwnd && !window_has_unix_pid(foreground, client))
+            NtUserSetForegroundWindowInternal(hwnd);
         return 0;
     default:
         FIXME("got window msg %x hwnd %p wp %lx lp %lx\n", msg, hwnd, (long)wp, lp);
