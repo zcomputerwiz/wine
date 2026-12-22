@@ -658,38 +658,23 @@ UINT msi_syshost_connect( MSIPACKAGE *package, DWORD arch )
     return ERROR_SUCCESS;
 }
 
-/* the binary to send: open, and its size (WEX_MSISYS_MAX_BINARY at most) */
-static HANDLE open_binary( const WCHAR *path, DWORD *size )
-{
-    LARGE_INTEGER len;
-    HANDLE file;
-
-    file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
-    if (file == INVALID_HANDLE_VALUE) return file;
-    if (!GetFileSizeEx( file, &len ) || !len.QuadPart || len.QuadPart > WEX_MSISYS_MAX_BINARY)
-    {
-        SetLastError( len.QuadPart ? ERROR_FILE_TOO_LARGE : ERROR_INVALID_DATA );
-        CloseHandle( file );
-        return INVALID_HANDLE_VALUE;
-    }
-    *size = len.LowPart;
-    return file;
-}
-
 /* the binary in CHUNK frames after its RUN frame (the caller holds run_cs: no other RUN in between); a large one
  * (Edge's installer is about 290 MB) is never held whole on either side */
-static UINT send_binary( struct msi_syshost *host, HANDLE file, DWORD size )
+static UINT send_binary( struct msi_syshost *host, IStream *stream, DWORD size )
 {
+    LARGE_INTEGER start = { .QuadPart = 0 };
     BYTE *buffer;
-    DWORD done = 0, got;
+    DWORD done = 0;
+    ULONG got;
     UINT ret = ERROR_SUCCESS;
 
+    if (FAILED(IStream_Seek( stream, start, STREAM_SEEK_SET, NULL ))) return ERROR_READ_FAULT;
     if (!(buffer = malloc( WEX_MSISYS_MAX_CHUNK ))) return ERROR_OUTOFMEMORY;
     while (done < size)
     {
-        if (!ReadFile( file, buffer, min( size - done, WEX_MSISYS_MAX_CHUNK ), &got, NULL ))
+        if (FAILED(IStream_Read( stream, buffer, min( size - done, WEX_MSISYS_MAX_CHUNK ), &got )))
         {
-            ret = GetLastError();
+            ret = ERROR_READ_FAULT;
             break;
         }
         if (!got)
@@ -708,89 +693,116 @@ static UINT send_binary( struct msi_syshost *host, HANDLE file, DWORD size )
     return ret;
 }
 
-UINT msi_syshost_run( MSIPACKAGE *package, DWORD arch, UINT kind, const GUID *guid, const WCHAR *action,
-                      const WCHAR *binary, const WCHAR *entry, BOOL async, UINT *code )
+/* an action that was sent to its host */
+struct msi_syshost_run
 {
-    struct wex_msisys_run run = { *guid, kind, async ? WEX_MSISYS_RUN_ASYNC : 0 };
+    struct run_wait wait;
     struct msi_syshost *host;
-    struct run_wait wait = { .guid = *guid };
+};
+
+static void free_run( struct msi_syshost_run *run )
+{
+    EnterCriticalSection( &run->host->cs );
+    list_remove( &run->wait.entry );
+    LeaveCriticalSection( &run->host->cs );
+    CloseHandle( run->wait.event );
+    free( run );
+}
+
+/* Send an action to its host. BINARY is the package's own stream (BXSRV-24): it never goes through a file in the
+ * temporary folder, which for an elevated program is the user's own, where any program of the user could put another
+ * one in its place. The stream belongs to the package's database, so this is called on the install's thread; waiting
+ * for the action (msi_syshost_wait) can be another's. */
+UINT msi_syshost_start( MSIPACKAGE *package, DWORD arch, UINT kind, const GUID *guid, const WCHAR *action,
+                        IStream *binary, const WCHAR *entry, BOOL async, struct msi_syshost_run **ret )
+{
+    struct wex_msisys_run frame = { *guid, kind, async ? WEX_MSISYS_RUN_ASYNC : 0 };
+    struct msi_syshost_run *run;
+    struct msi_syshost *host;
     BYTE *payload;
     char *entry_a = NULL;
-    HANDLE file;
-    DWORD size;
+    STATSTG stat;
     UINT r;
 
+    *ret = NULL;
     if (!action) action = L"";
-    run.action_size = (lstrlenW( action ) + 1) * sizeof(WCHAR);
+    frame.action_size = (lstrlenW( action ) + 1) * sizeof(WCHAR);
 
     if ((r = msi_syshost_connect( package, arch ))) return r;
     host = package->syshost[arch == SCS_64BIT_BINARY];
 
-    if ((file = open_binary( binary, &size )) == INVALID_HANDLE_VALUE)
-    {
-        UINT err = GetLastError();
-
-        ERR( "cannot read the binary %s: %u\n", debugstr_w(binary), err );
-        return err ? err : ERROR_FUNCTION_FAILED;
-    }
-    run.binary_size = size;
+    if (FAILED(IStream_Stat( binary, &stat, STATFLAG_NONAME ))) return ERROR_READ_FAULT;
+    if (!stat.cbSize.QuadPart) return ERROR_INVALID_DATA;
+    if (stat.cbSize.QuadPart > WEX_MSISYS_MAX_BINARY) return ERROR_FILE_TOO_LARGE;
+    frame.binary_size = stat.cbSize.LowPart;
     if (kind == WEX_MSISYS_KIND_DLL)
     {
         entry_a = strdupWtoA( entry );
-        run.entry_size = entry_a ? strlen( entry_a ) + 1 : 0;
+        frame.entry_size = entry_a ? strlen( entry_a ) + 1 : 0;
     }
-    else run.entry_size = (lstrlenW( entry ) + 1) * sizeof(WCHAR);
-    if (sizeof(run) + run.entry_size + run.action_size > WEX_MSISYS_MAX_FRAME ||
-            !(payload = malloc( sizeof(run) + run.entry_size + run.action_size )))
+    else frame.entry_size = (lstrlenW( entry ) + 1) * sizeof(WCHAR);
+    if (sizeof(frame) + frame.entry_size + frame.action_size > WEX_MSISYS_MAX_FRAME ||
+            !(payload = malloc( sizeof(frame) + frame.entry_size + frame.action_size )))
     {
-        CloseHandle( file );
         free( entry_a );
         return ERROR_OUTOFMEMORY;
     }
-    memcpy( payload, &run, sizeof(run) );
-    memcpy( payload + sizeof(run), kind == WEX_MSISYS_KIND_DLL ? (void *)entry_a : (void *)entry, run.entry_size );
-    memcpy( payload + sizeof(run) + run.entry_size, action, run.action_size );
+    memcpy( payload, &frame, sizeof(frame) );
+    memcpy( payload + sizeof(frame), kind == WEX_MSISYS_KIND_DLL ? (void *)entry_a : (void *)entry, frame.entry_size );
+    memcpy( payload + sizeof(frame) + frame.entry_size, action, frame.action_size );
     free( entry_a );
 
-    wait.event = CreateEventW( NULL, TRUE, FALSE, NULL );
-    EnterCriticalSection( &host->cs );
-    if (host->dead) wait.status = ERROR_BROKEN_PIPE;
-    else list_add_tail( &host->waits, &wait.entry );
-    LeaveCriticalSection( &host->cs );
-    if (wait.status)
+    if (!(run = calloc( 1, sizeof(*run) )) || !(run->wait.event = CreateEventW( NULL, TRUE, FALSE, NULL )))
     {
-        CloseHandle( wait.event );
-        CloseHandle( file );
+        free( run );
         free( payload );
-        return wait.status;
+        return ERROR_OUTOFMEMORY;
+    }
+    run->host = host;
+    run->wait.guid = *guid;
+    EnterCriticalSection( &host->cs );
+    if (host->dead) r = ERROR_BROKEN_PIPE;
+    else list_add_tail( &host->waits, &run->wait.entry );
+    LeaveCriticalSection( &host->cs );
+    if (r)
+    {
+        CloseHandle( run->wait.event );
+        free( run );
+        free( payload );
+        return r;
     }
 
     /* the RUN frame and its binary's chunks, with no other RUN in between */
     EnterCriticalSection( &host->run_cs );
     r = send_frame( host->pipe, &host->write_cs, WEX_MSISYS_RUN, 0, payload,
-                    sizeof(run) + run.entry_size + run.action_size, NULL, 0 ) ? send_binary( host, file, size )
-                                                                              : ERROR_BROKEN_PIPE;
+                    sizeof(frame) + frame.entry_size + frame.action_size, NULL, 0 )
+            ? send_binary( host, binary, frame.binary_size ) : ERROR_BROKEN_PIPE;
     LeaveCriticalSection( &host->run_cs );
-    CloseHandle( file );
     free( payload );
     if (r)
     {
         /* a binary cut short leaves the host waiting for the rest: the connection cannot go on */
-        ERR( "cannot send the binary %s: %u\n", debugstr_w(binary), r );
+        ERR( "cannot send the binary of %s: %u\n", debugstr_w(action), r );
         EnterCriticalSection( &host->cs );
-        list_remove( &wait.entry );
         host->dead = TRUE;
         LeaveCriticalSection( &host->cs );
-        CloseHandle( wait.event );
+        free_run( run );
         return r;
     }
-    WaitForSingleObject( wait.event, INFINITE );
-    EnterCriticalSection( &host->cs );
-    list_remove( &wait.entry );
-    LeaveCriticalSection( &host->cs );
-    CloseHandle( wait.event );
-    *code = wait.code;
-    return wait.status;
+    *ret = run;
+    return ERROR_SUCCESS;
+}
+
+/* wait for the host's answer and free the run; 0 with the action's result in *code, or why it did not run */
+UINT msi_syshost_wait( struct msi_syshost_run *run, UINT *code )
+{
+    UINT status;
+
+    WaitForSingleObject( run->wait.event, INFINITE );
+    *code = run->wait.code;
+    status = run->wait.status;
+    free_run( run );
+    return status;
 }
 
 void msi_syshost_stop( MSIPACKAGE *package )
