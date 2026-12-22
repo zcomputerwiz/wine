@@ -36,6 +36,7 @@
 
 #include "msipriv.h"
 #include "winemsi.h"
+#include "wine/wex_msisys.h"
 #include "wine/asm.h"
 #include "wine/debug.h"
 #include "wine/exception.h"
@@ -234,6 +235,72 @@ WCHAR *msi_create_temp_file( MSIDATABASE *db )
     return ret;
 }
 
+BOOL msi_install_is_elevated(void)
+{
+    TOKEN_ELEVATION elevation;
+    DWORD size;
+
+    return GetTokenInformation( GetCurrentProcessToken(), TokenElevation, &elevation, sizeof(elevation), &size ) &&
+           elevation.TokenIsElevated;
+}
+
+/* WineExplorer (BXSRV-24): a file for something of the package that is going to run or to be installed. An elevated
+ * install's is in %windir%\Installer, as on Windows (its MSI*.tmp): the temporary folder is the user's, and a program of
+ * the user that is not elevated could put its own file there in the place of this one. msi_create_temp_file otherwise */
+WCHAR *msi_create_program_file( MSIPACKAGE *package )
+{
+    WCHAR *path;
+
+    if (!msi_install_is_elevated()) return msi_create_temp_file( package->db );
+
+    if (!(path = malloc( MAX_PATH * sizeof(WCHAR) ))) return NULL;
+    if (msi_create_empty_local_file( path, L".tmp" ))
+    {
+        ERR( "cannot make a file in the Installer folder: %lu\n", GetLastError() );
+        free( path );
+        return NULL;
+    }
+    return path;
+}
+
+/* That folder keeps others from adding and renaming files, but this process has the user's uid, so the file itself is
+ * the user's, and a program that is not elevated may open it for writing. So an elevated install keeps it open without
+ * sharing that, from before it is checked until the install ends. NULL when that fails: somebody has it open */
+static HANDLE guard_program_file( const WCHAR *path )
+{
+    HANDLE file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
+
+    if (file != INVALID_HANDLE_VALUE) return file;
+    ERR( "cannot keep %s from being changed: %lu\n", debugstr_w(path), GetLastError() );
+    return NULL;
+}
+
+/* is the guarded file still what was written to it: the stream in the row's second field? */
+static BOOL is_same_as_stream( HANDLE file, MSIRECORD *row )
+{
+    static const DWORD chunk = 65536;
+    LARGE_INTEGER start = { .QuadPart = 0 };
+    IStream *stream;
+    BYTE *buf;
+    ULONG want;
+    DWORD got;
+    BOOL ret = FALSE;
+
+    if (MSI_RecordGetIStream( row, 2, &stream )) return FALSE;
+    if ((buf = malloc( 2 * chunk )) && SUCCEEDED(IStream_Seek( stream, start, STREAM_SEEK_SET, NULL )))
+    {
+        do
+        {
+            if (FAILED(IStream_Read( stream, buf, chunk, &want ))) break;
+            if (!ReadFile( file, buf + chunk, chunk, &got, NULL ) || got != want || memcmp( buf, buf + chunk, got )) break;
+            ret = !want;
+        } while (want);
+    }
+    free( buf );
+    IStream_Release( stream );
+    return ret;
+}
+
 static MSIBINARY *create_temp_binary(MSIPACKAGE *package, LPCWSTR source)
 {
     MSIRECORD *row;
@@ -244,7 +311,7 @@ static MSIBINARY *create_temp_binary(MSIPACKAGE *package, LPCWSTR source)
     DWORD sz, write;
     UINT r;
 
-    if (!(tmpfile = msi_create_temp_file( package->db ))) return NULL;
+    if (!(tmpfile = msi_create_program_file( package ))) return NULL;
 
     if (!(row = MSI_QueryGetRecord( package->db, L"SELECT * FROM `Binary` WHERE `Name` = '%s'", source ))) goto error;
     if (!(binary = calloc( 1, sizeof(MSIBINARY) ))) goto error;
@@ -266,6 +333,17 @@ static MSIBINARY *create_temp_binary(MSIPACKAGE *package, LPCWSTR source)
 
     CloseHandle( file );
     if (r != ERROR_SUCCESS) goto error;
+
+    if (msi_install_is_elevated())
+    {
+        if (!(binary->guard = guard_program_file( tmpfile ))) goto error;
+        if (!is_same_as_stream( binary->guard, row ))
+        {
+            ERR( "%s is not what was written to it\n", debugstr_w(tmpfile) );
+            CloseHandle( binary->guard );
+            goto error;
+        }
+    }
 
     binary->source = wcsdup( source );
     binary->tmpfile = tmpfile;
@@ -383,6 +461,7 @@ typedef struct
     INT type;
     GUID guid;
     DWORD arch;
+    BOOL syshost;  /* WineExplorer: runs as SYSTEM in session 0 (syshost.c) */
 } custom_action_info;
 
 static void free_custom_action_data( custom_action_info *info )
@@ -485,6 +564,16 @@ static UINT custom_proc_wrapper( MsiCustomActionEntryPoint entry, MSIHANDLE hins
 
 UINT CDECL __wine_msi_call_dll_function(DWORD client_pid, const GUID *guid)
 {
+    WCHAR endpoint[12];
+
+    swprintf(endpoint, ARRAY_SIZE(endpoint), L"msi%x", client_pid);
+    return custom_call_dll_function(endpoint, guid, NULL);
+}
+
+/* WineExplorer: the SYSTEM host (syshost.c) names its own endpoint, a relay to the client, and loads the copy of
+ * the DLL it wrote itself, not the client's path that remote_GetActionInfo returns */
+UINT custom_call_dll_function(const WCHAR *endpoint, const GUID *guid, const WCHAR *dll_override)
+{
     MsiCustomActionEntryPoint fn;
     MSIHANDLE remote_package = 0;
     RPC_WSTR binding_str;
@@ -500,10 +589,7 @@ UINT CDECL __wine_msi_call_dll_function(DWORD client_pid, const GUID *guid)
 
     if (!rpc_handle)
     {
-        WCHAR endpoint[12];
-
-        swprintf(endpoint, ARRAY_SIZE(endpoint), L"msi%x", client_pid);
-        status = RpcStringBindingComposeW(NULL, (WCHAR *)L"ncalrpc", NULL, endpoint, NULL, &binding_str);
+        status = RpcStringBindingComposeW(NULL, (WCHAR *)L"ncalrpc", NULL, (WCHAR *)endpoint, NULL, &binding_str);
         if (status != RPC_S_OK)
         {
             ERR("RpcStringBindingCompose failed: %#lx\n", status);
@@ -532,10 +618,10 @@ UINT CDECL __wine_msi_call_dll_function(DWORD client_pid, const GUID *guid)
         return ERROR_INSTALL_FAILURE;
     }
 
-    hModule = LoadLibraryW( dll );
+    hModule = LoadLibraryW( dll_override ? dll_override : dll );
     if (!hModule)
     {
-        ERR( "failed to load dll %s (%lu)\n", debugstr_w( dll ), GetLastError() );
+        ERR( "failed to load dll %s (%lu)\n", debugstr_w( dll_override ? dll_override : dll ), GetLastError() );
         midl_user_free( action );
         midl_user_free( dll );
         midl_user_free( proc );
@@ -938,13 +1024,45 @@ static BOOL get_binary_type( const WCHAR *name, DWORD *type, USHORT *machine )
     }
 }
 
-static custom_action_info *do_msidbCustomActionTypeDll(
-    MSIPACKAGE *package, INT type, LPCWSTR source, LPCWSTR target, LPCWSTR action )
+static BOOL custom_start_rpc_server( MSIPACKAGE *package )
+{
+    PSECURITY_DESCRIPTOR sd;
+    RPC_STATUS status;
+    WCHAR endpoint[12];
+
+    if (package->rpc_server_started) return TRUE;
+
+    /* fail closed: without its descriptor the endpoint would admit everyone */
+    if (!(sd = custom_endpoint_sd()))
+    {
+        ERR("no descriptor for the custom action endpoint\n");
+        return FALSE;
+    }
+    swprintf(endpoint, ARRAY_SIZE(endpoint), L"msi%x", GetCurrentProcessId());
+    status = RpcServerUseProtseqEpW((WCHAR *)L"ncalrpc", RPC_C_PROTSEQ_MAX_REQS_DEFAULT, endpoint, sd);
+    LocalFree(sd);
+    if (status != RPC_S_OK)
+    {
+        ERR("RpcServerUseProtseqEp failed: %#lx\n", status);
+        return FALSE;
+    }
+
+    status = RpcServerRegisterIfEx(s_IWineMsiRemote_v0_0_s_ifspec, NULL, NULL,
+        RPC_IF_AUTOLISTEN, RPC_C_LISTEN_MAX_CALLS_DEFAULT, NULL);
+    if (status != RPC_S_OK)
+    {
+        ERR("RpcServerRegisterIfEx failed: %#lx\n", status);
+        return FALSE;
+    }
+
+    package->rpc_server_started = 1;
+    return TRUE;
+}
+
+static custom_action_info *new_custom_action_info( MSIPACKAGE *package, INT type, LPCWSTR source, LPCWSTR target,
+                                                   LPCWSTR action )
 {
     custom_action_info *info;
-    RPC_STATUS status;
-    USHORT machine = IMAGE_FILE_MACHINE_UNKNOWN;
-    BOOL ret;
 
     if (!(info = calloc( 1, sizeof(*info) ))) return NULL;
 
@@ -959,40 +1077,22 @@ static custom_action_info *do_msidbCustomActionTypeDll(
     EnterCriticalSection( &custom_action_cs );
     list_add_tail( &pending_custom_actions, &info->entry );
     LeaveCriticalSection( &custom_action_cs );
+    return info;
+}
 
-    if (!package->rpc_server_started)
+static custom_action_info *do_msidbCustomActionTypeDll(
+    MSIPACKAGE *package, INT type, LPCWSTR source, LPCWSTR target, LPCWSTR action )
+{
+    custom_action_info *info;
+    USHORT machine = IMAGE_FILE_MACHINE_UNKNOWN;
+    BOOL ret;
+
+    if (!(info = new_custom_action_info( package, type, source, target, action ))) return NULL;
+
+    if (!custom_start_rpc_server( package ))
     {
-        PSECURITY_DESCRIPTOR sd = custom_endpoint_sd();
-        WCHAR endpoint[12];
-
-        /* fail closed: without its descriptor the endpoint would admit everyone */
-        if (!sd)
-        {
-            ERR("no descriptor for the custom action endpoint\n");
-            free_custom_action_data( info );
-            return NULL;
-        }
-        swprintf(endpoint, ARRAY_SIZE(endpoint), L"msi%x", GetCurrentProcessId());
-        status = RpcServerUseProtseqEpW((WCHAR *)L"ncalrpc", RPC_C_PROTSEQ_MAX_REQS_DEFAULT,
-            endpoint, sd);
-        LocalFree(sd);
-        if (status != RPC_S_OK)
-        {
-            ERR("RpcServerUseProtseqEp failed: %#lx\n", status);
-            free_custom_action_data( info );
-            return NULL;
-        }
-
-        status = RpcServerRegisterIfEx(s_IWineMsiRemote_v0_0_s_ifspec, NULL, NULL,
-            RPC_IF_AUTOLISTEN, RPC_C_LISTEN_MAX_CALLS_DEFAULT, NULL);
-        if (status != RPC_S_OK)
-        {
-            ERR("RpcServerRegisterIfEx failed: %#lx\n", status);
-            free_custom_action_data( info );
-            return NULL;
-        }
-
-        info->package->rpc_server_started = 1;
+        free_custom_action_data( info );
+        return NULL;
     }
 
     ret = get_binary_type(source, &info->arch, &machine);
@@ -1018,11 +1118,222 @@ static custom_action_info *do_msidbCustomActionTypeDll(
     return info;
 }
 
+/* WineExplorer: a deferred action without impersonation of an elevated per-machine install runs as SYSTEM in
+ * session 0 (syshost.c; docs/MSI_NOIMPERSONATE_SYSTEM.md). Its binary goes there straight from the package. The
+ * action's thread here waits for the host's answer; its exit code is what the action returned, as for a DLL that runs
+ * in the ordinary custom action server. */
+struct syshost_dll
+{
+    struct msi_syshost_run *run;
+    const WCHAR *action;    /* the action's info has it, which outlives the thread */
+};
+
+static DWORD WINAPI syshost_dll_thread( void *arg )
+{
+    struct syshost_dll dll = *(struct syshost_dll *)arg;
+    UINT code = ERROR_INSTALL_FAILURE, r;
+
+    free( arg );
+    if ((r = msi_syshost_wait( dll.run, &code )))
+    {
+        ERR( "SYSTEM custom action %s did not run: %u\n", debugstr_w(dll.action), r );
+        return ERROR_INSTALL_FAILURE;
+    }
+    return code;
+}
+
+/* a binary of the package's Binary table */
+static IStream *open_binary_stream( MSIPACKAGE *package, const WCHAR *source )
+{
+    IStream *stream = NULL;
+    MSIRECORD *row;
+
+    if (!(row = MSI_QueryGetRecord( package->db, L"SELECT * FROM `Binary` WHERE `Name` = '%s'", source ))) return NULL;
+    if (MSI_RecordGetIStream( row, 2, &stream )) stream = NULL;
+    msiobj_release( &row->hdr );
+    return stream;
+}
+
+static BOOL read_stream_at( IStream *stream, LONGLONG pos, void *buffer, ULONG size )
+{
+    LARGE_INTEGER offset = { .QuadPart = pos };
+    ULONG got;
+
+    return SUCCEEDED(IStream_Seek( stream, offset, STREAM_SEEK_SET, NULL )) &&
+           SUCCEEDED(IStream_Read( stream, buffer, size, &got )) && got == size;
+}
+
+/* the host's bitness for a binary: its header's, as get_binary_type does for a file */
+static DWORD stream_arch( IStream *stream )
+{
+    struct
+    {
+        DWORD signature;
+        IMAGE_FILE_HEADER file;
+    } nt;
+    IMAGE_DOS_HEADER dos;
+
+    if (read_stream_at( stream, 0, &dos, sizeof(dos) ) && dos.e_magic == IMAGE_DOS_SIGNATURE && dos.e_lfanew > 0 &&
+        read_stream_at( stream, dos.e_lfanew, &nt, sizeof(nt) ) && nt.signature == IMAGE_NT_SIGNATURE)
+    {
+        switch (nt.file.Machine)
+        {
+        case IMAGE_FILE_MACHINE_I386:
+        case IMAGE_FILE_MACHINE_ARMNT:
+            return SCS_32BIT_BINARY;
+        case IMAGE_FILE_MACHINE_AMD64:
+        case IMAGE_FILE_MACHINE_ARM64:
+            return SCS_64BIT_BINARY;
+        }
+    }
+    return sizeof(void *) == 8 ? SCS_64BIT_BINARY : SCS_32BIT_BINARY;
+}
+
+BOOL custom_action_runs_in_syshost( const GUID *guid )
+{
+    custom_action_info *info = find_action_by_guid( guid );
+
+    return info && info->syshost;
+}
+
+/* NULL with *fallback set: no host (no session 0); the action then runs as the user, as before */
+static custom_action_info *do_syshost_dll( MSIPACKAGE *package, INT type, LPCWSTR source, LPCWSTR target,
+                                           LPCWSTR action, BOOL *fallback )
+{
+    struct syshost_dll *dll = NULL;
+    custom_action_info *info = NULL;
+    IStream *stream;
+    DWORD arch;
+    UINT r, code;
+
+    *fallback = FALSE;
+    if (!(stream = open_binary_stream( package, source ))) return NULL;
+    arch = stream_arch( stream );
+    if ((r = msi_syshost_connect( package, arch )))
+    {
+        /* only a prefix without session 0 runs the action as the user (msi_syshost_connect says so in
+         * syshost_unavailable, not in its return value); any other failure fails it */
+        *fallback = package->syshost_unavailable;
+        if (!*fallback) ERR( "SYSTEM custom action %s cannot run: %u\n", debugstr_w(action), r );
+        goto failed;
+    }
+    if (!custom_start_rpc_server( package )) goto failed;
+    if (!(dll = calloc( 1, sizeof(*dll) ))) goto failed;
+    if (!(info = new_custom_action_info( package, type, source, target, action ))) goto failed;
+    info->arch = arch;
+    info->syshost = TRUE;
+    dll->action = info->action;
+    if ((r = msi_syshost_start( package, arch, WEX_MSISYS_KIND_DLL, &info->guid, info->action, stream, info->target,
+                                FALSE, &dll->run )))
+    {
+        ERR( "SYSTEM custom action %s did not run: %u\n", debugstr_w(action), r );
+        goto failed;
+    }
+    if (!(info->handle = CreateThread( NULL, 0, syshost_dll_thread, dll, 0, NULL )))
+    {
+        msi_syshost_wait( dll->run, &code );  /* it runs already: not left behind */
+        goto failed;
+    }
+    IStream_Release( stream );
+    return info;
+
+failed:
+    if (info) free_custom_action_data( info );
+    free( dll );
+    IStream_Release( stream );
+    return NULL;
+}
+
+/* EXE actions: the host starts the process; here a thread waits for its answer (the exit code) */
+struct syshost_exe
+{
+    struct msi_syshost_run *run;
+    UINT code;
+    UINT status;
+};
+
+static DWORD WINAPI syshost_exe_thread( void *arg )
+{
+    struct syshost_exe *exe = arg;
+
+    exe->status = msi_syshost_wait( exe->run, &exe->code );
+    return 0;
+}
+
+/* TRUE when the action ran in the host (*rc is its result); FALSE: the caller runs it as before */
+static BOOL syshost_exe( MSIPACKAGE *package, const WCHAR *source, const WCHAR *arg, INT type, const WCHAR *action,
+                         UINT *rc )
+{
+    BOOL async = !!(type & msidbCustomActionTypeAsync);
+    struct syshost_exe exe = { 0 };
+    IStream *stream;
+    HANDLE thread;
+    DWORD arch;
+    GUID guid;
+    UINT r;
+
+    if (!msi_syshost_wanted( package, type )) return FALSE;
+    if (!(stream = open_binary_stream( package, source )))
+    {
+        *rc = ERROR_FUNCTION_FAILED;
+        return TRUE;
+    }
+    arch = stream_arch( stream );
+    if ((r = msi_syshost_connect( package, arch )))
+    {
+        IStream_Release( stream );
+        /* only a prefix without session 0 (syshost_unavailable) runs the action as the user; any other failure fails
+         * it (the install rolls back) */
+        if (package->syshost_unavailable) return FALSE;
+        ERR( "SYSTEM custom action %s cannot run: %u\n", debugstr_w(action), r );
+        *rc = ERROR_INSTALL_FAILURE;
+        return TRUE;
+    }
+
+    TRACE( "running %s as SYSTEM in session 0\n", debugstr_w(action) );
+    CoCreateGuid( &guid );
+    exe.status = msi_syshost_start( package, arch, WEX_MSISYS_KIND_EXE, &guid, action, stream, arg ? arg : L"", async,
+                                    &exe.run );
+    IStream_Release( stream );
+    if (!exe.status)
+    {
+        if ((thread = CreateThread( NULL, 0, syshost_exe_thread, &exe, 0, NULL )))
+        {
+            msi_dialog_check_messages( thread );
+            CloseHandle( thread );
+        }
+        else exe.status = msi_syshost_wait( exe.run, &exe.code );
+    }
+
+    *rc = ERROR_SUCCESS;
+    if (exe.status)
+    {
+        /* the host could not run it, or went away: the action fails (never run again as the user) */
+        ERR( "SYSTEM custom action %s did not run: %u\n", debugstr_w(action), exe.status );
+        *rc = ERROR_INSTALL_FAILURE;
+    }
+    else if (!async && !(type & msidbCustomActionTypeContinue) && exe.code)
+    {
+        TRACE( "exit code is %u\n", exe.code );
+        *rc = ERROR_FUNCTION_FAILED;
+    }
+    return TRUE;
+}
+
 static UINT HANDLE_CustomType1( MSIPACKAGE *package, const WCHAR *source, const WCHAR *target,
                                 INT type, const WCHAR *action )
 {
     custom_action_info *info;
     MSIBINARY *binary;
+    BOOL fallback;
+
+    if (msi_syshost_wanted( package, type ))
+    {
+        TRACE("Calling function %s from %s as SYSTEM in session 0\n", debugstr_w(target), debugstr_w(source));
+        if ((info = do_syshost_dll( package, type, source, target, action, &fallback )))
+            return wait_thread_handle( info );
+        if (!fallback) return ERROR_FUNCTION_FAILED;
+    }
 
     if (!(binary = get_temp_binary(package, source)))
         return ERROR_FUNCTION_FAILED;
@@ -1107,13 +1418,21 @@ static UINT HANDLE_CustomType2( MSIPACKAGE *package, const WCHAR *source, const 
     MSIBINARY *binary;
     HANDLE handle;
     WCHAR *arg;
-
-    if (!(binary = get_temp_binary(package, source)))
-        return ERROR_FUNCTION_FAILED;
+    UINT rc;
 
     deformat_string( package, target, &arg );
-    TRACE("exe %s arg %s\n", debugstr_w(binary->tmpfile), debugstr_w(arg));
+    if (syshost_exe( package, source, arg, type, action, &rc ))
+    {
+        free( arg );
+        return rc;
+    }
 
+    if (!(binary = get_temp_binary(package, source)))
+    {
+        free( arg );
+        return ERROR_FUNCTION_FAILED;
+    }
+    TRACE("exe %s arg %s\n", debugstr_w(binary->tmpfile), debugstr_w(arg));
     handle = execute_command( binary->tmpfile, arg, L"C:\\" );
     free( arg );
     if (handle == INVALID_HANDLE_VALUE) return ERROR_SUCCESS;
@@ -1294,13 +1613,18 @@ static UINT HANDLE_CustomType7( MSIPACKAGE *package, const WCHAR *source, const 
     HANDLE handle;
     UINT r;
 
-    if (!(tmpfile = msi_create_temp_file( package->db ))) return ERROR_FUNCTION_FAILED;
+    if (!(tmpfile = msi_create_program_file( package ))) return ERROR_FUNCTION_FAILED;
 
     r = write_substorage_to_file( package, source, tmpfile );
     if (r != ERROR_SUCCESS)
         goto error;
 
-    if (!(binary = malloc( sizeof(*binary) ))) goto error;
+    if (!(binary = calloc( 1, sizeof(*binary) ))) goto error;
+    if (msi_install_is_elevated() && !(binary->guard = guard_program_file( tmpfile )))
+    {
+        free( binary );
+        goto error;
+    }
     binary->source  = NULL;
     binary->tmpfile = tmpfile;
     list_add_tail( &package->binaries, &binary->entry );
@@ -1657,8 +1981,14 @@ UINT ACTION_CustomAction(MSIPACKAGE *package, const WCHAR *action)
 
     if (type & msidbCustomActionTypeInScript)
     {
-        if (type & msidbCustomActionTypeNoImpersonate)
+        /* WineExplorer: DLL and Binary-table EXE actions of an elevated per-machine install run as SYSTEM in
+         * session 0 when its service is there (syshost.c); the rest still runs as the installing user */
+        if ((type & msidbCustomActionTypeNoImpersonate) && !msi_syshost_wanted( package, type ))
             WARN("msidbCustomActionTypeNoImpersonate not handled\n");
+        else if ((type & msidbCustomActionTypeNoImpersonate) && (type & CUSTOM_ACTION_TYPE_MASK) != 1 &&
+                 (type & CUSTOM_ACTION_TYPE_MASK) != 2)
+            FIXME("custom action %s (type %u) without impersonation runs as the installing user\n",
+                  debugstr_w(action), type & CUSTOM_ACTION_TYPE_MASK);
 
         if (!action_type_matches_script(type, package->script))
         {
@@ -1832,7 +2162,8 @@ UINT __cdecl s_remote_GetActionInfo(const GUID *guid, WCHAR **name, int *type, W
 
     *name = wcsdup(info->action);
     *type = info->type;
-    *hinst = alloc_msihandle(&info->package->hdr);
+    /* WineExplorer: a SYSTEM action gets a deferred action's view of the package (syshost.c) */
+    *hinst = info->syshost ? alloc_msihandle_restricted(&info->package->hdr) : alloc_msihandle(&info->package->hdr);
     *dll = wcsdup(info->source);
     *func = strdupWtoA(info->target);
 

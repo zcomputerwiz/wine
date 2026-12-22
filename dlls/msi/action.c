@@ -1958,10 +1958,21 @@ int msi_compare_font_versions( const WCHAR *ver1, const WCHAR *ver2 )
     return 0;
 }
 
-static WCHAR *create_temp_dir( MSIDATABASE *db )
+static WCHAR *create_temp_dir( MSIPACKAGE *package )
 {
+    MSIDATABASE *db = package->db;
     static UINT id;
     WCHAR *ret;
+
+    /* WineExplorer (BXSRV-24): shared assemblies are installed from here, so not from the user's folder when elevated */
+    if (msi_install_is_elevated())
+    {
+        if (!(ret = msi_create_program_file( package ))) return NULL;
+        if (DeleteFileW( ret ) && CreateDirectoryW( ret, NULL )) return ret;
+        ERR( "cannot make a folder in the Installer folder: %lu\n", GetLastError() );
+        free( ret );
+        return NULL;
+    }
 
     if (!db->tempfolder)
     {
@@ -2052,7 +2063,7 @@ static void set_target_path( MSIPACKAGE *package, MSIFILE *file )
     {
         MSIASSEMBLY *assembly = file->Component->assembly;
 
-        if (!assembly->tempdir) assembly->tempdir = create_temp_dir( package->db );
+        if (!assembly->tempdir) assembly->tempdir = create_temp_dir( package );
         file->TargetPath = msi_build_directory_name( 2, assembly->tempdir, file->FileName );
     }
     else
@@ -7451,8 +7462,15 @@ static UINT ACTION_InstallAdminPackage( MSIPACKAGE *package )
 
     TRACE("%p\n", package);
 
-    GetTempPathW( ARRAY_SIZE(temppath), temppath );
-    if (!msi_get_temp_file_name( package, temppath, L"msi", tempfile )) return ERROR_FUNCTION_FAILED;
+    if (msi_install_is_elevated())
+    {
+        if (msi_create_empty_local_file( tempfile, L".msi" )) return ERROR_FUNCTION_FAILED;
+    }
+    else
+    {
+        GetTempPathW( ARRAY_SIZE(temppath), temppath );
+        if (!msi_get_temp_file_name( package, temppath, L"msi", tempfile )) return ERROR_FUNCTION_FAILED;
+    }
     if (!msi_copy_file( package, package->localfile, tempfile, FALSE )) goto done;
     if ((r = MSI_OpenPackageW( tempfile, 0, &admin ))) goto done;
     if ((r = admin_remove_cabinet_streams( admin ))) goto done;
