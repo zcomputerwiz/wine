@@ -15351,6 +15351,10 @@ static INT_PTR CALLBACK shellhook_dlg_proc( HWND hwnd, UINT msg, WPARAM wp, LPAR
 static LRESULT CALLBACK shellhook_child_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
 {
     if (msg == WM_CLOSE) { DestroyWindow( hwnd ); PostQuitMessage( 0 ); return 0; }
+    /* one more window, hidden: owned by this one or not, with an extended style */
+    if (msg == WM_APP) return (LRESULT)CreateWindowExA( lp, "ShellHookChild2", "child2", WS_POPUP | WS_CAPTION, 350, 350, 100, 100,
+                                                        wp ? hwnd : 0, 0, GetModuleHandleA( NULL ), NULL );
+    if (msg == WM_APP + 1) return DestroyWindow( (HWND)wp );
     return DefWindowProcA( hwnd, msg, wp, lp );
 }
 
@@ -15364,6 +15368,9 @@ static void test_shell_hook_child(void)
     cls.lpfnWndProc = shellhook_child_proc;
     cls.hInstance = GetModuleHandleA( NULL );
     cls.lpszClassName = "ShellHookChild";
+    RegisterClassA( &cls );
+    cls.lpfnWndProc = DefWindowProcA;
+    cls.lpszClassName = "ShellHookChild2";
     RegisterClassA( &cls );
     CreateWindowA( "ShellHookChild", "child", WS_POPUP, 300, 300, 100, 100, 0, 0, cls.hInstance, NULL );
     while (GetTickCount() - start < 15000)
@@ -15494,6 +15501,65 @@ static void test_shell_hook_notifications(void)
                 shellhook_count ? (long)shellhook_lp[0] : 0, child );
             got = shellhook_codes();
             ok( !strcmp( got, "2,36" ), "other process, terminated: got \"%s\"\n", got );
+        }
+        else TerminateProcess( pi.hProcess, 0 );
+        WaitForSingleObject( pi.hProcess, 5000 );
+        CloseHandle( pi.hProcess );
+        CloseHandle( pi.hThread );
+
+        /* terminated with several windows: each one that the taskbar lists is told once, and nothing for the others, among them
+         * those whose end was told before. Expected from the single window above and from the rows of tests[]. */
+        child = 0;
+        ok( CreateProcessA( NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi ), "CreateProcess failed %lu\n", GetLastError() );
+        for (n = 0; n < 50 && !child; n++) { Sleep( 100 ); child = FindWindowA( "ShellHookChild", NULL ); }
+        ok( child != 0, "the child's window was not found\n" );
+        if (child)
+        {
+            static const struct { const char *name; BOOL owned; DWORD ex_style; int end; int told; } wins[] =
+            {   /* end: 0 shown, 1 never shown, 2 hidden again, 3 destroyed */
+                { "shown",            FALSE, 0,                0, 1 },
+                { "shown too",        FALSE, 0,                0, 1 },
+                { "owned",            TRUE,  0,                0, 0 },
+                { "owned appwindow",  TRUE,  WS_EX_APPWINDOW,  0, 1 },
+                { "tool",             FALSE, WS_EX_TOOLWINDOW, 0, 0 },
+                { "never shown",      FALSE, 0,                1, 0 },
+                { "hidden again",     FALSE, 0,                2, 0 },
+                { "destroyed before", FALSE, 0,                3, 0 },
+            };
+            HWND hwnds[ARRAY_SIZE(wins)];
+            unsigned int j, count, others = 0;
+
+            ShowWindow( child, SW_SHOWNA );
+            for (i = 0; i < ARRAY_SIZE(wins); i++)
+            {
+                hwnds[i] = (HWND)SendMessageA( child, WM_APP, wins[i].owned, wins[i].ex_style );
+                ok( hwnds[i] != 0, "%s: no window\n", wins[i].name );
+                if (wins[i].end != 1) ShowWindow( hwnds[i], SW_SHOWNA );
+                if (wins[i].end == 2) ShowWindow( hwnds[i], SW_HIDE );
+                if (wins[i].end == 3) SendMessageA( child, WM_APP + 1, (WPARAM)hwnds[i], 0 );
+            }
+            shellhook_pump();
+            for (i = 0; i < ARRAY_SIZE(wins); i++) if (wins[i].end >= 2)
+            {
+                for (j = count = 0; j < shellhook_count; j++)
+                    if (shellhook_log[j] == HSHELL_WINDOWDESTROYED && (HWND)shellhook_lp[j] == hwnds[i]) count++;
+                ok( count == 1, "%s: told %u times before\n", wins[i].name, count );
+            }
+            shellhook_count = 0;
+            TerminateProcess( pi.hProcess, 0 );
+            WaitForSingleObject( pi.hProcess, 5000 );
+            shellhook_pump();
+            for (i = 0; i < ARRAY_SIZE(wins); i++)
+            {
+                for (j = count = 0; j < shellhook_count; j++) if ((HWND)shellhook_lp[j] == hwnds[i]) count++;
+                ok( count == wins[i].told, "terminated, %s: told %u times, expected %d\n", wins[i].name, count, wins[i].told );
+                others += wins[i].told;
+            }
+            for (j = count = 0; j < shellhook_count; j++) if ((HWND)shellhook_lp[j] == child) count++;
+            ok( count == 1, "terminated, main window: told %u times\n", count );
+            for (j = count = 0; j < shellhook_count; j++) if (shellhook_log[j] != HSHELL_RUDEAPPACTIVATED) count++;
+            got = shellhook_codes();
+            ok( count == others + 1, "terminated: %u notices, expected %u: \"%s\"\n", count, others + 1, got );
         }
         else TerminateProcess( pi.hProcess, 0 );
         WaitForSingleObject( pi.hProcess, 5000 );
