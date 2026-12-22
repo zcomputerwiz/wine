@@ -27,6 +27,7 @@
 #include <string.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <errno.h>
@@ -302,6 +303,8 @@ static const struct object_ops pipe_bridge_ops;
 static void pipe_bridge_flush( struct pipe_end *end );
 static void pipe_bridge_update_events( struct pipe_end *end );
 static void pipe_bridge_closed( struct pipe_end *end, unsigned int status );
+static int pipe_bridge_has_unacked( struct pipe_end *end );
+static void pipe_bridge_note_read( struct pipe_end *peer, data_size_t size );
 static struct object *pipe_bridge_open_remote( struct named_pipe *pipe, unsigned int access, unsigned int options );
 static struct object *pipe_bridge_lookup( struct unicode_str *name );
 static struct object *pipe_reverse_lookup( struct unicode_str *name );
@@ -832,7 +835,8 @@ static void pipe_end_flush( struct fd *fd, struct async *async )
         return;
     }
 
-    if (pipe_end->connection && !list_empty( &pipe_end->connection->message_queue ))
+    if (pipe_end->connection && (!list_empty( &pipe_end->connection->message_queue ) ||
+                                 pipe_bridge_has_unacked( pipe_end->connection )))
     {
         fd_queue_async( pipe_end->fd, async, ASYNC_TYPE_WAIT );
         set_error( STATUS_PENDING );
@@ -1177,6 +1181,7 @@ static void message_queue_read( struct pipe_end *pipe_end, struct async *async )
         async_request_complete( async, status, out_size, out_size, message->iosb->in_data );
         message->iosb->in_data = NULL;
         wake_message( message, message->iosb->in_size );
+        pipe_bridge_note_read( pipe_end, message->iosb->in_size );
         free_message( message );
     }
     else
@@ -1206,6 +1211,7 @@ static void message_queue_read( struct pipe_end *pipe_end, struct async *async )
             if (message->read_pos == message->iosb->in_size)
             {
                 wake_message(message, message->iosb->in_size);
+                pipe_bridge_note_read( pipe_end, message->iosb->in_size );
                 free_message(message);
             }
         } while (write_pos < out_size);
@@ -1247,9 +1253,9 @@ static void reselect_read_queue( struct pipe_end *pipe_end, int reselect_write )
             fd_async_wake_up( pipe_end->connection->fd, ASYNC_TYPE_WAIT, STATUS_SUCCESS );
         else if (reselect_write)
             reselect_write_queue( pipe_end->connection );
-        /* a bridge reads more from the other server once this end has room again */
+        /* a bridge sends acknowledgements for what was just read and updates its poll events */
         if (pipe_end->connection && pipe_end->connection->obj.ops == &pipe_bridge_ops)
-            pipe_bridge_update_events( pipe_end->connection );
+            pipe_bridge_flush( pipe_end->connection );
     }
 }
 
@@ -2402,13 +2408,43 @@ done:
  * a bridge of its own as the client of one of that pipe's listening instances, with the described token as the
  * client's token, so that the service impersonates the real caller. The two bridges are joined by a stream
  * socket; each message is sent as a 4-byte length (little endian) and its data, so message boundaries survive.
- * Only the pipes that session 0 lists may be opened this way. */
+ * Only the pipes that session 0 lists may be opened this way.
+ *
+ * Flush acknowledgements and flow control (BXSRV-23):
+ *   Wire format on the stream socket (little endian):
+ *     0 .. PIPE_BRIDGE_MAX_MESSAGE   data frame: 4-byte length, followed by that many bytes.
+ *     PIPE_BRIDGE_DISCONNECT (0xffffffff)  4 bytes only; server end disconnected (never accepted from a session
+ *                                          client; sent only between frames).
+ *     PIPE_BRIDGE_ACK (0xfffffffe)   20 bytes: 4-byte tag, 8-byte message count, 8-byte byte count.
+ *   All other 4-byte headers end the connection.
+ *
+ *   A receiver increments its pending acknowledgement counters only when message_queue_read finishes and frees a
+ *   delivered message (whole message read in message mode, all bytes of that queued frame read in byte mode,
+ *   including zero-length messages; never on partial reads, arrival, or disconnect drops). Pending ACKs are sent
+ *   between frames and ahead of new messages, using tx_ack/tx_ack_pos on partial sends so a full socket never
+ *   loses or tears an ACK.
+ *
+ *   A sender's flush stays pending while its bridge's message_queue is non-empty OR tx_unacked_msgs is non-zero,
+ *   using the same ASYNC_TYPE_WAIT queue as a local pipe. It wakes with STATUS_SUCCESS when both reach zero, or
+ *   with pipe_end_disconnect's status (STATUS_PIPE_BROKEN / STATUS_PIPE_DISCONNECTED) if the connection ends.
+ *
+ *   To prevent head-of-line deadlock between ACKs and PIPE_BRIDGE_MAX_QUEUED on a single stream socket, each
+ *   sender limits unacknowledged data to PIPE_BRIDGE_MAX_QUEUED bytes (or one frame up to PIPE_BRIDGE_MAX_MESSAGE
+ *   when tx_in_flight_bytes is zero) and PIPE_BRIDGE_MAX_UNACKED_MSGS messages, and each receiver keeps POLLIN
+ *   enabled (and discards incoming frames within the window when draining after a close). An honest sender never
+ *   fills the receiver's socket buffer past what the receiver drains immediately, so ACKs, disconnects, and EOF
+ *   always arrive; a peer that sends past the window or sends an invalid ACK (zero count, count > unacked,
+ *   bytes > in-flight, or clearing all messages with bytes left) has its connection closed immediately with no
+ *   allocation, no wrap-around, and no effect on other connections. */
 
-#define PIPE_BRIDGE_MAX_MESSAGE  (16 * 1024 * 1024)  /* a longer message ends the connection */
-#define PIPE_BRIDGE_DISCONNECT   0xffffffff          /* a length that is no message: session 0's server end
-                                                      * disconnected (DisconnectNamedPipe) */
-#define PIPE_BRIDGE_MAX_QUEUED   (4 * 1024 * 1024)   /* unread data before the bridge stops reading */
-#define PIPE_BRIDGE_MAX_PER_USER 256                 /* session 0: open bridges per account */
+#define PIPE_BRIDGE_MAX_MESSAGE      (16 * 1024 * 1024)  /* a longer message ends the connection */
+#define PIPE_BRIDGE_DISCONNECT       0xffffffff          /* a length that is no message: server end disconnected
+                                                          * (DisconnectNamedPipe) */
+#define PIPE_BRIDGE_ACK              0xfffffffe          /* a length that is no message: read acknowledgement
+                                                          * (uint64_t msgs, uint64_t bytes, little endian) */
+#define PIPE_BRIDGE_MAX_QUEUED       (4 * 1024 * 1024)   /* unacknowledged bytes allowed in flight (or 1 message) */
+#define PIPE_BRIDGE_MAX_UNACKED_MSGS 16384               /* unacknowledged messages allowed in flight */
+#define PIPE_BRIDGE_MAX_PER_USER     256                 /* session 0: open bridges per account */
 
 struct pipe_bridge
 {
@@ -2417,17 +2453,113 @@ struct pipe_bridge
     int             alive;         /* holds its own reference until the connection ends */
     int             draining;      /* its peer closed: what it wrote is still being sent */
     struct timeout_user *drain_timeout;
-    uid_t           peer_uid;      /* session 0: the account of the session that opened it */
+    uid_t           peer_uid;      /* session 0 (or B284 session server): the peer's account; (uid_t)-1 on client */
     unsigned char   tx_head[4];    /* the length of the message being sent */
     unsigned int    tx_head_pos;
+    unsigned char   tx_ack[20];    /* the acknowledgement frame being sent */
+    unsigned int    tx_ack_pos;
     unsigned char   rx_head[4];    /* the length of the message being received */
     unsigned int    rx_head_pos;
+    unsigned char   rx_ack[16];    /* the counts of the acknowledgement being received */
+    int             rx_is_ack;     /* rx_pos/rx_size refer to rx_ack, not rx_data */
     unsigned char  *rx_data;
     data_size_t     rx_size;
     data_size_t     rx_pos;
+    uint64_t        tx_unacked_msgs;    /* sent messages not yet acknowledged as read */
+    uint64_t        tx_in_flight_bytes; /* bytes of those sent messages */
+    uint64_t        rx_unacked_msgs;    /* delivered (or discarded while draining) messages not yet acked */
+    uint64_t        rx_unacked_bytes;   /* bytes of those messages */
+    uint64_t        ack_msgs_pending;   /* locally read messages waiting for an ACK frame */
+    uint64_t        ack_bytes_pending;  /* bytes of those messages */
 };
 
 static struct list bridges = LIST_INIT( bridges );
+
+static void put_le32( unsigned char *buf, data_size_t val )
+{
+    buf[0] = val;
+    buf[1] = val >> 8;
+    buf[2] = val >> 16;
+    buf[3] = val >> 24;
+}
+
+static void put_le64( unsigned char *buf, uint64_t val )
+{
+    put_le32( buf, (data_size_t)val );
+    put_le32( buf + 4, (data_size_t)(val >> 32) );
+}
+
+static data_size_t get_le32( const unsigned char *buf )
+{
+    return (data_size_t)buf[0] | ((data_size_t)buf[1] << 8) | ((data_size_t)buf[2] << 16) |
+           ((data_size_t)buf[3] << 24);
+}
+
+static uint64_t get_le64( const unsigned char *buf )
+{
+    return (uint64_t)get_le32( buf ) | ((uint64_t)get_le32( buf + 4 ) << 32);
+}
+
+static int pipe_bridge_has_unacked( struct pipe_end *end )
+{
+    return end->obj.ops == &pipe_bridge_ops && ((struct pipe_bridge *)end)->tx_unacked_msgs != 0;
+}
+
+static int pipe_bridge_can_send( const struct pipe_bridge *bridge, data_size_t size )
+{
+    if (bridge->tx_unacked_msgs >= PIPE_BRIDGE_MAX_UNACKED_MSGS) return 0;
+    if (!bridge->tx_in_flight_bytes) return 1;
+    return size <= PIPE_BRIDGE_MAX_QUEUED && bridge->tx_in_flight_bytes <= PIPE_BRIDGE_MAX_QUEUED - size;
+}
+
+/* called from message_queue_read when the local program has finished reading a whole queued message */
+static void pipe_bridge_note_read( struct pipe_end *peer, data_size_t size )
+{
+    struct pipe_bridge *bridge;
+
+    if (!peer->connection || peer->connection->obj.ops != &pipe_bridge_ops) return;
+    bridge = (struct pipe_bridge *)peer->connection;
+    assert( bridge->rx_unacked_msgs );
+    assert( bridge->rx_unacked_bytes >= size );
+    bridge->rx_unacked_msgs--;
+    bridge->rx_unacked_bytes -= size;
+    bridge->ack_msgs_pending++;
+    bridge->ack_bytes_pending += size;
+}
+
+static int pipe_bridge_send_part( int sock, const unsigned char *buf, size_t len, unsigned int *pos )
+{
+    ssize_t ret;
+
+    while (*pos < len)
+    {
+        ret = send( sock, buf + *pos, len - *pos, MSG_NOSIGNAL | MSG_DONTWAIT );
+        if (ret <= 0) return 0;
+        *pos += ret;
+    }
+    return 1;
+}
+
+/* called only at a frame boundary (!tx_head_pos && !tx_ack_pos) when ack_msgs_pending is non-zero */
+static int pipe_bridge_send_ack( struct pipe_bridge *bridge, int sock )
+{
+    unsigned char buf[sizeof(bridge->tx_ack)];
+    ssize_t ret;
+
+    put_le32( buf, PIPE_BRIDGE_ACK );
+    put_le64( buf + 4, bridge->ack_msgs_pending );
+    put_le64( buf + 12, bridge->ack_bytes_pending );
+    ret = send( sock, buf, sizeof(buf), MSG_NOSIGNAL | MSG_DONTWAIT );
+    if (ret <= 0) return 0;  /* keep pending counts intact so POLLOUT retries without losing them */
+    bridge->ack_msgs_pending = 0;
+    bridge->ack_bytes_pending = 0;
+    if ((size_t)ret == sizeof(buf)) return 1;
+    memcpy( bridge->tx_ack, buf, sizeof(buf) );
+    bridge->tx_ack_pos = ret;
+    if (!pipe_bridge_send_part( sock, bridge->tx_ack, sizeof(bridge->tx_ack), &bridge->tx_ack_pos )) return 0;
+    bridge->tx_ack_pos = 0;
+    return 1;
+}
 
 static void pipe_bridge_dump( struct object *obj, int verbose )
 {
@@ -2488,7 +2620,8 @@ static void pipe_bridge_closed( struct pipe_end *end, unsigned int status )
     /* session 0's server end disconnected, which dropped what was not read: the session's client end is told so ahead
      * of the socket's end, and is disconnected as a local one is, not closed. Only a bridge of session 0's (peer_uid
      * set) sends it, and not between the parts of a message */
-    if (status == STATUS_PIPE_DISCONNECTED && end->fd && bridge->peer_uid != (uid_t)-1 && !bridge->tx_head_pos)
+    if (status == STATUS_PIPE_DISCONNECTED && end->fd && bridge->peer_uid != (uid_t)-1 &&
+        !bridge->tx_head_pos && !bridge->tx_ack_pos)
         send( get_unix_fd( end->fd ), disconnect, sizeof(disconnect), MSG_NOSIGNAL | MSG_DONTWAIT );
     pipe_bridge_flush( end );
     if (list_empty( &end->message_queue ) || !end->fd)
@@ -2496,25 +2629,40 @@ static void pipe_bridge_closed( struct pipe_end *end, unsigned int status )
         pipe_bridge_finish( bridge );
         return;
     }
+    /* no local peer remains to deliver rx_data to; poll_event discards remaining in-window frames without malloc */
+    free( bridge->rx_data );
+    bridge->rx_data = NULL;
     bridge->draining = 1;
-    set_fd_events( end->fd, POLLOUT );
+    pipe_bridge_update_events( end );
     bridge->drain_timeout = add_timeout_user( -10 * TICKS_PER_SEC, pipe_bridge_drain_timeout, bridge );
 }
 
-/* read while the other end has room for more; always watch for the end of the connection */
+/* always read while connected (or draining queued data) so ACKs, disconnects and EOF are never blocked */
 static void pipe_bridge_update_events( struct pipe_end *end )
 {
     struct pipe_bridge *bridge = (struct pipe_bridge *)end;
     int events = 0;
 
     if (!bridge->alive || !end->fd) return;
-    if (end->connection && pipe_end_get_avail( end->connection ) < PIPE_BRIDGE_MAX_QUEUED) events |= POLLIN;
-    if (!list_empty( &end->message_queue )) events |= POLLOUT;
+    if (bridge->draining)
+    {
+        if (!list_empty( &end->message_queue )) events |= POLLIN;
+    }
+    else if (end->connection)
+    {
+        events |= POLLIN;
+    }
+    if (bridge->tx_ack_pos || bridge->ack_msgs_pending || bridge->tx_head_pos) events |= POLLOUT;
+    else if (!list_empty( &end->message_queue ))
+    {
+        struct pipe_message *message = LIST_ENTRY( list_head( &end->message_queue ), struct pipe_message, entry );
+        if (pipe_bridge_can_send( bridge, message->iosb->in_size )) events |= POLLOUT;
+    }
     set_fd_events( end->fd, events );
 }
 
-/* send what the bridge's peer wrote. Called from requests too, so it never ends the connection itself: an error
- * shows up as POLLERR or POLLHUP in pipe_bridge_poll_event */
+/* send pending ACKs and what the bridge's peer wrote. Called from requests too, so it never ends the connection
+ * itself: an error shows up as POLLERR or POLLHUP in pipe_bridge_poll_event */
 static void pipe_bridge_flush( struct pipe_end *end )
 {
     struct pipe_bridge *bridge = (struct pipe_bridge *)end;
@@ -2527,24 +2675,25 @@ static void pipe_bridge_flush( struct pipe_end *end )
     sock = get_unix_fd( end->fd );
     /* completing a writer reselects its queue, which would flush again from the middle of this loop */
     ignore_reselect = 1;
+    if (bridge->tx_ack_pos)
+    {
+        if (!pipe_bridge_send_part( sock, bridge->tx_ack, sizeof(bridge->tx_ack), &bridge->tx_ack_pos )) goto out;
+        bridge->tx_ack_pos = 0;
+    }
+    if (!bridge->tx_head_pos && bridge->ack_msgs_pending && !pipe_bridge_send_ack( bridge, sock )) goto out;
     while (!list_empty( &end->message_queue ))
     {
         message = LIST_ENTRY( list_head( &end->message_queue ), struct pipe_message, entry );
         size = message->iosb->in_size;
+        if (!bridge->tx_head_pos)
+        {
+            if (bridge->ack_msgs_pending && !pipe_bridge_send_ack( bridge, sock )) break;
+            if (!pipe_bridge_can_send( bridge, size )) break;
+            put_le32( bridge->tx_head, size );
+        }
         if (bridge->tx_head_pos < sizeof(bridge->tx_head))
         {
-            if (!bridge->tx_head_pos)
-            {
-                bridge->tx_head[0] = size;
-                bridge->tx_head[1] = size >> 8;
-                bridge->tx_head[2] = size >> 16;
-                bridge->tx_head[3] = size >> 24;
-            }
-            ret = send( sock, bridge->tx_head + bridge->tx_head_pos, sizeof(bridge->tx_head) - bridge->tx_head_pos,
-                        MSG_NOSIGNAL | MSG_DONTWAIT );
-            if (ret <= 0) break;
-            bridge->tx_head_pos += ret;
-            if (bridge->tx_head_pos < sizeof(bridge->tx_head)) break;
+            if (!pipe_bridge_send_part( sock, bridge->tx_head, sizeof(bridge->tx_head), &bridge->tx_head_pos )) break;
         }
         while (message->read_pos < size)
         {
@@ -2555,29 +2704,44 @@ static void pipe_bridge_flush( struct pipe_end *end )
         }
         if (message->read_pos < size) break;
         bridge->tx_head_pos = 0;
+        bridge->tx_unacked_msgs++;
+        bridge->tx_in_flight_bytes += size;
         wake_message( message, size );
         free_message( message );
     }
+out:
     ignore_reselect = saved_ignore;
+    /* nothing left to send or to be read: a flush of the peer ends, also when what it waited for was a write that
+     * was cancelled */
+    if (list_empty( &end->message_queue ) && !bridge->tx_unacked_msgs && end->connection && end->connection->fd)
+        fd_async_wake_up( end->connection->fd, ASYNC_TYPE_WAIT, STATUS_SUCCESS );
     pipe_bridge_update_events( end );
 }
 
-/* deliver one message from the other server to the bridge's peer */
-static void pipe_bridge_deliver( struct pipe_bridge *bridge )
+/* deliver one message from the other server to the bridge's peer; returns 0 on OOM so caller closes */
+static int pipe_bridge_deliver( struct pipe_bridge *bridge )
 {
     struct pipe_end *peer = bridge->pipe_end.connection;
+    data_size_t size = bridge->rx_size;
     struct iosb *iosb;
+    int queued = 0;
 
-    if (peer && (iosb = create_data_iosb( bridge->rx_data, bridge->rx_size )))
+    if (peer && (iosb = create_data_iosb( bridge->rx_data, size )))
     {
         bridge->rx_data = NULL;  /* the iosb owns it */
-        if (queue_message( peer, iosb )) reselect_read_queue( peer, 0 );
+        if (queue_message( peer, iosb )) queued = 1;
         release_object( iosb );
     }
     free( bridge->rx_data );
     bridge->rx_data = NULL;
     bridge->rx_head_pos = 0;
     bridge->rx_size = bridge->rx_pos = 0;
+    if (!queued) return 0;
+    /* account before reselect_read_queue, which may satisfy a pending read and decrement these at once */
+    bridge->rx_unacked_msgs++;
+    bridge->rx_unacked_bytes += size;
+    reselect_read_queue( peer, 0 );
+    return 1;
 }
 
 static void pipe_bridge_poll_event( struct fd *fd, int event )
@@ -2585,18 +2749,13 @@ static void pipe_bridge_poll_event( struct fd *fd, int event )
     struct pipe_bridge *bridge = get_fd_user( fd );
     struct pipe_end *end = &bridge->pipe_end;
     int sock = get_unix_fd( fd );
+    int budget = 64;
+    unsigned int discard_left = 256 * 1024;
     ssize_t ret;
 
-    if (bridge->draining)
-    {
-        if (event & POLLOUT) pipe_bridge_flush( end );
-        if ((event & (POLLERR | POLLHUP)) || list_empty( &end->message_queue )) pipe_bridge_finish( bridge );
-        else set_fd_events( fd, POLLOUT );
-        return;
-    }
     if (event & POLLOUT) pipe_bridge_flush( end );
-    while ((event & POLLIN) && bridge->alive && end->connection &&
-           pipe_end_get_avail( end->connection ) < PIPE_BRIDGE_MAX_QUEUED)
+    while ((event & POLLIN) && bridge->alive && budget > 0 &&
+           (bridge->draining ? !list_empty( &end->message_queue ) : end->connection != NULL))
     {
         if (bridge->rx_head_pos < sizeof(bridge->rx_head))
         {
@@ -2606,18 +2765,83 @@ static void pipe_bridge_poll_event( struct fd *fd, int event )
             if (ret <= 0) goto closed;
             bridge->rx_head_pos += ret;
             if (bridge->rx_head_pos < sizeof(bridge->rx_head)) continue;
-            bridge->rx_size = bridge->rx_head[0] | (bridge->rx_head[1] << 8) | (bridge->rx_head[2] << 16) |
-                              ((data_size_t)bridge->rx_head[3] << 24);
-            /* a session's bridge: session 0's server end disconnected. Session 0 takes it from no session (a client
-             * cannot disconnect a server end): there it breaks the rules below */
-            if (bridge->rx_size == PIPE_BRIDGE_DISCONNECT && bridge->peer_uid == (uid_t)-1)
+            bridge->rx_size = get_le32( bridge->rx_head );
+            /* a client's bridge: the server end disconnected. Session 0 takes it from no session (a client cannot
+             * disconnect a server end): there it breaks the rules below */
+            if (bridge->rx_size == PIPE_BRIDGE_DISCONNECT)
             {
-                pipe_end_disconnect( end, STATUS_PIPE_DISCONNECTED );  /* can free the bridge */
-                return;
+                if (!bridge->draining && bridge->peer_uid == (uid_t)-1)
+                {
+                    pipe_end_disconnect( end, STATUS_PIPE_DISCONNECTED );  /* can free the bridge */
+                    return;
+                }
+                goto closed;
             }
-            if (bridge->rx_size > PIPE_BRIDGE_MAX_MESSAGE) goto closed;
-            bridge->rx_pos = 0;
-            if (!(bridge->rx_data = malloc( bridge->rx_size ? bridge->rx_size : 1 ))) goto closed;
+            if (bridge->rx_size == PIPE_BRIDGE_ACK)
+            {
+                bridge->rx_is_ack = 1;
+                bridge->rx_pos = 0;
+                bridge->rx_size = sizeof(bridge->rx_ack);
+            }
+            else
+            {
+                bridge->rx_is_ack = 0;
+                if (bridge->rx_size > PIPE_BRIDGE_MAX_MESSAGE) goto closed;
+                if (bridge->rx_unacked_msgs >= PIPE_BRIDGE_MAX_UNACKED_MSGS) goto closed;
+                if (bridge->rx_unacked_bytes && (bridge->rx_size > PIPE_BRIDGE_MAX_QUEUED ||
+                                                 bridge->rx_unacked_bytes > PIPE_BRIDGE_MAX_QUEUED - bridge->rx_size))
+                    goto closed;
+                bridge->rx_pos = 0;
+                if (!bridge->draining && !(bridge->rx_data = malloc( bridge->rx_size ? bridge->rx_size : 1 )))
+                    goto closed;
+            }
+        }
+        if (bridge->rx_is_ack)
+        {
+            uint64_t ack_msgs, ack_bytes;
+
+            ret = recv( sock, bridge->rx_ack + bridge->rx_pos, sizeof(bridge->rx_ack) - bridge->rx_pos, MSG_DONTWAIT );
+            if (ret < 0 && (errno == EAGAIN || errno == EINTR)) break;
+            if (ret <= 0) goto closed;
+            bridge->rx_pos += ret;
+            if (bridge->rx_pos < sizeof(bridge->rx_ack)) continue;
+            ack_msgs = get_le64( bridge->rx_ack );
+            ack_bytes = get_le64( bridge->rx_ack + 8 );
+            bridge->rx_head_pos = 0;
+            bridge->rx_is_ack = 0;
+            bridge->rx_size = bridge->rx_pos = 0;
+            if (!ack_msgs || ack_msgs > bridge->tx_unacked_msgs || ack_bytes > bridge->tx_in_flight_bytes ||
+                (ack_msgs == bridge->tx_unacked_msgs && ack_bytes != bridge->tx_in_flight_bytes))
+                goto closed;
+            bridge->tx_unacked_msgs -= ack_msgs;
+            bridge->tx_in_flight_bytes -= ack_bytes;
+            pipe_bridge_flush( end );  /* completes the peer's flush when that was the last one */
+            budget--;
+            continue;
+        }
+        if (bridge->draining)
+        {
+            unsigned char discard[4096];
+
+            while (bridge->rx_pos < bridge->rx_size)
+            {
+                size_t want = bridge->rx_size - bridge->rx_pos;
+                if (want > sizeof(discard)) want = sizeof(discard);
+                if (want > discard_left) want = discard_left;
+                if (!want) break;
+                ret = recv( sock, discard, want, MSG_DONTWAIT );
+                if (ret < 0 && (errno == EAGAIN || errno == EINTR)) break;
+                if (ret <= 0) goto closed;
+                bridge->rx_pos += ret;
+                discard_left -= ret;
+            }
+            if (bridge->rx_pos < bridge->rx_size) break;
+            bridge->rx_unacked_msgs++;
+            bridge->rx_unacked_bytes += bridge->rx_size;
+            bridge->rx_head_pos = 0;
+            bridge->rx_size = bridge->rx_pos = 0;
+            budget--;
+            continue;
         }
         if (bridge->rx_pos < bridge->rx_size)
         {
@@ -2627,17 +2851,33 @@ static void pipe_bridge_poll_event( struct fd *fd, int event )
             bridge->rx_pos += ret;
             if (bridge->rx_pos < bridge->rx_size) continue;
         }
-        pipe_bridge_deliver( bridge );
+        if (!pipe_bridge_deliver( bridge )) goto closed;
+        budget--;
     }
-    if (!(event & (POLLERR | POLLHUP)) && bridge->alive && end->connection)
+    if (bridge->draining)
+    {
+        if (!bridge->alive) return;
+        if ((event & (POLLERR | POLLHUP)) || list_empty( &end->message_queue )) pipe_bridge_finish( bridge );
+        else pipe_bridge_update_events( end );
+        return;
+    }
+    /* the other server can have closed with more in the socket than one event's budget: the rest is read at the next
+     * event (poll reports the hangup again), and the end of the data ends the connection */
+    if ((!(event & (POLLERR | POLLHUP)) || ((event & POLLIN) && budget <= 0)) && bridge->alive && end->connection)
     {
         pipe_bridge_update_events( end );
         return;
     }
 closed:
+    if (!bridge->alive) return;
+    if (bridge->draining)
+    {
+        pipe_bridge_finish( bridge );
+        return;
+    }
     /* the other server closed the connection, or it broke the rules: end it on this side too (this can free the
      * bridge) */
-    if (bridge->alive) pipe_end_disconnect( end, STATUS_PIPE_BROKEN );
+    pipe_end_disconnect( end, STATUS_PIPE_BROKEN );
 }
 
 /* a bridge over sock (which it owns from now on, also on failure); it holds its own reference */
@@ -2657,9 +2897,13 @@ static struct pipe_bridge *create_pipe_bridge( struct named_pipe *pipe, int sock
     bridge->draining = 0;
     bridge->drain_timeout = NULL;
     bridge->peer_uid = (uid_t)-1;
-    bridge->tx_head_pos = bridge->rx_head_pos = 0;
+    bridge->tx_head_pos = bridge->tx_ack_pos = bridge->rx_head_pos = 0;
+    bridge->rx_is_ack = 0;
     bridge->rx_data = NULL;
     bridge->rx_size = bridge->rx_pos = 0;
+    bridge->tx_unacked_msgs = bridge->tx_in_flight_bytes = 0;
+    bridge->rx_unacked_msgs = bridge->rx_unacked_bytes = 0;
+    bridge->ack_msgs_pending = bridge->ack_bytes_pending = 0;
     if (!(bridge->pipe_end.fd = create_anonymous_fd( &pipe_bridge_fd_ops, sock, &bridge->pipe_end.obj, 0 )))
     {
         bridge->alive = 0;
