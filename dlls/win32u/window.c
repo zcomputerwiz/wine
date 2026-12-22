@@ -4910,28 +4910,19 @@ UINT win_set_flags( HWND hwnd, UINT set_mask, UINT clear_mask )
     return ret;
 }
 
-/*******************************************************************
- *         can_activate_window
- *
- * Check if we can activate the specified window.
- */
-static BOOL can_activate_window( HWND hwnd )
+/* the window to activate when hwnd goes away; the server has the one rule for this, see find_window_to_activate() there */
+static HWND get_next_active_window( HWND hwnd, UINT reason )
 {
-    DWORD style;
+    HWND next = 0;
 
-    if (!hwnd) return FALSE;
-    style = get_window_long( hwnd, GWL_STYLE );
-    if (!(style & WS_VISIBLE)) return FALSE;
-    if ((style & (WS_POPUP|WS_CHILD)) == WS_CHILD) return FALSE;
-    if (style & WS_MINIMIZE) return FALSE;
-    return !(style & WS_DISABLED);
-}
-
-/* Windows 10 passes over tool windows, with or without WS_EX_APPWINDOW, when a window goes away. The taskbar and the desktop
- * window are tool windows too. */
-static BOOL is_tool_window( HWND hwnd )
-{
-    return !!(get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_TOOLWINDOW);
+    SERVER_START_REQ( get_next_active_window )
+    {
+        req->handle = wine_server_user_handle( hwnd );
+        req->reason = reason;
+        if (!wine_server_call( req )) next = wine_server_ptr_handle( reply->next );
+    }
+    SERVER_END_REQ;
+    return next;
 }
 
 /*******************************************************************
@@ -4939,33 +4930,10 @@ static BOOL is_tool_window( HWND hwnd )
  *
  * Activates window other than hwnd.
  */
-static void activate_other_window( HWND hwnd )
+static void activate_other_window( HWND hwnd, UINT reason )
 {
-    HWND hwnd_to, fg;
-    int tools;
+    HWND hwnd_to = get_next_active_window( hwnd, reason ), fg = NtUserGetForegroundWindow();
 
-    if ((get_window_long( hwnd, GWL_STYLE ) & WS_POPUP) &&
-        (hwnd_to = get_window_relative( hwnd, GW_OWNER )))
-    {
-        hwnd_to = NtUserGetAncestor( hwnd_to, GA_ROOT );
-        if (can_activate_window( hwnd_to )) goto done;
-    }
-
-    /* tool windows come last: the taskbar can be the next window (it lies directly below a full-screen one) or the topmost one */
-    for (tools = 0; tools < 2; tools++)
-    {
-        for (hwnd_to = get_window_relative( hwnd, GW_HWNDNEXT ); hwnd_to;
-             hwnd_to = get_window_relative( hwnd_to, GW_HWNDNEXT ))
-            if (can_activate_window( hwnd_to ) && (tools || !is_tool_window( hwnd_to ))) goto done;
-
-        for (hwnd_to = get_window_relative( get_desktop_window(), GW_CHILD ); hwnd_to && hwnd_to != hwnd;
-             hwnd_to = get_window_relative( hwnd_to, GW_HWNDNEXT ))
-            if (can_activate_window( hwnd_to ) && (tools || !is_tool_window( hwnd_to ))) goto done;
-    }
-    hwnd_to = 0;
-
- done:
-    fg = NtUserGetForegroundWindow();
     TRACE( "win = %p fg = %p\n", hwnd_to, fg );
     if (!fg || hwnd == fg)
     {
@@ -4986,29 +4954,17 @@ static BOOL is_owned_by( HWND hwnd, HWND owner )
  *         activate_after_minimize
  *
  * Activates another window after hwnd was minimized, when hwnd or a window that it owns is the active one (Windows 10: user32
- * test_minimize_window). Unlike activate_other_window, the first activatable window from the top of the z-order is taken, the
- * owner is not tried first, and windows owned by hwnd are skipped. Tool windows (the taskbar
- * is one) come last. Nothing changes when the thread is not the foreground one: the minimized window stays its active window,
+ * test_minimize_window). Nothing changes when the thread is not the foreground one: the minimized window stays its active window,
  * as on Windows.
  */
 static void activate_after_minimize( HWND hwnd )
 {
-    HWND hwnd_to = 0, active = get_active_window(), fg = NtUserGetForegroundWindow();
-    int tools;
+    HWND hwnd_to, active = get_active_window(), fg = NtUserGetForegroundWindow();
 
     if (!active || (active != hwnd && !is_owned_by( active, hwnd ))) return;
     if (fg && fg != active) return;
 
-    for (tools = 0; !hwnd_to && tools < 2; tools++)
-    {
-        for (hwnd_to = get_window_relative( get_desktop_window(), GW_CHILD ); hwnd_to;
-             hwnd_to = get_window_relative( hwnd_to, GW_HWNDNEXT ))
-        {
-            if (hwnd_to == hwnd || is_owned_by( hwnd_to, hwnd )) continue;
-            if (can_activate_window( hwnd_to ) && (tools || !is_tool_window( hwnd_to ))) break;
-        }
-    }
-
+    hwnd_to = get_next_active_window( hwnd, NEXT_WINDOW_MINIMIZE );
     TRACE( "win = %p fg = %p\n", hwnd_to, fg );
     if (!set_foreground_window( hwnd_to, FALSE, FALSE )) NtUserSetActiveWindow( hwnd_to );
 }
@@ -5594,7 +5550,7 @@ static BOOL show_window( HWND hwnd, INT cmd )
          * asynchronously.
          */
 
-        if (hwnd == get_active_window()) activate_other_window( hwnd );
+        if (hwnd == get_active_window()) activate_other_window( hwnd, NEXT_WINDOW_HIDE );
 
         /* Revert focus to parent */
         hFocus = get_focus();
@@ -5908,7 +5864,7 @@ static void send_destroy_message( HWND hwnd, BOOL winevent )
     if (NtUserGetGUIThreadInfo( GetCurrentThreadId(), &info ))
     {
         if (hwnd == info.hwndCaret) NtUserDestroyCaret();
-        if (hwnd == info.hwndActive) activate_other_window( hwnd );
+        if (hwnd == info.hwndActive) activate_other_window( hwnd, NEXT_WINDOW_DESTROY );
     }
 
     if (hwnd == NtUserGetClipboardOwner()) release_clipboard_owner( hwnd );
@@ -6812,7 +6768,7 @@ ULONG_PTR WINAPI NtUserCallHwnd( HWND hwnd, DWORD code )
     switch (code)
     {
     case NtUserCallHwnd_ActivateOtherWindow:
-        activate_other_window( hwnd );
+        activate_other_window( hwnd, NEXT_WINDOW_HIDE );
         return 0;
 
     case NtUserCallHwnd_SetForegroundWindowInternal:

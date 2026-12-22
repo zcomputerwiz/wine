@@ -4328,6 +4328,25 @@ struct get_window_tree_reply
 };
 
 
+struct get_next_active_window_request
+{
+    struct request_header __header;
+    user_handle_t  handle;
+    unsigned int   reason;
+    char __pad_20[4];
+};
+struct get_next_active_window_reply
+{
+    struct reply_header __header;
+    user_handle_t  next;
+    char __pad_12[4];
+};
+#define NEXT_WINDOW_DESTROY   0
+#define NEXT_WINDOW_HIDE      1
+#define NEXT_WINDOW_MINIMIZE  2
+
+
+
 struct set_window_pos_request
 {
     struct request_header __header;
@@ -7386,6 +7405,7 @@ enum request
     REQ_get_class_windows,
     REQ_get_window_children_from_point,
     REQ_get_window_tree,
+    REQ_get_next_active_window,
     REQ_set_window_pos,
     REQ_get_window_rectangles,
     REQ_get_window_text,
@@ -7752,6 +7772,7 @@ union generic_request
     struct get_class_windows_request get_class_windows_request;
     struct get_window_children_from_point_request get_window_children_from_point_request;
     struct get_window_tree_request get_window_tree_request;
+    struct get_next_active_window_request get_next_active_window_request;
     struct set_window_pos_request set_window_pos_request;
     struct get_window_rectangles_request get_window_rectangles_request;
     struct get_window_text_request get_window_text_request;
@@ -8116,6 +8137,7 @@ union generic_reply
     struct get_class_windows_reply get_class_windows_reply;
     struct get_window_children_from_point_reply get_window_children_from_point_reply;
     struct get_window_tree_reply get_window_tree_reply;
+    struct get_next_active_window_reply get_next_active_window_reply;
     struct set_window_pos_reply set_window_pos_reply;
     struct get_window_rectangles_reply get_window_rectangles_reply;
     struct get_window_text_reply get_window_text_reply;
@@ -8291,6 +8313,6 @@ union generic_reply
     struct lookup_account_sid_reply lookup_account_sid_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1020
+#define SERVER_PROTOCOL_VERSION 1021
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

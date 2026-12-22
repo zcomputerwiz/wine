@@ -918,54 +918,74 @@ failed:
     return NULL;
 }
 
-/* check if a window can be activated when the windows of a thread go away; the same conditions as can_activate_window() in win32u */
-static bool can_activate_window( const struct window *win, const struct thread *thread )
+/* internal reason, not used in requests: the windows of a thread are destroyed by the server */
+#define NEXT_WINDOW_THREAD_END  (~0u)
+
+/* check if a window can be activated when another one goes away */
+static bool can_activate_window( const struct window *win, const struct thread *thread, unsigned int reason )
 {
-    if (!win->thread || win->thread == thread) return false;
-    if (win->thread->process == thread->process && thread->process->is_terminating) return false;
+    if (!win->thread) return false;
+    if (reason == NEXT_WINDOW_THREAD_END)
+    {
+        if (win->thread == thread) return false;
+        if (win->thread->process == thread->process && thread->process->is_terminating) return false;
+    }
     return is_visible( win ) && !is_child( win ) && !is_minimized( win ) && !is_disabled( win );
 }
 
-/* windows that are taken only when no other window is left: tool windows of the shell (taskbar and desktop) and of the ending
- * process. Windows 10 does take the tool window of another program, and a window with WS_EX_NOACTIVATE. */
-static bool is_last_choice_window( const struct window *win, const struct thread *thread )
+/* rank of a window among those that can be activated, the lowest first. Measured on Windows 10: a window with WS_EX_NOACTIVATE is
+ * taken like any other, and so is the tool window of another program, but not after a minimize. The program's own tool window comes
+ * after all others, and when a window is only hidden or minimized the taskbar comes before it. */
+static unsigned int get_activation_rank( const struct window *win, const struct thread *thread, unsigned int reason )
 {
     const struct window *shell = win->desktop->shell_window;
 
-    if (!(win->shared->info.style.ex & WS_EX_TOOLWINDOW)) return false;
-    return win->thread->process == thread->process || (shell && shell->thread && win->thread->process == shell->thread->process);
+    if (!(win->shared->info.style.ex & WS_EX_TOOLWINDOW)) return 0;
+    if (shell && shell->thread && win->thread->process == shell->thread->process) return 2;  /* taskbar and desktop */
+    if (win->thread->process == thread->process)
+        return (reason == NEXT_WINDOW_HIDE || reason == NEXT_WINDOW_MINIMIZE) ? 3 : 1;
+    return reason == NEXT_WINDOW_MINIMIZE ? 3 : 0;
 }
+#define MAX_ACTIVATION_RANK 3
 
-/* find the first window from the top that can be activated. The last choice goes from the top too, so that the taskbar comes
- * before the desktop. */
-static user_handle_t find_top_window_to_activate( struct window *parent, const struct thread *thread )
+/* check if a window is in the owner chain of another one */
+static bool is_owned_by( const struct window *win, const struct window *owner )
 {
-    struct window *win;
-
-    for (win = get_first_child( parent ); win; win = get_next_window( win ))
-        if (can_activate_window( win, thread ) && !is_last_choice_window( win, thread )) return win->handle;
-    for (win = get_first_child( parent ); win; win = get_next_window( win ))
-        if (can_activate_window( win, thread )) return win->handle;
-    return 0;
+    while ((win = get_user_object( win->owner, NTUSER_OBJ_WINDOW ))) if (win == owner) return true;
+    return false;
 }
 
-/* find the window to activate when the windows of a thread, the active one among them, are destroyed by the server: the owner of a
- * popup, the windows below in the z-order, then those from the top. */
-static user_handle_t find_window_to_activate( struct window *active, const struct thread *thread )
+/* find the window to activate when the active window goes away: the owner of a popup, the windows below in the z-order, then those
+ * from the top. After a minimize the search starts at the top and leaves out what the window owns. The windows of the higher ranks
+ * are always taken from the top, so that the taskbar comes before the desktop. The window is NULL when it is gone already. */
+static user_handle_t find_window_to_activate( struct window *active, struct window *parent, const struct thread *thread,
+                                              unsigned int reason )
 {
     struct window *owner, *win;
+    unsigned int rank;
 
-    if (is_desktop_window( active ) || !is_toplevel( active )) return 0;
-
-    if ((active->shared->info.style.ws & WS_POPUP) && (owner = get_user_object( active->owner, NTUSER_OBJ_WINDOW )))
+    if (active && reason != NEXT_WINDOW_MINIMIZE)
     {
-        while (!is_toplevel( owner )) owner = owner->parent;
-        if (!is_desktop_window( owner ) && can_activate_window( owner, thread )) return owner->handle;
+        if ((active->shared->info.style.ws & WS_POPUP) && (owner = get_user_object( active->owner, NTUSER_OBJ_WINDOW )))
+        {
+            while (!is_toplevel( owner )) owner = owner->parent;
+            if (!is_desktop_window( owner ) && can_activate_window( owner, thread, reason )) return owner->handle;
+        }
+        for (win = active->is_linked ? get_next_window( active ) : NULL; win; win = get_next_window( win ))
+            if (can_activate_window( win, thread, reason ) && !get_activation_rank( win, thread, reason )) return win->handle;
     }
 
-    for (win = active->is_linked ? get_next_window( active ) : NULL; win; win = get_next_window( win ))
-        if (can_activate_window( win, thread ) && !is_last_choice_window( win, thread )) return win->handle;
-    return find_top_window_to_activate( active->parent, thread );
+    for (rank = 0; rank <= MAX_ACTIVATION_RANK; rank++)
+    {
+        for (win = get_first_child( parent ); win; win = get_next_window( win ))
+        {
+            if (win == active || !can_activate_window( win, thread, reason )) continue;
+            if (get_activation_rank( win, thread, reason ) != rank) continue;
+            if (active && reason == NEXT_WINDOW_MINIMIZE && is_owned_by( win, active )) continue;
+            return win->handle;
+        }
+    }
+    return 0;
 }
 
 /* destroy all windows belonging to a given thread */
@@ -977,7 +997,8 @@ void destroy_thread_windows( struct thread *thread )
 
     /* the thread cannot activate another window any more: if it has the foreground window, the server does it */
     if ((win = get_user_object( get_thread_foreground_window( thread ), NTUSER_OBJ_WINDOW )) && win->thread == thread &&
-        (next = find_window_to_activate( win, thread )))
+        !is_desktop_window( win ) && is_toplevel( win ) &&
+        (next = find_window_to_activate( win, win->parent, thread, NEXT_WINDOW_THREAD_END )))
         desktop = (struct desktop *)grab_object( win->desktop );
 
     while ((win = next_user_handle( &handle, NTUSER_OBJ_WINDOW )))
@@ -1005,7 +1026,7 @@ void destroy_thread_windows( struct thread *thread )
     {
         /* the chosen window may have gone meanwhile, when its process was killed too */
         if (!get_user_object( next, NTUSER_OBJ_WINDOW ) && desktop->top_window)
-            next = find_top_window_to_activate( desktop->top_window, thread );
+            next = find_window_to_activate( NULL, desktop->top_window, thread, NEXT_WINDOW_THREAD_END );
         if (next) set_desktop_foreground_window( desktop, next );
         release_object( desktop );
     }
@@ -2859,6 +2880,23 @@ DECL_HANDLER(set_window_placement)
         shared->placement_flags = req->flags;
     }
     SHARED_WRITE_END;
+}
+
+
+/* find the window to activate when the active one goes away */
+DECL_HANDLER(get_next_active_window)
+{
+    struct window *win = get_window( req->handle );
+
+    if (!win) return;
+    if (req->reason > NEXT_WINDOW_MINIMIZE)
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return;
+    }
+    while (!is_toplevel( win )) win = win->parent;
+    if (is_desktop_window( win )) return;
+    reply->next = find_window_to_activate( win, win->parent, current, req->reason );
 }
 
 
