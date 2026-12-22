@@ -4470,16 +4470,6 @@ struct handle_info
 @END
 
 
-/* WineExplorer BXSRV-25: times and attributes of a file that belongs to admins_user, for an elevated program */
-@REQ(set_owned_file_info)
-    obj_handle_t handle;          /* handle to a file or directory */
-    unsigned int attributes;      /* FILE_ATTRIBUTE_* flags */
-    timeout_t    atime;           /* absolute times, 0 to leave one */
-    timeout_t    mtime;
-    int          force_xattr;     /* store the attributes also when there are none to store */
-@END
-
-
 /* set fd name information */
 @REQ(set_fd_name_info)
     obj_handle_t handle;          /* handle to a file or directory */
@@ -4989,4 +4979,14 @@ struct fd_desc
 @REPLY
     unsigned int   domain;        /* 1 for a domain account (the joined domain's SID) */
     VARARG(name,unicode_str);     /* the account name, without the domain */
+@END
+
+
+/* WineExplorer BXSRV-25: times and attributes of a file that belongs to admins_user, for an elevated program */
+@REQ(set_owned_file_info)
+    obj_handle_t handle;          /* handle to a file or directory */
+    unsigned int attributes;      /* FILE_ATTRIBUTE_* flags */
+    timeout_t    atime;           /* absolute times, 0 to leave one */
+    timeout_t    mtime;
+    int          force_xattr;     /* store the attributes also when there are none to store */
 @END
