@@ -4927,25 +4927,11 @@ static BOOL can_activate_window( HWND hwnd )
     return !(style & WS_DISABLED);
 }
 
-/* the taskbar or the desktop window. The taskbar is known by its class alone: a program's own window of that class is passed
- * over as well, which only means that it comes last. */
-static BOOL is_shell_own_window( HWND hwnd )
+/* Windows 10 passes over tool windows, with or without WS_EX_APPWINDOW, when a window goes away. The taskbar and the desktop
+ * window are tool windows too. */
+static BOOL is_tool_window( HWND hwnd )
 {
-    static const WCHAR tray_class[] = {'S','h','e','l','l','_','T','r','a','y','W','n','d'};
-    WCHAR nameW[MAX_ATOM_LEN + 1];
-    UNICODE_STRING name = RTL_CONSTANT_STRING( nameW );
-
-    if (hwnd == get_shell_window()) return TRUE;
-    name.Length = NtUserGetClassName( hwnd, FALSE, &name ) * sizeof(WCHAR);
-    return name.Length == sizeof(tray_class) && !memcmp( name.Buffer, tray_class, sizeof(tray_class) );
-}
-
-/* a window the taskbar does not track: a tool window that is not WS_EX_APPWINDOW, the shell's own windows */
-static BOOL is_untracked_window( HWND hwnd )
-{
-    UINT ex_style = get_window_long( hwnd, GWL_EXSTYLE );
-
-    return ((ex_style & WS_EX_TOOLWINDOW) && !(ex_style & WS_EX_APPWINDOW)) || is_shell_own_window( hwnd );
+    return !!(get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_TOOLWINDOW);
 }
 
 /*******************************************************************
@@ -4956,7 +4942,7 @@ static BOOL is_untracked_window( HWND hwnd )
 static void activate_other_window( HWND hwnd )
 {
     HWND hwnd_to, fg;
-    int shell;
+    int tools;
 
     if ((get_window_long( hwnd, GWL_STYLE ) & WS_POPUP) &&
         (hwnd_to = get_window_relative( hwnd, GW_OWNER )))
@@ -4965,17 +4951,16 @@ static void activate_other_window( HWND hwnd )
         if (can_activate_window( hwnd_to )) goto done;
     }
 
-    /* First without the shell's own windows: the taskbar can be the next window (it lies directly below a full-screen one) or the
-     * topmost one. Tool windows are not passed over here; what Windows does with them is not measured. */
-    for (shell = 0; shell < 2; shell++)
+    /* tool windows come last: the taskbar can be the next window (it lies directly below a full-screen one) or the topmost one */
+    for (tools = 0; tools < 2; tools++)
     {
         for (hwnd_to = get_window_relative( hwnd, GW_HWNDNEXT ); hwnd_to;
              hwnd_to = get_window_relative( hwnd_to, GW_HWNDNEXT ))
-            if (can_activate_window( hwnd_to ) && (shell || !is_shell_own_window( hwnd_to ))) goto done;
+            if (can_activate_window( hwnd_to ) && (tools || !is_tool_window( hwnd_to ))) goto done;
 
         for (hwnd_to = get_window_relative( get_desktop_window(), GW_CHILD ); hwnd_to && hwnd_to != hwnd;
              hwnd_to = get_window_relative( hwnd_to, GW_HWNDNEXT ))
-            if (can_activate_window( hwnd_to ) && (shell || !is_shell_own_window( hwnd_to ))) goto done;
+            if (can_activate_window( hwnd_to ) && (tools || !is_tool_window( hwnd_to ))) goto done;
     }
     hwnd_to = 0;
 
@@ -5002,25 +4987,25 @@ static BOOL is_owned_by( HWND hwnd, HWND owner )
  *
  * Activates another window after hwnd was minimized, when hwnd or a window that it owns is the active one (Windows 10: user32
  * test_minimize_window). Unlike activate_other_window, the first activatable window from the top of the z-order is taken, the
- * owner is not tried first, and windows owned by hwnd are skipped. Windows the taskbar does not track (the taskbar itself
- * is one) come last. Nothing changes when the thread is not the foreground one:
- * the minimized window stays its active window, as on Windows.
+ * owner is not tried first, and windows owned by hwnd are skipped. Tool windows (the taskbar
+ * is one) come last. Nothing changes when the thread is not the foreground one: the minimized window stays its active window,
+ * as on Windows.
  */
 static void activate_after_minimize( HWND hwnd )
 {
     HWND hwnd_to = 0, active = get_active_window(), fg = NtUserGetForegroundWindow();
-    int untracked;
+    int tools;
 
     if (!active || (active != hwnd && !is_owned_by( active, hwnd ))) return;
     if (fg && fg != active) return;
 
-    for (untracked = 0; !hwnd_to && untracked < 2; untracked++)
+    for (tools = 0; !hwnd_to && tools < 2; tools++)
     {
         for (hwnd_to = get_window_relative( get_desktop_window(), GW_CHILD ); hwnd_to;
              hwnd_to = get_window_relative( hwnd_to, GW_HWNDNEXT ))
         {
             if (hwnd_to == hwnd || is_owned_by( hwnd_to, hwnd )) continue;
-            if (can_activate_window( hwnd_to ) && (untracked || !is_untracked_window( hwnd_to ))) break;
+            if (can_activate_window( hwnd_to ) && (tools || !is_tool_window( hwnd_to ))) break;
         }
     }
 
