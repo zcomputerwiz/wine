@@ -289,7 +289,7 @@ void post_window_event( struct desktop *desktop, struct thread *thread, unsigned
         if (!hook->proc || (hook->flags & WINEVENT_INCONTEXT)) continue;
         if (hook->owner == thread || !run_hook_in_thread( hook, thread )) continue;
         if (event < hook->event_min || event > hook->event_max) continue;
-        if (!(queue = hook->owner->queue)) continue;
+        if (hook->owner->process->is_terminating || !(queue = hook->owner->queue)) continue;
         grab_object( queue );
         post_win_event( hook->owner, thread, event, win, OBJID_WINDOW, 0, hook->proc, hook->module, hook->module_size, hook->handle );
         release_object( queue );
