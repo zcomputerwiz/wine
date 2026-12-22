@@ -26,7 +26,9 @@
  * ExtendViewIntoTitleBar is kept as set and the metrics stay those before the window is shown.
  *
  * The host and this module talk with one registered message, WineCoreTitleBar, sent to the CoreWindow (enum
- * title_bar_message). The host subclasses the CoreWindow as this module does, so each sees the other's messages.
+ * title_bar_message). The host subclasses the CoreWindow as this module does, so each sees the other's messages,
+ * whichever came last: this module answers only TITLE_BAR_HOSTED and TITLE_BAR_UPDATE and passes every other message
+ * on to the procedures before it, the host must pass on what it does not answer.
  *
  * Measured on Windows 10 19045 (tests/uwp/xaml/cx-probe, titlebar session), at 96 dpi: the window keeps its size and
  * the view grows; height 32, right inset 188 (three buttons of 46 and 50 to drag the window by), left inset 0; the
@@ -193,8 +195,10 @@ static void core_title_bar_update( struct core_title_bar *bar )
     if (visible_changed) core_title_bar_raise( bar, &bar->visible_handlers );
 }
 
-/* the edges resize the window and the top strip moves it; the host decides first, and lets through only the parts of the
- * strip that hold no content of the application */
+/* The edges resize the window and the top strip moves it: the answer of the CoreWindow is this geometry only, so it does
+ * not matter which of the two subclassed the window last. The host decides before it, in a window of its own that
+ * covers the CoreWindow: that one gets the hit test, asks the CoreWindow, and is transparent only for the edges and the
+ * parts of the strip that hold no content of the application. */
 static LRESULT core_title_bar_hit_test( HWND hwnd, int x, int y )
 {
     UINT dpi = GetDpiForWindow( hwnd );
@@ -278,7 +282,7 @@ static LRESULT CALLBACK core_title_bar_proc( HWND hwnd, UINT msg, WPARAM wp, LPA
         break;
     case WM_NCACTIVATE:
         /* -1: the state changes, for the frame to come back with, and nothing is painted */
-        if (bar->extended) return DefWindowProcW( hwnd, msg, wp, -1 );
+        if (bar->extended) return CallWindowProcW( proc, hwnd, msg, wp, -1 );
         break;
     case WM_NCHITTEST:
         if (bar->extended) return core_title_bar_hit_test( hwnd, (short)LOWORD( lp ), (short)HIWORD( lp ) );
@@ -327,7 +331,9 @@ static LRESULT CALLBACK core_title_bar_proc( HWND hwnd, UINT msg, WPARAM wp, LPA
     return CallWindowProcW( proc, hwnd, msg, wp, lp );
 }
 
-/* on the thread of the window; off it, or without a window, the property is only kept */
+/* on the thread of the window; off it, or without a window, the property is only kept. The window is the calling
+ * thread's CoreWindow, not that of the view the object came from: there is one view (CreateNewView fails), so the two
+ * are the same; with more views this needs the object's own window. */
 static void core_title_bar_attach( struct core_title_bar *bar )
 {
     HWND hwnd;
