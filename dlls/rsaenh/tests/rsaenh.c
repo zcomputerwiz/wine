@@ -4691,6 +4691,52 @@ static void test_closed_key(void)
     CryptAcquireContextA(&prov, container, MS_ENHANCED_PROV_A, PROV_RSA_FULL, CRYPT_DELETEKEYSET);
 }
 
+/* BXSRV-12: a new key pair is stored when it is made, not when the key set is closed, and the other pair is left alone (each
+ * time crypt32 protects something the bytes differ). Wine only: it looks at the values Wine stores. */
+static void test_store_one_pair(void)
+{
+    static const char container[] = "wex one pair", path[] = "Software\\Wine\\Crypto\\RSA\\wex one pair";
+    BYTE before[8192], after[8192];
+    DWORD size, size2, type;
+    HCRYPTPROV prov;
+    HCRYPTKEY hkey;
+    HKEY reg;
+    BOOL ret;
+
+    if (strcmp(winetest_platform, "wine"))
+    {
+        skip("Wine's own key store\n");
+        return;
+    }
+    CryptAcquireContextA(&prov, container, MS_ENHANCED_PROV_A, PROV_RSA_FULL, CRYPT_DELETEKEYSET);
+    ret = CryptAcquireContextA(&prov, container, MS_ENHANCED_PROV_A, PROV_RSA_FULL, CRYPT_NEWKEYSET);
+    ok(ret, "CryptAcquireContextA failed, error %#lx\n", GetLastError());
+    if (!ret) return;
+    ret = !RegOpenKeyExA(HKEY_CURRENT_USER, path, 0, KEY_READ, &reg);
+    ok(ret, "the key set is not there\n");
+
+    ret = CryptGenKey(prov, AT_SIGNATURE, 1024 << 16, &hkey);
+    ok(ret, "CryptGenKey failed, error %#lx\n", GetLastError());
+    CryptDestroyKey(hkey);
+    size = sizeof(before);
+    ret = !RegQueryValueExA(reg, "SignatureKeyPair", NULL, &type, before, &size);
+    ok(ret, "the signature pair is not stored yet\n");
+
+    ret = CryptGenKey(prov, AT_KEYEXCHANGE, 1024 << 16, &hkey);
+    ok(ret, "CryptGenKey failed, error %#lx\n", GetLastError());
+    CryptDestroyKey(hkey);
+    ret = !RegQueryValueExA(reg, "KeyExchangeKeyPair", NULL, &type, NULL, NULL);
+    ok(ret, "the exchange pair is not stored yet\n");
+    size2 = sizeof(after);
+    ret = !RegQueryValueExA(reg, "SignatureKeyPair", NULL, &type, after, &size2);
+    ok(ret && size == size2 && !memcmp(before, after, size), "the signature pair was written again\n");
+
+    RegCloseKey(reg);
+    CryptReleaseContext(prov, 0);
+    ret = CryptAcquireContextA(&prov, container, MS_ENHANCED_PROV_A, PROV_RSA_FULL, CRYPT_DELETEKEYSET);
+    ok(ret, "CryptAcquireContextA failed, error %#lx\n", GetLastError());
+}
+
 START_TEST(rsaenh)
 {
     test_RC4_salt();
@@ -4732,6 +4778,7 @@ START_TEST(rsaenh)
 
     test_key_permissions();
     test_closed_key();
+    test_store_one_pair();
     test_key_initialization();
     test_schannel_provider();
     test_null_provider();

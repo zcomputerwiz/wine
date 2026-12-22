@@ -1334,17 +1334,18 @@ static BOOL delete_container_key(LPCSTR pszContainerName, DWORD dwFlags)
 }
 
 /******************************************************************************
- * store_key_container_keys [Internal]
+ * store_key_container_key [Internal]
  *
- * Stores key container's keys in a persistent location.
+ * Stores one key pair of a key container in a persistent location.
  *
  * PARAMS
- *  pKeyContainer [I] Pointer to the key container whose keys are to be saved
+ *  pKeyContainer [I] Pointer to the key container whose key pair is to be saved
+ *  dwKeySpec     [I] AT_KEYEXCHANGE or AT_SIGNATURE
  *
  * RETURNS
- *  FALSE with the last error set when a key pair of the container is not stored.
+ *  FALSE with the last error set when the key pair is not stored; what was stored before is still there.
  */
-static BOOL store_key_container_keys(KEYCONTAINER *pKeyContainer)
+static BOOL store_key_container_key(KEYCONTAINER *pKeyContainer, DWORD dwKeySpec)
 {
     HKEY hKey;
     DWORD dwFlags, err;
@@ -1360,16 +1361,26 @@ static BOOL store_key_container_keys(KEYCONTAINER *pKeyContainer)
         dwFlags = 0;
 
     if (!create_container_key(pKeyContainer, KEY_WRITE, &hKey)) return FALSE;
-    /* both are tried, whatever becomes of the first */
-    ret = store_key_pair(pKeyContainer->hKeyExchangeKeyPair, hKey,
-                         AT_KEYEXCHANGE, dwFlags);
+    ret = store_key_pair(dwKeySpec == AT_SIGNATURE ? pKeyContainer->hSignatureKeyPair : pKeyContainer->hKeyExchangeKeyPair,
+                         hKey, dwKeySpec, dwFlags);
     err = GetLastError();
-    if (store_key_pair(pKeyContainer->hSignatureKeyPair, hKey,
-                       AT_SIGNATURE, dwFlags))
-        SetLastError(err);
-    else ret = FALSE;
     RegCloseKey(hKey);
+    SetLastError(err);
     return ret;
+}
+
+/******************************************************************************
+ * store_key_container_keys [Internal]
+ *
+ * Stores key container's keys in a persistent location.
+ *
+ * PARAMS
+ *  pKeyContainer [I] Pointer to the key container whose keys are to be saved
+ */
+static void store_key_container_keys(KEYCONTAINER *pKeyContainer)
+{
+    store_key_container_key(pKeyContainer, AT_KEYEXCHANGE);
+    store_key_container_key(pKeyContainer, AT_SIGNATURE);
 }
 
 /******************************************************************************
@@ -3196,7 +3207,7 @@ BOOL WINAPI RSAENH_CPExportKey(HCRYPTPROV hProv, HCRYPTKEY hKey, HCRYPTKEY hPubK
  * PARAMS
  *  hProv     [I] Key container into which the key is to be imported.
  *  src       [I] Key which will replace *dest
- *  dest      [I] Points to key to be released and replaced with src
+ *  dest      [I] Points to key to be released and replaced with src: one of the container's two key pairs
  *  fStoreKey [I] If TRUE, the newly installed key is stored to the registry.
  *
  * RETURNS
@@ -3212,8 +3223,9 @@ static BOOL release_and_install_key(HCRYPTPROV hProv, HCRYPTKEY src,
     if (fStoreKey && (pKeyContainer = get_key_container(hProv)) && !(pKeyContainer->dwFlags & CRYPT_VERIFYCONTEXT))
     {
         /* WineExplorer (BXSRV-12): a program that is told its key exists uses it, for a certificate for example. When the
-         * protecting key is out of reach the key would be gone with the container, so the call fails instead */
-        if (!store_key_container_keys(pKeyContainer))
+         * protecting key is out of reach the key would be gone with the container, so the call fails instead. Only the
+         * new key pair is written: one registry value decides whether it is stored, and the other pair is not at risk */
+        if (!store_key_container_key(pKeyContainer, dest == &pKeyContainer->hSignatureKeyPair ? AT_SIGNATURE : AT_KEYEXCHANGE))
         {
             DWORD err = GetLastError();
 
