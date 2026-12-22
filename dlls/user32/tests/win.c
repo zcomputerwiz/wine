@@ -12060,6 +12060,177 @@ static void test_minimize_background_thread(HWND hwndMain)
     CloseHandle(data.done);
 }
 
+enum background_action { BACKGROUND_HIDE, BACKGROUND_DESTROY, BACKGROUND_DESTROY_TOOL, BACKGROUND_DESTROY_ONLY, BACKGROUND_END_DIALOG };
+
+struct background_thread_data
+{
+    enum background_action action;
+    HANDLE ready, go;
+    HWND other, hwnd, active_before, focus_before, active_after, focus_after, fg_before, fg_after;
+    struct { HWND hwnd; UINT msg; WPARAM wparam; LPARAM lparam; } messages[16];
+    UINT count;
+    BOOL logging;
+};
+
+static struct background_thread_data background_data;
+
+static void log_background_message(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
+{
+    struct background_thread_data *data = &background_data;
+
+    if (msg != WM_NCACTIVATE && msg != WM_ACTIVATE) return;
+    if (!data->logging || data->count >= ARRAY_SIZE(data->messages)) return;
+    data->messages[data->count].hwnd = hwnd;
+    data->messages[data->count].msg = msg;
+    data->messages[data->count].wparam = wparam;
+    data->messages[data->count++].lparam = lparam;
+}
+
+static LRESULT WINAPI background_window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
+{
+    log_background_message(hwnd, msg, wparam, lparam);
+    return DefWindowProcA(hwnd, msg, wparam, lparam);
+}
+
+/* waits until the main window is in front, then the window becomes the active one of the thread that is not the foreground one */
+static void activate_in_background(HWND hwnd)
+{
+    struct background_thread_data *data = &background_data;
+
+    SetEvent(data->ready);
+    WaitForSingleObject(data->go, 5000);
+    flush_events(TRUE);  /* the thread loses its active window with the foreground */
+    SetActiveWindow(hwnd);
+    flush_events(TRUE);
+    data->active_before = GetActiveWindow();
+    data->focus_before = GetFocus();
+    data->fg_before = GetForegroundWindow();
+    data->logging = TRUE;
+}
+
+static void background_action_done(void)
+{
+    struct background_thread_data *data = &background_data;
+
+    data->active_after = GetActiveWindow();
+    data->focus_after = GetFocus();
+    data->fg_after = GetForegroundWindow();
+    data->logging = FALSE;
+}
+
+static INT_PTR WINAPI background_dialog_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
+{
+    log_background_message(hwnd, msg, wparam, lparam);
+    if (msg == WM_INITDIALOG)
+    {
+        background_data.hwnd = hwnd;
+        PostMessageA(hwnd, WM_USER, 0, 0);
+        return TRUE;
+    }
+    if (msg == WM_USER)
+    {
+        activate_in_background(hwnd);
+        EndDialog(hwnd, 1);
+        background_action_done();
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static HWND create_background_window(const char *name, DWORD ex_style)
+{
+    HWND hwnd = CreateWindowExA(ex_style, "MainWindowClass", name, WS_POPUP | WS_VISIBLE,
+                                100, 100, 100, 100, 0, 0, GetModuleHandleA(NULL), NULL);
+    ok(!!hwnd, "failed to create window, error %lu\n", GetLastError());
+    SetWindowLongPtrA(hwnd, GWLP_WNDPROC, (LONG_PTR)background_window_proc);
+    return hwnd;
+}
+
+static DWORD WINAPI background_thread_proc(void *param)
+{
+    static const struct { DLGTEMPLATE t; WORD menu, class, title; } dlg = {{ WS_POPUP | WS_VISIBLE | WS_CAPTION, 0, 0, 50, 50, 100, 60 }};
+    struct background_thread_data *data = &background_data;
+    MSG msg;
+
+    if (data->action != BACKGROUND_DESTROY_ONLY)
+        data->other = create_background_window("Background thread 1", data->action == BACKGROUND_DESTROY_TOOL ? WS_EX_TOOLWINDOW : 0);
+    if (data->action == BACKGROUND_END_DIALOG)
+        ok(DialogBoxIndirectParamA(GetModuleHandleA(NULL), &dlg.t, NULL, background_dialog_proc, 0) == 1, "no dialog\n");
+    else
+    {
+        data->hwnd = create_background_window("Background thread 2", 0);
+        activate_in_background(data->hwnd);
+        if (data->action == BACKGROUND_HIDE) ShowWindow(data->hwnd, SW_HIDE);
+        else DestroyWindow(data->hwnd);
+        background_action_done();
+    }
+    if (data->action == BACKGROUND_HIDE) DestroyWindow(data->hwnd);
+    if (data->other) DestroyWindow(data->other);
+    while (PeekMessageA(&msg, 0, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
+    return 0;
+}
+
+/* a thread that is not the foreground one hides or destroys its active window, or ends its active dialog */
+static void test_background_thread_window(HWND main)
+{
+    static const char * const names[] = { "hide", "destroy", "destroy, tool window left", "destroy the only window", "EndDialog" };
+    struct background_thread_data *data = &background_data;
+    HWND active, focus;
+    HANDLE thread;
+    UINT i;
+
+    for (i = 0; i < ARRAY_SIZE(names); i++)
+    {
+        winetest_push_context("%s", names[i]);
+        memset(data, 0, sizeof(*data));
+        data->action = i;
+        data->ready = CreateEventA(NULL, FALSE, FALSE, NULL);
+        data->go = CreateEventA(NULL, FALSE, FALSE, NULL);
+        thread = CreateThread(NULL, 0, background_thread_proc, NULL, 0, NULL);
+        ok(!WaitForSingleObject(data->ready, 5000), "the thread is not ready\n");
+        SetForegroundWindow(main);
+        flush_events(TRUE);
+        SetEvent(data->go);
+        while (MsgWaitForMultipleObjects(1, &thread, FALSE, 10000, QS_ALLINPUT) == WAIT_OBJECT_0 + 1) flush_events(FALSE);
+        ok(!WaitForSingleObject(thread, 0), "the thread did not end\n");
+
+        ok(data->active_before == data->hwnd, "got active %p before, expected %p\n", data->active_before, data->hwnd);
+        ok(data->focus_before == data->hwnd, "got focus %p before, expected %p\n", data->focus_before, data->hwnd);
+        ok(data->fg_before == main, "got foreground %p before, expected %p\n", data->fg_before, main);
+
+        active = i == BACKGROUND_HIDE ? data->hwnd : i == BACKGROUND_DESTROY ? data->other : 0;
+        focus = i == BACKGROUND_DESTROY ? data->other : 0;
+        ok(data->active_after == active, "got active %p, expected %p\n", data->active_after, active);
+        ok(data->focus_after == focus, "got focus %p, expected %p\n", data->focus_after, focus);
+        ok(data->fg_after == main, "got foreground %p, expected %p\n", data->fg_after, main);
+
+        if (i == BACKGROUND_DESTROY)
+        {
+            const struct { HWND hwnd; UINT msg; WPARAM wparam; HWND lparam; } expect[] =
+            {
+                { data->hwnd, WM_NCACTIVATE, FALSE, data->other },
+                { data->hwnd, WM_ACTIVATE, WA_INACTIVE, data->other },
+                { data->other, WM_NCACTIVATE, FALSE, data->hwnd },  /* the window is active, but not in front */
+                { data->other, WM_ACTIVATE, WA_ACTIVE, data->hwnd },
+            };
+            UINT j;
+
+            ok(data->count == ARRAY_SIZE(expect), "got %u activation messages\n", data->count);
+            for (j = 0; j < min(data->count, ARRAY_SIZE(expect)); j++)
+                ok(data->messages[j].hwnd == expect[j].hwnd && data->messages[j].msg == expect[j].msg &&
+                   data->messages[j].wparam == expect[j].wparam && data->messages[j].lparam == (LPARAM)expect[j].lparam,
+                   "%u: got %p %#x %#Ix %#Ix\n", j, data->messages[j].hwnd, data->messages[j].msg,
+                   data->messages[j].wparam, data->messages[j].lparam);
+        }
+        else ok(!data->count, "got %u activation messages, the first is %#x\n", data->count, data->messages[0].msg);
+
+        CloseHandle(thread);
+        CloseHandle(data->ready);
+        CloseHandle(data->go);
+        winetest_pop_context();
+    }
+}
+
 static LRESULT WINAPI ignore_parent_closing_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
 {
     if (msg == WM_SHOWWINDOW && lparam == SW_PARENTCLOSING) return 0;
@@ -16339,6 +16510,7 @@ START_TEST(win)
     test_hide_window();
     test_minimize_window(hwndMain);
     test_minimize_background_thread(hwndMain);
+    test_background_thread_window(hwndMain);
     test_destroy_quit();
     test_IsWindowEnabled();
     test_window_placement();
