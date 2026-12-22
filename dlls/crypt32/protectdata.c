@@ -198,7 +198,8 @@ BOOL unserialize_string(const BYTE *ptr, DWORD *index, DWORD size,
             return FALSE;
     }
 
-    if (*index+len*width>size)
+    /* WineExplorer (BXSRV-12): a stated length near 4 GB wrapped the sum */
+    if (*index > size || len > (size - *index) / width)
     {
         return FALSE;
     }
@@ -351,6 +352,7 @@ BOOL unserialize(const DATA_BLOB *pSerial, struct protect_data_t *pInfo)
     BYTE * ptr;
     DWORD index;
     DWORD size;
+    DWORD dwStrLen;
     BOOL status=TRUE;
 
     TRACE("called\n");
@@ -401,10 +403,28 @@ BOOL unserialize(const DATA_BLOB *pSerial, struct protect_data_t *pInfo)
     
     /* szDataDescr */
     if (!unserialize_string(ptr,&index,size,0,sizeof(BYTE),TRUE,
-                            (BYTE**)&pInfo->szDataDescr, NULL))
+                            (BYTE**)&pInfo->szDataDescr, &dwStrLen))
     {
         ERR("reading szDataDescr failed!\n");
         return FALSE;
+    }
+    /* WineExplorer (BXSRV-12): the description is read as a string (lstrlenW) before the MAC is checked: one null
+     * character, at its end, in whole characters */
+    {
+        const WCHAR *descr = pInfo->szDataDescr;
+        DWORD chars = dwStrLen / sizeof(WCHAR), i;
+
+        if (dwStrLen < sizeof(WCHAR) || dwStrLen % sizeof(WCHAR) || descr[chars - 1])
+        {
+            ERR("szDataDescr is not a string\n");
+            return FALSE;
+        }
+        for (i = 0; i < chars - 1; i++)
+            if (!descr[i])
+            {
+                ERR("szDataDescr is not a string\n");
+                return FALSE;
+            }
     }
 
     /* cipher_alg */
@@ -727,7 +747,13 @@ static DWORD v2_error( NTSTATUS status, BOOL protect )
     case STATUS_ACCESS_DENIED:           return ERROR_ACCESS_DENIED;
     case STATUS_NOT_IMPLEMENTED:         return ERROR_CALL_NOT_IMPLEMENTED;
     case STATUS_CONNECTION_DISCONNECTED: return ERROR_SERVICE_NOT_ACTIVE;  /* session 0 does not answer */
-    default:                             return protect ? ERROR_ENCRYPTION_FAILED : ERROR_INVALID_DATA;
+    /* passing conditions keep errors of their own, never "the keys are gone" or "the blob is bad": a program that
+     * takes a failed unprotect for a lost key makes a new one and drops what the old one protected */
+    case STATUS_IO_TIMEOUT:              return ERROR_TIMEOUT;             /* a linked server did not answer in time */
+    case STATUS_RETRY:                   return ERROR_BUSY;                /* the keys stayed busy through the retries */
+    case STATUS_NO_MEMORY:
+    case STATUS_INSUFFICIENT_RESOURCES:  return ERROR_NOT_ENOUGH_MEMORY;   /* also the link's in-flight limit */
+    default:                             return RtlNtStatusToDosError( status );
     }
 }
 

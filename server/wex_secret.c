@@ -322,5 +322,17 @@ int wex_secret_open_dir( int dir_fd, const char *path, int create )
         fd = next;
         p = end;
     }
+    {
+        /* the folder that holds secrets: this account's, and nobody else may add or replace a file in it */
+        struct stat st;
+
+        if (fstat( fd, &st ) || st.st_uid != getuid() || (st.st_mode & (S_IWGRP | S_IWOTH)))
+        {
+            fprintf( stderr, "wineserver: the secrets folder %s is not this account's alone; it is not used\n", path );
+            close( fd );
+            errno = EACCES;
+            return -1;
+        }
+    }
     return fd;
 }

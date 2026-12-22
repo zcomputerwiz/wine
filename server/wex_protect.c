@@ -242,7 +242,7 @@ static int wexprot_find( const unsigned char *data, size_t size, const struct si
             *found = 1;
         }
     }
-    return 1;
+    return !r.left;  /* nothing after the last record (a versioned format) */
 }
 
 static size_t put_u16( unsigned char *p, unsigned int val ) { p[0] = val; p[1] = val >> 8; return 2; }
@@ -338,11 +338,12 @@ static unsigned int own_secret( const struct sid *sid, int make, const unsigned 
 
     if (!(got = wex_secret_read( dir_fd, sid_str, data, 1, sizeof(data) )) && make)
     {
-        /* the first use: under the folder lock the logon step takes too (P3); never wait for it */
+        /* the first use: under the folder lock the logon step takes too (P3); the server never waits for it: the
+         * caller tries again (NtWexGetProtectKey), so a busy lock is never reported as missing keys */
         if (flock( dir_fd, LOCK_EX | LOCK_NB ))
         {
             close( dir_fd );
-            return STATUS_NO_SUCH_LOGON_SESSION;
+            return STATUS_RETRY;
         }
         if (!(got = wex_secret_read( dir_fd, sid_str, data, 1, sizeof(data) )))
         {
@@ -415,9 +416,16 @@ static unsigned int prefix_secret( const struct sid *sid, int make, unsigned cha
 
 /* a SID that session 0 serves itself: its own accounts (SYSTEM, LocalService, NetworkService, the machine account's
  * user) and anything that is no account of a user; a user's SID is forwarded to that user's server (4.2) */
+static const unsigned char nt_authority[6] = { 0, 0, 0, 0, 0, 5 };
+
+static int is_user_account_sid( const struct sid *sid )
+{
+    return sid->sub_count == 5 && sid->sub_auth[0] == 21 && !memcmp( sid->id_auth, nt_authority, sizeof(nt_authority) );
+}
+
 static int session0_own_sid( const struct sid *sid )
 {
-    return !(sid->sub_count == 5 && sid->sub_auth[0] == 21) || equal_sid( sid, security_server_user_sid() );
+    return !is_user_account_sid( sid ) || equal_sid( sid, security_server_user_sid() );
 }
 
 /* the key of a blob from this server's own secrets (4.1): the machine's when SID is NULL. WANT_ID is the blob's
@@ -599,10 +607,7 @@ static struct x_peer *peer_of_sid( const struct sid *sid )
     struct x_peer *peers[64];
     unsigned int i, j, count, subauth[5];
 
-    static const unsigned char nt_authority[6] = { 0, 0, 0, 0, 0, 5 };
-
-    if (sid->sub_count != 5 || sid->sub_auth[0] != 21 || memcmp( sid->id_auth, nt_authority, sizeof(nt_authority) ))
-        return NULL;
+    if (!is_user_account_sid( sid )) return NULL;
     count = x_peers_list( peers, ARRAY_SIZE(peers) );
     for (i = 0; i < count; i++)
     {

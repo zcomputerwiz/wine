@@ -291,6 +291,48 @@ static void test_scopes_and_changes(void)
         ok(GetLastError() == NTE_BAD_KEY_STATE || GetLastError() == ERROR_INVALID_DATA,
            "relabelled: error %lu\n", GetLastError());
         machine.pbData[scope_off] = 1;
+
+        /* the description and the salt are covered too; a description that is not a string is refused before use */
+        memcpy(&desc_len, user2.pbData + 44, sizeof(desc_len));
+        ok(desc_len == sizeof(L"one"), "description length %lu\n", desc_len);
+        {
+            static const struct { DWORD off; BYTE mask; DWORD len_delta; const char *what; } changes[] =
+            {
+                { 48, 0x01, 0, "a description character" },
+                { 0 /* the salt */, 0x01, 0, "the salt" },
+                { 0 /* the terminator */, 'x', 0, "the description's terminator" },
+                { 44, 0, 1, "an odd description length" },
+            };
+            unsigned int c;
+
+            for (c = 0; c < ARRAY_SIZE(changes); c++)
+            {
+                BYTE save[4];
+                DWORD off = changes[c].off;
+
+                if (c == 1) off = 48 + desc_len + 32;
+                if (c == 2) off = 48 + desc_len - 2;
+                memcpy(save, user2.pbData + off, 4);
+                if (changes[c].len_delta)
+                {
+                    DWORD odd = desc_len - changes[c].len_delta;
+                    memcpy(user2.pbData + off, &odd, sizeof(odd));
+                }
+                else if (c == 2) user2.pbData[off] = changes[c].mask;
+                else user2.pbData[off] ^= changes[c].mask;
+                SetLastError(0xdeadbeef);
+                out.pbData = NULL;
+                ret = CryptUnprotectData(&user2, NULL, NULL, NULL, NULL, 0, &out);
+                ok(!ret, "a blob with %s changed was decrypted\n", changes[c].what);
+                ok(GetLastError() == ERROR_INVALID_DATA, "%s changed: error %lu\n", changes[c].what, GetLastError());
+                if (ret) LocalFree(out.pbData);
+                memcpy(user2.pbData + off, save, 4);
+            }
+            out.pbData = NULL;
+            ret = CryptUnprotectData(&user2, NULL, NULL, NULL, NULL, 0, &out);
+            ok(ret, "the restored blob failed, error %lu\n", GetLastError());
+            if (ret) LocalFree(out.pbData);
+        }
     }
     LocalFree(user1.pbData);
     LocalFree(user2.pbData);

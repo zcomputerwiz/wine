@@ -2198,7 +2198,23 @@ NTSTATUS WINAPI NtLookupWexAccountSid( PSID sid, WCHAR *name, ULONG *size, ULONG
  * WEX_PROTECT_SCOPE_USER or _MACHINE; flags WEX_PROTECT_NEW for a new blob (in is NULL), else in holds the blob's
  * secret id (16 bytes) then its salt (16). out receives the key (32), the secret id (16) and the salt (16). A request
  * that another server answers comes back pending with a handle: wait for it, then fetch the answer. */
+static NTSTATUS get_protect_key_once( ULONG scope, ULONG flags, const UCHAR *in, UCHAR *out );
+
 NTSTATUS WINAPI NtWexGetProtectKey( ULONG scope, ULONG flags, const UCHAR *in, UCHAR *out )
+{
+    LARGE_INTEGER pause;
+    NTSTATUS status;
+    unsigned int tries = 0;
+
+    /* STATUS_RETRY: a user's keys are being made or opened by another server or the logon step at this moment (the
+     * folder lock); the server never waits for it, so the caller does, briefly: 40 times 50 ms */
+    pause.QuadPart = -50 * 10000;
+    while ((status = get_protect_key_once( scope, flags, in, out )) == STATUS_RETRY && ++tries < 40)
+        NtDelayExecution( FALSE, &pause );
+    return status;
+}
+
+static NTSTATUS get_protect_key_once( ULONG scope, ULONG flags, const UCHAR *in, UCHAR *out )
 {
     struct wex_protect_key key;
     HANDLE wait = 0;
