@@ -178,6 +178,7 @@ struct wayland
 {
     BOOL initialized;
     struct wl_display *wl_display;
+    const char *socket_name;  /* the socket wl_display was connected to, which WAYLAND_DISPLAY need not name */
     struct wl_event_queue *wl_event_queue;
     struct wl_registry *wl_registry;
     struct zxdg_output_manager_v1 *zxdg_output_manager_v1;
@@ -397,6 +398,7 @@ struct wayland_surface
 
 BOOL wayland_process_init(void);
 void wayland_zones_init(void);
+BOOL wayland_get_shell_socket(char *name, unsigned int size);
 void wayland_zones_reposition(void);
 void wayland_zone_create_item(struct wayland_surface *surface);
 void wayland_zone_place(struct wayland_surface *surface);
