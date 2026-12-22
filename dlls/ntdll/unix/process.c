@@ -335,6 +335,38 @@ static ULONG get_env_size( const RTL_USER_PROCESS_PARAMETERS *params, char **win
     return (ptr - params->Environment) * sizeof(WCHAR);
 }
 
+/* WineExplorer: WINEDEBUGLOG of the new process's Windows environment, for its Unix environment (as WINEDEBUG
+ * above): the process's debug output goes to that file (debug.c). Session 0's services.exe sets one per service.
+ * The block is the creator's, and the new process may run as another account (the elevation broker, runas): only a
+ * file under /var/log/wineexplorer/ (root's, and session 0's services/ folder) is taken from it, with no ".."
+ * component, so a caller cannot make another account create or append to a file of its choosing. A WINEDEBUGLOG
+ * in the user's own Unix environment is not affected. Matched case-sensitively, as the Unix variable: a variant
+ * spelling is ignored. *PRESENT tells whether the block names one at all: a block without one (a session
+ * 0 service starting a process with an account's default block) means no log, not the creator's inherited one. */
+static char *get_debug_log_var( const RTL_USER_PROCESS_PARAMETERS *params, BOOL *present )
+{
+    static const WCHAR WINEDEBUGLOG[] = {'W','I','N','E','D','E','B','U','G','L','O','G','=',0};
+    static const WCHAR prefixW[] = {'/','v','a','r','/','l','o','g','/','w','i','n','e','e','x','p','l','o','r','e','r','/',0};
+    WCHAR *ptr = params->Environment, *path, *slash;
+    char *ret;
+    DWORD len;
+
+    *present = FALSE;
+    for (; *ptr; ptr += wcslen(ptr) + 1)
+    {
+        if (wcsncmp( ptr, WINEDEBUGLOG, ARRAY_SIZE( WINEDEBUGLOG ) - 1 )) continue;
+        *present = TRUE;
+        path = ptr + ARRAY_SIZE( WINEDEBUGLOG ) - 1;
+        if (wcsncmp( path, prefixW, ARRAY_SIZE( prefixW ) - 1 )) return NULL;
+        for (slash = wcschr( path, '/' ); slash; slash = wcschr( slash + 1, '/' ))
+            if (slash[1] == '.' && slash[2] == '.' && (!slash[3] || slash[3] == '/')) return NULL;
+        len = wcslen(ptr) * 3 + 1;
+        if ((ret = malloc( len ))) ntdll_wcstoumbs( ptr, wcslen(ptr) + 1, ret, len, FALSE );
+        return ret;
+    }
+    return NULL;
+}
+
 
 /***********************************************************************
  *           get_unix_curdir
@@ -422,6 +454,7 @@ static char **build_session_envp( const char *blob, size_t size, char *winedebug
     for (v = environ; *v; v++)
     {
         if (winedebug && !strncmp( *v, "WINEDEBUG=", 10 )) continue;
+        if (!strncmp( *v, "WINEDEBUGLOG=", 13 )) continue;  /* the launcher's own log, never the session's */
         if ((!strncmp( *v, "WINE", 4 ) && strncmp( *v, "WINEPREFIX=", 11 )) || !strncmp( *v, "LD_LIBRARY_PATH=", 16 ))
             envp[i++] = *v;
     }
@@ -437,6 +470,8 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
 {
     NTSTATUS status = STATUS_SUCCESS;
     int stdin_fd = -1, stdout_fd = -1;
+    BOOL debug_log_named;
+    char *debug_log = get_debug_log_var( params, &debug_log_named );
     pid_t pid;
     char **argv;
 
@@ -471,7 +506,12 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
                 extern char **environ;
                 environ = session_envp;  /* built before fork, WINEDEBUG included (R2) */
             }
-            else if (winedebug) putenv( winedebug );
+            else
+            {
+                if (winedebug) putenv( winedebug );
+                if (debug_log) putenv( debug_log );
+                else if (!debug_log_named) unsetenv( "WINEDEBUGLOG" );  /* none in the block: not the creator's */
+            }
             if (!sysrun_prepare_child( drop_group )) _exit(1);
             if (unixdir != -1)
             {
@@ -499,6 +539,7 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
 
     if (stdin_fd != -1 && stdin_fd != 0) close( stdin_fd );
     if (stdout_fd != -1 && stdout_fd != 1) close( stdout_fd );
+    free( debug_log );
     return status;
 }
 
