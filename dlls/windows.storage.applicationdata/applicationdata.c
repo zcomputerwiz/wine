@@ -307,6 +307,7 @@ static void encode_value( struct writer *w, IInspectable *value )
         case PropertyType_Double: { DOUBLE v; IPropertyValue_GetDouble( pv, &v ); swprintf( buffer, ARRAY_SIZE(buffer), L"f8:%.17g", v ); write_string( w, buffer ); break; }
         case PropertyType_Boolean: { boolean v; IPropertyValue_GetBoolean( pv, &v ); write_string( w, v ? L"b:1" : L"b:0" ); break; }
         case PropertyType_Char16: { WCHAR v; IPropertyValue_GetChar16( pv, &v ); write_format( w, L"c:%u", v ); break; }
+        case PropertyType_DateTime: { DateTime v; IPropertyValue_GetDateTime( pv, &v ); write_format( w, L"dt:%I64d", v.UniversalTime ); break; }
         case PropertyType_String:
             if (SUCCEEDED(IPropertyValue_GetString( pv, &text )))
             {
@@ -427,6 +428,12 @@ static HRESULT decode_value( const WCHAR *text, size_t len, IInspectable **value
         else if (!wcscmp( copy, L"f8" )) hr = IPropertyValueStatics_CreateDouble( statics, wcstod( data, NULL ), value );
         else if (!wcscmp( copy, L"b" )) hr = IPropertyValueStatics_CreateBoolean( statics, data[0] == '1', value );
         else if (!wcscmp( copy, L"c" )) hr = IPropertyValueStatics_CreateChar16( statics, wcstoul( data, NULL, 10 ), value );
+        else if (!wcscmp( copy, L"dt" ))
+        {
+            DateTime time = { _wcstoi64( data, NULL, 10 ) };
+
+            hr = IPropertyValueStatics_CreateDateTime( statics, time, value );
+        }
         else if (!wcscmp( copy, L"o" ))
         {
             UINT32 count = wcstoul( data, &end, 10 );
@@ -474,78 +481,234 @@ static inline struct container *impl_from_IApplicationDataContainer( IApplicatio
     return CONTAINING_RECORD( iface, struct container, IApplicationDataContainer_iface );
 }
 
-static void settings_write_entry( void *context, const WCHAR *key, IInspectable *value )
+/*
+ * The values of a container are not kept in the process: each call reads or writes the one registry value (BXAML-63).
+ *  - A change is one request to the server (set one value, delete one value), and the server handles one request at
+ *    a time: two processes of a package that write at the same moment both keep their values, and nothing is read,
+ *    changed and written back. For one name the later request wins.
+ *  - A process that is killed has either sent the request or not: the value is the old or the new one, whole. Clear,
+ *    ClearAsync and DeleteContainer are several requests; a kill leaves some values removed.
+ *  - A read is the key as it is now: another process's change is seen by the next call.
+ *  - A stored value this build cannot read (another build's type) is no entry: Lookup gives null, Size and First
+ *    leave it out. It stays stored until Remove, Clear or an Insert under its name.
+ *  - The key is opened by its path at each call (a handle kept open would name a deleted key after another process's
+ *    DeleteContainer, and not the container created again under the name).
+ * Windows 11 (tests/uwp/u1_1 ViewSettingsRead): names ignore case and keep their first spelling, as registry values
+ * do; the empty name is refused with ERROR_BAD_PATHNAME by Insert, HasKey, Lookup and Remove.
+ */
+
+/* the string of a stored value, to be freed; ERROR_FILE_NOT_FOUND when there is none or it is no string */
+static LSTATUS settings_read( HKEY hkey, const WCHAR *name, WCHAR **text )
 {
-    struct { HKEY hkey; BOOL failed; } *w = context;
-    struct writer text = {0};
+    DWORD type, size = 256;
+    WCHAR *data = NULL, *tmp;
+    LSTATUS err;
 
-    encode_value( &text, value );
-    if (text.failed || !text.text) w->failed = TRUE;
-    else RegSetValueExW( w->hkey, key, 0, REG_SZ, (const BYTE *)text.text, (wcslen( text.text ) + 1) * sizeof(WCHAR) );
-    free( text.text );
-}
-
-/* writes all the values of the container: the stored ones are replaced; E_INVALIDARG when one cannot be stored */
-static HRESULT container_changed( void *context, IPropertySet *set )
-{
-    struct container *container = context;
-    struct { HKEY hkey; BOOL failed; } w = { 0, FALSE };
-    DWORD index, size;
-    WCHAR name[512];
-
-    if (RegCreateKeyExW( HKEY_CURRENT_USER, container->key, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &w.hkey, NULL )) return E_FAIL;
     for (;;)
     {
-        size = ARRAY_SIZE(name);
-        if (RegEnumValueW( w.hkey, 0, name, &size, NULL, NULL, NULL, NULL )) break;
-        RegDeleteValueW( w.hkey, name );
-    }
-    (void)index;
-    property_set_enum( set, settings_write_entry, &w );
-    RegCloseKey( w.hkey );
-    return w.failed ? E_INVALIDARG : S_OK;
-}
+        DWORD len = size;
 
-static HRESULT container_load( struct container *container )
-{
-    HKEY hkey;
-    DWORD index;
-    HRESULT hr;
-
-    if (FAILED(hr = property_set_create( L"Windows.Storage.ApplicationDataContainerSettings", container_changed, container,
-                                         &container->values )))
-        return hr;
-    if (RegOpenKeyExW( HKEY_CURRENT_USER, container->key, 0, KEY_READ, &hkey )) return S_OK;
-    for (index = 0;; index++)
-    {
-        WCHAR name[512];
-        DWORD size = ARRAY_SIZE(name), type, data_size = 0;
-        WCHAR *data;
-        HSTRING key;
-        IInspectable *value;
-
-        if (RegEnumValueW( hkey, index, name, &size, NULL, &type, NULL, &data_size )) break;
-        if (type != REG_SZ || !(data = malloc( data_size + sizeof(WCHAR) ))) continue;
-        size = ARRAY_SIZE(name);
-        data_size += sizeof(WCHAR) - 1;
-        if (!RegEnumValueW( hkey, index, name, &size, NULL, &type, (BYTE *)data, &data_size ))
+        if (!(tmp = realloc( data, size + sizeof(WCHAR) ))) { free( data ); return ERROR_OUTOFMEMORY; }
+        data = tmp;
+        err = RegQueryValueExW( hkey, name, NULL, &type, (BYTE *)data, &len );
+        if (err == ERROR_MORE_DATA) { size = max( len, size * 2 ); continue; }   /* it grew meanwhile, too */
+        if (!err && type == REG_SZ)
         {
-            data[data_size / sizeof(WCHAR)] = 0;
-            if (SUCCEEDED(decode_value( data, wcslen( data ), &value )))
-            {
-                if (SUCCEEDED(WindowsCreateString( name, size, &key )))
-                {
-                    property_set_load( container->values, key, value );
-                    WindowsDeleteString( key );
-                }
-                IInspectable_Release( value );
-            }
+            data[len / sizeof(WCHAR)] = 0;
+            *text = data;
+            return ERROR_SUCCESS;
         }
         free( data );
+        return err ? err : ERROR_FILE_NOT_FOUND;
+    }
+}
+
+typedef void (*stored_callback)( void *arg, const WCHAR *name, DWORD type, const WCHAR *text );
+
+/* every value of the key as it is while the walk passes. The server keeps no snapshot: a value another process
+ * deletes meanwhile moves the later ones down (one is then missed), one it adds can show the last one again (left
+ * out here), and a value can grow between two calls (the call is repeated with more room). */
+static void settings_walk( HKEY hkey, stored_callback callback, void *arg )
+{
+    DWORD name_size = 256, data_size = 512, index;
+    WCHAR *name = NULL, *data = NULL, *previous = NULL, *tmp;
+
+    for (index = 0;; index++)
+    {
+        DWORD name_len, data_len, type;
+        LSTATUS err;
+
+        for (;;)
+        {
+            if (!(tmp = realloc( name, name_size * sizeof(WCHAR) ))) goto done;
+            name = tmp;
+            if (!(tmp = realloc( data, data_size + sizeof(WCHAR) ))) goto done;
+            data = tmp;
+            name_len = name_size;
+            data_len = data_size;
+            err = RegEnumValueW( hkey, index, name, &name_len, NULL, &type, (BYTE *)data, &data_len );
+            if (err != ERROR_MORE_DATA) break;
+            if (name_size < 16384) name_size *= 2;
+            data_size = max( data_len, data_size * 2 );
+        }
+        if (err) break;     /* no more items, or the key was deleted meanwhile */
+        if (previous && !wcsicmp( previous, name )) continue;
+        data[data_len / sizeof(WCHAR)] = 0;
+        callback( arg, name, type, type == REG_SZ ? data : NULL );
+        free( previous );
+        previous = wcsdup( name );
+    }
+done:
+    free( previous );
+    free( name );
+    free( data );
+}
+
+static HRESULT settings_lookup( void *context, const WCHAR *key, IInspectable **value )
+{
+    struct container *container = context;
+    WCHAR *text;
+    HKEY hkey;
+
+    *value = NULL;
+    if (!key[0]) return HRESULT_FROM_WIN32( ERROR_BAD_PATHNAME );
+    if (RegOpenKeyExW( HKEY_CURRENT_USER, container->key, 0, KEY_QUERY_VALUE, &hkey )) return S_OK;
+    if (!settings_read( hkey, key, &text ))
+    {
+        if (FAILED(decode_value( text, wcslen( text ), value )))
+        {
+            WARN( "the stored value of %s cannot be read: %s\n", debugstr_w( key ), debugstr_wn( text, 40 ) );
+            *value = NULL;
+        }
+        free( text );
     }
     RegCloseKey( hkey );
     return S_OK;
 }
+
+/* E_INVALIDARG when the value cannot be stored; then nothing is written */
+static HRESULT settings_insert( void *context, const WCHAR *key, IInspectable *value, boolean *replaced )
+{
+    struct container *container = context;
+    struct writer text = {0};
+    LSTATUS err;
+    HKEY hkey;
+
+    if (!key[0]) return HRESULT_FROM_WIN32( ERROR_BAD_PATHNAME );
+    encode_value( &text, value );
+    if (text.failed || !text.text)
+    {
+        free( text.text );
+        return E_INVALIDARG;
+    }
+    if (RegCreateKeyExW( HKEY_CURRENT_USER, container->key, 0, NULL, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, NULL, &hkey, NULL ))
+    {
+        free( text.text );
+        return E_FAIL;
+    }
+    /* whether it replaced one is asked first: with another writer of the name at this moment it can be wrong, the
+     * stored value cannot */
+    *replaced = !RegQueryValueExW( hkey, key, NULL, NULL, NULL, NULL );
+    err = RegSetValueExW( hkey, key, 0, REG_SZ, (const BYTE *)text.text, (wcslen( text.text ) + 1) * sizeof(WCHAR) );
+    RegCloseKey( hkey );
+    free( text.text );
+    return HRESULT_FROM_WIN32( err );
+}
+
+static HRESULT settings_remove( void *context, const WCHAR *key )
+{
+    struct container *container = context;
+    LSTATUS err;
+    HKEY hkey;
+
+    if (!key[0]) return HRESULT_FROM_WIN32( ERROR_BAD_PATHNAME );
+    if (RegOpenKeyExW( HKEY_CURRENT_USER, container->key, 0, KEY_SET_VALUE, &hkey )) return E_BOUNDS;
+    err = RegDeleteValueW( hkey, key );
+    RegCloseKey( hkey );
+    if (err == ERROR_FILE_NOT_FOUND) return E_BOUNDS;
+    return HRESULT_FROM_WIN32( err );
+}
+
+struct stored_names
+{
+    WCHAR **names;
+    UINT32 count, capacity;
+};
+
+static void settings_collect_name( void *arg, const WCHAR *name, DWORD type, const WCHAR *text )
+{
+    struct stored_names *names = arg;
+
+    if (names->count == names->capacity)
+    {
+        UINT32 capacity = names->capacity ? names->capacity * 2 : 32;
+        WCHAR **tmp = realloc( names->names, capacity * sizeof(*tmp) );
+
+        if (!tmp) return;
+        names->names = tmp;
+        names->capacity = capacity;
+    }
+    if ((names->names[names->count] = wcsdup( name ))) names->count++;
+}
+
+/* the values that are there when Clear begins, by name: one that another process adds meanwhile stays */
+static HRESULT settings_clear( void *context, UINT32 *removed )
+{
+    struct container *container = context;
+    struct stored_names names = {0};
+    UINT32 i;
+    HKEY hkey;
+
+    *removed = 0;
+    if (RegOpenKeyExW( HKEY_CURRENT_USER, container->key, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &hkey )) return S_OK;
+    settings_walk( hkey, settings_collect_name, &names );
+    for (i = 0; i < names.count; i++)
+    {
+        if (!RegDeleteValueW( hkey, names.names[i] )) ++*removed;
+        free( names.names[i] );
+    }
+    free( names.names );
+    RegCloseKey( hkey );
+    return S_OK;
+}
+
+struct stored_entries
+{
+    property_set_enum_callback callback;
+    void *arg;
+};
+
+static void settings_decode_entry( void *arg, const WCHAR *name, DWORD type, const WCHAR *text )
+{
+    struct stored_entries *entries = arg;
+    IInspectable *value;
+
+    /* the key's unnamed value is not a setting (the empty name is refused) */
+    if (!text || !name[0] || FAILED(decode_value( text, wcslen( text ), &value ))) return;
+    entries->callback( entries->arg, name, value );
+    IInspectable_Release( value );
+}
+
+static HRESULT settings_enumerate( void *context, property_set_enum_callback callback, void *arg )
+{
+    struct container *container = context;
+    struct stored_entries entries = { callback, arg };
+    HKEY hkey;
+
+    if (RegOpenKeyExW( HKEY_CURRENT_USER, container->key, 0, KEY_QUERY_VALUE, &hkey )) return S_OK;
+    settings_walk( hkey, settings_decode_entry, &entries );
+    RegCloseKey( hkey );
+    return S_OK;
+}
+
+static const struct property_set_backend settings_backend =
+{
+    settings_lookup,
+    settings_insert,
+    settings_remove,
+    settings_clear,
+    settings_enumerate,
+};
 
 /* the one container object of a settings path; a reference is returned */
 static HRESULT container_get( ApplicationDataLocality locality, const WCHAR *name, const WCHAR *key, struct container **out )
@@ -569,7 +732,12 @@ static HRESULT container_get( ApplicationDataLocality locality, const WCHAR *nam
     container->locality = locality;
     lstrcpynW( container->name, name, ARRAY_SIZE(container->name) );
     lstrcpynW( container->key, key, ARRAY_SIZE(container->key) );
-    if (FAILED(hr = container_load( container ))) { free( container ); return hr; }
+    if (FAILED(hr = property_set_create( L"Windows.Storage.ApplicationDataContainerSettings", &settings_backend, container,
+                                         &container->values )))
+    {
+        free( container );
+        return hr;
+    }
     container->IApplicationDataContainer_iface.lpVtbl = &container_vtbl;
     EnterCriticalSection( &containers_cs );
     list_add_tail( &containers, &container->entry );
@@ -843,33 +1011,16 @@ static HRESULT WINAPI container_CreateContainer( IApplicationDataContainer *ifac
 
 static HRESULT WINAPI container_DeleteContainer( IApplicationDataContainer *iface, HSTRING name )
 {
-    struct container *impl = impl_from_IApplicationDataContainer( iface ), *child, *next;
+    struct container *impl = impl_from_IApplicationDataContainer( iface );
     const WCHAR *text = WindowsGetStringRawBuffer( name, NULL );
     WCHAR key[MAX_SETTINGS_PATH];
-    size_t len;
 
     TRACE( "iface %p, name %s.\n", iface, debugstr_hstring( name ) );
 
     if (!valid_container_name( text )) return E_INVALIDARG;
     swprintf( key, ARRAY_SIZE(key), L"%s\\%s", impl->key, text );
-    len = wcslen( key );
+    /* the objects of the deleted tree stay valid and are empty: they read the key, which is gone */
     RegDeleteTreeW( HKEY_CURRENT_USER, key );
-    /* the objects of the deleted tree stay valid and empty */
-    EnterCriticalSection( &containers_cs );
-    LIST_FOR_EACH_ENTRY_SAFE( child, next, &containers, struct container, entry )
-        if (!wcsnicmp( child->key, key, len ) && (!child->key[len] || child->key[len] == '\\'))
-        {
-            IMap_HSTRING_IInspectable *map;
-
-            if (SUCCEEDED(IPropertySet_QueryInterface( child->values, &IID_IMap_HSTRING_IInspectable, (void **)&map )))
-            {
-                RegDeleteTreeW( HKEY_CURRENT_USER, child->key );
-                IMap_HSTRING_IInspectable_Clear( map );
-                RegDeleteTreeW( HKEY_CURRENT_USER, child->key );
-                IMap_HSTRING_IInspectable_Release( map );
-            }
-        }
-    LeaveCriticalSection( &containers_cs );
     return S_OK;
 }
 
@@ -1152,25 +1303,9 @@ static void delete_tree( const WCHAR *directory, BOOL remove_directory )
     if (remove_directory) RemoveDirectoryW( directory );
 }
 
+/* the container's objects, and those of its sub-containers, read the key at each call: they are empty from here on */
 static void clear_container( struct container *container )
 {
-    struct container *child, *next;
-    size_t len = wcslen( container->key );
-
-    RegDeleteTreeW( HKEY_CURRENT_USER, container->key );
-    EnterCriticalSection( &containers_cs );
-    LIST_FOR_EACH_ENTRY_SAFE( child, next, &containers, struct container, entry )
-        if (!wcsnicmp( child->key, container->key, len ) && (!child->key[len] || child->key[len] == '\\'))
-        {
-            IMap_HSTRING_IInspectable *map;
-
-            if (SUCCEEDED(IPropertySet_QueryInterface( child->values, &IID_IMap_HSTRING_IInspectable, (void **)&map )))
-            {
-                IMap_HSTRING_IInspectable_Clear( map );
-                IMap_HSTRING_IInspectable_Release( map );
-            }
-        }
-    LeaveCriticalSection( &containers_cs );
     RegDeleteTreeW( HKEY_CURRENT_USER, container->key );
 }
 

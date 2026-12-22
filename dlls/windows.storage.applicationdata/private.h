@@ -42,10 +42,19 @@ extern IActivationFactory *app_data_paths_factory;
 extern IActivationFactory *application_data_factory;
 extern IActivationFactory *composite_value_factory;
 
-/* the property set (propertyset.c); the callback runs, under the lock of the set, after every change and may refuse it */
-typedef HRESULT (*property_set_callback)( void *context, IPropertySet *set );
+/* the property set (propertyset.c). With a backend the set keeps no entries: each call of the map is one call of the
+ * backend, on the caller's thread and under no lock of the set. */
 typedef void (*property_set_enum_callback)( void *context, const WCHAR *key, IInspectable *value );
-extern HRESULT property_set_create( const WCHAR *class_name, property_set_callback callback, void *context, IPropertySet **out );
+struct property_set_backend
+{
+    HRESULT (*lookup)( void *context, const WCHAR *key, IInspectable **value );     /* S_OK and NULL: no such key */
+    HRESULT (*insert)( void *context, const WCHAR *key, IInspectable *value, boolean *replaced );
+    HRESULT (*remove)( void *context, const WCHAR *key );                           /* E_BOUNDS: no such key */
+    HRESULT (*clear)( void *context, UINT32 *removed );
+    HRESULT (*enumerate)( void *context, property_set_enum_callback callback, void *arg );
+};
+extern HRESULT property_set_create( const WCHAR *class_name, const struct property_set_backend *backend, void *context,
+                                    IPropertySet **out );
 extern HRESULT property_set_create_view( IPropertySet *set, IPropertySet **out );
 extern HRESULT property_set_load( IPropertySet *set, HSTRING key, IInspectable *value );
 extern void property_set_enum( IPropertySet *set, property_set_enum_callback enumerate, void *context );
