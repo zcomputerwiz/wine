@@ -5004,7 +5004,6 @@ static void activate_after_minimize( HWND hwnd )
 
     TRACE( "win = %p fg = %p\n", hwnd_to, fg );
     if (!set_foreground_window( hwnd_to, FALSE, FALSE )) NtUserSetActiveWindow( hwnd_to );
-    notify_foreground_gone( hwnd_to );
 }
 
 /*******************************************************************
