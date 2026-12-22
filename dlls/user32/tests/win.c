@@ -15526,14 +15526,14 @@ static void test_activation_raise_child(void)
 {
     HWND hwnd;
     register_raise_class();
-    hwnd = create_raise_window( "raise process", 200 );
+    hwnd = create_raise_window( "raise process", 300 );
     raise_message_loop();
     DestroyWindow( hwnd );
 }
 
 static DWORD WINAPI raise_thread_proc( void *param )
 {
-    HWND hwnd = create_raise_window( "raise thread", 200 );
+    HWND hwnd = create_raise_window( "raise thread", 300 );
     SetEvent( param );
     raise_message_loop();
     DestroyWindow( hwnd );
@@ -15564,7 +15564,8 @@ static BOOL is_above( HWND hwnd, HWND below )
     return FALSE;
 }
 
-/* main and hwnd overlap; hwnd belongs to another thread or process, and is the active window of its thread at the end */
+/* hwnd belongs to another thread or process, and is the active window of its thread at the end. The windows lie side by side:
+ * on X11 a late Expose event puts a window back above one that covers it (update_window_zorder), whatever was raised since */
 static void check_activation_raise( HWND main, HWND hwnd, const char *what )
 {
     HWND active;
@@ -15605,7 +15606,7 @@ static void check_activation_raise( HWND main, HWND hwnd, const char *what )
     ok( is_above( main, hwnd ), "%s: the window was not raised when the foreground came back\n", what );
     check_activated( main, 1, what, "the foreground came back" );
 
-    /* a click on the part of it that can be seen; its thread has no active window now */
+    /* a click on it; its thread has no active window now */
     active = (HWND)SendMessageA( hwnd, WM_RAISE_GETACTIVE, 0, 0 );
     ok( !active, "%s: got active %p\n", what, active );
     GetCursorPos( &pos );
@@ -15645,7 +15646,7 @@ static void test_activation_raise( char **argv )
     main = create_raise_window( "raise main", 100 );
 
     /* the same thread */
-    main2 = create_raise_window( "raise main 2", 200 );
+    main2 = create_raise_window( "raise main 2", 300 );
     SetForegroundWindow( main );
     SetWindowPos( main, HWND_TOP, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE );
     flush_events( TRUE );
