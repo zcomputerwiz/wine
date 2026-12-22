@@ -2977,7 +2977,7 @@ void send_notify_message( user_handle_t win, unsigned int message, lparam_t wpar
 }
 
 /* post a win event */
-void post_win_event( struct thread *thread, unsigned int event,
+void post_win_event( struct thread *thread, struct thread *source, unsigned int event,
                      user_handle_t win, unsigned int object_id,
                      unsigned int child_id, client_ptr_t hook_proc,
                      const WCHAR *module, data_size_t module_size,
@@ -3000,7 +3000,7 @@ void post_win_event( struct thread *thread, unsigned int event,
         if ((data = malloc( sizeof(*data) + module_size )))
         {
             data->hook = hook;
-            data->tid  = get_thread_id( current );
+            data->tid  = get_thread_id( source );
             data->hook_proc = hook_proc;
             memcpy( data + 1, module, module_size );
 

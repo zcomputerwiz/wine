@@ -138,7 +138,7 @@ extern void send_notify_message( user_handle_t win, unsigned int message,
                                  lparam_t wparam, lparam_t lparam );
 extern user_handle_t get_thread_foreground_window( struct thread *thread );
 extern void set_desktop_foreground_window( struct desktop *desktop, user_handle_t window );
-extern void post_win_event( struct thread *thread, unsigned int event,
+extern void post_win_event( struct thread *thread, struct thread *source, unsigned int event,
                             user_handle_t win, unsigned int object_id,
                             unsigned int child_id, client_ptr_t proc,
                             const WCHAR *module, data_size_t module_size,
@@ -185,6 +185,7 @@ extern void post_desktop_message( struct desktop *desktop, unsigned int message,
 extern void free_window_handle( struct window *win );
 extern void destroy_thread_windows( struct thread *thread );
 extern int is_child_window( user_handle_t parent, user_handle_t child );
+extern void post_window_event( struct desktop *desktop, struct thread *thread, unsigned int event, user_handle_t win );
 extern struct thread *make_window_foreground( struct desktop *desktop, user_handle_t window,
                                               int *is_desktop, int *set_foreground );
 extern int is_window_visible( user_handle_t window );

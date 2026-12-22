@@ -982,7 +982,16 @@ void destroy_thread_windows( struct thread *thread )
             if (win == win->desktop->top_window) win->desktop->manager_died = 1;
             detach_window_thread( win );
         }
-        else free_window_handle( win );
+        else
+        {
+            if (is_toplevel( win ))
+            {
+                /* Windows sends these also when the process was terminated; the shell needs them for its taskbar */
+                if (is_visible( win )) post_window_event( win->desktop, thread, EVENT_OBJECT_HIDE, win->handle );
+                post_window_event( win->desktop, thread, EVENT_OBJECT_DESTROY, win->handle );
+            }
+            free_window_handle( win );
+        }
     }
 
     if (desktop)
