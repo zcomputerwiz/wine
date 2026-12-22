@@ -235,18 +235,23 @@ WCHAR *msi_create_temp_file( MSIDATABASE *db )
     return ret;
 }
 
-/* WineExplorer (BXSRV-24): a file for something of the package that is going to run. An elevated install's is in
- * %windir%\Installer, as on Windows (its MSI*.tmp): the temporary folder is the user's, and a program of the user that
- * is not elevated could put its own file there in the place of this one. msi_create_temp_file otherwise */
-static WCHAR *create_program_file( MSIPACKAGE *package )
+BOOL msi_install_is_elevated(void)
 {
     TOKEN_ELEVATION elevation;
-    WCHAR *path;
     DWORD size;
 
-    if (!GetTokenInformation( GetCurrentProcessToken(), TokenElevation, &elevation, sizeof(elevation), &size ) ||
-        !elevation.TokenIsElevated)
-        return msi_create_temp_file( package->db );
+    return GetTokenInformation( GetCurrentProcessToken(), TokenElevation, &elevation, sizeof(elevation), &size ) &&
+           elevation.TokenIsElevated;
+}
+
+/* WineExplorer (BXSRV-24): a file for something of the package that is going to run or to be installed. An elevated
+ * install's is in %windir%\Installer, as on Windows (its MSI*.tmp): the temporary folder is the user's, and a program of
+ * the user that is not elevated could put its own file there in the place of this one. msi_create_temp_file otherwise */
+WCHAR *msi_create_program_file( MSIPACKAGE *package )
+{
+    WCHAR *path;
+
+    if (!msi_install_is_elevated()) return msi_create_temp_file( package->db );
 
     if (!(path = malloc( MAX_PATH * sizeof(WCHAR) ))) return NULL;
     if (msi_create_empty_local_file( path, L".tmp" ))
@@ -256,6 +261,44 @@ static WCHAR *create_program_file( MSIPACKAGE *package )
         return NULL;
     }
     return path;
+}
+
+/* That folder keeps others from adding and renaming files, but this process has the user's uid, so the file itself is
+ * the user's, and a program that is not elevated may open it for writing. So an elevated install keeps it open without
+ * sharing that, from before it is checked until the install ends. NULL when that fails: somebody has it open */
+static HANDLE guard_program_file( const WCHAR *path )
+{
+    HANDLE file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
+
+    if (file != INVALID_HANDLE_VALUE) return file;
+    ERR( "cannot keep %s from being changed: %lu\n", debugstr_w(path), GetLastError() );
+    return NULL;
+}
+
+/* is the guarded file still what was written to it: the stream in the row's second field? */
+static BOOL is_same_as_stream( HANDLE file, MSIRECORD *row )
+{
+    static const DWORD chunk = 65536;
+    LARGE_INTEGER start = { .QuadPart = 0 };
+    IStream *stream;
+    BYTE *buf;
+    ULONG want;
+    DWORD got;
+    BOOL ret = FALSE;
+
+    if (MSI_RecordGetIStream( row, 2, &stream )) return FALSE;
+    if ((buf = malloc( 2 * chunk )) && SUCCEEDED(IStream_Seek( stream, start, STREAM_SEEK_SET, NULL )))
+    {
+        do
+        {
+            if (FAILED(IStream_Read( stream, buf, chunk, &want ))) break;
+            if (!ReadFile( file, buf + chunk, chunk, &got, NULL ) || got != want || memcmp( buf, buf + chunk, got )) break;
+            ret = !want;
+        } while (want);
+    }
+    free( buf );
+    IStream_Release( stream );
+    return ret;
 }
 
 static MSIBINARY *create_temp_binary(MSIPACKAGE *package, LPCWSTR source)
@@ -268,7 +311,7 @@ static MSIBINARY *create_temp_binary(MSIPACKAGE *package, LPCWSTR source)
     DWORD sz, write;
     UINT r;
 
-    if (!(tmpfile = create_program_file( package ))) return NULL;
+    if (!(tmpfile = msi_create_program_file( package ))) return NULL;
 
     if (!(row = MSI_QueryGetRecord( package->db, L"SELECT * FROM `Binary` WHERE `Name` = '%s'", source ))) goto error;
     if (!(binary = calloc( 1, sizeof(MSIBINARY) ))) goto error;
@@ -290,6 +333,17 @@ static MSIBINARY *create_temp_binary(MSIPACKAGE *package, LPCWSTR source)
 
     CloseHandle( file );
     if (r != ERROR_SUCCESS) goto error;
+
+    if (msi_install_is_elevated())
+    {
+        if (!(binary->guard = guard_program_file( tmpfile ))) goto error;
+        if (!is_same_as_stream( binary->guard, row ))
+        {
+            ERR( "%s is not what was written to it\n", debugstr_w(tmpfile) );
+            CloseHandle( binary->guard );
+            goto error;
+        }
+    }
 
     binary->source = wcsdup( source );
     binary->tmpfile = tmpfile;
@@ -1559,13 +1613,18 @@ static UINT HANDLE_CustomType7( MSIPACKAGE *package, const WCHAR *source, const 
     HANDLE handle;
     UINT r;
 
-    if (!(tmpfile = create_program_file( package ))) return ERROR_FUNCTION_FAILED;
+    if (!(tmpfile = msi_create_program_file( package ))) return ERROR_FUNCTION_FAILED;
 
     r = write_substorage_to_file( package, source, tmpfile );
     if (r != ERROR_SUCCESS)
         goto error;
 
-    if (!(binary = malloc( sizeof(*binary) ))) goto error;
+    if (!(binary = calloc( 1, sizeof(*binary) ))) goto error;
+    if (msi_install_is_elevated() && !(binary->guard = guard_program_file( tmpfile )))
+    {
+        free( binary );
+        goto error;
+    }
     binary->source  = NULL;
     binary->tmpfile = tmpfile;
     list_add_tail( &package->binaries, &binary->entry );

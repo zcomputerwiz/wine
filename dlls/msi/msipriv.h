@@ -217,6 +217,7 @@ typedef struct tagMSIBINARY
     struct list entry;
     WCHAR *source;
     WCHAR *tmpfile;
+    HANDLE guard;    /* WineExplorer: holds an elevated install's file against changes until the end, or NULL */
 } MSIBINARY;
 
 typedef struct _column_info
@@ -640,6 +641,7 @@ typedef struct tagMSIFILEPATCH
     INT PatchSize;
     INT Attributes;
     BOOL extracted;
+    BOOL failed;     /* WineExplorer: no file to extract it to */
     UINT disk_id;
     WCHAR *path;
 } MSIFILEPATCH;
@@ -1088,6 +1090,8 @@ extern MSIFEATURE *msi_get_loaded_feature(MSIPACKAGE *package, const WCHAR *Feat
 extern MSIFILE *msi_get_loaded_file(MSIPACKAGE *package, const WCHAR *file);
 extern MSIFOLDER *msi_get_loaded_folder(MSIPACKAGE *package, const WCHAR *dir);
 extern WCHAR *msi_create_temp_file(MSIDATABASE *db) __WINE_DEALLOC(free) __WINE_MALLOC;
+extern BOOL msi_install_is_elevated(void);
+extern WCHAR *msi_create_program_file(MSIPACKAGE *package) __WINE_DEALLOC(free) __WINE_MALLOC;
 extern void msi_free_action_script(MSIPACKAGE *package, UINT script);
 extern WCHAR *msi_build_icon_path(MSIPACKAGE *, const WCHAR *) __WINE_DEALLOC(free) __WINE_MALLOC;
 extern WCHAR * WINAPIV msi_build_directory_name(DWORD , ...) __WINE_DEALLOC(free) __WINE_MALLOC;

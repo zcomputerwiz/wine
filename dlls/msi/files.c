@@ -710,7 +710,11 @@ static BOOL patchfiles_cb(MSIPACKAGE *package, LPCWSTR file, DWORD action,
             return FALSE;
         }
 
-        patch->path = msi_create_temp_file( package->db );
+        if (!(patch->path = msi_create_program_file( package )))
+        {
+            patch->failed = TRUE;
+            return FALSE;
+        }
         *path = wcsdup( patch->path );
         *attrs = patch->File->Attributes;
         *(MSIFILEPATCH **)user = patch;
@@ -726,7 +730,7 @@ static BOOL patchfiles_cb(MSIPACKAGE *package, LPCWSTR file, DWORD action,
 static UINT patch_file( MSIPACKAGE *package, MSIFILEPATCH *patch )
 {
     UINT r = ERROR_SUCCESS;
-    WCHAR *tmpfile = msi_create_temp_file( package->db );
+    WCHAR *tmpfile = msi_create_program_file( package );
 
     if (!tmpfile) return ERROR_INSTALL_FAILURE;
     if (apply_filepatch( package, patch->path, patch->File->TargetPath, tmpfile ))
@@ -851,6 +855,14 @@ UINT ACTION_PatchFiles( MSIPACKAGE *package )
     }
 
     TRACE("applying patches\n");
+
+    LIST_FOR_EACH_ENTRY( patch, &package->filepatches, MSIFILEPATCH, entry )
+    {
+        if (!patch->failed) continue;
+        ERR( "no file for the patch of %s\n", debugstr_w(patch->File->File) );
+        rc = ERROR_INSTALL_FAILURE;
+        goto done;
+    }
 
     LIST_FOR_EACH_ENTRY( patch, &package->filepatches, MSIFILEPATCH, entry )
     {

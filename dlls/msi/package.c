@@ -288,6 +288,7 @@ static void free_package_structures( MSIPACKAGE *package )
         MSIBINARY *binary = LIST_ENTRY( item, MSIBINARY, entry );
 
         list_remove( &binary->entry );
+        if (binary->guard) CloseHandle( binary->guard );
         if (!DeleteFileW( binary->tmpfile ))
             ERR( "failed to delete %s (%lu)\n", debugstr_w(binary->tmpfile), GetLastError() );
         free( binary->source );
@@ -1630,6 +1631,15 @@ UINT MSI_OpenPackageW(LPCWSTR szPackage, DWORD dwOptions, MSIPACKAGE **pPackage)
         {
             free( package_code );
             return r;
+        }
+        /* The copy is a file of the user's uid, which a program of the user that is not elevated may write while nobody
+         * has it open. The database keeps it open without sharing that from here on, so what counts is that it is the
+         * frozen file now, not only before (BXSRV-24) */
+        if (delete_on_close && !msi_copy_is_frozen_file( file, localfile ))
+        {
+            msiobj_release( &db->hdr );
+            DeleteFileW( localfile );
+            return ERROR_FILE_CORRUPT;
         }
 
         if (package_code)
