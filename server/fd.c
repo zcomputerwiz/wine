@@ -1063,7 +1063,8 @@ static void unlink_closed_fd( struct inode *inode, struct closed_fd *fd )
     int raised = fd->sysrun ? sysrun_raise() : 0;  /* only a file that a system group client opened */
     if (!stat( fd->unix_name, &st ) && st.st_dev == inode->device->dev && st.st_ino == inode->ino)
     {
-        if (S_ISDIR(st.st_mode)) rmdir( fd->unix_name );
+        if (raised) sysrun_remove_raised( fd->unix_name, S_ISDIR(st.st_mode) );
+        else if (S_ISDIR(st.st_mode)) rmdir( fd->unix_name );
         else unlink( fd->unix_name );
     }
     sysrun_drop( raised );

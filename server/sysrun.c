@@ -751,16 +751,23 @@ int sysrun_mkdir( const char *path, mode_t mode )
     return ret;
 }
 
-int sysrun_rmdir( const char *path )
+/* unlink or rmdir, while the system group is raised for an elevated client's file: in a sticky folder only an entry's
+ * owner or the folder's, admins_user, may remove it */
+int sysrun_remove_raised( const char *path, int is_dir )
 {
-    int raised = sysrun_raise_for_current(), ret = rmdir( path ), done;
+    int ret = is_dir ? rmdir( path ) : unlink( path ), done;
 
-    /* a sticky folder: only an entry's owner or the folder's may remove it */
-    if (ret == -1 && raised && errno == EPERM)
+    if (ret == -1 && errno == EPERM)
     {
-        ret = machine_folder_op( MACHINE_RMDIR, path, 0, 0, &done );
+        ret = machine_folder_op( is_dir ? MACHINE_RMDIR : MACHINE_UNLINK, path, 0, 0, &done );
         if (!done) errno = EPERM;
     }
+    return ret;
+}
+
+int sysrun_rmdir( const char *path )
+{
+    int raised = sysrun_raise_for_current(), ret = raised ? sysrun_remove_raised( path, 1 ) : rmdir( path );
     sysrun_drop( raised );
     return ret;
 }
@@ -799,7 +806,7 @@ int sysrun_rename( const char *old, const char *new )
 {
     int raised = sysrun_raise_for_current(), ret = rename( old, new );
 
-    if (ret == -1 && raised && errno == EPERM)  /* a sticky folder, as in sysrun_rmdir */
+    if (ret == -1 && raised && errno == EPERM)  /* a sticky folder, as in sysrun_remove_raised */
     {
         char old_leaf[NAME_MAX + 1], new_leaf[NAME_MAX + 1];
         int old_dir = open_machine_folder( old, old_leaf ), new_dir = open_machine_folder( new, new_leaf ), err = EPERM;
@@ -827,13 +834,7 @@ int sysrun_link( const char *old, const char *new )
 
 int sysrun_unlink( const char *path )
 {
-    int raised = sysrun_raise_for_current(), ret = unlink( path ), done;
-
-    if (ret == -1 && raised && errno == EPERM)  /* a sticky folder, as in sysrun_rmdir */
-    {
-        ret = machine_folder_op( MACHINE_UNLINK, path, 0, 0, &done );
-        if (!done) errno = EPERM;
-    }
+    int raised = sysrun_raise_for_current(), ret = raised ? sysrun_remove_raised( path, 0 ) : unlink( path );
     sysrun_drop( raised );
     return ret;
 }

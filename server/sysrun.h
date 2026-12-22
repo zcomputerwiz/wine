@@ -117,6 +117,8 @@ extern int sysrun_open( const char *path, int flags, mode_t mode );
 extern int sysrun_rename( const char *old, const char *new );
 extern int sysrun_link( const char *old, const char *new );
 extern int sysrun_unlink( const char *path );
+/* the same for a file that is removed when it is closed: sysrun_raise() has returned 1 for it */
+extern int sysrun_remove_raised( const char *path, int is_dir );
 extern int sysrun_stat( const char *path, struct stat *st );
 extern int sysrun_lstat( const char *path, struct stat *st );
 extern char *sysrun_realpath( const char *path );
