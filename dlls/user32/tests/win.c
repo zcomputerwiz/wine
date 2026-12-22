@@ -15887,6 +15887,10 @@ static void check_activation_raise( HWND main, HWND hwnd, const char *what )
     HWND active;
     POINT pos;
 
+    /* its thread has to handle the events of the new window first: X11 can raise it for a late Expose */
+    SendMessageA( hwnd, WM_NULL, 0, 0 );
+    Sleep( 200 );
+    SendMessageA( hwnd, WM_NULL, 0, 0 );
     SetForegroundWindow( main );
     SetWindowPos( main, HWND_TOP, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE );
     flush_events( TRUE );
