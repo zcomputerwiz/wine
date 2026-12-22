@@ -988,6 +988,50 @@ static user_handle_t find_window_to_activate( struct window *active, struct wind
     return 0;
 }
 
+/* post a message to the shell hook window of a desktop, as notify_shell_hook() in win32u */
+static void post_shell_hook( struct desktop *desktop, const struct thread *thread, unsigned int code, user_handle_t handle )
+{
+    static const WCHAR shellhookW[] = {'S','H','E','L','L','H','O','O','K'};
+    static const struct unicode_str name = { shellhookW, sizeof(shellhookW) };
+    struct atom_table *table = get_user_atom_table();
+    struct window *target = desktop->taskman_window;
+    struct msg_queue *queue;
+    atom_t atom;
+
+    if (!target || !target->thread || target->thread == thread || target->thread->process->is_terminating) return;
+    if (!table || !(queue = target->thread->queue)) return;
+    if (!(atom = find_atom( table, name )))
+    {
+        clear_error();
+        return;
+    }
+    /* the message can wake a thread that was killed and is cleaned up at once, with its queue */
+    grab_object( queue );
+    post_message( target->handle, atom, code, handle );
+    release_object( queue );
+}
+
+/* tell the shell hook window that a top-level window of an ended thread is gone. The thread cannot do it any more, and the shell's
+ * taskbar looks at the full-screen windows only when it is told. The conditions are those of shell_window_changed() in win32u. */
+static void notify_shell_window_destroyed( const struct window *win, const struct thread *thread )
+{
+    unsigned int style = win->shared->info.style.ws, ex_style = win->shared->info.style.ex;
+    struct desktop *desktop = win->desktop;
+    user_handle_t handle = win->handle;
+    struct monitor_info *monitor;
+    bool listed, fullscreen;
+
+    if (!is_visible( win )) return;
+    listed = (ex_style & WS_EX_APPWINDOW) || (!win->owner && !(ex_style & WS_EX_TOOLWINDOW));
+    fullscreen = !(style & WS_MINIMIZE) && (style & WS_CAPTION) != WS_CAPTION &&
+                 (monitor = get_monitor_from_rect( desktop->winstation, &win->window_rect, false )) &&
+                 win->window_rect.left <= monitor->virt.left && win->window_rect.top <= monitor->virt.top &&
+                 win->window_rect.right >= monitor->virt.right && win->window_rect.bottom >= monitor->virt.bottom;
+
+    if (listed) post_shell_hook( desktop, thread, 2 /* HSHELL_WINDOWDESTROYED */, handle );
+    if (fullscreen) post_shell_hook( desktop, thread, 54 /* HSHELL_FULLSCREENEXIT */, handle );
+}
+
 /* destroy all windows belonging to a given thread */
 void destroy_thread_windows( struct thread *thread )
 {
@@ -1017,6 +1061,7 @@ void destroy_thread_windows( struct thread *thread )
                 /* Windows sends these also when the process was terminated; the shell needs them for its taskbar */
                 if (is_visible( win )) post_window_event( win->desktop, thread, EVENT_OBJECT_HIDE, win->handle );
                 post_window_event( win->desktop, thread, EVENT_OBJECT_DESTROY, win->handle );
+                notify_shell_window_destroyed( win, thread );
             }
             free_window_handle( win );
         }

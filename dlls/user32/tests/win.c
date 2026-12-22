@@ -15480,9 +15480,23 @@ static void test_shell_hook_notifications(void)
             shellhook_pump();
             got = shellhook_codes();
             ok( !strcmp( got, "2" ), "other process, hide: got \"%s\"\n", got );
-            PostMessageA( child, WM_CLOSE, 0, 0 );
+            /* a process that is terminated with a full-screen window: DESTROYED, then the end of full screen, as when it
+             * destroys the window itself (Windows 10, minimize-probe.c --ended, runs m11 and m12) */
+            SetWindowPos( child, HWND_TOP, 0, 0, GetSystemMetrics( SM_CXSCREEN ), GetSystemMetrics( SM_CYSCREEN ),
+                          SWP_SHOWWINDOW | SWP_NOACTIVATE );
+            shellhook_pump();
+            got = shellhook_codes();
+            ok( !strcmp( got, "1,35" ), "other process, show full screen: got \"%s\"\n", got );
+            TerminateProcess( pi.hProcess, 0 );
+            WaitForSingleObject( pi.hProcess, 5000 );
+            shellhook_pump();
+            ok( shellhook_count && shellhook_lp[0] == (LPARAM)child, "other process, terminated: told window %#lx, expected %p\n",
+                shellhook_count ? (long)shellhook_lp[0] : 0, child );
+            got = shellhook_codes();
+            ok( !strcmp( got, "2,36" ), "other process, terminated: got \"%s\"\n", got );
         }
-        wait_child_process( &pi );
+        else TerminateProcess( pi.hProcess, 0 );
+        WaitForSingleObject( pi.hProcess, 5000 );
         CloseHandle( pi.hProcess );
         CloseHandle( pi.hThread );
     }
