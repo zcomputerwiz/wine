@@ -4927,18 +4927,25 @@ static BOOL can_activate_window( HWND hwnd )
     return !(style & WS_DISABLED);
 }
 
-/* a window the taskbar does not track: a tool window that is not WS_EX_APPWINDOW, the shell's own windows */
-static BOOL is_untracked_window( HWND hwnd )
+/* the taskbar or the desktop window. The taskbar is known by its class alone: a program's own window of that class is passed
+ * over as well, which only means that it comes last. */
+static BOOL is_shell_own_window( HWND hwnd )
 {
     static const WCHAR tray_class[] = {'S','h','e','l','l','_','T','r','a','y','W','n','d'};
     WCHAR nameW[MAX_ATOM_LEN + 1];
     UNICODE_STRING name = RTL_CONSTANT_STRING( nameW );
-    UINT ex_style = get_window_long( hwnd, GWL_EXSTYLE );
 
-    if ((ex_style & WS_EX_TOOLWINDOW) && !(ex_style & WS_EX_APPWINDOW)) return TRUE;
     if (hwnd == get_shell_window()) return TRUE;
     name.Length = NtUserGetClassName( hwnd, FALSE, &name ) * sizeof(WCHAR);
     return name.Length == sizeof(tray_class) && !memcmp( name.Buffer, tray_class, sizeof(tray_class) );
+}
+
+/* a window the taskbar does not track: a tool window that is not WS_EX_APPWINDOW, the shell's own windows */
+static BOOL is_untracked_window( HWND hwnd )
+{
+    UINT ex_style = get_window_long( hwnd, GWL_EXSTYLE );
+
+    return ((ex_style & WS_EX_TOOLWINDOW) && !(ex_style & WS_EX_APPWINDOW)) || is_shell_own_window( hwnd );
 }
 
 /*******************************************************************
@@ -4949,7 +4956,7 @@ static BOOL is_untracked_window( HWND hwnd )
 static void activate_other_window( HWND hwnd )
 {
     HWND hwnd_to, fg;
-    int untracked;
+    int shell;
 
     if ((get_window_long( hwnd, GWL_STYLE ) & WS_POPUP) &&
         (hwnd_to = get_window_relative( hwnd, GW_OWNER )))
@@ -4958,16 +4965,17 @@ static void activate_other_window( HWND hwnd )
         if (can_activate_window( hwnd_to )) goto done;
     }
 
-    /* first without the windows the taskbar does not track: the taskbar can be the next or the topmost window */
-    for (untracked = 0; untracked < 2; untracked++)
+    /* First without the shell's own windows: the taskbar can be the next window (it lies directly below a full-screen one) or the
+     * topmost one. Tool windows are not passed over here; what Windows does with them is not measured. */
+    for (shell = 0; shell < 2; shell++)
     {
         for (hwnd_to = get_window_relative( hwnd, GW_HWNDNEXT ); hwnd_to;
              hwnd_to = get_window_relative( hwnd_to, GW_HWNDNEXT ))
-            if (can_activate_window( hwnd_to ) && (untracked || !is_untracked_window( hwnd_to ))) goto done;
+            if (can_activate_window( hwnd_to ) && (shell || !is_shell_own_window( hwnd_to ))) goto done;
 
         for (hwnd_to = get_window_relative( get_desktop_window(), GW_CHILD ); hwnd_to && hwnd_to != hwnd;
              hwnd_to = get_window_relative( hwnd_to, GW_HWNDNEXT ))
-            if (can_activate_window( hwnd_to ) && (untracked || !is_untracked_window( hwnd_to ))) goto done;
+            if (can_activate_window( hwnd_to ) && (shell || !is_shell_own_window( hwnd_to ))) goto done;
     }
     hwnd_to = 0;
 
