@@ -114,6 +114,7 @@ struct user_thread_info
     HANDLE                        idle_event;             /* Handle to the process idle event */
     LONGLONG                      last_driver_time;       /* Get/PeekMessage driver event time */
     HWND                          active_in_background;   /* window (full handle) that became active while it was not in front */
+    UINT                          foreground_activations; /* activations of windows in front, to find a nested one */
     HWND                          top_window;             /* desktop window */
     HWND                          msg_window;             /* HWND_MESSAGE parent window */
     WORD                          msg_call_depth;         /* SendMessage recursion counter */

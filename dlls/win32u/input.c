@@ -2139,14 +2139,16 @@ static BOOL is_untracked_window( HWND hwnd )
 }
 
 /*******************************************************************
- *		show_foreground_activation
+ *		get_activation_notice
  *
- * Tells the taskbar about hwnd, the active window of this thread and the foreground window. A window that becomes active in a
+ * What the taskbar is told about hwnd, the active window of this thread and the foreground window. A window that becomes active in a
  * thread that is not the foreground one is not told on Windows 10 (WineExplorer minimize-probe.c, runs m1 and m5). It is told
  * when it is brought to the front later (active_in_background); that part is not measured on Windows. Windows also raises the
- * window here; Wine does not yet (BINT-41: with a frame of the shell below it, the raise left no window in front).
+ * window here; Wine does not yet (BINT-41: with a frame of the shell below it, the raise left no window in front), only
+ * the drivers do, in pActivateWindow. The taskbar looks at the z-order when it is told and nothing makes it look again, so
+ * set_active_window posts the notice after pActivateWindow. Returns FALSE when nothing is told; *notice may be 0.
  */
-static void show_foreground_activation( HWND hwnd )
+static BOOL get_activation_notice( HWND hwnd, HWND *notice )
 {
     HWND owner, reported = hwnd;
 
@@ -2154,13 +2156,14 @@ static void show_foreground_activation( HWND hwnd )
      * HSHELL_WINDOWACTIVATED). A window the taskbar does not track (a tool window that is
      * not WS_EX_APPWINDOW, which overrides it, or a window of the shell) is told as window 0. A window activated while hidden tells
      * nothing, nor at its show (a21) */
-    if (!(get_window_long( hwnd, GWL_STYLE ) & WS_VISIBLE)) return;
+    if (!(get_window_long( hwnd, GWL_STYLE ) & WS_VISIBLE)) return FALSE;
 
     /* an owned window that the taskbar does not list is told as the top of its owner chain (probes a19, a22). Not
      * GA_ROOTOWNER, which follows the parent and gives the owner of a WS_POPUP window only */
     if (!(get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_APPWINDOW))
         while ((owner = get_window_relative( reported, GW_OWNER ))) reported = owner;
-    notify_shell_hook( HSHELL_RUDEAPPACTIVATED, is_untracked_window( reported ) ? 0 : reported );
+    *notice = is_untracked_window( reported ) ? 0 : reported;
+    return TRUE;
 }
 
 /*******************************************************************
@@ -2169,8 +2172,9 @@ static void show_foreground_activation( HWND hwnd )
 BOOL set_active_window( HWND hwnd, HWND *prev, BOOL mouse, BOOL focus, DWORD new_active_thread_id )
 {
     HWND previous = get_active_window();
-    HWND full_hwnd = get_full_window_handle( hwnd );
-    BOOL ret;
+    HWND full_hwnd = get_full_window_handle( hwnd ), notice = 0;
+    BOOL ret, notify = FALSE;
+    UINT activation = 0;
     DWORD old_thread, new_thread;
     CBTACTIVATESTRUCT cbt;
     struct user_thread_info *info = get_user_thread_info();
@@ -2185,8 +2189,8 @@ BOOL set_active_window( HWND hwnd, HWND *prev, BOOL mouse, BOOL focus, DWORD new
         if (hwnd && info->active_in_background == full_hwnd && full_hwnd == NtUserGetForegroundWindow())
         {
             info->active_in_background = 0;
-            show_foreground_activation( hwnd );
-            if (!is_window(hwnd)) return FALSE;
+            activation = ++info->foreground_activations;
+            notify = get_activation_notice( hwnd, &notice );
         }
         goto done;
     }
@@ -2226,9 +2230,12 @@ BOOL set_active_window( HWND hwnd, HWND *prev, BOOL mouse, BOOL focus, DWORD new
         if (!is_window(hwnd)) return FALSE;
 
         /* only the window that is in front now is told to the taskbar */
-        if (full_hwnd == NtUserGetForegroundWindow()) show_foreground_activation( hwnd );
+        if (full_hwnd == NtUserGetForegroundWindow())
+        {
+            activation = ++info->foreground_activations;
+            notify = get_activation_notice( hwnd, &notice );
+        }
         else if (full_hwnd == get_active_window()) info->active_in_background = full_hwnd;
-        if (!is_window(hwnd)) return FALSE;
     }
 
     old_thread = previous ? get_window_thread( previous, NULL ) : 0;
@@ -2290,6 +2297,13 @@ done:
     if (hwnd)
     {
         if (hwnd == NtUserGetForegroundWindow()) user_driver->pActivateWindow( hwnd, previous );
+        /* after the raise of the driver; a later activation of this thread, from the messages above, has told its own */
+        if (notify && activation == info->foreground_activations && is_window( hwnd ))
+        {
+            if (full_hwnd == NtUserGetForegroundWindow()) notify_shell_hook( HSHELL_RUDEAPPACTIVATED, notice );
+            /* another thread's window is in front now: told when this one comes back while still active */
+            else if (full_hwnd == get_active_window()) info->active_in_background = full_hwnd;
+        }
         clip_fullscreen_window( hwnd, FALSE );
     }
     return TRUE;
