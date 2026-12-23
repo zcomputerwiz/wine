@@ -21,8 +21,6 @@
 #include "private.h"
 #include "async.h"
 
-WINE_DEFAULT_DEBUG_CHANNEL(http);
-
 struct http_client
 {
     IHttpClient IHttpClient_iface;

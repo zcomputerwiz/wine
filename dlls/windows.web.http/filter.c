@@ -631,6 +631,20 @@ static void free_filter_send_ctx( void *p )
     free( ctx );
 }
 
+static HRESULT resolve_redirect_uri( IUriRuntimeClass *cur_uri, const WCHAR *location,
+                                     IUriRuntimeClass **out )
+{
+    HSTRING hloc = NULL;
+    HRESULT hr;
+
+    *out = NULL;
+    if (FAILED(hr = WindowsCreateString( location, wcslen( location ), &hloc ))) return hr;
+    hr = IUriRuntimeClass_CombineUri( cur_uri, hloc, out );
+    WindowsDeleteString( hloc );
+    if (FAILED(hr)) *out = NULL;
+    return hr;
+}
+
 static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessage *request,
                                        HttpCompletionOption option, struct http_async_op *op,
                                        struct active_transfer *tr, IHttpResponseMessage **out_resp )
@@ -907,15 +921,11 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
             (status == 301 || status == 302 || status == 303 || status == 307 || status == 308))
         {
             IUriRuntimeClass *next_uri = NULL;
-            HSTRING hloc = NULL, hns = NULL, hnh = NULL;
+            HSTRING hns = NULL, hnh = NULL;
             INT32 next_port = 0;
             BOOL next_https = FALSE;
 
-            if (SUCCEEDED(WindowsCreateString( location, wcslen( location ), &hloc )))
-            {
-                IUriRuntimeClass_CombineUri( cur_uri, hloc, &next_uri );
-                WindowsDeleteString( hloc );
-            }
+            resolve_redirect_uri( cur_uri, location, &next_uri );
             if (next_uri)
             {
                 WCHAR *ns = NULL, *nh = NULL;

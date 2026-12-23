@@ -20,8 +20,6 @@
 
 #include "private.h"
 
-WINE_DEFAULT_DEBUG_CHANNEL(http);
-
 /* ---- HttpCookie ---- */
 
 struct http_cookie
@@ -643,7 +641,7 @@ static const IIterable_HttpCookieVtbl ccol_iter_vtbl =
     ccol_iter_First,
 };
 
-static HRESULT cookie_collection_create( IHttpCookie **items, UINT32 count, IHttpCookieCollection **out )
+static HRESULT cookie_collection_create( IHttpCookie **items, UINT32 count, IVectorView_HttpCookie **out )
 {
     struct cookie_collection *impl;
     UINT32 i;
@@ -663,7 +661,7 @@ static HRESULT cookie_collection_create( IHttpCookie **items, UINT32 count, IHtt
         for (i = 0; i < count; i++) IHttpCookie_AddRef( (impl->items[i] = items[i]) );
         impl->count = count;
     }
-    *out = (IHttpCookieCollection *)&impl->IVectorView_HttpCookie_iface;
+    *out = &impl->IVectorView_HttpCookie_iface;
     return S_OK;
 }
 
@@ -1150,7 +1148,7 @@ done:
     return hr;
 }
 
-static HRESULT WINAPI cmgr_GetCookies( IHttpCookieManager *iface, IUriRuntimeClass *uri, IHttpCookieCollection **result )
+static HRESULT WINAPI cmgr_GetCookies( IHttpCookieManager *iface, IUriRuntimeClass *uri, IVectorView_HttpCookie **result )
 {
     HSTRING hscheme = NULL, hhost = NULL, hpath = NULL;
     WCHAR *scheme = NULL, *host = NULL, *path = NULL;

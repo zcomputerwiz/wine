@@ -363,8 +363,158 @@ static void test_IUriRuntimeClass(void)
 }
 
 
+static void test_CombineUri(void)
+{
+    static const struct
+    {
+        const WCHAR *rel;
+        const WCHAR *expected;
+        HRESULT hr;
+    }
+    /* Expectations in this test are based on Windows.Foundation.Uri documentation and RFC 3986;
+     * none of them have been measured on Windows. */
+    tests[] =
+    {
+        {L"https://other.org/p?q=2#n", L"https://other.org/p?q=2#n", S_OK},
+        {L"//other.org/p?q=2#n", L"http://other.org/p?q=2#n", S_OK},
+        {L"/root/page", L"http://example.com/root/page", S_OK},
+        {L"sibling", L"http://example.com/a/b/sibling", S_OK},
+        {L"..", L"http://example.com/a/", S_OK},
+        {L"?new=2", L"http://example.com/a/b/c?new=2", S_OK},
+        {L"#newfrag", L"http://example.com/a/b/c?x=1#newfrag", S_OK},
+        /* In WinRT ABI, WindowsCreateString(L"", 0, &h) returns NULL, so empty string
+         * and NULL are indistinguishable and both hit the NULL check (unmeasured on Windows:
+         * whether native returns E_POINTER, E_INVALIDARG, or S_OK with fragment stripped). */
+        {L"", NULL, E_POINTER},
+        {L"http://host:port", NULL, E_INVALIDARG},
+    };
+    static const WCHAR *base_str = L"http://example.com/a/b/c?x=1#old";
+    static const WCHAR *class_name = L"Windows.Foundation.Uri";
+    IActivationFactory *activation_factory = NULL;
+    IUriRuntimeClassFactory *uri_factory = NULL;
+    IUriRuntimeClass *base_uri = NULL, *res;
+    HSTRING str, hbase, hrel, habs;
+    unsigned int i;
+    HRESULT hr;
+
+    hr = RoInitialize(RO_INIT_MULTITHREADED);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    hr = WindowsCreateString(class_name, wcslen(class_name), &str);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = RoGetActivationFactory(str, &IID_IActivationFactory, (void **)&activation_factory);
+    ok(hr == S_OK || broken(hr == REGDB_E_CLASSNOTREG), "RoGetActivationFactory failed, hr %#lx.\n", hr);
+    WindowsDeleteString(str);
+    if (hr == REGDB_E_CLASSNOTREG)
+    {
+        win_skip("%s runtimeclass not registered, skipping tests.\n", wine_dbgstr_w(class_name));
+        RoUninitialize();
+        return;
+    }
+
+    hr = IActivationFactory_QueryInterface(activation_factory, &IID_IUriRuntimeClassFactory, (void **)&uri_factory);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    hr = WindowsCreateString(base_str, wcslen(base_str), &hbase);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IUriRuntimeClassFactory_CreateUri(uri_factory, hbase, &base_uri);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    /* Unmeasured on Windows: NULL arguments return E_POINTER and zero *instance. */
+    res = (void *)0xdeadbeef;
+    hr = IUriRuntimeClass_CombineUri(base_uri, NULL, &res);
+    ok(hr == E_POINTER, "Got unexpected hr %#lx.\n", hr);
+    ok(!res, "Expected NULL instance, got %p.\n", res);
+
+    hr = WindowsCreateString(L"sibling", wcslen(L"sibling"), &hrel);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IUriRuntimeClass_CombineUri(base_uri, hrel, NULL);
+    ok(hr == E_POINTER, "Got unexpected hr %#lx.\n", hr);
+
+    res = (void *)0xdeadbeef;
+    hr = IUriRuntimeClassFactory_CreateWithRelativeUri(uri_factory, NULL, hrel, &res);
+    ok(hr == E_POINTER, "Got unexpected hr %#lx.\n", hr);
+    ok(!res, "Expected NULL instance, got %p.\n", res);
+
+    res = (void *)0xdeadbeef;
+    hr = IUriRuntimeClassFactory_CreateWithRelativeUri(uri_factory, hbase, NULL, &res);
+    ok(hr == E_POINTER, "Got unexpected hr %#lx.\n", hr);
+    ok(!res, "Expected NULL instance, got %p.\n", res);
+
+    hr = IUriRuntimeClassFactory_CreateWithRelativeUri(uri_factory, hbase, hrel, NULL);
+    ok(hr == E_POINTER, "Got unexpected hr %#lx.\n", hr);
+
+    /* Unmeasured on Windows: invalid base URI returns E_INVALIDARG and zero *instance. */
+    hr = WindowsCreateString(L"not-a-uri", wcslen(L"not-a-uri"), &str);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    res = (void *)0xdeadbeef;
+    hr = IUriRuntimeClassFactory_CreateWithRelativeUri(uri_factory, str, hrel, &res);
+    ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
+    ok(!res, "Expected NULL instance, got %p.\n", res);
+    WindowsDeleteString(str);
+    WindowsDeleteString(hrel);
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context("%s", wine_dbgstr_w(tests[i].rel));
+
+        hr = WindowsCreateString(tests[i].rel, wcslen(tests[i].rel), &hrel);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+        /* Test IUriRuntimeClass::CombineUri (unmeasured on Windows). */
+        res = (void *)0xdeadbeef;
+        hr = IUriRuntimeClass_CombineUri(base_uri, hrel, &res);
+        ok(hr == tests[i].hr, "CombineUri got unexpected hr %#lx, expected %#lx.\n", hr, tests[i].hr);
+        if (SUCCEEDED(hr))
+        {
+            ok(!!res, "Expected non-NULL instance.\n");
+            habs = NULL;
+            hr = IUriRuntimeClass_get_AbsoluteUri(res, &habs);
+            ok(hr == S_OK, "get_AbsoluteUri got unexpected hr %#lx.\n", hr);
+            ok(!!habs && !wcscmp(WindowsGetStringRawBuffer(habs, NULL), tests[i].expected),
+               "CombineUri expected %s, got %s.\n", wine_dbgstr_w(tests[i].expected), debugstr_hstring(habs));
+            WindowsDeleteString(habs);
+            IUriRuntimeClass_Release(res);
+        }
+        else
+        {
+            ok(!res, "Expected NULL instance on failure, got %p.\n", res);
+        }
+
+        /* Test IUriRuntimeClassFactory::CreateWithRelativeUri (unmeasured on Windows). */
+        res = (void *)0xdeadbeef;
+        hr = IUriRuntimeClassFactory_CreateWithRelativeUri(uri_factory, hbase, hrel, &res);
+        ok(hr == tests[i].hr, "CreateWithRelativeUri got unexpected hr %#lx, expected %#lx.\n", hr, tests[i].hr);
+        if (SUCCEEDED(hr))
+        {
+            ok(!!res, "Expected non-NULL instance.\n");
+            habs = NULL;
+            hr = IUriRuntimeClass_get_AbsoluteUri(res, &habs);
+            ok(hr == S_OK, "get_AbsoluteUri got unexpected hr %#lx.\n", hr);
+            ok(!!habs && !wcscmp(WindowsGetStringRawBuffer(habs, NULL), tests[i].expected),
+               "CreateWithRelativeUri expected %s, got %s.\n", wine_dbgstr_w(tests[i].expected), debugstr_hstring(habs));
+            WindowsDeleteString(habs);
+            IUriRuntimeClass_Release(res);
+        }
+        else
+        {
+            ok(!res, "Expected NULL instance on failure, got %p.\n", res);
+        }
+
+        WindowsDeleteString(hrel);
+        winetest_pop_context();
+    }
+
+    WindowsDeleteString(hbase);
+    IUriRuntimeClass_Release(base_uri);
+    IUriRuntimeClassFactory_Release(uri_factory);
+    IActivationFactory_Release(activation_factory);
+    RoUninitialize();
+}
+
 START_TEST(iertutil)
 {
     test_IUriRuntimeClassFactory();
     test_IUriRuntimeClass();
+    test_CombineUri();
 }

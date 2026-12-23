@@ -17,7 +17,16 @@
  */
 
 #include "private.h"
+#include "urlmon.h"
+#define NO_SHLWAPI_REG
+#include "shlwapi.h"
 #include "iertutil_classes.h"
+
+/* Matches uri.c's COMBINE_URI_FORCE_FLAG_USE passed by urlmon's CoInternetCombineUrlEx. */
+#define COMBINE_URI_FORCE_FLAG_USE 0x1
+extern HRESULT WINAPI PrivateCoInternetCombineIUri(IUri *pBaseUri, IUri *pRelativeUri,
+                                                   DWORD dwCombineFlags, IUri **ppCombinedUri,
+                                                   DWORD_PTR dwReserved);
 
 WINE_DEFAULT_DEBUG_CHANNEL(iertutil);
 
@@ -265,11 +274,67 @@ static HRESULT STDMETHODCALLTYPE uri_Equals(IUriRuntimeClass *iface, IUriRuntime
     return E_NOTIMPL;
 }
 
+static const struct IUriRuntimeClassVtbl uri_vtbl;
+
+static HRESULT create_uri_runtime_class(IUri *uri, IUriRuntimeClass **instance)
+{
+    struct uri *uri_impl;
+
+    uri_impl = calloc(1, sizeof(*uri_impl));
+    if (!uri_impl)
+    {
+        *instance = NULL;
+        return E_OUTOFMEMORY;
+    }
+
+    uri_impl->IUriRuntimeClass_iface.lpVtbl = &uri_vtbl;
+    IUri_AddRef(uri);
+    uri_impl->uri = uri;
+    uri_impl->ref = 1;
+
+    *instance = &uri_impl->IUriRuntimeClass_iface;
+    return S_OK;
+}
+
+static HRESULT uri_combine(IUri *base, HSTRING relative_uri, IUriRuntimeClass **instance)
+{
+    const WCHAR *raw_relative;
+    IUri *relative, *combined;
+    HRESULT hr;
+
+    if (!instance)
+        return E_POINTER;
+
+    *instance = NULL;
+
+    if (!relative_uri)
+        return E_POINTER;
+
+    raw_relative = WindowsGetStringRawBuffer(relative_uri, NULL);
+    hr = CreateUri(raw_relative, Uri_CREATE_ALLOW_RELATIVE | Uri_CREATE_ALLOW_IMPLICIT_FILE_SCHEME |
+                   Uri_CREATE_NO_DECODE_EXTRA_INFO, 0, &relative);
+    if (FAILED(hr))
+        return E_INVALIDARG;
+
+    hr = PrivateCoInternetCombineIUri(base, relative, URL_DONT_UNESCAPE_EXTRA_INFO, &combined,
+                                      COMBINE_URI_FORCE_FLAG_USE);
+    IUri_Release(relative);
+    if (FAILED(hr))
+        return E_INVALIDARG;
+
+    hr = create_uri_runtime_class(combined, instance);
+    IUri_Release(combined);
+    return hr;
+}
+
 static HRESULT STDMETHODCALLTYPE uri_CombineUri(IUriRuntimeClass *iface, HSTRING relative_uri,
                                                 IUriRuntimeClass **instance)
 {
-    FIXME("iface %p, relative_uri %s, instance %p stub!\n", iface, debugstr_hstring(relative_uri), instance);
-    return E_NOTIMPL;
+    struct uri *impl = impl_from_IUriRuntimeClass(iface);
+
+    TRACE("iface %p, relative_uri %s, instance %p.\n", iface, debugstr_hstring(relative_uri), instance);
+
+    return uri_combine(impl->uri, relative_uri, instance);
 }
 
 static const struct IUriRuntimeClassVtbl uri_vtbl =
@@ -442,9 +507,29 @@ static HRESULT STDMETHODCALLTYPE uri_factory_CreateWithRelativeUri(IUriRuntimeCl
                                                                    HSTRING relative_uri,
                                                                    IUriRuntimeClass **instance)
 {
-    FIXME("iface %p, base_uri %s, relative_uri %s, instance %p stub!\n", iface,
+    const WCHAR *raw_base;
+    IUri *base;
+    HRESULT hr;
+
+    TRACE("iface %p, base_uri %s, relative_uri %s, instance %p.\n", iface,
           debugstr_hstring(base_uri), debugstr_hstring(relative_uri), instance);
-    return E_NOTIMPL;
+
+    if (!instance)
+        return E_POINTER;
+
+    *instance = NULL;
+
+    if (!base_uri || !relative_uri)
+        return E_POINTER;
+
+    raw_base = WindowsGetStringRawBuffer(base_uri, NULL);
+    hr = CreateUri(raw_base, Uri_CREATE_ALLOW_IMPLICIT_FILE_SCHEME | Uri_CREATE_NO_DECODE_EXTRA_INFO, 0, &base);
+    if (FAILED(hr))
+        return E_INVALIDARG;
+
+    hr = uri_combine(base, relative_uri, instance);
+    IUri_Release(base);
+    return hr;
 }
 
 static const struct IUriRuntimeClassFactoryVtbl uri_factory_vtbl =
