@@ -6859,12 +6859,14 @@ BOOL WINAPI NtUserSystemParametersInfo( UINT action, UINT val, void *ptr, UINT w
     case SPI_SETNONCLIENTMETRICS:
     {
         LPNONCLIENTMETRICSW nm = ptr;
-        int padded_border, modern_height = get_modern_caption_height( get_system_dpi() );
+        int padded_border, caption = 0, sm_caption = 0, modern_height = get_modern_caption_height( get_system_dpi() );
 
         if (nm && (nm->cbSize == sizeof(NONCLIENTMETRICSW) ||
                      nm->cbSize == FIELD_OFFSET(NONCLIENTMETRICSW, iPaddedBorderWidth)))
         {
             get_entry( &entry_PADDEDBORDERWIDTH, 0, &padded_border );
+            get_entry( &entry_CAPTIONHEIGHT, 0, &caption );
+            get_entry( &entry_SMCAPTIONHEIGHT, 0, &sm_caption );
             /* as it came from SPI_GETNONCLIENTMETRICS; a program's own smaller value stays */
             if (nm->iBorderWidth > get_hidden_padding()) padded_border = max( padded_border, get_hidden_padding() );
 
@@ -6872,11 +6874,11 @@ BOOL WINAPI NtUserSystemParametersInfo( UINT action, UINT val, void *ptr, UINT w
                   set_entry( &entry_SCROLLWIDTH, nm->iScrollWidth, NULL, winini ) &&
                   set_entry( &entry_SCROLLHEIGHT, nm->iScrollHeight, NULL, winini ) &&
                   set_entry( &entry_CAPTIONWIDTH, nm->iCaptionWidth, NULL, winini ) &&
-                  /* the frame style's own height, as SPI_GETNONCLIENTMETRICS gave it, is not the user's */
-                  ((modern_height && nm->iCaptionHeight == modern_height) ||
+                  /* the frame style's own height, as SPI_GETNONCLIENTMETRICS gave it for a smaller one, is not the user's */
+                  ((nm->iCaptionHeight == modern_height && caption < modern_height) ||
                    set_entry( &entry_CAPTIONHEIGHT, nm->iCaptionHeight, NULL, winini )) &&
                   set_entry( &entry_SMCAPTIONWIDTH, nm->iSmCaptionWidth, NULL, winini ) &&
-                  ((modern_height && nm->iSmCaptionHeight == modern_height) ||
+                  ((nm->iSmCaptionHeight == modern_height && sm_caption < modern_height) ||
                    set_entry( &entry_SMCAPTIONHEIGHT, nm->iSmCaptionHeight, NULL, winini )) &&
                   set_entry( &entry_MENUWIDTH, nm->iMenuWidth, NULL, winini ) &&
                   set_entry( &entry_MENUHEIGHT, nm->iMenuHeight, NULL, winini ) &&
