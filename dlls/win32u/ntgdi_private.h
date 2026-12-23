@@ -294,7 +294,6 @@ struct gdi_font
     SHORT                  yMin;
     UINT                   ntmFlags;
     UINT                   ntmAvgWidth;
-    UINT                   aa_flags;
     ULONG                  ttc_item_offset;    /* 0 if font is not a part of TrueType collection */
     UINT                   can_use_bitmap : 1;
     UINT                   fake_italic : 1;
@@ -327,7 +326,6 @@ struct gdi_font
 #define ADDFONT_ADD_RESOURCE  0x08  /* added through AddFontResource */
 #define ADDFONT_VERTICAL_FONT 0x10
 #define ADDFONT_EXTERNAL_FOUND 0x20
-#define ADDFONT_AA_FLAGS(flags) ((flags) << 16)
 
 #define WINE_GGO_METRICS_ONLY 0x200
 

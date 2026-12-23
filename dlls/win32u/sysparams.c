@@ -6603,9 +6603,7 @@ void sysparams_init(void)
     free( app_compat_flags );
 }
 
-static BOOL font_smoothing_orientation_set;
-
-void get_font_smoothing( BOOL *enabled, DWORD *type, DWORD *orientation, BOOL *orientation_set )
+void get_font_smoothing( BOOL *enabled, DWORD *type, DWORD *orientation )
 {
     UINT smoothing = 2;
 
@@ -6621,7 +6619,6 @@ void get_font_smoothing( BOOL *enabled, DWORD *type, DWORD *orientation, BOOL *o
         *orientation = entry_FONTSMOOTHINGORIENTATION.dword.val;
     }
     *enabled = (smoothing != 0);
-    *orientation_set = font_smoothing_orientation_set;
 }
 
 void invalidate_font_smoothing( UINT action )
@@ -6636,7 +6633,6 @@ void invalidate_font_smoothing( UINT action )
         break;
     case SPI_SETFONTSMOOTHINGORIENTATION:
         entry_FONTSMOOTHINGORIENTATION.hdr.loaded = FALSE;
-        font_smoothing_orientation_set = TRUE;
         break;
     }
 }
@@ -7525,8 +7521,7 @@ BOOL WINAPI NtUserSystemParametersInfo( UINT action, UINT val, void *ptr, UINT w
         ret = get_entry( &entry_FONTSMOOTHINGORIENTATION, val, ptr );
         break;
     case SPI_SETFONTSMOOTHINGORIENTATION:
-        if ((ret = set_entry( &entry_FONTSMOOTHINGORIENTATION, val, ptr, winini )))
-            font_smoothing_orientation_set = TRUE;
+        ret = set_entry( &entry_FONTSMOOTHINGORIENTATION, val, ptr, winini );
         break;
     case SPI_GETAUDIODESCRIPTION:
     {

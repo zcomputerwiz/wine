@@ -177,7 +177,7 @@ extern BOOL use_egl;
 extern UINT64 thunk_lock_callback;
 extern HBRUSH get_55aa_brush(void);
 extern DWORD get_dialog_base_units(void);
-extern void get_font_smoothing( BOOL *enabled, DWORD *type, DWORD *orientation, BOOL *orientation_set );
+extern void get_font_smoothing( BOOL *enabled, DWORD *type, DWORD *orientation );
 extern void invalidate_font_smoothing( UINT action );
 extern LONG get_char_dimensions( HDC hdc, TEXTMETRICW *metric, int *height );
 extern HBITMAP get_display_bitmap(void);

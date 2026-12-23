@@ -2470,7 +2470,6 @@ static struct gdi_font *create_gdi_font( const struct gdi_font_face *face, const
     font->scalable = face->scalable;
     font->face_index = face->face_index;
     font->ntmFlags = face->ntmFlags;
-    font->aa_flags = HIWORD( face->flags );
     if (!family_name) family_name = face->family->family_name;
     font->otm.otmpFamilyName = (char *)wcsdup( family_name );
     font->otm.otmpStyleName = (char *)wcsdup( face->style_name );
@@ -4574,14 +4573,14 @@ static struct gdi_font *select_font( LOGFONTW *lf, FMAT2 dcmat, BOOL can_use_bit
     return font;
 }
 
-static UINT get_subpixel_aa_flags( DWORD orientation, BOOL orientation_set )
+/* The setting knows RGB and BGR only. RGB is the default, which cannot be told from a choice: then fontconfig's order is taken
+ * if it has one. */
+static UINT get_subpixel_aa_flags( DWORD orientation )
 {
-    UINT subpixel;
+    UINT order;
 
-    if (orientation == FE_FONTSMOOTHINGORIENTATIONBGR)
-        return WINE_GGO_HBGR_BITMAP;
-    if (!orientation_set && (subpixel = font_funcs->get_subpixel_order()))
-        return subpixel;
+    if (orientation == FE_FONTSMOOTHINGORIENTATIONBGR) return WINE_GGO_HBGR_BITMAP;
+    if ((order = font_funcs->get_subpixel_order())) return order;
     return WINE_GGO_HRGB_BITMAP;
 }
 
@@ -4647,7 +4646,7 @@ static HFONT font_SelectFont( PHYSDEV dev, HFONT hfont, UINT *aa_flags )
         {
             if (!*aa_flags)
             {
-                BOOL enabled, orientation_set;
+                BOOL enabled;
                 DWORD type, orientation;
 
                 switch (lf.lfQuality)
@@ -4660,15 +4659,15 @@ static HFONT font_SelectFont( PHYSDEV dev, HFONT hfont, UINT *aa_flags )
                     break;
                 case CLEARTYPE_QUALITY:
                 case CLEARTYPE_NATURAL_QUALITY:
-                    get_font_smoothing( &enabled, &type, &orientation, &orientation_set );
-                    *aa_flags = get_subpixel_aa_flags( orientation, orientation_set );
+                    get_font_smoothing( &enabled, &type, &orientation );
+                    *aa_flags = get_subpixel_aa_flags( orientation );
                     break;
                 default:
-                    get_font_smoothing( &enabled, &type, &orientation, &orientation_set );
+                    get_font_smoothing( &enabled, &type, &orientation );
                     if (!enabled)
                         *aa_flags = GGO_BITMAP;
                     else if (type == FE_FONTSMOOTHINGCLEARTYPE)
-                        *aa_flags = get_subpixel_aa_flags( orientation, orientation_set );
+                        *aa_flags = get_subpixel_aa_flags( orientation );
                     else
                         *aa_flags = GGO_GRAY4_BITMAP;
                     break;

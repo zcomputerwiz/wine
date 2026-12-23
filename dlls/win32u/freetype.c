@@ -224,7 +224,7 @@ struct font_mapping
 
 static struct list mappings_list = LIST_INIT( mappings_list );
 
-static UINT default_aa_flags;
+static UINT subpixel_order;  /* fontconfig's, 0 if it says none */
 static LCID system_lcid;
 
 static BOOL freetype_set_outline_text_metrics( struct gdi_font *font );
@@ -1034,8 +1034,6 @@ static int add_unix_face( const char *unix_name, const WCHAR *file, void *data_p
         return 0;
     }
 
-    if (!HIWORD( flags )) flags |= ADDFONT_AA_FLAGS( default_aa_flags );
-
     ret = add_gdi_face( unix_face->family_name, unix_face->second_name, unix_face->style_name, unix_face->full_name,
                         file, data_ptr, data_size, face_index, unix_face->fs, unix_face->ntm_flags, unix_face->weight,
                         unix_face->font_version, flags, unix_face->scalable ? NULL : &unix_face->size );
@@ -1146,27 +1144,21 @@ static FcPattern *pattern_serif;
 static FcPattern *pattern_fixed;
 static FcPattern *pattern_sans;
 
-static UINT parse_aa_pattern( FcPattern *pattern )
+static BOOL parse_subpixel_order( FcPattern *pattern )
 {
-    FcBool antialias;
     int rgba;
-    UINT aa_flags = 0;
 
-    if (pFcPatternGetBool( pattern, FC_ANTIALIAS, 0, &antialias ) == FcResultMatch)
-        aa_flags = antialias ? GGO_GRAY4_BITMAP : GGO_BITMAP;
-
-    if (pFcPatternGetInteger( pattern, FC_RGBA, 0, &rgba ) == FcResultMatch)
+    if (pFcPatternGetInteger( pattern, FC_RGBA, 0, &rgba ) != FcResultMatch) return FALSE;
+    switch (rgba)
     {
-        switch (rgba)
-        {
-        case FC_RGBA_RGB:  aa_flags = WINE_GGO_HRGB_BITMAP; break;
-        case FC_RGBA_BGR:  aa_flags = WINE_GGO_HBGR_BITMAP; break;
-        case FC_RGBA_VRGB: aa_flags = WINE_GGO_VRGB_BITMAP; break;
-        case FC_RGBA_VBGR: aa_flags = WINE_GGO_VBGR_BITMAP; break;
-        case FC_RGBA_NONE: aa_flags = aa_flags ? aa_flags : GGO_GRAY4_BITMAP; break;
-        }
+    case FC_RGBA_RGB:  subpixel_order = WINE_GGO_HRGB_BITMAP; break;
+    case FC_RGBA_BGR:  subpixel_order = WINE_GGO_HBGR_BITMAP; break;
+    case FC_RGBA_VRGB: subpixel_order = WINE_GGO_VRGB_BITMAP; break;
+    case FC_RGBA_VBGR: subpixel_order = WINE_GGO_VBGR_BITMAP; break;
+    case FC_RGBA_NONE: break;
+    default: return FALSE;
     }
-    return aa_flags;
+    return TRUE;
 }
 
 static FcPattern *create_family_pattern( const char *name, FcPattern **cached )
@@ -1193,7 +1185,6 @@ static void fontconfig_add_font( FcPattern *pattern, UINT flags )
     const char *unix_name, *format;
     WCHAR *dos_name;
     FcBool scalable;
-    DWORD aa_flags;
     int face_index;
 
     TRACE( "(%p %#x)\n", pattern, flags );
@@ -1221,9 +1212,6 @@ static void fontconfig_add_font( FcPattern *pattern, UINT flags )
         TRACE( "ignoring non-scalable font %s\n", debugstr_a(unix_name) );
         return;
     }
-
-    if (!(aa_flags = parse_aa_pattern( pattern ))) aa_flags = default_aa_flags;
-    flags |= ADDFONT_AA_FLAGS(aa_flags);
 
     if (pFcPatternGetInteger( pattern, FC_INDEX, 0, &face_index ) != FcResultMatch)
         face_index = 0;
@@ -1275,19 +1263,21 @@ static void init_fontconfig(void)
     if (pFcInit())
     {
         FcPattern *pattern = pFcPatternCreate();
+        BOOL found;
+
         pFcConfigSubstitute( NULL, pattern, FcMatchFont );
-        default_aa_flags = parse_aa_pattern( pattern );
+        found = parse_subpixel_order( pattern );
         pFcPatternDestroy( pattern );
 
-        if (!default_aa_flags)
+        if (!found)
         {
-            FcPattern *pattern = pFcPatternCreate();
+            pattern = pFcPatternCreate();
             pFcConfigSubstitute( NULL, pattern, FcMatchPattern );
-            default_aa_flags = parse_aa_pattern( pattern );
+            parse_subpixel_order( pattern );
             pFcPatternDestroy( pattern );
         }
 
-        TRACE( "enabled, default flags = %x\n", default_aa_flags );
+        TRACE( "enabled, subpixel order %x\n", subpixel_order );
         fontconfig_enabled = TRUE;
     }
 }
@@ -2086,7 +2076,6 @@ static BOOL freetype_load_font( struct gdi_font *font )
     font->scalable = FT_IS_SCALABLE( ft_face );
     if (!font->fs.fsCsb[0]) get_fontsig( ft_face, &font->fs );
     if (!font->ntmFlags) font->ntmFlags = get_ntm_flags( ft_face );
-    if (!font->aa_flags) font->aa_flags = ADDFONT_AA_FLAGS( default_aa_flags );
     if (!font->otm.otmpFamilyName)
     {
         font->otm.otmpFamilyName = (char *)ft_face_get_family_name( ft_face, system_lcid );
@@ -2122,16 +2111,7 @@ static BOOL freetype_load_font( struct gdi_font *font )
 
 static UINT freetype_get_subpixel_order(void)
 {
-    switch (default_aa_flags)
-    {
-    case WINE_GGO_HRGB_BITMAP:
-    case WINE_GGO_HBGR_BITMAP:
-    case WINE_GGO_VRGB_BITMAP:
-    case WINE_GGO_VBGR_BITMAP:
-        return default_aa_flags;
-    default:
-        return 0;
-    }
+    return subpixel_order;
 }
 
 /*************************************************************
