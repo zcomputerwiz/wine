@@ -87,6 +87,7 @@ struct desktop
     struct key_repeat    key_repeat;       /* key auto-repeat */
     unsigned int         clip_flags;       /* last cursor clip flags */
     user_handle_t        cursor_win;       /* window that contains the cursor */
+    user_handle_t        press_win;        /* window at the cursor's position when the first mouse button went down */
     desktop_shm_t       *shared;           /* desktop session shared memory */
     unsigned char        secure;           /* the secure desktop (Winlogon created by the system role) */
     struct sid          *manager_user;     /* user of the process that created the top window (B120) */
