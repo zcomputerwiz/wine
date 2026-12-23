@@ -48,6 +48,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(dwmapi);
 
 #define THUMBNAIL_TABLE_SIZE 64
 #define ATTRIBUTE_TABLE_SIZE 256
+#define RESEND_ROUNDS 4   /* dwm_resend_state: a value the program changes all the time is sent by the program */
 
 typedef struct
 {
@@ -149,7 +150,7 @@ void dwm_resend_state(void)
 {
     ATTRIBUTE_ENTRY *attrs;
     THUMBNAIL_ENTRY *thumbs;
-    int i, attr_count = 0, thumb_count = 0;
+    int i, round, attr_count = 0, thumb_count = 0;
 
     attrs = malloc(sizeof(attribute_table));
     thumbs = malloc(sizeof(thumbnail_table));
@@ -171,20 +172,25 @@ void dwm_resend_state(void)
     {
         DWORD sent, value = attrs[i].value;
 
+        round = 0;
         do dwm_client_set_attr(attrs[i].hwnd, attrs[i].attribute, sent = value);
-        while (get_stored_attribute(attrs[i].hwnd, attrs[i].attribute, &value) && value != sent);
+        while (++round < RESEND_ROUNDS && get_stored_attribute(attrs[i].hwnd, attrs[i].attribute, &value) &&
+               value != sent);
     }
     for (i = 0; i < thumb_count; i++)
     {
         THUMBNAIL_ENTRY sent, entry = thumbs[i];
         BOOL found;
 
+        round = 0;
         do
         {
             sent = entry;
             publish_thumbnail(&sent);
         }
-        while ((found = get_thumbnail(sent.handle, &entry)) && memcmp(&sent, &entry, sizeof(sent)));
+        while ((found = get_thumbnail(sent.handle, &entry)) && ++round < RESEND_ROUNDS &&
+               (sent.dest != entry.dest || sent.src != entry.src ||
+                memcmp(&sent.props, &entry.props, sizeof(sent.props))));   /* packed: no padding */
         if (!found) dwm_client_thumb_del(sent.dest, (UINT)(ULONG_PTR)sent.handle);
     }
     free(attrs);

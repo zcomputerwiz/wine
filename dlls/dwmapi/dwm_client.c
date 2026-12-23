@@ -96,22 +96,29 @@ static void CALLBACK retry_proc( TP_CALLBACK_INSTANCE *instance, void *context, 
     LeaveCriticalSection( &dwm_client_cs );
 }
 
-/* called with dwm_client_cs held */
+/* The timer may outlive the program's use of the module. Called without dwm_client_cs: this takes the loader lock, which
+ * a DllMain that calls us holds already. */
+static BOOL pin_module(void)
+{
+    static LONG pinned;
+    HMODULE module;
+
+    if (!ReadNoFence( &pinned ) &&
+        GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                            (const WCHAR *)retry_proc, &module ))
+        InterlockedExchange( &pinned, TRUE );
+    return ReadNoFence( &pinned );
+}
+
+/* called with dwm_client_cs held and the module pinned */
 static void retry_later(void)
 {
     LARGE_INTEGER due;
     FILETIME ft;
-    HMODULE module;
 
     if (GetCurrentThreadId() != retry_thread) retry_count = 0;
     if (retry_armed || retry_count >= DWM_RETRY_MAX) return;
-    if (!retry_timer)
-    {
-        /* the timer may outlive the program's use of the module */
-        if (!GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                                 (const WCHAR *)retry_proc, &module )) return;
-        if (!(retry_timer = CreateThreadpoolTimer( retry_proc, NULL, NULL ))) return;
-    }
+    if (!retry_timer && !(retry_timer = CreateThreadpoolTimer( retry_proc, NULL, NULL ))) return;
     due.QuadPart = (retry_count < DWM_RETRY_FAST ? 100 : 1000) * (LONGLONG)-10000;
     ft.dwLowDateTime = due.u.LowPart;
     ft.dwHighDateTime = due.u.HighPart;
@@ -277,18 +284,19 @@ static NTSTATUS dwm_client_call_window( uint32_t opcode, HWND hwnd, const void *
 {
     HDESK desktop;
     NTSTATUS status;
-    BOOL resend;
+    BOOL resend, retry;
 
     if (in_len > DWM_MAX_MESSAGE_SIZE) return STATUS_PORT_MESSAGE_TOO_LONG;
     if (in_len && !in) return STATUS_INVALID_PARAMETER;
     if (out_len && *out_len && !out) return STATUS_INVALID_PARAMETER;
     if (!(desktop = call_desktop( hwnd ))) return STATUS_PORT_DISCONNECTED;
 
+    retry = (opcode == DWM_OP_SET_ATTR || opcode == DWM_OP_THUMB_SET) && pin_module();
     EnterCriticalSection( &dwm_client_cs );
     status = call_locked( get_link( desktop ), opcode, hwnd, in, in_len, out, out_len, timeout_ms );
     resend = broker_changed;
     broker_changed = FALSE;
-    if (status == STATUS_PORT_DISCONNECTED && (opcode == DWM_OP_SET_ATTR || opcode == DWM_OP_THUMB_SET)) retry_later();
+    if (status == STATUS_PORT_DISCONNECTED && retry) retry_later();
     LeaveCriticalSection( &dwm_client_cs );
 
     /* outside the lock: the tables' lock is taken before this one */
