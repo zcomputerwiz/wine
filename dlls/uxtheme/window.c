@@ -698,6 +698,17 @@ static BOOL paint_modern_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex
         }
     }
 
+    /* the 1px frame runs above the buttons, and beside the last one where nothing else is (visual audit, row 27) */
+    if (!max && border_attr != DWMWA_COLOR_NONE)
+    {
+        for (i = 0; i < nbtn; i++)
+        {
+            btn[i].rect.top = 1;
+            btn[i].rect.left = max(btn[i].rect.left, 1);
+            btn[i].rect.right = min(btn[i].rect.right, w - 1);
+        }
+    }
+
     if (target)
     {
         for (i = 0; i < nbtn; i++)
@@ -983,14 +994,17 @@ static BOOL paint_aero_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex_s
     }
     nc_update_modern_region(hwnd, w, h);
     {
-        /* the style's own button sizes (a Windows 7 style: 28x20 and 46x20 at 96 dpi), else the estimates above */
+        /* the style's own button sizes (a Windows 7 style: 28x20 and 46x20 at 96 dpi), else the estimates above. The
+         * true size is the picture's, the same at each dpi: taken at 96 and scaled (visual audit, row 21) */
+        HTHEME theme96 = OpenThemeDataForDpi(NULL, L"DWMWindow", 96);
         SIZE size;
-        if (SUCCEEDED(GetThemePartSize(theme, hdc, DWMW_BUTTONACTIVECLOSE, 1, NULL, TS_TRUE, &size)) &&
+        if (SUCCEEDED(GetThemePartSize(theme96, hdc, DWMW_BUTTONACTIVECLOSE, 1, NULL, TS_TRUE, &size)) &&
             size.cx >= 16 && size.cy >= 12)
-            close_w = size.cx, btn_h = size.cy;
-        if (SUCCEEDED(GetThemePartSize(theme, hdc, DWMW_BUTTONACTIVECAPTION, 1, NULL, TS_TRUE, &size)) &&
+            close_w = MulDiv(size.cx, dpi, 96), btn_h = MulDiv(size.cy, dpi, 96);
+        if (SUCCEEDED(GetThemePartSize(theme96, hdc, DWMW_BUTTONACTIVECAPTION, 1, NULL, TS_TRUE, &size)) &&
             size.cx >= 16)
-            btn_w = size.cx;
+            btn_w = MulDiv(size.cx, dpi, 96);
+        CloseThemeData(theme96);
     }
     /* within what __wine_nc_buttons holds, so painting and hit testing agree */
     right = max(0, min(right, 63));
