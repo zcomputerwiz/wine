@@ -52,10 +52,20 @@ static HWND core_hwnd;
 static void flush_events(void)
 {
     DWORD end = GetTickCount() + 300;
+    RECT rect;
     MSG msg;
+    HDC dc;
 
     while ((int)(end - GetTickCount()) > 0)
     {
+        /* winewayland takes over a state from the compositor only with the window's next picture; an application has
+         * one soon enough */
+        if (core_hwnd && (dc = GetDC( core_hwnd )))
+        {
+            GetClientRect( core_hwnd, &rect );
+            FillRect( dc, &rect, GetStockObject( LTGRAY_BRUSH ) );
+            ReleaseDC( core_hwnd, dc );
+        }
         while (PeekMessageW( &msg, NULL, 0, 0, PM_REMOVE ))
         {
             TranslateMessage( &msg );
