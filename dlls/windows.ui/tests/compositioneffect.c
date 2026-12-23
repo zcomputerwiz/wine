@@ -92,9 +92,9 @@ static void test_effect_source_parameter(void)
     hr = ICompositionEffectSourceParameter_GetTrustLevel( parameter, &level );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     ok( level == BaseTrust, "got %d.\n", level );
+    /* the factory is agile, the object is not */
     hr = ICompositionEffectSourceParameter_QueryInterface( parameter, &IID_IAgileObject, (void **)&agile );
-    ok( hr == S_OK, "got hr %#lx.\n", hr );
-    if (hr == S_OK) IAgileObject_Release( agile );
+    ok( hr == E_NOINTERFACE, "got hr %#lx.\n", hr );
 
     hr = ICompositionEffectSourceParameter_QueryInterface( parameter, &IID_IGraphicsEffectSource, (void **)&source );
     ok( hr == S_OK, "got hr %#lx.\n", hr );

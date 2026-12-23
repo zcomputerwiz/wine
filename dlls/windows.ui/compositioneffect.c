@@ -50,7 +50,6 @@ static HRESULT WINAPI effect_source_QueryInterface( ICompositionEffectSourcePara
 
     if (IsEqualGUID( iid, &IID_IUnknown ) ||
         IsEqualGUID( iid, &IID_IInspectable ) ||
-        IsEqualGUID( iid, &IID_IAgileObject ) ||
         IsEqualGUID( iid, &IID_ICompositionEffectSourceParameter ))
         *out = &impl->ICompositionEffectSourceParameter_iface;
     else if (IsEqualGUID( iid, &IID_IGraphicsEffectSource ))
