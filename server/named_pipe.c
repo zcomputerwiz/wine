@@ -2980,7 +2980,7 @@ static int name_starts( const WCHAR *name, data_size_t len, const WCHAR *start, 
  * the same name in session 0 is another process. */
 static int is_lrpc_pipe_name( const WCHAR *name, data_size_t len )
 {
-    static const WCHAR pipe_dir[] = {'\\','p','i','p','e','\\'};
+    static const WCHAR pipe_dir[] = {'p','i','p','e','\\'};
     static const WCHAR epmapper[] = {'e','p','m','a','p','p','e','r'};
     static const WCHAR irpcss[] = {'i','r','p','c','s','s'};
     static const WCHAR irot[] = {'i','r','o','t'};
@@ -2991,6 +2991,12 @@ static int is_lrpc_pipe_name( const WCHAR *name, data_size_t len )
     if (len <= sizeof(lrpc_prefix) || !name_starts( name, len, lrpc_prefix, sizeof(lrpc_prefix) )) return 0;
     name += ARRAY_SIZE(lrpc_prefix);
     len -= sizeof(lrpc_prefix);
+    /* an endpoint \pipe\NAME: its first backslash is the prefix's last one, or it is there as well (BXSRV-35) */
+    if (len >= sizeof(WCHAR) && *name == '\\')
+    {
+        name++;
+        len -= sizeof(WCHAR);
+    }
     if (name_starts( name, len, pipe_dir, sizeof(pipe_dir) ))
     {
         name += ARRAY_SIZE(pipe_dir);
