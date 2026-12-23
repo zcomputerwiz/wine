@@ -6555,6 +6555,44 @@ void sysparams_init(void)
     free( app_compat_flags );
 }
 
+static BOOL font_smoothing_orientation_set;
+
+void get_font_smoothing( BOOL *enabled, DWORD *type, DWORD *orientation, BOOL *orientation_set )
+{
+    UINT smoothing = 2;
+
+    if (volatile_base_key)
+    {
+        get_uint_entry( &entry_FONTSMOOTHING, 0, &smoothing, 0 );
+        get_dword_entry( &entry_FONTSMOOTHINGTYPE, 0, type, 0 );
+        get_dword_entry( &entry_FONTSMOOTHINGORIENTATION, 0, orientation, 0 );
+    }
+    else
+    {
+        *type = entry_FONTSMOOTHINGTYPE.dword.val;
+        *orientation = entry_FONTSMOOTHINGORIENTATION.dword.val;
+    }
+    *enabled = (smoothing != 0);
+    *orientation_set = font_smoothing_orientation_set;
+}
+
+void invalidate_font_smoothing( UINT action )
+{
+    switch (action)
+    {
+    case SPI_SETFONTSMOOTHING:
+        entry_FONTSMOOTHING.hdr.loaded = FALSE;
+        break;
+    case SPI_SETFONTSMOOTHINGTYPE:
+        entry_FONTSMOOTHINGTYPE.hdr.loaded = FALSE;
+        break;
+    case SPI_SETFONTSMOOTHINGORIENTATION:
+        entry_FONTSMOOTHINGORIENTATION.hdr.loaded = FALSE;
+        font_smoothing_orientation_set = TRUE;
+        break;
+    }
+}
+
 static BOOL update_desktop_wallpaper(void)
 {
     /* FIXME: move implementation from user32 */
@@ -7439,7 +7477,8 @@ BOOL WINAPI NtUserSystemParametersInfo( UINT action, UINT val, void *ptr, UINT w
         ret = get_entry( &entry_FONTSMOOTHINGORIENTATION, val, ptr );
         break;
     case SPI_SETFONTSMOOTHINGORIENTATION:
-        ret = set_entry( &entry_FONTSMOOTHINGORIENTATION, val, ptr, winini );
+        if ((ret = set_entry( &entry_FONTSMOOTHINGORIENTATION, val, ptr, winini )))
+            font_smoothing_orientation_set = TRUE;
         break;
     case SPI_GETAUDIODESCRIPTION:
     {

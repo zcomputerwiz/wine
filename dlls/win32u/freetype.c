@@ -2120,6 +2120,20 @@ static BOOL freetype_load_font( struct gdi_font *font )
 }
 
 
+static UINT freetype_get_subpixel_order(void)
+{
+    switch (default_aa_flags)
+    {
+    case WINE_GGO_HRGB_BITMAP:
+    case WINE_GGO_HBGR_BITMAP:
+    case WINE_GGO_VRGB_BITMAP:
+    case WINE_GGO_VBGR_BITMAP:
+        return default_aa_flags;
+    default:
+        return 0;
+    }
+}
+
 /*************************************************************
  * freetype_get_aa_flags
  */
@@ -3892,6 +3906,7 @@ static const struct font_backend_funcs font_funcs =
     freetype_load_font,
     freetype_get_font_data,
     freetype_get_aa_flags,
+    freetype_get_subpixel_order,
     freetype_get_glyph_index,
     freetype_get_default_glyph,
     freetype_get_glyph_outline,

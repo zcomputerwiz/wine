@@ -192,8 +192,6 @@ static const WCHAR font_assoc_keyW[] =
     '\\','F','o','n','t','A','s','s','o','c'
 };
 
-static UINT font_smoothing = GGO_BITMAP;
-static UINT subpixel_orientation = GGO_GRAY4_BITMAP;
 static BOOL antialias_fakes = TRUE;
 static struct font_gamma_ramp font_gamma_ramp;
 
@@ -4576,6 +4574,17 @@ static struct gdi_font *select_font( LOGFONTW *lf, FMAT2 dcmat, BOOL can_use_bit
     return font;
 }
 
+static UINT get_subpixel_aa_flags( DWORD orientation, BOOL orientation_set )
+{
+    UINT subpixel;
+
+    if (orientation == FE_FONTSMOOTHINGORIENTATIONBGR)
+        return WINE_GGO_HBGR_BITMAP;
+    if (!orientation_set && (subpixel = font_funcs->get_subpixel_order()))
+        return subpixel;
+    return WINE_GGO_HRGB_BITMAP;
+}
+
 /*************************************************************
  * font_SelectFont
  */
@@ -4592,15 +4601,6 @@ static HFONT font_SelectFont( PHYSDEV dev, HFONT hfont, UINT *aa_flags )
         BOOL can_use_bitmap = !!(NtGdiGetDeviceCaps( dc->hSelf, TEXTCAPS ) & TC_RA_ABLE);
 
         NtGdiExtGetObjectW( hfont, sizeof(lf), &lf );
-        switch (lf.lfQuality)
-        {
-        case NONANTIALIASED_QUALITY:
-            if (!*aa_flags) *aa_flags = GGO_BITMAP;
-            break;
-        case ANTIALIASED_QUALITY:
-            if (!*aa_flags) *aa_flags = GGO_GRAY4_BITMAP;
-            break;
-        }
 
         if (lf.lfOutPrecision == OUT_TT_ONLY_PRECIS)
             can_use_bitmap = FALSE;
@@ -4645,13 +4645,34 @@ static HFONT font_SelectFont( PHYSDEV dev, HFONT hfont, UINT *aa_flags )
 
         if (font)
         {
-            if (!*aa_flags) *aa_flags = font->aa_flags;
             if (!*aa_flags)
             {
-                if (lf.lfQuality == CLEARTYPE_QUALITY || lf.lfQuality == CLEARTYPE_NATURAL_QUALITY)
-                    *aa_flags = subpixel_orientation;
-                else
-                    *aa_flags = font_smoothing;
+                BOOL enabled, orientation_set;
+                DWORD type, orientation;
+
+                switch (lf.lfQuality)
+                {
+                case NONANTIALIASED_QUALITY:
+                    *aa_flags = GGO_BITMAP;
+                    break;
+                case ANTIALIASED_QUALITY:
+                    *aa_flags = GGO_GRAY4_BITMAP;
+                    break;
+                case CLEARTYPE_QUALITY:
+                case CLEARTYPE_NATURAL_QUALITY:
+                    get_font_smoothing( &enabled, &type, &orientation, &orientation_set );
+                    *aa_flags = get_subpixel_aa_flags( orientation, orientation_set );
+                    break;
+                default:
+                    get_font_smoothing( &enabled, &type, &orientation, &orientation_set );
+                    if (!enabled)
+                        *aa_flags = GGO_BITMAP;
+                    else if (type == FE_FONTSMOOTHINGCLEARTYPE)
+                        *aa_flags = get_subpixel_aa_flags( orientation, orientation_set );
+                    else
+                        *aa_flags = GGO_GRAY4_BITMAP;
+                    break;
+                }
             }
             *aa_flags = font_funcs->get_aa_flags( font, *aa_flags, antialias_fakes );
         }
@@ -4789,26 +4810,6 @@ static UINT init_font_options(void)
 
     if ((key = reg_open_hkcu_key( "Control Panel\\Desktop" )))
     {
-        /* FIXME: handle vertical orientations even though Windows doesn't */
-        if (get_key_value( key, "FontSmoothingOrientation", &val ))
-        {
-            switch (val)
-            {
-            case 0: /* FE_FONTSMOOTHINGORIENTATIONBGR */
-                subpixel_orientation = WINE_GGO_HBGR_BITMAP;
-                break;
-            case 1: /* FE_FONTSMOOTHINGORIENTATIONRGB */
-                subpixel_orientation = WINE_GGO_HRGB_BITMAP;
-                break;
-            }
-        }
-        if (get_key_value( key, "FontSmoothing", &val ) && val /* enabled */)
-        {
-            if (get_key_value( key, "FontSmoothingType", &val ) && val == 2 /* FE_FONTSMOOTHINGCLEARTYPE */)
-                font_smoothing = subpixel_orientation;
-            else
-                font_smoothing = GGO_GRAY4_BITMAP;
-        }
         if (get_key_value( key, "FontSmoothingGamma", &val ) && val)
         {
             gamma = min( max( val, 1000 ), 2200 );

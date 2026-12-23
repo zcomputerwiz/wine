@@ -8136,6 +8136,217 @@ static void test_text_width_matches_drawn(void)
     DeleteDC(hdc);
 }
 
+static BOOL count_text_pixels(HDC hdc, DWORD *bits, int width, int height, DWORD quality,
+                              int *gray_count, int *color_count)
+{
+    static const char sample[] = "Abcde";
+    LOGFONTA lf;
+    HFONT hfont, old_hfont;
+    char face[LF_FACESIZE];
+    int i, total = width * height;
+
+    *gray_count = 0;
+    *color_count = 0;
+
+    memset(&lf, 0, sizeof(lf));
+    lf.lfHeight = -20;
+    lf.lfQuality = quality;
+    lf.lfCharSet = ANSI_CHARSET;
+    strcpy(lf.lfFaceName, "Tahoma");
+
+    hfont = CreateFontIndirectA(&lf);
+    ok(hfont != NULL, "CreateFontIndirectA failed\n");
+    if (!hfont) return FALSE;
+
+    old_hfont = SelectObject(hdc, hfont);
+    face[0] = 0;
+    GetTextFaceA(hdc, sizeof(face), face);
+    if (lstrcmpiA(face, "Tahoma") != 0)
+    {
+        skip("expected Tahoma, got %s\n", face);
+        SelectObject(hdc, old_hfont);
+        DeleteObject(hfont);
+        return FALSE;
+    }
+
+    for (i = 0; i < total; i++) bits[i] = 0x00ffffff;
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, RGB(0, 0, 0));
+    SetTextAlign(hdc, TA_LEFT | TA_TOP);
+    TextOutA(hdc, 4, 4, sample, sizeof(sample) - 1);
+    GdiFlush();
+
+    for (i = 0; i < total; i++)
+    {
+        DWORD px = bits[i] & 0x00ffffff;
+        BYTE r = (px >> 16) & 0xff;
+        BYTE g = (px >> 8) & 0xff;
+        BYTE b = px & 0xff;
+
+        if (px == 0x00ffffff || px == 0x00000000) continue;
+        if (r == g && g == b) (*gray_count)++;
+        else (*color_count)++;
+    }
+
+    SelectObject(hdc, old_hfont);
+    DeleteObject(hfont);
+    return TRUE;
+}
+
+static void test_font_smoothing(void)
+{
+    enum expect_mode { EXPECT_MONO, EXPECT_GRAY, EXPECT_COLOR };
+    static const struct
+    {
+        DWORD quality;
+        const char *name;
+    } qualities[] =
+    {
+        { DEFAULT_QUALITY,             "DEFAULT_QUALITY" },
+        { DRAFT_QUALITY,               "DRAFT_QUALITY" },
+        { PROOF_QUALITY,               "PROOF_QUALITY" },
+        { NONANTIALIASED_QUALITY,      "NONANTIALIASED_QUALITY" },
+        { ANTIALIASED_QUALITY,         "ANTIALIASED_QUALITY" },
+        { CLEARTYPE_QUALITY,           "CLEARTYPE_QUALITY" },
+        { CLEARTYPE_NATURAL_QUALITY,   "CLEARTYPE_NATURAL_QUALITY" },
+    };
+    static const struct
+    {
+        BOOL enabled;
+        DWORD type;
+        const char *name;
+        enum expect_mode default_expect;
+    } modes[] =
+    {
+        { FALSE, FE_FONTSMOOTHINGSTANDARD,  "off",      EXPECT_MONO },
+        { TRUE,  FE_FONTSMOOTHINGSTANDARD,  "on/type1", EXPECT_GRAY },
+        { TRUE,  FE_FONTSMOOTHINGCLEARTYPE, "on/type2", EXPECT_COLOR },
+    };
+    static const int dib_width = 256, dib_height = 48;
+    BOOL old_smooth = FALSE, changed = FALSE;
+    DWORD old_type = 0, old_orient = 0;
+    BITMAPINFO bmi;
+    DWORD *bits = NULL;
+    HBITMAP hbmp, old_hbmp;
+    HDC hdc;
+    int gray, color;
+    unsigned int mi, qi;
+
+    if (!is_truetype_font_installed("Tahoma"))
+    {
+        skip("Tahoma is not installed\n");
+        return;
+    }
+
+    if (!SystemParametersInfoA(SPI_GETFONTSMOOTHING, 0, &old_smooth, 0) ||
+        !SystemParametersInfoA(SPI_GETFONTSMOOTHINGTYPE, 0, &old_type, 0) ||
+        !SystemParametersInfoA(SPI_GETFONTSMOOTHINGORIENTATION, 0, &old_orient, 0))
+    {
+        skip("failed to query font smoothing settings\n");
+        return;
+    }
+
+    hdc = CreateCompatibleDC(0);
+    ok(hdc != NULL, "CreateCompatibleDC failed\n");
+
+    memset(&bmi, 0, sizeof(bmi));
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = dib_width;
+    bmi.bmiHeader.biHeight = -dib_height;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    hbmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+    ok(hbmp != NULL && bits != NULL, "CreateDIBSection failed\n");
+    old_hbmp = SelectObject(hdc, hbmp);
+
+    /* Probe whether subpixel rendering is available before asserting coloured pixels. */
+    if (!count_text_pixels(hdc, bits, dib_width, dib_height, CLEARTYPE_QUALITY, &gray, &color))
+        goto done;
+    if (!color)
+    {
+        skip("subpixel rendering is not available\n");
+        goto done;
+    }
+
+    if (!SystemParametersInfoA(SPI_SETFONTSMOOTHINGORIENTATION, 0,
+                               UlongToPtr(FE_FONTSMOOTHINGORIENTATIONRGB), 0))
+    {
+        skip("SPI_SETFONTSMOOTHINGORIENTATION failed\n");
+        goto done;
+    }
+    changed = TRUE;
+
+    for (mi = 0; mi < ARRAY_SIZE(modes); mi++)
+    {
+        BOOL ret;
+
+        ret = SystemParametersInfoA(SPI_SETFONTSMOOTHING, modes[mi].enabled, NULL, 0);
+        ok(ret, "SPI_SETFONTSMOOTHING(%d) failed\n", modes[mi].enabled);
+        ret = SystemParametersInfoA(SPI_SETFONTSMOOTHINGTYPE, 0, UlongToPtr(modes[mi].type), 0);
+        ok(ret, "SPI_SETFONTSMOOTHINGTYPE(%lu) failed\n", modes[mi].type);
+
+        for (qi = 0; qi < ARRAY_SIZE(qualities); qi++)
+        {
+            enum expect_mode expected;
+
+            if (!count_text_pixels(hdc, bits, dib_width, dib_height, qualities[qi].quality, &gray, &color))
+                goto done;
+
+            switch (qualities[qi].quality)
+            {
+            case NONANTIALIASED_QUALITY:
+                expected = EXPECT_MONO;
+                break;
+            case ANTIALIASED_QUALITY:
+                expected = EXPECT_GRAY;
+                break;
+            case CLEARTYPE_QUALITY:
+            case CLEARTYPE_NATURAL_QUALITY:
+                expected = EXPECT_COLOR;
+                break;
+            default:
+                expected = modes[mi].default_expect;
+                break;
+            }
+
+            switch (expected)
+            {
+            case EXPECT_MONO:
+                ok(gray == 0 && color == 0,
+                   "mode %s quality %s: expected mono, got gray=%d color=%d\n",
+                   modes[mi].name, qualities[qi].name, gray, color);
+                break;
+            case EXPECT_GRAY:
+                ok(gray > 0 && color == 0,
+                   "mode %s quality %s: expected gray, got gray=%d color=%d\n",
+                   modes[mi].name, qualities[qi].name, gray, color);
+                break;
+            case EXPECT_COLOR:
+                ok(color > 0,
+                   "mode %s quality %s: expected subpixel color, got gray=%d color=%d\n",
+                   modes[mi].name, qualities[qi].name, gray, color);
+                break;
+            }
+        }
+    }
+
+done:
+    if (changed)
+    {
+        ok(SystemParametersInfoA(SPI_SETFONTSMOOTHING, old_smooth, NULL, 0),
+           "failed to restore SPI_SETFONTSMOOTHING\n");
+        ok(SystemParametersInfoA(SPI_SETFONTSMOOTHINGTYPE, 0, UlongToPtr(old_type), 0),
+           "failed to restore SPI_SETFONTSMOOTHINGTYPE\n");
+        ok(SystemParametersInfoA(SPI_SETFONTSMOOTHINGORIENTATION, 0, UlongToPtr(old_orient), 0),
+           "failed to restore SPI_SETFONTSMOOTHINGORIENTATION\n");
+    }
+    SelectObject(hdc, old_hbmp);
+    DeleteObject(hbmp);
+    DeleteDC(hdc);
+}
+
 START_TEST(font)
 {
     static const char *test_names[] =
@@ -8218,6 +8429,7 @@ START_TEST(font)
     test_vertical_order();
     test_GetCharWidth32();
     test_text_width_matches_drawn();
+    test_font_smoothing();
     test_fake_bold_font();
     test_bitmap_font_glyph_index();
     test_GetCharWidthI();
