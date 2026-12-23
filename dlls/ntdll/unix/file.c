@@ -4348,7 +4348,31 @@ static BOOL is_in_wine_dll_dirs( const char *target )
     return FALSE;
 }
 
-static void check_cow_break_symlink( int root_fd, const char *unix_name, ACCESS_MASK access, ULONG disposition, ULONG options )
+/* The new file of a copy-on-write break. An elevated program's in the machine root must not be this uid's, or every
+ * program of the user could change a DLL that all users load: the server makes it (WineExplorer BXSRV-25). */
+static int create_cow_file( int dir_fd, const char *name, mode_t mode, const OBJECT_ATTRIBUTES *attr )
+{
+    OBJECT_ATTRIBUTES new_attr = *attr;
+    int fd, ret = -1, needs_close;
+    HANDLE handle;
+
+    if (!sysrun_client_is_system()) return openat( dir_fd, name, O_WRONLY | O_CREAT | O_EXCL, mode );
+
+    new_attr.SecurityDescriptor = NULL;
+    new_attr.SecurityQualityOfService = NULL;
+    if (open_unix_file( &handle, name, FILE_WRITE_DATA | SYNCHRONIZE, &new_attr, 0, 0, FILE_CREATE,
+                        FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0 )) return -1;
+    if (!server_get_unix_fd( handle, FILE_WRITE_DATA, &fd, &needs_close, NULL, NULL ))
+    {
+        ret = dup( fd );
+        if (needs_close) close( fd );
+    }
+    NtClose( handle );
+    return ret;
+}
+
+static void check_cow_break_symlink( int root_fd, const char *unix_name, ACCESS_MASK access, ULONG disposition, ULONG options,
+                                     const OBJECT_ATTRIBUTES *attr )
 {
     struct stat st_link, st_target;
     char resolved[PATH_MAX];
@@ -4356,6 +4380,8 @@ static void check_cow_break_symlink( int root_fd, const char *unix_name, ACCESS_
     BOOL truncate_only;
     int dir_fd;
     int fd_src = -1, fd_dst = -1;
+    size_t name_len = strlen( unix_name );
+    BOOL executable = name_len > 4 && (!strcasecmp( unix_name + name_len - 4, ".exe" ) || !strcasecmp( unix_name + name_len - 4, ".com" ));
     mode_t cow_mode;
     ssize_t n;
     char buf[65536];
@@ -4400,13 +4426,14 @@ static void check_cow_break_symlink( int root_fd, const char *unix_name, ACCESS_
     truncate_only = (disposition == FILE_OVERWRITE || disposition == FILE_OVERWRITE_IF || disposition == FILE_SUPERSEDE);
     cow_mode = (st_target.st_mode & 0777) | ((st_target.st_mode & S_IWUSR) ? S_IWGRP : 0);
 
-    snprintf( tmp, sizeof(tmp), "%s.cow.%d", unix_name, (int)getpid() );
+    /* the server goes by the name for the executable bits */
+    snprintf( tmp, sizeof(tmp), "%s.cow.%d%s", unix_name, (int)getpid(), executable ? ".exe" : "" );
 
     if (!truncate_only)
     {
         if ((fd_src = open( resolved, O_RDONLY )) == -1)
             return;
-        if ((fd_dst = openat( dir_fd, tmp, O_WRONLY | O_CREAT | O_EXCL, cow_mode )) == -1)
+        if ((fd_dst = create_cow_file( dir_fd, tmp, cow_mode, attr )) == -1)
         {
             close( fd_src );
             return;
@@ -4426,7 +4453,7 @@ static void check_cow_break_symlink( int root_fd, const char *unix_name, ACCESS_
     }
     else
     {
-        if ((fd_dst = openat( dir_fd, tmp, O_WRONLY | O_CREAT | O_EXCL, cow_mode )) == -1)
+        if ((fd_dst = create_cow_file( dir_fd, tmp, cow_mode, attr )) == -1)
             return;
         close( fd_dst );
     }
@@ -4498,7 +4525,7 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
             if (server_get_unix_fd( new_attr.RootDirectory, 0, &root_fd, &needs_close, &type, NULL ))
                 root_fd = -1;
         }
-        check_cow_break_symlink( root_fd, unix_name, access, disposition, options );
+        check_cow_break_symlink( root_fd, unix_name, access, disposition, options, &new_attr );
         if (needs_close) close( root_fd );
 
         name_hidden = is_hidden_file( unix_name );
@@ -5052,6 +5079,22 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
             if (status == STATUS_SUCCESS)
                 status = fd_set_file_info( fd, info->FileAttributes,
                                            unix_name && is_hidden_file( unix_name ));
+
+            /* WineExplorer BXSRV-25: a file that an elevated program made in the machine root is not this uid's. The
+             * server, which made it, sets both for an elevated program and refuses anybody else */
+            if (status == STATUS_ACCESS_DENIED && sysrun_client_is_system())
+            {
+                SERVER_START_REQ( set_owned_file_info )
+                {
+                    req->handle      = wine_server_obj_handle( handle );
+                    req->attributes  = info->FileAttributes;
+                    req->atime       = atime.QuadPart;
+                    req->mtime       = mtime.QuadPart;
+                    req->force_xattr = unix_name && is_hidden_file( unix_name );
+                    status = wine_server_call( req );
+                }
+                SERVER_END_REQ;
+            }
 
             free( unix_name );
         }

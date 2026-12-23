@@ -7217,6 +7217,24 @@ struct lookup_account_sid_reply
 };
 
 
+
+struct set_owned_file_info_request
+{
+    struct request_header __header;
+    obj_handle_t handle;
+    unsigned int attributes;
+    char __pad_20[4];
+    timeout_t    atime;
+    timeout_t    mtime;
+    int          force_xattr;
+    char __pad_44[4];
+};
+struct set_owned_file_info_reply
+{
+    struct reply_header __header;
+};
+
+
 enum request
 {
     REQ_new_process,
@@ -7579,6 +7597,7 @@ enum request
     REQ_set_user_shared_data,
     REQ_set_user_shared_data_version,
     REQ_lookup_account_sid,
+    REQ_set_owned_file_info,
     REQ_NB_REQUESTS
 };
 
@@ -7946,6 +7965,7 @@ union generic_request
     struct set_user_shared_data_request set_user_shared_data_request;
     struct set_user_shared_data_version_request set_user_shared_data_version_request;
     struct lookup_account_sid_request lookup_account_sid_request;
+    struct set_owned_file_info_request set_owned_file_info_request;
 };
 union generic_reply
 {
@@ -8311,8 +8331,9 @@ union generic_reply
     struct set_user_shared_data_reply set_user_shared_data_reply;
     struct set_user_shared_data_version_reply set_user_shared_data_version_reply;
     struct lookup_account_sid_reply lookup_account_sid_reply;
+    struct set_owned_file_info_reply set_owned_file_info_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1021
+#define SERVER_PROTOCOL_VERSION 1023
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

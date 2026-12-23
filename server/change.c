@@ -46,6 +46,7 @@
 #include "request.h"
 #include "process.h"
 #include "security.h"
+#include "sysrun.h"
 #include "winternl.h"
 
 /* dnotify support */
@@ -413,14 +414,16 @@ static int dir_set_sd_mode( struct object *obj, const struct security_descriptor
         mode = st.st_mode & (S_ISUID|S_ISGID|S_ISVTX);
         mode |= sd_to_mode( sd, owner );
         mode = sd_system_group_mode( sd, st.st_gid, mode );
+        if (sysrun_owns_for_current( &st )) mode = (mode & 0777) | sd_machine_folder_bits( sd, mode );
         *final = mode;
         mode = stored_sd_first_mode( &st, mode );
 
-        if (((st.st_mode ^ mode) & (S_IRWXU|S_IRWXG|S_IRWXO)) && sysrun_fchmod( unix_fd, mode ) == -1)
+        if (((st.st_mode ^ mode) & 07777) && sysrun_fchmod( unix_fd, mode ) == -1)
         {
             file_set_error();
             return 0;
         }
+        sd_set_inherited_users( unix_fd, sd );
     }
     return 1;
 }

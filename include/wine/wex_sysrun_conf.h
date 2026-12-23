@@ -9,6 +9,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pwd.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -205,6 +207,30 @@ static inline int wex_sysrun_conf_admin_group( const struct wex_sysrun_conf *con
         strcpy( group, "sudo" );
     }
     return wex_sysrun_conf_valid_name( group );
+}
+
+/* The Unix account that owns what an elevated program makes in the machine root (BXSRV-25): "admins_user" of the
+ * configuration. Its number comes from /etc/passwd itself: the launcher asks while it still has a capability, so no
+ * NSS module may be loaded, and every reader must get the launcher's answer. (uid_t)-1: there is none. */
+static inline uid_t wex_sysrun_conf_admins_uid( const struct wex_sysrun_conf *conf )
+{
+    uid_t uid = (uid_t)-1;
+#ifdef __linux__
+    struct passwd *pw;
+    char name[64];
+    FILE *f;
+
+    if (wex_sysrun_conf_get( conf, "admins_user", name, sizeof(name) ) != WEX_SYSRUN_CONF_VALUE ||
+        !wex_sysrun_conf_valid_name( name ) || !(f = fopen( "/etc/passwd", "re" ))) return uid;
+    while ((pw = fgetpwent( f )))
+    {
+        if (strcmp( pw->pw_name, name )) continue;
+        if (pw->pw_uid) uid = pw->pw_uid;  /* never root */
+        break;
+    }
+    fclose( f );
+#endif
+    return uid;
 }
 
 #endif /* __WINE_WEX_SYSRUN_CONF_H */

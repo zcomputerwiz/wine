@@ -920,6 +920,22 @@ static int key_holds_secrets( struct key *key )
     return key_name_is( top[i], "Crypto" ) || key_name_is( top[i], "Credential Manager" );
 }
 
+/* Is the key session 0's remembered set of ncalrpc names (lrpc_names_path below), or below it? */
+static int key_in_lrpc_names( struct key *key )
+{
+    static const char * const path[] = { "Session0LrpcNames", "WineExplorer", "System", "Machine" };
+    unsigned int i;
+
+    for (; key && key != root_key; key = get_parent( key ))
+    {
+        struct key *k = key;
+
+        for (i = 0; i < ARRAY_SIZE(path) && k && k != root_key && key_name_is( k, path[i] ); i++) k = get_parent( k );
+        if (i == ARRAY_SIZE(path) && k == root_key) return TRUE;
+    }
+    return FALSE;
+}
+
 /* Is the key the one that holds the machine's key sets of rsaenh or dssenh, Machine\Software[\Wow6432Node]\Wine\Crypto\
  * RSA or DSS? It stands for MachineKeys\RSA and DSS on Windows, where everyone may add a key set (BXSRV-17). */
 static int key_is_keyset_dir( struct key *key )
@@ -1236,7 +1252,11 @@ static struct security_descriptor *key_get_sd( struct object *obj )
     }
 
     /* (session 0 is not started by the launcher: sysrun_active is 0 there) */
-    if ((session0_server || sysrun_active) && elevation_enforced() && key_holds_secrets( (struct key *)obj ))
+    if ((session0_server || sysrun_active) &&
+        ((elevation_enforced() && key_holds_secrets( (struct key *)obj )) ||
+         /* B284: made with this descriptor (lrpc_names_sd), whatever the elevation switch says; the same for a key that
+          * came without one */
+         key_in_lrpc_names( (struct key *)obj )))
     {
         if (!key_secret_sd)
         {
@@ -4362,6 +4382,7 @@ static struct security_descriptor *lrpc_names_sd(void)
     size_t dacl_len = sizeof(struct acl) + 2 * sizeof(struct ace) + sys_len + admins_len;
     struct security_descriptor *sd;
     struct acl *dacl;
+    struct ace *ace;
     struct sid *sid;
 
     if (!(sd = mem_alloc( sizeof(*sd) + 2 * sys_len + dacl_len ))) return NULL;
@@ -4378,12 +4399,13 @@ static struct security_descriptor *lrpc_names_sd(void)
     dacl->size     = dacl_len;
     dacl->count    = 2;
     dacl->pad2     = 0;
-    set_ace( set_ace( ace_first( dacl ), &local_system_sid, ACCESS_ALLOWED_ACE_TYPE, 0, KEY_ALL_ACCESS ),
-             &builtin_admins_sid, ACCESS_ALLOWED_ACE_TYPE, 0, KEY_ALL_ACCESS );
+    ace = set_ace( ace_first( dacl ), &local_system_sid, ACCESS_ALLOWED_ACE_TYPE, 0, KEY_ALL_ACCESS );
+    set_ace( ace_next( ace ), &builtin_admins_sid, ACCESS_ALLOWED_ACE_TYPE, 0, KEY_ALL_ACCESS );
     return sd;
 }
 
-/* the set's key (a reference), made with its descriptor when create is set; NULL when there is none */
+/* the set's key (a reference), made with its descriptor when create is set; NULL when there is none. A key without one
+ * gets it too then: those that were made before BXSRV-33 have none any more, as theirs was damaged and not loaded */
 static struct key *lrpc_names_key( int create )
 {
     struct unicode_str path = { lrpc_names_path, sizeof(lrpc_names_path) };
@@ -4392,14 +4414,16 @@ static struct key *lrpc_names_key( int create )
 
     if (!root_key) return NULL;
     if ((key = find_subkey_by_path( root_key, lrpc_names_path, sizeof(lrpc_names_path) )))
-        return (struct key *)grab_object( key );
-    if (!create || !(key = create_key_recursive( root_key, path, current_time ))) return NULL;
-    if ((sd = lrpc_names_sd()))
     {
-        default_set_sd( &key->obj, sd, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
-                        DACL_SECURITY_INFORMATION );
-        free( sd );
+        grab_object( key );
+        if (!create || key->obj.sd) return key;
     }
+    else if (!create || !(key = create_key_recursive( root_key, path, current_time ))) return NULL;
+    if (!(sd = lrpc_names_sd()) ||
+        !default_set_sd( &key->obj, sd, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
+                         DACL_SECURITY_INFORMATION ))
+        fprintf( stderr, "session0: the remembered set of lrpc names has no descriptor of its own: the default is used\n" );
+    free( sd );
     make_dirty( key );
     return key;
 }

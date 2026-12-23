@@ -4162,6 +4162,15 @@ static void dump_lookup_account_sid_reply( const struct lookup_account_sid_reply
     dump_varargs_unicode_str( ", name=", cur_size );
 }
 
+static void dump_set_owned_file_info_request( const struct set_owned_file_info_request *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+    fprintf( stderr, ", attributes=%08x", req->attributes );
+    dump_timeout( ", atime=", &req->atime );
+    dump_timeout( ", mtime=", &req->mtime );
+    fprintf( stderr, ", force_xattr=%d", req->force_xattr );
+}
+
 typedef void (*dump_func)( const void *req );
 
 static const dump_func req_dumpers[REQ_NB_REQUESTS] =
@@ -4526,6 +4535,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_set_user_shared_data_request,
     (dump_func)dump_set_user_shared_data_version_request,
     (dump_func)dump_lookup_account_sid_request,
+    (dump_func)dump_set_owned_file_info_request,
 };
 
 static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
@@ -4890,6 +4900,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     NULL,
     NULL,
     (dump_func)dump_lookup_account_sid_reply,
+    NULL,
 };
 
 static const char * const req_names[REQ_NB_REQUESTS] =
@@ -5254,6 +5265,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "set_user_shared_data",
     "set_user_shared_data_version",
     "lookup_account_sid",
+    "set_owned_file_info",
 };
 
 static const struct

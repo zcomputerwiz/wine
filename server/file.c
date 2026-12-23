@@ -37,6 +37,10 @@
 #endif
 #include <poll.h>
 
+#ifdef __linux__
+# include <sys/xattr.h>
+#endif
+
 #include "ntstatus.h"
 #include "windef.h"
 #include "winternl.h"
@@ -219,8 +223,8 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
     struct security_descriptor *stored = NULL;
     struct fd *fd;
     char *name;
-    mode_t mode;
-    int stored_root;
+    mode_t mode, wanted;
+    int stored_root, is_new = 0, in_machine = 0, open_folder = 0;
 
     if (!len || ((nameptr[0] == '/') ^ !root) || (nt_name.len && ((nt_name.str[0] == '\\') ^ !root)))
     {
@@ -245,12 +249,12 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
         }
     }
 
-    if (sd)
+    if (sd || (options & FILE_DIRECTORY_FILE))
     {
-        const struct sid *owner = sd_get_owner( sd );
+        const struct sid *owner = sd ? sd_get_owner( sd ) : NULL;
         size_t end = strlen( name );
         char *slash = NULL, saved = 0;
-        int dir_fd = root ? get_unix_fd( root ) : AT_FDCWD;
+        int dir_fd = root ? get_unix_fd( root ) : AT_FDCWD, raised;
         struct stat st_dir;
 
         while (end > 1 && name[end - 1] == '/') end--;  /* "dir/" names dir, whose parent is wanted */
@@ -259,9 +263,10 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
 
         if (!owner)
             owner = token_get_owner( current->process->token );
-        mode = sd_to_mode( sd, owner );
+        /* a directory's read-only attribute goes into the xattr (ntdll); it stays writable, as on Windows */
+        mode = sd ? sd_to_mode( sd, owner ) : 0777;
 
-        /* B41: a new file or directory in a setgid directory of the system group (the machine root) takes that
+        /* B41: a new file or directory in a directory of the system group (the machine root) takes that
          * group; its ACEs for SYSTEM, the service accounts, Administrators and Everyone give the group bits, as
          * file_set_sd does for a DACL set later. Without them a folder that grants only SYSTEM and NetworkService
          * (Office's licensing folder) was made with mode 0 and could not even be opened by its creator. */
@@ -271,7 +276,18 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
             /* ponytail: the parent is looked up apart from the create; one who can swap a component of the creator's
              * path in between controls where the file goes anyway (a create in place would need open_fd's help) */
             if (slash) { saved = slash[1]; slash[1] = 0; }
-            if (!fstatat( dir_fd, slash ? name : ".", &st_dir, 0 ) && (st_dir.st_mode & S_ISGID))
+            raised = sysrun_raise_for_current();  /* the user may not search a folder that an elevated program locked */
+            if (fstatat( dir_fd, slash ? name : ".", &st_dir, 0 )) st_dir.st_mode = 0;  /* open_fd reports it */
+            sysrun_drop( raised );
+            if (!sd)
+                /* BXSRV-25 (Q1), BWO-2: C:\ProgramData and the folders made there without a descriptor of their own. On
+                 * Windows they inherit an entry that lets every user add files and folders, which only their maker or an
+                 * administrator removes: a sticky folder that everybody may write, as setup makes ProgramData. A folder that
+                 * a user's program makes stays as it is: in a sticky one an elevated program could not remove other
+                 * users' files, since the folder is the user's. The setgid bit: sd_machine_folder_bits. */
+                open_folder = sysrun_is_machine_folder( &st_dir ) &&
+                              (st_dir.st_mode & (S_ISVTX | S_ISGID | S_IWOTH)) == (S_ISVTX | S_IWOTH);
+            else if ((in_machine = sysrun_is_machine_folder( &st_dir )) || (st_dir.st_mode & S_ISGID))
             {
                 mode = sd_system_group_mode( sd, st_dir.st_gid, mode );
                 /* the creator is the Unix owner and, to create here at all, a member of the system group: when
@@ -285,8 +301,6 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
             if (slash) slash[1] = saved;
         }
     }
-    else if (options & FILE_DIRECTORY_FILE)
-        mode = 0777;  /* a directory's read-only attribute goes into the xattr (ntdll); it stays writable, as on Windows */
     else
         mode = (attrs & FILE_ATTRIBUTE_READONLY) ? 0444 : 0666;
 
@@ -302,8 +316,44 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
 
     access = map_access( access, &file_type.mapping );
 
+    if ((open_folder || (sd && sysrun_machine_root())) && disposition != FILE_OPEN && disposition != FILE_OVERWRITE)
+    {
+        struct stat st_old;
+        int dir_fd = root ? get_unix_fd( root ) : AT_FDCWD, raised;
+
+        if (dir_fd == -1) clear_error();
+        else
+        {
+            raised = sysrun_raise_for_current();
+            is_new = fstatat( dir_fd, name, &st_old, AT_SYMLINK_NOFOLLOW ) == -1 && errno == ENOENT;
+            sysrun_drop( raised );
+        }
+    }
+    wanted = mode;
     fd = open_fd( root, name, nt_name, &mode, access, sharing, disposition, options );
     if (!fd) goto done;
+    if (is_new)
+    {
+        /* WineExplorer BXSRV-25: in the machine root the parent's default ACL limits a new entry's mode, so the write bit
+         * that the descriptor gives every user would be lost. A user's program can do that only to what is its own. */
+        struct stat st_new;
+        int unix_fd = get_unix_fd( fd );
+
+        if (unix_fd == -1 || fstat( unix_fd, &st_new )) clear_error();
+        else if (open_folder)
+        {
+            if (sysrun_is_machine_folder( &st_new )) sysrun_fchmod( unix_fd, S_ISVTX | 0777 );
+        }
+        else if (sysrun_owns_for_current( &st_new ) || (in_machine && st_new.st_uid == getuid()))
+        {
+            mode_t bits = st_new.st_mode & 07000;
+
+            if (S_ISDIR( st_new.st_mode ) && sysrun_owns_for_current( &st_new )) bits = sd_machine_folder_bits( sd, wanted );
+            if (((wanted & ~st_new.st_mode & 0777) || bits != (st_new.st_mode & 07000)) &&
+                !sysrun_fchmod( unix_fd, bits | (wanted & 0777) ) && !fstat( unix_fd, &st_new )) mode = st_new.st_mode;
+            sd_set_inherited_users( unix_fd, sd );
+        }
+    }
     if (stored) stored_sd_store( get_unix_fd( fd ), stored, NULL );  /* a failure is logged; the made one is read back */
 
     if (S_ISDIR(mode))
@@ -541,15 +591,115 @@ mode_t sd_to_mode( const struct security_descriptor *sd, const struct sid *owner
     return new_mode;
 }
 
+/* the groups that every user is in: in the machine root their ACEs give the others' bits */
+static int is_users_sid( const struct sid *sid )
+{
+    static const struct sid authenticated_users = { SID_REVISION, 1, SECURITY_NT_AUTHORITY, { SECURITY_AUTHENTICATED_USER_RID } };
+    static const struct sid interactive = { SID_REVISION, 1, SECURITY_NT_AUTHORITY, { SECURITY_INTERACTIVE_RID } };
+
+    return equal_sid( sid, &builtin_users_sid ) || equal_sid( sid, &world_sid ) ||
+           equal_sid( sid, &authenticated_users ) || equal_sid( sid, &interactive );
+}
+
+/* WineExplorer BXSRV-25: the sticky and setgid bits of a folder of admins_user's that has this descriptor; mode is what
+ * sd_system_group_mode made of it. Linux' write bit on a folder also allows to remove and rename everything in it. On
+ * Windows that takes FILE_DELETE_CHILD on the folder or DELETE on the entry, and an installer often lets Users only add
+ * (ProgramData's own entry for them does): such a folder is sticky, so that nobody replaces another's file.
+ * A sticky folder without the setgid bit says that folders made in it without a descriptor are open to Users too
+ * (create_file); that is so when the entry is inherited by folders. */
+mode_t sd_machine_folder_bits( const struct security_descriptor *sd, mode_t mode )
+{
+    const unsigned int add = FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY;
+    unsigned int i, access, folder = 0, folder_denied = 0, files = 0, files_denied = 0, folders = 0, folders_denied = 0;
+    const struct acl *dacl;
+    const struct ace *ace;
+    int present;
+
+    if (!(mode & S_IWOTH)) return S_ISGID;
+    if (!(dacl = sd_get_dacl( sd, &present )) || !present) return S_ISGID;  /* no DACL: full access */
+    for (i = 0, ace = ace_first( dacl ); i < dacl->count; i++, ace = ace_next( ace ))
+    {
+        if (!is_users_sid( (const struct sid *)(ace + 1) )) continue;
+        access = map_access( ace->mask, &file_type.mapping );
+        if (ace->type == ACCESS_DENIED_ACE_TYPE)
+        {
+            if (!(ace->flags & INHERIT_ONLY_ACE)) folder_denied |= access;
+            if (ace->flags & OBJECT_INHERIT_ACE) files_denied |= access;
+            if (ace->flags & CONTAINER_INHERIT_ACE) folders_denied |= access;
+        }
+        else if (ace->type == ACCESS_ALLOWED_ACE_TYPE)
+        {
+            if (!(ace->flags & INHERIT_ONLY_ACE)) folder |= access & ~folder_denied;
+            if (ace->flags & OBJECT_INHERIT_ACE) files |= access & ~files_denied;
+            if (ace->flags & CONTAINER_INHERIT_ACE) folders |= access & ~folders_denied;
+        }
+    }
+    if ((folder & FILE_DELETE_CHILD) || (files & DELETE)) return S_ISGID;
+    return S_ISVTX | ((folders & add) ? 0 : S_ISGID);
+}
+
+/* WineExplorer BXSRV-25: a folder of the machine root got a descriptor with ACEs for what is made in it later. Files and
+ * folders made there by Unix rules take the folder's default ACL, whose entry for others is set to what those ACEs give
+ * every user: with "Users: modify" a second user can change what the first one made. Without a default ACL, or without
+ * inheritable ACEs, nothing changes. unix_fd is the folder's. */
+void sd_set_inherited_users( int unix_fd, const struct security_descriptor *sd )
+{
+#ifdef __linux__
+    static const char name[] = "system.posix_acl_default";
+    struct { unsigned int version; struct { unsigned short tag, perm; unsigned int id; } entry[64]; } posix;
+    mode_t bits, users = 0, denied = 0;
+    int present, inheritable = 0, raised, owner;
+    const struct acl *dacl;
+    const struct ace *ace;
+    struct stat st;
+    unsigned int i;
+    ssize_t size;
+
+    if (!sysrun_machine_root() || fstat( unix_fd, &st ) || !S_ISDIR( st.st_mode )) return;
+    if (st.st_gid != sysrun_group() && st.st_uid != getuid()) return;
+    if (!(dacl = sd_get_dacl( sd, &present )) || !present) return;
+    for (i = 0, ace = ace_first( dacl ); i < dacl->count; i++, ace = ace_next( ace ))
+    {
+        if (!(ace->flags & OBJECT_INHERIT_ACE)) continue;
+        inheritable = 1;
+        if (!is_users_sid( (const struct sid *)(ace + 1) )) continue;
+        bits = file_access_to_mode( ace->mask );
+        if (ace->type == ACCESS_DENIED_ACE_TYPE) denied |= bits;
+        else if (ace->type == ACCESS_ALLOWED_ACE_TYPE) users |= bits & ~denied;
+    }
+    if (!inheritable) return;
+
+    raised = sysrun_raise_for_current();
+    if ((size = fgetxattr( unix_fd, name, &posix, sizeof(posix) )) >= (ssize_t)sizeof(posix.version) && posix.version == 2)
+    {
+        /* a user's folder: only when its default ACL comes from the machine root */
+        for (i = 0; st.st_gid != sysrun_group() && i < (size - sizeof(posix.version)) / sizeof(posix.entry[0]); i++)
+            if (posix.entry[i].tag == 0x08 /* ACL_GROUP */ && posix.entry[i].id == sysrun_group()) st.st_gid = sysrun_group();
+        for (i = 0; st.st_gid == sysrun_group() && i < (size - sizeof(posix.version)) / sizeof(posix.entry[0]); i++)
+        {
+            if (posix.entry[i].tag != 0x20 /* ACL_OTHER */ || posix.entry[i].perm == users) continue;
+            posix.entry[i].perm = users;
+            owner = st.st_uid != getuid() && sysrun_owner_raise( &st );
+            if (fsetxattr( unix_fd, name, &posix, size, 0 ))
+                fprintf( stderr, "wineserver: a folder's rights for new files were not set: %s\n", strerror( errno ));
+            sysrun_owner_drop( owner );
+        }
+    }
+    sysrun_drop( raised );
+#endif
+}
+
 /* WineExplorer system tier (B41): on a file of the machine root whose group is the system group, that group stands
  * for SYSTEM, the service accounts and Administrators (an elevated program), none of which has a Unix account of its
- * own. Their ACEs give the group bits, which sd_to_mode would derive from the owner instead; the owner and Everyone
- * keep the user and other bits. Without the system role, or for any other group, the mode is as sd_to_mode makes it. */
+ * own. Their ACEs give the group bits, which sd_to_mode would derive from the owner instead; the owner keeps the user
+ * bits. Users, Authenticated Users, Interactive and Everyone give the others' bits (BXSRV-25): sd_to_mode gives those of
+ * the first three to the owner and the group, so that a grant to Users reached only the user who installed the program.
+ * Without the system role, or for any other group, the mode is as sd_to_mode makes it. */
 mode_t sd_system_group_mode( const struct security_descriptor *sd, gid_t gid, mode_t mode )
 {
     static const struct sid local_service = { SID_REVISION, 1, SECURITY_NT_AUTHORITY, { SECURITY_LOCAL_SERVICE_RID } };
     static const struct sid network_service = { SID_REVISION, 1, SECURITY_NT_AUTHORITY, { SECURITY_NETWORK_SERVICE_RID } };
-    mode_t group = 0, denied = 0, bits;
+    mode_t group = 0, denied = 0, other = 0, other_denied = 0, bits;
     const struct acl *dacl;
     const struct ace *ace;
     unsigned int i;
@@ -562,6 +712,12 @@ mode_t sd_system_group_mode( const struct security_descriptor *sd, gid_t gid, mo
         const struct sid *sid = (const struct sid *)(ace + 1);
 
         if (ace->flags & INHERIT_ONLY_ACE) continue;
+        if (is_users_sid( sid ))
+        {
+            bits = file_access_to_mode( ace->mask );
+            if (ace->type == ACCESS_DENIED_ACE_TYPE) other_denied |= bits;
+            else if (ace->type == ACCESS_ALLOWED_ACE_TYPE) other |= bits & ~other_denied;
+        }
         if (!equal_sid( sid, &local_system_sid ) && !equal_sid( sid, &builtin_admins_sid ) &&
             !equal_sid( sid, &local_service ) && !equal_sid( sid, &network_service ) && !equal_sid( sid, &world_sid ))
             continue;
@@ -569,7 +725,7 @@ mode_t sd_system_group_mode( const struct security_descriptor *sd, gid_t gid, mo
         if (ace->type == ACCESS_DENIED_ACE_TYPE) denied |= bits;
         else if (ace->type == ACCESS_ALLOWED_ACE_TYPE) group |= bits & ~denied;
     }
-    return (mode & ~S_IRWXG) | group;
+    return (mode & ~(S_IRWXG | S_IRWXO)) | group | other;
 }
 
 static int file_set_sd( struct object *obj, const struct security_descriptor *sd,
@@ -649,14 +805,87 @@ static int file_set_sd_mode( struct object *obj, const struct security_descripto
     return 1;
 }
 
+/* times and attributes of a file or folder that belongs to admins_user (BXSRV-25). The caller must be of the system role
+ * (sysrun_owns_for_current), and that is the check: a handle's FILE_WRITE_ATTRIBUTES proves nothing, since such an open is
+ * read-only for Linux and any program that can read the file gets it, and kernelbase's SetFileAttributes opens without
+ * it. The caller names attributes, never mode bits. */
+DECL_HANDLER(set_owned_file_info)
+{
+#ifdef __linux__
+    static const char name[] = "user.DOSATTRIB";
+    const timeout_t unix_epoch = (timeout_t)(369 * 365 + 89) * 86400 * 10000000;
+    struct timespec times[2] = { { 0, UTIME_OMIT }, { 0, UTIME_OMIT } };
+    unsigned int stored = req->attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+    int unix_fd, raised, owner, len, ok;
+    struct object *obj;
+    struct fd *fd;
+    struct stat st;
+    char data[16];
+    mode_t mode;
+
+    if (!(obj = get_handle_obj( current->process, req->handle, 0, NULL ))) return;
+    fd = get_obj_fd( obj );
+    release_object( obj );
+    if (!fd) return;
+    if ((unix_fd = get_unix_fd( fd )) == -1 || fstat( unix_fd, &st ) ||
+        (!S_ISREG( st.st_mode ) && !S_ISDIR( st.st_mode )) || !sysrun_owns_for_current( &st ))
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        release_object( fd );
+        return;
+    }
+    if (req->atime)
+    {
+        times[0].tv_sec = (req->atime - unix_epoch) / 10000000;
+        times[0].tv_nsec = (req->atime % 10000000) * 100;
+    }
+    if (req->mtime)
+    {
+        times[1].tv_sec = (req->mtime - unix_epoch) / 10000000;
+        times[1].tv_nsec = (req->mtime % 10000000) * 100;
+    }
+    /* as ntdll's fd_set_file_info; the system group, whose members elevated programs are, gets the write bit back too */
+    mode = st.st_mode & 07777 & ~S_ISUID;
+    if (S_ISDIR( st.st_mode )) stored |= req->attributes & FILE_ATTRIBUTE_READONLY;
+    else mode &= ~S_ISGID;
+    if (!S_ISDIR( st.st_mode ) && (req->attributes & FILE_ATTRIBUTE_READONLY)) mode &= ~0222;
+    else mode |= 0600 | ((mode & 040) >> 1);
+
+    raised = sysrun_raise_for_current();
+    if ((owner = sysrun_owner_raise( &st )))
+    {
+        /* the attribute first: with the write bits gone nobody may set it */
+        len = snprintf( data, sizeof(data), "0x%x", stored );
+        ok = !((mode ^ st.st_mode) & 0200) || (mode & 0200) == 0 || !fchmod( unix_fd, mode );
+        if (ok && ((stored || req->force_xattr || st.st_nlink > 1) ? fsetxattr( unix_fd, name, data, len, 0 )
+                                                                    : fremovexattr( unix_fd, name )) &&
+            errno != ENODATA && errno != ENOTSUP && errno != EACCES)
+            ok = 0;
+        if (ok && (mode ^ st.st_mode) & 07777) ok = !fchmod( unix_fd, mode );
+        if (ok && (req->atime || req->mtime)) ok = !futimens( unix_fd, times );
+        if (!ok) file_set_error();
+        sysrun_owner_drop( owner );
+    }
+    else set_error( STATUS_ACCESS_DENIED );
+    sysrun_drop( raised );
+    release_object( fd );
+#else
+    set_error( STATUS_ACCESS_DENIED );
+#endif
+}
+
 /* fchmod for a DACL change: an elevated caller's change runs with the system group, so that the kernel keeps the
  * setgid bit of a machine-root directory (it clears it for a caller outside the file's group) */
 int sysrun_fchmod( int fd, mode_t mode )
 {
     char name[32];
     const char *path = path_fd_name( fd, name );
-    int raised = sysrun_raise_for_current(), ret = path ? chmod( path, mode ) : fchmod( fd, mode );
+    struct stat st = { 0 };
+    int raised = sysrun_raise_for_current(), owner = raised && !fstat( fd, &st ) && sysrun_owner_raise( &st ), ret;
 
+    if (raised) mode &= ~(S_ISUID | (S_ISDIR( st.st_mode ) ? 0 : S_ISGID));  /* no program ever makes such a file here */
+    ret = path ? chmod( path, mode ) : fchmod( fd, mode );
+    sysrun_owner_drop( owner );
     if (ret == -1 && path && errno == ENOENT) errno = EACCES;  /* no /proc: never the file's own name instead */
     sysrun_drop( raised );
     return ret;

@@ -288,6 +288,7 @@ static void free_package_structures( MSIPACKAGE *package )
         MSIBINARY *binary = LIST_ENTRY( item, MSIBINARY, entry );
 
         list_remove( &binary->entry );
+        if (binary->guard) CloseHandle( binary->guard );
         if (!DeleteFileW( binary->tmpfile ))
             ERR( "failed to delete %s (%lu)\n", debugstr_w(binary->tmpfile), GetLastError() );
         free( binary->source );
@@ -341,6 +342,7 @@ static void MSI_FreePackage( MSIOBJECTHDR *arg)
     free_package_structures(package);
     CloseHandle( package->log_file );
 
+    msi_syshost_stop( package );
     if (package->rpc_server_started)
         RpcServerUnregisterIf(s_IWineMsiRemote_v0_0_s_ifspec, NULL, FALSE);
     if (package->custom_server_32_process)
@@ -1444,8 +1446,9 @@ BOOL msi_is_frozen_file_path( const WCHAR *file )
     return !wcsicmp( full_src, full_want );
 }
 
-/* a package in the Installer cache (%windir%\Installer), which only administrators can write: the cached package of an
- * installed product, which /i {product-code} PATCH=... opens */
+/* a package in the Installer cache (%windir%\Installer): the cached package of an installed product, which /i
+ * {product-code} PATCH=... opens. Only administrators can add or change files there: what an elevated install makes in the
+ * folder belongs to the account that stands for Administrators (BXSRV-25), so msi_copy_is_frozen_file trusts it */
 static BOOL is_cached_package( const WCHAR *file )
 {
     WCHAR dir[MAX_PATH], full[MAX_PATH];
@@ -1516,7 +1519,7 @@ UINT MSI_OpenPackageW(LPCWSTR szPackage, DWORD dwOptions, MSIPACKAGE **pPackage)
     LPCWSTR file = szPackage;
     DWORD index = 0;
     MSISUMMARYINFO *si;
-    BOOL delete_on_close = FALSE;
+    BOOL delete_on_close = FALSE, recached = FALSE;
     WCHAR *info_template, *productname, *product_code;
     MSIINSTALLCONTEXT context;
 
@@ -1619,6 +1622,7 @@ UINT MSI_OpenPackageW(LPCWSTR szPackage, DWORD dwOptions, MSIPACKAGE **pPackage)
                 msiobj_release( &db->hdr );
                 return r;
             }
+            recached = TRUE;
         }
         else
             package_code = msi_get_package_code( db );
@@ -1629,6 +1633,15 @@ UINT MSI_OpenPackageW(LPCWSTR szPackage, DWORD dwOptions, MSIPACKAGE **pPackage)
         {
             free( package_code );
             return r;
+        }
+        /* The copy is a file of the user's uid, which a program of the user that is not elevated may write while nobody
+         * has it open. The database keeps it open without sharing that from here on, so what counts is that it is the
+         * frozen file now, not only before (BXSRV-24) */
+        if ((delete_on_close || recached) && !msi_copy_is_frozen_file( file, localfile ))
+        {
+            msiobj_release( &db->hdr );
+            DeleteFileW( localfile );
+            return ERROR_FILE_CORRUPT;
         }
 
         if (package_code)
@@ -2629,6 +2642,14 @@ UINT __cdecl s_remote_GetProperty(MSIHANDLE hinst, LPCWSTR property, LPWSTR *val
     UINT r;
 
     *size = 0;
+    /* WineExplorer: a SYSTEM custom action (syshost.c) gets what a deferred action gets */
+    if (msi_handle_is_restricted(hinst) && wcscmp(property, L"CustomActionData") &&
+            wcscmp(property, L"ProductCode") && wcscmp(property, L"UserSID"))
+    {
+        if (!(*value = midl_user_allocate(sizeof(WCHAR)))) return ERROR_OUTOFMEMORY;
+        (*value)[0] = 0;
+        return ERROR_SUCCESS;
+    }
     r = MsiGetPropertyW(hinst, property, empty, size);
     if (r == ERROR_MORE_DATA)
     {
@@ -2712,6 +2733,11 @@ UINT __cdecl s_remote_GetSourcePath(MSIHANDLE hinst, LPCWSTR folder, LPWSTR *val
 
 BOOL __cdecl s_remote_GetMode(MSIHANDLE hinst, MSIRUNMODE mode)
 {
+    /* WineExplorer: a SYSTEM custom action (syshost.c) is a deferred one: only these modes are answered, as Windows
+     * answers a deferred action */
+    if (msi_handle_is_restricted(hinst) && mode != MSIRUNMODE_SCHEDULED && mode != MSIRUNMODE_ROLLBACK &&
+            mode != MSIRUNMODE_COMMIT)
+        return FALSE;
     return MsiGetMode(hinst, mode);
 }
 
@@ -2762,6 +2788,8 @@ UINT __cdecl s_remote_FormatRecord(MSIHANDLE hinst, struct wire_record *remote_r
     if ((r = unmarshal_record(remote_rec, &rec)))
         return r;
 
+    /* WineExplorer: a SYSTEM custom action's record is formatted without the package's properties (syshost.c) */
+    if (msi_handle_is_restricted(hinst)) hinst = 0;
     r = MsiFormatRecordW(hinst, rec, empty, &size);
     if (r == ERROR_MORE_DATA)
     {

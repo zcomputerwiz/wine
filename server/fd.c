@@ -1063,7 +1063,8 @@ static void unlink_closed_fd( struct inode *inode, struct closed_fd *fd )
     int raised = fd->sysrun ? sysrun_raise() : 0;  /* only a file that a system group client opened */
     if (!stat( fd->unix_name, &st ) && st.st_dev == inode->device->dev && st.st_ino == inode->ino)
     {
-        if (S_ISDIR(st.st_mode)) rmdir( fd->unix_name );
+        if (raised) sysrun_remove_raised( fd->unix_name, S_ISDIR(st.st_mode) );
+        else if (S_ISDIR(st.st_mode)) rmdir( fd->unix_name );
         else unlink( fd->unix_name );
     }
     sysrun_drop( raised );
@@ -1954,7 +1955,7 @@ static int open_new_locked_dir( const char *name, mode_t mode )
     {
         /* bits nobody asked for: a file system without Unix modes (FAT, a Windows drive), where the directory can be opened */
         if (st.st_mode & 0777 & ~(mode | S_IRUSR)) return fd;
-        if (st.st_uid != getuid())  /* not the one just made: left alone */
+        if (st.st_uid != getuid() && !sysrun_owns_for_current( &st ))  /* not the one just made: left alone */
         {
             close( fd );
             errno = EACCES;
@@ -2038,7 +2039,7 @@ static int open_for_owner( const char *name, unsigned int access, unsigned int d
     if (disposition != FILE_OPEN && disposition != FILE_OPEN_IF) goto failed;
     if (!access || (named & ~(READ_CONTROL | WRITE_DAC))) goto failed;
     if ((fd = sysrun_open( name, O_PATH, 0 )) == -1) goto failed;
-    if (fstat( fd, &st ) || st.st_uid != getuid() || (!S_ISREG( st.st_mode ) && !S_ISDIR( st.st_mode ))) goto close;
+    if (fstat( fd, &st ) || (st.st_uid != getuid() && !sysrun_owns_for_current( &st )) || (!S_ISREG( st.st_mode ) && !S_ISDIR( st.st_mode ))) goto close;
     if (!path_fd_is_safe( fd, &st )) goto close;  /* the descriptor could be neither read nor set later */
 
     rights = file_owner_rights( fd, &st );
@@ -2702,6 +2703,7 @@ static void set_reparse_point( struct fd *fd, struct async *async )
     char *reparse_name;
     struct stat st;
     size_t len;
+    int raised, owner, ret;
 
     if (!fd->unix_name)
     {
@@ -2721,11 +2723,13 @@ static void set_reparse_point( struct fd *fd, struct async *async )
         return;
     }
 
-    if (xattr_fset( fd->unix_fd, XATTR_REPARSE, get_req_data(), get_req_data_size() ) < 0)
-    {
-        file_set_error();
-        return;
-    }
+    /* WineExplorer BXSRV-25: for an extended attribute the kernel asks for write access to the file, not to the descriptor */
+    raised = sysrun_raise_for_current();
+    owner = sysrun_owner_raise( &st );
+    if ((ret = xattr_fset( fd->unix_fd, XATTR_REPARSE, get_req_data(), get_req_data_size() )) < 0) file_set_error();
+    sysrun_owner_drop( owner );
+    sysrun_drop( raised );
+    if (ret < 0) return;
 
     len = strlen( fd->unix_name );
     if (fd->unix_name[len - 1] != '?')
@@ -2794,7 +2798,9 @@ static void get_reparse_point( struct fd *fd, struct async *async )
 static void delete_reparse_point( struct fd *fd, struct async *async )
 {
     const REPARSE_DATA_BUFFER *data = get_req_data();
+    int raised, owner;
     char *base_name;
+    struct stat st;
     size_t len;
 
     if (!fd->unix_name)
@@ -2843,7 +2849,11 @@ static void delete_reparse_point( struct fd *fd, struct async *async )
     free( fd->unix_name );
     fd->closed->unix_name = fd->unix_name = base_name;
 
+    raised = sysrun_raise_for_current();
+    owner = !fstat( fd->unix_fd, &st ) && sysrun_owner_raise( &st );
     xattr_fremove( fd->unix_fd, XATTR_REPARSE );
+    sysrun_owner_drop( owner );
+    sysrun_drop( raised );
 }
 
 /* default get_file_info() routine */
@@ -3236,6 +3246,8 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
     {
         if (sysrun_link( fd->unix_name, name ))
             file_set_error();
+        else if (!fstat( fd->unix_fd, &st ))
+            sysrun_log_user_file( &st, name, 1 );
         free( name );
         return;
     }
@@ -3246,6 +3258,8 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
         goto failed;
     }
 
+    if (!fstat( fd->unix_fd, &st )) sysrun_log_user_file( &st, name, 0 );
+
     if (is_file_executable( fd->unix_name ) != is_file_executable( name ) && !fstat( fd->unix_fd, &st ))
     {
         if (is_file_executable( name ))
@@ -3253,7 +3267,7 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
             st.st_mode |= (st.st_mode & 0444) >> 2;
         else
             st.st_mode &= ~0111;
-        fchmod( fd->unix_fd, st.st_mode );
+        sysrun_fchmod( fd->unix_fd, st.st_mode );
     }
 
     free( fd->nt_name );

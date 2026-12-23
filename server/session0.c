@@ -75,6 +75,7 @@
 #include "session0_x.h"
 #include "wex_e1lab.h"
 #include "wine/wex_session0.h"
+#include "wine/wex_sysrun_conf.h"
 #include "wine/wex_sysrun_peer.h"
 
 #define SESSION0_CONF "/etc/wineexplorer/sysrun.conf"
@@ -1496,10 +1497,21 @@ uid_t session0_hive_owner(void)
 static int peer_trusted( int client, const struct ucred *cred )
 {
     struct wex_sysrun_peer_rule rule;
+    struct wex_sysrun_conf conf;
 
     if (session0_dev) return cred->uid == getuid();
     if (cred->uid == getuid()) return 0;
+    wex_sysrun_conf_load( SYSRUN_CONF, &conf );
     rule.uid = cred->uid;
+    rule.admins_uid = wex_sysrun_conf_admins_uid( &conf );
+    if (rule.admins_uid == (uid_t)-1)
+    {
+        static int said;  /* once: every server would be refused, and tries again each second */
+
+        if (!said) fprintf( stderr, "wineserver: session 0: admins_user in %s names no account of /etc/passwd; "
+                            "no user's server is accepted\n", SYSRUN_CONF );
+        said = 1;
+    }
     rule.real_gid = (gid_t)-1;
     rule.sys_gid = peer_group;
     rule.server_name = 1;

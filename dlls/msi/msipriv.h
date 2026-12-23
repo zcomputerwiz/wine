@@ -217,6 +217,7 @@ typedef struct tagMSIBINARY
     struct list entry;
     WCHAR *source;
     WCHAR *tmpfile;
+    HANDLE guard;    /* WineExplorer: holds an elevated install's file against changes until the end, or NULL */
 } MSIBINARY;
 
 typedef struct _column_info
@@ -450,6 +451,8 @@ typedef struct tagMSIPACKAGE
     HANDLE custom_server_64_process;
     HANDLE custom_server_32_pipe;
     HANDLE custom_server_64_pipe;
+    struct msi_syshost *syshost[4];  /* WineExplorer: the SYSTEM hosts, 32 and 64 bit (syshost.c); [2] and [3]: the
+                                        dead ones that a rollback replaced, kept until the end */
 
     LPWSTR PackagePath;
     LPWSTR ProductCode;
@@ -479,6 +482,7 @@ typedef struct tagMSIPACKAGE
     unsigned char need_reboot_now : 1;
     unsigned char need_rollback : 1;
     unsigned char rpc_server_started : 1;
+    unsigned char syshost_unavailable : 1;  /* WineExplorer: no session 0 service; SYSTEM actions run as the user */
 } MSIPACKAGE;
 
 typedef struct tagMSIPREVIEW
@@ -637,6 +641,7 @@ typedef struct tagMSIFILEPATCH
     INT PatchSize;
     INT Attributes;
     BOOL extracted;
+    BOOL failed;     /* WineExplorer: no file to extract it to */
     UINT disk_id;
     WCHAR *path;
 } MSIFILEPATCH;
@@ -781,6 +786,8 @@ extern LONG WINAPI rpc_filter(EXCEPTION_POINTERS *eptr);
 extern void *msihandle2msiinfo(MSIHANDLE handle, UINT type);
 extern MSIHANDLE alloc_msihandle( MSIOBJECTHDR * );
 extern MSIHANDLE alloc_msi_remote_handle(MSIHANDLE remote);
+extern MSIHANDLE alloc_msihandle_restricted( MSIOBJECTHDR * );
+extern BOOL msi_handle_is_restricted( MSIHANDLE );
 extern void *alloc_msiobject(UINT type, UINT size, msihandledestructor destroy );
 extern void msiobj_addref(MSIOBJECTHDR *);
 extern int msiobj_release(MSIOBJECTHDR *);
@@ -1026,6 +1033,16 @@ extern UINT ACTION_PerformAction(MSIPACKAGE *package, const WCHAR *action);
 extern void ACTION_FinishCustomActions( const MSIPACKAGE* package);
 extern UINT ACTION_CustomAction(MSIPACKAGE *package, const WCHAR *action);
 extern void custom_stop_server(HANDLE process, HANDLE pipe);
+/* WineExplorer: deferred custom actions without impersonation as SYSTEM in session 0 (syshost.c) */
+extern UINT custom_call_dll_function(const WCHAR *endpoint, const GUID *guid, const WCHAR *dll);
+extern BOOL custom_action_runs_in_syshost(const GUID *guid);
+extern BOOL msi_syshost_wanted(MSIPACKAGE *package, UINT type);
+extern UINT msi_syshost_connect(MSIPACKAGE *package, DWORD arch);
+struct msi_syshost_run;
+extern UINT msi_syshost_start(MSIPACKAGE *package, DWORD arch, UINT kind, const GUID *guid, const WCHAR *action,
+                              IStream *binary, const WCHAR *entry, BOOL async, struct msi_syshost_run **run);
+extern UINT msi_syshost_wait(struct msi_syshost_run *run, UINT *code);
+extern void msi_syshost_stop(MSIPACKAGE *package);
 extern BOOL msi_elevation_helper_unset(void);
 extern BOOL msi_package_file_is_machine(const WCHAR *path, const WCHAR *props);
 extern BOOL msi_install_through_broker(const WCHAR *package, const WCHAR *props, DWORD ui_level, UINT *result);
@@ -1073,6 +1090,8 @@ extern MSIFEATURE *msi_get_loaded_feature(MSIPACKAGE *package, const WCHAR *Feat
 extern MSIFILE *msi_get_loaded_file(MSIPACKAGE *package, const WCHAR *file);
 extern MSIFOLDER *msi_get_loaded_folder(MSIPACKAGE *package, const WCHAR *dir);
 extern WCHAR *msi_create_temp_file(MSIDATABASE *db) __WINE_DEALLOC(free) __WINE_MALLOC;
+extern BOOL msi_install_is_elevated(void);
+extern WCHAR *msi_create_program_file(MSIPACKAGE *package) __WINE_DEALLOC(free) __WINE_MALLOC;
 extern void msi_free_action_script(MSIPACKAGE *package, UINT script);
 extern WCHAR *msi_build_icon_path(MSIPACKAGE *, const WCHAR *) __WINE_DEALLOC(free) __WINE_MALLOC;
 extern WCHAR * WINAPIV msi_build_directory_name(DWORD , ...) __WINE_DEALLOC(free) __WINE_MALLOC;
