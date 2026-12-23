@@ -818,6 +818,10 @@ static BOOL xrandr14_get_gpus( struct x11drv_gpu **new_gpus, int *count, BOOL ge
     BOOL ret = FALSE;
     INT i, j;
 
+    /* The devices are listed anew. Only the desktop's process hears of the host's changes, any other one would pass on the
+     * modes from before the change. */
+    if (get_properties) xrandr14_invalidate_current_mode_cache();
+
     screen_resources = xrandr_get_screen_resources();
     if (!screen_resources)
         goto done;

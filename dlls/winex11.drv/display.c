@@ -390,11 +390,24 @@ UINT X11DRV_UpdateDisplayDevices( const struct gdi_device_manager *device_manage
     struct x11drv_adapter *adapters;
     struct gdi_monitor *monitors;
     struct x11drv_gpu *gpus;
-    INT gpu, adapter, monitor;
+    INT gpu, adapter, monitor, active = 0;
     struct x11drv_mode *modes;
     UINT mode_count;
 
     TRACE( "via %s\n", debugstr_a(host_handler.name) );
+
+    /* a desktop with the host's monitors has to know at the first source whether there are several */
+    if (host_handler.get_gpus( &gpus, &gpu_count, FALSE ))
+    {
+        for (gpu = 0; gpu < gpu_count; gpu++)
+        {
+            if (!host_handler.get_adapters( gpus[gpu].id, &adapters, &adapter_count )) continue;
+            for (adapter = 0; adapter < adapter_count; adapter++)
+                if (adapters[adapter].state_flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) active++;
+            host_handler.free_adapters( adapters );
+        }
+        host_handler.free_gpus( gpus, gpu_count );
+    }
 
     /* Initialize GPUs */
     if (!host_handler.get_gpus( &gpus, &gpu_count, TRUE )) return STATUS_UNSUCCESSFUL;
@@ -418,7 +431,7 @@ UINT X11DRV_UpdateDisplayDevices( const struct gdi_device_manager *device_manage
             UINT dpi = NtUserGetSystemDpiForProcess( NULL );
 
             sprintf( buffer, "%04lx", adapters[adapter].id );
-            device_manager->add_source( buffer, adapters[adapter].state_flags, dpi, param );
+            device_manager->add_source( buffer, adapters[adapter].state_flags | (active > 1 ? WINE_DISPLAY_DEVICE_MULTIPLE : 0), dpi, param );
 
             if (!host_handler.get_monitors( adapters[adapter].id, &monitors, &monitor_count )) break;
             TRACE("adapter: %#lx, monitor count: %d\n", adapters[adapter].id, monitor_count);

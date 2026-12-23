@@ -357,6 +357,9 @@ struct gdi_monitor
     BOOL hdr_enabled;
 };
 
+/* add_source: the host has several active monitors (a private bit beside the DISPLAY_DEVICE_* state flags) */
+#define WINE_DISPLAY_DEVICE_MULTIPLE 0x40000000
+
 struct gdi_device_manager
 {
     void (*add_gpu)( const char *name, const struct pci_id *pci_id, const GUID *vulkan_uuid, void *param );

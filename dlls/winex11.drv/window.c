@@ -1432,8 +1432,10 @@ static void window_set_config( struct x11drv_win_data *data, RECT rect, BOOL abo
 {
     const RECT *old_rect = &data->pending_state.rect;
     BOOL old_above = data->pending_state.above;
+    POINT origin = virtual_screen_to_root( 0, 0 );
     XWindowChanges changes;
     RECT *new_rect = &rect;
+    BOOL origin_moved;
     UINT mask = 0;
 
     /* only the size is allowed to change for the desktop window or systray docked windows */
@@ -1446,7 +1448,13 @@ static void window_set_config( struct x11drv_win_data *data, RECT rect, BOOL abo
     data->desired_state.above = above;
     if (data->state_locks) return; /* win32 state is being updated, delay the change */
     if (!data->whole_window) return; /* no window, nothing to update */
-    if (EqualRect( old_rect, new_rect ) && (old_above || !above || data->managed)) return; /* rects are the same, no need to be raised, nothing to update */
+
+    /* A monitor came or went to the left of or above the primary one: the same place on the virtual screen is another one
+     * in the root window. Without a window manager (virtual desktop) nobody else moves the X window. */
+    origin_moved = is_virtual_desktop() && !data->embedded && data->whole_window != root_window &&
+                   (origin.x != data->origin.x || origin.y != data->origin.y);
+
+    if (!origin_moved && EqualRect( old_rect, new_rect ) && (old_above || !above || data->managed)) return; /* rects are the same, no need to be raised, nothing to update */
     if (window_needs_config_change_delay( data ))
     {
         TRACE( "window %p/%lx is updating _NET_WM_STATE/_MOTIF_WM_HINTS, delaying request\n", data->hwnd, data->whole_window );
@@ -1470,12 +1478,13 @@ static void window_set_config( struct x11drv_win_data *data, RECT rect, BOOL abo
         new_rect->bottom = new_rect->top + old_rect->bottom - old_rect->top;
     }
 
-    if (old_rect->left != new_rect->left || old_rect->top != new_rect->top)
+    if (origin_moved || old_rect->left != new_rect->left || old_rect->top != new_rect->top)
     {
         POINT pt = virtual_screen_to_root( new_rect->left, new_rect->top );
         changes.x = pt.x;
         changes.y = pt.y;
         mask |= CWX | CWY;
+        data->origin = origin;
     }
     else
     {
@@ -2558,6 +2567,7 @@ static void create_whole_window( struct x11drv_win_data *data )
     else if (cy > 65535) cy = 65535;
 
     pos = virtual_screen_to_root( data->rects.visible.left, data->rects.visible.top );
+    data->origin = virtual_screen_to_root( 0, 0 );
     if ((foreign = is_foreign_desktop())) X11DRV_expect_error( data->display, desktop_gone_error, NULL );
     data->whole_window = XCreateWindow( data->display, root_window, pos.x, pos.y,
                                         cx, cy, 0, data->vis.depth, InputOutput,
