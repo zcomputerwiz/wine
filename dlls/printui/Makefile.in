@@ -1,5 +1,5 @@
 MODULE    = printui.dll
-IMPORTS   = shell32
+IMPORTS   = shell32 winspool user32 gdi32 comctl32
 
 EXTRADLLFLAGS = -Wb,--prefer-native
 
@@ -7,4 +7,7 @@ VER_FILEDESCRIPTION_STR = "User Interface for Printing"
 VER_PRODUCTVERSION      = 5,1,2600,2180
 
 SOURCES = \
-	printui.c
+	printui.c \
+	printui.rc \
+	queue.c \
+	wizard.c

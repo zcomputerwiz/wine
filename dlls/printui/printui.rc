@@ -1,0 +1,126 @@
+/*
+ * Resources for the Printer User Interface Dialogs
+ *
+ * Copyright 2026 WineExplorer contributors
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+ */
+
+#include <windef.h>
+#include <winuser.h>
+#include "printui_private.h"
+
+#pragma makedep po
+
+LANGUAGE LANG_ENGLISH, SUBLANG_DEFAULT
+
+IDM_QUEUE_MENU MENU
+{
+    POPUP "&Printer"
+    {
+        MENUITEM "Set As &Default Printer", IDM_Q_SET_DEFAULT
+        MENUITEM "Printing Pre&ferences...", IDM_Q_PREFERENCES
+        MENUITEM SEPARATOR
+        MENUITEM "Pa&use Printing", IDM_Q_PAUSE_PRINTER
+        MENUITEM "Cancel &All Documents", IDM_Q_CANCEL_ALL
+        MENUITEM SEPARATOR
+        MENUITEM "&Refresh\tF5", IDM_Q_REFRESH
+        MENUITEM "P&roperties", IDM_Q_PROPERTIES
+        MENUITEM SEPARATOR
+        MENUITEM "&Close", IDM_Q_CLOSE
+    }
+    POPUP "&Document"
+    {
+        MENUITEM "&Pause", IDM_Q_DOC_PAUSE
+        MENUITEM "&Resume", IDM_Q_DOC_RESUME
+        MENUITEM "R&estart", IDM_Q_DOC_RESTART
+        MENUITEM SEPARATOR
+        MENUITEM "&Cancel", IDM_Q_DOC_CANCEL
+    }
+}
+
+STRINGTABLE
+{
+    IDS_Q_TITLE_PAUSED       "%ls - Paused"
+    IDS_Q_COL_DOCUMENT       "Document Name"
+    IDS_Q_COL_STATUS         "Status"
+    IDS_Q_COL_OWNER          "Owner"
+    IDS_Q_COL_PAGES          "Pages"
+    IDS_Q_COL_SIZE           "Size"
+    IDS_Q_COL_SUBMITTED      "Submitted"
+    IDS_Q_STATUS_FMT         "%u document(s) in queue - %ls"
+    IDS_Q_READY              "Ready"
+    IDS_Q_PAUSED             "Paused"
+    IDS_Q_PRINTING           "Printing"
+    IDS_Q_ERROR              "Error"
+    IDS_Q_CANCEL_ALL_CONFIRM "Are you sure you want to cancel all documents for '%ls'?"
+    IDS_Q_ADMIN_NEEDED       "Administrator privileges or membership in the lpadmin group are required."
+    IDS_Q_OP_FAILED          "The operation could not be completed."
+    IDS_Q_SIZE_KB_FMT        "%lu KB"
+    IDS_Q_SIZE_BYTES_FMT     "%lu bytes"
+    IDS_Q_PAGES_FMT          "%lu"
+    IDS_Q_OPEN_FAILED        "Could not open printer '%ls'."
+
+    IDS_WIZ_TITLE            "Add Printer Wizard"
+    IDS_WIZ_DISC_TITLE       "Select a Printer"
+    IDS_WIZ_DISC_SUBTITLE    "Choose a discovered printer or enter a printer address manually."
+    IDS_WIZ_DET_TITLE        "Printer Address and Name"
+    IDS_WIZ_DET_SUBTITLE     "Confirm the connection address and enter a name for the printer queue."
+    IDS_WIZ_COL_NAME         "Name"
+    IDS_WIZ_COL_MODEL        "Model"
+    IDS_WIZ_COL_URI          "Address"
+    IDS_WIZ_SEARCHING        "Searching for printers..."
+    IDS_WIZ_FOUND_FMT        "Found %u printer(s)."
+    IDS_WIZ_NONE_FOUND       "No printers were discovered automatically. You can enter a printer address manually."
+    IDS_WIZ_NO_CUPS          "CUPS is not available on this system. Install CUPS to add printers."
+    IDS_WIZ_URI_HINT_BASE    "Examples: ipp://host/ipp/print, socket://host:9100, lpd://host/queue (driverless IPP Everywhere)"
+    IDS_WIZ_URI_HINT_SMB     "Examples: ipp://host/ipp/print, socket://host:9100, lpd://host/queue, smb://server/share"
+    IDS_WIZ_SELECT_PRINTER   "Please select a discovered printer or choose to enter a printer address."
+    IDS_WIZ_BAD_URI          "Please enter a valid printer address starting with ipp://, ipps://, socket://, lpd://, usb://, or smb:// with no spaces or control characters."
+    IDS_WIZ_BAD_NAME         "Please enter a valid queue name without spaces, control characters, '/', '\\', '#', ',', ':', '?', '@', or ';'."
+    IDS_WIZ_ADMIN_NEEDED     "Adding a printer requires administrator privileges or membership in the lpadmin group."
+    IDS_WIZ_ADD_FAILED       "Could not add the printer."
+    IDS_WIZ_ADDED_FMT        "Printer '%ls' was added successfully."
+    IDS_WIZ_TEST_DOC         "Test Page"
+    IDS_WIZ_TEST_FAILED      "The printer was added, but printing a test page failed (error %lu)."
+}
+
+IDD_WIZ_DISCOVER DIALOG 0, 0, 317, 143
+STYLE DS_SHELLFONT | WS_CHILD | WS_CAPTION
+FONT 8, "MS Shell Dlg"
+BEGIN
+    AUTORADIOBUTTON "&Select a discovered network or USB printer:", IDC_WIZ_RADIO_DISCOVER, 7, 7, 230, 10, WS_GROUP | WS_TABSTOP
+    PUSHBUTTON "&Refresh", IDC_WIZ_REFRESH, 250, 5, 60, 14
+    CONTROL "", IDC_WIZ_LIST, "SysListView32", LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_BORDER | WS_TABSTOP, 7, 22, 303, 82
+    LTEXT "", IDC_WIZ_STATUS, 7, 108, 303, 12
+    AUTORADIOBUTTON "&Enter a printer address manually (IPP, Socket, LPD, or SMB)", IDC_WIZ_RADIO_URI, 7, 125, 303, 10, WS_TABSTOP
+END
+
+IDD_WIZ_DETAILS DIALOG 0, 0, 317, 143
+STYLE DS_SHELLFONT | WS_CHILD | WS_CAPTION
+FONT 8, "MS Shell Dlg"
+BEGIN
+    LTEXT "&Address (URI):", -1, 7, 10, 68, 10
+    EDITTEXT IDC_WIZ_URI, 80, 8, 230, 13, ES_AUTOHSCROLL
+    LTEXT "", IDC_WIZ_URI_HINT, 80, 23, 230, 18
+    LTEXT "Queue &name:", -1, 7, 46, 68, 10
+    EDITTEXT IDC_WIZ_NAME, 80, 44, 230, 13, ES_AUTOHSCROLL
+    LTEXT "&Location:", -1, 7, 65, 68, 10
+    EDITTEXT IDC_WIZ_LOCATION, 80, 63, 230, 13, ES_AUTOHSCROLL
+    LTEXT "&Comment:", -1, 7, 84, 68, 10
+    EDITTEXT IDC_WIZ_COMMENT, 80, 82, 230, 13, ES_AUTOHSCROLL
+    AUTOCHECKBOX "Set as &default printer", IDC_WIZ_DEFAULT, 80, 104, 230, 10, WS_TABSTOP
+    AUTOCHECKBOX "Print a &test page", IDC_WIZ_TESTPAGE, 80, 120, 230, 10, WS_TABSTOP
+END

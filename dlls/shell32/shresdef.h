@@ -228,6 +228,27 @@
 #define IDS_FOLDER_OPTIONS_RESET_PROMPT     269
 #define IDS_FOLDER_OPTIONS_APPLY_PROMPT     270
 #define IDS_FOLDER_OPTIONS_WARNING          271
+#define IDS_PRINTER_ADD_NAME                272
+#define IDS_PRINTER_ADD_DESC                273
+#define IDS_PRINTER_STATUS_READY            274
+#define IDS_PRINTER_STATUS_PAUSED           275
+#define IDS_PRINTER_STATUS_PRINTING         276
+#define IDS_PRINTER_STATUS_ERROR            277
+#define IDS_PRINTER_STATUS_OFFLINE          278
+#define IDS_PRINTER_MENU_OPEN               279
+#define IDS_PRINTER_MENU_DEFAULT            280
+#define IDS_PRINTER_MENU_PREFS              281
+#define IDS_PRINTER_MENU_PAUSE              282
+#define IDS_PRINTER_MENU_RESUME             283
+#define IDS_PRINTER_MENU_CANCEL_ALL         284
+#define IDS_PRINTER_MENU_DELETE             285
+#define IDS_PRINTER_MENU_RENAME             286
+#define IDS_PRINTER_MENU_PROPS              287
+#define IDS_PRINTER_CONFIRM_DELETE          288
+#define IDS_PRINTER_CONFIRM_CANCEL          289
+#define IDS_PRINTER_ADMIN_NEEDED            290
+#define IDS_PRINTER_OP_FAILED               291
+#define IDS_PRINTER_STATUS_DEFAULT          292
 #define IDS_FOLDER_OPTIONS_INFOTIP          22924
 #define IDS_FOLDER_OPTIONS                  22985
 
