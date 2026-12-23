@@ -768,6 +768,12 @@ static WCHAR *control_multi_params( const WCHAR *cmd, WCHAR **name )
     return NULL;
 }
 
+/* "@2" names an applet by its number, "@Appearance" is a parameter for the applet (a page of Display Properties) */
+static BOOL is_applet_number(const WCHAR *str)
+{
+    return str[0] == '@' && ((str[1] >= '0' && str[1] <= '9') || str[1] == '-');
+}
+
 static	void	Control_DoLaunch(CPanel* panel, HWND hWnd, LPCWSTR wszCmd)
    /* forms to parse:
     *	foo.cpl,@sp,str
@@ -802,7 +808,7 @@ static	void	Control_DoLaunch(CPanel* panel, HWND hWnd, LPCWSTR wszCmd)
         if (!quoted && (ch == ' ' || ch == ',' || ch == '\0')) {
             *end = '\0';
             if (beg) {
-                if (*beg == '@') {
+                if (is_applet_number(beg)) {
                     sp = wcstol(beg + 1, NULL, 10);
                 } else if (*beg == '\0') {
                     sp = -1;
@@ -850,7 +856,7 @@ static	void	Control_DoLaunch(CPanel* panel, HWND hWnd, LPCWSTR wszCmd)
     }
 
     /* Now check if there had been a numerical value in the extra params */
-    if ((extraPmts) && (*extraPmts == '@') && (sp == -1)) {
+    if (extraPmts && is_applet_number(extraPmts) && (sp == -1)) {
         sp = wcstol(extraPmts + 1, NULL, 10);
     }
 
@@ -860,7 +866,7 @@ static	void	Control_DoLaunch(CPanel* panel, HWND hWnd, LPCWSTR wszCmd)
     if ((multiPmts = control_multi_params(wszCmd, &multiName))) {
         extraPmts = multiPmts;
         sp = -1;
-        if (multiName && *multiName == '@') sp = wcstol(multiName + 1, NULL, 10);
+        if (multiName && is_applet_number(multiName)) sp = wcstol(multiName + 1, NULL, 10);
         matchName = multiName ? multiName : L"";
     }
 
