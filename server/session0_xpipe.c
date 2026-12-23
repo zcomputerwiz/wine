@@ -104,7 +104,8 @@ static int image_gone( const char *image )
     return image[0] && lstat( image, &st ) == -1 && errno == ENOENT;
 }
 
-/* C1: a full set first drops the names of images that are gone; how many it dropped */
+/* C1: a full set first drops the names of images that are gone, and those that are no names of a service (COM's got in
+ * until BXSRV-35); how many it dropped */
 static unsigned int evict_gone(void)
 {
     WCHAR name[XP_NAME_MAX];
@@ -115,9 +116,10 @@ static unsigned int evict_gone(void)
     while (i < lrpc_names_count())
     {
         len = sizeof(name);
-        if (lrpc_names_at( i, name, &len, image, sizeof(image) ) && image_gone( image ))
+        if (lrpc_names_at( i, name, &len, image, sizeof(image) ) && (image_gone( image ) || !is_lrpc_pipe_name( name, len )))
         {
-            log_name( "its image is gone: it leaves the remembered set", name, len );
+            log_name( image_gone( image ) ? "its image is gone: it leaves the remembered set"
+                                          : "no name of a service: it leaves the remembered set", name, len );
             lrpc_names_remove( name, len );
             evicted++;
             continue;
