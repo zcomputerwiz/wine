@@ -71,6 +71,8 @@ interface ICompositionCapabilitiesStatics;
     interface ICompositionEasingFunctionStatics;
     interface ICompositionEffectBrush;
     interface ICompositionEffectFactory;
+    interface ICompositionEffectSourceParameter;
+    interface ICompositionEffectSourceParameterFactory;
     interface ICompositionGraphicsDevice;
     interface ICompositionGraphicsDevice2;
     interface ICompositionGraphicsDevice3;
@@ -136,6 +138,7 @@ runtimeclass CompositionCapabilities;
     runtimeclass CompositionEasingFunction;
     runtimeclass CompositionEffectBrush;
     runtimeclass CompositionEffectFactory;
+    runtimeclass CompositionEffectSourceParameter;
     runtimeclass CompositionGraphicsDevice;
     runtimeclass CompositionObject;
     runtimeclass CompositionPropertySet;
@@ -1105,6 +1108,38 @@ runtimeclass CompositionCapabilities;
     runtimeclass CompositionEffectFactory : Windows.UI.Composition.CompositionObject
     {
         [default] interface Windows.UI.Composition.ICompositionEffectFactory;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 2.0),
+        exclusiveto(Windows.UI.Composition.CompositionEffectSourceParameter),
+        uuid(858ab13a-3292-4e4e-b3bb-2b6c6544a6ee)
+    ]
+    interface ICompositionEffectSourceParameter : IInspectable
+    {
+        [propget] HRESULT Name([out, retval] HSTRING *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 2.0),
+        exclusiveto(Windows.UI.Composition.CompositionEffectSourceParameter),
+        uuid(b3d9f276-aba3-4724-acf3-d0397464db1c)
+    ]
+    interface ICompositionEffectSourceParameterFactory : IInspectable
+    {
+        HRESULT Create([in] HSTRING name, [out, retval] Windows.UI.Composition.CompositionEffectSourceParameter **value);
+    }
+
+    [
+        activatable(Windows.UI.Composition.ICompositionEffectSourceParameterFactory, Windows.Foundation.UniversalApiContract, 2.0),
+        contract(Windows.Foundation.UniversalApiContract, 2.0),
+        marshaling_behavior(agile),
+        threading(both)
+    ]
+    runtimeclass CompositionEffectSourceParameter
+    {
+        [default] interface Windows.UI.Composition.ICompositionEffectSourceParameter;
+        interface Windows.Graphics.Effects.IGraphicsEffectSource;
     }
 
     [
