@@ -915,9 +915,13 @@ static void wayland_configure_window(HWND hwnd)
         DWORD style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
         if (style & WS_THICKFRAME)
         {
+            MONITORINFO mi = {.cbSize = sizeof(mi)};
+            HMONITOR monitor = NtUserMonitorFromRect(&data->rects.window, MONITOR_DEFAULTTONEAREST);
             RECT work;
             NtUserAdjustWindowRect(&borders, WS_THICKFRAME | WS_BORDER, FALSE, 0, dpi);
-            NtUserSystemParametersInfo(SPI_GETWORKAREA, 0, &work, 0);
+            /* of the monitor the window is on, not of the primary one */
+            if (monitor && NtUserGetMonitorInfo(monitor, &mi)) work = mi.rcWork;
+            else NtUserSystemParametersInfo(SPI_GETWORKAREA, 0, &work, 0);
             rect.right += borders.right - borders.left;
             rect.bottom += borders.bottom - borders.top;
             OffsetRect(&rect, work.left + borders.left - rect.left, work.top + borders.top - rect.top);
