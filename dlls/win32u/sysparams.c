@@ -1058,6 +1058,7 @@ struct device_manager_ctx
     struct list vulkan_gpus;
     struct list opengl_gpus;
     BOOL has_primary;
+    BOOL host_monitors; /* a virtual desktop with the several monitors of the host */
     /* for the virtual desktop settings */
     BOOL is_primary;
     DEVMODEW primary;
@@ -1924,9 +1925,11 @@ static void add_source( const char *name, UINT state_flags, UINT dpi, void *para
     assert( !list_empty( &gpus ) );
     gpu = LIST_ENTRY( list_tail( &gpus ), struct gpu, entry );
 
-    /* in virtual desktop mode, report all physical sources as detached */
+    /* in virtual desktop mode, report all physical sources as detached, unless the desktop has the host's monitors */
     is_primary = !!(state_flags & DISPLAY_DEVICE_PRIMARY_DEVICE);
-    if (is_virtual_desktop()) state_flags &= ~(DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE);
+    if ((state_flags & WINE_DISPLAY_DEVICE_MULTIPLE) && is_host_monitors_desktop()) ctx->host_monitors = TRUE;
+    state_flags &= ~WINE_DISPLAY_DEVICE_MULTIPLE;
+    if (is_virtual_desktop() && !ctx->host_monitors) state_flags &= ~(DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE);
 
     if (!(source = calloc( 1, sizeof(*source) ))) return;
     source->refcount = 1;
@@ -2995,7 +2998,7 @@ static UINT update_display_devices( struct device_manager_ctx *ctx )
 
     if (!(status = user_driver->pUpdateDisplayDevices( &device_manager, ctx )))
     {
-        if (ctx->source_count && is_virtual_desktop()) return add_virtual_source( ctx );
+        if (ctx->source_count && is_virtual_desktop() && !ctx->host_monitors) return add_virtual_source( ctx );
         return status;
     }
 
@@ -4736,7 +4739,8 @@ static LONG apply_display_settings( struct source *target, const DEVMODEW *devmo
     place_all_displays( displays, primary_name );
 
     /* use the default implementation in virtual desktop mode */
-    if (is_virtual_desktop() || emulate_modeset) ret = DISP_CHANGE_SUCCESSFUL;
+    if ((is_virtual_desktop() && !(is_host_monitors_desktop() && list_count( &monitors ) > 1)) || emulate_modeset)
+        ret = DISP_CHANGE_SUCCESSFUL;
     else ret = user_driver->pChangeDisplaySettings( displays, primary_name, hwnd, flags, lparam );
 
     if (ret == DISP_CHANGE_SUCCESSFUL)

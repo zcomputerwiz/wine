@@ -348,6 +348,18 @@ BOOL is_virtual_desktop(void)
     return ret;
 }
 
+/* a virtual desktop that shows the monitors of the host when there are several (the session's desktop) */
+BOOL is_host_monitors_desktop(void)
+{
+    struct object_lock lock = OBJECT_LOCK_INIT;
+    const desktop_shm_t *desktop_shm;
+    UINT flags = 0, status;
+
+    while ((status = get_shared_desktop( &lock, &desktop_shm )) == STATUS_PENDING) flags = desktop_shm->flags;
+    if (status) return FALSE;
+    return (flags & DF_WINE_VIRTUAL_DESKTOP) && (flags & DF_WINE_HOST_MONITORS);
+}
+
 BOOL is_service_process(void)
 {
     static const WCHAR wine_service_station_name[] = {'_','_','w','i','n','e','s','e','r','v','i','c','e','_','w','i','n','s','t','a','t','i','o','n',0};

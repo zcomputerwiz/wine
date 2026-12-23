@@ -1097,7 +1097,7 @@ static const char *debugstr_devmodew( const DEVMODEW *devmode )
                              position );
 }
 
-static void initialize_display_settings( unsigned int width, unsigned int height )
+static void initialize_display_settings( unsigned int width, unsigned int height, BOOL host_monitors )
 {
     DISPLAY_DEVICEW device = {.cb = sizeof(DISPLAY_DEVICEW)};
     DWORD i = 0, flags = CDS_GLOBAL | CDS_UPDATEREGISTRY;
@@ -1120,7 +1120,7 @@ static void initialize_display_settings( unsigned int width, unsigned int height
             ERR( "Failed to initialize registry display settings for %s.\n", debugstr_w( device.DeviceName ) );
     }
 
-    if (!using_root)
+    if (!using_root && !(host_monitors && GetSystemMetrics( SM_CMONITORS ) > 1))
     {
         DEVMODEW devmode =
         {
@@ -1216,7 +1216,7 @@ void manage_desktop( WCHAR *arg )
     const WCHAR *name = NULL;
     BOOL enable_shell, enable_launchers, show_systray, no_tray_items, force_shell = FALSE;
     BOOL native_shell = !wcsnicmp(arg, L"/shell", 6) && (!arg[6] || is_whitespace(arg[6]));
-    BOOL plugin_started = FALSE;
+    BOOL plugin_started = FALSE, host_monitors = FALSE;
     HMODULE plugin = NULL;
     WEX_SHELL_START start = NULL;
     WEX_SHELL_STOP stop = NULL;
@@ -1240,6 +1240,15 @@ void manage_desktop( WCHAR *arg )
         force_shell = TRUE;
         cmdline += 6;
         while (*cmdline && is_whitespace(*cmdline)) cmdline++;
+        if (!*cmdline) cmdline = NULL;
+    }
+
+    /* after /shell: the desktop has the monitors of the host when there are several, not one of the given size */
+    if (force_shell && cmdline && !wcsncmp( cmdline, L"/monitors", 9 ) && (!cmdline[9] || is_whitespace( cmdline[9] )))
+    {
+        host_monitors = TRUE;
+        cmdline += 9;
+        while (*cmdline && is_whitespace( *cmdline )) cmdline++;
         if (!*cmdline) cmdline = NULL;
     }
 
@@ -1276,7 +1285,8 @@ void manage_desktop( WCHAR *arg )
         DEVMODEW devmode = {.dmPelsWidth = width, .dmPelsHeight = height};
         /* magic: desktop "root" means use the root window */
         if ((using_root = !wcsicmp( name, L"root" ))) desktop = CreateDesktopW( name, NULL, NULL, DF_WINE_ROOT_DESKTOP, DESKTOP_ALL_ACCESS, NULL );
-        else desktop = CreateDesktopW( name, NULL, &devmode, DF_WINE_VIRTUAL_DESKTOP, DESKTOP_ALL_ACCESS, NULL );
+        else desktop = CreateDesktopW( name, NULL, &devmode, DF_WINE_VIRTUAL_DESKTOP | (host_monitors ? DF_WINE_HOST_MONITORS : 0),
+                                       DESKTOP_ALL_ACCESS, NULL );
         if (!desktop)
         {
             ERR( "failed to create desktop %s error %ld\n", debugstr_w(name), GetLastError() );
@@ -1313,7 +1323,7 @@ void manage_desktop( WCHAR *arg )
         if (thread) CloseHandle( thread );
         SystemParametersInfoW( SPI_SETDESKWALLPAPER, 0, NULL, FALSE );
         ClipCursor( NULL );
-        if (!native_shell) initialize_display_settings( width, height );
+        if (!native_shell) initialize_display_settings( width, height, host_monitors );
         if (native_shell)
         {
             width = GetSystemMetrics(SM_CXSCREEN);
