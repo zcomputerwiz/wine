@@ -968,11 +968,8 @@ static HRESULT WINAPI IShellFolder_Printers_fnEnumObjects (IShellFolder2 *iface,
 
         LoadStringW(shell32_hInstance, IDS_PRINTER_ADD_NAME, add_name, ARRAY_SIZE(add_name));
         pidl = create_printer_pidl(TRUE, add_name);
-        if (pidl)
-        {
-            AddToEnumList(list, pidl);
-            SHFree(pidl);
-        }
+        /* the list keeps the item */
+        if (pidl && !AddToEnumList(list, pidl)) SHFree(pidl);
 
         if (api && api->pEnumPrintersW)
         {
@@ -988,11 +985,7 @@ static HRESULT WINAPI IShellFolder_Printers_fnEnumObjects (IShellFolder2 *iface,
                     {
                         if (!pi[i].pPrinterName || !pi[i].pPrinterName[0]) continue;
                         pidl = create_printer_pidl(FALSE, pi[i].pPrinterName);
-                        if (pidl)
-                        {
-                            AddToEnumList(list, pidl);
-                            SHFree(pidl);
-                        }
+                        if (pidl && !AddToEnumList(list, pidl)) SHFree(pidl);
                     }
                 }
                 free(pi);
