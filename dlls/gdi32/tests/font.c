@@ -8007,6 +8007,135 @@ static void test_add_font_path(void)
     SetCurrentDirectoryW( cwd );
 }
 
+static int measure_drawn_ink_width(HDC hdc, DWORD *bits, int width, int height, const char *str, int len)
+{
+    int x, y, min_x = width, max_x = -1;
+    RECT rc;
+    BOOL ret;
+
+    memset(bits, 0xff, width * height * sizeof(*bits));
+    SetTextColor(hdc, RGB(0, 0, 0));
+    SetBkMode(hdc, TRANSPARENT);
+    SetRect(&rc, 8, 4, width, height);
+    ret = ExtTextOutA(hdc, rc.left, rc.top, 0, NULL, str, len, NULL);
+    ok(ret, "ExtTextOutA failed\n");
+
+    for (y = 0; y < height; y++)
+    {
+        const DWORD *row = bits + y * width;
+        for (x = 0; x < width; x++)
+        {
+            if ((row[x] & 0x00ffffff) != 0x00ffffff)
+            {
+                if (x < min_x) min_x = x;
+                if (x > max_x) max_x = x;
+            }
+        }
+    }
+    return max_x >= min_x ? max_x - min_x + 1 : 0;
+}
+
+static void test_text_width_matches_drawn(void)
+{
+    static const int heights[] = { -11, -12, -20 };
+    static const DWORD qualities[] = { DEFAULT_QUALITY, NONANTIALIASED_QUALITY, CLEARTYPE_QUALITY };
+    static const char letters[] = "abcdn";
+    static const int dib_width = 256, dib_height = 48;
+    BITMAPINFO bmi;
+    DWORD *bits = NULL;
+    HBITMAP hbmp, old_hbmp;
+    HDC hdc;
+    unsigned int hi, qi, li;
+
+    if (!is_truetype_font_installed("Tahoma"))
+    {
+        skip("Tahoma is not installed\n");
+        return;
+    }
+
+    hdc = CreateCompatibleDC(0);
+    ok(hdc != NULL, "CreateCompatibleDC failed\n");
+
+    memset(&bmi, 0, sizeof(bmi));
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = dib_width;
+    bmi.bmiHeader.biHeight = -dib_height;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    hbmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+    ok(hbmp != NULL && bits != NULL, "CreateDIBSection failed\n");
+    old_hbmp = SelectObject(hdc, hbmp);
+
+    for (hi = 0; hi < ARRAY_SIZE(heights); hi++)
+    {
+        for (qi = 0; qi < ARRAY_SIZE(qualities); qi++)
+        {
+            LOGFONTA lf;
+            HFONT hfont, old_hfont;
+            char face[LF_FACESIZE];
+
+            memset(&lf, 0, sizeof(lf));
+            lf.lfHeight = heights[hi];
+            lf.lfQuality = qualities[qi];
+            lf.lfCharSet = ANSI_CHARSET;
+            strcpy(lf.lfFaceName, "Tahoma");
+
+            hfont = CreateFontIndirectA(&lf);
+            ok(hfont != NULL, "CreateFontIndirectA failed\n");
+            old_hfont = SelectObject(hdc, hfont);
+
+            face[0] = 0;
+            GetTextFaceA(hdc, sizeof(face), face);
+            if (lstrcmpiA(face, "Tahoma") != 0)
+            {
+                skip("expected Tahoma, got %s\n", face);
+                SelectObject(hdc, old_hfont);
+                DeleteObject(hfont);
+                continue;
+            }
+
+            for (li = 0; li < sizeof(letters) - 1; li++)
+            {
+                char run[11];
+                SIZE sz1, sz10;
+                int ink1, ink10, char_w = 0;
+                BOOL ret;
+
+                memset(run, letters[li], 10);
+                run[10] = 0;
+
+                ret = GetTextExtentPoint32A(hdc, run, 1, &sz1);
+                ok(ret, "GetTextExtentPoint32A failed\n");
+                ret = GetTextExtentPoint32A(hdc, run, 10, &sz10);
+                ok(ret, "GetTextExtentPoint32A failed\n");
+                ret = GetCharWidth32A(hdc, (unsigned char)letters[li], (unsigned char)letters[li], &char_w);
+                ok(ret, "GetCharWidth32A failed\n");
+                ok(sz1.cx == char_w && sz10.cx == char_w * 10,
+                   "height %d quality %lu '%c': extent %ld/%ld != char width %d\n",
+                   heights[hi], qualities[qi], letters[li], sz1.cx, sz10.cx, char_w);
+
+                ink1 = measure_drawn_ink_width(hdc, bits, dib_width, dib_height, run, 1);
+                ink10 = measure_drawn_ink_width(hdc, bits, dib_width, dib_height, run, 10);
+                ok(ink1 > 0 && ink10 > ink1,
+                   "height %d quality %lu '%c': unexpected ink widths %d/%d\n",
+                   heights[hi], qualities[qi], letters[li], ink1, ink10);
+                ok(ink10 - ink1 == sz10.cx - sz1.cx,
+                   "height %d quality %lu '%c': drawn advance %d != measured advance %ld\n",
+                   heights[hi], qualities[qi], letters[li], ink10 - ink1, sz10.cx - sz1.cx);
+            }
+
+            SelectObject(hdc, old_hfont);
+            DeleteObject(hfont);
+        }
+    }
+
+    SelectObject(hdc, old_hbmp);
+    DeleteObject(hbmp);
+    DeleteDC(hdc);
+}
+
 START_TEST(font)
 {
     static const char *test_names[] =
@@ -8088,6 +8217,7 @@ START_TEST(font)
     test_max_height();
     test_vertical_order();
     test_GetCharWidth32();
+    test_text_width_matches_drawn();
     test_fake_bold_font();
     test_bitmap_font_glyph_index();
     test_GetCharWidthI();

@@ -3103,9 +3103,9 @@ static UINT freetype_get_glyph_outline( struct gdi_font *font, UINT glyph, UINT 
     FT_Glyph_Metrics metrics;
     FT_Error err;
     FT_BBox bbox;
-    FT_Int load_flags = get_load_flags(format);
+    FT_Int load_flags;
     FT_Matrix transform_matrices[3], *matrices = NULL;
-    BOOL vertical_metrics;
+    BOOL vertical_metrics, metrics_only;
 
     TRACE("%p, %04x, %08x, %p, %08x, %p, %p\n", font, glyph, format, lpgm, buflen, buf, lpmat);
 
@@ -3113,6 +3113,9 @@ static UINT freetype_get_glyph_outline( struct gdi_font *font, UINT glyph, UINT 
           font->matrix.eM11, font->matrix.eM12,
           font->matrix.eM21, font->matrix.eM22);
 
+    metrics_only = !!(format & WINE_GGO_METRICS_ONLY);
+    format &= ~WINE_GGO_METRICS_ONLY;
+    load_flags = get_load_flags(format);
     format &= ~GGO_UNHINTED;
 
     matrices = get_transform_matrices( font, tategaki, lpmat, transform_matrices );
@@ -3166,6 +3169,8 @@ static UINT freetype_get_glyph_outline( struct gdi_font *font, UINT glyph, UINT 
 
     bbox = get_transformed_bbox( &metrics, matrices );
     compute_metrics( font, bbox, &metrics, tategaki, vertical_metrics, matrices, lpgm, abc );
+
+    if (metrics_only) return 1;
 
     switch (format)
     {

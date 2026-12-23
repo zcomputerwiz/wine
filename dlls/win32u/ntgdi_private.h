@@ -256,13 +256,22 @@ struct bitmap_font_size
     int  internal_leading;
 };
 
+enum glyph_metrics_mode
+{
+    GM_MODE_DEFAULT,
+    GM_MODE_MONO,
+    GM_MODE_LCD,
+    GM_MODE_LCD_V,
+    GM_MODE_COUNT
+};
+
 struct gdi_font
 {
     struct list            entry;
     struct list            unused_entry;
     DWORD                  refcount;
-    DWORD                  gm_size;
-    struct glyph_metrics **gm;
+    DWORD                  gm_size[GM_MODE_COUNT];
+    struct glyph_metrics **gm[GM_MODE_COUNT];
     OUTLINETEXTMETRICW     otm;
     KERNINGPAIR           *kern_pairs;
     int                    kern_count;
@@ -319,6 +328,8 @@ struct gdi_font
 #define ADDFONT_VERTICAL_FONT 0x10
 #define ADDFONT_EXTERNAL_FOUND 0x20
 #define ADDFONT_AA_FLAGS(flags) ((flags) << 16)
+
+#define WINE_GGO_METRICS_ONLY 0x200
 
 struct font_backend_funcs
 {

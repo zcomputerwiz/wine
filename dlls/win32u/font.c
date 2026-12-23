@@ -2430,7 +2430,7 @@ static struct gdi_font *alloc_gdi_font( const WCHAR *file, void *data_ptr, SIZE_
 
 static void free_gdi_font( struct gdi_font *font )
 {
-    DWORD i;
+    DWORD i, mode;
     struct gdi_font *child, *child_next;
 
     if (font->private) font_funcs->destroy_font( font );
@@ -2440,12 +2440,15 @@ static void free_gdi_font( struct gdi_font *font )
         list_remove( &child->entry );
         free_gdi_font( child );
     }
-    for (i = 0; i < font->gm_size; i++) free( font->gm[i] );
+    for (mode = 0; mode < GM_MODE_COUNT; mode++)
+    {
+        for (i = 0; i < font->gm_size[mode]; i++) free( font->gm[mode][i] );
+        free( font->gm[mode] );
+    }
     free( font->otm.otmpFamilyName );
     free( font->otm.otmpStyleName );
     free( font->otm.otmpFaceName );
     free( font->otm.otmpFullName );
-    free( font->gm );
     free( font->kern_pairs );
     free( font->gsub_table );
     free( font );
@@ -2486,16 +2489,55 @@ struct glyph_metrics
 
 #define GM_BLOCK_SIZE 128
 
-/* TODO: GGO format support */
-static BOOL get_gdi_font_glyph_metrics( struct gdi_font *font, UINT index, GLYPHMETRICS *gm, ABC *abc )
+static enum glyph_metrics_mode get_metrics_cache_mode( UINT format )
+{
+    switch (format & ~WINE_GGO_METRICS_ONLY)
+    {
+    case GGO_BITMAP:
+        return GM_MODE_MONO;
+    case WINE_GGO_HRGB_BITMAP:
+    case WINE_GGO_HBGR_BITMAP:
+        return GM_MODE_LCD;
+    case WINE_GGO_VRGB_BITMAP:
+    case WINE_GGO_VBGR_BITMAP:
+        return GM_MODE_LCD_V;
+    default:
+        return GM_MODE_DEFAULT;
+    }
+}
+
+static UINT get_metrics_format( PHYSDEV dev )
+{
+    DC *dc = get_physdev_dc( dev );
+
+    if (get_gdi_object_type( dc->hSelf ) == NTGDI_OBJ_ENHMETADC ||
+        get_gdi_object_type( dc->hSelf ) == NTGDI_OBJ_METADC ||
+        NtGdiGetDeviceCaps( dc->hSelf, TECHNOLOGY ) == DT_RASPRINTER)
+        return GGO_METRICS;
+
+    switch (dc->aa_flags)
+    {
+    case GGO_BITMAP:
+    case WINE_GGO_HRGB_BITMAP:
+    case WINE_GGO_HBGR_BITMAP:
+    case WINE_GGO_VRGB_BITMAP:
+    case WINE_GGO_VBGR_BITMAP:
+        return dc->aa_flags | WINE_GGO_METRICS_ONLY;
+    default:
+        return GGO_METRICS;
+    }
+}
+
+static BOOL get_gdi_font_glyph_metrics( struct gdi_font *font, enum glyph_metrics_mode mode,
+                                        UINT index, GLYPHMETRICS *gm, ABC *abc )
 {
     UINT block = index / GM_BLOCK_SIZE;
     UINT entry = index % GM_BLOCK_SIZE;
 
-    if (block < font->gm_size && font->gm[block] && font->gm[block][entry].init)
+    if (block < font->gm_size[mode] && font->gm[mode][block] && font->gm[mode][block][entry].init)
     {
-        *gm  = font->gm[block][entry].gm;
-        *abc = font->gm[block][entry].abc;
+        *gm  = font->gm[mode][block][entry].gm;
+        *abc = font->gm[mode][block][entry].abc;
 
         TRACE( "cached gm: %u, %u, %s, %d, %d abc: %d, %u, %d\n",
                gm->gmBlackBoxX, gm->gmBlackBoxY, wine_dbgstr_point( &gm->gmptGlyphOrigin ),
@@ -2506,29 +2548,29 @@ static BOOL get_gdi_font_glyph_metrics( struct gdi_font *font, UINT index, GLYPH
     return FALSE;
 }
 
-static void set_gdi_font_glyph_metrics( struct gdi_font *font, UINT index,
-                                        const GLYPHMETRICS *gm, const ABC *abc )
+static void set_gdi_font_glyph_metrics( struct gdi_font *font, enum glyph_metrics_mode mode,
+                                        UINT index, const GLYPHMETRICS *gm, const ABC *abc )
 {
     UINT block = index / GM_BLOCK_SIZE;
     UINT entry = index % GM_BLOCK_SIZE;
 
-    if (block >= font->gm_size)
+    if (block >= font->gm_size[mode])
     {
         struct glyph_metrics **ptr;
 
-        if (!(ptr = realloc( font->gm, (block + 1) * sizeof(*ptr) ))) return;
-        memset( ptr + font->gm_size, 0, (block + 1 - font->gm_size) * sizeof(*ptr) );
-        font->gm_size = block + 1;
-        font->gm = ptr;
+        if (!(ptr = realloc( font->gm[mode], (block + 1) * sizeof(*ptr) ))) return;
+        memset( ptr + font->gm_size[mode], 0, (block + 1 - font->gm_size[mode]) * sizeof(*ptr) );
+        font->gm_size[mode] = block + 1;
+        font->gm[mode] = ptr;
     }
-    if (!font->gm[block])
+    if (!font->gm[mode][block])
     {
-        font->gm[block] = calloc( sizeof(**font->gm), GM_BLOCK_SIZE );
-        if (!font->gm[block]) return;
+        font->gm[mode][block] = calloc( sizeof(**font->gm[mode]), GM_BLOCK_SIZE );
+        if (!font->gm[mode][block]) return;
     }
-    font->gm[block][entry].gm   = *gm;
-    font->gm[block][entry].abc  = *abc;
-    font->gm[block][entry].init = TRUE;
+    font->gm[mode][block][entry].gm   = *gm;
+    font->gm[mode][block][entry].abc  = *abc;
+    font->gm[mode][block][entry].init = TRUE;
 }
 
 
@@ -3764,7 +3806,8 @@ static DWORD get_glyph_outline( struct gdi_font *font, UINT glyph, UINT format,
     ABC abc;
     DWORD ret = 1;
     UINT index = glyph;
-    BOOL tategaki = (*get_gdi_font_name( font ) == '@');
+    BOOL cache_metrics, tategaki = (*get_gdi_font_name( font ) == '@');
+    enum glyph_metrics_mode mode;
 
     if (format & GGO_GLYPH_INDEX)
     {
@@ -3789,14 +3832,17 @@ static DWORD get_glyph_outline( struct gdi_font *font, UINT glyph, UINT format,
 
     if (mat && !memcmp( mat, &identity, sizeof(*mat) )) mat = NULL;
 
-    if (format == GGO_METRICS && !mat && get_gdi_font_glyph_metrics( font, index, &gm, &abc ))
+    cache_metrics = !mat && (format == GGO_METRICS || (format & WINE_GGO_METRICS_ONLY));
+    mode = cache_metrics ? get_metrics_cache_mode( format ) : GM_MODE_DEFAULT;
+
+    if (cache_metrics && get_gdi_font_glyph_metrics( font, mode, index, &gm, &abc ))
         goto done;
 
     ret = font_funcs->get_glyph_outline( font, index, format, &gm, &abc, buflen, buf, mat, tategaki );
     if (ret == GDI_ERROR) return ret;
 
-    if (format == GGO_METRICS && !mat)
-        set_gdi_font_glyph_metrics( font, index, &gm, &abc );
+    if (cache_metrics)
+        set_gdi_font_glyph_metrics( font, mode, index, &gm, &abc );
 
 done:
     if (gm_ret) *gm_ret = gm;
@@ -3827,7 +3873,7 @@ static BOOL font_FontIsLinked( PHYSDEV dev )
 static BOOL font_GetCharABCWidths( PHYSDEV dev, UINT first, UINT count, WCHAR *chars, ABC *buffer )
 {
     struct font_physdev *physdev = get_font_dev( dev );
-    UINT c, i;
+    UINT c, i, format;
 
     if (!physdev->font)
     {
@@ -3837,11 +3883,12 @@ static BOOL font_GetCharABCWidths( PHYSDEV dev, UINT first, UINT count, WCHAR *c
 
     TRACE( "%p, %u, %u, %p\n", physdev->font, first, count, buffer );
 
+    format = get_metrics_format( dev );
     pthread_mutex_lock( &font_lock );
     for (i = 0; i < count; i++)
     {
         c = chars ? chars[i] : first + i;
-        get_glyph_outline( physdev->font, c, GGO_METRICS, NULL, &buffer[i], 0, NULL, NULL );
+        get_glyph_outline( physdev->font, c, format, NULL, &buffer[i], 0, NULL, NULL );
     }
     pthread_mutex_unlock( &font_lock );
     return TRUE;
@@ -3854,7 +3901,7 @@ static BOOL font_GetCharABCWidths( PHYSDEV dev, UINT first, UINT count, WCHAR *c
 static BOOL font_GetCharABCWidthsI( PHYSDEV dev, UINT first, UINT count, WORD *gi, ABC *buffer )
 {
     struct font_physdev *physdev = get_font_dev( dev );
-    UINT c;
+    UINT c, format;
 
     if (!physdev->font)
     {
@@ -3864,9 +3911,10 @@ static BOOL font_GetCharABCWidthsI( PHYSDEV dev, UINT first, UINT count, WORD *g
 
     TRACE( "%p, %u, %u, %p\n", physdev->font, first, count, buffer );
 
+    format = get_metrics_format( dev ) | GGO_GLYPH_INDEX;
     pthread_mutex_lock( &font_lock );
     for (c = 0; c < count; c++, buffer++)
-        get_glyph_outline( physdev->font, gi ? gi[c] : first + c, GGO_METRICS | GGO_GLYPH_INDEX,
+        get_glyph_outline( physdev->font, gi ? gi[c] : first + c, format,
                            NULL, buffer, 0, NULL, NULL );
     pthread_mutex_unlock( &font_lock );
     return TRUE;
@@ -3879,7 +3927,7 @@ static BOOL font_GetCharABCWidthsI( PHYSDEV dev, UINT first, UINT count, WORD *g
 static BOOL font_GetCharWidth( PHYSDEV dev, UINT first, UINT count, const WCHAR *chars, INT *buffer )
 {
     struct font_physdev *physdev = get_font_dev( dev );
-    UINT c, i;
+    UINT c, i, format;
     ABC abc;
 
     if (!physdev->font)
@@ -3890,11 +3938,12 @@ static BOOL font_GetCharWidth( PHYSDEV dev, UINT first, UINT count, const WCHAR 
 
     TRACE( "%p, %d, %d, %p\n", physdev->font, first, count, buffer );
 
+    format = get_metrics_format( dev );
     pthread_mutex_lock( &font_lock );
     for (i = 0; i < count; i++)
     {
         c = chars ? chars[i] : i + first;
-        if (get_glyph_outline( physdev->font, c, GGO_METRICS, NULL, &abc, 0, NULL, NULL ) == GDI_ERROR)
+        if (get_glyph_outline( physdev->font, c, format, NULL, &abc, 0, NULL, NULL ) == GDI_ERROR)
             buffer[i] = 0;
         else
             buffer[i] = abc.abcA + abc.abcB + abc.abcC;
@@ -4072,6 +4121,12 @@ static DWORD font_GetGlyphOutline( PHYSDEV dev, UINT glyph, UINT format,
         dev = GET_NEXT_PHYSDEV( dev, pGetGlyphOutline );
         return dev->funcs->pGetGlyphOutline( dev, glyph, format, gm, buflen, buf, mat );
     }
+    if (!(format & ~GGO_GLYPH_INDEX))
+    {
+        UINT metrics_format = get_metrics_format( dev );
+        if (metrics_format != GGO_METRICS)
+            format |= metrics_format;
+    }
     pthread_mutex_lock( &font_lock );
     ret = get_glyph_outline( physdev->font, glyph, format, gm, NULL, buflen, buf, mat );
     pthread_mutex_unlock( &font_lock );
@@ -4240,6 +4295,7 @@ static BOOL font_GetTextExtentExPoint( PHYSDEV dev, const WCHAR *str, INT count,
 {
     struct font_physdev *physdev = get_font_dev( dev );
     INT i, pos;
+    UINT format;
     ABC abc;
 
     if (!physdev->font)
@@ -4250,10 +4306,11 @@ static BOOL font_GetTextExtentExPoint( PHYSDEV dev, const WCHAR *str, INT count,
 
     TRACE( "%p, %s, %d\n", physdev->font, debugstr_wn(str, count), count );
 
+    format = get_metrics_format( dev );
     pthread_mutex_lock( &font_lock );
     for (i = pos = 0; i < count; i++)
     {
-        get_glyph_outline( physdev->font, str[i], GGO_METRICS, NULL, &abc, 0, NULL, NULL );
+        get_glyph_outline( physdev->font, str[i], format, NULL, &abc, 0, NULL, NULL );
         pos += abc.abcA + abc.abcB + abc.abcC;
         dxs[i] = pos;
     }
@@ -4269,6 +4326,7 @@ static BOOL font_GetTextExtentExPointI( PHYSDEV dev, const WORD *indices, INT co
 {
     struct font_physdev *physdev = get_font_dev( dev );
     INT i, pos;
+    UINT format;
     ABC abc;
 
     if (!physdev->font)
@@ -4279,10 +4337,11 @@ static BOOL font_GetTextExtentExPointI( PHYSDEV dev, const WORD *indices, INT co
 
     TRACE( "%p, %p, %d\n", physdev->font, indices, count );
 
+    format = get_metrics_format( dev ) | GGO_GLYPH_INDEX;
     pthread_mutex_lock( &font_lock );
     for (i = pos = 0; i < count; i++)
     {
-        get_glyph_outline( physdev->font, indices[i], GGO_METRICS | GGO_GLYPH_INDEX,
+        get_glyph_outline( physdev->font, indices[i], format,
                            NULL, &abc, 0, NULL, NULL );
         pos += abc.abcA + abc.abcB + abc.abcC;
         dxs[i] = pos;
@@ -6235,6 +6294,7 @@ DWORD WINAPI NtGdiGetGlyphOutline( HDC hdc, UINT ch, UINT format, GLYPHMETRICS *
     dc = get_dc_ptr(hdc);
     if(!dc) return GDI_ERROR;
 
+    format &= ~WINE_GGO_METRICS_ONLY;
     dev = GET_DC_PHYSDEV( dc, pGetGlyphOutline );
     ret = dev->funcs->pGetGlyphOutline( dev, ch & 0xffff, format, metrics, size, buffer, mat2 );
     release_dc_ptr( dc );
