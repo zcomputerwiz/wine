@@ -18,6 +18,7 @@
 
 #define COBJMACROS
 #include <winstring.h>
+#include <appmodel.h>
 
 #include "private.h"
 
@@ -119,17 +120,25 @@ static const IActivationFactoryVtbl toast_manager_factory_vtbl =
 
 DEFINE_IINSPECTABLE( toast_manager_statics, IToastNotificationManagerStatics, struct toast_manager_statics, IActivationFactory_iface );
 
+static HRESULT create_toast_notifier( IToastNotifier ** );
+
 static HRESULT WINAPI toast_manager_statics_CreateToastNotifier( IToastNotificationManagerStatics *iface, IToastNotifier **out )
 {
-    FIXME( "(%p, %p): stub!\n", iface, out );
-    return E_NOTIMPL;
-}
+    UINT32 len = 0;
 
-static HRESULT create_toast_notifier( IToastNotifier ** );
+    TRACE( "(%p, %p)\n", iface, out );
+
+    *out = NULL;
+    /* the notifier of the calling application: only a packaged one has an identity to take (measured on Windows 11) */
+    if (GetCurrentPackageFullName( &len, NULL ) == APPMODEL_ERROR_NO_PACKAGE) return HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
+    return create_toast_notifier( out );
+}
 
 static HRESULT WINAPI toast_manager_statics_CreateToastNotifierWithId( IToastNotificationManagerStatics *iface, HSTRING app_id, IToastNotifier **out )
 {
     FIXME( "(%p, %s, %p): semi-stub!\n", iface, debugstr_hstring( app_id ), out );
+    *out = NULL;
+    if (!app_id) return E_INVALIDARG;
     return create_toast_notifier( out );
 }
 
@@ -460,6 +469,264 @@ static struct toast_factory toast_factory =
 
 IActivationFactory *toast_notification_factory = &toast_factory.IActivationFactory_iface;
 
+/* The scheduled notifications: nothing can be scheduled here, so there are none. One object each, without state. */
+static HRESULT WINAPI empty_iterator_QueryInterface( IIterator_ScheduledToastNotification *iface, REFIID iid, void **out )
+{
+    TRACE( "(%p, %s, %p)\n", iface, debugstr_guid( iid ), out );
+
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
+        IsEqualGUID( iid, &IID_IIterator_ScheduledToastNotification ))
+    {
+        *out = iface;
+        return S_OK;
+    }
+
+    *out = NULL;
+    FIXME( "%s not implemented, returning E_NOINTERFACE\n", debugstr_guid( iid ) );
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI empty_iterator_AddRef( IIterator_ScheduledToastNotification *iface )
+{
+    return 2;
+}
+
+static ULONG WINAPI empty_iterator_Release( IIterator_ScheduledToastNotification *iface )
+{
+    return 1;
+}
+
+static HRESULT WINAPI empty_iterator_GetIids( IIterator_ScheduledToastNotification *iface, ULONG *iids_count, IID **iids )
+{
+    FIXME( "(%p, %p, %p): stub!\n", iface, iids_count, iids );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI empty_iterator_GetRuntimeClassName( IIterator_ScheduledToastNotification *iface, HSTRING *out )
+{
+    static const WCHAR name[] = L"Windows.Foundation.Collections.IIterator`1<Windows.UI.Notifications.ScheduledToastNotification>";
+    TRACE( "(%p, %p)\n", iface, out );
+    return WindowsCreateString( name, ARRAY_SIZE( name ) - 1, out );
+}
+
+static HRESULT WINAPI empty_iterator_GetTrustLevel( IIterator_ScheduledToastNotification *iface, TrustLevel *level )
+{
+    TRACE( "(%p, %p)\n", iface, level );
+    *level = BaseTrust;
+    return S_OK;
+}
+
+static HRESULT WINAPI empty_iterator_get_Current( IIterator_ScheduledToastNotification *iface, IScheduledToastNotification **value )
+{
+    TRACE( "(%p, %p)\n", iface, value );
+    *value = NULL;
+    return E_BOUNDS;
+}
+
+static HRESULT WINAPI empty_iterator_get_HasCurrent( IIterator_ScheduledToastNotification *iface, boolean *value )
+{
+    TRACE( "(%p, %p)\n", iface, value );
+    *value = FALSE;
+    return S_OK;
+}
+
+static HRESULT WINAPI empty_iterator_MoveNext( IIterator_ScheduledToastNotification *iface, boolean *value )
+{
+    TRACE( "(%p, %p)\n", iface, value );
+    *value = FALSE;
+    return S_OK;
+}
+
+static HRESULT WINAPI empty_iterator_GetMany( IIterator_ScheduledToastNotification *iface, UINT32 size,
+                                              IScheduledToastNotification **items, UINT32 *count )
+{
+    TRACE( "(%p, %u, %p, %p)\n", iface, size, items, count );
+    *count = 0;
+    return S_OK;
+}
+
+static const IIterator_ScheduledToastNotificationVtbl empty_iterator_vtbl =
+{
+    /* IUnknown */
+    empty_iterator_QueryInterface,
+    empty_iterator_AddRef,
+    empty_iterator_Release,
+    /* IInspectable */
+    empty_iterator_GetIids,
+    empty_iterator_GetRuntimeClassName,
+    empty_iterator_GetTrustLevel,
+    /* IIterator<ScheduledToastNotification> */
+    empty_iterator_get_Current,
+    empty_iterator_get_HasCurrent,
+    empty_iterator_MoveNext,
+    empty_iterator_GetMany,
+};
+
+static IIterator_ScheduledToastNotification empty_iterator = { &empty_iterator_vtbl };
+
+static IIterable_ScheduledToastNotification empty_iterable;
+
+static HRESULT WINAPI empty_view_QueryInterface( IVectorView_ScheduledToastNotification *iface, REFIID iid, void **out )
+{
+    TRACE( "(%p, %s, %p)\n", iface, debugstr_guid( iid ), out );
+
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
+        IsEqualGUID( iid, &IID_IVectorView_ScheduledToastNotification ))
+    {
+        *out = iface;
+        return S_OK;
+    }
+    if (IsEqualGUID( iid, &IID_IIterable_ScheduledToastNotification ))
+    {
+        *out = &empty_iterable;
+        return S_OK;
+    }
+
+    *out = NULL;
+    FIXME( "%s not implemented, returning E_NOINTERFACE\n", debugstr_guid( iid ) );
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI empty_view_AddRef( IVectorView_ScheduledToastNotification *iface )
+{
+    return 2;
+}
+
+static ULONG WINAPI empty_view_Release( IVectorView_ScheduledToastNotification *iface )
+{
+    return 1;
+}
+
+static HRESULT WINAPI empty_view_GetIids( IVectorView_ScheduledToastNotification *iface, ULONG *iids_count, IID **iids )
+{
+    FIXME( "(%p, %p, %p): stub!\n", iface, iids_count, iids );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI empty_view_GetRuntimeClassName( IVectorView_ScheduledToastNotification *iface, HSTRING *out )
+{
+    static const WCHAR name[] = L"Windows.Foundation.Collections.IVectorView`1<Windows.UI.Notifications.ScheduledToastNotification>";
+    TRACE( "(%p, %p)\n", iface, out );
+    return WindowsCreateString( name, ARRAY_SIZE( name ) - 1, out );
+}
+
+static HRESULT WINAPI empty_view_GetTrustLevel( IVectorView_ScheduledToastNotification *iface, TrustLevel *level )
+{
+    TRACE( "(%p, %p)\n", iface, level );
+    *level = BaseTrust;
+    return S_OK;
+}
+
+static HRESULT WINAPI empty_view_GetAt( IVectorView_ScheduledToastNotification *iface, UINT32 index, IScheduledToastNotification **value )
+{
+    TRACE( "(%p, %u, %p)\n", iface, index, value );
+    *value = NULL;
+    return E_BOUNDS;
+}
+
+static HRESULT WINAPI empty_view_get_Size( IVectorView_ScheduledToastNotification *iface, UINT32 *value )
+{
+    TRACE( "(%p, %p)\n", iface, value );
+    *value = 0;
+    return S_OK;
+}
+
+static HRESULT WINAPI empty_view_IndexOf( IVectorView_ScheduledToastNotification *iface, IScheduledToastNotification *element,
+                                          UINT32 *index, BOOLEAN *found )
+{
+    TRACE( "(%p, %p, %p, %p)\n", iface, element, index, found );
+    *index = 0;
+    *found = FALSE;
+    return S_OK;
+}
+
+static HRESULT WINAPI empty_view_GetMany( IVectorView_ScheduledToastNotification *iface, UINT32 start, UINT32 size,
+                                          IScheduledToastNotification **items, UINT32 *count )
+{
+    TRACE( "(%p, %u, %u, %p, %p)\n", iface, start, size, items, count );
+    *count = 0;
+    return start ? E_BOUNDS : S_OK;
+}
+
+static const IVectorView_ScheduledToastNotificationVtbl empty_view_vtbl =
+{
+    /* IUnknown */
+    empty_view_QueryInterface,
+    empty_view_AddRef,
+    empty_view_Release,
+    /* IInspectable */
+    empty_view_GetIids,
+    empty_view_GetRuntimeClassName,
+    empty_view_GetTrustLevel,
+    /* IVectorView<ScheduledToastNotification> */
+    empty_view_GetAt,
+    empty_view_get_Size,
+    empty_view_IndexOf,
+    empty_view_GetMany,
+};
+
+static IVectorView_ScheduledToastNotification empty_view = { &empty_view_vtbl };
+
+static HRESULT WINAPI empty_iterable_QueryInterface( IIterable_ScheduledToastNotification *iface, REFIID iid, void **out )
+{
+    TRACE( "(%p, %s, %p)\n", iface, debugstr_guid( iid ), out );
+
+    return IVectorView_ScheduledToastNotification_QueryInterface( &empty_view, iid, out );
+}
+
+static ULONG WINAPI empty_iterable_AddRef( IIterable_ScheduledToastNotification *iface )
+{
+    return 2;
+}
+
+static ULONG WINAPI empty_iterable_Release( IIterable_ScheduledToastNotification *iface )
+{
+    return 1;
+}
+
+static HRESULT WINAPI empty_iterable_GetIids( IIterable_ScheduledToastNotification *iface, ULONG *iids_count, IID **iids )
+{
+    FIXME( "(%p, %p, %p): stub!\n", iface, iids_count, iids );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI empty_iterable_GetRuntimeClassName( IIterable_ScheduledToastNotification *iface, HSTRING *out )
+{
+    static const WCHAR name[] = L"Windows.Foundation.Collections.IVectorView`1<Windows.UI.Notifications.ScheduledToastNotification>";
+    TRACE( "(%p, %p)\n", iface, out );
+    return WindowsCreateString( name, ARRAY_SIZE( name ) - 1, out );
+}
+
+static HRESULT WINAPI empty_iterable_GetTrustLevel( IIterable_ScheduledToastNotification *iface, TrustLevel *level )
+{
+    TRACE( "(%p, %p)\n", iface, level );
+    *level = BaseTrust;
+    return S_OK;
+}
+
+static HRESULT WINAPI empty_iterable_First( IIterable_ScheduledToastNotification *iface, IIterator_ScheduledToastNotification **value )
+{
+    TRACE( "(%p, %p)\n", iface, value );
+    *value = &empty_iterator;
+    return S_OK;
+}
+
+static const IIterable_ScheduledToastNotificationVtbl empty_iterable_vtbl =
+{
+    /* IUnknown */
+    empty_iterable_QueryInterface,
+    empty_iterable_AddRef,
+    empty_iterable_Release,
+    /* IInspectable */
+    empty_iterable_GetIids,
+    empty_iterable_GetRuntimeClassName,
+    empty_iterable_GetTrustLevel,
+    /* IIterable<ScheduledToastNotification> */
+    empty_iterable_First,
+};
+
+static IIterable_ScheduledToastNotification empty_iterable = { &empty_iterable_vtbl };
+
 struct toast_notifier
 {
     IToastNotifier IToastNotifier_iface;
@@ -515,14 +782,16 @@ static HRESULT WINAPI toast_notifier_GetIids( IToastNotifier *iface, ULONG *iids
 
 static HRESULT WINAPI toast_notifier_GetRuntimeClassName( IToastNotifier *iface, HSTRING *out )
 {
-    FIXME( "(%p, %p): stub!\n", iface, out );
-    return E_NOTIMPL;
+    static const WCHAR *name = RuntimeClass_Windows_UI_Notifications_ToastNotifier;
+    TRACE( "(%p, %p)\n", iface, out );
+    return WindowsCreateString( name, wcslen( name ), out );
 }
 
 static HRESULT WINAPI toast_notifier_GetTrustLevel( IToastNotifier *iface, TrustLevel *level )
 {
-    FIXME( "(%p, %p): stub!\n", iface, level );
-    return E_NOTIMPL;
+    TRACE( "(%p, %p)\n", iface, level );
+    *level = BaseTrust;
+    return S_OK;
 }
 
 static HRESULT WINAPI toast_notifier_Show( IToastNotifier *iface, IToastNotification *notification )
@@ -539,8 +808,9 @@ static HRESULT WINAPI toast_notifier_Hide( IToastNotifier *iface, IToastNotifica
 
 static HRESULT WINAPI toast_notifier_get_Setting( IToastNotifier *iface, NotificationSetting *setting )
 {
-    FIXME( "(%p, %p): stub!\n", iface, setting );
-    return E_NOTIMPL;
+    FIXME( "(%p, %p): notifications are not shown, reporting them as turned off\n", iface, setting );
+    *setting = NotificationSetting_DisabledForUser;
+    return S_OK;
 }
 
 static HRESULT WINAPI toast_notifier_AddToSchedule( IToastNotifier *iface, IScheduledToastNotification *scheduled )
@@ -557,8 +827,9 @@ static HRESULT WINAPI toast_notifier_RemoveFromSchedule( IToastNotifier *iface, 
 
 static HRESULT WINAPI toast_notifier_GetScheduledToastNotifications( IToastNotifier *iface, IVectorView_ScheduledToastNotification **notifications )
 {
-    FIXME( "(%p, %p): stub!\n", iface, notifications );
-    return E_NOTIMPL;
+    TRACE( "(%p, %p)\n", iface, notifications );
+    *notifications = &empty_view;
+    return S_OK;
 }
 
 static const IToastNotifierVtbl toast_notifier_vtbl =
