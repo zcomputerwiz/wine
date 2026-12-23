@@ -2966,6 +2966,7 @@ DECL_HANDLER(get_next_active_window)
     for (top = win; !is_toplevel( top ); top = top->parent) ;
     if (is_desktop_window( top )) return;
     if (reason == NEXT_WINDOW_DESTROY && is_background_thread( current )) reason = NEXT_WINDOW_BACKGROUND;
+    reply->background = reason == NEXT_WINDOW_BACKGROUND;
     reply->next = find_window_to_activate( win, top->parent, current, reason );
 }
 

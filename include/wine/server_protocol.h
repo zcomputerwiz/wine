@@ -4339,7 +4339,7 @@ struct get_next_active_window_reply
 {
     struct reply_header __header;
     user_handle_t  next;
-    char __pad_12[4];
+    int            background;
 };
 #define NEXT_WINDOW_DESTROY   0
 #define NEXT_WINDOW_HIDE      1
@@ -8313,6 +8313,6 @@ union generic_reply
     struct lookup_account_sid_reply lookup_account_sid_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1021
+#define SERVER_PROTOCOL_VERSION 1022
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

@@ -2234,6 +2234,7 @@ static void dump_get_next_active_window_request( const struct get_next_active_wi
 static void dump_get_next_active_window_reply( const struct get_next_active_window_reply *req )
 {
     fprintf( stderr, " next=%08x", req->next );
+    fprintf( stderr, ", background=%d", req->background );
 }
 
 static void dump_set_window_pos_request( const struct set_window_pos_request *req )

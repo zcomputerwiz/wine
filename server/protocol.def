@@ -3202,6 +3202,7 @@ enum message_type
     unsigned int   reason;        /* what happens to it (see below) */
 @REPLY
     user_handle_t  next;          /* window to activate, 0 if none */
+    int            background;    /* destroyed while a window of another thread is in front: the foreground stays there */
 @END
 #define NEXT_WINDOW_DESTROY   0
 #define NEXT_WINDOW_HIDE      1
