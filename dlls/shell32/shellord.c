@@ -247,19 +247,218 @@ BOOL WINAPI GetFileNameFromBrowseAW(
     return GetFileNameFromBrowseA(hwndOwner, lpstrFile, nMaxFile, lpstrInitialDir, lpstrDefExt, lpstrFilter, lpstrTitle);
 }
 
+#include "pshpack1.h"
+struct reg_shell_state
+{
+    DWORD dwSize;
+    SHELLSTATE ss;
+};
+#include "poppack.h"
+
+C_ASSERT(sizeof(SHELLSTATE) == 32);
+C_ASSERT(sizeof(struct reg_shell_state) == 36);
+
+#define REGSHELLSTATE_VERSION 3
+#define REGSHELLSTATE_SIZE    sizeof(struct reg_shell_state)
+
+static const WCHAR explorer_keyW[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer";
+static const WCHAR explorer_adv_keyW[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
+
+static void shellstate_defaults(SHELLSTATE *ss)
+{
+    memset(ss, 0, sizeof(*ss));
+    ss->fShowAllObjects = 0;
+    ss->fShowExtensions = 0;
+    ss->fNoConfirmRecycle = 0;
+    ss->fShowSysFiles = 1;
+    ss->fShowCompColor = 1;
+    ss->fDoubleClickInWebView = 1;
+    ss->fShowInfoTip = 1;
+    ss->fWebView = 1;
+    ss->fShowSuperHidden = 0;
+    ss->lParamSort = 0;
+    ss->iSortDirection = 1;
+    ss->version = REGSHELLSTATE_VERSION;
+    ss->fSepProcess = 0;
+    ss->fStartPanelOn = 1;
+}
+
+static BOOL read_adv_dword(HKEY hkey, const WCHAR *name, DWORD *out)
+{
+    DWORD size = sizeof(*out), type = 0;
+
+    if (!hkey) return FALSE;
+    return RegQueryValueExW(hkey, name, NULL, &type, (BYTE *)out, &size) == ERROR_SUCCESS &&
+           type == REG_DWORD && size == sizeof(*out);
+}
+
+static BOOL write_adv_dword(HKEY hkey, const WCHAR *name, DWORD value)
+{
+    if (!hkey) return FALSE;
+    return RegSetValueExW(hkey, name, 0, REG_DWORD, (const BYTE *)&value, sizeof(value)) == ERROR_SUCCESS;
+}
+
+static void read_shell_state_binary(SHELLSTATE *ss)
+{
+    struct reg_shell_state rss;
+    DWORD size = sizeof(rss), type = 0;
+
+    shellstate_defaults(ss);
+    if (RegGetValueW(HKEY_CURRENT_USER, explorer_keyW, L"ShellState", RRF_RT_REG_BINARY, &type, &rss, &size) == ERROR_SUCCESS &&
+        size >= REGSHELLSTATE_SIZE && rss.dwSize >= REGSHELLSTATE_SIZE)
+    {
+        *ss = rss.ss;
+    }
+}
+
+static BOOL write_shell_state_binary(const SHELLSTATE *ss)
+{
+    struct reg_shell_state rss;
+    HKEY hkey;
+    LSTATUS err;
+
+    rss.dwSize = REGSHELLSTATE_SIZE;
+    rss.ss = *ss;
+    rss.ss.version = REGSHELLSTATE_VERSION;
+    err = RegCreateKeyExW(HKEY_CURRENT_USER, explorer_keyW, 0, NULL, 0, KEY_SET_VALUE, NULL, &hkey, NULL);
+    if (err != ERROR_SUCCESS) return FALSE;
+    err = RegSetValueExW(hkey, L"ShellState", 0, REG_BINARY, (const BYTE *)&rss, rss.dwSize);
+    RegCloseKey(hkey);
+    return err == ERROR_SUCCESS;
+}
+
+static void shellstate_load_all(SHELLSTATE *ss)
+{
+    HKEY hkey = NULL;
+    DWORD val;
+
+    read_shell_state_binary(ss);
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, explorer_adv_keyW, 0, KEY_READ, &hkey) != ERROR_SUCCESS)
+        return;
+
+    if (read_adv_dword(hkey, L"Hidden", &val))
+    {
+        if (val == 0)
+        {
+            ss->fShowAllObjects = 0;
+            ss->fShowSysFiles = 0;
+        }
+        else if (val == 1)
+        {
+            ss->fShowAllObjects = 1;
+            ss->fShowSysFiles = 0;
+        }
+        else
+        {
+            ss->fShowAllObjects = 0;
+            ss->fShowSysFiles = 1;
+        }
+    }
+    if (read_adv_dword(hkey, L"HideFileExt", &val))     ss->fShowExtensions = !val;
+    if (read_adv_dword(hkey, L"ShowCompColor", &val))   ss->fShowCompColor = !!val;
+    if (read_adv_dword(hkey, L"DontPrettyPath", &val))  ss->fDontPrettyPath = !!val;
+    if (read_adv_dword(hkey, L"ShowAttribCol", &val))   ss->fShowAttribCol = !!val;
+    if (read_adv_dword(hkey, L"MapNetDrvBtn", &val))    ss->fMapNetDrvBtn = !!val;
+    if (read_adv_dword(hkey, L"ShowInfoTip", &val))     ss->fShowInfoTip = !!val;
+    if (read_adv_dword(hkey, L"HideIcons", &val))       ss->fHideIcons = !!val;
+    if (read_adv_dword(hkey, L"WebView", &val))         ss->fWebView = !!val;
+    if (read_adv_dword(hkey, L"Filter", &val))          ss->fFilter = !!val;
+    if (read_adv_dword(hkey, L"ShowSuperHidden", &val)) ss->fShowSuperHidden = !!val;
+    if (read_adv_dword(hkey, L"NoNetCrawling", &val))   ss->fNoNetCrawling = !!val;
+    if (read_adv_dword(hkey, L"SeparateProcess", &val)) ss->fSepProcess = !!val;
+
+    RegCloseKey(hkey);
+}
+
+static void copy_masked_shellstate(SHELLSTATE *dst, const SHELLSTATE *src, DWORD mask)
+{
+    if (mask & SSF_SHOWALLOBJECTS)       dst->fShowAllObjects = src->fShowAllObjects ? 1 : 0;
+    if (mask & SSF_SHOWEXTENSIONS)       dst->fShowExtensions = src->fShowExtensions ? 1 : 0;
+    if (mask & SSF_NOCONFIRMRECYCLE)     dst->fNoConfirmRecycle = src->fNoConfirmRecycle ? 1 : 0;
+    if (mask & SSF_SHOWSYSFILES)         dst->fShowSysFiles = src->fShowSysFiles ? 1 : 0;
+    if (mask & SSF_SHOWCOMPCOLOR)        dst->fShowCompColor = src->fShowCompColor ? 1 : 0;
+    if (mask & SSF_DOUBLECLICKINWEBVIEW) dst->fDoubleClickInWebView = src->fDoubleClickInWebView ? 1 : 0;
+    if (mask & SSF_DESKTOPHTML)          dst->fDesktopHTML = src->fDesktopHTML ? 1 : 0;
+    if (mask & SSF_WIN95CLASSIC)         dst->fWin95Classic = src->fWin95Classic ? 1 : 0;
+    if (mask & SSF_DONTPRETTYPATH)       dst->fDontPrettyPath = src->fDontPrettyPath ? 1 : 0;
+    if (mask & SSF_SHOWATTRIBCOL)        dst->fShowAttribCol = src->fShowAttribCol ? 1 : 0;
+    if (mask & SSF_MAPNETDRVBUTTON)      dst->fMapNetDrvBtn = src->fMapNetDrvBtn ? 1 : 0;
+    if (mask & SSF_SHOWINFOTIP)          dst->fShowInfoTip = src->fShowInfoTip ? 1 : 0;
+    if (mask & SSF_HIDEICONS)            dst->fHideIcons = src->fHideIcons ? 1 : 0;
+    if (mask & SSF_WEBVIEW)              dst->fWebView = src->fWebView ? 1 : 0;
+    if (mask & SSF_FILTER)               dst->fFilter = src->fFilter ? 1 : 0;
+    if (mask & SSF_SHOWSUPERHIDDEN)      dst->fShowSuperHidden = src->fShowSuperHidden ? 1 : 0;
+    if (mask & SSF_NONETCRAWLING)        dst->fNoNetCrawling = src->fNoNetCrawling ? 1 : 0;
+    if (mask & SSF_SEPPROCESS)           dst->fSepProcess = src->fSepProcess ? 1 : 0;
+    if (mask & SSF_STARTPANELON)         dst->fStartPanelOn = src->fStartPanelOn ? 1 : 0;
+    if (mask & SSF_SHOWSTARTPAGE)        dst->fShowStartPage = src->fShowStartPage ? 1 : 0;
+    if (mask & SSF_SORTCOLUMNS)
+    {
+        dst->lParamSort = src->lParamSort;
+        dst->iSortDirection = src->iSortDirection;
+    }
+}
+
 /*************************************************************************
  * SHGetSetSettings				[SHELL32.68]
  */
 VOID WINAPI SHGetSetSettings(LPSHELLSTATE lpss, DWORD dwMask, BOOL bSet)
 {
-  if(bSet)
-  {
-    FIXME("%p 0x%08lx TRUE\n", lpss, dwMask);
-  }
-  else
-  {
-    SHGetSettings((LPSHELLFLAGSTATE)lpss,dwMask);
-  }
+    SHELLSTATE state;
+
+    TRACE("(%p 0x%08lx %d)\n", lpss, dwMask, bSet);
+
+    if (!lpss)
+        return;
+
+    shellstate_load_all(&state);
+
+    if (bSet)
+    {
+        HKEY hkey = NULL;
+        BOOL changed = FALSE;
+
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, explorer_adv_keyW, 0, NULL, 0, KEY_SET_VALUE, NULL, &hkey, NULL) != ERROR_SUCCESS)
+            hkey = NULL;
+
+        if (dwMask & SSF_SHOWALLOBJECTS)
+            changed |= write_adv_dword(hkey, L"Hidden", lpss->fShowAllObjects ? 1 : 2);
+        if (dwMask & SSF_SHOWEXTENSIONS)
+            changed |= write_adv_dword(hkey, L"HideFileExt", lpss->fShowExtensions ? 0 : 1);
+        if (dwMask & SSF_SHOWCOMPCOLOR)
+            changed |= write_adv_dword(hkey, L"ShowCompColor", lpss->fShowCompColor ? 1 : 0);
+        if (dwMask & SSF_DONTPRETTYPATH)
+            changed |= write_adv_dword(hkey, L"DontPrettyPath", lpss->fDontPrettyPath ? 1 : 0);
+        if (dwMask & SSF_SHOWATTRIBCOL)
+            changed |= write_adv_dword(hkey, L"ShowAttribCol", lpss->fShowAttribCol ? 1 : 0);
+        if (dwMask & SSF_MAPNETDRVBUTTON)
+            changed |= write_adv_dword(hkey, L"MapNetDrvBtn", lpss->fMapNetDrvBtn ? 1 : 0);
+        if (dwMask & SSF_SHOWINFOTIP)
+            changed |= write_adv_dword(hkey, L"ShowInfoTip", lpss->fShowInfoTip ? 1 : 0);
+        if (dwMask & SSF_HIDEICONS)
+            changed |= write_adv_dword(hkey, L"HideIcons", lpss->fHideIcons ? 1 : 0);
+        if (dwMask & SSF_WEBVIEW)
+            changed |= write_adv_dword(hkey, L"WebView", lpss->fWebView ? 1 : 0);
+        if (dwMask & SSF_FILTER)
+            changed |= write_adv_dword(hkey, L"Filter", lpss->fFilter ? 1 : 0);
+        if (dwMask & SSF_SHOWSUPERHIDDEN)
+            changed |= write_adv_dword(hkey, L"ShowSuperHidden", lpss->fShowSuperHidden ? 1 : 0);
+        if (dwMask & SSF_NONETCRAWLING)
+            changed |= write_adv_dword(hkey, L"NoNetCrawling", lpss->fNoNetCrawling ? 1 : 0);
+        if (dwMask & SSF_SEPPROCESS)
+            changed |= write_adv_dword(hkey, L"SeparateProcess", lpss->fSepProcess ? 1 : 0);
+
+        if (hkey) RegCloseKey(hkey);
+
+        copy_masked_shellstate(&state, lpss, dwMask);
+        if (write_shell_state_binary(&state) || changed)
+            SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"ShellState",
+                                SMTO_ABORTIFHUNG, 1000, NULL);
+    }
+    else
+    {
+        copy_masked_shellstate(lpss, &state, dwMask);
+    }
 }
 
 /*************************************************************************
@@ -272,51 +471,30 @@ VOID WINAPI SHGetSetSettings(LPSHELLSTATE lpss, DWORD dwMask, BOOL bSet)
  */
 VOID WINAPI SHGetSettings(LPSHELLFLAGSTATE lpsfs, DWORD dwMask)
 {
-	HKEY	hKey;
-	DWORD	dwData;
-	DWORD	dwDataSize = sizeof (DWORD);
+    SHELLSTATE state;
 
-	TRACE("(%p 0x%08lx)\n",lpsfs,dwMask);
+    TRACE("(%p 0x%08lx)\n", lpsfs, dwMask);
 
-	if (RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
-				 0, 0, 0, KEY_ALL_ACCESS, 0, &hKey, 0))
-	  return;
+    if (!lpsfs)
+        return;
 
-	if ( (SSF_SHOWEXTENSIONS & dwMask) && !RegQueryValueExA(hKey, "HideFileExt", 0, 0, (LPBYTE)&dwData, &dwDataSize))
-	  lpsfs->fShowExtensions  = ((dwData == 0) ?  0 : 1);
+    shellstate_load_all(&state);
 
-	if ( (SSF_SHOWINFOTIP & dwMask) && !RegQueryValueExA(hKey, "ShowInfoTip", 0, 0, (LPBYTE)&dwData, &dwDataSize))
-	  lpsfs->fShowInfoTip  = ((dwData == 0) ?  0 : 1);
+    if (dwMask & SSF_SHOWALLOBJECTS)       lpsfs->fShowAllObjects = state.fShowAllObjects ? 1 : 0;
+    if (dwMask & SSF_SHOWEXTENSIONS)       lpsfs->fShowExtensions = state.fShowExtensions ? 1 : 0;
+    if (dwMask & SSF_NOCONFIRMRECYCLE)     lpsfs->fNoConfirmRecycle = state.fNoConfirmRecycle ? 1 : 0;
+    if (dwMask & SSF_SHOWSYSFILES)         lpsfs->fShowSysFiles = state.fShowSysFiles ? 1 : 0;
+    if (dwMask & SSF_SHOWCOMPCOLOR)        lpsfs->fShowCompColor = state.fShowCompColor ? 1 : 0;
+    if (dwMask & SSF_DOUBLECLICKINWEBVIEW) lpsfs->fDoubleClickInWebView = state.fDoubleClickInWebView ? 1 : 0;
+    if (dwMask & SSF_DESKTOPHTML)          lpsfs->fDesktopHTML = state.fDesktopHTML ? 1 : 0;
+    if (dwMask & SSF_WIN95CLASSIC)         lpsfs->fWin95Classic = state.fWin95Classic ? 1 : 0;
+    if (dwMask & SSF_DONTPRETTYPATH)       lpsfs->fDontPrettyPath = state.fDontPrettyPath ? 1 : 0;
+    if (dwMask & SSF_SHOWATTRIBCOL)        lpsfs->fShowAttribCol = state.fShowAttribCol ? 1 : 0;
+    if (dwMask & SSF_MAPNETDRVBUTTON)      lpsfs->fMapNetDrvBtn = state.fMapNetDrvBtn ? 1 : 0;
+    if (dwMask & SSF_SHOWINFOTIP)          lpsfs->fShowInfoTip = state.fShowInfoTip ? 1 : 0;
+    if (dwMask & SSF_HIDEICONS)            lpsfs->fHideIcons = state.fHideIcons ? 1 : 0;
 
-	if ( (SSF_DONTPRETTYPATH & dwMask) && !RegQueryValueExA(hKey, "DontPrettyPath", 0, 0, (LPBYTE)&dwData, &dwDataSize))
-	  lpsfs->fDontPrettyPath  = ((dwData == 0) ?  0 : 1);
-
-	if ( (SSF_HIDEICONS & dwMask) && !RegQueryValueExA(hKey, "HideIcons", 0, 0, (LPBYTE)&dwData, &dwDataSize))
-	  lpsfs->fHideIcons  = ((dwData == 0) ?  0 : 1);
-
-	if ( (SSF_MAPNETDRVBUTTON & dwMask) && !RegQueryValueExA(hKey, "MapNetDrvBtn", 0, 0, (LPBYTE)&dwData, &dwDataSize))
-	  lpsfs->fMapNetDrvBtn  = ((dwData == 0) ?  0 : 1);
-
-	if ( (SSF_SHOWATTRIBCOL & dwMask) && !RegQueryValueExA(hKey, "ShowAttribCol", 0, 0, (LPBYTE)&dwData, &dwDataSize))
-	  lpsfs->fShowAttribCol  = ((dwData == 0) ?  0 : 1);
-
-	if (((SSF_SHOWALLOBJECTS | SSF_SHOWSYSFILES) & dwMask) && !RegQueryValueExA(hKey, "Hidden", 0, 0, (LPBYTE)&dwData, &dwDataSize))
-	{ if (dwData == 0)
-	  { if (SSF_SHOWALLOBJECTS & dwMask)	lpsfs->fShowAllObjects  = 0;
-	    if (SSF_SHOWSYSFILES & dwMask)	lpsfs->fShowSysFiles  = 0;
-	  }
-	  else if (dwData == 1)
-	  { if (SSF_SHOWALLOBJECTS & dwMask)	lpsfs->fShowAllObjects  = -1;
-	    if (SSF_SHOWSYSFILES & dwMask)	lpsfs->fShowSysFiles  = 0;
-	  }
-	  else if (dwData == 2)
-	  { if (SSF_SHOWALLOBJECTS & dwMask)	lpsfs->fShowAllObjects  = 0;
-	    if (SSF_SHOWSYSFILES & dwMask)	lpsfs->fShowSysFiles  = -1;
-	  }
-	}
-	RegCloseKey (hKey);
-
-	TRACE("-- 0x%04x\n", *(WORD*)lpsfs);
+    TRACE("-- 0x%04x\n", *(WORD*)lpsfs);
 }
 
 /*************************************************************************
@@ -1818,8 +1996,16 @@ INT WINAPI SHHandleUpdateImage(LPCITEMIDLIST pidlExtra)
 
 BOOL WINAPI SHObjectProperties(HWND hwnd, DWORD dwType, LPCWSTR szObject, LPCWSTR szPage)
 {
-    FIXME("%p, 0x%08lx, %s, %s - stub\n", hwnd, dwType, debugstr_w(szObject), debugstr_w(szPage));
+    TRACE("%p, 0x%08lx, %s, %s\n", hwnd, dwType, debugstr_w(szObject), debugstr_w(szPage));
 
+    if (dwType == SHOP_FILEPATH && szObject &&
+        !wcsicmp(szObject, L"::{645FF040-5081-101B-9F08-00AA002F954E}"))
+    {
+        show_recycle_bin_properties(hwnd);
+        return TRUE;
+    }
+
+    FIXME("%p, 0x%08lx, %s, %s - stub\n", hwnd, dwType, debugstr_w(szObject), debugstr_w(szPage));
     return TRUE;
 }
 

@@ -297,5 +297,7 @@ typedef struct
 } CWTESTPATHSTRUCT;
 
 WCHAR *shell_get_resource_string(UINT id);
+void show_recycle_bin_properties(HWND hwnd);
+void show_folder_options_dialog(UINT page, BOOL async);
 
 #endif

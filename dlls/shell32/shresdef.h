@@ -176,6 +176,60 @@
 #define IDC_OPENWITH_ALWAYS         14003
 #define IDC_OPENWITH_BROWSE         14004
 
+/* Folder Options & Recycle Bin Properties dialogs */
+#define IDD_FOLDER_OPTIONS_GENERAL   11
+#define IDD_FOLDER_OPTIONS_VIEW      12
+#define IDD_FOLDER_OPTIONS_FILETYPES 13
+#define IDD_RECYCLE_BIN_PROPERTIES   14
+
+#define IDC_FOPT_TASKICON            14100
+#define IDC_FOPT_COMMONTASKS         14101
+#define IDC_FOPT_CLASSICFOLDERS      14102
+#define IDC_FOPT_FOLDERICON          14103
+#define IDC_FOPT_SAMEWINDOW          14104
+#define IDC_FOPT_OWNWINDOW           14105
+#define IDC_FOPT_CLICKICON           14106
+#define IDC_FOPT_SINGLECLICK         14107
+#define IDC_FOPT_DOUBLECLICK         14108
+#define IDC_FOPT_ULBROWSER           14109
+#define IDC_FOPT_ULPOINT             14110
+#define IDC_FOPT_RESTORE             14111
+
+#define IDC_FOPT_APPLY_ALL           14200
+#define IDC_FOPT_RESET_ALL           14201
+#define IDC_FOPT_VIEW_TREE           14202
+#define IDC_FOPT_VIEW_RESTORE        14203
+
+#define IDC_FOPT_FT_LIST             14300
+#define IDC_FOPT_FT_NEW              14301
+#define IDC_FOPT_FT_DELETE           14302
+#define IDC_FOPT_FT_GROUP            14303
+#define IDC_FOPT_FT_ICON             14304
+#define IDC_FOPT_FT_APPNAME          14305
+#define IDC_FOPT_FT_CHANGE           14306
+#define IDC_FOPT_FT_ADVANCED         14307
+
+#define IDC_RBPROP_USAGE             14400
+#define IDC_RBPROP_CUSTOM            14401
+#define IDC_RBPROP_MAXSIZE_LABEL     14402
+#define IDC_RBPROP_MAXSIZE           14403
+#define IDC_RBPROP_NUKE              14404
+#define IDC_RBPROP_CONFIRM           14405
+
+#define IDS_FOLDER_OPTIONS_NONE             260
+#define IDS_FOLDER_OPTIONS_RESTRICTED       261
+#define IDS_FOLDER_OPTIONS_RESTRICTED_TITLE 262
+#define IDS_FILETYPES_EXTENSIONS            263
+#define IDS_FILETYPES_TYPES                 264
+#define IDS_FILETYPES_DETAILS_FMT           265
+#define IDS_RECYCLE_BIN_PROPERTIES          266
+#define IDS_RECYCLE_BIN_USAGE_FMT           267
+#define IDS_FOLDER_OPTIONS_RESET_TITLE      268
+#define IDS_FOLDER_OPTIONS_RESET_PROMPT     269
+#define IDS_FOLDER_OPTIONS_APPLY_PROMPT     270
+#define IDS_FOLDER_OPTIONS_INFOTIP          22924
+#define IDS_FOLDER_OPTIONS                  22985
+
 #define IDS_LICENSE                 256
 #define IDS_LICENSE_CAPTION         257
 

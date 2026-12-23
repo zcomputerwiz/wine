@@ -372,7 +372,14 @@ static int SHELL_RegisterCPanelFolders(IEnumIDListImpl *list, HKEY hkey_root, co
 
             if (*name == '{')
             {
-                LPITEMIDLIST pidl = _ILCreateGuidFromStrA(name);
+                LPITEMIDLIST pidl;
+
+                /* Group Policy: NoFolderOptions hides Folder Options from Control Panel */
+                if (!lstrcmpiA(name, "{6DFD7C5C-2451-11d3-A299-00C04F8EF6AF}") &&
+                    SHRestricted(REST_NOFOLDEROPTIONS))
+                    continue;
+
+                pidl = _ILCreateGuidFromStrA(name);
 
                 if (pidl && AddToEnumList(list, pidl))
                     ++cnt;

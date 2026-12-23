@@ -84,8 +84,11 @@ BOOL CreateFolderEnumList(IEnumIDListImpl *list, LPCWSTR lpszPath, DWORD dwFlags
 
         do
         {
-            if ( !(stffile.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) 
-             || (dwFlags & SHCONTF_INCLUDEHIDDEN) )
+            BOOL is_hidden = (stffile.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) != 0;
+            BOOL is_super_hidden = is_hidden && (stffile.dwFileAttributes & FILE_ATTRIBUTE_SYSTEM) != 0;
+
+            if ( (!is_super_hidden || (dwFlags & SHCONTF_INCLUDESUPERHIDDEN)) &&
+                 (!is_hidden || (dwFlags & SHCONTF_INCLUDEHIDDEN)) )
             {
                 if ( (stffile.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
                  dwFlags & SHCONTF_FOLDERS &&
