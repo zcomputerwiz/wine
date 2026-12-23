@@ -32,20 +32,8 @@ import "windows.security.credentials.idl";
 import "windows.storage.streams.idl";
 import "windows.system.idl";
 
-/* Minimal external definitions needed by Windows.Web.Http until the full
- * certificate IDL is added to Wine. */
-namespace Windows.Networking.Sockets {
-    typedef enum SocketSslErrorSeverity SocketSslErrorSeverity;
-
-    [contract(Windows.Foundation.UniversalApiContract, 1.0)]
-    enum SocketSslErrorSeverity
-    {
-        None      = 0,
-        Ignorable = 1,
-        Fatal     = 2,
-    };
-}
-
+/* Wine has no windows.security.cryptography.certificates.idl yet: this is what Windows.Web.Http refers to. The methods
+ * of ICertificate are left out, so no object may be made with this declaration. */
 namespace Windows.Security.Cryptography.Certificates {
     typedef enum ChainValidationResult ChainValidationResult;
     interface ICertificate;

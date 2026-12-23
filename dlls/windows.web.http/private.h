@@ -56,6 +56,7 @@
 #include "windows.storage.streams.h"
 #define WIDL_using_Windows_System
 #include "windows.system.h"
+#define WIDL_using_Windows_Security_Cryptography_Certificates
 #define WIDL_using_Windows_Web_Http
 #define WIDL_using_Windows_Web_Http_Headers
 #define WIDL_using_Windows_Web_Http_Filters
