@@ -63,6 +63,7 @@
 #include "request.h"
 #include "security.h"
 #include "session0.h"
+#include "wex_secret.h"
 
 #define STORED_SD_XATTR     "user.WINESD"
 #define STORED_SD_KEY_FILE  "wexsd.key"
@@ -86,139 +87,17 @@ struct stored_sd_header
     uint8_t  mac[32];       /* HMAC-SHA256 over this header (mac zeroed) and the descriptor */
 };
 
-/* SHA-256 (FIPS 180-4) and HMAC (RFC 2104) */
-
-struct sha256
-{
-    uint32_t h[8];
-    uint64_t len;
-    unsigned char buf[64];
-    unsigned int used;
-};
-
-static const uint32_t sha256_k[64] =
-{
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
-};
-
-#define ROR32(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
-
-static void sha256_block( struct sha256 *ctx, const unsigned char *p )
-{
-    uint32_t w[64], a, b, c, d, e, f, g, h, t1, t2;
-    unsigned int i;
-
-    for (i = 0; i < 16; i++)
-        w[i] = (uint32_t)p[4 * i] << 24 | (uint32_t)p[4 * i + 1] << 16 | (uint32_t)p[4 * i + 2] << 8 | p[4 * i + 3];
-    for (i = 16; i < 64; i++)
-    {
-        uint32_t s0 = ROR32( w[i - 15], 7 ) ^ ROR32( w[i - 15], 18 ) ^ (w[i - 15] >> 3);
-        uint32_t s1 = ROR32( w[i - 2], 17 ) ^ ROR32( w[i - 2], 19 ) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-    }
-    a = ctx->h[0]; b = ctx->h[1]; c = ctx->h[2]; d = ctx->h[3];
-    e = ctx->h[4]; f = ctx->h[5]; g = ctx->h[6]; h = ctx->h[7];
-    for (i = 0; i < 64; i++)
-    {
-        t1 = h + (ROR32( e, 6 ) ^ ROR32( e, 11 ) ^ ROR32( e, 25 )) + ((e & f) ^ (~e & g)) + sha256_k[i] + w[i];
-        t2 = (ROR32( a, 2 ) ^ ROR32( a, 13 ) ^ ROR32( a, 22 )) + ((a & b) ^ (a & c) ^ (b & c));
-        h = g; g = f; f = e; e = d + t1;
-        d = c; c = b; b = a; a = t1 + t2;
-    }
-    ctx->h[0] += a; ctx->h[1] += b; ctx->h[2] += c; ctx->h[3] += d;
-    ctx->h[4] += e; ctx->h[5] += f; ctx->h[6] += g; ctx->h[7] += h;
-}
-
-static void sha256_init( struct sha256 *ctx )
-{
-    static const uint32_t init[8] =
-        { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 };
-
-    memcpy( ctx->h, init, sizeof(init) );
-    ctx->len = 0;
-    ctx->used = 0;
-}
-
-static void sha256_update( struct sha256 *ctx, const void *data, size_t size )
-{
-    const unsigned char *p = data;
-
-    ctx->len += size;
-    while (size)
-    {
-        unsigned int n = 64 - ctx->used;
-
-        if (n > size) n = size;
-        memcpy( ctx->buf + ctx->used, p, n );
-        ctx->used += n;
-        p += n;
-        size -= n;
-        if (ctx->used == 64)
-        {
-            sha256_block( ctx, ctx->buf );
-            ctx->used = 0;
-        }
-    }
-}
-
-static void sha256_final( struct sha256 *ctx, unsigned char out[32] )
-{
-    uint64_t bits = ctx->len * 8;
-    unsigned char pad = 0x80, zero = 0, len[8];
-    unsigned int i;
-
-    sha256_update( ctx, &pad, 1 );
-    while (ctx->used != 56) sha256_update( ctx, &zero, 1 );
-    for (i = 0; i < 8; i++) len[i] = bits >> (56 - 8 * i);
-    sha256_update( ctx, len, 8 );
-    for (i = 0; i < 8; i++)
-    {
-        out[4 * i]     = ctx->h[i] >> 24;
-        out[4 * i + 1] = ctx->h[i] >> 16;
-        out[4 * i + 2] = ctx->h[i] >> 8;
-        out[4 * i + 3] = ctx->h[i];
-    }
-}
-
 static unsigned char machine_key[32];
 static int key_state;  /* 0 not loaded yet, 1 loaded, -1 none (not session 0, or no usable key) */
 
 static void hmac_sha256( const void *a, size_t a_len, const void *b, size_t b_len, unsigned char out[32] )
 {
-    unsigned char pad[64], inner[32];
-    struct sha256 ctx;
-    unsigned int i;
-
-    memset( pad, 0x36, sizeof(pad) );
-    for (i = 0; i < sizeof(machine_key); i++) pad[i] ^= machine_key[i];
-    sha256_init( &ctx );
-    sha256_update( &ctx, pad, sizeof(pad) );
-    sha256_update( &ctx, a, a_len );
-    sha256_update( &ctx, b, b_len );
-    sha256_final( &ctx, inner );
-
-    memset( pad, 0x5c, sizeof(pad) );
-    for (i = 0; i < sizeof(machine_key); i++) pad[i] ^= machine_key[i];
-    sha256_init( &ctx );
-    sha256_update( &ctx, pad, sizeof(pad) );
-    sha256_update( &ctx, inner, sizeof(inner) );
-    sha256_final( &ctx, out );
+    wex_hmac_sha256( machine_key, sizeof(machine_key), a, a_len, b, b_len, out );
 }
 
 static int mac_equal( const unsigned char *a, const unsigned char *b )
 {
-    unsigned char diff = 0;
-    unsigned int i;
-
-    for (i = 0; i < 32; i++) diff |= a[i] ^ b[i];
-    return !diff;
+    return wex_secret_equal( a, b, 32 );
 }
 
 /* rate-limited across inodes, so that restoring many files cannot flood the log (session 0's stderr is the journal) */
@@ -240,53 +119,32 @@ static void stored_sd_warn( const char *what, const struct stat *st )
     else fprintf( stderr, "wineserver: stored descriptors: %s\n", what );
 }
 
-static int read_random( void *buffer, size_t size )
-{
-    int fd = open( "/dev/urandom", O_RDONLY | O_CLOEXEC );
-    ssize_t ret;
-
-    if (fd == -1) return 0;
-    ret = read( fd, buffer, size );
-    close( fd );
-    return ret == (ssize_t)size;
-}
-
 /* the machine key: session 0 only, in its prefix, created on first use; anything unexpected disables the feature */
 static int load_key(void)
 {
-    struct stat st;
-    int fd;
+    ssize_t got;
 
     if (key_state) return key_state > 0;
     key_state = -1;
     if (!session0_server || config_dir_fd == -1) return 0;
 
-    fd = openat( config_dir_fd, STORED_SD_KEY_FILE, O_RDONLY | O_NOFOLLOW | O_CLOEXEC );
-    if (fd == -1 && errno == ENOENT)
+    if (!(got = wex_secret_read( config_dir_fd, STORED_SD_KEY_FILE, machine_key, 0, sizeof(machine_key) )))
     {
         unsigned char key[32];
 
-        if (!read_random( key, sizeof(key) )) { stored_sd_warn( "no random source for the key", NULL ); return 0; }
-        fd = openat( config_dir_fd, STORED_SD_KEY_FILE, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600 );
-        if (fd != -1)
-        {
-            int ok = write( fd, key, sizeof(key) ) == sizeof(key) && !fsync( fd );
-            close( fd );
-            if (!ok) unlinkat( config_dir_fd, STORED_SD_KEY_FILE, 0 );
-        }
-        memset( key, 0, sizeof(key) );
-        fd = openat( config_dir_fd, STORED_SD_KEY_FILE, O_RDONLY | O_NOFOLLOW | O_CLOEXEC );
+        if (!wex_random( key, sizeof(key) )) { stored_sd_warn( "no random source for the key", NULL ); return 0; }
+        /* atomic (DPAPI_SECRETS.md C4): a lost race reads the winner's key */
+        if (wex_secret_create( config_dir_fd, STORED_SD_KEY_FILE, key, sizeof(key) ) < 0)
+            stored_sd_warn( "the key cannot be created", NULL );
+        wex_secret_wipe( key, sizeof(key) );
+        got = wex_secret_read( config_dir_fd, STORED_SD_KEY_FILE, machine_key, 0, sizeof(machine_key) );
     }
-    if (fd == -1) { stored_sd_warn( "the key cannot be opened", NULL ); return 0; }
-    if (fstat( fd, &st ) || !S_ISREG( st.st_mode ) || st.st_uid != getuid() || (st.st_mode & 077) ||
-        st.st_size != sizeof(machine_key) || read( fd, machine_key, sizeof(machine_key) ) != sizeof(machine_key))
+    if (got != sizeof(machine_key))
     {
-        close( fd );
-        memset( machine_key, 0, sizeof(machine_key) );
+        wex_secret_wipe( machine_key, sizeof(machine_key) );
         stored_sd_warn( "the key is not a private 32-byte file of this account", NULL );
         return 0;
     }
-    close( fd );
     key_state = 1;
     return 1;
 }

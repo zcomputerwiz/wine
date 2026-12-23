@@ -55,6 +55,9 @@ struct container
     DWORD       type;
     struct key *exch_key;
     struct key *sign_key;
+    /* WineExplorer (BXSRV-12): stored, but did not open now; never replaced (as in rsaenh) */
+    BOOL        exch_closed;
+    BOOL        sign_closed;
     char        name[MAX_PATH];
     DWORD       alg_idx;
 };
@@ -347,7 +350,28 @@ static struct key *import_key( ALG_ID algid, const BYTE *input, DWORD input_len,
     return key;
 }
 
-static struct key *read_key( HKEY hkey, DWORD keyspec, DWORD flags )
+/* WineExplorer (BXSRV-12): is this a format of crypt32's whose key comes from the server ("Wine Crypt32 v2" or a later
+ * version, protectdata.c)? That key may be out of reach for a while; anything else that does not open is no key at all */
+static BOOL is_server_protected( const BYTE *data, DWORD len )
+{
+    static const char magic[] = "Wine Crypt32 v";
+
+    return len > sizeof(DWORD) + sizeof(magic) && !memcmp( data + sizeof(DWORD), magic, sizeof(magic) - 1 );
+}
+
+/* may a key pair of this algorithm be put into the container? Not over one that is stored but did not open */
+static BOOL check_key_slot( const struct container *container, ALG_ID algid )
+{
+    BOOL closed = FALSE;
+
+    if (algid == AT_SIGNATURE || algid == CALG_DSS_SIGN) closed = container->sign_closed;
+    else if (algid == AT_KEYEXCHANGE || algid == CALG_DH_SF) closed = container->exch_closed;
+    if (closed) SetLastError( NTE_BAD_KEY_STATE );
+    return !closed;
+}
+
+/* closed: a key pair is stored but did not open */
+static struct key *read_key( HKEY hkey, DWORD keyspec, DWORD flags, BOOL *closed )
 {
     const WCHAR *value;
     DWORD type, len;
@@ -355,9 +379,16 @@ static struct key *read_key( HKEY hkey, DWORD keyspec, DWORD flags )
     DATA_BLOB blob_in, blob_out;
     ALG_ID algid;
     struct key *key = NULL;
+    LONG err;
 
+    *closed = FALSE;
     if (!(value = map_keyspec_to_keypair_name( keyspec, &algid ))) return NULL;
-    if (RegQueryValueExW( hkey, value, 0, &type, NULL, &len )) return NULL;
+    if ((err = RegQueryValueExW( hkey, value, 0, &type, NULL, &len )))
+    {
+        *closed = err != ERROR_FILE_NOT_FOUND;
+        return NULL;
+    }
+    *closed = TRUE;  /* until it is read, or found to be no key of ours */
     if (!(data = malloc( len ))) return NULL;
 
     if (!RegQueryValueExW( hkey, value, 0, &type, data, &len ))
@@ -369,6 +400,8 @@ static struct key *read_key( HKEY hkey, DWORD keyspec, DWORD flags )
             key = import_key( algid, blob_out.pbData, blob_out.cbData, flags );
             LocalFree( blob_out.pbData );
         }
+        *closed = !key && is_server_protected( data, len );
+        if (*closed) WARN( "the stored key pair %s cannot be opened now\n", debugstr_w(value) );
     }
 
     free( data );
@@ -395,8 +428,8 @@ static struct container *read_key_container( const char *name, DWORD flags, DWOR
 
     if ((ret = create_key_container( name, flags, type, FALSE )))
     {
-        ret->exch_key = read_key( hkey, AT_KEYEXCHANGE, protect_flags );
-        ret->sign_key = read_key( hkey, AT_SIGNATURE, protect_flags );
+        ret->exch_key = read_key( hkey, AT_KEYEXCHANGE, protect_flags, &ret->exch_closed );
+        ret->sign_key = read_key( hkey, AT_SIGNATURE, protect_flags, &ret->sign_closed );
     }
 
     RegCloseKey( hkey );
@@ -714,6 +747,7 @@ static BOOL generate_key( struct container *container, ALG_ID algid, DWORD bitle
     if (algid == AT_SIGNATURE) algid = CALG_DSS_SIGN;
     else if (algid == AT_KEYEXCHANGE) algid = CALG_DH_SF;
 
+    if (!check_key_slot( container, algid )) return FALSE;
     if (!(key = create_key( algid, bitlen, flags ))) return FALSE;
     if (!(key->group = SymCryptDlgroupAllocate( bitlen, 0 ))) goto error;
     if (SymCryptDlgroupGenerate( NULL, SYMCRYPT_DLGROUP_FIPS_186_2, key->group )) goto error;
@@ -811,6 +845,12 @@ static BOOL import_key_dss2( struct container *container, ALG_ID algid, const BY
 
     if (SymCryptDlkeyHasPrivateKey( key->handle ))
     {
+        if (!check_key_slot( container, algid ))
+        {
+            destroy_key( key );
+            SetLastError( NTE_BAD_KEY_STATE );
+            return FALSE;
+        }
         switch (algid)
         {
         case CALG_DH_SF:
@@ -945,12 +985,12 @@ BOOL WINAPI CPGetUserKey( HCRYPTPROV hprov, DWORD keyspec, HCRYPTKEY *ret_key )
     switch (keyspec)
     {
     case AT_KEYEXCHANGE:
-        if (!container->exch_key) SetLastError( NTE_NO_KEY );
+        if (!container->exch_key) SetLastError( container->exch_closed ? NTE_BAD_KEY_STATE : NTE_NO_KEY );
         else if ((*ret_key = (HCRYPTKEY)duplicate_key( container->exch_key ))) ret = TRUE;
         break;
 
     case AT_SIGNATURE:
-        if (!container->sign_key) SetLastError( NTE_NO_KEY );
+        if (!container->sign_key) SetLastError( container->sign_closed ? NTE_BAD_KEY_STATE : NTE_NO_KEY );
         else if ((*ret_key = (HCRYPTKEY)duplicate_key( container->sign_key ))) ret = TRUE;
         break;
 

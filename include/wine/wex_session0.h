@@ -30,10 +30,12 @@
 /* the link message from a user's server to session 0: header, then the token description; SCM_RIGHTS carries
  * the channel. Session 0 answers with a reply. One message per connection. */
 #define WEX_SESSION0_MAGIC    0x30535857  /* "WXS0" */
-#define WEX_SESSION0_VERSION  17  /* 10: X5; 11: B164, PIPE carries the opener's access; 12: X1; 13: B84, the
+#define WEX_SESSION0_VERSION  19  /* 10: X5; 11: B164, PIPE carries the opener's access; 12: X1; 13: B84, the
                                    * elevation policy in the SESSION_ID reply; 14: B104, PIPE carries the
                                    * opener's quality of service; 15: B216, LAUNCH; 16: B241, ROOT_LAUNCH;
-                                   * 17: B284, PIPE_OPEN and PIPE_WAIT X calls from session 0 */
+                                   * 17: B284, PIPE_OPEN and PIPE_WAIT X calls from session 0;
+                                   * 18: BXSRV-23, read acknowledgements on the pipe bridge;
+                                   * 19: BXSRV-12, the PROTECT X call */
 #define WEX_SESSION0_MAX_MSG  65536
 
 struct wex_session0_request
@@ -158,7 +160,10 @@ struct wex_session0_order_reply
 #define WEX_X_PIPE_OPEN       20  /* B284: session 0 to a user's server: struct wex_x_pipe_open, the session 0 caller's
                                    * description, then the name (WCHARs); reply: struct wex_x_pipe_open_reply and one
                                    * descriptor, session 0's end of a stream socket joined to a listening instance */
-#define WEX_X_LAST_TYPE       20  /* a new type goes into session0_x.c's x_type_desc too (checked at compile time) */
+#define WEX_X_PROTECT         21  /* BXSRV-12 (docs/DPAPI_SECRETS.md 4.2, 4.3): struct wex_x_protect_req, then for the
+                                   * user scope the SID; a user's server asks session 0 for the machine's key, session 0
+                                   * asks a user's server for that user's key; reply: struct wex_x_protect_reply */
+#define WEX_X_LAST_TYPE       21  /* a new type goes into session0_x.c's x_type_desc too (checked at compile time) */
 #define WEX_X_REPLY           0x80000000
 
 /* OPEN kinds; the lab build has its counter */
@@ -213,6 +218,21 @@ struct wex_x_pipe_open_reply
 {
     unsigned int       granted;     /* what the user's server granted (pipe_client_check) */
     unsigned int       server_session; /* the server end's session (GetNamedPipeServerSessionId in session 0) */
+};
+
+/* BXSRV-12: the key of a CryptProtectData blob from another server; only a derived key ever crosses, never a secret */
+struct wex_x_protect_req
+{
+    unsigned int       scope;       /* WEX_PROTECT_SCOPE_* */
+    unsigned int       flags;       /* WEX_PROTECT_NEW: make the secret if there is none (id is then ignored) */
+    unsigned char      id[16];      /* the blob's secret id */
+    unsigned char      salt[16];    /* the blob's salt (drawn by the asking server for a new blob) */
+};
+struct wex_x_protect_reply
+{
+    unsigned char      key[32];
+    unsigned char      id[16];
+    unsigned char      salt[16];    /* the request's */
 };
 
 /* X5 (M1, C1): the object types of WEX_X_KIND_GLOBAL, each one entry of the routing's table */

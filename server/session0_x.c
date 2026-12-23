@@ -336,6 +336,7 @@ static const unsigned char x_type_desc[] =
     [WEX_X_DUP] = 1,    /* BWO-13: a duplicate's caller and destination */
     [WEX_X_PIPE_WAIT] = 0,
     [WEX_X_PIPE_OPEN] = 1, /* B284: the session 0 opener */
+    [WEX_X_PROTECT] = 0,   /* BXSRV-12: no caller identity crosses (DPAPI_SECRETS.md 4.3) */
 };
 C_ASSERT( ARRAY_SIZE(x_type_desc) == WEX_X_LAST_TYPE + 1 );
 
@@ -1703,6 +1704,9 @@ static void x_serve( struct x_conn *conn, const struct wex_x_header *hdr, const 
     case WEX_X_PIPE_WAIT:   /* B284: session 0 to a user's server (session0_xpipe.c) */
     case WEX_X_PIPE_OPEN:
         x_pipe_serve( conn->peer, hdr, body, size );
+        return;
+    case WEX_X_PROTECT:     /* BXSRV-12 (wex_protect.c) */
+        x_protect_serve( conn->peer, hdr, body, size );
         return;
     case WEX_X_WAIT:  /* X1 */
         x_serve_wait( conn, hdr, body, size );
