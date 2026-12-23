@@ -107,22 +107,37 @@ extern int sysrun_owns_for_current( const struct stat *st );
 /* is this a folder of the machine root: the system group's, and root's, that account's or session 0's? */
 extern int sysrun_is_machine_folder( const struct stat *st );
 /* the file system uid becomes that account's for a change by its owner; returns 1 for sysrun_owner_drop() */
-extern int sysrun_owner_raise( const struct stat *st );
+extern int sysrun_owner_raise( int fd, const struct stat *st );
 extern void sysrun_owner_drop( int raised );
 /* an elevated program moved or linked a file of the user's own into the machine root: say so in the log */
 extern void sysrun_log_user_file( const struct stat *st, const char *name, int link );
 
-/* file operations on a Unix path, run with the system group if the requesting client has it */
+/* BXSRV-37: which of the server's descriptors were opened with the system group. A change through any other has the user's
+ * rights only. A descriptor that does not come from sysrun_open has to be noted as 0: the number may have been used before */
+#define SYSRUN_FD_MACHINE 1  /* opened with the group, in the machine root */
+#define SYSRUN_FD_USERS   2  /* opened for an elevated program elsewhere */
+extern void sysrun_note_fd( int fd, int note );
+extern int sysrun_get_fd_note( int fd );
+extern int sysrun_get_name_note( const char *path );
+extern int sysrun_check_name( const char *path, int fd );
+extern int sysrun_fd_in_place( int fd );
+extern int sysrun_raise_for_fd( int fd );
+/* the server's folder is now an open one, for names relative to it: was that opened with the system group? */
+extern void sysrun_set_base( int ok );
+
+/* file operations on a Unix path, run with the system group if the requesting client has it and the path leads into the machine
+ * root without a user's link (BXSRV-37) */
 extern int sysrun_mkdir( const char *path, mode_t mode );
 extern int sysrun_rmdir( const char *path );
 extern int sysrun_open( const char *path, int flags, mode_t mode );
-extern int sysrun_rename( const char *old, const char *new );
-extern int sysrun_link( const char *old, const char *new );
+extern int sysrun_rename( const char *old, int old_ok, const char *new, int new_ok );
+extern int sysrun_link( const char *old, int old_ok, const char *new, int new_ok );
 extern int sysrun_unlink( const char *path );
-/* the same for a file that is removed when it is closed: sysrun_raise() has returned 1 for it */
-extern int sysrun_remove_raised( const char *path, int is_dir );
+/* the same for a file that is removed when it is closed */
+extern int sysrun_remove_closed( const char *path, int note, dev_t dev, ino_t ino );
 extern int sysrun_stat( const char *path, struct stat *st );
 extern int sysrun_lstat( const char *path, struct stat *st );
+extern int sysrun_fstatat( int dir, const char *path, struct stat *st, int flags );
 extern char *sysrun_realpath( const char *path );
 
 #endif  /* __WINE_SERVER_SYSRUN_H */
