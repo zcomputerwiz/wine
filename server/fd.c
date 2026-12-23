@@ -133,7 +133,7 @@ struct closed_fd
     int             unix_fd;    /* the unix file descriptor */
     unsigned int    disp_flags; /* the disposition flags */
     char           *unix_name;  /* name to unlink on close, points to parent fd unix_name */
-    int             sysrun;     /* opened for a client that runs with the system group */
+    int             sysrun;     /* where its name is, for an elevated program (SYSRUN_FD_*) */
 };
 
 struct fd
@@ -1060,14 +1060,14 @@ static void unlink_closed_fd( struct inode *inode, struct closed_fd *fd )
     /* make sure it is still the same file; the check needs the same rights as the unlink (B28: in a directory only
      * the system group can search, the user's rights do not see the file and nothing was deleted) */
     struct stat st;
-    int raised = fd->sysrun ? sysrun_raise() : 0;  /* only a file that a system group client opened */
+
+    /* only a file that an elevated program opened */
+    if (fd->sysrun && sysrun_remove_closed( fd->unix_name, fd->sysrun, inode->device->dev, inode->ino )) return;
     if (!stat( fd->unix_name, &st ) && st.st_dev == inode->device->dev && st.st_ino == inode->ino)
     {
-        if (raised) sysrun_remove_raised( fd->unix_name, S_ISDIR(st.st_mode) );
-        else if (S_ISDIR(st.st_mode)) rmdir( fd->unix_name );
+        if (S_ISDIR(st.st_mode)) rmdir( fd->unix_name );
         else unlink( fd->unix_name );
     }
-    sysrun_drop( raised );
 }
 
 /* close all pending file descriptors in the closed list */
@@ -1844,7 +1844,8 @@ struct fd *dup_fd_object( struct fd *orig, unsigned int access, unsigned int sha
         }
         closed->unix_fd = fd->unix_fd;
         closed->disp_flags = 0;
-        closed->sysrun = orig->closed && orig->closed->sysrun;
+        closed->sysrun = orig->closed ? orig->closed->sysrun : 0;
+        sysrun_note_fd( fd->unix_fd, sysrun_get_fd_note( orig->unix_fd ) );
         closed->unix_name = fd->unix_name;
         fd->closed = closed;
         fd->inode = (struct inode *)grab_object( orig->inode );
@@ -1860,6 +1861,7 @@ struct fd *dup_fd_object( struct fd *orig, unsigned int access, unsigned int sha
         file_set_error();
         goto failed;
     }
+    else sysrun_note_fd( fd->unix_fd, 0 );
     return fd;
 
 failed:
@@ -2069,7 +2071,7 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
     struct stat st;
     struct closed_fd *closed_fd;
     struct fd *fd;
-    int root_fd = -1, locked_dir = 0;
+    int root_fd = -1, locked_dir = 0, name_note;
     struct e1s_profile_parent e1s_parent = { -1, NULL };
     char *path;
 
@@ -2097,6 +2099,7 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
             root_fd = -1;
             goto error;
         }
+        sysrun_set_base( sysrun_fd_in_place( root_fd ) );
     }
 
     if ((options & FILE_DIRECTORY_FILE) && is_replace_file_disposition( disposition ))
@@ -2165,7 +2168,7 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
             struct stat st_link;
 
             if (link_path && !sysrun_lstat( link_path, &st_link ) && S_ISLNK( st_link.st_mode ) &&
-                !sysrun_unlink( link_path ))
+                !(root && !sysrun_fd_in_place( root_fd ) ? unlink( link_path ) : sysrun_unlink( link_path )))
                 fd->unix_fd = open_file_or_dir( name, disposition == FILE_OVERWRITE_IF ? access | FILE_WRITE_DATA : access,
                                                 O_CREAT | O_EXCL, *mode );
             else errno = EACCES;
@@ -2221,6 +2224,7 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
             goto error;
         }
 
+        name_note = sysrun_get_fd_note( fd->unix_fd );
         if ((path = dup_fd_name( root, name )))
         {
             struct stat st_link;
@@ -2229,6 +2233,9 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
                 char *dir = strdup( path );
                 char *slash = strrchr( dir, '/' );
                 char *can_dir;
+
+                /* (a name below an open folder is that folder's real one, as in set_fd_name) */
+                name_note = root && !sysrun_fd_in_place( root_fd ) ? SYSRUN_FD_USERS : sysrun_get_name_note( path );
                 if (slash && slash != dir)
                 {
                     *slash = 0;
@@ -2248,7 +2255,7 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
         closed_fd->unix_fd = fd->unix_fd;
         closed_fd->unix_name = fd->unix_name;
         closed_fd->disp_flags = 0;
-        closed_fd->sysrun = sysrun_process_privileged( current ? current->process : NULL );
+        closed_fd->sysrun = name_note;
         fd->inode = inode;
         fd->closed = closed_fd;
         fd->cacheable = !inode->device->removable;
@@ -2340,6 +2347,7 @@ struct fd *create_anonymous_fd( const struct fd_ops *fd_user_ops, int unix_fd, s
         set_fd_user( fd, fd_user_ops, user );
         fd->unix_fd = unix_fd;
         fd->options = options;
+        sysrun_note_fd( unix_fd, 0 );
         return fd;
     }
     close( unix_fd );
@@ -2724,8 +2732,8 @@ static void set_reparse_point( struct fd *fd, struct async *async )
     }
 
     /* WineExplorer BXSRV-25: for an extended attribute the kernel asks for write access to the file, not to the descriptor */
-    raised = sysrun_raise_for_current();
-    owner = sysrun_owner_raise( &st );
+    raised = sysrun_raise_for_fd( fd->unix_fd );
+    owner = sysrun_owner_raise( fd->unix_fd, &st );
     if ((ret = xattr_fset( fd->unix_fd, XATTR_REPARSE, get_req_data(), get_req_data_size() )) < 0) file_set_error();
     sysrun_owner_drop( owner );
     sysrun_drop( raised );
@@ -2741,7 +2749,7 @@ static void set_reparse_point( struct fd *fd, struct async *async )
         memcpy( reparse_name, fd->unix_name, len );
         strcpy( reparse_name + len, "?" );
 
-        if (sysrun_rename( fd->unix_name, reparse_name ))
+        if (sysrun_rename( fd->unix_name, fd->closed->sysrun == SYSRUN_FD_MACHINE, reparse_name, fd->closed->sysrun == SYSRUN_FD_MACHINE ))
         {
             free( reparse_name );
             return;
@@ -2839,7 +2847,7 @@ static void delete_reparse_point( struct fd *fd, struct async *async )
     memcpy( base_name, fd->unix_name, len - 1 );
     base_name[len - 1] = 0;
 
-    if (sysrun_rename( fd->unix_name, base_name ) < 0)
+    if (sysrun_rename( fd->unix_name, fd->closed->sysrun == SYSRUN_FD_MACHINE, base_name, fd->closed->sysrun == SYSRUN_FD_MACHINE ) < 0)
     {
         file_set_error();
         free( base_name );
@@ -2849,8 +2857,8 @@ static void delete_reparse_point( struct fd *fd, struct async *async )
     free( fd->unix_name );
     fd->closed->unix_name = fd->unix_name = base_name;
 
-    raised = sysrun_raise_for_current();
-    owner = !fstat( fd->unix_fd, &st ) && sysrun_owner_raise( &st );
+    raised = sysrun_raise_for_fd( fd->unix_fd );
+    owner = !fstat( fd->unix_fd, &st ) && sysrun_owner_raise( fd->unix_fd, &st );
     xattr_fremove( fd->unix_fd, XATTR_REPARSE );
     sysrun_owner_drop( owner );
     sysrun_drop( raised );
@@ -3146,6 +3154,8 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
     struct stat st, st2;
     char *name;
     const unsigned int replace = flags & FILE_RENAME_REPLACE_IF_EXISTS;
+    /* a name below an open folder is that folder's real one: good for the system group only if the folder was opened with it */
+    const int name_ok = !root || sysrun_fd_in_place( root->unix_fd );
 
     if (!fd->inode || !fd->unix_name)
     {
@@ -3234,7 +3244,7 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
         /* rename() cannot replace files with directories */
         if (create_link || S_ISDIR( st2.st_mode ))
         {
-            if (sysrun_unlink( name ))
+            if (name_ok ? sysrun_unlink( name ) : unlink( name ))
             {
                 file_set_error();
                 goto failed;
@@ -3244,7 +3254,7 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
 
     if (create_link)
     {
-        if (sysrun_link( fd->unix_name, name ))
+        if (sysrun_link( fd->unix_name, fd->closed->sysrun == SYSRUN_FD_MACHINE, name, name_ok ))
             file_set_error();
         else if (!fstat( fd->unix_fd, &st ))
             sysrun_log_user_file( &st, name, 1 );
@@ -3252,7 +3262,7 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
         return;
     }
 
-    if (sysrun_rename( fd->unix_name, name ))
+    if (sysrun_rename( fd->unix_name, fd->closed->sysrun == SYSRUN_FD_MACHINE, name, name_ok ))
     {
         file_set_error();
         goto failed;
@@ -3274,6 +3284,7 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
     fd->nt_name = dup_nt_name( root, nt_name, &fd->nt_namelen );
     free( fd->unix_name );
     fd->closed->unix_name = fd->unix_name = sysrun_realpath( name );
+    fd->closed->sysrun = name_ok ? sysrun_get_name_note( name ) : 0;  /* for the client that chose the name */
     free( name );
     if (!fd->unix_name)
         set_error( STATUS_NO_MEMORY );

@@ -254,7 +254,7 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
         const struct sid *owner = sd ? sd_get_owner( sd ) : NULL;
         size_t end = strlen( name );
         char *slash = NULL, saved = 0;
-        int dir_fd = root ? get_unix_fd( root ) : AT_FDCWD, raised;
+        int dir_fd = root ? get_unix_fd( root ) : AT_FDCWD;
         struct stat st_dir;
 
         while (end > 1 && name[end - 1] == '/') end--;  /* "dir/" names dir, whose parent is wanted */
@@ -276,9 +276,8 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
             /* ponytail: the parent is looked up apart from the create; one who can swap a component of the creator's
              * path in between controls where the file goes anyway (a create in place would need open_fd's help) */
             if (slash) { saved = slash[1]; slash[1] = 0; }
-            raised = sysrun_raise_for_current();  /* the user may not search a folder that an elevated program locked */
-            if (fstatat( dir_fd, slash ? name : ".", &st_dir, 0 )) st_dir.st_mode = 0;  /* open_fd reports it */
-            sysrun_drop( raised );
+            /* (with the system group: the user may not search a folder that an elevated program locked) */
+            if (sysrun_fstatat( dir_fd, slash ? name : ".", &st_dir, 0 )) memset( &st_dir, 0, sizeof(st_dir) );  /* open_fd reports it */
             if (!sd)
                 /* BXSRV-25 (Q1), BWO-2: C:\ProgramData and the folders made there without a descriptor of their own. On
                  * Windows they inherit an entry that lets every user add files and folders, which only their maker or an
@@ -319,15 +318,10 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
     if ((open_folder || (sd && sysrun_machine_root())) && disposition != FILE_OPEN && disposition != FILE_OVERWRITE)
     {
         struct stat st_old;
-        int dir_fd = root ? get_unix_fd( root ) : AT_FDCWD, raised;
+        int dir_fd = root ? get_unix_fd( root ) : AT_FDCWD;
 
         if (dir_fd == -1) clear_error();
-        else
-        {
-            raised = sysrun_raise_for_current();
-            is_new = fstatat( dir_fd, name, &st_old, AT_SYMLINK_NOFOLLOW ) == -1 && errno == ENOENT;
-            sysrun_drop( raised );
-        }
+        else is_new = sysrun_fstatat( dir_fd, name, &st_old, AT_SYMLINK_NOFOLLOW ) == -1 && errno == ENOENT;
     }
     wanted = mode;
     fd = open_fd( root, name, nt_name, &mode, access, sharing, disposition, options );
@@ -669,7 +663,7 @@ void sd_set_inherited_users( int unix_fd, const struct security_descriptor *sd )
     }
     if (!inheritable) return;
 
-    raised = sysrun_raise_for_current();
+    raised = sysrun_raise_for_fd( unix_fd );
     if ((size = fgetxattr( unix_fd, name, &posix, sizeof(posix) )) >= (ssize_t)sizeof(posix.version) && posix.version == 2)
     {
         /* a user's folder: only when its default ACL comes from the machine root */
@@ -679,7 +673,7 @@ void sd_set_inherited_users( int unix_fd, const struct security_descriptor *sd )
         {
             if (posix.entry[i].tag != 0x20 /* ACL_OTHER */ || posix.entry[i].perm == users) continue;
             posix.entry[i].perm = users;
-            owner = st.st_uid != getuid() && sysrun_owner_raise( &st );
+            owner = st.st_uid != getuid() && sysrun_owner_raise( unix_fd, &st );
             if (fsetxattr( unix_fd, name, &posix, size, 0 ))
                 fprintf( stderr, "wineserver: a folder's rights for new files were not set: %s\n", strerror( errno ));
             sysrun_owner_drop( owner );
@@ -806,7 +800,7 @@ static int file_set_sd_mode( struct object *obj, const struct security_descripto
 }
 
 /* times and attributes of a file or folder that belongs to admins_user (BXSRV-25). The caller must be of the system role
- * (sysrun_owns_for_current), and that is the check: a handle's FILE_WRITE_ATTRIBUTES proves nothing, since such an open is
+ * (sysrun_owns_for_current) and the file opened with the system group (BXSRV-37), and that is the check: a handle's FILE_WRITE_ATTRIBUTES proves nothing, since such an open is
  * read-only for Linux and any program that can read the file gets it, and kernelbase's SetFileAttributes opens without
  * it. The caller names attributes, never mode bits. */
 DECL_HANDLER(set_owned_file_info)
@@ -851,8 +845,8 @@ DECL_HANDLER(set_owned_file_info)
     if (!S_ISDIR( st.st_mode ) && (req->attributes & FILE_ATTRIBUTE_READONLY)) mode &= ~0222;
     else mode |= 0600 | ((mode & 040) >> 1);
 
-    raised = sysrun_raise_for_current();
-    if ((owner = sysrun_owner_raise( &st )))
+    raised = sysrun_raise_for_fd( unix_fd );
+    if ((owner = sysrun_owner_raise( unix_fd, &st )))
     {
         /* the attribute first: with the write bits gone nobody may set it */
         len = snprintf( data, sizeof(data), "0x%x", stored );
@@ -881,7 +875,7 @@ int sysrun_fchmod( int fd, mode_t mode )
     char name[32];
     const char *path = path_fd_name( fd, name );
     struct stat st = { 0 };
-    int raised = sysrun_raise_for_current(), owner = raised && !fstat( fd, &st ) && sysrun_owner_raise( &st ), ret;
+    int raised = sysrun_raise_for_fd( fd ), owner = raised && !fstat( fd, &st ) && sysrun_owner_raise( fd, &st ), ret;
 
     if (raised) mode &= ~(S_ISUID | (S_ISDIR( st.st_mode ) ? 0 : S_ISGID));  /* no program ever makes such a file here */
     ret = path ? chmod( path, mode ) : fchmod( fd, mode );
