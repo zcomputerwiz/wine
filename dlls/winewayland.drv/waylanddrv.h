@@ -387,6 +387,9 @@ struct wayland_surface
     double wex_host_scale;  /* and the scale it was converted at */
 
     struct wayland_surface_config pending, requested, processing, current;
+    /* the state last asked of the compositor, until a config of its is taken over */
+    BOOL state_asked;
+    enum wayland_surface_config_state asked_state;
     BOOL resizing;
     struct wayland_window_config window;
     int content_width, content_height;
