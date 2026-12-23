@@ -44,8 +44,6 @@
 #define WIDL_using_Windows_System
 #define WIDL_using_Windows_Storage_Streams
 #define WIDL_using_Windows_Foundation_Collections
-#define WIDL_using_Windows_Web_Http
-#define WIDL_using_Windows_Web_Http_Filters
 #define WIDL_using_Windows_System_Power
 #define WIDL_using_Windows_Management_Core
 #define WIDL_using_Windows_Storage
@@ -76,7 +74,6 @@
 #include "windows.applicationmodel.useractivities.h"
 #define WIDL_using_Windows_UI_StartScreen
 #include "windows.system.display.h"
-#include "windows.web.http.h"
 #include "windows.system.power.h"
 #include "windows.management.core.h"
 #include "windows.security.authorization.appcapabilityaccess.h"
@@ -142,8 +139,6 @@ extern IActivationFactory *user_activity_content_info_factory;
 extern IActivationFactory *jump_list_factory;
 extern IActivationFactory *jump_list_item_factory;
 extern IActivationFactory *display_request_factory;
-extern IActivationFactory *http_client_factory;
-extern IActivationFactory *http_filter_factory;
 extern IActivationFactory *power_manager_factory;
 extern IActivationFactory *app_capability_factory;
 extern IActivationFactory *application_data_manager_factory;
