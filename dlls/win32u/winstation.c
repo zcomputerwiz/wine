@@ -348,8 +348,8 @@ BOOL is_virtual_desktop(void)
     return ret;
 }
 
-/* a virtual desktop that shows the monitors of the host when there are several (the session's desktop) */
-BOOL is_host_monitors_desktop(void)
+/* the desktop of a session, X11 or Wayland, whose windows Wine itself keeps on the monitors that there are */
+BOOL desktop_follows_monitors(void)
 {
     struct object_lock lock = OBJECT_LOCK_INIT;
     const desktop_shm_t *desktop_shm;
@@ -357,7 +357,13 @@ BOOL is_host_monitors_desktop(void)
 
     while ((status = get_shared_desktop( &lock, &desktop_shm )) == STATUS_PENDING) flags = desktop_shm->flags;
     if (status) return FALSE;
-    return (flags & DF_WINE_VIRTUAL_DESKTOP) && (flags & DF_WINE_HOST_MONITORS);
+    return !!(flags & DF_WINE_HOST_MONITORS);
+}
+
+/* a virtual desktop that shows the monitors of the host when there are several (the X11 session's desktop) */
+BOOL is_host_monitors_desktop(void)
+{
+    return is_virtual_desktop() && desktop_follows_monitors();
 }
 
 BOOL is_service_process(void)

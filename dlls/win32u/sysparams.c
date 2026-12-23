@@ -3133,14 +3133,21 @@ static UINT get_monitor_places( struct monitor_place *places, UINT max )
     return count;
 }
 
-/* the edges keep their distance to those of the area: a window as large as the area stays so */
-static RECT follow_area( RECT rect, const RECT *old, const RECT *new )
+/* A maximized window has its frame outside of the work area, equally on each side. The old work area can be out of date
+ * (the taskbar sets it at any time), so the frame's width is taken where the window leaves its monitor; the taskbar is
+ * at one side only. */
+static RECT maximized_rect( const RECT *rect, const struct monitor_place *from, const RECT *work )
 {
-    rect.left += new->left - old->left;
-    rect.top += new->top - old->top;
-    rect.right += new->right - old->right;
-    rect.bottom += new->bottom - old->bottom;
-    return rect;
+    int frame = max( max( from->monitor.left - rect->left, rect->right - from->monitor.right ),
+                     max( from->monitor.top - rect->top, rect->bottom - from->monitor.bottom ));
+    RECT ret = *work;
+
+    frame = max( frame, 0 );
+    ret.left -= frame;
+    ret.top -= frame;
+    ret.right += frame;
+    ret.bottom += frame;
+    return ret;
 }
 
 /* The monitors of a desktop with those of the host (BINT-65) have changed: in the desktop's process, the windows follow
@@ -3154,9 +3161,11 @@ void move_windows_with_monitors(void)
     UINT new_count, context, i, j, k;
     HWND *list = NULL;
 
-    if (!is_host_monitors_desktop()) return;
     context = NtUserSetThreadDpiAwarenessContext( NTUSER_DPI_PER_MONITOR_AWARE );
-    if ((new_count = get_monitor_places( new, ARRAY_SIZE(new) )) && old_count) list = list_window_children( get_desktop_window() );
+    if ((new_count = get_monitor_places( new, ARRAY_SIZE(new) )) && old_count &&
+        desktop_follows_monitors()) /* else only remembered: the shell can set this after the desktop window is made */
+        list = list_window_children( get_desktop_window() );
+    TRACE( "%u monitors, before %u, windows follow %u\n", new_count, old_count, !!list );
     for (i = 0; list && list[i]; i++)
     {
         UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS, best = 0;
@@ -3182,7 +3191,10 @@ void move_windows_with_monitors(void)
                     (!(style & WS_MAXIMIZE) || EqualRect( &to->work, &from->work )))) continue;
 
         if (EqualRect( &rect, &from->monitor )) moved = to->monitor;
-        else if (style & WS_MAXIMIZE) moved = follow_area( rect, &from->work, &to->work );
+        else if ((style & WS_MAXIMIZE) && /* and not a program's own, smaller size */
+                 (rect.right - rect.left >= from->work.right - from->work.left ||
+                  rect.bottom - rect.top >= from->work.bottom - from->work.top))
+            moved = maximized_rect( &rect, from, &to->work );
         else
         {
             int dx, dy;
@@ -4806,7 +4818,7 @@ static void display_mode_changed( BOOL broadcast )
                       MAKELPARAM( current_mode.dmPelsWidth, current_mode.dmPelsHeight ) );
         /* a monitor plugged, unplugged or changed by the host: all windows are told, as on Windows. Each output of the
          * host reports for itself, so only once per change, and without waiting for programs that hang. */
-        if (is_host_monitors_desktop() && host_monitors_changed())
+        if (desktop_follows_monitors() && host_monitors_changed())
             send_notify_message( HWND_BROADCAST, WM_DISPLAYCHANGE, current_mode.dmBitsPerPel,
                                  MAKELPARAM( current_mode.dmPelsWidth, current_mode.dmPelsHeight ), FALSE );
     }
