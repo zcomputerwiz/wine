@@ -2253,6 +2253,7 @@ static int queue_mouse_message( struct desktop *desktop, user_handle_t win, cons
     struct hw_msg_source source = { IMDT_MOUSE, origin };
     lparam_t wparam = input->mouse.data << 16;
     const POINT *raw = &empty_raw;
+    user_handle_t msg_win = win;
     int wait = 0, x, y;
 
     static const unsigned int messages[] =
@@ -2319,6 +2320,24 @@ static int queue_mouse_message( struct desktop *desktop, user_handle_t win, cons
         y = desktop_shm->cursor.y;
     }
 
+    /* The host's window system goes on naming the window where a button was pressed until all are released. Windows does so for a
+     * capture only: once the mouse has left what was under it then, the one under it is told. Raw input keeps the window. */
+    if (!(state & 0x80))
+    {
+        if (flags & (MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_RIGHTDOWN | MOUSEEVENTF_MIDDLEDOWN | MOUSEEVENTF_XDOWN))
+            desktop->press_win = shallow_window_from_point( desktop, x, y );
+    }
+    else if (win)
+    {
+        user_handle_t under = shallow_window_from_point( desktop, x, y );
+
+        if (under != desktop->press_win && (thread = get_window_thread( win )))
+        {
+            if (!thread->queue->input->shared->capture) msg_win = under;
+            release_object( thread );
+        }
+    }
+
     if ((foreground = get_foreground_thread( desktop, win )))
     {
         memset( &raw_msg, 0, sizeof(raw_msg) );
@@ -2352,7 +2371,7 @@ static int queue_mouse_message( struct desktop *desktop, user_handle_t win, cons
         if (!(msg = alloc_hardware_message( input->mouse.info, source, time, 0 ))) return 0;
         msg_data = msg->data;
 
-        msg->win       = get_user_full_handle( win );
+        msg->win       = get_user_full_handle( msg_win );
         msg->msg       = messages[i];
         msg->wparam    = wparam;
         msg->lparam    = 0;
