@@ -1026,7 +1026,8 @@ int sysrun_get_name_note( const char *path )
 
 /* The name that the server keeps of an open file is made after the open, and somebody may have exchanged a folder on the way in between:
  * it is good for the group (SYSRUN_FD_MACHINE) only if it leads straight to this very file. A later exchange does no harm, because
- * the name has no link on the way. (An entry that is a link stands for the file that it leads to.) */
+ * the name has no link on the way. An entry that is a link is renamed and removed itself, whatever it leads to. One that is the file
+ * itself also asks how the file was opened: over a user's link it stays with the user's rights, although its real name is good. */
 int sysrun_check_name( const char *path, int fd )
 {
     struct stat st, st_fd;
@@ -1035,7 +1036,8 @@ int sysrun_check_name( const char *path, int fd )
 
     if (!is_elevated_client()) return 0;
     if (!raise_for_place( path, 0, &place )) return SYSRUN_FD_USERS;
-    ok = !fstat( fd, &st_fd ) && !fstatat( place.dir, place.leaf, &st, 0 ) && st.st_dev == st_fd.st_dev && st.st_ino == st_fd.st_ino;
+    ok = !fstatat( place.dir, place.leaf, &st, AT_SYMLINK_NOFOLLOW ) && (S_ISLNK( st.st_mode ) || sysrun_fd_in_place( fd )) &&
+         !fstat( fd, &st_fd ) && !fstatat( place.dir, place.leaf, &st, 0 ) && st.st_dev == st_fd.st_dev && st.st_ino == st_fd.st_ino;
     drop_place( &place );
     return ok ? SYSRUN_FD_MACHINE : SYSRUN_FD_USERS;
 }

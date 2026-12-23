@@ -2063,6 +2063,28 @@ unsigned int fd_owner_limit( struct fd *fd )
     return fd->owner_limit;
 }
 
+/* The name that is kept of an open file: the real one, but of a link its own, in the real folder */
+static char *get_unix_name( const char *path, int *is_link )
+{
+    char *dir, *slash, *can_dir, *ret = NULL;
+    struct stat st;
+
+    if ((*is_link = !sysrun_lstat( path, &st ) && S_ISLNK( st.st_mode )) && (dir = strdup( path )))
+    {
+        if ((slash = strrchr( dir, '/' )) && slash != dir)
+        {
+            *slash = 0;
+            if ((can_dir = sysrun_realpath( dir )))
+            {
+                if (asprintf( &ret, "%s/%s", can_dir, slash + 1 ) == -1) ret = NULL;
+                free( can_dir );
+            }
+        }
+        free( dir );
+    }
+    return ret ? ret : sysrun_realpath( path );
+}
+
 /* BXSRV-37: a name below an open folder is made from the folder's kept name: is that one good for the system group? */
 static int root_name_ok( struct fd *root )
 {
@@ -2077,7 +2099,7 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
     struct stat st;
     struct closed_fd *closed_fd;
     struct fd *fd;
-    int root_fd = -1, locked_dir = 0, name_note;
+    int root_fd = -1, locked_dir = 0, name_note, is_link;
     struct e1s_profile_parent e1s_parent = { -1, NULL };
     char *path;
 
@@ -2233,27 +2255,8 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
         name_note = sysrun_get_fd_note( fd->unix_fd );
         if ((path = dup_fd_name( root, name )))
         {
-            struct stat st_link;
-            if (sysrun_lstat( path, &st_link ) == 0 && S_ISLNK( st_link.st_mode ))
-            {
-                char *dir = strdup( path );
-                char *slash = strrchr( dir, '/' );
-                char *can_dir;
-
-                name_note = sysrun_get_name_note( path );
-                if (slash && slash != dir)
-                {
-                    *slash = 0;
-                    if ((can_dir = sysrun_realpath( dir )))
-                    {
-                        if (asprintf( &fd->unix_name, "%s/%s", can_dir, slash + 1 ) == -1)
-                            fd->unix_name = NULL;
-                        free( can_dir );
-                    }
-                }
-                free( dir );
-            }
-            if (!fd->unix_name) fd->unix_name = sysrun_realpath( path );
+            fd->unix_name = get_unix_name( path, &is_link );
+            if (is_link) name_note = sysrun_get_name_note( path );
             free( path );
         }
         if (name_note == SYSRUN_FD_MACHINE)
@@ -3162,6 +3165,7 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
     char *name;
     const unsigned int replace = flags & FILE_RENAME_REPLACE_IF_EXISTS;
     const int name_ok = root_name_ok( root );
+    int is_link;
 
     if (!fd->inode || !fd->unix_name)
     {
@@ -3289,7 +3293,7 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
     free( fd->nt_name );
     fd->nt_name = dup_nt_name( root, nt_name, &fd->nt_namelen );
     free( fd->unix_name );
-    fd->closed->unix_name = fd->unix_name = sysrun_realpath( name );
+    fd->closed->unix_name = fd->unix_name = get_unix_name( name, &is_link );
     /* for the client that chose the name */
     fd->closed->sysrun = name_ok ? sysrun_get_name_note( name ) : 0;
     if (fd->closed->sysrun == SYSRUN_FD_MACHINE)
