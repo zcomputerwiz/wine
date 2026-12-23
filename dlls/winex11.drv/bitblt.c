@@ -1817,6 +1817,8 @@ static void x11drv_surface_set_clip( struct window_surface *window_surface, cons
 /***********************************************************************
  *           x11drv_surface_flush
  */
+/* Called with the surface's lock held: it must not take the window data lock. sync_window_surface_shape and
+ * sync_empty_window_shape take the surface's lock with the window data locked (the Wayland driver has the other order). */
 static BOOL x11drv_surface_flush( struct window_surface *window_surface, const RECT *rect, const RECT *dirty,
                                   const BITMAPINFO *color_info, const void *color_bits, BOOL shape_changed,
                                   const BITMAPINFO *shape_info, const void *shape_bits )
@@ -2020,6 +2022,11 @@ void sync_window_surface_shape( struct x11drv_win_data *data, struct window_surf
     {
         data->unshaped = FALSE;
         if (window_surface->funcs != &x11drv_surface_funcs) return;
+        /* UpdateLayeredWindow draws and sets the alpha mask only after this: the old shape stays until its flush, else
+         * the transparent parts would be seen for a moment at each change of size */
+        if (data->layered) return;
+        /* read without the lock: it only ever becomes TRUE, and a drawing thread can hold the lock for long */
+        if (get_x11_surface( window_surface )->shape_synced) return;
         pthread_mutex_lock( &window_surface->mutex );
         if (!get_x11_surface( window_surface )->shape_synced && !window_surface->shape_region &&
             !window_surface->shape_bitmap && window_surface->color_key == CLR_INVALID && !window_surface->alpha_mask)
