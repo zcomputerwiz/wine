@@ -71,6 +71,54 @@ static unsigned int next_evicted;
 static HANDLE io_event;
 static BOOL broker_changed;
 
+/* A program that starts together with the shell sets its window's attributes before the broker serves the desktop, and
+ * often never again: they are handed over by a timer, 100 ms apart for 2 s and then each second for 30 s. A failed call
+ * of the program itself starts the count anew. */
+#define DWM_RETRY_FAST 20
+#define DWM_RETRY_MAX  50
+static TP_TIMER *retry_timer;
+static unsigned int retry_count;
+static BOOL retry_armed;
+static DWORD retry_thread;
+
+static void CALLBACK retry_proc( TP_CALLBACK_INSTANCE *instance, void *context, TP_TIMER *timer )
+{
+    EnterCriticalSection( &dwm_client_cs );
+    retry_armed = FALSE;
+    retry_count++;
+    retry_thread = GetCurrentThreadId();
+    LeaveCriticalSection( &dwm_client_cs );
+
+    dwm_resend_state();   /* a call that fails here arms the timer again */
+
+    EnterCriticalSection( &dwm_client_cs );
+    retry_thread = 0;
+    LeaveCriticalSection( &dwm_client_cs );
+}
+
+/* called with dwm_client_cs held */
+static void retry_later(void)
+{
+    LARGE_INTEGER due;
+    FILETIME ft;
+    HMODULE module;
+
+    if (GetCurrentThreadId() != retry_thread) retry_count = 0;
+    if (retry_armed || retry_count >= DWM_RETRY_MAX) return;
+    if (!retry_timer)
+    {
+        /* the timer may outlive the program's use of the module */
+        if (!GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                                 (const WCHAR *)retry_proc, &module )) return;
+        if (!(retry_timer = CreateThreadpoolTimer( retry_proc, NULL, NULL ))) return;
+    }
+    due.QuadPart = (retry_count < DWM_RETRY_FAST ? 100 : 1000) * (LONGLONG)-10000;
+    ft.dwLowDateTime = due.u.LowPart;
+    ft.dwHighDateTime = due.u.HighPart;
+    SetThreadpoolTimer( retry_timer, &ft, 0, 0 );
+    retry_armed = TRUE;
+}
+
 /* The DwmService gate (HKCU\Software\WineExplorer\Shell), read once per process: without it no desktop starts a
  * broker, so the attribute and thumbnail calls do not ask for one. */
 static BOOL broker_enabled(void)
@@ -240,6 +288,7 @@ static NTSTATUS dwm_client_call_window( uint32_t opcode, HWND hwnd, const void *
     status = call_locked( get_link( desktop ), opcode, hwnd, in, in_len, out, out_len, timeout_ms );
     resend = broker_changed;
     broker_changed = FALSE;
+    if (status == STATUS_PORT_DISCONNECTED && (opcode == DWM_OP_SET_ATTR || opcode == DWM_OP_THUMB_SET)) retry_later();
     LeaveCriticalSection( &dwm_client_cs );
 
     /* outside the lock: the tables' lock is taken before this one */

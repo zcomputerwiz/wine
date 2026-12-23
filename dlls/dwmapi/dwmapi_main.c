@@ -130,8 +130,21 @@ static BOOL set_attribute_value(HWND hwnd, DWORD attribute, DWORD value)
 
 static void publish_thumbnail(const THUMBNAIL_ENTRY *entry);
 
-/* A new broker (dwm_client.c saw its generation change) holds nothing of this process yet: hand it the live
- * windows' attributes and the thumbnails. Called without any lock held. */
+static BOOL get_thumbnail(HTHUMBNAIL handle, THUMBNAIL_ENTRY *entry)
+{
+    BOOL found = FALSE;
+    int i;
+
+    EnterCriticalSection(&thumbnail_cs);
+    for (i = 0; !found && i < THUMBNAIL_TABLE_SIZE; i++)
+        if ((found = thumbnail_table[i].handle == handle)) *entry = thumbnail_table[i];
+    LeaveCriticalSection(&thumbnail_cs);
+    return found;
+}
+
+/* A new broker (dwm_client.c saw its generation change, or none answered before) holds nothing of this process yet:
+ * hand it the live windows' attributes and the thumbnails. Called without any lock held, also on a thread of its own
+ * while the program changes them: what changed since the copy was taken is sent again, so the last value stays. */
 void dwm_resend_state(void)
 {
     ATTRIBUTE_ENTRY *attrs;
@@ -154,8 +167,26 @@ void dwm_resend_state(void)
     LeaveCriticalSection(&thumbnail_cs);
 
     TRACE("%d attributes, %d thumbnails\n", attr_count, thumb_count);
-    for (i = 0; i < attr_count; i++) dwm_client_set_attr(attrs[i].hwnd, attrs[i].attribute, attrs[i].value);
-    for (i = 0; i < thumb_count; i++) publish_thumbnail(&thumbs[i]);
+    for (i = 0; i < attr_count; i++)
+    {
+        DWORD sent, value = attrs[i].value;
+
+        do dwm_client_set_attr(attrs[i].hwnd, attrs[i].attribute, sent = value);
+        while (get_stored_attribute(attrs[i].hwnd, attrs[i].attribute, &value) && value != sent);
+    }
+    for (i = 0; i < thumb_count; i++)
+    {
+        THUMBNAIL_ENTRY sent, entry = thumbs[i];
+        BOOL found;
+
+        do
+        {
+            sent = entry;
+            publish_thumbnail(&sent);
+        }
+        while ((found = get_thumbnail(sent.handle, &entry)) && memcmp(&sent, &entry, sizeof(sent)));
+        if (!found) dwm_client_thumb_del(sent.dest, (UINT)(ULONG_PTR)sent.handle);
+    }
     free(attrs);
     free(thumbs);
 }
