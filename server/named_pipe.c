@@ -1292,7 +1292,8 @@ static void reselect_write_queue( struct pipe_end *pipe_end )
             }
             else if (message->async && (pipe_end->flags & NAMED_PIPE_NONBLOCKING_MODE))
             {
-                wake_message( message, message->read_pos );
+                /* N1: a started bridge frame finishes whole, so report in_size or the writer resends the rest */
+                wake_message( message, frame_started ? message->iosb->in_size : message->read_pos );
                 if (!frame_started) free_message( message );
             }
         }
@@ -2538,8 +2539,9 @@ static void pipe_bridge_note_read( struct pipe_end *peer, data_size_t size )
     bridge = (struct pipe_bridge *)peer->connection;
     if (!bridge->rx_unacked_msgs || bridge->rx_unacked_bytes < size)
     {
-        fprintf( stderr, "pipe_bridge: read accounting mismatch (unacked %llu msgs, %llu bytes, read %u)\n",
-                 (unsigned long long)bridge->rx_unacked_msgs, (unsigned long long)bridge->rx_unacked_bytes, size );
+        if (!bridge->broken)
+            fprintf( stderr, "pipe_bridge: read accounting mismatch (unacked %llu msgs, %llu bytes, read %u)\n",
+                     (unsigned long long)bridge->rx_unacked_msgs, (unsigned long long)bridge->rx_unacked_bytes, size );
         bridge->broken = 1;
         if (bridge->pipe_end.fd) shutdown( get_unix_fd( bridge->pipe_end.fd ), SHUT_RDWR );
         return;
