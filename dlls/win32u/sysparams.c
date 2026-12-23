@@ -3107,6 +3107,103 @@ BOOL update_display_cache( BOOL force )
     return TRUE;
 }
 
+struct monitor_place
+{
+    char path[MAX_PATH];   /* of its source: the same output of the host keeps it */
+    RECT monitor, work;
+};
+
+static UINT get_monitor_places( struct monitor_place *places, UINT max )
+{
+    struct monitor *monitor;
+    UINT count = 0;
+
+    if (!lock_display_devices( FALSE )) return 0;
+    LIST_FOR_EACH_ENTRY( monitor, &monitors, struct monitor, entry )
+    {
+        MONITORINFO info = {.cbSize = sizeof(info)};
+        if (count == max) break;
+        if (!monitor->source || !is_monitor_active( monitor )) continue;
+        monitor_get_info( monitor, &info, get_thread_dpi() );
+        strcpy( places[count].path, monitor->source->path );
+        places[count].monitor = info.rcMonitor;
+        places[count++].work = info.rcWork;
+    }
+    unlock_display_devices();
+    return count;
+}
+
+/* the edges keep their distance to those of the area: a window as large as the area stays so */
+static RECT follow_area( RECT rect, const RECT *old, const RECT *new )
+{
+    rect.left += new->left - old->left;
+    rect.top += new->top - old->top;
+    rect.right += new->right - old->right;
+    rect.bottom += new->bottom - old->bottom;
+    return rect;
+}
+
+/* The monitors of a desktop with those of the host (BINT-65) have changed: in the desktop's process, the windows follow
+ * their monitor when it is somewhere else or has another size, and go to the primary monitor when theirs is gone.
+ * Minimized windows are left, restoring them looks for a monitor. */
+void move_windows_with_monitors(void)
+{
+    static struct monitor_place old[16];
+    static UINT old_count;
+    struct monitor_place new[ARRAY_SIZE(old)];
+    UINT new_count, context, i, j, k;
+    HWND *list = NULL;
+
+    if (!is_host_monitors_desktop()) return;
+    context = NtUserSetThreadDpiAwarenessContext( NTUSER_DPI_PER_MONITOR_AWARE );
+    if ((new_count = get_monitor_places( new, ARRAY_SIZE(new) )) && old_count) list = list_window_children( get_desktop_window() );
+    for (i = 0; list && list[i]; i++)
+    {
+        UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS, best = 0;
+        DWORD style = get_window_long( list[i], GWL_STYLE );
+        struct monitor_place *from = NULL, *to = NULL;
+        RECT rect, common, moved, all = {0};
+
+        if ((style & (WS_VISIBLE | WS_MINIMIZE)) != WS_VISIBLE) continue;
+        if (!get_window_rect( list[i], &rect, get_thread_dpi() ) || IsRectEmpty( &rect )) continue;
+        for (j = 0; j < old_count; j++)
+        {
+            union_rect( &all, &all, &old[j].monitor );
+            if (!intersect_rect( &common, &rect, &old[j].monitor )) continue;
+            k = (common.right - common.left) * (common.bottom - common.top);
+            if (k > best) { best = k; from = &old[j]; }
+        }
+        /* outside of all of them before: a program's own choice; over all of them: the shell's desktop view */
+        if (!from || (old_count > 1 && EqualRect( &rect, &all ))) continue;
+        for (j = 0; j < new_count; j++) if (!strcmp( new[j].path, from->path )) to = &new[j];
+        if (!to) for (j = 0; j < new_count; j++) if (!new[j].monitor.left && !new[j].monitor.top) to = &new[j];
+        /* a changed work area alone concerns maximized windows only */
+        if (!to || (EqualRect( &to->monitor, &from->monitor ) &&
+                    (!(style & WS_MAXIMIZE) || EqualRect( &to->work, &from->work )))) continue;
+
+        if (EqualRect( &rect, &from->monitor )) moved = to->monitor;
+        else if (style & WS_MAXIMIZE) moved = follow_area( rect, &from->work, &to->work );
+        else
+        {
+            int dx, dy;
+            moved = rect;
+            OffsetRect( &moved, to->monitor.left - from->monitor.left, to->monitor.top - from->monitor.top );
+            /* a smaller monitor: as much of it as there is room for */
+            dx = min( 0, max( to->work.right - moved.right, to->work.left - moved.left ));
+            dy = min( 0, max( to->work.bottom - moved.bottom, to->work.top - moved.top ));
+            OffsetRect( &moved, dx, dy );
+            flags |= SWP_NOSIZE;
+        }
+        if (EqualRect( &moved, &rect )) continue;
+        TRACE( "%p %s -> %s\n", list[i], wine_dbgstr_rect( &rect ), wine_dbgstr_rect( &moved ));
+        NtUserSetWindowPos( list[i], 0, moved.left, moved.top, moved.right - moved.left, moved.bottom - moved.top, flags );
+    }
+    free( list );
+    if (new_count) memcpy( old, new, new_count * sizeof(*new) );
+    if (new_count) old_count = new_count;
+    NtUserSetThreadDpiAwarenessContext( context );
+}
+
 /* SPI_SETWORKAREA: like on Windows, the work area belongs to the monitor and every process sees it, so windows
  * maximized in any process stop at the taskbar.  It goes to the monitor's registry key, which the other processes
  * read again when the monitor serial changes, and to the shell's key that survives the driver rewriting the monitors. */
