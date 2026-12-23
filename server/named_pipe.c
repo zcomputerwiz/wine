@@ -309,7 +309,6 @@ static int pipe_bridge_frame_started( struct pipe_end *end, const struct pipe_me
 static struct object *pipe_bridge_open_remote( struct named_pipe *pipe, unsigned int access, unsigned int options );
 static struct object *pipe_bridge_lookup( struct unicode_str *name );
 static struct object *pipe_reverse_lookup( struct unicode_str *name );
-static int is_lrpc_pipe_name( const WCHAR *name, data_size_t len );
 
 static void named_pipe_device_dump( struct object *obj, int verbose );
 static bool named_pipe_device_init( struct object *obj, const void *init_data );
@@ -2978,7 +2977,7 @@ static int name_starts( const WCHAR *name, data_size_t len, const WCHAR *start, 
  * process id, so it serves its own server's processes only; bridged, it made secur32's DllMain wait for ever), nor
  * names made from a process id or an OXID (LRPC<pid>.<n>, COM's \pipe\OLE_<oxid>): process ids are per server, so
  * the same name in session 0 is another process. */
-static int is_lrpc_pipe_name( const WCHAR *name, data_size_t len )
+int is_lrpc_pipe_name( const WCHAR *name, data_size_t len )
 {
     static const WCHAR pipe_dir[] = {'p','i','p','e','\\'};
     static const WCHAR epmapper[] = {'e','p','m','a','p','p','e','r'};

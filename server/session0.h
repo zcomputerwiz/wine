@@ -106,6 +106,7 @@ extern struct object *pipe_bridge_client( struct object *pipe, int sock, unsigne
                                           unsigned int server_pid, unsigned int server_session,
                                           unsigned int options );
 extern int pipe_bridge_request_ok( struct object *pipe, unsigned int access );
+extern int is_lrpc_pipe_name( const WCHAR *name, data_size_t len );
 /* session0_xpipe.c, session 0: R1 (may a name be looked up in the sessions? a name a session 0 process made), the
  * open and the wait of a placeholder; a user's server: the two X calls */
 extern int x_pipe_reverse_allowed( const WCHAR *name, data_size_t len );
