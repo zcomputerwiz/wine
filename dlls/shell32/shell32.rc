@@ -454,17 +454,17 @@ BEGIN
     CONTROL "", IDC_FOPT_TASKICON, "Static", SS_ICON | WS_CHILD | WS_VISIBLE, 14, 20, 21, 20
     AUTORADIOBUTTON "Show common tasks in &folders", IDC_FOPT_COMMONTASKS, 40, 20, 210, 10, WS_TABSTOP | WS_GROUP
     AUTORADIOBUTTON "Use Windows class&ic folders", IDC_FOPT_CLASSICFOLDERS, 40, 32, 210, 10
-    GROUPBOX "Browse folders", -1, 7, 60, 249, 40
+    GROUPBOX "Browse folders", -1, 7, 60, 249, 40, WS_GROUP
     CONTROL "", IDC_FOPT_FOLDERICON, "Static", SS_ICON | WS_CHILD | WS_VISIBLE, 14, 70, 21, 20
     AUTORADIOBUTTON "Open each folder in the sa&me window", IDC_FOPT_SAMEWINDOW, 40, 70, 210, 10, WS_TABSTOP | WS_GROUP
     AUTORADIOBUTTON "Open each folder in its own &window", IDC_FOPT_OWNWINDOW, 40, 82, 210, 10
-    GROUPBOX "Click items as follows", -1, 7, 110, 249, 64
+    GROUPBOX "Click items as follows", -1, 7, 110, 249, 64, WS_GROUP
     CONTROL "", IDC_FOPT_CLICKICON, "Static", SS_ICON | WS_CHILD | WS_VISIBLE, 14, 120, 21, 20
     AUTORADIOBUTTON "&Single-click to open an item (point to select)", IDC_FOPT_SINGLECLICK, 40, 120, 210, 10, WS_TABSTOP | WS_GROUP
     AUTORADIOBUTTON "&Double-click to open an item (single-click to select)", IDC_FOPT_DOUBLECLICK, 40, 156, 210, 10
     AUTORADIOBUTTON "Underline icon titles consistent with my &browser", IDC_FOPT_ULBROWSER, 50, 132, 200, 10, WS_TABSTOP | WS_GROUP
     AUTORADIOBUTTON "Underline icon titles only when I &point at them", IDC_FOPT_ULPOINT, 50, 144, 200, 10
-    PUSHBUTTON "&Restore Defaults", IDC_FOPT_RESTORE, 167, 182, 90, 14
+    PUSHBUTTON "&Restore Defaults", IDC_FOPT_RESTORE, 167, 182, 90, 14, WS_GROUP
 END
 
 IDD_FOLDER_OPTIONS_VIEW DIALOGEX 0, 0, 264, 220
@@ -508,10 +508,10 @@ BEGIN
     LTEXT "", IDC_RBPROP_USAGE, 10, 32, 220, 12
     GROUPBOX "Settings", -1, 10, 48, 220, 82
     AUTORADIOBUTTON "Use the &Recycle Bin (maximum size not supported)", IDC_RBPROP_CUSTOM, 20, 62, 200, 12, WS_TABSTOP | WS_GROUP
-    LTEXT "M&aximum size (MB):", IDC_RBPROP_MAXSIZE_LABEL, 32, 79, 80, 10
+    LTEXT "M&aximum size (MB):", IDC_RBPROP_MAXSIZE_LABEL, 32, 79, 80, 10, NOT WS_GROUP
     EDITTEXT IDC_RBPROP_MAXSIZE, 118, 77, 50, 14, WS_TABSTOP | ES_NUMBER
     AUTORADIOBUTTON "Do not move files to the R&ecycle Bin. Remove files immediately when deleted.", IDC_RBPROP_NUKE, 20, 98, 200, 24, BS_MULTILINE | WS_TABSTOP
-    AUTOCHECKBOX "&Display delete confirmation dialog", IDC_RBPROP_CONFIRM, 14, 140, 200, 12, WS_TABSTOP
+    AUTOCHECKBOX "&Display delete confirmation dialog", IDC_RBPROP_CONFIRM, 14, 140, 200, 12, WS_TABSTOP | WS_GROUP
 END
 
 IDD_FILE_PROPERTIES DIALOGEX 0, 0, 227, 215

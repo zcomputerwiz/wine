@@ -58,6 +58,7 @@ static const WCHAR folder_views_keyW[] = L"Software\\Microsoft\\Windows\\Current
 static const WCHAR bitbucket_keyW[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\BitBucket";
 static const WCHAR policies_explorer_keyW[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer";
 static const WCHAR view_mode_propW[] = L"WineExplorerViewMode";
+static const WCHAR caller_propW[] = L"WexFolderOptionsCaller";
 
 /* IconUnderline values under HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer */
 enum { UNDERLINE_ON = 0, UNDERLINE_OFF = 1, UNDERLINE_HOVER = 2, UNDERLINE_IE = 3 };
@@ -281,7 +282,8 @@ static INT_PTR CALLBACK folder_options_general_proc(HWND dlg, UINT msg, WPARAM w
             memset(&ss, 0, sizeof(ss));
             ss.fWebView = common_tasks ? 1 : 0;
             ss.fDoubleClickInWebView = double_click ? 1 : 0;
-            SHGetSetSettings(&ss, SSF_WEBVIEW | SSF_DOUBLECLICKINWEBVIEW, TRUE);
+            /* under the policy the page shows its values, not the user's, which stay as they are */
+            if (!SHRestricted(REST_CLASSICSHELL)) SHGetSetSettings(&ss, SSF_WEBVIEW | SSF_DOUBLECLICKINWEBVIEW, TRUE);
             SetWindowLongPtrW(dlg, DWLP_MSGRESULT, PSNRET_NOERROR);
             return TRUE;
         }
@@ -337,31 +339,18 @@ struct view_state
     struct adv_item *items;
     unsigned int count;
     unsigned int cap;
-    DWORD caller_view_mode;
 };
 
-static BOOL CALLBACK find_caller_view_mode_cb(HWND hwnd, LPARAM lparam)
+/* the view of the folder window the dialog was opened from, 0 when there is none */
+static DWORD get_caller_view_mode(void)
 {
+    HWND stub = FindWindowW(GLOBAL_FOLDER_OPTIONS_CLASS, NULL), caller = stub ? GetPropW(stub, caller_propW) : NULL;
     WCHAR cls[32];
     DWORD_PTR mode;
 
-    if (!GetClassNameW(hwnd, cls, ARRAY_SIZE(cls)) || wcscmp(cls, L"CabinetWClass"))
-        return TRUE;
-    mode = (DWORD_PTR)GetPropW(hwnd, view_mode_propW);
-    if (mode >= FVM_ICON && mode <= FVM_THUMBSTRIP)
-    {
-        *(DWORD *)lparam = (DWORD)mode;
-        return FALSE;
-    }
-    return TRUE;
-}
-
-static DWORD get_caller_view_mode(void)
-{
-    DWORD mode = 0;
-
-    EnumWindows(find_caller_view_mode_cb, (LPARAM)&mode);
-    return mode;
+    if (!caller || !GetClassNameW(caller, cls, ARRAY_SIZE(cls)) || wcscmp(cls, L"CabinetWClass")) return 0;
+    mode = (DWORD_PTR)GetPropW(caller, view_mode_propW);
+    return mode >= FVM_ICON && mode <= FVM_THUMBSTRIP ? mode : 0;
 }
 
 static BOOL has_saved_folder_views(void)
@@ -702,8 +691,7 @@ static INT_PTR CALLBACK folder_options_view_proc(HWND dlg, UINT msg, WPARAM wpar
         vs->images = make_state_images();
         SendMessageW(vs->tree, TVM_SETIMAGELIST, TVSIL_STATE, (LPARAM)vs->images);
 
-        vs->caller_view_mode = get_caller_view_mode();
-        EnableWindow(GetDlgItem(dlg, IDC_FOPT_APPLY_ALL), vs->caller_view_mode != 0);
+        EnableWindow(GetDlgItem(dlg, IDC_FOPT_APPLY_ALL), get_caller_view_mode() != 0);
         EnableWindow(GetDlgItem(dlg, IDC_FOPT_RESET_ALL), has_saved_folder_views());
 
         if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, advanced_folder_keyW, 0, KEY_READ, &hkey) == ERROR_SUCCESS)
@@ -719,7 +707,10 @@ static INT_PTR CALLBACK folder_options_view_proc(HWND dlg, UINT msg, WPARAM wpar
         switch (LOWORD(wparam))
         {
         case IDC_FOPT_APPLY_ALL:
-            if (vs && vs->caller_view_mode)
+        {
+            DWORD mode = get_caller_view_mode();   /* the view it has now */
+
+            if (mode)
             {
                 WCHAR title[64], prompt[256];
 
@@ -728,12 +719,13 @@ static INT_PTR CALLBACK folder_options_view_proc(HWND dlg, UINT msg, WPARAM wpar
                 if (MessageBoxW(dlg, prompt, title, MB_YESNO | MB_ICONQUESTION) == IDYES)
                 {
                     SHDeleteKeyW(HKEY_CURRENT_USER, folder_views_keyW);
-                    write_reg_dword(HKEY_CURRENT_USER, folder_views_keyW, L"DefaultViewMode", vs->caller_view_mode);
+                    write_reg_dword(HKEY_CURRENT_USER, folder_views_keyW, L"DefaultViewMode", mode);
                     EnableWindow(GetDlgItem(dlg, IDC_FOPT_RESET_ALL), has_saved_folder_views());
                     broadcast_shell_change(L"ShellState");
                 }
             }
             break;
+        }
         case IDC_FOPT_RESET_ALL:
         {
             WCHAR title[64], prompt[256];
@@ -772,6 +764,8 @@ static INT_PTR CALLBACK folder_options_view_proc(HWND dlg, UINT msg, WPARAM wpar
             SetWindowLongPtrW(dlg, DWLP_MSGRESULT, PSNRET_NOERROR);
             return TRUE;
         }
+        if (nm->code == PSN_SETACTIVE)   /* opened again from another folder window, or that one is closed */
+            EnableWindow(GetDlgItem(dlg, IDC_FOPT_APPLY_ALL), get_caller_view_mode() != 0);
         if (nm->hwndFrom != vs->tree) break;
         if (nm->code == NM_CUSTOMDRAW)
         {
@@ -850,6 +844,7 @@ struct filetypes_state
 {
     HWND list;
     HIMAGELIST images;
+    int sort_column;
     struct filetype_entry *entries;
     unsigned int count;
     unsigned int cap;
@@ -868,7 +863,10 @@ static void query_filetype_info(struct filetypes_state *ft, struct filetype_entr
     if (FAILED(AssocQueryStringW(ASSOCF_NOTRUNCATE, ASSOCSTR_FRIENDLYDOCNAME, e->ext, NULL, e->type_name, &size)) ||
         !e->type_name[0])
     {
-        swprintf(e->type_name, ARRAY_SIZE(e->type_name), L"%s File", e->ext[0] == '.' ? e->ext + 1 : e->ext);
+        WCHAR upper[ARRAY_SIZE(e->ext)];
+
+        lstrcpyW(upper, e->ext[0] == '.' ? e->ext + 1 : e->ext);
+        swprintf(e->type_name, ARRAY_SIZE(e->type_name), L"%s File", CharUpperW(upper));
     }
 
     size = ARRAY_SIZE(e->app_name);
@@ -898,8 +896,23 @@ static int CALLBACK compare_filetype_items(LPARAM l1, LPARAM l2, LPARAM param)
 {
     const struct filetypes_state *ft = (const struct filetypes_state *)param;
 
+    int ret = 0;
+
     if (l1 < 0 || l2 < 0 || (unsigned int)l1 >= ft->count || (unsigned int)l2 >= ft->count) return 0;
-    return wcsicmp(ft->entries[l1].ext, ft->entries[l2].ext);
+    if (ft->sort_column == 1) ret = lstrcmpiW(ft->entries[l1].type_name, ft->entries[l2].type_name);
+    return ret ? ret : wcsicmp(ft->entries[l1].ext, ft->entries[l2].ext);
+}
+
+/* EditFlags of the type: FTA_Exclude, not for this list */
+static BOOL is_excluded_type(const WCHAR *ext)
+{
+    WCHAR class[256];
+    DWORD flags = 0, size = sizeof(class);
+
+    if (RegGetValueW(HKEY_CLASSES_ROOT, ext, NULL, RRF_RT_REG_SZ, NULL, class, &size) || !class[0]) lstrcpynW(class, ext, ARRAY_SIZE(class));
+    size = sizeof(flags);
+    if (RegGetValueW(HKEY_CLASSES_ROOT, class, L"EditFlags", RRF_RT_REG_DWORD | RRF_RT_REG_BINARY, NULL, &flags, &size)) return FALSE;
+    return flags & 1;
 }
 
 static void filetypes_populate(struct filetypes_state *ft)
@@ -915,6 +928,7 @@ static void filetypes_populate(struct filetypes_state *ft)
     for (;;)
     {
         struct filetype_entry *e, *tmp;
+        WCHAR upper[ARRAY_SIZE(key_name)];
         LVITEMW lvi;
         int row;
 
@@ -922,7 +936,7 @@ static void filetypes_populate(struct filetypes_state *ft)
         err = RegEnumKeyExW(HKEY_CLASSES_ROOT, idx++, key_name, &name_len, NULL, NULL, NULL, NULL);
         if (err == ERROR_MORE_DATA) continue;  /* a long name is a class, not an extension */
         if (err) break;
-        if (key_name[0] != '.' || !key_name[1])
+        if (key_name[0] != '.' || !key_name[1] || is_excluded_type(key_name))
             continue;
 
         if (ft->count >= ft->cap)
@@ -941,7 +955,8 @@ static void filetypes_populate(struct filetypes_state *ft)
         lvi.mask = LVIF_TEXT | LVIF_PARAM | (e->icon_index >= 0 ? LVIF_IMAGE : 0);
         lvi.iItem = (int)ft->count;
         lvi.iImage = e->icon_index;
-        lvi.pszText = e->ext[0] == '.' ? e->ext + 1 : e->ext;
+        lstrcpyW(upper, e->ext + 1);
+        lvi.pszText = CharUpperW(upper);
         lvi.lParam = (LPARAM)ft->count;
         row = (int)SendMessageW(ft->list, LVM_INSERTITEMW, 0, (LPARAM)&lvi);
         if (row >= 0)
@@ -1072,6 +1087,11 @@ static INT_PTR CALLBACK folder_options_filetypes_proc(HWND dlg, UINT msg, WPARAM
     case WM_NOTIFY:
         if (ft && ((NMHDR *)lparam)->hwndFrom == ft->list && ((NMHDR *)lparam)->code == LVN_ITEMCHANGED)
             filetypes_update_details(dlg, ft);
+        if (ft && ((NMHDR *)lparam)->hwndFrom == ft->list && ((NMHDR *)lparam)->code == LVN_COLUMNCLICK)
+        {
+            ft->sort_column = ((NMLISTVIEW *)lparam)->iSubItem;
+            SendMessageW(ft->list, LVM_SORTITEMS, (WPARAM)ft, (LPARAM)compare_filetype_items);
+        }
         break;
     case WM_DESTROY:
         if (ft)
@@ -1091,6 +1111,8 @@ static INT_PTR CALLBACK folder_options_filetypes_proc(HWND dlg, UINT msg, WPARAM
 /* ----------------------------------------------------------------------
  * Folder Options property sheet entry points
  * ---------------------------------------------------------------------- */
+
+static HWND options_caller;   /* the folder window the dialog was opened from, for our stub window */
 
 static int CALLBACK folder_options_sheet_cb(HWND dlg, UINT msg, LPARAM lparam)
 {
@@ -1128,6 +1150,7 @@ static DWORD CALLBACK folder_options_thread(LPVOID param)
                            WS_DISABLED | WS_CLIPSIBLINGS | WS_CAPTION,
                            0, 0, 0, 0, NULL, NULL, shell32_hInstance, NULL);
     if (!stub) return 0;
+    SetPropW(stub, caller_propW, options_caller);
 
     memset(psp, 0, sizeof(psp));
     psp[0].dwSize = sizeof(psp[0]);
@@ -1182,6 +1205,8 @@ void show_folder_options_dialog(UINT page, BOOL async)
     if (existing)
     {
         HWND popup = GetLastActivePopup(existing);
+
+        SetPropW(existing, caller_propW, options_caller);
         if (existing == GetParent(popup))
             PostMessageW(popup, PSM_SETCURSEL, page, 0);
         SetForegroundWindow(popup);
@@ -1204,8 +1229,13 @@ static void recycle_bin_sheet(void);
 /* our own number, for show_recycle_bin_properties */
 #define OPTIONS_RECYCLE_BIN 1000
 
-static void options_rundll_common(int option)
+/* CMD: the number of the page, and from a folder window its handle */
+static void options_rundll_common(const WCHAR *cmd)
 {
+    int option = cmd ? StrToIntW(cmd) : 0;
+
+    while (cmd && *cmd == ' ') cmd++;
+    if (cmd && (cmd = wcschr(cmd, ' '))) options_caller = UlongToHandle(wcstoul(cmd, NULL, 10));
     switch (option)
     {
     case 0:
@@ -1231,7 +1261,10 @@ static void options_rundll_common(int option)
  */
 void WINAPI Options_RunDLL(HWND hwnd, HINSTANCE hinst, LPCSTR cmd, DWORD cmdshow)
 {
-    options_rundll_common(cmd ? StrToIntA(cmd) : 0);
+    WCHAR buffer[64] = {0};
+
+    if (cmd) MultiByteToWideChar(CP_ACP, 0, cmd, -1, buffer, ARRAY_SIZE(buffer) - 1);
+    options_rundll_common(buffer);
 }
 
 /*************************************************************************
@@ -1239,7 +1272,10 @@ void WINAPI Options_RunDLL(HWND hwnd, HINSTANCE hinst, LPCSTR cmd, DWORD cmdshow
  */
 void WINAPI Options_RunDLLA(HWND hwnd, HINSTANCE hinst, LPCSTR cmd, DWORD cmdshow)
 {
-    options_rundll_common(cmd ? StrToIntA(cmd) : 0);
+    WCHAR buffer[64] = {0};
+
+    if (cmd) MultiByteToWideChar(CP_ACP, 0, cmd, -1, buffer, ARRAY_SIZE(buffer) - 1);
+    options_rundll_common(buffer);
 }
 
 /*************************************************************************
@@ -1247,7 +1283,7 @@ void WINAPI Options_RunDLLA(HWND hwnd, HINSTANCE hinst, LPCSTR cmd, DWORD cmdsho
  */
 void WINAPI Options_RunDLLW(HWND hwnd, HINSTANCE hinst, LPCWSTR cmd, DWORD cmdshow)
 {
-    options_rundll_common(cmd ? StrToIntW(cmd) : 0);
+    options_rundll_common(cmd);
 }
 
 /* ----------------------------------------------------------------------
