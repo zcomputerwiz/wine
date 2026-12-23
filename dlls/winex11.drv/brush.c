@@ -150,7 +150,7 @@ static Pixmap BRUSH_DitherColor( COLORREF color, int depth)
 	prevColor = color;
     }
 
-    pixmap = XCreatePixmap( gdi_display, root_window, MATRIX_SIZE, MATRIX_SIZE, depth );
+    pixmap = XCreatePixmap( gdi_display, DefaultRootWindow( gdi_display ), MATRIX_SIZE, MATRIX_SIZE, depth );
     gc = XCreateGC( gdi_display, pixmap, 0, NULL );
     XPutImage( gdi_display, pixmap, gc, ditherImage, 0, 0, 0, 0, MATRIX_SIZE, MATRIX_SIZE );
     XFreeGC( gdi_display, gc );
@@ -175,7 +175,7 @@ static Pixmap BRUSH_DitherMono( COLORREF color )
     int idx = gray * (ARRAY_SIZE( gray_dither ) + 1)/256 - 1;
 
     TRACE("color=%s -> gray=%x\n", debugstr_color(color), gray);
-    return XCreateBitmapFromData( gdi_display, root_window, gray_dither[idx], 2, 2 );
+    return XCreateBitmapFromData( gdi_display, DefaultRootWindow( gdi_display ), gray_dither[idx], 2, 2 );
 }
 
 /***********************************************************************
@@ -276,7 +276,7 @@ HBRUSH X11DRV_SelectBrush( PHYSDEV dev, HBRUSH hbrush, const struct brush_patter
       case BS_HATCHED:
 	TRACE("BS_HATCHED\n" );
 	physDev->brush.pixel = X11DRV_PALETTE_ToPhysical( physDev, logbrush.lbColor );
-        physDev->brush.pixmap = XCreateBitmapFromData( gdi_display, root_window,
+        physDev->brush.pixmap = XCreateBitmapFromData( gdi_display, DefaultRootWindow( gdi_display ),
                                                        HatchBrushes[logbrush.lbHatch], 8, 8 );
 	physDev->brush.fillStyle = FillStippled;
 	break;

@@ -76,7 +76,7 @@ static void device_init(void)
 
     palette_size = X11DRV_PALETTE_Init();
 
-    stock_bitmap_pixmap = XCreatePixmap( gdi_display, root_window, 1, 1, 1 );
+    stock_bitmap_pixmap = XCreatePixmap( gdi_display, DefaultRootWindow( gdi_display ), 1, 1, 1 );
 }
 
 

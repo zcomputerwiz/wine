@@ -569,7 +569,7 @@ static Picture get_no_alpha_mask(void)
         XRenderPictureAttributes pa;
         XRenderColor col;
 
-        pixmap = XCreatePixmap( gdi_display, root_window, 1, 1, 32 );
+        pixmap = XCreatePixmap( gdi_display, DefaultRootWindow( gdi_display ), 1, 1, 32 );
         pa.repeat = RepeatNormal;
         pa.component_alpha = True;
         pict = pXRenderCreatePicture( gdi_display, pixmap, pict_formats[WXR_FORMAT_A8R8G8B8],
@@ -1237,7 +1237,7 @@ static Picture get_tile_pict( enum wxr_format wxr_format, const XRenderColor *co
         XRenderPictureAttributes pa;
         XRenderPictFormat *pict_format = pict_formats[wxr_format];
 
-        tile->xpm = XCreatePixmap(gdi_display, root_window, 1, 1, pict_format->depth);
+        tile->xpm = XCreatePixmap(gdi_display, DefaultRootWindow( gdi_display ), 1, 1, pict_format->depth);
 
         pa.repeat = RepeatNormal;
         tile->pict = pXRenderCreatePicture(gdi_display, tile->xpm, pict_format, CPRepeat, &pa);
@@ -1282,7 +1282,7 @@ static Picture get_mask_pict( int alpha )
     {
         XRenderPictureAttributes pa;
 
-        pixmap = XCreatePixmap( gdi_display, root_window, 1, 1, 32 );
+        pixmap = XCreatePixmap( gdi_display, DefaultRootWindow( gdi_display ), 1, 1, 32 );
         pa.repeat = RepeatNormal;
         pict = pXRenderCreatePicture( gdi_display, pixmap,
                                       pict_formats[WXR_FORMAT_A8R8G8B8], CPRepeat, &pa );
@@ -1449,8 +1449,8 @@ static void multiply_alpha( Picture pict, XRenderPictFormat *format, int alpha,
     Picture src_pict, mask_pict;
     XRenderColor color;
 
-    src_pixmap = XCreatePixmap( gdi_display, root_window, 1, 1, format->depth );
-    mask_pixmap = XCreatePixmap( gdi_display, root_window, 1, 1, format->depth );
+    src_pixmap = XCreatePixmap( gdi_display, DefaultRootWindow( gdi_display ), 1, 1, format->depth );
+    mask_pixmap = XCreatePixmap( gdi_display, DefaultRootWindow( gdi_display ), 1, 1, format->depth );
     pa.repeat = RepeatNormal;
     src_pict = pXRenderCreatePicture( gdi_display, src_pixmap, format, CPRepeat, &pa );
     pa.component_alpha = True;
@@ -1611,7 +1611,7 @@ static DWORD create_image_pixmap( BITMAPINFO *info, const struct gdi_image_bits 
     *use_repeat = (width == 1 && height == 1);
     pa.repeat = *use_repeat ? RepeatNormal : RepeatNone;
 
-    *pixmap = XCreatePixmap( gdi_display, root_window, width, height, depth );
+    *pixmap = XCreatePixmap( gdi_display, DefaultRootWindow( gdi_display ), width, height, depth );
     gc = XCreateGC( gdi_display, *pixmap, 0, NULL );
     XPutImage( gdi_display, *pixmap, gc, image, src->visrect.left, 0, 0, 0, width, height );
     *pict = pXRenderCreatePicture( gdi_display, *pixmap, pict_formats[format], CPRepeat, &pa );
@@ -1771,7 +1771,7 @@ static BOOL xrenderdrv_StretchBlt( PHYSDEV dst_dev, struct bitblt_coords *dst,
         tmpGC = XCreateGC( gdi_display, physdev_dst->x11dev->drawable, 0, NULL );
         XSetSubwindowMode( gdi_display, tmpGC, IncludeInferiors );
         XSetGraphicsExposures( gdi_display, tmpGC, False );
-        tmp_pixmap = XCreatePixmap( gdi_display, root_window, tmp.visrect.right - tmp.visrect.left,
+        tmp_pixmap = XCreatePixmap( gdi_display, DefaultRootWindow( gdi_display ), tmp.visrect.right - tmp.visrect.left,
                                     tmp.visrect.bottom - tmp.visrect.top, physdev_dst->pict_format->depth );
 
         xrender_stretch_blit( physdev_src, physdev_dst, tmp_pixmap, src, &tmp );
@@ -1841,7 +1841,7 @@ static DWORD xrenderdrv_PutImage( PHYSDEV dev, HRGN clip, BITMAPINFO *info,
             gc = XCreateGC( gdi_display, physdev->x11dev->drawable, 0, NULL );
             XSetSubwindowMode( gdi_display, gc, IncludeInferiors );
             XSetGraphicsExposures( gdi_display, gc, False );
-            tmp_pixmap = XCreatePixmap( gdi_display, root_window,
+            tmp_pixmap = XCreatePixmap( gdi_display, DefaultRootWindow( gdi_display ),
                                         tmp.visrect.right - tmp.visrect.left,
                                         tmp.visrect.bottom - tmp.visrect.top,
                                         physdev->pict_format->depth );
@@ -1989,7 +1989,7 @@ static BOOL xrenderdrv_AlphaBlend( PHYSDEV dst_dev, struct bitblt_coords *dst,
         bg.red = bg.green = bg.blue = 0xffff;
         fg.alpha = bg.alpha = 0xffff;
 
-        tmp_pixmap = XCreatePixmap( gdi_display, root_window, width, height,
+        tmp_pixmap = XCreatePixmap( gdi_display, DefaultRootWindow( gdi_display ), width, height,
                                     physdev_dst->pict_format->depth );
         tmp_pict = pXRenderCreatePicture( gdi_display, tmp_pixmap, physdev_dst->pict_format, 0, NULL );
 
