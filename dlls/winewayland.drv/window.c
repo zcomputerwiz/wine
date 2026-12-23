@@ -460,7 +460,7 @@ static void wayland_surface_update_state_toplevel(struct wayland_surface *surfac
     }
 
     /* full screen already, and moved to another output */
-    if ((surface->window.state & surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
+    if ((surface->window.state & state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
         !surface->window.minimized)
     {
         uint32_t id;
