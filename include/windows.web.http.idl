@@ -366,10 +366,19 @@ namespace Windows.Web.Http {
         Http20 = 3,
     };
 
-    /* again after windows.foundation.idl: widl knows the signature of a specialization only in the file that declares it,
-     * and HttpProgress is part of the signatures below */
+    /* again after windows.foundation.idl: widl defines a specialization only in the file that declares it. HttpProgress is
+     * part of the signatures below, and the header collections have the others as an interface. */
     declare {
         interface Windows.Foundation.IReference<UINT64>;
+        interface Windows.Foundation.Collections.IKeyValuePair<HSTRING, HSTRING>;
+        interface Windows.Foundation.Collections.IIterator<Windows.Foundation.Collections.IKeyValuePair<HSTRING, HSTRING> *>;
+        interface Windows.Foundation.Collections.IIterable<Windows.Foundation.Collections.IKeyValuePair<HSTRING, HSTRING> *>;
+        interface Windows.Foundation.Collections.IMapView<HSTRING, HSTRING>;
+        interface Windows.Foundation.Collections.IMap<HSTRING, HSTRING>;
+        interface Windows.Foundation.Collections.IIterator<Windows.Globalization.Language *>;
+        interface Windows.Foundation.Collections.IIterable<Windows.Globalization.Language *>;
+        interface Windows.Foundation.Collections.IVectorView<Windows.Globalization.Language *>;
+        interface Windows.Foundation.Collections.IVector<Windows.Globalization.Language *>;
     }
 
     [contract(Windows.Foundation.UniversalApiContract, 1.0)]
