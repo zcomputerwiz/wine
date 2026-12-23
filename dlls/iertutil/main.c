@@ -311,6 +311,8 @@ static HRESULT uri_combine(IUri *base, HSTRING relative_uri, IUriRuntimeClass **
         return E_POINTER;
 
     raw_relative = WindowsGetStringRawBuffer(relative_uri, NULL);
+    /* only spaces: the base's folder, without its query and fragment */
+    if (!raw_relative[wcsspn(raw_relative, L" ")]) raw_relative = L".";
     hr = CreateUri(raw_relative, Uri_CREATE_ALLOW_RELATIVE | Uri_CREATE_ALLOW_IMPLICIT_FILE_SCHEME |
                    Uri_CREATE_NO_DECODE_EXTRA_INFO, 0, &relative);
     if (FAILED(hr))

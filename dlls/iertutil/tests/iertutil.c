@@ -363,6 +363,81 @@ static void test_IUriRuntimeClass(void)
 }
 
 
+static void check_combined_uri(IUriRuntimeClass *uri, const WCHAR *expected)
+{
+    HSTRING str = NULL;
+    HRESULT hr;
+
+    hr = IUriRuntimeClass_get_AbsoluteUri(uri, &str);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(WindowsGetStringRawBuffer(str, NULL), expected), "Got AbsoluteUri %s.\n", debugstr_hstring(str));
+    WindowsDeleteString(str);
+
+    str = NULL;
+    hr = IUriRuntimeClass_get_RawUri(uri, &str);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(WindowsGetStringRawBuffer(str, NULL), expected), "Got RawUri %s.\n", debugstr_hstring(str));
+    WindowsDeleteString(str);
+}
+
+/* measured on Windows 11 (26300) */
+static void test_combined_uris(IUriRuntimeClassFactory *factory)
+{
+    static const WCHAR full[] = L"https://example.com/a/b?q=1#f", bare[] = L"https://example.com";
+    static const struct
+    {
+        const WCHAR *base, *relative, *expected;
+    }
+    tests[] =
+    {
+        {full, L" ", L"https://example.com/a/"},
+        {full, L"c", L"https://example.com/a/c"},
+        {full, L"../c", L"https://example.com/c"},
+        {full, L"/c", L"https://example.com/c"},
+        {full, L"?x=2", L"https://example.com/a/b?x=2"},
+        {full, L"#g", L"https://example.com/a/b?q=1#g"},
+        {full, L"https://other.org/p", L"https://other.org/p"},
+        {bare, L"c", L"https://example.com/c"},
+        {bare, L"../c", L"https://example.com/c"},
+        {bare, L"?x=2", L"https://example.com/?x=2"},
+    };
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        IUriRuntimeClass *base = NULL, *uri;
+        HSTRING hbase, hrel;
+        HRESULT hr;
+
+        winetest_push_context("%s + %s", wine_dbgstr_w(tests[i].base), wine_dbgstr_w(tests[i].relative));
+        WindowsCreateString(tests[i].base, wcslen(tests[i].base), &hbase);
+        WindowsCreateString(tests[i].relative, wcslen(tests[i].relative), &hrel);
+        hr = IUriRuntimeClassFactory_CreateUri(factory, hbase, &base);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+        uri = NULL;
+        hr = IUriRuntimeClass_CombineUri(base, hrel, &uri);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        if (uri)
+        {
+            check_combined_uri(uri, tests[i].expected);
+            IUriRuntimeClass_Release(uri);
+        }
+        uri = NULL;
+        hr = IUriRuntimeClassFactory_CreateWithRelativeUri(factory, hbase, hrel, &uri);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        if (uri)
+        {
+            check_combined_uri(uri, tests[i].expected);
+            IUriRuntimeClass_Release(uri);
+        }
+        IUriRuntimeClass_Release(base);
+        WindowsDeleteString(hrel);
+        WindowsDeleteString(hbase);
+        winetest_pop_context();
+    }
+}
+
 static void test_CombineUri(void)
 {
     static const struct
@@ -372,7 +447,7 @@ static void test_CombineUri(void)
         HRESULT hr;
     }
     /* Expectations in this test are based on Windows.Foundation.Uri documentation and RFC 3986;
-     * none of them have been measured on Windows. */
+     * only the empty string has been measured on Windows. More measured cases are in test_combined_uris. */
     tests[] =
     {
         {L"https://other.org/p?q=2#n", L"https://other.org/p?q=2#n", S_OK},
@@ -382,9 +457,8 @@ static void test_CombineUri(void)
         {L"..", L"http://example.com/a/", S_OK},
         {L"?new=2", L"http://example.com/a/b/c?new=2", S_OK},
         {L"#newfrag", L"http://example.com/a/b/c?x=1#newfrag", S_OK},
-        /* In WinRT ABI, WindowsCreateString(L"", 0, &h) returns NULL, so empty string
-         * and NULL are indistinguishable and both hit the NULL check (unmeasured on Windows:
-         * whether native returns E_POINTER, E_INVALIDARG, or S_OK with fragment stripped). */
+        /* WindowsCreateString(L"", 0, &h) returns NULL, so an empty string and NULL are the same
+         * (measured on Windows 11, 26300). */
         {L"", NULL, E_POINTER},
         {L"http://host:port", NULL, E_INVALIDARG},
     };
@@ -420,7 +494,9 @@ static void test_CombineUri(void)
     hr = IUriRuntimeClassFactory_CreateUri(uri_factory, hbase, &base_uri);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
 
-    /* Unmeasured on Windows: NULL arguments return E_POINTER and zero *instance. */
+    test_combined_uris(uri_factory);
+
+    /* A NULL relative URI returns E_POINTER and no object on Windows 11 (26300); a NULL base or instance is unmeasured. */
     res = (void *)0xdeadbeef;
     hr = IUriRuntimeClass_CombineUri(base_uri, NULL, &res);
     ok(hr == E_POINTER, "Got unexpected hr %#lx.\n", hr);
