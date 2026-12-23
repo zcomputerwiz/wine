@@ -2923,6 +2923,25 @@ static BOOL get_default_desktop_size( DWORD *width, DWORD *height )
     return TRUE;
 }
 
+/* The size the desktop had while it had one monitor: with several it is out of date, and when one of them is left that is
+ * perhaps another one (a laptop that is docked and closed). */
+static void forget_virtual_source_mode(void)
+{
+    static const WCHAR currentW[] = {'C','u','r','r','e','n','t',0}, registryW[] = {'R','e','g','i','s','t','r','y',0};
+    char path[MAX_PATH];
+    struct gpu *gpu;
+    HKEY hkey;
+
+    if (list_empty( &gpus )) return;
+    gpu = LIST_ENTRY( list_tail( &gpus ), struct gpu, entry );  /* as add_virtual_source */
+    snprintf( path, sizeof(path), "%s\\%s\\Video\\%s\\Sources\\%s", config_keyA,
+              control_keyA + strlen( "\\Registry\\Machine" ), gpu->guid, "Virtual" );
+    if (!(hkey = reg_open_ascii_key( NULL, path ))) return;
+    reg_delete_value( hkey, currentW );
+    reg_delete_value( hkey, registryW );
+    NtClose( hkey );
+}
+
 static BOOL add_virtual_source( struct device_manager_ctx *ctx )
 {
     DEVMODEW current = {.dmSize = sizeof(current)}, initial = ctx->primary, maximum = ctx->primary, *modes;
@@ -2970,12 +2989,30 @@ static BOOL add_virtual_source( struct device_manager_ctx *ctx )
         initial.dmPelsHeight = maximum.dmPelsHeight;
     }
 
+    if (is_host_monitors_desktop())
+    {
+        /* one monitor of the host, and it is another one than before, or it has another size: the stored size is of the old
+         * one, as for the host's own sources in add_modes. A program's mode stays while the host's is the same. */
+        static const WCHAR hostW[] = {'H','o','s','t',0};
+        char buffer[offsetof(KEY_VALUE_PARTIAL_INFORMATION, Data[sizeof(SIZE)])];
+        KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buffer;
+        SIZE host = { ctx->primary.dmPelsWidth, ctx->primary.dmPelsHeight };
+
+        if (query_reg_ascii_value( source->key, "Host", value, sizeof(buffer) ) == sizeof(host) &&
+            memcmp( value->Data, &host, sizeof(host) ))
+            forget_virtual_source_mode();
+        set_reg_value( source->key, hostW, REG_BINARY, &host, sizeof(host) );
+    }
+
     if (!read_source_mode( source->key, ENUM_CURRENT_SETTINGS, &current ))
     {
         current = ctx->primary;
         current.dmDisplayFrequency = 60;
-        current.dmPelsWidth = initial.dmPelsWidth;
-        current.dmPelsHeight = initial.dmPelsHeight;
+        if (!is_host_monitors_desktop()) /* else the host's size: forget_virtual_source_mode */
+        {
+            current.dmPelsWidth = initial.dmPelsWidth;
+            current.dmPelsHeight = initial.dmPelsHeight;
+        }
     }
 
     monitor.rc_monitor.right = current.dmPelsWidth;
@@ -2999,6 +3036,7 @@ static UINT update_display_devices( struct device_manager_ctx *ctx )
     if (!(status = user_driver->pUpdateDisplayDevices( &device_manager, ctx )))
     {
         if (ctx->source_count && is_virtual_desktop() && !ctx->host_monitors) return add_virtual_source( ctx );
+        if (ctx->host_monitors) forget_virtual_source_mode();
         return status;
     }
 
@@ -4836,6 +4874,19 @@ static void display_mode_changed( BOOL broadcast )
     }
 }
 
+static unsigned int active_unique_monitor_count(void)
+{
+    struct monitor *monitor;
+    unsigned int count = 0;
+
+    LIST_FOR_EACH_ENTRY(monitor, &monitors, struct monitor, entry)
+    {
+        if (is_monitor_active( monitor ) && !monitor->is_clone)
+            count++;
+    }
+    return count;
+}
+
 static LONG apply_display_settings( struct source *target, const DEVMODEW *devmode,
                                     HWND hwnd, DWORD flags, void *lparam )
 {
@@ -4874,7 +4925,7 @@ static LONG apply_display_settings( struct source *target, const DEVMODEW *devmo
     place_all_displays( displays, primary_name );
 
     /* use the default implementation in virtual desktop mode */
-    if ((is_virtual_desktop() && !(is_host_monitors_desktop() && list_count( &monitors ) > 1)) || emulate_modeset)
+    if ((is_virtual_desktop() && !(is_host_monitors_desktop() && active_unique_monitor_count() > 1)) || emulate_modeset)
         ret = DISP_CHANGE_SUCCESSFUL;
     else ret = user_driver->pChangeDisplaySettings( displays, primary_name, hwnd, flags, lparam );
 
@@ -5005,19 +5056,6 @@ struct monitor_enum_info
     HANDLE handle;
     RECT rect;
 };
-
-static unsigned int active_unique_monitor_count(void)
-{
-    struct monitor *monitor;
-    unsigned int count = 0;
-
-    LIST_FOR_EACH_ENTRY(monitor, &monitors, struct monitor, entry)
-    {
-        if (is_monitor_active( monitor ) && !monitor->is_clone)
-            count++;
-    }
-    return count;
-}
 
 INT get_display_depth( UNICODE_STRING *name )
 {
