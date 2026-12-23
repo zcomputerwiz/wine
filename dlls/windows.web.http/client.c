@@ -19,6 +19,7 @@
  */
 
 #include "private.h"
+#include "async.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(http);
 
@@ -79,49 +80,12 @@ static void merge_default_headers( IHttpRequestHeaderCollection *defaults, IHttp
     IMap_HSTRING_HSTRING_Release( tmap );
 }
 
-/* Waiter for custom IHttpFilter::SendRequestAsync */
-struct filter_waiter
-{
-    IAsyncOperationWithProgressCompletedHandler_HttpResponseMessage_HttpProgress iface;
-    LONG ref;
-    HANDLE event;
-    AsyncStatus status;
-};
-
-static HRESULT WINAPI fw_QI( IAsyncOperationWithProgressCompletedHandler_HttpResponseMessage_HttpProgress *i, REFIID iid, void **out )
-{
-    if (!out) return E_POINTER;
-    *out = NULL;
-    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
-        IsEqualGUID( iid, &IID_IAsyncOperationWithProgressCompletedHandler_HttpResponseMessage_HttpProgress ))
-    { IAsyncOperationWithProgressCompletedHandler_HttpResponseMessage_HttpProgress_AddRef( (*out = i) ); return S_OK; }
-    return E_NOINTERFACE;
-}
-static ULONG WINAPI fw_AddRef( IAsyncOperationWithProgressCompletedHandler_HttpResponseMessage_HttpProgress *i )
-{ return InterlockedIncrement( &CONTAINING_RECORD( i, struct filter_waiter, iface )->ref ); }
-static ULONG WINAPI fw_Release( IAsyncOperationWithProgressCompletedHandler_HttpResponseMessage_HttpProgress *i )
-{
-    struct filter_waiter *w = CONTAINING_RECORD( i, struct filter_waiter, iface );
-    ULONG ref = InterlockedDecrement( &w->ref );
-    if (!ref) { if (w->event) CloseHandle( w->event ); free( w ); }
-    return ref;
-}
-static HRESULT WINAPI fw_Invoke( IAsyncOperationWithProgressCompletedHandler_HttpResponseMessage_HttpProgress *i,
-                                 IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress *op, AsyncStatus st )
-{
-    struct filter_waiter *w = CONTAINING_RECORD( i, struct filter_waiter, iface );
-    w->status = st;
-    SetEvent( w->event );
-    return S_OK;
-}
-static const IAsyncOperationWithProgressCompletedHandler_HttpResponseMessage_HttpProgressVtbl fw_vtbl =
-{ fw_QI, fw_AddRef, fw_Release, fw_Invoke };
-
 /* Progress forwarder from custom filter op to outer client op */
 struct prog_forwarder
 {
     IAsyncOperationProgressHandler_HttpResponseMessage_HttpProgress iface;
     LONG ref;
+    CRITICAL_SECTION cs;
     struct http_async_op *outer;
 };
 
@@ -140,14 +104,24 @@ static ULONG WINAPI pf_Release( IAsyncOperationProgressHandler_HttpResponseMessa
 {
     struct prog_forwarder *p = CONTAINING_RECORD( i, struct prog_forwarder, iface );
     ULONG ref = InterlockedDecrement( &p->ref );
-    if (!ref) free( p );
+    if (!ref) { DeleteCriticalSection( &p->cs ); free( p ); }
     return ref;
 }
 static HRESULT WINAPI pf_Invoke( IAsyncOperationProgressHandler_HttpResponseMessage_HttpProgress *i,
                                  IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress *op, HttpProgress prog )
 {
     struct prog_forwarder *p = CONTAINING_RECORD( i, struct prog_forwarder, iface );
-    http_async_op_report_http_progress( p->outer, &prog );
+    struct http_async_op *outer;
+
+    EnterCriticalSection( &p->cs );
+    if ((outer = p->outer)) http_async_op_addref( outer );
+    LeaveCriticalSection( &p->cs );
+
+    if (outer)
+    {
+        http_async_op_report_http_progress( outer, &prog );
+        http_async_op_release( outer );
+    }
     return S_OK;
 }
 static const IAsyncOperationProgressHandler_HttpResponseMessage_HttpProgressVtbl pf_vtbl =
@@ -211,7 +185,6 @@ static HRESULT send_through_filter( struct client_send_ctx *ctx, struct http_asy
     IHttpRequestHeaderCollection *req_hdrs = NULL;
     IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress *inner_op = NULL;
     IAsyncInfo *info = NULL;
-    struct filter_waiter *w = NULL;
     struct prog_forwarder *pf = NULL;
     HRESULT hr;
 
@@ -252,92 +225,31 @@ static HRESULT send_through_filter( struct client_send_ctx *ctx, struct http_asy
     {
         pf->iface.lpVtbl = &pf_vtbl;
         pf->ref = 1;
+        InitializeCriticalSectionEx( &pf->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
         pf->outer = op;
         IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_put_Progress( inner_op, &pf->iface );
     }
 
-    w = calloc( 1, sizeof(*w) );
-    if (!w) { hr = E_OUTOFMEMORY; goto done; }
-    w->iface.lpVtbl = &fw_vtbl;
-    w->ref = 1;
-    w->event = CreateEventW( NULL, TRUE, FALSE, NULL );
-    if (!w->event) { hr = HRESULT_FROM_WIN32( GetLastError() ); goto done; }
-
-    hr = IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_put_Completed( inner_op, &w->iface );
+    hr = http_async_await( inner_op, &IID_IAsyncOperationWithProgressCompletedHandler_HttpResponseMessage_HttpProgress, op );
     if (SUCCEEDED(hr))
-    {
-        WaitForSingleObject( w->event, INFINITE );
-        if (w->status == Completed)
-            hr = IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( inner_op, out_resp );
-        else if (w->status == Canceled)
-            hr = HRESULT_FROM_WIN32( ERROR_CANCELLED );
-        else
-        {
-            IAsyncInfo *einfo = NULL;
-            hr = E_FAIL;
-            if (SUCCEEDED(IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_QueryInterface(
-                    inner_op, &IID_IAsyncInfo, (void **)&einfo )))
-            {
-                IAsyncInfo_get_ErrorCode( einfo, &hr );
-                IAsyncInfo_Release( einfo );
-            }
-        }
-    }
+        hr = IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( inner_op, out_resp );
 
-done:
+    if (pf)
+    {
+        IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_put_Progress( inner_op, NULL );
+        EnterCriticalSection( &pf->cs );
+        pf->outer = NULL;
+        LeaveCriticalSection( &pf->cs );
+        pf_Release( &pf->iface );
+    }
     EnterCriticalSection( &ctx->cancel_cs );
     info = ctx->inner_info;
     ctx->inner_info = NULL;
     LeaveCriticalSection( &ctx->cancel_cs );
     if (info) IAsyncInfo_Release( info );
-    if (w) fw_Release( &w->iface );
-    if (pf) pf_Release( &pf->iface );
     IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( inner_op );
     return hr;
 }
-
-/* Waiters for content reads in GetBufferAsync / GetInputStreamAsync / GetStringAsync */
-#define DEFINE_CONTENT_WAITER( pfx, handler_if, op_if, res_type, get_fn )                                 \
-struct pfx##_w { handler_if iface; LONG ref; HANDLE ev; AsyncStatus st; };                                \
-static HRESULT WINAPI pfx##_w_QI( handler_if *i, REFIID iid, void **out )                                 \
-{ if (!out) return E_POINTER; *out = NULL;                                                                \
-  if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_##handler_if )) \
-  { handler_if##_AddRef( (*out = i) ); return S_OK; } return E_NOINTERFACE; }                             \
-static ULONG WINAPI pfx##_w_AddRef( handler_if *i )                                                       \
-{ return InterlockedIncrement( &CONTAINING_RECORD( i, struct pfx##_w, iface )->ref ); }                   \
-static ULONG WINAPI pfx##_w_Release( handler_if *i )                                                      \
-{ struct pfx##_w *w = CONTAINING_RECORD( i, struct pfx##_w, iface );                                      \
-  ULONG r = InterlockedDecrement( &w->ref ); if (!r) { if (w->ev) CloseHandle( w->ev ); free( w ); } return r; } \
-static HRESULT WINAPI pfx##_w_Invoke( handler_if *i, op_if *op, AsyncStatus st )                          \
-{ struct pfx##_w *w = CONTAINING_RECORD( i, struct pfx##_w, iface ); w->st = st; SetEvent( w->ev ); return S_OK; } \
-static const handler_if##Vtbl pfx##_w_vtbl = { pfx##_w_QI, pfx##_w_AddRef, pfx##_w_Release, pfx##_w_Invoke }; \
-static HRESULT pfx##_await( op_if *op, res_type *out )                                                    \
-{                                                                                                         \
-    struct pfx##_w *w = calloc( 1, sizeof(*w) );                                                          \
-    HRESULT hr;                                                                                           \
-    if (!w) return E_OUTOFMEMORY;                                                                         \
-    w->iface.lpVtbl = &pfx##_w_vtbl; w->ref = 1; w->ev = CreateEventW( NULL, TRUE, FALSE, NULL );         \
-    if (!w->ev) { free( w ); return HRESULT_FROM_WIN32( GetLastError() ); }                               \
-    hr = op_if##_put_Completed( op, &w->iface );                                                          \
-    if (SUCCEEDED(hr))                                                                                    \
-    {                                                                                                     \
-        WaitForSingleObject( w->ev, INFINITE );                                                           \
-        if (w->st == Completed) hr = get_fn( op, out );                                                   \
-        else hr = HRESULT_FROM_WIN32( ERROR_CANCELLED );                                                  \
-    }                                                                                                     \
-    pfx##_w_Release( &w->iface );                                                                         \
-    return hr;                                                                                            \
-}
-
-DEFINE_CONTENT_WAITER( cbuf, IAsyncOperationWithProgressCompletedHandler_IBuffer_UINT64,
-                       IAsyncOperationWithProgress_IBuffer_UINT64, IBuffer *,
-                       IAsyncOperationWithProgress_IBuffer_UINT64_GetResults )
-DEFINE_CONTENT_WAITER( cstrm, IAsyncOperationWithProgressCompletedHandler_IInputStream_UINT64,
-                       IAsyncOperationWithProgress_IInputStream_UINT64, IInputStream *,
-                       IAsyncOperationWithProgress_IInputStream_UINT64_GetResults )
-DEFINE_CONTENT_WAITER( cstr, IAsyncOperationWithProgressCompletedHandler_HSTRING_UINT64,
-                       IAsyncOperationWithProgress_HSTRING_UINT64, HSTRING,
-                       IAsyncOperationWithProgress_HSTRING_UINT64_GetResults )
 
 static HRESULT client_work_cb( struct http_async_op *op, void *p, IUnknown **obj, HSTRING *str, UINT64 *u64 )
 {
@@ -378,19 +290,31 @@ static HRESULT client_work_cb( struct http_async_op *op, void *p, IUnknown **obj
             {
                 IAsyncOperationWithProgress_IBuffer_UINT64 *cop = NULL;
                 if (SUCCEEDED(hr = IHttpContent_ReadAsBufferAsync( content, &cop )))
-                { hr = cbuf_await( cop, &buf ); IAsyncOperationWithProgress_IBuffer_UINT64_Release( cop ); }
+                {
+                    hr = http_async_await( cop, &IID_IAsyncOperationWithProgressCompletedHandler_IBuffer_UINT64, op );
+                    if (SUCCEEDED(hr)) hr = IAsyncOperationWithProgress_IBuffer_UINT64_GetResults( cop, &buf );
+                    IAsyncOperationWithProgress_IBuffer_UINT64_Release( cop );
+                }
             }
             else if (ctx->kind == COP_GET_STREAM || ctx->kind == COP_TRY_GET_STREAM)
             {
                 IAsyncOperationWithProgress_IInputStream_UINT64 *cop = NULL;
                 if (SUCCEEDED(hr = IHttpContent_ReadAsInputStreamAsync( content, &cop )))
-                { hr = cstrm_await( cop, &strm ); IAsyncOperationWithProgress_IInputStream_UINT64_Release( cop ); }
+                {
+                    hr = http_async_await( cop, &IID_IAsyncOperationWithProgressCompletedHandler_IInputStream_UINT64, op );
+                    if (SUCCEEDED(hr)) hr = IAsyncOperationWithProgress_IInputStream_UINT64_GetResults( cop, &strm );
+                    IAsyncOperationWithProgress_IInputStream_UINT64_Release( cop );
+                }
             }
             else
             {
                 IAsyncOperationWithProgress_HSTRING_UINT64 *cop = NULL;
                 if (SUCCEEDED(hr = IHttpContent_ReadAsStringAsync( content, &cop )))
-                { hr = cstr_await( cop, &hstr ); IAsyncOperationWithProgress_HSTRING_UINT64_Release( cop ); }
+                {
+                    hr = http_async_await( cop, &IID_IAsyncOperationWithProgressCompletedHandler_HSTRING_UINT64, op );
+                    if (SUCCEEDED(hr)) hr = IAsyncOperationWithProgress_HSTRING_UINT64_GetResults( cop, &hstr );
+                    IAsyncOperationWithProgress_HSTRING_UINT64_Release( cop );
+                }
             }
             IHttpContent_Release( content );
         }
@@ -447,8 +371,9 @@ static HRESULT start_client_op( struct http_client *c, IHttpRequestMessage *req,
 {
     struct client_send_ctx *ctx;
 
-    if (!req || !out) return E_INVALIDARG;
+    if (!out) return E_POINTER;
     *out = NULL;
+    if (!req) return E_INVALIDARG;
     EnterCriticalSection( &c->cs );
     if (c->closed) { LeaveCriticalSection( &c->cs ); return RO_E_CLOSED; }
     LeaveCriticalSection( &c->cs );
@@ -500,13 +425,18 @@ static HRESULT start_method_op( struct http_client *c, const WCHAR *method_name,
     IHttpRequestMessage *req = NULL;
     HRESULT hr;
 
-    if (!uri || !out) return E_INVALIDARG;
+    if (!out) return E_POINTER;
     *out = NULL;
+    if (!uri) return E_INVALIDARG;
     if (FAILED(hr = http_method_get_static( method_name, &method ))) return hr;
     hr = http_request_message_create( method, uri, &req );
     IHttpMethod_Release( method );
     if (FAILED(hr)) return hr;
-    if (content) IHttpRequestMessage_put_Content( req, content );
+    if (content && FAILED(hr = IHttpRequestMessage_put_Content( req, content )))
+    {
+        IHttpRequestMessage_Release( req );
+        return hr;
+    }
     hr = start_client_op( c, req, opt, kind, out );
     IHttpRequestMessage_Release( req );
     return hr;
@@ -552,14 +482,23 @@ static ULONG WINAPI client_Release( IHttpClient *iface )
 static HRESULT WINAPI client_GetIids( IHttpClient *iface, ULONG *cnt, IID **iids )
 {
     IID *l;
+    if (!cnt || !iids) return E_POINTER;
     if (!(l = CoTaskMemAlloc( 5 * sizeof(*l) ))) return E_OUTOFMEMORY;
     l[0] = IID_IHttpClient; l[1] = IID_IHttpClient2; l[2] = IID_IHttpClient3;
     l[3] = IID_IClosable; l[4] = IID_IStringable;
     *cnt = 5; *iids = l; return S_OK;
 }
 static HRESULT WINAPI client_GetRCN( IHttpClient *iface, HSTRING *n )
-{ return create_hstring_literal( RuntimeClass_Windows_Web_Http_HttpClient, n ); }
-static HRESULT WINAPI client_GetTL( IHttpClient *iface, TrustLevel *l ) { *l = BaseTrust; return S_OK; }
+{
+    if (!n) return E_POINTER;
+    return create_hstring_literal( RuntimeClass_Windows_Web_Http_HttpClient, n );
+}
+static HRESULT WINAPI client_GetTL( IHttpClient *iface, TrustLevel *l )
+{
+    if (!l) return E_POINTER;
+    *l = BaseTrust;
+    return S_OK;
+}
 
 static HRESULT WINAPI client_DeleteAsync( IHttpClient *i, IUriRuntimeClass *u, IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress **op )
 { return start_method_op( client_from_iface( i ), L"DELETE", u, NULL, HttpCompletionOption_ResponseContentRead, COP_SEND, (void **)op ); }

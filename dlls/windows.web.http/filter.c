@@ -20,6 +20,7 @@
 
 #include <stdio.h>
 #include "private.h"
+#include "async.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(http);
 
@@ -58,18 +59,20 @@ static ULONG WINAPI cc_Release( IHttpCacheControl *i )
 static HRESULT WINAPI cc_GetIids( IHttpCacheControl *i, ULONG *cnt, IID **iids )
 {
     IID *l;
+    if (!cnt || !iids) return E_POINTER;
     if (!(l = CoTaskMemAlloc( sizeof(*l) ))) return E_OUTOFMEMORY;
     *l = IID_IHttpCacheControl; *cnt = 1; *iids = l; return S_OK;
 }
 static HRESULT WINAPI cc_GetRCN( IHttpCacheControl *i, HSTRING *n )
-{ return create_hstring_literal( RuntimeClass_Windows_Web_Http_Filters_HttpCacheControl, n ); }
-static HRESULT WINAPI cc_GetTL( IHttpCacheControl *i, TrustLevel *l ) { *l = BaseTrust; return S_OK; }
+{ if (!n) return E_POINTER; return create_hstring_literal( RuntimeClass_Windows_Web_Http_Filters_HttpCacheControl, n ); }
+static HRESULT WINAPI cc_GetTL( IHttpCacheControl *i, TrustLevel *l )
+{ if (!l) return E_POINTER; *l = BaseTrust; return S_OK; }
 static HRESULT WINAPI cc_get_ReadBehavior( IHttpCacheControl *i, HttpCacheReadBehavior *v )
-{ *v = (HttpCacheReadBehavior)InterlockedCompareExchange( &cc_from_iface( i )->read_behavior, 0, 0 ); return S_OK; }
+{ if (!v) return E_POINTER; *v = (HttpCacheReadBehavior)InterlockedCompareExchange( &cc_from_iface( i )->read_behavior, 0, 0 ); return S_OK; }
 static HRESULT WINAPI cc_put_ReadBehavior( IHttpCacheControl *i, HttpCacheReadBehavior v )
 { InterlockedExchange( &cc_from_iface( i )->read_behavior, v ); return S_OK; }
 static HRESULT WINAPI cc_get_WriteBehavior( IHttpCacheControl *i, HttpCacheWriteBehavior *v )
-{ *v = (HttpCacheWriteBehavior)InterlockedCompareExchange( &cc_from_iface( i )->write_behavior, 0, 0 ); return S_OK; }
+{ if (!v) return E_POINTER; *v = (HttpCacheWriteBehavior)InterlockedCompareExchange( &cc_from_iface( i )->write_behavior, 0, 0 ); return S_OK; }
 static HRESULT WINAPI cc_put_WriteBehavior( IHttpCacheControl *i, HttpCacheWriteBehavior v )
 { InterlockedExchange( &cc_from_iface( i )->write_behavior, v ); return S_OK; }
 
@@ -171,15 +174,17 @@ static HRESULT WINAPI filter_GetIids( IHttpBaseProtocolFilter *iface, ULONG *cnt
     };
     IID *out;
     unsigned int i;
-    if (!(out = CoTaskMemAlloc( sizeof(list) / sizeof(*list) * sizeof(IID) ))) return E_OUTOFMEMORY;
+    if (!cnt || !iids) return E_POINTER;
+    if (!(out = CoTaskMemAlloc( ARRAY_SIZE(list) * sizeof(IID) ))) return E_OUTOFMEMORY;
     for (i = 0; i < ARRAY_SIZE(list); i++) out[i] = *list[i];
     *cnt = ARRAY_SIZE(list);
     *iids = out;
     return S_OK;
 }
 static HRESULT WINAPI filter_GetRCN( IHttpBaseProtocolFilter *iface, HSTRING *n )
-{ return create_hstring_literal( RuntimeClass_Windows_Web_Http_Filters_HttpBaseProtocolFilter, n ); }
-static HRESULT WINAPI filter_GetTL( IHttpBaseProtocolFilter *iface, TrustLevel *l ) { *l = BaseTrust; return S_OK; }
+{ if (!n) return E_POINTER; return create_hstring_literal( RuntimeClass_Windows_Web_Http_Filters_HttpBaseProtocolFilter, n ); }
+static HRESULT WINAPI filter_GetTL( IHttpBaseProtocolFilter *iface, TrustLevel *l )
+{ if (!l) return E_POINTER; *l = BaseTrust; return S_OK; }
 
 static HRESULT get_iface_field( struct http_filter *f, IUnknown **field, IUnknown **out )
 {
@@ -203,7 +208,7 @@ static HRESULT set_iface_field( struct http_filter *f, IUnknown **field, IUnknow
 
 #define FILTER_BOOL_PROP( name, field )                                                  \
 static HRESULT WINAPI filter_get_##name( IHttpBaseProtocolFilter *i, boolean *v )        \
-{ *v = !!InterlockedCompareExchange( &filter_from_iface( i )->field, 0, 0 ); return S_OK; } \
+{ if (!v) return E_POINTER; *v = !!InterlockedCompareExchange( &filter_from_iface( i )->field, 0, 0 ); return S_OK; } \
 static HRESULT WINAPI filter_put_##name( IHttpBaseProtocolFilter *i, boolean v )         \
 { InterlockedExchange( &filter_from_iface( i )->field, !!v ); return S_OK; }
 
@@ -213,17 +218,17 @@ FILTER_BOOL_PROP( AutomaticDecompression, automatic_decompression )
 FILTER_BOOL_PROP( UseProxy, use_proxy )
 
 static HRESULT WINAPI filter_get_CacheControl( IHttpBaseProtocolFilter *i, IHttpCacheControl **v )
-{ IHttpCacheControl_AddRef( (*v = filter_from_iface( i )->cache_control) ); return S_OK; }
+{ if (!v) return E_POINTER; IHttpCacheControl_AddRef( (*v = filter_from_iface( i )->cache_control) ); return S_OK; }
 static HRESULT WINAPI filter_get_CookieManager( IHttpBaseProtocolFilter *i, IHttpCookieManager **v )
-{ IHttpCookieManager_AddRef( (*v = filter_from_iface( i )->cookie_manager) ); return S_OK; }
+{ if (!v) return E_POINTER; IHttpCookieManager_AddRef( (*v = filter_from_iface( i )->cookie_manager) ); return S_OK; }
 static HRESULT WINAPI filter_get_ClientCertificate( IHttpBaseProtocolFilter *i, ICertificate **v )
 { struct http_filter *f = filter_from_iface( i ); return get_iface_field( f, (IUnknown **)&f->client_cert, (IUnknown **)v ); }
 static HRESULT WINAPI filter_put_ClientCertificate( IHttpBaseProtocolFilter *i, ICertificate *v )
 { struct http_filter *f = filter_from_iface( i ); return set_iface_field( f, (IUnknown **)&f->client_cert, (IUnknown *)v ); }
 static HRESULT WINAPI filter_get_IgnorableErrors( IHttpBaseProtocolFilter *i, IVector_ChainValidationResult **v )
-{ IVector_ChainValidationResult_AddRef( (*v = filter_from_iface( i )->ignorable_errors) ); return S_OK; }
+{ if (!v) return E_POINTER; IVector_ChainValidationResult_AddRef( (*v = filter_from_iface( i )->ignorable_errors) ); return S_OK; }
 static HRESULT WINAPI filter_get_MaxConnections( IHttpBaseProtocolFilter *i, UINT32 *v )
-{ *v = (UINT32)InterlockedCompareExchange( &filter_from_iface( i )->max_connections, 0, 0 ); return S_OK; }
+{ if (!v) return E_POINTER; *v = (UINT32)InterlockedCompareExchange( &filter_from_iface( i )->max_connections, 0, 0 ); return S_OK; }
 static HRESULT WINAPI filter_put_MaxConnections( IHttpBaseProtocolFilter *i, UINT32 v )
 { if (!v) return E_INVALIDARG; InterlockedExchange( &filter_from_iface( i )->max_connections, (LONG)v ); return S_OK; }
 static HRESULT WINAPI filter_get_ProxyCredential( IHttpBaseProtocolFilter *i, IPasswordCredential **v )
@@ -252,7 +257,7 @@ static const IHttpBaseProtocolFilterVtbl filter_vtbl =
 
 DEFINE_IINSPECTABLE( filter2, IHttpBaseProtocolFilter2, struct http_filter, IHttpBaseProtocolFilter_iface )
 static HRESULT WINAPI filter2_get_MaxVersion( IHttpBaseProtocolFilter2 *i, HttpVersion *v )
-{ *v = (HttpVersion)InterlockedCompareExchange( &impl_from_IHttpBaseProtocolFilter2( i )->max_version, 0, 0 ); return S_OK; }
+{ if (!v) return E_POINTER; *v = (HttpVersion)InterlockedCompareExchange( &impl_from_IHttpBaseProtocolFilter2( i )->max_version, 0, 0 ); return S_OK; }
 static HRESULT WINAPI filter2_put_MaxVersion( IHttpBaseProtocolFilter2 *i, HttpVersion v )
 { InterlockedExchange( &impl_from_IHttpBaseProtocolFilter2( i )->max_version, v ); return S_OK; }
 static const IHttpBaseProtocolFilter2Vtbl filter2_vtbl =
@@ -261,7 +266,7 @@ static const IHttpBaseProtocolFilter2Vtbl filter2_vtbl =
 
 DEFINE_IINSPECTABLE( filter3, IHttpBaseProtocolFilter3, struct http_filter, IHttpBaseProtocolFilter_iface )
 static HRESULT WINAPI filter3_get_CookieUsageBehavior( IHttpBaseProtocolFilter3 *i, HttpCookieUsageBehavior *v )
-{ *v = (HttpCookieUsageBehavior)InterlockedCompareExchange( &impl_from_IHttpBaseProtocolFilter3( i )->cookie_usage, 0, 0 ); return S_OK; }
+{ if (!v) return E_POINTER; *v = (HttpCookieUsageBehavior)InterlockedCompareExchange( &impl_from_IHttpBaseProtocolFilter3( i )->cookie_usage, 0, 0 ); return S_OK; }
 static HRESULT WINAPI filter3_put_CookieUsageBehavior( IHttpBaseProtocolFilter3 *i, HttpCookieUsageBehavior v )
 { InterlockedExchange( &impl_from_IHttpBaseProtocolFilter3( i )->cookie_usage, v ); return S_OK; }
 static const IHttpBaseProtocolFilter3Vtbl filter3_vtbl =
@@ -287,7 +292,8 @@ static const IHttpBaseProtocolFilter4Vtbl filter4_vtbl =
   filter4_add_ServerCustomValidationRequested, filter4_remove_ServerCustomValidationRequested, filter4_ClearAuthenticationCache };
 
 DEFINE_IINSPECTABLE( filter5, IHttpBaseProtocolFilter5, struct http_filter, IHttpBaseProtocolFilter_iface )
-static HRESULT WINAPI filter5_get_User( IHttpBaseProtocolFilter5 *i, IUser **v ) { *v = NULL; return S_OK; }
+static HRESULT WINAPI filter5_get_User( IHttpBaseProtocolFilter5 *i, IUser **v )
+{ if (!v) return E_POINTER; *v = NULL; return S_OK; }
 static const IHttpBaseProtocolFilter5Vtbl filter5_vtbl =
 { filter5_QueryInterface, filter5_AddRef, filter5_Release, filter5_GetIids, filter5_GetRuntimeClassName, filter5_GetTrustLevel,
   filter5_get_User };
@@ -341,47 +347,10 @@ static void report_stage( struct http_async_op *op, HttpProgressStage stage, UIN
     if (prog.TotalBytesToReceive) IReference_UINT64_Release( prog.TotalBytesToReceive );
 }
 
-struct content_read_waiter
-{
-    IAsyncOperationWithProgressCompletedHandler_IBuffer_UINT64 iface;
-    LONG ref;
-    HANDLE event;
-    AsyncStatus status;
-};
-
-static HRESULT WINAPI crw_QI( IAsyncOperationWithProgressCompletedHandler_IBuffer_UINT64 *i, REFIID iid, void **out )
-{
-    if (!out) return E_POINTER;
-    *out = NULL;
-    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
-        IsEqualGUID( iid, &IID_IAsyncOperationWithProgressCompletedHandler_IBuffer_UINT64 ))
-    { IAsyncOperationWithProgressCompletedHandler_IBuffer_UINT64_AddRef( (*out = i) ); return S_OK; }
-    return E_NOINTERFACE;
-}
-static ULONG WINAPI crw_AddRef( IAsyncOperationWithProgressCompletedHandler_IBuffer_UINT64 *i )
-{ return InterlockedIncrement( &CONTAINING_RECORD( i, struct content_read_waiter, iface )->ref ); }
-static ULONG WINAPI crw_Release( IAsyncOperationWithProgressCompletedHandler_IBuffer_UINT64 *i )
-{
-    struct content_read_waiter *w = CONTAINING_RECORD( i, struct content_read_waiter, iface );
-    ULONG ref = InterlockedDecrement( &w->ref );
-    if (!ref) { if (w->event) CloseHandle( w->event ); free( w ); }
-    return ref;
-}
-static HRESULT WINAPI crw_Invoke( IAsyncOperationWithProgressCompletedHandler_IBuffer_UINT64 *i,
-                                  IAsyncOperationWithProgress_IBuffer_UINT64 *op, AsyncStatus st )
-{
-    struct content_read_waiter *w = CONTAINING_RECORD( i, struct content_read_waiter, iface );
-    w->status = st;
-    SetEvent( w->event );
-    return S_OK;
-}
-static const IAsyncOperationWithProgressCompletedHandler_IBuffer_UINT64Vtbl crw_vtbl =
-{ crw_QI, crw_AddRef, crw_Release, crw_Invoke };
-
-static HRESULT read_content_bytes( IHttpContent *content, BYTE **out_data, UINT32 *out_len )
+static HRESULT read_content_bytes( IHttpContent *content, struct http_async_op *outer,
+                                   BYTE **out_data, UINT32 *out_len )
 {
     IAsyncOperationWithProgress_IBuffer_UINT64 *op = NULL;
-    struct content_read_waiter *w;
     IBuffer *buf = NULL;
     BYTE *ptr = NULL;
     UINT32 len = 0;
@@ -391,26 +360,9 @@ static HRESULT read_content_bytes( IHttpContent *content, BYTE **out_data, UINT3
     *out_len = 0;
     if (!content) return S_OK;
     if (FAILED(hr = IHttpContent_ReadAsBufferAsync( content, &op ))) return hr;
-    if (!(w = calloc( 1, sizeof(*w) ))) { IAsyncOperationWithProgress_IBuffer_UINT64_Release( op ); return E_OUTOFMEMORY; }
-    w->iface.lpVtbl = &crw_vtbl;
-    w->ref = 1;
-    w->event = CreateEventW( NULL, TRUE, FALSE, NULL );
-    if (!w->event)
-    {
-        free( w );
-        IAsyncOperationWithProgress_IBuffer_UINT64_Release( op );
-        return HRESULT_FROM_WIN32( GetLastError() );
-    }
-    hr = IAsyncOperationWithProgress_IBuffer_UINT64_put_Completed( op, &w->iface );
+    hr = http_async_await( op, &IID_IAsyncOperationWithProgressCompletedHandler_IBuffer_UINT64, outer );
     if (SUCCEEDED(hr))
-    {
-        WaitForSingleObject( w->event, INFINITE );
-        if (w->status == Completed)
-            hr = IAsyncOperationWithProgress_IBuffer_UINT64_GetResults( op, &buf );
-        else
-            hr = HRESULT_FROM_WIN32( ERROR_CANCELLED );
-    }
-    crw_Release( &w->iface );
+        hr = IAsyncOperationWithProgress_IBuffer_UINT64_GetResults( op, &buf );
     IAsyncOperationWithProgress_IBuffer_UINT64_Release( op );
     if (FAILED(hr) || !buf) return hr;
 
@@ -423,15 +375,17 @@ static HRESULT read_content_bytes( IHttpContent *content, BYTE **out_data, UINT3
     return hr;
 }
 
-static void add_headers_from_map( HINTERNET hreq, IInspectable *headers_obj, BOOL skip_auth, BOOL *saw_cookie )
+static HRESULT add_headers_from_map( HINTERNET hreq, IInspectable *headers_obj, BOOL skip_auth,
+                                     BOOL skip_cookie, BOOL skip_host, BOOL *saw_cookie )
 {
     IIterable_IKeyValuePair_HSTRING_HSTRING *iterable = NULL;
     IIterator_IKeyValuePair_HSTRING_HSTRING *it = NULL;
     boolean has = FALSE;
+    HRESULT hr = S_OK;
 
-    if (!headers_obj) return;
+    if (!headers_obj) return S_OK;
     if (FAILED(IInspectable_QueryInterface( headers_obj, &IID_IIterable_IKeyValuePair_HSTRING_HSTRING, (void **)&iterable )))
-        return;
+        return S_OK;
     if (SUCCEEDED(IIterable_IKeyValuePair_HSTRING_HSTRING_First( iterable, &it )) &&
         SUCCEEDED(IIterator_IKeyValuePair_HSTRING_HSTRING_get_HasCurrent( it, &has )))
     {
@@ -439,25 +393,52 @@ static void add_headers_from_map( HINTERNET hreq, IInspectable *headers_obj, BOO
         {
             IKeyValuePair_HSTRING_HSTRING *pair = NULL;
             HSTRING hk = NULL, hv = NULL;
+            UINT32 klen = 0, vlen = 0;
             const WCHAR *k, *v;
             if (FAILED(IIterator_IKeyValuePair_HSTRING_HSTRING_get_Current( it, &pair ))) break;
             IKeyValuePair_HSTRING_HSTRING_get_Key( pair, &hk );
             IKeyValuePair_HSTRING_HSTRING_get_Value( pair, &hv );
             IKeyValuePair_HSTRING_HSTRING_Release( pair );
-            k = WindowsGetStringRawBuffer( hk, NULL );
-            v = WindowsGetStringRawBuffer( hv, NULL );
-            if (k && *k && !(skip_auth && (!wcsicmp( k, L"Authorization" ) || !wcsicmp( k, L"Proxy-Authorization" ))))
+            k = WindowsGetStringRawBuffer( hk, &klen );
+            v = WindowsGetStringRawBuffer( hv, &vlen );
+            if (k && klen)
             {
-                if (saw_cookie && !wcsicmp( k, L"Cookie" )) *saw_cookie = TRUE;
-                if (wcsicmp( k, L"Content-Length" )) /* WinHttpSendRequest sets Content-Length */
+                if (!is_http_token( k, klen ) || !is_valid_header_value( v ? v : L"", vlen ))
                 {
-                    SIZE_T line_len = wcslen( k ) + 2 + wcslen( v ? v : L"" ) + 2;
-                    WCHAR *line = malloc( (line_len + 1) * sizeof(WCHAR) );
-                    if (line)
+                    WindowsDeleteString( hk );
+                    WindowsDeleteString( hv );
+                    hr = E_INVALIDARG;
+                    break;
+                }
+                if (!(skip_auth && (!wcsicmp( k, L"Authorization" ) || !wcsicmp( k, L"Proxy-Authorization" ))) &&
+                    !(skip_cookie && !wcsicmp( k, L"Cookie" )) &&
+                    !(skip_host && !wcsicmp( k, L"Host" )))
+                {
+                    if (saw_cookie && !wcsicmp( k, L"Cookie" )) *saw_cookie = TRUE;
+                    if (wcsicmp( k, L"Content-Length" )) /* WinHttpSendRequest sets Content-Length */
                     {
-                        swprintf( line, line_len + 1, L"%s: %s\r\n", k, v ? v : L"" );
-                        WinHttpAddRequestHeaders( hreq, line, -1, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE );
-                        free( line );
+                        SIZE_T line_len = (SIZE_T)klen + 2 + vlen + 2;
+                        WCHAR *line = malloc( (line_len + 1) * sizeof(WCHAR) );
+                        if (line)
+                        {
+                            memcpy( line, k, klen * sizeof(WCHAR) );
+                            line[klen] = ':';
+                            line[klen + 1] = ' ';
+                            if (vlen) memcpy( line + klen + 2, v, vlen * sizeof(WCHAR) );
+                            line[klen + 2 + vlen] = '\r';
+                            line[klen + 3 + vlen] = '\n';
+                            line[line_len] = 0;
+                            WinHttpAddRequestHeaders( hreq, line, (DWORD)line_len,
+                                                      WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE );
+                            free( line );
+                        }
+                        else
+                        {
+                            WindowsDeleteString( hk );
+                            WindowsDeleteString( hv );
+                            hr = E_OUTOFMEMORY;
+                            break;
+                        }
                     }
                 }
             }
@@ -468,80 +449,147 @@ static void add_headers_from_map( HINTERNET hreq, IInspectable *headers_obj, BOO
     }
     if (it) IIterator_IKeyValuePair_HSTRING_HSTRING_Release( it );
     IIterable_IKeyValuePair_HSTRING_HSTRING_Release( iterable );
+    return hr;
 }
 
-static void parse_and_store_response_headers( HINTERNET hreq, const WCHAR *scheme, const WCHAR *host,
-                                              const WCHAR *path, BOOL use_cookies,
-                                              IHttpResponseHeaderCollection *resp_hdrs,
-                                              IHttpContentHeaderCollection *content_hdrs,
-                                              WCHAR **out_location, BOOL *out_has_cl, UINT64 *out_cl )
+static void store_parsed_header( const WCHAR *name, const WCHAR *val,
+                                 const WCHAR *scheme, const WCHAR *host,
+                                 const WCHAR *path, BOOL use_cookies,
+                                 IHttpResponseHeaderCollection *resp_hdrs,
+                                 IHttpContentHeaderCollection *content_hdrs,
+                                 WCHAR **out_location, BOOL *out_has_cl, UINT64 *out_cl,
+                                 BOOL *out_cl_conflict )
+{
+    UINT32 nlen = wcslen( name ), vlen = wcslen( val );
+
+    if (!is_http_token( name, nlen ) || !is_valid_header_value( val, vlen )) return;
+    if (use_cookies && !wcsicmp( name, L"Set-Cookie" ))
+        cookie_store_set_from_header( scheme, host, path, val );
+    if (!wcsicmp( name, L"Location" ) && !*out_location)
+        *out_location = wcsdup_len( val, vlen );
+    if (!wcsicmp( name, L"Content-Length" ))
+    {
+        UINT64 cl = 0;
+        if (http_parse_uint64( val, &cl ))
+        {
+            if (*out_has_cl && *out_cl != cl) *out_cl_conflict = TRUE;
+            else { *out_has_cl = TRUE; *out_cl = cl; }
+        }
+    }
+    {
+        HSTRING hn = NULL, hv = NULL;
+        boolean ok = FALSE;
+        if (SUCCEEDED(WindowsCreateString( name, nlen, &hn )) &&
+            SUCCEEDED(WindowsCreateString( val, vlen, &hv )))
+        {
+            if (is_content_header_name( name ) && content_hdrs)
+                IHttpContentHeaderCollection_TryAppendWithoutValidation( content_hdrs, hn, hv, &ok );
+            else if (resp_hdrs)
+                IHttpResponseHeaderCollection_TryAppendWithoutValidation( resp_hdrs, hn, hv, &ok );
+        }
+        WindowsDeleteString( hn );
+        WindowsDeleteString( hv );
+    }
+}
+
+#define MAX_RESPONSE_HEADERS_BYTES (4u * 1024u * 1024u)
+
+static HRESULT parse_and_store_response_headers( HINTERNET hreq, const WCHAR *scheme, const WCHAR *host,
+                                                 const WCHAR *path, BOOL use_cookies,
+                                                 IHttpResponseHeaderCollection *resp_hdrs,
+                                                 IHttpContentHeaderCollection *content_hdrs,
+                                                 WCHAR **out_location, BOOL *out_has_cl, UINT64 *out_cl )
 {
     DWORD size = 0;
-    WCHAR *raw = NULL, *p;
+    WCHAR *raw = NULL, *p, *prev_name = NULL, *prev_val = NULL;
+    BOOL cl_conflict = FALSE;
+    HRESULT hr = S_OK;
+
     *out_location = NULL;
     *out_has_cl = FALSE;
     *out_cl = 0;
 
     WinHttpQueryHeaders( hreq, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_HEADER_NAME_BY_INDEX,
                          NULL, &size, WINHTTP_NO_HEADER_INDEX );
-    if (!size) return;
-    if (!(raw = malloc( size + sizeof(WCHAR) ))) return;
+    if (size < sizeof(WCHAR)) return S_OK;
+    if (size > MAX_RESPONSE_HEADERS_BYTES) return http_hr_from_win32( ERROR_WINHTTP_INVALID_SERVER_RESPONSE );
+    if (!(raw = malloc( size + sizeof(WCHAR) ))) return E_OUTOFMEMORY;
     if (!WinHttpQueryHeaders( hreq, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_HEADER_NAME_BY_INDEX,
                               raw, &size, WINHTTP_NO_HEADER_INDEX ))
-    { free( raw ); return; }
+    { free( raw ); return S_OK; }
     raw[size / sizeof(WCHAR)] = 0;
 
     /* Skip the status line */
     p = wcsstr( raw, L"\r\n" );
-    if (!p) { free( raw ); return; }
+    if (!p) { free( raw ); return S_OK; }
     p += 2;
 
     while (*p)
     {
         WCHAR *eol = wcsstr( p, L"\r\n" );
-        WCHAR *colon;
+        BOOL has_crlf = eol != NULL;
         if (!eol) eol = p + wcslen( p );
         if (eol == p) break;
         *eol = 0;
-        colon = wcschr( p, ':' );
-        if (colon)
+
+        if (*p == ' ' || *p == '\t')
         {
-            const WCHAR *ns = p, *ne = colon, *vs = colon + 1, *ve = eol;
-            WCHAR *name, *val;
-            http_trim_ows( &ns, &ne );
-            http_trim_ows( &vs, &ve );
-            name = wcsdup_len( ns, (SIZE_T)(ne - ns) );
-            val = wcsdup_len( vs, (SIZE_T)(ve - vs) );
-            if (name && val)
+            /* Unfold obsolete line folding (RFC 7230 §3.2.4) into a single space. */
+            if (prev_name && prev_val)
             {
-                if (use_cookies && !wcsicmp( name, L"Set-Cookie" ))
-                    cookie_store_set_from_header( scheme, host, path, val );
-                if (!wcsicmp( name, L"Location" ) && !*out_location)
-                    *out_location = wcsdup_len( val, wcslen( val ) );
-                if (!wcsicmp( name, L"Content-Length" ))
+                const WCHAR *cs = p, *ce = eol;
+                SIZE_T olen, clen;
+                WCHAR *merged;
+                http_trim_ows( &cs, &ce );
+                clen = (SIZE_T)(ce - cs);
+                if (clen)
                 {
-                    UINT64 cl = 0;
-                    if (http_parse_uint64( val, &cl )) { *out_has_cl = TRUE; *out_cl = cl; }
-                }
-                {
-                    HSTRING hn, hv;
-                    boolean ok = FALSE;
-                    WindowsCreateString( name, wcslen( name ), &hn );
-                    WindowsCreateString( val, wcslen( val ), &hv );
-                    if (is_content_header_name( name ) && content_hdrs)
-                        IHttpContentHeaderCollection_TryAppendWithoutValidation( content_hdrs, hn, hv, &ok );
-                    else if (resp_hdrs)
-                        IHttpResponseHeaderCollection_TryAppendWithoutValidation( resp_hdrs, hn, hv, &ok );
-                    WindowsDeleteString( hn );
-                    WindowsDeleteString( hv );
+                    olen = wcslen( prev_val );
+                    if ((merged = malloc( (olen + 1 + clen + 1) * sizeof(WCHAR) )))
+                    {
+                        memcpy( merged, prev_val, olen * sizeof(WCHAR) );
+                        merged[olen] = ' ';
+                        memcpy( merged + olen + 1, cs, clen * sizeof(WCHAR) );
+                        merged[olen + 1 + clen] = 0;
+                        free( prev_val );
+                        prev_val = merged;
+                    }
+                    else { hr = E_OUTOFMEMORY; break; }
                 }
             }
-            free( name );
-            free( val );
         }
-        p = eol[1] ? eol + 2 : eol + 1;
+        else
+        {
+            WCHAR *colon = wcschr( p, ':' );
+            if (prev_name && prev_val)
+            {
+                store_parsed_header( prev_name, prev_val, scheme, host, path, use_cookies,
+                                     resp_hdrs, content_hdrs, out_location, out_has_cl, out_cl, &cl_conflict );
+                free( prev_name ); free( prev_val );
+                prev_name = prev_val = NULL;
+            }
+            if (colon)
+            {
+                const WCHAR *ns = p, *ne = colon, *vs = colon + 1, *ve = eol;
+                http_trim_ows( &ns, &ne );
+                http_trim_ows( &vs, &ve );
+                prev_name = wcsdup_len( ns, (SIZE_T)(ne - ns) );
+                prev_val = wcsdup_len( vs, (SIZE_T)(ve - vs) );
+                if (!prev_name || !prev_val) { hr = E_OUTOFMEMORY; break; }
+            }
+        }
+        if (!has_crlf) break;
+        p = eol + 2;
     }
+    if (SUCCEEDED(hr) && prev_name && prev_val)
+        store_parsed_header( prev_name, prev_val, scheme, host, path, use_cookies,
+                             resp_hdrs, content_hdrs, out_location, out_has_cl, out_cl, &cl_conflict );
+    free( prev_name );
+    free( prev_val );
     free( raw );
+    if (SUCCEEDED(hr) && cl_conflict)
+        hr = http_hr_from_win32( ERROR_WINHTTP_INVALID_SERVER_RESPONSE );
+    return hr;
 }
 
 struct active_transfer
@@ -594,7 +642,7 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
     WCHAR *method_str = NULL;
     BYTE *body_data = NULL;
     UINT32 body_len = 0;
-    BOOL drop_body = FALSE, strip_auth = FALSE;
+    BOOL drop_body = FALSE, strip_auth = FALSE, strip_cookie = FALSE, strip_host = FALSE;
     int redirect_count = 0;
     HRESULT hr = S_OK;
 
@@ -620,7 +668,7 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
 
     if (req_content)
     {
-        hr = read_content_bytes( req_content, &body_data, &body_len );
+        hr = read_content_bytes( req_content, op, &body_data, &body_len );
         if (FAILED(hr)) goto cleanup;
     }
 
@@ -728,16 +776,13 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
         if (is_https)
         {
             sec_flags = compute_security_flags( f );
-            if (sec_flags)
-                WinHttpSetOption( hreq, WINHTTP_OPTION_SECURITY_FLAGS, &sec_flags, sizeof(sec_flags) );
+            if (sec_flags && !WinHttpSetOption( hreq, WINHTTP_OPTION_SECURITY_FLAGS, &sec_flags, sizeof(sec_flags) ))
+            {
+                hr = http_hr_from_win32( GetLastError() );
+                goto hop_fail;
+            }
         }
 
-        if (op && !http_async_op_set_winhttp_handle( op, hreq ))
-        {
-            hreq = NULL;
-            hr = HRESULT_FROM_WIN32( ERROR_CANCELLED );
-            goto hop_fail;
-        }
         if (tr)
         {
             EnterCriticalSection( &tr->cs );
@@ -749,21 +794,23 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
 
         if (op && http_async_op_is_canceled( op )) { hr = HRESULT_FROM_WIN32( ERROR_CANCELLED ); goto hop_fail; }
 
-        add_headers_from_map( hreq, (IInspectable *)req_hdrs, strip_auth, &saw_cookie );
+        if (FAILED(hr = add_headers_from_map( hreq, (IInspectable *)req_hdrs, strip_auth, strip_cookie, strip_host, &saw_cookie )))
+            goto hop_fail;
         if (!drop_body && req_content)
         {
             IHttpContentHeaderCollection *ch = NULL;
             if (SUCCEEDED(IHttpContent_get_Headers( req_content, &ch )) && ch)
             {
-                add_headers_from_map( hreq, (IInspectable *)ch, FALSE, NULL );
+                hr = add_headers_from_map( hreq, (IInspectable *)ch, FALSE, FALSE, FALSE, NULL );
                 IHttpContentHeaderCollection_Release( ch );
+                if (FAILED(hr)) goto hop_fail;
             }
         }
         if (use_cookies && !saw_cookie)
         {
             WCHAR *ck = NULL;
             cookie_store_get_header( scheme, host, path, &ck );
-            if (ck && *ck)
+            if (ck && *ck && is_valid_header_value( ck, wcslen( ck ) ))
             {
                 SIZE_T clen = wcslen( ck ) + 12;
                 WCHAR *line = malloc( clen * sizeof(WCHAR) );
@@ -797,6 +844,11 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
                     if (!WinHttpWriteData( hreq, body_data + sent, chunk, &written ))
                     {
                         hr = http_hr_from_win32( GetLastError() );
+                        goto hop_fail;
+                    }
+                    if (!written)
+                    {
+                        hr = http_hr_from_win32( ERROR_WINHTTP_CONNECTION_ERROR );
                         goto hop_fail;
                     }
                     sent += written;
@@ -846,10 +898,11 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
         }
         IHttpResponseMessage_get_Headers( resp, &tmp_resp_hdrs );
         content_headers_create( &tmp_ct_hdrs );
-        parse_and_store_response_headers( hreq, scheme, host, path, use_cookies,
-                                          tmp_resp_hdrs, tmp_ct_hdrs, &location, &has_cl, &content_len );
+        if (FAILED(hr = parse_and_store_response_headers( hreq, scheme, host, path, use_cookies,
+                                                          tmp_resp_hdrs, tmp_ct_hdrs, &location, &has_cl, &content_len )))
+            goto hop_fail;
 
-        /* Handle redirects manually so Authorization is never leaked to another host. */
+        /* Handle redirects manually so Authorization/Host/Cookie are never leaked to another origin/host. */
         if (allow_redir && location && *location && redirect_count < MAX_REDIRECTS &&
             (status == 301 || status == 302 || status == 303 || status == 307 || status == 308))
         {
@@ -880,7 +933,12 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
                 if (!(is_https && !next_https) && ns && (next_https || !wcsicmp( ns, L"http" )))
                 {
                     if (wcsicmp( ns, scheme ) || wcsicmp( nh ? nh : L"", host ) || next_port != port)
+                    {
                         strip_auth = TRUE;
+                        strip_host = TRUE;
+                    }
+                    if (wcsicmp( ns, scheme ) || wcsicmp( nh ? nh : L"", host ))
+                        strip_cookie = TRUE;
 
                     if ((status == 301 || status == 302 || status == 303) &&
                         wcsicmp( method_str, L"GET" ) && wcsicmp( method_str, L"HEAD" ))
@@ -899,11 +957,6 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
                     if (tmp_resp_hdrs) IHttpResponseHeaderCollection_Release( tmp_resp_hdrs );
                     if (tmp_ct_hdrs) IHttpContentHeaderCollection_Release( tmp_ct_hdrs );
                     IHttpResponseMessage_Release( resp );
-                    if (op && !http_async_op_clear_winhttp_handle( op, hreq ))
-                    {
-                        hreq = NULL;
-                        if (tr) { EnterCriticalSection( &tr->cs ); tr->hrequest = NULL; LeaveCriticalSection( &tr->cs ); }
-                    }
                     if (tr) active_transfer_close( tr );
                     else { if (hreq) WinHttpCloseHandle( hreq ); WinHttpCloseHandle( hconn ); WinHttpCloseHandle( hses ); }
                     free( scheme ); free( host ); free( path ); free( query ); free( path_q );
@@ -919,27 +972,17 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
         if (option == HttpCompletionOption_ResponseHeadersRead)
         {
             IHttpContent *sc = NULL;
-            /* Detach handles from cancel tracker and hand ownership to response stream content. */
-            if (op && !http_async_op_clear_winhttp_handle( op, hreq ))
-            {
-                hreq = NULL;
-                if (tr) { EnterCriticalSection( &tr->cs ); tr->hrequest = NULL; LeaveCriticalSection( &tr->cs ); }
-                if (tmp_ct_hdrs) IHttpContentHeaderCollection_Release( tmp_ct_hdrs );
-                IHttpResponseMessage_Release( resp );
-                free( scheme ); free( host ); free( path ); free( query ); free( path_q );
-                hr = HRESULT_FROM_WIN32( ERROR_CANCELLED );
-                goto cleanup;
-            }
-            if (tr)
-            {
-                EnterCriticalSection( &tr->cs );
-                tr->hsession = tr->hconnect = tr->hrequest = NULL;
-                LeaveCriticalSection( &tr->cs );
-            }
             hr = http_response_stream_content_create( hses, hconn, hreq, &sc );
             if (SUCCEEDED(hr) && sc)
             {
                 IHttpContentHeaderCollection *dest_ch = NULL;
+                if (tr)
+                {
+                    EnterCriticalSection( &tr->cs );
+                    tr->hsession = tr->hconnect = tr->hrequest = NULL;
+                    LeaveCriticalSection( &tr->cs );
+                }
+                hses = hconn = hreq = NULL;
                 if (SUCCEEDED(IHttpContent_get_Headers( sc, &dest_ch )) && dest_ch)
                 {
                     IIterable_IKeyValuePair_HSTRING_HSTRING *itb = NULL;
@@ -973,9 +1016,14 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
                 IHttpContent_Release( sc );
             }
             if (tmp_ct_hdrs) IHttpContentHeaderCollection_Release( tmp_ct_hdrs );
+            if (FAILED(hr))
+            {
+                if (tr) active_transfer_close( tr );
+                else { if (hreq) WinHttpCloseHandle( hreq ); if (hconn) WinHttpCloseHandle( hconn ); if (hses) WinHttpCloseHandle( hses ); }
+                IHttpResponseMessage_Release( resp );
+            }
+            else *out_resp = resp;
             free( scheme ); free( host ); free( path ); free( query ); free( path_q );
-            if (SUCCEEDED(hr)) *out_resp = resp;
-            else IHttpResponseMessage_Release( resp );
             goto cleanup;
         }
         else
@@ -996,14 +1044,7 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
                     break;
                 }
                 if (!got) break;
-                if (rlen + got > rcap)
-                {
-                    UINT32 ncap = (rcap ? rcap : 4096) * 2;
-                    BYTE *n;
-                    while (ncap < rlen + got) ncap *= 2;
-                    if (!(n = realloc( rdata, ncap ))) { hr = E_OUTOFMEMORY; break; }
-                    rdata = n; rcap = ncap;
-                }
+                if (!http_bytes_reserve( &rdata, &rcap, rlen, got )) { hr = E_OUTOFMEMORY; break; }
                 memcpy( rdata + rlen, tmp, got );
                 rlen += got;
                 report_stage( op, HttpProgressStage_ReceivingContent,
@@ -1052,11 +1093,6 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
                 IHttpContent_Release( bc );
             }
             if (tmp_ct_hdrs) IHttpContentHeaderCollection_Release( tmp_ct_hdrs );
-            if (op && !http_async_op_clear_winhttp_handle( op, hreq ))
-            {
-                hreq = NULL;
-                if (tr) { EnterCriticalSection( &tr->cs ); tr->hrequest = NULL; LeaveCriticalSection( &tr->cs ); }
-            }
             if (tr) active_transfer_close( tr );
             else { if (hreq) WinHttpCloseHandle( hreq ); WinHttpCloseHandle( hconn ); WinHttpCloseHandle( hses ); }
             free( scheme ); free( host ); free( path ); free( query ); free( path_q );
@@ -1070,11 +1106,6 @@ hop_fail:
         if (tmp_ct_hdrs) IHttpContentHeaderCollection_Release( tmp_ct_hdrs );
         if (resp) IHttpResponseMessage_Release( resp );
         free( location );
-        if (op && hreq && !http_async_op_clear_winhttp_handle( op, hreq ))
-        {
-            hreq = NULL;
-            if (tr) { EnterCriticalSection( &tr->cs ); tr->hrequest = NULL; LeaveCriticalSection( &tr->cs ); }
-        }
         if (tr) active_transfer_close( tr );
         else
         {
@@ -1137,8 +1168,12 @@ static HRESULT WINAPI http_filter_SendRequestAsync( IHttpFilter *iface, IHttpReq
     struct http_filter *f = impl_from_IHttpFilter( iface );
     struct filter_send_ctx *ctx;
 
-    if (!request || !operation) return E_INVALIDARG;
+    if (!operation) return E_POINTER;
     *operation = NULL;
+    if (!request) return E_INVALIDARG;
+    EnterCriticalSection( &f->cs );
+    if (f->closed) { LeaveCriticalSection( &f->cs ); return RO_E_CLOSED; }
+    LeaveCriticalSection( &f->cs );
     if (!(ctx = calloc( 1, sizeof(*ctx) ))) return E_OUTOFMEMORY;
     InitializeCriticalSectionEx( &ctx->tr.cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
     ctx->filter = f;

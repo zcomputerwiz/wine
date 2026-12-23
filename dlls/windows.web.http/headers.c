@@ -291,9 +291,25 @@ static HRESULT base64_decode( const WCHAR *in, BYTE **out, UINT32 *out_len )
     {
         int a = b64_val( in[i] );
         int b = b64_val( in[i + 1] );
-        int c = in[i + 2] == '=' ? 0 : b64_val( in[i + 2] );
-        int d = in[i + 3] == '=' ? 0 : b64_val( in[i + 3] );
+        int c, d;
         UINT32 triple;
+        BOOL is_last = (i + 4 == len);
+        if (in[i + 2] == '=')
+        {
+            if (!is_last || in[i + 3] != '=') { free( buf ); return E_INVALIDARG; }
+            c = d = 0;
+        }
+        else if (in[i + 3] == '=')
+        {
+            if (!is_last) { free( buf ); return E_INVALIDARG; }
+            c = b64_val( in[i + 2] );
+            d = 0;
+        }
+        else
+        {
+            c = b64_val( in[i + 2] );
+            d = b64_val( in[i + 3] );
+        }
         if (a < 0 || b < 0 || c < 0 || d < 0) { free( buf ); return E_INVALIDARG; }
         triple = ((UINT32)a << 18) | ((UINT32)b << 12) | ((UINT32)c << 6) | (UINT32)d;
         if (j < olen) buf[j++] = (triple >> 16) & 0xff;
@@ -744,6 +760,7 @@ static HRESULT WINAPI imap_Insert( IMap_HSTRING_HSTRING *iface, HSTRING key, HST
     if (FAILED(hr = wcsdup_hstring( key, &k ))) return hr;
     if (!is_http_token( k, wcslen( k ) )) { free( k ); return E_INVALIDARG; }
     if (FAILED(hr = wcsdup_hstring( value, &v ))) { free( k ); return hr; }
+    if (!is_valid_header_value( v, wcslen( v ) )) { free( k ); free( v ); return E_INVALIDARG; }
     hr = map_set_raw( map, k, v, &rep );
     free( k ); free( v );
     *replaced = !!rep;
@@ -753,8 +770,20 @@ static HRESULT WINAPI imap_Remove( IMap_HSTRING_HSTRING *iface, HSTRING key )
 {
     struct header_map *map = map_from_IMap( iface );
     const WCHAR *k = WindowsGetStringRawBuffer( key, NULL );
+    struct header_entry *e;
     if (!k) return E_INVALIDARG;
-    return map_set_raw( map, k, NULL, NULL );
+    EnterCriticalSection( &map->cs );
+    if (!(e = find_entry( map, k )))
+    {
+        LeaveCriticalSection( &map->cs );
+        return E_BOUNDS;
+    }
+    list_remove( &e->entry );
+    free( e->name );
+    free( e->value );
+    free( e );
+    LeaveCriticalSection( &map->cs );
+    return S_OK;
 }
 static HRESULT WINAPI imap_Clear( IMap_HSTRING_HSTRING *iface )
 {
@@ -822,6 +851,7 @@ static HRESULT map_append_method( struct header_map *map, HSTRING name, HSTRING 
     if (FAILED(hr = wcsdup_hstring( name, &n ))) return hr;
     if (!is_http_token( n, wcslen( n ) )) { free( n ); return E_INVALIDARG; }
     if (FAILED(hr = wcsdup_hstring( value, &v ))) { free( n ); return hr; }
+    if (!is_valid_header_value( v, wcslen( v ) )) { free( n ); free( v ); return E_INVALIDARG; }
     hr = map_append_raw( map, n, v );
     free( n ); free( v );
     return hr;
@@ -983,20 +1013,35 @@ static HRESULT hcol_store_items( struct hcol *col, IUnknown **items, UINT32 coun
     HRESULT hr = S_OK;
 
     if (!count) return map_set_raw( col->map, col->header_name, NULL, NULL );
+    if (!items) return E_POINTER;
 
     for (i = 0; i < count; i++)
     {
         HSTRING hs = NULL;
         const WCHAR *raw;
         UINT32 slen = 0;
+        SIZE_T add;
         if (FAILED(hr = col->ops->format_one( items[i], &hs ))) break;
         raw = WindowsGetStringRawBuffer( hs, &slen );
-        if (len + (i ? seplen : 0) + slen + 1 > cap)
+        add = (i ? seplen : 0) + slen;
+        if (add + 1 < add || len + add + 1 < len)
         {
-            SIZE_T ncap = (cap ? cap : 64) * 2;
+            WindowsDeleteString( hs );
+            hr = E_OUTOFMEMORY;
+            break;
+        }
+        if (len + add + 1 > cap)
+        {
+            SIZE_T needed = len + add + 1;
+            SIZE_T ncap = cap ? cap : 64;
             WCHAR *tmp;
-            while (ncap < len + (i ? seplen : 0) + slen + 1) ncap *= 2;
-            if (!(tmp = realloc( buf, ncap * sizeof(WCHAR) ))) { WindowsDeleteString( hs ); hr = E_OUTOFMEMORY; break; }
+            while (ncap < needed)
+            {
+                if (ncap > SIZE_MAX / 2) { ncap = needed; break; }
+                ncap *= 2;
+            }
+            if (ncap > SIZE_MAX / sizeof(WCHAR) || !(tmp = realloc( buf, ncap * sizeof(WCHAR) )))
+            { WindowsDeleteString( hs ); hr = E_OUTOFMEMORY; break; }
             buf = tmp; cap = ncap;
         }
         if (i) { memcpy( buf + len, col->ops->join_sep, seplen * sizeof(WCHAR) ); len += seplen; }
@@ -1311,7 +1356,43 @@ static HRESULT WINAPI hcvc_GetView( IInspectable *iface, IInspectable **view )
 }
 static HRESULT WINAPI hcvc_IndexOf( IInspectable *iface, IUnknown *val, UINT32 *idx, boolean *found )
 {
-    *idx = 0; *found = FALSE;
+    struct hcol *c = CONTAINING_RECORD( iface, struct hcol, vec_iface );
+    IUnknown **items = NULL;
+    HSTRING target = NULL;
+    UINT32 count = 0, i, tlen = 0;
+    const WCHAR *tstr;
+    HRESULT hr;
+
+    if (!idx || !found) return E_POINTER;
+    *idx = 0;
+    *found = FALSE;
+    if (!val) return S_OK;
+    if (FAILED(hr = c->ops->format_one( val, &target ))) return S_OK;
+    if (FAILED(hr = hcol_load_items( c, &items, &count )))
+    {
+        WindowsDeleteString( target );
+        return hr;
+    }
+    tstr = WindowsGetStringRawBuffer( target, &tlen );
+    for (i = 0; i < count; i++)
+    {
+        HSTRING cur = NULL;
+        if (SUCCEEDED(c->ops->format_one( items[i], &cur )))
+        {
+            UINT32 clen = 0;
+            const WCHAR *cstr = WindowsGetStringRawBuffer( cur, &clen );
+            if (clen == tlen && !wmemcmp( cstr, tstr, clen ))
+            {
+                *idx = i;
+                *found = TRUE;
+                WindowsDeleteString( cur );
+                break;
+            }
+            WindowsDeleteString( cur );
+        }
+    }
+    free_item_array( items, count );
+    WindowsDeleteString( target );
     return S_OK;
 }
 static HRESULT WINAPI hcvc_SetAt( IInspectable *iface, UINT32 idx, IUnknown *item )
@@ -1549,15 +1630,19 @@ static HRESULT cache_put_dir_ts( IHttpCacheDirectiveHeaderValueCollection *iface
         HSTRING hn, hv;
         IHttpNameValueHeaderValue *nv = NULL;
         IUnknown **tmp;
-        IReference_TimeSpan_get_Value( val, &ts );
+        if (FAILED(hr = IReference_TimeSpan_get_Value( val, &ts ))) { free_item_array( items, count ); return hr; }
+        if (ts.Duration < 0) { free_item_array( items, count ); return E_INVALIDARG; }
         swprintf( buf, ARRAY_SIZE(buf), L"%I64u", (UINT64)(ts.Duration / 10000000LL) );
         WindowsCreateString( name, wcslen( name ), &hn );
         WindowsCreateString( buf, wcslen( buf ), &hv );
         hr = header_name_value_create( hn, hv, &nv );
         WindowsDeleteString( hn ); WindowsDeleteString( hv );
-        if (SUCCEEDED(hr) && (tmp = realloc( items, (count + 1) * sizeof(*items) )))
-        { items = tmp; items[count++] = (IUnknown *)nv; }
-        else if (nv) IHttpNameValueHeaderValue_Release( nv );
+        if (SUCCEEDED(hr))
+        {
+            if ((tmp = realloc( items, (count + 1) * sizeof(*items) )))
+            { items = tmp; items[count++] = (IUnknown *)nv; }
+            else { IHttpNameValueHeaderValue_Release( nv ); hr = E_OUTOFMEMORY; }
+        }
     }
     if (SUCCEEDED(hr)) hr = hcol_store_items( c, items, count );
     free_item_array( items, count );
@@ -1673,7 +1758,12 @@ static HRESULT scalar_put_stringable( struct header_map *map, const WCHAR *name,
     hr = IStringable_ToString( st, &h );
     IStringable_Release( st );
     if (SUCCEEDED(hr)) { hr = wcsdup_hstring( h, &w ); WindowsDeleteString( h ); }
-    if (SUCCEEDED(hr)) { hr = map_set_raw( map, name, w, NULL ); free( w ); }
+    if (SUCCEEDED(hr))
+    {
+        if (!is_valid_header_value( w, wcslen( w ) )) hr = E_INVALIDARG;
+        else hr = map_set_raw( map, name, w, NULL );
+        free( w );
+    }
     return hr;
 }
 
@@ -1771,6 +1861,7 @@ static HRESULT WINAPI reqh_put_From( IHttpRequestHeaderCollection *i, HSTRING v 
 {
     WCHAR *raw = NULL; HRESULT hr;
     if (FAILED(hr = wcsdup_hstring( v, &raw ))) return hr;
+    if (*raw && !is_valid_header_value( raw, wcslen( raw ) )) { free( raw ); return E_INVALIDARG; }
     hr = map_set_raw( map_from_primary( i ), L"From", *raw ? raw : NULL, NULL );
     free( raw ); return hr;
 }
@@ -1861,6 +1952,7 @@ static HRESULT WINAPI resph_put_Age( IHttpResponseHeaderCollection *i, IReferenc
     TimeSpan ts = {0}; WCHAR buf[32]; HRESULT hr;
     if (!v) return map_set_raw( map_from_primary( i ), L"Age", NULL, NULL );
     if (FAILED(hr = IReference_TimeSpan_get_Value( v, &ts ))) return hr;
+    if (ts.Duration < 0) return E_INVALIDARG;
     swprintf( buf, ARRAY_SIZE(buf), L"%I64u", (UINT64)(ts.Duration / 10000000LL) );
     return map_set_raw( map_from_primary( i ), L"Age", buf, NULL );
 }

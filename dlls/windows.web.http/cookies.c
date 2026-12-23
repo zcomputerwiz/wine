@@ -491,6 +491,7 @@ static HRESULT WINAPI ccol_GetMany( IVectorView_HttpCookie *iface, UINT32 start,
 
     if (!actual) return E_POINTER;
     *actual = 0;
+    if (cap && !items) return E_POINTER;
     if (start > impl->count) return E_BOUNDS;
     while (i < cap && start + i < impl->count)
     {
@@ -874,6 +875,9 @@ void cookie_store_set_from_header( const WCHAR *scheme, const WCHAR *host, const
         value = wcsdup_len( vs, (SIZE_T)(ve - vs) );
     }
     if (!name || !value) { free( name ); free( value ); return; }
+    if (!is_http_token( name, wcslen( name ) ) || !is_valid_header_value( value, wcslen( value ) ) ||
+        wcschr( value, ';' ))
+    { free( name ); free( value ); return; }
 
     p = semi;
     while (p < end)
@@ -932,10 +936,16 @@ void cookie_store_set_from_header( const WCHAR *scheme, const WCHAR *host, const
                     if (*mp == '-') { neg = TRUE; mp++; }
                     if (*mp >= '0' && *mp <= '9')
                     {
+                        static const INT64 max_secs = 0x7fffffffffffffffLL / 10000000LL;
                         valid = TRUE;
                         while (*mp >= '0' && *mp <= '9')
                         {
-                            secs = secs * 10 + (*mp - '0');
+                            if (secs < max_secs)
+                            {
+                                INT64 d = *mp - '0';
+                                if (secs > (max_secs - d) / 10) secs = max_secs;
+                                else secs = secs * 10 + d;
+                            }
                             mp++;
                         }
                         if (*mp != 0) valid = FALSE;
@@ -943,9 +953,12 @@ void cookie_store_set_from_header( const WCHAR *scheme, const WCHAR *host, const
                     if (valid)
                     {
                         DateTime now = now_datetime();
-                        if (neg) secs = -secs;
                         has_expires = TRUE;
-                        expires.UniversalTime = secs <= 0 ? 0 : now.UniversalTime + secs * 10000000LL;
+                        if (neg || secs <= 0) expires.UniversalTime = 0;
+                        else if (secs >= (0x7fffffffffffffffLL - now.UniversalTime) / 10000000LL)
+                            expires.UniversalTime = 0x7fffffffffffffffLL;
+                        else
+                            expires.UniversalTime = now.UniversalTime + secs * 10000000LL;
                     }
                     free( tmp );
                 }
@@ -1068,9 +1081,16 @@ static HRESULT WINAPI cmgr_SetCookieWithThirdParty( IHttpCookieManager *iface, I
         SUCCEEDED(hr = wcsdup_hstring( hpath, &path )) &&
         SUCCEEDED(hr = wcsdup_hstring( hval, &val )))
     {
-        store_cookie_internal( name, val, dom, path, dom[0] != '.', !!secure, !!http_only, has_exp, expires );
-        *result = TRUE;
-        hr = S_OK;
+        if (!is_http_token( name, wcslen( name ) ) || !dom[0] ||
+            !is_valid_header_value( val, wcslen( val ) ) || wcschr( val, ';' ) ||
+            !is_valid_header_value( dom, wcslen( dom ) ) || !is_valid_header_value( path, wcslen( path ) ))
+            hr = E_INVALIDARG;
+        else
+        {
+            store_cookie_internal( name, val, dom, path, dom[0] != '.', !!secure, !!http_only, has_exp, expires );
+            *result = TRUE;
+            hr = S_OK;
+        }
     }
 
 done:
@@ -1441,7 +1461,18 @@ static HRESULT WINAPI cevec_RemoveAt( IVector_ChainValidationResult *iface, UINT
 static HRESULT WINAPI cevec_Append( IVector_ChainValidationResult *iface, ChainValidationResult item )
 {
     struct cert_err_vec *impl = impl_from_IVector_ChainValidationResult( iface );
-    return cevec_InsertAt( iface, impl->count, item );
+    EnterCriticalSection( &impl->cs );
+    if (impl->count == impl->cap)
+    {
+        UINT32 ncap = impl->cap ? impl->cap * 2 : 8;
+        ChainValidationResult *tmp = realloc( impl->items, ncap * sizeof(*tmp) );
+        if (!tmp) { LeaveCriticalSection( &impl->cs ); return E_OUTOFMEMORY; }
+        impl->items = tmp;
+        impl->cap = ncap;
+    }
+    impl->items[impl->count++] = item;
+    LeaveCriticalSection( &impl->cs );
+    return S_OK;
 }
 
 static HRESULT WINAPI cevec_RemoveAtEnd( IVector_ChainValidationResult *iface )
@@ -1471,6 +1502,7 @@ static HRESULT WINAPI cevec_GetMany( IVector_ChainValidationResult *iface, UINT3
     UINT32 n = 0;
     if (!actual) return E_POINTER;
     *actual = 0;
+    if (cap && !items) return E_POINTER;
     EnterCriticalSection( &impl->cs );
     if (start > impl->count) { LeaveCriticalSection( &impl->cs ); return E_BOUNDS; }
     while (n < cap && start + n < impl->count) { items[n] = impl->items[start + n]; n++; }
@@ -1583,6 +1615,7 @@ static HRESULT WINAPI ceiter_get_Current( IIterator_ChainValidationResult *iface
 static HRESULT WINAPI ceiter_get_HasCurrent( IIterator_ChainValidationResult *iface, boolean *has )
 {
     struct cert_err_iter *impl = impl_from_IIterator_ChainValidationResult( iface );
+    if (!has) return E_POINTER;
     EnterCriticalSection( &impl->vec->cs );
     *has = impl->index < impl->vec->count;
     LeaveCriticalSection( &impl->vec->cs );
@@ -1591,6 +1624,7 @@ static HRESULT WINAPI ceiter_get_HasCurrent( IIterator_ChainValidationResult *if
 static HRESULT WINAPI ceiter_MoveNext( IIterator_ChainValidationResult *iface, boolean *has )
 {
     struct cert_err_iter *impl = impl_from_IIterator_ChainValidationResult( iface );
+    if (!has) return E_POINTER;
     EnterCriticalSection( &impl->vec->cs );
     if (impl->index < impl->vec->count) impl->index++;
     *has = impl->index < impl->vec->count;

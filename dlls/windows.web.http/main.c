@@ -33,6 +33,7 @@ BOOL WINAPI DllMain( HINSTANCE instance, DWORD reason, void *reserved )
 HRESULT WINAPI DllGetClassObject( REFCLSID clsid, REFIID riid, void **out )
 {
     FIXME( "clsid %s, riid %s, out %p stub!\n", debugstr_guid( clsid ), debugstr_guid( riid ), out );
+    if (!out) return E_POINTER;
     *out = NULL;
     return CLASS_E_CLASSNOTAVAILABLE;
 }
@@ -398,19 +399,20 @@ char *wstr_to_utf8( const WCHAR *ws, UINT32 wlen, UINT32 *out_len )
     int needed;
     char *buf;
 
+    *out_len = 0;
     if (!wlen)
     {
-        *out_len = 0;
         buf = malloc( 1 );
         if (buf) buf[0] = 0;
         return buf;
     }
-    needed = WideCharToMultiByte( CP_UTF8, 0, ws, wlen, NULL, 0, NULL, NULL );
+    if (wlen > (UINT32)INT_MAX) return NULL;
+    needed = WideCharToMultiByte( CP_UTF8, 0, ws, (int)wlen, NULL, 0, NULL, NULL );
     if (needed <= 0) return NULL;
-    if (!(buf = malloc( needed + 1 ))) return NULL;
-    WideCharToMultiByte( CP_UTF8, 0, ws, wlen, buf, needed, NULL, NULL );
+    if (!(buf = malloc( (SIZE_T)needed + 1 ))) return NULL;
+    WideCharToMultiByte( CP_UTF8, 0, ws, (int)wlen, buf, needed, NULL, NULL );
     buf[needed] = 0;
-    *out_len = needed;
+    *out_len = (UINT32)needed;
     return buf;
 }
 
@@ -419,19 +421,20 @@ WCHAR *utf8_to_wstr( const char *s, UINT32 len, UINT32 *out_wlen )
     int needed;
     WCHAR *buf;
 
+    *out_wlen = 0;
     if (!len)
     {
-        *out_wlen = 0;
         buf = malloc( sizeof(WCHAR) );
         if (buf) buf[0] = 0;
         return buf;
     }
-    needed = MultiByteToWideChar( CP_UTF8, 0, s, len, NULL, 0 );
+    if (len > (UINT32)INT_MAX) return NULL;
+    needed = MultiByteToWideChar( CP_UTF8, 0, s, (int)len, NULL, 0 );
     if (needed <= 0) return NULL;
-    if (!(buf = malloc( (needed + 1) * sizeof(WCHAR) ))) return NULL;
-    MultiByteToWideChar( CP_UTF8, 0, s, len, buf, needed );
+    if (!(buf = malloc( ((SIZE_T)needed + 1) * sizeof(WCHAR) ))) return NULL;
+    MultiByteToWideChar( CP_UTF8, 0, s, (int)len, buf, needed );
     buf[needed] = 0;
-    *out_wlen = needed;
+    *out_wlen = (UINT32)needed;
     return buf;
 }
 
@@ -465,5 +468,38 @@ BOOL is_http_token( const WCHAR *s, UINT32 len )
     if (!s || !len) return FALSE;
     for (i = 0; i < len; i++)
         if (!is_http_token_char( s[i] )) return FALSE;
+    return TRUE;
+}
+
+BOOL is_valid_header_value( const WCHAR *s, UINT32 len )
+{
+    UINT32 i;
+
+    if (!s) return !len;
+    for (i = 0; i < len; i++)
+    {
+        WCHAR c = s[i];
+        if ((c < 0x20 && c != '\t') || c == 0x7f) return FALSE;
+    }
+    return TRUE;
+}
+
+BOOL http_bytes_reserve( BYTE **buf, UINT32 *cap, UINT32 cur, UINT32 add )
+{
+    UINT32 needed, ncap;
+    BYTE *tmp;
+
+    if (add > UINT32_MAX - cur) return FALSE;
+    needed = cur + add;
+    if (needed <= *cap) return TRUE;
+    ncap = *cap ? *cap : 4096;
+    while (ncap < needed)
+    {
+        if (ncap > UINT32_MAX / 2) { ncap = needed; break; }
+        ncap *= 2;
+    }
+    if (!(tmp = realloc( *buf, ncap ))) return FALSE;
+    *buf = tmp;
+    *cap = ncap;
     return TRUE;
 }

@@ -19,8 +19,10 @@
 #ifndef __WINE_WINDOWS_WEB_HTTP_PRIVATE_H
 #define __WINE_WINDOWS_WEB_HTTP_PRIVATE_H
 
+#include <limits.h>
 #include <stdarg.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
@@ -183,6 +185,8 @@ WCHAR *utf8_to_wstr( const char *s, UINT32 len, UINT32 *out_wlen );
 HRESULT http_hr_from_win32( DWORD err );
 BOOL is_http_token( const WCHAR *s, UINT32 len );
 BOOL is_http_token_char( WCHAR c );
+BOOL is_valid_header_value( const WCHAR *s, UINT32 len );
+BOOL http_bytes_reserve( BYTE **buf, UINT32 *cap, UINT32 cur, UINT32 add );
 
 /* ---- Async operations (async.c) ---- */
 
@@ -208,8 +212,8 @@ enum http_async_result_kind
 void http_async_op_report_http_progress( struct http_async_op *op, const HttpProgress *progress );
 void http_async_op_report_u64_progress( struct http_async_op *op, UINT64 progress );
 BOOL http_async_op_is_canceled( struct http_async_op *op );
-BOOL http_async_op_set_winhttp_handle( struct http_async_op *op, HINTERNET hreq );
-BOOL http_async_op_clear_winhttp_handle( struct http_async_op *op, HINTERNET hreq );
+void http_async_op_addref( struct http_async_op *op );
+void http_async_op_release( struct http_async_op *op );
 
 HRESULT async_http_response_create( http_async_work_cb work_cb, http_async_cancel_cb cancel_cb,
                                     void *ctx, void (*free_ctx)( void * ),

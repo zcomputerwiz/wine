@@ -231,7 +231,9 @@ static HRESULT WINAPI op_put_Completed( IInspectable *iface, IUnknown *handler )
     {
         impl->completed_handler = NULL;
         LeaveCriticalSection( &impl->cs );
+        op_AddRef( &impl->op_iface );
         invoke_completed( impl, handler, status );
+        op_Release( &impl->op_iface );
         IUnknown_Release( handler );
         return S_OK;
     }
@@ -421,6 +423,7 @@ static HRESULT WINAPI info_get_Id( IAsyncInfo *iface, UINT32 *id )
     struct http_async_op *impl = impl_from_IAsyncInfo( iface );
 
     if (!id) return E_POINTER;
+    *id = 0;
     EnterCriticalSection( &impl->cs );
     if (impl->status == ASYNC_STATUS_CLOSED)
     {
@@ -437,6 +440,7 @@ static HRESULT WINAPI info_get_Status( IAsyncInfo *iface, AsyncStatus *status )
     struct http_async_op *impl = impl_from_IAsyncInfo( iface );
 
     if (!status) return E_POINTER;
+    *status = (AsyncStatus)0;
     EnterCriticalSection( &impl->cs );
     if (impl->status == ASYNC_STATUS_CLOSED)
     {
@@ -618,6 +622,16 @@ BOOL http_async_op_is_canceled( struct http_async_op *op )
     canceled = op->canceled;
     LeaveCriticalSection( &op->cs );
     return canceled;
+}
+
+void http_async_op_addref( struct http_async_op *op )
+{
+    if (op) op_AddRef( &op->op_iface );
+}
+
+void http_async_op_release( struct http_async_op *op )
+{
+    if (op) op_Release( &op->op_iface );
 }
 
 static void CALLBACK async_work_callback( TP_CALLBACK_INSTANCE *instance, void *ctx )

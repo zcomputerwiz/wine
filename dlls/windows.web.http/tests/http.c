@@ -394,6 +394,7 @@ static void test_http_method(void)
     m = (void *)0xdeadbeef;
     hr = IHttpMethodFactory_Create( fac, hs, &m );
     WindowsDeleteString( hs );
+    /* to be measured on Windows: exact HRESULT for invalid HttpMethod token */
     ok( hr == E_INVALIDARG && !m, "got hr %#lx, m %p.\n", hr, m );
     IHttpMethodFactory_Release( fac );
 }
@@ -706,6 +707,7 @@ static void test_filter_and_client_defaults(void)
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     version = -1;
     hr = IHttpBaseProtocolFilter2_get_MaxVersion( filter2, &version );
+    /* to be measured on Windows: default MaxVersion (Http20 vs Http30 on newer Windows) */
     ok( hr == S_OK && version == HttpVersion_Http20, "got hr %#lx, version %d.\n", hr, version );
     IHttpBaseProtocolFilter2_Release( filter2 );
 
@@ -795,6 +797,7 @@ static void test_contents_and_messages(void)
     ok( mt != NULL, "default Content-Type missing.\n" );
     if (mt)
     {
+        /* to be measured on Windows: exact casing of default charset ("UTF-8" vs "utf-8") */
         check_stringable( mt, L"text/plain; charset=UTF-8", __LINE__ );
         IHttpMediaTypeHeaderValue_Release( mt );
     }
@@ -856,6 +859,7 @@ static void test_contents_and_messages(void)
         hr = IHttpContent_ReadAsStringAsync( fc, &sop );
         ok( hr == S_OK && wait_op( sop, 5000 ) == Completed, "ReadAsStringAsync failed.\n" );
         hr = IAsyncOperationWithProgress_HSTRING_UINT64_GetResults( sop, &out );
+        /* to be measured on Windows: space encoding ('+' vs '%20') in HttpFormUrlEncodedContent */
         ok( hr == S_OK && !wcscmp( WindowsGetStringRawBuffer( out, NULL ), L"key=a+b%26c" ),
             "got %s.\n", debugstr_hstring( out ) );
         WindowsDeleteString( out );
@@ -878,6 +882,7 @@ static void test_contents_and_messages(void)
     ok( !okb, "404 should not be success.\n" );
     checked = (void *)0xdeadbeef;
     hr = IHttpResponseMessage_EnsureSuccessStatusCode( resp, &checked );
+    /* to be measured on Windows: exact HRESULT returned by EnsureSuccessStatusCode for 404 */
     ok( hr == (HRESULT)0x80190194 && !checked, "got hr %#lx, checked %p.\n", hr, checked );
     IHttpResponseMessage_Release( resp );
 }

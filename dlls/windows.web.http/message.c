@@ -63,12 +63,14 @@ static ULONG WINAPI meth_Release( IHttpMethod *iface )
 static HRESULT WINAPI meth_GetIids( IHttpMethod *iface, ULONG *c, IID **iids )
 {
     IID *l;
+    if (!c || !iids) return E_POINTER;
     if (!(l = CoTaskMemAlloc( 2 * sizeof(*l) ))) return E_OUTOFMEMORY;
     l[0] = IID_IHttpMethod; l[1] = IID_IStringable; *c = 2; *iids = l; return S_OK;
 }
 static HRESULT WINAPI meth_GetRCN( IHttpMethod *iface, HSTRING *n )
-{ return create_hstring_literal( RuntimeClass_Windows_Web_Http_HttpMethod, n ); }
-static HRESULT WINAPI meth_GetTL( IHttpMethod *iface, TrustLevel *l ) { *l = BaseTrust; return S_OK; }
+{ if (!n) return E_POINTER; return create_hstring_literal( RuntimeClass_Windows_Web_Http_HttpMethod, n ); }
+static HRESULT WINAPI meth_GetTL( IHttpMethod *iface, TrustLevel *l )
+{ if (!l) return E_POINTER; *l = BaseTrust; return S_OK; }
 static HRESULT WINAPI meth_get_Method( IHttpMethod *iface, HSTRING *v )
 {
     struct http_method *m = meth_from_IHttpMethod( iface );
@@ -236,18 +238,22 @@ static ULONG WINAPI ti_Release( IHttpTransportInformation *i )
 static HRESULT WINAPI ti_GetIids( IHttpTransportInformation *i, ULONG *c, IID **iids )
 {
     IID *l;
+    if (!c || !iids) return E_POINTER;
     if (!(l = CoTaskMemAlloc( 2 * sizeof(*l) ))) return E_OUTOFMEMORY;
     l[0] = IID_IHttpTransportInformation; l[1] = IID_IStringable; *c = 2; *iids = l; return S_OK;
 }
 static HRESULT WINAPI ti_GetRCN( IHttpTransportInformation *i, HSTRING *n )
-{ return create_hstring_literal( RuntimeClass_Windows_Web_Http_HttpTransportInformation, n ); }
-static HRESULT WINAPI ti_GetTL( IHttpTransportInformation *i, TrustLevel *l ) { *l = BaseTrust; return S_OK; }
-static HRESULT WINAPI ti_get_ServerCertificate( IHttpTransportInformation *i, ICertificate **v ) { *v = NULL; return S_OK; }
-static HRESULT WINAPI ti_get_Severity( IHttpTransportInformation *i, SocketSslErrorSeverity *v ) { *v = SocketSslErrorSeverity_None; return S_OK; }
+{ if (!n) return E_POINTER; return create_hstring_literal( RuntimeClass_Windows_Web_Http_HttpTransportInformation, n ); }
+static HRESULT WINAPI ti_GetTL( IHttpTransportInformation *i, TrustLevel *l )
+{ if (!l) return E_POINTER; *l = BaseTrust; return S_OK; }
+static HRESULT WINAPI ti_get_ServerCertificate( IHttpTransportInformation *i, ICertificate **v )
+{ if (!v) return E_POINTER; *v = NULL; return S_OK; }
+static HRESULT WINAPI ti_get_Severity( IHttpTransportInformation *i, SocketSslErrorSeverity *v )
+{ if (!v) return E_POINTER; *v = SocketSslErrorSeverity_None; return S_OK; }
 static HRESULT WINAPI ti_get_Errors( IHttpTransportInformation *i, IVectorView_ChainValidationResult **v )
-{ IVectorView_ChainValidationResult_AddRef( (*v = ti_from_iface( i )->errors) ); return S_OK; }
+{ if (!v) return E_POINTER; IVectorView_ChainValidationResult_AddRef( (*v = ti_from_iface( i )->errors) ); return S_OK; }
 static HRESULT WINAPI ti_get_Intermediates( IHttpTransportInformation *i, IVectorView_Certificate **v )
-{ IVectorView_Certificate_AddRef( (*v = ti_from_iface( i )->intermediates) ); return S_OK; }
+{ if (!v) return E_POINTER; IVectorView_Certificate_AddRef( (*v = ti_from_iface( i )->intermediates) ); return S_OK; }
 
 static const IHttpTransportInformationVtbl ti_vtbl =
 {
@@ -343,14 +349,16 @@ static ULONG WINAPI req_Release( IHttpRequestMessage *i )
 static HRESULT WINAPI req_GetIids( IHttpRequestMessage *i, ULONG *c, IID **iids )
 {
     IID *l;
+    if (!c || !iids) return E_POINTER;
     if (!(l = CoTaskMemAlloc( 4 * sizeof(*l) ))) return E_OUTOFMEMORY;
     l[0] = IID_IHttpRequestMessage; l[1] = IID_IHttpRequestMessage2;
     l[2] = IID_IClosable; l[3] = IID_IStringable;
     *c = 4; *iids = l; return S_OK;
 }
 static HRESULT WINAPI req_GetRCN( IHttpRequestMessage *i, HSTRING *n )
-{ return create_hstring_literal( RuntimeClass_Windows_Web_Http_HttpRequestMessage, n ); }
-static HRESULT WINAPI req_GetTL( IHttpRequestMessage *i, TrustLevel *l ) { *l = BaseTrust; return S_OK; }
+{ if (!n) return E_POINTER; return create_hstring_literal( RuntimeClass_Windows_Web_Http_HttpRequestMessage, n ); }
+static HRESULT WINAPI req_GetTL( IHttpRequestMessage *i, TrustLevel *l )
+{ if (!l) return E_POINTER; *l = BaseTrust; return S_OK; }
 
 static HRESULT WINAPI req_get_Content( IHttpRequestMessage *i, IHttpContent **v )
 {
@@ -475,20 +483,40 @@ DEFINE_IINSPECTABLE( req_str, IStringable, struct req_msg, IHttpRequestMessage_i
 static HRESULT WINAPI req_str_ToString( IStringable *i, HSTRING *out )
 {
     struct req_msg *r = impl_from_IStringable( i );
+    IHttpMethod *method = NULL;
+    IUriRuntimeClass *uri = NULL;
     HSTRING hm = NULL, hu = NULL, hh = NULL;
     IStringable *hs = NULL;
-    WCHAR buf[2048];
+    const WCHAR *ms, *us, *hdrs;
+    SIZE_T needed;
+    WCHAR *buf;
+    HRESULT hr;
+
     if (!out) return E_POINTER;
-    if (r->method) IHttpMethod_get_Method( r->method, &hm );
-    if (r->uri) IUriRuntimeClass_get_AbsoluteUri( r->uri, &hu );
+    *out = NULL;
+    EnterCriticalSection( &r->cs );
+    if ((method = r->method)) IHttpMethod_AddRef( method );
+    if ((uri = r->uri)) IUriRuntimeClass_AddRef( uri );
+    LeaveCriticalSection( &r->cs );
+
+    if (method) { IHttpMethod_get_Method( method, &hm ); IHttpMethod_Release( method ); }
+    if (uri) { IUriRuntimeClass_get_AbsoluteUri( uri, &hu ); IUriRuntimeClass_Release( uri ); }
     if (SUCCEEDED(IHttpRequestHeaderCollection_QueryInterface( r->headers, &IID_IStringable, (void **)&hs )))
     { IStringable_ToString( hs, &hh ); IStringable_Release( hs ); }
-    swprintf( buf, ARRAY_SIZE(buf), L"Method: %s, RequestUri: '%s', Headers:\r\n%s",
-              hm ? WindowsGetStringRawBuffer( hm, NULL ) : L"",
-              hu ? WindowsGetStringRawBuffer( hu, NULL ) : L"<null>",
-              hh ? WindowsGetStringRawBuffer( hh, NULL ) : L"" );
+
+    ms = hm ? WindowsGetStringRawBuffer( hm, NULL ) : L"";
+    us = hu ? WindowsGetStringRawBuffer( hu, NULL ) : L"<null>";
+    hdrs = hh ? WindowsGetStringRawBuffer( hh, NULL ) : L"";
+    needed = 38 + wcslen( ms ) + wcslen( us ) + wcslen( hdrs ) + 1;
+    if ((buf = malloc( needed * sizeof(WCHAR) )))
+    {
+        swprintf( buf, needed, L"Method: %s, RequestUri: '%s', Headers:\r\n%s", ms, us, hdrs );
+        hr = WindowsCreateString( buf, wcslen( buf ), out );
+        free( buf );
+    }
+    else hr = E_OUTOFMEMORY;
     WindowsDeleteString( hm ); WindowsDeleteString( hu ); WindowsDeleteString( hh );
-    return WindowsCreateString( buf, wcslen( buf ), out );
+    return hr;
 }
 static const IStringableVtbl req_str_vtbl =
 { req_str_QueryInterface, req_str_AddRef, req_str_Release, req_str_GetIids, req_str_GetRuntimeClassName, req_str_GetTrustLevel, req_str_ToString };
@@ -608,13 +636,15 @@ static ULONG WINAPI resp_Release( IHttpResponseMessage *i )
 static HRESULT WINAPI resp_GetIids( IHttpResponseMessage *i, ULONG *c, IID **iids )
 {
     IID *l;
+    if (!c || !iids) return E_POINTER;
     if (!(l = CoTaskMemAlloc( 3 * sizeof(*l) ))) return E_OUTOFMEMORY;
     l[0] = IID_IHttpResponseMessage; l[1] = IID_IClosable; l[2] = IID_IStringable;
     *c = 3; *iids = l; return S_OK;
 }
 static HRESULT WINAPI resp_GetRCN( IHttpResponseMessage *i, HSTRING *n )
-{ return create_hstring_literal( RuntimeClass_Windows_Web_Http_HttpResponseMessage, n ); }
-static HRESULT WINAPI resp_GetTL( IHttpResponseMessage *i, TrustLevel *l ) { *l = BaseTrust; return S_OK; }
+{ if (!n) return E_POINTER; return create_hstring_literal( RuntimeClass_Windows_Web_Http_HttpResponseMessage, n ); }
+static HRESULT WINAPI resp_GetTL( IHttpResponseMessage *i, TrustLevel *l )
+{ if (!l) return E_POINTER; *l = BaseTrust; return S_OK; }
 
 static HRESULT WINAPI resp_get_Content( IHttpResponseMessage *i, IHttpContent **v )
 {
@@ -771,15 +801,39 @@ static HRESULT WINAPI resp_str_ToString( IStringable *i, HSTRING *out )
     struct resp_msg *r = impl_from_IStringable( i );
     IStringable *hs = NULL;
     HSTRING hh = NULL;
-    WCHAR buf[2048];
+    HttpStatusCode st;
+    HttpVersion ver;
+    WCHAR *reason = NULL, *buf;
+    const WCHAR *rs, *vs, *hdrs;
+    SIZE_T needed;
+    HRESULT hr;
+
     if (!out) return E_POINTER;
+    *out = NULL;
+    EnterCriticalSection( &r->cs );
+    st = r->status;
+    ver = r->version;
+    if (r->reason) reason = wcsdup_len( r->reason, wcslen( r->reason ) );
+    LeaveCriticalSection( &r->cs );
+
     if (SUCCEEDED(IHttpResponseHeaderCollection_QueryInterface( r->headers, &IID_IStringable, (void **)&hs )))
     { IStringable_ToString( hs, &hh ); IStringable_Release( hs ); }
-    swprintf( buf, ARRAY_SIZE(buf), L"StatusCode: %u, ReasonPhrase: '%s', Version: %s, Headers:\r\n%s",
-              (UINT32)r->status, r->reason ? r->reason : L"", http_version_str( r->version ),
-              hh ? WindowsGetStringRawBuffer( hh, NULL ) : L"" );
+
+    rs = reason ? reason : L"";
+    vs = http_version_str( ver );
+    hdrs = hh ? WindowsGetStringRawBuffer( hh, NULL ) : L"";
+    needed = 64 + wcslen( rs ) + wcslen( vs ) + wcslen( hdrs ) + 1;
+    if ((buf = malloc( needed * sizeof(WCHAR) )))
+    {
+        swprintf( buf, needed, L"StatusCode: %u, ReasonPhrase: '%s', Version: %s, Headers:\r\n%s",
+                  (UINT32)st, rs, vs, hdrs );
+        hr = WindowsCreateString( buf, wcslen( buf ), out );
+        free( buf );
+    }
+    else hr = E_OUTOFMEMORY;
+    free( reason );
     WindowsDeleteString( hh );
-    return WindowsCreateString( buf, wcslen( buf ), out );
+    return hr;
 }
 static const IStringableVtbl resp_str_vtbl =
 { resp_str_QueryInterface, resp_str_AddRef, resp_str_Release, resp_str_GetIids, resp_str_GetRuntimeClassName, resp_str_GetTrustLevel, resp_str_ToString };
@@ -834,7 +888,6 @@ struct http_result
     IHttpResponseMessage *resp;
     IUnknown *val_obj;
     HSTRING val_str;
-    BOOL is_str;
 };
 
 static inline struct http_result *res_from_iface( IInspectable *i )
@@ -874,22 +927,26 @@ static HRESULT WINAPI res_GetIids( IInspectable *i, ULONG *c, IID **iids )
 {
     struct http_result *r = res_from_iface( i );
     IID *l;
+    if (!c || !iids) return E_POINTER;
     if (!(l = CoTaskMemAlloc( 3 * sizeof(*l) ))) return E_OUTOFMEMORY;
     l[0] = *r->iid; l[1] = IID_IClosable; l[2] = IID_IStringable; *c = 3; *iids = l; return S_OK;
 }
 static HRESULT WINAPI res_GetRCN( IInspectable *i, HSTRING *n )
-{ struct http_result *r = res_from_iface( i ); return WindowsCreateString( r->class_name, wcslen( r->class_name ), n ); }
-static HRESULT WINAPI res_GetTL( IInspectable *i, TrustLevel *l ) { *l = BaseTrust; return S_OK; }
-static HRESULT WINAPI res_get_ExtendedError( IInspectable *i, HRESULT *v ) { *v = res_from_iface( i )->err; return S_OK; }
+{ struct http_result *r = res_from_iface( i ); if (!n) return E_POINTER; return WindowsCreateString( r->class_name, wcslen( r->class_name ), n ); }
+static HRESULT WINAPI res_GetTL( IInspectable *i, TrustLevel *l )
+{ if (!l) return E_POINTER; *l = BaseTrust; return S_OK; }
+static HRESULT WINAPI res_get_ExtendedError( IInspectable *i, HRESULT *v )
+{ if (!v) return E_POINTER; *v = res_from_iface( i )->err; return S_OK; }
 static HRESULT WINAPI res_get_RequestMessage( IInspectable *i, IHttpRequestMessage **v )
-{ struct http_result *r = res_from_iface( i ); if ((*v = r->req)) IHttpRequestMessage_AddRef( *v ); return S_OK; }
+{ struct http_result *r = res_from_iface( i ); if (!v) return E_POINTER; if ((*v = r->req)) IHttpRequestMessage_AddRef( *v ); return S_OK; }
 static HRESULT WINAPI res_get_ResponseMessage( IInspectable *i, IHttpResponseMessage **v )
-{ struct http_result *r = res_from_iface( i ); if ((*v = r->resp)) IHttpResponseMessage_AddRef( *v ); return S_OK; }
-static HRESULT WINAPI res_get_Succeeded( IInspectable *i, boolean *v ) { *v = SUCCEEDED(res_from_iface( i )->err); return S_OK; }
+{ struct http_result *r = res_from_iface( i ); if (!v) return E_POINTER; if ((*v = r->resp)) IHttpResponseMessage_AddRef( *v ); return S_OK; }
+static HRESULT WINAPI res_get_Succeeded( IInspectable *i, boolean *v )
+{ if (!v) return E_POINTER; *v = SUCCEEDED(res_from_iface( i )->err); return S_OK; }
 static HRESULT WINAPI res_get_Value_obj( IInspectable *i, IUnknown **v )
-{ struct http_result *r = res_from_iface( i ); if ((*v = r->val_obj)) IUnknown_AddRef( *v ); return S_OK; }
+{ struct http_result *r = res_from_iface( i ); if (!v) return E_POINTER; if ((*v = r->val_obj)) IUnknown_AddRef( *v ); return S_OK; }
 static HRESULT WINAPI res_get_Value_str( IInspectable *i, HSTRING *v )
-{ return WindowsDuplicateString( res_from_iface( i )->val_str, v ); }
+{ if (!v) return E_POINTER; return WindowsDuplicateString( res_from_iface( i )->val_str, v ); }
 
 static const IHttpRequestResultVtbl res_req_vtbl =
 { (void *)res_QI, (void *)res_AddRef, (void *)res_Release, (void *)res_GetIids, (void *)res_GetRCN, (void *)res_GetTL,
@@ -907,6 +964,12 @@ DEFINE_IINSPECTABLE( res_close, IClosable, struct http_result, iface )
 static HRESULT WINAPI res_close_Close( IClosable *i )
 {
     struct http_result *r = impl_from_IClosable( i );
+    if (r->val_obj)
+    {
+        IClosable *cl;
+        if (SUCCEEDED(IUnknown_QueryInterface( r->val_obj, &IID_IClosable, (void **)&cl )))
+        { IClosable_Close( cl ); IClosable_Release( cl ); }
+    }
     if (r->resp)
     {
         IClosable *cl;

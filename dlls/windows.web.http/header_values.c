@@ -182,19 +182,41 @@ BOOL http_parse_timespan_seconds( const WCHAR *str, TimeSpan *out )
 {
     UINT64 secs;
     if (!http_parse_uint64( str, &secs )) return FALSE;
+    if (secs > (UINT64)INT64_MAX / 10000000ULL) return FALSE;
     out->Duration = (INT64)(secs * 10000000ULL);
     return TRUE;
 }
 
 BOOL http_parse_quality( const WCHAR *str, DOUBLE *out )
 {
-    WCHAR *end = NULL;
+    const WCHAR *p = str;
     double v;
+    int frac = 0;
 
     if (!str || !*str) return FALSE;
-    v = wcstod( str, &end );
-    if (!end || *end != 0) return FALSE;
-    if (v < 0.0 || v > 1.0) return FALSE;
+    /* RFC 9110 §12.4.2: qvalue = ( "0" [ "." 0*3DIGIT ] ) / ( "1" [ "." 0*3("0") ] ) */
+    if (*p == '0')
+    {
+        p++;
+        if (*p == '.')
+        {
+            p++;
+            while (*p >= '0' && *p <= '9' && frac < 3) { p++; frac++; }
+        }
+    }
+    else if (*p == '1')
+    {
+        p++;
+        if (*p == '.')
+        {
+            p++;
+            while (*p == '0' && frac < 3) { p++; frac++; }
+        }
+    }
+    else return FALSE;
+    if (*p != 0) return FALSE;
+    v = wcstod( str, NULL );
+    if (!(v >= 0.0 && v <= 1.0)) return FALSE;
     *out = v;
     return TRUE;
 }
@@ -216,12 +238,18 @@ static BOOL needs_quoting( const WCHAR *s )
 
 static HRESULT append_wstr( WCHAR **buf, SIZE_T *len, SIZE_T *cap, const WCHAR *s, SIZE_T slen )
 {
+    if (slen >= SIZE_MAX - *len) return E_OUTOFMEMORY;
     if (*len + slen + 1 > *cap)
     {
-        SIZE_T ncap = (*cap ? *cap : 64) * 2;
+        SIZE_T needed = *len + slen + 1;
+        SIZE_T ncap = *cap ? *cap : 64;
         WCHAR *tmp;
-        while (ncap < *len + slen + 1) ncap *= 2;
-        if (!(tmp = realloc( *buf, ncap * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
+        while (ncap < needed)
+        {
+            if (ncap > SIZE_MAX / 2) { ncap = needed; break; }
+            ncap *= 2;
+        }
+        if (ncap > SIZE_MAX / sizeof(WCHAR) || !(tmp = realloc( *buf, ncap * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
         *buf = tmp;
         *cap = ncap;
     }
@@ -488,6 +516,7 @@ static HRESULT WINAPI nvvec_IndexOf( IVector_HttpNameValueHeaderValue *iface, IH
 {
     struct nv_vec *impl = impl_from_nv_vec( iface );
     UINT32 i;
+    if (!idx || !found) return E_POINTER;
     *idx = 0; *found = FALSE;
     for (i = 0; i < impl->count; i++) if (impl->items[i] == val) { *idx = i; *found = TRUE; break; }
     return S_OK;
@@ -936,7 +965,7 @@ HRESULT create_fn( HSTRING val, BOOL has_q, DOUBLE q, iface_type **out )        
     HRESULT hr;                                                                                        \
     if (!out) return E_POINTER;                                                                        \
     *out = NULL;                                                                                       \
-    if (has_q && (q < 0.0 || q > 1.0)) return E_INVALIDARG;                                            \
+    if (has_q && !(q >= 0.0 && q <= 1.0)) return E_INVALIDARG;                                            \
     if (FAILED(hr = wcsdup_hstring( val, &t ))) return hr;                                             \
     s = t; e = t + wcslen( t ); http_trim_ows( &s, &e );                                               \
     if (!(allow_star && e - s == 1 && *s == '*') && !is_http_token( s, (UINT32)(e - s) ))              \
@@ -1028,6 +1057,7 @@ static HRESULT WINAPI pfx##_put_Value( iface_type *iface, HSTRING val )         
     struct pfx##_obj *impl = impl_from_##pfx( iface );                                                 \
     WCHAR *copy; HRESULT hr;                                                                           \
     if (FAILED(hr = wcsdup_hstring( val, &copy ))) return hr;                                          \
+    if (!is_valid_header_value( copy, wcslen( copy ) )) { free( copy ); return E_INVALIDARG; }         \
     free( impl->value ); impl->value = copy; return S_OK;                                              \
 }                                                                                                      \
 static const iface_type##Vtbl pfx##_vtbl =                                                             \
@@ -1040,6 +1070,7 @@ HRESULT create_fn( HSTRING name, HSTRING value, iface_type **out )              
     if (FAILED(hr = wcsdup_hstring( name, &n ))) return hr;                                            \
     if (!is_http_token( n, wcslen( n ) )) { free( n ); return E_INVALIDARG; }                          \
     if (FAILED(hr = wcsdup_hstring( value, &v ))) { free( n ); return hr; }                            \
+    if (!is_valid_header_value( v, wcslen( v ) )) { free( n ); free( v ); return E_INVALIDARG; }       \
     if (!(impl = calloc( 1, sizeof(*impl) ))) { free( n ); free( v ); return E_OUTOFMEMORY; }          \
     impl->iface_type##_iface.lpVtbl = &pfx##_vtbl; impl->IStringable_iface.lpVtbl = &pfx##_str_vtbl;   \
     impl->ref = 1; impl->name = n; impl->value = v;                                                    \
@@ -1148,6 +1179,7 @@ HRESULT create_fn( HSTRING scheme, HSTRING token, iface_type **out )            
     if (FAILED(hr = wcsdup_hstring( scheme, &sc ))) return hr;                                         \
     if (!is_http_token( sc, wcslen( sc ) )) { free( sc ); return E_INVALIDARG; }                       \
     if (FAILED(hr = wcsdup_hstring( token, &tk ))) { free( sc ); return hr; }                          \
+    if (!is_valid_header_value( tk, wcslen( tk ) )) { free( sc ); free( tk ); return E_INVALIDARG; }   \
     if (!(impl = calloc( 1, sizeof(*impl) ))) { free( sc ); free( tk ); return E_OUTOFMEMORY; }        \
     if (FAILED(hr = header_name_value_vector_create( NULL, NULL, &impl->params )))                     \
     { free( sc ); free( tk ); free( impl ); return hr; }                                               \
@@ -1390,7 +1422,7 @@ static HRESULT WINAPI mtypeq_put_Quality( IHttpMediaTypeWithQualityHeaderValue *
     {
         DOUBLE q = 0.0; WCHAR buf[32]; HRESULT hr;
         if (FAILED(hr = IReference_DOUBLE_get_Value( v, &q ))) return hr;
-        if (q < 0.0 || q > 1.0) return E_INVALIDARG;
+        if (!(q >= 0.0 && q <= 1.0)) return E_INVALIDARG;
         swprintf( buf, ARRAY_SIZE(buf), L"%.3g", q );
         return set_param( impl_from_mtypeq( iface )->params, L"q", buf );
     }
@@ -1409,7 +1441,7 @@ HRESULT header_media_type_q_create( HSTRING media_type, BOOL has_q, DOUBLE q, IH
     struct mtypeq_obj *impl; WCHAR *mt; const WCHAR *s, *e; HRESULT hr;
     if (!out) return E_POINTER;
     *out = NULL;
-    if (has_q && (q < 0.0 || q > 1.0)) return E_INVALIDARG;
+    if (has_q && !(q >= 0.0 && q <= 1.0)) return E_INVALIDARG;
     if (FAILED(hr = wcsdup_hstring( media_type, &mt ))) return hr;
     s = mt; e = mt + wcslen( mt ); http_trim_ows( &s, &e );
     if (!is_valid_media_type( s, (UINT32)(e - s) )) { free( mt ); return E_INVALIDARG; }
@@ -1618,19 +1650,27 @@ struct crange_obj
 
 static HRESULT crange_tostring( struct crange_obj *impl, HSTRING *out )
 {
-    WCHAR buf[128];
+    WCHAR nums[96], *buf = NULL;
+    SIZE_T len = 0, cap = 0;
+    HRESULT hr;
+
     if (impl->has_from && impl->has_to)
     {
         if (impl->has_len)
-            swprintf( buf, ARRAY_SIZE(buf), L"%s %I64u-%I64u/%I64u", impl->unit, impl->from, impl->to, impl->len );
+            swprintf( nums, ARRAY_SIZE(nums), L" %I64u-%I64u/%I64u", impl->from, impl->to, impl->len );
         else
-            swprintf( buf, ARRAY_SIZE(buf), L"%s %I64u-%I64u/*", impl->unit, impl->from, impl->to );
+            swprintf( nums, ARRAY_SIZE(nums), L" %I64u-%I64u/*", impl->from, impl->to );
     }
     else if (impl->has_len)
-        swprintf( buf, ARRAY_SIZE(buf), L"%s */%I64u", impl->unit, impl->len );
+        swprintf( nums, ARRAY_SIZE(nums), L" */%I64u", impl->len );
     else
-        swprintf( buf, ARRAY_SIZE(buf), L"%s */*", impl->unit );
-    return format_wstring_to_hstring( buf, out );
+        swprintf( nums, ARRAY_SIZE(nums), L" */*" );
+
+    if (FAILED(hr = append_wstr( &buf, &len, &cap, impl->unit, wcslen( impl->unit ) ))) return hr;
+    if (SUCCEEDED(hr = append_wstr( &buf, &len, &cap, nums, wcslen( nums ) )))
+        hr = WindowsCreateString( buf, len, out );
+    free( buf );
+    return hr;
 }
 
 DEFINE_HVAL_COMMON( crange, IHttpContentRangeHeaderValue, struct crange_obj,
@@ -1638,11 +1678,11 @@ DEFINE_HVAL_COMMON( crange, IHttpContentRangeHeaderValue, struct crange_obj,
                     { free( impl->unit ); }, crange_tostring )
 
 static HRESULT WINAPI crange_get_FirstBytePosition( IHttpContentRangeHeaderValue *iface, IReference_UINT64 **v )
-{ struct crange_obj *i = impl_from_crange( iface ); *v = NULL; return i->has_from ? box_uint64( i->from, v ) : S_OK; }
+{ struct crange_obj *i = impl_from_crange( iface ); if (!v) return E_POINTER; *v = NULL; return i->has_from ? box_uint64( i->from, v ) : S_OK; }
 static HRESULT WINAPI crange_get_LastBytePosition( IHttpContentRangeHeaderValue *iface, IReference_UINT64 **v )
-{ struct crange_obj *i = impl_from_crange( iface ); *v = NULL; return i->has_to ? box_uint64( i->to, v ) : S_OK; }
+{ struct crange_obj *i = impl_from_crange( iface ); if (!v) return E_POINTER; *v = NULL; return i->has_to ? box_uint64( i->to, v ) : S_OK; }
 static HRESULT WINAPI crange_get_Length( IHttpContentRangeHeaderValue *iface, IReference_UINT64 **v )
-{ struct crange_obj *i = impl_from_crange( iface ); *v = NULL; return i->has_len ? box_uint64( i->len, v ) : S_OK; }
+{ struct crange_obj *i = impl_from_crange( iface ); if (!v) return E_POINTER; *v = NULL; return i->has_len ? box_uint64( i->len, v ) : S_OK; }
 static HRESULT WINAPI crange_get_Unit( IHttpContentRangeHeaderValue *iface, HSTRING *v )
 { return format_wstring_to_hstring( impl_from_crange( iface )->unit, v ); }
 static HRESULT WINAPI crange_put_Unit( IHttpContentRangeHeaderValue *iface, HSTRING v )
@@ -1780,9 +1820,9 @@ DEFINE_HVAL_COMMON( dod, IHttpDateOrDeltaHeaderValue, struct dod_obj,
                     RuntimeClass_Windows_Web_Http_Headers_HttpDateOrDeltaHeaderValue, {}, dod_tostring )
 
 static HRESULT WINAPI dod_get_Date( IHttpDateOrDeltaHeaderValue *iface, IReference_DateTime **v )
-{ struct dod_obj *i = impl_from_dod( iface ); *v = NULL; return i->is_date ? box_datetime( i->date, v ) : S_OK; }
+{ struct dod_obj *i = impl_from_dod( iface ); if (!v) return E_POINTER; *v = NULL; return i->is_date ? box_datetime( i->date, v ) : S_OK; }
 static HRESULT WINAPI dod_get_Delta( IHttpDateOrDeltaHeaderValue *iface, IReference_TimeSpan **v )
-{ struct dod_obj *i = impl_from_dod( iface ); *v = NULL; return !i->is_date ? box_timespan( i->delta, v ) : S_OK; }
+{ struct dod_obj *i = impl_from_dod( iface ); if (!v) return E_POINTER; *v = NULL; return !i->is_date ? box_timespan( i->delta, v ) : S_OK; }
 static const IHttpDateOrDeltaHeaderValueVtbl dod_vtbl =
 { dod_QueryInterface, dod_AddRef, dod_Release, dod_GetIids, dod_GetRuntimeClassName, dod_GetTrustLevel, dod_get_Date, dod_get_Delta };
 
@@ -1798,6 +1838,7 @@ HRESULT header_date_or_delta_create_date( DateTime dt, IHttpDateOrDeltaHeaderVal
 HRESULT header_date_or_delta_create_delta( TimeSpan ts, IHttpDateOrDeltaHeaderValue **out )
 {
     struct dod_obj *impl;
+    if (ts.Duration < 0) return E_INVALIDARG;
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
     impl->IHttpDateOrDeltaHeaderValue_iface.lpVtbl = &dod_vtbl;
     impl->IStringable_iface.lpVtbl = &dod_str_vtbl;
@@ -1806,14 +1847,18 @@ HRESULT header_date_or_delta_create_delta( TimeSpan ts, IHttpDateOrDeltaHeaderVa
 }
 HRESULT header_date_or_delta_parse( HSTRING input, IHttpDateOrDeltaHeaderValue **out )
 {
-    WCHAR *raw; DateTime dt; TimeSpan ts; HRESULT hr;
+    WCHAR *raw, *trimmed; const WCHAR *s, *e; DateTime dt; TimeSpan ts; HRESULT hr;
     if (!out) return E_POINTER;
     *out = NULL;
     if (FAILED(hr = wcsdup_hstring( input, &raw ))) return hr;
-    if (http_parse_timespan_seconds( raw, &ts )) hr = header_date_or_delta_create_delta( ts, out );
-    else if (http_parse_date( raw, &dt )) hr = header_date_or_delta_create_date( dt, out );
+    s = raw; e = raw + wcslen( raw ); http_trim_ows( &s, &e );
+    trimmed = wcsdup_len( s, (SIZE_T)(e - s) );
+    free( raw );
+    if (!trimmed) return E_OUTOFMEMORY;
+    if (http_parse_timespan_seconds( trimmed, &ts )) hr = header_date_or_delta_create_delta( ts, out );
+    else if (http_parse_date( trimmed, &dt )) hr = header_date_or_delta_create_date( dt, out );
     else hr = E_INVALIDARG;
-    free( raw ); return hr;
+    free( trimmed ); return hr;
 }
 DEFINE_HVAL_STATICS( dod, IHttpDateOrDeltaHeaderValueStatics, IHttpDateOrDeltaHeaderValue,
                      RuntimeClass_Windows_Web_Http_Headers_HttpDateOrDeltaHeaderValue, http_date_or_delta_value_factory,
@@ -1864,6 +1909,7 @@ static HRESULT WINAPI expect_put_Value( IHttpExpectationHeaderValue *iface, HSTR
     struct expect_obj *impl = impl_from_expect( iface );
     WCHAR *c; HRESULT hr;
     if (FAILED(hr = wcsdup_hstring( v, &c ))) return hr;
+    if (!is_valid_header_value( c, wcslen( c ) )) { free( c ); return E_INVALIDARG; }
     free( impl->value ); impl->value = c; return S_OK;
 }
 static HRESULT WINAPI expect_get_Parameters( IHttpExpectationHeaderValue *iface, IVector_HttpNameValueHeaderValue **v )
@@ -1884,6 +1930,7 @@ HRESULT header_expectation_create( HSTRING name, HSTRING value, IHttpExpectation
     if (FAILED(hr = wcsdup_hstring( name, &n ))) return hr;
     if (!is_http_token( n, wcslen( n ) )) { free( n ); return E_INVALIDARG; }
     if (FAILED(hr = wcsdup_hstring( value, &v ))) { free( n ); return hr; }
+    if (!is_valid_header_value( v, wcslen( v ) )) { free( n ); free( v ); return E_INVALIDARG; }
     if (!(impl = calloc( 1, sizeof(*impl) ))) { free( n ); free( v ); return E_OUTOFMEMORY; }
     if (FAILED(hr = header_name_value_vector_create( NULL, NULL, &impl->params )))
     { free( n ); free( v ); free( impl ); return hr; }
@@ -1895,7 +1942,7 @@ HRESULT header_expectation_create( HSTRING name, HSTRING value, IHttpExpectation
 
 HRESULT header_expectation_parse( HSTRING input, IHttpExpectationHeaderValue **out )
 {
-    WCHAR *raw; const WCHAR *s, *e, *semi, *eq; HSTRING hn, hv; HRESULT hr;
+    WCHAR *raw; const WCHAR *s, *e, *semi, *eq; HSTRING hn = NULL, hv = NULL; HRESULT hr;
     IHttpExpectationHeaderValue *obj = NULL;
     if (!out) return E_POINTER;
     *out = NULL;
@@ -1914,6 +1961,7 @@ HRESULT header_expectation_parse( HSTRING input, IHttpExpectationHeaderValue **o
             uv = unquote_value( vs, pe );
             hr = WindowsCreateString( s, (UINT32)(ne - s), &hn );
             if (SUCCEEDED(hr) && uv) hr = WindowsCreateString( uv, wcslen( uv ), &hv );
+            else if (SUCCEEDED(hr)) hr = E_OUTOFMEMORY;
             free( uv );
         }
         else
@@ -1922,7 +1970,8 @@ HRESULT header_expectation_parse( HSTRING input, IHttpExpectationHeaderValue **o
             if (SUCCEEDED(hr)) hr = WindowsCreateString( L"", 0, &hv );
         }
     }
-    if (SUCCEEDED(hr)) { hr = header_expectation_create( hn, hv, &obj ); WindowsDeleteString( hv ); }
+    if (SUCCEEDED(hr)) { hr = header_expectation_create( hn, hv, &obj ); }
+    WindowsDeleteString( hv );
     WindowsDeleteString( hn );
     if (SUCCEEDED(hr) && semi)
     {
@@ -2086,7 +2135,8 @@ HRESULT header_product_info_create_comment( HSTRING comment, IHttpProductInfoHea
     *out = NULL;
     if (FAILED(hr = wcsdup_hstring( comment, &c ))) return hr;
     len = wcslen( c );
-    if (len < 2 || c[0] != '(' || c[len - 1] != ')') { free( c ); return E_INVALIDARG; }
+    if (len < 2 || c[0] != '(' || c[len - 1] != ')' || !is_valid_header_value( c, len ))
+    { free( c ); return E_INVALIDARG; }
     if (!(impl = calloc( 1, sizeof(*impl) ))) { free( c ); return E_OUTOFMEMORY; }
     impl->IHttpProductInfoHeaderValue_iface.lpVtbl = &prodinfo_vtbl;
     impl->IStringable_iface.lpVtbl = &prodinfo_str_vtbl;
