@@ -2237,7 +2237,7 @@ static void dispatch_rawinput_message( struct desktop *desktop, const struct raw
 
 /* queue a hardware message for a mouse event */
 static int queue_mouse_message( struct desktop *desktop, user_handle_t win, const union hw_input *input,
-                                unsigned int origin, struct msg_queue *sender, bool rawinput )
+                                unsigned int origin, struct msg_queue *sender, bool rawinput, bool keep_zorder )
 {
     static const POINT empty_raw = {0};
 
@@ -2289,7 +2289,7 @@ static int queue_mouse_message( struct desktop *desktop, user_handle_t win, cons
     time  = input->mouse.time;
     if (!time) time = desktop_shm->cursor.last_change;
 
-    if (win && origin == IMO_HARDWARE && flags == (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE) &&
+    if (win && !keep_zorder && origin == IMO_HARDWARE && flags == (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE) &&
         !(state & 0x80) && (thread = get_window_thread( win )))
     {
         struct rectangle rect = { input->mouse.x, input->mouse.y, input->mouse.x + 1, input->mouse.y + 1 };
@@ -3361,7 +3361,8 @@ DECL_HANDLER(send_hardware_message)
     switch (req->input.type)
     {
     case INPUT_MOUSE:
-        wait = queue_mouse_message( desktop, req->win, &req->input, origin, sender, rawinput );
+        wait = queue_mouse_message( desktop, req->win, &req->input, origin, sender, rawinput,
+                                    !!(req->flags & SEND_HWMSG_KEEP_ZORDER) );
         break;
     case INPUT_KEYBOARD:
         wait = queue_keyboard_message( desktop, req->win, &req->input, origin, sender, 0 );

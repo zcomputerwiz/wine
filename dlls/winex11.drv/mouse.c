@@ -605,6 +605,12 @@ static POINT map_event_coords( HWND hwnd, Window window, Window event_root, POIN
 static void send_mouse_input( HWND hwnd, POINT pos, UINT flags, UINT data, UINT time, const struct raw_mouse *raw )
 {
     INPUT input = { .type = INPUT_MOUSE };
+    UINT hwmsg_flags = SEND_HWMSG_RAWINPUT;
+
+    /* The server takes the window under a mouse that only moves to be above the others, as a window manager may have raised
+     * it. In a virtual desktop Wine does the stacking: when the X window of a window is made again the mouse is over the
+     * one below for a moment, and that one, the shell's desktop too, went above it in the Win32 z-order (BINT-77) */
+    if (is_virtual_desktop()) hwmsg_flags |= SEND_HWMSG_KEEP_ZORDER;
 
     if ((flags & MOUSEEVENTF_ABSOLUTE) || pos.x || pos.y) flags |= MOUSEEVENTF_MOVE;
 
@@ -614,7 +620,7 @@ static void send_mouse_input( HWND hwnd, POINT pos, UINT flags, UINT data, UINT 
     input.mi.mouseData = data;
     input.mi.time = time;
 
-    NtUserSendHardwareInput( hwnd, SEND_HWMSG_RAWINPUT, &input, (LPARAM)raw );
+    NtUserSendHardwareInput( hwnd, hwmsg_flags, &input, (LPARAM)raw );
 }
 
 #ifdef SONAME_LIBXCURSOR

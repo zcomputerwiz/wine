@@ -2796,6 +2796,7 @@ enum message_type
 @END
 #define SEND_HWMSG_INJECTED    0x01  /* message is injected from application */
 #define SEND_HWMSG_RAWINPUT    0x02  /* don't generate WM_INPUT x / y updates */
+#define SEND_HWMSG_KEEP_ZORDER 0x04  /* the window under the mouse says nothing about the z-order */
 
 
 /* Get a message from the current queue */
