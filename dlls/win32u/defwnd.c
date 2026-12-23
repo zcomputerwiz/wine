@@ -263,8 +263,9 @@ BOOL adjust_window_rect( RECT *rect, DWORD style, BOOL menu, DWORD ex_style, UIN
     else if ((ex_style & WS_EX_DLGMODALFRAME) || (style & (WS_THICKFRAME|WS_DLGFRAME)))
         adjust = 2; /* outer */
 
-    if (style & WS_THICKFRAME)
-        adjust += ncm.iBorderWidth + ncm.iPaddedBorderWidth; /* The resize border */
+    /* The resize border; Windows 10 and 11 give it to every window with a caption */
+    if ((style & WS_THICKFRAME) || ((style & WS_CAPTION) == WS_CAPTION && has_modern_frames()))
+        adjust += ncm.iBorderWidth + ncm.iPaddedBorderWidth;
 
     if ((style & (WS_BORDER|WS_DLGFRAME)) || (ex_style & WS_EX_DLGMODALFRAME))
         adjust++; /* The other border */
@@ -1053,6 +1054,14 @@ static LRESULT handle_sys_command( HWND hwnd, WPARAM wparam, LPARAM lparam )
     return 0;
 }
 
+/* The width of a sizing frame or a dialog frame, without the caption */
+static int get_frame_width( DWORD style, BOOL thick )
+{
+    if (thick || ((style & WS_CAPTION) == WS_CAPTION && has_modern_frames()))
+        return get_system_metrics( SM_CXFRAME ) + get_system_metrics( SM_CXPADDEDBORDER );
+    return get_system_metrics( SM_CXDLGFRAME );
+}
+
 /* Get the 'inside' rectangle of a window, i.e. the whole window rectangle
  * but without the borders (if any). */
 static void get_inside_rect( HWND hwnd, enum coords_relative relative, RECT *rect,
@@ -1063,11 +1072,11 @@ static void get_inside_rect( HWND hwnd, enum coords_relative relative, RECT *rec
     /* Remove frame from rectangle */
     if (has_thick_frame( style, ex_style ))
     {
-        InflateRect( rect, -get_system_metrics( SM_CXFRAME ), -get_system_metrics( SM_CYFRAME ));
+        InflateRect( rect, -get_frame_width( style, TRUE ), -get_frame_width( style, TRUE ));
     }
     else if (has_dialog_frame( style, ex_style ))
     {
-        InflateRect( rect, -get_system_metrics( SM_CXDLGFRAME ), -get_system_metrics( SM_CYDLGFRAME ));
+        InflateRect( rect, -get_frame_width( style, FALSE ), -get_frame_width( style, FALSE ));
     }
     else if (has_thin_frame( style ))
     {
@@ -1107,8 +1116,8 @@ static void draw_nc_frame( HDC  hdc, RECT  *rect, BOOL  active, DWORD style, DWO
 
     if (style & WS_THICKFRAME)
     {
-        width  = get_system_metrics( SM_CXFRAME ) - get_system_metrics( SM_CXDLGFRAME );
-        height = get_system_metrics( SM_CYFRAME ) - get_system_metrics( SM_CYDLGFRAME );
+        width  = get_frame_width( style, TRUE ) - get_system_metrics( SM_CXDLGFRAME );
+        height = get_frame_width( style, TRUE ) - get_system_metrics( SM_CYDLGFRAME );
 
         NtGdiSelectBrush( hdc, get_sys_color_brush( active ? COLOR_ACTIVEBORDER :
                                                     COLOR_INACTIVEBORDER ));
@@ -1823,10 +1832,8 @@ static void nc_paint( HWND hwnd, HRGN clip )
     if ((style & WS_CAPTION) == WS_CAPTION && draw_themed_nc_frame( hwnd, hdc, &rect, style, ex_style, nc_flags ))
     {
         /* the visual style drew the frame and the caption; only advance the rectangle */
-        if (style & WS_THICKFRAME)
-            InflateRect( &rect, -get_system_metrics( SM_CXFRAME ), -get_system_metrics( SM_CYFRAME ));
-        else
-            InflateRect( &rect, -get_system_metrics( SM_CXDLGFRAME ), -get_system_metrics( SM_CYDLGFRAME ));
+        InflateRect( &rect, -get_frame_width( style, !!(style & WS_THICKFRAME) ),
+                     -get_frame_width( style, !!(style & WS_THICKFRAME) ));
         rect.top += get_system_metrics( (ex_style & WS_EX_TOOLWINDOW) ? SM_CYSMCAPTION : SM_CYCAPTION );
     }
     else
@@ -2033,6 +2040,12 @@ static int get_dwm_frame_style(void)
     return dwm_aero_frames;
 }
 
+/* the Windows 10/11 frame: win32u uses the sizes measured there (docs/VISUAL_AUDIT_2026-12-22.md, rows 2 and 31) */
+BOOL has_modern_frames(void)
+{
+    return get_dwm_frame_effects() && !get_dwm_frame_style();
+}
+
 static BOOL has_glass_frame( HWND hwnd )
 {
     static const WCHAR wine_dwm_frameW[] =
@@ -2052,10 +2065,11 @@ static LRESULT handle_modern_nc_hit_test( HWND hwnd, POINT pt, const struct wind
     BOOL tool = !!(ex_style & WS_EX_TOOLWINDOW);
     BOOL max = !!(style & WS_MAXIMIZE);
     BOOL rtl = !!(ex_style & WS_EX_LAYOUTRTL);
-    int bh = max ? 0 : get_system_metrics( (style & WS_THICKFRAME) ? SM_CYFRAME : SM_CYDLGFRAME );
-    int bw = max ? 0 : get_system_metrics( (style & WS_THICKFRAME) ? SM_CXFRAME : SM_CXDLGFRAME );
+    int frame = get_frame_width( style, !!(style & WS_THICKFRAME) );
+    int bh = max ? 0 : frame;
+    int bw = max ? 0 : frame;
     int cap_h = get_system_metrics( tool ? SM_CYSMCAPTION : SM_CYCAPTION );
-    int top_h = bh + cap_h;
+    int top_h = frame + cap_h;   /* also maximized: the frame is there, outside the monitor */
     int btn_w = get_system_metrics( SM_CXSIZE );
     static const WCHAR wine_nc_buttonsW[] =
         {'_','_','w','i','n','e','_','n','c','_','b','u','t','t','o','n','s',0};
@@ -2149,12 +2163,12 @@ static LRESULT handle_modern_nc_hit_test( HWND hwnd, POINT pt, const struct wind
             int isz = get_system_metrics( SM_CXSMICON );
             if (rtl)
             {
-                int icon_x = max ? w - 8 - isz : (bw > 0 ? w - bw - 6 - isz : w - 8 - isz);
+                int icon_x = w - frame - 6 - isz;
                 if (x >= icon_x && x < icon_x + isz) return HTSYSMENU;
             }
             else
             {
-                int icon_x = max ? 8 : (bw > 0 ? bw + 6 : 8);
+                int icon_x = frame + 6;
                 if (x >= icon_x && x < icon_x + isz) return HTSYSMENU;
             }
         }
@@ -2228,7 +2242,7 @@ LRESULT handle_nc_hit_test( HWND hwnd, POINT pt )
     /* Check borders */
     if (has_thick_frame( style, ex_style ))
     {
-        InflateRect( &rects.window, -get_system_metrics( SM_CXFRAME ), -get_system_metrics( SM_CYFRAME ));
+        InflateRect( &rects.window, -get_frame_width( style, TRUE ), -get_frame_width( style, TRUE ));
         if (!PtInRect( &rects.window, pt ))
         {
             /* Check top sizing border */
@@ -2264,8 +2278,7 @@ LRESULT handle_nc_hit_test( HWND hwnd, POINT pt )
     else  /* No thick frame */
     {
         if (has_dialog_frame( style, ex_style ))
-            InflateRect( &rects.window, -get_system_metrics( SM_CXDLGFRAME ),
-                         -get_system_metrics( SM_CYDLGFRAME ));
+            InflateRect( &rects.window, -get_frame_width( style, FALSE ), -get_frame_width( style, FALSE ));
         else if (has_thin_frame( style ))
             InflateRect(&rects.window, -get_system_metrics( SM_CXBORDER ),
                         -get_system_metrics( SM_CYBORDER ));

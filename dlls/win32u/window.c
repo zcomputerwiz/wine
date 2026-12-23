@@ -5157,7 +5157,10 @@ MINMAXINFO get_min_max_info( HWND hwnd )
     minmax.ptReserved.y = rc.top;
 
     if ((style & WS_CAPTION) == WS_CAPTION)
+    {
         adjusted_style = style & ~WS_BORDER; /* WS_CAPTION = WS_DLGFRAME | WS_BORDER */
+        if (has_modern_frames()) adjusted_style |= WS_THICKFRAME; /* as wide as a sizing frame */
+    }
     else
         adjusted_style = style;
 

@@ -297,6 +297,21 @@ static const WCHAR margin_props[4][32] =
 
 static void clear_auto_blur(HWND hwnd);
 
+/* the Windows 10/11 frame of a captioned window beside its client area, the invisible resize bands included */
+static int get_frame_width(HWND hwnd)
+{
+    UINT dpi = GetDpiForWindow(hwnd);
+    return GetSystemMetricsForDpi(SM_CXFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+}
+
+/* a window that draws its own frame: WM_NCCALCSIZE left its whole rectangle to the client */
+static BOOL has_custom_frame(HWND hwnd)
+{
+    RECT window, client;
+    return GetWindowRect(hwnd, &window) && GetClientRect(hwnd, &client) &&
+           window.right - window.left == client.right && window.bottom - window.top == client.bottom;
+}
+
 /* Publish the backdrop of the window's extended frame for win32u (include/wine/dcomp_underlay.h), or withdraw it: a
  * system backdrop (Mica, Acrylic, Mica Alt) and margins, where nothing composes alpha (with DwmAlpha the compositor
  * draws the material). Without materials the backdrop is a flat colour: the materials' base grey, light F3F3F3 or dark
@@ -433,9 +448,8 @@ static void clear_auto_blur(HWND hwnd)
 /***********************************************************************
  *           WexDwmpRefreshFrame         (DWMAPI.@)
  *
- * The theme switched frame styles (DwmFrameStyle): a glass frame that uxtheme asked for only for Aero goes away
- * under the Windows 10/11 style; any other glass frame is marked again with its margins, gaining or losing the
- * Aero blur. uxtheme calls it for a window whose frame no longer matches the style.
+ * The theme switched frame styles (DwmFrameStyle): a glass frame is marked again with its margins, gaining or losing
+ * the Aero blur. uxtheme calls it for a window whose frame no longer matches the style.
  */
 void WINAPI WexDwmpRefreshFrame(HWND hwnd)
 {
@@ -447,18 +461,6 @@ void WINAPI WexDwmpRefreshFrame(HWND hwnd)
     {
         LONG_PTR stored = (LONG_PTR)GetPropW(hwnd, margin_props[i]);
         values[i] = stored == 0x10000 ? -1 : stored ? (int)stored - 1 : 0;
-    }
-    if (!dwm_frame_style() && RemovePropW(hwnd, L"__wine_aero_asked") &&
-        !values[0] && !values[1] && !values[2] && !values[3])
-    {
-        for (i = 0; i < 4; i++) RemovePropW(hwnd, margin_props[i]);
-        RemovePropW(hwnd, L"__wine_dwm_alpha");
-        RemovePropW(hwnd, L"__wine_dwm_frame");
-        set_attribute_value(hwnd, DWM_ATTR_WINE_FRAME, 0);
-        clear_auto_blur(hwnd);
-        SetWindowPos(hwnd, 0, 0, 0, 0, 0,
-                     SWP_FRAMECHANGED | SWP_NOCOPYBITS | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        return;
     }
     margins.cxLeftWidth = values[0];
     margins.cxRightWidth = values[1];
@@ -774,14 +776,12 @@ HRESULT WINAPI DwmGetWindowAttribute(HWND hwnd, DWORD attribute, PVOID pv_attrib
         if (hr == S_OK && GetPropW(hwnd, L"__wine_dwm_frame") == (HANDLE)1)
         {
             DWORD style = GetWindowLongW(hwnd, GWL_STYLE);
-            if (!(style & (WS_MAXIMIZE | WS_MINIMIZE)))
+            if (!(style & (WS_MAXIMIZE | WS_MINIMIZE)) && !has_custom_frame(hwnd))
             {
-                UINT dpi = GetDpiForWindow(hwnd);
-                int bw = GetSystemMetricsForDpi((style & WS_THICKFRAME) ? SM_CXFRAME : SM_CXDLGFRAME, dpi);
-                int bh = GetSystemMetricsForDpi((style & WS_THICKFRAME) ? SM_CYFRAME : SM_CYDLGFRAME, dpi);
-                rect->left += bw - 1;
-                rect->right -= bw - 1;
-                rect->bottom -= bh - 1;
+                int frame = get_frame_width(hwnd);
+                rect->left += frame - 1;
+                rect->right -= frame - 1;
+                rect->bottom -= frame - 1;
             }
         }
         break;
@@ -826,13 +826,14 @@ HRESULT WINAPI DwmGetWindowAttribute(HWND hwnd, DWORD attribute, PVOID pv_attrib
     {
         RECT *rect = (RECT *)pv_attribute;
         RECT window_rect;
+        DWORD style = GetWindowLongW(hwnd, GWL_STYLE);
         int width;
 
         if (!rect)
             return E_INVALIDARG;
         if (size < sizeof(*rect))
             return E_INVALIDARG;
-        if (!(GetWindowLongW(hwnd, GWL_STYLE) & WS_CAPTION))
+        if ((style & WS_CAPTION) != WS_CAPTION || !(style & WS_SYSMENU))
         {
             rect->left = rect->top = rect->right = rect->bottom = 0;
             hr = S_OK;
@@ -844,6 +845,21 @@ HRESULT WINAPI DwmGetWindowAttribute(HWND hwnd, DWORD attribute, PVOID pv_attrib
             break;
         }
         width = window_rect.right - window_rect.left;
+        if (dwm_frame_is_enabled() && !dwm_frame_style())
+        {
+            /* measured on Windows 10 and 11: 146x30 with three buttons, 49 wide with one, growing with the dpi */
+            UINT dpi = GetDpiForWindow(hwnd);
+            int frame = get_frame_width(hwnd);
+            BOOL three = (style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) &&
+                         !(GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW);
+
+            rect->top = (style & WS_MAXIMIZE) ? frame : 1;
+            rect->bottom = frame + GetSystemMetricsForDpi(SM_CYCAPTION, dpi);
+            rect->right = width - frame;
+            rect->left = max(0, rect->right - MulDiv(three ? 146 : 49, dpi, 96));
+            hr = S_OK;
+            break;
+        }
         rect->top = 0;
         rect->bottom = GetSystemMetrics(SM_CYCAPTION) + GetSystemMetrics(SM_CYFRAME);
         rect->right = width;
