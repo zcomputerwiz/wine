@@ -569,6 +569,159 @@ static void test_InMemoryRandomAccessStream(void)
     ok( ref == 0, "got ref %ld.\n", ref );
 }
 
+/* Unmeasured on Windows: GetInputStreamAt and GetOutputStreamAt behavior on InMemoryRandomAccessStream. */
+static void test_InMemoryRandomAccessStream_streams_at(void)
+{
+    static const WCHAR *in_memory_stream_name = L"Windows.Storage.Streams.InMemoryRandomAccessStream";
+    static const WCHAR *buffer_name = L"Windows.Storage.Streams.Buffer";
+    IRandomAccessStream *stream = NULL;
+    IInputStream *in0 = NULL, *in3 = NULL, *in_at_end = NULL, *in_past_end = NULL;
+    IOutputStream *out = NULL, *out_at = NULL, *out_past_end = NULL;
+    IBuffer *buffer = NULL, *res_buffer = NULL;
+    IBufferFactory *buffer_factory = NULL;
+    IActivationFactory *factory = NULL;
+    IInspectable *inspectable = NULL;
+    IClosable *closable = NULL;
+    UINT64 value64 = 0;
+    UINT32 value = 0;
+    BYTE *data;
+    HRESULT hr;
+
+    if (FAILED(get_activation_factory( in_memory_stream_name, &factory )))
+        return;
+    hr = IActivationFactory_ActivateInstance( factory, &inspectable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IActivationFactory_Release( factory );
+    hr = IInspectable_QueryInterface( inspectable, &IID_IRandomAccessStream, (void **)&stream );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IInspectable_Release( inspectable );
+
+    if (FAILED(get_activation_factory( buffer_name, &factory )))
+    {
+        IRandomAccessStream_Release( stream );
+        return;
+    }
+    hr = IActivationFactory_QueryInterface( factory, &IID_IBufferFactory, (void **)&buffer_factory );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IActivationFactory_Release( factory );
+    hr = IBufferFactory_Create( buffer_factory, 16, &buffer );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IBufferFactory_Release( buffer_factory );
+
+    /* NULL out parameter (unmeasured on Windows). */
+    hr = IRandomAccessStream_GetInputStreamAt( stream, 0, NULL );
+    ok( hr == E_POINTER, "got hr %#lx.\n", hr );
+    hr = IRandomAccessStream_GetOutputStreamAt( stream, 0, NULL );
+    ok( hr == E_POINTER, "got hr %#lx.\n", hr );
+
+    /* Write "abcdef" at offset 0. */
+    hr = IRandomAccessStream_QueryInterface( stream, &IID_IOutputStream, (void **)&out );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    data = buffer_get_data( buffer );
+    memcpy( data, "abcdef", 6 );
+    output_stream_write( out, buffer, 6 );
+    IOutputStream_Release( out );
+
+    /* Parent is now at position 6. Creating input streams must not move parent. */
+    hr = IRandomAccessStream_GetInputStreamAt( stream, 0, &in0 );
+    ok( hr == S_OK && in0, "got hr %#lx, in0 %p.\n", hr, in0 );
+    hr = IRandomAccessStream_GetInputStreamAt( stream, 3, &in3 );
+    ok( hr == S_OK && in3, "got hr %#lx, in3 %p.\n", hr, in3 );
+    ok( in0 != in3, "expected distinct stream objects.\n" );
+
+    hr = IRandomAccessStream_get_Position( stream, &value64 );
+    ok( hr == S_OK && value64 == 6, "got hr %#lx, pos %I64u.\n", hr, value64 );
+
+    /* Reading at offset 3 yields "def" and leaves parent position at 6. */
+    memset( data, 0, 16 );
+    res_buffer = NULL;
+    input_stream_read( in3, buffer, 5, Completed, S_OK, &res_buffer );
+    hr = IBuffer_get_Length( res_buffer, &value );
+    ok( hr == S_OK && value == 3, "got hr %#lx, len %u.\n", hr, value );
+    ok( !memcmp( buffer_get_data( res_buffer ), "def", 3 ), "unexpected data.\n" );
+    IBuffer_Release( res_buffer );
+
+    hr = IRandomAccessStream_get_Position( stream, &value64 );
+    ok( hr == S_OK && value64 == 6, "got hr %#lx, pos %I64u.\n", hr, value64 );
+
+    /* Reading at and beyond the end returns an empty buffer (unmeasured on Windows). */
+    hr = IRandomAccessStream_GetInputStreamAt( stream, 6, &in_at_end );
+    ok( hr == S_OK && in_at_end, "got hr %#lx, in_at_end %p.\n", hr, in_at_end );
+    res_buffer = NULL;
+    input_stream_read( in_at_end, buffer, 4, Completed, S_OK, &res_buffer );
+    hr = IBuffer_get_Length( res_buffer, &value );
+    ok( hr == S_OK && value == 0, "got hr %#lx, len %u.\n", hr, value );
+    IBuffer_Release( res_buffer );
+    IInputStream_Release( in_at_end );
+
+    hr = IRandomAccessStream_GetInputStreamAt( stream, 100, &in_past_end );
+    ok( hr == S_OK && in_past_end, "got hr %#lx, in_past_end %p.\n", hr, in_past_end );
+    res_buffer = NULL;
+    input_stream_read( in_past_end, buffer, 4, Completed, S_OK, &res_buffer );
+    hr = IBuffer_get_Length( res_buffer, &value );
+    ok( hr == S_OK && value == 0, "got hr %#lx, len %u.\n", hr, value );
+    IBuffer_Release( res_buffer );
+    IInputStream_Release( in_past_end );
+
+    /* Position beyond 32 bits must not wrap on 32-bit builds (unmeasured on Windows). */
+    hr = IRandomAccessStream_GetInputStreamAt( stream, (UINT64)1 << 33, &in_past_end );
+    ok( hr == S_OK && in_past_end, "got hr %#lx, in_past_end %p.\n", hr, in_past_end );
+    res_buffer = NULL;
+    input_stream_read( in_past_end, buffer, 4, Completed, S_OK, &res_buffer );
+    hr = IBuffer_get_Length( res_buffer, &value );
+    ok( hr == S_OK && value == 0, "got hr %#lx, len %u.\n", hr, value );
+    IBuffer_Release( res_buffer );
+    IInputStream_Release( in_past_end );
+
+    /* GetOutputStreamAt shares data and keeps its own position (unmeasured on Windows). */
+    hr = IRandomAccessStream_GetOutputStreamAt( stream, 2, &out_at );
+    ok( hr == S_OK && out_at, "got hr %#lx, out_at %p.\n", hr, out_at );
+    memcpy( data, "XY", 2 );
+    output_stream_write( out_at, buffer, 2 );
+    hr = IRandomAccessStream_get_Position( stream, &value64 );
+    ok( hr == S_OK && value64 == 6, "got hr %#lx, pos %I64u.\n", hr, value64 );
+    IOutputStream_Release( out_at );
+
+    /* Writing beyond the end extends size and zero-fills the gap (unmeasured on Windows). */
+    hr = IRandomAccessStream_GetOutputStreamAt( stream, 8, &out_past_end );
+    ok( hr == S_OK && out_past_end, "got hr %#lx, out_past_end %p.\n", hr, out_past_end );
+    memcpy( data, "Z", 1 );
+    output_stream_write( out_past_end, buffer, 1 );
+    hr = IRandomAccessStream_get_Size( stream, &value64 );
+    ok( hr == S_OK && value64 == 9, "got hr %#lx, size %I64u.\n", hr, value64 );
+    IOutputStream_Release( out_past_end );
+
+    /* Keep in0 alive across closing and releasing the parent (unmeasured on Windows). */
+    hr = IRandomAccessStream_QueryInterface( stream, &IID_IClosable, (void **)&closable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IClosable_Close( closable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IClosable_Release( closable );
+
+    /* Closed parent rejects GetInputStreamAt and GetOutputStreamAt (unmeasured on Windows). */
+    in_at_end = (void *)0xdeadbeef;
+    hr = IRandomAccessStream_GetInputStreamAt( stream, 0, &in_at_end );
+    ok( hr == RO_E_CLOSED && !in_at_end, "got hr %#lx, in_at_end %p.\n", hr, in_at_end );
+    out_at = (void *)0xdeadbeef;
+    hr = IRandomAccessStream_GetOutputStreamAt( stream, 0, &out_at );
+    ok( hr == RO_E_CLOSED && !out_at, "got hr %#lx, out_at %p.\n", hr, out_at );
+
+    IRandomAccessStream_Release( stream );
+
+    /* in0 must still see "abXYef\0\0Z" after parent is closed and released. */
+    memset( data, 0xaa, 16 );
+    res_buffer = NULL;
+    input_stream_read( in0, buffer, 16, Completed, S_OK, &res_buffer );
+    hr = IBuffer_get_Length( res_buffer, &value );
+    ok( hr == S_OK && value == 9, "got hr %#lx, len %u.\n", hr, value );
+    ok( !memcmp( buffer_get_data( res_buffer ), "abXYef\0\0Z", 9 ), "unexpected shared data.\n" );
+    IBuffer_Release( res_buffer );
+
+    IInputStream_Release( in0 );
+    IInputStream_Release( in3 );
+    IBuffer_Release( buffer );
+}
+
 static void test_StorageFolder(void)
 {
     static const WCHAR *storage_folder_name = L"Windows.Storage.StorageFolder";
@@ -3387,6 +3540,7 @@ START_TEST(storage)
 
     test_RandomAccessStreamReference();
     test_InMemoryRandomAccessStream();
+    test_InMemoryRandomAccessStream_streams_at();
     test_RandomAccessStreamReference_stream();
     test_StorageFolder();
     test_AccessCache();

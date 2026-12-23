@@ -1214,9 +1214,6 @@ static void test_client_network(void)
             IAsyncOperationWithProgress_UINT32_UINT32_Release( wop );
             IRandomAccessStream_Seek( s, 0 );
             hr = IRandomAccessStream_GetInputStreamAt( s, 0, &is );
-            /* Wine's InMemoryRandomAccessStream::GetInputStreamAt is an E_NOTIMPL stub. */
-            if (hr == E_NOTIMPL)
-                hr = IInspectable_QueryInterface( ras, &IID_IInputStream, (void **)&is );
             ok( hr == S_OK && is != NULL, "failed to get input stream, hr %#lx.\n", hr );
             get_factory( RuntimeClass_Windows_Web_Http_HttpStreamContent, &IID_IHttpStreamContentFactory, (void **)&stfac );
             hr = IHttpStreamContentFactory_CreateFromInputStream( stfac, is, &body );
@@ -1403,6 +1400,95 @@ static void test_client_network(void)
     closesocket( srv.listen_sock );
 }
 
+static void test_store_default_headers_referer(void)
+{
+    IInspectable *filter_inst = NULL;
+    IHttpFilter *filter = NULL;
+    IHttpClientFactory *cfac = NULL;
+    IHttpClient *client = NULL;
+    IHttpRequestHeaderCollection *hdrs = NULL;
+    IMap_HSTRING_HSTRING *map = NULL;
+    IIterable_IKeyValuePair_HSTRING_HSTRING *iterable = NULL;
+    IUriRuntimeClass *referer = NULL;
+    HSTRING key, val, out = NULL;
+    boolean has = TRUE, replaced = TRUE;
+    UINT32 size = 0;
+    HRESULT hr;
+
+    filter_inst = activate_class( RuntimeClass_Windows_Web_Http_Filters_HttpBaseProtocolFilter );
+    ok( filter_inst != NULL, "HttpBaseProtocolFilter activation failed.\n" );
+    if (!filter_inst) return;
+    hr = IInspectable_QueryInterface( filter_inst, &IID_IHttpFilter, (void **)&filter );
+    ok( hr == S_OK && filter != NULL, "got hr %#lx, filter %p.\n", hr, filter );
+    IInspectable_Release( filter_inst );
+
+    hr = get_factory( RuntimeClass_Windows_Web_Http_HttpClient, &IID_IHttpClientFactory, (void **)&cfac );
+    ok( hr == S_OK && cfac != NULL, "got hr %#lx, cfac %p.\n", hr, cfac );
+    hr = IHttpClientFactory_Create( cfac, filter, &client );
+    ok( hr == S_OK && client != NULL, "got hr %#lx, client %p.\n", hr, client );
+    IHttpClientFactory_Release( cfac );
+    IHttpFilter_Release( filter );
+
+    hr = IHttpClient_get_DefaultRequestHeaders( client, &hdrs );
+    ok( hr == S_OK && hdrs != NULL, "got hr %#lx, hdrs %p.\n", hr, hdrs );
+
+    hr = IHttpRequestHeaderCollection_QueryInterface( hdrs, &IID_IMap_HSTRING_HSTRING, (void **)&map );
+    ok( hr == S_OK && map != NULL, "got hr %#lx, map %p.\n", hr, map );
+    hr = IHttpRequestHeaderCollection_QueryInterface( hdrs, &IID_IIterable_IKeyValuePair_HSTRING_HSTRING,
+                                                      (void **)&iterable );
+    ok( hr == S_OK && iterable != NULL, "got hr %#lx, iterable %p.\n", hr, iterable );
+
+    key = make_hstr( L"Referer" );
+    val = make_hstr( L"https://example.com/" );
+
+    has = TRUE;
+    hr = IMap_HSTRING_HSTRING_HasKey( map, key, &has );
+    ok( hr == S_OK && !has, "got hr %#lx, has %d.\n", hr, has );
+
+    replaced = TRUE;
+    hr = IMap_HSTRING_HSTRING_Insert( map, key, val, &replaced );
+    ok( hr == S_OK && !replaced, "got hr %#lx, replaced %d.\n", hr, replaced );
+
+    has = FALSE;
+    hr = IMap_HSTRING_HSTRING_HasKey( map, key, &has );
+    ok( hr == S_OK && has, "got hr %#lx, has %d.\n", hr, has );
+
+    hr = IMap_HSTRING_HSTRING_Lookup( map, key, &out );
+    ok( hr == S_OK && out && !wcscmp( WindowsGetStringRawBuffer( out, NULL ), L"https://example.com/" ),
+        "got hr %#lx, %s.\n", hr, debugstr_hstring( out ) );
+    WindowsDeleteString( out );
+    out = NULL;
+
+    hr = IMap_HSTRING_HSTRING_get_Size( map, &size );
+    ok( hr == S_OK && size == 1, "got hr %#lx, size %u.\n", hr, size );
+
+    hr = IHttpRequestHeaderCollection_get_Referer( hdrs, &referer );
+    ok( hr == S_OK && referer != NULL, "got hr %#lx, referer %p.\n", hr, referer );
+    if (referer)
+    {
+        hr = IUriRuntimeClass_get_AbsoluteUri( referer, &out );
+        ok( hr == S_OK && out && !wcscmp( WindowsGetStringRawBuffer( out, NULL ), L"https://example.com/" ),
+            "got hr %#lx, %s.\n", hr, debugstr_hstring( out ) );
+        WindowsDeleteString( out );
+        out = NULL;
+        IUriRuntimeClass_Release( referer );
+    }
+
+    hr = IMap_HSTRING_HSTRING_Remove( map, key );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+
+    has = TRUE;
+    hr = IMap_HSTRING_HSTRING_HasKey( map, key, &has );
+    ok( hr == S_OK && !has, "got hr %#lx, has %d.\n", hr, has );
+
+    WindowsDeleteString( val );
+    WindowsDeleteString( key );
+    IIterable_IKeyValuePair_HSTRING_HSTRING_Release( iterable );
+    IMap_HSTRING_HSTRING_Release( map );
+    IHttpRequestHeaderCollection_Release( hdrs );
+    IHttpClient_Release( client );
+}
+
 START_TEST(http)
 {
     WSADATA wsa;
@@ -1416,6 +1502,7 @@ START_TEST(http)
     test_headers();
     test_filter_and_client_defaults();
     test_contents_and_messages();
+    test_store_default_headers_referer();
     test_client_network();
 
     RoUninitialize();

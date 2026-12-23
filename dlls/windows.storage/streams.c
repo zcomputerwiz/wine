@@ -496,6 +496,15 @@ IActivationFactory *random_access_stream_reference_factory = &random_access_stre
  * InMemoryRandomAccessStream
  */
 
+struct memory_stream_data
+{
+    LONG ref;
+    SRWLOCK lock; /* protects buffer, capacity, size */
+    BYTE *buffer;
+    size_t capacity;
+    size_t size;
+};
+
 struct memory_stream
 {
     IRandomAccessStream IRandomAccessStream_iface;
@@ -504,14 +513,40 @@ struct memory_stream
     IClosable IClosable_iface;
     LONG ref;
 
-    BYTE *buffer;
-    size_t capacity;
-    size_t size;
-    size_t pos;
-    BOOL closed;
+    SRWLOCK lock; /* protects data and pos */
+    struct memory_stream_data *data; /* NULL when closed */
+    UINT64 pos;
 };
 
-static void memory_stream_read( struct memory_stream *impl, IBuffer *buffer, UINT32 count )
+static void memory_stream_data_release( struct memory_stream_data *data )
+{
+    if (InterlockedDecrement( &data->ref )) return;
+    free( data->buffer );
+    free( data );
+}
+
+static struct memory_stream_data *memory_stream_get_data( struct memory_stream *impl )
+{
+    struct memory_stream_data *data;
+
+    AcquireSRWLockShared( &impl->lock );
+    if ((data = impl->data)) InterlockedIncrement( &data->ref );
+    ReleaseSRWLockShared( &impl->lock );
+    return data;
+}
+
+static BOOL memory_stream_is_closed( struct memory_stream *impl )
+{
+    BOOL closed;
+
+    AcquireSRWLockShared( &impl->lock );
+    closed = !impl->data;
+    ReleaseSRWLockShared( &impl->lock );
+    return closed;
+}
+
+static void memory_stream_read( struct memory_stream *impl, struct memory_stream_data *stream_data,
+                                IBuffer *buffer, UINT32 count )
 {
     IBufferByteAccess *access;
     BYTE *data;
@@ -520,33 +555,44 @@ static void memory_stream_read( struct memory_stream *impl, IBuffer *buffer, UIN
     IBufferByteAccess_Buffer( access, &data );
     IBufferByteAccess_Release( access );
 
-    count = (impl->size >= impl->pos) ? min( count, impl->size - impl->pos ) : 0;
-    memcpy( data, &impl->buffer[impl->pos], count );
-    impl->pos += count;
+    AcquireSRWLockShared( &stream_data->lock );
+    AcquireSRWLockExclusive( &impl->lock );
+    count = (stream_data->size > impl->pos) ? (UINT32)min( (UINT64)count, stream_data->size - impl->pos ) : 0;
+    if (count)
+    {
+        memcpy( data, &stream_data->buffer[impl->pos], count );
+        impl->pos += count;
+    }
+    ReleaseSRWLockExclusive( &impl->lock );
+    ReleaseSRWLockShared( &stream_data->lock );
+
     IBuffer_put_Length( buffer, count );
 }
 
-static HRESULT memory_stream_require_capacity( struct memory_stream *impl, size_t capacity )
+static HRESULT memory_stream_require_capacity( struct memory_stream_data *data, size_t capacity )
 {
     BYTE *new_buffer;
 
-    if (capacity <= impl->capacity)
+    if (capacity <= data->capacity)
         return S_OK;
 
-    capacity = max( capacity, impl->capacity + impl->capacity / 2u );
+    capacity = max( capacity, data->capacity + data->capacity / 2u );
     capacity = max( capacity, 0x1000 );
-    new_buffer = realloc( impl->buffer, capacity );
+    new_buffer = realloc( data->buffer, capacity );
 
     if (!new_buffer)
         return HRESULT_FROM_WIN32( ERROR_DISK_FULL );
 
     /* Zero memory for security and to silence address sanitisers */
-    memset( &new_buffer[impl->capacity], 0, capacity - impl->capacity );
-    impl->capacity = capacity;
-    impl->buffer = new_buffer;
+    memset( &new_buffer[data->capacity], 0, capacity - data->capacity );
+    data->capacity = capacity;
+    data->buffer = new_buffer;
 
     return S_OK;
 }
+
+static HRESULT memory_stream_create_at( struct memory_stream_data *data, UINT64 position,
+                                        struct memory_stream **out );
 
 static inline struct memory_stream *impl_from_IRandomAccessStream( IRandomAccessStream *iface )
 {
@@ -604,7 +650,10 @@ static ULONG WINAPI memory_stream_random_access_Release( IRandomAccessStream *if
     TRACE( "iface %p, ref %lu.\n", iface, ref );
 
     if (!ref)
-        free( impl->buffer );
+    {
+        if (impl->data) memory_stream_data_release( impl->data );
+        free( impl );
+    }
 
     return ref;
 }
@@ -630,76 +679,114 @@ static HRESULT WINAPI memory_stream_random_access_GetTrustLevel( IRandomAccessSt
 static HRESULT WINAPI memory_stream_random_access_get_Size( IRandomAccessStream *iface, UINT64 *value )
 {
     struct memory_stream *impl = impl_from_IRandomAccessStream( iface );
+    struct memory_stream_data *data;
 
     TRACE( "iface %p, value %p.\n", iface, value );
 
-    if (impl->closed)
+    if (!(data = memory_stream_get_data( impl )))
     {
         *value = 0;
         return RO_E_CLOSED;
     }
 
-    *value = impl->size;
+    AcquireSRWLockShared( &data->lock );
+    *value = data->size;
+    ReleaseSRWLockShared( &data->lock );
+    memory_stream_data_release( data );
     return S_OK;
 }
 
 static HRESULT WINAPI memory_stream_random_access_put_Size( IRandomAccessStream *iface, UINT64 value )
 {
     struct memory_stream *impl = impl_from_IRandomAccessStream( iface );
+    struct memory_stream_data *data;
     HRESULT hr;
 
     TRACE( "iface %p, value %I64u.\n", iface, value );
 
-    if (impl->closed)
+    if (!(data = memory_stream_get_data( impl )))
         return RO_E_CLOSED;
 
-    /* Native truncates the size to 32 bits, which is not replicated here if size_t is 64 bits. */
-    if (FAILED(hr = memory_stream_require_capacity( impl, value )))
-        return hr;
+    if (value > ~(size_t)0)
+    {
+        memory_stream_data_release( data );
+        return HRESULT_FROM_WIN32( ERROR_DISK_FULL );
+    }
 
-    impl->size = value;
-    return S_OK;
+    /* Native truncates the size to 32 bits, which is not replicated here if size_t is 64 bits. */
+    AcquireSRWLockExclusive( &data->lock );
+    if (SUCCEEDED(hr = memory_stream_require_capacity( data, (size_t)value )))
+        data->size = (size_t)value;
+    ReleaseSRWLockExclusive( &data->lock );
+    memory_stream_data_release( data );
+    return hr;
+}
+
+static HRESULT memory_stream_at( struct memory_stream *impl, UINT64 position, struct memory_stream **out )
+{
+    struct memory_stream_data *data;
+    HRESULT hr;
+
+    *out = NULL;
+    if (!(data = memory_stream_get_data( impl ))) return RO_E_CLOSED;
+    if (FAILED(hr = memory_stream_create_at( data, position, out ))) memory_stream_data_release( data );
+    return hr;
 }
 
 static HRESULT WINAPI memory_stream_random_access_GetInputStreamAt( IRandomAccessStream *iface, UINT64 position,
         IInputStream **stream )
 {
-    FIXME( "iface %p, position %I64u, stream %p stub!\n", iface, position, stream );
+    struct memory_stream *impl = impl_from_IRandomAccessStream( iface ), *other;
+    HRESULT hr;
 
+    TRACE( "iface %p, position %I64u, stream %p.\n", iface, position, stream );
+
+    if (!stream) return E_POINTER;
     *stream = NULL;
-    return E_NOTIMPL;
+    if (SUCCEEDED(hr = memory_stream_at( impl, position, &other ))) *stream = &other->IInputStream_iface;
+    return hr;
 }
 
 static HRESULT WINAPI memory_stream_random_access_GetOutputStreamAt( IRandomAccessStream *iface, UINT64 position,
         IOutputStream **stream )
 {
-    FIXME( "iface %p, position %I64u, stream %p stub!\n", iface, position, stream );
+    struct memory_stream *impl = impl_from_IRandomAccessStream( iface ), *other;
+    HRESULT hr;
 
+    TRACE( "iface %p, position %I64u, stream %p.\n", iface, position, stream );
+
+    if (!stream) return E_POINTER;
     *stream = NULL;
-    return E_NOTIMPL;
+    if (SUCCEEDED(hr = memory_stream_at( impl, position, &other ))) *stream = &other->IOutputStream_iface;
+    return hr;
 }
 
 static HRESULT WINAPI memory_stream_random_access_get_Position( IRandomAccessStream *iface, UINT64 *value )
 {
     struct memory_stream *impl = impl_from_IRandomAccessStream( iface );
+    HRESULT hr;
 
     TRACE( "iface %p, value %p.\n", iface, value );
 
+    AcquireSRWLockShared( &impl->lock );
     *value = impl->pos;
-    return impl->closed ? RO_E_CLOSED : S_OK;
+    hr = impl->data ? S_OK : RO_E_CLOSED;
+    ReleaseSRWLockShared( &impl->lock );
+    return hr;
 }
 
 static HRESULT WINAPI memory_stream_random_access_Seek( IRandomAccessStream *iface, UINT64 position )
 {
     struct memory_stream *impl = impl_from_IRandomAccessStream( iface );
+    HRESULT hr = S_OK;
 
     TRACE( "iface %p, position %I64u.\n", iface, position );
 
-    if (impl->closed)
-        return RO_E_CLOSED;
-
-    impl->pos = position;
-    return S_OK;
+    AcquireSRWLockExclusive( &impl->lock );
+    if (impl->data) impl->pos = position;
+    else hr = RO_E_CLOSED;
+    ReleaseSRWLockExclusive( &impl->lock );
+    return hr;
 }
 
 static HRESULT WINAPI memory_stream_random_access_CloneStream( IRandomAccessStream *iface, IRandomAccessStream **stream )
@@ -753,10 +840,15 @@ DEFINE_IINSPECTABLE( memory_stream_closable, IClosable, struct memory_stream, IR
 static HRESULT WINAPI memory_stream_closable_Close( IClosable *iface )
 {
     struct memory_stream *impl = CONTAINING_RECORD( iface, struct memory_stream, IClosable_iface );
+    struct memory_stream_data *data;
 
     TRACE( "iface %p.\n", iface );
 
-    impl->closed = TRUE;
+    AcquireSRWLockExclusive( &impl->lock );
+    data = impl->data;
+    impl->data = NULL;
+    ReleaseSRWLockExclusive( &impl->lock );
+    if (data) memory_stream_data_release( data );
     return S_OK;
 }
 
@@ -838,6 +930,7 @@ static HRESULT memory_stream_input_async( IUnknown *invoker, IUnknown *param, PR
 {
     struct memory_stream *impl = impl_from_IInputStream( (IInputStream *)invoker );
     struct read_async_params *params = read_async_params_from_IUnknown( param );
+    struct memory_stream_data *data;
     UINT32 capacity;
     HRESULT hr;
 
@@ -849,7 +942,11 @@ static HRESULT memory_stream_input_async( IUnknown *invoker, IUnknown *param, PR
     if (capacity < params->count)
         return E_INVALIDARG;
 
-    memory_stream_read( impl, params->buffer, params->count );
+    if (!(data = memory_stream_get_data( impl )))
+        return RO_E_CLOSED;
+
+    memory_stream_read( impl, data, params->buffer, params->count );
+    memory_stream_data_release( data );
     result->vt = VT_UNKNOWN;
     IBuffer_AddRef( params->buffer );
     result->punkVal = (IUnknown *)params->buffer;
@@ -870,7 +967,7 @@ static HRESULT WINAPI memory_stream_input_ReadAsync( IInputStream *iface, IBuffe
     if (!buffer)
         return E_POINTER;
 
-    if (impl->closed)
+    if (memory_stream_is_closed( impl ))
         return RO_E_CLOSED;
 
     if (!(params = read_async_params_alloc()))
@@ -947,9 +1044,10 @@ static HRESULT WINAPI memory_stream_output_GetTrustLevel( IOutputStream *iface, 
 static HRESULT memory_stream_output_async( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async )
 {
     struct memory_stream *impl = impl_from_IOutputStream( (IOutputStream *)invoker );
+    struct memory_stream_data *stream_data;
     IBuffer *buffer = (IBuffer *)param;
     IBufferByteAccess *access;
-    size_t capacity;
+    UINT64 capacity;
     UINT32 length;
     HRESULT hr;
     BYTE *data;
@@ -961,20 +1059,30 @@ static HRESULT memory_stream_output_async( IUnknown *invoker, IUnknown *param, P
     if (!length)
         return S_OK;
 
-    capacity = impl->pos + length;
-    if (capacity < impl->pos || capacity < length)
-        return HRESULT_FROM_WIN32( ERROR_DISK_FULL );
-
-    if (FAILED(hr = memory_stream_require_capacity( impl, capacity )))
-        return hr;
+    if (!(stream_data = memory_stream_get_data( impl )))
+        return RO_E_CLOSED;
 
     IBuffer_QueryInterface( buffer, &IID_IBufferByteAccess, (void **)&access );
     IBufferByteAccess_Buffer( access, &data );
     IBufferByteAccess_Release( access );
 
-    memcpy( &impl->buffer[impl->pos], data, length );
-    impl->pos += length;
-    impl->size = max( impl->size, impl->pos );
+    AcquireSRWLockExclusive( &stream_data->lock );
+    AcquireSRWLockExclusive( &impl->lock );
+    capacity = impl->pos + length;
+    if (capacity < impl->pos || capacity > ~(size_t)0)
+        hr = HRESULT_FROM_WIN32( ERROR_DISK_FULL );
+    else if (SUCCEEDED(hr = memory_stream_require_capacity( stream_data, (size_t)capacity )))
+    {
+        memcpy( &stream_data->buffer[impl->pos], data, length );
+        impl->pos = capacity;
+        stream_data->size = max( stream_data->size, (size_t)capacity );
+    }
+    ReleaseSRWLockExclusive( &impl->lock );
+    ReleaseSRWLockExclusive( &stream_data->lock );
+    memory_stream_data_release( stream_data );
+
+    if (FAILED(hr))
+        return hr;
 
     result->vt = VT_UI4;
     result->ulVal = length;
@@ -994,7 +1102,7 @@ static HRESULT WINAPI memory_stream_output_WriteAsync( IOutputStream *iface, IBu
     if (!buffer)
         return E_POINTER;
 
-    if (impl->closed)
+    if (memory_stream_is_closed( impl ))
         return RO_E_CLOSED;
 
     return async_operation_uint32_uint32_create( (IUnknown *)iface, (IUnknown *)buffer, memory_stream_output_async, operation );
@@ -1017,7 +1125,7 @@ static HRESULT WINAPI memory_stream_output_FlushAsync( IOutputStream *iface, IAs
     if (!operation) return E_POINTER;
     *operation = NULL;
 
-    if (impl->closed)
+    if (memory_stream_is_closed( impl ))
         return RO_E_CLOSED;
 
     return async_operation_boolean_create( (IUnknown *)iface, NULL, memory_stream_output_flush, operation );
@@ -1038,11 +1146,10 @@ static const struct IOutputStreamVtbl memory_stream_output_vtbl =
     memory_stream_output_FlushAsync,
 };
 
-static HRESULT memory_stream_create( IRandomAccessStream **out )
+static HRESULT memory_stream_create_at( struct memory_stream_data *data, UINT64 position,
+                                        struct memory_stream **out )
 {
     struct memory_stream *impl;
-
-    TRACE( "out %p.\n", out );
 
     if (!(impl = calloc( 1, sizeof(*impl) )))
     {
@@ -1051,10 +1158,39 @@ static HRESULT memory_stream_create( IRandomAccessStream **out )
     }
 
     impl->ref = 1;
+    InitializeSRWLock( &impl->lock );
+    impl->data = data;
+    impl->pos = position;
     impl->IRandomAccessStream_iface.lpVtbl = &memory_stream_random_access_vtbl;
     impl->IInputStream_iface.lpVtbl = &memory_stream_input_vtbl;
     impl->IOutputStream_iface.lpVtbl = &memory_stream_output_vtbl;
     impl->IClosable_iface.lpVtbl = &memory_stream_closable_vtbl;
+
+    *out = impl;
+    return S_OK;
+}
+
+static HRESULT memory_stream_create( IRandomAccessStream **out )
+{
+    struct memory_stream_data *data;
+    struct memory_stream *impl;
+    HRESULT hr;
+
+    TRACE( "out %p.\n", out );
+
+    *out = NULL;
+
+    if (!(data = calloc( 1, sizeof(*data) )))
+        return E_OUTOFMEMORY;
+
+    data->ref = 1;
+    InitializeSRWLock( &data->lock );
+
+    if (FAILED(hr = memory_stream_create_at( data, 0, &impl )))
+    {
+        memory_stream_data_release( data );
+        return hr;
+    }
 
     *out = &impl->IRandomAccessStream_iface;
     return S_OK;
