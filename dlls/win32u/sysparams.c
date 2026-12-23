@@ -2402,10 +2402,18 @@ static BOOL is_monitor_primary( struct monitor *monitor )
     return !!(source->state_flags & DISPLAY_DEVICE_PRIMARY_DEVICE);
 }
 
+/* a source can be attached without a mode (set_default_screen): nothing to scale then */
+static BOOL source_has_size( const struct source *source )
+{
+    return source->physical.dmPelsWidth && source->physical.dmPelsHeight &&
+           source->current.dmPelsWidth && source->current.dmPelsHeight;
+}
+
 /* display_lock must be held */
 static void source_virt_to_raw_ratio( struct source *source, UINT *num, UINT *den )
 {
     *num = *den = 1;
+    if (!source_has_size( source )) return;
 
     if (source->physical.dmPelsWidth * source->current.dmPelsHeight <=
         source->physical.dmPelsHeight * source->current.dmPelsWidth)
@@ -2428,7 +2436,7 @@ static UINT monitor_get_dpi( struct monitor *monitor, struct ratio *scale_x, str
     UINT dpi;
 
     if (!source || !(dpi = source->dpi)) dpi = system_dpi;
-    if (source && (source->state_flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP))
+    if (source && (source->state_flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) && source_has_size( source ))
     {
         x.num = source->physical.dmPelsWidth;
         x.den = source->current.dmPelsWidth;
@@ -2747,6 +2755,44 @@ static struct monitor *find_monitor_from_path( const char *path )
     return NULL;
 }
 
+/* There is always a screen on Windows. What is stored of the last display can have none: all monitors of the host were off or
+ * unplugged, and a program without a display driver reads what is left of that. Then the primary source, or else the first
+ * attached one, gets its physical mode, or the size of the virtual monitor of services. */
+static void set_default_screen(void)
+{
+    struct source *source, *chosen = NULL;
+    struct monitor *monitor;
+    DEVMODEW *mode;
+
+    LIST_FOR_EACH_ENTRY( monitor, &monitors, struct monitor, entry )
+    {
+        if (!(source = monitor->source) || !(source->state_flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)) continue;
+        if (source->current.dmPelsWidth && source->current.dmPelsHeight) return;
+        if (!chosen || (source->state_flags & ~chosen->state_flags & DISPLAY_DEVICE_PRIMARY_DEVICE)) chosen = source;
+    }
+    if (!chosen) return;
+
+    LIST_FOR_EACH_ENTRY( source, &sources, struct source, entry ) source->state_flags &= ~DISPLAY_DEVICE_PRIMARY_DEVICE;
+    chosen->state_flags |= DISPLAY_DEVICE_PRIMARY_DEVICE;
+
+    mode = &chosen->physical;
+    if (!mode->dmPelsWidth || !mode->dmPelsHeight)
+    {
+        mode->dmPelsWidth = virtual_monitor.rc_work.right;
+        mode->dmPelsHeight = virtual_monitor.rc_work.bottom;
+        mode->dmDisplayOrientation = DMDO_DEFAULT;
+    }
+    if (!mode->dmBitsPerPel) mode->dmBitsPerPel = 32;
+    mode->dmSize = sizeof(*mode);
+    mode->dmFields |= DM_POSITION | DM_DISPLAYORIENTATION | DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT;
+    mode->dmPosition.x = mode->dmPosition.y = 0;
+    chosen->current = *mode;
+
+    LIST_FOR_EACH_ENTRY( monitor, &monitors, struct monitor, entry )
+        if (monitor->source == chosen) SetRect( &monitor->rc_work, 0, 0, mode->dmPelsWidth, mode->dmPelsHeight );
+    WARN( "no monitor has a size, using %ux%u\n", (UINT)mode->dmPelsWidth, (UINT)mode->dmPelsHeight );
+}
+
 static BOOL update_display_cache_from_registry( UINT64 serial )
 {
     char path[MAX_PATH];
@@ -2832,6 +2878,7 @@ static BOOL update_display_cache_from_registry( UINT64 serial )
     if ((ret = !list_empty( &sources ) && !list_empty( &monitors )))
         last_query_display_time = key.LastWriteTime.QuadPart;
 
+    set_default_screen();
     set_winstation_monitors( FALSE );
     release_display_device_init_mutex( mutex );
     return ret;
@@ -2946,7 +2993,8 @@ static void update_virtual_source_mode( struct device_manager_ctx *ctx )
 
     if (host.cx && host.cy)
     {
-        if (ctx->host_monitors || (last.cx && memcmp( &last, &host, sizeof(host) )))
+        /* no last one: a mode that is stored is from before the host had a size, with its only monitor off */
+        if (ctx->host_monitors || memcmp( &last, &host, sizeof(host) ))
         {
             reg_delete_value( hkey, currentW );
             reg_delete_value( hkey, registryW );
@@ -6553,6 +6601,40 @@ void sysparams_init(void)
         if (strstr( app_compat_flags, "DPIUNAWARE" )) NtUserSetProcessDpiAwarenessContext( NTUSER_DPI_UNAWARE, 0 );
     }
     free( app_compat_flags );
+}
+
+void get_font_smoothing( BOOL *enabled, DWORD *type, DWORD *orientation )
+{
+    UINT smoothing = 2;
+
+    if (volatile_base_key)
+    {
+        get_uint_entry( &entry_FONTSMOOTHING, 0, &smoothing, 0 );
+        get_dword_entry( &entry_FONTSMOOTHINGTYPE, 0, type, 0 );
+        get_dword_entry( &entry_FONTSMOOTHINGORIENTATION, 0, orientation, 0 );
+    }
+    else
+    {
+        *type = entry_FONTSMOOTHINGTYPE.dword.val;
+        *orientation = entry_FONTSMOOTHINGORIENTATION.dword.val;
+    }
+    *enabled = (smoothing != 0);
+}
+
+void invalidate_font_smoothing( UINT action )
+{
+    switch (action)
+    {
+    case SPI_SETFONTSMOOTHING:
+        entry_FONTSMOOTHING.hdr.loaded = FALSE;
+        break;
+    case SPI_SETFONTSMOOTHINGTYPE:
+        entry_FONTSMOOTHINGTYPE.hdr.loaded = FALSE;
+        break;
+    case SPI_SETFONTSMOOTHINGORIENTATION:
+        entry_FONTSMOOTHINGORIENTATION.hdr.loaded = FALSE;
+        break;
+    }
 }
 
 static BOOL update_desktop_wallpaper(void)

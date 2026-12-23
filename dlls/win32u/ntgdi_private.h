@@ -256,13 +256,22 @@ struct bitmap_font_size
     int  internal_leading;
 };
 
+enum glyph_metrics_mode
+{
+    GM_MODE_DEFAULT,
+    GM_MODE_MONO,
+    GM_MODE_LCD,
+    GM_MODE_LCD_V,
+    GM_MODE_COUNT
+};
+
 struct gdi_font
 {
     struct list            entry;
     struct list            unused_entry;
     DWORD                  refcount;
-    DWORD                  gm_size;
-    struct glyph_metrics **gm;
+    DWORD                  gm_size[GM_MODE_COUNT];
+    struct glyph_metrics **gm[GM_MODE_COUNT];
     OUTLINETEXTMETRICW     otm;
     KERNINGPAIR           *kern_pairs;
     int                    kern_count;
@@ -285,7 +294,6 @@ struct gdi_font
     SHORT                  yMin;
     UINT                   ntmFlags;
     UINT                   ntmAvgWidth;
-    UINT                   aa_flags;
     ULONG                  ttc_item_offset;    /* 0 if font is not a part of TrueType collection */
     UINT                   can_use_bitmap : 1;
     UINT                   fake_italic : 1;
@@ -318,7 +326,8 @@ struct gdi_font
 #define ADDFONT_ADD_RESOURCE  0x08  /* added through AddFontResource */
 #define ADDFONT_VERTICAL_FONT 0x10
 #define ADDFONT_EXTERNAL_FOUND 0x20
-#define ADDFONT_AA_FLAGS(flags) ((flags) << 16)
+
+#define WINE_GGO_METRICS_ONLY 0x200
 
 struct font_backend_funcs
 {
@@ -330,6 +339,7 @@ struct font_backend_funcs
     BOOL  (*load_font)( struct gdi_font *gdi_font );
     UINT  (*get_font_data)( struct gdi_font *gdi_font, UINT table, UINT offset, void *buf, UINT count );
     UINT  (*get_aa_flags)( struct gdi_font *font, UINT aa_flags, BOOL antialias_fakes );
+    UINT  (*get_subpixel_order)(void);
     BOOL  (*get_glyph_index)( struct gdi_font *gdi_font, UINT *glyph, BOOL use_encoding );
     UINT  (*get_default_glyph)( struct gdi_font *gdi_font );
     UINT  (*get_glyph_outline)( struct gdi_font *font, UINT glyph, UINT format,

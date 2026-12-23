@@ -8007,6 +8007,346 @@ static void test_add_font_path(void)
     SetCurrentDirectoryW( cwd );
 }
 
+static int measure_drawn_ink_width(HDC hdc, DWORD *bits, int width, int height, const char *str, int len)
+{
+    int x, y, min_x = width, max_x = -1;
+    RECT rc;
+    BOOL ret;
+
+    memset(bits, 0xff, width * height * sizeof(*bits));
+    SetTextColor(hdc, RGB(0, 0, 0));
+    SetBkMode(hdc, TRANSPARENT);
+    SetRect(&rc, 8, 4, width, height);
+    ret = ExtTextOutA(hdc, rc.left, rc.top, 0, NULL, str, len, NULL);
+    ok(ret, "ExtTextOutA failed\n");
+
+    for (y = 0; y < height; y++)
+    {
+        const DWORD *row = bits + y * width;
+        for (x = 0; x < width; x++)
+        {
+            if ((row[x] & 0x00ffffff) != 0x00ffffff)
+            {
+                if (x < min_x) min_x = x;
+                if (x > max_x) max_x = x;
+            }
+        }
+    }
+    return max_x >= min_x ? max_x - min_x + 1 : 0;
+}
+
+static void test_text_width_matches_drawn(void)
+{
+    static const int heights[] = { -11, -12, -20 };
+    static const DWORD qualities[] = { DEFAULT_QUALITY, NONANTIALIASED_QUALITY, CLEARTYPE_QUALITY };
+    static const char letters[] = "abcdn";
+    static const int dib_width = 256, dib_height = 48;
+    BITMAPINFO bmi;
+    DWORD *bits = NULL;
+    HBITMAP hbmp, old_hbmp;
+    HDC hdc;
+    unsigned int hi, qi, li;
+
+    if (!is_truetype_font_installed("Tahoma"))
+    {
+        skip("Tahoma is not installed\n");
+        return;
+    }
+
+    hdc = CreateCompatibleDC(0);
+    ok(hdc != NULL, "CreateCompatibleDC failed\n");
+
+    memset(&bmi, 0, sizeof(bmi));
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = dib_width;
+    bmi.bmiHeader.biHeight = -dib_height;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    hbmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+    ok(hbmp != NULL && bits != NULL, "CreateDIBSection failed\n");
+    old_hbmp = SelectObject(hdc, hbmp);
+
+    for (hi = 0; hi < ARRAY_SIZE(heights); hi++)
+    {
+        for (qi = 0; qi < ARRAY_SIZE(qualities); qi++)
+        {
+            LOGFONTA lf;
+            HFONT hfont, old_hfont;
+            char face[LF_FACESIZE];
+
+            memset(&lf, 0, sizeof(lf));
+            lf.lfHeight = heights[hi];
+            lf.lfQuality = qualities[qi];
+            lf.lfCharSet = ANSI_CHARSET;
+            strcpy(lf.lfFaceName, "Tahoma");
+
+            hfont = CreateFontIndirectA(&lf);
+            ok(hfont != NULL, "CreateFontIndirectA failed\n");
+            old_hfont = SelectObject(hdc, hfont);
+
+            face[0] = 0;
+            GetTextFaceA(hdc, sizeof(face), face);
+            if (lstrcmpiA(face, "Tahoma") != 0)
+            {
+                skip("expected Tahoma, got %s\n", face);
+                SelectObject(hdc, old_hfont);
+                DeleteObject(hfont);
+                continue;
+            }
+
+            for (li = 0; li < sizeof(letters) - 1; li++)
+            {
+                char run[11];
+                SIZE sz1, sz10;
+                int ink1, ink10, char_w = 0;
+                BOOL ret;
+
+                memset(run, letters[li], 10);
+                run[10] = 0;
+
+                ret = GetTextExtentPoint32A(hdc, run, 1, &sz1);
+                ok(ret, "GetTextExtentPoint32A failed\n");
+                ret = GetTextExtentPoint32A(hdc, run, 10, &sz10);
+                ok(ret, "GetTextExtentPoint32A failed\n");
+                ret = GetCharWidth32A(hdc, (unsigned char)letters[li], (unsigned char)letters[li], &char_w);
+                ok(ret, "GetCharWidth32A failed\n");
+                ok(sz1.cx == char_w && sz10.cx == char_w * 10,
+                   "height %d quality %lu '%c': extent %ld/%ld != char width %d\n",
+                   heights[hi], qualities[qi], letters[li], sz1.cx, sz10.cx, char_w);
+
+                ink1 = measure_drawn_ink_width(hdc, bits, dib_width, dib_height, run, 1);
+                ink10 = measure_drawn_ink_width(hdc, bits, dib_width, dib_height, run, 10);
+                ok(ink1 > 0 && ink10 > ink1,
+                   "height %d quality %lu '%c': unexpected ink widths %d/%d\n",
+                   heights[hi], qualities[qi], letters[li], ink1, ink10);
+                ok(ink10 - ink1 == sz10.cx - sz1.cx,
+                   "height %d quality %lu '%c': drawn advance %d != measured advance %ld\n",
+                   heights[hi], qualities[qi], letters[li], ink10 - ink1, sz10.cx - sz1.cx);
+            }
+
+            SelectObject(hdc, old_hfont);
+            DeleteObject(hfont);
+        }
+    }
+
+    SelectObject(hdc, old_hbmp);
+    DeleteObject(hbmp);
+    DeleteDC(hdc);
+}
+
+static BOOL count_text_pixels(HDC hdc, DWORD *bits, int width, int height, DWORD quality,
+                              int *gray_count, int *color_count)
+{
+    static const char sample[] = "Abcde";
+    LOGFONTA lf;
+    HFONT hfont, old_hfont;
+    char face[LF_FACESIZE];
+    int i, total = width * height;
+
+    *gray_count = 0;
+    *color_count = 0;
+
+    memset(&lf, 0, sizeof(lf));
+    lf.lfHeight = -20;
+    lf.lfQuality = quality;
+    lf.lfCharSet = ANSI_CHARSET;
+    strcpy(lf.lfFaceName, "Tahoma");
+
+    hfont = CreateFontIndirectA(&lf);
+    ok(hfont != NULL, "CreateFontIndirectA failed\n");
+    if (!hfont) return FALSE;
+
+    old_hfont = SelectObject(hdc, hfont);
+    face[0] = 0;
+    GetTextFaceA(hdc, sizeof(face), face);
+    if (lstrcmpiA(face, "Tahoma") != 0)
+    {
+        skip("expected Tahoma, got %s\n", face);
+        SelectObject(hdc, old_hfont);
+        DeleteObject(hfont);
+        return FALSE;
+    }
+
+    for (i = 0; i < total; i++) bits[i] = 0x00ffffff;
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, RGB(0, 0, 0));
+    SetTextAlign(hdc, TA_LEFT | TA_TOP);
+    TextOutA(hdc, 4, 4, sample, sizeof(sample) - 1);
+    GdiFlush();
+
+    for (i = 0; i < total; i++)
+    {
+        DWORD px = bits[i] & 0x00ffffff;
+        BYTE r = (px >> 16) & 0xff;
+        BYTE g = (px >> 8) & 0xff;
+        BYTE b = px & 0xff;
+
+        if (px == 0x00ffffff || px == 0x00000000) continue;
+        if (r == g && g == b) (*gray_count)++;
+        else (*color_count)++;
+    }
+
+    SelectObject(hdc, old_hfont);
+    DeleteObject(hfont);
+    return TRUE;
+}
+
+static void test_font_smoothing(void)
+{
+    enum expect_mode { EXPECT_MONO, EXPECT_GRAY, EXPECT_COLOR };
+    static const struct
+    {
+        DWORD quality;
+        const char *name;
+    } qualities[] =
+    {
+        { DEFAULT_QUALITY,             "DEFAULT_QUALITY" },
+        { DRAFT_QUALITY,               "DRAFT_QUALITY" },
+        { PROOF_QUALITY,               "PROOF_QUALITY" },
+        { NONANTIALIASED_QUALITY,      "NONANTIALIASED_QUALITY" },
+        { ANTIALIASED_QUALITY,         "ANTIALIASED_QUALITY" },
+        { CLEARTYPE_QUALITY,           "CLEARTYPE_QUALITY" },
+        { CLEARTYPE_NATURAL_QUALITY,   "CLEARTYPE_NATURAL_QUALITY" },
+    };
+    static const struct
+    {
+        BOOL enabled;
+        DWORD type;
+        const char *name;
+        enum expect_mode default_expect;
+    } modes[] =
+    {
+        { FALSE, FE_FONTSMOOTHINGSTANDARD,  "off",      EXPECT_MONO },
+        { TRUE,  FE_FONTSMOOTHINGSTANDARD,  "on/type1", EXPECT_GRAY },
+        { TRUE,  FE_FONTSMOOTHINGCLEARTYPE, "on/type2", EXPECT_COLOR },
+    };
+    static const int dib_width = 256, dib_height = 48;
+    BOOL old_smooth = FALSE, changed = FALSE;
+    DWORD old_type = 0, old_orient = 0;
+    BITMAPINFO bmi;
+    DWORD *bits = NULL;
+    HBITMAP hbmp, old_hbmp;
+    HDC hdc;
+    int gray, color;
+    unsigned int mi, qi;
+
+    if (!is_truetype_font_installed("Tahoma"))
+    {
+        skip("Tahoma is not installed\n");
+        return;
+    }
+
+    if (!SystemParametersInfoA(SPI_GETFONTSMOOTHING, 0, &old_smooth, 0) ||
+        !SystemParametersInfoA(SPI_GETFONTSMOOTHINGTYPE, 0, &old_type, 0) ||
+        !SystemParametersInfoA(SPI_GETFONTSMOOTHINGORIENTATION, 0, &old_orient, 0))
+    {
+        skip("failed to query font smoothing settings\n");
+        return;
+    }
+
+    hdc = CreateCompatibleDC(0);
+    ok(hdc != NULL, "CreateCompatibleDC failed\n");
+
+    memset(&bmi, 0, sizeof(bmi));
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = dib_width;
+    bmi.bmiHeader.biHeight = -dib_height;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    hbmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+    ok(hbmp != NULL && bits != NULL, "CreateDIBSection failed\n");
+    old_hbmp = SelectObject(hdc, hbmp);
+
+    /* Probe whether subpixel rendering is available before asserting coloured pixels. */
+    if (!count_text_pixels(hdc, bits, dib_width, dib_height, CLEARTYPE_QUALITY, &gray, &color))
+        goto done;
+    if (!color)
+    {
+        skip("subpixel rendering is not available\n");
+        goto done;
+    }
+
+    if (!SystemParametersInfoA(SPI_SETFONTSMOOTHINGORIENTATION, 0,
+                               UlongToPtr(FE_FONTSMOOTHINGORIENTATIONRGB), 0))
+    {
+        skip("SPI_SETFONTSMOOTHINGORIENTATION failed\n");
+        goto done;
+    }
+    changed = TRUE;
+
+    for (mi = 0; mi < ARRAY_SIZE(modes); mi++)
+    {
+        BOOL ret;
+
+        ret = SystemParametersInfoA(SPI_SETFONTSMOOTHING, modes[mi].enabled, NULL, 0);
+        ok(ret, "SPI_SETFONTSMOOTHING(%d) failed\n", modes[mi].enabled);
+        ret = SystemParametersInfoA(SPI_SETFONTSMOOTHINGTYPE, 0, UlongToPtr(modes[mi].type), 0);
+        ok(ret, "SPI_SETFONTSMOOTHINGTYPE(%lu) failed\n", modes[mi].type);
+
+        for (qi = 0; qi < ARRAY_SIZE(qualities); qi++)
+        {
+            enum expect_mode expected;
+
+            if (!count_text_pixels(hdc, bits, dib_width, dib_height, qualities[qi].quality, &gray, &color))
+                goto done;
+
+            switch (qualities[qi].quality)
+            {
+            case NONANTIALIASED_QUALITY:
+                expected = EXPECT_MONO;
+                break;
+            case ANTIALIASED_QUALITY:
+                expected = EXPECT_GRAY;
+                break;
+            case CLEARTYPE_QUALITY:
+            case CLEARTYPE_NATURAL_QUALITY:
+                expected = EXPECT_COLOR;
+                break;
+            default:
+                expected = modes[mi].default_expect;
+                break;
+            }
+
+            switch (expected)
+            {
+            case EXPECT_MONO:
+                ok(gray == 0 && color == 0,
+                   "mode %s quality %s: expected mono, got gray=%d color=%d\n",
+                   modes[mi].name, qualities[qi].name, gray, color);
+                break;
+            case EXPECT_GRAY:
+                ok(gray > 0 && color == 0,
+                   "mode %s quality %s: expected gray, got gray=%d color=%d\n",
+                   modes[mi].name, qualities[qi].name, gray, color);
+                break;
+            case EXPECT_COLOR:
+                ok(color > 0,
+                   "mode %s quality %s: expected subpixel color, got gray=%d color=%d\n",
+                   modes[mi].name, qualities[qi].name, gray, color);
+                break;
+            }
+        }
+    }
+
+done:
+    if (changed)
+    {
+        ok(SystemParametersInfoA(SPI_SETFONTSMOOTHING, old_smooth, NULL, 0),
+           "failed to restore SPI_SETFONTSMOOTHING\n");
+        ok(SystemParametersInfoA(SPI_SETFONTSMOOTHINGTYPE, 0, UlongToPtr(old_type), 0),
+           "failed to restore SPI_SETFONTSMOOTHINGTYPE\n");
+        ok(SystemParametersInfoA(SPI_SETFONTSMOOTHINGORIENTATION, 0, UlongToPtr(old_orient), 0),
+           "failed to restore SPI_SETFONTSMOOTHINGORIENTATION\n");
+    }
+    SelectObject(hdc, old_hbmp);
+    DeleteObject(hbmp);
+    DeleteDC(hdc);
+}
+
 START_TEST(font)
 {
     static const char *test_names[] =
@@ -8088,6 +8428,8 @@ START_TEST(font)
     test_max_height();
     test_vertical_order();
     test_GetCharWidth32();
+    test_text_width_matches_drawn();
+    test_font_smoothing();
     test_fake_bold_font();
     test_bitmap_font_glyph_index();
     test_GetCharWidthI();
