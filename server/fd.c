@@ -1207,6 +1207,9 @@ static int inode_has_pending_close( struct inode *inode, const char *path )
 /* add fd to the inode list of file descriptors to close */
 static void inode_add_closed_fd( struct inode *inode, struct closed_fd *fd )
 {
+    /* a file without a name (its path is too long, or it was removed right after the open) cannot be removed by one */
+    if (!fd->unix_name) fd->disp_flags &= ~FILE_DISPOSITION_DELETE;
+
     if (!list_empty( &inode->locks ))
     {
         list_add_head( &inode->closed, &fd->entry );
