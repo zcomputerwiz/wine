@@ -66,6 +66,8 @@ extern void window_surface_set_layered( struct window_surface *surface, COLORREF
 /* defwnd.c */
 extern BOOL adjust_window_rect( RECT *rect, DWORD style, BOOL menu, DWORD ex_style, UINT dpi );
 extern BOOL has_modern_frames(void);
+extern BOOL has_wide_captions(void);
+extern BOOL is_pre_vista_program(void);
 extern LRESULT default_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam,
                                     BOOL ansi );
 extern LRESULT desktop_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, BOOL ansi );

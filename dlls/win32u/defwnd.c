@@ -264,7 +264,7 @@ BOOL adjust_window_rect( RECT *rect, DWORD style, BOOL menu, DWORD ex_style, UIN
         adjust = 2; /* outer */
 
     /* The resize border; Windows 10 and 11 give it to every window with a caption */
-    if ((style & WS_THICKFRAME) || ((style & WS_CAPTION) == WS_CAPTION && has_modern_frames()))
+    if ((style & WS_THICKFRAME) || ((style & WS_CAPTION) == WS_CAPTION && has_wide_captions()))
         adjust += ncm.iBorderWidth + ncm.iPaddedBorderWidth;
 
     if ((style & (WS_BORDER|WS_DLGFRAME)) || (ex_style & WS_EX_DLGMODALFRAME))
@@ -1057,7 +1057,7 @@ static LRESULT handle_sys_command( HWND hwnd, WPARAM wparam, LPARAM lparam )
 /* The width of a sizing frame or a dialog frame, without the caption */
 static int get_frame_width( DWORD style, BOOL thick )
 {
-    if (thick || ((style & WS_CAPTION) == WS_CAPTION && has_modern_frames()))
+    if (thick || ((style & WS_CAPTION) == WS_CAPTION && has_wide_captions()))
         return get_system_metrics( SM_CXFRAME ) + get_system_metrics( SM_CXPADDEDBORDER );
     return get_system_metrics( SM_CXDLGFRAME );
 }
@@ -2001,6 +2001,8 @@ static void handle_nc_calc_size( HWND hwnd, WPARAM wparam, RECT *win_rect )
 
 static int dwm_frame_effects = -1;
 
+static int get_dwm_frame_style(void);
+
 static BOOL get_dwm_frame_effects(void)
 {
     if (dwm_frame_effects == -1)
@@ -2016,10 +2018,10 @@ static BOOL get_dwm_frame_effects(void)
             NtClose( hkey );
         }
     }
-    return dwm_frame_effects != 0;
+    return dwm_frame_effects != 0 && get_dwm_frame_style() != 3;
 }
 
-/* DwmFrameStyle: 0 modern, 1 Vista/7 Aero, 2 Windows 8 flat8. */
+/* DwmFrameStyle: 0 modern, 1 Vista/7 Aero, 2 Windows 8 flat8, 3 the theme's own frames (as with DwmFrameEffects off). */
 static int dwm_aero_frames = -1;
 
 static int get_dwm_frame_style(void)
@@ -2033,7 +2035,7 @@ static int get_dwm_frame_style(void)
             char buf[offsetof(KEY_VALUE_PARTIAL_INFORMATION, Data[sizeof(DWORD)])];
             KEY_VALUE_PARTIAL_INFORMATION *info = (void *)buf;
             if (query_reg_ascii_value( hkey, "DwmFrameStyle", info, sizeof(buf) ) && info->Type == REG_DWORD)
-                dwm_aero_frames = *(const DWORD *)info->Data <= 2 ? *(const DWORD *)info->Data : 0;
+                dwm_aero_frames = *(const DWORD *)info->Data <= 3 ? *(const DWORD *)info->Data : 0;
             NtClose( hkey );
         }
     }
@@ -2044,6 +2046,19 @@ static int get_dwm_frame_style(void)
 BOOL has_modern_frames(void)
 {
     return get_dwm_frame_effects() && !get_dwm_frame_style();
+}
+
+/* Windows 10 and 11 tell a program for a Windows before Vista (its subsystem version) of no padding: it is part of the
+ * sizing frame, and a caption alone does not give a window a sizing frame's width, as measured */
+BOOL is_pre_vista_program(void)
+{
+    return NtCurrentTeb()->Peb->ImageSubSystemMajorVersion < 6;
+}
+
+/* every window with a caption has a frame as wide as a sizing frame */
+BOOL has_wide_captions(void)
+{
+    return has_modern_frames() && !is_pre_vista_program();
 }
 
 static BOOL has_glass_frame( HWND hwnd )
@@ -3335,7 +3350,7 @@ LRESULT default_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, 
     case WM_THEMECHANGED:
         dwm_frame_effects = dwm_aero_frames = -1;
         /* the frame follows the new style (uxtheme switches a glass frame between Aero and Windows 10/11) */
-        if (msg == WM_THEMECHANGED && get_dwm_frame_effects())
+        if (msg == WM_THEMECHANGED && (get_dwm_frame_effects() || has_glass_frame( hwnd )))
             NtUserRedrawWindow( hwnd, NULL, 0, RDW_FRAME | RDW_INVALIDATE );
         break;
     }

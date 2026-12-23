@@ -20,8 +20,11 @@
 
 #include <stdarg.h>
 
+#include "ntstatus.h"
+#define WIN32_NO_STATUS
 #include "windef.h"
 #include "winbase.h"
+#include "winternl.h"
 #include "wingdi.h"
 #include "winuser.h"
 #include "winreg.h"
@@ -264,14 +267,14 @@ void uxtheme_reset_dwm_settings(void)
     theme_generation++;
 }
 
-/* DwmFrameStyle: 0 modern, 1 Vista/7 Aero, 2 Windows 8 flat opaque accent. */
+/* DwmFrameStyle: 0 modern, 1 Vista/7 Aero, 2 Windows 8 flat opaque accent, 3 the theme's own frames. */
 static DWORD get_dwm_frame_style(void)
 {
     if (dwm_aero_frames == -1)
     {
         DWORD val = 0, size = sizeof(val);
         if (!RegGetValueW(HKEY_CURRENT_USER, L"Software\\WineExplorer\\Shell", L"DwmFrameStyle",
-                          RRF_RT_REG_DWORD, NULL, &val, &size) && val <= 2)
+                          RRF_RT_REG_DWORD, NULL, &val, &size) && val <= 3)
             dwm_aero_frames = val;
         else dwm_aero_frames = 0;
     }
@@ -315,7 +318,7 @@ static BOOL get_dwm_frame_effects(void)
             RegCloseKey(hkey);
         }
     }
-    return dwm_frame_effects != 0;
+    return dwm_frame_effects != 0 && get_dwm_frame_style() != 3;
 }
 
 static COLORREF get_dwm_accent_color(void)
@@ -546,6 +549,24 @@ static void nc_update_modern_region(HWND hwnd, int width, int height)
     DeleteObject(current);
 }
 
+/* rect in color over what is there, alpha of 255 */
+static void blend_rect(HDC hdc, const RECT *rect, COLORREF color, BYTE alpha)
+{
+    BLENDFUNCTION blend = { AC_SRC_OVER, 0, alpha, 0 };
+    HDC dc = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, 1, 1), old;
+
+    if (dc && bmp)
+    {
+        old = SelectObject(dc, bmp);
+        SetPixelV(dc, 0, 0, color);
+        GdiAlphaBlend(hdc, rect->left, rect->top, rect->right - rect->left, rect->bottom - rect->top, dc, 0, 0, 1, 1, blend);
+        SelectObject(dc, old);
+    }
+    if (bmp) DeleteObject(bmp);
+    if (dc) DeleteDC(dc);
+}
+
 /* glass: the caption and borders keep the backdrop (no background fill) unless the app or the accent colors them;
  * pressed: the button drawn pressed in a full repaint, for glass frames that cannot repaint a single button */
 static BOOL paint_modern_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex_style, UINT flags,
@@ -567,7 +588,7 @@ static BOOL paint_modern_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex
     COLORREF text_attr = DWMWA_COLOR_DEFAULT;
     COLORREF border_attr = DWMWA_COLOR_DEFAULT;
     COLORREF caption_bg, text_color, border_color, button_bg;
-    BOOL clear_caption = FALSE, clear = FALSE;
+    BOOL clear_caption = FALSE, clear = FALSE, clear_border = FALSE;
     RECT rc_win, rc_client;
 
     if ((style & WS_CAPTION) != WS_CAPTION) return FALSE;
@@ -587,6 +608,9 @@ static BOOL paint_modern_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex
     /* as wide as a sizing frame for every captioned window (win32u's adjust_window_rect); maximized it is outside the
      * monitor, and the caption begins below it */
     frame = GetSystemMetricsForDpi(SM_CXFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+    /* but not a window without a sizing frame in a program for a Windows before Vista (win32u's has_wide_captions) */
+    if (!(style & WS_THICKFRAME) && NtCurrentTeb()->Peb->ImageSubSystemMajorVersion < 6)
+        frame = GetSystemMetricsForDpi(SM_CXDLGFRAME, dpi);
     bw = bh = max ? 0 : frame;
     top = max ? frame : 0;
     cap_h = GetSystemMetricsForDpi(tool ? SM_CYSMCAPTION : SM_CYCAPTION, dpi);
@@ -675,6 +699,12 @@ static BOOL paint_modern_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex
         COLORREF accent = get_dwm_accent_color();
         if (accent != CLR_INVALID && active)
             border_color = accent;
+        else if (glass)
+        {
+            /* measured on Windows 11, light and dark, active and inactive: #757575 at 40 % over the shadow */
+            border_color = RGB(0x75, 0x75, 0x75);
+            clear_border = TRUE;
+        }
         else if (dark_mode)
             border_color = active ? RGB(80, 80, 80) : RGB(60, 60, 60);
         else
@@ -749,13 +779,15 @@ static BOOL paint_modern_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex
     if (!clear_caption)
     {
         RECT r_cap = {0, 0, w, top_h};
+        /* within the border, which may be translucent; without one the caption begins at the edge, as on Windows 11 */
+        if (glass && !max) SetRect(&r_cap, bw, border_attr != DWMWA_COLOR_NONE, w - bw, top_h);
         HBRUSH br_cap = CreateSolidBrush(caption_bg);
         FillRect(hdc, &r_cap, br_cap);
         DeleteObject(br_cap);
     }
 
     /* 2. Side and bottom borders (restored only) */
-    if (!max && !clear_caption && (bw > 0 || bh > 0))
+    if (!max && !glass && !clear_caption && (bw > 0 || bh > 0))
     {
         COLORREF frame_bg = dark_mode ? RGB(32, 32, 32) : RGB(243, 243, 243);
         HBRUSH br_frame = CreateSolidBrush(frame_bg);
@@ -782,14 +814,16 @@ static BOOL paint_modern_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex
         RECT r_edge;
         if (glass)
         {
-            SetRect(&r_edge, bw - 1, 0, w - bw + 1, 1);
-            FillRect(hdc, &r_edge, br_border);
-            SetRect(&r_edge, bw - 1, 0, bw, h - bh + 1);
-            FillRect(hdc, &r_edge, br_border);
-            SetRect(&r_edge, w - bw, 0, w - bw + 1, h - bh + 1);
-            FillRect(hdc, &r_edge, br_border);
-            SetRect(&r_edge, bw - 1, h - bh, w - bw + 1, h - bh + 1);
-            FillRect(hdc, &r_edge, br_border);
+            RECT edges[4];
+            SetRect(&edges[0], bw - 1, 0, w - bw + 1, 1);
+            SetRect(&edges[1], bw - 1, 1, bw, h - bh);
+            SetRect(&edges[2], w - bw, 1, w - bw + 1, h - bh);
+            SetRect(&edges[3], bw - 1, h - bh, w - bw + 1, h - bh + 1);
+            for (i = 0; i < 4; i++)
+            {
+                if (clear_border) blend_rect(hdc, &edges[i], border_color, 102);
+                else FillRect(hdc, &edges[i], br_border);
+            }
         }
         else
         {
@@ -1196,6 +1230,21 @@ done:
     return ret;
 }
 
+/* dwmapi marks a glass frame again for the current style, or drops one uxtheme asked for */
+static void refresh_glass_frame(HWND hwnd)
+{
+    static void (WINAPI *refresh)(HWND);
+    static BOOL loaded;
+
+    if (!loaded)
+    {
+        HMODULE dwmapi = LoadLibraryW(L"dwmapi.dll");   /* kept loaded: the pointer is cached */
+        if (dwmapi) refresh = (void *)GetProcAddress(dwmapi, "WexDwmpRefreshFrame");
+        loaded = TRUE;
+    }
+    if (refresh) refresh(hwnd);
+}
+
 static BOOL draw_modern_nc_frame(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex_style, UINT flags)
 {
     if (GetPropW(hwnd, L"__wine_dwm_frame") && (style & WS_CAPTION) == WS_CAPTION && !(style & WS_MINIMIZE) &&
@@ -1206,11 +1255,17 @@ static BOOL draw_modern_nc_frame(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWO
 
 BOOL WINAPI UXTHEME_NonClientFrameDraw(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex_style, UINT flags)
 {
+    /* win32u reads the settings again after each theme change, also where no window of ours heard of it */
+    if (!(flags & NCFRAME_DWM_FRAME_EFFECTS) != !get_dwm_frame_effects()) uxtheme_reset_dwm_settings();
+    if (!(flags & NCFRAME_DWM_FRAME_EFFECTS) && !get_dwm_frame_effects() && GetPropW(hwnd, L"__wine_dwm_frame"))
+    {
+        /* the new theme has frames of its own */
+        refresh_glass_frame(hwnd);
+        RemovePropW(hwnd, L"__wine_nc_buttons");
+    }
     if ((flags & NCFRAME_DWM_FRAME_EFFECTS) || get_dwm_frame_effects())
     {
         RECT window, client;
-        static void (WINAPI *refresh)(HWND);
-        static BOOL loaded;
         DWORD frame_style = get_dwm_frame_style();
         DWORD expected_frame = frame_style == 1 ? 2 : frame_style == 2 ? 3 : 1;
         HANDLE frame = GetPropW(hwnd, L"__wine_dwm_frame"), seen = GetPropW(hwnd, L"__wine_dwm_theme_gen");
@@ -1218,15 +1273,7 @@ BOOL WINAPI UXTHEME_NonClientFrameDraw(HWND hwnd, HDC hdc, RECT rect, DWORD styl
         /* the theme changed while the window lived (another frame style or colorization): dwmapi marks the glass
          * again, or drops Aero glass uxtheme asked for */
         if (frame && (frame != (HANDLE)(ULONG_PTR)expected_frame || (seen && seen != ULongToHandle(theme_generation))))
-        {
-            if (!loaded)
-            {
-                HMODULE dwmapi = LoadLibraryW(L"dwmapi.dll");   /* kept loaded: the pointer is cached */
-                if (dwmapi) refresh = (void *)GetProcAddress(dwmapi, "WexDwmpRefreshFrame");
-                loaded = TRUE;
-            }
-            if (refresh) refresh(hwnd);
-        }
+            refresh_glass_frame(hwnd);
         SetPropW(hwnd, L"__wine_dwm_theme_gen", ULongToHandle(theme_generation));
         if (frame_style == 2)
         {

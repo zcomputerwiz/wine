@@ -6382,6 +6382,12 @@ static int get_padded_border( UINT dpi )
     return has_modern_frames() ? max( ret, map_to_dpi( 4, dpi )) : ret;
 }
 
+/* the part of it a program for a Windows before Vista finds in its sizing frame and border instead */
+static int get_hidden_padding(void)
+{
+    return has_modern_frames() && is_pre_vista_program() ? get_padded_border( get_system_dpi() ) : 0;
+}
+
 /* Windows 10 and 11 have a caption of 22 pixels at 96 dpi; not in the registry, as it belongs to the frame style */
 static int get_modern_caption_height( UINT dpi )
 {
@@ -6652,9 +6658,11 @@ BOOL WINAPI NtUserSystemParametersInfo( UINT action, UINT val, void *ptr, UINT w
             /* the frame style's padding is not part of the border: a theme writes the border back later, maybe under
              * another frame style. Windows 11 gives it here too */
             if (nm->cbSize == sizeof(NONCLIENTMETRICSW))
-                nm->iPaddedBorderWidth = has_modern_frames() ? get_padded_border( get_system_dpi() ) - padded_border : 0;
+                nm->iPaddedBorderWidth = has_modern_frames() && !is_pre_vista_program() ?
+                                         get_padded_border( get_system_dpi() ) - padded_border : 0;
         }
         normalize_nonclientmetrics( nm );
+        if (ret && get_hidden_padding()) nm->iBorderWidth += get_hidden_padding() - padded_border;
         nm->iCaptionHeight = max( nm->iCaptionHeight, get_modern_caption_height( get_system_dpi() ));
         nm->iSmCaptionHeight = max( nm->iSmCaptionHeight, get_modern_caption_height( get_system_dpi() ));
         break;
@@ -6668,16 +6676,18 @@ BOOL WINAPI NtUserSystemParametersInfo( UINT action, UINT val, void *ptr, UINT w
                      nm->cbSize == FIELD_OFFSET(NONCLIENTMETRICSW, iPaddedBorderWidth)))
         {
             get_entry( &entry_PADDEDBORDERWIDTH, 0, &padded_border );
+            /* as it came from SPI_GETNONCLIENTMETRICS; a program's own smaller value stays */
+            if (nm->iBorderWidth > get_hidden_padding()) padded_border = max( padded_border, get_hidden_padding() );
 
             ret = set_entry( &entry_BORDER, nm->iBorderWidth - padded_border, NULL, winini ) &&
                   set_entry( &entry_SCROLLWIDTH, nm->iScrollWidth, NULL, winini ) &&
                   set_entry( &entry_SCROLLHEIGHT, nm->iScrollHeight, NULL, winini ) &&
                   set_entry( &entry_CAPTIONWIDTH, nm->iCaptionWidth, NULL, winini ) &&
                   /* the frame style's own height, as SPI_GETNONCLIENTMETRICS gave it, is not the user's */
-                  (nm->iCaptionHeight == modern_height ||
+                  ((modern_height && nm->iCaptionHeight == modern_height) ||
                    set_entry( &entry_CAPTIONHEIGHT, nm->iCaptionHeight, NULL, winini )) &&
                   set_entry( &entry_SMCAPTIONWIDTH, nm->iSmCaptionWidth, NULL, winini ) &&
-                  (nm->iSmCaptionHeight == modern_height ||
+                  ((modern_height && nm->iSmCaptionHeight == modern_height) ||
                    set_entry( &entry_SMCAPTIONHEIGHT, nm->iSmCaptionHeight, NULL, winini )) &&
                   set_entry( &entry_MENUWIDTH, nm->iMenuWidth, NULL, winini ) &&
                   set_entry( &entry_MENUHEIGHT, nm->iMenuHeight, NULL, winini ) &&
@@ -7413,7 +7423,7 @@ int get_system_metrics( int index )
     case SM_CYMIN:
         return get_system_metrics_for_dpi( index, get_system_dpi() );
     case SM_CXPADDEDBORDER:
-        return get_padded_border( get_system_dpi() );
+        return get_padded_border( get_system_dpi() ) - get_hidden_padding();
     case SM_CXSIZE:
         get_entry( &entry_CAPTIONWIDTH, 0, &ret );
         return max( ret, 8 );
@@ -7424,11 +7434,11 @@ int get_system_metrics( int index )
     case SM_CXFRAME:
         get_entry( &entry_BORDER, 0, &ret );
         ret = max( ret, 1 );
-        return get_system_metrics( SM_CXDLGFRAME ) + ret;
+        return get_system_metrics( SM_CXDLGFRAME ) + ret + get_hidden_padding();
     case SM_CYFRAME:
         get_entry( &entry_BORDER, 0, &ret );
         ret = max( ret, 1 );
-        return get_system_metrics( SM_CYDLGFRAME ) + ret;
+        return get_system_metrics( SM_CYDLGFRAME ) + ret + get_hidden_padding();
     case SM_CXMINTRACK:
         return get_system_metrics( SM_CXMIN );
     case SM_CYMINTRACK:
