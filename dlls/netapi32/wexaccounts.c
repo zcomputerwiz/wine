@@ -59,7 +59,7 @@ enum
 {
     WEXA_OK = 0, WEXA_DENIED, WEXA_NOT_FOUND, WEXA_EXISTS, WEXA_BAD_ARGUMENT, WEXA_LOGGED_IN, WEXA_BUSY,
     WEXA_UNAVAILABLE, WEXA_LAST_ADMIN, WEXA_BAD_REQUEST, WEXA_SYNC_PENDING,
-    WEXA_BLANK_REFUSED
+    WEXA_BLANK_REFUSED, WEXA_DELETE_PENDING
 };
 
 #pragma pack(push,1)
@@ -327,7 +327,8 @@ static NET_API_STATUS map_status( DWORD err, DWORD status, NET_API_STATUS notfou
     switch (status)
     {
     case WEXA_OK:
-    case WEXA_SYNC_PENDING: return NERR_Success;   /* the change is made; the map follows */
+    case WEXA_SYNC_PENDING:   return NERR_Success;       /* the change is made; the map follows */
+    case WEXA_DELETE_PENDING: return ERROR_IO_PENDING;   /* DeleteUser with files is still running in the helper */
     case WEXA_DENIED:       return ERROR_ACCESS_DENIED;
     case WEXA_NOT_FOUND:    return notfound;
     case WEXA_EXISTS:       return NERR_UserExists;

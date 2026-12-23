@@ -1229,6 +1229,11 @@ NET_API_STATUS WINAPI NetUserDel(LPCWSTR servername, LPCWSTR username)
  *
  * WineExplorer private call beside NetUserDel: when remove_files is nonzero,
  * asks wex-accountsd to delete the user's home folder too.
+ *
+ * Returns NERR_Success when the deletion completed, or ERROR_IO_PENDING when
+ * remove_files is nonzero and AccountsService had not answered after about 8 s:
+ * the deletion continues in the helper's event loop, any late error goes to
+ * the helper's journal, and the account map is synced when it completes.
  */
 NET_API_STATUS WINAPI WexNetUserDel(LPCWSTR servername, LPCWSTR username, BOOL remove_files)
 {
