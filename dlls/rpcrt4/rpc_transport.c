@@ -469,7 +469,7 @@ static int rpcrt4_conn_np_close(RpcConnection *conn)
     RpcConnection_np *connection = (RpcConnection_np *) conn;
     if (connection->pipe)
     {
-        FlushFileBuffers(connection->pipe);
+        /* A closed handle still delivers what was written; a flush would wait for ever for a client that doesn't read. */
         CloseHandle(connection->pipe);
         connection->pipe = 0;
     }
