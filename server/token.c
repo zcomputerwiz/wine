@@ -3764,6 +3764,12 @@ int token_is_link_bound( struct token *token )
     return token->link_bound;
 }
 
+/* the linked session a token came from (or was made for), 0 for a token of this server's own */
+unsigned int token_link_session( struct token *token )
+{
+    return token->link_bound ? token->link_session : 0;
+}
+
 /* B216 step 2 (docs/SESSION0_USER_LAUNCH.md, condition (i)): session 0's token for the user of a linked session,
  * built from session 0's own records only, never from the user's server's description: the account's SID
  * (subauth, S-1-5-21-a-b-c-rid), the interactive logon groups, Domain Users and the recorded domain groups (rids),

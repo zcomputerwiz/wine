@@ -26,6 +26,7 @@
 #include "windef.h"
 #include "winbase.h"
 #include "winerror.h"
+#include "winreg.h"
 #include "wincrypt.h"
 
 static void test_acquire_context(void)
@@ -1669,6 +1670,112 @@ static void test_duplicate_key(void)
     ok(result, "got %08lx\n", GetLastError());
 }
 
+/* WineExplorer (BXSRV-12): a stored key pair whose protecting key is out of reach is not an empty slot. The program's
+ * usual "no key, so make one" must not write over it. Wine only: it changes the value Wine stores. */
+static void test_closed_key(void)
+{
+    static const char container[] = "wex closed key", path[] = "Software\\Wine\\Crypto\\DSS\\wex closed key";
+    BYTE stored[8192], changed[8192], now[8192], pub1[1024], pub2[1024], priv[2048];
+    DWORD size, size1, size2, size_priv, type, sig, i;
+    HCRYPTPROV prov;
+    HCRYPTKEY hkey;
+    HKEY reg;
+    BOOL ret;
+
+    if (strcmp(winetest_platform, "wine"))
+    {
+        skip("Wine's own key store\n");
+        return;
+    }
+    CryptAcquireContextA(&prov, container, MS_DEF_DSS_PROV_A, PROV_DSS, CRYPT_DELETEKEYSET);
+    ret = CryptAcquireContextA(&prov, container, MS_DEF_DSS_PROV_A, PROV_DSS, CRYPT_NEWKEYSET);
+    ok(ret, "CryptAcquireContextA failed, error %#lx\n", GetLastError());
+    if (!ret) return;
+    ret = CryptGenKey(prov, AT_SIGNATURE, 512 << 16 | CRYPT_EXPORTABLE, &hkey);
+    ok(ret, "CryptGenKey failed, error %#lx\n", GetLastError());
+    size1 = sizeof(pub1);
+    ret = CryptExportKey(hkey, 0, PUBLICKEYBLOB, 0, pub1, &size1);
+    ok(ret, "CryptExportKey failed, error %#lx\n", GetLastError());
+    size_priv = sizeof(priv);
+    ret = CryptExportKey(hkey, 0, PRIVATEKEYBLOB, 0, priv, &size_priv);
+    ok(ret, "CryptExportKey failed, error %#lx\n", GetLastError());
+    CryptDestroyKey(hkey);
+    CryptReleaseContext(prov, 0);
+
+    ret = !RegOpenKeyExA(HKEY_CURRENT_USER, path, 0, KEY_READ | KEY_WRITE, &reg);
+    ok(ret, "the key set is not stored\n");
+    if (!ret) return;
+    size = sizeof(stored);
+    ret = !RegQueryValueExA(reg, "SignatureKeyPair", NULL, &type, stored, &size);
+    ok(ret, "the key pair is not stored\n");
+    ok(size > 40 && !memcmp(stored + 4, "Wine Crypt32 v2", 16), "not the v2 format\n");
+    sig = size;
+
+    /* another secret id: crypt32 finds no such key, as when the keys are not open */
+    memcpy(changed, stored, sig);
+    changed[24] ^= 0xff;
+    changed[18] = '3';  /* and a later version, which these readers must not take for no key either */
+    RegSetValueExA(reg, "SignatureKeyPair", 0, REG_BINARY, changed, sig);
+    ret = CryptAcquireContextA(&prov, container, MS_DEF_DSS_PROV_A, PROV_DSS, 0);
+    ok(ret, "CryptAcquireContextA failed, error %#lx\n", GetLastError());
+    for (i = 0; i < 2; i++)  /* the refused CryptGenKey must not open the slot for a second try */
+    {
+        SetLastError(0xdeadbeef);
+        ret = CryptGetUserKey(prov, AT_SIGNATURE, &hkey);
+        ok(!ret && GetLastError() == NTE_BAD_KEY_STATE, "%lu: CryptGetUserKey: %d, error %#lx\n", i, ret, GetLastError());
+        SetLastError(0xdeadbeef);
+        ret = CryptGenKey(prov, AT_SIGNATURE, 512 << 16, &hkey);
+        ok(!ret && GetLastError() == NTE_BAD_KEY_STATE, "%lu: CryptGenKey: %d, error %#lx\n", i, ret, GetLastError());
+        if (ret) CryptDestroyKey(hkey);
+        SetLastError(0xdeadbeef);
+        ret = CryptImportKey(prov, priv, size_priv, 0, 0, &hkey);
+        ok(!ret && GetLastError() == NTE_BAD_KEY_STATE, "%lu: CryptImportKey: %d, error %#lx\n", i, ret, GetLastError());
+        if (ret) CryptDestroyKey(hkey);
+    }
+    SetLastError(0xdeadbeef);
+    ret = CryptGetUserKey(prov, AT_KEYEXCHANGE, &hkey);
+    ok(!ret && GetLastError() == NTE_NO_KEY, "the empty slot: %d, error %#lx\n", ret, GetLastError());
+    CryptReleaseContext(prov, 0);
+    size = sizeof(now);
+    ret = !RegQueryValueExA(reg, "SignatureKeyPair", NULL, &type, now, &size);
+    ok(ret && size == sig && !memcmp(now, changed, sig), "the stored key pair was changed\n");
+
+    /* in reach again: the first key is still there */
+    RegSetValueExA(reg, "SignatureKeyPair", 0, REG_BINARY, stored, sig);
+    ret = CryptAcquireContextA(&prov, container, MS_DEF_DSS_PROV_A, PROV_DSS, 0);
+    ok(ret, "CryptAcquireContextA failed, error %#lx\n", GetLastError());
+    ret = CryptGetUserKey(prov, AT_SIGNATURE, &hkey);
+    ok(ret, "CryptGetUserKey failed, error %#lx\n", GetLastError());
+    size2 = sizeof(pub2);
+    ret = CryptExportKey(hkey, 0, PUBLICKEYBLOB, 0, pub2, &size2);
+    ok(ret && size1 == size2 && !memcmp(pub1, pub2, size1), "not the first key\n");
+    CryptDestroyKey(hkey);
+    CryptReleaseContext(prov, 0);
+
+    /* a value that is not in the current format is no key: a new one is made */
+    memcpy(changed, stored, sig);
+    memcpy(changed + 4, "Wine Crypt32 ok", 16);
+    RegSetValueExA(reg, "SignatureKeyPair", 0, REG_BINARY, changed, sig);
+    ret = CryptAcquireContextA(&prov, container, MS_DEF_DSS_PROV_A, PROV_DSS, 0);
+    ok(ret, "CryptAcquireContextA failed, error %#lx\n", GetLastError());
+    SetLastError(0xdeadbeef);
+    ret = CryptGetUserKey(prov, AT_SIGNATURE, &hkey);
+    ok(!ret && GetLastError() == NTE_NO_KEY, "another format: %d, error %#lx\n", ret, GetLastError());
+    ret = CryptGenKey(prov, AT_SIGNATURE, 512 << 16, &hkey);
+    ok(ret, "CryptGenKey failed, error %#lx\n", GetLastError());
+    if (ret) CryptDestroyKey(hkey);
+    CryptReleaseContext(prov, 0);
+    ret = CryptAcquireContextA(&prov, container, MS_DEF_DSS_PROV_A, PROV_DSS, 0);
+    ok(ret, "CryptAcquireContextA failed, error %#lx\n", GetLastError());
+    ret = CryptGetUserKey(prov, AT_SIGNATURE, &hkey);
+    ok(ret, "the new key is not stored, error %#lx\n", GetLastError());
+    if (ret) CryptDestroyKey(hkey);
+    CryptReleaseContext(prov, 0);
+
+    RegCloseKey(reg);
+    CryptAcquireContextA(&prov, container, MS_DEF_DSS_PROV_A, PROV_DSS, CRYPT_DELETEKEYSET);
+}
+
 START_TEST(dssenh)
 {
     test_acquire_context();
@@ -1681,4 +1788,5 @@ START_TEST(dssenh)
     test_duplicate_hash();
     test_userkey();
     test_duplicate_key();
+    test_closed_key();
 }

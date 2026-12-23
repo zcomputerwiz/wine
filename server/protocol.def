@@ -5003,3 +5003,36 @@ struct fd_desc
     timeout_t    mtime;
     int          force_xattr;     /* store the attributes also when there are none to store */
 @END
+
+
+/* WineExplorer (docs/DPAPI_SECRETS.md 4.2): the key of a CryptProtectData blob, derived by the server from the
+   secret of the caller's effective SID (user scope) or of the machine, as HMAC-SHA256(secret, "WineDPAPI1" || scope
+   || salt). For a new blob the server draws the salt. The key and secret id of an existing blob are found by its id. */
+#define WEX_PROTECT_SCOPE_USER    0
+#define WEX_PROTECT_SCOPE_MACHINE 1
+#define WEX_PROTECT_NEW           0x0001
+#define WEX_PROTECT_ID_SIZE       16
+#define WEX_PROTECT_SALT_SIZE     16
+#define WEX_PROTECT_KEY_SIZE      32
+struct wex_protect_key
+{
+    unsigned char  key[WEX_PROTECT_KEY_SIZE];
+    unsigned char  id[WEX_PROTECT_ID_SIZE];
+    unsigned char  salt[WEX_PROTECT_SALT_SIZE];
+};
+@REQ(get_protect_key)
+    unsigned int   scope;         /* WEX_PROTECT_SCOPE_* */
+    unsigned int   flags;         /* WEX_PROTECT_NEW */
+    VARARG(in,bytes);             /* not new: the blob's secret id, then its salt */
+@REPLY
+    obj_handle_t   wait;          /* STATUS_PENDING: wait on it, then get_protect_key_result */
+    VARARG(out,bytes);            /* struct wex_protect_key */
+@END
+
+
+/* the answer of a get_protect_key that another server answers (DPAPI_SECRETS.md 4.2, 4.3) */
+@REQ(get_protect_key_result)
+    obj_handle_t   wait;          /* the handle get_protect_key returned */
+@REPLY
+    VARARG(out,bytes);            /* struct wex_protect_key */
+@END
