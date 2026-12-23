@@ -8385,6 +8385,6 @@ union generic_reply
     struct get_protect_key_result_reply get_protect_key_result_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1024
+#define SERVER_PROTOCOL_VERSION 1025
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
