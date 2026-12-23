@@ -2884,6 +2884,8 @@ static void replace_whole_window( HWND hwnd )
 
     follow_desktop_window();
     if (thread_data) thread_data->clip_window = 0;  /* gone too, init_clip_window gets the new one */
+    /* the new desktop window can have the old one's id, then follow_desktop_window does not see a change */
+    if (dummy_parent && !x_window_exists( gdi_display, dummy_parent, &attrs )) dummy_parent = 0;
 
     if (NtUserGetAncestor( hwnd, GA_PARENT ) != NtUserGetDesktopWindow()) return;
     if (!(data = get_win_data( hwnd ))) return;
@@ -2967,10 +2969,14 @@ void X11DRV_SetDesktopWindow( HWND hwnd )
              * is older: a manager that died and was replaced (B120). The stored X window id is the dead one's; use
              * ours and store it. */
             BOOL adopted = X11DRV_adopt_desktop( win );
+            struct x11drv_win_data *data = get_win_data( hwnd );
+            /* without data this process is a new manager. The X server can have given its window the dead one's id. */
+            BOOL new_manager = !data;
 
+            release_win_data( data );
             if (win != root_window)
                 WARN( "desktop window %p: stored X window %lx, this process's %lx, taken over %d\n", hwnd, win, root_window, adopted );
-            if ((adopted || win != root_window) && !create_desktop_win_data( root_window, hwnd ))
+            if ((adopted || new_manager || win != root_window) && !create_desktop_win_data( root_window, hwnd ))
             {
                 ERR( "Failed to create virtual desktop window data\n" );
                 root_window = DefaultRootWindow( gdi_display );
@@ -2978,7 +2984,7 @@ void X11DRV_SetDesktopWindow( HWND hwnd )
             else if (!adopted)
             {
                 X11DRV_destroy_orphan_desktops( root_window );
-                if (win != root_window) notify_desktop_replaced();
+                if (new_manager || win != root_window) notify_desktop_replaced();
             }
         }
         else if (win && win != root_window) X11DRV_init_desktop( win );
