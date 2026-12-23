@@ -31,6 +31,7 @@
 
 #include <notificationactivationcallback.h>
 #define WIDL_using_Windows_Foundation
+#define WIDL_using_Windows_Foundation_Collections
 #include <windows.foundation.h>
 #define WIDL_using_Windows_Data_Xml_Dom
 #include <windows.data.xml.dom.h>
