@@ -406,8 +406,10 @@ static void test_toast_notifier(void)
     ok( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), notifier_name ), "got %s\n", debugstr_hstring( str ) );
     WindowsDeleteString( str );
 
+    check_interface( notifier, &IID_IAgileObject, FALSE );
     hr = IToastNotifier_GetScheduledToastNotifications( notifier, &view );
     ok( hr == S_OK, "got hr %#lx\n", hr );
+    check_interface( view, &IID_IAgileObject, FALSE );
     size = 0xdeadbeef;
     hr = IVectorView_ScheduledToastNotification_get_Size( view, &size );
     ok( hr == S_OK, "got hr %#lx\n", hr );
@@ -422,6 +424,14 @@ static void test_toast_notifier(void)
     hr = IIterator_ScheduledToastNotification_get_HasCurrent( iterator, &current );
     ok( hr == S_OK, "got hr %#lx\n", hr );
     ok( !current, "got %d\n", current );
+    current = TRUE;
+    hr = IIterator_ScheduledToastNotification_MoveNext( iterator, &current );
+    ok( hr == E_BOUNDS, "got hr %#lx\n", hr );
+    ok( !current, "got %d\n", current );
+    item = (IScheduledToastNotification *)0xdeadbeef;
+    hr = IIterator_ScheduledToastNotification_get_Current( iterator, &item );
+    ok( hr == E_BOUNDS, "got hr %#lx\n", hr );
+    ok( !item, "got %p\n", item );
     IIterator_ScheduledToastNotification_Release( iterator );
     IIterable_ScheduledToastNotification_Release( iterable );
     IVectorView_ScheduledToastNotification_Release( view );

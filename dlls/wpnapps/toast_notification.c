@@ -120,7 +120,7 @@ static const IActivationFactoryVtbl toast_manager_factory_vtbl =
 
 DEFINE_IINSPECTABLE( toast_manager_statics, IToastNotificationManagerStatics, struct toast_manager_statics, IActivationFactory_iface );
 
-static HRESULT create_toast_notifier( IToastNotifier ** );
+static HRESULT create_toast_notifier( BOOL application, IToastNotifier **out );
 
 static HRESULT WINAPI toast_manager_statics_CreateToastNotifier( IToastNotificationManagerStatics *iface, IToastNotifier **out )
 {
@@ -131,7 +131,7 @@ static HRESULT WINAPI toast_manager_statics_CreateToastNotifier( IToastNotificat
     *out = NULL;
     /* the notifier of the calling application: only a packaged one has an identity to take (measured on Windows 11) */
     if (GetCurrentPackageFullName( &len, NULL ) == APPMODEL_ERROR_NO_PACKAGE) return HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
-    return create_toast_notifier( out );
+    return create_toast_notifier( TRUE, out );
 }
 
 static HRESULT WINAPI toast_manager_statics_CreateToastNotifierWithId( IToastNotificationManagerStatics *iface, HSTRING app_id, IToastNotifier **out )
@@ -139,7 +139,7 @@ static HRESULT WINAPI toast_manager_statics_CreateToastNotifierWithId( IToastNot
     FIXME( "(%p, %s, %p): semi-stub!\n", iface, debugstr_hstring( app_id ), out );
     *out = NULL;
     if (!app_id) return E_INVALIDARG;
-    return create_toast_notifier( out );
+    return create_toast_notifier( FALSE, out );
 }
 
 static const char *debugstr_ToastTemplateType( ToastTemplateType type )
@@ -474,7 +474,7 @@ static HRESULT WINAPI empty_iterator_QueryInterface( IIterator_ScheduledToastNot
 {
     TRACE( "(%p, %s, %p)\n", iface, debugstr_guid( iid ), out );
 
-    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
         IsEqualGUID( iid, &IID_IIterator_ScheduledToastNotification ))
     {
         *out = iface;
@@ -534,7 +534,7 @@ static HRESULT WINAPI empty_iterator_MoveNext( IIterator_ScheduledToastNotificat
 {
     TRACE( "(%p, %p)\n", iface, value );
     *value = FALSE;
-    return S_OK;
+    return E_BOUNDS;   /* as measured on Windows 11, for an iterator that is at its end already */
 }
 
 static HRESULT WINAPI empty_iterator_GetMany( IIterator_ScheduledToastNotification *iface, UINT32 size,
@@ -570,7 +570,7 @@ static HRESULT WINAPI empty_view_QueryInterface( IVectorView_ScheduledToastNotif
 {
     TRACE( "(%p, %s, %p)\n", iface, debugstr_guid( iid ), out );
 
-    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
         IsEqualGUID( iid, &IID_IVectorView_ScheduledToastNotification ))
     {
         *out = iface;
@@ -730,6 +730,7 @@ static IIterable_ScheduledToastNotification empty_iterable = { &empty_iterable_v
 struct toast_notifier
 {
     IToastNotifier IToastNotifier_iface;
+    BOOL application;           /* of the calling application (CreateToastNotifier), not of a name it gave */
     LONG ref;
 };
 
@@ -797,13 +798,15 @@ static HRESULT WINAPI toast_notifier_GetTrustLevel( IToastNotifier *iface, Trust
 static HRESULT WINAPI toast_notifier_Show( IToastNotifier *iface, IToastNotification *notification )
 {
     FIXME( "(%p, %p): stub!\n", iface, notification );
-    return E_NOTIMPL;
+    /* as with notifications turned off; a desktop program may show its own when this fails */
+    return impl_from_IToastNotifier( iface )->application ? S_OK : E_NOTIMPL;
 }
 
 static HRESULT WINAPI toast_notifier_Hide( IToastNotifier *iface, IToastNotification *notification )
 {
     FIXME( "(%p, %p): stub!\n", iface, notification );
-    return E_NOTIMPL;
+    /* none is shown */
+    return impl_from_IToastNotifier( iface )->application ? S_OK : E_NOTIMPL;
 }
 
 static HRESULT WINAPI toast_notifier_get_Setting( IToastNotifier *iface, NotificationSetting *setting )
@@ -851,13 +854,14 @@ static const IToastNotifierVtbl toast_notifier_vtbl =
     toast_notifier_GetScheduledToastNotifications
 };
 
-static HRESULT create_toast_notifier( IToastNotifier **out )
+static HRESULT create_toast_notifier( BOOL application, IToastNotifier **out )
 {
     struct toast_notifier *impl;
 
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
 
     impl->IToastNotifier_iface.lpVtbl = &toast_notifier_vtbl;
+    impl->application = application;
     impl->ref = 1;
     *out = &impl->IToastNotifier_iface;
     return S_OK;
