@@ -19,6 +19,7 @@
  */
 
 #include "private.h"
+#include "appmodel.h"
 #include "roapi.h"
 #include "dispatcherqueue.h"
 
@@ -79,6 +80,7 @@ struct core_window
     CoreWindowFlowDirection flow_direction;
     ICoreCursor *cursor;        /* PointerCursor: an arrow until set; NULL once set to none */
     BOOL cursor_set;
+    BOOL maximize;              /* the first Activate maximizes the window, as it was when the application was closed */
     struct list handlers[EVENT_COUNT];
 };
 
@@ -651,6 +653,128 @@ static void window_post( struct core_window *window, enum window_op op, boolean 
 #define DEFAULT_CLIENT_WIDTH 1200
 #define DEFAULT_CLIENT_HEIGHT 900
 
+/* Where the window of an application was when it was closed: the next start puts it there, as Windows does. Windows keeps it per
+ * application in this key too, in a value of its own format. An application may instead ask for a size at its next start
+ * (ApplicationView.PreferredLaunchViewSize; twinapi.appcore writes Launch*). */
+#define POSITIONS_KEY L"Software\\Microsoft\\Windows\\CurrentVersion\\ApplicationFrame\\Positions\\"
+
+struct saved_position
+{
+    DWORD version;              /* 1 */
+    DWORD dpi;
+    RECT rect;                  /* WINDOWPLACEMENT.rcNormalPosition */
+    DWORD maximized;
+};
+
+static HKEY open_position_key( BOOL create )
+{
+    WCHAR path[ARRAY_SIZE(POSITIONS_KEY) + APPLICATION_USER_MODEL_ID_MAX_LENGTH] = POSITIONS_KEY;
+    UINT32 len = APPLICATION_USER_MODEL_ID_MAX_LENGTH;
+    HKEY key = NULL;
+
+    /* only an application has one, not every program that makes a CoreWindow */
+    if (GetCurrentApplicationUserModelId( &len, path + ARRAY_SIZE(POSITIONS_KEY) - 1 )) return NULL;
+    if (create) RegCreateKeyExW( HKEY_CURRENT_USER, path, 0, NULL, 0, KEY_SET_VALUE, NULL, &key, NULL );
+    else RegOpenKeyExW( HKEY_CURRENT_USER, path, 0, KEY_QUERY_VALUE, &key );
+    return key;
+}
+
+/* the view the application starts with; its other views get the default */
+static BOOL is_main_window( struct core_window *window )
+{
+    BOOL ret;
+
+    EnterCriticalSection( &windows_cs );
+    ret = !window->island && list_head( &windows ) == &window->entry;
+    LeaveCriticalSection( &windows_cs );
+    return ret;
+}
+
+static void window_save_position( struct core_window *window )
+{
+    WINDOWPLACEMENT placement = { sizeof(placement) };
+    struct saved_position saved = { 1 };
+    HKEY key;
+
+    if (!window->hwnd || !window->shown || !is_main_window( window )) return;
+    /* in full screen mode the window has no frame and is where its monitor is */
+    if (!(GetWindowLongW( window->hwnd, GWL_STYLE ) & WS_THICKFRAME)) return;
+    if (!GetWindowPlacement( window->hwnd, &placement )) return;
+    if (!(key = open_position_key( TRUE ))) return;
+    saved.dpi = GetDpiForWindow( window->hwnd );
+    saved.rect = placement.rcNormalPosition;
+    saved.maximized = placement.showCmd == SW_SHOWMAXIMIZED ||
+                      (placement.showCmd == SW_SHOWMINIMIZED && (placement.flags & WPF_RESTORETOMAXIMIZED));
+    TRACE( "%s, dpi %lu, maximized %lu.\n", wine_dbgstr_rect( &saved.rect ), saved.dpi, saved.maximized );
+    RegSetValueExW( key, L"WexPosition", 0, REG_BINARY, (const BYTE *)&saved, sizeof(saved) );
+    RegCloseKey( key );
+}
+
+/* puts the new, hidden window where the application was closed, or gives it the size the application asked for */
+static void window_restore_position( struct core_window *window )
+{
+    WINDOWPLACEMENT placement = { sizeof(placement) };
+    DWORD size, mode = 0, width = 0, height = 0, dpi = GetDpiForWindow( window->hwnd );
+    MONITORINFO info = { sizeof(info) };
+    struct saved_position saved;
+    BOOL have_saved;
+    RECT rect;
+    HKEY key;
+    int cx, cy;
+
+    if (!dpi || !is_main_window( window ) || !(key = open_position_key( FALSE ))) return;
+    size = sizeof(saved);
+    have_saved = !RegGetValueW( key, NULL, L"WexPosition", RRF_RT_REG_BINARY, NULL, &saved, &size ) && size == sizeof(saved) &&
+                 saved.version == 1 && saved.dpi >= 48 && saved.dpi <= 960 && saved.rect.right > saved.rect.left &&
+                 saved.rect.bottom > saved.rect.top && saved.rect.right - saved.rect.left < 32768 && saved.rect.bottom - saved.rect.top < 32768;
+    size = sizeof(mode);
+    RegGetValueW( key, NULL, L"LaunchMode", RRF_RT_REG_DWORD, NULL, &mode, &size );
+    size = sizeof(width);
+    RegGetValueW( key, NULL, L"LaunchWidth", RRF_RT_REG_DWORD, NULL, &width, &size );
+    size = sizeof(height);
+    RegGetValueW( key, NULL, L"LaunchHeight", RRF_RT_REG_DWORD, NULL, &height, &size );
+    RegCloseKey( key );
+    if (mode != 1 /* ApplicationViewWindowingMode_PreferredLaunchViewSize */ || !width || !height || width >= 32768 || height >= 32768) mode = 0;
+    if (!have_saved && !mode) return;
+    if (!GetWindowPlacement( window->hwnd, &placement )) return;
+
+    if (have_saved)
+    {
+        rect = saved.rect;
+        rect.right = rect.left + MulDiv( rect.right - rect.left, dpi, saved.dpi );
+        rect.bottom = rect.top + MulDiv( rect.bottom - rect.top, dpi, saved.dpi );
+    }
+    else rect = placement.rcNormalPosition;
+    if (mode)
+    {
+        RECT frame = { 0, 0, MulDiv( width, dpi, 96 ), MulDiv( height, dpi, 96 ) };
+
+        AdjustWindowRectEx( &frame, GetWindowLongW( window->hwnd, GWL_STYLE ), FALSE, 0 );
+        rect.right = rect.left + frame.right - frame.left;
+        rect.bottom = rect.top + frame.bottom - frame.top;
+    }
+    else window->maximize = !!saved.maximized;
+
+    /* the displays may have changed: all of the window on the nearest one */
+    if (GetMonitorInfoW( MonitorFromRect( &rect, MONITOR_DEFAULTTONEAREST ), &info ))
+    {
+        cx = min( rect.right - rect.left, info.rcWork.right - info.rcWork.left );
+        cy = min( rect.bottom - rect.top, info.rcWork.bottom - info.rcWork.top );
+        /* rcNormalPosition counts from the work area */
+        OffsetRect( &rect, info.rcWork.left - info.rcMonitor.left, info.rcWork.top - info.rcMonitor.top );
+        rect.left = max( info.rcWork.left, min( rect.left, info.rcWork.right - cx ) );
+        rect.top = max( info.rcWork.top, min( rect.top, info.rcWork.bottom - cy ) );
+        rect.right = rect.left + cx;
+        rect.bottom = rect.top + cy;
+        OffsetRect( &rect, info.rcMonitor.left - info.rcWork.left, info.rcMonitor.top - info.rcWork.top );
+    }
+    TRACE( "%s, maximize %d, launch size %lux%lu.\n", wine_dbgstr_rect( &rect ), window->maximize, mode ? width : 0, mode ? height : 0 );
+    placement.rcNormalPosition = rect;
+    placement.showCmd = SW_HIDE;
+    placement.flags = 0;
+    SetWindowPlacement( window->hwnd, &placement );
+}
+
 static HRESULT window_close_internal( struct core_window *impl );
 static BOOL CALLBACK register_window_class( INIT_ONCE *once, void *param, void **context );
 static LRESULT CALLBACK core_window_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp );
@@ -766,6 +890,7 @@ static BOOL window_ensure_native( struct core_window *window )
         WARN( "failed to create the native window, error %lu\n", GetLastError() );
         return FALSE;
     }
+    window_restore_position( window );
     window_get_client_rect( window, &rect );
     window->size.cx = rect.right - rect.left;
     window->size.cy = rect.bottom - rect.top;
@@ -1065,6 +1190,11 @@ static LRESULT CALLBACK core_window_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM
         return 0;
     }
 
+    case WM_EXITSIZEMOVE:
+        /* also here: an application may end without closing its window */
+        window_save_position( window );
+        break;
+
     case WM_CLOSE:
         /* the system closes the window of the view and the application ends: Closed, then the dispatcher quits */
         window_close_internal( window );
@@ -1360,7 +1490,7 @@ static HRESULT WINAPI window_Activate( ICoreWindow *iface )
     LeaveCriticalSection( &impl->cs );
 
     window_set_visible( impl, TRUE );
-    ShowWindow( impl->hwnd, IsIconic( impl->hwnd ) ? SW_RESTORE : SW_SHOW );
+    ShowWindow( impl->hwnd, IsIconic( impl->hwnd ) ? SW_RESTORE : first && impl->maximize ? SW_SHOWMAXIMIZED : SW_SHOW );
     SetForegroundWindow( impl->hwnd );
     window_set_active( impl, TRUE, CoreWindowActivationState_CodeActivated );
     if (first) window_post( impl, OP_INPUT_ENABLED, impl->input_enabled );
@@ -1388,6 +1518,7 @@ static HRESULT window_close_internal( struct core_window *impl )
     {
         HWND hwnd = impl->hwnd;
 
+        window_save_position( impl );
         impl->hwnd = NULL;
         SetWindowLongPtrW( hwnd, GWLP_USERDATA, 0 );
         DestroyWindow( hwnd );

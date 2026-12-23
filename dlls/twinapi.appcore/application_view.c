@@ -18,6 +18,7 @@
  */
 
 #include "private.h"
+#include "appmodel.h"
 #include "initguid.h"
 #include "windows.ui.core.corewindow.interop.h"
 
@@ -904,9 +905,27 @@ static const struct IApplicationViewStatics2Vtbl statics2_vtbl =
 
 DEFINE_IINSPECTABLE(statics3, IApplicationViewStatics3, struct factory, IActivationFactory_iface)
 
-/* the launch preferences: kept as given (Windows 11 starts with Auto and 0x0) */
+/* the launch preferences: kept as given (Windows 11 starts with Auto and 0x0); they count at the next start, where windows.ui
+ * (window_restore_position) reads them */
 static ApplicationViewWindowingMode launch_windowing_mode = ApplicationViewWindowingMode_Auto;
 static Size launch_view_size;
+
+static void save_launch_preferences(void)
+{
+    static const WCHAR prefix[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\ApplicationFrame\\Positions\\";
+    DWORD mode = launch_windowing_mode, width = launch_view_size.Width + 0.5f, height = launch_view_size.Height + 0.5f;
+    WCHAR path[ARRAY_SIZE(prefix) + APPLICATION_USER_MODEL_ID_MAX_LENGTH];
+    UINT32 len = APPLICATION_USER_MODEL_ID_MAX_LENGTH;
+    HKEY key;
+
+    wcscpy( path, prefix );
+    if (GetCurrentApplicationUserModelId( &len, path + ARRAY_SIZE(prefix) - 1 )) return;
+    if (RegCreateKeyExW( HKEY_CURRENT_USER, path, 0, NULL, 0, KEY_SET_VALUE, NULL, &key, NULL )) return;
+    RegSetValueExW( key, L"LaunchMode", 0, REG_DWORD, (const BYTE *)&mode, sizeof(mode) );
+    RegSetValueExW( key, L"LaunchWidth", 0, REG_DWORD, (const BYTE *)&width, sizeof(width) );
+    RegSetValueExW( key, L"LaunchHeight", 0, REG_DWORD, (const BYTE *)&height, sizeof(height) );
+    RegCloseKey( key );
+}
 
 static HRESULT WINAPI statics3_get_PreferredLaunchWindowingMode(IApplicationViewStatics3 *iface, ApplicationViewWindowingMode *value)
 {
@@ -918,6 +937,7 @@ static HRESULT WINAPI statics3_put_PreferredLaunchWindowingMode(IApplicationView
 {
     TRACE("iface %p, value %d.\n", iface, value);
     launch_windowing_mode = value;
+    save_launch_preferences();
     return S_OK;
 }
 
@@ -930,6 +950,7 @@ static HRESULT WINAPI statics3_get_PreferredLaunchViewSize(IApplicationViewStati
 static HRESULT WINAPI statics3_put_PreferredLaunchViewSize(IApplicationViewStatics3 *iface, Size value)
 {
     launch_view_size = value;
+    save_launch_preferences();
     return S_OK;
 }
 
