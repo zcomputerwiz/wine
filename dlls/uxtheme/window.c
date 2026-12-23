@@ -1150,6 +1150,24 @@ static BOOL draw_glass_nc_frame(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWOR
     MapWindowPoints(hwnd, 0, (POINT *)&client, 2);
     GetWindowRect(hwnd, &local);
     OffsetRect(&client, rect.left - local.left, rect.top - local.top);
+    if (style & (WS_HSCROLL | WS_VSCROLL))
+    {
+        /* the scroll bars are not glass: what the thumb and the size box leave free is the face color */
+        COLORREF face = GetSysColor(COLOR_3DFACE);
+        RECT bars = client;
+        int x, y;
+
+        if (style & WS_HSCROLL) bars.bottom += GetSystemMetrics(SM_CYHSCROLL);
+        if (style & WS_VSCROLL)
+        {
+            if (ex_style & WS_EX_LEFTSCROLLBAR) bars.left -= GetSystemMetrics(SM_CXVSCROLL);
+            else bars.right += GetSystemMetrics(SM_CXVSCROLL);
+        }
+        OffsetRect(&bars, -rect.left, -rect.top);
+        for (y = max(bars.top, 0); y < min(bars.bottom, h); y++)
+            for (x = max(bars.left, 0); x < min(bars.right, w); x++)
+                bits[0][y * w + x] = 0xff000000 | GetRValue(face) << 16 | GetGValue(face) << 8 | GetBValue(face);
+    }
     SaveDC(hdc);
     ExcludeClipRect(hdc, client.left, client.top, client.right, client.bottom);
     ret = BitBlt(hdc, rect.left, rect.top, w, h, dc[0], 0, 0, SRCCOPY);
