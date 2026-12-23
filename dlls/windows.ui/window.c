@@ -1066,8 +1066,16 @@ static LRESULT CALLBACK core_window_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM
     }
 
     case WM_CLOSE:
+        /* the application may refuse (CloseRequested); a handler may also close the window itself */
+        ICoreWindow_AddRef( &window->ICoreWindow_iface );
         /* the system closes the window of the view and the application ends: Closed, then the dispatcher quits */
-        window_close_internal( window );
+        if (ui_close_requested( hwnd ) && !window->closed) window_close_internal( window );
+        ICoreWindow_Release( &window->ICoreWindow_iface );
+        return 0;
+    }
+    if (msg == ui_close_message())
+    {
+        if (!window->closed) window_close_internal( window );
         return 0;
     }
     return DefWindowProcW( hwnd, msg, wp, lp );

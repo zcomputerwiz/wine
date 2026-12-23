@@ -43,6 +43,8 @@
 #define WIDL_using_Windows_UI_Input
 #define WIDL_using_Windows_UI_Core
 #include "windows.ui.core.h"
+#define WIDL_using_Windows_UI_Core_Preview
+#include "windows.ui.core.preview.h"
 #include "windows.devices.input.h"
 #include "windows.ui.input.h"
 #define WIDL_using_Windows_UI_ViewManagement
@@ -125,6 +127,11 @@ extern IUnknown **ui_dispatcher_accelerator_handlers( ICoreDispatcher *dispatche
 extern HRESULT ui_dispatcher_post( ICoreDispatcher *dispatcher, CoreDispatcherPriority priority,
                                    void (*callback)( void *context ), void *context );
 extern void ui_dispatcher_quit( ICoreDispatcher *dispatcher );
+
+/* CloseRequested of the view (closerequested.c) */
+extern IActivationFactory *closerequested_factory;
+extern UINT ui_close_message(void);
+extern BOOL ui_close_requested( HWND hwnd );
 
 /* the windows of the process (window.c) */
 extern ICoreWindow *ui_window_get_for_current_thread(void);

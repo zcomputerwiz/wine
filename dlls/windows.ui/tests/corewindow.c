@@ -26,10 +26,12 @@
 #define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_UI_Core
 #define WIDL_using_Windows_UI_Input
+#define WIDL_using_Windows_UI_Core_Preview
 #include "windows.ui.core.h"
 #include "windows.ui.input.h"
 #include "initguid.h"
 #include "windows.ui.core.corewindow.interop.h"
+#include "windows.ui.core.preview.h"
 
 #define check_interface( obj, iid, exp ) check_interface_( __LINE__, obj, iid, exp )
 static void check_interface_( unsigned int line, void *obj, const IID *iid, BOOL supported )
@@ -42,6 +44,133 @@ static void check_interface_( unsigned int line, void *obj, const IID *iid, BOOL
     ok_(__FILE__, line)( hr == expected_hr, "Got hr %#lx, expected %#lx.\n", hr, expected_hr );
     if (SUCCEEDED( hr ))
         IUnknown_Release( unk );
+}
+
+/* CloseRequested: a handler that refuses, or that takes a deferral */
+struct close_handler
+{
+    IEventHandler_SystemNavigationCloseRequestedPreviewEventArgs iface;
+    LONG ref;
+    BOOL refuse, defer;
+    unsigned int calls;
+    IDeferral *deferral;
+};
+
+static HRESULT WINAPI close_handler_QueryInterface( IEventHandler_SystemNavigationCloseRequestedPreviewEventArgs *iface,
+                                                    REFIID iid, void **out )
+{
+    *out = NULL;
+    if (!IsEqualGUID( iid, &IID_IUnknown ) && !IsEqualGUID( iid, &IID_IAgileObject ) &&
+        !IsEqualGUID( iid, &IID_IEventHandler_SystemNavigationCloseRequestedPreviewEventArgs )) return E_NOINTERFACE;
+    *out = iface;
+    IUnknown_AddRef( (IUnknown *)iface );
+    return S_OK;
+}
+
+static ULONG WINAPI close_handler_AddRef( IEventHandler_SystemNavigationCloseRequestedPreviewEventArgs *iface )
+{
+    return InterlockedIncrement( &CONTAINING_RECORD( iface, struct close_handler, iface )->ref );
+}
+
+static ULONG WINAPI close_handler_Release( IEventHandler_SystemNavigationCloseRequestedPreviewEventArgs *iface )
+{
+    return InterlockedDecrement( &CONTAINING_RECORD( iface, struct close_handler, iface )->ref );
+}
+
+static HRESULT WINAPI close_handler_Invoke( IEventHandler_SystemNavigationCloseRequestedPreviewEventArgs *iface, IInspectable *sender,
+                                            ISystemNavigationCloseRequestedPreviewEventArgs *args )
+{
+    struct close_handler *handler = CONTAINING_RECORD( iface, struct close_handler, iface );
+    boolean handled = TRUE;
+    HRESULT hr;
+
+    handler->calls++;
+    ok( !!sender, "no sender.\n" );
+    hr = ISystemNavigationCloseRequestedPreviewEventArgs_get_Handled( args, &handled );
+    ok( hr == S_OK && !handled, "got hr %#lx, handled %d.\n", hr, handled );
+    if (handler->refuse)
+    {
+        hr = ISystemNavigationCloseRequestedPreviewEventArgs_put_Handled( args, TRUE );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+    }
+    if (handler->defer)
+    {
+        hr = ISystemNavigationCloseRequestedPreviewEventArgs_GetDeferral( args, &handler->deferral );
+        ok( hr == S_OK && !!handler->deferral, "got hr %#lx.\n", hr );
+    }
+    return S_OK;
+}
+
+static const IEventHandler_SystemNavigationCloseRequestedPreviewEventArgsVtbl close_handler_vtbl =
+{
+    close_handler_QueryInterface,
+    close_handler_AddRef,
+    close_handler_Release,
+    close_handler_Invoke,
+};
+
+/* Wine's own window: Windows raises the event for the view of an application only. The window is closed at the end */
+static void check_CloseRequested( HWND hwnd )
+{
+    static const WCHAR *class_name = RuntimeClass_Windows_UI_Core_Preview_SystemNavigationManagerPreview;
+    struct close_handler handler = { { &close_handler_vtbl }, 1 };
+    ISystemNavigationManagerPreviewStatics *statics;
+    ISystemNavigationManagerPreview *manager;
+    EventRegistrationToken token;
+    HSTRING str;
+    HRESULT hr;
+    MSG msg;
+
+    hr = WindowsCreateString( class_name, wcslen( class_name ), &str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = RoGetActivationFactory( str, &IID_ISystemNavigationManagerPreviewStatics, (void **)&statics );
+    WindowsDeleteString( str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = ISystemNavigationManagerPreviewStatics_GetForCurrentView( statics, &manager );
+    ok( hr == S_OK && !!manager, "got hr %#lx.\n", hr );
+    hr = ISystemNavigationManagerPreview_add_CloseRequested( manager, &handler.iface, &token );
+    ok( hr == S_OK && !!token.value, "got hr %#lx.\n", hr );
+
+    handler.refuse = TRUE;
+    SendMessageW( hwnd, WM_CLOSE, 0, 0 );
+    ok( handler.calls == 1, "got %u calls.\n", handler.calls );
+    ok( IsWindow( hwnd ), "a refused window was closed.\n" );
+
+    handler.defer = TRUE;
+    SendMessageW( hwnd, WM_CLOSE, 0, 0 );
+    ok( handler.calls == 2 && !!handler.deferral, "got %u calls, deferral %p.\n", handler.calls, handler.deferral );
+    if (handler.deferral)
+    {
+        hr = IDeferral_Complete( handler.deferral );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        IDeferral_Release( handler.deferral );
+        handler.deferral = NULL;
+    }
+    while (PeekMessageW( &msg, hwnd, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
+    ok( IsWindow( hwnd ), "a refused window was closed after its deferral.\n" );
+
+    handler.refuse = FALSE;
+    SendMessageW( hwnd, WM_CLOSE, 0, 0 );
+    ok( handler.calls == 3 && !!handler.deferral, "got %u calls, deferral %p.\n", handler.calls, handler.deferral );
+    while (PeekMessageW( &msg, hwnd, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
+    ok( IsWindow( hwnd ), "the window was closed before the deferral was completed.\n" );
+    if (handler.deferral)
+    {
+        hr = IDeferral_Complete( handler.deferral );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = IDeferral_Complete( handler.deferral );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        IDeferral_Release( handler.deferral );
+    }
+    while (PeekMessageW( &msg, hwnd, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
+    ok( !IsWindow( hwnd ), "the window is still there.\n" );
+
+    hr = ISystemNavigationManagerPreview_remove_CloseRequested( manager, token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( handler.ref == 1, "got ref %ld.\n", handler.ref );
+    ISystemNavigationManagerPreview_Release( manager );
+    ISystemNavigationManagerPreviewStatics_Release( statics );
 }
 
 static void test_CoreWindow(void)
@@ -254,6 +383,8 @@ static DWORD WINAPI island_window_thread( void *arg )
     cursor = (void *)0xdeadbeef;
     hr = ICoreWindow_get_PointerCursor( window, &cursor );
     ok( hr == S_OK && !cursor, "got hr %#lx, cursor %p.\n", hr, cursor );
+
+    check_CloseRequested( hwnd );
 
     ICoreWindow_Release( window );
     ICoreWindowStatic_Release( statics );
