@@ -352,6 +352,7 @@ struct wayland_surface
      * so not that of the one output the window may be on later: choose_scale) */
     double preferred_scale;
     uint32_t scale_output_id;
+    uint32_t fullscreen_output_id;   /* the output the last xdg_toplevel.set_fullscreen named, 0: none */
     POINT scale_origin;
     BOOL preferred_scale_overhang;
     BOOL zone_initial_position;

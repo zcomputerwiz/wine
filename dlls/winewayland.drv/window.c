@@ -373,6 +373,24 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
     return TRUE;
 }
 
+/* The output a full-screen window is on in Win32. Without one the compositor takes the output of its own choice, for a new
+ * window the one with the pointer. */
+static struct wl_output *fullscreen_output(struct wayland_surface *surface, uint32_t *output_id)
+{
+    struct wl_output *wl_output = NULL;
+    struct wayland_output *output;
+    uint32_t id = surface->scale_output_id;
+    UINT scale;
+
+    *output_id = 0;
+    if (!wayland_output_scale_for_rect(&surface->window.rect, TRUE, &id, &scale)) return NULL;
+    pthread_mutex_lock(&process_wayland.output_mutex);
+    wl_list_for_each(output, &process_wayland.output_list, link)
+        if (output->global_id == id) { wl_output = output->wl_output; *output_id = id; break; }
+    pthread_mutex_unlock(&process_wayland.output_mutex);
+    return wl_output;
+}
+
 static void wayland_surface_update_state_toplevel(struct wayland_surface *surface)
 {
     BOOL processing_config = surface->processing.serial &&
@@ -421,7 +439,9 @@ static void wayland_surface_update_state_toplevel(struct wayland_surface *surfac
         if ((surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
            !(state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN))
         {
-            xdg_toplevel_set_fullscreen(surface->xdg_toplevel, NULL);
+            struct wl_output *output = fullscreen_output(surface, &surface->fullscreen_output_id);
+
+            xdg_toplevel_set_fullscreen(surface->xdg_toplevel, output);
             asked |= WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN;
         }
         if (asked != state)
@@ -437,6 +457,21 @@ static void wayland_surface_update_state_toplevel(struct wayland_surface *surfac
     else
     {
         surface->processing.processed = TRUE;
+    }
+
+    /* full screen already, and moved to another output */
+    if ((surface->window.state & surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
+        !surface->window.minimized)
+    {
+        uint32_t id;
+        struct wl_output *output = fullscreen_output(surface, &id);
+
+        if (output && id != surface->fullscreen_output_id)
+        {
+            TRACE("hwnd=%p full screen on output %u, was %u\n", surface->hwnd, id, surface->fullscreen_output_id);
+            surface->fullscreen_output_id = id;
+            xdg_toplevel_set_fullscreen(surface->xdg_toplevel, output);
+        }
     }
 }
 
