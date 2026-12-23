@@ -373,6 +373,23 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
     return TRUE;
 }
 
+/* The output a full-screen window is on in Win32. Without one the compositor takes the output of its own choice, for a new
+ * window the one with the pointer. */
+static struct wl_output *fullscreen_output(struct wayland_surface *surface)
+{
+    struct wl_output *wl_output = NULL;
+    struct wayland_output *output;
+    uint32_t id = surface->scale_output_id;
+    UINT scale;
+
+    if (!wayland_output_scale_for_rect(&surface->window.rect, TRUE, &id, &scale)) return NULL;
+    pthread_mutex_lock(&process_wayland.output_mutex);
+    wl_list_for_each(output, &process_wayland.output_list, link)
+        if (output->global_id == id) { wl_output = output->wl_output; break; }
+    pthread_mutex_unlock(&process_wayland.output_mutex);
+    return wl_output;
+}
+
 static void wayland_surface_update_state_toplevel(struct wayland_surface *surface)
 {
     BOOL processing_config = surface->processing.serial &&
@@ -413,7 +430,7 @@ static void wayland_surface_update_state_toplevel(struct wayland_surface *surfac
         if ((surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
            !(surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN))
         {
-            xdg_toplevel_set_fullscreen(surface->xdg_toplevel, NULL);
+            xdg_toplevel_set_fullscreen(surface->xdg_toplevel, fullscreen_output(surface));
         }
         if (surface->window.minimized)
         {
