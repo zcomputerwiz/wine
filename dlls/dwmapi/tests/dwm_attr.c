@@ -144,6 +144,31 @@ static void test_broker_restart( const WCHAR *exe, HWND hwnd )
     ok( exit_code == 0, "the restarted broker did not get the corner preference back\n" );
 }
 
+/* A program that sets an attribute once while no broker serves the desktop (it started together with the shell) and
+ * makes no further call: the value still reaches the broker when that is there. */
+static void test_no_broker_yet( const WCHAR *exe, HWND hwnd )
+{
+    DWORD exit_code = 1, start;
+    COLORREF color = 0x00452301;
+    HRESULT hr;
+
+    if (!kill_own_broker())
+    {
+        skip( "not started by a desktop manager with a broker\n" );
+        return;
+    }
+    hr = DwmSetWindowAttribute( hwnd, DWMWA_CAPTION_COLOR, &color, sizeof(color) );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    start = GetTickCount();
+    do
+    {
+        Sleep( 250 );
+        exit_code = run_child( exe, hwnd, color, DWMWA_CAPTION_COLOR );
+    }
+    while (exit_code && GetTickCount() - start < 8000);
+    ok( !exit_code, "a value set without a broker did not reach the next one\n" );
+}
+
 START_TEST(dwm_attr)
 {
     char **argv;
@@ -217,6 +242,7 @@ START_TEST(dwm_attr)
     ok( exit_code == 0, "child failed to read reset caption color, exit_code %lu\n", exit_code );
 
     test_broker_restart( exe, hwnd );
+    test_no_broker_yet( exe, hwnd );
 
     DestroyWindow( hwnd );
 
