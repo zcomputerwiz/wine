@@ -24,6 +24,7 @@
 #include <windows.h>
 #include <commctrl.h>
 #include <msi.h>
+#include <msiquery.h>
 #include <winsvc.h>
 #include <objbase.h>
 
@@ -616,6 +617,51 @@ static BOOL process_args_from_reg( const WCHAR *ident, int *pargc, WCHAR ***parg
 	return ret;
 }
 
+/* the product that a package file installs: MsiReinstallProduct takes nothing else */
+static UINT get_product_code(const WCHAR *package, WCHAR *code)
+{
+    DWORD size = 39;
+    MSIHANDLE db, view = 0, record = 0;
+    UINT r;
+
+    if (GetFileAttributesW(package) == INVALID_FILE_ATTRIBUTES) return ERROR_FILE_NOT_FOUND;
+    if (MsiOpenDatabaseW(package, MSIDBOPEN_READONLY, &db)) return ERROR_INSTALL_PACKAGE_OPEN_FAILED;
+    if (!(r = MsiDatabaseOpenViewW(db, L"SELECT `Value` FROM `Property` WHERE `Property` = 'ProductCode'", &view)) &&
+        !(r = MsiViewExecute(view, 0)) && !(r = MsiViewFetch(view, &record)))
+        r = MsiRecordGetStringW(record, 1, code, &size);
+    MsiCloseHandle(record);
+    MsiCloseHandle(view);
+    MsiCloseHandle(db);
+    return r ? ERROR_INSTALL_PACKAGE_INVALID : ERROR_SUCCESS;
+}
+
+/* property values on the command line are ignored, as Windows documents for /f */
+static UINT repair_package(const WCHAR *package, DWORD mode)
+{
+    static const struct { DWORD flag; WCHAR letter; } letters[] =
+    {
+        { REINSTALLMODE_FILEMISSING, 'p' }, { REINSTALLMODE_FILEOLDERVERSION, 'o' }, { REINSTALLMODE_FILEEQUALVERSION, 'e' },
+        { REINSTALLMODE_FILEEXACT, 'd' }, { REINSTALLMODE_FILEVERIFY, 'c' }, { REINSTALLMODE_FILEREPLACE, 'a' },
+        { REINSTALLMODE_USERDATA, 'u' }, { REINSTALLMODE_MACHINEDATA, 'm' }, { REINSTALLMODE_SHORTCUT, 's' },
+        { REINSTALLMODE_PACKAGE, 'v' },  /* msi looks for it at the end */
+    };
+    WCHAR code[39], modes[ARRAY_SIZE(letters) + 1], cmdline[64];
+    unsigned int i, count = 0;
+    INSTALLSTATE state;
+    UINT r;
+
+    if ((r = get_product_code(package, code))) return r;
+    if (!(mode & REINSTALLMODE_PACKAGE)) return MsiReinstallProductW(code, mode);
+
+    /* 'v': from this package, which may be a newer one, and not from the one the product was installed from */
+    state = MsiQueryProductStateW(code);
+    if (state == INSTALLSTATE_UNKNOWN || state == INSTALLSTATE_ABSENT) return ERROR_UNKNOWN_PRODUCT;  /* absent: another user's */
+    for (i = 0; i < ARRAY_SIZE(letters); i++) if (mode & letters[i].flag) modes[count++] = letters[i].letter;
+    modes[count] = 0;
+    swprintf(cmdline, ARRAY_SIZE(cmdline), L"REINSTALL=ALL REINSTALLMODE=%s", modes);
+    return MsiInstallProductW(package, cmdline);
+}
+
 static WCHAR *get_path_with_extension(const WCHAR *package_name)
 {
     static const WCHAR ext[] = L".msi";
@@ -1152,15 +1198,16 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
 	else if(FunctionRepair)
 	{
 		if(IsProductCode(package_unquoted))
-			WINE_FIXME("Product code treatment not implemented yet\n");
+			ReturnCode = MsiReinstallProductW(package_unquoted, RepairMode);
 		else
 		{
-			if ((ReturnCode = MsiReinstallProductW(package_unquoted, RepairMode)) == ERROR_FILE_NOT_FOUND
+			if ((ReturnCode = repair_package(package_unquoted, RepairMode)) == ERROR_FILE_NOT_FOUND
 					&& (path = get_path_with_extension(package_unquoted)))
 			{
-				ReturnCode = MsiReinstallProductW(path, RepairMode);
+				ReturnCode = repair_package(path, RepairMode);
 				free(path);
 			}
+			if (ReturnCode == ERROR_FILE_NOT_FOUND) ReturnCode = ERROR_INSTALL_PACKAGE_OPEN_FAILED;
 		}
 	}
 	else if(FunctionAdvertise)

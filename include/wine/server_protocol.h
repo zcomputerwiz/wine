@@ -3712,6 +3712,7 @@ struct send_hardware_message_reply
 };
 #define SEND_HWMSG_INJECTED    0x01
 #define SEND_HWMSG_RAWINPUT    0x02
+#define SEND_HWMSG_KEEP_ZORDER 0x04
 
 
 

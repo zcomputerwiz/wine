@@ -216,6 +216,7 @@ extern MONITORINFO monitor_info_from_window( HWND hwnd, UINT flags );
 extern UINT monitor_dpi_from_rect( RECT rect, UINT dpi, struct ratio *scale );
 extern UINT monitor_dpi_from_window_rect( RECT rect, const RECT *prev, UINT dpi, struct ratio *scale );
 extern BOOL update_display_cache( BOOL force );
+extern void move_windows_with_monitors(void);
 extern void reset_monitor_update_serial(void);
 extern void user_lock(void);
 extern void user_unlock(void);
@@ -311,6 +312,8 @@ extern NTSTATUS get_shared_queue( struct object_lock *lock, const queue_shm_t **
 extern NTSTATUS get_shared_input( UINT tid, struct object_lock *lock, const input_shm_t **input_shm );
 
 extern BOOL is_virtual_desktop(void);
+extern BOOL desktop_follows_monitors(void);
+extern BOOL is_host_monitors_desktop(void);
 extern BOOL is_service_process(void);
 
 /* window.c */

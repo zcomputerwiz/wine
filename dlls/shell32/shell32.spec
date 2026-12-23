@@ -321,6 +321,9 @@
 @ stdcall OpenAs_RunDLL(long long str long) OpenAs_RunDLLA
 @ stdcall OpenAs_RunDLLA(long long str long)
 @ stdcall OpenAs_RunDLLW(long long wstr long)
+@ stdcall Options_RunDLL(ptr ptr str long)
+@ stdcall Options_RunDLLA(ptr ptr str long)
+@ stdcall Options_RunDLLW(ptr ptr wstr long)
 @ stub PrintersGetCommand_RunDLL
 @ stub PrintersGetCommand_RunDLLA
 @ stub PrintersGetCommand_RunDLLW

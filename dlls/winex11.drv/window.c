@@ -1432,8 +1432,10 @@ static void window_set_config( struct x11drv_win_data *data, RECT rect, BOOL abo
 {
     const RECT *old_rect = &data->pending_state.rect;
     BOOL old_above = data->pending_state.above;
+    POINT origin = virtual_screen_to_root( 0, 0 );
     XWindowChanges changes;
     RECT *new_rect = &rect;
+    BOOL origin_moved;
     UINT mask = 0;
 
     /* only the size is allowed to change for the desktop window or systray docked windows */
@@ -1446,7 +1448,13 @@ static void window_set_config( struct x11drv_win_data *data, RECT rect, BOOL abo
     data->desired_state.above = above;
     if (data->state_locks) return; /* win32 state is being updated, delay the change */
     if (!data->whole_window) return; /* no window, nothing to update */
-    if (EqualRect( old_rect, new_rect ) && (old_above || !above || data->managed)) return; /* rects are the same, no need to be raised, nothing to update */
+
+    /* A monitor came or went to the left of or above the primary one: the same place on the virtual screen is another one
+     * in the root window. Without a window manager (virtual desktop) nobody else moves the X window. */
+    origin_moved = is_virtual_desktop() && !data->embedded && data->whole_window != root_window &&
+                   (origin.x != data->origin.x || origin.y != data->origin.y);
+
+    if (!origin_moved && EqualRect( old_rect, new_rect ) && (old_above || !above || data->managed)) return; /* rects are the same, no need to be raised, nothing to update */
     if (window_needs_config_change_delay( data ))
     {
         TRACE( "window %p/%lx is updating _NET_WM_STATE/_MOTIF_WM_HINTS, delaying request\n", data->hwnd, data->whole_window );
@@ -1470,12 +1478,13 @@ static void window_set_config( struct x11drv_win_data *data, RECT rect, BOOL abo
         new_rect->bottom = new_rect->top + old_rect->bottom - old_rect->top;
     }
 
-    if (old_rect->left != new_rect->left || old_rect->top != new_rect->top)
+    if (origin_moved || old_rect->left != new_rect->left || old_rect->top != new_rect->top)
     {
         POINT pt = virtual_screen_to_root( new_rect->left, new_rect->top );
         changes.x = pt.x;
         changes.y = pt.y;
         mask |= CWX | CWY;
+        data->origin = origin;
     }
     else
     {
@@ -2558,6 +2567,7 @@ static void create_whole_window( struct x11drv_win_data *data )
     else if (cy > 65535) cy = 65535;
 
     pos = virtual_screen_to_root( data->rects.visible.left, data->rects.visible.top );
+    data->origin = virtual_screen_to_root( 0, 0 );
     if ((foreign = is_foreign_desktop())) X11DRV_expect_error( data->display, desktop_gone_error, NULL );
     data->whole_window = XCreateWindow( data->display, root_window, pos.x, pos.y,
                                         cx, cy, 0, data->vis.depth, InputOutput,
@@ -2725,6 +2735,44 @@ BOOL window_dwm_alpha( HWND hwnd )
     return NtUserGetProp( hwnd, dwm_alpha_prop ) != 0;
 }
 
+/* The menu bar and the scroll bars are part of the frame but not of its glass: GDI draws them, without alpha. They are published as
+ * negative margins, so that the opaque part reaches over them. values: the client rectangle, then the margins (see below); a side
+ * where the application extended the frame keeps its own margin. */
+static void add_opaque_bars( HWND hwnd, unsigned long values[8] )
+{
+    MENUBARINFO menu = { .cbSize = sizeof(menu) };
+    DWORD style = NtUserGetWindowLongW( hwnd, GWL_STYLE );
+    UINT dpi = NtUserGetDpiForWindow( hwnd );
+    int i, bars[4] = { 0 };  /* left, right, top, bottom */
+    RECT client;
+
+    if (!NtUserGetClientRect( hwnd, &client, dpi ) || IsRectEmpty( &client )) return;
+    NtUserMapWindowPoints( hwnd, 0, (POINT *)&client, 2, dpi );
+    if (!(style & WS_CHILD) && NtUserGetMenuBarInfo( hwnd, OBJID_MENU, 0, &menu ) && !IsRectEmpty( &menu.rcBar ))
+        bars[2] = client.top - menu.rcBar.top;
+    if (style & WS_VSCROLL)
+    {
+        SCROLLBARINFO info = { .cbSize = sizeof(info) };
+        if (NtUserGetScrollBarInfo( hwnd, OBJID_VSCROLL, &info ) && !IsRectEmpty( &info.rcScrollBar ))
+        {
+            bars[0] = client.left - info.rcScrollBar.left;
+            bars[1] = info.rcScrollBar.right - client.right;
+        }
+    }
+    if (style & WS_HSCROLL)
+    {
+        SCROLLBARINFO info = { .cbSize = sizeof(info) };
+        if (NtUserGetScrollBarInfo( hwnd, OBJID_HSCROLL, &info ) && !IsRectEmpty( &info.rcScrollBar ))
+            bars[3] = info.rcScrollBar.bottom - client.bottom;
+    }
+    for (i = 0; i < 4; i++)
+    {
+        int size = i < 2 ? client.right - client.left : client.bottom - client.top;
+        int bar = bars[i] * (int)values[i < 2 ? 2 : 3] / size;  /* in pixels, as the client rectangle */
+        if (bar > 1 && !values[4 + i]) values[4 + i] = (unsigned long)-bar;  /* -1 is the sheet of glass */
+    }
+}
+
 void sync_window_dwm_margins( struct x11drv_win_data *data )
 {
     static const WCHAR margin_props[4][32] =
@@ -2763,6 +2811,7 @@ void sync_window_dwm_margins( struct x11drv_win_data *data )
     if (values[8] && NtUserGetProp( data->hwnd, dwm_dark_prop )) values[8] |= 4;
     if (values[8] && (stored = (LONG_PTR)NtUserGetProp( data->hwnd, dwm_border_prop )))
         values[8] |= stored & 0x2000000 ? 8 : 16 | (stored & 0xffffff) << 8;
+    if (values[8] & 1) add_opaque_bars( data->hwnd, values );
     XChangeProperty( data->display, data->whole_window, x11drv_atom( _WEX_DWM_MARGINS ),
                      XA_CARDINAL, 32, PropModeReplace, (unsigned char *)values, 9 );
 }
@@ -3599,6 +3648,8 @@ void X11DRV_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
         release_win_data( data );
         return;
     }
+
+    sync_window_surface_shape( data, surface );
 
     /* don't change position if we are about to minimize or maximize a managed window */
     if (!(data->managed && (swp_flags & SWP_STATECHANGED) && (new_style & (WS_MINIMIZE|WS_MAXIMIZE))))

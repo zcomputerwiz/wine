@@ -352,6 +352,7 @@ struct wayland_surface
      * so not that of the one output the window may be on later: choose_scale) */
     double preferred_scale;
     uint32_t scale_output_id;
+    uint32_t fullscreen_output_id;   /* the output the last xdg_toplevel.set_fullscreen named, 0: none */
     POINT scale_origin;
     BOOL preferred_scale_overhang;
     BOOL zone_initial_position;
@@ -387,6 +388,9 @@ struct wayland_surface
     double wex_host_scale;  /* and the scale it was converted at */
 
     struct wayland_surface_config pending, requested, processing, current;
+    /* the state last asked of the compositor, until a config of its is taken over */
+    BOOL state_asked;
+    enum wayland_surface_config_state asked_state;
     BOOL resizing;
     struct wayland_window_config window;
     int content_width, content_height;

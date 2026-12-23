@@ -2363,6 +2363,20 @@ static INT_PTR CALLBACK itemdlg_dlgproc(HWND hwnd, UINT umessage, WPARAM wparam,
     case WM_COMMAND:          return on_wm_command(This, wparam, lparam);
     case WM_SIZE:             return on_wm_size(This);
     case WM_GETMINMAXINFO:    return on_wm_getminmaxinfo(This, lparam);
+    case WM_SETTINGCHANGE:
+        if (This && This->peb)
+        {
+            IShellView *psv;
+            HWND view_hwnd;
+
+            if (SUCCEEDED(IExplorerBrowser_GetCurrentView(This->peb, &IID_IShellView, (void **)&psv)))
+            {
+                if (SUCCEEDED(IShellView_GetWindow(psv, &view_hwnd)) && view_hwnd)
+                    SendMessageW(view_hwnd, umessage, wparam, lparam);
+                IShellView_Release(psv);
+            }
+        }
+        return FALSE;
     case WM_DESTROY:          return on_wm_destroy(This);
     }
 

@@ -12,6 +12,7 @@ SOURCES = \
 	recyclebin.c \
 	restrict.c \
 	rsrc.rc \
+	settings.c \
 	shelldispatch.c \
 	shelllink.c \
 	shellole.c \

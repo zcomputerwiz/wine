@@ -264,7 +264,7 @@ static bool desktop_init( struct object *obj, const void *init_data )
     if (!(flags & (DF_WINE_ROOT_DESKTOP | DF_WINE_VIRTUAL_DESKTOP)) &&
         (current_desktop = get_thread_desktop( current, 0 )))
     {
-        flags |= current_desktop->shared->flags & (DF_WINE_VIRTUAL_DESKTOP | DF_WINE_ROOT_DESKTOP);
+        flags |= current_desktop->shared->flags & (DF_WINE_VIRTUAL_DESKTOP | DF_WINE_ROOT_DESKTOP | DF_WINE_HOST_MONITORS);
         release_object( current_desktop );
     }
 
@@ -741,7 +741,7 @@ DECL_HANDLER(create_desktop)
         {
             SHARED_WRITE_BEGIN( desktop->shared, desktop_shm_t )
             {
-                shared->flags |= data.flags & (DF_WINE_VIRTUAL_DESKTOP | DF_WINE_ROOT_DESKTOP);
+                shared->flags |= data.flags & (DF_WINE_VIRTUAL_DESKTOP | DF_WINE_ROOT_DESKTOP | DF_WINE_HOST_MONITORS);
             }
             SHARED_WRITE_END;
             clear_error();

@@ -373,15 +373,38 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
     return TRUE;
 }
 
+/* The output a full-screen window is on in Win32. Without one the compositor takes the output of its own choice, for a new
+ * window the one with the pointer. */
+static struct wl_output *fullscreen_output(struct wayland_surface *surface, uint32_t *output_id)
+{
+    struct wl_output *wl_output = NULL;
+    struct wayland_output *output;
+    uint32_t id = surface->scale_output_id;
+    UINT scale;
+
+    *output_id = 0;
+    if (!wayland_output_scale_for_rect(&surface->window.rect, TRUE, &id, &scale)) return NULL;
+    pthread_mutex_lock(&process_wayland.output_mutex);
+    wl_list_for_each(output, &process_wayland.output_list, link)
+        if (output->global_id == id) { wl_output = output->wl_output; *output_id = id; break; }
+    pthread_mutex_unlock(&process_wayland.output_mutex);
+    return wl_output;
+}
+
 static void wayland_surface_update_state_toplevel(struct wayland_surface *surface)
 {
     BOOL processing_config = surface->processing.serial &&
                              !surface->processing.processed;
+    /* The state the compositor has the window in, or will have once it has done what we asked for. A config that was
+     * processed becomes the current one only with the window's next picture, which may be long in coming. */
+    enum wayland_surface_config_state state = surface->state_asked ? surface->asked_state
+                                            : surface->processing.serial ? surface->processing.state
+                                            : surface->current.state;
+    enum wayland_surface_config_state asked = state;
 
-    TRACE("hwnd=%p window_state=%#x %s->state=%#x\n",
+    TRACE("hwnd=%p window_state=%#x %s state=%#x\n",
           surface->hwnd, surface->window.state,
-          processing_config ? "processing" : "current",
-          processing_config ? surface->processing.state : surface->current.state);
+          surface->state_asked ? "asked" : surface->processing.serial ? "processing" : "current", state);
 
     /* If we are not processing a compositor requested config, use the
      * window state to determine and update the Wayland state. */
@@ -393,27 +416,38 @@ static void wayland_surface_update_state_toplevel(struct wayland_surface *surfac
          /* First do all state unsettings, before setting new state. Some
           * Wayland compositors misbehave if the order is reversed. */
         if (!(surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) &&
-            (surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) &&
+            (state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) &&
             !surface->window.minimized)
         {
             xdg_toplevel_unset_maximized(surface->xdg_toplevel);
+            asked &= ~WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED;
         }
         if (!(surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
-            (surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
+            (state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
             !surface->window.minimized)
         {
             xdg_toplevel_unset_fullscreen(surface->xdg_toplevel);
+            asked &= ~WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN;
         }
 
         if ((surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) &&
-           !(surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED))
+           !(state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED))
         {
             xdg_toplevel_set_maximized(surface->xdg_toplevel);
+            asked |= WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED;
         }
         if ((surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
-           !(surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN))
+           !(state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN))
         {
-            xdg_toplevel_set_fullscreen(surface->xdg_toplevel, NULL);
+            struct wl_output *output = fullscreen_output(surface, &surface->fullscreen_output_id);
+
+            xdg_toplevel_set_fullscreen(surface->xdg_toplevel, output);
+            asked |= WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN;
+        }
+        if (asked != state)
+        {
+            surface->state_asked = TRUE;
+            surface->asked_state = asked;
         }
         if (surface->window.minimized)
         {
@@ -423,6 +457,21 @@ static void wayland_surface_update_state_toplevel(struct wayland_surface *surfac
     else
     {
         surface->processing.processed = TRUE;
+    }
+
+    /* full screen already, and moved to another output */
+    if ((surface->window.state & state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
+        !surface->window.minimized)
+    {
+        uint32_t id;
+        struct wl_output *output = fullscreen_output(surface, &id);
+
+        if (output && id != surface->fullscreen_output_id)
+        {
+            TRACE("hwnd=%p full screen on output %u, was %u\n", surface->hwnd, id, surface->fullscreen_output_id);
+            surface->fullscreen_output_id = id;
+            xdg_toplevel_set_fullscreen(surface->xdg_toplevel, output);
+        }
     }
 }
 
@@ -742,6 +791,8 @@ static void wayland_configure_window(HWND hwnd)
         return;
     }
 
+    /* the compositor's answer, or its own wish; one that is applied again is neither */
+    if (!surface->requested.acked) surface->state_asked = FALSE;
     surface->processing = surface->requested;
     memset(&surface->requested, 0, sizeof(surface->requested));
 

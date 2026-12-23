@@ -16,6 +16,23 @@ HKCR
             val LocalizedString = s '@%MODULE%,-8964'
             DefaultIcon = s '%MODULE%,-33'
         }
+        '{6DFD7C5C-2451-11d3-A299-00C04F8EF6AF}' = s 'Folder Options'
+        {
+            val InfoTip = s '@%MODULE%,-22924'
+            val LocalizedString = s '@%MODULE%,-22985'
+            DefaultIcon = s '%MODULE%,-210'
+            Shell
+            {
+                Open
+                {
+                    Command = s 'rundll32.exe shell32.dll,Options_RunDLL 0'
+                }
+            }
+            ShellFolder
+            {
+                val Attributes = d '0'
+            }
+        }
         '{00021401-0000-0000-C000-000000000046}' { shellex { MayChangeDefaultMenu } }
     }
 }
@@ -32,6 +49,13 @@ HKLM
                 {
                     NoRemove Explorer
                     {
+                        NoRemove ControlPanel
+                        {
+                            NoRemove NameSpace
+                            {
+                                '{6DFD7C5C-2451-11d3-A299-00C04F8EF6AF}' = s 'Folder Options'
+                            }
+                        }
                         NoRemove Desktop
                         {
                             NoRemove Namespace

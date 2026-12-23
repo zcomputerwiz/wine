@@ -5472,6 +5472,8 @@ static UINT window_min_maximize( HWND hwnd, UINT cmd, RECT *rect )
         /* Restore to normal position */
 
         *rect = wpl.rcNormalPosition;
+        /* the monitor it was on can be gone (BINT-65) */
+        if (desktop_follows_monitors() && !NtUserMonitorFromRect( rect, MONITOR_DEFAULTTONULL )) make_rect_onscreen( rect );
         break;
     }
 

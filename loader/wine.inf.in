@@ -364,6 +364,7 @@ HKCR,inifile\shell\print\command,,2,"""%11%\notepad.exe"" /p ""%1"""
 HKCR,lnkfile,,2,"Shortcut"
 HKCR,lnkfile,"NeverShowExt",2,""
 HKCR,lnkfile,"IsShortcut",2,"yes"
+HKCR,lnkfile,"EditFlags",0x10003,1
 HKCR,.lnk\ShellNew,"Command",2,"rundll32.exe appwiz.cpl,NewLinkHere %1"
 HKCR,lnkfile\CLSID,,2,"{00021401-0000-0000-C000-000000000046}"
 HKCR,lnkfile\shellex\IconHandler,,2,"{00021401-0000-0000-C000-000000000046}"
@@ -445,6 +446,156 @@ HKLM,%CurrentVersion%\Controls Folder\PowerCfg,"DiskSpinDownMax",,"3600"
 HKLM,%CurrentVersion%\Controls Folder\PowerCfg,"DiskSpinDownMin",,"3"
 HKLM,%CurrentVersion%\Controls Folder\PowerCfg,"LastID",,"5"
 HKLM,%CurrentVersion%\Explorer\Advanced,,16
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder,"Type",,"group"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder,"Text",,"Files and Folders"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ClassicViewState,"Type",,"checkbox"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ClassicViewState,"Text",,"Remember each folder's view settings"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ClassicViewState,"HKeyRoot",0x10001,0x80000001
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ClassicViewState,"RegPath",,"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ClassicViewState,"ValueName",,"ClassicViewState"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ClassicViewState,"CheckedValue",0x10001,0
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ClassicViewState,"UncheckedValue",0x10001,1
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ClassicViewState,"DefaultValue",0x10001,0
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ClassicViewState,"Grayed",0x10001,1
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ControlPanelInMyComputer,"Type",,"checkbox"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ControlPanelInMyComputer,"Text",,"Show Control Panel in My Computer"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ControlPanelInMyComputer,"HKeyRoot",0x10001,0x80000001
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ControlPanelInMyComputer,"RegPath",,"Software\Microsoft\Windows\CurrentVersion\Explorer\HideMyComputerIcons"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ControlPanelInMyComputer,"ValueName",,"{21EC2020-3AEA-1069-A2DD-08002B30309D}"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ControlPanelInMyComputer,"CheckedValue",0x10001,0
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ControlPanelInMyComputer,"UncheckedValue",0x10001,1
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ControlPanelInMyComputer,"DefaultValue",0x10001,1
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\DesktopProcess,"Type",,"checkbox"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\DesktopProcess,"Text",,"Launch folder windows in a separate process"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\DesktopProcess,"HKeyRoot",0x10001,0x80000001
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\DesktopProcess,"RegPath",,"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\DesktopProcess,"ValueName",,"SeparateProcess"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\DesktopProcess,"CheckedValue",0x10001,1
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\DesktopProcess,"UncheckedValue",0x10001,0
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\DesktopProcess,"DefaultValue",0x10001,0
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\DesktopProcess,"Grayed",0x10001,1
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\DisableThumbCache,"Type",,"checkbox"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\DisableThumbCache,"Text",,"Do not cache thumbnails"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\DisableThumbCache,"HKeyRoot",0x10001,0x80000001
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\DisableThumbCache,"RegPath",,"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\DisableThumbCache,"ValueName",,"DisableThumbnailCache"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\DisableThumbCache,"CheckedValue",0x10001,1
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\DisableThumbCache,"UncheckedValue",0x10001,0
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\DisableThumbCache,"DefaultValue",0x10001,0
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\DisableThumbCache,"Grayed",0x10001,1
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\FolderSizeTip,"Type",,"checkbox"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\FolderSizeTip,"Text",,"Display file size information in folder tips"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\FolderSizeTip,"HKeyRoot",0x10001,0x80000001
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\FolderSizeTip,"RegPath",,"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\FolderSizeTip,"ValueName",,"FolderContentsInfoTip"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\FolderSizeTip,"CheckedValue",0x10001,1
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\FolderSizeTip,"UncheckedValue",0x10001,0
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\FolderSizeTip,"DefaultValue",0x10001,1
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\FolderSizeTip,"Grayed",0x10001,1
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\FriendlyTree,"Type",,"checkbox"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\FriendlyTree,"Text",,"Display simple folder view in Explorer's Folders list"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\FriendlyTree,"HKeyRoot",0x10001,0x80000001
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\FriendlyTree,"RegPath",,"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\FriendlyTree,"ValueName",,"FriendlyTree"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\FriendlyTree,"CheckedValue",0x10001,1
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\FriendlyTree,"UncheckedValue",0x10001,0
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\FriendlyTree,"DefaultValue",0x10001,1
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\FriendlyTree,"Grayed",0x10001,1
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\Hidden,"Type",,"group"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\Hidden,"Text",,"Hidden files and folders"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\Hidden\NOHIDDEN,"Type",,"radio"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\Hidden\NOHIDDEN,"Text",,"Do not show hidden files and folders"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\Hidden\NOHIDDEN,"HKeyRoot",0x10001,0x80000001
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\Hidden\NOHIDDEN,"RegPath",,"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\Hidden\NOHIDDEN,"ValueName",,"Hidden"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\Hidden\NOHIDDEN,"CheckedValue",0x10001,2
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\Hidden\NOHIDDEN,"DefaultValue",0x10001,2
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\Hidden\SHOWALL,"Type",,"radio"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\Hidden\SHOWALL,"Text",,"Show hidden files and folders"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\Hidden\SHOWALL,"HKeyRoot",0x10001,0x80000001
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\Hidden\SHOWALL,"RegPath",,"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\Hidden\SHOWALL,"ValueName",,"Hidden"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\Hidden\SHOWALL,"CheckedValue",0x10001,1
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\Hidden\SHOWALL,"DefaultValue",0x10001,2
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\HideFileExt,"Type",,"checkbox"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\HideFileExt,"Text",,"Hide extensions for known file types"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\HideFileExt,"HKeyRoot",0x10001,0x80000001
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\HideFileExt,"RegPath",,"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\HideFileExt,"ValueName",,"HideFileExt"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\HideFileExt,"CheckedValue",0x10001,1
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\HideFileExt,"UncheckedValue",0x10001,0
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\HideFileExt,"DefaultValue",0x10001,1
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\NetCrawler,"Type",,"checkbox"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\NetCrawler,"Text",,"Automatically search for network folders and printers"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\NetCrawler,"HKeyRoot",0x10001,0x80000001
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\NetCrawler,"RegPath",,"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\NetCrawler,"ValueName",,"NoNetCrawling"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\NetCrawler,"CheckedValue",0x10001,0
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\NetCrawler,"UncheckedValue",0x10001,1
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\NetCrawler,"DefaultValue",0x10001,0
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\NetCrawler,"Grayed",0x10001,1
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\PersistBrowsers,"Type",,"checkbox"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\PersistBrowsers,"Text",,"Restore previous folder windows at logon"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\PersistBrowsers,"HKeyRoot",0x10001,0x80000001
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\PersistBrowsers,"RegPath",,"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\PersistBrowsers,"ValueName",,"PersistBrowsers"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\PersistBrowsers,"CheckedValue",0x10001,1
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\PersistBrowsers,"UncheckedValue",0x10001,0
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\PersistBrowsers,"DefaultValue",0x10001,0
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\PersistBrowsers,"Grayed",0x10001,1
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ShowCompColor,"Type",,"checkbox"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ShowCompColor,"Text",,"Show encrypted or compressed NTFS files in color"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ShowCompColor,"HKeyRoot",0x10001,0x80000001
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ShowCompColor,"RegPath",,"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ShowCompColor,"ValueName",,"ShowCompColor"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ShowCompColor,"CheckedValue",0x10001,1
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ShowCompColor,"UncheckedValue",0x10001,0
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ShowCompColor,"DefaultValue",0x10001,1
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ShowCompColor,"Grayed",0x10001,1
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ShowFullPath,"Type",,"checkbox"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ShowFullPath,"Text",,"Display the full path in the title bar"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ShowFullPath,"HKeyRoot",0x10001,0x80000001
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ShowFullPath,"RegPath",,"Software\Microsoft\Windows\CurrentVersion\Explorer\CabinetState"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ShowFullPath,"ValueName",,"FullPath"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ShowFullPath,"CheckedValue",0x10001,1
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ShowFullPath,"UncheckedValue",0x10001,0
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ShowFullPath,"DefaultValue",0x10001,0
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ShowFullPathAddress,"Type",,"checkbox"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ShowFullPathAddress,"Text",,"Display the full path in the address bar"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ShowFullPathAddress,"HKeyRoot",0x10001,0x80000001
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ShowFullPathAddress,"RegPath",,"Software\Microsoft\Windows\CurrentVersion\Explorer\CabinetState"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ShowFullPathAddress,"ValueName",,"FullPathAddress"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ShowFullPathAddress,"CheckedValue",0x10001,1
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ShowFullPathAddress,"UncheckedValue",0x10001,0
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ShowFullPathAddress,"DefaultValue",0x10001,1
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ShowInfoTip,"Type",,"checkbox"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ShowInfoTip,"Text",,"Show pop-up description for folder and desktop items"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ShowInfoTip,"HKeyRoot",0x10001,0x80000001
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ShowInfoTip,"RegPath",,"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ShowInfoTip,"ValueName",,"ShowInfoTip"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ShowInfoTip,"CheckedValue",0x10001,1
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ShowInfoTip,"UncheckedValue",0x10001,0
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ShowInfoTip,"DefaultValue",0x10001,1
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\ShowInfoTip,"Grayed",0x10001,1
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\SuperHidden,"Type",,"checkbox"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\SuperHidden,"Text",,"Hide protected operating system files (Recommended)"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\SuperHidden,"HKeyRoot",0x10001,0x80000001
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\SuperHidden,"RegPath",,"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\SuperHidden,"ValueName",,"ShowSuperHidden"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\SuperHidden,"CheckedValue",0x10001,0
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\SuperHidden,"UncheckedValue",0x10001,1
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\SuperHidden,"DefaultValue",0x10001,0
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\SuperHidden,"WarningIfNotDefault",,"These files belong to the operating system. A computer on which they are changed or deleted may stop working. Do you want to see them all the same?"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\SuperHidden\Policy\DontShowSuperHidden,,16
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\WebViewBarricade,"Type",,"checkbox"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\WebViewBarricade,"Text",,"Display the contents of system folders"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\WebViewBarricade,"HKeyRoot",0x10001,0x80000001
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\WebViewBarricade,"RegPath",,"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\WebViewBarricade,"ValueName",,"WebViewBarricade"
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\WebViewBarricade,"CheckedValue",0x10001,1
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\WebViewBarricade,"UncheckedValue",0x10001,0
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\WebViewBarricade,"DefaultValue",0x10001,0
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\WebViewBarricade,"Grayed",0x10001,1
 HKLM,%CurrentVersion%\Explorer\AutoplayHandlers,,16
 HKLM,%CurrentVersion%\Explorer\DriveIcons,,16
 HKLM,%CurrentVersion%\Explorer\KindMap,,16

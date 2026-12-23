@@ -1058,6 +1058,7 @@ struct device_manager_ctx
     struct list vulkan_gpus;
     struct list opengl_gpus;
     BOOL has_primary;
+    BOOL host_monitors; /* a virtual desktop with the several monitors of the host */
     /* for the virtual desktop settings */
     BOOL is_primary;
     DEVMODEW primary;
@@ -1924,9 +1925,11 @@ static void add_source( const char *name, UINT state_flags, UINT dpi, void *para
     assert( !list_empty( &gpus ) );
     gpu = LIST_ENTRY( list_tail( &gpus ), struct gpu, entry );
 
-    /* in virtual desktop mode, report all physical sources as detached */
+    /* in virtual desktop mode, report all physical sources as detached, unless the desktop has the host's monitors */
     is_primary = !!(state_flags & DISPLAY_DEVICE_PRIMARY_DEVICE);
-    if (is_virtual_desktop()) state_flags &= ~(DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE);
+    if ((state_flags & WINE_DISPLAY_DEVICE_MULTIPLE) && is_host_monitors_desktop()) ctx->host_monitors = TRUE;
+    state_flags &= ~WINE_DISPLAY_DEVICE_MULTIPLE;
+    if (is_virtual_desktop() && !ctx->host_monitors) state_flags &= ~(DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE);
 
     if (!(source = calloc( 1, sizeof(*source) ))) return;
     source->refcount = 1;
@@ -2920,6 +2923,48 @@ static BOOL get_default_desktop_size( DWORD *width, DWORD *height )
     return TRUE;
 }
 
+/* The virtual source of a desktop with the host's monitors has the size of the host's one. Its stored mode is of an old
+ * monitor when several were active since, or when the host's size is another one (a laptop that is docked and closed); a
+ * program's mode stays while the host's is the same. The host has no size while its only monitor is off: then the last one
+ * is taken, and the stored mode stays. */
+static void update_virtual_source_mode( struct device_manager_ctx *ctx )
+{
+    static const WCHAR currentW[] = {'C','u','r','r','e','n','t',0}, registryW[] = {'R','e','g','i','s','t','r','y',0};
+    static const WCHAR hostW[] = {'H','o','s','t',0};
+    char path[MAX_PATH], buffer[offsetof(KEY_VALUE_PARTIAL_INFORMATION, Data[sizeof(SIZE)])];
+    KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buffer;
+    SIZE host = { ctx->primary.dmPelsWidth, ctx->primary.dmPelsHeight }, last = {0};
+    struct gpu *gpu;
+    HKEY hkey;
+
+    if (list_empty( &gpus )) return;
+    gpu = LIST_ENTRY( list_tail( &gpus ), struct gpu, entry );  /* as add_virtual_source */
+    snprintf( path, sizeof(path), "%s\\%s\\Video\\%s\\Sources\\%s", config_keyA,
+              control_keyA + strlen( "\\Registry\\Machine" ), gpu->guid, "Virtual" );
+    if (!(hkey = reg_create_ascii_key( NULL, path, REG_OPTION_VOLATILE, NULL ))) return;
+    if (query_reg_ascii_value( hkey, "Host", value, sizeof(buffer) ) == sizeof(last)) memcpy( &last, value->Data, sizeof(last) );
+
+    if (host.cx && host.cy)
+    {
+        if (ctx->host_monitors || (last.cx && memcmp( &last, &host, sizeof(host) )))
+        {
+            reg_delete_value( hkey, currentW );
+            reg_delete_value( hkey, registryW );
+        }
+        set_reg_value( hkey, hostW, REG_BINARY, &host, sizeof(host) );
+    }
+    else if (last.cx && last.cy)
+    {
+        ctx->primary.dmFields = DM_DISPLAYORIENTATION | DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFLAGS |
+                                DM_DISPLAYFREQUENCY | DM_POSITION;
+        ctx->primary.dmBitsPerPel = 32;
+        ctx->primary.dmDisplayFrequency = 60;
+        ctx->primary.dmPelsWidth = last.cx;
+        ctx->primary.dmPelsHeight = last.cy;
+    }
+    NtClose( hkey );
+}
+
 static BOOL add_virtual_source( struct device_manager_ctx *ctx )
 {
     DEVMODEW current = {.dmSize = sizeof(current)}, initial = ctx->primary, maximum = ctx->primary, *modes;
@@ -2971,8 +3016,11 @@ static BOOL add_virtual_source( struct device_manager_ctx *ctx )
     {
         current = ctx->primary;
         current.dmDisplayFrequency = 60;
-        current.dmPelsWidth = initial.dmPelsWidth;
-        current.dmPelsHeight = initial.dmPelsHeight;
+        if (!is_host_monitors_desktop()) /* else the host's size: update_virtual_source_mode */
+        {
+            current.dmPelsWidth = initial.dmPelsWidth;
+            current.dmPelsHeight = initial.dmPelsHeight;
+        }
     }
 
     monitor.rc_monitor.right = current.dmPelsWidth;
@@ -2995,7 +3043,12 @@ static UINT update_display_devices( struct device_manager_ctx *ctx )
 
     if (!(status = user_driver->pUpdateDisplayDevices( &device_manager, ctx )))
     {
-        if (ctx->source_count && is_virtual_desktop()) return add_virtual_source( ctx );
+        if (ctx->source_count && is_virtual_desktop() && !ctx->host_monitors)
+        {
+            if (is_host_monitors_desktop()) update_virtual_source_mode( ctx );
+            return add_virtual_source( ctx );
+        }
+        if (ctx->host_monitors) update_virtual_source_mode( ctx );
         return status;
     }
 
@@ -3102,6 +3155,115 @@ BOOL update_display_cache( BOOL force )
     if (!lock_display_devices( force )) return FALSE;
     unlock_display_devices();
     return TRUE;
+}
+
+struct monitor_place
+{
+    char path[MAX_PATH];   /* of its source: the same output of the host keeps it */
+    RECT monitor, work;
+};
+
+static UINT get_monitor_places( struct monitor_place *places, UINT max )
+{
+    struct monitor *monitor;
+    UINT count = 0;
+
+    if (!lock_display_devices( FALSE )) return 0;
+    LIST_FOR_EACH_ENTRY( monitor, &monitors, struct monitor, entry )
+    {
+        MONITORINFO info = {.cbSize = sizeof(info)};
+        if (count == max) break;
+        if (!monitor->source || !is_monitor_active( monitor )) continue;
+        monitor_get_info( monitor, &info, get_thread_dpi() );
+        strcpy( places[count].path, monitor->source->path );
+        places[count].monitor = info.rcMonitor;
+        places[count++].work = info.rcWork;
+    }
+    unlock_display_devices();
+    return count;
+}
+
+/* A maximized window has its frame outside of the work area, equally on each side. The old work area can be out of date
+ * (the taskbar sets it at any time), so the frame's width is taken where the window leaves its monitor; the taskbar is
+ * at one side only. */
+static RECT maximized_rect( const RECT *rect, const struct monitor_place *from, const RECT *work )
+{
+    int frame = max( max( from->monitor.left - rect->left, rect->right - from->monitor.right ),
+                     max( from->monitor.top - rect->top, rect->bottom - from->monitor.bottom ));
+    RECT ret = *work;
+
+    frame = max( frame, 0 );
+    ret.left -= frame;
+    ret.top -= frame;
+    ret.right += frame;
+    ret.bottom += frame;
+    return ret;
+}
+
+/* The monitors of a desktop with those of the host (BINT-65) have changed: in the desktop's process, the windows follow
+ * their monitor when it is somewhere else or has another size, and go to the primary monitor when theirs is gone.
+ * Minimized windows are left, restoring them looks for a monitor. */
+void move_windows_with_monitors(void)
+{
+    static struct monitor_place old[16];
+    static UINT old_count;
+    struct monitor_place new[ARRAY_SIZE(old)];
+    UINT new_count, context, i, j, k;
+    HWND *list = NULL;
+
+    context = NtUserSetThreadDpiAwarenessContext( NTUSER_DPI_PER_MONITOR_AWARE );
+    if ((new_count = get_monitor_places( new, ARRAY_SIZE(new) )) && old_count &&
+        desktop_follows_monitors()) /* else only remembered: the shell can set this after the desktop window is made */
+        list = list_window_children( get_desktop_window() );
+    TRACE( "%u monitors, before %u, windows follow %u\n", new_count, old_count, !!list );
+    for (i = 0; list && list[i]; i++)
+    {
+        UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS, best = 0;
+        DWORD style = get_window_long( list[i], GWL_STYLE );
+        struct monitor_place *from = NULL, *to = NULL;
+        RECT rect, common, moved, all = {0};
+
+        if ((style & (WS_VISIBLE | WS_MINIMIZE)) != WS_VISIBLE) continue;
+        if (!get_window_rect( list[i], &rect, get_thread_dpi() ) || IsRectEmpty( &rect )) continue;
+        for (j = 0; j < old_count; j++)
+        {
+            union_rect( &all, &all, &old[j].monitor );
+            if (!intersect_rect( &common, &rect, &old[j].monitor )) continue;
+            k = (common.right - common.left) * (common.bottom - common.top);
+            if (k > best) { best = k; from = &old[j]; }
+        }
+        /* outside of all of them before: a program's own choice; over all of them: the shell's desktop view */
+        if (!from || (old_count > 1 && EqualRect( &rect, &all ))) continue;
+        for (j = 0; j < new_count; j++) if (!strcmp( new[j].path, from->path )) to = &new[j];
+        if (!to) for (j = 0; j < new_count; j++) if (!new[j].monitor.left && !new[j].monitor.top) to = &new[j];
+        /* a changed work area alone concerns maximized windows only */
+        if (!to || (EqualRect( &to->monitor, &from->monitor ) &&
+                    (!(style & WS_MAXIMIZE) || EqualRect( &to->work, &from->work )))) continue;
+
+        if (EqualRect( &rect, &from->monitor )) moved = to->monitor;
+        else if ((style & WS_MAXIMIZE) && /* and not a program's own, smaller size */
+                 (rect.right - rect.left >= from->work.right - from->work.left ||
+                  rect.bottom - rect.top >= from->work.bottom - from->work.top))
+            moved = maximized_rect( &rect, from, &to->work );
+        else
+        {
+            int dx, dy;
+            moved = rect;
+            OffsetRect( &moved, to->monitor.left - from->monitor.left, to->monitor.top - from->monitor.top );
+            /* a smaller monitor: as much of it as there is room for */
+            dx = min( 0, max( to->work.right - moved.right, to->work.left - moved.left ));
+            dy = min( 0, max( to->work.bottom - moved.bottom, to->work.top - moved.top ));
+            OffsetRect( &moved, dx, dy );
+            flags |= SWP_NOSIZE;
+        }
+        if (EqualRect( &moved, &rect )) continue;
+        TRACE( "%p %s -> %s\n", list[i], wine_dbgstr_rect( &rect ), wine_dbgstr_rect( &moved ));
+        NtUserSetWindowPos( list[i], 0, moved.left, moved.top, moved.right - moved.left, moved.bottom - moved.top, flags );
+    }
+    free( list );
+    if (new_count) memcpy( old, new, new_count * sizeof(*new) );
+    if (new_count) old_count = new_count;
+    NtUserSetThreadDpiAwarenessContext( context );
 }
 
 /* SPI_SETWORKAREA: like on Windows, the work area belongs to the monitor and every process sees it, so windows
@@ -4666,6 +4828,25 @@ static BOOL get_primary_source_mode( DEVMODEW *mode )
     return ret;
 }
 
+/* whether the host's monitors are others than at the last call; the desktop window's thread only */
+static BOOL host_monitors_changed(void)
+{
+    static struct monitor_place old[16];
+    static UINT old_count;
+    struct monitor_place new[ARRAY_SIZE(old)];
+    UINT i, count, context = NtUserSetThreadDpiAwarenessContext( NTUSER_DPI_PER_MONITOR_AWARE );
+    BOOL changed;
+
+    count = get_monitor_places( new, ARRAY_SIZE(new) );
+    NtUserSetThreadDpiAwarenessContext( context );
+    changed = count != old_count;
+    for (i = 0; i < count && !changed; i++)
+        changed = strcmp( new[i].path, old[i].path ) || !EqualRect( &new[i].monitor, &old[i].monitor );
+    if (changed) memcpy( old, new, count * sizeof(*new) );
+    old_count = count;
+    return changed;
+}
+
 static void display_mode_changed( BOOL broadcast )
 {
     DEVMODEW current_mode = {.dmSize = sizeof(DEVMODEW)};
@@ -4682,8 +4863,15 @@ static void display_mode_changed( BOOL broadcast )
     }
 
     if (!broadcast)
+    {
         send_message( get_desktop_window(), WM_DISPLAYCHANGE, current_mode.dmBitsPerPel,
                       MAKELPARAM( current_mode.dmPelsWidth, current_mode.dmPelsHeight ) );
+        /* a monitor plugged, unplugged or changed by the host: all windows are told, as on Windows. Each output of the
+         * host reports for itself, so only once per change, and without waiting for programs that hang. */
+        if (desktop_follows_monitors() && host_monitors_changed())
+            send_notify_message( HWND_BROADCAST, WM_DISPLAYCHANGE, current_mode.dmBitsPerPel,
+                                 MAKELPARAM( current_mode.dmPelsWidth, current_mode.dmPelsHeight ), FALSE );
+    }
     else
     {
         /* broadcast to all the windows as well if an application changed the display settings */
@@ -4696,6 +4884,19 @@ static void display_mode_changed( BOOL broadcast )
         /* post clip_fullscreen_window request to the foreground window */
         NtUserPostMessage( NtUserGetForegroundWindow(), WM_WINE_CLIPCURSOR, SET_CURSOR_FSCLIP, 0 );
     }
+}
+
+static unsigned int active_unique_monitor_count(void)
+{
+    struct monitor *monitor;
+    unsigned int count = 0;
+
+    LIST_FOR_EACH_ENTRY(monitor, &monitors, struct monitor, entry)
+    {
+        if (is_monitor_active( monitor ) && !monitor->is_clone)
+            count++;
+    }
+    return count;
 }
 
 static LONG apply_display_settings( struct source *target, const DEVMODEW *devmode,
@@ -4736,7 +4937,8 @@ static LONG apply_display_settings( struct source *target, const DEVMODEW *devmo
     place_all_displays( displays, primary_name );
 
     /* use the default implementation in virtual desktop mode */
-    if (is_virtual_desktop() || emulate_modeset) ret = DISP_CHANGE_SUCCESSFUL;
+    if ((is_virtual_desktop() && !(is_host_monitors_desktop() && active_unique_monitor_count() > 1)) || emulate_modeset)
+        ret = DISP_CHANGE_SUCCESSFUL;
     else ret = user_driver->pChangeDisplaySettings( displays, primary_name, hwnd, flags, lparam );
 
     if (ret == DISP_CHANGE_SUCCESSFUL)
@@ -4866,19 +5068,6 @@ struct monitor_enum_info
     HANDLE handle;
     RECT rect;
 };
-
-static unsigned int active_unique_monitor_count(void)
-{
-    struct monitor *monitor;
-    unsigned int count = 0;
-
-    LIST_FOR_EACH_ENTRY(monitor, &monitors, struct monitor, entry)
-    {
-        if (is_monitor_active( monitor ) && !monitor->is_clone)
-            count++;
-    }
-    return count;
-}
 
 INT get_display_depth( UNICODE_STRING *name )
 {

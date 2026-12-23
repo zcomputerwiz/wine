@@ -393,6 +393,7 @@ C_ASSERT( sizeof(struct drag_drop_post_params) == offsetof(struct drag_drop_post
 
 /* CreateDesktop wine specific flag */
 #define DF_WINE_SHELL_DESKTOP     0x20000000   /* a shell runs on it: it stays when no other program is left */
+#define DF_WINE_HOST_MONITORS     0x10000000   /* windows follow the monitors of the host; a virtual desktop has them when there are several */
 #define DF_WINE_ROOT_DESKTOP      0x40000000
 #define DF_WINE_VIRTUAL_DESKTOP   0x80000000
 

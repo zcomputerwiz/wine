@@ -384,7 +384,8 @@ BOOL X11DRV_ProcessEvents( DWORD mask )
 
     XFlush( gdi_display );
     if (count) TRACE( "processed %d events\n", count );
-    NtUserSendHardwareInput( NULL, SEND_HWMSG_RAWINPUT, &input, 0 ); /* flush win32u accumulated motion */
+    /* flush win32u accumulated motion; it goes with these flags, not with those it came with (send_mouse_input) */
+    NtUserSendHardwareInput( NULL, SEND_HWMSG_RAWINPUT | (is_virtual_desktop() ? SEND_HWMSG_KEEP_ZORDER : 0), &input, 0 );
 
     if (mask != QS_ALLINPUT || check_fd_events( ConnectionNumber( data->display ), POLLIN )) return FALSE;
     XFlush( data->display ); /* all events have been processed, flush any pending request */

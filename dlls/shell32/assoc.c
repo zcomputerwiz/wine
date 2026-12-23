@@ -367,6 +367,20 @@ static HRESULT ASSOC_GetCommand(IQueryAssociationsImpl *This, const WCHAR *extra
   if (ret) return HRESULT_FROM_WIN32(ret);
 
   hr = ASSOC_GetValue(hkeyCommand, NULL, (void**)command, NULL);
+  if (hr == S_OK)
+  {
+      DWORD type, len;
+      WCHAR *expanded;
+
+      /* a command is often stored with %SystemRoot% or %ProgramFiles% */
+      if (!RegQueryValueExW(hkeyCommand, NULL, NULL, &type, NULL, NULL) && type == REG_EXPAND_SZ &&
+          (len = ExpandEnvironmentStringsW(*command, NULL, 0)) && (expanded = malloc(len * sizeof(WCHAR))))
+      {
+          ExpandEnvironmentStringsW(*command, expanded, len);
+          free(*command);
+          *command = expanded;
+      }
+  }
   RegCloseKey(hkeyCommand);
   return hr;
 }

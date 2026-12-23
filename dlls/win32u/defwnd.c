@@ -3385,6 +3385,7 @@ LRESULT desktop_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, 
                       guid->Data4[4], guid->Data4[5], guid->Data4[6], guid->Data4[7] );
             NtAddAtom( bufferW, asciiz_to_unicode( bufferW, buffer ) - sizeof(WCHAR), &atom );
             NtUserSetProp( hwnd, wine_display_device_guidW, ULongToHandle( atom ) );
+            move_windows_with_monitors(); /* only remembers the monitors now */
         }
         return TRUE;
     }
@@ -3398,7 +3399,11 @@ LRESULT desktop_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, 
         RECT new_rect = get_virtual_screen_rect( 0, MDT_DEFAULT ), old_rect = virtual_rect;
         UINT context, flags = 0;
 
-        if (EqualRect( &new_rect, &old_rect )) return TRUE;
+        if (EqualRect( &new_rect, &old_rect ))
+        {
+            move_windows_with_monitors();
+            return TRUE;
+        }
         virtual_rect = new_rect;
 
         TRACE( "desktop %p change from %s to %s\n", hwnd, wine_dbgstr_rect( &old_rect ), wine_dbgstr_rect( &new_rect ) );
@@ -3423,6 +3428,7 @@ LRESULT desktop_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, 
             update_window_state( children[i] );
         }
         free( children );
+        move_windows_with_monitors();
 
         return 0;
     }

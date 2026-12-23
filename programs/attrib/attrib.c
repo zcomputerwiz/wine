@@ -270,8 +270,8 @@ int __cdecl wmain(int argc, WCHAR *argv[])
                 return 0;
             }
             switch (param[0]) {
-            case '+': attrib_set = attrib; break;
-            case '-': attrib_clear = attrib; break;
+            case '+': attrib_set |= attrib; break;
+            case '-': attrib_clear |= attrib; break;
             }
         } else if (param[0] == '/') {
             if (((param[1] == 'D') || (param[1] == 'd')) && !param[2]) {

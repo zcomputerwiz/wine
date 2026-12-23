@@ -1617,6 +1617,7 @@ struct x11drv_window_surface
     struct x11drv_image  *image;
     BOOL                  byteswap;
     BOOL                  keep_alpha;  /* DWM glass (DwmAlpha): the pixels' alpha reaches the compositor */
+    BOOL                  shape_synced; /* the window has this surface's shape, not the one of the surface before it */
 };
 
 static struct x11drv_window_surface *get_x11_surface( struct window_surface *surface )
@@ -1816,6 +1817,8 @@ static void x11drv_surface_set_clip( struct window_surface *window_surface, cons
 /***********************************************************************
  *           x11drv_surface_flush
  */
+/* Called with the surface's lock held: it must not take the window data lock. sync_window_surface_shape and
+ * sync_empty_window_shape take the surface's lock with the window data locked (the Wayland driver has the other order). */
 static BOOL x11drv_surface_flush( struct window_surface *window_surface, const RECT *rect, const RECT *dirty,
                                   const BITMAPINFO *color_info, const void *color_bits, BOOL shape_changed,
                                   const BITMAPINFO *shape_info, const void *shape_bits )
@@ -1856,6 +1859,11 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
             for (x = dirty->left; x < dirty->right; x++)
                 ptr[x] |= alpha_bits;
     }
+
+    /* the window can still have the shape of the surface before this one, which a surface without a shape never reports
+     * as a change: a window that lost its region and then grew stayed cut to its old size (BINT-73) */
+    if (!surface->shape_synced && !shape_bits) shape_changed = TRUE;
+    surface->shape_synced = TRUE;
 
     if (shape_changed)
     {
@@ -1991,6 +1999,48 @@ static BOOL enable_direct_drawing( struct x11drv_win_data *data, BOOL layered )
     if (data->client_window) return TRUE; /* draw directly to the window */
     if (!client_side_graphics) return TRUE; /* draw directly to the window */
     return FALSE;
+}
+
+/* A new window surface, or none, takes over a window that can still have the shape of the surface before it. A surface
+ * clears that with its first flush, but a program that only draws with OpenGL or Vulkan never flushes one (BINT-73).
+ * win_data lock held. */
+void sync_window_surface_shape( struct x11drv_win_data *data, struct window_surface *window_surface )
+{
+#ifdef HAVE_LIBXSHAPE
+    BOOL clear = FALSE;
+
+    if (!client_side_graphics || !data->whole_window || IsRectEmpty( &data->rects.window )) return;
+
+    if (!window_surface)
+    {
+        /* drawn directly: a region or a color key keeps the last shape, as nothing else would set it */
+        BOOL unshaped = !data->shaped && !data->layered;
+        clear = unshaped && !data->unshaped;
+        data->unshaped = unshaped;
+    }
+    else
+    {
+        data->unshaped = FALSE;
+        if (window_surface->funcs != &x11drv_surface_funcs) return;
+        /* UpdateLayeredWindow draws and sets the alpha mask only after this: the old shape stays until its flush, else
+         * the transparent parts would be seen for a moment at each change of size */
+        if (data->layered) return;
+        /* read without the lock: it only ever becomes TRUE, and a drawing thread can hold the lock for long */
+        if (get_x11_surface( window_surface )->shape_synced) return;
+        pthread_mutex_lock( &window_surface->mutex );
+        if (!get_x11_surface( window_surface )->shape_synced && !window_surface->shape_region &&
+            !window_surface->shape_bitmap && window_surface->color_key == CLR_INVALID && !window_surface->alpha_mask)
+            clear = get_x11_surface( window_surface )->shape_synced = TRUE;
+        pthread_mutex_unlock( &window_surface->mutex );
+    }
+
+    if (clear)
+    {
+        TRACE( "hwnd %p/%lx surface %p has no shape\n", data->hwnd, data->whole_window, window_surface );
+        XShapeCombineMask( gdi_display, data->whole_window, ShapeBounding, 0, 0, None, ShapeSet );
+        XFlush( gdi_display );
+    }
+#endif
 }
 
 /***********************************************************************
