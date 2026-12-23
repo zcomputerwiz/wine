@@ -1999,6 +1999,43 @@ static BOOL enable_direct_drawing( struct x11drv_win_data *data, BOOL layered )
     return FALSE;
 }
 
+/* A new window surface, or none, takes over a window that can still have the shape of the surface before it. A surface
+ * clears that with its first flush, but a program that only draws with OpenGL or Vulkan never flushes one (BINT-73).
+ * win_data lock held. */
+void sync_window_surface_shape( struct x11drv_win_data *data, struct window_surface *window_surface )
+{
+#ifdef HAVE_LIBXSHAPE
+    BOOL clear = FALSE;
+
+    if (!client_side_graphics || !data->whole_window || IsRectEmpty( &data->rects.window )) return;
+
+    if (!window_surface)
+    {
+        /* drawn directly: a region or a color key keeps the last shape, as nothing else would set it */
+        BOOL unshaped = !data->shaped && !data->layered;
+        clear = unshaped && !data->unshaped;
+        data->unshaped = unshaped;
+    }
+    else
+    {
+        data->unshaped = FALSE;
+        if (window_surface->funcs != &x11drv_surface_funcs) return;
+        pthread_mutex_lock( &window_surface->mutex );
+        if (!get_x11_surface( window_surface )->shape_synced && !window_surface->shape_region &&
+            !window_surface->shape_bitmap && window_surface->color_key == CLR_INVALID && !window_surface->alpha_mask)
+            clear = get_x11_surface( window_surface )->shape_synced = TRUE;
+        pthread_mutex_unlock( &window_surface->mutex );
+    }
+
+    if (clear)
+    {
+        TRACE( "hwnd %p/%lx surface %p has no shape\n", data->hwnd, data->whole_window, window_surface );
+        XShapeCombineMask( gdi_display, data->whole_window, ShapeBounding, 0, 0, None, ShapeSet );
+        XFlush( gdi_display );
+    }
+#endif
+}
+
 /***********************************************************************
  *      CreateWindowSurface   (X11DRV.@)
  */

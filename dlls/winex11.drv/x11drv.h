@@ -695,6 +695,7 @@ struct x11drv_win_data
     UINT        managed : 1;    /* is window managed? */
     UINT        embedded : 1;   /* is window an XEMBED client? */
     UINT        shaped : 1;     /* is window using a custom region shape? */
+    UINT        unshaped : 1;   /* was the shape cleared since the window lost its surface? */
     UINT        layered : 1;    /* is window layered and with valid attributes? */
     UINT        use_alpha : 1;  /* does window use an alpha channel? */
     UINT        skip_taskbar : 1; /* does window should be deleted from taskbar */
@@ -758,6 +759,7 @@ extern void attach_client_window( struct x11drv_win_data *data, Window client_wi
 extern void destroy_client_window( HWND hwnd, Window client_window );
 extern void set_window_visual( struct x11drv_win_data *data, const XVisualInfo *vis, BOOL use_alpha );
 extern void sync_window_dwm_margins( struct x11drv_win_data *data );
+extern void sync_window_surface_shape( struct x11drv_win_data *data, struct window_surface *window_surface );
 extern BOOL window_dwm_alpha( HWND hwnd );
 extern void change_systray_owner( Display *display, Window systray_window );
 extern BOOL update_clipboard( HWND hwnd );
