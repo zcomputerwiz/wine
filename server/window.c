@@ -1218,7 +1218,8 @@ static void screen_to_client( struct window *win, int *x, int *y, unsigned int d
 int is_window_visible( user_handle_t window )
 {
     struct window *win = get_user_object( window, NTUSER_OBJ_WINDOW );
-    for (;;)
+    if (!win) return 0;
+    while (win)
     {
         if (!is_visible( win )) return 0;
         win = win->parent;
