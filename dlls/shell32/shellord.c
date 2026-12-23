@@ -415,43 +415,46 @@ VOID WINAPI SHGetSetSettings(LPSHELLSTATE lpss, DWORD dwMask, BOOL bSet)
 
     if (bSet)
     {
+        SHELLSTATE old = state;
         HKEY hkey = NULL;
-        BOOL changed = FALSE;
+        BOOL written = FALSE;
 
         if (RegCreateKeyExW(HKEY_CURRENT_USER, explorer_adv_keyW, 0, NULL, 0, KEY_SET_VALUE, NULL, &hkey, NULL) != ERROR_SUCCESS)
             hkey = NULL;
 
         if (dwMask & SSF_SHOWALLOBJECTS)
-            changed |= write_adv_dword(hkey, L"Hidden", lpss->fShowAllObjects ? 1 : 2);
+            written |= write_adv_dword(hkey, L"Hidden", lpss->fShowAllObjects ? 1 : 2);
         if (dwMask & SSF_SHOWEXTENSIONS)
-            changed |= write_adv_dword(hkey, L"HideFileExt", lpss->fShowExtensions ? 0 : 1);
+            written |= write_adv_dword(hkey, L"HideFileExt", lpss->fShowExtensions ? 0 : 1);
         if (dwMask & SSF_SHOWCOMPCOLOR)
-            changed |= write_adv_dword(hkey, L"ShowCompColor", lpss->fShowCompColor ? 1 : 0);
+            written |= write_adv_dword(hkey, L"ShowCompColor", lpss->fShowCompColor ? 1 : 0);
         if (dwMask & SSF_DONTPRETTYPATH)
-            changed |= write_adv_dword(hkey, L"DontPrettyPath", lpss->fDontPrettyPath ? 1 : 0);
+            written |= write_adv_dword(hkey, L"DontPrettyPath", lpss->fDontPrettyPath ? 1 : 0);
         if (dwMask & SSF_SHOWATTRIBCOL)
-            changed |= write_adv_dword(hkey, L"ShowAttribCol", lpss->fShowAttribCol ? 1 : 0);
+            written |= write_adv_dword(hkey, L"ShowAttribCol", lpss->fShowAttribCol ? 1 : 0);
         if (dwMask & SSF_MAPNETDRVBUTTON)
-            changed |= write_adv_dword(hkey, L"MapNetDrvBtn", lpss->fMapNetDrvBtn ? 1 : 0);
+            written |= write_adv_dword(hkey, L"MapNetDrvBtn", lpss->fMapNetDrvBtn ? 1 : 0);
         if (dwMask & SSF_SHOWINFOTIP)
-            changed |= write_adv_dword(hkey, L"ShowInfoTip", lpss->fShowInfoTip ? 1 : 0);
+            written |= write_adv_dword(hkey, L"ShowInfoTip", lpss->fShowInfoTip ? 1 : 0);
         if (dwMask & SSF_HIDEICONS)
-            changed |= write_adv_dword(hkey, L"HideIcons", lpss->fHideIcons ? 1 : 0);
+            written |= write_adv_dword(hkey, L"HideIcons", lpss->fHideIcons ? 1 : 0);
         if (dwMask & SSF_WEBVIEW)
-            changed |= write_adv_dword(hkey, L"WebView", lpss->fWebView ? 1 : 0);
+            written |= write_adv_dword(hkey, L"WebView", lpss->fWebView ? 1 : 0);
         if (dwMask & SSF_FILTER)
-            changed |= write_adv_dword(hkey, L"Filter", lpss->fFilter ? 1 : 0);
+            written |= write_adv_dword(hkey, L"Filter", lpss->fFilter ? 1 : 0);
         if (dwMask & SSF_SHOWSUPERHIDDEN)
-            changed |= write_adv_dword(hkey, L"ShowSuperHidden", lpss->fShowSuperHidden ? 1 : 0);
+            written |= write_adv_dword(hkey, L"ShowSuperHidden", lpss->fShowSuperHidden ? 1 : 0);
         if (dwMask & SSF_NONETCRAWLING)
-            changed |= write_adv_dword(hkey, L"NoNetCrawling", lpss->fNoNetCrawling ? 1 : 0);
+            written |= write_adv_dword(hkey, L"NoNetCrawling", lpss->fNoNetCrawling ? 1 : 0);
         if (dwMask & SSF_SEPPROCESS)
-            changed |= write_adv_dword(hkey, L"SeparateProcess", lpss->fSepProcess ? 1 : 0);
+            written |= write_adv_dword(hkey, L"SeparateProcess", lpss->fSepProcess ? 1 : 0);
 
         if (hkey) RegCloseKey(hkey);
 
         copy_masked_shellstate(&state, lpss, dwMask);
-        if (write_shell_state_binary(&state) || changed)
+        if (dwMask & SSF_SHOWALLOBJECTS) state.fShowSysFiles = !state.fShowAllObjects;   /* "Hidden" holds both */
+        written |= write_shell_state_binary(&state);
+        if (written && memcmp(&state, &old, sizeof(state)))
             SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"ShellState",
                                 SMTO_ABORTIFHUNG, 1000, NULL);
     }

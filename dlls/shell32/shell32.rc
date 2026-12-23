@@ -288,6 +288,7 @@ the folder?"
         IDS_FOLDER_OPTIONS_RESET_TITLE      "Folder views"
         IDS_FOLDER_OPTIONS_RESET_PROMPT     "Are you sure you want to reset all folders to their default view settings?"
         IDS_FOLDER_OPTIONS_APPLY_PROMPT     "Are you sure you want to set all folders to match this folder's current view settings?"
+        IDS_FOLDER_OPTIONS_WARNING          "Warning"
         IDS_FOLDER_OPTIONS_INFOTIP          "Customizes the display of files and folders and changes file associations."
         IDS_FOLDER_OPTIONS                  "Folder Options"
 

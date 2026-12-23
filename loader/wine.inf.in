@@ -584,6 +584,7 @@ HKLM,%CurrentVersion%\Explorer\Advanced\Folder\SuperHidden,"ValueName",,"ShowSup
 HKLM,%CurrentVersion%\Explorer\Advanced\Folder\SuperHidden,"CheckedValue",0x10001,0
 HKLM,%CurrentVersion%\Explorer\Advanced\Folder\SuperHidden,"UncheckedValue",0x10001,1
 HKLM,%CurrentVersion%\Explorer\Advanced\Folder\SuperHidden,"DefaultValue",0x10001,0
+HKLM,%CurrentVersion%\Explorer\Advanced\Folder\SuperHidden,"WarningIfNotDefault",,"These files belong to the operating system. A computer on which they are changed or deleted may stop working. Do you want to see them all the same?"
 HKLM,%CurrentVersion%\Explorer\Advanced\Folder\SuperHidden\Policy\DontShowSuperHidden,,16
 HKLM,%CurrentVersion%\Explorer\Advanced\Folder\WebViewBarricade,"Type",,"checkbox"
 HKLM,%CurrentVersion%\Explorer\Advanced\Folder\WebViewBarricade,"Text",,"Display the contents of system folders"

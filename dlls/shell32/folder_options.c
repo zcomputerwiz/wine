@@ -315,6 +315,7 @@ struct adv_item
 {
     enum adv_kind kind;
     WCHAR text[128];
+    WCHAR warning[256];   /* asked when the user leaves the default */
     HKEY root;
     WCHAR reg_path[128];
     WCHAR value_name[64];
@@ -510,6 +511,7 @@ static void view_load_registry_key(struct view_state *vs, HKEY hkey, HTREEITEM p
                 item->root = HKEY_CURRENT_USER;
             read_reg_sz(hsub, L"RegPath", item->reg_path, ARRAY_SIZE(item->reg_path));
             read_reg_sz(hsub, L"ValueName", item->value_name, ARRAY_SIZE(item->value_name));
+            read_reg_sz(hsub, L"WarningIfNotDefault", item->warning, ARRAY_SIZE(item->warning));
 
             size = sizeof(DWORD);
             if (RegQueryValueExW(hsub, L"CheckedValue", NULL, &rtype, (BYTE *)&item->checked_val, &size) != ERROR_SUCCESS)
@@ -538,7 +540,7 @@ static void view_load_registry_key(struct view_state *vs, HKEY hkey, HTREEITEM p
 
         memset(&ins, 0, sizeof(ins));
         ins.hParent = parent;
-        ins.hInsertAfter = TVI_LAST;
+        ins.hInsertAfter = TVI_SORT;   /* by the text, as Windows XP */
         ins.item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_STATE;
         ins.item.pszText = item->text;
         ins.item.lParam = this_index;
@@ -631,6 +633,13 @@ static BOOL view_toggle_item(struct view_state *vs, HTREEITEM hitem)
 
     if (item->kind == ADV_CHECK)
     {
+        if (item->warning[0] && item->current_val == item->default_val)
+        {
+            WCHAR title[64];
+
+            LoadStringW(shell32_hInstance, IDS_FOLDER_OPTIONS_WARNING, title, ARRAY_SIZE(title));
+            if (MessageBoxW(GetParent(vs->tree), item->warning, title, MB_YESNO | MB_ICONWARNING) != IDYES) return FALSE;
+        }
         item->current_val = (item->current_val == item->checked_val) ? item->unchecked_val : item->checked_val;
         view_update_item_image(vs, (unsigned int)tvi.lParam);
     }
@@ -655,6 +664,8 @@ static void view_apply_settings(struct view_state *vs)
 {
     unsigned int i;
     SHELLSTATE ss;
+    BOOL changed = FALSE;
+    DWORD old;
 
     for (i = 0; i < vs->count; i++)
     {
@@ -664,14 +675,15 @@ static void view_apply_settings(struct view_state *vs)
             continue;
         if (item->kind == ADV_RADIO && item->current_val != item->checked_val)
             continue;
-        write_reg_dword(item->root, item->reg_path, item->value_name, item->current_val);
+        if (!read_reg_dword(item->root, item->reg_path, item->value_name, &old)) old = item->default_val;
+        if (write_reg_dword(item->root, item->reg_path, item->value_name, item->current_val) && old != item->current_val) changed = TRUE;
     }
 
     /* Keep ShellState binary synchronized with the Advanced registry values */
     memset(&ss, 0, sizeof(ss));
     SHGetSetSettings(&ss, SSF_SHOWALLOBJECTS | SSF_SHOWSYSFILES | SSF_SHOWEXTENSIONS | SSF_SHOWSUPERHIDDEN, FALSE);
     SHGetSetSettings(&ss, SSF_SHOWALLOBJECTS | SSF_SHOWSYSFILES | SSF_SHOWEXTENSIONS | SSF_SHOWSUPERHIDDEN, TRUE);
-    broadcast_shell_change(L"ShellState");
+    if (changed) broadcast_shell_change(L"ShellState");
 }
 
 static INT_PTR CALLBACK folder_options_view_proc(HWND dlg, UINT msg, WPARAM wparam, LPARAM lparam)
@@ -1187,6 +1199,11 @@ void show_folder_options_dialog(UINT page, BOOL async)
     }
 }
 
+static void recycle_bin_sheet(void);
+
+/* our own number, for show_recycle_bin_properties */
+#define OPTIONS_RECYCLE_BIN 1000
+
 static void options_rundll_common(int option)
 {
     switch (option)
@@ -1199,6 +1216,9 @@ static void options_rundll_common(int option)
         break;
     case 7:
         show_folder_options_dialog(PAGE_FILETYPES, FALSE);
+        break;
+    case OPTIONS_RECYCLE_BIN:
+        recycle_bin_sheet();
         break;
     default:
         FIXME("unrecognized Options_RunDLL id %d\n", option);
@@ -1296,53 +1316,48 @@ static INT_PTR CALLBACK recycle_bin_props_proc(HWND dlg, UINT msg, WPARAM wparam
     return FALSE;
 }
 
-static HWND recycle_bin_sheet;
-
-static int CALLBACK recycle_bin_sheet_cb(HWND dlg, UINT msg, LPARAM lparam)
+static void recycle_bin_sheet(void)
 {
-    if (msg == PSCB_INITIALIZED) recycle_bin_sheet = dlg;
-    return 0;
-}
-
-static DWORD CALLBACK recycle_bin_thread(void *param)
-{
-    PROPSHEETPAGEW psp;
+    static const WCHAR stub_class[] = L"WexRecycleBinProperties";
+    WNDCLASSW wc = { .lpfnWndProc = DefWindowProcW, .hInstance = shell32_hInstance, .lpszClassName = stub_class };
+    PROPSHEETPAGEW psp = { sizeof(psp) };
+    PROPSHEETHEADERW psh = { sizeof(psh) };
     HPROPSHEETPAGE page;
-    PROPSHEETHEADERW psh;
+    HWND stub;
 
-    memset(&psp, 0, sizeof(psp));
-    psp.dwSize = sizeof(psp);
+    if ((stub = FindWindowW(stub_class, NULL)))
+    {
+        SetForegroundWindow(GetLastActivePopup(stub));
+        return;
+    }
+    RegisterClassW(&wc);
+    if (!(stub = CreateWindowExW(WS_EX_TOOLWINDOW, stub_class, NULL, WS_DISABLED | WS_CLIPSIBLINGS | WS_CAPTION,
+                                 0, 0, 0, 0, NULL, NULL, shell32_hInstance, NULL))) return;
+
     psp.hInstance = shell32_hInstance;
     psp.pszTemplate = MAKEINTRESOURCEW(IDD_RECYCLE_BIN_PROPERTIES);
     psp.pfnDlgProc = recycle_bin_props_proc;
-    page = CreatePropertySheetPageW(&psp);
-    if (!page) return 0;
-
-    memset(&psh, 0, sizeof(psh));
-    psh.dwSize = sizeof(psh);
-    psh.dwFlags = PSH_NOCONTEXTHELP | PSH_USEICONID | PSH_USECALLBACK;
-    psh.pfnCallback = recycle_bin_sheet_cb;
-    psh.hInstance = shell32_hInstance;
-    psh.pszIcon = MAKEINTRESOURCEW(IDI_SHELL_EMPTY_RECYCLE_BIN);
-    psh.pszCaption = MAKEINTRESOURCEW(IDS_RECYCLE_BIN_PROPERTIES);
-    psh.nPages = 1;
-    psh.phpage = &page;
-    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
-    PropertySheetW(&psh);
-    CoUninitialize();
-    recycle_bin_sheet = NULL;
-    return 0;
+    if ((page = CreatePropertySheetPageW(&psp)))
+    {
+        psh.dwFlags = PSH_NOCONTEXTHELP | PSH_USEICONID;
+        psh.hwndParent = stub;
+        psh.hInstance = shell32_hInstance;
+        psh.pszIcon = MAKEINTRESOURCEW(IDI_SHELL_EMPTY_RECYCLE_BIN);
+        psh.pszCaption = MAKEINTRESOURCEW(IDS_RECYCLE_BIN_PROPERTIES);
+        psh.nPages = 1;
+        psh.phpage = &page;
+        CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+        PropertySheetW(&psh);
+        CoUninitialize();
+    }
+    DestroyWindow(stub);
 }
 
-/* in a thread of its own: the caller is the desktop or a folder window, which stay usable */
+/* in a process of its own: the caller is the desktop, which stays usable, or a folder window, whose process ends when it is closed */
 void show_recycle_bin_properties(HWND hwnd)
 {
-    HANDLE thread;
+    WCHAR param[64];
 
-    if (recycle_bin_sheet && IsWindow(recycle_bin_sheet))
-    {
-        SetForegroundWindow(recycle_bin_sheet);
-        return;
-    }
-    if ((thread = CreateThread(NULL, 0, recycle_bin_thread, NULL, 0, NULL))) CloseHandle(thread);
+    swprintf(param, ARRAY_SIZE(param), L"shell32.dll,Options_RunDLL %u", OPTIONS_RECYCLE_BIN);
+    ShellExecuteW(hwnd, L"open", L"rundll32.exe", param, NULL, SW_SHOWNORMAL);
 }

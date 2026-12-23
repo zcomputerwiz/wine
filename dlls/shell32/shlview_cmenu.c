@@ -1895,12 +1895,11 @@ static void DoNewFolder(ContextMenu *This, IShellView *view)
     if (helper)
     {
         WCHAR nameW[MAX_PATH];
-        LPITEMIDLIST pidl;
+        LPITEMIDLIST pidl = NULL;
 
-        ISFHelper_GetUniqueName(helper, nameW, MAX_PATH);
-        ISFHelper_AddFolder(helper, 0, nameW, &pidl);
+        if (SUCCEEDED(ISFHelper_GetUniqueName(helper, nameW, MAX_PATH)) && FAILED(ISFHelper_AddFolder(helper, 0, nameW, &pidl))) pidl = NULL;
 
-        if (view)
+        if (view && pidl)
         {
 	    /* if we are in a shellview do labeledit */
 	    IShellView_SelectItem(view,

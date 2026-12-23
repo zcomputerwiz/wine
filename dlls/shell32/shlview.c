@@ -161,7 +161,9 @@ typedef struct
         HWND            preview;        /* Filmstrip: the picture of the selection above the thumbnails */
         BOOL            single_click;   /* Folder Options: single-click to open */
         int             press_item;     /* single click: the item the button went down on, counted from 1 */
-        DWORD           click_opened;   /* single click: when an item was opened, so that the click starts no renaming */
+        BOOL            rename_wanted;  /* the view itself starts the renaming: in single click mode no click does */
+        BOOL            refresh_wanted; /* a changed folder option, when the name being edited is done */
+        int             hot_item;       /* single click, underlined when pointed at: the item under the pointer, or -1 */
         int             underline_mode; /* 0 = always underline, 2 = hover only */
         HFONT           underline_font;
 } IShellViewImpl;
@@ -222,6 +224,7 @@ static inline IShellViewImpl *impl_from_IShellFolderViewDual3(IShellFolderViewDu
 
 #define SHV_CHANGE_NOTIFY WM_USER + 0x1111
 #define SHV_FOLDER_CHANGED WM_USER + 0x1112   /* the folder changed on disk (watch_folder) */
+#define SHV_SETTINGS_CHANGED (WM_USER + 0x1113)   /* read the folder again after a changed folder option */
 
 /*windowsx.h */
 #define GET_WM_COMMAND_ID(wp, lp)               LOWORD(wp)
@@ -845,6 +848,19 @@ static DWORD ViewModeToListStyle(UINT ViewMode)
 
 static const WCHAR listview_orig_proc[] = L"ORIG_PROC";
 
+/* the item under the pointer: our list view does not set its hot item by itself, and does not draw it again */
+static void set_hot_item(IShellViewImpl *This, int item)
+{
+    int old = This->hot_item;
+
+    if (!This->single_click || This->underline_mode != 2) item = -1;
+    if (item == old) return;
+    This->hot_item = item;
+    SendMessageW(This->hWndList, LVM_SETHOTITEM, item, 0);
+    if (old != -1) SendMessageW(This->hWndList, LVM_REDRAWITEMS, old, old);
+    if (item != -1) SendMessageW(This->hWndList, LVM_REDRAWITEMS, item, item);
+}
+
 static LRESULT CALLBACK listview_subclass_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     WNDPROC orig_proc = (WNDPROC)GetPropW(hwnd, listview_orig_proc);
@@ -861,11 +877,12 @@ static LRESULT CALLBACK listview_subclass_proc(HWND hwnd, UINT msg, WPARAM wPara
         return CallWindowProcW(orig_proc, hwnd, msg, wParam, lParam);
     }
 
-    if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK)
+    if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK || msg == WM_MOUSELEAVE)
     {
         IShellViewImpl *This = (IShellViewImpl *)GetWindowLongPtrW(GetParent(hwnd), GWLP_USERDATA);
 
-        if (This && This->hWndList == hwnd)
+        if (This && This->hWndList == hwnd && msg == WM_MOUSELEAVE) set_hot_item(This, -1);
+        else if (This && This->hWndList == hwnd)
         {
             LVHITTESTINFO hit = {{ (short)LOWORD(lParam), (short)HIWORD(lParam) }};
 
@@ -918,14 +935,27 @@ static BOOL is_folder_setting(WPARAM wParam, LPARAM lParam)
                        !wcsicmp(section, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\IconUnderline"));
 }
 
+static void make_underline_font(IShellViewImpl *This)
+{
+    HFONT font;
+    LOGFONTW lf;
+
+    if (This->underline_font) DeleteObject(This->underline_font);
+    This->underline_font = NULL;
+    if (This->single_click && (font = (HFONT)SendMessageW(This->hWndList, WM_GETFONT, 0, 0)) && GetObjectW(font, sizeof(lf), &lf))
+    {
+        lf.lfUnderline = TRUE;
+        This->underline_font = CreateFontIndirectW(&lf);
+    }
+}
+
 static void shellview_apply_click_settings(IShellViewImpl *This)
 {
     SHELLSTATE ss;
     DWORD ex_style, val = 3, size = sizeof(val);
-    HFONT base_font;
-    LOGFONTW lf;
 
     if (!This->hWndList) return;
+    set_hot_item(This, -1);
     memset(&ss, 0, sizeof(ss));
     SHGetSetSettings(&ss, SSF_DOUBLECLICKINWEBVIEW, FALSE);
     This->single_click = !ss.fDoubleClickInWebView;
@@ -941,18 +971,7 @@ static void shellview_apply_click_settings(IShellViewImpl *This)
     else
         ex_style &= ~LVS_EX_TRACKSELECT;
     SendMessageW(This->hWndList, LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_TRACKSELECT, ex_style);
-
-    if (This->underline_font)
-    {
-        DeleteObject(This->underline_font);
-        This->underline_font = NULL;
-    }
-    if (This->single_click && (base_font = (HFONT)SendMessageW(This->hWndList, WM_GETFONT, 0, 0)) &&
-        GetObjectW(base_font, sizeof(lf), &lf))
-    {
-        lf.lfUnderline = TRUE;
-        This->underline_font = CreateFontIndirectW(&lf);
-    }
+    make_underline_font(This);
 }
 
 /**********************************************************
@@ -1013,6 +1032,7 @@ static BOOL ShellView_CreateList (IShellViewImpl * This)
            SendMessageW(This->hWndList, LVM_SETTEXTCOLOR, 0, RGB(255,255,255));
         }
 
+        This->hot_item = -1;
         shellview_apply_click_settings(This);
 	return TRUE;
 }
@@ -2197,6 +2217,9 @@ static LRESULT ShellView_OnNotify(IShellViewImpl * This, UINT CtlID, LPNMHDR lpn
 	      {
 	        LRESULT res = CDRF_DODEFAULT;
 
+	        /* Details: only the name is underlined and shown selected, below */
+	        if (This->single_click && This->underline_font && This->FolderSettings.ViewMode == FVM_DETAILS)
+	          return CDRF_NOTIFYSUBITEMDRAW;
 	        if (This->single_click && This->underline_font &&
 	            (This->underline_mode == 0 || (cd->nmcd.uItemState & CDIS_HOT)))
 	        {
@@ -2206,6 +2229,18 @@ static LRESULT ShellView_OnNotify(IShellViewImpl * This, UINT CtlID, LPNMHDR lpn
 	        if (HAS_THUMBNAILS(This->FolderSettings.ViewMode) && This->thumbnails)
 	          res |= CDRF_NOTIFYPOSTPAINT;
 	        return res;
+	      }
+	      if (cd->nmcd.dwDrawStage == (CDDS_ITEMPREPAINT | CDDS_SUBITEM))
+	      {
+	        BOOL hot = cd->nmcd.uItemState & CDIS_HOT;
+
+	        /* once a view takes part in the drawing, the list view gives every column the colors of the selected item */
+	        cd->nmcd.uItemState &= ~CDIS_SELECTED;
+	        if (!cd->iSubItem && (SendMessageW(This->hWndList, LVM_GETITEMSTATE, cd->nmcd.dwItemSpec, LVIS_SELECTED) & LVIS_SELECTED))
+	          cd->nmcd.uItemState |= CDIS_SELECTED;
+	        SelectObject(cd->nmcd.hdc, !cd->iSubItem && This->underline_font && (This->underline_mode == 0 || hot) ? This->underline_font
+	                     : (HFONT)SendMessageW(This->hWndList, WM_GETFONT, 0, 0));
+	        return CDRF_NEWFONT;
 	      }
 	      if (cd->nmcd.dwDrawStage == CDDS_ITEMPOSTPAINT &&
 	          HAS_THUMBNAILS(This->FolderSettings.ViewMode) && This->thumbnails &&
@@ -2257,7 +2292,6 @@ static LRESULT ShellView_OnNotify(IShellViewImpl * This, UINT CtlID, LPNMHDR lpn
                     lvitem.state = lvitem.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
                     SendMessageW(This->hWndList, LVM_SETITEMSTATE, item, (LPARAM)&lvitem);
                     OnStateChange(This, CDBOSC_SELCHANGE);  /* the browser will get the IDataObject now */
-                    This->click_opened = GetTickCount();
                     if (OnDefaultCommand(This) != S_OK) ShellView_OpenSelectedItems(This);
                 }
             }
@@ -2295,6 +2329,26 @@ static LRESULT ShellView_OnNotify(IShellViewImpl * This, UINT CtlID, LPNMHDR lpn
 	  case LVN_INSERTITEM:
 	    TRACE("-- LVN_INSERTITEM (STUB)%p\n",This);
 	    break;
+
+	  case LVN_HOTTRACK:
+	    set_hot_item(This, ((NMLISTVIEW *)lpnmh)->iItem);
+	    break;
+
+	  case NM_HOVER:
+	  {
+	    /* single click: the item pointed at gets selected; not while something else goes on, since the list view would take the
+	     * focus and drop the other selected items */
+	    DWORD pos = GetMessagePos();
+	    LVHITTESTINFO hit = {{ (short)LOWORD(pos), (short)HIWORD(pos) }};
+	    int item;
+
+	    ScreenToClient(This->hWndList, &hit.pt);
+	    item = SendMessageW(This->hWndList, LVM_HITTEST, 0, (LPARAM)&hit);
+	    return item == -1 || SendMessageW(This->hWndList, LVM_GETEDITCONTROL, 0, 0) ||
+	           GetKeyState(VK_LBUTTON) < 0 || GetKeyState(VK_RBUTTON) < 0 || GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_SHIFT) < 0 ||
+	           (SendMessageW(This->hWndList, LVM_GETITEMSTATE, item, LVIS_SELECTED) & LVIS_SELECTED) ||
+	           GetForegroundWindow() != GetAncestor(This->hWnd, GA_ROOT);
+	  }
 
 	  case LVN_ITEMACTIVATE:
 	    TRACE("-- LVN_ITEMACTIVATE %p\n",This);
@@ -2421,8 +2475,8 @@ static LRESULT ShellView_OnNotify(IShellViewImpl * This, UINT CtlID, LPNMHDR lpn
 
 	      TRACE("-- LVN_BEGINLABELEDITW %p\n",This);
 
-	      /* the click that opened the item is not also a click on the label of a selected item */
-	      if (This->single_click && GetTickCount() - This->click_opened < 2 * GetDoubleClickTime())
+	      /* a click on the label of a selected item opens it here */
+	      if (This->single_click && !This->rename_wanted)
 	        return TRUE;
 
 	      IShellFolder_GetAttributesOf(This->pSFParent, 1, (LPCITEMIDLIST*)&pidl, &dwAttr);
@@ -2436,6 +2490,7 @@ static LRESULT ShellView_OnNotify(IShellViewImpl * This, UINT CtlID, LPNMHDR lpn
 	  case LVN_ENDLABELEDITW:
 	    {
 	      TRACE("-- LVN_ENDLABELEDITA %p\n",This);
+	      if (This->refresh_wanted) PostMessageW(This->hWnd, SHV_SETTINGS_CHANGED, 0, 0);
 	      if (lpdi->item.pszText)
 	      {
 	        HRESULT hr;
@@ -2476,7 +2531,9 @@ static LRESULT ShellView_OnNotify(IShellViewImpl * This, UINT CtlID, LPNMHDR lpn
                     i = SendMessageW(This->hWndList, LVM_GETNEXTITEM, -1, MAKELPARAM (LVNI_SELECTED, 0));
 
                     SendMessageW(This->hWndList, LVM_ENSUREVISIBLE, i, 0);
+                    This->rename_wanted = TRUE;
                     SendMessageW(This->hWndList, LVM_EDITLABELW, i, 0);
+                    This->rename_wanted = FALSE;
                   }
                 }
                 break;
@@ -2659,6 +2716,49 @@ static LRESULT ShellView_OnChange(IShellViewImpl * This, const LPCITEMIDLIST *pi
 }
 
 static HRESULT WINAPI IShellView_fnRefresh(IShellView3 *iface);
+
+/* a changed folder option can show other items: read the folder again and keep what was selected */
+static void refresh_settings(IShellViewImpl *This)
+{
+    int count, i, item, focused, selected = 0;
+    LPITEMIDLIST *pidls, focused_pidl = NULL;
+
+    /* the list view keeps the index of the name being edited, which would be another item's afterwards */
+    if ((This->refresh_wanted = !!SendMessageW(This->hWndList, LVM_GETEDITCONTROL, 0, 0))) return;
+
+    count = SendMessageW(This->hWndList, LVM_GETSELECTEDCOUNT, 0, 0);
+    pidls = calloc(count + 1, sizeof(*pidls));
+    focused = SendMessageW(This->hWndList, LVM_GETNEXTITEM, -1, LVNI_FOCUSED);
+    for (item = -1; pidls && selected < count && (item = SendMessageW(This->hWndList, LVM_GETNEXTITEM, item, LVNI_SELECTED)) != -1;)
+    {
+        LVITEMW lvitem = { LVIF_PARAM, item };
+
+        if (SendMessageW(This->hWndList, LVM_GETITEMW, 0, (LPARAM)&lvitem)) pidls[selected++] = ILClone((LPITEMIDLIST)lvitem.lParam);
+    }
+    if (focused != -1)
+    {
+        LVITEMW lvitem = { LVIF_PARAM, focused };
+
+        if (SendMessageW(This->hWndList, LVM_GETITEMW, 0, (LPARAM)&lvitem)) focused_pidl = ILClone((LPITEMIDLIST)lvitem.lParam);
+    }
+    IShellView_fnRefresh(&This->IShellView3_iface);
+    for (i = 0; i < selected; i++)
+    {
+        LVITEMW lvitem = { .stateMask = LVIS_SELECTED, .state = LVIS_SELECTED };
+
+        if (pidls[i] && (item = LV_FindItemByPidl(This, pidls[i])) != -1) SendMessageW(This->hWndList, LVM_SETITEMSTATE, item, (LPARAM)&lvitem);
+        ILFree(pidls[i]);
+    }
+    if (focused_pidl && (item = LV_FindItemByPidl(This, focused_pidl)) != -1)
+    {
+        LVITEMW lvitem = { .stateMask = LVIS_FOCUSED, .state = LVIS_FOCUSED };
+
+        SendMessageW(This->hWndList, LVM_SETITEMSTATE, item, (LPARAM)&lvitem);
+        SendMessageW(This->hWndList, LVM_ENSUREVISIBLE, item, FALSE);
+    }
+    ILFree(focused_pidl);
+    free(pidls);
+}
 /**********************************************************
 *  ShellView_WndProc
 */
@@ -2695,9 +2795,10 @@ static LRESULT CALLBACK ShellView_WndProc(HWND hWnd, UINT uMessage, WPARAM wPara
 				if (is_folder_setting(wParam, lParam))
 				{
 				  shellview_apply_click_settings(pThis);
-				  IShellView_fnRefresh(&pThis->IShellView3_iface);
+				  refresh_settings(pThis);
 				}
 				return 0;
+	  case SHV_SETTINGS_CHANGED: refresh_settings(pThis); return 0;
 
 	  case WM_CONTEXTMENU:  ShellView_DoContextMenu(pThis, LOWORD(lParam), HIWORD(lParam), FALSE);
 	                        return 0;
@@ -2706,7 +2807,12 @@ static LRESULT CALLBACK ShellView_WndProc(HWND hWnd, UINT uMessage, WPARAM wPara
 				break;
 
 	  case WM_GETDLGCODE:   return SendMessageW(pThis->hWndList, uMessage, 0, 0);
-          case WM_SETFONT:      return SendMessageW(pThis->hWndList, WM_SETFONT, wParam, lParam);
+          case WM_SETFONT:
+          {
+              LRESULT ret = SendMessageW(pThis->hWndList, WM_SETFONT, wParam, lParam);
+              make_underline_font(pThis);
+              return ret;
+          }
           case WM_GETFONT:      return SendMessageW(pThis->hWndList, WM_GETFONT, wParam, lParam);
 
 	  case WM_DESTROY:	
@@ -3916,7 +4022,11 @@ static HRESULT WINAPI FolderView_SelectItem(IFolderView2 *iface, int item, DWORD
     SendMessageW(This->hWndList, LVM_SETITEMSTATE, item, (LPARAM)&lvItem);
 
     if ((flags & SVSI_EDIT) == SVSI_EDIT)
+    {
+        This->rename_wanted = TRUE;
         SendMessageW(This->hWndList, LVM_EDITLABELW, item, 0);
+        This->rename_wanted = FALSE;
+    }
 
     return S_OK;
 }
