@@ -432,12 +432,13 @@ static void update_backdrop(HWND hwnd)
 }
 
 /* the app's own margins, whatever DwmAlpha is (set_glass stores them only for the glass compositor) */
+static const WCHAR *const backdrop_margin_props[4] =
+{
+    WINE_DWM_BACKDROP_LEFT_PROP, WINE_DWM_BACKDROP_RIGHT_PROP, WINE_DWM_BACKDROP_TOP_PROP, WINE_DWM_BACKDROP_BOTTOM_PROP
+};
+
 static void store_backdrop_margins(HWND hwnd, const MARGINS *margins)
 {
-    static const WCHAR *const margin_props[4] =
-    {
-        WINE_DWM_BACKDROP_LEFT_PROP, WINE_DWM_BACKDROP_RIGHT_PROP, WINE_DWM_BACKDROP_TOP_PROP, WINE_DWM_BACKDROP_BOTTOM_PROP
-    };
     int values[4] = { margins->cxLeftWidth, margins->cxRightWidth, margins->cyTopHeight, margins->cyBottomHeight };
     int i;
 
@@ -445,7 +446,7 @@ static void store_backdrop_margins(HWND hwnd, const MARGINS *margins)
     {
         if (values[i] < -1) values[i] = -1;
         if (values[i] > 32767) values[i] = 32767;
-        SetPropW(hwnd, margin_props[i], (HANDLE)(ULONG_PTR)(values[i] + 0x10000));
+        SetPropW(hwnd, backdrop_margin_props[i], (HANDLE)(ULONG_PTR)(values[i] + 0x10000));
     }
 }
 
@@ -540,11 +541,22 @@ static void clear_auto_blur(HWND hwnd)
 static void get_glass_margins(HWND hwnd, MARGINS *margins)
 {
     int values[4], i;
+    BOOL any = FALSE;
 
     for (i = 0; i < 4; i++)
     {
         LONG_PTR stored = (LONG_PTR)GetPropW(hwnd, margin_props[i]);
         values[i] = stored == 0x10000 ? -1 : stored ? (int)stored - 1 : 0;
+        if (stored) any = TRUE;
+    }
+    if (!any)
+    {
+        /* an opaque frame (flat8) has no glass margins: what the program asked for, or the sheet of its blur */
+        for (i = 0; i < 4; i++)
+        {
+            LONG_PTR stored = (LONG_PTR)GetPropW(hwnd, backdrop_margin_props[i]);
+            values[i] = GetPropW(hwnd, L"__wine_dwm_blur_glass") ? -1 : stored ? (int)stored - 0x10000 : 0;
+        }
     }
     margins->cxLeftWidth = values[0];
     margins->cxRightWidth = values[1];

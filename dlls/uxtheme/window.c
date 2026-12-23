@@ -1286,7 +1286,9 @@ static BOOL draw_modern_nc_frame(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWO
 BOOL WINAPI UXTHEME_NonClientFrameDraw(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex_style, UINT flags)
 {
     /* win32u reads the settings again after each theme change, also where no window of ours heard of it */
-    if (!(flags & NCFRAME_DWM_FRAME_EFFECTS) != !get_dwm_frame_effects()) reread_dwm_settings();
+    if (!(flags & NCFRAME_DWM_FRAME_EFFECTS) != !get_dwm_frame_effects() ||
+        ((flags & NCFRAME_DWM_FRAME_EFFECTS) &&
+         (flags & NCFRAME_DWM_STYLE_MASK) != NCFRAME_DWM_STYLE(get_dwm_frame_style()))) reread_dwm_settings();
     /* The settings as they are now decide, also where win32u has the old ones. A refresh may paint again from within:
      * the generation is written before it, so each window is refreshed once per change. */
     if (!get_dwm_frame_effects() && GetPropW(hwnd, L"__wine_dwm_frame") &&

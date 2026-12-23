@@ -4870,6 +4870,8 @@ enum NONCLIENT_BUTTON_TYPE
 #define NCFRAME_ACTIVE     0x01
 #define NCFRAME_DOWN       0x02
 #define NCFRAME_GRAYED     0x04
+#define NCFRAME_DWM_STYLE(s) ((s) << 4)   /* DwmFrameStyle, with NCFRAME_DWM_FRAME_EFFECTS */
+#define NCFRAME_DWM_STYLE_MASK 0x30
 #define NCFRAME_DWM_FRAME_EFFECTS 0x80
 #define NCFRAME_PART_SHIFT 8   /* 0 = whole frame and caption, else NCFRAME_BTN_* */
 #define NCFRAME_BTN_CLOSE  1

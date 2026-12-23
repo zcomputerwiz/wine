@@ -1486,6 +1486,7 @@ BOOL draw_frame_menu( HDC dc, RECT *r, UINT flags )
 static BOOL draw_themed_nc_frame( HWND hwnd, HDC hdc, const RECT *rect, DWORD style, DWORD ex_style,
                                   UINT flags );
 static BOOL get_dwm_frame_effects(void);
+static int get_dwm_frame_style(void);
 
 /* draw a caption button through the visual style, if there is one */
 static BOOL draw_themed_nc_button( HWND hwnd, HDC hdc, UINT button, BOOL down, BOOL grayed )
@@ -1499,7 +1500,7 @@ static BOOL draw_themed_nc_button( HWND hwnd, HDC hdc, UINT button, BOOL down, B
     release_win_ptr( win );
     if (down) flags |= NCFRAME_DOWN;
     if (grayed) flags |= NCFRAME_GRAYED;
-    if (get_dwm_frame_effects()) flags |= NCFRAME_DWM_FRAME_EFFECTS;
+    if (get_dwm_frame_effects()) flags |= NCFRAME_DWM_FRAME_EFFECTS | NCFRAME_DWM_STYLE( get_dwm_frame_style() );
     get_window_rect_rel( hwnd, COORDS_WINDOW, &rect, get_thread_dpi() );
     return draw_themed_nc_frame( hwnd, hdc, &rect, get_window_long( hwnd, GWL_STYLE ),
                                  get_window_long( hwnd, GWL_EXSTYLE ), flags );
@@ -1827,7 +1828,7 @@ static void nc_paint( HWND hwnd, HRGN clip )
     NtGdiSelectPen( hdc, get_sys_color_pen( COLOR_WINDOWFRAME ));
 
     nc_flags = active ? NCFRAME_ACTIVE : 0;
-    if (get_dwm_frame_effects()) nc_flags |= NCFRAME_DWM_FRAME_EFFECTS;
+    if (get_dwm_frame_effects()) nc_flags |= NCFRAME_DWM_FRAME_EFFECTS | NCFRAME_DWM_STYLE( get_dwm_frame_style() );
 
     if ((style & WS_CAPTION) == WS_CAPTION && draw_themed_nc_frame( hwnd, hdc, &rect, style, ex_style, nc_flags ))
     {
@@ -2000,8 +2001,6 @@ static void handle_nc_calc_size( HWND hwnd, WPARAM wparam, RECT *win_rect )
 }
 
 static int dwm_frame_effects = -1;
-
-static int get_dwm_frame_style(void);
 
 static BOOL get_dwm_frame_effects(void)
 {
