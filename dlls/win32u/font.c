@@ -2506,14 +2506,10 @@ static enum glyph_metrics_mode get_metrics_cache_mode( UINT format )
     }
 }
 
+/* the format to measure with: that of the glyphs the DC draws; a printer keeps the outline's metrics */
 static UINT get_metrics_format( PHYSDEV dev )
 {
     DC *dc = get_physdev_dc( dev );
-
-    if (get_gdi_object_type( dc->hSelf ) == NTGDI_OBJ_ENHMETADC ||
-        get_gdi_object_type( dc->hSelf ) == NTGDI_OBJ_METADC ||
-        NtGdiGetDeviceCaps( dc->hSelf, TECHNOLOGY ) == DT_RASPRINTER)
-        return GGO_METRICS;
 
     switch (dc->aa_flags)
     {
@@ -2522,6 +2518,8 @@ static UINT get_metrics_format( PHYSDEV dev )
     case WINE_GGO_HBGR_BITMAP:
     case WINE_GGO_VRGB_BITMAP:
     case WINE_GGO_VBGR_BITMAP:
+        dev = GET_DC_PHYSDEV( dc, pGetDeviceCaps );
+        if (dev->funcs->pGetDeviceCaps( dev, TECHNOLOGY ) == DT_RASPRINTER) return GGO_METRICS;
         return dc->aa_flags | WINE_GGO_METRICS_ONLY;
     default:
         return GGO_METRICS;
