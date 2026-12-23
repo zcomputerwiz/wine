@@ -19,7 +19,6 @@
 
 #define COBJMACROS
 #include <stdarg.h>
-#include "initguid.h"
 #include "windef.h"
 #include "winbase.h"
 #include "winstring.h"
