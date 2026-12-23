@@ -682,6 +682,23 @@ static unsigned int query_reg_subkey_value( HKEY hkey, const char *name, KEY_VAL
     return size;
 }
 
+/* There is always a screen on Windows: a primary source without a mode (all monitors of the host are off or unplugged, and a
+ * program without a display driver reads what is left of that) gets the size of the virtual monitor of services. */
+static void set_default_primary_mode( const struct source *source, DEVMODEW *mode )
+{
+    if (!(source->state_flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)) return;
+    if (!(source->state_flags & DISPLAY_DEVICE_PRIMARY_DEVICE)) return;
+    if (mode->dmPelsWidth && mode->dmPelsHeight) return;
+
+    mode->dmSize = sizeof(*mode);
+    mode->dmFields |= DM_POSITION | DM_DISPLAYORIENTATION | DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT;
+    mode->dmPosition.x = mode->dmPosition.y = 0;
+    mode->dmDisplayOrientation = DMDO_DEFAULT;
+    mode->dmPelsWidth = virtual_monitor.rc_work.right;
+    mode->dmPelsHeight = virtual_monitor.rc_work.bottom;
+    if (!mode->dmBitsPerPel) mode->dmBitsPerPel = 32;
+}
+
 static BOOL read_source_from_registry( unsigned int index, struct source *source, char *gpu_path )
 {
     char buffer[4096];
@@ -736,9 +753,11 @@ static BOOL read_source_from_registry( unsigned int index, struct source *source
     /* Cache current and physical display modes */
     if (read_source_mode( hkey, ENUM_CURRENT_SETTINGS, &source->current ))
         source->current.dmSize = sizeof(source->current);
+    set_default_primary_mode( source, &source->current );
     source->physical = source->current;
     if (read_source_mode( hkey, WINE_ENUM_PHYSICAL_SETTINGS, &source->physical ))
         source->physical.dmSize = sizeof(source->physical);
+    set_default_primary_mode( source, &source->physical );
 
     /* DeviceID */
     size = query_reg_ascii_value( hkey, "GPUID", value, sizeof(buffer) );
@@ -2345,6 +2364,8 @@ static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEV
     source->mode_count = modes_count;
     source->current = *current;
     source->physical = physical;
+    set_default_primary_mode( source, &source->current );
+    set_default_primary_mode( source, &source->physical );
 
     free( virtual_modes );
 }
@@ -2402,10 +2423,18 @@ static BOOL is_monitor_primary( struct monitor *monitor )
     return !!(source->state_flags & DISPLAY_DEVICE_PRIMARY_DEVICE);
 }
 
+/* a source that is not the primary one can be attached without a mode (set_default_primary_mode): nothing to scale then */
+static BOOL source_has_size( const struct source *source )
+{
+    return source->physical.dmPelsWidth && source->physical.dmPelsHeight &&
+           source->current.dmPelsWidth && source->current.dmPelsHeight;
+}
+
 /* display_lock must be held */
 static void source_virt_to_raw_ratio( struct source *source, UINT *num, UINT *den )
 {
     *num = *den = 1;
+    if (!source_has_size( source )) return;
 
     if (source->physical.dmPelsWidth * source->current.dmPelsHeight <=
         source->physical.dmPelsHeight * source->current.dmPelsWidth)
@@ -2428,7 +2457,7 @@ static UINT monitor_get_dpi( struct monitor *monitor, struct ratio *scale_x, str
     UINT dpi;
 
     if (!source || !(dpi = source->dpi)) dpi = system_dpi;
-    if (source && (source->state_flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP))
+    if (source && (source->state_flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) && source_has_size( source ))
     {
         x.num = source->physical.dmPelsWidth;
         x.den = source->current.dmPelsWidth;
