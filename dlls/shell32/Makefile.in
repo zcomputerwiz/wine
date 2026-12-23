@@ -25,6 +25,7 @@ SOURCES = \
 	ebrowser.c \
 	enumidlist.c \
 	enumobjects.c \
+	folder_options.c \
 	folders.c \
 	iconcache.c \
 	new_menu.c \

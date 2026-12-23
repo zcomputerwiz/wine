@@ -1338,6 +1338,16 @@ INT_PTR CALLBACK FileOpenDlgProc95(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM l
 
   switch(uMsg)
   {
+    case WM_SETTINGCHANGE:
+      {
+         FileOpenDlgInfos *fodInfos = get_filedlg_infoptr(hwnd);
+         HWND hwndView = NULL;
+
+         if (fodInfos && fodInfos->Shell.FOIShellView &&
+             SUCCEEDED(IShellView_GetWindow(fodInfos->Shell.FOIShellView, &hwndView)) && hwndView)
+             SendMessageW(hwndView, uMsg, wParam, lParam);
+         return FALSE;
+      }
     case WM_INITDIALOG:
       {
          FileOpenDlgInfos * fodInfos = (FileOpenDlgInfos *)lParam;

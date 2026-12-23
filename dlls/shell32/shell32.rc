@@ -277,6 +277,21 @@ the folder?"
 	IDS_CPANEL_NAME             "Name"
 	IDS_CPANEL_DESCRIPTION      "Description"
 
+        IDS_FOLDER_OPTIONS_NONE             "(NONE)"
+        IDS_FOLDER_OPTIONS_RESTRICTED       "This operation has been cancelled due to restrictions in effect on this computer. Please contact your system administrator."
+        IDS_FOLDER_OPTIONS_RESTRICTED_TITLE "Restrictions"
+        IDS_FILETYPES_EXTENSIONS            "Extensions"
+        IDS_FILETYPES_TYPES                 "File Types"
+        IDS_FILETYPES_DETAILS_FMT           "Details for '%s' extension"
+        IDS_RECYCLE_BIN_PROPERTIES          "Recycle Bin Properties"
+        IDS_RECYCLE_BIN_USAGE_FMT           "Currently using %s in %u item(s)."
+        IDS_FOLDER_OPTIONS_RESET_TITLE      "Folder views"
+        IDS_FOLDER_OPTIONS_RESET_PROMPT     "Are you sure you want to reset all folders to their default view settings?"
+        IDS_FOLDER_OPTIONS_APPLY_PROMPT     "Are you sure you want to set all folders to match this folder's current view settings?"
+        IDS_FOLDER_OPTIONS_WARNING          "Warning"
+        IDS_FOLDER_OPTIONS_INFOTIP          "Customizes the display of files and folders and changes file associations."
+        IDS_FOLDER_OPTIONS                  "Folder Options"
+
         IDS_SHLEXEC_NOASSOC         "There is no Windows program configured to open this type of file."
 
         /* The elevation broker refused the image: its file system gives no read leases (UDF, as a loop-mounted ISO) */
@@ -427,6 +442,76 @@ BEGIN
     PUSHBUTTON "&Browse...", IDC_OPENWITH_BROWSE, 188, 207, 60, 14
     DEFPUSHBUTTON "OK", IDOK, 150, 236, 50, 14
     PUSHBUTTON "Cancel", IDCANCEL, 206, 236, 50, 14
+END
+
+/* Folder Options and Recycle Bin Properties, after ReactOS (LGPL) */
+IDD_FOLDER_OPTIONS_GENERAL DIALOGEX 0, 0, 264, 220
+STYLE DS_SHELLFONT | WS_CHILD | WS_CAPTION
+CAPTION "General"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    GROUPBOX "Tasks", -1, 7, 10, 249, 40
+    CONTROL "", IDC_FOPT_TASKICON, "Static", SS_ICON | WS_CHILD | WS_VISIBLE, 14, 20, 21, 20
+    AUTORADIOBUTTON "Show common tasks in &folders", IDC_FOPT_COMMONTASKS, 40, 20, 210, 10, WS_TABSTOP | WS_GROUP
+    AUTORADIOBUTTON "Use Windows class&ic folders", IDC_FOPT_CLASSICFOLDERS, 40, 32, 210, 10
+    GROUPBOX "Browse folders", -1, 7, 60, 249, 40
+    CONTROL "", IDC_FOPT_FOLDERICON, "Static", SS_ICON | WS_CHILD | WS_VISIBLE, 14, 70, 21, 20
+    AUTORADIOBUTTON "Open each folder in the sa&me window", IDC_FOPT_SAMEWINDOW, 40, 70, 210, 10, WS_TABSTOP | WS_GROUP
+    AUTORADIOBUTTON "Open each folder in its own &window", IDC_FOPT_OWNWINDOW, 40, 82, 210, 10
+    GROUPBOX "Click items as follows", -1, 7, 110, 249, 64
+    CONTROL "", IDC_FOPT_CLICKICON, "Static", SS_ICON | WS_CHILD | WS_VISIBLE, 14, 120, 21, 20
+    AUTORADIOBUTTON "&Single-click to open an item (point to select)", IDC_FOPT_SINGLECLICK, 40, 120, 210, 10, WS_TABSTOP | WS_GROUP
+    AUTORADIOBUTTON "&Double-click to open an item (single-click to select)", IDC_FOPT_DOUBLECLICK, 40, 156, 210, 10
+    AUTORADIOBUTTON "Underline icon titles consistent with my &browser", IDC_FOPT_ULBROWSER, 50, 132, 200, 10, WS_TABSTOP | WS_GROUP
+    AUTORADIOBUTTON "Underline icon titles only when I &point at them", IDC_FOPT_ULPOINT, 50, 144, 200, 10
+    PUSHBUTTON "&Restore Defaults", IDC_FOPT_RESTORE, 167, 182, 90, 14
+END
+
+IDD_FOLDER_OPTIONS_VIEW DIALOGEX 0, 0, 264, 220
+STYLE DS_SHELLFONT | WS_CHILD | WS_CAPTION
+CAPTION "View"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    GROUPBOX "Folder views", -1, 7, 10, 249, 60
+    ICON IDI_SHELL_FOLDER, -1, 14, 20, 21, 20
+    LTEXT "You can apply the view (such as Details or Tiles) that you are using for this folder to all folders.", -1, 40, 20, 213, 20
+    PUSHBUTTON "Apply to A&ll Folders", IDC_FOPT_APPLY_ALL, 15, 48, 115, 14
+    PUSHBUTTON "&Reset All Folders", IDC_FOPT_RESET_ALL, 135, 48, 115, 14
+    LTEXT "Advanced settings:", -1, 7, 78, 100, 10
+    CONTROL "", IDC_FOPT_VIEW_TREE, "SysTreeView32", WS_BORDER | WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | 0x0010 /* TVS_DISABLEDRAGDROP */ | 0x0004 /* TVS_LINESATROOT */, 7, 90, 249, 108
+    PUSHBUTTON "Restore &Defaults", IDC_FOPT_VIEW_RESTORE, 167, 202, 90, 14
+END
+
+IDD_FOLDER_OPTIONS_FILETYPES DIALOGEX 0, 0, 264, 220
+STYLE DS_SHELLFONT | WS_CHILD | WS_CAPTION
+CAPTION "File Types"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    LTEXT "Registered file &types:", -1, 7, 10, 180, 10
+    CONTROL "", IDC_FOPT_FT_LIST, "SysListView32", 0x0001 /* LVS_REPORT */ | 0x0004 /* LVS_SINGLESEL */ | 0x0040 /* LVS_SHAREIMAGELISTS */ | 0x0008 /* LVS_SHOWSELALWAYS */ | WS_BORDER | WS_TABSTOP, 7, 20, 249, 99
+    PUSHBUTTON "&New", IDC_FOPT_FT_NEW, 140, 123, 55, 14
+    PUSHBUTTON "&Delete", IDC_FOPT_FT_DELETE, 200, 123, 55, 14
+    GROUPBOX "Details", IDC_FOPT_FT_GROUP, 7, 143, 249, 70
+    LTEXT "Opens with:", -1, 14, 158, 45, 10
+    ICON "", IDC_FOPT_FT_ICON, 62, 155, 16, 16, WS_VISIBLE
+    LTEXT "", IDC_FOPT_FT_APPNAME, 84, 158, 110, 10, SS_ENDELLIPSIS
+    PUSHBUTTON "&Change...", IDC_FOPT_FT_CHANGE, 200, 154, 50, 14
+    PUSHBUTTON "Ad&vanced", IDC_FOPT_FT_ADVANCED, 200, 190, 50, 14
+END
+
+IDD_RECYCLE_BIN_PROPERTIES DIALOGEX 0, 0, 240, 165
+STYLE DS_SHELLFONT | WS_CHILD | WS_CAPTION
+CAPTION "Global"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    LTEXT "Recycle Bin settings apply to the freedesktop Trash folder for your user account.", -1, 10, 10, 220, 20
+    LTEXT "", IDC_RBPROP_USAGE, 10, 32, 220, 12
+    GROUPBOX "Settings", -1, 10, 48, 220, 82
+    AUTORADIOBUTTON "Use the &Recycle Bin (maximum size not supported)", IDC_RBPROP_CUSTOM, 20, 62, 200, 12, WS_TABSTOP | WS_GROUP
+    LTEXT "M&aximum size (MB):", IDC_RBPROP_MAXSIZE_LABEL, 32, 79, 80, 10
+    EDITTEXT IDC_RBPROP_MAXSIZE, 118, 77, 50, 14, WS_TABSTOP | ES_NUMBER
+    AUTORADIOBUTTON "Do not move files to the R&ecycle Bin. Remove files immediately when deleted.", IDC_RBPROP_NUKE, 20, 98, 200, 24, BS_MULTILINE | WS_TABSTOP
+    AUTOCHECKBOX "&Display delete confirmation dialog", IDC_RBPROP_CONFIRM, 14, 140, 200, 12, WS_TABSTOP
 END
 
 IDD_FILE_PROPERTIES DIALOGEX 0, 0, 227, 215

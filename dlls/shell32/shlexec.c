@@ -1782,23 +1782,9 @@ static void SHELL_translate_idlist( LPSHELLEXECUTEINFOW sei, LPWSTR wszParameter
 
             sei->fMask &= ~SEE_MASK_INVOKEIDLIST;
         } else {
-            WCHAR target[MAX_PATH];
-            DWORD attribs;
-            DWORD resultLen;
-            /* Check if we're executing a directory and if so use the
-               handler for the Folder class */
-            lstrcpyW(target, buffer);
-            attribs = GetFileAttributesW(buffer);
-            if (attribs != INVALID_FILE_ATTRIBUTES &&
-                (attribs & FILE_ATTRIBUTE_DIRECTORY) &&
-                HCR_GetExecuteCommandW(0, L"Folder",
-                                       sei->lpVerb,
-                                       buffer, sizeof(buffer))) {
-                SHELL_ArgifyW(wszApplicationName, dwApplicationNameLen,
-                              buffer, target, sei->lpIDList, NULL, &resultLen);
-                if (resultLen > dwApplicationNameLen)
-                    ERR("Argify buffer not large enough... truncating\n");
-            }
+            /* A directory too: like one given by its path it opens with the handler of the Folder class. The handler's
+             * whole command line in place of the name was found only when it had no quotes. */
+            lstrcpynW(wszApplicationName, buffer, dwApplicationNameLen);
             sei->fMask &= ~SEE_MASK_INVOKEIDLIST;
         }
     }

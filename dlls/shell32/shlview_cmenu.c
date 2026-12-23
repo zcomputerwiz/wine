@@ -1895,12 +1895,11 @@ static void DoNewFolder(ContextMenu *This, IShellView *view)
     if (helper)
     {
         WCHAR nameW[MAX_PATH];
-        LPITEMIDLIST pidl;
+        LPITEMIDLIST pidl = NULL;
 
-        ISFHelper_GetUniqueName(helper, nameW, MAX_PATH);
-        ISFHelper_AddFolder(helper, 0, nameW, &pidl);
+        if (SUCCEEDED(ISFHelper_GetUniqueName(helper, nameW, MAX_PATH)) && FAILED(ISFHelper_AddFolder(helper, 0, nameW, &pidl))) pidl = NULL;
 
-        if (view)
+        if (view && pidl)
         {
 	    /* if we are in a shellview do labeledit */
 	    IShellView_SelectItem(view,
@@ -2015,6 +2014,21 @@ static HRESULT WINAPI BackgroundMenu_InvokeCommand(
                 if (This->desktop) {
 		    ShellExecuteA(lpcmi->hwnd, "open", "rundll32.exe shell32.dll,Control_RunDLL desk.cpl", NULL, NULL, SW_SHOWNORMAL);
 		} else {
+		    IPersistFolder2 *pf2;
+		    CLSID clsid;
+
+		    if (This->parent &&
+		        SUCCEEDED(IShellFolder_QueryInterface(This->parent, &IID_IPersistFolder2, (void **)&pf2)))
+		    {
+		        if (SUCCEEDED(IPersistFolder2_GetClassID(pf2, &clsid)) &&
+		            IsEqualCLSID(&clsid, &CLSID_RecycleBin))
+		        {
+		            IPersistFolder2_Release(pf2);
+		            show_recycle_bin_properties(lpcmi->hwnd);
+		            break;
+		        }
+		        IPersistFolder2_Release(pf2);
+		    }
 		    FIXME("launch item properties dialog\n");
 		}
 		break;

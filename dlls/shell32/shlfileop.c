@@ -1333,6 +1333,7 @@ static int delete_files(LPSHFILEOPSTRUCTW lpFileOp, const FILE_LIST *flFrom)
     DWORD i;
     int ret;
     BOOL bTrash;
+    BOOL skip_confirm = FALSE;
 
     if (!flFrom->dwNumFiles)
         return ERROR_SUCCESS;
@@ -1340,7 +1341,22 @@ static int delete_files(LPSHFILEOPSTRUCTW lpFileOp, const FILE_LIST *flFrom)
     /* Windows also checks only the first item */
     bTrash = (lpFileOp->fFlags & FOF_ALLOWUNDO) && is_trash_available();
 
-    if (!(lpFileOp->fFlags & FOF_NOCONFIRMATION) || (!bTrash && lpFileOp->fFlags & FOF_WANTNUKEWARNING))
+    if (bTrash)
+    {
+        DWORD nuke = 0, size = sizeof(nuke);
+        SHELLSTATE ss;
+
+        if (!RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\BitBucket",
+                          L"NukeOnDelete", RRF_RT_REG_DWORD, NULL, &nuke, &size) && nuke)
+            bTrash = FALSE;
+
+        memset(&ss, 0, sizeof(ss));
+        SHGetSetSettings(&ss, SSF_NOCONFIRMRECYCLE, FALSE);
+        if (bTrash && ss.fNoConfirmRecycle && !(lpFileOp->fFlags & FOF_WANTNUKEWARNING))
+            skip_confirm = TRUE;
+    }
+
+    if (!skip_confirm && (!(lpFileOp->fFlags & FOF_NOCONFIRMATION) || (!bTrash && lpFileOp->fFlags & FOF_WANTNUKEWARNING)))
         if (!confirm_delete_list(lpFileOp->hwnd, lpFileOp->fFlags, bTrash, flFrom))
         {
             lpFileOp->fAnyOperationsAborted = TRUE;

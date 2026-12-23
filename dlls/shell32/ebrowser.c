@@ -1557,11 +1557,41 @@ static HRESULT WINAPI ICommDlgBrowser3_fnOnDefaultCommand(ICommDlgBrowser3 *ifac
             LPIDA pida = GlobalLock(medium.hGlobal);
             LPCITEMIDLIST pidl_child = (LPCITEMIDLIST) ((LPBYTE)pida+pida->aoffset[1]);
 
-            /* Handle folders by browsing to them. */
+            /* Handle folders by browsing to them (or opening a new Explorer window per CabinetState). */
             if(_ILIsFolder(pidl_child) || _ILIsDrive(pidl_child) || _ILIsSpecialFolder(pidl_child))
             {
-                IExplorerBrowser_BrowseToIDList(&This->IExplorerBrowser_iface, pidl_child, SBSP_RELATIVE);
-                ret = S_OK;
+                CABINETSTATE cs;
+                WCHAR root_cls[32] = {0};
+                HWND root = This->hwnd_main ? GetAncestor(This->hwnd_main, GA_ROOT) : NULL;
+
+                memset(&cs, 0, sizeof(cs));
+                if (root && GetClassNameW(root, root_cls, ARRAY_SIZE(root_cls)) &&
+                    !wcscmp(root_cls, L"CabinetWClass") &&
+                    ReadCabinetState(&cs, sizeof(cs)) && cs.fNewWindowMode &&
+                    This->current_pidl)
+                {
+                    LPITEMIDLIST full = ILCombine(This->current_pidl, pidl_child);
+                    if (full)
+                    {
+                        SHELLEXECUTEINFOW sei;
+
+                        memset(&sei, 0, sizeof(sei));
+                        sei.cbSize = sizeof(sei);
+                        sei.fMask = SEE_MASK_IDLIST;
+                        sei.hwnd = root;
+                        sei.lpVerb = L"open";
+                        sei.lpIDList = full;
+                        sei.nShow = SW_SHOWNORMAL;
+                        ShellExecuteExW(&sei);
+                        ILFree(full);
+                        ret = S_OK;
+                    }
+                }
+                else
+                {
+                    IExplorerBrowser_BrowseToIDList(&This->IExplorerBrowser_iface, pidl_child, SBSP_RELATIVE);
+                    ret = S_OK;
+                }
             }
             GlobalUnlock(medium.hGlobal);
             GlobalFree(medium.hGlobal);

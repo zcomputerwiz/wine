@@ -698,7 +698,7 @@ static void read_directory_shell(Entry* dir, HWND hwnd)
 	if (!folder)
 		return;
 
-	hr = IShellFolder_EnumObjects(folder, hwnd, SHCONTF_FOLDERS|SHCONTF_NONFOLDERS|SHCONTF_INCLUDEHIDDEN|SHCONTF_SHAREABLE|SHCONTF_STORAGE, &idlist);
+	hr = IShellFolder_EnumObjects(folder, hwnd, SHCONTF_FOLDERS|SHCONTF_NONFOLDERS|SHCONTF_INCLUDEHIDDEN|SHCONTF_INCLUDESUPERHIDDEN|SHCONTF_SHAREABLE|SHCONTF_STORAGE, &idlist);
 
 	if (SUCCEEDED(hr)) {
 		for(;;) {
