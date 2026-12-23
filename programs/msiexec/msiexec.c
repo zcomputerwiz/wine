@@ -647,13 +647,15 @@ static UINT repair_package(const WCHAR *package, DWORD mode)
     };
     WCHAR code[39], modes[ARRAY_SIZE(letters) + 1], cmdline[64];
     unsigned int i, count = 0;
+    INSTALLSTATE state;
     UINT r;
 
     if ((r = get_product_code(package, code))) return r;
     if (!(mode & REINSTALLMODE_PACKAGE)) return MsiReinstallProductW(code, mode);
 
     /* 'v': from this package, which may be a newer one, and not from the one the product was installed from */
-    if (MsiQueryProductStateW(code) == INSTALLSTATE_UNKNOWN) return ERROR_UNKNOWN_PRODUCT;
+    state = MsiQueryProductStateW(code);
+    if (state == INSTALLSTATE_UNKNOWN || state == INSTALLSTATE_ABSENT) return ERROR_UNKNOWN_PRODUCT;  /* absent: another user's */
     for (i = 0; i < ARRAY_SIZE(letters); i++) if (mode & letters[i].flag) modes[count++] = letters[i].letter;
     modes[count] = 0;
     swprintf(cmdline, ARRAY_SIZE(cmdline), L"REINSTALL=ALL REINSTALLMODE=%s", modes);
