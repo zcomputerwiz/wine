@@ -2720,6 +2720,44 @@ BOOL window_dwm_alpha( HWND hwnd )
     return NtUserGetProp( hwnd, dwm_alpha_prop ) != 0;
 }
 
+/* The menu bar and the scroll bars are part of the frame but not of its glass: GDI draws them, without alpha. They are published as
+ * negative margins, so that the opaque part reaches over them. values: the client rectangle, then the margins (see below); a side
+ * where the application extended the frame keeps its own margin. */
+static void add_opaque_bars( HWND hwnd, unsigned long values[8] )
+{
+    MENUBARINFO menu = { .cbSize = sizeof(menu) };
+    DWORD style = NtUserGetWindowLongW( hwnd, GWL_STYLE );
+    UINT dpi = NtUserGetDpiForWindow( hwnd );
+    int i, bars[4] = { 0 };  /* left, right, top, bottom */
+    RECT client;
+
+    if (!NtUserGetClientRect( hwnd, &client, dpi ) || IsRectEmpty( &client )) return;
+    NtUserMapWindowPoints( hwnd, 0, (POINT *)&client, 2, dpi );
+    if (!(style & WS_CHILD) && NtUserGetMenuBarInfo( hwnd, OBJID_MENU, 0, &menu ) && !IsRectEmpty( &menu.rcBar ))
+        bars[2] = client.top - menu.rcBar.top;
+    if (style & WS_VSCROLL)
+    {
+        SCROLLBARINFO info = { .cbSize = sizeof(info) };
+        if (NtUserGetScrollBarInfo( hwnd, OBJID_VSCROLL, &info ) && !IsRectEmpty( &info.rcScrollBar ))
+        {
+            bars[0] = client.left - info.rcScrollBar.left;
+            bars[1] = info.rcScrollBar.right - client.right;
+        }
+    }
+    if (style & WS_HSCROLL)
+    {
+        SCROLLBARINFO info = { .cbSize = sizeof(info) };
+        if (NtUserGetScrollBarInfo( hwnd, OBJID_HSCROLL, &info ) && !IsRectEmpty( &info.rcScrollBar ))
+            bars[3] = info.rcScrollBar.bottom - client.bottom;
+    }
+    for (i = 0; i < 4; i++)
+    {
+        int size = i < 2 ? client.right - client.left : client.bottom - client.top;
+        int bar = bars[i] * (int)values[i < 2 ? 2 : 3] / size;  /* in pixels, as the client rectangle */
+        if (bar > 1 && !values[4 + i]) values[4 + i] = (unsigned long)-bar;  /* -1 is the sheet of glass */
+    }
+}
+
 void sync_window_dwm_margins( struct x11drv_win_data *data )
 {
     static const WCHAR margin_props[4][32] =
@@ -2754,6 +2792,7 @@ void sync_window_dwm_margins( struct x11drv_win_data *data )
      * flat8 (dwmapi stores 3) is opaque and does not use this ARGB margin property. */
     stored = (LONG_PTR)NtUserGetProp( data->hwnd, dwm_frame_prop );
     values[8] = stored == 2 ? 3 : stored == 3 ? 0 : stored ? 1 : 0;
+    if (values[8] & 1) add_opaque_bars( data->hwnd, values );
     XChangeProperty( data->display, data->whole_window, x11drv_atom( _WEX_DWM_MARGINS ),
                      XA_CARDINAL, 32, PropModeReplace, (unsigned char *)values, 9 );
 }
