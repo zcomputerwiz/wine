@@ -2804,13 +2804,17 @@ void sync_window_dwm_margins( struct x11drv_win_data *data )
         values[4 + i] = (stored == 0x10000) ? 0xffffffff : (unsigned long)((int)stored - 1);
     }
     /* flags: 1 the frame is glass, 2 an Aero frame (dwmapi stores 2), visible to its edges, 4 dark mode,
-     * 8 no border, 16 a border of the colour in bits 8 to 31 (a COLORREF);
+     * 8 no border, 16 a border of the colour in bits 8 to 31 (a COLORREF), 32 maximized or full screen: no shadow,
+     * border and corners, which another monitor would show;
      * flat8 (dwmapi stores 3) is opaque and does not use this ARGB margin property. */
     stored = (LONG_PTR)NtUserGetProp( data->hwnd, dwm_frame_prop );
     values[8] = stored == 2 ? 3 : stored == 3 ? 0 : stored ? 1 : 0;
     if (values[8] && NtUserGetProp( data->hwnd, dwm_dark_prop )) values[8] |= 4;
     if (values[8] && (stored = (LONG_PTR)NtUserGetProp( data->hwnd, dwm_border_prop )))
         values[8] |= stored & 0x2000000 ? 8 : 16 | (stored & 0xffffff) << 8;
+    if (values[8] && ((NtUserGetWindowLongW( data->hwnd, GWL_STYLE ) & WS_MAXIMIZE) ||
+                      (data->is_fullscreen && !values[0] && !values[1])))
+        values[8] |= 32;
     if (values[8] & 1) add_opaque_bars( data->hwnd, values );
     XChangeProperty( data->display, data->whole_window, x11drv_atom( _WEX_DWM_MARGINS ),
                      XA_CARDINAL, 32, PropModeReplace, (unsigned char *)values, 9 );

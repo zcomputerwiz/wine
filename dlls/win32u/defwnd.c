@@ -2098,9 +2098,9 @@ static LRESULT handle_modern_nc_hit_test( HWND hwnd, POINT pt, const struct wind
     {
         int close_w = NCFRAME_BUTTONS_CLOSE_W( placed ), btn_w2 = NCFRAME_BUTTONS_BTN_W( placed );
         int right = w - NCFRAME_BUTTONS_RIGHT( placed ), top = NCFRAME_BUTTONS_TOP( placed );
-        int bx = rtl ? w - 1 - x : x;
+        int bx = rtl ? w - 1 - x : x, height = NCFRAME_BUTTONS_HEIGHT( placed );
 
-        if (y >= top && y < top + NCFRAME_BUTTONS_HEIGHT( placed ) && bx < right)
+        if (y >= top && y < (height == 63 ? top_h : top + height) && bx < right)
         {
             if (bx >= right - close_w) return HTCLOSE;
             if (!tool && (style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX)))

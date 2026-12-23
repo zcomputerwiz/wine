@@ -255,6 +255,10 @@ static HICON nc_get_icon(HWND hwnd)
 #define DWMWA_COLOR_NONE 0xFFFFFFFE
 #endif
 
+static DWORD get_dwm_frame_style(void);
+static BOOL get_dwm_frame_effects(void);
+static COLORREF get_dwm_accent_color(void);
+
 static int dwm_frame_effects = -1, dwm_aero_frames = -1;
 static COLORREF dwm_accent_color = CLR_INVALID;
 static BOOL dwm_accent_color_cached = FALSE;
@@ -265,6 +269,21 @@ void uxtheme_reset_dwm_settings(void)
     dwm_frame_effects = dwm_aero_frames = -1;
     dwm_accent_color_cached = FALSE;
     theme_generation++;
+}
+
+/* The same without a message: win32u and uxtheme disagree while a paint runs, until both have heard of the new theme.
+ * Only another value is another generation: each one refreshes the frames, and that paints again. */
+static void reread_dwm_settings(void)
+{
+    int effects = dwm_frame_effects, style = dwm_aero_frames;
+    BOOL cached = dwm_accent_color_cached;
+    COLORREF accent = dwm_accent_color;
+
+    dwm_frame_effects = dwm_aero_frames = -1;
+    dwm_accent_color_cached = FALSE;
+    get_dwm_frame_effects();
+    if (get_dwm_frame_style() != style || dwm_frame_effects != effects || (cached && get_dwm_accent_color() != accent))
+        theme_generation++;
 }
 
 /* DwmFrameStyle: 0 modern, 1 Vista/7 Aero, 2 Windows 8 flat opaque accent, 3 the theme's own frames. */
@@ -609,7 +628,8 @@ static BOOL paint_modern_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex
     top_h = frame + cap_h;
     /* Glass frames keep the outer bands as an invisible resize area; the visible frame and its buttons are inset. */
     btn_off = (glass || max) ? min(frame, 63) : 0;
-    /* within what __wine_nc_buttons holds, so painting and hit testing agree; 46x30 at 96 dpi on Windows 10 and 11 */
+    /* within what __wine_nc_buttons holds, so painting and hit testing agree; 46x30 at 96 dpi on Windows 10 and 11.
+     * A height of 63 is down to the end of the caption. */
     btn_w = min(MulDiv(46, dpi, 96), 127);
     top = min(top, 31);
     if (style & WS_SYSMENU)
@@ -921,7 +941,7 @@ static BOOL paint_flat8_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex_
     UINT dpi = GetDpiForWindow(hwnd) ? GetDpiForWindow(hwnd) : 96;
     int w = rect.right - rect.left, h = rect.bottom - rect.top;
     int border = MulDiv(flat8.border, dpi, flat8.dpi), cap_h = MulDiv(flat8.caption, dpi, flat8.dpi);
-    int button_w = MulDiv(flat8.button_w, dpi, flat8.dpi), button_h = MulDiv(flat8.button_h, dpi, flat8.dpi);
+    int button_w = MulDiv(flat8.button_w, dpi, flat8.dpi), button_h = min(MulDiv(flat8.button_h, dpi, flat8.dpi), 62);
     int glyph = MulDiv(flat8.glyph, dpi, flat8.dpi), right = border, x, i, text_left, text_right;
     COLORREF frame, accent, text, button;
     UINT hot = HandleToUlong(GetPropW(hwnd, L"__wine_nc_hot"));
@@ -1055,7 +1075,7 @@ static BOOL paint_aero_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex_s
     top = min(top, 31);
     close_w = min(close_w, 255);
     btn_w = min(btn_w, 127);
-    btn_h = min(btn_h, 63);
+    btn_h = min(btn_h, 62);
     while (glyph < 3 && dpi >= (UINT)glyph_dpi[glyph + 1]) glyph++;
 
     /* 1. The frame pieces: highlights and edges with alpha over the glass */
@@ -1266,14 +1286,18 @@ static BOOL draw_modern_nc_frame(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWO
 BOOL WINAPI UXTHEME_NonClientFrameDraw(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex_style, UINT flags)
 {
     /* win32u reads the settings again after each theme change, also where no window of ours heard of it */
-    if (!(flags & NCFRAME_DWM_FRAME_EFFECTS) != !get_dwm_frame_effects()) uxtheme_reset_dwm_settings();
-    if (!(flags & NCFRAME_DWM_FRAME_EFFECTS) && !get_dwm_frame_effects() && GetPropW(hwnd, L"__wine_dwm_frame"))
+    if (!(flags & NCFRAME_DWM_FRAME_EFFECTS) != !get_dwm_frame_effects()) reread_dwm_settings();
+    /* The settings as they are now decide, also where win32u has the old ones. A refresh may paint again from within:
+     * the generation is written before it, so each window is refreshed once per change. */
+    if (!get_dwm_frame_effects() && GetPropW(hwnd, L"__wine_dwm_frame") &&
+        GetPropW(hwnd, L"__wine_dwm_theme_gen") != ULongToHandle(theme_generation))
     {
         /* the new theme has frames of its own */
+        SetPropW(hwnd, L"__wine_dwm_theme_gen", ULongToHandle(theme_generation));
         refresh_glass_frame(hwnd);
         RemovePropW(hwnd, L"__wine_nc_buttons");
     }
-    if ((flags & NCFRAME_DWM_FRAME_EFFECTS) || get_dwm_frame_effects())
+    if (get_dwm_frame_effects())
     {
         RECT window, client;
         DWORD frame_style = get_dwm_frame_style();
@@ -1282,9 +1306,10 @@ BOOL WINAPI UXTHEME_NonClientFrameDraw(HWND hwnd, HDC hdc, RECT rect, DWORD styl
 
         /* the theme changed while the window lived (another frame style or colorization): dwmapi marks the glass
          * again, or drops Aero glass uxtheme asked for */
-        if (frame && (frame != (HANDLE)(ULONG_PTR)expected_frame || (seen && seen != ULongToHandle(theme_generation))))
-            refresh_glass_frame(hwnd);
         SetPropW(hwnd, L"__wine_dwm_theme_gen", ULongToHandle(theme_generation));
+        if (frame && seen != ULongToHandle(theme_generation) &&
+            (seen || frame != (HANDLE)(ULONG_PTR)expected_frame))
+            refresh_glass_frame(hwnd);
         if (frame_style == 2)
         {
             aero_glass(hwnd, style); /* dwmapi publishes frame kind 3 without enabling alpha or blur. */

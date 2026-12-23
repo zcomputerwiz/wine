@@ -105,7 +105,6 @@ static BOOL get_stored_attribute(HWND hwnd, DWORD attribute, DWORD *value)
     return found;
 }
 
-/* Store a value in the process table, reclaiming dead windows' slots, and hand it to the broker (best effort). */
 /* returns whether it is another value */
 static BOOL set_flag_prop(HWND hwnd, const WCHAR *name, DWORD value)
 {
@@ -115,6 +114,29 @@ static BOOL set_flag_prop(HWND hwnd, const WCHAR *name, DWORD value)
     return TRUE;
 }
 
+/* The program changed how DWM draws its frame: paint that again. It hears nothing of it but WM_NCPAINT, as Wine paints
+ * frames in the program (on Windows DWM does, and there is no message at all). */
+static void repaint_frame(HWND hwnd, BOOL state)
+{
+    RECT window, client;
+    HRGN frame, inner;
+
+    if (state) SendMessageW(hwnd, WM_WINE_UPDATEWINDOWSTATE, 0, 0);   /* the driver tells the compositor */
+    if (!GetWindowRect(hwnd, &window) || !GetClientRect(hwnd, &client)) return;
+    MapWindowPoints(hwnd, 0, (POINT *)&client, 2);
+    frame = CreateRectRgnIndirect(&window);
+    inner = CreateRectRgnIndirect(&client);
+    if (CombineRgn(frame, frame, inner, RGN_DIFF) != NULLREGION)
+    {
+        OffsetRgn(frame, -client.left, -client.top);
+        /* now, as later it would come with a WM_PAINT */
+        RedrawWindow(hwnd, NULL, frame, RDW_INVALIDATE | RDW_FRAME | RDW_ERASENOW);
+    }
+    DeleteObject(inner);
+    DeleteObject(frame);
+}
+
+/* Store a value in the process table, reclaiming dead windows' slots, and hand it to the broker (best effort). */
 static BOOL set_attribute_value(HWND hwnd, DWORD attribute, DWORD value)
 {
     int i, slot = -1;
@@ -473,6 +495,7 @@ static void set_glass(HWND hwnd, const MARGINS *margins, BOOL quiet)
         for (i = 0; i < 4; i++)
             RemovePropW(hwnd, margin_props[i]);
         RemovePropW(hwnd, L"__wine_dwm_alpha");
+        RemovePropW(hwnd, L"__wine_dwm_frame");
     }
 
     /* Repaint the client: the previous opaque surface may have forced its alpha bits to 0xff. */
@@ -514,6 +537,21 @@ static void clear_auto_blur(HWND hwnd)
         DwmSetWindowAttribute(hwnd, DWM_ATTR_WINE_BLUR, &none, sizeof(none));
 }
 
+static void get_glass_margins(HWND hwnd, MARGINS *margins)
+{
+    int values[4], i;
+
+    for (i = 0; i < 4; i++)
+    {
+        LONG_PTR stored = (LONG_PTR)GetPropW(hwnd, margin_props[i]);
+        values[i] = stored == 0x10000 ? -1 : stored ? (int)stored - 1 : 0;
+    }
+    margins->cxLeftWidth = values[0];
+    margins->cxRightWidth = values[1];
+    margins->cyTopHeight = values[2];
+    margins->cyBottomHeight = values[3];
+}
+
 /***********************************************************************
  *           WexDwmpRefreshFrame         (DWMAPI.@)
  *
@@ -524,26 +562,23 @@ static void clear_auto_blur(HWND hwnd)
 void WINAPI WexDwmpRefreshFrame(HWND hwnd)
 {
     MARGINS margins;
-    int values[4], i;
+    int i;
 
     if (!IsWindow(hwnd)) return;
+    get_glass_margins(hwnd, &margins);
     if (!GetPropW(hwnd, L"__wine_dwm_frame"))
     {
-        static const MARGINS none;
-
         /* a window's first frame, which uxtheme asks for */
         if (!GetPropW(hwnd, L"__wine_aero_asked") || !dwm_alpha_is_enabled()) return;
-        set_glass(hwnd, &none, TRUE);
+        /* glass without a frame, under a theme with frames of its own, is the program's: it keeps its margins, and the
+         * next theme does not take them away */
+        if (GetPropW(hwnd, L"__wine_dwm_alpha")) RemovePropW(hwnd, L"__wine_aero_asked");
+        set_glass(hwnd, &margins, TRUE);
         update_backdrop(hwnd);
         return;
     }
-    for (i = 0; i < 4; i++)
-    {
-        LONG_PTR stored = (LONG_PTR)GetPropW(hwnd, margin_props[i]);
-        values[i] = stored == 0x10000 ? -1 : stored ? (int)stored - 1 : 0;
-    }
     if (!dwm_frame_is_enabled() && RemovePropW(hwnd, L"__wine_aero_asked") &&
-        !values[0] && !values[1] && !values[2] && !values[3])
+        !margins.cxLeftWidth && !margins.cxRightWidth && !margins.cyTopHeight && !margins.cyBottomHeight)
     {
         for (i = 0; i < 4; i++) RemovePropW(hwnd, margin_props[i]);
         RemovePropW(hwnd, L"__wine_dwm_alpha");
@@ -554,10 +589,6 @@ void WINAPI WexDwmpRefreshFrame(HWND hwnd)
                      SWP_FRAMECHANGED | SWP_NOCOPYBITS | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         return;
     }
-    margins.cxLeftWidth = values[0];
-    margins.cxRightWidth = values[1];
-    margins.cyTopHeight = values[2];
-    margins.cyBottomHeight = values[3];
     set_glass(hwnd, &margins, FALSE);
 }
 
@@ -651,7 +682,7 @@ HRESULT WINAPI DwmInvalidateIconicBitmaps(HWND hwnd)
 HRESULT WINAPI DwmSetWindowAttribute(HWND hwnd, DWORD attributenum, LPCVOID attribute, DWORD size)
 {
     DWORD value;
-    BOOL changed;
+    BOOL changed = FALSE;
 
     TRACE("(%p, %lx, %p, %lx)\n", hwnd, attributenum, attribute, size);
 
@@ -671,6 +702,12 @@ HRESULT WINAPI DwmSetWindowAttribute(HWND hwnd, DWORD attributenum, LPCVOID attr
          (value & ~(DWM_WINE_BLUR_MODE | DWM_WINE_BLUR_TINTED | DWM_WINE_BLUR_REGION))))
         return E_INVALIDARG;
 
+    if (attributenum == DWMWA_CAPTION_COLOR || attributenum == DWMWA_TEXT_COLOR)
+    {
+        DWORD old = DWMWA_COLOR_DEFAULT;
+        get_stored_attribute(hwnd, attributenum, &old);
+        changed = old != value;
+    }
     /* the table first: the side effects below read it, and a value the call fails for is not sent */
     if (!set_attribute_value(hwnd, attributenum, value)) return E_OUTOFMEMORY;
     if (attributenum == DWM_ATTR_WINE_BLUR) RemovePropW(hwnd, L"__wine_dwm_blur_auto");   /* the app's blur now */
@@ -711,11 +748,8 @@ HRESULT WINAPI DwmSetWindowAttribute(HWND hwnd, DWORD attributenum, LPCVOID attr
     else if (attributenum == DWMWA_BORDER_COLOR)
         changed = set_flag_prop(hwnd, L"__wine_dwm_border", value == DWMWA_COLOR_DEFAULT ? 0 :
                                 value == DWMWA_COLOR_NONE ? 0x2000000 : 0x1000000 | (value & 0xffffff));
-    else
-        changed = attributenum == DWMWA_CAPTION_COLOR || attributenum == DWMWA_TEXT_COLOR;
     if (changed && GetPropW(hwnd, L"__wine_dwm_frame"))
-        SetWindowPos(hwnd, 0, 0, 0, 0, 0,
-                     SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        repaint_frame(hwnd, attributenum == DWMWA_USE_IMMERSIVE_DARK_MODE || attributenum == DWMWA_BORDER_COLOR);
     return S_OK;
 }
 
