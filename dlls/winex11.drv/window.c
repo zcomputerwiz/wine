@@ -2984,7 +2984,12 @@ void X11DRV_SetDesktopWindow( HWND hwnd )
             else if (!adopted)
             {
                 X11DRV_destroy_orphan_desktops( root_window );
-                if (new_manager || win != root_window) notify_desktop_replaced();
+                if (new_manager || win != root_window)
+                {
+                    /* the dead process's window; X11DRV_CreateWindow makes ours, until then there is none to confine to */
+                    NtUserRemoveProp( hwnd, clip_window_prop );
+                    notify_desktop_replaced();
+                }
             }
         }
         else if (win && win != root_window) X11DRV_init_desktop( win );

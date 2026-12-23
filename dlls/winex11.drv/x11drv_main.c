@@ -215,7 +215,12 @@ static inline BOOL ignore_error( Display *display, XErrorEvent *event )
     if (display == clipboard_display) return TRUE;
 
     /* our windows went with the desktop window of a process that ended; the program goes on without them */
-    if ((event->error_code == BadWindow || event->error_code == BadDrawable) && is_foreign_desktop()) return TRUE;
+    if ((event->error_code == BadWindow || event->error_code == BadDrawable) && is_foreign_desktop())
+    {
+        WARN( "desktop of another process: error %d, request %d, resource %lx\n",
+              event->error_code, event->request_code, event->resourceid );
+        return TRUE;
+    }
 
     /* ignore a number of errors on gdi display caused by creating/destroying windows */
     if (display == gdi_display)

@@ -190,7 +190,7 @@ static Cursor get_empty_cursor(void)
         Pixmap pixmap;
 
         bg.red = bg.green = bg.blue = 0x0000;
-        pixmap = XCreateBitmapFromData( gdi_display, root_window, data, 1, 1 );
+        pixmap = XCreateBitmapFromData( gdi_display, DefaultRootWindow( gdi_display ), data, 1, 1 );
         if (pixmap)
         {
             Cursor new = XCreatePixmapCursor( gdi_display, pixmap, pixmap, &bg, &bg, 0, 0 );
@@ -1096,8 +1096,8 @@ static Cursor create_xlib_monochrome_cursor( HDC hdc, const ICONINFOEXW *icon, i
     bits.is_copy = TRUE;
     if (!(src_pixmap = create_pixmap_from_image( hdc, &vis, info, &bits, DIB_RGB_COLORS ))) goto done;
 
-    bits_pixmap = XCreatePixmap( gdi_display, root_window, width, height, 1 );
-    mask_pixmap = XCreatePixmap( gdi_display, root_window, width, height, 1 );
+    bits_pixmap = XCreatePixmap( gdi_display, DefaultRootWindow( gdi_display ), width, height, 1 );
+    mask_pixmap = XCreatePixmap( gdi_display, DefaultRootWindow( gdi_display ), width, height, 1 );
     gc = XCreateGC( gdi_display, src_pixmap, 0, NULL );
     XSetGraphicsExposures( gdi_display, gc, False );
 
