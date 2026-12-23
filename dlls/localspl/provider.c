@@ -656,7 +656,7 @@ static printer_info_t* get_printer_info(const WCHAR *name)
         port_len = ARRAY_SIZE(L"CUPS:") + wcslen(name);
         info->name = wcsdup(name);
         info->port = malloc(port_len * sizeof(WCHAR));
-        if (info->port) swprintf(info->port, port_len, L"CUPS:%s", name);
+        if (info->port) swprintf(info->port, port_len, L"CUPS:%ls", name);
         info->print_proc = wcsdup(L"wineps");
         info->datatype = wcsdup(L"RAW");
         info->attributes = PRINTER_ATTRIBUTE_LOCAL;
@@ -3310,7 +3310,7 @@ static size_t get_user_spool_filename(DWORD job_id, WCHAR *buf, size_t len)
     size_t ret;
 
     tmp_len = GetTempPathW(ARRAY_SIZE(tmp), tmp);
-    if (!tmp_len) return 0;
+    if (!tmp_len || tmp_len >= ARRAY_SIZE(tmp)) return 0;
 
     ret = tmp_len + (tmp[tmp_len - 1] != '\\') + ARRAY_SIZE(spool_path) + 10;
     if (len < ret)
@@ -3498,6 +3498,11 @@ static printproc_t * print_proc_load(const WCHAR *name)
             return NULL;
         }
         len = size / sizeof(WCHAR);
+        if (!len || len >= ARRAY_SIZE(path))
+        {
+            RegCloseKey(hkey);
+            return NULL;
+        }
         path[len - 1] = '\\';
 
         size = sizeof(path) - len * sizeof(WCHAR);
@@ -3509,7 +3514,8 @@ static printproc_t * print_proc_load(const WCHAR *name)
     else if (!wcsicmp(name, L"wineps"))
     {
         /* Fallback when Print Processors key is absent in read-only HKLM. */
-        if (fpGetPrintProcessorDirectory(NULL, NULL, 1, (BYTE *)path, sizeof(path), &size))
+        if (fpGetPrintProcessorDirectory(NULL, NULL, 1, (BYTE *)path, sizeof(path), &size) &&
+            size >= sizeof(WCHAR) && size < sizeof(path))
         {
             len = size / sizeof(WCHAR);
             path[len - 1] = '\\';
@@ -3753,8 +3759,14 @@ static BOOL WINAPI fpSetJob(HANDLE hprinter, DWORD job_id,
     case 1:
     {
         JOB_INFO_1W *info1 = (JOB_INFO_1W *)data;
-        WCHAR *title = wcsdup(info1->pDocument);
+        WCHAR *title;
 
+        if (!info1 || !info1->pDocument)
+        {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            break;
+        }
+        title = wcsdup(info1->pDocument);
         if (title)
         {
             free(job->document_title);
@@ -3766,8 +3778,16 @@ static BOOL WINAPI fpSetJob(HANDLE hprinter, DWORD job_id,
     case 2:
     {
         JOB_INFO_2W *info2 = (JOB_INFO_2W *)data;
-        WCHAR *title = wcsdup(info2->pDocument);
-        DEVMODEW *devmode = dup_devmode(info2->pDevMode);
+        WCHAR *title;
+        DEVMODEW *devmode;
+
+        if (!info2 || !info2->pDocument)
+        {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            break;
+        }
+        title = wcsdup(info2->pDocument);
+        devmode = dup_devmode(info2->pDevMode);
 
         if (!title || !devmode)
         {

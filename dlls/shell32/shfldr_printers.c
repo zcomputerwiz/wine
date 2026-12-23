@@ -246,14 +246,14 @@ static void show_printer_error(HWND hwnd, const WCHAR *caption, DWORD winerr)
 
     if (cups_err[0])
     {
-        swprintf(msg, ARRAY_SIZE(msg), L"%s\n\n%s", base, cups_err);
+        swprintf(msg, ARRAY_SIZE(msg), L"%ls\n\n%ls", base, cups_err);
     }
     else if (winerr && winerr != ERROR_ACCESS_DENIED)
     {
         WCHAR sys_msg[256];
         if (FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
                            NULL, winerr, 0, sys_msg, ARRAY_SIZE(sys_msg), NULL))
-            swprintf(msg, ARRAY_SIZE(msg), L"%s\n\n%s", base, sys_msg);
+            swprintf(msg, ARRAY_SIZE(msg), L"%ls\n\n%ls", base, sys_msg);
         else
             lstrcpynW(msg, base, ARRAY_SIZE(msg));
     }
@@ -659,13 +659,13 @@ static HRESULT WINAPI PrinterCM_InvokeCommand(IContextMenu *iface, LPCMINVOKECOM
         WCHAR cmdline[300];
         const WCHAR *p;
 
-        /* Reject quotes and control chars so a crafted PIDL cannot inject arguments. */
+        /* Reject quotes, backslashes, and control chars so a crafted PIDL cannot inject arguments. */
         for (p = This->name; *p; p++)
         {
-            if (*p == '"' || *p < 0x20 || *p == 0x7f)
+            if (*p == '"' || *p == '\\' || *p < 0x20 || *p == 0x7f)
                 return E_INVALIDARG;
         }
-        swprintf(cmdline, ARRAY_SIZE(cmdline), L"/o /n \"%s\"", This->name);
+        swprintf(cmdline, ARRAY_SIZE(cmdline), L"/o /n \"%ls\"", This->name);
         launch_printui(lpici->hwnd, cmdline, TRUE);
         return S_OK;
     }

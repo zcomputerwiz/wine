@@ -50,7 +50,7 @@ struct queue_state
     BOOL in_modal;
 };
 
-static void show_cups_error(HWND hwnd, const WCHAR *caption, DWORD winerr)
+static void show_cups_error(struct queue_state *qs, const WCHAR *caption, DWORD winerr)
 {
     WCHAR base[256], cups_err[PRINTUI_CUPS_ERRMSG_MAX], msg[PRINTUI_CUPS_ERRMSG_MAX + 300];
     int ipp_status = 0;
@@ -62,11 +62,13 @@ static void show_cups_error(HWND hwnd, const WCHAR *caption, DWORD winerr)
         LoadStringW(printui_instance, IDS_Q_OP_FAILED, base, ARRAY_SIZE(base));
 
     if (cups_err[0])
-        swprintf(msg, ARRAY_SIZE(msg), L"%s\n\n%s", base, cups_err);
+        swprintf(msg, ARRAY_SIZE(msg), L"%ls\n\n%ls", base, cups_err);
     else
         lstrcpynW(msg, base, ARRAY_SIZE(msg));
 
-    MessageBoxW(hwnd, msg, caption, MB_OK | MB_ICONERROR);
+    qs->in_modal = TRUE;
+    MessageBoxW(qs->hwnd, msg, caption, MB_OK | MB_ICONERROR);
+    qs->in_modal = FALSE;
 }
 
 static void init_queue_columns(HWND list)
@@ -244,7 +246,7 @@ static void refresh_queue(struct queue_state *qs)
         if (jobs[i].Size >= 1024)
         {
             LoadStringW(printui_instance, IDS_Q_SIZE_KB_FMT, fmt, ARRAY_SIZE(fmt));
-            swprintf(buf, ARRAY_SIZE(buf), fmt, (jobs[i].Size + 1023) / 1024);
+            swprintf(buf, ARRAY_SIZE(buf), fmt, (jobs[i].Size - 1) / 1024 + 1);
             item.pszText = buf;
         }
         else if (jobs[i].Size > 0)
@@ -297,7 +299,7 @@ static void do_printer_command(struct queue_state *qs, DWORD cmd)
 
     if (!OpenPrinterW(qs->printer_name, &hprinter, NULL))
     {
-        show_cups_error(qs->hwnd, qs->printer_name, GetLastError());
+        show_cups_error(qs, qs->printer_name, GetLastError());
         return;
     }
 
@@ -305,7 +307,7 @@ static void do_printer_command(struct queue_state *qs, DWORD cmd)
     if (!ok) err = GetLastError();
     ClosePrinter(hprinter);
 
-    if (!ok) show_cups_error(qs->hwnd, qs->printer_name, err);
+    if (!ok) show_cups_error(qs, qs->printer_name, err);
     refresh_queue(qs);
     {
         LPITEMIDLIST pidl = NULL;
@@ -327,7 +329,7 @@ static void do_job_command(struct queue_state *qs, DWORD cmd)
     if (!job_id) return;
     if (!OpenPrinterW(qs->printer_name, &hprinter, NULL))
     {
-        show_cups_error(qs->hwnd, qs->printer_name, GetLastError());
+        show_cups_error(qs, qs->printer_name, GetLastError());
         return;
     }
 
@@ -335,7 +337,7 @@ static void do_job_command(struct queue_state *qs, DWORD cmd)
     if (!ok) err = GetLastError();
     ClosePrinter(hprinter);
 
-    if (!ok) show_cups_error(qs->hwnd, qs->printer_name, err);
+    if (!ok) show_cups_error(qs, qs->printer_name, err);
     refresh_queue(qs);
 }
 
@@ -436,7 +438,7 @@ static LRESULT CALLBACK queue_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARA
         }
         case IDM_Q_SET_DEFAULT:
             if (!SetDefaultPrinterW(qs->printer_name))
-                show_cups_error(hwnd, qs->printer_name, GetLastError());
+                show_cups_error(qs, qs->printer_name, GetLastError());
             update_queue_menus(qs);
             return 0;
         case IDM_Q_PREFERENCES:

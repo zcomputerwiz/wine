@@ -53,25 +53,25 @@ IDM_QUEUE_MENU MENU
 
 STRINGTABLE
 {
-    IDS_Q_TITLE_PAUSED       "%s - Paused"
+    IDS_Q_TITLE_PAUSED       "%ls - Paused"
     IDS_Q_COL_DOCUMENT       "Document Name"
     IDS_Q_COL_STATUS         "Status"
     IDS_Q_COL_OWNER          "Owner"
     IDS_Q_COL_PAGES          "Pages"
     IDS_Q_COL_SIZE           "Size"
     IDS_Q_COL_SUBMITTED      "Submitted"
-    IDS_Q_STATUS_FMT         "%u document(s) in queue - %s"
+    IDS_Q_STATUS_FMT         "%u document(s) in queue - %ls"
     IDS_Q_READY              "Ready"
     IDS_Q_PAUSED             "Paused"
     IDS_Q_PRINTING           "Printing"
     IDS_Q_ERROR              "Error"
-    IDS_Q_CANCEL_ALL_CONFIRM "Are you sure you want to cancel all documents for '%s'?"
+    IDS_Q_CANCEL_ALL_CONFIRM "Are you sure you want to cancel all documents for '%ls'?"
     IDS_Q_ADMIN_NEEDED       "Administrator privileges or membership in the lpadmin group are required."
     IDS_Q_OP_FAILED          "The operation could not be completed."
     IDS_Q_SIZE_KB_FMT        "%lu KB"
     IDS_Q_SIZE_BYTES_FMT     "%lu bytes"
     IDS_Q_PAGES_FMT          "%lu"
-    IDS_Q_OPEN_FAILED        "Could not open printer '%s'."
+    IDS_Q_OPEN_FAILED        "Could not open printer '%ls'."
 
     IDS_WIZ_TITLE            "Add Printer Wizard"
     IDS_WIZ_DISC_TITLE       "Select a Printer"
@@ -92,7 +92,7 @@ STRINGTABLE
     IDS_WIZ_BAD_NAME         "Please enter a valid queue name without spaces, control characters, '/', '\\', '#', ',', ':', '?', '@', or ';'."
     IDS_WIZ_ADMIN_NEEDED     "Adding a printer requires administrator privileges or membership in the lpadmin group."
     IDS_WIZ_ADD_FAILED       "Could not add the printer."
-    IDS_WIZ_ADDED_FMT        "Printer '%s' was added successfully."
+    IDS_WIZ_ADDED_FMT        "Printer '%ls' was added successfully."
     IDS_WIZ_TEST_DOC         "Test Page"
     IDS_WIZ_TEST_FAILED      "The printer was added, but printing a test page failed (error %lu)."
 }

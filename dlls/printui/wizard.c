@@ -345,8 +345,14 @@ static void print_test_page(HWND hwnd, const WCHAR *printer_name)
     {
         TextOutW(hdc, 100, 100, doc_name, wcslen(doc_name));
         TextOutW(hdc, 100, 180, printer_name, wcslen(printer_name));
-        EndPage(hdc);
-        EndDoc(hdc);
+        if (EndPage(hdc) <= 0 || EndDoc(hdc) <= 0)
+        {
+            err = GetLastError();
+            AbortDoc(hdc);
+            LoadStringW(printui_instance, IDS_WIZ_TEST_FAILED, fmt, ARRAY_SIZE(fmt));
+            swprintf(msg, ARRAY_SIZE(msg), fmt, err);
+            MessageBoxW(hwnd, msg, title, MB_OK | MB_ICONWARNING);
+        }
     }
     else
     {
@@ -400,7 +406,7 @@ static INT_PTR CALLBACK discover_page_proc(HWND dlg, UINT msg, WPARAM wparam, LP
         case IDC_WIZ_RADIO_DISCOVER:
             ws->use_manual_uri = FALSE;
             EnableWindow(GetDlgItem(dlg, IDC_WIZ_LIST), TRUE);
-            EnableWindow(GetDlgItem(dlg, IDC_WIZ_REFRESH), TRUE);
+            EnableWindow(GetDlgItem(dlg, IDC_WIZ_REFRESH), !ws->active_job);
             return TRUE;
         case IDC_WIZ_RADIO_URI:
             ws->use_manual_uri = TRUE;
@@ -527,7 +533,7 @@ static INT_PTR CALLBACK details_page_proc(HWND dlg, UINT msg, WPARAM wparam, LPA
                     LoadStringW(printui_instance, IDS_WIZ_ADD_FAILED, base, ARRAY_SIZE(base));
 
                 if (err_msg[0])
-                    swprintf(msg_buf, ARRAY_SIZE(msg_buf), L"%s\n\n%s", base, err_msg);
+                    swprintf(msg_buf, ARRAY_SIZE(msg_buf), L"%ls\n\n%ls", base, err_msg);
                 else
                     lstrcpynW(msg_buf, base, ARRAY_SIZE(msg_buf));
 

@@ -554,7 +554,7 @@ static NTSTATUS set_cups_user_default( const char *name )
     num = pcupsGetDests( &dests );
     for (i = 0; i < num; i++)
     {
-        if (!strcmp( dests[i].name, name ) && !dests[i].instance)
+        if (!strcasecmp( dests[i].name, name ) && !dests[i].instance)
         {
             dests[i].is_default = 1;
             found = TRUE;
@@ -724,7 +724,7 @@ static NTSTATUS enum_jobs( void *args )
     }
 
     needed = (unsigned int)num_jobs * sizeof( struct cups_job_entry );
-    if (needed > *params->size)
+    if (needed > *params->size || (needed && !params->jobs))
     {
         *params->size = needed;
         *params->count = (unsigned int)num_jobs;
