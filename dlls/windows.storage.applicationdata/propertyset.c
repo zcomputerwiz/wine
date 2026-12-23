@@ -343,6 +343,8 @@ static HRESULT WINAPI map_GetView( IMap_HSTRING_IInspectable *iface, IMapView_HS
     return E_NOTIMPL;
 }
 
+static HRESULT WINAPI map_Remove( IMap_HSTRING_IInspectable *iface, HSTRING key );
+
 static HRESULT WINAPI map_Insert( IMap_HSTRING_IInspectable *iface, HSTRING key, IInspectable *value, boolean *replaced )
 {
     struct property_set *impl = impl_from_IMap_HSTRING_IInspectable( iface );
@@ -355,6 +357,15 @@ static HRESULT WINAPI map_Insert( IMap_HSTRING_IInspectable *iface, HSTRING key,
     TRACE( "iface %p, key %s, value %p, replaced %p.\n", iface, debugstr_hstring( key ), value, replaced );
 
     if (!WindowsGetStringRawBuffer( key, NULL )) return E_INVALIDARG;
+    if (!value)
+    {
+        /* null takes the entry away; settings say TRUE whether there was one or not (Windows 10 19045) */
+        hr = map_Remove( iface, key );
+        if (hr == E_BOUNDS) hr = S_FALSE;
+        if (FAILED(hr)) return hr;
+        if (replaced) *replaced = store->backend || hr == S_OK;
+        return S_OK;
+    }
     if (store->backend)
     {
         /* the backend can refuse the value (a type that cannot be stored); then nothing has changed */

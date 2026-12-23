@@ -207,7 +207,8 @@ static void test_composite_MapChanged(void)
     IMap_HSTRING_IInspectable *map;
     EventRegistrationToken token;
     IInspectable *inspectable, *one, *two;
-    boolean replaced;
+    boolean replaced, found;
+    UINT32 size;
     HSTRING str, x, y;
     HRESULT hr;
 
@@ -266,6 +267,17 @@ static void test_composite_MapChanged(void)
     handler.invoked = 0;
     IMap_HSTRING_IInspectable_Insert( map, x, one, &replaced );
     ok( !handler.invoked, "after removal: invoked %u times.\n", handler.invoked );
+
+    /* null takes an entry away; without one it is no error either */
+    hr = IMap_HSTRING_IInspectable_Insert( map, x, NULL, &replaced );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMap_HSTRING_IInspectable_HasKey( map, x, &found );
+    ok( hr == S_OK && !found, "got hr %#lx, found %d.\n", hr, found );
+    replaced = TRUE;
+    hr = IMap_HSTRING_IInspectable_Insert( map, y, NULL, &replaced );
+    ok( hr == S_OK && !replaced, "got hr %#lx, replaced %d.\n", hr, replaced );
+    hr = IMap_HSTRING_IInspectable_get_Size( map, &size );
+    ok( hr == S_OK && !size, "got hr %#lx, size %u.\n", hr, size );
 
     WindowsDeleteString( x );
     WindowsDeleteString( y );
