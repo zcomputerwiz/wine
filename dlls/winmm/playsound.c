@@ -72,8 +72,9 @@ static HMMIO	get_mmioFromProfile(UINT uFlags, LPCWSTR lpszName)
     WCHAR	str[128];
     LPWSTR	ptr;
     HMMIO  	hmmio;
-    HKEY        hRegSnd, hRegApp, hScheme, hSnd;
-    DWORD       err, type, count;
+    WCHAR       path[MAX_PATH];
+    HKEY        hRegSnd, hRegApp, hScheme;
+    DWORD       err, count;
 
     TRACE("searching in SystemSound list for %s\n", debugstr_w(lpszName));
     GetProfileStringW(L"Sounds", lpszName, L"", str, ARRAY_SIZE(str));
@@ -121,20 +122,18 @@ static HMMIO	get_mmioFromProfile(UINT uFlags, LPCWSTR lpszName)
     err = RegOpenKeyW(hRegApp, lpszName, &hScheme);
     RegCloseKey(hRegApp);
     if (err != 0) goto none;
-    /* what's the difference between .Current and .Default ? */
-    err = RegOpenKeyW(hScheme, L".Default", &hSnd);
-    if (err != 0)
+    /* .Current is what the user has chosen on the Sounds page, and empty for no sound; .Default is what the program came
+     * with, for a user who has not chosen */
+    count = sizeof(path);
+    err = RegGetValueW(hScheme, L".Current", NULL, RRF_RT_REG_SZ, NULL, path, &count);
+    if (err == ERROR_FILE_NOT_FOUND)
     {
-        err = RegOpenKeyW(hScheme, L".Current", &hSnd);
-        RegCloseKey(hScheme);
-        if (err != 0)
-            goto none;
+        count = sizeof(path);
+        err = RegGetValueW(hScheme, L".Default", NULL, RRF_RT_REG_SZ, NULL, path, &count);
     }
-    count = sizeof(str);
-    err = RegQueryValueExW(hSnd, NULL, 0, &type, (LPBYTE)str, &count);
-    RegCloseKey(hSnd);
-    if (err != 0 || !*str) goto none;
-    hmmio = mmioOpenW(str, NULL, MMIO_ALLOCBUF | MMIO_READ | MMIO_DENYWRITE);
+    RegCloseKey(hScheme);
+    if (err != 0 || !*path) goto none;
+    hmmio = mmioOpenW(path, NULL, MMIO_ALLOCBUF | MMIO_READ | MMIO_DENYWRITE);
     if (hmmio) return hmmio;
  none:
     WARN("can't find SystemSound=%s !\n", debugstr_w(lpszName));
