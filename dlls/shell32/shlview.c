@@ -2572,7 +2572,8 @@ static LRESULT ShellView_OnNotify(IShellViewImpl * This, UINT CtlID, LPNMHDR lpn
 		    SendMessageW(This->hWndList, LVM_GETITEMW, 0, (LPARAM)&item);
 
 		    /* get item pidl */
-		    pItems[i] = (LPITEMIDLIST)item.lParam;
+		    /* a copy: while the question is open the list can be read again, and the item's own is freed */
+		    pItems[i] = ILClone((LPITEMIDLIST)item.lParam);
 
 		    i++;
 		  }
@@ -2582,6 +2583,7 @@ static LRESULT ShellView_OnNotify(IShellViewImpl * This, UINT CtlID, LPNMHDR lpn
 		  ISFHelper_Release(psfhlp);
 
 		  /* free pidl array memory */
+		  while (i) ILFree(pItems[--i]);
 		  free(pItems);
                 }
 		break;
@@ -2725,6 +2727,7 @@ static void refresh_settings(IShellViewImpl *This)
 
     /* the list view keeps the index of the name being edited, which would be another item's afterwards */
     if ((This->refresh_wanted = !!SendMessageW(This->hWndList, LVM_GETEDITCONTROL, 0, 0))) return;
+    This->press_item = 0;   /* a number, which would be another item's */
 
     count = SendMessageW(This->hWndList, LVM_GETSELECTEDCOUNT, 0, 0);
     pidls = calloc(count + 1, sizeof(*pidls));

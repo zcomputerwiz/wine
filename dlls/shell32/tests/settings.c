@@ -286,8 +286,60 @@ static void test_nuke_on_delete(void)
     else RegDeleteKeyValueW(HKEY_CURRENT_USER, keyW, L"NukeOnDelete");
 }
 
+/* a longer ShellState, as a later version writes it: our part is read and changed, the rest stays */
+static void test_long_shell_state(void)
+{
+    static const WCHAR keyW[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer";
+    BYTE old[256], state[256];
+    DWORD old_size = sizeof(old), size = sizeof(state);
+    BOOL had_value, panel;
+    SHELLSTATE ss;
+    LSTATUS err;
+
+    if (strcmp(winetest_platform, "wine"))
+    {
+        skip("not on a user's own shell\n");
+        return;
+    }
+    memset(&ss, 0, sizeof(ss));
+    SHGetSetSettings(&ss, SSF_STARTPANELON, FALSE);
+    panel = ss.fStartPanelOn;
+    had_value = !RegGetValueW(HKEY_CURRENT_USER, keyW, L"ShellState", RRF_RT_REG_BINARY, NULL, old, &old_size);
+    if (!had_value)
+    {
+        /* a new user has none: two changes write it */
+        ss.fStartPanelOn = !panel;
+        SHGetSetSettings(&ss, SSF_STARTPANELON, TRUE);
+        ss.fStartPanelOn = panel;
+        SHGetSetSettings(&ss, SSF_STARTPANELON, TRUE);
+        old_size = sizeof(old);
+        err = RegGetValueW(HKEY_CURRENT_USER, keyW, L"ShellState", RRF_RT_REG_BINARY, NULL, old, &old_size);
+        ok(!err, "RegGetValueW failed: %ld\n", err);
+    }
+    ok(old_size >= 36, "ShellState has %lu bytes\n", old_size);
+    memset(state, 0xa5, sizeof(state));
+    memcpy(state, old, 36);
+    *(DWORD *)state = 48;
+    err = RegSetKeyValueW(HKEY_CURRENT_USER, keyW, L"ShellState", REG_BINARY, state, 48);
+    ok(!err, "RegSetKeyValueW failed: %ld\n", err);
+
+    memset(&ss, 0, sizeof(ss));
+    SHGetSetSettings(&ss, SSF_STARTPANELON, FALSE);
+    ok(!!ss.fStartPanelOn == !!panel, "a longer value is not read\n");
+    ss.fStartPanelOn = !panel;
+    SHGetSetSettings(&ss, SSF_STARTPANELON, TRUE);
+    memset(state, 0, sizeof(state));
+    err = RegGetValueW(HKEY_CURRENT_USER, keyW, L"ShellState", RRF_RT_REG_BINARY, NULL, state, &size);
+    ok(!err && size == 48 && *(DWORD *)state == 48, "error %ld, %lu bytes, says %lu\n", err, size, *(DWORD *)state);
+    ok(state[36] == 0xa5 && state[47] == 0xa5, "the end of the value was changed: %02x %02x\n", state[36], state[47]);
+
+    if (had_value) RegSetKeyValueW(HKEY_CURRENT_USER, keyW, L"ShellState", REG_BINARY, old, old_size);
+    else RegDeleteKeyValueW(HKEY_CURRENT_USER, keyW, L"ShellState");
+}
+
 START_TEST(settings)
 {
     test_shell_settings();
+    test_long_shell_state();
     test_nuke_on_delete();
 }

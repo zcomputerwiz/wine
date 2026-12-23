@@ -298,32 +298,54 @@ static BOOL write_adv_dword(HKEY hkey, const WCHAR *name, DWORD value)
     return RegSetValueExW(hkey, name, 0, REG_DWORD, (const BYTE *)&value, sizeof(value)) == ERROR_SUCCESS;
 }
 
+/* the whole value, whatever its length, or NULL when it is missing or too short */
+static struct reg_shell_state *read_shell_state_value(DWORD *size)
+{
+    struct reg_shell_state *rss;
+
+    *size = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, explorer_keyW, L"ShellState", RRF_RT_REG_BINARY, NULL, NULL, size) || *size < REGSHELLSTATE_SIZE ||
+        !(rss = malloc(*size))) return NULL;
+    if (!RegGetValueW(HKEY_CURRENT_USER, explorer_keyW, L"ShellState", RRF_RT_REG_BINARY, NULL, rss, size) &&
+        *size >= REGSHELLSTATE_SIZE && rss->dwSize >= REGSHELLSTATE_SIZE) return rss;
+    free(rss);
+    return NULL;
+}
+
 static void read_shell_state_binary(SHELLSTATE *ss)
 {
-    struct reg_shell_state rss;
-    DWORD size = sizeof(rss), type = 0;
+    struct reg_shell_state *rss;
+    DWORD size;
 
     shellstate_defaults(ss);
-    if (RegGetValueW(HKEY_CURRENT_USER, explorer_keyW, L"ShellState", RRF_RT_REG_BINARY, &type, &rss, &size) == ERROR_SUCCESS &&
-        size >= REGSHELLSTATE_SIZE && rss.dwSize >= REGSHELLSTATE_SIZE)
-    {
-        *ss = rss.ss;
-    }
+    if (!(rss = read_shell_state_value(&size))) return;
+    *ss = rss->ss;
+    free(rss);
 }
 
 static BOOL write_shell_state_binary(const SHELLSTATE *ss)
 {
-    struct reg_shell_state rss;
+    struct reg_shell_state *rss;
+    DWORD size;
     HKEY hkey;
     LSTATUS err;
 
-    rss.dwSize = REGSHELLSTATE_SIZE;
-    rss.ss = *ss;
-    rss.ss.version = REGSHELLSTATE_VERSION;
+    /* what a longer value has behind our part stays */
+    if ((rss = read_shell_state_value(&size))) rss->dwSize = max(rss->dwSize, REGSHELLSTATE_SIZE);
+    else
+    {
+        if (!(rss = malloc(size = REGSHELLSTATE_SIZE))) return FALSE;
+        rss->dwSize = REGSHELLSTATE_SIZE;
+    }
+    rss->ss = *ss;
+    rss->ss.version = REGSHELLSTATE_VERSION;
     err = RegCreateKeyExW(HKEY_CURRENT_USER, explorer_keyW, 0, NULL, 0, KEY_SET_VALUE, NULL, &hkey, NULL);
-    if (err != ERROR_SUCCESS) return FALSE;
-    err = RegSetValueExW(hkey, L"ShellState", 0, REG_BINARY, (const BYTE *)&rss, rss.dwSize);
-    RegCloseKey(hkey);
+    if (err == ERROR_SUCCESS)
+    {
+        err = RegSetValueExW(hkey, L"ShellState", 0, REG_BINARY, (const BYTE *)rss, size);
+        RegCloseKey(hkey);
+    }
+    free(rss);
     return err == ERROR_SUCCESS;
 }
 
