@@ -47,6 +47,7 @@ struct queue_state
     HWND status;
     WCHAR printer_name[256];
     BOOL is_paused;
+    BOOL in_modal;
 };
 
 static void show_cups_error(HWND hwnd, const WCHAR *caption, DWORD winerr)
@@ -311,7 +312,7 @@ static void do_printer_command(struct queue_state *qs, DWORD cmd)
         if (SUCCEEDED(SHGetSpecialFolderLocation(NULL, CSIDL_PRINTERS, &pidl)) && pidl)
         {
             SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_IDLIST, pidl, NULL);
-            CoTaskMemFree(pidl);
+            ILFree(pidl);
         }
     }
 }
@@ -375,14 +376,14 @@ static LRESULT CALLBACK queue_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARA
 
         qs->list = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
                                    WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
-                                   0, 0, 100, 100, hwnd, (HMENU)IDC_QUEUE_LIST, printui_instance, NULL);
+                                   0, 0, 100, 100, hwnd, (HMENU)(INT_PTR)IDC_QUEUE_LIST, printui_instance, NULL);
         SendMessageW(qs->list, LVM_SETEXTENDEDLISTVIEWSTYLE,
                      LVS_EX_FULLROWSELECT, LVS_EX_FULLROWSELECT);
         init_queue_columns(qs->list);
 
         qs->status = CreateWindowExW(0, STATUSCLASSNAMEW, L"",
                                      WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP,
-                                     0, 0, 0, 0, hwnd, (HMENU)IDC_QUEUE_STATUS, printui_instance, NULL);
+                                     0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_QUEUE_STATUS, printui_instance, NULL);
 
         GetClientRect(hwnd, &rc);
         layout_queue(qs, rc.right, rc.bottom);
@@ -394,7 +395,8 @@ static LRESULT CALLBACK queue_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARA
         if (qs) layout_queue(qs, LOWORD(lparam), HIWORD(lparam));
         return 0;
     case WM_TIMER:
-        if (qs && wparam == QUEUE_REFRESH_TIMER) refresh_queue(qs);
+        if (qs && wparam == QUEUE_REFRESH_TIMER && !qs->in_modal && IsWindow(hwnd))
+            refresh_queue(qs);
         return 0;
     case WM_NOTIFY:
         if (qs)
@@ -422,9 +424,13 @@ static LRESULT CALLBACK queue_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARA
         case IDM_Q_CANCEL_ALL:
         {
             WCHAR fmt[256], prompt[512];
+            int answer;
             LoadStringW(printui_instance, IDS_Q_CANCEL_ALL_CONFIRM, fmt, ARRAY_SIZE(fmt));
             swprintf(prompt, ARRAY_SIZE(prompt), fmt, qs->printer_name);
-            if (MessageBoxW(hwnd, prompt, qs->printer_name, MB_YESNO | MB_ICONQUESTION) == IDYES)
+            qs->in_modal = TRUE;
+            answer = MessageBoxW(hwnd, prompt, qs->printer_name, MB_YESNO | MB_ICONQUESTION);
+            qs->in_modal = FALSE;
+            if (answer == IDYES)
                 do_printer_command(qs, PRINTER_CONTROL_PURGE);
             return 0;
         }
@@ -438,7 +444,9 @@ static LRESULT CALLBACK queue_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARA
             HANDLE hprinter;
             if (OpenPrinterW(qs->printer_name, &hprinter, NULL))
             {
+                qs->in_modal = TRUE;
                 DocumentPropertiesW(hwnd, hprinter, NULL, NULL, NULL, DM_IN_PROMPT);
+                qs->in_modal = FALSE;
                 ClosePrinter(hprinter);
             }
             return 0;
@@ -448,7 +456,9 @@ static LRESULT CALLBACK queue_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARA
             HANDLE hprinter;
             if (OpenPrinterW(qs->printer_name, &hprinter, NULL))
             {
+                qs->in_modal = TRUE;
                 PrinterProperties(hwnd, hprinter);
+                qs->in_modal = FALSE;
                 ClosePrinter(hprinter);
                 refresh_queue(qs);
             }
@@ -478,6 +488,9 @@ static LRESULT CALLBACK queue_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARA
         KillTimer(hwnd, QUEUE_REFRESH_TIMER);
         PostQuitMessage(0);
         return 0;
+    case WM_NCDESTROY:
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        break;
     }
     return DefWindowProcW(hwnd, msg, wparam, lparam);
 }

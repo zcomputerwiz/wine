@@ -2728,7 +2728,19 @@ static LRESULT ShellView_OnChange(IShellViewImpl * This, const LPCITEMIDLIST *pi
                 shellview_add_item(This, reparse_item(This, pidls[1]));
             break;
         case SHCNE_UPDATEDIR:
-            if (This->hWndList) refresh_settings(This);
+            if (This->hWndList && pidls[0] && This->pSFParent)
+            {
+                IPersistFolder2 *pf2;
+                LPITEMIDLIST cur = NULL;
+
+                if (SUCCEEDED(IShellFolder_QueryInterface(This->pSFParent, &IID_IPersistFolder2, (void **)&pf2)))
+                {
+                    if (SUCCEEDED(IPersistFolder2_GetCurFolder(pf2, &cur)) && cur && ILIsEqual(cur, pidls[0]))
+                        refresh_settings(This);
+                    ILFree(cur);
+                    IPersistFolder2_Release(pf2);
+                }
+            }
             break;
         case SHCNE_UPDATEITEM:
 	    break;

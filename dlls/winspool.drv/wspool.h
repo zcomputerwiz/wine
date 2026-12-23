@@ -104,6 +104,7 @@ struct cups_job_entry
     unsigned int size_kb;
     unsigned int total_pages;
     unsigned int pages_printed;
+    unsigned int reserved; /* align creation_time to 8 bytes on all ABIs */
     INT64 creation_time;
     WCHAR title[256];
     WCHAR user[128];

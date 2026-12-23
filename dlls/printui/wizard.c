@@ -38,6 +38,20 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(printui);
 
+#define WM_APP_DISCOVERY_DONE (WM_APP + 1)
+
+struct discover_job
+{
+    LONG ref;
+    volatile LONG cancel;
+    HWND dlg;
+    struct printui_cups_discovered_printer *printers;
+    unsigned int count;
+    int has_smb_backend;
+    LONG status;
+    WCHAR error_msg[PRINTUI_CUPS_ERRMSG_MAX];
+};
+
 struct wizard_state
 {
     struct printui_cups_discovered_printer *printers;
@@ -45,6 +59,7 @@ struct wizard_state
     int has_smb_backend;
     BOOL use_manual_uri;
     int selected_index;
+    struct discover_job *active_job;
     WCHAR uri[512];
     WCHAR name[128];
     WCHAR location[256];
@@ -55,27 +70,39 @@ struct wizard_state
 
 static BOOL valid_printer_uri(const WCHAR *uri, int has_smb)
 {
+    const WCHAR *rest = NULL, *p;
+
     if (!uri || !uri[0]) return FALSE;
-    if (!wcsnicmp(uri, L"ipp://", 6)) return TRUE;
-    if (!wcsnicmp(uri, L"ipps://", 7)) return TRUE;
-    if (!wcsnicmp(uri, L"socket://", 9)) return TRUE;
-    if (!wcsnicmp(uri, L"lpd://", 6)) return TRUE;
-    if (!wcsnicmp(uri, L"usb://", 6)) return TRUE;
-    if (has_smb && !wcsnicmp(uri, L"smb://", 6)) return TRUE;
-    return FALSE;
+    if (!wcsnicmp(uri, L"ipp://", 6)) rest = uri + 6;
+    else if (!wcsnicmp(uri, L"ipps://", 7)) rest = uri + 7;
+    else if (!wcsnicmp(uri, L"socket://", 9)) rest = uri + 9;
+    else if (!wcsnicmp(uri, L"lpd://", 6)) rest = uri + 6;
+    else if (!wcsnicmp(uri, L"usb://", 6)) rest = uri + 6;
+    else if (has_smb && !wcsnicmp(uri, L"smb://", 6)) rest = uri + 6;
+    else return FALSE;
+
+    if (!rest[0]) return FALSE;
+    for (p = uri; *p; p++)
+    {
+        if (*p <= 0x20 || *p == 0x7f) return FALSE;
+    }
+    return TRUE;
 }
 
 static BOOL valid_queue_name(const WCHAR *name)
 {
     const WCHAR *p;
+    size_t len = 0;
 
     if (!name || !name[0]) return FALSE;
     for (p = name; *p; p++)
     {
-        if (*p == ' ' || *p == '\t' || *p == '/' || *p == '\\' || *p == '#' || *p == ',')
+        if (*p <= 0x20 || *p == 0x7f || *p == '/' || *p == '\\' ||
+            *p == '#' || *p == ',' || *p == ':' || *p == '?' || *p == '@' || *p == ';')
             return FALSE;
+        len++;
     }
-    return TRUE;
+    return len < 128;
 }
 
 static void init_discover_columns(HWND list)
@@ -107,65 +134,155 @@ static void init_discover_columns(HWND list)
     }
 }
 
-static void run_discovery(HWND dlg, struct wizard_state *ws)
+static void release_discover_job(struct discover_job *job)
 {
-    HWND list = GetDlgItem(dlg, IDC_WIZ_LIST);
-    HWND status_ctrl = GetDlgItem(dlg, IDC_WIZ_STATUS);
-    unsigned int size = 16 * sizeof(*ws->printers);
-    unsigned int count = 0, i;
+    if (!job) return;
+    if (!InterlockedDecrement(&job->ref))
+    {
+        free(job->printers);
+        free(job);
+    }
+}
+
+static DWORD WINAPI discovery_thread_proc(void *param)
+{
+    struct discover_job *job = param;
+    unsigned int size = 16 * sizeof(*job->printers);
+    unsigned int count = 0;
     int has_smb = 0, ipp_status = 0;
-    WCHAR err_msg[PRINTUI_CUPS_ERRMSG_MAX], text[256], fmt[128];
-    HCURSOR old_cursor;
     LONG status;
-
-    LoadStringW(printui_instance, IDS_WIZ_SEARCHING, text, ARRAY_SIZE(text));
-    SetWindowTextW(status_ctrl, text);
-    UpdateWindow(dlg);
-
-    old_cursor = SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_WAIT));
-    free(ws->printers);
-    ws->printers = NULL;
-    ws->count = 0;
-    ws->selected_index = -1;
 
     for (;;)
     {
-        free(ws->printers);
-        ws->printers = malloc(size);
-        if (!ws->printers)
+        if (InterlockedCompareExchange(&job->cancel, 0, 0))
+        {
+            release_discover_job(job);
+            return 0;
+        }
+        free(job->printers);
+        job->printers = malloc(size);
+        if (!job->printers)
         {
             status = STATUS_NO_MEMORY;
             break;
         }
-        status = __wine_cups_discover_printers(4000, ws->printers, &size, &count,
-                                               &has_smb, &ipp_status, err_msg, ARRAY_SIZE(err_msg));
+        status = __wine_cups_discover_printers(4000, job->printers, &size, &count,
+                                               &has_smb, &ipp_status,
+                                               job->error_msg, ARRAY_SIZE(job->error_msg));
         if (status != STATUS_BUFFER_OVERFLOW) break;
     }
-    SetCursor(old_cursor);
 
-    ws->has_smb_backend = has_smb;
+    job->count = count;
+    job->has_smb_backend = has_smb;
+    job->status = status;
+
+    if (!InterlockedCompareExchange(&job->cancel, 0, 0) && IsWindow(job->dlg))
+    {
+        if (PostMessageW(job->dlg, WM_APP_DISCOVERY_DONE, 0, (LPARAM)job))
+            return 0;
+    }
+
+    release_discover_job(job);
+    return 0;
+}
+
+static void cancel_discovery(struct wizard_state *ws)
+{
+    if (ws->active_job)
+    {
+        InterlockedExchange(&ws->active_job->cancel, 1);
+        release_discover_job(ws->active_job);
+        ws->active_job = NULL;
+    }
+}
+
+static void start_discovery(HWND dlg, struct wizard_state *ws)
+{
+    HWND list = GetDlgItem(dlg, IDC_WIZ_LIST);
+    HWND status_ctrl = GetDlgItem(dlg, IDC_WIZ_STATUS);
+    struct discover_job *job;
+    WCHAR text[256];
+    HANDLE thread;
+
+    cancel_discovery(ws);
+
+    free(ws->printers);
+    ws->printers = NULL;
+    ws->count = 0;
+    ws->selected_index = -1;
     SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
 
-    if (status == STATUS_NOT_SUPPORTED || status == STATUS_DLL_NOT_FOUND)
+    LoadStringW(printui_instance, IDS_WIZ_SEARCHING, text, ARRAY_SIZE(text));
+    SetWindowTextW(status_ctrl, text);
+    EnableWindow(GetDlgItem(dlg, IDC_WIZ_REFRESH), FALSE);
+
+    job = calloc(1, sizeof(*job));
+    if (!job)
     {
-        LoadStringW(printui_instance, IDS_WIZ_NO_CUPS, text, ARRAY_SIZE(text));
-        SetWindowTextW(status_ctrl, text);
+        EnableWindow(GetDlgItem(dlg, IDC_WIZ_REFRESH), TRUE);
+        return;
+    }
+    job->ref = 2; /* one for wizard_state, one for thread */
+    job->dlg = dlg;
+    ws->active_job = job;
+
+    thread = CreateThread(NULL, 0, discovery_thread_proc, job, 0, NULL);
+    if (!thread)
+    {
+        ws->active_job = NULL;
+        release_discover_job(job);
+        release_discover_job(job);
+        EnableWindow(GetDlgItem(dlg, IDC_WIZ_REFRESH), TRUE);
+        return;
+    }
+    CloseHandle(thread);
+}
+
+static void finish_discovery(HWND dlg, struct wizard_state *ws, struct discover_job *job)
+{
+    HWND list = GetDlgItem(dlg, IDC_WIZ_LIST);
+    HWND status_ctrl = GetDlgItem(dlg, IDC_WIZ_STATUS);
+    WCHAR text[256], fmt[128];
+    unsigned int i;
+
+    if (job != ws->active_job)
+    {
+        release_discover_job(job);
         return;
     }
 
-    if (status != 0)
+    ws->active_job = NULL;
+    ws->has_smb_backend = job->has_smb_backend;
+    EnableWindow(GetDlgItem(dlg, IDC_WIZ_REFRESH), !ws->use_manual_uri);
+    SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
+
+    if (job->status == STATUS_NOT_SUPPORTED || job->status == STATUS_DLL_NOT_FOUND)
     {
-        if (err_msg[0]) SetWindowTextW(status_ctrl, err_msg);
+        LoadStringW(printui_instance, IDS_WIZ_NO_CUPS, text, ARRAY_SIZE(text));
+        SetWindowTextW(status_ctrl, text);
+        release_discover_job(job);
+        return;
+    }
+
+    if (job->status != 0)
+    {
+        if (job->error_msg[0]) SetWindowTextW(status_ctrl, job->error_msg);
         else
         {
             LoadStringW(printui_instance, IDS_WIZ_NONE_FOUND, text, ARRAY_SIZE(text));
             SetWindowTextW(status_ctrl, text);
         }
+        release_discover_job(job);
         return;
     }
 
-    ws->count = count;
-    for (i = 0; i < count; i++)
+    free(ws->printers);
+    ws->printers = job->printers;
+    job->printers = NULL;
+    ws->count = job->count;
+    release_discover_job(job);
+
+    for (i = 0; i < ws->count; i++)
     {
         LVITEMW item;
         int idx;
@@ -189,10 +306,10 @@ static void run_discovery(HWND dlg, struct wizard_state *ws)
         SendMessageW(list, LVM_SETITEMW, 0, (LPARAM)&item);
     }
 
-    if (count)
+    if (ws->count)
     {
         LoadStringW(printui_instance, IDS_WIZ_FOUND_FMT, fmt, ARRAY_SIZE(fmt));
-        swprintf(text, ARRAY_SIZE(text), fmt, count);
+        swprintf(text, ARRAY_SIZE(text), fmt, ws->count);
     }
     else
     {
@@ -259,16 +376,26 @@ static INT_PTR CALLBACK discover_page_proc(HWND dlg, UINT msg, WPARAM wparam, LP
                      LVS_EX_FULLROWSELECT, LVS_EX_FULLROWSELECT);
         init_discover_columns(list);
         CheckRadioButton(dlg, IDC_WIZ_RADIO_DISCOVER, IDC_WIZ_RADIO_URI, IDC_WIZ_RADIO_DISCOVER);
-        run_discovery(dlg, ws);
+        start_discovery(dlg, ws);
         return TRUE;
     }
+    case WM_APP_DISCOVERY_DONE:
+        ws = (struct wizard_state *)GetWindowLongPtrW(dlg, DWLP_USER);
+        if (ws) finish_discovery(dlg, ws, (struct discover_job *)lparam);
+        else release_discover_job((struct discover_job *)lparam);
+        return TRUE;
+    case WM_DESTROY:
+        ws = (struct wizard_state *)GetWindowLongPtrW(dlg, DWLP_USER);
+        if (ws) cancel_discovery(ws);
+        SetWindowLongPtrW(dlg, DWLP_USER, 0);
+        return TRUE;
     case WM_COMMAND:
         ws = (struct wizard_state *)GetWindowLongPtrW(dlg, DWLP_USER);
         if (!ws) return FALSE;
         switch (LOWORD(wparam))
         {
         case IDC_WIZ_REFRESH:
-            run_discovery(dlg, ws);
+            start_discovery(dlg, ws);
             return TRUE;
         case IDC_WIZ_RADIO_DISCOVER:
             ws->use_manual_uri = FALSE;
@@ -414,7 +541,7 @@ static INT_PTR CALLBACK details_page_proc(HWND dlg, UINT msg, WPARAM wparam, LPA
                 if (SUCCEEDED(SHGetSpecialFolderLocation(NULL, CSIDL_PRINTERS, &pidl)) && pidl)
                 {
                     SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_IDLIST, pidl, NULL);
-                    CoTaskMemFree(pidl);
+                    ILFree(pidl);
                 }
             }
             LoadStringW(printui_instance, IDS_WIZ_ADDED_FMT, fmt, ARRAY_SIZE(fmt));
@@ -484,5 +611,6 @@ void show_add_printer_wizard(HWND parent)
     psh.ppsp = pages;
 
     PropertySheetW(&psh);
+    cancel_discovery(&ws);
     free(ws.printers);
 }

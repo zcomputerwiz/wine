@@ -105,6 +105,7 @@ struct winspool_api
     LONG (WINAPI *pDocumentPropertiesW)(HWND, HANDLE, LPWSTR, LPDEVMODEW, LPDEVMODEW, DWORD);
     BOOL (WINAPI *pPrinterProperties)(HWND, HANDLE);
     void (CDECL *pCupsLastError)(int *, WCHAR *, unsigned int);
+    BOOL (CDECL *pCupsGetPrinterStatus)(const WCHAR *, void *);
 };
 
 static INIT_ONCE winspool_once = INIT_ONCE_STATIC_INIT;
@@ -125,6 +126,7 @@ static BOOL CALLBACK load_winspool_cb(INIT_ONCE *once, void *param, void **ctx)
     ws_api.pDocumentPropertiesW = (void *)GetProcAddress(ws_api.mod, "DocumentPropertiesW");
     ws_api.pPrinterProperties = (void *)GetProcAddress(ws_api.mod, "PrinterProperties");
     ws_api.pCupsLastError = (void *)GetProcAddress(ws_api.mod, "__wine_cups_last_error");
+    ws_api.pCupsGetPrinterStatus = (void *)GetProcAddress(ws_api.mod, "__wine_cups_get_printer_status");
     return TRUE;
 }
 
@@ -170,6 +172,7 @@ static const shvheader printers_header[] = {
 
 static LPITEMIDLIST create_printer_pidl(BOOL is_add_printer, const WCHAR *name)
 {
+    const SIZE_T hdr = sizeof(USHORT) + FIELD_OFFSET(printer_pidl_t, name);
     SIZE_T name_bytes;
     USHORT cb;
     LPITEMIDLIST pidl;
@@ -177,7 +180,8 @@ static LPITEMIDLIST create_printer_pidl(BOOL is_add_printer, const WCHAR *name)
 
     if (!name) name = L"";
     name_bytes = (wcslen(name) + 1) * sizeof(WCHAR);
-    cb = (USHORT)(sizeof(USHORT) + FIELD_OFFSET(printer_pidl_t, name) + name_bytes);
+    if (name_bytes > 0xffff - hdr - sizeof(USHORT)) return NULL;
+    cb = (USHORT)(hdr + name_bytes);
     pidl = SHAlloc(cb + sizeof(USHORT));
     if (!pidl) return NULL;
 
@@ -192,12 +196,20 @@ static LPITEMIDLIST create_printer_pidl(BOOL is_add_printer, const WCHAR *name)
 
 static const printer_pidl_t *get_printer_pidl(LPCITEMIDLIST pidl)
 {
+    const USHORT hdr = sizeof(USHORT) + FIELD_OFFSET(printer_pidl_t, name);
     const printer_pidl_t *data;
+    USHORT name_bytes;
 
-    if (!pidl || pidl->mkid.cb < sizeof(USHORT) + FIELD_OFFSET(printer_pidl_t, name) + sizeof(WCHAR))
+    if (!pidl || pidl->mkid.cb < hdr + sizeof(WCHAR))
+        return NULL;
+    name_bytes = pidl->mkid.cb - hdr;
+    if (name_bytes % sizeof(WCHAR))
         return NULL;
     data = (const printer_pidl_t *)pidl->mkid.abID;
     if (data->type != PT_PRINTER) return NULL;
+    /* External PIDLs must be NUL-terminated inside mkid.cb. */
+    if (data->name[name_bytes / sizeof(WCHAR) - 1] != 0)
+        return NULL;
     return data;
 }
 
@@ -461,7 +473,7 @@ static HRESULT WINAPI PrinterExtractIconA_GetIconLocation(IExtractIconA *iface, 
 
     hr = IExtractIconW_GetIconLocation(&This->IExtractIconW_iface, uFlags,
                                        fileW, ARRAY_SIZE(fileW), piIndex, pwFlags);
-    if (SUCCEEDED(hr) && szIconFile)
+    if (SUCCEEDED(hr) && szIconFile && cchMax)
         WideCharToMultiByte(CP_ACP, 0, fileW, -1, szIconFile, cchMax, NULL, NULL);
     return hr;
 }
@@ -645,6 +657,14 @@ static HRESULT WINAPI PrinterCM_InvokeCommand(IContextMenu *iface, LPCMINVOKECOM
     case PRINTER_CMD_OPEN:
     {
         WCHAR cmdline[300];
+        const WCHAR *p;
+
+        /* Reject quotes and control chars so a crafted PIDL cannot inject arguments. */
+        for (p = This->name; *p; p++)
+        {
+            if (*p == '"' || *p < 0x20 || *p == 0x7f)
+                return E_INVALIDARG;
+        }
         swprintf(cmdline, ARRAY_SIZE(cmdline), L"/o /n \"%s\"", This->name);
         launch_printui(lpici->hwnd, cmdline, TRUE);
         return S_OK;
@@ -773,6 +793,8 @@ static HRESULT WINAPI PrinterCM_GetCommandString(IContextMenu *iface, UINT_PTR i
         UINT uFlags, UINT *pwReserved, LPSTR pszName, UINT cchMax)
 {
     const char *verb = NULL;
+
+    if (!pszName || !cchMax) return E_INVALIDARG;
 
     switch (idCmd)
     {
@@ -1164,7 +1186,14 @@ static HRESULT WINAPI IShellFolder_Printers_fnGetUIObjectOf (IShellFolder2 * ifa
 
     if (IsEqualIID(riid, &IID_IDataObject))
     {
-        IDataObject *obj = IDataObject_Constructor(hwndOwner, This->pidl, apidl, cidl);
+        UINT i;
+        IDataObject *obj;
+
+        for (i = 0; i < cidl; i++)
+        {
+            if (!get_printer_pidl(apidl[i])) return E_INVALIDARG;
+        }
+        obj = IDataObject_Constructor(hwndOwner, This->pidl, apidl, cidl);
         if (!obj) return E_OUTOFMEMORY;
         *ppvOut = obj;
         return S_OK;
@@ -1305,8 +1334,31 @@ static HRESULT WINAPI IShellFolder_Printers_fnGetDetailsOf (IShellFolder2 *iface
         hr = set_strret_wstr(&psd->str, pi2->pLocation);
         break;
     case 5:
-        hr = set_strret_wstr(&psd->str, pi2->pDriverName);
+    {
+        const struct winspool_api *api = get_winspool();
+        const WCHAR *model = pi2->pDriverName;
+        struct
+        {
+            int exists;
+            int is_default;
+            int is_paused;
+            int accepting_jobs;
+            int pstate;
+            unsigned int queued_jobs;
+            WCHAR name[256];
+            WCHAR comment[256];
+            WCHAR location[256];
+            WCHAR model[256];
+            WCHAR device_uri[512];
+            WCHAR state_reasons[256];
+        } st;
+
+        if (api && api->pCupsGetPrinterStatus &&
+            api->pCupsGetPrinterStatus(data->name, &st) && st.exists && st.model[0])
+            model = st.model;
+        hr = set_strret_wstr(&psd->str, model);
         break;
+    }
     }
 
     free(pi2);
@@ -1403,6 +1455,7 @@ static HRESULT WINAPI IPersistFolder2_Printers_fnGetCurFolder(IPersistFolder2 *i
 
     TRACE("(%p)->(%p)\n", This, pidl);
 
+    if (!pidl) return E_POINTER;
     *pidl = ILClone(This->pidl);
 
     return *pidl ? S_OK : S_FALSE;

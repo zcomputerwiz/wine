@@ -93,11 +93,13 @@ static void *libcups_handle;
     DO_FUNC(cupsEnumDests); \
     DO_FUNC(cupsSetDests); \
     DO_FUNC(cupsGetNamedDest); \
+    DO_FUNC(cupsServer); \
     DO_FUNC(ippNewRequest); \
     DO_FUNC(ippDelete); \
     DO_FUNC(ippAddString); \
     DO_FUNC(ippAddBoolean); \
     DO_FUNC(ippFindAttribute); \
+    DO_FUNC(ippGetCount); \
     DO_FUNC(ippGetString); \
     DO_FUNC(ippGetInteger); \
     DO_FUNC(ippGetBoolean); \
@@ -118,11 +120,13 @@ static int           (*pcupsEnumDests)(unsigned int, int, int *, cups_ptype_t, c
                                        int (*)(void *, unsigned int, cups_dest_t *), void *);
 static void          (*pcupsSetDests)(int, cups_dest_t *);
 static cups_dest_t * (*pcupsGetNamedDest)(http_t *, const char *, const char *);
+static const char *  (*pcupsServer)(void);
 static ipp_t *       (*pippNewRequest)(ipp_op_t);
 static void          (*pippDelete)(ipp_t *);
 static ipp_attribute_t *(*pippAddString)(ipp_t *, ipp_tag_t, ipp_tag_t, const char *, const char *, const char *);
 static ipp_attribute_t *(*pippAddBoolean)(ipp_t *, ipp_tag_t, const char *, char);
 static ipp_attribute_t *(*pippFindAttribute)(ipp_t *, const char *, ipp_tag_t);
+static int           (*pippGetCount)(ipp_attribute_t *);
 static const char *  (*pippGetString)(ipp_attribute_t *, int, const char **);
 static int           (*pippGetInteger)(ipp_attribute_t *, int);
 static int           (*pippGetBoolean)(ipp_attribute_t *, int);
@@ -265,32 +269,44 @@ static NTSTATUS enum_printers( void *args )
 {
     const struct enum_printers_params *params = args;
 #ifdef SONAME_LIBCUPS
-    unsigned int num, i, name_len, comment_len, location_len, needed;
+    int num;
+    unsigned int i, name_len, comment_len, location_len, needed;
     WCHAR *comment, *location, *ptr;
     struct printer_info *info;
-    cups_dest_t *dests;
+    cups_dest_t *dests = NULL;
 
     *params->num = 0;
     if (!pcupsGetDests) return STATUS_NOT_SUPPORTED;
+    if (pcupsServer)
+    {
+        const char *srv = pcupsServer();
+        if (srv && srv[0] == '/' && access( srv, F_OK ) != 0)
+            return STATUS_DEVICE_UNREACHABLE;
+    }
 
     num = pcupsGetDests( &dests );
+    if (num <= 0)
+    {
+        if (dests) pcupsFreeDests( 0, dests );
+        return STATUS_SUCCESS;
+    }
 
-    for (i = 0; i < num; i++)
+    for (i = 0; i < (unsigned int)num; i++)
     {
         if (cups_is_scanner( dests + i ))
         {
-            TRACE( "Printer %d: %s - skipping scanner\n", i, debugstr_a( dests[i].name ) );
+            TRACE( "Printer %u: %s - skipping scanner\n", i, debugstr_a( dests[i].name ) );
             continue;
         }
-        TRACE( "Printer %d: %s\n", i, debugstr_a( dests[i].name ) );
+        TRACE( "Printer %u: %s\n", i, debugstr_a( dests[i].name ) );
         (*params->num)++;
     }
 
     needed = sizeof( *info ) * *params->num;
     info = params->printers;
-    ptr = (WCHAR *)(info + *params->num);
+    ptr = info ? (WCHAR *)(info + *params->num) : NULL;
 
-    for (i = 0; i < num; i++)
+    for (i = 0; i < (unsigned int)num; i++)
     {
         if (cups_is_scanner( dests + i )) continue;
 
@@ -302,7 +318,7 @@ static NTSTATUS enum_printers( void *args )
         location_len = location ? wcslen( location ) + 1 : 0;
         needed += (name_len + comment_len + location_len) * sizeof(WCHAR);
 
-        if (needed <= *params->size)
+        if (info && ptr && needed <= *params->size)
         {
             info->name = ptr;
             ntdll_umbstowcs( dests[i].name, name_len, info->name, name_len );
@@ -462,9 +478,60 @@ static NTSTATUS map_ipp_status( int status, int *out_ipp, WCHAR *error_msg, unsi
     return STATUS_UNSUCCESSFUL;
 }
 
+static BOOL cups_server_reachable( void )
+{
+    if (pcupsServer)
+    {
+        const char *srv = pcupsServer();
+        /* Fail immediately when the configured local unix socket does not exist. */
+        if (srv && srv[0] == '/' && access( srv, F_OK ) != 0)
+            return FALSE;
+    }
+    return TRUE;
+}
+
+static void percent_encode_uri_segment( const char *src, char *dst, size_t size )
+{
+    static const char hex[] = "0123456789ABCDEF";
+    size_t pos = 0;
+
+    if (!size) return;
+    while (*src && pos + 1 < size)
+    {
+        unsigned char c = (unsigned char)*src++;
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~')
+        {
+            dst[pos++] = (char)c;
+        }
+        else if (pos + 4 <= size)
+        {
+            dst[pos++] = '%';
+            dst[pos++] = hex[c >> 4];
+            dst[pos++] = hex[c & 0x0f];
+        }
+        else
+        {
+            break;
+        }
+    }
+    dst[pos] = 0;
+}
+
 static void build_printer_uri( const char *name, char *buf, size_t size )
 {
-    snprintf( buf, size, "ipp://localhost/printers/%s", name );
+    char enc[384];
+
+    percent_encode_uri_segment( name, enc, sizeof( enc ) );
+    snprintf( buf, size, "ipp://localhost/printers/%s", enc );
+}
+
+static void build_printer_resource( const char *name, char *buf, size_t size )
+{
+    char enc[384];
+
+    percent_encode_uri_segment( name, enc, sizeof( enc ) );
+    snprintf( buf, size, "/printers/%s", enc );
 }
 
 static void build_job_uri( unsigned int job_id, char *buf, size_t size )
@@ -546,14 +613,49 @@ struct discover_ctx
     unsigned int buf_size;
     unsigned int count;
     unsigned int needed;
+    char **seen;
+    unsigned int seen_count;
+    unsigned int seen_cap;
 };
+
+static BOOL discover_seen_add( struct discover_ctx *ctx, const char *name )
+{
+    unsigned int i;
+
+    for (i = 0; i < ctx->seen_count; i++)
+    {
+        if (!strcmp( ctx->seen[i], name )) return FALSE;
+    }
+    if (ctx->seen_count == ctx->seen_cap)
+    {
+        unsigned int new_cap = ctx->seen_cap ? ctx->seen_cap * 2 : 16;
+        char **next = realloc( ctx->seen, new_cap * sizeof( *next ) );
+        if (!next) return TRUE;
+        ctx->seen = next;
+        ctx->seen_cap = new_cap;
+    }
+    ctx->seen[ctx->seen_count] = strdup( name );
+    if (ctx->seen[ctx->seen_count]) ctx->seen_count++;
+    return TRUE;
+}
+
+static void discover_seen_free( struct discover_ctx *ctx )
+{
+    unsigned int i;
+
+    for (i = 0; i < ctx->seen_count; i++)
+        free( ctx->seen[i] );
+    free( ctx->seen );
+    ctx->seen = NULL;
+    ctx->seen_count = 0;
+    ctx->seen_cap = 0;
+}
 
 static int discover_cb( void *user_data, unsigned int flags, cups_dest_t *dest )
 {
     struct discover_ctx *ctx = user_data;
     struct cups_discovered_printer *entry;
     const char *uri, *val;
-    unsigned int i;
 
     if (!dest || !dest->name) return 1;
     if (cups_is_scanner( dest )) return 1;
@@ -561,16 +663,8 @@ static int discover_cb( void *user_data, unsigned int flags, cups_dest_t *dest )
     uri = pcupsGetOption( "device-uri", dest->num_options, dest->options );
     if (!uri || !uri[0]) return 1;
 
-    /* Deduplicate by name */
-    if (ctx->buf && ctx->count)
-    {
-        WCHAR wname[128];
-        copy_utf8_to_wstr( dest->name, wname, ARRAY_SIZE( wname ) );
-        for (i = 0; i < ctx->count; i++)
-        {
-            if (!wcscmp( ctx->buf[i].name, wname )) return 1;
-        }
-    }
+    /* Deduplicate across both size-query and fill passes */
+    if (!discover_seen_add( ctx, dest->name )) return 1;
 
     ctx->needed += sizeof( *entry );
     if (ctx->buf && ctx->needed <= ctx->buf_size)
@@ -589,7 +683,10 @@ static int discover_cb( void *user_data, unsigned int flags, cups_dest_t *dest )
         val = pcupsGetOption( "printer-location", dest->num_options, dest->options );
         if (val) copy_utf8_to_wstr( val, entry->location, ARRAY_SIZE( entry->location ) );
 
-        entry->is_network = (strncmp( uri, "usb:", 4 ) != 0);
+        entry->is_network = (strncmp( uri, "usb:", 4 ) != 0 &&
+                             strncmp( uri, "parallel:", 9 ) != 0 &&
+                             strncmp( uri, "serial:", 7 ) != 0 &&
+                             strncmp( uri, "file:", 5 ) != 0);
         ctx->count++;
     }
     return 1;
@@ -611,15 +708,18 @@ static NTSTATUS enum_jobs( void *args )
     if (params->error_msg && params->error_msg_len) params->error_msg[0] = 0;
     if (!pcupsGetJobs || !pcupsFreeJobs) return STATUS_NOT_SUPPORTED;
     if (!params->printer || !params->printer[0]) return STATUS_INVALID_PARAMETER;
+    if (!cups_server_reachable()) return STATUS_DEVICE_UNREACHABLE;
 
     printer_name = wstr_to_utf8( params->printer );
     if (!printer_name) return STATUS_NO_MEMORY;
 
     num_jobs = pcupsGetJobs( &jobs, printer_name, 0, CUPS_WHICHJOBS_ACTIVE );
     free( printer_name );
-    if (num_jobs < 0)
+    if (num_jobs < 0 || (num_jobs == 0 && pcupsLastError && (int)pcupsLastError() >= WINE_IPP_STATUS_BAD_REQUEST))
     {
-        int err = pcupsLastError ? pcupsLastError() : WINE_IPP_STATUS_BAD_REQUEST;
+        int err = pcupsLastError ? (int)pcupsLastError() : WINE_IPP_STATUS_BAD_REQUEST;
+        if (err >= WINE_IPP_STATUS_OK && err <= WINE_IPP_STATUS_OK_EVENTS_COMPLETE)
+            err = WINE_IPP_STATUS_BAD_REQUEST;
         return map_ipp_status( err, params->ipp_status, params->error_msg, params->error_msg_len );
     }
 
@@ -673,6 +773,7 @@ static NTSTATUS printer_op( void *args )
     if (params->ipp_status) *params->ipp_status = 0;
     if (params->error_msg && params->error_msg_len) params->error_msg[0] = 0;
     if (!params->printer || !params->printer[0]) return STATUS_INVALID_PARAMETER;
+    if (!cups_server_reachable()) return STATUS_DEVICE_UNREACHABLE;
 
     printer_name = wstr_to_utf8( params->printer );
     if (!printer_name) return STATUS_NO_MEMORY;
@@ -692,11 +793,11 @@ static NTSTATUS printer_op( void *args )
 
     switch (params->op)
     {
-    case CUPS_OP_PAUSE:    ipp_op = WINE_IPP_OP_PAUSE_PRINTER; break;
-    case CUPS_OP_RESUME:   ipp_op = WINE_IPP_OP_RESUME_PRINTER; break;
-    case CUPS_OP_PURGE:    ipp_op = WINE_IPP_OP_PURGE_JOBS; break;
-    case CUPS_OP_DELETE:   ipp_op = WINE_IPP_OP_CUPS_DELETE_PRINTER; break;
-    case CUPS_OP_SET_INFO: ipp_op = WINE_IPP_OP_CUPS_ADD_MODIFY_PRINTER; break;
+    case CUPS_OP_PAUSE:    ipp_op = (ipp_op_t)WINE_IPP_OP_PAUSE_PRINTER; break;
+    case CUPS_OP_RESUME:   ipp_op = (ipp_op_t)WINE_IPP_OP_RESUME_PRINTER; break;
+    case CUPS_OP_PURGE:    ipp_op = (ipp_op_t)WINE_IPP_OP_PURGE_JOBS; break;
+    case CUPS_OP_DELETE:   ipp_op = (ipp_op_t)WINE_IPP_OP_CUPS_DELETE_PRINTER; break;
+    case CUPS_OP_SET_INFO: ipp_op = (ipp_op_t)WINE_IPP_OP_CUPS_ADD_MODIFY_PRINTER; break;
     default:
         free( printer_name );
         return STATUS_INVALID_PARAMETER;
@@ -763,14 +864,16 @@ static NTSTATUS job_op( void *args )
 
     if (params->ipp_status) *params->ipp_status = 0;
     if (params->error_msg && params->error_msg_len) params->error_msg[0] = 0;
+    if (!params->job_id) return STATUS_INVALID_PARAMETER;
     if (!have_ipp_funcs()) return STATUS_NOT_SUPPORTED;
+    if (!cups_server_reachable()) return STATUS_DEVICE_UNREACHABLE;
 
     switch (params->op)
     {
-    case CUPS_JOB_PAUSE:   ipp_op = WINE_IPP_OP_HOLD_JOB; break;
-    case CUPS_JOB_RESUME:  ipp_op = WINE_IPP_OP_RELEASE_JOB; break;
-    case CUPS_JOB_CANCEL:  ipp_op = WINE_IPP_OP_CANCEL_JOB; break;
-    case CUPS_JOB_RESTART: ipp_op = WINE_IPP_OP_RESTART_JOB; break;
+    case CUPS_JOB_PAUSE:   ipp_op = (ipp_op_t)WINE_IPP_OP_HOLD_JOB; break;
+    case CUPS_JOB_RESUME:  ipp_op = (ipp_op_t)WINE_IPP_OP_RELEASE_JOB; break;
+    case CUPS_JOB_CANCEL:  ipp_op = (ipp_op_t)WINE_IPP_OP_CANCEL_JOB; break;
+    case CUPS_JOB_RESTART: ipp_op = (ipp_op_t)WINE_IPP_OP_RESTART_JOB; break;
     default:
         return STATUS_INVALID_PARAMETER;
     }
@@ -813,20 +916,33 @@ static NTSTATUS get_printer_status( void *args )
     if (!info || !params->printer || !params->printer[0]) return STATUS_INVALID_PARAMETER;
     memset( info, 0, sizeof( *info ) );
     if (!pcupsGetDests) return STATUS_NOT_SUPPORTED;
+    if (!cups_server_reachable()) return STATUS_DEVICE_UNREACHABLE;
 
     printer_name = wstr_to_utf8( params->printer );
     if (!printer_name) return STATUS_NO_MEMORY;
 
-    num = pcupsGetDests( &dests );
-    for (i = 0; i < num; i++)
+    if (pcupsGetNamedDest)
     {
-        if (!strcasecmp( dests[i].name, printer_name ) && !dests[i].instance)
+        cups_dest_t *dest = pcupsGetNamedDest( CUPS_HTTP_DEFAULT, printer_name, NULL );
+        if (dest)
         {
-            fill_status_from_dest( info, &dests[i] );
-            break;
+            fill_status_from_dest( info, dest );
+            pcupsFreeDests( 1, dest );
         }
     }
-    if (dests) pcupsFreeDests( num, dests );
+    if (!info->exists)
+    {
+        num = pcupsGetDests( &dests );
+        for (i = 0; i < num; i++)
+        {
+            if (!strcasecmp( dests[i].name, printer_name ) && !dests[i].instance)
+            {
+                fill_status_from_dest( info, &dests[i] );
+                break;
+            }
+        }
+        if (dests) pcupsFreeDests( num, dests );
+    }
 
     if (info->exists && have_ipp_funcs() && pippFindAttribute)
     {
@@ -835,8 +951,8 @@ static NTSTATUS get_printer_status( void *args )
         ipp_attribute_t *attr;
 
         build_printer_uri( printer_name, uri, sizeof( uri ) );
-        snprintf( resource, sizeof( resource ), "/printers/%s", printer_name );
-        req = pippNewRequest( WINE_IPP_OP_GET_PRINTER_ATTRIBUTES );
+        build_printer_resource( printer_name, resource, sizeof( resource ) );
+        req = pippNewRequest( (ipp_op_t)WINE_IPP_OP_GET_PRINTER_ATTRIBUTES );
         if (req)
         {
             pippAddString( req, IPP_TAG_OPERATION, IPP_TAG_URI, "printer-uri", NULL, uri );
@@ -864,16 +980,34 @@ static NTSTATUS get_printer_status( void *args )
                 if (pippGetString)
                 {
                     const char *s;
-                    if ((attr = pippFindAttribute( resp, "printer-info", IPP_TAG_TEXT )) && (s = pippGetString( attr, 0, NULL )))
+                    /* Use IPP_TAG_ZERO so textWithLanguage / nameWithLanguage also match. */
+                    if ((attr = pippFindAttribute( resp, "printer-info", IPP_TAG_ZERO )) && (s = pippGetString( attr, 0, NULL )))
                         copy_utf8_to_wstr( s, info->comment, ARRAY_SIZE( info->comment ) );
-                    if ((attr = pippFindAttribute( resp, "printer-location", IPP_TAG_TEXT )) && (s = pippGetString( attr, 0, NULL )))
+                    if ((attr = pippFindAttribute( resp, "printer-location", IPP_TAG_ZERO )) && (s = pippGetString( attr, 0, NULL )))
                         copy_utf8_to_wstr( s, info->location, ARRAY_SIZE( info->location ) );
-                    if ((attr = pippFindAttribute( resp, "printer-make-and-model", IPP_TAG_TEXT )) && (s = pippGetString( attr, 0, NULL )))
+                    if ((attr = pippFindAttribute( resp, "printer-make-and-model", IPP_TAG_ZERO )) && (s = pippGetString( attr, 0, NULL )))
                         copy_utf8_to_wstr( s, info->model, ARRAY_SIZE( info->model ) );
                     if ((attr = pippFindAttribute( resp, "device-uri", IPP_TAG_URI )) && (s = pippGetString( attr, 0, NULL )))
                         copy_utf8_to_wstr( s, info->device_uri, ARRAY_SIZE( info->device_uri ) );
-                    if ((attr = pippFindAttribute( resp, "printer-state-reasons", IPP_TAG_KEYWORD )) && (s = pippGetString( attr, 0, NULL )))
-                        copy_utf8_to_wstr( s, info->state_reasons, ARRAY_SIZE( info->state_reasons ) );
+                    if ((attr = pippFindAttribute( resp, "printer-state-reasons", IPP_TAG_KEYWORD )))
+                    {
+                        char combined[256];
+                        int n = pippGetCount ? pippGetCount( attr ) : 1;
+                        int idx;
+                        size_t pos = 0;
+
+                        combined[0] = 0;
+                        for (idx = 0; idx < n && pos + 2 < sizeof( combined ); idx++)
+                        {
+                            s = pippGetString( attr, idx, NULL );
+                            if (!s || !s[0]) continue;
+                            if (pos) combined[pos++] = ' ';
+                            pos += snprintf( combined + pos, sizeof( combined ) - pos, "%s", s );
+                            if (pos >= sizeof( combined )) pos = sizeof( combined ) - 1;
+                        }
+                        if (combined[0])
+                            copy_utf8_to_wstr( combined, info->state_reasons, ARRAY_SIZE( info->state_reasons ) );
+                    }
                 }
                 pippDelete( resp );
             }
@@ -901,6 +1035,7 @@ static NTSTATUS discover_printers( void *args )
     if (params->ipp_status) *params->ipp_status = 0;
     if (params->error_msg && params->error_msg_len) params->error_msg[0] = 0;
     if (!pcupsEnumDests) return STATUS_NOT_SUPPORTED;
+    if (!cups_server_reachable()) return STATUS_DEVICE_UNREACHABLE;
 
     memset( &ctx, 0, sizeof( ctx ) );
     ctx.buf = params->printers;
@@ -910,8 +1045,12 @@ static NTSTATUS discover_printers( void *args )
     if (!pcupsEnumDests( 0, timeout_ms, NULL, 0, 0, discover_cb, &ctx ))
     {
         int err = pcupsLastError ? (int)pcupsLastError() : WINE_IPP_STATUS_BAD_REQUEST;
+        if (err >= WINE_IPP_STATUS_OK && err <= WINE_IPP_STATUS_OK_EVENTS_COMPLETE)
+            err = WINE_IPP_STATUS_BAD_REQUEST;
+        discover_seen_free( &ctx );
         return map_ipp_status( err, params->ipp_status, params->error_msg, params->error_msg_len );
     }
+    discover_seen_free( &ctx );
 
     *params->count = ctx.count;
     if (ctx.needed > *params->size)
@@ -945,6 +1084,7 @@ static NTSTATUS add_printer( void *args )
     if (!have_ipp_funcs() || !pippAddBoolean) return STATUS_NOT_SUPPORTED;
     if (!params->name || !params->name[0] || !params->device_uri || !params->device_uri[0])
         return STATUS_INVALID_PARAMETER;
+    if (!cups_server_reachable()) return STATUS_DEVICE_UNREACHABLE;
 
     name = wstr_to_utf8( params->name );
     device_uri = wstr_to_utf8( params->device_uri );
