@@ -253,6 +253,7 @@ static void finish_discovery(HWND dlg, struct wizard_state *ws, struct discover_
     }
 
     ws->active_job = NULL;
+    release_discover_job(job);   /* active_job's; the message has its own */
     ws->has_smb_backend = job->has_smb_backend;
     EnableWindow(GetDlgItem(dlg, IDC_WIZ_REFRESH), !ws->use_manual_uri);
     SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
@@ -507,7 +508,8 @@ static INT_PTR CALLBACK details_page_proc(HWND dlg, UINT msg, WPARAM wparam, LPA
             ws->make_default = (IsDlgButtonChecked(dlg, IDC_WIZ_DEFAULT) == BST_CHECKED);
             ws->print_test = (IsDlgButtonChecked(dlg, IDC_WIZ_TESTPAGE) == BST_CHECKED);
 
-            if (!valid_printer_uri(ws->uri, ws->has_smb_backend))
+            /* an address that CUPS found is taken as it is, whatever its kind (dnssd://...) */
+            if (!ws->uri[0] || (ws->use_manual_uri && !valid_printer_uri(ws->uri, ws->has_smb_backend)))
             {
                 LoadStringW(printui_instance, IDS_WIZ_BAD_URI, base, ARRAY_SIZE(base));
                 MessageBoxW(dlg, base, title, MB_OK | MB_ICONWARNING);

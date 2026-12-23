@@ -104,6 +104,7 @@ typedef struct _doc_t
                 doc_initialized,
             } state;
             BOOL restore_ps_header;
+            BOOL failed;
             int num_options;
             cups_option_t *options;
             int buf_len;
@@ -397,6 +398,12 @@ static BOOL cups_write_doc(doc_t *doc, const BYTE *buf, unsigned int size)
     return cups_write((const char *)buf, size);
 }
 
+static BOOL cups_write_doc_checked(doc_t *doc, const BYTE *buf, unsigned int size)
+{
+    if (!doc->cups.failed && !cups_write_doc(doc, buf, size)) doc->cups.failed = TRUE;
+    return !doc->cups.failed;
+}
+
 static BOOL cups_end_doc(doc_t *doc)
 {
     BOOL ret = TRUE;
@@ -408,15 +415,17 @@ static BOOL cups_end_doc(doc_t *doc)
         ret = cups_write_doc(doc, NULL, 0);
     }
 
+    /* the successful answers are 0 to 0xff */
     if (doc->cups.state == doc_initialized &&
-            pcupsFinishDocument(CUPS_HTTP_DEFAULT, doc->cups.queue) > IPP_OK_CONFLICT)
+            (unsigned int)pcupsFinishDocument(CUPS_HTTP_DEFAULT, doc->cups.queue) > 0xff)
     {
         ERR("job %d is refused: %s\n", doc->cups.job_id,
                 pcupsLastErrorString ? debugstr_a(pcupsLastErrorString()) : "no reason");
         ret = FALSE;
     }
 
-    /* without its document the job would wait in the queue for good */
+    if (doc->cups.failed) ret = FALSE;
+    /* without its document the job would wait in the queue for good, and with half of it that half would be printed */
     if (!ret && doc->cups.job_id && pcupsCancelJob2)
         pcupsCancelJob2(CUPS_HTTP_DEFAULT, doc->cups.queue, doc->cups.job_id, 0);
 
@@ -434,7 +443,7 @@ static BOOL cups_start_doc(doc_t *doc, const WCHAR *printer_name, const WCHAR *d
     {
         int len;
 
-        doc->write_doc = cups_write_doc;
+        doc->write_doc = cups_write_doc_checked;
         doc->end_doc = cups_end_doc;
 
         len = wcslen(printer_name);

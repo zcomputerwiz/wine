@@ -3283,12 +3283,20 @@ static BOOL WINAPI fpEnumForms( HANDLE printer, DWORD level, BYTE *form, DWORD s
     return TRUE;
 }
 
+/* Each program counts its jobs from 1 and all use the same folder: the process is part of the name. */
+#define SPOOL_NAME_LEN 20
+
+static void format_spool_name(DWORD job_id, WCHAR *buf)
+{
+    swprintf(buf, SPOOL_NAME_LEN, L"%04lx%05lu.SPL", GetCurrentProcessId(), job_id);
+}
+
 static size_t get_spool_filename(DWORD job_id, WCHAR *buf, size_t len)
 {
     static const WCHAR spool_path[] = L"spool\\PRINTERS\\";
     size_t ret;
 
-    ret = GetSystemDirectoryW(NULL, 0) + ARRAY_SIZE(spool_path) + 10;
+    ret = GetSystemDirectoryW(NULL, 0) + ARRAY_SIZE(spool_path) + SPOOL_NAME_LEN;
     if (len < ret)
         return ret;
 
@@ -3297,8 +3305,8 @@ static size_t get_spool_filename(DWORD job_id, WCHAR *buf, size_t len)
         buf[ret++] = '\\';
     memcpy(buf + ret, spool_path, sizeof(spool_path));
     ret += ARRAY_SIZE(spool_path) - 1;
-    swprintf(buf + ret, 10, L"%05d.SPL", job_id);
-    ret += 10;
+    format_spool_name(job_id, buf + ret);
+    ret += SPOOL_NAME_LEN;
     return ret;
 }
 
@@ -3312,7 +3320,7 @@ static size_t get_user_spool_filename(DWORD job_id, WCHAR *buf, size_t len)
     tmp_len = GetTempPathW(ARRAY_SIZE(tmp), tmp);
     if (!tmp_len || tmp_len >= ARRAY_SIZE(tmp)) return 0;
 
-    ret = tmp_len + (tmp[tmp_len - 1] != '\\') + ARRAY_SIZE(spool_path) + 10;
+    ret = tmp_len + (tmp[tmp_len - 1] != '\\') + ARRAY_SIZE(spool_path) + SPOOL_NAME_LEN;
     if (len < ret)
         return ret;
 
@@ -3324,14 +3332,31 @@ static size_t get_user_spool_filename(DWORD job_id, WCHAR *buf, size_t len)
     buf[ret + ARRAY_SIZE(spool_path) - 1] = 0;
     CreateDirectoryW(buf, NULL);
     ret += ARRAY_SIZE(spool_path) - 1;
-    swprintf(buf + ret, 10, L"%05d.SPL", job_id);
-    ret += 10;
+    format_spool_name(job_id, buf + ret);
+    ret += SPOOL_NAME_LEN;
     return ret;
+}
+
+static DWORD next_job_id(void)
+{
+    DWORD job_id, last_id;
+
+    for (;;)
+    {
+        last_id = last_job_id;
+        job_id = last_id < MAX_JOB_ID ? last_id + 1 : 1;
+        if (InterlockedCompareExchange(&last_job_id, job_id, last_id) == last_id) return job_id;
+    }
+}
+
+/* CREATE_NEW: never a file that is there already, whoever left it */
+static HANDLE create_spool_file(const WCHAR *name)
+{
+    return CreateFileW(name, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
 }
 
 static job_info_t* add_job(printer_t *printer, DOC_INFO_1W *info, BOOL create)
 {
-    DWORD job_id, last_id;
     size_t len;
     job_info_t *job;
 
@@ -3353,42 +3378,35 @@ static job_info_t* add_job(printer_t *printer, DOC_INFO_1W *info, BOOL create)
         return NULL;
     }
 
-    while (1)
-    {
-        last_id = last_job_id;
-        job_id = last_id < MAX_JOB_ID ? last_id + 1 : 1;
-        if (InterlockedCompareExchange(&last_job_id, job_id, last_id) == last_id)
-            break;
-    }
-
-    job->id = job_id;
-    get_spool_filename(job_id, job->filename, len);
+    job->id = next_job_id();
+    get_spool_filename(job->id, job->filename, len);
     if (create)
     {
-        job->hf = CreateFileW(job->filename, GENERIC_WRITE, FILE_SHARE_READ,
-                NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (job->hf == INVALID_HANDLE_VALUE)
+        DWORD err = 0;
+        int tries = 0;
+
+        while ((job->hf = create_spool_file(job->filename)) == INVALID_HANDLE_VALUE &&
+                (err = GetLastError()) == ERROR_FILE_EXISTS && ++tries < 1000)
         {
-            DWORD err = GetLastError();
-            if (err == ERROR_ACCESS_DENIED || err == ERROR_PATH_NOT_FOUND)
+            job->id = next_job_id();
+            get_spool_filename(job->id, job->filename, len);
+        }
+        if (job->hf == INVALID_HANDLE_VALUE && (err == ERROR_ACCESS_DENIED || err == ERROR_PATH_NOT_FOUND))
+        {
+            /* Fall back to per-user temp spool dir when system32\spool\PRINTERS is read-only. */
+            size_t user_len = get_user_spool_filename(job->id, NULL, 0);
+            WCHAR *user_file = user_len ? malloc(user_len * sizeof(WCHAR)) : NULL;
+
+            if (user_file)
             {
-                /* Fall back to per-user temp spool dir when system32\spool\PRINTERS is read-only. */
-                size_t user_len = get_user_spool_filename(job_id, NULL, 0);
-                WCHAR *user_file = user_len ? malloc(user_len * sizeof(WCHAR)) : NULL;
-                if (user_file)
+                free(job->filename);
+                job->filename = user_file;
+                get_user_spool_filename(job->id, user_file, user_len);
+                for (tries = 0; (job->hf = create_spool_file(user_file)) == INVALID_HANDLE_VALUE &&
+                        GetLastError() == ERROR_FILE_EXISTS && tries < 1000; tries++)
                 {
-                    get_user_spool_filename(job_id, user_file, user_len);
-                    job->hf = CreateFileW(user_file, GENERIC_WRITE, FILE_SHARE_READ,
-                            NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-                    if (job->hf != INVALID_HANDLE_VALUE)
-                    {
-                        free(job->filename);
-                        job->filename = user_file;
-                    }
-                    else
-                    {
-                        free(user_file);
-                    }
+                    job->id = next_job_id();
+                    get_user_spool_filename(job->id, user_file, user_len);
                 }
             }
         }

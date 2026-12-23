@@ -541,4 +541,6 @@ void show_printer_queue(HWND parent, const WCHAR *printer_name, int show_cmd)
     }
 
     free(qs);
+    /* the module may be unloaded now; it stays while another queue window is open */
+    UnregisterClassW(queue_classW, printui_instance);
 }

@@ -350,7 +350,7 @@ static NTSTATUS enum_printers( void *args )
 static NTSTATUS get_ppd( void *args )
 {
     const struct get_ppd_params *params = args;
-    char *unix_ppd;
+    char *unix_ppd, *new_ppd;
     NTSTATUS status = ntdll_get_unix_file_name( params->ppd, &unix_ppd, FILE_OPEN_IF );
 
     TRACE( "(%s, %s)\n", debugstr_w( params->printer ), debugstr_w( params->ppd ) );
@@ -374,11 +374,21 @@ static NTSTATUS get_ppd( void *args )
         printer_name = malloc( len * 3 + 1 );
         ntdll_wcstoumbs( params->printer, len + 1, printer_name, len * 3 + 1, FALSE );
 
-        http_status = cupsGetPPD3_wrapper( 0, printer_name, &modtime, unix_ppd, strlen( unix_ppd ) + 1 );
-        if (http_status != HTTP_OK)
+        /* another program may be reading the old one: made beside it, then put in its place */
+        if (!(new_ppd = malloc( strlen( unix_ppd ) + 32 ))) status = STATUS_NO_MEMORY;
+        else
         {
-            unlink( unix_ppd );
-            status = STATUS_DEVICE_UNREACHABLE;
+            sprintf( new_ppd, "%s.%d", unix_ppd, (int)getpid() );
+            unlink( new_ppd );
+            http_status = cupsGetPPD3_wrapper( 0, printer_name, &modtime, new_ppd, strlen( new_ppd ) + 1 );
+            if (http_status != HTTP_OK)
+            {
+                unlink( unix_ppd );
+                status = STATUS_DEVICE_UNREACHABLE;
+            }
+            else if (rename( new_ppd, unix_ppd )) status = STATUS_ACCESS_DENIED;
+            if (status) unlink( new_ppd );
+            free( new_ppd );
         }
         free( printer_name );
 #else

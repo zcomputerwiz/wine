@@ -39,7 +39,7 @@ STRINGTABLE
     IDS_PROP_TEST_DOC "Test Page"
     IDS_PROP_TEST_SENT "A test page has been sent to the printer '%ls'."
     IDS_PROP_TEST_FAILED "Failed to print a test page to '%ls' (error %lu)."
-    IDS_PROP_ADMIN_NEEDED "This operation requires administrator privileges or membership in the lpadmin group."
+    IDS_PROP_ADMIN_NEEDED "Only a computer administrator can do this."
     IDS_PROP_SAVE_FAILED "Could not update printer settings."
     IDS_PROP_TEST_TITLE "Printer Test Page"
     IDS_PROP_TEST_LINE1 "Printer: %ls"
