@@ -23,6 +23,7 @@
 #include "private.h"
 #include "winternl.h"
 #include "appmodel.h"
+#include "roapi.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
 
@@ -244,9 +245,30 @@ static HRESULT WINAPI core_application_remove_Resuming( ICoreApplication *iface,
 
 static HRESULT WINAPI core_application_get_Properties( ICoreApplication *iface, IPropertySet **value )
 {
-    FIXME( "iface %p, value %p stub!\n", iface, value );
+    /* the application's bag: one for the process, empty at first (measured on Windows 11) */
+    static const WCHAR name[] = L"Windows.Foundation.Collections.PropertySet";
+    static IPropertySet *properties;
+    IInspectable *inspectable;
+    IPropertySet *set;
+    HSTRING str;
+    HRESULT hr;
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+
     *value = NULL;
-    return E_NOTIMPL;
+    if (!properties)
+    {
+        if (FAILED(hr = WindowsCreateString( name, ARRAY_SIZE(name) - 1, &str ))) return hr;
+        hr = RoActivateInstance( str, &inspectable );
+        WindowsDeleteString( str );
+        if (FAILED(hr)) return hr;
+        hr = IInspectable_QueryInterface( inspectable, &IID_IPropertySet, (void **)&set );
+        IInspectable_Release( inspectable );
+        if (FAILED(hr)) return hr;
+        if (InterlockedCompareExchangePointer( (void **)&properties, set, NULL )) IPropertySet_Release( set );
+    }
+    IPropertySet_AddRef( (*value = properties) );
+    return S_OK;
 }
 
 static HRESULT WINAPI core_application_GetCurrentView( ICoreApplication *iface, ICoreApplicationView **value )

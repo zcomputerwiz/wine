@@ -597,6 +597,43 @@ static void test_AppInstance(void)
     IAppInstanceStatics_Release( statics );
 }
 
+static void test_CoreApplication_Properties(void)
+{
+    static const WCHAR *class_name = L"Windows.ApplicationModel.Core.CoreApplication";
+    IMap_HSTRING_IInspectable *map;
+    IPropertySet *set, *again;
+    ICoreApplication *app;
+    UINT32 size;
+    HSTRING str;
+    HRESULT hr;
+
+    WindowsCreateString( class_name, wcslen( class_name ), &str );
+    hr = RoGetActivationFactory( str, &IID_ICoreApplication, (void **)&app );
+    WindowsDeleteString( str );
+    ok( hr == S_OK || broken( hr == REGDB_E_CLASSNOTREG ), "got hr %#lx.\n", hr );
+    if (hr != S_OK) return;
+
+    set = NULL;
+    hr = ICoreApplication_get_Properties( app, &set );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (hr == S_OK)
+    {
+        hr = ICoreApplication_get_Properties( app, &again );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ok( again == set, "got %p and %p.\n", set, again );
+        IPropertySet_Release( again );
+        hr = IPropertySet_QueryInterface( set, &IID_IMap_HSTRING_IInspectable, (void **)&map );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        size = 0xdeadbeef;
+        hr = IMap_HSTRING_IInspectable_get_Size( map, &size );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ok( !size, "got %u.\n", size );
+        IMap_HSTRING_IInspectable_Release( map );
+        IPropertySet_Release( set );
+    }
+    ICoreApplication_Release( app );
+}
+
 START_TEST(twinapi)
 {
     HRESULT hr;
@@ -609,6 +646,7 @@ START_TEST(twinapi)
     test_AdvertisingManager();
     test_ApplicationView();
     test_CoreApplication();
+    test_CoreApplication_Properties();
     test_DataTransferManager();
     test_User();
     test_MemoryManager();
