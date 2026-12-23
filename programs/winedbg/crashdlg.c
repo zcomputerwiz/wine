@@ -32,20 +32,6 @@
 
 static char *crash_log;
 
-int msgbox_res_id(HWND hwnd, UINT textid, UINT captionid, UINT type)
-{
-    if (DBG_IVAR(ShowCrashDialog))
-    {
-        WCHAR caption[256];
-        WCHAR text[256];
-        LoadStringW(GetModuleHandleW(NULL), captionid, caption, ARRAY_SIZE(caption));
-        LoadStringW(GetModuleHandleW(NULL), textid, text, ARRAY_SIZE(text));
-        return MessageBoxW(hwnd, text, caption, type);
-    }
-
-    return IDCANCEL;
-}
-
 static BOOL is_visible(void)
 {
     USEROBJECTFLAGS flags;
@@ -58,6 +44,21 @@ static BOOL is_visible(void)
         return FALSE;
 
     return flags.dwFlags & WSF_VISIBLE;
+}
+
+int msgbox_res_id(HWND hwnd, UINT textid, UINT captionid, UINT type)
+{
+    /* as display_crash_dialog: nobody can close a box on a window station that is not shown (a service) */
+    if (DBG_IVAR(ShowCrashDialog) && is_visible())
+    {
+        WCHAR caption[256];
+        WCHAR text[256];
+        LoadStringW(GetModuleHandleW(NULL), captionid, caption, ARRAY_SIZE(caption));
+        LoadStringW(GetModuleHandleW(NULL), textid, text, ARRAY_SIZE(text));
+        return MessageBoxW(hwnd, text, caption, type);
+    }
+
+    return IDCANCEL;
 }
 
 static WCHAR *get_program_name(HANDLE hProcess)
