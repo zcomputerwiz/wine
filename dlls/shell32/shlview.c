@@ -2069,6 +2069,8 @@ static LRESULT ShellView_OnActivate(IShellViewImpl *This, UINT uState)
 */
 static LRESULT ShellView_OnSetFocus(IShellViewImpl * This)
 {
+	UINT prev_state = This->uState;
+
 	TRACE("%p\n",This);
 
 	/* Tell the browser one of our windows has received the focus. This
@@ -2080,6 +2082,20 @@ static LRESULT ShellView_OnSetFocus(IShellViewImpl * This)
 
 	/* Set the focus to the listview */
 	SetFocus(This->hWndList);
+
+	/* Refresh the Printers folder when the window is re-activated. */
+	if (prev_state != SVUIA_ACTIVATE_FOCUS && This->pSFParent)
+	{
+	    IPersistFolder2 *pf2;
+	    CLSID clsid;
+
+	    if (SUCCEEDED(IShellFolder_QueryInterface(This->pSFParent, &IID_IPersistFolder2, (void **)&pf2)))
+	    {
+	        if (SUCCEEDED(IPersistFolder2_GetClassID(pf2, &clsid)) && IsEqualCLSID(&clsid, &CLSID_Printers))
+	            refresh_settings(This);
+	        IPersistFolder2_Release(pf2);
+	    }
+	}
 
 	/* Notify the ICommDlgBrowser interface */
 	OnStateChange(This,CDBOSC_SETFOCUS);
@@ -2710,6 +2726,9 @@ static LRESULT ShellView_OnChange(IShellViewImpl * This, const LPCITEMIDLIST *pi
                 SendMessageW(This->hWndList, LVM_DELETEITEM, LV_FindItemByPidl(This, ILFindLastID(pidls[0])), 0);
             else if (new_in && LV_FindItemByPidl(This, ILFindLastID(pidls[1])) == -1)
                 shellview_add_item(This, reparse_item(This, pidls[1]));
+            break;
+        case SHCNE_UPDATEDIR:
+            if (This->hWndList) refresh_settings(This);
             break;
         case SHCNE_UPDATEITEM:
 	    break;

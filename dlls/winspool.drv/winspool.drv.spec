@@ -187,3 +187,7 @@
 @ stub WaitForPrinterChange
 @ stdcall WritePrinter(long ptr long ptr)
 @ stdcall XcvDataW(long wstr ptr long ptr long ptr ptr)
+@ cdecl __wine_cups_add_printer(wstr wstr wstr wstr wstr long ptr ptr long)
+@ cdecl __wine_cups_discover_printers(long ptr ptr ptr ptr ptr ptr long)
+@ cdecl __wine_cups_get_printer_status(wstr ptr)
+@ cdecl __wine_cups_last_error(ptr ptr long)

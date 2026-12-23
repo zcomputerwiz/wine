@@ -29,6 +29,24 @@ STRINGTABLE
     IDS_CAPTION "Local Port"
     IDS_FILE_EXISTS "The output file already exists. Click OK to overwrite."
     IDS_CANNOT_OPEN "Unable to create the output file."
+
+    IDS_PROP_CAPTION "%s Properties"
+    IDS_PROP_STATUS_READY "Ready"
+    IDS_PROP_STATUS_PAUSED "Paused"
+    IDS_PROP_STATUS_ERROR "Error"
+    IDS_PROP_STATUS_OFFLINE "Offline"
+    IDS_PROP_STATUS_PRINTING "Printing"
+    IDS_PROP_TEST_DOC "Test Page"
+    IDS_PROP_TEST_SENT "A test page has been sent to the printer '%s'."
+    IDS_PROP_TEST_FAILED "Failed to print a test page to '%s' (error %lu)."
+    IDS_PROP_ADMIN_NEEDED "This operation requires administrator privileges or membership in the lpadmin group."
+    IDS_PROP_SAVE_FAILED "Could not update printer settings."
+    IDS_PROP_TEST_TITLE "Printer Test Page"
+    IDS_PROP_TEST_LINE1 "Printer: %s"
+    IDS_PROP_TEST_LINE2 "Printed successfully using GDI."
+    IDS_PROP_RENAME_NOTE "CUPS does not support renaming a printer queue."
+    IDS_PROP_JOBS_FMT "%s (%lu document(s) in queue)"
+    IDS_PROP_TEST_ERR_FMT "%s\n\n%s"
 }
 
 FILENAME_DIALOG DIALOG 6, 18, 245, 47
@@ -40,6 +58,31 @@ BEGIN
     EDITTEXT EDITBOX, 6, 28, 174, 12, WS_VISIBLE | ES_AUTOHSCROLL
     DEFPUSHBUTTON "OK", IDOK, 199, 10, 40, 14, WS_VISIBLE
     PUSHBUTTON "Cancel", IDCANCEL, 199, 27, 40, 14, WS_VISIBLE
+END
+
+PRINTER_PROP_DIALOG DIALOG 10, 18, 260, 210
+STYLE DS_MODALFRAME | DS_SETFONT | WS_POPUPWINDOW | WS_CAPTION | WS_SYSMENU
+CAPTION "Printer Properties"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    LTEXT "Printer &name:", -1, 10, 12, 58, 10
+    EDITTEXT IDC_PPROP_NAME, 72, 10, 178, 12, ES_AUTOHSCROLL | ES_READONLY
+    LTEXT "Status:", -1, 10, 30, 58, 10
+    LTEXT "", IDC_PPROP_STATUS, 72, 30, 178, 10
+    LTEXT "Model:", -1, 10, 46, 58, 10
+    LTEXT "", IDC_PPROP_MODEL, 72, 46, 178, 10
+    LTEXT "Port:", -1, 10, 62, 58, 10
+    LTEXT "", IDC_PPROP_PORT, 72, 62, 178, 10
+    LTEXT "&Location:", -1, 10, 82, 58, 10
+    EDITTEXT IDC_PPROP_LOCATION, 72, 80, 178, 13, ES_AUTOHSCROLL
+    LTEXT "&Comment:", -1, 10, 102, 58, 10
+    EDITTEXT IDC_PPROP_COMMENT, 72, 100, 178, 30, ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL
+    LTEXT "", IDC_PPROP_NOTE, 10, 136, 240, 18
+    PUSHBUTTON "Printing Pre&ferences...", IDC_PPROP_PREFS, 10, 160, 100, 15
+    PUSHBUTTON "Print &Test Page", IDC_PPROP_TESTPAGE, 120, 160, 90, 15
+    DEFPUSHBUTTON "OK", IDOK, 100, 186, 48, 14
+    PUSHBUTTON "Cancel", IDCANCEL, 152, 186, 48, 14
+    PUSHBUTTON "&Apply", IDC_PPROP_APPLY, 204, 186, 46, 14
 END
 
 LANGUAGE LANG_NEUTRAL, SUBLANG_NEUTRAL

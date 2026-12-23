@@ -574,9 +574,13 @@ static printer_info_t* get_printer_info(const WCHAR *name)
     }
 
     ret = RegCreateKeyW(HKEY_LOCAL_MACHINE, printersW, &hkey);
+    if (ret != ERROR_SUCCESS)
+        ret = RegOpenKeyExW(HKEY_LOCAL_MACHINE, printersW, 0, KEY_READ, &hkey);
     if (ret == ERROR_SUCCESS)
-        ret = RegOpenKeyW(hkey, name, &hprinter);
-    RegCloseKey(hkey);
+    {
+        ret = RegOpenKeyExW(hkey, name, 0, KEY_READ, &hprinter);
+        RegCloseKey(hkey);
+    }
     if (ret != ERROR_SUCCESS)
     {
         LeaveCriticalSection(&printers_cs);
@@ -3611,7 +3615,7 @@ static BOOL WINAPI fpSetJob(HANDLE hprinter, DWORD job_id,
         break;
     case 1:
     {
-        JOB_INFO_1W *info1 = (JOB_INFO_1W *)job;
+        JOB_INFO_1W *info1 = (JOB_INFO_1W *)data;
         WCHAR *title = wcsdup(info1->pDocument);
 
         if (title)
@@ -3624,7 +3628,7 @@ static BOOL WINAPI fpSetJob(HANDLE hprinter, DWORD job_id,
     }
     case 2:
     {
-        JOB_INFO_2W *info2 = (JOB_INFO_2W *)job;
+        JOB_INFO_2W *info2 = (JOB_INFO_2W *)data;
         WCHAR *title = wcsdup(info2->pDocument);
         DEVMODEW *devmode = dup_devmode(info2->pDevMode);
 

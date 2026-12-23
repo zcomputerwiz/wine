@@ -275,6 +275,123 @@ if (0)
     ok(hr == S_OK, "got 0x%08lx\n", hr);
 
     ok(ILIsEqual(pidl1, pidl2), "expected same PIDL\n");
+
+    {
+        CLSID clsid;
+        hr = IPersistFolder2_GetClassID(pf, &clsid);
+        ok(hr == S_OK, "GetClassID got 0x%08lx\n", hr);
+        if (hr == S_OK)
+            ok(IsEqualCLSID(&clsid, &CLSID_Printers), "got unexpected clsid %s\n", wine_dbgstr_guid(&clsid));
+    }
+
+    /* Enumerate items: works with 0 or more printers and on Windows */
+    {
+        IEnumIDList *enum_list = NULL;
+        LPITEMIDLIST items[32];
+        UINT count = 0, k;
+        ULONG fetched;
+
+        hr = IShellFolder2_EnumObjects(folder, NULL, SHCONTF_NONFOLDERS, &enum_list);
+        ok(hr == S_OK, "EnumObjects got 0x%08lx\n", hr);
+        if (hr == S_OK && enum_list)
+        {
+            while (count < ARRAY_SIZE(items))
+            {
+                items[count] = NULL;
+                fetched = 0;
+                hr = IEnumIDList_Next(enum_list, 1, &items[count], &fetched);
+                if (hr != S_OK || !fetched || !items[count]) break;
+                count++;
+            }
+            IEnumIDList_Release(enum_list);
+        }
+
+        for (k = 0; k < count; k++)
+        {
+            STRRET strret;
+            WCHAR name[MAX_PATH];
+            DWORD attrs = ~0u;
+            IExtractIconW *ei = NULL;
+            IContextMenu *cm = NULL;
+            UINT col;
+
+            memset(&strret, 0, sizeof(strret));
+            hr = IShellFolder2_GetDisplayNameOf(folder, items[k], SHGDN_INFOLDER, &strret);
+            ok(hr == S_OK, "item %u GetDisplayNameOf got 0x%08lx\n", k, hr);
+            if (hr == S_OK)
+            {
+                hr = StrRetToBufW(&strret, items[k], name, ARRAY_SIZE(name));
+                ok(hr == S_OK && name[0] != 0, "item %u empty display name (hr 0x%08lx)\n", k, hr);
+            }
+
+            hr = IShellFolder2_GetAttributesOf(folder, 1, (LPCITEMIDLIST *)&items[k], &attrs);
+            ok(hr == S_OK, "item %u GetAttributesOf got 0x%08lx\n", k, hr);
+
+            for (col = 0; col < 6; col++)
+            {
+                WCHAR val[256];
+                memset(&details, 0, sizeof(details));
+                hr = IShellFolder2_GetDetailsOf(folder, items[k], col, &details);
+                ok(hr == S_OK, "item %u col %u GetDetailsOf got 0x%08lx\n", k, col, hr);
+                if (hr == S_OK)
+                {
+                    hr = StrRetToBufW(&details.str, items[k], val, ARRAY_SIZE(val));
+                    ok(hr == S_OK, "item %u col %u StrRetToBufW got 0x%08lx\n", k, col, hr);
+                }
+            }
+
+            hr = IShellFolder2_GetUIObjectOf(folder, NULL, 1, (LPCITEMIDLIST *)&items[k],
+                                             &IID_IExtractIconW, NULL, (void **)&ei);
+            ok(hr == S_OK || hr == E_NOINTERFACE, "item %u IExtractIconW got 0x%08lx\n", k, hr);
+            if (hr == S_OK && ei)
+            {
+                WCHAR icon_file[MAX_PATH];
+                int icon_idx = 0;
+                UINT icon_flags = 0;
+                hr = IExtractIconW_GetIconLocation(ei, 0, icon_file, ARRAY_SIZE(icon_file),
+                                                   &icon_idx, &icon_flags);
+                ok(hr == S_OK, "item %u GetIconLocation got 0x%08lx\n", k, hr);
+                IExtractIconW_Release(ei);
+            }
+
+            hr = IShellFolder2_GetUIObjectOf(folder, NULL, 1, (LPCITEMIDLIST *)&items[k],
+                                             &IID_IContextMenu, NULL, (void **)&cm);
+            ok(hr == S_OK, "item %u IContextMenu got 0x%08lx\n", k, hr);
+            if (hr == S_OK && cm)
+            {
+                HMENU hmenu = CreatePopupMenu();
+                hr = IContextMenu_QueryContextMenu(cm, hmenu, 0, 1, 0x7fff, CMF_NORMAL);
+                ok(SUCCEEDED(hr) && GetMenuItemCount(hmenu) > 0,
+                   "item %u QueryContextMenu hr 0x%08lx count %d\n", k, hr, GetMenuItemCount(hmenu));
+                DestroyMenu(hmenu);
+                IContextMenu_Release(cm);
+            }
+        }
+
+        if (count >= 1)
+        {
+            hr = IShellFolder2_CompareIDs(folder, 0, items[0], items[0]);
+            ok(hr == S_OK && (SHORT)HRESULT_CODE(hr) == 0, "CompareIDs self got 0x%08lx\n", hr);
+            hr = IShellFolder2_SetNameOf(folder, NULL, items[0], L"NewName", SHGDN_INFOLDER, NULL);
+            ok(FAILED(hr), "SetNameOf expected failure, got 0x%08lx\n", hr);
+        }
+        if (count >= 2)
+        {
+            SHORT c12, c21;
+            hr = IShellFolder2_CompareIDs(folder, 0, items[0], items[1]);
+            ok(SUCCEEDED(hr), "CompareIDs(0, 1) got 0x%08lx\n", hr);
+            c12 = (SHORT)HRESULT_CODE(hr);
+            hr = IShellFolder2_CompareIDs(folder, 0, items[1], items[0]);
+            ok(SUCCEEDED(hr), "CompareIDs(1, 0) got 0x%08lx\n", hr);
+            c21 = (SHORT)HRESULT_CODE(hr);
+            ok((c12 < 0 && c21 > 0) || (c12 > 0 && c21 < 0) || (c12 == 0 && c21 == 0),
+               "CompareIDs not antisymmetric: %d vs %d\n", c12, c21);
+        }
+
+        for (k = 0; k < count; k++)
+            ILFree(items[k]);
+    }
+
     IPersistFolder2_Release(pf);
 
     ILFree(pidl1);
