@@ -21,8 +21,6 @@
 #include <stdio.h>
 #include "private.h"
 
-WINE_DEFAULT_DEBUG_CHANNEL(http);
-
 /* ---- HttpMethod ---- */
 
 struct http_method
@@ -80,9 +78,9 @@ static HRESULT WINAPI meth_get_Method( IHttpMethod *iface, HSTRING *v )
 static const IHttpMethodVtbl meth_vtbl =
 { meth_QueryInterface, meth_AddRef, meth_Release, meth_GetIids, meth_GetRCN, meth_GetTL, meth_get_Method };
 
-DEFINE_IINSPECTABLE( meth_str, IStringable, struct http_method, IHttpMethod_iface )
+DEFINE_IINSPECTABLE_( meth_str, IStringable, struct http_method, meth_from_IStringable, IStringable_iface, &impl->IHttpMethod_iface )
 static HRESULT WINAPI meth_str_ToString( IStringable *i, HSTRING *v )
-{ return meth_get_Method( &impl_from_IStringable( i )->IHttpMethod_iface, v ); }
+{ return meth_get_Method( &meth_from_IStringable( i )->IHttpMethod_iface, v ); }
 static const IStringableVtbl meth_str_vtbl =
 { meth_str_QueryInterface, meth_str_AddRef, meth_str_Release, meth_str_GetIids, meth_str_GetRuntimeClassName, meth_str_GetTrustLevel, meth_str_ToString };
 
@@ -261,7 +259,7 @@ static const IHttpTransportInformationVtbl ti_vtbl =
     ti_get_ServerCertificate, ti_get_Severity, ti_get_Errors, ti_get_Intermediates,
 };
 
-DEFINE_IINSPECTABLE( ti_str, IStringable, struct transport_info, IHttpTransportInformation_iface )
+DEFINE_IINSPECTABLE_( ti_str, IStringable, struct transport_info, ti_from_IStringable, IStringable_iface, &impl->IHttpTransportInformation_iface )
 static HRESULT WINAPI ti_str_ToString( IStringable *i, HSTRING *v )
 { return WindowsCreateString( L"", 0, v ); }
 static const IStringableVtbl ti_str_vtbl =
@@ -459,10 +457,10 @@ static HRESULT WINAPI req2_put_PrivacyAnnotation( IHttpRequestMessage2 *i, HSTRI
 static const IHttpRequestMessage2Vtbl req2_vtbl =
 { req2_QueryInterface, req2_AddRef, req2_Release, req2_GetIids, req2_GetRuntimeClassName, req2_GetTrustLevel, req2_get_PrivacyAnnotation, req2_put_PrivacyAnnotation };
 
-DEFINE_IINSPECTABLE( req_close, IClosable, struct req_msg, IHttpRequestMessage_iface )
+DEFINE_IINSPECTABLE_( req_close, IClosable, struct req_msg, req_from_IClosable, IClosable_iface, &impl->IHttpRequestMessage_iface )
 static HRESULT WINAPI req_close_Close( IClosable *i )
 {
-    struct req_msg *r = impl_from_IClosable( i );
+    struct req_msg *r = req_from_IClosable( i );
     IHttpContent *c;
     EnterCriticalSection( &r->cs );
     c = r->content; r->content = NULL;
@@ -479,10 +477,10 @@ static HRESULT WINAPI req_close_Close( IClosable *i )
 static const IClosableVtbl req_close_vtbl =
 { req_close_QueryInterface, req_close_AddRef, req_close_Release, req_close_GetIids, req_close_GetRuntimeClassName, req_close_GetTrustLevel, req_close_Close };
 
-DEFINE_IINSPECTABLE( req_str, IStringable, struct req_msg, IHttpRequestMessage_iface )
+DEFINE_IINSPECTABLE_( req_str, IStringable, struct req_msg, req_from_IStringable, IStringable_iface, &impl->IHttpRequestMessage_iface )
 static HRESULT WINAPI req_str_ToString( IStringable *i, HSTRING *out )
 {
-    struct req_msg *r = impl_from_IStringable( i );
+    struct req_msg *r = req_from_IStringable( i );
     IHttpMethod *method = NULL;
     IUriRuntimeClass *uri = NULL;
     HSTRING hm = NULL, hu = NULL, hh = NULL;
@@ -775,10 +773,10 @@ static const IHttpResponseMessageVtbl resp_vtbl =
     resp_get_Version, resp_put_Version, resp_EnsureSuccessStatusCode,
 };
 
-DEFINE_IINSPECTABLE( resp_close, IClosable, struct resp_msg, IHttpResponseMessage_iface )
+DEFINE_IINSPECTABLE_( resp_close, IClosable, struct resp_msg, resp_from_IClosable, IClosable_iface, &impl->IHttpResponseMessage_iface )
 static HRESULT WINAPI resp_close_Close( IClosable *i )
 {
-    struct resp_msg *r = impl_from_IClosable( i );
+    struct resp_msg *r = resp_from_IClosable( i );
     IHttpContent *c;
     EnterCriticalSection( &r->cs );
     c = r->content; r->content = NULL;
@@ -795,10 +793,10 @@ static HRESULT WINAPI resp_close_Close( IClosable *i )
 static const IClosableVtbl resp_close_vtbl =
 { resp_close_QueryInterface, resp_close_AddRef, resp_close_Release, resp_close_GetIids, resp_close_GetRuntimeClassName, resp_close_GetTrustLevel, resp_close_Close };
 
-DEFINE_IINSPECTABLE( resp_str, IStringable, struct resp_msg, IHttpResponseMessage_iface )
+DEFINE_IINSPECTABLE_( resp_str, IStringable, struct resp_msg, resp_from_IStringable, IStringable_iface, &impl->IHttpResponseMessage_iface )
 static HRESULT WINAPI resp_str_ToString( IStringable *i, HSTRING *out )
 {
-    struct resp_msg *r = impl_from_IStringable( i );
+    struct resp_msg *r = resp_from_IStringable( i );
     IStringable *hs = NULL;
     HSTRING hh = NULL;
     HttpStatusCode st;
@@ -960,10 +958,10 @@ static const IHttpGetStringResultVtbl res_str_vtbl =
   (void *)res_get_ExtendedError, (void *)res_get_RequestMessage, (void *)res_get_ResponseMessage, (void *)res_get_Succeeded,
   (void *)res_get_Value_str };
 
-DEFINE_IINSPECTABLE( res_close, IClosable, struct http_result, iface )
+DEFINE_IINSPECTABLE_( res_close, IClosable, struct http_result, res_from_IClosable, IClosable_iface, &impl->iface )
 static HRESULT WINAPI res_close_Close( IClosable *i )
 {
-    struct http_result *r = impl_from_IClosable( i );
+    struct http_result *r = res_from_IClosable( i );
     if (r->val_obj)
     {
         IClosable *cl;
@@ -981,10 +979,10 @@ static HRESULT WINAPI res_close_Close( IClosable *i )
 static const IClosableVtbl res_close_vtbl =
 { res_close_QueryInterface, res_close_AddRef, res_close_Release, res_close_GetIids, res_close_GetRuntimeClassName, res_close_GetTrustLevel, res_close_Close };
 
-DEFINE_IINSPECTABLE( res_stringable, IStringable, struct http_result, iface )
+DEFINE_IINSPECTABLE_( res_stringable, IStringable, struct http_result, res_from_IStringable, IStringable_iface, &impl->iface )
 static HRESULT WINAPI res_stringable_ToString( IStringable *i, HSTRING *out )
 {
-    struct http_result *r = impl_from_IStringable( i );
+    struct http_result *r = res_from_IStringable( i );
     WCHAR buf[128];
     swprintf( buf, ARRAY_SIZE(buf), L"Succeeded: %s, ExtendedError: 0x%08lx",
               SUCCEEDED(r->err) ? L"true" : L"false", (unsigned long)r->err );

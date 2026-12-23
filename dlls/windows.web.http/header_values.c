@@ -21,8 +21,6 @@
 #include <stdio.h>
 #include "private.h"
 
-WINE_DEFAULT_DEBUG_CHANNEL(http);
-
 /* ---- Common parsing & formatting helpers ---- */
 
 void http_trim_ows( const WCHAR **start, const WCHAR **end )
@@ -780,11 +778,13 @@ static HRESULT set_param( IVector_HttpNameValueHeaderValue *params, const WCHAR 
     {
         HSTRING hn = NULL;
         const WCHAR *rn;
+        BOOL match;
         if (FAILED(IVector_HttpNameValueHeaderValue_GetAt( params, i, &nv ))) continue;
         IHttpNameValueHeaderValue_get_Name( nv, &hn );
         rn = WindowsGetStringRawBuffer( hn, NULL );
+        match = rn && !wcsicmp( rn, name );
         WindowsDeleteString( hn );
-        if (rn && !wcsicmp( rn, name ))
+        if (match)
         {
             if (!val || !*val)
             {
@@ -813,9 +813,9 @@ static HRESULT set_param( IVector_HttpNameValueHeaderValue *params, const WCHAR 
 
 /* ---- Macro for boilerplate IUnknown + IInspectable + IStringable on header values ---- */
 
-#define DEFINE_HVAL_COMMON( pfx, iface_type, struct_type, class_name_str, destroy_body, tostring_fn ) \
+#define DEFINE_HVAL_COMMON_( pfx, iface_type, iface_mem, struct_type, class_name_str, destroy_body, tostring_fn ) \
 static inline struct_type *impl_from_##pfx( iface_type *iface )                                        \
-{ return CONTAINING_RECORD( iface, struct_type, iface_type##_iface ); }                                \
+{ return CONTAINING_RECORD( iface, struct_type, iface_mem ); }                                         \
 static HRESULT WINAPI pfx##_QueryInterface( iface_type *iface, REFIID iid, void **out )                \
 {                                                                                                      \
     struct_type *impl = impl_from_##pfx( iface );                                                      \
@@ -823,7 +823,7 @@ static HRESULT WINAPI pfx##_QueryInterface( iface_type *iface, REFIID iid, void 
     *out = NULL;                                                                                       \
     if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||                  \
         IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_##iface_type ))                \
-        *out = &impl->iface_type##_iface;                                                              \
+        *out = &impl->iface_mem;                                                                       \
     else if (IsEqualGUID( iid, &IID_IStringable ))                                                     \
         *out = &impl->IStringable_iface;                                                               \
     else                                                                                               \
@@ -852,15 +852,18 @@ static HRESULT WINAPI pfx##_GetRuntimeClassName( iface_type *iface, HSTRING *nam
 { return create_hstring_literal( class_name_str, name ); }                                             \
 static HRESULT WINAPI pfx##_GetTrustLevel( iface_type *iface, TrustLevel *level )                      \
 { *level = BaseTrust; return S_OK; }                                                                   \
-DEFINE_IINSPECTABLE( pfx##_str, IStringable, struct_type, iface_type##_iface )                         \
+DEFINE_IINSPECTABLE_( pfx##_str, IStringable, struct_type, impl_from_##pfx##_str, IStringable_iface, &impl->iface_mem ) \
 static HRESULT WINAPI pfx##_str_ToString( IStringable *iface, HSTRING *value )                         \
-{ return tostring_fn( impl_from_IStringable( iface ), value ); }                                       \
+{ return tostring_fn( impl_from_##pfx##_str( iface ), value ); }                                       \
 static const IStringableVtbl pfx##_str_vtbl =                                                          \
 {                                                                                                      \
     pfx##_str_QueryInterface, pfx##_str_AddRef, pfx##_str_Release,                                     \
     pfx##_str_GetIids, pfx##_str_GetRuntimeClassName, pfx##_str_GetTrustLevel,                         \
     pfx##_str_ToString,                                                                                \
 };
+
+#define DEFINE_HVAL_COMMON( pfx, iface_type, struct_type, class_name_str, destroy_body, tostring_fn )  \
+    DEFINE_HVAL_COMMON_( pfx, iface_type, iface_type##_iface, struct_type, class_name_str, destroy_body, tostring_fn )
 
 #define DEFINE_HVAL_STATICS( pfx, statics_iface, iface_type, class_str, factory_var, parse_fn, factory_iface, f_entry ) \
 static HRESULT WINAPI pfx##_stat_Parse( statics_iface *iface, HSTRING input, iface_type **result )     \
@@ -888,7 +891,7 @@ static const statics_iface##Vtbl pfx##_stat_vtbl =                              
 struct pfx##_obj { iface_type iface_type##_iface; IStringable IStringable_iface; LONG ref; WCHAR *token; }; \
 static HRESULT pfx##_tostring( struct pfx##_obj *impl, HSTRING *out )                                  \
 { return format_wstring_to_hstring( impl->token, out ); }                                              \
-DEFINE_HVAL_COMMON( pfx, iface_type, struct pfx##_obj, class_str, { free( impl->token ); }, pfx##_tostring ) \
+DEFINE_HVAL_COMMON_( pfx, iface_type, iface_type##_iface, struct pfx##_obj, class_str, { free( impl->token ); }, pfx##_tostring ) \
 static HRESULT WINAPI pfx##_get_Token( iface_type *iface, HSTRING *value )                             \
 { return format_wstring_to_hstring( impl_from_##pfx( iface )->token, value ); }                        \
 static const iface_type##Vtbl pfx##_vtbl =                                                             \
@@ -945,7 +948,7 @@ static HRESULT pfx##_tostring( struct pfx##_obj *impl, HSTRING *out )           
     swprintf( buf, ARRAY_SIZE(buf), L"%s; q=%.3g", impl->val, impl->q );                               \
     return format_wstring_to_hstring( buf, out );                                                      \
 }                                                                                                      \
-DEFINE_HVAL_COMMON( pfx, iface_type, struct pfx##_obj, class_str, { free( impl->val ); }, pfx##_tostring ) \
+DEFINE_HVAL_COMMON_( pfx, iface_type, iface_type##_iface, struct pfx##_obj, class_str, { free( impl->val ); }, pfx##_tostring ) \
 static HRESULT WINAPI pfx##_get_Value( iface_type *iface, HSTRING *value )                             \
 { return format_wstring_to_hstring( impl_from_##pfx( iface )->val, value ); }                          \
 static HRESULT WINAPI pfx##_get_Quality( iface_type *iface, IReference_DOUBLE **value )                \
@@ -1047,7 +1050,7 @@ DEFINE_QUALITY_VALUE( langq, IHttpLanguageRangeWithQualityHeaderValue,
 struct pfx##_obj { iface_type iface_type##_iface; IStringable IStringable_iface; LONG ref; WCHAR *name; WCHAR *value; }; \
 static HRESULT pfx##_tostring( struct pfx##_obj *impl, HSTRING *out )                                  \
 { return format_param_pair( impl->name, impl->value, out ); }                                          \
-DEFINE_HVAL_COMMON( pfx, iface_type, struct pfx##_obj, class_str, { free( impl->name ); free( impl->value ); }, pfx##_tostring ) \
+DEFINE_HVAL_COMMON_( pfx, iface_type, iface_type##_iface, struct pfx##_obj, class_str, { free( impl->name ); free( impl->value ); }, pfx##_tostring ) \
 static HRESULT WINAPI pfx##_get_Name( iface_type *iface, HSTRING *val )                                \
 { return format_wstring_to_hstring( impl_from_##pfx( iface )->name, val ); }                           \
 static HRESULT WINAPI pfx##_get_Value( iface_type *iface, HSTRING *val )                               \
@@ -1162,7 +1165,7 @@ static HRESULT pfx##_tostring( struct pfx##_obj *impl, HSTRING *out )           
     }                                                                                                  \
     hr = WindowsCreateString( buf, len, out ); free( buf ); return hr;                                 \
 }                                                                                                      \
-DEFINE_HVAL_COMMON( pfx, iface_type, struct pfx##_obj, class_str, { free( impl->scheme ); free( impl->token ); if (impl->params) IVector_HttpNameValueHeaderValue_Release( impl->params ); }, pfx##_tostring ) \
+DEFINE_HVAL_COMMON_( pfx, iface_type, iface_type##_iface, struct pfx##_obj, class_str, { free( impl->scheme ); free( impl->token ); if (impl->params) IVector_HttpNameValueHeaderValue_Release( impl->params ); }, pfx##_tostring ) \
 static HRESULT WINAPI pfx##_get_Parameters( iface_type *iface, IVector_HttpNameValueHeaderValue **v )  \
 { if (!v) return E_POINTER; IVector_HttpNameValueHeaderValue_AddRef( (*v = impl_from_##pfx( iface )->params) ); return S_OK; } \
 static HRESULT WINAPI pfx##_get_Scheme( iface_type *iface, HSTRING *v )                                \

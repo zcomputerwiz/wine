@@ -631,6 +631,65 @@ static void free_filter_send_ctx( void *p )
     free( ctx );
 }
 
+static HRESULT resolve_redirect_uri( IUriRuntimeClass *cur_uri, const WCHAR *scheme, const WCHAR *host,
+                                     INT32 port, BOOL is_https, const WCHAR *path,
+                                     const WCHAR *location, IUriRuntimeClass **out )
+{
+    HSTRING hloc = NULL;
+    WCHAR *combined = NULL;
+    const WCHAR *p;
+    HRESULT hr = E_FAIL;
+
+    *out = NULL;
+    if (SUCCEEDED(WindowsCreateString( location, wcslen( location ), &hloc )))
+    {
+        hr = IUriRuntimeClass_CombineUri( cur_uri, hloc, out );
+        WindowsDeleteString( hloc );
+        if (SUCCEEDED(hr) && *out) return S_OK;
+        *out = NULL;
+    }
+    /* Fallback when IUriRuntimeClass::CombineUri is unimplemented (Wine's iertutil stub returns E_NOTIMPL). */
+    if (hr != E_NOTIMPL) return hr;
+
+    for (p = location; (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+                       (p > location && ((*p >= '0' && *p <= '9') || *p == '+' || *p == '-' || *p == '.')); p++)
+        ;
+    if (p > location && !wcsncmp( p, L"://", 3 ))
+        return create_uri_from_string( location, out );
+
+    if (location[0] == '/' && location[1] == '/')
+    {
+        SIZE_T len = wcslen( scheme ) + 1 + wcslen( location ) + 1;
+        if (!(combined = malloc( len * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
+        swprintf( combined, len, L"%s:%s", scheme, location );
+    }
+    else
+    {
+        WCHAR port_buf[16] = L"";
+        BOOL ipv6 = wcschr( host, ':' ) != NULL && host[0] != '[';
+        const WCHAR *base_path = path && *path ? path : L"/";
+        SIZE_T dir_len = 0, len;
+
+        if (port != (is_https ? 443 : 80))
+            swprintf( port_buf, ARRAY_SIZE(port_buf), L":%d", port );
+        if (location[0] != '/')
+        {
+            const WCHAR *slash = wcsrchr( base_path, '/' );
+            dir_len = slash ? (SIZE_T)(slash - base_path + 1) : 0;
+        }
+        len = wcslen( scheme ) + 3 + (ipv6 ? 2 : 0) + wcslen( host ) + wcslen( port_buf ) + 1 + dir_len + wcslen( location ) + 1;
+        if (!(combined = malloc( len * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
+        if (location[0] == '/')
+            swprintf( combined, len, L"%s://%s%s%s%s%s", scheme, ipv6 ? L"[" : L"", host, ipv6 ? L"]" : L"", port_buf, location );
+        else
+            swprintf( combined, len, L"%s://%s%s%s%s%.*s%s", scheme, ipv6 ? L"[" : L"", host, ipv6 ? L"]" : L"", port_buf,
+                      (int)dir_len, base_path, location );
+    }
+    hr = create_uri_from_string( combined, out );
+    free( combined );
+    return hr;
+}
+
 static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessage *request,
                                        HttpCompletionOption option, struct http_async_op *op,
                                        struct active_transfer *tr, IHttpResponseMessage **out_resp )
@@ -907,15 +966,11 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
             (status == 301 || status == 302 || status == 303 || status == 307 || status == 308))
         {
             IUriRuntimeClass *next_uri = NULL;
-            HSTRING hloc = NULL, hns = NULL, hnh = NULL;
+            HSTRING hns = NULL, hnh = NULL;
             INT32 next_port = 0;
             BOOL next_https = FALSE;
 
-            if (SUCCEEDED(WindowsCreateString( location, wcslen( location ), &hloc )))
-            {
-                IUriRuntimeClass_CombineUri( cur_uri, hloc, &next_uri );
-                WindowsDeleteString( hloc );
-            }
+            resolve_redirect_uri( cur_uri, scheme, host, port, is_https, path, location, &next_uri );
             if (next_uri)
             {
                 WCHAR *ns = NULL, *nh = NULL;

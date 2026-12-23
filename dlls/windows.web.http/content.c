@@ -22,8 +22,6 @@
 #include "private.h"
 #include "async.h"
 
-WINE_DEFAULT_DEBUG_CHANNEL(http);
-
 static HRESULT read_all_from_input_stream( IInputStream *stream, struct http_async_op *outer,
                                            BYTE **out_data, UINT32 *out_len )
 {
@@ -332,7 +330,7 @@ static HRESULT WINAPI srop_info_Close( IAsyncInfo *i ) { return S_OK; }
 static const IAsyncInfoVtbl srop_info_vtbl =
 {
     srop_info_QueryInterface, srop_info_AddRef, srop_info_Release,
-    srop_info_GetIids, srop_info_GetRCN, srop_info_GetTL,
+    srop_info_GetIids, srop_info_GetRuntimeClassName, srop_info_GetTrustLevel,
     srop_info_get_Id, srop_info_get_Status, srop_info_get_ErrorCode, srop_info_Cancel, srop_info_Close,
 };
 
@@ -512,10 +510,10 @@ static HRESULT WINAPI mis_ReadAsync( IInputStream *i, IBuffer *buf, UINT32 count
 }
 static const IInputStreamVtbl mis_vtbl =
 { mis_QI, mis_AddRef, mis_Release, mis_GetIids, mis_GetRCN, mis_GetTL, mis_ReadAsync };
-DEFINE_IINSPECTABLE( mis_close, IClosable, struct mem_input_stream, IInputStream_iface )
+DEFINE_IINSPECTABLE_( mis_close, IClosable, struct mem_input_stream, mis_from_IClosable, IClosable_iface, &impl->IInputStream_iface )
 static HRESULT WINAPI mis_close_Close( IClosable *i )
 {
-    struct mem_input_stream *s = impl_from_IClosable( i );
+    struct mem_input_stream *s = mis_from_IClosable( i );
     EnterCriticalSection( &s->cs ); s->closed = TRUE; LeaveCriticalSection( &s->cs );
     return S_OK;
 }
@@ -610,10 +608,10 @@ static HRESULT WINAPI wis_ReadAsync( IInputStream *i, IBuffer *buf, UINT32 count
 }
 static const IInputStreamVtbl wis_vtbl =
 { wis_QI, wis_AddRef, wis_Release, wis_GetIids, wis_GetRCN, wis_GetTL, wis_ReadAsync };
-DEFINE_IINSPECTABLE( wis_close, IClosable, struct winhttp_input_stream, IInputStream_iface )
+DEFINE_IINSPECTABLE_( wis_close, IClosable, struct winhttp_input_stream, wis_from_IClosable, IClosable_iface, &impl->IInputStream_iface )
 static HRESULT WINAPI wis_close_Close( IClosable *i )
 {
-    wis_close_handles( impl_from_IClosable( i ) );
+    wis_close_handles( wis_from_IClosable( i ) );
     return S_OK;
 }
 static const IClosableVtbl wis_close_vtbl =
@@ -1028,19 +1026,19 @@ static const IHttpContentVtbl hc_vtbl =
     hc_ReadAsStringAsync, hc_TryComputeLength, hc_WriteToStreamAsync,
 };
 
-DEFINE_IINSPECTABLE( hc_close, IClosable, struct http_content, IHttpContent_iface )
+DEFINE_IINSPECTABLE_( hc_close, IClosable, struct http_content, hc_from_IClosable, IClosable_iface, &impl->IHttpContent_iface )
 static HRESULT WINAPI hc_close_Close( IClosable *i )
 {
-    hc_close_internal( impl_from_IClosable( i ) );
+    hc_close_internal( hc_from_IClosable( i ) );
     return S_OK;
 }
 static const IClosableVtbl hc_close_vtbl =
 { hc_close_QueryInterface, hc_close_AddRef, hc_close_Release, hc_close_GetIids, hc_close_GetRuntimeClassName, hc_close_GetTrustLevel, hc_close_Close };
 
-DEFINE_IINSPECTABLE( hc_str, IStringable, struct http_content, IHttpContent_iface )
+DEFINE_IINSPECTABLE_( hc_str, IStringable, struct http_content, hc_from_IStringable, IStringable_iface, &impl->IHttpContent_iface )
 static HRESULT WINAPI hc_str_ToString( IStringable *i, HSTRING *out )
 {
-    struct http_content *c = impl_from_IStringable( i );
+    struct http_content *c = hc_from_IStringable( i );
     BOOL is_buf;
     if (!out) return E_POINTER;
     EnterCriticalSection( &c->cs );
@@ -1162,12 +1160,12 @@ HRESULT http_string_content_create( HSTRING content, UnicodeEncoding encoding, H
     return S_OK;
 }
 
-static HRESULT WINAPI strc_fac_Str( IHttpStringContentFactory *f, HSTRING s, IHttpStringContent **v )
-{ return http_string_content_create( s, UnicodeEncoding_Utf8, NULL, (IHttpContent **)v ); }
-static HRESULT WINAPI strc_fac_Enc( IHttpStringContentFactory *f, HSTRING s, UnicodeEncoding e, IHttpStringContent **v )
-{ return http_string_content_create( s, e, NULL, (IHttpContent **)v ); }
-static HRESULT WINAPI strc_fac_EncMt( IHttpStringContentFactory *f, HSTRING s, UnicodeEncoding e, HSTRING mt, IHttpStringContent **v )
-{ return http_string_content_create( s, e, mt, (IHttpContent **)v ); }
+static HRESULT WINAPI strc_fac_Str( IHttpStringContentFactory *f, HSTRING s, IHttpContent **v )
+{ return http_string_content_create( s, UnicodeEncoding_Utf8, NULL, v ); }
+static HRESULT WINAPI strc_fac_Enc( IHttpStringContentFactory *f, HSTRING s, UnicodeEncoding e, IHttpContent **v )
+{ return http_string_content_create( s, e, NULL, v ); }
+static HRESULT WINAPI strc_fac_EncMt( IHttpStringContentFactory *f, HSTRING s, UnicodeEncoding e, HSTRING mt, IHttpContent **v )
+{ return http_string_content_create( s, e, mt, v ); }
 DEFINE_STATICS_IINSPECTABLE( strc_fac, IHttpStringContentFactory )
 static const IHttpStringContentFactoryVtbl strc_fac_vtbl =
 { strc_fac_QueryInterface, strc_fac_AddRef, strc_fac_Release, strc_fac_GetIids, strc_fac_GetRuntimeClassName, strc_fac_GetTrustLevel,
@@ -1207,10 +1205,10 @@ HRESULT http_buffer_content_create( IBuffer *buffer, UINT32 offset, UINT32 count
     return S_OK;
 }
 
-static HRESULT WINAPI bufc_fac_Buf( IHttpBufferContentFactory *f, IBuffer *b, IHttpBufferContent **v )
-{ return http_buffer_content_create( b, 0, 0, FALSE, (IHttpContent **)v ); }
-static HRESULT WINAPI bufc_fac_Off( IHttpBufferContentFactory *f, IBuffer *b, UINT32 o, UINT32 c, IHttpBufferContent **v )
-{ return http_buffer_content_create( b, o, c, TRUE, (IHttpContent **)v ); }
+static HRESULT WINAPI bufc_fac_Buf( IHttpBufferContentFactory *f, IBuffer *b, IHttpContent **v )
+{ return http_buffer_content_create( b, 0, 0, FALSE, v ); }
+static HRESULT WINAPI bufc_fac_Off( IHttpBufferContentFactory *f, IBuffer *b, UINT32 o, UINT32 c, IHttpContent **v )
+{ return http_buffer_content_create( b, o, c, TRUE, v ); }
 DEFINE_STATICS_IINSPECTABLE( bufc_fac, IHttpBufferContentFactory )
 static const IHttpBufferContentFactoryVtbl bufc_fac_vtbl =
 { bufc_fac_QueryInterface, bufc_fac_AddRef, bufc_fac_Release, bufc_fac_GetIids, bufc_fac_GetRuntimeClassName, bufc_fac_GetTrustLevel,
@@ -1234,8 +1232,8 @@ HRESULT http_stream_content_create( IInputStream *stream, IHttpContent **out )
     return S_OK;
 }
 
-static HRESULT WINAPI strmc_fac_Create( IHttpStreamContentFactory *f, IInputStream *s, IHttpStreamContent **v )
-{ return http_stream_content_create( s, (IHttpContent **)v ); }
+static HRESULT WINAPI strmc_fac_Create( IHttpStreamContentFactory *f, IInputStream *s, IHttpContent **v )
+{ return http_stream_content_create( s, v ); }
 DEFINE_STATICS_IINSPECTABLE( strmc_fac, IHttpStreamContentFactory )
 static const IHttpStreamContentFactoryVtbl strmc_fac_vtbl =
 { strmc_fac_QueryInterface, strmc_fac_AddRef, strmc_fac_Release, strmc_fac_GetIids, strmc_fac_GetRuntimeClassName, strmc_fac_GetTrustLevel,
@@ -1303,8 +1301,12 @@ HRESULT http_form_content_create( IIterable_IKeyValuePair_HSTRING_HSTRING *items
             }
             first = FALSE;
 
-            ku8 = wstr_to_utf8( WindowsGetStringRawBuffer( hk, &klen ), klen, &ku8len );
-            vu8 = wstr_to_utf8( WindowsGetStringRawBuffer( hv, &vlen ), vlen, &vu8len );
+            {
+                const WCHAR *kw = WindowsGetStringRawBuffer( hk, &klen );
+                const WCHAR *vw = WindowsGetStringRawBuffer( hv, &vlen );
+                ku8 = wstr_to_utf8( kw, klen, &ku8len );
+                vu8 = wstr_to_utf8( vw, vlen, &vu8len );
+            }
             WindowsDeleteString( hk );
             WindowsDeleteString( hv );
             if (ku8 && vu8)
@@ -1338,8 +1340,8 @@ HRESULT http_form_content_create( IIterable_IKeyValuePair_HSTRING_HSTRING *items
 
 static HRESULT WINAPI formc_fac_Create( IHttpFormUrlEncodedContentFactory *f,
                                         IIterable_IKeyValuePair_HSTRING_HSTRING *items,
-                                        IHttpFormUrlEncodedContent **v )
-{ return http_form_content_create( items, (IHttpContent **)v ); }
+                                        IHttpContent **v )
+{ return http_form_content_create( items, v ); }
 DEFINE_STATICS_IINSPECTABLE( formc_fac, IHttpFormUrlEncodedContentFactory )
 static const IHttpFormUrlEncodedContentFactoryVtbl formc_fac_vtbl =
 { formc_fac_QueryInterface, formc_fac_AddRef, formc_fac_Release, formc_fac_GetIids, formc_fac_GetRuntimeClassName, formc_fac_GetTrustLevel,

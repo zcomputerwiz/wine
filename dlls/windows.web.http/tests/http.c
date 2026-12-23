@@ -36,26 +36,27 @@
 #include "objbase.h"
 #include "winstring.h"
 #include "roapi.h"
-#include "robuffer.h"
 
 #define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_Foundation_Collections
-#include "windows.foundation.h"
 #define WIDL_using_Windows_Globalization
-#include "windows.globalization.h"
 #define WIDL_using_Windows_Networking
-#include "windows.networking.h"
 #define WIDL_using_Windows_Networking_Sockets
-#include "windows.networking.sockets.h"
 #define WIDL_using_Windows_Security_Credentials
-#include "windows.security.credentials.h"
+#define WIDL_using_Windows_Security_Cryptography_Certificates
 #define WIDL_using_Windows_Storage_Streams
-#include "windows.storage.streams.h"
 #define WIDL_using_Windows_System
-#include "windows.system.h"
 #define WIDL_using_Windows_Web_Http
 #define WIDL_using_Windows_Web_Http_Headers
 #define WIDL_using_Windows_Web_Http_Filters
+#include "robuffer.h"
+#include "windows.foundation.h"
+#include "windows.globalization.h"
+#include "windows.networking.h"
+#include "windows.networking.sockets.h"
+#include "windows.security.credentials.h"
+#include "windows.storage.streams.h"
+#include "windows.system.h"
 #include "windows.web.http.h"
 
 #include "wine/test.h"
@@ -63,9 +64,9 @@
 /* Pre-compressed gzip bytes for the ASCII string "hello gzip". */
 static const unsigned char gzip_hello[] =
 {
-    0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03,
+    0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff,
     0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0x48, 0xaf, 0xca, 0x2c,
-    0x00, 0x00, 0x16, 0x67, 0x99, 0x1e, 0x0a, 0x00, 0x00, 0x00
+    0x00, 0x00, 0x19, 0x6a, 0xd2, 0xdf, 0x0a, 0x00, 0x00, 0x00
 };
 
 static HSTRING make_hstr( const WCHAR *s )
@@ -413,6 +414,7 @@ static void test_headers(void)
     IInspectable *inst;
     IHttpRequestHeaderCollection *reqh = NULL;
     IMap_HSTRING_HSTRING *map = NULL;
+    IVector_HttpMediaTypeWithQualityHeaderValue *accept_vec = NULL;
     IHttpMediaTypeWithQualityHeaderValueCollection *accept = NULL;
     IHttpMediaTypeWithQualityHeaderValue *acc_item = NULL;
     IHttpProductInfoHeaderValueCollection *ua = NULL;
@@ -505,15 +507,22 @@ static void test_headers(void)
 
     hr = IHttpRequestHeaderCollection_get_Accept( reqh, &accept );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
-    size = 0;
-    hr = IVector_HttpMediaTypeWithQualityHeaderValue_get_Size( (IVector_HttpMediaTypeWithQualityHeaderValue *)accept, &size );
-    ok( hr == S_OK && size == 1, "got hr %#lx, size %u.\n", hr, size );
-    hr = IVector_HttpMediaTypeWithQualityHeaderValue_GetAt( (IVector_HttpMediaTypeWithQualityHeaderValue *)accept, 0, &acc_item );
+    hr = IHttpMediaTypeWithQualityHeaderValueCollection_QueryInterface( accept,
+            &IID_IVector_HttpMediaTypeWithQualityHeaderValue, (void **)&accept_vec );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
-    IHttpMediaTypeWithQualityHeaderValue_get_MediaType( acc_item, &out );
-    ok( !wcscmp( WindowsGetStringRawBuffer( out, NULL ), L"text/html" ), "got %s.\n", debugstr_hstring( out ) );
-    WindowsDeleteString( out );
-    IHttpMediaTypeWithQualityHeaderValue_Release( acc_item );
+    size = 0;
+    hr = accept_vec ? IVector_HttpMediaTypeWithQualityHeaderValue_get_Size( accept_vec, &size ) : E_NOINTERFACE;
+    ok( hr == S_OK && size == 1, "got hr %#lx, size %u.\n", hr, size );
+    hr = accept_vec ? IVector_HttpMediaTypeWithQualityHeaderValue_GetAt( accept_vec, 0, &acc_item ) : E_NOINTERFACE;
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (hr == S_OK && acc_item)
+    {
+        IHttpMediaTypeWithQualityHeaderValue_get_MediaType( acc_item, &out );
+        ok( !wcscmp( WindowsGetStringRawBuffer( out, NULL ), L"text/html" ), "got %s.\n", debugstr_hstring( out ) );
+        WindowsDeleteString( out );
+        IHttpMediaTypeWithQualityHeaderValue_Release( acc_item );
+    }
+    if (accept_vec) IVector_HttpMediaTypeWithQualityHeaderValue_Release( accept_vec );
 
     /* Add via typed ParseAdd -> visible in map */
     v = make_hstr( L"application/json" );
@@ -787,7 +796,7 @@ static void test_contents_and_messages(void)
     hr = get_factory( RuntimeClass_Windows_Web_Http_HttpStringContent, &IID_IHttpStringContentFactory, (void **)&sfac );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     hs = make_hstr( L"hello world" );
-    hr = IHttpStringContentFactory_CreateFromString( sfac, hs, (IHttpStringContent **)&sc );
+    hr = IHttpStringContentFactory_CreateFromString( sfac, hs, &sc );
     WindowsDeleteString( hs );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     IHttpStringContentFactory_Release( sfac );
@@ -821,7 +830,7 @@ static void test_contents_and_messages(void)
     buf = make_buffer( (const BYTE *)"abcdef", 6 );
     hr = get_factory( RuntimeClass_Windows_Web_Http_HttpBufferContent, &IID_IHttpBufferContentFactory, (void **)&bfac );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
-    hr = IHttpBufferContentFactory_CreateFromBufferWithOffset( bfac, buf, 2, 3, (IHttpBufferContent **)&bc );
+    hr = IHttpBufferContentFactory_CreateFromBufferWithOffset( bfac, buf, 2, 3, &bc );
     IHttpBufferContentFactory_Release( bfac );
     IBuffer_Release( buf );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
@@ -853,7 +862,7 @@ static void test_contents_and_messages(void)
         hr = get_factory( RuntimeClass_Windows_Web_Http_HttpFormUrlEncodedContent,
                           &IID_IHttpFormUrlEncodedContentFactory, (void **)&ffac );
         ok( hr == S_OK, "got hr %#lx.\n", hr );
-        hr = IHttpFormUrlEncodedContentFactory_Create( ffac, itb, (IHttpFormUrlEncodedContent **)&fc );
+        hr = IHttpFormUrlEncodedContentFactory_Create( ffac, itb, &fc );
         IHttpFormUrlEncodedContentFactory_Release( ffac );
         ok( hr == S_OK, "got hr %#lx.\n", hr );
         hr = IHttpContent_ReadAsStringAsync( fc, &sop );
@@ -1170,7 +1179,7 @@ static void test_client_network(void)
         IHttpContent *body = NULL;
         HSTRING hbody = make_hstr( L"post-payload" );
         get_factory( RuntimeClass_Windows_Web_Http_HttpStringContent, &IID_IHttpStringContentFactory, (void **)&sfac );
-        IHttpStringContentFactory_CreateFromString( sfac, hbody, (IHttpStringContent **)&body );
+        IHttpStringContentFactory_CreateFromString( sfac, hbody, &body );
         IHttpStringContentFactory_Release( sfac );
         WindowsDeleteString( hbody );
 
@@ -1204,9 +1213,14 @@ static void test_client_network(void)
             wait_op( wop, 5000 );
             IAsyncOperationWithProgress_UINT32_UINT32_Release( wop );
             IRandomAccessStream_Seek( s, 0 );
-            IRandomAccessStream_GetInputStreamAt( s, 0, &is );
+            hr = IRandomAccessStream_GetInputStreamAt( s, 0, &is );
+            /* Wine's InMemoryRandomAccessStream::GetInputStreamAt is an E_NOTIMPL stub. */
+            if (hr == E_NOTIMPL)
+                hr = IInspectable_QueryInterface( ras, &IID_IInputStream, (void **)&is );
+            ok( hr == S_OK && is != NULL, "failed to get input stream, hr %#lx.\n", hr );
             get_factory( RuntimeClass_Windows_Web_Http_HttpStreamContent, &IID_IHttpStreamContentFactory, (void **)&stfac );
-            IHttpStreamContentFactory_CreateFromInputStream( stfac, is, (IHttpStreamContent **)&body );
+            hr = IHttpStreamContentFactory_CreateFromInputStream( stfac, is, &body );
+            ok( hr == S_OK && body != NULL, "CreateFromInputStream failed, hr %#lx.\n", hr );
             IHttpStreamContentFactory_Release( stfac );
 
             swprintf( url, ARRAY_SIZE(url), L"http://127.0.0.1:%d/echo", srv.port );

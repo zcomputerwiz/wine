@@ -21,8 +21,6 @@
 #include <stdio.h>
 #include "private.h"
 
-WINE_DEFAULT_DEBUG_CHANNEL(http);
-
 /* ---- Header entry store ---- */
 
 struct header_entry
@@ -465,7 +463,9 @@ static HRESULT WINAPI hmiter_GetMany( IIterator_IKeyValuePair_HSTRING_HSTRING *i
     if (!actual) return E_POINTER;
     while (n < cap && it->index < it->count)
     {
-        IKeyValuePair_HSTRING_HSTRING_AddRef( (items[n++] = it->pairs[it->index++]) );
+        items[n] = it->pairs[it->index++];
+        IKeyValuePair_HSTRING_HSTRING_AddRef( items[n] );
+        n++;
     }
     *actual = n;
     return S_OK;
@@ -503,7 +503,11 @@ static HRESULT map_snapshot_pairs( struct header_map *map, IKeyValuePair_HSTRING
     LeaveCriticalSection( &map->cs );
     if (FAILED(hr))
     {
-        while (i) IKeyValuePair_HSTRING_HSTRING_Release( arr[--i] );
+        while (i)
+        {
+            i--;
+            IKeyValuePair_HSTRING_HSTRING_Release( arr[i] );
+        }
         free( arr );
         return hr;
     }
@@ -606,7 +610,7 @@ static const IMapView_HSTRING_HSTRINGVtbl hmv_vtbl =
     hmv_Lookup, hmv_get_Size, hmv_HasKey, hmv_Split,
 };
 
-DEFINE_IINSPECTABLE( hmvi, IIterable_IKeyValuePair_HSTRING_HSTRING, struct hmap_view, IMapView_iface )
+DEFINE_IINSPECTABLE_( hmvi, IIterable_IKeyValuePair_HSTRING_HSTRING, struct hmap_view, impl_from_IIterable_IKeyValuePair_HSTRING_HSTRING, IIterable_iface, &impl->IMapView_iface )
 static HRESULT WINAPI hmvi_First( IIterable_IKeyValuePair_HSTRING_HSTRING *iface, IIterator_IKeyValuePair_HSTRING_HSTRING **first )
 {
     struct hmap_view *mv = impl_from_IIterable_IKeyValuePair_HSTRING_HSTRING( iface );
@@ -619,7 +623,11 @@ static HRESULT WINAPI hmvi_First( IIterable_IKeyValuePair_HSTRING_HSTRING *iface
     if (mv->count)
     {
         if (!(it->pairs = malloc( mv->count * sizeof(*it->pairs) ))) { free( it ); return E_OUTOFMEMORY; }
-        for (i = 0; i < mv->count; i++) IKeyValuePair_HSTRING_HSTRING_AddRef( (it->pairs[i] = mv->pairs[i]) );
+        for (i = 0; i < mv->count; i++)
+        {
+            it->pairs[i] = mv->pairs[i];
+            IKeyValuePair_HSTRING_HSTRING_AddRef( it->pairs[i] );
+        }
         it->count = mv->count;
     }
     *first = &it->IIterator_iface;
@@ -988,7 +996,11 @@ static HRESULT hcol_load_items( struct hcol *col, IUnknown ***out_items, UINT32 
     free( raw );
     if (FAILED(hr))
     {
-        while (count) IUnknown_Release( arr[--count] );
+        while (count)
+        {
+            count--;
+            IUnknown_Release( arr[count] );
+        }
         free( arr );
         return hr;
     }
@@ -1093,7 +1105,8 @@ static HRESULT WINAPI hcit_get_Current( IInspectable *iface, IUnknown **v )
     struct hcol_iter *it = CONTAINING_RECORD( iface, struct hcol_iter, itr_iface );
     if (!v) return E_POINTER;
     if (it->index >= it->count) { *v = NULL; return E_BOUNDS; }
-    IUnknown_AddRef( (*v = it->items[it->index]) );
+    *v = it->items[it->index];
+    IUnknown_AddRef( *v );
     return S_OK;
 }
 static HRESULT WINAPI hcit_get_HasCurrent( IInspectable *iface, boolean *v )
@@ -1115,7 +1128,11 @@ static HRESULT WINAPI hcit_GetMany( IInspectable *iface, UINT32 cap, IUnknown **
     UINT32 n = 0;
     if (!actual) return E_POINTER;
     while (n < cap && it->index < it->count)
-        IUnknown_AddRef( (items[n++] = it->items[it->index++]) );
+    {
+        items[n] = it->items[it->index++];
+        IUnknown_AddRef( items[n] );
+        n++;
+    }
     *actual = n;
     return S_OK;
 }
@@ -1168,7 +1185,8 @@ static HRESULT WINAPI hcv_GetAt( IInspectable *iface, UINT32 idx, IUnknown **ite
     struct hcol_view *v = CONTAINING_RECORD( iface, struct hcol_view, view_iface );
     if (!item) return E_POINTER;
     if (idx >= v->count) { *item = NULL; return E_BOUNDS; }
-    IUnknown_AddRef( (*item = v->items[idx]) );
+    *item = v->items[idx];
+    IUnknown_AddRef( *item );
     return S_OK;
 }
 static HRESULT WINAPI hcv_get_Size( IInspectable *iface, UINT32 *s )
@@ -1187,7 +1205,12 @@ static HRESULT WINAPI hcv_GetMany( IInspectable *iface, UINT32 start, UINT32 cap
     UINT32 n = 0;
     if (!actual) return E_POINTER;
     if (start > v->count) return E_BOUNDS;
-    while (n < cap && start + n < v->count) IUnknown_AddRef( (items[n] = v->items[start + n]) ), n++;
+    while (n < cap && start + n < v->count)
+    {
+        items[n] = v->items[start + n];
+        IUnknown_AddRef( items[n] );
+        n++;
+    }
     *actual = n;
     return S_OK;
 }
@@ -1216,7 +1239,11 @@ static HRESULT WINAPI hcvi_First( IInspectable *iface, IInspectable **first )
     if (v->count)
     {
         if (!(it->items = malloc( v->count * sizeof(*it->items) ))) { free( it ); return E_OUTOFMEMORY; }
-        for (i = 0; i < v->count; i++) IUnknown_AddRef( (it->items[i] = v->items[i]) );
+        for (i = 0; i < v->count; i++)
+        {
+            it->items[i] = v->items[i];
+            IUnknown_AddRef( it->items[i] );
+        }
         it->count = v->count;
     }
     *first = &it->itr_iface;
@@ -1327,7 +1354,11 @@ static HRESULT WINAPI hcvc_GetAt( IInspectable *iface, UINT32 idx, IUnknown **it
     *item = NULL;
     if (FAILED(hr = hcol_load_items( c, &items, &count ))) return hr;
     if (idx >= count) hr = E_BOUNDS;
-    else IUnknown_AddRef( (*item = items[idx]) );
+    else
+    {
+        *item = items[idx];
+        IUnknown_AddRef( *item );
+    }
     free_item_array( items, count );
     return hr;
 }
@@ -1422,7 +1453,8 @@ static HRESULT WINAPI hcvc_InsertAt( IInspectable *iface, UINT32 idx, IUnknown *
     if (!(tmp = realloc( items, (count + 1) * sizeof(*items) ))) { free_item_array( items, count ); return E_OUTOFMEMORY; }
     items = tmp;
     if (idx < count) memmove( items + idx + 1, items + idx, (count - idx) * sizeof(*items) );
-    IUnknown_AddRef( (items[idx] = item) );
+    items[idx] = item;
+    IUnknown_AddRef( items[idx] );
     count++;
     hr = hcol_store_items( c, items, count );
     free_item_array( items, count );
@@ -1452,7 +1484,9 @@ static HRESULT WINAPI hcvc_Append( IInspectable *iface, IUnknown *item )
     if (FAILED(hr = hcol_load_items( c, &items, &count ))) return hr;
     if (!(tmp = realloc( items, (count + 1) * sizeof(*items) ))) { free_item_array( items, count ); return E_OUTOFMEMORY; }
     items = tmp;
-    IUnknown_AddRef( (items[count++] = item) );
+    items[count] = item;
+    IUnknown_AddRef( items[count] );
+    count++;
     hr = hcol_store_items( c, items, count );
     free_item_array( items, count );
     return hr;
@@ -1463,7 +1497,12 @@ static HRESULT WINAPI hcvc_RemoveAtEnd( IInspectable *iface )
     IUnknown **items = NULL; UINT32 count = 0; HRESULT hr;
     if (FAILED(hr = hcol_load_items( c, &items, &count ))) return hr;
     if (!count) hr = E_BOUNDS;
-    else { IUnknown_Release( items[--count] ); hr = hcol_store_items( c, items, count ); }
+    else
+    {
+        count--;
+        IUnknown_Release( items[count] );
+        hr = hcol_store_items( c, items, count );
+    }
     free_item_array( items, count );
     return hr;
 }
@@ -1482,7 +1521,12 @@ static HRESULT WINAPI hcvc_GetMany( IInspectable *iface, UINT32 start, UINT32 ca
     if (start > count) hr = E_BOUNDS;
     else
     {
-        while (n < cap && start + n < count) IUnknown_AddRef( (out_items[n] = items[start + n]) ), n++;
+        while (n < cap && start + n < count)
+        {
+            out_items[n] = items[start + n];
+            IUnknown_AddRef( out_items[n] );
+            n++;
+        }
         *actual = n;
     }
     free_item_array( items, count );
