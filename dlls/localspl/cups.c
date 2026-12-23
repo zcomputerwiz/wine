@@ -61,12 +61,14 @@ static void *libcups_handle;
     DO_FUNC(cupsStartDocument); \
     DO_FUNC(cupsWriteRequestData)
 #define CUPS_OPT_FUNCS \
+    DO_FUNC(cupsCancelJob2); \
     DO_FUNC(cupsGetNamedDest); \
     DO_FUNC(cupsLastErrorString)
 
 #define DO_FUNC(f) static typeof(f) *p##f
 CUPS_FUNCS;
 #undef DO_FUNC
+static ipp_status_t  (*pcupsCancelJob2)(http_t *, const char *, int, int);
 static cups_dest_t * (*pcupsGetNamedDest)(http_t *, const char *, const char *);
 static const char *  (*pcupsLastErrorString)(void);
 
@@ -93,6 +95,7 @@ typedef struct _doc_t
         {
             char *queue;
             char *doc_title;
+            int job_id;
             enum
             {
                 doc_parse_header = 0,
@@ -343,7 +346,7 @@ static BOOL cups_write_doc(doc_t *doc, const BYTE *buf, unsigned int size)
     if (doc->cups.state == doc_create_job)
     {
         const char *format;
-        int i, job_id;
+        int i;
 
         doc->cups.num_options = get_cups_default_options(doc->cups.queue,
                 doc->cups.num_options, &doc->cups.options);
@@ -357,16 +360,16 @@ static BOOL cups_write_doc(doc_t *doc, const BYTE *buf, unsigned int size)
         else if (!(format = pcupsGetOption("document-format", doc->cups.num_options, doc->cups.options)))
             format = CUPS_FORMAT_AUTO;
 
-        job_id = pcupsCreateJob(CUPS_HTTP_DEFAULT, doc->cups.queue,
+        doc->cups.job_id = pcupsCreateJob(CUPS_HTTP_DEFAULT, doc->cups.queue,
                 doc->cups.doc_title, doc->cups.num_options, doc->cups.options);
-        if (!job_id)
+        if (!doc->cups.job_id)
         {
             if (pcupsLastErrorString)
                 WARN("cupsCreateJob failed: %s\n", debugstr_a(pcupsLastErrorString()));
             return FALSE;
         }
 
-        if (pcupsStartDocument(CUPS_HTTP_DEFAULT, doc->cups.queue, job_id,
+        if (pcupsStartDocument(CUPS_HTTP_DEFAULT, doc->cups.queue, doc->cups.job_id,
                     NULL, format, TRUE) != HTTP_STATUS_CONTINUE)
         {
             if (pcupsLastErrorString)
@@ -396,20 +399,31 @@ static BOOL cups_write_doc(doc_t *doc, const BYTE *buf, unsigned int size)
 
 static BOOL cups_end_doc(doc_t *doc)
 {
+    BOOL ret = TRUE;
+
     if (doc->cups.buf_len)
     {
         if (doc->cups.state != doc_initialized)
             doc->cups.state = doc_create_job;
-        cups_write_doc(doc, NULL, 0);
+        ret = cups_write_doc(doc, NULL, 0);
     }
 
-    if (doc->cups.state == doc_initialized)
-        pcupsFinishDocument(CUPS_HTTP_DEFAULT, doc->cups.queue);
+    if (doc->cups.state == doc_initialized &&
+            pcupsFinishDocument(CUPS_HTTP_DEFAULT, doc->cups.queue) > IPP_OK_CONFLICT)
+    {
+        ERR("job %d is refused: %s\n", doc->cups.job_id,
+                pcupsLastErrorString ? debugstr_a(pcupsLastErrorString()) : "no reason");
+        ret = FALSE;
+    }
+
+    /* without its document the job would wait in the queue for good */
+    if (!ret && doc->cups.job_id && pcupsCancelJob2)
+        pcupsCancelJob2(CUPS_HTTP_DEFAULT, doc->cups.queue, doc->cups.job_id, 0);
 
     free(doc->cups.queue);
     free(doc->cups.doc_title);
     pcupsFreeOptions(doc->cups.num_options, doc->cups.options);
-    return TRUE;
+    return ret;
 }
 #endif
 
