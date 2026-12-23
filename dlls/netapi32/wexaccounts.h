@@ -40,7 +40,7 @@ NET_API_STATUS wexa_user_enum( DWORD level, DWORD filter, BYTE **bufptr, DWORD p
                                DWORD *totalentries, DWORD *resume_handle );
 NET_API_STATUS wexa_user_getinfo( const WCHAR *username, DWORD level, BYTE **bufptr );
 NET_API_STATUS wexa_user_add( DWORD level, BYTE *buf, DWORD *parm_err );
-NET_API_STATUS wexa_user_del( const WCHAR *username );
+NET_API_STATUS wexa_user_del( const WCHAR *username, BOOL remove_files );
 NET_API_STATUS wexa_user_setinfo( const WCHAR *username, DWORD level, BYTE *buf, DWORD *parm_err );
 NET_API_STATUS wexa_user_getlocalgroups( const WCHAR *username, DWORD level, DWORD flags, BYTE **bufptr,
                                          DWORD prefmaxlen, DWORD *entriesread, DWORD *totalentries );

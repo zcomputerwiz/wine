@@ -1209,7 +1209,7 @@ NET_API_STATUS WINAPI NetUserDel(LPCWSTR servername, LPCWSTR username)
         return status;
 
     if (NETAPI_IsLocalComputer(servername) && wexa_active())
-        return wexa_user_del(username);
+        return wexa_user_del(username, FALSE);
 
     if ((user = NETAPI_FindUser(username)) == NULL)
         return NERR_UserNotFound;
@@ -1222,6 +1222,30 @@ NET_API_STATUS WINAPI NetUserDel(LPCWSTR servername, LPCWSTR username)
     HeapFree(GetProcessHeap(), 0, user);
 
     return NERR_Success;
+}
+
+/************************************************************
+ *                WexNetUserDel  (NETAPI32.@)
+ *
+ * WineExplorer private call beside NetUserDel: when remove_files is nonzero,
+ * asks wex-accountsd to delete the user's home folder too.
+ */
+NET_API_STATUS WINAPI WexNetUserDel(LPCWSTR servername, LPCWSTR username, BOOL remove_files)
+{
+    NET_API_STATUS status;
+
+    TRACE("(%s, %s, %d)\n", debugstr_w(servername), debugstr_w(username), remove_files);
+
+    if (!remove_files)
+        return NetUserDel(servername, username);
+
+    if ((status = NETAPI_ValidateServername(servername)) != NERR_Success)
+        return status;
+
+    if (NETAPI_IsLocalComputer(servername) && wexa_active())
+        return wexa_user_del(username, TRUE);
+
+    return ERROR_NOT_SUPPORTED;
 }
 
 /************************************************************

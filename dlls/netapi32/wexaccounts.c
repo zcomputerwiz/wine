@@ -727,7 +727,7 @@ NET_API_STATUS wexa_user_add( DWORD level, BYTE *buf, DWORD *parm_err )
     return ret;
 }
 
-NET_API_STATUS wexa_user_del( const WCHAR *username )
+NET_API_STATUS wexa_user_del( const WCHAR *username, BOOL remove_files )
 {
     struct frame *f;
     NET_API_STATUS ret;
@@ -736,7 +736,11 @@ NET_API_STATUS wexa_user_del( const WCHAR *username )
     if (!(f = HeapAlloc( GetProcessHeap(), 0, sizeof(*f) ))) return ERROR_NOT_ENOUGH_MEMORY;
     f->len = 0;
     if (!put_wstr( f, username )) ret = NERR_UserNotFound;
-    else ret = simple_call( WEXA_DELETE_USER, f, NERR_UserNotFound, NERR_UserNotFound );
+    else
+    {
+        if (remove_files) put_u32( f, 1 );   /* only when asked for: keeping files also works with an older helper */
+        ret = simple_call( WEXA_DELETE_USER, f, NERR_UserNotFound, NERR_UserNotFound );
+    }
     HeapFree( GetProcessHeap(), 0, f );
     return ret;
 }
