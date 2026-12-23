@@ -2043,8 +2043,8 @@ static BOOL write_monitor_to_registry( struct monitor *monitor, const BYTE *edid
 
 /* The work area the shell set with SPI_SETWORKAREA, by monitor path.  It is kept apart from the monitor keys, which
  * every process entering a virtual desktop writes again from what the driver reports, and is volatile like the
- * taskbar that set it. */
-static const char shell_work_area_keyA[] = "\\Registry\\Machine\\Software\\Wine\\WorkArea";
+ * taskbar that set it.  Not below Software: a 32-bit process gets Wow6432Node there and would find none. */
+static const char shell_work_area_keyA[] = "\\Registry\\Machine\\HARDWARE\\DEVICEMAP\\WineWorkArea";
 
 static void get_shell_work_area( struct monitor *monitor, const RECT *rc_monitor )
 {
