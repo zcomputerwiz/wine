@@ -4766,6 +4766,25 @@ static BOOL get_primary_source_mode( DEVMODEW *mode )
     return ret;
 }
 
+/* whether the host's monitors are others than at the last call; the desktop window's thread only */
+static BOOL host_monitors_changed(void)
+{
+    static struct monitor_place old[16];
+    static UINT old_count;
+    struct monitor_place new[ARRAY_SIZE(old)];
+    UINT i, count, context = NtUserSetThreadDpiAwarenessContext( NTUSER_DPI_PER_MONITOR_AWARE );
+    BOOL changed;
+
+    count = get_monitor_places( new, ARRAY_SIZE(new) );
+    NtUserSetThreadDpiAwarenessContext( context );
+    changed = count != old_count;
+    for (i = 0; i < count && !changed; i++)
+        changed = strcmp( new[i].path, old[i].path ) || !EqualRect( &new[i].monitor, &old[i].monitor );
+    if (changed) memcpy( old, new, count * sizeof(*new) );
+    old_count = count;
+    return changed;
+}
+
 static void display_mode_changed( BOOL broadcast )
 {
     DEVMODEW current_mode = {.dmSize = sizeof(DEVMODEW)};
@@ -4782,8 +4801,15 @@ static void display_mode_changed( BOOL broadcast )
     }
 
     if (!broadcast)
+    {
         send_message( get_desktop_window(), WM_DISPLAYCHANGE, current_mode.dmBitsPerPel,
                       MAKELPARAM( current_mode.dmPelsWidth, current_mode.dmPelsHeight ) );
+        /* a monitor plugged, unplugged or changed by the host: all windows are told, as on Windows. Each output of the
+         * host reports for itself, so only once per change, and without waiting for programs that hang. */
+        if (is_host_monitors_desktop() && host_monitors_changed())
+            send_notify_message( HWND_BROADCAST, WM_DISPLAYCHANGE, current_mode.dmBitsPerPel,
+                                 MAKELPARAM( current_mode.dmPelsWidth, current_mode.dmPelsHeight ), FALSE );
+    }
     else
     {
         /* broadcast to all the windows as well if an application changed the display settings */
