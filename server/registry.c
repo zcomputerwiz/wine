@@ -4382,6 +4382,7 @@ static struct security_descriptor *lrpc_names_sd(void)
     size_t dacl_len = sizeof(struct acl) + 2 * sizeof(struct ace) + sys_len + admins_len;
     struct security_descriptor *sd;
     struct acl *dacl;
+    struct ace *ace;
     struct sid *sid;
 
     if (!(sd = mem_alloc( sizeof(*sd) + 2 * sys_len + dacl_len ))) return NULL;
@@ -4398,12 +4399,13 @@ static struct security_descriptor *lrpc_names_sd(void)
     dacl->size     = dacl_len;
     dacl->count    = 2;
     dacl->pad2     = 0;
-    set_ace( set_ace( ace_first( dacl ), &local_system_sid, ACCESS_ALLOWED_ACE_TYPE, 0, KEY_ALL_ACCESS ),
-             &builtin_admins_sid, ACCESS_ALLOWED_ACE_TYPE, 0, KEY_ALL_ACCESS );
+    ace = set_ace( ace_first( dacl ), &local_system_sid, ACCESS_ALLOWED_ACE_TYPE, 0, KEY_ALL_ACCESS );
+    set_ace( ace_next( ace ), &builtin_admins_sid, ACCESS_ALLOWED_ACE_TYPE, 0, KEY_ALL_ACCESS );
     return sd;
 }
 
-/* the set's key (a reference), made with its descriptor when create is set; NULL when there is none */
+/* the set's key (a reference), made with its descriptor when create is set; NULL when there is none. A key without one
+ * gets it too then: those that were made before BXSRV-33 have none any more, as theirs was damaged and not loaded */
 static struct key *lrpc_names_key( int create )
 {
     struct unicode_str path = { lrpc_names_path, sizeof(lrpc_names_path) };
@@ -4412,14 +4414,16 @@ static struct key *lrpc_names_key( int create )
 
     if (!root_key) return NULL;
     if ((key = find_subkey_by_path( root_key, lrpc_names_path, sizeof(lrpc_names_path) )))
-        return (struct key *)grab_object( key );
-    if (!create || !(key = create_key_recursive( root_key, path, current_time ))) return NULL;
-    if ((sd = lrpc_names_sd()))
     {
-        default_set_sd( &key->obj, sd, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
-                        DACL_SECURITY_INFORMATION );
-        free( sd );
+        grab_object( key );
+        if (!create || key->obj.sd) return key;
     }
+    else if (!create || !(key = create_key_recursive( root_key, path, current_time ))) return NULL;
+    if (!(sd = lrpc_names_sd()) ||
+        !default_set_sd( &key->obj, sd, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
+                         DACL_SECURITY_INFORMATION ))
+        fprintf( stderr, "session0: the remembered set of lrpc names has no descriptor of its own: the default is used\n" );
+    free( sd );
     make_dirty( key );
     return key;
 }
