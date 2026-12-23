@@ -26,6 +26,7 @@
 #define WIN32_NO_STATUS
 #include "windef.h"
 #include "winbase.h"
+#include "winternl.h"
 #include "wingdi.h"
 #include "winuser.h"
 #include "winspool.h"
@@ -423,7 +424,7 @@ static INT_PTR CALLBACK discover_page_proc(HWND dlg, UINT msg, WPARAM wparam, LP
         switch (nm->code)
         {
         case PSN_SETACTIVE:
-            PropSheet_SetWizButtons(GetParent(dlg), PSWIZB_NEXT);
+            PostMessageW(GetParent(dlg), PSM_SETWIZBUTTONS, 0, PSWIZB_NEXT);
             return TRUE;
         case PSN_WIZNEXT:
             if (!ws->use_manual_uri)
@@ -488,7 +489,7 @@ static INT_PTR CALLBACK details_page_proc(HWND dlg, UINT msg, WPARAM wparam, LPA
             SetDlgItemTextW(dlg, IDC_WIZ_LOCATION, ws->location);
             SetDlgItemTextW(dlg, IDC_WIZ_COMMENT, ws->comment);
             SendDlgItemMessageW(dlg, IDC_WIZ_URI, EM_SETREADONLY, !ws->use_manual_uri, 0);
-            PropSheet_SetWizButtons(GetParent(dlg), PSWIZB_BACK | PSWIZB_FINISH);
+            PostMessageW(GetParent(dlg), PSM_SETWIZBUTTONS, 0, PSWIZB_BACK | PSWIZB_FINISH);
             return TRUE;
         }
         case PSN_WIZFINISH:
@@ -609,7 +610,7 @@ void show_add_printer_wizard(HWND parent)
 
     memset(&psh, 0, sizeof(psh));
     psh.dwSize = sizeof(psh);
-    psh.dwFlags = PSH_PROPSHEETPAGE | PSH_WIZARD97 | PSH_NOAPPLYNOW;
+    psh.dwFlags = PSH_PROPSHEETPAGE | PSH_WIZARD97_NEW | PSH_NOAPPLYNOW;
     psh.hwndParent = parent;
     psh.hInstance = printui_instance;
     psh.pszCaption = title;

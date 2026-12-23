@@ -2063,6 +2063,8 @@ static LRESULT ShellView_OnActivate(IShellViewImpl *This, UINT uState)
     return S_OK;
 }
 
+static void refresh_settings(IShellViewImpl *This);
+
 /**********************************************************
 *  ShellView_OnSetFocus()
 *

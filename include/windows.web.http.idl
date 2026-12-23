@@ -366,6 +366,12 @@ namespace Windows.Web.Http {
         Http20 = 3,
     };
 
+    /* again after windows.foundation.idl: widl knows the signature of a specialization only in the file that declares it,
+     * and HttpProgress is part of the signatures below */
+    declare {
+        interface Windows.Foundation.IReference<UINT64>;
+    }
+
     [contract(Windows.Foundation.UniversalApiContract, 1.0)]
     struct HttpProgress
     {

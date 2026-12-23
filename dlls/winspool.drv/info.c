@@ -6104,6 +6104,8 @@ BOOL WINAPI PrinterProperties(HWND hWnd, HANDLE hPrinter)
                             hWnd, printer_prop_dlg_proc, (LPARAM)&data ) > 0;
 }
 
+static inline const DWORD *job_string_info(DWORD level);
+
 /*****************************************************************************
  *          EnumJobsA [WINSPOOL.@]
  */
