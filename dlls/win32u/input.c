@@ -2166,6 +2166,24 @@ static BOOL get_activation_notice( HWND hwnd, HWND *notice )
     return TRUE;
 }
 
+/* the thread has no active and no focus window any more, and no window is told */
+void clear_active_window(void)
+{
+    get_user_thread_info()->active_in_background = 0;
+    SERVER_START_REQ( set_focus_window )
+    {
+        req->handle = 0;
+        wine_server_call( req );
+    }
+    SERVER_END_REQ;
+    SERVER_START_REQ( set_active_window )
+    {
+        req->handle = 0;
+        wine_server_call( req );
+    }
+    SERVER_END_REQ;
+}
+
 /*******************************************************************
  *		set_active_window
  */

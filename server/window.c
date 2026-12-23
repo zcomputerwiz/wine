@@ -918,8 +918,9 @@ failed:
     return NULL;
 }
 
-/* internal reason, not used in requests: the windows of a thread are destroyed by the server */
-#define NEXT_WINDOW_THREAD_END  (~0u)
+/* internal reasons, not used in requests */
+#define NEXT_WINDOW_THREAD_END  (~0u)  /* the windows of a thread are destroyed by the server */
+#define NEXT_WINDOW_BACKGROUND  (~1u)  /* a thread that is not the foreground one destroys its active window */
 
 /* check if a window can be activated when another one goes away */
 static bool can_activate_window( const struct window *win, const struct thread *thread, unsigned int reason )
@@ -930,6 +931,7 @@ static bool can_activate_window( const struct window *win, const struct thread *
         if (win->thread == thread) return false;
         if (win->thread->process == thread->process && thread->process->is_terminating) return false;
     }
+    if (reason == NEXT_WINDOW_BACKGROUND && win->thread != thread) return false;
     return is_visible( win ) && !is_child( win ) && !is_minimized( win ) && !is_disabled( win );
 }
 
@@ -957,12 +959,13 @@ static bool is_owned_by( const struct window *win, const struct window *owner )
 
 /* find the window to activate when the active window goes away: the owner of a popup, the windows below in the z-order, then those
  * from the top. After a minimize the search starts at the top and leaves out what the window owns. The windows of the higher ranks
- * are always taken from the top, so that the taskbar comes before the desktop. The window is NULL when it is gone already. */
+ * are always taken from the top, so that the taskbar comes before the desktop. The window is NULL when it is gone already. A thread
+ * in the background gets one of its own windows only, and not a tool window: Windows 10 leaves it without an active window then. */
 static user_handle_t find_window_to_activate( struct window *active, struct window *parent, const struct thread *thread,
                                               unsigned int reason )
 {
     struct window *owner, *win;
-    unsigned int rank;
+    unsigned int rank, max_rank = reason == NEXT_WINDOW_BACKGROUND ? 0 : MAX_ACTIVATION_RANK;
 
     if (active && reason != NEXT_WINDOW_MINIMIZE)
     {
@@ -975,7 +978,7 @@ static user_handle_t find_window_to_activate( struct window *active, struct wind
             if (can_activate_window( win, thread, reason ) && !get_activation_rank( win, thread, reason )) return win->handle;
     }
 
-    for (rank = 0; rank <= MAX_ACTIVATION_RANK; rank++)
+    for (rank = 0; rank <= max_rank; rank++)
     {
         for (win = get_first_child( parent ); win; win = get_next_window( win ))
         {
@@ -2951,9 +2954,10 @@ DECL_HANDLER(set_window_placement)
 DECL_HANDLER(get_next_active_window)
 {
     struct window *top, *win = get_window( req->handle );
+    unsigned int reason = req->reason;
 
     if (!win) return;
-    if (req->reason > NEXT_WINDOW_MINIMIZE)
+    if (reason > NEXT_WINDOW_MINIMIZE)
     {
         set_error( STATUS_INVALID_PARAMETER );
         return;
@@ -2961,7 +2965,9 @@ DECL_HANDLER(get_next_active_window)
     /* a popup can be the active window inside another one after SetParent; the other one can be next then */
     for (top = win; !is_toplevel( top ); top = top->parent) ;
     if (is_desktop_window( top )) return;
-    reply->next = find_window_to_activate( win, top->parent, current, req->reason );
+    if (reason == NEXT_WINDOW_DESTROY && is_background_thread( current )) reason = NEXT_WINDOW_BACKGROUND;
+    reply->background = reason == NEXT_WINDOW_BACKGROUND;
+    reply->next = find_window_to_activate( win, top->parent, current, reason );
 }
 
 

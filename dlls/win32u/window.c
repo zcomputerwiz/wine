@@ -5022,15 +5022,21 @@ UINT win_set_flags( HWND hwnd, UINT set_mask, UINT clear_mask )
 }
 
 /* the window to activate when hwnd goes away; the server has the one rule for this, see find_window_to_activate() there */
-static HWND get_next_active_window( HWND hwnd, UINT reason )
+static HWND get_next_active_window( HWND hwnd, UINT reason, BOOL *background )
 {
     HWND next = 0;
+
+    *background = FALSE;
 
     SERVER_START_REQ( get_next_active_window )
     {
         req->handle = wine_server_user_handle( hwnd );
         req->reason = reason;
-        if (!wine_server_call( req )) next = wine_server_ptr_handle( reply->next );
+        if (!wine_server_call( req ))
+        {
+            next = wine_server_ptr_handle( reply->next );
+            *background = reply->background;
+        }
     }
     SERVER_END_REQ;
     return next;
@@ -5043,6 +5049,13 @@ static void notify_foreground_gone( HWND to )
     if (!to && !NtUserGetForegroundWindow()) notify_shell_hook( HSHELL_RUDEAPPACTIVATED, 0 );
 }
 
+/* whether another window than hwnd, the active window of this thread, is in front */
+static BOOL is_active_in_background( HWND hwnd )
+{
+    HWND fg = NtUserGetForegroundWindow();
+    return fg && fg != hwnd;
+}
+
 /*******************************************************************
  *         activate_other_window
  *
@@ -5050,18 +5063,26 @@ static void notify_foreground_gone( HWND to )
  */
 static void activate_other_window( HWND hwnd, UINT reason )
 {
-    HWND hwnd_to = get_next_active_window( hwnd, reason ), fg = NtUserGetForegroundWindow();
+    BOOL background;
+    HWND hwnd_to = get_next_active_window( hwnd, reason, &background );
 
-    TRACE( "win = %p fg = %p\n", hwnd_to, fg );
-    if (!fg || hwnd == fg)
+    /* the program in front went away meanwhile and gave the foreground to this window: another one is needed after all */
+    if (background && !hwnd_to && hwnd == NtUserGetForegroundWindow())
+        hwnd_to = get_next_active_window( hwnd, reason, &background );
+
+    TRACE( "hwnd %p, reason %u, next %p, background %d\n", hwnd, reason, hwnd_to, background );
+    if (background)  /* as the server saw it when it chose the window */
     {
-        if (set_foreground_window( hwnd_to, FALSE, FALSE ))
-        {
-            notify_foreground_gone( hwnd_to );
-            return;
-        }
+        /* one of the thread's own windows, and the foreground stays where it is. With none nothing is told: the server clears the
+         * active window with hwnd (Windows 10, minimize-probe.c, run m5) */
+        if (hwnd_to) NtUserSetActiveWindow( hwnd_to );
+        return;
     }
-    if (NtUserSetActiveWindow( hwnd_to )) NtUserSetActiveWindow( 0 );
+    if (!set_foreground_window( hwnd_to, FALSE, FALSE ))
+    {
+        /* the "!" as in wine-6.0's WINPOS_ActivateOtherWindow: no window is active when hwnd_to cannot be */
+        if (!hwnd_to || !NtUserSetActiveWindow( hwnd_to )) NtUserSetActiveWindow( 0 );
+    }
     notify_foreground_gone( hwnd_to );
 }
 
@@ -5083,11 +5104,12 @@ static BOOL is_owned_by( HWND hwnd, HWND owner )
 static void activate_after_minimize( HWND hwnd )
 {
     HWND hwnd_to, active = get_active_window(), fg = NtUserGetForegroundWindow();
+    BOOL background;
 
     if (!active || (active != hwnd && !is_owned_by( active, hwnd ))) return;
     if (fg && fg != active) return;
 
-    hwnd_to = get_next_active_window( hwnd, NEXT_WINDOW_MINIMIZE );
+    hwnd_to = get_next_active_window( hwnd, NEXT_WINDOW_MINIMIZE, &background );
     TRACE( "win = %p fg = %p\n", hwnd_to, fg );
     if (!set_foreground_window( hwnd_to, FALSE, FALSE )) NtUserSetActiveWindow( hwnd_to );
     notify_foreground_gone( hwnd_to );
@@ -5674,7 +5696,8 @@ static BOOL show_window( HWND hwnd, INT cmd )
          * asynchronously.
          */
 
-        if (hwnd == get_active_window()) activate_other_window( hwnd, NEXT_WINDOW_HIDE );
+        /* in a thread that is not the foreground one the hidden window stays the active one, as on Windows; the focus goes */
+        if (hwnd == get_active_window() && !is_active_in_background( hwnd )) activate_other_window( hwnd, NEXT_WINDOW_HIDE );
 
         /* Revert focus to parent */
         hFocus = get_focus();
@@ -6904,7 +6927,10 @@ ULONG_PTR WINAPI NtUserCallHwnd( HWND hwnd, DWORD code )
     switch (code)
     {
     case NtUserCallHwnd_ActivateOtherWindow:
-        activate_other_window( hwnd, NEXT_WINDOW_HIDE );
+        /* EndDialog of an active dialog without an owner. In a thread that is not the foreground one Windows activates no other
+         * window, unlike DestroyWindow, and sends nothing (minimize-probe.c, run m5) */
+        if (is_active_in_background( hwnd )) clear_active_window();
+        else activate_other_window( hwnd, NEXT_WINDOW_HIDE );
         return 0;
 
     case NtUserCallHwnd_SetForegroundWindowInternal:

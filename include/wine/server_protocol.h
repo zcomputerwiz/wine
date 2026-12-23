@@ -4339,7 +4339,7 @@ struct get_next_active_window_reply
 {
     struct reply_header __header;
     user_handle_t  next;
-    char __pad_12[4];
+    int            background;
 };
 #define NEXT_WINDOW_DESTROY   0
 #define NEXT_WINDOW_HIDE      1
@@ -8334,6 +8334,6 @@ union generic_reply
     struct set_owned_file_info_reply set_owned_file_info_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1023
+#define SERVER_PROTOCOL_VERSION 1024
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

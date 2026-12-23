@@ -1868,6 +1868,7 @@ C_ASSERT( offsetof(struct get_next_active_window_request, handle) == 12 );
 C_ASSERT( offsetof(struct get_next_active_window_request, reason) == 16 );
 C_ASSERT( sizeof(struct get_next_active_window_request) == 24 );
 C_ASSERT( offsetof(struct get_next_active_window_reply, next) == 8 );
+C_ASSERT( offsetof(struct get_next_active_window_reply, background) == 12 );
 C_ASSERT( sizeof(struct get_next_active_window_reply) == 16 );
 C_ASSERT( offsetof(struct set_window_pos_request, swp_flags) == 12 );
 C_ASSERT( offsetof(struct set_window_pos_request, paint_flags) == 14 );
