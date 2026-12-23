@@ -36,6 +36,12 @@ static BOOL is_visible(void)
 {
     USEROBJECTFLAGS flags;
     HWINSTA winstation;
+    DWORD session;
+
+    /* Nobody sees session 0. The window station does not tell: a service's program that never used one passes none on, and
+     * the debugger of its crash gets WinSta0, which counts as visible in every session. */
+    if (ProcessIdToSessionId( GetCurrentProcessId(), &session ) && !session)
+        return FALSE;
 
     if (!(winstation = GetProcessWindowStation()))
         return FALSE;
@@ -48,7 +54,7 @@ static BOOL is_visible(void)
 
 int msgbox_res_id(HWND hwnd, UINT textid, UINT captionid, UINT type)
 {
-    /* as display_crash_dialog: nobody can close a box on a window station that is not shown (a service) */
+    /* as display_crash_dialog: nobody can close a box that is not seen (a service) */
     if (DBG_IVAR(ShowCrashDialog) && is_visible())
     {
         WCHAR caption[256];
