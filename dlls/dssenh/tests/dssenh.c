@@ -1671,12 +1671,12 @@ static void test_duplicate_key(void)
 }
 
 /* WineExplorer (BXSRV-12): a stored key pair whose protecting key is out of reach is not an empty slot. The program's
- * usual "no key, so make one" must not write over it. Wine only: it changes the value Wine stores. */
+ * usual "no key, so make one" must not write over it: the key set does not open. Wine only: it changes the value Wine stores. */
 static void test_closed_key(void)
 {
     static const char container[] = "wex closed key", path[] = "Software\\Wine\\Crypto\\DSS\\wex closed key";
-    BYTE stored[8192], changed[8192], now[8192], pub1[1024], pub2[1024], priv[2048];
-    DWORD size, size1, size2, size_priv, type, sig, i;
+    BYTE stored[8192], changed[8192], now[8192], pub1[1024], pub2[1024];
+    DWORD size, size1, size2, type, sig, i;
     HCRYPTPROV prov;
     HCRYPTKEY hkey;
     HKEY reg;
@@ -1696,9 +1696,6 @@ static void test_closed_key(void)
     size1 = sizeof(pub1);
     ret = CryptExportKey(hkey, 0, PUBLICKEYBLOB, 0, pub1, &size1);
     ok(ret, "CryptExportKey failed, error %#lx\n", GetLastError());
-    size_priv = sizeof(priv);
-    ret = CryptExportKey(hkey, 0, PRIVATEKEYBLOB, 0, priv, &size_priv);
-    ok(ret, "CryptExportKey failed, error %#lx\n", GetLastError());
     CryptDestroyKey(hkey);
     CryptReleaseContext(prov, 0);
 
@@ -1716,26 +1713,17 @@ static void test_closed_key(void)
     changed[24] ^= 0xff;
     changed[18] = '3';  /* and a later version, which these readers must not take for no key either */
     RegSetValueExA(reg, "SignatureKeyPair", 0, REG_BINARY, changed, sig);
-    ret = CryptAcquireContextA(&prov, container, MS_DEF_DSS_PROV_A, PROV_DSS, 0);
-    ok(ret, "CryptAcquireContextA failed, error %#lx\n", GetLastError());
-    for (i = 0; i < 2; i++)  /* the refused CryptGenKey must not open the slot for a second try */
+    for (i = 0; i < 2; i++)  /* the key set does not open then, as on Windows, although its other place is empty; nor the second time */
     {
         SetLastError(0xdeadbeef);
-        ret = CryptGetUserKey(prov, AT_SIGNATURE, &hkey);
-        ok(!ret && GetLastError() == NTE_BAD_KEY_STATE, "%lu: CryptGetUserKey: %d, error %#lx\n", i, ret, GetLastError());
+        ret = CryptAcquireContextA(&prov, container, MS_DEF_DSS_PROV_A, PROV_DSS, 0);
+        ok(!ret && GetLastError() == NTE_BAD_KEY_STATE, "%lu: CryptAcquireContextA: %d, error %#lx\n", i, ret, GetLastError());
+        if (ret) CryptReleaseContext(prov, 0);
         SetLastError(0xdeadbeef);
-        ret = CryptGenKey(prov, AT_SIGNATURE, 512 << 16, &hkey);
-        ok(!ret && GetLastError() == NTE_BAD_KEY_STATE, "%lu: CryptGenKey: %d, error %#lx\n", i, ret, GetLastError());
-        if (ret) CryptDestroyKey(hkey);
-        SetLastError(0xdeadbeef);
-        ret = CryptImportKey(prov, priv, size_priv, 0, 0, &hkey);
-        ok(!ret && GetLastError() == NTE_BAD_KEY_STATE, "%lu: CryptImportKey: %d, error %#lx\n", i, ret, GetLastError());
-        if (ret) CryptDestroyKey(hkey);
+        ret = CryptAcquireContextA(&prov, container, MS_DEF_DSS_PROV_A, PROV_DSS, CRYPT_NEWKEYSET);
+        ok(!ret && GetLastError() == NTE_EXISTS, "%lu: CRYPT_NEWKEYSET: %d, error %#lx\n", i, ret, GetLastError());
+        if (ret) CryptReleaseContext(prov, 0);
     }
-    SetLastError(0xdeadbeef);
-    ret = CryptGetUserKey(prov, AT_KEYEXCHANGE, &hkey);
-    ok(!ret && GetLastError() == NTE_NO_KEY, "the empty slot: %d, error %#lx\n", ret, GetLastError());
-    CryptReleaseContext(prov, 0);
     size = sizeof(now);
     ret = !RegQueryValueExA(reg, "SignatureKeyPair", NULL, &type, now, &size);
     ok(ret && size == sig && !memcmp(now, changed, sig), "the stored key pair was changed\n");
