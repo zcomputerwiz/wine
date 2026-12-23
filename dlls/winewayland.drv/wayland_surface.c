@@ -859,10 +859,16 @@ static void wayland_surface_get_rect_in_monitor(struct wayland_surface *surface,
 {
     HMONITOR hmonitor;
     MONITORINFO mi;
+    UINT context;
+    BOOL ret;
 
     mi.cbSize = sizeof(mi);
-    if (!(hmonitor = NtUserMonitorFromRect(&surface->window.rect, 0)) ||
-        !NtUserGetMonitorInfo(hmonitor, (MONITORINFO *)&mi))
+    /* the window's rectangle is in raw pixels, the thread's own coordinates can be scaled */
+    context = NtUserSetThreadDpiAwarenessContext(NTUSER_DPI_PER_MONITOR_AWARE);
+    ret = (hmonitor = NtUserMonitorFromRect(&surface->window.rect, 0)) &&
+          NtUserGetMonitorInfo(hmonitor, (MONITORINFO *)&mi);
+    NtUserSetThreadDpiAwarenessContext(context);
+    if (!ret)
     {
         SetRectEmpty(rect);
         return;
