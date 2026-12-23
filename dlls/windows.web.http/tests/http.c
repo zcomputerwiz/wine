@@ -30,6 +30,7 @@
 #include "ws2tcpip.h"
 #include "windef.h"
 #include "winbase.h"
+#include "winhttp.h"
 
 #define COBJMACROS
 #include "initguid.h"
@@ -906,9 +907,12 @@ struct test_server
     HANDLE thread;
     HANDLE hold_event;
     HANDLE entered_hold;
+    HANDLE slow_body_event;
+    HANDLE entered_slow_body;
     volatile LONG stop;
     char last_post[256];
     char last_auth_other[256];
+    char last_cookie_other[256];
     char last_cookie[256];
 };
 
@@ -960,6 +964,7 @@ static void handle_client_socket( struct test_server *srv, SOCKET cs, BOOL is_ot
     if (is_other)
     {
         char *auth = strstr( line_end ? line_end + 2 : "", "Authorization:" );
+        char *ck = strstr( line_end ? line_end + 2 : "", "Cookie:" );
         if (!auth) auth = strstr( line_end ? line_end + 2 : "", "authorization:" );
         if (auth)
         {
@@ -970,6 +975,16 @@ static void handle_client_socket( struct test_server *srv, SOCKET cs, BOOL is_ot
             srv->last_auth_other[al] = 0;
         }
         else strcpy( srv->last_auth_other, "NONE" );
+        if (!ck) ck = strstr( line_end ? line_end + 2 : "", "cookie:" );
+        if (ck)
+        {
+            char *ce = strstr( ck, "\r\n" );
+            int cl = ce ? (int)(ce - ck) : (int)strlen( ck );
+            if (cl >= (int)sizeof(srv->last_cookie_other)) cl = sizeof(srv->last_cookie_other) - 1;
+            memcpy( srv->last_cookie_other, ck, cl );
+            srv->last_cookie_other[cl] = 0;
+        }
+        else strcpy( srv->last_cookie_other, "NONE" );
         sprintf( resp, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nother" );
         send( cs, resp, strlen( resp ), 0 );
         closesocket( cs );
@@ -1046,6 +1061,85 @@ static void handle_client_socket( struct test_server *srv, SOCKET cs, BOOL is_ot
     {
         Sleep( 150 );
         sprintf( resp, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow" );
+        send( cs, resp, strlen( resp ), 0 );
+    }
+    else if (!strcmp( path, "/cl100-cut50" ))
+    {
+        char body50[50];
+        memset( body50, 'A', sizeof(body50) );
+        sprintf( resp, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n" );
+        send( cs, resp, strlen( resp ), 0 );
+        send( cs, body50, sizeof(body50), 0 );
+    }
+    else if (!strcmp( path, "/head-cl100" ))
+    {
+        sprintf( resp, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n" );
+        send( cs, resp, strlen( resp ), 0 );
+    }
+    else if (!strcmp( path, "/chunked-cut-between" ))
+    {
+        sprintf( resp, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                       "5\r\nhello\r\n" );
+        send( cs, resp, strlen( resp ), 0 );
+    }
+    else if (!strcmp( path, "/chunked-cut-inside" ))
+    {
+        sprintf( resp, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                       "a\r\nhel" );
+        send( cs, resp, strlen( resp ), 0 );
+    }
+    else if (!strcmp( path, "/cl100-full" ))
+    {
+        char b1[40], b2[60];
+        memset( b1, 'X', sizeof(b1) );
+        memset( b2, 'Y', sizeof(b2) );
+        sprintf( resp, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n" );
+        send( cs, resp, strlen( resp ), 0 );
+        send( cs, b1, sizeof(b1), 0 );
+        send( cs, b2, sizeof(b2), 0 );
+    }
+    else if (!strcmp( path, "/cl100-cut80" ))
+    {
+        char b[80];
+        memset( b, 'Z', sizeof(b) );
+        sprintf( resp, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n" );
+        send( cs, resp, strlen( resp ), 0 );
+        send( cs, b, sizeof(b), 0 );
+    }
+    else if (!strcmp( path, "/slow-body" ))
+    {
+        sprintf( resp, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n12345" );
+        send( cs, resp, strlen( resp ), 0 );
+        SetEvent( srv->entered_slow_body );
+        WaitForSingleObject( srv->slow_body_event, 5000 );
+        send( cs, "67890", 5, 0 );
+    }
+    else if (!strcmp( path, "/second-body" ))
+    {
+        sprintf( resp, "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nsecond-body" );
+        send( cs, resp, strlen( resp ), 0 );
+    }
+    else if (!strcmp( path, "/five" ))
+    {
+        sprintf( resp, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello" );
+        send( cs, resp, strlen( resp ), 0 );
+    }
+    else if (!strcmp( path, "/win1252" ))
+    {
+        static const unsigned char body[] = { 'c', 'a', 'f', 0xe9 };
+        sprintf( resp, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=windows-1252\r\nContent-Length: 4\r\nConnection: close\r\n\r\n" );
+        send( cs, resp, strlen( resp ), 0 );
+        send( cs, (const char *)body, sizeof(body), 0 );
+    }
+    else if (!strcmp( path, "/setcookie-bad-attrs" ))
+    {
+        sprintf( resp, "HTTP/1.1 200 OK\r\n"
+                       "Set-Cookie: badtld=1; Domain=com; Path=/\r\n"
+                       "Set-Cookie: badip=1; Domain=0.1; Path=/\r\n"
+                       "Set-Cookie: badsec=1; Secure; Path=/\r\n"
+                       "Set-Cookie: badmatch=1; Domain=example.org; Path=/\r\n"
+                       "Set-Cookie: maxage=ok; Max-Age=3600; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/\r\n"
+                       "Content-Length: 2\r\nConnection: close\r\n\r\nok" );
         send( cs, resp, strlen( resp ), 0 );
     }
     else
@@ -1137,6 +1231,8 @@ static void test_client_network(void)
     listen( srv.listen_sock, 16 );
     srv.hold_event = CreateEventW( NULL, TRUE, FALSE, NULL );
     srv.entered_hold = CreateEventW( NULL, TRUE, FALSE, NULL );
+    srv.slow_body_event = CreateEventW( NULL, TRUE, FALSE, NULL );
+    srv.entered_slow_body = CreateEventW( NULL, TRUE, FALSE, NULL );
     srv.thread = CreateThread( NULL, 0, server_loop, &srv, 0, NULL );
     while (!srv.other_port) Sleep( 10 );
 
@@ -1249,22 +1345,29 @@ static void test_client_network(void)
     IAsyncOperationWithProgress_HSTRING_HttpProgress_Release( sop );
     IUriRuntimeClass_Release( uri );
 
-    /* 5. Cross-host redirect must NOT forward Authorization header */
+    /* 5. Cross-port redirect must NOT forward Authorization header.
+     * Per RFC 6265 cookies are not port-scoped, so Cookie is still sent on same-host
+     * cross-port redirects (unmeasured on Windows). */
     {
         IHttpRequestHeaderCollection *hdrs = NULL;
         IMap_HSTRING_HSTRING *map = NULL;
         HSTRING k = make_hstr( L"Authorization" ), v = make_hstr( L"Bearer secret" );
+        HSTRING ck = make_hstr( L"Cookie" ), cv = make_hstr( L"redir_c=1" );
         boolean rep = FALSE;
         IHttpClient_get_DefaultRequestHeaders( client, &hdrs );
         IHttpRequestHeaderCollection_QueryInterface( hdrs, &IID_IMap_HSTRING_HSTRING, (void **)&map );
         IMap_HSTRING_HSTRING_Insert( map, k, v, &rep );
+        IMap_HSTRING_HSTRING_Insert( map, ck, cv, &rep );
         WindowsDeleteString( k ); WindowsDeleteString( v );
+        WindowsDeleteString( ck ); WindowsDeleteString( cv );
         swprintf( url, ARRAY_SIZE(url), L"http://127.0.0.1:%d/redirect", srv.port );
         uri = make_uri( url );
         hr = IHttpClient_GetAsync( client, uri, &op );
         IUriRuntimeClass_Release( uri );
         ok( hr == S_OK && wait_op( op, 5000 ) == Completed, "redirect GET failed.\n" );
         ok( !strcmp( srv.last_auth_other, "NONE" ), "Authorization leaked on redirect: '%s'.\n", srv.last_auth_other );
+        ok( strstr( srv.last_cookie_other, "redir_c=1" ) != NULL,
+            "Cookie missing on same-host cross-port redirect: '%s'.\n", srv.last_cookie_other );
         IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
         IMap_HSTRING_HSTRING_Clear( map );
         IMap_HSTRING_HSTRING_Release( map );
@@ -1391,12 +1494,497 @@ static void test_client_network(void)
         IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
     }
 
+    /* 13. C1: Content-Length 100 with 50 bytes and close (buffer, string, stream) */
+    {
+        IAsyncOperationWithProgress_IBuffer_UINT64 *bop = NULL;
+        IAsyncOperationWithProgress_IInputStream_UINT64 *isop = NULL;
+        IAsyncOperationWithProgress_IBuffer_UINT32 *rop = NULL;
+        IInputStream *strm = NULL;
+        IBuffer *rbuf = NULL;
+
+        /* Buffer */
+        swprintf( url, ARRAY_SIZE(url), L"http://127.0.0.1:%d/cl100-cut50", srv.port );
+        uri = make_uri( url );
+        hr = IHttpClient_GetWithOptionAsync( client, uri, HttpCompletionOption_ResponseHeadersRead, &op );
+        ok( hr == S_OK && wait_op( op, 5000 ) == Completed, "cl100-cut50 headers failed.\n" );
+        IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op, &resp );
+        IHttpResponseMessage_get_Content( resp, &content );
+        hr = IHttpContent_ReadAsBufferAsync( content, &bop );
+        ok( hr == S_OK && wait_op( bop, 5000 ) == Error, "cut50 ReadAsBufferAsync should fail.\n" );
+        hr = IAsyncOperationWithProgress_IBuffer_UINT64_GetResults( bop, &rbuf );
+        ok( hr == HRESULT_FROM_WIN32( ERROR_WINHTTP_CONNECTION_ERROR ), "got hr %#lx.\n", hr );
+        IAsyncOperationWithProgress_IBuffer_UINT64_Release( bop );
+        IHttpContent_Release( content );
+        IHttpResponseMessage_Release( resp );
+        IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
+
+        /* String */
+        hr = IHttpClient_GetWithOptionAsync( client, uri, HttpCompletionOption_ResponseHeadersRead, &op );
+        ok( hr == S_OK && wait_op( op, 5000 ) == Completed, "cl100-cut50 headers failed.\n" );
+        IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op, &resp );
+        IHttpResponseMessage_get_Content( resp, &content );
+        hr = IHttpContent_ReadAsStringAsync( content, &rsop );
+        ok( hr == S_OK && wait_op( rsop, 5000 ) == Error, "cut50 ReadAsStringAsync should fail.\n" );
+        hr = IAsyncOperationWithProgress_HSTRING_UINT64_GetResults( rsop, &out );
+        ok( hr == HRESULT_FROM_WIN32( ERROR_WINHTTP_CONNECTION_ERROR ), "got hr %#lx.\n", hr );
+        IAsyncOperationWithProgress_HSTRING_UINT64_Release( rsop );
+        IHttpContent_Release( content );
+        IHttpResponseMessage_Release( resp );
+        IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
+
+        /* Stream */
+        hr = IHttpClient_GetWithOptionAsync( client, uri, HttpCompletionOption_ResponseHeadersRead, &op );
+        ok( hr == S_OK && wait_op( op, 5000 ) == Completed, "cl100-cut50 headers failed.\n" );
+        IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op, &resp );
+        IHttpResponseMessage_get_Content( resp, &content );
+        hr = IHttpContent_ReadAsInputStreamAsync( content, &isop );
+        ok( hr == S_OK && wait_op( isop, 5000 ) == Completed, "cut50 ReadAsInputStreamAsync failed.\n" );
+        IAsyncOperationWithProgress_IInputStream_UINT64_GetResults( isop, &strm );
+        IAsyncOperationWithProgress_IInputStream_UINT64_Release( isop );
+        {
+            IBufferFactory *bfac = NULL;
+            IBuffer *out_buf = NULL;
+            get_factory( RuntimeClass_Windows_Storage_Streams_Buffer, &IID_IBufferFactory, (void **)&bfac );
+            IBufferFactory_Create( bfac, 128, &rbuf );
+            IBufferFactory_Release( bfac );
+            hr = IInputStream_ReadAsync( strm, rbuf, 128, InputStreamOptions_None, &rop );
+            ok( hr == S_OK && wait_op( rop, 5000 ) == Error, "cut50 stream read should fail.\n" );
+            hr = IAsyncOperationWithProgress_IBuffer_UINT32_GetResults( rop, &out_buf );
+            ok( hr == HRESULT_FROM_WIN32( ERROR_WINHTTP_CONNECTION_ERROR ) && !out_buf, "got hr %#lx.\n", hr );
+            IAsyncOperationWithProgress_IBuffer_UINT32_Release( rop );
+            IBuffer_Release( rbuf );
+        }
+        /* Reading buffer again after error must keep the error (C4(b)). */
+        hr = IHttpContent_ReadAsBufferAsync( content, &bop );
+        ok( hr == S_OK && wait_op( bop, 5000 ) == Error, "cut50 second ReadAsBufferAsync should fail.\n" );
+        rbuf = NULL;
+        hr = IAsyncOperationWithProgress_IBuffer_UINT64_GetResults( bop, &rbuf );
+        ok( hr == HRESULT_FROM_WIN32( ERROR_WINHTTP_CONNECTION_ERROR ) && !rbuf, "got hr %#lx.\n", hr );
+        IAsyncOperationWithProgress_IBuffer_UINT64_Release( bop );
+        IInputStream_Release( strm );
+        IHttpContent_Release( content );
+        IHttpResponseMessage_Release( resp );
+        IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
+        IUriRuntimeClass_Release( uri );
+    }
+
+    /* 14. C1: HEAD with Content-Length: 100 succeeds with 0 bytes */
+    {
+        IHttpMethodStatics *mstat = NULL;
+        IHttpMethod *head_m = NULL;
+        IHttpRequestMessageFactory *rfac = NULL;
+        IHttpRequestMessage *req = NULL;
+        IAsyncOperationWithProgress_IBuffer_UINT64 *bop = NULL;
+        IBuffer *rbuf = NULL;
+        UINT32 blen = 99;
+
+        swprintf( url, ARRAY_SIZE(url), L"http://127.0.0.1:%d/head-cl100", srv.port );
+        uri = make_uri( url );
+        get_factory( RuntimeClass_Windows_Web_Http_HttpMethod, &IID_IHttpMethodStatics, (void **)&mstat );
+        IHttpMethodStatics_get_Head( mstat, &head_m );
+        IHttpMethodStatics_Release( mstat );
+        get_factory( RuntimeClass_Windows_Web_Http_HttpRequestMessage, &IID_IHttpRequestMessageFactory, (void **)&rfac );
+        IHttpRequestMessageFactory_Create( rfac, head_m, uri, &req );
+        IHttpRequestMessageFactory_Release( rfac );
+        IHttpMethod_Release( head_m );
+        IUriRuntimeClass_Release( uri );
+        hr = IHttpClient_SendRequestAsync( client, req, &op );
+        ok( hr == S_OK && wait_op( op, 5000 ) == Completed, "HEAD failed.\n" );
+        IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op, &resp );
+        IHttpResponseMessage_get_Content( resp, &content );
+        hr = IHttpContent_ReadAsBufferAsync( content, &bop );
+        ok( hr == S_OK && wait_op( bop, 5000 ) == Completed, "HEAD ReadAsBufferAsync failed.\n" );
+        IAsyncOperationWithProgress_IBuffer_UINT64_GetResults( bop, &rbuf );
+        if (rbuf) { IBuffer_get_Length( rbuf, &blen ); IBuffer_Release( rbuf ); }
+        ok( blen == 0, "HEAD got %u bytes.\n", blen );
+        IAsyncOperationWithProgress_IBuffer_UINT64_Release( bop );
+        IHttpContent_Release( content );
+        IHttpResponseMessage_Release( resp );
+        IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
+        IHttpRequestMessage_Release( req );
+    }
+
+    /* 15. C2: chunked cut between and inside chunks */
+    {
+        swprintf( url, ARRAY_SIZE(url), L"http://127.0.0.1:%d/chunked-cut-between", srv.port );
+        uri = make_uri( url );
+        hr = IHttpClient_GetStringAsync( client, uri, &sop );
+        IUriRuntimeClass_Release( uri );
+        ok( hr == S_OK && wait_op( sop, 5000 ) == Error, "chunked cut between should fail.\n" );
+        hr = IAsyncOperationWithProgress_HSTRING_HttpProgress_GetResults( sop, &out );
+        ok( hr == HRESULT_FROM_WIN32( ERROR_WINHTTP_CONNECTION_ERROR ), "got hr %#lx.\n", hr );
+        IAsyncOperationWithProgress_HSTRING_HttpProgress_Release( sop );
+
+        swprintf( url, ARRAY_SIZE(url), L"http://127.0.0.1:%d/chunked-cut-inside", srv.port );
+        uri = make_uri( url );
+        hr = IHttpClient_GetStringAsync( client, uri, &sop );
+        IUriRuntimeClass_Release( uri );
+        ok( hr == S_OK && wait_op( sop, 5000 ) == Error, "chunked cut inside should fail.\n" );
+        hr = IAsyncOperationWithProgress_HSTRING_HttpProgress_GetResults( sop, &out );
+        ok( hr == HRESULT_FROM_WIN32( ERROR_WINHTTP_CONNECTION_ERROR ), "got hr %#lx.\n", hr );
+        IAsyncOperationWithProgress_HSTRING_HttpProgress_Release( sop );
+    }
+
+    /* 16. C3: Close() during a slow body while a second request starts */
+    {
+        IClosable *cl = NULL;
+        IAsyncOperationWithProgress_HSTRING_UINT64 *rsop1 = NULL;
+        IHttpResponseMessage *resp2 = NULL;
+        IHttpContent *content2 = NULL;
+        IAsyncOperationWithProgress_HSTRING_UINT64 *rsop2 = NULL;
+        HSTRING out2 = NULL;
+
+        ResetEvent( srv.entered_slow_body );
+        ResetEvent( srv.slow_body_event );
+        swprintf( url, ARRAY_SIZE(url), L"http://127.0.0.1:%d/slow-body", srv.port );
+        uri = make_uri( url );
+        hr = IHttpClient_GetWithOptionAsync( client, uri, HttpCompletionOption_ResponseHeadersRead, &op );
+        IUriRuntimeClass_Release( uri );
+        ok( hr == S_OK && wait_op( op, 5000 ) == Completed, "slow-body headers failed.\n" );
+        IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op, &resp );
+        IHttpResponseMessage_get_Content( resp, &content );
+        hr = IHttpContent_ReadAsStringAsync( content, &rsop1 );
+        ok( hr == S_OK, "slow-body ReadAsStringAsync failed %#lx.\n", hr );
+        ok( WaitForSingleObject( srv.entered_slow_body, 3000 ) == WAIT_OBJECT_0, "server did not reach /slow-body.\n" );
+
+        IHttpContent_QueryInterface( content, &IID_IClosable, (void **)&cl );
+        IClosable_Close( cl );
+        IClosable_Release( cl );
+
+        swprintf( url, ARRAY_SIZE(url), L"http://127.0.0.1:%d/second-body", srv.port );
+        uri = make_uri( url );
+        hr = IHttpClient_GetAsync( client, uri, &op2 );
+        IUriRuntimeClass_Release( uri );
+        ok( hr == S_OK && wait_op( op2, 5000 ) == Completed, "second-body GET failed.\n" );
+        IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op2, &resp2 );
+        IHttpResponseMessage_get_Content( resp2, &content2 );
+        hr = IHttpContent_ReadAsStringAsync( content2, &rsop2 );
+        ok( hr == S_OK && wait_op( rsop2, 5000 ) == Completed, "second-body read failed.\n" );
+        IAsyncOperationWithProgress_HSTRING_UINT64_GetResults( rsop2, &out2 );
+        ok( !wcscmp( WindowsGetStringRawBuffer( out2, NULL ), L"second-body" ),
+            "second body corrupted: %s.\n", debugstr_hstring( out2 ) );
+        WindowsDeleteString( out2 );
+        IAsyncOperationWithProgress_HSTRING_UINT64_Release( rsop2 );
+        IHttpContent_Release( content2 );
+        IHttpResponseMessage_Release( resp2 );
+        IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op2 );
+
+        SetEvent( srv.slow_body_event );
+        {
+            AsyncStatus st = wait_op( rsop1, 5000 );
+            ok( st == Error || st == Completed, "unexpected slow-body status %d.\n", st );
+            if (st == Completed)
+            {
+                out = NULL;
+                hr = IAsyncOperationWithProgress_HSTRING_UINT64_GetResults( rsop1, &out );
+                ok( hr == S_OK && !wcsstr( WindowsGetStringRawBuffer( out, NULL ), L"second" ),
+                    "slow body got second request data: %s.\n", debugstr_hstring( out ) );
+                WindowsDeleteString( out );
+            }
+        }
+        IAsyncOperationWithProgress_HSTRING_UINT64_Release( rsop1 );
+        IHttpContent_Release( content );
+        IHttpResponseMessage_Release( resp );
+        IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
+    }
+
+    /* 17. C4(a): two concurrent reads on the same content */
+    {
+        IAsyncOperationWithProgress_IBuffer_UINT64 *bop = NULL;
+        IBuffer *rbuf = NULL;
+        UINT32 blen = 0;
+
+        ResetEvent( srv.entered_slow_body );
+        ResetEvent( srv.slow_body_event );
+        swprintf( url, ARRAY_SIZE(url), L"http://127.0.0.1:%d/slow-body", srv.port );
+        uri = make_uri( url );
+        hr = IHttpClient_GetWithOptionAsync( client, uri, HttpCompletionOption_ResponseHeadersRead, &op );
+        IUriRuntimeClass_Release( uri );
+        ok( hr == S_OK && wait_op( op, 5000 ) == Completed, "concurrent read headers failed.\n" );
+        IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op, &resp );
+        IHttpResponseMessage_get_Content( resp, &content );
+        hr = IHttpContent_ReadAsBufferAsync( content, &bop );
+        ok( hr == S_OK, "ReadAsBufferAsync failed %#lx.\n", hr );
+        hr = IHttpContent_ReadAsStringAsync( content, &rsop );
+        ok( hr == S_OK, "ReadAsStringAsync failed %#lx.\n", hr );
+        WaitForSingleObject( srv.entered_slow_body, 3000 );
+        SetEvent( srv.slow_body_event );
+        ok( wait_op( bop, 5000 ) == Completed, "concurrent buffer read failed.\n" );
+        ok( wait_op( rsop, 5000 ) == Completed, "concurrent string read failed.\n" );
+        IAsyncOperationWithProgress_IBuffer_UINT64_GetResults( bop, &rbuf );
+        if (rbuf) { IBuffer_get_Length( rbuf, &blen ); IBuffer_Release( rbuf ); }
+        IAsyncOperationWithProgress_HSTRING_UINT64_GetResults( rsop, &out );
+        ok( blen == 10, "concurrent buffer got %u bytes.\n", blen );
+        ok( !wcscmp( WindowsGetStringRawBuffer( out, NULL ), L"1234567890" ),
+            "concurrent string got %s.\n", debugstr_hstring( out ) );
+        WindowsDeleteString( out );
+        IAsyncOperationWithProgress_IBuffer_UINT64_Release( bop );
+        IAsyncOperationWithProgress_HSTRING_UINT64_Release( rsop );
+        IHttpContent_Release( content );
+        IHttpResponseMessage_Release( resp );
+        IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
+    }
+
+    /* 18. C4(b): read again after a cancel keeps the cancel error */
+    {
+        IAsyncOperationWithProgress_IBuffer_UINT64 *bop = NULL;
+        IAsyncInfo *cinfo = NULL;
+
+        ResetEvent( srv.entered_slow_body );
+        ResetEvent( srv.slow_body_event );
+        swprintf( url, ARRAY_SIZE(url), L"http://127.0.0.1:%d/slow-body", srv.port );
+        uri = make_uri( url );
+        hr = IHttpClient_GetWithOptionAsync( client, uri, HttpCompletionOption_ResponseHeadersRead, &op );
+        IUriRuntimeClass_Release( uri );
+        ok( hr == S_OK && wait_op( op, 5000 ) == Completed, "cancel-reread headers failed.\n" );
+        IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op, &resp );
+        IHttpResponseMessage_get_Content( resp, &content );
+        hr = IHttpContent_ReadAsBufferAsync( content, &bop );
+        ok( hr == S_OK, "ReadAsBufferAsync failed %#lx.\n", hr );
+        ok( WaitForSingleObject( srv.entered_slow_body, 3000 ) == WAIT_OBJECT_0, "server did not reach /slow-body.\n" );
+        IAsyncOperationWithProgress_IBuffer_UINT64_QueryInterface( bop, &IID_IAsyncInfo, (void **)&cinfo );
+        IAsyncInfo_Cancel( cinfo );
+        IAsyncInfo_Release( cinfo );
+        ok( wait_op( bop, 5000 ) == Canceled, "expected Canceled.\n" );
+        IAsyncOperationWithProgress_IBuffer_UINT64_Release( bop );
+        SetEvent( srv.slow_body_event );
+        Sleep( 100 );
+
+        hr = IHttpContent_ReadAsStringAsync( content, &rsop );
+        ok( hr == S_OK && wait_op( rsop, 5000 ) == Error, "read after cancel should fail.\n" );
+        hr = IAsyncOperationWithProgress_HSTRING_UINT64_GetResults( rsop, &out );
+        ok( hr == HRESULT_FROM_WIN32( ERROR_CANCELLED ), "got hr %#lx.\n", hr );
+        IAsyncOperationWithProgress_HSTRING_UINT64_Release( rsop );
+        IHttpContent_Release( content );
+        IHttpResponseMessage_Release( resp );
+        IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
+    }
+
+    /* 19. C4(c): ResponseHeadersRead stream unread / fully read (Windows 11 (26300)) */
+    {
+        IAsyncOperationWithProgress_IInputStream_UINT64 *isop = NULL;
+        IAsyncOperationWithProgress_IBuffer_UINT64 *bop = NULL;
+        IAsyncOperationWithProgress_IBuffer_UINT32 *rop = NULL;
+        IInputStream *strm = NULL, *strm2 = NULL;
+        IBuffer *rbuf = NULL, *wbuf = NULL;
+        IBufferFactory *bfac = NULL;
+        UINT32 blen = 0;
+
+        get_factory( RuntimeClass_Windows_Storage_Streams_Buffer, &IID_IBufferFactory, (void **)&bfac );
+        swprintf( url, ARRAY_SIZE(url), L"http://127.0.0.1:%d/five", srv.port );
+        uri = make_uri( url );
+
+        /* Unread stream: buffer (x2), string, new stream all give 5 bytes. */
+        hr = IHttpClient_GetWithOptionAsync( client, uri, HttpCompletionOption_ResponseHeadersRead, &op );
+        ok( hr == S_OK && wait_op( op, 5000 ) == Completed, "five unread headers failed.\n" );
+        IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op, &resp );
+        IHttpResponseMessage_get_Content( resp, &content );
+        hr = IHttpContent_ReadAsInputStreamAsync( content, &isop );
+        ok( hr == S_OK && wait_op( isop, 5000 ) == Completed, "stream get failed.\n" );
+        IAsyncOperationWithProgress_IInputStream_UINT64_GetResults( isop, &strm );
+        IAsyncOperationWithProgress_IInputStream_UINT64_Release( isop );
+        IInputStream_Release( strm );
+
+        hr = IHttpContent_ReadAsBufferAsync( content, &bop );
+        ok( hr == S_OK && wait_op( bop, 5000 ) == Completed, "unread buffer 1 failed.\n" );
+        IAsyncOperationWithProgress_IBuffer_UINT64_GetResults( bop, &rbuf );
+        blen = 0; IBuffer_get_Length( rbuf, &blen ); IBuffer_Release( rbuf );
+        ok( blen == 5, "Windows 11 (26300): expected 5, got %u.\n", blen );
+        IAsyncOperationWithProgress_IBuffer_UINT64_Release( bop );
+
+        hr = IHttpContent_ReadAsBufferAsync( content, &bop );
+        ok( hr == S_OK && wait_op( bop, 5000 ) == Completed, "unread buffer 2 failed.\n" );
+        IAsyncOperationWithProgress_IBuffer_UINT64_GetResults( bop, &rbuf );
+        blen = 0; IBuffer_get_Length( rbuf, &blen ); IBuffer_Release( rbuf );
+        ok( blen == 5, "Windows 11 (26300): expected 5, got %u.\n", blen );
+        IAsyncOperationWithProgress_IBuffer_UINT64_Release( bop );
+
+        hr = IHttpContent_ReadAsStringAsync( content, &rsop );
+        ok( hr == S_OK && wait_op( rsop, 5000 ) == Completed, "unread string failed.\n" );
+        IAsyncOperationWithProgress_HSTRING_UINT64_GetResults( rsop, &out );
+        ok( !wcscmp( WindowsGetStringRawBuffer( out, NULL ), L"hello" ), "got %s.\n", debugstr_hstring( out ) );
+        WindowsDeleteString( out );
+        IAsyncOperationWithProgress_HSTRING_UINT64_Release( rsop );
+        IHttpContent_Release( content );
+        IHttpResponseMessage_Release( resp );
+        IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
+
+        /* Fully read stream: buffer, string, new stream give 0 bytes with S_OK. */
+        hr = IHttpClient_GetWithOptionAsync( client, uri, HttpCompletionOption_ResponseHeadersRead, &op );
+        ok( hr == S_OK && wait_op( op, 5000 ) == Completed, "five read headers failed.\n" );
+        IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op, &resp );
+        IHttpResponseMessage_get_Content( resp, &content );
+        hr = IHttpContent_ReadAsInputStreamAsync( content, &isop );
+        ok( hr == S_OK && wait_op( isop, 5000 ) == Completed, "stream get failed.\n" );
+        IAsyncOperationWithProgress_IInputStream_UINT64_GetResults( isop, &strm );
+        IAsyncOperationWithProgress_IInputStream_UINT64_Release( isop );
+        IBufferFactory_Create( bfac, 64, &wbuf );
+        hr = IInputStream_ReadAsync( strm, wbuf, 64, InputStreamOptions_None, &rop );
+        ok( hr == S_OK && wait_op( rop, 5000 ) == Completed, "stream read failed.\n" );
+        IAsyncOperationWithProgress_IBuffer_UINT32_GetResults( rop, &rbuf );
+        blen = 0; IBuffer_get_Length( rbuf, &blen ); IBuffer_Release( rbuf );
+        ok( blen == 5, "stream got %u bytes.\n", blen );
+        IAsyncOperationWithProgress_IBuffer_UINT32_Release( rop );
+        IBuffer_Release( wbuf );
+        IInputStream_Release( strm );
+
+        hr = IHttpContent_ReadAsBufferAsync( content, &bop );
+        ok( hr == S_OK && wait_op( bop, 5000 ) == Completed, "after-EOF buffer failed.\n" );
+        IAsyncOperationWithProgress_IBuffer_UINT64_GetResults( bop, &rbuf );
+        blen = 99; IBuffer_get_Length( rbuf, &blen ); IBuffer_Release( rbuf );
+        ok( blen == 0, "Windows 11 (26300): expected 0, got %u.\n", blen );
+        IAsyncOperationWithProgress_IBuffer_UINT64_Release( bop );
+
+        hr = IHttpContent_ReadAsStringAsync( content, &rsop );
+        ok( hr == S_OK && wait_op( rsop, 5000 ) == Completed, "after-EOF string failed.\n" );
+        IAsyncOperationWithProgress_HSTRING_UINT64_GetResults( rsop, &out );
+        ok( !wcscmp( WindowsGetStringRawBuffer( out, NULL ), L"" ), "got %s.\n", debugstr_hstring( out ) );
+        WindowsDeleteString( out );
+        IAsyncOperationWithProgress_HSTRING_UINT64_Release( rsop );
+
+        hr = IHttpContent_ReadAsInputStreamAsync( content, &isop );
+        ok( hr == S_OK && wait_op( isop, 5000 ) == Completed, "after-EOF new stream failed.\n" );
+        IAsyncOperationWithProgress_IInputStream_UINT64_GetResults( isop, &strm2 );
+        IAsyncOperationWithProgress_IInputStream_UINT64_Release( isop );
+        IBufferFactory_Create( bfac, 64, &wbuf );
+        hr = IInputStream_ReadAsync( strm2, wbuf, 64, InputStreamOptions_None, &rop );
+        ok( hr == S_OK && wait_op( rop, 5000 ) == Completed, "after-EOF new stream read failed.\n" );
+        IAsyncOperationWithProgress_IBuffer_UINT32_GetResults( rop, &rbuf );
+        blen = 99; IBuffer_get_Length( rbuf, &blen ); IBuffer_Release( rbuf );
+        ok( blen == 0, "Windows 11 (26300): expected 0, got %u.\n", blen );
+        IAsyncOperationWithProgress_IBuffer_UINT32_Release( rop );
+        IBuffer_Release( wbuf );
+        IInputStream_Release( strm2 );
+
+        IHttpContent_Release( content );
+        IHttpResponseMessage_Release( resp );
+        IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
+        IUriRuntimeClass_Release( uri );
+        IBufferFactory_Release( bfac );
+    }
+
+    /* 20. C1 + C4(c) partial stream: 40 bytes read by stream, then ReadAsBuffer gives 60;
+     * same with server closing at 80 fails with ERROR_WINHTTP_CONNECTION_ERROR. */
+    {
+        IAsyncOperationWithProgress_IInputStream_UINT64 *isop = NULL;
+        IAsyncOperationWithProgress_IBuffer_UINT64 *bop = NULL;
+        IAsyncOperationWithProgress_IBuffer_UINT32 *rop = NULL;
+        IInputStream *strm = NULL;
+        IBuffer *wbuf = NULL, *rbuf = NULL;
+        IBufferFactory *bfac = NULL;
+        UINT32 blen = 0;
+
+        get_factory( RuntimeClass_Windows_Storage_Streams_Buffer, &IID_IBufferFactory, (void **)&bfac );
+
+        swprintf( url, ARRAY_SIZE(url), L"http://127.0.0.1:%d/cl100-full", srv.port );
+        uri = make_uri( url );
+        hr = IHttpClient_GetWithOptionAsync( client, uri, HttpCompletionOption_ResponseHeadersRead, &op );
+        IUriRuntimeClass_Release( uri );
+        ok( hr == S_OK && wait_op( op, 5000 ) == Completed, "cl100-full headers failed.\n" );
+        IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op, &resp );
+        IHttpResponseMessage_get_Content( resp, &content );
+        hr = IHttpContent_ReadAsInputStreamAsync( content, &isop );
+        ok( hr == S_OK && wait_op( isop, 5000 ) == Completed, "stream get failed.\n" );
+        IAsyncOperationWithProgress_IInputStream_UINT64_GetResults( isop, &strm );
+        IAsyncOperationWithProgress_IInputStream_UINT64_Release( isop );
+        IBufferFactory_Create( bfac, 40, &wbuf );
+        hr = IInputStream_ReadAsync( strm, wbuf, 40, InputStreamOptions_None, &rop );
+        ok( hr == S_OK && wait_op( rop, 5000 ) == Completed, "partial read failed.\n" );
+        IAsyncOperationWithProgress_IBuffer_UINT32_GetResults( rop, &rbuf );
+        blen = 0; IBuffer_get_Length( rbuf, &blen ); IBuffer_Release( rbuf );
+        ok( blen == 40, "expected 40, got %u.\n", blen );
+        IAsyncOperationWithProgress_IBuffer_UINT32_Release( rop );
+        IBuffer_Release( wbuf );
+        IInputStream_Release( strm );
+
+        hr = IHttpContent_ReadAsBufferAsync( content, &bop );
+        ok( hr == S_OK && wait_op( bop, 5000 ) == Completed, "rest buffer failed.\n" );
+        IAsyncOperationWithProgress_IBuffer_UINT64_GetResults( bop, &rbuf );
+        blen = 0; IBuffer_get_Length( rbuf, &blen ); IBuffer_Release( rbuf );
+        ok( blen == 60, "expected 60, got %u.\n", blen );
+        IAsyncOperationWithProgress_IBuffer_UINT64_Release( bop );
+        IHttpContent_Release( content );
+        IHttpResponseMessage_Release( resp );
+        IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
+
+        swprintf( url, ARRAY_SIZE(url), L"http://127.0.0.1:%d/cl100-cut80", srv.port );
+        uri = make_uri( url );
+        hr = IHttpClient_GetWithOptionAsync( client, uri, HttpCompletionOption_ResponseHeadersRead, &op );
+        IUriRuntimeClass_Release( uri );
+        ok( hr == S_OK && wait_op( op, 5000 ) == Completed, "cl100-cut80 headers failed.\n" );
+        IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op, &resp );
+        IHttpResponseMessage_get_Content( resp, &content );
+        hr = IHttpContent_ReadAsInputStreamAsync( content, &isop );
+        ok( hr == S_OK && wait_op( isop, 5000 ) == Completed, "stream get failed.\n" );
+        IAsyncOperationWithProgress_IInputStream_UINT64_GetResults( isop, &strm );
+        IAsyncOperationWithProgress_IInputStream_UINT64_Release( isop );
+        IBufferFactory_Create( bfac, 40, &wbuf );
+        hr = IInputStream_ReadAsync( strm, wbuf, 40, InputStreamOptions_None, &rop );
+        ok( hr == S_OK && wait_op( rop, 5000 ) == Completed, "partial read failed.\n" );
+        IAsyncOperationWithProgress_IBuffer_UINT32_GetResults( rop, &rbuf );
+        blen = 0; IBuffer_get_Length( rbuf, &blen ); IBuffer_Release( rbuf );
+        ok( blen == 40, "expected 40, got %u.\n", blen );
+        IAsyncOperationWithProgress_IBuffer_UINT32_Release( rop );
+        IBuffer_Release( wbuf );
+        IInputStream_Release( strm );
+
+        hr = IHttpContent_ReadAsBufferAsync( content, &bop );
+        ok( hr == S_OK && wait_op( bop, 5000 ) == Error, "cut80 rest buffer should fail.\n" );
+        hr = IAsyncOperationWithProgress_IBuffer_UINT64_GetResults( bop, &rbuf );
+        ok( hr == HRESULT_FROM_WIN32( ERROR_WINHTTP_CONNECTION_ERROR ), "got hr %#lx.\n", hr );
+        IAsyncOperationWithProgress_IBuffer_UINT64_Release( bop );
+        IHttpContent_Release( content );
+        IHttpResponseMessage_Release( resp );
+        IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
+
+        IBufferFactory_Release( bfac );
+    }
+
+    /* 21. S1 + S2: Domain=com, IP suffix, Secure over HTTP, Max-Age over Expires */
+    {
+        swprintf( url, ARRAY_SIZE(url), L"http://127.0.0.1:%d/setcookie-bad-attrs", srv.port );
+        uri = make_uri( url );
+        hr = IHttpClient_GetStringAsync( client, uri, &sop );
+        IUriRuntimeClass_Release( uri );
+        ok( hr == S_OK && wait_op( sop, 5000 ) == Completed, "setcookie-bad-attrs failed.\n" );
+        IAsyncOperationWithProgress_HSTRING_HttpProgress_Release( sop );
+
+        swprintf( url, ARRAY_SIZE(url), L"http://127.0.0.1:%d/checkcookie", srv.port );
+        uri = make_uri( url );
+        hr = IHttpClient_GetStringAsync( client, uri, &sop );
+        IUriRuntimeClass_Release( uri );
+        ok( hr == S_OK && wait_op( sop, 5000 ) == Completed, "checkcookie failed.\n" );
+        ok( !strstr( srv.last_cookie, "badtld=" ), "Domain=com was accepted: '%s'.\n", srv.last_cookie );
+        ok( !strstr( srv.last_cookie, "badip=" ), "IP suffix cookie was accepted: '%s'.\n", srv.last_cookie );
+        ok( !strstr( srv.last_cookie, "badsec=" ), "Secure cookie from HTTP was accepted: '%s'.\n", srv.last_cookie );
+        ok( !strstr( srv.last_cookie, "badmatch=" ), "Mismatched Domain cookie was kept: '%s'.\n", srv.last_cookie );
+        ok( strstr( srv.last_cookie, "maxage=ok" ) != NULL, "Max-Age should win over Expires: '%s'.\n", srv.last_cookie );
+        IAsyncOperationWithProgress_HSTRING_HttpProgress_Release( sop );
+    }
+
+    /* 22. S5: windows-1252 charset decoding */
+    {
+        static const WCHAR expected[] = { 'c', 'a', 'f', 0x00e9, 0 };
+        swprintf( url, ARRAY_SIZE(url), L"http://127.0.0.1:%d/win1252", srv.port );
+        uri = make_uri( url );
+        hr = IHttpClient_GetStringAsync( client, uri, &sop );
+        IUriRuntimeClass_Release( uri );
+        ok( hr == S_OK && wait_op( sop, 5000 ) == Completed, "win1252 GET failed.\n" );
+        hr = IAsyncOperationWithProgress_HSTRING_HttpProgress_GetResults( sop, &out );
+        ok( hr == S_OK && !wcscmp( WindowsGetStringRawBuffer( out, NULL ), expected ),
+            "got %s.\n", debugstr_hstring( out ) );
+        WindowsDeleteString( out );
+        IAsyncOperationWithProgress_HSTRING_HttpProgress_Release( sop );
+    }
+
     IHttpClient_Release( client );
     srv.stop = 1;
     WaitForSingleObject( srv.thread, 3000 );
     CloseHandle( srv.thread );
     CloseHandle( srv.hold_event );
     CloseHandle( srv.entered_hold );
+    CloseHandle( srv.slow_body_event );
+    CloseHandle( srv.entered_slow_body );
     closesocket( srv.listen_sock );
 }
 
@@ -1489,6 +2077,156 @@ static void test_store_default_headers_referer(void)
     IHttpClient_Release( client );
 }
 
+struct dummy_cert_val_handler
+{
+    ITypedEventHandler_HttpBaseProtocolFilter_HttpServerCustomValidationRequestedEventArgs iface;
+    LONG ref;
+    LONG calls;
+};
+
+static HRESULT WINAPI dcv_QI(
+        ITypedEventHandler_HttpBaseProtocolFilter_HttpServerCustomValidationRequestedEventArgs *i,
+        REFIID iid, void **out )
+{
+    *out = NULL;
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
+        IsEqualGUID( iid, &IID_ITypedEventHandler_HttpBaseProtocolFilter_HttpServerCustomValidationRequestedEventArgs ))
+    {
+        ITypedEventHandler_HttpBaseProtocolFilter_HttpServerCustomValidationRequestedEventArgs_AddRef( (*out = i) );
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI dcv_AddRef(
+        ITypedEventHandler_HttpBaseProtocolFilter_HttpServerCustomValidationRequestedEventArgs *i )
+{ return InterlockedIncrement( &CONTAINING_RECORD( i, struct dummy_cert_val_handler, iface )->ref ); }
+static ULONG WINAPI dcv_Release(
+        ITypedEventHandler_HttpBaseProtocolFilter_HttpServerCustomValidationRequestedEventArgs *i )
+{
+    struct dummy_cert_val_handler *h = CONTAINING_RECORD( i, struct dummy_cert_val_handler, iface );
+    ULONG r = InterlockedDecrement( &h->ref );
+    if (!r) free( h );
+    return r;
+}
+static HRESULT WINAPI dcv_Invoke(
+        ITypedEventHandler_HttpBaseProtocolFilter_HttpServerCustomValidationRequestedEventArgs *i,
+        IHttpBaseProtocolFilter *sender, IHttpServerCustomValidationRequestedEventArgs *args )
+{
+    InterlockedIncrement( &CONTAINING_RECORD( i, struct dummy_cert_val_handler, iface )->calls );
+    return S_OK;
+}
+static const ITypedEventHandler_HttpBaseProtocolFilter_HttpServerCustomValidationRequestedEventArgsVtbl dcv_vtbl =
+{ dcv_QI, dcv_AddRef, dcv_Release, dcv_Invoke };
+
+static void test_ignorable_cert_errors_and_validation_event(void)
+{
+    static const struct
+    {
+        ChainValidationResult val;
+        BOOL accepted;
+    } cases[] =
+    {
+        /* Measured on Windows 11 (26300) for Append */
+        { ChainValidationResult_Success,                           FALSE },
+        { ChainValidationResult_Untrusted,                         TRUE  },
+        { ChainValidationResult_Revoked,                           FALSE },
+        { ChainValidationResult_Expired,                           TRUE  },
+        { ChainValidationResult_IncompleteChain,                   TRUE  },
+        { ChainValidationResult_InvalidSignature,                  FALSE },
+        { ChainValidationResult_WrongUsage,                        TRUE  },
+        { ChainValidationResult_InvalidName,                       TRUE  },
+        { ChainValidationResult_InvalidCertificateAuthorityPolicy, FALSE },
+        { ChainValidationResult_BasicConstraintsError,             FALSE },
+        { ChainValidationResult_UnknownCriticalExtension,          FALSE },
+        { ChainValidationResult_RevocationInformationMissing,      TRUE  },
+        { ChainValidationResult_RevocationFailure,                 TRUE  },
+        { ChainValidationResult_OtherErrors,                       FALSE },
+    };
+    IInspectable *inst;
+    IHttpBaseProtocolFilter *filter = NULL;
+    IHttpBaseProtocolFilter4 *filter4 = NULL;
+    IVector_ChainValidationResult *vec = NULL;
+    EventRegistrationToken tok1 = {0}, tok2 = {0};
+    UINT32 i, size;
+    ChainValidationResult repl[2];
+    HRESULT hr;
+
+    inst = activate_class( RuntimeClass_Windows_Web_Http_Filters_HttpBaseProtocolFilter );
+    ok( inst != NULL, "HttpBaseProtocolFilter activation failed.\n" );
+    if (!inst) return;
+    IInspectable_QueryInterface( inst, &IID_IHttpBaseProtocolFilter, (void **)&filter );
+    IInspectable_QueryInterface( inst, &IID_IHttpBaseProtocolFilter4, (void **)&filter4 );
+    IInspectable_Release( inst );
+
+    hr = IHttpBaseProtocolFilter_get_IgnorableServerCertificateErrors( filter, &vec );
+    ok( hr == S_OK && vec != NULL, "got hr %#lx.\n", hr );
+
+    for (i = 0; i < ARRAY_SIZE(cases); i++)
+    {
+        UINT32 before = 99, after = 99;
+        IVector_ChainValidationResult_get_Size( vec, &before );
+        hr = IVector_ChainValidationResult_Append( vec, cases[i].val );
+        IVector_ChainValidationResult_get_Size( vec, &after );
+        if (cases[i].accepted)
+        {
+            ok( hr == S_OK && after == before + 1, "Append(%d): got hr %#lx, %u -> %u.\n",
+                cases[i].val, hr, before, after );
+        }
+        else
+        {
+            ok( hr == E_INVALIDARG && after == before, "Append(%d): got hr %#lx, %u -> %u.\n",
+                cases[i].val, hr, before, after );
+        }
+    }
+
+    /* InsertAt / SetAt / ReplaceAll by analogy (unmeasured on Windows) */
+    size = 0;
+    IVector_ChainValidationResult_get_Size( vec, &size );
+    hr = IVector_ChainValidationResult_InsertAt( vec, 0, ChainValidationResult_Revoked );
+    ok( hr == E_INVALIDARG, "InsertAt(Revoked) got hr %#lx.\n", hr );
+    hr = IVector_ChainValidationResult_SetAt( vec, 0, ChainValidationResult_InvalidSignature );
+    ok( hr == E_INVALIDARG, "SetAt(InvalidSignature) got hr %#lx.\n", hr );
+    repl[0] = ChainValidationResult_Untrusted;
+    repl[1] = ChainValidationResult_Revoked;
+    hr = IVector_ChainValidationResult_ReplaceAll( vec, 2, repl );
+    ok( hr == E_INVALIDARG, "ReplaceAll with Revoked got hr %#lx.\n", hr );
+    {
+        UINT32 after = 0;
+        IVector_ChainValidationResult_get_Size( vec, &after );
+        ok( after == size, "rejected mutators changed size %u -> %u.\n", size, after );
+    }
+
+    /* C5 add_ / remove_ registration and lifetime checks (live TLS server tests
+     * are not in tests/http.c because this test suite has no local TLS server). */
+    {
+        struct dummy_cert_val_handler *h = calloc( 1, sizeof(*h) );
+        h->iface.lpVtbl = &dcv_vtbl;
+        h->ref = 1;
+        hr = IHttpBaseProtocolFilter4_add_ServerCustomValidationRequested( filter4, NULL, &tok1 );
+        ok( hr == E_INVALIDARG, "add(NULL) got hr %#lx.\n", hr );
+        hr = IHttpBaseProtocolFilter4_add_ServerCustomValidationRequested( filter4, &h->iface, &tok1 );
+        ok( hr == S_OK && tok1.value != 0, "add 1 got hr %#lx, tok %I64d.\n", hr, tok1.value );
+        ok( h->ref == 2, "expected ref 2 after add, got %ld.\n", h->ref );
+        hr = IHttpBaseProtocolFilter4_add_ServerCustomValidationRequested( filter4, &h->iface, &tok2 );
+        ok( hr == S_OK && tok2.value != tok1.value, "add 2 got hr %#lx, tok %I64d.\n", hr, tok2.value );
+        ok( h->ref == 3, "expected ref 3 after add 2, got %ld.\n", h->ref );
+        hr = IHttpBaseProtocolFilter4_remove_ServerCustomValidationRequested( filter4, tok1 );
+        ok( hr == S_OK && h->ref == 2, "remove 1 got hr %#lx, ref %ld.\n", hr, h->ref );
+        hr = IHttpBaseProtocolFilter4_remove_ServerCustomValidationRequested( filter4, tok1 );
+        ok( hr == S_OK && h->ref == 2, "double remove got hr %#lx, ref %ld.\n", hr, h->ref );
+        hr = IHttpBaseProtocolFilter4_remove_ServerCustomValidationRequested( filter4, tok2 );
+        ok( hr == S_OK && h->ref == 1, "remove 2 got hr %#lx, ref %ld.\n", hr, h->ref );
+        /* Add one back and let filter release clean it up. */
+        hr = IHttpBaseProtocolFilter4_add_ServerCustomValidationRequested( filter4, &h->iface, &tok1 );
+        ok( hr == S_OK && h->ref == 2, "re-add got hr %#lx, ref %ld.\n", hr, h->ref );
+        dcv_Release( &h->iface );
+    }
+
+    IVector_ChainValidationResult_Release( vec );
+    IHttpBaseProtocolFilter4_Release( filter4 );
+    IHttpBaseProtocolFilter_Release( filter );
+}
+
 START_TEST(http)
 {
     WSADATA wsa;
@@ -1503,6 +2241,7 @@ START_TEST(http)
     test_filter_and_client_defaults();
     test_contents_and_messages();
     test_store_default_headers_referer();
+    test_ignorable_cert_errors_and_validation_event();
     test_client_network();
 
     RoUninitialize();

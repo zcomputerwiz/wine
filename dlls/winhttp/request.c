@@ -230,7 +230,20 @@ static DWORD chunked_fill_buffer( struct data_stream *stream, struct request *re
                 ret = netconn_recv( request->netconn, chunked_stream->buf.buf, sizeof(chunked_stream->buf.buf), 0,
                                     &read_bytes );
                 if (ret == ERROR_SUCCESS)
+                {
+                    if (!read_bytes)
+                    {
+                        if (chunked_stream->state == CHUNKED_STREAM_STATE_DISCARD_EOL_AT_END)
+                            chunked_stream->state = CHUNKED_STREAM_STATE_END_OF_STREAM;
+                        else
+                        {
+                            chunked_stream->state = CHUNKED_STREAM_STATE_ERROR;
+                            ret = ERROR_WINHTTP_CONNECTION_ERROR;
+                        }
+                        break;
+                    }
                     chunked_stream->buf.size += read_bytes;
+                }
                 else
                     chunked_stream->state = CHUNKED_STREAM_STATE_ERROR;
                 break;
@@ -298,7 +311,9 @@ static DWORD chunked_fill_buffer( struct data_stream *stream, struct request *re
                 if (!read_bytes)
                 {
                     chunked_stream->state = CHUNKED_STREAM_STATE_ERROR;
-                    continue;
+                    ret = ERROR_WINHTTP_CONNECTION_ERROR;
+                    continue_read = FALSE;
+                    break;
                 }
             }
 
@@ -2536,7 +2551,19 @@ static DWORD send_request( struct request *request, const WCHAR *headers, DWORD 
     TRACE("full request: %s\n", debugstr_a(wire_req));
 
     request->state = REQUEST_STATE_SENDING_REQUEST;
-    send_callback( &request->hdr, WINHTTP_CALLBACK_STATUS_SENDING_REQUEST, NULL, 0 );
+    if (request->hdr.callback && (request->hdr.notify_mask & WINHTTP_CALLBACK_STATUS_SENDING_REQUEST))
+    {
+        DWORD cb_err;
+        SetLastError( ERROR_SUCCESS );
+        send_callback( &request->hdr, WINHTTP_CALLBACK_STATUS_SENDING_REQUEST, NULL, 0 );
+        cb_err = GetLastError();
+        if (cb_err == ERROR_WINHTTP_SECURE_INVALID_CERT || cb_err == ERROR_WINHTTP_OPERATION_CANCELLED)
+        {
+            free( wire_req );
+            ret = cb_err;
+            goto end;
+        }
+    }
 
     ret = netconn_send( request->netconn, wire_req, len, &bytes_sent, NULL );
     free( wire_req );

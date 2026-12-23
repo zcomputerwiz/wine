@@ -49,11 +49,14 @@ void send_callback( struct object_header *hdr, DWORD status, void *info, DWORD b
 {
     if (hdr->callback && (hdr->notify_mask & status))
     {
+        DWORD err;
         TRACE( "%p, %#lx, %p, %lu, %lu\n", hdr, status, info, buflen, hdr->recursion_count );
         InterlockedIncrement( &hdr->recursion_count );
         hdr->callback( hdr->handle, hdr->context, status, info, buflen );
+        err = GetLastError();
         InterlockedDecrement( &hdr->recursion_count );
         TRACE("returning from %#lx callback\n", status);
+        SetLastError( err );
     }
 }
 

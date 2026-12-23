@@ -624,6 +624,11 @@ BOOL http_async_op_is_canceled( struct http_async_op *op )
     return canceled;
 }
 
+HANDLE http_async_op_get_cancel_event( struct http_async_op *op )
+{
+    return op ? op->cancel_event : NULL;
+}
+
 void http_async_op_addref( struct http_async_op *op )
 {
     if (op) op_AddRef( &op->op_iface );

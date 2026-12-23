@@ -2737,6 +2737,33 @@ static DWORD CALLBACK server_thread(LPVOID param)
             r = server_receive_request(c, buffer, sizeof(buffer));
             ok(!r, "got %d, buffer[0] %d.\n", r, buffer[0] );
         }
+        if (strstr(buffer, "GET /chunked-cut-between"))
+        {
+            static const char reply[] =
+                "HTTP/1.1 200 OK\r\n"
+                "Transfer-Encoding: chunked\r\n"
+                "Connection: close\r\n\r\n"
+                "5\r\nhello\r\n";
+            send(c, reply, sizeof(reply) - 1, 0);
+        }
+        if (strstr(buffer, "GET /chunked-cut-inside"))
+        {
+            static const char reply[] =
+                "HTTP/1.1 200 OK\r\n"
+                "Transfer-Encoding: chunked\r\n"
+                "Connection: close\r\n\r\n"
+                "a\r\nhel";
+            send(c, reply, sizeof(reply) - 1, 0);
+        }
+        if (strstr(buffer, "GET /chunked-end-close"))
+        {
+            static const char reply[] =
+                "HTTP/1.1 200 OK\r\n"
+                "Transfer-Encoding: chunked\r\n"
+                "Connection: close\r\n\r\n"
+                "5\r\nhello\r\n0\r\n";
+            send(c, reply, sizeof(reply) - 1, 0);
+        }
         shutdown(c, 2);
         closesocket(c);
         c = -1;
@@ -2878,6 +2905,81 @@ static void test_chunked_request(int port)
         ok(!count, "got count %ld\n", count);
         WinHttpCloseHandle(req);
     }
+    WinHttpCloseHandle(con);
+    WinHttpCloseHandle(ses);
+}
+
+static void test_chunked_eof(int port)
+{
+    HINTERNET ses, con, req;
+    char buffer[64];
+    DWORD count, total;
+    BOOL ret;
+
+    ses = WinHttpOpen(L"winetest", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0);
+    ok(ses != NULL, "failed to open session %lu\n", GetLastError());
+    con = WinHttpConnect(ses, L"localhost", port, 0);
+    ok(con != NULL, "failed to open a connection %lu\n", GetLastError());
+
+    /* Cut between chunks: headers + one complete chunk + EOF */
+    req = WinHttpOpenRequest(con, NULL, L"/chunked-cut-between", NULL, NULL, NULL, 0);
+    ok(req != NULL, "failed to open request %lu\n", GetLastError());
+    ret = WinHttpSendRequest(req, NULL, 0, NULL, 0, 0, 0);
+    ok(ret, "failed to send request %lu\n", GetLastError());
+    ret = WinHttpReceiveResponse(req, NULL);
+    ok(ret, "failed to receive response %lu\n", GetLastError());
+    total = 0;
+    do
+    {
+        count = 0;
+        SetLastError(0xdeadbeef);
+        ret = WinHttpReadData(req, buffer + total, sizeof(buffer) - total, &count);
+        if (ret) total += count;
+    } while (ret && count);
+    ok(!ret, "expected failure on chunked EOF between chunks\n");
+    ok(GetLastError() == ERROR_WINHTTP_CONNECTION_ERROR, "got error %lu\n", GetLastError());
+    ok(total == 5, "got total %lu\n", total);
+    WinHttpCloseHandle(req);
+
+    /* Cut inside a chunk: headers + chunk size 10 + 3 bytes + EOF */
+    req = WinHttpOpenRequest(con, NULL, L"/chunked-cut-inside", NULL, NULL, NULL, 0);
+    ok(req != NULL, "failed to open request %lu\n", GetLastError());
+    ret = WinHttpSendRequest(req, NULL, 0, NULL, 0, 0, 0);
+    ok(ret, "failed to send request %lu\n", GetLastError());
+    ret = WinHttpReceiveResponse(req, NULL);
+    ok(ret, "failed to receive response %lu\n", GetLastError());
+    total = 0;
+    do
+    {
+        count = 0;
+        SetLastError(0xdeadbeef);
+        ret = WinHttpReadData(req, buffer + total, sizeof(buffer) - total, &count);
+        if (ret) total += count;
+    } while (ret && count);
+    ok(!ret, "expected failure on chunked EOF inside chunk\n");
+    ok(GetLastError() == ERROR_WINHTTP_CONNECTION_ERROR, "got error %lu\n", GetLastError());
+    ok(total == 3, "got total %lu\n", total);
+    WinHttpCloseHandle(req);
+
+    /* EOF in DISCARD_EOL_AT_END (right after 0\r\n) is a normal end */
+    req = WinHttpOpenRequest(con, NULL, L"/chunked-end-close", NULL, NULL, NULL, 0);
+    ok(req != NULL, "failed to open request %lu\n", GetLastError());
+    ret = WinHttpSendRequest(req, NULL, 0, NULL, 0, 0, 0);
+    ok(ret, "failed to send request %lu\n", GetLastError());
+    ret = WinHttpReceiveResponse(req, NULL);
+    ok(ret, "failed to receive response %lu\n", GetLastError());
+    total = 0;
+    do
+    {
+        count = 0;
+        ret = WinHttpReadData(req, buffer + total, sizeof(buffer) - total, &count);
+        ok(ret, "failed to read data %lu\n", GetLastError());
+        total += count;
+    } while (ret && count);
+    ok(total == 5, "got total %lu\n", total);
+    ok(!memcmp(buffer, "hello", 5), "unexpected body\n");
+    WinHttpCloseHandle(req);
+
     WinHttpCloseHandle(con);
     WinHttpCloseHandle(ses);
 }
@@ -6578,6 +6680,7 @@ START_TEST (winhttp)
     test_basic_request(si.port, NULL, L"/basic");
     test_basic_request(si.port, L"PUT", L"/test");
     test_chunked_request(si.port);
+    test_chunked_eof(si.port);
     test_no_headers(si.port);
     test_no_content(si.port);
     test_head_request(si.port);

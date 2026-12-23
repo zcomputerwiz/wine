@@ -1,6 +1,6 @@
 EXTRADEFS = -D_CONTRACT_GEN
 MODULE    = windows.web.http.dll
-IMPORTS   = combase ole32 winhttp
+IMPORTS   = combase crypt32 ole32 winhttp
 
 SOURCES = \
 	async.c \

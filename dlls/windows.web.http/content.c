@@ -113,6 +113,170 @@ static HRESULT write_bytes_to_output_stream( IOutputStream *stream, const BYTE *
     return hr;
 }
 
+/* ---- Shared refcounted WinHTTP transfer object ---- */
+
+/* Owns a WinHTTP session/connect/request handle triple together with the
+ * response body read state so HttpContent and HttpResponseInputStream share
+ * one body and one reader lock. Close() and Cancel() only set `closed`; the
+ * handles are closed only when the last reference is released so WinHTTP
+ * cannot recycle handle numbers while another thread is still using them.
+ *
+ * Lock ordering: tr->read_cs -> tr->cs (never reverse), and tr->read_cs ->
+ * http_content.cs (never reverse). tr->cs and http_content.cs are never nested. */
+struct http_transfer
+{
+    LONG ref;
+    CRITICAL_SECTION cs;
+    CRITICAL_SECTION read_cs;
+    HINTERNET hsession;
+    HINTERNET hconnect;
+    HINTERNET hrequest;
+    BOOL closed;
+    BOOL has_cl;
+    UINT64 content_len;
+    UINT64 bytes_read;
+    BOOL eof;
+    HRESULT error;
+};
+
+struct http_transfer *http_transfer_create( HINTERNET hsession, HINTERNET hconnect, HINTERNET hrequest )
+{
+    struct http_transfer *tr;
+
+    if (!(tr = calloc( 1, sizeof(*tr) ))) return NULL;
+    tr->ref = 1;
+    tr->hsession = hsession;
+    tr->hconnect = hconnect;
+    tr->hrequest = hrequest;
+    tr->error = S_OK;
+    InitializeCriticalSectionEx( &tr->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
+    InitializeCriticalSectionEx( &tr->read_cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
+    return tr;
+}
+
+void http_transfer_addref( struct http_transfer *tr )
+{
+    if (tr) InterlockedIncrement( &tr->ref );
+}
+
+void http_transfer_release( struct http_transfer *tr )
+{
+    if (!tr) return;
+    if (!InterlockedDecrement( &tr->ref ))
+    {
+        if (tr->hrequest) WinHttpCloseHandle( tr->hrequest );
+        if (tr->hconnect) WinHttpCloseHandle( tr->hconnect );
+        if (tr->hsession) WinHttpCloseHandle( tr->hsession );
+        DeleteCriticalSection( &tr->read_cs );
+        DeleteCriticalSection( &tr->cs );
+        free( tr );
+    }
+}
+
+void http_transfer_close( struct http_transfer *tr )
+{
+    if (!tr) return;
+    EnterCriticalSection( &tr->cs );
+    tr->closed = TRUE;
+    LeaveCriticalSection( &tr->cs );
+}
+
+void http_transfer_set_body_info( struct http_transfer *tr, BOOL has_cl, UINT64 content_len )
+{
+    if (!tr) return;
+    EnterCriticalSection( &tr->cs );
+    tr->has_cl = has_cl;
+    tr->content_len = content_len;
+    LeaveCriticalSection( &tr->cs );
+}
+
+static void http_transfer_set_error( struct http_transfer *tr, HRESULT hr )
+{
+    if (!tr || SUCCEEDED(hr)) return;
+    EnterCriticalSection( &tr->cs );
+    if (SUCCEEDED(tr->error)) tr->error = hr;
+    LeaveCriticalSection( &tr->cs );
+}
+
+/* Caller must hold tr->read_cs and a reference to tr. */
+static HRESULT http_transfer_read_locked( struct http_transfer *tr, void *buf, DWORD to_read, DWORD *out_read )
+{
+    HINTERNET hreq;
+    DWORD got = 0;
+    BOOL ok;
+
+    *out_read = 0;
+    if (!tr) return RO_E_CLOSED;
+
+    EnterCriticalSection( &tr->cs );
+    if (FAILED(tr->error))
+    {
+        HRESULT hr = tr->error;
+        LeaveCriticalSection( &tr->cs );
+        return hr;
+    }
+    if (tr->closed)
+    {
+        LeaveCriticalSection( &tr->cs );
+        return RO_E_CLOSED;
+    }
+    if (tr->eof)
+    {
+        LeaveCriticalSection( &tr->cs );
+        return S_OK;
+    }
+    hreq = tr->hrequest;
+    LeaveCriticalSection( &tr->cs );
+
+    if (!hreq) return RO_E_CLOSED;
+    ok = WinHttpReadData( hreq, buf, to_read, &got );
+    if (!ok)
+    {
+        HRESULT hr = http_hr_from_win32( GetLastError() );
+        EnterCriticalSection( &tr->cs );
+        if (SUCCEEDED(tr->error)) tr->error = hr;
+        hr = tr->error;
+        LeaveCriticalSection( &tr->cs );
+        return hr;
+    }
+
+    EnterCriticalSection( &tr->cs );
+    if (got)
+    {
+        tr->bytes_read += got;
+        *out_read = got;
+        LeaveCriticalSection( &tr->cs );
+        return S_OK;
+    }
+    /* WinHTTP turns an early EOF into content_length = content_read and returns
+     * 0 bytes with TRUE. Verify against the expected Content-Length. */
+    if (tr->has_cl && tr->bytes_read < tr->content_len)
+    {
+        if (SUCCEEDED(tr->error))
+            tr->error = http_hr_from_win32( ERROR_WINHTTP_CONNECTION_ERROR );
+        {
+            HRESULT hr = tr->error;
+            LeaveCriticalSection( &tr->cs );
+            return hr;
+        }
+    }
+    tr->eof = TRUE;
+    LeaveCriticalSection( &tr->cs );
+    return S_OK;
+}
+
+HRESULT http_transfer_read( struct http_transfer *tr, void *buf, DWORD to_read, DWORD *out_read )
+{
+    HRESULT hr;
+
+    *out_read = 0;
+    if (!tr) return RO_E_CLOSED;
+    EnterCriticalSection( &tr->read_cs );
+    hr = http_transfer_read_locked( tr, buf, to_read, out_read );
+    LeaveCriticalSection( &tr->read_cs );
+    return hr;
+}
+
 /* ---- Internal IInputStream over a byte array or WinHTTP handle ---- */
 
 struct mem_input_stream
@@ -170,9 +334,7 @@ struct winhttp_input_stream
     IClosable IClosable_iface;
     LONG ref;
     CRITICAL_SECTION cs;
-    HINTERNET hsession;
-    HINTERNET hconnect;
-    HINTERNET hrequest;
+    struct http_transfer *transfer;
     BOOL closed;
 };
 
@@ -374,7 +536,7 @@ static void CALLBACK srop_worker( TP_CALLBACK_INSTANCE *inst, void *ctx, TP_WORK
         UINT32 cap = 0, to_read, total = 0;
         BYTE *dst = NULL;
         IBufferByteAccess *acc = NULL;
-        HINTERNET hreq;
+        struct http_transfer *tr = NULL;
 
         if (FAILED(hr = IBuffer_get_Capacity( hc->buffer, &cap )) ||
             FAILED(hr = IBuffer_QueryInterface( hc->buffer, &IID_IBufferByteAccess, (void **)&acc )))
@@ -384,25 +546,34 @@ static void CALLBACK srop_worker( TP_CALLBACK_INSTANCE *inst, void *ctx, TP_WORK
         if (FAILED(hr)) goto finish;
 
         EnterCriticalSection( &hc->stream->cs );
-        hreq = hc->stream->closed ? NULL : hc->stream->hrequest;
+        if (!hc->stream->closed && hc->stream->transfer)
+            http_transfer_addref( (tr = hc->stream->transfer) );
         LeaveCriticalSection( &hc->stream->cs );
-        if (!hreq) { hr = RO_E_CLOSED; goto finish; }
+        if (!tr) { hr = RO_E_CLOSED; goto finish; }
 
         to_read = min( hc->count, cap );
+        EnterCriticalSection( &tr->read_cs );
         while (total < to_read)
         {
             DWORD got = 0;
-            if (!WinHttpReadData( hreq, dst + total, to_read - total, &got ))
+            BOOL canceled;
+
+            EnterCriticalSection( &op->cs );
+            canceled = op->canceled;
+            LeaveCriticalSection( &op->cs );
+            if (canceled)
             {
-                DWORD err = GetLastError();
-                if (err == ERROR_WINHTTP_OPERATION_CANCELLED) hr = HRESULT_FROM_WIN32( ERROR_CANCELLED );
-                else hr = http_hr_from_win32( err );
+                hr = HRESULT_FROM_WIN32( ERROR_CANCELLED );
+                http_transfer_set_error( tr, hr );
                 break;
             }
-            if (!got) break;
+            hr = http_transfer_read_locked( tr, dst + total, to_read - total, &got );
+            if (FAILED(hr) || !got) break;
             total += got;
             if (hc->options & InputStreamOptions_Partial) break;
         }
+        LeaveCriticalSection( &tr->read_cs );
+        http_transfer_release( tr );
         if (SUCCEEDED(hr))
         {
             IBuffer_put_Length( hc->buffer, total );
@@ -558,16 +729,18 @@ static HRESULT WINAPI wis_QI( IInputStream *i, REFIID iid, void **out )
 static ULONG WINAPI wis_AddRef( IInputStream *i ) { return InterlockedIncrement( &wis_from_IInputStream( i )->ref ); }
 static void wis_close_handles( struct winhttp_input_stream *s )
 {
-    HINTERNET hreq, hconn, hses;
+    struct http_transfer *tr;
+    /* Unmeasured on Windows: what Close() on the stream does to the content. */
     EnterCriticalSection( &s->cs );
     s->closed = TRUE;
-    hreq = s->hrequest; s->hrequest = NULL;
-    hconn = s->hconnect; s->hconnect = NULL;
-    hses = s->hsession; s->hsession = NULL;
+    tr = s->transfer;
+    s->transfer = NULL;
     LeaveCriticalSection( &s->cs );
-    if (hreq) WinHttpCloseHandle( hreq );
-    if (hconn) WinHttpCloseHandle( hconn );
-    if (hses) WinHttpCloseHandle( hses );
+    if (tr)
+    {
+        http_transfer_close( tr );
+        http_transfer_release( tr );
+    }
 }
 static ULONG WINAPI wis_Release( IInputStream *i )
 {
@@ -633,17 +806,17 @@ struct http_content
     IStringable IStringable_iface;
     LONG ref;
     CRITICAL_SECTION cs;
+    CRITICAL_SECTION read_cs; /* serializes CONTENT_STREAM readers */
     const WCHAR *class_name;
     enum content_kind kind;
     IHttpContentHeaderCollection *headers;
     BOOL closed;
     BOOL buffered;
+    HRESULT error;
     BYTE *data;
     UINT32 len;
     IInputStream *src_stream;
-    HINTERNET hsession;
-    HINTERNET hconnect;
-    HINTERNET hrequest;
+    struct http_transfer *transfer;
 };
 
 static inline struct http_content *hc_from_IHttpContent( IHttpContent *iface )
@@ -655,76 +828,202 @@ static HRESULT content_ensure_buffered( struct http_content *c, struct http_asyn
 {
     BYTE *buf = NULL;
     UINT32 len = 0, cap = 0;
+    enum content_kind kind;
+    struct http_transfer *tr = NULL, *old_tr = NULL;
+    IInputStream *src = NULL;
     HRESULT hr = S_OK;
 
     EnterCriticalSection( &c->cs );
     if (c->closed) { LeaveCriticalSection( &c->cs ); return RO_E_CLOSED; }
+    if (FAILED(c->error)) { hr = c->error; LeaveCriticalSection( &c->cs ); return hr; }
     if (c->buffered) { LeaveCriticalSection( &c->cs ); return S_OK; }
+    kind = c->kind;
+    if (kind == CONTENT_WINHTTP && c->transfer)
+        http_transfer_addref( (tr = c->transfer) );
+    LeaveCriticalSection( &c->cs );
 
-    if (c->kind == CONTENT_STREAM)
+    if (kind == CONTENT_STREAM)
     {
-        IInputStream *src = c->src_stream;
-        if (src) IInputStream_AddRef( src );
+        EnterCriticalSection( &c->read_cs );
+        EnterCriticalSection( &c->cs );
+        if (c->closed) { LeaveCriticalSection( &c->cs ); LeaveCriticalSection( &c->read_cs ); return RO_E_CLOSED; }
+        if (FAILED(c->error)) { hr = c->error; LeaveCriticalSection( &c->cs ); LeaveCriticalSection( &c->read_cs ); return hr; }
+        if (c->buffered) { LeaveCriticalSection( &c->cs ); LeaveCriticalSection( &c->read_cs ); return S_OK; }
+        if ((src = c->src_stream)) IInputStream_AddRef( src );
         LeaveCriticalSection( &c->cs );
+
         hr = read_all_from_input_stream( src, outer, &buf, &len );
         if (src) IInputStream_Release( src );
-    }
-    else if (c->kind == CONTENT_WINHTTP)
-    {
-        HINTERNET hreq = c->hrequest;
+
+        EnterCriticalSection( &c->cs );
+        if (FAILED(hr))
+        {
+            if (SUCCEEDED(c->error)) c->error = hr;
+            hr = c->error;
+        }
+        else if (c->closed) hr = RO_E_CLOSED;
+        else if (!c->buffered)
+        {
+            c->data = buf;
+            c->len = len;
+            c->buffered = TRUE;
+            buf = NULL;
+        }
         LeaveCriticalSection( &c->cs );
-        if (!hreq) return S_OK;
+        LeaveCriticalSection( &c->read_cs );
+        free( buf );
+        return hr;
+    }
+
+    if (kind == CONTENT_WINHTTP)
+    {
+        if (!tr) return RO_E_CLOSED;
+        /* Wait for any concurrent reader (stream or content buffering) to finish
+         * before reading or taking the buffered data. */
+        EnterCriticalSection( &tr->read_cs );
+        EnterCriticalSection( &c->cs );
+        if (c->closed) { LeaveCriticalSection( &c->cs ); LeaveCriticalSection( &tr->read_cs ); http_transfer_release( tr ); return RO_E_CLOSED; }
+        if (FAILED(c->error)) { hr = c->error; LeaveCriticalSection( &c->cs ); LeaveCriticalSection( &tr->read_cs ); http_transfer_release( tr ); return hr; }
+        if (c->buffered) { LeaveCriticalSection( &c->cs ); LeaveCriticalSection( &tr->read_cs ); http_transfer_release( tr ); return S_OK; }
+        LeaveCriticalSection( &c->cs );
+
+        /* If a stream was read only in part before buffering, this returns the
+         * unread remainder (unmeasured on Windows). For unread and fully read
+         * streams, this matches Windows 11 (26300). */
         for (;;)
         {
             BYTE tmp[16384];
             DWORD got = 0;
-            if (http_async_op_is_canceled( outer )) { hr = HRESULT_FROM_WIN32( ERROR_CANCELLED ); break; }
-            if (!WinHttpReadData( hreq, tmp, sizeof(tmp), &got ))
+            if (http_async_op_is_canceled( outer ))
             {
-                hr = http_hr_from_win32( GetLastError() );
+                hr = HRESULT_FROM_WIN32( ERROR_CANCELLED );
+                http_transfer_set_error( tr, hr );
                 break;
             }
-            if (!got) break;
-            if (!http_bytes_reserve( &buf, &cap, len, got )) { hr = E_OUTOFMEMORY; break; }
+            hr = http_transfer_read_locked( tr, tmp, sizeof(tmp), &got );
+            if (http_async_op_is_canceled( outer ))
+            {
+                hr = HRESULT_FROM_WIN32( ERROR_CANCELLED );
+                http_transfer_set_error( tr, hr );
+                break;
+            }
+            if (FAILED(hr) || !got) break;
+            if (!http_bytes_reserve( &buf, &cap, len, got ))
+            {
+                hr = E_OUTOFMEMORY;
+                http_transfer_set_error( tr, hr );
+                break;
+            }
             memcpy( buf + len, tmp, got );
             len += got;
             http_async_op_report_u64_progress( outer, len );
         }
-    }
-    else
-    {
+
+        EnterCriticalSection( &c->cs );
+        if (FAILED(hr))
+        {
+            if (SUCCEEDED(c->error)) c->error = hr;
+            hr = c->error;
+        }
+        else if (c->closed) hr = RO_E_CLOSED;
+        else if (!c->buffered)
+        {
+            c->data = buf;
+            c->len = len;
+            c->buffered = TRUE;
+            buf = NULL;
+            old_tr = c->transfer;
+            c->transfer = NULL;
+        }
         LeaveCriticalSection( &c->cs );
-        return S_OK;
+        LeaveCriticalSection( &tr->read_cs );
+        http_transfer_release( tr );
+        if (old_tr) http_transfer_release( old_tr );
+        free( buf );
+        return hr;
     }
 
-    if (FAILED(hr)) { free( buf ); return hr; }
-
-    EnterCriticalSection( &c->cs );
-    if (!c->buffered)
-    {
-        c->data = buf;
-        c->len = len;
-        c->buffered = TRUE;
-        buf = NULL;
-    }
-    if (c->kind == CONTENT_WINHTTP)
-    {
-        HINTERNET hrq = c->hrequest, hcn = c->hconnect, hse = c->hsession;
-        c->hrequest = c->hconnect = c->hsession = NULL;
-        LeaveCriticalSection( &c->cs );
-        if (hrq) WinHttpCloseHandle( hrq );
-        if (hcn) WinHttpCloseHandle( hcn );
-        if (hse) WinHttpCloseHandle( hse );
-    }
-    else LeaveCriticalSection( &c->cs );
-    free( buf );
     return S_OK;
+}
+
+static UINT codepage_from_charset( const WCHAR *cs )
+{
+    static const struct
+    {
+        const WCHAR *name;
+        UINT cp;
+    } map[] =
+    {
+        { L"utf-8", 65001 },
+        { L"utf8", 65001 },
+        { L"us-ascii", 20127 },
+        { L"ascii", 20127 },
+        { L"iso-ir-6", 20127 },
+        { L"windows-1250", 1250 }, { L"cp1250", 1250 },
+        { L"windows-1251", 1251 }, { L"cp1251", 1251 },
+        { L"windows-1252", 1252 }, { L"cp1252", 1252 },
+        { L"windows-1253", 1253 }, { L"cp1253", 1253 },
+        { L"windows-1254", 1254 }, { L"cp1254", 1254 },
+        { L"windows-1255", 1255 }, { L"cp1255", 1255 },
+        { L"windows-1256", 1256 }, { L"cp1256", 1256 },
+        { L"windows-1257", 1257 }, { L"cp1257", 1257 },
+        { L"windows-1258", 1258 }, { L"cp1258", 1258 },
+        { L"iso-8859-1", 28591 }, { L"iso8859-1", 28591 }, { L"latin1", 28591 },
+        { L"iso-8859-2", 28592 }, { L"iso8859-2", 28592 },
+        { L"iso-8859-3", 28593 }, { L"iso8859-3", 28593 },
+        { L"iso-8859-4", 28594 }, { L"iso8859-4", 28594 },
+        { L"iso-8859-5", 28595 }, { L"iso8859-5", 28595 },
+        { L"iso-8859-6", 28596 }, { L"iso8859-6", 28596 },
+        { L"iso-8859-7", 28597 }, { L"iso8859-7", 28597 },
+        { L"iso-8859-8", 28598 }, { L"iso8859-8", 28598 },
+        { L"iso-8859-9", 28599 }, { L"iso8859-9", 28599 },
+        { L"iso-8859-13", 28603 }, { L"iso8859-13", 28603 },
+        { L"iso-8859-15", 28605 }, { L"iso8859-15", 28605 },
+        { L"shift_jis", 932 }, { L"shift-jis", 932 }, { L"sjis", 932 },
+        { L"ms932", 932 }, { L"windows-31j", 932 },
+        { L"gb2312", 936 }, { L"gbk", 936 }, { L"csgb2312", 936 },
+        { L"cp936", 936 }, { L"ms936", 936 },
+        { L"gb18030", 54936 },
+        { L"euc-kr", 949 }, { L"ks_c_5601-1987", 949 }, { L"cp949", 949 },
+        { L"big5", 950 }, { L"csbig5", 950 }, { L"cp950", 950 },
+        { L"koi8-r", 20866 }, { L"koi8r", 20866 },
+        { L"koi8-u", 21866 }, { L"koi8u", 21866 },
+        { L"euc-jp", 51932 },
+    };
+    unsigned int i;
+
+    if (!cs || !*cs) return CP_UTF8;
+    for (i = 0; i < ARRAY_SIZE(map); i++)
+        if (!wcsicmp( cs, map[i].name )) return map[i].cp;
+    return CP_UTF8;
+}
+
+static WCHAR *mb_to_wstr( UINT cp, const char *s, UINT32 len, UINT32 *out_wlen )
+{
+    int needed;
+    WCHAR *buf;
+
+    *out_wlen = 0;
+    if (!len)
+    {
+        buf = malloc( sizeof(WCHAR) );
+        if (buf) buf[0] = 0;
+        return buf;
+    }
+    if (len > (UINT32)INT_MAX) return NULL;
+    needed = MultiByteToWideChar( cp, 0, s, (int)len, NULL, 0 );
+    if (needed <= 0) return NULL;
+    if (!(buf = malloc( ((SIZE_T)needed + 1) * sizeof(WCHAR) ))) return NULL;
+    MultiByteToWideChar( cp, 0, s, (int)len, buf, needed );
+    buf[needed] = 0;
+    *out_wlen = (UINT32)needed;
+    return buf;
 }
 
 static HRESULT content_decode_string( struct http_content *c, HSTRING *out )
 {
     IHttpMediaTypeHeaderValue *ct = NULL;
-    WCHAR *cs_str = NULL;
+    WCHAR *cs_str = NULL, *cs_match;
     UINT32 wlen = 0;
     WCHAR *ws = NULL;
     HRESULT hr = S_OK;
@@ -739,6 +1038,16 @@ static HRESULT content_decode_string( struct http_content *c, HSTRING *out )
         }
         IHttpMediaTypeHeaderValue_Release( ct );
     }
+    cs_match = cs_str;
+    if (cs_match && cs_match[0] == '"')
+    {
+        SIZE_T len = wcslen( cs_match );
+        if (len >= 2 && cs_match[len - 1] == '"')
+        {
+            cs_match[len - 1] = 0;
+            cs_match++;
+        }
+    }
 
     EnterCriticalSection( &c->cs );
     if (!c->len)
@@ -747,7 +1056,7 @@ static HRESULT content_decode_string( struct http_content *c, HSTRING *out )
         free( cs_str );
         return WindowsCreateString( L"", 0, out );
     }
-    if (cs_str && (!wcsicmp( cs_str, L"utf-16" ) || !wcsicmp( cs_str, L"utf-16le" ) || !wcsicmp( cs_str, L"unicode" )))
+    if (cs_match && (!wcsicmp( cs_match, L"utf-16" ) || !wcsicmp( cs_match, L"utf-16le" ) || !wcsicmp( cs_match, L"unicode" )))
     {
         UINT32 count = c->len / 2;
         hr = WindowsCreateString( (const WCHAR *)c->data, count, out );
@@ -755,7 +1064,7 @@ static HRESULT content_decode_string( struct http_content *c, HSTRING *out )
         free( cs_str );
         return hr;
     }
-    if (cs_str && !wcsicmp( cs_str, L"utf-16be" ))
+    if (cs_match && !wcsicmp( cs_match, L"utf-16be" ))
     {
         UINT32 count = c->len / 2, i;
         if (!(ws = malloc( (count + 1) * sizeof(WCHAR) ))) hr = E_OUTOFMEMORY;
@@ -769,7 +1078,10 @@ static HRESULT content_decode_string( struct http_content *c, HSTRING *out )
     }
     else
     {
-        ws = utf8_to_wstr( (const char *)c->data, c->len, &wlen );
+        UINT cp = codepage_from_charset( cs_match );
+        ws = (cp == CP_UTF8)
+            ? utf8_to_wstr( (const char *)c->data, c->len, &wlen )
+            : mb_to_wstr( cp, (const char *)c->data, c->len, &wlen );
         if (!ws) hr = E_OUTOFMEMORY;
     }
     LeaveCriticalSection( &c->cs );
@@ -830,6 +1142,7 @@ static HRESULT work_read_stream( struct http_async_op *op, void *p, IUnknown **o
 
     EnterCriticalSection( &c->cs );
     if (c->closed) hr = RO_E_CLOSED;
+    else if (FAILED(c->error)) hr = c->error;
     else if (c->buffered || c->kind == CONTENT_BYTES)
         hr = mem_input_stream_create( c->data, c->len, &stream );
     else if (c->kind == CONTENT_STREAM)
@@ -839,18 +1152,25 @@ static HRESULT work_read_stream( struct http_async_op *op, void *p, IUnknown **o
     }
     else if (c->kind == CONTENT_WINHTTP)
     {
-        struct winhttp_input_stream *wis = calloc( 1, sizeof(*wis) );
-        if (!wis) hr = E_OUTOFMEMORY;
+        if (!c->transfer)
+            hr = mem_input_stream_create( NULL, 0, &stream );
         else
         {
-            wis->IInputStream_iface.lpVtbl = &wis_vtbl;
-            wis->IClosable_iface.lpVtbl = &wis_close_vtbl;
-            wis->ref = 1;
-            InitializeCriticalSectionEx( &wis->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
-            wis->hsession = c->hsession; c->hsession = NULL;
-            wis->hconnect = c->hconnect; c->hconnect = NULL;
-            wis->hrequest = c->hrequest; c->hrequest = NULL;
-            stream = &wis->IInputStream_iface;
+            struct winhttp_input_stream *wis = calloc( 1, sizeof(*wis) );
+            if (!wis) hr = E_OUTOFMEMORY;
+            else
+            {
+                wis->IInputStream_iface.lpVtbl = &wis_vtbl;
+                wis->IClosable_iface.lpVtbl = &wis_close_vtbl;
+                wis->ref = 1;
+                InitializeCriticalSectionEx( &wis->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
+                /* Content keeps its share of the transfer object so ReadAsBufferAsync
+                 * and ReadAsStringAsync can read whatever the stream has not read yet
+                 * (C4(c), measured on Windows 11 (26300) for unread and fully read streams;
+                 * partially read streams are unmeasured). */
+                http_transfer_addref( (wis->transfer = c->transfer) );
+                stream = &wis->IInputStream_iface;
+            }
         }
     }
     LeaveCriticalSection( &c->cs );
@@ -872,8 +1192,14 @@ static HRESULT work_write_stream( struct http_async_op *op, void *p, IUnknown **
     HRESULT hr = content_ensure_buffered( ctx->content, op );
     if (SUCCEEDED(hr))
     {
-        hr = write_bytes_to_output_stream( ctx->out_stream, ctx->content->data, ctx->content->len, op );
-        if (SUCCEEDED(hr)) *u64 = ctx->content->len;
+        const BYTE *data;
+        UINT32 len;
+        EnterCriticalSection( &ctx->content->cs );
+        data = ctx->content->data;
+        len = ctx->content->len;
+        LeaveCriticalSection( &ctx->content->cs );
+        hr = write_bytes_to_output_stream( ctx->out_stream, data, len, op );
+        if (SUCCEEDED(hr)) *u64 = len;
     }
     return hr;
 }
@@ -907,18 +1233,18 @@ static HRESULT WINAPI hc_QueryInterface( IHttpContent *iface, REFIID iid, void *
 static ULONG WINAPI hc_AddRef( IHttpContent *iface ) { return InterlockedIncrement( &hc_from_IHttpContent( iface )->ref ); }
 static void hc_close_internal( struct http_content *c )
 {
-    HINTERNET hrq, hcn, hse;
+    struct http_transfer *tr;
     IInputStream *src;
     EnterCriticalSection( &c->cs );
     c->closed = TRUE;
-    hrq = c->hrequest; c->hrequest = NULL;
-    hcn = c->hconnect; c->hconnect = NULL;
-    hse = c->hsession; c->hsession = NULL;
+    tr = c->transfer; c->transfer = NULL;
     src = c->src_stream; c->src_stream = NULL;
     LeaveCriticalSection( &c->cs );
-    if (hrq) WinHttpCloseHandle( hrq );
-    if (hcn) WinHttpCloseHandle( hcn );
-    if (hse) WinHttpCloseHandle( hse );
+    if (tr)
+    {
+        http_transfer_close( tr );
+        http_transfer_release( tr );
+    }
     if (src) IInputStream_Release( src );
 }
 static ULONG WINAPI hc_Release( IHttpContent *iface )
@@ -930,6 +1256,7 @@ static ULONG WINAPI hc_Release( IHttpContent *iface )
         hc_close_internal( c );
         if (c->headers) IHttpContentHeaderCollection_Release( c->headers );
         free( c->data );
+        DeleteCriticalSection( &c->read_cs );
         DeleteCriticalSection( &c->cs );
         free( c );
     }
@@ -1062,7 +1389,9 @@ static HRESULT content_alloc( const WCHAR *class_name, enum content_kind kind, s
     c->ref = 1;
     c->class_name = class_name;
     c->kind = kind;
+    c->error = S_OK;
     InitializeCriticalSectionEx( &c->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
+    InitializeCriticalSectionEx( &c->read_cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
     *out = c;
     return S_OK;
 }
@@ -1353,17 +1682,14 @@ IActivationFactory *http_form_content_factory = &formc_sf.IActivationFactory_ifa
 
 /* ---- Response stream content (used by filter.c) ---- */
 
-HRESULT http_response_stream_content_create( HINTERNET hsession, HINTERNET hconnect, HINTERNET hrequest,
-                                             IHttpContent **out )
+HRESULT http_response_stream_content_create( struct http_transfer *tr, IHttpContent **out )
 {
     struct http_content *c;
     HRESULT hr;
     *out = NULL;
     if (FAILED(hr = content_alloc( L"Windows.Web.Http.HttpStreamContent", CONTENT_WINHTTP, &c )))
         return hr;
-    c->hsession = hsession;
-    c->hconnect = hconnect;
-    c->hrequest = hrequest;
+    http_transfer_addref( (c->transfer = tr) );
     *out = &c->IHttpContent_iface;
     return S_OK;
 }

@@ -681,9 +681,14 @@ struct stored_cookie
     DateTime expires;
 };
 
+#define MAX_COOKIE_BYTES       4096
+#define MAX_COOKIES_PER_DOMAIN 50
+#define MAX_COOKIES_TOTAL      3000
+
 static INIT_ONCE cookie_store_once = INIT_ONCE_STATIC_INIT;
 static CRITICAL_SECTION cookie_store_cs;
 static struct list cookie_store_list = LIST_INIT( cookie_store_list );
+static UINT32 cookie_store_count;
 
 static BOOL WINAPI init_cookie_store( INIT_ONCE *once, void *param, void **ctx )
 {
@@ -720,16 +725,56 @@ static DateTime now_datetime(void)
     return dt;
 }
 
+static BOOL is_ip_literal( const WCHAR *host )
+{
+    const WCHAR *p = host;
+    int parts = 0;
+
+    if (!host || !*host) return FALSE;
+    if (host[0] == '[' || wcschr( host, ':' )) return TRUE;
+
+    /* Pure-C IPv4 dotted-quad check (avoids pulling in ws2_32). */
+    while (*p)
+    {
+        unsigned int val = 0;
+        int digits = 0;
+        if (parts >= 4) return FALSE;
+        while (*p >= '0' && *p <= '9')
+        {
+            val = val * 10 + (unsigned int)(*p - '0');
+            if (val > 255) return FALSE;
+            digits++;
+            p++;
+        }
+        if (!digits) return FALSE;
+        parts++;
+        if (*p == '.')
+        {
+            p++;
+            if (!*p) return FALSE;
+        }
+        else if (*p)
+            return FALSE;
+    }
+    return parts == 4;
+}
+
 static BOOL domain_matches( const WCHAR *cookie_domain, BOOL host_only, const WCHAR *host )
 {
-    const WCHAR *d = cookie_domain;
+    const WCHAR *d = cookie_domain, *dot;
     SIZE_T dlen, hlen;
 
     if (!d || !host) return FALSE;
     if (*d == '.') d++;
+    if (!*d) return FALSE;
     if (!wcsicmp( d, host )) return TRUE;
     if (host_only) return FALSE;
+    if (is_ip_literal( host )) return FALSE;
+    /* Refuse a Domain without a dot between two non-empty labels (e.g. "com",
+     * "com."). TODO: public suffix list check can be added later. */
     dlen = wcslen( d );
+    dot = wcschr( d, '.' );
+    if (!dot || dot == d || !dot[1] || d[dlen - 1] == '.') return FALSE;
     hlen = wcslen( host );
     if (hlen > dlen && host[hlen - dlen - 1] == '.' && !wcsicmp( host + hlen - dlen, d ))
         return TRUE;
@@ -764,40 +809,88 @@ static void default_path( const WCHAR *req_path, WCHAR **out )
         *out = wcsdup_len( req_path, (SIZE_T)(slash - req_path) );
 }
 
-static void store_cookie_internal( const WCHAR *name, const WCHAR *value, const WCHAR *domain,
+static SIZE_T utf8_byte_len( const WCHAR *s )
+{
+    int len;
+    if (!s || !*s) return 0;
+    len = WideCharToMultiByte( CP_UTF8, 0, s, -1, NULL, 0, NULL, NULL );
+    return len > 1 ? (SIZE_T)(len - 1) : 0;
+}
+
+static BOOL store_cookie_internal( const WCHAR *name, const WCHAR *value, const WCHAR *domain,
                                    const WCHAR *path, BOOL host_only, BOOL secure, BOOL http_only,
                                    BOOL has_expires, DateTime expires )
 {
-    struct stored_cookie *c, *next;
+    struct stored_cookie *c, *next, *oldest_domain = NULL;
     DateTime now = now_datetime();
     BOOL expired = has_expires && expires.UniversalTime <= now.UniversalTime;
+    UINT32 domain_count = 0;
+    BOOL stored = FALSE;
+
+    if (utf8_byte_len( name ) + utf8_byte_len( value ) > MAX_COOKIE_BYTES)
+        return FALSE;
 
     lock_cookies();
     LIST_FOR_EACH_ENTRY_SAFE( c, next, &cookie_store_list, struct stored_cookie, entry )
     {
+        if (c->has_expires && c->expires.UniversalTime <= now.UniversalTime)
+        {
+            list_remove( &c->entry );
+            free_stored_cookie( c );
+            cookie_store_count--;
+            continue;
+        }
         if (!wcscmp( c->name, name ) && !wcsicmp( c->domain, domain ) && !wcscmp( c->path, path ))
         {
             list_remove( &c->entry );
             free_stored_cookie( c );
+            cookie_store_count--;
+            continue;
+        }
+        if (!wcsicmp( c->domain, domain ))
+        {
+            if (!oldest_domain) oldest_domain = c;
+            domain_count++;
         }
     }
-    if (!expired && (c = calloc( 1, sizeof(*c) )))
+    if (!expired)
     {
-        c->name = wcsdup_len( name, wcslen( name ) );
-        c->value = wcsdup_len( value ? value : L"", value ? wcslen( value ) : 0 );
-        c->domain = wcsdup_len( domain, wcslen( domain ) );
-        c->path = wcsdup_len( path && *path ? path : L"/", path && *path ? wcslen( path ) : 1 );
-        c->host_only = host_only;
-        c->secure = secure;
-        c->http_only = http_only;
-        c->has_expires = has_expires;
-        c->expires = expires;
-        if (c->name && c->value && c->domain && c->path)
-            list_add_tail( &cookie_store_list, &c->entry );
-        else
-            free_stored_cookie( c );
+        if (domain_count >= MAX_COOKIES_PER_DOMAIN && oldest_domain)
+        {
+            list_remove( &oldest_domain->entry );
+            free_stored_cookie( oldest_domain );
+            cookie_store_count--;
+        }
+        if (cookie_store_count >= MAX_COOKIES_TOTAL && !list_empty( &cookie_store_list ))
+        {
+            struct stored_cookie *oldest = LIST_ENTRY( list_head( &cookie_store_list ), struct stored_cookie, entry );
+            list_remove( &oldest->entry );
+            free_stored_cookie( oldest );
+            cookie_store_count--;
+        }
+        if ((c = calloc( 1, sizeof(*c) )))
+        {
+            c->name = wcsdup_len( name, wcslen( name ) );
+            c->value = wcsdup_len( value ? value : L"", value ? wcslen( value ) : 0 );
+            c->domain = wcsdup_len( domain, wcslen( domain ) );
+            c->path = wcsdup_len( path && *path ? path : L"/", path && *path ? wcslen( path ) : 1 );
+            c->host_only = host_only;
+            c->secure = secure;
+            c->http_only = http_only;
+            c->has_expires = has_expires;
+            c->expires = expires;
+            if (c->name && c->value && c->domain && c->path)
+            {
+                list_add_tail( &cookie_store_list, &c->entry );
+                cookie_store_count++;
+                stored = TRUE;
+            }
+            else
+                free_stored_cookie( c );
+        }
     }
     unlock_cookies();
+    return stored;
 }
 
 HRESULT cookie_store_get_header( const WCHAR *scheme, const WCHAR *host, const WCHAR *path, WCHAR **out_header )
@@ -818,6 +911,7 @@ HRESULT cookie_store_get_header( const WCHAR *scheme, const WCHAR *host, const W
         {
             list_remove( &c->entry );
             free_stored_cookie( c );
+            cookie_store_count--;
             continue;
         }
         if (c->secure && !is_https) continue;
@@ -853,8 +947,10 @@ void cookie_store_set_from_header( const WCHAR *scheme, const WCHAR *host, const
 {
     const WCHAR *p, *end, *eq, *semi;
     WCHAR *name = NULL, *value = NULL, *domain = NULL, *cpath = NULL;
-    BOOL host_only = TRUE, secure = FALSE, http_only = FALSE, has_expires = FALSE;
-    DateTime expires = {0};
+    BOOL host_only = TRUE, secure = FALSE, http_only = FALSE;
+    BOOL has_expires = FALSE, has_max_age = FALSE, reject = FALSE;
+    BOOL is_https = scheme && !wcsicmp( scheme, L"https" );
+    DateTime expires = {0}, max_age_expires = {0};
 
     if (!set_cookie || !host) return;
     p = set_cookie;
@@ -892,10 +988,10 @@ void cookie_store_set_from_header( const WCHAR *scheme, const WCHAR *host, const
             vs = aeq + 1; ve = semi;
             http_trim_ows( &as, &ae );
             http_trim_ows( &vs, &ve );
-            if ((ae - as) == 6 && !wcsnicmp( as, L"domain", 6 ) && ve > vs)
+            if ((ae - as) == 6 && !wcsnicmp( as, L"domain", 6 ))
             {
                 const WCHAR *ds = vs;
-                if (*ds == '.') ds++;
+                if (ve > ds && *ds == '.') ds++;
                 if (ve > ds)
                 {
                     WCHAR *tmp = wcsdup_len( ds, (SIZE_T)(ve - ds) );
@@ -905,8 +1001,15 @@ void cookie_store_set_from_header( const WCHAR *scheme, const WCHAR *host, const
                         domain = tmp;
                         host_only = FALSE;
                     }
-                    else free( tmp );
+                    else
+                    {
+                        /* Reject the whole cookie on a mismatched or disallowed Domain. */
+                        free( tmp );
+                        reject = TRUE;
+                    }
                 }
+                else
+                    reject = TRUE;
             }
             else if ((ae - as) == 4 && !wcsnicmp( as, L"path", 4 ) && ve > vs && *vs == '/')
             {
@@ -951,12 +1054,12 @@ void cookie_store_set_from_header( const WCHAR *scheme, const WCHAR *host, const
                     if (valid)
                     {
                         DateTime now = now_datetime();
-                        has_expires = TRUE;
-                        if (neg || secs <= 0) expires.UniversalTime = 0;
+                        has_max_age = TRUE;
+                        if (neg || secs <= 0) max_age_expires.UniversalTime = 0;
                         else if (secs >= (0x7fffffffffffffffLL - now.UniversalTime) / 10000000LL)
-                            expires.UniversalTime = 0x7fffffffffffffffLL;
+                            max_age_expires.UniversalTime = 0x7fffffffffffffffLL;
                         else
-                            expires.UniversalTime = now.UniversalTime + secs * 10000000LL;
+                            max_age_expires.UniversalTime = now.UniversalTime + secs * 10000000LL;
                     }
                     free( tmp );
                 }
@@ -972,10 +1075,19 @@ void cookie_store_set_from_header( const WCHAR *scheme, const WCHAR *host, const
         p = semi;
     }
 
-    if (!domain) domain = wcsdup_len( host, wcslen( host ) );
-    if (!cpath) default_path( path, &cpath );
-    if (domain && cpath)
-        store_cookie_internal( name, value, domain, cpath, host_only, secure, http_only, has_expires, expires );
+    if (!reject && !(secure && !is_https))
+    {
+        /* Max-Age takes precedence over Expires regardless of attribute order. */
+        if (has_max_age)
+        {
+            has_expires = TRUE;
+            expires = max_age_expires;
+        }
+        if (!domain) domain = wcsdup_len( host, wcslen( host ) );
+        if (!cpath) default_path( path, &cpath );
+        if (domain && cpath)
+            store_cookie_internal( name, value, domain, cpath, host_only, secure, http_only, has_expires, expires );
+    }
 
     free( name );
     free( value );
@@ -1085,8 +1197,7 @@ static HRESULT WINAPI cmgr_SetCookieWithThirdParty( IHttpCookieManager *iface, I
             hr = E_INVALIDARG;
         else
         {
-            store_cookie_internal( name, val, dom, path, dom[0] != '.', !!secure, !!http_only, has_exp, expires );
-            *result = TRUE;
+            *result = store_cookie_internal( name, val, dom, path, dom[0] != '.', !!secure, !!http_only, has_exp, expires );
             hr = S_OK;
         }
     }
@@ -1132,6 +1243,7 @@ static HRESULT WINAPI cmgr_DeleteCookie( IHttpCookieManager *iface, IHttpCookie 
             {
                 list_remove( &c->entry );
                 free_stored_cookie( c );
+                cookie_store_count--;
             }
         }
         unlock_cookies();
@@ -1182,6 +1294,7 @@ static HRESULT WINAPI cmgr_GetCookies( IHttpCookieManager *iface, IUriRuntimeCla
         {
             list_remove( &c->entry );
             free_stored_cookie( c );
+            cookie_store_count--;
             continue;
         }
         if (c->secure && !is_https) continue;
@@ -1403,10 +1516,32 @@ static HRESULT WINAPI cevec_IndexOf( IVector_ChainValidationResult *iface, Chain
     return S_OK;
 }
 
+/* Measured on Windows 11 (26300): IgnorableServerCertificateErrors.Append
+ * accepts only these ChainValidationResult values and rejects all others with
+ * E_INVALIDARG without modifying the list. InsertAt, SetAt and ReplaceAll apply
+ * the same check by analogy (unmeasured on Windows). */
+static BOOL is_ignorable_cert_error( ChainValidationResult item )
+{
+    switch (item)
+    {
+    case ChainValidationResult_Untrusted:
+    case ChainValidationResult_Expired:
+    case ChainValidationResult_IncompleteChain:
+    case ChainValidationResult_WrongUsage:
+    case ChainValidationResult_InvalidName:
+    case ChainValidationResult_RevocationInformationMissing:
+    case ChainValidationResult_RevocationFailure:
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
 static HRESULT WINAPI cevec_SetAt( IVector_ChainValidationResult *iface, UINT32 index, ChainValidationResult item )
 {
     struct cert_err_vec *impl = impl_from_IVector_ChainValidationResult( iface );
     HRESULT hr = S_OK;
+    if (!is_ignorable_cert_error( item )) return E_INVALIDARG;
     EnterCriticalSection( &impl->cs );
     if (index >= impl->count) hr = E_BOUNDS;
     else impl->items[index] = item;
@@ -1419,6 +1554,7 @@ static HRESULT WINAPI cevec_InsertAt( IVector_ChainValidationResult *iface, UINT
     struct cert_err_vec *impl = impl_from_IVector_ChainValidationResult( iface );
     HRESULT hr = S_OK;
 
+    if (!is_ignorable_cert_error( item )) return E_INVALIDARG;
     EnterCriticalSection( &impl->cs );
     if (index > impl->count) hr = E_BOUNDS;
     else
@@ -1459,6 +1595,7 @@ static HRESULT WINAPI cevec_RemoveAt( IVector_ChainValidationResult *iface, UINT
 static HRESULT WINAPI cevec_Append( IVector_ChainValidationResult *iface, ChainValidationResult item )
 {
     struct cert_err_vec *impl = impl_from_IVector_ChainValidationResult( iface );
+    if (!is_ignorable_cert_error( item )) return E_INVALIDARG;
     EnterCriticalSection( &impl->cs );
     if (impl->count == impl->cap)
     {
@@ -1512,6 +1649,10 @@ static HRESULT WINAPI cevec_GetMany( IVector_ChainValidationResult *iface, UINT3
 static HRESULT WINAPI cevec_ReplaceAll( IVector_ChainValidationResult *iface, UINT32 count, ChainValidationResult *items )
 {
     struct cert_err_vec *impl = impl_from_IVector_ChainValidationResult( iface );
+    UINT32 i;
+    if (count && !items) return E_POINTER;
+    for (i = 0; i < count; i++)
+        if (!is_ignorable_cert_error( items[i] )) return E_INVALIDARG;
     EnterCriticalSection( &impl->cs );
     if (count > impl->cap)
     {
@@ -1722,12 +1863,18 @@ HRESULT cert_error_vector_get_snapshot( IVector_ChainValidationResult *vec, Chai
     return S_OK;
 }
 
-HRESULT empty_cert_error_vector_view_create( IVectorView_ChainValidationResult **out )
+HRESULT cert_error_vector_view_create( const ChainValidationResult *items, UINT32 count,
+                                       IVectorView_ChainValidationResult **out )
 {
     struct cert_err_vec *impl;
-    HRESULT hr = cert_err_vec_new( FALSE, NULL, 0, &impl );
+    HRESULT hr = cert_err_vec_new( FALSE, items, count, &impl );
     if (SUCCEEDED(hr)) *out = &impl->IVectorView_ChainValidationResult_iface;
     return hr;
+}
+
+HRESULT empty_cert_error_vector_view_create( IVectorView_ChainValidationResult **out )
+{
+    return cert_error_vector_view_create( NULL, 0, out );
 }
 
 /* ---- Empty IVectorView<Certificate *> ---- */

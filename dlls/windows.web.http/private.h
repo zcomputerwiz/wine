@@ -212,6 +212,7 @@ enum http_async_result_kind
 void http_async_op_report_http_progress( struct http_async_op *op, const HttpProgress *progress );
 void http_async_op_report_u64_progress( struct http_async_op *op, UINT64 progress );
 BOOL http_async_op_is_canceled( struct http_async_op *op );
+HANDLE http_async_op_get_cancel_event( struct http_async_op *op );
 void http_async_op_addref( struct http_async_op *op );
 void http_async_op_release( struct http_async_op *op );
 
@@ -256,6 +257,8 @@ HRESULT async_content_string_create( http_async_work_cb work_cb, http_async_canc
 /* ---- Generic HTTP/Cookie/Cert vectors (cookies.c / filter.c) ---- */
 
 HRESULT cert_error_vector_create( IVector_ChainValidationResult **out );
+HRESULT cert_error_vector_view_create( const ChainValidationResult *items, UINT32 count,
+                                       IVectorView_ChainValidationResult **out );
 HRESULT cert_error_vector_get_snapshot( IVector_ChainValidationResult *vec, ChainValidationResult **items, UINT32 *count );
 HRESULT empty_cert_vector_view_create( IVectorView_Certificate **out );
 HRESULT empty_cert_error_vector_view_create( IVectorView_ChainValidationResult **out );
@@ -359,14 +362,24 @@ HRESULT header_product_info_collection_create( header_collection_sync_cb cb, voi
 HRESULT header_transfer_coding_collection_create( header_collection_sync_cb cb, void *ctx,
                                                   IHttpTransferCodingHeaderValueCollection **out );
 
+/* ---- Shared WinHTTP transfer object (content.c) ---- */
+
+struct http_transfer;
+
+struct http_transfer *http_transfer_create( HINTERNET hsession, HINTERNET hconnect, HINTERNET hrequest );
+void http_transfer_addref( struct http_transfer *tr );
+void http_transfer_release( struct http_transfer *tr );
+void http_transfer_close( struct http_transfer *tr );
+void http_transfer_set_body_info( struct http_transfer *tr, BOOL has_cl, UINT64 content_len );
+HRESULT http_transfer_read( struct http_transfer *tr, void *buf, DWORD to_read, DWORD *out_read );
+
 /* ---- Content (content.c) ---- */
 
 HRESULT http_string_content_create( HSTRING content, UnicodeEncoding encoding, HSTRING media_type, IHttpContent **out );
 HRESULT http_buffer_content_create( IBuffer *buffer, UINT32 offset, UINT32 count, BOOL use_range, IHttpContent **out );
 HRESULT http_stream_content_create( IInputStream *stream, IHttpContent **out );
 HRESULT http_form_content_create( IIterable_IKeyValuePair_HSTRING_HSTRING *items, IHttpContent **out );
-HRESULT http_response_stream_content_create( HINTERNET hsession, HINTERNET hconnect, HINTERNET hrequest,
-                                             IHttpContent **out );
+HRESULT http_response_stream_content_create( struct http_transfer *tr, IHttpContent **out );
 
 /* ---- Messages (message.c) ---- */
 

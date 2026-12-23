@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include "private.h"
 #include "async.h"
+#include "wincrypt.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(http);
 
@@ -70,11 +71,21 @@ static HRESULT WINAPI cc_GetTL( IHttpCacheControl *i, TrustLevel *l )
 static HRESULT WINAPI cc_get_ReadBehavior( IHttpCacheControl *i, HttpCacheReadBehavior *v )
 { if (!v) return E_POINTER; *v = (HttpCacheReadBehavior)InterlockedCompareExchange( &cc_from_iface( i )->read_behavior, 0, 0 ); return S_OK; }
 static HRESULT WINAPI cc_put_ReadBehavior( IHttpCacheControl *i, HttpCacheReadBehavior v )
-{ InterlockedExchange( &cc_from_iface( i )->read_behavior, v ); return S_OK; }
+{
+    if (v != HttpCacheReadBehavior_Default)
+        FIXME( "CacheControl.ReadBehavior %d is stored only and not used.\n", v );
+    InterlockedExchange( &cc_from_iface( i )->read_behavior, v );
+    return S_OK;
+}
 static HRESULT WINAPI cc_get_WriteBehavior( IHttpCacheControl *i, HttpCacheWriteBehavior *v )
 { if (!v) return E_POINTER; *v = (HttpCacheWriteBehavior)InterlockedCompareExchange( &cc_from_iface( i )->write_behavior, 0, 0 ); return S_OK; }
 static HRESULT WINAPI cc_put_WriteBehavior( IHttpCacheControl *i, HttpCacheWriteBehavior v )
-{ InterlockedExchange( &cc_from_iface( i )->write_behavior, v ); return S_OK; }
+{
+    if (v != HttpCacheWriteBehavior_Default)
+        FIXME( "CacheControl.WriteBehavior %d is stored only and not used.\n", v );
+    InterlockedExchange( &cc_from_iface( i )->write_behavior, v );
+    return S_OK;
+}
 
 static const IHttpCacheControlVtbl cache_control_vtbl =
 {
@@ -83,6 +94,13 @@ static const IHttpCacheControlVtbl cache_control_vtbl =
 };
 
 /* ---- HttpBaseProtocolFilter ---- */
+
+struct cert_val_handler
+{
+    struct list entry;
+    EventRegistrationToken token;
+    ITypedEventHandler_HttpBaseProtocolFilter_HttpServerCustomValidationRequestedEventArgs *handler;
+};
 
 struct http_filter
 {
@@ -112,6 +130,7 @@ struct http_filter
     ICertificate *client_cert;
     IPasswordCredential *proxy_cred;
     IPasswordCredential *server_cred;
+    struct list cert_val_handlers;
 };
 
 static inline struct http_filter *filter_from_iface( IHttpBaseProtocolFilter *iface )
@@ -153,6 +172,13 @@ static ULONG WINAPI filter_Release( IHttpBaseProtocolFilter *iface )
     ULONG ref = InterlockedDecrement( &f->ref );
     if (!ref)
     {
+        struct cert_val_handler *h, *next;
+        LIST_FOR_EACH_ENTRY_SAFE( h, next, &f->cert_val_handlers, struct cert_val_handler, entry )
+        {
+            list_remove( &h->entry );
+            ITypedEventHandler_HttpBaseProtocolFilter_HttpServerCustomValidationRequestedEventArgs_Release( h->handler );
+            free( h );
+        }
         if (f->cache_control) IHttpCacheControl_Release( f->cache_control );
         if (f->cookie_manager) IHttpCookieManager_Release( f->cookie_manager );
         if (f->ignorable_errors) IVector_ChainValidationResult_Release( f->ignorable_errors );
@@ -224,7 +250,11 @@ static HRESULT WINAPI filter_get_CookieManager( IHttpBaseProtocolFilter *i, IHtt
 static HRESULT WINAPI filter_get_ClientCertificate( IHttpBaseProtocolFilter *i, ICertificate **v )
 { struct http_filter *f = filter_from_iface( i ); return get_iface_field( f, (IUnknown **)&f->client_cert, (IUnknown **)v ); }
 static HRESULT WINAPI filter_put_ClientCertificate( IHttpBaseProtocolFilter *i, ICertificate *v )
-{ struct http_filter *f = filter_from_iface( i ); return set_iface_field( f, (IUnknown **)&f->client_cert, (IUnknown *)v ); }
+{
+    struct http_filter *f = filter_from_iface( i );
+    if (v) FIXME( "ClientCertificate %p is stored only and not used.\n", v );
+    return set_iface_field( f, (IUnknown **)&f->client_cert, (IUnknown *)v );
+}
 static HRESULT WINAPI filter_get_IgnorableErrors( IHttpBaseProtocolFilter *i, IVector_ChainValidationResult **v )
 { if (!v) return E_POINTER; IVector_ChainValidationResult_AddRef( (*v = filter_from_iface( i )->ignorable_errors) ); return S_OK; }
 static HRESULT WINAPI filter_get_MaxConnections( IHttpBaseProtocolFilter *i, UINT32 *v )
@@ -234,11 +264,19 @@ static HRESULT WINAPI filter_put_MaxConnections( IHttpBaseProtocolFilter *i, UIN
 static HRESULT WINAPI filter_get_ProxyCredential( IHttpBaseProtocolFilter *i, IPasswordCredential **v )
 { struct http_filter *f = filter_from_iface( i ); return get_iface_field( f, (IUnknown **)&f->proxy_cred, (IUnknown **)v ); }
 static HRESULT WINAPI filter_put_ProxyCredential( IHttpBaseProtocolFilter *i, IPasswordCredential *v )
-{ struct http_filter *f = filter_from_iface( i ); return set_iface_field( f, (IUnknown **)&f->proxy_cred, (IUnknown *)v ); }
+{
+    struct http_filter *f = filter_from_iface( i );
+    if (v) FIXME( "ProxyCredential %p is stored only and not used.\n", v );
+    return set_iface_field( f, (IUnknown **)&f->proxy_cred, (IUnknown *)v );
+}
 static HRESULT WINAPI filter_get_ServerCredential( IHttpBaseProtocolFilter *i, IPasswordCredential **v )
 { struct http_filter *f = filter_from_iface( i ); return get_iface_field( f, (IUnknown **)&f->server_cred, (IUnknown **)v ); }
 static HRESULT WINAPI filter_put_ServerCredential( IHttpBaseProtocolFilter *i, IPasswordCredential *v )
-{ struct http_filter *f = filter_from_iface( i ); return set_iface_field( f, (IUnknown **)&f->server_cred, (IUnknown *)v ); }
+{
+    struct http_filter *f = filter_from_iface( i );
+    if (v) FIXME( "ServerCredential %p is stored only and not used.\n", v );
+    return set_iface_field( f, (IUnknown **)&f->server_cred, (IUnknown *)v );
+}
 
 static const IHttpBaseProtocolFilterVtbl filter_vtbl =
 {
@@ -259,7 +297,12 @@ DEFINE_IINSPECTABLE( filter2, IHttpBaseProtocolFilter2, struct http_filter, IHtt
 static HRESULT WINAPI filter2_get_MaxVersion( IHttpBaseProtocolFilter2 *i, HttpVersion *v )
 { if (!v) return E_POINTER; *v = (HttpVersion)InterlockedCompareExchange( &impl_from_IHttpBaseProtocolFilter2( i )->max_version, 0, 0 ); return S_OK; }
 static HRESULT WINAPI filter2_put_MaxVersion( IHttpBaseProtocolFilter2 *i, HttpVersion v )
-{ InterlockedExchange( &impl_from_IHttpBaseProtocolFilter2( i )->max_version, v ); return S_OK; }
+{
+    if (v != HttpVersion_Http20)
+        FIXME( "MaxVersion %d is stored only and not used.\n", v );
+    InterlockedExchange( &impl_from_IHttpBaseProtocolFilter2( i )->max_version, v );
+    return S_OK;
+}
 static const IHttpBaseProtocolFilter2Vtbl filter2_vtbl =
 { filter2_QueryInterface, filter2_AddRef, filter2_Release, filter2_GetIids, filter2_GetRuntimeClassName, filter2_GetTrustLevel,
   filter2_get_MaxVersion, filter2_put_MaxVersion };
@@ -279,13 +322,41 @@ static HRESULT WINAPI filter4_add_ServerCustomValidationRequested( IHttpBaseProt
         EventRegistrationToken *token )
 {
     struct http_filter *f = impl_from_IHttpBaseProtocolFilter4( i );
+    struct cert_val_handler *node;
+
     if (!h || !token) return E_INVALIDARG;
-    FIXME( "ServerCustomValidationRequested handler is stored only; custom validation callback is not invoked.\n" );
-    token->value = InterlockedIncrement( &f->next_token );
+    if (!(node = malloc( sizeof(*node) ))) return E_OUTOFMEMORY;
+    node->token.value = InterlockedIncrement( &f->next_token );
+    ITypedEventHandler_HttpBaseProtocolFilter_HttpServerCustomValidationRequestedEventArgs_AddRef( (node->handler = h) );
+    EnterCriticalSection( &f->cs );
+    list_add_tail( &f->cert_val_handlers, &node->entry );
+    LeaveCriticalSection( &f->cs );
+    *token = node->token;
     return S_OK;
 }
 static HRESULT WINAPI filter4_remove_ServerCustomValidationRequested( IHttpBaseProtocolFilter4 *i, EventRegistrationToken token )
-{ return S_OK; }
+{
+    struct http_filter *f = impl_from_IHttpBaseProtocolFilter4( i );
+    struct cert_val_handler *node, *found = NULL;
+
+    EnterCriticalSection( &f->cs );
+    LIST_FOR_EACH_ENTRY( node, &f->cert_val_handlers, struct cert_val_handler, entry )
+    {
+        if (node->token.value == token.value)
+        {
+            list_remove( &node->entry );
+            found = node;
+            break;
+        }
+    }
+    LeaveCriticalSection( &f->cs );
+    if (found)
+    {
+        ITypedEventHandler_HttpBaseProtocolFilter_HttpServerCustomValidationRequestedEventArgs_Release( found->handler );
+        free( found );
+    }
+    return S_OK;
+}
 static HRESULT WINAPI filter4_ClearAuthenticationCache( IHttpBaseProtocolFilter4 *i ) { return S_OK; }
 static const IHttpBaseProtocolFilter4Vtbl filter4_vtbl =
 { filter4_QueryInterface, filter4_AddRef, filter4_Release, filter4_GetIids, filter4_GetRuntimeClassName, filter4_GetTrustLevel,
@@ -309,6 +380,8 @@ static BOOL is_content_header_name( const WCHAR *name )
            !wcsicmp( name, L"Expires" ) || !wcsicmp( name, L"Last-Modified" );
 }
 
+/* Errors explicitly listed by the program in IgnorableServerCertificateErrors
+ * are ignored (as on Windows), and no other error. */
 static DWORD compute_security_flags( struct http_filter *f )
 {
     ChainValidationResult *items = NULL;
@@ -324,11 +397,468 @@ static DWORD compute_security_flags( struct http_filter *f )
         case ChainValidationResult_Expired: flags |= SECURITY_FLAG_IGNORE_CERT_DATE_INVALID; break;
         case ChainValidationResult_InvalidName: flags |= SECURITY_FLAG_IGNORE_CERT_CN_INVALID; break;
         case ChainValidationResult_WrongUsage: flags |= SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE; break;
+        case ChainValidationResult_IncompleteChain:
+            FIXME( "IgnorableServerCertificateErrors: IncompleteChain cannot be ignored separately by WinHTTP.\n" );
+            break;
+        case ChainValidationResult_RevocationInformationMissing:
+            FIXME( "IgnorableServerCertificateErrors: RevocationInformationMissing cannot be ignored by WinHTTP.\n" );
+            break;
+        case ChainValidationResult_RevocationFailure:
+            FIXME( "IgnorableServerCertificateErrors: RevocationFailure cannot be ignored by WinHTTP.\n" );
+            break;
         default: break;
         }
     }
     free( items );
     return flags;
+}
+
+/* ---- ServerCustomValidationRequested event args & deferral ---- */
+
+struct cert_val_args
+{
+    IHttpServerCustomValidationRequestedEventArgs IHttpServerCustomValidationRequestedEventArgs_iface;
+    LONG ref;
+    CRITICAL_SECTION cs;
+    IHttpRequestMessage *request;
+    SocketSslErrorSeverity severity;
+    IVectorView_ChainValidationResult *errors;
+    IVectorView_Certificate *intermediates;
+    BOOL rejected;
+    UINT32 pending_deferrals;
+    HANDLE deferral_done_event;
+};
+
+struct cert_val_deferral
+{
+    IDeferral IDeferral_iface;
+    IClosable IClosable_iface;
+    LONG ref;
+    struct cert_val_args *args;
+    BOOL completed;
+};
+
+static inline struct cert_val_args *cva_from_iface( IHttpServerCustomValidationRequestedEventArgs *i )
+{ return CONTAINING_RECORD( i, struct cert_val_args, IHttpServerCustomValidationRequestedEventArgs_iface ); }
+
+static inline struct cert_val_deferral *cvd_from_iface( IDeferral *i )
+{ return CONTAINING_RECORD( i, struct cert_val_deferral, IDeferral_iface ); }
+
+static HRESULT WINAPI cvd_QI( IDeferral *i, REFIID iid, void **out )
+{
+    struct cert_val_deferral *d = cvd_from_iface( i );
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
+        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IDeferral ))
+        *out = &d->IDeferral_iface;
+    else if (IsEqualGUID( iid, &IID_IClosable ))
+        *out = &d->IClosable_iface;
+    else return E_NOINTERFACE;
+    IInspectable_AddRef( (IInspectable *)*out );
+    return S_OK;
+}
+static ULONG WINAPI cvd_AddRef( IDeferral *i )
+{ return InterlockedIncrement( &cvd_from_iface( i )->ref ); }
+static ULONG WINAPI cvd_Release( IDeferral *i )
+{
+    struct cert_val_deferral *d = cvd_from_iface( i );
+    ULONG ref = InterlockedDecrement( &d->ref );
+    if (!ref)
+    {
+        IHttpServerCustomValidationRequestedEventArgs_Release( &d->args->IHttpServerCustomValidationRequestedEventArgs_iface );
+        free( d );
+    }
+    return ref;
+}
+static HRESULT WINAPI cvd_GetIids( IDeferral *i, ULONG *c, IID **iids )
+{
+    IID *l;
+    if (!c || !iids) return E_POINTER;
+    if (!(l = CoTaskMemAlloc( 2 * sizeof(*l) ))) return E_OUTOFMEMORY;
+    l[0] = IID_IDeferral; l[1] = IID_IClosable;
+    *c = 2; *iids = l; return S_OK;
+}
+static HRESULT WINAPI cvd_GetRCN( IDeferral *i, HSTRING *n )
+{ if (!n) return E_POINTER; return create_hstring_literal( RuntimeClass_Windows_Foundation_Deferral, n ); }
+static HRESULT WINAPI cvd_GetTL( IDeferral *i, TrustLevel *l )
+{ if (!l) return E_POINTER; *l = BaseTrust; return S_OK; }
+static HRESULT WINAPI cvd_Complete( IDeferral *i )
+{
+    struct cert_val_deferral *d = cvd_from_iface( i );
+    struct cert_val_args *a = d->args;
+
+    EnterCriticalSection( &a->cs );
+    if (!d->completed)
+    {
+        d->completed = TRUE;
+        if (a->pending_deferrals && !--a->pending_deferrals)
+            SetEvent( a->deferral_done_event );
+    }
+    LeaveCriticalSection( &a->cs );
+    return S_OK;
+}
+static const IDeferralVtbl cvd_vtbl =
+{
+    cvd_QI, cvd_AddRef, cvd_Release, cvd_GetIids, cvd_GetRCN, cvd_GetTL, cvd_Complete,
+};
+
+DEFINE_IINSPECTABLE_( cvd_close, IClosable, struct cert_val_deferral, cvd_from_IClosable, IClosable_iface, &impl->IDeferral_iface )
+static HRESULT WINAPI cvd_close_Close( IClosable *i )
+{
+    return cvd_Complete( &cvd_from_IClosable( i )->IDeferral_iface );
+}
+static const IClosableVtbl cvd_close_vtbl =
+{
+    cvd_close_QueryInterface, cvd_close_AddRef, cvd_close_Release,
+    cvd_close_GetIids, cvd_close_GetRuntimeClassName, cvd_close_GetTrustLevel,
+    cvd_close_Close,
+};
+
+static HRESULT WINAPI cva_QI( IHttpServerCustomValidationRequestedEventArgs *i, REFIID iid, void **out )
+{
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
+        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IHttpServerCustomValidationRequestedEventArgs ))
+    {
+        IHttpServerCustomValidationRequestedEventArgs_AddRef( (*out = i) );
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI cva_AddRef( IHttpServerCustomValidationRequestedEventArgs *i )
+{ return InterlockedIncrement( &cva_from_iface( i )->ref ); }
+static ULONG WINAPI cva_Release( IHttpServerCustomValidationRequestedEventArgs *i )
+{
+    struct cert_val_args *a = cva_from_iface( i );
+    ULONG ref = InterlockedDecrement( &a->ref );
+    if (!ref)
+    {
+        if (a->request) IHttpRequestMessage_Release( a->request );
+        if (a->errors) IVectorView_ChainValidationResult_Release( a->errors );
+        if (a->intermediates) IVectorView_Certificate_Release( a->intermediates );
+        if (a->deferral_done_event) CloseHandle( a->deferral_done_event );
+        DeleteCriticalSection( &a->cs );
+        free( a );
+    }
+    return ref;
+}
+static HRESULT WINAPI cva_GetIids( IHttpServerCustomValidationRequestedEventArgs *i, ULONG *c, IID **iids )
+{
+    IID *l;
+    if (!c || !iids) return E_POINTER;
+    if (!(l = CoTaskMemAlloc( sizeof(*l) ))) return E_OUTOFMEMORY;
+    *l = IID_IHttpServerCustomValidationRequestedEventArgs;
+    *c = 1; *iids = l; return S_OK;
+}
+static HRESULT WINAPI cva_GetRCN( IHttpServerCustomValidationRequestedEventArgs *i, HSTRING *n )
+{ if (!n) return E_POINTER; return create_hstring_literal( RuntimeClass_Windows_Web_Http_Filters_HttpServerCustomValidationRequestedEventArgs, n ); }
+static HRESULT WINAPI cva_GetTL( IHttpServerCustomValidationRequestedEventArgs *i, TrustLevel *l )
+{ if (!l) return E_POINTER; *l = BaseTrust; return S_OK; }
+static HRESULT WINAPI cva_get_RequestMessage( IHttpServerCustomValidationRequestedEventArgs *i, IHttpRequestMessage **v )
+{
+    struct cert_val_args *a = cva_from_iface( i );
+    if (!v) return E_POINTER;
+    if ((*v = a->request)) IHttpRequestMessage_AddRef( *v );
+    return S_OK;
+}
+static HRESULT WINAPI cva_get_ServerCertificate( IHttpServerCustomValidationRequestedEventArgs *i, ICertificate **v )
+{
+    if (!v) return E_POINTER;
+    *v = NULL;
+    FIXME( "Wine has no Windows.Security.Cryptography.Certificates.Certificate implementation; returning NULL.\n" );
+    return S_OK;
+}
+static HRESULT WINAPI cva_get_ServerCertificateErrorSeverity( IHttpServerCustomValidationRequestedEventArgs *i, SocketSslErrorSeverity *v )
+{
+    if (!v) return E_POINTER;
+    *v = cva_from_iface( i )->severity;
+    return S_OK;
+}
+static HRESULT WINAPI cva_get_ServerCertificateErrors( IHttpServerCustomValidationRequestedEventArgs *i, IVectorView_ChainValidationResult **v )
+{
+    if (!v) return E_POINTER;
+    IVectorView_ChainValidationResult_AddRef( (*v = cva_from_iface( i )->errors) );
+    return S_OK;
+}
+static HRESULT WINAPI cva_get_ServerIntermediateCertificates( IHttpServerCustomValidationRequestedEventArgs *i, IVectorView_Certificate **v )
+{
+    if (!v) return E_POINTER;
+    IVectorView_Certificate_AddRef( (*v = cva_from_iface( i )->intermediates) );
+    return S_OK;
+}
+static HRESULT WINAPI cva_Reject( IHttpServerCustomValidationRequestedEventArgs *i )
+{
+    struct cert_val_args *a = cva_from_iface( i );
+    EnterCriticalSection( &a->cs );
+    a->rejected = TRUE;
+    LeaveCriticalSection( &a->cs );
+    return S_OK;
+}
+static HRESULT WINAPI cva_GetDeferral( IHttpServerCustomValidationRequestedEventArgs *i, IDeferral **result )
+{
+    struct cert_val_args *a = cva_from_iface( i );
+    struct cert_val_deferral *d;
+
+    if (!result) return E_POINTER;
+    *result = NULL;
+    if (!(d = calloc( 1, sizeof(*d) ))) return E_OUTOFMEMORY;
+    d->IDeferral_iface.lpVtbl = &cvd_vtbl;
+    d->IClosable_iface.lpVtbl = &cvd_close_vtbl;
+    d->ref = 1;
+    d->args = a;
+    cva_AddRef( i );
+    EnterCriticalSection( &a->cs );
+    a->pending_deferrals++;
+    ResetEvent( a->deferral_done_event );
+    LeaveCriticalSection( &a->cs );
+    *result = &d->IDeferral_iface;
+    return S_OK;
+}
+
+static const IHttpServerCustomValidationRequestedEventArgsVtbl cva_vtbl =
+{
+    cva_QI, cva_AddRef, cva_Release, cva_GetIids, cva_GetRCN, cva_GetTL,
+    cva_get_RequestMessage, cva_get_ServerCertificate, cva_get_ServerCertificateErrorSeverity,
+    cva_get_ServerCertificateErrors, cva_get_ServerIntermediateCertificates,
+    cva_Reject, cva_GetDeferral,
+};
+
+struct cert_val_ctx
+{
+    struct http_filter *filter;
+    IHttpRequestMessage *request;
+    const WCHAR *host;
+    DWORD sec_flags;
+    struct http_async_op *op;
+    ITypedEventHandler_HttpBaseProtocolFilter_HttpServerCustomValidationRequestedEventArgs **handlers;
+    UINT32 handler_count;
+    ChainValidationResult *ignorable;
+    UINT32 ignorable_count;
+    DWORD err;
+};
+
+static BOOL error_in_list( ChainValidationResult err, const ChainValidationResult *list, UINT32 count )
+{
+    UINT32 i;
+    for (i = 0; i < count; i++)
+        if (list[i] == err) return TRUE;
+    return FALSE;
+}
+
+static HRESULT collect_chain_errors( const CERT_CHAIN_CONTEXT *chain, const WCHAR *host, DWORD sec_flags,
+                                     const ChainValidationResult *ignorable, UINT32 ignorable_count,
+                                     IVectorView_ChainValidationResult **out_view,
+                                     SocketSslErrorSeverity *out_severity )
+{
+    ChainValidationResult errs[16];
+    UINT32 count = 0, i;
+    DWORD st = chain->TrustStatus.dwErrorStatus;
+    DWORD known = 0;
+    BOOL all_ignorable = TRUE;
+
+    *out_view = NULL;
+    *out_severity = SocketSslErrorSeverity_None;
+
+    if (st & CERT_TRUST_IS_NOT_TIME_VALID) { errs[count++] = ChainValidationResult_Expired; known |= CERT_TRUST_IS_NOT_TIME_VALID; }
+    if (st & CERT_TRUST_IS_UNTRUSTED_ROOT) { errs[count++] = ChainValidationResult_Untrusted; known |= CERT_TRUST_IS_UNTRUSTED_ROOT; }
+    if (st & CERT_TRUST_IS_PARTIAL_CHAIN) { errs[count++] = ChainValidationResult_IncompleteChain; known |= CERT_TRUST_IS_PARTIAL_CHAIN; }
+    if (st & CERT_TRUST_IS_REVOKED) { errs[count++] = ChainValidationResult_Revoked; known |= CERT_TRUST_IS_REVOKED; }
+    if (st & CERT_TRUST_IS_NOT_VALID_FOR_USAGE) { errs[count++] = ChainValidationResult_WrongUsage; known |= CERT_TRUST_IS_NOT_VALID_FOR_USAGE; }
+    if (st & CERT_TRUST_IS_NOT_SIGNATURE_VALID) { errs[count++] = ChainValidationResult_InvalidSignature; known |= CERT_TRUST_IS_NOT_SIGNATURE_VALID; }
+    if (st & CERT_TRUST_INVALID_POLICY_CONSTRAINTS) { errs[count++] = ChainValidationResult_InvalidCertificateAuthorityPolicy; known |= CERT_TRUST_INVALID_POLICY_CONSTRAINTS; }
+    if (st & CERT_TRUST_INVALID_BASIC_CONSTRAINTS) { errs[count++] = ChainValidationResult_BasicConstraintsError; known |= CERT_TRUST_INVALID_BASIC_CONSTRAINTS; }
+    if (st & CERT_TRUST_HAS_NOT_SUPPORTED_CRITICAL_EXT) { errs[count++] = ChainValidationResult_UnknownCriticalExtension; known |= CERT_TRUST_HAS_NOT_SUPPORTED_CRITICAL_EXT; }
+    if (st & CERT_TRUST_REVOCATION_STATUS_UNKNOWN) { errs[count++] = ChainValidationResult_RevocationInformationMissing; known |= CERT_TRUST_REVOCATION_STATUS_UNKNOWN; }
+    if (st & CERT_TRUST_IS_OFFLINE_REVOCATION) { errs[count++] = ChainValidationResult_RevocationFailure; known |= CERT_TRUST_IS_OFFLINE_REVOCATION; }
+    if (st & ~known) errs[count++] = ChainValidationResult_OtherErrors;
+
+    {
+        CERT_CHAIN_CONTEXT copy = *chain;
+        SSL_EXTRA_CERT_CHAIN_POLICY_PARA ssl_para;
+        CERT_CHAIN_POLICY_PARA para;
+        CERT_CHAIN_POLICY_STATUS status = { sizeof(status) };
+
+        copy.TrustStatus.dwErrorStatus = 0;
+        memset( &ssl_para, 0, sizeof(ssl_para) );
+        ssl_para.cbSize = sizeof(ssl_para);
+        ssl_para.dwAuthType = AUTHTYPE_SERVER;
+        ssl_para.fdwChecks = sec_flags;
+        ssl_para.pwszServerName = (WCHAR *)host;
+        para.cbSize = sizeof(para);
+        para.dwFlags = 0;
+        para.pvExtraPolicyPara = &ssl_para;
+        if (CertVerifyCertificateChainPolicy( CERT_CHAIN_POLICY_SSL, &copy, &para, &status ) && status.dwError)
+        {
+            if (status.dwError == CERT_E_CN_NO_MATCH) errs[count++] = ChainValidationResult_InvalidName;
+            else errs[count++] = ChainValidationResult_OtherErrors;
+        }
+    }
+
+    if (count)
+    {
+        for (i = 0; i < count; i++)
+            if (!error_in_list( errs[i], ignorable, ignorable_count )) { all_ignorable = FALSE; break; }
+        *out_severity = all_ignorable ? SocketSslErrorSeverity_Ignorable : SocketSslErrorSeverity_Fatal;
+    }
+
+    return cert_error_vector_view_create( errs, count, out_view );
+}
+
+static void snapshot_cert_val_handlers( struct http_filter *f,
+                                        ITypedEventHandler_HttpBaseProtocolFilter_HttpServerCustomValidationRequestedEventArgs ***out_handlers,
+                                        UINT32 *out_count, HRESULT *out_hr )
+{
+    struct cert_val_handler *node;
+    UINT32 count = 0, i = 0;
+    ITypedEventHandler_HttpBaseProtocolFilter_HttpServerCustomValidationRequestedEventArgs **arr = NULL;
+
+    *out_handlers = NULL;
+    *out_count = 0;
+    *out_hr = S_OK;
+
+    EnterCriticalSection( &f->cs );
+    LIST_FOR_EACH_ENTRY( node, &f->cert_val_handlers, struct cert_val_handler, entry )
+        count++;
+    if (count)
+    {
+        if (!(arr = malloc( count * sizeof(*arr) )))
+            *out_hr = E_OUTOFMEMORY;
+        else
+        {
+            LIST_FOR_EACH_ENTRY( node, &f->cert_val_handlers, struct cert_val_handler, entry )
+                ITypedEventHandler_HttpBaseProtocolFilter_HttpServerCustomValidationRequestedEventArgs_AddRef( (arr[i++] = node->handler) );
+            *out_handlers = arr;
+            *out_count = count;
+        }
+    }
+    LeaveCriticalSection( &f->cs );
+}
+
+static void free_cert_val_handlers(
+        ITypedEventHandler_HttpBaseProtocolFilter_HttpServerCustomValidationRequestedEventArgs **handlers,
+        UINT32 count )
+{
+    UINT32 i;
+    for (i = 0; i < count; i++)
+        ITypedEventHandler_HttpBaseProtocolFilter_HttpServerCustomValidationRequestedEventArgs_Release( handlers[i] );
+    free( handlers );
+}
+
+static void CALLBACK winhttp_sending_request_cb( HINTERNET hreq, DWORD_PTR ctx_ptr, DWORD status,
+                                                 void *info, DWORD info_len )
+{
+    struct cert_val_ctx *cv = (struct cert_val_ctx *)ctx_ptr;
+    const CERT_CONTEXT *cert = NULL;
+    const CERT_CHAIN_CONTEXT *chain = NULL;
+    IVectorView_ChainValidationResult *errors_view = NULL;
+    IVectorView_Certificate *intermediates_view = NULL;
+    SocketSslErrorSeverity severity = SocketSslErrorSeverity_None;
+    struct cert_val_args *args = NULL;
+    DWORD sz, i;
+    BOOL any_failed = FALSE, canceled = FALSE, rejected = FALSE, wait_deferral = FALSE;
+
+    if (status != WINHTTP_CALLBACK_STATUS_SENDING_REQUEST) return;
+    if (!cv)
+    {
+        SetLastError( ERROR_WINHTTP_SECURE_INVALID_CERT );
+        return;
+    }
+    if (cv->op && http_async_op_is_canceled( cv->op ))
+    {
+        cv->err = ERROR_WINHTTP_OPERATION_CANCELLED;
+        SetLastError( cv->err );
+        return;
+    }
+
+    sz = sizeof(cert);
+    if (!WinHttpQueryOption( hreq, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &cert, &sz ) || !cert)
+    {
+        cv->err = ERROR_WINHTTP_SECURE_INVALID_CERT;
+        SetLastError( cv->err );
+        return;
+    }
+
+    sz = sizeof(chain);
+    if (!WinHttpQueryOption( hreq, WINHTTP_OPTION_SERVER_CERT_CHAIN_CONTEXT, &chain, &sz ) || !chain)
+    {
+        CertFreeCertificateContext( cert );
+        cv->err = ERROR_WINHTTP_SECURE_INVALID_CERT;
+        SetLastError( cv->err );
+        return;
+    }
+
+    if (FAILED(collect_chain_errors( chain, cv->host, cv->sec_flags, cv->ignorable, cv->ignorable_count,
+                                     &errors_view, &severity )) ||
+        FAILED(empty_cert_vector_view_create( &intermediates_view )) ||
+        !(args = calloc( 1, sizeof(*args) )))
+    {
+        goto fail_err;
+    }
+    if (!(args->deferral_done_event = CreateEventW( NULL, TRUE, TRUE, NULL )))
+    {
+        free( args );
+        args = NULL;
+        goto fail_err;
+    }
+    args->IHttpServerCustomValidationRequestedEventArgs_iface.lpVtbl = &cva_vtbl;
+    args->ref = 1;
+    InitializeCriticalSectionEx( &args->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
+    IHttpRequestMessage_AddRef( (args->request = cv->request) );
+    args->severity = severity;
+    args->errors = errors_view; errors_view = NULL;
+    args->intermediates = intermediates_view; intermediates_view = NULL;
+
+    /* Invoke handlers without holding any lock. */
+    for (i = 0; i < cv->handler_count; i++)
+    {
+        HRESULT hr = ITypedEventHandler_HttpBaseProtocolFilter_HttpServerCustomValidationRequestedEventArgs_Invoke(
+            cv->handlers[i], &cv->filter->IHttpBaseProtocolFilter_iface,
+            &args->IHttpServerCustomValidationRequestedEventArgs_iface );
+        if (FAILED(hr)) any_failed = TRUE;
+    }
+
+    EnterCriticalSection( &args->cs );
+    wait_deferral = args->pending_deferrals > 0;
+    LeaveCriticalSection( &args->cs );
+
+    if (wait_deferral)
+    {
+        HANDLE wait_handles[2];
+        DWORD wait_count = 0, wres;
+        HANDLE cancel_ev = cv->op ? http_async_op_get_cancel_event( cv->op ) : NULL;
+
+        wait_handles[wait_count++] = args->deferral_done_event;
+        if (cancel_ev) wait_handles[wait_count++] = cancel_ev;
+        wres = WaitForMultipleObjects( wait_count, wait_handles, FALSE, INFINITE );
+        if (wres != WAIT_OBJECT_0) canceled = TRUE;
+    }
+
+    EnterCriticalSection( &args->cs );
+    rejected = args->rejected;
+    LeaveCriticalSection( &args->cs );
+
+    cva_Release( &args->IHttpServerCustomValidationRequestedEventArgs_iface );
+    CertFreeCertificateChain( chain );
+    CertFreeCertificateContext( cert );
+
+    if (canceled || (cv->op && http_async_op_is_canceled( cv->op )))
+        cv->err = ERROR_WINHTTP_OPERATION_CANCELLED;
+    else if (any_failed || rejected)
+        cv->err = ERROR_WINHTTP_SECURE_INVALID_CERT;
+    else
+        cv->err = ERROR_SUCCESS;
+    SetLastError( cv->err );
+    return;
+
+fail_err:
+    if (errors_view) IVectorView_ChainValidationResult_Release( errors_view );
+    if (intermediates_view) IVectorView_Certificate_Release( intermediates_view );
+    CertFreeCertificateChain( chain );
+    CertFreeCertificateContext( cert );
+    cv->err = ERROR_WINHTTP_SECURE_INVALID_CERT;
+    SetLastError( cv->err );
 }
 
 static void report_stage( struct http_async_op *op, HttpProgressStage stage, UINT64 sent,
@@ -458,7 +988,7 @@ static void store_parsed_header( const WCHAR *name, const WCHAR *val,
                                  IHttpResponseHeaderCollection *resp_hdrs,
                                  IHttpContentHeaderCollection *content_hdrs,
                                  WCHAR **out_location, BOOL *out_has_cl, UINT64 *out_cl,
-                                 BOOL *out_cl_conflict )
+                                 BOOL *out_cl_conflict, BOOL *out_has_te )
 {
     UINT32 nlen = wcslen( name ), vlen = wcslen( val );
 
@@ -467,6 +997,8 @@ static void store_parsed_header( const WCHAR *name, const WCHAR *val,
         cookie_store_set_from_header( scheme, host, path, val );
     if (!wcsicmp( name, L"Location" ) && !*out_location)
         *out_location = wcsdup_len( val, vlen );
+    if (!wcsicmp( name, L"Transfer-Encoding" ))
+        *out_has_te = TRUE;
     if (!wcsicmp( name, L"Content-Length" ))
     {
         UINT64 cl = 0;
@@ -498,7 +1030,8 @@ static HRESULT parse_and_store_response_headers( HINTERNET hreq, const WCHAR *sc
                                                  const WCHAR *path, BOOL use_cookies,
                                                  IHttpResponseHeaderCollection *resp_hdrs,
                                                  IHttpContentHeaderCollection *content_hdrs,
-                                                 WCHAR **out_location, BOOL *out_has_cl, UINT64 *out_cl )
+                                                 WCHAR **out_location, BOOL *out_has_cl, UINT64 *out_cl,
+                                                 BOOL *out_has_te )
 {
     DWORD size = 0;
     WCHAR *raw = NULL, *p, *prev_name = NULL, *prev_val = NULL;
@@ -508,6 +1041,7 @@ static HRESULT parse_and_store_response_headers( HINTERNET hreq, const WCHAR *sc
     *out_location = NULL;
     *out_has_cl = FALSE;
     *out_cl = 0;
+    *out_has_te = FALSE;
 
     WinHttpQueryHeaders( hreq, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_HEADER_NAME_BY_INDEX,
                          NULL, &size, WINHTTP_NO_HEADER_INDEX );
@@ -564,7 +1098,7 @@ static HRESULT parse_and_store_response_headers( HINTERNET hreq, const WCHAR *sc
             if (prev_name && prev_val)
             {
                 store_parsed_header( prev_name, prev_val, scheme, host, path, use_cookies,
-                                     resp_hdrs, content_hdrs, out_location, out_has_cl, out_cl, &cl_conflict );
+                                     resp_hdrs, content_hdrs, out_location, out_has_cl, out_cl, &cl_conflict, out_has_te );
                 free( prev_name ); free( prev_val );
                 prev_name = prev_val = NULL;
             }
@@ -583,7 +1117,7 @@ static HRESULT parse_and_store_response_headers( HINTERNET hreq, const WCHAR *sc
     }
     if (SUCCEEDED(hr) && prev_name && prev_val)
         store_parsed_header( prev_name, prev_val, scheme, host, path, use_cookies,
-                             resp_hdrs, content_hdrs, out_location, out_has_cl, out_cl, &cl_conflict );
+                             resp_hdrs, content_hdrs, out_location, out_has_cl, out_cl, &cl_conflict, out_has_te );
     free( prev_name );
     free( prev_val );
     free( raw );
@@ -592,40 +1126,38 @@ static HRESULT parse_and_store_response_headers( HINTERNET hreq, const WCHAR *sc
     return hr;
 }
 
-struct active_transfer
-{
-    CRITICAL_SECTION cs;
-    HINTERNET hsession;
-    HINTERNET hconnect;
-    HINTERNET hrequest;
-};
-
-static void active_transfer_close( struct active_transfer *tr )
-{
-    HINTERNET hreq, hconn, hses;
-    EnterCriticalSection( &tr->cs );
-    hreq = tr->hrequest; tr->hrequest = NULL;
-    hconn = tr->hconnect; tr->hconnect = NULL;
-    hses = tr->hsession; tr->hsession = NULL;
-    LeaveCriticalSection( &tr->cs );
-    if (hreq) WinHttpCloseHandle( hreq );
-    if (hconn) WinHttpCloseHandle( hconn );
-    if (hses) WinHttpCloseHandle( hses );
-}
-
 struct filter_send_ctx
 {
     struct http_filter *filter;
     IHttpRequestMessage *request;
     HttpCompletionOption option;
-    struct active_transfer tr;
+    CRITICAL_SECTION cs;
+    struct http_transfer *tr;
+    BOOL canceled;
 };
+
+static void filter_send_cancel_cb( void *p )
+{
+    struct filter_send_ctx *ctx = p;
+    struct http_transfer *tr = NULL;
+
+    EnterCriticalSection( &ctx->cs );
+    ctx->canceled = TRUE;
+    if (ctx->tr) http_transfer_addref( (tr = ctx->tr) );
+    LeaveCriticalSection( &ctx->cs );
+
+    if (tr)
+    {
+        http_transfer_close( tr );
+        http_transfer_release( tr );
+    }
+}
 
 static void free_filter_send_ctx( void *p )
 {
     struct filter_send_ctx *ctx = p;
-    active_transfer_close( &ctx->tr );
-    DeleteCriticalSection( &ctx->tr.cs );
+    if (ctx->tr) http_transfer_release( ctx->tr );
+    DeleteCriticalSection( &ctx->cs );
     IHttpBaseProtocolFilter_Release( &ctx->filter->IHttpBaseProtocolFilter_iface );
     IHttpRequestMessage_Release( ctx->request );
     free( ctx );
@@ -647,7 +1179,7 @@ static HRESULT resolve_redirect_uri( IUriRuntimeClass *cur_uri, const WCHAR *loc
 
 static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessage *request,
                                        HttpCompletionOption option, struct http_async_op *op,
-                                       struct active_transfer *tr, IHttpResponseMessage **out_resp )
+                                       struct filter_send_ctx *send_ctx, IHttpResponseMessage **out_resp )
 {
     IUriRuntimeClass *cur_uri = NULL;
     IHttpMethod *method_obj = NULL;
@@ -692,11 +1224,14 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
         WCHAR *scheme = NULL, *host = NULL, *path = NULL, *query = NULL, *path_q = NULL;
         INT32 port = 0;
         BOOL is_https, use_proxy, auto_decomp, allow_redir, use_cookies, saw_cookie = FALSE;
-        DWORD access_type, req_flags, status = 0, sz, ver_sz, sec_flags;
+        DWORD access_type, req_flags, status = 0, sz, ver_sz, sec_flags = 0;
         WCHAR ver_buf[32], reason_buf[256];
         HINTERNET hses = NULL, hconn = NULL, hreq = NULL;
+        struct http_transfer *hop_tr = NULL;
+        struct cert_val_ctx cv = {0};
+        BOOL cb_installed = FALSE;
         WCHAR *location = NULL;
-        BOOL has_cl = FALSE;
+        BOOL has_cl = FALSE, has_te = FALSE;
         UINT64 content_len = 0;
         IHttpResponseHeaderCollection *tmp_resp_hdrs = NULL;
         IHttpContentHeaderCollection *tmp_ct_hdrs = NULL;
@@ -710,17 +1245,23 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
         IUriRuntimeClass_get_Path( cur_uri, &hpath );
         IUriRuntimeClass_get_Query( cur_uri, &hquery );
         IUriRuntimeClass_get_Port( cur_uri, &port );
-        wcsdup_hstring( hscheme, &scheme );
-        wcsdup_hstring( hhost, &host );
-        wcsdup_hstring( hpath, &path );
-        wcsdup_hstring( hquery, &query );
+        if (FAILED(wcsdup_hstring( hscheme, &scheme )) ||
+            FAILED(wcsdup_hstring( hhost, &host )) ||
+            FAILED(wcsdup_hstring( hpath, &path )) ||
+            FAILED(wcsdup_hstring( hquery, &query )))
+            hr = E_OUTOFMEMORY;
         WindowsDeleteString( hscheme );
         WindowsDeleteString( hhost );
         WindowsDeleteString( hpath );
         WindowsDeleteString( hquery );
+        if (FAILED(hr))
+        {
+            free( scheme ); free( host ); free( path ); free( query );
+            goto cleanup;
+        }
 
-        is_https = scheme && !wcsicmp( scheme, L"https" );
-        if (!scheme || (wcsicmp( scheme, L"http" ) && !is_https))
+        is_https = !wcsicmp( scheme, L"https" );
+        if (wcsicmp( scheme, L"http" ) && !is_https)
         {
             free( scheme ); free( host ); free( path ); free( query );
             hr = E_INVALIDARG;
@@ -731,12 +1272,15 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
             SIZE_T plen = wcslen( path && *path ? path : L"/" );
             SIZE_T qlen = query ? wcslen( query ) : 0;
             path_q = malloc( (plen + qlen + 1) * sizeof(WCHAR) );
-            if (path_q)
+            if (!path_q)
             {
-                memcpy( path_q, path && *path ? path : L"/", plen * sizeof(WCHAR) );
-                if (qlen) memcpy( path_q + plen, query, qlen * sizeof(WCHAR) );
-                path_q[plen + qlen] = 0;
+                free( scheme ); free( host ); free( path ); free( query );
+                hr = E_OUTOFMEMORY;
+                goto cleanup;
             }
+            memcpy( path_q, path && *path ? path : L"/", plen * sizeof(WCHAR) );
+            if (qlen) memcpy( path_q + plen, query, qlen * sizeof(WCHAR) );
+            path_q[plen + qlen] = 0;
         }
 
         use_proxy = !!InterlockedCompareExchange( &f->use_proxy, 0, 0 );
@@ -775,18 +1319,38 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
         }
 
         req_flags = is_https ? WINHTTP_FLAG_SECURE : 0;
-        if (!(hreq = WinHttpOpenRequest( hconn, method_str, path_q ? path_q : L"/", NULL,
+        if (!(hreq = WinHttpOpenRequest( hconn, method_str, path_q, NULL,
                                          WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, req_flags )))
         {
             hr = http_hr_from_win32( GetLastError() );
             goto hop_fail;
         }
 
+        if (!(hop_tr = http_transfer_create( hses, hconn, hreq )))
+        {
+            hr = E_OUTOFMEMORY;
+            goto hop_fail;
+        }
+        if (send_ctx)
+        {
+            EnterCriticalSection( &send_ctx->cs );
+            if (send_ctx->canceled)
+            {
+                LeaveCriticalSection( &send_ctx->cs );
+                hr = HRESULT_FROM_WIN32( ERROR_CANCELLED );
+                goto hop_fail;
+            }
+            http_transfer_addref( (send_ctx->tr = hop_tr) );
+            LeaveCriticalSection( &send_ctx->cs );
+        }
+
         {
             DWORD disable = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS;
             WinHttpSetOption( hreq, WINHTTP_OPTION_DISABLE_FEATURE, &disable, sizeof(disable) );
         }
-        /* Security: only relax TLS checks explicitly listed in IgnorableServerCertificateErrors. */
+        /* Security: only relax TLS checks explicitly listed in IgnorableServerCertificateErrors,
+         * as on Windows. These listed errors also hold after a redirect to another host
+         * (probably as on Windows, not measured). */
         if (is_https)
         {
             sec_flags = compute_security_flags( f );
@@ -797,16 +1361,36 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
             }
         }
 
-        if (tr)
-        {
-            EnterCriticalSection( &tr->cs );
-            tr->hsession = hses;
-            tr->hconnect = hconn;
-            tr->hrequest = hreq;
-            LeaveCriticalSection( &tr->cs );
-        }
-
         if (op && http_async_op_is_canceled( op )) { hr = HRESULT_FROM_WIN32( ERROR_CANCELLED ); goto hop_fail; }
+
+        if (is_https)
+        {
+            snapshot_cert_val_handlers( f, &cv.handlers, &cv.handler_count, &hr );
+            if (FAILED(hr)) goto hop_fail;
+            if (cv.handler_count)
+            {
+                DWORD_PTR ctx_val = (DWORD_PTR)&cv;
+                cv.filter = f;
+                cv.request = request;
+                cv.host = host;
+                cv.sec_flags = sec_flags;
+                cv.op = op;
+                if (FAILED(hr = cert_error_vector_get_snapshot( f->ignorable_errors, &cv.ignorable, &cv.ignorable_count )))
+                    goto hop_fail;
+                if (!WinHttpSetOption( hreq, WINHTTP_OPTION_CONTEXT_VALUE, &ctx_val, sizeof(ctx_val) ))
+                {
+                    hr = http_hr_from_win32( GetLastError() );
+                    goto hop_fail;
+                }
+                if (WinHttpSetStatusCallback( hreq, winhttp_sending_request_cb,
+                                              WINHTTP_CALLBACK_STATUS_SENDING_REQUEST, 0 ) == WINHTTP_INVALID_STATUS_CALLBACK)
+                {
+                    hr = http_hr_from_win32( GetLastError() );
+                    goto hop_fail;
+                }
+                cb_installed = TRUE;
+            }
+        }
 
         if (FAILED(hr = add_headers_from_map( hreq, (IInspectable *)req_hdrs, strip_auth, strip_cookie, strip_host, &saw_cookie )))
             goto hop_fail;
@@ -842,12 +1426,30 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
                       (!drop_body && body_len) ? body_len : 0, (!drop_body && body_len > 0), 0, 0, FALSE );
         {
             UINT32 send_len = drop_body ? 0 : body_len;
-            if (!WinHttpSendRequest( hreq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                                     WINHTTP_NO_REQUEST_DATA, 0, send_len, 0 ))
+            BOOL send_ok = WinHttpSendRequest( hreq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                               WINHTTP_NO_REQUEST_DATA, 0, send_len, 0 );
+            DWORD send_err = send_ok ? ERROR_SUCCESS : GetLastError();
+            if (cb_installed)
             {
-                hr = http_hr_from_win32( GetLastError() );
+                DWORD_PTR zero = 0;
+                WinHttpSetStatusCallback( hreq, NULL, 0, 0 );
+                WinHttpSetOption( hreq, WINHTTP_OPTION_CONTEXT_VALUE, &zero, sizeof(zero) );
+                cb_installed = FALSE;
+            }
+            if (cv.err)
+            {
+                hr = http_hr_from_win32( cv.err );
                 goto hop_fail;
             }
+            if (!send_ok)
+            {
+                hr = http_hr_from_win32( send_err );
+                goto hop_fail;
+            }
+            free_cert_val_handlers( cv.handlers, cv.handler_count );
+            cv.handlers = NULL; cv.handler_count = 0;
+            free( cv.ignorable );
+            cv.ignorable = NULL; cv.ignorable_count = 0;
             if (send_len && body_data)
             {
                 UINT32 sent = 0;
@@ -913,7 +1515,8 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
         IHttpResponseMessage_get_Headers( resp, &tmp_resp_hdrs );
         content_headers_create( &tmp_ct_hdrs );
         if (FAILED(hr = parse_and_store_response_headers( hreq, scheme, host, path, use_cookies,
-                                                          tmp_resp_hdrs, tmp_ct_hdrs, &location, &has_cl, &content_len )))
+                                                          tmp_resp_hdrs, tmp_ct_hdrs, &location,
+                                                          &has_cl, &content_len, &has_te )))
             goto hop_fail;
 
         /* Handle redirects manually so Authorization/Host/Cookie are never leaked to another origin/host. */
@@ -924,37 +1527,58 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
             HSTRING hns = NULL, hnh = NULL;
             INT32 next_port = 0;
             BOOL next_https = FALSE;
+            HRESULT redir_hr = resolve_redirect_uri( cur_uri, location, &next_uri );
 
-            resolve_redirect_uri( cur_uri, location, &next_uri );
+            if (redir_hr == E_OUTOFMEMORY)
+            {
+                hr = E_OUTOFMEMORY;
+                goto hop_fail;
+            }
             if (next_uri)
             {
                 WCHAR *ns = NULL, *nh = NULL;
+                HRESULT h1, h2;
                 IUriRuntimeClass_get_SchemeName( next_uri, &hns );
                 IUriRuntimeClass_get_Host( next_uri, &hnh );
                 IUriRuntimeClass_get_Port( next_uri, &next_port );
-                wcsdup_hstring( hns, &ns );
-                wcsdup_hstring( hnh, &nh );
+                h1 = wcsdup_hstring( hns, &ns );
+                h2 = wcsdup_hstring( hnh, &nh );
                 WindowsDeleteString( hns );
                 WindowsDeleteString( hnh );
-                next_https = ns && !wcsicmp( ns, L"https" );
+                if (FAILED(h1) || FAILED(h2))
+                {
+                    free( ns ); free( nh );
+                    IUriRuntimeClass_Release( next_uri );
+                    hr = E_OUTOFMEMORY;
+                    goto hop_fail;
+                }
+                next_https = !wcsicmp( ns, L"https" );
                 if (next_port <= 0) next_port = next_https ? 443 : 80;
 
                 /* Disallow HTTPS -> HTTP downgrade redirect. */
-                if (!(is_https && !next_https) && ns && (next_https || !wcsicmp( ns, L"http" )))
+                if (!(is_https && !next_https) && (next_https || !wcsicmp( ns, L"http" )))
                 {
-                    if (wcsicmp( ns, scheme ) || wcsicmp( nh ? nh : L"", host ) || next_port != port)
+                    if (wcsicmp( ns, scheme ) || wcsicmp( nh, host ) || next_port != port)
                     {
                         strip_auth = TRUE;
                         strip_host = TRUE;
                     }
-                    if (wcsicmp( ns, scheme ) || wcsicmp( nh ? nh : L"", host ))
+                    if (wcsicmp( ns, scheme ) || wcsicmp( nh, host ))
                         strip_cookie = TRUE;
 
                     if ((status == 301 || status == 302 || status == 303) &&
                         wcsicmp( method_str, L"GET" ) && wcsicmp( method_str, L"HEAD" ))
                     {
+                        WCHAR *new_method = wcsdup_len( L"GET", 3 );
+                        if (!new_method)
+                        {
+                            free( ns ); free( nh );
+                            IUriRuntimeClass_Release( next_uri );
+                            hr = E_OUTOFMEMORY;
+                            goto hop_fail;
+                        }
                         free( method_str );
-                        method_str = wcsdup_len( L"GET", 3 );
+                        method_str = new_method;
                         drop_body = TRUE;
                     }
                     redirect_count++;
@@ -967,8 +1591,17 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
                     if (tmp_resp_hdrs) IHttpResponseHeaderCollection_Release( tmp_resp_hdrs );
                     if (tmp_ct_hdrs) IHttpContentHeaderCollection_Release( tmp_ct_hdrs );
                     IHttpResponseMessage_Release( resp );
-                    if (tr) active_transfer_close( tr );
-                    else { if (hreq) WinHttpCloseHandle( hreq ); WinHttpCloseHandle( hconn ); WinHttpCloseHandle( hses ); }
+                    if (send_ctx)
+                    {
+                        struct http_transfer *old_tr;
+                        EnterCriticalSection( &send_ctx->cs );
+                        old_tr = send_ctx->tr;
+                        send_ctx->tr = NULL;
+                        LeaveCriticalSection( &send_ctx->cs );
+                        if (old_tr) http_transfer_release( old_tr );
+                    }
+                    http_transfer_release( hop_tr );
+                    hop_tr = NULL;
                     free( scheme ); free( host ); free( path ); free( query ); free( path_q );
                     continue;
                 }
@@ -979,20 +1612,20 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
         free( location );
         if (tmp_resp_hdrs) IHttpResponseHeaderCollection_Release( tmp_resp_hdrs );
 
+        {
+            BOOL expect_cl = has_cl && !has_te &&
+                             wcsicmp( method_str, L"HEAD" ) != 0 &&
+                             status != 204 && status != 304;
+            http_transfer_set_body_info( hop_tr, expect_cl, expect_cl ? content_len : 0 );
+        }
+
         if (option == HttpCompletionOption_ResponseHeadersRead)
         {
             IHttpContent *sc = NULL;
-            hr = http_response_stream_content_create( hses, hconn, hreq, &sc );
+            hr = http_response_stream_content_create( hop_tr, &sc );
             if (SUCCEEDED(hr) && sc)
             {
                 IHttpContentHeaderCollection *dest_ch = NULL;
-                if (tr)
-                {
-                    EnterCriticalSection( &tr->cs );
-                    tr->hsession = tr->hconnect = tr->hrequest = NULL;
-                    LeaveCriticalSection( &tr->cs );
-                }
-                hses = hconn = hreq = NULL;
                 if (SUCCEEDED(IHttpContent_get_Headers( sc, &dest_ch )) && dest_ch)
                 {
                     IIterable_IKeyValuePair_HSTRING_HSTRING *itb = NULL;
@@ -1026,12 +1659,18 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
                 IHttpContent_Release( sc );
             }
             if (tmp_ct_hdrs) IHttpContentHeaderCollection_Release( tmp_ct_hdrs );
-            if (FAILED(hr))
+            if (send_ctx)
             {
-                if (tr) active_transfer_close( tr );
-                else { if (hreq) WinHttpCloseHandle( hreq ); if (hconn) WinHttpCloseHandle( hconn ); if (hses) WinHttpCloseHandle( hses ); }
-                IHttpResponseMessage_Release( resp );
+                struct http_transfer *old_tr;
+                EnterCriticalSection( &send_ctx->cs );
+                old_tr = send_ctx->tr;
+                send_ctx->tr = NULL;
+                LeaveCriticalSection( &send_ctx->cs );
+                if (old_tr) http_transfer_release( old_tr );
             }
+            http_transfer_release( hop_tr );
+            if (FAILED(hr))
+                IHttpResponseMessage_Release( resp );
             else *out_resp = resp;
             free( scheme ); free( host ); free( path ); free( query ); free( path_q );
             goto cleanup;
@@ -1048,12 +1687,8 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
                 BYTE tmp[16384];
                 DWORD got = 0;
                 if (op && http_async_op_is_canceled( op )) { hr = HRESULT_FROM_WIN32( ERROR_CANCELLED ); break; }
-                if (!WinHttpReadData( hreq, tmp, sizeof(tmp), &got ))
-                {
-                    hr = http_hr_from_win32( GetLastError() );
-                    break;
-                }
-                if (!got) break;
+                hr = http_transfer_read( hop_tr, tmp, sizeof(tmp), &got );
+                if (FAILED(hr) || !got) break;
                 if (!http_bytes_reserve( &rdata, &rcap, rlen, got )) { hr = E_OUTOFMEMORY; break; }
                 memcpy( rdata + rlen, tmp, got );
                 rlen += got;
@@ -1103,8 +1738,16 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
                 IHttpContent_Release( bc );
             }
             if (tmp_ct_hdrs) IHttpContentHeaderCollection_Release( tmp_ct_hdrs );
-            if (tr) active_transfer_close( tr );
-            else { if (hreq) WinHttpCloseHandle( hreq ); WinHttpCloseHandle( hconn ); WinHttpCloseHandle( hses ); }
+            if (send_ctx)
+            {
+                struct http_transfer *old_tr;
+                EnterCriticalSection( &send_ctx->cs );
+                old_tr = send_ctx->tr;
+                send_ctx->tr = NULL;
+                LeaveCriticalSection( &send_ctx->cs );
+                if (old_tr) http_transfer_release( old_tr );
+            }
+            http_transfer_release( hop_tr );
             free( scheme ); free( host ); free( path ); free( query ); free( path_q );
             if (SUCCEEDED(hr)) *out_resp = resp;
             else IHttpResponseMessage_Release( resp );
@@ -1112,11 +1755,29 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
         }
 
 hop_fail:
+        if (cb_installed)
+        {
+            DWORD_PTR zero = 0;
+            WinHttpSetStatusCallback( hreq, NULL, 0, 0 );
+            WinHttpSetOption( hreq, WINHTTP_OPTION_CONTEXT_VALUE, &zero, sizeof(zero) );
+        }
+        free_cert_val_handlers( cv.handlers, cv.handler_count );
+        free( cv.ignorable );
         if (tmp_resp_hdrs) IHttpResponseHeaderCollection_Release( tmp_resp_hdrs );
         if (tmp_ct_hdrs) IHttpContentHeaderCollection_Release( tmp_ct_hdrs );
         if (resp) IHttpResponseMessage_Release( resp );
         free( location );
-        if (tr) active_transfer_close( tr );
+        if (send_ctx)
+        {
+            struct http_transfer *old_tr;
+            EnterCriticalSection( &send_ctx->cs );
+            old_tr = send_ctx->tr;
+            send_ctx->tr = NULL;
+            LeaveCriticalSection( &send_ctx->cs );
+            if (old_tr) http_transfer_release( old_tr );
+        }
+        if (hop_tr)
+            http_transfer_release( hop_tr );
         else
         {
             if (hreq) WinHttpCloseHandle( hreq );
@@ -1140,7 +1801,7 @@ static HRESULT filter_send_worker( struct http_async_op *op, void *p, IUnknown *
 {
     struct filter_send_ctx *ctx = p;
     IHttpResponseMessage *resp = NULL;
-    HRESULT hr = execute_filter_request( ctx->filter, ctx->request, ctx->option, op, &ctx->tr, &resp );
+    HRESULT hr = execute_filter_request( ctx->filter, ctx->request, ctx->option, op, ctx, &resp );
     if (SUCCEEDED(hr)) *obj = (IUnknown *)resp;
     return hr;
 }
@@ -1185,14 +1846,14 @@ static HRESULT WINAPI http_filter_SendRequestAsync( IHttpFilter *iface, IHttpReq
     if (f->closed) { LeaveCriticalSection( &f->cs ); return RO_E_CLOSED; }
     LeaveCriticalSection( &f->cs );
     if (!(ctx = calloc( 1, sizeof(*ctx) ))) return E_OUTOFMEMORY;
-    InitializeCriticalSectionEx( &ctx->tr.cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
+    InitializeCriticalSectionEx( &ctx->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
     ctx->filter = f;
     filter_AddRef( &f->IHttpBaseProtocolFilter_iface );
     ctx->request = request;
     IHttpRequestMessage_AddRef( request );
     ctx->option = HttpCompletionOption_ResponseContentRead;
 
-    return async_http_response_create( filter_send_worker, NULL, ctx, free_filter_send_ctx, operation );
+    return async_http_response_create( filter_send_worker, filter_send_cancel_cb, ctx, free_filter_send_ctx, operation );
 }
 
 static const IHttpFilterVtbl http_filter_vtbl =
@@ -1252,6 +1913,7 @@ HRESULT http_base_filter_create( IHttpBaseProtocolFilter **out )
     f->max_version = HttpVersion_Http20;
     f->cookie_usage = HttpCookieUsageBehavior_Default;
     f->cache_control = &cache->IHttpCacheControl_iface;
+    list_init( &f->cert_val_handlers );
     InitializeCriticalSectionEx( &f->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
 
     *out = &f->IHttpBaseProtocolFilter_iface;
