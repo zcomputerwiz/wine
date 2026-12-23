@@ -158,6 +158,7 @@ struct window
     LONG cookie, hwnd;
     int class;
     ITEMIDLIST *pidl;
+    DWORD pid;       /* whose window it was when it was registered */
 };
 
 struct shellwindows
@@ -1534,6 +1535,8 @@ static HRESULT WINAPI shellwindows_Register(IShellWindows *iface,
 
     window = &sw->windows[sw->count++];
     window->hwnd = hwnd;
+    window->pid = 0;
+    GetWindowThreadProcessId((HWND)(LONG_PTR)hwnd, &window->pid);
     window->class = class;
     *cookie = window->cookie = ++cookie_counter;
     window->pidl = NULL;
@@ -1563,6 +1566,7 @@ static HRESULT WINAPI shellwindows_Revoke(IShellWindows *iface, LONG cookie)
     {
         if (sw->windows[i].cookie == cookie)
         {
+            ILFree(sw->windows[i].pidl);
             --sw->count;
             memmove(&sw->windows[i], &sw->windows[i + 1], (sw->count - i) * sizeof(*sw->windows));
             LeaveCriticalSection(&sw->cs);
@@ -1649,6 +1653,17 @@ static HRESULT WINAPI shellwindows_FindWindowSW(IShellWindows *iface, VARIANT *l
 
     for (i = 0; i < sw->count; ++i)
     {
+        DWORD pid = 0;
+
+        /* a program that crashed or was ended did not revoke its window: the folder could not be opened again */
+        if (!GetWindowThreadProcessId((HWND)(LONG_PTR)sw->windows[i].hwnd, &pid) || pid != sw->windows[i].pid)
+        {
+            ILFree(sw->windows[i].pidl);
+            --sw->count;
+            memmove(&sw->windows[i], &sw->windows[i + 1], (sw->count - i) * sizeof(*sw->windows));
+            --i;
+            continue;
+        }
         if (sw->windows[i].class == class && ILIsEqual(V_ARRAY(location)->pvData, sw->windows[i].pidl))
         {
             *hwnd = sw->windows[i].hwnd;
