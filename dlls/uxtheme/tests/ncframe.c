@@ -151,8 +151,10 @@ static void test_gate_on_geometry(void)
     HWND hwnd;
     RECT btn_bounds = {0}, ext_bounds = {0}, client;
     BOOL old_program = NtCurrentTeb()->Peb->ImageSubSystemMajorVersion < 6;
+    int extra = GetSystemMetrics(SM_CYCAPTION) - 23;  /* a user's caption may be higher than Windows 11's */
     HRESULT hr;
 
+    ok(extra >= 0, "Expected a caption of at least 23, got %d\n", 23 + extra);
     hwnd = CreateWindowExA(0, "NCFrameTestClass", "GateOnGeomTest", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                            100, 100, 400, 300, NULL, NULL, NULL, NULL);
     ok(hwnd != NULL, "Failed to create window\n");
@@ -163,7 +165,7 @@ static void test_gate_on_geometry(void)
     hr = pDwmGetWindowAttribute(hwnd, DWMWA_CAPTION_BUTTON_BOUNDS, &btn_bounds, sizeof(btn_bounds));
     ok(hr == S_OK, "DwmGetWindowAttribute DWMWA_CAPTION_BUTTON_BOUNDS failed: %08lx\n", hr);
     ok(btn_bounds.top == 0, "Expected btn top == 0, got %ld\n", btn_bounds.top);
-    ok(btn_bounds.bottom == 30, "Expected btn bottom == 30, got %ld\n", btn_bounds.bottom);
+    ok(btn_bounds.bottom == 30 + extra, "Expected btn bottom == %d, got %ld\n", 30 + extra, btn_bounds.bottom);
     ok(btn_bounds.right == 393, "Expected btn right == 393, got %ld\n", btn_bounds.right);
     ok(btn_bounds.left == 247, "Expected btn left == 247, got %ld\n", btn_bounds.left);
 
@@ -182,7 +184,7 @@ static void test_gate_on_geometry(void)
     flush_events();
     GetClientRect(hwnd, &client);
     MapWindowPoints(hwnd, NULL, (POINT *)&client, 2);
-    SetRect(&ext_bounds, old_program ? 183 : 188, old_program ? 156 : 161, old_program ? 577 : 572, old_program ? 367 : 362);
+    SetRect(&ext_bounds, old_program ? 183 : 188, (old_program ? 156 : 161) + extra, old_program ? 577 : 572, old_program ? 367 : 362);
     ok(EqualRect(&client, &ext_bounds), "Expected client %s, got %s\n", wine_dbgstr_rect(&ext_bounds), wine_dbgstr_rect(&client));
     hr = pDwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &ext_bounds, sizeof(ext_bounds));
     ok(hr == S_OK, "DwmGetWindowAttribute DWMWA_EXTENDED_FRAME_BOUNDS failed: %08lx\n", hr);
@@ -190,7 +192,7 @@ static void test_gate_on_geometry(void)
     ok(EqualRect(&client, &ext_bounds), "Expected bounds %s, got %s\n", wine_dbgstr_rect(&client), wine_dbgstr_rect(&ext_bounds));
     hr = pDwmGetWindowAttribute(hwnd, DWMWA_CAPTION_BUTTON_BOUNDS, &btn_bounds, sizeof(btn_bounds));
     ok(hr == S_OK, "DwmGetWindowAttribute DWMWA_CAPTION_BUTTON_BOUNDS failed: %08lx\n", hr);
-    SetRect(&client, old_program ? 349 : 344, 0, old_program ? 398 : 393, old_program ? 25 : 30);
+    SetRect(&client, old_program ? 349 : 344, 0, old_program ? 398 : 393, (old_program ? 25 : 30) + extra);
     ok(EqualRect(&client, &btn_bounds), "Expected buttons %s, got %s\n", wine_dbgstr_rect(&client), wine_dbgstr_rect(&btn_bounds));
 
     DestroyWindow(hwnd);
