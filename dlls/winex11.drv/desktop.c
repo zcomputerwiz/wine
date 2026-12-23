@@ -114,6 +114,15 @@ BOOL is_virtual_desktop(void)
     return root_window != DefaultRootWindow( gdi_display );
 }
 
+static BOOL own_desktop;  /* this process made the X desktop window, or took it over */
+
+/* Return TRUE if our windows are inside the X desktop window of another process. It goes when that process ends (unless the
+ * X server was asked to keep it, see retain_desktop), and all windows inside it go with it, ours too: at any time. */
+BOOL is_foreign_desktop(void)
+{
+    return is_virtual_desktop() && !own_desktop;
+}
+
 /***********************************************************************
  *		X11DRV_init_desktop
  *
@@ -164,6 +173,7 @@ BOOL X11DRV_CreateDesktop( const WCHAR *name, UINT width, UINT height )
     }
     XFlush( display );
 
+    own_desktop = TRUE;
     X11DRV_init_desktop( win );
     return TRUE;
 }
@@ -319,7 +329,7 @@ void X11DRV_destroy_orphan_desktops( Window ours )
 }
 
 /* whether the X window still exists */
-static BOOL x_window_exists( Display *display, Window win, XWindowAttributes *attrs )
+BOOL x_window_exists( Display *display, Window win, XWindowAttributes *attrs )
 {
     int ok;
 

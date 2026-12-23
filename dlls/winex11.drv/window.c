@@ -2304,6 +2304,8 @@ static void move_window_bits( HWND hwnd, Window window, const struct window_rect
 }
 
 
+static Window dummy_parent;
+
 /***********************************************************************
  *              get_dummy_parent
  *
@@ -2311,8 +2313,6 @@ static void move_window_bits( HWND hwnd, Window window, const struct window_rect
  */
 Window get_dummy_parent(void)
 {
-    static Window dummy_parent;
-
     if (!dummy_parent)
     {
         XSetWindowAttributes attrib;
@@ -2501,6 +2501,23 @@ static void sync_window_shadow( struct x11drv_win_data *data )
                      XA_CARDINAL, 32, PropModeReplace, (unsigned char *)&value, 1 );
 }
 
+/* The process that had the X desktop window may have ended, and another one made a new window: use that one. */
+static void follow_desktop_window(void)
+{
+    Window win;
+
+    if (!is_foreign_desktop()) return;
+    if (!(win = (Window)NtUserGetProp( NtUserGetDesktopWindow(), whole_window_prop )) || win == root_window) return;
+    TRACE( "desktop window %lx replaced by %lx\n", root_window, win );
+    X11DRV_init_desktop( win );
+    dummy_parent = 0;  /* it was inside the old one */
+}
+
+static int desktop_gone_error( Display *display, XErrorEvent *event, void *arg )
+{
+    return event->request_code == X_CreateWindow && event->error_code == BadWindow;
+}
+
 /**********************************************************************
  *              create_whole_window
  *
@@ -2516,6 +2533,7 @@ static void create_whole_window( struct x11drv_win_data *data )
     DWORD layered_flags;
     HRGN win_rgn;
     POINT pos;
+    BOOL foreign;
 
     if ((win_rgn = NtGdiCreateRectRgn( 0, 0, 0, 0 )) &&
         NtUserGetWindowRgnEx( data->hwnd, win_rgn, 0 ) == ERROR)
@@ -2525,8 +2543,9 @@ static void create_whole_window( struct x11drv_win_data *data )
     }
     data->shaped = (win_rgn != 0);
 
+    follow_desktop_window();
     if (data->vis.visualid != default_visual.visualid)
-        data->whole_colormap = XCreateColormap( data->display, root_window, data->vis.visual, AllocNone );
+        data->whole_colormap = XCreateColormap( data->display, DefaultRootWindow( data->display ), data->vis.visual, AllocNone );
 
     x11drv_secure_exclusive( data->display );  /* only on the secure desktop */
     data->managed = is_window_managed( data->hwnd, SWP_NOACTIVATE, FALSE );
@@ -2539,10 +2558,26 @@ static void create_whole_window( struct x11drv_win_data *data )
     else if (cy > 65535) cy = 65535;
 
     pos = virtual_screen_to_root( data->rects.visible.left, data->rects.visible.top );
+    if ((foreign = is_foreign_desktop())) X11DRV_expect_error( data->display, desktop_gone_error, NULL );
     data->whole_window = XCreateWindow( data->display, root_window, pos.x, pos.y,
                                         cx, cy, 0, data->vis.depth, InputOutput,
                                         data->vis.visual, mask, &attr );
-    if (!data->whole_window) goto done;
+    if (foreign)
+    {
+        XSync( data->display, False );
+        if (X11DRV_check_error())
+        {
+            /* it gets one when there is a new desktop window, see replace_whole_window */
+            WARN( "desktop window %lx is gone, no X window for %p\n", root_window, data->hwnd );
+            data->whole_window = 0;
+        }
+    }
+    if (!data->whole_window)
+    {
+        if (data->whole_colormap) XFreeColormap( data->display, data->whole_colormap );
+        data->whole_colormap = 0;
+        goto done;
+    }
     SetRect( &data->current_state.rect, pos.x, pos.y, pos.x + cx, pos.y + cy );
     data->pending_state.rect = data->current_state.rect;
     data->desired_state.rect = data->current_state.rect;
@@ -2839,6 +2874,49 @@ static BOOL create_desktop_win_data( Window win, HWND hwnd )
     return TRUE;
 }
 
+/* The X desktop window this one was in went with its process, and a new process made another one: a new X window in it. */
+static void replace_whole_window( HWND hwnd )
+{
+    struct x11drv_thread_data *thread_data = x11drv_thread_data();
+    struct x11drv_win_data *data;
+    XWindowAttributes attrs;
+    BOOL created = FALSE;
+
+    follow_desktop_window();
+    if (thread_data) thread_data->clip_window = 0;  /* gone too, init_clip_window gets the new one */
+
+    if (NtUserGetAncestor( hwnd, GA_PARENT ) != NtUserGetDesktopWindow()) return;
+    if (!(data = get_win_data( hwnd ))) return;
+    if (!data->embedded && (!data->whole_window || !x_window_exists( data->display, data->whole_window, &attrs )))
+    {
+        if (data->whole_window) destroy_whole_window( data, TRUE );
+        create_whole_window( data );
+        created = !!data->whole_window;
+        TRACE( "win %p/%lx\n", hwnd, data->whole_window );
+    }
+    release_win_data( data );
+    if (!created) return;
+
+    /* a new surface for the new window, and it is shown if it was */
+    NtUserSetWindowPos( hwnd, 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER |
+                        SWP_NOACTIVATE | SWP_FRAMECHANGED );
+    NtUserRedrawWindow( hwnd, NULL, 0, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN );
+}
+
+/* tell the windows of the other processes that the X desktop window they were in was replaced */
+static void notify_desktop_replaced(void)
+{
+    HWND *list;
+    DWORD pid;
+    UINT i;
+
+    if (!(list = build_hwnd_list())) return;
+    for (i = 0; list[i] != HWND_BOTTOM; i++)
+        if (NtUserGetWindowThread( list[i], &pid ) && pid != GetCurrentProcessId())
+            send_notify_message( list[i], WM_X11DRV_DESKTOP_REPLACED, 0, 0 );
+    free( list );
+}
+
 /**********************************************************************
  *		SetDesktopWindow   (X11DRV.@)
  */
@@ -2897,7 +2975,11 @@ void X11DRV_SetDesktopWindow( HWND hwnd )
                 ERR( "Failed to create virtual desktop window data\n" );
                 root_window = DefaultRootWindow( gdi_display );
             }
-            else if (!adopted) X11DRV_destroy_orphan_desktops( root_window );
+            else if (!adopted)
+            {
+                X11DRV_destroy_orphan_desktops( root_window );
+                if (win != root_window) notify_desktop_replaced();
+            }
         }
         else if (win && win != root_window) X11DRV_init_desktop( win );
     }
@@ -3754,6 +3836,9 @@ LRESULT X11DRV_WindowMessage( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
         return 0;
     case WM_X11DRV_ADD_TAB:
         taskbar_add_tab( hwnd );
+        return 0;
+    case WM_X11DRV_DESKTOP_REPLACED:
+        replace_whole_window( hwnd );
         return 0;
     default:
         FIXME( "got window msg %x hwnd %p wp %lx lp %lx\n", msg, hwnd, (long)wp, lp );
