@@ -673,6 +673,15 @@ static int is_trusted_owner( uid_t uid )
     return uid != (uid_t)-1 && (!uid || uid == sysrun_admins_uid() || uid == session0_hive_owner());
 }
 
+/* An owner says something on our own file systems only. On a volume that a user brings along (a disk, an image) the ids are whatever
+ * its maker wrote, so a link there is never trusted; /proc's are not either */
+static int is_own_file_system( dev_t dev )
+{
+    struct stat st;
+
+    return (!stat( machine_root, &st ) && st.st_dev == dev) || (!stat( "/", &st ) && st.st_dev == dev);
+}
+
 /* does the folder lie in the machine root, or is it that? Asked upwards, so no name counts */
 static int is_in_machine_root( int dir )
 {
@@ -819,7 +828,7 @@ static int find_place( const char *path, int follow, struct place *place )
                 ssize_t size;
 
                 if (++links > 40 || (fd = openat( cur, place->leaf, O_PATH | O_NOFOLLOW | O_CLOEXEC )) == -1) goto done;
-                size = !fstat( fd, &st ) && S_ISLNK( st.st_mode ) && is_trusted_owner( st.st_uid ) &&
+                size = !fstat( fd, &st ) && S_ISLNK( st.st_mode ) && is_trusted_owner( st.st_uid ) && is_own_file_system( st.st_dev ) &&
                        !fstat( cur, &st_dir ) && is_trusted_owner( st_dir.st_uid ) ? readlinkat( fd, "", target, sizeof(target) ) : -1;
                 close( fd );
                 if (size <= 0 || size + strlen( end ) >= sizeof(target)) goto done;
@@ -1013,6 +1022,22 @@ int sysrun_get_name_note( const char *path )
     if (!raise_for_place( path, 0, &place )) return SYSRUN_FD_USERS;
     drop_place( &place );
     return SYSRUN_FD_MACHINE;
+}
+
+/* The name that the server keeps of an open file is made after the open, and somebody may have exchanged a folder on the way in between:
+ * it is good for the group (SYSRUN_FD_MACHINE) only if it leads straight to this very file. A later exchange does no harm, because
+ * the name has no link on the way. (An entry that is a link stands for the file that it leads to.) */
+int sysrun_check_name( const char *path, int fd )
+{
+    struct stat st, st_fd;
+    struct place place;
+    int ok;
+
+    if (!is_elevated_client()) return 0;
+    if (!raise_for_place( path, 0, &place )) return SYSRUN_FD_USERS;
+    ok = !fstat( fd, &st_fd ) && !fstatat( place.dir, place.leaf, &st, 0 ) && st.st_dev == st_fd.st_dev && st.st_ino == st_fd.st_ino;
+    drop_place( &place );
+    return ok ? SYSRUN_FD_MACHINE : SYSRUN_FD_USERS;
 }
 
 int sysrun_raise_for_fd( int fd )

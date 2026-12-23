@@ -119,6 +119,7 @@ extern void sysrun_log_user_file( const struct stat *st, const char *name, int l
 extern void sysrun_note_fd( int fd, int note );
 extern int sysrun_get_fd_note( int fd );
 extern int sysrun_get_name_note( const char *path );
+extern int sysrun_check_name( const char *path, int fd );
 extern int sysrun_fd_in_place( int fd );
 extern int sysrun_raise_for_fd( int fd );
 /* the server's folder is now an open one, for names relative to it: was that opened with the system group? */

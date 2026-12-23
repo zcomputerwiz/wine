@@ -2063,6 +2063,12 @@ unsigned int fd_owner_limit( struct fd *fd )
     return fd->owner_limit;
 }
 
+/* BXSRV-37: a name below an open folder is made from the folder's kept name: is that one good for the system group? */
+static int root_name_ok( struct fd *root )
+{
+    return !root || (sysrun_fd_in_place( root->unix_fd ) && root->closed && root->closed->sysrun == SYSRUN_FD_MACHINE);
+}
+
 /* open() wrapper that returns a struct fd with no fd user set */
 struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_name,
                     mode_t *mode, unsigned int access, unsigned int sharing,
@@ -2168,7 +2174,7 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
             struct stat st_link;
 
             if (link_path && !sysrun_lstat( link_path, &st_link ) && S_ISLNK( st_link.st_mode ) &&
-                !(root && !sysrun_fd_in_place( root_fd ) ? unlink( link_path ) : sysrun_unlink( link_path )))
+                !(root_name_ok( root ) ? sysrun_unlink( link_path ) : unlink( link_path )))
                 fd->unix_fd = open_file_or_dir( name, disposition == FILE_OVERWRITE_IF ? access | FILE_WRITE_DATA : access,
                                                 O_CREAT | O_EXCL, *mode );
             else errno = EACCES;
@@ -2234,8 +2240,7 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
                 char *slash = strrchr( dir, '/' );
                 char *can_dir;
 
-                /* (a name below an open folder is that folder's real one, as in set_fd_name) */
-                name_note = root && !sysrun_fd_in_place( root_fd ) ? SYSRUN_FD_USERS : sysrun_get_name_note( path );
+                name_note = sysrun_get_name_note( path );
                 if (slash && slash != dir)
                 {
                     *slash = 0;
@@ -2251,6 +2256,8 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
             if (!fd->unix_name) fd->unix_name = sysrun_realpath( path );
             free( path );
         }
+        if (name_note == SYSRUN_FD_MACHINE)
+            name_note = fd->unix_name && root_name_ok( root ) ? sysrun_check_name( fd->unix_name, fd->unix_fd ) : SYSRUN_FD_USERS;
 
         closed_fd->unix_fd = fd->unix_fd;
         closed_fd->unix_name = fd->unix_name;
@@ -3154,8 +3161,7 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
     struct stat st, st2;
     char *name;
     const unsigned int replace = flags & FILE_RENAME_REPLACE_IF_EXISTS;
-    /* a name below an open folder is that folder's real one: good for the system group only if the folder was opened with it */
-    const int name_ok = !root || sysrun_fd_in_place( root->unix_fd );
+    const int name_ok = root_name_ok( root );
 
     if (!fd->inode || !fd->unix_name)
     {
@@ -3284,7 +3290,10 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
     fd->nt_name = dup_nt_name( root, nt_name, &fd->nt_namelen );
     free( fd->unix_name );
     fd->closed->unix_name = fd->unix_name = sysrun_realpath( name );
-    fd->closed->sysrun = name_ok ? sysrun_get_name_note( name ) : 0;  /* for the client that chose the name */
+    /* for the client that chose the name */
+    fd->closed->sysrun = name_ok ? sysrun_get_name_note( name ) : 0;
+    if (fd->closed->sysrun == SYSRUN_FD_MACHINE)
+        fd->closed->sysrun = fd->unix_name ? sysrun_check_name( fd->unix_name, fd->unix_fd ) : 0;
     free( name );
     if (!fd->unix_name)
         set_error( STATUS_NO_MEMORY );
