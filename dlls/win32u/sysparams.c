@@ -682,23 +682,6 @@ static unsigned int query_reg_subkey_value( HKEY hkey, const char *name, KEY_VAL
     return size;
 }
 
-/* There is always a screen on Windows: a primary source without a mode (all monitors of the host are off or unplugged, and a
- * program without a display driver reads what is left of that) gets the size of the virtual monitor of services. */
-static void set_default_primary_mode( const struct source *source, DEVMODEW *mode )
-{
-    if (!(source->state_flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)) return;
-    if (!(source->state_flags & DISPLAY_DEVICE_PRIMARY_DEVICE)) return;
-    if (mode->dmPelsWidth && mode->dmPelsHeight) return;
-
-    mode->dmSize = sizeof(*mode);
-    mode->dmFields |= DM_POSITION | DM_DISPLAYORIENTATION | DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT;
-    mode->dmPosition.x = mode->dmPosition.y = 0;
-    mode->dmDisplayOrientation = DMDO_DEFAULT;
-    mode->dmPelsWidth = virtual_monitor.rc_work.right;
-    mode->dmPelsHeight = virtual_monitor.rc_work.bottom;
-    if (!mode->dmBitsPerPel) mode->dmBitsPerPel = 32;
-}
-
 static BOOL read_source_from_registry( unsigned int index, struct source *source, char *gpu_path )
 {
     char buffer[4096];
@@ -753,11 +736,9 @@ static BOOL read_source_from_registry( unsigned int index, struct source *source
     /* Cache current and physical display modes */
     if (read_source_mode( hkey, ENUM_CURRENT_SETTINGS, &source->current ))
         source->current.dmSize = sizeof(source->current);
-    set_default_primary_mode( source, &source->current );
     source->physical = source->current;
     if (read_source_mode( hkey, WINE_ENUM_PHYSICAL_SETTINGS, &source->physical ))
         source->physical.dmSize = sizeof(source->physical);
-    set_default_primary_mode( source, &source->physical );
 
     /* DeviceID */
     size = query_reg_ascii_value( hkey, "GPUID", value, sizeof(buffer) );
@@ -2364,8 +2345,6 @@ static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEV
     source->mode_count = modes_count;
     source->current = *current;
     source->physical = physical;
-    set_default_primary_mode( source, &source->current );
-    set_default_primary_mode( source, &source->physical );
 
     free( virtual_modes );
 }
@@ -2423,7 +2402,7 @@ static BOOL is_monitor_primary( struct monitor *monitor )
     return !!(source->state_flags & DISPLAY_DEVICE_PRIMARY_DEVICE);
 }
 
-/* a source that is not the primary one can be attached without a mode (set_default_primary_mode): nothing to scale then */
+/* a source can be attached without a mode (set_default_screen): nothing to scale then */
 static BOOL source_has_size( const struct source *source )
 {
     return source->physical.dmPelsWidth && source->physical.dmPelsHeight &&
@@ -2776,6 +2755,44 @@ static struct monitor *find_monitor_from_path( const char *path )
     return NULL;
 }
 
+/* There is always a screen on Windows. What is stored of the last display can have none: all monitors of the host were off or
+ * unplugged, and a program without a display driver reads what is left of that. Then the primary source, or else the first
+ * attached one, gets its physical mode, or the size of the virtual monitor of services. */
+static void set_default_screen(void)
+{
+    struct source *source, *chosen = NULL;
+    struct monitor *monitor;
+    DEVMODEW *mode;
+
+    LIST_FOR_EACH_ENTRY( monitor, &monitors, struct monitor, entry )
+    {
+        if (!(source = monitor->source) || !(source->state_flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)) continue;
+        if (source->current.dmPelsWidth && source->current.dmPelsHeight) return;
+        if (!chosen || (source->state_flags & ~chosen->state_flags & DISPLAY_DEVICE_PRIMARY_DEVICE)) chosen = source;
+    }
+    if (!chosen) return;
+
+    LIST_FOR_EACH_ENTRY( source, &sources, struct source, entry ) source->state_flags &= ~DISPLAY_DEVICE_PRIMARY_DEVICE;
+    chosen->state_flags |= DISPLAY_DEVICE_PRIMARY_DEVICE;
+
+    mode = &chosen->physical;
+    if (!mode->dmPelsWidth || !mode->dmPelsHeight)
+    {
+        mode->dmPelsWidth = virtual_monitor.rc_work.right;
+        mode->dmPelsHeight = virtual_monitor.rc_work.bottom;
+        mode->dmDisplayOrientation = DMDO_DEFAULT;
+    }
+    if (!mode->dmBitsPerPel) mode->dmBitsPerPel = 32;
+    mode->dmSize = sizeof(*mode);
+    mode->dmFields |= DM_POSITION | DM_DISPLAYORIENTATION | DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT;
+    mode->dmPosition.x = mode->dmPosition.y = 0;
+    chosen->current = *mode;
+
+    LIST_FOR_EACH_ENTRY( monitor, &monitors, struct monitor, entry )
+        if (monitor->source == chosen) SetRect( &monitor->rc_work, 0, 0, mode->dmPelsWidth, mode->dmPelsHeight );
+    WARN( "no monitor has a size, using %ux%u\n", (UINT)mode->dmPelsWidth, (UINT)mode->dmPelsHeight );
+}
+
 static BOOL update_display_cache_from_registry( UINT64 serial )
 {
     char path[MAX_PATH];
@@ -2861,6 +2878,7 @@ static BOOL update_display_cache_from_registry( UINT64 serial )
     if ((ret = !list_empty( &sources ) && !list_empty( &monitors )))
         last_query_display_time = key.LastWriteTime.QuadPart;
 
+    set_default_screen();
     set_winstation_monitors( FALSE );
     release_display_device_init_mutex( mutex );
     return ret;
@@ -2975,7 +2993,8 @@ static void update_virtual_source_mode( struct device_manager_ctx *ctx )
 
     if (host.cx && host.cy)
     {
-        if (ctx->host_monitors || (last.cx && memcmp( &last, &host, sizeof(host) )))
+        /* no last one: a mode that is stored is from before the host had a size, with its only monitor off */
+        if (ctx->host_monitors || memcmp( &last, &host, sizeof(host) ))
         {
             reg_delete_value( hkey, currentW );
             reg_delete_value( hkey, registryW );
