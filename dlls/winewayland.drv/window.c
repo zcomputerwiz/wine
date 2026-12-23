@@ -915,13 +915,24 @@ static void wayland_configure_window(HWND hwnd)
         DWORD style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
         if (style & WS_THICKFRAME)
         {
+            /* the rectangles here are in raw pixels, the thread's own coordinates can be scaled */
+            UINT context = NtUserSetThreadDpiAwarenessContext(NTUSER_DPI_PER_MONITOR_AWARE);
+            UINT raw_dpi = NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI);
             MONITORINFO mi = {.cbSize = sizeof(mi)};
             HMONITOR monitor = NtUserMonitorFromRect(&data->rects.window, MONITOR_DEFAULTTONEAREST);
             RECT work;
             NtUserAdjustWindowRect(&borders, WS_THICKFRAME | WS_BORDER, FALSE, 0, dpi);
+            if (dpi && raw_dpi && dpi != raw_dpi)
+            {
+                borders.left = borders.left * (INT)raw_dpi / (INT)dpi;
+                borders.top = borders.top * (INT)raw_dpi / (INT)dpi;
+                borders.right = borders.right * (INT)raw_dpi / (INT)dpi;
+                borders.bottom = borders.bottom * (INT)raw_dpi / (INT)dpi;
+            }
             /* of the monitor the window is on, not of the primary one */
             if (monitor && NtUserGetMonitorInfo(monitor, &mi)) work = mi.rcWork;
             else NtUserSystemParametersInfo(SPI_GETWORKAREA, 0, &work, 0);
+            NtUserSetThreadDpiAwarenessContext(context);
             rect.right += borders.right - borders.left;
             rect.bottom += borders.bottom - borders.top;
             OffsetRect(&rect, work.left + borders.left - rect.left, work.top + borders.top - rect.top);
