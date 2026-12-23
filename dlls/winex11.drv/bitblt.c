@@ -1617,6 +1617,7 @@ struct x11drv_window_surface
     struct x11drv_image  *image;
     BOOL                  byteswap;
     BOOL                  keep_alpha;  /* DWM glass (DwmAlpha): the pixels' alpha reaches the compositor */
+    BOOL                  shape_synced; /* the window has this surface's shape, not the one of the surface before it */
 };
 
 static struct x11drv_window_surface *get_x11_surface( struct window_surface *surface )
@@ -1856,6 +1857,11 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
             for (x = dirty->left; x < dirty->right; x++)
                 ptr[x] |= alpha_bits;
     }
+
+    /* the window can still have the shape of the surface before this one, which a surface without a shape never reports
+     * as a change: a window that lost its region and then grew stayed cut to its old size (BINT-73) */
+    if (!surface->shape_synced && !shape_bits) shape_changed = TRUE;
+    surface->shape_synced = TRUE;
 
     if (shape_changed)
     {
