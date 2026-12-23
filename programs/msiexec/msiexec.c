@@ -24,6 +24,7 @@
 #include <windows.h>
 #include <commctrl.h>
 #include <msi.h>
+#include <msiquery.h>
 #include <winsvc.h>
 #include <objbase.h>
 
@@ -616,6 +617,24 @@ static BOOL process_args_from_reg( const WCHAR *ident, int *pargc, WCHAR ***parg
 	return ret;
 }
 
+/* the product that a package file installs: MsiReinstallProduct takes nothing else */
+static UINT get_product_code(const WCHAR *package, WCHAR *code)
+{
+    DWORD size = 39;
+    MSIHANDLE db, view = 0, record = 0;
+    UINT r;
+
+    if (GetFileAttributesW(package) == INVALID_FILE_ATTRIBUTES) return ERROR_FILE_NOT_FOUND;
+    if (MsiOpenDatabaseW(package, MSIDBOPEN_READONLY, &db)) return ERROR_INSTALL_PACKAGE_OPEN_FAILED;
+    if (!(r = MsiDatabaseOpenViewW(db, L"SELECT `Value` FROM `Property` WHERE `Property` = 'ProductCode'", &view)) &&
+        !(r = MsiViewExecute(view, 0)) && !(r = MsiViewFetch(view, &record)))
+        r = MsiRecordGetStringW(record, 1, code, &size);
+    MsiCloseHandle(record);
+    MsiCloseHandle(view);
+    MsiCloseHandle(db);
+    return r ? ERROR_INSTALL_PACKAGE_INVALID : ERROR_SUCCESS;
+}
+
 static WCHAR *get_path_with_extension(const WCHAR *package_name)
 {
     static const WCHAR ext[] = L".msi";
@@ -1151,16 +1170,20 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
 	}
 	else if(FunctionRepair)
 	{
+		WCHAR code[39];
+
 		if(IsProductCode(package_unquoted))
-			WINE_FIXME("Product code treatment not implemented yet\n");
+			ReturnCode = MsiReinstallProductW(package_unquoted, RepairMode);
 		else
 		{
-			if ((ReturnCode = MsiReinstallProductW(package_unquoted, RepairMode)) == ERROR_FILE_NOT_FOUND
+			if ((ReturnCode = get_product_code(package_unquoted, code)) == ERROR_FILE_NOT_FOUND
 					&& (path = get_path_with_extension(package_unquoted)))
 			{
-				ReturnCode = MsiReinstallProductW(path, RepairMode);
+				ReturnCode = get_product_code(path, code);
 				free(path);
 			}
+			if (!ReturnCode) ReturnCode = MsiReinstallProductW(code, RepairMode);
+			else if (ReturnCode == ERROR_FILE_NOT_FOUND) ReturnCode = ERROR_INSTALL_PACKAGE_OPEN_FAILED;
 		}
 	}
 	else if(FunctionAdvertise)
