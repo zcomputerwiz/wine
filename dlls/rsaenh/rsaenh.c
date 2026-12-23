@@ -131,10 +131,6 @@ typedef struct tagKEYCONTAINER
     CHAR         szProvName[MAX_PATH];
     HCRYPTKEY    hKeyExchangeKeyPair;
     HCRYPTKEY    hSignatureKeyPair;
-    /* WineExplorer (BXSRV-12): a stored key pair that did not open now (its protecting key is out of reach). It is not
-     * an empty slot: nothing may be generated or imported over it, or the stored key would be lost */
-    BOOL         fKeyExchangeClosed;
-    BOOL         fSignatureClosed;
 } KEYCONTAINER;
 
 /******************************************************************************
@@ -1473,8 +1469,6 @@ static HCRYPTPROV new_key_container(PCCH pszContainerName, DWORD dwFlags, const 
         pKeyContainer->dwEnumAlgsCtr = 0;
         pKeyContainer->hKeyExchangeKeyPair = (HCRYPTKEY)INVALID_HANDLE_VALUE;
         pKeyContainer->hSignatureKeyPair = (HCRYPTKEY)INVALID_HANDLE_VALUE;
-        pKeyContainer->fKeyExchangeClosed = FALSE;
-        pKeyContainer->fSignatureClosed = FALSE;
         if (pVTable && pVTable->pszProvName) {
             lstrcpynA(pKeyContainer->szProvName, pVTable->pszProvName, MAX_PATH);
             if (!strcmp(pVTable->pszProvName, MS_DEF_PROV_A)) {
@@ -1594,18 +1588,21 @@ static BOOL read_key_value(HCRYPTPROV hKeyContainer, HKEY hKey, DWORD dwKeySpec,
  * PARAMS
  *  pszContainerName [I] Name of the key container to read from the registry
  *  pVTable          [I] Pointer to context data provided by the operating system
+ *  pfClosed         [O] TRUE if a key pair is stored but did not open: the container then has none of its keys
  *
  * RETURNS
  *  Success: Handle to the key container read from the registry
  *  Failure: INVALID_HANDLE_VALUE
  */
-static HCRYPTPROV read_key_container(PCHAR pszContainerName, DWORD dwFlags, const VTableProvStruc *pVTable)
+static HCRYPTPROV read_key_container(PCHAR pszContainerName, DWORD dwFlags, const VTableProvStruc *pVTable, BOOL *pfClosed)
 {
     HKEY hKey;
     KEYCONTAINER *pKeyContainer;
     HCRYPTPROV hKeyContainer;
     HCRYPTKEY hCryptKey;
+    BOOL fClosed;
 
+    *pfClosed = FALSE;
     if (!open_container_key(pszContainerName, dwFlags, KEY_READ, &hKey))
     {
         SetLastError(NTE_BAD_KEYSET);
@@ -1620,7 +1617,10 @@ static HCRYPTPROV read_key_container(PCHAR pszContainerName, DWORD dwFlags, cons
 
         if (!lookup_handle(&handle_table, hKeyContainer, RSAENH_MAGIC_CONTAINER, 
                            (OBJECTHDR**)&pKeyContainer))
+        {
+            RegCloseKey(hKey);
             return (HCRYPTPROV)INVALID_HANDLE_VALUE;
+        }
 
         /* read_key_value calls import_key, which calls import_private_key,
          * which implicitly installs the key value into the appropriate key
@@ -1629,12 +1629,23 @@ static HCRYPTPROV read_key_container(PCHAR pszContainerName, DWORD dwFlags, cons
          * to be decremented to balance the two.
          */
         if (read_key_value(hKeyContainer, hKey, AT_KEYEXCHANGE,
-            dwProtectFlags, &hCryptKey, &pKeyContainer->fKeyExchangeClosed))
+            dwProtectFlags, &hCryptKey, pfClosed))
             release_handle(&handle_table, hCryptKey, RSAENH_MAGIC_KEY);
         if (read_key_value(hKeyContainer, hKey, AT_SIGNATURE,
-            dwProtectFlags, &hCryptKey, &pKeyContainer->fSignatureClosed))
+            dwProtectFlags, &hCryptKey, &fClosed))
             release_handle(&handle_table, hCryptKey, RSAENH_MAGIC_KEY);
+
+        /* WineExplorer (BXSRV-12): such a container is not used, only released, and that stores its keys again. Nothing is to
+         * be written to a key set of which one part cannot be read now */
+        if (fClosed) *pfClosed = TRUE;
+        if (*pfClosed)
+        {
+            release_key_container_keys(pKeyContainer);
+            pKeyContainer->hKeyExchangeKeyPair = (HCRYPTKEY)INVALID_HANDLE_VALUE;
+            pKeyContainer->hSignatureKeyPair = (HCRYPTKEY)INVALID_HANDLE_VALUE;
+        }
     }
+    RegCloseKey(hKey);
 
     return hKeyContainer;
 }
@@ -2288,6 +2299,7 @@ BOOL WINAPI RSAENH_CPAcquireContext(HCRYPTPROV *phProv, LPSTR pszContainer,
                    DWORD dwFlags, PVTableProvStruc pVTable)
 {
     CHAR szKeyContainerName[MAX_PATH];
+    BOOL fClosed;
 
     TRACE("(phProv=%p, pszContainer=%s, dwFlags=%08lx, pVTable=%p)\n", phProv,
           debugstr_a(pszContainer), dwFlags, pVTable);
@@ -2305,14 +2317,22 @@ BOOL WINAPI RSAENH_CPAcquireContext(HCRYPTPROV *phProv, LPSTR pszContainer,
     switch (dwFlags & (CRYPT_NEWKEYSET|CRYPT_VERIFYCONTEXT|CRYPT_DELETEKEYSET)) 
     {
         case 0:
-            *phProv = read_key_container(szKeyContainerName, dwFlags, pVTable);
+            *phProv = read_key_container(szKeyContainerName, dwFlags, pVTable, &fClosed);
+            /* WineExplorer (BXSRV-12): a stored key pair whose protecting key is out of reach. As on Windows (measured) the key set does
+             * not open then, whatever its other pair is; an empty place would invite the program to make a new key */
+            if (*phProv != (HCRYPTPROV)INVALID_HANDLE_VALUE && fClosed)
+            {
+                release_handle(&handle_table, *phProv, RSAENH_MAGIC_CONTAINER);
+                *phProv = (HCRYPTPROV)INVALID_HANDLE_VALUE;
+                SetLastError(NTE_BAD_KEY_STATE);
+            }
             break;
 
         case CRYPT_DELETEKEYSET:
             return delete_container_key(szKeyContainerName, dwFlags);
 
         case CRYPT_NEWKEYSET:
-            *phProv = read_key_container(szKeyContainerName, dwFlags, pVTable);
+            *phProv = read_key_container(szKeyContainerName, dwFlags, pVTable, &fClosed);
             if (*phProv != (HCRYPTPROV)INVALID_HANDLE_VALUE) 
             {
                 release_handle(&handle_table, *phProv, RSAENH_MAGIC_CONTAINER);
@@ -3240,27 +3260,6 @@ static BOOL release_and_install_key(HCRYPTPROV hProv, HCRYPTKEY src,
     return TRUE;
 }
 
-/* WineExplorer (BXSRV-12): may a key pair of this algorithm be put into the container? Not over one that is stored but
- * did not open (NTE_BAD_KEY_STATE, crypt32's error for it; not NTE_NO_KEY, which tells programs to make a new key) */
-static BOOL check_key_slot(const KEYCONTAINER *pKeyContainer, ALG_ID aiAlgid)
-{
-    BOOL closed = FALSE;
-
-    switch (aiAlgid)
-    {
-    case AT_SIGNATURE:
-    case CALG_RSA_SIGN:
-        closed = pKeyContainer->fSignatureClosed;
-        break;
-    case AT_KEYEXCHANGE:
-    case CALG_RSA_KEYX:
-        closed = pKeyContainer->fKeyExchangeClosed;
-        break;
-    }
-    if (closed) SetLastError(NTE_BAD_KEY_STATE);
-    return !closed;
-}
-
 /******************************************************************************
  * import_private_key [Internal]
  *
@@ -3326,8 +3325,6 @@ static BOOL import_private_key(HCRYPTPROV hProv, const BYTE *pbData, DWORD dwDat
         SetLastError(NTE_BAD_DATA);
         return FALSE;
     }
-    /* fStoreKey: not for the container's own keys while it is read */
-    if (fStoreKey && !check_key_slot(pKeyContainer, pBlobHeader->aiKeyAlg)) return FALSE;
 
     *phKey = new_key(hProv, pBlobHeader->aiKeyAlg, MAKELONG(0,pRSAPubKey->bitlen), &pCryptKey);
     if (*phKey == (HCRYPTKEY)INVALID_HANDLE_VALUE) return FALSE;
@@ -3735,7 +3732,6 @@ BOOL WINAPI RSAENH_CPGenKey(HCRYPTPROV hProv, ALG_ID Algid, DWORD dwFlags, HCRYP
         /* MSDN: hProv not containing valid context handle */
         return FALSE;
     }
-    if (!check_key_slot(pKeyContainer, Algid)) return FALSE;
 
     switch (Algid)
     {
@@ -4737,7 +4733,7 @@ BOOL WINAPI RSAENH_CPGetUserKey(HCRYPTPROV hProv, DWORD dwKeySpec, HCRYPTKEY *ph
     if (*phUserKey == (HCRYPTKEY)INVALID_HANDLE_VALUE)
     {
         /* MSDN: dwKeySpec parameter specifies nonexistent key */
-        if (check_key_slot(pKeyContainer, dwKeySpec)) SetLastError(NTE_NO_KEY);
+        SetLastError(NTE_NO_KEY);
         return FALSE;
     }
 
