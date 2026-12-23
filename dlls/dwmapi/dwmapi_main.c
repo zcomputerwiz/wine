@@ -30,6 +30,7 @@
 #include "wingdi.h"
 #include "winreg.h"
 #include "winuser.h"
+#include "ntuser.h"
 #include "dwmapi.h"
 #include "wine/debug.h"
 #include "wine/dwm_protocol.h"
@@ -426,7 +427,8 @@ static void store_backdrop_margins(HWND hwnd, const MARGINS *margins)
     }
 }
 
-static void set_glass(HWND hwnd, const MARGINS *margins)
+/* quiet: not the program's doing, so it hears nothing of it, as on Windows */
+static void set_glass(HWND hwnd, const MARGINS *margins, BOOL quiet)
 {
     int values[4] = { margins->cxLeftWidth, margins->cxRightWidth,
                       margins->cyTopHeight, margins->cyBottomHeight };
@@ -474,8 +476,13 @@ static void set_glass(HWND hwnd, const MARGINS *margins)
     }
 
     /* Repaint the client: the previous opaque surface may have forced its alpha bits to 0xff. */
-    SetWindowPos(hwnd, 0, 0, 0, 0, 0,
-                 SWP_FRAMECHANGED | SWP_NOCOPYBITS | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    if (quiet)
+    {
+        SendMessageW(hwnd, WM_WINE_UPDATEWINDOWSTATE, 0, 0);   /* another surface */
+        RedrawWindow(hwnd, NULL, 0, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+    }
+    else SetWindowPos(hwnd, 0, 0, 0, 0, 0,
+                      SWP_FRAMECHANGED | SWP_NOCOPYBITS | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     set_attribute_value(hwnd, DWM_ATTR_WINE_FRAME, (DWORD)(ULONG_PTR)GetPropW(hwnd, L"__wine_dwm_frame"));
 
     /* Aero glass is blurred and tinted with the colorization color (again, for a new color), unless the window chose
@@ -519,7 +526,17 @@ void WINAPI WexDwmpRefreshFrame(HWND hwnd)
     MARGINS margins;
     int values[4], i;
 
-    if (!IsWindow(hwnd) || !GetPropW(hwnd, L"__wine_dwm_frame")) return;
+    if (!IsWindow(hwnd)) return;
+    if (!GetPropW(hwnd, L"__wine_dwm_frame"))
+    {
+        static const MARGINS none;
+
+        /* a window's first frame, which uxtheme asks for */
+        if (!GetPropW(hwnd, L"__wine_aero_asked") || !dwm_alpha_is_enabled()) return;
+        set_glass(hwnd, &none, TRUE);
+        update_backdrop(hwnd);
+        return;
+    }
     for (i = 0; i < 4; i++)
     {
         LONG_PTR stored = (LONG_PTR)GetPropW(hwnd, margin_props[i]);
@@ -541,7 +558,7 @@ void WINAPI WexDwmpRefreshFrame(HWND hwnd)
     margins.cxRightWidth = values[1];
     margins.cyTopHeight = values[2];
     margins.cyBottomHeight = values[3];
-    set_glass(hwnd, &margins);
+    set_glass(hwnd, &margins, FALSE);
 }
 
 /**********************************************************************
@@ -570,7 +587,7 @@ HRESULT WINAPI DwmExtendFrameIntoClientArea(HWND hwnd, const MARGINS* margins)
         {
             RemovePropW(hwnd, L"__wine_dwm_blur_glass");   /* the app's margins now; turning the blur off keeps them */
             RemovePropW(hwnd, L"__wine_aero_asked");        /* nor does a frame style switch take the glass away */
-            set_glass(hwnd, margins);
+            set_glass(hwnd, margins, FALSE);
         }
         store_backdrop_margins(hwnd, margins);
         update_backdrop(hwnd);
@@ -668,10 +685,10 @@ HRESULT WINAPI DwmSetWindowAttribute(HWND hwnd, DWORD attributenum, LPCVOID attr
         if (on && !GetPropW(hwnd, L"__wine_dwm_alpha"))
         {
             SetPropW(hwnd, L"__wine_dwm_blur_glass", (HANDLE)1);   /* first: set_glass adds no Aero blur then */
-            set_glass(hwnd, &sheet);
+            set_glass(hwnd, &sheet, FALSE);
         }
         else if (!on && RemovePropW(hwnd, L"__wine_dwm_blur_glass"))
-            set_glass(hwnd, &zero_margins);
+            set_glass(hwnd, &zero_margins, FALSE);
     }
 
     /* Windows 11 draws the backdrop behind the caption without any extended margins. */
@@ -682,7 +699,7 @@ HRESULT WINAPI DwmSetWindowAttribute(HWND hwnd, DWORD attributenum, LPCVOID attr
         if (dwm_alpha_is_enabled() && dwm_frame_is_enabled() &&
             !(GetWindowLongW(hwnd, GWL_STYLE) & WS_CHILD) &&
             !GetPropW(hwnd, L"__wine_dwm_alpha"))
-            set_glass(hwnd, &zero_margins);
+            set_glass(hwnd, &zero_margins, FALSE);
     }
     if (attributenum == DWMWA_SYSTEMBACKDROP_TYPE || attributenum == DWMWA_MICA_EFFECT ||
         attributenum == DWMWA_USE_IMMERSIVE_DARK_MODE)

@@ -281,27 +281,19 @@ static DWORD get_dwm_frame_style(void)
     return dwm_aero_frames;
 }
 
+static void refresh_glass_frame(HWND hwnd);
+
 /* Every captioned top-level window has a composed frame, as with Windows' DWM: ask dwmapi once (it makes the
  * frame glass only with DwmAlpha and DwmFrameEffects on). An Aero frame is glass; a Windows 10/11 one has the invisible
  * resize bands, the shadow and the corners, and its caption is opaque unless the application asks for more. */
 static void aero_glass(HWND hwnd, DWORD style)
 {
-    static HRESULT (WINAPI *extend)(HWND, const MARGINS *);
-    static BOOL loaded;
-    static const MARGINS none;
-
     if ((style & WS_CHILD) || (style & WS_CAPTION) != WS_CAPTION || GetPropW(hwnd, L"__wine_dwm_frame") ||
         GetPropW(hwnd, L"__wine_aero_asked"))
         return;
-    if (!loaded)
-    {
-        HMODULE dwmapi = LoadLibraryW(L"dwmapi.dll");   /* kept loaded: the pointer is cached */
-        if (dwmapi) extend = (void *)GetProcAddress(dwmapi, "DwmExtendFrameIntoClientArea");
-        loaded = TRUE;
-    }
-    /* marked after the call: dwmapi drops the mark when the application extends the frame itself */
-    if (extend) extend(hwnd, &none);
+    /* dwmapi drops the mark when the application extends the frame itself */
     SetPropW(hwnd, L"__wine_aero_asked", (HANDLE)1);
+    refresh_glass_frame(hwnd);
 }
 
 static BOOL get_dwm_frame_effects(void)
@@ -879,7 +871,7 @@ static BOOL paint_modern_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex
         {
             NONCLIENTMETRICSW ncm = {.cbSize = sizeof(ncm)};
             WCHAR text[256];
-            if (GetWindowTextW(hwnd, text, ARRAY_SIZE(text)) &&
+            if (InternalGetWindowText(hwnd, text, ARRAY_SIZE(text)) &&
                 SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0))
             {
                 HFONT font = CreateFontIndirectW(tool ? &ncm.lfSmCaptionFont : &ncm.lfCaptionFont);
@@ -1005,7 +997,7 @@ static BOOL paint_flat8_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex_
     if (text_right > text_left)
     {
         NONCLIENTMETRICSW ncm = { .cbSize = sizeof(ncm) }; WCHAR title[256];
-        if (GetWindowTextW(hwnd, title, ARRAY_SIZE(title)) &&
+        if (InternalGetWindowText(hwnd, title, ARRAY_SIZE(title)) &&
             SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0))
         { HFONT font = CreateFontIndirectW(tool ? &ncm.lfSmCaptionFont : &ncm.lfCaptionFont), old_font = SelectObject(hdc, font);
           SetBkMode(hdc, TRANSPARENT); SetTextColor(hdc, text); SetRect(&r, text_left, 0, text_right, cap_h);
@@ -1139,7 +1131,7 @@ static BOOL paint_aero_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex_s
     {
         NONCLIENTMETRICSW ncm = { .cbSize = sizeof(ncm) };
         WCHAR text[256];
-        if (GetWindowTextW(hwnd, text, ARRAY_SIZE(text)) &&
+        if (InternalGetWindowText(hwnd, text, ARRAY_SIZE(text)) &&
             SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0))
         {
             HFONT font = CreateFontIndirectW(tool ? &ncm.lfSmCaptionFont : &ncm.lfCaptionFont);
@@ -1248,7 +1240,7 @@ done:
     return ret;
 }
 
-/* dwmapi marks a glass frame again for the current style, or drops one uxtheme asked for */
+/* dwmapi marks a frame uxtheme asks for, marks a glass frame again for the current style, or drops one uxtheme asked for */
 static void refresh_glass_frame(HWND hwnd)
 {
     static void (WINAPI *refresh)(HWND);
