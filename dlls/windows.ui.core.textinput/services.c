@@ -17,6 +17,7 @@
  */
 
 #include "private.h"
+#include "weakref.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(coreinputview);
 
@@ -32,7 +33,7 @@ struct core_text_services_manager_statics
 struct core_text_services_manager
 {
     ICoreTextServicesManager ICoreTextServicesManager_iface;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;
 };
 
 static inline struct core_text_services_manager_statics *impl_from_IActivationFactory( IActivationFactory *iface )
@@ -145,6 +146,13 @@ static HRESULT WINAPI core_text_services_manager_QueryInterface( ICoreTextServic
         return S_OK;
     }
 
+    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+    {
+        *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
+        IWeakReferenceSource_AddRef( *out );
+        return S_OK;
+    }
+
     FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
     *out = NULL;
     return E_NOINTERFACE;
@@ -153,7 +161,7 @@ static HRESULT WINAPI core_text_services_manager_QueryInterface( ICoreTextServic
 static ULONG WINAPI core_text_services_manager_AddRef( ICoreTextServicesManager *iface )
 {
     struct core_text_services_manager *impl = impl_from_ICoreTextServicesManager( iface );
-    ULONG ref = InterlockedIncrement( &impl->ref );
+    ULONG ref = weak_reference_strong_add_ref( &impl->weak_reference_source );
     TRACE( "iface %p increasing refcount to %lu.\n", iface, ref );
     return ref;
 }
@@ -161,12 +169,9 @@ static ULONG WINAPI core_text_services_manager_AddRef( ICoreTextServicesManager 
 static ULONG WINAPI core_text_services_manager_Release( ICoreTextServicesManager *iface )
 {
     struct core_text_services_manager *impl = impl_from_ICoreTextServicesManager( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_reference_source );
     TRACE( "iface %p decreasing refcount to %lu.\n", iface, ref );
-    if (!impl->ref)
-    {
-        free( impl );
-    }
+    if (!ref) free( impl );
     return ref;
 }
 
@@ -233,13 +238,20 @@ DEFINE_IINSPECTABLE( core_text_services_manager_statics, ICoreTextServicesManage
 static HRESULT WINAPI core_text_services_manager_statics_GetForCurrentView( ICoreTextServicesManagerStatics *iface, ICoreTextServicesManager **out )
 {
     struct core_text_services_manager *manager;
+    HRESULT hr;
 
     TRACE( "iface %p out %p\n", iface, out );
 
+    *out = NULL;
     if (!(manager = calloc( 1, sizeof(*manager) ))) return E_OUTOFMEMORY;
 
     manager->ICoreTextServicesManager_iface.lpVtbl = &core_text_services_manager_vtbl;
-    manager->ref = 1;
+    if (FAILED(hr = weak_reference_source_init( &manager->weak_reference_source,
+                                                (IUnknown *)&manager->ICoreTextServicesManager_iface )))
+    {
+        free( manager );
+        return hr;
+    }
 
     *out = &manager->ICoreTextServicesManager_iface;
 
