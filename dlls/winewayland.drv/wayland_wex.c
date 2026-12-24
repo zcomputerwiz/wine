@@ -768,9 +768,10 @@ static void update_frame(struct wayland_surface *surface)
             insets.top = min(insets.left, max(0, top));
         }
         else if (frame != 2 && !own) insets.left = insets.right = insets.bottom = max(0, left - 1);   /* less the border */
-        insets.left = insets.right = insets.bottom = round(insets.left / surface->window.scale);
-        insets.top = round(insets.top / surface->window.scale);
     }
+    /* the insets in surface coordinates, to the pixel */
+    insets.left = insets.right = insets.bottom = wl_fixed_from_double(insets.left / surface->window.scale);
+    insets.top = wl_fixed_from_double(insets.top / surface->window.scale);
     if (flags == surface->wex_frame_flags && color == surface->wex_frame_color && EqualRect(&insets, &surface->wex_frame)) return;
     TRACE("hwnd=%p flags=%#x color=%06x insets=%s\n", surface->hwnd, flags, color, wine_dbgstr_rect(&insets));
     wex_window_v1_set_frame(surface->wex_window, flags, color, insets.left, insets.top, insets.right, insets.bottom);
