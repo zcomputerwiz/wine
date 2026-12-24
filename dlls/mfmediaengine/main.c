@@ -868,6 +868,7 @@ static void media_engine_get_frame_size(struct media_engine *engine, IMFTopology
 
 static void media_engine_apply_volume(const struct media_engine *engine)
 {
+    float volume = engine->flags & FLAGS_ENGINE_MUTED ? 0.0f : engine->volume;
     IMFAudioStreamVolume *as_volume;
     UINT32 count = 0;
     unsigned int i;
@@ -883,7 +884,7 @@ static void media_engine_apply_volume(const struct media_engine *engine)
         WARN("Failed to get channel count, hr %#lx.\n", hr);
     for (i = 0; i < count; i++)
     {
-        if (FAILED(hr = IMFAudioStreamVolume_SetChannelVolume(as_volume, i, engine->volume)))
+        if (FAILED(hr = IMFAudioStreamVolume_SetChannelVolume(as_volume, i, volume)))
             WARN("Failed to set volume, hr %#lx.\n", hr);
     }
 
@@ -2335,6 +2336,7 @@ static HRESULT WINAPI media_engine_SetMuted(IMFMediaEngineEx *iface, BOOL muted)
     else if (!!(engine->flags & FLAGS_ENGINE_MUTED) ^ !!muted)
     {
         media_engine_set_flag(engine, FLAGS_ENGINE_MUTED, muted);
+        media_engine_apply_volume(engine);
         IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_VOLUMECHANGE, 0, 0);
     }
     LeaveCriticalSection(&engine->cs);
