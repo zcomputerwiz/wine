@@ -531,10 +531,32 @@ DWORD scmdatabase_add_service(struct scmdatabase *db, struct service_entry *serv
     return ERROR_SUCCESS;
 }
 
+/* Delete a service's key and all below it. A registry link there is deleted itself: RegDeleteTreeW deletes what it leads
+ * to, as on Windows, and this program is SYSTEM. */
+static BOOL delete_key_tree(HKEY parent, const WCHAR *name)
+{
+    WCHAR subkey[256];
+    DWORD index = 0, size;
+    BOOL ret;
+    HKEY key;
+
+    if (RegOpenKeyExW(parent, name, REG_OPTION_OPEN_LINK, KEY_ENUMERATE_SUB_KEYS | DELETE, &key)) return FALSE;
+    for (;;)
+    {
+        size = ARRAY_SIZE(subkey);
+        if (RegEnumKeyExW(key, index, subkey, &size, NULL, NULL, NULL, NULL)) break;
+        if (!delete_key_tree(key, subkey)) index++;  /* it stays, and so does this key */
+    }
+    ret = !NtDeleteKey(key);
+    RegCloseKey(key);
+    return ret;
+}
+
 static void scmdatabase_remove_service(struct scmdatabase *db, struct service_entry *service)
 {
     /* F1: a forwarding session's DeleteService went to session 0, which removes the key */
-    if (!forward_mode) RegDeleteTreeW(db->root_key, service->name);
+    if (!forward_mode && !delete_key_tree(db->root_key, service->name))
+        WINE_ERR("%s: the key was not deleted completely\n", wine_dbgstr_w(service->name));
     list_remove(&service->entry);
     service->entry.next = service->entry.prev = NULL;
 }
