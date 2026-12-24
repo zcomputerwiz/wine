@@ -1287,6 +1287,7 @@ static BOOL paint_high_contrast_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, D
 
     if ((style & WS_CAPTION) != WS_CAPTION || (style & WS_MINIMIZE)) return FALSE;
 
+    SaveDC(hdc);   /* win32u paints the menu bar and the scroll bars after this */
     ExcludeClipRect(hdc, bw, top_h, w - bw, h - bh);
     SetRect(&r, 0, 0, w, h);
     brush = CreateSolidBrush(frame);
@@ -1398,6 +1399,7 @@ static BOOL paint_high_contrast_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, D
             DeleteObject(font);
         }
     }
+    RestoreDC(hdc, -1);
     return TRUE;
 }
 
