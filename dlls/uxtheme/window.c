@@ -1260,6 +1260,138 @@ done:
     return ret;
 }
 
+static BOOL is_high_contrast(void)
+{
+    HIGHCONTRASTW info = { sizeof(info) };
+
+    return SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(info), &info, 0) && (info.dwFlags & HCF_HIGHCONTRASTON);
+}
+
+/* The frame of high contrast: caption and borders in the caption's color with a line around them in the color of its text, and buttons
+ * in the colors of push buttons, as measured on Windows 11. It is drawn while no visual style is active, in the place of the classic frame. */
+static BOOL paint_high_contrast_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex_style, UINT flags)
+{
+    BOOL active = !!(flags & NCFRAME_ACTIVE), tool = !!(ex_style & WS_EX_TOOLWINDOW), max = !!(style & WS_MAXIMIZE);
+    BOOL rtl = !!(ex_style & WS_EX_LAYOUTRTL);
+    int w = rect.right - rect.left, h = rect.bottom - rect.top, dpi = GetDpiForWindow(hwnd), i, text_left, text_right;
+    int bw = GetSystemMetricsForDpi(style & WS_THICKFRAME ? SM_CXFRAME : SM_CXDLGFRAME, dpi);
+    int bh = GetSystemMetricsForDpi(style & WS_THICKFRAME ? SM_CYFRAME : SM_CYDLGFRAME, dpi);
+    int top_h = bh + GetSystemMetricsForDpi(tool ? SM_CYSMCAPTION : SM_CYCAPTION, dpi), count = 0;
+    int top = max ? bh : 2, button_h = min(top_h - top - 1, 62), button_w = min(MulDiv(tool ? 30 : 46, dpi, 96), 127);
+    int right = max ? bw : min(bw - 1, 63), x = w - right, glyph = MulDiv(10, dpi, 96), pressed = flags >> NCFRAME_PART_SHIFT;
+    COLORREF frame = GetSysColor(active ? COLOR_ACTIVECAPTION : COLOR_INACTIVECAPTION);
+    COLORREF text = GetSysColor(active ? COLOR_CAPTIONTEXT : COLOR_INACTIVECAPTIONTEXT);
+    static const UINT order[] = { NCFRAME_BTN_CLOSE, NCFRAME_BTN_MAX, NCFRAME_BTN_MIN };
+    HBRUSH brush;
+    RECT r;
+
+    if ((style & WS_CAPTION) != WS_CAPTION || (style & WS_MINIMIZE)) return FALSE;
+
+    ExcludeClipRect(hdc, bw, top_h, w - bw, h - bh);
+    SetRect(&r, 0, 0, w, h);
+    brush = CreateSolidBrush(frame);
+    FillRect(hdc, &r, brush);
+    DeleteObject(brush);
+    brush = CreateSolidBrush(text);
+    FrameRect(hdc, &r, brush);
+    DeleteObject(brush);
+
+    if (style & WS_SYSMENU) count = !tool && (style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) ? 3 : 1;
+    for (i = 0; i < count; i++, x -= button_w)
+    {
+        BOOL disabled = (order[i] == NCFRAME_BTN_MAX && !(style & WS_MAXIMIZEBOX)) || (order[i] == NCFRAME_BTN_MIN && !(style & WS_MINIMIZEBOX)) ||
+                        (order[i] == NCFRAME_BTN_CLOSE && pressed == NCFRAME_BTN_CLOSE && (flags & NCFRAME_GRAYED));
+        BOOL down = pressed == order[i] && (flags & NCFRAME_DOWN);
+        COLORREF face = GetSysColor(down ? COLOR_HIGHLIGHT : COLOR_BTNFACE), mark = GetSysColor(down ? COLOR_HIGHLIGHTTEXT : COLOR_BTNTEXT);
+        HGDIOBJ old_pen, old_brush;
+        RECT box;
+
+        if (disabled)
+        {
+            mark = flat8_overlay(GetSysColor(COLOR_GRAYTEXT), face, 36);
+            face = GetSysColor(COLOR_GRAYTEXT);
+        }
+        else if (!active && !down)
+        {
+            face = flat8_overlay(frame, face, 102);
+            mark = flat8_overlay(frame, mark, 102);
+        }
+        SetRect(&box, x - button_w + 1, top, x, top + button_h);
+        if (rtl) SetRect(&box, w - box.right, box.top, w - box.left, box.bottom);
+        brush = CreateSolidBrush(face);
+        FillRect(hdc, &box, brush);
+        DeleteObject(brush);
+        InflateRect(&box, -(box.right - box.left - glyph) / 2, -(box.bottom - box.top - glyph) / 2);
+        box.right = box.left + glyph;
+        box.bottom = box.top + glyph;
+        old_pen = SelectObject(hdc, CreatePen(PS_SOLID, max(2, MulDiv(2, dpi, 96)), mark));
+        old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        if (order[i] == NCFRAME_BTN_CLOSE)
+        {
+            MoveToEx(hdc, box.left, box.top, NULL);
+            LineTo(hdc, box.right, box.bottom);
+            MoveToEx(hdc, box.right, box.top, NULL);
+            LineTo(hdc, box.left, box.bottom);
+        }
+        else if (order[i] == NCFRAME_BTN_MIN)
+        {
+            MoveToEx(hdc, box.left, box.bottom - 1, NULL);
+            LineTo(hdc, box.right, box.bottom - 1);
+        }
+        else
+        {
+            if (max)
+            {
+                int step = MulDiv(3, dpi, 96);
+
+                MoveToEx(hdc, box.left + step, box.top, NULL);
+                LineTo(hdc, box.right, box.top);
+                LineTo(hdc, box.right, box.bottom - step);
+                box.top += step;
+                box.right -= step;
+            }
+            Rectangle(hdc, box.left, box.top, box.right + 1, box.bottom);
+        }
+        SelectObject(hdc, old_brush);
+        DeleteObject(SelectObject(hdc, old_pen));
+    }
+    /* where win32u finds the buttons for the mouse */
+    if (count) SetPropW(hwnd, L"__wine_nc_buttons", ULongToHandle(NCFRAME_BUTTONS(button_w, button_w, right, min(top, 31), button_h)));
+
+    text_left = bw + MulDiv(4, dpi, 96);
+    text_right = x - MulDiv(4, dpi, 96);
+    if ((style & WS_SYSMENU) && !tool)
+    {
+        HICON icon = nc_get_icon(hwnd);
+        int size = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
+
+        if (icon)
+        {
+            DrawIconEx(hdc, rtl ? w - text_left - size : text_left, (max ? bh : 0) + (top_h - (max ? bh : 0) - size) / 2, icon, size, size, 0, NULL, DI_NORMAL);
+            text_left += size + MulDiv(6, dpi, 96);
+        }
+    }
+    if (text_right > text_left)
+    {
+        NONCLIENTMETRICSW ncm = { .cbSize = sizeof(ncm) };
+        WCHAR title[256];
+
+        if (InternalGetWindowText(hwnd, title, ARRAY_SIZE(title)) &&
+            SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, dpi))
+        {
+            HFONT font = CreateFontIndirectW(tool ? &ncm.lfSmCaptionFont : &ncm.lfCaptionFont), old_font = SelectObject(hdc, font);
+
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, text);
+            SetRect(&r, rtl ? w - text_right : text_left, max ? bh : 0, rtl ? w - text_left : text_right, top_h);
+            DrawTextW(hdc, title, -1, &r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS | (rtl ? DT_RIGHT | DT_RTLREADING : DT_LEFT));
+            SelectObject(hdc, old_font);
+            DeleteObject(font);
+        }
+    }
+    return TRUE;
+}
+
 /* dwmapi marks a frame uxtheme asks for, marks a glass frame again for the current style, or drops one uxtheme asked for */
 static void refresh_glass_frame(HWND hwnd)
 {
@@ -1394,8 +1526,11 @@ BOOL WINAPI UXTHEME_NonClientFrameDraw(HWND hwnd, HDC hdc, RECT rect, DWORD styl
     if (!IsThemeActive() || !(GetThemeAppProperties() & STAP_ALLOW_NONCLIENT))
     {
         nc_update_region(hwnd, NULL, 0, 0, w, h, top_h);
+        if (is_high_contrast() && paint_high_contrast_nc(hwnd, hdc, rect, style, ex_style, flags)) return TRUE;
+        if (GetPropW(hwnd, L"__wine_nc_buttons")) RemovePropW(hwnd, L"__wine_nc_buttons");
         return FALSE;
     }
+    if (GetPropW(hwnd, L"__wine_nc_buttons")) RemovePropW(hwnd, L"__wine_nc_buttons");
     theme = UXTHEME_OpenNonClientTheme(GetDpiForWindow(hwnd));
     if (!theme) return FALSE;
 

@@ -2464,12 +2464,20 @@ got_bitmap:
 }
 
 /* Draw a single menu item */
+/* Menus of high contrast are flat, in the colors of windows, and have boxes round check marks. */
+static BOOL is_high_contrast(void)
+{
+    HIGHCONTRASTW info = { .cbSize = sizeof(info) };
+
+    return NtUserSystemParametersInfo( SPI_GETHIGHCONTRAST, sizeof(info), &info, 0 ) && (info.dwFlags & HCF_HIGHCONTRASTON);
+}
+
 static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
                             struct menu_item *item, BOOL menu_bar, UINT odaction )
 {
     UINT arrow_width = 0, arrow_height = 0;
     HRGN old_clip = NULL, clip;
-    BOOL flat_menu = FALSE;
+    BOOL flat_menu = FALSE, contrast;
     RECT rect, bmprc;
     int bkgnd;
 
@@ -2498,6 +2506,7 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
 
     NtUserSystemParametersInfo( SPI_GETFLATMENU, 0, &flat_menu, 0 );
     bkgnd = (menu_bar && flat_menu) ? COLOR_MENUBAR : COLOR_MENU;
+    if ((contrast = !menu->themed && is_high_contrast())) bkgnd = COLOR_WINDOW;
 
     /* Setup colors */
     if (item->fState & MF_HILITE)
@@ -2505,7 +2514,7 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
         if (menu_bar && !flat_menu)
         {
             NtGdiGetAndSetDCDword( hdc, NtGdiSetTextColor, get_sys_color(COLOR_MENUTEXT), NULL );
-            NtGdiGetAndSetDCDword( hdc, NtGdiSetBkColor, get_sys_color(COLOR_MENU), NULL );
+            NtGdiGetAndSetDCDword( hdc, NtGdiSetBkColor, get_sys_color( contrast ? COLOR_WINDOW : COLOR_MENU ), NULL );
         }
         else
         {
@@ -2610,7 +2619,12 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
         }
         else
         {
-            if (menu_bar)
+            if (menu_bar && contrast)
+            {
+                fill_rect( hdc, &rect, get_sys_color_brush( bkgnd ));
+                frame_rect( hdc, &rect, get_sys_color_brush( COLOR_WINDOWFRAME ));
+            }
+            else if (menu_bar)
                 draw_rect_edge( hdc, &rect, BDR_SUNKENOUTER, BF_RECT, 1 );
             else
                 fill_rect( hdc, &rect, get_sys_color_brush( COLOR_HIGHLIGHT ));
@@ -2630,9 +2644,9 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
         rc.left -= MENU_COL_SPACE / 2 + 1;
         rc.top = 3;
         rc.bottom = menu->Height - 3;
-        if (flat_menu)
+        if (flat_menu || contrast)
         {
-            oldPen = NtGdiSelectPen( hdc, get_sys_color_pen( COLOR_BTNSHADOW ));
+            oldPen = NtGdiSelectPen( hdc, get_sys_color_pen( contrast ? COLOR_WINDOWFRAME : COLOR_BTNSHADOW ));
             NtGdiMoveTo( hdc, rc.left, rc.top, NULL );
             NtGdiLineTo( hdc, rc.left, rc.bottom );
             NtGdiSelectPen( hdc, oldPen );
@@ -2654,9 +2668,10 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
         }
         InflateRect( &rc, -1, 0 );
         rc.top = ( rc.top + rc.bottom) / 2;
-        if (flat_menu)
+        if (contrast) InflateRect( &rc, 1 - menu_dpi( 8 ), 0 );
+        if (flat_menu || contrast)
         {
-            oldPen = NtGdiSelectPen( hdc, get_sys_color_pen( COLOR_BTNSHADOW ));
+            oldPen = NtGdiSelectPen( hdc, get_sys_color_pen( contrast ? COLOR_WINDOWFRAME : COLOR_BTNSHADOW ));
             NtGdiMoveTo( hdc, rc.left, rc.top, NULL );
             NtGdiLineTo( hdc, rc.right, rc.top );
             NtGdiSelectPen( hdc, oldPen );
@@ -2739,6 +2754,12 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
                              mem_hdc, 0, 0, SRCCOPY, 0, 0 );
                 NtGdiDeleteObjectApp( mem_hdc );
                 NtGdiDeleteObjectApp( bm );
+                if (contrast)
+                {
+                    SetRect( &r, rect.left, rect.top, rect.left + check_bitmap_width + 4, rect.bottom );
+                    frame_rect( hdc, &r, get_sys_color_brush( item->fState & MF_GRAYED ? COLOR_GRAYTEXT :
+                                                              item->fState & MF_HILITE ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWFRAME ));
+                }
                 checked = TRUE;
             }
         }
@@ -2808,7 +2829,7 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
             if ((item->text[i] == '\t') || (item->text[i] == '\b'))
                 break;
 
-        if (item->fState & MF_GRAYED && !menu->themed)
+        if (item->fState & MF_GRAYED && !menu->themed && !contrast)
         {
             if (!(item->fState & MF_HILITE) )
             {
@@ -2837,7 +2858,7 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
             }
             if (menu->themed) OffsetRect( &rect, menu->items_rect.left, 0 );
 
-            if (item->fState & MF_GRAYED && !menu->themed)
+            if (item->fState & MF_GRAYED && !menu->themed && !contrast)
             {
                 if (!(item->fState & MF_HILITE) )
                 {
@@ -2891,7 +2912,7 @@ DWORD WINAPI NtUserDrawMenuBarTemp( HWND hwnd, HDC hdc, RECT *rect, HMENU handle
 
     menu->themed = !!draw_themed_menu_part( hwnd, hdc, rect, MENU_BARBACKGROUND, MB_ACTIVE );
     if (!menu->themed)
-    fill_rect( hdc, rect, get_sys_color_brush( flat_menu ? COLOR_MENUBAR : COLOR_MENU ));
+    fill_rect( hdc, rect, get_sys_color_brush( is_high_contrast() ? COLOR_WINDOW : flat_menu ? COLOR_MENUBAR : COLOR_MENU ));
 
     NtGdiSelectPen( hdc, get_sys_color_pen( COLOR_3DFACE ));
     NtGdiMoveTo( hdc, rect->left, rect->bottom, NULL );
@@ -2988,12 +3009,15 @@ static void draw_popup_menu( HWND hwnd, HDC hdc, HMENU hmenu )
 {
     HBRUSH prev_hrush, brush = get_sys_color_brush( COLOR_MENU );
     struct menu *menu = unsafe_menu_ptr( hmenu );
+    BOOL contrast;
     RECT rect;
 
     TRACE( "wnd=%p dc=%p menu=%p\n", hwnd, hdc, hmenu );
 
     get_client_rect( hwnd, &rect, get_thread_dpi() );
 
+    contrast = !(menu && menu->themed) && is_high_contrast();
+    if (contrast) brush = get_sys_color_brush( COLOR_WINDOW );
     if (menu && menu->hbrBack) brush = menu->hbrBack;
     if ((prev_hrush = NtGdiSelectBrush( hdc, brush ))
         && NtGdiSelectFont( hdc, get_menu_font( FALSE )))
@@ -3010,8 +3034,8 @@ static void draw_popup_menu( HWND hwnd, HDC hdc, HMENU hmenu )
             NtUserSystemParametersInfo( SPI_GETFLATMENU, 0, &flat_menu, 0 );
             if (menu && menu->themed)
                 draw_themed_menu_part( hwnd, hdc, &rect, MENU_POPUPBORDERS, 0 );
-            else if (flat_menu)
-                frame_rect( hdc, &rect, get_sys_color_brush( COLOR_BTNSHADOW ));
+            else if (flat_menu || contrast)
+                frame_rect( hdc, &rect, get_sys_color_brush( contrast ? COLOR_WINDOWFRAME : COLOR_BTNSHADOW ));
             else
                 draw_rect_edge( hdc, &rect, EDGE_RAISED, BF_RECT, 1 );
 
