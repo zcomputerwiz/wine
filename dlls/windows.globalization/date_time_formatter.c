@@ -21,10 +21,9 @@
  * A formatter has a pattern: text with fields such as {hour.integer} or {minute.integer(2)}, the number being the least
  * digits. An application gives a pattern itself or a template, a list of words that say what to show: shortdate, longdate,
  * shorttime, longtime, year, month, day, dayofweek, hour, minute, second, timezone, some with ".full", ".abbreviated" or
- * ".numeric". The pattern of a template is made from the locale's date and time patterns (Win32 NLS): the pattern of the
- * locale is kept in its order and separators with only the fields that the template asks for. As on Windows, such a
- * pattern has left-to-right marks around its parts, and words that are unknown, there twice or do not go together are
- * refused. Windows gives several patterns for a template, here it is the first of them. The calendar is the Gregorian one;
+ * ".numeric". The pattern of a template is made from the locale's patterns (Win32 NLS) for a long and a short date, a month
+ * with a day, a year with a month, and the time. As on Windows, such a pattern has left-to-right marks around its parts, and
+ * words that are unknown, there twice or do not go together are refused. Windows gives several patterns for a template, here it is the first of them. The calendar is the Gregorian one;
  * numerals are not converted.
  */
 
@@ -179,50 +178,6 @@ static BOOL clock_is_12( const struct date_time_formatter *impl )
     return !wcscmp( WindowsGetStringRawBuffer( impl->clock, NULL ), L"12HourClock" );
 }
 
-static void date_pattern( const struct date_time_formatter *impl, WCHAR *out )
-{
-    WCHAR base[MAX_PATTERN];
-    signed char spec[128];
-    /* the short one for a whole date without names, and for a month's number beside the day's */
-    BOOL use_short = impl->named_date == NAMED_SHORT ||
-                     (impl->day != DayFormat_None && impl->day_of_week == DayOfWeekFormat_None &&
-                      (impl->month == MonthFormat_Numeric || (impl->month == MonthFormat_Default && impl->year != YearFormat_None)));
-
-    if (impl->day != DayFormat_None && impl->day_of_week != DayOfWeekFormat_None && impl->month == MonthFormat_None)
-    {
-        wcscpy( out, impl->day_of_week == DayOfWeekFormat_Full ? L"dddd d" : L"ddd d" );
-        return;
-    }
-
-    memset( spec, -1, sizeof(spec) );
-    spec['d'] = impl->day != DayFormat_None ? 0 : -1;
-    spec['y'] = impl->year == YearFormat_None ? -1 : impl->year == YearFormat_Full ? 4 : impl->year == YearFormat_Abbreviated ? 2 : 0;
-    switch (impl->month)
-    {
-    case MonthFormat_None: spec['M'] = -1; break;
-    case MonthFormat_Full: spec['M'] = 4; break;
-    case MonthFormat_Abbreviated: spec['M'] = 3; break;
-    case MonthFormat_Numeric: spec['M'] = use_short || impl->year != YearFormat_None ? 0 : 1; break;
-    default: spec['M'] = 0; break;
-    }
-    switch (impl->day_of_week)
-    {
-    case DayOfWeekFormat_None: spec['D'] = -1; break;
-    case DayOfWeekFormat_Full: spec['D'] = 4; break;
-    case DayOfWeekFormat_Abbreviated: spec['D'] = 3; break;
-    default: spec['D'] = 0; break;
-    }
-    if (impl->year != YearFormat_None && impl->month != MonthFormat_None && impl->day == DayFormat_None &&
-        impl->day_of_week == DayOfWeekFormat_None && GetLocaleInfoEx( impl->locale, LOCALE_SYEARMONTH, base, ARRAY_SIZE(base) ))
-    {
-        /* the locale has a pattern for these two */
-    }
-    else if (!GetLocaleInfoEx( impl->locale, use_short ? LOCALE_SSHORTDATE : LOCALE_SLONGDATE, base, ARRAY_SIZE(base) ))
-        wcscpy( base, use_short ? L"M/d/yyyy" : L"dddd, MMMM d, yyyy" );
-    filter_pattern( base, spec, FALSE, out );
-    if (!out[0] && has_date( impl )) wcscpy( out, use_short ? L"M/d/yyyy" : L"dddd, MMMM d, yyyy" );
-}
-
 static void time_pattern( const struct date_time_formatter *impl, WCHAR *out )
 {
     WCHAR base[MAX_PATTERN];
@@ -372,31 +327,306 @@ static void append_field( struct text_buffer *buffer, enum field_type type, unsi
     buffer->after_field = TRUE;
 }
 
-/* The fields and the text of an NLS pattern. A month without a day and a day of the week by itself stand alone: some
- * languages have another form for them. */
-static void append_nls_pattern( struct text_buffer *buffer, const WCHAR *nls, BOOL month_alone, BOOL week_alone )
+/* ---- NLS patterns ---- */
+
+#define MAX_NLS_ITEMS 24
+
+/* a field or a text of an NLS pattern */
+struct nls_item
 {
+    WCHAR key;              /* d, D (the day of the week), M, y, g, h, m, s, t; 0: a text */
+    unsigned int len;       /* the letters of a field */
+    WCHAR text[40];         /* without its quotes */
+};
+
+static void add_text( struct nls_item *items, unsigned int *count, const WCHAR *text, size_t len )
+{
+    struct nls_item *item;
+    size_t have;
+
+    if (!len) return;
+    if (!*count || items[*count - 1].key)
+    {
+        if (*count == MAX_NLS_ITEMS) return;
+        memset( &items[(*count)++], 0, sizeof(*items) );
+    }
+    item = &items[*count - 1];
+    have = wcslen( item->text );
+    len = min( len, ARRAY_SIZE(item->text) - 1 - have );
+    memcpy( item->text + have, text, len * sizeof(WCHAR) );
+    item->text[have + len] = 0;
+}
+
+static void add_items( struct nls_item *items, unsigned int *count, const struct nls_item *more, unsigned int more_count )
+{
+    unsigned int i;
+
+    for (i = 0; i < more_count; i++)
+    {
+        if (!more[i].key) add_text( items, count, more[i].text, wcslen( more[i].text ) );
+        else if (*count < MAX_NLS_ITEMS) items[(*count)++] = more[i];
+    }
+}
+
+static void add_key( struct nls_item *items, unsigned int *count, WCHAR key, unsigned int len )
+{
+    struct nls_item item = { key, len };
+    add_items( items, count, &item, 1 );
+}
+
+static unsigned int parse_nls( const WCHAR *nls, struct nls_item *items )
+{
+    unsigned int count = 0;
+
     while (*nls)
     {
         const WCHAR *start = nls;
-        unsigned int len;
 
         if (*nls == '\'')
         {
             for (nls++; *nls; nls++)
             {
                 if (*nls == '\'' && *++nls != '\'') break;
-                append_literal( buffer, nls, 1 );
+                add_text( items, &count, nls, 1 );
             }
             continue;
         }
         while (*nls == *start) nls++;
-        len = nls - start;
-        switch (*start)
+        if (is_field_letter( *start ))
+            add_key( items, &count, *start == 'H' ? 'h' : *start == 'd' && nls - start > 2 ? 'D' : *start, nls - start );
+        else add_text( items, &count, start, nls - start );
+    }
+    return count;
+}
+
+static unsigned int locale_items( const struct date_time_formatter *impl, LCTYPE type, const WCHAR *fallback, struct nls_item *items )
+{
+    WCHAR nls[MAX_PATTERN];
+
+    if (!GetLocaleInfoEx( impl->locale, type, nls, ARRAY_SIZE(nls) ) || !nls[0]) wcscpy( nls, fallback );
+    return parse_nls( nls, items );
+}
+
+static struct nls_item *find_item( struct nls_item *items, unsigned int count, WCHAR key )
+{
+    unsigned int i;
+
+    for (i = 0; i < count; i++) if (items[i].key == key) return &items[i];
+    return NULL;
+}
+
+/* takes a field away with the text between it and the others; of a text before the last field, what belongs to the field
+ * before it stays (Korean "d'il' dddd") */
+static unsigned int drop_item( struct nls_item *items, unsigned int count, WCHAR key )
+{
+    struct nls_item *item = find_item( items, count, key );
+    unsigned int i, n = 1;
+
+    if (!item) return count;
+    i = item - items;
+    if (!i)
+    {
+        if (count > 1 && !items[1].key) n = 2;
+    }
+    else if (!items[i - 1].key)
+    {
+        WCHAR *text = items[i - 1].text;
+
+        if (i == count - 1 && key == 'D') text += wcscspn( text, L" ,(" );
+        *text = 0;
+        if (!items[i - 1].text[0])
         {
-        case 'd':
-            if (len <= 2) append_field( buffer, FIELD_DAY, len == 2 ? 2 : 0 );
-            else if (len == 3) append_field( buffer, week_alone ? FIELD_WEEK_SOLO_ABBREVIATED : FIELD_WEEK_ABBREVIATED, 0 );
+            i--;
+            n = 2;
+        }
+    }
+    memmove( items + i, items + i + n, (count - i - n) * sizeof(*items) );
+    return count - n;
+}
+
+/* The word that belongs to a number (the Japanese "nichi" after a day), which stands behind it without a space: up to the
+ * next space */
+static void word_after( struct nls_item *items, unsigned int count, WCHAR key, WCHAR word[40] )
+{
+    struct nls_item *item = find_item( items, count, key );
+
+    word[0] = 0;
+    if (!item || item + 1 == items + count || item[1].key || !iswalpha( item[1].text[0] )) return;
+    wcscpy( word, item[1].text );
+    word[wcscspn( word, L" " )] = 0;
+}
+
+static BOOL is_language( const struct date_time_formatter *impl, const WCHAR *language )
+{
+    size_t len = wcslen( language );
+    return !wcsnicmp( impl->locale, language, len ) && (!impl->locale[len] || impl->locale[len] == '-');
+}
+
+/* The date of a template, as NLS items. Which of the locale's patterns Windows takes for which parts was measured on
+ * Windows 11 in twelve languages. */
+static unsigned int date_items( const struct date_time_formatter *impl, struct nls_item *items )
+{
+    BOOL japanese = is_language( impl, L"ja" ), chinese = is_language( impl, L"zh" );
+    BOOL year = impl->year != YearFormat_None, month = impl->month != MonthFormat_None, day = impl->day != DayFormat_None,
+         week = impl->day_of_week != DayOfWeekFormat_None;
+    /* a year of two digits: 'y' is {year.abbreviated}, the short date's own "yy" {year.abbreviated(2)} */
+    unsigned int year_len = impl->year == YearFormat_Abbreviated ? 1 : 4, month_len = impl->month == MonthFormat_Abbreviated ? 3 : 4,
+                 week_len = impl->day_of_week == DayOfWeekFormat_Abbreviated ? 3 : 4;
+    struct nls_item base[MAX_NLS_ITEMS], other[MAX_NLS_ITEMS], *item;
+    unsigned int count = 0, base_count, other_count;
+    WCHAR word[40];
+
+    if (impl->named_date == NAMED_SHORT) return locale_items( impl, LOCALE_SSHORTDATE, L"M/d/yyyy", items );
+    if (impl->named_date == NAMED_LONG) return locale_items( impl, LOCALE_SLONGDATE, L"dddd, MMMM d, yyyy", items );
+
+    if (!month && !day && !year)
+    {
+        add_key( items, &count, 'D', week_len );
+        return count;
+    }
+    if (!month && !day)
+    {
+        add_key( items, &count, 'y', year_len );
+        base_count = locale_items( impl, LOCALE_SYEARMONTH, L"MMMM yyyy", base );
+        word_after( base, base_count, 'y', word );
+        if (!word[0])
+        {
+            /* the Russian "yyyy 'g.'": what ends the long date after the year */
+            base_count = locale_items( impl, LOCALE_SLONGDATE, L"dddd, MMMM d, yyyy", base );
+            if (base_count > 1 && base[base_count - 2].key == 'y') wcscpy( word, base[base_count - 1].text );
+        }
+        add_text( items, &count, word, wcslen( word ) );
+        return count;
+    }
+    if (!year && !day)
+    {
+        add_key( items, &count, 'M', impl->month == MonthFormat_Numeric ? 1 : month_len );
+        return count;
+    }
+    if (!month)
+    {
+        base_count = locale_items( impl, LOCALE_SMONTHDAY, L"MMMM d", base );
+        word_after( base, base_count, 'd', word );
+        if (week && !word[0] && !is_language( impl, L"de" ))
+        {
+            add_key( items, &count, 'D', 3 );
+            add_text( items, &count, L" ", 1 );
+        }
+        add_key( items, &count, 'd', 1 );
+        add_text( items, &count, word, wcslen( word ) );
+        if (week && word[0])
+        {
+            add_text( items, &count, L" (", 2 );
+            add_key( items, &count, 'D', japanese ? 3 : 4 );
+            add_text( items, &count, L")", 1 );
+        }
+        else if (week && is_language( impl, L"de" ))
+        {
+            add_text( items, &count, L". ", 2 );
+            add_key( items, &count, 'D', 3 );
+        }
+        return count;
+    }
+
+    base_count = locale_items( impl, LOCALE_SLONGDATE, L"dddd, MMMM d, yyyy", base );
+    if (year)
+    {
+        if (!day) count = locale_items( impl, LOCALE_SYEARMONTH, L"MMMM yyyy", items );
+        else
+        {
+            BOOL numbers = !week && (impl->month == MonthFormat_Numeric ||
+                                     (impl->month == MonthFormat_Default && impl->year == YearFormat_Abbreviated));
+
+            /* where the long date has the month as a number, it does for that too */
+            if (numbers && impl->year != YearFormat_Abbreviated && (item = find_item( base, base_count, 'M' )) && item->len < 3)
+                numbers = FALSE;
+            if (numbers)
+            {
+                count = locale_items( impl, LOCALE_SSHORTDATE, L"M/d/yyyy", items );
+                if ((item = find_item( items, count, 'y' ))) item->len = impl->year == YearFormat_Abbreviated ? 2 : 4;
+                return count;
+            }
+            /* these two have it at the end in a form of their own, whatever the long date says */
+            if (!week || japanese || chinese) base_count = drop_item( base, base_count, 'D' );
+            else if (!find_item( base, base_count, 'D' ))
+            {
+                add_key( items, &count, 'D', week_len );
+                add_text( items, &count, L", ", 2 );
+            }
+            add_items( items, &count, base, base_count );
+            if (week && (japanese || chinese))
+            {
+                add_text( items, &count, japanese ? L" " : L", ", japanese ? 1 : 2 );
+                add_key( items, &count, 'D', week_len );
+            }
+        }
+    }
+    else
+    {
+        other_count = locale_items( impl, LOCALE_SMONTHDAY, L"MMMM d", other );
+        if (!week)
+        {
+            if (impl->month == MonthFormat_Numeric && (item = find_item( other, other_count, 'M' )) && item->len >= 3)
+            {
+                count = locale_items( impl, LOCALE_SSHORTDATE, L"M/d/yyyy", items );
+                return drop_item( items, count, 'y' );
+            }
+            add_items( items, &count, other, other_count );
+        }
+        else if (japanese)
+        {
+            add_items( items, &count, other, other_count );
+            add_text( items, &count, L" (", 2 );
+            add_key( items, &count, 'D', impl->day_of_week == DayOfWeekFormat_Full ? 4 : 3 );
+            add_text( items, &count, L")", 1 );
+        }
+        else if (chinese)
+        {
+            add_items( items, &count, other, other_count );
+            add_text( items, &count, L", ", 2 );
+            add_key( items, &count, 'D', week_len );
+        }
+        else if (base_count > 1 && base[base_count - 1].key == 'D')
+        {
+            /* the day of the week at the end: the text before it, without what the month and day end with */
+            const WCHAR *text = base[base_count - 2].key ? L"" : base[base_count - 2].text;
+
+            add_items( items, &count, other, other_count );
+            if (!other[other_count - 1].key && !wcsncmp( text, other[other_count - 1].text, wcslen( other[other_count - 1].text ) ))
+                text += wcslen( other[other_count - 1].text );
+            add_text( items, &count, text, wcslen( text ) );
+            add_key( items, &count, 'D', week_len );
+        }
+        else
+        {
+            add_key( items, &count, 'D', week_len );
+            if (base[0].key == 'D' && base_count > 1 && !base[1].key) add_text( items, &count, base[1].text, wcslen( base[1].text ) );
+            else if (is_language( impl, L"en" )) add_text( items, &count, L" ", 1 );
+            else add_text( items, &count, L", ", 2 );
+            add_items( items, &count, other, other_count );
+        }
+    }
+    /* a month that the locale writes as a number here stays one */
+    if ((item = find_item( items, count, 'M' )) && item->len >= 3) item->len = month_len;
+    if ((item = find_item( items, count, 'y' ))) item->len = year_len;
+    if (year && day && (item = find_item( items, count, 'D' ))) item->len = week_len;
+    return count;
+}
+
+/* The fields and the text of an NLS pattern. A month without a day and a day of the week by itself stand alone: some
+ * languages have another form for them. */
+static void append_items( struct text_buffer *buffer, const struct nls_item *items, unsigned int count, BOOL month_alone, BOOL week_alone )
+{
+    for (; count; items++, count--)
+    {
+        unsigned int len = items->len;
+
+        switch (items->key)
+        {
+        case 0: append_literal( buffer, items->text, wcslen( items->text ) ); break;
+        case 'd': append_field( buffer, FIELD_DAY, len == 2 ? 2 : 0 ); break;
+        case 'D':
+            if (len == 3) append_field( buffer, week_alone ? FIELD_WEEK_SOLO_ABBREVIATED : FIELD_WEEK_ABBREVIATED, 0 );
             else append_field( buffer, week_alone ? FIELD_WEEK_SOLO_FULL : FIELD_WEEK_FULL, 0 );
             break;
         case 'M':
@@ -409,12 +639,10 @@ static void append_nls_pattern( struct text_buffer *buffer, const WCHAR *nls, BO
             else append_field( buffer, FIELD_YEAR_ABBREVIATED, len == 2 ? 2 : 0 );
             break;
         case 'g': append_field( buffer, FIELD_ERA, 0 ); break;
-        case 'h':
-        case 'H': append_field( buffer, FIELD_HOUR, len >= 2 ? 2 : 0 ); break;
+        case 'h': append_field( buffer, FIELD_HOUR, len >= 2 ? 2 : 0 ); break;
         case 'm': append_field( buffer, FIELD_MINUTE, len >= 2 ? 2 : 0 ); break;
         case 's': append_field( buffer, FIELD_SECOND, len >= 2 ? 2 : 0 ); break;
         case 't': append_field( buffer, FIELD_PERIOD, len == 1 ? 1 : 0 ); break;
-        default: append_literal( buffer, start, len ); break;
         }
     }
 }
@@ -422,20 +650,18 @@ static void append_nls_pattern( struct text_buffer *buffer, const WCHAR *nls, BO
 static HRESULT make_pattern( struct date_time_formatter *impl )
 {
     struct text_buffer buffer = {0};
+    struct nls_item items[MAX_NLS_ITEMS];
     WCHAR nls[MAX_PATTERN];
 
     if (has_date( impl ))
-    {
-        date_pattern( impl, nls );
-        append_nls_pattern( &buffer, nls, impl->day == DayFormat_None,
-                            impl->year == YearFormat_None && impl->month == MonthFormat_None && impl->day == DayFormat_None &&
-                            !has_time( impl ) && !impl->time_zone );
-    }
+        append_items( &buffer, items, date_items( impl, items ), impl->day == DayFormat_None,
+                      impl->year == YearFormat_None && impl->month == MonthFormat_None && impl->day == DayFormat_None &&
+                      !has_time( impl ) && !impl->time_zone );
     if (has_time( impl ))
     {
         if (buffer.len) append_literal( &buffer, L" ", 1 );
         time_pattern( impl, nls );
-        append_nls_pattern( &buffer, nls, FALSE, FALSE );
+        append_items( &buffer, items, parse_nls( nls, items ), FALSE, FALSE );
         if (impl->minute == MinuteFormat_None && !clock_is_12( impl )) append( &buffer, LEFT_TO_RIGHT_MARK L":" LEFT_TO_RIGHT_MARK L"00" );
     }
     if (impl->time_zone)

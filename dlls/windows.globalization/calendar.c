@@ -239,14 +239,14 @@ static BOOL time_zone_from_id( struct time_zone *tz, const WCHAR *id )
     unsigned int i;
     DWORD index;
 
-    if (!wcscmp( id, L"UTC" ) || !wcscmp( id, L"Etc/UTC" ) || !wcscmp( id, L"Etc/GMT" ) || !wcscmp( id, L"GMT" ) ||
-        !wcscmp( id, L"Etc/Universal" ) || !wcscmp( id, L"Etc/Zulu" ))
+    if (!wcsicmp( id, L"UTC" ) || !wcsicmp( id, L"Etc/UTC" ) || !wcsicmp( id, L"Etc/GMT" ) || !wcsicmp( id, L"GMT" ) ||
+        !wcsicmp( id, L"Etc/Universal" ) || !wcsicmp( id, L"Etc/Zulu" ))
     {
         time_zone_utc( tz );
         return TRUE;
     }
     for (i = 0; i < ARRAY_SIZE(zone_names); i++)
-        if (!wcscmp( zone_names[i].iana, id )) names = &zone_names[i];
+        if (!wcsicmp( zone_names[i].iana, id )) names = &zone_names[i];
     if (!names) return FALSE;
     for (index = 0; !EnumDynamicTimeZoneInformation( index, &info ); index++)
     {
