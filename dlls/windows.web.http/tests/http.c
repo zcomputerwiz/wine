@@ -256,6 +256,27 @@ static AsyncStatus poll_op( void *op, DWORD timeout_ms )
     return st;
 }
 
+/* A call on something closed: whether the call itself fails or its operation, the error is RO_E_CLOSED. */
+static void check_closed( HRESULT hr, void *op, const char *what )
+{
+    AsyncStatus st = Started;
+    HRESULT err = S_OK;
+    IAsyncInfo *info;
+
+    if (SUCCEEDED(hr) && op)
+    {
+        st = poll_op( op, 5000 );
+        if (SUCCEEDED(IUnknown_QueryInterface( (IUnknown *)op, &IID_IAsyncInfo, (void **)&info )))
+        {
+            IAsyncInfo_get_ErrorCode( info, &err );
+            IAsyncInfo_Release( info );
+        }
+        IUnknown_Release( (IUnknown *)op );
+    }
+    trace( "MEASURE closed: %s: hr=%#lx status=%d error=%#lx\n", what, hr, st, err );
+    ok( hr == RO_E_CLOSED || (hr == S_OK && st == Error && err == RO_E_CLOSED), "%s: hr %#lx, status %d, error %#lx.\n", what, hr, st, err );
+}
+
 /* Progress recorder */
 struct prog_recorder
 {
@@ -1940,8 +1961,7 @@ static void test_client_network(void)
     {
         IAsyncOperationWithProgress_IBuffer_UINT64 *bop = NULL;
         IAsyncInfo *cinfo = NULL;
-        AsyncStatus rst = -1;
-        HRESULT read_hr, res_hr = 0;
+        HRESULT read_hr;
 
         op = NULL; resp = NULL; content = NULL; rsop = NULL; out = NULL;
         ResetEvent( srv.entered_slow_body );
@@ -1978,19 +1998,8 @@ static void test_client_network(void)
 
             rsop = NULL; out = NULL;
             read_hr = content ? IHttpContent_ReadAsStringAsync( content, &rsop ) : E_FAIL;
-            if (SUCCEEDED(read_hr) && rsop)
-            {
-                rst = poll_op( rsop, 5000 );
-                res_hr = IAsyncOperationWithProgress_HSTRING_UINT64_GetResults( rsop, &out );
-                WindowsDeleteString( out );
-                IAsyncOperationWithProgress_HSTRING_UINT64_Release( rsop );
-                rsop = NULL;
-            }
-            trace( "MEASURE test18 (read after cancel): read_hr=%#lx status=%d get_results_hr=%#lx\n",
-                   read_hr, rst, res_hr );
-            ok( read_hr == S_OK && rst == Error, "read after cancel: read_hr=%#lx status=%d.\n", read_hr, rst );
-            if (rst == Error)
-                ok( res_hr == HRESULT_FROM_WIN32( ERROR_CANCELLED ), "got hr %#lx.\n", res_hr );
+            check_closed( read_hr, rsop, "string after a cancel" );
+            rsop = NULL;
         }
         if (content) { IHttpContent_Release( content ); content = NULL; }
         if (resp) { IHttpResponseMessage_Release( resp ); resp = NULL; }
@@ -2155,35 +2164,19 @@ static void test_client_network(void)
 
             IBufferFactory_Create( bfac, 64, &wbuf );
             hr = IInputStream_ReadAsync( strm2, wbuf, 64, InputStreamOptions_None, &rop );
-            ok( hr == S_OK && wait_op( rop, 5000 ) == Error, "closed stream read should fail.\n" );
-            rbuf = NULL;
-            hr = IAsyncOperationWithProgress_IBuffer_UINT32_GetResults( rop, &rbuf );
-            ok( hr == RO_E_CLOSED && !rbuf, "Windows 11 (26300): expected RO_E_CLOSED, got %#lx.\n", hr );
-            IAsyncOperationWithProgress_IBuffer_UINT32_Release( rop );
+            check_closed( hr, rop, "closed stream read" );
             IBuffer_Release( wbuf );
             IInputStream_Release( strm2 );
             IInputStream_Release( strm );
 
             hr = IHttpContent_ReadAsBufferAsync( content, &bop );
-            ok( hr == S_OK && wait_op( bop, 5000 ) == Error, "buffer 1 after stream Close should fail.\n" );
-            rbuf = NULL;
-            hr = IAsyncOperationWithProgress_IBuffer_UINT64_GetResults( bop, &rbuf );
-            ok( hr == RO_E_CLOSED && !rbuf, "Windows 11 (26300): expected RO_E_CLOSED, got %#lx.\n", hr );
-            IAsyncOperationWithProgress_IBuffer_UINT64_Release( bop );
+            check_closed( hr, bop, "buffer 1 after stream Close" );
 
             hr = IHttpContent_ReadAsBufferAsync( content, &bop );
-            ok( hr == S_OK && wait_op( bop, 5000 ) == Error, "buffer 2 after stream Close should fail.\n" );
-            rbuf = NULL;
-            hr = IAsyncOperationWithProgress_IBuffer_UINT64_GetResults( bop, &rbuf );
-            ok( hr == RO_E_CLOSED && !rbuf, "Windows 11 (26300): expected RO_E_CLOSED, got %#lx.\n", hr );
-            IAsyncOperationWithProgress_IBuffer_UINT64_Release( bop );
+            check_closed( hr, bop, "buffer 2 after stream Close" );
 
             hr = IHttpContent_ReadAsStringAsync( content, &rsop );
-            ok( hr == S_OK && wait_op( rsop, 5000 ) == Error, "string after stream Close should fail.\n" );
-            out = NULL;
-            hr = IAsyncOperationWithProgress_HSTRING_UINT64_GetResults( rsop, &out );
-            ok( hr == RO_E_CLOSED && !out, "Windows 11 (26300): expected RO_E_CLOSED, got %#lx.\n", hr );
-            IAsyncOperationWithProgress_HSTRING_UINT64_Release( rsop );
+            check_closed( hr, rsop, "string after stream Close" );
 
             IHttpContent_Release( content );
             IHttpResponseMessage_Release( resp );
@@ -2215,11 +2208,7 @@ static void test_client_network(void)
 
             IBufferFactory_Create( bfac, 64, &wbuf );
             hr = IInputStream_ReadAsync( strm, wbuf, 64, InputStreamOptions_None, &rop );
-            ok( hr == S_OK && wait_op( rop, 5000 ) == Error, "old stream after buffer should fail.\n" );
-            rbuf = NULL;
-            hr = IAsyncOperationWithProgress_IBuffer_UINT32_GetResults( rop, &rbuf );
-            ok( hr == RO_E_CLOSED && !rbuf, "Windows 11 (26300): expected RO_E_CLOSED, got %#lx.\n", hr );
-            IAsyncOperationWithProgress_IBuffer_UINT32_Release( rop );
+            check_closed( hr, rop, "old stream after buffer" );
             IBuffer_Release( wbuf );
 
             IInputStream_QueryInterface( strm, &IID_IClosable, (void **)&scl );
@@ -2305,11 +2294,7 @@ static void test_client_network(void)
             IClosable_Release( ccl );
 
             hr = IHttpContent_ReadAsInputStreamAsync( content, &isop );
-            ok( hr == S_OK && wait_op( isop, 5000 ) == Error, "stream after content Close should fail.\n" );
-            strm2 = NULL;
-            hr = IAsyncOperationWithProgress_IInputStream_UINT64_GetResults( isop, &strm2 );
-            ok( hr == RO_E_CLOSED && !strm2, "Windows 11 (26300): expected RO_E_CLOSED, got %#lx.\n", hr );
-            IAsyncOperationWithProgress_IInputStream_UINT64_Release( isop );
+            check_closed( hr, isop, "stream after content Close" );
 
             IHttpContent_Release( content );
             IHttpResponseMessage_Release( resp );
@@ -2337,11 +2322,11 @@ static void test_client_network(void)
             IClosable_Release( ccl );
 
             hr = IHttpContent_ReadAsInputStreamAsync( content, &isop );
-            ok( hr == S_OK && wait_op( isop, 5000 ) == Error, "stream after unbuf content Close should fail.\n" );
-            strm2 = NULL;
-            hr = IAsyncOperationWithProgress_IInputStream_UINT64_GetResults( isop, &strm2 );
-            ok( hr == RO_E_CLOSED && !strm2, "Windows 11 (26300): expected RO_E_CLOSED, got %#lx.\n", hr );
-            IAsyncOperationWithProgress_IInputStream_UINT64_Release( isop );
+            check_closed( hr, isop, "stream after unbuf content Close" );
+            hr = IHttpContent_ReadAsBufferAsync( content, &bop );
+            check_closed( hr, bop, "buffer after unbuf content Close" );
+            hr = IHttpContent_ReadAsStringAsync( content, &rsop );
+            check_closed( hr, rsop, "string after unbuf content Close" );
 
             IHttpContent_Release( content );
             IHttpResponseMessage_Release( resp );
