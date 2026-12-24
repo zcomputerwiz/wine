@@ -18,6 +18,7 @@
  */
 
 #include "private.h"
+#include "wine/weakref.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(perception);
@@ -206,7 +207,7 @@ static const struct IHolographicSpaceStatics3Vtbl holographic_space_statics3_vtb
 struct holographic_space
 {
     IHolographicSpace IHolographicSpace_iface;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;
 };
 
 static inline struct holographic_space *impl_from_IHolographicSpace( IHolographicSpace *iface )
@@ -230,6 +231,13 @@ static HRESULT WINAPI holographic_space_QueryInterface( IHolographicSpace *iface
         return S_OK;
     }
 
+    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+    {
+        *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
+        IWeakReferenceSource_AddRef( *out );
+        return S_OK;
+    }
+
     FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
     *out = NULL;
     return E_NOINTERFACE;
@@ -238,7 +246,7 @@ static HRESULT WINAPI holographic_space_QueryInterface( IHolographicSpace *iface
 static ULONG WINAPI holographic_space_AddRef( IHolographicSpace *iface )
 {
     struct holographic_space *impl = impl_from_IHolographicSpace( iface );
-    ULONG ref = InterlockedIncrement( &impl->ref );
+    ULONG ref = weak_reference_strong_add_ref( &impl->weak_reference_source );
     TRACE( "iface %p increasing refcount to %lu.\n", iface, ref );
     return ref;
 }
@@ -246,7 +254,7 @@ static ULONG WINAPI holographic_space_AddRef( IHolographicSpace *iface )
 static ULONG WINAPI holographic_space_Release( IHolographicSpace *iface )
 {
     struct holographic_space *impl = impl_from_IHolographicSpace( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_reference_source );
 
     TRACE( "iface %p decreasing refcount to %lu.\n", iface, ref );
 
@@ -364,7 +372,12 @@ static HRESULT WINAPI holographic_space_interop_CreateForWindow( IHolographicSpa
     if (!(impl = calloc( 1, sizeof( *impl ) ))) return E_OUTOFMEMORY;
 
     impl->IHolographicSpace_iface.lpVtbl = &holographic_space_vtbl;
-    impl->ref = 1;
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source, (IUnknown *)&impl->IHolographicSpace_iface )))
+    {
+        free( impl );
+        *holographic_space = NULL;
+        return hr;
+    }
 
     hr = IHolographicSpace_QueryInterface( &impl->IHolographicSpace_iface, iid, holographic_space );
     IHolographicSpace_Release( &impl->IHolographicSpace_iface );
