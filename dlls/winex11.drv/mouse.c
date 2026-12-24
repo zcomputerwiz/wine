@@ -1643,7 +1643,8 @@ BOOL X11DRV_MotionNotify( HWND hwnd, XEvent *xev )
 /***********************************************************************
  *           cursor_moved_recently
  *
- * Whether a program or an event has moved the cursor in the last 100 ms, as NtUserGetCursorPos asks it.
+ * Whether a program or an event has moved the cursor in the last 100 ms. The server stamps the move with the exact time, but updates
+ * the tick count only now and then: the move can be later than the tick count.
  */
 static BOOL cursor_moved_recently(void)
 {
@@ -1652,7 +1653,7 @@ static BOOL cursor_moved_recently(void)
     SERVER_START_REQ( set_cursor )
     {
         req->flags = 0;
-        if (!wine_server_call( req )) ret = NtGetTickCount() - reply->last_change < 100;
+        if (!wine_server_call( req )) ret = (int)(NtGetTickCount() - reply->last_change) < 100;
     }
     SERVER_END_REQ;
     return ret;
