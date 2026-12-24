@@ -4682,6 +4682,154 @@ static void test_oletlsdata(void)
             "Unexpected flags %#lx.\n", flags);
 }
 
+static CLSID filter_from[2], filter_to[2], filter_seen[8];
+static unsigned int filter_seen_count;
+static HRESULT filter_result;
+
+static HRESULT WINAPI activation_filter_QueryInterface(IActivationFilter *iface, REFIID riid, void **obj)
+{
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IActivationFilter))
+    {
+        *obj = iface;
+        return S_OK;
+    }
+    *obj = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI activation_filter_AddRef(IActivationFilter *iface)
+{
+    ok(0, "Unexpected call.\n");
+    return 2;
+}
+
+static ULONG WINAPI activation_filter_Release(IActivationFilter *iface)
+{
+    ok(0, "Unexpected call.\n");
+    return 1;
+}
+
+static HRESULT WINAPI activation_filter_HandleActivation(IActivationFilter *iface, DWORD type, REFCLSID rclsid,
+        CLSID *replacement)
+{
+    unsigned int i;
+
+    ok(!type, "Unexpected type %#lx.\n", type);
+    ok(IsEqualCLSID(replacement, &CLSID_NULL), "Unexpected replacement %s.\n", wine_dbgstr_guid(replacement));
+    if (filter_seen_count < ARRAY_SIZE(filter_seen))
+        filter_seen[filter_seen_count] = *rclsid;
+    filter_seen_count++;
+
+    for (i = 0; i < ARRAY_SIZE(filter_from); i++)
+        if (!IsEqualCLSID(&filter_from[i], &CLSID_NULL) && IsEqualCLSID(&filter_from[i], rclsid))
+        {
+            *replacement = filter_to[i];
+            break;
+        }
+    return filter_result;
+}
+
+static const IActivationFilterVtbl activation_filter_vtbl =
+{
+    activation_filter_QueryInterface,
+    activation_filter_AddRef,
+    activation_filter_Release,
+    activation_filter_HandleActivation,
+};
+
+#define check_filter_seen(a, b) check_filter_seen_(__LINE__, a, b)
+static void check_filter_seen_(unsigned int line, const CLSID *first, const CLSID *second)
+{
+    unsigned int count = !!first + !!second;
+
+    ok_(__FILE__, line)(filter_seen_count == count, "Unexpected count %u.\n", filter_seen_count);
+    if (first && filter_seen_count > 0)
+        ok_(__FILE__, line)(IsEqualCLSID(&filter_seen[0], first), "Unexpected class %s.\n",
+                wine_dbgstr_guid(&filter_seen[0]));
+    if (second && filter_seen_count > 1)
+        ok_(__FILE__, line)(IsEqualCLSID(&filter_seen[1], second), "Unexpected class %s.\n",
+                wine_dbgstr_guid(&filter_seen[1]));
+    filter_seen_count = 0;
+}
+
+/* A filter can't be removed, so this test has to be the last one. */
+static void test_CoRegisterActivationFilter(void)
+{
+    static const CLSID missing = {0xdeadbeef,0x0001,0x0002,{0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a}};
+    static IActivationFilter filter = { &activation_filter_vtbl }, filter2 = { &activation_filter_vtbl };
+    IGlobalInterfaceTable *git;
+    IUnknown *unk;
+    HRESULT hr;
+
+    hr = CoRegisterActivationFilter(NULL);
+    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
+    hr = CoRegisterActivationFilter(&filter);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = CoRegisterActivationFilter(&filter);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = CoRegisterActivationFilter(&filter2);
+    ok(hr == CO_E_NOT_SUPPORTED, "Unexpected hr %#lx.\n", hr);
+    hr = CoRegisterActivationFilter(NULL);
+    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
+
+    /* Not asked without an apartment. */
+    hr = CoCreateInstance(&CLSID_StdGlobalInterfaceTable, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&unk);
+    ok(hr == CO_E_NOTINITIALIZED, "Unexpected hr %#lx.\n", hr);
+    check_filter_seen(NULL, NULL);
+
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+
+    hr = CoCreateInstance(&CLSID_StdGlobalInterfaceTable, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&unk);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    IUnknown_Release(unk);
+    check_filter_seen(&CLSID_StdGlobalInterfaceTable, NULL);
+
+    hr = CoGetClassObject(&CLSID_StdGlobalInterfaceTable, CLSCTX_INPROC_SERVER, NULL, &IID_IUnknown, (void **)&unk);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    IUnknown_Release(unk);
+    check_filter_seen(&CLSID_StdGlobalInterfaceTable, NULL);
+
+    hr = CoGetClassObject(&CLSID_StdGlobalInterfaceTable, CLSCTX_INPROC_SERVER, NULL, &IID_IUnknown, NULL);
+    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
+    check_filter_seen(NULL, NULL);
+
+    hr = CoCreateInstance(&missing, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&unk);
+    ok(hr == REGDB_E_CLASSNOTREG, "Unexpected hr %#lx.\n", hr);
+    check_filter_seen(&missing, NULL);
+
+    /* The replacement is passed to the filter too. */
+    filter_from[0] = missing;
+    filter_to[0] = CLSID_StdGlobalInterfaceTable;
+    hr = CoCreateInstance(&missing, NULL, CLSCTX_INPROC_SERVER, &IID_IGlobalInterfaceTable, (void **)&git);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    if (hr == S_OK) IGlobalInterfaceTable_Release(git);
+    check_filter_seen(&missing, &CLSID_StdGlobalInterfaceTable);
+
+    filter_result = S_FALSE;
+    hr = CoCreateInstance(&missing, NULL, CLSCTX_INPROC_SERVER, &IID_IGlobalInterfaceTable, (void **)&git);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    if (hr == S_OK) IGlobalInterfaceTable_Release(git);
+    check_filter_seen(&missing, &CLSID_StdGlobalInterfaceTable);
+
+    /* A failure is returned as it is. */
+    filter_result = E_ACCESSDENIED;
+    unk = (IUnknown *)0xdeadbeef;
+    hr = CoCreateInstance(&missing, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&unk);
+    ok(hr == E_ACCESSDENIED, "Unexpected hr %#lx.\n", hr);
+    ok(!unk, "Unexpected object %p.\n", unk);
+    check_filter_seen(&missing, NULL);
+
+    unk = (IUnknown *)0xdeadbeef;
+    hr = CoGetClassObject(&CLSID_StdGlobalInterfaceTable, CLSCTX_INPROC_SERVER, NULL, &IID_IUnknown, (void **)&unk);
+    ok(hr == E_ACCESSDENIED, "Unexpected hr %#lx.\n", hr);
+    ok(!unk, "Unexpected object %p.\n", unk);
+    check_filter_seen(&CLSID_StdGlobalInterfaceTable, NULL);
+
+    filter_result = S_OK;
+    memset(filter_from, 0, sizeof(filter_from));
+    CoUninitialize();
+}
+
 START_TEST(compobj)
 {
     init_funcs();
@@ -4734,6 +4882,7 @@ START_TEST(compobj)
     test_mta_usage();
     test_CoCreateInstanceFromApp();
     test_call_cancellation();
+    test_CoRegisterActivationFilter();
 
     DeleteFileA( testlib );
 }
