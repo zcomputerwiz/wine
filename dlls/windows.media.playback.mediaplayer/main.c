@@ -634,6 +634,8 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
 
     if (!wcscmp( buffer, RuntimeClass_Windows_Media_Playback_MediaPlayer ))
         IActivationFactory_QueryInterface( media_player_factory, &IID_IActivationFactory, (void **)factory );
+    else if (!wcscmp( buffer, RuntimeClass_Windows_Media_Playback_MediaPlaybackList ))
+        IActivationFactory_QueryInterface( media_playback_list_factory, &IID_IActivationFactory, (void **)factory );
 
     if (*factory) return S_OK;
     return CLASS_E_CLASSNOTAVAILABLE;

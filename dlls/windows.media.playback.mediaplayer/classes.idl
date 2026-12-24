@@ -24,5 +24,6 @@
 import "windows.media.playback.idl";
 
 namespace Windows.Media.Playback {
+    runtimeclass MediaPlaybackList;
     runtimeclass MediaPlayer;
 }

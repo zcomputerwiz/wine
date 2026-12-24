@@ -37,6 +37,9 @@
 #define WIDL_using_Windows_Media_Playback
 #include "windows.media.playback.h"
 #include "systemmediatransportcontrolsinterop.h"
+#include "weakreference.h"
+
+extern IActivationFactory *media_playback_list_factory;
 
 #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
     static inline impl_type *impl_from( iface_type *iface )                                        \
