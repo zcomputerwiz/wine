@@ -138,6 +138,8 @@
 #include "winnls.h"
 #include "commctrl.h"
 #include "comctl32.h"
+#include "vsstyle.h"
+#include "vssym32.h"
 #include "shlwapi.h"
 
 #include "wine/debug.h"
@@ -1107,23 +1109,34 @@ static inline DWORD notify_customdraw (const LISTVIEW_INFO *infoPtr, DWORD dwDra
     return result;
 }
 
-/* The theme of the window if it has a look for items, else NULL. Only the themes made for Explorer have it
- * (SetWindowTheme with "Explorer"); items have the system's selection colors otherwise. */
-static HTHEME LISTVIEW_GetItemTheme(const LISTVIEW_INFO *infoPtr)
+/* Has the theme of the window a look for items? Only the themes made for Explorer have it (SetWindowTheme with
+ * "Explorer"); items have the system's selection colors otherwise. */
+static BOOL LISTVIEW_IsItemThemed(const LISTVIEW_INFO *infoPtr)
 {
+#if __WINE_COMCTL32_VERSION == 6
     HTHEME theme = GetWindowTheme(infoPtr->hwndSelf);
 
-    return theme && IsThemePartDefined(theme, LVP_LISTITEM, 0) ? theme : NULL;
+    return theme && IsThemePartDefined(theme, LVP_LISTITEM, 0);
+#else
+    return FALSE;
+#endif
 }
 
-/* The state in which the theme draws an item, 0 for a plain one */
-static int LISTVIEW_GetItemThemeState(const LISTVIEW_INFO *infoPtr, const LVITEMW *item)
+/* The theme's look of an item, a veil over the background. A plain item has none. */
+static void LISTVIEW_DrawItemTheme(const LISTVIEW_INFO *infoPtr, HDC hdc, const LVITEMW *item, const RECT *box, const RECT *clip)
 {
+#if __WINE_COMCTL32_VERSION == 6
     BOOL hot = item->iItem == infoPtr->nThemeHotItem;
+    int state;
 
     if ((item->state & LVIS_SELECTED) && (infoPtr->bFocus || (infoPtr->dwStyle & LVS_SHOWSELALWAYS)))
-        return hot ? LISS_HOTSELECTED : infoPtr->bFocus ? LISS_SELECTED : LISS_SELECTEDNOTFOCUS;
-    return hot ? LISS_HOT : 0;
+        state = hot ? LISS_HOTSELECTED : infoPtr->bFocus ? LISS_SELECTED : LISS_SELECTEDNOTFOCUS;
+    else if (hot)
+        state = LISS_HOT;
+    else
+        return;
+    DrawThemeBackground(GetWindowTheme(infoPtr->hwndSelf), hdc, LVP_LISTITEM, state, box, clip);
+#endif
 }
 
 static void prepaint_setup (const LISTVIEW_INFO *infoPtr, HDC hdc, const NMLVCUSTOMDRAW *cd, BOOL SubItem)
@@ -1136,7 +1149,7 @@ static void prepaint_setup (const LISTVIEW_INFO *infoPtr, HDC hdc, const NMLVCUS
     /* apparently, for selected items, we have to override the returned values */
     if (!SubItem)
     {
-        if ((cd->nmcd.uItemState & CDIS_SELECTED) && !LISTVIEW_GetItemTheme(infoPtr))
+        if ((cd->nmcd.uItemState & CDIS_SELECTED) && !LISTVIEW_IsItemThemed(infoPtr))
         {
             if (infoPtr->bFocus)
             {
@@ -1801,6 +1814,8 @@ static inline void LISTVIEW_InvalidateItem(const LISTVIEW_INFO *infoPtr, INT nIt
         return;
 
     LISTVIEW_GetItemBox(infoPtr, nItem, &rcBox);
+    /* the theme's box begins at the edge, where nothing else is drawn */
+    if (infoPtr->uView == LV_VIEW_DETAILS && LISTVIEW_IsItemThemed(infoPtr)) rcBox.left -= REPORT_MARGINX;
     LISTVIEW_InvalidateRect(infoPtr, &rcBox);
 }
 
@@ -4418,7 +4433,7 @@ static LRESULT LISTVIEW_MouseMove(LISTVIEW_INFO *infoPtr, WORD fwKeys, INT x, IN
         }
     }
 
-    if (LISTVIEW_GetItemTheme(infoPtr))
+    if (LISTVIEW_IsItemThemed(infoPtr))
     {
         TRACKMOUSEEVENT leave = { sizeof(leave), TME_LEAVE, infoPtr->hwndSelf };
 
@@ -4948,8 +4963,7 @@ static void LISTVIEW_DrawItemPart(LISTVIEW_INFO *infoPtr, LVITEMW *item, const N
     HIMAGELIST himl;
     UINT format;
     RECT *focus;
-    HTHEME theme = LISTVIEW_GetItemTheme(infoPtr);
-    int theme_state;
+    BOOL themed = LISTVIEW_IsItemThemed(infoPtr);
 
     /* now check if we need to update the focus rectangle */
     focus = infoPtr->bFocus && (item->state & LVIS_FOCUSED) ? &infoPtr->rcFocus : 0;
@@ -4991,11 +5005,10 @@ static void LISTVIEW_DrawItemPart(LISTVIEW_INFO *infoPtr, LVITEMW *item, const N
 
     /* a selected item has its highlight also on a transparent text background (a watermark) */
     if (nmlvcd->clrTextBk != CLR_NONE ||
-        (!theme && (item->state & LVIS_SELECTED) && (infoPtr->bFocus || (infoPtr->dwStyle & LVS_SHOWSELALWAYS))))
+        (!themed && (item->state & LVIS_SELECTED) && (infoPtr->bFocus || (infoPtr->dwStyle & LVS_SHOWSELALWAYS))))
         ExtTextOutW(nmlvcd->nmcd.hdc, background->left, background->top, ETO_OPAQUE, background, NULL, 0, NULL);
 
-    /* the theme's look is a veil over the background */
-    if (theme && (theme_state = LISTVIEW_GetItemThemeState(infoPtr, item)))
+    if (themed)
     {
         if (infoPtr->uView == LV_VIEW_DETAILS && (infoPtr->dwLvExStyle & LVS_EX_FULLROWSELECT))
         {
@@ -5009,14 +5022,14 @@ static void LISTVIEW_DrawItemPart(LISTVIEW_INFO *infoPtr, LVITEMW *item, const N
                 cell.left = pos->x + LISTVIEW_GetColumnInfo(infoPtr, 0)->rcHeader.left;
                 cell.right = pos->x + LISTVIEW_GetColumnInfo(infoPtr, 0)->rcHeader.right;
             }
-            DrawThemeBackground(theme, nmlvcd->nmcd.hdc, LVP_LISTITEM, theme_state, &row, &cell);
+            LISTVIEW_DrawItemTheme(infoPtr, nmlvcd->nmcd.hdc, item, &row, &cell);
         }
         else if (!item->iSubItem)
         {
             RECT box;
 
             UnionRect(&box, &rcIcon, infoPtr->uView == LV_VIEW_ICON || infoPtr->uView == LV_VIEW_TILE ? &rcLabel : &rcSelect);
-            DrawThemeBackground(theme, nmlvcd->nmcd.hdc, LVP_LISTITEM, theme_state, &box, NULL);
+            LISTVIEW_DrawItemTheme(infoPtr, nmlvcd->nmcd.hdc, item, &box, NULL);
         }
     }
 
@@ -5069,7 +5082,7 @@ static void LISTVIEW_DrawItemPart(LISTVIEW_INFO *infoPtr, LVITEMW *item, const N
 
         TRACE("iImage=%d\n", item->iImage);
 
-        if (item->state & (theme ? LVIS_CUT : LVIS_SELECTED | LVIS_CUT) && infoPtr->bFocus)
+        if (item->state & (themed ? LVIS_CUT : LVIS_SELECTED | LVIS_CUT) && infoPtr->bFocus)
             style = ILD_SELECTED;
         else
             style = ILD_NORMAL;
@@ -11373,7 +11386,8 @@ static LRESULT LISTVIEW_Paint(LISTVIEW_INFO *infoPtr, HDC hdc)
 
 	hdc = BeginPaint(infoPtr->hwndSelf, &ps);
 	if (!hdc) return 1;
-	LISTVIEW_Refresh(infoPtr, hdc, ps.fErase ? &ps.rcPaint : NULL);
+	/* a theme's items are veils over the background: always on a fresh one */
+	LISTVIEW_Refresh(infoPtr, hdc, ps.fErase || (infoPtr->hBkBrush && LISTVIEW_IsItemThemed(infoPtr)) ? &ps.rcPaint : NULL);
 	EndPaint(infoPtr->hwndSelf, &ps);
     }
 

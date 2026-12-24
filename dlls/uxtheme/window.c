@@ -1299,6 +1299,9 @@ static DWORD draw_menu_part(HWND hwnd, HDC hdc, const RECT *rect, int part, int 
     }
     if (hdc)
     {
+        RECT box = *rect;
+        SIZE size;
+
         /* the parts that came with Windows 11; older styles have one look for the mouse and the keyboard */
         if (part == MENU_POPUPITEMKBFOCUS && !IsThemePartDefined(theme, part, 0))
         {
@@ -1306,7 +1309,14 @@ static DWORD draw_menu_part(HWND hwnd, HDC hdc, const RECT *rect, int part, int 
             state = state == 2 ? MPI_DISABLEDHOT : MPI_HOT;
         }
         if (part == MENU_POPUPITEM_FOCUSABLE && !IsThemePartDefined(theme, part, 0)) part = MENU_POPUPITEM;
-        DrawThemeBackground(theme, hdc, part, state, rect, NULL);
+        /* the line keeps its thickness in a higher item, in the middle */
+        if (part == MENU_POPUPSEPARATOR && SUCCEEDED(GetThemePartSize(theme, hdc, part, state, NULL, TS_TRUE, &size)) &&
+            size.cy > 0 && size.cy < box.bottom - box.top)
+        {
+            box.top += (box.bottom - box.top - size.cy) / 2;
+            box.bottom = box.top + size.cy;
+        }
+        DrawThemeBackground(theme, hdc, part, state, &box, NULL);
         GetThemeColor(theme, part, state, TMT_TEXTCOLOR, &color);
     }
     CloseThemeData(theme);
