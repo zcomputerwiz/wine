@@ -1368,6 +1368,8 @@ static BOOL add_printer_driver( const WCHAR *name, const WCHAR *ppd_dir,
             di3.pDriverPath = driver_9x;
             di3.pConfigFile = driver_9x;
         }
+        /* The repair of a queue that started with the generic PPD relies on localspl copying all files here:
+         * the real PPD may be older than the generic one. */
         res = AddPrinterDriverExW( NULL, 3, (BYTE *)&di3, APD_COPY_NEW_FILES | APD_COPY_FROM_DIRECTORY );
         TRACE( "got %d and %ld for %s (%s)\n", res, GetLastError(), debugstr_w( name ), debugstr_w( di3.pEnvironment ) );
 
