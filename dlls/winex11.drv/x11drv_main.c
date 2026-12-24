@@ -763,6 +763,9 @@ struct x11drv_thread_data *x11drv_init_thread_data(void)
 
     XkbUseExtension( data->display, NULL, NULL );
     XkbSetDetectableAutoRepeat( data->display, True, NULL );
+    /* Xlib asks the server for changes of the keyboard's layout only when it has loaded the keyboard map of a connection. At the first
+     * key press that is too late: the server tells the layout of the real keyboard with it (B340). */
+    XkbKeycodeToKeysym( data->display, 9, 0, 0 );
     if (TRACE_ON(synchronous)) XSynchronize( data->display, True );
 
     set_queue_display_fd( data->display );
