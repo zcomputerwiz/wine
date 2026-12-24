@@ -25,8 +25,8 @@
  * It raises the effective group again only
  *  - around the load and save of the machine registry hives, and
  *  - for opening, creating, renaming and unlinking Unix paths that a client requests, if that client itself runs
- *    with the system group (SO_PEERCRED at connect time, struct process::peer_gid) and the path leads into the machine
- *    root without a link that a user could have made (BXSRV-37, find_place).
+ *    with the system group (struct process::peer_gid: SO_PEERCRED at connect time, a child has its maker's) and the path
+ *    leads into the machine root without a link that a user could have made (BXSRV-37, find_place).
  * Without this a client with limited rights could make the server write the machine root for it.
  *
  * It also gives the server the account of elevated programs' files (admins_user, BXSRV-25) as effective and saved user.

@@ -61,7 +61,7 @@ extern gid_t sysrun_group(void);
 extern int sysrun_raise(void);
 extern void sysrun_drop( int raised );
 
-/* does this client run with the system group (SO_PEERCRED at connect time)? */
+/* does this client run with the system group (SO_PEERCRED at connect time; a child has its maker's record)? */
 extern int sysrun_process_privileged( const struct process *process );
 /* the system role's authority: started over the system role connection, SYSTEM's primary token, SeTcbPrivilege */
 extern int sysrun_process_is_tcb_system( struct process *process );
