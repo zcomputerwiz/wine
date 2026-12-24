@@ -1110,7 +1110,15 @@ HKL WINAPI NtUserGetKeyboardLayout( DWORD thread_id )
     HKL layout = thread->kbd_layout;
 
     if (thread_id && thread_id != GetCurrentThreadId())
+    {
+        HWND foreground = NtUserGetForegroundWindow();
+        HKL active;
+
+        /* the thread in front has the layout of the session: an indicator asks for that one */
+        if (foreground && get_window_thread( foreground, NULL ) == thread_id && (active = user_driver->pGetKeyboardLayout()))
+            return active;
         FIXME( "couldn't return keyboard layout for thread %04x\n", thread_id );
+    }
 
     /* a thread starts with the layout of the session, if the driver knows it, and keeps it until it is told of another */
     if (!layout && (layout = user_driver->pGetKeyboardLayout())) thread->kbd_layout = layout;

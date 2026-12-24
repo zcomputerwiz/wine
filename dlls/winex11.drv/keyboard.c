@@ -2651,7 +2651,7 @@ static KeyCode find_keysym_key( Display *display, int group, KeySym keysym, int 
     return best;
 }
 
-/* A character outside Latin-1 in one of several layouts; 0 if this is not one. Such a character has a virtual key in
+/* A character outside ASCII in one of several layouts; 0 if this is not one. Such a character has a virtual key in
  * its own layout only. */
 static SHORT find_national_char( Display *display, WCHAR ch, HKL hkl )
 {
@@ -2662,7 +2662,7 @@ static SHORT find_national_char( Display *display, WCHAR ch, HKL hkl )
     WCHAR wch;
     char buf[8];
 
-    if (ch < 0x100 || nb_groups == 1) return 0;
+    if (ch < 0x80 || nb_groups == 1) return 0;
 
     pthread_mutex_lock( &kbd_mutex );
     group = translation_group( hkl );
@@ -2671,8 +2671,8 @@ static SHORT find_national_char( Display *display, WCHAR ch, HKL hkl )
         if (!group_keyc2vkey[group][keyc]) continue;
         for (level = 0; level < best; level++)
         {
-            if ((keysym = group_keysym( display, keyc, group, level )) < 0x100) continue;
-            if ((keysym & 0xff000000) == 0x01000000) wch = keysym;
+            if ((keysym = group_keysym( display, keyc, group, level )) < 0x80) continue;
+            if (keysym < 0x100 || (keysym & 0xff000000) == 0x01000000) wch = keysym;
             else if ((len = XkbTranslateKeySym( display, &keysym, 0, buf, sizeof(buf), NULL )) <= 0 || len > sizeof(buf) ||
                      ntdll_umbstowcs( buf, len, &wch, 1 ) != 1) continue;
             if (wch != ch) continue;
