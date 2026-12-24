@@ -3342,7 +3342,7 @@ void move_windows_with_monitors(void)
         BOOL was_left = FALSE;
         int slack;
 
-        if ((style & (WS_VISIBLE | WS_MINIMIZE)) != WS_VISIBLE) continue;
+        if (style & WS_MINIMIZE) continue;
         if (!get_window_rect( list[i], &rect, get_thread_dpi() ) || IsRectEmpty( &rect )) continue;
         for (j = 0; j < old_count; j++)
         {
@@ -3370,6 +3370,7 @@ void move_windows_with_monitors(void)
             now_left[now_left_count++].from = *from;
             continue;
         }
+        if (!(style & WS_VISIBLE)) continue; /* only remembered above: it can be shown while the mode is temporary */
         /* its monitor is as it was; the taskbar tells the work area */
         if (to && was_left && EqualRect( &to->monitor, &from->monitor )) continue;
         if (!to) for (j = 0; j < new_count; j++) if (!new[j].monitor.left && !new[j].monitor.top) to = &new[j];
