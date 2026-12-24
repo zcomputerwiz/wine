@@ -857,8 +857,9 @@ BOOL WINAPI NtUserGetCursorPos( POINT *pt )
     }
     if (status) return FALSE;
 
-    /* query new position from graphics driver if we haven't updated recently */
-    if (NtGetTickCount() - last_change > 100) ret = user_driver->pGetCursorPos( pt );
+    /* query new position from graphics driver if we haven't updated recently (the change can be later than the tick count, which the
+     * server updates only now and then) */
+    if ((int)(NtGetTickCount() - last_change) > 100) ret = user_driver->pGetCursorPos( pt );
     if (!ret) return FALSE;
 
     SetRect( &rect, pt->x, pt->y, pt->x, pt->y );

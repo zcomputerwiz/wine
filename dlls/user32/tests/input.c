@@ -6410,6 +6410,7 @@ static void test_SetCursorPos(void)
 {
     RECT clip_rect = {50, 50, 51, 51};
     POINT pos, expect_pos = {50, 50};
+    UINT i, count;
 
     ok_ret( 0, GetCursorPos( NULL ) );
     todo_wine ok_ret( ERROR_NOACCESS, GetLastError() );
@@ -6544,6 +6545,19 @@ static void test_SetCursorPos(void)
     ok_ret( 1, GetCursorPos( &pos ) );
     ok_point( expect_pos, pos );
 
+    ok_ret( 1, ClipCursor( NULL ) );
+
+    /* the position is inside the clip rectangle at once, each time */
+    for (i = count = 0; i < 10000; i++)
+    {
+        ClipCursor( NULL );
+        SetCursorPos( 49, 51 );
+        ClipCursor( &clip_rect );
+        GetCursorPos( &pos );
+        if (pos.x != 50 || pos.y != 50) count++;
+        if (!(i % 20)) Sleep( 1 );
+    }
+    ok( !count, "%u of %u positions outside the clip rectangle\n", count, i );
     ok_ret( 1, ClipCursor( NULL ) );
 }
 
@@ -7261,6 +7275,94 @@ static void test_delegated_input(void)
     CloseHandle( params.done );
 }
 
+struct shared_queue_click
+{
+    HWND parent;
+    HANDLE ready, clicked, done;
+};
+
+static DWORD WINAPI shared_queue_click_thread( void *arg )
+{
+    struct shared_queue_click *params = arg;
+    HWND child;
+    MSG msg;
+
+    /* a child in another thread's window shares that thread's input queue */
+    child = CreateWindowA( "button", "child", WS_CHILD | WS_VISIBLE, 0, 0, 200, 200, params->parent, 0, NULL, NULL );
+    ok( !!child, "CreateWindowA failed, error %lu\n", GetLastError() );
+    SetFocus( child );
+    ok( GetFocus() == child, "got focus %p, child %p\n", GetFocus(), child );
+    empty_message_queue();
+    SetEvent( params->ready );
+    while (MsgWaitForMultipleObjects( 1, &params->done, FALSE, 10000, QS_ALLINPUT ) == WAIT_OBJECT_0 + 1)
+    {
+        while (PeekMessageA( &msg, 0, 0, 0, PM_REMOVE ))
+        {
+            if ((msg.message == WM_LBUTTONUP || msg.message == WM_KEYUP) && msg.hwnd == child) SetEvent( params->clicked );
+            DispatchMessageA( &msg );
+        }
+    }
+    DestroyWindow( child );
+    return 0;
+}
+
+/* a click or key for one thread arrives when the other one with the same queue has looked at its messages, whatever was before it */
+static void test_shared_queue_click(void)
+{
+    struct shared_queue_click params;
+    HANDLE thread;
+    DWORD ret, i;
+    MSG msg;
+
+    SetCursorPos( 600, 400 );
+    params.parent = CreateWindowExA( WS_EX_TOPMOST, "static", "parent", WS_POPUP | WS_VISIBLE, 100, 100, 200, 200, 0, 0, NULL, NULL );
+    ok( !!params.parent, "CreateWindowExA failed, error %lu\n", GetLastError() );
+    SetForegroundWindow( params.parent );
+    params.ready = CreateEventA( NULL, FALSE, FALSE, NULL );
+    params.clicked = CreateEventA( NULL, FALSE, FALSE, NULL );
+    params.done = CreateEventA( NULL, FALSE, FALSE, NULL );
+    empty_message_queue();
+    thread = CreateThread( NULL, 0, shared_queue_click_thread, &params, 0, NULL );
+    ok( !!thread, "CreateThread failed, error %lu\n", GetLastError() );
+    while (MsgWaitForMultipleObjects( 1, &params.ready, FALSE, 5000, QS_ALLINPUT ) == WAIT_OBJECT_0 + 1)
+        while (PeekMessageA( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageA( &msg );
+    empty_message_queue();
+
+    for (i = 0; i < 10; i++)
+    {
+        winetest_push_context( "%s %lu", i < 5 ? "click" : "key", i % 5 );
+        SetCursorPos( 150 + i, 150 );
+        if (i < 5)
+        {
+            mouse_event( MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0 );
+            mouse_event( MOUSEEVENTF_LEFTUP, 0, 0, 0, 0 );
+        }
+        else
+        {
+            keybd_event( 'A', 0, 0, 0 );
+            keybd_event( 'A', 0, KEYEVENTF_KEYUP, 0 );
+        }
+        Sleep( 100 );   /* the other thread looks first */
+        empty_message_queue();
+        ret = WaitForSingleObject( params.clicked, 1000 );
+        ok( !ret, "it did not arrive, ret %lu\n", ret );
+        SetCursorPos( 600, 400 );
+        empty_message_queue();
+        if (ret) WaitForSingleObject( params.clicked, 1000 );
+        winetest_pop_context();
+    }
+
+    SetEvent( params.done );
+    while (MsgWaitForMultipleObjects( 1, &thread, FALSE, 5000, QS_ALLINPUT ) == WAIT_OBJECT_0 + 1)
+        while (PeekMessageA( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageA( &msg );
+    CloseHandle( thread );
+    CloseHandle( params.ready );
+    CloseHandle( params.clicked );
+    CloseHandle( params.done );
+    DestroyWindow( params.parent );
+    empty_message_queue();
+}
+
 START_TEST(input)
 {
     char **argv;
@@ -7302,6 +7404,7 @@ START_TEST(input)
     test_ActivateKeyboardLayout( argv );
     test_key_names();
     test_AttachThreadInput();
+    test_shared_queue_click();
     test_GetKeyState();
     test_OemKeyScan();
     test_rawinput(argv[0]);
