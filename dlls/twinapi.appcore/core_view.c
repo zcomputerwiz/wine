@@ -702,13 +702,15 @@ static HRESULT view_query( struct core_view *view, REFIID iid, void **out )
 
 static ULONG view_release( struct core_view *view )
 {
-    ULONG ref = InterlockedDecrement( &view->ref );
+    ULONG ref;
 
+    /* Lookups take a reference under this lock and must not find a dead view. */
+    EnterCriticalSection( &views_cs );
+    ref = InterlockedDecrement( &view->ref );
+    if (!ref && view->entry.next) list_remove( &view->entry );
+    LeaveCriticalSection( &views_cs );
     if (!ref)
     {
-        EnterCriticalSection( &views_cs );
-        if (view->entry.next) list_remove( &view->entry );
-        LeaveCriticalSection( &views_cs );
         handler_list_clear( &view->activated_handlers );
         if (view->title_bar) ICoreApplicationViewTitleBar_Release( view->title_bar );
         ICoreDispatcher_Release( view->dispatcher );
