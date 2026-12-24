@@ -29,6 +29,9 @@
 #include "wingdi.h"
 #include "winuser.h"
 #include "commctrl.h"
+#include "uxtheme.h"
+#include "vsstyle.h"
+#include "vssym32.h"
 #include "winerror.h"
 #include "comctl32.h"
 
@@ -53,6 +56,11 @@ struct taskdialog_info
     DWORD last_timer_tick;
     HFONT font;
     HFONT main_instruction_font;
+    /* the look of the visual style, NULL if it has none for task dialogs */
+    HTHEME theme;
+    HBRUSH panel_brush;
+    LONG panel_bottom; /* where the white panel ends */
+    LONG footer_top;   /* where the line above the footer is, 0 without a footer */
     /* Control handles */
     HWND main_icon;
     HWND main_instruction;
@@ -590,6 +598,81 @@ static HWND taskdialog_create_label(struct taskdialog_info *dialog_info, const W
     return hwnd;
 }
 
+static void taskdialog_open_theme(struct taskdialog_info *dialog_info)
+{
+    COLORREF color;
+
+    if (dialog_info->theme) CloseThemeData(dialog_info->theme);
+    if (dialog_info->panel_brush) DeleteObject(dialog_info->panel_brush);
+    dialog_info->panel_brush = NULL;
+
+    dialog_info->theme = OpenThemeData(dialog_info->hwnd, VSCLASS_TASKDIALOG);
+    if (!dialog_info->theme) return;
+    if (IsThemePartDefined(dialog_info->theme, TDLG_PRIMARYPANEL, 0)
+        && SUCCEEDED(GetThemeColor(dialog_info->theme, TDLG_PRIMARYPANEL, 0, TMT_FILLCOLOR, &color)))
+        dialog_info->panel_brush = CreateSolidBrush(color);
+    if (dialog_info->panel_brush) return;
+    CloseThemeData(dialog_info->theme);
+    dialog_info->theme = NULL;
+}
+
+/* The color of a text or picture on the white panel; NULL if the control is not on it */
+static HBRUSH taskdialog_control_color(const struct taskdialog_info *dialog_info, HWND control, HDC hdc)
+{
+    COLORREF color = GetSysColor(COLOR_WINDOWTEXT);
+    int part = TDLG_CONTENTPANE;
+    RECT rect;
+
+    if (!dialog_info->theme) return NULL;
+    GetWindowRect(control, &rect);
+    MapWindowPoints(NULL, dialog_info->hwnd, (POINT *)&rect, 2);
+    if (rect.top >= dialog_info->panel_bottom) return NULL;
+
+    if (control == dialog_info->main_instruction) part = TDLG_MAININSTRUCTIONPANE;
+    else if (control == dialog_info->expanded_info) part = TDLG_EXPANDEDCONTENT;
+    GetThemeColor(dialog_info->theme, part, 0, TMT_TEXTCOLOR, &color);
+    SetTextColor(hdc, color);
+    SetBkMode(hdc, TRANSPARENT);
+    return dialog_info->panel_brush;
+}
+
+static BOOL taskdialog_erase_background(const struct taskdialog_info *dialog_info, HDC hdc)
+{
+    RECT rect, part;
+    SIZE size;
+
+    if (!dialog_info->theme) return FALSE;
+
+    GetClientRect(dialog_info->hwnd, &rect);
+    part = rect;
+    part.bottom = min(rect.bottom, dialog_info->panel_bottom);
+    DrawThemeBackground(dialog_info->theme, hdc, TDLG_PRIMARYPANEL, 0, &part, NULL);
+    part.top = part.bottom;
+    part.bottom = rect.bottom;
+    DrawThemeBackground(dialog_info->theme, hdc, TDLG_SECONDARYPANEL, 0, &part, NULL);
+    if (dialog_info->footer_top
+        && SUCCEEDED(GetThemePartSize(dialog_info->theme, hdc, TDLG_FOOTNOTESEPARATOR, 0, NULL, TS_TRUE, &size)))
+    {
+        part.top = dialog_info->footer_top;
+        part.bottom = part.top + size.cy;
+        DrawThemeBackground(dialog_info->theme, hdc, TDLG_FOOTNOTESEPARATOR, 0, &part, NULL);
+    }
+    return TRUE;
+}
+
+static HFONT taskdialog_get_theme_font(const struct taskdialog_info *dialog_info, int part)
+{
+    HFONT font = NULL;
+    LOGFONTW logfont;
+    HDC hdc;
+
+    if (!dialog_info->theme) return NULL;
+    hdc = GetDC(dialog_info->hwnd);
+    if (SUCCEEDED(GetThemeFont(dialog_info->theme, hdc, part, 0, TMT_FONT, &logfont))) font = CreateFontIndirectW(&logfont);
+    ReleaseDC(dialog_info->hwnd, hdc);
+    return font;
+}
+
 static void taskdialog_add_main_instruction(struct taskdialog_info *dialog_info)
 {
     const TASKDIALOGCONFIG *taskconfig = dialog_info->taskconfig;
@@ -602,7 +685,8 @@ static void taskdialog_add_main_instruction(struct taskdialog_info *dialog_info)
     /* 1.25 times the height */
     ncm.lfMessageFont.lfHeight = ncm.lfMessageFont.lfHeight * 5 / 4;
     ncm.lfMessageFont.lfWeight = FW_BOLD;
-    dialog_info->main_instruction_font = CreateFontIndirectW(&ncm.lfMessageFont);
+    if (!(dialog_info->main_instruction_font = taskdialog_get_theme_font(dialog_info, TDLG_MAININSTRUCTIONPANE)))
+        dialog_info->main_instruction_font = CreateFontIndirectW(&ncm.lfMessageFont);
 
     dialog_info->main_instruction =
         taskdialog_create_label(dialog_info, taskconfig->pszMainInstruction, dialog_info->main_instruction_font, FALSE);
@@ -940,6 +1024,12 @@ static void taskdialog_layout(struct taskdialog_info *dialog_info)
     }
 
     dialog_height = max(dialog_height, main_icon_bottom);
+    if (dialog_info->theme)
+    {
+        /* room below the texts on the panel */
+        dialog_height += v_spacing;
+        dialog_info->panel_bottom = dialog_height;
+    }
 
     expando_right = 0;
     expando_bottom = dialog_height;
@@ -1053,6 +1143,13 @@ static void taskdialog_layout(struct taskdialog_info *dialog_info)
     Free(button_layout_infos);
     Free(line_widths);
 
+    dialog_info->footer_top = 0;
+    if (dialog_info->theme && (dialog_info->footer_icon || dialog_info->footer_text))
+    {
+        dialog_height += v_spacing;
+        dialog_info->footer_top = dialog_height;
+    }
+
     /* Footer icon */
     footer_icon_right = 0;
     footer_icon_bottom = dialog_height;
@@ -1090,6 +1187,8 @@ static void taskdialog_layout(struct taskdialog_info *dialog_info)
     }
     else
         SetWindowPos(dialog_info->hwnd, 0, 0, 0, dialog_width, dialog_height, SWP_NOMOVE | SWP_NOZORDER);
+
+    if (dialog_info->theme) RedrawWindow(dialog_info->hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 }
 
 static void taskdialog_draw_expando_control(struct taskdialog_info *dialog_info, LPDRAWITEMSTRUCT dis)
@@ -1142,6 +1241,7 @@ static void taskdialog_init(struct taskdialog_info *dialog_info, HWND hwnd)
     dialog_info->taskconfig = taskconfig;
     dialog_info->hwnd = hwnd;
     dialog_info->font = CreateFontIndirectW(&ncm.lfMessageFont);
+    taskdialog_open_theme(dialog_info);
 
     hdc = GetDC(dialog_info->hwnd);
     SelectObject(hdc, dialog_info->font);
@@ -1202,6 +1302,8 @@ static void taskdialog_destroy(struct taskdialog_info *dialog_info)
     if (dialog_info->taskconfig->dwFlags & TDF_CALLBACK_TIMER) KillTimer(dialog_info->hwnd, ID_TIMER);
     if (dialog_info->font) DeleteObject(dialog_info->font);
     if (dialog_info->main_instruction_font) DeleteObject(dialog_info->main_instruction_font);
+    if (dialog_info->theme) CloseThemeData(dialog_info->theme);
+    if (dialog_info->panel_brush) DeleteObject(dialog_info->panel_brush);
     Free(dialog_info->buttons);
     Free(dialog_info->radio_buttons);
     Free(dialog_info->command_links);
@@ -1317,6 +1419,19 @@ static INT_PTR CALLBACK taskdialog_proc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 break;
             }
             return FALSE;
+        case WM_ERASEBKGND:
+            if (!dialog_info || !taskdialog_erase_background(dialog_info, (HDC)wParam)) return FALSE;
+            SetWindowLongPtrW(hwnd, DWLP_MSGRESULT, TRUE);
+            break;
+        case WM_CTLCOLORSTATIC:
+        case WM_CTLCOLORBTN:
+            if (!dialog_info) return FALSE;
+            return (INT_PTR)taskdialog_control_color(dialog_info, (HWND)lParam, (HDC)wParam);
+        case WM_THEMECHANGED:
+            if (!dialog_info) return FALSE;
+            taskdialog_open_theme(dialog_info);
+            taskdialog_layout(dialog_info);
+            break;
         case WM_HELP:
             taskdialog_notify(dialog_info, TDN_HELP, 0, 0);
             break;
