@@ -69,6 +69,11 @@ struct sid;
 extern unsigned int session0_load_user_hive( const struct sid *sid, int fd, void *agent );
 extern void session0_unload_user_hive( void *agent, int save );
 extern int session0_hive_replaceable( void *agent, void *asking );
+/* B360: the file for the volatile keys, or NULL; the server process at an agent's end (0 when it has ended); does the
+ * process with that start time still run */
+extern const char *session0_volatile_path(void);
+extern int session0_agent_process( void *agent, uid_t *uid, pid_t *pid, unsigned long long *start );
+extern int session0_process_runs( pid_t pid, unsigned long long start );
 extern int session0_send_hive( void *agent, int fd );
 /* the agent wrote (ok) or failed to write the hive it was sent last; a failure makes it dirty again */
 extern void session0_user_hive_saved( void *agent, int ok );
