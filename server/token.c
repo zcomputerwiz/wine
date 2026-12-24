@@ -4252,13 +4252,24 @@ DECL_HANDLER(get_token_package)
     release_object( token );
 }
 
+/* May token give any owner (SeRestorePrivilege enabled)? Session 0 has a registry client's token as it was when the
+ * client opened its channel, so it does not see a privilege that the program has enabled since: there it is enough
+ * that the token holds it and could enable it, which needs nobody's leave. */
+static int token_may_give_any_owner( struct token *token )
+{
+    if (token_has_privilege( token, SeRestorePrivilege )) return 1;
+    return current && current->process->wex_registry_client && token == current->process->token &&
+           token_holds_privilege( token, SeRestorePrivilege ) &&
+           privilege_allowed_at( SeRestorePrivilege, token->integrity_rid );
+}
+
 /* may token make the owner in sd, if there is one, the owner of an object, a new one or one that exists? */
 int sd_check_owner( struct token *token, const struct security_descriptor *sd )
 {
     const struct sid *owner = sd_get_owner( sd );
     struct group *group;
 
-    if (!sd->owner_len || token_has_privilege( token, SeRestorePrivilege )) return 1;
+    if (!sd->owner_len || token_may_give_any_owner( token )) return 1;
     if (equal_sid( owner, token->user )) return 1;  /* a deny-only user too (B201, as owner_allowed) */
     LIST_FOR_EACH_ENTRY( group, &token->groups, struct group, entry )
     {
