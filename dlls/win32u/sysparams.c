@@ -5094,7 +5094,7 @@ static LONG apply_display_settings( struct source *target, const DEVMODEW *devmo
     UNICODE_STRING restorer_str = RTL_CONSTANT_STRING( restorerW );
     WCHAR primary_name[CCHDEVICENAME];
     struct source *primary, *source;
-    DWORD fullscreen_process_id = 0, *temporary;
+    DWORD fullscreen_process_id = 0, *temporary, *new_temporary;
     DEVMODEW *mode, *displays;
     HWND restorer_window;
     UINT i;
@@ -5123,16 +5123,19 @@ static LONG apply_display_settings( struct source *target, const DEVMODEW *devmo
         asciiz_to_unicode( primary_name, device_name );
     }
 
-    if (!(temporary = calloc( list_count( &sources ) + 1, sizeof(*temporary) )))
+    if (!(temporary = calloc( 2 * list_count( &sources ) + 1, sizeof(*temporary) )))
     {
         unlock_display_devices();
         free( displays );
         return DISP_CHANGE_FAILED;
     }
 
+    new_temporary = temporary + list_count( &sources );
+
     place_all_displays( displays, primary_name );
 
-    /* before the driver's change: the desktop's process can hear of that from the host first */
+    /* The desktop's process can hear of the driver's change from the host first, and moves the windows when it finds a mode that
+     * is not temporary: a new temporary mode is noted before the change, one that ends is cleared after it. */
     i = 0;
     mode = displays;
     LIST_FOR_EACH_ENTRY( source, &sources, struct source, entry )
@@ -5141,7 +5144,8 @@ static LONG apply_display_settings( struct source *target, const DEVMODEW *devmo
         if (!target) pid = 0;
         else if (source->id == target->id) pid = get_new_temporary_mode( source, mode, flags );
         if (pid) fullscreen_process_id = pid;
-        source_set_temporary_mode( source, pid );
+        if (pid) source_set_temporary_mode( source, pid );
+        new_temporary[i - 1] = pid;
         mode = NEXT_DEVMODEW(mode);
     }
     if (flags & CDS_FULLSCREEN) fullscreen_process_id = GetCurrentProcessId();
@@ -5153,11 +5157,13 @@ static LONG apply_display_settings( struct source *target, const DEVMODEW *devmo
 
     if (ret == DISP_CHANGE_SUCCESSFUL)
     {
+        i = 0;
         mode = displays;
         LIST_FOR_EACH_ENTRY( source, &sources, struct source, entry )
         {
             if (!source_set_current_settings( source, mode ))
                 WARN( "Failed to write source %u current mode.\n", source->id );
+            if (!new_temporary[i++]) source_set_temporary_mode( source, 0 );
             mode = NEXT_DEVMODEW(mode);
         }
     }
