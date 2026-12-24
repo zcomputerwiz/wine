@@ -637,14 +637,18 @@ HRESULT WINAPI EnableTheming(BOOL fEnable)
  *
  * I'm using atoms as there may be large numbers of duplicated strings
  * and they do the work of keeping memory down as a cause of that quite nicely
+ *
+ * There is no atom with an empty name, so an empty string, with which programs turn the visual style off, is stored as this name.
  */
+static const WCHAR empty_nameW[] = L"$";
+
 static HRESULT UXTHEME_SetWindowProperty(HWND hwnd, ATOM aProp, LPCWSTR pszValue)
 {
     ATOM oldValue = (ATOM)(size_t)RemovePropW(hwnd, (LPCWSTR)MAKEINTATOM(aProp));
     if(oldValue)
         DeleteAtom(oldValue);
     if(pszValue) {
-        ATOM atValue = AddAtomW(pszValue);
+        ATOM atValue = AddAtomW(*pszValue ? pszValue : empty_nameW);
         if(!atValue
            || !SetPropW(hwnd, (LPCWSTR)MAKEINTATOM(aProp), (LPWSTR)MAKEINTATOM(atValue))) {
             HRESULT hr = HRESULT_FROM_WIN32(GetLastError());
@@ -660,7 +664,10 @@ static LPWSTR UXTHEME_GetWindowProperty(HWND hwnd, ATOM aProp, LPWSTR pszBuffer,
     ATOM atValue = (ATOM)(size_t)GetPropW(hwnd, (LPCWSTR)MAKEINTATOM(aProp));
     if(atValue) {
         if(GetAtomNameW(atValue, pszBuffer, dwLen))
+        {
+            if (!wcscmp(pszBuffer, empty_nameW)) *pszBuffer = 0;
             return pszBuffer;
+        }
         TRACE("property defined, but unable to get value\n");
     }
     return NULL;
@@ -705,16 +712,17 @@ static HTHEME open_theme_class(HWND hwnd, const WCHAR *app, const WCHAR *classes
     return MSSTYLES_OpenThemeClass(app, classes, dpi);
 }
 
-/* The theme of the scroll bars that are a part of the window: the application name given to SetWindowTheme counts for them, too. It is
- * not the theme of the window itself, so GetWindowTheme must not return it. */
+/* The theme of the scroll bars that are a part of the window: the names given to SetWindowTheme count for them, too, and a class list
+ * replaces their class, as for controls. It is not the theme of the window itself, so GetWindowTheme must not return it. */
 HTHEME UXTHEME_OpenScrollBarTheme(HWND hwnd)
 {
-    WCHAR buffer[256];
+    WCHAR app[256], list[256];
+    const WCHAR *classes;
 
     UXTHEME_CheckReload();
     if (!bThemeActive || !(dwThemeAppProperties & STAP_ALLOW_CONTROLS)) return NULL;
-    return open_theme_class(hwnd, UXTHEME_GetWindowProperty(hwnd, atSubAppName, buffer, ARRAY_SIZE(buffer)), WC_SCROLLBARW,
-                            GetDpiForWindow(hwnd));
+    if (!(classes = UXTHEME_GetWindowProperty(hwnd, atSubIdList, list, ARRAY_SIZE(list)))) classes = WC_SCROLLBARW;
+    return open_theme_class(hwnd, UXTHEME_GetWindowProperty(hwnd, atSubAppName, app, ARRAY_SIZE(app)), classes, GetDpiForWindow(hwnd));
 }
 
 static HTHEME open_theme_data_internal(HWND hwnd, LPCWSTR pszClassList, DWORD flags, UINT dpi, BOOL controls)

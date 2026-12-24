@@ -4309,6 +4309,24 @@ static VOID CALLBACK LISTVIEW_ScrollTimer(HWND hWnd, UINT uMsg, UINT_PTR idEvent
     }
 }
 
+/* Ask for WM_MOUSELEAVE, and keep what the program itself asked for (WM_MOUSEHOVER): a call replaces the one before it and starts the
+ * hover time again, so there is one only when it is needed. */
+static void LISTVIEW_TrackLeave(const LISTVIEW_INFO *infoPtr)
+{
+    TRACKMOUSEEVENT info = { sizeof(info), TME_QUERY };
+
+    if (!_TrackMouseEvent(&info) || info.hwndTrack != infoPtr->hwndSelf || (info.dwFlags & TME_NONCLIENT))
+    {
+        info.dwFlags = 0;
+        info.hwndTrack = infoPtr->hwndSelf;
+        info.dwHoverTime = HOVER_DEFAULT;
+    }
+    if (info.dwFlags & TME_LEAVE) return;
+    info.cbSize = sizeof(info);
+    info.dwFlags |= TME_LEAVE;
+    _TrackMouseEvent(&info);
+}
+
 /***
  * DESCRIPTION:
  * Called whenever WM_MOUSEMOVE is received.
@@ -4436,12 +4454,10 @@ static LRESULT LISTVIEW_MouseMove(LISTVIEW_INFO *infoPtr, WORD fwKeys, INT x, IN
 
     if (LISTVIEW_IsItemThemed(infoPtr))
     {
-        TRACKMOUSEEVENT leave = { sizeof(leave), TME_LEAVE, infoPtr->hwndSelf };
-
         ht.pt = pt;
         LISTVIEW_HitTest(infoPtr, &ht, TRUE, TRUE);
         if (ht.iItem != infoPtr->nThemeHotItem) LISTVIEW_SetThemeHotItem(infoPtr, ht.iItem);
-        if (ht.iItem != -1) _TrackMouseEvent(&leave);
+        if (ht.iItem != -1) LISTVIEW_TrackLeave(infoPtr);
     }
 
     /* see if we are supposed to be tracking mouse hovering */
