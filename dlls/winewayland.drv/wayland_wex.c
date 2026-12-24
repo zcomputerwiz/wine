@@ -15,6 +15,11 @@ WINE_DEFAULT_DEBUG_CHANNEL(waylanddrv);
 
 static const WCHAR handle_prop[] = u"__wine_wayland_window_handle";
 static const WCHAR render_scale_prop[] = u"__wine_wayland_render_scale";
+/* from dwmapi, as in winex11.drv/window.c, sync_window_dwm_margins */
+static const WCHAR dwm_alpha_prop[] = u"__wine_dwm_alpha";
+static const WCHAR dwm_frame_prop[] = u"__wine_dwm_frame";
+static const WCHAR dwm_dark_prop[] = u"__wine_dwm_dark";
+static const WCHAR dwm_border_prop[] = u"__wine_dwm_border";
 static UINT resize_message;
 static ULONGLONG resize_generation;
 struct wex_resize_event
@@ -719,9 +724,59 @@ void wayland_wex_create(struct wayland_surface *surface)
         NtUserSetProp(surface->hwnd, WEX_WAYLAND_RESIZE_PROTOCOL_PROP, (HANDLE)10);
     surface->wex_layer = ~0u;
     surface->wex_edge = ~0u;
+    surface->wex_frame_flags = surface->wex_frame_color = 0;
+    SetRectEmpty(&surface->wex_frame);
     surface->wex_notopmost = ~0u;   /* a re-created surface sends the state again (set_topmost) */
     surface->wex_activation_pending = surface->hwnd == NtUserGetForegroundWindow();
     wayland_wex_update(surface, HWND_TOP, SWP_NOZORDER);
+}
+
+/* The visible frame of a window with a glass frame: the band for resizing around it is invisible, and the compositor draws the shadow,
+ * the round corners and the border. The insets are those of frame_bounds() in WineExplorer's compose.c, which does it on X11. */
+static void update_frame(struct wayland_surface *surface)
+{
+    const RECT *window = &surface->window.rect, *client = &surface->window.client_rect;
+    ULONG_PTR frame = (ULONG_PTR)NtUserGetProp(surface->hwnd, dwm_frame_prop), border;
+    unsigned int flags = 0, color = 0;
+    RECT insets = {0};
+
+    if (wex_window_v1_get_version(surface->wex_window) < 22) return;
+    if (NtUserGetProp(surface->hwnd, dwm_alpha_prop) && (frame == 1 || frame == 2))
+    {
+        int left = client->left - window->left, top = client->top - window->top, right = window->right - client->right;
+        BOOL own = !left && !top && !right && client->bottom == window->bottom;
+
+        flags = WEX_WINDOW_V1_FRAME_FLAGS_VISIBLE;
+        if (frame == 2) flags |= WEX_WINDOW_V1_FRAME_FLAGS_AERO;
+        else if (own) flags |= WEX_WINDOW_V1_FRAME_FLAGS_OWN;
+        if (NtUserGetProp(surface->hwnd, dwm_dark_prop)) flags |= WEX_WINDOW_V1_FRAME_FLAGS_DARK;
+        if ((border = (ULONG_PTR)NtUserGetProp(surface->hwnd, dwm_border_prop)))
+        {
+            if (border & 0x2000000) flags |= WEX_WINDOW_V1_FRAME_FLAGS_NO_BORDER;
+            else
+            {
+                flags |= WEX_WINDOW_V1_FRAME_FLAGS_BORDER_COLOR;
+                color = (border & 0xff) << 16 | (border & 0xff00) | (border >> 16 & 0xff);   /* a COLORREF */
+            }
+        }
+        if ((surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) ||
+            ((surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) && !left && !top))
+        {
+            /* its frame is outside of its monitor; a scroll bar is on one side only */
+            flags |= WEX_WINDOW_V1_FRAME_FLAGS_FULL;
+            insets.left = insets.right = insets.bottom = max(0, min(left, right));
+            insets.top = min(insets.left, max(0, top));
+        }
+        else if (frame != 2 && !own) insets.left = insets.right = insets.bottom = max(0, left - 1);   /* less the border */
+        insets.left = insets.right = insets.bottom = round(insets.left / surface->window.scale);
+        insets.top = round(insets.top / surface->window.scale);
+    }
+    if (flags == surface->wex_frame_flags && color == surface->wex_frame_color && EqualRect(&insets, &surface->wex_frame)) return;
+    TRACE("hwnd=%p flags=%#x color=%06x insets=%s\n", surface->hwnd, flags, color, wine_dbgstr_rect(&insets));
+    wex_window_v1_set_frame(surface->wex_window, flags, color, insets.left, insets.top, insets.right, insets.bottom);
+    surface->wex_frame_flags = flags;
+    surface->wex_frame_color = color;
+    surface->wex_frame = insets;
 }
 
 void wayland_wex_update(struct wayland_surface *surface, HWND insert_after, UINT flags)
@@ -789,6 +844,7 @@ void wayland_wex_update(struct wayland_surface *surface, HWND insert_after, UINT
         surface->wex_edge = edge;
         surface->wex_size = size;
     }
+    update_frame(surface);
     if (!(flags & SWP_NOZORDER))
     {
         if (insert_after == HWND_BOTTOM) wex_window_v1_place_bottom(surface->wex_window);
