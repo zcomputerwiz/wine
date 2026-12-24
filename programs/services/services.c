@@ -301,21 +301,113 @@ static DWORD save_failure_actions(HKEY hKey, const struct service_entry *entry)
     return err;
 }
 
-/* the per-service security descriptor of the "Security" value; an invalid one is ignored (the native default applies) */
+/* B333: the owner of a service's "Security" subkey is SYSTEM or Administrators. The right to create subkeys on a service
+ * key is not the right to set its values, so a subkey that somebody else made does not decide who uses the service. */
+static BOOL security_key_trusted(HKEY key)
+{
+    BYTE buffer[sizeof(SECURITY_DESCRIPTOR_RELATIVE) + SECURITY_MAX_SID_SIZE];
+    DWORD size = sizeof(buffer);
+    BOOL defaulted;
+    PSID owner;
+
+    if (!__wine_elevation_enforced()) return TRUE;  /* no access checks */
+    return !RegGetKeySecurity(key, OWNER_SECURITY_INFORMATION, buffer, &size) &&
+           GetSecurityDescriptorOwner(buffer, &owner, &defaulted) && owner &&
+           (IsWellKnownSid(owner, WinLocalSystemSid) || IsWellKnownSid(owner, WinBuiltinAdministratorsSid));
+}
+
+/* The subkey "Security" of a service's key, whose value "Security" is the service's descriptor, as on Windows. A link in
+ * its place is not followed. */
+DWORD open_service_security_key(HKEY service_key, BOOL create, HKEY *ret)
+{
+    DWORD err, access = KEY_QUERY_VALUE | READ_CONTROL;
+    HKEY key;
+
+    if (create)
+    {
+        access |= KEY_SET_VALUE;
+        if ((err = RegCreateKeyExW(service_key, L"Security", 0, NULL, 0, KEY_QUERY_VALUE, NULL, &key, NULL))) return err;
+        RegCloseKey(key);
+    }
+    if ((err = RegOpenKeyExW(service_key, L"Security", REG_OPTION_OPEN_LINK, access, &key))) return err;
+    if (!security_key_trusted(key))
+    {
+        RegCloseKey(key);
+        return ERROR_INVALID_OWNER;
+    }
+    *ret = key;
+    return ERROR_SUCCESS;
+}
+
+static BOOL sid_in_buffer(const BYTE *data, DWORD size, DWORD offset)
+{
+    const SID *sid = (const SID *)(data + offset);
+
+    return offset >= sizeof(SECURITY_DESCRIPTOR_RELATIVE) && offset <= size &&
+           size - offset >= offsetof(SID, SubAuthority[0]) && sid->Revision == SID_REVISION &&
+           sid->SubAuthorityCount <= SID_MAX_SUB_AUTHORITIES &&
+           size - offset >= offsetof(SID, SubAuthority[sid->SubAuthorityCount]);
+}
+
+static BOOL acl_in_buffer(const BYTE *data, DWORD size, DWORD offset)
+{
+    const ACL *acl = (const ACL *)(data + offset);
+
+    return offset >= sizeof(SECURITY_DESCRIPTOR_RELATIVE) && offset <= size && size - offset >= sizeof(*acl) &&
+           acl->AclSize >= sizeof(*acl) && acl->AclSize <= size - offset && IsValidAcl((ACL *)acl);
+}
+
+/* Whether a stored descriptor can be used: self-relative, all of it inside the value, with an owner, a group and a DACL
+ * (every one that Windows stores has them). One without a DACL would let everybody do everything. */
+static BOOL valid_service_descriptor(const BYTE *data, DWORD size)
+{
+    const SECURITY_DESCRIPTOR_RELATIVE *sd = (const SECURITY_DESCRIPTOR_RELATIVE *)data;
+
+    return size >= sizeof(*sd) && sd->Revision == SECURITY_DESCRIPTOR_REVISION &&
+           (sd->Control & (SE_SELF_RELATIVE | SE_DACL_PRESENT)) == (SE_SELF_RELATIVE | SE_DACL_PRESENT) &&
+           sid_in_buffer(data, size, sd->Owner) && sid_in_buffer(data, size, sd->Group) &&
+           acl_in_buffer(data, size, sd->Dacl) &&
+           (!(sd->Control & SE_SACL_PRESENT) || !sd->Sacl || acl_in_buffer(data, size, sd->Sacl));
+}
+
+/* the per-service security descriptor; the native default applies if there is none, or none that can be used */
 static void load_service_security(HKEY hKey, struct service_entry *entry)
 {
-    DWORD type, size = 0;
-    BYTE *sd;
+    DWORD err, type, size = 0;
+    BYTE *sd = NULL;
+    HKEY key;
 
-    if (RegQueryValueExW(hKey, L"Security", NULL, &type, NULL, &size) || type != REG_BINARY || !size) return;
-    if (!(sd = malloc(size))) return;
-    if (RegQueryValueExW(hKey, L"Security", NULL, &type, sd, &size) || !IsValidSecurityDescriptor(sd))
+    if ((err = open_service_security_key(hKey, FALSE, &key)))
     {
-        free(sd);
+        if (err != ERROR_FILE_NOT_FOUND)
+            WINE_ERR("%s: security descriptor not used, error %lu\n", wine_dbgstr_w(entry->name), err);
         return;
     }
-    entry->security = sd;
-    entry->security_size = size;
+    if (!RegQueryValueExW(key, L"Security", NULL, &type, NULL, &size))
+    {
+        if (type == REG_BINARY && size && (sd = malloc(size)) &&
+            !RegQueryValueExW(key, L"Security", NULL, &type, sd, &size) && type == REG_BINARY &&
+            valid_service_descriptor(sd, size))
+        {
+            entry->security = sd;
+            entry->security_size = size;
+        }
+        else
+        {
+            WINE_ERR("%s: invalid security descriptor, not used\n", wine_dbgstr_w(entry->name));
+            free(sd);
+        }
+    }
+    RegCloseKey(key);
+}
+
+/* B333: the descriptor used to be a value of the service's key itself. Windows does not look there, and neither do
+ * we: say so once, when the services are loaded. */
+static void report_misplaced_security(struct scmdatabase *db, const WCHAR *name)
+{
+    if (!forward_mode && !RegGetValueW(db->root_key, name, L"Security", RRF_RT_ANY, NULL, NULL, NULL))
+        WINE_ERR("%s: the value Security of the service's key is not used, its place is the subkey Security\n",
+                 wine_dbgstr_w(name));
 }
 
 /* WineExplorer T5.4: the service's WexSessionService value (is_session_service); a value of another type or
@@ -1067,6 +1159,7 @@ static DWORD scmdatabase_load_services(struct scmdatabase *db)
         if (err == ERROR_FILE_NOT_FOUND) continue;
         if (err != ERROR_SUCCESS) break;
 
+        report_misplaced_security(db, szName);
         list_add_tail(&db->services, &entry->entry);
         release_service(entry);
     }

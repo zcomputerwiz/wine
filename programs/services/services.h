@@ -76,7 +76,7 @@ struct service_entry
     DWORD launch_protected;            /* WineExplorer (BWO-10): SERVICE_LAUNCH_PROTECTED_*, the LaunchProtected value */
     int session_service;               /* WineExplorer: the WexSessionService value, SESSION_SERVICE_* */
     BOOL session0_start_only;          /* WineExplorer: the WexStartInSession0Only value: auto-started only in session 0 */
-    BYTE *security;                    /* self-relative security descriptor of the "Security" value, NULL for the native default */
+    BYTE *security;                    /* self-relative security descriptor from the "Security" subkey, NULL for the native default */
     DWORD security_size;
     struct list handles;
 };
@@ -90,6 +90,7 @@ struct service_entry *scmdatabase_find_service_by_displayname(struct scmdatabase
 DWORD scmdatabase_add_service(struct scmdatabase *db, struct service_entry *entry);
 DWORD scmdatabase_load_service(struct scmdatabase *db, const WCHAR *name, struct service_entry **entry);
 DWORD service_reload_config(struct service_entry *entry);
+DWORD open_service_security_key(HKEY service_key, BOOL create, HKEY *key);
 
 BOOL scmdatabase_lock_startup(struct scmdatabase *db, int timeout);
 void scmdatabase_unlock_startup(struct scmdatabase *db);
