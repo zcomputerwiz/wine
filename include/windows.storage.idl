@@ -52,6 +52,8 @@ namespace Windows.Storage {
 
     interface IAppDataPaths;
     interface IAppDataPathsStatics;
+    interface IUserDataPaths;
+    interface IUserDataPathsStatics;
     interface IApplicationData;
     interface IApplicationData2;
     interface IApplicationData3;
@@ -78,6 +80,7 @@ namespace Windows.Storage {
     interface IStorageItem2;
 
     runtimeclass AppDataPaths;
+    runtimeclass UserDataPaths;
     runtimeclass ApplicationData;
     runtimeclass ApplicationDataContainer;
     runtimeclass FileIO;
@@ -264,7 +267,7 @@ namespace Windows.Storage {
 
     [
         contract(Windows.Foundation.UniversalApiContract, 1.0),
-        uuid(a05791e6-cc9f-4687-acab-a364fd785463)
+        uuid(7301d60a-79a2-48c9-9ec0-3fda092f79e1)
     ]
     delegate HRESULT ApplicationDataSetVersionHandler([in] Windows.Storage.SetVersionRequest *version);
 
@@ -377,7 +380,7 @@ namespace Windows.Storage {
     [
         contract(Windows.Foundation.UniversalApiContract, 5.0),
         exclusiveto(Windows.Storage.AppDataPaths),
-        uuid(a05791e6-cc9f-4687-acab-a364fd785463)
+        uuid(7301d60a-79a2-48c9-9ec0-3fda092f79e1)
     ]
     interface IAppDataPaths : IInspectable
     {
@@ -401,6 +404,45 @@ namespace Windows.Storage {
     {
         HRESULT GetForUser([in] Windows.System.User *user, [out, retval] Windows.Storage.AppDataPaths **result);
         HRESULT GetDefault([out, retval] Windows.Storage.AppDataPaths **result);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 6.0),
+        exclusiveto(Windows.Storage.UserDataPaths),
+        uuid(f9c53912-abc4-46ff-8a2b-dc9d7fa6e52f)
+    ]
+    interface IUserDataPaths : IInspectable
+    {
+        [propget] HRESULT CameraRoll([out, retval] HSTRING *value);
+        [propget] HRESULT Cookies([out, retval] HSTRING *value);
+        [propget] HRESULT Desktop([out, retval] HSTRING *value);
+        [propget] HRESULT Documents([out, retval] HSTRING *value);
+        [propget] HRESULT Downloads([out, retval] HSTRING *value);
+        [propget] HRESULT Favorites([out, retval] HSTRING *value);
+        [propget] HRESULT History([out, retval] HSTRING *value);
+        [propget] HRESULT InternetCache([out, retval] HSTRING *value);
+        [propget] HRESULT LocalAppData([out, retval] HSTRING *value);
+        [propget] HRESULT LocalAppDataLow([out, retval] HSTRING *value);
+        [propget] HRESULT Music([out, retval] HSTRING *value);
+        [propget] HRESULT Pictures([out, retval] HSTRING *value);
+        [propget] HRESULT Profile([out, retval] HSTRING *value);
+        [propget] HRESULT Recent([out, retval] HSTRING *value);
+        [propget] HRESULT RoamingAppData([out, retval] HSTRING *value);
+        [propget] HRESULT SavedPictures([out, retval] HSTRING *value);
+        [propget] HRESULT Screenshots([out, retval] HSTRING *value);
+        [propget] HRESULT Templates([out, retval] HSTRING *value);
+        [propget] HRESULT Videos([out, retval] HSTRING *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 6.0),
+        exclusiveto(Windows.Storage.UserDataPaths),
+        uuid(01b29def-e062-48a1-8b0c-f2c7a9ca56c0)
+    ]
+    interface IUserDataPathsStatics : IInspectable
+    {
+        HRESULT GetForUser([in] Windows.System.User *user, [out, retval] Windows.Storage.UserDataPaths **result);
+        HRESULT GetDefault([out, retval] Windows.Storage.UserDataPaths **result);
     }
 
 #ifndef _WINDOWS_APPLICATIONDATA
@@ -710,6 +752,17 @@ namespace Windows.Storage {
     runtimeclass AppDataPaths
     {
         [default] interface Windows.Storage.IAppDataPaths;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 6.0),
+        marshaling_behavior(agile),
+        static(Windows.Storage.IUserDataPathsStatics, Windows.Foundation.UniversalApiContract, 6.0),
+        threading(both)
+    ]
+    runtimeclass UserDataPaths
+    {
+        [default] interface Windows.Storage.IUserDataPaths;
     }
 
     [
