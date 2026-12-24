@@ -212,7 +212,8 @@ static struct playback_engine *get_open_engine( struct media_player *impl )
     return engine;
 }
 
-/* Gives the engine the volume. It may change meanwhile, by another thread or while the source opens: the last value counts. */
+/* Gives the engine the volume. It may change meanwhile, by another thread or while the source opens: the last value counts.
+ * It is never NaN, which would be different from itself. */
 static void apply_volume( struct media_player *impl )
 {
     struct playback_engine *engine;
@@ -266,11 +267,12 @@ static void close_engine( struct playback_engine *engine )
     playback_engine_release( engine );
 }
 
-void media_player_engine_event( IMediaPlayer *player, struct playback_engine *engine, enum engine_event event, HRESULT hr,
+/* tells whether it plays */
+BOOL media_player_engine_event( IMediaPlayer *player, struct playback_engine *engine, enum engine_event event, HRESULT hr,
                                 MediaPlayerError error, INT64 duration )
 {
     struct media_player *impl = impl_from_IMediaPlayer( player );
-    BOOL current, play = FALSE, again = FALSE, stop = FALSE;
+    BOOL current, playing, play = FALSE, again = FALSE, stop = FALSE;
     INT64 position = 0;
 
     TRACE( "player %p, engine %p, event %d, hr %#lx, error %d, duration %s.\n", player, engine, event, hr, error, wine_dbgstr_longlong( duration ) );
@@ -304,7 +306,9 @@ void media_player_engine_event( IMediaPlayer *player, struct playback_engine *en
         queue_state( impl, MediaPlayerState_Playing, TRUE );
         break;
     case ENGINE_TICK:
-        if (impl->play_called && impl->next_state == MediaPlayerState_Playing) queue_change( impl, EVENT_POSITION_CHANGED, 0, NULL, TRUE );
+        /* one is as good as ten when a handler of the program takes long */
+        if (impl->play_called && impl->next_state == MediaPlayerState_Playing && list_empty( &impl->changes ))
+            queue_change( impl, EVENT_POSITION_CHANGED, 0, NULL, TRUE );
         break;
     case ENGINE_ENDED:
         if ((again = impl->looping)) break;
@@ -321,13 +325,15 @@ void media_player_engine_event( IMediaPlayer *player, struct playback_engine *en
         queue_change( impl, EVENT_SEEK_COMPLETED, 0, NULL, TRUE );
         break;
     }
+    playing = current && impl->play_called;
     LeaveCriticalSection( &impl->cs );
-    if (!current) return;
+    if (!current) return FALSE;
 
     if (event == ENGINE_OPENED) apply_volume( impl );
     if (position) playback_engine_set_position( engine, position );
     if (again) playback_engine_set_position( engine, 0 );
     if (play || again || stop) apply_playing( impl, engine );
+    return playing;
 }
 
 /* a closed player has no values any more */

@@ -140,7 +140,7 @@ extern void playback_engine_set_volume( struct playback_engine *engine, DOUBLE v
 extern HRESULT playback_engine_set_position( struct playback_engine *engine, INT64 position );
 extern BOOL playback_engine_get_position( struct playback_engine *engine, INT64 *position );
 /* on a thread of the engine */
-extern void media_player_engine_event( IMediaPlayer *player, struct playback_engine *engine, enum engine_event event, HRESULT hr,
+extern BOOL media_player_engine_event( IMediaPlayer *player, struct playback_engine *engine, enum engine_event event, HRESULT hr,
                                        MediaPlayerError error, INT64 duration );
 
 extern HRESULT media_player_failed_args_create( MediaPlayerError error, HRESULT extended, IInspectable **out );

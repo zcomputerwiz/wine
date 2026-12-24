@@ -1706,7 +1706,9 @@ static void test_playing(void)
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     hr = IMediaPlayer_Pause( player );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
-    Sleep( 500 );
+    ret = wait_state( player, MediaPlayerState_Paused );
+    ok( ret, "it does not open.\n" );
+    Sleep( 200 );
     hr = IMediaPlayer_get_CurrentState( player, &state );
     ok( hr == S_OK && state == MediaPlayerState_Paused, "got hr %#lx, %d.\n", hr, state );
     hr = IMediaPlayer_get_Position( player, &value );

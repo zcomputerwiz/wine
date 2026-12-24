@@ -46,6 +46,7 @@ struct playback_engine
     IMFMediaEngineEx *engine;    /* once it is made, until it is closed */
     IMFMediaSource *source;      /* on its way to the engine */
     TP_TIMER *timer;             /* tells the player that the position goes on */
+    UINT timer_changes;          /* how often it was set */
     BOOL closed, opened;
 };
 
@@ -75,19 +76,17 @@ static void CALLBACK release_player( TP_CALLBACK_INSTANCE *instance, void *conte
     IMediaPlayer_Release( (IMediaPlayer *)context );
 }
 
-static void tell_player( struct playback_engine *impl, enum engine_event event, HRESULT hr, MediaPlayerError error, INT64 duration )
+/* tells whether it plays */
+static BOOL tell_player( struct playback_engine *impl, enum engine_event event, HRESULT hr, MediaPlayerError error, INT64 duration )
 {
     IMediaPlayer *player;
+    BOOL playing;
 
-    if (FAILED(resolve_player( impl->player, &player ))) return;
-    media_player_engine_event( player, impl, event, hr, error, duration );
+    if (FAILED(resolve_player( impl->player, &player ))) return FALSE;
+    playing = media_player_engine_event( player, impl, event, hr, error, duration );
     /* It may be the last reference, and that closes the media engine, which cannot be done in a call from it. */
     if (!TrySubmitThreadpoolCallback( release_player, player, NULL )) ERR( "the player %p is leaked, error %lu.\n", player, GetLastError() );
-}
-
-static void CALLBACK timer_tick( TP_CALLBACK_INSTANCE *instance, void *context, TP_TIMER *timer )
-{
-    tell_player( context, ENGINE_TICK, S_OK, 0, 0 );
+    return playing;
 }
 
 static void set_timer( struct playback_engine *impl, BOOL enable )
@@ -96,7 +95,24 @@ static void set_timer( struct playback_engine *impl, BOOL enable )
     FILETIME time = {due.LowPart, due.HighPart};
 
     EnterCriticalSection( &impl->cs );
+    impl->timer_changes++;
     if (impl->timer) SetThreadpoolTimer( impl->timer, enable ? &time : NULL, enable ? 250 : 0, 0 );
+    LeaveCriticalSection( &impl->cs );
+}
+
+/* A "playing" that was on its way when Pause() was called may have set the timer after the "pause", so a
+ * tick for a player that does not play is the last one, unless it was started again meanwhile. */
+static void CALLBACK timer_tick( TP_CALLBACK_INSTANCE *instance, void *context, TP_TIMER *timer )
+{
+    struct playback_engine *impl = context;
+    UINT changes;
+
+    EnterCriticalSection( &impl->cs );
+    changes = impl->timer_changes;
+    LeaveCriticalSection( &impl->cs );
+    if (tell_player( impl, ENGINE_TICK, S_OK, 0, 0 )) return;
+    EnterCriticalSection( &impl->cs );
+    if (impl->timer && changes == impl->timer_changes) SetThreadpoolTimer( impl->timer, NULL, 0, 0 );
     LeaveCriticalSection( &impl->cs );
 }
 
