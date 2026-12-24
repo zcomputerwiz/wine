@@ -1893,6 +1893,7 @@ static void test_NonExistentPath(void)
 
 static void test_SHGetFolderPathEx(void)
 {
+    DWORD flag;
     WCHAR buffer[MAX_PATH], *path, *path2;
     unsigned int i;
     HRESULT hr;
@@ -1972,6 +1973,22 @@ if (0) { /* crashes */
     }
 
     path = NULL;
+    /* flags about the folders of a package: a program without one gets the usual path */
+    hr = pSHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, NULL, &path);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    for (flag = KF_FLAG_NO_PACKAGE_REDIRECTION; flag <= KF_FLAG_FORCE_APP_DATA_REDIRECTION; flag <<= 1)
+    {
+        path2 = NULL;
+        hr = pSHGetKnownFolderPath(&FOLDERID_LocalAppData, flag, NULL, &path2);
+        ok(hr == S_OK || broken(hr == E_INVALIDARG) /* before Windows 10 */, "flag %#lx: unexpected hr %#lx.\n", flag, hr);
+        if (hr == S_OK) ok(!lstrcmpW(path, path2), "flag %#lx: got %s, expected %s.\n", flag, wine_dbgstr_w(path2), wine_dbgstr_w(path));
+        CoTaskMemFree(path2);
+    }
+    CoTaskMemFree(path);
+    path2 = (WCHAR *)0xdeadbeef;
+    hr = pSHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_NO_PACKAGE_REDIRECTION | KF_FLAG_FORCE_APP_DATA_REDIRECTION, NULL, &path2);
+    ok(hr == E_INVALIDARG && !path2, "Unexpected hr %#lx, path %p.\n", hr, path2);
+
     hr = pSHGetKnownFolderPath(&FOLDERID_Desktop, 0, NULL, &path);
     ok(hr == S_OK, "expected S_OK, got 0x%08lx\n", hr);
     ok(path != NULL, "expected path != NULL\n");
