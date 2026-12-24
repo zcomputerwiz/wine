@@ -92,6 +92,16 @@ done:
     return brush->info != NULL;
 }
 
+/* change the color of a solid brush; programs keep the handles of the system color brushes */
+void set_solid_brush_color( HBRUSH handle, COLORREF color )
+{
+    BRUSHOBJ *brush = GDI_GetObjPtr( handle, NTGDI_OBJ_BRUSH );
+
+    if (!brush) return;
+    if (brush->logbrush.lbStyle == BS_SOLID) brush->logbrush.lbColor = color;
+    GDI_ReleaseObj( handle );
+}
+
 BOOL store_brush_pattern( LOGBRUSH *brush, struct brush_pattern *pattern )
 {
     pattern->info = NULL;

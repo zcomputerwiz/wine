@@ -26,6 +26,7 @@
 #include "wingdi.h"
 #include "winuser.h"
 #include "winreg.h"
+#include "ntuser.h"
 #include "vfwmsgs.h"
 #include "uxtheme.h"
 #include "vssym32.h"
@@ -270,8 +271,9 @@ static BOOL UXTHEME_GetSystemMetrics(struct system_metrics *metrics)
 
     memset(&metrics->non_client_metrics, 0, sizeof(metrics->non_client_metrics));
     metrics->non_client_metrics.cbSize = sizeof(metrics->non_client_metrics);
+    /* they are written back, maybe under another frame style */
     if (!SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(metrics->non_client_metrics),
-                               &metrics->non_client_metrics, 0))
+                               &metrics->non_client_metrics, SPIF_WINE_SET_HEIGHTS))
         goto done;
     memset(&metrics->icon_title_font, 0, sizeof(metrics->icon_title_font));
     if (!SystemParametersInfoW(SPI_GETICONTITLELOGFONT, sizeof(metrics->icon_title_font),

@@ -2706,6 +2706,7 @@ static LRESULT handle_nc_mouse_move( HWND hwnd, WPARAM wparam, LPARAM lparam )
     TRACE( "hwnd=%p wparam=%#lx lparam=%#lx\n", hwnd, (long)wparam, lparam );
 
     track_nc_hot( hwnd, wparam );
+    update_scroll_hover( hwnd, wparam == HTHSCROLL ? SB_HORZ : wparam == HTVSCROLL ? SB_VERT : -1 );
     if (wparam != HTHSCROLL && wparam != HTVSCROLL)
         return 0;
 

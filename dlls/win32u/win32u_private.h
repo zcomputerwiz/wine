@@ -170,6 +170,7 @@ extern LRESULT scroll_bar_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARA
                                        BOOL ansi );
 extern void set_standard_scroll_painted( HWND hwnd, int bar, BOOL painted );
 extern void track_scroll_bar( HWND hwnd, int scrollbar, POINT pt );
+extern void update_scroll_hover( HWND hwnd, int bar );
 
 /* sysparams.c */
 extern void set_gui_thread(void);
@@ -191,6 +192,7 @@ extern struct ratio get_win_monitor_scale( HWND hwnd );
 extern RECT get_primary_monitor_rect( UINT dpi );
 extern DWORD get_process_layout(void);
 extern COLORREF get_sys_color( int index );
+extern void reload_sys_colors(void);
 extern HBRUSH get_sys_color_brush( unsigned int index );
 extern HPEN get_sys_color_pen( unsigned int index );
 extern UINT get_system_dpi(void);
