@@ -6979,13 +6979,12 @@ static void test_oneclickactivate(void)
 }
 
 static int hover_count;
+static WNDPROC hover_old_proc;
 
 static LRESULT CALLBACK hover_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
 {
-    WNDPROC proc = (WNDPROC)GetWindowLongPtrA(hwnd, GWLP_USERDATA);
-
     if (message == WM_MOUSEHOVER) hover_count++;
-    return CallWindowProcA(proc, hwnd, message, wParam, lParam);
+    return CallWindowProcA(hover_old_proc, hwnd, message, wParam, lParam);
 }
 
 /* A list that marks the item under the mouse does not take WM_MOUSEHOVER from a program that asked for it. */
@@ -7006,7 +7005,7 @@ static void test_hover_with_marked_items(void)
     insert_column(hwnd, 0);
     for (i = 0; i < 4; i++) insert_item(hwnd, i);
     pSetWindowTheme(hwnd, L"Explorer", NULL);
-    SetWindowLongPtrA(hwnd, GWLP_USERDATA, SetWindowLongPtrA(hwnd, GWLP_WNDPROC, (LONG_PTR)hover_proc));
+    hover_old_proc = (WNDPROC)SetWindowLongPtrA(hwnd, GWLP_WNDPROC, (LONG_PTR)hover_proc);
 
     GetCursorPos(&old);
     rect.left = LVIR_BOUNDS;
