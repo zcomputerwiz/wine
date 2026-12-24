@@ -3324,7 +3324,7 @@ static BOOL name_usable(HWND hwnd, const WCHAR *path)
 {
 	WCHAR b1[BUFFER_LEN], b2[BUFFER_LEN];
 
-	if (!wcspbrk(path, L"*?")) return TRUE;
+	if (!wcspbrk(wcsncmp(path, L"\\\\?\\", 4) ? path : path + 4, L"*?")) return TRUE;
 	MessageBoxW(hwnd, RS(b1,IDS_NAME_NOT_USABLE), RS(b2,IDS_WINEFILE), MB_OK | MB_ICONEXCLAMATION);
 	return FALSE;
 }
