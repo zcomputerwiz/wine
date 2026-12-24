@@ -611,6 +611,35 @@ static HBRUSH COMBO_PrepareColors(
     return hBkgBrush;
 }
 
+/* whether the style has the parts since Windows Vista */
+static BOOL COMBO_HasFrameParts(HTHEME theme)
+{
+    return theme && IsThemePartDefined(theme, CP_BORDER, 0) && IsThemePartDefined(theme, CP_READONLY, 0)
+        && IsThemePartDefined(theme, CP_DROPDOWNBUTTONRIGHT, 0);
+}
+
+/* A drop-down list looks like one button then, unless its owner draws the items */
+static BOOL COMBO_IsReadOnlyFrame(HTHEME theme, const HEADCOMBO *lphc)
+{
+    return CB_GETTYPE(lphc) == CBS_DROPDOWNLIST && !CB_OWNERDRAWN(lphc) && COMBO_HasFrameParts(theme);
+}
+
+/* The part that changes with the pointer and the button: the button, or the whole frame */
+static void COMBO_GetHotRect(const HEADCOMBO *lphc, RECT *rect)
+{
+    if (COMBO_IsReadOnlyFrame(GetWindowTheme(lphc->self), lphc))
+        GetClientRect(lphc->self, rect);
+    else
+        *rect = lphc->buttonRect;
+}
+
+static void COMBO_RedrawButton(const HEADCOMBO *lphc)
+{
+    BOOL frame = COMBO_HasFrameParts(GetWindowTheme(lphc->self));
+
+    RedrawWindow(lphc->self, frame ? NULL : &lphc->buttonRect, 0, RDW_INVALIDATE | RDW_UPDATENOW);
+}
+
 /***********************************************************************
  *           CBPaintText
  *
@@ -646,8 +675,15 @@ static void CBPaintText(HEADCOMBO *lphc, HDC hdc_paint)
 	if( lphc->wState & CBF_FOCUSED )
            SendMessageW(lphc->hWndEdit, EM_SETSEL, 0, MAXLONG);
    }
+   else if (!hdc_paint && COMBO_IsReadOnlyFrame( GetWindowTheme( lphc->self ), lphc ))
+   {
+       /* the text is on the frame's picture, which has to be drawn first */
+       if (!(lphc->wState & CBF_NOREDRAW))
+           RedrawWindow( lphc->self, NULL, 0, RDW_INVALIDATE | RDW_UPDATENOW );
+   }
    else if(!(lphc->wState & CBF_NOREDRAW) && IsWindowVisible( lphc->self ))
    {
+     BOOL frame = COMBO_IsReadOnlyFrame( GetWindowTheme( lphc->self ), lphc );
      /* paint text field ourselves */
      HDC hdc = hdc_paint ? hdc_paint : GetDC(lphc->self);
      UINT itemState = ODS_COMBOBOXEDIT;
@@ -661,7 +697,7 @@ static void CBPaintText(HEADCOMBO *lphc, HDC hdc_paint)
 
      hBkgBrush = COMBO_PrepareColors( lphc, hdc );
      hPrevBrush = SelectObject( hdc, hBkgBrush );
-     FillRect( hdc, &rectEdit, hBkgBrush );
+     if (!frame) FillRect( hdc, &rectEdit, hBkgBrush );
 
      if( CB_OWNERDRAWN(lphc) )
      {
@@ -698,7 +734,7 @@ static void CBPaintText(HEADCOMBO *lphc, HDC hdc_paint)
      }
      else
      {
-       if ( (lphc->wState & CBF_FOCUSED) &&
+       if ( !frame && (lphc->wState & CBF_FOCUSED) &&
 	    !(lphc->wState & CBF_DROPPED) ) {
 
 	   /* highlight */
@@ -707,14 +743,16 @@ static void CBPaintText(HEADCOMBO *lphc, HDC hdc_paint)
 	   SetTextColor( hdc, GetSysColor( COLOR_HIGHLIGHTTEXT ) );
        }
 
+       if (frame) SetBkMode( hdc, TRANSPARENT );
        ExtTextOutW( hdc,
 		    rectEdit.left + 1,
 		    rectEdit.top + 1,
-		    ETO_OPAQUE | ETO_CLIPPED,
+		    (frame ? 0 : ETO_OPAQUE) | ETO_CLIPPED,
 		    &rectEdit,
 		    pText ? pText : L"" , size, NULL );
 
-       if(lphc->wState & CBF_FOCUSED && !(lphc->wState & CBF_DROPPED))
+       if(lphc->wState & CBF_FOCUSED && !(lphc->wState & CBF_DROPPED)
+          && !(frame && (SendMessageW( lphc->self, WM_QUERYUISTATE, 0, 0 ) & UISF_HIDEFOCUS)))
 	 DrawFocusRect( hdc, &rectEdit );
      }
 
@@ -753,10 +791,70 @@ static void CBPaintBorder(const HEADCOMBO *lphc, HDC hdc)
   DrawEdge(hdc, &clientRect, EDGE_SUNKEN, BF_RECT);
 }
 
+/* The parts since Windows Vista: one frame around the whole control, with a state of its own. Older styles
+ * don't have them and get a border and a button. */
+static LRESULT COMBO_ThemedPaintFrame(HTHEME theme, HEADCOMBO *lphc, HDC hdc)
+{
+    BOOL readonly = COMBO_IsReadOnlyFrame(theme, lphc);
+    int part = readonly ? CP_READONLY : CP_BORDER, state, button_state;
+    RECT frame, button;
+
+    if (CB_GETTYPE(lphc) != CBS_SIMPLE)
+        GetClientRect(lphc->self, &frame);
+    else
+    {
+        frame = lphc->textRect;
+        InflateRect(&frame, EDIT_CONTROL_PADDING(), EDIT_CONTROL_PADDING());
+        InflateRect(&frame, COMBO_XBORDERSIZE(), COMBO_YBORDERSIZE());
+    }
+
+    if (!IsWindowEnabled(lphc->self))
+        button_state = CBXSR_DISABLED;
+    else if (lphc->wState & (CBF_BUTTONDOWN | CBF_DROPPED))
+        button_state = CBXSR_PRESSED;
+    else if (lphc->wState & CBF_HOT)
+        button_state = CBXSR_HOT;
+    else
+        button_state = CBXSR_NORMAL;
+
+    if (readonly)
+    {
+        /* the states of CP_READONLY have the same numbers; its button is only the arrow */
+        state = button_state;
+        if (state != CBXSR_DISABLED) button_state = CBXSR_NORMAL;
+    }
+    else if (button_state == CBXSR_DISABLED)
+        state = CBB_DISABLED;
+    else if (lphc->wState & CBF_FOCUSED)
+        state = CBB_FOCUSED;
+    else
+        state = button_state == CBXSR_HOT ? CBB_HOT : CBB_NORMAL;
+
+    if (IsThemeBackgroundPartiallyTransparent(theme, part, state))
+        DrawThemeParentBackground(lphc->self, hdc, &frame);
+    DrawThemeBackground(theme, hdc, part, state, &frame, NULL);
+
+    if (!IsRectEmpty(&lphc->buttonRect))
+    {
+        SetRect(&button, lphc->buttonRect.left, frame.top, frame.right, frame.bottom);
+        DrawThemeBackground(theme, hdc, CP_DROPDOWNBUTTONRIGHT, button_state, &button, NULL);
+    }
+
+    if (CB_GETTYPE(lphc) == CBS_DROPDOWNLIST)
+        CBPaintText(lphc, hdc);
+    else
+        InvalidateRect(lphc->hWndEdit, NULL, TRUE);
+
+    return 0;
+}
+
 static LRESULT COMBO_ThemedPaint(HTHEME theme, HEADCOMBO *lphc, HDC hdc)
 {
     int button_state;
     RECT frame;
+
+    if (COMBO_HasFrameParts(theme))
+        return COMBO_ThemedPaintFrame(theme, lphc, hdc);
 
     /* paint border */
     if (CB_GETTYPE(lphc) != CBS_SIMPLE)
@@ -1036,7 +1134,12 @@ static void CBRollUp( LPHEADCOMBO lphc, BOOL ok, BOOL bButton )
                ReleaseCapture();
            }
 
-	   if( CB_GETTYPE(lphc) == CBS_DROPDOWN )
+	   if (COMBO_HasFrameParts( GetWindowTheme( hWnd ) ))
+	   {
+	       GetClientRect( hWnd, &rect );
+	       bButton = TRUE;
+	   }
+	   else if( CB_GETTYPE(lphc) == CBS_DROPDOWN )
 	   {
 	       rect = lphc->buttonRect;
 	   }
@@ -1084,8 +1187,7 @@ BOOL COMBO_FlipListbox( LPHEADCOMBO lphc, BOOL ok, BOOL bRedrawButton )
  */
 static void CBRepaintButton( LPHEADCOMBO lphc )
    {
-  InvalidateRect(lphc->self, &lphc->buttonRect, TRUE);
-  UpdateWindow(lphc->self);
+  COMBO_RedrawButton(lphc);
 }
 
 /***********************************************************************
@@ -1107,6 +1209,7 @@ static void COMBO_SetFocus( LPHEADCOMBO lphc )
 
        CB_NOTIFY( lphc, CBN_SETFOCUS );
        lphc->wState |= CBF_FOCUSED;
+       if (COMBO_HasFrameParts( GetWindowTheme( lphc->self ) )) InvalidateRect( lphc->self, NULL, TRUE );
    }
 }
 
@@ -1126,6 +1229,7 @@ static void COMBO_KillFocus( LPHEADCOMBO lphc )
                SendMessageW(lphc->hWndLBox, LB_CARETOFF, 0, 0);
 
 	   lphc->wState &= ~CBF_FOCUSED;
+           if (COMBO_HasFrameParts( GetWindowTheme( hWnd ) )) InvalidateRect( hWnd, NULL, TRUE );
 
            /* redraw text */
 	   if( !(lphc->wState & CBF_EDIT) )
@@ -1634,7 +1738,7 @@ static void COMBO_MouseMove( LPHEADCOMBO lphc, WPARAM wParam, LPARAM lParam )
 static LRESULT COMBO_MouseLeave(LPHEADCOMBO lphc)
 {
     lphc->wState &= ~CBF_HOT;
-    RedrawWindow(lphc->self, &lphc->buttonRect, 0, RDW_INVALIDATE | RDW_UPDATENOW);
+    COMBO_RedrawButton(lphc);
     return 0;
 }
 
@@ -1878,17 +1982,19 @@ static LRESULT CALLBACK COMBO_WindowProc( HWND hwnd, UINT message, WPARAM wParam
         if (!IsRectEmpty(&lphc->buttonRect))
         {
             TRACKMOUSEEVENT event;
+            RECT hot;
             POINT pt;
 
             pt.x = (short)LOWORD(lParam);
             pt.y = (short)HIWORD(lParam);
 
-            if (PtInRect(&lphc->buttonRect, pt))
+            COMBO_GetHotRect(lphc, &hot);
+            if (PtInRect(&hot, pt))
             {
                 if (!(lphc->wState & CBF_HOT))
                 {
                     lphc->wState |= CBF_HOT;
-                    RedrawWindow(hwnd, &lphc->buttonRect, 0, RDW_INVALIDATE | RDW_UPDATENOW);
+                    COMBO_RedrawButton(lphc);
 
                     event.cbSize = sizeof(TRACKMOUSEEVENT);
                     event.dwFlags = TME_QUERY;
@@ -1903,7 +2009,7 @@ static LRESULT CALLBACK COMBO_WindowProc( HWND hwnd, UINT message, WPARAM wParam
             else if (lphc->wState & CBF_HOT)
             {
                 lphc->wState &= ~CBF_HOT;
-                RedrawWindow(hwnd, &lphc->buttonRect, 0, RDW_INVALIDATE | RDW_UPDATENOW);
+                COMBO_RedrawButton(lphc);
             }
         }
 
