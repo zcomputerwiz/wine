@@ -7202,6 +7202,15 @@ BOOL WINAPI NtUserSystemParametersInfo( UINT action, UINT val, void *ptr, UINT w
         HIGHCONTRASTW *high_contrast = ptr;
         if (high_contrast && high_contrast->cbSize == sizeof(HIGHCONTRASTW))
         {
+            UINT old = 0;
+
+            /* Windows keeps both values for good and switches the theme whatever the program passes here; the shell does that when it
+             * gets the message */
+            entry_HIGHCONTRAST.hdr.loaded = FALSE;
+            get_entry( &entry_HIGHCONTRAST, 0, &old );
+            winini |= SPIF_UPDATEINIFILE;
+            if ((old | high_contrast->dwFlags) & HCF_HIGHCONTRASTON) winini |= SPIF_SENDCHANGE;
+
             ret = set_entry( &entry_HIGHCONTRAST, high_contrast->dwFlags, NULL, winini );
             invalidate_high_contrast();
             if (ret && high_contrast->lpszDefaultScheme)

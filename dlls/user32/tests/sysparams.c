@@ -1958,7 +1958,8 @@ static void test_SPI_SETHIGHCONTRAST( void )           /*     67 */
     HIGHCONTRASTW old = { sizeof(old) }, info = { sizeof(info) };
     HIGHCONTRASTA infoA = { sizeof(infoA) };
     char buffer[MAX_PATH];
-    WCHAR scheme[MAX_PATH];
+    WCHAR scheme[MAX_PATH], value[MAX_PATH];
+    DWORD size = sizeof(value);
     BOOL ret;
 
     ret = SystemParametersInfoW( SPI_GETHIGHCONTRAST, 0, &old, 0 );
@@ -1993,7 +1994,7 @@ static void test_SPI_SETHIGHCONTRAST( void )           /*     67 */
     ok( info.dwFlags == (old.dwFlags ^ HCF_HOTKEYSOUND), "got flags %#lx, expected %#lx\n", info.dwFlags, old.dwFlags ^ HCF_HOTKEYSOUND );
     ok( info.lpszDefaultScheme && !lstrcmpW( info.lpszDefaultScheme, scheme ), "got scheme %s\n", debugstr_w(info.lpszDefaultScheme) );
 
-    /* only for this session */
+    /* kept for good without SPIF_UPDATEINIFILE too */
     info.dwFlags = old.dwFlags;
     info.lpszDefaultScheme = (WCHAR *)L"Test scheme";
     ret = SystemParametersInfoW( SPI_SETHIGHCONTRAST, sizeof(info), &info, 0 );
@@ -2003,6 +2004,9 @@ static void test_SPI_SETHIGHCONTRAST( void )           /*     67 */
     ok( ret, "got error %lu\n", GetLastError() );
     ok( info.dwFlags == old.dwFlags, "got flags %#lx, expected %#lx\n", info.dwFlags, old.dwFlags );
     ok( info.lpszDefaultScheme && !lstrcmpW( info.lpszDefaultScheme, L"Test scheme" ), "got scheme %s\n", debugstr_w(info.lpszDefaultScheme) );
+    value[0] = 0;
+    RegGetValueW( HKEY_CURRENT_USER, L"Control Panel\\Accessibility\\HighContrast", L"High Contrast Scheme", RRF_RT_REG_SZ, NULL, value, &size );
+    ok( !lstrcmpW( value, L"Test scheme" ), "got value %s\n", debugstr_w(value) );
 
     infoA.dwFlags = old.dwFlags;
     infoA.lpszDefaultScheme = buffer;
