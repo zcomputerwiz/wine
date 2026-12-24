@@ -82,7 +82,7 @@ namespace Windows.Security.Cryptography.Certificates
             [out, retval] IInspectable **value);
         [propget] HRESULT SerialNumber(
             [out] UINT32 *value_size,
-            [out, size_is(, *value_size)] BYTE **value);
+            [out, retval] [size_is(, *value_size)] BYTE **value);
         [overload("GetHashValue")] HRESULT GetHashValue(
             [out] UINT32 *value_size,
             [out, size_is(, *value_size)] BYTE **value);

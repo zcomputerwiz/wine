@@ -70,7 +70,7 @@ static void destroy_dead_proxies( struct session *session )
 {
     struct dead_proxy *dp, *next;
 
-    LIST_FOR_EACH_SAFE( dp, next, &session->dead_proxies, struct dead_proxy, entry )
+    LIST_FOR_EACH_ENTRY_SAFE( dp, next, &session->dead_proxies, struct dead_proxy, entry )
     {
         list_remove( &dp->entry );
         free( dp->host );
@@ -899,7 +899,7 @@ static BOOL is_proxy_dead_locked( struct session *session, const WCHAR *host, IN
 {
     struct dead_proxy *dp, *next;
 
-    LIST_FOR_EACH_SAFE( dp, next, &session->dead_proxies, struct dead_proxy, entry )
+    LIST_FOR_EACH_ENTRY_SAFE( dp, next, &session->dead_proxies, struct dead_proxy, entry )
     {
         if (now >= dp->dead_until)
         {
