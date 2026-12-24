@@ -434,7 +434,11 @@ static HRESULT changes_run( struct storage_call *call, PROPVARIANT *result )
             IStorageLibraryChange_Release( &impl->IStorageLibraryChange_iface );
         }
     }
-    else FIXME( "changes of the files are not tracked.\n" );
+    else
+    {
+        static LONG once;
+        if (!InterlockedExchange( &once, TRUE )) FIXME( "changes of the files are not tracked.\n" );
+    }
     if (SUCCEEDED(hr) && SUCCEEDED(hr = IVector_IInspectable_GetView( vector, &view )))
     {
         result->vt = VT_UNKNOWN;
@@ -565,8 +569,8 @@ DEFINE_IINSPECTABLE( reader2, IStorageLibraryChangeReader2, struct reader, IStor
 static HRESULT WINAPI reader2_GetLastChangeId( IStorageLibraryChangeReader2 *iface, UINT64 *value )
 {
     TRACE( "iface %p, value %p.\n", iface, value );
-    /* StorageLibraryLastChangeId.Unknown */
-    *value = 0;
+    /* StorageLibraryLastChangeId.Unknown, as measured on Windows */
+    *value = ~(UINT64)0;
     return S_OK;
 }
 
