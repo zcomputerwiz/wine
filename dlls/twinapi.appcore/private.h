@@ -219,7 +219,7 @@ extern HRESULT WINAPI static_factory_GetTrustLevel( IActivationFactory *iface, T
 struct simple_object
 {
     const void *lpVtbl;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;
     const GUID *iid;
     const WCHAR *class_name;
     void (*destroy)( struct simple_object *object );

@@ -36,6 +36,7 @@
 #define WIDL_using_Windows_UI_StartScreen
 #include "windows.ui.startscreen.h"
 
+#include "weakreference.h"
 #include "wine/test.h"
 
 static void *get_factory( const WCHAR *class_name, REFIID iid )
@@ -195,6 +196,71 @@ static void test_UserActivityChannel(void)
     IUserActivityChannelStatics_Release( statics );
 }
 
+static ULONG check_weak_reference( IActivationFactory *factory, void *instance, REFIID iid, BOOL final_release )
+{
+    IUnknown *object = instance, *identity, *actual, *requested = NULL;
+    IWeakReference *weak = NULL, *other;
+    IWeakReferenceSource *source;
+    IInspectable *resolved;
+    HRESULT hr;
+    ULONG ref;
+
+    if (factory)
+    {
+        source = (void *)0xdeadbeef;
+        hr = IActivationFactory_QueryInterface( factory, &IID_IWeakReferenceSource, (void **)&source );
+        ok( hr == E_NOINTERFACE && !source, "Factory QueryInterface returned %#lx, %p.\n", hr, source );
+        if (SUCCEEDED(hr) && source) IWeakReferenceSource_Release( source );
+    }
+
+    hr = IUnknown_QueryInterface( object, &IID_IWeakReferenceSource, (void **)&source );
+    ok( hr == S_OK, "QueryInterface returned %#lx.\n", hr );
+    if (FAILED(hr))
+        return IUnknown_Release( object );
+    hr = IUnknown_QueryInterface( object, &IID_IUnknown, (void **)&identity );
+    ok( hr == S_OK, "Object QueryInterface returned %#lx.\n", hr );
+    hr = IWeakReferenceSource_QueryInterface( source, &IID_IUnknown, (void **)&actual );
+    ok( hr == S_OK && actual == identity, "Source identity returned %#lx, %p, expected %p.\n", hr, actual, identity );
+    if (SUCCEEDED(hr)) IUnknown_Release( actual );
+
+    hr = IWeakReferenceSource_GetWeakReference( source, &weak );
+    ok( hr == S_OK && !!weak, "GetWeakReference returned %#lx, %p.\n", hr, weak );
+    if (FAILED(hr) || !weak)
+    {
+        IWeakReferenceSource_Release( source );
+        IUnknown_Release( identity );
+        return IUnknown_Release( object );
+    }
+    hr = IWeakReferenceSource_GetWeakReference( source, &other );
+    ok( hr == S_OK && other == weak, "GetWeakReference returned %#lx, %p, expected %p.\n", hr, other, weak );
+    if (SUCCEEDED(hr)) IWeakReference_Release( other );
+    IWeakReferenceSource_Release( source );
+
+    hr = IUnknown_QueryInterface( object, iid, (void **)&requested );
+    ok( hr == S_OK, "Requested interface QueryInterface returned %#lx.\n", hr );
+    hr = IWeakReference_Resolve( weak, iid, &resolved );
+    ok( hr == S_OK && resolved == (void *)requested, "Resolve returned %#lx, %p, expected %p.\n", hr, resolved, requested );
+    if (requested) IUnknown_Release( requested );
+    IUnknown_Release( identity );
+    ref = IUnknown_Release( object );
+    if (SUCCEEDED(hr) && resolved)
+    {
+        hr = IWeakReference_Resolve( weak, &IID_IUnknown, (IInspectable **)&actual );
+        ok( hr == S_OK && actual == identity, "Resolve identity returned %#lx, %p, expected %p.\n", hr, actual, identity );
+        if (SUCCEEDED(hr) && actual) IUnknown_Release( actual );
+        ref = IInspectable_Release( resolved );
+    }
+    if (final_release)
+    {
+        resolved = (IInspectable *)0xdeadbeef;
+        hr = IWeakReference_Resolve( weak, iid, &resolved );
+        ok( hr == S_OK && !resolved, "Resolve after destruction returned %#lx, %p.\n", hr, resolved );
+        if (SUCCEEDED(hr) && resolved && resolved != (void *)0xdeadbeef) IInspectable_Release( resolved );
+    }
+    IWeakReference_Release( weak );
+    return ref;
+}
+
 static void test_JumpList(void)
 {
     IVector_JumpListItem *items, *items2;
@@ -202,6 +268,7 @@ static void test_JumpList(void)
     IJumpListItemStatics *item_statics;
     IJumpListItem *item, *separator, *loaded;
     JumpListSystemGroupKind group;
+    IActivationFactory *factory;
     IJumpListStatics *statics;
     IAsyncAction *action;
     IJumpList *list;
@@ -275,7 +342,11 @@ static void test_JumpList(void)
     hr = IAsyncAction_GetResults( action );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     IAsyncAction_Release( action );
-    IJumpList_Release( list );
+    hr = IJumpListStatics_QueryInterface( statics, &IID_IActivationFactory, (void **)&factory );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) factory = NULL;
+    check_weak_reference( factory, list, &IID_IJumpList, TRUE );
+    if (factory) IActivationFactory_Release( factory );
 
     /* a list loaded again has the saved items, as new objects */
     hr = IJumpListStatics_LoadCurrentAsync( statics, &operation );
@@ -311,7 +382,11 @@ static void test_JumpList(void)
     IJumpList_Release( list );
 
     IJumpListItem_Release( separator );
-    IJumpListItem_Release( item );
+    hr = IJumpListItemStatics_QueryInterface( item_statics, &IID_IActivationFactory, (void **)&factory );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) factory = NULL;
+    check_weak_reference( factory, item, &IID_IJumpListItem, TRUE );
+    if (factory) IActivationFactory_Release( factory );
     IJumpListItemStatics_Release( item_statics );
     IJumpListStatics_Release( statics );
 }
@@ -344,7 +419,7 @@ static void test_UserActivityRequestManagerInterop(void)
 
     hr = IUnknown_QueryInterface( (IUnknown *)interop, &IID_IActivationFactory, (void **)&factory );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
-    if (SUCCEEDED(hr)) IActivationFactory_Release( factory );
+    if (FAILED(hr)) factory = NULL;
 
     get_for_window = (*(get_for_window_t **)interop)[6];
     hwnd = CreateWindowW( L"static", L"interop", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, NULL, NULL );
@@ -359,7 +434,8 @@ static void test_UserActivityRequestManagerInterop(void)
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     ok( manager2 == manager, "got %p and %p.\n", manager, manager2 );
     if (manager2) IUserActivityRequestManager_Release( manager2 );
-    if (manager) IUserActivityRequestManager_Release( manager );
+    if (manager) check_weak_reference( factory, manager, &IID_IUserActivityRequestManager, FALSE );
+    if (factory) IActivationFactory_Release( factory );
 
     manager = (void *)0xdeadbeef;
     hr = get_for_window( interop, (HWND)0x12345678, &IID_IUserActivityRequestManager, (void **)&manager );

@@ -30,7 +30,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
 struct request_manager
 {
     IUserActivityRequestManager IUserActivityRequestManager_iface;
-    LONG ref;
+    struct weak_reference_source weak_source;
     struct list entry;
     DWORD thread_id;
     LONG token;
@@ -63,6 +63,12 @@ static HRESULT WINAPI manager_QueryInterface( IUserActivityRequestManager *iface
         IUserActivityRequestManager_AddRef( (*out = &impl->IUserActivityRequestManager_iface) );
         return S_OK;
     }
+    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+    {
+        *out = &impl->weak_source.IWeakReferenceSource_iface;
+        IUserActivityRequestManager_AddRef( iface );
+        return S_OK;
+    }
     FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
     *out = NULL;
     return E_NOINTERFACE;
@@ -70,13 +76,13 @@ static HRESULT WINAPI manager_QueryInterface( IUserActivityRequestManager *iface
 
 static ULONG WINAPI manager_AddRef( IUserActivityRequestManager *iface )
 {
-    return InterlockedIncrement( &impl_from_IUserActivityRequestManager( iface )->ref );
+    return weak_reference_strong_add_ref( &impl_from_IUserActivityRequestManager( iface )->weak_source );
 }
 
 /* the managers live as long as the process: the list keeps a reference */
 static ULONG WINAPI manager_Release( IUserActivityRequestManager *iface )
 {
-    return InterlockedDecrement( &impl_from_IUserActivityRequestManager( iface )->ref );
+    return weak_reference_strong_release( &impl_from_IUserActivityRequestManager( iface )->weak_source );
 }
 
 static HRESULT WINAPI manager_GetIids( IUserActivityRequestManager *iface, ULONG *iid_count, IID **iids )
@@ -239,6 +245,7 @@ DEFINE_IINSPECTABLE( statics, IUserActivityRequestManagerStatics, struct factory
 static HRESULT manager_for_thread( DWORD thread_id, IUserActivityRequestManager **result )
 {
     struct request_manager *manager, *found = NULL;
+    HRESULT hr;
 
     EnterCriticalSection( &managers_cs );
     LIST_FOR_EACH_ENTRY( manager, &managers, struct request_manager, entry )
@@ -246,7 +253,13 @@ static HRESULT manager_for_thread( DWORD thread_id, IUserActivityRequestManager 
     if (!found && (found = calloc( 1, sizeof(*found) )))
     {
         found->IUserActivityRequestManager_iface.lpVtbl = &manager_vtbl;
-        found->ref = 1;   /* the list's */
+        if (FAILED(hr = weak_reference_source_init( &found->weak_source,
+                                                    (IUnknown *)&found->IUserActivityRequestManager_iface )))
+        {
+            free( found );
+            LeaveCriticalSection( &managers_cs );
+            return hr;
+        }
         found->thread_id = thread_id;
         list_add_tail( &managers, &found->entry );
     }

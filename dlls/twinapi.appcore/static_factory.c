@@ -143,19 +143,25 @@ HRESULT WINAPI simple_object_QueryInterface( IInspectable *iface, REFIID iid, vo
         IInspectable_AddRef( (*out = iface) );
         return S_OK;
     }
+    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+    {
+        *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
+        IInspectable_AddRef( iface );
+        return S_OK;
+    }
     *out = NULL;
     return E_NOINTERFACE;
 }
 
 ULONG WINAPI simple_object_AddRef( IInspectable *iface )
 {
-    return InterlockedIncrement( &((struct simple_object *)iface)->ref );
+    return weak_reference_strong_add_ref( &((struct simple_object *)iface)->weak_reference_source );
 }
 
 ULONG WINAPI simple_object_Release( IInspectable *iface )
 {
     struct simple_object *impl = (struct simple_object *)iface;
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_reference_source );
 
     if (!ref)
     {
@@ -194,10 +200,15 @@ HRESULT simple_object_create( SIZE_T size, const void *vtbl, const GUID *iid, co
                               void (*destroy)( struct simple_object * ), struct simple_object **out )
 {
     struct simple_object *impl;
+    HRESULT hr;
 
     if (!(impl = calloc( 1, size ))) return E_OUTOFMEMORY;
     impl->lpVtbl = vtbl;
-    impl->ref = 1;
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source, (IUnknown *)impl )))
+    {
+        free( impl );
+        return hr;
+    }
     impl->iid = iid;
     impl->class_name = class_name;
     impl->destroy = destroy;

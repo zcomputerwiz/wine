@@ -92,7 +92,7 @@ struct http_filter
     IHttpBaseProtocolFilter5 IHttpBaseProtocolFilter5_iface;
     IHttpFilter IHttpFilter_iface;
     IClosable IClosable_iface;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;
 
     LONG allow_auto_redirect;
     LONG allow_ui;
@@ -134,20 +134,22 @@ static HRESULT WINAPI filter_QueryInterface( IHttpBaseProtocolFilter *iface, REF
         *out = &impl->IHttpFilter_iface;
     else if (IsEqualGUID( iid, &IID_IClosable ))
         *out = &impl->IClosable_iface;
+    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+        *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
     else
     {
         FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
         *out = NULL;
         return E_NOINTERFACE;
     }
-    IInspectable_AddRef( (IInspectable *)*out );
+    IHttpBaseProtocolFilter_AddRef( iface );
     return S_OK;
 }
 
 static ULONG WINAPI filter_AddRef( IHttpBaseProtocolFilter *iface )
 {
     struct http_filter *impl = impl_from_IHttpBaseProtocolFilter( iface );
-    ULONG ref = InterlockedIncrement( &impl->ref );
+    ULONG ref = weak_reference_strong_add_ref( &impl->weak_reference_source );
     TRACE( "iface %p, ref %lu.\n", iface, ref );
     return ref;
 }
@@ -155,7 +157,7 @@ static ULONG WINAPI filter_AddRef( IHttpBaseProtocolFilter *iface )
 static ULONG WINAPI filter_Release( IHttpBaseProtocolFilter *iface )
 {
     struct http_filter *impl = impl_from_IHttpBaseProtocolFilter( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_reference_source );
 
     TRACE( "iface %p, ref %lu.\n", iface, ref );
 
@@ -517,7 +519,13 @@ static HRESULT filter_create( IInspectable **out )
     impl->IHttpBaseProtocolFilter5_iface.lpVtbl = &filter5_vtbl;
     impl->IHttpFilter_iface.lpVtbl = &http_filter_vtbl;
     impl->IClosable_iface.lpVtbl = &filter_closable_vtbl;
-    impl->ref = 1;
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source,
+                                                (IUnknown *)&impl->IHttpBaseProtocolFilter_iface )))
+    {
+        IInspectable_Release( (IInspectable *)cache );
+        free( impl );
+        return hr;
+    }
     impl->allow_auto_redirect = impl->allow_ui = impl->automatic_decompression = impl->use_proxy = TRUE;
     impl->max_connections = 6;
     impl->max_version = HttpVersion_Http20;

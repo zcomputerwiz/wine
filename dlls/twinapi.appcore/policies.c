@@ -44,7 +44,7 @@ static const struct policy policies[] =
 struct policy_data
 {
     INamedPolicyData INamedPolicyData_iface;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;
     const struct policy *policy;
     IUser *user;
 };
@@ -66,6 +66,12 @@ static HRESULT WINAPI data_QueryInterface( INamedPolicyData *iface, REFIID iid, 
         INamedPolicyData_AddRef( (*out = &impl->INamedPolicyData_iface) );
         return S_OK;
     }
+    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+    {
+        *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
+        INamedPolicyData_AddRef( iface );
+        return S_OK;
+    }
     FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
     *out = NULL;
     return E_NOINTERFACE;
@@ -73,13 +79,13 @@ static HRESULT WINAPI data_QueryInterface( INamedPolicyData *iface, REFIID iid, 
 
 static ULONG WINAPI data_AddRef( INamedPolicyData *iface )
 {
-    return InterlockedIncrement( &impl_from_INamedPolicyData( iface )->ref );
+    return weak_reference_strong_add_ref( &impl_from_INamedPolicyData( iface )->weak_reference_source );
 }
 
 static ULONG WINAPI data_Release( INamedPolicyData *iface )
 {
     struct policy_data *impl = impl_from_INamedPolicyData( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_reference_source );
 
     if (!ref)
     {
@@ -242,6 +248,7 @@ static HRESULT policy_data_create( HSTRING area, HSTRING name, IUser *user, INam
     const struct policy *policy = NULL;
     struct policy_data *impl;
     unsigned int i;
+    HRESULT hr;
 
     if (!result) return E_POINTER;
     *result = NULL;
@@ -254,7 +261,11 @@ static HRESULT policy_data_create( HSTRING area, HSTRING name, IUser *user, INam
     }
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
     impl->INamedPolicyData_iface.lpVtbl = &data_vtbl;
-    impl->ref = 1;
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source, (IUnknown *)&impl->INamedPolicyData_iface )))
+    {
+        free( impl );
+        return hr;
+    }
     impl->policy = policy;
     /* a user policy read for a user belongs to that user */
     if (policy->user_scope && (impl->user = user)) IUser_AddRef( user );

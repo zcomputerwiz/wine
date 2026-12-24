@@ -48,6 +48,7 @@
 #define WIDL_using_Windows_Security_Authorization_AppCapabilityAccess
 #include "windows.security.authorization.appcapabilityaccess.h"
 
+#include "weakreference.h"
 #include "wine/test.h"
 
 static IInspectable *activate( const WCHAR *class_name )
@@ -63,9 +64,88 @@ static IInspectable *activate( const WCHAR *class_name )
     return instance;
 }
 
+static IActivationFactory *get_activation_factory( const WCHAR *name )
+{
+    IActivationFactory *factory = NULL;
+    HSTRING str;
+    HRESULT hr;
+
+    WindowsCreateString( name, wcslen( name ), &str );
+    hr = RoGetActivationFactory( str, &IID_IActivationFactory, (void **)&factory );
+    WindowsDeleteString( str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    return factory;
+}
+
+static ULONG check_weak_reference( IActivationFactory *factory, void *instance, REFIID iid, BOOL final_release )
+{
+    IUnknown *object = instance, *identity, *actual, *requested = NULL;
+    IWeakReference *weak = NULL, *other;
+    IWeakReferenceSource *source;
+    IInspectable *resolved;
+    HRESULT hr;
+    ULONG ref;
+
+    if (factory)
+    {
+        source = (void *)0xdeadbeef;
+        hr = IActivationFactory_QueryInterface( factory, &IID_IWeakReferenceSource, (void **)&source );
+        ok( hr == E_NOINTERFACE && !source, "Factory QueryInterface returned %#lx, %p.\n", hr, source );
+        if (SUCCEEDED(hr) && source) IWeakReferenceSource_Release( source );
+    }
+
+    hr = IUnknown_QueryInterface( object, &IID_IWeakReferenceSource, (void **)&source );
+    ok( hr == S_OK, "QueryInterface returned %#lx.\n", hr );
+    if (FAILED(hr))
+        return IUnknown_Release( object );
+    hr = IUnknown_QueryInterface( object, &IID_IUnknown, (void **)&identity );
+    ok( hr == S_OK, "Object QueryInterface returned %#lx.\n", hr );
+    hr = IWeakReferenceSource_QueryInterface( source, &IID_IUnknown, (void **)&actual );
+    ok( hr == S_OK && actual == identity, "Source identity returned %#lx, %p, expected %p.\n", hr, actual, identity );
+    if (SUCCEEDED(hr)) IUnknown_Release( actual );
+
+    hr = IWeakReferenceSource_GetWeakReference( source, &weak );
+    ok( hr == S_OK && !!weak, "GetWeakReference returned %#lx, %p.\n", hr, weak );
+    if (FAILED(hr) || !weak)
+    {
+        IWeakReferenceSource_Release( source );
+        IUnknown_Release( identity );
+        return IUnknown_Release( object );
+    }
+    hr = IWeakReferenceSource_GetWeakReference( source, &other );
+    ok( hr == S_OK && other == weak, "GetWeakReference returned %#lx, %p, expected %p.\n", hr, other, weak );
+    if (SUCCEEDED(hr)) IWeakReference_Release( other );
+    IWeakReferenceSource_Release( source );
+
+    hr = IUnknown_QueryInterface( object, iid, (void **)&requested );
+    ok( hr == S_OK, "Requested interface QueryInterface returned %#lx.\n", hr );
+    hr = IWeakReference_Resolve( weak, iid, &resolved );
+    ok( hr == S_OK && resolved == (void *)requested, "Resolve returned %#lx, %p, expected %p.\n", hr, resolved, requested );
+    if (requested) IUnknown_Release( requested );
+    IUnknown_Release( identity );
+    ref = IUnknown_Release( object );
+    if (SUCCEEDED(hr) && resolved)
+    {
+        hr = IWeakReference_Resolve( weak, &IID_IUnknown, (IInspectable **)&actual );
+        ok( hr == S_OK && actual == identity, "Resolve identity returned %#lx, %p, expected %p.\n", hr, actual, identity );
+        if (SUCCEEDED(hr) && actual) IUnknown_Release( actual );
+        ref = IInspectable_Release( resolved );
+    }
+    if (final_release)
+    {
+        resolved = (IInspectable *)0xdeadbeef;
+        hr = IWeakReference_Resolve( weak, iid, &resolved );
+        ok( hr == S_OK && !resolved, "Resolve after destruction returned %#lx, %p.\n", hr, resolved );
+        if (SUCCEEDED(hr) && resolved && resolved != (void *)0xdeadbeef) IInspectable_Release( resolved );
+    }
+    IWeakReference_Release( weak );
+    return ref;
+}
+
 static void test_capabilities(void)
 {
     IKeyboardCapabilities *keyboard;
+    IActivationFactory *factory;
     IMouseCapabilities *mouse;
     ITouchCapabilities *touch;
     IInspectable *instance;
@@ -88,7 +168,9 @@ static void test_capabilities(void)
     ok( hr == S_OK && !wcscmp( WindowsGetStringRawBuffer( name, NULL ), L"Windows.Devices.Input.KeyboardCapabilities" ),
         "got hr %#lx.\n", hr );
     WindowsDeleteString( name );
-    IKeyboardCapabilities_Release( keyboard );
+    factory = get_activation_factory( L"Windows.Devices.Input.KeyboardCapabilities" );
+    check_weak_reference( factory, keyboard, &IID_IKeyboardCapabilities, TRUE );
+    if (factory) IActivationFactory_Release( factory );
 
     if (!(instance = activate( L"Windows.Devices.Input.MouseCapabilities" ))) return;
     hr = IInspectable_QueryInterface( instance, &IID_IMouseCapabilities, (void **)&mouse );
@@ -100,7 +182,9 @@ static void test_capabilities(void)
     ok( hr == S_OK && count == GetSystemMetrics( SM_CMOUSEBUTTONS ), "got hr %#lx, count %u.\n", hr, count );
     hr = IMouseCapabilities_get_SwapButtons( mouse, &value );
     ok( hr == S_OK && value == (GetSystemMetrics( SM_SWAPBUTTON ) != 0), "got hr %#lx, value %d.\n", hr, value );
-    IMouseCapabilities_Release( mouse );
+    factory = get_activation_factory( L"Windows.Devices.Input.MouseCapabilities" );
+    check_weak_reference( factory, mouse, &IID_IMouseCapabilities, TRUE );
+    if (factory) IActivationFactory_Release( factory );
 
     if (!(instance = activate( L"Windows.Devices.Input.TouchCapabilities" ))) return;
     hr = IInspectable_QueryInterface( instance, &IID_ITouchCapabilities, (void **)&touch );
@@ -110,11 +194,14 @@ static void test_capabilities(void)
     ok( hr == S_OK && count == GetSystemMetrics( SM_MAXIMUMTOUCHES ), "got hr %#lx, count %u.\n", hr, count );
     hr = ITouchCapabilities_get_TouchPresent( touch, &value );
     ok( hr == S_OK && (value == 0 || value == 1), "got hr %#lx, value %d.\n", hr, value );
-    ITouchCapabilities_Release( touch );
+    factory = get_activation_factory( L"Windows.Devices.Input.TouchCapabilities" );
+    check_weak_reference( factory, touch, &IID_ITouchCapabilities, TRUE );
+    if (factory) IActivationFactory_Release( factory );
 }
 
 static void test_DisplayRequest(void)
 {
+    IActivationFactory *factory;
     IDisplayRequest *request;
     IInspectable *instance;
     HRESULT hr;
@@ -144,7 +231,9 @@ static void test_DisplayRequest(void)
     /* a request that is still active when the object goes away is released with it */
     hr = IDisplayRequest_RequestActive( request );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
-    IDisplayRequest_Release( request );
+    factory = get_activation_factory( L"Windows.System.Display.DisplayRequest" );
+    check_weak_reference( factory, request, &IID_IDisplayRequest, TRUE );
+    if (factory) IActivationFactory_Release( factory );
 }
 
 static void test_PowerManager(void)
@@ -193,6 +282,7 @@ static void test_AppCapability(void)
 {
     IAsyncOperation_AppCapabilityAccessStatus *operation;
     IAppCapabilityStatics *statics = NULL;
+    IActivationFactory *factory;
     AppCapabilityAccessStatus status;
     IAppCapability2 *capability2;
     IAppCapability *capability;
@@ -242,7 +332,11 @@ static void test_AppCapability(void)
 
     hr = IAppCapability_add_AccessChanged( capability, NULL, (EventRegistrationToken *)&status );
     ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
-    IAppCapability_Release( capability );
+    hr = IAppCapabilityStatics_QueryInterface( statics, &IID_IActivationFactory, (void **)&factory );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) factory = NULL;
+    check_weak_reference( factory, capability, &IID_IAppCapability2, TRUE );
+    if (factory) IActivationFactory_Release( factory );
 
     /* a name that is no capability is allowed as well; an empty name and process id 0 are not accepted */
     WindowsDeleteString( name );
@@ -269,6 +363,7 @@ static void test_AppCapability(void)
 static void test_HttpClient(void)
 {
     IInspectable *instance, *operation = (void *)0xdeadbeef;
+    IActivationFactory *factory;
     IClosable *closable;
     IHttpClient *client;
     HSTRING name;
@@ -295,11 +390,14 @@ static void test_HttpClient(void)
     hr = IHttpClient_GetStringAsync( client, NULL, &operation );
     ok( hr == E_NOTIMPL && !operation, "got hr %#lx, operation %p.\n", hr, operation );
     IHttpClient_Release( client );
-    IInspectable_Release( instance );
+    factory = get_activation_factory( L"Windows.Web.Http.HttpClient" );
+    check_weak_reference( factory, instance, &IID_IClosable, TRUE );
+    if (factory) IActivationFactory_Release( factory );
 }
 
 static void test_HttpBaseProtocolFilter(void)
 {
+    IActivationFactory *factory;
     IHttpCacheControl *cache, *cache2;
     IHttpBaseProtocolFilter2 *filter2;
     IHttpBaseProtocolFilter3 *filter3;
@@ -394,7 +492,6 @@ static void test_HttpBaseProtocolFilter(void)
     hr = IHttpCacheControl_get_ReadBehavior( cache2, &read );
     ok( hr == S_OK && read == HttpCacheReadBehavior_MostRecent, "got hr %#lx, read %d.\n", hr, read );
     IHttpCacheControl_Release( cache2 );
-    IHttpCacheControl_Release( cache );
 
     /* the cookie manager is not implemented */
     object = NULL;
@@ -424,7 +521,10 @@ static void test_HttpBaseProtocolFilter(void)
     IHttpBaseProtocolFilter5_Release( filter5 );
 
     IHttpBaseProtocolFilter_Release( filter );
-    IInspectable_Release( instance );
+    factory = get_activation_factory( L"Windows.Web.Http.Filters.HttpBaseProtocolFilter" );
+    check_weak_reference( factory, instance, &IID_IHttpBaseProtocolFilter5, TRUE );
+    check_weak_reference( NULL, cache, &IID_IHttpCacheControl, TRUE );
+    if (factory) IActivationFactory_Release( factory );
 }
 
 START_TEST(capabilities)
