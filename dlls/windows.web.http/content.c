@@ -181,17 +181,6 @@ void http_transfer_close( struct http_transfer *tr )
     LeaveCriticalSection( &tr->cs );
 }
 
-BOOL http_transfer_is_closed( struct http_transfer *tr )
-{
-    BOOL closed;
-
-    if (!tr) return FALSE;
-    EnterCriticalSection( &tr->cs );
-    closed = tr->closed;
-    LeaveCriticalSection( &tr->cs );
-    return closed;
-}
-
 void http_transfer_set_body_info( struct http_transfer *tr, BOOL has_cl, UINT64 content_len )
 {
     if (!tr) return;
@@ -859,35 +848,21 @@ static HRESULT content_ensure_buffered( struct http_content *c, struct http_asyn
     BYTE *buf = NULL;
     UINT32 len = 0, cap = 0;
     enum content_kind kind;
-    struct http_transfer *tr = NULL;
-    IInputStream *src = NULL;
+    struct http_transfer *tr = NULL, *old_tr = NULL;
+    IInputStream *src = NULL, *old_stream = NULL;
     HRESULT hr = S_OK;
 
     EnterCriticalSection( &c->cs );
     if (c->closed) { LeaveCriticalSection( &c->cs ); return RO_E_CLOSED; }
+    if (FAILED(c->error)) { hr = c->error; LeaveCriticalSection( &c->cs ); return hr; }
+    if (c->buffered) { LeaveCriticalSection( &c->cs ); return S_OK; }
     kind = c->kind;
     if (kind == CONTENT_WINHTTP && c->transfer)
         http_transfer_addref( (tr = c->transfer) );
     LeaveCriticalSection( &c->cs );
 
-    /* Check tr->closed before c->buffered so an explicit Close() on the stream
-     * after buffering still fails subsequent reads with RO_E_CLOSED
-     * (measured on Windows 11 (26300)). */
-    if (tr && http_transfer_is_closed( tr ))
-    {
-        http_transfer_release( tr );
-        return RO_E_CLOSED;
-    }
-
-    EnterCriticalSection( &c->cs );
-    if (c->closed) { LeaveCriticalSection( &c->cs ); http_transfer_release( tr ); return RO_E_CLOSED; }
-    if (FAILED(c->error)) { hr = c->error; LeaveCriticalSection( &c->cs ); http_transfer_release( tr ); return hr; }
-    if (c->buffered) { LeaveCriticalSection( &c->cs ); http_transfer_release( tr ); return S_OK; }
-    LeaveCriticalSection( &c->cs );
-
     if (kind == CONTENT_STREAM)
     {
-        http_transfer_release( tr );
         EnterCriticalSection( &c->read_cs );
         EnterCriticalSection( &c->cs );
         if (c->closed) { LeaveCriticalSection( &c->cs ); LeaveCriticalSection( &c->read_cs ); return RO_E_CLOSED; }
@@ -925,12 +900,6 @@ static HRESULT content_ensure_buffered( struct http_content *c, struct http_asyn
         /* Wait for any concurrent reader (stream or content buffering) to finish
          * before reading or taking the buffered data. */
         EnterCriticalSection( &tr->read_cs );
-        if (http_transfer_is_closed( tr ))
-        {
-            LeaveCriticalSection( &tr->read_cs );
-            http_transfer_release( tr );
-            return RO_E_CLOSED;
-        }
         EnterCriticalSection( &c->cs );
         if (c->closed) { LeaveCriticalSection( &c->cs ); LeaveCriticalSection( &tr->read_cs ); http_transfer_release( tr ); return RO_E_CLOSED; }
         if (FAILED(c->error)) { hr = c->error; LeaveCriticalSection( &c->cs ); LeaveCriticalSection( &tr->read_cs ); http_transfer_release( tr ); return hr; }
@@ -978,21 +947,32 @@ static HRESULT content_ensure_buffered( struct http_content *c, struct http_asyn
         else if (c->closed) hr = RO_E_CLOSED;
         else if (!c->buffered)
         {
-            /* Keep c->transfer so a subsequent explicit Close() on the stream
-             * still closes the content. */
+            /* Buffering succeeded (measured on Windows 11 (26300)): close and
+             * drop the transfer and the cached winhttp stream so the old stream
+             * fails with RO_E_CLOSED, closing it no longer affects the content,
+             * and future ReadAsInputStreamAsync calls return fresh memory streams. */
             c->data = buf;
             c->len = len;
             c->buffered = TRUE;
             buf = NULL;
+            old_tr = c->transfer;
+            c->transfer = NULL;
+            old_stream = c->stream;
+            c->stream = NULL;
         }
         LeaveCriticalSection( &c->cs );
         LeaveCriticalSection( &tr->read_cs );
+        if (old_tr)
+        {
+            http_transfer_close( old_tr );
+            http_transfer_release( old_tr );
+        }
+        if (old_stream) IInputStream_Release( old_stream );
         http_transfer_release( tr );
         free( buf );
         return hr;
     }
 
-    http_transfer_release( tr );
     return S_OK;
 }
 
@@ -1192,28 +1172,27 @@ static HRESULT work_read_stream( struct http_async_op *op, void *p, IUnknown **o
     HRESULT hr = S_OK;
 
     EnterCriticalSection( &c->cs );
-    /* Measured on Windows 11 (26300): ReadAsInputStreamAsync returns the same
-     * stream object every time, including after Close() (the closed stream's
-     * ReadAsync then fails with RO_E_CLOSED). */
-    if (c->stream)
-    {
-        IInputStream_AddRef( (stream = c->stream) );
-        LeaveCriticalSection( &c->cs );
-        *obj = (IUnknown *)stream;
-        return S_OK;
-    }
+    /* Measured on Windows 11 (26300):
+     * - If the content is closed, ReadAsInputStreamAsync fails with RO_E_CLOSED.
+     * - If buffered, every call returns a NEW stream starting at the beginning.
+     * - If not buffered (CONTENT_WINHTTP), every call returns the same stream
+     *   object, including after an explicit Close() on that stream. */
     if (c->closed) hr = RO_E_CLOSED;
-    else if (FAILED(c->error)) hr = c->error;
     else if (c->buffered || c->kind == CONTENT_BYTES)
         hr = mem_input_stream_create( c->data, c->len, &stream );
     else if (c->kind == CONTENT_STREAM)
     {
-        if ((stream = c->src_stream)) IInputStream_AddRef( stream );
+        if (FAILED(c->error)) hr = c->error;
+        else if ((stream = c->src_stream)) IInputStream_AddRef( stream );
         else hr = mem_input_stream_create( NULL, 0, &stream );
     }
     else if (c->kind == CONTENT_WINHTTP)
     {
-        if (!c->transfer)
+        if (c->stream)
+            IInputStream_AddRef( (stream = c->stream) );
+        else if (FAILED(c->error))
+            hr = c->error;
+        else if (!c->transfer)
             hr = mem_input_stream_create( NULL, 0, &stream );
         else
         {
@@ -1232,11 +1211,10 @@ static HRESULT work_read_stream( struct http_async_op *op, void *p, IUnknown **o
                  * content, so there is no reference cycle. */
                 http_transfer_addref( (wis->transfer = c->transfer) );
                 stream = &wis->IInputStream_iface;
+                IInputStream_AddRef( (c->stream = stream) );
             }
         }
     }
-    if (SUCCEEDED(hr) && stream)
-        IInputStream_AddRef( (c->stream = stream) );
     LeaveCriticalSection( &c->cs );
     if (SUCCEEDED(hr)) *obj = (IUnknown *)stream;
     return hr;
@@ -1298,17 +1276,19 @@ static ULONG WINAPI hc_AddRef( IHttpContent *iface ) { return InterlockedIncreme
 static void hc_close_internal( struct http_content *c )
 {
     struct http_transfer *tr;
-    IInputStream *src;
+    IInputStream *src, *stream;
     EnterCriticalSection( &c->cs );
     c->closed = TRUE;
     tr = c->transfer; c->transfer = NULL;
     src = c->src_stream; c->src_stream = NULL;
+    stream = c->stream; c->stream = NULL;
     LeaveCriticalSection( &c->cs );
     if (tr)
     {
         http_transfer_close( tr );
         http_transfer_release( tr );
     }
+    if (stream) IInputStream_Release( stream );
     if (src) IInputStream_Release( src );
 }
 static ULONG WINAPI hc_Release( IHttpContent *iface )

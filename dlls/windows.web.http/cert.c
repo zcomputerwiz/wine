@@ -29,7 +29,10 @@ struct winrt_cert
     ICertificate ICertificate_iface;
     ICertificate2 ICertificate2_iface;
     LONG ref;
+    CRITICAL_SECTION cs;
     const CERT_CONTEXT *ctx;
+    BOOL has_friendly_name;
+    HSTRING friendly_name;
 };
 
 static inline struct winrt_cert *cert_from_ICertificate( ICertificate *iface )
@@ -72,7 +75,9 @@ static ULONG WINAPI cert_Release( ICertificate *iface )
 
     if (!ref)
     {
+        WindowsDeleteString( impl->friendly_name );
         if (impl->ctx) CertFreeCertificateContext( impl->ctx );
+        DeleteCriticalSection( &impl->cs );
         free( impl );
     }
     return ref;
@@ -295,24 +300,24 @@ static HRESULT WINAPI cert_get_EnhancedKeyUsages( ICertificate *iface, IVectorVi
     return E_NOTIMPL;
 }
 
-/* Measured on Windows 11 (26300): FriendlyName is "" at first. */
+/* Measured on Windows 11 (26300): FriendlyName is "" at first. Stored in this
+ * object rather than as a CERT_CONTEXT property because
+ * CertDuplicateCertificateContext shares the underlying context property store. */
 static HRESULT WINAPI cert_put_FriendlyName( ICertificate *iface, HSTRING value )
 {
     struct winrt_cert *impl = cert_from_ICertificate( iface );
-    const WCHAR *raw;
-    UINT32 len = 0;
-    CRYPT_DATA_BLOB blob;
+    HSTRING copy = NULL, old;
+    HRESULT hr;
 
-    if (!impl->ctx) return E_UNEXPECTED;
-    raw = WindowsGetStringRawBuffer( value, &len );
-    if (!len)
-        return CertSetCertificateContextProperty( impl->ctx, CERT_FRIENDLY_NAME_PROP_ID, 0, NULL )
-            ? S_OK : HRESULT_FROM_WIN32( GetLastError() );
-
-    blob.cbData = (len + 1) * sizeof(WCHAR);
-    blob.pbData = (BYTE *)raw;
-    return CertSetCertificateContextProperty( impl->ctx, CERT_FRIENDLY_NAME_PROP_ID, 0, &blob )
-        ? S_OK : HRESULT_FROM_WIN32( GetLastError() );
+    if (value && FAILED(hr = WindowsDuplicateString( value, &copy )))
+        return hr;
+    EnterCriticalSection( &impl->cs );
+    old = impl->friendly_name;
+    impl->friendly_name = copy;
+    impl->has_friendly_name = TRUE;
+    LeaveCriticalSection( &impl->cs );
+    WindowsDeleteString( old );
+    return S_OK;
 }
 
 static HRESULT WINAPI cert_get_FriendlyName( ICertificate *iface, HSTRING *value )
@@ -325,8 +330,18 @@ static HRESULT WINAPI cert_get_FriendlyName( ICertificate *iface, HSTRING *value
 
     if (!value) return E_POINTER;
     *value = NULL;
-    if (!impl->ctx) return E_UNEXPECTED;
+    EnterCriticalSection( &impl->cs );
+    if (impl->has_friendly_name)
+    {
+        hr = impl->friendly_name
+            ? WindowsDuplicateString( impl->friendly_name, value )
+            : WindowsCreateString( L"", 0, value );
+        LeaveCriticalSection( &impl->cs );
+        return hr;
+    }
+    LeaveCriticalSection( &impl->cs );
 
+    if (!impl->ctx) return E_UNEXPECTED;
     if (!CertGetCertificateContextProperty( impl->ctx, CERT_FRIENDLY_NAME_PROP_ID, NULL, &size ) || !size)
         return WindowsCreateString( L"", 0, value );
     if (!(buf = malloc( size + sizeof(WCHAR) ))) return E_OUTOFMEMORY;
@@ -400,7 +415,7 @@ static HRESULT WINAPI cert2_get_KeyAlgorithmName( ICertificate2 *iface, HSTRING 
     if (oid && !strcmp( oid, szOID_RSA_RSA ))
         return create_hstring_literal( L"RSA", value );
     if (oid && !strcmp( oid, szOID_ECC_PUBLIC_KEY ))
-        return create_hstring_literal( L"EC", value );
+        return create_hstring_literal( L"ECC", value );
     FIXME( "ICertificate2.get_KeyAlgorithmName: unmapped OID %s.\n", debugstr_a( oid ) );
     return E_NOTIMPL;
 }
@@ -425,6 +440,8 @@ static HRESULT WINAPI cert2_get_SignatureAlgorithmName( ICertificate2 *iface, HS
         if (!strcmp( oid, szOID_ECDSA_SHA384 ))  return create_hstring_literal( L"sha384ECDSA", value );
         if (!strcmp( oid, szOID_ECDSA_SHA512 ))  return create_hstring_literal( L"sha512ECDSA", value );
     }
+    /* Note: RSA-PSS (RSASSA-PSS) is not mapped because PKCS_RSA_SSA_PSS_PARAMETERS
+     * / CRYPT_RSA_SSA_PSS_PARAMETERS is not present in Wine's wincrypt.h/crypt32. */
     FIXME( "ICertificate2.get_SignatureAlgorithmName: unmapped OID %s.\n", debugstr_a( oid ) );
     return E_NOTIMPL;
 }
@@ -451,6 +468,8 @@ static HRESULT WINAPI cert2_get_SignatureHashAlgorithmName( ICertificate2 *iface
         if (!strcmp( oid, szOID_RSA_MD5RSA ))
             return create_hstring_literal( L"MD5", value );
     }
+    /* Note: RSA-PSS (RSASSA-PSS) is not mapped because PKCS_RSA_SSA_PSS_PARAMETERS
+     * / CRYPT_RSA_SSA_PSS_PARAMETERS is not present in Wine's wincrypt.h/crypt32. */
     FIXME( "ICertificate2.get_SignatureHashAlgorithmName: unmapped OID %s.\n", debugstr_a( oid ) );
     return E_NOTIMPL;
 }
@@ -496,6 +515,7 @@ HRESULT winrt_cert_create( const CERT_CONTEXT *ctx, ICertificate **out )
     impl->ICertificate2_iface.lpVtbl = &cert2_vtbl;
     impl->ref = 1;
     impl->ctx = dup;
+    InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
     *out = &impl->ICertificate_iface;
     return S_OK;
 }

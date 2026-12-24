@@ -1898,10 +1898,11 @@ static void test_client_network(void)
         }
 
         /* C1 (measured on Windows 11 (26300)):
-         * - ReadAsInputStreamAsync returns the SAME stream object every time,
-         *   including after explicit Close() on the stream.
-         * - After explicit Close() on the stream, ReadAsBufferAsync (each time),
-         *   ReadAsStringAsync, and stream ReadAsync all fail with RO_E_CLOSED. */
+         * - Not buffered: ReadAsInputStreamAsync returns the SAME stream object
+         *   every time, including after explicit Close() on the stream.
+         * - After explicit Close() on the stream (while not buffered),
+         *   ReadAsBufferAsync (each time), ReadAsStringAsync, and stream
+         *   ReadAsync all fail with RO_E_CLOSED. */
         {
             IClosable *scl = NULL;
             hr = IHttpClient_GetWithOptionAsync( client, uri, HttpCompletionOption_ResponseHeadersRead, &op );
@@ -1963,6 +1964,164 @@ static void test_client_network(void)
             hr = IAsyncOperationWithProgress_HSTRING_UINT64_GetResults( rsop, &out );
             ok( hr == RO_E_CLOSED && !out, "Windows 11 (26300): expected RO_E_CLOSED, got %#lx.\n", hr );
             IAsyncOperationWithProgress_HSTRING_UINT64_Release( rsop );
+
+            IHttpContent_Release( content );
+            IHttpResponseMessage_Release( resp );
+            IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
+        }
+
+        /* C1 (measured on Windows 11 (26300)):
+         * - Stream first (unread), then ReadAsBufferAsync: buffer gets all 5
+         *   bytes, old stream then fails with RO_E_CLOSED, ReadAsInputStreamAsync
+         *   gives a NEW object, and closing the old stream leaves content readable. */
+        {
+            IClosable *scl = NULL;
+            hr = IHttpClient_GetWithOptionAsync( client, uri, HttpCompletionOption_ResponseHeadersRead, &op );
+            ok( hr == S_OK && wait_op( op, 5000 ) == Completed, "stream-then-buffer headers failed.\n" );
+            IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op, &resp );
+            IHttpResponseMessage_get_Content( resp, &content );
+
+            hr = IHttpContent_ReadAsInputStreamAsync( content, &isop );
+            ok( hr == S_OK && wait_op( isop, 5000 ) == Completed, "stream 1 failed.\n" );
+            IAsyncOperationWithProgress_IInputStream_UINT64_GetResults( isop, &strm );
+            IAsyncOperationWithProgress_IInputStream_UINT64_Release( isop );
+
+            hr = IHttpContent_ReadAsBufferAsync( content, &bop );
+            ok( hr == S_OK && wait_op( bop, 5000 ) == Completed, "buffer failed.\n" );
+            IAsyncOperationWithProgress_IBuffer_UINT64_GetResults( bop, &rbuf );
+            blen = 0; IBuffer_get_Length( rbuf, &blen ); IBuffer_Release( rbuf );
+            ok( blen == 5, "Windows 11 (26300): expected 5, got %u.\n", blen );
+            IAsyncOperationWithProgress_IBuffer_UINT64_Release( bop );
+
+            IBufferFactory_Create( bfac, 64, &wbuf );
+            hr = IInputStream_ReadAsync( strm, wbuf, 64, InputStreamOptions_None, &rop );
+            ok( hr == S_OK && wait_op( rop, 5000 ) == Error, "old stream after buffer should fail.\n" );
+            rbuf = NULL;
+            hr = IAsyncOperationWithProgress_IBuffer_UINT32_GetResults( rop, &rbuf );
+            ok( hr == RO_E_CLOSED && !rbuf, "Windows 11 (26300): expected RO_E_CLOSED, got %#lx.\n", hr );
+            IAsyncOperationWithProgress_IBuffer_UINT32_Release( rop );
+            IBuffer_Release( wbuf );
+
+            IInputStream_QueryInterface( strm, &IID_IClosable, (void **)&scl );
+            IClosable_Close( scl );
+            IClosable_Release( scl );
+
+            hr = IHttpContent_ReadAsInputStreamAsync( content, &isop );
+            ok( hr == S_OK && wait_op( isop, 5000 ) == Completed, "new stream after buffer failed.\n" );
+            IAsyncOperationWithProgress_IInputStream_UINT64_GetResults( isop, &strm2 );
+            IAsyncOperationWithProgress_IInputStream_UINT64_Release( isop );
+            ok( strm != strm2, "Windows 11 (26300): expected new stream after buffer (%p vs %p).\n", strm, strm2 );
+
+            IBufferFactory_Create( bfac, 64, &wbuf );
+            hr = IInputStream_ReadAsync( strm2, wbuf, 64, InputStreamOptions_None, &rop );
+            ok( hr == S_OK && wait_op( rop, 5000 ) == Completed, "new stream read failed.\n" );
+            IAsyncOperationWithProgress_IBuffer_UINT32_GetResults( rop, &rbuf );
+            blen = 0; IBuffer_get_Length( rbuf, &blen ); IBuffer_Release( rbuf );
+            ok( blen == 5, "Windows 11 (26300): expected 5, got %u.\n", blen );
+            IAsyncOperationWithProgress_IBuffer_UINT32_Release( rop );
+            IBuffer_Release( wbuf );
+            IInputStream_Release( strm2 );
+            IInputStream_Release( strm );
+
+            hr = IHttpContent_ReadAsBufferAsync( content, &bop );
+            ok( hr == S_OK && wait_op( bop, 5000 ) == Completed, "buffer after closing old stream failed.\n" );
+            IAsyncOperationWithProgress_IBuffer_UINT64_GetResults( bop, &rbuf );
+            blen = 0; IBuffer_get_Length( rbuf, &blen ); IBuffer_Release( rbuf );
+            ok( blen == 5, "Windows 11 (26300): expected 5, got %u.\n", blen );
+            IAsyncOperationWithProgress_IBuffer_UINT64_Release( bop );
+
+            IHttpContent_Release( content );
+            IHttpResponseMessage_Release( resp );
+            IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
+        }
+
+        /* C1 (measured on Windows 11 (26300)):
+         * - Buffered first: every ReadAsInputStreamAsync returns a NEW stream
+         *   starting at the beginning; closing one does not close the content.
+         * - Content closed (whether a stream was requested earlier or not):
+         *   ReadAsInputStreamAsync fails with RO_E_CLOSED. */
+        {
+            IClosable *scl = NULL, *ccl = NULL;
+            hr = IHttpClient_GetWithOptionAsync( client, uri, HttpCompletionOption_ResponseContentRead, &op );
+            ok( hr == S_OK && wait_op( op, 5000 ) == Completed, "buffered GET failed.\n" );
+            IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op, &resp );
+            IHttpResponseMessage_get_Content( resp, &content );
+
+            hr = IHttpContent_ReadAsInputStreamAsync( content, &isop );
+            ok( hr == S_OK && wait_op( isop, 5000 ) == Completed, "buffered stream 1 failed.\n" );
+            IAsyncOperationWithProgress_IInputStream_UINT64_GetResults( isop, &strm );
+            IAsyncOperationWithProgress_IInputStream_UINT64_Release( isop );
+            IBufferFactory_Create( bfac, 64, &wbuf );
+            hr = IInputStream_ReadAsync( strm, wbuf, 64, InputStreamOptions_None, &rop );
+            ok( hr == S_OK && wait_op( rop, 5000 ) == Completed, "buffered stream 1 read failed.\n" );
+            IAsyncOperationWithProgress_IBuffer_UINT32_GetResults( rop, &rbuf );
+            blen = 0; IBuffer_get_Length( rbuf, &blen ); IBuffer_Release( rbuf );
+            ok( blen == 5, "Windows 11 (26300): expected 5, got %u.\n", blen );
+            IAsyncOperationWithProgress_IBuffer_UINT32_Release( rop );
+            IBuffer_Release( wbuf );
+
+            IInputStream_QueryInterface( strm, &IID_IClosable, (void **)&scl );
+            IClosable_Close( scl );
+            IClosable_Release( scl );
+
+            hr = IHttpContent_ReadAsInputStreamAsync( content, &isop );
+            ok( hr == S_OK && wait_op( isop, 5000 ) == Completed, "buffered stream 2 failed.\n" );
+            IAsyncOperationWithProgress_IInputStream_UINT64_GetResults( isop, &strm2 );
+            IAsyncOperationWithProgress_IInputStream_UINT64_Release( isop );
+            ok( strm != strm2, "Windows 11 (26300): expected new buffered stream (%p vs %p).\n", strm, strm2 );
+            IBufferFactory_Create( bfac, 64, &wbuf );
+            hr = IInputStream_ReadAsync( strm2, wbuf, 64, InputStreamOptions_None, &rop );
+            ok( hr == S_OK && wait_op( rop, 5000 ) == Completed, "buffered stream 2 read failed.\n" );
+            IAsyncOperationWithProgress_IBuffer_UINT32_GetResults( rop, &rbuf );
+            blen = 0; IBuffer_get_Length( rbuf, &blen ); IBuffer_Release( rbuf );
+            ok( blen == 5, "Windows 11 (26300): expected 5, got %u.\n", blen );
+            IAsyncOperationWithProgress_IBuffer_UINT32_Release( rop );
+            IBuffer_Release( wbuf );
+            IInputStream_Release( strm2 );
+            IInputStream_Release( strm );
+
+            IHttpContent_QueryInterface( content, &IID_IClosable, (void **)&ccl );
+            IClosable_Close( ccl );
+            IClosable_Release( ccl );
+
+            hr = IHttpContent_ReadAsInputStreamAsync( content, &isop );
+            ok( hr == S_OK && wait_op( isop, 5000 ) == Error, "stream after content Close should fail.\n" );
+            strm2 = NULL;
+            hr = IAsyncOperationWithProgress_IInputStream_UINT64_GetResults( isop, &strm2 );
+            ok( hr == RO_E_CLOSED && !strm2, "Windows 11 (26300): expected RO_E_CLOSED, got %#lx.\n", hr );
+            IAsyncOperationWithProgress_IInputStream_UINT64_Release( isop );
+
+            IHttpContent_Release( content );
+            IHttpResponseMessage_Release( resp );
+            IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
+        }
+
+        /* C1 (measured on Windows 11 (26300)):
+         * - Unbuffered content closed after stream was obtained:
+         *   ReadAsInputStreamAsync fails with RO_E_CLOSED. */
+        {
+            IClosable *ccl = NULL;
+            hr = IHttpClient_GetWithOptionAsync( client, uri, HttpCompletionOption_ResponseHeadersRead, &op );
+            ok( hr == S_OK && wait_op( op, 5000 ) == Completed, "unbuf-close headers failed.\n" );
+            IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op, &resp );
+            IHttpResponseMessage_get_Content( resp, &content );
+
+            hr = IHttpContent_ReadAsInputStreamAsync( content, &isop );
+            ok( hr == S_OK && wait_op( isop, 5000 ) == Completed, "unbuf-close stream 1 failed.\n" );
+            IAsyncOperationWithProgress_IInputStream_UINT64_GetResults( isop, &strm );
+            IAsyncOperationWithProgress_IInputStream_UINT64_Release( isop );
+            IInputStream_Release( strm );
+
+            IHttpContent_QueryInterface( content, &IID_IClosable, (void **)&ccl );
+            IClosable_Close( ccl );
+            IClosable_Release( ccl );
+
+            hr = IHttpContent_ReadAsInputStreamAsync( content, &isop );
+            ok( hr == S_OK && wait_op( isop, 5000 ) == Error, "stream after unbuf content Close should fail.\n" );
+            strm2 = NULL;
+            hr = IAsyncOperationWithProgress_IInputStream_UINT64_GetResults( isop, &strm2 );
+            ok( hr == RO_E_CLOSED && !strm2, "Windows 11 (26300): expected RO_E_CLOSED, got %#lx.\n", hr );
+            IAsyncOperationWithProgress_IInputStream_UINT64_Release( isop );
 
             IHttpContent_Release( content );
             IHttpResponseMessage_Release( resp );
