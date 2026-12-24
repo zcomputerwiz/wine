@@ -1212,8 +1212,18 @@ static void taskdialog_draw_expando_control(struct taskdialog_info *dialog_info,
     taskdialog_du_to_px(dialog_info, &icon_width, &icon_height);
     rect.right = icon_width;
     rect.bottom = icon_height;
-    style |= dialog_info->expanded ? DFCS_SCROLLUP : DFCS_SCROLLDOWN;
-    DrawFrameControl(hdc, &rect, DFC_SCROLL, style);
+    if (dialog_info->theme && IsThemePartDefined(dialog_info->theme, TDLG_EXPANDOBUTTON, 0))
+    {
+        int state = dis->itemState & ODS_SELECTED ? TDLGEBS_PRESSED : TDLGEBS_NORMAL;
+
+        if (dialog_info->expanded) state += TDLGEBS_EXPANDEDNORMAL - TDLGEBS_NORMAL;
+        DrawThemeBackground(dialog_info->theme, hdc, TDLG_EXPANDOBUTTON, state, &rect, NULL);
+    }
+    else
+    {
+        style |= dialog_info->expanded ? DFCS_SCROLLUP : DFCS_SCROLLDOWN;
+        DrawFrameControl(hdc, &rect, DFC_SCROLL, style);
+    }
 
     GetCharWidthW(hdc, '0', '0', &text_offset);
     text_offset /= 2;
