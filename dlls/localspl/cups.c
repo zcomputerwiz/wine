@@ -26,11 +26,19 @@
 
 #include <stdarg.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <pthread.h>
 #include <signal.h>
+#ifdef HAVE_SYS_PRCTL_H
+#include <sys/prctl.h>
+#endif
+#ifdef HAVE_SYS_SYSCALL_H
+#include <sys/syscall.h>
+#endif
 #include <sys/wait.h>
 #ifdef HAVE_CUPS_CUPS_H
 #include <cups/cups.h>
@@ -110,6 +118,53 @@ typedef struct _doc_t
     };
 } doc_t;
 
+/* WineExplorer BXSRV-40: an elevated program has the system group beside its user's own groups (wex-sysrun). A port's target is often
+ * the user's choice, so it is opened, or its command started, with the user's rights only. */
+
+/* the forked child gives up every group that is not the user's, for good */
+static BOOL drop_system_group(void)
+{
+#ifdef __linux__
+    gid_t gid = getgid();
+
+    return !setresgid(gid, gid, gid);
+#else
+    return TRUE;
+#endif
+}
+
+/* open() with the user's rights. Only for this thread (the system call, not glibc's function for the whole process), and without a signal
+ * in between: a change of the ids can make the process dumpable. If the group does not come back, the thread goes on without it */
+static int open_with_users_rights(const char *name, int flags, mode_t mode)
+{
+#if defined(__linux__) && defined(HAVE_SYS_PRCTL_H) && defined(SYS_setresgid)
+    gid_t gid, egid, sgid;
+    sigset_t all, old;
+    int fd = -1, err;
+
+    if (getresgid(&gid, &egid, &sgid)) return -1;
+    if (egid != gid)
+    {
+        sigfillset(&all);
+        pthread_sigmask(SIG_BLOCK, &all, &old);
+        if (!syscall(SYS_setresgid, -1, gid, -1))
+        {
+            prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+            fd = open(name, flags, mode);
+            err = errno;
+            if (syscall(SYS_setresgid, -1, egid, -1)) ERR("cannot take the system group again: %s\n", strerror(errno));
+            prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+            errno = err;
+        }
+        err = errno;
+        pthread_sigmask(SIG_SETMASK, &old, NULL);
+        errno = err;
+        return fd;
+    }
+#endif
+    return open(name, flags, mode);
+}
+
 static BOOL pipe_write_doc(doc_t *doc, const BYTE *buf, unsigned int size)
 {
     return write(doc->pipe.fd, buf, size) == size;
@@ -170,7 +225,7 @@ static BOOL pipe_start_doc(doc_t *doc, const WCHAR *cmd)
         /* reset signals that we previously set to SIG_IGN */
         signal(SIGPIPE, SIG_DFL);
 
-        execl("/bin/sh", "/bin/sh", "-c", cmdA, NULL);
+        if (drop_system_group()) execl("/bin/sh", "/bin/sh", "-c", cmdA, NULL);
         _exit(1);
     }
     close(fds[0]);
@@ -209,7 +264,7 @@ static BOOL unixname_start_doc(doc_t *doc, const WCHAR *output)
     outputA = malloc(len * 3 + 1);
     ntdll_wcstoumbs(output, len + 1, outputA, len * 3 + 1, FALSE);
 
-    doc->unixname.fd = open(outputA, O_CREAT | O_TRUNC | O_WRONLY, 0666);
+    doc->unixname.fd = open_with_users_rights(outputA, O_CREAT | O_TRUNC | O_WRONLY, 0666);
     free(outputA);
 
     return doc->unixname.fd != -1;
