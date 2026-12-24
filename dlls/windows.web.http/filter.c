@@ -1455,12 +1455,16 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
                       (!drop_body && body_len) ? body_len : 0, (!drop_body && body_len > 0), 0, 0, FALSE );
         {
             UINT32 send_len = drop_body ? 0 : body_len;
+            BOOL proxy_refused = FALSE;
+            DWORD pr_sz = sizeof(proxy_refused);
             if (!WinHttpSendRequest( hreq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                                      WINHTTP_NO_REQUEST_DATA, 0, send_len, 0 ))
             {
                 hr = http_hr_from_win32( GetLastError() );
                 goto hop_fail;
             }
+            if (WinHttpQueryOption( hreq, WINHTTP_OPTION_WINE_PROXY_REFUSED, &proxy_refused, &pr_sz ) && proxy_refused)
+                send_len = 0;
             if (send_len && body_data)
             {
                 UINT32 sent = 0;

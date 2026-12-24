@@ -221,6 +221,12 @@ static DWORD chunked_fill_buffer( struct data_stream *stream, struct request *re
             case CHUNKED_STREAM_STATE_DISCARD_EOL_AFTER_SIZE:
             case CHUNKED_STREAM_STATE_READING_CHUNK_SIZE:
             case CHUNKED_STREAM_STATE_DISCARD_EOL_AFTER_DATA:
+                if (!request->netconn)
+                {
+                    chunked_stream->state = CHUNKED_STREAM_STATE_ERROR;
+                    chunked_stream->error = ret = ERROR_WINHTTP_INCORRECT_HANDLE_STATE;
+                    break;
+                }
                 chunked_stream->buf.pos = 0;
                 ret = netconn_recv( request->netconn, chunked_stream->buf.buf, sizeof(chunked_stream->buf.buf), 0,
                                     &read_bytes );
@@ -297,6 +303,13 @@ static DWORD chunked_fill_buffer( struct data_stream *stream, struct request *re
             }
             else
             {
+                if (!request->netconn)
+                {
+                    chunked_stream->state = CHUNKED_STREAM_STATE_ERROR;
+                    chunked_stream->error = ret = ERROR_WINHTTP_INCORRECT_HANDLE_STATE;
+                    continue_read = FALSE;
+                    break;
+                }
                 ret = netconn_recv( request->netconn, buf->buf + offset, read_bytes, 0, (int *)&read_bytes );
                 if (ret != ERROR_SUCCESS)
                 {
@@ -1931,6 +1944,17 @@ static DWORD secure_proxy_connect( struct request *request )
 
     TRACE( "CONNECT status %lu\n", status );
 
+    if (status >= 100 && status < 200)
+    {
+        clear_response_headers( request );
+        free( request->raw_headers );
+        request->raw_headers = NULL;
+        free( request->status_text );
+        request->status_text = NULL;
+        request->reply_len = 0;
+        return ERROR_WINHTTP_INVALID_SERVER_RESPONSE;
+    }
+
     if (status >= 200 && status < 300)
     {
         clear_response_headers( request );
@@ -1944,7 +1968,11 @@ static DWORD secure_proxy_connect( struct request *request )
 
     /* Measured on Windows 11 (26300): every non-2xx CONNECT answer (407, 502, ...)
      * is exposed to the caller via WinHttpReceiveResponse/WinHttpQueryHeaders,
-     * without starting TLS or sending any origin request data in the clear. */
+     * without starting TLS or sending any origin request data in the clear.
+     * Known gap (S5): NTLM/Negotiate with CONNECT cannot complete because the
+     * connection is closed after a 407 reply. */
+    CertFreeCertificateContext( request->server_cert );
+    request->server_cert = NULL;
     request->proxy_connect_reply = TRUE;
     request->proxy_refused = TRUE;
     request->content_length = 0;
@@ -2122,7 +2150,6 @@ static DWORD open_connection( struct request *request )
     struct proxy_candidate *cands = NULL;
     unsigned int cand_count = 0, i;
     struct connect *connect = request->connect;
-    struct session *session = connect->session;
     INTERNET_PORT host_port = connect->hostport ? connect->hostport : (is_secure ? 443 : 80);
     DWORD ret = ERROR_WINHTTP_CANNOT_CONNECT;
 
@@ -2281,7 +2308,7 @@ static DWORD open_connection( struct request *request )
                 release_host( host );
                 if (is_proxy && cand_count > 1 && ret != ERROR_OUTOFMEMORY)
                 {
-                    mark_proxy_dead( session, target_host, port );
+                    mark_proxy_dead( target_host, port );
                     continue;
                 }
                 break;
@@ -2320,11 +2347,13 @@ static DWORD open_connection( struct request *request )
                 /* Failover only on connect failure, never after sending a request. */
                 if (is_proxy && cand_count > 1 && ret != ERROR_OUTOFMEMORY)
                 {
-                    mark_proxy_dead( session, target_host, port );
+                    mark_proxy_dead( target_host, port );
                     continue;
                 }
                 break;
             }
+            CertFreeCertificateContext( request->server_cert );
+            request->server_cert = NULL;
             netconn_set_timeout( netconn, TRUE, request->send_timeout );
             netconn_set_timeout( netconn, FALSE, get_receive_response_timeout( request ));
 
@@ -2371,6 +2400,8 @@ static DWORD open_connection( struct request *request )
         {
             TRACE("using connection %p\n", netconn);
 
+            CertFreeCertificateContext( request->server_cert );
+            request->server_cert = NULL;
             netconn_set_timeout( netconn, TRUE, request->send_timeout );
             netconn_set_timeout( netconn, FALSE, get_receive_response_timeout( request ));
             request->netconn = netconn;
@@ -2593,8 +2624,15 @@ static char *build_wire_path( struct request *request, DWORD *ret_len )
     return ret;
 }
 
+static BOOL is_proxy_only_header( const WCHAR *field )
+{
+    return !wcsicmp( field, L"Proxy-Authorization" ) ||
+           !wcsicmp( field, L"Proxy-Connection" );
+}
+
 static char *build_wire_request( struct request *request, DWORD *len )
 {
+    BOOL plain_proxy = request->proxy_server && !(request->netconn && request->netconn->secure);
     char *path, *ptr, *ret;
     DWORD i, len_path;
 
@@ -2606,7 +2644,8 @@ static char *build_wire_request( struct request *request, DWORD *len )
 
     for (i = 0; i < request->num_headers; i++)
     {
-        if (request->headers[i].is_request)
+        if (request->headers[i].is_request &&
+            (plain_proxy || !is_proxy_only_header( request->headers[i].field )))
         {
             *len += str_to_wire( request->headers[i].field, -1, NULL, 0 ) + 2; /* ': ' */
             *len += str_to_wire( request->headers[i].value, -1, NULL, 0 ) + 2; /* '\r\n' */
@@ -2625,7 +2664,8 @@ static char *build_wire_request( struct request *request, DWORD *len )
 
         for (i = 0; i < request->num_headers; i++)
         {
-            if (request->headers[i].is_request)
+            if (request->headers[i].is_request &&
+                (plain_proxy || !is_proxy_only_header( request->headers[i].field )))
             {
                 *ptr++ = '\r';
                 *ptr++ = '\n';
@@ -2760,7 +2800,13 @@ static DWORD send_request( struct request *request, const WCHAR *headers, DWORD 
     if ((ret = open_connection( request ))) goto end;
     if (request->proxy_connect_reply)
     {
-        /* Proxy answered CONNECT with 407: do not send the origin request in the clear. */
+        /* C4: preserve optional data so a retry after 407 still sends the body. */
+        if (optional_len)
+        {
+            request->optional = optional;
+            request->optional_len = optional_len;
+        }
+        /* Proxy refused CONNECT: do not send the origin request in the clear. */
         request->state = REQUEST_STATE_REQUEST_SENT;
         ret = ERROR_SUCCESS;
         goto end;
@@ -3116,6 +3162,7 @@ static DWORD read_more_data( struct request *request )
         if (request->read.size) memmove( request->read.buf, request->read.buf + request->read.pos, request->read.size );
         request->read.pos = 0;
     }
+    if (!request->netconn) return ERROR_WINHTTP_INCORRECT_HANDLE_STATE;
     max_len = sizeof(request->read.buf) - request->read.size;
 
     ret = netconn_recv( request->netconn, request->read.buf + request->read.size, max_len, 0, &len );
@@ -3405,8 +3452,11 @@ static DWORD handle_redirect( struct request *request, DWORD status )
                 goto end;
             }
 
-            netconn_release( request->netconn );
-            request->netconn = NULL;
+            if (request->netconn)
+            {
+                netconn_release( request->netconn );
+                request->netconn = NULL;
+            }
             request->content_length = request->content_read = 0;
             reset_data_stream( request );
         }
@@ -3532,6 +3582,11 @@ static DWORD receive_response( struct request *request )
         request->proxy_connect_reply = FALSE;
         ret = ERROR_SUCCESS;
     }
+    else if (!request->netconn)
+    {
+        ret = ERROR_WINHTTP_INCORRECT_HANDLE_STATE;
+        goto done;
+    }
     else
     {
         netconn_set_timeout( request->netconn, FALSE, get_receive_response_timeout( request ));
@@ -3596,6 +3651,11 @@ static DWORD receive_response( struct request *request )
     }
     else if (status == HTTP_STATUS_DENIED || status == HTTP_STATUS_PROXY_AUTH_REQ)
     {
+        /* C3: only use proxy credentials for a 407 from a plain-HTTP proxy (or
+         * proxy_refused handled above). A 407 from an origin is passed through. */
+        if (status == HTTP_STATUS_PROXY_AUTH_REQ &&
+            (!request->proxy_server || (request->netconn && request->netconn->secure)))
+            goto done;
         if (request->hdr.disable_flags & WINHTTP_DISABLE_AUTHENTICATION) goto done;
 
         if (handle_authorization( request, status )) goto done;
@@ -3933,9 +3993,22 @@ BOOL WINAPI WinHttpReadData( HINTERNET hrequest, void *buffer, DWORD to_read, DW
 static DWORD write_data( struct request *request, const void *buffer, DWORD to_write, DWORD *written, BOOL async )
 {
     DWORD ret;
-    int num_bytes;
+    int num_bytes = 0;
 
-    ret = netconn_send( request->netconn, buffer, to_write, &num_bytes, NULL );
+    if (!request->netconn)
+    {
+        /* C2: after a proxy refused CONNECT, drop body writes and report them
+         * as written (measured on Windows 11 (26300)); otherwise fail cleanly. */
+        if (request->proxy_refused)
+        {
+            num_bytes = (int)to_write;
+            ret = ERROR_SUCCESS;
+        }
+        else
+            ret = ERROR_WINHTTP_INCORRECT_HANDLE_STATE;
+    }
+    else
+        ret = netconn_send( request->netconn, buffer, to_write, &num_bytes, NULL );
 
     if (async)
     {

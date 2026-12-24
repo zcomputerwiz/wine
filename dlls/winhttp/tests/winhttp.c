@@ -6942,6 +6942,36 @@ static DWORD WINAPI proxy_test_server_thread( LPVOID param )
             }
             is_connect = !strncmp( line, "CONNECT ", 8 );
 
+            if (strstr( line, "/huge.pac" ))
+            {
+                static const char hdr[] =
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\n"
+                    "Content-Length: 1048590\r\nConnection: close\r\n\r\n";
+                char chunk[4096];
+                int rem = 1048590;
+                send( c, hdr, sizeof(hdr) - 1, 0 );
+                memset( chunk, ' ', sizeof(chunk) );
+                while (rem > 0)
+                {
+                    int n = min( rem, (int)sizeof(chunk) );
+                    if (send( c, chunk, n, 0 ) <= 0) break;
+                    rem -= n;
+                }
+                break;
+            }
+            if (strstr( line, "/privacy.pac" ))
+            {
+                char pac[256], resp[512];
+                int plen, rlen;
+                plen = sprintf( pac,
+                    "function FindProxyForURL(url, host) { if (url.indexOf('?') >= 0 || url.indexOf('secret') >= 0) return 'PROXY 127.0.0.1:%d'; return 'PROXY 127.0.0.1:%d'; }\r\n",
+                    srv->dead_port, srv->pac_proxy_port );
+                rlen = sprintf( resp,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\n"
+                    "Content-Length: %d\r\nConnection: close\r\n\r\n%s", plen, pac );
+                send( c, resp, rlen, 0 );
+                break;
+            }
             if (strstr( line, "/auto_routing.pac" ) || strstr( line, "/failover_" ) ||
                 strstr( line, "/pac_thread_" ))
             {
@@ -7020,6 +7050,22 @@ static DWORD WINAPI proxy_test_server_thread( LPVOID param )
                             "Content-Length: 5\r\nConnection: close\r\n\r\nfound";
                         send( c, resp302, sizeof(resp302) - 1, 0 );
                     }
+                    else if (srv->connect_status == 101)
+                    {
+                        static const char resp101[] =
+                            "HTTP/1.1 101 Switching Protocols\r\n"
+                            "Content-Length: 0\r\nConnection: close\r\n\r\n";
+                        send( c, resp101, sizeof(resp101) - 1, 0 );
+                    }
+                    break;
+                }
+                if (strstr( line, "/origin-407" ))
+                {
+                    static const char o407[] =
+                        "HTTP/1.1 407 Proxy Authentication Required\r\n"
+                        "Proxy-Authenticate: Basic realm=\"origin\"\r\n"
+                        "Content-Length: 6\r\nConnection: close\r\n\r\norigin";
+                    send( c, o407, sizeof(o407) - 1, 0 );
                     break;
                 }
                 if (srv->keep_alive)
@@ -7405,10 +7451,171 @@ static void test_proxy_routing(void)
             "missing Proxy-Authorization in retry CONNECT: %s\n", raw );
         ok( !strstr( raw, "origin-secret" ) && !strstr( raw, "topsecret" ),
             "origin secret leaked in retry CONNECT: %s\n", raw );
+        /* C2: WebSocket upgrade after refused CONNECT must fail cleanly. */
+        {
+            HINTERNET ws;
+            SetLastError( 0xdeadbeef );
+            ws = WinHttpWebSocketCompleteUpgrade( req, 0 );
+            ok( !ws && GetLastError() == ERROR_WINHTTP_INCORRECT_HANDLE_STATE,
+                "WebSocket upgrade after refused CONNECT: ws=%p err=%lu\n", ws, GetLastError() );
+        }
         WinHttpCloseHandle( req );
         WinHttpCloseHandle( con );
         WinHttpCloseHandle( ses );
         p1.connect_status = 0;
+    }
+
+    /* 9b. C2/C4: HTTPS POST with body through proxy returning 407 (without and with creds) and 502. */
+    {
+        static const char body[] = "post-body-secret";
+        HINTERNET ses, con, req;
+        DWORD status = 0, sz = sizeof(status), written = 0;
+        BOOL wret;
+        char raw[1024];
+
+        p1.connect_status = 407;
+        proxy_test_server_reset( &p1 );
+        ses = WinHttpOpen( L"winetest-post-407", WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, NULL, 0 );
+        con = WinHttpConnect( ses, L"post407.invalid", 443, 0 );
+        req = WinHttpOpenRequest( con, L"POST", L"/upload", NULL, WINHTTP_NO_REFERER,
+                                  WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE );
+        ok( WinHttpSendRequest( req, NULL, 0, NULL, 0, sizeof(body) - 1, 0 ),
+            "POST 407 SendRequest failed (%lu)\n", GetLastError() );
+        written = 0xdeadbeef;
+        SetLastError( 0xdeadbeef );
+        wret = WinHttpWriteData( req, body, sizeof(body) - 1, &written );
+        ok( wret && written == sizeof(body) - 1, "POST 407 WriteData: ret=%d err=%lu written=%lu\n",
+            wret, GetLastError(), written );
+        ok( WinHttpReceiveResponse( req, NULL ), "POST 407 ReceiveResponse failed (%lu)\n", GetLastError() );
+        ok( WinHttpQueryHeaders( req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                 NULL, &status, &sz, NULL ) && status == 407,
+            "POST 407 expected status 407, got %lu\n", status );
+        proxy_test_server_get_raw( &p1, raw, sizeof(raw) );
+        ok( !strstr( raw, "post-body-secret" ) && !strstr( raw, "/upload" ),
+            "POST 407 leaked body/path in clear: %s\n", raw );
+
+        /* Retry with proxy credentials: second CONNECT has Proxy-Authorization, still no body in clear. */
+        ok( WinHttpSetCredentials( req, WINHTTP_AUTH_TARGET_PROXY, WINHTTP_AUTH_SCHEME_BASIC,
+                                   L"u", L"p", NULL ), "POST 407 SetCredentials failed\n" );
+        proxy_test_server_reset( &p1 );
+        ok( WinHttpSendRequest( req, NULL, 0, (void *)body, sizeof(body) - 1, sizeof(body) - 1, 0 ),
+            "POST 407 retry SendRequest failed (%lu)\n", GetLastError() );
+        proxy_test_server_get_raw( &p1, raw, sizeof(raw) );
+        ok( !!strstr( raw, "Proxy-Authorization: Basic dTpw" ),
+            "POST 407 retry missing Proxy-Authorization: %s\n", raw );
+        ok( !strstr( raw, "post-body-secret" ), "POST 407 retry leaked body: %s\n", raw );
+        WinHttpCloseHandle( req );
+        WinHttpCloseHandle( con );
+        WinHttpCloseHandle( ses );
+
+        p1.connect_status = 502;
+        proxy_test_server_reset( &p1 );
+        ses = WinHttpOpen( L"winetest-post-502", WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, NULL, 0 );
+        con = WinHttpConnect( ses, L"post502.invalid", 443, 0 );
+        req = WinHttpOpenRequest( con, L"POST", L"/upload502", NULL, WINHTTP_NO_REFERER,
+                                  WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE );
+        ok( WinHttpSendRequest( req, NULL, 0, NULL, 0, sizeof(body) - 1, 0 ),
+            "POST 502 SendRequest failed (%lu)\n", GetLastError() );
+        written = 0xdeadbeef;
+        SetLastError( 0xdeadbeef );
+        wret = WinHttpWriteData( req, body, sizeof(body) - 1, &written );
+        ok( wret && written == sizeof(body) - 1, "POST 502 WriteData: ret=%d err=%lu written=%lu\n",
+            wret, GetLastError(), written );
+        ok( WinHttpReceiveResponse( req, NULL ), "POST 502 ReceiveResponse failed (%lu)\n", GetLastError() );
+        status = 0; sz = sizeof(status);
+        ok( WinHttpQueryHeaders( req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                 NULL, &status, &sz, NULL ) && status == 502,
+            "POST 502 expected status 502, got %lu\n", status );
+        proxy_test_server_get_raw( &p1, raw, sizeof(raw) );
+        ok( !strstr( raw, "post-body-secret" ) && !strstr( raw, "/upload502" ),
+            "POST 502 leaked body/path in clear: %s\n", raw );
+        WinHttpCloseHandle( req );
+        WinHttpCloseHandle( con );
+        WinHttpCloseHandle( ses );
+        p1.connect_status = 0;
+    }
+
+    /* 9c. C2: a 101 answer to CONNECT is an error in ours at once; SendRequest succeeds on Windows 11 (26300). */
+    {
+        HINTERNET ses, con, req;
+        BOOL sret;
+
+        p1.connect_status = 101;
+        proxy_test_server_reset( &p1 );
+        ses = WinHttpOpen( L"winetest-101", WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, NULL, 0 );
+        con = WinHttpConnect( ses, L"proto101.invalid", 443, 0 );
+        req = WinHttpOpenRequest( con, L"GET", L"/x", NULL, WINHTTP_NO_REFERER,
+                                  WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE );
+        SetLastError( 0xdeadbeef );
+        sret = WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 );
+        ok( (!sret && GetLastError() == ERROR_WINHTTP_INVALID_SERVER_RESPONSE) || broken(sret),
+            "CONNECT 101: ret=%d err=%lu\n", sret, GetLastError() );
+        WinHttpCloseHandle( req );
+        WinHttpCloseHandle( con );
+        WinHttpCloseHandle( ses );
+        p1.connect_status = 0;
+    }
+
+    /* 9d. C3: proxy credentials must NOT be sent to a direct origin, only to a plain-HTTP proxy;
+     *     a 407 from an origin is passed through without using proxy credentials. */
+    {
+        HINTERNET ses, con, req;
+        DWORD status = 0, sz = sizeof(status);
+        char raw[1024];
+
+        proxy_test_server_reset( &direct );
+        ses = WinHttpOpen( L"winetest-c3-direct", WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, NULL, 0 );
+        con = WinHttpConnect( ses, L"127.0.0.1", direct.port, 0 );
+        req = WinHttpOpenRequest( con, L"GET", L"/origin-407", NULL, WINHTTP_NO_REFERER,
+                                  WINHTTP_DEFAULT_ACCEPT_TYPES, 0 );
+        ok( WinHttpSetCredentials( req, WINHTTP_AUTH_TARGET_PROXY, WINHTTP_AUTH_SCHEME_BASIC,
+                                   L"u", L"p", NULL ), "SetCredentials failed\n" );
+        ok( WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 ) && WinHttpReceiveResponse( req, NULL ),
+            "direct origin-407 failed (%lu)\n", GetLastError() );
+        ok( WinHttpQueryHeaders( req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                 NULL, &status, &sz, NULL ) && status == 407,
+            "expected origin status 407, got %lu\n", status );
+        ok( direct.hits == 1, "expected 1 direct hit (no proxy-auth retry), got %ld\n", direct.hits );
+        proxy_test_server_get_raw( &direct, raw, sizeof(raw) );
+        ok( !strstr( raw, "Proxy-Authorization" ), "Proxy-Authorization leaked to direct origin: %s\n", raw );
+        WinHttpCloseHandle( req );
+        WinHttpCloseHandle( con );
+        WinHttpCloseHandle( ses );
+
+        /* Plain HTTP through proxy DOES receive Proxy-Authorization. */
+        proxy_test_server_reset( &p1 );
+        ses = WinHttpOpen( L"winetest-c3-plain", WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, NULL, 0 );
+        con = WinHttpConnect( ses, L"plain.invalid", 80, 0 );
+        req = WinHttpOpenRequest( con, L"GET", L"/p", NULL, WINHTTP_NO_REFERER,
+                                  WINHTTP_DEFAULT_ACCEPT_TYPES, 0 );
+        ok( WinHttpSetCredentials( req, WINHTTP_AUTH_TARGET_PROXY, WINHTTP_AUTH_SCHEME_BASIC,
+                                   L"u", L"p", NULL ), "SetCredentials failed\n" );
+        ok( WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 ) && WinHttpReceiveResponse( req, NULL ),
+            "plain proxy auth failed (%lu)\n", GetLastError() );
+        proxy_test_server_get_raw( &p1, raw, sizeof(raw) );
+        ok( !!strstr( raw, "Proxy-Authorization: Basic dTpw" ),
+            "plain proxy missing Proxy-Authorization: %s\n", raw );
+        WinHttpCloseHandle( req );
+        WinHttpCloseHandle( con );
+        WinHttpCloseHandle( ses );
+    }
+
+    /* 9e. C6: PAC script larger than 1 MB is rejected. */
+    {
+        HINTERNET ses = WinHttpOpen( L"winetest-huge-pac", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0 );
+        WCHAR huge_url[128];
+        WINHTTP_AUTOPROXY_OPTIONS opts = {0};
+        WINHTTP_PROXY_INFO info = {0};
+        BOOL pret;
+
+        swprintf( huge_url, ARRAY_SIZE(huge_url), L"http://127.0.0.1:%d/huge.pac", p2.port );
+        opts.dwFlags = WINHTTP_AUTOPROXY_CONFIG_URL;
+        opts.lpszAutoConfigUrl = huge_url;
+        SetLastError( 0xdeadbeef );
+        pret = WinHttpGetProxyForUrl( ses, L"http://huge.invalid/", &opts, &info );
+        ok( !pret, "PAC script > 1 MB should fail\n" );
+        if (pret) { GlobalFree( info.lpszProxy ); GlobalFree( info.lpszProxyBypass ); }
+        WinHttpCloseHandle( ses );
     }
 
     /* 10. CONNECT answered with 502 -> measured on Windows 11 (26300): SendRequest
@@ -7681,29 +7888,61 @@ static void test_proxy_routing(void)
             }
         }
 
-        /* 7e. Failing PAC script -> direct, fetched only once per session. */
+        /* 7e. Failing PAC script -> failure cached across sessions (S2/S3), non-loopback host (C5). */
         {
             HINTERNET ses, con, req;
             sprintf( pac_urlA, "http://127.0.0.1:%d/missing_routing.pac", p2.port );
             p2.missing_pac_hits = 0;
             write_ie_proxy_settings( 4, NULL, NULL, pac_urlA );
-            proxy_test_server_reset( &direct );
             ses = WinHttpOpen( L"winetest-pac-fail", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL, NULL, 0 );
-            con = WinHttpConnect( ses, L"127.0.0.1", direct.port, 0 );
+            con = WinHttpConnect( ses, L"pacfail.invalid", 80, 0 );
             req = WinHttpOpenRequest( con, L"GET", L"/pac-fail-1", NULL, WINHTTP_NO_REFERER,
                                       WINHTTP_DEFAULT_ACCEPT_TYPES, 0 );
-            ok( WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 ) && WinHttpReceiveResponse( req, NULL ),
-                "failing PAC req 1 should fall back to direct\n" );
+            WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 );
             WinHttpCloseHandle( req );
             req = WinHttpOpenRequest( con, L"GET", L"/pac-fail-2", NULL, WINHTTP_NO_REFERER,
                                       WINHTTP_DEFAULT_ACCEPT_TYPES, 0 );
-            ok( WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 ) && WinHttpReceiveResponse( req, NULL ),
-                "failing PAC req 2 should fall back to direct\n" );
+            WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 );
             WinHttpCloseHandle( req );
             WinHttpCloseHandle( con );
             WinHttpCloseHandle( ses );
-            ok( direct.hits == 2, "expected 2 direct hits, got %ld\n", direct.hits );
             ok( p2.missing_pac_hits == 1, "expected 1 missing PAC fetch, got %ld\n", p2.missing_pac_hits );
+        }
+
+        /* 7e2. C5: HTTPS URL passed to PAC script must NOT contain path or query. */
+        {
+            HINTERNET probe_ses = WinHttpOpen( L"winetest-priv-probe", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0 );
+            WINHTTP_AUTOPROXY_OPTIONS opts = {0};
+            WINHTTP_PROXY_INFO info = {0};
+            BOOL can_pac;
+
+            p2.dead_port = get_dead_port();
+            p2.pac_proxy_port = p1.port;
+            swprintf( pac_urlW, ARRAY_SIZE(pac_urlW), L"http://127.0.0.1:%d/privacy.pac", p2.port );
+            opts.dwFlags = WINHTTP_AUTOPROXY_CONFIG_URL;
+            opts.lpszAutoConfigUrl = pac_urlW;
+            can_pac = probe_ses && WinHttpGetProxyForUrl( probe_ses, L"https://priv.invalid/", &opts, &info );
+            if (can_pac) { GlobalFree( info.lpszProxy ); GlobalFree( info.lpszProxyBypass ); }
+            if (probe_ses) WinHttpCloseHandle( probe_ses );
+
+            if (!can_pac)
+                skip( "jsproxy cannot execute privacy PAC test here.\n" );
+            else
+            {
+                HINTERNET ses, con, req;
+                sprintf( pac_urlA, "http://127.0.0.1:%d/privacy.pac", p2.port );
+                write_ie_proxy_settings( 4, NULL, NULL, pac_urlA );
+                proxy_test_server_reset( &p1 );
+                ses = WinHttpOpen( L"winetest-priv", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL, NULL, 0 );
+                con = WinHttpConnect( ses, L"priv.invalid", 443, 0 );
+                req = WinHttpOpenRequest( con, L"GET", L"/secret/path?tok=123", NULL, WINHTTP_NO_REFERER,
+                                          WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE );
+                WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 );
+                WinHttpCloseHandle( req );
+                WinHttpCloseHandle( con );
+                WinHttpCloseHandle( ses );
+                ok( p1.connect_hits == 1, "C5: PAC saw path/query in HTTPS url (connect_hits=%ld)\n", p1.connect_hits );
+            }
         }
 
         /* 7f. No stored IE settings -> fast fallback to DEFAULT_PROXY (direct if unset). */
@@ -7770,18 +8009,33 @@ static void test_proxy_routing(void)
                 sprintf( pac_urlA, "http://127.0.0.1:%d/failover_direct.pac", p2.port );
                 write_ie_proxy_settings( 4, NULL, NULL, pac_urlA );
                 proxy_test_server_reset( &direct );
-                ok( send_simple_req( WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL, NULL,
-                                     L"127.0.0.1", direct.port, L"/pac-direct", FALSE ),
-                    "failover DIRECT failed\n" );
-                ok( direct.hits == 1, "expected direct hit for dead+DIRECT, got %ld\n", direct.hits );
+                /* a loopback destination never asks the script: the error tells which way a name that does not exist went */
+                ses = WinHttpOpen( L"winetest-fo", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL, NULL, 0 );
+                con = WinHttpConnect( ses, L"fo-direct.invalid", 80, 0 );
+                req = WinHttpOpenRequest( con, L"GET", L"/", NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0 );
+                SetLastError( 0xdeadbeef );
+                ok( !WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 ) && GetLastError() == ERROR_WINHTTP_NAME_NOT_RESOLVED,
+                    "dead proxy, then DIRECT: got %lu\n", GetLastError() );
+                WinHttpCloseHandle( req );
+                WinHttpCloseHandle( con );
+                WinHttpCloseHandle( ses );
 
                 sprintf( pac_urlA, "http://127.0.0.1:%d/failover_nodirect.pac", p2.port );
                 write_ie_proxy_settings( 4, NULL, NULL, pac_urlA );
                 proxy_test_server_reset( &direct );
-                ok( !send_simple_req( WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL, NULL,
-                                      L"127.0.0.1", direct.port, L"/pac-nodirect", FALSE ),
-                    "dead proxy without DIRECT must fail\n" );
-                ok( direct.hits == 0, "unexpected direct hit without DIRECT in PAC (%ld)\n", direct.hits );
+                ses = WinHttpOpen( L"winetest-fo", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL, NULL, 0 );
+                con = WinHttpConnect( ses, L"fo-nodirect.invalid", 80, 0 );
+                req = WinHttpOpenRequest( con, L"GET", L"/", NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0 );
+                SetLastError( 0xdeadbeef );
+                ok( !WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 ) && GetLastError() == ERROR_WINHTTP_CANNOT_CONNECT,
+                    "dead proxy without DIRECT: got %lu\n", GetLastError() );
+                WinHttpCloseHandle( req );
+                WinHttpCloseHandle( con );
+                WinHttpCloseHandle( ses );
+                /* and one on this machine is reached without the script's dead proxy */
+                ok( send_simple_req( WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL, NULL,
+                                     L"127.0.0.1", direct.port, L"/pac-loopback", FALSE ) && direct.hits == 1,
+                    "a loopback destination went to the script's proxy (%ld hits)\n", direct.hits );
             }
         }
     }

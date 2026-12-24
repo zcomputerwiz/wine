@@ -73,14 +73,6 @@ struct proxy_candidate
     INTERNET_PORT port;
 };
 
-struct dead_proxy
-{
-    struct list entry;
-    WCHAR *host;
-    INTERNET_PORT port;
-    ULONGLONG dead_until;
-};
-
 struct session
 {
     struct object_header hdr;
@@ -98,12 +90,6 @@ struct session
     WCHAR *proxy_password;
     WCHAR *auto_config_url;
     BOOL auto_detect;
-    BOOL auto_proxy_failed;
-    BOOL auto_proxy_valid;
-    ULONGLONG auto_proxy_time;
-    WCHAR *auto_proxy_origin;
-    WCHAR *auto_proxy_raw;
-    struct list dead_proxies;
     struct list cookie_cache;
     HANDLE unload_event;
     DWORD secure_protocols;
@@ -486,7 +472,7 @@ void destroy_cookies( struct session * );
 BOOL set_server_for_hostname( struct connect *, const WCHAR *, INTERNET_PORT );
 DWORD resolve_request_proxies( struct request *, BOOL, struct proxy_candidate **, unsigned int * );
 void free_proxy_candidates( struct proxy_candidate *, unsigned int );
-void mark_proxy_dead( struct session *, const WCHAR *, INTERNET_PORT );
+void mark_proxy_dead( const WCHAR *, INTERNET_PORT );
 void destroy_authinfo( struct authinfo * );
 void destroy_data_stream( struct data_stream * );
 

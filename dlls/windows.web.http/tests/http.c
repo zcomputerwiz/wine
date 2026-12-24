@@ -2300,6 +2300,43 @@ static void test_client_network(void)
         IBufferFactory_Release( bfac );
     }
 
+    /* S1: cancel immediately after starting ReadAsBufferAsync (maybe before its worker runs), then read again. Windows 11 (26300)
+     * goes by its own timing (S_OK, E_ILLEGAL_METHOD_CALL or E_HANDLE). In ours the content is closed, unless the first read was faster. */
+    {
+        IAsyncOperationWithProgress_IBuffer_UINT64 *bop = NULL, *bop2 = NULL;
+        IAsyncInfo *cinfo = NULL;
+        AsyncStatus st;
+        HRESULT hr2;
+
+        op = NULL; resp = NULL; content = NULL;
+        swprintf( url, ARRAY_SIZE(url), L"http://127.0.0.1:%d/five", srv.port );
+        uri = make_uri( url );
+        hr = IHttpClient_GetWithOptionAsync( client, uri, HttpCompletionOption_ResponseHeadersRead, &op );
+        IUriRuntimeClass_Release( uri );
+        ok( hr == S_OK && op && wait_op( op, 5000 ) == Completed, "S1 headers failed.\n" );
+        if (op) IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op, &resp );
+        if (resp) IHttpResponseMessage_get_Content( resp, &content );
+        if (content)
+        {
+            hr = IHttpContent_ReadAsBufferAsync( content, &bop );
+            if (bop && SUCCEEDED(IAsyncOperationWithProgress_IBuffer_UINT64_QueryInterface( bop, &IID_IAsyncInfo, (void **)&cinfo )) && cinfo)
+            {
+                IAsyncInfo_Cancel( cinfo );
+                IAsyncInfo_Release( cinfo );
+            }
+            hr2 = IHttpContent_ReadAsBufferAsync( content, &bop2 );
+            ok( hr == S_OK && bop, "S1: first read got %#lx.\n", hr );
+            st = bop ? poll_op( bop, 5000 ) : Error;
+            ok( hr2 == RO_E_CLOSED || (hr2 == S_OK && st == Completed) || broken( TRUE ),
+                "S1: second read got %#lx, the first ended with status %d.\n", hr2, st );
+            if (SUCCEEDED(hr2) && bop2) { poll_op( bop2, 5000 ); IAsyncOperationWithProgress_IBuffer_UINT64_Release( bop2 ); }
+            if (bop) IAsyncOperationWithProgress_IBuffer_UINT64_Release( bop );
+            IHttpContent_Release( content );
+        }
+        if (resp) IHttpResponseMessage_Release( resp );
+        if (op) IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
+    }
+
     /* 20. C1 + C4(c) partial stream: 40 bytes read by stream, then ReadAsBuffer gives 60;
      * same with server closing at 80 fails with ERROR_WINHTTP_CONNECTION_ERROR. */
     {
@@ -3564,6 +3601,41 @@ static void test_use_proxy(void)
     ok( proxy.hits == 2 && !proxy.proxy_cookie, "the proxy's cookie was stored: %ld hits.\n", proxy.hits );
     IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
     IHttpRequestMessage_Release( req );
+
+    /* C2: HTTPS POST with body through proxy refusing CONNECT must not crash or send body in clear. */
+    {
+        IHttpStringContentFactory *sfac = NULL;
+        IHttpContent *pbody = NULL;
+        HSTRING hs = make_hstr( L"secret-https-post" );
+        proxy.hits = 0;
+        get_factory( RuntimeClass_Windows_Web_Http_HttpStringContent, &IID_IHttpStringContentFactory, (void **)&sfac );
+        IHttpStringContentFactory_CreateFromString( sfac, hs, &pbody );
+        IHttpStringContentFactory_Release( sfac );
+        WindowsDeleteString( hs );
+        req = make_get_req( L"https://refused-post.invalid/" );
+        {
+            IHttpMethodStatics *mstat = NULL;
+            IHttpMethod *post_m = NULL;
+            get_factory( RuntimeClass_Windows_Web_Http_HttpMethod, &IID_IHttpMethodStatics, (void **)&mstat );
+            IHttpMethodStatics_get_Post( mstat, &post_m );
+            IHttpMethodStatics_Release( mstat );
+            IHttpRequestMessage_put_Method( req, post_m );
+            IHttpMethod_Release( post_m );
+        }
+        IHttpRequestMessage_put_Content( req, pbody );
+        IHttpContent_Release( pbody );
+        op = NULL;
+        hr = IHttpClient_SendRequestAsync( client, req, &op );
+        ok( hr == S_OK && op && wait_op( op, 10000 ) == Error, "refused CONNECT POST should fail.\n" );
+        resp = NULL;
+        hr = op ? IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op, &resp ) : E_FAIL;
+        trace( "MEASURE web.http refused CONNECT POST: hr=%#lx resp=%p hits=%ld\n", hr, resp, proxy.hits );
+        ok( FAILED(hr) && !resp, "refused CONNECT POST: hr %#lx, response %p.\n", hr, resp );
+        if (resp) IHttpResponseMessage_Release( resp );
+        if (op) IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
+        IHttpRequestMessage_Release( req );
+    }
+
     IHttpClient_Release( client );
     IHttpBaseProtocolFilter_Release( filter );
 

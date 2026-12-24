@@ -66,18 +66,6 @@ BOOL WINAPI WinHttpCheckPlatform( void )
     return TRUE;
 }
 
-static void destroy_dead_proxies( struct session *session )
-{
-    struct dead_proxy *dp, *next;
-
-    LIST_FOR_EACH_ENTRY_SAFE( dp, next, &session->dead_proxies, struct dead_proxy, entry )
-    {
-        list_remove( &dp->entry );
-        free( dp->host );
-        free( dp );
-    }
-}
-
 static void session_destroy( struct object_header *hdr )
 {
     struct session *session = (struct session *)hdr;
@@ -86,7 +74,6 @@ static void session_destroy( struct object_header *hdr )
 
     if (session->unload_event) SetEvent( session->unload_event );
     destroy_cookies( session );
-    destroy_dead_proxies( session );
 
     session->cs.DebugInfo->Spare[0] = 0;
     DeleteCriticalSection( &session->cs );
@@ -96,8 +83,6 @@ static void session_destroy( struct object_header *hdr )
     free( session->proxy_username );
     free( session->proxy_password );
     free( session->auto_config_url );
-    free( session->auto_proxy_origin );
-    free( session->auto_proxy_raw );
     free( session );
 }
 
@@ -429,7 +414,6 @@ HINTERNET WINAPI WinHttpOpen( LPCWSTR agent, DWORD access, LPCWSTR proxy, LPCWST
     session->websocket_receive_buffer_size = 32768;
     session->websocket_send_buffer_size = 32768;
     list_init( &session->cookie_cache );
-    list_init( &session->dead_proxies );
     InitializeCriticalSectionEx( &session->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
     session->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": session.cs");
 
@@ -923,19 +907,68 @@ BOOL set_server_for_hostname( struct connect *connect, const WCHAR *server, INTE
     return TRUE;
 }
 
-#define AUTO_PROXY_CACHE_MS 60000
-#define AUTO_PROXY_TIMEOUT_MS 5000
-#define DEAD_PROXY_TTL_MS (5 * 60 * 1000)
+#define AUTO_PROXY_CACHE_MS     60000
+#define AUTO_PROXY_TIMEOUT_MS   5000
+#define DEAD_PROXY_TTL_MS       (5 * 60 * 1000)
+#define MAX_PAC_CACHE_ENTRIES   64
+#define MAX_PAC_FAILED_ENTRIES  16
+#define MAX_DEAD_PROXIES        32
+#define MAX_PAC_SCRIPT_SIZE     (1024 * 1024)
+#define PAC_DOWNLOAD_DEADLINE_MS 10000
 
-static BOOL is_proxy_dead_locked( struct session *session, const WCHAR *host, INTERNET_PORT port, ULONGLONG now )
+struct pac_cache_entry
 {
-    struct dead_proxy *dp, *next;
+    struct list entry;
+    WCHAR *config_url;
+    BOOL auto_detect;
+    WCHAR *origin;
+    WCHAR *raw;
+    ULONGLONG time;
+};
 
-    LIST_FOR_EACH_ENTRY_SAFE( dp, next, &session->dead_proxies, struct dead_proxy, entry )
+struct pac_failed_entry
+{
+    struct list entry;
+    WCHAR *config_url;
+    BOOL auto_detect;
+    ULONGLONG failed_until;
+};
+
+struct dead_proxy_entry
+{
+    struct list entry;
+    WCHAR *host;
+    INTERNET_PORT port;
+    ULONGLONG dead_until;
+};
+
+/* Process-wide PAC result cache, failed-config cache, and dead-proxy list (S2).
+ * Never held during network access or script execution. */
+static SRWLOCK auto_proxy_lock = SRWLOCK_INIT;
+static struct list pac_result_cache = LIST_INIT( pac_result_cache );
+static unsigned int pac_result_count;
+static struct list pac_failed_cache = LIST_INIT( pac_failed_cache );
+static unsigned int pac_failed_count;
+static struct list global_dead_proxies = LIST_INIT( global_dead_proxies );
+static unsigned int global_dead_count;
+
+static BOOL wcs_opt_eq( const WCHAR *a, const WCHAR *b )
+{
+    if (!a && !b) return TRUE;
+    if (!a || !b) return FALSE;
+    return !wcscmp( a, b );
+}
+
+static BOOL is_proxy_dead_locked( const WCHAR *host, INTERNET_PORT port, ULONGLONG now )
+{
+    struct dead_proxy_entry *dp, *next;
+
+    LIST_FOR_EACH_ENTRY_SAFE( dp, next, &global_dead_proxies, struct dead_proxy_entry, entry )
     {
         if (now >= dp->dead_until)
         {
             list_remove( &dp->entry );
+            global_dead_count--;
             free( dp->host );
             free( dp );
             continue;
@@ -946,21 +979,39 @@ static BOOL is_proxy_dead_locked( struct session *session, const WCHAR *host, IN
     return FALSE;
 }
 
-void mark_proxy_dead( struct session *session, const WCHAR *host, INTERNET_PORT port )
+void mark_proxy_dead( const WCHAR *host, INTERNET_PORT port )
 {
-    struct dead_proxy *dp;
+    struct dead_proxy_entry *dp, *next;
     ULONGLONG now = GetTickCount64();
 
     if (!host || !*host) return;
-    EnterCriticalSection( &session->cs );
-    LIST_FOR_EACH_ENTRY( dp, &session->dead_proxies, struct dead_proxy, entry )
+    AcquireSRWLockExclusive( &auto_proxy_lock );
+    LIST_FOR_EACH_ENTRY_SAFE( dp, next, &global_dead_proxies, struct dead_proxy_entry, entry )
     {
+        if (now >= dp->dead_until)
+        {
+            list_remove( &dp->entry );
+            global_dead_count--;
+            free( dp->host );
+            free( dp );
+            continue;
+        }
         if (dp->port == port && !wcsicmp( dp->host, host ))
         {
             dp->dead_until = now + DEAD_PROXY_TTL_MS;
-            LeaveCriticalSection( &session->cs );
+            list_remove( &dp->entry );
+            list_add_tail( &global_dead_proxies, &dp->entry );
+            ReleaseSRWLockExclusive( &auto_proxy_lock );
             return;
         }
+    }
+    while (global_dead_count >= MAX_DEAD_PROXIES && !list_empty( &global_dead_proxies ))
+    {
+        dp = LIST_ENTRY( list_head( &global_dead_proxies ), struct dead_proxy_entry, entry );
+        list_remove( &dp->entry );
+        global_dead_count--;
+        free( dp->host );
+        free( dp );
     }
     if ((dp = calloc( 1, sizeof(*dp) )))
     {
@@ -968,11 +1019,159 @@ void mark_proxy_dead( struct session *session, const WCHAR *host, INTERNET_PORT 
         {
             dp->port = port;
             dp->dead_until = now + DEAD_PROXY_TTL_MS;
-            list_add_tail( &session->dead_proxies, &dp->entry );
+            list_add_tail( &global_dead_proxies, &dp->entry );
+            global_dead_count++;
         }
         else free( dp );
     }
-    LeaveCriticalSection( &session->cs );
+    ReleaseSRWLockExclusive( &auto_proxy_lock );
+}
+
+static BOOL lookup_pac_cache( const WCHAR *config_url, BOOL auto_detect, const WCHAR *origin,
+                              BOOL *failed, BOOL *hit, WCHAR **out_raw )
+{
+    struct pac_failed_entry *fe, *fnext;
+    struct pac_cache_entry *ce, *cnext;
+    ULONGLONG now = GetTickCount64();
+
+    *failed = FALSE;
+    *hit = FALSE;
+    *out_raw = NULL;
+
+    AcquireSRWLockExclusive( &auto_proxy_lock );
+    LIST_FOR_EACH_ENTRY_SAFE( fe, fnext, &pac_failed_cache, struct pac_failed_entry, entry )
+    {
+        if (now >= fe->failed_until)
+        {
+            list_remove( &fe->entry );
+            pac_failed_count--;
+            free( fe->config_url );
+            free( fe );
+            continue;
+        }
+        if (fe->auto_detect == auto_detect && wcs_opt_eq( fe->config_url, config_url ))
+        {
+            *failed = TRUE;
+            ReleaseSRWLockExclusive( &auto_proxy_lock );
+            return TRUE;
+        }
+    }
+    LIST_FOR_EACH_ENTRY_SAFE( ce, cnext, &pac_result_cache, struct pac_cache_entry, entry )
+    {
+        if (now - ce->time >= AUTO_PROXY_CACHE_MS)
+        {
+            list_remove( &ce->entry );
+            pac_result_count--;
+            free( ce->config_url );
+            free( ce->origin );
+            free( ce->raw );
+            free( ce );
+            continue;
+        }
+        if (ce->auto_detect == auto_detect && wcs_opt_eq( ce->config_url, config_url ) &&
+            !wcsicmp( ce->origin, origin ))
+        {
+            *hit = TRUE;
+            if (ce->raw) *out_raw = wcsdup( ce->raw );
+            ReleaseSRWLockExclusive( &auto_proxy_lock );
+            return TRUE;
+        }
+    }
+    ReleaseSRWLockExclusive( &auto_proxy_lock );
+    return FALSE;
+}
+
+static void store_pac_result( const WCHAR *config_url, BOOL auto_detect, const WCHAR *origin, const WCHAR *raw )
+{
+    struct pac_cache_entry *ce, *cnext;
+    ULONGLONG now = GetTickCount64();
+    WCHAR *new_cfg = NULL, *new_origin, *new_raw = NULL;
+
+    if (config_url && !(new_cfg = wcsdup( config_url ))) return;
+    if (!(new_origin = wcsdup( origin ))) { free( new_cfg ); return; }
+    if (raw && !(new_raw = wcsdup( raw ))) { free( new_cfg ); free( new_origin ); return; }
+
+    AcquireSRWLockExclusive( &auto_proxy_lock );
+    LIST_FOR_EACH_ENTRY_SAFE( ce, cnext, &pac_result_cache, struct pac_cache_entry, entry )
+    {
+        if (now - ce->time >= AUTO_PROXY_CACHE_MS ||
+            (ce->auto_detect == auto_detect && wcs_opt_eq( ce->config_url, config_url ) &&
+             !wcsicmp( ce->origin, origin )))
+        {
+            list_remove( &ce->entry );
+            pac_result_count--;
+            free( ce->config_url );
+            free( ce->origin );
+            free( ce->raw );
+            free( ce );
+        }
+    }
+    while (pac_result_count >= MAX_PAC_CACHE_ENTRIES && !list_empty( &pac_result_cache ))
+    {
+        ce = LIST_ENTRY( list_head( &pac_result_cache ), struct pac_cache_entry, entry );
+        list_remove( &ce->entry );
+        pac_result_count--;
+        free( ce->config_url );
+        free( ce->origin );
+        free( ce->raw );
+        free( ce );
+    }
+    if ((ce = calloc( 1, sizeof(*ce) )))
+    {
+        ce->config_url = new_cfg;
+        ce->auto_detect = auto_detect;
+        ce->origin = new_origin;
+        ce->raw = new_raw;
+        ce->time = now;
+        list_add_tail( &pac_result_cache, &ce->entry );
+        pac_result_count++;
+        new_cfg = new_origin = new_raw = NULL;
+    }
+    ReleaseSRWLockExclusive( &auto_proxy_lock );
+    free( new_cfg );
+    free( new_origin );
+    free( new_raw );
+}
+
+static void store_pac_failure( const WCHAR *config_url, BOOL auto_detect )
+{
+    struct pac_failed_entry *fe, *fnext;
+    ULONGLONG now = GetTickCount64();
+    WCHAR *new_cfg = NULL;
+
+    if (config_url && !(new_cfg = wcsdup( config_url ))) return;
+
+    AcquireSRWLockExclusive( &auto_proxy_lock );
+    LIST_FOR_EACH_ENTRY_SAFE( fe, fnext, &pac_failed_cache, struct pac_failed_entry, entry )
+    {
+        if (now >= fe->failed_until ||
+            (fe->auto_detect == auto_detect && wcs_opt_eq( fe->config_url, config_url )))
+        {
+            list_remove( &fe->entry );
+            pac_failed_count--;
+            free( fe->config_url );
+            free( fe );
+        }
+    }
+    while (pac_failed_count >= MAX_PAC_FAILED_ENTRIES && !list_empty( &pac_failed_cache ))
+    {
+        fe = LIST_ENTRY( list_head( &pac_failed_cache ), struct pac_failed_entry, entry );
+        list_remove( &fe->entry );
+        pac_failed_count--;
+        free( fe->config_url );
+        free( fe );
+    }
+    if ((fe = calloc( 1, sizeof(*fe) )))
+    {
+        fe->config_url = new_cfg;
+        fe->auto_detect = auto_detect;
+        fe->failed_until = now + AUTO_PROXY_CACHE_MS; /* S3: expires after 1 minute */
+        list_add_tail( &pac_failed_cache, &fe->entry );
+        pac_failed_count++;
+        new_cfg = NULL;
+    }
+    ReleaseSRWLockExclusive( &auto_proxy_lock );
+    free( new_cfg );
 }
 
 void free_proxy_candidates( struct proxy_candidate *cands, unsigned int count )
@@ -1002,9 +1201,11 @@ static BOOL append_candidate( struct proxy_candidate **cands, unsigned int *coun
 
 /* Parse a PAC return string such as "PROXY a:80; SOCKS c:1080; PROXY b:81; DIRECT"
  * into ordered candidates. SOCKS and unknown directives are skipped; DIRECT is
- * added only when the script explicitly names it. Dead proxies are filtered out. */
-static BOOL parse_pac_candidates( struct session *session, const WCHAR *raw,
-                                  struct proxy_candidate **out_cands, unsigned int *out_count )
+ * added only when the script explicitly names it (or when the result is empty).
+ * Dead proxies are filtered out; if every proxy was dead, retry them all (S4). */
+static BOOL parse_pac_candidates_pass( const WCHAR *raw, BOOL ignore_dead,
+                                       struct proxy_candidate **out_cands, unsigned int *out_count,
+                                       BOOL *saw_dead )
 {
     struct proxy_candidate *cands = NULL;
     unsigned int count = 0;
@@ -1013,6 +1214,7 @@ static BOOL parse_pac_candidates( struct session *session, const WCHAR *raw,
 
     *out_cands = NULL;
     *out_count = 0;
+    *saw_dead = FALSE;
     if (!raw || !*raw) return TRUE;
 
     while (*p)
@@ -1042,16 +1244,20 @@ static BOOL parse_pac_candidates( struct session *session, const WCHAR *raw,
         {
             WCHAR *host = NULL;
             INTERNET_PORT port = 0;
-            BOOL dead;
+            BOOL dead = FALSE;
 
             if (parse_proxy_address( start + 5, end - (start + 5), &host, &port ))
             {
-                EnterCriticalSection( &session->cs );
-                dead = is_proxy_dead_locked( session, host, port, now );
-                LeaveCriticalSection( &session->cs );
+                if (!ignore_dead)
+                {
+                    AcquireSRWLockExclusive( &auto_proxy_lock );
+                    dead = is_proxy_dead_locked( host, port, now );
+                    ReleaseSRWLockExclusive( &auto_proxy_lock );
+                }
                 if (dead)
                 {
                     TRACE( "skipping dead PAC proxy %s:%u\n", debugstr_w(host), port );
+                    *saw_dead = TRUE;
                     free( host );
                 }
                 else if (!append_candidate( &cands, &count, host, port ))
@@ -1070,6 +1276,32 @@ static BOOL parse_pac_candidates( struct session *session, const WCHAR *raw,
 
     *out_cands = cands;
     *out_count = count;
+    return TRUE;
+}
+
+static BOOL parse_pac_candidates( const WCHAR *raw, struct proxy_candidate **out_cands, unsigned int *out_count )
+{
+    BOOL saw_dead = FALSE, has_non_ws = FALSE;
+    const WCHAR *p;
+
+    *out_cands = NULL;
+    *out_count = 0;
+    if (raw)
+    {
+        for (p = raw; *p; p++)
+            if (*p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && *p != ';')
+            {
+                has_non_ws = TRUE;
+                break;
+            }
+    }
+    if (!has_non_ws)
+        return append_candidate( out_cands, out_count, NULL, 0 );
+
+    if (!parse_pac_candidates_pass( raw, FALSE, out_cands, out_count, &saw_dead ))
+        return FALSE;
+    if (!*out_count && saw_dead)
+        return parse_pac_candidates_pass( raw, TRUE, out_cands, out_count, &saw_dead );
     return TRUE;
 }
 
@@ -1109,14 +1341,17 @@ DWORD resolve_request_proxies( struct request *request, BOOL is_secure,
     INTERNET_PORT host_port = connect->hostport ? connect->hostport : (is_secure ? 443 : 80);
     const WCHAR *scheme = is_secure ? L"https" : L"http";
     WCHAR *origin = NULL, *cached_raw = NULL;
-    BOOL got_auto_result = FALSE, try_auto = FALSE, auto_detect = FALSE;
-    WCHAR *auto_url = NULL;
+    BOOL failed = FALSE, got_auto_result = FALSE;
     DWORD ret = ERROR_SUCCESS;
 
     *out_cands = NULL;
     *out_count = 0;
 
     if (!connect->hostname || !connect->hostname[0])
+        return append_candidate( out_cands, out_count, NULL, 0 ) ? ERROR_SUCCESS : ERROR_OUTOFMEMORY;
+
+    /* C5: loopback destinations never go to a PAC script or its proxy. */
+    if (is_loopback_host( connect->hostname ))
         return append_candidate( out_cands, out_count, NULL, 0 ) ? ERROR_SUCCESS : ERROR_OUTOFMEMORY;
 
     if (!session->auto_config_url && !session->auto_detect)
@@ -1129,29 +1364,13 @@ DWORD resolve_request_proxies( struct request *request, BOOL is_secure,
             swprintf( origin, olen, ipv6 ? L"%s://[%s]:%u" : L"%s://%s:%u", scheme, connect->hostname, host_port );
     }
 
-    EnterCriticalSection( &session->cs );
-    if (!session->auto_proxy_failed)
-    {
-        if (origin && session->auto_proxy_valid && session->auto_proxy_origin &&
-            !wcsicmp( session->auto_proxy_origin, origin ) &&
-            GetTickCount64() - session->auto_proxy_time < AUTO_PROXY_CACHE_MS)
-        {
-            got_auto_result = TRUE;
-            if (session->auto_proxy_raw)
-                cached_raw = wcsdup( session->auto_proxy_raw );
-        }
-        else
-        {
-            try_auto = TRUE;
-            auto_detect = session->auto_detect;
-            auto_url = session->auto_config_url;
-        }
-    }
-    LeaveCriticalSection( &session->cs );
+    if (origin)
+        lookup_pac_cache( session->auto_config_url, session->auto_detect, origin, &failed, &got_auto_result, &cached_raw );
 
-    if (try_auto && origin)
+    if (!failed && !got_auto_result && origin)
     {
-        const WCHAR *path = request->path ? request->path : L"/";
+        /* C5: for https, never pass path, query, or user info to the PAC script. */
+        const WCHAR *path = (!is_secure && request->path) ? request->path : L"/";
         size_t ulen = wcslen( origin ) + wcslen( path ) + 1;
         WCHAR *url = malloc( ulen * sizeof(WCHAR) );
         WINHTTP_AUTOPROXY_OPTIONS opts;
@@ -1161,21 +1380,21 @@ DWORD resolve_request_proxies( struct request *request, BOOL is_secure,
 
         memset( &opts, 0, sizeof(opts) );
         memset( &info, 0, sizeof(info) );
-        if (auto_detect)
+        if (session->auto_detect)
         {
             opts.dwFlags |= WINHTTP_AUTOPROXY_AUTO_DETECT;
             opts.dwAutoDetectFlags = WINHTTP_AUTO_DETECT_TYPE_DHCP | WINHTTP_AUTO_DETECT_TYPE_DNS_A;
         }
-        if (auto_url)
+        if (session->auto_config_url)
         {
             opts.dwFlags |= WINHTTP_AUTOPROXY_CONFIG_URL;
-            opts.lpszAutoConfigUrl = auto_url;
+            opts.lpszAutoConfigUrl = session->auto_config_url;
         }
 
         if (url)
         {
             swprintf( url, ulen, L"%s%s", origin, path );
-            /* Do not hold session->cs while fetching or running the PAC script.
+            /* Do not hold any lock while fetching or running the PAC script.
              * download_script opens its own NO_PROXY session, so no recursion. */
             ok = get_proxy_for_url( session, url, &opts, &info, AUTO_PROXY_TIMEOUT_MS, &rawW );
             free( url );
@@ -1183,49 +1402,17 @@ DWORD resolve_request_proxies( struct request *request, BOOL is_secure,
 
         if (ok)
         {
-            WCHAR *new_origin, *new_raw = NULL;
-            WCHAR *old_origin, *old_raw;
-
             got_auto_result = TRUE;
-            if (rawW)
-            {
-                cached_raw = rawW;
-                new_raw = wcsdup( rawW );
-            }
-            new_origin = wcsdup( origin );
-
-            EnterCriticalSection( &session->cs );
-            old_origin = session->auto_proxy_origin;
-            old_raw = session->auto_proxy_raw;
-            if (new_origin && (!rawW || new_raw))
-            {
-                session->auto_proxy_origin = new_origin;
-                session->auto_proxy_raw = new_raw;
-                session->auto_proxy_time = GetTickCount64();
-                session->auto_proxy_valid = TRUE;
-                new_origin = new_raw = NULL;
-            }
-            else
-            {
-                old_origin = old_raw = NULL;
-            }
-            LeaveCriticalSection( &session->cs );
-
-            free( old_origin );
-            free( old_raw );
-            free( new_origin );
-            free( new_raw );
+            cached_raw = rawW;
+            store_pac_result( session->auto_config_url, session->auto_detect, origin, rawW );
             GlobalFree( info.lpszProxy );
             GlobalFree( info.lpszProxyBypass );
         }
         else
         {
-            WARN( "auto-proxy resolution failed for %s (err %lu); falling back for session %p\n",
-                  debugstr_w(origin), GetLastError(), session );
-            EnterCriticalSection( &session->cs );
-            session->auto_proxy_failed = TRUE;
-            session->auto_proxy_valid = FALSE;
-            LeaveCriticalSection( &session->cs );
+            WARN( "auto-proxy resolution failed for %s (err %lu); caching failure for 60s\n",
+                  debugstr_w(origin), GetLastError() );
+            store_pac_failure( session->auto_config_url, session->auto_detect );
             free( rawW );
         }
     }
@@ -1234,7 +1421,7 @@ DWORD resolve_request_proxies( struct request *request, BOOL is_secure,
 
     if (got_auto_result)
     {
-        if (!parse_pac_candidates( session, cached_raw, out_cands, out_count ))
+        if (!parse_pac_candidates( cached_raw, out_cands, out_count ))
             ret = ERROR_OUTOFMEMORY;
         free( cached_raw );
         return ret;
@@ -1583,6 +1770,11 @@ static BOOL request_query_option( struct object_header *hdr, DWORD option, void 
         SECURITY_STATUS status;
         DWORD size;
 
+        if (!request->netconn || !request->netconn->secure)
+        {
+            SetLastError( ERROR_WINHTTP_INCORRECT_HANDLE_STATE );
+            return FALSE;
+        }
         status = QueryContextAttributesW( &request->netconn->ssl_ctx, SECPKG_ATTR_ENDPOINT_BINDINGS, (void *)&cbt );
         if (status != SEC_E_OK) return FALSE;
 
@@ -2885,13 +3077,21 @@ static void cache_script( const WCHAR *url, char *buffer, DWORD size )
     ReleaseSRWLockExclusive( &cache_lock );
 }
 
+static DWORD pac_remaining_ms( ULONGLONG deadline )
+{
+    ULONGLONG now = GetTickCount64();
+    if (now >= deadline) return 0;
+    return (DWORD)min( deadline - now, (ULONGLONG)PAC_DOWNLOAD_DEADLINE_MS );
+}
+
 static char *download_script( const WCHAR *url, DWORD *out_size, DWORD timeout_ms )
 {
     static const WCHAR *acceptW[] = {L"*/*", NULL};
     HINTERNET ses, con = NULL, req = NULL;
     WCHAR *hostname;
     URL_COMPONENTSW uc;
-    DWORD status, size = sizeof(status), offset, to_read, bytes_read, flags = 0;
+    DWORD status, size = sizeof(status), offset, to_read, bytes_read, flags = 0, rem;
+    ULONGLONG deadline;
     char *tmp, *buffer = NULL;
 
     *out_size = 0;
@@ -2911,16 +3111,19 @@ static char *download_script( const WCHAR *url, DWORD *out_size, DWORD timeout_m
     memcpy( hostname, uc.lpszHostName, uc.dwHostNameLength * sizeof(WCHAR) );
     hostname[uc.dwHostNameLength] = 0;
 
+    /* C6: single deadline across the entire PAC download, capped at MAX_PAC_SCRIPT_SIZE (1 MB). */
+    deadline = GetTickCount64() + (timeout_ms ? timeout_ms : PAC_DOWNLOAD_DEADLINE_MS);
+
     if (!(ses = WinHttpOpen( NULL, WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0 ))) goto done;
-    if (timeout_ms)
-        WinHttpSetTimeouts( ses, timeout_ms, timeout_ms, timeout_ms, timeout_ms );
-    else
-        WinHttpSetTimeouts( ses, 5000, 60000, 30000, 30000 );
+    if (!(rem = pac_remaining_ms( deadline ))) goto done;
+    WinHttpSetTimeouts( ses, rem, rem, rem, rem );
     if (!(con = WinHttpConnect( ses, hostname, uc.nPort, 0 ))) goto done;
     if (uc.nScheme == INTERNET_SCHEME_HTTPS) flags |= WINHTTP_FLAG_SECURE;
     if (!(req = WinHttpOpenRequest( con, NULL, uc.lpszUrlPath, NULL, NULL, acceptW, flags ))) goto done;
     if (!WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 )) goto done;
 
+    if (!(rem = pac_remaining_ms( deadline ))) goto done;
+    WinHttpSetTimeouts( req, rem, rem, rem, rem );
     if (!WinHttpReceiveResponse( req, 0 )) goto done;
     if (!WinHttpQueryHeaders( req, WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER, NULL, &status,
         &size, NULL ) || status != HTTP_STATUS_OK) goto done;
@@ -2931,6 +3134,34 @@ static char *download_script( const WCHAR *url, DWORD *out_size, DWORD timeout_m
     offset = 0;
     for (;;)
     {
+        if (!(rem = pac_remaining_ms( deadline )))
+        {
+            WARN( "PAC script download exceeded deadline\n" );
+            free( buffer );
+            buffer = NULL;
+            *out_size = 0;
+            goto done;
+        }
+        WinHttpSetTimeouts( req, rem, rem, rem, rem );
+        if (offset >= MAX_PAC_SCRIPT_SIZE)
+        {
+            char extra;
+            if (!WinHttpReadData( req, &extra, 1, &bytes_read ))
+            {
+                free( buffer );
+                buffer = NULL;
+                *out_size = 0;
+                goto done;
+            }
+            if (bytes_read)
+            {
+                WARN( "PAC script exceeds %u byte limit\n", MAX_PAC_SCRIPT_SIZE );
+                free( buffer );
+                buffer = NULL;
+                *out_size = 0;
+            }
+            goto done;
+        }
         if (!WinHttpReadData( req, buffer + offset, to_read, &bytes_read ))
         {
             free( buffer );
@@ -2942,11 +3173,10 @@ static char *download_script( const WCHAR *url, DWORD *out_size, DWORD timeout_m
         to_read -= bytes_read;
         offset += bytes_read;
         *out_size += bytes_read;
-        if (!to_read)
+        if (!to_read && offset < MAX_PAC_SCRIPT_SIZE)
         {
-            to_read = size;
-            size *= 2;
-            if (!(tmp = realloc( buffer, size )))
+            DWORD new_size = (size > MAX_PAC_SCRIPT_SIZE / 2) ? MAX_PAC_SCRIPT_SIZE : size * 2;
+            if (!(tmp = realloc( buffer, new_size )))
             {
                 free( buffer );
                 buffer = NULL;
@@ -2954,6 +3184,8 @@ static char *download_script( const WCHAR *url, DWORD *out_size, DWORD timeout_m
                 goto done;
             }
             buffer = tmp;
+            to_read = new_size - offset;
+            size = new_size;
         }
     }
 
@@ -3036,7 +3268,8 @@ static BOOL run_script( char *script, DWORD size, const WCHAR *url, WINHTTP_PROX
     buffer.dwScriptBufferSize = size;
 
     /* jsproxy stores one global script across init/get/deinit; hold jsproxy_lock
-     * only around script execution, never around download_script(). */
+     * only around script execution, never around download_script().
+     * Known gap (S7): an endless/slow PAC script blocks jsproxy_lock for all threads. */
     AcquireSRWLockExclusive( &jsproxy_lock );
     if (InternetInitializeAutoProxyDll( 0, NULL, NULL, NULL, &buffer ))
     {
