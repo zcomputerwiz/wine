@@ -315,6 +315,7 @@ typedef struct tagLISTVIEW_INFO
   /* colors */
   HBRUSH hBkBrush;
   COLORREF clrBk;
+  BOOL bDefaultBk;              /* clrBk is the window color, not a program's choice */
   COLORREF clrText;
   COLORREF clrTextBk;
   HBITMAP hBkBitmap;
@@ -8462,6 +8463,14 @@ static BOOL LISTVIEW_SetBkColor(LISTVIEW_INFO *infoPtr, COLORREF color)
     return TRUE;
 }
 
+/* The system colors have changed: a list that no program gave a background follows them. */
+static void LISTVIEW_RefreshBkColor(LISTVIEW_INFO *infoPtr)
+{
+    if (!infoPtr->bDefaultBk || infoPtr->clrBk == CLR_NONE || infoPtr->clrBk == comctl32_color.clrWindow) return;
+    LISTVIEW_SetBkColor(infoPtr, comctl32_color.clrWindow);
+    InvalidateRect(infoPtr->hwndSelf, NULL, TRUE);
+}
+
 static BOOL LISTVIEW_SetBkImage(LISTVIEW_INFO *infoPtr, const LVBKIMAGEW *image, BOOL isW)
 {
     TRACE("%08lx, %p, %p, %u, %d, %d\n", image->ulFlags, image->hbm, image->pszImage,
@@ -10124,6 +10133,7 @@ static LRESULT LISTVIEW_NCCreate(HWND hwnd, WPARAM wParam, const CREATESTRUCTW *
   infoPtr->clrText = CLR_DEFAULT;
   infoPtr->clrTextBk = CLR_DEFAULT;
   LISTVIEW_SetBkColor(infoPtr, comctl32_color.clrWindow);
+  infoPtr->bDefaultBk = TRUE;
 
   /* set default values */
   infoPtr->nFocusedItem = -1;
@@ -12250,6 +12260,7 @@ LISTVIEW_WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
     return LISTVIEW_Scroll(infoPtr, (INT)wParam, (INT)lParam);
 
   case LVM_SETBKCOLOR:
+    infoPtr->bDefaultBk = FALSE;
     return LISTVIEW_SetBkColor(infoPtr, (COLORREF)lParam);
 
   case LVM_SETBKIMAGEA:
@@ -12490,11 +12501,17 @@ LISTVIEW_WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
 
   case WM_SYSCOLORCHANGE:
     COMCTL32_RefreshSysColors();
+    LISTVIEW_RefreshBkColor(infoPtr);
     return 0;
 
 /*	case WM_TIMER: */
   case WM_THEMECHANGED:
-    return COMCTL32_ThemeChanged(infoPtr->hwndSelf, L"ListView", TRUE, TRUE);
+  {
+    LRESULT ret = COMCTL32_ThemeChanged(infoPtr->hwndSelf, L"ListView", TRUE, TRUE);
+
+    LISTVIEW_RefreshBkColor(infoPtr);
+    return ret;
+  }
 
   case WM_VSCROLL:
     return LISTVIEW_VScroll(infoPtr, (INT)LOWORD(wParam), 0);

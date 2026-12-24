@@ -1303,7 +1303,7 @@ static BOOL paint_high_contrast_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, D
                         (order[i] == NCFRAME_BTN_CLOSE && pressed == NCFRAME_BTN_CLOSE && (flags & NCFRAME_GRAYED));
         BOOL down = pressed == order[i] && (flags & NCFRAME_DOWN);
         COLORREF face = GetSysColor(down ? COLOR_HIGHLIGHT : COLOR_BTNFACE), mark = GetSysColor(down ? COLOR_HIGHLIGHTTEXT : COLOR_BTNTEXT);
-        HGDIOBJ old_pen, old_brush;
+        int line = max(1, MulDiv(3, dpi, 96)), rows = MulDiv(8, dpi, 96), row;
         RECT box;
 
         if (disabled)
@@ -1316,44 +1316,53 @@ static BOOL paint_high_contrast_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, D
             face = flat8_overlay(frame, face, 102);
             mark = flat8_overlay(frame, mark, 102);
         }
-        SetRect(&box, x - button_w + 1, top, x, top + button_h);
+        SetRect(&box, x - button_w + (active ? 1 : 2), top, x, top + button_h);
         if (rtl) SetRect(&box, w - box.right, box.top, w - box.left, box.bottom);
         brush = CreateSolidBrush(face);
         FillRect(hdc, &box, brush);
         DeleteObject(brush);
-        InflateRect(&box, -(box.right - box.left - glyph) / 2, -(box.bottom - box.top - glyph) / 2);
+        box.left = (box.left + box.right - glyph) / 2;
         box.right = box.left + glyph;
+        box.top += (box.bottom - box.top - glyph) / 2;
         box.bottom = box.top + glyph;
-        old_pen = SelectObject(hdc, CreatePen(PS_SOLID, max(2, MulDiv(2, dpi, 96)), mark));
-        old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        brush = CreateSolidBrush(mark);
         if (order[i] == NCFRAME_BTN_CLOSE)
         {
-            MoveToEx(hdc, box.left, box.top, NULL);
-            LineTo(hdc, box.right, box.bottom);
-            MoveToEx(hdc, box.right, box.top, NULL);
-            LineTo(hdc, box.left, box.bottom);
+            /* a cross of thick lines, a row at a time */
+            for (row = 0; row < rows; row++)
+            {
+                int step = MulDiv(min(row, rows - 1 - row), glyph - 1 - line, rows - 2), y = box.top + (glyph - rows) + row;
+
+                SetRect(&r, box.left + step, y, box.left + step + line, y + 1);
+                FillRect(hdc, &r, brush);
+                SetRect(&r, box.right - 1 - line - step, y, box.right - 1 - step, y + 1);
+                FillRect(hdc, &r, brush);
+            }
         }
         else if (order[i] == NCFRAME_BTN_MIN)
         {
-            MoveToEx(hdc, box.left, box.bottom - 1, NULL);
-            LineTo(hdc, box.right, box.bottom - 1);
+            box.top = box.bottom - line;
+            FillRect(hdc, &box, brush);
         }
         else
         {
+            line = max(1, MulDiv(2, dpi, 96));
+            box.top = box.bottom - rows;
             if (max)
             {
-                int step = MulDiv(3, dpi, 96);
-
-                MoveToEx(hdc, box.left + step, box.top, NULL);
-                LineTo(hdc, box.right, box.top);
-                LineTo(hdc, box.right, box.bottom - step);
-                box.top += step;
-                box.right -= step;
+                /* the window behind it */
+                SetRect(&r, box.left + line, box.top - line, box.right + line, box.top);
+                FillRect(hdc, &r, brush);
+                SetRect(&r, box.right, box.top, box.right + line, box.bottom - line);
+                FillRect(hdc, &r, brush);
             }
-            Rectangle(hdc, box.left, box.top, box.right + 1, box.bottom);
+            for (row = 0; row < line; row++)
+            {
+                FrameRect(hdc, &box, brush);
+                InflateRect(&box, -1, -1);
+            }
         }
-        SelectObject(hdc, old_brush);
-        DeleteObject(SelectObject(hdc, old_pen));
+        DeleteObject(brush);
     }
     /* where win32u finds the buttons for the mouse */
     if (count) SetPropW(hwnd, L"__wine_nc_buttons", ULongToHandle(NCFRAME_BUTTONS(button_w, button_w, right, min(top, 31), button_h)));
