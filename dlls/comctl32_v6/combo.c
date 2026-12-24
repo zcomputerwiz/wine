@@ -689,6 +689,7 @@ static void CBPaintText(HEADCOMBO *lphc, HDC hdc_paint)
      UINT itemState = ODS_COMBOBOXEDIT;
      HFONT hPrevFont = (lphc->hFont) ? SelectObject(hdc, lphc->hFont) : 0;
      HBRUSH hPrevBrush, hBkgBrush;
+     int mode = 0;
 
      /*
       * Give ourselves some space.
@@ -743,13 +744,14 @@ static void CBPaintText(HEADCOMBO *lphc, HDC hdc_paint)
 	   SetTextColor( hdc, GetSysColor( COLOR_HIGHLIGHTTEXT ) );
        }
 
-       if (frame) SetBkMode( hdc, TRANSPARENT );
+       if (frame) mode = SetBkMode( hdc, TRANSPARENT );
        ExtTextOutW( hdc,
 		    rectEdit.left + 1,
 		    rectEdit.top + 1,
 		    (frame ? 0 : ETO_OPAQUE) | ETO_CLIPPED,
 		    &rectEdit,
 		    pText ? pText : L"" , size, NULL );
+       if (mode) SetBkMode( hdc, mode );
 
        if(lphc->wState & CBF_FOCUSED && !(lphc->wState & CBF_DROPPED)
           && !(frame && (SendMessageW( lphc->self, WM_QUERYUISTATE, 0, 0 ) & UISF_HIDEFOCUS)))
