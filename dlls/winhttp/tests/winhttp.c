@@ -8383,6 +8383,101 @@ done:
     proxy_test_server_stop( &direct, td );
 }
 
+struct cut_server
+{
+    SOCKET s;
+    const char *reply;
+};
+
+static DWORD CALLBACK cut_server_thread( void *arg )
+{
+    struct cut_server *srv = arg;
+    struct linger linger = { 1, 0 };
+    char buf[1024];
+    int len = 0, ret;
+    SOCKET c;
+
+    c = accept( srv->s, NULL, NULL );
+    if (c == INVALID_SOCKET) return 1;
+    while (len < sizeof(buf) - 1 && (ret = recv( c, buf + len, sizeof(buf) - 1 - len, 0 )) > 0)
+    {
+        len += ret;
+        buf[len] = 0;
+        if (strstr( buf, "\r\n\r\n" )) break;
+    }
+    send( c, srv->reply, strlen( srv->reply ), 0 );
+    Sleep( 300 ); /* the client has read this much when the connection is reset */
+    setsockopt( c, SOL_SOCKET, SO_LINGER, (char *)&linger, sizeof(linger) );
+    closesocket( c );
+    return 0;
+}
+
+static void test_reset_in_headers(void)
+{
+    static const char *replies[] =
+    {
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Hal",
+        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nX-Hal",
+        "HTTP/1.1 200 OK\r\nX-Whole: 1\r\nX-Hal",
+        "HTTP/1.1 200 OK\r\nX-Whole: 1\r\n",
+        "HTTP/1.1 200",
+    };
+    DWORD decompression = WINHTTP_DECOMPRESSION_FLAG_ALL, count, total;
+    HINTERNET ses, con, req;
+    struct sockaddr_in addr;
+    struct cut_server srv;
+    unsigned int i;
+    HANDLE thread;
+    WSADATA data;
+    char buf[512];
+    BOOL ret;
+    int len;
+
+    WSAStartup( MAKEWORD(2,2), &data );
+    for (i = 0; i < ARRAY_SIZE(replies); i++)
+    {
+        winetest_push_context( "%u", i );
+        srv.reply = replies[i];
+        srv.s = socket( AF_INET, SOCK_STREAM, 0 );
+        memset( &addr, 0, sizeof(addr) );
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl( INADDR_LOOPBACK );
+        len = sizeof(addr);
+        ret = !bind( srv.s, (struct sockaddr *)&addr, sizeof(addr) ) && !listen( srv.s, 1 ) &&
+              !getsockname( srv.s, (struct sockaddr *)&addr, &len );
+        ok( ret, "no server, error %d\n", WSAGetLastError() );
+        thread = CreateThread( NULL, 0, cut_server_thread, &srv, 0, NULL );
+
+        ses = WinHttpOpen( L"winetest", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0 );
+        ok( ses != NULL, "got %lu\n", GetLastError() );
+        WinHttpSetOption( ses, WINHTTP_OPTION_DECOMPRESSION, &decompression, sizeof(decompression) );
+        con = WinHttpConnect( ses, L"127.0.0.1", ntohs( addr.sin_port ), 0 );
+        ok( con != NULL, "got %lu\n", GetLastError() );
+        req = WinHttpOpenRequest( con, L"GET", L"/", NULL, NULL, NULL, 0 );
+        ok( req != NULL, "got %lu\n", GetLastError() );
+        ret = WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 );
+        ok( ret, "got %lu\n", GetLastError() );
+
+        ret = WinHttpReceiveResponse( req, NULL );
+        for (total = 0; ret; total += count)
+        {
+            count = 0;
+            ret = WinHttpReadData( req, buf, sizeof(buf), &count );
+            if (!count || total > 65536) break;
+        }
+        ok( !total, "got %lu bytes of a body that never came\n", total );
+
+        WinHttpCloseHandle( req );
+        WinHttpCloseHandle( con );
+        WinHttpCloseHandle( ses );
+        WaitForSingleObject( thread, 10000 );
+        CloseHandle( thread );
+        closesocket( srv.s );
+        winetest_pop_context();
+    }
+    WSACleanup();
+}
+
 START_TEST (winhttp)
 {
     struct server_info si;
@@ -8397,6 +8492,7 @@ START_TEST (winhttp)
     pWinHttpWebSocketShutdown = (void *)GetProcAddress(mod, "WinHttpWebSocketShutdown");
     pWinHttpWebSocketReceive = (void *)GetProcAddress(mod, "WinHttpWebSocketReceive");
 
+    test_reset_in_headers();
     test_WinHttpOpenRequest();
     test_WinHttpSendRequest();
     test_connect_error();

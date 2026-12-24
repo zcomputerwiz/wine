@@ -3175,11 +3175,11 @@ static DWORD read_more_data( struct request *request )
     if (!request->netconn) return ERROR_WINHTTP_INCORRECT_HANDLE_STATE;
     max_len = sizeof(request->read.buf) - request->read.size;
 
-    ret = netconn_recv( request->netconn, request->read.buf + request->read.size, max_len, 0, &len );
+    if ((ret = netconn_recv( request->netconn, request->read.buf + request->read.size, max_len, 0, &len ))) return ret;
 
     request->reply_len += len;
     request->read.size += len;
-    return ret;
+    return ERROR_SUCCESS;
 }
 
 static DWORD read_line( struct request *request, DWORD *len )

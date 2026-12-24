@@ -30,6 +30,7 @@
 #include "ole2.h"
 #include "dispex.h"
 #include "activscp.h"
+#include "objsafe.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(jsproxy);
@@ -474,6 +475,20 @@ static BSTR include_pac_utils( const WCHAR *script )
 #define IActiveScriptParse_ParseScriptText IActiveScriptParse32_ParseScriptText
 #endif
 
+/* The script comes from the network: it may compute and look up names, and create no objects. The site has no security
+ * manager, so the engine refuses every one. */
+static HRESULT restrict_engine( IActiveScript *engine )
+{
+    static const DWORD options = INTERFACESAFE_FOR_UNTRUSTED_DATA | INTERFACE_USES_SECURITY_MANAGER;
+    IObjectSafety *safety;
+    HRESULT hr;
+
+    if ((hr = IActiveScript_QueryInterface( engine, &IID_IObjectSafety, (void **)&safety )) != S_OK) return hr;
+    hr = IObjectSafety_SetInterfaceSafetyOptions( safety, &IID_IActiveScriptParse, options, options );
+    IObjectSafety_Release( safety );
+    return hr;
+}
+
 static BOOL run_script( const WCHAR *script, const WCHAR *url, const WCHAR *hostname, char **result_str, DWORD *result_len )
 {
     IActiveScriptParse *parser = NULL;
@@ -487,6 +502,7 @@ static BOOL run_script( const WCHAR *script, const WCHAR *url, const WCHAR *host
     DISPPARAMS params;
     HRESULT hr, init;
 
+    VariantInit( &retval );
     init = CoInitialize( NULL );
     hr = CLSIDFromProgID( L"JScript", &clsid );
     if (hr != S_OK) goto done;
@@ -494,6 +510,12 @@ static BOOL run_script( const WCHAR *script, const WCHAR *url, const WCHAR *host
     hr = CoCreateInstance( &clsid, NULL, CLSCTX_INPROC_SERVER|CLSCTX_INPROC_HANDLER,
                            &IID_IActiveScript, (void **)&engine );
     if (hr != S_OK) goto done;
+
+    if ((hr = restrict_engine( engine )) != S_OK)
+    {
+        ERR( "cannot restrict the script engine, not running the script: %#lx\n", hr );
+        goto done;
+    }
 
     hr = IActiveScript_QueryInterface( engine, &IID_IActiveScriptParse, (void **)&parser );
     if (hr != S_OK) goto done;
@@ -540,7 +562,8 @@ static BOOL run_script( const WCHAR *script, const WCHAR *url, const WCHAR *host
         WARN("script failed 0x%08lx\n", hr);
         goto done;
     }
-    if ((*result_str = strdupWA( V_BSTR( &retval ) )))
+    if (V_VT( &retval ) != VT_BSTR) WARN( "script returned type %d, not a string\n", V_VT( &retval ) );
+    else if ((*result_str = strdupWA( V_BSTR( &retval ) )))
     {
         TRACE( "result: %s\n", debugstr_a(*result_str) );
         *result_len = strlen( *result_str ) + 1;
