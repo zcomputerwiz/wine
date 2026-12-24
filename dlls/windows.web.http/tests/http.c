@@ -2531,6 +2531,664 @@ static void test_ignorable_cert_errors_and_validation_event(void)
     IHttpBaseProtocolFilter_Release( filter );
 }
 
+/* ---- Live TLS ServerCustomValidationRequested & Certificate tests ---- */
+
+enum tls_handler_mode
+{
+    TLS_MODE_NOP,
+    TLS_MODE_INSPECT,
+    TLS_MODE_REJECT,
+    TLS_MODE_FAIL_HR,
+    TLS_MODE_DEFER_COMPLETE,
+    TLS_MODE_DEFER_REJECT,
+    TLS_MODE_DEFER_HANG,
+};
+
+struct tls_val_handler
+{
+    ITypedEventHandler_HttpBaseProtocolFilter_HttpServerCustomValidationRequestedEventArgs iface;
+    LONG ref;
+    enum tls_handler_mode mode;
+    LONG calls;
+    IHttpRequestMessage *expected_req;
+    const char *expected_serial_hex;
+    const char *expected_sha1_hex;
+    const char *expected_sha256_hex;
+    BOOL inspect_ok;
+    CRITICAL_SECTION cs;
+    IDeferral *held_deferral;
+    HANDLE thread;
+};
+
+struct tls_defer_arg
+{
+    IHttpServerCustomValidationRequestedEventArgs *args;
+    IDeferral *deferral;
+    DWORD delay_ms;
+    BOOL reject;
+};
+
+static DWORD WINAPI tls_defer_thread( LPVOID p )
+{
+    struct tls_defer_arg *a = p;
+    Sleep( a->delay_ms );
+    if (a->reject)
+        IHttpServerCustomValidationRequestedEventArgs_Reject( a->args );
+    IDeferral_Complete( a->deferral );
+    IDeferral_Release( a->deferral );
+    IHttpServerCustomValidationRequestedEventArgs_Release( a->args );
+    free( a );
+    return 0;
+}
+
+static BOOL parse_hex_bytes( const char *hex, BYTE *out, UINT32 *out_len, UINT32 cap )
+{
+    UINT32 n = 0;
+    const char *p = hex;
+
+    if (!hex || !*hex) return FALSE;
+    while (*p)
+    {
+        unsigned int hi, lo;
+        while (*p == ':' || *p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        if (p[0] >= '0' && p[0] <= '9') hi = p[0] - '0';
+        else if (p[0] >= 'a' && p[0] <= 'f') hi = p[0] - 'a' + 10;
+        else if (p[0] >= 'A' && p[0] <= 'F') hi = p[0] - 'A' + 10;
+        else return FALSE;
+        if (!p[1]) return FALSE;
+        if (p[1] >= '0' && p[1] <= '9') lo = p[1] - '0';
+        else if (p[1] >= 'a' && p[1] <= 'f') lo = p[1] - 'a' + 10;
+        else if (p[1] >= 'A' && p[1] <= 'F') lo = p[1] - 'A' + 10;
+        else return FALSE;
+        if (n >= cap) return FALSE;
+        out[n++] = (BYTE)((hi << 4) | lo);
+        p += 2;
+    }
+    *out_len = n;
+    return n > 0;
+}
+
+static void inspect_tls_args( struct tls_val_handler *h, IHttpBaseProtocolFilter *sender,
+                              IHttpServerCustomValidationRequestedEventArgs *args )
+{
+    IVector_ChainValidationResult *ig = NULL;
+    IHttpRequestMessage *req = NULL;
+    ICertificate *cert = NULL;
+    ICertificate2 *cert2 = NULL;
+    IVectorView_ChainValidationResult *errs = NULL;
+    IVectorView_Certificate *inters = NULL;
+    SocketSslErrorSeverity sev = -1;
+    UINT32 count = 0, i, sz = 0;
+    BYTE *bytes = NULL;
+    BYTE expected[64];
+    UINT32 expected_len = 0;
+    IBuffer *blob = NULL;
+    HSTRING hs = NULL, alg = NULL;
+    DateTime vf = {0}, vt = {0};
+    FILETIME now_ft;
+    INT64 now_t;
+    BOOL saw_untrusted = FALSE, saw_invalid_name = FALSE;
+    HRESULT hr;
+
+    h->inspect_ok = TRUE;
+
+    /* Must not hold any internal filter lock while invoking the handler. */
+    hr = IHttpBaseProtocolFilter_get_IgnorableServerCertificateErrors( sender, &ig );
+    ok( hr == S_OK && ig != NULL, "case 2: get_IgnorableServerCertificateErrors hr %#lx.\n", hr );
+    if (ig) IVector_ChainValidationResult_Release( ig );
+
+    hr = IHttpServerCustomValidationRequestedEventArgs_get_RequestMessage( args, &req );
+    ok( hr == S_OK && req == h->expected_req, "case 2: RequestMessage hr %#lx, %p vs %p.\n",
+        hr, req, h->expected_req );
+    if (req) IHttpRequestMessage_Release( req );
+
+    hr = IHttpServerCustomValidationRequestedEventArgs_get_ServerCertificate( args, &cert );
+    ok( hr == S_OK && cert != NULL, "case 2: ServerCertificate hr %#lx, cert %p.\n", hr, cert );
+    if (cert)
+    {
+        hr = ICertificate_get_Subject( cert, &hs );
+        ok( hr == S_OK && hs != NULL, "case 2: Subject hr %#lx.\n", hr );
+        if (SUCCEEDED(hr) && hs)
+        {
+            trace( "case 2: Subject=%s\n", wine_dbgstr_w( WindowsGetStringRawBuffer( hs, NULL ) ) );
+            ok( WindowsGetStringLen( hs ) > 0, "case 2: Subject is empty.\n" );
+            WindowsDeleteString( hs );
+        }
+
+        hs = NULL;
+        hr = ICertificate_get_Issuer( cert, &hs );
+        ok( hr == S_OK && hs != NULL, "case 2: Issuer hr %#lx.\n", hr );
+        if (SUCCEEDED(hr) && hs)
+        {
+            trace( "case 2: Issuer=%s\n", wine_dbgstr_w( WindowsGetStringRawBuffer( hs, NULL ) ) );
+            ok( WindowsGetStringLen( hs ) > 0, "case 2: Issuer is empty.\n" );
+            WindowsDeleteString( hs );
+        }
+
+        bytes = NULL; sz = 0;
+        hr = ICertificate_get_SerialNumber( cert, &sz, &bytes );
+        ok( hr == S_OK && sz > 0 && bytes != NULL, "case 2: SerialNumber hr %#lx, sz %u.\n", hr, sz );
+        if (SUCCEEDED(hr) && bytes && h->expected_serial_hex &&
+            parse_hex_bytes( h->expected_serial_hex, expected, &expected_len, sizeof(expected) ))
+        {
+            ok( sz == expected_len && !memcmp( bytes, expected, expected_len ),
+                "case 2: SerialNumber mismatch (got %u bytes, expected %u).\n", sz, expected_len );
+        }
+        CoTaskMemFree( bytes );
+
+        bytes = NULL; sz = 0;
+        hr = ICertificate_GetHashValue( cert, &sz, &bytes );
+        ok( hr == S_OK && sz == 20 && bytes != NULL, "case 2: GetHashValue hr %#lx, sz %u.\n", hr, sz );
+        if (SUCCEEDED(hr) && bytes && h->expected_sha1_hex &&
+            parse_hex_bytes( h->expected_sha1_hex, expected, &expected_len, sizeof(expected) ))
+        {
+            ok( sz == expected_len && !memcmp( bytes, expected, expected_len ),
+                "case 2: SHA-1 hash mismatch.\n" );
+        }
+        CoTaskMemFree( bytes );
+
+        alg = make_hstr( L"SHA256" );
+        bytes = NULL; sz = 0;
+        hr = ICertificate_GetHashValueWithAlgorithm( cert, alg, &sz, &bytes );
+        WindowsDeleteString( alg );
+        ok( hr == S_OK && sz == 32 && bytes != NULL,
+            "case 2: GetHashValueWithAlgorithm(SHA256) hr %#lx, sz %u.\n", hr, sz );
+        if (SUCCEEDED(hr) && bytes && h->expected_sha256_hex &&
+            parse_hex_bytes( h->expected_sha256_hex, expected, &expected_len, sizeof(expected) ))
+        {
+            ok( sz == expected_len && !memcmp( bytes, expected, expected_len ),
+                "case 2: SHA-256 hash mismatch.\n" );
+        }
+        CoTaskMemFree( bytes );
+
+        GetSystemTimeAsFileTime( &now_ft );
+        now_t = ((INT64)now_ft.dwHighDateTime << 32) | now_ft.dwLowDateTime;
+        hr = ICertificate_get_ValidFrom( cert, &vf );
+        ok( hr == S_OK && vf.UniversalTime < now_t, "case 2: ValidFrom hr %#lx.\n", hr );
+        hr = ICertificate_get_ValidTo( cert, &vt );
+        ok( hr == S_OK && vt.UniversalTime > now_t, "case 2: ValidTo hr %#lx.\n", hr );
+
+        hr = ICertificate_GetCertificateBlob( cert, &blob );
+        ok( hr == S_OK && blob != NULL, "case 2: GetCertificateBlob hr %#lx.\n", hr );
+        if (blob)
+        {
+            UINT32 blen = 0;
+            IBuffer_get_Length( blob, &blen );
+            ok( blen > 0, "case 2: certificate blob is empty.\n" );
+            IBuffer_Release( blob );
+        }
+
+        hs = NULL;
+        hr = ICertificate_get_FriendlyName( cert, &hs );
+        ok( hr == S_OK && !wcscmp( WindowsGetStringRawBuffer( hs, NULL ), L"" ),
+            "case 2: initial FriendlyName hr %#lx, %s.\n", hr, debugstr_hstring( hs ) );
+        WindowsDeleteString( hs );
+        hs = make_hstr( L"probe-friendly" );
+        hr = ICertificate_put_FriendlyName( cert, hs );
+        WindowsDeleteString( hs );
+        ok( hr == S_OK, "case 2: put_FriendlyName hr %#lx.\n", hr );
+        hs = NULL;
+        hr = ICertificate_get_FriendlyName( cert, &hs );
+        ok( hr == S_OK && !wcscmp( WindowsGetStringRawBuffer( hs, NULL ), L"probe-friendly" ),
+            "case 2: get_FriendlyName hr %#lx, %s.\n", hr, debugstr_hstring( hs ) );
+        WindowsDeleteString( hs );
+
+        hr = ICertificate_QueryInterface( cert, &IID_ICertificate2, (void **)&cert2 );
+        ok( hr == S_OK && cert2 != NULL, "case 2: QI ICertificate2 hr %#lx.\n", hr );
+        if (cert2)
+        {
+            hs = NULL;
+            hr = ICertificate2_get_KeyAlgorithmName( cert2, &hs );
+            ok( hr == S_OK && !wcscmp( WindowsGetStringRawBuffer( hs, NULL ), L"RSA" ),
+                "case 2: KeyAlgorithmName hr %#lx, %s.\n", hr, debugstr_hstring( hs ) );
+            WindowsDeleteString( hs );
+            ICertificate2_Release( cert2 );
+        }
+
+        ICertificate_Release( cert );
+    }
+
+    hr = IHttpServerCustomValidationRequestedEventArgs_get_ServerCertificateErrors( args, &errs );
+    ok( hr == S_OK && errs != NULL, "case 2: ServerCertificateErrors hr %#lx.\n", hr );
+    if (errs)
+    {
+        IVectorView_ChainValidationResult_get_Size( errs, &count );
+        for (i = 0; i < count; i++)
+        {
+            ChainValidationResult val = ChainValidationResult_Success;
+            if (SUCCEEDED(IVectorView_ChainValidationResult_GetAt( errs, i, &val )))
+            {
+                if (val == ChainValidationResult_Untrusted) saw_untrusted = TRUE;
+                if (val == ChainValidationResult_InvalidName) saw_invalid_name = TRUE;
+            }
+        }
+        ok( saw_untrusted, "case 2: errors missing Untrusted (count %u).\n", count );
+        ok( saw_invalid_name, "case 2: errors missing InvalidName (count %u).\n", count );
+        IVectorView_ChainValidationResult_Release( errs );
+    }
+
+    hr = IHttpServerCustomValidationRequestedEventArgs_get_ServerCertificateErrorSeverity( args, &sev );
+    ok( hr == S_OK, "case 2: ServerCertificateErrorSeverity hr %#lx.\n", hr );
+    trace( "case 2: ServerCertificateErrorSeverity=%d\n", sev );
+
+    hr = IHttpServerCustomValidationRequestedEventArgs_get_ServerIntermediateCertificates( args, &inters );
+    ok( hr == S_OK && inters != NULL, "case 2: ServerIntermediateCertificates hr %#lx.\n", hr );
+    if (inters)
+    {
+        count = 99;
+        IVectorView_Certificate_get_Size( inters, &count );
+        trace( "case 2: ServerIntermediateCertificates count=%u\n", count );
+        IVectorView_Certificate_Release( inters );
+    }
+}
+
+static HRESULT WINAPI tvh_QI(
+        ITypedEventHandler_HttpBaseProtocolFilter_HttpServerCustomValidationRequestedEventArgs *i,
+        REFIID iid, void **out )
+{
+    *out = NULL;
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
+        IsEqualGUID( iid, &IID_ITypedEventHandler_HttpBaseProtocolFilter_HttpServerCustomValidationRequestedEventArgs ))
+    {
+        ITypedEventHandler_HttpBaseProtocolFilter_HttpServerCustomValidationRequestedEventArgs_AddRef( (*out = i) );
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI tvh_AddRef(
+        ITypedEventHandler_HttpBaseProtocolFilter_HttpServerCustomValidationRequestedEventArgs *i )
+{ return InterlockedIncrement( &CONTAINING_RECORD( i, struct tls_val_handler, iface )->ref ); }
+static ULONG WINAPI tvh_Release(
+        ITypedEventHandler_HttpBaseProtocolFilter_HttpServerCustomValidationRequestedEventArgs *i )
+{
+    struct tls_val_handler *h = CONTAINING_RECORD( i, struct tls_val_handler, iface );
+    ULONG r = InterlockedDecrement( &h->ref );
+    if (!r)
+    {
+        if (h->thread) CloseHandle( h->thread );
+        if (h->held_deferral) IDeferral_Release( h->held_deferral );
+        DeleteCriticalSection( &h->cs );
+        free( h );
+    }
+    return r;
+}
+static HRESULT WINAPI tvh_Invoke(
+        ITypedEventHandler_HttpBaseProtocolFilter_HttpServerCustomValidationRequestedEventArgs *i,
+        IHttpBaseProtocolFilter *sender, IHttpServerCustomValidationRequestedEventArgs *args )
+{
+    struct tls_val_handler *h = CONTAINING_RECORD( i, struct tls_val_handler, iface );
+    InterlockedIncrement( &h->calls );
+
+    switch (h->mode)
+    {
+    case TLS_MODE_NOP:
+        return S_OK;
+    case TLS_MODE_INSPECT:
+        inspect_tls_args( h, sender, args );
+        return S_OK;
+    case TLS_MODE_REJECT:
+        return IHttpServerCustomValidationRequestedEventArgs_Reject( args );
+    case TLS_MODE_FAIL_HR:
+        return E_ACCESSDENIED;
+    case TLS_MODE_DEFER_COMPLETE:
+    case TLS_MODE_DEFER_REJECT:
+    {
+        struct tls_defer_arg *a = calloc( 1, sizeof(*a) );
+        IDeferral *def = NULL;
+        HRESULT hr = IHttpServerCustomValidationRequestedEventArgs_GetDeferral( args, &def );
+        if (FAILED(hr) || !a)
+        {
+            if (def) IDeferral_Release( def );
+            free( a );
+            return FAILED(hr) ? hr : E_OUTOFMEMORY;
+        }
+        IHttpServerCustomValidationRequestedEventArgs_AddRef( (a->args = args) );
+        a->deferral = def;
+        a->delay_ms = (h->mode == TLS_MODE_DEFER_COMPLETE) ? 500 : 100;
+        a->reject = (h->mode == TLS_MODE_DEFER_REJECT);
+        h->thread = CreateThread( NULL, 0, tls_defer_thread, a, 0, NULL );
+        return S_OK;
+    }
+    case TLS_MODE_DEFER_HANG:
+    {
+        IDeferral *def = NULL;
+        HRESULT hr = IHttpServerCustomValidationRequestedEventArgs_GetDeferral( args, &def );
+        if (SUCCEEDED(hr) && def)
+        {
+            EnterCriticalSection( &h->cs );
+            if (h->held_deferral) IDeferral_Release( h->held_deferral );
+            h->held_deferral = def;
+            LeaveCriticalSection( &h->cs );
+        }
+        return hr;
+    }
+    }
+    return S_OK;
+}
+static const ITypedEventHandler_HttpBaseProtocolFilter_HttpServerCustomValidationRequestedEventArgsVtbl tvh_vtbl =
+{ tvh_QI, tvh_AddRef, tvh_Release, tvh_Invoke };
+
+static struct tls_val_handler *make_tls_handler( enum tls_handler_mode mode )
+{
+    struct tls_val_handler *h = calloc( 1, sizeof(*h) );
+    h->iface.lpVtbl = &tvh_vtbl;
+    h->ref = 1;
+    h->mode = mode;
+    InitializeCriticalSection( &h->cs );
+    return h;
+}
+
+static void make_tls_client( BOOL ignorable, IHttpBaseProtocolFilter **out_filter,
+                             IHttpBaseProtocolFilter4 **out_filter4, IHttpClient **out_client )
+{
+    IInspectable *inst;
+    IHttpFilter *hf = NULL;
+    IHttpClientFactory *cfac = NULL;
+
+    *out_filter = NULL;
+    *out_filter4 = NULL;
+    *out_client = NULL;
+
+    inst = activate_class( RuntimeClass_Windows_Web_Http_Filters_HttpBaseProtocolFilter );
+    ok( inst != NULL, "HttpBaseProtocolFilter activation failed.\n" );
+    IInspectable_QueryInterface( inst, &IID_IHttpBaseProtocolFilter, (void **)out_filter );
+    IInspectable_QueryInterface( inst, &IID_IHttpBaseProtocolFilter4, (void **)out_filter4 );
+    IInspectable_QueryInterface( inst, &IID_IHttpFilter, (void **)&hf );
+    IInspectable_Release( inst );
+
+    if (ignorable)
+    {
+        IVector_ChainValidationResult *vec = NULL;
+        IHttpBaseProtocolFilter_get_IgnorableServerCertificateErrors( *out_filter, &vec );
+        IVector_ChainValidationResult_Append( vec, ChainValidationResult_Untrusted );
+        IVector_ChainValidationResult_Append( vec, ChainValidationResult_InvalidName );
+        IVector_ChainValidationResult_Release( vec );
+    }
+
+    get_factory( RuntimeClass_Windows_Web_Http_HttpClient, &IID_IHttpClientFactory, (void **)&cfac );
+    IHttpClientFactory_Create( cfac, hf, out_client );
+    IHttpClientFactory_Release( cfac );
+    IHttpFilter_Release( hf );
+}
+
+static IHttpRequestMessage *make_get_req( const WCHAR *url )
+{
+    IHttpMethodStatics *mstat = NULL;
+    IHttpMethod *get_m = NULL;
+    IHttpRequestMessageFactory *rfac = NULL;
+    IHttpRequestMessage *req = NULL;
+    IUriRuntimeClass *uri = make_uri( url );
+
+    get_factory( RuntimeClass_Windows_Web_Http_HttpMethod, &IID_IHttpMethodStatics, (void **)&mstat );
+    IHttpMethodStatics_get_Get( mstat, &get_m );
+    IHttpMethodStatics_Release( mstat );
+    get_factory( RuntimeClass_Windows_Web_Http_HttpRequestMessage, &IID_IHttpRequestMessageFactory, (void **)&rfac );
+    IHttpRequestMessageFactory_Create( rfac, get_m, uri, &req );
+    IHttpRequestMessageFactory_Release( rfac );
+    IHttpMethod_Release( get_m );
+    IUriRuntimeClass_Release( uri );
+    return req;
+}
+
+static void test_tls_validation(void)
+{
+    const char *port_env = getenv( "WINETEST_TLS_PORT" );
+    const char *serial_env = getenv( "WINETEST_TLS_SERIAL" );
+    const char *sha1_env = getenv( "WINETEST_TLS_SHA1" );
+    const char *sha256_env = getenv( "WINETEST_TLS_SHA256" );
+    int port;
+    WCHAR url[128];
+    IHttpBaseProtocolFilter *filter = NULL;
+    IHttpBaseProtocolFilter4 *filter4 = NULL;
+    IHttpClient *client = NULL;
+    IHttpRequestMessage *req = NULL;
+    IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress *op = NULL;
+    IHttpResponseMessage *resp = NULL;
+    struct tls_val_handler *h = NULL, *h2 = NULL;
+    EventRegistrationToken tok = {0}, tok2 = {0};
+    AsyncStatus st;
+    HttpStatusCode code;
+    HRESULT hr;
+
+    if (!port_env || (port = atoi( port_env )) <= 0)
+    {
+        skip( "WINETEST_TLS_PORT not set.\n" );
+        return;
+    }
+
+    /* Case 1: no handler, succeeds. */
+    make_tls_client( TRUE, &filter, &filter4, &client );
+    swprintf( url, ARRAY_SIZE(url), L"https://127.0.0.1:%d/case1", port );
+    req = make_get_req( url );
+    hr = IHttpClient_SendRequestAsync( client, req, &op );
+    ok( hr == S_OK && wait_op( op, 10000 ) == Completed, "case 1 failed.\n" );
+    hr = IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op, &resp );
+    code = 0;
+    if (SUCCEEDED(hr) && resp) { IHttpResponseMessage_get_StatusCode( resp, &code ); IHttpResponseMessage_Release( resp ); }
+    ok( hr == S_OK && code == HttpStatusCode_Ok, "case 1: hr %#lx, status %d.\n", hr, code );
+    IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
+    IHttpRequestMessage_Release( req );
+    IHttpClient_Release( client ); IHttpBaseProtocolFilter4_Release( filter4 ); IHttpBaseProtocolFilter_Release( filter );
+
+    /* Case 2: handler does nothing, inspects all event args and Certificate properties. */
+    make_tls_client( TRUE, &filter, &filter4, &client );
+    swprintf( url, ARRAY_SIZE(url), L"https://127.0.0.1:%d/case2", port );
+    req = make_get_req( url );
+    h = make_tls_handler( TLS_MODE_INSPECT );
+    h->expected_req = req;
+    h->expected_serial_hex = serial_env;
+    h->expected_sha1_hex = sha1_env;
+    h->expected_sha256_hex = sha256_env;
+    IHttpBaseProtocolFilter4_add_ServerCustomValidationRequested( filter4, &h->iface, &tok );
+    hr = IHttpClient_SendRequestAsync( client, req, &op );
+    ok( hr == S_OK && wait_op( op, 10000 ) == Completed, "case 2 failed.\n" );
+    hr = IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op, &resp );
+    code = 0;
+    if (SUCCEEDED(hr) && resp) { IHttpResponseMessage_get_StatusCode( resp, &code ); IHttpResponseMessage_Release( resp ); }
+    ok( hr == S_OK && code == HttpStatusCode_Ok, "case 2: hr %#lx, status %d.\n", hr, code );
+    ok( h->calls == 1, "case 2: expected 1 call, got %ld.\n", h->calls );
+    ok( h->inspect_ok, "case 2: handler did not run inspect.\n" );
+    IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
+    tvh_Release( &h->iface );
+    IHttpRequestMessage_Release( req );
+    IHttpClient_Release( client ); IHttpBaseProtocolFilter4_Release( filter4 ); IHttpBaseProtocolFilter_Release( filter );
+
+    /* Case 3: Reject() fails and must not reach the server. */
+    make_tls_client( TRUE, &filter, &filter4, &client );
+    swprintf( url, ARRAY_SIZE(url), L"https://127.0.0.1:%d/case3", port );
+    req = make_get_req( url );
+    h = make_tls_handler( TLS_MODE_REJECT );
+    IHttpBaseProtocolFilter4_add_ServerCustomValidationRequested( filter4, &h->iface, &tok );
+    hr = IHttpClient_SendRequestAsync( client, req, &op );
+    st = wait_op( op, 10000 );
+    ok( hr == S_OK && st == Error, "case 3: expected Error, got status %d.\n", st );
+    resp = NULL;
+    hr = IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op, &resp );
+    trace( "case 3: Reject hr=%#lx\n", hr );
+    ok( FAILED(hr) && !resp, "case 3: expected failure, got hr %#lx.\n", hr );
+    ok( h->calls == 1, "case 3: expected 1 call, got %ld.\n", h->calls );
+    IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
+    tvh_Release( &h->iface );
+    IHttpRequestMessage_Release( req );
+    IHttpClient_Release( client ); IHttpBaseProtocolFilter4_Release( filter4 ); IHttpBaseProtocolFilter_Release( filter );
+
+    /* Case 4: handler returning failure HRESULT fails and must not reach the server. */
+    make_tls_client( TRUE, &filter, &filter4, &client );
+    swprintf( url, ARRAY_SIZE(url), L"https://127.0.0.1:%d/case4", port );
+    req = make_get_req( url );
+    h = make_tls_handler( TLS_MODE_FAIL_HR );
+    IHttpBaseProtocolFilter4_add_ServerCustomValidationRequested( filter4, &h->iface, &tok );
+    hr = IHttpClient_SendRequestAsync( client, req, &op );
+    st = wait_op( op, 10000 );
+    ok( hr == S_OK && st == Error, "case 4: expected Error, got status %d.\n", st );
+    resp = NULL;
+    hr = IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op, &resp );
+    trace( "case 4: fail handler hr=%#lx\n", hr );
+    ok( FAILED(hr) && !resp, "case 4: expected failure, got hr %#lx.\n", hr );
+    ok( h->calls == 1, "case 4: expected 1 call, got %ld.\n", h->calls );
+    IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
+    tvh_Release( &h->iface );
+    IHttpRequestMessage_Release( req );
+    IHttpClient_Release( client ); IHttpBaseProtocolFilter4_Release( filter4 ); IHttpBaseProtocolFilter_Release( filter );
+
+    /* Case 5: deferral completed after 500 ms succeeds after at least 400 ms. */
+    {
+        ULONGLONG t0;
+        make_tls_client( TRUE, &filter, &filter4, &client );
+        swprintf( url, ARRAY_SIZE(url), L"https://127.0.0.1:%d/case5", port );
+        req = make_get_req( url );
+        h = make_tls_handler( TLS_MODE_DEFER_COMPLETE );
+        IHttpBaseProtocolFilter4_add_ServerCustomValidationRequested( filter4, &h->iface, &tok );
+        t0 = GetTickCount64();
+        hr = IHttpClient_SendRequestAsync( client, req, &op );
+        st = wait_op( op, 10000 );
+        ok( hr == S_OK && st == Completed, "case 5: expected Completed, got status %d.\n", st );
+        ok( GetTickCount64() - t0 >= 400, "case 5: finished too early (%I64u ms).\n", GetTickCount64() - t0 );
+        if (h->thread) WaitForSingleObject( h->thread, 5000 );
+        resp = NULL;
+        hr = IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op, &resp );
+        if (resp) IHttpResponseMessage_Release( resp );
+        ok( hr == S_OK, "case 5: hr %#lx.\n", hr );
+        IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
+        tvh_Release( &h->iface );
+        IHttpRequestMessage_Release( req );
+        IHttpClient_Release( client ); IHttpBaseProtocolFilter4_Release( filter4 ); IHttpBaseProtocolFilter_Release( filter );
+    }
+
+    /* Case 6: deferral with Reject() before Complete() fails, does not reach server. */
+    make_tls_client( TRUE, &filter, &filter4, &client );
+    swprintf( url, ARRAY_SIZE(url), L"https://127.0.0.1:%d/case6", port );
+    req = make_get_req( url );
+    h = make_tls_handler( TLS_MODE_DEFER_REJECT );
+    IHttpBaseProtocolFilter4_add_ServerCustomValidationRequested( filter4, &h->iface, &tok );
+    hr = IHttpClient_SendRequestAsync( client, req, &op );
+    st = wait_op( op, 10000 );
+    ok( hr == S_OK && st == Error, "case 6: expected Error, got status %d.\n", st );
+    if (h->thread) WaitForSingleObject( h->thread, 5000 );
+    resp = NULL;
+    hr = IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op, &resp );
+    trace( "case 6: deferred Reject hr=%#lx\n", hr );
+    ok( FAILED(hr) && !resp, "case 6: expected failure, got hr %#lx.\n", hr );
+    IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
+    tvh_Release( &h->iface );
+    IHttpRequestMessage_Release( req );
+    IHttpClient_Release( client ); IHttpBaseProtocolFilter4_Release( filter4 ); IHttpBaseProtocolFilter_Release( filter );
+
+    /* Case 7: uncompleted deferral + Cancel() after 300 ms ends within 3 s, does not reach server. */
+    {
+        IAsyncInfo *info = NULL;
+        ULONGLONG t0;
+        make_tls_client( TRUE, &filter, &filter4, &client );
+        swprintf( url, ARRAY_SIZE(url), L"https://127.0.0.1:%d/case7", port );
+        req = make_get_req( url );
+        h = make_tls_handler( TLS_MODE_DEFER_HANG );
+        IHttpBaseProtocolFilter4_add_ServerCustomValidationRequested( filter4, &h->iface, &tok );
+        hr = IHttpClient_SendRequestAsync( client, req, &op );
+        ok( hr == S_OK, "case 7: SendRequestAsync hr %#lx.\n", hr );
+        Sleep( 300 );
+        t0 = GetTickCount64();
+        IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_QueryInterface( op, &IID_IAsyncInfo, (void **)&info );
+        IAsyncInfo_Cancel( info );
+        IAsyncInfo_Release( info );
+        st = wait_op( op, 3000 );
+        ok( st == Canceled, "case 7: expected Canceled, got status %d.\n", st );
+        ok( GetTickCount64() - t0 < 3000, "case 7: cancel took too long.\n" );
+        resp = NULL;
+        hr = IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op, &resp );
+        ok( hr == HRESULT_FROM_WIN32( ERROR_CANCELLED ) && !resp, "case 7: got hr %#lx.\n", hr );
+        EnterCriticalSection( &h->cs );
+        if (h->held_deferral)
+        {
+            IDeferral_Release( h->held_deferral );
+            h->held_deferral = NULL;
+        }
+        LeaveCriticalSection( &h->cs );
+        IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
+        tvh_Release( &h->iface );
+        IHttpRequestMessage_Release( req );
+        IHttpClient_Release( client ); IHttpBaseProtocolFilter4_Release( filter4 ); IHttpBaseProtocolFilter_Release( filter );
+    }
+
+    /* Case 8: handler added and removed is not called, request succeeds. */
+    make_tls_client( TRUE, &filter, &filter4, &client );
+    swprintf( url, ARRAY_SIZE(url), L"https://127.0.0.1:%d/case8", port );
+    req = make_get_req( url );
+    h = make_tls_handler( TLS_MODE_REJECT );
+    IHttpBaseProtocolFilter4_add_ServerCustomValidationRequested( filter4, &h->iface, &tok );
+    IHttpBaseProtocolFilter4_remove_ServerCustomValidationRequested( filter4, tok );
+    hr = IHttpClient_SendRequestAsync( client, req, &op );
+    ok( hr == S_OK && wait_op( op, 10000 ) == Completed, "case 8 failed.\n" );
+    ok( h->calls == 0, "case 8: removed handler was called %ld times.\n", h->calls );
+    resp = NULL;
+    hr = IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op, &resp );
+    if (resp) IHttpResponseMessage_Release( resp );
+    ok( hr == S_OK, "case 8: hr %#lx.\n", hr );
+    IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
+    tvh_Release( &h->iface );
+    IHttpRequestMessage_Release( req );
+    IHttpClient_Release( client ); IHttpBaseProtocolFilter4_Release( filter4 ); IHttpBaseProtocolFilter_Release( filter );
+
+    /* Case 9: two handlers, second rejects -> fails, both called. */
+    make_tls_client( TRUE, &filter, &filter4, &client );
+    swprintf( url, ARRAY_SIZE(url), L"https://127.0.0.1:%d/case9", port );
+    req = make_get_req( url );
+    h = make_tls_handler( TLS_MODE_NOP );
+    h2 = make_tls_handler( TLS_MODE_REJECT );
+    IHttpBaseProtocolFilter4_add_ServerCustomValidationRequested( filter4, &h->iface, &tok );
+    IHttpBaseProtocolFilter4_add_ServerCustomValidationRequested( filter4, &h2->iface, &tok2 );
+    hr = IHttpClient_SendRequestAsync( client, req, &op );
+    st = wait_op( op, 10000 );
+    ok( hr == S_OK && st == Error, "case 9: expected Error, got status %d.\n", st );
+    ok( h->calls == 1 && h2->calls == 1, "case 9: calls h1=%ld h2=%ld.\n", h->calls, h2->calls );
+    resp = NULL;
+    hr = IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op, &resp );
+    ok( FAILED(hr) && !resp, "case 9: expected failure, got hr %#lx.\n", hr );
+    IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
+    tvh_Release( &h2->iface );
+    tvh_Release( &h->iface );
+    IHttpRequestMessage_Release( req );
+    IHttpClient_Release( client ); IHttpBaseProtocolFilter4_Release( filter4 ); IHttpBaseProtocolFilter_Release( filter );
+
+    /* Case 10: no ignorable errors, with handler -> fails (winhttp refuses cert). */
+    make_tls_client( FALSE, &filter, &filter4, &client );
+    swprintf( url, ARRAY_SIZE(url), L"https://127.0.0.1:%d/case10", port );
+    req = make_get_req( url );
+    h = make_tls_handler( TLS_MODE_NOP );
+    IHttpBaseProtocolFilter4_add_ServerCustomValidationRequested( filter4, &h->iface, &tok );
+    hr = IHttpClient_SendRequestAsync( client, req, &op );
+    st = wait_op( op, 10000 );
+    ok( hr == S_OK && st == Error, "case 10: expected Error, got status %d.\n", st );
+    resp = NULL;
+    hr = IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op, &resp );
+    trace( "case 10: no-ignorable hr=%#lx, handler calls=%ld\n", hr, h->calls );
+    ok( FAILED(hr) && !resp, "case 10: expected failure, got hr %#lx.\n", hr );
+    IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
+    tvh_Release( &h->iface );
+    IHttpRequestMessage_Release( req );
+    IHttpClient_Release( client ); IHttpBaseProtocolFilter4_Release( filter4 ); IHttpBaseProtocolFilter_Release( filter );
+
+    /* Case 11: redirect from 127.0.0.1:/redirect11 to localhost:/case11. */
+    make_tls_client( TRUE, &filter, &filter4, &client );
+    swprintf( url, ARRAY_SIZE(url), L"https://127.0.0.1:%d/redirect11", port );
+    req = make_get_req( url );
+    h = make_tls_handler( TLS_MODE_NOP );
+    IHttpBaseProtocolFilter4_add_ServerCustomValidationRequested( filter4, &h->iface, &tok );
+    hr = IHttpClient_SendRequestAsync( client, req, &op );
+    st = wait_op( op, 10000 );
+    ok( hr == S_OK && st == Completed, "case 11: expected Completed, got status %d.\n", st );
+    resp = NULL;
+    hr = IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op, &resp );
+    code = 0;
+    if (SUCCEEDED(hr) && resp) { IHttpResponseMessage_get_StatusCode( resp, &code ); IHttpResponseMessage_Release( resp ); }
+    ok( hr == S_OK && code == HttpStatusCode_Ok, "case 11: hr %#lx, status %d.\n", hr, code );
+    trace( "case 11: redirect handler calls=%ld\n", h->calls );
+    IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
+    tvh_Release( &h->iface );
+    IHttpRequestMessage_Release( req );
+    IHttpClient_Release( client ); IHttpBaseProtocolFilter4_Release( filter4 ); IHttpBaseProtocolFilter_Release( filter );
+}
+
 START_TEST(http)
 {
     WSADATA wsa;
@@ -2546,6 +3204,7 @@ START_TEST(http)
     test_contents_and_messages();
     test_store_default_headers_referer();
     test_ignorable_cert_errors_and_validation_event();
+    test_tls_validation();
     test_client_network();
 
     RoUninitialize();
