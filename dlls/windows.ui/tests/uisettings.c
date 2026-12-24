@@ -32,6 +32,7 @@
 #define WIDL_using_Windows_UI_ViewManagement
 #include "windows.ui.viewmanagement.h"
 #include "uiviewsettingsinterop.h"
+#include "inputpaneinterop.h"
 
 #include "wine/test.h"
 
@@ -653,6 +654,85 @@ static void test_UIViewSettings(void)
     IUIViewSettingsInterop_Release( interop );
 }
 
+static HRESULT WINAPI pane_handler_QueryInterface( ITypedEventHandler_InputPane_InputPaneVisibilityEventArgs *iface, REFIID iid, void **out )
+{
+    *out = NULL;
+    if (!IsEqualGUID( iid, &IID_IUnknown ) && !IsEqualGUID( iid, &IID_IAgileObject )) return E_NOINTERFACE;
+    *out = iface;
+    return S_OK;
+}
+
+static ULONG WINAPI pane_handler_AddRef( ITypedEventHandler_InputPane_InputPaneVisibilityEventArgs *iface )
+{
+    return 2;
+}
+
+static ULONG WINAPI pane_handler_Release( ITypedEventHandler_InputPane_InputPaneVisibilityEventArgs *iface )
+{
+    return 1;
+}
+
+static HRESULT WINAPI pane_handler_Invoke( ITypedEventHandler_InputPane_InputPaneVisibilityEventArgs *iface, IInputPane *sender,
+                                           IInputPaneVisibilityEventArgs *args )
+{
+    ok( 0, "unexpected call.\n" );
+    return S_OK;
+}
+
+static const ITypedEventHandler_InputPane_InputPaneVisibilityEventArgsVtbl pane_handler_vtbl =
+{
+    pane_handler_QueryInterface,
+    pane_handler_AddRef,
+    pane_handler_Release,
+    pane_handler_Invoke,
+};
+
+static void test_InputPane(void)
+{
+    static const IID iid_interop = {0x75cf2c57, 0x9195, 0x4931, {0x83, 0x32, 0xf0, 0xb4, 0x09, 0xe9, 0x16, 0xaf}};
+    static const WCHAR *class_name = RuntimeClass_Windows_UI_ViewManagement_InputPane;
+    ITypedEventHandler_InputPane_InputPaneVisibilityEventArgs handler = {&pane_handler_vtbl};
+    EventRegistrationToken showing = {0}, hiding = {0};
+    IInputPaneInterop *interop;
+    IInputPane *pane = NULL;
+    HSTRING str;
+    HRESULT hr;
+    HWND hwnd;
+    Rect rect;
+
+    hr = WindowsCreateString( class_name, wcslen( class_name ), &str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = RoGetActivationFactory( str, &iid_interop, (void **)&interop );
+    WindowsDeleteString( str );
+    ok( hr == S_OK || broken( hr == REGDB_E_CLASSNOTREG ) /* w8 */, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+
+    hwnd = CreateWindowExW( 0, L"static", L"inputpane", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, NULL, NULL );
+    ok( !!hwnd, "CreateWindowExW failed, error %lu.\n", GetLastError() );
+    hr = IInputPaneInterop_GetForWindow( interop, hwnd, &IID_IInputPane, (void **)&pane );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        hr = IInputPane_add_Showing( pane, &handler, &showing );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ok( !!showing.value, "got no token.\n" );
+        hr = IInputPane_add_Hiding( pane, &handler, &hiding );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ok( !!hiding.value, "got no token.\n" );
+        memset( &rect, 0xcc, sizeof(rect) );
+        hr = IInputPane_get_OccludedRect( pane, &rect );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ok( !rect.X && !rect.Y && !rect.Width && !rect.Height, "got (%f, %f) %fx%f.\n", rect.X, rect.Y, rect.Width, rect.Height );
+        hr = IInputPane_remove_Showing( pane, showing );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = IInputPane_remove_Hiding( pane, hiding );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        IInputPane_Release( pane );
+    }
+    DestroyWindow( hwnd );
+    IInputPaneInterop_Release( interop );
+}
+
 START_TEST(uisettings)
 {
     HRESULT hr;
@@ -664,6 +744,7 @@ START_TEST(uisettings)
     test_UISettings_weak_ref();
     test_AccessibilitySettings();
     test_UIViewSettings();
+    test_InputPane();
 
     RoUninitialize();
 }
