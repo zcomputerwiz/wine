@@ -46,6 +46,9 @@
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
+#ifdef HAVE_SYS_VFS_H
+#include <sys/vfs.h>
+#endif
 #include <unistd.h>
 #ifdef HAVE_SYS_PRCTL_H
 # include <sys/prctl.h>
@@ -588,12 +591,14 @@ uid_t sysrun_admins_uid(void)
     static int read_once;
     struct wex_sysrun_conf conf;
 
-    /* session 0's server is not started by the launcher: it only needs the uid to name the owner of such files */
+    /* session 0's server is not started by the launcher: it needs the uid to name the owner of such files, and the machine root's
+     * name to find a place in it quickly */
     if (admins_uid == (uid_t)-1 && session0_server && !read_once)
     {
         read_once = 1;
         wex_sysrun_conf_load( SYSRUN_CONF, &conf );
         admins_uid = wex_sysrun_conf_admins_uid( &conf );
+        if (wex_sysrun_conf_get( &conf, "machine_root", machine_root, sizeof(machine_root) ) != WEX_SYSRUN_CONF_VALUE) machine_root[0] = 0;
     }
     return admins_uid;
 }
@@ -670,16 +675,38 @@ struct place
 
 static int is_trusted_owner( uid_t uid )
 {
-    return uid != (uid_t)-1 && (!uid || uid == sysrun_admins_uid() || uid == session0_hive_owner());
+    return uid != (uid_t)-1 && (!uid || uid == sysrun_admins_uid() || uid == session0_hive_owner() || (session0_server && uid == getuid()));
 }
 
-/* An owner says something on our own file systems only. On a volume that a user brings along (a disk, an image) the ids are whatever
- * its maker wrote, so a link there is never trusted; /proc's are not either */
-static int is_own_file_system( dev_t dev )
+/* An owner says something only where this system wrote it down. On a volume that a user brings along (a disk, an image) the ids are whatever
+ * its maker wrote. For the system group only two file systems count: the machine root's and that of "/". Without the group an elevated
+ * program still has the user's rights. A program of session 0 has nothing else, and would lose a separate /usr: for it also those count
+ * that are mounted with set-user-id programs, since there the kernel itself goes by root's name on a file (a user's volume is mounted
+ * without). In memory (tmpfs, /dev) and in /sys nobody brings anything along. In /proc only the links at the top are the kernel's ("self",
+ * "mounts"): a process's "cwd", "root" and open files lead where that process likes. fd: the link, dir: its folder */
+static int is_owner_known( int fd, int dir )
 {
-    struct stat st;
+    struct stat st, st_link;
+#ifdef __linux__
+    struct statfs fs;
+#endif
 
-    return (!stat( machine_root, &st ) && st.st_dev == dev) || (!stat( "/", &st ) && st.st_dev == dev);
+    if (fstat( fd, &st_link )) return 0;
+    if ((!stat( machine_root, &st ) && st.st_dev == st_link.st_dev) || (!stat( "/", &st ) && st.st_dev == st_link.st_dev)) return 1;
+#ifdef __linux__
+    if (!session0_server || fstatfs( fd, &fs )) return 0;
+    switch ((unsigned int)fs.f_type)
+    {
+    case 0x62656572: /* SYSFS_MAGIC */
+    case 0x01021994: /* TMPFS_MAGIC */
+        return 1;
+    case 0x9fa0: /* PROC_SUPER_MAGIC */
+        return !fstat( dir, &st ) && st.st_ino == 1; /* PROC_ROOT_INO */
+    }
+    return (fs.f_flags & 0x20 /* ST_VALID */) && !(fs.f_flags & 0x02 /* ST_NOSUID */);
+#else
+    return 0;
+#endif
 }
 
 /* does the folder lie in the machine root, or is it that? Asked upwards, so no name counts */
@@ -784,20 +811,28 @@ static const char *own_prefix_path( const char *path, int follow, char buffer[PA
     return strcmp( target, want ) ? path : buffer;
 }
 
-/* The place of a path's entry, 0 when the group may be used there. Without it (-1) nothing was changed. follow: a link that
- * the path itself names counts for what it leads to. The caller has the group raised; errno is kept. */
-static int find_place( const char *path, int follow, struct place *place )
+/* What a walk along a path finds */
+enum walk_result
 {
-    char rest[PATH_MAX], target[PATH_MAX], own[PATH_MAX];
-    int cur, next, fd, links = 0, err = errno, ret = -1;
+    WALK_FAILED,     /* something on the way is missing or cannot be looked at */
+    WALK_USERS_LINK, /* a link that is not ours: place->leaf is its name, *uid its owner */
+    WALK_DONE        /* place is the entry's */
+};
+
+/* Walks along a path, step by step with open descriptors. follow: a link that the path itself names counts for what it leads to. A link
+ * is followed only if it is root's, admins_user's or session 0's, in a folder of one of them (is_owner_known). errno says why
+ * a walk failed. */
+static enum walk_result walk_path( const char *path, int follow, struct place *place, uid_t *uid )
+{
+    char rest[PATH_MAX], target[PATH_MAX];
+    int cur, next, fd, links = 0, err;
+    enum walk_result ret = WALK_FAILED;
     struct stat st, st_dir;
 
-    if (!*path || strlen( path ) >= sizeof(rest)) return -1;
-    path = own_prefix_path( path, follow, own );
-    if (!find_place_on_drive_c( path, follow, place ))
+    if (!*path || strlen( path ) >= sizeof(rest))
     {
-        errno = err;
-        return 0;
+        errno = *path ? ENAMETOOLONG : ENOENT;
+        return WALK_FAILED;
     }
     if ((cur = open( *path == '/' ? "/" : ".", PLACE_DIR )) == -1) goto done;
     strcpy( rest, path );
@@ -808,7 +843,11 @@ static int find_place( const char *path, int follow, struct place *place )
         int last = !*tail;
 
         place->slash = last && *end;
-        if (len > NAME_MAX) goto done;
+        if (len > NAME_MAX)
+        {
+            errno = ENAMETOOLONG;
+            goto done;
+        }
         memcpy( place->leaf, name, len );
         place->leaf[len] = 0;
         if (!len) strcpy( place->leaf, "." );
@@ -827,11 +866,26 @@ static int find_place( const char *path, int follow, struct place *place )
             {
                 ssize_t size;
 
-                if (++links > 40 || (fd = openat( cur, place->leaf, O_PATH | O_NOFOLLOW | O_CLOEXEC )) == -1) goto done;
-                size = !fstat( fd, &st ) && S_ISLNK( st.st_mode ) && is_trusted_owner( st.st_uid ) && is_own_file_system( st.st_dev ) &&
-                       !fstat( cur, &st_dir ) && is_trusted_owner( st_dir.st_uid ) ? readlinkat( fd, "", target, sizeof(target) ) : -1;
+                if (++links > 40)
+                {
+                    errno = ELOOP;
+                    goto done;
+                }
+                if ((fd = openat( cur, place->leaf, O_PATH | O_NOFOLLOW | O_CLOEXEC )) == -1) goto done;
+                if (fstat( fd, &st ) || fstat( cur, &st_dir ) || !S_ISLNK( st.st_mode )) size = -1;
+                else if (!is_trusted_owner( st.st_uid ) || !is_trusted_owner( st_dir.st_uid ) || !is_owner_known( fd, cur ))
+                {
+                    *uid = is_trusted_owner( st.st_uid ) ? st_dir.st_uid : st.st_uid;
+                    ret = WALK_USERS_LINK;
+                    size = -1;
+                }
+                else size = readlinkat( fd, "", target, sizeof(target) );
                 close( fd );
-                if (size <= 0 || size + strlen( end ) >= sizeof(target)) goto done;
+                if (size <= 0 || size + strlen( end ) >= sizeof(target))
+                {
+                    errno = size <= 0 ? ENOENT : ENAMETOOLONG;
+                    goto done;
+                }
                 strcpy( target + size, end );
                 strcpy( rest, target );
                 next = rest[0] == '/' ? open( "/", PLACE_DIR ) : openat( cur, ".", PLACE_DIR );
@@ -845,15 +899,174 @@ static int find_place( const char *path, int follow, struct place *place )
         if ((cur = next) == -1) goto done;
         memmove( rest, tail, strlen( tail ) + 1 );
     }
-    if (is_in_machine_root( cur ))
-    {
-        place->dir = cur;
-        cur = -1;
-        ret = 0;
-    }
+    place->dir = cur;
+    cur = -1;
+    ret = WALK_DONE;
 done:
+    err = errno;
     if (cur != -1) close( cur );
     errno = err;
+    return ret;
+}
+
+/* The place of a path's entry, 0 when the group may be used there. Without it (-1) nothing was changed. The caller has the group
+ * raised; errno is kept. */
+static int find_place( const char *path, int follow, struct place *place )
+{
+    char own[PATH_MAX];
+    int err = errno;
+    uid_t uid;
+
+    if (!*path || strlen( path ) >= PATH_MAX) return -1;
+    path = own_prefix_path( path, follow, own );
+    if (find_place_on_drive_c( path, follow, place ))
+    {
+        errno = err;
+        if (walk_path( path, follow, place, &uid ) != WALK_DONE)
+        {
+            errno = err;
+            return -1;
+        }
+        /* whoever owns the links on the way: the group is for the machine root only */
+        if (!is_in_machine_root( place->dir ))
+        {
+            close( place->dir );
+            errno = err;
+            return -1;
+        }
+    }
+    errno = err;
+    return 0;
+}
+
+/* ---- links in session 0 (BXSRV-38) -----------------------------------------------------------------------------------
+ *
+ * Session 0's programs have full rights on the machine root and no user's rights to fall back to. A user may make folders in some places
+ * that services use (C:\ProgramData, Temp), and a link in one could lead a service anywhere. So a service gets no file over a link that is
+ * not ours: access denied, whatever it leads to. The folder that the walk ended in is held open and used, so a link that is put on the way
+ * later changes nothing. A link that is named itself is not followed and does not count: a service can remove a user's link
+ * (sysrun_open_link), or no user's folder could be cleaned up. */
+
+static void log_users_link( const char *path, const char *link, uid_t uid )
+{
+    static unsigned int lines, seen[256];
+    unsigned int hash = 2166136261u;
+    char text[512], name[128];
+    size_t i;
+
+    if (lines >= 500) return;
+    /* each one once: a service that asks again and again must not use up the lines */
+    for (i = 0; path[i]; i++) hash = (hash ^ (unsigned char)path[i]) * 16777619u;
+    if (seen[hash % ARRAY_SIZE(seen)] == hash) return;
+    seen[hash % ARRAY_SIZE(seen)] = hash;
+    lines++;
+    for (i = 0; path[i] && i < sizeof(text) - 1; i++) text[i] = (unsigned char)path[i] < 32 || path[i] == 127 ? '?' : path[i];
+    text[i] = 0;
+    for (i = 0; link[i] && i < sizeof(name) - 1; i++) name[i] = (unsigned char)link[i] < 32 || link[i] == 127 ? '?' : link[i];
+    name[i] = 0;
+    fprintf( stderr, "wineserver: a program of session 0 (pid %d) is not led over the link \"%s\" of uid %u: %s\n",
+             current ? (int)current->process->unix_pid : -1, name, (unsigned int)uid, text );
+}
+
+/* The place of an entry for a program of session 0: 0, or -1 with errno. The caller closes it with close_place */
+static int find_session0_place( const char *path, int follow, struct place *place )
+{
+    uid_t uid;
+
+    sysrun_admins_uid();  /* reads the configuration once */
+    if (*path && strlen( path ) < PATH_MAX && !find_place_on_drive_c( path, follow, place )) return 0;
+    switch (walk_path( path, follow, place, &uid ))
+    {
+    case WALK_DONE:
+        return 0;
+    case WALK_USERS_LINK:
+        log_users_link( path, place->leaf, uid );
+        errno = EACCES;
+        break;
+    case WALK_FAILED:
+        break;
+    }
+    return -1;
+}
+
+static void close_place( struct place *place )
+{
+    int err = errno;
+
+    close( place->dir );
+    errno = err;
+}
+
+static int open_in_session0( const char *path, int flags, mode_t mode )
+{
+    const int no_link = (flags & O_PATH) && !(flags & O_NOFOLLOW);
+    struct place place;
+    struct stat st;
+    int ret = -1;
+
+    if (find_session0_place( path, !(flags & O_NOFOLLOW), &place )) return -1;
+    if (place.slash && (flags & O_CREAT)) errno = EISDIR;  /* as open() */
+    else ret = openat( place.dir, place.leaf, flags | O_NOFOLLOW | (place.slash ? O_DIRECTORY : 0), mode );
+    if (ret != -1 && no_link && !fstat( ret, &st ) && S_ISLNK( st.st_mode ))
+    {
+        close( ret );
+        ret = -1;
+        errno = ELOOP;
+    }
+    close_place( &place );
+    return ret;
+}
+
+/* For a program of session 0 that only wants to remove an entry: when that is a link, the link itself (O_PATH), whoever's it is and
+ * wherever it leads. The way there must be free of users' links as always. Else -1 with EACCES, as the open before */
+int sysrun_open_link( const char *path )
+{
+    int fd = -1;
+#ifdef O_PATH
+    struct place place;
+    struct stat st;
+
+    if (session0_server && !find_session0_place( path, 0, &place ))
+    {
+        if (!place.slash && (fd = openat( place.dir, place.leaf, O_PATH | O_NOFOLLOW | O_CLOEXEC )) != -1 &&
+            (fstat( fd, &st ) || !S_ISLNK( st.st_mode )))
+        {
+            close( fd );
+            fd = -1;
+        }
+        close( place.dir );
+    }
+#endif
+    if (fd == -1) errno = EACCES;
+    return fd;
+}
+
+static int remove_in_session0( const char *path, int is_dir )
+{
+    struct place place;
+    int ret = -1;
+
+    if (find_session0_place( path, 0, &place )) return -1;
+    if (place.slash && !is_dir) errno = ENOTDIR;
+    else ret = unlinkat( place.dir, place.leaf, is_dir ? AT_REMOVEDIR : 0 );
+    close_place( &place );
+    return ret;
+}
+
+static int rename_or_link_in_session0( const char *old, const char *new, int is_link )
+{
+    struct place from, to;
+    int ret;
+
+    if (find_session0_place( old, 0, &from )) return -1;
+    if (find_session0_place( new, 0, &to ))
+    {
+        close_place( &from );
+        return -1;
+    }
+    ret = is_link ? linkat( from.dir, from.leaf, to.dir, to.leaf, 0 ) : renameat( from.dir, from.leaf, to.dir, to.leaf );
+    close_place( &from );
+    close_place( &to );
     return ret;
 }
 
@@ -968,14 +1181,6 @@ done:
     if (cur != -1) close( cur );
     errno = err;
     return ret;
-}
-
-static void close_users_place( struct place *place )
-{
-    int err = errno;
-
-    close( place->dir );
-    errno = err;
 }
 
 /* Which of the server's descriptors sysrun_open opened with the group: only for these does a change through the handle (mode,
@@ -1128,6 +1333,13 @@ int sysrun_mkdir( const char *path, mode_t mode )
     struct place place;
     int ret, done;
 
+    if (session0_server)
+    {
+        if (find_session0_place( path, 0, &place )) return -1;
+        ret = mkdirat( place.dir, place.leaf, mode );
+        close_place( &place );
+        return ret;
+    }
     if (!raise_for_place( path, 0, &place ))
     {
         /* with the group all the same where the user may make it: it then has that group, for a descriptor that is set later */
@@ -1137,7 +1349,7 @@ int sysrun_mkdir( const char *path, mode_t mode )
         raised = user_can_change_folder( place.dir ) ? sysrun_raise() : 0;
         ret = mkdirat( place.dir, place.leaf, mode );
         sysrun_drop( raised );
-        close_users_place( &place );
+        close_place( &place );
         return ret;
     }
     ret = machine_folder_op( MACHINE_MKDIR, &place, 0, mode, &done );
@@ -1166,13 +1378,29 @@ static int remove_in_place( const struct place *place, int is_dir )
 }
 
 /* The file of a handle that is removed when it is closed; the client may be gone. For one that was opened with the group, and
- * only while its name still leads to it. Returns 0 when this is not such a place: the user's rights decide then. */
+ * only while its name still leads to it. Returns 0 when this is not such a place: the user's rights decide then. In session 0
+ * for every file, and nothing else is tried. */
 int sysrun_remove_closed( const char *path, int note, dev_t dev, ino_t ino )
 {
     struct place place;
-    struct stat st;
+    struct stat st, st_target;
     int raised;
 
+    if (session0_server)
+    {
+        if (find_session0_place( path, 0, &place )) return 1;  /* a user's link is there now: the file is another one or out of reach */
+        /* The entry itself, or a link of ours that was opened for what it leads to: the link goes, as elsewhere. The folder is found anew by
+         * the kept name, by the same rule as at the open, and the look and the removal go through the one descriptor. The file is still open
+         * (is_open_until_removed), so the inode's number is nobody else's. Somebody who can change the folder may still put another entry
+         * there between the two: then that one goes, and it can only be one of the same folder; where several users write (/tmp,
+         * C:\ProgramData), it can be another user's entry of the same name */
+        if (!fstatat( place.dir, place.leaf, &st, AT_SYMLINK_NOFOLLOW ) &&
+            ((st.st_dev == dev && st.st_ino == ino) ||
+             (S_ISLNK( st.st_mode ) && !fstatat( place.dir, place.leaf, &st_target, 0 ) && st_target.st_dev == dev && st_target.st_ino == ino)))
+            unlinkat( place.dir, place.leaf, S_ISDIR( st.st_mode ) ? AT_REMOVEDIR : 0 );
+        close_place( &place );
+        return 1;
+    }
     if (note == SYSRUN_FD_USERS)
     {
         if (find_users_place( path, 0, &place )) return 0;
@@ -1180,7 +1408,7 @@ int sysrun_remove_closed( const char *path, int note, dev_t dev, ino_t ino )
             !fstatat( place.dir, place.leaf, &st, 0 ) && st.st_dev == dev && st.st_ino == ino)
             unlinkat( place.dir, place.leaf, S_ISDIR( st.st_mode ) ? AT_REMOVEDIR : 0 );
         sysrun_drop( raised );
-        close_users_place( &place );
+        close_place( &place );
         return raised;
     }
     if (note != SYSRUN_FD_MACHINE || !(raised = sysrun_raise())) return 0;
@@ -1207,7 +1435,7 @@ static int remove_as_user( const char *path, int is_dir )
         if ((raised = user_can_change_folder( place.dir ) ? sysrun_raise() : 0))
             ret = unlinkat( place.dir, place.leaf, is_dir ? AT_REMOVEDIR : 0 );
         sysrun_drop( raised );
-        close_users_place( &place );
+        close_place( &place );
     }
     return ret;
 }
@@ -1217,6 +1445,7 @@ int sysrun_rmdir( const char *path )
     struct place place;
     int ret;
 
+    if (session0_server) return remove_in_session0( path, 1 );
     if (!raise_for_place( path, 0, &place )) return remove_as_user( path, 1 );
     ret = remove_in_place( &place, 1 );
     drop_place( &place );
@@ -1277,7 +1506,7 @@ static int open_in_users_place( const char *path, int flags, mode_t mode )
         ret = -1;
         errno = ELOOP;
     }
-    close_users_place( &place );
+    close_place( &place );
     return ret;
 }
 
@@ -1288,6 +1517,7 @@ int sysrun_open( const char *path, int flags, mode_t mode )
     struct stat st;
     int ret = -1, done, tries;
 
+    if (session0_server) return open_in_session0( path, flags, mode );
     if (!raise_for_place( path, !(flags & O_NOFOLLOW), &place ))
     {
         const int elevated = is_elevated_client();
@@ -1353,6 +1583,7 @@ static int rename_or_link( const char *old, int old_ok, const char *new, int new
     int from_group, to_group, ret = -1, err;
     struct stat st, st_dir;
 
+    if (session0_server) return rename_or_link_in_session0( old, new, is_link );
     if (!is_elevated_client()) return is_link ? link( old, new ) : rename( old, new );
     if (find_end( old, old_ok, &from, &from_group )) return -1;
     if (find_end( new, new_ok, &to, &to_group ))
@@ -1407,6 +1638,7 @@ int sysrun_unlink( const char *path )
     struct place place;
     int ret;
 
+    if (session0_server) return remove_in_session0( path, 0 );
     if (!raise_for_place( path, 0, &place )) return remove_as_user( path, 0 );
     ret = remove_in_place( &place, 0 );
     drop_place( &place );
@@ -1421,14 +1653,27 @@ static int stat_path( int dir, const char *path, struct stat *st, int follow )
     int ret, cwd = -1, base = base_ok;
 
     /* (a name relative to an open folder: the server's own folder is not used for anything else in a request) */
-    if (dir != AT_FDCWD && *path != '/' && sysrun_active)
+    if (dir != AT_FDCWD && *path != '/' && (sysrun_active || session0_server))
     {
         if ((cwd = open( ".", O_PATH | O_DIRECTORY | O_CLOEXEC )) == -1) return -1;
         if (fchdir( dir )) { close( cwd ); return -1; }
         base_ok = sysrun_fd_in_place( dir );
         dir = AT_FDCWD;
     }
-    if (!raise_for_place( path, follow, &place ))
+    if (session0_server)
+    {
+        if (!(ret = find_session0_place( path, follow, &place )))
+        {
+            ret = fstatat( place.dir, place.leaf, st, AT_SYMLINK_NOFOLLOW );
+            if (!ret && ((follow && S_ISLNK( st->st_mode )) || (place.slash && !S_ISDIR( st->st_mode ))))
+            {
+                errno = S_ISLNK( st->st_mode ) ? ELOOP : ENOTDIR;
+                ret = -1;
+            }
+            close_place( &place );
+        }
+    }
+    else if (!raise_for_place( path, follow, &place ))
     {
         ret = fstatat( dir, path, st, follow ? 0 : AT_SYMLINK_NOFOLLOW );
         if (ret == -1 && errno == EACCES && is_elevated_client() && !find_users_place( path, follow, &place ))
@@ -1440,7 +1685,7 @@ static int stat_path( int dir, const char *path, struct stat *st, int follow )
                 ret = fstat( fd, st );
                 close( fd );
             }
-            close_users_place( &place );
+            close_place( &place );
         }
     }
     else
@@ -1484,15 +1729,19 @@ char *sysrun_realpath( const char *path )
     char name[32], dir[PATH_MAX], *ret = NULL;
     struct place place;
     struct stat st;
-    int raised, fd;
+    int raised = 0, fd;
     ssize_t size;
 
-    if (!(raised = raise_for_place( path, 1, &place )))
+    if (session0_server)
+    {
+        if (find_session0_place( path, 1, &place )) return NULL;
+    }
+    else if (!(raised = raise_for_place( path, 1, &place )))
     {
         if ((ret = realpath( path, NULL )) || errno != EACCES || !is_elevated_client() || find_users_place( path, 1, &place )) return ret;
     }
     snprintf( name, sizeof(name), "/proc/self/fd/%d", place.dir );
-    fd = raised ? openat( place.dir, place.leaf, O_PATH | O_NOFOLLOW | O_CLOEXEC ) : open_entry( place.dir, place.leaf, O_PATH | O_NOFOLLOW | O_CLOEXEC );
+    fd = raised || session0_server ? openat( place.dir, place.leaf, O_PATH | O_NOFOLLOW | O_CLOEXEC ) : open_entry( place.dir, place.leaf, O_PATH | O_NOFOLLOW | O_CLOEXEC );
     if (fd != -1 && !fstat( fd, &st ) && (size = readlink( name, dir, sizeof(dir) - 1 )) > 0)
     {
         dir[size] = 0;
@@ -1501,6 +1750,6 @@ char *sysrun_realpath( const char *path )
     }
     if (fd != -1) close( fd );
     if (raised) drop_place( &place );
-    else close_users_place( &place );
+    else close_place( &place );
     return ret;
 }

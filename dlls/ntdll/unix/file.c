@@ -4349,14 +4349,15 @@ static BOOL is_in_wine_dll_dirs( const char *target )
 }
 
 /* The new file of a copy-on-write break. An elevated program's in the machine root must not be this uid's, or every
- * program of the user could change a DLL that all users load: the server makes it (WineExplorer BXSRV-25). */
+ * program of the user could change a DLL that all users load: the server makes it (WineExplorer BXSRV-25). So it does for session 0's
+ * programs, which it does not lead over a user's link: without the new file nothing is replaced (BXSRV-38). */
 static int create_cow_file( int dir_fd, const char *name, mode_t mode, const OBJECT_ATTRIBUTES *attr )
 {
     OBJECT_ATTRIBUTES new_attr = *attr;
     int fd, ret = -1, needs_close;
     HANDLE handle;
 
-    if (!sysrun_client_is_system()) return openat( dir_fd, name, O_WRONLY | O_CREAT | O_EXCL, mode );
+    if (!sysrun_client_is_system() && peb->SessionId) return openat( dir_fd, name, O_WRONLY | O_CREAT | O_EXCL, mode );
 
     new_attr.SecurityDescriptor = NULL;
     new_attr.SecurityQualityOfService = NULL;
