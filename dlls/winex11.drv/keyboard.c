@@ -2558,8 +2558,9 @@ static BOOL X11DRV_KeyboardMappingNotify( HWND dummy, XEvent *event )
 
     hwnd = get_focus();
     if (!hwnd) hwnd = get_active_window();
-    /* every thread with a display comes here; without a window it would be a thread message, which not every loop takes */
-    if (hwnd) NtUserPostMessage( hwnd, WM_INPUTLANGCHANGEREQUEST,
+    /* every thread with a display comes here; without a window it would be a thread message, which not every loop takes.
+     * With several layouts the thread has been told above, and a request that is read late would undo the user's next change */
+    if (hwnd && nb_groups < 2) NtUserPostMessage( hwnd, WM_INPUTLANGCHANGEREQUEST,
                                  0 /*FIXME*/, (LPARAM)NtUserGetKeyboardLayout(0) );
     return TRUE;
 }
