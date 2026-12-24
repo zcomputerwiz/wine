@@ -439,6 +439,55 @@ static void test_toast_notifier(void)
     IToastNotificationManagerStatics_Release( statics );
 }
 
+static void test_badges(void)
+{
+    static const WCHAR *manager_name = RuntimeClass_Windows_UI_Notifications_BadgeUpdateManager;
+    static const WCHAR *badge_name = RuntimeClass_Windows_UI_Notifications_BadgeNotification;
+    IBadgeUpdateManagerStatics *manager;
+    IBadgeNotificationFactory *factory;
+    IBadgeNotification *badge;
+    IXmlNodeSerializer *serializer;
+    IXmlDocument *doc, *same;
+    IBadgeUpdater *updater;
+    HSTRING_HEADER header;
+    HSTRING str;
+    HRESULT hr;
+
+    WindowsCreateStringReference( manager_name, wcslen( manager_name ), &header, &str );
+    hr = RoGetActivationFactory( str, &IID_IBadgeUpdateManagerStatics, (void **)&manager );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    if (FAILED(hr)) return;
+    WindowsCreateStringReference( badge_name, wcslen( badge_name ), &header, &str );
+    hr = RoGetActivationFactory( str, &IID_IBadgeNotificationFactory, (void **)&factory );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+
+    updater = (void *)0xdeadbeef;
+    hr = IBadgeUpdateManagerStatics_CreateBadgeUpdaterForApplication( manager, &updater );
+    ok( hr == HRESULT_FROM_WIN32( ERROR_NOT_FOUND ), "got hr %#lx\n", hr );
+    ok( !updater, "got %p\n", updater );
+
+    hr = IBadgeUpdateManagerStatics_GetTemplateContent( manager, BadgeTemplateType_BadgeNumber, &doc );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    hr = IXmlDocument_QueryInterface( doc, &IID_IXmlNodeSerializer, (void **)&serializer );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    hr = IXmlNodeSerializer_GetXml( serializer, &str );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    ok( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), L"<badge value=\"\"/>" ), "got %s\n", debugstr_hstring( str ) );
+    WindowsDeleteString( str );
+    IXmlNodeSerializer_Release( serializer );
+
+    hr = IBadgeNotificationFactory_CreateBadgeNotification( factory, doc, &badge );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    hr = IBadgeNotification_get_Content( badge, &same );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    IXmlDocument_Release( same );
+    check_interface( badge, &IID_IAgileObject, TRUE );
+    IBadgeNotification_Release( badge );
+    IXmlDocument_Release( doc );
+    IBadgeNotificationFactory_Release( factory );
+    IBadgeUpdateManagerStatics_Release( manager );
+}
+
 static void test_ToastNotificationManager( const WCHAR *aumid )
 {
     static const WCHAR *class_name_manager = RuntimeClass_Windows_UI_Notifications_ToastNotificationManager;
@@ -499,7 +548,7 @@ static void test_ToastNotificationManager( const WCHAR *aumid )
     check_interface( notifier, &IID_IAgileObject, FALSE );
 
     hr = IToastNotificationManagerStatics_GetTemplateContent( statics, ToastTemplateType_ToastText01, &notif_xml );
-    todo_wine ok( hr == S_OK, "got hr %#lx\n", hr );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
     if (FAILED(hr))
     {
         skip( "GetTemplateContent failed\n" );
@@ -507,42 +556,118 @@ static void test_ToastNotificationManager( const WCHAR *aumid )
         goto done;
     }
 
-    todo_wine check_interface( notif_xml, &IID_IUnknown, TRUE );
-    todo_wine check_interface( notif_xml, &IID_IInspectable, TRUE );
-    todo_wine check_interface( notif_xml, &IID_IAgileObject, TRUE );
+    check_interface( notif_xml, &IID_IUnknown, TRUE );
+    check_interface( notif_xml, &IID_IInspectable, TRUE );
+    check_interface( notif_xml, &IID_IAgileObject, TRUE );
 
     WindowsCreateStringReference( L"text", wcslen( L"text" ), &str_hdr, &str );
     hr = IXmlDocument_GetElementsByTagName( notif_xml, str, &nodes );
-    todo_wine ok( hr == S_OK, "got hr %#lx\n", hr );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
 
     hr = IXmlNodeList_get_Length( nodes, &len );
-    todo_wine ok( len == 1, "got len %I32u\n", len );
+    ok( len == 1, "got len %I32u\n", len );
     hr = IXmlNodeList_Item( nodes, 0, &node );
-    todo_wine ok( hr == S_OK, "got hr %#lx\n", hr );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
     IXmlNodeList_Release( nodes );
 
     hr = IXmlNode_get_NodeName( node, &str );
-    todo_wine ok( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), L"text" ), "got str %s\n", debugstr_hstring( str ) );
+    ok( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), L"text" ), "got str %s\n", debugstr_hstring( str ) );
     hr = IXmlNode_QueryInterface( node, &IID_IXmlNodeSerializer, (void **)&ser );
-    todo_wine ok( hr == S_OK, "got hr %#lx\n", hr );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
     IXmlNode_Release( node );
 
     WindowsCreateStringReference( notification_text, wcslen( notification_text ), &str_hdr, &str );
     hr = IXmlNodeSerializer_put_InnerText( ser, str );
-    todo_wine ok( hr == S_OK, "got hr %#lx\n", hr );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
     IXmlNodeSerializer_Release( ser );
 
     hr = IToastNotificationFactory_CreateToastNotification( notif_factory, notif_xml, &notif );
-    todo_wine ok( hr == S_OK, "got hr %#lx\n", hr );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
     IXmlDocument_Release( notif_xml );
     hr = IToastNotifier_Show( notifier, notif );
-    todo_wine ok( hr == S_OK, "got hr %#lx\n", hr );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
     IToastNotification_Release( notif );
     IToastNotifier_Release( notifier );
 
 done:
     IToastNotificationFactory_Release( notif_factory );
     IToastNotificationManagerStatics_Release( statics );
+}
+
+static void test_tiles(void)
+{
+    static const WCHAR manager_name[] = L"Windows.UI.Notifications.TileUpdateManager", notification_name[] = L"Windows.UI.Notifications.TileNotification",
+                       document_name[] = L"Windows.Data.Xml.Dom.XmlDocument";
+    IVectorView_ScheduledTileNotification *scheduled;
+    ITileUpdateManagerStatics *manager;
+    ITileNotificationFactory *factory;
+    ITileNotification *notification;
+    ITileUpdater2 *updater2;
+    IInspectable *inspectable;
+    ITileUpdater *updater;
+    IXmlDocument *document;
+    UINT32 size;
+    HSTRING str;
+    HRESULT hr;
+
+    WindowsCreateString( manager_name, ARRAY_SIZE(manager_name) - 1, &str );
+    hr = RoGetActivationFactory( str, &IID_ITileUpdateManagerStatics, (void **)&manager );
+    WindowsDeleteString( str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+
+    /* a program without a package has no tile */
+    updater = (void *)0xdeadbeef;
+    hr = ITileUpdateManagerStatics_CreateTileUpdaterForApplication( manager, &updater );
+    ok( hr == HRESULT_FROM_WIN32( ERROR_NOT_FOUND ), "got hr %#lx.\n", hr );
+    hr = ITileUpdateManagerStatics_CreateTileUpdaterForApplicationWithId( manager, NULL, &updater );
+    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
+
+    WindowsCreateString( L"Wine.Test", 9, &str );
+    hr = ITileUpdateManagerStatics_CreateTileUpdaterForApplicationWithId( manager, str, &updater );
+    WindowsDeleteString( str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        hr = ITileUpdater_GetScheduledTileNotifications( updater, &scheduled );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        size = 1;
+        hr = IVectorView_ScheduledTileNotification_get_Size( scheduled, &size );
+        ok( hr == S_OK && !size, "got hr %#lx, size %u.\n", hr, size );
+        IVectorView_ScheduledTileNotification_Release( scheduled );
+        hr = ITileUpdater_QueryInterface( updater, &IID_ITileUpdater2, (void **)&updater2 );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ITileUpdater2_Release( updater2 );
+        ITileUpdater_Release( updater );
+    }
+    ITileUpdateManagerStatics_Release( manager );
+
+    WindowsCreateString( document_name, ARRAY_SIZE(document_name) - 1, &str );
+    hr = RoActivateInstance( str, &inspectable );
+    WindowsDeleteString( str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInspectable_QueryInterface( inspectable, &IID_IXmlDocument, (void **)&document );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IInspectable_Release( inspectable );
+    WindowsCreateString( notification_name, ARRAY_SIZE(notification_name) - 1, &str );
+    hr = RoGetActivationFactory( str, &IID_ITileNotificationFactory, (void **)&factory );
+    WindowsDeleteString( str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = ITileNotificationFactory_CreateTileNotification( factory, document, &notification );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    str = (HSTRING)0xdeadbeef;
+    hr = ITileNotification_get_Tag( notification, &str );
+    ok( hr == S_OK && !str, "got hr %#lx, %p.\n", hr, str );
+    WindowsCreateString( L"12345678901234567", 17, &str );
+    hr = ITileNotification_put_Tag( notification, str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsDeleteString( str );
+    hr = ITileNotification_get_Tag( notification, &str );
+    ok( hr == S_OK && WindowsGetStringLen( str ) == 17, "got hr %#lx, %s.\n", hr, debugstr_w( WindowsGetStringRawBuffer( str, NULL ) ) );
+    WindowsDeleteString( str );
+    ITileNotification_Release( notification );
+    ITileNotificationFactory_Release( factory );
+    IXmlDocument_Release( document );
 }
 
 START_TEST(wpnapps)
@@ -566,6 +691,8 @@ START_TEST(wpnapps)
     ok( hr == S_OK, "RoInitialize failed, hr %#lx\n", hr );
 
     test_toast_notifier();
+    test_badges();
+    test_tiles();
 
     pSetCurrentProcessExplicitAppUserModelID = (void *)GetProcAddress( hshcore, "SetCurrentProcessExplicitAppUserModelID" );
 

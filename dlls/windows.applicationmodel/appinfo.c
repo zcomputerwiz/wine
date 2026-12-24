@@ -40,12 +40,11 @@ static WCHAR *attribute_dup( IXmlReader *reader, const WCHAR *name )
 }
 
 /* The DisplayName and Description attributes of Package/Applications/Application[@Id = app_id]/VisualElements in the manifest
- * of the package of the process (uap:VisualElements; the namespace is not checked) */
-static void manifest_visual_elements( const WCHAR *app_id, WCHAR **display_name, WCHAR **description )
+ * of the package in the folder root (uap:VisualElements; the namespace is not checked) */
+static void manifest_visual_elements( const WCHAR *root, const WCHAR *app_id, WCHAR **display_name, WCHAR **description )
 {
     static const WCHAR *names[] = { L"Package", L"Applications", L"Application", L"VisualElements" };
     WCHAR path[MAX_PATH + 32], *id;
-    UINT32 length = MAX_PATH;
     IXmlReader *reader = NULL;
     IStream *stream = NULL;
     int depth = 0, match = 0;   /* match: how many of names lead to the current element */
@@ -54,8 +53,7 @@ static void manifest_visual_elements( const WCHAR *app_id, WCHAR **display_name,
     BOOL matched, done = FALSE;
 
     *display_name = *description = NULL;
-    if (GetCurrentPackagePath( &length, path )) return;
-    wcscat( path, L"\\AppxManifest.xml" );
+    if (swprintf( path, ARRAY_SIZE(path), L"%s\\AppxManifest.xml", root ) < 0) return;
     if (FAILED(SHCreateStreamOnFileEx( path, STGM_READ | STGM_SHARE_DENY_NONE, 0, FALSE, NULL, &stream ))) return;
     if (SUCCEEDED(CreateXmlReader( &IID_IXmlReader, (void **)&reader, NULL )) &&
         SUCCEEDED(IXmlReader_SetInput( reader, (IUnknown *)stream )))
@@ -96,6 +94,35 @@ static void manifest_visual_elements( const WCHAR *app_id, WCHAR **display_name,
     }
     if (reader) IXmlReader_Release( reader );
     IStream_Release( stream );
+}
+
+/* WineExplorer's shell, which says whose a notification is: the name of an application of an installed package, as its
+ * manifest and resources have it, in the user's language */
+HRESULT WINAPI WexApplicationName( const WCHAR *full_name, const WCHAR *app_id, WCHAR *name, UINT32 length )
+{
+    WCHAR root[MAX_PATH], *display_name = NULL, *description = NULL;
+    UINT32 root_length = ARRAY_SIZE(root);
+    HSTRING value = NULL;
+    HRESULT hr;
+    LONG err;
+
+    TRACE( "full_name %s, app_id %s, name %p, length %u.\n", debugstr_w( full_name ), debugstr_w( app_id ), name, length );
+
+    if (!length) return E_INVALIDARG;
+    name[0] = 0;
+    if ((err = GetPackagePathByFullName( full_name, &root_length, root ))) return HRESULT_FROM_WIN32( err );
+    manifest_visual_elements( root, app_id, &display_name, &description );
+    if (!display_name) hr = HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
+    else hr = resource_package_string( root, display_name, &value );
+    if (SUCCEEDED(hr))
+    {
+        lstrcpynW( name, WindowsGetStringRawBuffer( value, NULL ), length );
+        if (!name[0]) hr = HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
+    }
+    WindowsDeleteString( value );
+    free( display_name );
+    free( description );
+    return hr;
 }
 
 /* an attribute of the manifest with an ms-resource name resolved; none gives an empty string */
@@ -409,8 +436,8 @@ static const struct IAppInfo2Vtbl app_info2_vtbl =
  * (a Store app shows the former in its title bar: "Calculator", where the package is "Windows Calculator") */
 static HRESULT app_info_create_current( IAppInfo **out )
 {
-    WCHAR aumid[APPLICATION_USER_MODEL_ID_MAX_LENGTH], *bang, *display_name, *description;
-    UINT32 length = ARRAY_SIZE(aumid);
+    WCHAR aumid[APPLICATION_USER_MODEL_ID_MAX_LENGTH], *bang, *display_name = NULL, *description = NULL, root[MAX_PATH];
+    UINT32 length = ARRAY_SIZE(aumid), root_length = ARRAY_SIZE(root);
     struct app_info *impl;
     HRESULT hr;
 
@@ -420,7 +447,7 @@ static HRESULT app_info_create_current( IAppInfo **out )
     impl->IAppInfo2_iface.lpVtbl = &app_info2_vtbl;
     impl->ref = 1;
 
-    manifest_visual_elements( bang + 1, &display_name, &description );
+    if (!GetCurrentPackagePath( &root_length, root )) manifest_visual_elements( root, bang + 1, &display_name, &description );
     if (FAILED(hr = WindowsCreateString( aumid, wcslen( aumid ), &impl->aumid )) ||
         FAILED(hr = WindowsCreateString( bang + 1, wcslen( bang + 1 ), &impl->id )) ||
         FAILED(hr = WindowsCreateString( aumid, bang - aumid, &impl->family_name )) ||

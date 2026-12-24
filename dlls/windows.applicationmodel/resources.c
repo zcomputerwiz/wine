@@ -2129,20 +2129,38 @@ static HRESULT loader_string( struct resource_loader *impl, const WCHAR *resourc
  *  - a name the package's resources do not hold gives an empty string, not an error and not the name;
  *  - any other text is the value itself.
  * Without a resource file the name gives an empty string as well (not measured). */
-HRESULT resource_manifest_string( const WCHAR *text, HSTRING *value )
+static HRESULT pri_manifest_string( struct pri *pri, const WCHAR *text, HSTRING *value )
 {
     struct resource_loader loader = {0};
-    const WCHAR *name;
+
+    loader.pri = pri;
+    /* resource_full_name makes an "ms-resource://name/" or "/" name absolute whatever the prefix */
+    loader.prefix = (WCHAR *)(wcschr( text + 12, '/' ) ? L"" : L"Resources/");
+    return loader_string( &loader, text, value );
+}
+
+HRESULT resource_manifest_string( const WCHAR *text, HSTRING *value )
+{
     struct pri *pri;
 
     *value = NULL;
     if (wcsnicmp( text, L"ms-resource:", 12 )) return WindowsCreateString( text, wcslen( text ), value );
-    name = text + 12;
-    if (!*name || FAILED(get_pri( &pri )) || !pri) return S_OK;
-    loader.pri = pri;
-    /* resource_full_name makes an "ms-resource://name/" or "/" name absolute whatever the prefix */
-    loader.prefix = (WCHAR *)(wcschr( name, '/' ) ? L"" : L"Resources/");
-    return loader_string( &loader, text, value );
+    if (!text[12] || FAILED(get_pri( &pri )) || !pri) return S_OK;
+    return pri_manifest_string( pri, text, value );
+}
+
+/* the same for the manifest of the package in the folder root, not the process's own */
+HRESULT resource_package_string( const WCHAR *root, const WCHAR *text, HSTRING *value )
+{
+    struct pri *pri;
+    HRESULT hr;
+
+    *value = NULL;
+    if (wcsnicmp( text, L"ms-resource:", 12 )) return WindowsCreateString( text, wcslen( text ), value );
+    if (!text[12] || FAILED(pri_load( root, &pri )) || !pri) return S_OK;
+    hr = pri_manifest_string( pri, text, value );
+    pri_free( pri );
+    return hr;
 }
 
 static HRESULT WINAPI resource_loader_GetString( IResourceLoader *iface, HSTRING resource, HSTRING *value )

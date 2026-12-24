@@ -20,6 +20,8 @@
 #define COBJMACROS
 #include <roapi.h>
 #include <winstring.h>
+#include <wincodec.h>
+#include <xmllite.h>
 
 #include "private.h"
 
@@ -43,6 +45,14 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
         return IActivationFactory_QueryInterface( toast_manager_factory, &IID_IActivationFactory, (void **)factory );
     if (!wcscmp( nameW, RuntimeClass_Windows_UI_Notifications_ToastNotification ))
         return IActivationFactory_QueryInterface( toast_notification_factory, &IID_IActivationFactory, (void **)factory );
+    if (!wcscmp( nameW, RuntimeClass_Windows_UI_Notifications_BadgeUpdateManager ))
+        return IActivationFactory_QueryInterface( badge_manager_factory, &IID_IActivationFactory, (void **)factory );
+    if (!wcscmp( nameW, RuntimeClass_Windows_UI_Notifications_BadgeNotification ))
+        return IActivationFactory_QueryInterface( badge_notification_factory, &IID_IActivationFactory, (void **)factory );
+    if (!wcscmp( nameW, RuntimeClass_Windows_UI_Notifications_TileUpdateManager ))
+        return IActivationFactory_QueryInterface( tile_manager_factory, &IID_IActivationFactory, (void **)factory );
+    if (!wcscmp( nameW, RuntimeClass_Windows_UI_Notifications_TileNotification ))
+        return IActivationFactory_QueryInterface( tile_notification_factory, &IID_IActivationFactory, (void **)factory );
 
     *factory = NULL;
     return CLASS_E_CLASSNOTAVAILABLE;
