@@ -3038,7 +3038,6 @@ static void test_chunked_eof(int port)
     /* Measured on Windows 11 (26300): ERROR_WINHTTP_INVALID_SERVER_RESPONSE (12152). */
     ok(GetLastError() == ERROR_WINHTTP_INVALID_SERVER_RESPONSE, "got error %lu\n", GetLastError());
     ok(total == 5 || broken(total == 0) /* Windows 11 (26300) */, "got total %lu\n", total);
-    trace("MEASURE chunked-cut-between (no delay): total=%lu err=%lu\n", total, GetLastError());
     WinHttpCloseHandle(req);
 
     req = WinHttpOpenRequest(con, NULL, L"/chunked-cut-between-delay", NULL, NULL, NULL, 0);
@@ -3055,7 +3054,6 @@ static void test_chunked_eof(int port)
         ret = WinHttpReadData(req, buffer + total, sizeof(buffer) - total, &count);
         if (ret) total += count;
     } while (ret && count);
-    trace("MEASURE chunked-cut-between (200ms delay): ret=%d total=%lu err=%lu\n", ret, total, GetLastError());
     WinHttpCloseHandle(req);
 
     /* Cut inside a chunk: headers + chunk size 10 + 3 bytes + EOF */
@@ -3131,7 +3129,6 @@ static void test_chunked_eof(int port)
     ok(!ret && GetLastError() == ERROR_WINHTTP_INVALID_SERVER_RESPONSE,
        "chunked-end-close: ret %d, err %lu\n", ret, GetLastError());
     ok(total == 5 || broken(total == 0) /* Windows 11 (26300) */, "got total %lu\n", total);
-    trace("MEASURE chunked-end-close (no delay): total=%lu err=%lu\n", total, GetLastError());
     WinHttpCloseHandle(req);
 
     req = WinHttpOpenRequest(con, NULL, L"/chunked-end-close-delay", NULL, NULL, NULL, 0);
@@ -3148,7 +3145,6 @@ static void test_chunked_eof(int port)
         ret = WinHttpReadData(req, buffer + total, sizeof(buffer) - total, &count);
         if (ret) total += count;
     } while (ret && count);
-    trace("MEASURE chunked-end-close (200ms delay): ret=%d total=%lu err=%lu\n", ret, total, GetLastError());
     WinHttpCloseHandle(req);
 
     WinHttpCloseHandle(con);
@@ -7384,8 +7380,7 @@ static void test_proxy_routing(void)
             memset( body, 0, sizeof(body) );
             SetLastError( 0xdeadbeef );
             rret = WinHttpReadData( req, body, sizeof(body) - 1, &rbytes );
-            trace( "MEASURE CONNECT 407 ReadData: ret=%d err=%lu bytes=%lu body='%s'\n",
-                   rret, GetLastError(), rbytes, body );
+            ok( rret && !rbytes, "CONNECT 407 body: ret %d, err %lu, %lu bytes\n", rret, GetLastError(), rbytes );
         }
         proxy_test_server_get_raw( &p1, raw, sizeof(raw) );
         ok( !!strstr( raw, "CONNECT secret.invalid:443 " ), "missing CONNECT in %s\n", raw );
@@ -7439,8 +7434,7 @@ static void test_proxy_routing(void)
         memset( body, 0, sizeof(body) );
         SetLastError( 0xdeadbeef );
         rdret = WinHttpReadData( req, body, sizeof(body) - 1, &rbytes );
-        trace( "MEASURE CONNECT 502: send=%d recv=%d status=%lu read=%d err=%lu bytes=%lu body='%s' hdrs=%s\n",
-               sret, rret, status, rdret, GetLastError(), rbytes, body, debugstr_w(rawhdrs) );
+        ok( rdret && !rbytes, "CONNECT 502 body: ret %d, err %lu, %lu bytes\n", rdret, GetLastError(), rbytes );
         proxy_test_server_get_raw( &p1, raw, sizeof(raw) );
         ok( !strstr( raw, "/secret-path-502" ) && !strstr( raw, "origin-502" ) && !strstr( raw, "502secret" ),
             "origin secret leaked in 502 CONNECT: %s\n", raw );

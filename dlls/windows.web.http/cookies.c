@@ -817,6 +817,7 @@ static SIZE_T utf8_byte_len( const WCHAR *s )
     return len > 1 ? (SIZE_T)(len - 1) : 0;
 }
 
+/* returns whether a cookie was there already */
 static BOOL store_cookie_internal( const WCHAR *name, const WCHAR *value, const WCHAR *domain,
                                    const WCHAR *path, BOOL host_only, BOOL secure, BOOL http_only,
                                    BOOL has_expires, DateTime expires )
@@ -825,7 +826,7 @@ static BOOL store_cookie_internal( const WCHAR *name, const WCHAR *value, const 
     DateTime now = now_datetime();
     BOOL expired = has_expires && expires.UniversalTime <= now.UniversalTime;
     UINT32 domain_count = 0;
-    BOOL stored = FALSE;
+    BOOL replaced = FALSE;
 
     if (utf8_byte_len( name ) + utf8_byte_len( value ) > MAX_COOKIE_BYTES)
         return FALSE;
@@ -845,6 +846,7 @@ static BOOL store_cookie_internal( const WCHAR *name, const WCHAR *value, const 
             list_remove( &c->entry );
             free_stored_cookie( c );
             cookie_store_count--;
+            replaced = TRUE;
             continue;
         }
         if (!wcsicmp( c->domain, domain ))
@@ -883,14 +885,13 @@ static BOOL store_cookie_internal( const WCHAR *name, const WCHAR *value, const 
             {
                 list_add_tail( &cookie_store_list, &c->entry );
                 cookie_store_count++;
-                stored = TRUE;
             }
             else
                 free_stored_cookie( c );
         }
     }
     unlock_cookies();
-    return stored;
+    return replaced;
 }
 
 HRESULT cookie_store_get_header( const WCHAR *scheme, const WCHAR *host, const WCHAR *path, WCHAR **out_header )
@@ -1197,10 +1198,8 @@ static HRESULT WINAPI cmgr_SetCookieWithThirdParty( IHttpCookieManager *iface, I
             hr = E_INVALIDARG;
         else
         {
-            BOOL expired = has_exp && expires.UniversalTime <= now_datetime().UniversalTime;
-            BOOL stored = store_cookie_internal( name, val, dom, path, dom[0] != '.', !!secure, !!http_only, has_exp, expires );
-            /* Expiring a cookie via a past date is the usual way to delete it. */
-            *result = expired ? TRUE : stored;
+            /* TRUE: replaced one, FALSE: added one (and nothing to delete for a date in the past, Windows 11 (26300)) */
+            *result = store_cookie_internal( name, val, dom, path, dom[0] != '.', !!secure, !!http_only, has_exp, expires );
             hr = S_OK;
         }
     }

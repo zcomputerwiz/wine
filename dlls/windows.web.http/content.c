@@ -179,6 +179,17 @@ void http_transfer_close( struct http_transfer *tr )
     LeaveCriticalSection( &tr->cs );
 }
 
+/* Closed, or closed by a cancelled read: nothing can be read any more. */
+static BOOL http_transfer_is_closed( struct http_transfer *tr )
+{
+    BOOL closed;
+
+    EnterCriticalSection( &tr->cs );
+    closed = tr->closed || tr->error == HRESULT_FROM_WIN32( ERROR_CANCELLED );
+    LeaveCriticalSection( &tr->cs );
+    return closed;
+}
+
 static void http_transfer_set_error( struct http_transfer *tr, HRESULT hr )
 {
     if (!tr || SUCCEEDED(hr)) return;
@@ -667,9 +678,14 @@ static HRESULT WINAPI mis_ReadAsync( IInputStream *i, IBuffer *buf, UINT32 count
     struct mem_input_stream *s = mis_from_IInputStream( i );
     struct stream_read_op *op;
     struct mem_read_ctx *ctx;
+    BOOL closed;
     HRESULT hr;
     if (!buf || !out) return E_POINTER;
     *out = NULL;
+    EnterCriticalSection( &s->cs );
+    closed = s->closed;
+    LeaveCriticalSection( &s->cs );
+    if (closed) return RO_E_CLOSED;
     if (!(op = calloc( 1, sizeof(*op) ))) return E_OUTOFMEMORY;
     if (!(ctx = calloc( 1, sizeof(*ctx) ))) { free( op ); return E_OUTOFMEMORY; }
     ctx->stream = s; mis_AddRef( i );
@@ -773,9 +789,20 @@ static HRESULT WINAPI wis_ReadAsync( IInputStream *i, IBuffer *buf, UINT32 count
     struct winhttp_input_stream *s = wis_from_IInputStream( i );
     struct stream_read_op *op;
     struct winhttp_read_ctx *ctx;
+    struct http_transfer *tr = NULL;
+    BOOL closed = TRUE;
     HRESULT hr;
     if (!buf || !out) return E_POINTER;
     *out = NULL;
+    EnterCriticalSection( &s->cs );
+    if (!s->closed && (tr = s->transfer)) http_transfer_addref( tr );
+    LeaveCriticalSection( &s->cs );
+    if (tr)
+    {
+        closed = http_transfer_is_closed( tr );
+        http_transfer_release( tr );
+    }
+    if (closed) return RO_E_CLOSED;
     if (!(op = calloc( 1, sizeof(*op) ))) return E_OUTOFMEMORY;
     if (!(ctx = calloc( 1, sizeof(*ctx) ))) { free( op ); return E_OUTOFMEMORY; }
     ctx->stream = s; wis_AddRef( i );
@@ -835,9 +862,27 @@ static inline struct http_content *hc_from_IHttpContent( IHttpContent *iface )
     return CONTAINING_RECORD( iface, struct http_content, IHttpContent_iface );
 }
 
+/* Measured on Windows 11 (26300): after Close() of the content or of its stream, and after a read was cancelled,
+ * the call itself fails with RO_E_CLOSED. */
 static HRESULT content_begin_read( struct http_content *c )
 {
+    struct http_transfer *tr = NULL;
     HRESULT hr = S_OK;
+
+    EnterCriticalSection( &c->cs );
+    if (c->closed || c->error == HRESULT_FROM_WIN32( ERROR_CANCELLED )) hr = RO_E_CLOSED;
+    else if (!c->buffered && c->kind == CONTENT_WINHTTP)
+    {
+        if ((tr = c->transfer)) http_transfer_addref( tr );
+        else hr = RO_E_CLOSED;
+    }
+    LeaveCriticalSection( &c->cs );
+    if (tr)
+    {
+        if (http_transfer_is_closed( tr )) hr = RO_E_CLOSED;
+        http_transfer_release( tr );
+    }
+    if (FAILED(hr)) return hr;
 
     EnterCriticalSection( &c->cs );
     if (!c->buffered && c->kind != CONTENT_BYTES)
@@ -1379,10 +1424,16 @@ static HRESULT WINAPI hc_ReadAsBufferAsync( IHttpContent *iface, IAsyncOperation
 }
 static HRESULT WINAPI hc_ReadAsInputStreamAsync( IHttpContent *iface, IAsyncOperationWithProgress_IInputStream_UINT64 **op )
 {
+    struct http_content *c = hc_from_IHttpContent( iface );
     struct content_op_ctx *ctx;
+    BOOL closed;
     if (!op) return E_POINTER;
     *op = NULL;
-    if (!(ctx = make_content_ctx( hc_from_IHttpContent( iface ), NULL ))) return E_OUTOFMEMORY;
+    EnterCriticalSection( &c->cs );
+    closed = c->closed;
+    LeaveCriticalSection( &c->cs );
+    if (closed) return RO_E_CLOSED;
+    if (!(ctx = make_content_ctx( c, NULL ))) return E_OUTOFMEMORY;
     return async_content_stream_create( work_read_stream, NULL, ctx, free_content_op_ctx, op );
 }
 static HRESULT WINAPI hc_ReadAsStringAsync( IHttpContent *iface, IAsyncOperationWithProgress_HSTRING_UINT64 **op )

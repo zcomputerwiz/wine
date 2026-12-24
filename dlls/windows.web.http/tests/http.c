@@ -256,25 +256,11 @@ static AsyncStatus poll_op( void *op, DWORD timeout_ms )
     return st;
 }
 
-/* A call on something closed: whether the call itself fails or its operation, the error is RO_E_CLOSED. */
+/* A call on something closed fails itself, there is no operation (Windows 11 (26300)). */
 static void check_closed( HRESULT hr, void *op, const char *what )
 {
-    AsyncStatus st = Started;
-    HRESULT err = S_OK;
-    IAsyncInfo *info;
-
-    if (SUCCEEDED(hr) && op)
-    {
-        st = poll_op( op, 5000 );
-        if (SUCCEEDED(IUnknown_QueryInterface( (IUnknown *)op, &IID_IAsyncInfo, (void **)&info )))
-        {
-            IAsyncInfo_get_ErrorCode( info, &err );
-            IAsyncInfo_Release( info );
-        }
-        IUnknown_Release( (IUnknown *)op );
-    }
-    trace( "MEASURE closed: %s: hr=%#lx status=%d error=%#lx\n", what, hr, st, err );
-    ok( hr == RO_E_CLOSED || (hr == S_OK && st == Error && err == RO_E_CLOSED), "%s: hr %#lx, status %d, error %#lx.\n", what, hr, st, err );
+    ok( hr == RO_E_CLOSED, "%s: hr %#lx.\n", what, hr );
+    if (SUCCEEDED(hr) && op) IUnknown_Release( (IUnknown *)op );
 }
 
 /* Progress recorder */
@@ -948,7 +934,6 @@ struct test_server
     HANDLE slow_body_event;
     HANDLE entered_slow_body;
     HANDLE slow_body_done;
-    volatile LONG slow_body_count;
     volatile LONG stop;
     char last_post[256];
     char last_auth_other[256];
@@ -1124,7 +1109,7 @@ static void handle_client_socket( struct test_server *srv, SOCKET cs, BOOL is_ot
             srv->last_cookie[cl] = 0;
         }
         else strcpy( srv->last_cookie, "NONE" );
-        sprintf( resp, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok" );
+        sprintf( resp, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nok" );
         send( cs, resp, strlen( resp ), 0 );
     }
     else if (!strcmp( path, "/hold" ))
@@ -1192,15 +1177,11 @@ static void handle_client_socket( struct test_server *srv, SOCKET cs, BOOL is_ot
     }
     else if (!strcmp( path, "/slow-body" ))
     {
-        int s2;
-        InterlockedIncrement( &srv->slow_body_count );
         sprintf( resp, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n12345" );
         send( cs, resp, strlen( resp ), 0 );
         SetEvent( srv->entered_slow_body );
         WaitForSingleObject( srv->slow_body_event, 5000 );
-        s2 = send( cs, "67890", 5, 0 );
-        trace( "MEASURE server /slow-body #%ld finished: second send=%d err=%d\n",
-               srv->slow_body_count, s2, s2 < 0 ? WSAGetLastError() : 0 );
+        send( cs, "67890", 5, 0 );
         SetEvent( srv->slow_body_done );
     }
     else if (!strcmp( path, "/second-body" ))
@@ -1609,7 +1590,6 @@ static void test_client_network(void)
         {
             UINT32 blen = 0;
             if (rbuf) { IBuffer_get_Length( rbuf, &blen ); IBuffer_Release( rbuf ); }
-            trace( "MEASURE cl100-cut50 buffer: hr=%#lx len=%u\n", hr, blen );
         }
         if (bop) { IAsyncOperationWithProgress_IBuffer_UINT64_Release( bop ); bop = NULL; }
         IHttpContent_Release( content ); content = NULL;
@@ -1626,7 +1606,6 @@ static void test_client_network(void)
         ok( hr == S_OK && rsop && wait_op( rsop, 5000 ) == Completed, "cut50 ReadAsStringAsync should complete.\n" );
         hr = rsop ? IAsyncOperationWithProgress_HSTRING_UINT64_GetResults( rsop, &out ) : E_FAIL;
         ok( hr == S_OK, "got hr %#lx.\n", hr );
-        trace( "MEASURE cl100-cut50 string: hr=%#lx len=%u\n", hr, out ? WindowsGetStringLen( out ) : 0 );
         WindowsDeleteString( out );
         if (rsop) { IAsyncOperationWithProgress_HSTRING_UINT64_Release( rsop ); rsop = NULL; }
         if (content) { IHttpContent_Release( content ); content = NULL; }
@@ -1655,7 +1634,6 @@ static void test_client_network(void)
             hr = rop ? IAsyncOperationWithProgress_IBuffer_UINT32_GetResults( rop, &out_buf ) : E_FAIL;
             ok( hr == S_OK, "got hr %#lx.\n", hr );
             if (out_buf) { IBuffer_get_Length( out_buf, &blen ); IBuffer_Release( out_buf ); }
-            trace( "MEASURE cl100-cut50 stream: hr=%#lx len=%u\n", hr, blen );
             if (rop) { IAsyncOperationWithProgress_IBuffer_UINT32_Release( rop ); rop = NULL; }
             IBuffer_Release( rbuf ); rbuf = NULL;
         }
@@ -1669,7 +1647,6 @@ static void test_client_network(void)
         {
             UINT32 blen = 0;
             if (rbuf) { IBuffer_get_Length( rbuf, &blen ); IBuffer_Release( rbuf ); }
-            trace( "MEASURE cl100-cut50 second buffer: hr=%#lx len=%u\n", hr, blen );
         }
         if (bop) { IAsyncOperationWithProgress_IBuffer_UINT64_Release( bop ); bop = NULL; }
         if (strm) IInputStream_Release( strm );
@@ -1717,6 +1694,8 @@ static void test_client_network(void)
 
     /* 15. C2: chunked cut between/inside chunks and gzip cut (Windows 11 (26300): complete with S_OK) */
     {
+        AsyncStatus st;
+
         sop = NULL; out = NULL;
         swprintf( url, ARRAY_SIZE(url), L"http://127.0.0.1:%d/chunked-cut-between", srv.port );
         uri = make_uri( url );
@@ -1724,8 +1703,7 @@ static void test_client_network(void)
         IUriRuntimeClass_Release( uri );
         ok( hr == S_OK && sop && wait_op( sop, 5000 ) == Completed, "chunked cut between should complete.\n" );
         hr = sop ? IAsyncOperationWithProgress_HSTRING_HttpProgress_GetResults( sop, &out ) : E_FAIL;
-        ok( hr == S_OK, "got hr %#lx.\n", hr );
-        trace( "MEASURE chunked-cut-between: hr=%#lx len=%u\n", hr, out ? WindowsGetStringLen( out ) : 0 );
+        ok( hr == S_OK && !wcscmp( WindowsGetStringRawBuffer( out, NULL ), L"hello" ), "got hr %#lx, %s.\n", hr, debugstr_hstring( out ) );
         WindowsDeleteString( out );
         if (sop) { IAsyncOperationWithProgress_HSTRING_HttpProgress_Release( sop ); sop = NULL; }
 
@@ -1736,8 +1714,7 @@ static void test_client_network(void)
         IUriRuntimeClass_Release( uri );
         ok( hr == S_OK && sop && wait_op( sop, 5000 ) == Completed, "chunked cut inside should complete.\n" );
         hr = sop ? IAsyncOperationWithProgress_HSTRING_HttpProgress_GetResults( sop, &out ) : E_FAIL;
-        ok( hr == S_OK, "got hr %#lx.\n", hr );
-        trace( "MEASURE chunked-cut-inside: hr=%#lx len=%u\n", hr, out ? WindowsGetStringLen( out ) : 0 );
+        ok( hr == S_OK && !wcscmp( WindowsGetStringRawBuffer( out, NULL ), L"hel" ), "got hr %#lx, %s.\n", hr, debugstr_hstring( out ) );
         WindowsDeleteString( out );
         if (sop) { IAsyncOperationWithProgress_HSTRING_HttpProgress_Release( sop ); sop = NULL; }
 
@@ -1747,10 +1724,10 @@ static void test_client_network(void)
         hr = IHttpClient_GetStringAsync( client, uri, &sop );
         IUriRuntimeClass_Release( uri );
         /* ours goes through winhttp, which refuses this answer (as winhttp on Windows does) */
-        todo_wine ok( hr == S_OK && sop && poll_op( sop, 5000 ) == Completed, "chunked gzip cut should complete.\n" );
+        st = sop ? poll_op( sop, 5000 ) : Error;
+        todo_wine ok( hr == S_OK && st == Completed, "chunked gzip cut: hr %#lx, status %d.\n", hr, st );
         hr = sop ? IAsyncOperationWithProgress_HSTRING_HttpProgress_GetResults( sop, &out ) : E_FAIL;
         todo_wine ok( hr == S_OK, "got hr %#lx.\n", hr );
-        trace( "MEASURE chunked-gzip-cut: hr=%#lx len=%u\n", hr, out ? WindowsGetStringLen( out ) : 0 );
         WindowsDeleteString( out );
         if (sop) { IAsyncOperationWithProgress_HSTRING_HttpProgress_Release( sop ); sop = NULL; }
     }
@@ -1763,7 +1740,7 @@ static void test_client_network(void)
         IHttpContent *content2 = NULL;
         IAsyncOperationWithProgress_HSTRING_UINT64 *rsop2 = NULL;
         HSTRING out2 = NULL;
-        AsyncStatus st5 = -1, st15 = -1;
+        AsyncStatus st5 = -1;
 
         op = NULL; resp = NULL; content = NULL; op2 = NULL;
         ResetEvent( srv.entered_slow_body );
@@ -1819,21 +1796,11 @@ static void test_client_network(void)
             if (rsop1)
             {
                 st5 = poll_op( rsop1, 5000 );
-                trace( "MEASURE test16 (5s): status=%d server_done=%d\n",
-                       st5, WaitForSingleObject( srv.slow_body_done, 0 ) == WAIT_OBJECT_0 );
-                if (st5 == Started)
-                {
-                    st15 = poll_op( rsop1, 10000 );
-                    trace( "MEASURE test16 (15s): status=%d server_done=%d\n",
-                           st15, WaitForSingleObject( srv.slow_body_done, 0 ) == WAIT_OBJECT_0 );
-                    st5 = st15;
-                }
                 ok( st5 == Error || st5 == Completed || broken(st5 == Started), "unexpected slow-body status %d.\n", st5 );
                 if (st5 == Completed)
                 {
                     out = NULL;
                     hr = IAsyncOperationWithProgress_HSTRING_UINT64_GetResults( rsop1, &out );
-                    trace( "MEASURE test16 completed: hr=%#lx len=%u\n", hr, out ? WindowsGetStringLen( out ) : 0 );
                     ok( hr == S_OK && (!out || !wcsstr( WindowsGetStringRawBuffer( out, NULL ), L"second" )),
                         "slow body got second request data: %s.\n", debugstr_hstring( out ) );
                     WindowsDeleteString( out );
@@ -1894,10 +1861,8 @@ static void test_client_network(void)
                 IAsyncOperationWithProgress_IBuffer_UINT64_Release( bop );
             }
             WaitForSingleObject( srv.slow_body_done, 5000 );
-            trace( "MEASURE test17a (with 2nd read, own client): bop_hr=%#lx rsop_hr=%#lx status=%d res_hr=%#lx len=%u srv_count=%ld\n",
-                   hr_bop, hr_rsop, bst, hr_res, blen, srv.slow_body_count );
             /* Windows 11 (26300): the refused second read closes the connection and the first never ends. */
-            ok( (bst == Completed && blen == 10) || broken( bst == Started ), "17a buffer status=%d len=%u.\n", bst, blen );
+            ok( (bst == Completed && hr_res == S_OK && blen == 10) || broken( bst == Started ), "17a buffer status=%d len=%u.\n", bst, blen );
         }
         if (content) { IHttpContent_Release( content ); content = NULL; }
         if (resp) { IHttpResponseMessage_Release( resp ); resp = NULL; }
@@ -1947,9 +1912,7 @@ static void test_client_network(void)
                 IAsyncOperationWithProgress_IBuffer_UINT64_Release( bop );
             }
             WaitForSingleObject( srv.slow_body_done, 5000 );
-            trace( "MEASURE test17b (no 2nd read, own client): bop_hr=%#lx status=%d res_hr=%#lx len=%u srv_count=%ld\n",
-                   hr_bop, bst, hr_res, blen, srv.slow_body_count );
-            ok( bst == Completed && blen == 10, "17b buffer status=%d len=%u.\n", bst, blen );
+            ok( bst == Completed && hr_res == S_OK && blen == 10, "17b buffer status=%d len=%u.\n", bst, blen );
         }
         if (content) { IHttpContent_Release( content ); content = NULL; }
         if (resp) { IHttpResponseMessage_Release( resp ); resp = NULL; }
@@ -1957,7 +1920,7 @@ static void test_client_network(void)
         if (c17) IHttpClient_Release( c17 );
     }
 
-    /* 18. C4(b): read again after a cancel (hardened; MEASURE prints exact Windows 11 result). */
+    /* 18. C4(b): read again after a cancel (Windows 11 (26300): the content is closed). */
     {
         IAsyncOperationWithProgress_IBuffer_UINT64 *bop = NULL;
         IAsyncInfo *cinfo = NULL;
@@ -2403,13 +2366,12 @@ static void test_client_network(void)
         IInputStream_Release( strm );
 
         hr = IHttpContent_ReadAsBufferAsync( content, &bop );
-        /* Truncated body completes with the remaining 40 bytes (to be measured on Windows 11). */
+        /* Truncated body completes with the remaining 40 bytes (Windows 11 (26300)). */
         ok( hr == S_OK && bop && wait_op( bop, 5000 ) == Completed, "cut80 rest buffer should complete.\n" );
         rbuf = NULL;
         hr = bop ? IAsyncOperationWithProgress_IBuffer_UINT64_GetResults( bop, &rbuf ) : E_FAIL;
         blen = 0;
         if (rbuf) { IBuffer_get_Length( rbuf, &blen ); IBuffer_Release( rbuf ); }
-        trace( "MEASURE cl100-cut80 rest buffer: hr=%#lx len=%u\n", hr, blen );
         ok( hr == S_OK && blen == 40, "cut80 rest buffer: hr %#lx, len %u.\n", hr, blen );
         if (bop) IAsyncOperationWithProgress_IBuffer_UINT64_Release( bop );
         IHttpContent_Release( content );
@@ -2440,7 +2402,7 @@ static void test_client_network(void)
         ok( strstr( srv.last_cookie, "maxage=ok" ) != NULL, "Max-Age should win over Expires: '%s'.\n", srv.last_cookie );
         IAsyncOperationWithProgress_HSTRING_HttpProgress_Release( sop );
 
-        /* S5: SetCookie with a date in the past deletes and returns TRUE. */
+        /* S5: SetCookie tells whether it replaced a cookie; a date in the past deletes. */
         {
             IInspectable *finst = activate_class( RuntimeClass_Windows_Web_Http_Filters_HttpBaseProtocolFilter );
             IHttpBaseProtocolFilter *f = NULL;
@@ -2465,10 +2427,17 @@ static void test_client_network(void)
             IPropertyValueStatics_Release( pvs );
             IInspectable_QueryInterface( boxed, &IID_IReference_DateTime, (void **)&exp );
             IInspectable_Release( boxed );
+            set_ok = 2;
+            hr = IHttpCookieManager_SetCookie( cm, ck, &set_ok );
+            ok( hr == S_OK && !set_ok, "new cookie: hr %#lx, result %d.\n", hr, set_ok );
+            hr = IHttpCookieManager_SetCookie( cm, ck, &set_ok );
+            ok( hr == S_OK && set_ok == TRUE, "same cookie again: hr %#lx, result %d.\n", hr, set_ok );
             IHttpCookie_put_Expires( ck, exp );
             IReference_DateTime_Release( exp );
             hr = IHttpCookieManager_SetCookie( cm, ck, &set_ok );
-            ok( hr == S_OK && set_ok == TRUE, "SetCookie with past date: hr %#lx, result %d.\n", hr, set_ok );
+            ok( hr == S_OK && set_ok == TRUE, "date in the past, cookie there: hr %#lx, result %d.\n", hr, set_ok );
+            hr = IHttpCookieManager_SetCookie( cm, ck, &set_ok );
+            ok( hr == S_OK && !set_ok, "date in the past, no cookie: hr %#lx, result %d.\n", hr, set_ok );
             IHttpCookie_Release( ck );
             IHttpCookieManager_Release( cm );
             IHttpBaseProtocolFilter_Release( f );
