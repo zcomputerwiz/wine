@@ -24,6 +24,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(iertutil);
 struct uri
 {
     IUriRuntimeClass IUriRuntimeClass_iface;
+    IStringable IStringable_iface;
     IUri *uri;
     LONG ref;
 };
@@ -35,14 +36,24 @@ static inline struct uri *impl_from_IUriRuntimeClass(IUriRuntimeClass *iface)
 
 static HRESULT STDMETHODCALLTYPE uri_QueryInterface(IUriRuntimeClass *iface, REFIID iid, void **out)
 {
-    TRACE("iface %p, iid %s, out %p stub!\n", iface, debugstr_guid(iid), out);
+    struct uri *impl = impl_from_IUriRuntimeClass(iface);
+
+    TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out);
 
     if (IsEqualGUID(iid, &IID_IUnknown)
         || IsEqualGUID(iid, &IID_IInspectable)
+        || IsEqualGUID(iid, &IID_IAgileObject)
         || IsEqualGUID(iid, &IID_IUriRuntimeClass))
     {
         IUnknown_AddRef(iface);
         *out = iface;
+        return S_OK;
+    }
+
+    if (IsEqualGUID(iid, &IID_IStringable))
+    {
+        IUnknown_AddRef(iface);
+        *out = &impl->IStringable_iface;
         return S_OK;
     }
 
@@ -85,14 +96,18 @@ static HRESULT STDMETHODCALLTYPE uri_GetIids(IUriRuntimeClass *iface, ULONG *iid
 static HRESULT STDMETHODCALLTYPE uri_GetRuntimeClassName(IUriRuntimeClass *iface,
                                                          HSTRING *class_name)
 {
-    FIXME("iface %p, class_name %p stub!\n", iface, class_name);
-    return E_NOTIMPL;
+    TRACE("iface %p, class_name %p.\n", iface, class_name);
+
+    return WindowsCreateString(RuntimeClass_Windows_Foundation_Uri,
+                               ARRAY_SIZE(RuntimeClass_Windows_Foundation_Uri) - 1, class_name);
 }
 
 static HRESULT STDMETHODCALLTYPE uri_GetTrustLevel(IUriRuntimeClass *iface, TrustLevel *trust_level)
 {
-    FIXME("iface %p, trust_level %p stub!\n", iface, trust_level);
-    return E_NOTIMPL;
+    TRACE("iface %p, trust_level %p.\n", iface, trust_level);
+
+    *trust_level = BaseTrust;
+    return S_OK;
 }
 
 static HRESULT uri_prop_to_hstring(IUri *uri, Uri_PROPERTY prop, HSTRING *out)
@@ -301,6 +316,30 @@ static const struct IUriRuntimeClassVtbl uri_vtbl =
     uri_CombineUri,
 };
 
+DEFINE_IINSPECTABLE(uri_stringable, IStringable, struct uri, IUriRuntimeClass_iface)
+
+static HRESULT WINAPI uri_stringable_ToString(IStringable *iface, HSTRING *value)
+{
+    struct uri *impl = impl_from_IStringable(iface);
+
+    TRACE("iface %p, value %p.\n", iface, value);
+
+    return IUriRuntimeClass_get_AbsoluteUri(&impl->IUriRuntimeClass_iface, value);
+}
+
+static const struct IStringableVtbl uri_stringable_vtbl =
+{
+    uri_stringable_QueryInterface,
+    uri_stringable_AddRef,
+    uri_stringable_Release,
+    /* IInspectable methods */
+    uri_stringable_GetIids,
+    uri_stringable_GetRuntimeClassName,
+    uri_stringable_GetTrustLevel,
+    /* IStringable methods */
+    uri_stringable_ToString,
+};
+
 struct iertutil
 {
     IActivationFactory IActivationFactory_iface;
@@ -430,6 +469,7 @@ static HRESULT STDMETHODCALLTYPE uri_factory_CreateUri(IUriRuntimeClassFactory *
     }
 
     uri_impl->IUriRuntimeClass_iface.lpVtbl = &uri_vtbl;
+    uri_impl->IStringable_iface.lpVtbl = &uri_stringable_vtbl;
     uri_impl->uri = uri;
     uri_impl->ref = 1;
 

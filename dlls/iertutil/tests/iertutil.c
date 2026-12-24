@@ -35,8 +35,11 @@ static void test_IUriRuntimeClassFactory(void)
     IUriRuntimeClassFactory *uri_factory = NULL;
     IActivationFactory *factory = NULL;
     IUriRuntimeClass *uri_class = NULL;
-    HSTRING str, uri;
+    IStringable *stringable = NULL;
+    HSTRING str, uri, absolute;
+    TrustLevel trust_level;
     HRESULT hr;
+    INT32 cmp;
 
     hr = RoInitialize(RO_INIT_MULTITHREADED);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
@@ -85,9 +88,56 @@ static void test_IUriRuntimeClassFactory(void)
 
     hr = IUriRuntimeClassFactory_CreateUri(uri_factory, uri, &uri_class);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    str = NULL;
+    hr = IUriRuntimeClass_GetRuntimeClassName(uri_class, &str);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(WindowsGetStringRawBuffer(str, NULL), class_name), "Got unexpected class name %s.\n",
+       wine_dbgstr_w(WindowsGetStringRawBuffer(str, NULL)));
+    WindowsDeleteString(str);
+    trust_level = PartialTrust;
+    hr = IUriRuntimeClass_GetTrustLevel(uri_class, &trust_level);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok(trust_level == BaseTrust, "Got unexpected trust level %d.\n", trust_level);
+
+    agile_object = NULL;
+    hr = IUriRuntimeClass_QueryInterface(uri_class, &IID_IAgileObject, (void **)&agile_object);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    if (agile_object) IAgileObject_Release(agile_object);
     IUriRuntimeClass_Release(uri_class);
 
     WindowsDeleteString(uri);
+
+    /* IStringable: the absolute address, with the user and the password */
+    hr = WindowsCreateString(L"https://user:word@www.winehq.org:443/a%20b?c=d#e", wcslen(L"https://user:word@www.winehq.org:443/a%20b?c=d#e"), &uri);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IUriRuntimeClassFactory_CreateUri(uri_factory, uri, &uri_class);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    WindowsDeleteString(uri);
+    hr = IUriRuntimeClass_QueryInterface(uri_class, &IID_IStringable, (void **)&stringable);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    if (stringable)
+    {
+        inspectable = tmp_inspectable = NULL;
+        IStringable_QueryInterface(stringable, &IID_IInspectable, (void **)&inspectable);
+        IUriRuntimeClass_QueryInterface(uri_class, &IID_IInspectable, (void **)&tmp_inspectable);
+        ok(inspectable == tmp_inspectable, "Got unexpected objects %p, %p.\n", inspectable, tmp_inspectable);
+        IInspectable_Release(inspectable);
+        IInspectable_Release(tmp_inspectable);
+
+        str = absolute = NULL;
+        hr = IStringable_ToString(stringable, &str);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        hr = IUriRuntimeClass_get_AbsoluteUri(uri_class, &absolute);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        hr = WindowsCompareStringOrdinal(str, absolute, &cmp);
+        ok(hr == S_OK && !cmp, "Got unexpected string %s, the absolute uri is %s.\n",
+           wine_dbgstr_w(WindowsGetStringRawBuffer(str, NULL)), wine_dbgstr_w(WindowsGetStringRawBuffer(absolute, NULL)));
+        WindowsDeleteString(absolute);
+        WindowsDeleteString(str);
+        IStringable_Release(stringable);
+    }
+    IUriRuntimeClass_Release(uri_class);
 
     IUriRuntimeClassFactory_Release(uri_factory);
     IActivationFactory_Release(factory);
