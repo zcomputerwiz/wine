@@ -462,10 +462,16 @@ static void record_cups_ntstatus( NTSTATUS status, int ipp_status, const WCHAR *
 static BOOL get_live_cups_status( const WCHAR *name, struct cups_printer_status_info *info )
 {
     struct get_printer_status_params params;
+    unsigned int out_size;
     NTSTATUS status;
 
     if (!name || !name[0] || !info) return FALSE;
-    memset( info, 0, sizeof( *info ) );
+    out_size = info->size;
+    if (out_size < FIELD_OFFSET( struct cups_printer_status_info, exists ) + sizeof( info->exists ))
+        return FALSE;
+    if (out_size > sizeof( *info )) out_size = sizeof( *info );
+    memset( info, 0, out_size );
+    info->size = out_size;
     params.printer = name;
     params.info = info;
     status = UNIX_CALL( get_printer_status, &params );
@@ -508,6 +514,227 @@ static BOOL is_cups_printer_reg_key( HKEY key )
     return FALSE;
 }
 
+static BOOL is_cups_device_value( const WCHAR *val )
+{
+    const WCHAR *comma;
+
+    if (!val) return FALSE;
+    comma = wcschr( val, ',' );
+    if (!comma) return FALSE;
+    return is_cups_port_name( comma + 1 );
+}
+
+/* HKCU\...\Windows\device has the format "PrinterName,driver,port". */
+static BOOL is_cups_windows_device_value( const WCHAR *val )
+{
+    const WCHAR *comma;
+
+    if (!val) return FALSE;
+    comma = wcschr( val, ',' );
+    if (!comma) return FALSE;
+    comma = wcschr( comma + 1, ',' );
+    if (!comma) return FALSE;
+    return is_cups_port_name( comma + 1 );
+}
+
+static BOOL printer_in_cups_list( const WCHAR *name, const struct printer_info *live, unsigned int live_num )
+{
+    unsigned int i;
+
+    for (i = 0; i < live_num; i++)
+    {
+        if (live[i].name && !wcsicmp( live[i].name, name ))
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static void prune_cups_reg_key( enum printers_key key_type,
+                                const struct printer_info *live, unsigned int live_num )
+{
+    HKEY key = NULL;
+    DWORD count = 0, max_name_len = 0, max_data_len = 0, i;
+    DWORD stale_count = 0, stale_cap = 0;
+    WCHAR *name_buf = NULL, *data_buf = NULL;
+    WCHAR **stale = NULL;
+    const WCHAR *subkey;
+
+    switch (key_type)
+    {
+    case user_printers_key:
+        subkey = L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Devices";
+        break;
+    case user_ports_key:
+        subkey = L"Software\\Microsoft\\Windows NT\\CurrentVersion\\PrinterPorts";
+        break;
+    default:
+        return;
+    }
+
+    if (RegOpenKeyExW( HKEY_CURRENT_USER, subkey, 0, KEY_READ | KEY_SET_VALUE, &key ))
+        return;
+
+    if (RegQueryInfoKeyW( key, NULL, NULL, NULL, NULL, NULL, NULL, &count,
+                          &max_name_len, &max_data_len, NULL, NULL ) || !count)
+    {
+        RegCloseKey( key );
+        return;
+    }
+
+    max_name_len += 1;
+    name_buf = malloc( max_name_len * sizeof(WCHAR) );
+    data_buf = malloc( max_data_len + sizeof(WCHAR) );
+    if (!name_buf || !data_buf)
+        goto done;
+
+    for (i = 0; i < count; i++)
+    {
+        DWORD name_len = max_name_len;
+        DWORD data_len = max_data_len;
+        DWORD type = 0;
+
+        if (RegEnumValueW( key, i, name_buf, &name_len, NULL, &type, (BYTE *)data_buf, &data_len ))
+            continue;
+        if (type != REG_SZ)
+            continue;
+        data_buf[data_len / sizeof(WCHAR)] = 0;
+
+        if (is_cups_device_value( data_buf ) && !printer_in_cups_list( name_buf, live, live_num ))
+        {
+            if (stale_count == stale_cap)
+            {
+                DWORD new_cap = stale_cap ? stale_cap * 2 : 8;
+                WCHAR **next = realloc( stale, new_cap * sizeof(*next) );
+                if (!next) break;
+                stale = next;
+                stale_cap = new_cap;
+            }
+            stale[stale_count] = wcsdup( name_buf );
+            if (stale[stale_count]) stale_count++;
+        }
+    }
+
+    for (i = 0; i < stale_count; i++)
+    {
+        TRACE( "Removing stale CUPS registry entry %s from %s\n",
+               debugstr_w( stale[i] ), debugstr_w( subkey ) );
+        RegDeleteValueW( key, stale[i] );
+        free( stale[i] );
+    }
+
+done:
+    free( stale );
+    free( data_buf );
+    free( name_buf );
+    RegCloseKey( key );
+}
+
+static BOOL read_user_device_entry( HKEY hdev_key, const WCHAR *name, WCHAR *out, DWORD out_chars )
+{
+    DWORD size = out_chars * sizeof(WCHAR), type = 0;
+
+    if (RegQueryValueExW( hdev_key, name, NULL, &type, (BYTE *)out, &size ) != ERROR_SUCCESS ||
+        type != REG_SZ)
+        return FALSE;
+    out[min( size / sizeof(WCHAR), out_chars - 1 )] = 0;
+    return out[0] != 0;
+}
+
+static void prune_stale_cups_user_entries( const struct printer_info *live, unsigned int live_num )
+{
+    HKEY hwin = NULL, hdev = NULL;
+    WCHAR cur_val[MAX_PATH * 3], cur_name[MAX_PATH];
+    DWORD size = sizeof(cur_val), type = 0;
+    WCHAR *comma;
+    BOOL def_gone = FALSE;
+
+    prune_cups_reg_key( user_printers_key, live, live_num );
+    prune_cups_reg_key( user_ports_key, live, live_num );
+
+    /* Check whether the current default printer is a removed CUPS entry. */
+    if (RegOpenKeyExW( HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows",
+                       0, KEY_READ | KEY_SET_VALUE, &hwin ))
+        return;
+
+    if (!RegQueryValueExW( hwin, L"device", NULL, &type, (BYTE *)cur_val, &size ) && type == REG_SZ)
+    {
+        cur_val[min( size / sizeof(WCHAR), ARRAY_SIZE(cur_val) - 1 )] = 0;
+        if (is_cups_windows_device_value( cur_val ))
+        {
+            comma = wcschr( cur_val, ',' );
+            if (comma)
+            {
+                size_t nlen = min( (size_t)(comma - cur_val), ARRAY_SIZE(cur_name) - 1 );
+                memcpy( cur_name, cur_val, nlen * sizeof(WCHAR) );
+                cur_name[nlen] = 0;
+                if (!printer_in_cups_list( cur_name, live, live_num ))
+                    def_gone = TRUE;
+            }
+        }
+    }
+
+    if (def_gone)
+    {
+        WCHAR repl_name[MAX_PATH], repl_data[MAX_PATH * 2 + 4], new_device[MAX_PATH * 3 + 6];
+        BOOL found_repl = FALSE;
+
+        if (!RegOpenKeyExW( HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Devices",
+                            0, KEY_READ, &hdev ))
+        {
+            unsigned int i;
+
+            /* Prefer CUPS's default real queue, then any real queue, then first remaining device. */
+            for (i = 0; i < live_num && !found_repl; i++)
+            {
+                if (live[i].is_default && !live[i].is_remote && live[i].name &&
+                    read_user_device_entry( hdev, live[i].name, repl_data, ARRAY_SIZE(repl_data) ))
+                {
+                    lstrcpynW( repl_name, live[i].name, ARRAY_SIZE(repl_name) );
+                    found_repl = TRUE;
+                }
+            }
+            for (i = 0; i < live_num && !found_repl; i++)
+            {
+                if (!live[i].is_remote && live[i].name &&
+                    read_user_device_entry( hdev, live[i].name, repl_data, ARRAY_SIZE(repl_data) ))
+                {
+                    lstrcpynW( repl_name, live[i].name, ARRAY_SIZE(repl_name) );
+                    found_repl = TRUE;
+                }
+            }
+            if (!found_repl)
+            {
+                DWORD nlen = ARRAY_SIZE(repl_name), dlen = sizeof(repl_data);
+                if (!RegEnumValueW( hdev, 0, repl_name, &nlen, NULL, &type, (BYTE *)repl_data, &dlen ) &&
+                    type == REG_SZ)
+                {
+                    repl_data[min( dlen / sizeof(WCHAR), ARRAY_SIZE(repl_data) - 1 )] = 0;
+                    if (repl_name[0] && repl_data[0]) found_repl = TRUE;
+                }
+            }
+            RegCloseKey( hdev );
+        }
+
+        if (found_repl)
+        {
+            int len = swprintf( new_device, ARRAY_SIZE(new_device), L"%ls,%ls", repl_name, repl_data );
+            if (len > 0)
+            {
+                TRACE( "Replacing removed default CUPS printer with %s\n", debugstr_w( new_device ) );
+                RegSetValueExW( hwin, L"device", 0, REG_SZ, (const BYTE *)new_device,
+                                (len + 1) * sizeof(WCHAR) );
+            }
+        }
+        else
+        {
+            TRACE( "Clearing removed default CUPS printer (no printers left)\n" );
+            RegDeleteValueW( hwin, L"device" );
+        }
+    }
+
+    RegCloseKey( hwin );
+}
+
 static BOOL is_cups_printer_name( const WCHAR *name )
 {
     HKEY key;
@@ -527,6 +754,7 @@ static BOOL is_cups_printer_name( const WCHAR *name )
         }
         RegCloseKey( key );
     }
+    st.size = FIELD_OFFSET( struct cups_printer_status_info, is_default );
     if (get_live_cups_status( name, &st )) return TRUE;
     return FALSE;
 }
@@ -594,6 +822,21 @@ void CDECL __wine_cups_last_error( int *ipp_status, WCHAR *msg, unsigned int msg
 BOOL CDECL __wine_cups_get_printer_status( const WCHAR *name, struct cups_printer_status_info *info )
 {
     return get_live_cups_status( name, info );
+}
+
+BOOL CDECL __wine_cups_printer_exists( const WCHAR *name )
+{
+    struct cups_printer_status_info st;
+
+    st.size = FIELD_OFFSET( struct cups_printer_status_info, is_default );
+    return get_live_cups_status( name, &st );
+}
+
+static BOOL ensure_printers_loaded_ex( BOOL force, BOOL *skip_cups );
+
+BOOL CDECL __wine_cups_sync_printers( void )
+{
+    return ensure_printers_loaded_ex( FALSE, NULL );
 }
 
 NTSTATUS CDECL __wine_cups_discover_printers( int timeout_ms,
@@ -1051,6 +1294,8 @@ static WCHAR *get_ppd_dir( void )
     return dir;
 }
 
+static void old_printer_check( BOOL delete_phase );
+
 static BOOL init_unix_printers( void )
 {
     WCHAR *port, *ppd_dir = NULL, *default_printer = NULL;
@@ -1061,8 +1306,36 @@ static BOOL init_unix_printers( void )
     PRINTER_INFO_2W pi2;
     NTSTATUS status;
     WCHAR raw[] = L"RAW", wineps[] = L"wineps", empty[] = L"";
-    BOOL hklm_writable;
-    int i;
+    BOOL hklm_writable, complete_pass = TRUE;
+    unsigned int i;
+
+    size = 10000;
+    do
+    {
+        if (size > 0x20000000)
+        {
+            status = STATUS_NO_MEMORY;
+            break;
+        }
+        size *= 2;
+        free( enum_params.printers );
+        enum_params.printers = malloc( size );
+        if (!enum_params.printers)
+        {
+            status = STATUS_NO_MEMORY;
+            break;
+        }
+        status = UNIX_CALL( enum_printers, &enum_params );
+    } while (status == STATUS_BUFFER_OVERFLOW);
+    /* Do not touch HKLM or prune HKCU when CUPS did not return a complete list. */
+    if (status)
+    {
+        free( enum_params.printers );
+        /* If CUPS is not compiled in or libcups is unavailable, do not keep retrying. */
+        if (status == STATUS_NOT_SUPPORTED || status == STATUS_DLL_NOT_FOUND)
+            return TRUE;
+        return FALSE;
+    }
 
     hklm_writable = !create_printers_reg_key( system_printers_key, &printers_key );
     if (!hklm_writable)
@@ -1070,21 +1343,23 @@ static BOOL init_unix_printers( void )
         WARN( "Can't write Printers key, populating per-user HKCU device entries only\n" );
         if (open_system_printers_read( &printers_key )) printers_key = NULL;
     }
-
-    size = 10000;
-    do
+    else
     {
-        size *= 2;
-        free( enum_params.printers );
-        enum_params.printers = malloc( size );
-        status = UNIX_CALL( enum_printers, &enum_params );
-    } while (status == STATUS_BUFFER_OVERFLOW);
-    if (status) goto end;
+        old_printer_check( FALSE );
+    }
 
-    TRACE( "Found %d CUPS %s:\n", num, (num == 1) ? "printer" : "printers" );
+    TRACE( "Found %u CUPS %s:\n", num, (num == 1) ? "printer" : "printers" );
     for (i = 0; i < num; i++)
     {
         struct printer_info *printer = enum_params.printers + i;
+
+        /* Skip network-discovered / remote printers: keep them out of HKLM and avoid PPD fetches. */
+        if (printer->is_remote)
+        {
+            TRACE( "Printer %s is remote/discovered, skipping HKLM and PPD\n",
+                   debugstr_w( printer->name ) );
+            continue;
+        }
 
         if (!hklm_writable)
         {
@@ -1095,20 +1370,24 @@ static BOOL init_unix_printers( void )
 
         if (RegOpenKeyW( printers_key, printer->name, &printer_key ) == ERROR_SUCCESS)
         {
-            DWORD status = get_dword_from_reg( printer_key, L"Status" );
-            /* Printer already in registry, delete the tag added in WINSPOOL_LoadSystemPrinters
+            DWORD pstatus = get_dword_from_reg( printer_key, L"Status" );
+            /* Printer already in registry, delete the tag added in old_printer_check(FALSE)
                and continue */
             TRACE("Printer already exists\n");
             RegDeleteValueW( printer_key, May_Delete_Value );
             /* flag that the PPD file should be checked for an update */
-            set_reg_DWORD( printer_key, L"Status", status | PRINTER_STATUS_DRIVER_UPDATE_NEEDED );
+            set_reg_DWORD( printer_key, L"Status", pstatus | PRINTER_STATUS_DRIVER_UPDATE_NEEDED );
             RegSetValueExW( printer_key, L"Print Processor", 0, REG_SZ, (const BYTE*)wineps,
                     (wcslen( wineps ) + 1) * sizeof(WCHAR));
             RegCloseKey( printer_key );
         }
         else
         {
-            if (!ppd_dir && !(ppd_dir = get_ppd_dir())) break;
+            if (!ppd_dir && !(ppd_dir = get_ppd_dir()))
+            {
+                complete_pass = FALSE;
+                break;
+            }
             if (!add_printer_driver( printer->name, ppd_dir )) continue;
 
             port = malloc( sizeof(L"CUPS:") + wcslen( printer->name ) * sizeof(WCHAR) );
@@ -1137,7 +1416,22 @@ static BOOL init_unix_printers( void )
         if (printer->is_default) default_printer = printer->name;
     }
 
-    if (!default_printer && num) default_printer = enum_params.printers[0].name;
+    if (hklm_writable && complete_pass)
+        old_printer_check( TRUE );
+
+    prune_stale_cups_user_entries( enum_params.printers, num );
+
+    if (!default_printer)
+    {
+        for (i = 0; i < num; i++)
+        {
+            if (!enum_params.printers[i].is_remote)
+            {
+                default_printer = enum_params.printers[i].name;
+                break;
+            }
+        }
+    }
     if (default_printer)
     {
         WCHAR current_def[MAX_PATH];
@@ -1169,10 +1463,9 @@ static BOOL init_unix_printers( void )
         RemoveDirectoryW( ppd_dir );
         free( ppd_dir );
     }
-end:
     free( enum_params.printers );
     if (printers_key) RegCloseKey( printers_key );
-    return TRUE;
+    return complete_pass;
 }
 
 static void set_ppd_overrides( HANDLE printer )
@@ -1359,11 +1652,20 @@ static HANDLE get_opened_printer_entry(LPWSTR name, LPPRINTER_DEFAULTSW pDefault
     {
         struct cups_printer_status_info st;
 
-        if (printername && get_live_cups_status(printername, &st))
+        if (printername)
         {
-            set_user_devices_for_cups(printername);
-            printer->backend_printer = NULL;
-            printer->is_cups_live = TRUE;
+            st.size = FIELD_OFFSET( struct cups_printer_status_info, is_default );
+            if (get_live_cups_status(printername, &st))
+            {
+                set_user_devices_for_cups(printername);
+                printer->backend_printer = NULL;
+                printer->is_cups_live = TRUE;
+            }
+            else
+            {
+                free(printer);
+                return NULL;
+            }
         }
         else
         {
@@ -1426,6 +1728,11 @@ end:
 
 static void delete_printer_local( const WCHAR *name );
 
+static BOOL WINSPOOL_EnumPrintersW(DWORD dwType, LPWSTR lpszName,
+                                   DWORD dwLevel, LPBYTE lpbPrinters,
+                                   DWORD cbBuf, LPDWORD lpdwNeeded,
+                                   LPDWORD lpdwReturned, BOOL query_cups);
+
 static void old_printer_check( BOOL delete_phase )
 {
     PRINTER_INFO_5W* pi;
@@ -1433,11 +1740,12 @@ static void old_printer_check( BOOL delete_phase )
     const DWORD one = 1;
     HKEY key;
 
-    EnumPrintersW( PRINTER_ENUM_LOCAL, NULL, 5, NULL, 0, &needed, &num );
+    WINSPOOL_EnumPrintersW( PRINTER_ENUM_LOCAL, NULL, 5, NULL, 0, &needed, &num, FALSE );
     if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) return;
 
     pi = malloc( needed );
-    EnumPrintersW( PRINTER_ENUM_LOCAL, NULL, 5, (LPBYTE)pi, needed, &needed, &num );
+    if (!pi) return;
+    WINSPOOL_EnumPrintersW( PRINTER_ENUM_LOCAL, NULL, 5, (LPBYTE)pi, needed, &needed, &num, FALSE );
     for (i = 0; i < num; i++)
     {
         if (!pi[i].pPortName) continue;
@@ -1471,27 +1779,92 @@ static void old_printer_check( BOOL delete_phase )
     free(pi);
 }
 
-static HANDLE init_mutex;
+#define WINSPOOL_MUTEX_TIMEOUT_MS  5000
+#define WINSPOOL_RETRY_INTERVAL_MS 30000
 
-void WINSPOOL_LoadSystemPrinters(void)
+static CRITICAL_SECTION printers_init_cs;
+static CRITICAL_SECTION_DEBUG printers_init_cs_debug =
+{
+    0, 0, &printers_init_cs,
+    { &printers_init_cs_debug.ProcessLocksList, &printers_init_cs_debug.ProcessLocksList },
+      0, 0, { (DWORD_PTR)(__FILE__ ": printers_init_cs") }
+};
+static CRITICAL_SECTION printers_init_cs = { &printers_init_cs_debug, -1, 0, 0, 0, 0 };
+
+static HANDLE init_mutex;
+static LONG printers_loaded; /* 0 = pending/retry, 1 = loading, 2 = done */
+static DWORD printers_last_fail_tick;
+static DWORD printers_init_thread;
+static HANDLE printers_init_event;
+
+static HANDLE get_init_mutex( BOOL *already_exists )
+{
+    HANDLE mutex = InterlockedCompareExchangePointer( &init_mutex, NULL, NULL );
+    if (mutex)
+    {
+        if (already_exists) *already_exists = TRUE;
+        return mutex;
+    }
+
+    mutex = wine_create_internal_mutex( TRUE, L"__WINE_WINSPOOL_MUTEX__" );
+    if (mutex)
+    {
+        BOOL existed = (GetLastError() == ERROR_ALREADY_EXISTS);
+        HANDLE prev = InterlockedCompareExchangePointer( &init_mutex, mutex, NULL );
+        if (prev)
+        {
+            if (!existed) ReleaseMutex( mutex );
+            CloseHandle( mutex );
+            if (already_exists) *already_exists = TRUE;
+            return prev;
+        }
+        if (already_exists) *already_exists = existed;
+    }
+    return mutex;
+}
+
+/* Caller must hold printers_init_cs. */
+static HANDLE get_printers_init_event_locked( void )
+{
+    if (!printers_init_event)
+        printers_init_event = CreateEventW( NULL, TRUE, FALSE, NULL );
+    return printers_init_event;
+}
+
+BOOL WINSPOOL_LoadSystemPrinters( BOOL is_retry )
 {
     HKEY printers_key, printer_key;
-    DWORD               needed, num, i;
-    WCHAR               PrinterName[256];
+    DWORD needed, num, i, wait_res;
+    WCHAR PrinterName[256];
+    HANDLE mutex;
+    BOOL existed = FALSE, ok;
 
     /* FIXME: The init code should be moved to spoolsv.exe */
-    init_mutex = wine_create_internal_mutex( TRUE, L"__WINE_WINSPOOL_MUTEX__" );
-    if (!init_mutex)
+    mutex = get_init_mutex( &existed );
+    if (!mutex)
     {
         ERR( "Failed to create mutex\n" );
-        return;
+        return FALSE;
     }
-    if (GetLastError() == ERROR_ALREADY_EXISTS)
+    if (existed)
     {
-        WaitForSingleObject( init_mutex, INFINITE );
-        ReleaseMutex( init_mutex );
-        TRACE( "Init already done\n" );
-        return;
+        wait_res = WaitForSingleObject( mutex, WINSPOOL_MUTEX_TIMEOUT_MS );
+        if (wait_res == WAIT_TIMEOUT)
+        {
+            WARN( "Timed out waiting for __WINE_WINSPOOL_MUTEX__; continuing with registry entries\n" );
+            return FALSE;
+        }
+        if (wait_res != WAIT_OBJECT_0 && wait_res != WAIT_ABANDONED)
+        {
+            WARN( "WaitForSingleObject(__WINE_WINSPOOL_MUTEX__) failed: %lu\n", wait_res );
+            return FALSE;
+        }
+        if (wait_res == WAIT_OBJECT_0 && !is_retry)
+        {
+            ReleaseMutex( mutex );
+            TRACE( "Init already done\n" );
+            return TRUE;
+        }
     }
 
     /* This ensures that all printer entries have a valid Name value.  If causes
@@ -1511,12 +1884,107 @@ void WINSPOOL_LoadSystemPrinters(void)
         RegCloseKey( printers_key );
     }
 
-    old_printer_check( FALSE );
-    init_unix_printers();
-    old_printer_check( TRUE );
+    ok = init_unix_printers();
 
-    ReleaseMutex( init_mutex );
-    return;
+    ReleaseMutex( mutex );
+    return ok;
+}
+
+static BOOL ensure_printers_loaded_ex( BOOL force, BOOL *skip_cups )
+{
+    DWORD tid = GetCurrentThreadId();
+    DWORD last_error = GetLastError();
+    DWORD prev_fail;
+    HANDLE ev;
+    BOOL ok = FALSE;
+
+    if (skip_cups) *skip_cups = FALSE;
+
+    EnterCriticalSection( &printers_init_cs );
+
+    if (printers_init_thread == tid)
+    {
+        LeaveCriticalSection( &printers_init_cs );
+        if (skip_cups) *skip_cups = TRUE;
+        return FALSE;
+    }
+
+    if (printers_loaded == 2 && !force)
+    {
+        LeaveCriticalSection( &printers_init_cs );
+        return TRUE;
+    }
+
+    if (!force && printers_loaded == 0 && printers_last_fail_tick &&
+        (GetTickCount() - printers_last_fail_tick) < WINSPOOL_RETRY_INTERVAL_MS)
+    {
+        LeaveCriticalSection( &printers_init_cs );
+        if (skip_cups) *skip_cups = TRUE;
+        return FALSE;
+    }
+
+    if (printers_loaded == 0)
+    {
+        prev_fail = printers_last_fail_tick;
+        ev = get_printers_init_event_locked();
+        if (ev) ResetEvent( ev );
+        printers_loaded = 1;
+        printers_init_thread = tid;
+        LeaveCriticalSection( &printers_init_cs );
+
+        ok = WINSPOOL_LoadSystemPrinters( prev_fail != 0 );
+
+        EnterCriticalSection( &printers_init_cs );
+        printers_init_thread = 0;
+        if (ok)
+        {
+            printers_last_fail_tick = 0;
+            printers_loaded = 2;
+        }
+        else
+        {
+            DWORD tick = GetTickCount();
+            printers_last_fail_tick = tick ? tick : 1;
+            printers_loaded = 0;
+        }
+        if (ev) SetEvent( ev );
+        LeaveCriticalSection( &printers_init_cs );
+
+        if (skip_cups && !ok) *skip_cups = TRUE;
+        SetLastError( last_error );
+        return ok;
+    }
+
+    ev = get_printers_init_event_locked();
+    LeaveCriticalSection( &printers_init_cs );
+
+    if (ev)
+    {
+        DWORD wait_ret = WaitForSingleObject( ev, WINSPOOL_MUTEX_TIMEOUT_MS );
+        if (wait_ret == WAIT_OBJECT_0)
+        {
+            EnterCriticalSection( &printers_init_cs );
+            ok = (printers_loaded == 2);
+            LeaveCriticalSection( &printers_init_cs );
+            if (skip_cups && !ok) *skip_cups = TRUE;
+        }
+        else
+        {
+            WARN( "Timed out waiting for in-process printer init; continuing with registry entries\n" );
+            if (skip_cups) *skip_cups = TRUE;
+        }
+    }
+    else if (skip_cups)
+    {
+        *skip_cups = TRUE;
+    }
+    SetLastError( last_error );
+    return ok;
+}
+
+void WINSPOOL_EnsurePrintersLoaded( void )
+{
+    ensure_printers_loaded_ex( FALSE, NULL );
 }
 
 /******************************************************************
@@ -2135,6 +2603,8 @@ INT WINAPI DeviceCapabilitiesW(LPCWSTR pDevice, LPCWSTR pPort,
     TRACE("%s,%s,%u,%p,%p\n", debugstr_w(pDevice), debugstr_w(pPort), fwCapability,
           pOutput, pDevMode);
 
+    WINSPOOL_EnsurePrintersLoaded();
+
     if (!(config = get_config_module(pDevice, TRUE))) {
         WARN("Could not load config module for %s\n", debugstr_w(pDevice));
         return 0;
@@ -2216,6 +2686,8 @@ LONG WINAPI DocumentPropertiesW(HWND hWnd, HANDLE hPrinter,
 
     TRACE("(%p,%p,%s,%p,%p,%ld)\n",
           hWnd, hPrinter, debugstr_w(pDeviceName), pDevModeOutput, pDevModeInput, fMode);
+
+    WINSPOOL_EnsurePrintersLoaded();
 
     device = hPrinter ? get_opened_printer_name(hPrinter) : pDeviceName;
     if (!device) {
@@ -2428,6 +2900,8 @@ BOOL WINAPI OpenPrinter2W(LPWSTR name, HANDLE *printer,
         return FALSE;
     }
 
+    WINSPOOL_EnsurePrintersLoaded();
+
     /* Get the unique handle of the printer or Printserver */
     *printer = get_opened_printer_entry( name, defaults );
 
@@ -2435,11 +2909,16 @@ BOOL WINAPI OpenPrinter2W(LPWSTR name, HANDLE *printer,
     {
         DWORD deleting = 0, size = sizeof( deleting ), type;
         DWORD status;
+        HANDLE mutex = InterlockedCompareExchangePointer( &init_mutex, NULL, NULL );
+        DWORD wait_res;
+        BOOL locked;
+
         RegQueryValueExW( key, May_Delete_Value, NULL, &type, (LPBYTE)&deleting, &size );
-        WaitForSingleObject( init_mutex, INFINITE );
+        wait_res = mutex ? WaitForSingleObject( mutex, WINSPOOL_MUTEX_TIMEOUT_MS ) : WAIT_FAILED;
+        locked = (wait_res == WAIT_OBJECT_0 || wait_res == WAIT_ABANDONED);
         status = get_dword_from_reg( key, L"Status" );
         set_reg_DWORD( key, L"Status", status & ~PRINTER_STATUS_DRIVER_UPDATE_NEEDED );
-        ReleaseMutex( init_mutex );
+        if (locked) ReleaseMutex( mutex );
         if (!deleting && (status & PRINTER_STATUS_DRIVER_UPDATE_NEEDED))
             update_driver( *printer );
         RegCloseKey( key );
@@ -3019,6 +3498,8 @@ HANDLE WINAPI AddPrinterW(LPWSTR pName, DWORD Level, LPBYTE pPrinter)
 	SetLastError(ERROR_INVALID_LEVEL);
 	return 0;
     }
+
+    WINSPOOL_EnsurePrintersLoaded();
     if(!pPrinter) {
         SetLastError(ERROR_INVALID_PARAMETER);
 	return 0;
@@ -3149,6 +3630,7 @@ HANDLE WINAPI AddPrinterA(LPSTR pName, DWORD Level, LPBYTE pPrinter)
 	SetLastError(ERROR_INVALID_LEVEL);
 	return 0;
     }
+
     pwstrNameW = asciitounicode(&pNameW,pName);
     piW = printer_info_AtoW( piA, Level );
 
@@ -4523,6 +5005,7 @@ BOOL WINAPI GetPrinterW(HANDLE hPrinter, DWORD Level, LPBYTE pPrinter,
     err = open_printer_reg_key_read( name, &hkeyPrinter );
     if (err)
     {
+        cups_st.size = sizeof( cups_st );
         have_cups = get_live_cups_status( name, &cups_st );
         if (!have_cups)
         {
@@ -4778,17 +5261,17 @@ BOOL WINAPI GetPrinterA(HANDLE hPrinter, DWORD Level, LPBYTE pPrinter,
 static BOOL WINSPOOL_EnumPrintersW(DWORD dwType, LPWSTR lpszName,
 				  DWORD dwLevel, LPBYTE lpbPrinters,
 				  DWORD cbBuf, LPDWORD lpdwNeeded,
-				  LPDWORD lpdwReturned)
+				  LPDWORD lpdwReturned, BOOL query_cups)
 
 {
     HKEY printers_key = NULL, hkeyPrinter;
     WCHAR PrinterName[255];
-    DWORD needed = 0, reg_number = 0, total = 0;
+    DWORD needed = 0, reg_number = 0, total = 0, written = 0;
     DWORD used, i, j, left, struct_size;
     PBYTE pi, buf;
     unsigned int live_size = 4096, live_num = 0;
     struct enum_printers_params enum_params = { NULL, &live_size, &live_num };
-    NTSTATUS cups_status;
+    NTSTATUS cups_status = STATUS_NOT_SUPPORTED;
     BOOL *live_seen = NULL;
     DWORD extra_cups = 0;
 
@@ -4840,24 +5323,28 @@ static BOOL WINSPOOL_EnumPrintersW(DWORD dwType, LPWSTR lpszName,
     }
 
     /* Also query live CUPS printers so newly added queues or read-only HKLM sessions work. */
-    do
+    if (query_cups)
     {
-        if (live_size > 0x20000000)
+        do
         {
-            cups_status = STATUS_NO_MEMORY;
-            break;
-        }
-        live_size *= 2;
-        free( enum_params.printers );
-        enum_params.printers = malloc( live_size );
-        if (!enum_params.printers)
-        {
-            cups_status = STATUS_NO_MEMORY;
-            break;
-        }
-        cups_status = UNIX_CALL( enum_printers, &enum_params );
-    } while (cups_status == STATUS_BUFFER_OVERFLOW);
-    if (cups_status != STATUS_SUCCESS) live_num = 0;
+            if (live_size > 0x20000000)
+            {
+                cups_status = STATUS_NO_MEMORY;
+                break;
+            }
+            live_size *= 2;
+            free( enum_params.printers );
+            enum_params.printers = malloc( live_size );
+            if (!enum_params.printers)
+            {
+                cups_status = STATUS_NO_MEMORY;
+                break;
+            }
+            cups_status = UNIX_CALL( enum_printers, &enum_params );
+        } while (cups_status == STATUS_BUFFER_OVERFLOW);
+        if (cups_status != STATUS_SUCCESS)
+            live_num = 0;
+    }
 
     if (live_num) live_seen = calloc( live_num, sizeof(BOOL) );
 
@@ -4903,7 +5390,7 @@ static BOOL WINSPOOL_EnumPrintersW(DWORD dwType, LPWSTR lpszName,
     used = total * struct_size;
     pi = (used <= cbBuf) ? lpbPrinters : NULL;
 
-    for (i = 0; printers_key && i < reg_number; i++)
+    for (i = 0; printers_key && i < reg_number && written < total; i++)
     {
         BOOL is_cups_key;
         if (RegEnumKeyW( printers_key, i, PrinterName, ARRAY_SIZE(PrinterName) )) continue;
@@ -4949,6 +5436,7 @@ static BOOL WINSPOOL_EnumPrintersW(DWORD dwType, LPWSTR lpszName,
             if (pi && is_cups_key && cups_status == STATUS_SUCCESS)
             {
                 struct cups_printer_status_info st;
+                st.size = sizeof( st );
                 if (get_live_cups_status( PrinterName, &st ))
                 {
                     PRINTER_INFO_2W *pi2 = (PRINTER_INFO_2W *)pi;
@@ -4966,10 +5454,11 @@ static BOOL WINSPOOL_EnumPrintersW(DWORD dwType, LPWSTR lpszName,
         }
         used += needed;
         if (pi) pi += struct_size;
+        written++;
         RegCloseKey( hkeyPrinter );
     }
 
-    for (j = 0; j < live_num; j++)
+    for (j = 0; j < live_num && written < total; j++)
     {
         struct printer_info *lp = &enum_params.printers[j];
         struct cups_printer_status_info st;
@@ -4990,12 +5479,20 @@ static BOOL WINSPOOL_EnumPrintersW(DWORD dwType, LPWSTR lpszName,
             buf = NULL;
             left = 0;
         }
-        if (dwLevel == 2) have_st = get_live_cups_status( lp->name, &st );
+        if (dwLevel == 2)
+        {
+            st.size = sizeof( st );
+            have_st = get_live_cups_status( lp->name, &st );
+        }
         pack_cups_printer_info( dwLevel, lp->name, lp->comment, lp->location,
                                 have_st ? &st : NULL, pi, buf, left, &needed );
         used += needed;
         if (pi) pi += struct_size;
+        written++;
     }
+
+    if (cups_status == STATUS_SUCCESS)
+        prune_stale_cups_user_entries( enum_params.printers, live_num );
 
     free( live_seen );
     free( enum_params.printers );
@@ -5011,7 +5508,7 @@ static BOOL WINSPOOL_EnumPrintersW(DWORD dwType, LPWSTR lpszName,
         return FALSE;
     }
     if(lpdwReturned)
-        *lpdwReturned = total;
+        *lpdwReturned = written;
     SetLastError(ERROR_SUCCESS);
     return TRUE;
 }
@@ -5077,8 +5574,11 @@ BOOL  WINAPI EnumPrintersW(
 		LPDWORD lpdwReturned /* [out] number of entries returned */
 		)
 {
+    BOOL skip_cups = FALSE;
+
+    ensure_printers_loaded_ex( FALSE, &skip_cups );
     return WINSPOOL_EnumPrintersW(dwType, lpszName, dwLevel, lpbPrinters, cbBuf,
-				 lpdwNeeded, lpdwReturned);
+				 lpdwNeeded, lpdwReturned, !skip_cups);
 }
 
 /******************************************************************
@@ -6427,6 +6927,8 @@ BOOL WINAPI EnumPrinterDriversW(LPWSTR pName, LPWSTR pEnvironment, DWORD Level,
         return FALSE;
     }
 
+    WINSPOOL_EnsurePrintersLoaded();
+
     if(pDriverInfo && cbBuf > 0)
         memset( pDriverInfo, 0, cbBuf);
 
@@ -6705,6 +7207,8 @@ BOOL WINAPI GetDefaultPrinterW(LPWSTR name, LPDWORD namesize)
         return FALSE;
     }
 
+    WINSPOOL_EnsurePrintersLoaded();
+
     /* make the buffer big enough for the stuff from the profile/registry,
      * the content must fit into the local buffer to compute the correct
      * size even if the extern buffer is too small or not given.
@@ -6813,6 +7317,7 @@ BOOL WINAPI SetDefaultPrinterW(LPCWSTR pszPrinter)
     LONG    lres;
 
     TRACE("(%s)\n", debugstr_w(pszPrinter));
+    WINSPOOL_EnsurePrintersLoaded();
     if ((pszPrinter == NULL) || (pszPrinter[0] == '\0')) {
 
         default_printer[0] = '\0';
@@ -8323,7 +8828,7 @@ BOOL WINAPI EnumMonitorsW(LPWSTR pName, DWORD Level, LPBYTE pMonitors,
  */
 BOOL WINAPI SpoolerInit(void)
 {
-
+    WINSPOOL_EnsurePrintersLoaded();
     if ((backend == NULL)  && !load_backend()) return FALSE;
     return TRUE;
 }

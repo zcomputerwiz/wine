@@ -21,6 +21,8 @@
 #ifndef __WINE_PRINTUI_PRIVATE__
 #define __WINE_PRINTUI_PRIVATE__
 
+#include "wine/cups_printer.h"
+
 /* Index for Options with an argument */
 /* Must be in order with optionsW     */
 typedef enum _OPT_INDEX {
@@ -79,25 +81,9 @@ struct printui_cups_discovered_printer
     int is_network;
 };
 
-struct printui_cups_printer_status_info
-{
-    int exists;
-    int is_default;
-    int is_paused;
-    int accepting_jobs;
-    int pstate;
-    unsigned int queued_jobs;
-    WCHAR name[256];
-    WCHAR comment[256];
-    WCHAR location[256];
-    WCHAR model[256];
-    WCHAR device_uri[512];
-    WCHAR state_reasons[256];
-};
-
 extern void CDECL __wine_cups_last_error(int *ipp_status, WCHAR *msg, unsigned int msg_len);
 extern BOOL CDECL __wine_cups_get_printer_status(const WCHAR *name,
-                                                 struct printui_cups_printer_status_info *info);
+                                                 struct cups_printer_status_info *info);
 extern LONG CDECL __wine_cups_discover_printers(int timeout_ms,
                                                 struct printui_cups_discovered_printer *printers,
                                                 unsigned int *size, unsigned int *count,

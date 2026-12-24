@@ -30,6 +30,7 @@
 #include "winreg.h"
 #include "winspool.h"
 #include "commdlg.h"
+#include "wine/cups_printer.h"
 #include "wine/test.h"
 
 #define MAGIC_DEAD  0xdeadbeef
@@ -3155,6 +3156,83 @@ static void test_EnumJobs(void)
     ClosePrinter(hprinter);
 }
 
+static void test_cups_helpers(void)
+{
+    BOOL (CDECL *pget_status)(const WCHAR *, struct cups_printer_status_info *);
+    BOOL (CDECL *pprinter_exists)(const WCHAR *);
+    BOOL (CDECL *psync_printers)(void);
+    BYTE buf[sizeof(struct cups_printer_status_info) + 16];
+    struct cups_printer_status_info *st = (struct cups_printer_status_info *)buf;
+    unsigned int small_size, i;
+    BOOL ret;
+
+    pget_status = (void *)GetProcAddress(hwinspool, "__wine_cups_get_printer_status");
+    pprinter_exists = (void *)GetProcAddress(hwinspool, "__wine_cups_printer_exists");
+    psync_printers = (void *)GetProcAddress(hwinspool, "__wine_cups_sync_printers");
+    if (!pget_status && !pprinter_exists && !psync_printers)
+    {
+        skip("Wine CUPS helper exports not available\n");
+        return;
+    }
+
+    ok(pget_status != NULL, "__wine_cups_get_printer_status missing\n");
+    ok(pprinter_exists != NULL, "__wine_cups_printer_exists missing\n");
+    ok(psync_printers != NULL, "__wine_cups_sync_printers missing\n");
+
+    if (psync_printers)
+    {
+        ret = psync_printers();
+        ok(ret == TRUE || ret == FALSE, "unexpected __wine_cups_sync_printers result %d\n", ret);
+    }
+
+    if (pprinter_exists)
+    {
+        ok(!pprinter_exists(NULL), "expected FALSE for NULL printer name\n");
+        ok(!pprinter_exists(L""), "expected FALSE for empty printer name\n");
+        ok(!pprinter_exists(L"__wine_nonexistent_test_printer__"),
+           "expected FALSE for nonexistent printer name\n");
+    }
+
+    if (pget_status)
+    {
+        /* size = 0: must fail without writing past size */
+        memset(buf, 0xaa, sizeof(buf));
+        st->size = 0;
+        ok(!pget_status(L"__wine_nonexistent_test_printer__", st),
+           "expected FALSE for size=0\n");
+        for (i = sizeof(st->size); i < sizeof(buf); i++)
+            ok(buf[i] == 0xaa, "size=0 modified byte %u: 0x%02x\n", i, buf[i]);
+
+        /* size = sizeof(st->size): too small for exists */
+        memset(buf, 0xaa, sizeof(buf));
+        st->size = sizeof(st->size);
+        ok(!pget_status(L"__wine_nonexistent_test_printer__", st),
+           "expected FALSE for undersized struct\n");
+        for (i = sizeof(st->size); i < sizeof(buf); i++)
+            ok(buf[i] == 0xaa, "undersized struct modified byte %u: 0x%02x\n", i, buf[i]);
+
+        /* size = prefix covering size + exists only: must not touch bytes beyond small_size */
+        small_size = FIELD_OFFSET(struct cups_printer_status_info, is_default);
+        memset(buf, 0xaa, sizeof(buf));
+        st->size = small_size;
+        ret = pget_status(L"__wine_nonexistent_test_printer__", st);
+        ok(!ret, "expected FALSE for nonexistent printer\n");
+        ok(st->size == small_size, "expected size %u, got %u\n", small_size, st->size);
+        ok(st->exists == 0, "expected exists=0, got %d\n", st->exists);
+        for (i = small_size; i < sizeof(buf); i++)
+            ok(buf[i] == 0xaa, "prefix struct modified byte %u: 0x%02x\n", i, buf[i]);
+
+        /* full struct: must not touch trailing guard bytes */
+        memset(buf, 0xaa, sizeof(buf));
+        st->size = sizeof(*st);
+        ret = pget_status(L"__wine_nonexistent_test_printer__", st);
+        ok(!ret, "expected FALSE for nonexistent printer (full)\n");
+        ok(st->size == sizeof(*st), "expected size %u, got %u\n", (unsigned int)sizeof(*st), st->size);
+        for (i = sizeof(*st); i < sizeof(buf); i++)
+            ok(buf[i] == 0xaa, "full struct modified guard byte %u: 0x%02x\n", i, buf[i]);
+    }
+}
+
 START_TEST(info)
 {
     hwinspool = LoadLibraryA("winspool.drv");
@@ -3201,6 +3279,7 @@ START_TEST(info)
     test_SetDefaultPrinter();
     test_XcvDataW_MonitorUI();
     test_XcvDataW_PortIsValid();
+    test_cups_helpers();
 
     /* Cleanup our temporary file */
     DeleteFileA(tempfileA);

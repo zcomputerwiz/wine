@@ -85,15 +85,23 @@ static void *libcups_handle;
     DO_FUNC(cupsGetPPD); \
     DO_FUNC(cupsGetPPD3); \
     DO_FUNC(cupsGetJobs); \
+    DO_FUNC(cupsGetJobs2); \
     DO_FUNC(cupsFreeJobs); \
     DO_FUNC(cupsLastError); \
     DO_FUNC(cupsLastErrorString); \
     DO_FUNC(cupsDoRequest); \
     DO_FUNC(cupsUser); \
     DO_FUNC(cupsEnumDests); \
+    DO_FUNC(cupsGetDests2); \
     DO_FUNC(cupsSetDests); \
+    DO_FUNC(cupsSetDests2); \
     DO_FUNC(cupsGetNamedDest); \
     DO_FUNC(cupsServer); \
+    DO_FUNC(cupsEncryption); \
+    DO_FUNC(ippPort); \
+    DO_FUNC(httpConnect2); \
+    DO_FUNC(httpClose); \
+    DO_FUNC(httpSetTimeout); \
     DO_FUNC(ippNewRequest); \
     DO_FUNC(ippDelete); \
     DO_FUNC(ippAddString); \
@@ -111,6 +119,7 @@ CUPS_FUNCS;
 static const char *  (*pcupsGetPPD)(const char *);
 static http_status_t (*pcupsGetPPD3)(http_t *, const char *, time_t *, char *, size_t);
 static int           (*pcupsGetJobs)(cups_job_t **, const char *, int, int);
+static int           (*pcupsGetJobs2)(http_t *, cups_job_t **, const char *, int, int);
 static void          (*pcupsFreeJobs)(int, cups_job_t *);
 static ipp_status_t  (*pcupsLastError)(void);
 static const char *  (*pcupsLastErrorString)(void);
@@ -118,9 +127,16 @@ static ipp_t *       (*pcupsDoRequest)(http_t *, ipp_t *, const char *);
 static const char *  (*pcupsUser)(void);
 static int           (*pcupsEnumDests)(unsigned int, int, int *, cups_ptype_t, cups_ptype_t,
                                        int (*)(void *, unsigned int, cups_dest_t *), void *);
+static int           (*pcupsGetDests2)(http_t *, cups_dest_t **);
 static void          (*pcupsSetDests)(int, cups_dest_t *);
+static int           (*pcupsSetDests2)(http_t *, int, cups_dest_t *);
 static cups_dest_t * (*pcupsGetNamedDest)(http_t *, const char *, const char *);
 static const char *  (*pcupsServer)(void);
+static http_encryption_t (*pcupsEncryption)(void);
+static int           (*pippPort)(void);
+static http_t *      (*phttpConnect2)(const char *, int, void *, int, http_encryption_t, int, int, int *);
+static void          (*phttpClose)(http_t *);
+static void          (*phttpSetTimeout)(http_t *, double, int (*)(http_t *, void *), void *);
 static ipp_t *       (*pippNewRequest)(ipp_op_t);
 static void          (*pippDelete)(ipp_t *);
 static ipp_attribute_t *(*pippAddString)(ipp_t *, ipp_tag_t, ipp_tag_t, const char *, const char *, const char *);
@@ -210,9 +226,63 @@ static cups_ptype_t cups_get_printer_type( const cups_dest_t *dest )
     return ret;
 }
 
+#define WINE_CUPS_CONNECT_TIMEOUT_MS 3000
+#define WINE_CUPS_IO_TIMEOUT_SEC     5.0
+
+static BOOL cups_server_reachable( void )
+{
+    if (pcupsServer)
+    {
+        const char *srv = pcupsServer();
+        /* Fail immediately when the configured local unix socket does not exist. */
+        if (srv && srv[0] == '/' && access( srv, F_OK ) != 0)
+            return FALSE;
+    }
+    return TRUE;
+}
+
+/* Open a bounded HTTP/IPP connection to the configured CUPS server.
+ * Returns FALSE if the server is unreachable or the connect attempt timed out/failed.
+ * *out_http may stay CUPS_HTTP_DEFAULT only when libcups lacks httpConnect2/httpSetTimeout. */
+static BOOL cups_connect( http_t **out_http, BOOL *need_close )
+{
+    *out_http = CUPS_HTTP_DEFAULT;
+    *need_close = FALSE;
+    if (!cups_server_reachable()) return FALSE;
+
+    if (phttpConnect2 && phttpSetTimeout && phttpClose && pippPort && pcupsServer)
+    {
+        const char *srv = pcupsServer();
+        http_t *http;
+
+        if (!srv || !srv[0]) return FALSE;
+        http = phttpConnect2( srv, pippPort(), NULL, 0 /* AF_UNSPEC */,
+                              pcupsEncryption ? pcupsEncryption() : (http_encryption_t)0,
+                              1 /* blocking */, WINE_CUPS_CONNECT_TIMEOUT_MS, NULL );
+        if (!http) return FALSE;
+        phttpSetTimeout( http, WINE_CUPS_IO_TIMEOUT_SEC, NULL, NULL );
+        *out_http = http;
+        *need_close = TRUE;
+    }
+    return TRUE;
+}
+
 static BOOL cups_is_scanner( cups_dest_t *dest )
 {
     return cups_get_printer_type( dest ) & 0x2000000 /* CUPS_PRINTER_SCANNER */;
+}
+
+static BOOL cups_is_discovered( const cups_dest_t *dest )
+{
+    const char *val;
+    cups_ptype_t ptype = cups_get_printer_type( dest );
+
+    if (ptype & (0x1000000 /* CUPS_PRINTER_DISCOVERED */ | 0x0002 /* CUPS_PRINTER_REMOTE */))
+        return TRUE;
+    val = pcupsGetOption( "printer-is-temporary", dest->num_options, dest->options );
+    if (val && (!strcmp( val, "true" ) || !strcmp( val, "1" )))
+        return TRUE;
+    return FALSE;
 }
 
 static BOOL copy_file( const char *src, const char *dst )
@@ -273,21 +343,25 @@ static NTSTATUS enum_printers( void *args )
     unsigned int i, name_len, comment_len, location_len, needed;
     WCHAR *comment, *location, *ptr;
     struct printer_info *info;
+    http_t *http = CUPS_HTTP_DEFAULT;
+    BOOL need_close = FALSE;
     cups_dest_t *dests = NULL;
 
     *params->num = 0;
     if (!pcupsGetDests) return STATUS_NOT_SUPPORTED;
-    if (pcupsServer)
-    {
-        const char *srv = pcupsServer();
-        if (srv && srv[0] == '/' && access( srv, F_OK ) != 0)
-            return STATUS_DEVICE_UNREACHABLE;
-    }
+    if (!cups_connect( &http, &need_close ))
+        return STATUS_DEVICE_UNREACHABLE;
 
-    num = pcupsGetDests( &dests );
+    num = pcupsGetDests2 ? pcupsGetDests2( http, &dests ) : pcupsGetDests( &dests );
     if (num <= 0)
     {
+        int err = pcupsLastError ? (int)pcupsLastError() : WINE_IPP_STATUS_OK;
         if (dests) pcupsFreeDests( 0, dests );
+        if (need_close) phttpClose( http );
+        /* Treat I/O timeout / server errors as unreachable so callers do not prune entries.
+         * IPP_STATUS_ERROR_NOT_FOUND (0x0406) means the server answered with zero queues. */
+        if (err >= WINE_IPP_STATUS_BAD_REQUEST && err != WINE_IPP_STATUS_NOT_FOUND)
+            return STATUS_DEVICE_UNREACHABLE;
         return STATUS_SUCCESS;
     }
 
@@ -327,6 +401,7 @@ static NTSTATUS enum_printers( void *args )
             info->location = location ? ptr + name_len + comment_len : NULL;
             if (location) memcpy( info->location, location, location_len * sizeof(WCHAR) );
             info->is_default = dests[i].is_default;
+            info->is_remote = cups_is_discovered( dests + i );
             info++;
             ptr += name_len + comment_len + location_len;
         }
@@ -334,6 +409,7 @@ static NTSTATUS enum_printers( void *args )
         free( location );
     }
     pcupsFreeDests( num, dests );
+    if (need_close) phttpClose( http );
 
     if (needed > *params->size)
     {
@@ -378,16 +454,27 @@ static NTSTATUS get_ppd( void *args )
         if (!(new_ppd = malloc( strlen( unix_ppd ) + 32 ))) status = STATUS_NO_MEMORY;
         else
         {
-            sprintf( new_ppd, "%s.%d", unix_ppd, (int)getpid() );
-            unlink( new_ppd );
-            http_status = cupsGetPPD3_wrapper( 0, printer_name, &modtime, new_ppd, strlen( new_ppd ) + 1 );
-            if (http_status != HTTP_OK)
+            http_t *http = CUPS_HTTP_DEFAULT;
+            BOOL need_close = FALSE;
+
+            if (!cups_connect( &http, &need_close ))
             {
-                unlink( unix_ppd );
                 status = STATUS_DEVICE_UNREACHABLE;
             }
-            else if (rename( new_ppd, unix_ppd )) status = STATUS_ACCESS_DENIED;
-            if (status) unlink( new_ppd );
+            else
+            {
+                sprintf( new_ppd, "%s.%d", unix_ppd, (int)getpid() );
+                unlink( new_ppd );
+                http_status = cupsGetPPD3_wrapper( http, printer_name, &modtime, new_ppd, strlen( new_ppd ) + 1 );
+                if (need_close) phttpClose( http );
+                if (http_status != HTTP_OK)
+                {
+                    unlink( unix_ppd );
+                    status = STATUS_DEVICE_UNREACHABLE;
+                }
+                else if (rename( new_ppd, unix_ppd )) status = STATUS_ACCESS_DENIED;
+                if (status) unlink( new_ppd );
+            }
             free( new_ppd );
         }
         free( printer_name );
@@ -488,18 +575,6 @@ static NTSTATUS map_ipp_status( int status, int *out_ipp, WCHAR *error_msg, unsi
     return STATUS_UNSUCCESSFUL;
 }
 
-static BOOL cups_server_reachable( void )
-{
-    if (pcupsServer)
-    {
-        const char *srv = pcupsServer();
-        /* Fail immediately when the configured local unix socket does not exist. */
-        if (srv && srv[0] == '/' && access( srv, F_OK ) != 0)
-            return FALSE;
-    }
-    return TRUE;
-}
-
 static void percent_encode_uri_segment( const char *src, char *dst, size_t size )
 {
     static const char hex[] = "0123456789ABCDEF";
@@ -554,14 +629,14 @@ static BOOL have_ipp_funcs( void )
     return pcupsDoRequest && pippNewRequest && pippDelete && pippAddString && pippGetStatusCode;
 }
 
-static NTSTATUS set_cups_user_default( const char *name )
+static NTSTATUS set_cups_user_default( http_t *http, const char *name )
 {
     cups_dest_t *dests = NULL;
     int num, i;
     BOOL found = FALSE;
 
     if (!pcupsGetDests || !pcupsSetDests) return STATUS_NOT_SUPPORTED;
-    num = pcupsGetDests( &dests );
+    num = pcupsGetDests2 ? pcupsGetDests2( http, &dests ) : pcupsGetDests( &dests );
     for (i = 0; i < num; i++)
     {
         if (!strcasecmp( dests[i].name, name ) && !dests[i].instance)
@@ -574,7 +649,11 @@ static NTSTATUS set_cups_user_default( const char *name )
             dests[i].is_default = 0;
         }
     }
-    if (found) pcupsSetDests( num, dests );
+    if (found)
+    {
+        if (pcupsSetDests2) pcupsSetDests2( http, num, dests );
+        else pcupsSetDests( num, dests );
+    }
     if (dests) pcupsFreeDests( num, dests );
     return found ? STATUS_SUCCESS : STATUS_OBJECT_NAME_NOT_FOUND;
 }
@@ -708,6 +787,8 @@ static NTSTATUS enum_jobs( void *args )
     const struct enum_jobs_params *params = args;
 #ifdef SONAME_LIBCUPS
     cups_job_t *jobs = NULL;
+    http_t *http = CUPS_HTTP_DEFAULT;
+    BOOL need_close = FALSE;
     char *printer_name;
     int num_jobs, i;
     unsigned int needed;
@@ -718,12 +799,18 @@ static NTSTATUS enum_jobs( void *args )
     if (params->error_msg && params->error_msg_len) params->error_msg[0] = 0;
     if (!pcupsGetJobs || !pcupsFreeJobs) return STATUS_NOT_SUPPORTED;
     if (!params->printer || !params->printer[0]) return STATUS_INVALID_PARAMETER;
-    if (!cups_server_reachable()) return STATUS_DEVICE_UNREACHABLE;
+    if (!cups_connect( &http, &need_close )) return STATUS_DEVICE_UNREACHABLE;
 
     printer_name = wstr_to_utf8( params->printer );
-    if (!printer_name) return STATUS_NO_MEMORY;
+    if (!printer_name)
+    {
+        if (need_close) phttpClose( http );
+        return STATUS_NO_MEMORY;
+    }
 
-    num_jobs = pcupsGetJobs( &jobs, printer_name, 0, CUPS_WHICHJOBS_ACTIVE );
+    num_jobs = pcupsGetJobs2 ? pcupsGetJobs2( http, &jobs, printer_name, 0, CUPS_WHICHJOBS_ACTIVE )
+                             : pcupsGetJobs( &jobs, printer_name, 0, CUPS_WHICHJOBS_ACTIVE );
+    if (need_close) phttpClose( http );
     free( printer_name );
     if (num_jobs < 0 || (num_jobs == 0 && pcupsLastError && (int)pcupsLastError() >= WINE_IPP_STATUS_BAD_REQUEST))
     {
@@ -775,6 +862,8 @@ static NTSTATUS printer_op( void *args )
     char *printer_name, *comment = NULL, *location = NULL;
     char uri[512];
     const char *user;
+    http_t *http = CUPS_HTTP_DEFAULT;
+    BOOL need_close = FALSE;
     ipp_t *req, *resp;
     ipp_op_t ipp_op;
     int err;
@@ -783,20 +872,26 @@ static NTSTATUS printer_op( void *args )
     if (params->ipp_status) *params->ipp_status = 0;
     if (params->error_msg && params->error_msg_len) params->error_msg[0] = 0;
     if (!params->printer || !params->printer[0]) return STATUS_INVALID_PARAMETER;
-    if (!cups_server_reachable()) return STATUS_DEVICE_UNREACHABLE;
+    if (!cups_connect( &http, &need_close )) return STATUS_DEVICE_UNREACHABLE;
 
     printer_name = wstr_to_utf8( params->printer );
-    if (!printer_name) return STATUS_NO_MEMORY;
+    if (!printer_name)
+    {
+        if (need_close) phttpClose( http );
+        return STATUS_NO_MEMORY;
+    }
 
     if (params->op == CUPS_OP_SET_DEFAULT)
     {
-        status = set_cups_user_default( printer_name );
+        status = set_cups_user_default( http, printer_name );
+        if (need_close) phttpClose( http );
         free( printer_name );
         return status;
     }
 
     if (!have_ipp_funcs())
     {
+        if (need_close) phttpClose( http );
         free( printer_name );
         return STATUS_NOT_SUPPORTED;
     }
@@ -809,6 +904,7 @@ static NTSTATUS printer_op( void *args )
     case CUPS_OP_DELETE:   ipp_op = (ipp_op_t)WINE_IPP_OP_CUPS_DELETE_PRINTER; break;
     case CUPS_OP_SET_INFO: ipp_op = (ipp_op_t)WINE_IPP_OP_CUPS_ADD_MODIFY_PRINTER; break;
     default:
+        if (need_close) phttpClose( http );
         free( printer_name );
         return STATUS_INVALID_PARAMETER;
     }
@@ -817,6 +913,7 @@ static NTSTATUS printer_op( void *args )
     req = pippNewRequest( ipp_op );
     if (!req)
     {
+        if (need_close) phttpClose( http );
         free( printer_name );
         return STATUS_NO_MEMORY;
     }
@@ -840,7 +937,7 @@ static NTSTATUS printer_op( void *args )
         }
     }
 
-    resp = pcupsDoRequest( CUPS_HTTP_DEFAULT, req, "/admin/" );
+    resp = pcupsDoRequest( http, req, "/admin/" );
     if (resp)
         err = (int)pippGetStatusCode( resp );
     else
@@ -851,6 +948,7 @@ static NTSTATUS printer_op( void *args )
     }
     status = map_ipp_status( err, params->ipp_status, params->error_msg, params->error_msg_len );
     if (resp) pippDelete( resp );
+    if (need_close) phttpClose( http );
 
     free( comment );
     free( location );
@@ -867,6 +965,8 @@ static NTSTATUS job_op( void *args )
 #ifdef SONAME_LIBCUPS
     char uri[128];
     const char *user;
+    http_t *http = CUPS_HTTP_DEFAULT;
+    BOOL need_close = FALSE;
     ipp_t *req, *resp;
     ipp_op_t ipp_op;
     int err;
@@ -876,7 +976,7 @@ static NTSTATUS job_op( void *args )
     if (params->error_msg && params->error_msg_len) params->error_msg[0] = 0;
     if (!params->job_id) return STATUS_INVALID_PARAMETER;
     if (!have_ipp_funcs()) return STATUS_NOT_SUPPORTED;
-    if (!cups_server_reachable()) return STATUS_DEVICE_UNREACHABLE;
+    if (!cups_connect( &http, &need_close )) return STATUS_DEVICE_UNREACHABLE;
 
     switch (params->op)
     {
@@ -885,19 +985,24 @@ static NTSTATUS job_op( void *args )
     case CUPS_JOB_CANCEL:  ipp_op = (ipp_op_t)WINE_IPP_OP_CANCEL_JOB; break;
     case CUPS_JOB_RESTART: ipp_op = (ipp_op_t)WINE_IPP_OP_RESTART_JOB; break;
     default:
+        if (need_close) phttpClose( http );
         return STATUS_INVALID_PARAMETER;
     }
 
     build_job_uri( params->job_id, uri, sizeof( uri ) );
     req = pippNewRequest( ipp_op );
-    if (!req) return STATUS_NO_MEMORY;
+    if (!req)
+    {
+        if (need_close) phttpClose( http );
+        return STATUS_NO_MEMORY;
+    }
 
     pippAddString( req, IPP_TAG_OPERATION, IPP_TAG_URI, "job-uri", NULL, uri );
     user = pcupsUser ? pcupsUser() : NULL;
     if (user && user[0])
         pippAddString( req, IPP_TAG_OPERATION, IPP_TAG_NAME, "requesting-user-name", NULL, user );
 
-    resp = pcupsDoRequest( CUPS_HTTP_DEFAULT, req, "/jobs/" );
+    resp = pcupsDoRequest( http, req, "/jobs/" );
     if (resp)
         err = (int)pippGetStatusCode( resp );
     else
@@ -908,53 +1013,116 @@ static NTSTATUS job_op( void *args )
     }
     status = map_ipp_status( err, params->ipp_status, params->error_msg, params->error_msg_len );
     if (resp) pippDelete( resp );
+    if (need_close) phttpClose( http );
     return status;
 #else
     return STATUS_NOT_SUPPORTED;
 #endif
 }
 
+#ifdef SONAME_LIBCUPS
+static void copy_status_bounded( struct cups_printer_status_info *dst,
+                                 const struct cups_printer_status_info *src,
+                                 unsigned int out_size )
+{
+#define COPY_FIELD(f) \
+    do { \
+        if (out_size >= FIELD_OFFSET( struct cups_printer_status_info, f ) + sizeof( dst->f )) \
+            dst->f = src->f; \
+    } while (0)
+#define COPY_ARRAY(f) \
+    do { \
+        if (out_size >= FIELD_OFFSET( struct cups_printer_status_info, f ) + sizeof( dst->f )) \
+            memcpy( dst->f, src->f, sizeof( dst->f ) ); \
+    } while (0)
+
+    memset( dst, 0, out_size );
+    dst->size = out_size;
+    COPY_FIELD( exists );
+    COPY_FIELD( is_default );
+    COPY_FIELD( is_paused );
+    COPY_FIELD( accepting_jobs );
+    COPY_FIELD( pstate );
+    COPY_FIELD( queued_jobs );
+    COPY_ARRAY( name );
+    COPY_ARRAY( comment );
+    COPY_ARRAY( location );
+    COPY_ARRAY( model );
+    COPY_ARRAY( device_uri );
+    COPY_ARRAY( state_reasons );
+
+#undef COPY_FIELD
+#undef COPY_ARRAY
+}
+#endif /* SONAME_LIBCUPS */
+
 static NTSTATUS get_printer_status( void *args )
 {
     const struct get_printer_status_params *params = args;
 #ifdef SONAME_LIBCUPS
     struct cups_printer_status_info *info = params->info;
+    struct cups_printer_status_info full;
+    unsigned int out_size;
+    http_t *http = CUPS_HTTP_DEFAULT;
+    BOOL need_close = FALSE;
+    BOOL need_ipp;
     cups_dest_t *dests = NULL;
     char *printer_name;
     int num, i;
 
     if (!info || !params->printer || !params->printer[0]) return STATUS_INVALID_PARAMETER;
-    memset( info, 0, sizeof( *info ) );
+    out_size = info->size;
+    if (out_size < FIELD_OFFSET( struct cups_printer_status_info, exists ) + sizeof( info->exists ))
+        return STATUS_INVALID_PARAMETER;
+    if (out_size > sizeof( *info )) out_size = sizeof( *info );
+    memset( &full, 0, sizeof( full ) );
+    copy_status_bounded( info, &full, out_size );
+
     if (!pcupsGetDests) return STATUS_NOT_SUPPORTED;
-    if (!cups_server_reachable()) return STATUS_DEVICE_UNREACHABLE;
+    if (!cups_connect( &http, &need_close )) return STATUS_DEVICE_UNREACHABLE;
 
     printer_name = wstr_to_utf8( params->printer );
-    if (!printer_name) return STATUS_NO_MEMORY;
+    if (!printer_name)
+    {
+        if (need_close) phttpClose( http );
+        return STATUS_NO_MEMORY;
+    }
 
     if (pcupsGetNamedDest)
     {
-        cups_dest_t *dest = pcupsGetNamedDest( CUPS_HTTP_DEFAULT, printer_name, NULL );
+        cups_dest_t *dest = pcupsGetNamedDest( http, printer_name, NULL );
         if (dest)
         {
-            fill_status_from_dest( info, dest );
+            fill_status_from_dest( &full, dest );
             pcupsFreeDests( 1, dest );
         }
+        else if (pcupsLastError)
+        {
+            int err = (int)pcupsLastError();
+            if (err >= WINE_IPP_STATUS_BAD_REQUEST && err != WINE_IPP_STATUS_NOT_FOUND)
+            {
+                if (need_close) phttpClose( http );
+                free( printer_name );
+                return STATUS_DEVICE_UNREACHABLE;
+            }
+        }
     }
-    if (!info->exists)
+    if (!full.exists)
     {
-        num = pcupsGetDests( &dests );
+        num = pcupsGetDests2 ? pcupsGetDests2( http, &dests ) : pcupsGetDests( &dests );
         for (i = 0; i < num; i++)
         {
             if (!strcasecmp( dests[i].name, printer_name ) && !dests[i].instance)
             {
-                fill_status_from_dest( info, &dests[i] );
+                fill_status_from_dest( &full, &dests[i] );
                 break;
             }
         }
         if (dests) pcupsFreeDests( num, dests );
     }
 
-    if (info->exists && have_ipp_funcs() && pippFindAttribute)
+    need_ipp = out_size > FIELD_OFFSET( struct cups_printer_status_info, is_default );
+    if (need_ipp && full.exists && have_ipp_funcs() && pippFindAttribute)
     {
         char uri[512], resource[512];
         ipp_t *req, *resp;
@@ -966,39 +1134,39 @@ static NTSTATUS get_printer_status( void *args )
         if (req)
         {
             pippAddString( req, IPP_TAG_OPERATION, IPP_TAG_URI, "printer-uri", NULL, uri );
-            resp = pcupsDoRequest( CUPS_HTTP_DEFAULT, req, resource );
+            resp = pcupsDoRequest( http, req, resource );
             if (resp)
             {
                 if (pippGetInteger)
                 {
                     if ((attr = pippFindAttribute( resp, "printer-state", IPP_TAG_ENUM )))
                     {
-                        info->pstate = pippGetInteger( attr, 0 );
-                        info->is_paused = (info->pstate == 5);
+                        full.pstate = pippGetInteger( attr, 0 );
+                        full.is_paused = (full.pstate == 5);
                     }
                     if ((attr = pippFindAttribute( resp, "queued-job-count", IPP_TAG_INTEGER )))
                     {
                         int q = pippGetInteger( attr, 0 );
-                        info->queued_jobs = (unsigned int)(q > 0 ? q : 0);
+                        full.queued_jobs = (unsigned int)(q > 0 ? q : 0);
                     }
                 }
                 if (pippGetBoolean)
                 {
                     if ((attr = pippFindAttribute( resp, "printer-is-accepting-jobs", IPP_TAG_BOOLEAN )))
-                        info->accepting_jobs = pippGetBoolean( attr, 0 ) ? 1 : 0;
+                        full.accepting_jobs = pippGetBoolean( attr, 0 ) ? 1 : 0;
                 }
                 if (pippGetString)
                 {
                     const char *s;
                     /* Use IPP_TAG_ZERO so textWithLanguage / nameWithLanguage also match. */
                     if ((attr = pippFindAttribute( resp, "printer-info", IPP_TAG_ZERO )) && (s = pippGetString( attr, 0, NULL )))
-                        copy_utf8_to_wstr( s, info->comment, ARRAY_SIZE( info->comment ) );
+                        copy_utf8_to_wstr( s, full.comment, ARRAY_SIZE( full.comment ) );
                     if ((attr = pippFindAttribute( resp, "printer-location", IPP_TAG_ZERO )) && (s = pippGetString( attr, 0, NULL )))
-                        copy_utf8_to_wstr( s, info->location, ARRAY_SIZE( info->location ) );
+                        copy_utf8_to_wstr( s, full.location, ARRAY_SIZE( full.location ) );
                     if ((attr = pippFindAttribute( resp, "printer-make-and-model", IPP_TAG_ZERO )) && (s = pippGetString( attr, 0, NULL )))
-                        copy_utf8_to_wstr( s, info->model, ARRAY_SIZE( info->model ) );
+                        copy_utf8_to_wstr( s, full.model, ARRAY_SIZE( full.model ) );
                     if ((attr = pippFindAttribute( resp, "device-uri", IPP_TAG_URI )) && (s = pippGetString( attr, 0, NULL )))
-                        copy_utf8_to_wstr( s, info->device_uri, ARRAY_SIZE( info->device_uri ) );
+                        copy_utf8_to_wstr( s, full.device_uri, ARRAY_SIZE( full.device_uri ) );
                     if ((attr = pippFindAttribute( resp, "printer-state-reasons", IPP_TAG_KEYWORD )))
                     {
                         char combined[256];
@@ -1016,7 +1184,7 @@ static NTSTATUS get_printer_status( void *args )
                             if (pos >= sizeof( combined )) pos = sizeof( combined ) - 1;
                         }
                         if (combined[0])
-                            copy_utf8_to_wstr( combined, info->state_reasons, ARRAY_SIZE( info->state_reasons ) );
+                            copy_utf8_to_wstr( combined, full.state_reasons, ARRAY_SIZE( full.state_reasons ) );
                     }
                 }
                 pippDelete( resp );
@@ -1024,10 +1192,18 @@ static NTSTATUS get_printer_status( void *args )
         }
     }
 
+    if (need_close) phttpClose( http );
     free( printer_name );
-    return info->exists ? STATUS_SUCCESS : STATUS_OBJECT_NAME_NOT_FOUND;
+    copy_status_bounded( info, &full, out_size );
+    return full.exists ? STATUS_SUCCESS : STATUS_OBJECT_NAME_NOT_FOUND;
 #else
-    if (params->info) memset( params->info, 0, sizeof( *params->info ) );
+    if (params->info && params->info->size >= sizeof( params->info->size ))
+    {
+        unsigned int out_size = params->info->size;
+        if (out_size > sizeof( *params->info )) out_size = sizeof( *params->info );
+        memset( params->info, 0, out_size );
+        params->info->size = out_size;
+    }
     return STATUS_NOT_SUPPORTED;
 #endif
 }
@@ -1085,6 +1261,8 @@ static NTSTATUS add_printer( void *args )
     char *name, *device_uri, *desc = NULL, *location = NULL, *ppd_name = NULL;
     char printer_uri[512];
     const char *user, *model;
+    http_t *http = CUPS_HTTP_DEFAULT;
+    BOOL need_close = FALSE;
     ipp_t *req, *resp;
     int err;
     NTSTATUS status;
@@ -1094,12 +1272,13 @@ static NTSTATUS add_printer( void *args )
     if (!have_ipp_funcs() || !pippAddBoolean) return STATUS_NOT_SUPPORTED;
     if (!params->name || !params->name[0] || !params->device_uri || !params->device_uri[0])
         return STATUS_INVALID_PARAMETER;
-    if (!cups_server_reachable()) return STATUS_DEVICE_UNREACHABLE;
+    if (!cups_connect( &http, &need_close )) return STATUS_DEVICE_UNREACHABLE;
 
     name = wstr_to_utf8( params->name );
     device_uri = wstr_to_utf8( params->device_uri );
     if (!name || !device_uri)
     {
+        if (need_close) phttpClose( http );
         free( name );
         free( device_uri );
         return STATUS_NO_MEMORY;
@@ -1114,6 +1293,7 @@ static NTSTATUS add_printer( void *args )
     req = pippNewRequest( WINE_IPP_OP_CUPS_ADD_MODIFY_PRINTER );
     if (!req)
     {
+        if (need_close) phttpClose( http );
         free( name );
         free( device_uri );
         free( desc );
@@ -1134,7 +1314,7 @@ static NTSTATUS add_printer( void *args )
     pippAddBoolean( req, IPP_TAG_PRINTER, "printer-is-accepting-jobs", 1 );
     pippAddString( req, IPP_TAG_PRINTER, IPP_TAG_KEYWORD, "printer-state-reasons", NULL, "none" );
 
-    resp = pcupsDoRequest( CUPS_HTTP_DEFAULT, req, "/admin/" );
+    resp = pcupsDoRequest( http, req, "/admin/" );
     if (resp)
         err = (int)pippGetStatusCode( resp );
     else
@@ -1147,7 +1327,8 @@ static NTSTATUS add_printer( void *args )
     if (resp) pippDelete( resp );
 
     if (status == STATUS_SUCCESS && params->make_default)
-        set_cups_user_default( name );
+        set_cups_user_default( http, name );
+    if (need_close) phttpClose( http );
 
     free( name );
     free( device_uri );
@@ -1186,6 +1367,7 @@ struct printer_info32
     PTR32 comment;
     PTR32 location;
     BOOL  is_default;
+    BOOL  is_remote;
 };
 
 static NTSTATUS wow64_enum_printers( void *args )
@@ -1219,6 +1401,7 @@ static NTSTATUS wow64_enum_printers( void *args )
             info32[i].comment = PtrToUlong(info[i].comment);
             info32[i].location = PtrToUlong(info[i].location);
             info32[i].is_default = info[i].is_default;
+            info32[i].is_remote = info[i].is_remote;
         }
     }
     return status;
