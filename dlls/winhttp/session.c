@@ -66,6 +66,18 @@ BOOL WINAPI WinHttpCheckPlatform( void )
     return TRUE;
 }
 
+static void destroy_dead_proxies( struct session *session )
+{
+    struct dead_proxy *dp, *next;
+
+    LIST_FOR_EACH_SAFE( dp, next, &session->dead_proxies, struct dead_proxy, entry )
+    {
+        list_remove( &dp->entry );
+        free( dp->host );
+        free( dp );
+    }
+}
+
 static void session_destroy( struct object_header *hdr )
 {
     struct session *session = (struct session *)hdr;
@@ -74,6 +86,7 @@ static void session_destroy( struct object_header *hdr )
 
     if (session->unload_event) SetEvent( session->unload_event );
     destroy_cookies( session );
+    destroy_dead_proxies( session );
 
     session->cs.DebugInfo->Spare[0] = 0;
     DeleteCriticalSection( &session->cs );
@@ -82,6 +95,9 @@ static void session_destroy( struct object_header *hdr )
     free( session->proxy_bypass );
     free( session->proxy_username );
     free( session->proxy_password );
+    free( session->auto_config_url );
+    free( session->auto_proxy_origin );
+    free( session->auto_proxy_raw );
     free( session );
 }
 
@@ -385,6 +401,8 @@ static const struct object_vtbl session_vtbl =
     session_set_option
 };
 
+static BOOL get_ie_proxy_config( WINHTTP_CURRENT_USER_IE_PROXY_CONFIG *config, BOOL *has_stored_settings );
+
 /***********************************************************************
  *          WinHttpOpen (winhttp.@)
  */
@@ -411,6 +429,7 @@ HINTERNET WINAPI WinHttpOpen( LPCWSTR agent, DWORD access, LPCWSTR proxy, LPCWST
     session->websocket_receive_buffer_size = 32768;
     session->websocket_send_buffer_size = 32768;
     list_init( &session->cookie_cache );
+    list_init( &session->dead_proxies );
     InitializeCriticalSectionEx( &session->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
     session->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": session.cs");
 
@@ -418,27 +437,58 @@ HINTERNET WINAPI WinHttpOpen( LPCWSTR agent, DWORD access, LPCWSTR proxy, LPCWST
     if (access == WINHTTP_ACCESS_TYPE_DEFAULT_PROXY)
     {
         WINHTTP_PROXY_INFO info;
+        BOOL ok;
 
+        memset( &info, 0, sizeof(info) );
         WinHttpGetDefaultProxyConfiguration( &info );
         session->access = info.dwAccessType;
-        if (info.lpszProxy && !(session->proxy_server = wcsdup( info.lpszProxy )))
-        {
-            GlobalFree( info.lpszProxy );
-            GlobalFree( info.lpszProxyBypass );
-            goto end;
-        }
-        if (info.lpszProxyBypass && !(session->proxy_bypass = wcsdup( info.lpszProxyBypass )))
-        {
-            GlobalFree( info.lpszProxy );
-            GlobalFree( info.lpszProxyBypass );
-            goto end;
-        }
+        ok = (!info.lpszProxy || (session->proxy_server = wcsdup( info.lpszProxy ))) &&
+             (!info.lpszProxyBypass || (session->proxy_bypass = wcsdup( info.lpszProxyBypass )));
+        GlobalFree( info.lpszProxy );
+        GlobalFree( info.lpszProxyBypass );
+        if (!ok) goto end;
     }
     else if (access == WINHTTP_ACCESS_TYPE_NAMED_PROXY)
     {
         session->access = access;
         if (proxy && !(session->proxy_server = wcsdup( proxy ))) goto end;
         if (bypass && !(session->proxy_bypass = wcsdup( bypass ))) goto end;
+    }
+    else if (access == WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY)
+    {
+        WINHTTP_CURRENT_USER_IE_PROXY_CONFIG config;
+        BOOL has_stored = FALSE, ok = TRUE;
+
+        session->access = access;
+        if (get_ie_proxy_config( &config, &has_stored ))
+        {
+            if (config.lpszProxy && config.lpszProxy[0])
+                ok = !!(session->proxy_server = wcsdup( config.lpszProxy ));
+            if (ok && config.lpszProxyBypass && config.lpszProxyBypass[0])
+                ok = !!(session->proxy_bypass = wcsdup( config.lpszProxyBypass ));
+            if (ok && config.lpszAutoConfigUrl && config.lpszAutoConfigUrl[0])
+                ok = !!(session->auto_config_url = wcsdup( config.lpszAutoConfigUrl ));
+            /* Only enable WPAD when the user actually stored DefaultConnectionSettings
+             * with PROXY_AUTODETECT_SETTINGS set; avoid paying DNS/DHCP timeouts on
+             * ordinary machines with no stored IE proxy configuration. */
+            session->auto_detect = has_stored && config.fAutoDetect;
+            GlobalFree( config.lpszAutoConfigUrl );
+            GlobalFree( config.lpszProxy );
+            GlobalFree( config.lpszProxyBypass );
+            if (!ok) goto end;
+        }
+        if (!session->proxy_server && !session->auto_config_url && !session->auto_detect)
+        {
+            WINHTTP_PROXY_INFO info;
+
+            memset( &info, 0, sizeof(info) );
+            WinHttpGetDefaultProxyConfiguration( &info );
+            ok = (!info.lpszProxy || (session->proxy_server = wcsdup( info.lpszProxy ))) &&
+                 (!info.lpszProxyBypass || (session->proxy_bypass = wcsdup( info.lpszProxyBypass )));
+            GlobalFree( info.lpszProxy );
+            GlobalFree( info.lpszProxyBypass );
+            if (!ok) goto end;
+        }
     }
 
     handle = alloc_handle( &session->hdr );
@@ -529,147 +579,637 @@ static const struct object_vtbl connect_vtbl =
     NULL
 };
 
-static BOOL domain_matches(LPCWSTR server, LPCWSTR domain)
+static BOOL wildcard_match( const WCHAR *str, const WCHAR *pat )
 {
-    BOOL ret = FALSE;
+    const WCHAR *star = NULL, *ss = NULL;
 
-    if (!wcsicmp( domain, L"<local>" ) && !wcschr( server, '.' ))
-        ret = TRUE;
-    else if (*domain == '*')
+    while (*str)
     {
-        if (domain[1] == '.')
+        if (*pat == '*')
         {
-            LPCWSTR dot;
-
-            /* For a hostname to match a wildcard, the last domain must match
-             * the wildcard exactly.  E.g. if the wildcard is *.a.b, and the
-             * hostname is www.foo.a.b, it matches, but a.b does not.
-             */
-            dot = wcschr( server, '.' );
-            if (dot)
-            {
-                int len = lstrlenW( dot + 1 );
-
-                if (len > lstrlenW( domain + 2 ))
-                {
-                    LPCWSTR ptr;
-
-                    /* The server's domain is longer than the wildcard, so it
-                     * could be a subdomain.  Compare the last portion of the
-                     * server's domain.
-                     */
-                    ptr = dot + len + 1 - lstrlenW( domain + 2 );
-                    if (!wcsicmp( ptr, domain + 2 ))
-                    {
-                        /* This is only a match if the preceding character is
-                         * a '.', i.e. that it is a matching domain.  E.g.
-                         * if domain is '*.b.c' and server is 'www.ab.c' they
-                         * do not match.
-                         */
-                        ret = *(ptr - 1) == '.';
-                    }
-                }
-                else
-                    ret = !wcsicmp( dot + 1, domain + 2 );
-            }
+            star = pat++;
+            ss = str;
         }
+        else if (!wcsnicmp( pat, str, 1 ))
+        {
+            pat++;
+            str++;
+        }
+        else if (star)
+        {
+            pat = star + 1;
+            str = ++ss;
+        }
+        else
+            return FALSE;
     }
-    else
-        ret = !wcsicmp( server, domain );
-    return ret;
+    while (*pat == '*') pat++;
+    return !*pat;
+}
+
+static BOOL domain_matches( const WCHAR *server, const WCHAR *domain )
+{
+    if (!wcsicmp( domain, L"<local>" ))
+        return !wcschr( server, '.' );
+    if (domain[0] == '*' && domain[1] == '\0')
+        return TRUE;
+    if (domain[0] == '*' && domain[1] == '.' && !wcschr( domain + 2, '*' ))
+    {
+        LPCWSTR dot;
+
+        /* For a hostname to match a wildcard like *.a.b, the last domain must
+         * match exactly on a dot boundary (so www.foo.a.b matches, but a.b and
+         * www.ab.c for *.b.c do not).
+         */
+        dot = wcschr( server, '.' );
+        if (dot)
+        {
+            int len = lstrlenW( dot + 1 );
+            int wlen = lstrlenW( domain + 2 );
+
+            if (len > wlen)
+            {
+                LPCWSTR ptr = dot + len + 1 - wlen;
+                return !wcsicmp( ptr, domain + 2 ) && *(ptr - 1) == '.';
+            }
+            return !wcsicmp( dot + 1, domain + 2 );
+        }
+        return FALSE;
+    }
+    if (wcschr( domain, '*' ))
+        return wildcard_match( server, domain );
+    return !wcsicmp( server, domain );
 }
 
 /* Matches INTERNET_MAX_HOST_NAME_LENGTH in wininet.h, also RFC 1035 */
 #define MAX_HOST_NAME_LENGTH 256
 
-static BOOL should_bypass_proxy(struct session *session, LPCWSTR server)
+static BOOL parse_bypass_entry( const WCHAR *entry, WCHAR *host, size_t host_cap, INTERNET_PORT *out_port )
 {
-    LPCWSTR ptr;
+    const WCHAR *colon, *close, *end;
+    size_t len;
+
+    *out_port = 0;
+    while (*entry == ' ' || *entry == '\t') entry++;
+    end = entry + lstrlenW( entry );
+    while (end > entry && (end[-1] == ' ' || end[-1] == '\t')) end--;
+    if (end == entry) return FALSE;
+
+    if (entry[0] == '[')
+    {
+        close = wcschr( entry, ']' );
+        if (!close || close >= end) return FALSE;
+        len = close - (entry + 1);
+        if (!len || len >= host_cap) return FALSE;
+        memcpy( host, entry + 1, len * sizeof(WCHAR) );
+        host[len] = 0;
+        if (close + 1 < end && close[1] == ':')
+        {
+            WCHAR *num_end;
+            long p = wcstol( close + 2, &num_end, 10 );
+            if (num_end != end || p <= 0 || p > 65535) return FALSE;
+            *out_port = (INTERNET_PORT)p;
+        }
+        else if (close + 1 != end)
+            return FALSE;
+        return TRUE;
+    }
+
+    colon = wcschr( entry, ':' );
+    if (colon && colon < end && colon == wcsrchr( entry, ':' ))
+    {
+        WCHAR *num_end;
+        long p = wcstol( colon + 1, &num_end, 10 );
+        if (num_end != end || p <= 0 || p > 65535) return FALSE;
+        *out_port = (INTERNET_PORT)p;
+        end = colon;
+    }
+    len = end - entry;
+    if (!len || len >= host_cap) return FALSE;
+    memcpy( host, entry, len * sizeof(WCHAR) );
+    host[len] = 0;
+    return TRUE;
+}
+
+static BOOL should_bypass_proxy( const WCHAR *bypass, const WCHAR *server, INTERNET_PORT port )
+{
+    const WCHAR *ptr;
     BOOL ret = FALSE;
 
-    if (!session->proxy_bypass) return FALSE;
-    ptr = session->proxy_bypass;
-    do {
-        LPCWSTR tmp = ptr;
+    if (!bypass || !server) return FALSE;
+    ptr = bypass;
+    while (*ptr && !ret)
+    {
+        const WCHAR *start, *end;
+        WCHAR entry[MAX_HOST_NAME_LENGTH], host[MAX_HOST_NAME_LENGTH];
+        INTERNET_PORT entry_port;
 
-        ptr = wcschr( ptr, ';' );
-        if (!ptr)
-            ptr = wcschr( tmp, ' ' );
-        if (ptr)
+        while (*ptr == ';' || *ptr == ' ' || *ptr == '\t') ptr++;
+        if (!*ptr) break;
+        start = ptr;
+        end = start;
+        while (*end && *end != ';' && *end != ' ' && *end != '\t') end++;
+        if (end - start < MAX_HOST_NAME_LENGTH)
         {
-            if (ptr - tmp < MAX_HOST_NAME_LENGTH)
-            {
-                WCHAR domain[MAX_HOST_NAME_LENGTH];
-
-                memcpy( domain, tmp, (ptr - tmp) * sizeof(WCHAR) );
-                domain[ptr - tmp] = 0;
-                ret = domain_matches( server, domain );
-            }
-            ptr += 1;
+            memcpy( entry, start, (end - start) * sizeof(WCHAR) );
+            entry[end - start] = 0;
+            if (parse_bypass_entry( entry, host, ARRAY_SIZE(host), &entry_port ) &&
+                (!entry_port || entry_port == port))
+                ret = domain_matches( server, host );
         }
-        else if (*tmp)
-            ret = domain_matches( server, tmp );
-    } while (ptr && !ret);
+        ptr = end;
+    }
     return ret;
 }
 
-BOOL set_server_for_hostname( struct connect *connect, const WCHAR *server, INTERNET_PORT port )
+static BOOL parse_proxy_address( const WCHAR *entry, size_t len, WCHAR **out_host, INTERNET_PORT *out_port )
 {
-    struct session *session = connect->session;
-    BOOL ret = TRUE;
+    INTERNET_PORT default_port = INTERNET_DEFAULT_HTTP_PORT;
+    const WCHAR *p = entry, *end = entry + len;
+    const WCHAR *slash, *scheme_end, *colon, *close;
+    size_t host_len;
+    WCHAR *host;
 
-    if (session->proxy_server && !should_bypass_proxy(session, server))
+    while (p < end && (*p == ' ' || *p == '\t')) p++;
+    while (end > p && (end[-1] == ' ' || end[-1] == '\t')) end--;
+    if (p >= end) return FALSE;
+
+    scheme_end = NULL;
+    for (slash = p; slash + 2 < end; slash++)
     {
-        LPCWSTR colon;
-
-        if ((colon = wcschr( session->proxy_server, ':' )))
+        if (slash[0] == ':' && slash[1] == '/' && slash[2] == '/')
         {
-            if (!connect->servername || wcsnicmp( connect->servername,
-                session->proxy_server, colon - session->proxy_server - 1 ))
+            scheme_end = slash;
+            break;
+        }
+    }
+    if (scheme_end)
+    {
+        size_t slen = scheme_end - p;
+        if (slen == 4 && !wcsnicmp( p, L"http", 4 ))
+            default_port = INTERNET_DEFAULT_HTTP_PORT;
+        else if (slen == 5 && !wcsnicmp( p, L"https", 5 ))
+            default_port = INTERNET_DEFAULT_HTTPS_PORT;
+        else
+            return FALSE; /* unsupported scheme (e.g. socks://) */
+        p = scheme_end + 3;
+    }
+
+    for (slash = p; slash < end; slash++)
+    {
+        if (*slash == '/')
+        {
+            end = slash;
+            break;
+        }
+    }
+    if (p >= end) return FALSE;
+
+    if (*p == '[')
+    {
+        close = p + 1;
+        while (close < end && *close != ']') close++;
+        if (close >= end || close == p + 1) return FALSE;
+        host_len = close - (p + 1);
+        *out_port = default_port;
+        if (close + 1 < end)
+        {
+            WCHAR portbuf[16];
+            WCHAR *num_end;
+            size_t plen;
+            long port_val;
+
+            if (close[1] != ':') return FALSE;
+            plen = end - (close + 2);
+            if (plen)
             {
-                free( connect->servername );
-                connect->resolved = FALSE;
-                if (!(connect->servername = malloc( (colon - session->proxy_server + 1) * sizeof(WCHAR) )))
-                {
-                    ret = FALSE;
-                    goto end;
-                }
-                memcpy( connect->servername, session->proxy_server, (colon - session->proxy_server) * sizeof(WCHAR) );
-                connect->servername[colon - session->proxy_server] = 0;
-                if (*(colon + 1))
-                    connect->serverport = wcstol( colon + 1, NULL, 10 );
-                else
-                    connect->serverport = INTERNET_DEFAULT_PORT;
+                if (plen >= ARRAY_SIZE(portbuf)) return FALSE;
+                memcpy( portbuf, close + 2, plen * sizeof(WCHAR) );
+                portbuf[plen] = 0;
+                port_val = wcstol( portbuf, &num_end, 10 );
+                if (num_end != portbuf + plen || port_val <= 0 || port_val > 65535) return FALSE;
+                *out_port = (INTERNET_PORT)port_val;
+            }
+        }
+        p++;
+    }
+    else
+    {
+        colon = NULL;
+        for (slash = p; slash < end; slash++)
+            if (*slash == ':') colon = slash;
+        if (colon)
+        {
+            WCHAR portbuf[16];
+            WCHAR *num_end;
+            size_t plen = end - (colon + 1);
+
+            host_len = colon - p;
+            *out_port = default_port;
+            if (plen)
+            {
+                long port_val;
+                if (plen >= ARRAY_SIZE(portbuf)) return FALSE;
+                memcpy( portbuf, colon + 1, plen * sizeof(WCHAR) );
+                portbuf[plen] = 0;
+                port_val = wcstol( portbuf, &num_end, 10 );
+                if (num_end != portbuf + plen || port_val <= 0 || port_val > 65535) return FALSE;
+                *out_port = (INTERNET_PORT)port_val;
             }
         }
         else
         {
-            if (!connect->servername || wcsicmp( connect->servername, session->proxy_server ))
+            host_len = end - p;
+            *out_port = default_port;
+        }
+    }
+
+    if (!host_len) return FALSE;
+    if (!(host = malloc( (host_len + 1) * sizeof(WCHAR) ))) return FALSE;
+    memcpy( host, p, host_len * sizeof(WCHAR) );
+    host[host_len] = 0;
+    *out_host = host;
+    return TRUE;
+}
+
+static BOOL select_proxy_for_protocol( const WCHAR *proxy_list, BOOL is_secure,
+                                       WCHAR **out_host, INTERNET_PORT *out_port )
+{
+    const WCHAR *target = is_secure ? L"https" : L"http";
+    size_t target_len = is_secure ? 5 : 4;
+    const WCHAR *p, *plain = NULL;
+    size_t plain_len = 0;
+
+    *out_host = NULL;
+    *out_port = 0;
+    if (!proxy_list || !*proxy_list) return FALSE;
+
+    p = proxy_list;
+    while (*p)
+    {
+        const WCHAR *start, *end, *eq = NULL, *q;
+
+        while (*p == ';' || *p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        start = p;
+        end = start;
+        while (*end && *end != ';' && *end != ' ' && *end != '\t')
+        {
+            if (*end == '=' && !eq) eq = end;
+            end++;
+        }
+        if (eq)
+        {
+            if ((size_t)(eq - start) == target_len && !wcsnicmp( start, target, target_len ))
+                return parse_proxy_address( eq + 1, end - (eq + 1), out_host, out_port );
+        }
+        else if (!plain)
+        {
+            q = start;
+            while (q < end && (*q == ' ' || *q == '\t')) q++;
+            if (q < end)
             {
-                free( connect->servername );
-                connect->resolved = FALSE;
-                if (!(connect->servername = wcsdup( session->proxy_server )))
-                {
-                    ret = FALSE;
-                    goto end;
-                }
-                connect->serverport = INTERNET_DEFAULT_PORT;
+                plain = q;
+                plain_len = end - q;
             }
         }
+        p = end;
     }
-    else if (server)
+
+    if (plain)
+        return parse_proxy_address( plain, plain_len, out_host, out_port );
+    return FALSE;
+}
+
+BOOL set_server_for_hostname( struct connect *connect, const WCHAR *server, INTERNET_PORT port )
+{
+    if (!server) return TRUE;
+    free( connect->servername );
+    connect->resolved = FALSE;
+    if (!(connect->servername = wcsdup( server ))) return FALSE;
+    connect->serverport = port;
+    return TRUE;
+}
+
+#define AUTO_PROXY_CACHE_MS 60000
+#define AUTO_PROXY_TIMEOUT_MS 5000
+#define DEAD_PROXY_TTL_MS (5 * 60 * 1000)
+
+static BOOL is_proxy_dead_locked( struct session *session, const WCHAR *host, INTERNET_PORT port, ULONGLONG now )
+{
+    struct dead_proxy *dp, *next;
+
+    LIST_FOR_EACH_SAFE( dp, next, &session->dead_proxies, struct dead_proxy, entry )
     {
-        free( connect->servername );
-        connect->resolved = FALSE;
-        if (!(connect->servername = wcsdup( server )))
+        if (now >= dp->dead_until)
         {
-            ret = FALSE;
-            goto end;
+            list_remove( &dp->entry );
+            free( dp->host );
+            free( dp );
+            continue;
         }
-        connect->serverport = port;
+        if (dp->port == port && !wcsicmp( dp->host, host ))
+            return TRUE;
     }
-end:
-    return ret;
+    return FALSE;
+}
+
+void mark_proxy_dead( struct session *session, const WCHAR *host, INTERNET_PORT port )
+{
+    struct dead_proxy *dp;
+    ULONGLONG now = GetTickCount64();
+
+    if (!host || !*host) return;
+    EnterCriticalSection( &session->cs );
+    LIST_FOR_EACH_ENTRY( dp, &session->dead_proxies, struct dead_proxy, entry )
+    {
+        if (dp->port == port && !wcsicmp( dp->host, host ))
+        {
+            dp->dead_until = now + DEAD_PROXY_TTL_MS;
+            LeaveCriticalSection( &session->cs );
+            return;
+        }
+    }
+    if ((dp = calloc( 1, sizeof(*dp) )))
+    {
+        if ((dp->host = wcsdup( host )))
+        {
+            dp->port = port;
+            dp->dead_until = now + DEAD_PROXY_TTL_MS;
+            list_add_tail( &session->dead_proxies, &dp->entry );
+        }
+        else free( dp );
+    }
+    LeaveCriticalSection( &session->cs );
+}
+
+void free_proxy_candidates( struct proxy_candidate *cands, unsigned int count )
+{
+    unsigned int i;
+    if (!cands) return;
+    for (i = 0; i < count; i++) free( cands[i].host );
+    free( cands );
+}
+
+static BOOL append_candidate( struct proxy_candidate **cands, unsigned int *count,
+                              WCHAR *host, INTERNET_PORT port )
+{
+    struct proxy_candidate *tmp;
+
+    if (!(tmp = realloc( *cands, (*count + 1) * sizeof(**cands) )))
+    {
+        free( host );
+        return FALSE;
+    }
+    *cands = tmp;
+    (*cands)[*count].host = host;
+    (*cands)[*count].port = port;
+    (*count)++;
+    return TRUE;
+}
+
+/* Parse a PAC return string such as "PROXY a:80; SOCKS c:1080; PROXY b:81; DIRECT"
+ * into ordered candidates. SOCKS and unknown directives are skipped; DIRECT is
+ * added only when the script explicitly names it. Dead proxies are filtered out. */
+static BOOL parse_pac_candidates( struct session *session, const WCHAR *raw,
+                                  struct proxy_candidate **out_cands, unsigned int *out_count )
+{
+    struct proxy_candidate *cands = NULL;
+    unsigned int count = 0;
+    const WCHAR *p = raw;
+    ULONGLONG now = GetTickCount64();
+
+    *out_cands = NULL;
+    *out_count = 0;
+    if (!raw || !*raw) return TRUE;
+
+    while (*p)
+    {
+        const WCHAR *start, *end;
+        size_t len;
+
+        while (*p == ';' || *p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (!*p) break;
+        start = p;
+        end = start;
+        while (*end && *end != ';') end++;
+        p = end;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n')) end--;
+        len = end - start;
+        if (!len) continue;
+
+        if (len == 6 && !wcsnicmp( start, L"DIRECT", 6 ))
+        {
+            if (!append_candidate( &cands, &count, NULL, 0 ))
+            {
+                free_proxy_candidates( cands, count );
+                return FALSE;
+            }
+        }
+        else if (len > 5 && !wcsnicmp( start, L"PROXY", 5 ) && (start[5] == ' ' || start[5] == '\t'))
+        {
+            WCHAR *host = NULL;
+            INTERNET_PORT port = 0;
+            BOOL dead;
+
+            if (parse_proxy_address( start + 5, end - (start + 5), &host, &port ))
+            {
+                EnterCriticalSection( &session->cs );
+                dead = is_proxy_dead_locked( session, host, port, now );
+                LeaveCriticalSection( &session->cs );
+                if (dead)
+                {
+                    TRACE( "skipping dead PAC proxy %s:%u\n", debugstr_w(host), port );
+                    free( host );
+                }
+                else if (!append_candidate( &cands, &count, host, port ))
+                {
+                    free_proxy_candidates( cands, count );
+                    return FALSE;
+                }
+            }
+        }
+        else
+        {
+            /* Skip SOCKS/SOCKS4/SOCKS5 and any other unrecognized directives. */
+            TRACE( "skipping PAC entry %s\n", debugstr_wn(start, len) );
+        }
+    }
+
+    *out_cands = cands;
+    *out_count = count;
+    return TRUE;
+}
+
+static BOOL get_proxy_for_url( struct session *session, const WCHAR *url,
+                               WINHTTP_AUTOPROXY_OPTIONS *options, WINHTTP_PROXY_INFO *info,
+                               DWORD timeout_ms, WCHAR **raw_resultW );
+
+static DWORD static_proxy_candidates( struct session *session, const WCHAR *hostname,
+                                      INTERNET_PORT host_port, BOOL is_secure,
+                                      struct proxy_candidate **out_cands, unsigned int *out_count )
+{
+    WCHAR *proxy_host = NULL;
+    INTERNET_PORT proxy_port = 0;
+
+    *out_cands = NULL;
+    *out_count = 0;
+
+    if (session->proxy_server && !should_bypass_proxy( session->proxy_bypass, hostname, host_port ))
+    {
+        if (select_proxy_for_protocol( session->proxy_server, is_secure, &proxy_host, &proxy_port ))
+        {
+            if (!append_candidate( out_cands, out_count, proxy_host, proxy_port ))
+                return ERROR_OUTOFMEMORY;
+            return ERROR_SUCCESS;
+        }
+    }
+    if (!append_candidate( out_cands, out_count, NULL, 0 ))
+        return ERROR_OUTOFMEMORY;
+    return ERROR_SUCCESS;
+}
+
+DWORD resolve_request_proxies( struct request *request, BOOL is_secure,
+                               struct proxy_candidate **out_cands, unsigned int *out_count )
+{
+    struct connect *connect = request->connect;
+    struct session *session = connect->session;
+    INTERNET_PORT host_port = connect->hostport ? connect->hostport : (is_secure ? 443 : 80);
+    const WCHAR *scheme = is_secure ? L"https" : L"http";
+    WCHAR *origin = NULL, *cached_raw = NULL;
+    BOOL got_auto_result = FALSE, try_auto = FALSE, auto_detect = FALSE;
+    WCHAR *auto_url = NULL;
+    DWORD ret = ERROR_SUCCESS;
+
+    *out_cands = NULL;
+    *out_count = 0;
+
+    if (!connect->hostname || !connect->hostname[0])
+        return append_candidate( out_cands, out_count, NULL, 0 ) ? ERROR_SUCCESS : ERROR_OUTOFMEMORY;
+
+    if (!session->auto_config_url && !session->auto_detect)
+        return static_proxy_candidates( session, connect->hostname, host_port, is_secure, out_cands, out_count );
+
+    {
+        BOOL ipv6 = wcschr( connect->hostname, ':' ) && connect->hostname[0] != '[';
+        size_t olen = wcslen( scheme ) + 3 + wcslen( connect->hostname ) + (ipv6 ? 2 : 0) + 6 + 1;
+        if ((origin = malloc( olen * sizeof(WCHAR) )))
+            swprintf( origin, olen, ipv6 ? L"%s://[%s]:%u" : L"%s://%s:%u", scheme, connect->hostname, host_port );
+    }
+
+    EnterCriticalSection( &session->cs );
+    if (!session->auto_proxy_failed)
+    {
+        if (origin && session->auto_proxy_valid && session->auto_proxy_origin &&
+            !wcsicmp( session->auto_proxy_origin, origin ) &&
+            GetTickCount64() - session->auto_proxy_time < AUTO_PROXY_CACHE_MS)
+        {
+            got_auto_result = TRUE;
+            if (session->auto_proxy_raw)
+                cached_raw = wcsdup( session->auto_proxy_raw );
+        }
+        else
+        {
+            try_auto = TRUE;
+            auto_detect = session->auto_detect;
+            auto_url = session->auto_config_url;
+        }
+    }
+    LeaveCriticalSection( &session->cs );
+
+    if (try_auto && origin)
+    {
+        const WCHAR *path = request->path ? request->path : L"/";
+        size_t ulen = wcslen( origin ) + wcslen( path ) + 1;
+        WCHAR *url = malloc( ulen * sizeof(WCHAR) );
+        WINHTTP_AUTOPROXY_OPTIONS opts;
+        WINHTTP_PROXY_INFO info;
+        WCHAR *rawW = NULL;
+        BOOL ok = FALSE;
+
+        memset( &opts, 0, sizeof(opts) );
+        memset( &info, 0, sizeof(info) );
+        if (auto_detect)
+        {
+            opts.dwFlags |= WINHTTP_AUTOPROXY_AUTO_DETECT;
+            opts.dwAutoDetectFlags = WINHTTP_AUTO_DETECT_TYPE_DHCP | WINHTTP_AUTO_DETECT_TYPE_DNS_A;
+        }
+        if (auto_url)
+        {
+            opts.dwFlags |= WINHTTP_AUTOPROXY_CONFIG_URL;
+            opts.lpszAutoConfigUrl = auto_url;
+        }
+
+        if (url)
+        {
+            swprintf( url, ulen, L"%s%s", origin, path );
+            /* Do not hold session->cs while fetching or running the PAC script.
+             * download_script opens its own NO_PROXY session, so no recursion. */
+            ok = get_proxy_for_url( session, url, &opts, &info, AUTO_PROXY_TIMEOUT_MS, &rawW );
+            free( url );
+        }
+
+        if (ok)
+        {
+            WCHAR *new_origin, *new_raw = NULL;
+            WCHAR *old_origin, *old_raw;
+
+            got_auto_result = TRUE;
+            if (rawW)
+            {
+                cached_raw = rawW;
+                new_raw = wcsdup( rawW );
+            }
+            new_origin = wcsdup( origin );
+
+            EnterCriticalSection( &session->cs );
+            old_origin = session->auto_proxy_origin;
+            old_raw = session->auto_proxy_raw;
+            if (new_origin && (!rawW || new_raw))
+            {
+                session->auto_proxy_origin = new_origin;
+                session->auto_proxy_raw = new_raw;
+                session->auto_proxy_time = GetTickCount64();
+                session->auto_proxy_valid = TRUE;
+                new_origin = new_raw = NULL;
+            }
+            else
+            {
+                old_origin = old_raw = NULL;
+            }
+            LeaveCriticalSection( &session->cs );
+
+            free( old_origin );
+            free( old_raw );
+            free( new_origin );
+            free( new_raw );
+            GlobalFree( info.lpszProxy );
+            GlobalFree( info.lpszProxyBypass );
+        }
+        else
+        {
+            WARN( "auto-proxy resolution failed for %s (err %lu); falling back for session %p\n",
+                  debugstr_w(origin), GetLastError(), session );
+            EnterCriticalSection( &session->cs );
+            session->auto_proxy_failed = TRUE;
+            session->auto_proxy_valid = FALSE;
+            LeaveCriticalSection( &session->cs );
+            free( rawW );
+        }
+    }
+
+    free( origin );
+
+    if (got_auto_result)
+    {
+        if (!parse_pac_candidates( session, cached_raw, out_cands, out_count ))
+            ret = ERROR_OUTOFMEMORY;
+        free( cached_raw );
+        return ret;
+    }
+
+    free( cached_raw );
+    return static_proxy_candidates( session, connect->hostname, host_port, is_secure, out_cands, out_count );
 }
 
 /***********************************************************************
@@ -773,6 +1313,7 @@ static void request_destroy( struct object_header *hdr )
     }
 
     destroy_data_stream( request->data_stream );
+    free( request->proxy_server );
     free( request );
 }
 
@@ -2117,18 +2658,14 @@ BOOL WINAPI WinHttpGetDefaultProxyConfiguration( WINHTTP_PROXY_INFO *info )
     return TRUE;
 }
 
-/***********************************************************************
- *          WinHttpGetIEProxyConfigForCurrentUser (winhttp.@)
- */
-BOOL WINAPI WinHttpGetIEProxyConfigForCurrentUser( WINHTTP_CURRENT_USER_IE_PROXY_CONFIG *config )
+static BOOL get_ie_proxy_config( WINHTTP_CURRENT_USER_IE_PROXY_CONFIG *config, BOOL *has_stored_settings )
 {
     HKEY hkey = NULL;
     struct connection_settings_header *hdr = NULL;
     DWORD type, offset, len, size = 0;
     BOOL ret = FALSE;
 
-    TRACE("%p\n", config);
-
+    if (has_stored_settings) *has_stored_settings = FALSE;
     if (!config)
     {
         SetLastError( ERROR_INVALID_PARAMETER );
@@ -2152,6 +2689,7 @@ BOOL WINAPI WinHttpGetIEProxyConfigForCurrentUser( WINHTTP_CURRENT_USER_IE_PROXY
         goto done;
     }
 
+    if (has_stored_settings) *has_stored_settings = TRUE;
     config->fAutoDetect = (hdr->flags & PROXY_AUTODETECT_SETTINGS) != 0;
     offset = sizeof(*hdr);
     if (offset + sizeof(DWORD) > size) goto done;
@@ -2198,6 +2736,15 @@ done:
     return ret;
 }
 
+/***********************************************************************
+ *          WinHttpGetIEProxyConfigForCurrentUser (winhttp.@)
+ */
+BOOL WINAPI WinHttpGetIEProxyConfigForCurrentUser( WINHTTP_CURRENT_USER_IE_PROXY_CONFIG *config )
+{
+    TRACE("%p\n", config);
+    return get_ie_proxy_config( config, NULL );
+}
+
 static BOOL parse_script_result( const char *result, WINHTTP_PROXY_INFO *info )
 {
     const char *p;
@@ -2211,33 +2758,45 @@ static BOOL parse_script_result( const char *result, WINHTTP_PROXY_INFO *info )
     TRACE("%s\n", debugstr_a( result ));
 
     p = result;
-    while (*p == ' ') p++;
-    len = strlen( p );
-    if (len >= 5 && !_strnicmp( p, "PROXY", sizeof("PROXY") - 1 ))
+    while (*p)
     {
-        p += 5;
-        while (*p == ' ') p++;
-        if (!*p || *p == ';') return TRUE;
-        if (!(q = strdupAW( p ))) return FALSE;
-        len = wcslen( q );
-        info->lpszProxy = GlobalAlloc( 0, (len + 1) * sizeof(WCHAR) );
-        if (!info->lpszProxy)
+        const char *start, *end;
+
+        while (*p == ';' || *p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (!*p) break;
+        start = p;
+        end = start;
+        while (*end && *end != ';') end++;
+        p = end;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n')) end--;
+        len = end - start;
+        if (len == 6 && !_strnicmp( start, "DIRECT", 6 ))
+            return TRUE;
+        if (len > 5 && !_strnicmp( start, "PROXY", 5 ) && (start[5] == ' ' || start[5] == '\t'))
         {
-            free( q );
-            return FALSE;
-        }
-        memcpy( info->lpszProxy, q, (len + 1) * sizeof(WCHAR) );
-        free( q );
-        q = info->lpszProxy;
-        info->dwAccessType = WINHTTP_ACCESS_TYPE_NAMED_PROXY;
-        for (; *q; q++)
-        {
-            if (*q == ' ' || *q == ';')
+            const char *addr = start + 5;
+            char *tmp;
+            while (addr < end && (*addr == ' ' || *addr == '\t')) addr++;
+            if (addr >= end) continue;
+            if (!(tmp = malloc( (end - addr) + 1 ))) return FALSE;
+            memcpy( tmp, addr, end - addr );
+            tmp[end - addr] = 0;
+            q = strdupAW( tmp );
+            free( tmp );
+            if (!q) return FALSE;
+            len = wcslen( q );
+            info->lpszProxy = GlobalAlloc( 0, (len + 1) * sizeof(WCHAR) );
+            if (!info->lpszProxy)
             {
-                *q = 0;
-                break;
+                free( q );
+                return FALSE;
             }
+            memcpy( info->lpszProxy, q, (len + 1) * sizeof(WCHAR) );
+            free( q );
+            info->dwAccessType = WINHTTP_ACCESS_TYPE_NAMED_PROXY;
+            return TRUE;
         }
+        /* Skip SOCKS/unknown directives and continue to next entry. */
     }
     return TRUE;
 }
@@ -2286,15 +2845,16 @@ static void cache_script( const WCHAR *url, char *buffer, DWORD size )
     ReleaseSRWLockExclusive( &cache_lock );
 }
 
-static char *download_script( const WCHAR *url, DWORD *out_size )
+static char *download_script( const WCHAR *url, DWORD *out_size, DWORD timeout_ms )
 {
     static const WCHAR *acceptW[] = {L"*/*", NULL};
     HINTERNET ses, con = NULL, req = NULL;
     WCHAR *hostname;
     URL_COMPONENTSW uc;
     DWORD status, size = sizeof(status), offset, to_read, bytes_read, flags = 0;
-    char *tmp, *buffer;
+    char *tmp, *buffer = NULL;
 
+    *out_size = 0;
     if (get_cached_script( url, &buffer, out_size ))
     {
         TRACE( "Returning cached result.\n" );
@@ -2312,7 +2872,10 @@ static char *download_script( const WCHAR *url, DWORD *out_size )
     hostname[uc.dwHostNameLength] = 0;
 
     if (!(ses = WinHttpOpen( NULL, WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0 ))) goto done;
-    WinHttpSetTimeouts( ses, 5000, 60000, 30000, 30000 );
+    if (timeout_ms)
+        WinHttpSetTimeouts( ses, timeout_ms, timeout_ms, timeout_ms, timeout_ms );
+    else
+        WinHttpSetTimeouts( ses, 5000, 60000, 30000, 30000 );
     if (!(con = WinHttpConnect( ses, hostname, uc.nPort, 0 ))) goto done;
     if (uc.nScheme == INTERNET_SCHEME_HTTPS) flags |= WINHTTP_FLAG_SECURE;
     if (!(req = WinHttpOpenRequest( con, NULL, uc.lpszUrlPath, NULL, NULL, acceptW, flags ))) goto done;
@@ -2328,7 +2891,13 @@ static char *download_script( const WCHAR *url, DWORD *out_size )
     offset = 0;
     for (;;)
     {
-        if (!WinHttpReadData( req, buffer + offset, to_read, &bytes_read )) goto done;
+        if (!WinHttpReadData( req, buffer + offset, to_read, &bytes_read ))
+        {
+            free( buffer );
+            buffer = NULL;
+            *out_size = 0;
+            goto done;
+        }
         if (!bytes_read) break;
         to_read -= bytes_read;
         offset += bytes_read;
@@ -2337,7 +2906,13 @@ static char *download_script( const WCHAR *url, DWORD *out_size )
         {
             to_read = size;
             size *= 2;
-            if (!(tmp = realloc( buffer, size ))) goto done;
+            if (!(tmp = realloc( buffer, size )))
+            {
+                free( buffer );
+                buffer = NULL;
+                *out_size = 0;
+                goto done;
+            }
             buffer = tmp;
         }
     }
@@ -2363,15 +2938,20 @@ BOOL WINAPI InternetDeInitializeAutoProxyDll(LPSTR, DWORD);
 BOOL WINAPI InternetGetProxyInfo(LPCSTR, DWORD, LPSTR, DWORD, LPSTR *, LPDWORD);
 BOOL WINAPI InternetInitializeAutoProxyDll(DWORD, LPSTR, LPSTR, void *, struct AUTO_PROXY_SCRIPT_BUFFER *);
 
+static SRWLOCK jsproxy_lock = SRWLOCK_INIT;
+
 #define MAX_SCHEME_LENGTH 32
-static BOOL run_script( char *script, DWORD size, const WCHAR *url, WINHTTP_PROXY_INFO *info, DWORD flags )
+static BOOL run_script( char *script, DWORD size, const WCHAR *url, WINHTTP_PROXY_INFO *info,
+                        DWORD flags, WCHAR **raw_resultW )
 {
     WCHAR scheme[MAX_SCHEME_LENGTH + 1], buf[MAX_HOST_NAME_LENGTH + 1], *hostname;
-    BOOL ret;
-    char *result, *urlA, *hostnameA;
+    BOOL ret = FALSE;
+    char *result = NULL, *urlA, *hostnameA;
     DWORD len, len_scheme, len_hostname;
     struct AUTO_PROXY_SCRIPT_BUFFER buffer;
     URL_COMPONENTSW uc;
+
+    if (raw_resultW) *raw_resultW = NULL;
 
     memset( &uc, 0, sizeof(uc) );
     uc.dwStructSize = sizeof(uc);
@@ -2415,20 +2995,67 @@ static BOOL run_script( char *script, DWORD size, const WCHAR *url, WINHTTP_PROX
     buffer.lpszScriptBuffer = script;
     buffer.dwScriptBufferSize = size;
 
-    if (!InternetInitializeAutoProxyDll( 0, NULL, NULL, NULL, &buffer ))
+    /* jsproxy stores one global script across init/get/deinit; hold jsproxy_lock
+     * only around script execution, never around download_script(). */
+    AcquireSRWLockExclusive( &jsproxy_lock );
+    if (InternetInitializeAutoProxyDll( 0, NULL, NULL, NULL, &buffer ))
     {
-        free( urlA );
-        return FALSE;
+        ret = InternetGetProxyInfo( urlA, strlen(urlA), hostnameA, len_hostname, &result, &len );
+        InternetDeInitializeAutoProxyDll( NULL, 0 );
     }
+    ReleaseSRWLockExclusive( &jsproxy_lock );
 
-    if ((ret = InternetGetProxyInfo( urlA, strlen(urlA), hostnameA, len_hostname, &result, &len )))
+    free( urlA );
+    if (ret && result)
     {
+        if (raw_resultW) *raw_resultW = strdupAW( result );
         ret = parse_script_result( result, info );
         free( result );
     }
+    else ret = FALSE;
+    return ret;
+}
 
-    free( urlA );
-    InternetDeInitializeAutoProxyDll( NULL, 0 );
+static BOOL get_proxy_for_url( struct session *session, const WCHAR *url,
+                               WINHTTP_AUTOPROXY_OPTIONS *options, WINHTTP_PROXY_INFO *info,
+                               DWORD timeout_ms, WCHAR **raw_resultW )
+{
+    WCHAR *pac_url;
+    char *script = NULL;
+    DWORD size = 0;
+    BOOL ret = FALSE;
+
+    if (raw_resultW) *raw_resultW = NULL;
+    if (!url || !options || !info ||
+        !(options->dwFlags & (WINHTTP_AUTOPROXY_AUTO_DETECT|WINHTTP_AUTOPROXY_CONFIG_URL)) ||
+        ((options->dwFlags & WINHTTP_AUTOPROXY_AUTO_DETECT) && !options->dwAutoDetectFlags) ||
+        (options->dwFlags & WINHTTP_AUTOPROXY_CONFIG_URL && !options->lpszAutoConfigUrl))
+    {
+        SetLastError( ERROR_INVALID_PARAMETER );
+        return FALSE;
+    }
+
+    if (options->dwFlags & WINHTTP_AUTOPROXY_AUTO_DETECT &&
+        WinHttpDetectAutoProxyConfigUrl( options->dwAutoDetectFlags, &pac_url ))
+    {
+        script = download_script( pac_url, &size, timeout_ms );
+        GlobalFree( pac_url );
+    }
+
+    if (!script && options->dwFlags & WINHTTP_AUTOPROXY_CONFIG_URL)
+        script = download_script( options->lpszAutoConfigUrl, &size, timeout_ms );
+
+    if (script)
+    {
+        ret = run_script( script, size, url, info, options->dwFlags, raw_resultW );
+        free( script );
+    }
+    else if (options->dwFlags & WINHTTP_AUTOPROXY_ALLOW_STATIC)
+    {
+        ret = WinHttpGetDefaultProxyConfiguration( info );
+    }
+
+    if (ret) SetLastError( ERROR_SUCCESS );
     return ret;
 }
 
@@ -2438,11 +3065,8 @@ static BOOL run_script( char *script, DWORD size, const WCHAR *url, WINHTTP_PROX
 BOOL WINAPI WinHttpGetProxyForUrl( HINTERNET hsession, LPCWSTR url, WINHTTP_AUTOPROXY_OPTIONS *options,
                                    WINHTTP_PROXY_INFO *info )
 {
-    WCHAR *pac_url;
     struct session *session;
-    char *script = NULL;
-    DWORD size;
-    BOOL ret = FALSE;
+    BOOL ret;
 
     TRACE("%p, %s, %p, %p\n", hsession, debugstr_w(url), options, info);
 
@@ -2457,38 +3081,10 @@ BOOL WINAPI WinHttpGetProxyForUrl( HINTERNET hsession, LPCWSTR url, WINHTTP_AUTO
         SetLastError( ERROR_WINHTTP_INCORRECT_HANDLE_TYPE );
         return FALSE;
     }
-    if (!url || !options || !info ||
-        !(options->dwFlags & (WINHTTP_AUTOPROXY_AUTO_DETECT|WINHTTP_AUTOPROXY_CONFIG_URL)) ||
-        ((options->dwFlags & WINHTTP_AUTOPROXY_AUTO_DETECT) && !options->dwAutoDetectFlags) ||
-        (options->dwFlags & WINHTTP_AUTOPROXY_CONFIG_URL && !options->lpszAutoConfigUrl))
-    {
-        release_object( &session->hdr );
-        SetLastError( ERROR_INVALID_PARAMETER );
-        return FALSE;
-    }
 
-    if (options->dwFlags & WINHTTP_AUTOPROXY_AUTO_DETECT &&
-        WinHttpDetectAutoProxyConfigUrl( options->dwAutoDetectFlags, &pac_url ))
-    {
-        script = download_script( pac_url, &size );
-        GlobalFree( pac_url );
-    }
-
-    if (!script && options->dwFlags & WINHTTP_AUTOPROXY_CONFIG_URL)
-        script = download_script( options->lpszAutoConfigUrl, &size );
-
-    if (script)
-    {
-        ret = run_script( script, size, url, info, options->dwFlags );
-        free( script );
-    }
-    else if (options->dwFlags & WINHTTP_AUTOPROXY_ALLOW_STATIC)
-    {
-        ret = WinHttpGetDefaultProxyConfiguration( info );
-    }
+    ret = get_proxy_for_url( session, url, options, info, 0, NULL );
 
     release_object( &session->hdr );
-    if (ret) SetLastError( ERROR_SUCCESS );
     return ret;
 }
 

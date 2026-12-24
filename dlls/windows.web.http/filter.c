@@ -1329,8 +1329,6 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
         report_stage( op, HttpProgressStage_DetectingProxy, 0, 0, FALSE, 0, 0, FALSE );
         access_type = use_proxy ? WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY : WINHTTP_ACCESS_TYPE_NO_PROXY;
         hses = WinHttpOpen( L"Windows.Web.Http", access_type, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0 );
-        if (!hses && use_proxy)
-            hses = WinHttpOpen( L"Windows.Web.Http", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0 );
         if (!hses)
         {
             hr = http_hr_from_win32( GetLastError() );

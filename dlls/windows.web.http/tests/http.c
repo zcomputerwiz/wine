@@ -30,6 +30,7 @@
 #include "ws2tcpip.h"
 #include "windef.h"
 #include "winbase.h"
+#include "winreg.h"
 #include "winhttp.h"
 
 #define COBJMACROS
@@ -3189,6 +3190,224 @@ static void test_tls_validation(void)
     IHttpClient_Release( client ); IHttpBaseProtocolFilter4_Release( filter4 ); IHttpBaseProtocolFilter_Release( filter );
 }
 
+struct use_proxy_srv
+{
+    SOCKET sock;
+    int port;
+    volatile LONG stop;
+    LONG hits;
+    CRITICAL_SECTION cs;
+    char last_line[256];
+};
+
+static DWORD WINAPI use_proxy_srv_thread( LPVOID p )
+{
+    struct use_proxy_srv *srv = p;
+
+    while (!InterlockedCompareExchange( &srv->stop, 0, 0 ))
+    {
+        fd_set fds;
+        struct timeval tv = { 0, 50000 };
+        SOCKET c;
+        char buf[1024], *eol;
+        int r, total = 0;
+
+        FD_ZERO( &fds );
+        FD_SET( srv->sock, &fds );
+        if (select( 0, &fds, NULL, NULL, &tv ) <= 0) continue;
+        c = accept( srv->sock, NULL, NULL );
+        if (c == INVALID_SOCKET) continue;
+
+        buf[0] = 0;
+        while (total < (int)sizeof(buf) - 1)
+        {
+            r = recv( c, buf + total, sizeof(buf) - 1 - total, 0 );
+            if (r <= 0) break;
+            total += r;
+            buf[total] = 0;
+            if (strstr( buf, "\r\n\r\n" ) || strstr( buf, "\n" )) break;
+        }
+        eol = strpbrk( buf, "\r\n" );
+        if (eol) *eol = 0;
+        EnterCriticalSection( &srv->cs );
+        lstrcpynA( srv->last_line, buf, sizeof(srv->last_line) );
+        LeaveCriticalSection( &srv->cs );
+        InterlockedIncrement( &srv->hits );
+        send( c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok", 59, 0 );
+        closesocket( c );
+    }
+    return 0;
+}
+
+static HANDLE use_proxy_srv_start( struct use_proxy_srv *srv )
+{
+    struct sockaddr_in sa;
+    int len = sizeof(sa);
+
+    memset( srv, 0, sizeof(*srv) );
+    InitializeCriticalSection( &srv->cs );
+    srv->sock = socket( AF_INET, SOCK_STREAM, 0 );
+    memset( &sa, 0, sizeof(sa) );
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl( INADDR_LOOPBACK );
+    bind( srv->sock, (struct sockaddr *)&sa, sizeof(sa) );
+    getsockname( srv->sock, (struct sockaddr *)&sa, &len );
+    srv->port = ntohs( sa.sin_port );
+    listen( srv->sock, 8 );
+    return CreateThread( NULL, 0, use_proxy_srv_thread, srv, 0, NULL );
+}
+
+static void use_proxy_srv_stop( struct use_proxy_srv *srv, HANDLE thread )
+{
+    InterlockedExchange( &srv->stop, 1 );
+    WaitForSingleObject( thread, 3000 );
+    CloseHandle( thread );
+    closesocket( srv->sock );
+    DeleteCriticalSection( &srv->cs );
+}
+
+static void test_use_proxy(void)
+{
+    static const WCHAR conn_key[] =
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Connections";
+    static const WCHAR val_name[] = L"DefaultConnectionSettings";
+    struct use_proxy_srv proxy, direct;
+    HANDLE tp, td;
+    HKEY key;
+    BYTE *saved = NULL;
+    DWORD saved_len = 0, saved_type = 0;
+    BOOL had_saved = FALSE;
+    char proxyA[64], expected[128], line[256];
+    BYTE *buf;
+    DWORD plen, size;
+    IHttpBaseProtocolFilter *filter = NULL;
+    IHttpClient *client = NULL;
+    IHttpFilter *hf = NULL;
+    IHttpClientFactory *cfac = NULL;
+    IInspectable *inst;
+    IHttpRequestMessage *req;
+    IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress *op;
+    IHttpResponseMessage *resp;
+    HttpStatusCode code;
+    WCHAR url[128];
+    HRESULT hr;
+
+    if (!GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "wine_get_version" ) && !winetest_interactive)
+    {
+        skip( "Skipping UseProxy HKCU test on Windows without WINETEST_INTERACTIVE.\n" );
+        return;
+    }
+
+    if (!RegOpenKeyExW( HKEY_CURRENT_USER, conn_key, 0, KEY_READ, &key ))
+    {
+        if (!RegQueryValueExW( key, val_name, NULL, &saved_type, NULL, &saved_len ) && saved_len)
+        {
+            saved = malloc( saved_len );
+            if (saved && !RegQueryValueExW( key, val_name, NULL, &saved_type, saved, &saved_len ))
+                had_saved = TRUE;
+        }
+        RegCloseKey( key );
+    }
+
+    tp = use_proxy_srv_start( &proxy );
+    td = use_proxy_srv_start( &direct );
+
+    plen = sprintf( proxyA, "127.0.0.1:%d", proxy.port );
+    size = 12 + 4 + plen + 4 + 4 + 40;
+    buf = calloc( 1, size );
+    ((DWORD *)buf)[0] = 0x46;
+    ((DWORD *)buf)[2] = 2; /* PROXY_TYPE_PROXY */
+    *(DWORD *)(buf + 12) = plen;
+    memcpy( buf + 16, proxyA, plen );
+    if (!RegCreateKeyExW( HKEY_CURRENT_USER, conn_key, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL ))
+    {
+        RegSetValueExW( key, val_name, 0, REG_BINARY, buf, size );
+        RegCloseKey( key );
+    }
+    free( buf );
+
+    /* UseProxy = TRUE -> request goes through proxy with absolute URL. */
+    inst = activate_class( RuntimeClass_Windows_Web_Http_Filters_HttpBaseProtocolFilter );
+    IInspectable_QueryInterface( inst, &IID_IHttpBaseProtocolFilter, (void **)&filter );
+    IInspectable_QueryInterface( inst, &IID_IHttpFilter, (void **)&hf );
+    IInspectable_Release( inst );
+    hr = IHttpBaseProtocolFilter_put_UseProxy( filter, TRUE );
+    ok( hr == S_OK, "put_UseProxy(TRUE) hr %#lx.\n", hr );
+    get_factory( RuntimeClass_Windows_Web_Http_HttpClient, &IID_IHttpClientFactory, (void **)&cfac );
+    IHttpClientFactory_Create( cfac, hf, &client );
+    IHttpClientFactory_Release( cfac );
+    IHttpFilter_Release( hf );
+    swprintf( url, ARRAY_SIZE(url), L"http://127.0.0.1:%d/useproxy-on", direct.port );
+    req = make_get_req( url );
+    hr = IHttpClient_SendRequestAsync( client, req, &op );
+    ok( hr == S_OK && wait_op( op, 10000 ) == Completed, "UseProxy=TRUE request failed.\n" );
+    resp = NULL;
+    hr = IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op, &resp );
+    code = 0;
+    if (SUCCEEDED(hr) && resp) { IHttpResponseMessage_get_StatusCode( resp, &code ); IHttpResponseMessage_Release( resp ); }
+    ok( hr == S_OK && code == HttpStatusCode_Ok, "UseProxy=TRUE: hr %#lx, status %d.\n", hr, code );
+    EnterCriticalSection( &proxy.cs );
+    lstrcpynA( line, proxy.last_line, sizeof(line) );
+    LeaveCriticalSection( &proxy.cs );
+    sprintf( expected, "GET http://127.0.0.1:%d/useproxy-on ", direct.port );
+    ok( proxy.hits == 1 && direct.hits == 0, "UseProxy=TRUE: proxy=%ld direct=%ld.\n", proxy.hits, direct.hits );
+    ok( !!strstr( line, expected ), "UseProxy=TRUE: expected %s, got %s.\n", expected, line );
+    IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
+    IHttpRequestMessage_Release( req );
+    IHttpClient_Release( client );
+    IHttpBaseProtocolFilter_Release( filter );
+
+    /* UseProxy = FALSE -> request goes direct, bypassing proxy. */
+    proxy.hits = 0;
+    direct.hits = 0;
+    inst = activate_class( RuntimeClass_Windows_Web_Http_Filters_HttpBaseProtocolFilter );
+    IInspectable_QueryInterface( inst, &IID_IHttpBaseProtocolFilter, (void **)&filter );
+    IInspectable_QueryInterface( inst, &IID_IHttpFilter, (void **)&hf );
+    IInspectable_Release( inst );
+    hr = IHttpBaseProtocolFilter_put_UseProxy( filter, FALSE );
+    ok( hr == S_OK, "put_UseProxy(FALSE) hr %#lx.\n", hr );
+    get_factory( RuntimeClass_Windows_Web_Http_HttpClient, &IID_IHttpClientFactory, (void **)&cfac );
+    IHttpClientFactory_Create( cfac, hf, &client );
+    IHttpClientFactory_Release( cfac );
+    IHttpFilter_Release( hf );
+    swprintf( url, ARRAY_SIZE(url), L"http://127.0.0.1:%d/useproxy-off", direct.port );
+    req = make_get_req( url );
+    hr = IHttpClient_SendRequestAsync( client, req, &op );
+    ok( hr == S_OK && wait_op( op, 10000 ) == Completed, "UseProxy=FALSE request failed.\n" );
+    resp = NULL;
+    hr = IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op, &resp );
+    code = 0;
+    if (SUCCEEDED(hr) && resp) { IHttpResponseMessage_get_StatusCode( resp, &code ); IHttpResponseMessage_Release( resp ); }
+    ok( hr == S_OK && code == HttpStatusCode_Ok, "UseProxy=FALSE: hr %#lx, status %d.\n", hr, code );
+    EnterCriticalSection( &direct.cs );
+    lstrcpynA( line, direct.last_line, sizeof(line) );
+    LeaveCriticalSection( &direct.cs );
+    ok( direct.hits == 1 && proxy.hits == 0, "UseProxy=FALSE: proxy=%ld direct=%ld.\n", proxy.hits, direct.hits );
+    ok( !!strstr( line, "GET /useproxy-off " ), "UseProxy=FALSE: got %s.\n", line );
+    IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
+    IHttpRequestMessage_Release( req );
+    IHttpClient_Release( client );
+    IHttpBaseProtocolFilter_Release( filter );
+
+    use_proxy_srv_stop( &proxy, tp );
+    use_proxy_srv_stop( &direct, td );
+
+    if (had_saved)
+    {
+        if (!RegCreateKeyExW( HKEY_CURRENT_USER, conn_key, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL ))
+        {
+            RegSetValueExW( key, val_name, 0, saved_type, saved, saved_len );
+            RegCloseKey( key );
+        }
+    }
+    else if (!RegOpenKeyExW( HKEY_CURRENT_USER, conn_key, 0, KEY_WRITE, &key ))
+    {
+        RegDeleteValueW( key, val_name );
+        RegCloseKey( key );
+    }
+    free( saved );
+}
+
 START_TEST(http)
 {
     WSADATA wsa;
@@ -3205,6 +3424,7 @@ START_TEST(http)
     test_store_default_headers_referer();
     test_ignorable_cert_errors_and_validation_event();
     test_tls_validation();
+    test_use_proxy();
     test_client_network();
 
     RoUninitialize();
