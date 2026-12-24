@@ -36,6 +36,8 @@ namespace Windows.Media
     typedef enum SystemMediaTransportControlsButton SystemMediaTransportControlsButton;
     typedef enum SystemMediaTransportControlsProperty SystemMediaTransportControlsProperty;
 
+    typedef struct MediaTimeRange MediaTimeRange;
+
     interface IAutoRepeatModeChangeRequestedEventArgs;
     interface IImageDisplayProperties;
     interface IMediaControl;
@@ -159,6 +161,13 @@ namespace Windows.Media
     enum SystemMediaTransportControlsProperty
     {
         SoundLevel = 0,
+    };
+
+    [contract(Windows.Foundation.UniversalApiContract, 4.0)]
+    struct MediaTimeRange
+    {
+        Windows.Foundation.TimeSpan Start;
+        Windows.Foundation.TimeSpan End;
     };
 
     [

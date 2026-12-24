@@ -25,6 +25,7 @@
 #define COBJMACROS
 #include "windef.h"
 #include "winbase.h"
+#include "winuser.h"
 #include "winstring.h"
 
 #include "activation.h"
@@ -32,14 +33,90 @@
 
 #define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_Foundation_Collections
+#define WIDL_using_Windows_Foundation_Numerics
 #include "windows.foundation.h"
+#define WIDL_using_Windows_Devices_Enumeration
+#define WIDL_using_Windows_Storage
+#define WIDL_using_Windows_Storage_Streams
 #define WIDL_using_Windows_Media
+#define WIDL_using_Windows_Media_Core
+#define WIDL_using_Windows_Media_MediaProperties
 #define WIDL_using_Windows_Media_Playback
 #include "windows.media.playback.h"
 #include "systemmediatransportcontrolsinterop.h"
 #include "weakreference.h"
 
 extern IActivationFactory *media_playback_list_factory;
+
+/* of the player, its session and its managers */
+enum media_event
+{
+    EVENT_MEDIA_OPENED,
+    EVENT_MEDIA_ENDED,
+    EVENT_MEDIA_FAILED,
+    EVENT_STATE_CHANGED,
+    EVENT_MARKER_REACHED,
+    EVENT_RATE_CHANGED,
+    EVENT_VOLUME_CHANGED,
+    EVENT_MUTED_CHANGED,
+    EVENT_SOURCE_CHANGED,
+    EVENT_SEEK_COMPLETED,
+    EVENT_BUFFERING_STARTED,
+    EVENT_BUFFERING_ENDED,
+    EVENT_BUFFERING_PROGRESS_CHANGED,
+    EVENT_DOWNLOAD_PROGRESS_CHANGED,
+    EVENT_DURATION_CHANGED,
+    EVENT_POSITION_CHANGED,
+    EVENT_VIDEO_SIZE_CHANGED,
+    EVENT_BUFFERED_RANGES_CHANGED,
+    EVENT_PLAYED_RANGES_CHANGED,
+    EVENT_SEEKABLE_RANGES_CHANGED,
+    EVENT_SUPPORTED_RATES_CHANGED,
+    EVENT_IS_ENABLED_CHANGED,
+    EVENT_PLAY_RECEIVED,
+    EVENT_PAUSE_RECEIVED,
+    EVENT_NEXT_RECEIVED,
+    EVENT_PREVIOUS_RECEIVED,
+    EVENT_FAST_FORWARD_RECEIVED,
+    EVENT_REWIND_RECEIVED,
+    EVENT_SHUFFLE_RECEIVED,
+    EVENT_AUTO_REPEAT_MODE_RECEIVED,
+    EVENT_POSITION_RECEIVED,
+    EVENT_RATE_RECEIVED,
+    EVENT_BREAKS_SEEKED_OVER,
+    EVENT_BREAK_STARTED,
+    EVENT_BREAK_ENDED,
+    EVENT_BREAK_SKIPPED,
+};
+
+/* all handlers are called alike, with the object and one more or none, so one type stands for all of them */
+struct event_handler
+{
+    enum media_event event;
+    INT64 token;
+    ITypedEventHandler_MediaPlayer_IInspectable *handler;
+};
+
+struct handler_list
+{
+    struct event_handler *handlers;
+    UINT32 count;
+};
+
+extern HRESULT handler_list_add( struct handler_list *list, enum media_event event, void *handler, EventRegistrationToken *token );
+extern HRESULT handler_list_remove( struct handler_list *list, enum media_event event, EventRegistrationToken token );
+extern void handler_list_raise( struct handler_list *list, enum media_event event, void *sender, IInspectable *args );
+extern void handler_list_clear( struct handler_list *list );
+
+/* what belongs to a player keeps a weak reference to it: MF_E_SHUTDOWN once it is gone */
+extern HRESULT get_weak_reference( IUnknown *object, IWeakReference **reference );
+extern HRESULT resolve_player( IWeakReference *reference, IMediaPlayer **player );
+extern BOOL media_player_is_closed( IMediaPlayer *player );
+
+extern HRESULT media_session_create( IMediaPlayer *player, IMediaPlaybackSession **out );
+extern void media_session_raise( IMediaPlaybackSession *session, enum media_event event, IInspectable *args );
+extern HRESULT media_command_manager_create( IMediaPlayer *player, IMediaPlaybackCommandManager **out );
+extern HRESULT media_break_manager_create( IMediaPlayer *player, IMediaBreakManager **out );
 
 extern HRESULT media_player_failed_args_create( MediaPlayerError error, HRESULT extended, IInspectable **out );
 extern HRESULT media_player_rate_changed_args_create( DOUBLE rate, IInspectable **out );

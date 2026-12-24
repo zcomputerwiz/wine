@@ -29,33 +29,11 @@ WINE_DEFAULT_DEBUG_CHANNEL(mediaplayer);
 
 /* The settings of a player and what it tells about them. It cannot play yet: every source fails to open. */
 
-enum player_event
-{
-    EVENT_MEDIA_OPENED,
-    EVENT_MEDIA_ENDED,
-    EVENT_MEDIA_FAILED,
-    EVENT_CURRENT_STATE_CHANGED,
-    EVENT_MARKER_REACHED,
-    EVENT_RATE_CHANGED,
-    EVENT_VOLUME_CHANGED,
-    EVENT_SEEK_COMPLETED,
-    EVENT_BUFFERING_STARTED,
-    EVENT_BUFFERING_ENDED,
-};
-
-/* all the handlers are called alike: the player and one object, or none */
-struct event_handler
-{
-    enum player_event event;
-    INT64 token;
-    ITypedEventHandler_MediaPlayer_IInspectable *handler;
-};
-
 /* an event that a thread of the pool has to raise; the state is the new one from then on */
 struct change
 {
     struct list entry;
-    enum player_event event;
+    enum media_event event;
     MediaPlayerState state;
     IInspectable *args;
     BOOL of_source; /* about opening the source, so nobody wants it any more when there is another one */
@@ -65,6 +43,9 @@ struct media_player
 {
     IMediaPlayer IMediaPlayer_iface;
     IMediaPlayer2 IMediaPlayer2_iface;
+    IMediaPlayer3 IMediaPlayer3_iface;
+    IMediaPlayerSource IMediaPlayerSource_iface;
+    IMediaPlayerSource2 IMediaPlayerSource2_iface;
     IClosable IClosable_iface;
     struct weak_reference_source weak_reference_source;
 
@@ -73,6 +54,7 @@ struct media_player
     HWND window;
     BOOL closed;
 
+    IMediaPlaybackSource *source; /* only if it was set as one */
     BOOL source_failed;          /* the player has a source, and could not open it */
     BOOL play_called;            /* only then there is something to pause */
     boolean auto_play, looping, muted;
@@ -80,12 +62,21 @@ struct media_player
     TimeSpan position;
     MediaPlayerAudioCategory category;
     MediaPlayerAudioDeviceType device_type;
+    DOUBLE balance;
+    boolean real_time;
+    StereoscopicVideoRenderMode render_mode;
+    TimeSpan timeline_offset;
+    IDeviceInformation *device;
+    IInspectable *timeline, *protection;
     MediaPlayerState state;      /* what the program sees */
     MediaPlayerState next_state; /* the one after all changes in the list */
 
-    struct event_handler *handlers;
-    UINT32 handler_count;
-    INT64 next_token;
+    /* made when they are asked for */
+    IMediaPlaybackSession *session;
+    IMediaPlaybackCommandManager *commands;
+    IMediaBreakManager *breaks;
+
+    struct handler_list handlers;
     struct list changes;
     BOOL delivering;
 };
@@ -111,7 +102,7 @@ static struct change *next_change( struct media_player *impl )
     {
         list_remove( entry );
         change = LIST_ENTRY( entry, struct change, entry );
-        if (change->event == EVENT_CURRENT_STATE_CHANGED) impl->state = change->state;
+        if (change->event == EVENT_STATE_CHANGED) impl->state = change->state;
     }
     else impl->delivering = FALSE;
     LeaveCriticalSection( &impl->cs );
@@ -126,26 +117,17 @@ static void CALLBACK deliver_changes( TP_CALLBACK_INSTANCE *instance, void *cont
 
     while ((change = next_change( impl )))
     {
-        ITypedEventHandler_MediaPlayer_IInspectable **handlers = NULL;
-        UINT32 i, count = 0;
+        IMediaPlaybackSession *session;
+        BOOL closed;
 
         EnterCriticalSection( &impl->cs );
-        if (!impl->closed && impl->handler_count && (handlers = malloc( impl->handler_count * sizeof(*handlers) )))
-        {
-            for (i = 0; i < impl->handler_count; i++)
-            {
-                if (impl->handlers[i].event != change->event) continue;
-                ITypedEventHandler_MediaPlayer_IInspectable_AddRef( (handlers[count++] = impl->handlers[i].handler) );
-            }
-        }
+        closed = impl->closed;
+        if ((session = impl->session)) IMediaPlaybackSession_AddRef( session );
         LeaveCriticalSection( &impl->cs );
 
-        for (i = 0; i < count; i++)
-        {
-            ITypedEventHandler_MediaPlayer_IInspectable_Invoke( handlers[i], &impl->IMediaPlayer_iface, change->args );
-            ITypedEventHandler_MediaPlayer_IInspectable_Release( handlers[i] );
-        }
-        free( handlers );
+        if (!closed) handler_list_raise( &impl->handlers, change->event, &impl->IMediaPlayer_iface, change->args );
+        if (!closed && session) media_session_raise( session, change->event, change->args );
+        if (session) IMediaPlaybackSession_Release( session );
         free_change( change );
     }
 
@@ -154,7 +136,7 @@ static void CALLBACK deliver_changes( TP_CALLBACK_INSTANCE *instance, void *cont
 }
 
 /* in the critical section; takes the reference to args */
-static void queue_change( struct media_player *impl, enum player_event event, MediaPlayerState state, IInspectable *args, BOOL of_source )
+static void queue_change( struct media_player *impl, enum media_event event, MediaPlayerState state, IInspectable *args, BOOL of_source )
 {
     struct change *change;
 
@@ -187,7 +169,7 @@ static void drop_source_changes( struct media_player *impl )
             list_remove( &change->entry );
             free_change( change );
         }
-        else if (change->event == EVENT_CURRENT_STATE_CHANGED) impl->next_state = change->state;
+        else if (change->event == EVENT_STATE_CHANGED) impl->next_state = change->state;
     }
 }
 
@@ -195,7 +177,7 @@ static void queue_state( struct media_player *impl, MediaPlayerState state, BOOL
 {
     if (impl->next_state == state) return;
     impl->next_state = state;
-    queue_change( impl, EVENT_CURRENT_STATE_CHANGED, state, NULL, of_source );
+    queue_change( impl, EVENT_STATE_CHANGED, state, NULL, of_source );
 }
 
 static void queue_failed( struct media_player *impl, MediaPlayerError error, HRESULT extended, BOOL of_source )
@@ -214,49 +196,6 @@ static void set_rate( struct media_player *impl, DOUBLE rate )
     impl->rate = rate;
     if (SUCCEEDED(media_player_rate_changed_args_create( rate, &args )))
         queue_change( impl, EVENT_RATE_CHANGED, 0, args, FALSE );
-}
-
-static HRESULT add_handler( struct media_player *impl, enum player_event event, void *handler, EventRegistrationToken *token )
-{
-    struct event_handler *handlers;
-    HRESULT hr = E_OUTOFMEMORY;
-
-    TRACE( "impl %p, event %u, handler %p, token %p.\n", impl, event, handler, token );
-
-    token->value = 0;
-    if (!handler) return E_INVALIDARG;
-    EnterCriticalSection( &impl->cs );
-    if ((handlers = realloc( impl->handlers, (impl->handler_count + 1) * sizeof(*handlers) )))
-    {
-        impl->handlers = handlers;
-        handlers += impl->handler_count++;
-        handlers->event = event;
-        handlers->token = token->value = ++impl->next_token;
-        ITypedEventHandler_MediaPlayer_IInspectable_AddRef( (handlers->handler = handler) );
-        hr = S_OK;
-    }
-    LeaveCriticalSection( &impl->cs );
-    return hr;
-}
-
-static HRESULT remove_handler( struct media_player *impl, enum player_event event, EventRegistrationToken token )
-{
-    ITypedEventHandler_MediaPlayer_IInspectable *handler = NULL;
-    UINT32 i;
-
-    TRACE( "impl %p, event %u, token %#I64x.\n", impl, event, token.value );
-
-    EnterCriticalSection( &impl->cs );
-    for (i = 0; i < impl->handler_count; i++)
-    {
-        if (impl->handlers[i].event != event || impl->handlers[i].token != token.value) continue;
-        handler = impl->handlers[i].handler;
-        memmove( &impl->handlers[i], &impl->handlers[i + 1], (--impl->handler_count - i) * sizeof(*impl->handlers) );
-        break;
-    }
-    LeaveCriticalSection( &impl->cs );
-    if (handler) ITypedEventHandler_MediaPlayer_IInspectable_Release( handler );
-    return S_OK;
 }
 
 /* a closed player has no values any more */
@@ -292,18 +231,107 @@ static HRESULT put_value( struct media_player *impl, void *member, const void *v
     return hr;
 }
 
+/* no error after Close(), only nothing */
+static HRESULT get_object( struct media_player *impl, IUnknown **member, IUnknown **value )
+{
+    EnterCriticalSection( &impl->cs );
+    if ((*value = *member)) IUnknown_AddRef( *value );
+    LeaveCriticalSection( &impl->cs );
+    return S_OK;
+}
+
+static HRESULT put_object( struct media_player *impl, IUnknown **member, IUnknown *value )
+{
+    IUnknown *old = value;
+    HRESULT hr = E_ABORT;
+
+    if (value) IUnknown_AddRef( value );
+    EnterCriticalSection( &impl->cs );
+    if (!impl->closed)
+    {
+        old = *member;
+        *member = value;
+        hr = S_OK;
+    }
+    LeaveCriticalSection( &impl->cs );
+    if (old) IUnknown_Release( old );
+    return hr;
+}
+
+/* object is what has to be opened or NULL, source what the program gets back as the source */
+static HRESULT set_source( struct media_player *impl, IUnknown *object, IMediaPlaybackSource *source )
+{
+    IMediaPlaybackSource *old = source;
+    IMediaPlaybackList *list = NULL;
+    HRESULT hr = S_OK;
+
+    if (source) IMediaPlaybackSource_AddRef( source );
+    if (object) IUnknown_QueryInterface( object, &IID_IMediaPlaybackList, (void **)&list );
+    EnterCriticalSection( &impl->cs );
+    if (impl->closed) hr = E_ABORT;
+    else
+    {
+        old = impl->source;
+        impl->source = source;
+        drop_source_changes( impl );
+        if (!object && impl->next_state == MediaPlayerState_Opening) queue_state( impl, MediaPlayerState_Closed, TRUE );
+        queue_change( impl, EVENT_SOURCE_CHANGED, 0, NULL, FALSE );
+        if (!object && impl->source_failed && impl->play_called) queue_change( impl, EVENT_POSITION_CHANGED, 0, NULL, FALSE );
+        if (impl->source_failed) impl->play_called = FALSE; /* that was for the one before */
+        set_rate( impl, 1.0 );
+        if ((impl->source_failed = !!object)) queue_state( impl, MediaPlayerState_Opening, TRUE );
+        if (list) FIXME( "playing is not implemented, the items of the list should fail to open.\n" );
+        else if (object)
+        {
+            FIXME( "playing is not implemented, the source fails to open.\n" );
+            queue_state( impl, MediaPlayerState_Closed, TRUE );
+            queue_failed( impl, MediaPlayerError_SourceNotSupported, MF_E_UNSUPPORTED_BYTESTREAM_TYPE, TRUE );
+        }
+    }
+    LeaveCriticalSection( &impl->cs );
+    if (list) IMediaPlaybackList_Release( list );
+    if (old) IMediaPlaybackSource_Release( old );
+    return hr;
+}
+
+BOOL media_player_is_closed( IMediaPlayer *player )
+{
+    struct media_player *impl = impl_from_IMediaPlayer( player );
+    BOOL closed;
+
+    EnterCriticalSection( &impl->cs );
+    closed = impl->closed;
+    LeaveCriticalSection( &impl->cs );
+    return closed;
+}
+
 static void media_player_close( struct media_player *impl )
 {
     ISystemMediaTransportControls *controls;
+    IInspectable *timeline, *protection;
+    IMediaPlaybackSource *source;
+    IDeviceInformation *device;
     HWND window;
 
     EnterCriticalSection( &impl->cs );
     impl->closed = TRUE;
     controls = impl->controls;
     window = impl->window;
+    source = impl->source;
+    device = impl->device;
+    timeline = impl->timeline;
+    protection = impl->protection;
     impl->controls = NULL;
     impl->window = NULL;
+    impl->source = NULL;
+    impl->device = NULL;
+    impl->timeline = impl->protection = NULL;
     LeaveCriticalSection( &impl->cs );
+
+    if (source) IMediaPlaybackSource_Release( source );
+    if (device) IDeviceInformation_Release( device );
+    if (timeline) IInspectable_Release( timeline );
+    if (protection) IInspectable_Release( protection );
 
     if (controls) ISystemMediaTransportControls_Release( controls );
     /* only the thread that made it can destroy it */
@@ -323,6 +351,12 @@ static HRESULT WINAPI media_player_QueryInterface( IMediaPlayer *iface, REFIID i
         *out = &impl->IMediaPlayer_iface;
     else if (IsEqualGUID( iid, &IID_IMediaPlayer2 ))
         *out = &impl->IMediaPlayer2_iface;
+    else if (IsEqualGUID( iid, &IID_IMediaPlayer3 ))
+        *out = &impl->IMediaPlayer3_iface;
+    else if (IsEqualGUID( iid, &IID_IMediaPlayerSource ))
+        *out = &impl->IMediaPlayerSource_iface;
+    else if (IsEqualGUID( iid, &IID_IMediaPlayerSource2 ))
+        *out = &impl->IMediaPlayerSource2_iface;
     else if (IsEqualGUID( iid, &IID_IClosable ))
         *out = &impl->IClosable_iface;
     else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
@@ -362,8 +396,10 @@ static ULONG WINAPI media_player_Release( IMediaPlayer *iface )
             list_remove( &change->entry );
             free_change( change );
         }
-        while (impl->handler_count) ITypedEventHandler_MediaPlayer_IInspectable_Release( impl->handlers[--impl->handler_count].handler );
-        free( impl->handlers );
+        handler_list_clear( &impl->handlers );
+        if (impl->session) IMediaPlaybackSession_Release( impl->session );
+        if (impl->commands) IMediaPlaybackCommandManager_Release( impl->commands );
+        if (impl->breaks) IMediaBreakManager_Release( impl->breaks );
         impl->cs.DebugInfo->Spare[0] = 0;
         DeleteCriticalSection( &impl->cs );
         free( impl );
@@ -498,6 +534,7 @@ static HRESULT WINAPI media_player_put_IsMuted( IMediaPlayer *iface, boolean val
     else if (impl->muted != !!value)
     {
         impl->muted = !!value;
+        queue_change( impl, EVENT_MUTED_CHANGED, 0, NULL, FALSE );
         queue_change( impl, EVENT_VOLUME_CHANGED, 0, NULL, FALSE );
     }
     LeaveCriticalSection( &impl->cs );
@@ -565,111 +602,111 @@ static HRESULT WINAPI media_player_get_PlaybackMediaMarkers( IMediaPlayer *iface
 static HRESULT WINAPI media_player_add_MediaOpened( IMediaPlayer *iface, ITypedEventHandler_MediaPlayer_IInspectable *value,
                                                     EventRegistrationToken *token )
 {
-    return add_handler( impl_from_IMediaPlayer( iface ), EVENT_MEDIA_OPENED, value, token );
+    return handler_list_add( &impl_from_IMediaPlayer( iface )->handlers, EVENT_MEDIA_OPENED, value, token );
 }
 
 static HRESULT WINAPI media_player_remove_MediaOpened( IMediaPlayer *iface, EventRegistrationToken token )
 {
-    return remove_handler( impl_from_IMediaPlayer( iface ), EVENT_MEDIA_OPENED, token );
+    return handler_list_remove( &impl_from_IMediaPlayer( iface )->handlers, EVENT_MEDIA_OPENED, token );
 }
 
 static HRESULT WINAPI media_player_add_MediaEnded( IMediaPlayer *iface, ITypedEventHandler_MediaPlayer_IInspectable *value,
                                                    EventRegistrationToken *token )
 {
-    return add_handler( impl_from_IMediaPlayer( iface ), EVENT_MEDIA_ENDED, value, token );
+    return handler_list_add( &impl_from_IMediaPlayer( iface )->handlers, EVENT_MEDIA_ENDED, value, token );
 }
 
 static HRESULT WINAPI media_player_remove_MediaEnded( IMediaPlayer *iface, EventRegistrationToken token )
 {
-    return remove_handler( impl_from_IMediaPlayer( iface ), EVENT_MEDIA_ENDED, token );
+    return handler_list_remove( &impl_from_IMediaPlayer( iface )->handlers, EVENT_MEDIA_ENDED, token );
 }
 
 static HRESULT WINAPI media_player_add_MediaFailed( IMediaPlayer *iface, ITypedEventHandler_MediaPlayer_MediaPlayerFailedEventArgs *value,
                                                     EventRegistrationToken *token )
 {
-    return add_handler( impl_from_IMediaPlayer( iface ), EVENT_MEDIA_FAILED, value, token );
+    return handler_list_add( &impl_from_IMediaPlayer( iface )->handlers, EVENT_MEDIA_FAILED, value, token );
 }
 
 static HRESULT WINAPI media_player_remove_MediaFailed( IMediaPlayer *iface, EventRegistrationToken token )
 {
-    return remove_handler( impl_from_IMediaPlayer( iface ), EVENT_MEDIA_FAILED, token );
+    return handler_list_remove( &impl_from_IMediaPlayer( iface )->handlers, EVENT_MEDIA_FAILED, token );
 }
 
 static HRESULT WINAPI media_player_add_CurrentStateChanged( IMediaPlayer *iface, ITypedEventHandler_MediaPlayer_IInspectable *value,
                                                             EventRegistrationToken *token )
 {
-    return add_handler( impl_from_IMediaPlayer( iface ), EVENT_CURRENT_STATE_CHANGED, value, token );
+    return handler_list_add( &impl_from_IMediaPlayer( iface )->handlers, EVENT_STATE_CHANGED, value, token );
 }
 
 static HRESULT WINAPI media_player_remove_CurrentStateChanged( IMediaPlayer *iface, EventRegistrationToken token )
 {
-    return remove_handler( impl_from_IMediaPlayer( iface ), EVENT_CURRENT_STATE_CHANGED, token );
+    return handler_list_remove( &impl_from_IMediaPlayer( iface )->handlers, EVENT_STATE_CHANGED, token );
 }
 
 static HRESULT WINAPI media_player_add_PlaybackMediaMarkerReached( IMediaPlayer *iface, ITypedEventHandler_MediaPlayer_PlaybackMediaMarkerReachedEventArgs *value,
                                                                    EventRegistrationToken *token )
 {
-    return add_handler( impl_from_IMediaPlayer( iface ), EVENT_MARKER_REACHED, value, token );
+    return handler_list_add( &impl_from_IMediaPlayer( iface )->handlers, EVENT_MARKER_REACHED, value, token );
 }
 
 static HRESULT WINAPI media_player_remove_PlaybackMediaMarkerReached( IMediaPlayer *iface, EventRegistrationToken token )
 {
-    return remove_handler( impl_from_IMediaPlayer( iface ), EVENT_MARKER_REACHED, token );
+    return handler_list_remove( &impl_from_IMediaPlayer( iface )->handlers, EVENT_MARKER_REACHED, token );
 }
 
 static HRESULT WINAPI media_player_add_MediaPlayerRateChanged( IMediaPlayer *iface, ITypedEventHandler_MediaPlayer_MediaPlayerRateChangedEventArgs *value,
                                                                EventRegistrationToken *token )
 {
-    return add_handler( impl_from_IMediaPlayer( iface ), EVENT_RATE_CHANGED, value, token );
+    return handler_list_add( &impl_from_IMediaPlayer( iface )->handlers, EVENT_RATE_CHANGED, value, token );
 }
 
 static HRESULT WINAPI media_player_remove_MediaPlayerRateChanged( IMediaPlayer *iface, EventRegistrationToken token )
 {
-    return remove_handler( impl_from_IMediaPlayer( iface ), EVENT_RATE_CHANGED, token );
+    return handler_list_remove( &impl_from_IMediaPlayer( iface )->handlers, EVENT_RATE_CHANGED, token );
 }
 
 static HRESULT WINAPI media_player_add_VolumeChanged( IMediaPlayer *iface, ITypedEventHandler_MediaPlayer_IInspectable *value,
                                                       EventRegistrationToken *token )
 {
-    return add_handler( impl_from_IMediaPlayer( iface ), EVENT_VOLUME_CHANGED, value, token );
+    return handler_list_add( &impl_from_IMediaPlayer( iface )->handlers, EVENT_VOLUME_CHANGED, value, token );
 }
 
 static HRESULT WINAPI media_player_remove_VolumeChanged( IMediaPlayer *iface, EventRegistrationToken token )
 {
-    return remove_handler( impl_from_IMediaPlayer( iface ), EVENT_VOLUME_CHANGED, token );
+    return handler_list_remove( &impl_from_IMediaPlayer( iface )->handlers, EVENT_VOLUME_CHANGED, token );
 }
 
 static HRESULT WINAPI media_player_add_SeekCompleted( IMediaPlayer *iface, ITypedEventHandler_MediaPlayer_IInspectable *value,
                                                       EventRegistrationToken *token )
 {
-    return add_handler( impl_from_IMediaPlayer( iface ), EVENT_SEEK_COMPLETED, value, token );
+    return handler_list_add( &impl_from_IMediaPlayer( iface )->handlers, EVENT_SEEK_COMPLETED, value, token );
 }
 
 static HRESULT WINAPI media_player_remove_SeekCompleted( IMediaPlayer *iface, EventRegistrationToken token )
 {
-    return remove_handler( impl_from_IMediaPlayer( iface ), EVENT_SEEK_COMPLETED, token );
+    return handler_list_remove( &impl_from_IMediaPlayer( iface )->handlers, EVENT_SEEK_COMPLETED, token );
 }
 
 static HRESULT WINAPI media_player_add_BufferingStarted( IMediaPlayer *iface, ITypedEventHandler_MediaPlayer_IInspectable *value,
                                                          EventRegistrationToken *token )
 {
-    return add_handler( impl_from_IMediaPlayer( iface ), EVENT_BUFFERING_STARTED, value, token );
+    return handler_list_add( &impl_from_IMediaPlayer( iface )->handlers, EVENT_BUFFERING_STARTED, value, token );
 }
 
 static HRESULT WINAPI media_player_remove_BufferingStarted( IMediaPlayer *iface, EventRegistrationToken token )
 {
-    return remove_handler( impl_from_IMediaPlayer( iface ), EVENT_BUFFERING_STARTED, token );
+    return handler_list_remove( &impl_from_IMediaPlayer( iface )->handlers, EVENT_BUFFERING_STARTED, token );
 }
 
 static HRESULT WINAPI media_player_add_BufferingEnded( IMediaPlayer *iface, ITypedEventHandler_MediaPlayer_IInspectable *value,
                                                        EventRegistrationToken *token )
 {
-    return add_handler( impl_from_IMediaPlayer( iface ), EVENT_BUFFERING_ENDED, value, token );
+    return handler_list_add( &impl_from_IMediaPlayer( iface )->handlers, EVENT_BUFFERING_ENDED, value, token );
 }
 
 static HRESULT WINAPI media_player_remove_BufferingEnded( IMediaPlayer *iface, EventRegistrationToken token )
 {
-    return remove_handler( impl_from_IMediaPlayer( iface ), EVENT_BUFFERING_ENDED, token );
+    return handler_list_remove( &impl_from_IMediaPlayer( iface )->handlers, EVENT_BUFFERING_ENDED, token );
 }
 
 static HRESULT WINAPI media_player_Play( IMediaPlayer *iface )
@@ -701,7 +738,11 @@ static HRESULT WINAPI media_player_Pause( IMediaPlayer *iface )
     if (impl->closed) hr = E_ABORT;
     else
     {
-        if (impl->play_called) queue_state( impl, MediaPlayerState_Paused, FALSE );
+        if (impl->play_called && impl->next_state != MediaPlayerState_Paused)
+        {
+            queue_change( impl, EVENT_POSITION_CHANGED, 0, NULL, FALSE );
+            queue_state( impl, MediaPlayerState_Paused, FALSE );
+        }
         impl->play_called = FALSE;
         if (!impl->source_failed) set_rate( impl, 1.0 );
     }
@@ -711,29 +752,8 @@ static HRESULT WINAPI media_player_Pause( IMediaPlayer *iface )
 
 static HRESULT WINAPI media_player_SetUriSource( IMediaPlayer *iface, IUriRuntimeClass *value )
 {
-    struct media_player *impl = impl_from_IMediaPlayer( iface );
-    HRESULT hr = S_OK;
-
     TRACE( "iface %p, value %p.\n", iface, value );
-
-    EnterCriticalSection( &impl->cs );
-    if (impl->closed) hr = E_ABORT;
-    else
-    {
-        if (impl->source_failed) impl->play_called = FALSE; /* that was for the one before */
-        drop_source_changes( impl );
-        set_rate( impl, 1.0 );
-        if ((impl->source_failed = !!value))
-        {
-            FIXME( "playing is not implemented, the source fails to open.\n" );
-            queue_state( impl, MediaPlayerState_Opening, TRUE );
-            queue_state( impl, MediaPlayerState_Closed, TRUE );
-            queue_failed( impl, MediaPlayerError_SourceNotSupported, MF_E_UNSUPPORTED_BYTESTREAM_TYPE, TRUE );
-        }
-        else if (impl->next_state == MediaPlayerState_Opening) queue_state( impl, MediaPlayerState_Closed, TRUE );
-    }
-    LeaveCriticalSection( &impl->cs );
-    return hr;
+    return set_source( impl_from_IMediaPlayer( iface ), (IUnknown *)value, NULL );
 }
 
 static const struct IMediaPlayerVtbl media_player_vtbl =
@@ -860,6 +880,316 @@ static const struct IMediaPlayer2Vtbl media_player2_vtbl =
     media_player2_put_AudioCategory,
     media_player2_get_AudioDeviceType,
     media_player2_put_AudioDeviceType,
+};
+
+DEFINE_IINSPECTABLE( media_player3, IMediaPlayer3, struct media_player, IMediaPlayer_iface )
+
+static HRESULT WINAPI media_player3_add_IsMutedChanged( IMediaPlayer3 *iface,
+                                                        ITypedEventHandler_MediaPlayer_IInspectable *value, EventRegistrationToken *token )
+{
+    TRACE( "iface %p, value %p, token %p.\n", iface, value, token );
+    return handler_list_add( &impl_from_IMediaPlayer3( iface )->handlers, EVENT_MUTED_CHANGED, value, token );
+}
+
+static HRESULT WINAPI media_player3_remove_IsMutedChanged( IMediaPlayer3 *iface, EventRegistrationToken token )
+{
+    TRACE( "iface %p, token %#I64x.\n", iface, token.value );
+    return handler_list_remove( &impl_from_IMediaPlayer3( iface )->handlers, EVENT_MUTED_CHANGED, token );
+}
+
+static HRESULT WINAPI media_player3_add_SourceChanged( IMediaPlayer3 *iface,
+                                                       ITypedEventHandler_MediaPlayer_IInspectable *value, EventRegistrationToken *token )
+{
+    TRACE( "iface %p, value %p, token %p.\n", iface, value, token );
+    return handler_list_add( &impl_from_IMediaPlayer3( iface )->handlers, EVENT_SOURCE_CHANGED, value, token );
+}
+
+static HRESULT WINAPI media_player3_remove_SourceChanged( IMediaPlayer3 *iface, EventRegistrationToken token )
+{
+    TRACE( "iface %p, token %#I64x.\n", iface, token.value );
+    return handler_list_remove( &impl_from_IMediaPlayer3( iface )->handlers, EVENT_SOURCE_CHANGED, token );
+}
+
+static HRESULT WINAPI media_player3_get_AudioBalance( IMediaPlayer3 *iface, DOUBLE *value )
+{
+    struct media_player *impl = impl_from_IMediaPlayer3( iface );
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return get_value( impl, value, &impl->balance, sizeof(*value) );
+}
+
+static HRESULT WINAPI media_player3_put_AudioBalance( IMediaPlayer3 *iface, DOUBLE value )
+{
+    struct media_player *impl = impl_from_IMediaPlayer3( iface );
+
+    TRACE( "iface %p, value %f.\n", iface, value );
+    if (!(value >= -1.0 && value <= 1.0)) return media_player_is_closed( &impl->IMediaPlayer_iface ) ? E_ABORT : 0x80700001;
+    return put_value( impl, &impl->balance, &value, sizeof(value) );
+}
+
+static HRESULT WINAPI media_player3_get_RealTimePlayback( IMediaPlayer3 *iface, boolean *value )
+{
+    struct media_player *impl = impl_from_IMediaPlayer3( iface );
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return get_value( impl, value, &impl->real_time, sizeof(*value) );
+}
+
+static HRESULT WINAPI media_player3_put_RealTimePlayback( IMediaPlayer3 *iface, boolean value )
+{
+    struct media_player *impl = impl_from_IMediaPlayer3( iface );
+
+    TRACE( "iface %p, value %d.\n", iface, value );
+    return put_value( impl, &impl->real_time, &value, sizeof(value) );
+}
+
+static HRESULT WINAPI media_player3_get_StereoscopicVideoRenderMode( IMediaPlayer3 *iface, StereoscopicVideoRenderMode *value )
+{
+    struct media_player *impl = impl_from_IMediaPlayer3( iface );
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return get_value( impl, value, &impl->render_mode, sizeof(*value) );
+}
+
+static HRESULT WINAPI media_player3_put_StereoscopicVideoRenderMode( IMediaPlayer3 *iface, StereoscopicVideoRenderMode value )
+{
+    struct media_player *impl = impl_from_IMediaPlayer3( iface );
+
+    TRACE( "iface %p, value %d.\n", iface, value );
+    return put_value( impl, &impl->render_mode, &value, sizeof(value) );
+}
+
+static HRESULT WINAPI media_player3_get_BreakManager( IMediaPlayer3 *iface, IMediaBreakManager **value )
+{
+    struct media_player *impl = impl_from_IMediaPlayer3( iface );
+    HRESULT hr = S_OK;
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+    *value = NULL;
+    EnterCriticalSection( &impl->cs );
+    if (!impl->breaks) hr = media_break_manager_create( &impl->IMediaPlayer_iface, &impl->breaks );
+    if (impl->breaks) IMediaBreakManager_AddRef( (*value = impl->breaks) );
+    LeaveCriticalSection( &impl->cs );
+    return hr;
+}
+
+static HRESULT WINAPI media_player3_get_CommandManager( IMediaPlayer3 *iface, IMediaPlaybackCommandManager **value )
+{
+    struct media_player *impl = impl_from_IMediaPlayer3( iface );
+    HRESULT hr = S_OK;
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+    *value = NULL;
+    EnterCriticalSection( &impl->cs );
+    if (!impl->commands) hr = media_command_manager_create( &impl->IMediaPlayer_iface, &impl->commands );
+    if (impl->commands) IMediaPlaybackCommandManager_AddRef( (*value = impl->commands) );
+    LeaveCriticalSection( &impl->cs );
+    return hr;
+}
+
+static HRESULT WINAPI media_player3_get_AudioDevice( IMediaPlayer3 *iface, IDeviceInformation **value )
+{
+    struct media_player *impl = impl_from_IMediaPlayer3( iface );
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return get_object( impl, (IUnknown **)&impl->device, (IUnknown **)value );
+}
+
+static HRESULT WINAPI media_player3_put_AudioDevice( IMediaPlayer3 *iface, IDeviceInformation *value )
+{
+    struct media_player *impl = impl_from_IMediaPlayer3( iface );
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return put_object( impl, (IUnknown **)&impl->device, (IUnknown *)value );
+}
+
+static HRESULT WINAPI media_player3_get_TimelineController( IMediaPlayer3 *iface, IInspectable **value )
+{
+    struct media_player *impl = impl_from_IMediaPlayer3( iface );
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return get_object( impl, (IUnknown **)&impl->timeline, (IUnknown **)value );
+}
+
+static HRESULT WINAPI media_player3_put_TimelineController( IMediaPlayer3 *iface, IInspectable *value )
+{
+    struct media_player *impl = impl_from_IMediaPlayer3( iface );
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return put_object( impl, (IUnknown **)&impl->timeline, (IUnknown *)value );
+}
+
+static HRESULT WINAPI media_player3_get_TimelineControllerPositionOffset( IMediaPlayer3 *iface, TimeSpan *value )
+{
+    struct media_player *impl = impl_from_IMediaPlayer3( iface );
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return get_value( impl, value, &impl->timeline_offset, sizeof(*value) );
+}
+
+static HRESULT WINAPI media_player3_put_TimelineControllerPositionOffset( IMediaPlayer3 *iface, TimeSpan value )
+{
+    struct media_player *impl = impl_from_IMediaPlayer3( iface );
+
+    TRACE( "iface %p, value %I64d.\n", iface, value.Duration );
+    return put_value( impl, &impl->timeline_offset, &value, sizeof(value) );
+}
+
+static HRESULT WINAPI media_player3_get_PlaybackSession( IMediaPlayer3 *iface, IMediaPlaybackSession **value )
+{
+    struct media_player *impl = impl_from_IMediaPlayer3( iface );
+    HRESULT hr = S_OK;
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+    *value = NULL;
+    EnterCriticalSection( &impl->cs );
+    if (impl->closed) hr = E_ABORT;
+    else if (!impl->session) hr = media_session_create( &impl->IMediaPlayer_iface, &impl->session );
+    if (SUCCEEDED(hr)) IMediaPlaybackSession_AddRef( (*value = impl->session) );
+    LeaveCriticalSection( &impl->cs );
+    return hr;
+}
+
+static HRESULT WINAPI media_player3_StepForwardOneFrame( IMediaPlayer3 *iface )
+{
+    struct media_player *impl = impl_from_IMediaPlayer3( iface );
+
+    TRACE( "iface %p.\n", iface );
+    return media_player_is_closed( &impl->IMediaPlayer_iface ) ? E_ABORT : E_FAIL; /* there is no frame */
+}
+
+static HRESULT WINAPI media_player3_StepBackwardOneFrame( IMediaPlayer3 *iface )
+{
+    struct media_player *impl = impl_from_IMediaPlayer3( iface );
+
+    TRACE( "iface %p.\n", iface );
+    return media_player_is_closed( &impl->IMediaPlayer_iface ) ? E_ABORT : E_FAIL;
+}
+
+static HRESULT WINAPI media_player3_GetAsCastingSource( IMediaPlayer3 *iface, IInspectable **value )
+{
+    FIXME( "iface %p, value %p stub!\n", iface, value );
+    *value = NULL;
+    return E_NOTIMPL;
+}
+
+static const IMediaPlayer3Vtbl media_player3_vtbl =
+{
+    media_player3_QueryInterface,
+    media_player3_AddRef,
+    media_player3_Release,
+    media_player3_GetIids,
+    media_player3_GetRuntimeClassName,
+    media_player3_GetTrustLevel,
+    media_player3_add_IsMutedChanged,
+    media_player3_remove_IsMutedChanged,
+    media_player3_add_SourceChanged,
+    media_player3_remove_SourceChanged,
+    media_player3_get_AudioBalance,
+    media_player3_put_AudioBalance,
+    media_player3_get_RealTimePlayback,
+    media_player3_put_RealTimePlayback,
+    media_player3_get_StereoscopicVideoRenderMode,
+    media_player3_put_StereoscopicVideoRenderMode,
+    media_player3_get_BreakManager,
+    media_player3_get_CommandManager,
+    media_player3_get_AudioDevice,
+    media_player3_put_AudioDevice,
+    media_player3_get_TimelineController,
+    media_player3_put_TimelineController,
+    media_player3_get_TimelineControllerPositionOffset,
+    media_player3_put_TimelineControllerPositionOffset,
+    media_player3_get_PlaybackSession,
+    media_player3_StepForwardOneFrame,
+    media_player3_StepBackwardOneFrame,
+    media_player3_GetAsCastingSource,
+};
+
+DEFINE_IINSPECTABLE( player_source, IMediaPlayerSource, struct media_player, IMediaPlayer_iface )
+
+static HRESULT WINAPI player_source_get_ProtectionManager( IMediaPlayerSource *iface, IInspectable **value )
+{
+    struct media_player *impl = impl_from_IMediaPlayerSource( iface );
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return get_object( impl, (IUnknown **)&impl->protection, (IUnknown **)value );
+}
+
+static HRESULT WINAPI player_source_put_ProtectionManager( IMediaPlayerSource *iface, IInspectable *value )
+{
+    struct media_player *impl = impl_from_IMediaPlayerSource( iface );
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return put_object( impl, (IUnknown **)&impl->protection, (IUnknown *)value );
+}
+
+static HRESULT WINAPI player_source_SetFileSource( IMediaPlayerSource *iface, IStorageFile *file )
+{
+    struct media_player *impl = impl_from_IMediaPlayerSource( iface );
+
+    TRACE( "iface %p, file %p.\n", iface, file );
+    return set_source( impl, (IUnknown *)file, NULL );
+}
+
+static HRESULT WINAPI player_source_SetStreamSource( IMediaPlayerSource *iface, IRandomAccessStream *stream )
+{
+    struct media_player *impl = impl_from_IMediaPlayerSource( iface );
+
+    TRACE( "iface %p, stream %p.\n", iface, stream );
+    return set_source( impl, (IUnknown *)stream, NULL );
+}
+
+static HRESULT WINAPI player_source_SetMediaSource( IMediaPlayerSource *iface, IMediaSource *source )
+{
+    struct media_player *impl = impl_from_IMediaPlayerSource( iface );
+
+    TRACE( "iface %p, source %p.\n", iface, source );
+    return set_source( impl, (IUnknown *)source, NULL );
+}
+
+static const IMediaPlayerSourceVtbl player_source_vtbl =
+{
+    player_source_QueryInterface,
+    player_source_AddRef,
+    player_source_Release,
+    player_source_GetIids,
+    player_source_GetRuntimeClassName,
+    player_source_GetTrustLevel,
+    player_source_get_ProtectionManager,
+    player_source_put_ProtectionManager,
+    player_source_SetFileSource,
+    player_source_SetStreamSource,
+    player_source_SetMediaSource,
+};
+
+DEFINE_IINSPECTABLE( player_source2, IMediaPlayerSource2, struct media_player, IMediaPlayer_iface )
+
+static HRESULT WINAPI player_source2_get_Source( IMediaPlayerSource2 *iface, IMediaPlaybackSource **value )
+{
+    struct media_player *impl = impl_from_IMediaPlayerSource2( iface );
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return get_object( impl, (IUnknown **)&impl->source, (IUnknown **)value );
+}
+
+static HRESULT WINAPI player_source2_put_Source( IMediaPlayerSource2 *iface, IMediaPlaybackSource *value )
+{
+    struct media_player *impl = impl_from_IMediaPlayerSource2( iface );
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return set_source( impl, (IUnknown *)value, value );
+}
+
+static const IMediaPlayerSource2Vtbl player_source2_vtbl =
+{
+    player_source2_QueryInterface,
+    player_source2_AddRef,
+    player_source2_Release,
+    player_source2_GetIids,
+    player_source2_GetRuntimeClassName,
+    player_source2_GetTrustLevel,
+    player_source2_get_Source,
+    player_source2_put_Source,
 };
 
 DEFINE_IINSPECTABLE( closable, IClosable, struct media_player, IMediaPlayer_iface )
@@ -1000,6 +1330,9 @@ static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInsp
 
     impl->IMediaPlayer_iface.lpVtbl = &media_player_vtbl;
     impl->IMediaPlayer2_iface.lpVtbl = &media_player2_vtbl;
+    impl->IMediaPlayer3_iface.lpVtbl = &media_player3_vtbl;
+    impl->IMediaPlayerSource_iface.lpVtbl = &player_source_vtbl;
+    impl->IMediaPlayerSource2_iface.lpVtbl = &player_source2_vtbl;
     impl->IClosable_iface.lpVtbl = &closable_vtbl;
     if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source, (IUnknown *)&impl->IMediaPlayer_iface )))
     {
