@@ -30,13 +30,59 @@ static void test_GetStorageDependencyInformation(void)
     DWORD ret;
     HANDLE handle;
     STORAGE_DEPENDENCY_INFO *info;
-    ULONG size;
+    ULONG size, used, i;
+    static const ULONG min_size = 2 * sizeof(ULONG) + sizeof(STORAGE_DEPENDENCY_INFO_TYPE_2);
+    static const struct
+    {
+        BOOL valid_handle;
+        GET_STORAGE_DEPENDENCY_FLAG flags;
+        ULONG version;
+        ULONG size;
+        DWORD ret;
+    }
+    tests[] =
+    {
+        { TRUE,  GET_STORAGE_DEPENDENCY_FLAG_HOST_VOLUMES, 2, 1024, ERROR_VIRTDISK_NOT_VIRTUAL_DISK },
+        { TRUE,  GET_STORAGE_DEPENDENCY_FLAG_HOST_VOLUMES, 1, 1024, ERROR_VIRTDISK_NOT_VIRTUAL_DISK },
+        { TRUE,  GET_STORAGE_DEPENDENCY_FLAG_HOST_VOLUMES, 2, min_size, ERROR_VIRTDISK_NOT_VIRTUAL_DISK },
+        { TRUE,  GET_STORAGE_DEPENDENCY_FLAG_HOST_VOLUMES, 1, min_size - 1, ERROR_INVALID_PARAMETER },
+        { TRUE,  GET_STORAGE_DEPENDENCY_FLAG_HOST_VOLUMES, 2, min_size - 1, ERROR_INVALID_PARAMETER },
+        { TRUE,  GET_STORAGE_DEPENDENCY_FLAG_HOST_VOLUMES, 0, 1024, ERROR_INVALID_LEVEL },
+        { TRUE,  GET_STORAGE_DEPENDENCY_FLAG_HOST_VOLUMES, 3, 1024, ERROR_INVALID_LEVEL },
+        { TRUE,  GET_STORAGE_DEPENDENCY_FLAG_HOST_VOLUMES, 0, 8, ERROR_INVALID_PARAMETER },
+        { TRUE,  GET_STORAGE_DEPENDENCY_FLAG_DISK_HANDLE,  0, 1024, ERROR_INVALID_LEVEL },
+        { TRUE,  GET_STORAGE_DEPENDENCY_FLAG_DISK_HANDLE,  2, 1024, ERROR_INVALID_PARAMETER },
+        { TRUE,  GET_STORAGE_DEPENDENCY_FLAG_NONE,         2, 1024, ERROR_SUCCESS },
+        { TRUE,  GET_STORAGE_DEPENDENCY_FLAG_NONE,         1, min_size, ERROR_SUCCESS },
+        { FALSE, GET_STORAGE_DEPENDENCY_FLAG_NONE,         2, 1024, ERROR_INVALID_HANDLE },
+        { FALSE, GET_STORAGE_DEPENDENCY_FLAG_HOST_VOLUMES, 2, 1024, ERROR_INVALID_HANDLE },
+        { FALSE, GET_STORAGE_DEPENDENCY_FLAG_DISK_HANDLE,  2, 1024, ERROR_INVALID_PARAMETER },
+    };
 
     handle = CreateFileA("C:", 0, 0, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0);
     ok(handle != INVALID_HANDLE_VALUE, "Expected a handle\n");
 
-    size = sizeof(STORAGE_DEPENDENCY_INFO);
+    size = 1024;
     info = malloc(size);
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context("Test %lu", i);
+        memset(info, 0xcc, size);
+        info->Version = tests[i].version;
+        used = 0xdeadbeef;
+        ret = pGetStorageDependencyInformation(tests[i].valid_handle ? handle : INVALID_HANDLE_VALUE,
+                                               tests[i].flags, tests[i].size, info, &used);
+        ok(ret == tests[i].ret, "Expected %#lx, got %#lx\n", tests[i].ret, ret);
+        if (!ret)
+        {
+            ok(!info->NumberEntries, "Got %lu entries\n", info->NumberEntries);
+            ok(used == min_size, "Expected %lu, got %lu\n", min_size, used);
+        }
+        else
+            ok(used == 0xdeadbeef, "Got used %lu\n", used);
+        winetest_pop_context();
+    }
 
     ret = pGetStorageDependencyInformation(handle, GET_STORAGE_DEPENDENCY_FLAG_DISK_HANDLE, 0, info, 0);
     ok(ret == ERROR_INVALID_PARAMETER, "Expected ERROR_INVALID_PARAMETER, got %ld\n", ret);
