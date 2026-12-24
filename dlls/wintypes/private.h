@@ -48,7 +48,12 @@ struct map_iids
     const GUID *pair;
 };
 extern HRESULT single_threaded_map_create( const struct map_iids *iids, IInspectable *outer, IInspectable **out );
-extern HRESULT multi_threaded_map_create( const struct map_iids *iids, IInspectable *outer, IInspectable **out );
+/* sender: the outer object's interface that has the MapChanged event, its handlers kept by the map; no reference is taken */
+extern HRESULT multi_threaded_map_create( const struct map_iids *iids, IInspectable *outer,
+                                          IObservableMap_HSTRING_IInspectable *sender, IInspectable **out );
+extern HRESULT multi_threaded_map_add_handler( IInspectable *map, IMapChangedEventHandler_HSTRING_IInspectable *handler,
+                                               EventRegistrationToken *token );
+extern void multi_threaded_map_remove_handler( IInspectable *map, EventRegistrationToken token );
 
 extern IActivationFactory *data_reader_activation_factory;
 extern IActivationFactory *data_writer_activation_factory;
