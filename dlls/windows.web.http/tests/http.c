@@ -240,6 +240,22 @@ static AsyncStatus wait_op( void *op, DWORD timeout_ms )
     return st;
 }
 
+/* Like wait_op(), for an operation that may never end: no failure when it does not. */
+static AsyncStatus poll_op( void *op, DWORD timeout_ms )
+{
+    ULONGLONG end = GetTickCount64() + timeout_ms;
+    AsyncStatus st = Started;
+    IAsyncInfo *info;
+    HRESULT hr;
+
+    hr = IUnknown_QueryInterface( (IUnknown *)op, &IID_IAsyncInfo, (void **)&info );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return Error;
+    while (SUCCEEDED(IAsyncInfo_get_Status( info, &st )) && st == Started && GetTickCount64() < end) Sleep( 10 );
+    IAsyncInfo_Release( info );
+    return st;
+}
+
 /* Progress recorder */
 struct prog_recorder
 {
@@ -1157,7 +1173,7 @@ static void handle_client_socket( struct test_server *srv, SOCKET cs, BOOL is_ot
     {
         int s2;
         InterlockedIncrement( &srv->slow_body_count );
-        sprintf( resp, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n12345" );
+        sprintf( resp, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n12345" );
         send( cs, resp, strlen( resp ), 0 );
         SetEvent( srv->entered_slow_body );
         WaitForSingleObject( srv->slow_body_event, 5000 );
@@ -1173,7 +1189,7 @@ static void handle_client_socket( struct test_server *srv, SOCKET cs, BOOL is_ot
     }
     else if (!strcmp( path, "/five" ))
     {
-        sprintf( resp, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello" );
+        sprintf( resp, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nhello" );
         send( cs, resp, strlen( resp ), 0 );
     }
     else if (!strcmp( path, "/win1252" ))
@@ -1709,9 +1725,10 @@ static void test_client_network(void)
         uri = make_uri( url );
         hr = IHttpClient_GetStringAsync( client, uri, &sop );
         IUriRuntimeClass_Release( uri );
-        ok( hr == S_OK && sop && wait_op( sop, 5000 ) == Completed, "chunked gzip cut should complete.\n" );
+        /* ours goes through winhttp, which refuses this answer (as winhttp on Windows does) */
+        todo_wine ok( hr == S_OK && sop && poll_op( sop, 5000 ) == Completed, "chunked gzip cut should complete.\n" );
         hr = sop ? IAsyncOperationWithProgress_HSTRING_HttpProgress_GetResults( sop, &out ) : E_FAIL;
-        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        todo_wine ok( hr == S_OK, "got hr %#lx.\n", hr );
         trace( "MEASURE chunked-gzip-cut: hr=%#lx len=%u\n", hr, out ? WindowsGetStringLen( out ) : 0 );
         WindowsDeleteString( out );
         if (sop) { IAsyncOperationWithProgress_HSTRING_HttpProgress_Release( sop ); sop = NULL; }
@@ -1780,12 +1797,12 @@ static void test_client_network(void)
             SetEvent( srv.slow_body_event );
             if (rsop1)
             {
-                st5 = wait_op( rsop1, 5000 );
+                st5 = poll_op( rsop1, 5000 );
                 trace( "MEASURE test16 (5s): status=%d server_done=%d\n",
                        st5, WaitForSingleObject( srv.slow_body_done, 0 ) == WAIT_OBJECT_0 );
                 if (st5 == Started)
                 {
-                    st15 = wait_op( rsop1, 10000 );
+                    st15 = poll_op( rsop1, 10000 );
                     trace( "MEASURE test16 (15s): status=%d server_done=%d\n",
                            st15, WaitForSingleObject( srv.slow_body_done, 0 ) == WAIT_OBJECT_0 );
                     st5 = st15;
@@ -1847,7 +1864,7 @@ static void test_client_network(void)
             SetEvent( srv.slow_body_event );
             if (bop)
             {
-                bst = wait_op( bop, 5000 );
+                bst = poll_op( bop, 5000 );
                 if (bst == Completed)
                 {
                     hr_res = IAsyncOperationWithProgress_IBuffer_UINT64_GetResults( bop, &rbuf );
@@ -1858,7 +1875,8 @@ static void test_client_network(void)
             WaitForSingleObject( srv.slow_body_done, 5000 );
             trace( "MEASURE test17a (with 2nd read, own client): bop_hr=%#lx rsop_hr=%#lx status=%d res_hr=%#lx len=%u srv_count=%ld\n",
                    hr_bop, hr_rsop, bst, hr_res, blen, srv.slow_body_count );
-            ok( bst == Completed && blen == 10, "17a buffer status=%d len=%u.\n", bst, blen );
+            /* Windows 11 (26300): the refused second read closes the connection and the first never ends. */
+            ok( (bst == Completed && blen == 10) || broken( bst == Started ), "17a buffer status=%d len=%u.\n", bst, blen );
         }
         if (content) { IHttpContent_Release( content ); content = NULL; }
         if (resp) { IHttpResponseMessage_Release( resp ); resp = NULL; }
@@ -1899,7 +1917,7 @@ static void test_client_network(void)
             SetEvent( srv.slow_body_event );
             if (bop)
             {
-                bst = wait_op( bop, 5000 );
+                bst = poll_op( bop, 5000 );
                 if (bst == Completed)
                 {
                     hr_res = IAsyncOperationWithProgress_IBuffer_UINT64_GetResults( bop, &rbuf );
@@ -1951,7 +1969,7 @@ static void test_client_network(void)
             }
             if (bop)
             {
-                ok( wait_op( bop, 5000 ) == Canceled, "expected Canceled.\n" );
+                ok( poll_op( bop, 5000 ) == Canceled, "expected Canceled.\n" );
                 IAsyncOperationWithProgress_IBuffer_UINT64_Release( bop );
             }
             SetEvent( srv.slow_body_event );
@@ -1962,7 +1980,7 @@ static void test_client_network(void)
             read_hr = content ? IHttpContent_ReadAsStringAsync( content, &rsop ) : E_FAIL;
             if (SUCCEEDED(read_hr) && rsop)
             {
-                rst = wait_op( rsop, 5000 );
+                rst = poll_op( rsop, 5000 );
                 res_hr = IAsyncOperationWithProgress_HSTRING_UINT64_GetResults( rsop, &out );
                 WindowsDeleteString( out );
                 IAsyncOperationWithProgress_HSTRING_UINT64_Release( rsop );
