@@ -195,6 +195,74 @@ static void test_UserActivityChannel(void)
     IUserActivityChannelStatics_Release( statics );
 }
 
+static void test_SecondaryTile(void)
+{
+    static const WCHAR *class_name = L"Windows.UI.StartScreen.SecondaryTile";
+    IAsyncOperation_IVectorView_SecondaryTile *operation;
+    IVectorView_SecondaryTile *tiles;
+    IIterable_SecondaryTile *iterable;
+    IIterator_SecondaryTile *iterator;
+    ISecondaryTileStatics *statics;
+    UINT32 size, index, i;
+    boolean value;
+    HSTRING str;
+    HRESULT hr;
+
+    WindowsCreateString( class_name, wcslen( class_name ), &str );
+    hr = RoGetActivationFactory( str, &IID_ISecondaryTileStatics, (void **)&statics );
+    WindowsDeleteString( str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+
+    WindowsCreateString( L"wine", 4, &str );
+    value = 2;
+    hr = ISecondaryTileStatics_Exists( statics, str, &value );
+    /* a program without a package has no tiles to ask for */
+    ok( hr == S_OK || broken( FAILED(hr) ), "got hr %#lx.\n", hr );
+    if (FAILED(hr)) trace( "Exists: %#lx\n", hr );
+    else ok( !value, "got %u.\n", value );
+    WindowsDeleteString( str );
+
+    operation = NULL;
+    hr = ISecondaryTileStatics_FindAllAsync( statics, &operation );
+    ok( hr == S_OK || broken( FAILED(hr) ), "got hr %#lx.\n", hr );
+    if (FAILED(hr)) trace( "FindAllAsync: %#lx\n", hr );
+    else
+    {
+        tiles = NULL;
+        for (i = 0; i < 100; i++)
+        {
+            hr = IAsyncOperation_IVectorView_SecondaryTile_GetResults( operation, &tiles );
+            if (hr != E_ILLEGAL_METHOD_CALL) break;
+            Sleep( 50 );
+        }
+        ok( hr == S_OK || broken( FAILED(hr) ), "got hr %#lx.\n", hr );
+        if (FAILED(hr)) trace( "GetResults: %#lx\n", hr );
+        else
+        {
+            size = 1;
+            hr = IVectorView_SecondaryTile_get_Size( tiles, &size );
+            ok( hr == S_OK && !size, "got hr %#lx, size %u.\n", hr, size );
+            index = 1;
+            value = 2;
+            hr = IVectorView_SecondaryTile_IndexOf( tiles, NULL, &index, &value );
+            ok( hr == S_OK && !value && !index, "got hr %#lx, found %u, index %u.\n", hr, value, index );
+            hr = IVectorView_SecondaryTile_QueryInterface( tiles, &IID_IIterable_SecondaryTile, (void **)&iterable );
+            ok( hr == S_OK, "got hr %#lx.\n", hr );
+            hr = IIterable_SecondaryTile_First( iterable, &iterator );
+            ok( hr == S_OK, "got hr %#lx.\n", hr );
+            value = 2;
+            hr = IIterator_SecondaryTile_get_HasCurrent( iterator, &value );
+            ok( hr == S_OK && !value, "got hr %#lx, value %u.\n", hr, value );
+            IIterator_SecondaryTile_Release( iterator );
+            IIterable_SecondaryTile_Release( iterable );
+            IVectorView_SecondaryTile_Release( tiles );
+        }
+        IAsyncOperation_IVectorView_SecondaryTile_Release( operation );
+    }
+    ISecondaryTileStatics_Release( statics );
+}
+
 static void test_JumpList(void)
 {
     IVector_JumpListItem *items, *items2;
@@ -379,6 +447,7 @@ START_TEST(activities)
 
     test_UserActivityChannel();
     test_JumpList();
+    test_SecondaryTile();
     test_UserActivityRequestManagerInterop();
 
     RoUninitialize();

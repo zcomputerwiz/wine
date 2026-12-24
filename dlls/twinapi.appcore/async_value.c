@@ -30,7 +30,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
 
-enum async_kind { ASYNC_HSTRING, ASYNC_OBJECT, ASYNC_URI, ASYNC_USER_ACTIVITY, ASYNC_JUMP_LIST, ASYNC_USER_VECTOR_VIEW };
+enum async_kind { ASYNC_HSTRING, ASYNC_OBJECT, ASYNC_URI, ASYNC_USER_ACTIVITY, ASYNC_JUMP_LIST, ASYNC_USER_VECTOR_VIEW, ASYNC_SECONDARY_TILES };
 
 struct async_value
 {
@@ -60,6 +60,7 @@ static const GUID *async_iid( enum async_kind kind )
     case ASYNC_USER_ACTIVITY: return &IID_IAsyncOperation_UserActivity;
     case ASYNC_JUMP_LIST: return &IID_IAsyncOperation_JumpList;
     case ASYNC_USER_VECTOR_VIEW: return &IID_IAsyncOperation_IVectorView_User;
+    case ASYNC_SECONDARY_TILES: return &IID_IAsyncOperation_IVectorView_SecondaryTile;
     default: return &IID_IAsyncOperation_IInspectable;
     }
 }
@@ -131,6 +132,9 @@ static HRESULT WINAPI async_GetRuntimeClassName( IAsyncOperation_IInspectable *i
         return create_name( L"Windows.Foundation.IAsyncOperation`1<Windows.UI.StartScreen.JumpList>", name );
     case ASYNC_USER_VECTOR_VIEW:
         return create_name( L"Windows.Foundation.IAsyncOperation`1<Windows.Foundation.Collections.IVectorView`1<Windows.System.User>>", name );
+    case ASYNC_SECONDARY_TILES:
+        return create_name( L"Windows.Foundation.IAsyncOperation`1<Windows.Foundation.Collections.IVectorView`1<Windows.UI.StartScreen.SecondaryTile>>",
+                            name );
     default:
         return create_name( L"Windows.Foundation.IAsyncOperation`1<Object>", name );
     }
@@ -306,4 +310,9 @@ HRESULT async_jump_list_completed( IJumpList *value, HRESULT hr, IAsyncOperation
 HRESULT async_user_vector_view_completed( IVectorView_User *value, HRESULT hr, IAsyncOperation_IVectorView_User **out )
 {
     return async_create( ASYNC_USER_VECTOR_VIEW, NULL, (IUnknown *)value, hr, (void **)out );
+}
+
+HRESULT async_secondary_tiles_completed( IVectorView_SecondaryTile *value, HRESULT hr, IAsyncOperation_IVectorView_SecondaryTile **out )
+{
+    return async_create( ASYNC_SECONDARY_TILES, NULL, (IUnknown *)value, hr, (void **)out );
 }

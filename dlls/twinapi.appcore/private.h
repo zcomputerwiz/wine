@@ -141,6 +141,7 @@ extern IActivationFactory *user_activity_channel_factory;
 extern IActivationFactory *user_activity_content_info_factory;
 extern IActivationFactory *jump_list_factory;
 extern IActivationFactory *jump_list_item_factory;
+extern IActivationFactory *secondary_tile_factory;
 extern IActivationFactory *display_request_factory;
 extern IActivationFactory *http_client_factory;
 extern IActivationFactory *http_filter_factory;
@@ -284,6 +285,7 @@ HRESULT async_uri_completed( IUriRuntimeClass *value, HRESULT hr, IAsyncOperatio
 HRESULT async_user_activity_completed( IUserActivity *value, HRESULT hr, IAsyncOperation_UserActivity **out );
 HRESULT async_jump_list_completed( IJumpList *value, HRESULT hr, IAsyncOperation_JumpList **out );
 HRESULT async_user_vector_view_completed( IVectorView_User *value, HRESULT hr, IAsyncOperation_IVectorView_User **out );
+HRESULT async_secondary_tiles_completed( IVectorView_SecondaryTile *value, HRESULT hr, IAsyncOperation_IVectorView_SecondaryTile **out );
 
 /* hstring_vector.c: a vector of strings (IVector<HSTRING>) or a read-only view of one (IVectorView<HSTRING>) */
 HRESULT hstring_vector_create( BOOL mutable, const HSTRING *items, UINT32 count, void **out );
