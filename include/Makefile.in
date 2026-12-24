@@ -1128,6 +1128,7 @@ SOURCES = \
 	windows.ui.composition.interop.idl \
 	windows.ui.core.corewindow.interop.idl \
 	windows.ui.core.idl \
+	windows.ui.core.preview.idl \
 	windows.ui.idl \
 	windows.ui.shell.idl \
 	windows.ui.startscreen.idl \
