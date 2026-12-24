@@ -533,30 +533,31 @@ DWORD scmdatabase_add_service(struct scmdatabase *db, struct service_entry *serv
 
 /* Delete a service's key and all below it. A registry link there is deleted itself: RegDeleteTreeW deletes what it leads
  * to, as on Windows, and this program is SYSTEM. */
-static BOOL delete_key_tree(HKEY parent, const WCHAR *name)
+static DWORD delete_key_tree(HKEY parent, const WCHAR *name)
 {
     WCHAR subkey[256];
-    DWORD index = 0, size;
-    BOOL ret;
+    DWORD index = 0, size, err;
     HKEY key;
 
-    if (RegOpenKeyExW(parent, name, REG_OPTION_OPEN_LINK, KEY_ENUMERATE_SUB_KEYS | DELETE, &key)) return FALSE;
+    if ((err = RegOpenKeyExW(parent, name, REG_OPTION_OPEN_LINK, KEY_ENUMERATE_SUB_KEYS | DELETE, &key))) return err;
     for (;;)
     {
         size = ARRAY_SIZE(subkey);
         if (RegEnumKeyExW(key, index, subkey, &size, NULL, NULL, NULL, NULL)) break;
-        if (!delete_key_tree(key, subkey)) index++;  /* it stays, and so does this key */
+        if (delete_key_tree(key, subkey)) index++;  /* it stays, and so does this key */
     }
-    ret = !NtDeleteKey(key);
+    err = RtlNtStatusToDosError(NtDeleteKey(key));
     RegCloseKey(key);
-    return ret;
+    return err;
 }
 
 static void scmdatabase_remove_service(struct scmdatabase *db, struct service_entry *service)
 {
+    DWORD err;
+
     /* F1: a forwarding session's DeleteService went to session 0, which removes the key */
-    if (!forward_mode && !delete_key_tree(db->root_key, service->name))
-        WINE_ERR("%s: the key was not deleted completely\n", wine_dbgstr_w(service->name));
+    if (!forward_mode && (err = delete_key_tree(db->root_key, service->name)) && err != ERROR_FILE_NOT_FOUND)
+        WINE_ERR("%s: the key was not deleted completely, error %lu\n", wine_dbgstr_w(service->name), err);
     list_remove(&service->entry);
     service->entry.next = service->entry.prev = NULL;
 }

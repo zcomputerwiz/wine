@@ -1323,7 +1323,8 @@ static int key_user_hive( struct key *key, struct unicode_str *name )
 }
 
 /* As on Windows (measured), a link in a user's hive leads into that user's hives only, never to the machine's keys or
- * to another user's, whoever follows it: what a privileged program does below a user's key stays there. */
+ * to another user's, whoever follows it: what a privileged program does below a user's key stays there. This says
+ * where a name leads and is no access check, so it holds without enforced elevation too. */
 static int link_target_allowed( struct key *link, struct object *target )
 {
     struct unicode_str from, to;
@@ -4381,7 +4382,6 @@ DECL_HANDLER(set_registry_notification)
     }
 }
 
-/* rename a registry key */
 /* what Windows asks of a key that is renamed, and of every key below it (measured) */
 static int check_rename_tree( struct key *key )
 {
@@ -4402,6 +4402,7 @@ static int check_rename( struct key *key, struct key *parent )
     return check_object_access( NULL, &parent->obj, &access ) && check_rename_tree( key );
 }
 
+/* rename a registry key */
 DECL_HANDLER(rename_key)
 {
     struct unicode_str name = get_req_unicode_str();
