@@ -173,6 +173,56 @@ static void test_InternetGetProxyInfo(void)
     ok( ret, "got %lu\n", GetLastError() );
 }
 
+static void test_script_limits(void)
+{
+    static const struct { const char *body, *expect; } tests[] =
+    {
+        { "try { var o = new ActiveXObject('Scripting.FileSystemObject'); return 'PROXY created:1'; } "
+          "catch (e) { return 'PROXY refused:1'; }", "PROXY refused:1" },
+        { "try { var o = new ActiveXObject('WScript.Shell'); return 'PROXY created:1'; } "
+          "catch (e) { return 'PROXY refused:1'; }", "PROXY refused:1" },
+        { "return isPlainHostName(host) ? 'PROXY plain:1' : 'DIRECT';", "PROXY plain:1" },
+        { "return 1234567;", NULL },
+        { "return null;", NULL },
+        { "return {};", NULL },
+        { "var a = 1;", NULL },
+    };
+    char url[] = "http://localhost", host[] = "localhost", script[512], *proxy;
+    AUTO_PROXY_SCRIPT_BUFFER buf;
+    unsigned int i;
+    DWORD len;
+    BOOL ret;
+
+    SetLastError( 0xdeadbeef );
+    if (!pInternetGetProxyInfo( url, strlen(url), host, strlen(host), &proxy, &len ) && GetLastError() == 0xdeadbeef)
+    {
+        win_skip( "InternetGetProxyInfo() is not supported on Windows 11\n" );
+        return;
+    }
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context( "%u", i );
+        sprintf( script, "function FindProxyForURL(url, host) { %s }", tests[i].body );
+        buf.dwStructSize = sizeof(buf);
+        buf.lpszScriptBuffer = script;
+        buf.dwScriptBufferSize = strlen(script) + 1;
+        ret = pInternetInitializeAutoProxyDll( 0, NULL, NULL, NULL, &buf );
+        ok( ret, "got %lu\n", GetLastError() );
+
+        proxy = NULL;
+        len = 0;
+        ret = pInternetGetProxyInfo( url, strlen(url), host, strlen(host), &proxy, &len );
+        if (tests[i].expect) ok( ret && proxy && !strcmp( proxy, tests[i].expect ), "ret %d, got %s\n", ret, debugstr_a(proxy) );
+        else ok( !ret || broken(ret), "got %s\n", debugstr_a(proxy) );
+        if (ret) GlobalFree( proxy );
+        winetest_pop_context();
+    }
+
+    ret = pInternetDeInitializeAutoProxyDll( NULL, 0 );
+    ok( ret, "got %lu\n", GetLastError() );
+}
+
 START_TEST(jsproxy)
 {
     HMODULE module = LoadLibraryA( "jsproxy.dll" );
@@ -192,4 +242,5 @@ START_TEST(jsproxy)
 
     test_InternetInitializeAutoProxyDll();
     test_InternetGetProxyInfo();
+    test_script_limits();
 }

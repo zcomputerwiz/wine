@@ -2256,6 +2256,70 @@ BOOL X11DRV_ActivateKeyboardLayout(HKL hkl, UINT flags)
     return TRUE;
 }
 
+/***********************************************************************
+ *           X11DRV_ResetKeyboardGroup
+ *
+ * Lock XKB group 0 (the first layout). Used only through the private
+ * X11DRV_RESET_KBD_GROUP ExtEscape code (e.g. by the logon screens).
+ */
+BOOL X11DRV_ResetKeyboardGroup(void)
+{
+    BOOL ret;
+
+    if (!use_xkb || !gdi_display) return FALSE;
+    XLockDisplay( gdi_display );
+    ret = XkbLockGroup( gdi_display, XkbUseCoreKbd, 0 );
+    if (ret) XFlush( gdi_display );
+    XUnlockDisplay( gdi_display );
+    return ret;
+}
+
+/***********************************************************************
+ *           X11DRV_GetKeyboardGroup
+ *
+ * Report the XKB layout count, active group, and LANGID for that group.
+ * Used only through the private X11DRV_GET_KBD_GROUP ExtEscape code.
+ * Display lock and kbd_mutex are taken separately (never nested).
+ */
+BOOL X11DRV_GetKeyboardGroup( struct x11drv_escape_kbd_group *out )
+{
+    XkbStateRec state;
+    XkbDescRec *desc;
+    struct layout *entry;
+    unsigned int group, count = 0, lang = 0, num_groups = 0;
+    Status status;
+
+    if (!use_xkb || !gdi_display || !out) return FALSE;
+
+    XLockDisplay( gdi_display );
+    status = XkbGetState( gdi_display, XkbUseCoreKbd, &state );
+    if (status == Success && (desc = XkbAllocKeyboard()))
+    {
+        if (XkbGetControls( gdi_display, XkbGroupsWrapMask, desc ) == Success && desc->ctrls)
+            num_groups = desc->ctrls->num_groups;
+        XkbFreeKeyboard( desc, 0, True );
+    }
+    XUnlockDisplay( gdi_display );
+
+    if (status != Success) return FALSE;
+    group = state.group;
+
+    pthread_mutex_lock( &kbd_mutex );
+    LIST_FOR_EACH_ENTRY( entry, &xkb_layouts, struct layout, entry )
+    {
+        if (entry->xkb_group < 0) continue;
+        count++;
+        if (entry->xkb_group == (int)group) lang = entry->lang;
+    }
+    pthread_mutex_unlock( &kbd_mutex );
+
+    if (num_groups && count > num_groups) count = num_groups;
+    out->count = count;
+    out->group = group;
+    out->lang = lang;
+    return TRUE;
+}
+
 static BOOL X11DRV_KeyboardMappingNotify( HWND dummy, XEvent *event )
 {
     HWND hwnd;
@@ -2265,8 +2329,9 @@ static BOOL X11DRV_KeyboardMappingNotify( HWND dummy, XEvent *event )
 
     hwnd = get_focus();
     if (!hwnd) hwnd = get_active_window();
-    NtUserPostMessage( hwnd, WM_INPUTLANGCHANGEREQUEST,
-                       0 /*FIXME*/, (LPARAM)NtUserGetKeyboardLayout(0) );
+    /* every thread with a display comes here; without a window it would be a thread message, which not every loop takes */
+    if (hwnd) NtUserPostMessage( hwnd, WM_INPUTLANGCHANGEREQUEST,
+                                 0 /*FIXME*/, (LPARAM)NtUserGetKeyboardLayout(0) );
     return TRUE;
 }
 

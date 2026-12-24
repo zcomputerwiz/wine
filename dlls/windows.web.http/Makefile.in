@@ -1,0 +1,16 @@
+EXTRADEFS = -D_CONTRACT_GEN
+MODULE    = windows.web.http.dll
+IMPORTS   = combase crypt32 ole32 winhttp
+
+SOURCES = \
+	async.c \
+	cert.c \
+	classes.idl \
+	client.c \
+	content.c \
+	cookies.c \
+	filter.c \
+	header_values.c \
+	headers.c \
+	main.c \
+	message.c

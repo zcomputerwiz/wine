@@ -24,6 +24,7 @@
 #include "wincrypt.h"
 
 #include "wine/list.h"
+#include "wine/winhttp_priv.h"
 
 struct object_header;
 struct object_vtbl
@@ -60,7 +61,16 @@ struct hostdata
     WCHAR *hostname;
     INTERNET_PORT port;
     BOOL secure;
+    BOOL is_tunnel;
+    WCHAR *tunnel_host;
+    INTERNET_PORT tunnel_port;
     struct list connections;
+};
+
+struct proxy_candidate
+{
+    WCHAR *host; /* NULL means DIRECT */
+    INTERNET_PORT port;
 };
 
 struct session
@@ -78,6 +88,8 @@ struct session
     WCHAR *proxy_bypass;
     WCHAR *proxy_username;
     WCHAR *proxy_password;
+    WCHAR *auto_config_url;
+    BOOL auto_detect;
     struct list cookie_cache;
     HANDLE unload_event;
     DWORD secure_protocols;
@@ -119,6 +131,8 @@ struct netconn
     char *peek_msg_mem;
     size_t peek_len;
     HANDLE port;
+    ULONGLONG recv_deadline; /* absolute GetTickCount64 deadline, 0 = none */
+    int rcv_timeout;         /* last SO_RCVTIMEO set on socket (for restore) */
 };
 
 struct header
@@ -220,6 +234,10 @@ struct request
     struct object_header hdr;
     struct connect *connect;
     enum request_flags flags;
+    WCHAR *proxy_server;
+    INTERNET_PORT proxy_port;
+    BOOL proxy_connect_reply;
+    BOOL proxy_refused; /* the answer is the proxy's, not the origin's */
     WCHAR *verb;
     WCHAR *path;
     WCHAR *version;
@@ -239,6 +257,7 @@ struct request
     int send_timeout;
     int receive_timeout;
     int receive_response_timeout;
+    ULONGLONG deadline; /* absolute GetTickCount64 deadline, 0 = none */
     DWORD max_redirects;
     DWORD redirect_count; /* total number of redirects during this request */
     WCHAR *status_text;
@@ -251,6 +270,7 @@ struct request
     DWORD num_headers;
     struct authinfo *authinfo;
     struct authinfo *proxy_authinfo;
+    struct wine_winhttp_pre_send_check pre_send_check;
     struct queue queue;
     struct
     {
@@ -426,6 +446,7 @@ BOOL free_handle( HINTERNET );
 
 void send_callback( struct object_header *, DWORD, LPVOID, DWORD );
 void close_connection( struct request * );
+void set_request_deadline( HINTERNET, ULONGLONG );
 void init_queue( struct queue * );
 BOOL cancel_queue( struct queue * );
 void stop_queue( struct queue * );
@@ -453,6 +474,9 @@ DWORD add_cookie_headers( struct request * );
 DWORD add_request_headers( struct request *, const WCHAR *, DWORD, DWORD );
 void destroy_cookies( struct session * );
 BOOL set_server_for_hostname( struct connect *, const WCHAR *, INTERNET_PORT );
+DWORD resolve_request_proxies( struct request *, BOOL, struct proxy_candidate **, unsigned int * );
+void free_proxy_candidates( struct proxy_candidate *, unsigned int );
+void mark_proxy_dead( const WCHAR *, INTERNET_PORT );
 void destroy_authinfo( struct authinfo * );
 void destroy_data_stream( struct data_stream * );
 

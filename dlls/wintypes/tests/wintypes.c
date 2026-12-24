@@ -1912,6 +1912,213 @@ static void test_map_iteration(void)
     RoUninitialize();
 }
 
+/* the events of a PropertySet, as measured on Windows 11 */
+struct map_changed_handler
+{
+    IMapChangedEventHandler_HSTRING_IInspectable IMapChangedEventHandler_HSTRING_IInspectable_iface;
+    LONG ref;
+    IObservableMap_HSTRING_IInspectable *sender;
+    IMap_HSTRING_IInspectable *change;      /* tries to change this map in the call */
+    EventRegistrationToken remove;          /* takes this handler out in the call */
+    int calls;
+    CollectionChange last;
+    WCHAR key[16];
+};
+
+static struct map_changed_handler *impl_from_map_changed_handler( IMapChangedEventHandler_HSTRING_IInspectable *iface )
+{
+    return CONTAINING_RECORD( iface, struct map_changed_handler, IMapChangedEventHandler_HSTRING_IInspectable_iface );
+}
+
+static HRESULT WINAPI map_changed_handler_QueryInterface( IMapChangedEventHandler_HSTRING_IInspectable *iface, REFIID iid, void **out )
+{
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
+        IsEqualGUID( iid, &IID_IMapChangedEventHandler_HSTRING_IInspectable ))
+    {
+        *out = iface;
+        IMapChangedEventHandler_HSTRING_IInspectable_AddRef( iface );
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI map_changed_handler_AddRef( IMapChangedEventHandler_HSTRING_IInspectable *iface )
+{
+    return InterlockedIncrement( &impl_from_map_changed_handler( iface )->ref );
+}
+
+static ULONG WINAPI map_changed_handler_Release( IMapChangedEventHandler_HSTRING_IInspectable *iface )
+{
+    return InterlockedDecrement( &impl_from_map_changed_handler( iface )->ref );
+}
+
+static HRESULT WINAPI map_changed_handler_Invoke( IMapChangedEventHandler_HSTRING_IInspectable *iface,
+                                                  IObservableMap_HSTRING_IInspectable *sender, IMapChangedEventArgs_HSTRING *args )
+{
+    struct map_changed_handler *impl = impl_from_map_changed_handler( iface );
+    HSTRING str = NULL;
+    boolean replaced;
+    HRESULT hr;
+
+    impl->calls++;
+    ok( sender == impl->sender, "got sender %p\n", sender );
+    ok( !!args, "got no arguments\n" );
+    if (!args) return S_OK;
+    hr = IMapChangedEventArgs_HSTRING_get_CollectionChanged( args, &impl->last );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    hr = IMapChangedEventArgs_HSTRING_get_Key( args, &str );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    lstrcpynW( impl->key, WindowsGetStringRawBuffer( str, NULL ), ARRAY_SIZE(impl->key) );
+    WindowsDeleteString( str );
+    hr = IMapChangedEventArgs_HSTRING_GetRuntimeClassName( args, &str );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    ok( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), L"Windows.Foundation.Collections.IMapChangedEventArgs`1<String>" ),
+        "got %s\n", debugstr_hstring( str ) );
+    WindowsDeleteString( str );
+    if (impl->change)
+    {
+        UINT32 before, after;
+
+        IMap_HSTRING_IInspectable_get_Size( impl->change, &before );
+        hr = IMap_HSTRING_IInspectable_Insert( impl->change, NULL, NULL, &replaced );
+        ok( hr == RO_E_CHANGE_NOTIFICATION_IN_PROGRESS, "got %#lx\n", hr );
+        hr = IMap_HSTRING_IInspectable_Remove( impl->change, NULL );
+        ok( hr == RO_E_CHANGE_NOTIFICATION_IN_PROGRESS, "got %#lx\n", hr );
+        hr = IMap_HSTRING_IInspectable_Clear( impl->change );
+        ok( hr == RO_E_CHANGE_NOTIFICATION_IN_PROGRESS, "got %#lx\n", hr );
+        IMap_HSTRING_IInspectable_get_Size( impl->change, &after );
+        ok( before == after, "got %u then %u entries\n", before, after );
+    }
+    if (impl->remove.value)
+    {
+        hr = IObservableMap_HSTRING_IInspectable_remove_MapChanged( sender, impl->remove );
+        ok( hr == S_OK, "got %#lx\n", hr );
+    }
+    return E_FAIL;  /* nobody looks at it */
+}
+
+static const IMapChangedEventHandler_HSTRING_IInspectableVtbl map_changed_handler_vtbl =
+{
+    map_changed_handler_QueryInterface,
+    map_changed_handler_AddRef,
+    map_changed_handler_Release,
+    map_changed_handler_Invoke,
+};
+
+#define check_map_changed( handler, count, change, key ) check_map_changed_( __LINE__, handler, count, change, key )
+static void check_map_changed_( int line, struct map_changed_handler *handler, int count, CollectionChange change, const WCHAR *key )
+{
+    ok_(__FILE__, line)( handler->calls == count, "got %d calls\n", handler->calls );
+    if (count && handler->calls)
+    {
+        ok_(__FILE__, line)( handler->last == change, "got change %d\n", handler->last );
+        ok_(__FILE__, line)( !wcscmp( handler->key, key ), "got key %s\n", debugstr_w( handler->key ) );
+    }
+    handler->calls = 0;
+}
+
+static void test_map_changed( const WCHAR *class_name )
+{
+    struct map_changed_handler handler = { { &map_changed_handler_vtbl }, 1 }, second = { { &map_changed_handler_vtbl }, 1 };
+    EventRegistrationToken token = { 0 }, token2 = { 0 }, unknown = { 0x7fffffff };
+    IObservableMap_HSTRING_IInspectable *observable;
+    IActivationFactory *factory;
+    IMap_HSTRING_IInspectable *map;
+    IInspectable *inspectable;
+    HSTRING a, b;
+    boolean replaced;
+    HRESULT hr;
+
+    if (FAILED(get_activation_factory( class_name, &factory ))) return;
+    hr = IActivationFactory_ActivateInstance( factory, &inspectable );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    hr = IInspectable_QueryInterface( inspectable, &IID_IObservableMap_HSTRING_IInspectable, (void **)&observable );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    hr = IInspectable_QueryInterface( inspectable, &IID_IMap_HSTRING_IInspectable, (void **)&map );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    IInspectable_Release( inspectable );
+    WindowsCreateString( L"a", 1, &a );
+    WindowsCreateString( L"b", 1, &b );
+    handler.sender = second.sender = observable;
+
+    hr = IObservableMap_HSTRING_IInspectable_add_MapChanged( observable, NULL, &token );
+    ok( hr == E_INVALIDARG, "got %#lx\n", hr );
+    hr = IObservableMap_HSTRING_IInspectable_add_MapChanged( observable, &handler.IMapChangedEventHandler_HSTRING_IInspectable_iface, &token );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    ok( !!token.value, "got no token\n" );
+
+    hr = IMap_HSTRING_IInspectable_Clear( map );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    check_map_changed( &handler, 0, 0, NULL );
+    hr = IMap_HSTRING_IInspectable_Insert( map, a, NULL, &replaced );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    check_map_changed( &handler, 1, CollectionChange_ItemInserted, L"a" );
+    hr = IMap_HSTRING_IInspectable_Insert( map, a, NULL, &replaced );
+    ok( hr == S_OK && replaced, "got %#lx, %d\n", hr, replaced );
+    check_map_changed( &handler, 1, CollectionChange_ItemChanged, L"a" );
+    hr = IMap_HSTRING_IInspectable_Insert( map, b, NULL, &replaced );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    check_map_changed( &handler, 1, CollectionChange_ItemInserted, L"b" );
+    hr = IMap_HSTRING_IInspectable_Remove( map, b );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    check_map_changed( &handler, 1, CollectionChange_ItemRemoved, L"b" );
+    hr = IMap_HSTRING_IInspectable_Remove( map, b );
+    ok( hr == E_BOUNDS, "got %#lx\n", hr );
+    check_map_changed( &handler, 0, 0, NULL );
+    hr = IMap_HSTRING_IInspectable_Insert( map, b, NULL, &replaced );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    handler.calls = 0;
+    /* one event for all entries */
+    hr = IMap_HSTRING_IInspectable_Clear( map );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    check_map_changed( &handler, 1, CollectionChange_Reset, L"" );
+
+    /* the map does not change while its handlers are called; every handler is */
+    handler.change = map;
+    hr = IObservableMap_HSTRING_IInspectable_add_MapChanged( observable, &second.IMapChangedEventHandler_HSTRING_IInspectable_iface, &token2 );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    ok( token2.value != token.value, "got the same token\n" );
+    hr = IMap_HSTRING_IInspectable_Insert( map, a, NULL, &replaced );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    check_map_changed( &handler, 1, CollectionChange_ItemInserted, L"a" );
+    check_map_changed( &second, 1, CollectionChange_ItemInserted, L"a" );
+    handler.change = NULL;
+
+    /* a handler that takes itself out */
+    second.remove = token2;
+    hr = IMap_HSTRING_IInspectable_Insert( map, b, NULL, &replaced );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    check_map_changed( &second, 1, CollectionChange_ItemInserted, L"b" );
+    ok( second.ref == 1, "got ref %ld\n", second.ref );
+    handler.calls = 0;
+    hr = IMap_HSTRING_IInspectable_Insert( map, b, NULL, &replaced );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    check_map_changed( &second, 0, 0, NULL );
+    check_map_changed( &handler, 1, CollectionChange_ItemChanged, L"b" );
+
+    hr = IObservableMap_HSTRING_IInspectable_remove_MapChanged( observable, token );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    ok( handler.ref == 1, "got ref %ld\n", handler.ref );
+    hr = IMap_HSTRING_IInspectable_Remove( map, b );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    check_map_changed( &handler, 0, 0, NULL );
+
+    /* a handler left behind goes with the map */
+    hr = IObservableMap_HSTRING_IInspectable_add_MapChanged( observable, &handler.IMapChangedEventHandler_HSTRING_IInspectable_iface, &token );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    ok( handler.ref > 1, "got ref %ld\n", handler.ref );
+    /* last: Windows 11 counts this as one handler less, and the only one left is not called any more */
+    hr = IObservableMap_HSTRING_IInspectable_remove_MapChanged( observable, unknown );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    WindowsDeleteString( a );
+    WindowsDeleteString( b );
+    IMap_HSTRING_IInspectable_Release( map );
+    IObservableMap_HSTRING_IInspectable_Release( observable );
+    ok( handler.ref == 1, "got ref %ld\n", handler.ref );
+    IActivationFactory_Release( factory );
+}
+
 static void test_IPropertySet(void)
 {
     static const WCHAR *class_name = RuntimeClass_Windows_Foundation_Collections_PropertySet;
@@ -2384,6 +2591,10 @@ START_TEST(wintypes)
     test_GuidHelper();
     test_ValueSet();
     test_IPropertySet();
+    RoInitialize( RO_INIT_MULTITHREADED );
+    test_map_changed( L"Windows.Foundation.Collections.PropertySet" );
+    test_map_changed( L"Windows.Foundation.Collections.ValueSet" );
+    RoUninitialize();
     test_map_iteration();
     test_DataWriter();
 }
