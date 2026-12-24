@@ -26,6 +26,7 @@
 
 #include "private.h"
 #include "asyncinfo.h"
+#include "weakref.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(ui);
@@ -47,6 +48,9 @@ static ULONG WINAPI pfx##_Release( itype *iface )                               
     if (!ref) pfx##_destroy( impl );                                                                                \
     return ref;                                                                                                     \
 }                                                                                                                   \
+DEFINE_INSPECTABLE_METADATA( pfx, itype, class_name, iid )
+
+#define DEFINE_INSPECTABLE_METADATA( pfx, itype, class_name, iid )                                                  \
 static HRESULT WINAPI pfx##_GetIids( itype *iface, ULONG *count, IID **iids )                                       \
 {                                                                                                                   \
     IID *list;                                                                                                      \
@@ -826,7 +830,7 @@ struct pane
 {
     IAccountsSettingsPane IAccountsSettingsPane_iface;
     struct list entry;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;
     ULONG_PTR key;
     BOOL window;
     LONG next_token;
@@ -848,20 +852,38 @@ static CRITICAL_SECTION_DEBUG panes_cs_debug =
 static CRITICAL_SECTION panes_cs = { &panes_cs_debug, -1, 0, 0, 0, 0 };
 static struct list panes = LIST_INIT( panes );
 
-static void pane_destroy( struct pane *impl )
+static inline struct pane *pane_from( IAccountsSettingsPane *iface )
 {
-    /* a pane stays in the list; this is only reached by an object that never got there */
-    free( impl );
+    return CONTAINING_RECORD( iface, struct pane, IAccountsSettingsPane_iface );
 }
 
-DEFINE_INSPECTABLE_BASE( pane, IAccountsSettingsPane, struct pane, IAccountsSettingsPane_iface,
-                         L"Windows.UI.ApplicationSettings.AccountsSettingsPane", IID_IAccountsSettingsPane )
+static ULONG WINAPI pane_AddRef( IAccountsSettingsPane *iface )
+{
+    return weak_reference_strong_add_ref( &pane_from( iface )->weak_reference_source );
+}
+
+static ULONG WINAPI pane_Release( IAccountsSettingsPane *iface )
+{
+    struct pane *impl = pane_from( iface );
+    ULONG ref = weak_reference_strong_release( &impl->weak_reference_source );
+
+    if (!ref) free( impl );
+    return ref;
+}
+
+DEFINE_INSPECTABLE_METADATA( pane, IAccountsSettingsPane,
+                             L"Windows.UI.ApplicationSettings.AccountsSettingsPane", IID_IAccountsSettingsPane )
 
 static HRESULT WINAPI pane_QueryInterface( IAccountsSettingsPane *iface, REFIID iid, void **out )
 {
     if (is_basic_iid( iid ) || IsEqualGUID( iid, &IID_IAccountsSettingsPane ))
     {
         *out = add_ref_object( iface );
+        return S_OK;
+    }
+    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+    {
+        *out = add_ref_object( &pane_from( iface )->weak_reference_source.IWeakReferenceSource_iface );
         return S_OK;
     }
     *out = NULL;
@@ -923,13 +945,14 @@ static const struct IAccountsSettingsPaneVtbl pane_vtbl =
 static HRESULT pane_get( BOOL window, ULONG_PTR key, struct pane **out )
 {
     struct pane *impl;
+    HRESULT hr;
 
     EnterCriticalSection( &panes_cs );
     LIST_FOR_EACH_ENTRY( impl, &panes, struct pane, entry )
     {
         if (impl->window == window && impl->key == key)
         {
-            InterlockedIncrement( &impl->ref );
+            IAccountsSettingsPane_AddRef( &impl->IAccountsSettingsPane_iface );
             *out = impl;
             LeaveCriticalSection( &panes_cs );
             return S_OK;
@@ -941,10 +964,16 @@ static HRESULT pane_get( BOOL window, ULONG_PTR key, struct pane **out )
         return E_OUTOFMEMORY;
     }
     impl->IAccountsSettingsPane_iface.lpVtbl = &pane_vtbl;
-    impl->ref = 2;   /* the list and the caller */
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source, (IUnknown *)&impl->IAccountsSettingsPane_iface )))
+    {
+        free( impl );
+        LeaveCriticalSection( &panes_cs );
+        return hr;
+    }
     impl->key = key;
     impl->window = window;
     list_add_tail( &panes, &impl->entry );
+    IAccountsSettingsPane_AddRef( &impl->IAccountsSettingsPane_iface );
     *out = impl;
     LeaveCriticalSection( &panes_cs );
     return S_OK;
