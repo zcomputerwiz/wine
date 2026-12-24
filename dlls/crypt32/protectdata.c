@@ -560,7 +560,8 @@ static DWORD older_server(void)
     static LONG said;
 
     if (!InterlockedExchange( &said, 1 ))
-        ERR( "this session is older than the installed version: data can be protected and opened again after a log off\n" );
+        ERR( "this session is older than the installed version: data can be protected and opened again after a log off, "
+             "or a restart of the computer\n" );
     return ERROR_SERVICE_NOT_ACTIVE;
 }
 
