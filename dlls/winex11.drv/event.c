@@ -316,6 +316,8 @@ static Bool filter_event( Display *display, XEvent *event, char *arg )
         /* fallthrough */
 #endif
     default:
+        /* a change of the layout, before the keys that follow it */
+        if (xkb_event_base && event->type == xkb_event_base) return (mask & (QS_KEY | QS_HOTKEY | QS_RAWINPUT | QS_SENDMESSAGE)) != 0;
         return (mask & QS_SENDMESSAGE) != 0;
     }
 }
@@ -757,6 +759,7 @@ static BOOL X11DRV_FocusIn( HWND hwnd, XEvent *xev )
         if (hwnd && can_activate_window(hwnd)) set_focus( event->display, hwnd, CurrentTime );
     }
     else NtUserSetForegroundWindowInternal( hwnd );
+    x11drv_update_keyboard_layout();
     return TRUE;
 }
 
@@ -1290,6 +1293,7 @@ void X11DRV_ActivateWindow( HWND hwnd, HWND previous )
      * does it and set_input_focus no longer raises in X, so raise it in the Win32 z-order, which the X stacking
      * follows (below topmost windows such as the taskbar) */
     if (raise) NtUserSetWindowPos( hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE );
+    x11drv_update_keyboard_layout();
 }
 
 static void drag_drop_enter( UINT entries_size, struct format_entry *entries )

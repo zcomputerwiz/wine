@@ -624,6 +624,11 @@ static void nulldrv_Beep(void)
 {
 }
 
+static HKL nulldrv_GetKeyboardLayout(void)
+{
+    return 0; /* the user's */
+}
+
 static UINT nulldrv_GetKeyboardLayoutList( INT size, HKL *layouts )
 {
     return ~0; /* use default implementation */
@@ -1084,6 +1089,11 @@ static INT loaderdrv_GetKeyNameText( LONG lparam, LPWSTR buffer, INT size )
     return load_driver()->pGetKeyNameText( lparam, buffer, size );
 }
 
+static HKL loaderdrv_GetKeyboardLayout(void)
+{
+    return 0; /* not worth loading it: explorer asks before it has a desktop window, and loading would start another explorer */
+}
+
 static UINT loaderdrv_GetKeyboardLayoutList( INT size, HKL *layouts )
 {
     return load_driver()->pGetKeyboardLayoutList( size, layouts );
@@ -1274,6 +1284,7 @@ static const struct user_driver_funcs lazy_load_driver =
     loaderdrv_ActivateKeyboardLayout,
     loaderdrv_Beep,
     loaderdrv_GetKeyNameText,
+    loaderdrv_GetKeyboardLayout,
     loaderdrv_GetKeyboardLayoutList,
     loaderdrv_MapVirtualKeyEx,
     loaderdrv_RegisterHotKey,
@@ -1379,6 +1390,7 @@ void __wine_set_user_driver( const struct user_driver_funcs *funcs, UINT version
     SET_USER_FUNC(ActivateKeyboardLayout);
     SET_USER_FUNC(Beep);
     SET_USER_FUNC(GetKeyNameText);
+    SET_USER_FUNC(GetKeyboardLayout);
     SET_USER_FUNC(GetKeyboardLayoutList);
     SET_USER_FUNC(MapVirtualKeyEx);
     SET_USER_FUNC(RegisterHotKey);

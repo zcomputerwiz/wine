@@ -1112,6 +1112,8 @@ HKL WINAPI NtUserGetKeyboardLayout( DWORD thread_id )
     if (thread_id && thread_id != GetCurrentThreadId())
         FIXME( "couldn't return keyboard layout for thread %04x\n", thread_id );
 
+    /* a thread starts with the layout of the session, if the driver knows it, and keeps it until it is told of another */
+    if (!layout && (layout = user_driver->pGetKeyboardLayout())) thread->kbd_layout = layout;
     if (!layout) return get_locale_kbd_layout();
     return layout;
 }
@@ -1440,6 +1442,37 @@ INT WINAPI NtUserToUnicodeEx( UINT virt, UINT scan, const BYTE *state,
     return len;
 }
 
+/* the layouts that the session of the driver has, 0 if the driver leaves them to the registry */
+static UINT get_driver_layouts( HKL *layouts, UINT size )
+{
+    UINT count = user_driver->pGetKeyboardLayoutList( size, layouts );
+    return count == ~0u ? 0 : min( count, size );
+}
+
+/* a layout of the driver's session, or an IME on top of one: these have a language of their own */
+static BOOL is_driver_layout( HKL layout )
+{
+    HKL layouts[16];
+    UINT i, count = get_driver_layouts( layouts, ARRAY_SIZE(layouts) );
+
+    for (i = 0; i < count; i++)
+    {
+        if (layouts[i] == layout) return TRUE;
+        if (LOWORD(layouts[i]) == LOWORD(layout) && (HIWORD(layout) & 0xf000) == 0xe000) return TRUE;
+    }
+    return FALSE;
+}
+
+static HKL get_next_driver_layout( HKL layout, BOOL next )
+{
+    HKL layouts[16];
+    UINT i, count = get_driver_layouts( layouts, ARRAY_SIZE(layouts) );
+
+    if (!count) return 0;
+    for (i = 0; i < count; i++) if (layouts[i] == layout) return layouts[(i + (next ? 1 : count - 1)) % count];
+    return layouts[0];
+}
+
 /**********************************************************************
  *	     NtUserActivateKeyboardLayout    (win32u.@)
  */
@@ -1452,9 +1485,12 @@ HKL WINAPI NtUserActivateKeyboardLayout( HKL layout, UINT flags )
 
     TRACE_(keyboard)( "layout %p, flags %x\n", layout, flags );
 
+    old_layout = NtUserGetKeyboardLayout( 0 );
+
     if (flags) FIXME_(keyboard)( "flags %x not supported\n", flags );
 
-    if (layout == (HKL)HKL_NEXT || layout == (HKL)HKL_PREV)
+    if ((layout == (HKL)HKL_NEXT || layout == (HKL)HKL_PREV) &&
+        !(layout = get_next_driver_layout( old_layout, layout == (HKL)HKL_NEXT )))
     {
         RtlSetLastWin32Error( ERROR_CALL_NOT_IMPLEMENTED );
         FIXME_(keyboard)( "HKL_NEXT and HKL_PREV not supported\n" );
@@ -1462,7 +1498,7 @@ HKL WINAPI NtUserActivateKeyboardLayout( HKL layout, UINT flags )
     }
 
     if (LOWORD(layout) != MAKELANGID(LANG_INVARIANT, SUBLANG_DEFAULT) &&
-        (NtQueryDefaultLocale( TRUE, &locale ) || LOWORD(layout) != locale))
+        (NtQueryDefaultLocale( TRUE, &locale ) || LOWORD(layout) != locale) && !is_driver_layout( layout ))
     {
         RtlSetLastWin32Error( ERROR_CALL_NOT_IMPLEMENTED );
         FIXME_(keyboard)( "Changing user locale is not supported\n" );

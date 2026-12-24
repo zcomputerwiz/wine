@@ -681,6 +681,8 @@ static const struct user_driver_funcs x11drv_funcs =
     .dc_funcs.priority = GDI_PRIORITY_GRAPHICS_DRV,
 
     .pActivateKeyboardLayout = X11DRV_ActivateKeyboardLayout,
+    .pGetKeyboardLayout = X11DRV_GetKeyboardLayout,
+    .pGetKeyboardLayoutList = X11DRV_GetKeyboardLayoutList,
     .pBeep = X11DRV_Beep,
     .pGetKeyNameText = X11DRV_GetKeyNameText,
     .pMapVirtualKeyEx = X11DRV_MapVirtualKeyEx,
