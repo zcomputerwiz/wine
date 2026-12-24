@@ -2773,7 +2773,6 @@ static int check_hw_message_filter( user_handle_t win, unsigned int msg_code,
     }
 }
 
-/* find a hardware message for the given queue */
 /* remove a hardware message that no thread of this input will get */
 static void drop_hardware_message( struct thread_input *input, struct message *msg )
 {
@@ -2808,6 +2807,7 @@ static void wake_next_hardware_thread( struct thread *thread )
     }
 }
 
+/* find a hardware message for the given queue */
 static int get_hardware_message( struct thread *thread, unsigned int hw_id, user_handle_t filter_win,
                                  unsigned int first, unsigned int last, unsigned int flags,
                                  struct get_message_reply *reply )
@@ -2913,7 +2913,7 @@ static int get_hardware_message( struct thread *thread, unsigned int hw_id, user
         if (flags & PM_REMOVE)
         {
             release_hardware_message( current->queue, data->hw_id );
-            wake_next_hardware_thread( current );
+            if (msg_bit == QS_HARDWARE) wake_next_hardware_thread( current );
         }
         return 1;
     }
