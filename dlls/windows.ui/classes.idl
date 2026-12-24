@@ -75,6 +75,7 @@ namespace Windows.UI.Core {
 }
 
 namespace Windows.UI.Input {
+    runtimeclass GestureRecognizer;
     runtimeclass PointerPoint;
 }
 

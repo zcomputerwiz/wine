@@ -65,6 +65,9 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
     if (!wcscmp( buffer, RuntimeClass_Windows_UI_Core_CoreCursor ))
         IActivationFactory_QueryInterface( corecursor_factory, &IID_IActivationFactory, (void **)factory );
 
+    if (!wcscmp( buffer, RuntimeClass_Windows_UI_Input_GestureRecognizer ))
+        IActivationFactory_QueryInterface( gesture_recognizer_factory, &IID_IActivationFactory, (void **)factory );
+
     if (!wcscmp( buffer, RuntimeClass_Windows_UI_Input_PointerPoint ))
         IActivationFactory_QueryInterface( pointer_point_factory, &IID_IActivationFactory, (void **)factory );
 

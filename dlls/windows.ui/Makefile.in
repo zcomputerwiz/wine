@@ -14,6 +14,7 @@ SOURCES = \
 	corewindow.c \
 	dispatcher.c \
 	fontweights.c \
+	gesturerecognizer.c \
 	haptics.c \
 	inputpane.c \
 	main.c \

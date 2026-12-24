@@ -89,6 +89,7 @@ extern IActivationFactory *uiviewsettings_factory;
 extern IActivationFactory *inputpane_factory;
 extern IActivationFactory *corewindow_factory;
 extern IActivationFactory *corecursor_factory;
+extern IActivationFactory *gesture_recognizer_factory;
 extern IActivationFactory *pointer_point_factory;
 extern IActivationFactory *systemnavigation_factory;
 extern IActivationFactory *fontweights_factory;
