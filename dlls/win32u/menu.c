@@ -2464,6 +2464,23 @@ got_bitmap:
 }
 
 /* Draw a single menu item */
+static int frame_rect( HDC hdc, const RECT *rect, HBRUSH hbrush )
+{
+    HBRUSH prev_brush;
+    RECT r = *rect;
+
+    if (IsRectEmpty(&r)) return 0;
+    if (!(prev_brush = NtGdiSelectBrush( hdc, hbrush ))) return 0;
+
+    NtGdiPatBlt( hdc, r.left, r.top, 1, r.bottom - r.top, PATCOPY );
+    NtGdiPatBlt( hdc, r.right - 1, r.top, 1, r.bottom - r.top, PATCOPY );
+    NtGdiPatBlt( hdc, r.left, r.top, r.right - r.left, 1, PATCOPY );
+    NtGdiPatBlt( hdc, r.left, r.bottom - 1, r.right - r.left, 1, PATCOPY );
+
+    NtGdiSelectBrush( hdc, prev_brush );
+    return TRUE;
+}
+
 /* Menus of high contrast are flat, in the colors of windows, and have boxes round check marks. */
 static BOOL is_high_contrast(void)
 {
@@ -2986,23 +3003,6 @@ static void draw_scroll_arrows( const struct menu *menu, HDC hdc )
                        TRUE, menu->nScrollPos != 0);
     draw_scroll_arrow( hdc, menu->Width / 3, menu->Height - 2 * arrow_height, arrow_height,
                        FALSE, !at_end );
-}
-
-static int frame_rect( HDC hdc, const RECT *rect, HBRUSH hbrush )
-{
-    HBRUSH prev_brush;
-    RECT r = *rect;
-
-    if (IsRectEmpty(&r)) return 0;
-    if (!(prev_brush = NtGdiSelectBrush( hdc, hbrush ))) return 0;
-
-    NtGdiPatBlt( hdc, r.left, r.top, 1, r.bottom - r.top, PATCOPY );
-    NtGdiPatBlt( hdc, r.right - 1, r.top, 1, r.bottom - r.top, PATCOPY );
-    NtGdiPatBlt( hdc, r.left, r.top, r.right - r.left, 1, PATCOPY );
-    NtGdiPatBlt( hdc, r.left, r.bottom - 1, r.right - r.left, 1, PATCOPY );
-
-    NtGdiSelectBrush( hdc, prev_brush );
-    return TRUE;
 }
 
 static void draw_popup_menu( HWND hwnd, HDC hdc, HMENU hmenu )
