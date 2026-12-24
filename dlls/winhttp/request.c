@@ -480,7 +480,12 @@ static DWORD gzip_fill_buffer( struct data_stream *stream, struct request *reque
                 }
                 gzip_stream->buf.pos = gzip_stream->buf.size = 0;
                 if (chunked->state != CHUNKED_STREAM_STATE_END_OF_STREAM)
+                {
+                    /* nothing more may be read for this request: it has no connection now */
                     close_connection( request );
+                    chunked->state = CHUNKED_STREAM_STATE_ERROR;
+                    chunked->error = ERROR_WINHTTP_CONNECTION_ERROR;
+                }
             }
         }
         else if (zres != Z_OK)
