@@ -3,6 +3,7 @@ IMPORTS = combase user32
 
 SOURCES = \
 	classes.idl \
+	event_args.c \
 	main.c \
 	playbacklist.c \
 	weakref.c

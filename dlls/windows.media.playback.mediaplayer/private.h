@@ -41,6 +41,10 @@
 
 extern IActivationFactory *media_playback_list_factory;
 
+extern HRESULT media_player_failed_args_create( MediaPlayerError error, HRESULT extended, IInspectable **out );
+extern HRESULT media_player_rate_changed_args_create( DOUBLE rate, IInspectable **out );
+extern HRESULT media_marker_sequence_create( IPlaybackMediaMarkerSequence **out );
+
 #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
     static inline impl_type *impl_from( iface_type *iface )                                        \
     {                                                                                              \
