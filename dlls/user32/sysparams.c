@@ -257,10 +257,13 @@ BOOL WINAPI SystemParametersInfoW( UINT action, UINT val, void *ptr, UINT winini
     if (ret && action == SPI_GETHIGHCONTRAST)
     {
         static WCHAR scheme[MAX_PATH];  /* belongs to the system, programs do not free it */
-        DWORD size = sizeof(scheme);
+        DWORD size = sizeof(scheme), size2 = sizeof(scheme);
 
-        if (RegGetValueW( HKEY_CURRENT_USER, L"Control Panel\\Accessibility\\HighContrast", L"High Contrast Scheme",
-                          RRF_RT_REG_SZ, NULL, scheme, &size )) scheme[0] = 0;
+        /* as win32u: first what was set without SPIF_UPDATEINIFILE */
+        if (RegGetValueW( HKEY_CURRENT_USER, L"Software\\Wine\\Temporary System Parameters\\Control Panel\\Accessibility\\HighContrast",
+                          L"High Contrast Scheme", RRF_RT_REG_SZ, NULL, scheme, &size ) &&
+            RegGetValueW( HKEY_CURRENT_USER, L"Control Panel\\Accessibility\\HighContrast", L"High Contrast Scheme",
+                          RRF_RT_REG_SZ, NULL, scheme, &size2 )) scheme[0] = 0;
         ((HIGHCONTRASTW *)ptr)->lpszDefaultScheme = scheme;
     }
     return ret;

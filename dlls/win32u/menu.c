@@ -2463,7 +2463,6 @@ got_bitmap:
     NtGdiDeleteObjectApp( mem_hdc );
 }
 
-/* Draw a single menu item */
 static int frame_rect( HDC hdc, const RECT *rect, HBRUSH hbrush )
 {
     HBRUSH prev_brush;
@@ -2489,6 +2488,7 @@ BOOL is_high_contrast(void)
     return NtUserSystemParametersInfo( SPI_GETHIGHCONTRAST, sizeof(info), &info, 0 ) && (info.dwFlags & HCF_HIGHCONTRASTON);
 }
 
+/* Draw a single menu item */
 static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
                             struct menu_item *item, BOOL menu_bar, UINT odaction )
 {

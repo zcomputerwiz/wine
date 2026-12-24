@@ -1993,6 +1993,17 @@ static void test_SPI_SETHIGHCONTRAST( void )           /*     67 */
     ok( info.dwFlags == (old.dwFlags ^ HCF_HOTKEYSOUND), "got flags %#lx, expected %#lx\n", info.dwFlags, old.dwFlags ^ HCF_HOTKEYSOUND );
     ok( info.lpszDefaultScheme && !lstrcmpW( info.lpszDefaultScheme, scheme ), "got scheme %s\n", debugstr_w(info.lpszDefaultScheme) );
 
+    /* only for this session */
+    info.dwFlags = old.dwFlags;
+    info.lpszDefaultScheme = (WCHAR *)L"Test scheme";
+    ret = SystemParametersInfoW( SPI_SETHIGHCONTRAST, sizeof(info), &info, 0 );
+    ok( ret, "got error %lu\n", GetLastError() );
+    info.lpszDefaultScheme = NULL;
+    ret = SystemParametersInfoW( SPI_GETHIGHCONTRAST, 0, &info, 0 );
+    ok( ret, "got error %lu\n", GetLastError() );
+    ok( info.dwFlags == old.dwFlags, "got flags %#lx, expected %#lx\n", info.dwFlags, old.dwFlags );
+    ok( info.lpszDefaultScheme && !lstrcmpW( info.lpszDefaultScheme, L"Test scheme" ), "got scheme %s\n", debugstr_w(info.lpszDefaultScheme) );
+
     infoA.dwFlags = old.dwFlags;
     infoA.lpszDefaultScheme = buffer;
     ret = SystemParametersInfoA( SPI_SETHIGHCONTRAST, sizeof(infoA), &infoA, SPIF_UPDATEINIFILE );
@@ -2000,6 +2011,7 @@ static void test_SPI_SETHIGHCONTRAST( void )           /*     67 */
     ret = SystemParametersInfoW( SPI_GETHIGHCONTRAST, 0, &info, 0 );
     ok( ret, "got error %lu\n", GetLastError() );
     ok( info.dwFlags == old.dwFlags, "got flags %#lx, expected %#lx\n", info.dwFlags, old.dwFlags );
+    ok( info.lpszDefaultScheme && !lstrcmpW( info.lpszDefaultScheme, scheme ), "got scheme %s\n", debugstr_w(info.lpszDefaultScheme) );
 }
 
 static void test_SPI_SETKEYBOARDPREF( void )           /*     69 */
