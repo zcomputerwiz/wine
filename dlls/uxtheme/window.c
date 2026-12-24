@@ -1260,6 +1260,150 @@ done:
     return ret;
 }
 
+static BOOL is_high_contrast(void)
+{
+    HIGHCONTRASTW info = { sizeof(info) };
+
+    return SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(info), &info, 0) && (info.dwFlags & HCF_HIGHCONTRASTON);
+}
+
+/* The frame of high contrast: caption and borders in the caption's color with a line around them in the color of its text, and buttons
+ * in the colors of push buttons, as measured on Windows 11. It is drawn while no visual style is active, in the place of the classic frame. */
+static BOOL paint_high_contrast_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex_style, UINT flags)
+{
+    BOOL active = !!(flags & NCFRAME_ACTIVE), tool = !!(ex_style & WS_EX_TOOLWINDOW), max = !!(style & WS_MAXIMIZE);
+    BOOL rtl = !!(ex_style & WS_EX_LAYOUTRTL);
+    int w = rect.right - rect.left, h = rect.bottom - rect.top, dpi = GetDpiForWindow(hwnd), i, text_left, text_right;
+    BOOL wide = (style & WS_THICKFRAME) || NtCurrentTeb()->Peb->ImageSubSystemMajorVersion >= 6; /* win32u's has_wide_captions */
+    int bw = GetSystemMetricsForDpi(wide ? SM_CXFRAME : SM_CXDLGFRAME, dpi) + (wide ? GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) : 0);
+    int bh = GetSystemMetricsForDpi(wide ? SM_CYFRAME : SM_CYDLGFRAME, dpi) + (wide ? GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) : 0);
+    int top_h = bh + GetSystemMetricsForDpi(tool ? SM_CYSMCAPTION : SM_CYCAPTION, dpi), count = 0;
+    int top = max ? bh : 2, button_h = min(top_h - top - 1, 62), button_w = min(MulDiv(tool ? 30 : 46, dpi, 96), 127);
+    int right = max ? bw : min(bw - 1, 63), x = w - right, glyph = MulDiv(10, dpi, 96), pressed = flags >> NCFRAME_PART_SHIFT;
+    COLORREF frame = GetSysColor(active ? COLOR_ACTIVECAPTION : COLOR_INACTIVECAPTION);
+    COLORREF text = GetSysColor(active ? COLOR_CAPTIONTEXT : COLOR_INACTIVECAPTIONTEXT);
+    static const UINT order[] = { NCFRAME_BTN_CLOSE, NCFRAME_BTN_MAX, NCFRAME_BTN_MIN };
+    HBRUSH brush;
+    RECT r;
+
+    if ((style & WS_CAPTION) != WS_CAPTION || (style & WS_MINIMIZE)) return FALSE;
+
+    SaveDC(hdc);   /* win32u paints the menu bar and the scroll bars after this */
+    ExcludeClipRect(hdc, bw, top_h, w - bw, h - bh);
+    SetRect(&r, 0, 0, w, h);
+    brush = CreateSolidBrush(frame);
+    FillRect(hdc, &r, brush);
+    DeleteObject(brush);
+    brush = CreateSolidBrush(text);
+    FrameRect(hdc, &r, brush);
+    DeleteObject(brush);
+
+    if (style & WS_SYSMENU) count = !tool && (style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) ? 3 : 1;
+    for (i = 0; i < count; i++, x -= button_w)
+    {
+        BOOL disabled = (order[i] == NCFRAME_BTN_MAX && !(style & WS_MAXIMIZEBOX)) || (order[i] == NCFRAME_BTN_MIN && !(style & WS_MINIMIZEBOX)) ||
+                        (order[i] == NCFRAME_BTN_CLOSE && pressed == NCFRAME_BTN_CLOSE && (flags & NCFRAME_GRAYED));
+        BOOL down = pressed == order[i] && (flags & NCFRAME_DOWN);
+        COLORREF face = GetSysColor(down ? COLOR_HIGHLIGHT : COLOR_BTNFACE), mark = GetSysColor(down ? COLOR_HIGHLIGHTTEXT : COLOR_BTNTEXT);
+        int line = max(1, MulDiv(3, dpi, 96)), rows = MulDiv(8, dpi, 96), row;
+        RECT box;
+
+        if (disabled)
+        {
+            mark = flat8_overlay(GetSysColor(COLOR_GRAYTEXT), face, 36);
+            face = GetSysColor(COLOR_GRAYTEXT);
+        }
+        else if (!active && !down)
+        {
+            face = flat8_overlay(frame, face, 102);
+            mark = flat8_overlay(frame, mark, 102);
+        }
+        SetRect(&box, x - button_w + (active ? 1 : 2), top, x, top + button_h);
+        if (rtl) SetRect(&box, w - box.right, box.top, w - box.left, box.bottom);
+        brush = CreateSolidBrush(face);
+        FillRect(hdc, &box, brush);
+        DeleteObject(brush);
+        box.left = (box.left + box.right - glyph) / 2;
+        box.right = box.left + glyph;
+        box.top += (box.bottom - box.top - glyph) / 2;
+        box.bottom = box.top + glyph;
+        brush = CreateSolidBrush(mark);
+        if (order[i] == NCFRAME_BTN_CLOSE)
+        {
+            /* a cross of thick lines, a row at a time */
+            for (row = 0; row < rows; row++)
+            {
+                int step = MulDiv(min(row, rows - 1 - row), glyph - 1 - line, rows - 2), y = box.top + (glyph - rows) + row;
+
+                SetRect(&r, box.left + step, y, box.left + step + line, y + 1);
+                FillRect(hdc, &r, brush);
+                SetRect(&r, box.right - 1 - line - step, y, box.right - 1 - step, y + 1);
+                FillRect(hdc, &r, brush);
+            }
+        }
+        else if (order[i] == NCFRAME_BTN_MIN)
+        {
+            box.top = box.bottom - line;
+            FillRect(hdc, &box, brush);
+        }
+        else
+        {
+            line = max(1, MulDiv(2, dpi, 96));
+            box.top = box.bottom - rows;
+            if (max)
+            {
+                /* the window behind it */
+                SetRect(&r, box.left + line, box.top - line, box.right + line, box.top);
+                FillRect(hdc, &r, brush);
+                SetRect(&r, box.right, box.top, box.right + line, box.bottom - line);
+                FillRect(hdc, &r, brush);
+            }
+            for (row = 0; row < line; row++)
+            {
+                FrameRect(hdc, &box, brush);
+                InflateRect(&box, -1, -1);
+            }
+        }
+        DeleteObject(brush);
+    }
+    /* where win32u finds the buttons for the mouse */
+    if (count) SetPropW(hwnd, L"__wine_nc_buttons", ULongToHandle(NCFRAME_BUTTONS(button_w, button_w, right, min(top, 31), button_h)));
+
+    text_left = bw + MulDiv(4, dpi, 96);
+    text_right = x - MulDiv(4, dpi, 96);
+    if ((style & WS_SYSMENU) && !tool)
+    {
+        HICON icon = nc_get_icon(hwnd);
+        int size = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
+
+        if (icon)
+        {
+            DrawIconEx(hdc, rtl ? w - text_left - size : text_left, (max ? bh : 0) + (top_h - (max ? bh : 0) - size) / 2, icon, size, size, 0, NULL, DI_NORMAL);
+            text_left += size + MulDiv(6, dpi, 96);
+        }
+    }
+    if (text_right > text_left)
+    {
+        NONCLIENTMETRICSW ncm = { .cbSize = sizeof(ncm) };
+        WCHAR title[256];
+
+        if (InternalGetWindowText(hwnd, title, ARRAY_SIZE(title)) &&
+            SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, dpi))
+        {
+            HFONT font = CreateFontIndirectW(tool ? &ncm.lfSmCaptionFont : &ncm.lfCaptionFont), old_font = SelectObject(hdc, font);
+
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, text);
+            SetRect(&r, rtl ? w - text_right : text_left, max ? bh : 0, rtl ? w - text_left : text_right, top_h);
+            DrawTextW(hdc, title, -1, &r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS | (rtl ? DT_RIGHT | DT_RTLREADING : DT_LEFT));
+            SelectObject(hdc, old_font);
+            DeleteObject(font);
+        }
+    }
+    RestoreDC(hdc, -1);
+    return TRUE;
+}
+
 /* dwmapi marks a frame uxtheme asks for, marks a glass frame again for the current style, or drops one uxtheme asked for */
 static void refresh_glass_frame(HWND hwnd)
 {
@@ -1283,8 +1427,50 @@ static BOOL draw_modern_nc_frame(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWO
     return paint_modern_nc(hwnd, hdc, rect, style, ex_style, flags, FALSE, 0);
 }
 
+/* Parts of menus, for win32u. Only a style that has the menu parts of Windows Vista and later draws them: the menus of
+ * Windows XP's styles have the system colors. */
+static DWORD draw_menu_part(HWND hwnd, HDC hdc, const RECT *rect, int part, int state)
+{
+    COLORREF color = GetSysColor(COLOR_MENUTEXT);
+    HTHEME theme;
+
+    /* without the window, whose theme handle belongs to the program */
+    if (!(theme = OpenThemeDataForDpi(NULL, L"Menu", hwnd ? GetDpiForWindow(hwnd) : GetDpiForSystem()))) return 0;
+    if (!IsThemePartDefined(theme, MENU_POPUPITEM, 0))
+    {
+        CloseThemeData(theme);
+        return 0;
+    }
+    if (hdc)
+    {
+        RECT box = *rect;
+        SIZE size;
+
+        /* the parts that came with Windows 11; older styles have one look for the mouse and the keyboard */
+        if (part == MENU_POPUPITEMKBFOCUS && !IsThemePartDefined(theme, part, 0))
+        {
+            part = MENU_POPUPITEM_FOCUSABLE;
+            state = state == 2 ? MPI_DISABLEDHOT : MPI_HOT;
+        }
+        if (part == MENU_POPUPITEM_FOCUSABLE && !IsThemePartDefined(theme, part, 0)) part = MENU_POPUPITEM;
+        /* the line keeps its thickness in a higher item, in the middle */
+        if (part == MENU_POPUPSEPARATOR && SUCCEEDED(GetThemePartSize(theme, hdc, part, state, NULL, TS_TRUE, &size)) &&
+            size.cy > 0 && size.cy < box.bottom - box.top)
+        {
+            box.top += (box.bottom - box.top - size.cy) / 2;
+            box.bottom = box.top + size.cy;
+        }
+        DrawThemeBackground(theme, hdc, part, state, &box, NULL);
+        GetThemeColor(theme, part, state, TMT_TEXTCOLOR, &color);
+    }
+    CloseThemeData(theme);
+    return NCFRAME_MENU_DRAWN | color;
+}
+
 BOOL WINAPI UXTHEME_NonClientFrameDraw(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex_style, UINT flags)
 {
+    if (flags & NCFRAME_MENU) return draw_menu_part(hwnd, hdc, &rect, style, ex_style);
+
     /* win32u reads the settings again after each theme change, also where no window of ours heard of it */
     if (!(flags & NCFRAME_DWM_FRAME_EFFECTS) != !get_dwm_frame_effects() ||
         ((flags & NCFRAME_DWM_FRAME_EFFECTS) &&
@@ -1352,8 +1538,11 @@ BOOL WINAPI UXTHEME_NonClientFrameDraw(HWND hwnd, HDC hdc, RECT rect, DWORD styl
     if (!IsThemeActive() || !(GetThemeAppProperties() & STAP_ALLOW_NONCLIENT))
     {
         nc_update_region(hwnd, NULL, 0, 0, w, h, top_h);
+        if (is_high_contrast() && paint_high_contrast_nc(hwnd, hdc, rect, style, ex_style, flags)) return TRUE;
+        if (GetPropW(hwnd, L"__wine_nc_buttons")) RemovePropW(hwnd, L"__wine_nc_buttons");
         return FALSE;
     }
+    if (GetPropW(hwnd, L"__wine_nc_buttons")) RemovePropW(hwnd, L"__wine_nc_buttons");
     theme = UXTHEME_OpenNonClientTheme(GetDpiForWindow(hwnd));
     if (!theme) return FALSE;
 

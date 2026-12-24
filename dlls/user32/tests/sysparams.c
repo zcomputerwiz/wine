@@ -1953,6 +1953,71 @@ static void test_SPI_SETSHOWSOUNDS( void )             /*     57 */
     flush_change_messages();
 }
 
+static void test_SPI_SETHIGHCONTRAST( void )           /*     67 */
+{
+    HIGHCONTRASTW old = { sizeof(old) }, info = { sizeof(info) };
+    HIGHCONTRASTA infoA = { sizeof(infoA) };
+    char buffer[MAX_PATH];
+    WCHAR scheme[MAX_PATH], value[MAX_PATH];
+    DWORD size = sizeof(value);
+    BOOL ret;
+
+    ret = SystemParametersInfoW( SPI_GETHIGHCONTRAST, 0, &old, 0 );
+    ok( ret, "got error %lu\n", GetLastError() );
+    ok( old.dwFlags & HCF_AVAILABLE, "got flags %#lx\n", old.dwFlags );
+    ok( !!old.lpszDefaultScheme, "got no scheme\n" );
+    if (!old.lpszDefaultScheme) return;
+    lstrcpynW( scheme, old.lpszDefaultScheme, ARRAY_SIZE(scheme) );
+
+    ret = SystemParametersInfoA( SPI_GETHIGHCONTRAST, 0, &infoA, 0 );
+    ok( ret, "got error %lu\n", GetLastError() );
+    ok( infoA.dwFlags == old.dwFlags, "got flags %#lx, expected %#lx\n", infoA.dwFlags, old.dwFlags );
+    WideCharToMultiByte( CP_ACP, 0, scheme, -1, buffer, sizeof(buffer), NULL, NULL );
+    ok( infoA.lpszDefaultScheme && !strcmp( infoA.lpszDefaultScheme, buffer ), "got scheme %s\n", debugstr_a(infoA.lpszDefaultScheme) );
+
+    info.cbSize = 4;
+    ret = SystemParametersInfoW( SPI_GETHIGHCONTRAST, 0, &info, 0 );
+    ok( !ret, "succeeded with a wrong size\n" );
+    ret = SystemParametersInfoW( SPI_SETHIGHCONTRAST, 0, &info, 0 );
+    ok( !ret, "succeeded with a wrong size\n" );
+
+    /* a flag that does not switch the theme */
+    info.cbSize = sizeof(info);
+    info.dwFlags = old.dwFlags ^ HCF_HOTKEYSOUND;
+    info.lpszDefaultScheme = scheme;
+    ret = SystemParametersInfoW( SPI_SETHIGHCONTRAST, sizeof(info), &info, SPIF_UPDATEINIFILE );
+    ok( ret, "got error %lu\n", GetLastError() );
+    info.dwFlags = 0;
+    info.lpszDefaultScheme = NULL;
+    ret = SystemParametersInfoW( SPI_GETHIGHCONTRAST, 0, &info, 0 );
+    ok( ret, "got error %lu\n", GetLastError() );
+    ok( info.dwFlags == (old.dwFlags ^ HCF_HOTKEYSOUND), "got flags %#lx, expected %#lx\n", info.dwFlags, old.dwFlags ^ HCF_HOTKEYSOUND );
+    ok( info.lpszDefaultScheme && !lstrcmpW( info.lpszDefaultScheme, scheme ), "got scheme %s\n", debugstr_w(info.lpszDefaultScheme) );
+
+    /* kept for good without SPIF_UPDATEINIFILE too */
+    info.dwFlags = old.dwFlags;
+    info.lpszDefaultScheme = (WCHAR *)L"Test scheme";
+    ret = SystemParametersInfoW( SPI_SETHIGHCONTRAST, sizeof(info), &info, 0 );
+    ok( ret, "got error %lu\n", GetLastError() );
+    info.lpszDefaultScheme = NULL;
+    ret = SystemParametersInfoW( SPI_GETHIGHCONTRAST, 0, &info, 0 );
+    ok( ret, "got error %lu\n", GetLastError() );
+    ok( info.dwFlags == old.dwFlags, "got flags %#lx, expected %#lx\n", info.dwFlags, old.dwFlags );
+    ok( info.lpszDefaultScheme && !lstrcmpW( info.lpszDefaultScheme, L"Test scheme" ), "got scheme %s\n", debugstr_w(info.lpszDefaultScheme) );
+    value[0] = 0;
+    RegGetValueW( HKEY_CURRENT_USER, L"Control Panel\\Accessibility\\HighContrast", L"High Contrast Scheme", RRF_RT_REG_SZ, NULL, value, &size );
+    ok( !lstrcmpW( value, L"Test scheme" ), "got value %s\n", debugstr_w(value) );
+
+    infoA.dwFlags = old.dwFlags;
+    infoA.lpszDefaultScheme = buffer;
+    ret = SystemParametersInfoA( SPI_SETHIGHCONTRAST, sizeof(infoA), &infoA, SPIF_UPDATEINIFILE );
+    ok( ret, "got error %lu\n", GetLastError() );
+    ret = SystemParametersInfoW( SPI_GETHIGHCONTRAST, 0, &info, 0 );
+    ok( ret, "got error %lu\n", GetLastError() );
+    ok( info.dwFlags == old.dwFlags, "got flags %#lx, expected %#lx\n", info.dwFlags, old.dwFlags );
+    ok( info.lpszDefaultScheme && !lstrcmpW( info.lpszDefaultScheme, scheme ), "got scheme %s\n", debugstr_w(info.lpszDefaultScheme) );
+}
+
 static void test_SPI_SETKEYBOARDPREF( void )           /*     69 */
 {
     BOOL rc;
@@ -2642,6 +2707,7 @@ static DWORD WINAPI SysParamsThreadFunc( LPVOID lpParam )
     test_SPI_SETICONMETRICS();                  /*     46 */
     test_SPI_SETWORKAREA();                     /*     47 */
     test_SPI_SETSHOWSOUNDS();                   /*     57 */
+    test_SPI_SETHIGHCONTRAST();                 /*     67 */
     test_SPI_SETKEYBOARDPREF();                 /*     69 */
     test_SPI_SETSCREENREADER();                 /*     71 */
     test_SPI_SETFONTSMOOTHING();                /*     75 */

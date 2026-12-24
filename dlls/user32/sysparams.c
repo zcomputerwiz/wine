@@ -254,6 +254,15 @@ BOOL WINAPI SystemParametersInfoW( UINT action, UINT val, void *ptr, UINT winini
         ret = update_desktop_wallpaper();
     if (ret && action == SPI_SETCURSORS)
         reset_scheme_cursors();
+    if (ret && action == SPI_GETHIGHCONTRAST)
+    {
+        static WCHAR scheme[MAX_PATH];  /* belongs to the system, programs do not free it */
+        DWORD size = sizeof(scheme);
+
+        if (RegGetValueW( HKEY_CURRENT_USER, L"Control Panel\\Accessibility\\HighContrast", L"High Contrast Scheme",
+                          RRF_RT_REG_SZ, NULL, scheme, &size )) scheme[0] = 0;
+        ((HIGHCONTRASTW *)ptr)->lpszDefaultScheme = scheme;
+    }
     return ret;
 }
 
@@ -372,13 +381,36 @@ BOOL WINAPI SystemParametersInfoA( UINT uiAction, UINT uiParam,
 	    ret = SystemParametersInfoW( uiAction, uiParam, &tmp, fuWinIni );
 	    if (ret)
 	    {
+		static char scheme[MAX_PATH];
+
 		lphcA->dwFlags = tmp.dwFlags;
-		lphcA->lpszDefaultScheme = NULL;  /* FIXME? */
+		if (!WideCharToMultiByte( CP_ACP, 0, tmp.lpszDefaultScheme, -1, scheme, sizeof(scheme), NULL, NULL )) scheme[0] = 0;
+		lphcA->lpszDefaultScheme = scheme;
 	    }
 	}
 	else
 	    ret = FALSE;
 	break;
+    }
+
+    case SPI_SETHIGHCONTRAST:			/*     67  WINVER >= 0x400 */
+    {
+        HIGHCONTRASTW tmp;
+        HIGHCONTRASTA *info = pvParam;
+        WCHAR scheme[MAX_PATH];
+
+        if (info && info->cbSize == sizeof(HIGHCONTRASTA))
+        {
+            tmp.cbSize = sizeof(tmp);
+            tmp.dwFlags = info->dwFlags;
+            tmp.lpszDefaultScheme = NULL;
+            if (info->lpszDefaultScheme && MultiByteToWideChar( CP_ACP, 0, info->lpszDefaultScheme, -1, scheme, ARRAY_SIZE(scheme) ))
+                tmp.lpszDefaultScheme = scheme;
+            ret = SystemParametersInfoW( uiAction, uiParam, &tmp, fuWinIni );
+        }
+        else
+            ret = FALSE;
+        break;
     }
 
     case SPI_GETDESKWALLPAPER:                  /*     115 */

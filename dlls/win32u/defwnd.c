@@ -1883,9 +1883,6 @@ static void nc_paint( HWND hwnd, HRGN clip )
     if (ex_style & WS_EX_CLIENTEDGE)
         draw_rect_edge( hdc, &rect, EDGE_SUNKEN, BF_RECT | BF_ADJUST, 1 );
 
-    /* Draw the scroll-bars */
-    draw_nc_scrollbar( hwnd, hdc, style & WS_HSCROLL, style & WS_VSCROLL );
-
     /* Draw the "size-box" */
     if ((style & WS_VSCROLL) && (style & WS_HSCROLL))
     {
@@ -1897,6 +1894,9 @@ static void nc_paint( HWND hwnd, HRGN clip )
         r.top  = r.bottom - get_system_metrics( SM_CYHSCROLL ) + 1;
         fill_rect( hdc, &r, get_sys_color_brush( COLOR_BTNFACE ) );
     }
+
+    /* Draw the scroll-bars; a theme may have its own color for the size-box */
+    draw_nc_scrollbar( hwnd, hdc, style & WS_HSCROLL, style & WS_VSCROLL );
 
     NtUserReleaseDC( hwnd, hdc );
 }
@@ -2057,7 +2057,7 @@ BOOL is_pre_vista_program(void)
 /* every window with a caption has a frame as wide as a sizing frame */
 BOOL has_wide_captions(void)
 {
-    return has_modern_frames() && !is_pre_vista_program();
+    return !is_pre_vista_program() && (has_modern_frames() || is_high_contrast());
 }
 
 static BOOL has_glass_frame( HWND hwnd )
@@ -2706,6 +2706,7 @@ static LRESULT handle_nc_mouse_move( HWND hwnd, WPARAM wparam, LPARAM lparam )
     TRACE( "hwnd=%p wparam=%#lx lparam=%#lx\n", hwnd, (long)wparam, lparam );
 
     track_nc_hot( hwnd, wparam );
+    update_scroll_hover( hwnd, wparam == HTHSCROLL ? SB_HORZ : wparam == HTVSCROLL ? SB_VERT : -1 );
     if (wparam != HTHSCROLL && wparam != HTVSCROLL)
         return 0;
 

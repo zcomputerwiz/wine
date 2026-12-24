@@ -193,6 +193,7 @@ enum parameter_key
     KEYBOARDPREF_KEY,
     SCREENREADER_KEY,
     AUDIODESC_KEY,
+    HIGHCONTRAST_KEY,
     NB_PARAM_KEYS
 };
 
@@ -209,6 +210,7 @@ static const char *parameter_key_names[NB_PARAM_KEYS] =
     "Control Panel\\Accessibility\\Keyboard Preference",
     "Control Panel\\Accessibility\\Blind Access",
     "Control Panel\\Accessibility\\AudioDescription",
+    "Control Panel\\Accessibility\\HighContrast",
 };
 
 /* System parameters storage */
@@ -5985,24 +5987,14 @@ static BOOL set_rgb_entry( union sysparam_all_entry *entry, UINT int_param, void
 {
     WCHAR bufW[32];
     char buf[32];
-    HBRUSH brush;
-    HPEN pen;
 
     snprintf( buf, sizeof(buf), "%u %u %u", GetRValue(int_param), GetGValue(int_param), GetBValue(int_param) );
     asciiz_to_unicode( bufW, buf );
     if (!save_entry_string( &entry->hdr, bufW, flags )) return FALSE;
     entry->rgb.val = int_param;
     entry->hdr.loaded = TRUE;
-    if ((brush = InterlockedExchangePointer( (void **)&entry->rgb.brush, 0 )))
-    {
-        make_gdi_object_system( brush, FALSE );
-        NtGdiDeleteObjectApp( brush );
-    }
-    if ((pen = InterlockedExchangePointer( (void **)&entry->rgb.pen, 0 )))
-    {
-        make_gdi_object_system( pen, FALSE );
-        NtGdiDeleteObjectApp( pen );
-    }
+    if (entry->rgb.brush) set_solid_brush_color( entry->rgb.brush, int_param );
+    if (entry->rgb.pen) set_pen_color( entry->rgb.pen, int_param );
     return TRUE;
 }
 
@@ -6450,8 +6442,12 @@ static DWORD_ENTRY( AUDIODESC_LOCALE, 0, AUDIODESC_KEY, "Locale" );
 
 static WCHAR desk_pattern_path[MAX_PATH];
 static WCHAR desk_wallpaper_path[MAX_PATH];
+static WCHAR high_contrast_scheme[MAX_PATH];
 static PATH_ENTRY( DESKPATTERN, DESKTOP_KEY, "Pattern", desk_pattern_path );
 static PATH_ENTRY( DESKWALLPAPER, DESKTOP_KEY, "Wallpaper", desk_wallpaper_path );
+static PATH_ENTRY( HIGHCONTRASTSCHEME, HIGHCONTRAST_KEY, "High Contrast Scheme", high_contrast_scheme );
+static UINT_ENTRY( HIGHCONTRAST, HCF_AVAILABLE | HCF_HOTKEYACTIVE | HCF_CONFIRMHOTKEY | HCF_HOTKEYSOUND | HCF_INDICATOR | HCF_HOTKEYAVAILABLE,
+                   HIGHCONTRAST_KEY, "Flags" );
 
 /* byte 2 bit 0x04 is SPI_GETDROPSHADOW (menus and tooltips cast a shadow), on in Windows XP; WineExplorer turns it on */
 static BYTE user_prefs[8] = { 0x10, 0x00, 0x04, 0x80, 0x12, 0x00, 0x00, 0x00 };
@@ -7100,6 +7096,7 @@ BOOL WINAPI NtUserSystemParametersInfo( UINT action, UINT val, void *ptr, UINT w
         }
         normalize_nonclientmetrics( nm );
         if (ret && get_hidden_padding()) nm->iBorderWidth += get_hidden_padding() - padded_border;
+        if (winini & SPIF_WINE_SET_HEIGHTS) break;
         nm->iCaptionHeight = max( nm->iCaptionHeight, get_modern_caption_height( get_system_dpi() ));
         nm->iSmCaptionHeight = max( nm->iSmCaptionHeight, get_modern_caption_height( get_system_dpi() ));
         break;
@@ -7357,18 +7354,36 @@ BOOL WINAPI NtUserSystemParametersInfo( UINT action, UINT val, void *ptr, UINT w
     case SPI_GETHIGHCONTRAST:
     {
         HIGHCONTRASTW *high_contrast = ptr;
-	WARN("SPI_GETHIGHCONTRAST not fully implemented\n");
-	if (high_contrast && high_contrast->cbSize == sizeof(HIGHCONTRASTW))
-	{
-	    /* Indicate that no high contrast feature available */
-	    high_contrast->dwFlags = 0;
-	    high_contrast->lpszDefaultScheme = NULL;
-            ret = TRUE;
-	}
-	break;
+        if (high_contrast && high_contrast->cbSize == sizeof(HIGHCONTRASTW))
+        {
+            entry_HIGHCONTRAST.hdr.loaded = FALSE;  /* another process may have switched it */
+            ret = get_entry( &entry_HIGHCONTRAST, 0, &high_contrast->dwFlags );
+            invalidate_high_contrast();
+            high_contrast->lpszDefaultScheme = NULL;  /* user32 has the buffer for the name */
+        }
+        break;
     }
+    case SPI_SETHIGHCONTRAST:
+    {
+        HIGHCONTRASTW *high_contrast = ptr;
+        if (high_contrast && high_contrast->cbSize == sizeof(HIGHCONTRASTW))
+        {
+            UINT old = 0;
 
-    WINE_SPI_FIXME(SPI_SETHIGHCONTRAST);
+            /* Windows keeps both values for good and switches the theme whatever the program passes here; the shell does that when it
+             * gets the message */
+            entry_HIGHCONTRAST.hdr.loaded = FALSE;
+            get_entry( &entry_HIGHCONTRAST, 0, &old );
+            winini |= SPIF_UPDATEINIFILE;
+            if ((old | high_contrast->dwFlags) & HCF_HIGHCONTRASTON) winini |= SPIF_SENDCHANGE;
+
+            ret = set_entry( &entry_HIGHCONTRAST, high_contrast->dwFlags, NULL, winini );
+            invalidate_high_contrast();
+            if (ret && high_contrast->lpszDefaultScheme)
+                ret = set_entry( &entry_HIGHCONTRASTSCHEME, 0, high_contrast->lpszDefaultScheme, winini );
+        }
+        break;
+    }
 
     case SPI_GETKEYBOARDPREF:
         ret = get_entry( &entry_KEYBOARDPREF, val, ptr );
@@ -8177,6 +8192,19 @@ HBRUSH get_55aa_brush(void)
         }
     }
     return brush_55aa;
+}
+
+/* another process has changed the system colors */
+void reload_sys_colors(void)
+{
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE( system_colors ); i++)
+    {
+        system_colors[i].hdr.loaded = FALSE;
+        if (system_colors[i].brush) set_solid_brush_color( system_colors[i].brush, get_sys_color( i ));
+        if (system_colors[i].pen) set_pen_color( system_colors[i].pen, get_sys_color( i ));
+    }
 }
 
 HBRUSH get_sys_color_brush( unsigned int index )

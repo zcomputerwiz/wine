@@ -401,6 +401,8 @@ extern HGDIOBJ GDI_inc_ref_count( HGDIOBJ handle );
 extern BOOL GDI_dec_ref_count( HGDIOBJ handle );
 extern DWORD get_gdi_object_type( HGDIOBJ obj );
 extern void make_gdi_object_system( HGDIOBJ handle, BOOL set );
+extern void set_solid_brush_color( HBRUSH handle, COLORREF color );
+extern void set_pen_color( HPEN handle, COLORREF color );
 
 /* mapping.c */
 extern BOOL dp_to_lp( DC *dc, POINT *points, INT count );

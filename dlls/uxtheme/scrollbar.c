@@ -32,6 +32,30 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(theme_scroll);
 
+/* Styles since Windows Vista have a look for the parts of the bar that the mouse is not over while it is over another one. The arrows
+ * then have 20 pictures; 16 without that look. */
+static BOOL has_hover_states(HTHEME theme)
+{
+    int count;
+
+    return SUCCEEDED(GetThemeInt(theme, SBP_ARROWBTN, 0, TMT_IMAGECOUNT, &count)) && count >= ABS_RIGHTHOVER;
+}
+
+/* The corner between the two scroll bars of a window has the color of a button; a dark style has another color for it. win32u fills
+ * it before it draws the bars. */
+static void draw_corner(HWND hwnd, HDC dc, HTHEME theme, const RECT *vertical_bar)
+{
+    COLORREF color;
+    HBRUSH brush;
+    RECT rect;
+
+    if (!(GetWindowLongW(hwnd, GWL_STYLE) & WS_HSCROLL) || FAILED(GetThemeColor(theme, 0, 0, TMT_FILLCOLORHINT, &color))) return;
+    SetRect(&rect, vertical_bar->left, vertical_bar->bottom, vertical_bar->right, vertical_bar->bottom + GetSystemMetrics(SM_CYHSCROLL));
+    brush = CreateSolidBrush(color);
+    FillRect(dc, &rect, brush);
+    DeleteObject(brush);
+}
+
 void WINAPI UXTHEME_ScrollBarDraw(HWND hwnd, HDC dc, INT bar, enum SCROLL_HITTEST hit_test,
                                   const struct SCROLL_TRACKING_INFO *tracking_info,
                                   BOOL draw_arrows, BOOL draw_interior, RECT *rect, UINT enable_flags,
@@ -44,7 +68,7 @@ void WINAPI UXTHEME_ScrollBarDraw(HWND hwnd, HDC dc, INT bar, enum SCROLL_HITTES
     if (bar == SB_CTL)
         theme = GetWindowTheme(hwnd);
     else
-        theme = OpenThemeDataForDpi(NULL, WC_SCROLLBARW, GetDpiForWindow(hwnd));
+        theme = UXTHEME_OpenScrollBarTheme(hwnd);
 
     if (!theme)
     {
@@ -71,18 +95,31 @@ void WINAPI UXTHEME_ScrollBarDraw(HWND hwnd, HDC dc, INT bar, enum SCROLL_HITTES
         HBRUSH track_brush = NULL;
         RECT partrect;
         SIZE grippersize;
+        BOOL hover, tracking;
+
+        tracking = tracking_info->win == hwnd && tracking_info->bar == bar;
+        hover = !disabled && has_hover_states(theme)
+                && (hit_test != SCROLL_NOWHERE || tracking
+                    || (tracking_info->hit_test != SCROLL_NOWHERE && tracking_info->vertical == vertical && GetCapture() == hwnd));
 
         if (bar == SB_CTL)
-            track_brush = (HBRUSH)SendMessageW(GetParent(hwnd), WM_CTLCOLORSCROLLBAR, (WPARAM)dc, (LPARAM)hwnd);
+        {
+            HWND parent = GetParent(hwnd);
+
+            track_brush = (HBRUSH)SendMessageW(parent, WM_CTLCOLORSCROLLBAR, (WPARAM)dc, (LPARAM)hwnd);
+            /* a brush that the parent did not choose itself does not replace the track of the style */
+            if (track_brush == (HBRUSH)DefWindowProcW(parent, WM_CTLCOLORSCROLLBAR, (WPARAM)dc, (LPARAM)hwnd))
+                track_brush = NULL;
+        }
 
         if (disabled) {
             uppertrackstate = SCRBS_DISABLED;
             lowertrackstate = SCRBS_DISABLED;
             thumbstate = SCRBS_DISABLED;
         } else {
-            uppertrackstate = SCRBS_NORMAL;
-            lowertrackstate = SCRBS_NORMAL;
-            thumbstate = SCRBS_NORMAL;
+            uppertrackstate = hover ? SCRBS_HOVER : SCRBS_NORMAL;
+            lowertrackstate = hover ? SCRBS_HOVER : SCRBS_NORMAL;
+            thumbstate = hover ? SCRBS_HOVER : SCRBS_NORMAL;
 
             if (vertical == tracking_info->vertical && hit_test == tracking_info->hit_test
                 && GetCapture() == hwnd)
@@ -105,7 +142,7 @@ void WINAPI UXTHEME_ScrollBarDraw(HWND hwnd, HDC dc, INT bar, enum SCROLL_HITTES
             }
 
             /* Thumb is also shown as pressed when tracking */
-            if (tracking_info->win == hwnd && tracking_info->bar == bar)
+            if (tracking)
                 thumbstate = SCRBS_PRESSED;
         }
 
@@ -116,8 +153,8 @@ void WINAPI UXTHEME_ScrollBarDraw(HWND hwnd, HDC dc, INT bar, enum SCROLL_HITTES
                 uparrowstate = ABS_UPDISABLED;
                 downarrowstate = ABS_DOWNDISABLED;
             } else {
-                uparrowstate = ABS_UPNORMAL;
-                downarrowstate = ABS_DOWNNORMAL;
+                uparrowstate = hover ? ABS_UPHOVER : ABS_UPNORMAL;
+                downarrowstate = hover ? ABS_DOWNHOVER : ABS_DOWNNORMAL;
 
                 if (vertical == tracking_info->vertical && hit_test == tracking_info->hit_test
                     && GetCapture() == hwnd)
@@ -188,8 +225,8 @@ void WINAPI UXTHEME_ScrollBarDraw(HWND hwnd, HDC dc, INT bar, enum SCROLL_HITTES
                 leftarrowstate = ABS_LEFTDISABLED;
                 rightarrowstate = ABS_RIGHTDISABLED;
             } else {
-                leftarrowstate = ABS_LEFTNORMAL;
-                rightarrowstate = ABS_RIGHTNORMAL;
+                leftarrowstate = hover ? ABS_LEFTHOVER : ABS_LEFTNORMAL;
+                rightarrowstate = hover ? ABS_RIGHTHOVER : ABS_RIGHTNORMAL;
 
                 if (vertical == tracking_info->vertical && hit_test == tracking_info->hit_test
                     && GetCapture() == hwnd)
@@ -255,6 +292,9 @@ void WINAPI UXTHEME_ScrollBarDraw(HWND hwnd, HDC dc, INT bar, enum SCROLL_HITTES
             }
         }
     }
+
+    if (bar == SB_VERT)
+        draw_corner(hwnd, dc, theme, rect);
 
     if (bar != SB_CTL)
         CloseThemeData(theme);

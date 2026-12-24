@@ -3651,7 +3651,7 @@ static void EDIT_WM_NCPaint(HWND hwnd, HRGN region)
         RECT r;
         int cxEdge = GetSystemMetrics(SM_CXEDGE),
             cyEdge = GetSystemMetrics(SM_CYEDGE);
-        const int part = EP_EDITTEXT;
+        int part = EP_EDITTEXT;
         int state = ETS_NORMAL;
         DWORD dwStyle = GetWindowLongW(hwnd, GWL_STYLE);
 
@@ -3661,6 +3661,18 @@ static void EDIT_WM_NCPaint(HWND hwnd, HRGN region)
             state = ETS_READONLY;
         else if (GetFocus() == hwnd)
             state = ETS_FOCUSED;
+
+        /* Styles since Windows Vista have a border of its own, with other states */
+        if (IsThemePartDefined(theme, EP_EDITBORDER_NOSCROLL, 0))
+        {
+            if ((dwStyle & (WS_HSCROLL | WS_VSCROLL)) == (WS_HSCROLL | WS_VSCROLL)) part = EP_EDITBORDER_HVSCROLL;
+            else if (dwStyle & WS_VSCROLL) part = EP_EDITBORDER_VSCROLL;
+            else if (dwStyle & WS_HSCROLL) part = EP_EDITBORDER_HSCROLL;
+            else part = EP_EDITBORDER_NOSCROLL;
+
+            if (state == ETS_DISABLED) state = EPSN_DISABLED;
+            else state = GetFocus() == hwnd ? EPSN_FOCUSED : EPSN_NORMAL;
+        }
 
         GetWindowRect(hwnd, &r);
 
@@ -3672,6 +3684,8 @@ static void EDIT_WM_NCPaint(HWND hwnd, HRGN region)
         OffsetRect(&r, -r.left, -r.top);
 
         dc = GetDCEx(hwnd, region, DCX_WINDOW|DCX_INTERSECTRGN);
+        if (part != EP_EDITTEXT)
+            ExcludeClipRect(dc, r.left + cxEdge, r.top + cyEdge, r.right - cxEdge, r.bottom - cyEdge);
 
         if (IsThemeBackgroundPartiallyTransparent(theme, part, state))
             DrawThemeParentBackground(hwnd, dc, &r);

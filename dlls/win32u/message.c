@@ -3301,6 +3301,9 @@ static int peek_message( MSG *msg, const struct peek_message_filter *filter )
                 reply_message( &info, 0, &info.msg );
                 continue;
             }
+            if (info.msg.message == WM_SYSCOLORCHANGE) reload_sys_colors();
+            if (info.msg.message == WM_SYSCOLORCHANGE || info.msg.message == WM_SETTINGCHANGE || info.msg.message == WM_THEMECHANGED)
+                invalidate_high_contrast();
             break;
         case MSG_HARDWARE:
             if (size >= sizeof(msg_data->hardware))

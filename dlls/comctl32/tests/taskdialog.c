@@ -645,6 +645,60 @@ static void test_buttons(void)
     run_test(&info, IDOK, 0, FALSE, msg_press_nonexistent_radio_button, "sends click to non-existent radio buttons");
 }
 
+static HRESULT CALLBACK taskdialog_callback_proc_note(HWND hwnd, UINT notification, WPARAM wParam, LPARAM lParam, LONG_PTR ref_data)
+{
+    static const struct { const WCHAR *text, *note; } expected[] =
+    {
+        { L"One", L"" }, { L"One", L"two\nthree" }, { L"One", L"two" },
+    };
+    WCHAR text[32];
+    unsigned int i;
+    DWORD size;
+
+    if (notification != TDN_CREATED) return S_OK;
+
+    for (i = 0; i < ARRAY_SIZE(expected); i++)
+    {
+        HWND button = GetDlgItem(FindWindowExW(hwnd, NULL, L"DirectUIHWND", NULL), ID_START_BUTTON + i);
+
+        if (!button) button = GetDlgItem(hwnd, ID_START_BUTTON + i);
+        if (!button)
+        {
+            win_skip("The command link %u is not a child window.\n", i);
+            continue;
+        }
+        winetest_push_context("link %u", i);
+        GetWindowTextW(button, text, ARRAY_SIZE(text));
+        ok(!lstrcmpW(text, expected[i].text), "Got text %s.\n", wine_dbgstr_w(text));
+        size = ARRAY_SIZE(text);
+        text[0] = 0;
+        SendMessageW(button, BCM_GETNOTE, (WPARAM)&size, (LPARAM)text);
+        ok(!lstrcmpW(text, expected[i].note), "Got note %s.\n", wine_dbgstr_w(text));
+        winetest_pop_context();
+    }
+    PostMessageW(hwnd, TDM_CLICK_BUTTON, ID_START_BUTTON, 0);
+    return S_OK;
+}
+
+static void test_command_link_note(void)
+{
+    static const TASKDIALOG_BUTTON buttons[] =
+    {
+        { ID_START_BUTTON, L"One" }, { ID_START_BUTTON + 1, L"One\ntwo\nthree" }, { ID_START_BUTTON + 2, L"One\r\ntwo" },
+    };
+    TASKDIALOGCONFIG info = { sizeof(info) };
+    int button = 0;
+    HRESULT hr;
+
+    info.dwFlags = TDF_USE_COMMAND_LINKS;
+    info.pfCallback = taskdialog_callback_proc_note;
+    info.cButtons = ARRAY_SIZE(buttons);
+    info.pButtons = buttons;
+    hr = pTaskDialogIndirect(&info, &button, NULL, NULL);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok(button == ID_START_BUTTON, "Got button %d.\n", button);
+}
+
 static void test_help(void)
 {
     TASKDIALOGCONFIG info = {0};
@@ -894,6 +948,7 @@ START_TEST(taskdialog)
     test_invalid_parameters();
     test_callback();
     test_buttons();
+    test_command_link_note();
     test_help();
     test_timer();
     test_progress_bar();

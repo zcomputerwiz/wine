@@ -26,6 +26,7 @@
 #include "wingdi.h"
 #include "winuser.h"
 #include "winreg.h"
+#include "ntuser.h"
 #include "vfwmsgs.h"
 #include "uxtheme.h"
 #include "vssym32.h"
@@ -49,6 +50,18 @@ static DWORD dwThemeAppProperties = STAP_ALLOW_NONCLIENT | STAP_ALLOW_CONTROLS;
 static ATOM atWindowTheme;
 static ATOM atSubAppName;
 static ATOM atSubIdList;
+static ATOM atDarkMode;
+
+/* SetPreferredAppMode */
+enum app_mode
+{
+    APP_MODE_DEFAULT,
+    APP_MODE_ALLOW_DARK,
+    APP_MODE_FORCE_DARK,
+    APP_MODE_FORCE_LIGHT,
+};
+
+static int preferred_app_mode;
 
 static BOOL bThemeActive = FALSE;
 static WCHAR szCurrentTheme[MAX_PATH];
@@ -270,8 +283,9 @@ static BOOL UXTHEME_GetSystemMetrics(struct system_metrics *metrics)
 
     memset(&metrics->non_client_metrics, 0, sizeof(metrics->non_client_metrics));
     metrics->non_client_metrics.cbSize = sizeof(metrics->non_client_metrics);
+    /* they are written back, maybe under another frame style */
     if (!SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(metrics->non_client_metrics),
-                               &metrics->non_client_metrics, 0))
+                               &metrics->non_client_metrics, SPIF_WINE_SET_HEIGHTS))
         goto done;
     memset(&metrics->icon_title_font, 0, sizeof(metrics->icon_title_font));
     if (!SystemParametersInfoW(SPI_GETICONTITLELOGFONT, sizeof(metrics->icon_title_font),
@@ -544,6 +558,7 @@ void UXTHEME_InitSystem(HINSTANCE hInst)
     atSubAppName         = GlobalAddAtomW(L"ux_subapp");
     atSubIdList          = GlobalAddAtomW(L"ux_subidlst");
     atDialogThemeEnabled = GlobalAddAtomW(L"ux_dialogtheme");
+    atDarkMode           = GlobalAddAtomW(L"ux_darkmode");
 
     UXTHEME_LoadTheme(FALSE);
     UXTHEME_WatchThemeChanges();
@@ -557,6 +572,7 @@ void UXTHEME_UninitSystem(void)
 
     GlobalDeleteAtom(atWindowTheme);
     GlobalDeleteAtom(atSubAppName);
+    GlobalDeleteAtom(atDarkMode);
     GlobalDeleteAtom(atSubIdList);
     GlobalDeleteAtom(atDialogThemeEnabled);
 }
@@ -621,14 +637,18 @@ HRESULT WINAPI EnableTheming(BOOL fEnable)
  *
  * I'm using atoms as there may be large numbers of duplicated strings
  * and they do the work of keeping memory down as a cause of that quite nicely
+ *
+ * There is no atom with an empty name, so an empty string, with which programs turn the visual style off, is stored as this name.
  */
+static const WCHAR empty_nameW[] = L"$";
+
 static HRESULT UXTHEME_SetWindowProperty(HWND hwnd, ATOM aProp, LPCWSTR pszValue)
 {
     ATOM oldValue = (ATOM)(size_t)RemovePropW(hwnd, (LPCWSTR)MAKEINTATOM(aProp));
     if(oldValue)
         DeleteAtom(oldValue);
     if(pszValue) {
-        ATOM atValue = AddAtomW(pszValue);
+        ATOM atValue = AddAtomW(*pszValue ? pszValue : empty_nameW);
         if(!atValue
            || !SetPropW(hwnd, (LPCWSTR)MAKEINTATOM(aProp), (LPWSTR)MAKEINTATOM(atValue))) {
             HRESULT hr = HRESULT_FROM_WIN32(GetLastError());
@@ -644,7 +664,10 @@ static LPWSTR UXTHEME_GetWindowProperty(HWND hwnd, ATOM aProp, LPWSTR pszBuffer,
     ATOM atValue = (ATOM)(size_t)GetPropW(hwnd, (LPCWSTR)MAKEINTATOM(aProp));
     if(atValue) {
         if(GetAtomNameW(atValue, pszBuffer, dwLen))
+        {
+            if (!wcscmp(pszBuffer, empty_nameW)) *pszBuffer = 0;
             return pszBuffer;
+        }
         TRACE("property defined, but unable to get value\n");
     }
     return NULL;
@@ -661,6 +684,45 @@ static HTHEME open_theme_data(HWND hwnd, LPCWSTR pszClassList, DWORD flags, UINT
 HTHEME UXTHEME_OpenNonClientTheme(UINT dpi)
 {
     return open_theme_data_internal(NULL, L"Window", 0, dpi, FALSE);
+}
+
+/* Opens a class for a window with the application name of SetWindowTheme. A window with dark mode gets the sections of the style with
+ * "DarkMode_" before that name, or "DarkMode" without one, and the normal ones where the style has no such section. The parts
+ * without a window (popup menus) are dark when the program allows it. */
+static HTHEME open_theme_class(HWND hwnd, const WCHAR *app, const WCHAR *classes, UINT dpi)
+{
+    WCHAR dark[MAX_THEME_APP_NAME];
+    PTHEME_CLASS theme;
+
+    if ((hwnd ? IsDarkModeAllowedForWindow(hwnd) : IsDarkModeAllowedForApp()) && ShouldAppsUseDarkMode() &&
+        !wcsstr(classes, L"::") && (!app || wcsncmp(app, L"DarkMode", 8)))
+    {
+        lstrcpyW(dark, L"DarkMode");
+        if (app && *app)
+        {
+            lstrcatW(dark, L"_");
+            lstrcpynW(dark + 9, app, ARRAY_SIZE(dark) - 9);
+        }
+        if ((theme = MSSTYLES_OpenThemeClass(dark, classes, dpi)))
+        {
+            if (*theme->szAppName) return theme;
+            MSSTYLES_CloseThemeClass(theme);
+        }
+    }
+    return MSSTYLES_OpenThemeClass(app, classes, dpi);
+}
+
+/* The theme of the scroll bars that are a part of the window: the names given to SetWindowTheme count for them, too, and a class list
+ * replaces their class, as for controls. It is not the theme of the window itself, so GetWindowTheme must not return it. */
+HTHEME UXTHEME_OpenScrollBarTheme(HWND hwnd)
+{
+    WCHAR app[256], list[256];
+    const WCHAR *classes;
+
+    UXTHEME_CheckReload();
+    if (!bThemeActive || !(dwThemeAppProperties & STAP_ALLOW_CONTROLS)) return NULL;
+    if (!(classes = UXTHEME_GetWindowProperty(hwnd, atSubIdList, list, ARRAY_SIZE(list)))) classes = WC_SCROLLBARW;
+    return open_theme_class(hwnd, UXTHEME_GetWindowProperty(hwnd, atSubAppName, app, ARRAY_SIZE(app)), classes, GetDpiForWindow(hwnd));
 }
 
 static HTHEME open_theme_data_internal(HWND hwnd, LPCWSTR pszClassList, DWORD flags, UINT dpi, BOOL controls)
@@ -691,7 +753,7 @@ static HTHEME open_theme_data_internal(HWND hwnd, LPCWSTR pszClassList, DWORD fl
             pszUseClassList = pszClassList;
 
         if (pszUseClassList)
-            hTheme = MSSTYLES_OpenThemeClass(pszAppName, pszUseClassList, dpi);
+            hTheme = open_theme_class(hwnd, pszAppName, pszUseClassList, dpi);
     }
     if(IsWindow(hwnd))
         SetPropW(hwnd, (LPCWSTR)MAKEINTATOM(atWindowTheme), hTheme);
@@ -1365,10 +1427,11 @@ BOOL WINAPI ThemeHooksRemove(void)
 /**********************************************************************
  *      RefreshImmersiveColorPolicyState                  (UXTHEME.104)
  *
+ * The colors are read when they are needed: there is nothing to refresh.
  */
 void WINAPI RefreshImmersiveColorPolicyState(void)
 {
-    FIXME("stub\n");
+    TRACE("\n");
 }
 
 /**********************************************************************
@@ -1398,6 +1461,9 @@ BOOLEAN WINAPI ShouldAppsUseDarkMode(void)
 {
     DWORD light_theme = TRUE, light_theme_size = sizeof(light_theme);
 
+    if (preferred_app_mode == APP_MODE_FORCE_DARK) return TRUE;
+    if (preferred_app_mode == APP_MODE_FORCE_LIGHT) return FALSE;
+
     RegGetValueW(HKEY_CURRENT_USER,
                  L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
                  L"AppsUseLightTheme", RRF_RT_REG_DWORD, NULL, &light_theme, &light_theme_size);
@@ -1408,30 +1474,49 @@ BOOLEAN WINAPI ShouldAppsUseDarkMode(void)
 /**********************************************************************
  *      AllowDarkModeForWindow                          (UXTHEME.133)
  *
+ * RETURNS
+ *     What it was before.
  */
 BOOLEAN WINAPI AllowDarkModeForWindow(HWND hwnd, BOOLEAN allow)
 {
-    FIXME("%p %d: stub\n", hwnd, allow);
-    return FALSE;
+    BOOLEAN before = !!GetPropW(hwnd, (LPCWSTR)MAKEINTATOM(atDarkMode));
+
+    TRACE("%p %d\n", hwnd, allow);
+
+    if (allow) SetPropW(hwnd, (LPCWSTR)MAKEINTATOM(atDarkMode), (HANDLE)1);
+    else RemovePropW(hwnd, (LPCWSTR)MAKEINTATOM(atDarkMode));
+    return before;
+}
+
+/**********************************************************************
+ *      IsDarkModeAllowedForApp                         (UXTHEME.139)
+ *
+ */
+BOOLEAN WINAPI IsDarkModeAllowedForApp(void)
+{
+    return preferred_app_mode == APP_MODE_ALLOW_DARK || preferred_app_mode == APP_MODE_FORCE_DARK;
 }
 
 /**********************************************************************
  *      SetPreferredAppMode                             (UXTHEME.135)
  *
+ * RETURNS
+ *     The mode before.
  */
 int WINAPI SetPreferredAppMode(int app_mode)
 {
-    FIXME("%d: stub\n", app_mode);
-    return 0;
+    TRACE("%d\n", app_mode);
+    return InterlockedExchange((LONG *)&preferred_app_mode, app_mode);
 }
 
 /**********************************************************************
  *      FlushMenuThemes                                 (UXTHEME.136)
  *
+ * The theme of a menu is opened each time it is drawn: there is nothing to flush.
  */
 void WINAPI FlushMenuThemes(void)
 {
-    FIXME("stub\n");
+    TRACE("\n");
 }
 
 /**********************************************************************
@@ -1440,8 +1525,7 @@ void WINAPI FlushMenuThemes(void)
  */
 BOOLEAN WINAPI IsDarkModeAllowedForWindow(HWND hwnd)
 {
-    FIXME("%p: stub\n", hwnd);
-    return FALSE;
+    return IsDarkModeAllowedForApp() && GetPropW(hwnd, (LPCWSTR)MAKEINTATOM(atDarkMode));
 }
 
 /**********************************************************************
