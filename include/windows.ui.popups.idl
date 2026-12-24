@@ -27,7 +27,21 @@ import "windowscontracts.idl";
 import "windows.foundation.idl";
 
 namespace Windows.UI.Popups {
+    typedef enum Placement Placement;
+
     interface IUICommand;
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0)
+    ]
+    enum Placement
+    {
+        Default = 0,
+        Above   = 1,
+        Below   = 2,
+        Left    = 3,
+        Right   = 4
+    };
 
     [
         contract(Windows.Foundation.UniversalApiContract, 1.0),

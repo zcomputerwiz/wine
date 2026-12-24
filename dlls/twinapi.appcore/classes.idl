@@ -94,6 +94,7 @@ namespace Windows.Devices.Input {
 namespace Windows.UI.StartScreen {
     runtimeclass JumpList;
     runtimeclass JumpListItem;
+    runtimeclass SecondaryTile;
 }
 
 namespace Windows.Security.ExchangeActiveSyncProvisioning {
