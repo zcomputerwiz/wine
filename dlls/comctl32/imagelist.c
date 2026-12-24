@@ -145,7 +145,7 @@ static BOOL is_valid(HIMAGELIST himl);
 
 BOOL imagelist_has_alpha( HIMAGELIST himl, UINT index )
 {
-    return himl->item_flags[index] & ILIF_ALPHA;
+    return himl->item_flags && (himl->item_flags[index] & ILIF_ALPHA);
 }
 
 static inline UINT imagelist_height( UINT count )
@@ -221,7 +221,7 @@ static void add_dib_bits( HIMAGELIST himl, int pos, int count, int width, int he
                 if ((has_alpha = ((bits[i * stride + j] & 0xff000000) != 0))) break;
 
         /* also cleared: a replaced image must not keep the alpha of the one before (it would draw invisible) */
-        if (has_alpha || himl->item_flags) himl->item_flags[pos + n] = has_alpha ? ILIF_ALPHA : 0;
+        if (himl->item_flags) himl->item_flags[pos + n] = has_alpha ? ILIF_ALPHA : 0;
         if (has_alpha)
         {
 
@@ -1365,7 +1365,7 @@ ImageList_DrawIndirect (IMAGELISTDRAWPARAMS *pimldp)
     oldImageFg = SetTextColor( hImageDC, RGB( 0, 0, 0 ) );
     oldImageBk = SetBkColor( hImageDC, RGB( 0xff, 0xff, 0xff ) );
 
-    has_alpha = himl->item_flags[pimldp->i] & ILIF_ALPHA;
+    has_alpha = imagelist_has_alpha( himl, pimldp->i );
     if (!bMask && (has_alpha || (fState & ILS_ALPHA) || (fState & ILS_SATURATE)))
     {
         COLORREF colour, blend_col = CLR_NONE;
@@ -1557,7 +1557,7 @@ ImageList_Duplicate (HIMAGELIST himlSrc)
                     himlSrc->hdcMask, 0, 0, SRCCOPY);
 
 	himlDst->cCurImage = himlSrc->cCurImage;
-        memcpy( himlDst->item_flags, himlSrc->item_flags, himlDst->cCurImage * sizeof(*himlDst->item_flags) );
+        if (himlDst->item_flags && himlSrc->item_flags) memcpy( himlDst->item_flags, himlSrc->item_flags, himlDst->cCurImage * sizeof(*himlDst->item_flags) );
     }
     return himlDst;
 }
@@ -3559,7 +3559,7 @@ static HRESULT WINAPI ImageListImpl_GetItemFlags(IImageList2 *iface, int i, DWOR
     if (i < 0 || i >= This->cCurImage)
         return E_INVALIDARG;
 
-    *flags = This->item_flags[i];
+    *flags = This->item_flags ? This->item_flags[i] : 0;
 
     return S_OK;
 }
