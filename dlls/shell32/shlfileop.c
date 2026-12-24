@@ -1447,6 +1447,32 @@ static void check_flags(FILEOP_FLAGS fFlags)
         FIXME("Unsupported flags: %04x\n", fFlags);
 }
 
+/* SHFileOperationW for items out of a listing, a selection or the clipboard. Linux allows * and ? in a file's name, and
+ * SHFileOperationW takes them for a pattern: to delete "a*" would delete everything that begins with a. Windows has no such names,
+ * and no Windows function can open such a file, so nothing is done at all. */
+int file_operation_on_items(SHFILEOPSTRUCTW *op)
+{
+    WCHAR format[256], text[256 + MAX_PATH], title[64];
+    const WCHAR *path, *name;
+
+    for (path = op->pFrom; *path; path += wcslen(path) + 1)
+    {
+        if (!has_wildcard(wcsncmp(path, L"\\\\?\\", 4) ? path : path + 4)) continue;
+        WARN("%s cannot be used\n", debugstr_w(path));
+        op->fAnyOperationsAborted = TRUE;
+        if (!(op->fFlags & FOF_NOERRORUI))
+        {
+            name = PathFindFileNameW(path);
+            LoadStringW(shell32_hInstance, IDS_NAME_NOT_USABLE, format, ARRAY_SIZE(format));
+            LoadStringW(shell32_hInstance, IDS_NAME_NOT_USABLE_TITLE, title, ARRAY_SIZE(title));
+            swprintf(text, ARRAY_SIZE(text), format, has_wildcard(name) ? name : path);
+            MessageBoxW(op->hwnd, text, title, MB_OK | MB_ICONEXCLAMATION);
+        }
+        return ERROR_INVALID_NAME;
+    }
+    return SHFileOperationW(op);
+}
+
 /*************************************************************************
  * SHFileOperationW          [SHELL32.@]
  *

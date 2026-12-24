@@ -669,7 +669,7 @@ static void do_send_to(ContextMenu *This, HWND hwnd, UINT index)
         op.pFrom = paths;
         op.pTo = target->path;
         op.fFlags = FOF_ALLOWUNDO;
-        SHFileOperationW(&op);
+        file_operation_on_items(&op);
         break;
     case SEND_TO_PROGRAM:
         /* the program gets the items as arguments */
@@ -833,7 +833,7 @@ static HRESULT do_paste(ContextMenu *menu, HWND hwnd)
         {
             op.pFrom = src_paths;
             rename_copies_in_place(&op, src_paths);
-            if ((ret = SHFileOperationW(&op)))
+            if ((ret = file_operation_on_items(&op)))
             {
                 WARN("Failed to copy, ret %d.\n", ret);
                 hr = E_FAIL;
@@ -853,7 +853,7 @@ static HRESULT do_paste(ContextMenu *menu, HWND hwnd)
 
         op.pFrom = (const WCHAR *)((const char *)dropfiles + dropfiles->pFiles);
         rename_copies_in_place(&op, op.pFrom);
-        if ((ret = SHFileOperationW(&op)))
+        if ((ret = file_operation_on_items(&op)))
         {
             WARN("Failed to copy, ret %d.\n", ret);
             hr = E_FAIL;

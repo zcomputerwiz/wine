@@ -1346,10 +1346,17 @@ ISFHelper_fnDeleteItems (ISFHelper * iface, UINT cidl, LPCITEMIDLIST * apidl)
     op.wFunc = FO_DELETE;
     op.pFrom = wszPathsList;
     op.fFlags = FOF_ALLOWUNDO;
-    if (SHFileOperationW(&op))
+    if (file_operation_on_items(&op))
     {
         WARN("SHFileOperation failed\n");
         ret = E_FAIL;
+        /* nothing was touched, so there is nothing to tell the views */
+        for (wszCurrentPath = wszPathsList; *wszCurrentPath; wszCurrentPath += lstrlenW(wszCurrentPath) + 1)
+            if (wcspbrk(wszCurrentPath, L"*?"))
+            {
+                free(wszPathsList);
+                return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+            }
     }
     else
         ret = S_OK;
@@ -1851,7 +1858,7 @@ ISFDropTarget_Drop (IDropTarget * iface, IDataObject * pDataObject,
         op.pTo = target;
         /* a copy into the folder the items are in makes "Copy of" them */
         op.fFlags = FOF_ALLOWUNDO | (op.wFunc == FO_COPY && !(This->drop_effects_mask & DROPEFFECT_MOVE) ? FOF_RENAMEONCOLLISION : 0);
-        if (SHFileOperationW(&op) || op.fAnyOperationsAborted) *pdwEffect = DROPEFFECT_NONE;
+        if (file_operation_on_items(&op) || op.fAnyOperationsAborted) *pdwEffect = DROPEFFECT_NONE;
         free(target);
     }
     free(paths);
