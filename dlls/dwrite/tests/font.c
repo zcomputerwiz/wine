@@ -9983,10 +9983,10 @@ static void test_fontsetbuilder(void)
     IDWriteFontSetBuilder1 *builder1;
     DWRITE_FONT_FILE_TYPE file_type;
     DWRITE_FONT_FACE_TYPE face_type;
-    IDWriteFontSetBuilder *builder;
+    IDWriteFontSetBuilder *builder, *builder2;
     IDWriteFactory3 *factory;
     UINT32 count, i, refcount;
-    IDWriteFontSet *fontset;
+    IDWriteFontSet *fontset, *fontset2;
     IDWriteFontFile *file;
     FILETIME timestamp;
     BOOL supported;
@@ -10040,6 +10040,43 @@ static void test_fontsetbuilder(void)
         /* No attempt to eliminate duplicates. */
         count = IDWriteFontSet_GetFontCount(fontset);
         ok(count == 2, "Unexpected font count %u.\n", count);
+
+        /* The fonts of a set, twice, and one more file. */
+        hr = IDWriteFactory3_CreateFontSetBuilder(factory, &builder2);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n",hr);
+        hr = IDWriteFontSetBuilder_AddFontSet(builder2, fontset);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n",hr);
+        hr = IDWriteFontSetBuilder_AddFontSet(builder2, fontset);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n",hr);
+        hr = IDWriteFontSetBuilder_CreateFontSet(builder2, &fontset2);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n",hr);
+        count = IDWriteFontSet_GetFontCount(fontset2);
+        ok(count == 4, "Unexpected font count %u.\n", count);
+        hr = IDWriteFactory3_CreateFontCollectionFromFontSet(factory, fontset2, &collection);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n",hr);
+        count = IDWriteFontCollection1_GetFontFamilyCount(collection);
+        ok(count == 1, "Unexpected family count %u.\n", count);
+        IDWriteFontCollection1_Release(collection);
+        IDWriteFontSet_Release(fontset2);
+        IDWriteFontSetBuilder_Release(builder2);
+
+        /* The system's fonts. */
+        hr = IDWriteFactory3_GetSystemFontSet(factory, &fontset2);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n",hr);
+        i = IDWriteFontSet_GetFontCount(fontset2);
+        hr = IDWriteFactory3_CreateFontSetBuilder(factory, &builder2);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n",hr);
+        hr = IDWriteFontSetBuilder_AddFontSet(builder2, fontset2);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n",hr);
+        hr = IDWriteFontSetBuilder_AddFontSet(builder2, fontset);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n",hr);
+        IDWriteFontSet_Release(fontset2);
+        hr = IDWriteFontSetBuilder_CreateFontSet(builder2, &fontset2);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n",hr);
+        IDWriteFontSetBuilder_Release(builder2);
+        count = IDWriteFontSet_GetFontCount(fontset2);
+        ok(count == i + 2, "Unexpected font count %u, the system has %u.\n", count, i);
+        IDWriteFontSet_Release(fontset2);
 
         hr = IDWriteFontSet_GetFontFaceReference(fontset, 0, &ref);
         ok(hr == S_OK, "Unexpected hr %#lx.\n",hr);
