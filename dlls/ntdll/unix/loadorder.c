@@ -434,8 +434,10 @@ static enum loadorder version_heuristics( const UNICODE_STRING *nt_name,
     };
     static const WCHAR fileinfoW[] = {'S','t','r','i','n','g','F','i','l','e','I','n','f','o',0};
     static const WCHAR companyW[] = {'C','o','m','p','a','n','y','N','a','m','e',0};
+    static const WCHAR productW[] = {'P','r','o','d','u','c','t','N','a','m','e',0};
+    static const WCHAR officeW[] = {'M','i','c','r','o','s','o','f','t',' ','O','f','f','i','c','e',0};
 
-    struct version_entry entry;
+    struct version_entry entry, strings;
     const VS_FIXEDFILEINFO *fileinfo;
     const WCHAR *name;
     ULONG i, len;
@@ -455,8 +457,8 @@ static enum loadorder version_heuristics( const UNICODE_STRING *nt_name,
 
     if (!version_find_key( &entry, fileinfoW, &entry )) return LO_INVALID;
     /* get the first child (usually "040904B0") */
-    if (!get_version_entry( &entry, entry.child, entry.next )) return LO_INVALID;
-    if (!version_find_key( &entry, companyW, &entry )) return LO_INVALID;
+    if (!get_version_entry( &strings, entry.child, entry.next )) return LO_INVALID;
+    if (!version_find_key( &strings, companyW, &entry )) return LO_INVALID;
     if (!entry.info->type || !entry.info->val_len) return LO_INVALID;
 
     name = entry.value;
@@ -468,6 +470,16 @@ static enum loadorder version_heuristics( const UNICODE_STRING *nt_name,
         if (len < wcslen(vendors[i].name)) continue;
         if (wcsnicmp( name, vendors[i].name, wcslen(vendors[i].name) )) continue;
         break;
+    }
+
+    /* Office's own riched20.dll is another DLL than the one in Windows: Office calls exports only
+     * its copy has. The runtimes and Windows DLLs that come with Office have other product names. */
+    if (vendors[i].lo == LO_DEFAULT && version_find_key( &strings, productW, &entry ) &&
+        entry.info->type && entry.info->val_len >= wcslen(officeW) &&
+        !wcsnicmp( entry.value, officeW, wcslen(officeW) ))
+    {
+        TRACE( "preferring native for the Office file %s\n", debugstr_us( nt_name ));
+        return LO_NATIVE_BUILTIN;
     }
     TRACE( "got %s vendor %s for %s\n", debugstr_loadorder( vendors[i].lo ),
            debugstr_wn( name, len ), debugstr_us( nt_name ));
