@@ -47,6 +47,9 @@ HRESULT languages_from_iterable( IIterable_HSTRING *iterable, HSTRING **out, UIN
 extern IActivationFactory *decimal_formatter_factory;
 extern IActivationFactory *currency_formatter_factory;
 extern IActivationFactory *date_time_formatter_factory;
+/* calendar.c */
+#define ZONE_NAME_LENGTH 128
+BOOL time_zone_convert( const WCHAR *id, INT64 utc, INT64 *local, WCHAR full[ZONE_NAME_LENGTH], WCHAR abbreviated[ZONE_NAME_LENGTH] );
 HRESULT inspectable_get_iids( const GUID *const *list, ULONG count, ULONG *iid_count, IID **iids );
 HRESULT inspectable_get_class_name( const WCHAR *name, HSTRING *class_name );
 extern IActivationFactory *calendar_identifiers_factory;

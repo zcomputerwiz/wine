@@ -1551,16 +1551,15 @@ static void check_inspectable( IUnknown *unk, ULONG count, const WCHAR *class_na
     IInspectable_Release( inspectable );
 }
 
-static IDateTimeFormatter *create_date_time_formatter( IDateTimeFormatterFactory *factory, const WCHAR *template,
-                                                       const WCHAR *clock )
+static IDateTimeFormatter *create_language_formatter( IDateTimeFormatterFactory *factory, const WCHAR *template,
+                                                      const WCHAR *clock, const WCHAR *language )
 {
-    static const WCHAR *en_us[] = { L"en-US" };
     struct hstring_iterable languages;
     IDateTimeFormatter *formatter = NULL;
     HSTRING t = hstr( template ), region = hstr( L"US" ), calendar = hstr( L"GregorianCalendar" ), c = hstr( clock );
     HRESULT hr;
 
-    hstring_iterable_init( &languages, en_us, 1 );
+    hstring_iterable_init( &languages, &language, 1 );
     hr = IDateTimeFormatterFactory_CreateDateTimeFormatterContext( factory, t, &languages.IIterable_HSTRING_iface, region,
                                                                    calendar, c, &formatter );
     ok( hr == S_OK, "%s: got hr %#lx.\n", wine_dbgstr_w( template ), hr );
@@ -1569,6 +1568,11 @@ static IDateTimeFormatter *create_date_time_formatter( IDateTimeFormatterFactory
     WindowsDeleteString( calendar );
     WindowsDeleteString( c );
     return formatter;
+}
+
+static IDateTimeFormatter *create_date_time_formatter( IDateTimeFormatterFactory *factory, const WCHAR *template, const WCHAR *clock )
+{
+    return create_language_formatter( factory, template, clock, L"en-US" );
 }
 
 #define check_datetime( formatter, template, expect ) check_datetime_( __LINE__, formatter, template, expect )
@@ -1599,8 +1603,70 @@ static void check_datetime_( int line, IDateTimeFormatterFactory *factory, const
     IDateTimeFormatter_Release( formatter );
 }
 
+#define LRM L"\x200e"
+
 static void test_DateTimeFormatter(void)
 {
+    static const struct
+    {
+        const WCHAR *language, *template, *expect;
+    }
+    languages[] =
+    {
+        { L"es-ES", L"month", L"noviembre" },
+        { L"es-ES", L"day", L"17" },
+        { L"es-ES", L"year", L"2026" },
+        { L"es-ES", L"month day", L"17 de noviembre" },
+        { L"es-ES", L"month year", L"noviembre de 2026" },
+        { L"es-ES", L"year month day", L"17 de noviembre de 2026" },
+        { L"es-ES", L"month day dayofweek", L"martes, 17 de noviembre" },
+        { L"es-ES", L"year.abbreviated month day", L"17/11/26" },
+        { L"de-DE", L"month", L"November" },
+        { L"de-DE", L"month day", L"17. November" },
+        { L"de-DE", L"year month day", L"17. November 2026" },
+        { L"de-DE", L"month day dayofweek", L"Dienstag, 17. November" },
+        { L"de-DE", L"year month.numeric day", L"17.11.2026" },
+        { L"de-DE", L"hour", L"15:00" },
+        { L"ja-JP", L"year", L"2026\x5e74" },
+        { L"ja-JP", L"year.abbreviated", L"26\x5e74" },
+        { L"ja-JP", L"month", L"11\x6708" },
+        { L"ja-JP", L"day", L"17\x65e5" },
+        { L"ja-JP", L"dayofweek day", L"17\x65e5 (\x706b)" },
+        { L"ja-JP", L"month day", L"11\x6708" L"17\x65e5" },
+        { L"ja-JP", L"month.numeric day", L"11\x6708" L"17\x65e5" },
+        { L"ja-JP", L"month year", L"2026\x5e74" L"11\x6708" },
+        { L"ja-JP", L"year month day", L"2026\x5e74" L"11\x6708" L"17\x65e5" },
+        { L"ja-JP", L"year month.numeric day", L"2026\x5e74" L"11\x6708" L"17\x65e5" },
+        { L"ja-JP", L"month day dayofweek", L"11\x6708" L"17\x65e5 (\x706b)" },
+        { L"ja-JP", L"year month day dayofweek", L"2026\x5e74" L"11\x6708" L"17\x65e5 \x706b\x66dc\x65e5" },
+        { L"zh-CN", L"day", L"17\x65e5" },
+        { L"zh-CN", L"dayofweek day", L"17\x65e5 (\x661f\x671f\x4e8c)" },
+        { L"zh-CN", L"month day dayofweek", L"11\x6708" L"17\x65e5, \x661f\x671f\x4e8c" },
+        { L"ko-KR", L"year", L"2026\xb144" },
+        { L"ko-KR", L"day", L"17\xc77c" },
+        { L"ko-KR", L"dayofweek day", L"17\xc77c (\xd654\xc694\xc77c)" },
+        { L"ko-KR", L"month day", L"11\xc6d4 17\xc77c" },
+        { L"ko-KR", L"year month day", L"2026\xb144 11\xc6d4 17\xc77c" },
+        { L"ko-KR", L"month day dayofweek", L"11\xc6d4 17\xc77c \xd654\xc694\xc77c" },
+        { L"ru-RU", L"year", L"2026 \x0433." },
+        { L"ru-RU", L"month day", L"17 \x043d\x043e\x044f\x0431\x0440\x044f" },
+        { L"ru-RU", L"month day dayofweek", L"\x0432\x0442\x043e\x0440\x043d\x0438\x043a, 17 \x043d\x043e\x044f\x0431\x0440\x044f" },
+        { L"ru-RU", L"year month day", L"17 \x043d\x043e\x044f\x0431\x0440\x044f 2026 \x0433." },
+        { L"hu-HU", L"month day", L"november 17." },
+        { L"hu-HU", L"month year", L"2026. november" },
+        { L"hu-HU", L"month day dayofweek", L"november 17., kedd" },
+        { L"hu-HU", L"year month day", L"2026. november 17." },
+        { L"en-GB", L"month day", L"17 November" },
+        { L"en-US", L"year month day", L"November 17, 2026" },
+    };
+    static const WCHAR *const refused[] =
+    {
+        L"nonsense", L"minute", L"second", L"minute second", L"hour second", L"day year",
+        L"dayofweek month", L"dayofweek year", L"year hour", L"day hour minute", L"day day", L"shortdate year",
+        L"ShortDate", L"month.integer", L"day.integer", L"year.numeric", L"shorttime timezone.full", L"{hour}",
+        L"{hour.integer", L"{nonsense}", L"{YEAR.FULL}", L"{hour.integer(0)}", L"{hour.integer(10)}", L"{year.full()}",
+        L"a{b}", L"}", L"text only",
+    };
     static const WCHAR *class_name = L"Windows.Globalization.DateTimeFormatting.DateTimeFormatter";
     IDateTimeFormatterStatics *statics;
     IDateTimeFormatterFactory *creator;
@@ -1608,6 +1674,7 @@ static void test_DateTimeFormatter(void)
     IActivationFactory *factory;
     IInspectable *instance;
     DateTime when;
+    unsigned int i;
     HSTRING str;
     HRESULT hr;
     YearFormat year;
@@ -1625,23 +1692,145 @@ static void test_DateTimeFormatter(void)
     ok( hr == S_OK, "got hr %#lx.\n", hr );
 
     /* en-US, 12 hours, UTC */
-    check_datetime( creator, L"shortdate", L"11/17/2026" );
-    check_datetime( creator, L"longdate", L"Tuesday, November 17, 2026" );
-    check_datetime( creator, L"shorttime", L"3:45 PM" );
-    check_datetime( creator, L"longtime", L"3:45:30 PM" );
-    check_datetime( creator, L"year", L"2026" );
-    check_datetime( creator, L"year.abbreviated", L"26" );
-    check_datetime( creator, L"month.full", L"November" );
-    check_datetime( creator, L"month.abbreviated day", L"Nov 17" );
-    check_datetime( creator, L"month.numeric day", L"11/17" );
-    check_datetime( creator, L"day", L"17" );
-    check_datetime( creator, L"dayofweek.full", L"Tuesday" );
-    check_datetime( creator, L"dayofweek.abbreviated", L"Tue" );
-    check_datetime( creator, L"day dayofweek.full month year", L"Tuesday, November 17, 2026" );
-    check_datetime( creator, L"shortdate shorttime", L"11/17/2026 3:45 PM" );
-    check_datetime( creator, L"hour", L"3 PM" );
-    check_datetime( creator, L"minute second", L"45:30" );
-    check_datetime( creator, L"nonsense", L"11/17/2026" );
+    check_datetime( creator, L"shortdate", LRM L"11" LRM L"/" LRM L"17" LRM L"/" LRM L"2026" );
+    check_datetime( creator, L"longdate", LRM L"Tuesday" LRM L", " LRM L"November" LRM L" " LRM L"17" LRM L", " LRM L"2026" );
+    check_datetime( creator, L"shorttime", LRM L"3" LRM L":" LRM L"45" LRM L" " LRM L"PM" );
+    check_datetime( creator, L"longtime", LRM L"3" LRM L":" LRM L"45" LRM L":" LRM L"30" LRM L" " LRM L"PM" );
+    check_datetime( creator, L"year", LRM L"2026" );
+    check_datetime( creator, L"year.full", LRM L"2026" );
+    check_datetime( creator, L"year.abbreviated", LRM L"26" );
+    check_datetime( creator, L"month", LRM L"November" );
+    check_datetime( creator, L"month.full", LRM L"November" );
+    check_datetime( creator, L"month.numeric", LRM L"11" );
+    check_datetime( creator, L"month.abbreviated day", LRM L"Nov" LRM L" " LRM L"17" );
+    check_datetime( creator, L"month.numeric day", LRM L"11" LRM L"/" LRM L"17" );
+    check_datetime( creator, L"month day", LRM L"November" LRM L" " LRM L"17" );
+    check_datetime( creator, L"month year", LRM L"November" LRM L" " LRM L"2026" );
+    check_datetime( creator, L"month.numeric year", LRM L"November" LRM L" " LRM L"2026" );
+    check_datetime( creator, L"year.abbreviated month day", LRM L"11" LRM L"/" LRM L"17" LRM L"/" LRM L"26" );
+    check_datetime( creator, L"day", LRM L"17" );
+    check_datetime( creator, L"dayofweek.full", LRM L"Tuesday" );
+    check_datetime( creator, L"dayofweek.abbreviated", LRM L"Tue" );
+    check_datetime( creator, L"dayofweek day", LRM L"Tue" LRM L" " LRM L"17" );
+    check_datetime( creator, L"day dayofweek.full month year", LRM L"Tuesday" LRM L", " LRM L"November" LRM L" " LRM L"17" LRM L", " LRM L"2026" );
+    check_datetime( creator, L"dayofweek.abbreviated month.abbreviated day", LRM L"Tue" LRM L", " LRM L"Nov" LRM L" " LRM L"17" );
+    check_datetime( creator, L"dayofweek hour minute", LRM L"Tuesday" LRM L" " LRM L"3" LRM L":" LRM L"45" LRM L" " LRM L"PM" );
+    check_datetime( creator, L"shortdate shorttime", LRM L"11" LRM L"/" LRM L"17" LRM L"/" LRM L"2026" LRM L" " LRM L"3" LRM L":" LRM L"45" LRM L" " LRM L"PM" );
+    check_datetime( creator, L"shorttime shortdate", LRM L"11" LRM L"/" LRM L"17" LRM L"/" LRM L"2026" LRM L" " LRM L"3" LRM L":" LRM L"45" LRM L" " LRM L"PM" );
+    check_datetime( creator, L"hour", LRM L"3" LRM L" " LRM L"PM" );
+    check_datetime( creator, L"hour timezone", LRM L"3" LRM L" " LRM L"PM" LRM L" " LRM L"UTC" );
+    check_datetime( creator, L"timezone.full", LRM L"Coordinated Universal Time" );
+    check_datetime( creator, L"{hour.integer}:{minute.integer(2)}", L"3:45" );
+    check_datetime( creator, L"{hour.integer(2)}{period.abbreviated(1)}", L"03P" );
+    check_datetime( creator, L"at {hour.integer} o'clock", L"at 3 o'clock" );
+    check_datetime( creator, L"{second.integer(3)}", L"030" );
+    check_datetime( creator, L"{month.integer(1)}/{day.integer}/{year.abbreviated}", L"11/17/26" );
+    check_datetime( creator, L"{month.solo.abbreviated} {year.full(2)}", L"Nov 2026" );
+    check_datetime( creator, L"{dayofweek.abbreviated(2)} {dayofweek.solo.full}", L"Tu Tuesday" );
+    check_datetime( creator, L"{timezone.abbreviated}", L"UTC" );
+    check_datetime( creator, L"{openbrace}{day.integer}{closebrace}", L"{17}" );
+    check_datetime( creator, L"{day.integer}}", L"17}" );
+
+    /* parts of a date in languages that have words between or behind them */
+    for (i = 0; i < ARRAY_SIZE(languages); i++)
+    {
+        IDateTimeFormatter2 *formatter2;
+
+        winetest_push_context( "%s %s", debugstr_w( languages[i].language ), debugstr_w( languages[i].template ) );
+        formatter = create_language_formatter( creator, languages[i].template, L"24HourClock", languages[i].language );
+        if (formatter)
+        {
+            when.UniversalTime = datetime( 2026, 11, 17, 15, 45, 30, 0 );
+            IDateTimeFormatter_QueryInterface( formatter, &IID_IDateTimeFormatter2, (void **)&formatter2 );
+            hr = IDateTimeFormatter2_FormatUsingTimeZone( formatter2, when, hstr( L"utc" ), &str );
+            ok( hr == S_OK, "got hr %#lx.\n", hr );
+            if (SUCCEEDED(hr))
+            {
+                WCHAR plain[128];
+                const WCHAR *p;
+                UINT32 n = 0;
+
+                /* the marks were checked above; the kind of a space is the locale data's */
+                for (p = WindowsGetStringRawBuffer( str, NULL ); *p && n < ARRAY_SIZE(plain) - 1; p++) if (*p != 0x200e) plain[n++] = *p == 0x202f || *p == 0xa0 ? ' ' : *p;
+                plain[n] = 0;
+                ok( !wcscmp( plain, languages[i].expect ), "got %s, expected %s.\n", debugstr_w( plain ), debugstr_w( languages[i].expect ) );
+                WindowsDeleteString( str );
+            }
+            IDateTimeFormatter2_Release( formatter2 );
+            IDateTimeFormatter_Release( formatter );
+        }
+        winetest_pop_context();
+    }
+
+    for (i = 0; i < ARRAY_SIZE(refused); i++)
+    {
+        static const WCHAR *en_us[] = { L"en-US" };
+        struct hstring_iterable languages;
+
+        hstring_iterable_init( &languages, en_us, 1 );
+        formatter = (void *)0xdeadbeef;
+        hr = IDateTimeFormatterFactory_CreateDateTimeFormatterContext( creator, hstr( refused[i] ), &languages.IIterable_HSTRING_iface,
+                                                                       hstr( L"US" ), hstr( L"GregorianCalendar" ), hstr( L"12HourClock" ),
+                                                                       &formatter );
+        ok( hr == E_INVALIDARG, "%s: got hr %#lx.\n", debugstr_w( refused[i] ), hr );
+        if (SUCCEEDED(hr)) IDateTimeFormatter_Release( formatter );
+    }
+
+    /* a pattern has no template; a template's words are sorted */
+    formatter = create_date_time_formatter( creator, L"{hour.integer}", L"24HourClock" );
+    if (formatter)
+    {
+        IVectorView_HSTRING *patterns;
+        IDateTimeFormatter2 *formatter2;
+        HourFormat hour = 9;
+
+        check_str( IDateTimeFormatter_get_Template( formatter, &str ), L"" );
+        hr = IDateTimeFormatter_get_Patterns( formatter, &patterns );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        check_str( IVectorView_HSTRING_GetAt( patterns, 0, &str ), L"{hour.integer}" );
+        IVectorView_HSTRING_Release( patterns );
+        hr = IDateTimeFormatter_get_IncludeHour( formatter, &hour );
+        ok( hr == S_OK && hour == HourFormat_None, "got hr %#lx, %d.\n", hr, hour );
+
+        /* other time zones, and one that does not exist */
+        IDateTimeFormatter_QueryInterface( formatter, &IID_IDateTimeFormatter2, (void **)&formatter2 );
+        when.UniversalTime = datetime( 2026, 7, 17, 15, 45, 30, 0 );
+        check_str( IDateTimeFormatter2_FormatUsingTimeZone( formatter2, when, hstr( L"America/New_York" ), &str ), L"11" );
+        check_str( IDateTimeFormatter2_FormatUsingTimeZone( formatter2, when, hstr( L"Europe/London" ), &str ), L"16" );
+        check_str( IDateTimeFormatter2_FormatUsingTimeZone( formatter2, when, hstr( L"Asia/Tokyo" ), &str ), L"0" );
+        check_str( IDateTimeFormatter2_FormatUsingTimeZone( formatter2, when, hstr( L"europe/berlin" ), &str ), L"17" );
+        hr = IDateTimeFormatter2_FormatUsingTimeZone( formatter2, when, hstr( L"Nowhere/Land" ), &str );
+        ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
+        hr = IDateTimeFormatter2_FormatUsingTimeZone( formatter2, when, NULL, &str );
+        ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
+        hr = IDateTimeFormatter2_FormatUsingTimeZone( formatter2, when, hstr( L"Z" ), &str );
+        ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
+        IDateTimeFormatter2_Release( formatter2 );
+        IDateTimeFormatter_Release( formatter );
+    }
+    formatter = create_date_time_formatter( creator, L"minute hour", L"24HourClock" );
+    if (formatter)
+    {
+        IVectorView_HSTRING *patterns;
+
+        check_str( IDateTimeFormatter_get_Template( formatter, &str ), L"hour minute" );
+        hr = IDateTimeFormatter_get_Patterns( formatter, &patterns );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        check_str( IVectorView_HSTRING_GetAt( patterns, 0, &str ), LRM L"{hour.integer}" LRM L":" LRM L"{minute.integer(2)}" );
+        IVectorView_HSTRING_Release( patterns );
+        IDateTimeFormatter_Release( formatter );
+    }
+    formatter = create_date_time_formatter( creator, L"hour", L"24HourClock" );
+    if (formatter)
+    {
+        IVectorView_HSTRING *patterns;
+
+        hr = IDateTimeFormatter_get_Patterns( formatter, &patterns );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        check_str( IVectorView_HSTRING_GetAt( patterns, 0, &str ), LRM L"{hour.integer}" LRM L":" LRM L"00" );
+        IVectorView_HSTRING_Release( patterns );
+        IDateTimeFormatter_Release( formatter );
+    }
 
     formatter = create_date_time_formatter( creator, L"shorttime", L"24HourClock" );
     if (formatter)
@@ -1651,7 +1840,7 @@ static void test_DateTimeFormatter(void)
 
         IDateTimeFormatter_QueryInterface( formatter, &IID_IDateTimeFormatter2, (void **)&formatter2 );
         when.UniversalTime = datetime( 2026, 11, 17, 15, 45, 30, 0 );
-        check_str( IDateTimeFormatter2_FormatUsingTimeZone( formatter2, when, zone, &str ), L"15:45" );
+        check_str( IDateTimeFormatter2_FormatUsingTimeZone( formatter2, when, zone, &str ), LRM L"15" LRM L":" LRM L"45" );
         check_str( IDateTimeFormatter_get_Clock( formatter, &str ), L"24HourClock" );
         check_str( IDateTimeFormatter_get_Calendar( formatter, &str ), L"GregorianCalendar" );
         check_str( IDateTimeFormatter_get_Template( formatter, &str ), L"shorttime" );
@@ -1684,6 +1873,15 @@ static void test_DateTimeFormatter(void)
         ok( hr == S_OK && month == MonthFormat_Default, "got hr %#lx, %d.\n", hr, month );
         IDateTimeFormatter_Release( formatter );
     }
+
+    /* the enumerations: what is refused as a template is here too */
+    hr = IDateTimeFormatterFactory_CreateDateTimeFormatterTime( creator, HourFormat_None, MinuteFormat_Default, SecondFormat_None, &formatter );
+    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
+    hr = IDateTimeFormatterFactory_CreateDateTimeFormatterTime( creator, HourFormat_None, MinuteFormat_None, SecondFormat_None, &formatter );
+    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
+    hr = IDateTimeFormatterFactory_CreateDateTimeFormatterDate( creator, YearFormat_Default, MonthFormat_None, DayFormat_Default,
+                                                                DayOfWeekFormat_None, &formatter );
+    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
 
     hr = IDateTimeFormatterFactory_CreateDateTimeFormatterDate( creator, YearFormat_Full, MonthFormat_Full,
                                                                 DayFormat_Default, DayOfWeekFormat_None,
