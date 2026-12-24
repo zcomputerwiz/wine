@@ -261,6 +261,7 @@ typedef struct tagLISTVIEW_INFO
   RANGES selectionRanges;
   INT nSelectionMark;           /* item to start next multiselection from */
   INT nHotItem;
+  INT nThemeHotItem;            /* the item under the mouse if the theme draws items, else -1 */
 
   /* columns */
   HDPA hdpaColumns;		/* array of COLUMN_INFO pointers */
@@ -1106,6 +1107,25 @@ static inline DWORD notify_customdraw (const LISTVIEW_INFO *infoPtr, DWORD dwDra
     return result;
 }
 
+/* The theme of the window if it has a look for items, else NULL. Only the themes made for Explorer have it
+ * (SetWindowTheme with "Explorer"); items have the system's selection colors otherwise. */
+static HTHEME LISTVIEW_GetItemTheme(const LISTVIEW_INFO *infoPtr)
+{
+    HTHEME theme = GetWindowTheme(infoPtr->hwndSelf);
+
+    return theme && IsThemePartDefined(theme, LVP_LISTITEM, 0) ? theme : NULL;
+}
+
+/* The state in which the theme draws an item, 0 for a plain one */
+static int LISTVIEW_GetItemThemeState(const LISTVIEW_INFO *infoPtr, const LVITEMW *item)
+{
+    BOOL hot = item->iItem == infoPtr->nThemeHotItem;
+
+    if ((item->state & LVIS_SELECTED) && (infoPtr->bFocus || (infoPtr->dwStyle & LVS_SHOWSELALWAYS)))
+        return hot ? LISS_HOTSELECTED : infoPtr->bFocus ? LISS_SELECTED : LISS_SELECTEDNOTFOCUS;
+    return hot ? LISS_HOT : 0;
+}
+
 static void prepaint_setup (const LISTVIEW_INFO *infoPtr, HDC hdc, const NMLVCUSTOMDRAW *cd, BOOL SubItem)
 {
     COLORREF backcolor, textcolor;
@@ -1116,7 +1136,7 @@ static void prepaint_setup (const LISTVIEW_INFO *infoPtr, HDC hdc, const NMLVCUS
     /* apparently, for selected items, we have to override the returned values */
     if (!SubItem)
     {
-        if (cd->nmcd.uItemState & CDIS_SELECTED)
+        if ((cd->nmcd.uItemState & CDIS_SELECTED) && !LISTVIEW_GetItemTheme(infoPtr))
         {
             if (infoPtr->bFocus)
             {
@@ -1782,6 +1802,15 @@ static inline void LISTVIEW_InvalidateItem(const LISTVIEW_INFO *infoPtr, INT nIt
 
     LISTVIEW_GetItemBox(infoPtr, nItem, &rcBox);
     LISTVIEW_InvalidateRect(infoPtr, &rcBox);
+}
+
+/* the item that the theme draws as the one under the mouse, or -1 */
+static void LISTVIEW_SetThemeHotItem(LISTVIEW_INFO *infoPtr, INT nItem)
+{
+    if (nItem == infoPtr->nThemeHotItem) return;
+    LISTVIEW_InvalidateItem(infoPtr, infoPtr->nThemeHotItem);
+    infoPtr->nThemeHotItem = nItem;
+    LISTVIEW_InvalidateItem(infoPtr, nItem);
 }
 
 static inline void LISTVIEW_InvalidateSubItem(const LISTVIEW_INFO *infoPtr, INT nItem, INT nSubItem)
@@ -4389,6 +4418,16 @@ static LRESULT LISTVIEW_MouseMove(LISTVIEW_INFO *infoPtr, WORD fwKeys, INT x, IN
         }
     }
 
+    if (LISTVIEW_GetItemTheme(infoPtr))
+    {
+        TRACKMOUSEEVENT leave = { sizeof(leave), TME_LEAVE, infoPtr->hwndSelf };
+
+        ht.pt = pt;
+        LISTVIEW_HitTest(infoPtr, &ht, TRUE, TRUE);
+        if (ht.iItem != infoPtr->nThemeHotItem) LISTVIEW_SetThemeHotItem(infoPtr, ht.iItem);
+        if (ht.iItem != -1) _TrackMouseEvent(&leave);
+    }
+
     /* see if we are supposed to be tracking mouse hovering */
     if (LISTVIEW_IsHotTracking(infoPtr)) {
         TRACKMOUSEEVENT trackinfo;
@@ -4909,6 +4948,8 @@ static void LISTVIEW_DrawItemPart(LISTVIEW_INFO *infoPtr, LVITEMW *item, const N
     HIMAGELIST himl;
     UINT format;
     RECT *focus;
+    HTHEME theme = LISTVIEW_GetItemTheme(infoPtr);
+    int theme_state;
 
     /* now check if we need to update the focus rectangle */
     focus = infoPtr->bFocus && (item->state & LVIS_FOCUSED) ? &infoPtr->rcFocus : 0;
@@ -4950,8 +4991,34 @@ static void LISTVIEW_DrawItemPart(LISTVIEW_INFO *infoPtr, LVITEMW *item, const N
 
     /* a selected item has its highlight also on a transparent text background (a watermark) */
     if (nmlvcd->clrTextBk != CLR_NONE ||
-        ((item->state & LVIS_SELECTED) && (infoPtr->bFocus || (infoPtr->dwStyle & LVS_SHOWSELALWAYS))))
+        (!theme && (item->state & LVIS_SELECTED) && (infoPtr->bFocus || (infoPtr->dwStyle & LVS_SHOWSELALWAYS))))
         ExtTextOutW(nmlvcd->nmcd.hdc, background->left, background->top, ETO_OPAQUE, background, NULL, 0, NULL);
+
+    /* the theme's look is a veil over the background */
+    if (theme && (theme_state = LISTVIEW_GetItemThemeState(infoPtr, item)))
+    {
+        if (infoPtr->uView == LV_VIEW_DETAILS && (infoPtr->dwLvExStyle & LVS_EX_FULLROWSELECT))
+        {
+            /* one box for the row, of which each column draws its part */
+            RECT row = rcBox, cell = rcBox;
+
+            row.left = pos->x;
+            row.right = pos->x + infoPtr->nItemWidth;
+            if (!item->iSubItem && DPA_GetPtrCount(infoPtr->hdpaColumns) > 0)
+            {
+                cell.left = pos->x + LISTVIEW_GetColumnInfo(infoPtr, 0)->rcHeader.left;
+                cell.right = pos->x + LISTVIEW_GetColumnInfo(infoPtr, 0)->rcHeader.right;
+            }
+            DrawThemeBackground(theme, nmlvcd->nmcd.hdc, LVP_LISTITEM, theme_state, &row, &cell);
+        }
+        else if (!item->iSubItem)
+        {
+            RECT box;
+
+            UnionRect(&box, &rcIcon, infoPtr->uView == LV_VIEW_ICON || infoPtr->uView == LV_VIEW_TILE ? &rcLabel : &rcSelect);
+            DrawThemeBackground(theme, nmlvcd->nmcd.hdc, LVP_LISTITEM, theme_state, &box, NULL);
+        }
+    }
 
     if (item->state & LVIS_FOCUSED)
     {
@@ -5002,7 +5069,7 @@ static void LISTVIEW_DrawItemPart(LISTVIEW_INFO *infoPtr, LVITEMW *item, const N
 
         TRACE("iImage=%d\n", item->iImage);
 
-        if (item->state & (LVIS_SELECTED | LVIS_CUT) && infoPtr->bFocus)
+        if (item->state & (theme ? LVIS_CUT : LVIS_SELECTED | LVIS_CUT) && infoPtr->bFocus)
             style = ILD_SELECTED;
         else
             style = ILD_NORMAL;
@@ -10049,6 +10116,7 @@ static LRESULT LISTVIEW_NCCreate(HWND hwnd, WPARAM wParam, const CREATESTRUCTW *
   infoPtr->nFocusedItem = -1;
   infoPtr->nSelectionMark = -1;
   infoPtr->nHotItem = -1;
+  infoPtr->nThemeHotItem = -1;
   infoPtr->redraw = TRUE;
   infoPtr->bNoItemMetrics = TRUE;
   infoPtr->notify_mask = NOTIFY_MASK_UNMASK_ALL;
@@ -12353,6 +12421,10 @@ LISTVIEW_WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
 
   case WM_MOUSEMOVE:
     return LISTVIEW_MouseMove (infoPtr, (WORD)wParam, (SHORT)LOWORD(lParam), (SHORT)HIWORD(lParam));
+
+  case WM_MOUSELEAVE:
+    LISTVIEW_SetThemeHotItem(infoPtr, -1);
+    return 0;
 
   case WM_MOUSEHOVER:
     return LISTVIEW_MouseHover(infoPtr, (SHORT)LOWORD(lParam), (SHORT)HIWORD(lParam));

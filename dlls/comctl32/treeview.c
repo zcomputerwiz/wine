@@ -309,10 +309,20 @@ TREEVIEW_CreateBoldUnderlineFont(HFONT hfont)
     return CreateFontIndirectW(&font);
 }
 
+/* The theme of the window if it has a look for items, else NULL. Only the themes made for Explorer have it
+ * (SetWindowTheme with "Explorer"); items have the system's selection colors otherwise. */
+static HTHEME
+TREEVIEW_GetItemTheme(const TREEVIEW_INFO *infoPtr)
+{
+    HTHEME theme = GetWindowTheme(infoPtr->hwnd);
+
+    return theme && IsThemePartDefined(theme, TVP_TREEITEM, 0) ? theme : NULL;
+}
+
 static inline HFONT
 TREEVIEW_FontForItem(const TREEVIEW_INFO *infoPtr, const TREEVIEW_ITEM *item)
 {
-    if ((infoPtr->dwStyle & TVS_TRACKSELECT) && (item == infoPtr->hotItem))
+    if ((infoPtr->dwStyle & TVS_TRACKSELECT) && (item == infoPtr->hotItem) && !TREEVIEW_GetItemTheme(infoPtr))
         return item->state & TVIS_BOLD ? infoPtr->hBoldUnderlineFont : infoPtr->hUnderlineFont;
     if (item->state & TVIS_BOLD)
         return infoPtr->hBoldFont;
@@ -2585,6 +2595,8 @@ TREEVIEW_DrawItem(const TREEVIEW_INFO *infoPtr, HDC hdc, TREEVIEW_ITEM *item)
     int centery;
     BOOL inFocus = (GetFocus() == infoPtr->hwnd);
     NMTVCUSTOMDRAW nmcdhdr;
+    HTHEME theme = TREEVIEW_GetItemTheme(infoPtr);
+    int theme_state = 0;
 
     TREEVIEW_UpdateDispInfo(infoPtr, item, CALLBACK_MASK_ALL);
 
@@ -2598,6 +2610,7 @@ TREEVIEW_DrawItem(const TREEVIEW_INFO *infoPtr, HDC hdc, TREEVIEW_ITEM *item)
 	((item->state & TVIS_SELECTED) && (!infoPtr->focusedItem || item == infoPtr->focusedItem) &&
 	 (inFocus || (infoPtr->dwStyle & TVS_SHOWSELALWAYS))))
     {
+	theme_state = (item->state & TVIS_DROPHILITED) || inFocus ? TREIS_SELECTED : TREIS_SELECTEDNOTFOCUS;
 	if ((item->state & TVIS_DROPHILITED) || inFocus)
 	{
 	    nmcdhdr.clrTextBk = comctl32_color.clrHighlight;
@@ -2616,7 +2629,15 @@ TREEVIEW_DrawItem(const TREEVIEW_INFO *infoPtr, HDC hdc, TREEVIEW_ITEM *item)
 	    nmcdhdr.clrText = comctl32_color.clrHighlight;
 	else
 	    nmcdhdr.clrText = GETTXTCOLOR(infoPtr->clrText);
+	if ((infoPtr->dwStyle & TVS_TRACKSELECT) && item == infoPtr->hotItem) theme_state = TREIS_HOT;
     }
+    if (theme)
+    {
+	/* the theme's look is a veil over the plain background */
+	nmcdhdr.clrTextBk = GETBKCOLOR(infoPtr->clrBk);
+	nmcdhdr.clrText = GETTXTCOLOR(infoPtr->clrText);
+    }
+    else theme_state = 0;
 
     hOldFont = SelectObject(hdc, TREEVIEW_FontForItem(infoPtr, item));
     oldTextColor = SetTextColor(hdc, nmcdhdr.clrText);
@@ -2651,6 +2672,7 @@ TREEVIEW_DrawItem(const TREEVIEW_INFO *infoPtr, HDC hdc, TREEVIEW_ITEM *item)
         HBRUSH brush = CreateSolidBrush(nmcdhdr.clrTextBk);
         FillRect(hdc, &item->rect, brush);
         DeleteObject(brush);
+        if (theme_state) DrawThemeBackground(theme, hdc, TVP_TREEITEM, theme_state, &item->rect, NULL);
     }
 
     TREEVIEW_DrawItemLines(infoPtr, hdc, item);
@@ -2741,6 +2763,23 @@ TREEVIEW_DrawItem(const TREEVIEW_INFO *infoPtr, HDC hdc, TREEVIEW_ITEM *item)
 	    GetTextExtentPoint32W(hdc, item->pszText, lstrlenW(item->pszText), &sz);
 
 	    align = SetTextAlign(hdc, TA_LEFT | TA_TOP);
+	    if (theme_state)
+	    {
+		int mode = SetBkMode(hdc, TRANSPARENT);
+
+		if (!TREEVIEW_IsFullRowSelect(infoPtr))
+		{
+		    HBRUSH brush = CreateSolidBrush(nmcdhdr.clrTextBk);
+
+		    FillRect(hdc, &rcText, brush);
+		    DeleteObject(brush);
+		    DrawThemeBackground(theme, hdc, TVP_TREEITEM, theme_state, &rcText, NULL);
+		}
+		ExtTextOutW(hdc, rcText.left + 2, (rcText.top + rcText.bottom - sz.cy) / 2, ETO_CLIPPED, &rcText,
+			    item->pszText, lstrlenW(item->pszText), NULL);
+		SetBkMode(hdc, mode);
+	    }
+	    else
 	    ExtTextOutW(hdc, rcText.left + 2, (rcText.top + rcText.bottom - sz.cy) / 2,
 		        ETO_CLIPPED | ETO_OPAQUE,
 			&rcText,
@@ -2750,7 +2789,7 @@ TREEVIEW_DrawItem(const TREEVIEW_INFO *infoPtr, HDC hdc, TREEVIEW_ITEM *item)
 	    SetTextAlign(hdc, align);
 
 	    /* Draw focus box around the selected item */
-	    if ((item == infoPtr->selectedItem) && inFocus)
+	    if ((item == infoPtr->selectedItem) && inFocus && !theme)
 	    {
 		DrawFocusRect(hdc,&rcText);
 	    }

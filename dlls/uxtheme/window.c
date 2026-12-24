@@ -1283,8 +1283,40 @@ static BOOL draw_modern_nc_frame(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWO
     return paint_modern_nc(hwnd, hdc, rect, style, ex_style, flags, FALSE, 0);
 }
 
+/* Parts of menus, for win32u. Only a style that has the menu parts of Windows Vista and later draws them: the menus of
+ * Windows XP's styles have the system colors. */
+static DWORD draw_menu_part(HWND hwnd, HDC hdc, const RECT *rect, int part, int state)
+{
+    COLORREF color = GetSysColor(COLOR_MENUTEXT);
+    HTHEME theme;
+
+    /* without the window, whose theme handle belongs to the program */
+    if (!(theme = OpenThemeDataForDpi(NULL, L"Menu", hwnd ? GetDpiForWindow(hwnd) : GetDpiForSystem()))) return 0;
+    if (!IsThemePartDefined(theme, MENU_POPUPITEM, 0))
+    {
+        CloseThemeData(theme);
+        return 0;
+    }
+    if (hdc)
+    {
+        /* the parts that came with Windows 11; older styles have one look for the mouse and the keyboard */
+        if (part == MENU_POPUPITEMKBFOCUS && !IsThemePartDefined(theme, part, 0))
+        {
+            part = MENU_POPUPITEM_FOCUSABLE;
+            state = state == 2 ? MPI_DISABLEDHOT : MPI_HOT;
+        }
+        if (part == MENU_POPUPITEM_FOCUSABLE && !IsThemePartDefined(theme, part, 0)) part = MENU_POPUPITEM;
+        DrawThemeBackground(theme, hdc, part, state, rect, NULL);
+        GetThemeColor(theme, part, state, TMT_TEXTCOLOR, &color);
+    }
+    CloseThemeData(theme);
+    return NCFRAME_MENU_DRAWN | color;
+}
+
 BOOL WINAPI UXTHEME_NonClientFrameDraw(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex_style, UINT flags)
 {
+    if (flags & NCFRAME_MENU) return draw_menu_part(hwnd, hdc, &rect, style, ex_style);
+
     /* win32u reads the settings again after each theme change, also where no window of ours heard of it */
     if (!(flags & NCFRAME_DWM_FRAME_EFFECTS) != !get_dwm_frame_effects() ||
         ((flags & NCFRAME_DWM_FRAME_EFFECTS) &&

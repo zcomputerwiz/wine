@@ -26,6 +26,7 @@
 #define OEMRESOURCE
 #include "ntgdi_private.h"
 #include "ntuser_private.h"
+#include "vsstyle.h"
 #include "wine/server.h"
 #include "wine/debug.h"
 
@@ -75,6 +76,7 @@ struct menu
     ULONG_PTR   dwMenuData;     /* application defined value */
     HMENU       hSysMenuOwner;  /* handle to the dummy sys menu holder */
     WORD        textOffset;     /* offset of text when items have both bitmaps and text */
+    BOOL        themed;         /* the visual style draws this menu */
 };
 
 /* the accelerator user object */
@@ -127,6 +129,15 @@ typedef struct
 /* Margins for popup menus */
 #define MENU_MARGIN  3
 
+/* The columns of a popup menu that the visual style draws, in pixels at 96 DPI, as on Windows 11 */
+#define THEMED_MENU_TEXT        35  /* where the text starts */
+#define THEMED_MENU_TEXT_ONLY   20  /* the same with MNS_NOCHECK */
+#define THEMED_MENU_TAB         34  /* between the text and the short cut */
+#define THEMED_MENU_END         23  /* after the short cut, with the arrow */
+#define THEMED_MENU_ROW          7  /* what a row is higher than its text */
+#define THEMED_MENU_GLYPH        6  /* check mark and arrow: distance from the left, and size of the cell */
+#define THEMED_MENU_GLYPH_SIZE  16
+
 #define ITEM_PREV  -1
 #define ITEM_NEXT  1
 
@@ -158,6 +169,8 @@ static HMENU top_popup_hmenu;
 static BOOL exit_menu = FALSE;
 /* accelerator underlines show once the keyboard is used in a menu, unless the user asked for them to be always on */
 static BOOL menu_show_cues;
+/* the selection was last moved with the keyboard: a visual style may show that */
+static BOOL menu_keyboard;
 
 static SIZE menucharsize;
 static UINT od_item_height; /* default owner drawn item height */
@@ -2024,6 +2037,36 @@ static void get_bitmap_item_size( struct menu_item *item, SIZE *size, HWND owner
     }
 }
 
+static int menu_dpi( int size )
+{
+    return muldiv( size, get_thread_dpi(), USER_DEFAULT_SCREEN_DPI );
+}
+
+/* Let the visual style (uxtheme) draw a part of a menu. Returns 0 if it does not draw menus, else the text color with
+ * NCFRAME_MENU_DRAWN. Without a DC it only answers. */
+static DWORD draw_themed_menu_part( HWND hwnd, HDC hdc, const RECT *rect, UINT part, UINT state )
+{
+    struct draw_non_client_frame_params params = { .hwnd = hwnd, .hdc = hdc, .style = part, .ex_style = state, .flags = NCFRAME_MENU };
+    void *ret_ptr;
+    ULONG ret_len;
+
+    if (rect) params.rect = *rect;
+    if (KeUserModeCallback( NtUserDrawNonClientFrame, &params, sizeof(params), &ret_ptr, &ret_len )) return 0;
+    return ret_len == sizeof(BOOL) ? *(DWORD *)ret_ptr : 0;
+}
+
+/* the check mark or the arrow of an item, in the middle of its cell */
+static void draw_themed_menu_glyph( HWND hwnd, HDC hdc, const RECT *item, UINT part, UINT state )
+{
+    int size = menu_dpi( THEMED_MENU_GLYPH_SIZE );
+    RECT rect = *item;
+
+    if (part == MENU_POPUPSUBMENU) rect.left = rect.right - menu_dpi( THEMED_MENU_END );
+    else rect.left += menu_dpi( THEMED_MENU_GLYPH );
+    rect.right = rect.left + size;
+    draw_themed_menu_part( hwnd, hdc, &rect, part, state );
+}
+
 /* Calculate the size of the menu item and store it in item->rect */
 static void calc_menu_item_size( HDC hdc, struct menu_item *item, HWND owner, INT org_x, INT org_y,
                                  BOOL menu_bar, struct menu *menu )
@@ -2103,10 +2146,20 @@ static void calc_menu_item_size( HDC hdc, struct menu_item *item, HWND owner, IN
             /* big pictures (the 32 pixel icons of the classic Start menu) fill the row */
             item_height = size.cy + (size.cy >= 32 ? 0 : 2);
         }
+        if (menu->themed)
+        {
+            item->rect.right += menu_dpi( menu->dwStyle & MNS_NOCHECK ? THEMED_MENU_TEXT_ONLY : THEMED_MENU_TEXT ) +
+                                menu_dpi( THEMED_MENU_TAB );
+            item->xTab = item->rect.right;
+            item->rect.right += menu_dpi( THEMED_MENU_END ) - 2;
+        }
+        else
+        {
         if (!(menu->dwStyle & MNS_NOCHECK)) item->rect.right += check_bitmap_width;
         item->rect.right += 4 + menucharsize.cx;
         item->xTab = item->rect.right;
         item->rect.right += arrow_bitmap_width;
+        }
     }
     else if (item->hbmpItem) /* menu_bar */
     {
@@ -2152,10 +2205,10 @@ static void calc_menu_item_size( HDC hdc, struct menu_item *item, HWND owner, IN
                 /* get text size after the tab */
                 h = DrawTextW( hdc, p, -1, &r, DT_SINGLELINE | DT_CALCRECT );
                 /* the space for the tab goes before the short cut, not after it */
-                item->xTab += txt_width + menucharsize.cx;
+                item->xTab += txt_width + (menu->themed ? 0 : menucharsize.cx);
                 txt_height = max( txt_height, h );
                 /* space for the tab and the short cut */
-                txt_width += menucharsize.cx + r.right - r.left;
+                txt_width += (menu->themed ? 0 : menucharsize.cx) + r.right - r.left;
             }
             else
             {
@@ -2164,6 +2217,8 @@ static void calc_menu_item_size( HDC hdc, struct menu_item *item, HWND owner, IN
                 item->xTab += txt_width;
             }
             item->rect.right += 2 + txt_width;
+            if (menu->themed) item_height = max( item_height, txt_height + menu_dpi( THEMED_MENU_ROW ));
+            else
             item_height = max( item_height, max( txt_height + 2, menucharsize.cy + 4 ));
         }
         if (prev_font) NtGdiSelectFont( hdc, prev_font );
@@ -2401,7 +2456,7 @@ got_bitmap:
     /* handle fontsize > bitmap_height */
     top = (h>bm.bmHeight) ? rect->top + (h - bm.bmHeight) / 2 : rect->top;
     left=rect->left;
-    rop= ((item->fState & MF_HILITE) && !IS_MAGIC_BITMAP(bmp_to_draw)) ? NOTSRCCOPY : SRCCOPY;
+    rop= ((item->fState & MF_HILITE) && !IS_MAGIC_BITMAP(bmp_to_draw) && !menu->themed) ? NOTSRCCOPY : SRCCOPY;
     if ((item->fState & MF_HILITE) && item->hbmpItem)
         NtGdiGetAndSetDCDword( hdc, NtGdiSetBkColor, get_sys_color( COLOR_HIGHLIGHT ), NULL );
     NtGdiBitBlt( hdc, left, top, w, h, mem_hdc, bmp_xoffset, 0, rop, 0, 0 );
@@ -2517,14 +2572,34 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
         /* Draw the popup-menu arrow */
         NtGdiGetAndSetDCDword( hdc, NtGdiGetBkColor, old_bk, NULL );
         NtGdiGetAndSetDCDword( hdc, NtGdiGetTextColor, old_text, NULL );
-        if (item->fType & MF_POPUP)
+        if (item->fType & MF_POPUP && menu->themed)
+            draw_themed_menu_glyph( hwnd, hdc, &rect, MENU_POPUPSUBMENU, item->fState & MF_GRAYED ? MSM_DISABLED : MSM_NORMAL );
+        else if (item->fType & MF_POPUP)
             draw_popup_arrow( hdc, rect, arrow_width, arrow_height );
         goto done;
     }
 
     if (menu_bar && (item->fType & MF_SEPARATOR)) goto done;
 
-    if (item->fState & MF_HILITE)
+    if (menu->themed)
+    {
+        BOOL hot = item->fState & MF_HILITE, disabled = item->fState & MF_GRAYED;
+        DWORD color;
+
+        draw_themed_menu_part( hwnd, hdc, &rect, menu_bar ? MENU_BARBACKGROUND : MENU_POPUPBACKGROUND, menu_bar ? MB_ACTIVE : 0 );
+        if (menu_bar)
+            color = draw_themed_menu_part( hwnd, hdc, &rect, MENU_BARITEM, disabled ? (hot ? MBI_DISABLEDPUSHED : MBI_DISABLED) :
+                                           hot ? MBI_PUSHED : MBI_NORMAL );
+        else if (item->fType & MF_SEPARATOR)
+            color = 0;
+        else if (hot && menu_keyboard)
+            color = draw_themed_menu_part( hwnd, hdc, &rect, MENU_POPUPITEMKBFOCUS, disabled ? 2 : 1 );
+        else
+            color = draw_themed_menu_part( hwnd, hdc, &rect, MENU_POPUPITEM_FOCUSABLE,
+                                           disabled ? (hot ? MPI_DISABLEDHOT : MPI_DISABLED) : hot ? MPI_HOT : MPI_NORMAL );
+        NtGdiGetAndSetDCDword( hdc, NtGdiSetTextColor, color & 0xffffff, NULL );
+    }
+    else if (item->fState & MF_HILITE)
     {
         if (flat_menu)
         {
@@ -2572,6 +2647,11 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
         HPEN oldPen;
         RECT rc = rect;
 
+        if (menu->themed)
+        {
+            draw_themed_menu_part( hwnd, hdc, &rc, MENU_POPUPSEPARATOR, 0 );
+            goto done;
+        }
         InflateRect( &rc, -1, 0 );
         rc.top = ( rc.top + rc.bottom) / 2;
         if (flat_menu)
@@ -2629,10 +2709,19 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
                 HDC mem_hdc = NtGdiCreateCompatibleDC( hdc );
 
                 NtGdiSelectBitmap( mem_hdc, bm );
-                NtGdiBitBlt( hdc, rect.left, (y - check_bitmap_height) / 2,
+                NtGdiBitBlt( hdc, rect.left + (menu->themed ? menu_dpi( THEMED_MENU_GLYPH ) : 0), (y - check_bitmap_height) / 2,
                              check_bitmap_width, check_bitmap_height,
                              mem_hdc, 0, 0, SRCCOPY, 0, 0 );
                 NtGdiDeleteObjectApp( mem_hdc );
+                checked = TRUE;
+            }
+            else if (item->fState & MF_CHECKED && menu->themed)
+            {
+                BOOL disabled = item->fState & MF_GRAYED;
+
+                draw_themed_menu_glyph( hwnd, hdc, &rect, MENU_POPUPCHECK, item->fType & MFT_RADIOCHECK ?
+                                        (disabled ? MC_BULLETDISABLED : MC_BULLETNORMAL) :
+                                        (disabled ? MC_CHECKMARKDISABLED : MC_CHECKMARKNORMAL) );
                 checked = TRUE;
             }
             else if (item->fState & MF_CHECKED) /* standard bitmaps */
@@ -2662,12 +2751,22 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
             set_viewport_org( hdc, origorg.x, origorg.y, NULL );
         }
         /* Draw the popup-menu arrow */
+        if (menu->themed)
+        {
+            if (item->fType & MF_POPUP)
+                draw_themed_menu_glyph( hwnd, hdc, &rect, MENU_POPUPSUBMENU, item->fState & MF_GRAYED ? MSM_DISABLED : MSM_NORMAL );
+            rect.left += menu_dpi( menu->dwStyle & MNS_NOCHECK ? THEMED_MENU_TEXT_ONLY : THEMED_MENU_TEXT );
+            rect.right -= menu_dpi( THEMED_MENU_END );
+        }
+        else
+        {
         if (item->fType & MF_POPUP)
             draw_popup_arrow( hdc, rect, arrow_width, arrow_height);
         rect.left += 4;
         if (!(menu->dwStyle & MNS_NOCHECK))
             rect.left += check_bitmap_width;
         rect.right -= arrow_width;
+        }
     }
     else if (item->hbmpItem)
     {   /* Draw the bitmap */
@@ -2709,7 +2808,7 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
             if ((item->text[i] == '\t') || (item->text[i] == '\b'))
                 break;
 
-        if (item->fState & MF_GRAYED)
+        if (item->fState & MF_GRAYED && !menu->themed)
         {
             if (!(item->fState & MF_HILITE) )
             {
@@ -2736,8 +2835,9 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
                 rect.right = item->xTab;
                 format = DT_RIGHT | DT_VCENTER | DT_SINGLELINE;
             }
+            if (menu->themed) OffsetRect( &rect, menu->items_rect.left, 0 );
 
-            if (item->fState & MF_GRAYED)
+            if (item->fState & MF_GRAYED && !menu->themed)
             {
                 if (!(item->fState & MF_HILITE) )
                 {
@@ -2789,6 +2889,8 @@ DWORD WINAPI NtUserDrawMenuBarTemp( HWND hwnd, HDC hdc, RECT *rect, HMENU handle
 
     rect->bottom = rect->top + menu->Height;
 
+    menu->themed = !!draw_themed_menu_part( hwnd, hdc, rect, MENU_BARBACKGROUND, MB_ACTIVE );
+    if (!menu->themed)
     fill_rect( hdc, rect, get_sys_color_brush( flat_menu ? COLOR_MENUBAR : COLOR_MENU ));
 
     NtGdiSelectPen( hdc, get_sys_color_pen( COLOR_3DFACE ));
@@ -2906,7 +3008,9 @@ static void draw_popup_menu( HWND hwnd, HDC hdc, HMENU hmenu )
             BOOL flat_menu = FALSE;
 
             NtUserSystemParametersInfo( SPI_GETFLATMENU, 0, &flat_menu, 0 );
-            if (flat_menu)
+            if (menu && menu->themed)
+                draw_themed_menu_part( hwnd, hdc, &rect, MENU_POPUPBORDERS, 0 );
+            else if (flat_menu)
                 frame_rect( hdc, &rect, get_sys_color_brush( COLOR_BTNSHADOW ));
             else
                 draw_rect_edge( hdc, &rect, EDGE_RAISED, BF_RECT, 1 );
@@ -3012,6 +3116,8 @@ static void calc_popup_menu_size( struct menu *menu, UINT max_height )
     menu->Width = menu->Height = 0;
     SetRectEmpty( &menu->items_rect );
 
+    /* a program's own background stays with the plain look */
+    menu->themed = !menu->hbrBack && draw_themed_menu_part( 0, 0, NULL, 0, 0 );
     if (menu->nItems == 0) return;
     hdc = NtUserGetDC( 0 );
 
@@ -4156,6 +4262,7 @@ static BOOL track_menu( HMENU hmenu, UINT flags, int x, int y, HWND hwnd, const 
         RtlSetLastWin32Error( ERROR_INVALID_MENU_HANDLE );
         return FALSE;
     }
+    menu_keyboard = FALSE;
 
     if (flags & TPM_BUTTONDOWN)
     {
@@ -4263,6 +4370,7 @@ static BOOL track_menu( HMENU hmenu, UINT flags, int x, int y, HWND hwnd, const 
 
                 case WM_MOUSEMOVE:
                     /* the selected menu item must be changed every time the mouse moves. */
+                    if (hmenu) menu_keyboard = FALSE;
                     if (hmenu) exit_menu |= !menu_mouse_move( &mt, hmenu, flags );
                     break;
             }
@@ -4274,6 +4382,7 @@ static BOOL track_menu( HMENU hmenu, UINT flags, int x, int y, HWND hwnd, const 
             {
             case WM_KEYDOWN:
             case WM_SYSKEYDOWN:
+                menu_keyboard = TRUE;
                 if (!menu_show_cues)
                 {
                     struct menu *cur;
