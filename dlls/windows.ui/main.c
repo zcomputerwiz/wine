@@ -98,6 +98,9 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
     if (!wcscmp( buffer, L"Windows.UI.Composition.CompositionCapabilities" ))
         IActivationFactory_QueryInterface( composition_capabilities_factory, &IID_IActivationFactory, (void **)factory );
 
+    if (!wcscmp( buffer, L"Windows.UI.Composition.CompositionEffectSourceParameter" ))
+        IActivationFactory_QueryInterface( composition_effect_source_factory, &IID_IActivationFactory, (void **)factory );
+
     if (!wcscmp( buffer, L"WindowsUdk.Foundation.Metadata.ApiInformation" ))
         IActivationFactory_QueryInterface( apiinfo_stub_factory, &IID_IActivationFactory, (void **)factory );
 

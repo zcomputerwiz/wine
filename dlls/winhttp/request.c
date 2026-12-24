@@ -378,11 +378,13 @@ static BOOL gzip_end_of_data( struct data_stream *stream, struct request *reques
            (!gzip_stream->buf.size && gzip_stream->parent->vtbl->end_of_data( gzip_stream->parent, request ));
 }
 
+#define GZIP_MAX_TAIL_DISCARD (64 * 1024)
+
 static DWORD gzip_fill_buffer( struct data_stream *stream, struct request *request, struct read_buffer *buf )
 {
     struct gzip_stream *gzip_stream = (struct gzip_stream *)stream;
     z_stream *zstream = &gzip_stream->zstream;
-    DWORD size, to_read, offset = 0, ret = ERROR_SUCCESS;
+    DWORD size, to_read, ret = ERROR_SUCCESS;
     int zres;
 
     if (gzip_end_of_data( stream, request )) return ERROR_SUCCESS;
@@ -411,13 +413,12 @@ static DWORD gzip_fill_buffer( struct data_stream *stream, struct request *reque
 
         zstream->next_in = gzip_stream->buf.buf + gzip_stream->buf.pos;
         zstream->avail_in = gzip_stream->buf.size;
-        zstream->next_out = (Bytef *)buf->buf + offset;
+        zstream->next_out = (Bytef *)buf->buf + buf->size;
         zstream->avail_out = to_read;
         zres = inflate( &gzip_stream->zstream, 0 );
         size = to_read - zstream->avail_out;
         buf->size += size;
         to_read -= size;
-        offset += size;
         gzip_stream->buf.size -= zstream->next_in - (gzip_stream->buf.buf + gzip_stream->buf.pos);
         gzip_stream->buf.pos = zstream->next_in - gzip_stream->buf.buf;
         if (zres == Z_STREAM_END)
@@ -425,11 +426,43 @@ static DWORD gzip_fill_buffer( struct data_stream *stream, struct request *reque
             TRACE( "end of data\n" );
             gzip_stream->end_of_data = TRUE;
             inflateEnd( zstream );
+            if (gzip_stream->parent->vtbl == &chunked_stream_vtbl)
+            {
+                struct chunked_stream *chunked = (struct chunked_stream *)gzip_stream->parent;
+                DWORD discarded = 0;
+
+                while (!gzip_stream->parent->vtbl->end_of_data( gzip_stream->parent, request ))
+                {
+                    DWORD drain_ret;
+                    gzip_stream->buf.pos = gzip_stream->buf.size = 0;
+                    drain_ret = gzip_stream->parent->vtbl->fill_buffer( gzip_stream->parent, request, &gzip_stream->buf );
+                    if (drain_ret)
+                    {
+                        WARN( "failed to drain chunked trailer: %lu\n", drain_ret );
+                        break;
+                    }
+                    if (!gzip_stream->buf.size) break;
+                    discarded += gzip_stream->buf.size;
+                    gzip_stream->buf.size = 0;
+                    if (discarded >= GZIP_MAX_TAIL_DISCARD)
+                    {
+                        WARN( "chunked trailer exceeds %u bytes, stopping drain\n", GZIP_MAX_TAIL_DISCARD );
+                        break;
+                    }
+                }
+                gzip_stream->buf.pos = gzip_stream->buf.size = 0;
+                if (chunked->state != CHUNKED_STREAM_STATE_END_OF_STREAM)
+                {
+                    /* nothing more may be read for this request: it has no connection now */
+                    close_connection( request );
+                    chunked->state = CHUNKED_STREAM_STATE_ERROR;
+                }
+            }
         }
         else if (zres != Z_OK)
         {
             WARN( "inflate failed %d: %s\n", zres, debugstr_a(zstream->msg) );
-            if (!offset) ret = ERROR_NO_DATA;
+            if (!buf->size) ret = ERROR_NO_DATA;
             break;
         }
     }

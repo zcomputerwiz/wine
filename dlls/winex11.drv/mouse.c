@@ -1641,6 +1641,26 @@ BOOL X11DRV_MotionNotify( HWND hwnd, XEvent *xev )
 
 
 /***********************************************************************
+ *           cursor_moved_recently
+ *
+ * Whether a program or an event has moved the cursor in the last 100 ms. The server stamps the move with the exact time, but updates
+ * the tick count only now and then: the move can be a little later than the tick count. One second is allowed for that; a signed
+ * comparison would take a desktop without any move yet for a fresh one when the machine has been up for more than 24 days.
+ */
+static BOOL cursor_moved_recently(void)
+{
+    BOOL ret = FALSE;
+
+    SERVER_START_REQ( set_cursor )
+    {
+        req->flags = 0;
+        if (!wine_server_call( req )) ret = NtGetTickCount() + 1000 - reply->last_change < 1100;
+    }
+    SERVER_END_REQ;
+    return ret;
+}
+
+/***********************************************************************
  *           X11DRV_EnterNotify
  */
 BOOL X11DRV_EnterNotify( HWND hwnd, XEvent *xev )
@@ -1649,9 +1669,14 @@ BOOL X11DRV_EnterNotify( HWND hwnd, XEvent *xev )
     POINT pt = { event->x, event->y }, root = { event->x_root, event->y_root };
     UINT time = EVENT_x11_time_to_win32_time( event->time );
 
-    TRACE( "hwnd %p/%lx pos %s detail %d\n", hwnd, event->window, wine_dbgstr_point( &pt ), event->detail );
+    TRACE( "hwnd %p/%lx pos %s detail %d mode %d\n", hwnd, event->window, wine_dbgstr_point( &pt ), event->detail, event->mode );
 
     x11drv_thread_data()->keymapnotify_hwnd = hwnd;
+
+    /* A mouse that moves into a window sends a MotionNotify as well. In a virtual desktop the other enter events come with a grab.
+     * The one at its end tells where the mouse is when another X client has moved it. But SetCursorPos makes a grab too, and by the
+     * time the process whose window is there reads the event, the program can have moved the mouse on: the event would take it back. */
+    if (is_virtual_desktop() && (event->mode != NotifyUngrab || cursor_moved_recently())) return FALSE;
 
     if (hwnd == NtUserGetAncestor( get_capture_window(), GA_ROOT )) return FALSE;
 

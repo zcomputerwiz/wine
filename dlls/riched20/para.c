@@ -152,7 +152,7 @@ void ME_MakeFirstParagraph(ME_TextEditor *editor, HDC hdc)
 {
   ME_Context c;
   CHARFORMAT2W cf;
-  const CHARFORMATW *host_cf;
+  const CHARFORMATW *host_cf = NULL;
   LOGFONTW lf;
   HFONT hf;
   ME_TextBuffer *text = editor->pBuffer;
@@ -192,7 +192,8 @@ void ME_MakeFirstParagraph(ME_TextEditor *editor, HDC hdc)
   style = ME_MakeStyle(&cf);
   text->pDefaultStyle = style;
 
-  if (ITextHost_TxGetCharFormat(editor->texthost, &host_cf) == S_OK)
+  /* Excel's host succeeds without a format */
+  if (ITextHost_TxGetCharFormat(editor->texthost, &host_cf) == S_OK && host_cf)
   {
     ZeroMemory(&cf, sizeof(cf));
     cf.cbSize = sizeof(cf);
@@ -957,7 +958,7 @@ void editor_get_selection_para_fmt( ME_TextEditor *editor, PARAFORMAT2 *fmt )
 
 void editor_set_default_para_fmt( ME_TextEditor *editor, PARAFORMAT2 *pFmt )
 {
-    const PARAFORMAT2 *host_fmt;
+    const PARAFORMAT2 *host_fmt = NULL;
     HRESULT hr;
 
     ZeroMemory(pFmt, sizeof(PARAFORMAT2));
@@ -968,7 +969,7 @@ void editor_set_default_para_fmt( ME_TextEditor *editor, PARAFORMAT2 *pFmt )
     pFmt->bOutlineLevel = TRUE;
 
     hr = ITextHost_TxGetParaFormat( editor->texthost, (const PARAFORMAT **)&host_fmt );
-    if (SUCCEEDED(hr))
+    if (SUCCEEDED(hr) && host_fmt)
     {
         /* Just use the alignment for now */
         if (host_fmt->dwMask & PFM_ALIGNMENT)

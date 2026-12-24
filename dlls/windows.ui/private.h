@@ -66,6 +66,7 @@
 extern IActivationFactory *compositor_stub_factory;
 extern HRESULT composition_compositor_create( IInspectable **out );
 extern IActivationFactory *composition_capabilities_factory;
+extern IActivationFactory *composition_effect_source_factory;
 extern IActivationFactory *apiinfo_stub_factory;
 
 struct vector_iids

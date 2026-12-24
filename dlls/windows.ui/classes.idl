@@ -54,6 +54,7 @@ namespace Windows.UI.ApplicationSettings {
 namespace Windows.UI.Composition {
     runtimeclass Compositor;
     runtimeclass CompositionCapabilities;
+    runtimeclass CompositionEffectSourceParameter;
 }
 
 namespace WindowsUdk.Foundation.Metadata {

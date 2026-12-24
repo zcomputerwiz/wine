@@ -5008,10 +5008,11 @@ static BYTE *ver_block( BYTE *start, WORD val_len, WORD type, const WCHAR *key, 
 }
 
 /* a version resource with CompanyName "Microsoft Corporation" (Wine prefers its own builtin to such a file) */
-static DWORD make_microsoft_version( BYTE *buf )
+static DWORD make_microsoft_version( BYTE *buf, const WCHAR *product )
 {
     static const WCHAR rootW[] = L"VS_VERSION_INFO", infoW[] = L"StringFileInfo", tableW[] = L"040904B0";
     static const WCHAR companyW[] = L"CompanyName", valueW[] = L"Microsoft Corporation";
+    static const WCHAR productW[] = L"ProductName";
     VS_FIXEDFILEINFO ffi = { VS_FFI_SIGNATURE, VS_FFI_STRUCVERSION };
     BYTE *info, *table, *str, *p;
 
@@ -5023,6 +5024,12 @@ static DWORD make_microsoft_version( BYTE *buf )
     str = p;
     p = ver_block( str, ARRAY_SIZE(valueW), 1, companyW, valueW, sizeof(valueW) );
     *(WORD *)str = p - str;
+    if (product)
+    {
+        str = p;
+        p = ver_block( str, lstrlenW( product ) + 1, 1, productW, product, (lstrlenW( product ) + 1) * sizeof(WCHAR) );
+        *(WORD *)str = p - str;
+    }
     *(WORD *)table = p - table;
     *(WORD *)info = p - info;
     *(WORD *)buf = p - buf;
@@ -5041,7 +5048,7 @@ struct res_layout
 };
 
 /* write a minimal native DLL without exports, with a Microsoft version resource */
-static BOOL write_microsoft_dll( const WCHAR *path )
+static BOOL write_microsoft_dll( const WCHAR *path, const WCHAR *product )
 {
     struct res_layout res = { { 0 } };
     IMAGE_NT_HEADERS nt = nt_header_template;
@@ -5064,7 +5071,7 @@ static BOOL write_microsoft_dll( const WCHAR *path )
     res.dir2.NumberOfIdEntries = 1;
     res.entry2.Id = 0x409;
     res.entry2.OffsetToData = offsetof( struct res_layout, data );
-    ver_size = make_microsoft_version( image + page_size + 0x60 );
+    ver_size = make_microsoft_version( image + page_size + 0x60, product );
     res.data.OffsetToData = page_size + 0x60;
     res.data.Size = ver_size;
     memcpy( image + page_size, &res, sizeof(res) );
@@ -5171,7 +5178,7 @@ static void test_package_dll_order(void)
             if (*p == '\\') { *p = 0; CreateDirectoryW( dir, NULL ); *p = '\\'; }
         CreateDirectoryW( dir, NULL );
         swprintf( path, ARRAY_SIZE(path), L"%ls\\%ls", dir, package_dll_name );
-        if (!write_microsoft_dll( path )) continue;
+        if (!write_microsoft_dll( path, NULL )) continue;
 
         mod = LoadLibraryW( path );
         ok( mod != NULL, "%s: LoadLibrary failed err %lu\n", debugstr_w(sub), GetLastError() );
@@ -5226,6 +5233,52 @@ static void test_package_dll_order(void)
         swprintf( dir, ARRAY_SIZE(dir), L"%ls\\%ls", root, sub );
         while (wcslen( dir ) > wcslen( root ) && RemoveDirectoryW( dir ))
             *wcsrchr( dir, '\\' ) = 0;
+    }
+    RemoveDirectoryW( root );
+}
+
+/* Windows loads the file at the given path whatever its product; Wine does so for Office's own DLLs */
+static void test_office_dll_order(void)
+{
+    static const struct
+    {
+        const WCHAR *product;
+        BOOL native;
+    }
+    tests[] =
+    {
+        { L"Microsoft Office", TRUE },
+        { L"Microsoft Office 2010", TRUE },
+        { L"microsoft office", TRUE },
+        { L"Microsoft Offic", FALSE },
+        { L"The Microsoft Office", FALSE },
+        { L"Microsoft\xae Windows\xae Operating System", FALSE },
+        { L"Microsoft\xae Visual Studio\xae", FALSE },
+        { L"", FALSE },
+        { NULL, FALSE },
+    };
+    WCHAR root[MAX_PATH], path[MAX_PATH];
+    HMODULE mod;
+    int i;
+
+    GetTempPathW( ARRAY_SIZE(root), root );
+    swprintf( root + wcslen( root ), ARRAY_SIZE(root) - wcslen( root ), L"woff%04lx", GetCurrentProcessId() & 0xffff );
+    CreateDirectoryW( root, NULL );
+    swprintf( path, ARRAY_SIZE(path), L"%ls\\%ls", root, package_dll_name );
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context( "%s", debugstr_w(tests[i].product) );
+        if (write_microsoft_dll( path, tests[i].product ))
+        {
+            mod = LoadLibraryW( path );
+            ok( mod != NULL, "LoadLibrary failed err %lu\n", GetLastError() );
+            if (mod && tests[i].native) ok( is_stand_in( mod, path ), "loaded the wrong module\n" );
+            else if (mod && winetest_platform_is_wine) ok( !is_stand_in( mod, path ), "loaded the file\n" );
+            FreeLibrary( mod );
+            DeleteFileW( path );
+        }
+        winetest_pop_context();
     }
     RemoveDirectoryW( root );
 }
@@ -5313,6 +5366,7 @@ START_TEST(loader)
 
     test_filenames();
     test_package_dll_order();
+    test_office_dll_order();
     test_getmodulefilenamew_string_termination();
     test_getmodulefilenamea_string_termination();
     test_ResolveDelayLoadedAPI();

@@ -28,20 +28,32 @@ WINE_DEFAULT_DEBUG_CHANNEL(virtdisk);
 
 DWORD WINAPI GetStorageDependencyInformation(HANDLE obj, GET_STORAGE_DEPENDENCY_FLAG flags, ULONG size, STORAGE_DEPENDENCY_INFO *info, ULONG *used)
 {
-    ULONG temp_size = sizeof(STORAGE_DEPENDENCY_INFO);
+    /* the structure's trailing array is hidden here; Windows counts one version 2 entry */
+    static const ULONG min_size = sizeof(STORAGE_DEPENDENCY_INFO) + sizeof(STORAGE_DEPENDENCY_INFO_TYPE_2);
 
-    FIXME("(%p, 0x%x, %lu, %p, %p): stub\n", obj, flags, size, info, used);
+    FIXME("(%p, 0x%x, %lu, %p, %p): semi-stub\n", obj, flags, size, info, used);
 
-    if (used) *used = temp_size;
-
-    if (!info || !size)
+    if (!info || size < min_size)
         return ERROR_INVALID_PARAMETER;
 
-    if (size < temp_size)
-        return ERROR_INSUFFICIENT_BUFFER;
+    if (info->Version != STORAGE_DEPENDENCY_INFO_VERSION_1 && info->Version != STORAGE_DEPENDENCY_INFO_VERSION_2)
+        return ERROR_INVALID_LEVEL;
+
+    if (flags == GET_STORAGE_DEPENDENCY_FLAG_DISK_HANDLE)
+        return ERROR_INVALID_PARAMETER;
+
+    if (!obj || obj == INVALID_HANDLE_VALUE)
+        return ERROR_INVALID_HANDLE;
+
+    /* no volume is on a virtual disk; callers use the first entry after a success */
+    if (flags & GET_STORAGE_DEPENDENCY_FLAG_HOST_VOLUMES)
+    {
+        memset(info, 0, size);
+        return ERROR_VIRTDISK_NOT_VIRTUAL_DISK;
+    }
 
     info->NumberEntries = 0;
-
+    if (used) *used = min_size;
     return ERROR_SUCCESS;
 }
 

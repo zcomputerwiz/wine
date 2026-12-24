@@ -23,6 +23,7 @@
 #include "private.h"
 #include "winternl.h"
 #include "appmodel.h"
+#include "roapi.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
 
@@ -39,7 +40,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
  * A view that fails in one of its steps makes Run return that error instead. A process without a package
  * context gets an error: only a packaged process is an application.
  * Not implemented: presentation and input (the window has no native window), suspend and resume, more than one
- * view, the application properties.
+ * view.
  *
  * A process the app-service broker started for an open (appservice_task.c) stops after Initialize: it serves its
  * app services, raised as BackgroundActivated, and gets no window.
@@ -244,9 +245,30 @@ static HRESULT WINAPI core_application_remove_Resuming( ICoreApplication *iface,
 
 static HRESULT WINAPI core_application_get_Properties( ICoreApplication *iface, IPropertySet **value )
 {
-    FIXME( "iface %p, value %p stub!\n", iface, value );
+    /* the application's bag: one for the process, empty at first (measured on Windows 11) */
+    static const WCHAR name[] = L"Windows.Foundation.Collections.PropertySet";
+    static IPropertySet *properties;
+    IInspectable *inspectable;
+    IPropertySet *set;
+    HSTRING str;
+    HRESULT hr;
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+
     *value = NULL;
-    return E_NOTIMPL;
+    if (!properties)
+    {
+        if (FAILED(hr = WindowsCreateString( name, ARRAY_SIZE(name) - 1, &str ))) return hr;
+        hr = RoActivateInstance( str, &inspectable );
+        WindowsDeleteString( str );
+        if (FAILED(hr)) return hr;
+        hr = IInspectable_QueryInterface( inspectable, &IID_IPropertySet, (void **)&set );
+        IInspectable_Release( inspectable );
+        if (FAILED(hr)) return hr;
+        if (InterlockedCompareExchangePointer( (void **)&properties, set, NULL )) IPropertySet_Release( set );
+    }
+    IPropertySet_AddRef( (*value = properties) );
+    return S_OK;
 }
 
 static HRESULT WINAPI core_application_GetCurrentView( ICoreApplication *iface, ICoreApplicationView **value )
