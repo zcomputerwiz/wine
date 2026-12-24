@@ -2737,6 +2737,67 @@ static DWORD CALLBACK server_thread(LPVOID param)
             r = server_receive_request(c, buffer, sizeof(buffer));
             ok(!r, "got %d, buffer[0] %d.\n", r, buffer[0] );
         }
+        if (strstr(buffer, "GET /gzip-large") || strstr(buffer, "GET /gzip-chunked-keepalive"))
+        {
+            BOOL is_chunked = !!strstr(buffer, "GET /gzip-chunked-keepalive");
+            unsigned int data_len = 32768, gz_len = 10 + 5 + data_len + 8, i, pos;
+            unsigned int crc = 0xffffffff;
+            unsigned char *gz = malloc(gz_len);
+            char hdr[256];
+            int sent, iter;
+
+            if (gz)
+            {
+                gz[0] = 0x1f; gz[1] = 0x8b; gz[2] = 0x08; gz[3] = 0x00;
+                gz[4] = gz[5] = gz[6] = gz[7] = 0x00; gz[8] = 0x00; gz[9] = 0xff;
+                gz[10] = 0x01; /* BFINAL=1, BTYPE=00 (stored) */
+                gz[11] = data_len & 0xff; gz[12] = (data_len >> 8) & 0xff;
+                gz[13] = (~data_len) & 0xff; gz[14] = ((~data_len) >> 8) & 0xff;
+                for (i = 0; i < data_len; i++)
+                {
+                    unsigned char b = (unsigned char)((i * 31 + (i >> 8) * 17) & 0xff);
+                    unsigned int k;
+                    gz[15 + i] = b;
+                    crc ^= b;
+                    for (k = 0; k < 8; k++)
+                        crc = (crc & 1) ? ((crc >> 1) ^ 0xedb88320u) : (crc >> 1);
+                }
+                crc = ~crc;
+                pos = 15 + data_len;
+                gz[pos++] = crc & 0xff; gz[pos++] = (crc >> 8) & 0xff;
+                gz[pos++] = (crc >> 16) & 0xff; gz[pos++] = (crc >> 24) & 0xff;
+                gz[pos++] = data_len & 0xff; gz[pos++] = (data_len >> 8) & 0xff;
+                gz[pos++] = (data_len >> 16) & 0xff; gz[pos++] = (data_len >> 24) & 0xff;
+
+                for (iter = 0; iter < (is_chunked ? 2 : 1); iter++)
+                {
+                    if (iter == 1)
+                    {
+                        r = server_receive_request(c, buffer, sizeof(buffer));
+                        ok(r > 0 && !!strstr(buffer, "GET /gzip-chunked-keepalive"),
+                           "expected second request on kept connection, got r=%d\n", r);
+                        if (r <= 0) break;
+                    }
+                    if (is_chunked)
+                        sprintf(hdr, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+                                     "Content-Encoding: gzip\r\nConnection: Keep-Alive\r\n\r\n%x\r\n", gz_len);
+                    else
+                        sprintf(hdr, "HTTP/1.1 200 OK\r\nContent-Length: %u\r\n"
+                                     "Content-Encoding: gzip\r\nConnection: close\r\n\r\n", gz_len);
+                    send(c, hdr, strlen(hdr), 0);
+                    pos = 0;
+                    while (pos < gz_len)
+                    {
+                        sent = send(c, (const char *)gz + pos, gz_len - pos, 0);
+                        if (sent <= 0) break;
+                        pos += sent;
+                    }
+                    if (is_chunked)
+                        send(c, "\r\n0\r\n\r\n", 7, 0);
+                }
+                free(gz);
+            }
+        }
         shutdown(c, 2);
         closesocket(c);
         c = -1;
@@ -2880,6 +2941,84 @@ static void test_chunked_request(int port)
     }
     WinHttpCloseHandle(con);
     WinHttpCloseHandle(ses);
+}
+
+static void test_gzip_large_and_keepalive(int port)
+{
+    static const DWORD chunk_sizes[] = { 10000, 3000 };
+    const unsigned int data_len = 32768;
+    unsigned char *expected, *got;
+    DWORD decomp = WINHTTP_DECOMPRESSION_FLAG_ALL;
+    HINTERNET ses, con, req;
+    unsigned int i, total;
+    DWORD count;
+    BOOL ret;
+
+    expected = malloc(data_len);
+    got = malloc(data_len + 10000);
+    if (!expected || !got) { free(expected); free(got); return; }
+    for (i = 0; i < data_len; i++)
+        expected[i] = (unsigned char)((i * 31 + (i >> 8) * 17) & 0xff);
+
+    ses = WinHttpOpen(L"winetest", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0);
+    ok(ses != NULL, "failed to open session %lu\n", GetLastError());
+    con = WinHttpConnect(ses, L"localhost", port, 0);
+    ok(con != NULL, "failed to open connection %lu\n", GetLastError());
+
+    /* C2: gzip_fill_buffer must not overwrite unread bytes when read size > remainder */
+    for (i = 0; i < ARRAY_SIZE(chunk_sizes); i++)
+    {
+        req = WinHttpOpenRequest(con, NULL, L"/gzip-large", NULL, NULL, NULL, 0);
+        ok(req != NULL, "failed to open request %lu\n", GetLastError());
+        ret = WinHttpSetOption(req, WINHTTP_OPTION_DECOMPRESSION, &decomp, sizeof(decomp));
+        ok(ret, "failed to set decompression %lu\n", GetLastError());
+        ret = WinHttpSendRequest(req, NULL, 0, NULL, 0, 0, 0);
+        ok(ret, "failed to send request %lu\n", GetLastError());
+        ret = WinHttpReceiveResponse(req, NULL);
+        ok(ret, "failed to receive response %lu\n", GetLastError());
+        total = 0;
+        do
+        {
+            count = 0;
+            ret = WinHttpReadData(req, got + total, chunk_sizes[i], &count);
+            ok(ret, "chunk %lu: WinHttpReadData failed %lu\n", chunk_sizes[i], GetLastError());
+            total += count;
+        } while (ret && count && total < data_len);
+        ok(total == data_len, "chunk %lu: got %u bytes, expected %u\n", chunk_sizes[i], total, data_len);
+        if (total == data_len)
+            ok(!memcmp(got, expected, data_len), "chunk %lu: gzip data corrupted\n", chunk_sizes[i]);
+        WinHttpCloseHandle(req);
+    }
+
+    /* S1: two chunked gzip answers (>16 KB chunk) on one kept connection */
+    for (i = 0; i < 2; i++)
+    {
+        req = WinHttpOpenRequest(con, NULL, L"/gzip-chunked-keepalive", NULL, NULL, NULL, 0);
+        ok(req != NULL, "keepalive %u: failed to open request %lu\n", i, GetLastError());
+        ret = WinHttpSetOption(req, WINHTTP_OPTION_DECOMPRESSION, &decomp, sizeof(decomp));
+        ok(ret, "keepalive %u: failed to set decompression %lu\n", i, GetLastError());
+        ret = WinHttpSendRequest(req, NULL, 0, NULL, 0, 0, 0);
+        ok(ret, "keepalive %u: failed to send request %lu\n", i, GetLastError());
+        ret = WinHttpReceiveResponse(req, NULL);
+        ok(ret, "keepalive %u: failed to receive response %lu\n", i, GetLastError());
+        total = 0;
+        do
+        {
+            count = 0;
+            ret = WinHttpReadData(req, got + total, 10000, &count);
+            ok(ret, "keepalive %u: WinHttpReadData failed %lu\n", i, GetLastError());
+            total += count;
+        } while (ret && count && total < data_len);
+        ok(total == data_len, "keepalive %u: got %u bytes, expected %u\n", i, total, data_len);
+        if (total == data_len)
+            ok(!memcmp(got, expected, data_len), "keepalive %u: gzip data corrupted\n", i);
+        WinHttpCloseHandle(req);
+    }
+
+    WinHttpCloseHandle(con);
+    WinHttpCloseHandle(ses);
+    free(expected);
+    free(got);
 }
 
 static void test_basic_authentication(int port)
@@ -6578,6 +6717,7 @@ START_TEST (winhttp)
     test_basic_request(si.port, NULL, L"/basic");
     test_basic_request(si.port, L"PUT", L"/test");
     test_chunked_request(si.port);
+    test_gzip_large_and_keepalive(si.port);
     test_no_headers(si.port);
     test_no_content(si.port);
     test_head_request(si.port);
