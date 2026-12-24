@@ -45,9 +45,20 @@ struct playback_engine
     CRITICAL_SECTION cs;
     IMFMediaEngineEx *engine;    /* once it is made, until it is closed */
     IMFMediaSource *source;      /* on its way to the engine */
+    TP_TIMER *timer;             /* tells the player that the position goes on */
     BOOL closed, opened;
-    BOOL started;                /* Media Foundation, as long as this lives: its work queues do the opening */
 };
+
+/* Media Foundation is started once and never stopped: MFShutdown() waits for the callbacks of its workers, and the last reference to
+ * a media engine may be given up in one of them */
+static BOOL CALLBACK start_media_foundation( INIT_ONCE *once, void *param, void **context )
+{
+    HRESULT hr = MFStartup( MF_VERSION, MFSTARTUP_FULL );
+
+    if (FAILED(hr)) ERR( "Media Foundation does not start, hr %#lx.\n", hr );
+    *(HRESULT *)param = hr;
+    return SUCCEEDED(hr);
+}
 
 static inline struct playback_engine *impl_from_IMFMediaEngineNotify( IMFMediaEngineNotify *iface )
 {
@@ -59,13 +70,34 @@ static inline struct playback_engine *impl_from_IMFMediaEngineExtension( IMFMedi
     return CONTAINING_RECORD( iface, struct playback_engine, IMFMediaEngineExtension_iface );
 }
 
+static void CALLBACK release_player( TP_CALLBACK_INSTANCE *instance, void *context )
+{
+    IMediaPlayer_Release( (IMediaPlayer *)context );
+}
+
 static void tell_player( struct playback_engine *impl, enum engine_event event, HRESULT hr, MediaPlayerError error, INT64 duration )
 {
     IMediaPlayer *player;
 
     if (FAILED(resolve_player( impl->player, &player ))) return;
     media_player_engine_event( player, impl, event, hr, error, duration );
-    IMediaPlayer_Release( player );
+    /* It may be the last reference, and that closes the media engine, which cannot be done in a call from it. */
+    if (!TrySubmitThreadpoolCallback( release_player, player, NULL )) ERR( "the player %p is leaked, error %lu.\n", player, GetLastError() );
+}
+
+static void CALLBACK timer_tick( TP_CALLBACK_INSTANCE *instance, void *context, TP_TIMER *timer )
+{
+    tell_player( context, ENGINE_TICK, S_OK, 0, 0 );
+}
+
+static void set_timer( struct playback_engine *impl, BOOL enable )
+{
+    LARGE_INTEGER due = {.QuadPart = -2500000};
+    FILETIME time = {due.LowPart, due.HighPart};
+
+    EnterCriticalSection( &impl->cs );
+    if (impl->timer) SetThreadpoolTimer( impl->timer, enable ? &time : NULL, enable ? 250 : 0, 0 );
+    LeaveCriticalSection( &impl->cs );
 }
 
 void playback_engine_addref( struct playback_engine *impl )
@@ -83,7 +115,6 @@ void playback_engine_release( struct playback_engine *impl )
     }
     IUnknown_Release( impl->object );
     IWeakReference_Release( impl->player );
-    if (impl->started) MFShutdown();
     impl->cs.DebugInfo->Spare[0] = 0;
     DeleteCriticalSection( &impl->cs );
     free( impl );
@@ -165,7 +196,11 @@ static HRESULT WINAPI notify_EventNotify( IMFMediaEngineNotify *iface, DWORD eve
         if (SUCCEEDED(param2) || param2 == MF_E_UNEXPECTED) param2 = MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
         tell_player( impl, ENGINE_FAILED, param2, param1 <= MediaPlayerError_SourceNotSupported ? param1 : MediaPlayerError_Unknown, 0 );
         break;
-    case MF_MEDIA_ENGINE_EVENT_PLAYING: tell_player( impl, ENGINE_PLAYING, S_OK, 0, 0 ); break;
+    case MF_MEDIA_ENGINE_EVENT_PLAYING:
+        tell_player( impl, ENGINE_PLAYING, S_OK, 0, 0 );
+        set_timer( impl, TRUE );
+        break;
+    case MF_MEDIA_ENGINE_EVENT_PAUSE: set_timer( impl, FALSE ); break;
     case MF_MEDIA_ENGINE_EVENT_ENDED: tell_player( impl, ENGINE_ENDED, S_OK, 0, 0 ); break;
     case MF_MEDIA_ENGINE_EVENT_SEEKED: tell_player( impl, ENGINE_SEEKED, S_OK, 0, 0 ); break;
     }
@@ -339,17 +374,17 @@ static HRESULT create_media_engine( struct playback_engine *impl, BOOL extension
 
 static void CALLBACK open_engine( TP_CALLBACK_INSTANCE *instance, void *context )
 {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
     struct playback_engine *impl = context;
-    HRESULT init = RoInitialize( RO_INIT_MULTITHREADED ), hr;
+    HRESULT init = RoInitialize( RO_INIT_MULTITHREADED ), hr = S_OK;
     IMFMediaEngineEx *engine = NULL;
     IMFMediaSource *source = NULL;
     IMFByteStream *stream = NULL;
     BSTR url = NULL;
     BOOL closed;
 
-    if (SUCCEEDED(hr = MFStartup( MF_VERSION, MFSTARTUP_FULL )))
+    if (InitOnceExecuteOnce( &once, start_media_foundation, &hr, NULL ))
     {
-        impl->started = TRUE;
         if (SUCCEEDED(hr = resolve_object( impl->object, &source, &stream, &url ))) hr = create_media_engine( impl, !!source, &engine );
         EnterCriticalSection( &impl->cs );
         impl->source = source;
@@ -393,6 +428,7 @@ HRESULT playback_engine_create( IMediaPlayer *player, IUnknown *object, struct p
     impl->IMFMediaEngineNotify_iface.lpVtbl = &notify_vtbl;
     impl->IMFMediaEngineExtension_iface.lpVtbl = &extension_vtbl;
     impl->ref = 1;
+    impl->timer = CreateThreadpoolTimer( timer_tick, impl, NULL );
     impl->object = object;
     IUnknown_AddRef( object );
     InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
@@ -414,12 +450,22 @@ HRESULT playback_engine_open( struct playback_engine *impl )
 void playback_engine_close( struct playback_engine *impl )
 {
     IMFMediaEngineEx *engine;
+    TP_TIMER *timer;
 
     EnterCriticalSection( &impl->cs );
     impl->closed = TRUE;
     engine = impl->engine;
+    timer = impl->timer;
     impl->engine = NULL;
+    impl->timer = NULL;
     LeaveCriticalSection( &impl->cs );
+    if (timer)
+    {
+        /* a tick only takes the player's lock for a moment, and is never the one who closes */
+        SetThreadpoolTimer( timer, NULL, 0, 0 );
+        WaitForThreadpoolTimerCallbacks( timer, TRUE );
+        CloseThreadpoolTimer( timer );
+    }
     if (!engine) return;
     IMFMediaEngineEx_Shutdown( engine );
     IMFMediaEngineEx_Release( engine );

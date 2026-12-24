@@ -126,6 +126,7 @@ enum engine_event
     ENGINE_PLAYING,
     ENGINE_ENDED,
     ENGINE_SEEKED,
+    ENGINE_TICK, /* four times a second while it plays */
 };
 
 struct playback_engine;
