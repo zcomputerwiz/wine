@@ -3255,6 +3255,8 @@ BOOL update_display_cache( BOOL force )
     return TRUE;
 }
 
+static int get_system_metrics_for_dpi( int index, unsigned int dpi );
+
 struct monitor_place
 {
     char path[MAX_PATH];   /* of its source: the same output of the host keeps it */
@@ -3285,14 +3287,14 @@ static UINT get_monitor_places( struct monitor_place *places, UINT max )
 
 /* A maximized window has its frame outside of the work area, equally on each side. The old work area can be out of date
  * (the taskbar sets it at any time), so the frame's width is taken where the window leaves its monitor; the taskbar is
- * at one side only. */
-static RECT maximized_rect( const RECT *rect, const struct monitor_place *from, const RECT *work )
+ * at one side only. No more than max_frame: a window that was hidden when its monitor changed has the size for another one. */
+static RECT maximized_rect( const RECT *rect, const struct monitor_place *from, const RECT *work, int max_frame )
 {
     int frame = max( max( from->monitor.left - rect->left, rect->right - from->monitor.right ),
                      max( from->monitor.top - rect->top, rect->bottom - from->monitor.bottom ));
     RECT ret = *work;
 
-    frame = max( frame, 0 );
+    frame = min( max( frame, 0 ), max_frame );
     ret.left -= frame;
     ret.top -= frame;
     ret.right += frame;
@@ -3384,7 +3386,10 @@ void move_windows_with_monitors(void)
         else if ((style & WS_MAXIMIZE) && /* and not a program's own, smaller size */
                  (rect.right - rect.left + slack >= from->work.right - from->work.left ||
                   rect.bottom - rect.top + slack >= from->work.bottom - from->work.top))
-            moved = maximized_rect( &rect, from, &to->work );
+        {
+            int max_frame = get_system_metrics_for_dpi( SM_CXFRAME, window_dpi ) + get_system_metrics_for_dpi( SM_CXPADDEDBORDER, window_dpi );
+            moved = maximized_rect( &rect, from, &to->work, muldiv( max_frame, monitor_dpi, window_dpi ));
+        }
         else
         {
             int dx, dy;
