@@ -788,6 +788,29 @@ void toast_release( struct toast *toast )
 
 /* ---- the templates ---- */
 
+HRESULT xml_document_create( const WCHAR *xml, IXmlDocument **out )
+{
+    static const WCHAR *class_name = RuntimeClass_Windows_Data_Xml_Dom_XmlDocument;
+    IInspectable *inspectable;
+    HSTRING_HEADER header;
+    IXmlDocumentIO *io;
+    HSTRING str;
+    HRESULT hr;
+
+    *out = NULL;
+    WindowsCreateStringReference( class_name, wcslen( class_name ), &header, &str );
+    if (FAILED(hr = RoActivateInstance( str, &inspectable ))) return hr;
+    if (SUCCEEDED(hr = IInspectable_QueryInterface( inspectable, &IID_IXmlDocumentIO, (void **)&io )))
+    {
+        WindowsCreateStringReference( xml, wcslen( xml ), &header, &str );
+        hr = IXmlDocumentIO_LoadXml( io, str );
+        IXmlDocumentIO_Release( io );
+    }
+    if (SUCCEEDED(hr)) hr = IInspectable_QueryInterface( inspectable, &IID_IXmlDocument, (void **)out );
+    IInspectable_Release( inspectable );
+    return hr;
+}
+
 /* the documented contents of the eight templates of Windows 8 */
 HRESULT toast_template( ToastTemplateType type, IXmlDocument **out )
 {
@@ -797,14 +820,8 @@ HRESULT toast_template( ToastTemplateType type, IXmlDocument **out )
         L"ToastText01", L"ToastText02", L"ToastText03", L"ToastText04",
     };
     static const unsigned int texts[] = { 1, 2, 2, 3 };
-    static const WCHAR *class_name = RuntimeClass_Windows_Data_Xml_Dom_XmlDocument;
     WCHAR buffer[512], *p = buffer;
-    IInspectable *inspectable;
-    HSTRING_HEADER header;
-    IXmlDocumentIO *io;
     unsigned int i;
-    HSTRING str;
-    HRESULT hr;
 
     *out = NULL;
     if ((unsigned int)type >= ARRAY_SIZE(names)) return E_INVALIDARG;
@@ -817,16 +834,5 @@ HRESULT toast_template( ToastTemplateType type, IXmlDocument **out )
     for (i = 1; i <= texts[type % ARRAY_SIZE(texts)]; i++)
         p += swprintf( p, buffer + ARRAY_SIZE(buffer) - p, L"<text id=\"%u\"></text>", i );
     wcscpy( p, L"</binding></visual></toast>" );
-
-    WindowsCreateStringReference( class_name, wcslen( class_name ), &header, &str );
-    if (FAILED(hr = RoActivateInstance( str, &inspectable ))) return hr;
-    if (SUCCEEDED(hr = IInspectable_QueryInterface( inspectable, &IID_IXmlDocumentIO, (void **)&io )))
-    {
-        WindowsCreateStringReference( buffer, wcslen( buffer ), &header, &str );
-        hr = IXmlDocumentIO_LoadXml( io, str );
-        IXmlDocumentIO_Release( io );
-    }
-    if (SUCCEEDED(hr)) hr = IInspectable_QueryInterface( inspectable, &IID_IXmlDocument, (void **)out );
-    IInspectable_Release( inspectable );
-    return hr;
+    return xml_document_create( buffer, out );
 }

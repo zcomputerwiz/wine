@@ -45,6 +45,10 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
         return IActivationFactory_QueryInterface( toast_manager_factory, &IID_IActivationFactory, (void **)factory );
     if (!wcscmp( nameW, RuntimeClass_Windows_UI_Notifications_ToastNotification ))
         return IActivationFactory_QueryInterface( toast_notification_factory, &IID_IActivationFactory, (void **)factory );
+    if (!wcscmp( nameW, RuntimeClass_Windows_UI_Notifications_BadgeUpdateManager ))
+        return IActivationFactory_QueryInterface( badge_manager_factory, &IID_IActivationFactory, (void **)factory );
+    if (!wcscmp( nameW, RuntimeClass_Windows_UI_Notifications_BadgeNotification ))
+        return IActivationFactory_QueryInterface( badge_notification_factory, &IID_IActivationFactory, (void **)factory );
 
     *factory = NULL;
     return CLASS_E_CLASSNOTAVAILABLE;

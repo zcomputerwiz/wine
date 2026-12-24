@@ -2,6 +2,7 @@ MODULE    = wpnapps.dll
 IMPORTS   = combase kernelbase advapi32 xmllite shlwapi
 
 SOURCES = \
+	badge.c \
 	classes.idl \
 	content.c \
 	main.c \

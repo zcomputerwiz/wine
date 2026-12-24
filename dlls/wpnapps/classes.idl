@@ -23,6 +23,8 @@ import "windows.ui.notifications.idl";
 
 namespace Windows.UI.Notifications
 {
+    runtimeclass BadgeNotification;
+    runtimeclass BadgeUpdateManager;
     runtimeclass ToastNotificationManager;
     runtimeclass ToastNotification;
 }

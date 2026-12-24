@@ -439,6 +439,55 @@ static void test_toast_notifier(void)
     IToastNotificationManagerStatics_Release( statics );
 }
 
+static void test_badges(void)
+{
+    static const WCHAR *manager_name = RuntimeClass_Windows_UI_Notifications_BadgeUpdateManager;
+    static const WCHAR *badge_name = RuntimeClass_Windows_UI_Notifications_BadgeNotification;
+    IBadgeUpdateManagerStatics *manager;
+    IBadgeNotificationFactory *factory;
+    IBadgeNotification *badge;
+    IXmlNodeSerializer *serializer;
+    IXmlDocument *doc, *same;
+    IBadgeUpdater *updater;
+    HSTRING_HEADER header;
+    HSTRING str;
+    HRESULT hr;
+
+    WindowsCreateStringReference( manager_name, wcslen( manager_name ), &header, &str );
+    hr = RoGetActivationFactory( str, &IID_IBadgeUpdateManagerStatics, (void **)&manager );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    if (FAILED(hr)) return;
+    WindowsCreateStringReference( badge_name, wcslen( badge_name ), &header, &str );
+    hr = RoGetActivationFactory( str, &IID_IBadgeNotificationFactory, (void **)&factory );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+
+    updater = (void *)0xdeadbeef;
+    hr = IBadgeUpdateManagerStatics_CreateBadgeUpdaterForApplication( manager, &updater );
+    ok( hr == HRESULT_FROM_WIN32( ERROR_NOT_FOUND ), "got hr %#lx\n", hr );
+    ok( !updater, "got %p\n", updater );
+
+    hr = IBadgeUpdateManagerStatics_GetTemplateContent( manager, BadgeTemplateType_BadgeNumber, &doc );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    hr = IXmlDocument_QueryInterface( doc, &IID_IXmlNodeSerializer, (void **)&serializer );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    hr = IXmlNodeSerializer_GetXml( serializer, &str );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    ok( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), L"<badge value=\"\"/>" ), "got %s\n", debugstr_hstring( str ) );
+    WindowsDeleteString( str );
+    IXmlNodeSerializer_Release( serializer );
+
+    hr = IBadgeNotificationFactory_CreateBadgeNotification( factory, doc, &badge );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    hr = IBadgeNotification_get_Content( badge, &same );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    IXmlDocument_Release( same );
+    check_interface( badge, &IID_IAgileObject, TRUE );
+    IBadgeNotification_Release( badge );
+    IXmlDocument_Release( doc );
+    IBadgeNotificationFactory_Release( factory );
+    IBadgeUpdateManagerStatics_Release( manager );
+}
+
 static void test_ToastNotificationManager( const WCHAR *aumid )
 {
     static const WCHAR *class_name_manager = RuntimeClass_Windows_UI_Notifications_ToastNotificationManager;
@@ -566,6 +615,7 @@ START_TEST(wpnapps)
     ok( hr == S_OK, "RoInitialize failed, hr %#lx\n", hr );
 
     test_toast_notifier();
+    test_badges();
 
     pSetCurrentProcessExplicitAppUserModelID = (void *)GetProcAddress( hshcore, "SetCurrentProcessExplicitAppUserModelID" );
 

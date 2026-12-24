@@ -30,6 +30,8 @@
 
 extern IActivationFactory *toast_manager_factory;
 extern IActivationFactory *toast_notification_factory;
+extern IActivationFactory *badge_manager_factory;
+extern IActivationFactory *badge_notification_factory;
 
 /* toast.c */
 #define TOAST_TAG_MAX       64      /* Tag and Group, each */
@@ -37,6 +39,7 @@ enum toast_event { TOAST_DISMISSED, TOAST_ACTIVATED, TOAST_FAILED, TOAST_EVENTS 
 struct toast;
 extern HRESULT toast_create( IXmlDocument *content, IToastNotification **out );
 extern HRESULT toast_template( ToastTemplateType type, IXmlDocument **out );
+extern HRESULT xml_document_create( const WCHAR *xml, IXmlDocument **out );
 extern struct toast *unsafe_impl_from_IToastNotification( IToastNotification *iface );
 extern HRESULT toast_get_values( struct toast *toast, HSTRING *xml, HSTRING *tag, HSTRING *group, INT64 *expiration, BOOL *popup );
 extern void toast_raise( struct toast *toast, enum toast_event event, INT32 value );
