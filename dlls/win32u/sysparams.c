@@ -6634,6 +6634,29 @@ static BOOL update_desktop_wallpaper(void)
     return TRUE;
 }
 
+/* the padding inside the sizing frame: 4 pixels at 96 dpi on Windows 10 and 11 */
+static int get_padded_border( UINT dpi )
+{
+    int ret = 0;
+
+    get_entry_dpi( &entry_PADDEDBORDERWIDTH, 0, &ret, dpi );
+    return has_modern_frames() ? max( ret, map_to_dpi( 4, dpi )) : ret;
+}
+
+/* the part of it a program for a Windows before Vista finds in its sizing frame and border instead */
+static int get_hidden_padding(void)
+{
+    return has_modern_frames() && is_pre_vista_program() ? get_padded_border( get_system_dpi() ) : 0;
+}
+
+/* Windows 10 and 11 have a caption of 22 pixels at 96 dpi; not in the registry, as it belongs to the frame style */
+static int get_modern_caption_height( UINT dpi )
+{
+    return has_modern_frames() ? map_to_dpi( 22, dpi ) : 0;
+}
+
+static int get_system_metrics_for_dpi( int index, unsigned int dpi );
+
 /***********************************************************************
  *	     NtUserSystemParametersInfoForDpi   (win32u.@)
  */
@@ -6666,8 +6689,10 @@ BOOL WINAPI NtUserSystemParametersInfoForDpi( UINT action, UINT val, PVOID ptr, 
               get_entry_dpi( &entry_STATUSLOGFONT, 0, &ncm->lfStatusFont, dpi ) &&
               get_entry_dpi( &entry_MESSAGELOGFONT, 0, &ncm->lfMessageFont, dpi );
         if (ret && ncm->cbSize == sizeof(NONCLIENTMETRICSW))
-            ret = get_entry_dpi( &entry_PADDEDBORDERWIDTH, 0, &ncm->iPaddedBorderWidth, dpi );
+            ncm->iPaddedBorderWidth = get_padded_border( dpi );
         normalize_nonclientmetrics( ncm );
+        ncm->iCaptionHeight = max( ncm->iCaptionHeight, get_modern_caption_height( dpi ));
+        ncm->iSmCaptionHeight = max( ncm->iSmCaptionHeight, get_modern_caption_height( dpi ));
         break;
     }
     case SPI_GETICONMETRICS:
@@ -6891,28 +6916,42 @@ BOOL WINAPI NtUserSystemParametersInfo( UINT action, UINT val, void *ptr, UINT w
         if (ret)
         {
             nm->iBorderWidth += padded_border;
-            if (nm->cbSize == sizeof(NONCLIENTMETRICSW)) nm->iPaddedBorderWidth = 0;
+            /* the frame style's padding is not part of the border: a theme writes the border back later, maybe under
+             * another frame style. Windows 11 gives it here too */
+            if (nm->cbSize == sizeof(NONCLIENTMETRICSW))
+                nm->iPaddedBorderWidth = has_modern_frames() && !is_pre_vista_program() ?
+                                         get_padded_border( get_system_dpi() ) - padded_border : 0;
         }
         normalize_nonclientmetrics( nm );
+        if (ret && get_hidden_padding()) nm->iBorderWidth += get_hidden_padding() - padded_border;
+        nm->iCaptionHeight = max( nm->iCaptionHeight, get_modern_caption_height( get_system_dpi() ));
+        nm->iSmCaptionHeight = max( nm->iSmCaptionHeight, get_modern_caption_height( get_system_dpi() ));
         break;
     }
     case SPI_SETNONCLIENTMETRICS:
     {
         LPNONCLIENTMETRICSW nm = ptr;
-        int padded_border;
+        int padded_border, caption = 0, sm_caption = 0, modern_height = get_modern_caption_height( get_system_dpi() );
 
         if (nm && (nm->cbSize == sizeof(NONCLIENTMETRICSW) ||
                      nm->cbSize == FIELD_OFFSET(NONCLIENTMETRICSW, iPaddedBorderWidth)))
         {
             get_entry( &entry_PADDEDBORDERWIDTH, 0, &padded_border );
+            get_entry( &entry_CAPTIONHEIGHT, 0, &caption );
+            get_entry( &entry_SMCAPTIONHEIGHT, 0, &sm_caption );
+            /* as it came from SPI_GETNONCLIENTMETRICS; a program's own smaller value stays */
+            if (nm->iBorderWidth > get_hidden_padding()) padded_border = max( padded_border, get_hidden_padding() );
 
             ret = set_entry( &entry_BORDER, nm->iBorderWidth - padded_border, NULL, winini ) &&
                   set_entry( &entry_SCROLLWIDTH, nm->iScrollWidth, NULL, winini ) &&
                   set_entry( &entry_SCROLLHEIGHT, nm->iScrollHeight, NULL, winini ) &&
                   set_entry( &entry_CAPTIONWIDTH, nm->iCaptionWidth, NULL, winini ) &&
-                  set_entry( &entry_CAPTIONHEIGHT, nm->iCaptionHeight, NULL, winini ) &&
+                  /* the frame style's own height, as SPI_GETNONCLIENTMETRICS gave it for a smaller one, is not the user's */
+                  ((nm->iCaptionHeight == modern_height && caption < modern_height) ||
+                   set_entry( &entry_CAPTIONHEIGHT, nm->iCaptionHeight, NULL, winini )) &&
                   set_entry( &entry_SMCAPTIONWIDTH, nm->iSmCaptionWidth, NULL, winini ) &&
-                  set_entry( &entry_SMCAPTIONHEIGHT, nm->iSmCaptionHeight, NULL, winini ) &&
+                  ((nm->iSmCaptionHeight == modern_height && sm_caption < modern_height) ||
+                   set_entry( &entry_SMCAPTIONHEIGHT, nm->iSmCaptionHeight, NULL, winini )) &&
                   set_entry( &entry_MENUWIDTH, nm->iMenuWidth, NULL, winini ) &&
                   set_entry( &entry_MENUHEIGHT, nm->iMenuHeight, NULL, winini ) &&
                   set_entry( &entry_MENULOGFONT, 0, &nm->lfMenuFont, winini ) &&
@@ -7623,7 +7662,8 @@ int get_system_metrics( int index )
         return ncm.iMenuHeight + 1;
     case SM_CXFULLSCREEN:
         /* see the remark for SM_CXMAXIMIZED, at least this formulation is correct */
-        return get_system_metrics( SM_CXMAXIMIZED ) - 2 * get_system_metrics( SM_CXFRAME );
+        return get_system_metrics( SM_CXMAXIMIZED ) -
+               2 * (get_system_metrics( SM_CXFRAME ) + get_system_metrics( SM_CXPADDEDBORDER ));
     case SM_CYFULLSCREEN:
         /* see the remark for SM_CYMAXIMIZED, at least this formulation is
          * correct */
@@ -7643,15 +7683,10 @@ int get_system_metrics( int index )
     case SM_RESERVED4:
         return 0;
     case SM_CXMIN:
-        ncm.cbSize = sizeof(ncm);
-        NtUserSystemParametersInfo( SPI_GETNONCLIENTMETRICS, 0, &ncm, 0 );
-        hdc = get_display_dc();
-        get_text_metr_size( hdc, &ncm.lfCaptionFont, NULL, &ret );
-        release_display_dc( hdc );
-        return 3 * ncm.iCaptionWidth + ncm.iCaptionHeight + 4 * ret +
-               2 * get_system_metrics( SM_CXFRAME ) + 4;
     case SM_CYMIN:
-        return get_system_metrics( SM_CYCAPTION ) + 2 * get_system_metrics( SM_CYFRAME );
+        return get_system_metrics_for_dpi( index, get_system_dpi() );
+    case SM_CXPADDEDBORDER:
+        return get_padded_border( get_system_dpi() ) - get_hidden_padding();
     case SM_CXSIZE:
         get_entry( &entry_CAPTIONWIDTH, 0, &ret );
         return max( ret, 8 );
@@ -7662,11 +7697,11 @@ int get_system_metrics( int index )
     case SM_CXFRAME:
         get_entry( &entry_BORDER, 0, &ret );
         ret = max( ret, 1 );
-        return get_system_metrics( SM_CXDLGFRAME ) + ret;
+        return get_system_metrics( SM_CXDLGFRAME ) + ret + get_hidden_padding();
     case SM_CYFRAME:
         get_entry( &entry_BORDER, 0, &ret );
         ret = max( ret, 1 );
-        return get_system_metrics( SM_CYDLGFRAME ) + ret;
+        return get_system_metrics( SM_CYDLGFRAME ) + ret + get_hidden_padding();
     case SM_CXMINTRACK:
         return get_system_metrics( SM_CXMIN );
     case SM_CYMINTRACK:
@@ -7742,12 +7777,15 @@ int get_system_metrics( int index )
         NtUserSystemParametersInfo( SPI_GETNONCLIENTMETRICS, 0, &ncm, 0 );
         return ncm.iCaptionHeight + 6;
     case SM_CXMAXTRACK:
-        return get_system_metrics( SM_CXVIRTUALSCREEN ) + 4 + 2 * get_system_metrics( SM_CXFRAME );
+        return get_system_metrics( SM_CXVIRTUALSCREEN ) + 4 +
+               2 * (get_system_metrics( SM_CXFRAME ) + get_system_metrics( SM_CXPADDEDBORDER ));
     case SM_CYMAXTRACK:
-        return get_system_metrics( SM_CYVIRTUALSCREEN ) + 4 + 2 * get_system_metrics( SM_CYFRAME );
+        return get_system_metrics( SM_CYVIRTUALSCREEN ) + 4 +
+               2 * (get_system_metrics( SM_CYFRAME ) + get_system_metrics( SM_CXPADDEDBORDER ));
     case SM_CXMAXIMIZED:
         /* FIXME: subtract the width of any vertical application toolbars*/
-        return get_system_metrics( SM_CXSCREEN ) + 2 * get_system_metrics( SM_CXFRAME );
+        return get_system_metrics( SM_CXSCREEN ) +
+               2 * (get_system_metrics( SM_CXFRAME ) + get_system_metrics( SM_CXPADDEDBORDER ));
     case SM_CYMAXIMIZED:
         /* FIXME: subtract the width of any horizontal application toolbars*/
         return get_system_metrics( SM_CYSCREEN ) + 2 * get_system_metrics( SM_CYCAPTION );
@@ -7873,6 +7911,24 @@ static int get_system_metrics_for_dpi( int index, unsigned int dpi )
         get_entry_dpi( &entry_BORDER, 0, &ret, dpi );
         ret = max( ret, 1 );
         return get_system_metrics_for_dpi( SM_CYDLGFRAME, dpi ) + ret;
+    case SM_CXPADDEDBORDER:
+        return get_padded_border( dpi );
+    case SM_CXMIN:
+    case SM_CXMINTRACK:
+        if (has_modern_frames()) /* 136, 166, 198 and 258 at 96, 120, 144 and 192 dpi, as measured on Windows 11 */
+            return map_to_dpi( 112, dpi ) + 8 +
+                   2 * (get_system_metrics_for_dpi( SM_CXFRAME, dpi ) + get_padded_border( dpi ));
+        ncm.cbSize = sizeof(ncm);
+        NtUserSystemParametersInfoForDpi( SPI_GETNONCLIENTMETRICS, 0, &ncm, 0, dpi );
+        hdc = get_display_dc();
+        get_text_metr_size( hdc, &ncm.lfCaptionFont, NULL, &ret );
+        release_display_dc( hdc );
+        return 3 * ncm.iCaptionWidth + ncm.iCaptionHeight + 4 * ret +
+               2 * (get_system_metrics_for_dpi( SM_CXFRAME, dpi ) + get_padded_border( dpi )) + 4;
+    case SM_CYMIN:
+    case SM_CYMINTRACK:
+        return get_system_metrics_for_dpi( SM_CYCAPTION, dpi ) +
+               2 * (get_system_metrics_for_dpi( SM_CYFRAME, dpi ) + get_padded_border( dpi ));
     case SM_CXICONSPACING:
         im.cbSize = sizeof(im);
         NtUserSystemParametersInfoForDpi( SPI_GETICONMETRICS, sizeof(im), &im, 0, dpi );
