@@ -738,7 +738,7 @@ static void taskdialog_add_command_links(struct taskdialog_info *dialog_info)
     const TASKDIALOGCONFIG *taskconfig = dialog_info->taskconfig;
     DWORD default_style = BS_MULTILINE | BS_LEFT | BS_TOP | WS_CHILD | WS_VISIBLE | WS_TABSTOP, style;
     BOOL is_default;
-    WCHAR *textW;
+    WCHAR *textW, *note;
     INT i;
 
     if (!taskconfig->cButtons || !taskconfig->pButtons || !taskdialog_use_command_link(dialog_info)) return;
@@ -752,9 +752,16 @@ static void taskdialog_add_command_links(struct taskdialog_info *dialog_info)
         is_default = taskconfig->pButtons[i].nButtonID == taskconfig->nDefaultButton;
         style = is_default ? default_style | BS_DEFCOMMANDLINK : default_style | BS_COMMANDLINK;
         textW = taskdialog_gettext(dialog_info, TRUE, taskconfig->pButtons[i].pszButtonText);
+        /* the text after the first line break is the note of the link */
+        if ((note = textW ? wcschr(textW, '\n') : NULL))
+        {
+            if (note > textW && note[-1] == '\r') note[-1] = 0;
+            *note++ = 0;
+        }
         dialog_info->command_links[i] = CreateWindowW(WC_BUTTONW, textW, style, 0, 0, 0, 0, dialog_info->hwnd,
                                                       LongToHandle(taskconfig->pButtons[i].nButtonID), 0, NULL);
         SendMessageW(dialog_info->command_links[i], WM_SETFONT, (WPARAM)dialog_info->font, 0);
+        if (note) SendMessageW(dialog_info->command_links[i], BCM_SETNOTE, 0, (LPARAM)note);
         Free(textW);
 
         if (is_default && !dialog_info->default_button) dialog_info->default_button = dialog_info->command_links[i];
