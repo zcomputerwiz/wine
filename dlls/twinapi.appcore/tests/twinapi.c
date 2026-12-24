@@ -434,8 +434,53 @@ static void check_graphing_policy( INamedPolicyData *data, IUser *expect_user )
     INamedPolicyData_Release( data );
 }
 
+static void check_user_find_all( IAsyncOperation_IVectorView_User *op, IUser *expected_user )
+{
+    IVectorView_User *view;
+    IIterable_User *iterable;
+    IIterator_User *iter;
+    IUser *item;
+    UINT32 size;
+    boolean has;
+    HRESULT hr;
+
+    hr = IAsyncOperation_IVectorView_User_GetResults( op, &view );
+    ok( hr == S_OK && view, "got hr %#lx, view %p.\n", hr, view );
+    IAsyncOperation_IVectorView_User_Release( op );
+    if (FAILED( hr )) return;
+
+    size = 0xdeadbeef;
+    hr = IVectorView_User_get_Size( view, &size );
+    ok( hr == S_OK && size == (expected_user ? 1 : 0), "got hr %#lx, size %u.\n", hr, size );
+    if (expected_user)
+    {
+        hr = IVectorView_User_GetAt( view, 0, &item );
+        ok( hr == S_OK && item == expected_user, "got hr %#lx, item %p, expected %p.\n", hr, item, expected_user );
+        if (SUCCEEDED( hr )) IUser_Release( item );
+        hr = IVectorView_User_GetAt( view, 1, &item );
+        ok( hr == E_BOUNDS, "got hr %#lx.\n", hr );
+    }
+    else
+    {
+        hr = IVectorView_User_GetAt( view, 0, &item );
+        ok( hr == E_BOUNDS, "got hr %#lx.\n", hr );
+    }
+
+    hr = IVectorView_User_QueryInterface( view, &IID_IIterable_User, (void **)&iterable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IIterable_User_First( iterable, &iter );
+    ok( hr == S_OK && iter, "got hr %#lx, iter %p.\n", hr, iter );
+    has = !expected_user;
+    hr = IIterator_User_get_HasCurrent( iter, &has );
+    ok( hr == S_OK && has == !!expected_user, "got hr %#lx, has %d.\n", hr, has );
+    IIterator_User_Release( iter );
+    IIterable_User_Release( iterable );
+    IVectorView_User_Release( view );
+}
+
 static void test_User(void)
 {
+    IAsyncOperation_IVectorView_User *find_op;
     INamedPolicyStatics *policies;
     IUserStatics2 *statics2;
     IUserStatics *statics;
@@ -468,6 +513,25 @@ static void test_User(void)
     found = (void *)0xdeadbeef;
     hr = IUserStatics_GetFromId( statics, NULL, &found );
     ok( hr == S_OK && !found, "got hr %#lx, user %p.\n", hr, found );
+
+    hr = IUserStatics_FindAllAsync( statics, &find_op );
+    ok( hr == S_OK && find_op, "got hr %#lx.\n", hr );
+    if (SUCCEEDED( hr )) check_user_find_all( find_op, user );
+    hr = IUserStatics_FindAllAsyncByType( statics, UserType_LocalUser, &find_op );
+    ok( hr == S_OK && find_op, "got hr %#lx.\n", hr );
+    if (SUCCEEDED( hr )) check_user_find_all( find_op, user );
+    hr = IUserStatics_FindAllAsyncByType( statics, UserType_RemoteUser, &find_op );
+    ok( hr == S_OK && find_op, "got hr %#lx.\n", hr );
+    if (SUCCEEDED( hr )) check_user_find_all( find_op, NULL );
+    hr = IUserStatics_FindAllAsyncByTypeAndStatus( statics, UserType_LocalUser,
+                                                   UserAuthenticationStatus_LocallyAuthenticated, &find_op );
+    ok( hr == S_OK && find_op, "got hr %#lx.\n", hr );
+    if (SUCCEEDED( hr )) check_user_find_all( find_op, user );
+    hr = IUserStatics_FindAllAsyncByTypeAndStatus( statics, UserType_LocalUser,
+                                                   UserAuthenticationStatus_Unauthenticated, &find_op );
+    ok( hr == S_OK && find_op, "got hr %#lx.\n", hr );
+    if (SUCCEEDED( hr )) check_user_find_all( find_op, NULL );
+
     IUserStatics_Release( statics );
 
     if (!(policies = get_statics( L"Windows.Management.Policies.NamedPolicy", &IID_INamedPolicyStatics ))) goto done;

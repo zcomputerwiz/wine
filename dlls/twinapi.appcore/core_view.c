@@ -358,8 +358,9 @@ static inline struct launch_args *impl_from_ILaunchActivatedEventArgs( ILaunchAc
 
 static HRESULT launch_args_query( struct launch_args *args, REFIID iid, void **out )
 {
+    /* agile, as the class is on Windows: they are fixed when made */
     if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
-        IsEqualGUID( iid, &IID_IActivatedEventArgs ))
+        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivatedEventArgs ))
         *out = &args->IActivatedEventArgs_iface;
     else if (IsEqualGUID( iid, &IID_ILaunchActivatedEventArgs ))
         *out = &args->ILaunchActivatedEventArgs_iface;

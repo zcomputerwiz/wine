@@ -50,5 +50,6 @@ SOURCES = \
 	user.c \
 	user_activities.c \
 	user_activity.c \
+	user_vector.c \
 	view_mode_preferences.c \
 	weakref.c

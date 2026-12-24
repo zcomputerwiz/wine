@@ -1,0 +1,147 @@
+/*
+ * Copyright 2026 WineExplorer Desktop Environment Project
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+ */
+
+#ifdef __WIDL__
+#pragma winrt ns_prefix
+#endif
+
+import "inspectable.idl";
+import "asyncinfo.idl";
+import "eventtoken.idl";
+import "windowscontracts.idl";
+import "windows.foundation.idl";
+import "windows.storage.streams.idl";
+import "windows.system.idl";
+
+namespace Windows.ApplicationModel.Store.Preview
+{
+    interface IStoreConfigurationStatics;
+    interface IStoreConfigurationStatics2;
+    interface IStoreConfigurationStatics3;
+    interface IStoreConfigurationStatics4;
+    interface IStoreConfigurationStatics5;
+    runtimeclass StoreConfiguration;
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.ApplicationModel.Store.Preview.StoreConfiguration),
+        uuid(728f7fc0-8628-42ec-84a2-07780eb44d8b)
+    ]
+    interface IStoreConfigurationStatics : IInspectable
+    {
+        HRESULT SetSystemConfiguration(
+            [in] HSTRING catalogHardwareManufacturerId,
+            [in] HSTRING catalogStoreContentModifierId,
+            [in] Windows.Foundation.DateTime systemConfigurationExpiration,
+            [in] HSTRING catalogHardwareDescriptor);
+        HRESULT SetMobileOperatorConfiguration(
+            [in] HSTRING mobileOperatorId,
+            [in] UINT32 appDownloadLimitInMegabytes,
+            [in] UINT32 updateDownloadLimitInMegabytes);
+        HRESULT SetStoreWebAccountId([in] HSTRING webAccountId);
+        HRESULT IsStoreWebAccountId([in] HSTRING webAccountId, [out, retval] boolean *value);
+        /* StoreHardwareManufacturerInfo is not described in md-store.txt. */
+        [propget] HRESULT HardwareManufacturerInfo([out, retval] IInspectable **value);
+        /* StoreSystemFeature is not described in md-store.txt. */
+        HRESULT FilterUnsupportedSystemFeaturesAsync(
+            [in] IInspectable *systemFeatures,
+            [out, retval] IInspectable **operation);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 2.0),
+        exclusiveto(Windows.ApplicationModel.Store.Preview.StoreConfiguration),
+        uuid(657c4595-c8b7-4fe9-9f4c-4d71027d347e)
+    ]
+    interface IStoreConfigurationStatics2 : IInspectable
+    {
+        [propget] HRESULT PurchasePromptingPolicy([out, retval] Windows.Foundation.IReference<UINT32> **value);
+        [propput] HRESULT PurchasePromptingPolicy([in] Windows.Foundation.IReference<UINT32> *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.ApplicationModel.Store.Preview.StoreConfiguration),
+        uuid(6d45f57c-f144-4cb5-9d3f-4eb05e30b6d3)
+    ]
+    interface IStoreConfigurationStatics3 : IInspectable
+    {
+        HRESULT HasStoreWebAccount([out, retval] boolean *value);
+        HRESULT HasStoreWebAccountForUser([in] Windows.System.User *user, [out, retval] boolean *value);
+        /* StoreLogOptions is a flags enum not described in md-store.txt. */
+        HRESULT GetStoreLogDataAsync(
+            [in] UINT32 options,
+            [out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.Streams.IRandomAccessStreamReference *> **operation);
+        HRESULT SetStoreWebAccountIdForUser([in] Windows.System.User *user, [in] HSTRING webAccountId);
+        HRESULT IsStoreWebAccountIdForUser(
+            [in] Windows.System.User *user,
+            [in] HSTRING webAccountId,
+            [out, retval] boolean *value);
+        HRESULT GetPurchasePromptingPolicyForUser(
+            [in] Windows.System.User *user,
+            [out, retval] Windows.Foundation.IReference<UINT32> **value);
+        HRESULT SetPurchasePromptingPolicyForUser(
+            [in] Windows.System.User *user,
+            [in] Windows.Foundation.IReference<UINT32> *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 4.0),
+        exclusiveto(Windows.ApplicationModel.Store.Preview.StoreConfiguration),
+        uuid(20ff56d2-4ee3-4cf0-9b12-552c03310f75)
+    ]
+    interface IStoreConfigurationStatics4 : IInspectable
+    {
+        HRESULT GetStoreWebAccountId([out, retval] HSTRING *value);
+        HRESULT GetStoreWebAccountIdForUser([in] Windows.System.User *user, [out, retval] HSTRING *value);
+        HRESULT SetEnterpriseStoreWebAccountId([in] HSTRING webAccountId);
+        HRESULT SetEnterpriseStoreWebAccountIdForUser([in] Windows.System.User *user, [in] HSTRING webAccountId);
+        HRESULT GetEnterpriseStoreWebAccountId([out, retval] HSTRING *value);
+        HRESULT GetEnterpriseStoreWebAccountIdForUser([in] Windows.System.User *user, [out, retval] HSTRING *value);
+        HRESULT ShouldRestrictToEnterpriseStoreOnly([out, retval] boolean *value);
+        HRESULT ShouldRestrictToEnterpriseStoreOnlyForUser([in] Windows.System.User *user, [out, retval] boolean *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 7.0),
+        exclusiveto(Windows.ApplicationModel.Store.Preview.StoreConfiguration),
+        uuid(f7613191-8fa9-49db-822b-0160e7e4e5c5)
+    ]
+    interface IStoreConfigurationStatics5 : IInspectable
+    {
+        HRESULT IsPinToDesktopSupported([out, retval] boolean *value);
+        HRESULT IsPinToTaskbarSupported([out, retval] boolean *value);
+        HRESULT IsPinToStartSupported([out, retval] boolean *value);
+        HRESULT PinToDesktop([in] HSTRING appPackageFamilyName);
+        HRESULT PinToDesktopForUser([in] Windows.System.User *user, [in] HSTRING appPackageFamilyName);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile),
+        static(Windows.ApplicationModel.Store.Preview.IStoreConfigurationStatics, Windows.Foundation.UniversalApiContract, 1.0),
+        static(Windows.ApplicationModel.Store.Preview.IStoreConfigurationStatics2, Windows.Foundation.UniversalApiContract, 2.0),
+        static(Windows.ApplicationModel.Store.Preview.IStoreConfigurationStatics3, Windows.Foundation.UniversalApiContract, 3.0),
+        static(Windows.ApplicationModel.Store.Preview.IStoreConfigurationStatics4, Windows.Foundation.UniversalApiContract, 4.0),
+        static(Windows.ApplicationModel.Store.Preview.IStoreConfigurationStatics5, Windows.Foundation.UniversalApiContract, 7.0),
+        threading(both)
+    ]
+    runtimeclass StoreConfiguration
+    {
+    }
+}

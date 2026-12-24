@@ -20,6 +20,8 @@
 #include "initguid.h"
 #include <stdarg.h>
 
+#define WINDOWS_FOUNDATION_UNIVERSALAPICONTRACT_VERSION 0xf0000
+
 #include "windef.h"
 #include "winbase.h"
 #include "winstring.h"
@@ -847,6 +849,78 @@ static void test_AppServiceConnection(void)
     ok( ref == 0, "got ref %ld.\n", ref );
 }
 
+static void test_PackageCatalog(void)
+{
+    static const WCHAR *class_name = RuntimeClass_Windows_ApplicationModel_PackageCatalog;
+    IPackageCatalogStatics2 *statics2;
+    IPackageCatalogStatics *statics;
+    IPackageCatalog4 *catalog4;
+    IPackageCatalog3 *catalog3;
+    IPackageCatalog2 *catalog2;
+    IPackageCatalog *catalog, *other;
+    IActivationFactory *factory;
+    IInspectable *op;
+    HSTRING str;
+    HRESULT hr;
+
+    hr = WindowsCreateString( class_name, wcslen( class_name ), &str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = RoGetActivationFactory( str, &IID_IActivationFactory, (void **)&factory );
+    WindowsDeleteString( str );
+    ok( hr == S_OK || broken( hr == REGDB_E_CLASSNOTREG ), "got hr %#lx.\n", hr );
+    if (hr == REGDB_E_CLASSNOTREG)
+    {
+        win_skip( "%s runtimeclass not registered, skipping tests.\n", wine_dbgstr_w( class_name ) );
+        return;
+    }
+
+    check_interface( factory, &IID_IAgileObject, TRUE, FALSE );
+
+    hr = IActivationFactory_QueryInterface( factory, &IID_IPackageCatalogStatics, (void **)&statics );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IActivationFactory_QueryInterface( factory, &IID_IPackageCatalogStatics2, (void **)&statics2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+
+    /* no package has this process */
+    hr = IPackageCatalogStatics_OpenForCurrentPackage( statics, &catalog );
+    ok( hr == HRESULT_FROM_WIN32( APPMODEL_ERROR_NO_PACKAGE ), "got hr %#lx.\n", hr );
+    hr = IPackageCatalogStatics_OpenForCurrentUser( statics, &catalog );
+    ok( hr == S_OK && catalog, "got hr %#lx, catalog %p.\n", hr, catalog );
+    hr = IPackageCatalogStatics_OpenForCurrentUser( statics, &other );
+    ok( hr == S_OK && other && other != catalog, "got hr %#lx, other %p.\n", hr, other );
+    IPackageCatalog_Release( other );
+    hr = IPackageCatalogStatics2_OpenForPackage( statics2, NULL, &other );
+    ok( hr == S_OK && other && other != catalog, "got hr %#lx, other %p.\n", hr, other );
+    IPackageCatalog_Release( other );
+
+    hr = IPackageCatalog_QueryInterface( catalog, &IID_IPackageCatalog2, (void **)&catalog2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IPackageCatalog_QueryInterface( catalog, &IID_IPackageCatalog3, (void **)&catalog3 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IPackageCatalog_QueryInterface( catalog, &IID_IPackageCatalog4, (void **)&catalog4 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+
+    hr = IPackageCatalog2_AddOptionalPackageAsync( catalog2, NULL,
+                                                   (IAsyncOperation_PackageCatalogAddOptionalPackageResult **)&op );
+    ok( hr == E_NOTIMPL, "got hr %#lx.\n", hr );
+    hr = IPackageCatalog3_RemoveOptionalPackagesAsync( catalog3, NULL,
+                                                       (IAsyncOperation_PackageCatalogRemoveOptionalPackagesResult **)&op );
+    ok( hr == E_NOTIMPL, "got hr %#lx.\n", hr );
+    hr = IPackageCatalog4_AddResourcePackageAsync( catalog4, NULL, NULL, 0, &op );
+    ok( hr == E_NOTIMPL, "got hr %#lx.\n", hr );
+    hr = IPackageCatalog4_RemoveResourcePackagesAsync( catalog4, NULL,
+                                                       (IAsyncOperation_PackageCatalogRemoveResourcePackagesResult **)&op );
+    ok( hr == E_NOTIMPL, "got hr %#lx.\n", hr );
+
+    IPackageCatalog4_Release( catalog4 );
+    IPackageCatalog3_Release( catalog3 );
+    IPackageCatalog2_Release( catalog2 );
+    IPackageCatalog_Release( catalog );
+    IPackageCatalogStatics2_Release( statics2 );
+    IPackageCatalogStatics_Release( statics );
+    IActivationFactory_Release( factory );
+}
+
 START_TEST(model)
 {
     HRESULT hr;
@@ -856,6 +930,7 @@ START_TEST(model)
 
     test_PackageManager();
     test_PackageStatics();
+    test_PackageCatalog();
     test_AppInfoStatics();
     test_DesignMode();
     test_LimitedAccessFeatures();
