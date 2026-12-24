@@ -937,12 +937,14 @@ static int key_in_lrpc_names( struct key *key )
 }
 
 /* Is the key the one that holds the machine's key sets of rsaenh or dssenh, Machine\Software[\Wow6432Node]\Wine\Crypto\
- * RSA or DSS? It stands for MachineKeys\RSA and DSS on Windows, where everyone may add a key set (BXSRV-17). */
+ * RSA2 or DSS2 (RSA and DSS: of programs from before BXSRV-12)? It stands for MachineKeys\RSA and DSS on Windows, where
+ * everyone may add a key set (BXSRV-17). */
 static int key_is_keyset_dir( struct key *key )
 {
     struct key *k;
 
-    if (!key_name_is( key, "RSA" ) && !key_name_is( key, "DSS" )) return FALSE;
+    if (!key_name_is( key, "RSA2" ) && !key_name_is( key, "DSS2" ) &&
+        !key_name_is( key, "RSA" ) && !key_name_is( key, "DSS" )) return FALSE;
     if (!(k = get_parent( key )) || !key_name_is( k, "Crypto" )) return FALSE;
     if (!(k = get_parent( k )) || !key_name_is( k, "Wine" )) return FALSE;
     if (!(k = get_parent( k ))) return FALSE;
@@ -3157,7 +3159,9 @@ void init_registry(void)
     {
         static const char * const keyset_dirs[] =
         {
+            "Software\\Wine\\Crypto\\RSA2", "Software\\Wine\\Crypto\\DSS2",
             "Software\\Wine\\Crypto\\RSA", "Software\\Wine\\Crypto\\DSS",
+            "Software\\Wow6432Node\\Wine\\Crypto\\RSA2", "Software\\Wow6432Node\\Wine\\Crypto\\DSS2",
             "Software\\Wow6432Node\\Wine\\Crypto\\RSA", "Software\\Wow6432Node\\Wine\\Crypto\\DSS",
         };
 
@@ -3166,7 +3170,7 @@ void init_registry(void)
             struct unicode_str name;
             WCHAR *path;
 
-            if (i >= 2 && supported_machines_count < 2) break;  /* no 32-bit view */
+            if (i >= 4 && supported_machines_count < 2) break;  /* no 32-bit view */
             if (!(path = ascii_to_unicode_str( keyset_dirs[i], &name ))) continue;
             /* review N1: no link on the way or below (only SYSTEM may make one there since M1, and the CSPs make
              * none; this also ends one that a user made before M1): such a key goes, with all below it */

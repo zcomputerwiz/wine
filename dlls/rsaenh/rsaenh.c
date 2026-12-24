@@ -154,6 +154,9 @@ typedef struct tagKEYCONTAINER
 #define RSAENH_TLS1_VERSION_MAJOR         3
 #define RSAENH_TLS1_VERSION_MINOR         1
 #define RSAENH_REGKEY "Software\\Wine\\Crypto\\RSA\\%s"
+/* WineExplorer (BXSRV-12): the machine's key sets have a place of their own since their keys come from the server. A program
+ * that still runs from before an update cannot read them: it would take such a key set for empty and store another key in it */
+#define RSAENH_MACHINE_REGKEY "Software\\Wine\\Crypto\\RSA2\\%s"
 
 #define RSAENH_MIN(a,b) ((a)<(b)?(a):(b))
 /******************************************************************************
@@ -1210,18 +1213,18 @@ static void store_key_permissions(HCRYPTKEY hCryptKey, HKEY hKey, DWORD dwKeySpe
  */
 static BOOL create_container_key(KEYCONTAINER *pKeyContainer, REGSAM sam, HKEY *phKey)
 {
-    CHAR szRSABase[sizeof(RSAENH_REGKEY) + MAX_PATH];
+    CHAR szRSABase[sizeof(RSAENH_MACHINE_REGKEY) + MAX_PATH];
     HKEY hRootKey;
     LONG err;
 
-    sprintf(szRSABase, RSAENH_REGKEY, pKeyContainer->szName);
+    sprintf(szRSABase, (pKeyContainer->dwFlags & CRYPT_MACHINE_KEYSET) ? RSAENH_MACHINE_REGKEY : RSAENH_REGKEY, pKeyContainer->szName);
 
     if (pKeyContainer->dwFlags & CRYPT_MACHINE_KEYSET)
         hRootKey = HKEY_LOCAL_MACHINE;
     else
         hRootKey = HKEY_CURRENT_USER;
 
-    /* @@ Wine registry key: HKLM\Software\Wine\Crypto\RSA */
+    /* @@ Wine registry key: HKLM\Software\Wine\Crypto\RSA2 */
     /* @@ Wine registry key: HKCU\Software\Wine\Crypto\RSA */
     err = RegCreateKeyExA(hRootKey, szRSABase, 0, NULL,
                           REG_OPTION_NON_VOLATILE, sam, NULL, phKey, NULL);
@@ -1241,19 +1244,19 @@ static BOOL create_container_key(KEYCONTAINER *pKeyContainer, REGSAM sam, HKEY *
  */
 static LONG create_new_container_key(LPCSTR pszContainerName, DWORD dwFlags)
 {
-    CHAR szRSABase[sizeof(RSAENH_REGKEY) + MAX_PATH];
+    CHAR szRSABase[sizeof(RSAENH_MACHINE_REGKEY) + MAX_PATH];
     HKEY hRootKey, hKey;
     DWORD disposition;
     LONG err, probe;
 
-    sprintf(szRSABase, RSAENH_REGKEY, pszContainerName);
+    sprintf(szRSABase, (dwFlags & CRYPT_MACHINE_KEYSET) ? RSAENH_MACHINE_REGKEY : RSAENH_REGKEY, pszContainerName);
 
     if (dwFlags & CRYPT_MACHINE_KEYSET)
         hRootKey = HKEY_LOCAL_MACHINE;
     else
         hRootKey = HKEY_CURRENT_USER;
 
-    /* @@ Wine registry key: HKLM\Software\Wine\Crypto\RSA */
+    /* @@ Wine registry key: HKLM\Software\Wine\Crypto\RSA2 */
     /* @@ Wine registry key: HKCU\Software\Wine\Crypto\RSA */
     err = RegCreateKeyExA(hRootKey, szRSABase, 0, NULL, REG_OPTION_NON_VOLATILE,
                           KEY_WRITE, NULL, &hKey, &disposition);
@@ -1284,17 +1287,17 @@ static LONG create_new_container_key(LPCSTR pszContainerName, DWORD dwFlags)
  */
 static BOOL open_container_key(LPCSTR pszContainerName, DWORD dwFlags, REGSAM access, HKEY *phKey)
 {
-    CHAR szRSABase[sizeof(RSAENH_REGKEY) + MAX_PATH];
+    CHAR szRSABase[sizeof(RSAENH_MACHINE_REGKEY) + MAX_PATH];
     HKEY hRootKey;
 
-    sprintf(szRSABase, RSAENH_REGKEY, pszContainerName);
+    sprintf(szRSABase, (dwFlags & CRYPT_MACHINE_KEYSET) ? RSAENH_MACHINE_REGKEY : RSAENH_REGKEY, pszContainerName);
 
     if (dwFlags & CRYPT_MACHINE_KEYSET)
         hRootKey = HKEY_LOCAL_MACHINE;
     else
         hRootKey = HKEY_CURRENT_USER;
 
-    /* @@ Wine registry key: HKLM\Software\Wine\Crypto\RSA */
+    /* @@ Wine registry key: HKLM\Software\Wine\Crypto\RSA2 */
     /* @@ Wine registry key: HKCU\Software\Wine\Crypto\RSA */
     return RegOpenKeyExA(hRootKey, szRSABase, 0, access, phKey) ==
                          ERROR_SUCCESS;
@@ -1311,10 +1314,10 @@ static BOOL open_container_key(LPCSTR pszContainerName, DWORD dwFlags, REGSAM ac
  */
 static BOOL delete_container_key(LPCSTR pszContainerName, DWORD dwFlags)
 {
-    CHAR szRegKey[sizeof(RSAENH_REGKEY) + MAX_PATH];
+    CHAR szRegKey[sizeof(RSAENH_MACHINE_REGKEY) + MAX_PATH];
     HKEY hRootKey;
 
-    sprintf(szRegKey, RSAENH_REGKEY, pszContainerName);
+    sprintf(szRegKey, (dwFlags & CRYPT_MACHINE_KEYSET) ? RSAENH_MACHINE_REGKEY : RSAENH_REGKEY, pszContainerName);
 
     if (dwFlags & CRYPT_MACHINE_KEYSET)
         hRootKey = HKEY_LOCAL_MACHINE;

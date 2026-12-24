@@ -948,7 +948,8 @@ static BOOL virt_scope( const UNICODE_STRING *path, const WCHAR **rest, unsigned
     /* (BXSRV-17: machine key sets, Windows' MachineKeys, get no private stand-in: a set of a taken name is
      * NTE_EXISTS, not a new one in the store) */
     static const char * const excluded[] = { "Classes", "Microsoft\\Windows", "Microsoft\\Windows NT",
-                                             "Wine\\Crypto\\RSA", "Wine\\Crypto\\DSS" };
+                                             "Wine\\Crypto\\RSA", "Wine\\Crypto\\DSS",
+                                             "Wine\\Crypto\\RSA2", "Wine\\Crypto\\DSS2" /* BXSRV-12 */ };
     unsigned int count = path->Length / sizeof(WCHAR), n, i;
     const WCHAR *p = path->Buffer;
 

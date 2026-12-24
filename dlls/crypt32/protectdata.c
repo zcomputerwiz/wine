@@ -553,6 +553,17 @@ static const char crypt_magic_v2[] = "Wine Crypt32 v2";
 
 static NTSTATUS (WINAPI *pNtWexGetProtectKey)( ULONG, ULONG, const UCHAR *, UCHAR * );
 
+/* the server that was asked, or session 0 behind it, is older than this program: it runs since before an update. It knows
+ * no such request (STATUS_NOT_IMPLEMENTED) or link call (STATUS_NOT_SUPPORTED), and nothing was made or changed */
+static DWORD older_server(void)
+{
+    static LONG said;
+
+    if (!InterlockedExchange( &said, 1 ))
+        ERR( "this session is older than the installed version: data can be protected and opened again after a log off\n" );
+    return ERROR_SERVICE_NOT_ACTIVE;
+}
+
 static DWORD v2_error( NTSTATUS status, BOOL protect )
 {
     switch (status)
@@ -562,10 +573,11 @@ static DWORD v2_error( NTSTATUS status, BOOL protect )
     case STATUS_OBJECT_PATH_NOT_FOUND:   return ERROR_PATH_NOT_FOUND;   /* the caller has no key store at all */
     case STATUS_NO_SUCH_LOGON_SESSION:   return protect ? V2_KEYS_CLOSED_PROTECT : V2_KEYS_CLOSED_UNPROTECT;
     case STATUS_ACCESS_DENIED:           return ERROR_ACCESS_DENIED;
-    case STATUS_NOT_IMPLEMENTED:         return ERROR_CALL_NOT_IMPLEMENTED;
     case STATUS_CONNECTION_DISCONNECTED: return ERROR_SERVICE_NOT_ACTIVE;  /* session 0 does not answer */
     /* passing conditions keep errors of their own, never "the keys are gone" or "the blob is bad": a program that
      * takes a failed unprotect for a lost key makes a new one and drops what the old one protected */
+    case STATUS_NOT_IMPLEMENTED:
+    case STATUS_NOT_SUPPORTED:           return older_server();
     case STATUS_IO_TIMEOUT:              return ERROR_TIMEOUT;             /* a linked server did not answer in time */
     case STATUS_RETRY:                   return ERROR_BUSY;                /* the keys stayed busy through the retries */
     case STATUS_NO_MEMORY:

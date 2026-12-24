@@ -71,6 +71,8 @@ struct hash
 };
 
 static const char dss_path_fmt[] = "Software\\Wine\\Crypto\\DSS\\%s";
+/* WineExplorer (BXSRV-12): the machine's key sets have a place of their own, see rsaenh's RSAENH_MACHINE_REGKEY */
+static const char dss_machine_path_fmt[] = "Software\\Wine\\Crypto\\DSS2\\%s";
 
 #define S(s) sizeof(s), s
 static const PROV_ENUMALGS_EX supported_base_algs[] =
@@ -127,17 +129,17 @@ BOOL WINAPI DllMain( HINSTANCE instance, DWORD reason, void *reserved )
 
 static BOOL create_container_regkey( struct container *container, REGSAM sam, HKEY *hkey )
 {
-    char path[sizeof(dss_path_fmt) + MAX_PATH];
+    char path[sizeof(dss_machine_path_fmt) + MAX_PATH];
     HKEY rootkey;
 
-    sprintf( path, dss_path_fmt, container->name );
+    sprintf( path, (container->flags & CRYPT_MACHINE_KEYSET) ? dss_machine_path_fmt : dss_path_fmt, container->name );
 
     if (container->flags & CRYPT_MACHINE_KEYSET)
         rootkey = HKEY_LOCAL_MACHINE;
     else
         rootkey = HKEY_CURRENT_USER;
 
-    /* @@ Wine registry key: HKLM\Software\Wine\Crypto\DSS */
+    /* @@ Wine registry key: HKLM\Software\Wine\Crypto\DSS2 */
     /* @@ Wine registry key: HKCU\Software\Wine\Crypto\DSS */
     return !RegCreateKeyExA( rootkey, path, 0, NULL, REG_OPTION_NON_VOLATILE, sam, NULL, hkey, NULL );
 }
@@ -146,19 +148,19 @@ static BOOL create_container_regkey( struct container *container, REGSAM sam, HK
  * name is taken (the key was there to be opened, or is there but closed to the caller), else the registry's error. */
 static LONG create_new_container_regkey( const char *name, DWORD flags )
 {
-    char path[sizeof(dss_path_fmt) + MAX_PATH];
+    char path[sizeof(dss_machine_path_fmt) + MAX_PATH];
     HKEY rootkey, hkey;
     DWORD disposition;
     LONG err, probe;
 
-    sprintf( path, dss_path_fmt, name );
+    sprintf( path, (flags & CRYPT_MACHINE_KEYSET) ? dss_machine_path_fmt : dss_path_fmt, name );
 
     if (flags & CRYPT_MACHINE_KEYSET)
         rootkey = HKEY_LOCAL_MACHINE;
     else
         rootkey = HKEY_CURRENT_USER;
 
-    /* @@ Wine registry key: HKLM\Software\Wine\Crypto\DSS */
+    /* @@ Wine registry key: HKLM\Software\Wine\Crypto\DSS2 */
     /* @@ Wine registry key: HKCU\Software\Wine\Crypto\DSS */
     err = RegCreateKeyExA( rootkey, path, 0, NULL, REG_OPTION_NON_VOLATILE, KEY_WRITE, NULL, &hkey, &disposition );
     if (!err)
@@ -214,17 +216,17 @@ static struct container *create_key_container( const char *name, DWORD flags, DW
 
 static BOOL open_container_regkey( const char *name, DWORD flags, REGSAM access, HKEY *hkey )
 {
-    char path[sizeof(dss_path_fmt) + MAX_PATH];
+    char path[sizeof(dss_machine_path_fmt) + MAX_PATH];
     HKEY rootkey;
 
-    sprintf( path, dss_path_fmt, name );
+    sprintf( path, (flags & CRYPT_MACHINE_KEYSET) ? dss_machine_path_fmt : dss_path_fmt, name );
 
     if (flags & CRYPT_MACHINE_KEYSET)
         rootkey = HKEY_LOCAL_MACHINE;
     else
         rootkey = HKEY_CURRENT_USER;
 
-    /* @@ Wine registry key: HKLM\Software\Wine\Crypto\DSS */
+    /* @@ Wine registry key: HKLM\Software\Wine\Crypto\DSS2 */
     /* @@ Wine registry key: HKCU\Software\Wine\Crypto\DSS */
     return !RegOpenKeyExA( rootkey, path, 0, access, hkey );
 }
@@ -428,17 +430,17 @@ static struct container *read_key_container( const char *name, DWORD flags, DWOR
 
 static void delete_key_container( const char *name, DWORD flags )
 {
-    char path[sizeof(dss_path_fmt) + MAX_PATH];
+    char path[sizeof(dss_machine_path_fmt) + MAX_PATH];
     HKEY rootkey;
 
-    sprintf( path, dss_path_fmt, name );
+    sprintf( path, (flags & CRYPT_MACHINE_KEYSET) ? dss_machine_path_fmt : dss_path_fmt, name );
 
     if (flags & CRYPT_MACHINE_KEYSET)
         rootkey = HKEY_LOCAL_MACHINE;
     else
         rootkey = HKEY_CURRENT_USER;
 
-    /* @@ Wine registry key: HKLM\Software\Wine\Crypto\DSS */
+    /* @@ Wine registry key: HKLM\Software\Wine\Crypto\DSS2 */
     /* @@ Wine registry key: HKCU\Software\Wine\Crypto\DSS */
     RegDeleteKeyExA( rootkey, path, 0, 0 );
 }

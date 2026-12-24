@@ -30,12 +30,15 @@
 /* the link message from a user's server to session 0: header, then the token description; SCM_RIGHTS carries
  * the channel. Session 0 answers with a reply. One message per connection. */
 #define WEX_SESSION0_MAGIC    0x30535857  /* "WXS0" */
-#define WEX_SESSION0_VERSION  19  /* 10: X5; 11: B164, PIPE carries the opener's access; 12: X1; 13: B84, the
+#define WEX_SESSION0_VERSION  18  /* 10: X5; 11: B164, PIPE carries the opener's access; 12: X1; 13: B84, the
                                    * elevation policy in the SESSION_ID reply; 14: B104, PIPE carries the
                                    * opener's quality of service; 15: B216, LAUNCH; 16: B241, ROOT_LAUNCH;
                                    * 17: B284, PIPE_OPEN and PIPE_WAIT X calls from session 0;
-                                   * 18: BXSRV-23, read acknowledgements on the pipe bridge;
-                                   * 19: BXSRV-12, the PROTECT X call */
+                                   * 18: BXSRV-23, read acknowledgements on the pipe bridge.
+                                   * It rises when something that exists changes: session 0 then refuses the servers
+                                   * of an update's logged on users, and their sessions end. A new X call at the end
+                                   * leaves it alone: an older server answers STATUS_NOT_SUPPORTED, which the caller
+                                   * must take for "not now" (BXSRV-12's PROTECT) */
 #define WEX_SESSION0_MAX_MSG  65536
 
 struct wex_session0_request
