@@ -7236,6 +7236,51 @@ struct set_owned_file_info_reply
 };
 
 
+/* WineExplorer (docs/DPAPI_SECRETS.md 4.2): the key of a CryptProtectData blob, derived by the server from the
+   secret of the caller's effective SID (user scope) or of the machine, as HMAC-SHA256(secret, "WineDPAPI1" || scope
+   || salt). For a new blob the server draws the salt. The key and secret id of an existing blob are found by its id. */
+#define WEX_PROTECT_SCOPE_USER    0
+#define WEX_PROTECT_SCOPE_MACHINE 1
+#define WEX_PROTECT_NEW           0x0001
+#define WEX_PROTECT_ID_SIZE       16
+#define WEX_PROTECT_SALT_SIZE     16
+#define WEX_PROTECT_KEY_SIZE      32
+struct wex_protect_key
+{
+    unsigned char  key[WEX_PROTECT_KEY_SIZE];
+    unsigned char  id[WEX_PROTECT_ID_SIZE];
+    unsigned char  salt[WEX_PROTECT_SALT_SIZE];
+};
+struct get_protect_key_request
+{
+    struct request_header __header;
+    unsigned int   scope;
+    unsigned int   flags;
+    /* VARARG(in,bytes); */
+    char __pad_20[4];
+};
+struct get_protect_key_reply
+{
+    struct reply_header __header;
+    obj_handle_t   wait;
+    /* VARARG(out,bytes); */
+    char __pad_12[4];
+};
+
+
+
+struct get_protect_key_result_request
+{
+    struct request_header __header;
+    obj_handle_t   wait;
+};
+struct get_protect_key_result_reply
+{
+    struct reply_header __header;
+    /* VARARG(out,bytes); */
+};
+
+
 enum request
 {
     REQ_new_process,
@@ -7599,6 +7644,8 @@ enum request
     REQ_set_user_shared_data_version,
     REQ_lookup_account_sid,
     REQ_set_owned_file_info,
+    REQ_get_protect_key,
+    REQ_get_protect_key_result,
     REQ_NB_REQUESTS
 };
 
@@ -7967,6 +8014,8 @@ union generic_request
     struct set_user_shared_data_version_request set_user_shared_data_version_request;
     struct lookup_account_sid_request lookup_account_sid_request;
     struct set_owned_file_info_request set_owned_file_info_request;
+    struct get_protect_key_request get_protect_key_request;
+    struct get_protect_key_result_request get_protect_key_result_request;
 };
 union generic_reply
 {
@@ -8333,8 +8382,10 @@ union generic_reply
     struct set_user_shared_data_version_reply set_user_shared_data_version_reply;
     struct lookup_account_sid_reply lookup_account_sid_reply;
     struct set_owned_file_info_reply set_owned_file_info_reply;
+    struct get_protect_key_reply get_protect_key_reply;
+    struct get_protect_key_result_reply get_protect_key_result_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1024
+#define SERVER_PROTOCOL_VERSION 1025
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

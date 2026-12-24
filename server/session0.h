@@ -118,6 +118,8 @@ extern void x_pipe_process_ended( unsigned int pid );
 struct x_peer;
 struct wex_x_header;
 extern void x_pipe_serve( struct x_peer *peer, const struct wex_x_header *hdr, const char *body, size_t size );
+/* BXSRV-12 (wex_protect.c): a WEX_X_PROTECT from a linked server; the reply goes out at once */
+extern void x_protect_serve( struct x_peer *peer, const struct wex_x_header *hdr, const char *body, size_t size );
 /* registry.c (R1): the remembered set, a key of session 0's machine registry */
 extern int lrpc_names_find( const WCHAR *name, data_size_t len, char *image, size_t size );
 extern unsigned int lrpc_names_count(void);

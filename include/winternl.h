@@ -5774,6 +5774,7 @@ NTSYSAPI NTSTATUS WINAPI NtCreateWexAccountToken(ULONG,HANDLE*,HANDLE,ULONGLONG*
 NTSYSAPI NTSTATUS WINAPI NtLoadWexProfile(ULONG,HANDLE,HANDLE,ACCESS_MASK,const void*,ULONG,HANDLE*,ULONG*);
 NTSYSAPI NTSTATUS WINAPI NtLoadWexProfileEx(ULONG,HANDLE,HANDLE,ACCESS_MASK,const void*,ULONG,HANDLE*,ULONG*,ULONGLONG*);
 NTSYSAPI NTSTATUS WINAPI NtLookupWexAccountSid(PSID,WCHAR*,ULONG*,ULONG*);
+NTSYSAPI NTSTATUS WINAPI NtWexGetProtectKey(ULONG,ULONG,const UCHAR*,UCHAR*);
 
 NTSYSAPI NTSTATUS WINAPI __wine_unix_spawnvp( char * const argv[], int wait );
 /* WineExplorer B84: the elevation switch as this process's server enforces it (the one source for every reader) */
