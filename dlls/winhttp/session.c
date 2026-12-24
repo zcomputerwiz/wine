@@ -691,12 +691,64 @@ static BOOL parse_bypass_entry( const WCHAR *entry, WCHAR *host, size_t host_cap
     return TRUE;
 }
 
+static BOOL is_loopback_host( const WCHAR *server )
+{
+    struct in_addr in4;
+    struct in6_addr in6;
+
+    if (!server || !*server) return FALSE;
+    if (!wcsicmp( server, L"localhost" )) return TRUE;
+    if (InetPtonW( AF_INET, server, &in4 ) == 1)
+        return ((const BYTE *)&in4.s_addr)[0] == 127;
+    if (server[0] == '[')
+    {
+        WCHAR buf[INET6_ADDRSTRLEN];
+        size_t len = wcslen( server );
+        if (len >= 3 && server[len - 1] == ']' && len - 2 < ARRAY_SIZE(buf))
+        {
+            memcpy( buf, server + 1, (len - 2) * sizeof(WCHAR) );
+            buf[len - 2] = 0;
+            if (InetPtonW( AF_INET6, buf, &in6 ) == 1)
+                return IN6_IS_ADDR_LOOPBACK( &in6 );
+        }
+        return FALSE;
+    }
+    if (InetPtonW( AF_INET6, server, &in6 ) == 1)
+        return IN6_IS_ADDR_LOOPBACK( &in6 );
+    return FALSE;
+}
+
+static BOOL bypass_has_token( const WCHAR *bypass, const WCHAR *token )
+{
+    size_t tlen = wcslen( token );
+    const WCHAR *p = bypass;
+
+    while (*p)
+    {
+        const WCHAR *start, *end;
+        while (*p == ';' || *p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        start = p;
+        end = start;
+        while (*end && *end != ';' && *end != ' ' && *end != '\t') end++;
+        if ((size_t)(end - start) == tlen && !wcsnicmp( start, token, tlen ))
+            return TRUE;
+        p = end;
+    }
+    return FALSE;
+}
+
 static BOOL should_bypass_proxy( const WCHAR *bypass, const WCHAR *server, INTERNET_PORT port )
 {
     const WCHAR *ptr;
     BOOL ret = FALSE;
 
-    if (!bypass || !server) return FALSE;
+    if (!server) return FALSE;
+    /* Measured on Windows 11 (26300): loopback hosts always bypass the proxy
+     * unless the bypass list explicitly contains "<-loopback>". */
+    if (!(bypass && bypass_has_token( bypass, L"<-loopback>" )) && is_loopback_host( server ))
+        return TRUE;
+    if (!bypass) return FALSE;
     ptr = bypass;
     while (*ptr && !ret)
     {
@@ -713,7 +765,8 @@ static BOOL should_bypass_proxy( const WCHAR *bypass, const WCHAR *server, INTER
         {
             memcpy( entry, start, (end - start) * sizeof(WCHAR) );
             entry[end - start] = 0;
-            if (parse_bypass_entry( entry, host, ARRAY_SIZE(host), &entry_port ) &&
+            if (wcsicmp( entry, L"<-loopback>" ) &&
+                parse_bypass_entry( entry, host, ARRAY_SIZE(host), &entry_port ) &&
                 (!entry_port || entry_port == port))
                 ret = domain_matches( server, host );
         }

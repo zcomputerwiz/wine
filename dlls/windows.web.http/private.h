@@ -374,7 +374,6 @@ struct http_transfer *http_transfer_create( HINTERNET hsession, HINTERNET hconne
 void http_transfer_addref( struct http_transfer *tr );
 void http_transfer_release( struct http_transfer *tr );
 void http_transfer_close( struct http_transfer *tr );
-void http_transfer_set_body_info( struct http_transfer *tr, BOOL has_cl, UINT64 content_len );
 HRESULT http_transfer_read( struct http_transfer *tr, void *buf, DWORD to_read, DWORD *out_read );
 
 /* ---- Content (content.c) ---- */

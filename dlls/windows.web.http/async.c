@@ -277,8 +277,10 @@ static HRESULT WINAPI op_GetResults_obj( IInspectable *iface, IUnknown **result 
         if ((*result = impl->result_obj)) IUnknown_AddRef( *result );
         hr = S_OK;
     }
-    else if (impl->status == Error || impl->status == Canceled)
+    else if (impl->status == Error)
         hr = impl->hr;
+    else if (impl->status == Canceled)
+        hr = E_ILLEGAL_METHOD_CALL; /* Measured on Windows 11 (26300) */
     else
         hr = E_ILLEGAL_METHOD_CALL;
     LeaveCriticalSection( &impl->cs );
@@ -296,7 +298,7 @@ static HRESULT WINAPI op_GetResults_str( IInspectable *iface, HSTRING *result )
     EnterCriticalSection( &impl->cs );
     if (impl->status == Completed)
         hr = WindowsDuplicateString( impl->result_str, result );
-    else if (impl->status == Error || impl->status == Canceled)
+    else if (impl->status == Error)
         hr = impl->hr;
     else
         hr = E_ILLEGAL_METHOD_CALL;
@@ -318,7 +320,7 @@ static HRESULT WINAPI op_GetResults_u64( IInspectable *iface, UINT64 *result )
         *result = impl->result_u64;
         hr = S_OK;
     }
-    else if (impl->status == Error || impl->status == Canceled)
+    else if (impl->status == Error)
         hr = impl->hr;
     else
         hr = E_ILLEGAL_METHOD_CALL;

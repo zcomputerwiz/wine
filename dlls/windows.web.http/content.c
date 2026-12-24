@@ -132,8 +132,6 @@ struct http_transfer
     HINTERNET hconnect;
     HINTERNET hrequest;
     BOOL closed;
-    BOOL has_cl;
-    UINT64 content_len;
     UINT64 bytes_read;
     BOOL eof;
     HRESULT error;
@@ -181,15 +179,6 @@ void http_transfer_close( struct http_transfer *tr )
     LeaveCriticalSection( &tr->cs );
 }
 
-void http_transfer_set_body_info( struct http_transfer *tr, BOOL has_cl, UINT64 content_len )
-{
-    if (!tr) return;
-    EnterCriticalSection( &tr->cs );
-    tr->has_cl = has_cl;
-    tr->content_len = content_len;
-    LeaveCriticalSection( &tr->cs );
-}
-
 static void http_transfer_set_error( struct http_transfer *tr, HRESULT hr )
 {
     if (!tr || SUCCEEDED(hr)) return;
@@ -232,12 +221,26 @@ static HRESULT http_transfer_read_locked( struct http_transfer *tr, void *buf, D
     ok = WinHttpReadData( hreq, buf, to_read, &got );
     if (!ok)
     {
-        HRESULT hr = http_hr_from_win32( GetLastError() );
-        EnterCriticalSection( &tr->cs );
-        if (SUCCEEDED(tr->error)) tr->error = hr;
-        hr = tr->error;
-        LeaveCriticalSection( &tr->cs );
-        return hr;
+        DWORD err = GetLastError();
+        /* Measured on Windows 11 (26300): a body ending early (short Content-Length,
+         * truncated chunked, or truncated gzip) completes with the bytes already read. */
+        if (err == ERROR_WINHTTP_CONNECTION_ERROR ||
+            err == ERROR_WINHTTP_INVALID_SERVER_RESPONSE ||
+            err == ERROR_NO_DATA)
+        {
+            EnterCriticalSection( &tr->cs );
+            tr->eof = TRUE;
+            LeaveCriticalSection( &tr->cs );
+            return S_OK;
+        }
+        {
+            HRESULT hr = http_hr_from_win32( err );
+            EnterCriticalSection( &tr->cs );
+            if (SUCCEEDED(tr->error)) tr->error = hr;
+            hr = tr->error;
+            LeaveCriticalSection( &tr->cs );
+            return hr;
+        }
     }
 
     EnterCriticalSection( &tr->cs );
@@ -247,18 +250,6 @@ static HRESULT http_transfer_read_locked( struct http_transfer *tr, void *buf, D
         *out_read = got;
         LeaveCriticalSection( &tr->cs );
         return S_OK;
-    }
-    /* WinHTTP turns an early EOF into content_length = content_read and returns
-     * 0 bytes with TRUE. Verify against the expected Content-Length. */
-    if (tr->has_cl && tr->bytes_read < tr->content_len)
-    {
-        if (SUCCEEDED(tr->error))
-            tr->error = http_hr_from_win32( ERROR_WINHTTP_CONNECTION_ERROR );
-        {
-            HRESULT hr = tr->error;
-            LeaveCriticalSection( &tr->cs );
-            return hr;
-        }
     }
     tr->eof = TRUE;
     LeaveCriticalSection( &tr->cs );
@@ -462,7 +453,7 @@ static HRESULT WINAPI srop_GetResults( IAsyncOperationWithProgress_IBuffer_UINT3
         if ((*res = op->result)) IBuffer_AddRef( *res );
         hr = S_OK;
     }
-    else if (op->status == Error || op->status == Canceled) hr = op->hr;
+    else if (op->status == Error) hr = op->hr;
     else hr = E_ILLEGAL_METHOD_CALL;
     LeaveCriticalSection( &op->cs );
     return hr;
@@ -830,6 +821,7 @@ struct http_content
     IHttpContentHeaderCollection *headers;
     BOOL closed;
     BOOL buffered;
+    BOOL read_in_progress;
     HRESULT error;
     BYTE *data;
     UINT32 len;
@@ -841,6 +833,32 @@ struct http_content
 static inline struct http_content *hc_from_IHttpContent( IHttpContent *iface )
 {
     return CONTAINING_RECORD( iface, struct http_content, IHttpContent_iface );
+}
+
+static HRESULT content_begin_read( struct http_content *c )
+{
+    HRESULT hr = S_OK;
+
+    EnterCriticalSection( &c->cs );
+    if (!c->buffered && c->kind != CONTENT_BYTES)
+    {
+        /* Measured on Windows 11 (26300): starting a second buffering read while
+         * one is already running on unbuffered content fails synchronously with
+         * E_ILLEGAL_METHOD_CALL (0x8000000e). */
+        if (c->read_in_progress)
+            hr = E_ILLEGAL_METHOD_CALL;
+        else
+            c->read_in_progress = TRUE;
+    }
+    LeaveCriticalSection( &c->cs );
+    return hr;
+}
+
+static void content_end_read( struct http_content *c )
+{
+    EnterCriticalSection( &c->cs );
+    c->read_in_progress = FALSE;
+    LeaveCriticalSection( &c->cs );
 }
 
 static HRESULT content_ensure_buffered( struct http_content *c, struct http_async_op *outer )
@@ -1140,6 +1158,7 @@ static HRESULT work_buffer_all( struct http_async_op *op, void *p, IUnknown **ob
 {
     struct content_op_ctx *ctx = p;
     HRESULT hr = content_ensure_buffered( ctx->content, op );
+    content_end_read( ctx->content );
     if (SUCCEEDED(hr))
     {
         EnterCriticalSection( &ctx->content->cs );
@@ -1154,6 +1173,7 @@ static HRESULT work_read_buffer( struct http_async_op *op, void *p, IUnknown **o
     struct content_op_ctx *ctx = p;
     IBuffer *buf = NULL;
     HRESULT hr = content_ensure_buffered( ctx->content, op );
+    content_end_read( ctx->content );
     if (SUCCEEDED(hr))
     {
         EnterCriticalSection( &ctx->content->cs );
@@ -1224,6 +1244,7 @@ static HRESULT work_read_string( struct http_async_op *op, void *p, IUnknown **o
 {
     struct content_op_ctx *ctx = p;
     HRESULT hr = content_ensure_buffered( ctx->content, op );
+    content_end_read( ctx->content );
     if (SUCCEEDED(hr)) hr = content_decode_string( ctx->content, str );
     return hr;
 }
@@ -1232,6 +1253,7 @@ static HRESULT work_write_stream( struct http_async_op *op, void *p, IUnknown **
 {
     struct content_op_ctx *ctx = p;
     HRESULT hr = content_ensure_buffered( ctx->content, op );
+    content_end_read( ctx->content );
     if (SUCCEEDED(hr))
     {
         const BYTE *data;
@@ -1331,19 +1353,29 @@ static HRESULT WINAPI hc_get_Headers( IHttpContent *iface, IHttpContentHeaderCol
 }
 static HRESULT WINAPI hc_BufferAllAsync( IHttpContent *iface, IAsyncOperationWithProgress_UINT64_UINT64 **op )
 {
+    struct http_content *c = hc_from_IHttpContent( iface );
     struct content_op_ctx *ctx;
+    HRESULT hr;
     if (!op) return E_POINTER;
     *op = NULL;
-    if (!(ctx = make_content_ctx( hc_from_IHttpContent( iface ), NULL ))) return E_OUTOFMEMORY;
-    return async_content_u64_create( work_buffer_all, NULL, ctx, free_content_op_ctx, op );
+    if (FAILED(hr = content_begin_read( c ))) return hr;
+    if (!(ctx = make_content_ctx( c, NULL ))) { content_end_read( c ); return E_OUTOFMEMORY; }
+    hr = async_content_u64_create( work_buffer_all, NULL, ctx, free_content_op_ctx, op );
+    if (FAILED(hr)) content_end_read( c );
+    return hr;
 }
 static HRESULT WINAPI hc_ReadAsBufferAsync( IHttpContent *iface, IAsyncOperationWithProgress_IBuffer_UINT64 **op )
 {
+    struct http_content *c = hc_from_IHttpContent( iface );
     struct content_op_ctx *ctx;
+    HRESULT hr;
     if (!op) return E_POINTER;
     *op = NULL;
-    if (!(ctx = make_content_ctx( hc_from_IHttpContent( iface ), NULL ))) return E_OUTOFMEMORY;
-    return async_content_buffer_create( work_read_buffer, NULL, ctx, free_content_op_ctx, op );
+    if (FAILED(hr = content_begin_read( c ))) return hr;
+    if (!(ctx = make_content_ctx( c, NULL ))) { content_end_read( c ); return E_OUTOFMEMORY; }
+    hr = async_content_buffer_create( work_read_buffer, NULL, ctx, free_content_op_ctx, op );
+    if (FAILED(hr)) content_end_read( c );
+    return hr;
 }
 static HRESULT WINAPI hc_ReadAsInputStreamAsync( IHttpContent *iface, IAsyncOperationWithProgress_IInputStream_UINT64 **op )
 {
@@ -1355,11 +1387,16 @@ static HRESULT WINAPI hc_ReadAsInputStreamAsync( IHttpContent *iface, IAsyncOper
 }
 static HRESULT WINAPI hc_ReadAsStringAsync( IHttpContent *iface, IAsyncOperationWithProgress_HSTRING_UINT64 **op )
 {
+    struct http_content *c = hc_from_IHttpContent( iface );
     struct content_op_ctx *ctx;
+    HRESULT hr;
     if (!op) return E_POINTER;
     *op = NULL;
-    if (!(ctx = make_content_ctx( hc_from_IHttpContent( iface ), NULL ))) return E_OUTOFMEMORY;
-    return async_content_string_create( work_read_string, NULL, ctx, free_content_op_ctx, op );
+    if (FAILED(hr = content_begin_read( c ))) return hr;
+    if (!(ctx = make_content_ctx( c, NULL ))) { content_end_read( c ); return E_OUTOFMEMORY; }
+    hr = async_content_string_create( work_read_string, NULL, ctx, free_content_op_ctx, op );
+    if (FAILED(hr)) content_end_read( c );
+    return hr;
 }
 static HRESULT WINAPI hc_TryComputeLength( IHttpContent *iface, UINT64 *length, boolean *succeeded )
 {
@@ -1388,10 +1425,16 @@ static HRESULT WINAPI hc_TryComputeLength( IHttpContent *iface, UINT64 *length, 
 static HRESULT WINAPI hc_WriteToStreamAsync( IHttpContent *iface, IOutputStream *os,
                                              IAsyncOperationWithProgress_UINT64_UINT64 **op )
 {
+    struct http_content *c = hc_from_IHttpContent( iface );
     struct content_op_ctx *ctx;
+    HRESULT hr;
     if (!os || !op) return E_INVALIDARG;
-    if (!(ctx = make_content_ctx( hc_from_IHttpContent( iface ), os ))) return E_OUTOFMEMORY;
-    return async_content_u64_create( work_write_stream, NULL, ctx, free_content_op_ctx, op );
+    *op = NULL;
+    if (FAILED(hr = content_begin_read( c ))) return hr;
+    if (!(ctx = make_content_ctx( c, os ))) { content_end_read( c ); return E_OUTOFMEMORY; }
+    hr = async_content_u64_create( work_write_stream, NULL, ctx, free_content_op_ctx, op );
+    if (FAILED(hr)) content_end_read( c );
+    return hr;
 }
 
 static const IHttpContentVtbl hc_vtbl =

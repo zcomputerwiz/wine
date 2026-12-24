@@ -1634,19 +1634,6 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
         free( location );
         if (tmp_resp_hdrs) IHttpResponseHeaderCollection_Release( tmp_resp_hdrs );
 
-        {
-            WCHAR encoding[32];
-            DWORD encoding_len = sizeof(encoding);
-            /* Content-Length counts the compressed bytes; winhttp reports by itself when compressed data ends too early */
-            BOOL decoded = auto_decomp && WinHttpQueryHeaders( hreq, WINHTTP_QUERY_CONTENT_ENCODING, WINHTTP_HEADER_NAME_BY_INDEX,
-                                                               encoding, &encoding_len, WINHTTP_NO_HEADER_INDEX ) &&
-                           (!wcsicmp( encoding, L"gzip" ) || !wcsicmp( encoding, L"deflate" ));
-            BOOL expect_cl = has_cl && !has_te && !decoded &&
-                             wcsicmp( method_str, L"HEAD" ) != 0 &&
-                             status != 204 && status != 304;
-            http_transfer_set_body_info( hop_tr, expect_cl, expect_cl ? content_len : 0 );
-        }
-
         if (option == HttpCompletionOption_ResponseHeadersRead)
         {
             IHttpContent *sc = NULL;

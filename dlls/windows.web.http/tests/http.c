@@ -764,11 +764,10 @@ static void test_filter_and_client_defaults(void)
     IHttpMethod_Release( get_m );
     IUriRuntimeClass_Release( uri );
     hr = IHttpClient_SendRequestAsync( client, req, &op );
-    ok( hr == S_OK && op != NULL, "got hr %#lx.\n", hr );
+    /* Measured on Windows 11 (26300): synchronous failure from custom filter is returned directly. */
+    ok( hr == E_ABORT && op == NULL, "got hr %#lx, op %p.\n", hr, op );
     if (op)
     {
-        AsyncStatus st = wait_op( op, 5000 );
-        ok( st == Error, "got status %d.\n", st );
         IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
     }
     ok( df->send_calls == 1, "expected 1 custom filter call, got %ld.\n", df->send_calls );
@@ -921,6 +920,7 @@ struct test_server
 static int recv_http_request( SOCKET s, char *buf, int cap, char **body_out, int *body_len_out )
 {
     int total = 0, cl = 0;
+    BOOL chunked = FALSE;
     char *hdr_end = NULL, *clp;
 
     while (total < cap - 1)
@@ -931,17 +931,53 @@ static int recv_http_request( SOCKET s, char *buf, int cap, char **body_out, int
         buf[total] = 0;
         if (!hdr_end && (hdr_end = strstr( buf, "\r\n\r\n" )))
         {
+            char *te;
             clp = strstr( buf, "Content-Length:" );
             if (!clp) clp = strstr( buf, "content-length:" );
-            if (clp) cl = atoi( clp + 15 );
+            if (clp && clp < hdr_end) cl = atoi( clp + 15 );
+            te = strstr( buf, "Transfer-Encoding: chunked" );
+            if (!te) te = strstr( buf, "transfer-encoding: chunked" );
+            if (te && te < hdr_end) chunked = TRUE;
             hdr_end += 4;
         }
-        if (hdr_end && total >= (int)(hdr_end - buf) + cl) break;
+        if (hdr_end)
+        {
+            if (chunked)
+            {
+                if (strstr( hdr_end, "\r\n0\r\n\r\n" ) || !strncmp( hdr_end, "0\r\n\r\n", 5 ))
+                    break;
+            }
+            else if (total >= (int)(hdr_end - buf) + cl)
+                break;
+        }
     }
     if (hdr_end)
     {
-        *body_out = hdr_end;
-        *body_len_out = total - (int)(hdr_end - buf);
+        if (chunked)
+        {
+            char *src = hdr_end, *dst = hdr_end;
+            while (src < buf + total)
+            {
+                char *endp, *nl;
+                unsigned long csz = strtoul( src, &endp, 16 );
+                nl = strstr( endp, "\r\n" );
+                if (!nl || !csz) break;
+                src = nl + 2;
+                if (src + csz > buf + total) break;
+                memmove( dst, src, csz );
+                dst += csz;
+                src += csz;
+                if (src + 2 <= buf + total && src[0] == '\r' && src[1] == '\n') src += 2;
+            }
+            *dst = 0;
+            *body_out = hdr_end;
+            *body_len_out = (int)(dst - hdr_end);
+        }
+        else
+        {
+            *body_out = hdr_end;
+            *body_len_out = total - (int)(hdr_end - buf);
+        }
     }
     else { *body_out = buf + total; *body_len_out = 0; }
     return total;
@@ -1459,7 +1495,8 @@ static void test_client_network(void)
         ok( st == Canceled, "got status %d, expected Canceled.\n", st );
         resp = NULL;
         hr = IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op, &resp );
-        ok( hr == HRESULT_FROM_WIN32( ERROR_CANCELLED ), "got hr %#lx.\n", hr );
+        /* Measured on Windows 11 (26300): GetResults on a Canceled op returns E_ILLEGAL_METHOD_CALL. */
+        ok( hr == E_ILLEGAL_METHOD_CALL, "got hr %#lx.\n", hr );
     }
     SetEvent( srv.hold_event );
     IAsyncInfo_Release( info );
@@ -1519,9 +1556,11 @@ static void test_client_network(void)
         IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op, &resp );
         IHttpResponseMessage_get_Content( resp, &content );
         hr = IHttpContent_ReadAsBufferAsync( content, &bop );
-        ok( hr == S_OK && wait_op( bop, 5000 ) == Error, "cut50 ReadAsBufferAsync should fail.\n" );
+        /* Measured on Windows 11 (26300): truncated bodies complete with S_OK and the arrived bytes. */
+        ok( hr == S_OK && wait_op( bop, 5000 ) == Completed, "cut50 ReadAsBufferAsync should complete.\n" );
         hr = IAsyncOperationWithProgress_IBuffer_UINT64_GetResults( bop, &rbuf );
-        ok( hr == HRESULT_FROM_WIN32( ERROR_WINHTTP_CONNECTION_ERROR ), "got hr %#lx.\n", hr );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        if (rbuf) IBuffer_Release( rbuf );
         IAsyncOperationWithProgress_IBuffer_UINT64_Release( bop );
         IHttpContent_Release( content );
         IHttpResponseMessage_Release( resp );
@@ -1533,9 +1572,10 @@ static void test_client_network(void)
         IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op, &resp );
         IHttpResponseMessage_get_Content( resp, &content );
         hr = IHttpContent_ReadAsStringAsync( content, &rsop );
-        ok( hr == S_OK && wait_op( rsop, 5000 ) == Error, "cut50 ReadAsStringAsync should fail.\n" );
+        ok( hr == S_OK && wait_op( rsop, 5000 ) == Completed, "cut50 ReadAsStringAsync should complete.\n" );
         hr = IAsyncOperationWithProgress_HSTRING_UINT64_GetResults( rsop, &out );
-        ok( hr == HRESULT_FROM_WIN32( ERROR_WINHTTP_CONNECTION_ERROR ), "got hr %#lx.\n", hr );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        WindowsDeleteString( out );
         IAsyncOperationWithProgress_HSTRING_UINT64_Release( rsop );
         IHttpContent_Release( content );
         IHttpResponseMessage_Release( resp );
@@ -1557,18 +1597,20 @@ static void test_client_network(void)
             IBufferFactory_Create( bfac, 128, &rbuf );
             IBufferFactory_Release( bfac );
             hr = IInputStream_ReadAsync( strm, rbuf, 128, InputStreamOptions_None, &rop );
-            ok( hr == S_OK && wait_op( rop, 5000 ) == Error, "cut50 stream read should fail.\n" );
+            ok( hr == S_OK && wait_op( rop, 5000 ) == Completed, "cut50 stream read should complete.\n" );
             hr = IAsyncOperationWithProgress_IBuffer_UINT32_GetResults( rop, &out_buf );
-            ok( hr == HRESULT_FROM_WIN32( ERROR_WINHTTP_CONNECTION_ERROR ) && !out_buf, "got hr %#lx.\n", hr );
+            ok( hr == S_OK, "got hr %#lx.\n", hr );
+            if (out_buf) IBuffer_Release( out_buf );
             IAsyncOperationWithProgress_IBuffer_UINT32_Release( rop );
             IBuffer_Release( rbuf );
         }
-        /* Reading buffer again after error must keep the error (C4(b)). */
+        /* Reading buffer again after truncated stream completes with S_OK on Windows 11 (26300). */
         hr = IHttpContent_ReadAsBufferAsync( content, &bop );
-        ok( hr == S_OK && wait_op( bop, 5000 ) == Error, "cut50 second ReadAsBufferAsync should fail.\n" );
+        ok( hr == S_OK && wait_op( bop, 5000 ) == Completed, "cut50 second ReadAsBufferAsync should complete.\n" );
         rbuf = NULL;
         hr = IAsyncOperationWithProgress_IBuffer_UINT64_GetResults( bop, &rbuf );
-        ok( hr == HRESULT_FROM_WIN32( ERROR_WINHTTP_CONNECTION_ERROR ) && !rbuf, "got hr %#lx.\n", hr );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        if (rbuf) IBuffer_Release( rbuf );
         IAsyncOperationWithProgress_IBuffer_UINT64_Release( bop );
         IInputStream_Release( strm );
         IHttpContent_Release( content );
@@ -1613,33 +1655,39 @@ static void test_client_network(void)
         IHttpRequestMessage_Release( req );
     }
 
-    /* 15. C2: chunked cut between and inside chunks */
+    /* 15. C2: chunked cut between/inside chunks and gzip cut (Windows 11 (26300): complete with S_OK) */
     {
         swprintf( url, ARRAY_SIZE(url), L"http://127.0.0.1:%d/chunked-cut-between", srv.port );
         uri = make_uri( url );
         hr = IHttpClient_GetStringAsync( client, uri, &sop );
         IUriRuntimeClass_Release( uri );
-        ok( hr == S_OK && wait_op( sop, 5000 ) == Error, "chunked cut between should fail.\n" );
+        ok( hr == S_OK && wait_op( sop, 5000 ) == Completed, "chunked cut between should complete.\n" );
+        out = NULL;
         hr = IAsyncOperationWithProgress_HSTRING_HttpProgress_GetResults( sop, &out );
-        ok( hr == HRESULT_FROM_WIN32( ERROR_WINHTTP_CONNECTION_ERROR ), "got hr %#lx.\n", hr );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        WindowsDeleteString( out );
         IAsyncOperationWithProgress_HSTRING_HttpProgress_Release( sop );
 
         swprintf( url, ARRAY_SIZE(url), L"http://127.0.0.1:%d/chunked-cut-inside", srv.port );
         uri = make_uri( url );
         hr = IHttpClient_GetStringAsync( client, uri, &sop );
         IUriRuntimeClass_Release( uri );
-        ok( hr == S_OK && wait_op( sop, 5000 ) == Error, "chunked cut inside should fail.\n" );
+        ok( hr == S_OK && wait_op( sop, 5000 ) == Completed, "chunked cut inside should complete.\n" );
+        out = NULL;
         hr = IAsyncOperationWithProgress_HSTRING_HttpProgress_GetResults( sop, &out );
-        ok( hr == HRESULT_FROM_WIN32( ERROR_WINHTTP_CONNECTION_ERROR ), "got hr %#lx.\n", hr );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        WindowsDeleteString( out );
         IAsyncOperationWithProgress_HSTRING_HttpProgress_Release( sop );
 
         swprintf( url, ARRAY_SIZE(url), L"http://127.0.0.1:%d/chunked-gzip-cut", srv.port );
         uri = make_uri( url );
         hr = IHttpClient_GetStringAsync( client, uri, &sop );
         IUriRuntimeClass_Release( uri );
-        ok( hr == S_OK && wait_op( sop, 5000 ) == Error, "chunked gzip cut should fail.\n" );
+        ok( hr == S_OK && wait_op( sop, 5000 ) == Completed, "chunked gzip cut should complete.\n" );
+        out = NULL;
         hr = IAsyncOperationWithProgress_HSTRING_HttpProgress_GetResults( sop, &out );
-        ok( hr == HRESULT_FROM_WIN32( ERROR_WINHTTP_CONNECTION_ERROR ), "got hr %#lx.\n", hr );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        WindowsDeleteString( out );
         IAsyncOperationWithProgress_HSTRING_HttpProgress_Release( sop );
     }
 
@@ -1690,7 +1738,8 @@ static void test_client_network(void)
         SetEvent( srv.slow_body_event );
         {
             AsyncStatus st = wait_op( rsop1, 5000 );
-            ok( st == Error || st == Completed, "unexpected slow-body status %d.\n", st );
+            /* Windows 11 (26300) left rsop1 in Started (0) after Close() during slow body. */
+            ok( st == Error || st == Completed || broken(st == Started), "unexpected slow-body status %d.\n", st );
             if (st == Completed)
             {
                 out = NULL;
@@ -1706,7 +1755,8 @@ static void test_client_network(void)
         IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
     }
 
-    /* 17. C4(a): two concurrent reads on the same content */
+    /* 17. C4(a): two concurrent reads on unbuffered content -> second fails synchronously
+     *     with E_ILLEGAL_METHOD_CALL (0x8000000e) on Windows 11 (26300). */
     {
         IAsyncOperationWithProgress_IBuffer_UINT64 *bop = NULL;
         IBuffer *rbuf = NULL;
@@ -1723,21 +1773,17 @@ static void test_client_network(void)
         IHttpResponseMessage_get_Content( resp, &content );
         hr = IHttpContent_ReadAsBufferAsync( content, &bop );
         ok( hr == S_OK, "ReadAsBufferAsync failed %#lx.\n", hr );
+        rsop = NULL;
         hr = IHttpContent_ReadAsStringAsync( content, &rsop );
-        ok( hr == S_OK, "ReadAsStringAsync failed %#lx.\n", hr );
+        ok( hr == E_ILLEGAL_METHOD_CALL && !rsop, "second ReadAsStringAsync: hr %#lx, rsop %p.\n", hr, rsop );
+        if (rsop) IAsyncOperationWithProgress_HSTRING_UINT64_Release( rsop );
         WaitForSingleObject( srv.entered_slow_body, 3000 );
         SetEvent( srv.slow_body_event );
         ok( wait_op( bop, 5000 ) == Completed, "concurrent buffer read failed.\n" );
-        ok( wait_op( rsop, 5000 ) == Completed, "concurrent string read failed.\n" );
         IAsyncOperationWithProgress_IBuffer_UINT64_GetResults( bop, &rbuf );
         if (rbuf) { IBuffer_get_Length( rbuf, &blen ); IBuffer_Release( rbuf ); }
-        IAsyncOperationWithProgress_HSTRING_UINT64_GetResults( rsop, &out );
         ok( blen == 10, "concurrent buffer got %u bytes.\n", blen );
-        ok( !wcscmp( WindowsGetStringRawBuffer( out, NULL ), L"1234567890" ),
-            "concurrent string got %s.\n", debugstr_hstring( out ) );
-        WindowsDeleteString( out );
         IAsyncOperationWithProgress_IBuffer_UINT64_Release( bop );
-        IAsyncOperationWithProgress_HSTRING_UINT64_Release( rsop );
         IHttpContent_Release( content );
         IHttpResponseMessage_Release( resp );
         IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
@@ -3097,7 +3143,7 @@ static void test_tls_validation(void)
         ok( GetTickCount64() - t0 < 3000, "case 7: cancel took too long.\n" );
         resp = NULL;
         hr = IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op, &resp );
-        ok( hr == HRESULT_FROM_WIN32( ERROR_CANCELLED ) && !resp, "case 7: got hr %#lx.\n", hr );
+        ok( hr == E_ILLEGAL_METHOD_CALL && !resp, "case 7: got hr %#lx.\n", hr );
         EnterCriticalSection( &h->cs );
         if (h->held_deferral)
         {
@@ -3313,12 +3359,14 @@ static void test_use_proxy(void)
     td = use_proxy_srv_start( &direct );
 
     plen = sprintf( proxyA, "127.0.0.1:%d", proxy.port );
-    size = 12 + 4 + plen + 4 + 4 + 40;
+    size = 12 + 4 + plen + 4 + 11 + 4 + 40;
     buf = calloc( 1, size );
     ((DWORD *)buf)[0] = 0x46;
     ((DWORD *)buf)[2] = 2; /* PROXY_TYPE_PROXY */
     *(DWORD *)(buf + 12) = plen;
     memcpy( buf + 16, proxyA, plen );
+    *(DWORD *)(buf + 16 + plen) = 11;
+    memcpy( buf + 16 + plen + 4, "<-loopback>", 11 );
     if (!RegCreateKeyExW( HKEY_CURRENT_USER, conn_key, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL ))
     {
         RegSetValueExW( key, val_name, 0, REG_BINARY, buf, size );

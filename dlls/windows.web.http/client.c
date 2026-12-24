@@ -376,6 +376,25 @@ static HRESULT start_client_op( struct http_client *c, IHttpRequestMessage *req,
     if (c->closed) { LeaveCriticalSection( &c->cs ); return RO_E_CLOSED; }
     LeaveCriticalSection( &c->cs );
 
+    if (kind == COP_SEND)
+    {
+        IHttpBaseProtocolFilter *base_filter = NULL;
+        if (!http_is_own_base_filter( c->filter, &base_filter ))
+        {
+            IHttpRequestHeaderCollection *req_hdrs = NULL;
+            if (SUCCEEDED(IHttpRequestMessage_get_Headers( req, &req_hdrs )) && req_hdrs)
+            {
+                merge_default_headers( c->default_headers, req_hdrs );
+                IHttpRequestHeaderCollection_Release( req_hdrs );
+            }
+            /* Measured on Windows 11 (26300): synchronous failure from a custom
+             * IHttpFilter::SendRequestAsync is returned directly. */
+            return IHttpFilter_SendRequestAsync( c->filter, req,
+                    (IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress **)out );
+        }
+        IHttpBaseProtocolFilter_Release( base_filter );
+    }
+
     if (!(ctx = calloc( 1, sizeof(*ctx) ))) return E_OUTOFMEMORY;
     InitializeCriticalSectionEx( &ctx->cancel_cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
     ctx->client = c;

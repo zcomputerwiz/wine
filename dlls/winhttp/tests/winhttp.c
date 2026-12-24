@@ -3015,8 +3015,9 @@ static void test_chunked_eof(int port)
         if (ret) total += count;
     } while (ret && count);
     ok(!ret, "expected failure on chunked EOF between chunks\n");
-    ok(GetLastError() == ERROR_WINHTTP_CONNECTION_ERROR, "got error %lu\n", GetLastError());
-    ok(total == 5, "got total %lu\n", total);
+    /* Measured on Windows 11 (26300): ERROR_WINHTTP_INVALID_SERVER_RESPONSE (12152). */
+    ok(GetLastError() == ERROR_WINHTTP_INVALID_SERVER_RESPONSE, "got error %lu\n", GetLastError());
+    ok(total == 5 || broken(total == 0) /* Windows 11 (26300) */, "got total %lu\n", total);
     WinHttpCloseHandle(req);
 
     /* Cut inside a chunk: headers + chunk size 10 + 3 bytes + EOF */
@@ -3035,12 +3036,14 @@ static void test_chunked_eof(int port)
         if (ret) total += count;
     } while (ret && count);
     ok(!ret, "expected failure on chunked EOF inside chunk\n");
-    ok(GetLastError() == ERROR_WINHTTP_CONNECTION_ERROR, "got error %lu\n", GetLastError());
+    ok(GetLastError() == ERROR_WINHTTP_INVALID_SERVER_RESPONSE, "got error %lu\n", GetLastError());
     ok(total == 3, "got total %lu\n", total);
     count = 99;
     SetLastError(0xdeadbeef);
     ret = WinHttpQueryDataAvailable(req, &count);
-    ok(!ret && GetLastError() == ERROR_WINHTTP_CONNECTION_ERROR,
+    /* Windows 11 (26300) returns ERROR_WINHTTP_OPERATION_CANCELLED (12017) after this error. */
+    ok(!ret && (GetLastError() == ERROR_WINHTTP_INVALID_SERVER_RESPONSE ||
+                broken(GetLastError() == ERROR_WINHTTP_OPERATION_CANCELLED)),
        "QueryDataAvailable after error: ret %d, err %lu\n", ret, GetLastError());
     WinHttpCloseHandle(req);
 
@@ -3053,27 +3056,26 @@ static void test_chunked_eof(int port)
         ok(ret, "failed to set decompression %lu\n", GetLastError());
         ret = WinHttpSendRequest(req, NULL, 0, NULL, 0, 0, 0);
         ok(ret, "failed to send request %lu\n", GetLastError());
+        SetLastError(0xdeadbeef);
         ret = WinHttpReceiveResponse(req, NULL);
-        ok(ret, "failed to receive response %lu\n", GetLastError());
-        total = 0;
-        do
-        {
-            count = 0;
-            SetLastError(0xdeadbeef);
-            ret = WinHttpReadData(req, buffer + total, sizeof(buffer) - total, &count);
-            if (ret) total += count;
-        } while (ret && count);
-        ok(!ret, "expected failure on cut chunked gzip\n");
-        ok(GetLastError() == ERROR_WINHTTP_CONNECTION_ERROR, "got error %lu\n", GetLastError());
+        /* Measured on Windows 11 (26300): ReceiveResponse fails with 12152, then
+         * ReadData and QueryDataAvailable fail with ERROR_WINHTTP_INCORRECT_HANDLE_STATE (12019). */
+        ok(!ret && GetLastError() == ERROR_WINHTTP_INVALID_SERVER_RESPONSE,
+           "ReceiveResponse on cut chunked gzip: ret %d, err %lu\n", ret, GetLastError());
+        count = 99;
+        SetLastError(0xdeadbeef);
+        ret = WinHttpReadData(req, buffer, sizeof(buffer), &count);
+        ok(!ret && GetLastError() == ERROR_WINHTTP_INCORRECT_HANDLE_STATE,
+           "ReadData after failed gzip ReceiveResponse: ret %d, err %lu\n", ret, GetLastError());
         count = 99;
         SetLastError(0xdeadbeef);
         ret = WinHttpQueryDataAvailable(req, &count);
-        ok(!ret && GetLastError() == ERROR_WINHTTP_CONNECTION_ERROR,
+        ok(!ret && GetLastError() == ERROR_WINHTTP_INCORRECT_HANDLE_STATE,
            "QueryDataAvailable after gzip error: ret %d, err %lu\n", ret, GetLastError());
         WinHttpCloseHandle(req);
     }
 
-    /* EOF in DISCARD_EOL_AT_END (right after 0\r\n) is a normal end */
+    /* Missing final CRLF after 0\r\n fails with 12152 on Windows 11 (26300). */
     req = WinHttpOpenRequest(con, NULL, L"/chunked-end-close", NULL, NULL, NULL, 0);
     ok(req != NULL, "failed to open request %lu\n", GetLastError());
     ret = WinHttpSendRequest(req, NULL, 0, NULL, 0, 0, 0);
@@ -3084,12 +3086,13 @@ static void test_chunked_eof(int port)
     do
     {
         count = 0;
+        SetLastError(0xdeadbeef);
         ret = WinHttpReadData(req, buffer + total, sizeof(buffer) - total, &count);
-        ok(ret, "failed to read data %lu\n", GetLastError());
-        total += count;
+        if (ret) total += count;
     } while (ret && count);
-    ok(total == 5, "got total %lu\n", total);
-    ok(!memcmp(buffer, "hello", 5), "unexpected body\n");
+    ok(!ret && GetLastError() == ERROR_WINHTTP_INVALID_SERVER_RESPONSE,
+       "chunked-end-close: ret %d, err %lu\n", ret, GetLastError());
+    ok(total == 5 || broken(total == 0) /* Windows 11 (26300) */, "got total %lu\n", total);
     WinHttpCloseHandle(req);
 
     WinHttpCloseHandle(con);
@@ -7185,17 +7188,24 @@ static void test_proxy_routing(void)
     proxy_test_server_get_line( &p1, line, sizeof(line) );
     ok( !!strstr( line, "GET http://example.invalid:8080/fixed " ), "got %s\n", line );
 
-    /* 2. Same-host different-port through proxy. */
+    /* 2. Loopback bypass (measured on Windows 11 (26300)): 127.0.0.1 goes direct
+     *    unless the bypass list contains "<-loopback>". */
     proxy_test_server_reset( &p1 );
     proxy_test_server_reset( &direct );
     ok( send_simple_req( WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, NULL,
+                         L"127.0.0.1", direct.port, L"/loopback-direct", FALSE ), "loopback direct failed\n" );
+    ok( direct.hits == 1 && p1.hits == 0, "expected loopback direct (p1=%ld direct=%ld)\n", p1.hits, direct.hits );
+
+    proxy_test_server_reset( &p1 );
+    proxy_test_server_reset( &direct );
+    ok( send_simple_req( WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, L"<-loopback>",
                          L"127.0.0.1", direct.port, L"/samehost", FALSE ), "samehost proxy failed\n" );
     proxy_test_server_get_line( &p1, line, sizeof(line) );
     sprintf( expected, "GET http://127.0.0.1:%d/samehost ", direct.port );
     ok( !!strstr( line, expected ), "expected %s, got %s\n", expected, line );
     ok( direct.hits == 0, "direct server unexpectedly hit %ld times\n", direct.hits );
 
-    /* 3. List by protocol: http=p1;https=p2;socks=127.0.0.1:1 */
+    /* 3. List by protocol: http=p1;https=p2;socks=127.0.0.1:1 (default port omitted on Windows 11). */
     proxy_test_server_reset( &p1 );
     proxy_test_server_reset( &p2 );
     swprintf( proxy_str, ARRAY_SIZE(proxy_str), L"http=127.0.0.1:%d;https=127.0.0.1:%d;socks=127.0.0.1:1",
@@ -7203,7 +7213,7 @@ static void test_proxy_routing(void)
     ok( send_simple_req( WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, NULL,
                          L"proto.invalid", 80, L"/phttp", FALSE ), "proto http failed\n" );
     proxy_test_server_get_line( &p1, line, sizeof(line) );
-    ok( !!strstr( line, "GET http://proto.invalid:80/phttp " ), "got %s\n", line );
+    ok( !!strstr( line, "GET http://proto.invalid/phttp " ), "got %s\n", line );
     ok( p2.hits == 0, "https proxy unexpectedly hit for http\n" );
 
     send_simple_req( WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, NULL,
@@ -7251,7 +7261,7 @@ static void test_proxy_routing(void)
 
     proxy_test_server_reset( &p1 );
     proxy_test_server_reset( &direct );
-    swprintf( bypass_str, ARRAY_SIZE(bypass_str), L"127.0.0.1:%d", direct.port == 9 ? 10 : 9 );
+    swprintf( bypass_str, ARRAY_SIZE(bypass_str), L"<-loopback>;127.0.0.1:%d", direct.port == 9 ? 10 : 9 );
     ok( send_simple_req( WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, bypass_str,
                          L"127.0.0.1", direct.port, L"/byp-port-miss", FALSE ), "bypass port miss failed\n" );
     ok( p1.hits == 1 && direct.hits == 0, "expected proxy hit on port mismatch (p1=%ld direct=%ld)\n",
@@ -7273,7 +7283,7 @@ static void test_proxy_routing(void)
 
     proxy_test_server_reset( &p1 );
     proxy_test_server_reset( &direct );
-    ok( send_simple_req( WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, L"<local>",
+    ok( send_simple_req( WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, L"<-loopback>;<local>",
                          L"127.0.0.1", direct.port, L"/byp-notlocal", FALSE ), "bypass non-local failed\n" );
     ok( p1.hits == 1 && direct.hits == 0, "expected proxy hit for dotted host (p1=%ld direct=%ld)\n",
         p1.hits, direct.hits );
@@ -7332,9 +7342,11 @@ static void test_proxy_routing(void)
         p1.connect_status = 0;
     }
 
-    /* 10. CONNECT answered with 502 -> fails with ERROR_WINHTTP_CANNOT_CONNECT, no clear-text leak. */
+    /* 10. CONNECT answered with 502 -> measured on Windows 11 (26300): SendRequest
+     *     and ReceiveResponse succeed, exposing status 502, with no clear-text leak. */
     {
         HINTERNET ses, con, req;
+        DWORD status = 0, sz = sizeof(status);
         char raw[1024];
 
         p1.connect_status = 502;
@@ -7343,11 +7355,12 @@ static void test_proxy_routing(void)
         con = WinHttpConnect( ses, L"secret502.invalid", 443, 0 );
         req = WinHttpOpenRequest( con, L"GET", L"/secret-path-502", NULL, WINHTTP_NO_REFERER,
                                   WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE );
-        SetLastError( 0xdeadbeef );
-        ok( !WinHttpSendRequest( req, L"Authorization: Bearer origin-502\r\nCookie: sid=502secret\r\n",
-                                 -1, NULL, 0, 0, 0 ), "CONNECT 502 should fail\n" );
-        ok( GetLastError() == ERROR_WINHTTP_CANNOT_CONNECT,
-            "expected ERROR_WINHTTP_CANNOT_CONNECT, got %lu\n", GetLastError() );
+        ok( WinHttpSendRequest( req, L"Authorization: Bearer origin-502\r\nCookie: sid=502secret\r\n",
+                                -1, NULL, 0, 0, 0 ), "CONNECT 502 SendRequest failed (%lu)\n", GetLastError() );
+        ok( WinHttpReceiveResponse( req, NULL ), "CONNECT 502 ReceiveResponse failed (%lu)\n", GetLastError() );
+        ok( WinHttpQueryHeaders( req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                 NULL, &status, &sz, NULL ) && status == 502,
+            "expected status 502, got %lu\n", status );
         proxy_test_server_get_raw( &p1, raw, sizeof(raw) );
         ok( !strstr( raw, "/secret-path-502" ) && !strstr( raw, "origin-502" ) && !strstr( raw, "502secret" ),
             "origin secret leaked in 502 CONNECT: %s\n", raw );
@@ -7476,7 +7489,7 @@ static void test_proxy_routing(void)
         ok( send_simple_req( WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL, NULL,
                              L"autoproto.invalid", 80, L"/auto-http", FALSE ), "auto proto http failed\n" );
         proxy_test_server_get_line( &p1, line, sizeof(line) );
-        ok( !!strstr( line, "GET http://autoproto.invalid:80/auto-http " ), "got %s\n", line );
+        ok( !!strstr( line, "GET http://autoproto.invalid/auto-http " ), "got %s\n", line );
         send_simple_req( WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL, NULL,
                          L"autoproto.invalid", 443, L"/auto-https", TRUE );
         proxy_test_server_get_line( &p2, line, sizeof(line) );

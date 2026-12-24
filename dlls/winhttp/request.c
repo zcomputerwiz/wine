@@ -179,14 +179,7 @@ static BOOL chunked_end_of_data( struct data_stream *stream, struct request *req
 {
     struct chunked_stream *chunked_stream = (struct chunked_stream *)stream;
 
-    switch (chunked_stream->state)
-    {
-    case CHUNKED_STREAM_STATE_DISCARD_EOL_AT_END:
-    case CHUNKED_STREAM_STATE_END_OF_STREAM:
-        return TRUE;
-    default:
-        return FALSE;
-    }
+    return chunked_stream->state == CHUNKED_STREAM_STATE_END_OF_STREAM;
 }
 
 static char next_chunked_data_char( struct chunked_stream *stream )
@@ -235,13 +228,10 @@ static DWORD chunked_fill_buffer( struct data_stream *stream, struct request *re
                 {
                     if (!read_bytes)
                     {
-                        if (chunked_stream->state == CHUNKED_STREAM_STATE_DISCARD_EOL_AT_END)
-                            chunked_stream->state = CHUNKED_STREAM_STATE_END_OF_STREAM;
-                        else
-                        {
-                            chunked_stream->state = CHUNKED_STREAM_STATE_ERROR;
-                            chunked_stream->error = ret = ERROR_WINHTTP_CONNECTION_ERROR;
-                        }
+                        /* Measured on Windows 11 (26300): truncated chunked body (including
+                         * missing final CRLF after 0\r\n) fails with ERROR_WINHTTP_INVALID_SERVER_RESPONSE. */
+                        chunked_stream->state = CHUNKED_STREAM_STATE_ERROR;
+                        chunked_stream->error = ret = ERROR_WINHTTP_INVALID_SERVER_RESPONSE;
                         break;
                     }
                     chunked_stream->buf.size += read_bytes;
@@ -318,7 +308,7 @@ static DWORD chunked_fill_buffer( struct data_stream *stream, struct request *re
                 if (!read_bytes)
                 {
                     chunked_stream->state = CHUNKED_STREAM_STATE_ERROR;
-                    chunked_stream->error = ret = ERROR_WINHTTP_CONNECTION_ERROR;
+                    chunked_stream->error = ret = ERROR_WINHTTP_INVALID_SERVER_RESPONSE;
                     continue_read = FALSE;
                     break;
                 }
@@ -1032,22 +1022,24 @@ BOOL WINAPI WinHttpAddRequestHeaders( HINTERNET hrequest, const WCHAR *headers, 
 
 static WCHAR *build_absolute_request_path( struct request *request, const WCHAR **path )
 {
-    const WCHAR *scheme;
+    BOOL secure = request->netconn ? request->netconn->secure : (request->hdr.flags & WINHTTP_FLAG_SECURE);
+    const WCHAR *scheme = secure ? L"https" : L"http";
+    INTERNET_PORT default_port = secure ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT;
+    INTERNET_PORT port = request->connect->hostport;
     WCHAR *ret;
     int len, offset;
 
-    scheme = (request->netconn ? request->netconn->secure : (request->hdr.flags & WINHTTP_FLAG_SECURE)) ? L"https" : L"http";
-
     len = lstrlenW( scheme ) + lstrlenW( request->connect->hostname ) + 4; /* '://' + nul */
-    if (request->connect->hostport) len += 6; /* ':' between host and port, up to 5 for port */
+    if (port && port != default_port) len += 6; /* ':' between host and port, up to 5 for port */
 
     len += lstrlenW( request->path );
     if ((ret = malloc( len * sizeof(WCHAR) )))
     {
         offset = swprintf( ret, len, L"%s://%s", scheme, request->connect->hostname );
-        if (request->connect->hostport)
+        /* Measured on Windows 11 (26300): omit default port (80 for http, 443 for https). */
+        if (port && port != default_port)
         {
-            offset += swprintf( ret + offset, len - offset, L":%u", request->connect->hostport );
+            offset += swprintf( ret + offset, len - offset, L":%u", port );
         }
         lstrcpyW( ret + offset, request->path );
         if (path) *path = ret + offset;
@@ -1950,25 +1942,13 @@ static DWORD secure_proxy_connect( struct request *request )
         return ERROR_SUCCESS;
     }
 
-    if (status == HTTP_STATUS_PROXY_AUTH_REQ)
-    {
-        /* Expose the 407 status and proxy headers to the caller without sending
-         * the origin request in the clear or starting TLS. */
-        request->proxy_connect_reply = TRUE;
-        request->content_length = 0;
-        request->content_read = 0;
-        return ERROR_SUCCESS;
-    }
-
-    /* Non-2xx, non-407 proxy CONNECT failure (assumption to measure on Windows:
-     * return ERROR_WINHTTP_CANNOT_CONNECT and discard the proxy response). */
-    clear_response_headers( request );
-    free( request->raw_headers );
-    request->raw_headers = NULL;
-    free( request->status_text );
-    request->status_text = NULL;
-    request->reply_len = 0;
-    return ERROR_WINHTTP_CANNOT_CONNECT;
+    /* Measured on Windows 11 (26300): every non-2xx CONNECT answer (407, 502, ...)
+     * is exposed to the caller via WinHttpReceiveResponse/WinHttpQueryHeaders,
+     * without starting TLS or sending any origin request data in the clear. */
+    request->proxy_connect_reply = TRUE;
+    request->content_length = 0;
+    request->content_read = 0;
+    return ERROR_SUCCESS;
 }
 
 static WCHAR *addr_to_str( struct sockaddr_storage *addr )
@@ -3062,6 +3042,7 @@ static DWORD set_content_length( struct request *request, DWORD status )
             !wcsicmp( buf, L"chunked" ))
         {
             struct chunked_stream *chunked_stream;
+            DWORD start_ret;
 
             if (!(chunked_stream = malloc( sizeof(*chunked_stream) ))) return ERROR_OUTOFMEMORY;
 
@@ -3079,10 +3060,24 @@ static DWORD set_content_length( struct request *request, DWORD status )
             }
             request->data_stream = &chunked_stream->data_stream;
             request->content_length = ~0ull;
-            query_data_stream( request, NULL ); /* start first chunk */
-        }
+            start_ret = query_data_stream( request, NULL ); /* start first chunk */
 
-        if (request->hdr.decompression)
+            if (request->hdr.decompression)
+            {
+                buflen = sizeof(buf);
+                if (!query_headers( request, WINHTTP_QUERY_CONTENT_ENCODING, NULL, buf, &buflen, NULL ))
+                {
+                    /* Measured on Windows 11 (26300): chunked gzip truncated in the first
+                     * chunk fails WinHttpReceiveResponse with ERROR_WINHTTP_INVALID_SERVER_RESPONSE. */
+                    if (start_ret && (!wcsicmp( buf, L"gzip" ) || !wcsicmp( buf, L"deflate" )))
+                        return start_ret;
+                    if (!wcsicmp( buf, L"gzip" )) ret = init_gzip_stream( request, TRUE );
+                    else if (!wcsicmp( buf, L"deflate" )) ret = init_gzip_stream( request, FALSE );
+                    else WARN( "unexpected content encoding %s\n", debugstr_w(buf) );
+                }
+            }
+        }
+        else if (request->hdr.decompression)
         {
             buflen = sizeof(buf);
             if (!query_headers( request, WINHTTP_QUERY_CONTENT_ENCODING, NULL, buf, &buflen, NULL ))
@@ -3545,7 +3540,13 @@ static DWORD receive_response( struct request *request )
     query = WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER;
     if ((ret = query_headers( request, query, NULL, &status, &size, NULL ))) goto done;
 
-    if ((ret = set_content_length( request, status ))) goto done;
+    if ((ret = set_content_length( request, status )))
+    {
+        /* Measured on Windows 11 (26300): after ReceiveResponse fails, subsequent
+         * ReadData/QueryDataAvailable return ERROR_WINHTTP_INCORRECT_HANDLE_STATE. */
+        request->state = REQUEST_STATE_NONE;
+        goto done;
+    }
 
     if (!(request->hdr.disable_flags & WINHTTP_DISABLE_COOKIES)) record_cookies( request );
 
