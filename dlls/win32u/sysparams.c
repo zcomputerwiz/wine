@@ -3255,6 +3255,8 @@ BOOL update_display_cache( BOOL force )
     return TRUE;
 }
 
+static int get_system_metrics_for_dpi( int index, unsigned int dpi );
+
 struct monitor_place
 {
     char path[MAX_PATH];   /* of its source: the same output of the host keeps it */
@@ -3285,14 +3287,14 @@ static UINT get_monitor_places( struct monitor_place *places, UINT max )
 
 /* A maximized window has its frame outside of the work area, equally on each side. The old work area can be out of date
  * (the taskbar sets it at any time), so the frame's width is taken where the window leaves its monitor; the taskbar is
- * at one side only. */
-static RECT maximized_rect( const RECT *rect, const struct monitor_place *from, const RECT *work )
+ * at one side only. No more than max_frame: a window that was hidden when its monitor changed has the size for another one. */
+static RECT maximized_rect( const RECT *rect, const struct monitor_place *from, const RECT *work, int max_frame )
 {
     int frame = max( max( from->monitor.left - rect->left, rect->right - from->monitor.right ),
                      max( from->monitor.top - rect->top, rect->bottom - from->monitor.bottom ));
     RECT ret = *work;
 
-    frame = max( frame, 0 );
+    frame = min( max( frame, 0 ), max_frame );
     ret.left -= frame;
     ret.top -= frame;
     ret.right += frame;
@@ -3342,7 +3344,7 @@ void move_windows_with_monitors(void)
         BOOL was_left = FALSE;
         int slack;
 
-        if ((style & (WS_VISIBLE | WS_MINIMIZE)) != WS_VISIBLE) continue;
+        if (style & WS_MINIMIZE) continue;
         if (!get_window_rect( list[i], &rect, get_thread_dpi() ) || IsRectEmpty( &rect )) continue;
         for (j = 0; j < old_count; j++)
         {
@@ -3370,6 +3372,7 @@ void move_windows_with_monitors(void)
             now_left[now_left_count++].from = *from;
             continue;
         }
+        if (!(style & WS_VISIBLE)) continue; /* only remembered above: it can be shown while the mode is temporary */
         /* its monitor is as it was; the taskbar tells the work area */
         if (to && was_left && EqualRect( &to->monitor, &from->monitor )) continue;
         if (!to) for (j = 0; j < new_count; j++) if (!new[j].monitor.left && !new[j].monitor.top) to = &new[j];
@@ -3383,7 +3386,10 @@ void move_windows_with_monitors(void)
         else if ((style & WS_MAXIMIZE) && /* and not a program's own, smaller size */
                  (rect.right - rect.left + slack >= from->work.right - from->work.left ||
                   rect.bottom - rect.top + slack >= from->work.bottom - from->work.top))
-            moved = maximized_rect( &rect, from, &to->work );
+        {
+            int max_frame = get_system_metrics_for_dpi( SM_CXFRAME, window_dpi ) + get_system_metrics_for_dpi( SM_CXPADDEDBORDER, window_dpi );
+            moved = maximized_rect( &rect, from, &to->work, muldiv( max_frame, monitor_dpi, window_dpi ));
+        }
         else
         {
             int dx, dy;
@@ -5094,7 +5100,7 @@ static LONG apply_display_settings( struct source *target, const DEVMODEW *devmo
     UNICODE_STRING restorer_str = RTL_CONSTANT_STRING( restorerW );
     WCHAR primary_name[CCHDEVICENAME];
     struct source *primary, *source;
-    DWORD fullscreen_process_id = 0, *temporary;
+    DWORD fullscreen_process_id = 0, *temporary, *new_temporary;
     DEVMODEW *mode, *displays;
     HWND restorer_window;
     UINT i;
@@ -5123,16 +5129,19 @@ static LONG apply_display_settings( struct source *target, const DEVMODEW *devmo
         asciiz_to_unicode( primary_name, device_name );
     }
 
-    if (!(temporary = calloc( list_count( &sources ) + 1, sizeof(*temporary) )))
+    if (!(temporary = calloc( 2 * list_count( &sources ) + 1, sizeof(*temporary) )))
     {
         unlock_display_devices();
         free( displays );
         return DISP_CHANGE_FAILED;
     }
 
+    new_temporary = temporary + list_count( &sources );
+
     place_all_displays( displays, primary_name );
 
-    /* before the driver's change: the desktop's process can hear of that from the host first */
+    /* The desktop's process can hear of the driver's change from the host first, and moves the windows when it finds a mode that
+     * is not temporary: a new temporary mode is noted before the change, one that ends is cleared after it. */
     i = 0;
     mode = displays;
     LIST_FOR_EACH_ENTRY( source, &sources, struct source, entry )
@@ -5141,7 +5150,8 @@ static LONG apply_display_settings( struct source *target, const DEVMODEW *devmo
         if (!target) pid = 0;
         else if (source->id == target->id) pid = get_new_temporary_mode( source, mode, flags );
         if (pid) fullscreen_process_id = pid;
-        source_set_temporary_mode( source, pid );
+        if (pid) source_set_temporary_mode( source, pid );
+        new_temporary[i - 1] = pid;
         mode = NEXT_DEVMODEW(mode);
     }
     if (flags & CDS_FULLSCREEN) fullscreen_process_id = GetCurrentProcessId();
@@ -5153,11 +5163,13 @@ static LONG apply_display_settings( struct source *target, const DEVMODEW *devmo
 
     if (ret == DISP_CHANGE_SUCCESSFUL)
     {
+        i = 0;
         mode = displays;
         LIST_FOR_EACH_ENTRY( source, &sources, struct source, entry )
         {
             if (!source_set_current_settings( source, mode ))
                 WARN( "Failed to write source %u current mode.\n", source->id );
+            if (!new_temporary[i++]) source_set_temporary_mode( source, 0 );
             mode = NEXT_DEVMODEW(mode);
         }
     }
