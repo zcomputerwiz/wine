@@ -151,7 +151,7 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
         /* 19 for configure_foreign_frame (its frame event is opt-in there), else 11: never 14-18, where every frame
          * would wake the process (wayland_layer.c binds 17 for layers only). */
         process_wayland.wex_manager = wl_registry_bind(registry, id, &wex_window_manager_v1_interface,
-                                                       version >= 21 ? 21 : version >= 19 ? 19 : min(version, 11));
+                                                       version >= 22 ? 22 : version >= 21 ? 21 : version >= 19 ? 19 : min(version, 11));
         process_wayland.wex_manager_id = id;
         process_wayland.wex_manager_version = version;
         wex_window_manager_v1_add_listener(process_wayland.wex_manager, &wex_manager_listener, NULL);

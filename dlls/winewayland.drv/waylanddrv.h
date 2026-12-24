@@ -366,6 +366,8 @@ struct wayland_surface
     BOOL zone_has_reported;
     struct wex_window_v1 *wex_window;
     unsigned int wex_layer, wex_edge, wex_size;
+    unsigned int wex_frame_flags, wex_frame_color;   /* set_frame, as sent last */
+    RECT wex_frame;
     unsigned int wex_notopmost;          /* 1: set_topmost 0 sent for wex_notopmost_output; 0 or ~0u (unknown): topmost */
     uint32_t wex_notopmost_output;       /* the output's global id (0 = the first output) it was sent for */
     unsigned int wex_activation_epoch;
