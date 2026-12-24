@@ -95,6 +95,34 @@ static IActivationFactory *get_factory( const WCHAR *name )
     return SUCCEEDED(hr) ? factory : NULL;
 }
 
+/* the lookup for a user checks the provider's id first, as the others do */
+static void test_provider_for_user( IActivationFactory *factory )
+{
+    IWebAuthenticationCoreManagerStatics2 *statics;
+    IAsyncOperation_WebAccountProvider *op;
+    HSTRING id, authority;
+    HRESULT hr;
+
+    hr = IActivationFactory_QueryInterface( factory, &IID_IWebAuthenticationCoreManagerStatics2, (void **)&statics );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED( hr )) return;
+    hr = IWebAuthenticationCoreManagerStatics2_FindAccountProviderWithAuthorityForUserAsync( statics, NULL, NULL, NULL, &op );
+    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
+    id = hstring( L"https://login.microsoft.com" );
+    authority = hstring( L"consumers" );
+    op = NULL;
+    hr = IWebAuthenticationCoreManagerStatics2_FindAccountProviderWithAuthorityForUserAsync( statics, id, authority, NULL, &op );
+    ok( hr == S_OK && op, "got hr %#lx, operation %p.\n", hr, op );
+    if (op)
+    {
+        wait_async( op );
+        IAsyncOperation_WebAccountProvider_Release( op );
+    }
+    WindowsDeleteString( id );
+    WindowsDeleteString( authority );
+    IWebAuthenticationCoreManagerStatics2_Release( statics );
+}
+
 static void test_manager(void)
 {
     IWebAuthenticationCoreManagerStatics *statics;
@@ -123,8 +151,10 @@ static void test_manager(void)
     check_interface( factory, &IID_IUnknown );
     check_interface( factory, &IID_IInspectable );
     check_interface( factory, &IID_IAgileObject );
+    check_interface( factory, &IID_IWebAuthenticationCoreManagerStatics2 );
     check_interface( factory, &IID_IWebAuthenticationCoreManagerStatics4 );
     check_interface( factory, &IID_IWebAuthenticationCoreManagerInterop );
+    test_provider_for_user( factory );
 
     hr = IActivationFactory_QueryInterface( factory, &IID_IWebAuthenticationCoreManagerStatics, (void **)&statics );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
