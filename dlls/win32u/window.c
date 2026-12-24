@@ -2247,6 +2247,28 @@ struct surface_region
     BOOL clip_is_shape;              /* the clip is the shape (a window with a GDI-presented content, or no window region) */
 };
 
+/* A maximized window reaches over its monitor's edges by its frame. As on Windows without composition, nothing of it is
+ * seen on the monitor beside: returns the part on its own monitor, relative to the visible rectangle, or 0 when there is
+ * no other monitor it reaches onto. A composed frame (__wine_dwm_frame) is cut by the compositor. */
+static HRGN get_maximized_shape( HWND hwnd, WND *win )
+{
+    static const WCHAR wine_dwm_frameW[] = {'_','_','w','i','n','e','_','d','w','m','_','f','r','a','m','e',0};
+    const RECT *visible = &win->rects.visible;
+    UINT dpi = get_dpi_for_window( hwnd );
+    RECT own, all, screen;
+
+    if ((win->dwStyle & (WS_MAXIMIZE | WS_CHILD | WS_VISIBLE)) != (WS_MAXIMIZE | WS_VISIBLE)) return 0;
+    if (win->parent && win->parent != get_desktop_window()) return 0;
+    screen = get_virtual_screen_rect( dpi, MDT_DEFAULT );
+    if (!intersect_rect( &all, visible, &screen )) return 0;
+    screen = monitor_info_from_rect( win->rects.window, dpi ).rcMonitor;
+    if (!intersect_rect( &own, visible, &screen ) || EqualRect( &own, &all )) return 0;
+    if (NtUserGetProp( hwnd, wine_dwm_frameW )) return 0;
+
+    OffsetRect( &own, -visible->left, -visible->top );
+    return NtGdiCreateRectRgn( own.left, own.top, own.right, own.bottom );
+}
+
 /***********************************************************************
  *           get_surface_region
  */
@@ -2268,6 +2290,7 @@ static void get_surface_region( HWND hwnd, struct surface_region *sr )
         if (win->dwExStyle & WS_EX_LAYOUTRTL) NtUserMirrorRgn( hwnd, shape );
         NtGdiDeleteObjectApp( region );
     }
+    else shape = get_maximized_shape( hwnd, win );
     window_surface_add_ref( win->surface );
     sr->surface = win->surface;
     sr->shape = shape;
