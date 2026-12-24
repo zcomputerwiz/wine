@@ -3300,6 +3300,12 @@ static RECT maximized_rect( const RECT *rect, const struct monitor_place *from, 
     return ret;
 }
 
+static BOOL rects_differ_by( const RECT *a, const RECT *b, int max )
+{
+    return abs( a->left - b->left ) > max || abs( a->top - b->top ) > max ||
+           abs( a->right - b->right ) > max || abs( a->bottom - b->bottom ) > max;
+}
+
 /* The monitors of a desktop with those of the host (BINT-65) have changed: in the desktop's process, the windows follow
  * their monitor when it is somewhere else or has another size, and go to the primary monitor when theirs is gone.
  * Minimized windows are left, restoring them looks for a monitor.
@@ -3331,8 +3337,10 @@ void move_windows_with_monitors(void)
         UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS, best = 0;
         DWORD style = get_window_long( list[i], GWL_STYLE );
         struct monitor_place *from = NULL, *to = NULL;
+        UINT window_dpi = get_dpi_for_window( list[i] ), monitor_dpi = get_win_monitor_dpi( list[i] );
         RECT rect, common, moved, all = {0};
         BOOL was_left = FALSE;
+        int slack;
 
         if ((style & (WS_VISIBLE | WS_MINIMIZE)) != WS_VISIBLE) continue;
         if (!get_window_rect( list[i], &rect, get_thread_dpi() ) || IsRectEmpty( &rect )) continue;
@@ -3369,10 +3377,12 @@ void move_windows_with_monitors(void)
         if (!to || (EqualRect( &to->monitor, &from->monitor ) &&
                     (!(style & WS_MAXIMIZE) || EqualRect( &to->work, &from->work )))) continue;
 
-        if (EqualRect( &rect, &from->monitor )) moved = to->monitor;
+        /* a program that is not DPI-aware cannot name every pixel: 1024 at 150% is 683, which is 1025 */
+        slack = window_dpi < monitor_dpi ? (monitor_dpi + window_dpi - 1) / window_dpi : 0;
+        if (!rects_differ_by( &rect, &from->monitor, slack )) moved = to->monitor;
         else if ((style & WS_MAXIMIZE) && /* and not a program's own, smaller size */
-                 (rect.right - rect.left >= from->work.right - from->work.left ||
-                  rect.bottom - rect.top >= from->work.bottom - from->work.top))
+                 (rect.right - rect.left + slack >= from->work.right - from->work.left ||
+                  rect.bottom - rect.top + slack >= from->work.bottom - from->work.top))
             moved = maximized_rect( &rect, from, &to->work );
         else
         {
