@@ -290,6 +290,7 @@ static HRESULT STDMETHODCALLTYPE uri_Equals(IUriRuntimeClass *iface, IUriRuntime
 }
 
 static const struct IUriRuntimeClassVtbl uri_vtbl;
+static const struct IStringableVtbl uri_stringable_vtbl;
 
 static HRESULT create_uri_runtime_class(IUri *uri, IUriRuntimeClass **instance)
 {
@@ -303,6 +304,7 @@ static HRESULT create_uri_runtime_class(IUri *uri, IUriRuntimeClass **instance)
     }
 
     uri_impl->IUriRuntimeClass_iface.lpVtbl = &uri_vtbl;
+    uri_impl->IStringable_iface.lpVtbl = &uri_stringable_vtbl;
     IUri_AddRef(uri);
     uri_impl->uri = uri;
     uri_impl->ref = 1;
@@ -511,7 +513,6 @@ static HRESULT STDMETHODCALLTYPE uri_factory_CreateUri(IUriRuntimeClassFactory *
                                                        IUriRuntimeClass **instance)
 {
     const WCHAR *raw_buffer;
-    struct uri *uri_impl;
     HRESULT hr;
     IUri *uri;
 
@@ -528,20 +529,9 @@ static HRESULT STDMETHODCALLTYPE uri_factory_CreateUri(IUriRuntimeClassFactory *
         return E_INVALIDARG;
     }
 
-    uri_impl = calloc(1, sizeof(*uri_impl));
-    if (!uri_impl)
-    {
-        IUri_Release(uri);
-        return E_OUTOFMEMORY;
-    }
-
-    uri_impl->IUriRuntimeClass_iface.lpVtbl = &uri_vtbl;
-    uri_impl->IStringable_iface.lpVtbl = &uri_stringable_vtbl;
-    uri_impl->uri = uri;
-    uri_impl->ref = 1;
-
-    *instance = &uri_impl->IUriRuntimeClass_iface;
-    return S_OK;
+    hr = create_uri_runtime_class(uri, instance);
+    IUri_Release(uri);
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE uri_factory_CreateWithRelativeUri(IUriRuntimeClassFactory *iface,
