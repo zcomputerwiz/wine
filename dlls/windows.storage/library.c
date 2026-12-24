@@ -17,6 +17,7 @@
 
 #define WIDL_using_Windows_System
 #include "private.h"
+#include "appmodel.h"
 
 #include "wine/debug.h"
 
@@ -280,6 +281,469 @@ static HRESULT folders_create( IStorageFolder *folder, IObservableVector_Storage
     return S_OK;
 }
 
+/* The change tracker of a library, for a program in a package. What happened to the files while the program did not run is not recorded, so it is told
+ * that the tracking was lost, which makes it read its folders anew, until it has done that. Changes while it runs are not seen yet. */
+struct library_state
+{
+    LONG read;
+};
+static struct library_state library_states[KnownLibraryId_Documents + 1];
+
+struct change
+{
+    IStorageLibraryChange IStorageLibraryChange_iface;
+    LONG ref;
+};
+
+static inline struct change *impl_from_IStorageLibraryChange( IStorageLibraryChange *iface )
+{
+    return CONTAINING_RECORD( iface, struct change, IStorageLibraryChange_iface );
+}
+
+static HRESULT WINAPI change_QueryInterface( IStorageLibraryChange *iface, REFIID iid, void **out )
+{
+    struct change *impl = impl_from_IStorageLibraryChange( iface );
+
+    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
+
+    if (IsEqualGUID( iid, &IID_IUnknown ) ||
+        IsEqualGUID( iid, &IID_IInspectable ) ||
+        IsEqualGUID( iid, &IID_IAgileObject ) ||
+        IsEqualGUID( iid, &IID_IStorageLibraryChange ))
+        *out = &impl->IStorageLibraryChange_iface;
+    else
+    {
+        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+        *out = NULL;
+        return E_NOINTERFACE;
+    }
+    IUnknown_AddRef( (IUnknown *)*out );
+    return S_OK;
+}
+
+static ULONG WINAPI change_AddRef( IStorageLibraryChange *iface )
+{
+    return InterlockedIncrement( &impl_from_IStorageLibraryChange( iface )->ref );
+}
+
+static ULONG WINAPI change_Release( IStorageLibraryChange *iface )
+{
+    struct change *impl = impl_from_IStorageLibraryChange( iface );
+    ULONG ref = InterlockedDecrement( &impl->ref );
+
+    if (!ref)
+    {
+        free( impl );
+    }
+    return ref;
+}
+
+static HRESULT WINAPI change_GetIids( IStorageLibraryChange *iface, ULONG *iid_count, IID **iids )
+{
+    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI change_GetRuntimeClassName( IStorageLibraryChange *iface, HSTRING *class_name )
+{
+    static const WCHAR name[] = L"Windows.Storage.StorageLibraryChange";
+    return WindowsCreateString( name, ARRAY_SIZE(name) - 1, class_name );
+}
+
+static HRESULT WINAPI change_GetTrustLevel( IStorageLibraryChange *iface, TrustLevel *trust_level )
+{
+    *trust_level = BaseTrust;
+    return S_OK;
+}
+
+static HRESULT WINAPI change_get_ChangeType( IStorageLibraryChange *iface, StorageLibraryChangeType *value )
+{
+    TRACE( "iface %p, value %p.\n", iface, value );
+    *value = StorageLibraryChangeType_ChangeTrackingLost;
+    return S_OK;
+}
+
+static HRESULT WINAPI change_get_Path( IStorageLibraryChange *iface, HSTRING *value )
+{
+    TRACE( "iface %p, value %p.\n", iface, value );
+    *value = NULL;
+    return S_OK;
+}
+
+static HRESULT WINAPI change_get_PreviousPath( IStorageLibraryChange *iface, HSTRING *value )
+{
+    TRACE( "iface %p, value %p.\n", iface, value );
+    *value = NULL;
+    return S_OK;
+}
+
+static HRESULT WINAPI change_IsOfType( IStorageLibraryChange *iface, StorageItemTypes type, boolean *value )
+{
+    TRACE( "iface %p, type %d, value %p.\n", iface, type, value );
+    *value = FALSE;
+    return S_OK;
+}
+
+static HRESULT WINAPI change_GetStorageItemAsync( IStorageLibraryChange *iface, IAsyncOperation_IStorageItem **value )
+{
+    FIXME( "iface %p, value %p stub!\n", iface, value );
+    *value = NULL;
+    return E_NOTIMPL;
+}
+
+static const IStorageLibraryChangeVtbl change_vtbl =
+{
+    change_QueryInterface,
+    change_AddRef,
+    change_Release,
+    change_GetIids,
+    change_GetRuntimeClassName,
+    change_GetTrustLevel,
+    change_get_ChangeType,
+    change_get_Path,
+    change_get_PreviousPath,
+    change_IsOfType,
+    change_GetStorageItemAsync,
+};
+
+static const struct vector_iids change_iids =
+{
+    .iterable = &IID_IIterable_StorageLibraryChange,
+    .iterator = &IID_IIterator_StorageLibraryChange,
+    .vector = &IID_IVectorView_StorageLibraryChange, /* only its view is given out */
+    .view = &IID_IVectorView_StorageLibraryChange,
+};
+
+/* option: whether the tracking was lost */
+static HRESULT changes_run( struct storage_call *call, PROPVARIANT *result )
+{
+    IVectorView_IInspectable *view;
+    IVector_IInspectable *vector;
+    struct change *impl;
+    HRESULT hr;
+
+    if (FAILED(hr = vector_inspectable_create( &change_iids, &vector ))) return hr;
+    if (call->option)
+    {
+        if (!(impl = calloc( 1, sizeof(*impl) ))) hr = E_OUTOFMEMORY;
+        else
+        {
+            impl->IStorageLibraryChange_iface.lpVtbl = &change_vtbl;
+            impl->ref = 1;
+            hr = IVector_IInspectable_Append( vector, (IInspectable *)&impl->IStorageLibraryChange_iface );
+            IStorageLibraryChange_Release( &impl->IStorageLibraryChange_iface );
+        }
+    }
+    else FIXME( "changes of the files are not tracked.\n" );
+    if (SUCCEEDED(hr) && SUCCEEDED(hr = IVector_IInspectable_GetView( vector, &view )))
+    {
+        result->vt = VT_UNKNOWN;
+        result->punkVal = (IUnknown *)view;
+    }
+    IVector_IInspectable_Release( vector );
+    return hr;
+}
+
+static HRESULT accept_run( struct storage_call *call, PROPVARIANT *result )
+{
+    return S_OK;
+}
+
+struct reader
+{
+    IStorageLibraryChangeReader IStorageLibraryChangeReader_iface;
+    IStorageLibraryChangeReader2 IStorageLibraryChangeReader2_iface;
+    LONG ref;
+
+    struct library_state *state;
+};
+
+static inline struct reader *impl_from_IStorageLibraryChangeReader( IStorageLibraryChangeReader *iface )
+{
+    return CONTAINING_RECORD( iface, struct reader, IStorageLibraryChangeReader_iface );
+}
+
+static HRESULT WINAPI reader_QueryInterface( IStorageLibraryChangeReader *iface, REFIID iid, void **out )
+{
+    struct reader *impl = impl_from_IStorageLibraryChangeReader( iface );
+
+    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
+
+    if (IsEqualGUID( iid, &IID_IUnknown ) ||
+        IsEqualGUID( iid, &IID_IInspectable ) ||
+        IsEqualGUID( iid, &IID_IAgileObject ) ||
+        IsEqualGUID( iid, &IID_IStorageLibraryChangeReader ))
+        *out = &impl->IStorageLibraryChangeReader_iface;
+    else if (IsEqualGUID( iid, &IID_IStorageLibraryChangeReader2 ))
+        *out = &impl->IStorageLibraryChangeReader2_iface;
+    else
+    {
+        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+        *out = NULL;
+        return E_NOINTERFACE;
+    }
+    IUnknown_AddRef( (IUnknown *)*out );
+    return S_OK;
+}
+
+static ULONG WINAPI reader_AddRef( IStorageLibraryChangeReader *iface )
+{
+    return InterlockedIncrement( &impl_from_IStorageLibraryChangeReader( iface )->ref );
+}
+
+static ULONG WINAPI reader_Release( IStorageLibraryChangeReader *iface )
+{
+    struct reader *impl = impl_from_IStorageLibraryChangeReader( iface );
+    ULONG ref = InterlockedDecrement( &impl->ref );
+
+    if (!ref)
+    {
+        free( impl );
+    }
+    return ref;
+}
+
+static HRESULT WINAPI reader_GetIids( IStorageLibraryChangeReader *iface, ULONG *iid_count, IID **iids )
+{
+    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI reader_GetRuntimeClassName( IStorageLibraryChangeReader *iface, HSTRING *class_name )
+{
+    static const WCHAR name[] = L"Windows.Storage.StorageLibraryChangeReader";
+    return WindowsCreateString( name, ARRAY_SIZE(name) - 1, class_name );
+}
+
+static HRESULT WINAPI reader_GetTrustLevel( IStorageLibraryChangeReader *iface, TrustLevel *trust_level )
+{
+    *trust_level = BaseTrust;
+    return S_OK;
+}
+
+static HRESULT WINAPI reader_ReadBatchAsync( IStorageLibraryChangeReader *iface, IAsyncOperation_IVectorView_StorageLibraryChange **value )
+{
+    struct reader *impl = impl_from_IStorageLibraryChangeReader( iface );
+    struct storage_call *call;
+    HRESULT hr;
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+    if (!(call = storage_call_create( changes_run, NULL, NULL, NULL, !impl->state->read ))) return E_OUTOFMEMORY;
+    hr = async_operation_change_view_create( NULL, &call->IUnknown_iface, storage_call_async, value );
+    IUnknown_Release( &call->IUnknown_iface );
+    return hr;
+}
+
+static HRESULT WINAPI reader_AcceptChangesAsync( IStorageLibraryChangeReader *iface, IAsyncAction **value )
+{
+    struct reader *impl = impl_from_IStorageLibraryChangeReader( iface );
+    struct storage_call *call;
+    HRESULT hr;
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+    InterlockedExchange( &impl->state->read, TRUE );
+    if (!(call = storage_call_create( accept_run, NULL, NULL, NULL, 0 ))) return E_OUTOFMEMORY;
+    hr = async_action_create( NULL, &call->IUnknown_iface, storage_call_async, value );
+    IUnknown_Release( &call->IUnknown_iface );
+    return hr;
+}
+
+static const IStorageLibraryChangeReaderVtbl reader_vtbl =
+{
+    reader_QueryInterface,
+    reader_AddRef,
+    reader_Release,
+    reader_GetIids,
+    reader_GetRuntimeClassName,
+    reader_GetTrustLevel,
+    reader_ReadBatchAsync,
+    reader_AcceptChangesAsync,
+};
+
+DEFINE_IINSPECTABLE( reader2, IStorageLibraryChangeReader2, struct reader, IStorageLibraryChangeReader_iface )
+
+static HRESULT WINAPI reader2_GetLastChangeId( IStorageLibraryChangeReader2 *iface, UINT64 *value )
+{
+    TRACE( "iface %p, value %p.\n", iface, value );
+    /* StorageLibraryLastChangeId.Unknown */
+    *value = 0;
+    return S_OK;
+}
+
+static const IStorageLibraryChangeReader2Vtbl reader2_vtbl =
+{
+    reader2_QueryInterface,
+    reader2_AddRef,
+    reader2_Release,
+    reader2_GetIids,
+    reader2_GetRuntimeClassName,
+    reader2_GetTrustLevel,
+    reader2_GetLastChangeId,
+};
+
+struct tracker
+{
+    IStorageLibraryChangeTracker IStorageLibraryChangeTracker_iface;
+    IStorageLibraryChangeTracker2 IStorageLibraryChangeTracker2_iface;
+    LONG ref;
+
+    struct library_state *state;
+};
+
+static HRESULT reader_create( struct tracker *tracker, IStorageLibraryChangeReader **out )
+{
+    struct reader *impl;
+
+    *out = NULL;
+    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+    impl->IStorageLibraryChangeReader_iface.lpVtbl = &reader_vtbl;
+    impl->IStorageLibraryChangeReader2_iface.lpVtbl = &reader2_vtbl;
+    impl->ref = 1;
+    impl->state = tracker->state;
+    *out = &impl->IStorageLibraryChangeReader_iface;
+    return S_OK;
+}
+
+static inline struct tracker *impl_from_IStorageLibraryChangeTracker( IStorageLibraryChangeTracker *iface )
+{
+    return CONTAINING_RECORD( iface, struct tracker, IStorageLibraryChangeTracker_iface );
+}
+
+static HRESULT WINAPI tracker_QueryInterface( IStorageLibraryChangeTracker *iface, REFIID iid, void **out )
+{
+    struct tracker *impl = impl_from_IStorageLibraryChangeTracker( iface );
+
+    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
+
+    if (IsEqualGUID( iid, &IID_IUnknown ) ||
+        IsEqualGUID( iid, &IID_IInspectable ) ||
+        IsEqualGUID( iid, &IID_IAgileObject ) ||
+        IsEqualGUID( iid, &IID_IStorageLibraryChangeTracker ))
+        *out = &impl->IStorageLibraryChangeTracker_iface;
+    else if (IsEqualGUID( iid, &IID_IStorageLibraryChangeTracker2 ))
+        *out = &impl->IStorageLibraryChangeTracker2_iface;
+    else
+    {
+        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+        *out = NULL;
+        return E_NOINTERFACE;
+    }
+    IUnknown_AddRef( (IUnknown *)*out );
+    return S_OK;
+}
+
+static ULONG WINAPI tracker_AddRef( IStorageLibraryChangeTracker *iface )
+{
+    return InterlockedIncrement( &impl_from_IStorageLibraryChangeTracker( iface )->ref );
+}
+
+static ULONG WINAPI tracker_Release( IStorageLibraryChangeTracker *iface )
+{
+    struct tracker *impl = impl_from_IStorageLibraryChangeTracker( iface );
+    ULONG ref = InterlockedDecrement( &impl->ref );
+
+    if (!ref)
+    {
+        free( impl );
+    }
+    return ref;
+}
+
+static HRESULT WINAPI tracker_GetIids( IStorageLibraryChangeTracker *iface, ULONG *iid_count, IID **iids )
+{
+    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI tracker_GetRuntimeClassName( IStorageLibraryChangeTracker *iface, HSTRING *class_name )
+{
+    static const WCHAR name[] = L"Windows.Storage.StorageLibraryChangeTracker";
+    return WindowsCreateString( name, ARRAY_SIZE(name) - 1, class_name );
+}
+
+static HRESULT WINAPI tracker_GetTrustLevel( IStorageLibraryChangeTracker *iface, TrustLevel *trust_level )
+{
+    *trust_level = BaseTrust;
+    return S_OK;
+}
+
+static HRESULT WINAPI tracker_GetChangeReader( IStorageLibraryChangeTracker *iface, IStorageLibraryChangeReader **value )
+{
+    struct tracker *impl = impl_from_IStorageLibraryChangeTracker( iface );
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return reader_create( impl, value );
+}
+
+static HRESULT WINAPI tracker_Enable( IStorageLibraryChangeTracker *iface )
+{
+    TRACE( "iface %p.\n", iface );
+    return S_OK;
+}
+
+static HRESULT WINAPI tracker_Reset( IStorageLibraryChangeTracker *iface )
+{
+    struct tracker *impl = impl_from_IStorageLibraryChangeTracker( iface );
+
+    TRACE( "iface %p.\n", iface );
+    /* the program has read its folders anew now */
+    InterlockedExchange( &impl->state->read, TRUE );
+    return S_OK;
+}
+
+static const IStorageLibraryChangeTrackerVtbl tracker_vtbl =
+{
+    tracker_QueryInterface,
+    tracker_AddRef,
+    tracker_Release,
+    tracker_GetIids,
+    tracker_GetRuntimeClassName,
+    tracker_GetTrustLevel,
+    tracker_GetChangeReader,
+    tracker_Enable,
+    tracker_Reset,
+};
+
+DEFINE_IINSPECTABLE( tracker2, IStorageLibraryChangeTracker2, struct tracker, IStorageLibraryChangeTracker_iface )
+
+static HRESULT WINAPI tracker2_Enable( IStorageLibraryChangeTracker2 *iface, IStorageLibraryChangeTrackerOptions *options )
+{
+    TRACE( "iface %p, options %p.\n", iface, options );
+    return S_OK;
+}
+
+static HRESULT WINAPI tracker2_Disable( IStorageLibraryChangeTracker2 *iface )
+{
+    TRACE( "iface %p.\n", iface );
+    return S_OK;
+}
+
+static const IStorageLibraryChangeTracker2Vtbl tracker2_vtbl =
+{
+    tracker2_QueryInterface,
+    tracker2_AddRef,
+    tracker2_Release,
+    tracker2_GetIids,
+    tracker2_GetRuntimeClassName,
+    tracker2_GetTrustLevel,
+    tracker2_Enable,
+    tracker2_Disable,
+};
+
+static HRESULT tracker_create( KnownLibraryId id, IStorageLibraryChangeTracker **out )
+{
+    struct tracker *impl;
+
+    *out = NULL;
+    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+    impl->IStorageLibraryChangeTracker_iface.lpVtbl = &tracker_vtbl;
+    impl->IStorageLibraryChangeTracker2_iface.lpVtbl = &tracker2_vtbl;
+    impl->ref = 1;
+    impl->state = &library_states[id];
+    *out = &impl->IStorageLibraryChangeTracker_iface;
+    return S_OK;
+}
+
 struct library
 {
     IStorageLibrary IStorageLibrary_iface;
@@ -289,6 +753,7 @@ struct library
 
     IObservableVector_StorageFolder *folders;
     IStorageFolder *save_folder;
+    KnownLibraryId id;
 };
 
 static HRESULT suggestions_run( struct storage_call *call, PROPVARIANT *result )
@@ -433,8 +898,12 @@ DEFINE_IINSPECTABLE( library2, IStorageLibrary2, struct library, IStorageLibrary
 
 static HRESULT WINAPI library2_get_ChangeTracker( IStorageLibrary2 *iface, IStorageLibraryChangeTracker **value )
 {
+    struct library *impl = impl_from_IStorageLibrary2( iface );
+    UINT32 length = 0;
+
     TRACE( "iface %p, value %p.\n", iface, value );
-    /* as on Windows for a program without a package; one in a package has a tracker there */
+    /* as on Windows only for a program in a package */
+    if (GetCurrentPackageFullName( &length, NULL ) != APPMODEL_ERROR_NO_PACKAGE) return tracker_create( impl->id, value );
     *value = NULL;
     return S_OK;
 }
@@ -485,6 +954,7 @@ static HRESULT library_run( struct storage_call *call, PROPVARIANT *result )
     impl->IStorageLibrary2_iface.lpVtbl = &library2_vtbl;
     impl->IStorageLibrary3_iface.lpVtbl = &library3_vtbl;
     impl->ref = 1;
+    impl->id = call->option;
     if (FAILED(hr = known_library_folder( call->option, &impl->save_folder )) || FAILED(hr = folders_create( impl->save_folder, &impl->folders )))
     {
         IStorageLibrary_Release( &impl->IStorageLibrary_iface );
@@ -502,7 +972,7 @@ static HRESULT get_library_async( KnownLibraryId id, IAsyncOperation_StorageLibr
     HRESULT hr;
 
     *operation = NULL;
-    if (id > KnownLibraryId_Documents) return E_INVALIDARG;
+    if ((UINT32)id > KnownLibraryId_Documents) return E_INVALIDARG; /* not measured */
     if (!(call = storage_call_create( library_run, NULL, NULL, NULL, id ))) return E_OUTOFMEMORY;
     hr = async_operation_storage_library_create( NULL, &call->IUnknown_iface, storage_call_async, operation );
     IUnknown_Release( &call->IUnknown_iface );

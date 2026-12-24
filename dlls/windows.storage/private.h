@@ -94,6 +94,8 @@ HRESULT async_operation_thumbnail_create( IUnknown *invoker, IUnknown *param, as
         IAsyncOperation_StorageItemThumbnail **out );
 HRESULT async_operation_storage_library_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
         IAsyncOperation_StorageLibrary **out );
+HRESULT async_operation_change_view_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
+        IAsyncOperation_IVectorView_StorageLibraryChange **out );
 HRESULT async_action_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback, IAsyncAction **out );
 
 /* thumbnail.c */
