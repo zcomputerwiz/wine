@@ -3376,6 +3376,7 @@ struct use_proxy_srv
     LONG hits;
     CRITICAL_SECTION cs;
     char last_line[256];
+    BOOL proxy_cookie; /* the last request had the cookie of the refused CONNECT */
 };
 
 static DWORD WINAPI use_proxy_srv_thread( LPVOID p )
@@ -3403,15 +3404,22 @@ static DWORD WINAPI use_proxy_srv_thread( LPVOID p )
             if (r <= 0) break;
             total += r;
             buf[total] = 0;
-            if (strstr( buf, "\r\n\r\n" ) || strstr( buf, "\n" )) break;
+            if (strstr( buf, "\r\n\r\n" )) break;
         }
+        srv->proxy_cookie = !!strstr( buf, "proxycookie=1" );
         eol = strpbrk( buf, "\r\n" );
         if (eol) *eol = 0;
         EnterCriticalSection( &srv->cs );
         lstrcpynA( srv->last_line, buf, sizeof(srv->last_line) );
         LeaveCriticalSection( &srv->cs );
         InterlockedIncrement( &srv->hits );
-        send( c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok", 59, 0 );
+        if (!strncmp( buf, "CONNECT ", 8 ))
+        {
+            static const char refused[] = "HTTP/1.1 302 Found\r\nLocation: https://elsewhere.invalid/from-the-proxy\r\n"
+                                          "Set-Cookie: proxycookie=1; Path=/\r\nContent-Length: 5\r\nConnection: close\r\n\r\nfound";
+            send( c, refused, sizeof(refused) - 1, 0 );
+        }
+        else send( c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok", 59, 0 );
         closesocket( c );
     }
     return 0;
@@ -3530,6 +3538,30 @@ static void test_use_proxy(void)
     sprintf( expected, "GET http://useproxy.invalid:%d/useproxy-on ", direct.port );
     ok( proxy.hits == 1 && direct.hits == 0, "UseProxy=TRUE: proxy=%ld direct=%ld.\n", proxy.hits, direct.hits );
     ok( !!strstr( line, expected ), "UseProxy=TRUE: expected %s, got %s.\n", expected, line );
+    IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
+    IHttpRequestMessage_Release( req );
+
+    /* The proxy refuses the tunnel for a secure request with a redirect and a cookie: neither counts for the origin. */
+    proxy.hits = 0;
+    req = make_get_req( L"https://refused.invalid/" );
+    hr = IHttpClient_SendRequestAsync( client, req, &op );
+    ok( hr == S_OK && wait_op( op, 10000 ) == Error, "refused CONNECT: the request should fail.\n" );
+    resp = NULL;
+    hr = IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op, &resp );
+    ok( FAILED(hr) && !resp, "refused CONNECT: hr %#lx, response %p.\n", hr, resp );
+    if (resp) IHttpResponseMessage_Release( resp );
+    EnterCriticalSection( &proxy.cs );
+    lstrcpynA( line, proxy.last_line, sizeof(line) );
+    LeaveCriticalSection( &proxy.cs );
+    ok( proxy.hits == 1 && !!strstr( line, "CONNECT refused.invalid:443 " ), "the proxy's redirect was followed: %ld hits, %s.\n",
+        proxy.hits, line );
+    IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
+    IHttpRequestMessage_Release( req );
+
+    req = make_get_req( L"http://refused.invalid/" );
+    hr = IHttpClient_SendRequestAsync( client, req, &op );
+    ok( hr == S_OK && wait_op( op, 10000 ) == Completed, "request after a refused CONNECT failed.\n" );
+    ok( proxy.hits == 2 && !proxy.proxy_cookie, "the proxy's cookie was stored: %ld hits.\n", proxy.hits );
     IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
     IHttpRequestMessage_Release( req );
     IHttpClient_Release( client );

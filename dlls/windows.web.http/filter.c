@@ -1261,7 +1261,7 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
         HSTRING hscheme = NULL, hhost = NULL, hpath = NULL, hquery = NULL;
         WCHAR *scheme = NULL, *host = NULL, *path = NULL, *query = NULL, *path_q = NULL;
         INT32 port = 0;
-        BOOL is_https, use_proxy, auto_decomp, allow_redir, use_cookies, saw_cookie = FALSE;
+        BOOL is_https, use_proxy, auto_decomp, allow_redir, use_cookies, saw_cookie = FALSE, proxy_refused = FALSE;
         DWORD access_type, req_flags, status = 0, sz, ver_sz, sec_flags = 0;
         WCHAR ver_buf[32], reason_buf[256];
         HINTERNET hses = NULL, hconn = NULL, hreq = NULL;
@@ -1536,13 +1536,16 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
         }
         IHttpResponseMessage_get_Headers( resp, &tmp_resp_hdrs );
         content_headers_create( &tmp_ct_hdrs );
-        if (FAILED(hr = parse_and_store_response_headers( hreq, scheme, host, path, use_cookies,
+        /* A proxy that refused the tunnel is not the origin: it sets no cookies for it and redirects nowhere. */
+        sz = sizeof(proxy_refused);
+        if (!WinHttpQueryOption( hreq, WINHTTP_OPTION_WINE_PROXY_REFUSED, &proxy_refused, &sz )) proxy_refused = FALSE;
+        if (FAILED(hr = parse_and_store_response_headers( hreq, scheme, host, path, use_cookies && !proxy_refused,
                                                           tmp_resp_hdrs, tmp_ct_hdrs, &location,
                                                           &has_cl, &content_len, &has_te )))
             goto hop_fail;
 
         /* Handle redirects manually so Authorization/Host/Cookie are never leaked to another origin/host. */
-        if (allow_redir && location && *location && redirect_count < MAX_REDIRECTS &&
+        if (allow_redir && !proxy_refused && location && *location && redirect_count < MAX_REDIRECTS &&
             (status == 301 || status == 302 || status == 303 || status == 307 || status == 308))
         {
             IUriRuntimeClass *next_uri = NULL;

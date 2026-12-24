@@ -1448,6 +1448,14 @@ static BOOL request_query_option( struct object_header *hdr, DWORD option, void 
         *buflen = sizeof(HINTERNET);
         return TRUE;
     }
+    case WINHTTP_OPTION_WINE_PROXY_REFUSED:
+    {
+        if (!validate_buffer( buffer, buflen, sizeof(BOOL) )) return FALSE;
+
+        *(BOOL *)buffer = request->proxy_refused;
+        *buflen = sizeof(BOOL);
+        return TRUE;
+    }
     case WINHTTP_OPTION_SECURITY_FLAGS:
     {
         DWORD flags;

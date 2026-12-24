@@ -1946,6 +1946,7 @@ static DWORD secure_proxy_connect( struct request *request )
      * is exposed to the caller via WinHttpReceiveResponse/WinHttpQueryHeaders,
      * without starting TLS or sending any origin request data in the clear. */
     request->proxy_connect_reply = TRUE;
+    request->proxy_refused = TRUE;
     request->content_length = 0;
     request->content_read = 0;
     return ERROR_SUCCESS;
@@ -2675,6 +2676,7 @@ static DWORD send_request( struct request *request, const WCHAR *headers, DWORD 
 
     request->reply_len = 0;
     request->proxy_connect_reply = FALSE;
+    request->proxy_refused = FALSE;
     request->state = REQUEST_STATE_NONE;
 
     if (request->flags & REQUEST_FLAG_WEBSOCKET_UPGRADE
@@ -3543,6 +3545,25 @@ static DWORD receive_response( struct request *request )
     size = sizeof(DWORD);
     query = WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER;
     if ((ret = query_headers( request, query, NULL, &status, &size, NULL ))) goto done;
+
+    if (request->proxy_refused)
+    {
+        /* The proxy speaks here, over a connection that is not protected, and not the origin: no body as measured on Windows 11 (26300),
+         * and neither its cookies nor its redirects count for the origin. Only the proxy's own credentials may be sent. */
+        reset_data_stream( request );
+        request->content_length = request->content_read = 0;
+        if (status >= 300 && status < 400) /* measured for 302 */
+        {
+            ret = ERROR_WINHTTP_INVALID_SERVER_RESPONSE;
+            request->state = REQUEST_STATE_NONE;
+            goto done;
+        }
+        if (status != HTTP_STATUS_PROXY_AUTH_REQ || (request->hdr.disable_flags & WINHTTP_DISABLE_AUTHENTICATION) ||
+            handle_authorization( request, status )) goto done;
+
+        request->state = REQUEST_STATE_RECURSIVE_REQUEST;
+        return async ? queue_receive_response( request ) : receive_response( request );
+    }
 
     if ((ret = set_content_length( request, status )))
     {

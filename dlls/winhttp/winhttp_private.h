@@ -249,6 +249,7 @@ struct request
     WCHAR *proxy_server;
     INTERNET_PORT proxy_port;
     BOOL proxy_connect_reply;
+    BOOL proxy_refused; /* the answer is the proxy's, not the origin's */
     WCHAR *verb;
     WCHAR *path;
     WCHAR *version;

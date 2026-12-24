@@ -39,4 +39,8 @@ struct wine_winhttp_pre_send_check
     void *ctx;
 };
 
+/* Private request option, query only: a BOOL that tells whether the answer came from a proxy that refused the CONNECT
+ * for a secure request. Such an answer is not the origin's: its cookies and redirects must not be used. */
+#define WINHTTP_OPTION_WINE_PROXY_REFUSED 0x7f000002
+
 #endif /* __WINE_WINE_WINHTTP_PRIV_H */

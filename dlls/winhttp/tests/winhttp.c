@@ -7012,6 +7012,14 @@ static DWORD WINAPI proxy_test_server_thread( LPVOID param )
                             "Content-Length: 3\r\nConnection: close\r\n\r\nbad";
                         send( c, resp502, sizeof(resp502) - 1, 0 );
                     }
+                    else if (srv->connect_status == 302)
+                    {
+                        static const char resp302[] =
+                            "HTTP/1.1 302 Found\r\nLocation: http://elsewhere.invalid/from-the-proxy\r\n"
+                            "Set-Cookie: proxycookie=1; Path=/\r\n"
+                            "Content-Length: 5\r\nConnection: close\r\n\r\nfound";
+                        send( c, resp302, sizeof(resp302) - 1, 0 );
+                    }
                     break;
                 }
                 if (srv->keep_alive)
@@ -7442,6 +7450,45 @@ static void test_proxy_routing(void)
         WinHttpCloseHandle( con );
         WinHttpCloseHandle( ses );
         p1.connect_status = 0;
+    }
+
+    /* 10b. CONNECT answered with a redirect and a cookie: an error, and the cookie is not the origin's (Windows 11 (26300)). */
+    {
+        HINTERNET ses, con, req;
+        char raw[1024], body[64];
+        DWORD rbytes = 0;
+        BOOL ret;
+
+        p1.connect_status = 302;
+        proxy_test_server_reset( &p1 );
+        ses = WinHttpOpen( L"winetest-302", WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, NULL, 0 );
+        con = WinHttpConnect( ses, L"secret302.invalid", 443, 0 );
+        req = WinHttpOpenRequest( con, L"GET", L"/", NULL, WINHTTP_NO_REFERER,
+                                  WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE );
+        ret = WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 );
+        ok( ret, "CONNECT 302 SendRequest failed (%lu)\n", GetLastError() );
+        ret = WinHttpReceiveResponse( req, NULL );
+        ok( !ret && GetLastError() == ERROR_WINHTTP_INVALID_SERVER_RESPONSE,
+            "CONNECT 302 ReceiveResponse: ret %d, err %lu\n", ret, GetLastError() );
+        ret = WinHttpReadData( req, body, sizeof(body), &rbytes );
+        ok( !ret && GetLastError() == ERROR_WINHTTP_INCORRECT_HANDLE_STATE,
+            "CONNECT 302 body: ret %d, err %lu, %lu bytes\n", ret, GetLastError(), rbytes );
+        proxy_test_server_get_raw( &p1, raw, sizeof(raw) );
+        ok( p1.hits == 1 && !strstr( raw, "from-the-proxy" ), "the proxy's redirect was followed: %ld hits, %s\n", p1.hits, raw );
+        WinHttpCloseHandle( req );
+        WinHttpCloseHandle( con );
+
+        p1.connect_status = 0;
+        proxy_test_server_reset( &p1 );
+        con = WinHttpConnect( ses, L"secret302.invalid", 80, 0 );
+        req = WinHttpOpenRequest( con, L"GET", L"/cookie", NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0 );
+        ret = WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 ) && WinHttpReceiveResponse( req, NULL );
+        ok( ret, "request after CONNECT 302 failed (%lu)\n", GetLastError() );
+        proxy_test_server_get_raw( &p1, raw, sizeof(raw) );
+        ok( !!strstr( raw, "/cookie" ) && !strstr( raw, "proxycookie" ), "the proxy's cookie was stored: %s\n", raw );
+        WinHttpCloseHandle( req );
+        WinHttpCloseHandle( con );
+        WinHttpCloseHandle( ses );
     }
 
     /* 11. Plain HTTP to two destinations over one kept proxy connection. */
