@@ -263,8 +263,9 @@ BOOL adjust_window_rect( RECT *rect, DWORD style, BOOL menu, DWORD ex_style, UIN
     else if ((ex_style & WS_EX_DLGMODALFRAME) || (style & (WS_THICKFRAME|WS_DLGFRAME)))
         adjust = 2; /* outer */
 
-    if (style & WS_THICKFRAME)
-        adjust += ncm.iBorderWidth + ncm.iPaddedBorderWidth; /* The resize border */
+    /* The resize border; Windows 10 and 11 give it to every window with a caption */
+    if ((style & WS_THICKFRAME) || ((style & WS_CAPTION) == WS_CAPTION && has_wide_captions()))
+        adjust += ncm.iBorderWidth + ncm.iPaddedBorderWidth;
 
     if ((style & (WS_BORDER|WS_DLGFRAME)) || (ex_style & WS_EX_DLGMODALFRAME))
         adjust++; /* The other border */
@@ -1053,6 +1054,14 @@ static LRESULT handle_sys_command( HWND hwnd, WPARAM wparam, LPARAM lparam )
     return 0;
 }
 
+/* The width of a sizing frame or a dialog frame, without the caption */
+static int get_frame_width( DWORD style, BOOL thick )
+{
+    if (thick || ((style & WS_CAPTION) == WS_CAPTION && has_wide_captions()))
+        return get_system_metrics( SM_CXFRAME ) + get_system_metrics( SM_CXPADDEDBORDER );
+    return get_system_metrics( SM_CXDLGFRAME );
+}
+
 /* Get the 'inside' rectangle of a window, i.e. the whole window rectangle
  * but without the borders (if any). */
 static void get_inside_rect( HWND hwnd, enum coords_relative relative, RECT *rect,
@@ -1063,11 +1072,11 @@ static void get_inside_rect( HWND hwnd, enum coords_relative relative, RECT *rec
     /* Remove frame from rectangle */
     if (has_thick_frame( style, ex_style ))
     {
-        InflateRect( rect, -get_system_metrics( SM_CXFRAME ), -get_system_metrics( SM_CYFRAME ));
+        InflateRect( rect, -get_frame_width( style, TRUE ), -get_frame_width( style, TRUE ));
     }
     else if (has_dialog_frame( style, ex_style ))
     {
-        InflateRect( rect, -get_system_metrics( SM_CXDLGFRAME ), -get_system_metrics( SM_CYDLGFRAME ));
+        InflateRect( rect, -get_frame_width( style, FALSE ), -get_frame_width( style, FALSE ));
     }
     else if (has_thin_frame( style ))
     {
@@ -1107,8 +1116,8 @@ static void draw_nc_frame( HDC  hdc, RECT  *rect, BOOL  active, DWORD style, DWO
 
     if (style & WS_THICKFRAME)
     {
-        width  = get_system_metrics( SM_CXFRAME ) - get_system_metrics( SM_CXDLGFRAME );
-        height = get_system_metrics( SM_CYFRAME ) - get_system_metrics( SM_CYDLGFRAME );
+        width  = get_frame_width( style, TRUE ) - get_system_metrics( SM_CXDLGFRAME );
+        height = get_frame_width( style, TRUE ) - get_system_metrics( SM_CYDLGFRAME );
 
         NtGdiSelectBrush( hdc, get_sys_color_brush( active ? COLOR_ACTIVEBORDER :
                                                     COLOR_INACTIVEBORDER ));
@@ -1477,6 +1486,7 @@ BOOL draw_frame_menu( HDC dc, RECT *r, UINT flags )
 static BOOL draw_themed_nc_frame( HWND hwnd, HDC hdc, const RECT *rect, DWORD style, DWORD ex_style,
                                   UINT flags );
 static BOOL get_dwm_frame_effects(void);
+static int get_dwm_frame_style(void);
 
 /* draw a caption button through the visual style, if there is one */
 static BOOL draw_themed_nc_button( HWND hwnd, HDC hdc, UINT button, BOOL down, BOOL grayed )
@@ -1490,7 +1500,7 @@ static BOOL draw_themed_nc_button( HWND hwnd, HDC hdc, UINT button, BOOL down, B
     release_win_ptr( win );
     if (down) flags |= NCFRAME_DOWN;
     if (grayed) flags |= NCFRAME_GRAYED;
-    if (get_dwm_frame_effects()) flags |= NCFRAME_DWM_FRAME_EFFECTS;
+    if (get_dwm_frame_effects()) flags |= NCFRAME_DWM_FRAME_EFFECTS | NCFRAME_DWM_STYLE( get_dwm_frame_style() );
     get_window_rect_rel( hwnd, COORDS_WINDOW, &rect, get_thread_dpi() );
     return draw_themed_nc_frame( hwnd, hdc, &rect, get_window_long( hwnd, GWL_STYLE ),
                                  get_window_long( hwnd, GWL_EXSTYLE ), flags );
@@ -1818,15 +1828,13 @@ static void nc_paint( HWND hwnd, HRGN clip )
     NtGdiSelectPen( hdc, get_sys_color_pen( COLOR_WINDOWFRAME ));
 
     nc_flags = active ? NCFRAME_ACTIVE : 0;
-    if (get_dwm_frame_effects()) nc_flags |= NCFRAME_DWM_FRAME_EFFECTS;
+    if (get_dwm_frame_effects()) nc_flags |= NCFRAME_DWM_FRAME_EFFECTS | NCFRAME_DWM_STYLE( get_dwm_frame_style() );
 
     if ((style & WS_CAPTION) == WS_CAPTION && draw_themed_nc_frame( hwnd, hdc, &rect, style, ex_style, nc_flags ))
     {
         /* the visual style drew the frame and the caption; only advance the rectangle */
-        if (style & WS_THICKFRAME)
-            InflateRect( &rect, -get_system_metrics( SM_CXFRAME ), -get_system_metrics( SM_CYFRAME ));
-        else
-            InflateRect( &rect, -get_system_metrics( SM_CXDLGFRAME ), -get_system_metrics( SM_CYDLGFRAME ));
+        InflateRect( &rect, -get_frame_width( style, !!(style & WS_THICKFRAME) ),
+                     -get_frame_width( style, !!(style & WS_THICKFRAME) ));
         rect.top += get_system_metrics( (ex_style & WS_EX_TOOLWINDOW) ? SM_CYSMCAPTION : SM_CYCAPTION );
     }
     else
@@ -2009,10 +2017,10 @@ static BOOL get_dwm_frame_effects(void)
             NtClose( hkey );
         }
     }
-    return dwm_frame_effects != 0;
+    return dwm_frame_effects != 0 && get_dwm_frame_style() != 3;
 }
 
-/* DwmFrameStyle: 0 modern, 1 Vista/7 Aero, 2 Windows 8 flat8. */
+/* DwmFrameStyle: 0 modern, 1 Vista/7 Aero, 2 Windows 8 flat8, 3 the theme's own frames (as with DwmFrameEffects off). */
 static int dwm_aero_frames = -1;
 
 static int get_dwm_frame_style(void)
@@ -2026,11 +2034,30 @@ static int get_dwm_frame_style(void)
             char buf[offsetof(KEY_VALUE_PARTIAL_INFORMATION, Data[sizeof(DWORD)])];
             KEY_VALUE_PARTIAL_INFORMATION *info = (void *)buf;
             if (query_reg_ascii_value( hkey, "DwmFrameStyle", info, sizeof(buf) ) && info->Type == REG_DWORD)
-                dwm_aero_frames = *(const DWORD *)info->Data <= 2 ? *(const DWORD *)info->Data : 0;
+                dwm_aero_frames = *(const DWORD *)info->Data <= 3 ? *(const DWORD *)info->Data : 0;
             NtClose( hkey );
         }
     }
     return dwm_aero_frames;
+}
+
+/* the Windows 10/11 frame: win32u uses the sizes measured there (docs/VISUAL_AUDIT_2026-12-22.md, rows 2 and 31) */
+BOOL has_modern_frames(void)
+{
+    return get_dwm_frame_effects() && !get_dwm_frame_style();
+}
+
+/* Windows 10 and 11 tell a program for a Windows before Vista (its subsystem version) of no padding: it is part of the
+ * sizing frame, and a caption alone does not give a window a sizing frame's width, as measured */
+BOOL is_pre_vista_program(void)
+{
+    return NtCurrentTeb()->Peb->ImageSubSystemMajorVersion < 6;
+}
+
+/* every window with a caption has a frame as wide as a sizing frame */
+BOOL has_wide_captions(void)
+{
+    return has_modern_frames() && !is_pre_vista_program();
 }
 
 static BOOL has_glass_frame( HWND hwnd )
@@ -2052,10 +2079,11 @@ static LRESULT handle_modern_nc_hit_test( HWND hwnd, POINT pt, const struct wind
     BOOL tool = !!(ex_style & WS_EX_TOOLWINDOW);
     BOOL max = !!(style & WS_MAXIMIZE);
     BOOL rtl = !!(ex_style & WS_EX_LAYOUTRTL);
-    int bh = max ? 0 : get_system_metrics( (style & WS_THICKFRAME) ? SM_CYFRAME : SM_CYDLGFRAME );
-    int bw = max ? 0 : get_system_metrics( (style & WS_THICKFRAME) ? SM_CXFRAME : SM_CXDLGFRAME );
+    int frame = get_frame_width( style, !!(style & WS_THICKFRAME) );
+    int bh = max ? 0 : frame;
+    int bw = max ? 0 : frame;
     int cap_h = get_system_metrics( tool ? SM_CYSMCAPTION : SM_CYCAPTION );
-    int top_h = bh + cap_h;
+    int top_h = frame + cap_h;   /* also maximized: the frame is there, outside the monitor */
     int btn_w = get_system_metrics( SM_CXSIZE );
     static const WCHAR wine_nc_buttonsW[] =
         {'_','_','w','i','n','e','_','n','c','_','b','u','t','t','o','n','s',0};
@@ -2069,9 +2097,9 @@ static LRESULT handle_modern_nc_hit_test( HWND hwnd, POINT pt, const struct wind
     {
         int close_w = NCFRAME_BUTTONS_CLOSE_W( placed ), btn_w2 = NCFRAME_BUTTONS_BTN_W( placed );
         int right = w - NCFRAME_BUTTONS_RIGHT( placed ), top = NCFRAME_BUTTONS_TOP( placed );
-        int bx = rtl ? w - 1 - x : x;
+        int bx = rtl ? w - 1 - x : x, height = NCFRAME_BUTTONS_HEIGHT( placed );
 
-        if (y >= top && y < top + NCFRAME_BUTTONS_HEIGHT( placed ) && bx < right)
+        if (y >= top && y < (height == 63 ? top_h : top + height) && bx < right)
         {
             if (bx >= right - close_w) return HTCLOSE;
             if (!tool && (style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX)))
@@ -2149,12 +2177,12 @@ static LRESULT handle_modern_nc_hit_test( HWND hwnd, POINT pt, const struct wind
             int isz = get_system_metrics( SM_CXSMICON );
             if (rtl)
             {
-                int icon_x = max ? w - 8 - isz : (bw > 0 ? w - bw - 6 - isz : w - 8 - isz);
+                int icon_x = w - frame - 6 - isz;
                 if (x >= icon_x && x < icon_x + isz) return HTSYSMENU;
             }
             else
             {
-                int icon_x = max ? 8 : (bw > 0 ? bw + 6 : 8);
+                int icon_x = frame + 6;
                 if (x >= icon_x && x < icon_x + isz) return HTSYSMENU;
             }
         }
@@ -2228,7 +2256,7 @@ LRESULT handle_nc_hit_test( HWND hwnd, POINT pt )
     /* Check borders */
     if (has_thick_frame( style, ex_style ))
     {
-        InflateRect( &rects.window, -get_system_metrics( SM_CXFRAME ), -get_system_metrics( SM_CYFRAME ));
+        InflateRect( &rects.window, -get_frame_width( style, TRUE ), -get_frame_width( style, TRUE ));
         if (!PtInRect( &rects.window, pt ))
         {
             /* Check top sizing border */
@@ -2264,8 +2292,7 @@ LRESULT handle_nc_hit_test( HWND hwnd, POINT pt )
     else  /* No thick frame */
     {
         if (has_dialog_frame( style, ex_style ))
-            InflateRect( &rects.window, -get_system_metrics( SM_CXDLGFRAME ),
-                         -get_system_metrics( SM_CYDLGFRAME ));
+            InflateRect( &rects.window, -get_frame_width( style, FALSE ), -get_frame_width( style, FALSE ));
         else if (has_thin_frame( style ))
             InflateRect(&rects.window, -get_system_metrics( SM_CXBORDER ),
                         -get_system_metrics( SM_CYBORDER ));
@@ -3323,7 +3350,7 @@ LRESULT default_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, 
         dwm_frame_effects = dwm_aero_frames = -1;
         if (msg == WM_SETTINGCHANGE) invalidate_font_smoothing( wparam );
         /* the frame follows the new style (uxtheme switches a glass frame between Aero and Windows 10/11) */
-        if (msg == WM_THEMECHANGED && get_dwm_frame_effects())
+        if (msg == WM_THEMECHANGED && (get_dwm_frame_effects() || has_glass_frame( hwnd )))
             NtUserRedrawWindow( hwnd, NULL, 0, RDW_FRAME | RDW_INVALIDATE );
         break;
     }

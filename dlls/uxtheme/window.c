@@ -20,8 +20,11 @@
 
 #include <stdarg.h>
 
+#include "ntstatus.h"
+#define WIN32_NO_STATUS
 #include "windef.h"
 #include "winbase.h"
+#include "winternl.h"
 #include "wingdi.h"
 #include "winuser.h"
 #include "winreg.h"
@@ -252,6 +255,10 @@ static HICON nc_get_icon(HWND hwnd)
 #define DWMWA_COLOR_NONE 0xFFFFFFFE
 #endif
 
+static DWORD get_dwm_frame_style(void);
+static BOOL get_dwm_frame_effects(void);
+static COLORREF get_dwm_accent_color(void);
+
 static int dwm_frame_effects = -1, dwm_aero_frames = -1;
 static COLORREF dwm_accent_color = CLR_INVALID;
 static BOOL dwm_accent_color_cached = FALSE;
@@ -264,40 +271,48 @@ void uxtheme_reset_dwm_settings(void)
     theme_generation++;
 }
 
-/* DwmFrameStyle: 0 modern, 1 Vista/7 Aero, 2 Windows 8 flat opaque accent. */
+/* The same without a message: win32u and uxtheme disagree while a paint runs, until both have heard of the new theme.
+ * Only another value is another generation: each one refreshes the frames, and that paints again. */
+static void reread_dwm_settings(void)
+{
+    int effects = dwm_frame_effects, style = dwm_aero_frames;
+    BOOL cached = dwm_accent_color_cached;
+    COLORREF accent = dwm_accent_color;
+
+    dwm_frame_effects = dwm_aero_frames = -1;
+    dwm_accent_color_cached = FALSE;
+    get_dwm_frame_effects();
+    if (get_dwm_frame_style() != style || dwm_frame_effects != effects || (cached && get_dwm_accent_color() != accent))
+        theme_generation++;
+}
+
+/* DwmFrameStyle: 0 modern, 1 Vista/7 Aero, 2 Windows 8 flat opaque accent, 3 the theme's own frames. */
 static DWORD get_dwm_frame_style(void)
 {
     if (dwm_aero_frames == -1)
     {
         DWORD val = 0, size = sizeof(val);
         if (!RegGetValueW(HKEY_CURRENT_USER, L"Software\\WineExplorer\\Shell", L"DwmFrameStyle",
-                          RRF_RT_REG_DWORD, NULL, &val, &size) && val <= 2)
+                          RRF_RT_REG_DWORD, NULL, &val, &size) && val <= 3)
             dwm_aero_frames = val;
         else dwm_aero_frames = 0;
     }
     return dwm_aero_frames;
 }
 
-/* Every captioned top-level window has an Aero glass frame, as with Vista/7's DWM: ask dwmapi once (it makes the
- * frame glass only with DwmAlpha and DwmFrameEffects on) */
+static void refresh_glass_frame(HWND hwnd);
+
+/* Every captioned top-level window has a composed frame, as with Windows' DWM: ask dwmapi once (it makes the
+ * frame glass only with DwmAlpha and DwmFrameEffects on). An Aero frame is glass; a Windows 10/11 one has the invisible
+ * resize bands, the shadow and the corners, and its caption is opaque unless the application asks for more. */
 static void aero_glass(HWND hwnd, DWORD style)
 {
-    static HRESULT (WINAPI *extend)(HWND, const MARGINS *);
-    static BOOL loaded;
-    static const MARGINS none;
-
     if ((style & WS_CHILD) || (style & WS_CAPTION) != WS_CAPTION || GetPropW(hwnd, L"__wine_dwm_frame") ||
         GetPropW(hwnd, L"__wine_aero_asked"))
         return;
-    if (!loaded)
-    {
-        HMODULE dwmapi = LoadLibraryW(L"dwmapi.dll");   /* kept loaded: the pointer is cached */
-        if (dwmapi) extend = (void *)GetProcAddress(dwmapi, "DwmExtendFrameIntoClientArea");
-        loaded = TRUE;
-    }
-    /* marked after the call: dwmapi drops the mark when the application extends the frame itself */
-    if (extend) extend(hwnd, &none);
+    /* dwmapi drops the mark when the application extends the frame itself */
     SetPropW(hwnd, L"__wine_aero_asked", (HANDLE)1);
+    refresh_glass_frame(hwnd);
 }
 
 static BOOL get_dwm_frame_effects(void)
@@ -314,7 +329,7 @@ static BOOL get_dwm_frame_effects(void)
             RegCloseKey(hkey);
         }
     }
-    return dwm_frame_effects != 0;
+    return dwm_frame_effects != 0 && get_dwm_frame_style() != 3;
 }
 
 static COLORREF get_dwm_accent_color(void)
@@ -545,6 +560,24 @@ static void nc_update_modern_region(HWND hwnd, int width, int height)
     DeleteObject(current);
 }
 
+/* rect in color over what is there, alpha of 255 */
+static void blend_rect(HDC hdc, const RECT *rect, COLORREF color, BYTE alpha)
+{
+    BLENDFUNCTION blend = { AC_SRC_OVER, 0, alpha, 0 };
+    HDC dc = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, 1, 1), old;
+
+    if (dc && bmp)
+    {
+        old = SelectObject(dc, bmp);
+        SetPixelV(dc, 0, 0, color);
+        GdiAlphaBlend(hdc, rect->left, rect->top, rect->right - rect->left, rect->bottom - rect->top, dc, 0, 0, 1, 1, blend);
+        SelectObject(dc, old);
+    }
+    if (bmp) DeleteObject(bmp);
+    if (dc) DeleteDC(dc);
+}
+
 /* glass: the caption and borders keep the backdrop (no background fill) unless the app or the accent colors them;
  * pressed: the button drawn pressed in a full repaint, for glass frames that cannot repaint a single button */
 static BOOL paint_modern_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex_style, UINT flags,
@@ -557,7 +590,7 @@ static BOOL paint_modern_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex
     BOOL rtl = !!(ex_style & WS_EX_LAYOUTRTL);
     int w = rect.right - rect.left, h = rect.bottom - rect.top;
     UINT dpi;
-    int bw, bh, cap_h, top_h, btn_w, btn_off;
+    int frame, bw, bh, cap_h, top, top_h, btn_w, btn_off;
     int nbtn = 0, i;
     struct nc_button btn[3];
     BOOL dark_mode = FALSE;
@@ -566,7 +599,7 @@ static BOOL paint_modern_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex
     COLORREF text_attr = DWMWA_COLOR_DEFAULT;
     COLORREF border_attr = DWMWA_COLOR_DEFAULT;
     COLORREF caption_bg, text_color, border_color, button_bg;
-    BOOL clear_caption = FALSE;
+    BOOL clear_caption = FALSE, clear = FALSE, clear_border = FALSE;
     RECT rc_win, rc_client;
 
     if ((style & WS_CAPTION) != WS_CAPTION) return FALSE;
@@ -583,13 +616,34 @@ static BOOL paint_modern_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex
     dpi = GetDpiForWindow(hwnd);
     if (!dpi) dpi = 96;
 
-    bw = max ? 0 : GetSystemMetricsForDpi((style & WS_THICKFRAME) ? SM_CXFRAME : SM_CXDLGFRAME, dpi);
-    bh = max ? 0 : GetSystemMetricsForDpi((style & WS_THICKFRAME) ? SM_CYFRAME : SM_CYDLGFRAME, dpi);
+    /* as wide as a sizing frame for every captioned window (win32u's adjust_window_rect); maximized it is outside the
+     * monitor, and the caption begins below it */
+    frame = GetSystemMetricsForDpi(SM_CXFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+    /* but not a window without a sizing frame in a program for a Windows before Vista (win32u's has_wide_captions) */
+    if (!(style & WS_THICKFRAME) && NtCurrentTeb()->Peb->ImageSubSystemMajorVersion < 6)
+        frame = GetSystemMetricsForDpi(SM_CXDLGFRAME, dpi);
+    bw = bh = max ? 0 : frame;
+    top = max ? frame : 0;
     cap_h = GetSystemMetricsForDpi(tool ? SM_CYSMCAPTION : SM_CYCAPTION, dpi);
-    top_h = bh + cap_h;
-    btn_w = GetSystemMetricsForDpi(SM_CXSIZE, dpi);
+    top_h = frame + cap_h;
     /* Glass frames keep the outer bands as an invisible resize area; the visible frame and its buttons are inset. */
-    btn_off = (glass && !max) ? bw : 0;
+    btn_off = (glass || max) ? min(frame, 63) : 0;
+    /* within what __wine_nc_buttons holds, so painting and hit testing agree; 46x30 at 96 dpi on Windows 10 and 11.
+     * A height of 63 is down to the end of the caption. */
+    btn_w = min(MulDiv(46, dpi, 96), 127);
+    top = min(top, 31);
+    if (style & WS_SYSMENU)
+        SetPropW(hwnd, L"__wine_nc_buttons",
+                 ULongToHandle(NCFRAME_BUTTONS(btn_w, btn_w, btn_off, max ? top : 1, min(top_h - (max ? top : 1), 63))));
+    if (glass)
+    {
+        /* the backdrop shows through the caption when the application extended the frame or chose a material */
+        clear = !GetPropW(hwnd, L"__wine_aero_asked") ||
+                (SUCCEEDED(query_dwm_window_attribute(hwnd, 38 /* DWMWA_SYSTEMBACKDROP_TYPE */, &attr_val, sizeof(attr_val))) &&
+                 attr_val >= 2 && attr_val <= 4) ||
+                (SUCCEEDED(query_dwm_window_attribute(hwnd, 1029 /* DWMWA_MICA_EFFECT */, &attr_val, sizeof(attr_val))) && attr_val);
+        attr_val = 0;
+    }
 
     if (!target)
         nc_update_modern_region(hwnd, w, h);
@@ -619,12 +673,12 @@ static BOOL paint_modern_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex
         else if (dark_mode)
         {
             caption_bg = RGB(32, 32, 32);   /* Windows 11 dark: #202020 active (Mica aside) and inactive */
-            clear_caption = glass;
+            clear_caption = clear;
         }
         else
         {
             caption_bg = RGB(243, 243, 243);   /* Windows 11 light: inactive #F3F3F3 measured; active is Mica over it */
-            clear_caption = glass;
+            clear_caption = clear;
         }
     }
     button_bg = clear_caption ? CLR_INVALID : caption_bg;
@@ -657,6 +711,12 @@ static BOOL paint_modern_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex
         COLORREF accent = get_dwm_accent_color();
         if (accent != CLR_INVALID && active)
             border_color = accent;
+        else if (glass)
+        {
+            /* measured on Windows 11, light and dark, active and inactive: #757575 at 40 % over the shadow */
+            border_color = RGB(0x75, 0x75, 0x75);
+            clear_border = TRUE;
+        }
         else if (dark_mode)
             border_color = active ? RGB(80, 80, 80) : RGB(60, 60, 60);
         else
@@ -669,32 +729,43 @@ static BOOL paint_modern_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex
         if (rtl)
         {
             btn[nbtn].which = NCFRAME_BTN_CLOSE;
-            SetRect(&btn[nbtn].rect, btn_off, 0, btn_off + btn_w, top_h);
+            SetRect(&btn[nbtn].rect, btn_off, top, btn_off + btn_w, top_h);
             nbtn++;
             if (!tool && (style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX)))
             {
                 btn[nbtn].which = NCFRAME_BTN_MAX;
-                SetRect(&btn[nbtn].rect, btn_off + btn_w, 0, btn_off + 2 * btn_w, top_h);
+                SetRect(&btn[nbtn].rect, btn_off + btn_w, top, btn_off + 2 * btn_w, top_h);
                 nbtn++;
                 btn[nbtn].which = NCFRAME_BTN_MIN;
-                SetRect(&btn[nbtn].rect, btn_off + 2 * btn_w, 0, btn_off + 3 * btn_w, top_h);
+                SetRect(&btn[nbtn].rect, btn_off + 2 * btn_w, top, btn_off + 3 * btn_w, top_h);
                 nbtn++;
             }
         }
         else
         {
             btn[nbtn].which = NCFRAME_BTN_CLOSE;
-            SetRect(&btn[nbtn].rect, w - btn_off - btn_w, 0, w - btn_off, top_h);
+            SetRect(&btn[nbtn].rect, w - btn_off - btn_w, top, w - btn_off, top_h);
             nbtn++;
             if (!tool && (style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX)))
             {
                 btn[nbtn].which = NCFRAME_BTN_MAX;
-                SetRect(&btn[nbtn].rect, w - btn_off - 2 * btn_w, 0, w - btn_off - btn_w, top_h);
+                SetRect(&btn[nbtn].rect, w - btn_off - 2 * btn_w, top, w - btn_off - btn_w, top_h);
                 nbtn++;
                 btn[nbtn].which = NCFRAME_BTN_MIN;
-                SetRect(&btn[nbtn].rect, w - btn_off - 3 * btn_w, 0, w - btn_off - 2 * btn_w, top_h);
+                SetRect(&btn[nbtn].rect, w - btn_off - 3 * btn_w, top, w - btn_off - 2 * btn_w, top_h);
                 nbtn++;
             }
+        }
+    }
+
+    /* the 1px frame runs above the buttons, and beside the last one where nothing else is (visual audit, row 27) */
+    if (!max && border_attr != DWMWA_COLOR_NONE)
+    {
+        for (i = 0; i < nbtn; i++)
+        {
+            btn[i].rect.top = 1;
+            btn[i].rect.left = max(btn[i].rect.left, 1);
+            btn[i].rect.right = min(btn[i].rect.right, w - 1);
         }
     }
 
@@ -720,13 +791,15 @@ static BOOL paint_modern_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex
     if (!clear_caption)
     {
         RECT r_cap = {0, 0, w, top_h};
+        /* within the border, which may be translucent; without one the caption begins at the edge, as on Windows 11 */
+        if (glass && !max) SetRect(&r_cap, bw, border_attr != DWMWA_COLOR_NONE, w - bw, top_h);
         HBRUSH br_cap = CreateSolidBrush(caption_bg);
         FillRect(hdc, &r_cap, br_cap);
         DeleteObject(br_cap);
     }
 
     /* 2. Side and bottom borders (restored only) */
-    if (!max && !clear_caption && (bw > 0 || bh > 0))
+    if (!max && !glass && !clear_caption && (bw > 0 || bh > 0))
     {
         COLORREF frame_bg = dark_mode ? RGB(32, 32, 32) : RGB(243, 243, 243);
         HBRUSH br_frame = CreateSolidBrush(frame_bg);
@@ -753,14 +826,16 @@ static BOOL paint_modern_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex
         RECT r_edge;
         if (glass)
         {
-            SetRect(&r_edge, bw - 1, 0, w - bw + 1, 1);
-            FillRect(hdc, &r_edge, br_border);
-            SetRect(&r_edge, bw - 1, 0, bw, h - bh + 1);
-            FillRect(hdc, &r_edge, br_border);
-            SetRect(&r_edge, w - bw, 0, w - bw + 1, h - bh + 1);
-            FillRect(hdc, &r_edge, br_border);
-            SetRect(&r_edge, bw - 1, h - bh, w - bw + 1, h - bh + 1);
-            FillRect(hdc, &r_edge, br_border);
+            RECT edges[4];
+            SetRect(&edges[0], bw - 1, 0, w - bw + 1, 1);
+            SetRect(&edges[1], bw - 1, 1, bw, h - bh);
+            SetRect(&edges[2], w - bw, 1, w - bw + 1, h - bh);
+            SetRect(&edges[3], bw - 1, h - bh, w - bw + 1, h - bh + 1);
+            for (i = 0; i < 4; i++)
+            {
+                if (clear_border) blend_rect(hdc, &edges[i], border_color, 102);
+                else FillRect(hdc, &edges[i], br_border);
+            }
         }
         else
         {
@@ -778,20 +853,20 @@ static BOOL paint_modern_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex
 
     /* 4. Icon and window title */
     {
-        int text_left = bw + 6;
-        int text_right = w - bw;
+        int text_left = frame + 6;
+        int text_right = w - frame;
 
         if (rtl)
         {
-            text_left = nbtn ? btn[nbtn - 1].rect.right + 6 : bw + 6;
-            text_right = w - bw - 6;
+            text_left = nbtn ? btn[nbtn - 1].rect.right + 6 : frame + 6;
+            text_right = w - frame - 6;
             if ((style & WS_SYSMENU) && !tool)
             {
                 HICON icon = nc_get_icon(hwnd);
                 int isz = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
                 if (icon)
                 {
-                    DrawIconEx(hdc, text_right - isz, (top_h - isz) / 2, icon, isz, isz, 0, NULL, DI_NORMAL);
+                    DrawIconEx(hdc, text_right - isz, (top + top_h - isz) / 2, icon, isz, isz, 0, NULL, DI_NORMAL);
                     text_right -= isz + 4;
                 }
             }
@@ -804,7 +879,7 @@ static BOOL paint_modern_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex
                 int isz = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
                 if (icon)
                 {
-                    DrawIconEx(hdc, text_left, (top_h - isz) / 2, icon, isz, isz, 0, NULL, DI_NORMAL);
+                    DrawIconEx(hdc, text_left, (top + top_h - isz) / 2, icon, isz, isz, 0, NULL, DI_NORMAL);
                     text_left += isz + 6;
                 }
             }
@@ -816,13 +891,13 @@ static BOOL paint_modern_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex
         {
             NONCLIENTMETRICSW ncm = {.cbSize = sizeof(ncm)};
             WCHAR text[256];
-            if (GetWindowTextW(hwnd, text, ARRAY_SIZE(text)) &&
+            if (InternalGetWindowText(hwnd, text, ARRAY_SIZE(text)) &&
                 SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0))
             {
                 HFONT font = CreateFontIndirectW(tool ? &ncm.lfSmCaptionFont : &ncm.lfCaptionFont);
                 HFONT old_font = SelectObject(hdc, font);
                 RECT r_text;
-                SetRect(&r_text, text_left, 0, text_right, top_h);
+                SetRect(&r_text, text_left, top, text_right, top_h);
                 SetBkMode(hdc, TRANSPARENT);
                 SetTextColor(hdc, text_color);
                 DrawTextW(hdc, text, -1, &r_text, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS | DT_LEFT);
@@ -866,7 +941,7 @@ static BOOL paint_flat8_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex_
     UINT dpi = GetDpiForWindow(hwnd) ? GetDpiForWindow(hwnd) : 96;
     int w = rect.right - rect.left, h = rect.bottom - rect.top;
     int border = MulDiv(flat8.border, dpi, flat8.dpi), cap_h = MulDiv(flat8.caption, dpi, flat8.dpi);
-    int button_w = MulDiv(flat8.button_w, dpi, flat8.dpi), button_h = MulDiv(flat8.button_h, dpi, flat8.dpi);
+    int button_w = MulDiv(flat8.button_w, dpi, flat8.dpi), button_h = min(MulDiv(flat8.button_h, dpi, flat8.dpi), 62);
     int glyph = MulDiv(flat8.glyph, dpi, flat8.dpi), right = border, x, i, text_left, text_right;
     COLORREF frame, accent, text, button;
     UINT hot = HandleToUlong(GetPropW(hwnd, L"__wine_nc_hot"));
@@ -942,7 +1017,7 @@ static BOOL paint_flat8_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex_
     if (text_right > text_left)
     {
         NONCLIENTMETRICSW ncm = { .cbSize = sizeof(ncm) }; WCHAR title[256];
-        if (GetWindowTextW(hwnd, title, ARRAY_SIZE(title)) &&
+        if (InternalGetWindowText(hwnd, title, ARRAY_SIZE(title)) &&
             SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0))
         { HFONT font = CreateFontIndirectW(tool ? &ncm.lfSmCaptionFont : &ncm.lfCaptionFont), old_font = SelectObject(hdc, font);
           SetBkMode(hdc, TRANSPARENT); SetTextColor(hdc, text); SetRect(&r, text_left, 0, text_right, cap_h);
@@ -983,21 +1058,24 @@ static BOOL paint_aero_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex_s
     }
     nc_update_modern_region(hwnd, w, h);
     {
-        /* the style's own button sizes (a Windows 7 style: 28x20 and 46x20 at 96 dpi), else the estimates above */
+        /* the style's own button sizes (a Windows 7 style: 28x20 and 46x20 at 96 dpi), else the estimates above. The
+         * true size is the picture's, the same at each dpi: taken at 96 and scaled (visual audit, row 21) */
+        HTHEME theme96 = OpenThemeDataForDpi(NULL, L"DWMWindow", 96);
         SIZE size;
-        if (SUCCEEDED(GetThemePartSize(theme, hdc, DWMW_BUTTONACTIVECLOSE, 1, NULL, TS_TRUE, &size)) &&
+        if (SUCCEEDED(GetThemePartSize(theme96, hdc, DWMW_BUTTONACTIVECLOSE, 1, NULL, TS_TRUE, &size)) &&
             size.cx >= 16 && size.cy >= 12)
-            close_w = size.cx, btn_h = size.cy;
-        if (SUCCEEDED(GetThemePartSize(theme, hdc, DWMW_BUTTONACTIVECAPTION, 1, NULL, TS_TRUE, &size)) &&
+            close_w = MulDiv(size.cx, dpi, 96), btn_h = MulDiv(size.cy, dpi, 96);
+        if (SUCCEEDED(GetThemePartSize(theme96, hdc, DWMW_BUTTONACTIVECAPTION, 1, NULL, TS_TRUE, &size)) &&
             size.cx >= 16)
-            btn_w = size.cx;
+            btn_w = MulDiv(size.cx, dpi, 96);
+        CloseThemeData(theme96);
     }
     /* within what __wine_nc_buttons holds, so painting and hit testing agree */
     right = max(0, min(right, 63));
     top = min(top, 31);
     close_w = min(close_w, 255);
     btn_w = min(btn_w, 127);
-    btn_h = min(btn_h, 63);
+    btn_h = min(btn_h, 62);
     while (glyph < 3 && dpi >= (UINT)glyph_dpi[glyph + 1]) glyph++;
 
     /* 1. The frame pieces: highlights and edges with alpha over the glass */
@@ -1073,7 +1151,7 @@ static BOOL paint_aero_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex_s
     {
         NONCLIENTMETRICSW ncm = { .cbSize = sizeof(ncm) };
         WCHAR text[256];
-        if (GetWindowTextW(hwnd, text, ARRAY_SIZE(text)) &&
+        if (InternalGetWindowText(hwnd, text, ARRAY_SIZE(text)) &&
             SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0))
         {
             HFONT font = CreateFontIndirectW(tool ? &ncm.lfSmCaptionFont : &ncm.lfCaptionFont);
@@ -1182,6 +1260,21 @@ done:
     return ret;
 }
 
+/* dwmapi marks a frame uxtheme asks for, marks a glass frame again for the current style, or drops one uxtheme asked for */
+static void refresh_glass_frame(HWND hwnd)
+{
+    static void (WINAPI *refresh)(HWND);
+    static BOOL loaded;
+
+    if (!loaded)
+    {
+        HMODULE dwmapi = LoadLibraryW(L"dwmapi.dll");   /* kept loaded: the pointer is cached */
+        if (dwmapi) refresh = (void *)GetProcAddress(dwmapi, "WexDwmpRefreshFrame");
+        loaded = TRUE;
+    }
+    if (refresh) refresh(hwnd);
+}
+
 static BOOL draw_modern_nc_frame(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex_style, UINT flags)
 {
     if (GetPropW(hwnd, L"__wine_dwm_frame") && (style & WS_CAPTION) == WS_CAPTION && !(style & WS_MINIMIZE) &&
@@ -1192,27 +1285,33 @@ static BOOL draw_modern_nc_frame(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWO
 
 BOOL WINAPI UXTHEME_NonClientFrameDraw(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex_style, UINT flags)
 {
-    if ((flags & NCFRAME_DWM_FRAME_EFFECTS) || get_dwm_frame_effects())
+    /* win32u reads the settings again after each theme change, also where no window of ours heard of it */
+    if (!(flags & NCFRAME_DWM_FRAME_EFFECTS) != !get_dwm_frame_effects() ||
+        ((flags & NCFRAME_DWM_FRAME_EFFECTS) &&
+         (flags & NCFRAME_DWM_STYLE_MASK) != NCFRAME_DWM_STYLE(get_dwm_frame_style()))) reread_dwm_settings();
+    /* The settings as they are now decide, also where win32u has the old ones. A refresh may paint again from within:
+     * the generation is written before it, so each window is refreshed once per change. */
+    if (!get_dwm_frame_effects() && GetPropW(hwnd, L"__wine_dwm_frame") &&
+        GetPropW(hwnd, L"__wine_dwm_theme_gen") != ULongToHandle(theme_generation))
     {
-        static void (WINAPI *refresh)(HWND);
-        static BOOL loaded;
+        /* the new theme has frames of its own */
+        SetPropW(hwnd, L"__wine_dwm_theme_gen", ULongToHandle(theme_generation));
+        refresh_glass_frame(hwnd);
+        RemovePropW(hwnd, L"__wine_nc_buttons");
+    }
+    if (get_dwm_frame_effects())
+    {
+        RECT window, client;
         DWORD frame_style = get_dwm_frame_style();
         DWORD expected_frame = frame_style == 1 ? 2 : frame_style == 2 ? 3 : 1;
         HANDLE frame = GetPropW(hwnd, L"__wine_dwm_frame"), seen = GetPropW(hwnd, L"__wine_dwm_theme_gen");
 
         /* the theme changed while the window lived (another frame style or colorization): dwmapi marks the glass
          * again, or drops Aero glass uxtheme asked for */
-        if (frame && (frame != (HANDLE)(ULONG_PTR)expected_frame || (seen && seen != ULongToHandle(theme_generation))))
-        {
-            if (!loaded)
-            {
-                HMODULE dwmapi = LoadLibraryW(L"dwmapi.dll");   /* kept loaded: the pointer is cached */
-                if (dwmapi) refresh = (void *)GetProcAddress(dwmapi, "WexDwmpRefreshFrame");
-                loaded = TRUE;
-            }
-            if (refresh) refresh(hwnd);
-        }
         SetPropW(hwnd, L"__wine_dwm_theme_gen", ULongToHandle(theme_generation));
+        if (frame && seen != ULongToHandle(theme_generation) &&
+            (seen || frame != (HANDLE)(ULONG_PTR)expected_frame))
+            refresh_glass_frame(hwnd);
         if (frame_style == 2)
         {
             aero_glass(hwnd, style); /* dwmapi publishes frame kind 3 without enabling alpha or blur. */
@@ -1220,7 +1319,13 @@ BOOL WINAPI UXTHEME_NonClientFrameDraw(HWND hwnd, HDC hdc, RECT rect, DWORD styl
         }
         if (!frame_style)
         {
+            aero_glass(hwnd, style);
             RemovePropW(hwnd, L"__wine_nc_buttons");
+            /* the window draws a frame of its own (WM_NCCALCSIZE left it everything): it gets a shadow, but no caption */
+            if (!(style & (WS_CHILD | WS_MINIMIZE)) && (style & WS_CAPTION) == WS_CAPTION &&
+                GetWindowRect(hwnd, &window) && GetClientRect(hwnd, &client) &&
+                window.right - window.left == client.right && window.bottom - window.top == client.bottom)
+                return TRUE;
             return draw_modern_nc_frame(hwnd, hdc, rect, style, ex_style, flags);
         }
         /* Aero: a glass frame, else (no glass, or no DWMWindow parts) the themed frame below, as Vista Basic */

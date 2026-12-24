@@ -4870,6 +4870,8 @@ enum NONCLIENT_BUTTON_TYPE
 #define NCFRAME_ACTIVE     0x01
 #define NCFRAME_DOWN       0x02
 #define NCFRAME_GRAYED     0x04
+#define NCFRAME_DWM_STYLE(s) ((s) << 4)   /* DwmFrameStyle, with NCFRAME_DWM_FRAME_EFFECTS */
+#define NCFRAME_DWM_STYLE_MASK 0x30
 #define NCFRAME_DWM_FRAME_EFFECTS 0x80
 #define NCFRAME_PART_SHIFT 8   /* 0 = whole frame and caption, else NCFRAME_BTN_* */
 #define NCFRAME_BTN_CLOSE  1
@@ -4878,7 +4880,8 @@ enum NONCLIENT_BUTTON_TYPE
 /* A frame that places its caption buttons itself (the Aero glass frame) keeps their geometry, packed, in the window
  * property "__wine_nc_buttons" for hit testing: the close and the other buttons' widths, the distance of the close
  * button from the window's right edge, the buttons' top and height, in window pixels. */
-/* Field limits (the frame paints within them): close 255, other buttons 127, right 63, top 31, height 63. */
+/* Field limits (the frame paints within them): close 255, other buttons 127, right 63, top 31, height 62; a height of 63
+ * stands for buttons that reach down to the end of the caption. */
 #define NCFRAME_BUTTONS(close_w, btn_w, right, top, height) \
     ((close_w) | (btn_w) << 8 | (right) << 15 | (top) << 21 | (UINT)(height) << 26)
 #define NCFRAME_BUTTONS_CLOSE_W(v)  ((v) & 0xff)

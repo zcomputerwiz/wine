@@ -26,6 +26,7 @@
 
 #include "windef.h"
 #include "winbase.h"
+#include "winternl.h"
 #include "wingdi.h"
 #include "winuser.h"
 #include "winreg.h"
@@ -144,14 +145,16 @@ static void test_gate_off(void)
     DestroyWindow(hwnd);
 }
 
+/* the numbers of Windows 11 at 96 dpi: sizable windows have an invisible band of 7 pixels, buttons 46 wide */
 static void test_gate_on_geometry(void)
 {
     HWND hwnd;
-    RECT btn_bounds = {0}, ext_bounds = {0};
+    RECT btn_bounds = {0}, ext_bounds = {0}, client;
+    BOOL old_program = NtCurrentTeb()->Peb->ImageSubSystemMajorVersion < 6;
+    int extra = GetSystemMetrics(SM_CYCAPTION) - 23;  /* a user's caption may be higher than Windows 11's */
     HRESULT hr;
-    int btn_w = GetSystemMetrics(SM_CXSIZE);
-    int top_h = GetSystemMetrics(SM_CYFRAME) + GetSystemMetrics(SM_CYCAPTION);
 
+    ok(extra >= 0, "Expected a caption of at least 23, got %d\n", 23 + extra);
     hwnd = CreateWindowExA(0, "NCFrameTestClass", "GateOnGeomTest", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                            100, 100, 400, 300, NULL, NULL, NULL, NULL);
     ok(hwnd != NULL, "Failed to create window\n");
@@ -162,16 +165,35 @@ static void test_gate_on_geometry(void)
     hr = pDwmGetWindowAttribute(hwnd, DWMWA_CAPTION_BUTTON_BOUNDS, &btn_bounds, sizeof(btn_bounds));
     ok(hr == S_OK, "DwmGetWindowAttribute DWMWA_CAPTION_BUTTON_BOUNDS failed: %08lx\n", hr);
     ok(btn_bounds.top == 0, "Expected btn top == 0, got %ld\n", btn_bounds.top);
-    ok(btn_bounds.bottom == top_h, "Expected btn bottom == %d, got %ld\n", top_h, btn_bounds.bottom);
-    ok(btn_bounds.right == 400, "Expected btn right == 400, got %ld\n", btn_bounds.right);
-    ok(btn_bounds.left == 400 - 3 * btn_w, "Expected btn left == %d, got %ld\n", 400 - 3 * btn_w, btn_bounds.left);
+    ok(btn_bounds.bottom == 30 + extra, "Expected btn bottom == %d, got %ld\n", 30 + extra, btn_bounds.bottom);
+    ok(btn_bounds.right == 393, "Expected btn right == 393, got %ld\n", btn_bounds.right);
+    ok(btn_bounds.left == 247, "Expected btn left == 247, got %ld\n", btn_bounds.left);
 
     hr = pDwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &ext_bounds, sizeof(ext_bounds));
     ok(hr == S_OK, "DwmGetWindowAttribute DWMWA_EXTENDED_FRAME_BOUNDS failed: %08lx\n", hr);
-    ok(ext_bounds.left == 100, "Expected ext left == 100, got %ld\n", ext_bounds.left);
+    ok(ext_bounds.left == 107, "Expected ext left == 107, got %ld\n", ext_bounds.left);
     ok(ext_bounds.top == 100, "Expected ext top == 100, got %ld\n", ext_bounds.top);
-    ok(ext_bounds.right == 500, "Expected ext right == 500, got %ld\n", ext_bounds.right);
-    ok(ext_bounds.bottom == 400, "Expected ext bottom == 400, got %ld\n", ext_bounds.bottom);
+    ok(ext_bounds.right == 493, "Expected ext right == 493, got %ld\n", ext_bounds.right);
+    ok(ext_bounds.bottom == 393, "Expected ext bottom == 393, got %ld\n", ext_bounds.bottom);
+    DestroyWindow(hwnd);
+
+    /* without a sizing frame it depends on the subsystem version of the program */
+    hwnd = CreateWindowExA(0, "NCFrameTestClass", "Fixed", WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                           180, 130, 400, 240, NULL, NULL, NULL, NULL);
+    ok(hwnd != NULL, "Failed to create window\n");
+    flush_events();
+    GetClientRect(hwnd, &client);
+    MapWindowPoints(hwnd, NULL, (POINT *)&client, 2);
+    SetRect(&ext_bounds, old_program ? 183 : 188, (old_program ? 156 : 161) + extra, old_program ? 577 : 572, old_program ? 367 : 362);
+    ok(EqualRect(&client, &ext_bounds), "Expected client %s, got %s\n", wine_dbgstr_rect(&ext_bounds), wine_dbgstr_rect(&client));
+    hr = pDwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &ext_bounds, sizeof(ext_bounds));
+    ok(hr == S_OK, "DwmGetWindowAttribute DWMWA_EXTENDED_FRAME_BOUNDS failed: %08lx\n", hr);
+    SetRect(&client, old_program ? 182 : 187, 130, old_program ? 578 : 573, old_program ? 368 : 363);
+    ok(EqualRect(&client, &ext_bounds), "Expected bounds %s, got %s\n", wine_dbgstr_rect(&client), wine_dbgstr_rect(&ext_bounds));
+    hr = pDwmGetWindowAttribute(hwnd, DWMWA_CAPTION_BUTTON_BOUNDS, &btn_bounds, sizeof(btn_bounds));
+    ok(hr == S_OK, "DwmGetWindowAttribute DWMWA_CAPTION_BUTTON_BOUNDS failed: %08lx\n", hr);
+    SetRect(&client, old_program ? 349 : 344, 0, old_program ? 398 : 393, (old_program ? 25 : 30) + extra);
+    ok(EqualRect(&client, &btn_bounds), "Expected buttons %s, got %s\n", wine_dbgstr_rect(&client), wine_dbgstr_rect(&btn_bounds));
 
     DestroyWindow(hwnd);
 }
@@ -180,7 +202,7 @@ static void test_gate_on_hit_test(void)
 {
     HWND hwnd;
     LRESULT hit;
-    int btn_w = GetSystemMetrics(SM_CXSIZE);
+    int btn_w = 46, right = 393;
     int top_h = GetSystemMetrics(SM_CYFRAME) + GetSystemMetrics(SM_CYCAPTION);
 
     hwnd = CreateWindowExA(0, "NCFrameTestClass", "GateOnHitTest", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
@@ -190,16 +212,16 @@ static void test_gate_on_hit_test(void)
     UpdateWindow(hwnd);
     flush_events();
 
-    /* Close button: rightmost [400 - btn_w, 400] */
-    hit = SendMessageA(hwnd, WM_NCHITTEST, 0, MAKELPARAM(100 + 400 - btn_w / 2, 100 + top_h / 2));
+    /* Close button: rightmost [393 - 46, 393] */
+    hit = SendMessageA(hwnd, WM_NCHITTEST, 0, MAKELPARAM(100 + right - btn_w / 2, 100 + top_h / 2));
     ok(hit == HTCLOSE, "Expected HTCLOSE, got %ld\n", (long)hit);
 
-    /* Max button: [400 - 2 * btn_w, 400 - btn_w] */
-    hit = SendMessageA(hwnd, WM_NCHITTEST, 0, MAKELPARAM(100 + 400 - btn_w - btn_w / 2, 100 + top_h / 2));
+    /* Max button: [393 - 92, 393 - 46] */
+    hit = SendMessageA(hwnd, WM_NCHITTEST, 0, MAKELPARAM(100 + right - btn_w - btn_w / 2, 100 + top_h / 2));
     ok(hit == HTMAXBUTTON, "Expected HTMAXBUTTON, got %ld\n", (long)hit);
 
-    /* Min button: [400 - 3 * btn_w, 400 - 2 * btn_w] */
-    hit = SendMessageA(hwnd, WM_NCHITTEST, 0, MAKELPARAM(100 + 400 - 2 * btn_w - btn_w / 2, 100 + top_h / 2));
+    /* Min button: [393 - 138, 393 - 92] */
+    hit = SendMessageA(hwnd, WM_NCHITTEST, 0, MAKELPARAM(100 + right - 2 * btn_w - btn_w / 2, 100 + top_h / 2));
     ok(hit == HTMINBUTTON, "Expected HTMINBUTTON, got %ld\n", (long)hit);
 
     /* Caption */
@@ -229,11 +251,11 @@ static void test_gate_on_hit_test(void)
     top_h = GetSystemMetrics(SM_CYFRAME) + GetSystemMetrics(SM_CYSMCAPTION);
 
     /* Tool window close button */
-    hit = SendMessageA(hwnd, WM_NCHITTEST, 0, MAKELPARAM(100 + 400 - btn_w / 2, 100 + top_h / 2));
+    hit = SendMessageA(hwnd, WM_NCHITTEST, 0, MAKELPARAM(100 + right - btn_w / 2, 100 + top_h / 2));
     ok(hit == HTCLOSE, "Expected HTCLOSE for tool window, got %ld\n", (long)hit);
 
     /* Position where max button would be is caption in tool window */
-    hit = SendMessageA(hwnd, WM_NCHITTEST, 0, MAKELPARAM(100 + 400 - 2 * btn_w, 100 + top_h / 2));
+    hit = SendMessageA(hwnd, WM_NCHITTEST, 0, MAKELPARAM(100 + right - 2 * btn_w, 100 + top_h / 2));
     ok(hit == HTCAPTION, "Expected HTCAPTION for tool window max slot, got %ld\n", (long)hit);
 
     DestroyWindow(hwnd);

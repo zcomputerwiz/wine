@@ -2724,6 +2724,11 @@ static const WCHAR dwm_alpha_prop[] =
 static const WCHAR dwm_frame_prop[] =
     {'_','_','w','i','n','e','_','d','w','m','_','f','r','a','m','e',0};
 
+static const WCHAR dwm_border_prop[] =
+    {'_','_','w','i','n','e','_','d','w','m','_','b','o','r','d','e','r',0};
+static const WCHAR dwm_dark_prop[] =
+    {'_','_','w','i','n','e','_','d','w','m','_','d','a','r','k',0};
+
 /* set by dwmapi's DwmExtendFrameIntoClientArea (DwmAlpha gate): the window uses an ARGB visual */
 BOOL window_dwm_alpha( HWND hwnd )
 {
@@ -2798,10 +2803,18 @@ void sync_window_dwm_margins( struct x11drv_win_data *data )
         stored = (LONG_PTR)NtUserGetProp( data->hwnd, margin_props[i] );
         values[4 + i] = (stored == 0x10000) ? 0xffffffff : (unsigned long)((int)stored - 1);
     }
-    /* flags: 1 the frame is glass, 2 an Aero frame (dwmapi stores 2), visible to its edges;
+    /* flags: 1 the frame is glass, 2 an Aero frame (dwmapi stores 2), visible to its edges, 4 dark mode,
+     * 8 no border, 16 a border of the colour in bits 8 to 31 (a COLORREF), 32 maximized or full screen: no shadow,
+     * border and corners, which another monitor would show;
      * flat8 (dwmapi stores 3) is opaque and does not use this ARGB margin property. */
     stored = (LONG_PTR)NtUserGetProp( data->hwnd, dwm_frame_prop );
     values[8] = stored == 2 ? 3 : stored == 3 ? 0 : stored ? 1 : 0;
+    if (values[8] && NtUserGetProp( data->hwnd, dwm_dark_prop )) values[8] |= 4;
+    if (values[8] && (stored = (LONG_PTR)NtUserGetProp( data->hwnd, dwm_border_prop )))
+        values[8] |= stored & 0x2000000 ? 8 : 16 | (stored & 0xffffff) << 8;
+    if (values[8] && ((NtUserGetWindowLongW( data->hwnd, GWL_STYLE ) & WS_MAXIMIZE) ||
+                      (data->is_fullscreen && !values[0] && !values[1])))
+        values[8] |= 32;
     if (values[8] & 1) add_opaque_bars( data->hwnd, values );
     XChangeProperty( data->display, data->whole_window, x11drv_atom( _WEX_DWM_MARGINS ),
                      XA_CARDINAL, 32, PropModeReplace, (unsigned char *)values, 9 );
