@@ -381,8 +381,10 @@ HKL WINAPI LoadKeyboardLayoutW( const WCHAR *name, UINT flags )
     WCHAR layout_path[MAX_PATH], value[5];
     LCID locale = GetUserDefaultLCID();
     DWORD id, value_size, tmp;
+    HKL list[256];
     HKEY hkey;
     HKL layout;
+    UINT i, count;
 
     FIXME_(keyboard)( "name %s, flags %x, semi-stub!\n", debugstr_w( name ), flags );
 
@@ -403,6 +405,16 @@ HKL WINAPI LoadKeyboardLayoutW( const WCHAR *name, UINT flags )
             id = 0xf000 | (wcstoul( value, NULL, 16 ) & 0xfff);
 
         RegCloseKey( hkey );
+    }
+
+    /* a layout with a language of its own is one that the session has */
+    count = NtUserGetKeyboardLayoutList( ARRAY_SIZE(list), list );
+    for (i = 0; i < count; i++)
+    {
+        if (LOWORD( list[i] ) == LOWORD( locale ) || HIWORD( list[i] ) != id) continue;
+        if (PRIMARYLANGID( LOWORD( list[i] ) ) != PRIMARYLANGID( LOWORD( tmp ) )) continue;
+        if (flags & KLF_ACTIVATE) NtUserActivateKeyboardLayout( list[i], 0 );
+        return list[i];
     }
 
     layout = UlongToHandle( MAKELONG( locale, id ) );
