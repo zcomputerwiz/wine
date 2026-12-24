@@ -930,6 +930,9 @@ static HRESULT WINAPI media_control_statics_GetForWindow( ISystemMediaTransportC
         return hr;
     }
 
+    /* the controls of a window stay, as on Windows */
+    ISystemMediaTransportControls_AddRef( &impl->ISystemMediaTransportControls_iface );
+
     hr = ISystemMediaTransportControls_QueryInterface( &impl->ISystemMediaTransportControls_iface, riid, control );
     if (SUCCEEDED(hr)) TRACE( "created ISystemMediaTransportControls %p.\n", *control );
     ISystemMediaTransportControls_Release( &impl->ISystemMediaTransportControls_iface );

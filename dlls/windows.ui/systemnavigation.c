@@ -44,7 +44,7 @@ static struct manager manager =
 {
     { &manager_vtbl },
     { &manager2_vtbl },
-    {0},
+    { { NULL } },
     AppViewBackButtonVisibility_Disabled,
     LIST_INIT( manager.handlers ),
     { &manager_cs_debug, -1, 0, 0, 0, 0 },

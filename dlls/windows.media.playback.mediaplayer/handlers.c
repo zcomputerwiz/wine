@@ -17,9 +17,6 @@
 
 #include "private.h"
 
-#include "wine/debug.h"
-
-WINE_DEFAULT_DEBUG_CHANNEL(mediaplayer);
 
 static SRWLOCK handlers_lock = SRWLOCK_INIT;
 static INT64 last_token;
