@@ -145,7 +145,7 @@ static BOOL is_valid(HIMAGELIST himl);
 
 BOOL imagelist_has_alpha( HIMAGELIST himl, UINT index )
 {
-    return himl->item_flags && (himl->item_flags[index] & ILIF_ALPHA);
+    return himl->item_flags[index] & ILIF_ALPHA;
 }
 
 static inline UINT imagelist_height( UINT count )
@@ -1365,7 +1365,7 @@ ImageList_DrawIndirect (IMAGELISTDRAWPARAMS *pimldp)
     oldImageFg = SetTextColor( hImageDC, RGB( 0, 0, 0 ) );
     oldImageBk = SetBkColor( hImageDC, RGB( 0xff, 0xff, 0xff ) );
 
-    has_alpha = imagelist_has_alpha( himl, pimldp->i );
+    has_alpha = himl->item_flags[pimldp->i] & ILIF_ALPHA;
     if (!bMask && (has_alpha || (fState & ILS_ALPHA) || (fState & ILS_SATURATE)))
     {
         COLORREF colour, blend_col = CLR_NONE;
@@ -1557,7 +1557,7 @@ ImageList_Duplicate (HIMAGELIST himlSrc)
                     himlSrc->hdcMask, 0, 0, SRCCOPY);
 
 	himlDst->cCurImage = himlSrc->cCurImage;
-        if (himlDst->item_flags && himlSrc->item_flags) memcpy( himlDst->item_flags, himlSrc->item_flags, himlDst->cCurImage * sizeof(*himlDst->item_flags) );
+        memcpy( himlDst->item_flags, himlSrc->item_flags, himlDst->cCurImage * sizeof(*himlDst->item_flags) );
     }
     return himlDst;
 }
@@ -2813,7 +2813,7 @@ ImageList_SetImageCount (HIMAGELIST himl, UINT iImageCount)
 
     TRACE("%p %d\n",himl,iImageCount);
 
-    if (!is_valid(himl))
+    if (!is_valid(himl) || (INT)iImageCount < 0)
 	return FALSE;
 
     nNewCount = iImageCount + 1;
@@ -3559,7 +3559,7 @@ static HRESULT WINAPI ImageListImpl_GetItemFlags(IImageList2 *iface, int i, DWOR
     if (i < 0 || i >= This->cCurImage)
         return E_INVALIDARG;
 
-    *flags = This->item_flags ? This->item_flags[i] : 0;
+    *flags = This->item_flags[i];
 
     return S_OK;
 }
@@ -3667,7 +3667,7 @@ static HRESULT WINAPI ImageListImpl_Initialize(IImageList2 *iface, INT cx, INT c
     /* Some applications mistakenly use a very large initial image count. Limit it to something reasonable */
     if (initial > USHRT_MAX)
         WARN("Image count has been truncated\n");
-    initial = min(initial, USHRT_MAX);
+    initial = max(0, min(initial, USHRT_MAX));
 
     himl->cx        = cx;
     himl->cy        = cy;

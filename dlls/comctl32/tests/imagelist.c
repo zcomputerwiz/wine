@@ -592,6 +592,89 @@ static void test_imagecount(void)
     ok(pImageList_Destroy(himl), "Failed to destroy imagelist.\n");
 }
 
+static BOOL color_near(COLORREF a, COLORREF b)
+{
+    return abs(GetRValue(a) - GetRValue(b)) <= 1 && abs(GetGValue(a) - GetGValue(b)) <= 1 &&
+           abs(GetBValue(a) - GetBValue(b)) <= 1;
+}
+
+static void test_negative_count(BOOL v6)
+{
+    static const int counts[] = {0, -1, -143};
+    static const DWORD colors[] = {0x00102030, 0xff102030};
+    BITMAPINFO info = {{sizeof(info.bmiHeader), 128, -16, 1, 32, BI_RGB}};
+    HBITMAP bitmap, target, old_bitmap;
+    unsigned int i, j, k;
+    HIMAGELIST himl;
+    COLORREF color;
+    DWORD *bits;
+    HDC hdc;
+    int ret;
+
+    if (!pImageList_SetImageCount)
+    {
+        win_skip("ImageList_SetImageCount not available\n");
+        return;
+    }
+
+    hdc = CreateCompatibleDC(0);
+    target = CreateDIBSection(hdc, &info, DIB_RGB_COLORS, NULL, NULL, 0);
+    old_bitmap = SelectObject(hdc, target);
+
+    for (i = 0; i < ARRAY_SIZE(counts); ++i)
+    {
+        for (j = 0; j < ARRAY_SIZE(colors); ++j)
+        {
+            winetest_push_context("count %d, color %#lx", counts[i], colors[j]);
+
+            bitmap = CreateDIBSection(hdc, &info, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+            for (k = 0; k < 128 * 16; ++k) bits[k] = colors[j];
+
+            himl = pImageList_Create(16, 16, ILC_COLOR32 | ILC_MASK, counts[i], 2);
+            ok(!!himl, "Failed to create imagelist.\n");
+            ret = pImageList_GetImageCount(himl);
+            ok(!ret, "Got count %d.\n", ret);
+            ret = pImageList_Add(himl, bitmap, NULL);
+            ok(!ret, "Got index %d.\n", ret);
+            ret = pImageList_GetImageCount(himl);
+            ok(ret == 8, "Got count %d.\n", ret);
+            PatBlt(hdc, 0, 0, 16, 16, WHITENESS);
+            ret = pImageList_Draw(himl, 3, hdc, 0, 0, ILD_NORMAL);
+            ok(ret, "Failed to draw.\n");
+            color = GetPixel(hdc, 5, 5);
+            ok(color_near(color, RGB(0x10, 0x20, 0x30)), "Got color %#lx.\n", color);
+
+            /* comctl32 v5 takes a negative count, and the list has it then */
+            if (v6)
+            {
+                ret = pImageList_SetImageCount(himl, -1);
+                ok(!ret, "Expected failure.\n");
+                ret = pImageList_SetImageCount(himl, -143);
+                ok(!ret, "Expected failure.\n");
+            }
+            ret = pImageList_GetImageCount(himl);
+            ok(ret == 8, "Got count %d.\n", ret);
+            ret = pImageList_Add(himl, bitmap, NULL);
+            ok(ret == 8, "Got index %d.\n", ret);
+            PatBlt(hdc, 0, 0, 16, 16, WHITENESS);
+            ret = pImageList_Draw(himl, 8, hdc, 0, 0, ILD_NORMAL);
+            ok(ret, "Failed to draw.\n");
+            color = GetPixel(hdc, 5, 5);
+            ok(color_near(color, RGB(0x10, 0x20, 0x30)), "Got color %#lx.\n", color);
+
+            ret = pImageList_Destroy(himl);
+            ok(ret, "Failed to destroy imagelist.\n");
+            DeleteObject(bitmap);
+
+            winetest_pop_context();
+        }
+    }
+
+    SelectObject(hdc, old_bitmap);
+    DeleteObject(target);
+    DeleteDC(hdc);
+}
+
 static void test_DrawIndirect(void)
 {
     HIMAGELIST himl;
@@ -3021,6 +3104,7 @@ START_TEST(imagelist)
     test_hotspot();
     test_add_remove();
     test_imagecount();
+    test_negative_count(FALSE);
     test_DrawIndirect();
     test_merge();
     test_merge_colors();
@@ -3043,6 +3127,7 @@ START_TEST(imagelist)
     /* Do v6.0 tests */
     test_add_remove();
     test_imagecount();
+    test_negative_count(TRUE);
     test_DrawIndirect();
     test_merge();
     test_imagelist_storage();
