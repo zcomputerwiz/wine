@@ -7192,6 +7192,7 @@ BOOL WINAPI NtUserSystemParametersInfo( UINT action, UINT val, void *ptr, UINT w
         {
             entry_HIGHCONTRAST.hdr.loaded = FALSE;  /* another process may have switched it */
             ret = get_entry( &entry_HIGHCONTRAST, 0, &high_contrast->dwFlags );
+            invalidate_high_contrast();
             high_contrast->lpszDefaultScheme = NULL;  /* user32 has the buffer for the name */
         }
         break;
@@ -7202,6 +7203,7 @@ BOOL WINAPI NtUserSystemParametersInfo( UINT action, UINT val, void *ptr, UINT w
         if (high_contrast && high_contrast->cbSize == sizeof(HIGHCONTRASTW))
         {
             ret = set_entry( &entry_HIGHCONTRAST, high_contrast->dwFlags, NULL, winini );
+            invalidate_high_contrast();
             if (ret && high_contrast->lpszDefaultScheme)
                 ret = set_entry( &entry_HIGHCONTRASTSCHEME, 0, high_contrast->lpszDefaultScheme, winini );
         }

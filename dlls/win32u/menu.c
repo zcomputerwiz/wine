@@ -2480,12 +2480,24 @@ static int frame_rect( HDC hdc, const RECT *rect, HBRUSH hbrush )
     return TRUE;
 }
 
-/* Menus of high contrast are flat, in the colors of windows, and have boxes round check marks. */
+static int high_contrast = -1;
+
+/* the flag or the theme has changed */
+void invalidate_high_contrast(void)
+{
+    high_contrast = -1;
+}
+
+/* Menus of high contrast are flat, in the colors of windows, and have boxes round check marks. The value is kept: windows ask for it
+ * with every hit test of their frame. */
 BOOL is_high_contrast(void)
 {
     HIGHCONTRASTW info = { .cbSize = sizeof(info) };
+    int ret = high_contrast;
 
-    return NtUserSystemParametersInfo( SPI_GETHIGHCONTRAST, sizeof(info), &info, 0 ) && (info.dwFlags & HCF_HIGHCONTRASTON);
+    if (ret == -1)
+        high_contrast = ret = NtUserSystemParametersInfo( SPI_GETHIGHCONTRAST, sizeof(info), &info, 0 ) && (info.dwFlags & HCF_HIGHCONTRASTON);
+    return ret;
 }
 
 /* Draw a single menu item */

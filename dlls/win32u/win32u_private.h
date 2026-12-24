@@ -68,6 +68,7 @@ extern BOOL adjust_window_rect( RECT *rect, DWORD style, BOOL menu, DWORD ex_sty
 extern BOOL has_modern_frames(void);
 extern BOOL has_wide_captions(void);
 extern BOOL is_high_contrast(void);
+extern void invalidate_high_contrast(void);
 extern BOOL is_pre_vista_program(void);
 extern LRESULT default_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam,
                                     BOOL ansi );
