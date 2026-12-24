@@ -2057,7 +2057,7 @@ BOOL is_pre_vista_program(void)
 /* every window with a caption has a frame as wide as a sizing frame */
 BOOL has_wide_captions(void)
 {
-    return has_modern_frames() && !is_pre_vista_program();
+    return (has_modern_frames() || is_high_contrast()) && !is_pre_vista_program();
 }
 
 static BOOL has_glass_frame( HWND hwnd )

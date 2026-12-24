@@ -1274,8 +1274,9 @@ static BOOL paint_high_contrast_nc(HWND hwnd, HDC hdc, RECT rect, DWORD style, D
     BOOL active = !!(flags & NCFRAME_ACTIVE), tool = !!(ex_style & WS_EX_TOOLWINDOW), max = !!(style & WS_MAXIMIZE);
     BOOL rtl = !!(ex_style & WS_EX_LAYOUTRTL);
     int w = rect.right - rect.left, h = rect.bottom - rect.top, dpi = GetDpiForWindow(hwnd), i, text_left, text_right;
-    int bw = GetSystemMetricsForDpi(style & WS_THICKFRAME ? SM_CXFRAME : SM_CXDLGFRAME, dpi);
-    int bh = GetSystemMetricsForDpi(style & WS_THICKFRAME ? SM_CYFRAME : SM_CYDLGFRAME, dpi);
+    BOOL wide = (style & WS_THICKFRAME) || NtCurrentTeb()->Peb->ImageSubSystemMajorVersion >= 6; /* win32u's has_wide_captions */
+    int bw = GetSystemMetricsForDpi(wide ? SM_CXFRAME : SM_CXDLGFRAME, dpi) + (wide ? GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) : 0);
+    int bh = GetSystemMetricsForDpi(wide ? SM_CYFRAME : SM_CYDLGFRAME, dpi) + (wide ? GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) : 0);
     int top_h = bh + GetSystemMetricsForDpi(tool ? SM_CYSMCAPTION : SM_CYCAPTION, dpi), count = 0;
     int top = max ? bh : 2, button_h = min(top_h - top - 1, 62), button_w = min(MulDiv(tool ? 30 : 46, dpi, 96), 127);
     int right = max ? bw : min(bw - 1, 63), x = w - right, glyph = MulDiv(10, dpi, 96), pressed = flags >> NCFRAME_PART_SHIFT;

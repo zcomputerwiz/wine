@@ -2482,7 +2482,7 @@ static int frame_rect( HDC hdc, const RECT *rect, HBRUSH hbrush )
 }
 
 /* Menus of high contrast are flat, in the colors of windows, and have boxes round check marks. */
-static BOOL is_high_contrast(void)
+BOOL is_high_contrast(void)
 {
     HIGHCONTRASTW info = { .cbSize = sizeof(info) };
 
