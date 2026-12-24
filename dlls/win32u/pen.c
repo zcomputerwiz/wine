@@ -54,6 +54,16 @@ static const struct gdi_obj_funcs pen_funcs =
     PEN_DeleteObject   /* pDeleteObject */
 };
 
+/* change the color of a pen; for the system color pens */
+void set_pen_color( HPEN handle, COLORREF color )
+{
+    PENOBJ *pen = GDI_GetObjPtr( handle, NTGDI_OBJ_PEN );
+
+    if (!pen) return;
+    pen->logpen.elpColor = color;
+    GDI_ReleaseObj( handle );
+}
+
 HPEN create_pen( INT style, INT width, COLORREF color )
 {
     PENOBJ *penPtr;

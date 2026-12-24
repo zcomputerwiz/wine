@@ -5819,24 +5819,14 @@ static BOOL set_rgb_entry( union sysparam_all_entry *entry, UINT int_param, void
 {
     WCHAR bufW[32];
     char buf[32];
-    HBRUSH brush;
-    HPEN pen;
 
     snprintf( buf, sizeof(buf), "%u %u %u", GetRValue(int_param), GetGValue(int_param), GetBValue(int_param) );
     asciiz_to_unicode( bufW, buf );
     if (!save_entry_string( &entry->hdr, bufW, flags )) return FALSE;
     entry->rgb.val = int_param;
     entry->hdr.loaded = TRUE;
-    if ((brush = InterlockedExchangePointer( (void **)&entry->rgb.brush, 0 )))
-    {
-        make_gdi_object_system( brush, FALSE );
-        NtGdiDeleteObjectApp( brush );
-    }
-    if ((pen = InterlockedExchangePointer( (void **)&entry->rgb.pen, 0 )))
-    {
-        make_gdi_object_system( pen, FALSE );
-        NtGdiDeleteObjectApp( pen );
-    }
+    if (entry->rgb.brush) set_solid_brush_color( entry->rgb.brush, int_param );
+    if (entry->rgb.pen) set_pen_color( entry->rgb.pen, int_param );
     return TRUE;
 }
 
@@ -7955,6 +7945,19 @@ HBRUSH get_55aa_brush(void)
         }
     }
     return brush_55aa;
+}
+
+/* another process has changed the system colors */
+void reload_sys_colors(void)
+{
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE( system_colors ); i++)
+    {
+        system_colors[i].hdr.loaded = FALSE;
+        if (system_colors[i].brush) set_solid_brush_color( system_colors[i].brush, get_sys_color( i ));
+        if (system_colors[i].pen) set_pen_color( system_colors[i].pen, get_sys_color( i ));
+    }
 }
 
 HBRUSH get_sys_color_brush( unsigned int index )
