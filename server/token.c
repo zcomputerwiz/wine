@@ -4253,8 +4253,12 @@ DECL_HANDLER(get_token_package)
 }
 
 /* May token give any owner (SeRestorePrivilege enabled)? Session 0 has a registry client's token as it was when the
- * client opened its channel, so it does not see a privilege that the program has enabled since: there it is enough
- * that the token holds it and could enable it, which needs nobody's leave. */
+ * client opened its channel, and sees nothing that the program changed since. So there it is enough that the token
+ * holds the privilege and could enable it. That gives nobody anything new: the program can enable it and start a child,
+ * whose own channel then has it enabled. For the same reason a program that has removed the privilege, or lowered its
+ * integrity, since it opened the channel can still do it. What the token holds is the word of the user's server
+ * (described_token_bound checks the user only), its session's system role included (B133); a token below High is
+ * refused here (privilege_allowed_at). */
 static int token_may_give_any_owner( struct token *token )
 {
     if (token_has_privilege( token, SeRestorePrivilege )) return 1;
