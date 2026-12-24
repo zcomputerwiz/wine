@@ -133,31 +133,41 @@ static BOOL drop_system_group(void)
 #endif
 }
 
-/* open() with the user's rights. Only for this thread (the system call, not glibc's function for the whole process), and without a signal
- * in between: a change of the ids can make the process dumpable. If the group does not come back, the thread goes on without it */
+#if defined(__linux__) && defined(HAVE_SYS_PRCTL_H) && defined(SYS_setresgid)
+/* changes the effective group of this thread only (the system call, not glibc's function for the whole process). Without a signal in
+ * between: a change of the ids can make the process dumpable */
+static BOOL set_thread_group(gid_t gid)
+{
+    sigset_t all, old;
+    int ret, err;
+
+    sigfillset(&all);
+    pthread_sigmask(SIG_BLOCK, &all, &old);
+    ret = syscall(SYS_setresgid, -1, gid, -1);
+    err = errno;
+    prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    errno = err;
+    return !ret;
+}
+#endif
+
+/* open() with the user's rights. It can wait (a FIFO, a device), so signals are let in meanwhile. If the group does not come back, the
+ * thread goes on without it */
 static int open_with_users_rights(const char *name, int flags, mode_t mode)
 {
 #if defined(__linux__) && defined(HAVE_SYS_PRCTL_H) && defined(SYS_setresgid)
     gid_t gid, egid, sgid;
-    sigset_t all, old;
-    int fd = -1, err;
 
     if (getresgid(&gid, &egid, &sgid)) return -1;
     if (egid != gid)
     {
-        sigfillset(&all);
-        pthread_sigmask(SIG_BLOCK, &all, &old);
-        if (!syscall(SYS_setresgid, -1, gid, -1))
-        {
-            prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
-            fd = open(name, flags, mode);
-            err = errno;
-            if (syscall(SYS_setresgid, -1, egid, -1)) ERR("cannot take the system group again: %s\n", strerror(errno));
-            prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
-            errno = err;
-        }
+        int fd, err;
+
+        if (!set_thread_group(gid)) return -1;
+        fd = open(name, flags, mode);
         err = errno;
-        pthread_sigmask(SIG_SETMASK, &old, NULL);
+        if (!set_thread_group(egid)) ERR("cannot take the system group again: %s\n", strerror(errno));
         errno = err;
         return fd;
     }
