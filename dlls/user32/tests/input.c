@@ -6410,6 +6410,7 @@ static void test_SetCursorPos(void)
 {
     RECT clip_rect = {50, 50, 51, 51};
     POINT pos, expect_pos = {50, 50};
+    UINT i, count;
 
     ok_ret( 0, GetCursorPos( NULL ) );
     todo_wine ok_ret( ERROR_NOACCESS, GetLastError() );
@@ -6544,6 +6545,19 @@ static void test_SetCursorPos(void)
     ok_ret( 1, GetCursorPos( &pos ) );
     ok_point( expect_pos, pos );
 
+    ok_ret( 1, ClipCursor( NULL ) );
+
+    /* the position is inside the clip rectangle at once, each time */
+    for (i = count = 0; i < 10000; i++)
+    {
+        ClipCursor( NULL );
+        SetCursorPos( 49, 51 );
+        ClipCursor( &clip_rect );
+        GetCursorPos( &pos );
+        if (pos.x != 50 || pos.y != 50) count++;
+        if (!(i % 20)) Sleep( 1 );
+    }
+    ok( !count, "%u of %u positions outside the clip rectangle\n", count, i );
     ok_ret( 1, ClipCursor( NULL ) );
 }
 
