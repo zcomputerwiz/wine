@@ -746,6 +746,7 @@ DWORD __cdecl svcctl_OpenServiceW(
 
     /* F1: this session's instance is checked against session 0's descriptor, as it is now */
     if (forward_mode) service_reload_config(entry);
+    else service_reload_security(entry);
 
     if (dwDesiredAccess && (err = check_client_access(entry, TRUE, &g_svc_generic, &dwDesiredAccess)))
     {

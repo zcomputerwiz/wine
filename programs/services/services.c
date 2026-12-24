@@ -301,35 +301,56 @@ static DWORD save_failure_actions(HKEY hKey, const struct service_entry *entry)
     return err;
 }
 
-/* B333: the owner of a service's "Security" subkey is SYSTEM or Administrators. The right to create subkeys on a service
- * key is not the right to set its values, so a subkey that somebody else made does not decide who uses the service. */
+static BOOL is_privileged_sid(PSID sid)
+{
+    return IsWellKnownSid(sid, WinLocalSystemSid) || IsWellKnownSid(sid, WinBuiltinAdministratorsSid);
+}
+
+/* B333: whether a service's "Security" subkey may decide who uses the service: SYSTEM or Administrators own it, and
+ * nobody else may change it. The right to create subkeys on a service's key, or to write to one of its other subkeys,
+ * is not the right to change the service. */
 static BOOL security_key_trusted(HKEY key)
 {
-    BYTE buffer[sizeof(SECURITY_DESCRIPTOR_RELATIVE) + SECURITY_MAX_SID_SIZE];
-    DWORD size = sizeof(buffer);
-    BOOL defaulted;
-    PSID owner;
+    static const ACCESS_MASK change = KEY_SET_VALUE | KEY_CREATE_SUB_KEY | KEY_CREATE_LINK | DELETE | WRITE_DAC |
+                                      WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL | MAXIMUM_ALLOWED;
+    SECURITY_INFORMATION info = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    BOOL present, defaulted, ret = FALSE;
+    SECURITY_DESCRIPTOR *sd = NULL;
+    ACCESS_ALLOWED_ACE *ace;
+    DWORD i, size = 0;
+    ACL *dacl = NULL;
+    PSID owner = NULL;
 
     if (!__wine_elevation_enforced()) return TRUE;  /* no access checks */
-    return !RegGetKeySecurity(key, OWNER_SECURITY_INFORMATION, buffer, &size) &&
-           GetSecurityDescriptorOwner(buffer, &owner, &defaulted) && owner &&
-           (IsWellKnownSid(owner, WinLocalSystemSid) || IsWellKnownSid(owner, WinBuiltinAdministratorsSid));
+    if (RegGetKeySecurity(key, info, NULL, &size) != ERROR_INSUFFICIENT_BUFFER || !(sd = malloc(size))) return FALSE;
+    if (RegGetKeySecurity(key, info, sd, &size)) goto done;
+    if (!GetSecurityDescriptorOwner(sd, &owner, &defaulted) || !owner || !is_privileged_sid(owner)) goto done;
+    if (!GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted) || !present || !dacl) goto done;
+    for (i = 0; i < dacl->AceCount; i++)
+    {
+        if (!GetAce(dacl, i, (void **)&ace)) goto done;
+        if ((ace->Header.AceFlags & INHERIT_ONLY_ACE) || ace->Header.AceType == ACCESS_DENIED_ACE_TYPE) continue;
+        /* any other kind of entry is none that Windows or we put there */
+        if (ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE) goto done;
+        if ((ace->Mask & change) && !is_privileged_sid(&ace->SidStart)) goto done;
+    }
+    ret = TRUE;
+done:
+    free(sd);
+    return ret;
 }
 
 /* The subkey "Security" of a service's key, whose value "Security" is the service's descriptor, as on Windows. A link in
- * its place is not followed. */
+ * its place is not followed, for a creation either. */
 DWORD open_service_security_key(HKEY service_key, BOOL create, HKEY *ret)
 {
     DWORD err, access = KEY_QUERY_VALUE | READ_CONTROL;
     HKEY key;
 
-    if (create)
-    {
-        access |= KEY_SET_VALUE;
-        if ((err = RegCreateKeyExW(service_key, L"Security", 0, NULL, 0, KEY_QUERY_VALUE, NULL, &key, NULL))) return err;
-        RegCloseKey(key);
-    }
-    if ((err = RegOpenKeyExW(service_key, L"Security", REG_OPTION_OPEN_LINK, access, &key))) return err;
+    if (create) err = RegCreateKeyExW(service_key, L"Security", 0, NULL, REG_OPTION_OPEN_LINK, access | KEY_SET_VALUE,
+                                      NULL, &key, NULL);
+    else err = RegOpenKeyExW(service_key, L"Security", REG_OPTION_OPEN_LINK, access, &key);
+    if (err) return err;
     if (!security_key_trusted(key))
     {
         RegCloseKey(key);
@@ -399,6 +420,25 @@ static void load_service_security(HKEY hKey, struct service_entry *entry)
         }
     }
     RegCloseKey(key);
+}
+
+/* Read the descriptor of a service again: somebody may have written it to the registry since the service was loaded, an
+ * installer, or wine.inf when the machine is updated while session 0 runs. */
+void service_reload_security(struct service_entry *entry)
+{
+    struct service_entry fresh = { .name = entry->name };
+    HKEY key;
+
+    service_lock(entry);  /* svcctl_SetServiceObjectSecurity writes under it */
+    if (!RegOpenKeyExW(entry->db->root_key, entry->name, 0, KEY_READ, &key))
+    {
+        load_service_security(key, &fresh);
+        RegCloseKey(key);
+        free(entry->security);
+        entry->security = fresh.security;
+        entry->security_size = fresh.security_size;
+    }
+    service_unlock(entry);
 }
 
 /* B333: the descriptor used to be a value of the service's key itself. Windows does not look there, and neither do

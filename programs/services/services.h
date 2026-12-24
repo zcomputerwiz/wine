@@ -90,6 +90,7 @@ struct service_entry *scmdatabase_find_service_by_displayname(struct scmdatabase
 DWORD scmdatabase_add_service(struct scmdatabase *db, struct service_entry *entry);
 DWORD scmdatabase_load_service(struct scmdatabase *db, const WCHAR *name, struct service_entry **entry);
 DWORD service_reload_config(struct service_entry *entry);
+void service_reload_security(struct service_entry *entry);
 DWORD open_service_security_key(HKEY service_key, BOOL create, HKEY *key);
 
 BOOL scmdatabase_lock_startup(struct scmdatabase *db, int timeout);
