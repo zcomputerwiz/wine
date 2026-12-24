@@ -65,6 +65,9 @@ static IID *pIID_ITextHost;
 static IID *pIID_ITextHost2;
 static PCreateTextServices pCreateTextServices;
 
+/* what the host answers for its formats */
+static enum { HOST_FORMAT_CHAR, HOST_FORMAT_NULL, HOST_FORMAT_UNSET } host_format;
+
 /* Define C Macros for ITextServices calls. */
 
 /* Use a special table for x86 machines to convert the thiscall
@@ -340,7 +343,8 @@ static HRESULT __thiscall ITextHostImpl_TxGetCharFormat(ITextHost *iface, const 
 {
     ITextHostTestImpl *This = impl_from_ITextHost(iface);
     TRACECALL("Call to TxGetCharFormat(%p, ppCF=%p)\n", This, ppCF);
-    *ppCF = (CHARFORMATW *)&This->char_format;
+    if (host_format == HOST_FORMAT_CHAR) *ppCF = (CHARFORMATW *)&This->char_format;
+    else if (host_format == HOST_FORMAT_NULL) *ppCF = NULL;
     return S_OK;
 }
 
@@ -348,7 +352,9 @@ static HRESULT __thiscall ITextHostImpl_TxGetParaFormat(ITextHost *iface, const 
 {
     ITextHostTestImpl *This = impl_from_ITextHost(iface);
     TRACECALL("Call to TxGetParaFormat(%p, ppPF=%p)\n", This, ppPF);
-    return E_NOTIMPL;
+    if (host_format == HOST_FORMAT_CHAR) return E_NOTIMPL;
+    if (host_format == HOST_FORMAT_NULL) *ppPF = NULL;
+    return S_OK;
 }
 
 static COLORREF __thiscall ITextHostImpl_TxGetSysColor(ITextHost *iface, int nIndex)
@@ -1146,6 +1152,50 @@ static void test_default_format(void)
     ITextHost_Release(host);
 }
 
+static void test_no_host_format(void)
+{
+    ITextServices *txtserv;
+    ITextHost *host;
+    HRESULT result;
+    LRESULT lresult;
+    CHARFORMAT2W cf2;
+    PARAFORMAT2 pf2;
+    BSTR text;
+
+    for (host_format = HOST_FORMAT_NULL; host_format <= HOST_FORMAT_UNSET; host_format++)
+    {
+        winetest_push_context("%s", host_format == HOST_FORMAT_NULL ? "null" : "unset");
+        if (init_texthost(&txtserv, &host))
+        {
+            memset(&cf2, 0, sizeof(cf2));
+            cf2.cbSize = sizeof(cf2);
+            result = ITextServices_TxSendMessage(txtserv, EM_GETCHARFORMAT, SCF_DEFAULT, (LPARAM)&cf2, &lresult);
+            ok(result == S_OK, "got %#lx.\n", result);
+            ok(cf2.yHeight > 0, "got height %ld.\n", cf2.yHeight);
+            ok(!!cf2.szFaceName[0], "got no font name.\n");
+            trace("font %s, height %ld, effects %#lx\n", wine_dbgstr_w(cf2.szFaceName), cf2.yHeight, cf2.dwEffects);
+
+            memset(&pf2, 0, sizeof(pf2));
+            pf2.cbSize = sizeof(pf2);
+            result = ITextServices_TxSendMessage(txtserv, EM_GETPARAFORMAT, 0, (LPARAM)&pf2, &lresult);
+            ok(result == S_OK, "got %#lx.\n", result);
+            ok(pf2.wAlignment == PFA_LEFT, "got alignment %u.\n", pf2.wAlignment);
+
+            result = ITextServices_TxSetText(txtserv, L"abc");
+            ok(result == S_OK, "got %#lx.\n", result);
+            result = ITextServices_TxGetText(txtserv, &text);
+            ok(result == S_OK, "got %#lx.\n", result);
+            ok(!wcscmp(text, L"abc"), "got %s.\n", wine_dbgstr_w(text));
+            SysFreeString(text);
+
+            ITextServices_Release(txtserv);
+            ITextHost_Release(host);
+        }
+        winetest_pop_context();
+    }
+    host_format = HOST_FORMAT_CHAR;
+}
+
 static void test_TxGetScroll(void)
 {
     ITextServices *txtserv;
@@ -1485,6 +1535,7 @@ START_TEST( txtsrv )
         test_TxDraw();
         test_QueryInterface();
         test_default_format();
+        test_no_host_format();
         test_TxGetScroll();
         test_notifications();
         test_set_selection_message();
