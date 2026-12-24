@@ -985,12 +985,13 @@ static const WCHAR *get_real_link_dest( const WCHAR *dest, WCHAR *buf, size_t bu
 {
     static const WCHAR system32W[] = L"\\system32\\";
     static const WCHAR syswow64W[] = L"\\syswow64\\";
-    static const WCHAR etcW[] = L"etc";
-    static const WCHAR catrootW[] = L"catroot";
-    static const WCHAR spoolW[] = L"spool";
+    /* the folders of system32 that 32-bit programs see too, as in ntdll's no_redirect; spoolss.dll is not in spool */
+    static const WCHAR * const no_redirect[] =
+        { L"catroot", L"catroot2", L"driversstore", L"drivers\\etc", L"logfiles", L"spool" };
     BOOL is_wow64 = FALSE;
     const WCHAR *p;
     size_t len;
+    unsigned int i;
 
     IsWow64Process( GetCurrentProcess(), &is_wow64 );
     if (!is_wow64 || !dest) return dest;
@@ -1001,10 +1002,11 @@ static const WCHAR *get_real_link_dest( const WCHAR *dest, WCHAR *buf, size_t bu
         if (p[0] == '\\' && !wcsnicmp( p, system32W, 10 ))
         {
             const WCHAR *rest = p + 10;
-            if (!wcsnicmp( rest, etcW, 3 ) ||
-                !wcsnicmp( rest, catrootW, 7 ) ||
-                !wcsnicmp( rest, spoolW, 5 ))
-                return dest; /* preserve exceptions */
+            for (i = 0; i < ARRAY_SIZE(no_redirect); i++)
+            {
+                size_t n = wcslen( no_redirect[i] );
+                if (!wcsnicmp( rest, no_redirect[i], n ) && (!rest[n] || rest[n] == '\\')) return dest;
+            }
 
             if (len + 1 > buf_chars) return dest;
             memcpy( buf, dest, (p - dest) * sizeof(WCHAR) );
