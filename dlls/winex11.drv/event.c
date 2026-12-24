@@ -748,6 +748,9 @@ static BOOL X11DRV_FocusIn( HWND hwnd, XEvent *xev )
 
     xim_set_focus( hwnd, TRUE );
 
+    /* the window can be in front since before it has the X focus */
+    x11drv_update_keyboard_layout();
+
     if (use_take_focus) return TRUE;
 
     if (!can_activate_window(hwnd))
