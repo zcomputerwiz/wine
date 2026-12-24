@@ -39,6 +39,7 @@ SOURCES = \
 	memory.c \
 	policies.c \
 	power_manager.c \
+	secondary_tile.c \
 	settings_classes.c \
 	standarddataformats.c \
 	static_factory.c \

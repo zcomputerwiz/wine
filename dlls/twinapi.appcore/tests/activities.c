@@ -195,6 +195,33 @@ static void test_UserActivityChannel(void)
     IUserActivityChannelStatics_Release( statics );
 }
 
+static void test_SecondaryTile(void)
+{
+    static const WCHAR *class_name = L"Windows.UI.StartScreen.SecondaryTile";
+    IAsyncOperation_IVectorView_SecondaryTile *operation;
+    ISecondaryTileStatics *statics;
+    boolean value;
+    HSTRING str;
+    HRESULT hr;
+
+    WindowsCreateString( class_name, wcslen( class_name ), &str );
+    hr = RoGetActivationFactory( str, &IID_ISecondaryTileStatics, (void **)&statics );
+    WindowsDeleteString( str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+
+    /* a program without a package has no tiles to ask for */
+    WindowsCreateString( L"wine", 4, &str );
+    hr = ISecondaryTileStatics_Exists( statics, str, &value );
+    ok( hr == HRESULT_FROM_WIN32( ERROR_NOT_FOUND ), "got hr %#lx.\n", hr );
+    hr = ISecondaryTileStatics_Exists( statics, NULL, &value );
+    ok( hr == HRESULT_FROM_WIN32( ERROR_NOT_FOUND ), "got hr %#lx.\n", hr );
+    WindowsDeleteString( str );
+    hr = ISecondaryTileStatics_FindAllAsync( statics, &operation );
+    ok( hr == HRESULT_FROM_WIN32( ERROR_NOT_FOUND ), "got hr %#lx.\n", hr );
+    ISecondaryTileStatics_Release( statics );
+}
+
 static void test_JumpList(void)
 {
     IVector_JumpListItem *items, *items2;
@@ -377,6 +404,7 @@ START_TEST(activities)
     hr = RoInitialize( RO_INIT_MULTITHREADED );
     ok( hr == S_OK, "RoInitialize failed, hr %#lx\n", hr );
 
+    test_SecondaryTile();
     test_UserActivityChannel();
     test_JumpList();
     test_UserActivityRequestManagerInterop();
