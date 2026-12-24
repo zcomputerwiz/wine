@@ -22,6 +22,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <wchar.h>
+#include <locale.h>
 
 #include "private.h"
 #include "winreg.h"
@@ -229,11 +230,32 @@ static IPropertyValueStatics *get_value_statics(void)
     return statics;
 }
 
+/* The decimal point of the stored numbers must not depend on what the program has set: ucrtbase is the program's, too. */
+static _locale_t c_locale(void)
+{
+    static _locale_t c_locale;
+    _locale_t old, locale;
+
+    if (c_locale) return c_locale;
+    locale = _create_locale( LC_ALL, "C" );
+    if (!(old = InterlockedCompareExchangePointer( (void **)&c_locale, locale, NULL ))) return locale;
+    _free_locale( locale );
+    return old;
+}
+
+/* As on Windows: a value has up to 8 KB, a composite value 64 KB with its names (by the sizes at which it is refused, an entry
+ * has 12 bytes and its name with the end, and takes a multiple of 8), a name 254 characters. The program gets an error for
+ * more, and the old value stays. */
+#define MAX_VALUE_SIZE     0x2000
+#define MAX_COMPOSITE_SIZE 0x10000
+#define MAX_NAME_LENGTH    254
+
 struct writer
 {
     WCHAR *text;
     size_t length, capacity;
     HRESULT failed; /* what the program gets then */
+    UINT64 size;    /* of the values as Windows counts them */
 };
 
 static void write_string( struct writer *w, const WCHAR *text )
@@ -260,7 +282,7 @@ static void write_format( struct writer *w, const WCHAR *format, ... )
     va_list args;
 
     va_start( args, format );
-    vswprintf( buffer, ARRAY_SIZE(buffer), format, args );
+    _vsnwprintf_l( buffer, ARRAY_SIZE(buffer), format, c_locale(), args );
     va_end( args );
     write_string( w, buffer );
 }
@@ -278,6 +300,7 @@ static void encode_entry( void *context, const WCHAR *key, IInspectable *value )
     write_format( w, L"%u:", (unsigned int)(inner.text ? wcslen( inner.text ) : 0) );
     if (inner.text) write_string( w, inner.text );
     if (inner.failed) w->failed = inner.failed;
+    w->size += (12 + (wcslen( key ) + 1) * sizeof(WCHAR) + inner.size + 7) & ~7;
     free( inner.text );
 }
 
@@ -337,8 +360,9 @@ static BOOL encode_array( struct writer *w, IPropertyValue *pv, PropertyType typ
         { \
             write_format( w, L"a%u:", type ); \
             write_bytes( w, values, count * sizeof(*values) ); \
-            CoTaskMemFree( values ); \
+            w->size = (UINT64)count * sizeof(*values); \
         } \
+        CoTaskMemFree( values ); \
         return TRUE; \
     }
     ARRAY_TYPES
@@ -356,6 +380,7 @@ static BOOL encode_array( struct writer *w, IPropertyValue *pv, PropertyType typ
 
             write_format( w, L"%u:", (unsigned int)wcslen( text ) );
             write_string( w, text );
+            w->size += sizeof(UINT32) + (wcslen( text ) + 1) * sizeof(WCHAR);
             WindowsDeleteString( values[i] );
         }
         CoTaskMemFree( values );
@@ -381,28 +406,29 @@ static void encode_value( struct writer *w, IInspectable *value )
         if (FAILED(IPropertyValue_get_Type( pv, &type ))) w->failed = E_FAIL;
         else switch (type)
         {
-        case PropertyType_UInt8:  { BYTE v; IPropertyValue_GetUInt8( pv, &v ); write_format( w, L"u1:%u", v ); break; }
-        case PropertyType_Int16:  { INT16 v; IPropertyValue_GetInt16( pv, &v ); write_format( w, L"i2:%d", v ); break; }
-        case PropertyType_UInt16: { UINT16 v; IPropertyValue_GetUInt16( pv, &v ); write_format( w, L"u2:%u", v ); break; }
-        case PropertyType_Int32:  { INT32 v; IPropertyValue_GetInt32( pv, &v ); write_format( w, L"i4:%d", v ); break; }
-        case PropertyType_UInt32: { UINT32 v; IPropertyValue_GetUInt32( pv, &v ); write_format( w, L"u4:%u", v ); break; }
-        case PropertyType_Int64:  { INT64 v; IPropertyValue_GetInt64( pv, &v ); write_format( w, L"i8:%I64d", v ); break; }
-        case PropertyType_UInt64: { UINT64 v; IPropertyValue_GetUInt64( pv, &v ); write_format( w, L"u8:%I64u", v ); break; }
-        case PropertyType_Single: { FLOAT v; IPropertyValue_GetSingle( pv, &v ); swprintf( buffer, ARRAY_SIZE(buffer), L"f4:%.9g", v ); write_string( w, buffer ); break; }
-        case PropertyType_Double: { DOUBLE v; IPropertyValue_GetDouble( pv, &v ); swprintf( buffer, ARRAY_SIZE(buffer), L"f8:%.17g", v ); write_string( w, buffer ); break; }
-        case PropertyType_Boolean: { boolean v; IPropertyValue_GetBoolean( pv, &v ); write_string( w, v ? L"b:1" : L"b:0" ); break; }
-        case PropertyType_Char16: { WCHAR v; IPropertyValue_GetChar16( pv, &v ); write_format( w, L"c:%u", v ); break; }
-        case PropertyType_DateTime: { DateTime v; IPropertyValue_GetDateTime( pv, &v ); write_format( w, L"dt:%I64d", v.UniversalTime ); break; }
-        case PropertyType_TimeSpan: { TimeSpan v; IPropertyValue_GetTimeSpan( pv, &v ); write_format( w, L"ts:%I64d", v.Duration ); break; }
-        case PropertyType_Guid: { GUID v; IPropertyValue_GetGuid( pv, &v ); StringFromGUID2( &v, buffer, ARRAY_SIZE(buffer) ); write_string( w, L"g:" ); write_string( w, buffer ); break; }
-        case PropertyType_Point: { Point v; IPropertyValue_GetPoint( pv, &v ); write_format( w, L"pt:%.9g,%.9g", v.X, v.Y ); break; }
-        case PropertyType_Size: { Size v; IPropertyValue_GetSize( pv, &v ); write_format( w, L"sz:%.9g,%.9g", v.Width, v.Height ); break; }
-        case PropertyType_Rect: { Rect v; IPropertyValue_GetRect( pv, &v ); write_format( w, L"rc:%.9g,%.9g,%.9g,%.9g", v.X, v.Y, v.Width, v.Height ); break; }
+        case PropertyType_UInt8:  { BYTE v; IPropertyValue_GetUInt8( pv, &v ); write_format( w, L"u1:%u", v ); w->size = sizeof(v); break; }
+        case PropertyType_Int16:  { INT16 v; IPropertyValue_GetInt16( pv, &v ); write_format( w, L"i2:%d", v ); w->size = sizeof(v); break; }
+        case PropertyType_UInt16: { UINT16 v; IPropertyValue_GetUInt16( pv, &v ); write_format( w, L"u2:%u", v ); w->size = sizeof(v); break; }
+        case PropertyType_Int32:  { INT32 v; IPropertyValue_GetInt32( pv, &v ); write_format( w, L"i4:%d", v ); w->size = sizeof(v); break; }
+        case PropertyType_UInt32: { UINT32 v; IPropertyValue_GetUInt32( pv, &v ); write_format( w, L"u4:%u", v ); w->size = sizeof(v); break; }
+        case PropertyType_Int64:  { INT64 v; IPropertyValue_GetInt64( pv, &v ); write_format( w, L"i8:%I64d", v ); w->size = sizeof(v); break; }
+        case PropertyType_UInt64: { UINT64 v; IPropertyValue_GetUInt64( pv, &v ); write_format( w, L"u8:%I64u", v ); w->size = sizeof(v); break; }
+        case PropertyType_Single: { FLOAT v; IPropertyValue_GetSingle( pv, &v ); write_format( w, L"f4:%.9g", v ); w->size = sizeof(v); break; }
+        case PropertyType_Double: { DOUBLE v; IPropertyValue_GetDouble( pv, &v ); write_format( w, L"f8:%.17g", v ); w->size = sizeof(v); break; }
+        case PropertyType_Boolean: { boolean v; IPropertyValue_GetBoolean( pv, &v ); write_string( w, v ? L"b:1" : L"b:0" ); w->size = sizeof(v); break; }
+        case PropertyType_Char16: { WCHAR v; IPropertyValue_GetChar16( pv, &v ); write_format( w, L"c:%u", v ); w->size = sizeof(v); break; }
+        case PropertyType_DateTime: { DateTime v; IPropertyValue_GetDateTime( pv, &v ); write_format( w, L"dt:%I64d", v.UniversalTime ); w->size = sizeof(v); break; }
+        case PropertyType_TimeSpan: { TimeSpan v; IPropertyValue_GetTimeSpan( pv, &v ); write_format( w, L"ts:%I64d", v.Duration ); w->size = sizeof(v); break; }
+        case PropertyType_Guid: { GUID v; IPropertyValue_GetGuid( pv, &v ); StringFromGUID2( &v, buffer, ARRAY_SIZE(buffer) ); write_string( w, L"g:" ); write_string( w, buffer ); w->size = sizeof(v); break; }
+        case PropertyType_Point: { Point v; IPropertyValue_GetPoint( pv, &v ); write_format( w, L"pt:%.9g,%.9g", v.X, v.Y ); w->size = sizeof(v); break; }
+        case PropertyType_Size: { Size v; IPropertyValue_GetSize( pv, &v ); write_format( w, L"sz:%.9g,%.9g", v.Width, v.Height ); w->size = sizeof(v); break; }
+        case PropertyType_Rect: { Rect v; IPropertyValue_GetRect( pv, &v ); write_format( w, L"rc:%.9g,%.9g,%.9g,%.9g", v.X, v.Y, v.Width, v.Height ); w->size = sizeof(v); break; }
         case PropertyType_String:
             if (SUCCEEDED(IPropertyValue_GetString( pv, &text )))
             {
                 write_string( w, L"s:" );
                 write_string( w, WindowsGetStringRawBuffer( text, NULL ) );
+                w->size = (WindowsGetStringLen( text ) + 1) * sizeof(WCHAR);
                 WindowsDeleteString( text );
             }
             else w->failed = E_FAIL;
@@ -413,6 +439,7 @@ static void encode_value( struct writer *w, IInspectable *value )
             w->failed = HRESULT_FROM_WIN32( ERROR_UNSUPPORTED_TYPE );
         }
         IPropertyValue_Release( pv );
+        if (!w->failed && w->size > MAX_VALUE_SIZE) w->failed = HRESULT_FROM_WIN32( ERROR_STATE_SETTING_VALUE_SIZE_LIMIT_EXCEEDED );
         return;
     }
     if (SUCCEEDED(IInspectable_QueryInterface( value, &IID_IPropertySet, (void **)&set )))
@@ -430,6 +457,7 @@ static void encode_value( struct writer *w, IInspectable *value )
         write_format( w, L"o:%u:", count );
         if (entries.text) write_string( w, entries.text );
         if (entries.failed) w->failed = entries.failed;
+        else if (entries.size + 8 > MAX_COMPOSITE_SIZE) w->failed = HRESULT_FROM_WIN32( ERROR_STATE_COMPOSITE_SETTING_VALUE_SIZE_LIMIT_EXCEEDED );
         free( entries.text );
         IPropertySet_Release( set );
         return;
@@ -489,7 +517,7 @@ static BOOL read_floats( const WCHAR *text, FLOAT *values, UINT32 count )
 
     for (i = 0; i < count; i++)
     {
-        values[i] = wcstod( text, &end );
+        values[i] = _wcstod_l( text, &end, c_locale() );
         if (end == text || *end != (i + 1 < count ? ',' : 0)) return FALSE;
         text = end + 1;
     }
@@ -591,8 +619,8 @@ static HRESULT decode_value( const WCHAR *text, size_t len, IInspectable **value
         else if (!wcscmp( copy, L"u1" )) hr = IPropertyValueStatics_CreateUInt8( statics, wcstoul( data, NULL, 10 ), value );
         else if (!wcscmp( copy, L"i8" )) hr = IPropertyValueStatics_CreateInt64( statics, _wcstoi64( data, NULL, 10 ), value );
         else if (!wcscmp( copy, L"u8" )) hr = IPropertyValueStatics_CreateUInt64( statics, _wcstoui64( data, NULL, 10 ), value );
-        else if (!wcscmp( copy, L"f4" )) hr = IPropertyValueStatics_CreateSingle( statics, wcstod( data, NULL ), value );
-        else if (!wcscmp( copy, L"f8" )) hr = IPropertyValueStatics_CreateDouble( statics, wcstod( data, NULL ), value );
+        else if (!wcscmp( copy, L"f4" )) hr = IPropertyValueStatics_CreateSingle( statics, _wcstod_l( data, NULL, c_locale() ), value );
+        else if (!wcscmp( copy, L"f8" )) hr = IPropertyValueStatics_CreateDouble( statics, _wcstod_l( data, NULL, c_locale() ), value );
         else if (!wcscmp( copy, L"b" )) hr = IPropertyValueStatics_CreateBoolean( statics, data[0] == '1', value );
         else if (!wcscmp( copy, L"c" )) hr = IPropertyValueStatics_CreateChar16( statics, wcstoul( data, NULL, 10 ), value );
         else if (!wcscmp( copy, L"dt" ))
@@ -611,7 +639,7 @@ static HRESULT decode_value( const WCHAR *text, size_t len, IInspectable **value
         {
             GUID guid;
 
-            if (SUCCEEDED(hr = CLSIDFromString( data, &guid ))) hr = IPropertyValueStatics_CreateGuid( statics, guid, value );
+            if (SUCCEEDED(hr = IIDFromString( data, &guid ))) hr = IPropertyValueStatics_CreateGuid( statics, guid, value );
         }
         else if (!wcscmp( copy, L"pt" ))
         {
@@ -794,6 +822,7 @@ static HRESULT settings_insert( void *context, const WCHAR *key, IInspectable *v
     HKEY hkey;
 
     if (!key[0]) return HRESULT_FROM_WIN32( ERROR_BAD_PATHNAME );
+    if (wcslen( key ) > MAX_NAME_LENGTH) return HRESULT_FROM_WIN32( ERROR_STATE_SETTING_NAME_SIZE_LIMIT_EXCEEDED );
     encode_value( &text, value );
     if (text.failed || !text.text)
     {
