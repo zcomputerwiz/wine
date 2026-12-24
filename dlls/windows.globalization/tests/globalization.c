@@ -1599,8 +1599,18 @@ static void check_datetime_( int line, IDateTimeFormatterFactory *factory, const
     IDateTimeFormatter_Release( formatter );
 }
 
+#define LRM L"\x200e"
+
 static void test_DateTimeFormatter(void)
 {
+    static const WCHAR *const refused[] =
+    {
+        L"nonsense", L"minute", L"second", L"minute second", L"hour second", L"day year",
+        L"dayofweek month", L"dayofweek year", L"year hour", L"day hour minute", L"day day", L"shortdate year",
+        L"ShortDate", L"month.integer", L"day.integer", L"year.numeric", L"shorttime timezone.full", L"{hour}",
+        L"{hour.integer", L"{nonsense}", L"{YEAR.FULL}", L"{hour.integer(0)}", L"{hour.integer(10)}", L"{year.full()}",
+        L"a{b}", L"}", L"text only",
+    };
     static const WCHAR *class_name = L"Windows.Globalization.DateTimeFormatting.DateTimeFormatter";
     IDateTimeFormatterStatics *statics;
     IDateTimeFormatterFactory *creator;
@@ -1608,6 +1618,7 @@ static void test_DateTimeFormatter(void)
     IActivationFactory *factory;
     IInspectable *instance;
     DateTime when;
+    unsigned int i;
     HSTRING str;
     HRESULT hr;
     YearFormat year;
@@ -1625,23 +1636,109 @@ static void test_DateTimeFormatter(void)
     ok( hr == S_OK, "got hr %#lx.\n", hr );
 
     /* en-US, 12 hours, UTC */
-    check_datetime( creator, L"shortdate", L"11/17/2026" );
-    check_datetime( creator, L"longdate", L"Tuesday, November 17, 2026" );
-    check_datetime( creator, L"shorttime", L"3:45 PM" );
-    check_datetime( creator, L"longtime", L"3:45:30 PM" );
-    check_datetime( creator, L"year", L"2026" );
-    check_datetime( creator, L"year.abbreviated", L"26" );
-    check_datetime( creator, L"month.full", L"November" );
-    check_datetime( creator, L"month.abbreviated day", L"Nov 17" );
-    check_datetime( creator, L"month.numeric day", L"11/17" );
-    check_datetime( creator, L"day", L"17" );
-    check_datetime( creator, L"dayofweek.full", L"Tuesday" );
-    check_datetime( creator, L"dayofweek.abbreviated", L"Tue" );
-    check_datetime( creator, L"day dayofweek.full month year", L"Tuesday, November 17, 2026" );
-    check_datetime( creator, L"shortdate shorttime", L"11/17/2026 3:45 PM" );
-    check_datetime( creator, L"hour", L"3 PM" );
-    check_datetime( creator, L"minute second", L"45:30" );
-    check_datetime( creator, L"nonsense", L"11/17/2026" );
+    check_datetime( creator, L"shortdate", LRM L"11" LRM L"/" LRM L"17" LRM L"/" LRM L"2026" );
+    check_datetime( creator, L"longdate", LRM L"Tuesday" LRM L", " LRM L"November" LRM L" " LRM L"17" LRM L", " LRM L"2026" );
+    check_datetime( creator, L"shorttime", LRM L"3" LRM L":" LRM L"45" LRM L" " LRM L"PM" );
+    check_datetime( creator, L"longtime", LRM L"3" LRM L":" LRM L"45" LRM L":" LRM L"30" LRM L" " LRM L"PM" );
+    check_datetime( creator, L"year", LRM L"2026" );
+    check_datetime( creator, L"year.full", LRM L"2026" );
+    check_datetime( creator, L"year.abbreviated", LRM L"26" );
+    check_datetime( creator, L"month", LRM L"November" );
+    check_datetime( creator, L"month.full", LRM L"November" );
+    check_datetime( creator, L"month.numeric", LRM L"11" );
+    check_datetime( creator, L"month.abbreviated day", LRM L"Nov" LRM L" " LRM L"17" );
+    check_datetime( creator, L"month.numeric day", LRM L"11" LRM L"/" LRM L"17" );
+    check_datetime( creator, L"month day", LRM L"November" LRM L" " LRM L"17" );
+    check_datetime( creator, L"month year", LRM L"November" LRM L" " LRM L"2026" );
+    check_datetime( creator, L"month.numeric year", LRM L"November" LRM L" " LRM L"2026" );
+    check_datetime( creator, L"year.abbreviated month day", LRM L"11" LRM L"/" LRM L"17" LRM L"/" LRM L"26" );
+    check_datetime( creator, L"day", LRM L"17" );
+    check_datetime( creator, L"dayofweek.full", LRM L"Tuesday" );
+    check_datetime( creator, L"dayofweek.abbreviated", LRM L"Tue" );
+    check_datetime( creator, L"dayofweek day", LRM L"Tue" LRM L" " LRM L"17" );
+    check_datetime( creator, L"day dayofweek.full month year", LRM L"Tuesday" LRM L", " LRM L"November" LRM L" " LRM L"17" LRM L", " LRM L"2026" );
+    check_datetime( creator, L"dayofweek.abbreviated month.abbreviated day", LRM L"Tue" LRM L", " LRM L"Nov" LRM L" " LRM L"17" );
+    check_datetime( creator, L"dayofweek hour minute", LRM L"Tuesday" LRM L" " LRM L"3" LRM L":" LRM L"45" LRM L" " LRM L"PM" );
+    check_datetime( creator, L"shortdate shorttime", LRM L"11" LRM L"/" LRM L"17" LRM L"/" LRM L"2026" LRM L" " LRM L"3" LRM L":" LRM L"45" LRM L" " LRM L"PM" );
+    check_datetime( creator, L"shorttime shortdate", LRM L"11" LRM L"/" LRM L"17" LRM L"/" LRM L"2026" LRM L" " LRM L"3" LRM L":" LRM L"45" LRM L" " LRM L"PM" );
+    check_datetime( creator, L"hour", LRM L"3" LRM L" " LRM L"PM" );
+    check_datetime( creator, L"hour timezone", LRM L"3" LRM L" " LRM L"PM" LRM L" " LRM L"UTC" );
+    check_datetime( creator, L"timezone.full", LRM L"Coordinated Universal Time" );
+    check_datetime( creator, L"{hour.integer}:{minute.integer(2)}", L"3:45" );
+    check_datetime( creator, L"{hour.integer(2)}{period.abbreviated(1)}", L"03P" );
+    check_datetime( creator, L"at {hour.integer} o'clock", L"at 3 o'clock" );
+    check_datetime( creator, L"{second.integer(3)}", L"030" );
+    check_datetime( creator, L"{month.integer(1)}/{day.integer}/{year.abbreviated}", L"11/17/26" );
+    check_datetime( creator, L"{month.solo.abbreviated} {year.full(2)}", L"Nov 2026" );
+    check_datetime( creator, L"{dayofweek.abbreviated(2)} {dayofweek.solo.full}", L"Tu Tuesday" );
+    check_datetime( creator, L"{timezone.abbreviated}", L"UTC" );
+    check_datetime( creator, L"{openbrace}{day.integer}{closebrace}", L"{17}" );
+    check_datetime( creator, L"{day.integer}}", L"17}" );
+
+    for (i = 0; i < ARRAY_SIZE(refused); i++)
+    {
+        static const WCHAR *en_us[] = { L"en-US" };
+        struct hstring_iterable languages;
+
+        hstring_iterable_init( &languages, en_us, 1 );
+        formatter = (void *)0xdeadbeef;
+        hr = IDateTimeFormatterFactory_CreateDateTimeFormatterContext( creator, hstr( refused[i] ), &languages.IIterable_HSTRING_iface,
+                                                                       hstr( L"US" ), hstr( L"GregorianCalendar" ), hstr( L"12HourClock" ),
+                                                                       &formatter );
+        ok( hr == E_INVALIDARG, "%s: got hr %#lx.\n", debugstr_w( refused[i] ), hr );
+        if (SUCCEEDED(hr)) IDateTimeFormatter_Release( formatter );
+    }
+
+    /* a pattern has no template; a template's words are sorted */
+    formatter = create_date_time_formatter( creator, L"{hour.integer}", L"24HourClock" );
+    if (formatter)
+    {
+        IVectorView_HSTRING *patterns;
+        IDateTimeFormatter2 *formatter2;
+        HourFormat hour = 9;
+
+        check_str( IDateTimeFormatter_get_Template( formatter, &str ), L"" );
+        hr = IDateTimeFormatter_get_Patterns( formatter, &patterns );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        check_str( IVectorView_HSTRING_GetAt( patterns, 0, &str ), L"{hour.integer}" );
+        IVectorView_HSTRING_Release( patterns );
+        hr = IDateTimeFormatter_get_IncludeHour( formatter, &hour );
+        ok( hr == S_OK && hour == HourFormat_None, "got hr %#lx, %d.\n", hr, hour );
+
+        /* other time zones, and one that does not exist */
+        IDateTimeFormatter_QueryInterface( formatter, &IID_IDateTimeFormatter2, (void **)&formatter2 );
+        when.UniversalTime = datetime( 2026, 7, 17, 15, 45, 30, 0 );
+        check_str( IDateTimeFormatter2_FormatUsingTimeZone( formatter2, when, hstr( L"America/New_York" ), &str ), L"11" );
+        check_str( IDateTimeFormatter2_FormatUsingTimeZone( formatter2, when, hstr( L"Europe/London" ), &str ), L"16" );
+        check_str( IDateTimeFormatter2_FormatUsingTimeZone( formatter2, when, hstr( L"Asia/Tokyo" ), &str ), L"0" );
+        hr = IDateTimeFormatter2_FormatUsingTimeZone( formatter2, when, hstr( L"Nowhere/Land" ), &str );
+        ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
+        IDateTimeFormatter2_Release( formatter2 );
+        IDateTimeFormatter_Release( formatter );
+    }
+    formatter = create_date_time_formatter( creator, L"minute hour", L"24HourClock" );
+    if (formatter)
+    {
+        IVectorView_HSTRING *patterns;
+
+        check_str( IDateTimeFormatter_get_Template( formatter, &str ), L"hour minute" );
+        hr = IDateTimeFormatter_get_Patterns( formatter, &patterns );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        check_str( IVectorView_HSTRING_GetAt( patterns, 0, &str ), LRM L"{hour.integer}" LRM L":" LRM L"{minute.integer(2)}" );
+        IVectorView_HSTRING_Release( patterns );
+        IDateTimeFormatter_Release( formatter );
+    }
+    formatter = create_date_time_formatter( creator, L"hour", L"24HourClock" );
+    if (formatter)
+    {
+        IVectorView_HSTRING *patterns;
+
+        hr = IDateTimeFormatter_get_Patterns( formatter, &patterns );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        check_str( IVectorView_HSTRING_GetAt( patterns, 0, &str ), LRM L"{hour.integer}" LRM L":" LRM L"00" );
+        IVectorView_HSTRING_Release( patterns );
+        IDateTimeFormatter_Release( formatter );
+    }
 
     formatter = create_date_time_formatter( creator, L"shorttime", L"24HourClock" );
     if (formatter)
@@ -1651,7 +1748,7 @@ static void test_DateTimeFormatter(void)
 
         IDateTimeFormatter_QueryInterface( formatter, &IID_IDateTimeFormatter2, (void **)&formatter2 );
         when.UniversalTime = datetime( 2026, 11, 17, 15, 45, 30, 0 );
-        check_str( IDateTimeFormatter2_FormatUsingTimeZone( formatter2, when, zone, &str ), L"15:45" );
+        check_str( IDateTimeFormatter2_FormatUsingTimeZone( formatter2, when, zone, &str ), LRM L"15" LRM L":" LRM L"45" );
         check_str( IDateTimeFormatter_get_Clock( formatter, &str ), L"24HourClock" );
         check_str( IDateTimeFormatter_get_Calendar( formatter, &str ), L"GregorianCalendar" );
         check_str( IDateTimeFormatter_get_Template( formatter, &str ), L"shorttime" );
