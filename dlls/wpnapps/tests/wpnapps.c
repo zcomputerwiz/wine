@@ -31,6 +31,7 @@
 
 #include <notificationactivationcallback.h>
 #define WIDL_using_Windows_Foundation
+#define WIDL_using_Windows_Foundation_Collections
 #include <windows.foundation.h>
 #define WIDL_using_Windows_Data_Xml_Dom
 #include <windows.data.xml.dom.h>
@@ -361,6 +362,83 @@ static void aumid_cleanup_notification_callback( const WCHAR *aumid, DWORD regis
     free( key );
 }
 
+/* a program without a package identity; reads only */
+static void test_toast_notifier(void)
+{
+    static const WCHAR *class_name = RuntimeClass_Windows_UI_Notifications_ToastNotificationManager;
+    static const WCHAR *notifier_name = RuntimeClass_Windows_UI_Notifications_ToastNotifier;
+    IVectorView_ScheduledToastNotification *view;
+    IIterable_ScheduledToastNotification *iterable;
+    IIterator_ScheduledToastNotification *iterator;
+    IToastNotificationManagerStatics *statics;
+    IScheduledToastNotification *item;
+    IToastNotifier *notifier;
+    HSTRING_HEADER str_hdr;
+    boolean current;
+    UINT32 size;
+    HSTRING str;
+    HRESULT hr;
+
+    WindowsCreateStringReference( class_name, wcslen( class_name ), &str_hdr, &str );
+    hr = RoGetActivationFactory( str, &IID_IToastNotificationManagerStatics, (void **)&statics );
+    if (hr == REGDB_E_CLASSNOTREG)
+    {
+        win_skip( "%s is not registered\n", debugstr_w( class_name ) );
+        return;
+    }
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+
+    notifier = (IToastNotifier *)0xdeadbeef;
+    hr = IToastNotificationManagerStatics_CreateToastNotifier( statics, &notifier );
+    ok( hr == HRESULT_FROM_WIN32( ERROR_NOT_FOUND ), "got hr %#lx\n", hr );
+    ok( !notifier, "got %p\n", notifier );
+
+    notifier = (IToastNotifier *)0xdeadbeef;
+    hr = IToastNotificationManagerStatics_CreateToastNotifierWithId( statics, NULL, &notifier );
+    ok( hr == E_INVALIDARG, "got hr %#lx\n", hr );
+    ok( !notifier, "got %p\n", notifier );
+
+    WindowsCreateStringReference( L"Wine.Test.Unknown", 17, &str_hdr, &str );
+    hr = IToastNotificationManagerStatics_CreateToastNotifierWithId( statics, str, &notifier );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    hr = IToastNotifier_GetRuntimeClassName( notifier, &str );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    ok( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), notifier_name ), "got %s\n", debugstr_hstring( str ) );
+    WindowsDeleteString( str );
+
+    check_interface( notifier, &IID_IAgileObject, FALSE );
+    hr = IToastNotifier_GetScheduledToastNotifications( notifier, &view );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    check_interface( view, &IID_IAgileObject, FALSE );
+    size = 0xdeadbeef;
+    hr = IVectorView_ScheduledToastNotification_get_Size( view, &size );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    ok( !size, "got %u\n", size );
+    hr = IVectorView_ScheduledToastNotification_GetAt( view, 0, &item );
+    ok( hr == E_BOUNDS, "got hr %#lx\n", hr );
+    hr = IVectorView_ScheduledToastNotification_QueryInterface( view, &IID_IIterable_ScheduledToastNotification, (void **)&iterable );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    hr = IIterable_ScheduledToastNotification_First( iterable, &iterator );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    current = TRUE;
+    hr = IIterator_ScheduledToastNotification_get_HasCurrent( iterator, &current );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    ok( !current, "got %d\n", current );
+    current = TRUE;
+    hr = IIterator_ScheduledToastNotification_MoveNext( iterator, &current );
+    ok( hr == E_BOUNDS, "got hr %#lx\n", hr );
+    ok( !current, "got %d\n", current );
+    item = (IScheduledToastNotification *)0xdeadbeef;
+    hr = IIterator_ScheduledToastNotification_get_Current( iterator, &item );
+    ok( hr == E_BOUNDS, "got hr %#lx\n", hr );
+    ok( !item, "got %p\n", item );
+    IIterator_ScheduledToastNotification_Release( iterator );
+    IIterable_ScheduledToastNotification_Release( iterable );
+    IVectorView_ScheduledToastNotification_Release( view );
+    IToastNotifier_Release( notifier );
+    IToastNotificationManagerStatics_Release( statics );
+}
+
 static void test_ToastNotificationManager( const WCHAR *aumid )
 {
     static const WCHAR *class_name_manager = RuntimeClass_Windows_UI_Notifications_ToastNotificationManager;
@@ -486,6 +564,8 @@ START_TEST(wpnapps)
 
     hr = RoInitialize( RO_INIT_MULTITHREADED );
     ok( hr == S_OK, "RoInitialize failed, hr %#lx\n", hr );
+
+    test_toast_notifier();
 
     pSetCurrentProcessExplicitAppUserModelID = (void *)GetProcAddress( hshcore, "SetCurrentProcessExplicitAppUserModelID" );
 
