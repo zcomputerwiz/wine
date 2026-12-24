@@ -2376,8 +2376,10 @@ static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEV
     }
 
     /* The saved mode is of the old layout as well: a changed size or orientation replaces it, a moved monitor only gives it
-     * the new position (the user's saved resolution stays), or a reset to it would put the monitor back. */
-    if (current == &detached || shape_changed || !read_source_mode( source->key, ENUM_REGISTRY_SETTINGS, &dummy ))
+     * the new position (the user's saved resolution stays), or a reset to it would put the monitor back. One that was away has
+     * none: a reset would detach it, or fail when that is every monitor (BINT-88). */
+    if (current == &detached || shape_changed || !read_source_mode( source->key, ENUM_REGISTRY_SETTINGS, &dummy ) ||
+        is_detached_mode( &dummy ))
         write_source_mode( source->key, ENUM_REGISTRY_SETTINGS, current );
     else if (pos_changed)
     {
