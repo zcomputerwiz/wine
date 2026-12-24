@@ -398,10 +398,10 @@ static void load_service_security(HKEY hKey, struct service_entry *entry)
     BYTE *sd = NULL;
     HKEY key;
 
+    entry->security_error = 0;
     if ((err = open_service_security_key(hKey, FALSE, &key)))
     {
-        if (err != ERROR_FILE_NOT_FOUND)
-            WINE_ERR("%s: security descriptor not used, error %lu\n", wine_dbgstr_w(entry->name), err);
+        if (err != ERROR_FILE_NOT_FOUND) entry->security_error = err;
         return;
     }
     if (!RegQueryValueExW(key, L"Security", NULL, &type, NULL, &size))
@@ -415,11 +415,20 @@ static void load_service_security(HKEY hKey, struct service_entry *entry)
         }
         else
         {
-            WINE_ERR("%s: invalid security descriptor, not used\n", wine_dbgstr_w(entry->name));
+            entry->security_error = ERROR_INVALID_SECURITY_DESCR;
             free(sd);
         }
     }
     RegCloseKey(key);
+}
+
+/* Once for each service: its descriptor is read again whenever the service is opened, and whoever may make keys below
+ * the service's could fill the log otherwise. */
+static void report_service_security(struct service_entry *entry)
+{
+    if (!entry->security_error || entry->security_reported) return;
+    entry->security_reported = TRUE;
+    WINE_ERR("%s: security descriptor not used, error %lu\n", wine_dbgstr_w(entry->name), entry->security_error);
 }
 
 /* Read the descriptor of a service again: somebody may have written it to the registry since the service was loaded, an
@@ -437,6 +446,8 @@ void service_reload_security(struct service_entry *entry)
         free(entry->security);
         entry->security = fresh.security;
         entry->security_size = fresh.security_size;
+        entry->security_error = fresh.security_error;
+        report_service_security(entry);
     }
     service_unlock(entry);
 }
@@ -1200,6 +1211,7 @@ static DWORD scmdatabase_load_services(struct scmdatabase *db)
         if (err != ERROR_SUCCESS) break;
 
         report_misplaced_security(db, szName);
+        report_service_security(entry);
         list_add_tail(&db->services, &entry->entry);
         release_service(entry);
     }
@@ -1217,6 +1229,7 @@ DWORD scmdatabase_load_service(struct scmdatabase *db, const WCHAR *name, struct
     if (scmdatabase_find_service(db, name)) return ERROR_SERVICE_EXISTS;
     if ((err = load_one_service(db, name, ret))) return err == ERROR_FILE_NOT_FOUND ? ERROR_SERVICE_DOES_NOT_EXIST : err;
     list_add_tail(&db->services, &(*ret)->entry);
+    report_service_security(*ret);
     return ERROR_SUCCESS;
 }
 
@@ -1254,6 +1267,8 @@ DWORD service_reload_config(struct service_entry *entry)
     TAKE(session_service);
     TAKE(session0_start_only);
     TAKE(security_size);
+    TAKE(security_error);
+    report_service_security(entry);
     if (entry->status.dwCurrentState == SERVICE_STOPPED) entry->status.dwServiceType = entry->config.dwServiceType;
     service_unlock(entry);
     free_service_entry(fresh);  /* now holding the old values */

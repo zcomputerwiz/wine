@@ -78,6 +78,8 @@ struct service_entry
     BOOL session0_start_only;          /* WineExplorer: the WexStartInSession0Only value: auto-started only in session 0 */
     BYTE *security;                    /* self-relative security descriptor from the "Security" subkey, NULL for the native default */
     DWORD security_size;
+    DWORD security_error;              /* why the subkey's descriptor is not used, 0 if it is or there is none */
+    BOOL security_reported;            /* that is in the log already */
     struct list handles;
 };
 
