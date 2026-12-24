@@ -7,5 +7,6 @@ SOURCES = \
 	content.c \
 	main.c \
 	shell.c \
+	tile.c \
 	toast.c \
 	toast_notification.c

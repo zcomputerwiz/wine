@@ -32,6 +32,8 @@ extern IActivationFactory *toast_manager_factory;
 extern IActivationFactory *toast_notification_factory;
 extern IActivationFactory *badge_manager_factory;
 extern IActivationFactory *badge_notification_factory;
+extern IActivationFactory *tile_manager_factory;
+extern IActivationFactory *tile_notification_factory;
 
 /* toast.c */
 #define TOAST_TAG_MAX       64      /* Tag and Group, each */

@@ -25,6 +25,8 @@ namespace Windows.UI.Notifications
 {
     runtimeclass BadgeNotification;
     runtimeclass BadgeUpdateManager;
+    runtimeclass TileNotification;
+    runtimeclass TileUpdateManager;
     runtimeclass ToastNotificationManager;
     runtimeclass ToastNotification;
 }

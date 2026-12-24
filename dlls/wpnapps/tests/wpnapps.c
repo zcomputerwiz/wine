@@ -594,6 +594,82 @@ done:
     IToastNotificationManagerStatics_Release( statics );
 }
 
+static void test_tiles(void)
+{
+    static const WCHAR manager_name[] = L"Windows.UI.Notifications.TileUpdateManager", notification_name[] = L"Windows.UI.Notifications.TileNotification",
+                       document_name[] = L"Windows.Data.Xml.Dom.XmlDocument";
+    IVectorView_ScheduledTileNotification *scheduled;
+    ITileUpdateManagerStatics *manager;
+    ITileNotificationFactory *factory;
+    ITileNotification *notification;
+    ITileUpdater2 *updater2;
+    IInspectable *inspectable;
+    ITileUpdater *updater;
+    IXmlDocument *document;
+    UINT32 size;
+    HSTRING str;
+    HRESULT hr;
+
+    WindowsCreateString( manager_name, ARRAY_SIZE(manager_name) - 1, &str );
+    hr = RoGetActivationFactory( str, &IID_ITileUpdateManagerStatics, (void **)&manager );
+    WindowsDeleteString( str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+
+    /* a program without a package has no tile */
+    updater = (void *)0xdeadbeef;
+    hr = ITileUpdateManagerStatics_CreateTileUpdaterForApplication( manager, &updater );
+    ok( hr == HRESULT_FROM_WIN32( ERROR_NOT_FOUND ), "got hr %#lx.\n", hr );
+    hr = ITileUpdateManagerStatics_CreateTileUpdaterForApplicationWithId( manager, NULL, &updater );
+    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
+
+    WindowsCreateString( L"Wine.Test", 9, &str );
+    hr = ITileUpdateManagerStatics_CreateTileUpdaterForApplicationWithId( manager, str, &updater );
+    WindowsDeleteString( str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        hr = ITileUpdater_GetScheduledTileNotifications( updater, &scheduled );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        size = 1;
+        hr = IVectorView_ScheduledTileNotification_get_Size( scheduled, &size );
+        ok( hr == S_OK && !size, "got hr %#lx, size %u.\n", hr, size );
+        IVectorView_ScheduledTileNotification_Release( scheduled );
+        hr = ITileUpdater_QueryInterface( updater, &IID_ITileUpdater2, (void **)&updater2 );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ITileUpdater2_Release( updater2 );
+        ITileUpdater_Release( updater );
+    }
+    ITileUpdateManagerStatics_Release( manager );
+
+    WindowsCreateString( document_name, ARRAY_SIZE(document_name) - 1, &str );
+    hr = RoActivateInstance( str, &inspectable );
+    WindowsDeleteString( str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInspectable_QueryInterface( inspectable, &IID_IXmlDocument, (void **)&document );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IInspectable_Release( inspectable );
+    WindowsCreateString( notification_name, ARRAY_SIZE(notification_name) - 1, &str );
+    hr = RoGetActivationFactory( str, &IID_ITileNotificationFactory, (void **)&factory );
+    WindowsDeleteString( str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = ITileNotificationFactory_CreateTileNotification( factory, document, &notification );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    str = (HSTRING)0xdeadbeef;
+    hr = ITileNotification_get_Tag( notification, &str );
+    ok( hr == S_OK && !str, "got hr %#lx, %p.\n", hr, str );
+    WindowsCreateString( L"12345678901234567", 17, &str );
+    hr = ITileNotification_put_Tag( notification, str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsDeleteString( str );
+    hr = ITileNotification_get_Tag( notification, &str );
+    ok( hr == S_OK && WindowsGetStringLen( str ) == 17, "got hr %#lx, %s.\n", hr, debugstr_w( WindowsGetStringRawBuffer( str, NULL ) ) );
+    WindowsDeleteString( str );
+    ITileNotification_Release( notification );
+    ITileNotificationFactory_Release( factory );
+    IXmlDocument_Release( document );
+}
+
 START_TEST(wpnapps)
 {
     static const WCHAR *aumid = L"WineHQ.Wine.Test.WpnApps";
@@ -616,6 +692,7 @@ START_TEST(wpnapps)
 
     test_toast_notifier();
     test_badges();
+    test_tiles();
 
     pSetCurrentProcessExplicitAppUserModelID = (void *)GetProcAddress( hshcore, "SetCurrentProcessExplicitAppUserModelID" );
 
