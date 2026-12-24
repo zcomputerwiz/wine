@@ -38,6 +38,8 @@ const WCHAR *const pri_qualifier_names[PRI_QUALIFIER_TYPES] =
 
 enum value_type { VALUE_STRING, VALUE_PATH, VALUE_EMBEDDED, VALUE_ASCII_STRING, VALUE_UTF8_STRING, VALUE_ASCII_PATH, VALUE_UTF8_PATH };
 
+#define MAX_FILE_SIZE 0x10000000
+
 struct reader
 {
     const BYTE *data;
@@ -280,6 +282,7 @@ static BOOL data_item( const struct reader *r, const struct section *s, UINT32 i
     UINT32 strings = get16( r, p + 4 ), blobs = get16( r, p + 6 ), total = get32( r, p + 8 );
 
     data = p + 12 + 4 * (UINT64)strings + 8 * (UINT64)blobs;
+    if (data + total > (UINT64)s->offset + s->length) return FALSE;
     if (index < strings)
     {
         *offset = data + get16( r, p + 12 + 4 * (UINT64)index );
@@ -309,38 +312,88 @@ static WCHAR *decode_value( const struct reader *r, UINT32 type, UINT64 offset, 
     }
 }
 
+/* The tables of a resource map. A map with many items or candidates has a second part of each table behind the first, with
+ * entries of twice 32 bits instead of twice 16; an index counts through both parts. */
+struct map_table
+{
+    UINT64 entries16, entries32;            /* offsets */
+    UINT32 count16, count32;
+};
+
+static void table_entry( const struct reader *r, const struct map_table *table, UINT32 index, UINT32 *first, UINT32 *second )
+{
+    if (index < table->count16)
+    {
+        *first = get16( r, table->entries16 + 4 * (UINT64)index );
+        *second = get16( r, table->entries16 + 4 * (UINT64)index + 2 );
+    }
+    else
+    {
+        *first = get32( r, table->entries32 + 8 * (UINT64)(index - table->count16) );
+        *second = get32( r, table->entries32 + 8 * (UINT64)(index - table->count16) + 4 );
+    }
+}
+
 static HRESULT read_map( const struct reader *r, const struct section *sections, UINT32 section_count, const struct section *s,
                          struct pri *pri, WCHAR **names, UINT32 name_count, const struct decisions *d )
 {
-    UINT64 p = s->offset, types, item_groups, groups, infos, candidates, embedded;
+    UINT64 p = s->offset, types, extension, candidates, embedded;
     UINT32 env_length = get16( r, p ), schema_ref_length = get16( r, p + 6 ), type_count = get16( r, p + 10 );
-    UINT32 item_group_count = get16( r, p + 12 ), group_count = get16( r, p + 14 ), info_count = get32( r, p + 16 );
+    struct map_table item_groups = { 0 }, groups = { 0 }, infos = { 0 };
+    UINT32 item_group_count, group_count, info_count;
     UINT32 candidate_count = get32( r, p + 20 ), embedded_length = get32( r, p + 24 ), extension_length = get32( r, p + 28 );
-    UINT32 *info_of_item, i, j, done = 0, sets_used = 0, skipped = 0;
+    UINT32 *info_of_item, i, j, done = 0, skipped = 0, covered = 0;
+    UINT64 decoded = 0;
 
+    item_groups.count16 = get16( r, p + 12 );
+    groups.count16 = get16( r, p + 14 );
+    infos.count16 = get32( r, p + 16 );
     types = p + 32 + env_length + schema_ref_length;
-    item_groups = types + 8 * (UINT64)type_count;
-    groups = item_groups + 4 * (UINT64)item_group_count;
-    infos = groups + 4 * (UINT64)group_count;
-    candidates = infos + 4 * (UINT64)info_count + extension_length;
+    item_groups.entries16 = types + 8 * (UINT64)type_count;
+    groups.entries16 = item_groups.entries16 + 4 * (UINT64)item_groups.count16;
+    infos.entries16 = groups.entries16 + 4 * (UINT64)groups.count16;
+    extension = infos.entries16 + 4 * (UINT64)infos.count16;
+    candidates = extension + extension_length;
     embedded = candidates + 8 * (UINT64)candidate_count;
     if (embedded + embedded_length > (UINT64)s->offset + s->length || !in_file( r, types, embedded + embedded_length - types ))
         return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
-    if (extension_length) FIXME( "table extension block not supported\n" );
+    if (extension_length)
+    {
+        UINT64 length = 12;
+
+        if (extension_length < length) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+        item_groups.count32 = get32( r, extension );
+        groups.count32 = get32( r, extension + 4 );
+        infos.count32 = get32( r, extension + 8 );
+        length += 8 * ((UINT64)item_groups.count32 + groups.count32 + infos.count32);
+        if (length > extension_length) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+        item_groups.entries32 = extension + 12;
+        groups.entries32 = item_groups.entries32 + 8 * (UINT64)item_groups.count32;
+        infos.entries32 = groups.entries32 + 8 * (UINT64)groups.count32;
+    }
+    item_group_count = item_groups.count16 + item_groups.count32;
+    group_count = groups.count16 + groups.count32;
+    info_count = infos.count16 + infos.count32;
 
     if (!(info_of_item = malloc( (name_count ? name_count : 1) * sizeof(*info_of_item) ))) return E_OUTOFMEMORY;
     for (i = 0; i < name_count; i++) info_of_item[i] = ~0u;
     for (i = 0; i < item_group_count; i++)
     {
-        UINT32 first = get16( r, item_groups + 4 * (UINT64)i ), group = get16( r, item_groups + 4 * (UINT64)i + 2 ), count, info;
+        UINT32 first, group, count, info;
 
+        table_entry( r, &item_groups, i, &first, &group );
         if (group >= group_count) count = 1, info = group - group_count;
-        else
+        else table_entry( r, &groups, group, &count, &info );
+        if (first >= name_count) continue;
+        count = min( count, name_count - first );
+        /* an item is in one group: a file that says otherwise could keep this loop busy for hours */
+        if (count > name_count - covered)
         {
-            count = get16( r, groups + 4 * (UINT64)group );
-            info = get16( r, groups + 4 * (UINT64)group + 2 );
+            WARN( "item groups overlap\n" );
+            break;
         }
-        for (j = 0; j < count && first + j < name_count; j++) info_of_item[first + j] = info + j;
+        covered += count;
+        for (j = 0; j < count; j++) info_of_item[first + j] = info + j;
     }
 
     pri->items = calloc( name_count ? name_count : 1, sizeof(*pri->items) );
@@ -351,6 +404,8 @@ static HRESULT read_map( const struct reader *r, const struct section *sections,
         free( info_of_item );
         return E_OUTOFMEMORY;
     }
+    /* The index table, whose ranges are the qualifiers of the sets. Many candidates share a set and point to the same range. */
+    for (i = 0; i < d->index_count; i++) pri->set_qualifiers[i] = get16( r, d->index + 2 * (UINT64)i );
 
     for (i = 0; i < name_count; i++)
     {
@@ -358,8 +413,7 @@ static HRESULT read_map( const struct reader *r, const struct section *sections,
         UINT32 info = info_of_item[i], decision, first, set_first, set_count;
 
         if (!names[i] || info >= info_count) continue;
-        decision = get16( r, infos + 4 * (UINT64)info );
-        first = get16( r, infos + 4 * (UINT64)info + 2 );
+        table_entry( r, &infos, info, &decision, &first );
         if (decision >= d->decision_count) continue;
         set_first = get16( r, d->decisions + 4 * (UINT64)decision );
         set_count = get16( r, d->decisions + 4 * (UINT64)decision + 2 );
@@ -400,6 +454,14 @@ static HRESULT read_map( const struct reader *r, const struct section *sections,
             }
             else FIXME( "candidate in another resource file not supported\n" );
             if (!found) continue;
+            /* candidates can share a long value: not more in all than the biggest file that is read */
+            if ((decoded += length) > MAX_FILE_SIZE)
+            {
+                free( info_of_item );
+                pri->candidate_count = done;
+                pri->item_count++;
+                return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+            }
 
             if (!(candidate->value = decode_value( r, type, offset, length, &candidate->kind ))) continue;
             /* the qualifiers of the set, kept as indexes into pri->qualifiers */
@@ -410,14 +472,10 @@ static HRESULT read_map( const struct reader *r, const struct section *sections,
                 q_count = get16( r, d->sets + 4 * (UINT64)set + 2 );
                 if ((UINT64)q_first + q_count > d->index_count) q_first = q_count = 0;
             }
-            candidate->qualifiers = &pri->set_qualifiers[sets_used];
-            for (k = 0; k < q_count && sets_used < d->index_count; k++)
-            {
-                UINT32 q = get16( r, d->index + 2 * (UINT64)(q_first + k) );
-                if (q >= pri->qualifier_count) continue;
-                pri->set_qualifiers[sets_used++] = q;
-                candidate->qualifier_count++;
-            }
+            for (k = 0; k < q_count; k++) if (pri->set_qualifiers[q_first + k] >= pri->qualifier_count) break;
+            if (k < q_count) q_first = q_count = 0; /* a qualifier that the file does not have */
+            candidate->qualifiers = &pri->set_qualifiers[q_first];
+            candidate->qualifier_count = q_count;
             done++;
             item->count++;
         }
@@ -449,7 +507,7 @@ HRESULT pri_load( const WCHAR *root, struct pri **out )
     file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL );
     free( path );
     if (file == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32( GetLastError() );
-    if (!GetFileSizeEx( file, &size ) || size.QuadPart > 0x10000000 || size.QuadPart < 32 ||
+    if (!GetFileSizeEx( file, &size ) || size.QuadPart > MAX_FILE_SIZE || size.QuadPart < 32 ||
         !(r.data = malloc( size.QuadPart )) || !ReadFile( file, (BYTE *)r.data, size.QuadPart, &got, NULL ) || got != size.QuadPart)
     {
         CloseHandle( file );
