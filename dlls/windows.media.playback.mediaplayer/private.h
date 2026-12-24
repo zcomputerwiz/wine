@@ -118,6 +118,30 @@ extern void media_session_raise( IMediaPlaybackSession *session, enum media_even
 extern HRESULT media_command_manager_create( IMediaPlayer *player, IMediaPlaybackCommandManager **out );
 extern HRESULT media_break_manager_create( IMediaPlayer *player, IMediaBreakManager **out );
 
+/* engine.c: what plays one source */
+enum engine_event
+{
+    ENGINE_OPENED,
+    ENGINE_FAILED,
+    ENGINE_PLAYING,
+    ENGINE_ENDED,
+    ENGINE_SEEKED,
+};
+
+struct playback_engine;
+extern HRESULT playback_engine_create( IMediaPlayer *player, IUnknown *object, struct playback_engine **out );
+extern void playback_engine_addref( struct playback_engine *engine );
+extern void playback_engine_release( struct playback_engine *engine );
+extern HRESULT playback_engine_open( struct playback_engine *engine );
+extern void playback_engine_close( struct playback_engine *engine );
+extern HRESULT playback_engine_play( struct playback_engine *engine, BOOL play );
+extern void playback_engine_set_volume( struct playback_engine *engine, DOUBLE volume, BOOL muted );
+extern HRESULT playback_engine_set_position( struct playback_engine *engine, INT64 position );
+extern BOOL playback_engine_get_position( struct playback_engine *engine, INT64 *position );
+/* on a thread of the engine */
+extern void media_player_engine_event( IMediaPlayer *player, struct playback_engine *engine, enum engine_event event, HRESULT hr,
+                                       MediaPlayerError error, INT64 duration );
+
 extern HRESULT media_player_failed_args_create( MediaPlayerError error, HRESULT extended, IInspectable **out );
 extern HRESULT media_player_rate_changed_args_create( DOUBLE rate, IInspectable **out );
 extern HRESULT media_marker_sequence_create( IPlaybackMediaMarkerSequence **out );

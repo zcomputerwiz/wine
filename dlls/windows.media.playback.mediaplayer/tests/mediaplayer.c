@@ -998,7 +998,6 @@ static void test_MediaPlayer_settings(void)
     ok( events_rate == 1.0, "got %f.\n", events_rate );
     ok( events_state == MediaPlayerState_Closed, "got %d.\n", events_state );
     ok( events_error == MediaPlayerError_SourceNotSupported, "got %d.\n", events_error );
-    todo_wine
     ok( events_extended == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ), "got %#lx.\n", events_extended );
     hr = IMediaPlayer_put_PlaybackRate( player, 2.0 );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
@@ -1555,6 +1554,141 @@ static void test_PlaybackSession(void)
     DeleteCriticalSection( &events_cs );
 }
 
+static BOOL wait_state( IMediaPlayer *player, MediaPlayerState expected )
+{
+    MediaPlayerState state = MediaPlayerState_Buffering;
+    UINT i;
+
+    for (i = 0; i < 500; i++)
+    {
+        IMediaPlayer_get_CurrentState( player, &state );
+        if (state == expected) return TRUE;
+        Sleep( 10 );
+    }
+    return FALSE;
+}
+
+static HRESULT set_file_source( IMediaPlayer *player, const WCHAR *path )
+{
+    IUriRuntimeClassFactory *uris;
+    IUriRuntimeClass *uri;
+    WCHAR text[MAX_PATH + 8];
+    HSTRING str;
+    HRESULT hr;
+
+    hr = get_factory( L"Windows.Foundation.Uri", &IID_IUriRuntimeClassFactory, (void **)&uris );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    swprintf( text, ARRAY_SIZE(text), L"file:///%s", path );
+    WindowsCreateString( text, wcslen( text ), &str );
+    hr = IUriRuntimeClassFactory_CreateUri( uris, str, &uri );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsDeleteString( str );
+    hr = IMediaPlayer_SetUriSource( player, uri );
+    IUriRuntimeClass_Release( uri );
+    IUriRuntimeClassFactory_Release( uris );
+    return hr;
+}
+
+static void write_file( const WCHAR *path, const void *header, DWORD header_size, DWORD size )
+{
+    void *data = calloc( 1, size );
+    DWORD written;
+    HANDLE file;
+
+    file = CreateFileW( path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL );
+    ok( file != INVALID_HANDLE_VALUE, "got error %lu.\n", GetLastError() );
+    WriteFile( file, header, header_size, &written, NULL );
+    WriteFile( file, data, size, &written, NULL );
+    CloseHandle( file );
+    free( data );
+}
+
+/* a second of silence, muted */
+static void test_playing(void)
+{
+    static const TimeSpan second = {10000000}, half = {5000000};
+    struct { char riff[4]; DWORD size; char wave[8]; DWORD fmt_size; WORD tag, channels; DWORD rate, bytes; WORD align, bits; char data[4]; DWORD data_size; } wav =
+        { {'R','I','F','F'}, 36 + 176400, {'W','A','V','E','f','m','t',' '}, 16, 1, 2, 44100, 176400, 4, 16, {'d','a','t','a'}, 176400 };
+    WCHAR path[MAX_PATH], other[MAX_PATH];
+    IActivationFactory *factory;
+    IMediaPlayer *player;
+    TimeSpan value;
+    HRESULT hr;
+    BOOL ret;
+
+    hr = get_factory( L"Windows.Media.Playback.MediaPlayer", &IID_IActivationFactory, (void **)&factory );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IActivationFactory_ActivateInstance( factory, (IInspectable **)&player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IActivationFactory_Release( factory );
+    IInspectable_QueryInterface( (IInspectable *)player, &IID_IMediaPlayer, (void **)&player );
+    IMediaPlayer_Release( player );
+    hr = IMediaPlayer_put_IsMuted( player, TRUE );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+
+    GetTempPathW( ARRAY_SIZE(path), path );
+    wcscpy( other, path );
+    wcscat( path, L"wine_player.wav" );
+    wcscat( other, L"wine_player_text.wav" );
+    write_file( path, &wav, sizeof(wav), wav.data_size );
+    hr = set_file_source( player, path );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (!wait_state( player, MediaPlayerState_Paused ))
+    {
+        skip( "a WAV file cannot be opened here.\n" );
+        goto done;
+    }
+    hr = IMediaPlayer_get_NaturalDuration( player, &value );
+    ok( hr == S_OK && value.Duration == second.Duration, "got hr %#lx, %s.\n", hr, wine_dbgstr_longlong( value.Duration ) );
+    hr = IMediaPlayer_get_Position( player, &value );
+    ok( hr == S_OK && !value.Duration, "got hr %#lx, %s.\n", hr, wine_dbgstr_longlong( value.Duration ) );
+
+    hr = IMediaPlayer_Play( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ret = wait_state( player, MediaPlayerState_Playing );
+    ok( ret, "it does not play.\n" );
+    Sleep( 200 );
+    hr = IMediaPlayer_get_Position( player, &value );
+    ok( hr == S_OK && value.Duration > 0 && value.Duration < second.Duration, "got hr %#lx, %s.\n", hr, wine_dbgstr_longlong( value.Duration ) );
+    ret = wait_state( player, MediaPlayerState_Paused );
+    ok( ret, "it does not end.\n" );
+    hr = IMediaPlayer_get_Position( player, &value );
+    ok( hr == S_OK && value.Duration == second.Duration, "got hr %#lx, %s.\n", hr, wine_dbgstr_longlong( value.Duration ) );
+
+    /* a new position does not start it */
+    hr = IMediaPlayer_put_Position( player, half );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    Sleep( 200 );
+    hr = IMediaPlayer_get_Position( player, &value );
+    ok( hr == S_OK && value.Duration == half.Duration, "got hr %#lx, %s.\n", hr, wine_dbgstr_longlong( value.Duration ) );
+    ret = wait_state( player, MediaPlayerState_Paused );
+    ok( ret, "it plays.\n" );
+
+    hr = IMediaPlayer_Play( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ret = wait_state( player, MediaPlayerState_Playing );
+    ok( ret, "it does not play.\n" );
+    hr = IMediaPlayer_Pause( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ret = wait_state( player, MediaPlayerState_Paused );
+    ok( ret, "it does not stop.\n" );
+
+    /* a file that is no media: closed again */
+    write_file( other, "This is no sound", 16, 100000 );
+    hr = set_file_source( player, other );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ret = wait_state( player, MediaPlayerState_Closed );
+    ok( ret, "it is open.\n" );
+    hr = IMediaPlayer_get_NaturalDuration( player, &value );
+    ok( hr == S_OK && !value.Duration, "got hr %#lx, %s.\n", hr, wine_dbgstr_longlong( value.Duration ) );
+
+done:
+    IMediaPlayer_Release( player );
+    Sleep( 100 );
+    DeleteFileW( path );
+    DeleteFileW( other );
+}
+
 START_TEST(mediaplayer)
 {
     HRESULT hr;
@@ -1566,6 +1700,7 @@ START_TEST(mediaplayer)
     test_MediaPlaybackList();
     test_MediaPlayer_settings();
     test_PlaybackSession();
+    test_playing();
 
     RoUninitialize();
 }

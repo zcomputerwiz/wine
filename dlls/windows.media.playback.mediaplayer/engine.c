@@ -1,0 +1,471 @@
+/* What plays for a MediaPlayer: Media Foundation's media engine
+ *
+ * Copyright 2026 WineExplorer contributors
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+ */
+
+#include "private.h"
+
+#include "mfapi.h"
+#include "mferror.h"
+#include "mfidl.h"
+#include "mfmediaengine.h"
+
+#include "wine/debug.h"
+
+WINE_DEFAULT_DEBUG_CHANNEL(mediaplayer);
+
+/* the service through which Windows.Media.Core.MediaSource gives its media source */
+static const GUID media_source_service = {0xf09992f7, 0x9fba, 0x4c4a, {0xa3, 0x7f, 0x8c, 0x47, 0xb4, 0xe1, 0xdf, 0xe7}};
+
+/* One source, from its opening to its end: another source gets another one. The media engine calls us with its lock held,
+ * so nobody may call it with a lock that is taken in the calls. */
+struct playback_engine
+{
+    IMFMediaEngineNotify IMFMediaEngineNotify_iface;
+    IMFMediaEngineExtension IMFMediaEngineExtension_iface;
+    LONG ref;
+
+    IWeakReference *player;
+    IUnknown *object;            /* what the program gave: an item, a source, a file, a stream or an address */
+
+    CRITICAL_SECTION cs;
+    IMFMediaEngineEx *engine;    /* once it is made, until it is closed */
+    IMFMediaSource *source;      /* on its way to the engine */
+    BOOL closed, opened;
+    BOOL started;                /* Media Foundation, as long as this lives: its work queues do the opening */
+};
+
+static inline struct playback_engine *impl_from_IMFMediaEngineNotify( IMFMediaEngineNotify *iface )
+{
+    return CONTAINING_RECORD( iface, struct playback_engine, IMFMediaEngineNotify_iface );
+}
+
+static inline struct playback_engine *impl_from_IMFMediaEngineExtension( IMFMediaEngineExtension *iface )
+{
+    return CONTAINING_RECORD( iface, struct playback_engine, IMFMediaEngineExtension_iface );
+}
+
+static void tell_player( struct playback_engine *impl, enum engine_event event, HRESULT hr, MediaPlayerError error, INT64 duration )
+{
+    IMediaPlayer *player;
+
+    if (FAILED(resolve_player( impl->player, &player ))) return;
+    media_player_engine_event( player, impl, event, hr, error, duration );
+    IMediaPlayer_Release( player );
+}
+
+void playback_engine_addref( struct playback_engine *impl )
+{
+    InterlockedIncrement( &impl->ref );
+}
+
+void playback_engine_release( struct playback_engine *impl )
+{
+    if (InterlockedDecrement( &impl->ref )) return;
+    if (impl->source)
+    {
+        IMFMediaSource_Shutdown( impl->source );
+        IMFMediaSource_Release( impl->source );
+    }
+    IUnknown_Release( impl->object );
+    IWeakReference_Release( impl->player );
+    if (impl->started) MFShutdown();
+    impl->cs.DebugInfo->Spare[0] = 0;
+    DeleteCriticalSection( &impl->cs );
+    free( impl );
+}
+
+static HRESULT WINAPI notify_QueryInterface( IMFMediaEngineNotify *iface, REFIID iid, void **out )
+{
+    struct playback_engine *impl = impl_from_IMFMediaEngineNotify( iface );
+
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IMFMediaEngineNotify ))
+        *out = &impl->IMFMediaEngineNotify_iface;
+    else if (IsEqualGUID( iid, &IID_IMFMediaEngineExtension ))
+        *out = &impl->IMFMediaEngineExtension_iface;
+    else
+    {
+        *out = NULL;
+        return E_NOINTERFACE;
+    }
+    playback_engine_addref( impl );
+    return S_OK;
+}
+
+static ULONG WINAPI notify_AddRef( IMFMediaEngineNotify *iface )
+{
+    return InterlockedIncrement( &impl_from_IMFMediaEngineNotify( iface )->ref );
+}
+
+static ULONG WINAPI notify_Release( IMFMediaEngineNotify *iface )
+{
+    struct playback_engine *impl = impl_from_IMFMediaEngineNotify( iface );
+    ULONG ref = impl->ref - 1;
+
+    playback_engine_release( impl );
+    return ref;
+}
+
+static INT64 get_duration( IMFMediaEngineEx *engine )
+{
+    double seconds = IMFMediaEngineEx_GetDuration( engine );
+    /* not known (NaN) or without an end (infinity) */
+    return seconds > 0.0 && seconds < 1.0e9 ? (INT64)(seconds * 10000000.0 + 0.5) : 0;
+}
+
+/* a reference to the media engine, or NULL */
+static IMFMediaEngineEx *get_engine( struct playback_engine *impl )
+{
+    IMFMediaEngineEx *engine;
+
+    EnterCriticalSection( &impl->cs );
+    if ((engine = impl->engine)) IMFMediaEngineEx_AddRef( engine );
+    LeaveCriticalSection( &impl->cs );
+    return engine;
+}
+
+static HRESULT WINAPI notify_EventNotify( IMFMediaEngineNotify *iface, DWORD event, DWORD_PTR param1, DWORD param2 )
+{
+    struct playback_engine *impl = impl_from_IMFMediaEngineNotify( iface );
+    IMFMediaEngineEx *engine;
+    BOOL closed, first;
+
+    TRACE( "iface %p, event %lu, param1 %#Ix, param2 %#lx.\n", iface, event, param1, param2 );
+
+    EnterCriticalSection( &impl->cs );
+    closed = impl->closed;
+    first = !impl->opened;
+    if (event == MF_MEDIA_ENGINE_EVENT_CANPLAY || event == MF_MEDIA_ENGINE_EVENT_ERROR) impl->opened = TRUE;
+    LeaveCriticalSection( &impl->cs );
+    if (closed) return S_OK;
+
+    switch (event)
+    {
+    case MF_MEDIA_ENGINE_EVENT_CANPLAY:
+        if (!first || !(engine = get_engine( impl ))) break;
+        tell_player( impl, ENGINE_OPENED, S_OK, 0, get_duration( engine ) );
+        IMFMediaEngineEx_Release( engine );
+        break;
+    case MF_MEDIA_ENGINE_EVENT_ERROR:
+        /* the numbers of the errors are the same; our parser says "unexpected" of a file that is no media */
+        if (SUCCEEDED(param2) || param2 == MF_E_UNEXPECTED) param2 = MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+        tell_player( impl, ENGINE_FAILED, param2, param1 <= MediaPlayerError_SourceNotSupported ? param1 : MediaPlayerError_Unknown, 0 );
+        break;
+    case MF_MEDIA_ENGINE_EVENT_PLAYING: tell_player( impl, ENGINE_PLAYING, S_OK, 0, 0 ); break;
+    case MF_MEDIA_ENGINE_EVENT_ENDED: tell_player( impl, ENGINE_ENDED, S_OK, 0, 0 ); break;
+    case MF_MEDIA_ENGINE_EVENT_SEEKED: tell_player( impl, ENGINE_SEEKED, S_OK, 0, 0 ); break;
+    }
+    return S_OK;
+}
+
+static const IMFMediaEngineNotifyVtbl notify_vtbl =
+{
+    notify_QueryInterface,
+    notify_AddRef,
+    notify_Release,
+    notify_EventNotify,
+};
+
+static HRESULT WINAPI extension_QueryInterface( IMFMediaEngineExtension *iface, REFIID iid, void **out )
+{
+    struct playback_engine *impl = impl_from_IMFMediaEngineExtension( iface );
+    return IMFMediaEngineNotify_QueryInterface( &impl->IMFMediaEngineNotify_iface, iid, out );
+}
+
+static ULONG WINAPI extension_AddRef( IMFMediaEngineExtension *iface )
+{
+    return IMFMediaEngineNotify_AddRef( &impl_from_IMFMediaEngineExtension( iface )->IMFMediaEngineNotify_iface );
+}
+
+static ULONG WINAPI extension_Release( IMFMediaEngineExtension *iface )
+{
+    return IMFMediaEngineNotify_Release( &impl_from_IMFMediaEngineExtension( iface )->IMFMediaEngineNotify_iface );
+}
+
+static HRESULT WINAPI extension_CanPlayType( IMFMediaEngineExtension *iface, BOOL audio_only, BSTR type, MF_MEDIA_ENGINE_CANPLAY *answer )
+{
+    *answer = MF_MEDIA_ENGINE_CANPLAY_NOT_SUPPORTED;
+    return S_OK;
+}
+
+/* the media source that MediaSource gave us, whatever the address is */
+static HRESULT WINAPI extension_BeginCreateObject( IMFMediaEngineExtension *iface, BSTR url, IMFByteStream *stream, MF_OBJECT_TYPE type,
+                                                   IUnknown **cancel_cookie, IMFAsyncCallback *callback, IUnknown *state )
+{
+    struct playback_engine *impl = impl_from_IMFMediaEngineExtension( iface );
+    IMFMediaSource *source;
+    IMFAsyncResult *result;
+    HRESULT hr;
+
+    TRACE( "iface %p, url %s, stream %p, type %d, callback %p.\n", iface, debugstr_w( url ), stream, type, callback );
+
+    if (cancel_cookie) *cancel_cookie = NULL;
+    if (type != MF_OBJECT_MEDIASOURCE) return MF_E_UNEXPECTED;
+    EnterCriticalSection( &impl->cs );
+    source = impl->source;
+    impl->source = NULL;
+    LeaveCriticalSection( &impl->cs );
+    if (!source) return MF_E_UNEXPECTED;
+    if (SUCCEEDED(hr = MFCreateAsyncResult( (IUnknown *)source, callback, state, &result )))
+    {
+        hr = MFInvokeCallback( result );
+        IMFAsyncResult_Release( result );
+    }
+    IMFMediaSource_Release( source );
+    return hr;
+}
+
+static HRESULT WINAPI extension_CancelObjectCreation( IMFMediaEngineExtension *iface, IUnknown *cancel_cookie )
+{
+    return MF_E_UNEXPECTED;
+}
+
+static HRESULT WINAPI extension_EndCreateObject( IMFMediaEngineExtension *iface, IMFAsyncResult *result, IUnknown **object )
+{
+    HRESULT hr;
+
+    TRACE( "iface %p, result %p, object %p.\n", iface, result, object );
+    if (FAILED(hr = IMFAsyncResult_GetObject( result, object ))) *object = NULL;
+    return hr;
+}
+
+static const IMFMediaEngineExtensionVtbl extension_vtbl =
+{
+    extension_QueryInterface,
+    extension_AddRef,
+    extension_Release,
+    extension_CanPlayType,
+    extension_BeginCreateObject,
+    extension_CancelObjectCreation,
+    extension_EndCreateObject,
+};
+
+/* what an item, a source, a file, a stream or an address is to the media engine: a media source, a byte stream or a name */
+static HRESULT resolve_object( IUnknown *object, IMFMediaSource **source, IMFByteStream **stream, BSTR *url )
+{
+    IRandomAccessStream *random;
+    IMFGetService *services;
+    IMediaPlaybackItem *item;
+    IStorageItem *file;
+    IUriRuntimeClass *uri;
+    HSTRING str = NULL;
+    HRESULT hr;
+
+    if (SUCCEEDED(IUnknown_QueryInterface( object, &IID_IMediaPlaybackItem, (void **)&item )))
+    {
+        IInspectable *inner = NULL;
+
+        hr = IMediaPlaybackItem_get_Source( item, (void *)&inner );
+        IMediaPlaybackItem_Release( item );
+        if (FAILED(hr)) return hr;
+        if (!inner) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+        hr = resolve_object( (IUnknown *)inner, source, stream, url );
+        IInspectable_Release( inner );
+        return hr;
+    }
+    if (SUCCEEDED(IUnknown_QueryInterface( object, &IID_IMFGetService, (void **)&services )))
+    {
+        hr = IMFGetService_GetService( services, &media_source_service, &IID_IMFMediaSource, (void **)source );
+        IMFGetService_Release( services );
+        return hr;
+    }
+    if (SUCCEEDED(IUnknown_QueryInterface( object, &IID_IStorageItem, (void **)&file )))
+    {
+        hr = IStorageItem_get_Path( file, &str );
+        IStorageItem_Release( file );
+    }
+    else if (SUCCEEDED(IUnknown_QueryInterface( object, &IID_IRandomAccessStream, (void **)&random )))
+    {
+        hr = MFCreateMFByteStreamOnStreamEx( (IUnknown *)random, stream );
+        IRandomAccessStream_Release( random );
+        return hr;
+    }
+    else if (SUCCEEDED(IUnknown_QueryInterface( object, &IID_IUriRuntimeClass, (void **)&uri )))
+    {
+        hr = IUriRuntimeClass_get_AbsoluteUri( uri, &str );
+        IUriRuntimeClass_Release( uri );
+    }
+    else
+    {
+        FIXME( "object %p is of an unknown kind.\n", object );
+        return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+    }
+    if (SUCCEEDED(hr) && WindowsIsStringEmpty( str )) hr = MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+    if (SUCCEEDED(hr) && !(*url = SysAllocString( WindowsGetStringRawBuffer( str, NULL ) ))) hr = E_OUTOFMEMORY;
+    WindowsDeleteString( str );
+    return hr;
+}
+
+static HRESULT create_media_engine( struct playback_engine *impl, BOOL extension, IMFMediaEngineEx **out )
+{
+    IMFMediaEngineClassFactory *factory;
+    IMFAttributes *attributes;
+    IMFMediaEngine *engine;
+    HRESULT hr;
+
+    if (FAILED(hr = CoCreateInstance( &CLSID_MFMediaEngineClassFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IMFMediaEngineClassFactory, (void **)&factory ))) return hr;
+    if (SUCCEEDED(hr = MFCreateAttributes( &attributes, 2 )))
+    {
+        hr = IMFAttributes_SetUnknown( attributes, &MF_MEDIA_ENGINE_CALLBACK, (IUnknown *)&impl->IMFMediaEngineNotify_iface );
+        if (SUCCEEDED(hr) && extension)
+            hr = IMFAttributes_SetUnknown( attributes, &MF_MEDIA_ENGINE_EXTENSION, (IUnknown *)&impl->IMFMediaEngineExtension_iface );
+        /* there is nothing yet that would take the pictures of a video */
+        if (SUCCEEDED(hr)) hr = IMFMediaEngineClassFactory_CreateInstance( factory, MF_MEDIA_ENGINE_AUDIOONLY, attributes, &engine );
+        if (SUCCEEDED(hr))
+        {
+            hr = IMFMediaEngine_QueryInterface( engine, &IID_IMFMediaEngineEx, (void **)out );
+            if (FAILED(hr)) IMFMediaEngine_Shutdown( engine );
+            IMFMediaEngine_Release( engine );
+        }
+        IMFAttributes_Release( attributes );
+    }
+    IMFMediaEngineClassFactory_Release( factory );
+    return hr;
+}
+
+static void CALLBACK open_engine( TP_CALLBACK_INSTANCE *instance, void *context )
+{
+    struct playback_engine *impl = context;
+    HRESULT init = RoInitialize( RO_INIT_MULTITHREADED ), hr;
+    IMFMediaEngineEx *engine = NULL;
+    IMFMediaSource *source = NULL;
+    IMFByteStream *stream = NULL;
+    BSTR url = NULL;
+    BOOL closed;
+
+    if (SUCCEEDED(hr = MFStartup( MF_VERSION, MFSTARTUP_FULL )))
+    {
+        impl->started = TRUE;
+        if (SUCCEEDED(hr = resolve_object( impl->object, &source, &stream, &url ))) hr = create_media_engine( impl, !!source, &engine );
+        EnterCriticalSection( &impl->cs );
+        impl->source = source;
+        if (!(closed = impl->closed) && SUCCEEDED(hr)) IMFMediaEngineEx_AddRef( (impl->engine = engine) );
+        LeaveCriticalSection( &impl->cs );
+
+        if (engine && !closed)
+        {
+            if (source) url = SysAllocString( L"media-source:" );
+            if (stream) hr = IMFMediaEngineEx_SetSourceFromByteStream( engine, stream, url );
+            else hr = IMFMediaEngineEx_SetSource( engine, url );
+        }
+        if (engine)
+        {
+            if (closed) IMFMediaEngineEx_Shutdown( engine );
+            IMFMediaEngineEx_Release( engine );
+        }
+        if (stream) IMFByteStream_Release( stream );
+        SysFreeString( url );
+    }
+    if (FAILED(hr))
+    {
+        WARN( "engine %p could not open %p, hr %#lx.\n", impl, impl->object, hr );
+        tell_player( impl, ENGINE_FAILED, hr, MediaPlayerError_SourceNotSupported, 0 );
+    }
+    playback_engine_release( impl );
+    if (SUCCEEDED(init)) RoUninitialize();
+}
+
+HRESULT playback_engine_create( IMediaPlayer *player, IUnknown *object, struct playback_engine **out )
+{
+    struct playback_engine *impl;
+    HRESULT hr;
+
+    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+    if (FAILED(hr = get_weak_reference( (IUnknown *)player, &impl->player )))
+    {
+        free( impl );
+        return hr;
+    }
+    impl->IMFMediaEngineNotify_iface.lpVtbl = &notify_vtbl;
+    impl->IMFMediaEngineExtension_iface.lpVtbl = &extension_vtbl;
+    impl->ref = 1;
+    impl->object = object;
+    IUnknown_AddRef( object );
+    InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
+    impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)( __FILE__ ": playback_engine.cs" );
+    *out = impl;
+    return S_OK;
+}
+
+/* apart from the creation, because an answer may come before this returns */
+HRESULT playback_engine_open( struct playback_engine *impl )
+{
+    playback_engine_addref( impl );
+    if (TrySubmitThreadpoolCallback( open_engine, impl, NULL )) return S_OK;
+    playback_engine_release( impl );
+    return HRESULT_FROM_WIN32( GetLastError() );
+}
+
+/* nothing is told any more when this returns, except by a call that is under way */
+void playback_engine_close( struct playback_engine *impl )
+{
+    IMFMediaEngineEx *engine;
+
+    EnterCriticalSection( &impl->cs );
+    impl->closed = TRUE;
+    engine = impl->engine;
+    impl->engine = NULL;
+    LeaveCriticalSection( &impl->cs );
+    if (!engine) return;
+    IMFMediaEngineEx_Shutdown( engine );
+    IMFMediaEngineEx_Release( engine );
+}
+
+HRESULT playback_engine_play( struct playback_engine *impl, BOOL play )
+{
+    IMFMediaEngineEx *engine;
+    HRESULT hr;
+
+    if (!(engine = get_engine( impl ))) return MF_E_SHUTDOWN;
+    hr = play ? IMFMediaEngineEx_Play( engine ) : IMFMediaEngineEx_Pause( engine );
+    IMFMediaEngineEx_Release( engine );
+    if (FAILED(hr)) WARN( "engine %p, play %d, hr %#lx.\n", impl, play, hr );
+    return hr;
+}
+
+void playback_engine_set_volume( struct playback_engine *impl, DOUBLE volume, BOOL muted )
+{
+    IMFMediaEngineEx *engine;
+
+    if (!(engine = get_engine( impl ))) return;
+    IMFMediaEngineEx_SetVolume( engine, volume );
+    IMFMediaEngineEx_SetMuted( engine, muted );
+    IMFMediaEngineEx_Release( engine );
+}
+
+HRESULT playback_engine_set_position( struct playback_engine *impl, INT64 position )
+{
+    IMFMediaEngineEx *engine;
+    HRESULT hr;
+
+    if (!(engine = get_engine( impl ))) return MF_E_SHUTDOWN;
+    hr = IMFMediaEngineEx_SetCurrentTime( engine, position / 10000000.0 );
+    IMFMediaEngineEx_Release( engine );
+    return hr;
+}
+
+BOOL playback_engine_get_position( struct playback_engine *impl, INT64 *position )
+{
+    IMFMediaEngineEx *engine;
+    double seconds;
+
+    if (!(engine = get_engine( impl ))) return FALSE;
+    seconds = IMFMediaEngineEx_GetCurrentTime( engine );
+    IMFMediaEngineEx_Release( engine );
+    *position = seconds > 0.0 ? (INT64)(seconds * 10000000.0 + 0.5) : 0;
+    return TRUE;
+}

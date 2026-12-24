@@ -27,7 +27,8 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(mediaplayer);
 
-/* The settings of a player and what it tells about them. It cannot play yet: every source fails to open. */
+/* The settings of a player and what it tells about them. engine.c plays; a list of items cannot be played yet, nor the pictures
+ * of a video. */
 
 /* an event that a thread of the pool has to raise; the state is the new one from then on */
 struct change
@@ -55,7 +56,10 @@ struct media_player
     BOOL closed;
 
     IMediaPlaybackSource *source; /* only if it was set as one */
-    BOOL source_failed;          /* the player has a source, and could not open it */
+    BOOL source_failed;          /* the player has a source that is not open: not yet, or it cannot be opened */
+    struct playback_engine *engine; /* of the source; never called in the critical section */
+    BOOL ended;                  /* it was played to its end */
+    TimeSpan duration;
     BOOL play_called;            /* only then there is something to pause */
     boolean auto_play, looping, muted;
     DOUBLE volume, rate;
@@ -198,6 +202,81 @@ static void set_rate( struct media_player *impl, DOUBLE rate )
         queue_change( impl, EVENT_RATE_CHANGED, 0, args, FALSE );
 }
 
+/* a reference to what plays, or NULL when nothing is open */
+static struct playback_engine *get_open_engine( struct media_player *impl )
+{
+    struct playback_engine *engine;
+
+    EnterCriticalSection( &impl->cs );
+    if ((engine = impl->source_failed ? NULL : impl->engine)) playback_engine_addref( engine );
+    LeaveCriticalSection( &impl->cs );
+    return engine;
+}
+
+/* gives up the reference, too */
+static void close_engine( struct playback_engine *engine )
+{
+    if (!engine) return;
+    playback_engine_close( engine );
+    playback_engine_release( engine );
+}
+
+void media_player_engine_event( IMediaPlayer *player, struct playback_engine *engine, enum engine_event event, HRESULT hr,
+                                MediaPlayerError error, INT64 duration )
+{
+    struct media_player *impl = impl_from_IMediaPlayer( player );
+    BOOL current, play = FALSE, again = FALSE, stop = FALSE, muted = FALSE;
+    INT64 position = 0;
+    DOUBLE volume = 0;
+
+    TRACE( "player %p, engine %p, event %d, hr %#lx, error %d, duration %s.\n", player, engine, event, hr, error, wine_dbgstr_longlong( duration ) );
+
+    EnterCriticalSection( &impl->cs );
+    if ((current = !impl->closed && impl->engine == engine)) switch (event)
+    {
+    case ENGINE_OPENED:
+        impl->source_failed = FALSE;
+        impl->duration.Duration = duration;
+        queue_change( impl, EVENT_DURATION_CHANGED, 0, NULL, TRUE );
+        queue_state( impl, MediaPlayerState_Paused, TRUE );
+        queue_change( impl, EVENT_MEDIA_OPENED, 0, NULL, TRUE );
+        play = impl->play_called || impl->auto_play;
+        volume = impl->volume;
+        muted = impl->muted;
+        break;
+    case ENGINE_FAILED:
+        impl->source_failed = TRUE;
+        queue_state( impl, MediaPlayerState_Closed, TRUE );
+        queue_failed( impl, error, hr, TRUE );
+        break;
+    case ENGINE_PLAYING:
+        impl->ended = FALSE;
+        if (impl->play_called || impl->auto_play) queue_state( impl, MediaPlayerState_Playing, TRUE );
+        break;
+    case ENGINE_ENDED:
+        if ((again = impl->looping)) break;
+        stop = TRUE; /* the engine would go on after the next seek */
+        impl->ended = TRUE;
+        impl->play_called = FALSE;
+        impl->position = impl->duration;
+        queue_state( impl, MediaPlayerState_Paused, TRUE );
+        queue_change( impl, EVENT_MEDIA_ENDED, 0, NULL, TRUE );
+        break;
+    case ENGINE_SEEKED:
+        if (!impl->looping || !impl->ended) queue_change( impl, EVENT_SEEK_COMPLETED, 0, NULL, TRUE );
+        break;
+    }
+    if (current && event == ENGINE_OPENED) position = impl->position.Duration;
+    LeaveCriticalSection( &impl->cs );
+    if (!current) return;
+
+    if (event == ENGINE_OPENED) playback_engine_set_volume( engine, volume, muted );
+    if (event == ENGINE_OPENED && position) playback_engine_set_position( engine, position );
+    if (again) playback_engine_set_position( engine, 0 );
+    if (play || again) playback_engine_play( engine, TRUE );
+    if (stop) playback_engine_play( engine, FALSE );
+}
+
 /* a closed player has no values any more */
 static HRESULT get_value( struct media_player *impl, void *value, const void *member, SIZE_T size )
 {
@@ -261,34 +340,56 @@ static HRESULT put_object( struct media_player *impl, IUnknown **member, IUnknow
 /* object is what has to be opened or NULL, source what the program gets back as the source */
 static HRESULT set_source( struct media_player *impl, IUnknown *object, IMediaPlaybackSource *source )
 {
+    struct playback_engine *old_engine = NULL, *engine = NULL;
     IMediaPlaybackSource *old = source;
     IMediaPlaybackList *list = NULL;
-    HRESULT hr = S_OK;
+    HRESULT hr = S_OK, opened;
 
     if (source) IMediaPlaybackSource_AddRef( source );
     if (object) IUnknown_QueryInterface( object, &IID_IMediaPlaybackList, (void **)&list );
+    if (object && !list && FAILED(hr = playback_engine_create( &impl->IMediaPlayer_iface, object, &engine )))
+    {
+        if (source) IMediaPlaybackSource_Release( source );
+        return hr;
+    }
     EnterCriticalSection( &impl->cs );
-    if (impl->closed) hr = E_ABORT;
+    if (impl->closed)
+    {
+        old_engine = engine;
+        engine = NULL;
+        hr = E_ABORT;
+    }
     else
     {
+        old_engine = impl->engine;
+        if ((impl->engine = engine)) playback_engine_addref( engine );
         old = impl->source;
         impl->source = source;
         drop_source_changes( impl );
-        if (!object && impl->next_state == MediaPlayerState_Opening) queue_state( impl, MediaPlayerState_Closed, TRUE );
+        if (!object && (impl->next_state == MediaPlayerState_Opening || (old_engine && !impl->source_failed)))
+            queue_state( impl, MediaPlayerState_Closed, TRUE );
+        if (old_engine && !impl->source_failed)
+        {
+            impl->play_called = FALSE;
+            impl->position.Duration = 0;
+        }
+        impl->duration.Duration = 0;
+        impl->ended = FALSE;
         queue_change( impl, EVENT_SOURCE_CHANGED, 0, NULL, FALSE );
         if (!object && impl->source_failed && impl->play_called) queue_change( impl, EVENT_POSITION_CHANGED, 0, NULL, FALSE );
         if (impl->source_failed) impl->play_called = FALSE; /* that was for the one before */
         set_rate( impl, 1.0 );
         if ((impl->source_failed = !!object)) queue_state( impl, MediaPlayerState_Opening, TRUE );
         if (list) FIXME( "playing is not implemented, the items of the list should fail to open.\n" );
-        else if (object)
-        {
-            FIXME( "playing is not implemented, the source fails to open.\n" );
-            queue_state( impl, MediaPlayerState_Closed, TRUE );
-            queue_failed( impl, MediaPlayerError_SourceNotSupported, MF_E_UNSUPPORTED_BYTESTREAM_TYPE, TRUE );
-        }
     }
     LeaveCriticalSection( &impl->cs );
+    close_engine( old_engine );
+    if (engine)
+    {
+        if (FAILED(opened = playback_engine_open( engine )))
+            media_player_engine_event( &impl->IMediaPlayer_iface, engine, ENGINE_FAILED, opened, MediaPlayerError_Unknown, 0 );
+        playback_engine_release( engine );
+    }
     if (list) IMediaPlaybackList_Release( list );
     if (old) IMediaPlaybackSource_Release( old );
     return hr;
@@ -309,12 +410,15 @@ static void media_player_close( struct media_player *impl )
 {
     ISystemMediaTransportControls *controls;
     IInspectable *timeline, *protection;
+    struct playback_engine *engine;
     IMediaPlaybackSource *source;
     IDeviceInformation *device;
     HWND window;
 
     EnterCriticalSection( &impl->cs );
     impl->closed = TRUE;
+    engine = impl->engine;
+    impl->engine = NULL;
     controls = impl->controls;
     window = impl->window;
     source = impl->source;
@@ -328,6 +432,7 @@ static void media_player_close( struct media_player *impl )
     impl->timeline = impl->protection = NULL;
     LeaveCriticalSection( &impl->cs );
 
+    close_engine( engine );
     if (source) IMediaPlaybackSource_Release( source );
     if (device) IDeviceInformation_Release( device );
     if (timeline) IInspectable_Release( timeline );
@@ -440,25 +545,42 @@ static HRESULT WINAPI media_player_put_AutoPlay( IMediaPlayer *iface, boolean va
     return put_value( impl, &impl->auto_play, &value, sizeof(value) );
 }
 
-/* these are the values without a source */
 static HRESULT WINAPI media_player_get_NaturalDuration( IMediaPlayer *iface, TimeSpan *value )
 {
-    static const TimeSpan constant = {0};
-    return get_value( impl_from_IMediaPlayer( iface ), value, &constant, sizeof(*value) );
+    struct media_player *impl = impl_from_IMediaPlayer( iface );
+    return get_value( impl, value, &impl->duration, sizeof(*value) );
 }
 
 static HRESULT WINAPI media_player_get_Position( IMediaPlayer *iface, TimeSpan *value )
 {
     struct media_player *impl = impl_from_IMediaPlayer( iface );
-    return get_value( impl, value, &impl->position, sizeof(*value) );
+    struct playback_engine *engine;
+    HRESULT hr = get_value( impl, value, &impl->position, sizeof(*value) );
+
+    /* at the end it is the duration, whatever the engine says */
+    if (SUCCEEDED(hr) && !impl->ended && (engine = get_open_engine( impl )))
+    {
+        playback_engine_get_position( engine, &value->Duration );
+        playback_engine_release( engine );
+    }
+    return hr;
 }
 
 static HRESULT WINAPI media_player_put_Position( IMediaPlayer *iface, TimeSpan value )
 {
     struct media_player *impl = impl_from_IMediaPlayer( iface );
+    struct playback_engine *engine;
+    HRESULT hr;
 
     if (value.Duration < 0) value.Duration = 0;
-    return put_value( impl, &impl->position, &value, sizeof(value) );
+    if (FAILED(hr = put_value( impl, &impl->position, &value, sizeof(value) ))) return hr;
+    if ((engine = get_open_engine( impl )))
+    {
+        impl->ended = FALSE;
+        playback_engine_set_position( engine, value.Duration );
+        playback_engine_release( engine );
+    }
+    return hr;
 }
 
 static HRESULT WINAPI media_player_get_BufferingProgress( IMediaPlayer *iface, DOUBLE *value )
@@ -516,6 +638,15 @@ static HRESULT WINAPI media_player_get_IsProtected( IMediaPlayer *iface, boolean
     return hr;
 }
 
+static void update_volume( struct media_player *impl )
+{
+    struct playback_engine *engine;
+
+    if (!(engine = get_open_engine( impl ))) return;
+    playback_engine_set_volume( engine, impl->volume, impl->muted );
+    playback_engine_release( engine );
+}
+
 static HRESULT WINAPI media_player_get_IsMuted( IMediaPlayer *iface, boolean *value )
 {
     struct media_player *impl = impl_from_IMediaPlayer( iface );
@@ -538,6 +669,7 @@ static HRESULT WINAPI media_player_put_IsMuted( IMediaPlayer *iface, boolean val
         queue_change( impl, EVENT_VOLUME_CHANGED, 0, NULL, FALSE );
     }
     LeaveCriticalSection( &impl->cs );
+    update_volume( impl );
     return hr;
 }
 
@@ -590,6 +722,7 @@ static HRESULT WINAPI media_player_put_Volume( IMediaPlayer *iface, DOUBLE value
         queue_change( impl, EVENT_VOLUME_CHANGED, 0, NULL, FALSE );
     }
     LeaveCriticalSection( &impl->cs );
+    update_volume( impl );
     return hr;
 }
 
@@ -712,6 +845,8 @@ static HRESULT WINAPI media_player_remove_BufferingEnded( IMediaPlayer *iface, E
 static HRESULT WINAPI media_player_Play( IMediaPlayer *iface )
 {
     struct media_player *impl = impl_from_IMediaPlayer( iface );
+    struct playback_engine *engine;
+    BOOL from_start = FALSE;
     HRESULT hr = S_OK;
 
     TRACE( "iface %p.\n", iface );
@@ -722,18 +857,32 @@ static HRESULT WINAPI media_player_Play( IMediaPlayer *iface )
     {
         impl->play_called = TRUE;
         if (!impl->source_failed) set_rate( impl, 1.0 );
+        from_start = impl->ended;
     }
     LeaveCriticalSection( &impl->cs );
+    /* one that is not open yet is played as soon as it is */
+    if (SUCCEEDED(hr) && (engine = get_open_engine( impl )))
+    {
+        if (from_start) playback_engine_set_position( engine, 0 );
+        playback_engine_play( engine, TRUE );
+        playback_engine_release( engine );
+    }
     return hr;
 }
 
 static HRESULT WINAPI media_player_Pause( IMediaPlayer *iface )
 {
     struct media_player *impl = impl_from_IMediaPlayer( iface );
+    struct playback_engine *engine;
     HRESULT hr = S_OK;
 
     TRACE( "iface %p.\n", iface );
 
+    if ((engine = get_open_engine( impl )))
+    {
+        playback_engine_play( engine, FALSE );
+        playback_engine_release( engine );
+    }
     EnterCriticalSection( &impl->cs );
     if (impl->closed) hr = E_ABORT;
     else
