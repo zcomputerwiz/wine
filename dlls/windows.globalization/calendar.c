@@ -30,6 +30,7 @@
 
 #include "private.h"
 #include "winnls.h"
+#include "wine/weakref.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(locale);
 
@@ -313,7 +314,7 @@ struct calendar
 {
     ICalendar ICalendar_iface;
     ITimeZoneOnCalendar ITimeZoneOnCalendar_iface;
-    LONG ref;
+    struct weak_reference_source weak_source;
 
     INT64 datetime;                         /* UTC */
     WCHAR locale[LOCALE_NAME_MAX_LENGTH];   /* the resolved language */
@@ -445,6 +446,12 @@ static HRESULT WINAPI calendar_QueryInterface( ICalendar *iface, REFIID iid, voi
         ICalendar_AddRef( iface );
         return S_OK;
     }
+    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+    {
+        *out = &impl->weak_source.IWeakReferenceSource_iface;
+        ICalendar_AddRef( iface );
+        return S_OK;
+    }
     FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
     *out = NULL;
     return E_NOINTERFACE;
@@ -453,7 +460,7 @@ static HRESULT WINAPI calendar_QueryInterface( ICalendar *iface, REFIID iid, voi
 static ULONG WINAPI calendar_AddRef( ICalendar *iface )
 {
     struct calendar *impl = impl_from_ICalendar( iface );
-    ULONG ref = InterlockedIncrement( &impl->ref );
+    ULONG ref = weak_reference_strong_add_ref( &impl->weak_source );
     TRACE( "iface %p, ref %lu.\n", iface, ref );
     return ref;
 }
@@ -461,7 +468,7 @@ static ULONG WINAPI calendar_AddRef( ICalendar *iface )
 static ULONG WINAPI calendar_Release( ICalendar *iface )
 {
     struct calendar *impl = impl_from_ICalendar( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref ), i;
+    ULONG ref = weak_reference_strong_release( &impl->weak_source ), i;
 
     TRACE( "iface %p, ref %lu.\n", iface, ref );
     if (!ref)
@@ -1376,11 +1383,16 @@ static HRESULT calendar_create( HSTRING *languages, UINT32 count, const WCHAR *s
     struct calendar *impl;
     WCHAR format[80];
     UINT32 i;
+    HRESULT hr;
 
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
     impl->ICalendar_iface.lpVtbl = &calendar_vtbl;
     impl->ITimeZoneOnCalendar_iface.lpVtbl = &time_zone_on_calendar_vtbl;
-    impl->ref = 1;
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_source, (IUnknown *)&impl->ICalendar_iface )))
+    {
+        free( impl );
+        return hr;
+    }
     impl->languages = languages;
     impl->language_count = count;
 
