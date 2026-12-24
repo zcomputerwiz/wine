@@ -557,6 +557,9 @@ static void test_AccessibilitySettings(void)
     EventRegistrationToken token;
     static const WCHAR *class_name = RuntimeClass_Windows_UI_ViewManagement_AccessibilitySettings;
     HIGHCONTRASTW high_contrast = {0};
+    IWeakReferenceSource *weak_source;
+    IWeakReference *weak;
+    IUnknown *resolved;
     IAccessibilitySettings *settings;
     IActivationFactory *factory;
     IInspectable *inspectable;
@@ -595,6 +598,7 @@ static void test_AccessibilitySettings(void)
     check_interface( inspectable, &IID_IInspectable, TRUE );
     check_interface( inspectable, &IID_IAgileObject, TRUE );
     check_interface( inspectable, &IID_IAccessibilitySettings, TRUE );
+    check_interface( inspectable, &IID_IWeakReferenceSource, TRUE );
 
     hr = IAccessibilitySettings_get_HighContrast( settings, &value );
     ok( hr == S_OK, "Got unexpected hr %#lx.\n", hr );
@@ -603,6 +607,11 @@ static void test_AccessibilitySettings(void)
     ret = SystemParametersInfoW( SPI_GETHIGHCONTRAST, sizeof(high_contrast), &high_contrast, 0 );
     ok( ret, "SystemParametersInfoW failed, error %lu.\n", GetLastError() );
     ok( value == !!(high_contrast.dwFlags & HCF_HIGHCONTRASTON), "Got unexpected high contrast value.\n" );
+    hr = IAccessibilitySettings_get_HighContrastScheme( settings, &str );
+    ok( hr == S_OK, "Got unexpected hr %#lx.\n", hr );
+    ok( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), high_contrast.lpszDefaultScheme ? high_contrast.lpszDefaultScheme : L"" ),
+        "got %s, expected %s.\n", wine_dbgstr_w( WindowsGetStringRawBuffer( str, NULL ) ), wine_dbgstr_w( high_contrast.lpszDefaultScheme ) );
+    WindowsDeleteString( str );
 
     /* a thread without a core window cannot subscribe; unsubscribing always succeeds */
     token.value = 0;
@@ -614,10 +623,23 @@ static void test_AccessibilitySettings(void)
     hr = IAccessibilitySettings_add_HighContrastChanged( settings, NULL, &token );
     ok( hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND), "Got unexpected hr %#lx.\n", hr );
 
+    hr = IInspectable_QueryInterface( inspectable, &IID_IWeakReferenceSource, (void **)&weak_source );
+    ok( hr == S_OK, "Got unexpected hr %#lx.\n", hr );
+    hr = IWeakReferenceSource_GetWeakReference( weak_source, &weak );
+    ok( hr == S_OK, "Got unexpected hr %#lx.\n", hr );
+    IWeakReferenceSource_Release( weak_source );
+    resolved = NULL;
+    hr = IWeakReference_Resolve( weak, &IID_IUnknown, (IInspectable **)&resolved );
+    ok( hr == S_OK && resolved, "Got unexpected hr %#lx, %p.\n", hr, resolved );
+    if (resolved) IUnknown_Release( resolved );
     IAccessibilitySettings_Release( settings );
     IInspectable_Release( inspectable );
     ref = IActivationFactory_Release( factory );
     ok( ref == 1, "got ref %ld.\n", ref );
+    resolved = (IUnknown *)0xdeadbeef;
+    hr = IWeakReference_Resolve( weak, &IID_IUnknown, (IInspectable **)&resolved );
+    ok( hr == S_OK && !resolved, "Got unexpected hr %#lx, %p.\n", hr, resolved );
+    IWeakReference_Release( weak );
 }
 
 static void test_UIViewSettings(void)

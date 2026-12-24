@@ -18,6 +18,7 @@
  */
 
 #include "private.h"
+#include "weakref.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(ui);
@@ -25,7 +26,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(ui);
 struct accessibilitysettings
 {
     IAccessibilitySettings IAccessibilitySettings_iface;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;
 };
 
 static inline struct accessibilitysettings *impl_from_IAccessibilitySettings(IAccessibilitySettings *iface)
@@ -49,6 +50,13 @@ static HRESULT WINAPI accessibilitysettings_QueryInterface(IAccessibilitySetting
         IAccessibilitySettings_AddRef(&impl->IAccessibilitySettings_iface);
         return S_OK;
     }
+    /* C++/WinRT asks the object of an event for one, and uses it without a look (Windows Terminal) */
+    if (IsEqualGUID(iid, &IID_IWeakReferenceSource))
+    {
+        *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
+        IAccessibilitySettings_AddRef(&impl->IAccessibilitySettings_iface);
+        return S_OK;
+    }
 
     *out = NULL;
     FIXME("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
@@ -58,7 +66,7 @@ static HRESULT WINAPI accessibilitysettings_QueryInterface(IAccessibilitySetting
 static ULONG WINAPI accessibilitysettings_AddRef(IAccessibilitySettings *iface)
 {
     struct accessibilitysettings *impl = impl_from_IAccessibilitySettings(iface);
-    ULONG ref = InterlockedIncrement(&impl->ref);
+    ULONG ref = weak_reference_strong_add_ref(&impl->weak_reference_source);
     TRACE("iface %p, ref %lu.\n", iface, ref);
     return ref;
 }
@@ -66,7 +74,7 @@ static ULONG WINAPI accessibilitysettings_AddRef(IAccessibilitySettings *iface)
 static ULONG WINAPI accessibilitysettings_Release(IAccessibilitySettings *iface)
 {
     struct accessibilitysettings *impl = impl_from_IAccessibilitySettings(iface);
-    ULONG ref = InterlockedDecrement(&impl->ref);
+    ULONG ref = weak_reference_strong_release(&impl->weak_reference_source);
 
     TRACE("iface %p, ref %lu.\n", iface, ref);
 
@@ -113,8 +121,16 @@ static HRESULT WINAPI accessibilitysettings_get_HighContrast(IAccessibilitySetti
 static HRESULT WINAPI accessibilitysettings_get_HighContrastScheme(IAccessibilitySettings *iface,
                                                                    HSTRING *value)
 {
-    FIXME("iface %p, value %p stub!\n", iface, value);
-    return E_NOTIMPL;
+    HIGHCONTRASTW high_contrast = {.cbSize = sizeof(high_contrast)};
+    const WCHAR *scheme;
+
+    TRACE("iface %p, value %p.\n", iface, value);
+
+    /* the scheme that would be used, also while high contrast is off */
+    if (!SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(high_contrast), &high_contrast, 0))
+        return E_FAIL;
+    scheme = high_contrast.lpszDefaultScheme ? high_contrast.lpszDefaultScheme : L"";
+    return WindowsCreateString(scheme, wcslen(scheme), value);
 }
 
 static HRESULT WINAPI accessibilitysettings_add_HighContrastChanged(IAccessibilitySettings *iface,
@@ -225,6 +241,7 @@ static HRESULT WINAPI factory_GetTrustLevel(IActivationFactory *iface, TrustLeve
 static HRESULT WINAPI factory_ActivateInstance(IActivationFactory *iface, IInspectable **instance)
 {
     struct accessibilitysettings *impl;
+    HRESULT hr;
 
     TRACE("iface %p, instance %p.\n", iface, instance);
 
@@ -235,7 +252,12 @@ static HRESULT WINAPI factory_ActivateInstance(IActivationFactory *iface, IInspe
     }
 
     impl->IAccessibilitySettings_iface.lpVtbl = &accessibilitysettings_vtbl;
-    impl->ref = 1;
+    if (FAILED(hr = weak_reference_source_init(&impl->weak_reference_source, (IUnknown *)&impl->IAccessibilitySettings_iface)))
+    {
+        free(impl);
+        *instance = NULL;
+        return hr;
+    }
 
     *instance = (IInspectable *)&impl->IAccessibilitySettings_iface;
     return S_OK;
