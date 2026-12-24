@@ -240,14 +240,11 @@ static void apply_volume( struct media_player *impl )
 }
 
 /* Lets the engine play or pause. Play(), Pause() and the engine's events may come at the same time: the last one that was called
- * counts, so a source that has just been opened does not start after Pause(). */
-static void apply_playing( struct media_player *impl, struct playback_engine *engine )
+ * counts, so a source that has just been opened does not start after Pause(). The caller's own wish is done first in any case: a
+ * Play() that overtakes a Pause() finds an engine that plays, which says nothing then, and the player would stay paused for good. */
+static void apply_playing( struct media_player *impl, struct playback_engine *engine, BOOL play )
 {
-    BOOL play, again;
-
-    EnterCriticalSection( &impl->cs );
-    play = impl->play_called;
-    LeaveCriticalSection( &impl->cs );
+    BOOL again;
 
     do
     {
@@ -332,7 +329,7 @@ BOOL media_player_engine_event( IMediaPlayer *player, struct playback_engine *en
     if (event == ENGINE_OPENED) apply_volume( impl );
     if (position) playback_engine_set_position( engine, position );
     if (again) playback_engine_set_position( engine, 0 );
-    if (play || again || stop) apply_playing( impl, engine );
+    if (play || stop || (again && playing)) apply_playing( impl, engine, !stop );
     return playing;
 }
 
@@ -934,7 +931,7 @@ static HRESULT WINAPI media_player_Play( IMediaPlayer *iface )
     if (engine)
     {
         if (from_start) playback_engine_set_position( engine, 0 );
-        apply_playing( impl, engine );
+        apply_playing( impl, engine, TRUE );
         playback_engine_release( engine );
     }
     return hr;
@@ -966,7 +963,7 @@ static HRESULT WINAPI media_player_Pause( IMediaPlayer *iface )
     LeaveCriticalSection( &impl->cs );
     if (engine)
     {
-        apply_playing( impl, engine );
+        apply_playing( impl, engine, FALSE );
         playback_engine_release( engine );
     }
     return hr;
