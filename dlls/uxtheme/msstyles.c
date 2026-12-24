@@ -1070,8 +1070,6 @@ static void MSSTYLES_ParseThemeIni(PTHEME_FILE tf, BOOL setMetrics)
             cls->overrides = MSSTYLES_FindClass(tf, NULL, cls->szClassName);
             if(!cls->overrides) {
                 TRACE("No overrides found for app %s class %s\n", debugstr_w(cls->szAppName), debugstr_w(cls->szClassName));
-            }
-            else {
                 cls->overrides = globals;
             }
         }

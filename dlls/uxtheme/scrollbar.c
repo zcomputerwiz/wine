@@ -53,7 +53,7 @@ void WINAPI UXTHEME_ScrollBarDraw(HWND hwnd, HDC dc, INT bar, enum SCROLL_HITTES
     if (bar == SB_CTL)
         theme = GetWindowTheme(hwnd);
     else
-        theme = OpenThemeDataForDpi(NULL, WC_SCROLLBARW, GetDpiForWindow(hwnd));
+        theme = UXTHEME_OpenScrollBarTheme(hwnd);
 
     if (!theme)
     {

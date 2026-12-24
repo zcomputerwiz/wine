@@ -665,6 +665,18 @@ HTHEME UXTHEME_OpenNonClientTheme(UINT dpi)
     return open_theme_data_internal(NULL, L"Window", 0, dpi, FALSE);
 }
 
+/* The theme of the scroll bars that are a part of the window: the application name given to SetWindowTheme counts for them, too. It is
+ * not the theme of the window itself, so GetWindowTheme must not return it. */
+HTHEME UXTHEME_OpenScrollBarTheme(HWND hwnd)
+{
+    WCHAR buffer[256];
+
+    UXTHEME_CheckReload();
+    if (!bThemeActive || !(dwThemeAppProperties & STAP_ALLOW_CONTROLS)) return NULL;
+    return MSSTYLES_OpenThemeClass(UXTHEME_GetWindowProperty(hwnd, atSubAppName, buffer, ARRAY_SIZE(buffer)), WC_SCROLLBARW,
+                                   GetDpiForWindow(hwnd));
+}
+
 static HTHEME open_theme_data_internal(HWND hwnd, LPCWSTR pszClassList, DWORD flags, UINT dpi, BOOL controls)
 {
     WCHAR szAppBuff[256];
