@@ -233,7 +233,7 @@ struct writer
 {
     WCHAR *text;
     size_t length, capacity;
-    BOOL failed;
+    HRESULT failed; /* what the program gets then */
 };
 
 static void write_string( struct writer *w, const WCHAR *text )
@@ -246,7 +246,7 @@ static void write_string( struct writer *w, const WCHAR *text )
         size_t capacity = max( w->capacity * 2, w->length + len + 256 );
         WCHAR *tmp = realloc( w->text, capacity * sizeof(WCHAR) );
 
-        if (!tmp) { w->failed = TRUE; return; }
+        if (!tmp) { w->failed = E_OUTOFMEMORY; return; }
         w->text = tmp;
         w->capacity = capacity;
     }
@@ -277,8 +277,93 @@ static void encode_entry( void *context, const WCHAR *key, IInspectable *value )
     write_string( w, key );
     write_format( w, L"%u:", (unsigned int)(inner.text ? wcslen( inner.text ) : 0) );
     if (inner.text) write_string( w, inner.text );
-    if (inner.failed) w->failed = TRUE;
+    if (inner.failed) w->failed = inner.failed;
     free( inner.text );
+}
+
+/* the types whose arrays are stored as they are in memory */
+#define ARRAY_TYPES \
+    X(UInt8, BYTE) \
+    X(Int16, INT16) \
+    X(UInt16, UINT16) \
+    X(Int32, INT32) \
+    X(UInt32, UINT32) \
+    X(Int64, INT64) \
+    X(UInt64, UINT64) \
+    X(Single, FLOAT) \
+    X(Double, DOUBLE) \
+    X(Char16, WCHAR) \
+    X(Boolean, boolean) \
+    X(DateTime, DateTime) \
+    X(TimeSpan, TimeSpan) \
+    X(Guid, GUID) \
+    X(Point, Point) \
+    X(Size, Size) \
+    X(Rect, Rect)
+
+static void write_bytes( struct writer *w, const void *data, size_t size )
+{
+    static const WCHAR digits[] = L"0123456789abcdef";
+    const BYTE *bytes = data;
+    WCHAR *text;
+    size_t i;
+
+    if (!(text = malloc( (size * 2 + 1) * sizeof(WCHAR) ))) { w->failed = E_OUTOFMEMORY; return; }
+    for (i = 0; i < size; i++)
+    {
+        text[i * 2] = digits[bytes[i] >> 4];
+        text[i * 2 + 1] = digits[bytes[i] & 15];
+    }
+    text[size * 2] = 0;
+    write_string( w, text );
+    free( text );
+}
+
+/* "a<type>:" and the bytes, "as:<count>:" and length-prefixed strings; FALSE when it is no array of these. An empty
+ * one is refused, as on Windows. */
+static BOOL encode_array( struct writer *w, IPropertyValue *pv, PropertyType type )
+{
+    UINT32 i, count = 0;
+
+    switch (type)
+    {
+#define X(name, ctype) \
+    case PropertyType_##name##Array: \
+    { \
+        ctype *values = NULL; \
+        if (FAILED(IPropertyValue_Get##name##Array( pv, &count, &values ))) w->failed = E_FAIL; \
+        else if (!count) w->failed = HRESULT_FROM_WIN32( ERROR_INCORRECT_SIZE ); \
+        else \
+        { \
+            write_format( w, L"a%u:", type ); \
+            write_bytes( w, values, count * sizeof(*values) ); \
+            CoTaskMemFree( values ); \
+        } \
+        return TRUE; \
+    }
+    ARRAY_TYPES
+#undef X
+    case PropertyType_StringArray:
+    {
+        HSTRING *values = NULL;
+
+        if (FAILED(IPropertyValue_GetStringArray( pv, &count, &values ))) { w->failed = E_FAIL; return TRUE; }
+        if (!count) w->failed = HRESULT_FROM_WIN32( ERROR_INCORRECT_SIZE );
+        write_format( w, L"as:%u:", count );
+        for (i = 0; i < count; i++)
+        {
+            const WCHAR *text = WindowsGetStringRawBuffer( values[i], NULL );
+
+            write_format( w, L"%u:", (unsigned int)wcslen( text ) );
+            write_string( w, text );
+            WindowsDeleteString( values[i] );
+        }
+        CoTaskMemFree( values );
+        return TRUE;
+    }
+    default:
+        return FALSE;
+    }
 }
 
 /* "s:text", "i4:-7", ... and "o:<count>:" then length-prefixed key and value for a composite value */
@@ -290,10 +375,10 @@ static void encode_value( struct writer *w, IInspectable *value )
     HSTRING text;
     WCHAR buffer[64];
 
-    if (!value) { w->failed = TRUE; return; }
+    if (!value) { w->failed = E_INVALIDARG; return; }
     if (SUCCEEDED(IInspectable_QueryInterface( value, &IID_IPropertyValue, (void **)&pv )))
     {
-        if (FAILED(IPropertyValue_get_Type( pv, &type ))) w->failed = TRUE;
+        if (FAILED(IPropertyValue_get_Type( pv, &type ))) w->failed = E_FAIL;
         else switch (type)
         {
         case PropertyType_UInt8:  { BYTE v; IPropertyValue_GetUInt8( pv, &v ); write_format( w, L"u1:%u", v ); break; }
@@ -308,6 +393,11 @@ static void encode_value( struct writer *w, IInspectable *value )
         case PropertyType_Boolean: { boolean v; IPropertyValue_GetBoolean( pv, &v ); write_string( w, v ? L"b:1" : L"b:0" ); break; }
         case PropertyType_Char16: { WCHAR v; IPropertyValue_GetChar16( pv, &v ); write_format( w, L"c:%u", v ); break; }
         case PropertyType_DateTime: { DateTime v; IPropertyValue_GetDateTime( pv, &v ); write_format( w, L"dt:%I64d", v.UniversalTime ); break; }
+        case PropertyType_TimeSpan: { TimeSpan v; IPropertyValue_GetTimeSpan( pv, &v ); write_format( w, L"ts:%I64d", v.Duration ); break; }
+        case PropertyType_Guid: { GUID v; IPropertyValue_GetGuid( pv, &v ); StringFromGUID2( &v, buffer, ARRAY_SIZE(buffer) ); write_string( w, L"g:" ); write_string( w, buffer ); break; }
+        case PropertyType_Point: { Point v; IPropertyValue_GetPoint( pv, &v ); write_format( w, L"pt:%.9g,%.9g", v.X, v.Y ); break; }
+        case PropertyType_Size: { Size v; IPropertyValue_GetSize( pv, &v ); write_format( w, L"sz:%.9g,%.9g", v.Width, v.Height ); break; }
+        case PropertyType_Rect: { Rect v; IPropertyValue_GetRect( pv, &v ); write_format( w, L"rc:%.9g,%.9g,%.9g,%.9g", v.X, v.Y, v.Width, v.Height ); break; }
         case PropertyType_String:
             if (SUCCEEDED(IPropertyValue_GetString( pv, &text )))
             {
@@ -315,11 +405,12 @@ static void encode_value( struct writer *w, IInspectable *value )
                 write_string( w, WindowsGetStringRawBuffer( text, NULL ) );
                 WindowsDeleteString( text );
             }
-            else w->failed = TRUE;
+            else w->failed = E_FAIL;
             break;
         default:
+            if (encode_array( w, pv, type )) break;
             FIXME( "property type %d cannot be stored.\n", type );
-            w->failed = TRUE;
+            w->failed = HRESULT_FROM_WIN32( ERROR_UNSUPPORTED_TYPE );
         }
         IPropertyValue_Release( pv );
         return;
@@ -338,12 +429,12 @@ static void encode_value( struct writer *w, IInspectable *value )
         property_set_enum( set, encode_entry, &entries );
         write_format( w, L"o:%u:", count );
         if (entries.text) write_string( w, entries.text );
-        if (entries.failed) w->failed = TRUE;
+        if (entries.failed) w->failed = entries.failed;
         free( entries.text );
         IPropertySet_Release( set );
         return;
     }
-    w->failed = TRUE;
+    w->failed = HRESULT_FROM_WIN32( ERROR_UNSUPPORTED_TYPE );
 }
 
 /* a number up to ':', advancing the cursor; (UINT32)-1 when there is none */
@@ -391,6 +482,82 @@ static HRESULT decode_entries( const WCHAR *text, size_t len, UINT32 count, IPro
     return S_OK;
 }
 
+static BOOL read_floats( const WCHAR *text, FLOAT *values, UINT32 count )
+{
+    WCHAR *end;
+    UINT32 i;
+
+    for (i = 0; i < count; i++)
+    {
+        values[i] = wcstod( text, &end );
+        if (end == text || *end != (i + 1 < count ? ',' : 0)) return FALSE;
+        text = end + 1;
+    }
+    return TRUE;
+}
+
+static int hex_digit( WCHAR c )
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+static HRESULT decode_array( IPropertyValueStatics *statics, PropertyType type, const WCHAR *text, IInspectable **value )
+{
+    size_t i, size = wcslen( text ) / 2;
+    HRESULT hr = E_FAIL;
+    BYTE *bytes;
+
+    if (wcslen( text ) % 2) return E_FAIL;
+    if (!(bytes = malloc( max( size, 1 ) ))) return E_OUTOFMEMORY;
+    for (i = 0; i < size; i++)
+    {
+        int high = hex_digit( text[i * 2] ), low = hex_digit( text[i * 2 + 1] );
+
+        if (high < 0 || low < 0) { free( bytes ); return E_FAIL; }
+        bytes[i] = high << 4 | low;
+    }
+    switch (type)
+    {
+#define X(name, ctype) \
+    case PropertyType_##name##Array: \
+        if (!(size % sizeof(ctype))) hr = IPropertyValueStatics_Create##name##Array( statics, size / sizeof(ctype), (ctype *)bytes, value ); \
+        break;
+    ARRAY_TYPES
+#undef X
+    default:
+        break;
+    }
+    free( bytes );
+    return hr;
+}
+
+static HRESULT decode_strings( IPropertyValueStatics *statics, const WCHAR *text, IInspectable **value )
+{
+    const WCHAR *end = text + wcslen( text );
+    UINT32 i, len, count = read_count( &text );
+    HSTRING *strings;
+    HRESULT hr = S_OK;
+
+    /* every string takes two characters at least */
+    if (count == ~0u || count > (end - text) / 2) return E_FAIL;
+    if (!(strings = calloc( max( count, 1 ), sizeof(*strings) ))) return E_OUTOFMEMORY;
+    for (i = 0; i < count && SUCCEEDED(hr); i++)
+    {
+        if ((len = read_count( &text )) == ~0u || len > end - text) hr = E_FAIL;
+        else
+        {
+            hr = WindowsCreateString( text, len, &strings[i] );
+            text += len;
+        }
+    }
+    if (SUCCEEDED(hr)) hr = IPropertyValueStatics_CreateStringArray( statics, count, strings, value );
+    for (i = 0; i < count; i++) WindowsDeleteString( strings[i] );
+    free( strings );
+    return hr;
+}
+
 static HRESULT decode_value( const WCHAR *text, size_t len, IInspectable **value )
 {
     IPropertyValueStatics *statics = get_value_statics();
@@ -434,6 +601,38 @@ static HRESULT decode_value( const WCHAR *text, size_t len, IInspectable **value
 
             hr = IPropertyValueStatics_CreateDateTime( statics, time, value );
         }
+        else if (!wcscmp( copy, L"ts" ))
+        {
+            TimeSpan time = { _wcstoi64( data, NULL, 10 ) };
+
+            hr = IPropertyValueStatics_CreateTimeSpan( statics, time, value );
+        }
+        else if (!wcscmp( copy, L"g" ))
+        {
+            GUID guid;
+
+            if (SUCCEEDED(hr = CLSIDFromString( data, &guid ))) hr = IPropertyValueStatics_CreateGuid( statics, guid, value );
+        }
+        else if (!wcscmp( copy, L"pt" ))
+        {
+            FLOAT v[2];
+
+            if (read_floats( data, v, 2 )) hr = IPropertyValueStatics_CreatePoint( statics, (Point){ v[0], v[1] }, value );
+        }
+        else if (!wcscmp( copy, L"sz" ))
+        {
+            FLOAT v[2];
+
+            if (read_floats( data, v, 2 )) hr = IPropertyValueStatics_CreateSize( statics, (Size){ v[0], v[1] }, value );
+        }
+        else if (!wcscmp( copy, L"rc" ))
+        {
+            FLOAT v[4];
+
+            if (read_floats( data, v, 4 )) hr = IPropertyValueStatics_CreateRect( statics, (Rect){ v[0], v[1], v[2], v[3] }, value );
+        }
+        else if (!wcscmp( copy, L"as" )) hr = decode_strings( statics, data, value );
+        else if (copy[0] == 'a') hr = decode_array( statics, wcstoul( copy + 1, NULL, 10 ), data, value );
         else if (!wcscmp( copy, L"o" ))
         {
             UINT32 count = wcstoul( data, &end, 10 );
@@ -586,7 +785,7 @@ static HRESULT settings_lookup( void *context, const WCHAR *key, IInspectable **
     return S_OK;
 }
 
-/* E_INVALIDARG when the value cannot be stored; then nothing is written */
+/* when the value cannot be stored nothing is written */
 static HRESULT settings_insert( void *context, const WCHAR *key, IInspectable *value, boolean *replaced )
 {
     struct container *container = context;
@@ -599,7 +798,7 @@ static HRESULT settings_insert( void *context, const WCHAR *key, IInspectable *v
     if (text.failed || !text.text)
     {
         free( text.text );
-        return E_INVALIDARG;
+        return text.failed ? text.failed : E_FAIL;
     }
     if (RegCreateKeyExW( HKEY_CURRENT_USER, container->key, 0, NULL, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, NULL, &hkey, NULL ))
     {
