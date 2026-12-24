@@ -87,6 +87,9 @@ HRESULT WINAPI OpenThemeFile(LPCWSTR pszThemeFileName, LPCWSTR pszColorName,
                              DWORD unknown);
 HRESULT WINAPI CloseThemeFile(HTHEMEFILE hThemeFile);
 HTHEME UXTHEME_OpenScrollBarTheme(HWND hwnd);
+BOOLEAN WINAPI ShouldAppsUseDarkMode(void);
+BOOLEAN WINAPI IsDarkModeAllowedForWindow(HWND hwnd);
+BOOLEAN WINAPI IsDarkModeAllowedForApp(void);
 HTHEME WINAPI OpenThemeDataFromFile(HTHEMEFILE file, HWND hwnd, LPCWSTR classes, DWORD flags);
 HRESULT WINAPI ApplyTheme(HTHEMEFILE hThemeFile, char *unknown, HWND hWnd);
 HRESULT WINAPI GetThemeDefaults(LPCWSTR pszThemeFileName, LPWSTR pszColorName,
