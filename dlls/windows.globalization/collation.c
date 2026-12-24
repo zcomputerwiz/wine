@@ -28,8 +28,10 @@ WINE_DEFAULT_DEBUG_CHANNEL(locale);
 /*
  * The headings of an alphabetical list: "&" for what comes before the digits, "#" for digits, then the letters of the language.
  * A group begins with its first string and goes on to that of the next one, in the language's sort order; the last group of an
- * alphabet has an empty label. As Windows 11 gives them for the languages below. Not done: the East Asian lists (kana, Hangul,
- * Pinyin, strokes) and the other alphabets, whose languages get the Latin letters; Lookup() knows most of them.
+ * alphabet has an empty label. As Windows 11 gives them for the languages below; for some of their regions Windows has only the
+ * Latin letters (es-US, sv-AX, ru-UA and others), here they get their language's list. Not done: the East Asian lists (kana, Hangul,
+ * Pinyin, strokes), Serbian and Bosnian in Cyrillic, and the other alphabets, whose languages get the Latin letters; Lookup() knows
+ * most of them.
  */
 struct group
 {
@@ -384,19 +386,29 @@ static HRESULT other_script_label( const WCHAR *text, HSTRING *result )
     static const WCHAR initials[] = L"\x3131\x3132\x3134\x3137\x3138\x3139\x3141\x3142\x3143\x3145\x3146\x3147\x3148\x3149\x314a"
                                     L"\x314b\x314c\x314d\x314e";
     static const WCHAR han[] = L"\x6f22\x5b57/\x6c49\x5b57";
-    const WCHAR *label;
-    WCHAR ch = text[0];
+    const WCHAR *label = NULL;
+    WCHAR ch = text[0], base[8], mapped[4];
+    int count = IS_SURROGATE_PAIR( text[0], text[1] ) ? 2 : 1, len;
 
     if ((ch >= 0x3400 && ch <= 0x9fff) || (ch >= 0xf900 && ch <= 0xfaff) || (ch >= 0xd840 && ch <= 0xd888))
         return WindowsCreateString( han, ARRAY_SIZE(han) - 1, result );
     if (ch >= 0xac00 && ch <= 0xd7a3) return WindowsCreateString( initials + (ch - 0xac00) / 588, 1, result );
-    if (ch >= 0x400 && ch <= 0x52f && (label = label_in( L"ru-RU", russian_groups, ARRAY_SIZE(russian_groups), text, 1 )) && *label)
-        return WindowsCreateString( label, wcslen( label ), result );
-    if (ch >= 0x370 && ch <= 0x3ff && (label = label_in( L"el-GR", greek_groups, ARRAY_SIZE(greek_groups), text, 1 )) && *label)
-        return WindowsCreateString( label, wcslen( label ), result );
-    /* a letter of an alphabet without capitals, or one that has its own */
-    LCMapStringEx( LOCALE_NAME_INVARIANT, ch >= 0x30a1 && ch <= 0x30f6 ? LCMAP_HIRAGANA : LCMAP_UPPERCASE, &ch, 1, &ch, 1, NULL, NULL, 0 );
-    return WindowsCreateString( &ch, 1, result );
+
+    /* the letter without its marks (an alef with hamza is under alef, a voiced kana under the plain one) */
+    if (!FoldStringW( MAP_COMPOSITE, text, count, base, ARRAY_SIZE(base) )) memcpy( base, text, count * sizeof(WCHAR) );
+    else count = IS_SURROGATE_PAIR( base[0], base[1] ) ? 2 : 1;
+    ch = base[0];
+
+    /* one heading for these two, unlike in the lists of the languages that have them */
+    if (ch == 0x0418 || ch == 0x0438 || ch == 0x0406 || ch == 0x0456) label = L"\x0418, \x0419";
+    else if (ch >= 0x400 && ch <= 0x52f) label = label_in( L"ru-RU", russian_groups, ARRAY_SIZE(russian_groups), base, 1 );
+    else if (ch >= 0x370 && ch <= 0x3ff) label = label_in( L"el-GR", greek_groups, ARRAY_SIZE(greek_groups), base, 1 );
+    if (label && *label) return WindowsCreateString( label, wcslen( label ), result );
+
+    /* a letter of an alphabet without capitals, one that has its own, or what is no letter at all */
+    len = LCMapStringEx( LOCALE_NAME_INVARIANT, ch >= 0x30a1 && ch <= 0x30f6 ? LCMAP_HIRAGANA : LCMAP_UPPERCASE, base, count,
+                         mapped, ARRAY_SIZE(mapped), NULL, NULL, 0 );
+    return len > 0 ? WindowsCreateString( mapped, len, result ) : WindowsCreateString( base, count, result );
 }
 
 static HRESULT WINAPI groupings_Lookup( ICharacterGroupings *iface, HSTRING text, HSTRING *result )

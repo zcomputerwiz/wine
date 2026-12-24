@@ -1912,6 +1912,11 @@ static void test_CharacterGroupings(void)
         {L"\x434", L"\x414"}, {L"\x3c0", L"\x3a0"}, {L"\x3042", L"\x3042"}, {L"\x4e2d", L"\x6f22\x5b57/\x6c49\x5b57"},
         {L"\xac00", L"\x3131"}, {L"\x5d0", L"\x5d0"}, {L"\x627", L"\x627"}, {L"\xe01", L"\xe01"},
         {L"'a", L"A"}, {L"-a", L"A"},
+        /* both halves of a character */
+        {L"\xd83d\xde00 party", L"\xd83d\xde00"}, {L"\xd801\xdc28", L"\xd801\xdc00"},
+        /* without marks, and katakana as hiragana */
+        {L"\x30a2\x30a4", L"\x3042"}, {L"\x304c", L"\x304b"}, {L"\x30f4", L"\x3046"}, {L"\x0623", L"\x0627"}, {L"\x1f00", L"\x0391"},
+        {L"\x0438", L"\x0418, \x0419"}, {L"\x0439", L"\x0418, \x0419"}, {L"\x0456", L"\x0418, \x0419"}, {L"\x0451", L"\x0415, \x0401"},
     };
     static const WCHAR *invalid[] = {L"a b", L"!!", L"e", L"english", L"en_US"};
     ICharacterGroupingsFactory *groupings_factory;
