@@ -6485,8 +6485,9 @@ static HRESULT resolver_end_create_object(struct source_resolver *resolver, enum
     IUnknown *object;
     HRESULT hr;
 
-    if (FAILED(hr = IRtwqAsyncResult_GetObject(result, &object)))
-        return hr;
+    /* there is none if the creation failed, the queued result has the reason */
+    if (FAILED(IRtwqAsyncResult_GetObject(result, &object)))
+        object = NULL;
 
     EnterCriticalSection(&resolver->cs);
 
@@ -6502,7 +6503,8 @@ static HRESULT resolver_end_create_object(struct source_resolver *resolver, enum
 
     LeaveCriticalSection(&resolver->cs);
 
-    IUnknown_Release(object);
+    if (object)
+        IUnknown_Release(object);
 
     if (queued_result)
     {
