@@ -20,6 +20,8 @@
 #define COBJMACROS
 #include <roapi.h>
 #include <winstring.h>
+#include <wincodec.h>
+#include <xmllite.h>
 
 #include "private.h"
 
