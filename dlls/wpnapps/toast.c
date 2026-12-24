@@ -707,6 +707,7 @@ struct raise
     struct toast *toast;
     enum toast_event event;
     INT32 value;
+    HMODULE module;     /* this one, so that it stays until the handlers are through */
 };
 
 static void CALLBACK raise_callback( TP_CALLBACK_INSTANCE *instance, void *context )
@@ -720,6 +721,7 @@ static void CALLBACK raise_callback( TP_CALLBACK_INSTANCE *instance, void *conte
     UINT32 count = 0, i;
     HRESULT init;
 
+    FreeLibraryWhenCallbackReturns( instance, raise->module );
     init = RoInitialize( RO_INIT_MULTITHREADED );
     if ((args = calloc( 1, sizeof(*args) )))
     {
@@ -767,11 +769,17 @@ void toast_raise( struct toast *toast, enum toast_event event, INT32 value )
     TRACE( "(%p, %u, %#x)\n", toast, event, value );
 
     if (!(raise = calloc( 1, sizeof(*raise) ))) return;
+    if (!GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (const WCHAR *)raise_callback, &raise->module ))
+    {
+        free( raise );
+        return;
+    }
     IToastNotification_AddRef( &toast->IToastNotification_iface );
     raise->toast = toast;
     raise->event = event;
     raise->value = value;
     if (TrySubmitThreadpoolCallback( raise_callback, raise, NULL )) return;
+    FreeLibrary( raise->module );
     IToastNotification_Release( &toast->IToastNotification_iface );
     free( raise );
 }
