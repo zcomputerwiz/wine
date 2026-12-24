@@ -68,7 +68,7 @@ static DWORD read_data_stream( struct request *request, char *buf, DWORD to_read
 
     if (request->read.size < to_read)
         ret = request->data_stream->vtbl->fill_buffer( request->data_stream, request, &request->read );
-    if (ret) return ret;
+    if (ret && !request->read.size) return ret;
 
     if (request->read.size)
     {
@@ -162,6 +162,7 @@ struct chunked_stream
     struct data_stream data_stream;
     struct read_buffer buf;
     DWORD chunk_size;
+    DWORD error;
     enum
     {
         CHUNKED_STREAM_STATE_READING_CHUNK_SIZE,
@@ -182,7 +183,6 @@ static BOOL chunked_end_of_data( struct data_stream *stream, struct request *req
     {
     case CHUNKED_STREAM_STATE_DISCARD_EOL_AT_END:
     case CHUNKED_STREAM_STATE_END_OF_STREAM:
-    case CHUNKED_STREAM_STATE_ERROR:
         return TRUE;
     default:
         return FALSE;
@@ -204,6 +204,8 @@ static DWORD chunked_fill_buffer( struct data_stream *stream, struct request *re
     int read_bytes;
     char ch;
 
+    if (chunked_stream->state == CHUNKED_STREAM_STATE_ERROR)
+        return buf->size ? ERROR_SUCCESS : chunked_stream->error;
     if (chunked_end_of_data( stream, request ) || buf->size) return ERROR_SUCCESS;
 
     if (buf->pos)
@@ -238,14 +240,17 @@ static DWORD chunked_fill_buffer( struct data_stream *stream, struct request *re
                         else
                         {
                             chunked_stream->state = CHUNKED_STREAM_STATE_ERROR;
-                            ret = ERROR_WINHTTP_CONNECTION_ERROR;
+                            chunked_stream->error = ret = ERROR_WINHTTP_CONNECTION_ERROR;
                         }
                         break;
                     }
                     chunked_stream->buf.size += read_bytes;
                 }
                 else
+                {
                     chunked_stream->state = CHUNKED_STREAM_STATE_ERROR;
+                    chunked_stream->error = ret;
+                }
                 break;
             default:
                 break;
@@ -305,13 +310,15 @@ static DWORD chunked_fill_buffer( struct data_stream *stream, struct request *re
                 ret = netconn_recv( request->netconn, buf->buf + offset, read_bytes, 0, (int *)&read_bytes );
                 if (ret != ERROR_SUCCESS)
                 {
+                    chunked_stream->state = CHUNKED_STREAM_STATE_ERROR;
+                    chunked_stream->error = ret;
                     continue_read = FALSE;
                     break;
                 }
                 if (!read_bytes)
                 {
                     chunked_stream->state = CHUNKED_STREAM_STATE_ERROR;
-                    ret = ERROR_WINHTTP_CONNECTION_ERROR;
+                    chunked_stream->error = ret = ERROR_WINHTTP_CONNECTION_ERROR;
                     continue_read = FALSE;
                     break;
                 }
@@ -347,7 +354,7 @@ static DWORD chunked_fill_buffer( struct data_stream *stream, struct request *re
         }
     } while (continue_read);
 
-    return ret;
+    return (ret && buf->size) ? ERROR_SUCCESS : ret;
 }
 
 static DWORD chunked_drain_data( struct data_stream *stream, struct request *request )
@@ -384,11 +391,13 @@ struct gzip_stream
     z_stream zstream;
     struct read_buffer buf;
     BOOL end_of_data;
+    DWORD error;
 };
 
 static BOOL gzip_end_of_data( struct data_stream *stream, struct request *request )
 {
     struct gzip_stream *gzip_stream = (struct gzip_stream *)stream;
+    if (gzip_stream->error) return FALSE;
     return gzip_stream->end_of_data ||
            (!gzip_stream->buf.size && gzip_stream->parent->vtbl->end_of_data( gzip_stream->parent, request ));
 }
@@ -400,6 +409,7 @@ static DWORD gzip_fill_buffer( struct data_stream *stream, struct request *reque
     DWORD size, to_read, offset = 0, ret = ERROR_SUCCESS;
     int zres;
 
+    if (gzip_stream->error) return buf->size ? ERROR_SUCCESS : gzip_stream->error;
     if (gzip_end_of_data( stream, request )) return ERROR_SUCCESS;
 
     if (buf->pos)
@@ -415,12 +425,15 @@ static DWORD gzip_fill_buffer( struct data_stream *stream, struct request *reque
         {
             gzip_stream->buf.pos = 0;
             if ((ret = gzip_stream->parent->vtbl->fill_buffer( gzip_stream->parent, request, &gzip_stream->buf )))
-                return ret;
+            {
+                gzip_stream->error = ret;
+                return buf->size ? ERROR_SUCCESS : ret;
+            }
             if (!gzip_stream->buf.size)
             {
                 WARN( "unexpected end of data\n" );
-                gzip_stream->end_of_data = TRUE;
-                return ERROR_NO_DATA;
+                gzip_stream->error = ERROR_NO_DATA;
+                return buf->size ? ERROR_SUCCESS : ERROR_NO_DATA;
             }
         }
 
@@ -444,7 +457,7 @@ static DWORD gzip_fill_buffer( struct data_stream *stream, struct request *reque
         else if (zres != Z_OK)
         {
             WARN( "inflate failed %d: %s\n", zres, debugstr_a(zstream->msg) );
-            if (!offset) ret = ERROR_NO_DATA;
+            if (!offset) gzip_stream->error = ret = ERROR_NO_DATA;
             break;
         }
     }
@@ -2238,7 +2251,7 @@ static void finished_reading( struct request *request )
 
     if (!request->netconn) return;
 
-    if (request->netconn->socket == -1) close = TRUE;
+    if (request->netconn->socket == -1 || request->read.size || !end_of_data_stream( request )) close = TRUE;
     else if (request->hdr.disable_flags & WINHTTP_DISABLE_KEEP_ALIVE) close = TRUE;
     else if (!query_headers( request, WINHTTP_QUERY_CONNECTION, NULL, connection, &size, NULL ) ||
              !query_headers( request, WINHTTP_QUERY_PROXY_CONNECTION, NULL, connection, &size2, NULL ))
@@ -2551,16 +2564,14 @@ static DWORD send_request( struct request *request, const WCHAR *headers, DWORD 
     TRACE("full request: %s\n", debugstr_a(wire_req));
 
     request->state = REQUEST_STATE_SENDING_REQUEST;
-    if (request->hdr.callback && (request->hdr.notify_mask & WINHTTP_CALLBACK_STATUS_SENDING_REQUEST))
+    send_callback( &request->hdr, WINHTTP_CALLBACK_STATUS_SENDING_REQUEST, NULL, 0 );
+    if (request->pre_send_check.cb)
     {
-        DWORD cb_err;
-        SetLastError( ERROR_SUCCESS );
-        send_callback( &request->hdr, WINHTTP_CALLBACK_STATUS_SENDING_REQUEST, NULL, 0 );
-        cb_err = GetLastError();
-        if (cb_err == ERROR_WINHTTP_SECURE_INVALID_CERT || cb_err == ERROR_WINHTTP_OPERATION_CANCELLED)
+        DWORD check_err = request->pre_send_check.cb( request->hdr.handle, request->pre_send_check.ctx );
+        if (check_err)
         {
             free( wire_req );
-            ret = cb_err;
+            ret = check_err;
             goto end;
         }
     }
@@ -2830,6 +2841,7 @@ static DWORD set_content_length( struct request *request, DWORD status )
             chunked_stream->data_stream.vtbl = &chunked_stream_vtbl;
             chunked_stream->buf.size = chunked_stream->buf.pos = 0;
             chunked_stream->chunk_size = 0;
+            chunked_stream->error = ERROR_SUCCESS;
             chunked_stream->state = CHUNKED_STREAM_STATE_READING_CHUNK_SIZE;
 
             if (request->read.size)
@@ -3527,7 +3539,11 @@ static DWORD read_data( struct request *request, char *buffer, DWORD size, DWORD
 
     while (size)
     {
-        if ((ret = read_data_stream( request, buffer + bytes_read, size, &count )) || !count) break;
+        if ((ret = read_data_stream( request, buffer + bytes_read, size, &count )) || !count)
+        {
+            if (ret && bytes_read) ret = ERROR_SUCCESS;
+            break;
+        }
         bytes_read += count;
         size -= count;
     }

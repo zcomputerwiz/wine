@@ -1197,7 +1197,10 @@ static HRESULT WINAPI cmgr_SetCookieWithThirdParty( IHttpCookieManager *iface, I
             hr = E_INVALIDARG;
         else
         {
-            *result = store_cookie_internal( name, val, dom, path, dom[0] != '.', !!secure, !!http_only, has_exp, expires );
+            BOOL expired = has_exp && expires.UniversalTime <= now_datetime().UniversalTime;
+            BOOL stored = store_cookie_internal( name, val, dom, path, dom[0] != '.', !!secure, !!http_only, has_exp, expires );
+            /* Expiring a cookie via a past date is the usual way to delete it. */
+            *result = expired ? TRUE : stored;
             hr = S_OK;
         }
     }
@@ -1877,24 +1880,28 @@ HRESULT empty_cert_error_vector_view_create( IVectorView_ChainValidationResult *
     return cert_error_vector_view_create( NULL, 0, out );
 }
 
-/* ---- Empty IVectorView<Certificate *> ---- */
+/* ---- IVectorView<Certificate *> ---- */
 
-struct empty_cert_view
+struct cert_view
 {
     IVectorView_Certificate IVectorView_Certificate_iface;
     IIterable_Certificate IIterable_Certificate_iface;
     LONG ref;
+    ICertificate **items;
+    UINT32 count;
 };
 
-struct empty_cert_iter
+struct cert_iter
 {
     IIterator_Certificate IIterator_Certificate_iface;
     LONG ref;
+    struct cert_view *view;
+    UINT32 index;
 };
 
-static inline struct empty_cert_view *impl_from_ecv( IVectorView_Certificate *iface )
+static inline struct cert_view *impl_from_ecv( IVectorView_Certificate *iface )
 {
-    return CONTAINING_RECORD( iface, struct empty_cert_view, IVectorView_Certificate_iface );
+    return CONTAINING_RECORD( iface, struct cert_view, IVectorView_Certificate_iface );
 }
 
 static HRESULT WINAPI eci_QueryInterface( IIterator_Certificate *iface, REFIID iid, void **out )
@@ -1911,18 +1918,23 @@ static HRESULT WINAPI eci_QueryInterface( IIterator_Certificate *iface, REFIID i
 }
 static ULONG WINAPI eci_AddRef( IIterator_Certificate *iface )
 {
-    return InterlockedIncrement( &CONTAINING_RECORD( iface, struct empty_cert_iter, IIterator_Certificate_iface )->ref );
+    return InterlockedIncrement( &CONTAINING_RECORD( iface, struct cert_iter, IIterator_Certificate_iface )->ref );
 }
 static ULONG WINAPI eci_Release( IIterator_Certificate *iface )
 {
-    struct empty_cert_iter *it = CONTAINING_RECORD( iface, struct empty_cert_iter, IIterator_Certificate_iface );
+    struct cert_iter *it = CONTAINING_RECORD( iface, struct cert_iter, IIterator_Certificate_iface );
     ULONG ref = InterlockedDecrement( &it->ref );
-    if (!ref) free( it );
+    if (!ref)
+    {
+        IVectorView_Certificate_Release( &it->view->IVectorView_Certificate_iface );
+        free( it );
+    }
     return ref;
 }
 static HRESULT WINAPI eci_GetIids( IIterator_Certificate *iface, ULONG *count, IID **iids )
 {
     IID *list;
+    if (!count || !iids) return E_POINTER;
     if (!(list = CoTaskMemAlloc( sizeof(*list) ))) return E_OUTOFMEMORY;
     *list = IID_IIterator_Certificate;
     *count = 1; *iids = list; return S_OK;
@@ -1932,10 +1944,41 @@ static HRESULT WINAPI eci_GetRuntimeClassName( IIterator_Certificate *iface, HST
     return create_hstring_literal( L"Windows.Foundation.Collections.IIterator`1<Windows.Security.Cryptography.Certificates.Certificate>", name );
 }
 static HRESULT WINAPI eci_GetTrustLevel( IIterator_Certificate *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
-static HRESULT WINAPI eci_get_Current( IIterator_Certificate *iface, ICertificate **val ) { *val = NULL; return E_BOUNDS; }
-static HRESULT WINAPI eci_get_HasCurrent( IIterator_Certificate *iface, boolean *val ) { *val = FALSE; return S_OK; }
-static HRESULT WINAPI eci_MoveNext( IIterator_Certificate *iface, boolean *val ) { *val = FALSE; return S_OK; }
-static HRESULT WINAPI eci_GetMany( IIterator_Certificate *iface, UINT32 cap, ICertificate **items, UINT32 *actual ) { *actual = 0; return S_OK; }
+static HRESULT WINAPI eci_get_Current( IIterator_Certificate *iface, ICertificate **val )
+{
+    struct cert_iter *it = CONTAINING_RECORD( iface, struct cert_iter, IIterator_Certificate_iface );
+    if (!val) return E_POINTER;
+    if (it->index >= it->view->count) { *val = NULL; return E_BOUNDS; }
+    ICertificate_AddRef( (*val = it->view->items[it->index]) );
+    return S_OK;
+}
+static HRESULT WINAPI eci_get_HasCurrent( IIterator_Certificate *iface, boolean *val )
+{
+    struct cert_iter *it = CONTAINING_RECORD( iface, struct cert_iter, IIterator_Certificate_iface );
+    if (!val) return E_POINTER;
+    *val = it->index < it->view->count;
+    return S_OK;
+}
+static HRESULT WINAPI eci_MoveNext( IIterator_Certificate *iface, boolean *val )
+{
+    struct cert_iter *it = CONTAINING_RECORD( iface, struct cert_iter, IIterator_Certificate_iface );
+    if (!val) return E_POINTER;
+    if (it->index < it->view->count) it->index++;
+    *val = it->index < it->view->count;
+    return S_OK;
+}
+static HRESULT WINAPI eci_GetMany( IIterator_Certificate *iface, UINT32 cap, ICertificate **items, UINT32 *actual )
+{
+    struct cert_iter *it = CONTAINING_RECORD( iface, struct cert_iter, IIterator_Certificate_iface );
+    UINT32 i = 0;
+    if (!actual) return E_POINTER;
+    *actual = 0;
+    if (cap && !items) return E_POINTER;
+    while (i < cap && it->index < it->view->count)
+        ICertificate_AddRef( (items[i++] = it->view->items[it->index++]) );
+    *actual = i;
+    return S_OK;
+}
 
 static const IIterator_CertificateVtbl eci_vtbl =
 {
@@ -1946,7 +1989,7 @@ static const IIterator_CertificateVtbl eci_vtbl =
 
 static HRESULT WINAPI ecv_QueryInterface( IVectorView_Certificate *iface, REFIID iid, void **out )
 {
-    struct empty_cert_view *impl = impl_from_ecv( iface );
+    struct cert_view *impl = impl_from_ecv( iface );
     if (!out) return E_POINTER;
     *out = NULL;
     if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
@@ -1962,14 +2005,21 @@ static HRESULT WINAPI ecv_QueryInterface( IVectorView_Certificate *iface, REFIID
 static ULONG WINAPI ecv_AddRef( IVectorView_Certificate *iface ) { return InterlockedIncrement( &impl_from_ecv( iface )->ref ); }
 static ULONG WINAPI ecv_Release( IVectorView_Certificate *iface )
 {
-    struct empty_cert_view *impl = impl_from_ecv( iface );
+    struct cert_view *impl = impl_from_ecv( iface );
     ULONG ref = InterlockedDecrement( &impl->ref );
-    if (!ref) free( impl );
+    if (!ref)
+    {
+        UINT32 i;
+        for (i = 0; i < impl->count; i++) ICertificate_Release( impl->items[i] );
+        free( impl->items );
+        free( impl );
+    }
     return ref;
 }
 static HRESULT WINAPI ecv_GetIids( IVectorView_Certificate *iface, ULONG *count, IID **iids )
 {
     IID *list;
+    if (!count || !iids) return E_POINTER;
     if (!(list = CoTaskMemAlloc( 2 * sizeof(*list) ))) return E_OUTOFMEMORY;
     list[0] = IID_IVectorView_Certificate;
     list[1] = IID_IIterable_Certificate;
@@ -1980,10 +2030,47 @@ static HRESULT WINAPI ecv_GetRuntimeClassName( IVectorView_Certificate *iface, H
     return create_hstring_literal( L"Windows.Foundation.Collections.IVectorView`1<Windows.Security.Cryptography.Certificates.Certificate>", name );
 }
 static HRESULT WINAPI ecv_GetTrustLevel( IVectorView_Certificate *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
-static HRESULT WINAPI ecv_GetAt( IVectorView_Certificate *iface, UINT32 idx, ICertificate **val ) { *val = NULL; return E_BOUNDS; }
-static HRESULT WINAPI ecv_get_Size( IVectorView_Certificate *iface, UINT32 *size ) { *size = 0; return S_OK; }
-static HRESULT WINAPI ecv_IndexOf( IVectorView_Certificate *iface, ICertificate *v, UINT32 *idx, boolean *found ) { *idx = 0; *found = FALSE; return S_OK; }
-static HRESULT WINAPI ecv_GetMany( IVectorView_Certificate *iface, UINT32 start, UINT32 cap, ICertificate **items, UINT32 *actual ) { *actual = 0; return start ? E_BOUNDS : S_OK; }
+static HRESULT WINAPI ecv_GetAt( IVectorView_Certificate *iface, UINT32 idx, ICertificate **val )
+{
+    struct cert_view *impl = impl_from_ecv( iface );
+    if (!val) return E_POINTER;
+    if (idx >= impl->count) { *val = NULL; return E_BOUNDS; }
+    ICertificate_AddRef( (*val = impl->items[idx]) );
+    return S_OK;
+}
+static HRESULT WINAPI ecv_get_Size( IVectorView_Certificate *iface, UINT32 *size )
+{
+    if (!size) return E_POINTER;
+    *size = impl_from_ecv( iface )->count;
+    return S_OK;
+}
+static HRESULT WINAPI ecv_IndexOf( IVectorView_Certificate *iface, ICertificate *v, UINT32 *idx, boolean *found )
+{
+    struct cert_view *impl = impl_from_ecv( iface );
+    UINT32 i;
+    if (!idx || !found) return E_POINTER;
+    *idx = 0;
+    *found = FALSE;
+    for (i = 0; i < impl->count; i++)
+        if (impl->items[i] == v) { *idx = i; *found = TRUE; break; }
+    return S_OK;
+}
+static HRESULT WINAPI ecv_GetMany( IVectorView_Certificate *iface, UINT32 start, UINT32 cap, ICertificate **items, UINT32 *actual )
+{
+    struct cert_view *impl = impl_from_ecv( iface );
+    UINT32 i = 0;
+    if (!actual) return E_POINTER;
+    *actual = 0;
+    if (cap && !items) return E_POINTER;
+    if (start > impl->count) return E_BOUNDS;
+    while (i < cap && start + i < impl->count)
+    {
+        ICertificate_AddRef( (items[i] = impl->items[start + i]) );
+        i++;
+    }
+    *actual = i;
+    return S_OK;
+}
 
 static const IVectorView_CertificateVtbl ecv_vtbl =
 {
@@ -1992,15 +2079,18 @@ static const IVectorView_CertificateVtbl ecv_vtbl =
     ecv_GetAt, ecv_get_Size, ecv_IndexOf, ecv_GetMany,
 };
 
-DEFINE_IINSPECTABLE( ecvi, IIterable_Certificate, struct empty_cert_view, IVectorView_Certificate_iface )
+DEFINE_IINSPECTABLE( ecvi, IIterable_Certificate, struct cert_view, IVectorView_Certificate_iface )
 
 static HRESULT WINAPI ecvi_First( IIterable_Certificate *iface, IIterator_Certificate **first )
 {
-    struct empty_cert_iter *it;
+    struct cert_view *view = impl_from_IIterable_Certificate( iface );
+    struct cert_iter *it;
     if (!first) return E_POINTER;
     if (!(it = calloc( 1, sizeof(*it) ))) return E_OUTOFMEMORY;
     it->IIterator_Certificate_iface.lpVtbl = &eci_vtbl;
     it->ref = 1;
+    it->view = view;
+    IVectorView_Certificate_AddRef( &view->IVectorView_Certificate_iface );
     *first = &it->IIterator_Certificate_iface;
     return S_OK;
 }
@@ -2012,14 +2102,30 @@ static const IIterable_CertificateVtbl ecvi_vtbl =
     ecvi_First,
 };
 
-HRESULT empty_cert_vector_view_create( IVectorView_Certificate **out )
+HRESULT cert_vector_view_create( ICertificate **items, UINT32 count, IVectorView_Certificate **out )
 {
-    struct empty_cert_view *impl;
+    struct cert_view *impl;
+    UINT32 i;
     *out = NULL;
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
     impl->IVectorView_Certificate_iface.lpVtbl = &ecv_vtbl;
     impl->IIterable_Certificate_iface.lpVtbl = &ecvi_vtbl;
     impl->ref = 1;
+    if (count)
+    {
+        if (!(impl->items = malloc( count * sizeof(*items) )))
+        {
+            free( impl );
+            return E_OUTOFMEMORY;
+        }
+        for (i = 0; i < count; i++) ICertificate_AddRef( (impl->items[i] = items[i]) );
+        impl->count = count;
+    }
     *out = &impl->IVectorView_Certificate_iface;
     return S_OK;
+}
+
+HRESULT empty_cert_vector_view_create( IVectorView_Certificate **out )
+{
+    return cert_vector_view_create( NULL, 0, out );
 }

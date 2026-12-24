@@ -49,14 +49,11 @@ void send_callback( struct object_header *hdr, DWORD status, void *info, DWORD b
 {
     if (hdr->callback && (hdr->notify_mask & status))
     {
-        DWORD err;
         TRACE( "%p, %#lx, %p, %lu, %lu\n", hdr, status, info, buflen, hdr->recursion_count );
         InterlockedIncrement( &hdr->recursion_count );
         hdr->callback( hdr->handle, hdr->context, status, info, buflen );
-        err = GetLastError();
         InterlockedDecrement( &hdr->recursion_count );
         TRACE("returning from %#lx callback\n", status);
-        SetLastError( err );
     }
 }
 
@@ -1428,6 +1425,22 @@ static BOOL request_set_option( struct object_header *hdr, DWORD option, void *b
         }
         TRACE( "decompression %#lx\n", decompression );
         request->hdr.decompression = decompression;
+        return TRUE;
+    }
+    case WINHTTP_OPTION_WINE_PRE_SEND_CHECK:
+    {
+        if (!buflen)
+        {
+            request->pre_send_check.cb = NULL;
+            request->pre_send_check.ctx = NULL;
+            return TRUE;
+        }
+        if (buflen != sizeof(request->pre_send_check))
+        {
+            SetLastError( ERROR_INSUFFICIENT_BUFFER );
+            return FALSE;
+        }
+        request->pre_send_check = *(struct wine_winhttp_pre_send_check *)buffer;
         return TRUE;
     }
     default:

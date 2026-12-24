@@ -2764,6 +2764,23 @@ static DWORD CALLBACK server_thread(LPVOID param)
                 "5\r\nhello\r\n0\r\n";
             send(c, reply, sizeof(reply) - 1, 0);
         }
+        if (strstr(buffer, "GET /chunked-gzip-cut"))
+        {
+            /* First 16 bytes of a 30-byte gzip stream for "hello gzip", cut in one chunk. */
+            static const char hdr[] =
+                "HTTP/1.1 200 OK\r\n"
+                "Transfer-Encoding: chunked\r\n"
+                "Content-Encoding: gzip\r\n"
+                "Connection: close\r\n\r\n"
+                "1e\r\n";
+            static const unsigned char gzip_part[16] =
+            {
+                0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x02, 0xff, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57
+            };
+            send(c, hdr, sizeof(hdr) - 1, 0);
+            send(c, (const char *)gzip_part, sizeof(gzip_part), 0);
+        }
         shutdown(c, 2);
         closesocket(c);
         c = -1;
@@ -2959,7 +2976,41 @@ static void test_chunked_eof(int port)
     ok(!ret, "expected failure on chunked EOF inside chunk\n");
     ok(GetLastError() == ERROR_WINHTTP_CONNECTION_ERROR, "got error %lu\n", GetLastError());
     ok(total == 3, "got total %lu\n", total);
+    count = 99;
+    SetLastError(0xdeadbeef);
+    ret = WinHttpQueryDataAvailable(req, &count);
+    ok(!ret && GetLastError() == ERROR_WINHTTP_CONNECTION_ERROR,
+       "QueryDataAvailable after error: ret %d, err %lu\n", ret, GetLastError());
     WinHttpCloseHandle(req);
+
+    /* Chunked gzip answer cut in the middle of one chunk */
+    {
+        DWORD decomp = WINHTTP_DECOMPRESSION_FLAG_ALL;
+        req = WinHttpOpenRequest(con, NULL, L"/chunked-gzip-cut", NULL, NULL, NULL, 0);
+        ok(req != NULL, "failed to open request %lu\n", GetLastError());
+        ret = WinHttpSetOption(req, WINHTTP_OPTION_DECOMPRESSION, &decomp, sizeof(decomp));
+        ok(ret, "failed to set decompression %lu\n", GetLastError());
+        ret = WinHttpSendRequest(req, NULL, 0, NULL, 0, 0, 0);
+        ok(ret, "failed to send request %lu\n", GetLastError());
+        ret = WinHttpReceiveResponse(req, NULL);
+        ok(ret, "failed to receive response %lu\n", GetLastError());
+        total = 0;
+        do
+        {
+            count = 0;
+            SetLastError(0xdeadbeef);
+            ret = WinHttpReadData(req, buffer + total, sizeof(buffer) - total, &count);
+            if (ret) total += count;
+        } while (ret && count);
+        ok(!ret, "expected failure on cut chunked gzip\n");
+        ok(GetLastError() == ERROR_WINHTTP_CONNECTION_ERROR, "got error %lu\n", GetLastError());
+        count = 99;
+        SetLastError(0xdeadbeef);
+        ret = WinHttpQueryDataAvailable(req, &count);
+        ok(!ret && GetLastError() == ERROR_WINHTTP_CONNECTION_ERROR,
+           "QueryDataAvailable after gzip error: ret %d, err %lu\n", ret, GetLastError());
+        WinHttpCloseHandle(req);
+    }
 
     /* EOF in DISCARD_EOL_AT_END (right after 0\r\n) is a normal end */
     req = WinHttpOpenRequest(con, NULL, L"/chunked-end-close", NULL, NULL, NULL, 0);

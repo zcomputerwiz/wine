@@ -22,6 +22,7 @@
 #include "private.h"
 #include "async.h"
 #include "wincrypt.h"
+#include "wine/winhttp_priv.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(http);
 
@@ -421,6 +422,7 @@ struct cert_val_args
     LONG ref;
     CRITICAL_SECTION cs;
     IHttpRequestMessage *request;
+    ICertificate *server_cert;
     SocketSslErrorSeverity severity;
     IVectorView_ChainValidationResult *errors;
     IVectorView_Certificate *intermediates;
@@ -536,6 +538,7 @@ static ULONG WINAPI cva_Release( IHttpServerCustomValidationRequestedEventArgs *
     if (!ref)
     {
         if (a->request) IHttpRequestMessage_Release( a->request );
+        if (a->server_cert) ICertificate_Release( a->server_cert );
         if (a->errors) IVectorView_ChainValidationResult_Release( a->errors );
         if (a->intermediates) IVectorView_Certificate_Release( a->intermediates );
         if (a->deferral_done_event) CloseHandle( a->deferral_done_event );
@@ -565,9 +568,9 @@ static HRESULT WINAPI cva_get_RequestMessage( IHttpServerCustomValidationRequest
 }
 static HRESULT WINAPI cva_get_ServerCertificate( IHttpServerCustomValidationRequestedEventArgs *i, ICertificate **v )
 {
+    struct cert_val_args *a = cva_from_iface( i );
     if (!v) return E_POINTER;
-    *v = NULL;
-    FIXME( "Wine has no Windows.Security.Cryptography.Certificates.Certificate implementation; returning NULL.\n" );
+    ICertificate_AddRef( (*v = a->server_cert) );
     return S_OK;
 }
 static HRESULT WINAPI cva_get_ServerCertificateErrorSeverity( IHttpServerCustomValidationRequestedEventArgs *i, SocketSslErrorSeverity *v )
@@ -630,7 +633,6 @@ struct cert_val_ctx
     struct http_filter *filter;
     IHttpRequestMessage *request;
     const WCHAR *host;
-    DWORD sec_flags;
     struct http_async_op *op;
     ITypedEventHandler_HttpBaseProtocolFilter_HttpServerCustomValidationRequestedEventArgs **handlers;
     UINT32 handler_count;
@@ -647,7 +649,46 @@ static BOOL error_in_list( ChainValidationResult err, const ChainValidationResul
     return FALSE;
 }
 
-static HRESULT collect_chain_errors( const CERT_CHAIN_CONTEXT *chain, const WCHAR *host, DWORD sec_flags,
+static HRESULT build_intermediates_view( const CERT_CHAIN_CONTEXT *chain, IVectorView_Certificate **out_view )
+{
+    ICertificate **items = NULL;
+    UINT32 count = 0, i;
+    const CERT_SIMPLE_CHAIN *simple;
+    DWORD end;
+    HRESULT hr = S_OK;
+
+    *out_view = NULL;
+    if (!chain || !chain->cChain || !chain->rgpChain || !chain->rgpChain[0])
+        return empty_cert_vector_view_create( out_view );
+
+    simple = chain->rgpChain[0];
+    end = simple->cElement;
+    if (end > 0 && simple->rgpElement[end - 1] &&
+        (simple->rgpElement[end - 1]->TrustStatus.dwInfoStatus & CERT_TRUST_IS_SELF_SIGNED))
+        end--;
+    if (end <= 1)
+        return empty_cert_vector_view_create( out_view );
+
+    count = end - 1;
+    if (!(items = calloc( count, sizeof(*items) ))) return E_OUTOFMEMORY;
+    for (i = 0; i < count; i++)
+    {
+        const CERT_CHAIN_ELEMENT *elem = simple->rgpElement[i + 1];
+        if (!elem || !elem->pCertContext || FAILED(hr = winrt_cert_create( elem->pCertContext, &items[i] )))
+        {
+            if (SUCCEEDED(hr)) hr = E_UNEXPECTED;
+            break;
+        }
+    }
+    if (SUCCEEDED(hr))
+        hr = cert_vector_view_create( items, count, out_view );
+    for (i = 0; i < count; i++)
+        if (items[i]) ICertificate_Release( items[i] );
+    free( items );
+    return hr;
+}
+
+static HRESULT collect_chain_errors( const CERT_CHAIN_CONTEXT *chain, const WCHAR *host,
                                      const ChainValidationResult *ignorable, UINT32 ignorable_count,
                                      IVectorView_ChainValidationResult **out_view,
                                      SocketSslErrorSeverity *out_severity )
@@ -684,7 +725,9 @@ static HRESULT collect_chain_errors( const CERT_CHAIN_CONTEXT *chain, const WCHA
         memset( &ssl_para, 0, sizeof(ssl_para) );
         ssl_para.cbSize = sizeof(ssl_para);
         ssl_para.dwAuthType = AUTHTYPE_SERVER;
-        ssl_para.fdwChecks = sec_flags;
+        /* Pass 0 so an ignored wrong-name error is still reported in the list
+         * with severity Ignorable. */
+        ssl_para.fdwChecks = 0;
         ssl_para.pwszServerName = (WCHAR *)host;
         para.cbSize = sizeof(para);
         para.dwFlags = 0;
@@ -746,12 +789,12 @@ static void free_cert_val_handlers(
     free( handlers );
 }
 
-static void CALLBACK winhttp_sending_request_cb( HINTERNET hreq, DWORD_PTR ctx_ptr, DWORD status,
-                                                 void *info, DWORD info_len )
+static DWORD CALLBACK winhttp_pre_send_check( HINTERNET hreq, void *ctx_ptr )
 {
-    struct cert_val_ctx *cv = (struct cert_val_ctx *)ctx_ptr;
+    struct cert_val_ctx *cv = ctx_ptr;
     const CERT_CONTEXT *cert = NULL;
     const CERT_CHAIN_CONTEXT *chain = NULL;
+    ICertificate *server_cert = NULL;
     IVectorView_ChainValidationResult *errors_view = NULL;
     IVectorView_Certificate *intermediates_view = NULL;
     SocketSslErrorSeverity severity = SocketSslErrorSeverity_None;
@@ -759,25 +802,19 @@ static void CALLBACK winhttp_sending_request_cb( HINTERNET hreq, DWORD_PTR ctx_p
     DWORD sz, i;
     BOOL any_failed = FALSE, canceled = FALSE, rejected = FALSE, wait_deferral = FALSE;
 
-    if (status != WINHTTP_CALLBACK_STATUS_SENDING_REQUEST) return;
-    if (!cv)
-    {
-        SetLastError( ERROR_WINHTTP_SECURE_INVALID_CERT );
-        return;
-    }
+    if (!cv) return ERROR_WINHTTP_SECURE_INVALID_CERT;
+    cv->err = ERROR_SUCCESS;
     if (cv->op && http_async_op_is_canceled( cv->op ))
     {
         cv->err = ERROR_WINHTTP_OPERATION_CANCELLED;
-        SetLastError( cv->err );
-        return;
+        return cv->err;
     }
 
     sz = sizeof(cert);
     if (!WinHttpQueryOption( hreq, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &cert, &sz ) || !cert)
     {
         cv->err = ERROR_WINHTTP_SECURE_INVALID_CERT;
-        SetLastError( cv->err );
-        return;
+        return cv->err;
     }
 
     sz = sizeof(chain);
@@ -785,13 +822,13 @@ static void CALLBACK winhttp_sending_request_cb( HINTERNET hreq, DWORD_PTR ctx_p
     {
         CertFreeCertificateContext( cert );
         cv->err = ERROR_WINHTTP_SECURE_INVALID_CERT;
-        SetLastError( cv->err );
-        return;
+        return cv->err;
     }
 
-    if (FAILED(collect_chain_errors( chain, cv->host, cv->sec_flags, cv->ignorable, cv->ignorable_count,
+    if (FAILED(winrt_cert_create( cert, &server_cert )) ||
+        FAILED(collect_chain_errors( chain, cv->host, cv->ignorable, cv->ignorable_count,
                                      &errors_view, &severity )) ||
-        FAILED(empty_cert_vector_view_create( &intermediates_view )) ||
+        FAILED(build_intermediates_view( chain, &intermediates_view )) ||
         !(args = calloc( 1, sizeof(*args) )))
     {
         goto fail_err;
@@ -806,6 +843,7 @@ static void CALLBACK winhttp_sending_request_cb( HINTERNET hreq, DWORD_PTR ctx_p
     args->ref = 1;
     InitializeCriticalSectionEx( &args->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
     IHttpRequestMessage_AddRef( (args->request = cv->request) );
+    args->server_cert = server_cert; server_cert = NULL;
     args->severity = severity;
     args->errors = errors_view; errors_view = NULL;
     args->intermediates = intermediates_view; intermediates_view = NULL;
@@ -849,16 +887,16 @@ static void CALLBACK winhttp_sending_request_cb( HINTERNET hreq, DWORD_PTR ctx_p
         cv->err = ERROR_WINHTTP_SECURE_INVALID_CERT;
     else
         cv->err = ERROR_SUCCESS;
-    SetLastError( cv->err );
-    return;
+    return cv->err;
 
 fail_err:
+    if (server_cert) ICertificate_Release( server_cert );
     if (errors_view) IVectorView_ChainValidationResult_Release( errors_view );
     if (intermediates_view) IVectorView_Certificate_Release( intermediates_view );
     CertFreeCertificateChain( chain );
     CertFreeCertificateContext( cert );
     cv->err = ERROR_WINHTTP_SECURE_INVALID_CERT;
-    SetLastError( cv->err );
+    return cv->err;
 }
 
 static void report_stage( struct http_async_op *op, HttpProgressStage stage, UINT64 sent,
@@ -1369,21 +1407,14 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
             if (FAILED(hr)) goto hop_fail;
             if (cv.handler_count)
             {
-                DWORD_PTR ctx_val = (DWORD_PTR)&cv;
+                struct wine_winhttp_pre_send_check check = { winhttp_pre_send_check, &cv };
                 cv.filter = f;
                 cv.request = request;
                 cv.host = host;
-                cv.sec_flags = sec_flags;
                 cv.op = op;
                 if (FAILED(hr = cert_error_vector_get_snapshot( f->ignorable_errors, &cv.ignorable, &cv.ignorable_count )))
                     goto hop_fail;
-                if (!WinHttpSetOption( hreq, WINHTTP_OPTION_CONTEXT_VALUE, &ctx_val, sizeof(ctx_val) ))
-                {
-                    hr = http_hr_from_win32( GetLastError() );
-                    goto hop_fail;
-                }
-                if (WinHttpSetStatusCallback( hreq, winhttp_sending_request_cb,
-                                              WINHTTP_CALLBACK_STATUS_SENDING_REQUEST, 0 ) == WINHTTP_INVALID_STATUS_CALLBACK)
+                if (!WinHttpSetOption( hreq, WINHTTP_OPTION_WINE_PRE_SEND_CHECK, &check, sizeof(check) ))
                 {
                     hr = http_hr_from_win32( GetLastError() );
                     goto hop_fail;
@@ -1426,30 +1457,12 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
                       (!drop_body && body_len) ? body_len : 0, (!drop_body && body_len > 0), 0, 0, FALSE );
         {
             UINT32 send_len = drop_body ? 0 : body_len;
-            BOOL send_ok = WinHttpSendRequest( hreq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                                               WINHTTP_NO_REQUEST_DATA, 0, send_len, 0 );
-            DWORD send_err = send_ok ? ERROR_SUCCESS : GetLastError();
-            if (cb_installed)
+            if (!WinHttpSendRequest( hreq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                     WINHTTP_NO_REQUEST_DATA, 0, send_len, 0 ))
             {
-                DWORD_PTR zero = 0;
-                WinHttpSetStatusCallback( hreq, NULL, 0, 0 );
-                WinHttpSetOption( hreq, WINHTTP_OPTION_CONTEXT_VALUE, &zero, sizeof(zero) );
-                cb_installed = FALSE;
-            }
-            if (cv.err)
-            {
-                hr = http_hr_from_win32( cv.err );
+                hr = http_hr_from_win32( GetLastError() );
                 goto hop_fail;
             }
-            if (!send_ok)
-            {
-                hr = http_hr_from_win32( send_err );
-                goto hop_fail;
-            }
-            free_cert_val_handlers( cv.handlers, cv.handler_count );
-            cv.handlers = NULL; cv.handler_count = 0;
-            free( cv.ignorable );
-            cv.ignorable = NULL; cv.ignorable_count = 0;
             if (send_len && body_data)
             {
                 UINT32 sent = 0;
@@ -1480,6 +1493,17 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
         {
             hr = http_hr_from_win32( GetLastError() );
             goto hop_fail;
+        }
+        /* Keep the pre-send check active through WinHttpReceiveResponse so any
+         * WinHTTP-initiated resend runs it before headers leave. */
+        if (cb_installed)
+        {
+            WinHttpSetOption( hreq, WINHTTP_OPTION_WINE_PRE_SEND_CHECK, NULL, 0 );
+            cb_installed = FALSE;
+            free_cert_val_handlers( cv.handlers, cv.handler_count );
+            cv.handlers = NULL; cv.handler_count = 0;
+            free( cv.ignorable );
+            cv.ignorable = NULL; cv.ignorable_count = 0;
         }
         report_stage( op, HttpProgressStage_ReceivingHeaders,
                       (!drop_body ? body_len : 0), (!drop_body ? body_len : 0), !drop_body && body_len > 0,
@@ -1756,11 +1780,7 @@ static HRESULT execute_filter_request( struct http_filter *f, IHttpRequestMessag
 
 hop_fail:
         if (cb_installed)
-        {
-            DWORD_PTR zero = 0;
-            WinHttpSetStatusCallback( hreq, NULL, 0, 0 );
-            WinHttpSetOption( hreq, WINHTTP_OPTION_CONTEXT_VALUE, &zero, sizeof(zero) );
-        }
+            WinHttpSetOption( hreq, WINHTTP_OPTION_WINE_PRE_SEND_CHECK, NULL, 0 );
         free_cert_val_handlers( cv.handlers, cv.handler_count );
         free( cv.ignorable );
         if (tmp_resp_hdrs) IHttpResponseHeaderCollection_Release( tmp_resp_hdrs );

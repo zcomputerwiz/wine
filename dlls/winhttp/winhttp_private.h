@@ -24,6 +24,7 @@
 #include "wincrypt.h"
 
 #include "wine/list.h"
+#include "wine/winhttp_priv.h"
 
 struct object_header;
 struct object_vtbl
@@ -251,6 +252,7 @@ struct request
     DWORD num_headers;
     struct authinfo *authinfo;
     struct authinfo *proxy_authinfo;
+    struct wine_winhttp_pre_send_check pre_send_check;
     struct queue queue;
     struct
     {

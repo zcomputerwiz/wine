@@ -4,6 +4,7 @@ IMPORTS   = combase crypt32 ole32 winhttp
 
 SOURCES = \
 	async.c \
+	cert.c \
 	classes.idl \
 	client.c \
 	content.c \

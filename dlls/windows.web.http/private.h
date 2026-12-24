@@ -34,6 +34,7 @@
 #include "windef.h"
 #include "winbase.h"
 #include "winhttp.h"
+#include "wincrypt.h"
 
 #define COBJMACROS
 #include "objbase.h"
@@ -60,6 +61,7 @@
 #include "windows.networking.h"
 #include "windows.networking.sockets.h"
 #include "windows.security.credentials.h"
+#include "windows.security.cryptography.certificates.h"
 #include "windows.storage.streams.h"
 #include "windows.system.h"
 #include "windows.web.http.h"
@@ -260,6 +262,8 @@ HRESULT cert_error_vector_create( IVector_ChainValidationResult **out );
 HRESULT cert_error_vector_view_create( const ChainValidationResult *items, UINT32 count,
                                        IVectorView_ChainValidationResult **out );
 HRESULT cert_error_vector_get_snapshot( IVector_ChainValidationResult *vec, ChainValidationResult **items, UINT32 *count );
+HRESULT winrt_cert_create( const CERT_CONTEXT *ctx, ICertificate **out );
+HRESULT cert_vector_view_create( ICertificate **items, UINT32 count, IVectorView_Certificate **out );
 HRESULT empty_cert_vector_view_create( IVectorView_Certificate **out );
 HRESULT empty_cert_error_vector_view_create( IVectorView_ChainValidationResult **out );
 
@@ -370,6 +374,7 @@ struct http_transfer *http_transfer_create( HINTERNET hsession, HINTERNET hconne
 void http_transfer_addref( struct http_transfer *tr );
 void http_transfer_release( struct http_transfer *tr );
 void http_transfer_close( struct http_transfer *tr );
+BOOL http_transfer_is_closed( struct http_transfer *tr );
 void http_transfer_set_body_info( struct http_transfer *tr, BOOL has_cl, UINT64 content_len );
 HRESULT http_transfer_read( struct http_transfer *tr, void *buf, DWORD to_read, DWORD *out_read );
 

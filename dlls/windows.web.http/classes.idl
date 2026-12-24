@@ -30,6 +30,7 @@ import "windows.globalization.idl";
 import "windows.networking.idl";
 import "windows.networking.sockets.idl";
 import "windows.security.credentials.idl";
+import "windows.security.cryptography.certificates.idl";
 import "windows.storage.streams.idl";
 import "windows.system.idl";
 import "windows.web.http.idl";

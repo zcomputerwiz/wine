@@ -56,6 +56,7 @@
 #include "windows.networking.h"
 #include "windows.networking.sockets.h"
 #include "windows.security.credentials.h"
+#include "windows.security.cryptography.certificates.h"
 #include "windows.storage.streams.h"
 #include "windows.system.h"
 #include "windows.web.http.h"
@@ -1088,6 +1089,13 @@ static void handle_client_socket( struct test_server *srv, SOCKET cs, BOOL is_ot
                        "a\r\nhel" );
         send( cs, resp, strlen( resp ), 0 );
     }
+    else if (!strcmp( path, "/chunked-gzip-cut" ))
+    {
+        sprintf( resp, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n"
+                       "1e\r\n" );
+        send( cs, resp, strlen( resp ), 0 );
+        send( cs, (const char *)gzip_hello, 16, 0 );
+    }
     else if (!strcmp( path, "/cl100-full" ))
     {
         char b1[40], b2[60];
@@ -1623,6 +1631,15 @@ static void test_client_network(void)
         hr = IAsyncOperationWithProgress_HSTRING_HttpProgress_GetResults( sop, &out );
         ok( hr == HRESULT_FROM_WIN32( ERROR_WINHTTP_CONNECTION_ERROR ), "got hr %#lx.\n", hr );
         IAsyncOperationWithProgress_HSTRING_HttpProgress_Release( sop );
+
+        swprintf( url, ARRAY_SIZE(url), L"http://127.0.0.1:%d/chunked-gzip-cut", srv.port );
+        uri = make_uri( url );
+        hr = IHttpClient_GetStringAsync( client, uri, &sop );
+        IUriRuntimeClass_Release( uri );
+        ok( hr == S_OK && wait_op( sop, 5000 ) == Error, "chunked gzip cut should fail.\n" );
+        hr = IAsyncOperationWithProgress_HSTRING_HttpProgress_GetResults( sop, &out );
+        ok( hr == HRESULT_FROM_WIN32( ERROR_WINHTTP_CONNECTION_ERROR ), "got hr %#lx.\n", hr );
+        IAsyncOperationWithProgress_HSTRING_HttpProgress_Release( sop );
     }
 
     /* 16. C3: Close() during a slow body while a second request starts */
@@ -1859,6 +1876,99 @@ static void test_client_network(void)
         IHttpContent_Release( content );
         IHttpResponseMessage_Release( resp );
         IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
+
+        /* C1 (measured on Windows 11 (26300)):
+         * - HttpClient.GetInputStreamAsync returns a readable stream even though
+         *   the response and content were already released before the read. */
+        {
+            IAsyncOperationWithProgress_IInputStream_HttpProgress *gsop = NULL;
+            hr = IHttpClient_GetInputStreamAsync( client, uri, &gsop );
+            ok( hr == S_OK && wait_op( gsop, 5000 ) == Completed, "GetInputStreamAsync failed.\n" );
+            IAsyncOperationWithProgress_IInputStream_HttpProgress_GetResults( gsop, &strm );
+            IAsyncOperationWithProgress_IInputStream_HttpProgress_Release( gsop );
+            IBufferFactory_Create( bfac, 64, &wbuf );
+            hr = IInputStream_ReadAsync( strm, wbuf, 64, InputStreamOptions_None, &rop );
+            ok( hr == S_OK && wait_op( rop, 5000 ) == Completed, "GetInputStreamAsync read failed.\n" );
+            IAsyncOperationWithProgress_IBuffer_UINT32_GetResults( rop, &rbuf );
+            blen = 0; IBuffer_get_Length( rbuf, &blen ); IBuffer_Release( rbuf );
+            ok( blen == 5, "GetInputStreamAsync got %u bytes, expected 5.\n", blen );
+            IAsyncOperationWithProgress_IBuffer_UINT32_Release( rop );
+            IBuffer_Release( wbuf );
+            IInputStream_Release( strm );
+        }
+
+        /* C1 (measured on Windows 11 (26300)):
+         * - ReadAsInputStreamAsync returns the SAME stream object every time,
+         *   including after explicit Close() on the stream.
+         * - After explicit Close() on the stream, ReadAsBufferAsync (each time),
+         *   ReadAsStringAsync, and stream ReadAsync all fail with RO_E_CLOSED. */
+        {
+            IClosable *scl = NULL;
+            hr = IHttpClient_GetWithOptionAsync( client, uri, HttpCompletionOption_ResponseHeadersRead, &op );
+            ok( hr == S_OK && wait_op( op, 5000 ) == Completed, "close-stream headers failed.\n" );
+            IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_GetResults( op, &resp );
+            IHttpResponseMessage_get_Content( resp, &content );
+
+            hr = IHttpContent_ReadAsInputStreamAsync( content, &isop );
+            ok( hr == S_OK && wait_op( isop, 5000 ) == Completed, "stream 1 failed.\n" );
+            IAsyncOperationWithProgress_IInputStream_UINT64_GetResults( isop, &strm );
+            IAsyncOperationWithProgress_IInputStream_UINT64_Release( isop );
+
+            hr = IHttpContent_ReadAsInputStreamAsync( content, &isop );
+            ok( hr == S_OK && wait_op( isop, 5000 ) == Completed, "stream 2 failed.\n" );
+            IAsyncOperationWithProgress_IInputStream_UINT64_GetResults( isop, &strm2 );
+            IAsyncOperationWithProgress_IInputStream_UINT64_Release( isop );
+            ok( strm == strm2, "Windows 11 (26300): expected same stream object (%p vs %p).\n", strm, strm2 );
+            IInputStream_Release( strm2 );
+
+            IInputStream_QueryInterface( strm, &IID_IClosable, (void **)&scl );
+            hr = IClosable_Close( scl );
+            ok( hr == S_OK, "stream Close failed %#lx.\n", hr );
+            IClosable_Release( scl );
+
+            hr = IHttpContent_ReadAsInputStreamAsync( content, &isop );
+            ok( hr == S_OK && wait_op( isop, 5000 ) == Completed, "stream after Close failed.\n" );
+            IAsyncOperationWithProgress_IInputStream_UINT64_GetResults( isop, &strm2 );
+            IAsyncOperationWithProgress_IInputStream_UINT64_Release( isop );
+            ok( strm == strm2, "Windows 11 (26300): expected same stream after Close (%p vs %p).\n", strm, strm2 );
+
+            IBufferFactory_Create( bfac, 64, &wbuf );
+            hr = IInputStream_ReadAsync( strm2, wbuf, 64, InputStreamOptions_None, &rop );
+            ok( hr == S_OK && wait_op( rop, 5000 ) == Error, "closed stream read should fail.\n" );
+            rbuf = NULL;
+            hr = IAsyncOperationWithProgress_IBuffer_UINT32_GetResults( rop, &rbuf );
+            ok( hr == RO_E_CLOSED && !rbuf, "Windows 11 (26300): expected RO_E_CLOSED, got %#lx.\n", hr );
+            IAsyncOperationWithProgress_IBuffer_UINT32_Release( rop );
+            IBuffer_Release( wbuf );
+            IInputStream_Release( strm2 );
+            IInputStream_Release( strm );
+
+            hr = IHttpContent_ReadAsBufferAsync( content, &bop );
+            ok( hr == S_OK && wait_op( bop, 5000 ) == Error, "buffer 1 after stream Close should fail.\n" );
+            rbuf = NULL;
+            hr = IAsyncOperationWithProgress_IBuffer_UINT64_GetResults( bop, &rbuf );
+            ok( hr == RO_E_CLOSED && !rbuf, "Windows 11 (26300): expected RO_E_CLOSED, got %#lx.\n", hr );
+            IAsyncOperationWithProgress_IBuffer_UINT64_Release( bop );
+
+            hr = IHttpContent_ReadAsBufferAsync( content, &bop );
+            ok( hr == S_OK && wait_op( bop, 5000 ) == Error, "buffer 2 after stream Close should fail.\n" );
+            rbuf = NULL;
+            hr = IAsyncOperationWithProgress_IBuffer_UINT64_GetResults( bop, &rbuf );
+            ok( hr == RO_E_CLOSED && !rbuf, "Windows 11 (26300): expected RO_E_CLOSED, got %#lx.\n", hr );
+            IAsyncOperationWithProgress_IBuffer_UINT64_Release( bop );
+
+            hr = IHttpContent_ReadAsStringAsync( content, &rsop );
+            ok( hr == S_OK && wait_op( rsop, 5000 ) == Error, "string after stream Close should fail.\n" );
+            out = NULL;
+            hr = IAsyncOperationWithProgress_HSTRING_UINT64_GetResults( rsop, &out );
+            ok( hr == RO_E_CLOSED && !out, "Windows 11 (26300): expected RO_E_CLOSED, got %#lx.\n", hr );
+            IAsyncOperationWithProgress_HSTRING_UINT64_Release( rsop );
+
+            IHttpContent_Release( content );
+            IHttpResponseMessage_Release( resp );
+            IAsyncOperationWithProgress_HttpResponseMessage_HttpProgress_Release( op );
+        }
+
         IUriRuntimeClass_Release( uri );
         IBufferFactory_Release( bfac );
     }
@@ -1960,6 +2070,41 @@ static void test_client_network(void)
         ok( !strstr( srv.last_cookie, "badmatch=" ), "Mismatched Domain cookie was kept: '%s'.\n", srv.last_cookie );
         ok( strstr( srv.last_cookie, "maxage=ok" ) != NULL, "Max-Age should win over Expires: '%s'.\n", srv.last_cookie );
         IAsyncOperationWithProgress_HSTRING_HttpProgress_Release( sop );
+
+        /* S5: SetCookie with a date in the past deletes and returns TRUE. */
+        {
+            IInspectable *finst = activate_class( RuntimeClass_Windows_Web_Http_Filters_HttpBaseProtocolFilter );
+            IHttpBaseProtocolFilter *f = NULL;
+            IHttpCookieManager *cm = NULL;
+            IHttpCookieFactory *cfac = NULL;
+            IHttpCookie *ck = NULL;
+            IPropertyValueStatics *pvs = NULL;
+            IInspectable *boxed = NULL;
+            IReference_DateTime *exp = NULL;
+            HSTRING hn = make_hstr( L"delme" ), hd = make_hstr( L"example.com" ), hp = make_hstr( L"/" );
+            DateTime past = { 1 };
+            boolean set_ok = FALSE;
+
+            IInspectable_QueryInterface( finst, &IID_IHttpBaseProtocolFilter, (void **)&f );
+            IInspectable_Release( finst );
+            IHttpBaseProtocolFilter_get_CookieManager( f, &cm );
+            get_factory( RuntimeClass_Windows_Web_Http_HttpCookie, &IID_IHttpCookieFactory, (void **)&cfac );
+            IHttpCookieFactory_Create( cfac, hn, hd, hp, &ck );
+            IHttpCookieFactory_Release( cfac );
+            get_factory( RuntimeClass_Windows_Foundation_PropertyValue, &IID_IPropertyValueStatics, (void **)&pvs );
+            IPropertyValueStatics_CreateDateTime( pvs, past, &boxed );
+            IPropertyValueStatics_Release( pvs );
+            IInspectable_QueryInterface( boxed, &IID_IReference_DateTime, (void **)&exp );
+            IInspectable_Release( boxed );
+            IHttpCookie_put_Expires( ck, exp );
+            IReference_DateTime_Release( exp );
+            hr = IHttpCookieManager_SetCookie( cm, ck, &set_ok );
+            ok( hr == S_OK && set_ok == TRUE, "SetCookie with past date: hr %#lx, result %d.\n", hr, set_ok );
+            IHttpCookie_Release( ck );
+            IHttpCookieManager_Release( cm );
+            IHttpBaseProtocolFilter_Release( f );
+            WindowsDeleteString( hn ); WindowsDeleteString( hd ); WindowsDeleteString( hp );
+        }
     }
 
     /* 22. S5: windows-1252 charset decoding */

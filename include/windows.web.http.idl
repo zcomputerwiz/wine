@@ -29,63 +29,9 @@ import "windows.globalization.idl";
 import "windows.networking.idl";
 import "windows.networking.sockets.idl";
 import "windows.security.credentials.idl";
+import "windows.security.cryptography.certificates.idl";
 import "windows.storage.streams.idl";
 import "windows.system.idl";
-
-/* Wine has no windows.security.cryptography.certificates.idl yet: this is what Windows.Web.Http refers to. The methods
- * of ICertificate are left out, so no object may be made with this declaration. */
-namespace Windows.Security.Cryptography.Certificates {
-    typedef enum ChainValidationResult ChainValidationResult;
-    interface ICertificate;
-    runtimeclass Certificate;
-
-    declare {
-        interface Windows.Foundation.Collections.IIterable<Windows.Security.Cryptography.Certificates.Certificate *>;
-        interface Windows.Foundation.Collections.IIterable<Windows.Security.Cryptography.Certificates.ChainValidationResult>;
-        interface Windows.Foundation.Collections.IIterator<Windows.Security.Cryptography.Certificates.Certificate *>;
-        interface Windows.Foundation.Collections.IIterator<Windows.Security.Cryptography.Certificates.ChainValidationResult>;
-        interface Windows.Foundation.Collections.IVectorView<Windows.Security.Cryptography.Certificates.Certificate *>;
-        interface Windows.Foundation.Collections.IVectorView<Windows.Security.Cryptography.Certificates.ChainValidationResult>;
-        interface Windows.Foundation.Collections.IVector<Windows.Security.Cryptography.Certificates.ChainValidationResult>;
-    }
-
-    [contract(Windows.Foundation.UniversalApiContract, 1.0)]
-    enum ChainValidationResult
-    {
-        Success                           = 0,
-        Untrusted                         = 1,
-        Revoked                           = 2,
-        Expired                           = 3,
-        IncompleteChain                   = 4,
-        InvalidSignature                  = 5,
-        WrongUsage                        = 6,
-        InvalidName                       = 7,
-        InvalidCertificateAuthorityPolicy = 8,
-        BasicConstraintsError             = 9,
-        UnknownCriticalExtension          = 10,
-        RevocationInformationMissing      = 11,
-        RevocationFailure                 = 12,
-        OtherErrors                       = 13,
-    };
-
-    [
-        contract(Windows.Foundation.UniversalApiContract, 1.0),
-        exclusiveto(Windows.Security.Cryptography.Certificates.Certificate),
-        uuid(333f740c-04d8-43b3-b278-8c5fcc9be5a0)
-    ]
-    interface ICertificate : IInspectable
-    {
-    }
-
-    [
-        contract(Windows.Foundation.UniversalApiContract, 1.0),
-        marshaling_behavior(agile)
-    ]
-    runtimeclass Certificate
-    {
-        [default] interface Windows.Security.Cryptography.Certificates.ICertificate;
-    }
-}
 
 /* Forward declarations for all three HTTP namespaces, kept in one file to
  * avoid circular imports between Http, Headers and Filters. */
