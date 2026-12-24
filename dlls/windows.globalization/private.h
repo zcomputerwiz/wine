@@ -53,6 +53,7 @@ BOOL time_zone_convert( const WCHAR *id, INT64 utc, INT64 *local, WCHAR full[ZON
 HRESULT inspectable_get_iids( const GUID *const *list, ULONG count, ULONG *iid_count, IID **iids );
 HRESULT inspectable_get_class_name( const WCHAR *name, HSTRING *class_name );
 extern IActivationFactory *calendar_identifiers_factory;
+extern IActivationFactory *character_groupings_factory;
 extern IActivationFactory *clock_identifiers_factory;
 
 #include "wine/debug.h"

@@ -1,0 +1,92 @@
+/*
+ * Copyright 2026 WineExplorer contributors
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+ */
+
+#ifdef __WIDL__
+#pragma winrt ns_prefix
+#endif
+
+import "inspectable.idl";
+import "windowscontracts.idl";
+import "windows.foundation.idl";
+
+namespace Windows.Globalization.Collation {
+    interface ICharacterGrouping;
+    interface ICharacterGroupings;
+    interface ICharacterGroupingsFactory;
+    runtimeclass CharacterGrouping;
+    runtimeclass CharacterGroupings;
+
+    declare {
+        interface Windows.Foundation.Collections.IIterable<Windows.Globalization.Collation.CharacterGrouping *>;
+        interface Windows.Foundation.Collections.IIterator<Windows.Globalization.Collation.CharacterGrouping *>;
+        interface Windows.Foundation.Collections.IVectorView<Windows.Globalization.Collation.CharacterGrouping *>;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Globalization.Collation.CharacterGrouping),
+        uuid(fae761bb-805d-4bb0-95bb-c1f7c3e8eb8e)
+    ]
+    interface ICharacterGrouping : IInspectable
+    {
+        [propget] HRESULT First([out, retval] HSTRING *value);
+        [propget] HRESULT Label([out, retval] HSTRING *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Globalization.Collation.CharacterGroupings),
+        uuid(b8d20a75-d4cf-4055-80e5-ce169c226496)
+    ]
+    interface ICharacterGroupings : IInspectable
+    {
+        HRESULT Lookup([in] HSTRING text, [out, retval] HSTRING *result);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.Globalization.Collation.CharacterGroupings),
+        uuid(99ea9fd9-886d-4401-9f98-69c82d4c2f78)
+    ]
+    interface ICharacterGroupingsFactory : IInspectable
+    {
+        HRESULT Create([in] HSTRING language, [out, retval] Windows.Globalization.Collation.CharacterGroupings **result);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile)
+    ]
+    runtimeclass CharacterGrouping
+    {
+        [default] interface Windows.Globalization.Collation.ICharacterGrouping;
+    }
+
+    [
+        activatable(Windows.Foundation.UniversalApiContract, 1.0),
+        activatable(Windows.Globalization.Collation.ICharacterGroupingsFactory, Windows.Foundation.UniversalApiContract, 3.0),
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile)
+    ]
+    runtimeclass CharacterGroupings
+    {
+        [default] interface Windows.Globalization.Collation.ICharacterGroupings;
+        interface Windows.Foundation.Collections.IVectorView<Windows.Globalization.Collation.CharacterGrouping *>;
+        interface Windows.Foundation.Collections.IIterable<Windows.Globalization.Collation.CharacterGrouping *>;
+    }
+}

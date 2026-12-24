@@ -36,6 +36,8 @@
 #include "windows.globalization.numberformatting.h"
 #define WIDL_using_Windows_Globalization_DateTimeFormatting
 #include "windows.globalization.datetimeformatting.h"
+#define WIDL_using_Windows_Globalization_Collation
+#include "windows.globalization.collation.h"
 #define WIDL_using_Windows_Globalization_Fonts
 #define WIDL_using_Windows_UI_Text
 #include "windows.globalization.fonts.h"
@@ -2086,6 +2088,165 @@ static void test_CurrencyFormatter(void)
     IActivationFactory_Release( factory );
 }
 
+static void check_groups( ICharacterGroupingsFactory *factory, const WCHAR *language, UINT32 want_count, const WCHAR *want )
+{
+    IVectorView_CharacterGrouping *view;
+    ICharacterGroupings *groupings;
+    ICharacterGrouping *grouping;
+    WCHAR text[512] = L"";
+    HSTRING str, value;
+    UINT32 i, count;
+    HRESULT hr;
+
+    WindowsCreateString( language, wcslen( language ), &str );
+    hr = ICharacterGroupingsFactory_Create( factory, str, &groupings );
+    ok( hr == S_OK, "%s: got hr %#lx.\n", debugstr_w( language ), hr );
+    WindowsDeleteString( str );
+    if (hr != S_OK) return;
+    hr = ICharacterGroupings_QueryInterface( groupings, &IID_IVectorView_CharacterGrouping, (void **)&view );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IVectorView_CharacterGrouping_get_Size( view, &count );
+    ok( hr == S_OK && count == want_count, "%s: got hr %#lx, %u groups.\n", debugstr_w( language ), hr, count );
+    for (i = 0; i < count; i++)
+    {
+        hr = IVectorView_CharacterGrouping_GetAt( view, i, &grouping );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = ICharacterGrouping_get_Label( grouping, &value );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        wcscat( text, WindowsGetStringRawBuffer( value, NULL ) );
+        wcscat( text, L"|" );
+        WindowsDeleteString( value );
+        ICharacterGrouping_Release( grouping );
+    }
+    ok( !wcscmp( text, want ), "%s: got %s, expected %s.\n", debugstr_w( language ), debugstr_w( text ), debugstr_w( want ) );
+    hr = IVectorView_CharacterGrouping_GetAt( view, count, &grouping );
+    ok( hr == E_BOUNDS, "got hr %#lx.\n", hr );
+    IVectorView_CharacterGrouping_Release( view );
+    ICharacterGroupings_Release( groupings );
+}
+
+static void test_CharacterGroupings(void)
+{
+    static const WCHAR *class_name = L"Windows.Globalization.Collation.CharacterGroupings";
+    static const WCHAR latin[] = L"&|#|A|B|C|D|E|F|G|H|I|J|K|L|M|N|O|P|Q|R|S|T|U|V|W|X|Y|Z||";
+    static const struct { const WCHAR *text, *label; } lookups[] =
+    {
+        {L"a", L"A"}, {L"A", L"A"}, {L"Zebra", L"Z"}, {L"\xe4", L"A"}, {L"\xdf", L"S"}, {L"\xc6", L"A"}, {L"\x142", L"L"},
+        {L"5", L"#"}, {L"1a", L"#"}, {L"\x660", L"#"}, {L"#", L"&"}, {L" x", L"&"}, {L"\x20ac", L"&"},
+        {L"\x434", L"\x414"}, {L"\x3c0", L"\x3a0"}, {L"\x3042", L"\x3042"}, {L"\x4e2d", L"\x6f22\x5b57/\x6c49\x5b57"},
+        {L"\xac00", L"\x3131"}, {L"\x5d0", L"\x5d0"}, {L"\x627", L"\x627"}, {L"\xe01", L"\xe01"},
+        {L"'a", L"A"}, {L"-a", L"A"},
+        /* both halves of a character */
+        {L"\xd83d\xde00 party", L"\xd83d\xde00"}, {L"\xd801\xdc28", L"\xd801\xdc00"},
+        /* without marks, and katakana as hiragana */
+        {L"\x30a2\x30a4", L"\x3042"}, {L"\x304c", L"\x304b"}, {L"\x30f4", L"\x3046"}, {L"\x0623", L"\x0627"}, {L"\x1f00", L"\x0391"},
+        {L"\x0438", L"\x0418, \x0419"}, {L"\x0439", L"\x0418, \x0419"}, {L"\x0456", L"\x0418, \x0419"}, {L"\x0451", L"\x0415, \x0401"},
+    };
+    static const WCHAR *invalid[] = {L"a b", L"!!", L"e", L"english", L"en_US"};
+    ICharacterGroupingsFactory *groupings_factory;
+    IIterator_CharacterGrouping *iterator;
+    IIterable_CharacterGrouping *iterable;
+    IVectorView_CharacterGrouping *view;
+    ICharacterGroupings *groupings;
+    ICharacterGrouping *items[4];
+    IActivationFactory *factory;
+    IInspectable *inspectable;
+    HSTRING str, value;
+    UINT32 i, count, index;
+    boolean has, found;
+    HRESULT hr;
+    LONG ref;
+
+    WindowsCreateString( class_name, wcslen( class_name ), &str );
+    hr = RoGetActivationFactory( str, &IID_IActivationFactory, (void **)&factory );
+    ok( hr == S_OK || broken( hr == REGDB_E_CLASSNOTREG ), "got hr %#lx.\n", hr );
+    if (hr != S_OK)
+    {
+        win_skip( "%s is not available.\n", debugstr_w( class_name ) );
+        WindowsDeleteString( str );
+        return;
+    }
+    /* the language of the user */
+    hr = RoActivateInstance( str, &inspectable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsDeleteString( str );
+    hr = IInspectable_QueryInterface( inspectable, &IID_ICharacterGroupings, (void **)&groupings );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ICharacterGroupings_Release( groupings );
+    IInspectable_Release( inspectable );
+
+    hr = IActivationFactory_QueryInterface( factory, &IID_ICharacterGroupingsFactory, (void **)&groupings_factory );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    for (i = 0; i < ARRAY_SIZE(invalid); i++)
+    {
+        WindowsCreateString( invalid[i], wcslen( invalid[i] ), &str );
+        hr = ICharacterGroupingsFactory_Create( groupings_factory, str, &groupings );
+        ok( hr == E_INVALIDARG, "%s: got hr %#lx.\n", debugstr_w( invalid[i] ), hr );
+        WindowsDeleteString( str );
+    }
+
+    check_groups( groupings_factory, L"en-US", 29, latin );
+    check_groups( groupings_factory, L"de-DE", 29, latin );
+    check_groups( groupings_factory, L"xx-YY", 29, latin );
+    check_groups( groupings_factory, L"es-ES", 30, L"&|#|A|B|C|D|E|F|G|H|I|J|K|L|M|N|\xd1|O|P|Q|R|S|T|U|V|W|X|Y|Z||" );
+    check_groups( groupings_factory, L"sv-SE", 32, L"&|#|A|B|C|D|E|F|G|H|I|J|K|L|M|N|O|P|Q|R|S|T|U|V|W|X|Y|Z|\xc5|\xc4|\xd6||" );
+    check_groups( groupings_factory, L"da", 32, L"&|#|A|B|C|D|E|F|G|H|I|J|K|L|M|N|O|P|Q|R|S|T|U|V|W|X|Y|Z|\xc6|\xd8|\xc5||" );
+    check_groups( groupings_factory, L"cs-CZ", 34, L"&|#|A|B|C|\x10c|D|E|F|G|H|Ch|I|J|K|L|M|N|O|P|Q|R|\x158|S|\x160|T|U|V|W|X|Y|Z|\x17d||" );
+    check_groups( groupings_factory, L"tr", 32, L"&|#|A|B|C|\xc7|D|E|F|G|\x11e|H|I|\x130|J|K|L|M|N|O|\xd6|P|R|S|\x15e|T|U|\xdc|V|Y|Z||" );
+    check_groups( groupings_factory, L"pl", 38, L"&|#|A|\x104|B|C|\x106|D|E|\x118|F|G|H|I|J|K|L|\x141|M|N|\x143|O|\xd3|P|Q|R|S|\x15a|T|U|V|W|X|Y|Z|\x179|\x17b||" );
+    check_groups( groupings_factory, L"hr", 33, L"&|#|A|B|C|\x10c|\x106|D|\x1c5|\x110|E|F|G|H|I|J|K|L|\x1c8|M|N|\x1cb|O|P|R|S|\x160|T|U|V|Z|\x17d||" );
+    check_groups( groupings_factory, L"ru-RU", 62, L"&|#|A|B|C|D|E|F|G|H|I|J|K|L|M|N|O|P|Q|R|S|T|U|V|W|X|Y|Z||\x410|\x411|\x412|\x413|\x414|\x415, \x401|"
+                  L"\x416|\x417|\x418|\x419|\x41a|\x41b|\x41c|\x41d|\x41e|\x41f|\x420|\x421|\x422|\x423|\x424|\x425|\x426|\x427|\x428|\x429|\x42a|\x42b|\x42c|\x42d|\x42e|\x42f||" );
+    check_groups( groupings_factory, L"uk", 63, L"&|#|A|B|C|D|E|F|G|H|I|J|K|L|M|N|O|P|Q|R|S|T|U|V|W|X|Y|Z||\x410|\x411|\x412|\x413|\x490|\x414|\x415|\x404|"
+                  L"\x416|\x417|\x418|\x406|\x407|\x419|\x41a|\x41b|\x41c|\x41d|\x41e|\x41f|\x420|\x421|\x422|\x423|\x424|\x425|\x426|\x427|\x428|\x429|\x42c|\x42e|\x42f||" );
+    check_groups( groupings_factory, L"bg", 60, L"&|#|A|B|C|D|E|F|G|H|I|J|K|L|M|N|O|P|Q|R|S|T|U|V|W|X|Y|Z||\x410|\x411|\x412|\x413|\x414|\x415|"
+                  L"\x416|\x417|\x418|\x419|\x41a|\x41b|\x41c|\x41d|\x41e|\x41f|\x420|\x421|\x422|\x423|\x424|\x425|\x426|\x427|\x428|\x429|\x42a|\x42c|\x42e|\x42f||" );
+    check_groups( groupings_factory, L"el-GR", 54, L"&|#|A|B|C|D|E|F|G|H|I|J|K|L|M|N|O|P|Q|R|S|T|U|V|W|X|Y|Z||\x391|\x392|\x393|\x394|\x395|\x396|\x397|\x398|"
+                  L"\x399|\x39a|\x39b|\x39c|\x39d|\x39e|\x39f|\x3a0|\x3a1|\x3a3|\x3a4|\x3a5|\x3a6|\x3a7|\x3a8|\x3a9||" );
+
+    WindowsCreateString( L"en-US", 5, &str );
+    hr = ICharacterGroupingsFactory_Create( groupings_factory, str, &groupings );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsDeleteString( str );
+    check_interface( groupings, &IID_IAgileObject );
+    for (i = 0; i < ARRAY_SIZE(lookups); i++)
+    {
+        winetest_push_context( "%s", debugstr_w( lookups[i].text ) );
+        WindowsCreateString( lookups[i].text, wcslen( lookups[i].text ), &str );
+        hr = ICharacterGroupings_Lookup( groupings, str, &value );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ok( !wcscmp( WindowsGetStringRawBuffer( value, NULL ), lookups[i].label ), "got %s, expected %s.\n",
+            debugstr_w( WindowsGetStringRawBuffer( value, NULL ) ), debugstr_w( lookups[i].label ) );
+        WindowsDeleteString( value );
+        WindowsDeleteString( str );
+        winetest_pop_context();
+    }
+
+    /* one after the other, and by the vector */
+    hr = ICharacterGroupings_QueryInterface( groupings, &IID_IIterable_CharacterGrouping, (void **)&iterable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IIterable_CharacterGrouping_First( iterable, &iterator );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    for (count = 0, hr = IIterator_CharacterGrouping_get_HasCurrent( iterator, &has ); hr == S_OK && has && count < 100; count++)
+        hr = IIterator_CharacterGrouping_MoveNext( iterator, &has );
+    ok( hr == S_OK && count == 29, "got hr %#lx, %u groups.\n", hr, count );
+    IIterator_CharacterGrouping_Release( iterator );
+    IIterable_CharacterGrouping_Release( iterable );
+    hr = ICharacterGroupings_QueryInterface( groupings, &IID_IVectorView_CharacterGrouping, (void **)&view );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IVectorView_CharacterGrouping_GetMany( view, 27, ARRAY_SIZE(items), items, &count );
+    ok( hr == S_OK && count == 2, "got hr %#lx, %u groups.\n", hr, count );
+    hr = IVectorView_CharacterGrouping_IndexOf( view, items[0], &index, &found );
+    ok( hr == S_OK && found && index == 27, "got hr %#lx, found %d, index %u.\n", hr, found, index );
+    for (i = 0; i < count; i++) ICharacterGrouping_Release( items[i] );
+    IVectorView_CharacterGrouping_Release( view );
+    ref = ICharacterGroupings_Release( groupings );
+    ok( !ref, "got ref %ld.\n", ref );
+
+    ICharacterGroupingsFactory_Release( groupings_factory );
+    IActivationFactory_Release( factory );
+}
+
 START_TEST(globalization)
 {
     HMODULE kernel32;
@@ -2103,6 +2264,7 @@ START_TEST(globalization)
     test_ApplicationLanguages();
     test_Calendar();
     test_LanguageFontGroup();
+    test_CharacterGroupings();
     test_LanguageStatics();
     test_DecimalFormatter();
     test_CalendarIdentifiers();
