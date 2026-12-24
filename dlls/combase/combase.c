@@ -107,6 +107,9 @@ struct registered_ps
 
 static struct list registered_proxystubs = LIST_INIT(registered_proxystubs);
 
+/* one per process, never released */
+static IActivationFilter *activation_filter;
+
 static CRITICAL_SECTION cs_registered_ps;
 static CRITICAL_SECTION_DEBUG psclsid_cs_debug =
 {
@@ -1721,13 +1724,39 @@ HRESULT WINAPI CoCreateInstanceFromApp(REFCLSID rclsid, IUnknown *outer, DWORD c
             count, results);
 }
 
-static HRESULT com_get_class_object(REFCLSID rclsid, DWORD clscontext,
+/* The filter is asked about a replacement class as well, until it leaves the class alone. */
+static HRESULT filter_activation(CLSID *clsid)
+{
+    IActivationFilter *filter = activation_filter;
+    CLSID replacement;
+    HRESULT hr;
+
+    if (!filter) return S_OK;
+
+    for (;;)
+    {
+        replacement = CLSID_NULL;
+        if (FAILED(hr = IActivationFilter_HandleActivation(filter, ACTIVATIONTYPE_UNCATEGORIZED, clsid, &replacement)))
+        {
+            TRACE("%s denied, hr %#lx.\n", debugstr_guid(clsid), hr);
+            return hr;
+        }
+        if (IsEqualCLSID(&replacement, &CLSID_NULL) || IsEqualCLSID(&replacement, clsid)) return S_OK;
+
+        TRACE("%s replaced by %s.\n", debugstr_guid(clsid), debugstr_guid(&replacement));
+        *clsid = replacement;
+    }
+}
+
+static HRESULT com_get_class_object(REFCLSID requested, DWORD clscontext,
         COSERVERINFO *server_info, REFIID riid, void **obj)
 {
     struct class_reg_data clsreg = { 0 };
     HRESULT hr = E_UNEXPECTED;
     IUnknown *registered_obj;
     struct apartment *apt;
+    CLSID clsid;
+    const CLSID *rclsid = &clsid;
 
     if (!obj)
         return E_INVALIDARG;
@@ -1739,6 +1768,14 @@ static HRESULT com_get_class_object(REFCLSID rclsid, DWORD clscontext,
         ERR("apartment not initialised\n");
         return CO_E_NOTINITIALIZED;
     }
+
+    clsid = *requested;
+    if (FAILED(hr = filter_activation(&clsid)))
+    {
+        apartment_release(apt);
+        return hr;
+    }
+    hr = E_UNEXPECTED;
 
     if (server_info)
         FIXME("server_info name %s, authinfo %p\n", debugstr_w(server_info->pwszName), server_info->pAuthInfo);
@@ -3562,9 +3599,15 @@ BOOL WINAPI CoIsOle1Class(REFCLSID clsid)
  */
 HRESULT WINAPI CoRegisterActivationFilter(IActivationFilter *filter)
 {
-    FIXME("%p stub\n", filter);
+    IActivationFilter *prev;
 
-    return E_NOTIMPL;
+    TRACE("%p.\n", filter);
+
+    if (!filter)
+        return E_INVALIDARG;
+
+    prev = InterlockedCompareExchangePointer((void **)&activation_filter, filter, NULL);
+    return !prev || prev == filter ? S_OK : CO_E_NOT_SUPPORTED;
 }
 
 static void com_cleanup_tlsdata(void)
