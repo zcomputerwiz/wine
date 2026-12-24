@@ -40,6 +40,7 @@
 
 #include "robuffer.h"
 
+#include "weakreference.h"
 #include "wine/test.h"
 
 static BOOL is_wow64;
@@ -1605,9 +1606,75 @@ done:
     RoUninitialize();
 }
 
+static ULONG check_weak_reference( IActivationFactory *factory, void *instance, REFIID iid, BOOL final_release )
+{
+    IUnknown *object = instance, *identity, *actual, *requested = NULL;
+    IWeakReference *weak = NULL, *other;
+    IWeakReferenceSource *source;
+    IInspectable *resolved;
+    HRESULT hr;
+    ULONG ref;
+
+    if (factory)
+    {
+        source = (void *)0xdeadbeef;
+        hr = IActivationFactory_QueryInterface( factory, &IID_IWeakReferenceSource, (void **)&source );
+        ok( hr == E_NOINTERFACE && !source, "Factory QueryInterface returned %#lx, %p.\n", hr, source );
+        if (SUCCEEDED(hr) && source) IWeakReferenceSource_Release( source );
+    }
+
+    hr = IUnknown_QueryInterface( object, &IID_IWeakReferenceSource, (void **)&source );
+    ok( hr == S_OK, "QueryInterface returned %#lx.\n", hr );
+    if (FAILED(hr))
+        return IUnknown_Release( object );
+    hr = IUnknown_QueryInterface( object, &IID_IUnknown, (void **)&identity );
+    ok( hr == S_OK, "Object QueryInterface returned %#lx.\n", hr );
+    hr = IWeakReferenceSource_QueryInterface( source, &IID_IUnknown, (void **)&actual );
+    ok( hr == S_OK && actual == identity, "Source identity returned %#lx, %p, expected %p.\n", hr, actual, identity );
+    if (SUCCEEDED(hr)) IUnknown_Release( actual );
+
+    hr = IWeakReferenceSource_GetWeakReference( source, &weak );
+    ok( hr == S_OK && !!weak, "GetWeakReference returned %#lx, %p.\n", hr, weak );
+    if (FAILED(hr) || !weak)
+    {
+        IWeakReferenceSource_Release( source );
+        IUnknown_Release( identity );
+        return IUnknown_Release( object );
+    }
+    hr = IWeakReferenceSource_GetWeakReference( source, &other );
+    ok( hr == S_OK && other == weak, "GetWeakReference returned %#lx, %p, expected %p.\n", hr, other, weak );
+    if (SUCCEEDED(hr)) IWeakReference_Release( other );
+    IWeakReferenceSource_Release( source );
+
+    hr = IUnknown_QueryInterface( object, iid, (void **)&requested );
+    ok( hr == S_OK, "Requested interface QueryInterface returned %#lx.\n", hr );
+    hr = IWeakReference_Resolve( weak, iid, &resolved );
+    ok( hr == S_OK && resolved == (void *)requested, "Resolve returned %#lx, %p, expected %p.\n", hr, resolved, requested );
+    if (requested) IUnknown_Release( requested );
+    IUnknown_Release( identity );
+    ref = IUnknown_Release( object );
+    if (SUCCEEDED(hr) && resolved)
+    {
+        hr = IWeakReference_Resolve( weak, &IID_IUnknown, (IInspectable **)&actual );
+        ok( hr == S_OK && actual == identity, "Resolve identity returned %#lx, %p, expected %p.\n", hr, actual, identity );
+        if (SUCCEEDED(hr) && actual) IUnknown_Release( actual );
+        ref = IInspectable_Release( resolved );
+    }
+    if (final_release)
+    {
+        resolved = (IInspectable *)0xdeadbeef;
+        hr = IWeakReference_Resolve( weak, iid, &resolved );
+        ok( hr == S_OK && !resolved, "Resolve after destruction returned %#lx, %p.\n", hr, resolved );
+        if (SUCCEEDED(hr) && resolved && resolved != (void *)0xdeadbeef) IInspectable_Release( resolved );
+    }
+    IWeakReference_Release( weak );
+    return ref;
+}
+
 static void test_ValueSet(void)
 {
     static const WCHAR *class_name = L"Windows.Foundation.Collections.ValueSet";
+    IActivationFactory *activation;
     IMap_HSTRING_IInspectable *map;
     IPropertyValueStatics *propval_statics;
     IInspectable *inspectable, *value, *found;
@@ -1625,12 +1692,19 @@ static void test_ValueSet(void)
     ok( hr == S_OK, "got %#lx\n", hr );
 
     WindowsCreateString( class_name, wcslen( class_name ), &name );
-    hr = RoActivateInstance( name, &inspectable );
+    hr = RoGetActivationFactory( name, &IID_IActivationFactory, (void **)&activation );
     WindowsDeleteString( name );
-    ok( hr == S_OK || broken( hr == REGDB_E_CLASSNOTREG ), "RoActivateInstance failed, hr %#lx.\n", hr );
+    ok( hr == S_OK || broken( hr == REGDB_E_CLASSNOTREG ), "RoGetActivationFactory failed, hr %#lx.\n", hr );
     if (hr != S_OK)
     {
         win_skip( "%s runtimeclass not registered, skipping tests.\n", wine_dbgstr_w( class_name ) );
+        goto done;
+    }
+    hr = IActivationFactory_ActivateInstance( activation, &inspectable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr))
+    {
+        IActivationFactory_Release( activation );
         goto done;
     }
 
@@ -1679,7 +1753,8 @@ static void test_ValueSet(void)
     WindowsDeleteString( name );
 
     IMap_HSTRING_IInspectable_Release( map );
-    IInspectable_Release( inspectable );
+    check_weak_reference( activation, inspectable, &IID_IMap_HSTRING_IInspectable, TRUE );
+    IActivationFactory_Release( activation );
 done:
     RoUninitialize();
 }
@@ -1959,8 +2034,13 @@ static void test_IPropertySet(void)
     }
 
     hr = IActivationFactory_ActivateInstance( propset_factory, &inspectable );
-    IActivationFactory_Release( propset_factory );
     ok( hr == S_OK, "got %#lx\n", hr );
+    if (FAILED(hr))
+    {
+        IPropertyValueStatics_Release( propval_statics );
+        IActivationFactory_Release( propset_factory );
+        goto done;
+    }
 
     hr = IInspectable_QueryInterface( inspectable, &IID_IPropertySet, (void **)&propset );
     IInspectable_Release( inspectable );
@@ -2139,7 +2219,8 @@ static void test_IPropertySet(void)
     IIterable_IKeyValuePair_HSTRING_IInspectable_Release( iterable );
     IMapView_HSTRING_IInspectable_Release( map_view );
 
-    IMap_HSTRING_IInspectable_Release( map );
+    check_weak_reference( propset_factory, map, &IID_IObservableMap_HSTRING_IInspectable, TRUE );
+    IActivationFactory_Release( propset_factory );
     IPropertyValueStatics_Release( propval_statics );
 done:
     RoUninitialize();
