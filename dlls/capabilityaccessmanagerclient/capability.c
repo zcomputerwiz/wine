@@ -15,6 +15,7 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 #include "private.h"
+#include "wine/weakref.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(capability);
 
@@ -117,7 +118,7 @@ struct capability
 {
     IAppCapability IAppCapability_iface;
     HSTRING name;
-    LONG ref;
+    struct weak_reference_source weak_source;
 };
 
 static struct capability *impl_from_IAppCapability( IAppCapability *iface )
@@ -141,6 +142,13 @@ static HRESULT WINAPI cap_QueryInterface( IAppCapability *iface, REFIID iid, voi
         return S_OK;
     }
 
+    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+    {
+        *out = &impl->weak_source.IWeakReferenceSource_iface;
+        IAppCapability_AddRef( iface );
+        return S_OK;
+    }
+
     FIXME( "%s not implemented.\n", debugstr_guid( iid ) );
     *out = NULL;
     return E_NOINTERFACE;
@@ -149,7 +157,7 @@ static HRESULT WINAPI cap_QueryInterface( IAppCapability *iface, REFIID iid, voi
 static ULONG WINAPI cap_AddRef( IAppCapability *iface )
 {
     struct capability *impl = impl_from_IAppCapability( iface );
-    ULONG ref = InterlockedIncrement( &impl->ref );
+    ULONG ref = weak_reference_strong_add_ref( &impl->weak_source );
     TRACE( "iface %p increasing refcount to %lu.\n", iface, ref );
     return ref;
 }
@@ -157,7 +165,7 @@ static ULONG WINAPI cap_AddRef( IAppCapability *iface )
 static ULONG WINAPI cap_Release( IAppCapability *iface )
 {
     struct capability *impl = impl_from_IAppCapability( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_source );
     TRACE( "iface %p decreasing refcount to %lu.\n", iface, ref );
     if (!ref)
     {
@@ -254,9 +262,18 @@ static HRESULT cap_create( HSTRING cap_name, IAppCapability **cap )
 
     *cap = NULL;
     if (!(obj = calloc( 1, sizeof(*obj) ))) return E_OUTOFMEMORY;
-    if (FAILED(hr = WindowsDuplicateString( cap_name, &obj->name ))) return hr;
+    if (FAILED(hr = WindowsDuplicateString( cap_name, &obj->name )))
+    {
+        free( obj );
+        return hr;
+    }
     obj->IAppCapability_iface.lpVtbl = &cap_vtbl;
-    obj->ref = 1;
+    if (FAILED(hr = weak_reference_source_init( &obj->weak_source, (IUnknown *)&obj->IAppCapability_iface )))
+    {
+        WindowsDeleteString( obj->name );
+        free( obj );
+        return hr;
+    }
     *cap = &obj->IAppCapability_iface;
     return S_OK;
 }
