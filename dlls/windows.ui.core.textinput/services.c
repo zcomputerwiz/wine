@@ -29,7 +29,8 @@ struct core_text_services_manager_statics
     LONG ref;
 };
 
-/* The manager of a view, that is of its thread. It stays in the list, which holds a reference. */
+/* The manager of a view, that is of its thread. It stays in the list, which holds a reference. The handle keeps the thread's
+ * number from being given to a new thread, which would find the handlers of the old one and a hook that is gone. */
 struct core_text_services_manager
 {
     ICoreTextServicesManager ICoreTextServicesManager_iface;
@@ -37,9 +38,10 @@ struct core_text_services_manager
 
     struct list entry;
     DWORD tid;
+    HANDLE thread;
     struct list handlers;   /* InputLanguageChanged */
     HHOOK hook;             /* watches the thread's windows while there are handlers */
-    HKL layout;             /* the one the handlers know */
+    HKL layout;             /* the one the handlers were told of last */
 };
 
 struct language_handler
@@ -234,7 +236,8 @@ static HRESULT WINAPI core_text_services_manager_get_InputLanguage( ICoreTextSer
 
 /* called on the manager's thread, when one of its windows was told of a new keyboard layout; the message goes on to the
  * window's children, so it comes several times. Wine keeps the user's language when the layout changes (ActivateKeyboardLayout), so
- * the handlers hear of every other layout: the keys have moved, which is what programs ask for. */
+ * the handlers hear of every other layout: the keys have moved, which is what programs ask for. (Not measured: whether Windows
+ * tells them of a second layout of the same language.) */
 static void input_language_changed(void)
 {
     ITypedEventHandler_CoreTextServicesManager_IInspectable **handlers = NULL;
@@ -286,7 +289,7 @@ static HRESULT WINAPI core_text_services_manager_add_InputLanguageChanged( ICore
 
     AcquireSRWLockExclusive( &managers_lock );
     *cookie = entry->token = (EventRegistrationToken){ .value = ++last_token };
-    if (list_empty( &impl->handlers )) impl->layout = GetKeyboardLayout( impl->tid );
+    if (list_empty( &impl->handlers )) impl->layout = 0; /* the first message is news: it is sent for a new layout only */
     if (!impl->hook && !(impl->hook = SetWindowsHookExW( WH_CALLWNDPROC, language_hook, NULL, impl->tid )))
         WARN( "no hook for thread %04lx, error %lu.\n", impl->tid, GetLastError() );
     list_add_tail( &impl->handlers, &entry->entry );
@@ -349,6 +352,24 @@ static const struct ICoreTextServicesManagerVtbl core_text_services_manager_vtbl
 
 DEFINE_IINSPECTABLE( core_text_services_manager_statics, ICoreTextServicesManagerStatics, struct core_text_services_manager_statics, IActivationFactory_iface )
 
+static struct core_text_services_manager *manager_create( DWORD tid )
+{
+    struct core_text_services_manager *impl;
+
+    if (!(impl = calloc( 1, sizeof(*impl) ))) return NULL;
+    if (!(impl->thread = OpenThread( SYNCHRONIZE, FALSE, tid )))
+    {
+        ERR( "failed to open thread %04lx, error %lu.\n", tid, GetLastError() );
+        free( impl );
+        return NULL;
+    }
+    impl->ICoreTextServicesManager_iface.lpVtbl = &core_text_services_manager_vtbl;
+    impl->ref = 1;
+    impl->tid = tid;
+    list_init( &impl->handlers );
+    return impl;
+}
+
 static HRESULT WINAPI core_text_services_manager_statics_GetForCurrentView( ICoreTextServicesManagerStatics *iface, ICoreTextServicesManager **out )
 {
     struct core_text_services_manager *manager, *found = NULL;
@@ -360,14 +381,7 @@ static HRESULT WINAPI core_text_services_manager_statics_GetForCurrentView( ICor
     AcquireSRWLockExclusive( &managers_lock );
     LIST_FOR_EACH_ENTRY( manager, &managers, struct core_text_services_manager, entry )
         if (manager->tid == tid) { found = manager; break; }
-    if (!found && (found = calloc( 1, sizeof(*found) )))
-    {
-        found->ICoreTextServicesManager_iface.lpVtbl = &core_text_services_manager_vtbl;
-        found->ref = 1;
-        found->tid = tid;
-        list_init( &found->handlers );
-        list_add_tail( &managers, &found->entry );
-    }
+    if (!found && (found = manager_create( tid ))) list_add_tail( &managers, &found->entry );
     if (found) ICoreTextServicesManager_AddRef( (*out = &found->ICoreTextServicesManager_iface) );
     ReleaseSRWLockExclusive( &managers_lock );
     return found ? S_OK : E_OUTOFMEMORY;
