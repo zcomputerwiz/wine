@@ -1104,6 +1104,7 @@ SOURCES = \
 	windows.security.authorization.appcapabilityaccess.idl \
 	windows.security.credentials.idl \
 	windows.security.credentials.ui.idl \
+	windows.security.cryptography.certificates.idl \
 	windows.security.cryptography.core.idl \
 	windows.security.cryptography.idl \
 	windows.security.enterprisedata.idl \
@@ -1216,6 +1217,7 @@ SOURCES = \
 	wine/winedxgi.idl \
 	wine/wex_pipe.h \
 	wine/wingdi16.h \
+	wine/winhttp_priv.h \
 	wine/winnet16.h \
 	wine/winuser16.h \
 	winerror.h \

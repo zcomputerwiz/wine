@@ -2737,6 +2737,70 @@ static DWORD CALLBACK server_thread(LPVOID param)
             r = server_receive_request(c, buffer, sizeof(buffer));
             ok(!r, "got %d, buffer[0] %d.\n", r, buffer[0] );
         }
+        if (strstr(buffer, "GET /chunked-cut-between-delay"))
+        {
+            static const char reply[] =
+                "HTTP/1.1 200 OK\r\n"
+                "Transfer-Encoding: chunked\r\n"
+                "Connection: close\r\n\r\n"
+                "5\r\nhello\r\n";
+            send(c, reply, sizeof(reply) - 1, 0);
+            Sleep(200);
+        }
+        else if (strstr(buffer, "GET /chunked-cut-between"))
+        {
+            static const char reply[] =
+                "HTTP/1.1 200 OK\r\n"
+                "Transfer-Encoding: chunked\r\n"
+                "Connection: close\r\n\r\n"
+                "5\r\nhello\r\n";
+            send(c, reply, sizeof(reply) - 1, 0);
+        }
+        if (strstr(buffer, "GET /chunked-cut-inside"))
+        {
+            static const char reply[] =
+                "HTTP/1.1 200 OK\r\n"
+                "Transfer-Encoding: chunked\r\n"
+                "Connection: close\r\n\r\n"
+                "a\r\nhel";
+            send(c, reply, sizeof(reply) - 1, 0);
+        }
+        if (strstr(buffer, "GET /chunked-end-close-delay"))
+        {
+            static const char reply[] =
+                "HTTP/1.1 200 OK\r\n"
+                "Transfer-Encoding: chunked\r\n"
+                "Connection: close\r\n\r\n"
+                "5\r\nhello\r\n0\r\n";
+            send(c, reply, sizeof(reply) - 1, 0);
+            Sleep(200);
+        }
+        else if (strstr(buffer, "GET /chunked-end-close"))
+        {
+            static const char reply[] =
+                "HTTP/1.1 200 OK\r\n"
+                "Transfer-Encoding: chunked\r\n"
+                "Connection: close\r\n\r\n"
+                "5\r\nhello\r\n0\r\n";
+            send(c, reply, sizeof(reply) - 1, 0);
+        }
+        if (strstr(buffer, "GET /chunked-gzip-cut"))
+        {
+            /* First 16 bytes of a 30-byte gzip stream for "hello gzip", cut in one chunk. */
+            static const char hdr[] =
+                "HTTP/1.1 200 OK\r\n"
+                "Transfer-Encoding: chunked\r\n"
+                "Content-Encoding: gzip\r\n"
+                "Connection: close\r\n\r\n"
+                "1e\r\n";
+            static const unsigned char gzip_part[16] =
+            {
+                0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x02, 0xff, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57
+            };
+            send(c, hdr, sizeof(hdr) - 1, 0);
+            send(c, (const char *)gzip_part, sizeof(gzip_part), 0);
+        }
         if (strstr(buffer, "GET /gzip-large") || strstr(buffer, "GET /gzip-chunked-keepalive"))
         {
             BOOL is_chunked = !!strstr(buffer, "GET /gzip-chunked-keepalive");
@@ -2939,6 +3003,150 @@ static void test_chunked_request(int port)
         ok(!count, "got count %ld\n", count);
         WinHttpCloseHandle(req);
     }
+    WinHttpCloseHandle(con);
+    WinHttpCloseHandle(ses);
+}
+
+static void test_chunked_eof(int port)
+{
+    HINTERNET ses, con, req;
+    char buffer[64];
+    DWORD count, total;
+    BOOL ret;
+
+    ses = WinHttpOpen(L"winetest", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0);
+    ok(ses != NULL, "failed to open session %lu\n", GetLastError());
+    con = WinHttpConnect(ses, L"localhost", port, 0);
+    ok(con != NULL, "failed to open a connection %lu\n", GetLastError());
+
+    /* Cut between chunks: headers + one complete chunk + EOF */
+    req = WinHttpOpenRequest(con, NULL, L"/chunked-cut-between", NULL, NULL, NULL, 0);
+    ok(req != NULL, "failed to open request %lu\n", GetLastError());
+    ret = WinHttpSendRequest(req, NULL, 0, NULL, 0, 0, 0);
+    ok(ret, "failed to send request %lu\n", GetLastError());
+    ret = WinHttpReceiveResponse(req, NULL);
+    ok(ret, "failed to receive response %lu\n", GetLastError());
+    total = 0;
+    do
+    {
+        count = 0;
+        SetLastError(0xdeadbeef);
+        ret = WinHttpReadData(req, buffer + total, sizeof(buffer) - total, &count);
+        if (ret) total += count;
+    } while (ret && count);
+    ok(!ret, "expected failure on chunked EOF between chunks\n");
+    /* Measured on Windows 11 (26300): ERROR_WINHTTP_INVALID_SERVER_RESPONSE (12152). */
+    ok(GetLastError() == ERROR_WINHTTP_INVALID_SERVER_RESPONSE, "got error %lu\n", GetLastError());
+    ok(total == 5 || broken(total == 0) /* Windows 11 (26300) */, "got total %lu\n", total);
+    WinHttpCloseHandle(req);
+
+    req = WinHttpOpenRequest(con, NULL, L"/chunked-cut-between-delay", NULL, NULL, NULL, 0);
+    ok(req != NULL, "failed to open request %lu\n", GetLastError());
+    ret = WinHttpSendRequest(req, NULL, 0, NULL, 0, 0, 0);
+    ok(ret, "failed to send request %lu\n", GetLastError());
+    ret = WinHttpReceiveResponse(req, NULL);
+    ok(ret, "failed to receive response %lu\n", GetLastError());
+    total = 0;
+    do
+    {
+        count = 0;
+        SetLastError(0xdeadbeef);
+        ret = WinHttpReadData(req, buffer + total, sizeof(buffer) - total, &count);
+        if (ret) total += count;
+    } while (ret && count);
+    WinHttpCloseHandle(req);
+
+    /* Cut inside a chunk: headers + chunk size 10 + 3 bytes + EOF */
+    req = WinHttpOpenRequest(con, NULL, L"/chunked-cut-inside", NULL, NULL, NULL, 0);
+    ok(req != NULL, "failed to open request %lu\n", GetLastError());
+    ret = WinHttpSendRequest(req, NULL, 0, NULL, 0, 0, 0);
+    ok(ret, "failed to send request %lu\n", GetLastError());
+    ret = WinHttpReceiveResponse(req, NULL);
+    ok(ret, "failed to receive response %lu\n", GetLastError());
+    total = 0;
+    do
+    {
+        count = 0;
+        SetLastError(0xdeadbeef);
+        ret = WinHttpReadData(req, buffer + total, sizeof(buffer) - total, &count);
+        if (ret) total += count;
+    } while (ret && count);
+    ok(!ret, "expected failure on chunked EOF inside chunk\n");
+    ok(GetLastError() == ERROR_WINHTTP_INVALID_SERVER_RESPONSE, "got error %lu\n", GetLastError());
+    ok(total == 3, "got total %lu\n", total);
+    count = 99;
+    SetLastError(0xdeadbeef);
+    ret = WinHttpQueryDataAvailable(req, &count);
+    /* Windows 11 (26300) returns ERROR_WINHTTP_OPERATION_CANCELLED (12017) after this error. */
+    ok(!ret && (GetLastError() == ERROR_WINHTTP_INVALID_SERVER_RESPONSE ||
+                broken(GetLastError() == ERROR_WINHTTP_OPERATION_CANCELLED)),
+       "QueryDataAvailable after error: ret %d, err %lu\n", ret, GetLastError());
+    WinHttpCloseHandle(req);
+
+    /* Chunked gzip answer cut in the middle of one chunk */
+    {
+        DWORD decomp = WINHTTP_DECOMPRESSION_FLAG_ALL;
+        req = WinHttpOpenRequest(con, NULL, L"/chunked-gzip-cut", NULL, NULL, NULL, 0);
+        ok(req != NULL, "failed to open request %lu\n", GetLastError());
+        ret = WinHttpSetOption(req, WINHTTP_OPTION_DECOMPRESSION, &decomp, sizeof(decomp));
+        ok(ret, "failed to set decompression %lu\n", GetLastError());
+        ret = WinHttpSendRequest(req, NULL, 0, NULL, 0, 0, 0);
+        ok(ret, "failed to send request %lu\n", GetLastError());
+        SetLastError(0xdeadbeef);
+        ret = WinHttpReceiveResponse(req, NULL);
+        /* Measured on Windows 11 (26300): ReceiveResponse fails with 12152, then
+         * ReadData and QueryDataAvailable fail with ERROR_WINHTTP_INCORRECT_HANDLE_STATE (12019). */
+        ok(!ret && GetLastError() == ERROR_WINHTTP_INVALID_SERVER_RESPONSE,
+           "ReceiveResponse on cut chunked gzip: ret %d, err %lu\n", ret, GetLastError());
+        count = 99;
+        SetLastError(0xdeadbeef);
+        ret = WinHttpReadData(req, buffer, sizeof(buffer), &count);
+        ok(!ret && GetLastError() == ERROR_WINHTTP_INCORRECT_HANDLE_STATE,
+           "ReadData after failed gzip ReceiveResponse: ret %d, err %lu\n", ret, GetLastError());
+        count = 99;
+        SetLastError(0xdeadbeef);
+        ret = WinHttpQueryDataAvailable(req, &count);
+        ok(!ret && GetLastError() == ERROR_WINHTTP_INCORRECT_HANDLE_STATE,
+           "QueryDataAvailable after gzip error: ret %d, err %lu\n", ret, GetLastError());
+        WinHttpCloseHandle(req);
+    }
+
+    /* Missing final CRLF after 0\r\n fails with 12152 on Windows 11 (26300). */
+    req = WinHttpOpenRequest(con, NULL, L"/chunked-end-close", NULL, NULL, NULL, 0);
+    ok(req != NULL, "failed to open request %lu\n", GetLastError());
+    ret = WinHttpSendRequest(req, NULL, 0, NULL, 0, 0, 0);
+    ok(ret, "failed to send request %lu\n", GetLastError());
+    ret = WinHttpReceiveResponse(req, NULL);
+    ok(ret, "failed to receive response %lu\n", GetLastError());
+    total = 0;
+    do
+    {
+        count = 0;
+        SetLastError(0xdeadbeef);
+        ret = WinHttpReadData(req, buffer + total, sizeof(buffer) - total, &count);
+        if (ret) total += count;
+    } while (ret && count);
+    ok(!ret && GetLastError() == ERROR_WINHTTP_INVALID_SERVER_RESPONSE,
+       "chunked-end-close: ret %d, err %lu\n", ret, GetLastError());
+    ok(total == 5 || broken(total == 0) /* Windows 11 (26300) */, "got total %lu\n", total);
+    WinHttpCloseHandle(req);
+
+    req = WinHttpOpenRequest(con, NULL, L"/chunked-end-close-delay", NULL, NULL, NULL, 0);
+    ok(req != NULL, "failed to open request %lu\n", GetLastError());
+    ret = WinHttpSendRequest(req, NULL, 0, NULL, 0, 0, 0);
+    ok(ret, "failed to send request %lu\n", GetLastError());
+    ret = WinHttpReceiveResponse(req, NULL);
+    ok(ret, "failed to receive response %lu\n", GetLastError());
+    total = 0;
+    do
+    {
+        count = 0;
+        SetLastError(0xdeadbeef);
+        ret = WinHttpReadData(req, buffer + total, sizeof(buffer) - total, &count);
+        if (ret) total += count;
+    } while (ret && count);
+    WinHttpCloseHandle(req);
+
     WinHttpCloseHandle(con);
     WinHttpCloseHandle(ses);
 }
@@ -6662,6 +6870,1519 @@ static void test_recursive_async(void)
     CloseHandle( wait );
 }
 
+static const WCHAR ConnectionsW[] =
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Connections";
+static const WCHAR DefaultConnectionSettingsW[] = L"DefaultConnectionSettings";
+
+struct proxy_test_server
+{
+    SOCKET listen_sock;
+    int port;
+    volatile LONG stop;
+    CRITICAL_SECTION cs;
+    char last_line[256];
+    char last_raw[1024];
+    LONG hits;
+    LONG accept_count;
+    LONG connect_hits;
+    LONG pac_hits;
+    LONG missing_pac_hits;
+    int pac_proxy_port;
+    int pac_proxy_port2;
+    int dead_port;
+    int connect_status;
+    BOOL keep_alive;
+};
+
+static DWORD WINAPI proxy_test_server_thread( LPVOID param )
+{
+    struct proxy_test_server *srv = param;
+
+    while (!InterlockedCompareExchange( &srv->stop, 0, 0 ))
+    {
+        fd_set fds;
+        struct timeval tv = { 0, 50000 };
+        SOCKET c;
+
+        FD_ZERO( &fds );
+        FD_SET( srv->listen_sock, &fds );
+        if (select( 0, &fds, NULL, NULL, &tv ) <= 0) continue;
+        c = accept( srv->listen_sock, NULL, NULL );
+        if (c == INVALID_SOCKET) continue;
+        InterlockedIncrement( &srv->accept_count );
+
+        for (;;)
+        {
+            char buf[1024], line[256];
+            int r, total = 0;
+            char *eol;
+            BOOL is_connect;
+
+            buf[0] = 0;
+            while (total < (int)sizeof(buf) - 1)
+            {
+                r = recv( c, buf + total, sizeof(buf) - 1 - total, 0 );
+                if (r <= 0) break;
+                total += r;
+                buf[total] = 0;
+                if (strstr( buf, "\r\n\r\n" )) break;
+            }
+            if (!total) break;
+
+            eol = strpbrk( buf, "\r\n" );
+            if (eol)
+            {
+                size_t n = min( (size_t)(eol - buf), sizeof(line) - 1 );
+                memcpy( line, buf, n );
+                line[n] = 0;
+            }
+            else
+            {
+                lstrcpynA( line, buf, sizeof(line) );
+            }
+            is_connect = !strncmp( line, "CONNECT ", 8 );
+
+            if (strstr( line, "/huge.pac" ))
+            {
+                static const char hdr[] =
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\n"
+                    "Content-Length: 1048590\r\nConnection: close\r\n\r\n";
+                char chunk[4096];
+                int rem = 1048590;
+                send( c, hdr, sizeof(hdr) - 1, 0 );
+                memset( chunk, ' ', sizeof(chunk) );
+                while (rem > 0)
+                {
+                    int n = min( rem, (int)sizeof(chunk) );
+                    if (send( c, chunk, n, 0 ) <= 0) break;
+                    rem -= n;
+                }
+                break;
+            }
+            if (strstr( line, "/privacy.pac" ))
+            {
+                char pac[256], resp[512];
+                int plen, rlen;
+                plen = sprintf( pac,
+                    "function FindProxyForURL(url, host) { if (url.indexOf('?') >= 0 || url.indexOf('secret') >= 0) return 'PROXY 127.0.0.1:%d'; return 'PROXY 127.0.0.1:%d'; }\r\n",
+                    srv->dead_port, srv->pac_proxy_port );
+                rlen = sprintf( resp,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\n"
+                    "Content-Length: %d\r\nConnection: close\r\n\r\n%s", plen, pac );
+                send( c, resp, rlen, 0 );
+                break;
+            }
+            if (strstr( line, "/auto_routing.pac" ) || strstr( line, "/failover_" ) ||
+                strstr( line, "/pac_thread_" ))
+            {
+                char pac[256], resp[512];
+                int plen, rlen;
+                if (strstr( line, "/auto_routing.pac" ))
+                    InterlockedIncrement( &srv->pac_hits );
+                if (strstr( line, "/failover_live.pac" ))
+                    plen = sprintf( pac,
+                        "function FindProxyForURL(url, host) { return 'SOCKS 127.0.0.1:%d; PROXY 127.0.0.1:%d; PROXY 127.0.0.1:%d'; }\r\n",
+                        srv->dead_port, srv->dead_port, srv->pac_proxy_port );
+                else if (strstr( line, "/failover_direct.pac" ))
+                    plen = sprintf( pac,
+                        "function FindProxyForURL(url, host) { return 'PROXY 127.0.0.1:%d; DIRECT'; }\r\n",
+                        srv->dead_port );
+                else if (strstr( line, "/failover_nodirect.pac" ))
+                    plen = sprintf( pac,
+                        "function FindProxyForURL(url, host) { return 'PROXY 127.0.0.1:%d'; }\r\n",
+                        srv->dead_port );
+                else if (strstr( line, "/pac_thread_a.pac" ))
+                    plen = sprintf( pac,
+                        "function FindProxyForURL(url, host) { return 'PROXY 127.0.0.1:%d'; }\r\n",
+                        srv->pac_proxy_port );
+                else if (strstr( line, "/pac_thread_b.pac" ))
+                    plen = sprintf( pac,
+                        "function FindProxyForURL(url, host) { return 'PROXY 127.0.0.1:%d'; }\r\n",
+                        srv->pac_proxy_port2 );
+                else
+                    plen = sprintf( pac,
+                        "function FindProxyForURL(url, host) { return 'PROXY 127.0.0.1:%d'; }\r\n",
+                        srv->pac_proxy_port );
+                rlen = sprintf( resp,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\n"
+                    "Content-Length: %d\r\nConnection: close\r\n\r\n%s", plen, pac );
+                send( c, resp, rlen, 0 );
+                break;
+            }
+            else if (strstr( line, "/missing_routing.pac" ))
+            {
+                static const char notfound[] =
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                InterlockedIncrement( &srv->missing_pac_hits );
+                send( c, notfound, sizeof(notfound) - 1, 0 );
+                break;
+            }
+            else
+            {
+                EnterCriticalSection( &srv->cs );
+                lstrcpynA( srv->last_line, line, sizeof(srv->last_line) );
+                lstrcpynA( srv->last_raw, buf, sizeof(srv->last_raw) );
+                LeaveCriticalSection( &srv->cs );
+                InterlockedIncrement( &srv->hits );
+                if (is_connect)
+                {
+                    InterlockedIncrement( &srv->connect_hits );
+                    if (srv->connect_status == 407)
+                    {
+                        static const char resp407[] =
+                            "HTTP/1.1 407 Proxy Authentication Required\r\n"
+                            "Proxy-Authenticate: Basic realm=\"test\"\r\n"
+                            "Content-Length: 4\r\nConnection: close\r\n\r\nauth";
+                        send( c, resp407, sizeof(resp407) - 1, 0 );
+                    }
+                    else if (srv->connect_status == 502)
+                    {
+                        static const char resp502[] =
+                            "HTTP/1.1 502 Bad Gateway\r\n"
+                            "Content-Length: 3\r\nConnection: close\r\n\r\nbad";
+                        send( c, resp502, sizeof(resp502) - 1, 0 );
+                    }
+                    else if (srv->connect_status == 302)
+                    {
+                        static const char resp302[] =
+                            "HTTP/1.1 302 Found\r\nLocation: http://elsewhere.invalid/from-the-proxy\r\n"
+                            "Set-Cookie: proxycookie=1; Path=/\r\n"
+                            "Content-Length: 5\r\nConnection: close\r\n\r\nfound";
+                        send( c, resp302, sizeof(resp302) - 1, 0 );
+                    }
+                    else if (srv->connect_status == 101)
+                    {
+                        static const char resp101[] =
+                            "HTTP/1.1 101 Switching Protocols\r\n"
+                            "Content-Length: 0\r\nConnection: close\r\n\r\n";
+                        send( c, resp101, sizeof(resp101) - 1, 0 );
+                    }
+                    break;
+                }
+                if (strstr( line, "/origin-407" ))
+                {
+                    static const char o407[] =
+                        "HTTP/1.1 407 Proxy Authentication Required\r\n"
+                        "Proxy-Authenticate: Basic realm=\"origin\"\r\n"
+                        "Content-Length: 6\r\nConnection: close\r\n\r\norigin";
+                    send( c, o407, sizeof(o407) - 1, 0 );
+                    break;
+                }
+                if (srv->keep_alive)
+                {
+                    static const char ok_ka[] =
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+                    send( c, ok_ka, sizeof(ok_ka) - 1, 0 );
+                    continue;
+                }
+                else
+                {
+                    static const char ok_resp[] =
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                    send( c, ok_resp, sizeof(ok_resp) - 1, 0 );
+                    break;
+                }
+            }
+        }
+        closesocket( c );
+    }
+    return 0;
+}
+
+static void proxy_test_server_reset( struct proxy_test_server *srv )
+{
+    EnterCriticalSection( &srv->cs );
+    srv->last_line[0] = 0;
+    srv->last_raw[0] = 0;
+    LeaveCriticalSection( &srv->cs );
+    InterlockedExchange( &srv->hits, 0 );
+    InterlockedExchange( &srv->accept_count, 0 );
+    InterlockedExchange( &srv->connect_hits, 0 );
+}
+
+static void proxy_test_server_get_raw( struct proxy_test_server *srv, char *out, size_t out_len )
+{
+    EnterCriticalSection( &srv->cs );
+    lstrcpynA( out, srv->last_raw, out_len );
+    LeaveCriticalSection( &srv->cs );
+}
+
+static void proxy_test_server_get_line( struct proxy_test_server *srv, char *out, size_t out_len )
+{
+    EnterCriticalSection( &srv->cs );
+    lstrcpynA( out, srv->last_line, out_len );
+    LeaveCriticalSection( &srv->cs );
+}
+
+static HANDLE proxy_test_server_start( struct proxy_test_server *srv )
+{
+    struct sockaddr_in sa;
+    int salen = sizeof(sa);
+
+    memset( srv, 0, sizeof(*srv) );
+    InitializeCriticalSection( &srv->cs );
+    srv->listen_sock = socket( AF_INET, SOCK_STREAM, 0 );
+    ok( srv->listen_sock != INVALID_SOCKET, "socket failed\n" );
+    memset( &sa, 0, sizeof(sa) );
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl( INADDR_LOOPBACK );
+    ok( bind( srv->listen_sock, (struct sockaddr *)&sa, sizeof(sa) ) == 0, "bind failed\n" );
+    ok( getsockname( srv->listen_sock, (struct sockaddr *)&sa, &salen ) == 0, "getsockname failed\n" );
+    srv->port = ntohs( sa.sin_port );
+    ok( listen( srv->listen_sock, 8 ) == 0, "listen failed\n" );
+    return CreateThread( NULL, 0, proxy_test_server_thread, srv, 0, NULL );
+}
+
+static void proxy_test_server_stop( struct proxy_test_server *srv, HANDLE thread )
+{
+    InterlockedExchange( &srv->stop, 1 );
+    WaitForSingleObject( thread, 3000 );
+    CloseHandle( thread );
+    closesocket( srv->listen_sock );
+    DeleteCriticalSection( &srv->cs );
+}
+
+static void write_ie_proxy_settings( DWORD flags, const char *proxy, const char *bypass, const char *pac )
+{
+    DWORD plen = proxy ? strlen( proxy ) : 0;
+    DWORD blen = bypass ? strlen( bypass ) : 0;
+    DWORD alen = pac ? strlen( pac ) : 0;
+    DWORD size = 12 + 4 + plen + 4 + blen + 4 + alen + 40;
+    BYTE *buf = calloc( 1, size );
+    DWORD *d = (DWORD *)buf;
+    BYTE *p;
+    HKEY key;
+
+    d[0] = 0x46;
+    d[1] = 0;
+    d[2] = flags;
+    p = buf + 12;
+    *(DWORD *)p = plen; p += 4;
+    if (plen) { memcpy( p, proxy, plen ); p += plen; }
+    *(DWORD *)p = blen; p += 4;
+    if (blen) { memcpy( p, bypass, blen ); p += blen; }
+    *(DWORD *)p = alen; p += 4;
+    if (alen) { memcpy( p, pac, alen ); p += alen; }
+
+    if (!RegCreateKeyExW( HKEY_CURRENT_USER, ConnectionsW, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL ))
+    {
+        RegSetValueExW( key, DefaultConnectionSettingsW, 0, REG_BINARY, buf, size );
+        RegCloseKey( key );
+    }
+    free( buf );
+}
+
+static void delete_ie_proxy_settings( void )
+{
+    HKEY key;
+    if (!RegOpenKeyExW( HKEY_CURRENT_USER, ConnectionsW, 0, KEY_WRITE, &key ))
+    {
+        RegDeleteValueW( key, DefaultConnectionSettingsW );
+        RegCloseKey( key );
+    }
+}
+
+static BOOL send_simple_req( DWORD access, const WCHAR *proxy, const WCHAR *bypass,
+                             const WCHAR *host, INTERNET_PORT port, const WCHAR *path, BOOL secure )
+{
+    HINTERNET ses, con, req;
+    BOOL ret = FALSE;
+
+    ses = WinHttpOpen( L"winetest-proxy", access, proxy, bypass, 0 );
+    if (!ses) return FALSE;
+    WinHttpSetTimeouts( ses, 2000, 2000, 2000, 2000 );
+    con = WinHttpConnect( ses, host, port, 0 );
+    if (con)
+    {
+        req = WinHttpOpenRequest( con, L"GET", path, NULL, WINHTTP_NO_REFERER,
+                                  WINHTTP_DEFAULT_ACCEPT_TYPES, secure ? WINHTTP_FLAG_SECURE : 0 );
+        if (req)
+        {
+            ret = WinHttpSendRequest( req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, NULL, 0, 0, 0 );
+            if (ret && !secure) ret = WinHttpReceiveResponse( req, NULL );
+            WinHttpCloseHandle( req );
+        }
+        WinHttpCloseHandle( con );
+    }
+    WinHttpCloseHandle( ses );
+    return ret;
+}
+
+struct pac_race_arg
+{
+    const WCHAR *pac_url;
+    const WCHAR *expected_proxy;
+    LONG mismatches;
+    LONG ok_count;
+};
+
+static DWORD WINAPI pac_race_thread( LPVOID p )
+{
+    struct pac_race_arg *a = p;
+    HINTERNET ses;
+    int i;
+
+    ses = WinHttpOpen( L"winetest-pac-race", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0 );
+    if (!ses) return 1;
+    for (i = 0; i < 8; i++)
+    {
+        WINHTTP_AUTOPROXY_OPTIONS opts = {0};
+        WINHTTP_PROXY_INFO info = {0};
+        WCHAR url[64];
+
+        swprintf( url, ARRAY_SIZE(url), L"http://race%d.invalid/test", i );
+        opts.dwFlags = WINHTTP_AUTOPROXY_CONFIG_URL;
+        opts.lpszAutoConfigUrl = a->pac_url;
+        if (WinHttpGetProxyForUrl( ses, url, &opts, &info ))
+        {
+            if (info.dwAccessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY &&
+                info.lpszProxy && !wcscmp( info.lpszProxy, a->expected_proxy ))
+                InterlockedIncrement( &a->ok_count );
+            else
+                InterlockedIncrement( &a->mismatches );
+            GlobalFree( info.lpszProxy );
+            GlobalFree( info.lpszProxyBypass );
+        }
+        else
+            InterlockedIncrement( &a->mismatches );
+    }
+    WinHttpCloseHandle( ses );
+    return 0;
+}
+
+static int get_dead_port( void )
+{
+    SOCKET s = socket( AF_INET, SOCK_STREAM, 0 );
+    struct sockaddr_in sa;
+    int len = sizeof(sa), port = 0;
+    if (s != INVALID_SOCKET)
+    {
+        memset( &sa, 0, sizeof(sa) );
+        sa.sin_family = AF_INET;
+        sa.sin_addr.s_addr = htonl( INADDR_LOOPBACK );
+        if (!bind( s, (struct sockaddr *)&sa, sizeof(sa) ) &&
+            !getsockname( s, (struct sockaddr *)&sa, &len ))
+            port = ntohs( sa.sin_port );
+        closesocket( s );
+    }
+    return port;
+}
+
+struct deadline_srv
+{
+    SOCKET listen_sock;
+    int port;
+    int mode; /* 0 = hang, 1 = 1 B/s headers, 2 = 1 B/s body */
+    volatile LONG stop;
+};
+
+struct deadline_cli
+{
+    WCHAR url[128];
+    BOOL ret;
+    DWORD err;
+    ULONGLONG elapsed;
+};
+
+static DWORD WINAPI deadline_server_thread( LPVOID param )
+{
+    struct deadline_srv *srv = param;
+    static const char hdr_slow[] =
+        "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\n"
+        "Content-Length: 2\r\nConnection: close\r\n\r\n{}";
+    static const char body_hdr[] =
+        "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\n"
+        "Content-Length: 100\r\nConnection: close\r\n\r\n";
+
+    while (!InterlockedCompareExchange( &srv->stop, 0, 0 ))
+    {
+        fd_set fds;
+        struct timeval tv = { 0, 50000 };
+        SOCKET c;
+        char buf[1024];
+        int total = 0, i, j;
+
+        FD_ZERO( &fds );
+        FD_SET( srv->listen_sock, &fds );
+        if (select( 0, &fds, NULL, NULL, &tv ) <= 0) continue;
+        c = accept( srv->listen_sock, NULL, NULL );
+        if (c == INVALID_SOCKET) continue;
+
+        if (srv->mode == 0)
+        {
+            while (!InterlockedCompareExchange( &srv->stop, 0, 0 ))
+                Sleep( 50 );
+        }
+        else
+        {
+            while (total < (int)sizeof(buf) - 1 && !InterlockedCompareExchange( &srv->stop, 0, 0 ))
+            {
+                int r = recv( c, buf + total, sizeof(buf) - 1 - total, 0 );
+                if (r <= 0) break;
+                total += r;
+                buf[total] = 0;
+                if (strstr( buf, "\r\n\r\n" )) break;
+            }
+            if (srv->mode == 1)
+            {
+                for (i = 0; i < (int)sizeof(hdr_slow) - 1 && !InterlockedCompareExchange( &srv->stop, 0, 0 ); i++)
+                {
+                    if (send( c, hdr_slow + i, 1, 0 ) <= 0) break;
+                    for (j = 0; j < 10 && !InterlockedCompareExchange( &srv->stop, 0, 0 ); j++)
+                        Sleep( 100 );
+                }
+            }
+            else
+            {
+                send( c, body_hdr, sizeof(body_hdr) - 1, 0 );
+                for (i = 0; i < 100 && !InterlockedCompareExchange( &srv->stop, 0, 0 ); i++)
+                {
+                    if (send( c, " ", 1, 0 ) <= 0) break;
+                    for (j = 0; j < 10 && !InterlockedCompareExchange( &srv->stop, 0, 0 ); j++)
+                        Sleep( 100 );
+                }
+            }
+        }
+        closesocket( c );
+    }
+    return 0;
+}
+
+static DWORD WINAPI deadline_client_thread( LPVOID param )
+{
+    struct deadline_cli *ctx = param;
+    HINTERNET ses;
+    WINHTTP_AUTOPROXY_OPTIONS opts = {0};
+    WINHTTP_PROXY_INFO info = {0};
+    ULONGLONG t0;
+
+    ses = WinHttpOpen( L"winetest-c7", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0 );
+    opts.dwFlags = WINHTTP_AUTOPROXY_CONFIG_URL;
+    opts.lpszAutoConfigUrl = ctx->url;
+    t0 = GetTickCount64();
+    SetLastError( 0xdeadbeef );
+    ctx->ret = WinHttpGetProxyForUrl( ses, L"http://deadline.invalid/", &opts, &info );
+    ctx->err = GetLastError();
+    ctx->elapsed = GetTickCount64() - t0;
+    if (ctx->ret)
+    {
+        GlobalFree( info.lpszProxy );
+        GlobalFree( info.lpszProxyBypass );
+    }
+    WinHttpCloseHandle( ses );
+    return 0;
+}
+
+struct s9_srv
+{
+    SOCKET listen_sock;
+    int port;
+    volatile LONG stop;
+    LONG req_count;
+    char body1[64];
+    int body2_len;
+    int body3_len;
+};
+
+static int recv_optional_body( SOCKET c, const char *hdr_buf, int total, char *out, int out_sz )
+{
+    const char *sep = strstr( hdr_buf, "\r\n\r\n" );
+    int got = 0;
+
+    if (sep)
+    {
+        int hdr_len = (int)(sep + 4 - hdr_buf);
+        int extra = total - hdr_len;
+        if (extra > 0)
+        {
+            int copy = min( extra, out_sz - 1 );
+            memcpy( out, sep + 4, copy );
+            got = copy;
+        }
+    }
+    while (got < out_sz - 1)
+    {
+        fd_set fds;
+        struct timeval tv = { 0, 250000 };
+        int r;
+        FD_ZERO( &fds );
+        FD_SET( c, &fds );
+        if (select( 0, &fds, NULL, NULL, &tv ) <= 0) break;
+        r = recv( c, out + got, out_sz - 1 - got, 0 );
+        if (r <= 0) break;
+        got += r;
+    }
+    out[got] = 0;
+    return got;
+}
+
+static DWORD WINAPI s9_server_thread( LPVOID param )
+{
+    struct s9_srv *srv = param;
+
+    while (!InterlockedCompareExchange( &srv->stop, 0, 0 ))
+    {
+        fd_set fds;
+        struct timeval tv = { 0, 50000 };
+        SOCKET c;
+
+        FD_ZERO( &fds );
+        FD_SET( srv->listen_sock, &fds );
+        if (select( 0, &fds, NULL, NULL, &tv ) <= 0) continue;
+        c = accept( srv->listen_sock, NULL, NULL );
+        if (c == INVALID_SOCKET) continue;
+
+        for (;;)
+        {
+            char buf[1024], body[64];
+            int total = 0, blen;
+            LONG idx;
+
+            buf[0] = 0;
+            while (total < (int)sizeof(buf) - 1)
+            {
+                int r;
+                fd_set rfds;
+                struct timeval rtv = { 1, 0 };
+                FD_ZERO( &rfds );
+                FD_SET( c, &rfds );
+                if (select( 0, &rfds, NULL, NULL, &rtv ) <= 0) break;
+                r = recv( c, buf + total, sizeof(buf) - 1 - total, 0 );
+                if (r <= 0) break;
+                total += r;
+                buf[total] = 0;
+                if (strstr( buf, "\r\n\r\n" )) break;
+            }
+            if (!total) break;
+
+            blen = recv_optional_body( c, buf, total, body, sizeof(body) );
+            idx = InterlockedIncrement( &srv->req_count );
+            if (idx == 1)
+            {
+                static const char r401[] =
+                    "HTTP/1.1 401 Unauthorized\r\n"
+                    "WWW-Authenticate: Basic realm=\"s9\"\r\n"
+                    "Content-Length: 0\r\nConnection: close\r\n\r\n";
+                lstrcpynA( srv->body1, body, sizeof(srv->body1) );
+                send( c, r401, sizeof(r401) - 1, 0 );
+                break;
+            }
+            else if (idx == 2)
+            {
+                static const char r307[] =
+                    "HTTP/1.1 307 Temporary Redirect\r\n"
+                    "Location: /s9-final\r\n"
+                    "Content-Length: 0\r\nConnection: close\r\n\r\n";
+                srv->body2_len = blen;
+                send( c, r307, sizeof(r307) - 1, 0 );
+                break;
+            }
+            else
+            {
+                static const char r200[] =
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Length: 2\r\nConnection: close\r\n\r\nok";
+                srv->body3_len = blen;
+                send( c, r200, sizeof(r200) - 1, 0 );
+                break;
+            }
+        }
+        closesocket( c );
+    }
+    return 0;
+}
+
+static void test_proxy_routing(void)
+{
+    struct proxy_test_server p1, p2, direct;
+    HANDLE t1, t2, td;
+    WCHAR proxy_str[128], bypass_str[128];
+    char line[256], expected[128], pac_urlA[128];
+    WCHAR pac_urlW[128];
+    BYTE *saved = NULL;
+    DWORD saved_len = 0, saved_type = 0;
+    BOOL had_saved = FALSE;
+    HKEY key;
+    BOOL is_wine;
+
+    t1 = proxy_test_server_start( &p1 );
+    t2 = proxy_test_server_start( &p2 );
+    td = proxy_test_server_start( &direct );
+    p2.pac_proxy_port = p1.port;
+
+    /* 1. NAMED_PROXY fixed proxy (no registry writes). */
+    proxy_test_server_reset( &p1 );
+    swprintf( proxy_str, ARRAY_SIZE(proxy_str), L"127.0.0.1:%d", p1.port );
+    ok( send_simple_req( WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, NULL,
+                         L"example.invalid", 8080, L"/fixed", FALSE ), "fixed proxy failed\n" );
+    proxy_test_server_get_line( &p1, line, sizeof(line) );
+    ok( !!strstr( line, "GET http://example.invalid:8080/fixed " ), "got %s\n", line );
+
+    /* 2. Loopback bypass (measured on Windows 11 (26300)): 127.0.0.1 goes direct
+     *    in WinHTTP even when "<-loopback>" (WinINet) is in the bypass list. */
+    proxy_test_server_reset( &p1 );
+    proxy_test_server_reset( &direct );
+    ok( send_simple_req( WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, NULL,
+                         L"127.0.0.1", direct.port, L"/loopback-direct", FALSE ), "loopback direct failed\n" );
+    ok( direct.hits == 1 && p1.hits == 0, "expected loopback direct (p1=%ld direct=%ld)\n", p1.hits, direct.hits );
+
+    proxy_test_server_reset( &p1 );
+    proxy_test_server_reset( &direct );
+    ok( send_simple_req( WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, L"<-loopback>",
+                         L"127.0.0.1", direct.port, L"/loopback-still-direct", FALSE ), "loopback <-loopback> failed\n" );
+    ok( direct.hits == 1 && p1.hits == 0, "expected loopback direct even with <-loopback> (p1=%ld direct=%ld)\n",
+        p1.hits, direct.hits );
+
+    /* 3. List by protocol: http=p1;https=p2;socks=127.0.0.1:1 (default port omitted on Windows 11). */
+    proxy_test_server_reset( &p1 );
+    proxy_test_server_reset( &p2 );
+    swprintf( proxy_str, ARRAY_SIZE(proxy_str), L"http=127.0.0.1:%d;https=127.0.0.1:%d;socks=127.0.0.1:1",
+              p1.port, p2.port );
+    ok( send_simple_req( WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, NULL,
+                         L"proto.invalid", 80, L"/phttp", FALSE ), "proto http failed\n" );
+    proxy_test_server_get_line( &p1, line, sizeof(line) );
+    ok( !!strstr( line, "GET http://proto.invalid/phttp " ), "got %s\n", line );
+    ok( p2.hits == 0, "https proxy unexpectedly hit for http\n" );
+
+    send_simple_req( WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, NULL,
+                     L"proto.invalid", 443, L"/phttps", TRUE );
+    proxy_test_server_get_line( &p2, line, sizeof(line) );
+    ok( !!strstr( line, "CONNECT proto.invalid:443 " ), "got %s\n", line );
+    ok( p1.hits == 1, "http proxy hit count changed to %ld\n", p1.hits );
+
+    /* 4. Unknown protocol only -> direct. */
+    proxy_test_server_reset( &p1 );
+    proxy_test_server_reset( &direct );
+    swprintf( proxy_str, ARRAY_SIZE(proxy_str), L"socks=127.0.0.1:%d", p1.port );
+    ok( send_simple_req( WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, NULL,
+                         L"127.0.0.1", direct.port, L"/socks-direct", FALSE ), "socks direct failed\n" );
+    proxy_test_server_get_line( &direct, line, sizeof(line) );
+    ok( !!strstr( line, "GET /socks-direct " ), "got %s\n", line );
+    ok( p1.hits == 0, "socks proxy unexpectedly hit %ld times\n", p1.hits );
+
+    /* 5. Scheme-prefixed plain proxy (http://...). */
+    proxy_test_server_reset( &p1 );
+    swprintf( proxy_str, ARRAY_SIZE(proxy_str), L"http://127.0.0.1:%d", p1.port );
+    ok( send_simple_req( WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, NULL,
+                         L"scheme.invalid", 8080, L"/scheme", FALSE ), "scheme proxy failed\n" );
+    proxy_test_server_get_line( &p1, line, sizeof(line) );
+    ok( !!strstr( line, "GET http://scheme.invalid:8080/scheme " ), "got %s\n", line );
+
+    /* 6. Bypass: mixed semicolon/space, port, wildcard, <local>. */
+    swprintf( proxy_str, ARRAY_SIZE(proxy_str), L"127.0.0.1:%d", p1.port );
+    proxy_test_server_reset( &p1 );
+    proxy_test_server_reset( &direct );
+    ok( send_simple_req( WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, L"other.invalid; 127.0.0.1",
+                         L"127.0.0.1", direct.port, L"/byp-sep", FALSE ), "bypass sep failed\n" );
+    proxy_test_server_get_line( &direct, line, sizeof(line) );
+    ok( !!strstr( line, "GET /byp-sep " ), "got %s\n", line );
+    ok( p1.hits == 0, "proxy hit despite bypass\n" );
+
+    proxy_test_server_reset( &p1 );
+    proxy_test_server_reset( &direct );
+    swprintf( bypass_str, ARRAY_SIZE(bypass_str), L"127.0.0.1:%d", direct.port );
+    ok( send_simple_req( WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, bypass_str,
+                         L"127.0.0.1", direct.port, L"/byp-port", FALSE ), "bypass port match failed\n" );
+    proxy_test_server_get_line( &direct, line, sizeof(line) );
+    ok( !!strstr( line, "GET /byp-port " ), "got %s\n", line );
+    ok( p1.hits == 0, "proxy hit despite port bypass\n" );
+
+    proxy_test_server_reset( &p1 );
+    swprintf( bypass_str, ARRAY_SIZE(bypass_str), L"portmiss.invalid:%d", direct.port == 9 ? 10 : 9 );
+    ok( send_simple_req( WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, bypass_str,
+                         L"portmiss.invalid", direct.port, L"/byp-port-miss", FALSE ), "bypass port miss failed\n" );
+    proxy_test_server_get_line( &p1, line, sizeof(line) );
+    sprintf( expected, "GET http://portmiss.invalid:%d/byp-port-miss ", direct.port );
+    ok( p1.hits == 1 && !!strstr( line, expected ), "expected proxy hit on port mismatch (p1=%ld line=%s)\n",
+        p1.hits, line );
+
+    proxy_test_server_reset( &p1 );
+    proxy_test_server_reset( &direct );
+    ok( send_simple_req( WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, L"127.0.0.*",
+                         L"127.0.0.1", direct.port, L"/byp-wild", FALSE ), "bypass wildcard failed\n" );
+    ok( direct.hits == 1 && p1.hits == 0, "expected direct hit on wildcard (p1=%ld direct=%ld)\n",
+        p1.hits, direct.hits );
+
+    proxy_test_server_reset( &p1 );
+    proxy_test_server_reset( &direct );
+    ok( send_simple_req( WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, L"<local>",
+                         L"localhost", direct.port, L"/byp-local", FALSE ), "bypass <local> failed\n" );
+    ok( direct.hits == 1 && p1.hits == 0, "expected direct hit for <local> (p1=%ld direct=%ld)\n",
+        p1.hits, direct.hits );
+
+    proxy_test_server_reset( &p1 );
+    ok( send_simple_req( WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, L"<local>",
+                         L"dotted.invalid", direct.port, L"/byp-notlocal", FALSE ), "bypass non-local failed\n" );
+    proxy_test_server_get_line( &p1, line, sizeof(line) );
+    sprintf( expected, "GET http://dotted.invalid:%d/byp-notlocal ", direct.port );
+    ok( p1.hits == 1 && !!strstr( line, expected ), "expected proxy hit for dotted host (p1=%ld line=%s)\n",
+        p1.hits, line );
+
+    /* 8. Two destinations through one proxy via CONNECT -> two CONNECT lines. */
+    swprintf( proxy_str, ARRAY_SIZE(proxy_str), L"127.0.0.1:%d", p1.port );
+    proxy_test_server_reset( &p1 );
+    send_simple_req( WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, NULL,
+                     L"dest-a.invalid", 443, L"/a", TRUE );
+    send_simple_req( WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, NULL,
+                     L"dest-b.invalid", 443, L"/b", TRUE );
+    ok( p1.connect_hits == 2, "expected 2 CONNECT lines for two destinations, got %ld\n", p1.connect_hits );
+
+    /* 9. CONNECT answered with 407 (status 407, headers readable, no clear-text leak,
+     *    then retry with Proxy-Authorization). */
+    {
+        HINTERNET ses, con, req;
+        DWORD status = 0, sz = sizeof(status);
+        WCHAR hdr[256];
+        char raw[1024];
+
+        p1.connect_status = 407;
+        proxy_test_server_reset( &p1 );
+        ses = WinHttpOpen( L"winetest-407", WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, NULL, 0 );
+        con = WinHttpConnect( ses, L"secret.invalid", 443, 0 );
+        req = WinHttpOpenRequest( con, L"GET", L"/secret-path", NULL, WINHTTP_NO_REFERER,
+                                  WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE );
+        ok( WinHttpSendRequest( req, L"Authorization: Bearer origin-secret\r\nCookie: sid=topsecret\r\n",
+                                -1, NULL, 0, 0, 0 ), "CONNECT 407 SendRequest failed (%lu)\n", GetLastError() );
+        ok( WinHttpReceiveResponse( req, NULL ), "CONNECT 407 ReceiveResponse failed (%lu)\n", GetLastError() );
+        ok( WinHttpQueryHeaders( req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                 NULL, &status, &sz, NULL ) && status == 407,
+            "expected status 407, got %lu\n", status );
+        sz = sizeof(hdr);
+        hdr[0] = 0;
+        ok( WinHttpQueryHeaders( req, WINHTTP_QUERY_PROXY_AUTHENTICATE, NULL, hdr, &sz, NULL ) &&
+            wcsstr( hdr, L"Basic" ), "expected Proxy-Authenticate Basic, got %s\n", debugstr_w(hdr) );
+        {
+            char body[64];
+            DWORD rbytes = 0;
+            BOOL rret;
+            memset( body, 0, sizeof(body) );
+            SetLastError( 0xdeadbeef );
+            rret = WinHttpReadData( req, body, sizeof(body) - 1, &rbytes );
+            ok( rret && !rbytes, "CONNECT 407 body: ret %d, err %lu, %lu bytes\n", rret, GetLastError(), rbytes );
+        }
+        proxy_test_server_get_raw( &p1, raw, sizeof(raw) );
+        ok( !!strstr( raw, "CONNECT secret.invalid:443 " ), "missing CONNECT in %s\n", raw );
+        ok( !strstr( raw, "/secret-path" ) && !strstr( raw, "origin-secret" ) && !strstr( raw, "topsecret" ),
+            "origin secret leaked in CONNECT: %s\n", raw );
+
+        /* Set proxy creds and resend: Proxy-Authorization must be sent, still no origin secrets. */
+        ok( WinHttpSetCredentials( req, WINHTTP_AUTH_TARGET_PROXY, WINHTTP_AUTH_SCHEME_BASIC,
+                                   L"u", L"p", NULL ), "SetCredentials failed\n" );
+        proxy_test_server_reset( &p1 );
+        ok( WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 ), "CONNECT 407 retry SendRequest failed\n" );
+        proxy_test_server_get_raw( &p1, raw, sizeof(raw) );
+        ok( !!strstr( raw, "Proxy-Authorization: Basic dTpw" ),
+            "missing Proxy-Authorization in retry CONNECT: %s\n", raw );
+        ok( !strstr( raw, "origin-secret" ) && !strstr( raw, "topsecret" ),
+            "origin secret leaked in retry CONNECT: %s\n", raw );
+        /* C2: WebSocket upgrade after refused CONNECT must fail cleanly. */
+        {
+            HINTERNET ws;
+            SetLastError( 0xdeadbeef );
+            ws = WinHttpWebSocketCompleteUpgrade( req, 0 );
+            ok( !ws && GetLastError() == ERROR_WINHTTP_INCORRECT_HANDLE_STATE,
+                "WebSocket upgrade after refused CONNECT: ws=%p err=%lu\n", ws, GetLastError() );
+        }
+        WinHttpCloseHandle( req );
+        WinHttpCloseHandle( con );
+        WinHttpCloseHandle( ses );
+        p1.connect_status = 0;
+    }
+
+    /* 9b. C2/C4: HTTPS POST with body through proxy returning 407 (without and with creds) and 502. */
+    {
+        static const char body[] = "post-body-secret";
+        HINTERNET ses, con, req;
+        DWORD status = 0, sz = sizeof(status), written = 0;
+        BOOL wret;
+        char raw[1024];
+
+        p1.connect_status = 407;
+        proxy_test_server_reset( &p1 );
+        ses = WinHttpOpen( L"winetest-post-407", WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, NULL, 0 );
+        con = WinHttpConnect( ses, L"post407.invalid", 443, 0 );
+        req = WinHttpOpenRequest( con, L"POST", L"/upload", NULL, WINHTTP_NO_REFERER,
+                                  WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE );
+        ok( WinHttpSendRequest( req, NULL, 0, NULL, 0, sizeof(body) - 1, 0 ),
+            "POST 407 SendRequest failed (%lu)\n", GetLastError() );
+        written = 0xdeadbeef;
+        SetLastError( 0xdeadbeef );
+        wret = WinHttpWriteData( req, body, sizeof(body) - 1, &written );
+        ok( wret && written == sizeof(body) - 1, "POST 407 WriteData: ret=%d err=%lu written=%lu\n",
+            wret, GetLastError(), written );
+        ok( WinHttpReceiveResponse( req, NULL ), "POST 407 ReceiveResponse failed (%lu)\n", GetLastError() );
+        ok( WinHttpQueryHeaders( req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                 NULL, &status, &sz, NULL ) && status == 407,
+            "POST 407 expected status 407, got %lu\n", status );
+        proxy_test_server_get_raw( &p1, raw, sizeof(raw) );
+        ok( !strstr( raw, "post-body-secret" ) && !strstr( raw, "/upload" ),
+            "POST 407 leaked body/path in clear: %s\n", raw );
+
+        /* Retry with proxy credentials: second CONNECT has Proxy-Authorization, still no body in clear. */
+        ok( WinHttpSetCredentials( req, WINHTTP_AUTH_TARGET_PROXY, WINHTTP_AUTH_SCHEME_BASIC,
+                                   L"u", L"p", NULL ), "POST 407 SetCredentials failed\n" );
+        proxy_test_server_reset( &p1 );
+        ok( WinHttpSendRequest( req, NULL, 0, (void *)body, sizeof(body) - 1, sizeof(body) - 1, 0 ),
+            "POST 407 retry SendRequest failed (%lu)\n", GetLastError() );
+        proxy_test_server_get_raw( &p1, raw, sizeof(raw) );
+        ok( !!strstr( raw, "Proxy-Authorization: Basic dTpw" ),
+            "POST 407 retry missing Proxy-Authorization: %s\n", raw );
+        ok( !strstr( raw, "post-body-secret" ), "POST 407 retry leaked body: %s\n", raw );
+        WinHttpCloseHandle( req );
+        WinHttpCloseHandle( con );
+        WinHttpCloseHandle( ses );
+
+        p1.connect_status = 502;
+        proxy_test_server_reset( &p1 );
+        ses = WinHttpOpen( L"winetest-post-502", WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, NULL, 0 );
+        con = WinHttpConnect( ses, L"post502.invalid", 443, 0 );
+        req = WinHttpOpenRequest( con, L"POST", L"/upload502", NULL, WINHTTP_NO_REFERER,
+                                  WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE );
+        ok( WinHttpSendRequest( req, NULL, 0, NULL, 0, sizeof(body) - 1, 0 ),
+            "POST 502 SendRequest failed (%lu)\n", GetLastError() );
+        written = 0xdeadbeef;
+        SetLastError( 0xdeadbeef );
+        wret = WinHttpWriteData( req, body, sizeof(body) - 1, &written );
+        ok( wret && written == sizeof(body) - 1, "POST 502 WriteData: ret=%d err=%lu written=%lu\n",
+            wret, GetLastError(), written );
+        ok( WinHttpReceiveResponse( req, NULL ), "POST 502 ReceiveResponse failed (%lu)\n", GetLastError() );
+        status = 0; sz = sizeof(status);
+        ok( WinHttpQueryHeaders( req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                 NULL, &status, &sz, NULL ) && status == 502,
+            "POST 502 expected status 502, got %lu\n", status );
+        proxy_test_server_get_raw( &p1, raw, sizeof(raw) );
+        ok( !strstr( raw, "post-body-secret" ) && !strstr( raw, "/upload502" ),
+            "POST 502 leaked body/path in clear: %s\n", raw );
+        WinHttpCloseHandle( req );
+        WinHttpCloseHandle( con );
+        WinHttpCloseHandle( ses );
+        p1.connect_status = 0;
+    }
+
+    /* 9c. C2: a 101 answer to CONNECT is an error in ours at once; SendRequest succeeds on Windows 11 (26300). */
+    {
+        HINTERNET ses, con, req;
+        BOOL sret;
+
+        p1.connect_status = 101;
+        proxy_test_server_reset( &p1 );
+        ses = WinHttpOpen( L"winetest-101", WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, NULL, 0 );
+        con = WinHttpConnect( ses, L"proto101.invalid", 443, 0 );
+        req = WinHttpOpenRequest( con, L"GET", L"/x", NULL, WINHTTP_NO_REFERER,
+                                  WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE );
+        SetLastError( 0xdeadbeef );
+        sret = WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 );
+        ok( (!sret && GetLastError() == ERROR_WINHTTP_INVALID_SERVER_RESPONSE) || broken(sret),
+            "CONNECT 101: ret=%d err=%lu\n", sret, GetLastError() );
+        WinHttpCloseHandle( req );
+        WinHttpCloseHandle( con );
+        WinHttpCloseHandle( ses );
+        p1.connect_status = 0;
+    }
+
+    /* 9d. C3: proxy credentials must NOT be sent to a direct origin, only to a plain-HTTP proxy;
+     *     a 407 from an origin is passed through without using proxy credentials. */
+    {
+        HINTERNET ses, con, req;
+        DWORD status = 0, sz = sizeof(status);
+        char raw[1024];
+
+        proxy_test_server_reset( &direct );
+        ses = WinHttpOpen( L"winetest-c3-direct", WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, NULL, 0 );
+        con = WinHttpConnect( ses, L"127.0.0.1", direct.port, 0 );
+        req = WinHttpOpenRequest( con, L"GET", L"/origin-407", NULL, WINHTTP_NO_REFERER,
+                                  WINHTTP_DEFAULT_ACCEPT_TYPES, 0 );
+        ok( WinHttpSetCredentials( req, WINHTTP_AUTH_TARGET_PROXY, WINHTTP_AUTH_SCHEME_BASIC,
+                                   L"u", L"p", NULL ), "SetCredentials failed\n" );
+        ok( WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 ) && WinHttpReceiveResponse( req, NULL ),
+            "direct origin-407 failed (%lu)\n", GetLastError() );
+        ok( WinHttpQueryHeaders( req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                 NULL, &status, &sz, NULL ) && status == 407,
+            "expected origin status 407, got %lu\n", status );
+        ok( direct.hits == 1, "expected 1 direct hit (no proxy-auth retry), got %ld\n", direct.hits );
+        proxy_test_server_get_raw( &direct, raw, sizeof(raw) );
+        ok( !strstr( raw, "Proxy-Authorization" ), "Proxy-Authorization leaked to direct origin: %s\n", raw );
+        WinHttpCloseHandle( req );
+        WinHttpCloseHandle( con );
+        WinHttpCloseHandle( ses );
+
+        /* Plain HTTP through proxy DOES receive Proxy-Authorization. */
+        proxy_test_server_reset( &p1 );
+        ses = WinHttpOpen( L"winetest-c3-plain", WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, NULL, 0 );
+        con = WinHttpConnect( ses, L"plain.invalid", 80, 0 );
+        req = WinHttpOpenRequest( con, L"GET", L"/p", NULL, WINHTTP_NO_REFERER,
+                                  WINHTTP_DEFAULT_ACCEPT_TYPES, 0 );
+        ok( WinHttpSetCredentials( req, WINHTTP_AUTH_TARGET_PROXY, WINHTTP_AUTH_SCHEME_BASIC,
+                                   L"u", L"p", NULL ), "SetCredentials failed\n" );
+        ok( WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 ) && WinHttpReceiveResponse( req, NULL ),
+            "plain proxy auth failed (%lu)\n", GetLastError() );
+        proxy_test_server_get_raw( &p1, raw, sizeof(raw) );
+        ok( !!strstr( raw, "Proxy-Authorization: Basic dTpw" ),
+            "plain proxy missing Proxy-Authorization: %s\n", raw );
+        WinHttpCloseHandle( req );
+        WinHttpCloseHandle( con );
+        WinHttpCloseHandle( ses );
+    }
+
+    /* 9e. C6: PAC script larger than 1 MB is rejected. */
+    {
+        HINTERNET ses = WinHttpOpen( L"winetest-huge-pac", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0 );
+        WCHAR huge_url[128];
+        WINHTTP_AUTOPROXY_OPTIONS opts = {0};
+        WINHTTP_PROXY_INFO info = {0};
+        BOOL pret;
+
+        swprintf( huge_url, ARRAY_SIZE(huge_url), L"http://127.0.0.1:%d/huge.pac", p2.port );
+        opts.dwFlags = WINHTTP_AUTOPROXY_CONFIG_URL;
+        opts.lpszAutoConfigUrl = huge_url;
+        SetLastError( 0xdeadbeef );
+        pret = WinHttpGetProxyForUrl( ses, L"http://huge.invalid/", &opts, &info );
+        ok( !pret, "PAC script > 1 MB should fail\n" );
+        if (pret) { GlobalFree( info.lpszProxy ); GlobalFree( info.lpszProxyBypass ); }
+        WinHttpCloseHandle( ses );
+    }
+
+    /* 9f. C7: PAC download deadline enforced across hang, slow header, and slow body (in parallel). */
+    {
+        struct deadline_srv ds[3];
+        struct deadline_cli dc[3];
+        HANDLE st[3], ct[3];
+        int i;
+
+        for (i = 0; i < 3; i++)
+        {
+            struct sockaddr_in sa;
+            int len = sizeof(sa);
+            memset( &ds[i], 0, sizeof(ds[i]) );
+            ds[i].mode = i;
+            ds[i].listen_sock = socket( AF_INET, SOCK_STREAM, 0 );
+            memset( &sa, 0, sizeof(sa) );
+            sa.sin_family = AF_INET;
+            sa.sin_addr.s_addr = htonl( INADDR_LOOPBACK );
+            bind( ds[i].listen_sock, (struct sockaddr *)&sa, sizeof(sa) );
+            getsockname( ds[i].listen_sock, (struct sockaddr *)&sa, &len );
+            ds[i].port = ntohs( sa.sin_port );
+            listen( ds[i].listen_sock, 4 );
+            memset( &dc[i], 0, sizeof(dc[i]) );
+            swprintf( dc[i].url, ARRAY_SIZE(dc[i].url), L"http://127.0.0.1:%d/deadline_%d.pac", ds[i].port, i );
+            st[i] = CreateThread( NULL, 0, deadline_server_thread, &ds[i], 0, NULL );
+        }
+        for (i = 0; i < 3; i++)
+            ct[i] = CreateThread( NULL, 0, deadline_client_thread, &dc[i], 0, NULL );
+        WaitForMultipleObjects( 3, ct, TRUE, 90000 );
+        for (i = 0; i < 3; i++)
+            InterlockedExchange( &ds[i].stop, 1 );
+        WaitForMultipleObjects( 3, st, TRUE, 10000 );
+        for (i = 0; i < 3; i++)
+        {
+            CloseHandle( ct[i] );
+            CloseHandle( st[i] );
+            closesocket( ds[i].listen_sock );
+            ok( !dc[i].ret, "C7 mode %d: expected failure\n", i );
+            /* 30 s on Windows 11 (26300) */
+            ok( dc[i].elapsed <= 15000 || broken( TRUE ), "C7 mode %d: took %I64u ms (> 15000 ms)\n", i, dc[i].elapsed );
+        }
+    }
+
+    /* 9g. S9: POST with body, answer 401, then same handle sent again without body -> no body arrives
+     *     (also checks 307 recursive resend does not read old request->optional). */
+    {
+        struct s9_srv s9;
+        HANDLE sthread;
+        BOOL ret;
+        HINTERNET ses, con, req;
+        char body[] = "secret-s9-body";
+        DWORD status = 0, sz = sizeof(status);
+        struct sockaddr_in sa;
+        int len = sizeof(sa);
+
+        memset( &s9, 0, sizeof(s9) );
+        s9.listen_sock = socket( AF_INET, SOCK_STREAM, 0 );
+        memset( &sa, 0, sizeof(sa) );
+        sa.sin_family = AF_INET;
+        sa.sin_addr.s_addr = htonl( INADDR_LOOPBACK );
+        bind( s9.listen_sock, (struct sockaddr *)&sa, sizeof(sa) );
+        getsockname( s9.listen_sock, (struct sockaddr *)&sa, &len );
+        s9.port = ntohs( sa.sin_port );
+        listen( s9.listen_sock, 4 );
+        sthread = CreateThread( NULL, 0, s9_server_thread, &s9, 0, NULL );
+
+        ses = WinHttpOpen( L"winetest-s9", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0 );
+        con = WinHttpConnect( ses, L"127.0.0.1", s9.port, 0 );
+        req = WinHttpOpenRequest( con, L"POST", L"/s9", NULL, WINHTTP_NO_REFERER,
+                                  WINHTTP_DEFAULT_ACCEPT_TYPES, 0 );
+        ok( WinHttpSendRequest( req, NULL, 0, body, sizeof(body) - 1, sizeof(body) - 1, 0 ) &&
+            WinHttpReceiveResponse( req, NULL ), "S9 req 1 failed (%lu)\n", GetLastError() );
+        ok( WinHttpQueryHeaders( req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                 NULL, &status, &sz, NULL ) && status == 401,
+            "S9 req 1 expected 401, got %lu\n", status );
+        /* Overwrite caller's old buffer to catch any stale request->optional read. */
+        memset( body, 'X', sizeof(body) - 1 );
+        ret = WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 ) && WinHttpReceiveResponse( req, NULL );
+        /* Windows 11 (26300) leaves the repeat after 307 to the program */
+        ok( ret || broken( GetLastError() == ERROR_WINHTTP_RESEND_REQUEST ), "S9 req 2 failed (%lu)\n", GetLastError() );
+        if (ret)
+        {
+            status = 0; sz = sizeof(status);
+            ok( WinHttpQueryHeaders( req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                     NULL, &status, &sz, NULL ) && status == 200,
+                "S9 req 2 expected 200, got %lu\n", status );
+        }
+
+        WinHttpCloseHandle( req );
+        WinHttpCloseHandle( con );
+        WinHttpCloseHandle( ses );
+        InterlockedExchange( &s9.stop, 1 );
+        WaitForSingleObject( sthread, 5000 );
+        CloseHandle( sthread );
+        closesocket( s9.listen_sock );
+
+        ok( s9.req_count == (ret ? 3 : 2), "S9 expected 3 requests, got %ld\n", s9.req_count );
+        ok( !strcmp( s9.body1, "secret-s9-body" ), "S9 req 1 body mismatch: %s\n", s9.body1 );
+        ok( s9.body2_len == 0, "S9 req 2 unexpectedly sent %d body bytes\n", s9.body2_len );
+        ok( s9.body3_len == 0, "S9 req 3 (redirect repeat) unexpectedly sent %d body bytes\n", s9.body3_len );
+    }
+
+    /* 10. CONNECT answered with 502 -> measured on Windows 11 (26300): SendRequest
+     *     and ReceiveResponse succeed, exposing status 502, with no clear-text leak. */
+    {
+        HINTERNET ses, con, req;
+        DWORD status = 0, sz = sizeof(status), rbytes = 0;
+        WCHAR rawhdrs[512];
+        char raw[1024], body[64];
+        BOOL sret, rret, rdret;
+
+        p1.connect_status = 502;
+        proxy_test_server_reset( &p1 );
+        ses = WinHttpOpen( L"winetest-502", WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, NULL, 0 );
+        con = WinHttpConnect( ses, L"secret502.invalid", 443, 0 );
+        req = WinHttpOpenRequest( con, L"GET", L"/secret-path-502", NULL, WINHTTP_NO_REFERER,
+                                  WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE );
+        SetLastError( 0xdeadbeef );
+        sret = WinHttpSendRequest( req, L"Authorization: Bearer origin-502\r\nCookie: sid=502secret\r\n",
+                                   -1, NULL, 0, 0, 0 );
+        ok( sret, "CONNECT 502 SendRequest failed (%lu)\n", GetLastError() );
+        SetLastError( 0xdeadbeef );
+        rret = WinHttpReceiveResponse( req, NULL );
+        ok( rret, "CONNECT 502 ReceiveResponse failed (%lu)\n", GetLastError() );
+        ok( WinHttpQueryHeaders( req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                 NULL, &status, &sz, NULL ) && status == 502,
+            "expected status 502, got %lu\n", status );
+        sz = sizeof(rawhdrs);
+        rawhdrs[0] = 0;
+        WinHttpQueryHeaders( req, WINHTTP_QUERY_RAW_HEADERS_CRLF, NULL, rawhdrs, &sz, NULL );
+        memset( body, 0, sizeof(body) );
+        SetLastError( 0xdeadbeef );
+        rdret = WinHttpReadData( req, body, sizeof(body) - 1, &rbytes );
+        ok( rdret && !rbytes, "CONNECT 502 body: ret %d, err %lu, %lu bytes\n", rdret, GetLastError(), rbytes );
+        proxy_test_server_get_raw( &p1, raw, sizeof(raw) );
+        ok( !strstr( raw, "/secret-path-502" ) && !strstr( raw, "origin-502" ) && !strstr( raw, "502secret" ),
+            "origin secret leaked in 502 CONNECT: %s\n", raw );
+        WinHttpCloseHandle( req );
+        WinHttpCloseHandle( con );
+        WinHttpCloseHandle( ses );
+        p1.connect_status = 0;
+    }
+
+    /* 10b. CONNECT answered with a redirect and a cookie: an error, and the cookie is not the origin's (Windows 11 (26300)). */
+    {
+        HINTERNET ses, con, req;
+        char raw[1024], body[64];
+        DWORD rbytes = 0;
+        BOOL ret;
+
+        p1.connect_status = 302;
+        proxy_test_server_reset( &p1 );
+        ses = WinHttpOpen( L"winetest-302", WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, NULL, 0 );
+        con = WinHttpConnect( ses, L"secret302.invalid", 443, 0 );
+        req = WinHttpOpenRequest( con, L"GET", L"/", NULL, WINHTTP_NO_REFERER,
+                                  WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE );
+        ret = WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 );
+        ok( ret, "CONNECT 302 SendRequest failed (%lu)\n", GetLastError() );
+        ret = WinHttpReceiveResponse( req, NULL );
+        ok( !ret && GetLastError() == ERROR_WINHTTP_INVALID_SERVER_RESPONSE,
+            "CONNECT 302 ReceiveResponse: ret %d, err %lu\n", ret, GetLastError() );
+        ret = WinHttpReadData( req, body, sizeof(body), &rbytes );
+        ok( !ret && GetLastError() == ERROR_WINHTTP_INCORRECT_HANDLE_STATE,
+            "CONNECT 302 body: ret %d, err %lu, %lu bytes\n", ret, GetLastError(), rbytes );
+        proxy_test_server_get_raw( &p1, raw, sizeof(raw) );
+        ok( p1.hits == 1 && !strstr( raw, "from-the-proxy" ), "the proxy's redirect was followed: %ld hits, %s\n", p1.hits, raw );
+        WinHttpCloseHandle( req );
+        WinHttpCloseHandle( con );
+
+        p1.connect_status = 0;
+        proxy_test_server_reset( &p1 );
+        con = WinHttpConnect( ses, L"secret302.invalid", 80, 0 );
+        req = WinHttpOpenRequest( con, L"GET", L"/cookie", NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0 );
+        ret = WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 ) && WinHttpReceiveResponse( req, NULL );
+        ok( ret, "request after CONNECT 302 failed (%lu)\n", GetLastError() );
+        proxy_test_server_get_raw( &p1, raw, sizeof(raw) );
+        ok( !!strstr( raw, "/cookie" ) && !strstr( raw, "proxycookie" ), "the proxy's cookie was stored: %s\n", raw );
+        WinHttpCloseHandle( req );
+        WinHttpCloseHandle( con );
+        WinHttpCloseHandle( ses );
+    }
+
+    /* 11. Plain HTTP to two destinations over one kept proxy connection. */
+    {
+        HINTERNET ses, con, req;
+        char buf[64];
+        DWORD read;
+
+        p1.keep_alive = TRUE;
+        proxy_test_server_reset( &p1 );
+        ses = WinHttpOpen( L"winetest-ka", WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_str, NULL, 0 );
+        con = WinHttpConnect( ses, L"ka-one.invalid", 80, 0 );
+        req = WinHttpOpenRequest( con, L"GET", L"/ka1", NULL, WINHTTP_NO_REFERER,
+                                  WINHTTP_DEFAULT_ACCEPT_TYPES, 0 );
+        ok( WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 ) && WinHttpReceiveResponse( req, NULL ),
+            "keep-alive proxy req 1 failed\n" );
+        read = 0;
+        WinHttpReadData( req, buf, sizeof(buf), &read );
+        ok( read == 2, "keep-alive req 1 body read=%lu\n", read );
+        WinHttpCloseHandle( req );
+        WinHttpCloseHandle( con );
+        con = WinHttpConnect( ses, L"ka-two.invalid", 80, 0 );
+        req = WinHttpOpenRequest( con, L"GET", L"/ka2", NULL, WINHTTP_NO_REFERER,
+                                  WINHTTP_DEFAULT_ACCEPT_TYPES, 0 );
+        ok( WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 ) && WinHttpReceiveResponse( req, NULL ),
+            "keep-alive proxy req 2 failed\n" );
+        read = 0;
+        WinHttpReadData( req, buf, sizeof(buf), &read );
+        ok( read == 2, "keep-alive req 2 body read=%lu\n", read );
+        WinHttpCloseHandle( req );
+        WinHttpCloseHandle( con );
+        WinHttpCloseHandle( ses );
+        ok( p1.hits == 2, "expected 2 keep-alive proxy hits, got %ld\n", p1.hits );
+        ok( p1.accept_count == 1, "expected 1 reused TCP connection, got %ld accepts\n", p1.accept_count );
+        p1.keep_alive = FALSE;
+    }
+
+    /* 12. Two threads running two different PAC scripts concurrently. */
+    {
+        WCHAR url_a[128], url_b[128], exp_a[64], exp_b[64];
+        struct pac_race_arg ra = {0}, rb = {0};
+        HINTERNET probe_ses = WinHttpOpen( L"winetest-race-probe", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0 );
+        WINHTTP_AUTOPROXY_OPTIONS opts = {0};
+        WINHTTP_PROXY_INFO info = {0};
+        BOOL can_pac;
+
+        p2.pac_proxy_port = p1.port;
+        p2.pac_proxy_port2 = p2.port;
+        swprintf( url_a, ARRAY_SIZE(url_a), L"http://127.0.0.1:%d/pac_thread_a.pac", p2.port );
+        swprintf( url_b, ARRAY_SIZE(url_b), L"http://127.0.0.1:%d/pac_thread_b.pac", p2.port );
+        swprintf( exp_a, ARRAY_SIZE(exp_a), L"127.0.0.1:%d", p1.port );
+        swprintf( exp_b, ARRAY_SIZE(exp_b), L"127.0.0.1:%d", p2.port );
+        opts.dwFlags = WINHTTP_AUTOPROXY_CONFIG_URL;
+        opts.lpszAutoConfigUrl = url_a;
+        can_pac = probe_ses && WinHttpGetProxyForUrl( probe_ses, L"http://race.invalid/p", &opts, &info );
+        if (can_pac)
+        {
+            GlobalFree( info.lpszProxy );
+            GlobalFree( info.lpszProxyBypass );
+        }
+        if (probe_ses) WinHttpCloseHandle( probe_ses );
+
+        if (!can_pac)
+            skip( "jsproxy cannot execute concurrent PAC test here.\n" );
+        else
+        {
+            HANDLE th[2];
+            ra.pac_url = url_a;
+            ra.expected_proxy = exp_a;
+            rb.pac_url = url_b;
+            rb.expected_proxy = exp_b;
+            th[0] = CreateThread( NULL, 0, pac_race_thread, &ra, 0, NULL );
+            th[1] = CreateThread( NULL, 0, pac_race_thread, &rb, 0, NULL );
+            WaitForMultipleObjects( 2, th, TRUE, 15000 );
+            CloseHandle( th[0] );
+            CloseHandle( th[1] );
+            ok( ra.ok_count == 8 && ra.mismatches == 0,
+                "PAC thread A: ok=%ld mismatches=%ld\n", ra.ok_count, ra.mismatches );
+            ok( rb.ok_count == 8 && rb.mismatches == 0,
+                "PAC thread B: ok=%ld mismatches=%ld\n", rb.ok_count, rb.mismatches );
+        }
+    }
+
+    /* 7. AUTOMATIC_PROXY tests that write HKCU\...\DefaultConnectionSettings. */
+    is_wine = !!GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "wine_get_version" );
+    if (!is_wine && !winetest_interactive)
+    {
+        skip( "Skipping AUTOMATIC_PROXY HKCU tests on Windows without WINETEST_INTERACTIVE.\n" );
+        goto done;
+    }
+
+    if (!RegOpenKeyExW( HKEY_CURRENT_USER, ConnectionsW, 0, KEY_READ, &key ))
+    {
+        if (!RegQueryValueExW( key, DefaultConnectionSettingsW, NULL, &saved_type, NULL, &saved_len ) && saved_len)
+        {
+            saved = malloc( saved_len );
+            if (saved && !RegQueryValueExW( key, DefaultConnectionSettingsW, NULL, &saved_type, saved, &saved_len ))
+                had_saved = TRUE;
+        }
+        RegCloseKey( key );
+    }
+
+    /* 7a. Fixed proxy via HKCU. */
+    {
+        char proxyA[64], listA[128], bypassA[64];
+        sprintf( proxyA, "127.0.0.1:%d", p1.port );
+        write_ie_proxy_settings( 2 /* PROXY_TYPE_PROXY */, proxyA, NULL, NULL );
+        proxy_test_server_reset( &p1 );
+        ok( send_simple_req( WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL, NULL,
+                             L"auto.invalid", 8080, L"/auto-fixed", FALSE ), "auto fixed failed\n" );
+        proxy_test_server_get_line( &p1, line, sizeof(line) );
+        ok( !!strstr( line, "GET http://auto.invalid:8080/auto-fixed " ), "got %s\n", line );
+
+        /* 7b. Protocol list via HKCU. */
+        sprintf( listA, "http=127.0.0.1:%d;https=127.0.0.1:%d;socks=127.0.0.1:1", p1.port, p2.port );
+        write_ie_proxy_settings( 2, listA, NULL, NULL );
+        proxy_test_server_reset( &p1 );
+        proxy_test_server_reset( &p2 );
+        ok( send_simple_req( WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL, NULL,
+                             L"autoproto.invalid", 80, L"/auto-http", FALSE ), "auto proto http failed\n" );
+        proxy_test_server_get_line( &p1, line, sizeof(line) );
+        ok( !!strstr( line, "GET http://autoproto.invalid/auto-http " ), "got %s\n", line );
+        send_simple_req( WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL, NULL,
+                         L"autoproto.invalid", 443, L"/auto-https", TRUE );
+        proxy_test_server_get_line( &p2, line, sizeof(line) );
+        ok( !!strstr( line, "CONNECT autoproto.invalid:443 " ), "got %s\n", line );
+
+        /* 7c. Bypass & <local> via HKCU. */
+        sprintf( bypassA, "other.invalid; 127.0.0.1:%d", direct.port );
+        write_ie_proxy_settings( 2, proxyA, bypassA, NULL );
+        proxy_test_server_reset( &p1 );
+        proxy_test_server_reset( &direct );
+        ok( send_simple_req( WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL, NULL,
+                             L"127.0.0.1", direct.port, L"/auto-byp", FALSE ), "auto bypass failed\n" );
+        ok( direct.hits == 1 && p1.hits == 0, "expected direct hit (p1=%ld direct=%ld)\n", p1.hits, direct.hits );
+
+        write_ie_proxy_settings( 2, proxyA, "<local>", NULL );
+        proxy_test_server_reset( &p1 );
+        proxy_test_server_reset( &direct );
+        ok( send_simple_req( WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL, NULL,
+                             L"localhost", direct.port, L"/auto-local", FALSE ), "auto <local> failed\n" );
+        ok( direct.hits == 1 && p1.hits == 0, "expected direct hit for <local>\n" );
+
+        /* 7d. PAC script served by p2 (skip if jsproxy cannot run it). */
+        sprintf( pac_urlA, "http://127.0.0.1:%d/auto_routing.pac", p2.port );
+        swprintf( pac_urlW, ARRAY_SIZE(pac_urlW), L"http://127.0.0.1:%d/auto_routing.pac", p2.port );
+        {
+            HINTERNET probe_ses = WinHttpOpen( L"winetest-probe", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0 );
+            WINHTTP_AUTOPROXY_OPTIONS opts = {0};
+            WINHTTP_PROXY_INFO info = {0};
+            BOOL can_pac;
+
+            opts.dwFlags = WINHTTP_AUTOPROXY_CONFIG_URL;
+            opts.lpszAutoConfigUrl = pac_urlW;
+            can_pac = probe_ses && WinHttpGetProxyForUrl( probe_ses, L"http://pac.invalid/probe", &opts, &info );
+            if (can_pac)
+            {
+                GlobalFree( info.lpszProxy );
+                GlobalFree( info.lpszProxyBypass );
+            }
+            if (probe_ses) WinHttpCloseHandle( probe_ses );
+
+            if (!can_pac)
+            {
+                skip( "jsproxy cannot execute PAC script here, skipping AUTOMATIC_PROXY PAC test.\n" );
+            }
+            else
+            {
+                HINTERNET ses, con, req;
+                p2.pac_hits = 0;
+                write_ie_proxy_settings( 4 /* PROXY_USE_PAC_SCRIPT */, NULL, NULL, pac_urlA );
+                proxy_test_server_reset( &p1 );
+                ses = WinHttpOpen( L"winetest-pac", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL, NULL, 0 );
+                ok( ses != NULL, "WinHttpOpen AUTOMATIC_PROXY failed\n" );
+                con = WinHttpConnect( ses, L"pac.invalid", 80, 0 );
+                req = WinHttpOpenRequest( con, L"GET", L"/one", NULL, WINHTTP_NO_REFERER,
+                                          WINHTTP_DEFAULT_ACCEPT_TYPES, 0 );
+                ok( WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 ) && WinHttpReceiveResponse( req, NULL ),
+                    "PAC req 1 failed\n" );
+                WinHttpCloseHandle( req );
+                req = WinHttpOpenRequest( con, L"GET", L"/two", NULL, WINHTTP_NO_REFERER,
+                                          WINHTTP_DEFAULT_ACCEPT_TYPES, 0 );
+                ok( WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 ) && WinHttpReceiveResponse( req, NULL ),
+                    "PAC req 2 failed\n" );
+                WinHttpCloseHandle( req );
+                WinHttpCloseHandle( con );
+                WinHttpCloseHandle( ses );
+                ok( p1.hits == 2, "expected 2 proxied PAC requests, got %ld\n", p1.hits );
+                ok( p2.pac_hits == 0, "expected global cache reuse, got %ld fetches\n", p2.pac_hits );
+            }
+        }
+
+        /* 7e. Failing PAC script -> failure cached across sessions (S2/S3), non-loopback host (C5). */
+        {
+            HINTERNET ses, con, req;
+            sprintf( pac_urlA, "http://127.0.0.1:%d/missing_routing.pac", p2.port );
+            p2.missing_pac_hits = 0;
+            write_ie_proxy_settings( 4, NULL, NULL, pac_urlA );
+            ses = WinHttpOpen( L"winetest-pac-fail", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL, NULL, 0 );
+            con = WinHttpConnect( ses, L"pacfail.invalid", 80, 0 );
+            req = WinHttpOpenRequest( con, L"GET", L"/pac-fail-1", NULL, WINHTTP_NO_REFERER,
+                                      WINHTTP_DEFAULT_ACCEPT_TYPES, 0 );
+            WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 );
+            WinHttpCloseHandle( req );
+            req = WinHttpOpenRequest( con, L"GET", L"/pac-fail-2", NULL, WINHTTP_NO_REFERER,
+                                      WINHTTP_DEFAULT_ACCEPT_TYPES, 0 );
+            WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 );
+            WinHttpCloseHandle( req );
+            WinHttpCloseHandle( con );
+            WinHttpCloseHandle( ses );
+            ok( p2.missing_pac_hits == 1, "expected 1 missing PAC fetch, got %ld\n", p2.missing_pac_hits );
+        }
+
+        /* 7e2. C5: HTTPS URL passed to PAC script must NOT contain path or query. */
+        {
+            HINTERNET probe_ses = WinHttpOpen( L"winetest-priv-probe", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0 );
+            WINHTTP_AUTOPROXY_OPTIONS opts = {0};
+            WINHTTP_PROXY_INFO info = {0};
+            BOOL can_pac;
+
+            p2.dead_port = get_dead_port();
+            p2.pac_proxy_port = p1.port;
+            swprintf( pac_urlW, ARRAY_SIZE(pac_urlW), L"http://127.0.0.1:%d/privacy.pac", p2.port );
+            opts.dwFlags = WINHTTP_AUTOPROXY_CONFIG_URL;
+            opts.lpszAutoConfigUrl = pac_urlW;
+            can_pac = probe_ses && WinHttpGetProxyForUrl( probe_ses, L"https://priv.invalid/", &opts, &info );
+            if (can_pac) { GlobalFree( info.lpszProxy ); GlobalFree( info.lpszProxyBypass ); }
+            if (probe_ses) WinHttpCloseHandle( probe_ses );
+
+            if (!can_pac)
+                skip( "jsproxy cannot execute privacy PAC test here.\n" );
+            else
+            {
+                HINTERNET ses, con, req;
+                sprintf( pac_urlA, "http://127.0.0.1:%d/privacy.pac", p2.port );
+                write_ie_proxy_settings( 4, NULL, NULL, pac_urlA );
+                proxy_test_server_reset( &p1 );
+                ses = WinHttpOpen( L"winetest-priv", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL, NULL, 0 );
+                con = WinHttpConnect( ses, L"priv.invalid", 443, 0 );
+                req = WinHttpOpenRequest( con, L"GET", L"/secret/path?tok=123", NULL, WINHTTP_NO_REFERER,
+                                          WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE );
+                WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 );
+                WinHttpCloseHandle( req );
+                WinHttpCloseHandle( con );
+                WinHttpCloseHandle( ses );
+                ok( p1.connect_hits == 1, "C5: PAC saw path/query in HTTPS url (connect_hits=%ld)\n", p1.connect_hits );
+            }
+        }
+
+        /* 7f. No stored IE settings -> fast fallback to DEFAULT_PROXY (direct if unset). */
+        delete_ie_proxy_settings();
+        proxy_test_server_reset( &direct );
+        if (!proxy_active())
+        {
+            ULONGLONG t0 = GetTickCount64();
+            ok( send_simple_req( WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL, NULL,
+                                 L"127.0.0.1", direct.port, L"/no-settings", FALSE ), "no settings failed\n" );
+            ok( GetTickCount64() - t0 < 2000, "no settings waited too long for WPAD\n" );
+            ok( direct.hits == 1, "expected direct hit with no settings\n" );
+        }
+        else
+            skip( "default proxy active, skipping direct check for no-settings case\n" );
+
+        /* 7g. PAC failover: SOCKS skipped, dead first entry -> live second entry;
+         *     dead first entry -> DIRECT; dead with no DIRECT -> fails. */
+        {
+            int dead_port = get_dead_port();
+            HINTERNET probe_ses = WinHttpOpen( L"winetest-probe2", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0 );
+            WINHTTP_AUTOPROXY_OPTIONS opts = {0};
+            WINHTTP_PROXY_INFO info = {0};
+            BOOL can_pac;
+
+            p2.dead_port = dead_port;
+            p2.pac_proxy_port = p1.port;
+            p2.pac_proxy_port2 = p2.port;
+            swprintf( pac_urlW, ARRAY_SIZE(pac_urlW), L"http://127.0.0.1:%d/failover_live.pac", p2.port );
+            opts.dwFlags = WINHTTP_AUTOPROXY_CONFIG_URL;
+            opts.lpszAutoConfigUrl = pac_urlW;
+            can_pac = probe_ses && WinHttpGetProxyForUrl( probe_ses, L"http://fo.invalid/probe", &opts, &info );
+            if (can_pac)
+            {
+                GlobalFree( info.lpszProxy );
+                GlobalFree( info.lpszProxyBypass );
+            }
+            if (probe_ses) WinHttpCloseHandle( probe_ses );
+
+            if (!can_pac)
+                skip( "jsproxy cannot execute failover PAC scripts here.\n" );
+            else
+            {
+                HINTERNET ses, con, req;
+                sprintf( pac_urlA, "http://127.0.0.1:%d/failover_live.pac", p2.port );
+                write_ie_proxy_settings( 4, NULL, NULL, pac_urlA );
+                proxy_test_server_reset( &p1 );
+                ses = WinHttpOpen( L"winetest-fo", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL, NULL, 0 );
+                con = WinHttpConnect( ses, L"fo.invalid", 80, 0 );
+                req = WinHttpOpenRequest( con, L"GET", L"/fo1", NULL, WINHTTP_NO_REFERER,
+                                          WINHTTP_DEFAULT_ACCEPT_TYPES, 0 );
+                ok( WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 ) && WinHttpReceiveResponse( req, NULL ),
+                    "failover live req 1 failed\n" );
+                WinHttpCloseHandle( req );
+                req = WinHttpOpenRequest( con, L"GET", L"/fo2", NULL, WINHTTP_NO_REFERER,
+                                          WINHTTP_DEFAULT_ACCEPT_TYPES, 0 );
+                ok( WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 ) && WinHttpReceiveResponse( req, NULL ),
+                    "failover live req 2 failed\n" );
+                WinHttpCloseHandle( req );
+                WinHttpCloseHandle( con );
+                WinHttpCloseHandle( ses );
+                ok( p1.hits == 2, "expected 2 hits on live fallback proxy, got %ld\n", p1.hits );
+
+                sprintf( pac_urlA, "http://127.0.0.1:%d/failover_direct.pac", p2.port );
+                write_ie_proxy_settings( 4, NULL, NULL, pac_urlA );
+                proxy_test_server_reset( &direct );
+                /* a loopback destination never asks the script: the error tells which way a name that does not exist went */
+                ses = WinHttpOpen( L"winetest-fo", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL, NULL, 0 );
+                con = WinHttpConnect( ses, L"fo-direct.invalid", 80, 0 );
+                req = WinHttpOpenRequest( con, L"GET", L"/", NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0 );
+                SetLastError( 0xdeadbeef );
+                ok( !WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 ) && GetLastError() == ERROR_WINHTTP_NAME_NOT_RESOLVED,
+                    "dead proxy, then DIRECT: got %lu\n", GetLastError() );
+                WinHttpCloseHandle( req );
+                WinHttpCloseHandle( con );
+                WinHttpCloseHandle( ses );
+
+                sprintf( pac_urlA, "http://127.0.0.1:%d/failover_nodirect.pac", p2.port );
+                write_ie_proxy_settings( 4, NULL, NULL, pac_urlA );
+                proxy_test_server_reset( &direct );
+                ses = WinHttpOpen( L"winetest-fo", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL, NULL, 0 );
+                con = WinHttpConnect( ses, L"fo-nodirect.invalid", 80, 0 );
+                req = WinHttpOpenRequest( con, L"GET", L"/", NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0 );
+                SetLastError( 0xdeadbeef );
+                ok( !WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 ) && GetLastError() == ERROR_WINHTTP_CANNOT_CONNECT,
+                    "dead proxy without DIRECT: got %lu\n", GetLastError() );
+                WinHttpCloseHandle( req );
+                WinHttpCloseHandle( con );
+                WinHttpCloseHandle( ses );
+                /* and one on this machine is reached without the script's dead proxy */
+                ok( send_simple_req( WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL, NULL,
+                                     L"127.0.0.1", direct.port, L"/pac-loopback", FALSE ) && direct.hits == 1,
+                    "a loopback destination went to the script's proxy (%ld hits)\n", direct.hits );
+            }
+        }
+    }
+
+    if (had_saved)
+    {
+        if (!RegCreateKeyExW( HKEY_CURRENT_USER, ConnectionsW, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL ))
+        {
+            RegSetValueExW( key, DefaultConnectionSettingsW, 0, saved_type, saved, saved_len );
+            RegCloseKey( key );
+        }
+    }
+    else
+        delete_ie_proxy_settings();
+    free( saved );
+
+done:
+    proxy_test_server_stop( &p1, t1 );
+    proxy_test_server_stop( &p2, t2 );
+    proxy_test_server_stop( &direct, td );
+}
+
 START_TEST (winhttp)
 {
     struct server_info si;
@@ -6717,6 +8438,7 @@ START_TEST (winhttp)
     test_basic_request(si.port, NULL, L"/basic");
     test_basic_request(si.port, L"PUT", L"/test");
     test_chunked_request(si.port);
+    test_chunked_eof(si.port);
     test_gzip_large_and_keepalive(si.port);
     test_no_headers(si.port);
     test_no_content(si.port);
@@ -6734,6 +8456,7 @@ START_TEST (winhttp)
     test_redirect(si.port, L"/redirect-temp", L"temporary");
     test_redirect(si.port, L"/redirect-perm", L"permanent");
     test_WinHttpGetProxyForUrl(si.port);
+    test_proxy_routing();
     test_connection_cache(si.port);
 
     /* send the basic request again to shutdown the server thread */

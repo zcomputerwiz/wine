@@ -1,0 +1,73 @@
+/*
+ * Runtime Classes for windows.web.http.dll
+ *
+ * Copyright 2026 WineExplorer contributors
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+ */
+
+#pragma makedep register
+#pragma winrt ns_prefix
+
+import "inspectable.idl";
+import "asyncinfo.idl";
+import "eventtoken.idl";
+import "windowscontracts.idl";
+import "windows.foundation.idl";
+import "windows.globalization.idl";
+import "windows.networking.idl";
+import "windows.networking.sockets.idl";
+import "windows.security.credentials.idl";
+import "windows.security.cryptography.certificates.idl";
+import "windows.storage.streams.idl";
+import "windows.system.idl";
+import "windows.web.http.idl";
+
+namespace Windows.Web.Http {
+    runtimeclass HttpBufferContent;
+    runtimeclass HttpClient;
+    runtimeclass HttpCookie;
+    runtimeclass HttpFormUrlEncodedContent;
+    runtimeclass HttpMethod;
+    runtimeclass HttpRequestMessage;
+    runtimeclass HttpResponseMessage;
+    runtimeclass HttpStreamContent;
+    runtimeclass HttpStringContent;
+}
+
+namespace Windows.Web.Http.Headers {
+    runtimeclass HttpChallengeHeaderValue;
+    runtimeclass HttpConnectionOptionHeaderValue;
+    runtimeclass HttpContentCodingHeaderValue;
+    runtimeclass HttpContentCodingWithQualityHeaderValue;
+    runtimeclass HttpContentDispositionHeaderValue;
+    runtimeclass HttpContentHeaderCollection;
+    runtimeclass HttpContentRangeHeaderValue;
+    runtimeclass HttpCookiePairHeaderValue;
+    runtimeclass HttpCredentialsHeaderValue;
+    runtimeclass HttpDateOrDeltaHeaderValue;
+    runtimeclass HttpExpectationHeaderValue;
+    runtimeclass HttpLanguageRangeWithQualityHeaderValue;
+    runtimeclass HttpMediaTypeHeaderValue;
+    runtimeclass HttpMediaTypeWithQualityHeaderValue;
+    runtimeclass HttpNameValueHeaderValue;
+    runtimeclass HttpProductHeaderValue;
+    runtimeclass HttpProductInfoHeaderValue;
+    runtimeclass HttpTransferCodingHeaderValue;
+}
+
+namespace Windows.Web.Http.Filters {
+    runtimeclass HttpBaseProtocolFilter;
+}
