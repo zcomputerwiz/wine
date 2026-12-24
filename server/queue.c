@@ -2774,6 +2774,40 @@ static int check_hw_message_filter( user_handle_t win, unsigned int msg_code,
 }
 
 /* find a hardware message for the given queue */
+/* remove a hardware message that no thread of this input will get */
+static void drop_hardware_message( struct thread_input *input, struct message *msg )
+{
+    update_thread_input_key_state( input, msg->msg, msg->wparam );
+    list_remove( &msg->entry );
+    free_message( msg );
+}
+
+/* An internal message is gone as soon as it was handed over, and its thread does not have to ask again. If the next message
+ * is for another thread with the same input, which was told to wait, that one is woken here. */
+static void wake_next_hardware_thread( struct thread *thread )
+{
+    struct thread_input *input = thread->queue->input;
+    struct thread *win_thread;
+    unsigned int msg_code;
+    struct list *ptr;
+
+    while ((ptr = list_head( &input->msg_list )))
+    {
+        struct message *msg = LIST_ENTRY( ptr, struct message, entry );
+        user_handle_t win = find_hardware_message_window( input->desktop, input, msg, &msg_code, &win_thread );
+
+        if (win && win_thread && win_thread->queue->input == input)
+        {
+            /* the thread itself still has its bits */
+            if (win_thread != thread) set_queue_bits( win_thread->queue, get_hardware_msg_bit( msg->msg ));
+            release_object( win_thread );
+            return;
+        }
+        if (win_thread) release_object( win_thread );
+        drop_hardware_message( input, msg );
+    }
+}
+
 static int get_hardware_message( struct thread *thread, unsigned int hw_id, user_handle_t filter_win,
                                  unsigned int first, unsigned int last, unsigned int flags,
                                  struct get_message_reply *reply )
@@ -2824,9 +2858,7 @@ static int get_hardware_message( struct thread *thread, unsigned int hw_id, user
         if (!win || !win_thread)
         {
             /* no window at all, remove it */
-            update_thread_input_key_state( input, msg->msg, msg->wparam );
-            list_remove( &msg->entry );
-            free_message( msg );
+            drop_hardware_message( input, msg );
             continue;
         }
         if (win_thread != thread)
@@ -2840,9 +2872,7 @@ static int get_hardware_message( struct thread *thread, unsigned int hw_id, user
             else
             {
                 /* for another thread input, drop it */
-                update_thread_input_key_state( input, msg->msg, msg->wparam );
-                list_remove( &msg->entry );
-                free_message( msg );
+                drop_hardware_message( input, msg );
             }
             release_object( win_thread );
             continue;
@@ -2880,7 +2910,11 @@ static int get_hardware_message( struct thread *thread, unsigned int hw_id, user
 
         if (msg_bit == QS_HARDWARE) flags |= PM_REMOVE; /* always remove internal hardware messages right away */
         else if (!(msg_bit & (QS_RAWINPUT | QS_POINTER))) flags &= ~PM_REMOVE; /* wait for accept_hardware_message request */
-        if (flags & PM_REMOVE) release_hardware_message( current->queue, data->hw_id );
+        if (flags & PM_REMOVE)
+        {
+            release_hardware_message( current->queue, data->hw_id );
+            wake_next_hardware_thread( current );
+        }
         return 1;
     }
     /* nothing found, clear the hardware queue bits */
