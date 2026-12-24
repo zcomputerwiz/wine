@@ -26,7 +26,7 @@ WINE_DEFAULT_DEBUG_CHANNEL( bluetooth );
 struct adv_watcher
 {
     IBluetoothLEAdvertisementWatcher IBluetoothLEAdvertisementWatcher_iface;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;
 };
 
 static inline struct adv_watcher *impl_from_IBluetoothLEAdvertisementWatcher( IBluetoothLEAdvertisementWatcher *iface )
@@ -49,6 +49,13 @@ static HRESULT WINAPI adv_watcher_QueryInterface( IBluetoothLEAdvertisementWatch
         return S_OK;
     }
 
+    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+    {
+        *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
+        IWeakReferenceSource_AddRef( *out );
+        return S_OK;
+    }
+
     *out = NULL;
     FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
     return E_NOINTERFACE;
@@ -58,14 +65,15 @@ static ULONG WINAPI adv_watcher_AddRef( IBluetoothLEAdvertisementWatcher *iface 
 {
     struct adv_watcher *impl = impl_from_IBluetoothLEAdvertisementWatcher( iface );
     TRACE( "(%p)\n", iface );
-    return InterlockedIncrement( &impl->ref );
+    return weak_reference_strong_add_ref( &impl->weak_reference_source );
 }
 
 static ULONG WINAPI adv_watcher_Release( IBluetoothLEAdvertisementWatcher *iface )
 {
     struct adv_watcher *impl = impl_from_IBluetoothLEAdvertisementWatcher( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_reference_source );
     TRACE( "(%p)\n", iface );
+    if (!ref) free( impl );
     return ref;
 }
 
@@ -231,10 +239,16 @@ static const IBluetoothLEAdvertisementWatcherVtbl adv_watcher_vtbl =
 static HRESULT adv_watcher_create( IBluetoothLEAdvertisementWatcher **watcher )
 {
     struct adv_watcher *impl;
+    HRESULT hr;
 
     if (!(impl = calloc( 1, sizeof( *impl ) ))) return E_OUTOFMEMORY;
     impl->IBluetoothLEAdvertisementWatcher_iface.lpVtbl = &adv_watcher_vtbl;
-    impl->ref = 1;
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source,
+                                                (IUnknown *)&impl->IBluetoothLEAdvertisementWatcher_iface )))
+    {
+        free( impl );
+        return hr;
+    }
     *watcher = &impl->IBluetoothLEAdvertisementWatcher_iface;
     return S_OK;
 }
