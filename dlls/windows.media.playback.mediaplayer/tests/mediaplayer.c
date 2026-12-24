@@ -293,9 +293,9 @@ static void test_MediaPlaybackList(void)
     IObservableVector_MediaPlaybackItem *observable, *observable2;
     IMediaPlaybackItem *items[5], *item, *array[5];
     IVectorView_MediaPlaybackItem *view, *shuffled;
-    IIterable_MediaPlaybackItem *iterable;
+    IIterable_MediaPlaybackItem *iterable, *other_iterable;
+    IVector_MediaPlaybackItem *vector, *other_vector;
     IIterator_MediaPlaybackItem *iterator;
-    IVector_MediaPlaybackItem *vector;
     IPropertyValueStatics *values;
     IReference_TimeSpan *time_ref;
     IReference_UINT32 *uint_ref;
@@ -303,8 +303,8 @@ static void test_MediaPlaybackList(void)
     IMediaPlaybackList3 *list3;
     IActivationFactory *factory;
     EventRegistrationToken token;
+    IMediaPlaybackList *list, *other;
     IInspectable *inspectable;
-    IMediaPlaybackList *list;
     TimeSpan span = {0};
     UINT32 i, j, value;
     BOOLEAN found;
@@ -321,7 +321,6 @@ static void test_MediaPlaybackList(void)
     }
     hr = IActivationFactory_ActivateInstance( factory, &inspectable );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
-    IActivationFactory_Release( factory );
     hr = IInspectable_QueryInterface( inspectable, &IID_IMediaPlaybackList, (void **)&list );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     IInspectable_Release( inspectable );
@@ -460,6 +459,9 @@ static void test_MediaPlaybackList(void)
     check_items( vector, items, "0123" );
     hr = IVector_MediaPlaybackItem_SetAt( vector, 9, items[4] );
     ok( hr == E_BOUNDS, "got hr %#lx.\n", hr );
+    hr = IVector_MediaPlaybackItem_SetAt( vector, 1, items[2] );
+    ok( hr == MF_E_INVALIDREQUEST, "got hr %#lx.\n", hr );
+    check_change( 0, 0, 0 );
     hr = IVector_MediaPlaybackItem_SetAt( vector, 1, items[1] );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     check_change( 1, CollectionChange_ItemChanged, 1 );
@@ -533,7 +535,7 @@ static void test_MediaPlaybackList(void)
         }
         IVectorView_MediaPlaybackItem_Release( shuffled );
     }
-    /* the items in their own order are a valid one, a part of them is not */
+    /* the items in their own order are a valid one */
     hr = IMediaPlaybackList2_SetShuffledItems( list2, iterable );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     hr = IMediaPlaybackList2_get_ShuffledItems( list2, &shuffled );
@@ -546,10 +548,68 @@ static void test_MediaPlaybackList(void)
     }
     IVectorView_MediaPlaybackItem_Release( shuffled );
 
-    /* all at once */
+    /* an order turns shuffling on, and the first one is that of the order then; it comes from the items of a second list */
+    hr = IMediaPlaybackList_put_ShuffleEnabled( list, FALSE );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IActivationFactory_ActivateInstance( factory, &inspectable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInspectable_QueryInterface( inspectable, &IID_IMediaPlaybackList, (void **)&other );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IInspectable_Release( inspectable );
+    hr = IMediaPlaybackList_get_Items( other, &observable2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IObservableVector_MediaPlaybackItem_QueryInterface( observable2, &IID_IVector_MediaPlaybackItem, (void **)&other_vector );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IObservableVector_MediaPlaybackItem_QueryInterface( observable2, &IID_IIterable_MediaPlaybackItem, (void **)&other_iterable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IObservableVector_MediaPlaybackItem_Release( observable2 );
+    for (i = 0; i < 4; i++)
+    {
+        hr = IVector_MediaPlaybackItem_Append( other_vector, items["2031"[i] - '0'] );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+    }
+    hr = IMediaPlaybackList2_SetShuffledItems( list2, other_iterable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackList_get_ShuffleEnabled( list, &flag );
+    ok( hr == S_OK && flag, "got hr %#lx, %d.\n", hr, flag );
+    hr = IMediaPlaybackList2_get_StartingItem( list2, &item );
+    ok( hr == S_OK && item == items[2], "got hr %#lx, %p.\n", hr, item );
+    IMediaPlaybackItem_Release( item );
+    /* an item put in the place of another one has its place in the order too */
+    hr = IVector_MediaPlaybackItem_SetAt( vector, 2, items[4] );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackList2_get_StartingItem( list2, &item );
+    ok( hr == S_OK && item == items[4], "got hr %#lx, %p.\n", hr, item );
+    IMediaPlaybackItem_Release( item );
+    hr = IMediaPlaybackList_put_ShuffleEnabled( list, FALSE );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackList2_get_StartingItem( list2, &item );
+    ok( hr == S_OK && item == items[0], "got hr %#lx, %p.\n", hr, item );
+    IMediaPlaybackItem_Release( item );
+
+    /* all at once: an item that is there twice is taken once, the chosen one stays chosen while it is in the list */
+    hr = IMediaPlaybackList2_put_StartingItem( list2, items[1] );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    changed_handler.count = 0;
+    array[0] = array[3] = items[3];
+    array[1] = array[2] = items[1];
+    hr = IVector_MediaPlaybackItem_ReplaceAll( vector, 4, array );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_change( 1, CollectionChange_Reset, 0 );
+    check_items( vector, items, "31" );
+    hr = IMediaPlaybackList2_get_StartingItem( list2, &item );
+    ok( hr == S_OK && item == items[1], "got hr %#lx, %p.\n", hr, item );
+    IMediaPlaybackItem_Release( item );
+    array[0] = items[4];
+    array[1] = items[2];
+    hr = IVector_MediaPlaybackItem_ReplaceAll( vector, 2, array );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_change( 1, CollectionChange_Reset, 0 );
+    hr = IMediaPlaybackList2_get_StartingItem( list2, &item );
+    ok( hr == S_OK && item == items[4], "got hr %#lx, %p.\n", hr, item );
+    IMediaPlaybackItem_Release( item );
     array[0] = items[4];
     array[1] = items[1];
-    changed_handler.count = 0;
     hr = IVector_MediaPlaybackItem_ReplaceAll( vector, 2, array );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     check_change( 1, CollectionChange_Reset, 0 );
@@ -562,12 +622,24 @@ static void test_MediaPlaybackList(void)
     check_change( 0, 0, 0 );
     hr = IVector_MediaPlaybackItem_RemoveAtEnd( vector );
     ok( hr == E_BOUNDS, "got hr %#lx.\n", hr );
+    hr = IVector_MediaPlaybackItem_ReplaceAll( vector, 0, array );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_change( 1, CollectionChange_Reset, 0 );
 
     hr = IObservableVector_MediaPlaybackItem_remove_VectorChanged( observable, token );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     hr = IVector_MediaPlaybackItem_Append( vector, items[0] );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     check_change( 0, 0, 0 );
+
+    /* an order with other items. The last thing asked of this one: Windows' shuffled order cannot be read after it */
+    hr = IMediaPlaybackList2_SetShuffledItems( list2, other_iterable );
+    ok( hr == MF_E_INVALIDREQUEST, "got hr %#lx.\n", hr );
+    IIterable_MediaPlaybackItem_Release( other_iterable );
+    IVector_MediaPlaybackItem_Release( other_vector );
+    ref = IMediaPlaybackList_Release( other );
+    ok( !ref, "got ref %ld.\n", ref );
+    IActivationFactory_Release( factory );
 
     IIterable_MediaPlaybackItem_Release( iterable );
     IVector_MediaPlaybackItem_Release( vector );

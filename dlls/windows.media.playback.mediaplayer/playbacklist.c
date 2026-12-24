@@ -45,7 +45,7 @@ struct playback_items
     CRITICAL_SECTION cs;
     IMediaPlaybackItem **items;     /* with a reference each */
     IMediaPlaybackItem **shuffled;  /* the same ones */
-    IMediaPlaybackItem *starting;   /* one of them, or NULL for the first */
+    IMediaPlaybackItem *starting;   /* one of them, or NULL for the first in the order that is played */
     UINT32 count, capacity;
     UINT32 changes;                 /* views and iterators of an earlier state are invalid */
 
@@ -800,18 +800,32 @@ static HRESULT WINAPI vector_RemoveAtEnd( IVector_MediaPlaybackItem *iface )
     return S_OK;
 }
 
+/* gives the items back and frees their array; not in the critical section, since the last reference runs code of the program */
+static void release_items( IMediaPlaybackItem **items, UINT32 count )
+{
+    while (count) IMediaPlaybackItem_Release( items[--count] );
+    free( items );
+}
+
 static HRESULT WINAPI vector_Clear( IVector_MediaPlaybackItem *iface )
 {
     struct playback_items *impl = items_from_IVector( iface );
-    BOOL changed;
+    IMediaPlaybackItem **items, **shuffled;
+    UINT32 count;
 
     TRACE( "iface %p.\n", iface );
 
     EnterCriticalSection( &impl->cs );
-    changed = !!impl->count;
-    while (impl->count) IMediaPlaybackItem_Release( remove_item( impl, impl->count - 1 ) );
+    items = impl->items;
+    shuffled = impl->shuffled;
+    if ((count = impl->count)) impl->changes++;
+    impl->items = impl->shuffled = NULL;
+    impl->count = impl->capacity = 0;
+    impl->starting = NULL;
     LeaveCriticalSection( &impl->cs );
-    if (changed) items_changed( impl, CollectionChange_Reset, 0 );
+    release_items( items, count );
+    free( shuffled );
+    if (count) items_changed( impl, CollectionChange_Reset, 0 );
     return S_OK;
 }
 
@@ -836,27 +850,52 @@ static HRESULT WINAPI vector_GetMany( IVector_MediaPlaybackItem *iface, UINT32 s
     return hr;
 }
 
+/* an item that is given twice is taken once; the chosen starting item stays chosen if it is among the new ones */
 static HRESULT WINAPI vector_ReplaceAll( IVector_MediaPlaybackItem *iface, UINT32 count, IMediaPlaybackItem **items )
 {
     struct playback_items *impl = items_from_IVector( iface );
-    HRESULT hr = S_OK;
-    UINT32 i;
+    IMediaPlaybackItem **new_items, **new_shuffled, **old_items, **old_shuffled;
+    UINT32 i, new_count = 0, old_count, capacity = max( 16, count );
 
     TRACE( "iface %p, count %u, items %p.\n", iface, count, items );
 
+    for (i = 0; i < count; i++) if (!items[i]) return E_INVALIDARG;
+    new_items = malloc( capacity * sizeof(*new_items) );
+    new_shuffled = malloc( capacity * sizeof(*new_shuffled) );
+    if (!new_items || !new_shuffled)
+    {
+        free( new_items );
+        free( new_shuffled );
+        return E_OUTOFMEMORY;
+    }
     for (i = 0; i < count; i++)
     {
-        if (!items[i]) return E_INVALIDARG;
-        if (find_item( items, i, items[i] ) < i) return MF_E_INVALIDREQUEST;
+        unsigned int random = 0;
+
+        if (find_item( new_items, new_count, items[i] ) < new_count) continue;
+        IMediaPlaybackItem_AddRef( (new_items[new_count] = items[i]) );
+        rand_s( &random );
+        random %= new_count + 1;
+        memmove( new_shuffled + random + 1, new_shuffled + random, (new_count - random) * sizeof(*new_shuffled) );
+        new_shuffled[random] = items[i];
+        new_count++;
     }
+
     EnterCriticalSection( &impl->cs );
-    for (i = 0; i < count; i++) IMediaPlaybackItem_AddRef( items[i] );
-    while (impl->count) IMediaPlaybackItem_Release( remove_item( impl, impl->count - 1 ) );
-    for (i = 0; i < count && SUCCEEDED(hr); i++) hr = insert_item( impl, i, items[i] );
+    old_items = impl->items;
+    old_shuffled = impl->shuffled;
+    old_count = impl->count;
+    impl->items = new_items;
+    impl->shuffled = new_shuffled;
+    impl->count = new_count;
+    impl->capacity = capacity;
+    if (find_item( new_items, new_count, impl->starting ) == new_count) impl->starting = NULL;
+    impl->changes++;
     LeaveCriticalSection( &impl->cs );
-    for (i = 0; i < count; i++) IMediaPlaybackItem_Release( items[i] );
+    release_items( old_items, old_count );
+    free( old_shuffled );
     items_changed( impl, CollectionChange_Reset, 0 );
-    return hr;
+    return S_OK;
 }
 
 static const IVector_MediaPlaybackItemVtbl vector_vtbl =
@@ -1205,12 +1244,13 @@ static HRESULT WINAPI list2_put_MaxPrefetchTime( IMediaPlaybackList2 *iface, IRe
 
 static HRESULT WINAPI list2_get_StartingItem( IMediaPlaybackList2 *iface, IMediaPlaybackItem **value )
 {
-    struct playback_items *items = impl_from_IMediaPlaybackList2( iface )->items;
+    struct playback_list *impl = impl_from_IMediaPlaybackList2( iface );
+    struct playback_items *items = impl->items;
 
     TRACE( "iface %p, value %p.\n", iface, value );
 
     EnterCriticalSection( &items->cs );
-    *value = items->starting ? items->starting : items->count ? items->items[0] : NULL;
+    *value = items->starting ? items->starting : !items->count ? NULL : impl->shuffle ? items->shuffled[0] : items->items[0];
     if (*value) IMediaPlaybackItem_AddRef( *value );
     LeaveCriticalSection( &items->cs );
     return S_OK;
@@ -1244,10 +1284,11 @@ static HRESULT WINAPI list2_get_ShuffledItems( IMediaPlaybackList2 *iface, IVect
     return hr;
 }
 
-/* exactly the items of the list, in another order */
+/* exactly the items of the list, in another order; turns shuffling on */
 static HRESULT WINAPI list2_SetShuffledItems( IMediaPlaybackList2 *iface, IIterable_MediaPlaybackItem *value )
 {
-    struct playback_items *items = impl_from_IMediaPlaybackList2( iface )->items;
+    struct playback_list *impl = impl_from_IMediaPlaybackList2( iface );
+    struct playback_items *items = impl->items;
     IMediaPlaybackItem **order = NULL, *item;
     IIterator_MediaPlaybackItem *iterator;
     UINT32 count = 0, wanted = items->count;
@@ -1278,7 +1319,11 @@ static HRESULT WINAPI list2_SetShuffledItems( IMediaPlaybackList2 *iface, IItera
         EnterCriticalSection( &items->cs );
         for (i = 0; i < count && find_item( items->items, items->count, order[i] ) < items->count; i++) ;
         if (i < count || count != items->count) hr = MF_E_INVALIDREQUEST;
-        else if (count) memcpy( items->shuffled, order, count * sizeof(*order) );
+        else
+        {
+            if (count) memcpy( items->shuffled, order, count * sizeof(*order) );
+            impl->shuffle = TRUE;
+        }
         LeaveCriticalSection( &items->cs );
     }
     free( order );
