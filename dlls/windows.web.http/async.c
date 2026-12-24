@@ -653,9 +653,8 @@ static void CALLBACK async_work_callback( TP_CALLBACK_INSTANCE *instance, void *
     else if (impl->work_cb) hr = impl->work_cb( impl, impl->ctx, &result_obj, &result_str, &result_u64 );
 
     EnterCriticalSection( &impl->cs );
-    if (impl->canceled || hr == HRESULT_FROM_WIN32( ERROR_CANCELLED ))
+    if (impl->canceled)
     {
-        impl->canceled = TRUE;
         if (impl->status == Started) impl->status = Canceled;
         impl->hr = HRESULT_FROM_WIN32( ERROR_CANCELLED );
     }

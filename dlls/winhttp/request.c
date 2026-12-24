@@ -3068,7 +3068,11 @@ static DWORD set_content_length( struct request *request, DWORD status )
                 if (!query_headers( request, WINHTTP_QUERY_CONTENT_ENCODING, NULL, buf, &buflen, NULL ))
                 {
                     /* Measured on Windows 11 (26300): chunked gzip truncated in the first
-                     * chunk fails WinHttpReceiveResponse with ERROR_WINHTTP_INVALID_SERVER_RESPONSE. */
+                     * chunk fails WinHttpReceiveResponse with ERROR_WINHTTP_INVALID_SERVER_RESPONSE,
+                     * even if part of the chunk already arrived in buf (so start_ret may be 0). */
+                    if ((chunked_stream->state == CHUNKED_STREAM_STATE_ERROR && chunked_stream->error) &&
+                        (!wcsicmp( buf, L"gzip" ) || !wcsicmp( buf, L"deflate" )))
+                        return chunked_stream->error;
                     if (start_ret && (!wcsicmp( buf, L"gzip" ) || !wcsicmp( buf, L"deflate" )))
                         return start_ret;
                     if (!wcsicmp( buf, L"gzip" )) ret = init_gzip_stream( request, TRUE );

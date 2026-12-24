@@ -718,35 +718,15 @@ static BOOL is_loopback_host( const WCHAR *server )
     return FALSE;
 }
 
-static BOOL bypass_has_token( const WCHAR *bypass, const WCHAR *token )
-{
-    size_t tlen = wcslen( token );
-    const WCHAR *p = bypass;
-
-    while (*p)
-    {
-        const WCHAR *start, *end;
-        while (*p == ';' || *p == ' ' || *p == '\t') p++;
-        if (!*p) break;
-        start = p;
-        end = start;
-        while (*end && *end != ';' && *end != ' ' && *end != '\t') end++;
-        if ((size_t)(end - start) == tlen && !wcsnicmp( start, token, tlen ))
-            return TRUE;
-        p = end;
-    }
-    return FALSE;
-}
-
 static BOOL should_bypass_proxy( const WCHAR *bypass, const WCHAR *server, INTERNET_PORT port )
 {
     const WCHAR *ptr;
     BOOL ret = FALSE;
 
     if (!server) return FALSE;
-    /* Measured on Windows 11 (26300): loopback hosts always bypass the proxy
-     * unless the bypass list explicitly contains "<-loopback>". */
-    if (!(bypass && bypass_has_token( bypass, L"<-loopback>" )) && is_loopback_host( server ))
+    /* Measured on Windows 11 (26300): loopback hosts always bypass a named proxy
+     * in WinHTTP, even when "<-loopback>" (WinINet) is present in the bypass list. */
+    if (is_loopback_host( server ))
         return TRUE;
     if (!bypass) return FALSE;
     ptr = bypass;
@@ -765,8 +745,7 @@ static BOOL should_bypass_proxy( const WCHAR *bypass, const WCHAR *server, INTER
         {
             memcpy( entry, start, (end - start) * sizeof(WCHAR) );
             entry[end - start] = 0;
-            if (wcsicmp( entry, L"<-loopback>" ) &&
-                parse_bypass_entry( entry, host, ARRAY_SIZE(host), &entry_port ) &&
+            if (parse_bypass_entry( entry, host, ARRAY_SIZE(host), &entry_port ) &&
                 (!entry_port || entry_port == port))
                 ret = domain_matches( server, host );
         }
