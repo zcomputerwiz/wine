@@ -40,7 +40,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
  * A view that fails in one of its steps makes Run return that error instead. A process without a package
  * context gets an error: only a packaged process is an application.
  * Not implemented: presentation and input (the window has no native window), suspend and resume, more than one
- * view, the application properties.
+ * view.
  *
  * A process the app-service broker started for an open (appservice_task.c) stops after Initialize: it serves its
  * app services, raised as BackgroundActivated, and gets no window.
