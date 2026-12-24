@@ -29,12 +29,16 @@ import "windows.foundation.idl";
 import "windows.system.idl";
 import "windows.globalization.idl";
 import "windows.system.userprofile.idl";
+import "windows.globalization.collation.idl";
 import "windows.globalization.fonts.idl";
 import "windows.globalization.numberformatting.idl";
 import "windows.globalization.datetimeformatting.idl";
 
 namespace Windows.Globalization.DateTimeFormatting {
     runtimeclass DateTimeFormatter;
+}
+namespace Windows.Globalization.Collation {
+    runtimeclass CharacterGroupings;
 }
 namespace Windows.Globalization.Fonts {
     runtimeclass LanguageFontGroup;

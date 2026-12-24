@@ -1248,6 +1248,11 @@ HRESULT WINAPI DllGetActivationFactory(HSTRING classid, IActivationFactory **fac
         *factory = clock_identifiers_factory;
         IUnknown_AddRef(*factory);
     }
+    else if (!wcscmp(name, L"Windows.Globalization.Collation.CharacterGroupings"))
+    {
+        *factory = character_groupings_factory;
+        IUnknown_AddRef(*factory);
+    }
     else if (!wcscmp(name, L"Windows.Globalization.NumberFormatting.DecimalFormatter"))
     {
         *factory = decimal_formatter_factory;
