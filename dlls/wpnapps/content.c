@@ -190,7 +190,7 @@ static WCHAR *picture_path( const WCHAR *src )
         }
     }
     if (!wcsnicmp( src, L"file:", 5 )) return SUCCEEDED(PathCreateFromUrlW( src, path, &size, 0 )) ? wcsdup( path ) : NULL;
-    if (src[0] && src[1] == ':' && src[2] == '\\') return wcsdup( src );
+    if (src[0] && src[1] == ':' && (src[2] == '\\' || src[2] == '/')) return wcsdup( src );
     return NULL;
 }
 
