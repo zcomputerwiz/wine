@@ -496,6 +496,92 @@ static void test_SetWindowTheme(void)
     DestroyWindow(hWnd);
 }
 
+/* the picture of a window's own scroll bars */
+static void get_scroll_bar_picture(HWND hwnd, DWORD *bits)
+{
+    BITMAPINFO info = { { sizeof(info.bmiHeader), 100, -100, 1, 32, BI_RGB } };
+    HDC hdc = GetWindowDC(hwnd), mem = CreateCompatibleDC(hdc);
+    HBITMAP bitmap = CreateDIBSection(hdc, &info, DIB_RGB_COLORS, NULL, NULL, 0);
+    HGDIOBJ old = SelectObject(mem, bitmap);
+    int i;
+
+    BitBlt(mem, 0, 0, 100, 100, hdc, 0, 0, SRCCOPY);
+    GdiFlush();
+    GetDIBits(mem, bitmap, 0, 100, bits, &info, DIB_RGB_COLORS);
+    for (i = 0; i < 100 * 100; i++) bits[i] &= 0xffffff;
+    SelectObject(mem, old);
+    DeleteObject(bitmap);
+    DeleteDC(mem);
+    ReleaseDC(hwnd, hdc);
+}
+
+static void test_SetWindowTheme_names(void)
+{
+    static const struct
+    {
+        const WCHAR *app, *list;
+        BOOL button, bars; /* the class Button opens; the scroll bars are those of the style */
+    }
+    tests[] =
+    {
+        { NULL, NULL, TRUE, TRUE },
+        { L"", L"", FALSE, FALSE },
+        { L" ", L" ", FALSE, FALSE },
+        { NULL, L"", FALSE, FALSE },
+        { L"", NULL, TRUE, TRUE },
+        { NULL, L" ", FALSE, FALSE },
+        { L" ", NULL, TRUE, TRUE },
+        { NULL, L"Nothing", FALSE, FALSE },
+        { L"Nothing", NULL, TRUE, TRUE },
+        { L"Nothing", L"ScrollBar", TRUE, TRUE },
+        { NULL, NULL, TRUE, TRUE },
+    };
+    static DWORD style[100 * 100], plain[100 * 100], bits[100 * 100];
+    BOOL active = IsThemeActive();
+    unsigned int i;
+    HTHEME theme;
+    HRESULT hr;
+    HWND hwnd;
+
+    hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"Static", L"", WS_POPUP | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL, 10, 10, 100, 100,
+                           NULL, NULL, NULL, NULL);
+    ok(!!hwnd, "Failed to create a window.\n");
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context("%s, %s", debugstr_w(tests[i].app), debugstr_w(tests[i].list));
+        hr = SetWindowTheme(hwnd, tests[i].app, tests[i].list);
+        ok(hr == S_OK, "Got hr %#lx.\n", hr);
+
+        theme = OpenThemeData(hwnd, L"Button");
+        ok(!!theme == (active && tests[i].button), "Got theme %p.\n", theme);
+        if (theme) CloseThemeData(theme);
+
+        flush_events();
+        RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_UPDATENOW);
+        flush_events();
+        get_scroll_bar_picture(hwnd, bits);
+        if (!i) memcpy(style, bits, sizeof(bits));
+        else if (i == 1)
+        {
+            memcpy(plain, bits, sizeof(bits));
+            if (active) ok(memcmp(style, plain, sizeof(bits)), "The scroll bars are still those of the style.\n");
+        }
+        else if (active) ok(!memcmp(bits, tests[i].bars ? style : plain, sizeof(bits)), "Wrong scroll bars.\n");
+        winetest_pop_context();
+    }
+    if (active)
+    {
+        hr = SetWindowTheme(hwnd, NULL, L"Button");
+        ok(hr == S_OK, "Got hr %#lx.\n", hr);
+        RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_UPDATENOW);
+        flush_events();
+        get_scroll_bar_picture(hwnd, bits);
+        ok(memcmp(bits, style, sizeof(bits)) && memcmp(bits, plain, sizeof(bits)), "The scroll bars are not drawn from Button.\n");
+    }
+    DestroyWindow(hwnd);
+}
+
 static void test_OpenThemeData(void)
 {
     HTHEME    hTheme, hTheme2;
@@ -3069,6 +3155,7 @@ START_TEST(system)
     test_IsThemePartDefined();
     test_GetWindowTheme();
     test_SetWindowTheme();
+    test_SetWindowTheme_names();
     test_OpenThemeData();
     test_OpenThemeDataEx();
     test_OpenThemeDataForDpi();

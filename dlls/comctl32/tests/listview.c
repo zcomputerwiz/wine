@@ -6978,6 +6978,79 @@ static void test_oneclickactivate(void)
     SetCursorPos(orig_pos.x, orig_pos.y);
 }
 
+static int hover_count;
+
+static LRESULT CALLBACK hover_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
+{
+    WNDPROC proc = (WNDPROC)GetWindowLongPtrA(hwnd, GWLP_USERDATA);
+
+    if (message == WM_MOUSEHOVER) hover_count++;
+    return CallWindowProcA(proc, hwnd, message, wParam, lParam);
+}
+
+/* A list that marks the item under the mouse does not take WM_MOUSEHOVER from a program that asked for it. */
+static void test_hover_with_marked_items(void)
+{
+    HRESULT (WINAPI *pSetWindowTheme)(HWND, const WCHAR *, const WCHAR *);
+    TRACKMOUSEEVENT track = { sizeof(track) };
+    HMODULE uxtheme = LoadLibraryA("uxtheme.dll");
+    POINT old, pt;
+    DWORD time;
+    RECT rect;
+    HWND hwnd;
+    MSG msg;
+    int i;
+
+    pSetWindowTheme = (void *)GetProcAddress(uxtheme, "SetWindowTheme");
+    hwnd = create_listview_control(LVS_REPORT);
+    insert_column(hwnd, 0);
+    for (i = 0; i < 4; i++) insert_item(hwnd, i);
+    pSetWindowTheme(hwnd, L"Explorer", NULL);
+    SetWindowLongPtrA(hwnd, GWLP_USERDATA, SetWindowLongPtrA(hwnd, GWLP_WNDPROC, (LONG_PTR)hover_proc));
+
+    GetCursorPos(&old);
+    rect.left = LVIR_BOUNDS;
+    SendMessageA(hwnd, LVM_GETITEMRECT, 1, (LPARAM)&rect);
+    pt.x = rect.left + 5;
+    pt.y = rect.top + 5;
+    ClientToScreen(hwnd, &pt);
+    SetWindowPos(GetParent(hwnd), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SetCursorPos(pt.x, pt.y);
+    flush_events();
+    if (WindowFromPoint(pt) != hwnd)
+    {
+        skip("Another window covers the list.\n");
+        goto done;
+    }
+
+    track.dwFlags = TME_HOVER;
+    track.hwndTrack = hwnd;
+    track.dwHoverTime = 300;
+    p_TrackMouseEvent(&track);
+    hover_count = 0;
+    for (i = 0; i < 2; i++) SendMessageA(hwnd, WM_MOUSEMOVE, 0, MAKELONG(rect.left + 5 + i, rect.top + 5));
+
+    track.dwFlags = TME_QUERY;
+    p_TrackMouseEvent(&track);
+    ok(track.hwndTrack == hwnd, "Got window %p.\n", track.hwndTrack);
+    ok(track.dwFlags & TME_HOVER, "Got flags %#lx.\n", track.dwFlags);
+    ok(track.dwHoverTime == 300, "Got hover time %lu.\n", track.dwHoverTime);
+
+    time = GetTickCount();
+    while (!hover_count && GetTickCount() - time < 3000)
+    {
+        if (MsgWaitForMultipleObjects(0, NULL, FALSE, 100, QS_ALLINPUT) == WAIT_OBJECT_0)
+            while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
+    }
+    ok(hover_count == 1, "Got WM_MOUSEHOVER %d times.\n", hover_count);
+
+done:
+    SetWindowPos(GetParent(hwnd), HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SetCursorPos(old.x, old.y);
+    DestroyWindow(hwnd);
+    FreeLibrary(uxtheme);
+}
+
 static void test_callback_mask(void)
 {
     LVITEMA item;
@@ -7859,6 +7932,7 @@ START_TEST(listview)
     test_LVM_INSERTITEM();
     test_header_proc();
     test_oneclickactivate();
+    test_hover_with_marked_items();
     test_callback_mask();
     test_state_image();
     test_LVSCW_AUTOSIZE();
@@ -7911,6 +7985,7 @@ START_TEST(listview)
     test_LVM_REDRAWITEMS();
     test_WM_PRINTCLIENT();
     test_oneclickactivate();
+    test_hover_with_marked_items();
     test_state_image();
     test_LVSCW_AUTOSIZE();
     test_LVN_ENDLABELEDIT();
