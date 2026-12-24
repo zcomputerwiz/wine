@@ -131,6 +131,8 @@ struct netconn
     char *peek_msg_mem;
     size_t peek_len;
     HANDLE port;
+    ULONGLONG recv_deadline; /* absolute GetTickCount64 deadline, 0 = none */
+    int rcv_timeout;         /* last SO_RCVTIMEO set on socket (for restore) */
 };
 
 struct header
@@ -255,6 +257,7 @@ struct request
     int send_timeout;
     int receive_timeout;
     int receive_response_timeout;
+    ULONGLONG deadline; /* absolute GetTickCount64 deadline, 0 = none */
     DWORD max_redirects;
     DWORD redirect_count; /* total number of redirects during this request */
     WCHAR *status_text;
@@ -443,6 +446,7 @@ BOOL free_handle( HINTERNET );
 
 void send_callback( struct object_header *, DWORD, LPVOID, DWORD );
 void close_connection( struct request * );
+void set_request_deadline( HINTERNET, ULONGLONG );
 void init_queue( struct queue * );
 BOOL cancel_queue( struct queue * );
 void stop_queue( struct queue * );

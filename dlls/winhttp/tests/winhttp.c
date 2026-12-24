@@ -7268,6 +7268,230 @@ static int get_dead_port( void )
     return port;
 }
 
+struct deadline_srv
+{
+    SOCKET listen_sock;
+    int port;
+    int mode; /* 0 = hang, 1 = 1 B/s headers, 2 = 1 B/s body */
+    volatile LONG stop;
+};
+
+struct deadline_cli
+{
+    WCHAR url[128];
+    BOOL ret;
+    DWORD err;
+    ULONGLONG elapsed;
+};
+
+static DWORD WINAPI deadline_server_thread( LPVOID param )
+{
+    struct deadline_srv *srv = param;
+    static const char hdr_slow[] =
+        "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\n"
+        "Content-Length: 2\r\nConnection: close\r\n\r\n{}";
+    static const char body_hdr[] =
+        "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\n"
+        "Content-Length: 100\r\nConnection: close\r\n\r\n";
+
+    while (!InterlockedCompareExchange( &srv->stop, 0, 0 ))
+    {
+        fd_set fds;
+        struct timeval tv = { 0, 50000 };
+        SOCKET c;
+        char buf[1024];
+        int total = 0, i, j;
+
+        FD_ZERO( &fds );
+        FD_SET( srv->listen_sock, &fds );
+        if (select( 0, &fds, NULL, NULL, &tv ) <= 0) continue;
+        c = accept( srv->listen_sock, NULL, NULL );
+        if (c == INVALID_SOCKET) continue;
+
+        if (srv->mode == 0)
+        {
+            while (!InterlockedCompareExchange( &srv->stop, 0, 0 ))
+                Sleep( 50 );
+        }
+        else
+        {
+            while (total < (int)sizeof(buf) - 1 && !InterlockedCompareExchange( &srv->stop, 0, 0 ))
+            {
+                int r = recv( c, buf + total, sizeof(buf) - 1 - total, 0 );
+                if (r <= 0) break;
+                total += r;
+                buf[total] = 0;
+                if (strstr( buf, "\r\n\r\n" )) break;
+            }
+            if (srv->mode == 1)
+            {
+                for (i = 0; i < (int)sizeof(hdr_slow) - 1 && !InterlockedCompareExchange( &srv->stop, 0, 0 ); i++)
+                {
+                    if (send( c, hdr_slow + i, 1, 0 ) <= 0) break;
+                    for (j = 0; j < 10 && !InterlockedCompareExchange( &srv->stop, 0, 0 ); j++)
+                        Sleep( 100 );
+                }
+            }
+            else
+            {
+                send( c, body_hdr, sizeof(body_hdr) - 1, 0 );
+                for (i = 0; i < 100 && !InterlockedCompareExchange( &srv->stop, 0, 0 ); i++)
+                {
+                    if (send( c, " ", 1, 0 ) <= 0) break;
+                    for (j = 0; j < 10 && !InterlockedCompareExchange( &srv->stop, 0, 0 ); j++)
+                        Sleep( 100 );
+                }
+            }
+        }
+        closesocket( c );
+    }
+    return 0;
+}
+
+static DWORD WINAPI deadline_client_thread( LPVOID param )
+{
+    struct deadline_cli *ctx = param;
+    HINTERNET ses;
+    WINHTTP_AUTOPROXY_OPTIONS opts = {0};
+    WINHTTP_PROXY_INFO info = {0};
+    ULONGLONG t0;
+
+    ses = WinHttpOpen( L"winetest-c7", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0 );
+    opts.dwFlags = WINHTTP_AUTOPROXY_CONFIG_URL;
+    opts.lpszAutoConfigUrl = ctx->url;
+    t0 = GetTickCount64();
+    SetLastError( 0xdeadbeef );
+    ctx->ret = WinHttpGetProxyForUrl( ses, L"http://deadline.invalid/", &opts, &info );
+    ctx->err = GetLastError();
+    ctx->elapsed = GetTickCount64() - t0;
+    if (ctx->ret)
+    {
+        GlobalFree( info.lpszProxy );
+        GlobalFree( info.lpszProxyBypass );
+    }
+    WinHttpCloseHandle( ses );
+    return 0;
+}
+
+struct s9_srv
+{
+    SOCKET listen_sock;
+    int port;
+    volatile LONG stop;
+    LONG req_count;
+    char body1[64];
+    int body2_len;
+    int body3_len;
+};
+
+static int recv_optional_body( SOCKET c, const char *hdr_buf, int total, char *out, int out_sz )
+{
+    const char *sep = strstr( hdr_buf, "\r\n\r\n" );
+    int got = 0;
+
+    if (sep)
+    {
+        int hdr_len = (int)(sep + 4 - hdr_buf);
+        int extra = total - hdr_len;
+        if (extra > 0)
+        {
+            int copy = min( extra, out_sz - 1 );
+            memcpy( out, sep + 4, copy );
+            got = copy;
+        }
+    }
+    while (got < out_sz - 1)
+    {
+        fd_set fds;
+        struct timeval tv = { 0, 250000 };
+        int r;
+        FD_ZERO( &fds );
+        FD_SET( c, &fds );
+        if (select( 0, &fds, NULL, NULL, &tv ) <= 0) break;
+        r = recv( c, out + got, out_sz - 1 - got, 0 );
+        if (r <= 0) break;
+        got += r;
+    }
+    out[got] = 0;
+    return got;
+}
+
+static DWORD WINAPI s9_server_thread( LPVOID param )
+{
+    struct s9_srv *srv = param;
+
+    while (!InterlockedCompareExchange( &srv->stop, 0, 0 ))
+    {
+        fd_set fds;
+        struct timeval tv = { 0, 50000 };
+        SOCKET c;
+
+        FD_ZERO( &fds );
+        FD_SET( srv->listen_sock, &fds );
+        if (select( 0, &fds, NULL, NULL, &tv ) <= 0) continue;
+        c = accept( srv->listen_sock, NULL, NULL );
+        if (c == INVALID_SOCKET) continue;
+
+        for (;;)
+        {
+            char buf[1024], body[64];
+            int total = 0, blen;
+            LONG idx;
+
+            buf[0] = 0;
+            while (total < (int)sizeof(buf) - 1)
+            {
+                int r;
+                fd_set rfds;
+                struct timeval rtv = { 1, 0 };
+                FD_ZERO( &rfds );
+                FD_SET( c, &rfds );
+                if (select( 0, &rfds, NULL, NULL, &rtv ) <= 0) break;
+                r = recv( c, buf + total, sizeof(buf) - 1 - total, 0 );
+                if (r <= 0) break;
+                total += r;
+                buf[total] = 0;
+                if (strstr( buf, "\r\n\r\n" )) break;
+            }
+            if (!total) break;
+
+            blen = recv_optional_body( c, buf, total, body, sizeof(body) );
+            idx = InterlockedIncrement( &srv->req_count );
+            if (idx == 1)
+            {
+                static const char r401[] =
+                    "HTTP/1.1 401 Unauthorized\r\n"
+                    "WWW-Authenticate: Basic realm=\"s9\"\r\n"
+                    "Content-Length: 0\r\nConnection: close\r\n\r\n";
+                lstrcpynA( srv->body1, body, sizeof(srv->body1) );
+                send( c, r401, sizeof(r401) - 1, 0 );
+                break;
+            }
+            else if (idx == 2)
+            {
+                static const char r307[] =
+                    "HTTP/1.1 307 Temporary Redirect\r\n"
+                    "Location: /s9-final\r\n"
+                    "Content-Length: 0\r\nConnection: close\r\n\r\n";
+                srv->body2_len = blen;
+                send( c, r307, sizeof(r307) - 1, 0 );
+                break;
+            }
+            else
+            {
+                static const char r200[] =
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Length: 2\r\nConnection: close\r\n\r\nok";
+                srv->body3_len = blen;
+                send( c, r200, sizeof(r200) - 1, 0 );
+                break;
+            }
+        }
+        closesocket( c );
+    }
+    return 0;
+}
+
 static void test_proxy_routing(void)
 {
     struct proxy_test_server p1, p2, direct;
@@ -7616,6 +7840,107 @@ static void test_proxy_routing(void)
         ok( !pret, "PAC script > 1 MB should fail\n" );
         if (pret) { GlobalFree( info.lpszProxy ); GlobalFree( info.lpszProxyBypass ); }
         WinHttpCloseHandle( ses );
+    }
+
+    /* 9f. C7: PAC download deadline enforced across hang, slow header, and slow body (in parallel). */
+    {
+        struct deadline_srv ds[3];
+        struct deadline_cli dc[3];
+        HANDLE st[3], ct[3];
+        int i;
+
+        for (i = 0; i < 3; i++)
+        {
+            struct sockaddr_in sa;
+            int len = sizeof(sa);
+            memset( &ds[i], 0, sizeof(ds[i]) );
+            ds[i].mode = i;
+            ds[i].listen_sock = socket( AF_INET, SOCK_STREAM, 0 );
+            memset( &sa, 0, sizeof(sa) );
+            sa.sin_family = AF_INET;
+            sa.sin_addr.s_addr = htonl( INADDR_LOOPBACK );
+            bind( ds[i].listen_sock, (struct sockaddr *)&sa, sizeof(sa) );
+            getsockname( ds[i].listen_sock, (struct sockaddr *)&sa, &len );
+            ds[i].port = ntohs( sa.sin_port );
+            listen( ds[i].listen_sock, 4 );
+            memset( &dc[i], 0, sizeof(dc[i]) );
+            swprintf( dc[i].url, ARRAY_SIZE(dc[i].url), L"http://127.0.0.1:%d/deadline_%d.pac", ds[i].port, i );
+            st[i] = CreateThread( NULL, 0, deadline_server_thread, &ds[i], 0, NULL );
+        }
+        for (i = 0; i < 3; i++)
+            ct[i] = CreateThread( NULL, 0, deadline_client_thread, &dc[i], 0, NULL );
+        WaitForMultipleObjects( 3, ct, TRUE, 90000 );
+        for (i = 0; i < 3; i++)
+            InterlockedExchange( &ds[i].stop, 1 );
+        WaitForMultipleObjects( 3, st, TRUE, 10000 );
+        for (i = 0; i < 3; i++)
+        {
+            CloseHandle( ct[i] );
+            CloseHandle( st[i] );
+            closesocket( ds[i].listen_sock );
+            ok( !dc[i].ret, "C7 mode %d: expected failure\n", i );
+            /* 30 s on Windows 11 (26300) */
+            ok( dc[i].elapsed <= 15000 || broken( TRUE ), "C7 mode %d: took %I64u ms (> 15000 ms)\n", i, dc[i].elapsed );
+        }
+    }
+
+    /* 9g. S9: POST with body, answer 401, then same handle sent again without body -> no body arrives
+     *     (also checks 307 recursive resend does not read old request->optional). */
+    {
+        struct s9_srv s9;
+        HANDLE sthread;
+        BOOL ret;
+        HINTERNET ses, con, req;
+        char body[] = "secret-s9-body";
+        DWORD status = 0, sz = sizeof(status);
+        struct sockaddr_in sa;
+        int len = sizeof(sa);
+
+        memset( &s9, 0, sizeof(s9) );
+        s9.listen_sock = socket( AF_INET, SOCK_STREAM, 0 );
+        memset( &sa, 0, sizeof(sa) );
+        sa.sin_family = AF_INET;
+        sa.sin_addr.s_addr = htonl( INADDR_LOOPBACK );
+        bind( s9.listen_sock, (struct sockaddr *)&sa, sizeof(sa) );
+        getsockname( s9.listen_sock, (struct sockaddr *)&sa, &len );
+        s9.port = ntohs( sa.sin_port );
+        listen( s9.listen_sock, 4 );
+        sthread = CreateThread( NULL, 0, s9_server_thread, &s9, 0, NULL );
+
+        ses = WinHttpOpen( L"winetest-s9", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0 );
+        con = WinHttpConnect( ses, L"127.0.0.1", s9.port, 0 );
+        req = WinHttpOpenRequest( con, L"POST", L"/s9", NULL, WINHTTP_NO_REFERER,
+                                  WINHTTP_DEFAULT_ACCEPT_TYPES, 0 );
+        ok( WinHttpSendRequest( req, NULL, 0, body, sizeof(body) - 1, sizeof(body) - 1, 0 ) &&
+            WinHttpReceiveResponse( req, NULL ), "S9 req 1 failed (%lu)\n", GetLastError() );
+        ok( WinHttpQueryHeaders( req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                 NULL, &status, &sz, NULL ) && status == 401,
+            "S9 req 1 expected 401, got %lu\n", status );
+        /* Overwrite caller's old buffer to catch any stale request->optional read. */
+        memset( body, 'X', sizeof(body) - 1 );
+        ret = WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 ) && WinHttpReceiveResponse( req, NULL );
+        /* Windows 11 (26300) leaves the repeat after 307 to the program */
+        ok( ret || broken( GetLastError() == ERROR_WINHTTP_RESEND_REQUEST ), "S9 req 2 failed (%lu)\n", GetLastError() );
+        if (ret)
+        {
+            status = 0; sz = sizeof(status);
+            ok( WinHttpQueryHeaders( req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                     NULL, &status, &sz, NULL ) && status == 200,
+                "S9 req 2 expected 200, got %lu\n", status );
+        }
+
+        WinHttpCloseHandle( req );
+        WinHttpCloseHandle( con );
+        WinHttpCloseHandle( ses );
+        InterlockedExchange( &s9.stop, 1 );
+        WaitForSingleObject( sthread, 5000 );
+        CloseHandle( sthread );
+        closesocket( s9.listen_sock );
+
+        ok( s9.req_count == (ret ? 3 : 2), "S9 expected 3 requests, got %ld\n", s9.req_count );
+        ok( !strcmp( s9.body1, "secret-s9-body" ), "S9 req 1 body mismatch: %s\n", s9.body1 );
+        ok( s9.body2_len == 0, "S9 req 2 unexpectedly sent %d body bytes\n", s9.body2_len );
+        ok( s9.body3_len == 0, "S9 req 3 (redirect repeat) unexpectedly sent %d body bytes\n", s9.body3_len );
     }
 
     /* 10. CONNECT answered with 502 -> measured on Windows 11 (26300): SendRequest

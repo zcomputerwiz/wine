@@ -2357,6 +2357,7 @@ static DWORD open_connection( struct request *request )
             netconn_set_timeout( netconn, TRUE, request->send_timeout );
             netconn_set_timeout( netconn, FALSE, get_receive_response_timeout( request ));
 
+            netconn->recv_deadline = request->deadline;
             request->netconn = netconn;
 
             if (is_secure)
@@ -2404,6 +2405,7 @@ static DWORD open_connection( struct request *request )
             request->server_cert = NULL;
             netconn_set_timeout( netconn, TRUE, request->send_timeout );
             netconn_set_timeout( netconn, FALSE, get_receive_response_timeout( request ));
+            netconn->recv_deadline = request->deadline;
             request->netconn = netconn;
         }
 
@@ -2432,6 +2434,16 @@ void close_connection( struct request *request )
 
     netconn_release( request->netconn );
     request->netconn = NULL;
+}
+
+void set_request_deadline( HINTERNET hrequest, ULONGLONG deadline )
+{
+    struct request *request;
+
+    if (!(request = (struct request *)grab_object( hrequest ))) return;
+    if (request->hdr.type == WINHTTP_HANDLE_TYPE_REQUEST)
+        request->deadline = deadline;
+    release_object( &request->hdr );
 }
 
 static DWORD add_host_header( struct request *request, DWORD modifier )
@@ -2499,7 +2511,11 @@ static void finished_reading( struct request *request )
         netconn_release( request->netconn );
         if (close_request_headers) send_callback( &request->hdr, WINHTTP_CALLBACK_STATUS_CONNECTION_CLOSED, 0, 0 );
     }
-    else cache_connection( request->netconn );
+    else
+    {
+        request->netconn->recv_deadline = 0;
+        cache_connection( request->netconn );
+    }
     request->netconn = NULL;
 }
 
@@ -2718,6 +2734,8 @@ static DWORD send_request( struct request *request, const WCHAR *headers, DWORD 
     request->proxy_connect_reply = FALSE;
     request->proxy_refused = FALSE;
     request->state = REQUEST_STATE_NONE;
+    request->optional = optional;
+    request->optional_len = optional_len;
 
     if (request->flags & REQUEST_FLAG_WEBSOCKET_UPGRADE
         && request->websocket_set_send_buffer_size < MIN_WEBSOCKET_SEND_BUFFER_SIZE)
@@ -2800,12 +2818,6 @@ static DWORD send_request( struct request *request, const WCHAR *headers, DWORD 
     if ((ret = open_connection( request ))) goto end;
     if (request->proxy_connect_reply)
     {
-        /* C4: preserve optional data so a retry after 407 still sends the body. */
-        if (optional_len)
-        {
-            request->optional = optional;
-            request->optional_len = optional_len;
-        }
         /* Proxy refused CONNECT: do not send the origin request in the clear. */
         request->state = REQUEST_STATE_REQUEST_SENT;
         ret = ERROR_SUCCESS;
@@ -2838,8 +2850,6 @@ static DWORD send_request( struct request *request, const WCHAR *headers, DWORD 
     if (optional_len)
     {
         if ((ret = netconn_send( request->netconn, optional, optional_len, &bytes_sent, NULL ))) goto end;
-        request->optional = optional;
-        request->optional_len = optional_len;
         len += optional_len;
     }
 
