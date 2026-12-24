@@ -1304,6 +1304,35 @@ static WCHAR *key_get_full_name( struct object *obj, data_size_t max, data_size_
     return default_get_full_name( obj, max, ret_len );
 }
 
+/* whose hive below \Registry\User a key is in: the name of that hive, without _Classes; false for other keys */
+static int key_user_hive( struct key *key, struct unicode_str *name )
+{
+    static const WCHAR user[] = {'U','s','e','r'};
+    static const WCHAR classes[] = {'_','C','l','a','s','s','e','s'};
+    struct key *parent, *sub = NULL;
+    data_size_t len;
+
+    while ((parent = get_parent( key )) && parent != root_key) { sub = key; key = parent; }
+    if (!parent || !sub || !(name->str = get_object_name( &key->obj, &len ))) return FALSE;
+    if (len != sizeof(user) || memicmp_strW( name->str, user, sizeof(user) )) return FALSE;
+    if (!(name->str = get_object_name( &sub->obj, &len ))) return FALSE;
+    if (len > sizeof(classes) && !memicmp_strW( name->str + (len - sizeof(classes)) / sizeof(WCHAR), classes, sizeof(classes) ))
+        len -= sizeof(classes);
+    name->len = len;
+    return TRUE;
+}
+
+/* As on Windows (measured), a link in a user's hive leads into that user's hives only, never to the machine's keys or
+ * to another user's, whoever follows it: what a privileged program does below a user's key stays there. */
+static int link_target_allowed( struct key *link, struct object *target )
+{
+    struct unicode_str from, to;
+
+    if (!key_user_hive( link, &from )) return TRUE;
+    return target->ops == &key_ops && key_user_hive( (struct key *)target, &to ) &&
+           from.len == to.len && !memicmp_strW( from.str, to.str, from.len );
+}
+
 static struct object *key_lookup_name( struct object *obj, struct unicode_str *name,
                                        unsigned int attr, struct object *root )
 {
@@ -1348,6 +1377,12 @@ static struct object *key_lookup_name( struct object *obj, struct unicode_str *n
         tmp.len = (value->len / sizeof(WCHAR)) * sizeof(WCHAR);
         if ((obj = lookup_named_object( NULL, tmp, OBJ_CASE_INSENSITIVE, &name_left )))
         {
+            if (!link_target_allowed( key, obj ))
+            {
+                release_object( obj );
+                set_error( STATUS_ACCESS_DENIED );
+                return NULL;
+            }
             if (!name->len) *name = name_left;  /* symlink destination can be created if missing */
             else if (name_left.len)  /* symlink must have been resolved completely */
             {
@@ -3729,11 +3764,12 @@ static int service_profile_create_allowed( struct key *parent, const struct unic
 }
 
 /* a key that does not exist yet needs KEY_CREATE_SUB_KEY on the parent it would be created in */
-static int check_create_subkey( const struct object_params *params )
+static int check_create_subkey( const struct object_params *params, int link )
 {
     struct unicode_str left;
     struct object *parent;
-    unsigned int access = KEY_CREATE_SUB_KEY;
+    /* a link needs both rights, as on Windows; KEY_WRITE has only the first */
+    unsigned int access = KEY_CREATE_SUB_KEY | (link ? KEY_CREATE_LINK : 0);
     int ret = TRUE;
 
     if (!params->name.len) return TRUE;
@@ -3976,7 +4012,7 @@ DECL_HANDLER(create_key)
         }
     }
 
-    if (elevation_enforced() && !check_create_subkey( &params )) goto done;
+    if (elevation_enforced() && !check_create_subkey( &params, req->options & REG_OPTION_CREATE_LINK )) goto done;
 
     if ((key = params.name.len ? create_named_object( &params ) : open_named_object( &params )))
     {
