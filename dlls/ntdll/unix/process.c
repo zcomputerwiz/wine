@@ -544,35 +544,35 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
 }
 
 
-/* A Unix program runs without a token but with the Unix group of the process that starts it. A client with the system
- * group passes the group on only when the token the program would run with keeps it: the designated parent's or this
- * process's, as the server decides for a Windows program (new_process). An explicit token, or no answer, drops it. */
-static BOOL unix_child_drops_group( HANDLE parent, HANDLE token )
+/* A Unix program never gets the system group, whatever the token of the process that starts it (WineExplorer BXSRV-39): which one runs is
+ * often the user's choice (HKCU, PATH), and none of them has work to do in the machine root. */
+static BOOL unix_child_drops_group(void)
 {
-    HANDLE own;
-    BOOL keep = FALSE;
-
-    if (!sysrun_client_holds_system()) return FALSE;
-    if (token || NtOpenProcessTokenEx( parent ? parent : NtCurrentProcess(), TOKEN_QUERY, 0, &own )) return TRUE;
-    SERVER_START_REQ( get_token_info )
-    {
-        req->handle = wine_server_obj_handle( own );
-        if (!wine_server_call( req )) keep = reply->keep_group;
-    }
-    SERVER_END_REQ;
-    NtClose( own );
-    return !keep;
+    return sysrun_client_holds_system();
 }
 
 
 /* This process lowered its own token or took another (NtSetInformationToken, ProcessAccessToken), so that its token
  * no longer keeps the system group: the server has taken the raised file access, and the Unix process drops the group
- * for good, as a child started with that token does */
+ * for good, as a child started with that token does. No answer drops it, too. */
 void sysrun_drop_group_if_lowered(void)
 {
     gid_t gid = getgid();
+    BOOL keep = FALSE;
+    HANDLE token;
 
-    if (unix_child_drops_group( NULL, NULL ) && setresgid( gid, gid, gid )) _exit( 1 );
+    if (!sysrun_client_holds_system()) return;
+    if (!NtOpenProcessTokenEx( NtCurrentProcess(), TOKEN_QUERY, 0, &token ))
+    {
+        SERVER_START_REQ( get_token_info )
+        {
+            req->handle = wine_server_obj_handle( token );
+            if (!wine_server_call( req )) keep = reply->keep_group;
+        }
+        SERVER_END_REQ;
+        NtClose( token );
+    }
+    if (!keep && setresgid( gid, gid, gid )) _exit( 1 );
 }
 
 
@@ -629,7 +629,7 @@ NTSTATUS WINAPI __wine_unix_spawnvp( char * const argv[], int wait )
 {
     pid_t pid, wret;
     int fd[2], status, err, cap;
-    BOOL drop_group = unix_child_drops_group( 0, 0 );
+    BOOL drop_group = unix_child_drops_group();
 
 #ifdef HAVE_PIPE2
     if (pipe2( fd, O_CLOEXEC ) == -1)
@@ -945,10 +945,9 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     InitializeObjectAttributes( &attr, &path, OBJ_CASE_INSENSITIVE, 0, 0 );
     if ((status = get_pe_file_info( &attr, &nt_name, &unix_name, &file_handle, &pe_info )))
     {
-        /* a Unix program runs without the token; whether it keeps the system group: unix_child_drops_group */
+        /* a Unix program runs without the token, and without the system group */
         if (status == STATUS_INVALID_IMAGE_NOT_MZ && !is_protected &&
-            !fork_and_exec( &attr, unix_name, unixdir, params, unix_child_drops_group( parent, token ),
-                            !token && !parent ))
+            !fork_and_exec( &attr, unix_name, unixdir, params, unix_child_drops_group(), !token && !parent ))
         {
             *process_handle_ptr = *thread_handle_ptr = 0;
             memset( info, 0, sizeof(*info) );
