@@ -767,7 +767,12 @@ static void update_frame(struct wayland_surface *surface)
             insets.left = insets.right = insets.bottom = max(0, min(left, right));
             insets.top = min(insets.left, max(0, top));
         }
-        else if (frame != 2 && !own) insets.left = insets.right = insets.bottom = max(0, left - 1);   /* less the border */
+        else if (frame != 2 && !own)
+        {
+            /* less the border; without a frame at the sides (a title of the window's own size) none is drawn, as on X11 */
+            if (left > 1) insets.left = insets.right = insets.bottom = left - 1;
+            else flags = color = 0;
+        }
     }
     /* the insets in surface coordinates, to the pixel */
     insets.left = insets.right = insets.bottom = wl_fixed_from_double(insets.left / surface->window.scale);
