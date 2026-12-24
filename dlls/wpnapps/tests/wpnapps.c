@@ -499,7 +499,7 @@ static void test_ToastNotificationManager( const WCHAR *aumid )
     check_interface( notifier, &IID_IAgileObject, FALSE );
 
     hr = IToastNotificationManagerStatics_GetTemplateContent( statics, ToastTemplateType_ToastText01, &notif_xml );
-    todo_wine ok( hr == S_OK, "got hr %#lx\n", hr );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
     if (FAILED(hr))
     {
         skip( "GetTemplateContent failed\n" );
@@ -507,36 +507,36 @@ static void test_ToastNotificationManager( const WCHAR *aumid )
         goto done;
     }
 
-    todo_wine check_interface( notif_xml, &IID_IUnknown, TRUE );
-    todo_wine check_interface( notif_xml, &IID_IInspectable, TRUE );
-    todo_wine check_interface( notif_xml, &IID_IAgileObject, TRUE );
+    check_interface( notif_xml, &IID_IUnknown, TRUE );
+    check_interface( notif_xml, &IID_IInspectable, TRUE );
+    check_interface( notif_xml, &IID_IAgileObject, TRUE );
 
     WindowsCreateStringReference( L"text", wcslen( L"text" ), &str_hdr, &str );
     hr = IXmlDocument_GetElementsByTagName( notif_xml, str, &nodes );
-    todo_wine ok( hr == S_OK, "got hr %#lx\n", hr );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
 
     hr = IXmlNodeList_get_Length( nodes, &len );
-    todo_wine ok( len == 1, "got len %I32u\n", len );
+    ok( len == 1, "got len %I32u\n", len );
     hr = IXmlNodeList_Item( nodes, 0, &node );
-    todo_wine ok( hr == S_OK, "got hr %#lx\n", hr );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
     IXmlNodeList_Release( nodes );
 
     hr = IXmlNode_get_NodeName( node, &str );
-    todo_wine ok( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), L"text" ), "got str %s\n", debugstr_hstring( str ) );
+    ok( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), L"text" ), "got str %s\n", debugstr_hstring( str ) );
     hr = IXmlNode_QueryInterface( node, &IID_IXmlNodeSerializer, (void **)&ser );
-    todo_wine ok( hr == S_OK, "got hr %#lx\n", hr );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
     IXmlNode_Release( node );
 
     WindowsCreateStringReference( notification_text, wcslen( notification_text ), &str_hdr, &str );
     hr = IXmlNodeSerializer_put_InnerText( ser, str );
-    todo_wine ok( hr == S_OK, "got hr %#lx\n", hr );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
     IXmlNodeSerializer_Release( ser );
 
     hr = IToastNotificationFactory_CreateToastNotification( notif_factory, notif_xml, &notif );
-    todo_wine ok( hr == S_OK, "got hr %#lx\n", hr );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
     IXmlDocument_Release( notif_xml );
     hr = IToastNotifier_Show( notifier, notif );
-    todo_wine ok( hr == S_OK, "got hr %#lx\n", hr );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
     IToastNotification_Release( notif );
     IToastNotifier_Release( notifier );
 

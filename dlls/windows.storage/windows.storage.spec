@@ -322,3 +322,4 @@
 @ stub Storage_Internal_GetAccessListForPackage
 @ stub _CleanRecentDocs
 @ stub _PredictReasonableImpact
+@ stdcall -private WexResolveApplicationUri(wstr ptr long)

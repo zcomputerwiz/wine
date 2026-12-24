@@ -4,3 +4,4 @@
 @ stdcall -private WexAppServiceHost(ptr ptr)
 @ stdcall -private WexAppServiceHostEx(ptr ptr ptr long ptr)
 @ stdcall -private WexAppServiceAccept(ptr)
+@ stdcall -private WexApplicationName(wstr wstr ptr long)

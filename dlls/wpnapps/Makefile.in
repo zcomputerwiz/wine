@@ -1,7 +1,10 @@
 MODULE    = wpnapps.dll
-IMPORTS   = combase
+IMPORTS   = combase kernelbase advapi32 xmllite shlwapi
 
 SOURCES = \
 	classes.idl \
+	content.c \
 	main.c \
+	shell.c \
+	toast.c \
 	toast_notification.c

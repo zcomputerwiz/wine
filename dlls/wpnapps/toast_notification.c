@@ -120,7 +120,7 @@ static const IActivationFactoryVtbl toast_manager_factory_vtbl =
 
 DEFINE_IINSPECTABLE( toast_manager_statics, IToastNotificationManagerStatics, struct toast_manager_statics, IActivationFactory_iface );
 
-static HRESULT create_toast_notifier( BOOL application, IToastNotifier **out );
+static HRESULT create_toast_notifier( HSTRING id, IToastNotifier **out );
 
 static HRESULT WINAPI toast_manager_statics_CreateToastNotifier( IToastNotificationManagerStatics *iface, IToastNotifier **out )
 {
@@ -131,15 +131,15 @@ static HRESULT WINAPI toast_manager_statics_CreateToastNotifier( IToastNotificat
     *out = NULL;
     /* the notifier of the calling application: only a packaged one has an identity to take (measured on Windows 11) */
     if (GetCurrentPackageFullName( &len, NULL ) == APPMODEL_ERROR_NO_PACKAGE) return HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
-    return create_toast_notifier( TRUE, out );
+    return create_toast_notifier( NULL, out );
 }
 
 static HRESULT WINAPI toast_manager_statics_CreateToastNotifierWithId( IToastNotificationManagerStatics *iface, HSTRING app_id, IToastNotifier **out )
 {
-    FIXME( "(%p, %s, %p): semi-stub!\n", iface, debugstr_hstring( app_id ), out );
+    TRACE( "(%p, %s, %p)\n", iface, debugstr_hstring( app_id ), out );
     *out = NULL;
     if (!app_id) return E_INVALIDARG;
-    return create_toast_notifier( FALSE, out );
+    return create_toast_notifier( app_id, out );
 }
 
 static const char *debugstr_ToastTemplateType( ToastTemplateType type )
@@ -161,8 +161,8 @@ static const char *debugstr_ToastTemplateType( ToastTemplateType type )
 
 static HRESULT WINAPI toast_manager_statics_GetTemplateContent( IToastNotificationManagerStatics *iface, ToastTemplateType type, IXmlDocument **out )
 {
-    FIXME( "(%p, %s, %p): stub!\n", iface, debugstr_ToastTemplateType( type ), out );
-    return E_NOTIMPL;
+    TRACE( "(%p, %s, %p)\n", iface, debugstr_ToastTemplateType( type ), out );
+    return toast_template( type, out );
 }
 
 static const IToastNotificationManagerStaticsVtbl toast_manager_statics_vtbl =
@@ -442,8 +442,8 @@ DEFINE_IINSPECTABLE( toast_factory, IToastNotificationFactory, struct toast_fact
 
 static HRESULT WINAPI toast_factory_CreateToastNotification( IToastNotificationFactory *iface, IXmlDocument *content, IToastNotification **out )
 {
-    FIXME( "(%p, %p, %p): stub!\n", iface, content, out );
-    return E_NOTIMPL;
+    TRACE( "(%p, %p, %p)\n", iface, content, out );
+    return toast_create( content, out );
 }
 
 static const IToastNotificationFactoryVtbl toast_factory_vtbl =
@@ -730,7 +730,7 @@ static IIterable_ScheduledToastNotification empty_iterable = { &empty_iterable_v
 struct toast_notifier
 {
     IToastNotifier IToastNotifier_iface;
-    BOOL application;           /* of the calling application (CreateToastNotifier), not of a name it gave */
+    HSTRING id;                 /* the name a program gave (CreateToastNotifierWithId), NULL for the calling application's */
     LONG ref;
 };
 
@@ -771,7 +771,11 @@ static ULONG WINAPI toast_notifier_Release( IToastNotifier *iface )
     TRACE( "(%p)\n", iface );
 
     ref = InterlockedDecrement( &impl->ref );
-    if (!ref) free( iface );
+    if (!ref)
+    {
+        WindowsDeleteString( impl->id );
+        free( impl );
+    }
     return ref;
 }
 
@@ -795,25 +799,50 @@ static HRESULT WINAPI toast_notifier_GetTrustLevel( IToastNotifier *iface, Trust
     return S_OK;
 }
 
+/* The id to give the shell, NULL for an application, whose token says who it is. A desktop program's must be registered. */
+static HRESULT get_shell_id( struct toast_notifier *impl, const WCHAR **id )
+{
+    UINT32 len = 0;
+
+    *id = NULL;
+    if (GetCurrentPackageFullName( &len, NULL ) != APPMODEL_ERROR_NO_PACKAGE) return S_OK;
+    *id = WindowsGetStringRawBuffer( impl->id, NULL );
+    return shell_id_registered( *id ) ? S_OK : HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
+}
+
 static HRESULT WINAPI toast_notifier_Show( IToastNotifier *iface, IToastNotification *notification )
 {
-    FIXME( "(%p, %p): stub!\n", iface, notification );
-    /* as with notifications turned off; a desktop program may show its own when this fails */
-    return impl_from_IToastNotifier( iface )->application ? S_OK : E_NOTIMPL;
+    struct toast *toast = unsafe_impl_from_IToastNotification( notification );
+    const WCHAR *id;
+    HRESULT hr;
+
+    TRACE( "(%p, %p)\n", iface, notification );
+
+    if (!toast) return E_INVALIDARG;
+    if (FAILED(hr = get_shell_id( impl_from_IToastNotifier( iface ), &id ))) return hr;
+    return shell_show_toast( id, toast );
 }
 
 static HRESULT WINAPI toast_notifier_Hide( IToastNotifier *iface, IToastNotification *notification )
 {
-    FIXME( "(%p, %p): stub!\n", iface, notification );
-    /* none is shown */
-    return impl_from_IToastNotifier( iface )->application ? S_OK : E_NOTIMPL;
+    struct toast *toast = unsafe_impl_from_IToastNotification( notification );
+
+    TRACE( "(%p, %p)\n", iface, notification );
+
+    if (!toast) return E_INVALIDARG;
+    return shell_hide_toast( toast );
 }
 
 static HRESULT WINAPI toast_notifier_get_Setting( IToastNotifier *iface, NotificationSetting *setting )
 {
-    FIXME( "(%p, %p): notifications are not shown, reporting them as turned off\n", iface, setting );
-    *setting = NotificationSetting_DisabledForUser;
-    return S_OK;
+    const WCHAR *id;
+    HRESULT hr;
+
+    TRACE( "(%p, %p)\n", iface, setting );
+
+    if (!setting) return E_POINTER;
+    if (FAILED(hr = get_shell_id( impl_from_IToastNotifier( iface ), &id ))) return hr;
+    return shell_get_setting( id, setting );
 }
 
 static HRESULT WINAPI toast_notifier_AddToSchedule( IToastNotifier *iface, IScheduledToastNotification *scheduled )
@@ -854,14 +883,19 @@ static const IToastNotifierVtbl toast_notifier_vtbl =
     toast_notifier_GetScheduledToastNotifications
 };
 
-static HRESULT create_toast_notifier( BOOL application, IToastNotifier **out )
+static HRESULT create_toast_notifier( HSTRING id, IToastNotifier **out )
 {
     struct toast_notifier *impl;
+    HRESULT hr;
 
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
 
     impl->IToastNotifier_iface.lpVtbl = &toast_notifier_vtbl;
-    impl->application = application;
+    if (FAILED(hr = WindowsDuplicateString( id, &impl->id )))
+    {
+        free( impl );
+        return hr;
+    }
     impl->ref = 1;
     *out = &impl->IToastNotifier_iface;
     return S_OK;

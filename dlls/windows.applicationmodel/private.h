@@ -100,6 +100,7 @@ extern IActivationFactory *resource_loader_factory;
 extern IActivationFactory *resource_manager_factory;
 extern IActivationFactory *resource_context_factory;
 HRESULT resource_manifest_string( const WCHAR *text, HSTRING *value );
+HRESULT resource_package_string( const WCHAR *root, const WCHAR *text, HSTRING *value );
 
 /* pri.c */
 #define PRI_QUALIFIER_TYPES 12
