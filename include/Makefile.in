@@ -1196,6 +1196,7 @@ SOURCES = \
 	wine/unixlib.h \
 	wine/vulkan.h \
 	wine/vulkan_driver.h \
+	wine/weakref.h \
 	wine/wex_accounts.h \
 	wine/wex_appx_record.h \
 	wine/wex_caller.h \
