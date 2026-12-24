@@ -2705,6 +2705,102 @@ static void test_end_to_end_server(void)
     CloseHandle(client);
 }
 
+/* a server that has the client's conversation ended instead of answering */
+static HWND ending_client;
+
+static LRESULT WINAPI ending_server_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
+{
+    UINT_PTR lo, hi;
+
+    switch (msg)
+    {
+    case WM_DDE_INITIATE:
+    {
+        char name[32] = "";
+
+        GlobalGetAtomNameA(LOWORD(lparam), name, sizeof(name));
+        if (strcmp(name, "TestDDEEnding")) return 0;
+        SendMessageA((HWND)wparam, WM_DDE_ACK, (WPARAM)hwnd,
+                     MAKELPARAM(GlobalAddAtomA("TestDDEEnding"), GlobalAddAtomA("TestDDETopic")));
+        return 0;
+    }
+    case WM_DDE_EXECUTE:
+        UnpackDDElParam(msg, lparam, &lo, &hi);
+        /* sent, but not waited for: DdeDisconnect waits for this window's WM_DDE_TERMINATE */
+        SendNotifyMessageA(ending_client, WM_APP, 0, 0);
+        return 0;
+    case WM_DDE_TERMINATE:
+        PostMessageA((HWND)wparam, WM_DDE_TERMINATE, (WPARAM)hwnd, 0);
+        return 0;
+    }
+    return DefWindowProcA(hwnd, msg, wparam, lparam);
+}
+
+static DWORD WINAPI ending_server_thread(void *event)
+{
+    WNDCLASSA wc = { .lpfnWndProc = ending_server_proc, .lpszClassName = "dde ending server" };
+    HWND hwnd;
+    MSG msg;
+
+    RegisterClassA(&wc);
+    hwnd = CreateWindowA(wc.lpszClassName, NULL, WS_POPUP, 0, 0, 0, 0, 0, 0, 0, 0);
+    SetEvent(event);
+    while (GetMessageA(&msg, 0, 0, 0)) DispatchMessageA(&msg);
+    DestroyWindow(hwnd);
+    return 0;
+}
+
+static LRESULT WINAPI ending_client_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
+{
+    if (msg == WM_APP)
+    {
+        HCONV conv = (HCONV)GetWindowLongPtrA(hwnd, GWLP_USERDATA);
+        ok(DdeDisconnect(conv), "DdeDisconnect failed\n");
+        return 0;
+    }
+    return DefWindowProcA(hwnd, msg, wparam, lparam);
+}
+
+static void test_disconnect_in_transaction(void)
+{
+    WNDCLASSA wc = { .lpfnWndProc = ending_client_proc, .lpszClassName = "dde ending client" };
+    static char command[] = "[Test]";
+    HANDLE thread, event = CreateEventA(NULL, FALSE, FALSE, NULL);
+    DWORD inst = 0, tid, start, res;
+    HSZ server, topic;
+    HDDEDATA ret;
+    HCONV conv;
+
+    RegisterClassA(&wc);
+    ending_client = CreateWindowA(wc.lpszClassName, NULL, WS_POPUP, 0, 0, 0, 0, 0, 0, 0, 0);
+    thread = CreateThread(NULL, 0, ending_server_thread, event, 0, &tid);
+    WaitForSingleObject(event, 5000);
+
+    res = DdeInitializeA(&inst, client_ddeml_callback, APPCMD_CLIENTONLY, 0);
+    ok(res == DMLERR_NO_ERROR, "got %lx\n", res);
+    server = DdeCreateStringHandleA(inst, "TestDDEEnding", CP_WINANSI);
+    topic = DdeCreateStringHandleA(inst, "TestDDETopic", CP_WINANSI);
+    conv = DdeConnect(inst, server, topic, NULL);
+    ok(conv != NULL, "no conversation, error %x\n", DdeGetLastError(inst));
+    SetWindowLongPtrA(ending_client, GWLP_USERDATA, (LONG_PTR)conv);
+
+    /* the server's sent message comes while this waits */
+    start = GetTickCount();
+    ret = DdeClientTransaction((BYTE *)command, sizeof(command), conv, NULL, 0, XTYP_EXECUTE, 3000, &res);
+    ok(!ret, "got %p\n", ret);
+    ok(GetTickCount() - start < 5000, "took %lu ms\n", GetTickCount() - start);
+    ok(HeapValidate(GetProcessHeap(), 0, NULL), "the heap is damaged\n");
+
+    DdeFreeStringHandle(inst, server);
+    DdeFreeStringHandle(inst, topic);
+    ok(DdeUninitialize(inst), "DdeUninitialize failed\n");
+    PostThreadMessageA(tid, WM_QUIT, 0, 0);
+    ok(!WaitForSingleObject(thread, 5000), "the server's thread did not end\n");
+    CloseHandle(thread);
+    CloseHandle(event);
+    DestroyWindow(ending_client);
+}
+
 START_TEST(dde)
 {
     int argc;
@@ -2756,6 +2852,7 @@ START_TEST(dde)
     test_dde_aw_transaction( TRUE, TRUE );
     test_dde_aw_transaction( FALSE, FALSE );
 
+    test_disconnect_in_transaction();
     test_DdeCreateDataHandle();
     test_DdeCreateStringHandle();
     test_FreeDDElParam();
