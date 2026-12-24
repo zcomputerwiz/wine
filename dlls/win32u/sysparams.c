@@ -3704,6 +3704,33 @@ RECT map_rect_raw_to_virt( RECT rect, UINT dpi_to )
     return rect;
 }
 
+/* map a monitor rect between the MDT_DEFAULT coordinates of two DPIs, 0 is the monitor's own. Not by way of the raw coordinates:
+ * those are the monitor's pixels, and a per-monitor-aware program sees the mode's when the mode is emulated (BINT-86). */
+RECT map_rect_virt( RECT rect, UINT dpi_from, UINT dpi_to )
+{
+    RECT pos = {rect.left, rect.top, rect.left, rect.top};
+    struct monitor *monitor;
+    struct ratio x, y;
+
+    if (!lock_display_devices( FALSE )) return rect;
+    if ((monitor = get_monitor_from_rect( pos, MONITOR_DEFAULTTONEAREST, dpi_from, MDT_DEFAULT )))
+    {
+        UINT dpi = monitor_get_dpi( monitor, &x, &y );
+        POINT shift;
+
+        if (!dpi_from) dpi_from = dpi;
+        if (!dpi_to) dpi_to = dpi;
+        shift = monitor_virt_shift( monitor, dpi_from );
+        OffsetRect( &rect, -shift.x, -shift.y );
+        rect = map_dpi_rect( rect, dpi_from, dpi_to );
+        shift = monitor_virt_shift( monitor, dpi_to );
+        OffsetRect( &rect, shift.x, shift.y );
+    }
+    unlock_display_devices();
+
+    return rect;
+}
+
 /* map a monitor rect from MDT_DEFAULT to MDT_RAW_DPI coordinates */
 RECT map_rect_virt_to_raw( RECT rect, UINT dpi_from )
 {

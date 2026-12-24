@@ -4090,14 +4090,11 @@ static void map_dpi_winpos( WINDOWPOS *winpos )
     UINT dpi_from = get_thread_dpi(), dpi_to = get_dpi_for_window( winpos->hwnd );
     BOOL to_raw = NTUSER_DPI_CONTEXT_IS_MONITOR_AWARE( get_window_dpi_awareness_context( winpos->hwnd ) );
 
-    /* A top-level window's position is in screen coordinates: between a per-monitor-aware side (raw pixels) and an
+    /* A top-level window's position is in screen coordinates: between a per-monitor-aware side (the monitor's DPI) and an
      * unaware or system-aware one, map through the monitor the rectangle is on (rule 11 of WINDOWS_MONITOR_DPI.md),
      * not around (0,0) with the ratio of the monitor the window is leaving. */
     if (!(get_window_long( winpos->hwnd, GWL_STYLE ) & WS_CHILD) && (!dpi_from) != to_raw)
-    {
-        if (!dpi_from) rect = map_rect_raw_to_virt( rect, dpi_to );
-        else rect = map_rect_virt_to_raw( rect, dpi_from );
-    }
+        rect = map_rect_virt( rect, dpi_from, to_raw ? 0 : dpi_to );
     else
     {
         if (!dpi_from) dpi_from = get_win_monitor_dpi( winpos->hwnd );
