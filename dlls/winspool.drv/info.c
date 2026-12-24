@@ -461,8 +461,9 @@ static void record_cups_ntstatus( NTSTATUS status, int ipp_status, const WCHAR *
 
 #define WINSPOOL_MUTEX_TIMEOUT_MS     5000
 #define WINSPOOL_CUPS_RETRY_MS        30000
+#define WINSPOOL_CUPS_SLOW_FAIL_MS    1000
 
-static LONG cups_unreachable_tick; /* 0 = reachable/unknown, non-zero = GetTickCount() of last unreachable */
+static LONG cups_unreachable_tick; /* 0 = reachable/unknown, non-zero = GetTickCount() of last slow unreachable */
 
 static void cups_mark_unreachable( void )
 {
@@ -487,31 +488,45 @@ static BOOL cups_is_unreachable_recently( void )
 
 static NTSTATUS cups_enum_printers_call( struct enum_printers_params *params )
 {
+    DWORD start;
     NTSTATUS status;
 
     if (cups_is_unreachable_recently())
         return STATUS_DEVICE_UNREACHABLE;
+    start = GetTickCount();
     status = UNIX_CALL( enum_printers, params );
     if (status == STATUS_DEVICE_UNREACHABLE)
-        cups_mark_unreachable();
+    {
+        if ((GetTickCount() - start) >= WINSPOOL_CUPS_SLOW_FAIL_MS)
+            cups_mark_unreachable();
+    }
     else if (status == STATUS_SUCCESS || status == STATUS_BUFFER_OVERFLOW)
+    {
         cups_mark_reachable();
+    }
     return status;
 }
 
 static NTSTATUS cups_get_ppd_call( const struct get_ppd_params *params )
 {
+    DWORD start;
     NTSTATUS status;
 
     if (!params->printer)
         return UNIX_CALL( get_ppd, (void *)params );
     if (cups_is_unreachable_recently())
         return STATUS_DEVICE_UNREACHABLE;
+    start = GetTickCount();
     status = UNIX_CALL( get_ppd, (void *)params );
     if (status == STATUS_DEVICE_UNREACHABLE)
-        cups_mark_unreachable();
+    {
+        if ((GetTickCount() - start) >= WINSPOOL_CUPS_SLOW_FAIL_MS)
+            cups_mark_unreachable();
+    }
     else if (status == STATUS_SUCCESS || status == STATUS_OBJECT_NAME_NOT_FOUND)
+    {
         cups_mark_reachable();
+    }
     return status;
 }
 
@@ -520,6 +535,7 @@ static NTSTATUS get_live_cups_status_ex( const WCHAR *name, struct cups_printer_
 {
     struct get_printer_status_params params;
     unsigned int out_size;
+    DWORD start;
     NTSTATUS status;
 
     if (!name || !name[0] || !info) return STATUS_INVALID_PARAMETER;
@@ -533,11 +549,17 @@ static NTSTATUS get_live_cups_status_ex( const WCHAR *name, struct cups_printer_
         return STATUS_DEVICE_UNREACHABLE;
     params.printer = name;
     params.info = info;
+    start = GetTickCount();
     status = UNIX_CALL( get_printer_status, &params );
     if (status == STATUS_DEVICE_UNREACHABLE)
-        cups_mark_unreachable();
+    {
+        if ((GetTickCount() - start) >= WINSPOOL_CUPS_SLOW_FAIL_MS)
+            cups_mark_unreachable();
+    }
     else if (status == STATUS_SUCCESS || status == STATUS_OBJECT_NAME_NOT_FOUND)
+    {
         cups_mark_reachable();
+    }
     return status;
 }
 
@@ -1285,22 +1307,46 @@ static WCHAR *get_ppd_filename( const WCHAR *dir, const WCHAR *file_name )
     return ppd;
 }
 
-static BOOL add_printer_driver( const WCHAR *name, const WCHAR *ppd_dir )
+static BOOL add_printer_driver( const WCHAR *name, const WCHAR *ppd_dir,
+                                BOOL allow_fallback, BOOL *used_fallback )
 {
     WCHAR *ppd = get_ppd_filename( ppd_dir, name );
     struct get_ppd_params ppd_params;
     UNICODE_STRING nt_ppd = { .Buffer = NULL };
     DRIVER_INFO_3W di3;
+    NTSTATUS ppd_status;
     unsigned int i;
     BOOL res = FALSE;
     WCHAR raw[] = L"RAW", driver_nt[] = L"wineps.drv", driver_9x[] = L"wineps16.drv";
 
+    if (used_fallback) *used_fallback = FALSE;
     if (!ppd) return FALSE;
     if (!RtlDosPathNameToNtPathName_U( ppd, &nt_ppd, NULL, NULL )) goto end;
 
     ppd_params.printer = name;
     ppd_params.ppd = nt_ppd.Buffer;
-    res = !cups_get_ppd_call( &ppd_params ) || get_internal_fallback_ppd( ppd );
+    ppd_status = cups_get_ppd_call( &ppd_params );
+    if (ppd_status == STATUS_SUCCESS)
+    {
+        res = TRUE;
+    }
+    else if (ppd_status == STATUS_OBJECT_NAME_NOT_FOUND ||
+             ppd_status == STATUS_NOT_SUPPORTED ||
+             ppd_status == STATUS_DLL_NOT_FOUND)
+    {
+        res = get_internal_fallback_ppd( ppd );
+    }
+    else if (allow_fallback)
+    {
+        res = get_internal_fallback_ppd( ppd );
+        if (res && used_fallback) *used_fallback = TRUE;
+    }
+    else
+    {
+        TRACE( "Skipping driver overwrite for %s after get_ppd status 0x%08lx\n",
+               debugstr_w( name ), ppd_status );
+        res = FALSE;
+    }
     if (!res) goto end;
 
     AddPrintProcessorW(NULL, NULL, driver_nt, (WCHAR *)L"wineps");
@@ -1455,12 +1501,14 @@ static BOOL init_unix_printers( void )
         }
         else
         {
+            BOOL used_fallback = FALSE;
+
             if (!ppd_dir && !(ppd_dir = get_ppd_dir()))
             {
                 complete_pass = FALSE;
                 break;
             }
-            if (!add_printer_driver( printer->name, ppd_dir )) continue;
+            if (!add_printer_driver( printer->name, ppd_dir, TRUE, &used_fallback )) continue;
 
             port = malloc( sizeof(L"CUPS:") + wcslen( printer->name ) * sizeof(WCHAR) );
             wcscpy( port, L"CUPS:" );
@@ -1479,7 +1527,20 @@ static BOOL init_unix_printers( void )
             pi2.pSepFile        = empty;
 
             added_printer = AddPrinterW( NULL, 2, (BYTE *)&pi2 );
-            if (added_printer) ClosePrinter( added_printer );
+            if (added_printer)
+            {
+                if (used_fallback)
+                {
+                    HKEY added_key;
+                    if (!open_printer_reg_key( printer->name, &added_key ))
+                    {
+                        DWORD pstatus = get_dword_from_reg( added_key, L"Status" );
+                        set_reg_DWORD( added_key, L"Status", pstatus | PRINTER_STATUS_DRIVER_UPDATE_NEEDED );
+                        RegCloseKey( added_key );
+                    }
+                }
+                ClosePrinter( added_printer );
+            }
             else if (GetLastError() != ERROR_PRINTER_ALREADY_EXISTS)
                 ERR( "printer '%s' not added by AddPrinter (error %ld)\n", debugstr_w( printer->name ), GetLastError() );
 
@@ -1559,6 +1620,92 @@ static void set_ppd_overrides( HANDLE printer )
     if (params.name != buffer) free( params.name );
 }
 
+static CRITICAL_SECTION printers_init_cs;
+static CRITICAL_SECTION_DEBUG printers_init_cs_debug =
+{
+    0, 0, &printers_init_cs,
+    { &printers_init_cs_debug.ProcessLocksList, &printers_init_cs_debug.ProcessLocksList },
+      0, 0, { (DWORD_PTR)(__FILE__ ": printers_init_cs") }
+};
+static CRITICAL_SECTION printers_init_cs = { &printers_init_cs_debug, -1, 0, 0, 0, 0 };
+
+struct driver_update_retry
+{
+    struct list entry;
+    DWORD last_fail_tick;
+    WCHAR name[1];
+};
+
+static struct list driver_update_retries = LIST_INIT( driver_update_retries );
+
+static BOOL driver_update_failed_recently( const WCHAR *name )
+{
+    struct driver_update_retry *item;
+    DWORD now = GetTickCount();
+    BOOL recent = FALSE;
+
+    if (!name || !name[0]) return FALSE;
+    EnterCriticalSection( &printers_init_cs );
+    LIST_FOR_EACH_ENTRY( item, &driver_update_retries, struct driver_update_retry, entry )
+    {
+        if (!wcsicmp( item->name, name ))
+        {
+            if ((now - item->last_fail_tick) < WINSPOOL_CUPS_RETRY_MS)
+                recent = TRUE;
+            break;
+        }
+    }
+    LeaveCriticalSection( &printers_init_cs );
+    return recent;
+}
+
+static void driver_update_mark_failed( const WCHAR *name )
+{
+    struct driver_update_retry *item;
+    DWORD tick = GetTickCount();
+    size_t len;
+
+    if (!name || !name[0]) return;
+    if (!tick) tick = 1;
+    EnterCriticalSection( &printers_init_cs );
+    LIST_FOR_EACH_ENTRY( item, &driver_update_retries, struct driver_update_retry, entry )
+    {
+        if (!wcsicmp( item->name, name ))
+        {
+            item->last_fail_tick = tick;
+            LeaveCriticalSection( &printers_init_cs );
+            return;
+        }
+    }
+    len = wcslen( name );
+    item = malloc( FIELD_OFFSET( struct driver_update_retry, name[len + 1] ) );
+    if (item)
+    {
+        item->last_fail_tick = tick;
+        memcpy( item->name, name, (len + 1) * sizeof(WCHAR) );
+        list_add_tail( &driver_update_retries, &item->entry );
+    }
+    LeaveCriticalSection( &printers_init_cs );
+}
+
+static void driver_update_clear_failed( const WCHAR *name )
+{
+    struct driver_update_retry *item;
+
+    if (!name || !name[0]) return;
+    EnterCriticalSection( &printers_init_cs );
+    LIST_FOR_EACH_ENTRY( item, &driver_update_retries, struct driver_update_retry, entry )
+    {
+        if (!wcsicmp( item->name, name ))
+        {
+            list_remove( &item->entry );
+            free( item );
+            break;
+        }
+    }
+    LeaveCriticalSection( &printers_init_cs );
+}
+
 static BOOL update_driver( HANDLE printer )
 {
     BOOL ret;
@@ -1569,16 +1716,18 @@ static BOOL update_driver( HANDLE printer )
     if (!(ppd_dir = get_ppd_dir())) return FALSE;
 
     TRACE( "updating driver %s\n", debugstr_w( name ) );
-    ret = add_printer_driver( name, ppd_dir );
+    ret = add_printer_driver( name, ppd_dir, FALSE, NULL );
 
     free( ppd_dir );
+
+    if (!ret) return FALSE;
 
     set_ppd_overrides( printer );
 
     /* call into the driver to update the devmode */
     DocumentPropertiesW( 0, printer, NULL, NULL, NULL, 0 );
 
-    return ret;
+    return TRUE;
 }
 
 static inline DWORD set_reg_szW(HKEY hkey, const WCHAR *keyname, const WCHAR *value)
@@ -1851,15 +2000,6 @@ static void old_printer_check( BOOL delete_phase )
     free(pi);
 }
 
-static CRITICAL_SECTION printers_init_cs;
-static CRITICAL_SECTION_DEBUG printers_init_cs_debug =
-{
-    0, 0, &printers_init_cs,
-    { &printers_init_cs_debug.ProcessLocksList, &printers_init_cs_debug.ProcessLocksList },
-      0, 0, { (DWORD_PTR)(__FILE__ ": printers_init_cs") }
-};
-static CRITICAL_SECTION printers_init_cs = { &printers_init_cs_debug, -1, 0, 0, 0, 0 };
-
 static HANDLE init_mutex;
 static HANDLE init_done_event;
 static LONG printers_loaded; /* 0 = pending/retry, 1 = loading, 2 = done */
@@ -2011,8 +2151,9 @@ static BOOL ensure_printers_loaded_ex( BOOL *skip_cups )
         (cups_is_unreachable_recently() ||
          (printers_last_fail_tick && (GetTickCount() - printers_last_fail_tick) < WINSPOOL_CUPS_RETRY_MS)))
     {
+        BOOL paused = cups_is_unreachable_recently();
         LeaveCriticalSection( &printers_init_cs );
-        if (skip_cups) *skip_cups = TRUE;
+        if (skip_cups) *skip_cups = paused;
         return FALSE;
     }
 
@@ -3003,9 +3144,10 @@ BOOL WINAPI OpenPrinter2W(LPWSTR name, HANDLE *printer,
     {
         DWORD deleting = 0, size = sizeof( deleting ), type;
         DWORD status;
+        const WCHAR *pname = get_opened_printer_name( *printer );
 
         RegQueryValueExW( key, May_Delete_Value, NULL, &type, (LPBYTE)&deleting, &size );
-        if (!skip_cups && !cups_is_unreachable_recently())
+        if (!skip_cups && !cups_is_unreachable_recently() && !driver_update_failed_recently( pname ))
         {
             HANDLE mutex = InterlockedCompareExchangePointer( &init_mutex, NULL, NULL );
             DWORD wait_res;
@@ -3019,11 +3161,33 @@ BOOL WINAPI OpenPrinter2W(LPWSTR name, HANDLE *printer,
             }
             else
             {
+                BOOL do_update;
                 status = get_dword_from_reg( key, L"Status" );
-                set_reg_DWORD( key, L"Status", status & ~PRINTER_STATUS_DRIVER_UPDATE_NEEDED );
+                do_update = !deleting && (status & PRINTER_STATUS_DRIVER_UPDATE_NEEDED) &&
+                            !driver_update_failed_recently( pname );
+                if (do_update)
+                    set_reg_DWORD( key, L"Status", status & ~PRINTER_STATUS_DRIVER_UPDATE_NEEDED );
                 if (locked) ReleaseMutex( mutex );
-                if (!deleting && (status & PRINTER_STATUS_DRIVER_UPDATE_NEEDED))
-                    update_driver( *printer );
+                if (do_update)
+                {
+                    if (update_driver( *printer ))
+                    {
+                        driver_update_clear_failed( pname );
+                    }
+                    else
+                    {
+                        driver_update_mark_failed( pname );
+                        wait_res = mutex ? WaitForSingleObject( mutex, WINSPOOL_MUTEX_TIMEOUT_MS ) : WAIT_FAILED;
+                        locked = (wait_res == WAIT_OBJECT_0 || wait_res == WAIT_ABANDONED);
+                        if (wait_res == WAIT_TIMEOUT)
+                        {
+                            cups_mark_unreachable();
+                        }
+                        status = get_dword_from_reg( key, L"Status" );
+                        set_reg_DWORD( key, L"Status", status | PRINTER_STATUS_DRIVER_UPDATE_NEEDED );
+                        if (locked) ReleaseMutex( mutex );
+                    }
+                }
             }
         }
         RegCloseKey( key );

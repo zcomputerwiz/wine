@@ -456,6 +456,11 @@ static NTSTATUS get_ppd( void *args )
 
         /* another program may be reading the old one: made beside it, then put in its place */
         if (!(new_ppd = malloc( strlen( unix_ppd ) + 32 ))) status = STATUS_NO_MEMORY;
+        else if (!pcupsGetPPD3 && !pcupsGetPPD)
+        {
+            status = STATUS_NOT_SUPPORTED;
+            free( new_ppd );
+        }
         else
         {
             http_t *http = CUPS_HTTP_DEFAULT;
@@ -473,14 +478,27 @@ static NTSTATUS get_ppd( void *args )
                 if (need_close) phttpClose( http );
                 if (http_status != HTTP_OK)
                 {
-                    if (http_status == HTTP_NOT_FOUND)
+                    int hs = (int)http_status;
+                    if (hs == HTTP_NOT_FOUND)
                     {
                         unlink( unix_ppd );
                         status = STATUS_OBJECT_NAME_NOT_FOUND;
                     }
-                    else
+                    else if (hs <= 0 || hs == 408 || hs == 502 || hs == 503 || hs == 504)
                     {
                         status = STATUS_DEVICE_UNREACHABLE;
+                    }
+                    else if (hs == 401 || hs == 403)
+                    {
+                        status = STATUS_ACCESS_DENIED;
+                    }
+                    else if (hs == 400)
+                    {
+                        status = STATUS_INVALID_PARAMETER;
+                    }
+                    else
+                    {
+                        status = STATUS_UNSUCCESSFUL;
                     }
                 }
                 else if (rename( new_ppd, unix_ppd )) status = STATUS_ACCESS_DENIED;
@@ -1121,15 +1139,29 @@ static NTSTATUS get_printer_status( void *args )
     if (!full.exists)
     {
         num = pcupsGetDests2 ? pcupsGetDests2( http, &dests ) : pcupsGetDests( &dests );
-        for (i = 0; i < num; i++)
+        if (num <= 0)
         {
-            if (!strcasecmp( dests[i].name, printer_name ) && !dests[i].instance)
+            int err = pcupsLastError ? (int)pcupsLastError() : WINE_IPP_STATUS_OK;
+            if (dests) pcupsFreeDests( 0, dests );
+            if (err >= WINE_IPP_STATUS_BAD_REQUEST && err != WINE_IPP_STATUS_NOT_FOUND)
             {
-                fill_status_from_dest( &full, &dests[i] );
-                break;
+                if (need_close) phttpClose( http );
+                free( printer_name );
+                return STATUS_DEVICE_UNREACHABLE;
             }
         }
-        if (dests) pcupsFreeDests( num, dests );
+        else
+        {
+            for (i = 0; i < num; i++)
+            {
+                if (!strcasecmp( dests[i].name, printer_name ) && !dests[i].instance)
+                {
+                    fill_status_from_dest( &full, &dests[i] );
+                    break;
+                }
+            }
+            if (dests) pcupsFreeDests( num, dests );
+        }
     }
 
     need_ipp = out_size > FIELD_OFFSET( struct cups_printer_status_info, is_default );
