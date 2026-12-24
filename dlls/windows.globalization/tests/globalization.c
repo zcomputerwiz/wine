@@ -59,6 +59,18 @@ static void check_interface_( unsigned int line, void *obj, const IID *iid )
     if (SUCCEEDED(hr)) IUnknown_Release( unk );
 }
 
+#define check_first_string( view, expect ) check_first_string_( __LINE__, view, expect )
+static void check_first_string_( unsigned int line, IVectorView_HSTRING *view, const WCHAR *expect )
+{
+    HSTRING str = NULL;
+    HRESULT hr;
+
+    hr = IVectorView_HSTRING_GetAt( view, 0, &str );
+    ok_(__FILE__, line)( hr == S_OK, "got hr %#lx.\n", hr );
+    ok_(__FILE__, line)( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), expect ), "got %s, expected %s.\n", debugstr_hstring( str ), debugstr_w( expect ) );
+    WindowsDeleteString( str );
+}
+
 static void test_GlobalizationPreferences(void)
 {
     static const WCHAR *class_name = L"Windows.System.UserProfile.GlobalizationPreferences";
@@ -68,15 +80,19 @@ static void test_GlobalizationPreferences(void)
     IActivationFactory *factory = NULL;
     IInspectable *inspectable = NULL, *tmp_inspectable = NULL;
     IAgileObject *agile_object = NULL, *tmp_agile_object = NULL;
-    WCHAR locale[LOCALE_NAME_MAX_LENGTH];
+    WCHAR locale[LOCALE_NAME_MAX_LENGTH], format[80] = {0}, currency[16] = {0}, first_day[8] = {0};
     HSTRING str, tmp_str;
+    enum DayOfWeek day;
     const WCHAR *buf;
     BOOLEAN found;
     HRESULT hr;
     UINT32 len;
     UINT32 i, size;
+    int ret;
 
     GetUserDefaultLocaleName(locale, LOCALE_NAME_MAX_LENGTH);
+    GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_STIMEFORMAT, format, ARRAY_SIZE(format));
+    GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_SINTLSYMBOL, currency, ARRAY_SIZE(currency));
 
     hr = WindowsCreateString(class_name, wcslen(class_name), &str);
     ok(hr == S_OK, "WindowsCreateString failed, hr %#lx\n", hr);
@@ -205,7 +221,8 @@ static void test_GlobalizationPreferences(void)
     size = 0xdeadbeef;
     hr = IVectorView_HSTRING_get_Size(calendars, &size);
     ok(hr == S_OK, "IVectorView_HSTRING_get_Size failed, hr %#lx\n", hr);
-    todo_wine ok(size != 0 && size != 0xdeadbeef, "IVectorView_HSTRING_get_Size returned %u\n", size);
+    ok(size != 0 && size != 0xdeadbeef, "IVectorView_HSTRING_get_Size returned %u\n", size);
+    check_first_string(calendars, L"GregorianCalendar");
 
     IVectorView_HSTRING_Release(calendars);
 
@@ -216,7 +233,8 @@ static void test_GlobalizationPreferences(void)
     size = 0xdeadbeef;
     hr = IVectorView_HSTRING_get_Size(clocks, &size);
     ok(hr == S_OK, "IVectorView_HSTRING_get_Size failed, hr %#lx\n", hr);
-    todo_wine ok(size != 0 && size != 0xdeadbeef, "IVectorView_HSTRING_get_Size returned %u\n", size);
+    ok(size != 0 && size != 0xdeadbeef, "IVectorView_HSTRING_get_Size returned %u\n", size);
+    check_first_string(clocks, wcschr(format, 'H') ? L"24HourClock" : L"12HourClock");
 
     IVectorView_HSTRING_Release(clocks);
 
@@ -227,10 +245,18 @@ static void test_GlobalizationPreferences(void)
     size = 0xdeadbeef;
     hr = IVectorView_HSTRING_get_Size(currencies, &size);
     ok(hr == S_OK, "IVectorView_HSTRING_get_Size failed, hr %#lx\n", hr);
-    todo_wine ok(size != 0 && size != 0xdeadbeef, "IVectorView_HSTRING_get_Size returned %u\n", size);
+    ok(size != 0 && size != 0xdeadbeef, "IVectorView_HSTRING_get_Size returned %u\n", size);
+    check_first_string(currencies, currency);
 
     IVectorView_HSTRING_Release(currencies);
 
+
+    ret = GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_IFIRSTDAYOFWEEK, first_day, ARRAY_SIZE(first_day));
+    ok(ret, "GetLocaleInfoEx failed, error %lu\n", GetLastError());
+    day = 0xdeadbeef;
+    hr = IGlobalizationPreferencesStatics_get_WeekStartsOn(preferences_statics, &day);
+    ok(hr == S_OK, "got hr %#lx\n", hr);
+    ok(day == (first_day[0] - '0' + 1) % 7, "got day %u, the locale's first day is %s\n", day, debugstr_w(first_day));
 
     IGlobalizationPreferencesStatics_Release(preferences_statics);
 
