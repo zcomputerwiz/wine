@@ -4252,6 +4252,23 @@ DECL_HANDLER(get_token_package)
     release_object( token );
 }
 
+/* may token make the owner in sd, if there is one, the owner of an object, a new one or one that exists? */
+int sd_check_owner( struct token *token, const struct security_descriptor *sd )
+{
+    const struct sid *owner = sd_get_owner( sd );
+    struct group *group;
+
+    if (!sd->owner_len || token_has_privilege( token, SeRestorePrivilege )) return 1;
+    if (equal_sid( owner, token->user )) return 1;  /* a deny-only user too (B201, as owner_allowed) */
+    LIST_FOR_EACH_ENTRY( group, &token->groups, struct group, entry )
+    {
+        if (!equal_sid( &group->sid, owner )) continue;
+        return (group->attrs & SE_GROUP_OWNER) && (group->attrs & SE_GROUP_ENABLED) &&
+               !(group->attrs & SE_GROUP_USE_FOR_DENY_ONLY);
+    }
+    return 0;
+}
+
 /* X5 (docs/SESSION0_CROSS_SERVER.md, C3): may token create an object with the descriptor sd? Windows' rules on
  * creation, the one helper for them (local creations use it while elevation is enforced, B177):
  * - the owner: the token's user, or a group of it that may own objects (SE_GROUP_OWNER, enabled, not deny-only); any
@@ -4267,21 +4284,7 @@ unsigned int sd_check_new_object( struct token *token, const struct security_des
     unsigned int i;
     int present;
 
-    if (sd->owner_len && !token_has_privilege( token, SeRestorePrivilege ))
-    {
-        const struct sid *owner = sd_get_owner( sd );
-        struct group *group;
-        int ok = equal_sid( owner, token->user );  /* a deny-only user too (B201, as owner_allowed) */
-
-        if (!ok) LIST_FOR_EACH_ENTRY( group, &token->groups, struct group, entry )
-        {
-            if (!equal_sid( &group->sid, owner )) continue;
-            ok = (group->attrs & SE_GROUP_OWNER) && (group->attrs & SE_GROUP_ENABLED) &&
-                 !(group->attrs & SE_GROUP_USE_FOR_DENY_ONLY);
-            break;
-        }
-        if (!ok) return STATUS_INVALID_OWNER;
-    }
+    if (!sd_check_owner( token, sd )) return STATUS_INVALID_OWNER;
     if (!(sacl = sd_get_sacl( sd, &present )) || !present) return STATUS_SUCCESS;
     for (i = 0, ace = ace_first( sacl ); i < sacl->count; i++, ace = ace_next( ace ))
     {

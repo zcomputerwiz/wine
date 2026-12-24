@@ -846,6 +846,15 @@ DECL_HANDLER(set_security_object)
 
     if (!(obj = get_security_handle_obj( req->handle, access ))) return;
 
+    /* an owner that the token may give, as at creation (new_object_sd_allowed) */
+    if ((req->security_info & OWNER_SECURITY_INFORMATION) && elevation_enforced() &&
+        !sd_check_owner( current->token ? current->token : current->process->token, sd ))
+    {
+        set_error( STATUS_INVALID_OWNER );
+        release_object( obj );
+        return;
+    }
+
     if (obj->ops->set_sd) obj->ops->set_sd( obj, sd, req->security_info );
     else default_set_sd( obj, sd, req->security_info );
 

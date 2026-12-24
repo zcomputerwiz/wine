@@ -3842,6 +3842,26 @@ static struct ace *new_key_ace( struct ace *out, const struct ace *ace, BOOL inh
     return inherit_ace( out, ace, inherited ? (ace->flags & inherit) | mark : ace->flags, ace->mask, NULL );
 }
 
+/* The descriptor of a new key that was given none and inherits nothing from a parent with a descriptor of its own, as on
+ * Windows: the creator owns it, and the creator, SYSTEM and Administrators have full access (measured; the default DACL
+ * of an ordinary token). The built-in descriptor would name Administrators as the owner, whoever made the key. */
+static int key_set_creator_sd( struct key *key, struct token *token )
+{
+    const struct sid *owner = token_get_owner( token );
+    const struct default_ace aces[] =
+    {
+        { &local_system_sid,   0, KEY_ALL_ACCESS },
+        { &builtin_admins_sid, 0, KEY_ALL_ACCESS },
+        { owner,               0, KEY_ALL_ACCESS },
+    };
+    int known = equal_sid( owner, &local_system_sid ) || equal_sid( owner, &builtin_admins_sid );
+    struct security_descriptor *sd = key_alloc_default_sd( aces, ARRAY_SIZE(aces) - known );
+    int ret = sd && set_sd_defaults_from_token( &key->obj, sd, DACL_SECURITY_INFORMATION, token );
+
+    free( sd );
+    return ret;
+}
+
 /* returns 0, with the error set, when the new key cannot get its DACL: it must not stay, as the default descriptor it has
  * until then can give more than the DACL would */
 static int key_inherit_sd( struct key *key, const struct security_descriptor *explicit_sd )
@@ -3876,7 +3896,8 @@ static int key_inherit_sd( struct key *key, const struct security_descriptor *ex
     {
         if (!(parent_dacl = sd_get_dacl( parent_sd, &present )) || !present) parent_dacl = NULL;
     }
-    if (!explicit_dacl && !parent_dacl) return 1;
+    if (!explicit_dacl && !parent_dacl)
+        return key->obj.sd || !parent || !parent->obj.sd || key_set_creator_sd( key, token );
     owner = key->obj.sd && key->obj.sd->owner_len ? sd_get_owner( key->obj.sd ) : token_get_owner( token );
     group = key->obj.sd && key->obj.sd->group_len ? sd_get_group( key->obj.sd ) : token_get_primary_group( token );
     extra = max( sid_len( owner ), sid_len( group ) );
@@ -3905,10 +3926,9 @@ static int key_inherit_sd( struct key *key, const struct security_descriptor *ex
             if (ace->flags & inherit) out = new_key_ace( out, ace, TRUE, owner, group, &count );
     if (!explicit_dacl && !count)
     {
-        /* nothing given and nothing inherited: the key keeps the default it has (Windows: the creator's default
-         * DACL), never an empty DACL that would deny everyone */
+        /* nothing given and nothing inherited: never an empty DACL that would deny everyone */
         free( sd );
-        return 1;
+        return key->obj.sd || !parent->obj.sd || key_set_creator_sd( key, token );
     }
     if ((char *)out - (char *)dacl > 0xffff)  /* an ACL's size has 16 bits */
     {
@@ -3919,7 +3939,7 @@ static int key_inherit_sd( struct key *key, const struct security_descriptor *ex
     dacl->count = count;
     dacl->size = (char *)out - (char *)dacl;
     sd->dacl_len = dacl->size;
-    ret = default_set_sd( &key->obj, sd, DACL_SECURITY_INFORMATION );
+    ret = set_sd_defaults_from_token( &key->obj, sd, DACL_SECURITY_INFORMATION, token );
     free( sd );
     return ret;
 }
@@ -4326,6 +4346,26 @@ DECL_HANDLER(set_registry_notification)
 }
 
 /* rename a registry key */
+/* what Windows asks of a key that is renamed, and of every key below it (measured) */
+static int check_rename_tree( struct key *key )
+{
+    unsigned int access = DELETE | KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS | KEY_NOTIFY;
+    int i;
+
+    if (!check_object_access( NULL, &key->obj, &access )) return FALSE;
+    for (i = 0; i <= key->last_subkey; i++) if (!check_rename_tree( key->subkeys[i] )) return FALSE;
+    return TRUE;
+}
+
+/* A renamed key is a new name below its parent: the right to create one is needed there. By the descriptors, whatever
+ * rights the handle has. */
+static int check_rename( struct key *key, struct key *parent )
+{
+    unsigned int access = KEY_CREATE_SUB_KEY;
+
+    return check_object_access( NULL, &parent->obj, &access ) && check_rename_tree( key );
+}
+
 DECL_HANDLER(rename_key)
 {
     struct unicode_str name = get_req_unicode_str();
@@ -4359,7 +4399,7 @@ DECL_HANDLER(rename_key)
                 return;
             }
         }
-        rename_key( key, name );
+        if (!elevation_enforced() || !parent || check_rename( key, parent )) rename_key( key, name );
         release_object( key );
     }
 }
