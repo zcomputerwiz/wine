@@ -554,8 +554,7 @@ static void test_CombineUri(void)
 
     hr = WindowsCreateString(L"sibling", wcslen(L"sibling"), &hrel);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    hr = IUriRuntimeClass_CombineUri(base_uri, hrel, NULL);
-    ok(hr == E_POINTER, "Got unexpected hr %#lx.\n", hr);
+    /* a NULL instance crashes on Windows */
 
     res = (void *)0xdeadbeef;
     hr = IUriRuntimeClassFactory_CreateWithRelativeUri(uri_factory, NULL, hrel, &res);
@@ -567,8 +566,7 @@ static void test_CombineUri(void)
     ok(hr == E_POINTER, "Got unexpected hr %#lx.\n", hr);
     ok(!res, "Expected NULL instance, got %p.\n", res);
 
-    hr = IUriRuntimeClassFactory_CreateWithRelativeUri(uri_factory, hbase, hrel, NULL);
-    ok(hr == E_POINTER, "Got unexpected hr %#lx.\n", hr);
+    /* a NULL instance crashes on Windows */
 
     /* Unmeasured on Windows: invalid base URI returns E_INVALIDARG and zero *instance. */
     hr = WindowsCreateString(L"not-a-uri", wcslen(L"not-a-uri"), &str);
