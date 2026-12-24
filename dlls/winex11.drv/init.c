@@ -627,6 +627,12 @@ static INT X11DRV_ExtEscape( PHYSDEV dev, INT escape, INT in_count, LPCVOID in_d
                     return TRUE;
                 }
                 break;
+            case X11DRV_RESET_KBD_GROUP:
+                return X11DRV_ResetKeyboardGroup();
+            case X11DRV_GET_KBD_GROUP:
+                if (out_data && out_count >= sizeof(struct x11drv_escape_kbd_group))
+                    return X11DRV_GetKeyboardGroup( out_data );
+                return FALSE;
             default:
                 break;
             }
