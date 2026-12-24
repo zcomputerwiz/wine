@@ -44,7 +44,14 @@ struct reader
 {
     const BYTE *data;
     UINT32 size;
+    UINT64 *decoded; /* characters of all strings read: entries can share a long string, or one without an end, and a small file
+                      * could take all memory; not more than the biggest file has */
 };
+
+static BOOL too_much( const struct reader *r )
+{
+    return *r->decoded > MAX_FILE_SIZE;
+}
 
 static BOOL in_file( const struct reader *r, UINT64 offset, UINT64 length )
 {
@@ -75,6 +82,8 @@ static WCHAR *read_string( const struct reader *r, UINT64 offset, UINT32 bytes, 
     UINT32 i, count;
 
     if (!in_file( r, offset, bytes )) return NULL;
+    *r->decoded += bytes;
+    if (too_much( r )) return NULL;
     if (wide)
     {
         count = bytes / 2;
@@ -103,6 +112,7 @@ static WCHAR *read_terminated( const struct reader *r, UINT64 offset, UINT64 end
 {
     UINT64 p = offset;
 
+    if (too_much( r )) return NULL;
     if (wide) while (p + 2 <= end && in_file( r, p, 2 ) && get16( r, p )) p += 2;
     else while (p < end && in_file( r, p, 1 ) && r->data[p]) p++;
     return read_string( r, offset, p - offset, wide, FALSE );
@@ -240,6 +250,7 @@ struct decisions
 static HRESULT read_decisions( const struct reader *r, const struct section *s, struct pri *pri, struct decisions *d )
 {
     UINT64 p = s->offset, qualifiers, distinct, values;
+    UINT32 *unknown;
     UINT32 distinct_count = get16( r, p ), qualifier_count = get16( r, p + 2 ), value_length = get16( r, p + 10 ), i;
 
     d->set_count = get16( r, p + 4 );
@@ -272,7 +283,19 @@ static HRESULT read_decisions( const struct reader *r, const struct section *s, 
         pri->qualifiers[i].value = read_terminated( r, values + 2 * (UINT64)offset, values + 2 * (UINT64)value_length, TRUE );
         if (!pri->qualifiers[i].value) return E_OUTOFMEMORY;
     }
-    return S_OK;
+
+    /* A set with a qualifier that the file does not have: refused. The index table has the numbers of sets too, so only the
+     * ranges of the sets are looked at; unknown[i] counts the entries before i that are no qualifier. */
+    if (!(unknown = malloc( (d->index_count + 1) * sizeof(*unknown) ))) return E_OUTOFMEMORY;
+    unknown[0] = 0;
+    for (i = 0; i < d->index_count; i++) unknown[i + 1] = unknown[i] + (get16( r, d->index + 2 * (UINT64)i ) >= qualifier_count);
+    for (i = 0; i < d->set_count; i++)
+    {
+        UINT32 set_first = get16( r, d->sets + 4 * (UINT64)i ), set_length = get16( r, d->sets + 4 * (UINT64)i + 2 );
+        if (set_first + set_length <= d->index_count && unknown[set_first + set_length] != unknown[set_first]) break;
+    }
+    free( unknown );
+    return i < d->set_count ? HRESULT_FROM_WIN32( ERROR_INVALID_DATA ) : S_OK;
 }
 
 /* the bytes of a data item */
@@ -343,7 +366,6 @@ static HRESULT read_map( const struct reader *r, const struct section *sections,
     UINT32 item_group_count, group_count, info_count;
     UINT32 candidate_count = get32( r, p + 20 ), embedded_length = get32( r, p + 24 ), extension_length = get32( r, p + 28 );
     UINT32 *info_of_item, i, j, done = 0, skipped = 0, covered = 0;
-    UINT64 decoded = 0;
 
     item_groups.count16 = get16( r, p + 12 );
     groups.count16 = get16( r, p + 14 );
@@ -435,7 +457,7 @@ static HRESULT read_map( const struct reader *r, const struct section *sections,
             struct pri_candidate *candidate = &pri->candidates[done];
             UINT64 c = candidates + 8 * (UINT64)(first + j), offset = 0;
             UINT32 set = get16( r, d->index + 2 * (UINT64)(set_first + j) ), type_index = r->data[c + 1], type, length = 0;
-            UINT32 q_first, q_count, k;
+            UINT32 q_first, q_count;
             BOOL found = FALSE;
 
             if (type_index >= type_count) continue;
@@ -454,15 +476,6 @@ static HRESULT read_map( const struct reader *r, const struct section *sections,
             }
             else FIXME( "candidate in another resource file not supported\n" );
             if (!found) continue;
-            /* candidates can share a long value: not more in all than the biggest file that is read */
-            if ((decoded += length) > MAX_FILE_SIZE)
-            {
-                free( info_of_item );
-                pri->candidate_count = done;
-                pri->item_count++;
-                return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
-            }
-
             if (!(candidate->value = decode_value( r, type, offset, length, &candidate->kind ))) continue;
             /* the qualifiers of the set, kept as indexes into pri->qualifiers */
             if (set >= d->set_count) q_first = q_count = 0;
@@ -472,8 +485,6 @@ static HRESULT read_map( const struct reader *r, const struct section *sections,
                 q_count = get16( r, d->sets + 4 * (UINT64)set + 2 );
                 if ((UINT64)q_first + q_count > d->index_count) q_first = q_count = 0;
             }
-            for (k = 0; k < q_count; k++) if (pri->set_qualifiers[q_first + k] >= pri->qualifier_count) break;
-            if (k < q_count) q_first = q_count = 0; /* a qualifier that the file does not have */
             candidate->qualifiers = &pri->set_qualifiers[q_first];
             candidate->qualifier_count = q_count;
             done++;
@@ -491,7 +502,8 @@ HRESULT pri_load( const WCHAR *root, struct pri **out )
 {
     struct section *sections = NULL;
     struct decisions decisions = {0};
-    struct reader r = {0};
+    UINT64 decoded = 0;
+    struct reader r = { .decoded = &decoded };
     WCHAR **names = NULL, *path;
     UINT32 name_count = 0, count, first, toc, i;
     struct pri *pri;
@@ -550,6 +562,7 @@ HRESULT pri_load( const WCHAR *root, struct pri **out )
     hr = S_OK;
 
 done:
+    if (too_much( &r )) hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
     if (names) for (i = 0; i < name_count; i++) free( names[i] );
     free( names );
     free( sections );

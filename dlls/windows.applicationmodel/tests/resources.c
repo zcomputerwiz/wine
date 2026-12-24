@@ -338,7 +338,7 @@ static void test_texts( enum variant variant )
         hr = IResourceManager_get_MainResourceMap( manager, &map );
         IResourceManager_Release( manager );
     }
-    if (variant == VARIANT_COUNTS)
+    if (variant != VARIANT_GOOD)
     {
         ok( FAILED( hr ), "a damaged file was read.\n" );
         if (SUCCEEDED( hr ) && map) IResourceMap_Release( map );
@@ -378,15 +378,13 @@ static void test_texts( enum variant variant )
             WindowsCreateString( name, wcslen( name ), &str );
             hr = IResourceMap_GetValueForContext( map, str, context, &candidate );
             WindowsDeleteString( str );
-            /* qualifiers that do not exist: nothing is read outside the file, which text comes is not defined */
-            if (variant == VARIANT_GOOD) ok( hr == S_OK && candidate, "got hr %#lx, candidate %p.\n", hr, candidate );
+            ok( hr == S_OK && candidate, "got hr %#lx, candidate %p.\n", hr, candidate );
             if (SUCCEEDED( hr ) && candidate)
             {
                 hr = IResourceCandidate_get_ValueAsString( candidate, &str );
                 ok( hr == S_OK, "got hr %#lx.\n", hr );
                 swprintf( want, ARRAY_SIZE(want), L"%s:%u", languages[l], i );
-                if (variant == VARIANT_GOOD)
-                    ok( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), want ), "got %s.\n", debugstr_hstring( str ) );
+                ok( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), want ), "got %s.\n", debugstr_hstring( str ) );
                 WindowsDeleteString( str );
                 IResourceCandidate_Release( candidate );
             }
