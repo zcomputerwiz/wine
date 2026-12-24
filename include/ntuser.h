@@ -43,6 +43,9 @@ typedef enum MONITOR_DPI_TYPE
     MDT_DEFAULT         = MDT_EFFECTIVE_DPI,
 } MONITOR_DPI_TYPE;
 
+/* fWinIni of SPI_GETNONCLIENTMETRICS: the caption heights that are set, not the larger ones of the frame style (DwmFrameStyle) */
+#define SPIF_WINE_SET_HEIGHTS 0x80000000
+
 typedef NTSTATUS (WINAPI *ntuser_callback)( void *args, ULONG len );
 NTSYSAPI NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_ptr, ULONG *ret_len );
 

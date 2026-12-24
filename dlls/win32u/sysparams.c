@@ -6924,6 +6924,7 @@ BOOL WINAPI NtUserSystemParametersInfo( UINT action, UINT val, void *ptr, UINT w
         }
         normalize_nonclientmetrics( nm );
         if (ret && get_hidden_padding()) nm->iBorderWidth += get_hidden_padding() - padded_border;
+        if (winini & SPIF_WINE_SET_HEIGHTS) break;
         nm->iCaptionHeight = max( nm->iCaptionHeight, get_modern_caption_height( get_system_dpi() ));
         nm->iSmCaptionHeight = max( nm->iSmCaptionHeight, get_modern_caption_height( get_system_dpi() ));
         break;
