@@ -228,7 +228,7 @@ static void refresh_printer_cache(IPrintersFolderImpl *folder)
     DWORD needed = 0, returned = 0;
     WCHAR def[256];
     DWORD def_len = ARRAY_SIZE(def);
-    BOOL ok = FALSE;
+    BOOL ok = FALSE, def_ok = FALSE;
     unsigned int attempt;
 
     if (!folder) return;
@@ -237,6 +237,7 @@ static void refresh_printer_cache(IPrintersFolderImpl *folder)
     {
         for (attempt = 0; attempt < 3; attempt++)
         {
+            DWORD err;
             needed = 0;
             returned = 0;
             if (api->pEnumPrintersW(PRINTER_ENUM_LOCAL, NULL, 2, NULL, 0, &needed, &returned))
@@ -253,9 +254,10 @@ static void refresh_printer_cache(IPrintersFolderImpl *folder)
                 ok = TRUE;
                 break;
             }
+            err = GetLastError();
             free(pi);
             pi = NULL;
-            if (GetLastError() != ERROR_INSUFFICIENT_BUFFER)
+            if (err != ERROR_INSUFFICIENT_BUFFER)
                 break;
         }
     }
@@ -263,24 +265,26 @@ static void refresh_printer_cache(IPrintersFolderImpl *folder)
     def[0] = 0;
     if (api && api->pGetDefaultPrinterW)
     {
-        if (!api->pGetDefaultPrinterW(def, &def_len))
+        if (api->pGetDefaultPrinterW(def, &def_len))
+            def_ok = TRUE;
+        else
             def[0] = 0;
     }
 
     EnterCriticalSection(&folder->cache_cs);
-    old_pi = folder->cache.info;
     if (ok)
     {
+        old_pi = folder->cache.info;
         folder->cache.info = pi;
         folder->cache.count = returned;
         pi = NULL;
     }
     else
     {
-        folder->cache.info = NULL;
-        folder->cache.count = 0;
+        old_pi = NULL;
     }
-    lstrcpynW(folder->cache.default_name, def, ARRAY_SIZE(folder->cache.default_name));
+    if (ok || def_ok)
+        lstrcpynW(folder->cache.default_name, def, ARRAY_SIZE(folder->cache.default_name));
     folder->cache.loaded = TRUE;
     LeaveCriticalSection(&folder->cache_cs);
 

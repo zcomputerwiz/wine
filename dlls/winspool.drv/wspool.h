@@ -29,7 +29,7 @@ extern HINSTANCE WINSPOOL_hInstance;
 extern PRINTPROVIDOR * backend;
 extern BOOL load_backend(void);
 
-extern BOOL WINSPOOL_LoadSystemPrinters(BOOL is_retry);
+extern BOOL WINSPOOL_LoadSystemPrinters(void);
 extern void WINSPOOL_EnsurePrintersLoaded(void);
 
 #define IDS_CAPTION       10

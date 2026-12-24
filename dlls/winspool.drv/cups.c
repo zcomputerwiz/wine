@@ -227,7 +227,8 @@ static cups_ptype_t cups_get_printer_type( const cups_dest_t *dest )
 }
 
 #define WINE_CUPS_CONNECT_TIMEOUT_MS 3000
-#define WINE_CUPS_IO_TIMEOUT_SEC     5.0
+#define WINE_CUPS_READ_TIMEOUT_SEC   5.0
+#define WINE_CUPS_WRITE_TIMEOUT_SEC  60.0
 
 static BOOL cups_server_reachable( void )
 {
@@ -244,7 +245,7 @@ static BOOL cups_server_reachable( void )
 /* Open a bounded HTTP/IPP connection to the configured CUPS server.
  * Returns FALSE if the server is unreachable or the connect attempt timed out/failed.
  * *out_http may stay CUPS_HTTP_DEFAULT only when libcups lacks httpConnect2/httpSetTimeout. */
-static BOOL cups_connect( http_t **out_http, BOOL *need_close )
+static BOOL cups_connect( http_t **out_http, BOOL *need_close, double io_timeout_sec )
 {
     *out_http = CUPS_HTTP_DEFAULT;
     *need_close = FALSE;
@@ -260,7 +261,7 @@ static BOOL cups_connect( http_t **out_http, BOOL *need_close )
                               pcupsEncryption ? pcupsEncryption() : (http_encryption_t)0,
                               1 /* blocking */, WINE_CUPS_CONNECT_TIMEOUT_MS, NULL );
         if (!http) return FALSE;
-        phttpSetTimeout( http, WINE_CUPS_IO_TIMEOUT_SEC, NULL, NULL );
+        phttpSetTimeout( http, io_timeout_sec, NULL, NULL );
         *out_http = http;
         *need_close = TRUE;
     }
@@ -272,12 +273,15 @@ static BOOL cups_is_scanner( cups_dest_t *dest )
     return cups_get_printer_type( dest ) & 0x2000000 /* CUPS_PRINTER_SCANNER */;
 }
 
+/* Exclude only dynamically discovered or temporary queues.
+ * Do not test CUPS_PRINTER_REMOTE (0x0002): a permanent queue explicitly
+ * configured to point at another CUPS server also sets CUPS_PRINTER_REMOTE. */
 static BOOL cups_is_discovered( const cups_dest_t *dest )
 {
     const char *val;
     cups_ptype_t ptype = cups_get_printer_type( dest );
 
-    if (ptype & (0x1000000 /* CUPS_PRINTER_DISCOVERED */ | 0x0002 /* CUPS_PRINTER_REMOTE */))
+    if (ptype & 0x1000000 /* CUPS_PRINTER_DISCOVERED */)
         return TRUE;
     val = pcupsGetOption( "printer-is-temporary", dest->num_options, dest->options );
     if (val && (!strcmp( val, "true" ) || !strcmp( val, "1" )))
@@ -349,7 +353,7 @@ static NTSTATUS enum_printers( void *args )
 
     *params->num = 0;
     if (!pcupsGetDests) return STATUS_NOT_SUPPORTED;
-    if (!cups_connect( &http, &need_close ))
+    if (!cups_connect( &http, &need_close, WINE_CUPS_READ_TIMEOUT_SEC ))
         return STATUS_DEVICE_UNREACHABLE;
 
     num = pcupsGetDests2 ? pcupsGetDests2( http, &dests ) : pcupsGetDests( &dests );
@@ -457,7 +461,7 @@ static NTSTATUS get_ppd( void *args )
             http_t *http = CUPS_HTTP_DEFAULT;
             BOOL need_close = FALSE;
 
-            if (!cups_connect( &http, &need_close ))
+            if (!cups_connect( &http, &need_close, WINE_CUPS_READ_TIMEOUT_SEC ))
             {
                 status = STATUS_DEVICE_UNREACHABLE;
             }
@@ -469,8 +473,15 @@ static NTSTATUS get_ppd( void *args )
                 if (need_close) phttpClose( http );
                 if (http_status != HTTP_OK)
                 {
-                    unlink( unix_ppd );
-                    status = STATUS_DEVICE_UNREACHABLE;
+                    if (http_status == HTTP_NOT_FOUND)
+                    {
+                        unlink( unix_ppd );
+                        status = STATUS_OBJECT_NAME_NOT_FOUND;
+                    }
+                    else
+                    {
+                        status = STATUS_DEVICE_UNREACHABLE;
+                    }
                 }
                 else if (rename( new_ppd, unix_ppd )) status = STATUS_ACCESS_DENIED;
                 if (status) unlink( new_ppd );
@@ -799,7 +810,7 @@ static NTSTATUS enum_jobs( void *args )
     if (params->error_msg && params->error_msg_len) params->error_msg[0] = 0;
     if (!pcupsGetJobs || !pcupsFreeJobs) return STATUS_NOT_SUPPORTED;
     if (!params->printer || !params->printer[0]) return STATUS_INVALID_PARAMETER;
-    if (!cups_connect( &http, &need_close )) return STATUS_DEVICE_UNREACHABLE;
+    if (!cups_connect( &http, &need_close, WINE_CUPS_READ_TIMEOUT_SEC )) return STATUS_DEVICE_UNREACHABLE;
 
     printer_name = wstr_to_utf8( params->printer );
     if (!printer_name)
@@ -872,7 +883,7 @@ static NTSTATUS printer_op( void *args )
     if (params->ipp_status) *params->ipp_status = 0;
     if (params->error_msg && params->error_msg_len) params->error_msg[0] = 0;
     if (!params->printer || !params->printer[0]) return STATUS_INVALID_PARAMETER;
-    if (!cups_connect( &http, &need_close )) return STATUS_DEVICE_UNREACHABLE;
+    if (!cups_connect( &http, &need_close, WINE_CUPS_WRITE_TIMEOUT_SEC )) return STATUS_DEVICE_UNREACHABLE;
 
     printer_name = wstr_to_utf8( params->printer );
     if (!printer_name)
@@ -976,7 +987,7 @@ static NTSTATUS job_op( void *args )
     if (params->error_msg && params->error_msg_len) params->error_msg[0] = 0;
     if (!params->job_id) return STATUS_INVALID_PARAMETER;
     if (!have_ipp_funcs()) return STATUS_NOT_SUPPORTED;
-    if (!cups_connect( &http, &need_close )) return STATUS_DEVICE_UNREACHABLE;
+    if (!cups_connect( &http, &need_close, WINE_CUPS_WRITE_TIMEOUT_SEC )) return STATUS_DEVICE_UNREACHABLE;
 
     switch (params->op)
     {
@@ -1079,7 +1090,7 @@ static NTSTATUS get_printer_status( void *args )
     copy_status_bounded( info, &full, out_size );
 
     if (!pcupsGetDests) return STATUS_NOT_SUPPORTED;
-    if (!cups_connect( &http, &need_close )) return STATUS_DEVICE_UNREACHABLE;
+    if (!cups_connect( &http, &need_close, WINE_CUPS_READ_TIMEOUT_SEC )) return STATUS_DEVICE_UNREACHABLE;
 
     printer_name = wstr_to_utf8( params->printer );
     if (!printer_name)
@@ -1272,7 +1283,7 @@ static NTSTATUS add_printer( void *args )
     if (!have_ipp_funcs() || !pippAddBoolean) return STATUS_NOT_SUPPORTED;
     if (!params->name || !params->name[0] || !params->device_uri || !params->device_uri[0])
         return STATUS_INVALID_PARAMETER;
-    if (!cups_connect( &http, &need_close )) return STATUS_DEVICE_UNREACHABLE;
+    if (!cups_connect( &http, &need_close, WINE_CUPS_WRITE_TIMEOUT_SEC )) return STATUS_DEVICE_UNREACHABLE;
 
     name = wstr_to_utf8( params->name );
     device_uri = wstr_to_utf8( params->device_uri );
