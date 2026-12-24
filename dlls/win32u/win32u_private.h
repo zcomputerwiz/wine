@@ -170,6 +170,7 @@ extern LRESULT scroll_bar_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARA
                                        BOOL ansi );
 extern void set_standard_scroll_painted( HWND hwnd, int bar, BOOL painted );
 extern void track_scroll_bar( HWND hwnd, int scrollbar, POINT pt );
+extern void update_scroll_hover( HWND hwnd, int bar );
 
 /* sysparams.c */
 extern void set_gui_thread(void);
