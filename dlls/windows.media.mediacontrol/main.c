@@ -21,6 +21,7 @@
 #include "private.h"
 
 #include "wine/debug.h"
+#include "wine/weakref.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(mediacontrol);
 
@@ -123,7 +124,7 @@ struct music_properties
 {
     IMusicDisplayProperties IMusicDisplayProperties_iface;
     IMusicDisplayProperties2 IMusicDisplayProperties2_iface;
-    LONG ref;
+    struct weak_reference_source weak_source;
 
     HSTRING album_title;
     HSTRING artist;
@@ -158,6 +159,13 @@ static HRESULT WINAPI music_properties_QueryInterface( IMusicDisplayProperties *
         return S_OK;
     }
 
+    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+    {
+        *out = &impl->weak_source.IWeakReferenceSource_iface;
+        IWeakReferenceSource_AddRef( *out );
+        return S_OK;
+    }
+
     FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
     *out = NULL;
     return E_NOINTERFACE;
@@ -166,7 +174,7 @@ static HRESULT WINAPI music_properties_QueryInterface( IMusicDisplayProperties *
 static ULONG WINAPI music_properties_AddRef( IMusicDisplayProperties *iface )
 {
     struct music_properties *impl = impl_from_IMusicDisplayProperties( iface );
-    ULONG ref = InterlockedIncrement( &impl->ref );
+    ULONG ref = weak_reference_strong_add_ref( &impl->weak_source );
     TRACE( "iface %p increasing refcount to %lu.\n", iface, ref );
     return ref;
 }
@@ -174,7 +182,7 @@ static ULONG WINAPI music_properties_AddRef( IMusicDisplayProperties *iface )
 static ULONG WINAPI music_properties_Release( IMusicDisplayProperties *iface )
 {
     struct music_properties *impl = impl_from_IMusicDisplayProperties( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_source );
 
     TRACE( "iface %p decreasing refcount to %lu.\n", iface, ref );
 
@@ -321,7 +329,7 @@ static const struct IMusicDisplayProperties2Vtbl music_properties2_vtbl =
 struct display_updater
 {
     ISystemMediaTransportControlsDisplayUpdater ISystemMediaTransportControlsDisplayUpdater_iface;
-    LONG ref;
+    struct weak_reference_source weak_source;
 
     MediaPlaybackType playback_type;
 };
@@ -347,6 +355,13 @@ static HRESULT WINAPI display_updater_QueryInterface( ISystemMediaTransportContr
         return S_OK;
     }
 
+    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+    {
+        *out = &impl->weak_source.IWeakReferenceSource_iface;
+        IWeakReferenceSource_AddRef( *out );
+        return S_OK;
+    }
+
     FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
     *out = NULL;
     return E_NOINTERFACE;
@@ -355,7 +370,7 @@ static HRESULT WINAPI display_updater_QueryInterface( ISystemMediaTransportContr
 static ULONG WINAPI display_updater_AddRef( ISystemMediaTransportControlsDisplayUpdater *iface )
 {
     struct display_updater *impl = impl_from_ISystemMediaTransportControlsDisplayUpdater( iface );
-    ULONG ref = InterlockedIncrement( &impl->ref );
+    ULONG ref = weak_reference_strong_add_ref( &impl->weak_source );
     TRACE( "iface %p increasing refcount to %lu.\n", iface, ref );
     return ref;
 }
@@ -363,7 +378,7 @@ static ULONG WINAPI display_updater_AddRef( ISystemMediaTransportControlsDisplay
 static ULONG WINAPI display_updater_Release( ISystemMediaTransportControlsDisplayUpdater *iface )
 {
     struct display_updater *impl = impl_from_ISystemMediaTransportControlsDisplayUpdater( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_source );
 
     TRACE( "iface %p decreasing refcount to %lu.\n", iface, ref );
 
@@ -439,6 +454,7 @@ static HRESULT WINAPI display_updater_put_Thumbnail( ISystemMediaTransportContro
 static HRESULT WINAPI display_updater_get_MusicProperties( ISystemMediaTransportControlsDisplayUpdater *iface, IMusicDisplayProperties **value )
 {
     struct music_properties *impl;
+    HRESULT hr;
 
     TRACE( "iface %p, value %p\n", iface, value );
 
@@ -446,7 +462,11 @@ static HRESULT WINAPI display_updater_get_MusicProperties( ISystemMediaTransport
 
     impl->IMusicDisplayProperties_iface.lpVtbl = &music_properties_vtbl;
     impl->IMusicDisplayProperties2_iface.lpVtbl = &music_properties2_vtbl;
-    impl->ref = 1;
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_source, (IUnknown *)&impl->IMusicDisplayProperties_iface )))
+    {
+        free( impl );
+        return hr;
+    }
 
     *value = &impl->IMusicDisplayProperties_iface;
     TRACE( "created IMusicDisplayProperties %p.\n", *value );
@@ -511,7 +531,7 @@ static const struct ISystemMediaTransportControlsDisplayUpdaterVtbl display_upda
 struct media_control
 {
     ISystemMediaTransportControls ISystemMediaTransportControls_iface;
-    LONG ref;
+    struct weak_reference_source weak_source;
 
     HWND window;
     MediaPlaybackStatus media_playback_status;
@@ -544,6 +564,13 @@ static HRESULT WINAPI media_control_QueryInterface( ISystemMediaTransportControl
         return S_OK;
     }
 
+    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+    {
+        *out = &impl->weak_source.IWeakReferenceSource_iface;
+        IWeakReferenceSource_AddRef( *out );
+        return S_OK;
+    }
+
     FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
     *out = NULL;
     return E_NOINTERFACE;
@@ -552,7 +579,7 @@ static HRESULT WINAPI media_control_QueryInterface( ISystemMediaTransportControl
 static ULONG WINAPI media_control_AddRef( ISystemMediaTransportControls *iface )
 {
     struct media_control *impl = impl_from_ISystemMediaTransportControls( iface );
-    ULONG ref = InterlockedIncrement( &impl->ref );
+    ULONG ref = weak_reference_strong_add_ref( &impl->weak_source );
     TRACE( "iface %p increasing refcount to %lu.\n", iface, ref );
     return ref;
 }
@@ -560,7 +587,7 @@ static ULONG WINAPI media_control_AddRef( ISystemMediaTransportControls *iface )
 static ULONG WINAPI media_control_Release( ISystemMediaTransportControls *iface )
 {
     struct media_control *impl = impl_from_ISystemMediaTransportControls( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_source );
 
     TRACE( "iface %p decreasing refcount to %lu.\n", iface, ref );
 
@@ -610,13 +637,18 @@ static HRESULT WINAPI media_control_put_PlaybackStatus( ISystemMediaTransportCon
 static HRESULT WINAPI media_control_get_DisplayUpdater( ISystemMediaTransportControls *iface, ISystemMediaTransportControlsDisplayUpdater **value )
 {
     struct display_updater *impl;
+    HRESULT hr;
 
     FIXME( "iface %p, value %p semi-stub!\n", iface, value );
 
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
 
     impl->ISystemMediaTransportControlsDisplayUpdater_iface.lpVtbl = &display_updater_vtbl;
-    impl->ref = 1;
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_source, (IUnknown *)&impl->ISystemMediaTransportControlsDisplayUpdater_iface )))
+    {
+        free( impl );
+        return hr;
+    }
 
     *value = &impl->ISystemMediaTransportControlsDisplayUpdater_iface;
     TRACE( "created ISystemMediaTransportControlsDisplayUpdater %p.\n", *value );
@@ -891,12 +923,15 @@ static HRESULT WINAPI media_control_statics_GetForWindow( ISystemMediaTransportC
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
 
     impl->ISystemMediaTransportControls_iface.lpVtbl = &media_control_vtbl;
-    impl->ref = 2;
     impl->window = window;
-
-    TRACE( "created ISystemMediaTransportControls %p.\n", *control );
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_source, (IUnknown *)&impl->ISystemMediaTransportControls_iface )))
+    {
+        free( impl );
+        return hr;
+    }
 
     hr = ISystemMediaTransportControls_QueryInterface( &impl->ISystemMediaTransportControls_iface, riid, control );
+    if (SUCCEEDED(hr)) TRACE( "created ISystemMediaTransportControls %p.\n", *control );
     ISystemMediaTransportControls_Release( &impl->ISystemMediaTransportControls_iface );
     return hr;
 }
