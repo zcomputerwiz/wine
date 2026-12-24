@@ -214,7 +214,8 @@ static HRESULT add_handler( struct toast *impl, enum toast_event event, IUnknown
     if (SUCCEEDED(IUnknown_QueryInterface( handler, &IID_IAgileObject, (void **)&agile )))
     {
         IAgileObject_Release( agile );
-        IUnknown_AddRef( (entry->handler = handler) );
+        entry->handler = handler;
+        IUnknown_AddRef( handler );
     }
     else if (FAILED(hr = RoGetAgileReference( AGILEREFERENCE_DEFAULT, iid, handler, &entry->reference )))
     {
@@ -736,7 +737,11 @@ static void CALLBACK raise_callback( TP_CALLBACK_INSTANCE *instance, void *conte
         if (i && (handlers = calloc( i, sizeof(*handlers) )))
             LIST_FOR_EACH_ENTRY( entry, &toast->handlers[raise->event], struct handler, entry )
             {
-                if (entry->handler) IUnknown_AddRef( (IUnknown *)(handlers[count] = (toast_handler *)entry->handler) );
+                if (entry->handler)
+                {
+                    handlers[count] = (toast_handler *)entry->handler;
+                    IUnknown_AddRef( entry->handler );
+                }
                 else if (FAILED(IAgileReference_Resolve( entry->reference, entry->iid, (void **)&handlers[count] ))) continue;
                 count++;
             }

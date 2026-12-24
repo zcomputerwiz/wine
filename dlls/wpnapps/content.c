@@ -25,6 +25,7 @@
 #include <winbase.h>
 #include <winnls.h>
 #include <objbase.h>
+#include <initguid.h>
 #include <roapi.h>
 #include <winstring.h>
 #include <appmodel.h>
