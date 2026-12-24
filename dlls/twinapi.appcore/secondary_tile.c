@@ -258,30 +258,47 @@ static const IIterable_SecondaryTileVtbl iterable_vtbl =
 
 /* ---- SecondaryTile's statics ---- */
 
+/* tiles belong to an application of a package: Windows has this error for any other program */
+static HRESULT check_application(void)
+{
+    WCHAR id[128];
+
+    return get_application_id( id, ARRAY_SIZE(id) ) ? S_OK : HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
+}
+
 static HRESULT WINAPI tile_statics_Exists( ISecondaryTileStatics *iface, HSTRING tile_id, boolean *exists )
 {
     TRACE( "iface %p, tile_id %s, exists %p.\n", iface, debugstr_hstring( tile_id ), exists );
     *exists = FALSE;
-    return S_OK;
+    return check_application();
+}
+
+static HRESULT find_all( IAsyncOperation_IVectorView_SecondaryTile **operation )
+{
+    HRESULT hr;
+
+    *operation = NULL;
+    if (FAILED(hr = check_application())) return hr;
+    return async_secondary_tiles_completed( &empty_view, S_OK, operation );
 }
 
 static HRESULT WINAPI tile_statics_FindAllAsync( ISecondaryTileStatics *iface, IAsyncOperation_IVectorView_SecondaryTile **operation )
 {
     TRACE( "iface %p, operation %p.\n", iface, operation );
-    return async_secondary_tiles_completed( &empty_view, S_OK, operation );
+    return find_all( operation );
 }
 
 static HRESULT WINAPI tile_statics_FindAllForApplicationAsync( ISecondaryTileStatics *iface, HSTRING application_id,
                                                                IAsyncOperation_IVectorView_SecondaryTile **operation )
 {
     TRACE( "iface %p, application_id %s, operation %p.\n", iface, debugstr_hstring( application_id ), operation );
-    return async_secondary_tiles_completed( &empty_view, S_OK, operation );
+    return find_all( operation );
 }
 
 static HRESULT WINAPI tile_statics_FindAllForPackageAsync( ISecondaryTileStatics *iface, IAsyncOperation_IVectorView_SecondaryTile **operation )
 {
     TRACE( "iface %p, operation %p.\n", iface, operation );
-    return async_secondary_tiles_completed( &empty_view, S_OK, operation );
+    return find_all( operation );
 }
 
 DEFINE_STATICS_IINSPECTABLE( tile_statics, ISecondaryTileStatics )
