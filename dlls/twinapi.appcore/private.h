@@ -162,6 +162,7 @@ HRESULT user_create( IUser **out );
 HSTRING user_get_id( IUser *user );
 HRESULT user_vector_view_create( IUser *const *items, UINT32 count, IVectorView_User **out );
 extern IActivationFactory *user_factory;
+extern IActivationFactory *user_picker_factory;
 extern IActivationFactory *named_policy_factory;
 extern IActivationFactory *memory_manager_factory;
 extern IActivationFactory *launcher_factory;

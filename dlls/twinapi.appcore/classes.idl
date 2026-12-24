@@ -51,6 +51,7 @@ namespace Windows.System {
     runtimeclass Launcher;
     runtimeclass MemoryManager;
     runtimeclass User;
+    runtimeclass UserPicker;
 }
 namespace Windows.ApplicationModel.UserActivities {
     runtimeclass UserActivity;
