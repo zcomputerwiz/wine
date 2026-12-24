@@ -1213,7 +1213,8 @@ HDDEDATA WINAPI DdeClientTransaction(LPBYTE pData, DWORD cbData, HCONV hConv, HS
     }
 
     hDdeData = WDML_ClientHandle(pConv, pXAct, dwTimeout, pdwResult);
-    if (dwTimeout != TIMEOUT_ASYNC)
+    /* a window procedure that ran during the wait can have ended the conversation: its transactions went with it */
+    if (dwTimeout != TIMEOUT_ASYNC && WDML_GetConv(hConv, FALSE) == pConv)
     {
         WDML_UnQueueTransaction(pConv, pXAct);
         WDML_FreeTransaction(pConv->instance, pXAct, TRUE);
