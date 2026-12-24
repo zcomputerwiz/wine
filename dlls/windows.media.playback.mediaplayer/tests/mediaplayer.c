@@ -1001,10 +1001,27 @@ static void test_MediaPlayer_settings(void)
     check_events( "" );
     hr = IMediaPlayer_get_PlaybackRate( player, &value );
     ok( hr == S_OK && value == 2.0, "got hr %#lx, %f.\n", hr, value );
-    /* and another source forgets it */
+    hr = IMediaPlayer_put_PlaybackRate( player, 1.0 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_events( "R" );
+
+    /* another source right after it: one failure, for the second. No handler gets further than its first line until then */
+    EnterCriticalSection( &events_cs );
     hr = IMediaPlayer_SetUriSource( player, uri );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
-    IUriRuntimeClass_Release( uri );
+    hr = IMediaPlayer_SetUriSource( player, uri );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    LeaveCriticalSection( &events_cs );
+    check_events( "SSF" );
+
+    /* a source forgets the Play() for the one before */
+    hr = IMediaPlayer_Play( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer_put_PlaybackRate( player, 2.0 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_events( "R" );
+    hr = IMediaPlayer_SetUriSource( player, uri );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
     check_events( "RSSF" );
     hr = IMediaPlayer_Pause( player );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
@@ -1029,6 +1046,39 @@ static void test_MediaPlayer_settings(void)
     hr = IMediaPlayer_Pause( player );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     check_events( "" );
+
+    /* but not the one that came when there was none */
+    hr = IMediaPlayer_SetUriSource( player, NULL );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer_Play( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_events( "" );
+    hr = IMediaPlayer_SetUriSource( player, uri );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_events( "SSF" );
+    hr = IMediaPlayer_Pause( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_events( "S" );
+    ok( events_state == MediaPlayerState_Paused, "got %d.\n", events_state );
+
+    /* no failure when there is no source any more; whether Opening has been seen depends on the time */
+    EnterCriticalSection( &events_cs );
+    hr = IMediaPlayer_SetUriSource( player, uri );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer_SetUriSource( player, NULL );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    LeaveCriticalSection( &events_cs );
+    Sleep( 300 );
+    EnterCriticalSection( &events_cs );
+    ok( !events[0] || !strcmp( events, "SS" ) || broken( !strcmp( events, "S" ) ) /* Windows can stay at Opening */, "got events %s.\n", debugstr_a( events ) );
+    memset( events, 0, sizeof(events) );
+    events_count = 0;
+    ResetEvent( events_changed );
+    LeaveCriticalSection( &events_cs );
+    hr = IMediaPlayer_get_CurrentState( player, &state );
+    ok( hr == S_OK && (state == MediaPlayerState_Closed || state == MediaPlayerState_Paused || broken( state == MediaPlayerState_Opening )),
+        "got hr %#lx, %d.\n", hr, state );
+    IUriRuntimeClass_Release( uri );
 
     /* closed */
     hr = IClosable_Close( closable );

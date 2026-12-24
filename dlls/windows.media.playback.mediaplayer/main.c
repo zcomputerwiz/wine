@@ -58,6 +58,7 @@ struct change
     enum player_event event;
     MediaPlayerState state;
     IInspectable *args;
+    BOOL of_source; /* about opening the source, so nobody wants it any more when there is another one */
 };
 
 struct media_player
@@ -110,6 +111,7 @@ static struct change *next_change( struct media_player *impl )
     {
         list_remove( entry );
         change = LIST_ENTRY( entry, struct change, entry );
+        if (change->event == EVENT_CURRENT_STATE_CHANGED) impl->state = change->state;
     }
     else impl->delivering = FALSE;
     LeaveCriticalSection( &impl->cs );
@@ -128,7 +130,6 @@ static void CALLBACK deliver_changes( TP_CALLBACK_INSTANCE *instance, void *cont
         UINT32 i, count = 0;
 
         EnterCriticalSection( &impl->cs );
-        if (change->event == EVENT_CURRENT_STATE_CHANGED) impl->state = change->state;
         if (!impl->closed && impl->handler_count && (handlers = malloc( impl->handler_count * sizeof(*handlers) )))
         {
             for (i = 0; i < impl->handler_count; i++)
@@ -153,7 +154,7 @@ static void CALLBACK deliver_changes( TP_CALLBACK_INSTANCE *instance, void *cont
 }
 
 /* in the critical section; takes the reference to args */
-static void queue_change( struct media_player *impl, enum player_event event, MediaPlayerState state, IInspectable *args )
+static void queue_change( struct media_player *impl, enum player_event event, MediaPlayerState state, IInspectable *args, BOOL of_source )
 {
     struct change *change;
 
@@ -165,6 +166,7 @@ static void queue_change( struct media_player *impl, enum player_event event, Me
     change->event = event;
     change->state = state;
     change->args = args;
+    change->of_source = of_source;
     list_add_tail( &impl->changes, &change->entry );
     if (impl->delivering) return;
     IMediaPlayer_AddRef( &impl->IMediaPlayer_iface );
@@ -172,19 +174,36 @@ static void queue_change( struct media_player *impl, enum player_event event, Me
     else IMediaPlayer_Release( &impl->IMediaPlayer_iface );
 }
 
-static void queue_state( struct media_player *impl, MediaPlayerState state )
+/* what is not delivered yet about the source that goes away */
+static void drop_source_changes( struct media_player *impl )
+{
+    struct change *change, *next;
+
+    impl->next_state = impl->state;
+    LIST_FOR_EACH_ENTRY_SAFE( change, next, &impl->changes, struct change, entry )
+    {
+        if (change->of_source)
+        {
+            list_remove( &change->entry );
+            free_change( change );
+        }
+        else if (change->event == EVENT_CURRENT_STATE_CHANGED) impl->next_state = change->state;
+    }
+}
+
+static void queue_state( struct media_player *impl, MediaPlayerState state, BOOL of_source )
 {
     if (impl->next_state == state) return;
     impl->next_state = state;
-    queue_change( impl, EVENT_CURRENT_STATE_CHANGED, state, NULL );
+    queue_change( impl, EVENT_CURRENT_STATE_CHANGED, state, NULL, of_source );
 }
 
-static void queue_failed( struct media_player *impl, MediaPlayerError error, HRESULT extended )
+static void queue_failed( struct media_player *impl, MediaPlayerError error, HRESULT extended, BOOL of_source )
 {
     IInspectable *args;
 
     if (SUCCEEDED(media_player_failed_args_create( error, extended, &args )))
-        queue_change( impl, EVENT_MEDIA_FAILED, 0, args );
+        queue_change( impl, EVENT_MEDIA_FAILED, 0, args, of_source );
 }
 
 static void set_rate( struct media_player *impl, DOUBLE rate )
@@ -194,7 +213,7 @@ static void set_rate( struct media_player *impl, DOUBLE rate )
     if (impl->rate == rate) return;
     impl->rate = rate;
     if (SUCCEEDED(media_player_rate_changed_args_create( rate, &args )))
-        queue_change( impl, EVENT_RATE_CHANGED, 0, args );
+        queue_change( impl, EVENT_RATE_CHANGED, 0, args, FALSE );
 }
 
 static HRESULT add_handler( struct media_player *impl, enum player_event event, void *handler, EventRegistrationToken *token )
@@ -479,7 +498,7 @@ static HRESULT WINAPI media_player_put_IsMuted( IMediaPlayer *iface, boolean val
     else if (impl->muted != !!value)
     {
         impl->muted = !!value;
-        queue_change( impl, EVENT_VOLUME_CHANGED, 0, NULL );
+        queue_change( impl, EVENT_VOLUME_CHANGED, 0, NULL, FALSE );
     }
     LeaveCriticalSection( &impl->cs );
     return hr;
@@ -527,11 +546,11 @@ static HRESULT WINAPI media_player_put_Volume( IMediaPlayer *iface, DOUBLE value
 
     EnterCriticalSection( &impl->cs );
     if (impl->closed) hr = E_ABORT;
-    else if (!(value >= 0.0 && value <= 1.0)) queue_failed( impl, MediaPlayerError_Unknown, 0x80700001 );
+    else if (!(value >= 0.0 && value <= 1.0)) queue_failed( impl, MediaPlayerError_Unknown, 0x80700001, FALSE );
     else if (impl->volume != value)
     {
         impl->volume = value;
-        queue_change( impl, EVENT_VOLUME_CHANGED, 0, NULL );
+        queue_change( impl, EVENT_VOLUME_CHANGED, 0, NULL, FALSE );
     }
     LeaveCriticalSection( &impl->cs );
     return hr;
@@ -682,7 +701,7 @@ static HRESULT WINAPI media_player_Pause( IMediaPlayer *iface )
     if (impl->closed) hr = E_ABORT;
     else
     {
-        if (impl->play_called) queue_state( impl, MediaPlayerState_Paused );
+        if (impl->play_called) queue_state( impl, MediaPlayerState_Paused, FALSE );
         impl->play_called = FALSE;
         if (!impl->source_failed) set_rate( impl, 1.0 );
     }
@@ -701,15 +720,17 @@ static HRESULT WINAPI media_player_SetUriSource( IMediaPlayer *iface, IUriRuntim
     if (impl->closed) hr = E_ABORT;
     else
     {
-        impl->play_called = FALSE;
+        if (impl->source_failed) impl->play_called = FALSE; /* that was for the one before */
+        drop_source_changes( impl );
         set_rate( impl, 1.0 );
         if ((impl->source_failed = !!value))
         {
             FIXME( "playing is not implemented, the source fails to open.\n" );
-            queue_state( impl, MediaPlayerState_Opening );
-            queue_state( impl, MediaPlayerState_Closed );
-            queue_failed( impl, MediaPlayerError_SourceNotSupported, MF_E_UNSUPPORTED_BYTESTREAM_TYPE );
+            queue_state( impl, MediaPlayerState_Opening, TRUE );
+            queue_state( impl, MediaPlayerState_Closed, TRUE );
+            queue_failed( impl, MediaPlayerError_SourceNotSupported, MF_E_UNSUPPORTED_BYTESTREAM_TYPE, TRUE );
         }
+        else if (impl->next_state == MediaPlayerState_Opening) queue_state( impl, MediaPlayerState_Closed, TRUE );
     }
     LeaveCriticalSection( &impl->cs );
     return hr;
