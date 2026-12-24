@@ -568,9 +568,11 @@ DEFINE_IINSPECTABLE( reader2, IStorageLibraryChangeReader2, struct reader, IStor
 
 static HRESULT WINAPI reader2_GetLastChangeId( IStorageLibraryChangeReader2 *iface, UINT64 *value )
 {
+    struct reader *impl = impl_from_IStorageLibraryChangeReader2( iface );
+
     TRACE( "iface %p, value %p.\n", iface, value );
-    /* StorageLibraryLastChangeId.Unknown, as measured on Windows */
-    *value = ~(UINT64)0;
+    /* StorageLibraryLastChangeId.Unknown while the changes are lost; 0 on Windows for a tracker that has seen none */
+    *value = impl->state->read ? 0 : ~(UINT64)0;
     return S_OK;
 }
 
