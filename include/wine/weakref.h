@@ -167,6 +167,8 @@ static inline ULONG weak_reference_strong_add_ref( struct weak_reference_source 
     return InterlockedIncrement( &impl->ref_strong );
 }
 
+/* When this returns 0 the count may be gone already: nothing the object's destructor calls may take or release a reference to the
+ * object. A class whose members do so (an aggregated map) has to refuse them once it is being destroyed. */
 static inline ULONG weak_reference_strong_release( struct weak_reference_source *source )
 {
     struct weak_reference *impl = impl_from_IWeakReference( source->weak_reference );

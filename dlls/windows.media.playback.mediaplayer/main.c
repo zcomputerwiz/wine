@@ -20,7 +20,7 @@
 #include "initguid.h"
 #include "private.h"
 #include "mferror.h"
-#include "weakref.h"
+#include "wine/weakref.h"
 
 #include "wine/list.h"
 #include "wine/debug.h"

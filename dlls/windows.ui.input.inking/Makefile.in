@@ -11,5 +11,4 @@ SOURCES = \
 	renderer.c \
 	renderer_classes.idl \
 	ruler.c \
-	stroke.c \
-	weakref.c
+	stroke.c

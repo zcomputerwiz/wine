@@ -32,7 +32,7 @@
 #include "shlobj.h"
 #include "objidl.h"
 #include "wine/list.h"
-#include "weakref.h"
+#include "wine/weakref.h"
 
 #define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_UI
