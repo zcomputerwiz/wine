@@ -1,0 +1,449 @@
+/*
+ * Texts of a resources.pri with many languages and a resource map with 32-bit tables
+ *
+ * Copyright 2026 WineExplorer contributors
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+ */
+
+#define COBJMACROS
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "windef.h"
+#include "winbase.h"
+#include "winstring.h"
+#include "roapi.h"
+
+#define WIDL_using_Windows_Foundation
+#define WIDL_using_Windows_Foundation_Collections
+#include "windows.foundation.h"
+#define WIDL_using_Windows_ApplicationModel_Resources_Core
+#include "windows.applicationmodel.resources.core.h"
+
+#include "wine/test.h"
+
+/* model.c has the initguid.h of this program, without these two */
+static const GUID iid_manager_statics = { 0x1cc0fdfc, 0x69ee, 0x4e43, { 0x99, 0x01, 0x47, 0xf1, 0x26, 0x87, 0xba, 0xf7 } };
+static const GUID iid_context_statics2 = { 0x41f752ef, 0x12af, 0x41b9, { 0xab, 0x36, 0xb1, 0xeb, 0x4b, 0x51, 0x24, 0x60 } };
+
+/* A program without a package reads the resources.pri beside it, once. The test makes such a file, copies itself beside it and
+ * runs the copy. Text I of language L is "L:I". */
+
+static const WCHAR *const languages[] =
+{
+    L"zh-TW", L"en-US", L"de-DE", L"fr-FR", L"es-ES", L"it-IT", L"ja-JP", L"ko-KR", L"pl-PL", L"ru-RU", L"sv-SE", L"tr-TR"
+};
+#define LANGUAGES ARRAY_SIZE(languages)
+#define ITEMS16 4   /* texts in the 16-bit part of the map's tables */
+#define ITEMS32 4   /* and in the 32-bit part behind it */
+#define ITEMS (ITEMS16 + ITEMS32)
+
+enum variant
+{
+    VARIANT_GOOD,
+    VARIANT_COUNTS,     /* the 32-bit part claims more entries than it has */
+    VARIANT_QUALIFIERS, /* the index table names qualifiers that the file does not have */
+    VARIANT_COUNT
+};
+
+struct buffer
+{
+    BYTE data[16384];
+    UINT32 size;
+};
+
+static void put_bytes( struct buffer *b, const void *data, UINT32 size )
+{
+    ok( b->size + size <= sizeof(b->data), "the file does not fit.\n" );
+    if (b->size + size > sizeof(b->data)) return;
+    memcpy( b->data + b->size, data, size );
+    b->size += size;
+}
+
+static void put8( struct buffer *b, BYTE value ) { put_bytes( b, &value, 1 ); }
+static void put16( struct buffer *b, UINT16 value ) { put_bytes( b, &value, 2 ); }
+static void put32( struct buffer *b, UINT32 value ) { put_bytes( b, &value, 4 ); }
+static void put_text( struct buffer *b, const WCHAR *text ) { put_bytes( b, text, (wcslen( text ) + 1) * sizeof(WCHAR) ); }
+static void align8( struct buffer *b ) { while (b->size % 8) put8( b, 0 ); }
+
+/* the names: Resources/T0 to Resources/T7 */
+static void write_schema( struct buffer *b )
+{
+    static const char names[] = "\0Resources\0T0\0T1\0T2\0T3\0T4\0T5\0T6\0T7";
+    UINT32 i, header;
+
+    put16( b, 1 );
+    put16( b, 16 );             /* the lengths of the unique name and the name, with their zeros */
+    put16( b, 5 );
+    put16( b, 0 );
+    put16( b, 1 );              /* version 1.0 */
+    put16( b, 0 );
+    put32( b, 0 );
+    put32( b, 0 );              /* checksum */
+    put32( b, 2 );              /* scopes */
+    put32( b, ITEMS );
+    put_text( b, L"ms-appx://Test/" );
+    put_text( b, L"Test" );
+    put16( b, 0 );
+    header = b->size;
+    put16( b, 12 );             /* the longest path */
+    put16( b, 0 );
+    put32( b, 2 + ITEMS );
+    put32( b, 2 );
+    put32( b, ITEMS );
+    put32( b, sizeof(names) );  /* characters */
+    put32( b, 0 );              /* the size of all this, filled in below */
+    for (i = 0; i < 2 + ITEMS; i++)
+    {
+        put16( b, i < 2 ? 0 : 1 );                              /* parent */
+        put16( b, i ? i < 2 ? 9 : 12 : 0 );                     /* length of the path */
+        put16( b, i ? i < 2 ? 'R' : 'T' : 0 );
+        put8( b, i ? i < 2 ? 9 : 2 : 0 );                       /* length of the name */
+        put8( b, i < 2 ? 0x10 : 0 );                            /* a scope, or an item; in the UTF-16 block */
+        put16( b, i ? i < 2 ? 1 : 11 + 3 * (i - 2) : 0 );       /* offset of the name */
+        put16( b, i < 2 ? i : i - 2 );                          /* index */
+    }
+    for (i = 0; i < 2; i++)
+    {
+        put16( b, i );
+        put16( b, i ? ITEMS : 1 );                              /* children */
+        put16( b, i ? 2 : 1 );
+        put16( b, 0 );
+    }
+    for (i = 0; i < ITEMS; i++) put16( b, 2 + i );
+    for (i = 0; i < sizeof(names); i++) put16( b, names[i] );
+    align8( b );
+    *(UINT32 *)(b->data + header + 20) = b->size - header;
+}
+
+/* The decisions as MakePri writes them: none, one without a qualifier, and one with a set for each language. Sets and qualifiers
+ * have the same numbers, so that both use the same entries of the index table: it has fewer entries than two texts have
+ * candidates. */
+static void write_decisions( struct buffer *b, enum variant variant )
+{
+    UINT32 i, offset = 1;
+
+    for (i = 0; i < LANGUAGES; i++) offset += wcslen( languages[i] ) + 1;
+    put16( b, LANGUAGES + 1 );  /* distinct qualifiers */
+    put16( b, LANGUAGES + 1 );  /* qualifiers */
+    put16( b, LANGUAGES + 1 );  /* sets */
+    put16( b, 3 );              /* decisions */
+    put16( b, LANGUAGES + 1 );  /* the index table */
+    put16( b, offset );
+    put16( b, 0 );
+    put16( b, 0 );
+    put16( b, 0 );
+    put16( b, 1 );
+    put16( b, 1 );
+    put16( b, LANGUAGES );
+    for (i = 0; i <= LANGUAGES; i++) { put16( b, i ); put16( b, i ? 1 : 0 ); }
+    for (i = 0; i <= LANGUAGES; i++) { put16( b, i ); put16( b, i ? 700 : 0 ); put16( b, i == 2 ? 1000 : 0 ); put16( b, 0 ); }
+    put16( b, 0 );              /* no qualifier */
+    put16( b, 0 );
+    put16( b, 0 );
+    put16( b, 1 );
+    put32( b, 0 );
+    for (i = 0, offset = 1; i < LANGUAGES; i++)
+    {
+        put16( b, 2 );
+        put16( b, 0 );          /* language */
+        put16( b, 0 );
+        put16( b, 10 );
+        put32( b, offset );
+        offset += wcslen( languages[i] ) + 1;
+    }
+    for (i = 0; i <= LANGUAGES; i++) put16( b, variant == VARIANT_QUALIFIERS ? 0xff00 + i : i );
+    put16( b, 0 );
+    for (i = 0; i < LANGUAGES; i++) put_text( b, languages[i] );
+    align8( b );
+}
+
+static void write_map( struct buffer *b, enum variant variant )
+{
+    UINT32 i, l, offset = 0;
+    WCHAR text[32];
+
+    put16( b, 0 );
+    put16( b, 0 );
+    put16( b, 0 );              /* the section of the names */
+    put16( b, 0 );
+    put16( b, 1 );              /* the section of the decisions */
+    put16( b, 1 );              /* types of values */
+    put16( b, 1 );              /* the 16-bit tables */
+    put16( b, 1 );
+    put32( b, ITEMS16 );
+    put32( b, ITEMS * LANGUAGES );
+    for (i = 0; i < ITEMS; i++)
+        for (l = 0; l < LANGUAGES; l++) offset += (swprintf( text, ARRAY_SIZE(text), L"%s:%u", languages[l], i ) + 1) * sizeof(WCHAR);
+    put32( b, offset );
+    put32( b, 12 + 8 * (1 + 1 + ITEMS32) );
+    put32( b, 4 );              /* a UTF-16 string */
+    put32( b, 0 );
+    put16( b, 0 );              /* the first item, its group */
+    put16( b, 0 );
+    put16( b, ITEMS16 );        /* the size of the group, its first item information */
+    put16( b, 0 );
+    for (i = 0; i < ITEMS16; i++) { put16( b, 2 ); put16( b, i * LANGUAGES ); }
+    put32( b, 1 );              /* the 32-bit tables */
+    put32( b, 1 );
+    put32( b, variant == VARIANT_COUNTS ? 0x20000000 + ITEMS32 : ITEMS32 );
+    put32( b, ITEMS16 );
+    put32( b, 1 );
+    put32( b, ITEMS32 );
+    put32( b, ITEMS16 );
+    for (i = 0; i < ITEMS32; i++) { put32( b, 2 ); put32( b, (ITEMS16 + i) * LANGUAGES ); }
+    for (i = offset = 0; i < ITEMS; i++)
+    {
+        for (l = 0; l < LANGUAGES; l++)
+        {
+            UINT32 size = (swprintf( text, ARRAY_SIZE(text), L"%s:%u", languages[l], i ) + 1) * sizeof(WCHAR);
+            put8( b, 0 );       /* in the data below */
+            put8( b, 0 );
+            put16( b, size );
+            put32( b, offset );
+            offset += size;
+        }
+    }
+    for (i = 0; i < ITEMS; i++)
+    {
+        for (l = 0; l < LANGUAGES; l++)
+        {
+            swprintf( text, ARRAY_SIZE(text), L"%s:%u", languages[l], i );
+            put_text( b, text );
+        }
+    }
+    align8( b );
+}
+
+/* which sections there are, and that the map is the main one */
+static void write_descriptor( struct buffer *b )
+{
+    put16( b, 2 );              /* flags as MakePri writes them */
+    put16( b, 0xffff );         /* no list of included files */
+    put16( b, 0 );
+    put16( b, 1 );              /* names, decisions, maps */
+    put16( b, 1 );
+    put16( b, 1 );
+    put16( b, 2 );              /* the main map */
+    put16( b, 0 );              /* referenced files, data items */
+    put16( b, 0 );
+    put16( b, 0 );
+    put16( b, 0 );
+    put16( b, 1 );
+    put16( b, 2 );
+    align8( b );
+}
+
+static void write_file( const WCHAR *path, enum variant variant )
+{
+    static const char *const ids[] = { "[mrm_hschema]  ", "[mrm_decn_info]", "[mrm_res_map2_]", "[mrm_pridescex]" };
+    static struct buffer sections[ARRAY_SIZE(ids)], file;
+    UINT32 i, offset;
+    HANDLE handle;
+    DWORD written;
+
+    memset( sections, 0, sizeof(sections) );
+    memset( &file, 0, sizeof(file) );
+    write_schema( &sections[0] );
+    write_decisions( &sections[1], variant );
+    write_map( &sections[2], variant );
+    write_descriptor( &sections[3] );
+
+    for (i = offset = 0; i < ARRAY_SIZE(ids); i++) offset += sections[i].size + 40;
+    put_bytes( &file, "mrm_pri2", 8 );
+    put16( &file, 0 );
+    put16( &file, 1 );
+    put32( &file, 32 + ARRAY_SIZE(ids) * 32 + offset + 16 );
+    put32( &file, 32 );         /* the table of contents */
+    put32( &file, 32 + ARRAY_SIZE(ids) * 32 );
+    put16( &file, ARRAY_SIZE(ids) );
+    put16( &file, 0xffff );
+    put32( &file, 0 );
+    for (i = offset = 0; i < ARRAY_SIZE(ids); i++)
+    {
+        put_bytes( &file, ids[i], 16 );
+        put32( &file, 0 );
+        put32( &file, 0 );
+        put32( &file, offset );
+        put32( &file, sections[i].size + 40 );
+        offset += sections[i].size + 40;
+    }
+    for (i = 0; i < ARRAY_SIZE(ids); i++)
+    {
+        put_bytes( &file, ids[i], 16 );
+        put32( &file, 0 );
+        put32( &file, 0 );
+        put32( &file, sections[i].size + 40 );
+        put32( &file, 0 );
+        put_bytes( &file, sections[i].data, sections[i].size );
+        put32( &file, 0xdef5fade );
+        put32( &file, sections[i].size + 40 );
+    }
+    put32( &file, 0xdefffade );
+    put32( &file, file.size + 12 );
+    put_bytes( &file, "mrm_pri2", 8 );
+
+    handle = CreateFileW( path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL );
+    ok( handle != INVALID_HANDLE_VALUE, "CreateFile failed, error %lu.\n", GetLastError() );
+    ok( WriteFile( handle, file.data, file.size, &written, NULL ) && written == file.size, "WriteFile failed, error %lu.\n", GetLastError() );
+    CloseHandle( handle );
+}
+
+static HRESULT get_statics( const WCHAR *name, REFIID iid, void **out )
+{
+    HSTRING str;
+    HRESULT hr;
+
+    WindowsCreateString( name, wcslen( name ), &str );
+    hr = RoGetActivationFactory( str, iid, out );
+    WindowsDeleteString( str );
+    return hr;
+}
+
+/* in the copy beside the file */
+static void test_texts( enum variant variant )
+{
+    IObservableMap_HSTRING_HSTRING *observable;
+    IResourceManagerStatics *manager_statics;
+    IResourceContextStatics2 *context_statics;
+    IMap_HSTRING_HSTRING *qualifiers;
+    IResourceManager *manager;
+    IResourceContext *context;
+    IResourceMap *map = NULL;
+    HSTRING key;
+    HRESULT hr;
+    UINT32 i, l;
+
+    RoInitialize( RO_INIT_MULTITHREADED );
+    hr = get_statics( RuntimeClass_Windows_ApplicationModel_Resources_Core_ResourceManager, &iid_manager_statics, (void **)&manager_statics );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IResourceManagerStatics_get_Current( manager_statics, &manager );
+    IResourceManagerStatics_Release( manager_statics );
+    if (SUCCEEDED( hr ))
+    {
+        hr = IResourceManager_get_MainResourceMap( manager, &map );
+        IResourceManager_Release( manager );
+    }
+    if (variant != VARIANT_GOOD)
+    {
+        ok( FAILED( hr ), "a damaged file was read.\n" );
+        if (SUCCEEDED( hr ) && map) IResourceMap_Release( map );
+        RoUninitialize();
+        return;
+    }
+    ok( hr == S_OK && map, "got hr %#lx, map %p.\n", hr, map );
+    if (FAILED( hr ) || !map) return;
+
+    hr = get_statics( RuntimeClass_Windows_ApplicationModel_Resources_Core_ResourceContext, &iid_context_statics2, (void **)&context_statics );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IResourceContextStatics2_GetForViewIndependentUse( context_statics, &context );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IResourceContext_get_QualifierValues( context, &observable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IObservableMap_HSTRING_HSTRING_QueryInterface( observable, &IID_IMap_HSTRING_HSTRING, (void **)&qualifiers );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsCreateString( L"Language", 8, &key );
+
+    for (i = 0; i < ITEMS; i++)
+    {
+        WCHAR name[32], want[32];
+        HSTRING str;
+
+        swprintf( name, ARRAY_SIZE(name), L"Resources/T%u", i );
+        for (l = 0; l < LANGUAGES; l++)
+        {
+            IResourceCandidate *candidate = NULL;
+            boolean replaced;
+
+            winetest_push_context( "%s in %s", wine_dbgstr_w( name ), wine_dbgstr_w( languages[l] ) );
+            WindowsCreateString( languages[l], wcslen( languages[l] ), &str );
+            hr = IMap_HSTRING_HSTRING_Insert( qualifiers, key, str, &replaced );
+            ok( hr == S_OK, "got hr %#lx.\n", hr );
+            WindowsDeleteString( str );
+
+            WindowsCreateString( name, wcslen( name ), &str );
+            hr = IResourceMap_GetValueForContext( map, str, context, &candidate );
+            WindowsDeleteString( str );
+            ok( hr == S_OK && candidate, "got hr %#lx, candidate %p.\n", hr, candidate );
+            if (SUCCEEDED( hr ) && candidate)
+            {
+                hr = IResourceCandidate_get_ValueAsString( candidate, &str );
+                ok( hr == S_OK, "got hr %#lx.\n", hr );
+                swprintf( want, ARRAY_SIZE(want), L"%s:%u", languages[l], i );
+                ok( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), want ), "got %s.\n", debugstr_hstring( str ) );
+                WindowsDeleteString( str );
+                IResourceCandidate_Release( candidate );
+            }
+            winetest_pop_context();
+        }
+    }
+
+    WindowsDeleteString( key );
+    IMap_HSTRING_HSTRING_Release( qualifiers );
+    IObservableMap_HSTRING_HSTRING_Release( observable );
+    IResourceContext_Release( context );
+    IResourceContextStatics2_Release( context_statics );
+    IResourceMap_Release( map );
+    RoUninitialize();
+}
+
+START_TEST(resources)
+{
+    WCHAR temp[MAX_PATH], folder[MAX_PATH], self[MAX_PATH], copy[MAX_PATH], pri[MAX_PATH], command[2 * MAX_PATH];
+    PROCESS_INFORMATION process;
+    STARTUPINFOW startup;
+    char **argv;
+    int argc, i;
+    BOOL ret;
+
+    argc = winetest_get_mainargs( &argv );
+    if (argc > 2)
+    {
+        test_texts( atoi( argv[2] ) );
+        return;
+    }
+
+    GetTempPathW( ARRAY_SIZE(temp), temp );
+    GetTempFileNameW( temp, L"pri", 0, folder );
+    DeleteFileW( folder );
+    ret = CreateDirectoryW( folder, NULL );
+    ok( ret, "CreateDirectory failed, error %lu.\n", GetLastError() );
+    GetModuleFileNameW( NULL, self, ARRAY_SIZE(self) );
+    swprintf( copy, ARRAY_SIZE(copy), L"%s\\pritest.exe", folder );
+    swprintf( pri, ARRAY_SIZE(pri), L"%s\\resources.pri", folder );
+    ret = CopyFileW( self, copy, FALSE );
+    ok( ret, "CopyFile failed, error %lu.\n", GetLastError() );
+
+    for (i = 0; ret && i < VARIANT_COUNT; i++)
+    {
+        /* Windows 11 (26300) crashes on the damaged file with unknown qualifiers, and its 32-bit version reads the other one */
+        if (i != VARIANT_GOOD && strcmp( winetest_platform, "wine" )) continue;
+        winetest_push_context( "variant %d", i );
+        write_file( pri, i );
+        swprintf( command, ARRAY_SIZE(command), L"\"%s\" resources %d", copy, i );
+        memset( &startup, 0, sizeof(startup) );
+        startup.cb = sizeof(startup);
+        ret = CreateProcessW( copy, command, NULL, NULL, FALSE, 0, NULL, folder, &startup, &process );
+        ok( ret, "CreateProcess failed, error %lu.\n", GetLastError() );
+        if (ret) wait_child_process( &process );
+        winetest_pop_context();
+    }
+
+    DeleteFileW( pri );
+    DeleteFileW( copy );
+    RemoveDirectoryW( folder );
+}
