@@ -3319,6 +3319,16 @@ static BOOL is_directory(LPCWSTR target)
 	return (target_attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
+/* SHFileOperationW takes a listed name with * or ?, which Linux allows, for a pattern and would hit other files */
+static BOOL name_usable(HWND hwnd, const WCHAR *path)
+{
+	WCHAR b1[BUFFER_LEN], b2[BUFFER_LEN];
+
+	if (!wcspbrk(path, L"*?")) return TRUE;
+	MessageBoxW(hwnd, RS(b1,IDS_NAME_NOT_USABLE), RS(b2,IDS_WINEFILE), MB_OK | MB_ICONEXCLAMATION);
+	return FALSE;
+}
+
 static BOOL prompt_target(Pane* pane, LPWSTR source, LPWSTR target)
 {
 	WCHAR path[MAX_PATH];
@@ -3587,7 +3597,7 @@ static LRESULT CALLBACK ChildWndProc(HWND hwnd, UINT nmsg, WPARAM wparam, LPARAM
 				case ID_FILE_MOVE: {
 					WCHAR source[BUFFER_LEN], target[BUFFER_LEN];
 
-					if (prompt_target(pane, source, target)) {
+					if (prompt_target(pane, source, target) && name_usable(hwnd, source)) {
 						SHFILEOPSTRUCTW shfo = {hwnd, FO_MOVE, source, target};
 
 						source[lstrlenW(source)+1] = '\0';
@@ -3601,7 +3611,7 @@ static LRESULT CALLBACK ChildWndProc(HWND hwnd, UINT nmsg, WPARAM wparam, LPARAM
 				case ID_FILE_COPY: {
 					WCHAR source[BUFFER_LEN], target[BUFFER_LEN];
 
-					if (prompt_target(pane, source, target)) {
+					if (prompt_target(pane, source, target) && name_usable(hwnd, source)) {
 						SHFILEOPSTRUCTW shfo = {hwnd, FO_COPY, source, target};
 
 						source[lstrlenW(source)+1] = '\0';
@@ -3620,7 +3630,7 @@ static LRESULT CALLBACK ChildWndProc(HWND hwnd, UINT nmsg, WPARAM wparam, LPARAM
 
 					path[lstrlenW(path)+1] = '\0';
 
-					if (!SHFileOperationW(&shfo))
+					if (name_usable(hwnd, path) && !SHFileOperationW(&shfo))
 						refresh_child(child);
 					break;}
 

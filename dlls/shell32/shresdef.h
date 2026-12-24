@@ -148,6 +148,7 @@
 #define IDS_SEND_TO_DESKTOP         187
 #define IDS_NAME_NOT_USABLE         203
 #define IDS_NAME_NOT_USABLE_TITLE   204
+#define IDS_NAME_STOPPED_AT         205
 #define IDS_OPEN_WITH               188
 #define IDS_OPEN_WITH_DOTS          189
 #define IDS_OPEN_WITH_CHOOSE        190

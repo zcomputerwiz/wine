@@ -1330,6 +1330,7 @@ ISFHelper_fnDeleteItems (ISFHelper * iface, UINT cidl, LPCITEMIDLIST * apidl)
     WCHAR *wszPathsList;
     HRESULT ret;
     WCHAR *wszCurrentPath;
+    int err;
 
     TRACE ("(%p)(%u %p)\n", This, cidl, apidl);
     if (cidl==0) return S_OK;
@@ -1346,17 +1347,16 @@ ISFHelper_fnDeleteItems (ISFHelper * iface, UINT cidl, LPCITEMIDLIST * apidl)
     op.wFunc = FO_DELETE;
     op.pFrom = wszPathsList;
     op.fFlags = FOF_ALLOWUNDO;
-    if (file_operation_on_items(&op))
+    if ((err = file_operation_on_items(&op)))
     {
         WARN("SHFileOperation failed\n");
+        if (err == ERROR_INVALID_NAME && op.fAnyOperationsAborted)
+        {
+            /* nothing was touched; below, a name that cannot be opened would look like a file that is gone */
+            free(wszPathsList);
+            return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+        }
         ret = E_FAIL;
-        /* nothing was touched, so there is nothing to tell the views */
-        for (wszCurrentPath = wszPathsList; *wszCurrentPath; wszCurrentPath += lstrlenW(wszCurrentPath) + 1)
-            if (wcspbrk(wszCurrentPath, L"*?"))
-            {
-                free(wszPathsList);
-                return HRESULT_FROM_WIN32(ERROR_CANCELLED);
-            }
     }
     else
         ret = S_OK;
