@@ -4385,7 +4385,8 @@ static HANDLE open_cow_folder( const char *unix_name, HANDLE root )
     else folder = strndup( unix_name, max( end - unix_name, 1 ));
     if (!folder) return 0;
     InitializeObjectAttributes( &attr, &no_name, 0, *unix_name == '/' ? 0 : root, NULL );
-    if (open_unix_file( &handle, folder, FILE_TRAVERSE | SYNCHRONIZE, &attr, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    /* (no access that takes part in the sharing check: a program that has the folder open for itself must not stop a DLL's replacement) */
+    if (open_unix_file( &handle, folder, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &attr, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                         FILE_OPEN, FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0 )) handle = 0;
     free( folder );
     return handle;
