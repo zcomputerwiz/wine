@@ -12290,12 +12290,19 @@ static void test_media_session_unused_stream_selection(void)
     ok(hr == WAIT_OBJECT_0, "Unexpected hr %#lx.\n", hr);
 
     media_stream->eos = TRUE;
-    media_stream->eop = TRUE;
     SET_EXPECT(test_stream_sink_ProcessSample);
     SET_EXPECT(test_stream_sink_PlaceMarker);
+    SET_EXPECT(test_stream_sink_Flush);
     IMFStreamSink_QueueEvent(&stream_sink->IMFStreamSink_iface, MEStreamSinkRequestSample, &GUID_NULL, S_OK, &propvar);
 
-    SET_EXPECT(test_stream_sink_Flush);
+    /* The source ends the presentation after the sink has answered the marker of its only stream. */
+    for (i = 0; i < 100 && !called_test_stream_sink_PlaceMarker; i++)
+        Sleep(10);
+    ok(called_test_stream_sink_PlaceMarker, "The marker was not placed.\n");
+    Sleep(50);
+    propvar.vt = VT_EMPTY;
+    IMFMediaSource_QueueEvent(source, MEEndOfPresentation, &GUID_NULL, S_OK, &propvar);
+
     hr = gen_wait_media_event_until_blocking((IMFMediaEventGenerator *)session, callback, MEEndOfPresentation, 2000, &propvar);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     PropVariantClear(&propvar);
