@@ -233,6 +233,18 @@ static struct list *token_get_kernel_obj_list( struct object *obj )
     return &token->kernel_object;
 }
 
+/* Has TOKEN fewer restrictions than PROCESS, the token of the program that wants to use it? As Windows 10 and 11 answer (measured
+ * 2026-12-25, a restricted program with copies of its unrestricted parent's token): a restricted program gets no token without
+ * restrictions unless a privilege lets it (the callers look at that first), and for a thread a fully restricted one gets none that
+ * is restricted for writing only. Which restricting SIDs the token has does not matter: Windows lets such a program use a restricted
+ * copy with its user's SID in it, so this keeps the full token from it, and is no wall around what the program may write */
+static int token_less_restricted( const struct token *token, const struct token *process, int for_thread )
+{
+    if (!process->is_restricted && list_empty( &process->restricted_sids )) return 0;
+    if (!token->is_restricted && list_empty( &token->restricted_sids )) return 1;
+    return for_thread && token->write_restricted && !process->write_restricted;
+}
+
 void security_set_thread_token( struct thread *thread, obj_handle_t handle )
 {
     if (!handle)
@@ -273,6 +285,7 @@ void security_set_thread_token( struct thread *thread, obj_handle_t handle )
 
             if (had > SecurityIdentification && !token_has_privilege( process_token, SeImpersonatePrivilege ) &&
                 (token->integrity_rid > process_token->integrity_rid ||
+                 token_less_restricted( token, process_token, TRUE ) ||
                  (token_full_elevated( token ) && !token_full_elevated( process_token ))))
             {
                 struct token *copy = token_duplicate( token, FALSE, SecurityIdentification, NULL, NULL, 0, NULL, 0, FALSE );
@@ -1839,7 +1852,8 @@ int token_holds_privilege( struct token *token, struct luid priv )
  * token (same lineage: a duplicate or a filtered version) is allowed when it gives no more than the caller has:
  * not a higher integrity, not elevated while the caller is not (B99 route 3: a Low process's token is a copy of its
  * Medium parent's, so the parent's token has its lineage; measured on Windows 11, a Low process's CreateProcessAsUser
- * with a primary copy of its Medium parent's token fails with ERROR_PRIVILEGE_NOT_HELD, one of its own token works).
+ * with a primary copy of its Medium parent's token fails with ERROR_PRIVILEGE_NOT_HELD, one of its own token works),
+ * and not without restrictions while the caller is restricted (the same error, measured).
  * Anything else needs SeAssignPrimaryTokenPrivilege, which Wine's service tokens do not have yet, so SeTcbPrivilege
  * (held by a full administrator token and by the planned elevation broker) stands in for it.
  * shortcut: SeTcbPrivilege stands in for SeAssignPrimaryTokenPrivilege, drop it once the broker has its own token. */
@@ -1851,10 +1865,13 @@ unsigned int token_check_assign_primary( struct token *token )
     if (!token->primary && token->impersonation_level < SecurityImpersonation)
         return STATUS_BAD_IMPERSONATION_LEVEL;
     if (is_equal_luid( token->lineage_id, caller->lineage_id ) && token->integrity_rid <= caller->integrity_rid &&
+        !token_less_restricted( token, caller, FALSE ) &&
         !(token_full_elevated( token ) && !token_full_elevated( caller )))
         return STATUS_SUCCESS;
-    if (token_has_privilege( caller, SeAssignPrimaryTokenPrivilege ) || token_has_privilege( caller, SeTcbPrivilege ))
-        return STATUS_SUCCESS;
+    if (token_has_privilege( caller, SeAssignPrimaryTokenPrivilege )) return STATUS_SUCCESS;
+    /* the stand-in is for whole administrators: a restricted copy of one could enable the privilege, too, and on Windows 10 it gets
+     * 1314 like any other program */
+    if (token_has_privilege( caller, SeTcbPrivilege ) && !token_less_restricted( token, caller, FALSE )) return STATUS_SUCCESS;
     return STATUS_PRIVILEGE_NOT_HELD;
 }
 
@@ -1879,15 +1896,16 @@ int token_below_impersonation( struct token *token )
  * impersonation of SYSTEM both by SetThreadToken and by ImpersonateNamedPipeClient). Without it, a client of higher
  * integrity gives identification, and so does any other client unless it has the server's user and is not elevated
  * while the server is not. B99's Low copy of an elevated token gets identification of its parent because lowering
- * the integrity level disables the privilege (set_token_integrity_level). The pipe server lowers the level further
- * to what the client's quality of service allows. */
+ * the integrity level disables the privilege (set_token_integrity_level). A restricted server gets identification of a client
+ * with fewer restrictions. The pipe server lowers the level further to what the client's quality of service allows. */
 int token_impersonation_level( struct token *client, struct token *server )
 {
     int level = client->primary ? SecurityImpersonation : client->impersonation_level;
 
     if (level > SecurityImpersonation) level = SecurityImpersonation;
     if (token_has_privilege( server, SeImpersonatePrivilege )) return level;
-    if (client->integrity_rid > server->integrity_rid) return level < SecurityIdentification ? level : SecurityIdentification;
+    if (client->integrity_rid > server->integrity_rid || token_less_restricted( client, server, TRUE ))
+        return level < SecurityIdentification ? level : SecurityIdentification;
     /* identity, not access: a deny-only user (B201) is still that user here, as Windows' same-user rule compares the
      * user SIDs; a restriction narrows what the token is granted, not who it is */
     if (equal_sid( client->user, server->user ) && client->integrity_rid <= server->integrity_rid &&
