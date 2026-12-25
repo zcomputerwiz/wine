@@ -11342,6 +11342,29 @@ static void test_restricted_token_use_child( DWORD pid, const char *pipe_name )
     CloseHandle( pipe );
     CloseHandle( parent );
     CloseHandle( own );
+
+    if (enforced && !strcmp( winetest_platform, "wine" ))
+    {
+        /* Wine's own request for an administrator token; a restricted administrator may enable the privilege that it asks for */
+        NTSTATUS (WINAPI *pNtSetInformationProcess)( HANDLE, ULONG, void *, ULONG );
+        TOKEN_PRIVILEGES tp = {1};
+        NTSTATUS status;
+
+        ret = OpenProcessToken( GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &own );
+        ok( ret, "got error %lu\n", GetLastError() );
+        LookupPrivilegeValueA( NULL, "SeTcbPrivilege", &tp.Privileges[0].Luid );
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        ret = AdjustTokenPrivileges( own, FALSE, &tp, 0, NULL, NULL );
+        ok( ret, "got error %lu\n", GetLastError() );
+        CloseHandle( own );
+        pNtSetInformationProcess = (void *)GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "NtSetInformationProcess" );
+        status = pNtSetInformationProcess( GetCurrentProcess(), 1002 /* ProcessWineGrantAdminToken */, NULL, 0 );
+        ok( status == STATUS_PRIVILEGE_NOT_HELD, "got %#lx\n", status );
+        ret = OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY, &own );
+        ok( ret, "got error %lu\n", GetLastError() );
+        ok( IsTokenRestricted( own ), "the program is no longer restricted\n" );
+        CloseHandle( own );
+    }
 }
 
 static DWORD WINAPI restricted_token_use_client( void *arg )

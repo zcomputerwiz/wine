@@ -2608,8 +2608,10 @@ DECL_HANDLER(grant_process_admin_token)
     struct process *process;
     struct token *token;
 
-    /* any process could elevate itself with this request; only a TCB caller may while elevation is enforced */
-    if (elevation_enforced() && !token_has_privilege( current->process->token, SeTcbPrivilege ))
+    /* Any process could elevate itself with this request; only a TCB caller may while elevation is enforced, and none that is narrowed:
+     * a restricted copy of an administrator's token holds the privilege, may enable it, and would get a whole token here */
+    if (elevation_enforced() && (!token_has_privilege( current->process->token, SeTcbPrivilege ) ||
+                                 !token_keeps_system_group( current->process->token )))
     {
         set_error( STATUS_PRIVILEGE_NOT_HELD );
         return;
