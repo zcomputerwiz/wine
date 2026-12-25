@@ -1877,6 +1877,14 @@ static void update_wineprefix( BOOL force )
                         process = start_rundll32( inf_path, L"Wow64Install", machines[count].Machine );
                     count++;
                 }
+                if (hwnd)
+                {
+                    UINT message = RegisterWindowMessageW( L"__wine_shellwindows_retry" );
+
+                    /* The wait window can start Explorer before actxprxy has installed its proxies. */
+                    if (message)
+                        SendMessageTimeoutW( GetDesktopWindow(), message, 0, 0, SMTO_ABORTIFHUNG, 2000, NULL );
+                }
                 DestroyWindow( hwnd );
             }
             install_root_pnp_devices();
