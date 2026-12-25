@@ -4167,7 +4167,7 @@ static void test_sandbox_token(void)
                 else if (!tests[i].weak)
                     ok( code == 77 || broken( sizeof(void *) == 4 && code == STATUS_ACCESS_DENIED ), /* WoW64 */
                         "the child ended with %#lx\n", code );
-                else  /* on Windows it cannot load its DLLs */
+                else  /* on Windows it cannot open its DLLs; Wine opens files by the Unix rights alone (B369) */
                     todo_wine ok( code == STATUS_ACCESS_DENIED, "the child ended with %#lx\n", code );
                 CloseHandle( pi.hThread );
                 CloseHandle( pi.hProcess );
