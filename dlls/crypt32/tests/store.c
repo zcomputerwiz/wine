@@ -3918,9 +3918,13 @@ static DWORD WINAPI abandon_root_import_lock( void *arg )
  * the store is filled (this process imports) */
 static void root_import_abandoned_child(void)
 {
+    static const WCHAR path[] = L"Software\\Wine\\HostImportedCertificates";
     HANDLE thread, mutex = NULL, store;
     PCCERT_CONTEXT cert = NULL;
     DWORD count = 0;
+    HKEY key;
+    BOOL wow64 = FALSE;
+    LSTATUS status;
 
     thread = CreateThread( NULL, 0, abandon_root_import_lock, &mutex, 0, NULL );
     WaitForSingleObject( thread, INFINITE );
@@ -3931,6 +3935,17 @@ static void root_import_abandoned_child(void)
     while ((cert = CertEnumCertificatesInStore( store, cert ))) count++;
     ok( count > 0, "the Root store is empty\n" );
     CertCloseStore( store, 0 );
+
+    status = RegOpenKeyExW( HKEY_LOCAL_MACHINE, path, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key );
+    ok( !status, "host root import bookkeeping missing from the 64-bit view, error %ld\n", status );
+    if (!status) RegCloseKey( key );
+    IsWow64Process( GetCurrentProcess(), &wow64 );
+    if (sizeof(void *) == 8 || wow64)
+    {
+        status = RegOpenKeyExW( HKEY_LOCAL_MACHINE, path, 0, KEY_QUERY_VALUE | KEY_WOW64_32KEY, &key );
+        ok( status == ERROR_FILE_NOT_FOUND, "unexpected host root bookkeeping in the 32-bit view, error %ld\n", status );
+        if (!status) RegCloseKey( key );
+    }
     if (mutex) CloseHandle( mutex );
 }
 
