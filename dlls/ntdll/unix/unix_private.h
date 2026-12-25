@@ -314,6 +314,11 @@ extern unsigned int server_queue_process_apc( HANDLE process, const union apc_ca
                                               union apc_result *result );
 extern int server_get_unix_fd( HANDLE handle, unsigned int wanted_access, int *unix_fd,
                                int *needs_close, enum server_fd_type *type, unsigned int *options );
+/* Pin the directory descriptor and server cache slot under the same fd-cache lock. */
+extern int server_get_unix_fd_locked( HANDLE handle, unsigned int wanted_access, int *unix_fd,
+                                      int *needs_close, enum server_fd_type *type );
+/* Return STATUS_THREAD_IS_TERMINATING on a closed channel with signals blocked. */
+extern unsigned int server_call_with_cleanup( void *req );
 extern int wine_server_receive_fd( obj_handle_t *handle );
 extern void process_exit_wrapper( int status ) DECLSPEC_NORETURN;
 extern void server_init_process( struct thread_data *data );
