@@ -5821,6 +5821,11 @@ static void test_GetLocaleInfoEx(void)
         return;
     }
 
+    ret = pGetLocaleInfoEx(L"de-DE", LOCALE_SSHORTDATE | LOCALE_NOUSEROVERRIDE,
+                           bufferW, ARRAY_SIZE(bufferW));
+    ok(ret == lstrlenW(L"dd.MM.yyyy") + 1 && !lstrcmpW(bufferW, L"dd.MM.yyyy"),
+       "German short date: got %d, %s\n", ret, ret ? wine_dbgstr_w(bufferW) : "(no value)");
+
     ret = pGetLocaleInfoEx(enW, LOCALE_SNAME, bufferW, ARRAY_SIZE(bufferW));
     ok(ret || broken(ret == 0) /* Vista */, "got %d\n", ret);
     if (ret)

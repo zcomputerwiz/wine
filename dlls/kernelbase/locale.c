@@ -991,6 +991,16 @@ static int locale_return_strarray( DWORD pos, WORD idx, LCTYPE type, WCHAR *buff
     return locale_return_string( idx < count ? array[idx] : 0, type, buffer, len );
 }
 
+static int locale_return_short_date( const NLS_LOCALE_DATA *locale, LCTYPE type, WCHAR *buffer, int len )
+{
+    static const WCHAR german_short_date[] = L"dd.MM.yyyy";
+
+    /* Windows uses a padded default for de-DE, unlike the CLDR yMd pattern. */
+    if (locale->inotneutral && locale->ilanguage == MAKELANGID( LANG_GERMAN, SUBLANG_GERMAN ))
+        return locale_return_data( german_short_date, ARRAY_SIZE(german_short_date), type, buffer, len );
+    return locale_return_strarray( locale->sshortdate, 0, type, buffer, len );
+}
+
 
 static int locale_return_strarray_concat( DWORD pos, LCTYPE type, WCHAR *buffer, int len )
 {
@@ -1298,7 +1308,7 @@ static int get_locale_info( const NLS_LOCALE_DATA *locale, LCID lcid, LCTYPE typ
 
     case LOCALE_SSHORTDATE:
         if ((ret = locale_return_reg_string( &entry_sshortdate, type, buffer, len )) != -1) return ret;
-        return locale_return_strarray( locale->sshortdate, 0, type, buffer, len );
+        return locale_return_short_date( locale, type, buffer, len );
 
     case LOCALE_SLONGDATE:
         if ((ret = locale_return_reg_string( &entry_slongdate, type, buffer, len )) != -1) return ret;
@@ -1711,8 +1721,8 @@ static int get_calendar_info( const NLS_LOCALE_DATA *locale, CALID id, CALTYPE t
         return locale_return_strarray( cal->serastring, val, type, buffer, len );
 
     case CAL_SSHORTDATE:
-        val = (id == CAL_GREGORIAN) ? locale->sshortdate : cal->sshortdate;
-        return locale_return_strarray( val, 0, type, buffer, len );
+        if (id == CAL_GREGORIAN) return locale_return_short_date( locale, type, buffer, len );
+        return locale_return_strarray( cal->sshortdate, 0, type, buffer, len );
 
     case CAL_SLONGDATE:
         val = (id == CAL_GREGORIAN) ? locale->slongdate : cal->slongdate;
