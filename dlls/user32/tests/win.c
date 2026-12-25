@@ -13744,6 +13744,59 @@ static void test_arrange_iconic_windows(void)
     ok(ret, "failed to restore minimized metrics, error %lu\n", GetLastError());
 }
 
+static void test_restore_to_maximized(void)
+{
+    static const struct
+    {
+        UINT command, show, flags;
+        BOOL set_placement;
+    }
+    steps[] =
+    {
+        { SW_SHOWNORMAL, SW_SHOWNORMAL, 0 },
+        { SW_MAXIMIZE, SW_SHOWMAXIMIZED, WPF_RESTORETOMAXIMIZED },
+        { SW_MINIMIZE, SW_SHOWMINIMIZED, WPF_RESTORETOMAXIMIZED },
+        { SW_RESTORE, SW_SHOWMAXIMIZED, WPF_RESTORETOMAXIMIZED },
+        { SW_RESTORE, SW_SHOWNORMAL, WPF_RESTORETOMAXIMIZED },
+        { SW_MINIMIZE, SW_SHOWMINIMIZED, 0 },
+        { SW_MAXIMIZE, SW_SHOWMAXIMIZED, WPF_RESTORETOMAXIMIZED },
+        { SW_SHOWNORMAL, SW_SHOWNORMAL, 0 },
+        { SW_SHOWMINIMIZED, SW_SHOWMINIMIZED, WPF_RESTORETOMAXIMIZED, TRUE },
+        { SW_RESTORE, SW_SHOWMAXIMIZED, WPF_RESTORETOMAXIMIZED },
+    };
+    WINDOWPLACEMENT wp = {sizeof(wp)};
+    unsigned int i;
+    HWND hwnd;
+    BOOL ret;
+
+    hwnd = CreateWindowExW(0, L"static", L"Placement test", WS_OVERLAPPEDWINDOW,
+                           80, 90, 320, 240, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    ok(!!hwnd, "CreateWindowEx failed, error %lu.\n", GetLastError());
+    if (!hwnd) return;
+    for (i = 0; i < ARRAY_SIZE(steps); ++i)
+    {
+        winetest_push_context("restore to maximized step %u", i);
+        if (steps[i].set_placement)
+        {
+            wp.showCmd = steps[i].command;
+            wp.flags = steps[i].flags;
+            ret = SetWindowPlacement(hwnd, &wp);
+            ok(ret, "SetWindowPlacement failed, error %lu.\n", GetLastError());
+        }
+        else ShowWindow(hwnd, steps[i].command);
+        ret = GetWindowPlacement(hwnd, &wp);
+        ok(ret, "GetWindowPlacement failed, error %lu.\n", GetLastError());
+        ok(wp.showCmd == steps[i].show, "Got showCmd %u, expected %u.\n", wp.showCmd, steps[i].show);
+        /* Clearing on every SW_SHOWNORMAL breaks the sequence in user32:msg. */
+        todo_wine_if(i == 7)
+        ok(wp.flags == steps[i].flags, "Got flags %#x, expected %#x.\n", wp.flags, steps[i].flags);
+        ok(!!IsIconic(hwnd) == (steps[i].show == SW_SHOWMINIMIZED), "Unexpected minimized state.\n");
+        ok(!!IsZoomed(hwnd) == (steps[i].show == SW_SHOWMAXIMIZED), "Unexpected maximized state.\n");
+        winetest_pop_context();
+    }
+    DestroyWindow(hwnd);
+}
+
 static void other_process_proc(HWND hwnd)
 {
     HANDLE window_ready_event, test_done_event;
@@ -13774,7 +13827,7 @@ static void other_process_proc(HWND hwnd)
     ret = GetWindowPlacement(hwnd, &wp);
     ok(ret, "Unexpected ret %#lx.\n", ret);
     ok(wp.showCmd == SW_SHOWMAXIMIZED, "Unexpected showCmd %#x.\n", wp.showCmd);
-    todo_wine ok(wp.flags == WPF_RESTORETOMAXIMIZED, "Unexpected flags %#x.\n", wp.flags);
+    ok(wp.flags == WPF_RESTORETOMAXIMIZED, "Unexpected flags %#x.\n", wp.flags);
     /* the rectangle the window restores to, not the maximized one */
     ok(EqualRect(&wp.rcNormalPosition, &normal), "Unexpected normal position %s.\n",
             wine_dbgstr_rect(&wp.rcNormalPosition));
@@ -16514,6 +16567,7 @@ START_TEST(win)
     test_destroy_quit();
     test_IsWindowEnabled();
     test_window_placement();
+    test_restore_to_maximized();
     test_arrange_iconic_windows();
     test_other_process_window(argv[0]);
     test_SC_SIZE();

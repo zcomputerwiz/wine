@@ -5432,8 +5432,7 @@ static UINT window_min_maximize( HWND hwnd, UINT cmd, RECT *rect )
         minmax = get_min_max_info( hwnd );
 
         old_style = set_window_style_bits( hwnd, WS_MAXIMIZE, WS_MINIMIZE );
-        if (old_style & WS_MINIMIZE)
-            win_set_flags( hwnd, WIN_RESTORE_MAX, 0 );
+        win_set_flags( hwnd, WIN_RESTORE_MAX, 0 );
 
         if (!(old_style & WS_MAXIMIZE)) swp_flags |= SWP_STATECHANGED;
         SetRect( rect, minmax.ptMaxPosition.x, minmax.ptMaxPosition.y,
