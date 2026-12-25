@@ -979,11 +979,14 @@ static HRESULT WINAPI media_engine_session_events_Invoke(IMFAsyncCallback *iface
             WARN("Failed to set the topology, hr %#lx.\n", status);
 
             EnterCriticalSection(&engine->cs);
-            engine->network_state = MF_MEDIA_ENGINE_NETWORK_NO_SOURCE;
-            engine->error_code = MF_MEDIA_ENGINE_ERR_SRC_NOT_SUPPORTED;
-            engine->extended_code = status;
-            IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_ERROR, engine->error_code,
-                    engine->extended_code);
+            if (!(engine->flags & FLAGS_ENGINE_SHUT_DOWN))
+            {
+                engine->network_state = MF_MEDIA_ENGINE_NETWORK_NO_SOURCE;
+                engine->error_code = MF_MEDIA_ENGINE_ERR_SRC_NOT_SUPPORTED;
+                engine->extended_code = status;
+                IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_ERROR, engine->error_code,
+                        engine->extended_code);
+            }
             LeaveCriticalSection(&engine->cs);
             break;
         case MESessionTopologyStatus:
@@ -1034,6 +1037,10 @@ static HRESULT WINAPI media_engine_session_events_Invoke(IMFAsyncCallback *iface
             break;
         }
         case MESessionStarted:
+            /* the topology could not be set, which was told already */
+            if (SUCCEEDED(IMFMediaEvent_GetStatus(event, &status)) && FAILED(status))
+                break;
+
             EnterCriticalSection(&engine->cs);
             if (engine->flags & FLAGS_ENGINE_SEEKING)
             {
