@@ -22,16 +22,23 @@
  * (WineExplorer docs/WAM_BROKER_PLAN.md, pattern 8). When the broker cannot be reached, or its answer is not valid,
  * the request is answered as without it, so programs with a browser sign-in of their own go on as before. */
 
+#include <stdio.h>
+
 #include "private.h"
 #include "winreg.h"
 #include "sddl.h"
 #include "wine/tokenbroker.h"
 #include "wine/wex_pipe.h"
+#include "wine/wex_shell_start.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(webcore);
 
+BOOL CDECL __wine_elevation_enforced(void);  /* ntdll */
+
 #define BROKER_START_WAIT_MS 5000
+#define SHELL_ANSWER_WAIT_MS 10000  /* the shell's answer to a start */
+#define SHELL_ASK_AGAIN_MS   2500   /* no pipe this long after the shell's S_OK: the last broker was just ending */
 /* how long an answer is waited for: a silent request may refresh a token over the network; an interactive one lasts
  * as long as the sign-in window, which the broker closes after ten minutes */
 #define BROKER_SILENT_TIMEOUT_MS      (60 * 1000)
@@ -118,6 +125,19 @@ static BOOL server_is_own_broker( HANDLE pipe, const SID *own )
     return ret;
 }
 
+/* The broker runs with an ordinary token: neither a sandbox's (restricted, AppContainer, below medium integrity) nor, where
+ * elevation is enforced, an elevated one. Another one ends at once, and waiting for its pipe would only delay the answer. */
+static BOOL may_start_broker( void )
+{
+    HANDLE token;
+    BOOL ret;
+
+    if (!OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY, &token )) return FALSE;
+    ret = __wine_elevation_enforced() ? wex_token_is_ordinary_unelevated( token ) : wex_token_is_ordinary( token );
+    CloseHandle( token );
+    return ret;
+}
+
 static BOOL start_broker( void )
 {
     static const WCHAR name[] = L"\\tokenbroker.exe";
@@ -126,6 +146,11 @@ static BOOL start_broker( void )
     WCHAR path[MAX_PATH];
     UINT len;
 
+    if (!may_start_broker())
+    {
+        WARN( "no token broker runs, and an elevated or sandboxed program does not start it\n" );
+        return FALSE;
+    }
     if (!(len = GetSystemDirectoryW( path, MAX_PATH )) || len + ARRAY_SIZE(name) > MAX_PATH) return FALSE;
     wcscat( path, name );
     if (!CreateProcessW( path, NULL, NULL, NULL, FALSE, CREATE_NO_WINDOW | DETACHED_PROCESS, NULL, NULL, &si, &pi ))
@@ -138,12 +163,30 @@ static BOOL start_broker( void )
     return TRUE;
 }
 
+/* The user's shell starts the broker, with its own token and environment, also for an elevated program. When there is no
+ * shell, or it cannot (busy, no answer, one that does not know the request), the program does, if it may. *shell: the shell
+ * has started one. */
+static BOOL start_broker_shell_first( BOOL *shell )
+{
+    HRESULT hr = wex_shell_start_ask( WEX_SHELL_START_TOKEN_BROKER, NULL, NULL, SHELL_ANSWER_WAIT_MS, NULL, shell );
+
+    if (*shell && SUCCEEDED(hr)) return TRUE;
+    if (!*shell) TRACE( "no shell to start the token broker: %#lx\n", hr );
+    else
+    {
+        WARN( "the shell does not start the token broker: %#lx\n", hr );
+        *shell = FALSE;
+        if (hr == E_ACCESSDENIED) return FALSE;
+    }
+    return start_broker();
+}
+
 /* the user's broker, started when it does not run */
 static HANDLE connect_broker( const SID *own )
 {
     WCHAR name[256], *sid_string;
     DWORD start, elapsed;
-    BOOL started = FALSE;
+    BOOL started = FALSE, shell = FALSE, again = FALSE;
     HANDLE pipe;
 
     if (!ConvertSidToStringSidW( (SID *)own, &sid_string )) return INVALID_HANDLE_VALUE;
@@ -160,8 +203,16 @@ static HANDLE connect_broker( const SID *own )
         if (!started)
         {
             /* no broker to wait for: the call is answered as without one at once */
-            if (!start_broker()) return INVALID_HANDLE_VALUE;
+            if (!start_broker_shell_first( &shell )) return INVALID_HANDLE_VALUE;
             started = TRUE;
+            start = GetTickCount();  /* the shell's answer took its own time */
+        }
+        else if (shell && !again && elapsed > SHELL_ASK_AGAIN_MS)
+        {
+            /* the last broker may just have been ending, without its pipe but still running for the shell */
+            again = TRUE;
+            if (!start_broker_shell_first( &shell )) return INVALID_HANDLE_VALUE;
+            start = GetTickCount();
         }
         else Sleep( 50 );
     }

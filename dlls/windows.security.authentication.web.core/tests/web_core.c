@@ -37,6 +37,8 @@
 #include "windows.security.authentication.web.core.h"
 #include "webauthenticationcoremanagerinterop.h"
 
+#include "wine/tokenbroker.h"
+#include "wine/wex_pipe.h"
 #include "wine/test.h"
 
 #define check_interface( obj, iid ) check_interface_( __LINE__, obj, iid )
@@ -1025,6 +1027,35 @@ static BOOL wait_pipe( const WCHAR *name )
     return FALSE;
 }
 
+/* a restricted token of the user, or NULL */
+static HANDLE create_restricted_token( HANDLE token )
+{
+    static SID_IDENTIFIER_AUTHORITY world = { SECURITY_WORLD_SID_AUTHORITY }, nt = { SECURITY_NT_AUTHORITY };
+    char buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    TOKEN_USER *user = (TOKEN_USER *)buffer;
+    SID_AND_ATTRIBUTES restrict_sids[5];
+    HANDLE restricted;
+    DWORD len, i;
+    BOOL ret;
+
+    if (!GetTokenInformation( token, TokenUser, buffer, sizeof(buffer), &len )) return NULL;
+    /* restricted: its restricting SIDs are the user's own and the groups the machine's registry grants reading to
+     * (Everyone, Users, Authenticated Users, RESTRICTED), as a sandbox's token carries, so that the child can still
+     * activate the class (the activation registry is readable by Users, not by the user's own SID) and only the
+     * broker's own check refuses it */
+    restrict_sids[0].Sid = user->User.Sid;
+    AllocateAndInitializeSid( &world, 1, SECURITY_WORLD_RID, 0, 0, 0, 0, 0, 0, 0, &restrict_sids[1].Sid );
+    AllocateAndInitializeSid( &nt, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_USERS, 0, 0, 0, 0, 0, 0,
+                              &restrict_sids[2].Sid );
+    AllocateAndInitializeSid( &nt, 1, SECURITY_AUTHENTICATED_USER_RID, 0, 0, 0, 0, 0, 0, 0, &restrict_sids[3].Sid );
+    AllocateAndInitializeSid( &nt, 1, SECURITY_RESTRICTED_CODE_RID, 0, 0, 0, 0, 0, 0, 0, &restrict_sids[4].Sid );
+    for (i = 0; i < ARRAY_SIZE(restrict_sids); i++) restrict_sids[i].Attributes = 0;
+    ret = CreateRestrictedToken( token, 0, 0, NULL, 0, NULL, ARRAY_SIZE(restrict_sids), restrict_sids,
+                                 &restricted );
+    for (i = 1; i < ARRAY_SIZE(restrict_sids); i++) FreeSid( restrict_sids[i].Sid );
+    return ret ? restricted : NULL;
+}
+
 /* B86: a sandboxed process of the user (here below medium integrity) that creates the broker's pipe before the broker
  * runs is refused by the client: its request is not answered by the impostor */
 static void test_broker_impostor(void)
@@ -1033,7 +1064,7 @@ static void test_broker_impostor(void)
     STARTUPINFOA si = { sizeof(si) };
     PROCESS_INFORMATION pi;
     TOKEN_MANDATORY_LABEL label;
-    HANDLE token, low_token;
+    HANDLE token, low_token, restricted;
     char cmd[MAX_PATH * 2], **argv;
     WCHAR name[256];
     DWORD code = 0xdeadbeef, i;
@@ -1078,71 +1109,197 @@ static void test_broker_impostor(void)
     CloseHandle( pi.hProcess );
     CloseHandle( pi.hThread );
 
-    /* the real image with a sandbox's token: only the token check refuses it (the client logs "with a sandbox's
-     * token", which the suite looks for with WINEDEBUG=warn+webcore) */
+    /* the real image with a sandbox's token ends at once, without a pipe */
     i = GetSystemDirectoryA( cmd, MAX_PATH );
     strcpy( cmd + i, "\\tokenbroker.exe" );
     if (!CreateProcessAsUserA( low_token, NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi ))
         skip( "tokenbroker.exe does not start with a low integrity token: %lu.\n", GetLastError() );
     else
     {
-        if (!wait_pipe( name )) skip( "tokenbroker.exe made no pipe with a low integrity token.\n" );
-        else
+        code = WaitForSingleObject( pi.hProcess, 20000 );
+        ok( !code, "the low integrity broker stays.\n" );
+        if (code)
         {
-            /* the suite requires the client's "with a sandbox's token" warning after this line */
-            trace( "B86: the low integrity token broker runs\n" );
-            code = run_child( NULL );
-            ok( (code >> 16) != WebTokenRequestStatus_Success, "the low integrity broker served the request: %#lx.\n",
-                code );
+            TerminateProcess( pi.hProcess, 0 );   /* the test's own child */
+            WaitForSingleObject( pi.hProcess, 5000 );
         }
-        TerminateProcess( pi.hProcess, 0 );
-        WaitForSingleObject( pi.hProcess, 10000 );
+        GetExitCodeProcess( pi.hProcess, &code );
+        ok( code == 1, "the low integrity broker: got %#lx.\n", code );
         CloseHandle( pi.hProcess );
         CloseHandle( pi.hThread );
-        for (i = 0; i < 100 && (WaitNamedPipeW( name, 0 ) || GetLastError() != ERROR_FILE_NOT_FOUND); i++) Sleep( 50 );
+        ok( !WaitNamedPipeW( name, 0 ) && GetLastError() == ERROR_FILE_NOT_FOUND, "a broker's pipe: %lu.\n", GetLastError() );
     }
     CloseHandle( low_token );
+
+    /* a restricted program starts no broker; after it an ordinary one has one, which asks for a sign-in (without a broker
+     * there is no provider) */
+    if (OpenProcessToken( GetCurrentProcess(), TOKEN_ALL_ACCESS, &token ))
+    {
+        if ((restricted = create_restricted_token( token )))
+        {
+            code = run_child( restricted );
+            ok( (code >> 16) == WebTokenRequestStatus_AccountProviderNotAvailable, "restricted: got %#lx.\n", code );
+            ok( !WaitNamedPipeW( name, 0 ) && GetLastError() == ERROR_FILE_NOT_FOUND, "restricted: a broker's pipe: %lu.\n",
+                GetLastError() );
+            CloseHandle( restricted );
+        }
+        else ok( 0, "CreateRestrictedToken failed: %lu.\n", GetLastError() );
+        CloseHandle( token );
+        code = run_child( NULL );
+        ok( (code >> 16) == WebTokenRequestStatus_UserInteractionRequired, "ordinary: got %#lx.\n", code );
+    }
+}
+
+/* one request into a connection to the broker: 0 and the reply's error code, or the error */
+static DWORD broker_raw( HANDLE pipe, DWORD *code )
+{
+    struct tokenbroker_request request = { { TOKENBROKER_MAGIC, TOKENBROKER_VERSION, TOKENBROKER_GET_TOKEN_SILENT, 1, sizeof(request) } };
+    HANDLE event = CreateEventW( NULL, TRUE, FALSE, NULL );
+    struct tokenbroker_reply *reply = malloc( TOKENBROKER_MAX_MESSAGE );
+    DWORD err, size;
+
+    *code = 0xdeadbeef;
+    err = wex_pipe_transact( pipe, &request, sizeof(request), reply, TOKENBROKER_MAX_MESSAGE, &size, event, 60000 );
+    if (!err && size >= sizeof(*reply)) *code = reply->error_code;
+    free( reply );
+    CloseHandle( event );
+    return err;
+}
+
+/* closes a process's token to everybody (its owner may still change that): TRUE when nobody can open it for a query */
+static BOOL close_process_token( HANDLE process )
+{
+    SECURITY_DESCRIPTOR sd;
+    HANDLE token;
+    ACL acl;
+
+    if (!OpenProcessToken( process, WRITE_DAC, &token )) return FALSE;
+    InitializeAcl( &acl, sizeof(acl), ACL_REVISION );
+    InitializeSecurityDescriptor( &sd, SECURITY_DESCRIPTOR_REVISION );
+    SetSecurityDescriptorDacl( &sd, TRUE, &acl, FALSE );
+    SetKernelObjectSecurity( token, DACL_SECURITY_INFORMATION, &sd );
+    CloseHandle( token );
+    if (!OpenProcessToken( process, TOKEN_QUERY, &token )) return GetLastError() == ERROR_ACCESS_DENIED;
+    CloseHandle( token );
+    return FALSE;
+}
+
+struct closed_child
+{
+    BOOL  closed;       /* the child could close its token */
+    DWORD own_err;      /* the child's own request */
+    DWORD own_code;
+    DWORD lent;         /* a second connection that the child opened, for the parent to write into */
+};
+
+/* the child of test_broker_closed: connects twice, closes its token to everybody, sends a request into one connection */
+static void broker_child_closed( HANDLE mapping, HANDLE ready, HANDLE done )
+{
+    struct closed_child *shared = MapViewOfFile( mapping, FILE_MAP_WRITE, 0, 0, 0 );
+    DWORD mode = PIPE_READMODE_MESSAGE;
+    WCHAR name[256];
+    HANDLE pipe;
+
+    if (!shared) ExitProcess( 1 );
+    broker_pipe_name( name, ARRAY_SIZE(name) );
+    pipe = wex_pipe_connect( name, 5000 );
+    /* not with wex_pipe_connect, whose quality of service keeps the identity of the open: here who writes last counts */
+    WaitNamedPipeW( name, 5000 );
+    shared->lent = HandleToULong( CreateFileW( name, GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES, 0, NULL,
+                                               OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL ) );
+    SetNamedPipeHandleState( ULongToHandle( shared->lent ), &mode, NULL, NULL );
+    shared->closed = close_process_token( GetCurrentProcess() );
+    shared->own_err = broker_raw( pipe, &shared->own_code );
+    SetEvent( ready );
+    WaitForSingleObject( done, 60000 );
+    ExitProcess( 0 );
+}
+
+/* A caller that closes its own token to the broker, as an elevated program's is, gains nothing by it: neither with its own
+ * request nor with one that this program, which may be elevated, writes into a connection the caller opened. */
+static void test_broker_closed( HANDLE token, BOOL restricted )
+{
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    char integrity[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE], cmd[MAX_PATH * 2], **argv;
+    PSID sid;
+    HANDLE mapping, ready, done, pipe = NULL;
+    STARTUPINFOA si = { sizeof(si) };
+    struct closed_child *shared;
+    PROCESS_INFORMATION pi;
+    DWORD len, err, code;
+    BOOL high;
+
+    winetest_push_context( restricted ? "restricted" : "ordinary" );
+    ok( GetTokenInformation( token, TokenIntegrityLevel, integrity, sizeof(integrity), &len ), "got error %lu.\n", GetLastError() );
+    sid = ((TOKEN_MANDATORY_LABEL *)integrity)->Label.Sid;
+    high = *GetSidSubAuthority( sid, 0 ) >= SECURITY_MANDATORY_HIGH_RID;
+    mapping = CreateFileMappingW( INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, sizeof(*shared), NULL );
+    shared = MapViewOfFile( mapping, FILE_MAP_WRITE, 0, 0, 0 );
+    ready = CreateEventW( &sa, TRUE, FALSE, NULL );
+    done = CreateEventW( &sa, TRUE, FALSE, NULL );
+    winetest_get_mainargs( &argv );
+    sprintf( cmd, "\"%s\" web_core broker_child_closed %lx %lx %lx", argv[0], HandleToULong( mapping ), HandleToULong( ready ),
+             HandleToULong( done ) );
+    if (!CreateProcessAsUserA( token, NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi ))
+        ok( 0, "CreateProcessAsUser failed: %lu.\n", GetLastError() );
+    else
+    {
+        ok( !WaitForSingleObject( ready, 120000 ), "the child did not get ready.\n" );
+        /* a restricted child of an elevated program may not change its token's descriptor: this program does it then */
+        ok( shared->closed || (high && close_process_token( pi.hProcess )), "the child's token is not closed.\n" );
+        ok( DuplicateHandle( pi.hProcess, ULongToHandle( shared->lent ), GetCurrentProcess(), &pipe, 0, FALSE, DUPLICATE_SAME_ACCESS ),
+            "DuplicateHandle failed: %lu.\n", GetLastError() );
+        err = broker_raw( pipe, &code );
+        if (restricted)
+        {
+            ok( !shared->own_err && shared->own_code == E_ACCESSDENIED, "its request: got error %lu, code %#lx.\n",
+                shared->own_err, shared->own_code );
+            ok( !err && code == E_ACCESSDENIED, "a request for it: got error %lu, code %#lx.\n", err, code );
+        }
+        else if (high)
+        {
+            ok( !shared->own_err && shared->own_code != E_ACCESSDENIED, "its request: got error %lu, code %#lx.\n",
+                shared->own_err, shared->own_code );
+            ok( !err && code != E_ACCESSDENIED, "a request for it: got error %lu, code %#lx.\n", err, code );
+        }
+        else
+        {
+            ok( shared->own_err && shared->own_err != ERROR_TIMEOUT, "its request: got error %lu, code %#lx.\n",
+                shared->own_err, shared->own_code );
+            ok( err && err != ERROR_TIMEOUT, "a request for it: got error %lu, code %#lx.\n", err, code );
+        }
+        CloseHandle( pipe );
+        SetEvent( done );
+        if (WaitForSingleObject( pi.hProcess, 10000 )) TerminateProcess( pi.hProcess, 1 );   /* the test's own child */
+        CloseHandle( pi.hProcess );
+        CloseHandle( pi.hThread );
+    }
+    UnmapViewOfFile( shared );
+    CloseHandle( mapping );
+    CloseHandle( ready );
+    CloseHandle( done );
+    winetest_pop_context();
 }
 
 /* sandboxed callers get no token, even of an account the user has: a restricted token, a low integrity token */
 static void test_broker_sandboxed(void)
 {
     static SID low = { SID_REVISION, 1, { SECURITY_MANDATORY_LABEL_AUTHORITY }, { SECURITY_MANDATORY_LOW_RID } };
-    char buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
-    TOKEN_USER *user = (TOKEN_USER *)buffer;
-    static SID_IDENTIFIER_AUTHORITY world = { SECURITY_WORLD_SID_AUTHORITY }, nt = { SECURITY_NT_AUTHORITY };
     TOKEN_MANDATORY_LABEL label;
-    SID_AND_ATTRIBUTES restrict_sids[5];
     HANDLE token, restricted, low_token;
-    DWORD len, code, i;
-    BOOL ok_restricted;
+    DWORD code;
 
     if (!OpenProcessToken( GetCurrentProcess(), TOKEN_ALL_ACCESS, &token ))
     {
         ok( 0, "OpenProcessToken failed: %lu.\n", GetLastError() );
         return;
     }
-    GetTokenInformation( token, TokenUser, buffer, sizeof(buffer), &len );
-
-    /* restricted: its restricting SIDs are the user's own and the groups the machine's registry grants reading to
-     * (Everyone, Users, Authenticated Users, RESTRICTED), as a sandbox's token carries, so that the child can still
-     * activate the class (the activation registry is readable by Users, not by the user's own SID) and only the
-     * broker's own check refuses it */
-    restrict_sids[0].Sid = user->User.Sid;
-    AllocateAndInitializeSid( &world, 1, SECURITY_WORLD_RID, 0, 0, 0, 0, 0, 0, 0, &restrict_sids[1].Sid );
-    AllocateAndInitializeSid( &nt, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_USERS, 0, 0, 0, 0, 0, 0,
-                              &restrict_sids[2].Sid );
-    AllocateAndInitializeSid( &nt, 1, SECURITY_AUTHENTICATED_USER_RID, 0, 0, 0, 0, 0, 0, 0, &restrict_sids[3].Sid );
-    AllocateAndInitializeSid( &nt, 1, SECURITY_RESTRICTED_CODE_RID, 0, 0, 0, 0, 0, 0, 0, &restrict_sids[4].Sid );
-    for (i = 0; i < ARRAY_SIZE(restrict_sids); i++) restrict_sids[i].Attributes = 0;
-    ok_restricted = CreateRestrictedToken( token, 0, 0, NULL, 0, NULL, ARRAY_SIZE(restrict_sids), restrict_sids,
-                                           &restricted );
-    for (i = 1; i < ARRAY_SIZE(restrict_sids); i++) FreeSid( restrict_sids[i].Sid );
-    if (ok_restricted)
+    if ((restricted = create_restricted_token( token )))
     {
         ok( IsTokenRestricted( restricted ), "not restricted.\n" );
         code = run_child( restricted );
         ok( code == ((WebTokenRequestStatus_ProviderError << 16) | 0x0005), "restricted caller: got %#lx.\n", code );
+        test_broker_closed( restricted, TRUE );
         CloseHandle( restricted );
     }
     else ok( 0, "CreateRestrictedToken failed: %lu.\n", GetLastError() );
@@ -1163,6 +1320,7 @@ static void test_broker_sandboxed(void)
     /* the same user's ordinary token is served */
     code = run_child( token );
     ok( (code >> 16) == WebTokenRequestStatus_Success, "medium caller: got %#lx.\n", code );
+    test_broker_closed( token, FALSE );
     CloseHandle( token );
 }
 
@@ -1488,6 +1646,12 @@ START_TEST(web_core)
     if (argc >= 3 && !strcmp( argv[2], "broker_child_other" ))
     {
         broker_child( TRUE );
+        return;
+    }
+    if (argc >= 6 && !strcmp( argv[2], "broker_child_closed" ))
+    {
+        broker_child_closed( ULongToHandle( strtoul( argv[3], NULL, 16 ) ), ULongToHandle( strtoul( argv[4], NULL, 16 ) ),
+                             ULongToHandle( strtoul( argv[5], NULL, 16 ) ) );
         return;
     }
     if (argc >= 3 && !strcmp( argv[2], "broker_impostor" ))
