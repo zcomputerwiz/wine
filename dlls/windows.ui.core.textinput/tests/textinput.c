@@ -21,12 +21,14 @@
 #include "initguid.h"
 #include "windef.h"
 #include "winbase.h"
+#include "winuser.h"
 #include "winstring.h"
 #include "roapi.h"
 #include "weakreference.h"
 #include "wine/test.h"
 
 #define WIDL_using_Windows_UI_ViewManagement_Core
+#define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_Foundation_Collections
 #define WIDL_using_Windows_UI_Core
 #define WIDL_using_Windows_UI_Text_Core
@@ -129,6 +131,151 @@ static void test_CoreInputView(void)
     ok(ref == 1, "Got unexpected refcount %ld.\n", ref);
 }
 
+struct language_handler
+{
+    ITypedEventHandler_CoreTextServicesManager_IInspectable iface;
+    LONG ref;
+    unsigned int count;
+    ICoreTextServicesManager *sender;
+    IInspectable *args;
+};
+
+static HRESULT WINAPI language_handler_QueryInterface(ITypedEventHandler_CoreTextServicesManager_IInspectable *iface, REFIID iid, void **out)
+{
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IAgileObject) ||
+        IsEqualGUID(iid, &IID_ITypedEventHandler_CoreTextServicesManager_IInspectable))
+    {
+        IUnknown_AddRef((IUnknown *)iface);
+        *out = iface;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI language_handler_AddRef(ITypedEventHandler_CoreTextServicesManager_IInspectable *iface)
+{
+    return InterlockedIncrement(&CONTAINING_RECORD(iface, struct language_handler, iface)->ref);
+}
+
+static ULONG WINAPI language_handler_Release(ITypedEventHandler_CoreTextServicesManager_IInspectable *iface)
+{
+    return InterlockedDecrement(&CONTAINING_RECORD(iface, struct language_handler, iface)->ref);
+}
+
+static HRESULT WINAPI language_handler_Invoke(ITypedEventHandler_CoreTextServicesManager_IInspectable *iface,
+                                              ICoreTextServicesManager *sender, IInspectable *args)
+{
+    struct language_handler *impl = CONTAINING_RECORD(iface, struct language_handler, iface);
+
+    impl->count++;
+    impl->sender = sender;
+    impl->args = args;
+    return S_OK;
+}
+
+static const ITypedEventHandler_CoreTextServicesManager_IInspectableVtbl language_handler_vtbl =
+{
+    language_handler_QueryInterface,
+    language_handler_AddRef,
+    language_handler_Release,
+    language_handler_Invoke,
+};
+
+#define check_input_language(a) check_input_language_(__LINE__, a)
+static void check_input_language_(unsigned int line, ICoreTextServicesManager *manager)
+{
+    WCHAR expect[LOCALE_NAME_MAX_LENGTH];
+    ILanguage *language = NULL;
+    HSTRING tag;
+    HRESULT hr;
+
+    LCIDToLocaleName(MAKELCID(LOWORD(GetKeyboardLayout(0)), SORT_DEFAULT), expect, ARRAY_SIZE(expect), 0);
+    hr = ICoreTextServicesManager_get_InputLanguage(manager, &language);
+    ok_(__FILE__, line)(hr == S_OK && !!language, "Got hr %#lx, language %p.\n", hr, language);
+    if (hr != S_OK || !language) return;
+    hr = ILanguage_get_LanguageTag(language, &tag);
+    ok_(__FILE__, line)(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok_(__FILE__, line)(!wcscmp(WindowsGetStringRawBuffer(tag, NULL), expect), "Got language %s, expected %s.\n",
+                        debugstr_w(WindowsGetStringRawBuffer(tag, NULL)), debugstr_w(expect));
+    WindowsDeleteString(tag);
+    ILanguage_Release(language);
+}
+
+static void test_input_language(ICoreTextServicesManagerStatics *statics, ICoreTextServicesManager *manager)
+{
+    struct language_handler handler = {{&language_handler_vtbl}, 1}, second = {{&language_handler_vtbl}, 1};
+    EventRegistrationToken token, token2;
+    ICoreTextServicesManager *again;
+    HKL old, other;
+    HSTRING name;
+    HWND hwnd;
+    HRESULT hr;
+
+    hr = ICoreTextServicesManagerStatics_GetForCurrentView(statics, &again);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok(again == manager, "Got %p, expected %p.\n", again, manager);
+    ICoreTextServicesManager_Release(again);
+
+    hr = ICoreTextServicesManager_GetRuntimeClassName(manager, &name);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok(!wcscmp(WindowsGetStringRawBuffer(name, NULL), RuntimeClass_Windows_UI_Text_Core_CoreTextServicesManager),
+       "Got class %s.\n", debugstr_w(WindowsGetStringRawBuffer(name, NULL)));
+    WindowsDeleteString(name);
+
+    check_input_language(manager);
+
+    token.value = 0xdeadbeef;
+    hr = ICoreTextServicesManager_add_InputLanguageChanged(manager, NULL, &token);
+    ok(hr == E_INVALIDARG, "Got hr %#lx.\n", hr);
+    ok(token.value == 0xdeadbeef, "Got token %#I64x.\n", token.value);
+    hr = ICoreTextServicesManager_add_InputLanguageChanged(manager, &handler.iface, &token);
+    ok(hr == S_OK && token.value, "Got hr %#lx, token %#I64x.\n", hr, token.value);
+    hr = ICoreTextServicesManager_add_InputLanguageChanged(manager, &second.iface, &token2);
+    ok(hr == S_OK && token2.value && token2.value != token.value, "Got hr %#lx, token %#I64x.\n", hr, token2.value);
+
+    /* switching the keyboard layout is for Wine only: on Windows it is the user's setting */
+    if (winetest_platform_is_wine)
+    {
+        old = GetKeyboardLayout(0);
+        /* other keys, the same language: Wine switches no more than that */
+        other = (HKL)(ULONG_PTR)MAKELONG(LOWORD(old), HIWORD(old) == 0x0407 ? 0x0409 : 0x0407);
+        hwnd = CreateWindowW(L"static", L"language", WS_POPUP | WS_VISIBLE, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+        ok(!!hwnd, "Got error %lu.\n", GetLastError());
+        CreateWindowW(L"static", L"child", WS_CHILD | WS_VISIBLE, 0, 0, 5, 5, hwnd, NULL, NULL, NULL);
+        SetForegroundWindow(hwnd);
+        SetFocus(hwnd);
+        ActivateKeyboardLayout(other, 0);
+        if (GetKeyboardLayout(0) != other) skip("The keyboard layout does not change.\n");
+        else
+        {
+            ok(handler.count == 1, "Got %u calls.\n", handler.count);
+            ok(second.count == 1, "Got %u calls.\n", second.count);
+            ok(handler.sender == manager && !handler.args, "Got sender %p, args %p.\n", handler.sender, handler.args);
+            check_input_language(manager);
+
+            hr = ICoreTextServicesManager_remove_InputLanguageChanged(manager, token2);
+            ok(hr == S_OK, "Got hr %#lx.\n", hr);
+            ActivateKeyboardLayout(old, 0);
+            ok(handler.count == 2, "Got %u calls.\n", handler.count);
+            ok(second.count == 1, "Got %u calls.\n", second.count);
+        }
+        DestroyWindow(hwnd);
+    }
+
+    hr = ICoreTextServicesManager_remove_InputLanguageChanged(manager, token);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    hr = ICoreTextServicesManager_remove_InputLanguageChanged(manager, token2);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    hr = ICoreTextServicesManager_remove_InputLanguageChanged(manager, token);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    token.value = 12345;
+    hr = ICoreTextServicesManager_remove_InputLanguageChanged(manager, token);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok(second.ref == 1, "Got ref %ld.\n", second.ref);
+    ok(handler.ref == 1, "Got ref %ld.\n", handler.ref);
+}
+
 static void test_CoreTextServicesManager(void)
 {
     ICoreTextServicesManager *core_text_manager;
@@ -164,6 +311,7 @@ static void test_CoreTextServicesManager(void)
         check_interface(core_text_manager, &IID_IAgileObject, TRUE);
         check_interface(core_text_manager, &IID_ICoreTextServicesManagerStatics, FALSE);
         check_interface(core_text_manager, &IID_ICoreTextServicesManager, TRUE);
+        test_input_language(core_text_manager_stat, core_text_manager);
 
         ICoreTextServicesManager_Release(core_text_manager);
     }
