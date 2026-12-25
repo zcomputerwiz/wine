@@ -4213,7 +4213,6 @@ DECL_HANDLER(set_token_package)
     else if (req->aumid_len > get_req_data_size() || (req->aumid_len & 1) ||  /* the group follows WCHAR-aligned */
              (!(req->flags & TOKEN_PACKAGE_FULLTRUST) && req->aumid_len != get_req_data_size()))
         set_error( STATUS_INVALID_PARAMETER );
-    else if (!uwp_compatibility_enabled( token_get_user_sid( token ) )) set_error( STATUS_NOT_SUPPORTED );  /* the gate is off */
     else if ((ctx = uwp_context_from_aumid( get_req_data(), req->aumid_len,
                                             (req->flags & TOKEN_PACKAGE_FULLTRUST) ?
                                                 (const WCHAR *)((const char *)get_req_data() + req->aumid_len) : NULL,
