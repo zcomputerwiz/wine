@@ -1720,10 +1720,13 @@ static HRESULT stream_queue_sample(struct audio_renderer *renderer, IMFSample *s
     return S_OK;
 }
 
-/* How many frames should wait. They are used up faster at a higher rate. */
+/* How many frames should wait: half a second to be played. They come through the standard queue, which has one thread and may be
+ * busy for a while. On Windows nothing is heard of that. */
 static unsigned int audio_renderer_get_queue_size(struct audio_renderer *renderer)
 {
-    return renderer->rate > 1.0f ? renderer->max_frames * renderer->rate : renderer->max_frames;
+    unsigned int size = max(renderer->max_frames, renderer->sample_rate / 2);
+
+    return renderer->rate > 1.0f ? size * renderer->rate : size;
 }
 
 static HRESULT WINAPI audio_renderer_stream_ProcessSample(IMFStreamSink *iface, IMFSample *sample)
@@ -2215,7 +2218,11 @@ static ULONG WINAPI audio_renderer_render_callback_Release(IMFAsyncCallback *ifa
 
 static HRESULT WINAPI audio_renderer_render_callback_GetParameters(IMFAsyncCallback *iface, DWORD *flags, DWORD *queue)
 {
-    return E_NOTIMPL;
+    /* The standard queue has one thread, which the session and its decoders use as well. What takes longer there
+     * than the audio client's buffer lasts would be heard. */
+    *flags = 0;
+    *queue = MFASYNC_CALLBACK_QUEUE_MULTITHREADED;
+    return S_OK;
 }
 
 /* Fills the rest of the audio client buffer with silence */
@@ -2393,9 +2400,8 @@ static void audio_renderer_render(struct audio_renderer *renderer, IMFAsyncResul
         release_pending_object(obj);
     }
 
-    /* at a higher rate it would be too late when the queue is empty */
-    if (!(renderer->flags & SAR_SAMPLE_REQUESTED) && (list_empty(&renderer->queue)
-            || (renderer->rate > 1.0f && renderer->queued_frames < audio_renderer_get_queue_size(renderer))))
+    /* it would be too late when the queue is empty */
+    if (!(renderer->flags & SAR_SAMPLE_REQUESTED) && renderer->queued_frames < audio_renderer_get_queue_size(renderer))
     {
         IMFMediaEventQueue_QueueEventParamVar(renderer->stream_event_queue, MEStreamSinkRequestSample, &GUID_NULL, S_OK, NULL);
         renderer->flags |= SAR_SAMPLE_REQUESTED;
