@@ -184,6 +184,7 @@ static const WCHAR symlink_value[] = {'S','y','m','b','o','l','i','c','L','i','n
 static const struct unicode_str symlink_str = { symlink_value, sizeof(symlink_value) };
 
 static void set_periodic_save_timer(void);
+static void load_volatile_keys(void);
 static struct key_value *find_value( const struct key *key, struct unicode_str name, int *index );
 
 static inline struct key *get_parent( const struct key *key );
@@ -223,12 +224,15 @@ struct save_branch_info
     unsigned int    save_answered;        /*   RegFlushKey waits until the save it caused is answered */
 };
 
+static void load_volatile_user_keys( struct save_branch_info *info );
+
 #define MAX_SAVE_BRANCH_INFO (11 + 64) /* three startup branches, eight managed profiles, 64 users' hives (session 0) */
 static int save_branch_count;
 static struct save_branch_info save_branch_info[MAX_SAVE_BRANCH_INFO];
 
 static bool registry_loaded = false;
 static int load_nofollow;  /* loading a hive that its user wrote: links are not followed */
+static int load_volatile;  /* B360: loading volatile keys that session 0 kept over its restart */
 
 static struct save_branch_info *find_branch_info( const struct key *key )
 {
@@ -600,6 +604,60 @@ static int grow_subkeys( struct key *key )
     return 1;
 }
 
+/* would the text be longer than max with this value too? By the least that the value takes, before it is written */
+static bool value_exceeds( const struct key_value *value, FILE *f, size_t max )
+{
+    long size = ftell( f );
+    bool string = value->type == REG_SZ || value->type == REG_EXPAND_SZ || value->type == REG_MULTI_SZ;
+
+    return size < 0 || size > max || (string ? value->len / 2 : (unsigned long long)value->len * 3) > max - size;
+}
+
+/* save a key without its subkeys to a text file; false when that would make it longer than max (0: no limit) */
+static bool save_key( const struct key *key, const struct key *base, FILE *f, size_t max )
+{
+    int i;
+
+    fprintf( f, "\n[" );
+    if (key != base) dump_path( key, base, f );
+    fprintf( f, "] %u\n", (unsigned int)((key->modif - ticks_1601_to_1970) / TICKS_PER_SEC) );
+    fprintf( f, "#time=%x%08x\n", (unsigned int)(key->modif >> 32), (unsigned int)key->modif );
+    if (key->class)
+    {
+        fprintf( f, "#class=\"" );
+        dump_strW( key->class, key->classlen, f, "\"\"" );
+        fprintf( f, "\"\n" );
+    }
+    /* the stored key permission: every server saves what it loads (B83), so a hive saved outside session 0 (a
+     * plain prefix, a user's hive kept by the user's server) keeps the permissions set on its keys, as on Windows */
+    if (key->obj.sd)
+    {
+        const struct security_descriptor *sd = key->obj.sd;
+        const unsigned char *bytes = (const unsigned char *)sd;
+        data_size_t size = sizeof(*sd) + sd->owner_len + sd->group_len + sd->sacl_len + sd->dacl_len;
+        data_size_t n;
+        fprintf( f, "#sd=" );
+        for (n = 0; n < size; n++) fprintf( f, "%02x", (unsigned int)bytes[n] );
+        fprintf( f, "\n" );
+    }
+    if (key->flags & KEY_SYMLINK) fputs( "#link\n", f );
+    for (i = 0; i <= key->last_value; i++)
+    {
+        if (max && value_exceeds( &key->values[i], f, max )) return false;
+        dump_value( &key->values[i], f );
+    }
+    return !max || ftell( f ) <= max;
+}
+
+/* does saving the subkeys save the key too? Not when all of them are volatile (B360) */
+static bool has_saved_subkey( const struct key *key )
+{
+    int i;
+
+    for (i = 0; i <= key->last_subkey; i++) if (!(key->subkeys[i]->flags & KEY_VOLATILE)) return true;
+    return false;
+}
+
 /* save a registry and all its subkeys to a text file */
 static void save_subkeys( const struct key *key, const struct key *base, FILE *f )
 {
@@ -608,34 +666,9 @@ static void save_subkeys( const struct key *key, const struct key *base, FILE *f
     if (key->flags & KEY_VOLATILE) return;
     /* save key if it has either some values or no subkeys, or needs special options */
     /* keys with no values but subkeys are saved implicitly by saving the subkeys */
-    if ((key->last_value >= 0) || (key->last_subkey == -1) || key->class || (key->flags & KEY_SYMLINK) ||
+    if ((key->last_value >= 0) || !has_saved_subkey( key ) || key->class || (key->flags & KEY_SYMLINK) ||
         key->obj.sd)
-    {
-        fprintf( f, "\n[" );
-        if (key != base) dump_path( key, base, f );
-        fprintf( f, "] %u\n", (unsigned int)((key->modif - ticks_1601_to_1970) / TICKS_PER_SEC) );
-        fprintf( f, "#time=%x%08x\n", (unsigned int)(key->modif >> 32), (unsigned int)key->modif );
-        if (key->class)
-        {
-            fprintf( f, "#class=\"" );
-            dump_strW( key->class, key->classlen, f, "\"\"" );
-            fprintf( f, "\"\n" );
-        }
-        /* the stored key permission: every server saves what it loads (B83), so a hive saved outside session 0 (a
-         * plain prefix, a user's hive kept by the user's server) keeps the permissions set on its keys, as on Windows */
-        if (key->obj.sd)
-        {
-            const struct security_descriptor *sd = key->obj.sd;
-            const unsigned char *bytes = (const unsigned char *)sd;
-            data_size_t size = sizeof(*sd) + sd->owner_len + sd->group_len + sd->sacl_len + sd->dacl_len;
-            data_size_t n;
-            fprintf( f, "#sd=" );
-            for (n = 0; n < size; n++) fprintf( f, "%02x", (unsigned int)bytes[n] );
-            fprintf( f, "\n" );
-        }
-        if (key->flags & KEY_SYMLINK) fputs( "#link\n", f );
-        for (i = 0; i <= key->last_value; i++) dump_value( &key->values[i], f );
-    }
+        save_key( key, base, f, 0 );
     for (i = 0; i <= key->last_subkey; i++) save_subkeys( key->subkeys[i], base, f );
 }
 
@@ -2280,6 +2313,32 @@ static int get_data_type( const char *buffer, int *type, int *parse_type )
     return 0;
 }
 
+/* B360: make a volatile key again that session 0 kept: only below a key that is there and no link, and never in place of
+ * a key that is there. NULL when there is no place for it: then those below it have none either. */
+static struct key *create_kept_volatile_key( struct key *base, struct unicode_str name )
+{
+    struct key_init_data data = { .options = REG_OPTION_VOLATILE };  /* modif: the file says */
+    struct object_params params = { .ops = &key_ops, .init_data = &data };
+    struct key *key = base;
+    int index;
+
+    for (;;)
+    {
+        struct unicode_str part = name;
+
+        part.len = get_path_element( name.str, name.len );
+        if (!part.len || part.len > MAX_NAME_LEN * sizeof(WCHAR) || (key->flags & (KEY_SYMLINK | KEY_PREDEF))) return NULL;
+        if (part.len == name.len) break;
+        if (!(key = find_subkey( key, part, &index ))) return NULL;
+        name.str += part.len / sizeof(WCHAR) + 1;
+        name.len -= part.len + sizeof(WCHAR);
+    }
+    if (find_subkey( key, name, &index )) return NULL;
+    params.root = &key->obj;
+    params.name = name;
+    return create_named_object( &params );
+}
+
 /* load and create a key from the input file */
 static struct key *load_key( struct key *base, const char *buffer, int prefix_len,
                              struct file_load_info *info, timeout_t *modif )
@@ -2320,6 +2379,7 @@ static struct key *load_key( struct key *base, const char *buffer, int prefix_le
     name.len = len - (p - info->tmp + 1) * sizeof(WCHAR);
     if (e1s_strict_loading && *p == '\\')
     { set_error( STATUS_NOT_REGISTRY_FILE ); return NULL; }
+    if (load_volatile) return create_kept_volatile_key( base, name );
     return create_key_recursive( base, name, 0 );
 }
 
@@ -2433,7 +2493,12 @@ static int load_key_option( struct key *key, const char *buffer, struct file_loa
         file_read_error( "Malformed security descriptor", info );
         return 0;
     }
-    if (!strncmp( buffer, "#link", 5 )) key->flags |= KEY_SYMLINK;
+    if (!strncmp( buffer, "#link", 5 ))
+    {
+        /* B360: init_registry has removed the links among the machine's key sets: none comes back */
+        if (load_volatile && key_in_keyset_tree( key )) return 0;
+        key->flags |= KEY_SYMLINK;
+    }
     /* ignore unknown options */
     return 1;
 }
@@ -2598,6 +2663,7 @@ static void load_keys( struct key *key, const char *filename, FILE *f, int prefi
     struct file_load_info info;
     timeout_t modif = current_time;
     char *p;
+    int ok = 1;
 
     info.filename = filename;
     info.file   = f;
@@ -2629,24 +2695,33 @@ static void load_keys( struct key *key, const char *filename, FILE *f, int prefi
             if (subkey)
             {
                 update_key_time( subkey, modif );
+                if (load_volatile && !ok) delete_key( subkey, 1 );  /* whole or not at all */
                 release_object( subkey );
             }
+            ok = 1;
             if (prefix_len == -1) prefix_len = get_prefix_len( key, p + 1, &info );
-            if (!(subkey = load_key( key, p + 1, prefix_len, &info, &modif )))
+            if (!(subkey = load_key( key, p + 1, prefix_len, &info, &modif )) && !load_volatile)
                 file_read_error( "Error creating key", &info );
             break;
         case '@':   /* default value */
         case '\"':  /* value */
-            if (subkey) load_value( subkey, p, &info );
-            else file_read_error( "Value without key", &info );
+            if (subkey) ok &= load_value( subkey, p, &info );
+            else if (!load_volatile) file_read_error( "Value without key", &info );
+            else
+            {
+                /* the lines that go on a value of a key that has no place */
+                size_t len;
+                while ((len = strlen( info.buffer )) && info.buffer[len - 1] == '\\')
+                    if (read_next_line( &info ) != 1) break;
+            }
             break;
         case '#':   /* option */
             /* Only class strings emitted by S14's serializer are accepted.
              * No security/link/global directives can alter managed authority. */
             if (e1s_strict_loading && (!subkey || strncmp( p, "#class=", 7 )))
             { set_error( STATUS_NOT_REGISTRY_FILE ); goto done; }
-            if (subkey) load_key_option( subkey, p, &info );
-            else if (!load_global_option( p, &info )) goto done;
+            if (subkey) ok &= load_key_option( subkey, p, &info );
+            else if (!load_volatile && !load_global_option( p, &info )) goto done;
             break;
         case ';':   /* comment */
         case 0:     /* empty line */
@@ -2662,6 +2737,7 @@ static void load_keys( struct key *key, const char *filename, FILE *f, int prefi
     if (subkey)
     {
         update_key_time( subkey, modif );
+        if (load_volatile && !ok) delete_key( subkey, 1 );
         release_object( subkey );
     }
     free( info.buffer );
@@ -3242,6 +3318,7 @@ void init_registry(void)
         if (save_branch_info[i].loaded)
             make_clean( save_branch_info[i].key );
     }
+    if (session0_server) load_volatile_keys();
     registry_loaded = true;
 
     /* B84, B115: session 0 fixes the elevation switch now, before its main loop answers any user's server */
@@ -3314,6 +3391,333 @@ static void save_all_subkeys_from( struct key *header_key, struct key *save_root
 static void save_all_subkeys( struct key *key, FILE *f )
 {
     save_all_subkeys_from( key, key, f );
+}
+
+/* B360: volatile keys over a restart of session 0 (docs/STOCK_CHANGES.md in WineExplorer). The sessions go on while session 0
+ * is started again, and on Windows a volatile key lives until the computer is started again or, in a user's hive, until
+ * the user logs off. Session 0 writes them to a file next to its socket, in /run, when it is told to stop, and takes
+ * them back at its next start. One that crashed leaves no file: then they are lost.
+ *
+ * The file: a line with its version and the boot, then for each hive a line "name uid pid start size" and the keys in
+ * the format of a hive file, then "end". uid, pid and start name the server that held a user's hive: only that server,
+ * still running, gets the keys back; after a logoff and a new logon another one asks. */
+#define VOLATILE_FILE_VERSION "WineExplorer volatile keys 1"
+#define VOLATILE_MACHINE_MAX  (64 * 1024 * 1024)
+#define VOLATILE_USER_MAX     (16 * 1024 * 1024)  /* a user decides how much this is, and /run is everybody's */
+
+/* the keys of a user whose server has not handed its hive over again yet */
+struct volatile_hive
+{
+    struct list        entry;
+    char               name[64];
+    uid_t              uid;
+    pid_t              pid;
+    unsigned long long start;
+    size_t             size;
+    char              *text;
+};
+static struct list volatile_hives = LIST_INIT( volatile_hives );
+static struct timeout_user *volatile_hives_timer;  /* runs while a hive waits */
+
+/* What is left out on purpose. The machine: what session 0's own drivers and services make anew at each start (the keys
+ * that each server has for itself, and two of drivers), and win32u's display cache (screens, modes, adapters), which the
+ * next program with a window makes anew when it is not there. .Default: likewise. A user's hive: the policy trees, which are
+ * emptied when the hive is loaded (reset_policy_trees), with the marker by which wexpolicy knows that it has filled
+ * them; and win32u's font cache, because the restart may be that of an update that brings other fonts. */
+static const char * const volatile_machine_left_out[] =
+{
+    WEX_SESSION_MACHINE_KEYS,
+    "System\\MountedDevices",
+    "Software\\Microsoft\\Windows NT\\CurrentVersion\\NetworkCards",
+    "System\\ControlSet001\\Hardware Profiles\\Current",
+    "Software\\Microsoft\\DirectX",
+};
+static const char * const volatile_default_left_out[] =
+{
+    WEX_SESSION_DEFAULT_USER_KEYS,
+    "Software\\Wine\\Fonts\\Cache",
+};
+static const char * const volatile_user_left_out[] =
+{
+    "Software\\Policies",
+    "Software\\Microsoft\\Windows\\CurrentVersion\\Policies",
+    "Software\\Wine\\Fonts\\Cache",
+};
+
+/* the volatile keys among a key and those below it, except the left out ones; adds to *keys how many. Each is written,
+ * also one without values: the loader makes a key only below one that is there. Stops, with false, once they take more
+ * than max: the text is in session 0's memory, and a user decides how much there is. */
+static bool save_volatile_subkeys( const struct key *key, const struct key *base, const struct key * const *left_out,
+                                   unsigned int count, size_t max, FILE *f, unsigned int *keys )
+{
+    unsigned int n;
+    int i;
+
+    for (n = 0; n < count; n++) if (key == left_out[n]) return true;
+    if (key->flags & KEY_VOLATILE)
+    {
+        if (!save_key( key, base, f, max )) return false;
+        (*keys)++;
+    }
+    for (i = 0; i <= key->last_subkey; i++)
+        if (!save_volatile_subkeys( key->subkeys[i], base, left_out, count, max, f, keys )) return false;
+    return true;
+}
+
+/* one hive's part of the file; 0 when the file cannot be written */
+static int save_volatile_hive( const char *name, struct key *hive, const char * const *paths, unsigned int count,
+                               size_t max, uid_t uid, pid_t pid, unsigned long long start, FILE *out )
+{
+    const struct key *left_out[64];
+    unsigned int i, found = 0, keys = 0;
+    char *text = NULL;
+    size_t size = 0;
+    bool fits;
+    FILE *f;
+    int ret;
+
+    assert( count <= ARRAY_SIZE(left_out) );
+    for (i = 0; i < count; i++)
+    {
+        struct unicode_str str;
+        WCHAR *path = ascii_to_unicode_str( paths[i], &str );
+        const struct key *key;
+
+        if (!path) return 0;
+        if ((key = find_subkey_by_path( hive, str.str, str.len ))) left_out[found++] = key;
+        free( path );
+    }
+    if (!(f = open_memstream( &text, &size ))) return 0;
+    fprintf( f, "WINE REGISTRY Version 2\n" );
+    fits = save_volatile_subkeys( hive, hive, left_out, found, max, f, &keys );
+    ret = !ferror( f );
+    if (fclose( f )) ret = 0;
+    if (ret && !fits)
+        fprintf( stderr, "session0: %s has more than %zu bytes of volatile keys: they are not kept\n", name, max );
+    else if (ret && keys)
+    {
+        fprintf( out, "%s %u %d %llu %zu\n", name, (unsigned int)uid, (int)pid, start, size );
+        fwrite( text, size, 1, out );
+        fputc( '\n', out );
+        ret = !ferror( out );
+    }
+    free( text );
+    return ret;
+}
+
+/* the hive's name, \Registry\User\<name>, in ASCII (a SID) */
+static int hive_ascii_name( const struct key *hive, char *buffer, size_t size )
+{
+    unsigned int i, len = hive->obj.name->len / sizeof(WCHAR);
+
+    if (!len || len >= size) return 0;
+    for (i = 0; i < len; i++)
+    {
+        WCHAR ch = hive->obj.name->name[i];
+        if (ch <= ' ' || ch > 126) return 0;
+        buffer[i] = ch;
+    }
+    buffer[len] = 0;
+    return 1;
+}
+
+static int read_boot_id( char *buffer, size_t size )
+{
+    FILE *f = fopen( "/proc/sys/kernel/random/boot_id", "r" );
+    int ret = f && fgets( buffer, size, f );
+
+    if (f) fclose( f );
+    if (ret) buffer[strcspn( buffer, "\n" )] = 0;
+    return ret && buffer[0];
+}
+
+/* session 0 is told to stop: the volatile keys go to the file, all of it or none */
+static void save_volatile_keys(void)
+{
+    const char *path = session0_volatile_path();
+    char tmp[PATH_MAX], boot[64], name[64];
+    struct volatile_hive *hive;
+    unsigned long long start;
+    int fd, i, ok;
+    pid_t pid;
+    uid_t uid;
+    FILE *f;
+
+    if (!path || save_branch_count < 2 || !read_boot_id( boot, sizeof(boot) ) ||
+        snprintf( tmp, sizeof(tmp), "%s.tmp", path ) >= sizeof(tmp)) return;
+    unlink( path );
+    unlink( tmp );
+    if ((fd = open( tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600 )) == -1 || !(f = fdopen( fd, "w" )))
+    {
+        fprintf( stderr, "session0: cannot keep the volatile keys in %s: %s\n", tmp, strerror( errno ));
+        if (fd != -1) close( fd );
+        unlink( tmp );
+        return;
+    }
+    fprintf( f, "%s %s\n", VOLATILE_FILE_VERSION, boot );
+    ok = save_volatile_hive( "Machine", save_branch_info[0].key, volatile_machine_left_out,
+                             ARRAY_SIZE(volatile_machine_left_out), VOLATILE_MACHINE_MAX, 0, 0, 0, f ) &&
+         save_volatile_hive( ".Default", save_branch_info[1].key, volatile_default_left_out,
+                             ARRAY_SIZE(volatile_default_left_out), VOLATILE_MACHINE_MAX, 0, 0, 0, f );
+    for (i = 0; ok && i < save_branch_count; i++)
+    {
+        if (save_branch_info[i].kind != HIVE_AGENT || !hive_ascii_name( save_branch_info[i].key, name, sizeof(name) ) ||
+            !session0_agent_process( save_branch_info[i].agent, &uid, &pid, &start )) continue;
+        ok = save_volatile_hive( name, save_branch_info[i].key, volatile_user_left_out,
+                                 ARRAY_SIZE(volatile_user_left_out), VOLATILE_USER_MAX, uid, pid, start, f );
+    }
+    /* told to stop again before a session came back: its keys wait for the next start */
+    LIST_FOR_EACH_ENTRY( hive, &volatile_hives, struct volatile_hive, entry )
+    {
+        if (!ok || !session0_process_runs( hive->pid, hive->start )) continue;
+        fprintf( f, "%s %u %d %llu %zu\n", hive->name, (unsigned int)hive->uid, (int)hive->pid, hive->start, hive->size );
+        fwrite( hive->text, hive->size, 1, f );
+        fputc( '\n', f );
+    }
+    fprintf( f, "end\n" );
+    ok = ok && !fflush( f ) && !ferror( f );
+    if (fclose( f )) ok = 0;
+    if (ok && !rename( tmp, path )) return;
+    fprintf( stderr, "session0: cannot keep the volatile keys in %s: %s\n", path, strerror( errno ));
+    unlink( tmp );
+}
+
+/* put the keys of a part of the file into the hive */
+static void load_volatile_hive( struct key *hive, char *text, size_t size )
+{
+    FILE *f = fmemopen( text, size, "r" );
+
+    if (!f) return;
+    load_volatile = 1;
+    load_keys( hive, "<volatile keys>", f, 0 );
+    load_volatile = 0;
+    fclose( f );
+    clear_error();
+}
+
+/* the text can hold credentials that were saved for the logon session only: it is overwritten */
+static void free_volatile_text( char *text, size_t size )
+{
+    volatile char *p = text;
+
+    if (text) while (size--) *p++ = 0;
+    free( text );
+}
+
+static void free_volatile_hive( struct volatile_hive *hive )
+{
+    list_remove( &hive->entry );
+    free_volatile_text( hive->text, hive->size );
+    free( hive );
+}
+
+/* a session that ended without coming back: its keys go, as at a logoff on Windows */
+static void check_volatile_hives( void *arg )
+{
+    struct volatile_hive *hive, *next;
+
+    volatile_hives_timer = NULL;
+    LIST_FOR_EACH_ENTRY_SAFE( hive, next, &volatile_hives, struct volatile_hive, entry )
+        if (!session0_process_runs( hive->pid, hive->start )) free_volatile_hive( hive );
+    if (!list_empty( &volatile_hives ))
+        volatile_hives_timer = add_timeout_user( 10 * -TICKS_PER_SEC, check_volatile_hives, NULL );
+}
+
+/* a user's hive has been loaded for its server: the volatile keys that this server's session had */
+static void load_volatile_user_keys( struct save_branch_info *info )
+{
+    struct volatile_hive *hive, *next;
+    unsigned long long start;
+    char name[64];
+    pid_t pid;
+    uid_t uid;
+
+    if (list_empty( &volatile_hives ) || !hive_ascii_name( info->key, name, sizeof(name) ) ||
+        !session0_agent_process( info->agent, &uid, &pid, &start )) return;
+    LIST_FOR_EACH_ENTRY_SAFE( hive, next, &volatile_hives, struct volatile_hive, entry )
+    {
+        /* another server of this user may still come, or it has ended: check_volatile_hives */
+        if (strcmp( hive->name, name ) || hive->uid != uid || hive->pid != pid || hive->start != start) continue;
+        load_volatile_hive( info->key, hive->text, hive->size );
+        free_volatile_hive( hive );
+    }
+}
+
+/* session 0 starts, the machine's hives are loaded: take the file of the session 0 before. It is removed before it is
+ * used, so that what is wrong with it cannot stop more than one start. */
+static void load_volatile_keys(void)
+{
+    static const char header[] = VOLATILE_FILE_VERSION " ";
+    const char *path = session0_volatile_path();
+    char tmp[PATH_MAX], boot[64], *text = NULL, *p, *end;
+    struct stat st;
+    size_t used = 0;
+    ssize_t n;
+    int fd;
+
+    if (!path) return;
+    if (snprintf( tmp, sizeof(tmp), "%s.tmp", path ) < sizeof(tmp)) unlink( tmp );  /* of one killed while it wrote */
+    if ((fd = open( path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC )) == -1) return;
+    unlink( path );
+    if (!fstat( fd, &st ) && S_ISREG( st.st_mode ) && st.st_uid == geteuid() && !(st.st_mode & 077) && st.st_size > 0 &&
+        (text = malloc( st.st_size + 1 )))
+    {
+        while (used < st.st_size)
+        {
+            if ((n = read( fd, text + used, st.st_size - used )) < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            used += n;
+        }
+        text[used] = 0;
+    }
+    close( fd );
+    if (!text) goto failed;
+    end = text + used;
+    if (used != st.st_size || used < 5 || memcmp( end - 5, "\nend\n", 5 ) || memchr( text, 0, used )) goto failed;
+    if (!read_boot_id( boot, sizeof(boot) ) || strncmp( text, header, strlen( header ) )) goto failed;
+    p = text + strlen( header );
+    if (strncmp( p, boot, strlen( boot ) ) || p[strlen( boot )] != '\n')
+    {
+        free_volatile_text( text, used );  /* a /run that outlived the boot: these keys did not */
+        return;
+    }
+    for (p += strlen( boot ) + 1; strcmp( p, "end\n" ); )
+    {
+        unsigned long long start;
+        struct volatile_hive *hive;
+        unsigned int uid;
+        char name[64], *line = p;
+        size_t size;
+        int pid;
+
+        if (!(p = strchr( line, '\n' )) || sscanf( line, "%63s %u %d %llu %zu", name, &uid, &pid, &start, &size ) != 5 ||
+            !size || size >= end - ++p || p[size] != '\n') goto failed;
+        if (!strcmp( name, "Machine" )) load_volatile_hive( save_branch_info[0].key, p, size );
+        else if (!strcmp( name, ".Default" )) load_volatile_hive( save_branch_info[1].key, p, size );
+        else if (session0_process_runs( pid, start ) && (hive = calloc( 1, sizeof(*hive) )))
+        {
+            strcpy( hive->name, name );
+            hive->uid = uid;
+            hive->pid = pid;
+            hive->start = start;
+            hive->size = size;
+            if ((hive->text = malloc( size )))
+            {
+                memcpy( hive->text, p, size );
+                list_add_tail( &volatile_hives, &hive->entry );
+            }
+            else free( hive );
+        }
+        p += size + 1;
+    }
+    free_volatile_text( text, used );
+    check_volatile_hives( NULL );
+    return;
+
+failed:
+    fprintf( stderr, "session0: %s cannot be used: volatile keys are lost\n", path );
+    free_volatile_text( text, used );
+    check_volatile_hives( NULL );
 }
 
 /* save a registry branch to a file handle */
@@ -3607,6 +4011,7 @@ unsigned int session0_load_user_hive( const struct sid *sid, int fd, void *agent
     info->classes_alias = alias ? (struct key *)grab_object( alias ) : NULL;
     reset_policy_trees( key );
     drop_saved_volatile_environment( key );
+    load_volatile_user_keys( info );
     make_clean( key );
     notify_hive_mount( get_parent( key ) );  /* gpsvc (wexpolicy) waits for a user's hive under HKEY_USERS */
     status = STATUS_SUCCESS;
@@ -3734,6 +4139,7 @@ void flush_registry(void)
             perror( " " );
         }
     }
+    if (session0_server) save_volatile_keys();
     if (fchdir( server_dir_fd ) == -1) fatal_error( "chdir to server dir: %s\n", strerror( errno ));
 }
 

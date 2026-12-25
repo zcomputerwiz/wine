@@ -1204,6 +1204,28 @@ static WCHAR *get_registry_value( WCHAR *env, SIZE_T pos, HKEY key, const WCHAR 
 }
 
 
+/* Only open the key: wineboot makes it, as a volatile one. Making it here (open_hkcu_key does) would make it an
+ * ordinary key before wineboot runs, and wineboot's create would not change that. */
+static NTSTATUS open_volatile_environment( HANDLE *key )
+{
+    static const char volatileA[] = "\\Volatile Environment";
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING name;
+    char buffer[256];
+    WCHAR bufferW[256];
+    unsigned int len;
+    NTSTATUS status;
+
+    status = wexkey_user_key_path( GetCurrentThreadEffectiveToken(), buffer, sizeof(buffer) - sizeof(volatileA), &len );
+    if (status) return status;
+    memcpy( buffer + len, volatileA, sizeof(volatileA) );
+    ascii_to_unicode( bufferW, buffer, len + sizeof(volatileA) );
+    init_unicode_string( &name, bufferW );
+    InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, 0, NULL );
+    return NtOpenKey( key, KEY_READ, &attr );
+}
+
+
 /***********************************************************************
  *           add_registry_environment
  *
@@ -1253,7 +1275,7 @@ static void add_registry_environment( WCHAR **env, SIZE_T *pos, SIZE_T *size )
     /* The per-user variables (USERPROFILE, APPDATA, ...) are in the volatile key: set them first, as Windows'
      * CreateEnvironmentBlock does, so that the expand strings of the user's own Environment key (a template profile's
      * TEMP is %USERPROFILE%\AppData\Local\Temp) can refer to them. */
-    if (!open_hkcu_key( "Volatile Environment", &key ))
+    if (!open_volatile_environment( &key ))
     {
         add_registry_variables( env, pos, size, key );
         NtClose( key );
@@ -1264,7 +1286,7 @@ static void add_registry_environment( WCHAR **env, SIZE_T *pos, SIZE_T *size )
         NtClose( key );
     }
     /* ... and once more after it, since the volatile values win over the user's own (as on Windows) */
-    if (!open_hkcu_key( "Volatile Environment", &key ))
+    if (!open_volatile_environment( &key ))
     {
         add_registry_variables( env, pos, size, key );
         NtClose( key );
