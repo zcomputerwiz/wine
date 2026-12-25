@@ -1,5 +1,5 @@
-/* WinRT Windows.Storage.FileProperties: the properties of what is in a file
- * Windows.Storage.StorageProvider: where a file is kept
+/* WinRT Windows.Storage.StorageProvider: where a file is kept
+ *
  * Copyright 2026 WineExplorer contributors
  *
  * This library is free software; you can redistribute it and/or
