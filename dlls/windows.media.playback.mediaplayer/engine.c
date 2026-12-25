@@ -23,6 +23,7 @@
 #include "mferror.h"
 #include "mfidl.h"
 #include "mfmediaengine.h"
+#include "wincodec.h"
 
 #include "wine/debug.h"
 
@@ -45,6 +46,10 @@ struct playback_engine
     TP_TIMER *timer;             /* tells the player that the position goes on */
     UINT timer_changes;          /* how often it was set */
     BOOL closed, opened;
+    BOOL audio_only;             /* the pictures could not be opened, the sound may be */
+    UINT32 width, height;        /* of the pictures */
+    SRWLOCK frame_lock;
+    IWICBitmap *frame;           /* the media engine puts the picture there */
 };
 
 /* Media Foundation is started once and never stopped: MFShutdown() waits for the callbacks of its workers, and the last reference to
@@ -126,6 +131,7 @@ void playback_engine_release( struct playback_engine *impl )
         IMFMediaSource_Shutdown( impl->source );
         IMFMediaSource_Release( impl->source );
     }
+    if (impl->frame) IWICBitmap_Release( impl->frame );
     IUnknown_Release( impl->object );
     IWeakReference_Release( impl->player );
     impl->cs.DebugInfo->Spare[0] = 0;
@@ -182,6 +188,40 @@ static IMFMediaEngineEx *get_engine( struct playback_engine *impl )
     return engine;
 }
 
+/* The size is known, but not told yet. */
+static void get_native_size( struct playback_engine *impl, IMFMediaEngineEx *engine )
+{
+    DWORD width = 0, height = 0;
+
+    if (IMFMediaEngineEx_HasVideo( engine ) && FAILED(IMFMediaEngineEx_GetNativeVideoSize( engine, &width, &height ))) width = height = 0;
+    EnterCriticalSection( &impl->cs );
+    impl->width = width;
+    impl->height = height;
+    LeaveCriticalSection( &impl->cs );
+}
+
+/* A file whose pictures nobody can decode still has its sound, as on Windows. */
+static BOOL open_without_pictures( struct playback_engine *impl )
+{
+    IMFMediaEngineEx *engine;
+    BOOL retry = FALSE;
+
+    if (!(engine = get_engine( impl ))) return FALSE;
+    if (IMFMediaEngineEx_HasVideo( engine ))
+    {
+        EnterCriticalSection( &impl->cs );
+        if ((retry = !impl->audio_only))
+        {
+            impl->audio_only = TRUE;
+            impl->opened = FALSE;
+        }
+        LeaveCriticalSection( &impl->cs );
+    }
+    IMFMediaEngineEx_Release( engine );
+    if (retry) WARN( "engine %p: the pictures cannot be opened, once more without them.\n", impl );
+    return retry && SUCCEEDED(playback_engine_open( impl ));
+}
+
 static HRESULT WINAPI notify_EventNotify( IMFMediaEngineNotify *iface, DWORD event, DWORD_PTR param1, DWORD param2 )
 {
     struct playback_engine *impl = impl_from_IMFMediaEngineNotify( iface );
@@ -201,10 +241,12 @@ static HRESULT WINAPI notify_EventNotify( IMFMediaEngineNotify *iface, DWORD eve
     {
     case MF_MEDIA_ENGINE_EVENT_CANPLAY:
         if (!first || !(engine = get_engine( impl ))) break;
+        get_native_size( impl, engine );
         tell_player( impl, ENGINE_OPENED, S_OK, 0, get_duration( engine ) );
         IMFMediaEngineEx_Release( engine );
         break;
     case MF_MEDIA_ENGINE_EVENT_ERROR:
+        if (first && open_without_pictures( impl )) break;
         /* the numbers of the errors are the same; our parser says "unexpected" of a file that is no media */
         if (SUCCEEDED(param2) || param2 == MF_E_UNEXPECTED) param2 = MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
         tell_player( impl, ENGINE_FAILED, param2, param1 <= MediaPlayerError_SourceNotSupported ? param1 : MediaPlayerError_Unknown, 0 );
@@ -366,13 +408,13 @@ static HRESULT create_media_engine( struct playback_engine *impl, BOOL extension
     HRESULT hr;
 
     if (FAILED(hr = CoCreateInstance( &CLSID_MFMediaEngineClassFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IMFMediaEngineClassFactory, (void **)&factory ))) return hr;
-    if (SUCCEEDED(hr = MFCreateAttributes( &attributes, 2 )))
+    if (SUCCEEDED(hr = MFCreateAttributes( &attributes, 3 )))
     {
         hr = IMFAttributes_SetUnknown( attributes, &MF_MEDIA_ENGINE_CALLBACK, (IUnknown *)&impl->IMFMediaEngineNotify_iface );
         if (SUCCEEDED(hr) && extension)
             hr = IMFAttributes_SetUnknown( attributes, &MF_MEDIA_ENGINE_EXTENSION, (IUnknown *)&impl->IMFMediaEngineExtension_iface );
-        /* there is nothing yet that would take the pictures of a video */
-        if (SUCCEEDED(hr)) hr = IMFMediaEngineClassFactory_CreateInstance( factory, MF_MEDIA_ENGINE_AUDIOONLY, attributes, &engine );
+        if (SUCCEEDED(hr)) hr = IMFAttributes_SetUINT32( attributes, &MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8X8_UNORM );
+        if (SUCCEEDED(hr)) hr = IMFMediaEngineClassFactory_CreateInstance( factory, impl->audio_only ? MF_MEDIA_ENGINE_AUDIOONLY : 0, attributes, &engine );
         if (SUCCEEDED(hr))
         {
             hr = IMFMediaEngine_QueryInterface( engine, &IID_IMFMediaEngineEx, (void **)out );
@@ -390,11 +432,22 @@ static void CALLBACK open_engine( TP_CALLBACK_INSTANCE *instance, void *context 
     static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
     struct playback_engine *impl = context;
     HRESULT init = RoInitialize( RO_INIT_MULTITHREADED ), hr = S_OK;
-    IMFMediaEngineEx *engine = NULL;
+    IMFMediaEngineEx *engine = NULL, *before;
     IMFMediaSource *source = NULL;
     IMFByteStream *stream = NULL;
     BSTR url = NULL;
     BOOL closed;
+
+    /* the one that could not open the pictures */
+    EnterCriticalSection( &impl->cs );
+    before = impl->engine;
+    impl->engine = NULL;
+    LeaveCriticalSection( &impl->cs );
+    if (before)
+    {
+        IMFMediaEngineEx_Shutdown( before );
+        IMFMediaEngineEx_Release( before );
+    }
 
     if (InitOnceExecuteOnce( &once, start_media_foundation, &hr, NULL ))
     {
@@ -445,6 +498,7 @@ HRESULT playback_engine_create( IMediaPlayer *player, IUnknown *object, struct p
     impl->timer = CreateThreadpoolTimer( timer_tick, impl, NULL );
     impl->object = object;
     IUnknown_AddRef( object );
+    InitializeSRWLock( &impl->frame_lock );
     InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
     impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)( __FILE__ ": playback_engine.cs" );
     *out = impl;
@@ -528,4 +582,56 @@ BOOL playback_engine_get_position( struct playback_engine *impl, INT64 *position
     IMFMediaEngineEx_Release( engine );
     *position = seconds > 0.0 ? (INT64)(seconds * 10000000.0 + 0.5) : 0;
     return TRUE;
+}
+
+void playback_engine_get_video_size( struct playback_engine *impl, UINT32 *width, UINT32 *height )
+{
+    EnterCriticalSection( &impl->cs );
+    *width = impl->width;
+    *height = impl->height;
+    LeaveCriticalSection( &impl->cs );
+}
+
+static HRESULT create_frame( struct playback_engine *impl, UINT32 width, UINT32 height )
+{
+    IWICImagingFactory *factory;
+    HRESULT hr;
+
+    if (impl->frame) return S_OK;
+    if (FAILED(hr = CoCreateInstance( &CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory, (void **)&factory ))) return hr;
+    hr = IWICImagingFactory_CreateBitmap( factory, width, height, &GUID_WICPixelFormat32bppBGR, WICBitmapCacheOnLoad, &impl->frame );
+    IWICImagingFactory_Release( factory );
+    return hr;
+}
+
+HRESULT playback_engine_copy_frame( struct playback_engine *impl, BYTE *bits, UINT32 stride, UINT32 width, UINT32 height, INT64 *time )
+{
+    IMFMediaEngineEx *engine;
+    UINT32 own_width, own_height;
+    LONGLONG pts;
+    HRESULT hr;
+
+    playback_engine_get_video_size( impl, &own_width, &own_height );
+    if (!own_width || !own_height) return S_FALSE;
+    if (width != own_width || height != own_height || stride / 4 < width) return E_INVALIDARG;
+    if (!(engine = get_engine( impl ))) return S_FALSE;
+    if (SUCCEEDED(hr = IMFMediaEngineEx_OnVideoStreamTick( engine, &pts )))
+    {
+        /* the first picture of all has the time 0 */
+        if (hr != S_OK || pts + 1 == *time) hr = S_FALSE;
+        else
+        {
+            RECT rect = { 0, 0, width, height };
+            WICRect all = { 0, 0, width, height };
+
+            AcquireSRWLockExclusive( &impl->frame_lock );
+            if (SUCCEEDED(hr = create_frame( impl, width, height )) &&
+                SUCCEEDED(hr = IMFMediaEngineEx_TransferVideoFrame( engine, (IUnknown *)impl->frame, NULL, &rect, NULL )) &&
+                SUCCEEDED(hr = IWICBitmap_CopyPixels( impl->frame, &all, stride, stride * height, bits )))
+                *time = pts + 1;
+            ReleaseSRWLockExclusive( &impl->frame_lock );
+        }
+    }
+    IMFMediaEngineEx_Release( engine );
+    return hr;
 }

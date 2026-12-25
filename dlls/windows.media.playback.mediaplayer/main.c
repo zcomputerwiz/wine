@@ -20,15 +20,17 @@
 #include "initguid.h"
 #include "private.h"
 #include "mferror.h"
+#include "wincodec.h" /* its identifiers, for engine.c */
 #include "weakref.h"
+#include "wine/wex_media_frames.h"
 
 #include "wine/list.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(mediaplayer);
 
-/* The settings of a player and what it tells about them. engine.c plays one source, for a list one after the other. The pictures of a
- * video are not shown yet. */
+/* The settings of a player and what it tells about them. engine.c plays one source, for a list one after the other. The XAML framework gets the
+ * pictures of a video by a private interface (wine/wex_media_frames.h). */
 
 /* an event that a thread of the pool has to raise; the state is the new one from then on */
 struct change
@@ -49,6 +51,7 @@ struct media_player
     IMediaPlayerSource IMediaPlayerSource_iface;
     IMediaPlayerSource2 IMediaPlayerSource2_iface;
     IClosable IClosable_iface;
+    IWexMediaPlayerFrames IWexMediaPlayerFrames_iface;
     struct weak_reference_source weak_reference_source;
 
     CRITICAL_SECTION cs;
@@ -74,6 +77,7 @@ struct media_player
     UINT32 failures;             /* items that could not be opened, one after the other */
 
     TimeSpan duration;
+    UINT32 video_width, video_height;
     BOOL play_called;            /* only then there is something to pause */
     boolean auto_play, looping, muted;
     DOUBLE volume, rate;
@@ -422,13 +426,15 @@ BOOL media_player_engine_event( IMediaPlayer *player, struct playback_engine *en
                                 MediaPlayerError error, INT64 duration )
 {
     struct media_player *impl = impl_from_IMediaPlayer( player );
-    BOOL current, playing, first, play = FALSE, again = FALSE, stop = FALSE;
+    BOOL current, playing, first, resized, play = FALSE, again = FALSE, stop = FALSE;
+    UINT32 width, height;
     IMediaPlaybackItem *next, *old = NULL, *old_wanted = NULL;
     IInspectable *args;
     INT64 position = 0;
 
     TRACE( "player %p, engine %p, event %d, hr %#lx, error %d, duration %s.\n", player, engine, event, hr, error, wine_dbgstr_longlong( duration ) );
 
+    playback_engine_get_video_size( engine, &width, &height );
     EnterCriticalSection( &impl->cs );
     current = !impl->closed && impl->engine == engine;
     /* another item was asked for meanwhile: this one is not told any more, and nobody has to look for the next one */
@@ -440,6 +446,10 @@ BOOL media_player_engine_event( IMediaPlayer *player, struct playback_engine *en
         first = !impl->list || impl->next_state == MediaPlayerState_Opening;
         impl->source_failed = FALSE;
         impl->duration.Duration = duration;
+        /* told last, but known from the first event on */
+        resized = impl->video_width != width || impl->video_height != height;
+        impl->video_width = width;
+        impl->video_height = height;
         if (impl->list)
         {
             impl->failures = 0;
@@ -456,6 +466,7 @@ BOOL media_player_engine_event( IMediaPlayer *player, struct playback_engine *en
             queue_state( impl, MediaPlayerState_Paused, TRUE );
             queue_change( impl, EVENT_MEDIA_OPENED, 0, NULL, TRUE );
         }
+        if (resized) queue_change( impl, EVENT_VIDEO_SIZE_CHANGED, 0, NULL, TRUE );
         position = impl->position.Duration;
         /* from now on it is like after Play() */
         if ((play = impl->play_called || (first && impl->auto_play && !impl->start_cancelled)))
@@ -640,6 +651,7 @@ static HRESULT set_source( struct media_player *impl, IUnknown *object, IMediaPl
             impl->position.Duration = 0;
         }
         impl->duration.Duration = 0;
+    impl->video_width = impl->video_height = 0;
         impl->ended = FALSE;
         impl->start_cancelled = FALSE;
         queue_change( impl, EVENT_SOURCE_CHANGED, 0, NULL, FALSE );
@@ -671,6 +683,16 @@ static HRESULT set_source( struct media_player *impl, IUnknown *object, IMediaPl
     if (list) IMediaPlaybackList_Release( list );
     if (old) IMediaPlaybackSource_Release( old );
     return hr;
+}
+
+void media_player_get_video_size( IMediaPlayer *player, UINT32 *width, UINT32 *height )
+{
+    struct media_player *impl = impl_from_IMediaPlayer( player );
+
+    EnterCriticalSection( &impl->cs );
+    *width = impl->video_width;
+    *height = impl->video_height;
+    LeaveCriticalSection( &impl->cs );
 }
 
 BOOL media_player_is_closed( IMediaPlayer *player )
@@ -816,6 +838,8 @@ static HRESULT WINAPI media_player_QueryInterface( IMediaPlayer *iface, REFIID i
         *out = &impl->IMediaPlayerSource2_iface;
     else if (IsEqualGUID( iid, &IID_IClosable ))
         *out = &impl->IClosable_iface;
+    else if (IsEqualGUID( iid, &IID_IWexMediaPlayerFrames ))
+        *out = &impl->IWexMediaPlayerFrames_iface;
     else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
         *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
     else
@@ -1724,6 +1748,52 @@ static const struct IClosableVtbl closable_vtbl =
     closable_Close,
 };
 
+static inline struct media_player *impl_from_IWexMediaPlayerFrames( IWexMediaPlayerFrames *iface )
+{
+    return CONTAINING_RECORD( iface, struct media_player, IWexMediaPlayerFrames_iface );
+}
+
+static HRESULT WINAPI frames_QueryInterface( IWexMediaPlayerFrames *iface, REFIID iid, void **out )
+{
+    return IMediaPlayer_QueryInterface( &impl_from_IWexMediaPlayerFrames( iface )->IMediaPlayer_iface, iid, out );
+}
+
+static ULONG WINAPI frames_AddRef( IWexMediaPlayerFrames *iface )
+{
+    return IMediaPlayer_AddRef( &impl_from_IWexMediaPlayerFrames( iface )->IMediaPlayer_iface );
+}
+
+static ULONG WINAPI frames_Release( IWexMediaPlayerFrames *iface )
+{
+    return IMediaPlayer_Release( &impl_from_IWexMediaPlayerFrames( iface )->IMediaPlayer_iface );
+}
+
+static HRESULT WINAPI frames_CopyFrame( IWexMediaPlayerFrames *iface, BYTE *bits, UINT32 stride, UINT32 width, UINT32 height, INT64 *time )
+{
+    struct media_player *impl = impl_from_IWexMediaPlayerFrames( iface );
+    struct playback_engine *engine;
+    HRESULT hr;
+
+    TRACE( "iface %p, bits %p, stride %u, width %u, height %u, time %p.\n", iface, bits, stride, width, height, time );
+
+    if (!bits || !time) return E_POINTER;
+    EnterCriticalSection( &impl->cs );
+    engine = get_open_engine( impl );
+    LeaveCriticalSection( &impl->cs );
+    if (!engine) return S_FALSE;
+    hr = playback_engine_copy_frame( engine, bits, stride, width, height, time );
+    playback_engine_release( engine );
+    return hr;
+}
+
+static const IWexMediaPlayerFramesVtbl frames_vtbl =
+{
+    frames_QueryInterface,
+    frames_AddRef,
+    frames_Release,
+    frames_CopyFrame,
+};
+
 struct media_player_statics
 {
     IActivationFactory IActivationFactory_iface;
@@ -1843,6 +1913,7 @@ static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInsp
     impl->IMediaPlayerSource_iface.lpVtbl = &player_source_vtbl;
     impl->IMediaPlayerSource2_iface.lpVtbl = &player_source2_vtbl;
     impl->IClosable_iface.lpVtbl = &closable_vtbl;
+    impl->IWexMediaPlayerFrames_iface.lpVtbl = &frames_vtbl;
     if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source, (IUnknown *)&impl->IMediaPlayer_iface )))
     {
         ISystemMediaTransportControls_Release( impl->controls );
