@@ -38,6 +38,7 @@
 #include "objbase.h"
 #include "winstring.h"
 #include "roapi.h"
+#include "weakreference.h"
 
 #define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_Foundation_Collections
@@ -624,6 +625,53 @@ static void test_headers(void)
 }
 
 /* ---- Test 3: Filter & Client defaults (moved from twinapi.appcore) ---- */
+
+/* instance has one reference, which ends here */
+static void check_weak_reference( IInspectable *instance, REFIID iid )
+{
+    IWeakReferenceSource *source;
+    IWeakReference *weak = NULL;
+    IInspectable *resolved;
+    IUnknown *same;
+    HRESULT hr;
+    ULONG ref;
+
+    hr = IInspectable_QueryInterface( instance, &IID_IWeakReferenceSource, (void **)&source );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        hr = IWeakReferenceSource_GetWeakReference( source, &weak );
+        ok( hr == S_OK && weak, "got hr %#lx, weak %p.\n", hr, weak );
+        IWeakReferenceSource_Release( source );
+    }
+    if (weak)
+    {
+        hr = IInspectable_QueryInterface( instance, iid, (void **)&same );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        resolved = NULL;
+        hr = IWeakReference_Resolve( weak, iid, &resolved );
+        ok( hr == S_OK && resolved == (IInspectable *)same, "got hr %#lx, %p, expected %p.\n", hr, resolved, same );
+        if (resolved) IInspectable_Release( resolved );
+        IUnknown_Release( same );
+    }
+    ref = IInspectable_Release( instance );
+    ok( !ref, "got ref %lu.\n", ref );
+    if (weak)
+    {
+        resolved = (void *)0xdeadbeef;
+        hr = IWeakReference_Resolve( weak, iid, &resolved );
+        ok( hr == S_OK && !resolved, "got hr %#lx, %p.\n", hr, resolved );
+        IWeakReference_Release( weak );
+    }
+}
+
+static void test_weak_references(void)
+{
+    IInspectable *instance;
+
+    if ((instance = activate_class( RuntimeClass_Windows_Web_Http_HttpClient ))) check_weak_reference( instance, &IID_IClosable );
+    if ((instance = activate_class( RuntimeClass_Windows_Web_Http_Filters_HttpBaseProtocolFilter ))) check_weak_reference( instance, &IID_IHttpBaseProtocolFilter5 );
+}
 
 static void test_filter_and_client_defaults(void)
 {
@@ -3702,6 +3750,7 @@ START_TEST(http)
     test_http_method();
     test_headers();
     test_filter_and_client_defaults();
+    test_weak_references();
     test_contents_and_messages();
     test_store_default_headers_referer();
     test_ignorable_cert_errors_and_validation_event();

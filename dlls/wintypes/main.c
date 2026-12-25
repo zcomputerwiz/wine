@@ -18,6 +18,7 @@
 
 #include "initguid.h"
 #include "private.h"
+#include "weakreference.h"
 #include "pathcch.h"
 #include "appmodel.h"
 

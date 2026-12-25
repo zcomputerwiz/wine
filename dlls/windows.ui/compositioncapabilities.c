@@ -20,6 +20,7 @@
 #define WIDL_using_Windows_UI_Composition
 #include "private.h"
 #include "windows.ui.composition.h"
+#include "weakref.h"
 
 #include "wine/debug.h"
 
@@ -38,7 +39,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(ui);
 struct composition_capabilities
 {
     ICompositionCapabilities ICompositionCapabilities_iface;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;
 };
 
 static inline struct composition_capabilities *impl_from_ICompositionCapabilities( ICompositionCapabilities *iface )
@@ -62,6 +63,13 @@ static HRESULT WINAPI capabilities_QueryInterface( ICompositionCapabilities *ifa
         return S_OK;
     }
 
+    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+    {
+        *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
+        IWeakReferenceSource_AddRef( *out );
+        return S_OK;
+    }
+
     FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
     *out = NULL;
     return E_NOINTERFACE;
@@ -70,7 +78,7 @@ static HRESULT WINAPI capabilities_QueryInterface( ICompositionCapabilities *ifa
 static ULONG WINAPI capabilities_AddRef( ICompositionCapabilities *iface )
 {
     struct composition_capabilities *impl = impl_from_ICompositionCapabilities( iface );
-    ULONG ref = InterlockedIncrement( &impl->ref );
+    ULONG ref = weak_reference_strong_add_ref( &impl->weak_reference_source );
     TRACE( "iface %p, ref %lu.\n", iface, ref );
     return ref;
 }
@@ -78,7 +86,7 @@ static ULONG WINAPI capabilities_AddRef( ICompositionCapabilities *iface )
 static ULONG WINAPI capabilities_Release( ICompositionCapabilities *iface )
 {
     struct composition_capabilities *impl = impl_from_ICompositionCapabilities( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_reference_source );
 
     TRACE( "iface %p, ref %lu.\n", iface, ref );
 
@@ -275,6 +283,7 @@ static BOOL thread_has_dispatcher_queue(void)
 static HRESULT WINAPI capabilities_statics_GetForCurrentView( ICompositionCapabilitiesStatics *iface, ICompositionCapabilities **value )
 {
     struct composition_capabilities *impl;
+    HRESULT hr;
 
     TRACE( "iface %p, value %p.\n", iface, value );
 
@@ -283,7 +292,12 @@ static HRESULT WINAPI capabilities_statics_GetForCurrentView( ICompositionCapabi
     if (!thread_has_dispatcher_queue()) return E_ACCESSDENIED;
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
     impl->ICompositionCapabilities_iface.lpVtbl = &capabilities_vtbl;
-    impl->ref = 1;
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source,
+                                                (IUnknown *)&impl->ICompositionCapabilities_iface )))
+    {
+        free( impl );
+        return hr;
+    }
     *value = &impl->ICompositionCapabilities_iface;
     return S_OK;
 }

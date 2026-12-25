@@ -46,6 +46,7 @@
 #include "knownfolders.h"
 #include "appmodel.h"
 
+#include "weakreference.h"
 #include "wine/test.h"
 
 #define check_interface( obj, iid, is_broken ) check_interface_( __LINE__, obj, iid, is_broken )
@@ -1806,11 +1807,77 @@ static void set_single_sort( IQueryOptions *options, const WCHAR *name, boolean 
 }
 
 /* Windows.Storage.Search on a folder that is not indexed, as Windows 11 answered for the same tree */
+static ULONG check_weak_reference( IActivationFactory *factory, void *instance, REFIID iid, BOOL final_release )
+{
+    IUnknown *object = instance, *identity, *actual, *requested = NULL;
+    IWeakReference *weak = NULL, *other;
+    IWeakReferenceSource *source;
+    IInspectable *resolved;
+    HRESULT hr;
+    ULONG ref;
+
+    if (factory)
+    {
+        source = (void *)0xdeadbeef;
+        hr = IActivationFactory_QueryInterface( factory, &IID_IWeakReferenceSource, (void **)&source );
+        ok( hr == E_NOINTERFACE && !source, "Factory QueryInterface returned %#lx, %p.\n", hr, source );
+        if (SUCCEEDED(hr) && source) IWeakReferenceSource_Release( source );
+    }
+
+    hr = IUnknown_QueryInterface( object, &IID_IWeakReferenceSource, (void **)&source );
+    ok( hr == S_OK, "QueryInterface returned %#lx.\n", hr );
+    if (FAILED(hr))
+        return IUnknown_Release( object );
+    hr = IUnknown_QueryInterface( object, &IID_IUnknown, (void **)&identity );
+    ok( hr == S_OK, "Object QueryInterface returned %#lx.\n", hr );
+    hr = IWeakReferenceSource_QueryInterface( source, &IID_IUnknown, (void **)&actual );
+    ok( hr == S_OK && actual == identity, "Source identity returned %#lx, %p, expected %p.\n", hr, actual, identity );
+    if (SUCCEEDED(hr)) IUnknown_Release( actual );
+
+    hr = IWeakReferenceSource_GetWeakReference( source, &weak );
+    ok( hr == S_OK && !!weak, "GetWeakReference returned %#lx, %p.\n", hr, weak );
+    if (FAILED(hr) || !weak)
+    {
+        IWeakReferenceSource_Release( source );
+        IUnknown_Release( identity );
+        return IUnknown_Release( object );
+    }
+    hr = IWeakReferenceSource_GetWeakReference( source, &other );
+    ok( hr == S_OK && other == weak, "GetWeakReference returned %#lx, %p, expected %p.\n", hr, other, weak );
+    if (SUCCEEDED(hr)) IWeakReference_Release( other );
+    IWeakReferenceSource_Release( source );
+
+    hr = IUnknown_QueryInterface( object, iid, (void **)&requested );
+    ok( hr == S_OK, "Requested interface QueryInterface returned %#lx.\n", hr );
+    hr = IWeakReference_Resolve( weak, iid, &resolved );
+    ok( hr == S_OK && resolved == (void *)requested, "Resolve returned %#lx, %p, expected %p.\n", hr, resolved, requested );
+    if (requested) IUnknown_Release( requested );
+    IUnknown_Release( identity );
+    ref = IUnknown_Release( object );
+    if (SUCCEEDED(hr) && resolved)
+    {
+        hr = IWeakReference_Resolve( weak, &IID_IUnknown, (IInspectable **)&actual );
+        ok( hr == S_OK && actual == identity, "Resolve identity returned %#lx, %p, expected %p.\n", hr, actual, identity );
+        if (SUCCEEDED(hr) && actual) IUnknown_Release( actual );
+        ref = IInspectable_Release( resolved );
+    }
+    if (final_release)
+    {
+        resolved = (IInspectable *)0xdeadbeef;
+        hr = IWeakReference_Resolve( weak, iid, &resolved );
+        ok( hr == S_OK && !resolved, "Resolve after destruction returned %#lx, %p.\n", hr, resolved );
+        if (SUCCEEDED(hr) && resolved && resolved != (void *)0xdeadbeef) IInspectable_Release( resolved );
+    }
+    IWeakReference_Release( weak );
+    return ref;
+}
+
 static void test_StorageQueries(void)
 {
     IStorageFolderQueryOperations *operations = NULL;
     IStorageQueryResultBase *base;
     IStorageFileQueryResult *files;
+    IStorageFolderQueryResult *folders;
     IStorageItemQueryResult *items;
     IQueryOptionsFactory *options_factory = NULL;
     IAsyncOperation_IndexedState *state_operation;
@@ -1901,7 +1968,7 @@ static void test_StorageQueries(void)
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     WindowsDeleteString( str );
     IVector_HSTRING_Release( types );
-    IQueryOptions_Release( options );
+    check_weak_reference( factory, options, &IID_IQueryOptions, TRUE );
 
     hr = IQueryOptionsFactory_CreateCommonFileQuery( options_factory, CommonFileQuery_OrderByName, NULL, &options );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
@@ -1925,6 +1992,12 @@ static void test_StorageQueries(void)
     if (!(folder = get_folder_item( path ))) goto done;
     hr = IStorageItem_QueryInterface( folder, &IID_IStorageFolderQueryOperations, (void **)&operations );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        hr = IStorageFolderQueryOperations_CreateFolderQueryOverloadDefault( operations, &folders );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        if (SUCCEEDED(hr)) check_weak_reference( NULL, folders, &IID_IStorageFolderQueryResult, TRUE );
+    }
     if (FAILED(hr)) goto done;
 
     hr = IStorageFolderQueryOperations_IsCommonFileQuerySupported( operations, CommonFileQuery_DefaultQuery, &supported );
@@ -1997,7 +2070,7 @@ static void test_StorageQueries(void)
         hr = IStorageFileQueryResult_GetRuntimeClassName( files, &str );
         ok( hr == S_OK && hstring_equals( str, L"Windows.Storage.Search.StorageFileQueryResult" ), "got hr %#lx.\n", hr );
         WindowsDeleteString( str );
-        IStorageFileQueryResult_Release( files );
+        check_weak_reference( NULL, files, &IID_IStorageQueryResultBase, TRUE );
 
         set_single_sort( options, L"System.FileName", FALSE );
         hr = IStorageFolderQueryOperations_AreQueryOptionsSupported( operations, options, &supported );
@@ -2035,7 +2108,7 @@ static void test_StorageQueries(void)
             hr = IStorageQueryResultBase_ApplyNewQueryOptions( base, options );
             ok( hr == S_OK, "got hr %#lx.\n", hr );
             IStorageQueryResultBase_Release( base );
-            IStorageItemQueryResult_Release( items );
+            check_weak_reference( NULL, items, &IID_IStorageItemQueryResult, TRUE );
         }
         hr = IStorageFolderQueryOperations_CreateFileQuery( operations, CommonFileQuery_OrderByDate, &files );
         ok( hr == S_OK, "got hr %#lx.\n", hr );
@@ -2257,6 +2330,11 @@ static void test_AccessCache(void)
     /* the future access list */
     hr = IStorageApplicationPermissionsStatics_get_FutureAccessList( statics, &list );
     ok( hr == S_OK, "get_FutureAccessList returned %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        IStorageItemAccessList_AddRef( list );
+        check_weak_reference( factory, list, &IID_IStorageItemAccessList, FALSE );
+    }
     if (FAILED(hr)) goto done;
     hr = IStorageItemAccessList_get_MaximumItemsAllowed( list, &max_items );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
@@ -2376,7 +2454,7 @@ static void test_AccessCache(void)
         WindowsDeleteString( token_a );
         WindowsDeleteString( token_b );
         IStorageItemAccessList_Release( mru_list );
-        IStorageItemMostRecentlyUsedList_Release( mru );
+        check_weak_reference( NULL, mru, &IID_IStorageItemMostRecentlyUsedList, FALSE );
     }
     WindowsDeleteString( bad_token );
 

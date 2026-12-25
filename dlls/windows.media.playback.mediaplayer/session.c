@@ -17,7 +17,7 @@
 
 #include "private.h"
 #include "mferror.h"
-#include "weakref.h"
+#include "wine/weakref.h"
 
 #include "wine/debug.h"
 
@@ -714,24 +714,29 @@ static HRESULT WINAPI session_get_DownloadProgress( IMediaPlaybackSession *iface
     return hr;
 }
 
+static HRESULT get_video_size( struct session *impl, UINT32 *width, UINT32 *height )
+{
+    UINT32 other;
+    IMediaPlayer *player;
+    HRESULT hr;
+
+    if (FAILED(hr = resolve_player( impl->player, &player ))) return hr;
+    if (media_player_is_closed( player )) hr = check_open( impl );
+    else media_player_get_video_size( player, width ? width : &other, height ? height : &other );
+    IMediaPlayer_Release( player );
+    return hr;
+}
+
 static HRESULT WINAPI session_get_NaturalVideoHeight( IMediaPlaybackSession *iface, UINT32 *value )
 {
-    struct session *impl = impl_from_IMediaPlaybackSession( iface );
-    HRESULT hr = check_open( impl );
-
     TRACE( "iface %p, value %p.\n", iface, value );
-    if (SUCCEEDED(hr)) *value = 0;
-    return hr;
+    return get_video_size( impl_from_IMediaPlaybackSession( iface ), NULL, value );
 }
 
 static HRESULT WINAPI session_get_NaturalVideoWidth( IMediaPlaybackSession *iface, UINT32 *value )
 {
-    struct session *impl = impl_from_IMediaPlaybackSession( iface );
-    HRESULT hr = check_open( impl );
-
     TRACE( "iface %p, value %p.\n", iface, value );
-    if (SUCCEEDED(hr)) *value = 0;
-    return hr;
+    return get_video_size( impl_from_IMediaPlaybackSession( iface ), value, NULL );
 }
 
 static HRESULT WINAPI session_get_NormalizedSourceRect( IMediaPlaybackSession *iface, Rect *value )
@@ -946,11 +951,16 @@ static HRESULT WINAPI session2_GetSeekableRanges( IMediaPlaybackSession2 *iface,
 static HRESULT WINAPI session2_IsSupportedPlaybackRateRange( IMediaPlaybackSession2 *iface, DOUBLE rate1, DOUBLE rate2, boolean *value )
 {
     struct session *impl = impl_from_IMediaPlaybackSession2( iface );
-    HRESULT hr = check_open( impl );
+    IMediaPlayer *player;
+    HRESULT hr;
 
     TRACE( "iface %p, rate1 %f, rate2 %f, value %p.\n", iface, rate1, rate2, value );
-    if (SUCCEEDED(hr)) *value = FALSE;
-    return hr;
+    if (FAILED(hr = check_open( impl ))) return hr;
+    if (FAILED(hr = resolve_player( impl->player, &player ))) return hr;
+    /* Windows plays videos backwards, too */
+    *value = rate1 >= 0.0 && rate1 <= 8.0 && rate2 >= 0.0 && rate2 <= 8.0 && media_player_has_rates( player );
+    IMediaPlayer_Release( player );
+    return S_OK;
 }
 
 static const IMediaPlaybackSession2Vtbl session2_vtbl =

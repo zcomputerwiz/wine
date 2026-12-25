@@ -154,6 +154,7 @@ struct media_engine
     unsigned int flags;
     double playback_rate;
     double default_playback_rate;
+    BOOL playback_rate_set;
     double volume;
     double duration;
     double next_seek;
@@ -868,6 +869,7 @@ static void media_engine_get_frame_size(struct media_engine *engine, IMFTopology
 
 static void media_engine_apply_volume(const struct media_engine *engine)
 {
+    float volume = engine->flags & FLAGS_ENGINE_MUTED ? 0.0f : engine->volume;
     IMFAudioStreamVolume *as_volume;
     UINT32 count = 0;
     unsigned int i;
@@ -883,7 +885,7 @@ static void media_engine_apply_volume(const struct media_engine *engine)
         WARN("Failed to get channel count, hr %#lx.\n", hr);
     for (i = 0; i < count; i++)
     {
-        if (FAILED(hr = IMFAudioStreamVolume_SetChannelVolume(as_volume, i, engine->volume)))
+        if (FAILED(hr = IMFAudioStreamVolume_SetChannelVolume(as_volume, i, volume)))
             WARN("Failed to set volume, hr %#lx.\n", hr);
     }
 
@@ -938,6 +940,12 @@ static HRESULT media_engine_set_rate(struct media_engine *engine, BOOL thin, dou
     return hr;
 }
 
+/* the rate of the playback, or the default one as long as nobody has set it */
+static double media_engine_get_rate(const struct media_engine *engine)
+{
+    return engine->playback_rate_set ? engine->playback_rate : engine->default_playback_rate;
+}
+
 static HRESULT media_engine_set_current_time(struct media_engine *engine, double seektime);
 static void media_engine_start_playback(struct media_engine *engine);
 
@@ -948,7 +956,7 @@ static HRESULT WINAPI media_engine_session_events_Invoke(IMFAsyncCallback *iface
     IMFMediaEvent *event = NULL;
     MediaEventType event_type;
     PROPVARIANT rate;
-    HRESULT hr;
+    HRESULT hr, status;
 
     if (FAILED(hr = IMFMediaSession_EndGetEvent(engine->session, result, &event)))
     {
@@ -969,6 +977,24 @@ static HRESULT WINAPI media_engine_session_events_Invoke(IMFAsyncCallback *iface
 
             IMFMediaEngineNotify_EventNotify(engine->callback, event_type == MEBufferingStarted ?
                     MF_MEDIA_ENGINE_EVENT_BUFFERINGSTARTED : MF_MEDIA_ENGINE_EVENT_BUFFERINGENDED, 0, 0);
+            break;
+        case MESessionTopologySet:
+            /* It cannot be played, for example because there is no audio device or no decoder. */
+            if (FAILED(IMFMediaEvent_GetStatus(event, &status)) || SUCCEEDED(status))
+                break;
+
+            WARN("Failed to set the topology, hr %#lx.\n", status);
+
+            EnterCriticalSection(&engine->cs);
+            if (!(engine->flags & FLAGS_ENGINE_SHUT_DOWN))
+            {
+                engine->network_state = MF_MEDIA_ENGINE_NETWORK_NO_SOURCE;
+                engine->error_code = MF_MEDIA_ENGINE_ERR_SRC_NOT_SUPPORTED;
+                engine->extended_code = status;
+                IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_ERROR, engine->error_code,
+                        engine->extended_code);
+            }
+            LeaveCriticalSection(&engine->cs);
             break;
         case MESessionTopologyStatus:
         {
@@ -1010,6 +1036,8 @@ static HRESULT WINAPI media_engine_session_events_Invoke(IMFAsyncCallback *iface
 
             if (engine->flags & FLAGS_ENGINE_SCRUBBING)
                 media_engine_set_rate(engine, FALSE, 0.0);
+            else if (media_engine_get_rate(engine) != 1.0)
+                media_engine_set_rate(engine, FALSE, media_engine_get_rate(engine));
 
             LeaveCriticalSection(&engine->cs);
 
@@ -1019,6 +1047,20 @@ static HRESULT WINAPI media_engine_session_events_Invoke(IMFAsyncCallback *iface
         }
         case MESessionStarted:
             EnterCriticalSection(&engine->cs);
+            if (SUCCEEDED(IMFMediaEvent_GetStatus(event, &status)) && FAILED(status))
+            {
+                /* It does not play: there is no topology, which was told already, or it cannot start at that position.
+                 * A seek is over in any case, or there would never be another one. */
+                WARN("Failed to start, hr %#lx.\n", status);
+                if (engine->flags & FLAGS_ENGINE_SEEKING)
+                {
+                    media_engine_set_flag(engine, FLAGS_ENGINE_SEEKING, FALSE);
+                    if (isfinite(engine->next_seek))
+                        media_engine_set_current_time(engine, engine->next_seek);
+                }
+                LeaveCriticalSection(&engine->cs);
+                break;
+            }
             if (engine->flags & FLAGS_ENGINE_SEEKING)
             {
                 media_engine_set_flag(engine, FLAGS_ENGINE_SEEKING | FLAGS_ENGINE_IS_ENDED, FALSE);
@@ -1071,6 +1113,9 @@ static HRESULT WINAPI media_engine_session_events_Invoke(IMFAsyncCallback *iface
                 {
                     /* Scrubbing is complete */
                     media_engine_set_flag(engine, FLAGS_ENGINE_SCRUBBING, FALSE);
+                    /* it was changed meanwhile */
+                    if (rate.fltVal != (float)media_engine_get_rate(engine))
+                        media_engine_set_rate(engine, FALSE, media_engine_get_rate(engine));
                     if (engine->flags & FLAGS_ENGINE_PLAY_PENDING)
                         media_engine_start_playback(engine);
                 }
@@ -1090,7 +1135,7 @@ static HRESULT WINAPI media_engine_session_events_Invoke(IMFAsyncCallback *iface
 
             EnterCriticalSection(&engine->cs);
             if (engine->flags & FLAGS_ENGINE_SCRUBBING)
-                media_engine_set_rate(engine, FALSE, engine->default_playback_rate);
+                media_engine_set_rate(engine, FALSE, media_engine_get_rate(engine));
             LeaveCriticalSection(&engine->cs);
             break;
     }
@@ -2109,10 +2154,17 @@ static HRESULT WINAPI media_engine_SetPlaybackRate(IMFMediaEngineEx *iface, doub
     EnterCriticalSection(&engine->cs);
     if (engine->flags & FLAGS_ENGINE_SHUT_DOWN)
         hr = MF_E_SHUTDOWN;
-    else if (engine->playback_rate != rate)
+    else if (!engine->playback_rate_set || engine->playback_rate != rate)
     {
+        BOOL changed = engine->playback_rate != rate;
+
         engine->playback_rate = rate;
-        IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_RATECHANGE, 0, 0);
+        engine->playback_rate_set = TRUE;
+        /* otherwise it is set when the source is ready or the first frame is there */
+        if (engine->ready_state >= MF_MEDIA_ENGINE_READY_HAVE_METADATA && !(engine->flags & FLAGS_ENGINE_SCRUBBING))
+            media_engine_set_rate(engine, FALSE, rate);
+        if (changed)
+            IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_RATECHANGE, 0, 0);
     }
     LeaveCriticalSection(&engine->cs);
 
@@ -2335,6 +2387,7 @@ static HRESULT WINAPI media_engine_SetMuted(IMFMediaEngineEx *iface, BOOL muted)
     else if (!!(engine->flags & FLAGS_ENGINE_MUTED) ^ !!muted)
     {
         media_engine_set_flag(engine, FLAGS_ENGINE_MUTED, muted);
+        media_engine_apply_volume(engine);
         IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_VOLUMECHANGE, 0, 0);
     }
     LeaveCriticalSection(&engine->cs);

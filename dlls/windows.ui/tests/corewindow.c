@@ -21,16 +21,20 @@
 #include "winbase.h"
 #include "winstring.h"
 #include "roapi.h"
+#include "weakreference.h"
 #include "wine/test.h"
 
 #define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_UI_Core
 #define WIDL_using_Windows_UI_Input
+#define WIDL_using_Windows_UI_ViewManagement
 #define WIDL_using_Windows_UI_Core_Preview
 #include "windows.ui.core.h"
 #include "windows.ui.input.h"
+#include "windows.ui.viewmanagement.h"
 #include "initguid.h"
 #include "windows.ui.core.corewindow.interop.h"
+#include "inputpaneinterop.h"
 #include "windows.ui.core.preview.h"
 
 #define check_interface( obj, iid, exp ) check_interface_( __LINE__, obj, iid, exp )
@@ -295,6 +299,127 @@ static void test_CoreCursor(void)
     IActivationFactory_Release( factory );
 }
 
+static void check_weak_reference( IActivationFactory *factory, void *instance, REFIID iid, BOOL final_release )
+{
+    IUnknown *object = instance, *identity, *actual, *requested;
+    IWeakReference *weak, *other;
+    IWeakReferenceSource *source;
+    IInspectable *resolved;
+    HRESULT hr;
+
+    if (factory)
+    {
+        source = (void *)0xdeadbeef;
+        hr = IActivationFactory_QueryInterface( factory, &IID_IWeakReferenceSource, (void **)&source );
+        ok( hr == E_NOINTERFACE && !source, "Factory QueryInterface returned %#lx, %p.\n", hr, source );
+        if (SUCCEEDED(hr) && source) IWeakReferenceSource_Release( source );
+    }
+
+    hr = IUnknown_QueryInterface( object, &IID_IWeakReferenceSource, (void **)&source );
+    ok( hr == S_OK, "QueryInterface returned %#lx.\n", hr );
+    if (FAILED(hr))
+    {
+        IUnknown_Release( object );
+        return;
+    }
+    hr = IUnknown_QueryInterface( object, &IID_IUnknown, (void **)&identity );
+    ok( hr == S_OK, "Object QueryInterface returned %#lx.\n", hr );
+    hr = IWeakReferenceSource_QueryInterface( source, &IID_IUnknown, (void **)&actual );
+    ok( hr == S_OK && actual == identity, "Source identity returned %#lx, %p, expected %p.\n", hr, actual, identity );
+    if (SUCCEEDED(hr)) IUnknown_Release( actual );
+
+    hr = IWeakReferenceSource_GetWeakReference( source, &weak );
+    ok( hr == S_OK && !!weak, "GetWeakReference returned %#lx, %p.\n", hr, weak );
+    if (FAILED(hr) || !weak)
+    {
+        IWeakReferenceSource_Release( source );
+        IUnknown_Release( identity );
+        IUnknown_Release( object );
+        return;
+    }
+    hr = IWeakReferenceSource_GetWeakReference( source, &other );
+    ok( hr == S_OK && other == weak, "GetWeakReference returned %#lx, %p, expected %p.\n", hr, other, weak );
+    if (SUCCEEDED(hr)) IWeakReference_Release( other );
+    IWeakReferenceSource_Release( source );
+
+    hr = IUnknown_QueryInterface( object, iid, (void **)&requested );
+    ok( hr == S_OK, "Requested interface QueryInterface returned %#lx.\n", hr );
+    hr = IWeakReference_Resolve( weak, iid, &resolved );
+    ok( hr == S_OK && resolved == (void *)requested, "Resolve returned %#lx, %p, expected %p.\n", hr, resolved, requested );
+    if (requested) IUnknown_Release( requested );
+    IUnknown_Release( identity );
+    IUnknown_Release( object );
+    if (SUCCEEDED(hr) && resolved)
+    {
+        hr = IWeakReference_Resolve( weak, &IID_IUnknown, (IInspectable **)&actual );
+        ok( hr == S_OK && actual == identity, "Resolve identity returned %#lx, %p, expected %p.\n", hr, actual, identity );
+        if (SUCCEEDED(hr) && actual) IUnknown_Release( actual );
+        IInspectable_Release( resolved );
+    }
+    if (final_release)
+    {
+        resolved = (IInspectable *)0xdeadbeef;
+        hr = IWeakReference_Resolve( weak, iid, &resolved );
+        ok( hr == S_OK && !resolved, "Resolve after destruction returned %#lx, %p.\n", hr, resolved );
+        if (SUCCEEDED(hr) && resolved && resolved != (void *)0xdeadbeef) IInspectable_Release( resolved );
+    }
+    IWeakReference_Release( weak );
+}
+
+static void test_InputPane( HWND window )
+{
+    static const WCHAR *name = RuntimeClass_Windows_UI_ViewManagement_InputPane;
+    IActivationFactory *factory;
+    IInputPaneInterop *interop;
+    IInputPane *pane;
+    HSTRING str;
+    HRESULT hr;
+
+    WindowsCreateString( name, wcslen( name ), &str );
+    hr = RoGetActivationFactory( str, &IID_IActivationFactory, (void **)&factory );
+    WindowsDeleteString( str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = IActivationFactory_QueryInterface( factory, &IID_IInputPaneInterop, (void **)&interop );
+    if (hr == E_NOINTERFACE)
+        win_skip( "IInputPaneInterop is not available.\n" );
+    else if (SUCCEEDED(hr))
+    {
+        hr = IInputPaneInterop_GetForWindow( interop, window, &IID_IInputPane, (void **)&pane );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        if (SUCCEEDED(hr)) check_weak_reference( factory, pane, &IID_IInputPane2, FALSE );
+        IInputPaneInterop_Release( interop );
+    }
+    else ok( 0, "got hr %#lx.\n", hr );
+    IActivationFactory_Release( factory );
+}
+
+static void test_SystemNavigationManager(void)
+{
+    static const WCHAR *name = RuntimeClass_Windows_UI_Core_SystemNavigationManager;
+    ISystemNavigationManagerStatics *statics;
+    ISystemNavigationManager *manager;
+    IActivationFactory *factory;
+    HSTRING str;
+    HRESULT hr;
+
+    WindowsCreateString( name, wcslen( name ), &str );
+    hr = RoGetActivationFactory( str, &IID_IActivationFactory, (void **)&factory );
+    WindowsDeleteString( str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = IActivationFactory_QueryInterface( factory, &IID_ISystemNavigationManagerStatics, (void **)&statics );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        hr = ISystemNavigationManagerStatics_GetForCurrentView( statics, &manager );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        if (SUCCEEDED(hr)) check_weak_reference( factory, manager, &IID_ISystemNavigationManager, FALSE );
+        ISystemNavigationManagerStatics_Release( statics );
+    }
+    IActivationFactory_Release( factory );
+}
+
 /* the window XamlShim gives a XAML Islands thread (Wine only); its shape is the one measured on Windows 11 after
  * WindowsXamlManager.InitializeForCurrentThread */
 static DWORD WINAPI island_window_thread( void *arg )
@@ -336,7 +461,7 @@ static DWORD WINAPI island_window_thread( void *arg )
     ok( hr == S_OK && !visible, "got hr %#lx, visible %d.\n", hr, visible );
     hr = ICoreWindow_get_Dispatcher( window, &dispatcher );
     ok( hr == S_OK && !!dispatcher, "got hr %#lx.\n", hr );
-    if (dispatcher) ICoreDispatcher_Release( dispatcher );
+    if (dispatcher) check_weak_reference( NULL, dispatcher, &IID_ICoreAcceleratorKeys, FALSE );
 
     hr = ICoreWindow_QueryInterface( window, &IID_ICoreWindowInterop, (void **)&interop );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
@@ -344,6 +469,8 @@ static DWORD WINAPI island_window_thread( void *arg )
     hr = ICoreWindowInterop_get_WindowHandle( interop, &hwnd );
     ok( hr == S_OK && !!hwnd, "got hr %#lx, hwnd %p.\n", hr, hwnd );
     ICoreWindowInterop_Release( interop );
+    test_InputPane( hwnd );
+    test_SystemNavigationManager();
 
     GetClassNameW( hwnd, buffer, ARRAY_SIZE(buffer) );
     ok( !wcscmp( buffer, L"Windows.UI.Core.CoreWindow" ), "got class %s.\n", wine_dbgstr_w( buffer ) );

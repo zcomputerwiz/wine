@@ -186,6 +186,8 @@ struct media_source
     IMFByteStream *byte_stream;
 
     CRITICAL_SECTION cs;
+    CONDITION_VARIABLE reader_cv;
+    unsigned int reader_count; /* threads that wait for a buffer of the parser, outside of cs */
 
     UINT64 file_size;
     wg_parser_t wg_parser;
@@ -800,9 +802,18 @@ static bool stream_get_buffer(struct media_stream *stream, struct wg_parser_buff
     wg_parser_t wg_parser = source->wg_parser;
     bool ret;
 
+    source->reader_count++;
     LeaveCriticalSection(&source->cs);
     ret = wg_parser_stream_get_buffer(wg_parser, wg_stream, buffer);
     EnterCriticalSection(&source->cs);
+    source->reader_count--;
+
+    if (source->state == SOURCE_SHUTDOWN)
+    {
+        /* the parser's streams are freed as soon as we leave the critical section */
+        WakeAllConditionVariable(&source->reader_cv);
+        return false;
+    }
 
     return ret;
 }
@@ -1582,6 +1593,7 @@ static HRESULT WINAPI media_source_Pause(IMFMediaSource *iface)
 static HRESULT WINAPI media_source_Shutdown(IMFMediaSource *iface)
 {
     struct media_source *source = impl_from_IMFMediaSource(iface);
+    unsigned int i;
 
     TRACE("%p.\n", iface);
 
@@ -1594,6 +1606,12 @@ static HRESULT WINAPI media_source_Shutdown(IMFMediaSource *iface)
     }
 
     source->state = SOURCE_SHUTDOWN;
+
+    /* Nobody may use the parser's streams any more when it is disconnected. */
+    for (i = 0; i < source->stream_count; i++)
+        wg_parser_stream_disable(source->streams[i]->wg_stream);
+    while (source->reader_count)
+        SleepConditionVariableCS(&source->reader_cv, &source->cs, INFINITE);
 
     wg_parser_disconnect(source->wg_parser);
 
@@ -1713,6 +1731,7 @@ static HRESULT media_source_create(struct object_context *context, IMFMediaSourc
     object->rate = 1.0f;
     InitializeCriticalSectionEx(&object->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);
     object->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": cs");
+    InitializeConditionVariable(&object->reader_cv);
 
     if (FAILED(hr = MFCreateEventQueue(&object->event_queue)))
         goto fail;

@@ -50,6 +50,7 @@
 #include "windows.devices.bluetooth.advertisement.h"
 
 #include "async_private.h"
+#include "wine/weakref.h"
 
 extern IActivationFactory *bluetoothadapter_factory;
 extern IActivationFactory *bluetoothdevice_statics_factory;

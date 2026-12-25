@@ -31,6 +31,7 @@
 #include "objbase.h"
 #include "shlwapi.h"
 #include "initguid.h"
+#include "wine/weakref.h"
 #include "xmllite.h"
 #include "wine/debug.h"
 
@@ -1275,7 +1276,7 @@ struct application_data
     IApplicationData IApplicationData_iface;
     IApplicationData2 IApplicationData2_iface;
     IApplicationData3 IApplicationData3_iface;
-    LONG ref;
+    struct weak_reference_source weak_source;
     WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
     WCHAR base[MAX_PATH];                          /* %LOCALAPPDATA%\Packages\<family> */
     WCHAR settings_key[MAX_SETTINGS_PATH];         /* Software\WineExplorer\Packages\<family> */
@@ -1435,6 +1436,8 @@ static HRESULT WINAPI application_data_QueryInterface( IApplicationData *iface, 
         *out = &impl->IApplicationData2_iface;
     else if (IsEqualGUID( iid, &IID_IApplicationData3 ))
         *out = &impl->IApplicationData3_iface;
+    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+        *out = &impl->weak_source.IWeakReferenceSource_iface;
     else
     {
         FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
@@ -1448,12 +1451,12 @@ static HRESULT WINAPI application_data_QueryInterface( IApplicationData *iface, 
 /* the object lives as long as the process: Current is a singleton */
 static ULONG WINAPI application_data_AddRef( IApplicationData *iface )
 {
-    return InterlockedIncrement( &impl_from_IApplicationData( iface )->ref );
+    return weak_reference_strong_add_ref( &impl_from_IApplicationData( iface )->weak_source );
 }
 
 static ULONG WINAPI application_data_Release( IApplicationData *iface )
 {
-    return InterlockedDecrement( &impl_from_IApplicationData( iface )->ref );
+    return weak_reference_strong_release( &impl_from_IApplicationData( iface )->weak_source );
 }
 
 static HRESULT WINAPI application_data_GetIids( IApplicationData *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
@@ -1839,19 +1842,21 @@ static HRESULT application_data_get_current( struct application_data **out )
     impl->IApplicationData_iface.lpVtbl = &application_data_vtbl;
     impl->IApplicationData2_iface.lpVtbl = &application_data2_vtbl;
     impl->IApplicationData3_iface.lpVtbl = &application_data3_vtbl;
-    impl->ref = 1;
     InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
     impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": application_data.cs");
     swprintf( key, ARRAY_SIZE(key), L"%s\\Local", impl->settings_key );
     if (FAILED(hr = container_get( ApplicationDataLocality_Local, L"", key, &impl->local ))) goto failed;
     swprintf( key, ARRAY_SIZE(key), L"%s\\Roaming", impl->settings_key );
     if (FAILED(hr = container_get( ApplicationDataLocality_Roaming, L"", key, &impl->roaming ))) goto failed;
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_source, (IUnknown *)&impl->IApplicationData_iface ))) goto failed;
     current_data = impl;
     LeaveCriticalSection( &current_cs );
     *out = impl;
     return S_OK;
 
 failed:
+    if (impl->roaming) IApplicationDataContainer_Release( &impl->roaming->IApplicationDataContainer_iface );
+    if (impl->local) IApplicationDataContainer_Release( &impl->local->IApplicationDataContainer_iface );
     DeleteCriticalSection( &impl->cs );
     free( impl );
     LeaveCriticalSection( &current_cs );
