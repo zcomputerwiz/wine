@@ -103,6 +103,8 @@ static const WCHAR whole_window_prop[] =
     {'_','_','w','i','n','e','_','x','1','1','_','w','h','o','l','e','_','w','i','n','d','o','w',0};
 static const WCHAR clip_window_prop[] =
     {'_','_','w','i','n','e','_','x','1','1','_','c','l','i','p','_','w','i','n','d','o','w',0};
+static const WCHAR clip_window_mark_prop[] =
+    {'_','_','w','i','n','e','_','x','1','1','_','c','l','i','p','_','w','i','n','d','o','w','_','m','a','r','k',0};
 static const WCHAR focus_time_prop[] =
     {'_','_','w','i','n','e','_','x','1','1','_','f','o','c','u','s','_','t','i','m','e',0};
 
@@ -1234,19 +1236,63 @@ static void set_wm_hints( struct x11drv_win_data *data )
 }
 
 
+static int clip_window_gone( Display *display, XErrorEvent *event, void *arg )
+{
+    return event->request_code == X_GetProperty && event->error_code == BadWindow;
+}
+
+/* is this X window the clip window with that mark? */
+static BOOL is_clip_window( Display *display, Window window, UINT mark )
+{
+    unsigned long count, left;
+    unsigned char *value = NULL;
+    BOOL ret = FALSE;
+    Atom type;
+    int format;
+
+    X11DRV_expect_error( display, clip_window_gone, NULL );
+    if (!XGetWindowProperty( display, window, x11drv_atom(_WEX_CLIP_WINDOW), 0, 1, False, XA_CARDINAL,
+                             &type, &format, &count, &left, &value ) && value)
+    {
+        ret = type == XA_CARDINAL && format == 32 && count == 1 && (UINT)*(unsigned long *)value == mark;
+        XFree( value );
+    }
+    if (X11DRV_check_error()) ret = FALSE;
+    return ret;
+}
+
 /***********************************************************************
  *     init_clip_window
+ *
+ * The X window used to confine the cursor, or 0. It belongs to the process that manages the desktop and goes with it, but the
+ * server keeps the desktop window with the id in its property. The X server gives the ids of a client that has gone to the
+ * next one, so the id can be another program's window, or one of our own, by now. That is why the manager marks its window,
+ * and nobody uses the id, stored here or in the property, without a look at the mark.
  */
 Window init_clip_window(void)
 {
     struct x11drv_thread_data *data = x11drv_init_thread_data();
+    HWND desktop = NtUserGetDesktopWindow();
+    Window window;
+    UINT mark;
 
-    if (!data->clip_window &&
-        (data->clip_window = (Window)NtUserGetProp( NtUserGetDesktopWindow(), clip_window_prop )))
+    if (data->clip_window)
     {
-        XSelectInput( data->display, data->clip_window, StructureNotifyMask );
+        if (is_clip_window( data->display, data->clip_window, data->clip_mark )) return data->clip_window;
+        WARN( "clip window %lx is gone\n", data->clip_window );
+        data->clip_window = 0;
     }
-    return data->clip_window;
+    if (!(window = (Window)NtUserGetProp( desktop, clip_window_prop ))) return 0;
+    mark = HandleToULong( NtUserGetProp( desktop, clip_window_mark_prop ));
+    if (!mark || !is_clip_window( data->display, window, mark ))
+    {
+        WARN( "clip window %lx went with the manager of the desktop\n", window );
+        return 0;
+    }
+    data->clip_window = window;
+    data->clip_mark = mark;
+    XSelectInput( data->display, window, StructureNotifyMask );
+    return window;
 }
 
 
@@ -3103,14 +3149,22 @@ BOOL X11DRV_CreateWindow( HWND hwnd )
     {
         struct x11drv_thread_data *data = x11drv_init_thread_data();
         XSetWindowAttributes attr;
+        LARGE_INTEGER now;
+        unsigned long mark;
 
-        /* create the cursor clipping window */
+        /* create the cursor clipping window, with a mark that no other one has (see init_clip_window) */
+        NtQuerySystemTime( &now );
+        if (!(data->clip_mark = (UINT)now.QuadPart * 31 + getpid())) data->clip_mark = 1;
+        mark = data->clip_mark;
         attr.override_redirect = TRUE;
         attr.event_mask = StructureNotifyMask | FocusChangeMask;
         data->clip_window = XCreateWindow( data->display, root_window, 0, 0, 1, 1, 0, 0,
                                            InputOnly, default_visual.visual,
                                            CWOverrideRedirect | CWEventMask, &attr );
-        XFlush( data->display );
+        XChangeProperty( data->display, data->clip_window, x11drv_atom(_WEX_CLIP_WINDOW), XA_CARDINAL, 32,
+                         PropModeReplace, (unsigned char *)&mark, 1 );
+        XSync( data->display, False );
+        NtUserSetProp( hwnd, clip_window_mark_prop, ULongToHandle( data->clip_mark ));
         NtUserSetProp( hwnd, clip_window_prop, (HANDLE)data->clip_window );
         X11DRV_DisplayDevices_RegisterEventHandlers();
     }
@@ -3181,7 +3235,8 @@ static struct x11drv_win_data *X11DRV_create_win_data( HWND hwnd, const struct w
     if (NtUserGetWindowThread( hwnd, NULL ) != GetCurrentThreadId()) return NULL;
 
     display = thread_init_display();
-    init_clip_window();  /* make sure the clip window is initialized in this thread */
+    /* make sure the clip window is initialized in this thread; whoever uses it has another look */
+    if (!x11drv_thread_data()->clip_window) init_clip_window();
 
     if (!(data = alloc_win_data( display, hwnd ))) return NULL;
     data->rects = *rects;
