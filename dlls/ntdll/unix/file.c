@@ -238,11 +238,21 @@ struct dir_data
     UNICODE_STRING          mask;    /* the mask used when creating the cache entry */
 };
 
+/* Keep a scan alive independently of the server slot, which can be recycled
+ * as soon as the last Windows handle is closed. */
+struct dir_cache_entry
+{
+    pthread_mutex_t mutex;          /* serializes the mask, contents and cursor */
+    LONG            refs;           /* cache slot plus in-flight queries */
+    struct dir_data *data;
+};
+
 static const unsigned int dir_data_buffer_initial_size = 4096;
 static const unsigned int dir_data_cache_initial_size  = 256;
 static const unsigned int dir_data_names_initial_size  = 64;
 
-static struct dir_data **dir_data_cache;
+/* Protected by fd_cache_mutex, like the handle-to-fd lookup. */
+static struct dir_cache_entry **dir_data_cache;
 static unsigned int dir_data_cache_size;
 
 static BOOL show_dot_files;
@@ -256,7 +266,10 @@ static const WCHAR unix_prefixW[] = {'\\','?','?','\\','u','n','i','x'};
 /* at some point we may want to allow Winelib apps to set this */
 static const BOOL is_case_sensitive = FALSE;
 
+#ifndef __linux__
+/* Only platforms using cwd-relative directory queries still need this lock. */
 static pthread_mutex_t dir_mutex = PTHREAD_MUTEX_INITIALIZER;
+#endif
 
 /* check if a given Unicode char is OK in a DOS short name */
 static inline BOOL is_invalid_dos_char( WCHAR ch )
@@ -1347,8 +1360,10 @@ static int parse_samba_dos_attrib_data( char *data, int len, BOOL is_dir )
     }
     else
     {
-        static BOOL once;
-        if (!once++) FIXME( "Unhandled " SAMBA_XATTR_DOS_ATTRIB " extended attribute value.\n" );
+        /* Directory queries no longer serialize this diagnostic. */
+        static LONG once;
+        if (!InterlockedExchange( &once, 1 ))
+            FIXME( "Unhandled " SAMBA_XATTR_DOS_ATTRIB " extended attribute value.\n" );
     }
     return 0;
 }
@@ -1464,22 +1479,61 @@ static NTSTATUS fd_set_file_info( int fd, UINT attr, BOOL force_set_xattr )
 }
 
 
-/* get the stat info and file attributes for a file (by name) */
-static int get_file_info( const char *path, struct stat *st, ULONG *attr, ULONG *reparse_tag )
+#ifdef __linux__
+/* Linux 6.13 added dirfd-relative xattrs. Older build headers may not yet
+ * expose the syscall number; these architectures share the same number. */
+#if !defined(SYS_getxattrat) && (defined(__i386__) || defined(__aarch64__) || \
+    (defined(__x86_64__) && !defined(__ILP32__)))
+#define SYS_getxattrat 464
+#endif
+
+static int dir_xattr_get( int fd, const char *path, const char *name, void *value, size_t size,
+                          char fd_path[PATH_MAX] )
+{
+#ifdef SYS_getxattrat
+    static LONG unavailable;
+
+    if (!__atomic_load_n( &unavailable, __ATOMIC_RELAXED ))
+    {
+        /* getxattrat's UAPI puts the 64-bit user pointer first on all ABIs. */
+        struct
+        {
+            uint64_t value;
+            uint32_t size;
+            uint32_t flags;
+        } args = { (uintptr_t)value, size, 0 };
+        int ret = syscall( SYS_getxattrat, fd, path, 0, name, &args, sizeof(args) );
+
+        if (ret != -1 || (errno != ENOSYS && errno != EPERM)) return ret;
+        if (errno == ENOSYS) __atomic_store_n( &unavailable, 1, __ATOMIC_RELAXED );
+    }
+#endif
+    /* Opening entries for fgetxattr can require extra permissions or have
+     * side effects on devices; keep the pathname-based fallback. */
+    if (!fd_path[0]) snprintf( fd_path, PATH_MAX, "/proc/self/fd/%d/%s", fd, path );
+    return xattr_get( fd_path, name, value, size );
+}
+#endif
+
+/* Use descriptor-relative stat calls for directory queries without changing cwd. */
+static int get_file_info( int root_fd, const char *path, struct stat *st, ULONG *attr, ULONG *reparse_tag )
 {
     char buffer[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
     size_t len = strlen( path );
     char *parent_path;
+#ifdef __linux__
+    char fd_path[PATH_MAX];
+#endif
     char attr_data[65];
     int attr_len, ret;
 
     *attr = 0;
-    ret = lstat( path, st );
+    ret = fstatat( root_fd, path, st, AT_SYMLINK_NOFOLLOW );
     if (ret == -1) return ret;
     if (reparse_tag) *reparse_tag = 0;
     if (S_ISLNK( st->st_mode ))
     {
-        ret = stat( path, st );
+        ret = fstatat( root_fd, path, st, 0 );
         if (ret == -1) return ret;
         /* is a symbolic link and a directory, consider these "reparse points" */
         if (S_ISDIR( st->st_mode ))
@@ -1495,7 +1549,7 @@ static int get_file_info( const char *path, struct stat *st, ULONG *attr, ULONG 
         /* consider mount points to be reparse points (IO_REPARSE_TAG_MOUNT_POINT) */
         strcpy( parent_path, path );
         strcat( parent_path, "/.." );
-        if (!stat( parent_path, &parent_st )
+        if (!fstatat( root_fd, parent_path, &parent_st, 0 )
                 && (st->st_dev != parent_st.st_dev || st->st_ino == parent_st.st_ino))
         {
             *attr |= FILE_ATTRIBUTE_REPARSE_POINT;
@@ -1506,14 +1560,27 @@ static int get_file_info( const char *path, struct stat *st, ULONG *attr, ULONG 
     }
     *attr |= get_file_attributes( st );
 
-    attr_len = xattr_get( path, XATTR_REPARSE, buffer, sizeof(buffer) );
+#ifdef __linux__
+    if (root_fd != AT_FDCWD && path[0] != '/')
+    {
+        fd_path[0] = 0;
+        attr_len = dir_xattr_get( root_fd, path, XATTR_REPARSE, buffer, sizeof(buffer), fd_path );
+    }
+    else
+#endif
+        attr_len = xattr_get( path, XATTR_REPARSE, buffer, sizeof(buffer) );
     if (attr_len >= 0 && attr_len >= sizeof(ULONG))
     {
         *attr |= FILE_ATTRIBUTE_REPARSE_POINT;
         if (reparse_tag) memcpy( reparse_tag, buffer, sizeof(ULONG) );
     }
 
-    attr_len = xattr_get( path, SAMBA_XATTR_DOS_ATTRIB, attr_data, sizeof(attr_data)-1 );
+#ifdef __linux__
+    if (root_fd != AT_FDCWD && path[0] != '/')
+        attr_len = dir_xattr_get( root_fd, path, SAMBA_XATTR_DOS_ATTRIB, attr_data, sizeof(attr_data)-1, fd_path );
+    else
+#endif
+        attr_len = xattr_get( path, SAMBA_XATTR_DOS_ATTRIB, attr_data, sizeof(attr_data)-1 );
     if (attr_len != -1)
         *attr |= parse_samba_dos_attrib_data( attr_data, attr_len, S_ISDIR( st->st_mode ) );
     else
@@ -2135,7 +2202,7 @@ static NTSTATUS get_mountmgr_fs_info( HANDLE handle, int fd, struct mountmgr_uni
  *
  * Return a directory entry from the cached data.
  */
-static NTSTATUS get_dir_data_entry( struct dir_data *dir_data, void *info_ptr, IO_STATUS_BLOCK *io,
+static NTSTATUS get_dir_data_entry( struct dir_data *dir_data, int root_fd, void *info_ptr, IO_STATUS_BLOCK *io,
                                     ULONG max_length, FILE_INFORMATION_CLASS class,
                                     union file_directory_info **last_info )
 {
@@ -2144,7 +2211,8 @@ static NTSTATUS get_dir_data_entry( struct dir_data *dir_data, void *info_ptr, I
     struct stat st;
     ULONG name_len, start, dir_size, attributes, reparse_tag;
 
-    if (get_file_info( names->unix_name, &st, &attributes, &reparse_tag ) == -1)
+    /* Resolve this cached basename against the live directory handle. */
+    if (get_file_info( root_fd, names->unix_name, &st, &attributes, &reparse_tag ) == -1)
     {
         TRACE( "file no longer exists %s\n", debugstr_a(names->unix_name) );
         return STATUS_SUCCESS;
@@ -2341,13 +2409,14 @@ static NTSTATUS read_directory_data_getattrlist( struct dir_data *data, const ch
  * Read a single file from a directory by determining whether the file
  * identified by mask exists using stat.
  */
-static NTSTATUS read_directory_data_stat( struct dir_data *data, const char *unix_name )
+static NTSTATUS read_directory_data_stat( struct dir_data *data, int root_fd, const char *unix_name )
 {
     struct stat st;
 
     /* if the file system is not case sensitive we can't find the actual name through stat() */
-    if (!get_dir_case_sensitivity( AT_FDCWD, "." )) return STATUS_NO_SUCH_FILE;
-    if (stat( unix_name, &st ) == -1) return STATUS_NO_SUCH_FILE;
+    /* Use the queried directory for both the casefold probe and exact lookup. */
+    if (!get_dir_case_sensitivity( root_fd, "." )) return STATUS_NO_SUCH_FILE;
+    if (fstatat( root_fd, unix_name, &st, 0 ) == -1) return STATUS_NO_SUCH_FILE;
 
     TRACE( "found %s\n", debugstr_a(unix_name) );
 
@@ -2362,13 +2431,21 @@ static NTSTATUS read_directory_data_stat( struct dir_data *data, const char *uni
  *
  * Read a directory using the POSIX readdir interface; helper for NtQueryDirectoryFile.
  */
-static NTSTATUS read_directory_data_readdir( struct dir_data *data, const UNICODE_STRING *mask )
+static NTSTATUS read_directory_data_readdir( struct dir_data *data, int root_fd, const UNICODE_STRING *mask )
 {
     struct dirent *de;
     NTSTATUS status = STATUS_NO_MEMORY;
-    DIR *dir = opendir( "." );
+    DIR *dir;
+    int fd;
 
-    if (!dir) return STATUS_NO_SUCH_FILE;
+    /* Opening "." creates a fresh file description, unlike dup(). */
+    if ((fd = openat( root_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC )) == -1)
+        return STATUS_NO_SUCH_FILE;
+    if (!(dir = fdopendir( fd )))
+    {
+        close( fd );
+        return STATUS_NO_SUCH_FILE;
+    }
 
     if (!append_entry( data, ".", NULL, mask )) goto done;
     if (!append_entry( data, "..", NULL, mask )) goto done;
@@ -2393,6 +2470,11 @@ done:
 static NTSTATUS read_directory_data( struct dir_data *data, int fd, const UNICODE_STRING *mask )
 {
     NTSTATUS status;
+#ifdef __linux__
+    const int root_fd = fd;       /* Linux never changes the working directory. */
+#else
+    const int root_fd = AT_FDCWD;
+#endif
 
 #ifdef VFAT_IOCTL_READDIR_BOTH
     if (!(status = read_directory_data_vfat( data, fd, mask ))) return status;
@@ -2410,11 +2492,11 @@ static NTSTATUS read_directory_data( struct dir_data *data, int fd, const UNICOD
 #ifdef HAVE_GETATTRLIST
             if (!(status = read_directory_data_getattrlist( data, unix_name ))) return status;
 #endif
-            if (!(status = read_directory_data_stat( data, unix_name ))) return status;
+            if (!(status = read_directory_data_stat( data, root_fd, unix_name ))) return status;
         }
     }
 
-    return read_directory_data_readdir( data, mask );
+    return read_directory_data_readdir( data, root_fd, mask );
 }
 
 
@@ -2468,9 +2550,12 @@ static NTSTATUS init_cached_dir_data( struct dir_data **data_ret, int fd, const 
 
     if (data->count)
     {
-        fstat( fd, &st );
-        data->id.dev = st.st_dev;
-        data->id.ino = st.st_ino;
+        /* A failed stat leaves the identity unset rather than reading garbage. */
+        if (!fstat( fd, &st ))
+        {
+            data->id.dev = st.st_dev;
+            data->id.ino = st.st_ino;
+        }
     }
 
     TRACE( "mask %s found %u files\n", debugstr_us( mask ), data->count );
@@ -2498,47 +2583,49 @@ static BOOLEAN ustring_equal( const UNICODE_STRING *a, const UNICODE_STRING *b )
 }
 
 
-/***********************************************************************
- *           get_cached_dir_data
- *
- * Retrieve the cached directory data, or initialize it if necessary.
- */
-static unsigned int get_cached_dir_data( HANDLE handle, struct dir_data **data_ret, int fd,
-                                         const UNICODE_STRING *mask, BOOLEAN restart_scan )
+static void release_dir_cache_entry( struct dir_cache_entry *entry )
 {
-    unsigned int i;
-    int entry = -1, free_entries[16];
+    if (InterlockedDecrement( &entry->refs )) return;
+    free_dir_data( entry->data );
+    pthread_mutex_destroy( &entry->mutex );
+    free( entry );
+}
+
+/* Process server replies and take a reference in request order. The server
+ * may reassign a freed index on the very next request, even while another
+ * thread is still using the old entry. Only the mapping is changed here. */
+static NTSTATUS get_dir_cache_entry( HANDLE handle, struct dir_cache_entry **ret,
+                                     struct dir_cache_entry **retired, unsigned int *retired_count )
+{
+    unsigned int i, entry = 0;
+    int free_entries[16];
     unsigned int status;
-    BOOLEAN fresh_handle;
 
     SERVER_START_REQ( get_directory_cache_entry )
     {
         req->handle = wine_server_obj_handle( handle );
         wine_server_set_reply( req, free_entries, sizeof(free_entries) );
-        if (!(status = wine_server_call( req ))) entry = reply->entry;
+        /* The request pipe can close even while SIGQUIT is masked. */
+        if (!(status = server_call_with_cleanup( req ))) entry = reply->entry;
 
         for (i = 0; i < wine_server_reply_size( reply ) / sizeof(*free_entries); i++)
         {
             int free_idx = free_entries[i];
-            if (free_idx < dir_data_cache_size)
+            if (free_idx < dir_data_cache_size && dir_data_cache[free_idx])
             {
-                free_dir_data( dir_data_cache[free_idx] );
+                retired[(*retired_count)++] = dir_data_cache[free_idx];
                 dir_data_cache[free_idx] = NULL;
             }
         }
     }
     SERVER_END_REQ;
 
-    if (status)
-    {
-        if (status == STATUS_SHARING_VIOLATION) FIXME( "shared directory handle not supported yet\n" );
-        return status;
-    }
+    if (status) return status;
 
     if (entry >= dir_data_cache_size)
     {
         unsigned int size = max( dir_data_cache_initial_size, max( dir_data_cache_size * 2, entry + 1 ) );
-        struct dir_data **new_cache = realloc( dir_data_cache, size * sizeof(*new_cache) );
+        struct dir_cache_entry **new_cache = realloc( dir_data_cache, size * sizeof(*new_cache) );
 
         if (!new_cache) return STATUS_NO_MEMORY;
         memset( new_cache + dir_data_cache_size, 0, (size - dir_data_cache_size) * sizeof(*new_cache) );
@@ -2546,25 +2633,139 @@ static unsigned int get_cached_dir_data( HANDLE handle, struct dir_data **data_r
         dir_data_cache_size = size;
     }
 
-    fresh_handle = !dir_data_cache[entry];
-
-    if (dir_data_cache[entry] && restart_scan && mask &&
-        !ustring_equal(&dir_data_cache[entry]->mask, mask))
-    {
-        TRACE( "invalidating existing cache entry for handle %p, old mask: \"%s\", new mask: \"%s\"\n",
-               handle, debugstr_us(&(dir_data_cache[entry]->mask)), debugstr_us(mask));
-        free_dir_data( dir_data_cache[entry] );
-        dir_data_cache[entry] = NULL;
-    }
-
     if (!dir_data_cache[entry])
     {
-        status = init_cached_dir_data( &dir_data_cache[entry], fd, mask );
+        struct dir_cache_entry *new_entry = calloc( 1, sizeof(*new_entry) );
+        if (!new_entry) return STATUS_NO_MEMORY;
+        if (pthread_mutex_init( &new_entry->mutex, NULL ))
+        {
+            free( new_entry );
+            return STATUS_NO_MEMORY;
+        }
+        new_entry->refs = 1; /* the cache holds its own reference */
+        dir_data_cache[entry] = new_entry;
+    }
+
+    *ret = dir_data_cache[entry];
+    InterlockedIncrement( &(*ret)->refs );
+    return STATUS_SUCCESS;
+}
+
+/* Keep close/duplicate-close from changing the handle between the fd lookup
+ * and the slot request. No filesystem I/O or scan mutex under fd_cache_mutex. */
+static NTSTATUS pin_directory( HANDLE handle, struct dir_cache_entry **entry, int *fd, int *needs_close )
+{
+    struct dir_cache_entry *retired[16];
+    unsigned int retired_count = 0, i;
+    enum server_fd_type type;
+    NTSTATUS status;
+
+    mutex_lock( &fd_cache_mutex ); /* the caller has already blocked server signals */
+    status = server_get_unix_fd_locked( handle, FILE_LIST_DIRECTORY, fd, needs_close, &type );
+    if (!status && type != FD_TYPE_DIR) status = STATUS_INVALID_PARAMETER;
+    if (!status && !*needs_close)
+    {
+#ifdef F_DUPFD_CLOEXEC
+        *fd = fcntl( *fd, F_DUPFD_CLOEXEC, 0 );
+#else
+        *fd = dup( *fd );
+        if (*fd != -1) fcntl( *fd, F_SETFD, FD_CLOEXEC );
+#endif
+        if (*fd == -1) status = errno_to_status( errno );
+        else *needs_close = 1;
+    }
+    if (!status) status = get_dir_cache_entry( handle, entry, retired, &retired_count );
+    mutex_unlock( &fd_cache_mutex );
+
+    for (i = 0; i < retired_count; i++) release_dir_cache_entry( retired[i] );
+    if (status == STATUS_SHARING_VIOLATION) FIXME( "shared directory handle not supported yet\n" );
+    return status;
+}
+
+/* The scan lock protects the contents and cursor, not just the slot pointer. */
+static NTSTATUS get_cached_dir_data( HANDLE handle, struct dir_data **data, int fd,
+                                     const UNICODE_STRING *mask, BOOLEAN restart_scan )
+{
+    NTSTATUS status = STATUS_SUCCESS;
+    BOOLEAN fresh_handle = !*data;
+
+    if (*data && restart_scan && mask && !ustring_equal( &(*data)->mask, mask ))
+    {
+        TRACE( "invalidating existing cache entry for handle %p, old mask: \"%s\", new mask: \"%s\"\n",
+               handle, debugstr_us( &(*data)->mask ), debugstr_us( mask ));
+        free_dir_data( *data );
+        *data = NULL;
+    }
+
+    if (!*data)
+    {
+        status = init_cached_dir_data( data, fd, mask );
         if (status == STATUS_NO_SUCH_FILE && !fresh_handle) status = STATUS_NO_MORE_FILES;
     }
 
-    *data_ret = dir_data_cache[entry];
-    if (restart_scan && *data_ret) (*data_ret)->pos = 0;
+    if (restart_scan && *data) (*data)->pos = 0;
+    return status;
+}
+
+/* Catch faults on caller memory so a bad buffer cannot strand the scan lock.
+ * Snapshot the mask before passing it to the cache allocator or readdir. */
+static NTSTATUS query_dir_data( HANDLE handle, struct dir_cache_entry *entry, int fd,
+                                IO_STATUS_BLOCK *io, void *buffer, ULONG length,
+                                FILE_INFORMATION_CLASS info_class, BOOLEAN single_entry,
+                                const UNICODE_STRING *mask, BOOLEAN restart_scan,
+                                NTSTATUS path_status, WCHAR **mask_buffer )
+{
+    NTSTATUS volatile status = path_status;
+    struct dir_data *data;
+    UNICODE_STRING mask_copy;
+    const UNICODE_STRING *query_mask;
+#ifdef __linux__
+    const int root_fd = fd;
+#else
+    const int root_fd = AT_FDCWD;
+#endif
+
+    __TRY
+    {
+        io->Information = 0;
+        query_mask = NULL;
+        if (!status && mask)
+        {
+            mask_copy = *mask;
+            if (mask_copy.Length)
+            {
+                if (!(*mask_buffer = malloc( mask_copy.Length ))) status = STATUS_NO_MEMORY;
+                else
+                {
+                    memcpy( *mask_buffer, mask_copy.Buffer, mask_copy.Length );
+                    mask_copy.Buffer = *mask_buffer;
+                    query_mask = &mask_copy;
+                }
+            }
+        }
+        if (!status && !(status = get_cached_dir_data( handle, &entry->data, fd, query_mask, restart_scan )))
+        {
+            union file_directory_info *last_info = NULL;
+
+            data = entry->data;
+            while (!status && data->pos < data->count)
+            {
+                status = get_dir_data_entry( data, root_fd, buffer, io, length, info_class, &last_info );
+                if (!status || status == STATUS_BUFFER_OVERFLOW) data->pos++;
+                if (single_entry && last_info) break;
+            }
+
+            if (!last_info) status = STATUS_NO_MORE_FILES;
+            else if (status == STATUS_MORE_ENTRIES) status = STATUS_SUCCESS;
+        }
+        if (status != STATUS_NO_SUCH_FILE) io->Status = status;
+        TRACE( "=> %x (%ld)\n", status, io->Information );
+    }
+    __EXCEPT
+    {
+        status = STATUS_ACCESS_VIOLATION;
+    }
+    __ENDTRY
     return status;
 }
 
@@ -2577,10 +2778,15 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
                                       FILE_INFORMATION_CLASS info_class, BOOLEAN single_entry,
                                       UNICODE_STRING *mask, BOOLEAN restart_scan )
 {
-    int cwd, fd, needs_close;
-    enum server_fd_type type;
-    struct dir_data *data;
-    unsigned int status;
+    /* Own the fd and cache entry until the query has finished. */
+    struct dir_cache_entry *entry = NULL;
+    int fd, needs_close;
+    NTSTATUS status, path_status;
+    WCHAR *mask_buffer = NULL;
+    sigset_t sigset;
+#ifndef __linux__
+    int cwd;
+#endif
 
     TRACE("(%p %p %p %p %p %p 0x%08x 0x%08x 0x%08x %s 0x%08x\n",
           handle, event, apc_routine, apc_context, io, buffer,
@@ -2618,48 +2824,34 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
     }
     if (!buffer) return STATUS_ACCESS_VIOLATION;
 
-    if ((status = server_get_unix_fd( handle, FILE_LIST_DIRECTORY, &fd, &needs_close, &type, NULL )))
-        return status;
-
-    if (type != FD_TYPE_DIR)
+    /* SIGQUIT can end this thread without unwinding. Defer it until both the
+     * descriptor and the scan reference (and any mutex) have been released. */
+    pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
+    if (!(status = pin_directory( handle, &entry, &fd, &needs_close )))
     {
-        if (needs_close) close( fd );
-        return STATUS_INVALID_PARAMETER;
+        mutex_lock( &entry->mutex );
+#ifdef __linux__
+        /* Preserve the search-permission check that fchdir used to make. */
+        path_status = faccessat( fd, ".", X_OK, AT_EACCESS ) == -1 ? errno_to_status( errno ) : STATUS_SUCCESS;
+#else
+        mutex_lock( &dir_mutex );
+        cwd = open( ".", O_RDONLY );
+        path_status = fchdir( fd ) == -1 ? errno_to_status( errno ) : STATUS_SUCCESS;
+#endif
+        status = query_dir_data( handle, entry, fd, io, buffer, length, info_class,
+                                 single_entry, mask, restart_scan, path_status, &mask_buffer );
+#ifndef __linux__
+        if (!path_status && (cwd == -1 || fchdir( cwd ) == -1)) chdir( "/" );
+        mutex_unlock( &dir_mutex );
+        if (cwd != -1) close( cwd );
+#endif
+        mutex_unlock( &entry->mutex );
+        release_dir_cache_entry( entry );
+        free( mask_buffer );
     }
-
-    io->Information = 0;
-    if (mask && mask->Length == 0) mask = NULL;
-
-    mutex_lock( &dir_mutex );
-
-    cwd = open( ".", O_RDONLY );
-    if (fchdir( fd ) != -1)
-    {
-        if (!(status = get_cached_dir_data( handle, &data, fd, mask, restart_scan )))
-        {
-            union file_directory_info *last_info = NULL;
-
-            while (!status && data->pos < data->count)
-            {
-                status = get_dir_data_entry( data, buffer, io, length, info_class, &last_info );
-                if (!status || status == STATUS_BUFFER_OVERFLOW) data->pos++;
-                if (single_entry && last_info) break;
-            }
-
-            if (!last_info) status = STATUS_NO_MORE_FILES;
-            else if (status == STATUS_MORE_ENTRIES) status = STATUS_SUCCESS;
-        }
-        if (cwd == -1 || fchdir( cwd ) == -1) chdir( "/" );
-    }
-    else status = errno_to_status( errno );
-
-    if (status != STATUS_NO_SUCH_FILE) io->Status = status;
-
-    mutex_unlock( &dir_mutex );
-
     if (needs_close) close( fd );
-    if (cwd != -1) close( cwd );
-    TRACE( "=> %x (%ld)\n", status, io->Information );
+    if (status == STATUS_THREAD_IS_TERMINATING) abort_thread( 0 );
+    pthread_sigmask( SIG_SETMASK, &sigset, NULL );
     return status;
 }
 
@@ -4774,7 +4966,8 @@ NTSTATUS WINAPI NtQueryFullAttributesFile( const OBJECT_ATTRIBUTES *attr,
         ULONG attributes;
         struct stat st;
 
-        if (get_file_info( unix_name, &st, &attributes, NULL ) == -1)
+        /* This caller has a normal Unix path, not a directory cache fd. */
+        if (get_file_info( AT_FDCWD, unix_name, &st, &attributes, NULL ) == -1)
             status = errno_to_status( errno );
         else if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))
             status = STATUS_INVALID_INFO_CLASS;
@@ -4803,7 +4996,8 @@ NTSTATUS WINAPI NtQueryAttributesFile( const OBJECT_ATTRIBUTES *attr, FILE_BASIC
         ULONG attributes;
         struct stat st;
 
-        if (get_file_info( unix_name, &st, &attributes, NULL ) == -1)
+        /* This caller has a normal Unix path, not a directory cache fd. */
+        if (get_file_info( AT_FDCWD, unix_name, &st, &attributes, NULL ) == -1)
             status = errno_to_status( errno );
         else if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))
             status = STATUS_INVALID_INFO_CLASS;

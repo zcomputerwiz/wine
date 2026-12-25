@@ -237,7 +237,8 @@ static unsigned int send_request( int request_fd, const struct __server_request_
         }
     }
 
-    if (errno == EPIPE) abort_thread(0);
+    /* Keep transport EOF distinct from a status returned by the server. */
+    if (errno == EPIPE) return STATUS_PIPE_BROKEN;
     if (errno == EFAULT) return STATUS_ACCESS_VIOLATION;
     server_protocol_perror( "write" );
 }
@@ -248,7 +249,7 @@ static unsigned int send_request( int request_fd, const struct __server_request_
  *
  * Read data from the reply buffer; helper for wait_reply.
  */
-static void read_reply_data( int reply_fd, void *buffer, size_t size )
+static BOOL read_reply_data( int reply_fd, void *buffer, size_t size )
 {
     int ret;
 
@@ -256,7 +257,7 @@ static void read_reply_data( int reply_fd, void *buffer, size_t size )
     {
         if ((ret = read( reply_fd, buffer, size )) > 0)
         {
-            if (!(size -= ret)) return;
+            if (!(size -= ret)) return TRUE;
             buffer = (char *)buffer + ret;
             continue;
         }
@@ -265,8 +266,8 @@ static void read_reply_data( int reply_fd, void *buffer, size_t size )
         if (errno == EPIPE) break;
         server_protocol_perror("read");
     }
-    /* the server closed the connection; time to die... */
-    abort_thread(0);
+    /* A terminated thread can see EOF even with SIGQUIT masked. */
+    return FALSE;
 }
 
 
@@ -275,26 +276,48 @@ static void read_reply_data( int reply_fd, void *buffer, size_t size )
  *
  * Wait for a reply from the server.
  */
-static inline unsigned int wait_reply( int reply_fd, struct __server_request_info *req )
+static inline BOOL wait_reply( int reply_fd, struct __server_request_info *req )
 {
-    read_reply_data( reply_fd, &req->u.reply, sizeof(req->u.reply) );
-    if (req->u.reply.reply_header.reply_size)
-        read_reply_data( reply_fd, req->reply_data, req->u.reply.reply_header.reply_size );
-    return req->u.reply.reply_header.error;
+    /* Don't expose a partial reply to a caller that can return on EOF. */
+    if (!read_reply_data( reply_fd, &req->u.reply, sizeof(req->u.reply) ) ||
+        (req->u.reply.reply_header.reply_size &&
+         !read_reply_data( reply_fd, req->reply_data, req->u.reply.reply_header.reply_size )))
+    {
+        req->u.reply.reply_header.reply_size = 0;
+        return FALSE;
+    }
+    return TRUE;
 }
 
 
 /***********************************************************************
  *           server_call_unlocked
  */
-unsigned int server_call_unlocked( void *req_ptr )
+static unsigned int call_server( void *req_ptr, BOOL cleanup )
 {
     struct thread_data *data = get_thread_data();
     struct __server_request_info * const req = req_ptr;
     unsigned int ret;
 
-    if ((ret = send_request( data->request_fd, req ))) return ret;
-    return wait_reply( data->reply_fd, req );
+    if ((ret = send_request( data->request_fd, req )) != STATUS_PIPE_BROKEN)
+    {
+        if (ret) return ret;
+        if (wait_reply( data->reply_fd, req )) return req->u.reply.reply_header.error;
+    }
+    if (!cleanup) abort_thread( 0 );
+    req->u.reply.reply_header.reply_size = 0;
+    return STATUS_THREAD_IS_TERMINATING;
+}
+
+unsigned int server_call_unlocked( void *req_ptr )
+{
+    return call_server( req_ptr, FALSE );
+}
+
+/* Use with server signals blocked so the directory caller can clean up on EOF. */
+unsigned int server_call_with_cleanup( void *req_ptr )
+{
+    return call_server( req_ptr, TRUE );
 }
 
 
@@ -1178,13 +1201,11 @@ static int remove_fd_from_cache( HANDLE handle )
 }
 
 
-/***********************************************************************
- *           server_get_unix_fd
- *
- * The returned unix_fd should be closed iff needs_close is non-zero.
- */
-int server_get_unix_fd( HANDLE handle, unsigned int wanted_access, int *unix_fd,
-                        int *needs_close, enum server_fd_type *type, unsigned int *options )
+/* Share the fd-cache lookup with directory queries, which must keep the handle
+ * stable until they've pinned both its fd and its server directory cache slot. */
+static int get_unix_fd( HANDLE handle, unsigned int wanted_access, int *unix_fd,
+                        int *needs_close, enum server_fd_type *type, unsigned int *options,
+                        BOOL locked )
 {
     sigset_t sigset;
     obj_handle_t fd_handle;
@@ -1198,14 +1219,16 @@ int server_get_unix_fd( HANDLE handle, unsigned int wanted_access, int *unix_fd,
     ret = get_cached_fd( handle, &fd, type, &access, options );
     if (ret != STATUS_INVALID_HANDLE) goto done;
 
-    server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
+    if (!locked) server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
     ret = get_cached_fd( handle, &fd, type, &access, options );
     if (ret == STATUS_INVALID_HANDLE)
     {
         SERVER_START_REQ( get_handle_fd )
         {
             req->handle = wine_server_obj_handle( handle );
-            if (!(ret = wine_server_call( req )))
+            /* The directory caller releases its outer lock even on EOF. */
+            ret = locked ? server_call_with_cleanup( req ) : wine_server_call( req );
+            if (!ret)
             {
                 if (type) *type = reply->type;
                 if (options) *options = reply->options;
@@ -1219,22 +1242,47 @@ int server_get_unix_fd( HANDLE handle, unsigned int wanted_access, int *unix_fd,
                 }
                 else ret = STATUS_TOO_MANY_OPENED_FILES;
             }
-            else if (reply->cacheable)
+            else if (ret != STATUS_THREAD_IS_TERMINATING && reply->cacheable)
             {
                 add_fd_to_cache( handle, ret, FD_TYPE_INVALID, 0, 0 );
             }
         }
         SERVER_END_REQ;
     }
-    server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
+    if (!locked) server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
 
 done:
-    if (!ret && ((access & wanted_access) != wanted_access))
+    if (!ret)
     {
-        ret = STATUS_ACCESS_DENIED;
-        if (*needs_close) close( fd );
+        *unix_fd = fd;
+        if ((access & wanted_access) != wanted_access) ret = STATUS_ACCESS_DENIED;
     }
-    if (!ret) *unix_fd = fd;
+    return ret;
+}
+
+/* Caller holds fd_cache_mutex and closes the fd if needed, even on access denied.
+ * Close outside the mutex since a non-directory fd may require filesystem I/O. */
+int server_get_unix_fd_locked( HANDLE handle, unsigned int wanted_access, int *unix_fd,
+                              int *needs_close, enum server_fd_type *type )
+{
+    return get_unix_fd( handle, wanted_access, unix_fd, needs_close, type, NULL, TRUE );
+}
+
+/***********************************************************************
+ *           server_get_unix_fd
+ *
+ * The returned unix_fd should be closed iff needs_close is non-zero.
+ */
+int server_get_unix_fd( HANDLE handle, unsigned int wanted_access, int *unix_fd,
+                        int *needs_close, enum server_fd_type *type, unsigned int *options )
+{
+    int ret = get_unix_fd( handle, wanted_access, unix_fd, needs_close, type, options, FALSE );
+
+    if (ret && *unix_fd != -1)
+    {
+        if (*needs_close) close( *unix_fd );
+        *unix_fd = -1;
+    }
     return ret;
 }
 
