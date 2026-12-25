@@ -1,9 +1,12 @@
 MODULE  = windows.media.dll
-IMPORTS = combase
+IMPORTS = combase mfplat mfuuid
 
 SOURCES = \
 	captions.c \
 	classes.idl \
 	main.c \
 	mediaprops.c \
+	mediasource.c \
+	playbackitem.c \
+	weakref.c \
 	transcoder.c

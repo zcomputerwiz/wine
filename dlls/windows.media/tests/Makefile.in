@@ -3,4 +3,5 @@ IMPORTS = combase
 
 SOURCES = \
 	media.c \
-	mediaprops.c
+	mediaprops.c \
+	mediasource.c

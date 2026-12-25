@@ -34,6 +34,9 @@ HRESULT WINAPI DllGetActivationFactory(HSTRING classid, IActivationFactory **fac
 {
     const WCHAR *buffer = WindowsGetStringRawBuffer( classid, NULL );
 
+    if (!media_source_factory) media_source_factory_init();
+    if (!media_playback_item_factory) media_playback_item_factory_init();
+
     TRACE( "class %s, factory %p.\n", debugstr_hstring(classid), factory );
 
     *factory = NULL;
@@ -52,6 +55,10 @@ HRESULT WINAPI DllGetActivationFactory(HSTRING classid, IActivationFactory **fac
         IActivationFactory_QueryInterface( container_properties_factory, &IID_IActivationFactory, (void **)factory );
     if (!wcscmp( buffer, RuntimeClass_Windows_Media_MediaProperties_MediaPropertySet ))
         IActivationFactory_QueryInterface( property_set_factory, &IID_IActivationFactory, (void **)factory );
+    if (!wcscmp( buffer, RuntimeClass_Windows_Media_Core_MediaSource ))
+        IActivationFactory_QueryInterface( media_source_factory, &IID_IActivationFactory, (void **)factory );
+    if (!wcscmp( buffer, RuntimeClass_Windows_Media_Playback_MediaPlaybackItem ))
+        IActivationFactory_QueryInterface( media_playback_item_factory, &IID_IActivationFactory, (void **)factory );
 
     if (*factory) return S_OK;
     return CLASS_E_CLASSNOTAVAILABLE;

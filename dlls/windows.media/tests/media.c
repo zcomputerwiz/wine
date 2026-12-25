@@ -24,12 +24,17 @@
 #include "winstring.h"
 
 #include "roapi.h"
+#include "weakreference.h"
 
 #define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_Foundation_Collections
 #include "windows.foundation.h"
 #define WIDL_using_Windows_UI
 #include "windows.ui.h"
+#define WIDL_using_Windows_Media_Core
+#define WIDL_using_Windows_Media_Playback
+#include "windows.media.core.h"
+#include "windows.media.playback.h"
 #define WIDL_using_Windows_Media_ClosedCaptioning
 #include "windows.media.closedcaptioning.h"
 #define WIDL_using_Windows_Media_Transcoding

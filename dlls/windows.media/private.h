@@ -28,19 +28,27 @@
 #include "winstring.h"
 
 #include "activation.h"
+#include "roapi.h"
+#include "weakreference.h"
 
+#define WIDL_using_Windows_Media
+#define WIDL_using_Windows_Media_Core
+#define WIDL_using_Windows_Media_Playback
+#define WIDL_using_Windows_Media_MediaProperties
+#define WIDL_using_Windows_Media_Transcoding
+#define WIDL_using_Windows_Media_ClosedCaptioning
+#define WIDL_using_Windows_Storage
+#define WIDL_using_Windows_Storage_Streams
 #define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_Foundation_Collections
 #include "windows.foundation.h"
 #define WIDL_using_Windows_UI
 #include "windows.ui.h"
-#define WIDL_using_Windows_Media_ClosedCaptioning
 #include "windows.media.closedcaptioning.h"
-#define WIDL_using_Windows_Storage_Streams
-#define WIDL_using_Windows_Storage
-#define WIDL_using_Windows_Media_MediaProperties
-#define WIDL_using_Windows_Media_Transcoding
+#include "windows.media.h"
 #include "windows.media.transcoding.h"
+#include "windows.media.core.h"
+#include "windows.media.playback.h"
 
 extern IActivationFactory *captions_factory;
 extern IActivationFactory *media_transcoder_factory;
@@ -49,6 +57,12 @@ extern IActivationFactory *audio_properties_factory;
 extern IActivationFactory *video_properties_factory;
 extern IActivationFactory *container_properties_factory;
 extern IActivationFactory *property_set_factory;
+extern IActivationFactory *media_source_factory;
+extern IActivationFactory *media_playback_item_factory;
+extern HRESULT media_source_set_item( IMediaSource *source, IUnknown *item );
+extern HRESULT media_source_find_item( IMediaSource *source, IMediaPlaybackItem **item );
+extern HRESULT media_source_factory_init( void );
+extern HRESULT media_playback_item_factory_init( void );
 
 #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
     static inline impl_type *impl_from( iface_type *iface )                                        \
