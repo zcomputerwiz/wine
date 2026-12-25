@@ -2040,6 +2040,8 @@ static void test_playing_list( const WCHAR *path )
     IMediaPlayer *player;
     IMediaPlaybackItem *item;
     IMediaPlaybackList *list;
+    MediaPlayerState state;
+    UINT32 i, index = 0;
     HRESULT hr;
     BOOL ret;
 
@@ -2117,6 +2119,63 @@ static void test_playing_list( const WCHAR *path )
     check_list_log( "2-a " );
     ret = wait_state( player, MediaPlayerState_Paused );
     ok( ret, "it plays.\n" );
+    /* it played, so it plays the next one that comes */
+    hr = IVector_MediaPlaybackItem_Append( vector, list_items[0] );
+    ok( hr == S_OK || broken(1) /* native: the source of it was used */, "got hr %#lx.\n", hr );
+    if (winetest_platform_is_wine)
+    {
+        check_list_log( "-0a " );
+        ret = wait_state( player, MediaPlayerState_Playing );
+        ok( ret, "it does not play.\n" );
+        hr = IVector_MediaPlaybackItem_Clear( vector );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        check_list_log( "0-a " );
+    }
+    ret = wait_state( player, MediaPlayerState_Paused );
+    ok( ret, "it plays.\n" );
+    put_list( player, NULL );
+    ret = wait_state( player, MediaPlayerState_Closed );
+    ok( ret, "it is not closed.\n" );
+    EnterCriticalSection( &list_cs );
+    list_log[0] = 0;
+    LeaveCriticalSection( &list_cs );
+    release_list( list, vector );
+    IMediaPlayer_Release( player );
+
+    /* no source any more while it goes from one item to the next, and after a move that is not done yet; two moves at once are one */
+    player = create_player();
+    list = create_list( path, "...", &vector );
+    put_list( player, list );
+    hr = IMediaPlayer_Play( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ret = wait_state( player, MediaPlayerState_Playing );
+    ok( ret, "it does not play.\n" );
+    hr = IMediaPlaybackList_MoveNext( list, &item );
+    ok( hr == S_OK && item == list_items[1], "got hr %#lx, %p.\n", hr, item );
+    IMediaPlaybackItem_Release( item );
+    hr = IMediaPlaybackList_MoveNext( list, &item );
+    ok( hr == S_OK && item == list_items[2], "got hr %#lx, %p.\n", hr, item );
+    IMediaPlaybackItem_Release( item );
+    for (i = 0; i < 300; i++)
+    {
+        IMediaPlaybackList_get_CurrentItemIndex( list, &index );
+        if (index == 2) break;
+        Sleep( 10 );
+    }
+    ok( index == 2, "got index %u.\n", index );
+    hr = IMediaPlaybackList_MoveNext( list, &item );
+    ok( hr == S_OK && item == list_items[0], "got hr %#lx, %p.\n", hr, item );
+    IMediaPlaybackItem_Release( item );
+    put_list( player, NULL );
+    ret = wait_state( player, MediaPlayerState_Closed );
+    ok( ret, "it is not closed.\n" );
+    Sleep( 200 );
+    hr = IMediaPlayer_get_CurrentState( player, &state );
+    ok( hr == S_OK && state == MediaPlayerState_Closed, "got hr %#lx, %d.\n", hr, state );
+    check_current( list, ~0u );
+    EnterCriticalSection( &list_cs );
+    list_log[0] = 0;
+    LeaveCriticalSection( &list_cs );
     release_list( list, vector );
     IMediaPlayer_Release( player );
 

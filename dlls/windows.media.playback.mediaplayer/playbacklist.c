@@ -29,9 +29,8 @@
 WINE_DEFAULT_DEBUG_CHANNEL(mediaplayer);
 
 /*
- * A list of items for a MediaPlayer. Nothing plays it yet, and it says so: as on Windows 11 for a list that no player has, there is no
- * current item, and moving to one is MF_E_INVALIDREQUEST. The events about the current item, about opened and failed items are
- * accepted and never raised.
+ * A list of items for a MediaPlayer, which plays it (main.c). Here are the items, their order, and what the list tells about them. As long as
+ * no player has it there is no current item, and moving to one is MF_E_INVALIDREQUEST.
  */
 
 /* the items, in the order of the list and in the shuffled one; the object of MediaPlaybackList.Items */
@@ -159,7 +158,6 @@ static const IVectorChangedEventArgsVtbl changed_args_vtbl =
     changed_args_get_Index,
 };
 
-/* tells the handlers of a change; the caller has left the critical section */
 /* the player goes on with another item if its own is gone, and perhaps with a new one if it had none left */
 static void tell_player( struct playback_items *impl )
 {
@@ -183,6 +181,7 @@ static void tell_player( struct playback_items *impl )
     IWeakReference_Release( reference );
 }
 
+/* tells the player and the handlers of a change; the caller has left the critical section */
 static void items_changed( struct playback_items *impl, CollectionChange change, UINT32 index )
 {
     IVectorChangedEventHandler_MediaPlaybackItem **handlers;
@@ -1631,7 +1630,7 @@ IMediaPlaybackItem *media_list_pick( IMediaPlaybackList *list, enum list_move mo
     else if (items->count)
     {
         /* k is how far it is from the place where the search starts, which is that of the other item or the one after it */
-        if (move == LIST_FIRST || !from) start = 0;
+        if (move == LIST_FIRST || !from) start = move == LIST_PREVIOUS ? 1 : 0;
         else if ((start = find_item( order, items->count, from )) < items->count) start++;
         else start = items->current_index; /* it was removed: the next one is there now */
         for (k = 0; k < items->count && !item; k++)
