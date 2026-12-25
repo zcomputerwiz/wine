@@ -31,12 +31,14 @@
 #define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_UI_Core
 #define WIDL_using_Windows_UI_ViewManagement
+#define WIDL_using_Windows_ApplicationModel
 #define WIDL_using_Windows_ApplicationModel_Core
 #define WIDL_using_Windows_ApplicationModel_Activation
 #define WIDL_using_Windows_ApplicationModel_DataTransfer
 #include "windows.foundation.h"
 #include "windows.ui.core.h"
 #include "windows.ui.viewmanagement.h"
+#include "windows.applicationmodel.h"
 #include "windows.applicationmodel.core.h"
 #include "windows.applicationmodel.datatransfer.h"
 #include "windows.ui.core.corewindow.interop.h"
@@ -52,6 +54,7 @@ static const GUID iid_core_window_interop = {0x45d64a29, 0xa63e, 0x4cb6, {0xb4, 
 
 static ICoreApplicationViewTitleBar *title_bar;
 static HWND core_hwnd;
+static ICoreWindow *core_window;
 
 static void flush_events(void)
 {
@@ -417,6 +420,124 @@ static void test_full_screen_minimized( IApplicationView3 *view )
         GetWindowLongW( core_hwnd, GWL_STYLE ), style );
 }
 
+static LONG suspending_count;
+
+static HRESULT WINAPI suspending_QueryInterface( IEventHandler_SuspendingEventArgs *iface, REFIID iid, void **out )
+{
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IEventHandler_SuspendingEventArgs ))
+    {
+        *out = iface;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI suspending_AddRef( IEventHandler_SuspendingEventArgs *iface )
+{
+    return 2;
+}
+
+static ULONG WINAPI suspending_Release( IEventHandler_SuspendingEventArgs *iface )
+{
+    return 1;
+}
+
+static void check_class_name( IInspectable *object, const WCHAR *expected )
+{
+    HSTRING str = NULL;
+    HRESULT hr;
+
+    hr = IInspectable_GetRuntimeClassName( object, &str );
+    ok( hr == S_OK && !wcscmp( WindowsGetStringRawBuffer( str, NULL ), expected ), "got hr %#lx, %s.\n", hr, wine_dbgstr_hstring( str ) );
+    WindowsDeleteString( str );
+}
+
+/* The operation is not the arguments: .NET takes an identity that it knows already for the object it has made for it, of the
+ * class of the arguments, and the application ends with InvalidCastException. */
+static HRESULT WINAPI suspending_Invoke( IEventHandler_SuspendingEventArgs *iface, IInspectable *sender, ISuspendingEventArgs *args )
+{
+    ISuspendingOperation *operation, *other;
+    ISuspendingDeferral *deferral;
+    IUnknown *unk1, *unk2;
+    HRESULT hr;
+
+    suspending_count++;
+    hr = ISuspendingEventArgs_get_SuspendingOperation( args, &operation );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return S_OK;
+    ISuspendingEventArgs_QueryInterface( args, &IID_IUnknown, (void **)&unk1 );
+    ISuspendingOperation_QueryInterface( operation, &IID_IUnknown, (void **)&unk2 );
+    ok( unk1 != unk2, "the operation is the arguments.\n" );
+    IUnknown_Release( unk1 );
+    IUnknown_Release( unk2 );
+    hr = ISuspendingEventArgs_QueryInterface( args, &IID_ISuspendingOperation, (void **)&other );
+    ok( hr == E_NOINTERFACE, "got hr %#lx.\n", hr );
+    check_class_name( (IInspectable *)args, L"Windows.ApplicationModel.SuspendingEventArgs" );
+    check_class_name( (IInspectable *)operation, L"Windows.ApplicationModel.SuspendingOperation" );
+    hr = ISuspendingOperation_GetDeferral( operation, &deferral );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_class_name( (IInspectable *)deferral, L"Windows.ApplicationModel.SuspendingDeferral" );
+    hr = ISuspendingDeferral_Complete( deferral );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ISuspendingDeferral_Release( deferral );
+    ISuspendingOperation_Release( operation );
+    return S_OK;
+}
+
+static const IEventHandler_SuspendingEventArgsVtbl suspending_vtbl =
+{
+    suspending_QueryInterface,
+    suspending_AddRef,
+    suspending_Release,
+    suspending_Invoke,
+};
+
+static IEventHandler_SuspendingEventArgs suspending_handler = { &suspending_vtbl };
+
+static ICoreApplication *get_core_application(void)
+{
+    ICoreApplication *application = NULL;
+    HSTRING str;
+    HRESULT hr;
+
+    WindowsCreateString( RuntimeClass_Windows_ApplicationModel_Core_CoreApplication,
+                         wcslen( RuntimeClass_Windows_ApplicationModel_Core_CoreApplication ), &str );
+    hr = RoGetActivationFactory( str, &IID_ICoreApplication, (void **)&application );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsDeleteString( str );
+    return application;
+}
+
+static void test_suspending(void)
+{
+    ICoreApplication *application;
+    EventRegistrationToken token;
+    ICoreDispatcher *dispatcher;
+    HRESULT hr;
+
+    if (!(application = get_core_application())) return;
+    hr = ICoreWindow_get_Dispatcher( core_window, &dispatcher );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = ICoreApplication_add_Suspending( application, &suspending_handler, &token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = ICoreWindow_Activate( core_window );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    flush_events();
+    ICoreDispatcher_ProcessEvents( dispatcher, CoreProcessEventsOption_ProcessAllIfPresent );
+    ShowWindow( core_hwnd, SW_MINIMIZE );
+    flush_events();
+    ICoreDispatcher_ProcessEvents( dispatcher, CoreProcessEventsOption_ProcessAllIfPresent );
+    ok( suspending_count == 1, "got %ld events.\n", suspending_count );
+    ShowWindow( core_hwnd, SW_RESTORE );
+    flush_events();
+    ICoreDispatcher_ProcessEvents( dispatcher, CoreProcessEventsOption_ProcessAllIfPresent );
+    hr = ICoreApplication_remove_Suspending( application, token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ICoreDispatcher_Release( dispatcher );
+    ICoreApplication_Release( application );
+}
+
 static ULONG check_weak_reference( IActivationFactory *factory, void *instance, REFIID iid, BOOL final_release )
 {
     IUnknown *object = instance, *identity, *actual, *requested = NULL;
@@ -725,6 +846,7 @@ static HRESULT WINAPI view_SetWindow( IFrameworkView *iface, ICoreWindow *window
     ICoreWindowInterop_Release( interop );
     /* before the title bar subclasses the window: a procedure the title bar's must still call */
     if (core_hwnd) inner_proc = (WNDPROC)SetWindowLongPtrW( core_hwnd, GWLP_WNDPROC, (LONG_PTR)inner_window_proc );
+    ICoreWindow_AddRef( (core_window = window) );
     return hr;
 }
 
@@ -742,6 +864,7 @@ static HRESULT WINAPI view_Run( IFrameworkView *iface )
     test_data_transfer_manager();
     test_title_bar();
     test_full_screen();
+    test_suspending();
     /* Run ends the process with 0: the failures are for the parent */
     fflush( stdout );
     ExitProcess( min( winetest_get_failures(), 255 ) );

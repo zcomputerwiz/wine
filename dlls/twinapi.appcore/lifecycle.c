@@ -242,106 +242,63 @@ static struct deferral *deferral_create(void)
     return impl;
 }
 
-/* ---- the arguments: SuspendingEventArgs (also its SuspendingOperation), Entered/LeavingBackgroundEventArgs ---- */
+/* ---- SuspendingOperation: an object of its own. With the identity of the arguments a .NET application gets the object it
+ * has for them, which is no SuspendingOperation: InvalidCastException, and the application ends (the Clock). ---- */
 
-struct lifecycle_args
+struct operation
 {
-    ISuspendingEventArgs ISuspendingEventArgs_iface;
     ISuspendingOperation ISuspendingOperation_iface;
-    IEnteredBackgroundEventArgs IEnteredBackgroundEventArgs_iface;
-    ILeavingBackgroundEventArgs ILeavingBackgroundEventArgs_iface;
     LONG ref;
-    enum lifecycle_event event;
     DateTime deadline;
     LONG gen;           /* background suspension gen: its deferrals hold Resuming back (0: none) */
 };
 
-static inline struct lifecycle_args *impl_from_ISuspendingEventArgs( ISuspendingEventArgs *iface )
+static inline struct operation *impl_from_ISuspendingOperation( ISuspendingOperation *iface )
 {
-    return CONTAINING_RECORD( iface, struct lifecycle_args, ISuspendingEventArgs_iface );
+    return CONTAINING_RECORD( iface, struct operation, ISuspendingOperation_iface );
 }
 
-static HRESULT WINAPI args_QueryInterface( ISuspendingEventArgs *iface, REFIID iid, void **out )
+static HRESULT WINAPI operation_QueryInterface( ISuspendingOperation *iface, REFIID iid, void **out )
 {
-    struct lifecycle_args *impl = impl_from_ISuspendingEventArgs( iface );
-
-    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ))
-        *out = impl->event == LIFECYCLE_ENTERED_BACKGROUND ? (void *)&impl->IEnteredBackgroundEventArgs_iface :
-               impl->event == LIFECYCLE_LEAVING_BACKGROUND ? (void *)&impl->ILeavingBackgroundEventArgs_iface :
-               (void *)&impl->ISuspendingEventArgs_iface;
-    else if (impl->event == LIFECYCLE_SUSPENDING && IsEqualGUID( iid, &IID_ISuspendingEventArgs ))
-        *out = &impl->ISuspendingEventArgs_iface;
-    else if (impl->event == LIFECYCLE_SUSPENDING && IsEqualGUID( iid, &IID_ISuspendingOperation ))
-        *out = &impl->ISuspendingOperation_iface;
-    else if (impl->event == LIFECYCLE_ENTERED_BACKGROUND && IsEqualGUID( iid, &IID_IEnteredBackgroundEventArgs ))
-        *out = &impl->IEnteredBackgroundEventArgs_iface;
-    else if (impl->event == LIFECYCLE_LEAVING_BACKGROUND && IsEqualGUID( iid, &IID_ILeavingBackgroundEventArgs ))
-        *out = &impl->ILeavingBackgroundEventArgs_iface;
-    else
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
+        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_ISuspendingOperation ))
     {
-        *out = NULL;
-        return E_NOINTERFACE;
+        ISuspendingOperation_AddRef( (*out = iface) );
+        return S_OK;
     }
-    IInspectable_AddRef( (IInspectable *)*out );
-    return S_OK;
+    *out = NULL;
+    return E_NOINTERFACE;
 }
 
-static ULONG WINAPI args_AddRef( ISuspendingEventArgs *iface )
+static ULONG WINAPI operation_AddRef( ISuspendingOperation *iface )
 {
-    return InterlockedIncrement( &impl_from_ISuspendingEventArgs( iface )->ref );
+    return InterlockedIncrement( &impl_from_ISuspendingOperation( iface )->ref );
 }
 
-static ULONG WINAPI args_Release( ISuspendingEventArgs *iface )
+static ULONG WINAPI operation_Release( ISuspendingOperation *iface )
 {
-    struct lifecycle_args *impl = impl_from_ISuspendingEventArgs( iface );
+    struct operation *impl = impl_from_ISuspendingOperation( iface );
     ULONG ref = InterlockedDecrement( &impl->ref );
     if (!ref) free( impl );
     return ref;
 }
 
-static HRESULT WINAPI args_GetIids( ISuspendingEventArgs *iface, ULONG *count, IID **iids )
+static HRESULT WINAPI operation_GetIids( ISuspendingOperation *iface, ULONG *count, IID **iids )
 {
     return E_NOTIMPL;
 }
 
-static HRESULT WINAPI args_GetRuntimeClassName( ISuspendingEventArgs *iface, HSTRING *name )
+static HRESULT WINAPI operation_GetRuntimeClassName( ISuspendingOperation *iface, HSTRING *name )
 {
-    struct lifecycle_args *impl = impl_from_ISuspendingEventArgs( iface );
-    const WCHAR *class_name = impl->event == LIFECYCLE_ENTERED_BACKGROUND ? L"Windows.ApplicationModel.EnteredBackgroundEventArgs" :
-                              impl->event == LIFECYCLE_LEAVING_BACKGROUND ? L"Windows.ApplicationModel.LeavingBackgroundEventArgs" :
-                              L"Windows.ApplicationModel.SuspendingEventArgs";
-    return WindowsCreateString( class_name, wcslen( class_name ), name );
+    static const WCHAR class_name[] = L"Windows.ApplicationModel.SuspendingOperation";
+    return WindowsCreateString( class_name, ARRAY_SIZE(class_name) - 1, name );
 }
 
-static HRESULT WINAPI args_GetTrustLevel( ISuspendingEventArgs *iface, TrustLevel *level )
+static HRESULT WINAPI operation_GetTrustLevel( ISuspendingOperation *iface, TrustLevel *level )
 {
     *level = BaseTrust;
     return S_OK;
 }
-
-static HRESULT WINAPI args_get_SuspendingOperation( ISuspendingEventArgs *iface, ISuspendingOperation **value )
-{
-    struct lifecycle_args *impl = impl_from_ISuspendingEventArgs( iface );
-
-    if (!value) return E_POINTER;
-    ISuspendingOperation_AddRef( (*value = &impl->ISuspendingOperation_iface) );
-    return S_OK;
-}
-
-static const struct ISuspendingEventArgsVtbl args_vtbl =
-{
-    args_QueryInterface,
-    args_AddRef,
-    args_Release,
-    /* IInspectable methods */
-    args_GetIids,
-    args_GetRuntimeClassName,
-    args_GetTrustLevel,
-    /* ISuspendingEventArgs methods */
-    args_get_SuspendingOperation,
-};
-
-DEFINE_IINSPECTABLE( operation, ISuspendingOperation, struct lifecycle_args, ISuspendingEventArgs_iface )
 
 static HRESULT WINAPI operation_GetDeferral( ISuspendingOperation *iface, ISuspendingDeferral **deferral )
 {
@@ -375,6 +332,119 @@ static const struct ISuspendingOperationVtbl operation_vtbl =
     /* ISuspendingOperation methods */
     operation_GetDeferral,
     operation_get_Deadline,
+};
+
+static struct operation *operation_create( LONG gen )
+{
+    struct operation *impl;
+    FILETIME now;
+
+    if (!(impl = calloc( 1, sizeof(*impl) ))) return NULL;
+    impl->ISuspendingOperation_iface.lpVtbl = &operation_vtbl;
+    impl->ref = 1;
+    impl->gen = gen;
+    GetSystemTimeAsFileTime( &now );
+    impl->deadline.UniversalTime = (((INT64)now.dwHighDateTime << 32) | now.dwLowDateTime) + SUSPEND_DEADLINE_MS * (INT64)10000;
+    return impl;
+}
+
+/* ---- the arguments: SuspendingEventArgs, Entered/LeavingBackgroundEventArgs ---- */
+
+struct lifecycle_args
+{
+    ISuspendingEventArgs ISuspendingEventArgs_iface;
+    IEnteredBackgroundEventArgs IEnteredBackgroundEventArgs_iface;
+    ILeavingBackgroundEventArgs ILeavingBackgroundEventArgs_iface;
+    LONG ref;
+    enum lifecycle_event event;
+    struct operation *operation;   /* of Suspending */
+};
+
+static inline struct lifecycle_args *impl_from_ISuspendingEventArgs( ISuspendingEventArgs *iface )
+{
+    return CONTAINING_RECORD( iface, struct lifecycle_args, ISuspendingEventArgs_iface );
+}
+
+static HRESULT WINAPI args_QueryInterface( ISuspendingEventArgs *iface, REFIID iid, void **out )
+{
+    struct lifecycle_args *impl = impl_from_ISuspendingEventArgs( iface );
+
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ))
+        *out = impl->event == LIFECYCLE_ENTERED_BACKGROUND ? (void *)&impl->IEnteredBackgroundEventArgs_iface :
+               impl->event == LIFECYCLE_LEAVING_BACKGROUND ? (void *)&impl->ILeavingBackgroundEventArgs_iface :
+               (void *)&impl->ISuspendingEventArgs_iface;
+    else if (impl->event == LIFECYCLE_SUSPENDING && IsEqualGUID( iid, &IID_ISuspendingEventArgs ))
+        *out = &impl->ISuspendingEventArgs_iface;
+    else if (impl->event == LIFECYCLE_ENTERED_BACKGROUND && IsEqualGUID( iid, &IID_IEnteredBackgroundEventArgs ))
+        *out = &impl->IEnteredBackgroundEventArgs_iface;
+    else if (impl->event == LIFECYCLE_LEAVING_BACKGROUND && IsEqualGUID( iid, &IID_ILeavingBackgroundEventArgs ))
+        *out = &impl->ILeavingBackgroundEventArgs_iface;
+    else
+    {
+        *out = NULL;
+        return E_NOINTERFACE;
+    }
+    IInspectable_AddRef( (IInspectable *)*out );
+    return S_OK;
+}
+
+static ULONG WINAPI args_AddRef( ISuspendingEventArgs *iface )
+{
+    return InterlockedIncrement( &impl_from_ISuspendingEventArgs( iface )->ref );
+}
+
+static ULONG WINAPI args_Release( ISuspendingEventArgs *iface )
+{
+    struct lifecycle_args *impl = impl_from_ISuspendingEventArgs( iface );
+    ULONG ref = InterlockedDecrement( &impl->ref );
+    if (!ref)
+    {
+        if (impl->operation) ISuspendingOperation_Release( &impl->operation->ISuspendingOperation_iface );
+        free( impl );
+    }
+    return ref;
+}
+
+static HRESULT WINAPI args_GetIids( ISuspendingEventArgs *iface, ULONG *count, IID **iids )
+{
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI args_GetRuntimeClassName( ISuspendingEventArgs *iface, HSTRING *name )
+{
+    struct lifecycle_args *impl = impl_from_ISuspendingEventArgs( iface );
+    const WCHAR *class_name = impl->event == LIFECYCLE_ENTERED_BACKGROUND ? L"Windows.ApplicationModel.EnteredBackgroundEventArgs" :
+                              impl->event == LIFECYCLE_LEAVING_BACKGROUND ? L"Windows.ApplicationModel.LeavingBackgroundEventArgs" :
+                              L"Windows.ApplicationModel.SuspendingEventArgs";
+    return WindowsCreateString( class_name, wcslen( class_name ), name );
+}
+
+static HRESULT WINAPI args_GetTrustLevel( ISuspendingEventArgs *iface, TrustLevel *level )
+{
+    *level = BaseTrust;
+    return S_OK;
+}
+
+static HRESULT WINAPI args_get_SuspendingOperation( ISuspendingEventArgs *iface, ISuspendingOperation **value )
+{
+    struct lifecycle_args *impl = impl_from_ISuspendingEventArgs( iface );
+
+    if (!value) return E_POINTER;
+    ISuspendingOperation_AddRef( (*value = &impl->operation->ISuspendingOperation_iface) );
+    return S_OK;
+}
+
+static const struct ISuspendingEventArgsVtbl args_vtbl =
+{
+    args_QueryInterface,
+    args_AddRef,
+    args_Release,
+    /* IInspectable methods */
+    args_GetIids,
+    args_GetRuntimeClassName,
+    args_GetTrustLevel,
+    /* ISuspendingEventArgs methods */
+    args_get_SuspendingOperation,
 };
 
 static HRESULT background_deferral( IDeferral **value )
@@ -427,20 +497,21 @@ static const struct ILeavingBackgroundEventArgsVtbl leaving_vtbl =
     leaving_GetDeferral,
 };
 
-static struct lifecycle_args *args_create( enum lifecycle_event event )
+static struct lifecycle_args *args_create( enum lifecycle_event event, LONG gen )
 {
     struct lifecycle_args *impl;
-    FILETIME now;
 
     if (!(impl = calloc( 1, sizeof(*impl) ))) return NULL;
+    if (event == LIFECYCLE_SUSPENDING && !(impl->operation = operation_create( gen )))
+    {
+        free( impl );
+        return NULL;
+    }
     impl->ISuspendingEventArgs_iface.lpVtbl = &args_vtbl;
-    impl->ISuspendingOperation_iface.lpVtbl = &operation_vtbl;
     impl->IEnteredBackgroundEventArgs_iface.lpVtbl = &entered_vtbl;
     impl->ILeavingBackgroundEventArgs_iface.lpVtbl = &leaving_vtbl;
     impl->ref = 1;
     impl->event = event;
-    GetSystemTimeAsFileTime( &now );
-    impl->deadline.UniversalTime = (((INT64)now.dwHighDateTime << 32) | now.dwLowDateTime) + SUSPEND_DEADLINE_MS * (INT64)10000;
     return impl;
 }
 
@@ -455,12 +526,11 @@ static void raise_ex( enum lifecycle_event event, LONG gen )
     TRACE( "event %u.\n", event );
 
     list = handler_list_snapshot( &handlers[event], &lifecycle_cs, &count );
-    if (count && event != LIFECYCLE_RESUMING && !(args = args_create( event )))
+    if (count && event != LIFECYCLE_RESUMING && !(args = args_create( event, gen )))
     {
         handler_list_snapshot_free( list, count );
         return;
     }
-    if (args) args->gen = gen;
     for (i = 0; i < count; i++)
     {
         switch (event)
