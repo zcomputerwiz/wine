@@ -2040,6 +2040,7 @@ static void test_playing_list( const WCHAR *path )
     IMediaPlayer *player;
     IMediaPlaybackItem *item;
     IMediaPlaybackList *list;
+    LARGE_INTEGER frequency, from, now;
     MediaPlayerState state;
     UINT32 i, index = 0;
     HRESULT hr;
@@ -2173,6 +2174,34 @@ static void test_playing_list( const WCHAR *path )
     hr = IMediaPlayer_get_CurrentState( player, &state );
     ok( hr == S_OK && state == MediaPlayerState_Closed, "got hr %#lx, %d.\n", hr, state );
     check_current( list, ~0u );
+    EnterCriticalSection( &list_cs );
+    list_log[0] = 0;
+    LeaveCriticalSection( &list_cs );
+    release_list( list, vector );
+    IMediaPlayer_Release( player );
+
+    /* each move goes on from the last one, also while the player is on its way to that one */
+    player = create_player();
+    list = create_list( path, "...", &vector );
+    put_list( player, list );
+    ret = wait_state( player, MediaPlayerState_Paused );
+    ok( ret, "it does not open.\n" );
+    QueryPerformanceFrequency( &frequency );
+    for (i = 1; i <= 600; i++)
+    {
+        winetest_push_context( "move %u", i );
+        hr = IMediaPlaybackList_MoveNext( list, &item );
+        ok( hr == S_OK && item == list_items[i % 3], "got hr %#lx, %p.\n", hr, item );
+        if (item) IMediaPlaybackItem_Release( item );
+        winetest_pop_context();
+        /* up to 3 ms, in steps too small for Sleep() */
+        QueryPerformanceCounter( &from );
+        do QueryPerformanceCounter( &now );
+        while ((now.QuadPart - from.QuadPart) * 1000000 / frequency.QuadPart < i * 37 % 3000);
+    }
+    put_list( player, NULL );
+    ret = wait_state( player, MediaPlayerState_Closed );
+    ok( ret, "it is not closed.\n" );
     EnterCriticalSection( &list_cs );
     list_log[0] = 0;
     LeaveCriticalSection( &list_cs );

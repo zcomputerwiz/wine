@@ -70,7 +70,7 @@ struct media_player
     IMediaPlaybackItem *item;    /* the engine's */
     IMediaPlaybackItem *shown;   /* the one that was last told as the current one */
     MediaPlaybackItemChangedReason item_reason; /* why it is the engine's */
-    IMediaPlaybackItem *wanted;  /* what comes next, as soon as a thread takes care of it */
+    IMediaPlaybackItem *wanted;  /* what comes next, until its engine is there */
     MediaPlaybackItemChangedReason wanted_reason;
     BOOL switching;              /* there is a thread for that */
     BOOL list_idle;              /* there is nothing left in the list that could be played */
@@ -371,17 +371,17 @@ static void CALLBACK switch_items( TP_CALLBACK_INSTANCE *instance, void *context
     struct media_player *impl = context;
     struct playback_engine *engine, *old_engine;
     MediaPlaybackItemChangedReason reason;
-    IMediaPlaybackItem *item, *old_item;
+    IMediaPlaybackItem *item, *old_item, *wanted;
     IMediaPlaybackList *list;
 
     for (;;)
     {
         list = NULL;
         EnterCriticalSection( &impl->cs );
-        reason = impl->wanted_reason;
+        /* it stays the wanted one while its engine is made: a move meanwhile goes on from it, and the end of the one before does not count */
         if ((item = impl->wanted))
         {
-            impl->wanted = NULL;
+            IMediaPlaybackItem_AddRef( item );
             list = impl->list;
             IMediaPlaybackList_AddRef( list );
         }
@@ -394,7 +394,10 @@ static void CALLBACK switch_items( TP_CALLBACK_INSTANCE *instance, void *context
         old_item = item;
         if (FAILED(hr = playback_engine_create( &impl->IMediaPlayer_iface, (IUnknown *)item, &engine ))) engine = NULL;
         EnterCriticalSection( &impl->cs );
-        if (engine && !impl->closed && impl->list == list)
+        reason = impl->wanted_reason;
+        /* another list may want the same item: that is for the next round */
+        if ((wanted = impl->list == list ? impl->wanted : NULL) == item) impl->wanted = NULL;
+        if (engine && !impl->closed && wanted == item)
         {
             old_engine = impl->engine;
             impl->engine = engine;
@@ -411,6 +414,7 @@ static void CALLBACK switch_items( TP_CALLBACK_INSTANCE *instance, void *context
 
         close_engine( old_engine );
         if (old_item) IMediaPlaybackItem_Release( old_item );
+        if (wanted == item) IMediaPlaybackItem_Release( wanted );
         if (engine)
         {
             if (SUCCEEDED(hr) && FAILED(hr = playback_engine_open( engine )))
