@@ -789,10 +789,10 @@ void media_player_list_changed( IMediaPlayer *player, IMediaPlaybackList *list )
             if ((next = media_list_pick( list, LIST_FIRST, NULL, 0, FALSE ))) IMediaPlaybackItem_Release( next );
             else
             {
-                /* it was removed before it was open, and there is no other */
+                /* it was removed before it was open, and there is no other; the one that plays may be a disabled one, and goes on */
                 dropped = impl->wanted;
                 impl->wanted = NULL;
-                impl->list_idle = TRUE;
+                if (!impl->item || impl->ended) impl->list_idle = TRUE;
             }
         }
         if (impl->wanted)
