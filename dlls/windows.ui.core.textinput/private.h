@@ -23,9 +23,12 @@
 #define COBJMACROS
 #include "windef.h"
 #include "winbase.h"
+#include "winuser.h"
 #include "winstring.h"
+#include "roapi.h"
 #include "activation.h"
 #include "wine/debug.h"
+#include "wine/list.h"
 
 #define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_Foundation_Collections
