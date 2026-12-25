@@ -371,7 +371,7 @@ static void check_known_folder( const char *name, HSTRING value, REFKNOWNFOLDERI
     WCHAR *path = NULL;
     HRESULT hr;
 
-    hr = SHGetKnownFolderPath( id, KF_FLAG_DEFAULT, NULL, &path );
+    hr = SHGetKnownFolderPath( id, KF_FLAG_DONT_VERIFY, NULL, &path );
     ok( hr == S_OK, "%s: got hr %#lx.\n", name, hr );
     if (hr == S_OK)
         ok( !wcsicmp( WindowsGetStringRawBuffer( value, NULL ), path ), "%s: got %s, expected %s.\n", name,
@@ -382,6 +382,7 @@ static void check_known_folder( const char *name, HSTRING value, REFKNOWNFOLDERI
 static void test_AppDataPaths(void)
 {
     static const WCHAR *name = L"Windows.Storage.AppDataPaths";
+    static const GUID own_iid = {0x7301d60a, 0x79a2, 0x48c9, {0x9e, 0xc0, 0x3f, 0xda, 0x09, 0x2f, 0x79, 0xe1}};
     IAppDataPathsStatics *statics;
     IAppDataPaths *paths = NULL;
     IActivationFactory *factory;
@@ -413,6 +414,8 @@ static void test_AppDataPaths(void)
     check_interface( paths, &IID_IUnknown );
     check_interface( paths, &IID_IInspectable );
     check_interface( paths, &IID_IAgileObject );
+    /* by the id itself, as an application asks: ours was another one */
+    check_interface( paths, &own_iid );
 
     /* the paths need a package identity */
     length = 0;
@@ -441,6 +444,74 @@ static void test_AppDataPaths(void)
     IAppDataPathsStatics_Release( statics );
 }
 
+static void test_UserDataPaths(void)
+{
+    static const WCHAR *name = L"Windows.Storage.UserDataPaths";
+    static const GUID own_iid = {0xf9c53912, 0xabc4, 0x46ff, {0x8a, 0x2b, 0xdc, 0x9d, 0x7f, 0xa6, 0xe5, 0x2f}};
+    IUserDataPathsStatics *statics;
+    IUserDataPaths *paths = NULL;
+    IActivationFactory *factory;
+    HSTRING str, value;
+    HRESULT hr;
+    LONG ref;
+
+    WindowsCreateString( name, wcslen( name ), &str );
+    hr = RoGetActivationFactory( str, &IID_IActivationFactory, (void **)&factory );
+    ok( hr == S_OK || broken( hr == REGDB_E_CLASSNOTREG ), "got hr %#lx.\n", hr );
+    if (hr == S_OK)
+    {
+        hr = IActivationFactory_QueryInterface( factory, &IID_IUserDataPathsStatics, (void **)&statics );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        IActivationFactory_Release( factory );
+    }
+    if (hr != S_OK)
+    {
+        win_skip( "%s is not available.\n", debugstr_w( name ) );
+        WindowsDeleteString( str );
+        return;
+    }
+    WindowsDeleteString( str );
+
+    hr = IUserDataPathsStatics_GetDefault( statics, &paths );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_interface( paths, &IID_IUnknown );
+    check_interface( paths, &IID_IInspectable );
+    check_interface( paths, &IID_IAgileObject );
+    check_interface( paths, &own_iid );
+
+#define CHECK_PATH( prop, id ) \
+    hr = IUserDataPaths_get_##prop( paths, &value ); \
+    ok( hr == S_OK, #prop ": got hr %#lx.\n", hr ); \
+    if (hr == S_OK) { check_known_folder( #prop, value, &id ); WindowsDeleteString( value ); }
+    CHECK_PATH( CameraRoll, FOLDERID_CameraRoll )
+    CHECK_PATH( Cookies, FOLDERID_Cookies )
+    CHECK_PATH( Desktop, FOLDERID_Desktop )
+    CHECK_PATH( Documents, FOLDERID_Documents )
+    CHECK_PATH( Downloads, FOLDERID_Downloads )
+    CHECK_PATH( Favorites, FOLDERID_Favorites )
+    CHECK_PATH( History, FOLDERID_History )
+    CHECK_PATH( InternetCache, FOLDERID_InternetCache )
+    CHECK_PATH( LocalAppData, FOLDERID_LocalAppData )
+    CHECK_PATH( LocalAppDataLow, FOLDERID_LocalAppDataLow )
+    CHECK_PATH( Music, FOLDERID_Music )
+    CHECK_PATH( Pictures, FOLDERID_Pictures )
+    CHECK_PATH( Profile, FOLDERID_Profile )
+    CHECK_PATH( Recent, FOLDERID_Recent )
+    CHECK_PATH( RoamingAppData, FOLDERID_RoamingAppData )
+    CHECK_PATH( SavedPictures, FOLDERID_SavedPictures )
+    CHECK_PATH( Screenshots, FOLDERID_Screenshots )
+    CHECK_PATH( Templates, FOLDERID_Templates )
+    CHECK_PATH( Videos, FOLDERID_Videos )
+#undef CHECK_PATH
+
+    hr = IUserDataPaths_get_Cookies( paths, NULL );
+    ok( hr == E_POINTER, "got hr %#lx.\n", hr );
+
+    ref = IUserDataPaths_Release( paths );
+    ok( !ref, "got ref %ld.\n", ref );
+    IUserDataPathsStatics_Release( statics );
+}
+
 START_TEST(data)
 {
     HRESULT hr;
@@ -450,6 +521,7 @@ START_TEST(data)
 
     test_ApplicationDataStatics();
     test_AppDataPaths();
+    test_UserDataPaths();
     test_ApplicationDataCompositeValue();
     test_composite_MapChanged();
 

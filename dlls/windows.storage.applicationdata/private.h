@@ -39,6 +39,7 @@
 #include "windows.storage.h"
 
 extern IActivationFactory *app_data_paths_factory;
+extern IActivationFactory *user_data_paths_factory;
 extern IActivationFactory *application_data_factory;
 extern IActivationFactory *composite_value_factory;
 

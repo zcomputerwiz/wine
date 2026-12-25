@@ -627,6 +627,12 @@ static INT X11DRV_ExtEscape( PHYSDEV dev, INT escape, INT in_count, LPCVOID in_d
                     return TRUE;
                 }
                 break;
+            case X11DRV_RESET_KBD_GROUP:
+                return X11DRV_ResetKeyboardGroup();
+            case X11DRV_GET_KBD_GROUP:
+                if (out_data && out_count >= sizeof(struct x11drv_escape_kbd_group))
+                    return X11DRV_GetKeyboardGroup( out_data );
+                return FALSE;
             default:
                 break;
             }
@@ -681,6 +687,8 @@ static const struct user_driver_funcs x11drv_funcs =
     .dc_funcs.priority = GDI_PRIORITY_GRAPHICS_DRV,
 
     .pActivateKeyboardLayout = X11DRV_ActivateKeyboardLayout,
+    .pGetKeyboardLayout = X11DRV_GetKeyboardLayout,
+    .pGetKeyboardLayoutList = X11DRV_GetKeyboardLayoutList,
     .pBeep = X11DRV_Beep,
     .pGetKeyNameText = X11DRV_GetKeyNameText,
     .pMapVirtualKeyEx = X11DRV_MapVirtualKeyEx,

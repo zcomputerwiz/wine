@@ -608,6 +608,54 @@ static BOOL source_set_current_settings( const struct source *source, const DEVM
     return ret;
 }
 
+/* The program that changed the source's mode with CDS_FULLSCREEN, for the time it runs (BINT-84); 0 if none did. Windows of other
+ * programs keep their place then. The value goes with the program: nobody clears it when there is no desktop process to do so. */
+static DWORD source_get_temporary_mode( const struct source *source )
+{
+    char buffer[offsetof(KEY_VALUE_PARTIAL_INFORMATION, Data[sizeof(DWORD)])];
+    KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buffer;
+    OBJECT_ATTRIBUTES attr = {.Length = sizeof(attr)};
+    LARGE_INTEGER timeout = {0};
+    HANDLE mutex, process;
+    CLIENT_ID cid = {0};
+    NTSTATUS status;
+    DWORD pid = 0;
+    HKEY hkey;
+
+    mutex = get_display_device_init_mutex();
+    if ((hkey = reg_open_ascii_key( config_key, source->path )))
+    {
+        if (query_reg_ascii_value( hkey, "TemporaryMode", value, sizeof(buffer) ) == sizeof(DWORD) && value->Type == REG_DWORD)
+            pid = *(DWORD *)value->Data;
+        NtClose( hkey );
+    }
+    release_display_device_init_mutex( mutex );
+    if (!pid) return 0;
+
+    cid.UniqueProcess = ULongToHandle( pid );
+    status = NtOpenProcess( &process, SYNCHRONIZE, &attr, &cid );
+    if (status == STATUS_ACCESS_DENIED) return pid;
+    if (status) return 0;
+    if (NtWaitForSingleObject( process, FALSE, &timeout ) == STATUS_WAIT_0) pid = 0;
+    NtClose( process );
+    return pid;
+}
+
+static void source_set_temporary_mode( const struct source *source, DWORD pid )
+{
+    WCHAR nameW[] = {'T','e','m','p','o','r','a','r','y','M','o','d','e',0};
+    HANDLE mutex = get_display_device_init_mutex();
+    HKEY hkey;
+
+    if ((hkey = reg_open_ascii_key( config_key, source->path )))
+    {
+        if (!set_reg_value( hkey, nameW, REG_DWORD, &pid, sizeof(pid) ))
+            WARN( "Failed to write source %u temporary mode.\n", source->id );
+        NtClose( hkey );
+    }
+    release_display_device_init_mutex( mutex );
+}
+
 static int mode_compare(const void *p1, const void *p2)
 {
     BOOL a_interlaced, b_interlaced, a_stretched, b_stretched;
@@ -2328,8 +2376,10 @@ static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEV
     }
 
     /* The saved mode is of the old layout as well: a changed size or orientation replaces it, a moved monitor only gives it
-     * the new position (the user's saved resolution stays), or a reset to it would put the monitor back. */
-    if (current == &detached || shape_changed || !read_source_mode( source->key, ENUM_REGISTRY_SETTINGS, &dummy ))
+     * the new position (the user's saved resolution stays), or a reset to it would put the monitor back. One that was away has
+     * none: a reset would detach it, or fail when that is every monitor (BINT-88). */
+    if (current == &detached || shape_changed || !read_source_mode( source->key, ENUM_REGISTRY_SETTINGS, &dummy ) ||
+        is_detached_mode( &dummy ))
         write_source_mode( source->key, ENUM_REGISTRY_SETTINGS, current );
     else if (pos_changed)
     {
@@ -3205,10 +3255,13 @@ BOOL update_display_cache( BOOL force )
     return TRUE;
 }
 
+static int get_system_metrics_for_dpi( int index, unsigned int dpi );
+
 struct monitor_place
 {
     char path[MAX_PATH];   /* of its source: the same output of the host keeps it */
     RECT monitor, work;
+    BOOL temporary;        /* its mode is a program's for the time it runs */
 };
 
 static UINT get_monitor_places( struct monitor_place *places, UINT max )
@@ -3225,6 +3278,7 @@ static UINT get_monitor_places( struct monitor_place *places, UINT max )
         monitor_get_info( monitor, &info, get_thread_dpi() );
         strcpy( places[count].path, monitor->source->path );
         places[count].monitor = info.rcMonitor;
+        places[count].temporary = !!source_get_temporary_mode( monitor->source );
         places[count++].work = info.rcWork;
     }
     unlock_display_devices();
@@ -3233,14 +3287,14 @@ static UINT get_monitor_places( struct monitor_place *places, UINT max )
 
 /* A maximized window has its frame outside of the work area, equally on each side. The old work area can be out of date
  * (the taskbar sets it at any time), so the frame's width is taken where the window leaves its monitor; the taskbar is
- * at one side only. */
-static RECT maximized_rect( const RECT *rect, const struct monitor_place *from, const RECT *work )
+ * at one side only. No more than max_frame: a window that was hidden when its monitor changed has the size for another one. */
+static RECT maximized_rect( const RECT *rect, const struct monitor_place *from, const RECT *work, int max_frame )
 {
     int frame = max( max( from->monitor.left - rect->left, rect->right - from->monitor.right ),
                      max( from->monitor.top - rect->top, rect->bottom - from->monitor.bottom ));
     RECT ret = *work;
 
-    frame = max( frame, 0 );
+    frame = min( max( frame, 0 ), max_frame );
     ret.left -= frame;
     ret.top -= frame;
     ret.right += frame;
@@ -3248,15 +3302,25 @@ static RECT maximized_rect( const RECT *rect, const struct monitor_place *from, 
     return ret;
 }
 
+static BOOL rects_differ_by( const RECT *a, const RECT *b, int max )
+{
+    return abs( a->left - b->left ) > max || abs( a->top - b->top ) > max ||
+           abs( a->right - b->right ) > max || abs( a->bottom - b->bottom ) > max;
+}
+
 /* The monitors of a desktop with those of the host (BINT-65) have changed: in the desktop's process, the windows follow
  * their monitor when it is somewhere else or has another size, and go to the primary monitor when theirs is gone.
- * Minimized windows are left, restoring them looks for a monitor. */
+ * Minimized windows are left, restoring them looks for a monitor.
+ * A mode that a program sets with CDS_FULLSCREEN is for the time it runs: the windows of that monitor stay as they are, as on
+ * Windows, and are remembered with the monitor they were made for. Once the mode is back they are right again (BINT-84). */
 void move_windows_with_monitors(void)
 {
     static struct monitor_place old[16];
-    static UINT old_count;
+    static struct left_window { HWND hwnd; RECT rect; struct monitor_place from; } *left;
+    static UINT old_count, left_count;
     struct monitor_place new[ARRAY_SIZE(old)];
-    UINT new_count, context, i, j, k;
+    UINT new_count, now_left_count = 0, context, i, j, k;
+    struct left_window *now_left = NULL;
     HWND *list = NULL;
 
     context = NtUserSetThreadDpiAwarenessContext( NTUSER_DPI_PER_MONITOR_AWARE );
@@ -3264,14 +3328,23 @@ void move_windows_with_monitors(void)
         desktop_follows_monitors()) /* else only remembered: the shell can set this after the desktop window is made */
         list = list_window_children( get_desktop_window() );
     TRACE( "%u monitors, before %u, windows follow %u\n", new_count, old_count, !!list );
+    for (i = 0; list && list[i]; i++) /* nothing */;
+    if (i && !(now_left = malloc( i * sizeof(*now_left) )))
+    {
+        free( list );
+        list = NULL;
+    }
     for (i = 0; list && list[i]; i++)
     {
         UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS, best = 0;
         DWORD style = get_window_long( list[i], GWL_STYLE );
         struct monitor_place *from = NULL, *to = NULL;
+        UINT window_dpi = get_dpi_for_window( list[i] ), monitor_dpi = get_win_monitor_dpi( list[i] );
         RECT rect, common, moved, all = {0};
+        BOOL was_left = FALSE;
+        int slack;
 
-        if ((style & (WS_VISIBLE | WS_MINIMIZE)) != WS_VISIBLE) continue;
+        if (style & WS_MINIMIZE) continue;
         if (!get_window_rect( list[i], &rect, get_thread_dpi() ) || IsRectEmpty( &rect )) continue;
         for (j = 0; j < old_count; j++)
         {
@@ -3280,19 +3353,43 @@ void move_windows_with_monitors(void)
             k = (common.right - common.left) * (common.bottom - common.top);
             if (k > best) { best = k; from = &old[j]; }
         }
+        /* left in a temporary mode, and not moved since then */
+        for (j = 0; j < left_count && !was_left; j++)
+        {
+            if (left[j].hwnd != list[i] || !EqualRect( &left[j].rect, &rect )) continue;
+            from = &left[j].from;
+            was_left = TRUE;
+        }
         /* outside of all of them before: a program's own choice; over all of them: the shell's desktop view */
         if (!from || (old_count > 1 && EqualRect( &rect, &all ))) continue;
         for (j = 0; j < new_count; j++) if (!strcmp( new[j].path, from->path )) to = &new[j];
+        if (to && to->temporary)
+        {
+            if (!was_left && EqualRect( &to->monitor, &from->monitor )) continue;
+            TRACE( "%p %s left in a temporary mode\n", list[i], wine_dbgstr_rect( &rect ));
+            now_left[now_left_count].hwnd = list[i];
+            now_left[now_left_count].rect = rect;
+            now_left[now_left_count++].from = *from;
+            continue;
+        }
+        if (!(style & WS_VISIBLE)) continue; /* only remembered above: it can be shown while the mode is temporary */
+        /* its monitor is as it was; the taskbar tells the work area */
+        if (to && was_left && EqualRect( &to->monitor, &from->monitor )) continue;
         if (!to) for (j = 0; j < new_count; j++) if (!new[j].monitor.left && !new[j].monitor.top) to = &new[j];
         /* a changed work area alone concerns maximized windows only */
         if (!to || (EqualRect( &to->monitor, &from->monitor ) &&
                     (!(style & WS_MAXIMIZE) || EqualRect( &to->work, &from->work )))) continue;
 
-        if (EqualRect( &rect, &from->monitor )) moved = to->monitor;
+        /* a program that is not DPI-aware cannot name every pixel: 1024 at 150% is 683, which is 1025 */
+        slack = window_dpi < monitor_dpi ? (monitor_dpi + window_dpi - 1) / window_dpi : 0;
+        if (!rects_differ_by( &rect, &from->monitor, slack )) moved = to->monitor;
         else if ((style & WS_MAXIMIZE) && /* and not a program's own, smaller size */
-                 (rect.right - rect.left >= from->work.right - from->work.left ||
-                  rect.bottom - rect.top >= from->work.bottom - from->work.top))
-            moved = maximized_rect( &rect, from, &to->work );
+                 (rect.right - rect.left + slack >= from->work.right - from->work.left ||
+                  rect.bottom - rect.top + slack >= from->work.bottom - from->work.top))
+        {
+            int max_frame = get_system_metrics_for_dpi( SM_CXFRAME, window_dpi ) + get_system_metrics_for_dpi( SM_CXPADDEDBORDER, window_dpi );
+            moved = maximized_rect( &rect, from, &to->work, muldiv( max_frame, monitor_dpi, window_dpi ));
+        }
         else
         {
             int dx, dy;
@@ -3307,6 +3404,12 @@ void move_windows_with_monitors(void)
         if (EqualRect( &moved, &rect )) continue;
         TRACE( "%p %s -> %s\n", list[i], wine_dbgstr_rect( &rect ), wine_dbgstr_rect( &moved ));
         NtUserSetWindowPos( list[i], 0, moved.left, moved.top, moved.right - moved.left, moved.bottom - moved.top, flags );
+    }
+    if (list)
+    {
+        free( left );
+        left = now_left;
+        left_count = now_left_count;
     }
     free( list );
     if (new_count) memcpy( old, new, new_count * sizeof(*new) );
@@ -3338,7 +3441,9 @@ static BOOL set_monitor_work_area( const RECT *rect, BOOL reposition )
         if (!intersect_rect( &work, rect, &rc ) || !EqualRect( &work, rect )) continue;
         old = monitor->rc_work;
         monitor->rc_work = map_monitor_rect_virt_to_raw( monitor, work, dpi );
-        if (!EqualRect( &old, &monitor->rc_work )) changed = monitor->handle;
+        /* not in a program's temporary mode: the windows are there again when it ends (BINT-84) */
+        if (!EqualRect( &old, &monitor->rc_work ) && !(monitor->source && source_get_temporary_mode( monitor->source )))
+            changed = monitor->handle;
         if ((hkey = reg_create_ascii_key( NULL, shell_work_area_keyA, REG_OPTION_VOLATILE, NULL )))
         {
             asciiz_to_unicode( nameW, monitor->path );
@@ -3612,6 +3717,33 @@ RECT map_rect_raw_to_virt( RECT rect, UINT dpi_to )
     if (!lock_display_devices( FALSE )) return rect;
     if ((monitor = get_monitor_from_rect( pos, MONITOR_DEFAULTTONEAREST, 0, MDT_RAW_DPI )))
         rect = map_monitor_rect_raw_to_virt( monitor, rect, dpi_to );
+    unlock_display_devices();
+
+    return rect;
+}
+
+/* map a monitor rect between the MDT_DEFAULT coordinates of two DPIs, 0 is the monitor's own. Not by way of the raw coordinates:
+ * those are the monitor's pixels, and a per-monitor-aware program sees the mode's when the mode is emulated (BINT-86). */
+RECT map_rect_virt( RECT rect, UINT dpi_from, UINT dpi_to )
+{
+    RECT pos = {rect.left, rect.top, rect.left, rect.top};
+    struct monitor *monitor;
+    struct ratio x, y;
+
+    if (!lock_display_devices( FALSE )) return rect;
+    if ((monitor = get_monitor_from_rect( pos, MONITOR_DEFAULTTONEAREST, dpi_from, MDT_DEFAULT )))
+    {
+        UINT dpi = monitor_get_dpi( monitor, &x, &y );
+        POINT shift;
+
+        if (!dpi_from) dpi_from = dpi;
+        if (!dpi_to) dpi_to = dpi;
+        shift = monitor_virt_shift( monitor, dpi_from );
+        OffsetRect( &rect, -shift.x, -shift.y );
+        rect = map_dpi_rect( rect, dpi_from, dpi_to );
+        shift = monitor_virt_shift( monitor, dpi_to );
+        OffsetRect( &rect, shift.x, shift.y );
+    }
     unlock_display_devices();
 
     return rect;
@@ -4947,6 +5079,19 @@ static unsigned int active_unique_monitor_count(void)
     return count;
 }
 
+/* Who a source's new mode is for: the calling program for the time it runs, or nobody. The mode of the registry is no temporary one,
+ * whatever the flags: that is a program going back. */
+static DWORD get_new_temporary_mode( const struct source *source, const DEVMODEW *mode, DWORD flags )
+{
+    DEVMODEW registry = {.dmSize = sizeof(DEVMODEW)};
+
+    if (!(flags & CDS_FULLSCREEN)) return 0;
+    if (source_get_registry_settings( source, &registry ) && registry.dmPelsWidth == mode->dmPelsWidth &&
+        registry.dmPelsHeight == mode->dmPelsHeight && registry.dmDisplayOrientation == mode->dmDisplayOrientation)
+        return 0;
+    return GetCurrentProcessId();
+}
+
 static LONG apply_display_settings( struct source *target, const DEVMODEW *devmode,
                                     HWND hwnd, DWORD flags, void *lparam )
 {
@@ -4955,8 +5100,10 @@ static LONG apply_display_settings( struct source *target, const DEVMODEW *devmo
     UNICODE_STRING restorer_str = RTL_CONSTANT_STRING( restorerW );
     WCHAR primary_name[CCHDEVICENAME];
     struct source *primary, *source;
+    DWORD fullscreen_process_id = 0, *temporary, *new_temporary;
     DEVMODEW *mode, *displays;
     HWND restorer_window;
+    UINT i;
     LONG ret;
 
     if (!lock_display_devices( FALSE )) return DISP_CHANGE_FAILED;
@@ -4982,7 +5129,32 @@ static LONG apply_display_settings( struct source *target, const DEVMODEW *devmo
         asciiz_to_unicode( primary_name, device_name );
     }
 
+    if (!(temporary = calloc( 2 * list_count( &sources ) + 1, sizeof(*temporary) )))
+    {
+        unlock_display_devices();
+        free( displays );
+        return DISP_CHANGE_FAILED;
+    }
+
+    new_temporary = temporary + list_count( &sources );
+
     place_all_displays( displays, primary_name );
+
+    /* The desktop's process can hear of the driver's change from the host first, and moves the windows when it finds a mode that
+     * is not temporary: a new temporary mode is noted before the change, one that ends is cleared after it. */
+    i = 0;
+    mode = displays;
+    LIST_FOR_EACH_ENTRY( source, &sources, struct source, entry )
+    {
+        DWORD pid = temporary[i++] = source_get_temporary_mode( source );
+        if (!target) pid = 0;
+        else if (source->id == target->id) pid = get_new_temporary_mode( source, mode, flags );
+        if (pid) fullscreen_process_id = pid;
+        if (pid) source_set_temporary_mode( source, pid );
+        new_temporary[i - 1] = pid;
+        mode = NEXT_DEVMODEW(mode);
+    }
+    if (flags & CDS_FULLSCREEN) fullscreen_process_id = GetCurrentProcessId();
 
     /* use the default implementation in virtual desktop mode */
     if ((is_virtual_desktop() && !(is_host_monitors_desktop() && active_unique_monitor_count() > 1)) || emulate_modeset)
@@ -4991,26 +5163,32 @@ static LONG apply_display_settings( struct source *target, const DEVMODEW *devmo
 
     if (ret == DISP_CHANGE_SUCCESSFUL)
     {
+        i = 0;
         mode = displays;
         LIST_FOR_EACH_ENTRY( source, &sources, struct source, entry )
         {
             if (!source_set_current_settings( source, mode ))
                 WARN( "Failed to write source %u current mode.\n", source->id );
+            if (!new_temporary[i++]) source_set_temporary_mode( source, 0 );
             mode = NEXT_DEVMODEW(mode);
         }
     }
+    else
+    {
+        i = 0;
+        LIST_FOR_EACH_ENTRY( source, &sources, struct source, entry ) source_set_temporary_mode( source, temporary[i++] );
+    }
     unlock_display_devices();
 
+    free( temporary );
     free( displays );
     if (ret) return ret;
 
     if ((restorer_window = NtUserFindWindowEx( NULL, NULL, &restorer_str, NULL, 0 )))
     {
+        /* another display's temporary mode stays, and its program is the one to wait for */
         if (NtUserGetWindowThread( restorer_window, NULL ) != GetCurrentThreadId())
-        {
-            DWORD fullscreen_process_id = (flags & CDS_FULLSCREEN) ? GetCurrentProcessId() : 0;
             send_message( restorer_window, WM_USER + 0, 0, fullscreen_process_id );
-        }
     }
 
     display_mode_changed( TRUE );
@@ -5819,24 +5997,14 @@ static BOOL set_rgb_entry( union sysparam_all_entry *entry, UINT int_param, void
 {
     WCHAR bufW[32];
     char buf[32];
-    HBRUSH brush;
-    HPEN pen;
 
     snprintf( buf, sizeof(buf), "%u %u %u", GetRValue(int_param), GetGValue(int_param), GetBValue(int_param) );
     asciiz_to_unicode( bufW, buf );
     if (!save_entry_string( &entry->hdr, bufW, flags )) return FALSE;
     entry->rgb.val = int_param;
     entry->hdr.loaded = TRUE;
-    if ((brush = InterlockedExchangePointer( (void **)&entry->rgb.brush, 0 )))
-    {
-        make_gdi_object_system( brush, FALSE );
-        NtGdiDeleteObjectApp( brush );
-    }
-    if ((pen = InterlockedExchangePointer( (void **)&entry->rgb.pen, 0 )))
-    {
-        make_gdi_object_system( pen, FALSE );
-        NtGdiDeleteObjectApp( pen );
-    }
+    if (entry->rgb.brush) set_solid_brush_color( entry->rgb.brush, int_param );
+    if (entry->rgb.pen) set_pen_color( entry->rgb.pen, int_param );
     return TRUE;
 }
 
@@ -6934,6 +7102,7 @@ BOOL WINAPI NtUserSystemParametersInfo( UINT action, UINT val, void *ptr, UINT w
         }
         normalize_nonclientmetrics( nm );
         if (ret && get_hidden_padding()) nm->iBorderWidth += get_hidden_padding() - padded_border;
+        if (winini & SPIF_WINE_SET_HEIGHTS) break;
         nm->iCaptionHeight = max( nm->iCaptionHeight, get_modern_caption_height( get_system_dpi() ));
         nm->iSmCaptionHeight = max( nm->iSmCaptionHeight, get_modern_caption_height( get_system_dpi() ));
         break;
@@ -8011,6 +8180,19 @@ HBRUSH get_55aa_brush(void)
         }
     }
     return brush_55aa;
+}
+
+/* another process has changed the system colors */
+void reload_sys_colors(void)
+{
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE( system_colors ); i++)
+    {
+        system_colors[i].hdr.loaded = FALSE;
+        if (system_colors[i].brush) set_solid_brush_color( system_colors[i].brush, get_sys_color( i ));
+        if (system_colors[i].pen) set_pen_color( system_colors[i].pen, get_sys_color( i ));
+    }
 }
 
 HBRUSH get_sys_color_brush( unsigned int index )

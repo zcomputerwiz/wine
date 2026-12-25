@@ -21,6 +21,7 @@
 
 #include <activation.h>
 
+#define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_Foundation_Collections
 #define WIDL_using_Windows_Data_Xml_Dom
 #include <windows.data.xml.dom.h>
@@ -29,6 +30,43 @@
 
 extern IActivationFactory *toast_manager_factory;
 extern IActivationFactory *toast_notification_factory;
+extern IActivationFactory *badge_manager_factory;
+extern IActivationFactory *badge_notification_factory;
+extern IActivationFactory *tile_manager_factory;
+extern IActivationFactory *tile_notification_factory;
+
+/* toast.c */
+#define TOAST_TAG_MAX       64      /* Tag and Group, each */
+enum toast_event { TOAST_DISMISSED, TOAST_ACTIVATED, TOAST_FAILED, TOAST_EVENTS };
+struct toast;
+extern HRESULT toast_create( IXmlDocument *content, IToastNotification **out );
+extern HRESULT toast_template( ToastTemplateType type, IXmlDocument **out );
+extern HRESULT xml_document_create( const WCHAR *xml, IXmlDocument **out );
+extern struct toast *unsafe_impl_from_IToastNotification( IToastNotification *iface );
+extern HRESULT toast_get_values( struct toast *toast, HSTRING *xml, HSTRING *tag, HSTRING *group, INT64 *expiration, BOOL *popup );
+extern void toast_raise( struct toast *toast, enum toast_event event, INT32 value );
+extern void toast_addref( struct toast *toast );
+extern void toast_release( struct toast *toast );
+
+/* content.c */
+#define TOAST_TITLE_MAX     128
+#define TOAST_TEXT_MAX      1024
+#define TOAST_PICTURE_MAX   256
+struct toast_content
+{
+    WCHAR title[TOAST_TITLE_MAX + 1];
+    WCHAR text[TOAST_TEXT_MAX + 1];
+    BYTE *picture;                  /* 32-bit pixels, premultiplied, top down; malloc()ed */
+    UINT32 picture_width;
+    UINT32 picture_height;
+};
+extern HRESULT toast_read_content( const WCHAR *xml, struct toast_content *content );
+
+/* shell.c; id: what a desktop program calls itself, NULL for the calling application */
+extern BOOL shell_id_registered( const WCHAR *id );
+extern HRESULT shell_show_toast( const WCHAR *id, struct toast *toast );
+extern HRESULT shell_hide_toast( struct toast *toast );
+extern HRESULT shell_get_setting( const WCHAR *id, NotificationSetting *setting );
 
 #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
     static inline impl_type *impl_from( iface_type *iface )                                        \

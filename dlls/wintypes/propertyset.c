@@ -157,14 +157,15 @@ static HRESULT STDMETHODCALLTYPE propertyset_IObservableMap_add_MapChanged( IObs
                                                                             IMapChangedEventHandler_HSTRING_IInspectable *handler,
                                                                             EventRegistrationToken *token )
 {
-    FIXME( "(%p, %p, %p) stub!\n", iface, handler, token );
-    return E_NOTIMPL;
+    TRACE( "(%p, %p, %p)\n", iface, handler, token );
+    return multi_threaded_map_add_handler( impl_from_IObservableMap_HSTRING_IInspectable( iface )->map_inner, handler, token );
 }
 
 static HRESULT STDMETHODCALLTYPE propertyset_IObservableMap_remove_MapChanged( IObservableMap_HSTRING_IInspectable *iface, EventRegistrationToken token )
 {
-    FIXME( "(%p, %I64d) stub!\n", iface, token.value );
-    return E_NOTIMPL;
+    TRACE( "(%p, %#I64x)\n", iface, token.value );
+    multi_threaded_map_remove_handler( impl_from_IObservableMap_HSTRING_IInspectable( iface )->map_inner, token );
+    return S_OK;
 }
 
 const static IObservableMap_HSTRING_IInspectableVtbl propertyset_IObservableMap_vtbl =
@@ -274,7 +275,8 @@ static HRESULT STDMETHODCALLTYPE factory_ActivateInstance( IActivationFactory *i
         free( impl );
         return hr;
     }
-    if (FAILED(hr = multi_threaded_map_create( &iids, (IInspectable *)&impl->IPropertySet_iface, &impl->map_inner )))
+    if (FAILED(hr = multi_threaded_map_create( &iids, (IInspectable *)&impl->IPropertySet_iface,
+                                               &impl->IObservableMap_HSTRING_IInspectable_iface, &impl->map_inner )))
     {
         weak_reference_strong_release( &impl->weak_source );
         free( impl );

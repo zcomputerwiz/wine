@@ -26,6 +26,7 @@ import "windows.storage.idl";
 namespace Windows.Storage {
     runtimeclass AppDataPaths;
     runtimeclass ApplicationData;
+    runtimeclass UserDataPaths;
 }
 
 namespace Windows.Storage {

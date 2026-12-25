@@ -30,8 +30,6 @@ SOURCES = \
 	datapackage_props.c \
 	display_request.c \
 	hstring_vector.c \
-	http_client.c \
-	http_filter.c \
 	htmlformathelper.c \
 	jumplist.c \
 	jumplist_vector.c \
@@ -41,6 +39,7 @@ SOURCES = \
 	memory.c \
 	policies.c \
 	power_manager.c \
+	secondary_tile.c \
 	settings_classes.c \
 	standarddataformats.c \
 	static_factory.c \

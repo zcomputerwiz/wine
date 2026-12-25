@@ -339,6 +339,19 @@ HRESULT storage_resolve_path( const WCHAR *path, WCHAR **out )
     return (*out = wcsdup( path )) ? S_OK : E_OUTOFMEMORY;
 }
 
+/* for wpnapps: the file of an ms-appx or ms-appdata address of the calling application */
+HRESULT WINAPI WexResolveApplicationUri( const WCHAR *uri, WCHAR *path, UINT32 length )
+{
+    WCHAR *resolved;
+    HRESULT hr;
+
+    if (FAILED(hr = resolve_application_uri( uri, &resolved ))) return hr;
+    if (wcslen( resolved ) >= length) hr = E_INVALIDARG;
+    else wcscpy( path, resolved );
+    free( resolved );
+    return hr;
+}
+
 /* ---- calls -------------------------------------------------------------------------------------------- */
 
 static inline struct storage_call *storage_call_from_IUnknown( IUnknown *iface )

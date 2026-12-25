@@ -37,7 +37,6 @@ import "windows.applicationmodel.datatransfer.idl";
 import "windows.applicationmodel.useractivities.idl";
 import "windows.ui.startscreen.idl";
 import "windows.system.display.idl";
-import "windows.web.http.idl";
 import "windows.management.core.idl";
 import "windows.system.power.idl";
 import "windows.security.authorization.appcapabilityaccess.idl";
@@ -76,12 +75,6 @@ namespace Windows.System.UserProfile {
     runtimeclass AssignedAccessSettings;
     runtimeclass DiagnosticsSettings;
 }
-namespace Windows.Web.Http {
-    runtimeclass HttpClient;
-}
-namespace Windows.Web.Http.Filters {
-    runtimeclass HttpBaseProtocolFilter;
-}
 namespace Windows.System.Display {
     runtimeclass DisplayRequest;
 }
@@ -94,6 +87,7 @@ namespace Windows.Devices.Input {
 namespace Windows.UI.StartScreen {
     runtimeclass JumpList;
     runtimeclass JumpListItem;
+    runtimeclass SecondaryTile;
 }
 
 namespace Windows.Security.ExchangeActiveSyncProvisioning {

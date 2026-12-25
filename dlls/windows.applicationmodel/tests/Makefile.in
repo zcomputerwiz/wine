@@ -8,4 +8,5 @@ SOURCES = \
 	application.spec \
 	model.c \
 	resource.rc \
+	resources.c \
 	valueset.c

@@ -1020,8 +1020,10 @@ static HDDEDATA WDML_SyncWaitTransactionReply(HCONV hConv, DWORD dwTimeout, cons
 	/* we cannot be in the crit sect all the time because when client and server run in a
 	 * single process they need to share the access to the internal data
 	 */
+	/* sent messages too: the server may ask all windows something before it answers, as the shell does when it opens
+	 * a new program group (WM_DDE_INITIATE). PeekMessage handles them, whatever its filter is. */
 	if (MsgWaitForMultipleObjects(0, NULL, FALSE,
-				      dwTimeout - elapsed, QS_POSTMESSAGE) == WAIT_OBJECT_0)
+				      dwTimeout - elapsed, QS_POSTMESSAGE | QS_SENDMESSAGE) == WAIT_OBJECT_0)
 	{
 	    MSG		msg;
 
@@ -1211,7 +1213,8 @@ HDDEDATA WINAPI DdeClientTransaction(LPBYTE pData, DWORD cbData, HCONV hConv, HS
     }
 
     hDdeData = WDML_ClientHandle(pConv, pXAct, dwTimeout, pdwResult);
-    if (dwTimeout != TIMEOUT_ASYNC)
+    /* a window procedure that ran during the wait can have ended the conversation: its transactions went with it */
+    if (dwTimeout != TIMEOUT_ASYNC && WDML_GetConv(hConv, FALSE) == pConv)
     {
         WDML_UnQueueTransaction(pConv, pXAct);
         WDML_FreeTransaction(pConv->instance, pXAct, TRUE);

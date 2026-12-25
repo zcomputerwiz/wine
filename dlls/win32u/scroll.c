@@ -66,6 +66,14 @@ static struct scroll_info *set_control_state( HWND hwnd, struct scroll_info *sta
 /* Scroll Bar tracking information */
 static struct SCROLL_TRACKING_INFO g_tracking_info;
 
+/* The scroll bar the mouse is over, and its part */
+static struct
+{
+    HWND win;
+    int bar;
+    enum SCROLL_HITTEST hit_test;
+} hover_info;
+
 /* Is the moving thumb being displayed? */
 static BOOL scroll_moving_thumb = FALSE;
 
@@ -278,6 +286,23 @@ static BOOL get_scroll_bar_rect( HWND hwnd, int bar, RECT *rect, int *arrow_size
     return vertical;
 }
 
+/* The part of a scroll bar that the mouse is over, for a bar that is painted for another reason than the mouse */
+static enum SCROLL_HITTEST get_hover_hit_test( HWND hwnd, int bar )
+{
+    if (hover_info.hit_test == SCROLL_NOWHERE || hover_info.bar != bar) return SCROLL_NOWHERE;
+    return hover_info.win == get_full_window_handle( hwnd ) ? hover_info.hit_test : SCROLL_NOWHERE;
+}
+
+static void set_hover_hit_test( HWND hwnd, int bar, enum SCROLL_HITTEST hit_test )
+{
+    hwnd = get_full_window_handle( hwnd );
+    /* the mouse may have reached another bar before it is said to have left this one */
+    if (hit_test == SCROLL_NOWHERE && (hover_info.win != hwnd || hover_info.bar != bar)) return;
+    hover_info.win = hwnd;
+    hover_info.bar = bar;
+    hover_info.hit_test = hit_test;
+}
+
 /***********************************************************************
  *           draw_scroll_bar
  *
@@ -371,9 +396,9 @@ static void draw_scroll_bar( HWND hwnd, HDC hdc, int bar, enum SCROLL_HITTEST hi
 void draw_nc_scrollbar( HWND hwnd, HDC hdc, BOOL draw_horizontal, BOOL draw_vertical )
 {
     if (draw_horizontal)
-        draw_scroll_bar( hwnd, hdc, SB_HORZ, g_tracking_info.hit_test, &g_tracking_info, TRUE, TRUE );
+        draw_scroll_bar( hwnd, hdc, SB_HORZ, get_hover_hit_test( hwnd, SB_HORZ ), &g_tracking_info, TRUE, TRUE );
     if (draw_vertical)
-        draw_scroll_bar( hwnd, hdc, SB_VERT, g_tracking_info.hit_test, &g_tracking_info, TRUE, TRUE );
+        draw_scroll_bar( hwnd, hdc, SB_VERT, get_hover_hit_test( hwnd, SB_VERT ), &g_tracking_info, TRUE, TRUE );
 }
 
 static void refresh_scroll_bar( HWND hwnd, int nBar, BOOL arrows, BOOL interior )
@@ -381,7 +406,7 @@ static void refresh_scroll_bar( HWND hwnd, int nBar, BOOL arrows, BOOL interior 
     HDC hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE | (nBar == SB_CTL ? 0 : DCX_WINDOW) );
     if (!hdc) return;
 
-    draw_scroll_bar( hwnd, hdc, nBar, g_tracking_info.hit_test, &g_tracking_info, arrows, interior );
+    draw_scroll_bar( hwnd, hdc, nBar, get_hover_hit_test( hwnd, nBar ), &g_tracking_info, arrows, interior );
     NtUserReleaseDC( hwnd, hdc );
 }
 
@@ -683,6 +708,8 @@ void handle_scroll_event( HWND hwnd, int bar, UINT msg, POINT pt )
         return;  /* Should never happen */
     }
 
+    set_hover_hit_test( hwnd, bar, msg == WM_LBUTTONUP ? scroll_hit_test( hwnd, bar, pt, FALSE ) : hittest );
+
     TRACE( "Event: hwnd=%p bar=%d msg=%s pt=%d,%d hit=%d\n",
            hwnd, bar, debugstr_msg_name( msg, hwnd ), pt.x, pt.y, hittest );
 
@@ -795,11 +822,26 @@ void handle_scroll_event( HWND hwnd, int bar, UINT msg, POINT pt )
         g_tracking_info.win = 0;
         scroll_moving_thumb = FALSE;
         scroll_timer_running = FALSE;
-        hittest = SCROLL_NOWHERE;
+        hittest = get_hover_hit_test( hwnd, bar );
         draw_scroll_bar( hwnd, hdc, bar, hittest, &g_tracking_info, TRUE, TRUE );
     }
 
     NtUserReleaseDC( hwnd, hdc );
+}
+
+/***********************************************************************
+ *           update_scroll_hover
+ *
+ * The mouse is at a standard scroll bar, or at another part of the frame (bar is -1). There is no WM_NCMOUSELEAVE
+ * from one part of the frame to another, so the bar it was over before is told here.
+ */
+void update_scroll_hover( HWND hwnd, int bar )
+{
+    POINT pt = {0, 0};
+
+    if (hover_info.bar == SB_CTL || hover_info.bar == bar) return;
+    if (get_hover_hit_test( hwnd, hover_info.bar ) == SCROLL_NOWHERE) return;
+    handle_scroll_event( hwnd, hover_info.bar, WM_NCMOUSELEAVE, pt );
 }
 
 /***********************************************************************
@@ -1356,7 +1398,7 @@ LRESULT scroll_bar_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
         {
             PAINTSTRUCT ps;
             HDC hdc = wparam ? (HDC)wparam : NtUserBeginPaint( hwnd, &ps );
-            draw_scroll_bar( hwnd, hdc, SB_CTL, g_tracking_info.hit_test, &g_tracking_info, TRUE, TRUE );
+            draw_scroll_bar( hwnd, hdc, SB_CTL, get_hover_hit_test( hwnd, SB_CTL ), &g_tracking_info, TRUE, TRUE );
             if (!wparam) NtUserEndPaint( hwnd, &ps );
         }
         return 0;

@@ -18,6 +18,7 @@
  */
 
 #include <assert.h>
+#include <limits.h>
 #include <stdarg.h>
 
 #include "windef.h"
@@ -79,6 +80,59 @@ static int sock_recv(int fd, void *msg, size_t len, int flags)
     }
     while(ret == -1 && WSAGetLastError() == WSAEINTR);
     return ret;
+}
+
+static int deadline_sock_recv( struct netconn *conn, void *msg, size_t len, int flags, DWORD *out_err )
+{
+    int ret, saved_err;
+
+    if (!conn->recv_deadline)
+    {
+        ret = sock_recv( conn->socket, msg, len, flags );
+        *out_err = (ret == -1) ? WSAGetLastError() : ERROR_SUCCESS;
+        return ret;
+    }
+
+    for (;;)
+    {
+        ULONGLONG now = GetTickCount64(), left;
+        BOOL shortened = FALSE;
+        int eff;
+
+        if (now >= conn->recv_deadline)
+        {
+            *out_err = ERROR_WINHTTP_TIMEOUT;
+            WSASetLastError( WSAETIMEDOUT );
+            return -1;
+        }
+        left = conn->recv_deadline - now;
+        eff = (left > (ULONGLONG)INT_MAX) ? INT_MAX : (int)left;
+        if (conn->rcv_timeout <= 0 || eff < conn->rcv_timeout)
+        {
+            if (setsockopt( conn->socket, SOL_SOCKET, SO_RCVTIMEO, (void *)&eff, sizeof(eff) ) != -1)
+                shortened = TRUE;
+        }
+
+        ret = recv( conn->socket, msg, len, flags );
+        saved_err = (ret == -1) ? WSAGetLastError() : 0;
+
+        if (shortened)
+        {
+            int orig = conn->rcv_timeout;
+            setsockopt( conn->socket, SOL_SOCKET, SO_RCVTIMEO, (void *)&orig, sizeof(orig) );
+        }
+
+        if (ret == -1)
+        {
+            WARN( "recv error %d\n", saved_err );
+            if (saved_err == WSAEINTR) continue;
+            *out_err = (shortened && saved_err == WSAETIMEDOUT) ? ERROR_WINHTTP_TIMEOUT : saved_err;
+            WSASetLastError( saved_err );
+            return -1;
+        }
+        *out_err = ERROR_SUCCESS;
+        return ret;
+    }
 }
 
 static DWORD netconn_verify_cert( PCCERT_CONTEXT cert, WCHAR *server, DWORD security_flags, BOOL check_revocation,
@@ -377,10 +431,15 @@ DWORD netconn_secure_connect( struct netconn *conn, WCHAR *hostname, DWORD secur
             read_buf_size += 1024;
         }
 
-        size = sock_recv(conn->socket, read_buf+in_bufs[0].cbBuffer, read_buf_size-in_bufs[0].cbBuffer, 0);
-        if(size < 1) {
-            status = ERROR_WINHTTP_SECURE_CHANNEL_ERROR;
-            break;
+        {
+            DWORD recv_err;
+            size = deadline_sock_recv( conn, read_buf + in_bufs[0].cbBuffer,
+                                       read_buf_size - in_bufs[0].cbBuffer, 0, &recv_err );
+            if (size < 1) {
+                if (recv_err == ERROR_WINHTTP_TIMEOUT) { res = ERROR_WINHTTP_TIMEOUT; break; }
+                status = ERROR_WINHTTP_SECURE_CHANNEL_ERROR;
+                break;
+            }
         }
 
         TRACE( "recv %Iu bytes\n", size );
@@ -436,7 +495,7 @@ DWORD netconn_secure_connect( struct netconn *conn, WCHAR *hostname, DWORD secur
         free(conn->ssl_write_buf);
         conn->ssl_write_buf = NULL;
         DeleteSecurityContext(&ctx);
-        return ERROR_WINHTTP_SECURE_CHANNEL_ERROR;
+        return res == ERROR_WINHTTP_TIMEOUT ? res : ERROR_WINHTTP_SECURE_CHANNEL_ERROR;
     }
 
 
@@ -533,8 +592,10 @@ static DWORD read_ssl_chunk( struct netconn *conn, void *buf, SIZE_T buf_size, S
         free(conn->extra_buf);
         conn->extra_buf = NULL;
     }else {
-        if ((buf_len = sock_recv( conn->socket, conn->ssl_read_buf + conn->extra_len, ssl_buf_size - conn->extra_len, 0)) < 0)
-            return WSAGetLastError();
+        DWORD recv_err;
+        if ((buf_len = deadline_sock_recv( conn, conn->ssl_read_buf + conn->extra_len,
+                                           ssl_buf_size - conn->extra_len, 0, &recv_err )) < 0)
+            return recv_err;
 
         if (!buf_len)
         {
@@ -569,8 +630,12 @@ static DWORD read_ssl_chunk( struct netconn *conn, void *buf, SIZE_T buf_size, S
         case SEC_E_INCOMPLETE_MESSAGE:
             assert(buf_len < ssl_buf_size);
 
-            if ((size = sock_recv( conn->socket, conn->ssl_read_buf + buf_len, ssl_buf_size - buf_len, 0 )) < 1)
-                return SEC_E_INCOMPLETE_MESSAGE;
+            {
+                DWORD recv_err;
+                if ((size = deadline_sock_recv( conn, conn->ssl_read_buf + buf_len,
+                                                ssl_buf_size - buf_len, 0, &recv_err )) < 1)
+                    return recv_err == ERROR_WINHTTP_TIMEOUT ? recv_err : SEC_E_INCOMPLETE_MESSAGE;
+            }
 
             buf_len += size;
             continue;
@@ -664,7 +729,10 @@ DWORD netconn_recv( struct netconn *conn, void *buf, size_t len, int flags, int 
         return ERROR_SUCCESS;
     }
 
-    if ((*recvd = sock_recv( conn->socket, buf, len, flags )) < 0) return WSAGetLastError();
+    {
+        DWORD recv_err;
+        if ((*recvd = deadline_sock_recv( conn, buf, len, flags, &recv_err )) < 0) return recv_err;
+    }
     return ERROR_SUCCESS;
 }
 
@@ -684,6 +752,7 @@ DWORD netconn_set_timeout( struct netconn *netconn, BOOL send, int value )
         WARN( "setsockopt failed (%lu)\n", err );
         return err;
     }
+    if (!send) netconn->rcv_timeout = value;
     return ERROR_SUCCESS;
 }
 

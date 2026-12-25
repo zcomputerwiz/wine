@@ -44,8 +44,6 @@
 #define WIDL_using_Windows_System
 #define WIDL_using_Windows_Storage_Streams
 #define WIDL_using_Windows_Foundation_Collections
-#define WIDL_using_Windows_Web_Http
-#define WIDL_using_Windows_Web_Http_Filters
 #define WIDL_using_Windows_System_Power
 #define WIDL_using_Windows_Management_Core
 #define WIDL_using_Windows_Storage
@@ -76,7 +74,6 @@
 #include "windows.applicationmodel.useractivities.h"
 #define WIDL_using_Windows_UI_StartScreen
 #include "windows.system.display.h"
-#include "windows.web.http.h"
 #include "windows.system.power.h"
 #include "windows.management.core.h"
 #include "windows.security.authorization.appcapabilityaccess.h"
@@ -141,9 +138,8 @@ extern IActivationFactory *user_activity_channel_factory;
 extern IActivationFactory *user_activity_content_info_factory;
 extern IActivationFactory *jump_list_factory;
 extern IActivationFactory *jump_list_item_factory;
+extern IActivationFactory *secondary_tile_factory;
 extern IActivationFactory *display_request_factory;
-extern IActivationFactory *http_client_factory;
-extern IActivationFactory *http_filter_factory;
 extern IActivationFactory *power_manager_factory;
 extern IActivationFactory *app_capability_factory;
 extern IActivationFactory *application_data_manager_factory;
@@ -281,6 +277,7 @@ HRESULT async_inspectable_completed( IInspectable *value, HRESULT hr, IAsyncOper
 HRESULT async_uri_completed( IUriRuntimeClass *value, HRESULT hr, IAsyncOperation_Uri **out );
 HRESULT async_user_activity_completed( IUserActivity *value, HRESULT hr, IAsyncOperation_UserActivity **out );
 HRESULT async_jump_list_completed( IJumpList *value, HRESULT hr, IAsyncOperation_JumpList **out );
+HRESULT async_secondary_tiles_completed( IVectorView_SecondaryTile *value, HRESULT hr, IAsyncOperation_IVectorView_SecondaryTile **out );
 
 /* hstring_vector.c: a vector of strings (IVector<HSTRING>) or a read-only view of one (IVectorView<HSTRING>) */
 HRESULT hstring_vector_create( BOOL mutable, const HSTRING *items, UINT32 count, void **out );

@@ -71,6 +71,9 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
     if (!wcscmp( buffer, RuntimeClass_Windows_UI_Core_SystemNavigationManager ))
         IActivationFactory_QueryInterface( systemnavigation_factory, &IID_IActivationFactory, (void **)factory );
 
+    if (!wcscmp( buffer, L"Windows.UI.Core.Preview.SystemNavigationManagerPreview" ))
+        IActivationFactory_QueryInterface( closerequested_factory, &IID_IActivationFactory, (void **)factory );
+
     if (!wcscmp( buffer, RuntimeClass_Windows_UI_ApplicationSettings_AccountsSettingsPane ))
         IActivationFactory_QueryInterface( accountssettingspane_factory, &IID_IActivationFactory, (void **)factory );
 

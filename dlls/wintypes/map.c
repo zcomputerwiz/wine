@@ -19,6 +19,7 @@
 #define COBJMACROS
 #include <winstring.h>
 #include <wine/debug.h>
+#include <wine/list.h>
 
 #include "private.h"
 
@@ -906,11 +907,222 @@ struct locked_map
     SRWLOCK lock;
     IInspectable *inner;
     IMap_HSTRING_IInspectable *inner_map;
+
+    IObservableMap_HSTRING_IInspectable *sender;    /* the outer object's, which owns this one */
+    struct list handlers;
+    BOOL notifying;     /* handlers are being called: until they are done the map refuses changes, from every thread */
 };
 
 static struct locked_map *locked_map_from_IInspectable( IInspectable *iface )
 {
     return CONTAINING_RECORD( iface, struct locked_map, IInspectable_iface );
+}
+
+/* ---- the MapChanged event ---- */
+
+struct map_handler
+{
+    struct list entry;
+    INT64 token;
+    IMapChangedEventHandler_HSTRING_IInspectable *handler;
+};
+
+struct map_changed_args
+{
+    IMapChangedEventArgs_HSTRING IMapChangedEventArgs_HSTRING_iface;
+    LONG ref;
+
+    CollectionChange change;
+    HSTRING key;
+};
+
+static struct map_changed_args *impl_from_IMapChangedEventArgs_HSTRING( IMapChangedEventArgs_HSTRING *iface )
+{
+    return CONTAINING_RECORD( iface, struct map_changed_args, IMapChangedEventArgs_HSTRING_iface );
+}
+
+static HRESULT WINAPI map_changed_args_QueryInterface( IMapChangedEventArgs_HSTRING *iface, REFIID iid, void **out )
+{
+    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
+
+    /* not agile on Windows 11 either */
+    if (IsEqualGUID( iid, &IID_IUnknown ) ||
+        IsEqualGUID( iid, &IID_IInspectable ) ||
+        IsEqualGUID( iid, &IID_IMapChangedEventArgs_HSTRING ))
+    {
+        IInspectable_AddRef( (*out = iface) );
+        return S_OK;
+    }
+
+    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI map_changed_args_AddRef( IMapChangedEventArgs_HSTRING *iface )
+{
+    struct map_changed_args *impl = impl_from_IMapChangedEventArgs_HSTRING( iface );
+    ULONG ref = InterlockedIncrement( &impl->ref );
+    TRACE( "iface %p increasing refcount to %lu.\n", iface, ref );
+    return ref;
+}
+
+static ULONG WINAPI map_changed_args_Release( IMapChangedEventArgs_HSTRING *iface )
+{
+    struct map_changed_args *impl = impl_from_IMapChangedEventArgs_HSTRING( iface );
+    ULONG ref = InterlockedDecrement( &impl->ref );
+
+    TRACE( "iface %p decreasing refcount to %lu.\n", iface, ref );
+
+    if (!ref)
+    {
+        WindowsDeleteString( impl->key );
+        free( impl );
+    }
+    return ref;
+}
+
+static HRESULT WINAPI map_changed_args_GetIids( IMapChangedEventArgs_HSTRING *iface, ULONG *iid_count, IID **iids )
+{
+    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI map_changed_args_GetRuntimeClassName( IMapChangedEventArgs_HSTRING *iface, HSTRING *class_name )
+{
+    static const WCHAR name[] = L"Windows.Foundation.Collections.IMapChangedEventArgs`1<String>";
+
+    TRACE( "iface %p, class_name %p\n", iface, class_name );
+    return WindowsCreateString( name, ARRAY_SIZE(name) - 1, class_name );
+}
+
+static HRESULT WINAPI map_changed_args_GetTrustLevel( IMapChangedEventArgs_HSTRING *iface, TrustLevel *trust_level )
+{
+    TRACE( "iface %p, trust_level %p\n", iface, trust_level );
+    *trust_level = BaseTrust;
+    return S_OK;
+}
+
+static HRESULT WINAPI map_changed_args_get_CollectionChange( IMapChangedEventArgs_HSTRING *iface, CollectionChange *value )
+{
+    TRACE( "iface %p, value %p\n", iface, value );
+    *value = impl_from_IMapChangedEventArgs_HSTRING( iface )->change;
+    return S_OK;
+}
+
+static HRESULT WINAPI map_changed_args_get_Key( IMapChangedEventArgs_HSTRING *iface, HSTRING *value )
+{
+    TRACE( "iface %p, value %p\n", iface, value );
+    return WindowsDuplicateString( impl_from_IMapChangedEventArgs_HSTRING( iface )->key, value );
+}
+
+static const IMapChangedEventArgs_HSTRINGVtbl map_changed_args_vtbl =
+{
+    /* IUnknown */
+    map_changed_args_QueryInterface,
+    map_changed_args_AddRef,
+    map_changed_args_Release,
+    /* IInspectable */
+    map_changed_args_GetIids,
+    map_changed_args_GetRuntimeClassName,
+    map_changed_args_GetTrustLevel,
+    /* IMapChangedEventArgs<HSTRING> */
+    map_changed_args_get_CollectionChange,
+    map_changed_args_get_Key,
+};
+
+/* one change on its way to the handlers that were there when it was made */
+struct map_notification
+{
+    UINT32 count;       /* 0: nobody is to be told */
+    IMapChangedEventHandler_HSTRING_IInspectable **handlers;
+    struct map_changed_args *args;
+};
+
+/* With the lock, before the change, so that a lack of memory leaves the map as it was. Refuses the change while handlers are
+ * being called (measured on Windows 11, for the handler's own thread and for others). */
+static HRESULT locked_map_prepare( struct locked_map *impl, HSTRING key, struct map_notification *notification )
+{
+    struct map_handler *entry;
+    HRESULT hr;
+
+    memset( notification, 0, sizeof(*notification) );
+    if (impl->notifying) return RO_E_CHANGE_NOTIFICATION_IN_PROGRESS;
+    if (list_empty( &impl->handlers )) return S_OK;
+
+    if (!(notification->args = calloc( 1, sizeof(*notification->args) ))) return E_OUTOFMEMORY;
+    notification->args->IMapChangedEventArgs_HSTRING_iface.lpVtbl = &map_changed_args_vtbl;
+    notification->args->ref = 1;
+    if (FAILED(hr = WindowsDuplicateString( key, &notification->args->key )) ||
+        !(notification->handlers = malloc( list_count( &impl->handlers ) * sizeof(*notification->handlers) )))
+    {
+        IMapChangedEventArgs_HSTRING_Release( &notification->args->IMapChangedEventArgs_HSTRING_iface );
+        return FAILED(hr) ? hr : E_OUTOFMEMORY;
+    }
+    LIST_FOR_EACH_ENTRY( entry, &impl->handlers, struct map_handler, entry )
+    {
+        IMapChangedEventHandler_HSTRING_IInspectable_AddRef( entry->handler );
+        notification->handlers[notification->count++] = entry->handler;
+    }
+    return S_OK;
+}
+
+/* Without the lock, after the change. What a handler returns is ignored. */
+static void locked_map_notify( struct locked_map *impl, struct map_notification *notification, BOOL changed )
+{
+    UINT32 i;
+
+    if (!notification->count) return;
+    /* a handler may release the last reference of the application */
+    if (changed) IObservableMap_HSTRING_IInspectable_AddRef( impl->sender );
+    for (i = 0; i < notification->count; i++)
+    {
+        if (changed) IMapChangedEventHandler_HSTRING_IInspectable_Invoke( notification->handlers[i], impl->sender,
+                                                                          &notification->args->IMapChangedEventArgs_HSTRING_iface );
+        IMapChangedEventHandler_HSTRING_IInspectable_Release( notification->handlers[i] );
+    }
+    free( notification->handlers );
+    IMapChangedEventArgs_HSTRING_Release( &notification->args->IMapChangedEventArgs_HSTRING_iface );
+    if (!changed) return;
+
+    AcquireSRWLockExclusive( &impl->lock );
+    impl->notifying = FALSE;
+    ReleaseSRWLockExclusive( &impl->lock );
+    IObservableMap_HSTRING_IInspectable_Release( impl->sender );
+}
+
+HRESULT multi_threaded_map_add_handler( IInspectable *map, IMapChangedEventHandler_HSTRING_IInspectable *handler,
+                                        EventRegistrationToken *token )
+{
+    static LONG64 last_token;
+    struct locked_map *impl = locked_map_from_IInspectable( map );
+    struct map_handler *entry;
+
+    if (!handler) return E_INVALIDARG;
+    if (!(entry = calloc( 1, sizeof(*entry) ))) return E_OUTOFMEMORY;
+    IMapChangedEventHandler_HSTRING_IInspectable_AddRef( (entry->handler = handler) );
+    token->value = entry->token = InterlockedIncrement64( &last_token );
+
+    AcquireSRWLockExclusive( &impl->lock );
+    list_add_tail( &impl->handlers, &entry->entry );
+    ReleaseSRWLockExclusive( &impl->lock );
+    return S_OK;
+}
+
+void multi_threaded_map_remove_handler( IInspectable *map, EventRegistrationToken token )
+{
+    struct locked_map *impl = locked_map_from_IInspectable( map );
+    struct map_handler *entry, *found = NULL;
+
+    AcquireSRWLockExclusive( &impl->lock );
+    LIST_FOR_EACH_ENTRY( entry, &impl->handlers, struct map_handler, entry )
+        if (entry->token == token.value) { found = entry; break; }
+    if (found) list_remove( &found->entry );
+    ReleaseSRWLockExclusive( &impl->lock );
+
+    if (!found) return;
+    IMapChangedEventHandler_HSTRING_IInspectable_Release( found->handler );
+    free( found );
 }
 
 static HRESULT WINAPI locked_map_inner_QueryInterface( IInspectable *iface, REFIID iid, void **out )
@@ -964,6 +1176,13 @@ static ULONG WINAPI locked_map_inner_Release( IInspectable *iface )
 
     if (!ref)
     {
+        struct map_handler *entry, *next;
+
+        LIST_FOR_EACH_ENTRY_SAFE( entry, next, &impl->handlers, struct map_handler, entry )
+        {
+            IMapChangedEventHandler_HSTRING_IInspectable_Release( entry->handler );
+            free( entry );
+        }
         IInspectable_Release( impl->inner );
         free( impl );
     }
@@ -1055,15 +1274,27 @@ static HRESULT WINAPI locked_map_GetView( IMap_HSTRING_IInspectable *iface, IMap
 static HRESULT WINAPI locked_map_Insert( IMap_HSTRING_IInspectable *iface, HSTRING key, IInspectable *value, boolean *replaced )
 {
     struct locked_map *impl = locked_map_from_IMap_HSTRING_IInspectable( iface );
+    struct map_notification notification;
     struct map_entry old;
     HRESULT hr;
 
     TRACE( "iface %p, key %p, value %p, replaced %p\n", iface, key, value, replaced );
 
     AcquireSRWLockExclusive( &impl->lock );
+    if (FAILED(hr = locked_map_prepare( impl, key, &notification )))
+    {
+        ReleaseSRWLockExclusive( &impl->lock );
+        return hr;
+    }
     hr = map_insert_entry( impl_from_IMap_HSTRING_IInspectable( impl->inner_map ), key, value, replaced, &old );
+    if (SUCCEEDED(hr) && notification.count)
+    {
+        impl->notifying = TRUE;
+        notification.args->change = *replaced ? CollectionChange_ItemChanged : CollectionChange_ItemInserted;
+    }
     ReleaseSRWLockExclusive( &impl->lock );
-    /* the replaced value is released without the lock (B190) */
+    locked_map_notify( impl, &notification, SUCCEEDED(hr) );
+    /* the replaced value is released without the lock (B190), when the map takes changes again */
     map_entry_clear( &old );
 
     return hr;
@@ -1072,14 +1303,26 @@ static HRESULT WINAPI locked_map_Insert( IMap_HSTRING_IInspectable *iface, HSTRI
 static HRESULT WINAPI locked_map_Remove( IMap_HSTRING_IInspectable *iface, HSTRING key )
 {
     struct locked_map *impl = locked_map_from_IMap_HSTRING_IInspectable( iface );
+    struct map_notification notification;
     struct map_entry old;
     HRESULT hr;
 
     TRACE( "iface %p, key %s\n", iface, debugstr_hstring( key ) );
 
     AcquireSRWLockExclusive( &impl->lock );
+    if (FAILED(hr = locked_map_prepare( impl, key, &notification )))
+    {
+        ReleaseSRWLockExclusive( &impl->lock );
+        return hr;
+    }
     hr = map_remove_entry( impl_from_IMap_HSTRING_IInspectable( impl->inner_map ), key, &old );
+    if (SUCCEEDED(hr) && notification.count)
+    {
+        impl->notifying = TRUE;
+        notification.args->change = CollectionChange_ItemRemoved;
+    }
     ReleaseSRWLockExclusive( &impl->lock );
+    locked_map_notify( impl, &notification, SUCCEEDED(hr) );
     map_entry_clear( &old );
 
     return hr;
@@ -1088,14 +1331,28 @@ static HRESULT WINAPI locked_map_Remove( IMap_HSTRING_IInspectable *iface, HSTRI
 static HRESULT WINAPI locked_map_Clear( IMap_HSTRING_IInspectable *iface )
 {
     struct locked_map *impl = locked_map_from_IMap_HSTRING_IInspectable( iface );
+    struct map_notification notification;
     struct map_entry *entries;
     UINT32 size;
+    HRESULT hr;
 
     TRACE( "iface %p\n", iface );
 
     AcquireSRWLockExclusive( &impl->lock );
+    if (FAILED(hr = locked_map_prepare( impl, NULL, &notification )))
+    {
+        ReleaseSRWLockExclusive( &impl->lock );
+        return hr;
+    }
     map_take_entries( impl_from_IMap_HSTRING_IInspectable( impl->inner_map ), &entries, &size );
+    /* one event for all of them, none for a map that was empty already */
+    if (size && notification.count)
+    {
+        impl->notifying = TRUE;
+        notification.args->change = CollectionChange_Reset;
+    }
     ReleaseSRWLockExclusive( &impl->lock );
+    locked_map_notify( impl, &notification, size != 0 );
     map_entries_free( entries, size );
 
     return S_OK;
@@ -1163,7 +1420,8 @@ static const struct IIterable_IKeyValuePair_HSTRING_IInspectableVtbl locked_iter
     locked_iterable_First,
 };
 
-HRESULT multi_threaded_map_create( const struct map_iids *iids, IInspectable *outer, IInspectable **out )
+HRESULT multi_threaded_map_create( const struct map_iids *iids, IInspectable *outer,
+                                   IObservableMap_HSTRING_IInspectable *sender, IInspectable **out )
 {
     struct locked_map *impl;
     HRESULT hr;
@@ -1177,6 +1435,8 @@ HRESULT multi_threaded_map_create( const struct map_iids *iids, IInspectable *ou
     impl->IInspectable_outer = outer ? outer : &impl->IInspectable_iface;
     impl->iids = *iids;
     impl->ref = 1;
+    impl->sender = sender;
+    list_init( &impl->handlers );
 
     if (FAILED(hr = single_threaded_map_create( iids, impl->IInspectable_outer, &impl->inner )))
     {

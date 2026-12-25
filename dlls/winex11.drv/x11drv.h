@@ -205,6 +205,8 @@ extern BOOL X11DRV_StrokePath( PHYSDEV dev );
 extern BOOL X11DRV_UnrealizePalette( HPALETTE hpal );
 
 extern BOOL X11DRV_ActivateKeyboardLayout( HKL hkl, UINT flags );
+extern HKL X11DRV_GetKeyboardLayout(void);
+extern UINT X11DRV_GetKeyboardLayoutList( INT size, HKL *layouts );
 extern void X11DRV_Beep(void);
 extern INT X11DRV_GetKeyNameText( LONG lparam, LPWSTR buffer, INT size );
 extern UINT X11DRV_MapVirtualKeyEx( UINT code, UINT map_type, HKL hkl );
@@ -348,6 +350,8 @@ enum x11drv_escape_codes
     X11DRV_GET_DRAWABLE,     /* get current drawable for a DC */
     X11DRV_START_EXPOSURES,  /* start graphics exposures */
     X11DRV_END_EXPOSURES,    /* end graphics exposures */
+    X11DRV_RESET_KBD_GROUP,  /* lock XKB group 0 (first layout) */
+    X11DRV_GET_KBD_GROUP,    /* get XKB layout count, active group, and LANGID */
 };
 
 struct x11drv_escape_set_drawable
@@ -364,6 +368,13 @@ struct x11drv_escape_get_drawable
     enum x11drv_escape_codes code;         /* escape code (X11DRV_GET_DRAWABLE) */
     Drawable                 drawable;     /* X drawable */
     RECT                     dc_rect;      /* DC rectangle relative to drawable */
+};
+
+struct x11drv_escape_kbd_group
+{
+    UINT count;                            /* number of XKB layouts installed */
+    UINT group;                            /* active XKB group (0-based) */
+    UINT lang;                             /* LANGID of the active group's layout, or 0 if unknown */
 };
 
 struct x11drv_client_surface
@@ -444,6 +455,8 @@ struct x11drv_thread_data
     struct display_state pending_state;       /* display state tracking the pending / requested state */
     struct display_state current_state;       /* display state tracking the current X11 state */
     unsigned long net_active_window_serial;   /* serial of last pending _NET_ACTIVE_WINDOW request */
+    HKL      wanted_layout;        /* layout the thread set in front, but before its window had the X focus */
+    BOOL     adopting_layout;      /* the thread is about to take the layout that the X server has already */
 };
 
 extern struct x11drv_thread_data *x11drv_init_thread_data(void);
@@ -787,6 +800,11 @@ extern void reapply_cursor_clipping(void);
 extern void ungrab_clipping_window(void);
 extern void move_resize_window( HWND hwnd, int dir, POINT pos );
 extern void x11drv_init_keyboard( Display *display );
+extern BOOL X11DRV_ResetKeyboardGroup( void );
+extern BOOL X11DRV_GetKeyboardGroup( struct x11drv_escape_kbd_group *out );
+extern void x11drv_init_thread_keyboard( Display *display );
+extern void x11drv_update_keyboard_layout(void);
+extern int xkb_event_base;
 extern void x11drv_init_mouse( Display *display );
 extern BOOL X11DRV_ProcessEvents( DWORD mask );
 

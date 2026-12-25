@@ -109,34 +109,48 @@ static HRESULT WINAPI inputpane_GetTrustLevel( IInputPane *iface, TrustLevel *tr
     return E_NOTIMPL;
 }
 
+/* There is no touch keyboard, so the pane never shows or hides: the handlers of both events are accepted and never called,
+ * as on a Windows PC without a touch screen. */
+static HRESULT add_visibility_handler( ITypedEventHandler_InputPane_InputPaneVisibilityEventArgs *handler, EventRegistrationToken *token )
+{
+    static LONG64 next_token;
+
+    if (!handler || !token) return E_POINTER;
+    token->value = InterlockedIncrement64( &next_token );
+    return S_OK;
+}
+
 static HRESULT WINAPI inputpane_add_Showing( IInputPane *iface, ITypedEventHandler_InputPane_InputPaneVisibilityEventArgs *handler, EventRegistrationToken *token )
 {
-    FIXME( "iface %p, handler %p, token %p stub!\n", iface, handler, token);
-    return E_NOTIMPL;
+    TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
+    return add_visibility_handler( handler, token );
 }
 
 static HRESULT WINAPI inputpane_remove_Showing( IInputPane *iface, EventRegistrationToken token )
 {
-    FIXME( "iface %p, token %#I64x stub!\n", iface, token.value );
-    return E_NOTIMPL;
+    TRACE( "iface %p, token %#I64x.\n", iface, token.value );
+    return S_OK;
 }
 
 static HRESULT WINAPI inputpane_add_Hiding( IInputPane *iface, ITypedEventHandler_InputPane_InputPaneVisibilityEventArgs *handler, EventRegistrationToken *token )
 {
-    FIXME( "iface %p, handler %p, token %p stub!\n", iface, handler, token);
-    return E_NOTIMPL;
+    TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
+    return add_visibility_handler( handler, token );
 }
 
 static HRESULT WINAPI inputpane_remove_Hiding( IInputPane *iface, EventRegistrationToken token )
 {
-    FIXME( "iface %p, token %#I64x stub!\n", iface, token.value );
-    return E_NOTIMPL;
+    TRACE( "iface %p, token %#I64x.\n", iface, token.value );
+    return S_OK;
 }
 
 static HRESULT WINAPI inputpane_OccludedRect( IInputPane *iface, Rect *value )
 {
-    FIXME( "iface %p, value %p stub!\n", iface, value );
-    return E_NOTIMPL;
+    TRACE( "iface %p, value %p.\n", iface, value );
+
+    if (!value) return E_POINTER;
+    memset( value, 0, sizeof(*value) );
+    return S_OK;
 }
 
 static const struct IInputPaneVtbl inputpane_vtbl =
@@ -170,6 +184,7 @@ static HRESULT WINAPI inputpane2_TryShow( IInputPane2 *iface, boolean *result )
 static HRESULT WINAPI inputpane2_TryHide( IInputPane2 *iface, boolean *result )
 {
     FIXME( "iface %p, result %p stub!\n", iface, result );
+    *result = FALSE;
     return S_OK;
 }
 

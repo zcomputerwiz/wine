@@ -221,7 +221,7 @@ static void add_dib_bits( HIMAGELIST himl, int pos, int count, int width, int he
                 if ((has_alpha = ((bits[i * stride + j] & 0xff000000) != 0))) break;
 
         /* also cleared: a replaced image must not keep the alpha of the one before (it would draw invisible) */
-        himl->item_flags[pos + n] = has_alpha ? ILIF_ALPHA : 0;
+        if (himl->item_flags) himl->item_flags[pos + n] = has_alpha ? ILIF_ALPHA : 0;
         if (has_alpha)
         {
 
@@ -2813,7 +2813,7 @@ ImageList_SetImageCount (HIMAGELIST himl, UINT iImageCount)
 
     TRACE("%p %d\n",himl,iImageCount);
 
-    if (!is_valid(himl))
+    if (!is_valid(himl) || (INT)iImageCount < 0)
 	return FALSE;
 
     nNewCount = iImageCount + 1;
@@ -3667,7 +3667,7 @@ static HRESULT WINAPI ImageListImpl_Initialize(IImageList2 *iface, INT cx, INT c
     /* Some applications mistakenly use a very large initial image count. Limit it to something reasonable */
     if (initial > USHRT_MAX)
         WARN("Image count has been truncated\n");
-    initial = min(initial, USHRT_MAX);
+    initial = max(0, min(initial, USHRT_MAX));
 
     himl->cx        = cx;
     himl->cy        = cy;

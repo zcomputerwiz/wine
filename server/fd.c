@@ -1061,13 +1061,20 @@ static void unlink_closed_fd( struct inode *inode, struct closed_fd *fd )
      * the system group can search, the user's rights do not see the file and nothing was deleted) */
     struct stat st;
 
-    /* only a file that an elevated program opened */
-    if (fd->sysrun && sysrun_remove_closed( fd->unix_name, fd->sysrun, inode->device->dev, inode->ino )) return;
+    /* only a file that an elevated program or one of session 0 opened */
+    if ((fd->sysrun || session0_server) && sysrun_remove_closed( fd->unix_name, fd->sysrun, inode->device->dev, inode->ino )) return;
     if (!stat( fd->unix_name, &st ) && st.st_dev == inode->device->dev && st.st_ino == inode->ino)
     {
         if (S_ISDIR(st.st_mode)) rmdir( fd->unix_name );
         else unlink( fd->unix_name );
     }
+}
+
+/* BXSRV-38: in session 0 a file that is removed by its name stays open until then. The name must still lead to this very inode, and
+ * without an open descriptor its number could be another one's by now */
+static int is_open_until_removed( const struct closed_fd *fd )
+{
+    return session0_server && (fd->disp_flags & FILE_DISPOSITION_DELETE);
 }
 
 /* close all pending file descriptors in the closed list */
@@ -1080,7 +1087,7 @@ static void inode_close_pending( struct inode *inode, int keep_unlinks )
         struct closed_fd *fd = LIST_ENTRY( ptr, struct closed_fd, entry );
         struct list *next = list_next( &inode->closed, ptr );
 
-        if (fd->unix_fd != -1)
+        if (fd->unix_fd != -1 && !(keep_unlinks && is_open_until_removed( fd )))
         {
             close( fd->unix_fd );
             fd->unix_fd = -1;
@@ -1119,9 +1126,14 @@ static void inode_destroy( struct object *obj )
     {
         struct closed_fd *fd = LIST_ENTRY( ptr, struct closed_fd, entry );
         list_remove( ptr );
-        if (fd->unix_fd != -1) close( fd->unix_fd );
+        if (fd->unix_fd != -1 && !is_open_until_removed( fd ))
+        {
+            close( fd->unix_fd );
+            fd->unix_fd = -1;
+        }
         if (fd->disp_flags & FILE_DISPOSITION_DELETE)
             unlink_closed_fd( inode, fd );
+        if (fd->unix_fd != -1) close( fd->unix_fd );
         free( fd->unix_name );
         free( fd );
     }
@@ -1218,16 +1230,24 @@ static void inode_add_closed_fd( struct inode *inode, struct closed_fd *fd )
         (fd->disp_flags & FILE_DISPOSITION_POSIX_SEMANTICS))
     {
         /* close the fd and unlink it at once */
-        if (fd->unix_fd != -1) close( fd->unix_fd );
+        if (fd->unix_fd != -1 && !is_open_until_removed( fd ))
+        {
+            close( fd->unix_fd );
+            fd->unix_fd = -1;
+        }
         unlink_closed_fd( inode, fd );
+        if (fd->unix_fd != -1) close( fd->unix_fd );
         free( fd->unix_name );
         free( fd );
     }
     else if ((fd->disp_flags & FILE_DISPOSITION_DELETE) && !inode_has_pending_close( inode, fd->unix_name ))
     {
         /* close the fd but keep the structure around for unlink */
-        if (fd->unix_fd != -1) close( fd->unix_fd );
-        fd->unix_fd = -1;
+        if (fd->unix_fd != -1 && !is_open_until_removed( fd ))
+        {
+            close( fd->unix_fd );
+            fd->unix_fd = -1;
+        }
         list_add_head( &inode->closed, &fd->entry );
     }
     else  /* no locks on this inode and no unlink, get rid of the fd */
@@ -2088,10 +2108,11 @@ static char *get_unix_name( const char *path, int *is_link )
     return ret ? ret : sysrun_realpath( path );
 }
 
-/* BXSRV-37: a name below an open folder is made from the folder's kept name: is that one good for the system group? */
+/* BXSRV-37: a name below an open folder is made from the folder's kept name: is that one good for the system group? In session 0,
+ * which has no use for the group, sysrun.c looks at every name itself */
 static int root_name_ok( struct fd *root )
 {
-    return !root || (sysrun_fd_in_place( root->unix_fd ) && root->closed && root->closed->sysrun == SYSRUN_FD_MACHINE);
+    return !root || session0_server || (sysrun_fd_in_place( root->unix_fd ) && root->closed && root->closed->sysrun == SYSRUN_FD_MACHINE);
 }
 
 /* open() wrapper that returns a struct fd with no fd user set */
@@ -2207,6 +2228,11 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
         }
     }
 
+    /* BXSRV-38: session 0's programs are not led over a user's link, but they can remove it: an open for that alone gets the link itself */
+    if (fd->unix_fd == -1 && errno == EACCES && disposition == FILE_OPEN && (access & DELETE) &&
+        !(access & ~(DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES)))
+        fd->unix_fd = sysrun_open_link( name );
+
     if (fd->unix_fd == -1 && errno == EACCES)
     {
         fd->unix_fd = open_for_owner( name, access, disposition, &fd->owner_limit );
@@ -2241,8 +2267,8 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
         goto error;
     }
 
-    /* only bother with an inode for normal files and directories */
-    if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))
+    /* only bother with an inode for normal files and directories, and for a link that is opened itself (sysrun_open_link) */
+    if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode))
     {
         unsigned int err;
         struct inode *inode = get_inode( st.st_dev, st.st_ino, fd->unix_fd );
@@ -2276,7 +2302,7 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
         closed_fd = NULL;
 
         /* check directory options */
-        if ((options & FILE_DIRECTORY_FILE) && !S_ISDIR(st.st_mode))
+        if ((options & FILE_DIRECTORY_FILE) && !S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode))
         {
             set_error( STATUS_NOT_A_DIRECTORY );
             goto error;
@@ -3144,7 +3170,7 @@ static void set_fd_disposition( struct fd *fd, unsigned int flags )
                 return;
             }
         }
-        else  /* can't unlink special files */
+        else if (!S_ISLNK( st.st_mode ))  /* can't unlink special files */
         {
             set_error( STATUS_INVALID_PARAMETER );
             return;
