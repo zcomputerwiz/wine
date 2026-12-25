@@ -25,7 +25,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
 struct view_mode_preferences
 {
     IViewModePreferences IViewModePreferences_iface;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;
     ViewSizePreference preference;
     Size custom_size;
 };
@@ -48,6 +48,12 @@ static HRESULT WINAPI preferences_QueryInterface( IViewModePreferences *iface, R
         IUnknown_AddRef( (IUnknown *)*out );
         return S_OK;
     }
+    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+    {
+        *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
+        IViewModePreferences_AddRef( iface );
+        return S_OK;
+    }
 
     FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
     *out = NULL;
@@ -57,13 +63,13 @@ static HRESULT WINAPI preferences_QueryInterface( IViewModePreferences *iface, R
 static ULONG WINAPI preferences_AddRef( IViewModePreferences *iface )
 {
     struct view_mode_preferences *impl = impl_from_IViewModePreferences( iface );
-    return InterlockedIncrement( &impl->ref );
+    return weak_reference_strong_add_ref( &impl->weak_reference_source );
 }
 
 static ULONG WINAPI preferences_Release( IViewModePreferences *iface )
 {
     struct view_mode_preferences *impl = impl_from_IViewModePreferences( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_reference_source );
 
     if (!ref) free( impl );
     return ref;
@@ -269,13 +275,18 @@ static HRESULT WINAPI statics_CreateDefault( IViewModePreferencesStatics *iface,
                                              IViewModePreferences **result )
 {
     struct view_mode_preferences *impl;
+    HRESULT hr;
 
     TRACE( "iface %p, mode %d, result %p.\n", iface, mode, result );
 
     *result = NULL;
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
     impl->IViewModePreferences_iface.lpVtbl = &preferences_vtbl;
-    impl->ref = 1;
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source, (IUnknown *)&impl->IViewModePreferences_iface )))
+    {
+        free( impl );
+        return hr;
+    }
     /* the default size of the mode; the always-on-top (compact overlay) window is the one that has a custom size */
     impl->preference = ViewSizePreference_Default;
     *result = &impl->IViewModePreferences_iface;

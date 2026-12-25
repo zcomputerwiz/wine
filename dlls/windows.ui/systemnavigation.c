@@ -18,6 +18,7 @@
  */
 
 #include "private.h"
+#include "weakref.h"
 
 #include "wine/debug.h"
 
@@ -30,7 +31,7 @@ struct manager
 {
     ISystemNavigationManager ISystemNavigationManager_iface;
     ISystemNavigationManager2 ISystemNavigationManager2_iface;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;
     AppViewBackButtonVisibility visibility;
     struct list handlers;
     CRITICAL_SECTION cs;
@@ -43,7 +44,7 @@ static struct manager manager =
 {
     { &manager_vtbl },
     { &manager2_vtbl },
-    1,
+    { { NULL } },
     AppViewBackButtonVisibility_Disabled,
     LIST_INIT( manager.handlers ),
     { &manager_cs_debug, -1, 0, 0, 0, 0 },
@@ -71,6 +72,8 @@ static HRESULT WINAPI manager_QueryInterface( ISystemNavigationManager *iface, R
         *out = &impl->ISystemNavigationManager_iface;
     else if (IsEqualGUID( iid, &IID_ISystemNavigationManager2 ))
         *out = &impl->ISystemNavigationManager2_iface;
+    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+        *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
     if (!*out)
     {
         FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
@@ -83,16 +86,13 @@ static HRESULT WINAPI manager_QueryInterface( ISystemNavigationManager *iface, R
 static ULONG WINAPI manager_AddRef( ISystemNavigationManager *iface )
 {
     struct manager *impl = impl_from_ISystemNavigationManager( iface );
-    return InterlockedIncrement( &impl->ref );
+    return weak_reference_strong_add_ref( &impl->weak_reference_source );
 }
 
 static ULONG WINAPI manager_Release( ISystemNavigationManager *iface )
 {
     struct manager *impl = impl_from_ISystemNavigationManager( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
-
-    if (!ref) InterlockedIncrement( &impl->ref );   /* the manager of the process stays */
-    return ref ? ref : 1;
+    return weak_reference_strong_release( &impl->weak_reference_source );
 }
 
 static HRESULT WINAPI manager_GetIids( ISystemNavigationManager *iface, ULONG *count, IID **iids )
@@ -277,10 +277,21 @@ static const struct IActivationFactoryVtbl factory_vtbl =
 
 DEFINE_IINSPECTABLE( statics, ISystemNavigationManagerStatics, struct statics, IActivationFactory_iface );
 
+static BOOL WINAPI init_manager( INIT_ONCE *once, void *param, void **context )
+{
+    /* Keep the initial strong reference for the process singleton. */
+    return SUCCEEDED(weak_reference_source_init( &manager.weak_reference_source,
+                                                 (IUnknown *)&manager.ISystemNavigationManager_iface ));
+}
+
 static HRESULT WINAPI statics_GetForCurrentView( ISystemNavigationManagerStatics *iface, ISystemNavigationManager **result )
 {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+
     TRACE( "iface %p, result %p.\n", iface, result );
 
+    *result = NULL;
+    if (!InitOnceExecuteOnce( &once, init_manager, NULL, NULL )) return E_OUTOFMEMORY;
     *result = &manager.ISystemNavigationManager_iface;
     ISystemNavigationManager_AddRef( *result );
     return S_OK;

@@ -70,7 +70,9 @@ static inline struct manager *impl_from_IMarshal( IMarshal *iface )
     return CONTAINING_RECORD( iface, struct manager, IMarshal_iface );
 }
 
-/* the compatibility gate: exactly the DWORD 1; absent, another type or another value leave it off */
+/* The compatibility gate: exactly the DWORD 1; absent, another type or another value leave it off. It is a switch of
+ * the user's, no boundary (every program of the user can set it), and is read here only: a user's server may hold an
+ * older copy of the hive than session 0, which has the live one. */
 static BOOL uwp_compatibility_enabled(void)
 {
     DWORD value = 0, type = REG_NONE, size = sizeof(value);

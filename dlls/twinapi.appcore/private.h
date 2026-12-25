@@ -32,7 +32,7 @@
 #include "shlobj.h"
 #include "objidl.h"
 #include "wine/list.h"
-#include "weakref.h"
+#include "wine/weakref.h"
 
 #define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_UI
@@ -215,7 +215,7 @@ extern HRESULT WINAPI static_factory_GetTrustLevel( IActivationFactory *iface, T
 struct simple_object
 {
     const void *lpVtbl;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;
     const GUID *iid;
     const WCHAR *class_name;
     void (*destroy)( struct simple_object *object );

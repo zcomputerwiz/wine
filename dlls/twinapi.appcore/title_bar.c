@@ -66,7 +66,7 @@ enum title_bar_message
 struct core_title_bar
 {
     ICoreApplicationViewTitleBar ICoreApplicationViewTitleBar_iface;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;
     boolean extend;             /* as set by the application */
 
     CRITICAL_SECTION cs;
@@ -111,6 +111,12 @@ static HRESULT WINAPI core_title_bar_QueryInterface( ICoreApplicationViewTitleBa
         ICoreApplicationViewTitleBar_AddRef( (*out = &impl->ICoreApplicationViewTitleBar_iface) );
         return S_OK;
     }
+    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+    {
+        *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
+        ICoreApplicationViewTitleBar_AddRef( iface );
+        return S_OK;
+    }
     FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
     *out = NULL;
     return E_NOINTERFACE;
@@ -118,13 +124,13 @@ static HRESULT WINAPI core_title_bar_QueryInterface( ICoreApplicationViewTitleBa
 
 static ULONG WINAPI core_title_bar_AddRef( ICoreApplicationViewTitleBar *iface )
 {
-    return InterlockedIncrement( &impl_from_ICoreApplicationViewTitleBar( iface )->ref );
+    return weak_reference_strong_add_ref( &impl_from_ICoreApplicationViewTitleBar( iface )->weak_reference_source );
 }
 
 static ULONG WINAPI core_title_bar_Release( ICoreApplicationViewTitleBar *iface )
 {
     struct core_title_bar *impl = impl_from_ICoreApplicationViewTitleBar( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_reference_source );
 
     if (!ref)
     {
@@ -490,10 +496,16 @@ static const ICoreApplicationViewTitleBarVtbl core_title_bar_vtbl =
 HRESULT core_title_bar_create( ICoreApplicationViewTitleBar **out )
 {
     struct core_title_bar *impl;
+    HRESULT hr;
 
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
     impl->ICoreApplicationViewTitleBar_iface.lpVtbl = &core_title_bar_vtbl;
-    impl->ref = 1;
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source,
+                                                (IUnknown *)&impl->ICoreApplicationViewTitleBar_iface )))
+    {
+        free( impl );
+        return hr;
+    }
     InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
     impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": core_title_bar.cs");
     list_init( &impl->metrics_handlers );
@@ -514,7 +526,7 @@ enum title_bar_color
 struct view_title_bar
 {
     IApplicationViewTitleBar IApplicationViewTitleBar_iface;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;
     CRITICAL_SECTION cs;
     IReference_Color *colors[TITLE_BAR_COLOR_COUNT];
 };
@@ -536,6 +548,12 @@ static HRESULT WINAPI view_title_bar_QueryInterface( IApplicationViewTitleBar *i
         IApplicationViewTitleBar_AddRef( (*out = &impl->IApplicationViewTitleBar_iface) );
         return S_OK;
     }
+    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+    {
+        *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
+        IApplicationViewTitleBar_AddRef( iface );
+        return S_OK;
+    }
     FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
     *out = NULL;
     return E_NOINTERFACE;
@@ -543,13 +561,13 @@ static HRESULT WINAPI view_title_bar_QueryInterface( IApplicationViewTitleBar *i
 
 static ULONG WINAPI view_title_bar_AddRef( IApplicationViewTitleBar *iface )
 {
-    return InterlockedIncrement( &impl_from_IApplicationViewTitleBar( iface )->ref );
+    return weak_reference_strong_add_ref( &impl_from_IApplicationViewTitleBar( iface )->weak_reference_source );
 }
 
 static ULONG WINAPI view_title_bar_Release( IApplicationViewTitleBar *iface )
 {
     struct view_title_bar *impl = impl_from_IApplicationViewTitleBar( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_reference_source );
     unsigned int i;
 
     if (!ref)
@@ -697,10 +715,16 @@ static const IApplicationViewTitleBarVtbl view_title_bar_vtbl =
 HRESULT view_title_bar_create( IApplicationViewTitleBar **out )
 {
     struct view_title_bar *impl;
+    HRESULT hr;
 
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
     impl->IApplicationViewTitleBar_iface.lpVtbl = &view_title_bar_vtbl;
-    impl->ref = 1;
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source,
+                                                (IUnknown *)&impl->IApplicationViewTitleBar_iface )))
+    {
+        free( impl );
+        return hr;
+    }
     InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
     impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": view_title_bar.cs");
     *out = &impl->IApplicationViewTitleBar_iface;

@@ -33,6 +33,7 @@
 #include "private.h"
 #include "objbase.h"
 #include "winnls.h"
+#include "wine/weakref.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(storage);
 
@@ -908,7 +909,7 @@ struct query_options
 {
     IQueryOptions IQueryOptions_iface;
     IQueryOptionsWithProviderFilter IQueryOptionsWithProviderFilter_iface;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;
 
     SRWLOCK lock;
     IVector_HSTRING *file_types;
@@ -948,6 +949,8 @@ static HRESULT WINAPI query_options_QueryInterface( IQueryOptions *iface, REFIID
         *out = &impl->IQueryOptions_iface;
     else if (IsEqualGUID( iid, &IID_IQueryOptionsWithProviderFilter ))
         *out = &impl->IQueryOptionsWithProviderFilter_iface;
+    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+        *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
     else
     {
         *out = NULL;
@@ -960,13 +963,13 @@ static HRESULT WINAPI query_options_QueryInterface( IQueryOptions *iface, REFIID
 
 static ULONG WINAPI query_options_AddRef( IQueryOptions *iface )
 {
-    return InterlockedIncrement( &impl_from_IQueryOptions( iface )->ref );
+    return weak_reference_strong_add_ref( &impl_from_IQueryOptions( iface )->weak_reference_source );
 }
 
 static ULONG WINAPI query_options_Release( IQueryOptions *iface )
 {
     struct query_options *impl = impl_from_IQueryOptions( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_reference_source );
 
     if (!ref)
     {
@@ -1229,7 +1232,11 @@ static HRESULT options_create( struct query_options **out )
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
     impl->IQueryOptions_iface.lpVtbl = &query_options_vtbl;
     impl->IQueryOptionsWithProviderFilter_iface.lpVtbl = &provider_filter_vtbl;
-    impl->ref = 1;
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source, (IUnknown *)&impl->IQueryOptions_iface )))
+    {
+        free( impl );
+        return hr;
+    }
     InitializeSRWLock( &impl->lock );
     impl->depth = FolderDepth_Shallow;
     impl->indexer = IndexerOption_DoNotUseIndexer;
@@ -1950,7 +1957,7 @@ struct query_result
     IStorageFileQueryResult IStorageFileQueryResult_iface;
     IStorageFolderQueryResult IStorageFolderQueryResult_iface;
     IStorageItemQueryResult IStorageItemQueryResult_iface;
-    LONG ref;
+    struct weak_reference_source weak_source;
 
     UINT32 kind;
     IStorageFolder *folder;
@@ -1969,8 +1976,9 @@ struct query_result
 struct watcher
 {
     LONG ref;                        /* the result's link and the thread */
-    SRWLOCK lock;                    /* result */
-    struct query_result *result;     /* NULL once the result stopped watching or is gone */
+    SRWLOCK lock;                    /* stopped */
+    IWeakReference *result;
+    BOOL stopped;
     HANDLE change;
     HANDLE stop;
 };
@@ -2010,6 +2018,8 @@ static HRESULT WINAPI result_base_QueryInterface( IStorageQueryResultBase *iface
         *out = &impl->IStorageFolderQueryResult_iface;
     else if (impl->kind == KIND_ITEMS && IsEqualGUID( iid, &IID_IStorageItemQueryResult ))
         *out = &impl->IStorageItemQueryResult_iface;
+    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+        *out = &impl->weak_source.IWeakReferenceSource_iface;
     else
     {
         *out = NULL;
@@ -2023,7 +2033,7 @@ static HRESULT WINAPI result_base_QueryInterface( IStorageQueryResultBase *iface
 static ULONG WINAPI result_base_AddRef( IStorageQueryResultBase *iface )
 {
     struct query_result *impl = impl_from_IStorageQueryResultBase( iface );
-    ULONG ref = InterlockedIncrement( &impl->ref );
+    ULONG ref = weak_reference_strong_add_ref( &impl->weak_source );
     TRACE( "iface %p, ref %lu.\n", iface, ref );
     return ref;
 }
@@ -2042,7 +2052,7 @@ static void watcher_stop( struct query_result *impl );
 static ULONG WINAPI result_base_Release( IStorageQueryResultBase *iface )
 {
     struct query_result *impl = impl_from_IStorageQueryResultBase( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_source );
 
     TRACE( "iface %p, ref %lu.\n", iface, ref );
 
@@ -2198,19 +2208,10 @@ static void handlers_raise( struct query_result *impl, struct handlers *list )
 static void watcher_release( struct watcher *watcher )
 {
     if (InterlockedDecrement( &watcher->ref )) return;
+    IWeakReference_Release( watcher->result );
     FindCloseChangeNotification( watcher->change );
     CloseHandle( watcher->stop );
     free( watcher );
-}
-
-/* a reference to a result whose count has not reached 0 */
-static BOOL result_try_addref( struct query_result *impl )
-{
-    LONG ref;
-
-    while ((ref = ReadNoFence( &impl->ref )))
-        if (InterlockedCompareExchange( &impl->ref, ref + 1, ref ) == ref) return TRUE;
-    return FALSE;
 }
 
 /* raises ContentsChanged once for changes coming within 100 ms of each other, until it is stopped */
@@ -2218,6 +2219,7 @@ static DWORD WINAPI watcher_thread( void *context )
 {
     struct watcher *watcher = context;
     HANDLE handles[2] = { watcher->stop, watcher->change };
+    IStorageQueryResultBase *base;
     struct query_result *result;
     BOOL changed = FALSE;
 
@@ -2234,13 +2236,16 @@ static DWORD WINAPI watcher_thread( void *context )
         else if (ret == WAIT_TIMEOUT)
         {
             changed = FALSE;
+            base = NULL;
             AcquireSRWLockExclusive( &watcher->lock );
-            if ((result = watcher->result) && !result_try_addref( result )) result = NULL;
+            if (!watcher->stopped)
+                IWeakReference_Resolve( watcher->result, &IID_IStorageQueryResultBase, (IInspectable **)&base );
             ReleaseSRWLockExclusive( &watcher->lock );
-            if (!result) break;
+            if (!base) break;
+            result = impl_from_IStorageQueryResultBase( base );
             TRACE( "folder %s changed.\n", debugstr_w( result->path ) );
             handlers_raise( result, &result->contents_changed );
-            IStorageQueryResultBase_Release( &result->IStorageQueryResultBase_iface );
+            IStorageQueryResultBase_Release( base );
         }
         else break;
     }
@@ -2265,7 +2270,6 @@ static void watcher_start( struct query_result *impl )
         free( watcher );
         return;
     }
-    watcher->result = impl;
     InitializeSRWLock( &watcher->lock );
     watcher->ref = 2;
     if (!(watcher->stop = CreateEventW( NULL, TRUE, FALSE, NULL )))
@@ -2274,8 +2278,10 @@ static void watcher_start( struct query_result *impl )
         free( watcher );
         return;
     }
+    IWeakReferenceSource_GetWeakReference( &impl->weak_source.IWeakReferenceSource_iface, &watcher->result );
     if (!(thread = CreateThread( NULL, 0, watcher_thread, watcher, 0, NULL )))
     {
+        IWeakReference_Release( watcher->result );
         FindCloseChangeNotification( watcher->change );
         CloseHandle( watcher->stop );
         free( watcher );
@@ -2294,7 +2300,7 @@ static void watcher_stop( struct query_result *impl )
     if (!watcher) return;
     impl->watcher = NULL;
     AcquireSRWLockExclusive( &watcher->lock );
-    watcher->result = NULL;
+    watcher->stopped = TRUE;
     ReleaseSRWLockExclusive( &watcher->lock );
     SetEvent( watcher->stop );
     watcher_release( watcher );
@@ -2648,8 +2654,14 @@ HRESULT query_result_create( IStorageFolder *folder, IQueryOptions *options, UIN
     impl->IStorageFileQueryResult_iface.lpVtbl = &file_result_vtbl;
     impl->IStorageFolderQueryResult_iface.lpVtbl = &folder_result_vtbl;
     impl->IStorageItemQueryResult_iface.lpVtbl = &item_result_vtbl;
-    impl->ref = 1;
     impl->kind = kind;
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_source, (IUnknown *)result_default( impl ) )))
+    {
+        WindowsDeleteString( path );
+        IQueryOptions_Release( &copy->IQueryOptions_iface );
+        free( impl );
+        return hr;
+    }
     InitializeSRWLock( &impl->lock );
     impl->options = copy;
     IStorageFolder_AddRef( (impl->folder = folder) );

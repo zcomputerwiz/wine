@@ -18,6 +18,7 @@
  */
 
 #include "private.h"
+#include "weakref.h"
 #include "initguid.h"
 #include "inputpaneinterop.h"
 
@@ -29,7 +30,7 @@ struct inputpane
 {
     IInputPane IInputPane_iface;
     IInputPane2 IInputPane2_iface;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;
 };
 
 static inline struct inputpane *impl_from_IInputPane( IInputPane *iface )
@@ -56,6 +57,10 @@ static HRESULT WINAPI inputpane_QueryInterface( IInputPane *iface, REFIID iid, v
     {
         *out = &impl->IInputPane2_iface;
     }
+    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+    {
+        *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
+    }
 
     if (!*out)
     {
@@ -70,7 +75,7 @@ static HRESULT WINAPI inputpane_QueryInterface( IInputPane *iface, REFIID iid, v
 static ULONG WINAPI inputpane_AddRef( IInputPane *iface )
 {
     struct inputpane *impl = impl_from_IInputPane( iface );
-    ULONG ref = InterlockedIncrement( &impl->ref );
+    ULONG ref = weak_reference_strong_add_ref( &impl->weak_reference_source );
     TRACE( "iface %p, ref %lu.\n", iface, ref );
     return ref;
 }
@@ -78,7 +83,7 @@ static ULONG WINAPI inputpane_AddRef( IInputPane *iface )
 static ULONG WINAPI inputpane_Release( IInputPane *iface )
 {
     struct inputpane *impl = impl_from_IInputPane( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_reference_source );
 
     TRACE( "iface %p, ref %lu.\n", iface, ref );
 
@@ -287,18 +292,20 @@ static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLev
 static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
 {
     struct inputpane *impl;
+    HRESULT hr;
 
     TRACE( "iface %p, instance %p.\n", iface, instance );
 
-    if (!(impl = calloc( 1, sizeof(*impl) )))
-    {
-        *instance = NULL;
-        return E_OUTOFMEMORY;
-    }
+    *instance = NULL;
+    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
 
     impl->IInputPane_iface.lpVtbl = &inputpane_vtbl;
     impl->IInputPane2_iface.lpVtbl = &inputpane2_vtbl;
-    impl->ref = 1;
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source, (IUnknown *)&impl->IInputPane_iface )))
+    {
+        free( impl );
+        return hr;
+    }
 
     *instance = (IInspectable *)&impl->IInputPane_iface;
     return S_OK;
@@ -325,8 +332,7 @@ static HRESULT WINAPI input_pane_interop_GetForWindow( IInputPaneInterop *iface,
 
     TRACE( "(window %p, riid %s, inputpane %p)\n", window, debugstr_guid( riid ), inputpane );
 
-    factory_ActivateInstance( &impl->IActivationFactory_iface, (IInspectable **)inputpane );
-    return S_OK;
+    return factory_ActivateInstance( &impl->IActivationFactory_iface, (IInspectable **)inputpane );
 }
 
 static const struct IInputPaneInteropVtbl input_pane_interop_vtbl =
@@ -352,8 +358,7 @@ static HRESULT WINAPI input_pane_statics_GetForCurrentView( IInputPaneStatics *i
 
     TRACE( "(inputpane %p)\n", inputpane );
 
-    factory_ActivateInstance( &impl->IActivationFactory_iface, (IInspectable **)inputpane );
-    return S_OK;
+    return factory_ActivateInstance( &impl->IActivationFactory_iface, (IInspectable **)inputpane );
 }
 
 static const struct IInputPaneStaticsVtbl input_pane_statics_vtbl =
@@ -379,8 +384,7 @@ static HRESULT WINAPI input_pane_statics2_GetForUIContext( IInputPaneStatics2 *i
 
     TRACE( "(context %p, inputpane %p)\n", context, inputpane );
 
-    factory_ActivateInstance( &impl->IActivationFactory_iface, (IInspectable **)inputpane );
-    return S_OK;
+    return factory_ActivateInstance( &impl->IActivationFactory_iface, (IInspectable **)inputpane );
 }
 
 static const struct IInputPaneStatics2Vtbl input_pane_statics2_vtbl =

@@ -33,11 +33,14 @@ import "windows.storage.idl";
 
 /* The interface identifiers and the order of the methods are those of the public Windows SDK. The thumbnail
  * methods give an IAsyncOperation<StorageItemThumbnail> through an IInspectable pointer here (this file does not
- * import the file properties); Properties is not implemented. */
+ * import the file properties), and so do Properties (fileprops.c) and Provider (provider.c). */
 namespace Windows.Storage {
     interface IStorageFolder2;
     interface IStorageItemProperties;
     interface IStorageFilePropertiesWithAvailability;
+    interface IStorageItemPropertiesWithProvider;
+    interface IStorageProvider;
+    interface IStorageProvider2;
 
     [
         contract(Windows.Foundation.UniversalApiContract, 1.0),
@@ -71,5 +74,34 @@ namespace Windows.Storage {
     interface IStorageFilePropertiesWithAvailability : IInspectable
     {
         [propget] HRESULT IsAvailable([out, retval] boolean *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        uuid(861bf39b-6368-4dee-b40e-74684a5ce714)
+    ]
+    interface IStorageItemPropertiesWithProvider : IInspectable
+    {
+        [propget] HRESULT Provider([out, retval] IInspectable **value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        uuid(e705eed4-d478-47d6-ba46-1a8ebe114a20)
+    ]
+    interface IStorageProvider : IInspectable
+    {
+        [propget] HRESULT Id([out, retval] HSTRING *value);
+        [propget] HRESULT DisplayName([out, retval] HSTRING *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 5.0),
+        uuid(010d1917-3404-414b-9fd7-cd44472eaa39)
+    ]
+    interface IStorageProvider2 : IInspectable
+    {
+        HRESULT IsPropertySupportedForPartialFileAsync([in] HSTRING name,
+                [out, retval] Windows.Foundation.IAsyncOperation<boolean> **operation);
     }
 }

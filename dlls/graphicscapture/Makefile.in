@@ -1,7 +1,6 @@
 MODULE  = graphicscapture.dll
 IMPORTS = combase user32 gdi32 d3d11
 DELAYIMPORTS = dwmapi
-PARENTSRC = ../coremessaging
 
 SOURCES = \
 	access.c \
@@ -11,5 +10,4 @@ SOURCES = \
 	main.c \
 	pool.c \
 	session.c \
-	source.c \
-	weakref.c
+	source.c

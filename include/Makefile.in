@@ -1180,6 +1180,7 @@ SOURCES = \
 	wine/list.h \
 	wine/lsass.idl \
 	wine/mfinternal.idl \
+	wine/mfprops.h \
 	wine/mmsystem16.h \
 	wine/mscvpdb.h \
 	wine/mssign.h \
@@ -1199,6 +1200,7 @@ SOURCES = \
 	wine/unixlib.h \
 	wine/vulkan.h \
 	wine/vulkan_driver.h \
+	wine/weakref.h \
 	wine/wex_accounts.h \
 	wine/wex_appx_record.h \
 	wine/wex_caller.h \
@@ -1217,6 +1219,7 @@ SOURCES = \
 	wine/wined3d.h \
 	wine/winedmo.h \
 	wine/winedxgi.idl \
+	wine/wex_media_frames.h \
 	wine/wex_pipe.h \
 	wine/wex_toast.h \
 	wine/wingdi16.h \

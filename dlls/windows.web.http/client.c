@@ -20,6 +20,7 @@
 
 #include "private.h"
 #include "async.h"
+#include "wine/weakref.h"
 
 struct http_client
 {
@@ -28,7 +29,7 @@ struct http_client
     IHttpClient3 IHttpClient3_iface;
     IClosable IClosable_iface;
     IStringable IStringable_iface;
-    LONG ref;
+    struct weak_reference_source weak_source;
     CRITICAL_SECTION cs;
     BOOL closed;
     IHttpFilter *filter;
@@ -398,7 +399,7 @@ static HRESULT start_client_op( struct http_client *c, IHttpRequestMessage *req,
     if (!(ctx = calloc( 1, sizeof(*ctx) ))) return E_OUTOFMEMORY;
     InitializeCriticalSectionEx( &ctx->cancel_cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
     ctx->client = c;
-    InterlockedIncrement( &c->ref );
+    IHttpClient_AddRef( &c->IHttpClient_iface );
     ctx->request = req;
     IHttpRequestMessage_AddRef( req );
     ctx->option = opt;
@@ -477,15 +478,17 @@ static HRESULT WINAPI client_QI( IHttpClient *iface, REFIID iid, void **out )
         *out = &c->IClosable_iface;
     else if (IsEqualGUID( iid, &IID_IStringable ))
         *out = &c->IStringable_iface;
+    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+        *out = &c->weak_source.IWeakReferenceSource_iface;
     else return E_NOINTERFACE;
-    IInspectable_AddRef( (IInspectable *)*out );
+    IHttpClient_AddRef( iface );
     return S_OK;
 }
-static ULONG WINAPI client_AddRef( IHttpClient *iface ) { return InterlockedIncrement( &client_from_iface( iface )->ref ); }
+static ULONG WINAPI client_AddRef( IHttpClient *iface ) { return weak_reference_strong_add_ref( &client_from_iface( iface )->weak_source ); }
 static ULONG WINAPI client_Release( IHttpClient *iface )
 {
     struct http_client *c = client_from_iface( iface );
-    ULONG ref = InterlockedDecrement( &c->ref );
+    ULONG ref = weak_reference_strong_release( &c->weak_source );
     if (!ref)
     {
         if (c->filter) IHttpFilter_Release( c->filter );
@@ -668,7 +671,13 @@ HRESULT http_client_create( IHttpFilter *filter, IHttpClient **out )
     c->IHttpClient3_iface.lpVtbl = &client3_vtbl;
     c->IClosable_iface.lpVtbl = &client_close_vtbl;
     c->IStringable_iface.lpVtbl = &client_str_vtbl;
-    c->ref = 1;
+    if (FAILED(hr = weak_reference_source_init( &c->weak_source, (IUnknown *)&c->IHttpClient_iface )))
+    {
+        IHttpFilter_Release( use_filter );
+        IHttpRequestHeaderCollection_Release( c->default_headers );
+        free( c );
+        return hr;
+    }
     c->filter = use_filter;
     InitializeCriticalSectionEx( &c->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
     *out = &c->IHttpClient_iface;

@@ -169,7 +169,7 @@ struct ble_device
     HSTRING id;
     UINT64 addr;
     HANDLE device;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;
 };
 
 static inline struct ble_device *impl_from_IBluetoothLEDevice( IBluetoothLEDevice *iface )
@@ -192,6 +192,13 @@ static HRESULT WINAPI ble_device_QueryInterface( IBluetoothLEDevice *iface, REFI
         return S_OK;
     }
 
+    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+    {
+        *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
+        IWeakReferenceSource_AddRef( *out );
+        return S_OK;
+    }
+
     *out = NULL;
     FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
     return E_NOINTERFACE;
@@ -201,13 +208,13 @@ static ULONG WINAPI ble_device_AddRef( IBluetoothLEDevice *iface )
 {
      struct ble_device *impl = impl_from_IBluetoothLEDevice( iface );
      TRACE( "(%p)\n", iface );
-     return InterlockedIncrement( &impl->ref );
+     return weak_reference_strong_add_ref( &impl->weak_reference_source );
 }
 
 static ULONG WINAPI ble_device_Release( IBluetoothLEDevice *iface )
 {
     struct ble_device *impl = impl_from_IBluetoothLEDevice( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_reference_source );
     TRACE( "(%p)\n", iface );
 
     if (!ref)
@@ -410,9 +417,15 @@ static HRESULT ble_device_create( IBluetoothLEDevice **device, const WCHAR *id, 
         free( impl );
         return HRESULT_FROM_WIN32( GetLastError() );
     }
-    impl->ref = 1;
     impl->addr = addr;
     impl->IBluetoothLEDevice_iface.lpVtbl = &ble_device_vtbl;
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source, (IUnknown *)&impl->IBluetoothLEDevice_iface )))
+    {
+        CloseHandle( impl->device );
+        WindowsDeleteString( impl->id );
+        free( impl );
+        return hr;
+    }
     *device = &impl->IBluetoothLEDevice_iface;
     return S_OK;
 }

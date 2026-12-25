@@ -119,6 +119,7 @@ struct wg_parser_stream
 
     uint64_t duration;
     gchar *tags[WG_PARSER_TAG_COUNT];
+    uint32_t picture_size;  /* of WG_PARSER_TAG_PICTURE, the only tag that is no string */
 };
 
 static struct wg_parser *get_parser(wg_parser_t parser)
@@ -293,6 +294,8 @@ static NTSTATUS wg_parser_stream_disable(void *args)
     }
     pthread_mutex_unlock(&parser->mutex);
     pthread_cond_signal(&stream->event_empty_cond);
+    /* nobody gets a buffer of it any more */
+    pthread_cond_signal(&stream->event_cond);
     return S_OK;
 }
 
@@ -456,7 +459,8 @@ static NTSTATUS wg_parser_stream_get_tag(void *args)
         return STATUS_INVALID_PARAMETER;
     if (!stream->tags[params->tag])
         return STATUS_NOT_FOUND;
-    if ((len = strlen(stream->tags[params->tag]) + 1) > *params->size)
+    len = params->tag == WG_PARSER_TAG_PICTURE ? stream->picture_size : strlen(stream->tags[params->tag]) + 1;
+    if (len > *params->size)
     {
         *params->size = len;
         return STATUS_BUFFER_TOO_SMALL;
@@ -1573,6 +1577,109 @@ static gboolean src_event_cb(GstPad *pad, GstObject *parent, GstEvent *event)
     return ret;
 }
 
+/* a picture larger than this is left out */
+#define MAX_PICTURE_SIZE (32 * 1024 * 1024)
+
+static void set_string_tag(struct wg_parser_stream *stream, enum wg_parser_tag tag,
+        const GstTagList *list, const char *name)
+{
+    guint i, count = gst_tag_list_get_tag_size(list, name);
+    const gchar *value;
+    GString *string;
+
+    if (stream->tags[tag] || !count)
+        return;
+    string = g_string_new(NULL);
+    for (i = 0; i < count; ++i)
+    {
+        if (!gst_tag_list_peek_string_index(list, name, i, &value) || !value || !*value)
+            continue;
+        if (string->len)
+            g_string_append_c(string, '\n');
+        g_string_append(string, value);
+    }
+    if (string->len)
+        stream->tags[tag] = g_string_free(string, FALSE);
+    else
+        g_string_free(string, TRUE);
+}
+
+static void set_uint_tag(struct wg_parser_stream *stream, enum wg_parser_tag tag,
+        const GstTagList *list, const char *name)
+{
+    guint value;
+
+    if (!stream->tags[tag] && gst_tag_list_get_uint(list, name, &value) && value)
+        stream->tags[tag] = g_strdup_printf("%u", value);
+}
+
+/* the picture of the file: its front cover, or else the first one */
+static void set_picture_tag(struct wg_parser_stream *stream, const GstTagList *list)
+{
+    guint i, count = gst_tag_list_get_tag_size(list, GST_TAG_IMAGE);
+    GstBuffer *found = NULL;
+    gsize size;
+
+    if (stream->tags[WG_PARSER_TAG_PICTURE])
+        return;
+    for (i = 0; i < count; ++i)
+    {
+        const GValue *value = gst_tag_list_get_value_index(list, GST_TAG_IMAGE, i);
+        const GstStructure *info;
+        GstSample *sample;
+        GstBuffer *buffer;
+        gint type;
+
+        if (!value || !GST_VALUE_HOLDS_SAMPLE(value) || !(sample = gst_value_get_sample(value))
+                || !(buffer = gst_sample_get_buffer(sample)))
+            continue;
+        if (!found)
+            found = buffer;
+        if ((info = gst_sample_get_info(sample))
+                && gst_structure_get_enum(info, "image-type", GST_TYPE_TAG_IMAGE_TYPE, &type)
+                && type == GST_TAG_IMAGE_TYPE_FRONT_COVER)
+        {
+            found = buffer;
+            break;
+        }
+    }
+    if (!found || !(size = gst_buffer_get_size(found)) || size > MAX_PICTURE_SIZE)
+        return;
+    if (!(stream->tags[WG_PARSER_TAG_PICTURE] = g_try_malloc(size)))
+        return;
+    stream->picture_size = gst_buffer_extract(found, 0, stream->tags[WG_PARSER_TAG_PICTURE], size);
+}
+
+static void query_file_tags(struct wg_parser_stream *stream, const GstTagList *list)
+{
+    GstDateTime *date_time;
+    GDate *date;
+
+    set_string_tag(stream, WG_PARSER_TAG_TITLE, list, GST_TAG_TITLE);
+    set_string_tag(stream, WG_PARSER_TAG_ARTIST, list, GST_TAG_ARTIST);
+    set_string_tag(stream, WG_PARSER_TAG_ALBUM, list, GST_TAG_ALBUM);
+    set_string_tag(stream, WG_PARSER_TAG_ALBUM_ARTIST, list, GST_TAG_ALBUM_ARTIST);
+    set_string_tag(stream, WG_PARSER_TAG_GENRE, list, GST_TAG_GENRE);
+    set_string_tag(stream, WG_PARSER_TAG_COMPOSER, list, GST_TAG_COMPOSER);
+    set_uint_tag(stream, WG_PARSER_TAG_TRACK, list, GST_TAG_TRACK_NUMBER);
+    set_uint_tag(stream, WG_PARSER_TAG_BITRATE, list, GST_TAG_NOMINAL_BITRATE);
+    set_uint_tag(stream, WG_PARSER_TAG_BITRATE, list, GST_TAG_BITRATE);
+    set_picture_tag(stream, list);
+
+    if (!stream->tags[WG_PARSER_TAG_YEAR] && gst_tag_list_get_date_time(list, GST_TAG_DATE_TIME, &date_time))
+    {
+        if (gst_date_time_has_year(date_time))
+            stream->tags[WG_PARSER_TAG_YEAR] = g_strdup_printf("%d", gst_date_time_get_year(date_time));
+        gst_date_time_unref(date_time);
+    }
+    if (!stream->tags[WG_PARSER_TAG_YEAR] && gst_tag_list_get_date(list, GST_TAG_DATE, &date))
+    {
+        if (g_date_valid(date))
+            stream->tags[WG_PARSER_TAG_YEAR] = g_strdup_printf("%u", g_date_get_year(date));
+        g_date_free(date);
+    }
+}
+
 static void query_tags(struct wg_parser_stream *stream)
 {
     GstPad *peer = gst_pad_get_peer(stream->my_sink);
@@ -1589,6 +1696,7 @@ static void query_tags(struct wg_parser_stream *stream)
         GstTagList *tag_list;
 
         gst_event_parse_tag(tag_event, &tag_list);
+        query_file_tags(stream, tag_list);
 
         if (!stream->tags[WG_PARSER_TAG_NAME])
         {
