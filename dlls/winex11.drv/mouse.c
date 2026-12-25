@@ -454,7 +454,7 @@ static BOOL grab_clipping_window( const RECT *clip )
     if (!is_current_process_focused()) return TRUE;
 
     if (!data) return FALSE;
-    if (!(clip_window = init_clip_window())) return TRUE;
+    if (!(clip_window = init_clip_window())) return FALSE;  /* forget a grab that went with the window */
 
     if (keyboard_grabbed)
     {
@@ -523,10 +523,11 @@ void ungrab_clipping_window(void)
     struct x11drv_thread_data *data = x11drv_init_thread_data();
     Window clip_window = init_clip_window();
 
-    if (!clip_window) return;
+    /* without a window the grab is gone too, but not what we know about it */
+    if (!clip_window && !clipping_cursor && !data->clipping_cursor) return;
 
     TRACE( "no longer clipping\n" );
-    XUnmapWindow( data->display, clip_window );
+    if (clip_window) XUnmapWindow( data->display, clip_window );
     if (clipping_cursor) XUngrabPointer( data->display, CurrentTime );
     clipping_cursor = FALSE;
     data->clipping_cursor = FALSE;
@@ -1420,6 +1421,7 @@ void X11DRV_DestroyCursorIcon( HCURSOR handle )
 void X11DRV_SetCursor( HWND hwnd, HCURSOR handle )
 {
     struct x11drv_win_data *data;
+    Window clip_window;
 
     if ((data = get_win_data( hwnd )))
     {
@@ -1427,7 +1429,7 @@ void X11DRV_SetCursor( HWND hwnd, HCURSOR handle )
         release_win_data( data );
     }
 
-    if (clipping_cursor) set_window_cursor( x11drv_thread_data()->clip_window, handle );
+    if (clipping_cursor && (clip_window = init_clip_window())) set_window_cursor( clip_window, handle );
 }
 
 /***********************************************************************

@@ -161,6 +161,7 @@ const char * const X11DRV_atom_names[NB_XATOMS - FIRST_XATOM] =
     "_XEMBED",
     "_XEMBED_INFO",
     "_WEX_RETAINED_DESKTOP",
+    "_WEX_CLIP_WINDOW",
     "XdndAware",
     "XdndEnter",
     "XdndPosition",
@@ -210,6 +211,15 @@ static inline BOOL ignore_error( Display *display, XErrorEvent *event )
          event->request_code == X_SendEvent) &&
         (event->error_code == BadMatch ||
          event->error_code == BadWindow)) return TRUE;
+
+    /* the clip window belongs to the manager of the desktop and goes with that process, at any time: also right after
+     * init_clip_window has looked at it */
+    if (event->error_code == BadWindow)
+    {
+        struct x11drv_thread_data *data = x11drv_thread_data();
+
+        if (data && data->display == display && data->clip_window && data->clip_window == event->resourceid) return TRUE;
+    }
 
     /* the clipboard display interacts with external windows, ignore all errors */
     if (display == clipboard_display) return TRUE;
