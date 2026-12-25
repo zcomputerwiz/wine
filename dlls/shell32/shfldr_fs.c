@@ -1330,6 +1330,7 @@ ISFHelper_fnDeleteItems (ISFHelper * iface, UINT cidl, LPCITEMIDLIST * apidl)
     WCHAR *wszPathsList;
     HRESULT ret;
     WCHAR *wszCurrentPath;
+    int err;
 
     TRACE ("(%p)(%u %p)\n", This, cidl, apidl);
     if (cidl==0) return S_OK;
@@ -1346,9 +1347,15 @@ ISFHelper_fnDeleteItems (ISFHelper * iface, UINT cidl, LPCITEMIDLIST * apidl)
     op.wFunc = FO_DELETE;
     op.pFrom = wszPathsList;
     op.fFlags = FOF_ALLOWUNDO;
-    if (SHFileOperationW(&op))
+    if ((err = file_operation_on_items(&op)))
     {
         WARN("SHFileOperation failed\n");
+        if (err == ERROR_INVALID_NAME && op.fAnyOperationsAborted)
+        {
+            /* nothing was touched; below, a name that cannot be opened would look like a file that is gone */
+            free(wszPathsList);
+            return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+        }
         ret = E_FAIL;
     }
     else
@@ -1851,7 +1858,7 @@ ISFDropTarget_Drop (IDropTarget * iface, IDataObject * pDataObject,
         op.pTo = target;
         /* a copy into the folder the items are in makes "Copy of" them */
         op.fFlags = FOF_ALLOWUNDO | (op.wFunc == FO_COPY && !(This->drop_effects_mask & DROPEFFECT_MOVE) ? FOF_RENAMEONCOLLISION : 0);
-        if (SHFileOperationW(&op) || op.fAnyOperationsAborted) *pdwEffect = DROPEFFECT_NONE;
+        if (file_operation_on_items(&op) || op.fAnyOperationsAborted) *pdwEffect = DROPEFFECT_NONE;
         free(target);
     }
     free(paths);

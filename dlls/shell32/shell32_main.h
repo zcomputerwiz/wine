@@ -131,6 +131,8 @@ void undo_end(void);
 enum undo_kind undo_top(void);
 void undo_menu_text(WCHAR *text, UINT size);
 BOOL undo_run(HWND hwnd);
+
+int file_operation_on_items(SHFILEOPSTRUCTW *op);
 BOOL restore_trashed_file(const WCHAR *path);
 struct open_with_menu;
 HRESULT open_with_choose(HWND parent, const WCHAR *file);
