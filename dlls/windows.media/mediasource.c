@@ -866,7 +866,8 @@ static void open_source( struct media_source *impl, struct task *task )
     {
         /* something that does not end has none */
         has_duration = SUCCEEDED(IMFPresentationDescriptor_GetUINT64( desc, &MF_PD_DURATION, &duration ));
-        /* the item has its tracks before anybody sees that the source is open */
+        /* The item has its tracks before anybody sees that the source is open. It keeps them, also when this opening is cancelled now and
+         * a binder gives something else for the next one. An item that comes later gets them from TASK_TRACKS or when it is made. */
         if (SUCCEEDED(media_source_get_item( &impl->IMediaSource2_iface, &item )) && item) playback_item_set_tracks( item, desc );
     }
 
@@ -875,7 +876,7 @@ static void open_source( struct media_source *impl, struct task *task )
     {
         impl->opening = 0;
         impl->open_hr = hr;
-        if (SUCCEEDED(hr) && item && (tracks = calloc( 1, sizeof(*tracks) )))
+        if (SUCCEEDED(hr) && (tracks = calloc( 1, sizeof(*tracks) )))
         {
             tracks->kind = TASK_TRACKS;
             queue_task( impl, tracks );
@@ -919,6 +920,7 @@ static void open_source( struct media_source *impl, struct task *task )
 
 static void run_task( struct media_source *impl, struct task *task )
 {
+    IMFPresentationDescriptor *desc;
     IMediaPlaybackItem *item;
 
     TRACE( "impl %p, kind %d, state %d to %d, opening %I64u, action %p, hr %#lx.\n", impl, task->kind, task->old_state, task->new_state,
@@ -932,6 +934,12 @@ static void run_task( struct media_source *impl, struct task *task )
     case TASK_TRACKS:
         if (SUCCEEDED(media_source_get_item( &impl->IMediaSource2_iface, &item )) && item)
         {
+            /* it may have come while the source opened */
+            if (SUCCEEDED(media_source_get_descriptor( &impl->IMediaSource2_iface, &desc )))
+            {
+                playback_item_set_tracks( item, desc );
+                IMFPresentationDescriptor_Release( desc );
+            }
             playback_item_raise_tracks( item );
             IMediaPlaybackItem_Release( item );
         }

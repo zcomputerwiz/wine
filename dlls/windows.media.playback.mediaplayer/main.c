@@ -651,7 +651,7 @@ static HRESULT set_source( struct media_player *impl, IUnknown *object, IMediaPl
             impl->position.Duration = 0;
         }
         impl->duration.Duration = 0;
-    impl->video_width = impl->video_height = 0;
+        impl->video_width = impl->video_height = 0;
         impl->ended = FALSE;
         impl->start_cancelled = FALSE;
         queue_change( impl, EVENT_SOURCE_CHANGED, 0, NULL, FALSE );
