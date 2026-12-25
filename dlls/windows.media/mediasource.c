@@ -1502,15 +1502,19 @@ static HRESULT WINAPI service_GetService( IMFGetService *iface, REFGUID service,
     EnterCriticalSection( &impl->cs );
     /* It waits for the opening itself, not for the handlers that are told about it, nor for the program's action, which can be cancelled.
      * A handler of the source's events cannot wait for the opening, which comes after it. */
-    if (!impl->closed && impl->state != MediaSourceState_Opened && impl->runner != GetCurrentThreadId() &&
-        (impl->opening || SUCCEEDED(hr = start_opening( impl ))))
+    while (!impl->closed && impl->state != MediaSourceState_Opened && impl->runner != GetCurrentThreadId())
     {
+        if (!impl->opening && FAILED(hr = start_opening( impl ))) break;
         opening = impl->opening;
         impl->waiters++;
         while (impl->opening == opening) SleepConditionVariableCS( &impl->opening_cv, &impl->cs, INFINITE );
         impl->waiters--;
-        /* it may have been reset since, but not opened again by somebody else in a way that matters */
-        if (impl->state == MediaSourceState_Failed) hr = impl->open_hr;
+        /* if the program has reset it since, it is opened once more */
+        if (impl->state == MediaSourceState_Failed)
+        {
+            hr = impl->open_hr;
+            break;
+        }
     }
     if (impl->closed) hr = MF_E_SHUTDOWN;
     if (SUCCEEDED(hr))

@@ -491,7 +491,7 @@ void media_binding_cancel( struct media_binding *impl )
 HRESULT media_binding_run( struct media_binding *impl, struct media_content *content )
 {
     struct media_binder *binder = CONTAINING_RECORD( impl->binder, struct media_binder, IMediaBinder_iface );
-    BOOL canceled, empty;
+    BOOL canceled;
 
     handler_list_raise( &binder->handlers, EVENT_BINDING, impl->binder, &impl->IMediaBindingEventArgs_iface );
 
@@ -506,8 +506,9 @@ HRESULT media_binding_run( struct media_binding *impl, struct media_content *con
         handler_list_raise( &impl->handlers, EVENT_CANCELED, &impl->IMediaBindingEventArgs_iface, NULL );
         return E_ABORT;
     }
-    empty = !content->uri && !content->stream && !content->reference && !content->file;
-    return empty ? MF_E_UNSUPPORTED_SCHEME : S_OK;
+    if (content->uri || content->stream || content->reference || content->file) return S_OK;
+    media_content_clear( content ); /* perhaps a type of nothing */
+    return MF_E_UNSUPPORTED_SCHEME;
 }
 
 static inline struct media_binder *impl_from_IMediaBinder( IMediaBinder *iface )
