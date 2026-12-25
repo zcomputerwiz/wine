@@ -13,5 +13,4 @@ SOURCES = \
 	mediasource.c \
 	playbackitem.c \
 	tracks.c \
-	transcoder.c \
-	weakref.c
+	transcoder.c

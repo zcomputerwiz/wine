@@ -18,7 +18,7 @@
  */
 
 #include "private.h"
-#include "weakref.h"
+#include "wine/weakref.h"
 
 #include "mferror.h"
 
