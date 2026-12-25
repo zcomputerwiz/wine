@@ -2443,7 +2443,12 @@ static int load_key_option( struct key *key, const char *buffer, struct file_loa
         file_read_error( "Malformed security descriptor", info );
         return 0;
     }
-    if (!strncmp( buffer, "#link", 5 )) key->flags |= KEY_SYMLINK;
+    if (!strncmp( buffer, "#link", 5 ))
+    {
+        /* B360: init_registry has removed the links among the machine's key sets: none comes back */
+        if (load_volatile && key_in_keyset_tree( key )) return 0;
+        key->flags |= KEY_SYMLINK;
+    }
     /* ignore unknown options */
     return 1;
 }
@@ -3362,6 +3367,7 @@ struct volatile_hive
     char              *text;
 };
 static struct list volatile_hives = LIST_INIT( volatile_hives );
+static struct timeout_user *volatile_hives_timer;  /* runs while a hive waits */
 
 /* What is left out on purpose. The machine: what session 0's own drivers and services make anew at each start (the keys
  * that each server has for itself, and two of drivers), and win32u's display cache (screens, modes, adapters), which the
@@ -3541,6 +3547,34 @@ static void load_volatile_hive( struct key *hive, char *text, size_t size )
     clear_error();
 }
 
+/* the text can hold credentials that were saved for the logon session only: it is overwritten */
+static void free_volatile_text( char *text, size_t size )
+{
+    volatile char *p = text;
+
+    if (text) while (size--) *p++ = 0;
+    free( text );
+}
+
+static void free_volatile_hive( struct volatile_hive *hive )
+{
+    list_remove( &hive->entry );
+    free_volatile_text( hive->text, hive->size );
+    free( hive );
+}
+
+/* a session that ended without coming back: its keys go, as at a logoff on Windows */
+static void check_volatile_hives( void *arg )
+{
+    struct volatile_hive *hive, *next;
+
+    volatile_hives_timer = NULL;
+    LIST_FOR_EACH_ENTRY_SAFE( hive, next, &volatile_hives, struct volatile_hive, entry )
+        if (!session0_process_runs( hive->pid, hive->start )) free_volatile_hive( hive );
+    if (!list_empty( &volatile_hives ))
+        volatile_hives_timer = add_timeout_user( 10 * -TICKS_PER_SEC, check_volatile_hives, NULL );
+}
+
 /* a user's hive has been loaded for its server: the volatile keys that this server's session had */
 static void load_volatile_user_keys( struct save_branch_info *info )
 {
@@ -3554,13 +3588,10 @@ static void load_volatile_user_keys( struct save_branch_info *info )
         !session0_agent_process( info->agent, &uid, &pid, &start )) return;
     LIST_FOR_EACH_ENTRY_SAFE( hive, next, &volatile_hives, struct volatile_hive, entry )
     {
-        if (strcmp( hive->name, name )) continue;
-        if (hive->uid == uid && hive->pid == pid && hive->start == start)
-            load_volatile_hive( info->key, hive->text, hive->size );
-        else if (session0_process_runs( hive->pid, hive->start )) continue;  /* another server's, which may still come */
-        list_remove( &hive->entry );
-        free( hive->text );
-        free( hive );
+        /* another server of this user may still come, or it has ended: check_volatile_hives */
+        if (strcmp( hive->name, name ) || hive->uid != uid || hive->pid != pid || hive->start != start) continue;
+        load_volatile_hive( info->key, hive->text, hive->size );
+        free_volatile_hive( hive );
     }
 }
 
@@ -3597,7 +3628,7 @@ static void load_volatile_keys(void)
     p = text + strlen( header );
     if (strncmp( p, boot, strlen( boot ) ) || p[strlen( boot )] != '\n')
     {
-        free( text );  /* a /run that outlived the boot: these keys did not */
+        free_volatile_text( text, used );  /* a /run that outlived the boot: these keys did not */
         return;
     }
     for (p += strlen( boot ) + 1; strcmp( p, "end\n" ); )
@@ -3629,12 +3660,14 @@ static void load_volatile_keys(void)
         }
         p += size + 1;
     }
-    free( text );
+    free_volatile_text( text, used );
+    check_volatile_hives( NULL );
     return;
 
 failed:
     fprintf( stderr, "session0: %s cannot be used: volatile keys are lost\n", path );
-    free( text );
+    free_volatile_text( text, used );
+    check_volatile_hives( NULL );
 }
 
 /* save a registry branch to a file handle */
