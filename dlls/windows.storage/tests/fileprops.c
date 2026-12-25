@@ -61,6 +61,25 @@ struct item_properties_vtbl
 };
 struct item_properties { const struct item_properties_vtbl *lpVtbl; };
 
+/* the same for a file's provider */
+static const GUID IID_item_with_provider = { 0x861bf39b, 0x6368, 0x4dee, { 0xb4, 0x0e, 0x74, 0x68, 0x4a, 0x5c, 0xe7, 0x14 } };
+static const GUID IID_storage_provider = { 0xe705eed4, 0xd478, 0x47d6, { 0xba, 0x46, 0x1a, 0x8e, 0xbe, 0x11, 0x4a, 0x20 } };
+static const GUID IID_storage_provider2 = { 0x010d1917, 0x3404, 0x414b, { 0x9f, 0xd7, 0xcd, 0x44, 0x47, 0x2e, 0xaa, 0x39 } };
+
+struct provider_object;
+struct provider_object_vtbl
+{
+    HRESULT (WINAPI *QueryInterface)( struct provider_object *iface, REFIID iid, void **out );
+    ULONG (WINAPI *AddRef)( struct provider_object *iface );
+    ULONG (WINAPI *Release)( struct provider_object *iface );
+    HRESULT (WINAPI *GetIids)( struct provider_object *iface, ULONG *count, IID **iids );
+    HRESULT (WINAPI *GetRuntimeClassName)( struct provider_object *iface, HSTRING *name );
+    HRESULT (WINAPI *GetTrustLevel)( struct provider_object *iface, TrustLevel *level );
+    HRESULT (WINAPI *first)( struct provider_object *iface, void *arg1, void *arg2 );
+    HRESULT (WINAPI *second)( struct provider_object *iface, HSTRING *value );
+};
+struct provider_object { const struct provider_object_vtbl *lpVtbl; };
+
 static WCHAR directory[MAX_PATH];
 
 static HSTRING hstring( const WCHAR *text )
@@ -551,6 +570,66 @@ static void test_long_tags( IStorageFileStatics *statics, unsigned int length )
     winetest_pop_context();
 }
 
+static void test_provider( IStorageFile *file )
+{
+    HRESULT (WINAPI *get_first)( struct provider_object *iface, void *value );
+    HRESULT (WINAPI *is_supported)( struct provider_object *iface, HSTRING name, IAsyncOperation_boolean **operation );
+    struct provider_object *item, *provider = NULL, *again = NULL, *provider2;
+    IAsyncOperation_boolean *operation = NULL;
+    HSTRING string;
+    IUnknown *agile;
+    HRESULT hr;
+
+    hr = IStorageFile_QueryInterface( file, &IID_item_with_provider, (void **)&item );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    get_first = (void *)item->lpVtbl->first;
+    hr = get_first( item, &provider );
+    ok( hr == S_OK && provider, "got hr %#lx, %p.\n", hr, provider );
+    hr = get_first( item, &again );
+    ok( hr == S_OK && again == provider, "got hr %#lx, %p, %p.\n", hr, again, provider );
+    if (again) again->lpVtbl->Release( again );
+    item->lpVtbl->Release( item );
+    if (!provider) return;
+
+    hr = provider->lpVtbl->QueryInterface( provider, &IID_storage_provider, (void **)&item );
+    ok( hr == S_OK && item == provider, "got hr %#lx, %p, %p.\n", hr, item, provider );
+    if (SUCCEEDED(hr)) item->lpVtbl->Release( item );
+    hr = provider->lpVtbl->QueryInterface( provider, &IID_IAgileObject, (void **)&agile );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (SUCCEEDED(hr)) IUnknown_Release( agile );
+    string = NULL;
+    hr = provider->lpVtbl->GetRuntimeClassName( provider, &string );
+    check_string_( __LINE__, "GetRuntimeClassName", hr, string, L"Windows.Storage.StorageProvider" );
+    get_first = (void *)provider->lpVtbl->first;
+    string = NULL;
+    hr = get_first( provider, &string );
+    check_string_( __LINE__, "Id", hr, string, L"computer" );
+    string = NULL;
+    hr = provider->lpVtbl->second( provider, &string );
+    ok( hr == S_OK && WindowsGetStringLen( string ), "got hr %#lx, %s.\n", hr, debugstr_hstring( string ) ); /* This PC, translated */
+    WindowsDeleteString( string );
+
+    hr = provider->lpVtbl->QueryInterface( provider, &IID_storage_provider2, (void **)&provider2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        string = hstring( L"System.Title" );
+        is_supported = (void *)provider2->lpVtbl->first;
+        hr = is_supported( provider2, string, &operation );
+        ok( hr == S_OK && operation, "got hr %#lx.\n", hr );
+        if (operation)
+        {
+            hr = wait_for( operation );
+            ok( hr == HRESULT_FROM_WIN32( ERROR_NOT_FOUND ), "got hr %#lx.\n", hr );
+            IAsyncOperation_boolean_Release( operation );
+        }
+        WindowsDeleteString( string );
+        provider2->lpVtbl->Release( provider2 );
+    }
+    provider->lpVtbl->Release( provider );
+}
+
 static void test_file( IStorageFileStatics *statics, const WCHAR *name, const struct expected *expect, ThumbnailType thumbnail )
 {
     IStorageItemContentProperties *content;
@@ -566,6 +645,7 @@ static void test_file( IStorageFileStatics *statics, const WCHAR *name, const st
             IStorageItemContentProperties_Release( content );
         }
         test_thumbnail( file, thumbnail );
+        test_provider( file );
         IStorageFile_Release( file );
     }
     winetest_pop_context();
