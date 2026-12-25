@@ -59,8 +59,8 @@ static void load_high_contrast_frames(void)
 
     if (tried || user_api->pNonClientFrameDraw != USER_NonClientFrameDraw) return;
     if (!NtUserSystemParametersInfo( SPI_GETHIGHCONTRAST, sizeof(info), &info, 0 ) || !(info.dwFlags & HCF_HIGHCONTRASTON)) return;
-    tried = TRUE;
     LoadLibraryW( L"uxtheme.dll" );
+    tried = TRUE;  /* after it: another thread that draws its first frame now waits for the loader as well */
 }
 
 static NTSTATUS WINAPI User32DrawNonClientFrame( void *args, ULONG size )
