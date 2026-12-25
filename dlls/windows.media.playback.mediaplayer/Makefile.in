@@ -7,6 +7,7 @@ SOURCES = \
 	engine.c \
 	event_args.c \
 	handlers.c \
+	list_args.c \
 	main.c \
 	managers.c \
 	playbacklist.c \
