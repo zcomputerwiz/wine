@@ -155,7 +155,10 @@ static int open_prefix_file( const char *dir, const char *name, struct stat *st 
 /* Open the executable of a package, PATH on drive C:. On an installed machine the C:\Program Files of a user's prefix is
  * a link into the machine root, which the walk above refuses. A package of the MACHINE's catalog, whose root is the fixed
  * store there (wex_record_machine_root), is therefore looked up in the machine root itself, without a link on the way
- * and wherever the user's own link leads. A user's package, and any package without a machine root: from the prefix. */
+ * and wherever the user's own link leads. A user's package, and any package without a machine root: from the prefix.
+ * The machine's catalog itself is read through the user's drive C:, on purpose, as kernelbase, wexappx and the app-service
+ * broker read it (one view). That is no boundary: who redirects it gains nothing over the user's own catalog, which comes
+ * first anyway, and the files have to be in the real store. To be looked at again when packages run in containers. */
 static int open_package_file( int machine, const char *path, struct stat *st )
 {
     char dir[PATH_MAX];
