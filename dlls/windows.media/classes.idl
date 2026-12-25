@@ -29,6 +29,7 @@ namespace Windows.Media.ClosedCaptioning {
     runtimeclass ClosedCaptionProperties;
 }
 namespace Windows.Media.Core {
+    runtimeclass MediaBinder;
     runtimeclass MediaSource;
 }
 namespace Windows.Media.MediaProperties {

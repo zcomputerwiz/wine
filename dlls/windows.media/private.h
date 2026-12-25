@@ -55,6 +55,7 @@ extern IActivationFactory *audio_properties_factory;
 extern IActivationFactory *video_properties_factory;
 extern IActivationFactory *container_properties_factory;
 extern IActivationFactory *property_set_factory;
+extern IActivationFactory *media_binder_factory;
 extern IActivationFactory *media_source_factory;
 extern IActivationFactory *playback_item_factory;
 
@@ -69,6 +70,29 @@ extern HRESULT handler_list_add( struct handler_list *list, UINT32 event, void *
 extern HRESULT handler_list_remove( struct handler_list *list, UINT32 event, EventRegistrationToken token );
 extern void handler_list_raise( struct handler_list *list, UINT32 event, void *sender, void *args );
 extern void handler_list_clear( struct handler_list *list );
+
+/* mediabinder.c: what a source is made from, one of them; a file has a reference, too */
+struct media_content
+{
+    IUriRuntimeClass *uri;
+    IRandomAccessStream *stream;
+    IRandomAccessStreamReference *reference;
+    IStorageItem *file;
+    HSTRING type; /* of the stream or the reference */
+};
+
+extern void media_content_clear( struct media_content *content );
+extern void media_content_copy( struct media_content *to, const struct media_content *from );
+extern HRESULT media_content_set_file( struct media_content *content, IStorageFile *file );
+
+struct media_binding;
+extern HRESULT media_binding_create( IMediaBinder *binder, struct media_binding **out );
+extern void media_binding_addref( struct media_binding *binding );
+extern void media_binding_release( struct media_binding *binding );
+extern void media_binding_cancel( struct media_binding *binding );
+extern HRESULT media_binding_run( struct media_binding *binding, struct media_content *content );
+/* A binder has one source and knows it weakly: MF_E_INVALIDREQUEST if it has one. */
+extern HRESULT media_binder_set_source( IMediaBinder *binder, IWeakReference *source );
 
 /* mediasource.c */
 extern HRESULT time_span_reference_create( INT64 value, IReference_TimeSpan **out );

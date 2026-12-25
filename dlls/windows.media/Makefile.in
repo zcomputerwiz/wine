@@ -8,6 +8,7 @@ SOURCES = \
 	displayprops.c \
 	handlers.c \
 	main.c \
+	mediabinder.c \
 	mediaprops.c \
 	mediasource.c \
 	playbackitem.c \

@@ -37,19 +37,20 @@ enum source_event
 
 enum task_kind
 {
-    TASK_OPEN,           /* do it: action */
+    TASK_OPEN,           /* do it: opening */
     TASK_OPEN_COMPLETED, /* tell the handlers: hr */
     TASK_STATE_CHANGED,  /* tell the handlers: old_state, new_state */
     TASK_DONE,           /* the action is complete: action, hr */
 };
 
-/* What is told and done one after the other, never on the thread of the program's call. A task owns its reference to the action. */
+/* What is told and done one after the other, never on the thread of the program's call. TASK_DONE owns its reference to the action. */
 struct task
 {
     struct list entry;
     enum task_kind kind;
     MediaSourceState old_state, new_state;
     HRESULT hr;
+    UINT64 opening;
     struct open_action *action;
 };
 
@@ -65,19 +66,20 @@ struct media_source
     IMFGetService IMFGetService_iface;
     struct weak_reference_source weak_reference_source;
 
-    /* what it was made from, never changed: one of them */
-    IUriRuntimeClass *uri;
-    IRandomAccessStream *stream;
-    IRandomAccessStreamReference *reference;
-    IStorageItem *file;                /* besides the reference, if it is a file */
-    HSTRING content_type;              /* of the stream or the reference */
+    IMediaBinder *binder;              /* or NULL; never changed */
 
     struct handler_list handlers;
 
     CRITICAL_SECTION cs;
     MediaSourceState state;
     BOOL closed;
-    struct open_action *action;        /* while it opens */
+    struct media_content content;      /* what it was made from, or what the binder gave when it was opened last */
+    UINT64 opening, last_opening;      /* a number of its own for each time it opens, 0 when it does not */
+    HRESULT open_hr;                   /* of the last one that came to its end */
+    CONDITION_VARIABLE opening_cv;
+    UINT32 waiters;                    /* players that wait for the end of the opening */
+    struct media_binding *binding;     /* the program is asked for the content */
+    struct open_action *action;        /* of the program, if it is what opens it, or wants to know about it */
     IMFMediaSource *media;             /* the one that was made to look at it, for the first who wants to play it */
     BOOL has_duration;
     INT64 duration;
@@ -96,8 +98,9 @@ struct open_action
     LONG ref;
     UINT32 id;
 
+    struct task *done;                 /* for the end, so that it cannot fail then */
+
     CRITICAL_SECTION cs;
-    CONDITION_VARIABLE changed;
     struct media_source *source;       /* a reference as long as it is not done */
     AsyncStatus status;
     HRESULT hr;
@@ -151,6 +154,7 @@ static ULONG WINAPI action_Release( IAsyncAction *iface )
     if (!ref)
     {
         if (impl->handler) IAsyncActionCompletedHandler_Release( impl->handler );
+        free( impl->done );
         impl->cs.DebugInfo->Spare[0] = 0;
         DeleteCriticalSection( &impl->cs );
         free( impl );
@@ -322,13 +326,17 @@ static struct open_action *action_create( struct media_source *source )
     struct open_action *impl;
 
     if (!(impl = calloc( 1, sizeof(*impl) ))) return NULL;
+    if (source && !(impl->done = calloc( 1, sizeof(*impl->done) )))
+    {
+        free( impl );
+        return NULL;
+    }
     impl->IAsyncAction_iface.lpVtbl = &action_vtbl;
     impl->IAsyncInfo_iface.lpVtbl = &info_vtbl;
     impl->ref = 1;
     impl->id = InterlockedIncrement( &last_id );
     impl->status = source ? Started : Completed;
     if ((impl->source = source)) IMediaSource2_AddRef( &source->IMediaSource2_iface );
-    InitializeConditionVariable( &impl->changed );
     InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
     impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)( __FILE__ ": open_action.cs" );
     return impl;
@@ -351,24 +359,12 @@ static void action_complete( struct open_action *impl, AsyncStatus status, HRESU
         impl->source = NULL;
     }
     LeaveCriticalSection( &impl->cs );
-    WakeAllConditionVariable( &impl->changed );
     if (handler)
     {
         IAsyncActionCompletedHandler_Invoke( handler, &impl->IAsyncAction_iface, status );
         IAsyncActionCompletedHandler_Release( handler );
     }
     if (source) IMediaSource2_Release( &source->IMediaSource2_iface );
-}
-
-static HRESULT action_wait( struct open_action *impl )
-{
-    HRESULT hr;
-
-    EnterCriticalSection( &impl->cs );
-    while (impl->status == Started) SleepConditionVariableCS( &impl->changed, &impl->cs, INFINITE );
-    hr = impl->status == Canceled ? E_ABORT : impl->hr;
-    LeaveCriticalSection( &impl->cs );
-    return hr;
 }
 
 struct source_error
@@ -683,7 +679,7 @@ static HRESULT create_from_stream( IMFSourceResolver *resolver, IRandomAccessStr
 }
 
 /* a new media source, which belongs to the caller; takes its time */
-static HRESULT create_media( struct media_source *impl, IMFMediaSource **out )
+static HRESULT create_media( const struct media_content *content, IMFMediaSource **out )
 {
     static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
     IRandomAccessStream *stream;
@@ -697,17 +693,17 @@ static HRESULT create_media( struct media_source *impl, IMFMediaSource **out )
     if (!InitOnceExecuteOnce( &once, start_media_foundation, &hr, NULL )) return hr;
     if (FAILED(hr = MFCreateSourceResolver( &resolver ))) return hr;
 
-    if (impl->uri) hr = IUriRuntimeClass_get_AbsoluteUri( impl->uri, &name );
-    else if (impl->file) hr = IStorageItem_get_Path( impl->file, &name );
+    if (content->uri) hr = IUriRuntimeClass_get_AbsoluteUri( content->uri, &name );
+    else if (content->file) hr = IStorageItem_get_Path( content->file, &name );
     if (SUCCEEDED(hr))
     {
         if (!WindowsIsStringEmpty( name ))
             hr = IMFSourceResolver_CreateObjectFromURL( resolver, WindowsGetStringRawBuffer( name, NULL ), MF_RESOLUTION_MEDIASOURCE |
                                                         MF_RESOLUTION_CONTENT_DOES_NOT_HAVE_TO_MATCH_EXTENSION_OR_MIME_TYPE, NULL, &type, &object );
-        else if (impl->stream) hr = create_from_stream( resolver, impl->stream, impl->content_type, &object );
-        else if (impl->reference && SUCCEEDED(hr = open_reference( impl->reference, &stream )))
+        else if (content->stream) hr = create_from_stream( resolver, content->stream, content->type, &object );
+        else if (content->reference && SUCCEEDED(hr = open_reference( content->reference, &stream )))
         {
-            hr = create_from_stream( resolver, stream, impl->content_type, &object );
+            hr = create_from_stream( resolver, stream, content->type, &object );
             IRandomAccessStream_Release( stream );
         }
     }
@@ -719,7 +715,7 @@ static HRESULT create_media( struct media_source *impl, IMFMediaSource **out )
     if (object) IUnknown_Release( object );
     /* what our parser says of a file that is no media */
     if (hr == MF_E_UNEXPECTED) hr = MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
-    TRACE( "impl %p, media %p, hr %#lx.\n", impl, *out, hr );
+    TRACE( "content %p, media %p, hr %#lx.\n", content, *out, hr );
     return hr;
 }
 
@@ -797,73 +793,125 @@ static void set_state( struct media_source *impl, MediaSourceState state )
     impl->state = state;
 }
 
+/* what the source is made from; a binder is asked for it */
+static HRESULT get_content( struct media_source *impl, UINT64 opening, struct media_content *content )
+{
+    struct media_binding *binding;
+    struct media_content old;
+    BOOL current;
+    HRESULT hr;
+
+    if (!impl->binder)
+    {
+        EnterCriticalSection( &impl->cs );
+        media_content_copy( content, &impl->content );
+        LeaveCriticalSection( &impl->cs );
+        return S_OK;
+    }
+
+    memset( content, 0, sizeof(*content) );
+    if (FAILED(hr = media_binding_create( impl->binder, &binding ))) return hr;
+    EnterCriticalSection( &impl->cs );
+    if ((current = impl->opening == opening))
+    {
+        impl->binding = binding;
+        media_binding_addref( binding );
+    }
+    LeaveCriticalSection( &impl->cs );
+    if (current)
+    {
+        hr = media_binding_run( binding, content );
+
+        memset( &old, 0, sizeof(old) );
+        EnterCriticalSection( &impl->cs );
+        impl->binding = NULL;
+        if (impl->opening == opening && SUCCEEDED(hr))
+        {
+            old = impl->content;
+            media_content_copy( &impl->content, content );
+        }
+        LeaveCriticalSection( &impl->cs );
+        media_content_clear( &old );
+        media_binding_release( binding );
+    }
+    media_binding_release( binding );
+    return current ? hr : E_ABORT;
+}
+
 static void open_source( struct media_source *impl, struct task *task )
 {
-    struct open_action *action = NULL;
     IMFPresentationDescriptor *desc;
+    struct task *completed, *done;
+    struct media_content content;
     IMFMediaSource *media = NULL;
     BOOL current, has_duration;
-    struct task *completed;
     UINT64 duration = 0;
     HRESULT hr;
 
     EnterCriticalSection( &impl->cs );
-    current = impl->action == task->action;
+    current = impl->opening == task->opening;
     LeaveCriticalSection( &impl->cs );
+    if (!current) return; /* it was cancelled */
 
-    if (current)
+    if (SUCCEEDED(hr = get_content( impl, task->opening, &content )))
     {
-        hr = create_media( impl, &media );
-        has_duration = FALSE;
-        if (SUCCEEDED(hr) && SUCCEEDED(hr = IMFMediaSource_CreatePresentationDescriptor( media, &desc )))
-        {
-            /* something that does not end has none */
-            has_duration = SUCCEEDED(IMFPresentationDescriptor_GetUINT64( desc, &MF_PD_DURATION, &duration ));
-            IMFPresentationDescriptor_Release( desc );
-        }
-
-        EnterCriticalSection( &impl->cs );
-        if ((current = impl->action == task->action))
-        {
-            action = impl->action;
-            impl->action = NULL;
-            if ((completed = calloc( 1, sizeof(*completed) )))
-            {
-                completed->kind = TASK_OPEN_COMPLETED;
-                completed->hr = hr;
-                queue_task( impl, completed ); /* there is a thread, this one */
-            }
-            if (SUCCEEDED(hr))
-            {
-                impl->media = media;
-                impl->has_duration = has_duration;
-                impl->duration = duration;
-                media = NULL;
-            }
-            set_state( impl, SUCCEEDED(hr) ? MediaSourceState_Opened : MediaSourceState_Failed );
-            task->kind = TASK_DONE;
-            task->hr = hr;
-            queue_task( impl, task );
-        }
-        LeaveCriticalSection( &impl->cs );
-        free_media( media );
+        hr = create_media( &content, &media );
+        media_content_clear( &content );
     }
-    if (action) IAsyncAction_Release( &action->IAsyncAction_iface );
-    if (current) return;
-    /* it was cancelled, and is complete */
-    IAsyncAction_Release( &task->action->IAsyncAction_iface );
-    free( task );
+    has_duration = FALSE;
+    if (SUCCEEDED(hr) && SUCCEEDED(hr = IMFMediaSource_CreatePresentationDescriptor( media, &desc )))
+    {
+        /* something that does not end has none */
+        has_duration = SUCCEEDED(IMFPresentationDescriptor_GetUINT64( desc, &MF_PD_DURATION, &duration ));
+        IMFPresentationDescriptor_Release( desc );
+    }
+
+    EnterCriticalSection( &impl->cs );
+    if (impl->opening == task->opening)
+    {
+        impl->opening = 0;
+        impl->open_hr = hr;
+        if ((completed = calloc( 1, sizeof(*completed) )))
+        {
+            completed->kind = TASK_OPEN_COMPLETED;
+            completed->hr = hr;
+            queue_task( impl, completed ); /* there is a thread, this one */
+        }
+        if (SUCCEEDED(hr))
+        {
+            impl->media = media;
+            impl->has_duration = has_duration;
+            impl->duration = duration;
+            media = NULL;
+        }
+        set_state( impl, SUCCEEDED(hr) ? MediaSourceState_Opened : MediaSourceState_Failed );
+        if (impl->action)
+        {
+            done = impl->action->done;
+            impl->action->done = NULL;
+            done->kind = TASK_DONE;
+            done->hr = hr;
+            done->action = impl->action;
+            impl->action = NULL;
+            queue_task( impl, done );
+        }
+    }
+    LeaveCriticalSection( &impl->cs );
+    WakeAllConditionVariable( &impl->opening_cv );
+    free_media( media );
 }
+
 
 static void run_task( struct media_source *impl, struct task *task )
 {
-    TRACE( "impl %p, kind %d, state %d to %d, action %p, hr %#lx.\n", impl, task->kind, task->old_state, task->new_state, task->action, task->hr );
+    TRACE( "impl %p, kind %d, state %d to %d, opening %I64u, action %p, hr %#lx.\n", impl, task->kind, task->old_state, task->new_state,
+           task->opening, task->action, task->hr );
 
     switch (task->kind)
     {
     case TASK_OPEN:
         open_source( impl, task );
-        return;
+        break;
     case TASK_OPEN_COMPLETED:
         raise_open_completed( impl, task->hr );
         break;
@@ -878,46 +926,50 @@ static void run_task( struct media_source *impl, struct task *task )
     free( task );
 }
 
+/* in the critical section, of a source that is neither open nor opening nor closed */
+static HRESULT start_opening( struct media_source *impl )
+{
+    MediaSourceState old_state = impl->state;
+    struct task *task;
+
+    if (!(task = calloc( 1, sizeof(*task) ))) return E_OUTOFMEMORY;
+    set_state( impl, MediaSourceState_Opening );
+    task->kind = TASK_OPEN;
+    task->opening = ++impl->last_opening;
+    if (!queue_task( impl, task ))
+    {
+        free( task );
+        set_state( impl, old_state );
+        return E_OUTOFMEMORY;
+    }
+    impl->opening = task->opening;
+    return S_OK;
+}
+
 /* the action that opens it: a new one, the one that is under way, or one that is complete because it is open */
 static HRESULT source_open( struct media_source *impl, struct open_action **out )
 {
-    MediaSourceState old_state;
     struct open_action *action = NULL;
-    struct task *task;
     HRESULT hr = S_OK;
 
     *out = NULL;
-    if (!(task = calloc( 1, sizeof(*task) ))) return E_OUTOFMEMORY;
-
     EnterCriticalSection( &impl->cs );
     if (impl->closed) hr = MF_E_SHUTDOWN;
-    else if ((action = impl->action)) IAsyncAction_AddRef( &action->IAsyncAction_iface );
-    else if (!(action = action_create( impl->state == MediaSourceState_Opened ? NULL : impl ))) hr = E_OUTOFMEMORY;
-    else if (impl->state != MediaSourceState_Opened)
+    else if (impl->action)
     {
-        old_state = impl->state;
-        set_state( impl, MediaSourceState_Opening );
-        task->kind = TASK_OPEN;
-        task->action = action;
-        if (queue_task( impl, task ))
-        {
-            task = NULL;
-            impl->action = action;
-            /* for the task, for us, and for the caller */
-            IAsyncAction_AddRef( &action->IAsyncAction_iface );
-            IAsyncAction_AddRef( &action->IAsyncAction_iface );
-        }
-        else
-        {
-            set_state( impl, old_state );
-            hr = E_OUTOFMEMORY;
-        }
+        action = impl->action;
+        IAsyncAction_AddRef( &action->IAsyncAction_iface );
+    }
+    else if (!(action = action_create( impl->state == MediaSourceState_Opened ? NULL : impl ))) hr = E_OUTOFMEMORY;
+    else if (impl->state != MediaSourceState_Opened && (impl->opening || SUCCEEDED(hr = start_opening( impl ))))
+    {
+        impl->action = action;
+        IAsyncAction_AddRef( &action->IAsyncAction_iface );
     }
     LeaveCriticalSection( &impl->cs );
-    free( task );
 
     if (SUCCEEDED(hr)) *out = action;
-    else if (hr == E_OUTOFMEMORY && action)
+    else if (action)
     {
         action_complete( action, Error, hr );
         IAsyncAction_Release( &action->IAsyncAction_iface );
@@ -925,7 +977,19 @@ static HRESULT source_open( struct media_source *impl, struct open_action **out 
     return hr;
 }
 
-/* The action is complete when this returns, unless it was already; its handler is called here. */
+/* in the critical section */
+static void cancel_opening( struct media_source *impl )
+{
+    if (!impl->opening) return;
+    impl->opening = 0;
+    impl->open_hr = E_ABORT;
+    if (impl->binding) media_binding_cancel( impl->binding );
+    set_state( impl, MediaSourceState_Initial );
+    WakeAllConditionVariable( &impl->opening_cv );
+}
+
+
+/* The action is complete when this returns, unless it was already; its handler is called here. The source goes on opening if a player waits for it. */
 static void source_cancel( struct media_source *impl, struct open_action *action )
 {
     BOOL current;
@@ -934,13 +998,14 @@ static void source_cancel( struct media_source *impl, struct open_action *action
     if ((current = impl->action == action))
     {
         impl->action = NULL;
-        set_state( impl, MediaSourceState_Initial );
+        if (!impl->waiters) cancel_opening( impl );
     }
     LeaveCriticalSection( &impl->cs );
     if (!current) return;
     action_complete( action, Canceled, S_OK );
     IAsyncAction_Release( &action->IAsyncAction_iface );
 }
+
 
 HRESULT time_span_reference_create( INT64 value, IReference_TimeSpan **out )
 {
@@ -1023,13 +1088,10 @@ static ULONG WINAPI source2_Release( IMediaSource2 *iface )
     {
         /* what opens it and the thread of its tasks have references, so nothing is under way */
         free_media( impl->media );
-        if (impl->uri) IUriRuntimeClass_Release( impl->uri );
-        if (impl->stream) IRandomAccessStream_Release( impl->stream );
-        if (impl->reference) IRandomAccessStreamReference_Release( impl->reference );
-        if (impl->file) IStorageItem_Release( impl->file );
+        media_content_clear( &impl->content );
+        if (impl->binder) IMediaBinder_Release( impl->binder );
         if (impl->properties) IInspectable_Release( impl->properties );
         if (impl->item) IWeakReference_Release( impl->item );
-        WindowsDeleteString( impl->content_type );
         handler_list_clear( &impl->handlers );
         impl->cs.DebugInfo->Spare[0] = 0;
         DeleteCriticalSection( &impl->cs );
@@ -1190,6 +1252,7 @@ static HRESULT WINAPI source3_get_State( IMediaSource3 *iface, MediaSourceState 
 static HRESULT WINAPI source3_Reset( IMediaSource3 *iface )
 {
     struct media_source *impl = impl_from_IMediaSource3( iface );
+    struct media_content content = {0};
     IMFMediaSource *media = NULL;
     HRESULT hr = S_OK;
 
@@ -1197,14 +1260,20 @@ static HRESULT WINAPI source3_Reset( IMediaSource3 *iface )
 
     EnterCriticalSection( &impl->cs );
     if (impl->closed) hr = MF_E_SHUTDOWN;
-    else if (!impl->action) /* one that opens goes on with that */
+    else if (!impl->opening) /* one that opens goes on with that */
     {
         media = impl->media;
         impl->media = NULL;
         impl->has_duration = FALSE;
+        if (impl->binder) /* it is asked again */
+        {
+            content = impl->content;
+            memset( &impl->content, 0, sizeof(impl->content) );
+        }
         set_state( impl, MediaSourceState_Initial );
     }
     LeaveCriticalSection( &impl->cs );
+    media_content_clear( &content );
     free_media( media );
     return hr;
 }
@@ -1254,7 +1323,10 @@ static HRESULT WINAPI source4_get_Uri( IMediaSource4 *iface, IUriRuntimeClass **
     struct media_source *impl = impl_from_IMediaSource4( iface );
 
     TRACE( "iface %p, value %p.\n", iface, value );
-    if ((*value = impl->uri)) IUriRuntimeClass_AddRef( *value );
+
+    EnterCriticalSection( &impl->cs );
+    if ((*value = impl->content.uri)) IUriRuntimeClass_AddRef( *value );
+    LeaveCriticalSection( &impl->cs );
     return S_OK;
 }
 
@@ -1335,11 +1407,9 @@ static HRESULT WINAPI closable_Close( IClosable *iface )
     EnterCriticalSection( &impl->cs );
     if (!impl->closed)
     {
-        if ((action = impl->action))
-        {
-            impl->action = NULL;
-            set_state( impl, MediaSourceState_Initial );
-        }
+        action = impl->action;
+        impl->action = NULL;
+        cancel_opening( impl );
         media = impl->media;
         impl->media = NULL;
         set_state( impl, MediaSourceState_Closed );
@@ -1419,10 +1489,10 @@ static ULONG WINAPI service_Release( IMFGetService *iface )
 static HRESULT WINAPI service_GetService( IMFGetService *iface, REFGUID service, REFIID iid, void **out )
 {
     struct media_source *impl = impl_from_IMFGetService( iface );
+    struct media_content content;
     IMFMediaSource *media = NULL;
-    struct open_action *action;
-    BOOL closed, wait;
-    HRESULT hr;
+    HRESULT hr = S_OK;
+    UINT64 opening;
 
     TRACE( "iface %p, service %s, iid %s, out %p.\n", iface, debugstr_guid( service ), debugstr_guid( iid ), out );
 
@@ -1430,26 +1500,31 @@ static HRESULT WINAPI service_GetService( IMFGetService *iface, REFGUID service,
     if (!IsEqualGUID( service, &MF_MEDIASOURCE_SERVICE )) return MF_E_UNSUPPORTED_SERVICE;
 
     EnterCriticalSection( &impl->cs );
-    /* a handler of its events cannot wait for the opening, which comes after it */
-    wait = impl->state != MediaSourceState_Opened && impl->runner != GetCurrentThreadId();
-    LeaveCriticalSection( &impl->cs );
-    if (wait)
+    /* It waits for the opening itself, not for the handlers that are told about it, nor for the program's action, which can be cancelled.
+     * A handler of the source's events cannot wait for the opening, which comes after it. */
+    if (!impl->closed && impl->state != MediaSourceState_Opened && impl->runner != GetCurrentThreadId() &&
+        (impl->opening || SUCCEEDED(hr = start_opening( impl ))))
     {
-        if (FAILED(hr = source_open( impl, &action ))) return hr;
-        hr = action_wait( action );
-        IAsyncAction_Release( &action->IAsyncAction_iface );
-        if (FAILED(hr)) return hr;
+        opening = impl->opening;
+        impl->waiters++;
+        while (impl->opening == opening) SleepConditionVariableCS( &impl->opening_cv, &impl->cs, INFINITE );
+        impl->waiters--;
+        /* it may have been reset since, but not opened again by somebody else in a way that matters */
+        if (impl->state == MediaSourceState_Failed) hr = impl->open_hr;
     }
-
-    EnterCriticalSection( &impl->cs );
-    if (!(closed = impl->closed))
+    if (impl->closed) hr = MF_E_SHUTDOWN;
+    if (SUCCEEDED(hr))
     {
         media = impl->media;
         impl->media = NULL;
+        media_content_copy( &content, &impl->content );
     }
     LeaveCriticalSection( &impl->cs );
-    if (closed) return MF_E_SHUTDOWN;
-    if (!media && FAILED(hr = create_media( impl, &media ))) return hr;
+    if (FAILED(hr)) return hr;
+
+    if (!media) hr = create_media( &content, &media );
+    media_content_clear( &content );
+    if (FAILED(hr)) return hr;
     if (FAILED(hr = IMFMediaSource_QueryInterface( media, iid, out ))) free_media( media );
     else IMFMediaSource_Release( media );
     return hr;
@@ -1526,6 +1601,7 @@ static HRESULT source_create( struct media_source **out )
     impl->IAgileObject_iface.lpVtbl = &agile_vtbl;
     impl->IMFGetService_iface.lpVtbl = &service_vtbl;
     list_init( &impl->tasks );
+    InitializeConditionVariable( &impl->opening_cv );
     InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
     impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)( __FILE__ ": media_source.cs" );
     *out = impl;
@@ -1668,9 +1744,9 @@ static HRESULT WINAPI statics_CreateFromStreamReference( IMediaSourceStatics *if
     *value = NULL;
     if (!stream) return E_INVALIDARG;
     if (FAILED(hr = source_create( &impl ))) return hr;
-    impl->reference = stream;
-    IRandomAccessStreamReference_AddRef( impl->reference );
-    if (FAILED(hr = WindowsDuplicateString( content_type, &impl->content_type )))
+    impl->content.reference = stream;
+    IRandomAccessStreamReference_AddRef( stream );
+    if (FAILED(hr = WindowsDuplicateString( content_type, &impl->content.type )))
     {
         IMediaSource2_Release( &impl->IMediaSource2_iface );
         return hr;
@@ -1681,7 +1757,6 @@ static HRESULT WINAPI statics_CreateFromStreamReference( IMediaSourceStatics *if
 
 static HRESULT WINAPI statics_CreateFromStorageFile( IMediaSourceStatics *iface, IStorageFile *file, IMediaSource2 **value )
 {
-    IRandomAccessStreamReference *reference = NULL;
     struct media_source *impl;
     HRESULT hr;
 
@@ -1690,11 +1765,8 @@ static HRESULT WINAPI statics_CreateFromStorageFile( IMediaSourceStatics *iface,
     *value = NULL;
     if (!file) return E_INVALIDARG;
     if (FAILED(hr = source_create( &impl ))) return hr;
-    /* the path is enough; the reference is for a file that has none */
-    if (SUCCEEDED(IStorageFile_QueryInterface( file, &IID_IRandomAccessStreamReference, (void **)&reference ))) impl->reference = reference;
-    if (FAILED(hr = IStorageFile_QueryInterface( file, &IID_IStorageItem, (void **)&impl->file )))
+    if (FAILED(hr = media_content_set_file( &impl->content, file )))
     {
-        impl->file = NULL;
         IMediaSource2_Release( &impl->IMediaSource2_iface );
         return hr;
     }
@@ -1712,9 +1784,9 @@ static HRESULT WINAPI statics_CreateFromStream( IMediaSourceStatics *iface, IRan
     *value = NULL;
     if (!stream) return E_INVALIDARG;
     if (FAILED(hr = source_create( &impl ))) return hr;
-    impl->stream = stream;
-    IRandomAccessStream_AddRef( impl->stream );
-    if (FAILED(hr = WindowsDuplicateString( content_type, &impl->content_type )))
+    impl->content.stream = stream;
+    IRandomAccessStream_AddRef( stream );
+    if (FAILED(hr = WindowsDuplicateString( content_type, &impl->content.type )))
     {
         IMediaSource2_Release( &impl->IMediaSource2_iface );
         return hr;
@@ -1733,8 +1805,8 @@ static HRESULT WINAPI statics_CreateFromUri( IMediaSourceStatics *iface, IUriRun
     *value = NULL;
     if (!uri) return E_INVALIDARG;
     if (FAILED(hr = source_create( &impl ))) return hr;
-    impl->uri = uri;
-    IUriRuntimeClass_AddRef( impl->uri );
+    impl->content.uri = uri;
+    IUriRuntimeClass_AddRef( uri );
     *value = &impl->IMediaSource2_iface;
     return S_OK;
 }
@@ -1761,9 +1833,25 @@ static const struct IMediaSourceStaticsVtbl statics_vtbl =
 
 DEFINE_IINSPECTABLE( statics2, IMediaSourceStatics2, struct source_statics, IActivationFactory_iface )
 
-static HRESULT WINAPI statics2_CreateFromMediaBinder( IMediaSourceStatics2 *iface, IInspectable *binder, IMediaSource2 **value )
+static HRESULT WINAPI statics2_CreateFromMediaBinder( IMediaSourceStatics2 *iface, IMediaBinder *binder, IMediaSource2 **value )
 {
-    return not_implemented( "MediaBinder", binder, value );
+    struct media_source *impl;
+    HRESULT hr;
+
+    TRACE( "iface %p, binder %p, value %p.\n", iface, binder, value );
+
+    *value = NULL;
+    if (!binder) return E_INVALIDARG;
+    if (FAILED(hr = source_create( &impl ))) return hr;
+    if (FAILED(hr = media_binder_set_source( binder, impl->weak_reference_source.weak_reference )))
+    {
+        IMediaSource2_Release( &impl->IMediaSource2_iface );
+        return hr;
+    }
+    impl->binder = binder;
+    IMediaBinder_AddRef( binder );
+    *value = &impl->IMediaSource2_iface;
+    return S_OK;
 }
 
 static const struct IMediaSourceStatics2Vtbl statics2_vtbl =

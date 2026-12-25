@@ -53,6 +53,8 @@ HRESULT WINAPI DllGetActivationFactory(HSTRING classid, IActivationFactory **fac
     if (!wcscmp( buffer, RuntimeClass_Windows_Media_MediaProperties_MediaPropertySet ))
         IActivationFactory_QueryInterface( property_set_factory, &IID_IActivationFactory, (void **)factory );
 
+    if (!wcscmp( buffer, RuntimeClass_Windows_Media_Core_MediaBinder ))
+        IActivationFactory_QueryInterface( media_binder_factory, &IID_IActivationFactory, (void **)factory );
     if (!wcscmp( buffer, RuntimeClass_Windows_Media_Core_MediaSource ))
         IActivationFactory_QueryInterface( media_source_factory, &IID_IActivationFactory, (void **)factory );
     if (!wcscmp( buffer, RuntimeClass_Windows_Media_Playback_MediaPlaybackItem ))

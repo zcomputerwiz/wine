@@ -46,6 +46,7 @@ static const GUID media_source_service = {0xf09992f7, 0x9fba, 0x4c4a, {0xa3, 0x7
 static WCHAR wav_path[MAX_PATH], text_path[MAX_PATH], missing_path[MAX_PATH];
 static IMediaSourceStatics *source_statics;
 static IMediaPlaybackItemFactory *item_factory;
+static IRandomAccessStream *memory_stream; /* with our file in it */
 
 #define check_interface( obj, iid, supported ) check_interface_( __LINE__, obj, iid, supported )
 static void check_interface_( unsigned int line, void *obj, const IID *iid, BOOL supported )
@@ -425,6 +426,8 @@ static void test_ids(void)
     {
         {&IID_ITypedEventHandler_MediaSource_MediaSourceOpenOperationCompletedEventArgs, L"{425D53E3-FBA6-5EA3-B713-DB4D70787436}"},
         {&IID_ITypedEventHandler_MediaSource_MediaSourceStateChangedEventArgs, L"{2274D3A6-1BA0-5230-BB86-DE90058B6403}"},
+        {&IID_ITypedEventHandler_MediaBinder_MediaBindingEventArgs, L"{5B133719-EE98-59B2-B432-1C9A5A56AB05}"},
+        {&IID_ITypedEventHandler_MediaBindingEventArgs_IInspectable, L"{3F3B10E2-B2E9-55C6-ABB3-4A258072EBB9}"},
         {&IID_ITypedEventHandler_MediaPlaybackItem_IVectorChangedEventArgs, L"{2DD51918-4525-5BE5-A6C1-409BC72863A6}"},
         {&IID_ITypedEventHandler_ISingleSelectMediaTrackList_IInspectable, L"{21EB6E39-728A-56A9-8DCE-062BA4C81BF5}"},
         {&IID_IVectorView_AudioTrack, L"{E71FFA4A-14A7-5068-891C-6E717AF8BF8D}"},
@@ -827,8 +830,8 @@ static void test_stream(void)
     check_opens( source );
     IMediaSource2_Release( source );
     IRandomAccessStreamReference_Release( reference );
-    IRandomAccessStream_Release( stream );
     IInspectable_Release( inspectable );
+    memory_stream = stream;
 }
 
 static void test_storage_file(void)
@@ -933,6 +936,377 @@ done:
     IMFGetService_Release( service );
     IMediaSource2_Release( source );
     check_log( "0>1 open c00d36c4 1>3 " );
+}
+
+/* What the program does when it is asked for the content. */
+enum binding_mode
+{
+    BIND_NOTHING,
+    BIND_URI,
+    BIND_NULL_AND_REFERENCE,
+    BIND_LATER, /* with a deferral, by complete_binding() */
+};
+
+static enum binding_mode binding_mode;
+static const WCHAR *binding_path;
+static IMediaBindingEventArgs *binding_args;
+static IDeferral *binding_deferral;
+static HANDLE binding_event;
+
+struct binding_handler
+{
+    ITypedEventHandler_MediaBinder_MediaBindingEventArgs binding_iface;
+    ITypedEventHandler_MediaBindingEventArgs_IInspectable canceled_iface;
+    LONG ref;
+};
+
+static HRESULT WINAPI canceled_QueryInterface( ITypedEventHandler_MediaBindingEventArgs_IInspectable *iface, REFIID iid, void **out )
+{
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
+        IsEqualGUID( iid, &IID_ITypedEventHandler_MediaBindingEventArgs_IInspectable ))
+    {
+        *out = iface;
+        IUnknown_AddRef( (IUnknown *)iface );
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI canceled_AddRef( ITypedEventHandler_MediaBindingEventArgs_IInspectable *iface )
+{
+    return InterlockedIncrement( &CONTAINING_RECORD( iface, struct binding_handler, canceled_iface )->ref );
+}
+
+static ULONG WINAPI canceled_Release( ITypedEventHandler_MediaBindingEventArgs_IInspectable *iface )
+{
+    return InterlockedDecrement( &CONTAINING_RECORD( iface, struct binding_handler, canceled_iface )->ref );
+}
+
+static HRESULT WINAPI canceled_Invoke( ITypedEventHandler_MediaBindingEventArgs_IInspectable *iface, IMediaBindingEventArgs *sender, IInspectable *args )
+{
+    ok( sender == binding_args, "got %p.\n", sender );
+    add_event( "canceled " );
+    return S_OK;
+}
+
+static const ITypedEventHandler_MediaBindingEventArgs_IInspectableVtbl canceled_vtbl =
+{
+    canceled_QueryInterface, canceled_AddRef, canceled_Release, canceled_Invoke,
+};
+
+static HRESULT WINAPI binding_QueryInterface( ITypedEventHandler_MediaBinder_MediaBindingEventArgs *iface, REFIID iid, void **out )
+{
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
+        IsEqualGUID( iid, &IID_ITypedEventHandler_MediaBinder_MediaBindingEventArgs ))
+    {
+        *out = iface;
+        IUnknown_AddRef( (IUnknown *)iface );
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI binding_AddRef( ITypedEventHandler_MediaBinder_MediaBindingEventArgs *iface )
+{
+    return InterlockedIncrement( &CONTAINING_RECORD( iface, struct binding_handler, binding_iface )->ref );
+}
+
+static ULONG WINAPI binding_Release( ITypedEventHandler_MediaBinder_MediaBindingEventArgs *iface )
+{
+    return InterlockedDecrement( &CONTAINING_RECORD( iface, struct binding_handler, binding_iface )->ref );
+}
+
+static struct binding_handler binding_handler;
+
+static HRESULT WINAPI binding_Invoke( ITypedEventHandler_MediaBinder_MediaBindingEventArgs *iface, IMediaBinder *sender, IMediaBindingEventArgs *args )
+{
+    IRandomAccessStreamReferenceStatics *references;
+    IRandomAccessStreamReference *reference;
+    EventRegistrationToken token;
+    IUriRuntimeClass *uri;
+    IMediaBinder *binder;
+    HRESULT hr;
+
+    add_event( "bind " );
+    ok( GetCurrentThreadId() != main_thread, "got the main thread.\n" );
+    hr = IMediaBindingEventArgs_get_MediaBinder( args, &binder );
+    ok( hr == S_OK && binder == sender, "got hr %#lx, %p.\n", hr, binder );
+    IMediaBinder_Release( binder );
+    uri = create_uri( binding_path );
+
+    switch (binding_mode)
+    {
+    case BIND_NOTHING:
+        break;
+    case BIND_URI:
+        hr = IMediaBindingEventArgs_SetUri( args, uri );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        break;
+    case BIND_NULL_AND_REFERENCE:
+        hr = IMediaBindingEventArgs_SetUri( args, NULL );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = IMediaBindingEventArgs_SetStream( args, NULL, NULL );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = get_factory( L"Windows.Storage.Streams.RandomAccessStreamReference", &IID_IRandomAccessStreamReferenceStatics, (void **)&references );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = IRandomAccessStreamReferenceStatics_CreateFromStream( references, memory_stream, &reference );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = IMediaBindingEventArgs_SetStreamReference( args, reference, NULL );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        IRandomAccessStreamReference_Release( reference );
+        IRandomAccessStreamReferenceStatics_Release( references );
+        break;
+    case BIND_LATER:
+        hr = IMediaBindingEventArgs_add_Canceled( args, &binding_handler.canceled_iface, &token );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = IMediaBindingEventArgs_GetDeferral( args, &binding_deferral );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        binding_args = args;
+        IMediaBindingEventArgs_AddRef( args );
+        SetEvent( binding_event );
+        break;
+    }
+    IUriRuntimeClass_Release( uri );
+    return S_OK;
+}
+
+static const ITypedEventHandler_MediaBinder_MediaBindingEventArgsVtbl binding_vtbl =
+{
+    binding_QueryInterface, binding_AddRef, binding_Release, binding_Invoke,
+};
+
+static struct binding_handler binding_handler = {{&binding_vtbl}, {&canceled_vtbl}, 1};
+
+static void complete_binding(void)
+{
+    IUriRuntimeClass *uri = create_uri( binding_path );
+    HRESULT hr;
+
+    hr = IMediaBindingEventArgs_SetUri( binding_args, uri );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IUriRuntimeClass_Release( uri );
+    hr = IDeferral_Complete( binding_deferral );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IDeferral_Release( binding_deferral );
+    IMediaBindingEventArgs_Release( binding_args );
+}
+
+static IMediaBinder *create_binder( BOOL handled )
+{
+    EventRegistrationToken token;
+    IInspectable *inspectable;
+    IMediaBinder *binder;
+    HSTRING str;
+    HRESULT hr;
+
+    WindowsCreateString( L"Windows.Media.Core.MediaBinder", 30, &str );
+    hr = RoActivateInstance( str, &inspectable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsDeleteString( str );
+    hr = IInspectable_QueryInterface( inspectable, &IID_IMediaBinder, (void **)&binder );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IInspectable_Release( inspectable );
+    if (handled)
+    {
+        hr = IMediaBinder_add_Binding( binder, &binding_handler.binding_iface, &token );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+    }
+    return binder;
+}
+
+/* with our handlers; the binder is released */
+static IMediaSource2 *create_bound_source( IMediaBinder *binder, enum binding_mode mode, const WCHAR *path )
+{
+    EventRegistrationToken token;
+    IMediaSourceStatics2 *statics2;
+    IMediaSource2 *source;
+    IMediaSource3 *source3;
+    HRESULT hr;
+
+    binding_mode = mode;
+    binding_path = path;
+    hr = IMediaSourceStatics_QueryInterface( source_statics, &IID_IMediaSourceStatics2, (void **)&statics2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaSourceStatics2_CreateFromMediaBinder( statics2, binder, &source );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IMediaSourceStatics2_Release( statics2 );
+    IMediaBinder_Release( binder );
+    IMediaSource2_add_OpenOperationCompleted( source, &handler.open_iface, &token );
+    IMediaSource2_QueryInterface( source, &IID_IMediaSource3, (void **)&source3 );
+    IMediaSource3_add_StateChanged( source3, &handler.state_iface, &token );
+    IMediaSource3_Release( source3 );
+    return source;
+}
+
+static DWORD CALLBACK service_thread( void *param )
+{
+    IMFMediaSource *media = NULL;
+    HRESULT hr;
+
+    RoInitialize( RO_INIT_MULTITHREADED );
+    hr = IMFGetService_GetService( (IMFGetService *)param, &media_source_service, &IID_IMFMediaSource, (void **)&media );
+    if (media)
+    {
+        IMFMediaSource_Shutdown( media );
+        IMFMediaSource_Release( media );
+    }
+    RoUninitialize();
+    return hr;
+}
+
+static void test_binder(void)
+{
+    IMediaSourceStatics2 *statics2;
+    IMediaSource2 *source, *other;
+    IMFGetService *service;
+    IMediaSource4 *source4;
+    IUriRuntimeClass *uri;
+    IMediaBinder *binder;
+    IAsyncAction *action;
+    AsyncStatus status;
+    IAsyncInfo *info;
+    HANDLE thread;
+    HSTRING str;
+    DWORD code;
+    HRESULT hr;
+
+    binding_event = CreateEventW( NULL, FALSE, FALSE, NULL );
+    hr = IMediaSourceStatics_QueryInterface( source_statics, &IID_IMediaSourceStatics2, (void **)&statics2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaSourceStatics2_CreateFromMediaBinder( statics2, NULL, &source );
+    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
+
+    binder = create_binder( FALSE );
+    check_class_name( binder, L"Windows.Media.Core.MediaBinder" );
+    hr = IMediaBinder_get_Token( binder, &str );
+    ok( hr == S_OK && !str, "got hr %#lx, %s.\n", hr, debugstr_hstring( str ) );
+    hr = IMediaBinder_get_Source( binder, &source );
+    ok( hr == S_OK && !source, "got hr %#lx, %p.\n", hr, source );
+    WindowsCreateString( L"abc", 3, &str );
+    hr = IMediaBinder_put_Token( binder, str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsDeleteString( str );
+    hr = IMediaBinder_get_Token( binder, &str );
+    ok( hr == S_OK && !wcscmp( WindowsGetStringRawBuffer( str, NULL ), L"abc" ), "got hr %#lx, %s.\n", hr, debugstr_hstring( str ) );
+    WindowsDeleteString( str );
+
+    /* nobody gives it anything */
+    IMediaBinder_AddRef( binder );
+    source = create_bound_source( binder, BIND_NOTHING, wav_path );
+    hr = IMediaBinder_get_Source( binder, &other );
+    ok( hr == S_OK && other == source, "got hr %#lx, %p.\n", hr, other );
+    IMediaSource2_Release( other );
+    hr = IMediaSourceStatics2_CreateFromMediaBinder( statics2, binder, &other );
+    ok( hr == MF_E_INVALIDREQUEST, "got hr %#lx.\n", hr );
+    IMediaBinder_Release( binder );
+    IMediaSourceStatics2_Release( statics2 );
+    check_source( source, MediaSourceState_Initial, -1 );
+    hr = open_source( source );
+    ok( hr == MF_E_UNSUPPORTED_SCHEME, "got hr %#lx.\n", hr );
+    check_log( "0>1 open c00d36c3 1>3 " );
+    IMediaSource2_Release( source );
+    source = create_bound_source( create_binder( TRUE ), BIND_NOTHING, wav_path );
+    hr = open_source( source );
+    ok( hr == MF_E_UNSUPPORTED_SCHEME, "got hr %#lx.\n", hr );
+    check_log( "0>1 bind open c00d36c3 1>3 " );
+    IMediaSource2_Release( source );
+
+    /* an address; it is asked for each time */
+    source = create_bound_source( create_binder( TRUE ), BIND_URI, wav_path );
+    hr = open_source( source );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_log( "0>1 bind open 0 1>2 " );
+    check_source( source, MediaSourceState_Opened, 10000000 );
+    IMediaSource2_QueryInterface( source, &IID_IMediaSource4, (void **)&source4 );
+    hr = IMediaSource4_get_Uri( source4, &uri );
+    ok( hr == S_OK && uri, "got hr %#lx, %p.\n", hr, uri );
+    IUriRuntimeClass_Release( uri );
+    hr = reset_source( source );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_log( "2>0 " );
+    uri = (void *)0xdeadbeef;
+    hr = IMediaSource4_get_Uri( source4, &uri );
+    ok( hr == S_OK && !uri, "got hr %#lx, %p.\n", hr, uri );
+    IMediaSource4_Release( source4 );
+    hr = open_source( source );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_log( "0>1 bind open 0 1>2 " );
+    IMediaSource2_Release( source );
+    source = create_bound_source( create_binder( TRUE ), BIND_URI, text_path );
+    hr = open_source( source );
+    ok( hr == MF_E_UNSUPPORTED_BYTESTREAM_TYPE, "got hr %#lx.\n", hr );
+    check_log( "0>1 bind open c00d36c4 1>3 " );
+    IMediaSource2_Release( source );
+    if (memory_stream)
+    {
+        source = create_bound_source( create_binder( TRUE ), BIND_NULL_AND_REFERENCE, wav_path );
+        hr = open_source( source );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        check_log( "0>1 bind open 0 1>2 " );
+        check_source( source, MediaSourceState_Opened, 10000000 );
+        IMediaSource2_Release( source );
+    }
+
+    /* later */
+    source = create_bound_source( create_binder( TRUE ), BIND_LATER, wav_path );
+    hr = start_open( source, &action );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( !WaitForSingleObject( binding_event, 5000 ), "it is not asked.\n" );
+    check_log( "0>1 bind " );
+    check_source( source, MediaSourceState_Opening, -1 );
+    complete_binding();
+    hr = wait_action( action );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IAsyncAction_Release( action );
+    check_log( "open 0 1>2 " );
+    IMediaSource2_Release( source );
+
+    /* closed before the answer */
+    source = create_bound_source( create_binder( TRUE ), BIND_LATER, wav_path );
+    hr = start_open( source, &action );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( !WaitForSingleObject( binding_event, 5000 ), "it is not asked.\n" );
+    hr = close_source( source );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    get_action_status( action, &status );
+    ok( status == Canceled, "got status %d.\n", status );
+    IAsyncAction_Release( action );
+    check_log( "0>1 bind canceled 1>0 0>4 " );
+    complete_binding();
+    check_log( "" );
+    IMediaSource2_Release( source );
+
+    /* the program cancels its action, but a player waits for the source, too; native does so with its own player */
+    source = create_bound_source( create_binder( TRUE ), BIND_LATER, wav_path );
+    if (SUCCEEDED(IMediaSource2_QueryInterface( source, &IID_IMFGetService, (void **)&service )))
+    {
+        hr = start_open( source, &action );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ok( !WaitForSingleObject( binding_event, 5000 ), "it is not asked.\n" );
+        thread = CreateThread( NULL, 0, service_thread, service, 0, NULL );
+        ok( WaitForSingleObject( thread, 200 ) == WAIT_TIMEOUT, "it does not wait.\n" );
+        IAsyncAction_QueryInterface( action, &IID_IAsyncInfo, (void **)&info );
+        hr = IAsyncInfo_Cancel( info );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        IAsyncInfo_Release( info );
+        get_action_status( action, &status );
+        ok( status == Canceled, "got status %d.\n", status );
+        IAsyncAction_Release( action );
+        check_source( source, MediaSourceState_Opening, -1 );
+        complete_binding();
+        ok( !WaitForSingleObject( thread, 5000 ), "it waits.\n" );
+        GetExitCodeThread( thread, &code );
+        ok( code == S_OK, "got hr %#lx.\n", code );
+        CloseHandle( thread );
+        check_log( "0>1 bind open 0 1>2 " );
+        check_source( source, MediaSourceState_Opened, 10000000 );
+        IMFGetService_Release( service );
+    }
+    IMediaSource2_Release( source );
+    ok( binding_handler.ref == 1, "got ref %ld.\n", binding_handler.ref );
+    CloseHandle( binding_event );
 }
 
 static void test_item(void)
@@ -1283,6 +1657,8 @@ START_TEST(mediasource)
         test_stream();
         test_storage_file();
         test_service();
+        test_binder();
+        if (memory_stream) IRandomAccessStream_Release( memory_stream );
     }
 
     DeleteFileW( wav_path );

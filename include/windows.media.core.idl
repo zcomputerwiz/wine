@@ -49,6 +49,10 @@ namespace Windows.Media.Core {
     typedef enum MediaSourceState MediaSourceState;
     typedef enum MediaTrackKind MediaTrackKind;
 
+    interface IMediaBinder;
+    interface IMediaBindingEventArgs;
+    interface IMediaBindingEventArgs2;
+    interface IMediaBindingEventArgs3;
     interface IMediaSource;
     interface IMediaSource2;
     interface IMediaSource3;
@@ -66,6 +70,8 @@ namespace Windows.Media.Core {
     interface ITimedMetadataTrack;
 
     runtimeclass AudioTrack;
+    runtimeclass MediaBinder;
+    runtimeclass MediaBindingEventArgs;
     runtimeclass MediaSource;
     runtimeclass MediaSourceError;
     runtimeclass MediaSourceOpenOperationCompletedEventArgs;
@@ -84,6 +90,8 @@ namespace Windows.Media.Core {
         interface Windows.Foundation.Collections.IIterator<Windows.Media.Core.VideoTrack *>;
         interface Windows.Foundation.Collections.IVectorView<Windows.Media.Core.VideoTrack *>;
         interface Windows.Foundation.TypedEventHandler<Windows.Media.Core.ISingleSelectMediaTrackList *, IInspectable *>;
+        interface Windows.Foundation.TypedEventHandler<Windows.Media.Core.MediaBinder *, Windows.Media.Core.MediaBindingEventArgs *>;
+        interface Windows.Foundation.TypedEventHandler<Windows.Media.Core.MediaBindingEventArgs *, IInspectable *>;
         interface Windows.Foundation.TypedEventHandler<Windows.Media.Core.MediaSource *, Windows.Media.Core.MediaSourceOpenOperationCompletedEventArgs *>;
         interface Windows.Foundation.TypedEventHandler<Windows.Media.Core.MediaSource *, Windows.Media.Core.MediaSourceStateChangedEventArgs *>;
     }
@@ -105,6 +113,57 @@ namespace Windows.Media.Core {
         Video         = 1,
         TimedMetadata = 2,
     };
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 2.0),
+        exclusiveto(Windows.Media.Core.MediaBinder),
+        uuid(2b7e40aa-de07-424f-83f1-f1de46c4fa2e)
+    ]
+    interface IMediaBinder : IInspectable
+    {
+        [eventadd] HRESULT Binding([in] Windows.Foundation.TypedEventHandler<Windows.Media.Core.MediaBinder *, Windows.Media.Core.MediaBindingEventArgs *> *handler, [out, retval] EventRegistrationToken *token);
+        [eventremove] HRESULT Binding([in] EventRegistrationToken token);
+        [propget] HRESULT Token([out, retval] HSTRING *value);
+        [propput] HRESULT Token([in] HSTRING value);
+        [propget] HRESULT Source([out, retval] Windows.Media.Core.MediaSource **value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 2.0),
+        exclusiveto(Windows.Media.Core.MediaBindingEventArgs),
+        uuid(b61cb25a-1b6d-4630-a86d-2f0837f712e5)
+    ]
+    interface IMediaBindingEventArgs : IInspectable
+    {
+        [eventadd] HRESULT Canceled([in] Windows.Foundation.TypedEventHandler<Windows.Media.Core.MediaBindingEventArgs *, IInspectable *> *handler, [out, retval] EventRegistrationToken *token);
+        [eventremove] HRESULT Canceled([in] EventRegistrationToken token);
+        [propget] HRESULT MediaBinder([out, retval] Windows.Media.Core.MediaBinder **value);
+        HRESULT GetDeferral([out, retval] Windows.Foundation.Deferral **value);
+        HRESULT SetUri([in] Windows.Foundation.Uri *uri);
+        HRESULT SetStream([in] Windows.Storage.Streams.IRandomAccessStream *stream, [in] HSTRING content_type);
+        HRESULT SetStreamReference([in] Windows.Storage.Streams.IRandomAccessStreamReference *stream, [in] HSTRING content_type);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 4.0),
+        exclusiveto(Windows.Media.Core.MediaBindingEventArgs),
+        uuid(0464cceb-bb5a-482f-b8ba-f0284c696567)
+    ]
+    interface IMediaBindingEventArgs2 : IInspectable
+    {
+        HRESULT SetAdaptiveMediaSource([in] IInspectable *source);
+        HRESULT SetStorageFile([in] Windows.Storage.IStorageFile *file);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 6.0),
+        exclusiveto(Windows.Media.Core.MediaBindingEventArgs),
+        uuid(f8eb475e-19be-44fc-a5ed-7aba315037f9)
+    ]
+    interface IMediaBindingEventArgs3 : IInspectable
+    {
+        HRESULT SetDownloadOperation([in] IInspectable *operation);
+    }
 
     [
         contract(Windows.Foundation.UniversalApiContract, 1.0),
@@ -225,7 +284,7 @@ namespace Windows.Media.Core {
     ]
     interface IMediaSourceStatics2 : IInspectable
     {
-        HRESULT CreateFromMediaBinder([in] IInspectable *binder, [out, retval] Windows.Media.Core.MediaSource **value);
+        HRESULT CreateFromMediaBinder([in] Windows.Media.Core.MediaBinder *binder, [out, retval] Windows.Media.Core.MediaSource **value);
     }
 
     [
@@ -291,6 +350,27 @@ namespace Windows.Media.Core {
     {
         [default] interface Windows.Media.Core.IMediaTrack;
         /* interface Windows.Media.Core.IAudioTrack; */
+    }
+
+    [
+        activatable(Windows.Foundation.UniversalApiContract, 2.0),
+        contract(Windows.Foundation.UniversalApiContract, 2.0),
+        marshaling_behavior(agile)
+    ]
+    runtimeclass MediaBinder
+    {
+        [default] interface Windows.Media.Core.IMediaBinder;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 2.0),
+        marshaling_behavior(agile)
+    ]
+    runtimeclass MediaBindingEventArgs
+    {
+        [default] interface Windows.Media.Core.IMediaBindingEventArgs;
+        interface Windows.Media.Core.IMediaBindingEventArgs2;
+        interface Windows.Media.Core.IMediaBindingEventArgs3;
     }
 
     [
