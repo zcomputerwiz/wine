@@ -40,6 +40,7 @@
 #include "object.h"
 #include "file.h"
 #include "request.h"
+#include "sysrun.h"
 #include "thread.h"
 #include "uwp_context.h"
 #include "wine/wex_appx_record.h"   /* the record grammar, shared with the app-service broker */
@@ -149,6 +150,23 @@ static int open_prefix_file( const char *dir, const char *name, struct stat *st 
         return -1;
     }
     return fd;
+}
+
+/* Open the executable of a package, PATH on drive C:. On an installed machine the C:\Program Files of a user's prefix is
+ * a link into the machine root, which the walk above refuses. A package of the MACHINE's catalog, whose root is the fixed
+ * store there (wex_record_machine_root), is therefore looked up in the machine root itself, without a link on the way
+ * and wherever the user's own link leads. A user's package, and any package without a machine root: from the prefix. */
+static int open_package_file( int machine, const char *path, struct stat *st )
+{
+    char dir[PATH_MAX];
+
+    if (!machine || !sysrun_machine_root()) return open_prefix_file( DRIVE_C_DIR, path, st );
+    if ((unsigned int)snprintf( dir, sizeof(dir), "%s/drive_c", sysrun_machine_root() ) >= sizeof(dir))
+    {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    return open_prefix_file( dir, path, st );   /* an absolute path: not relative to the prefix */
 }
 
 /* read the record of a package; returns its text and length in characters */
@@ -558,7 +576,7 @@ struct uwp_context *uwp_context_from_aumid( const WCHAR *aumid, data_size_t len,
     ret = i + 1;
     for (i = 0; i < exe.len; i++) exe_path[ret + i] = exe.str[i] == '\\' ? '/' : (char)exe.str[i];
     exe_path[ret + i] = 0;
-    if ((fd = open_prefix_file( DRIVE_C_DIR, exe_path, &st )) == -1)
+    if ((fd = open_package_file( machine, exe_path, &st )) == -1)
     {
         free( text );
         set_error( STATUS_OBJECT_NAME_NOT_FOUND );
