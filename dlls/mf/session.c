@@ -495,7 +495,9 @@ static HRESULT session_submit_command(struct media_session *session, struct sess
     EnterCriticalSection(&session->cs);
     if (SUCCEEDED(hr = session_is_shut_down(session)))
     {
-        session->presentation.flags &= ~SESSION_FLAG_PRESENTATION_ENDING;
+        /* The end that is under way remains one, the command comes after it. */
+        if (session->command_state != COMMAND_STATE_STOPPING_SINKS && session->command_state != COMMAND_STATE_STOPPING_SOURCES)
+            session->presentation.flags &= ~SESSION_FLAG_PRESENTATION_ENDING;
         if (list_empty(&session->commands) && session->command_state == COMMAND_STATE_COMPLETE)
         {
             hr = MFPutWorkItem(MFASYNC_CALLBACK_QUEUE_STANDARD, &session->commands_callback, &op->IUnknown_iface);
