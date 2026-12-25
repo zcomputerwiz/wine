@@ -5809,6 +5809,77 @@ static void test_Idn(void)
 }
 
 
+static void test_short_date_defaults(void)
+{
+    static const struct
+    {
+        const WCHAR *name;
+        const WCHAR *format;
+    }
+    tests[] =
+    {
+        { L"be",         L"dd.MM.yy" },
+        { L"be-BY",      L"dd.MM.yy" },
+        { L"da",         L"dd-MM-yyyy" },
+        { L"da-DK",      L"dd-MM-yyyy" },
+        { L"da-GL",      L"dd.MM.yyyy" },
+        { L"de",         L"dd.MM.yyyy" },
+        { L"de-AT",      L"dd.MM.yyyy" },
+        { L"de-BE",      L"dd.MM.yyyy" },
+        { L"de-CH",      L"dd.MM.yyyy" },
+        { L"de-DE",      L"dd.MM.yyyy" },
+        { L"de-IT",      L"dd.MM.yyyy" },
+        { L"de-LI",      L"dd.MM.yyyy" },
+        { L"de-LU",      L"dd.MM.yyyy" },
+        { L"dsb",        L"d. M. yyyy" },
+        { L"dsb-DE",     L"d. M. yyyy" },
+        { L"et",         L"dd.MM.yyyy" },
+        { L"et-EE",      L"dd.MM.yyyy" },
+        { L"he",         L"dd/MM/yyyy" },
+        { L"he-IL",      L"dd/MM/yyyy" },
+        { L"ka",         L"dd.MM.yyyy" },
+        { L"ka-GE",      L"dd.MM.yyyy" },
+        { L"lb",         L"dd.MM.yy" },
+        { L"lb-LU",      L"dd.MM.yy" },
+        { L"nb",         L"dd.MM.yyyy" },
+        { L"nb-NO",      L"dd.MM.yyyy" },
+        { L"nb-SJ",      L"dd.MM.yyyy" },
+        { L"nds",        L"d.MM.yyyy" },
+        { L"nds-DE",     L"d.MM.yyyy" },
+        { L"nds-NL",     L"d.MM.yyyy" },
+        { L"nn",         L"dd.MM.yyyy" },
+        { L"nn-NO",      L"dd.MM.yyyy" },
+        { L"no",         L"dd.MM.yyyy" },
+        { L"prg",        L"dd.MM.yyyy" },
+        { L"prg-001",    L"dd.MM.yyyy" },
+        { L"prg-PL",     L"dd.MM.yyyy" },
+        { L"sv-FI",      L"yyyy-MM-dd" },
+        { L"tg",         L"dd.MM.yyyy" },
+        { L"tg-Cyrl",    L"dd.MM.yyyy" },
+        { L"tg-Cyrl-TJ", L"dd.MM.yyyy" },
+        { L"tr",         L"d.MM.yyyy" },
+        { L"tr-CY",      L"d.MM.yyyy" },
+        { L"tr-TR",      L"d.MM.yyyy" },
+    };
+    NTSTATUS (WINAPI *get_version)(RTL_OSVERSIONINFOW *);
+    RTL_OSVERSIONINFOW version = { sizeof(version) };
+    BOOL older_windows;
+    WCHAR buffer[80];
+    unsigned int i;
+    int ret;
+
+    get_version = (void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
+    older_windows = get_version && !get_version(&version) && version.dwMajorVersion < 10;
+    for (i = 0; i < ARRAY_SIZE(tests); ++i)
+    {
+        ret = pGetLocaleInfoEx(tests[i].name, LOCALE_SSHORTDATE | LOCALE_NOUSEROVERRIDE,
+                               buffer, ARRAY_SIZE(buffer));
+        ok((ret == lstrlenW(tests[i].format) + 1 && !lstrcmpW(buffer, tests[i].format)) ||
+           broken(older_windows), "%s: expected %s, got %d, %s\n", wine_dbgstr_w(tests[i].name),
+           wine_dbgstr_w(tests[i].format), ret, ret ? wine_dbgstr_w(buffer) : "(no value)");
+    }
+}
+
 static void test_GetLocaleInfoEx(void)
 {
     static const WCHAR enW[] = {'e','n',0};
@@ -5821,10 +5892,7 @@ static void test_GetLocaleInfoEx(void)
         return;
     }
 
-    ret = pGetLocaleInfoEx(L"de-DE", LOCALE_SSHORTDATE | LOCALE_NOUSEROVERRIDE,
-                           bufferW, ARRAY_SIZE(bufferW));
-    ok(ret == lstrlenW(L"dd.MM.yyyy") + 1 && !lstrcmpW(bufferW, L"dd.MM.yyyy"),
-       "German short date: got %d, %s\n", ret, ret ? wine_dbgstr_w(bufferW) : "(no value)");
+    test_short_date_defaults();
 
     ret = pGetLocaleInfoEx(enW, LOCALE_SNAME, bufferW, ARRAY_SIZE(bufferW));
     ok(ret || broken(ret == 0) /* Vista */, "got %d\n", ret);

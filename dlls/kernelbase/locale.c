@@ -993,11 +993,71 @@ static int locale_return_strarray( DWORD pos, WORD idx, LCTYPE type, WCHAR *buff
 
 static int locale_return_short_date( const NLS_LOCALE_DATA *locale, LCTYPE type, WCHAR *buffer, int len )
 {
-    static const WCHAR german_short_date[] = L"dd.MM.yyyy";
+    /* Windows 11 defaults that differ from CLDR yMd. Match the exact canonical
+     * locale name, including measured neutral names; do not infer regional defaults. */
+    static const struct
+    {
+        const WCHAR *name;
+        const WCHAR *format;
+    }
+    overrides[] =
+    {
+        { L"be",         L"dd.MM.yy" },
+        { L"be-BY",      L"dd.MM.yy" },
+        { L"da",         L"dd-MM-yyyy" },
+        { L"da-DK",      L"dd-MM-yyyy" },
+        { L"da-GL",      L"dd.MM.yyyy" },
+        { L"de",         L"dd.MM.yyyy" },
+        { L"de-AT",      L"dd.MM.yyyy" },
+        { L"de-BE",      L"dd.MM.yyyy" },
+        { L"de-CH",      L"dd.MM.yyyy" },
+        { L"de-DE",      L"dd.MM.yyyy" },
+        { L"de-IT",      L"dd.MM.yyyy" },
+        { L"de-LI",      L"dd.MM.yyyy" },
+        { L"de-LU",      L"dd.MM.yyyy" },
+        { L"dsb",        L"d. M. yyyy" },
+        { L"dsb-DE",     L"d. M. yyyy" },
+        { L"et",         L"dd.MM.yyyy" },
+        { L"et-EE",      L"dd.MM.yyyy" },
+        { L"he",         L"dd/MM/yyyy" },
+        { L"he-IL",      L"dd/MM/yyyy" },
+        { L"ka",         L"dd.MM.yyyy" },
+        { L"ka-GE",      L"dd.MM.yyyy" },
+        { L"lb",         L"dd.MM.yy" },
+        { L"lb-LU",      L"dd.MM.yy" },
+        { L"nb",         L"dd.MM.yyyy" },
+        { L"nb-NO",      L"dd.MM.yyyy" },
+        { L"nb-SJ",      L"dd.MM.yyyy" },
+        { L"nds",        L"d.MM.yyyy" },
+        { L"nds-DE",     L"d.MM.yyyy" },
+        { L"nds-NL",     L"d.MM.yyyy" },
+        { L"nn",         L"dd.MM.yyyy" },
+        { L"nn-NO",      L"dd.MM.yyyy" },
+        { L"no",         L"dd.MM.yyyy" },
+        { L"prg",        L"dd.MM.yyyy" },
+        { L"prg-001",    L"dd.MM.yyyy" },
+        { L"prg-PL",     L"dd.MM.yyyy" },
+        { L"sv-FI",      L"yyyy-MM-dd" },
+        { L"tg",         L"dd.MM.yyyy" },
+        { L"tg-Cyrl",    L"dd.MM.yyyy" },
+        { L"tg-Cyrl-TJ", L"dd.MM.yyyy" },
+        { L"tr",         L"d.MM.yyyy" },
+        { L"tr-CY",      L"d.MM.yyyy" },
+        { L"tr-TR",      L"d.MM.yyyy" },
+    };
+    const WCHAR *name = locale_strings + locale->sname + 1;
+    unsigned int lo = 0, hi = ARRAY_SIZE(overrides);
 
-    /* Windows uses a padded default for de-DE, unlike the CLDR yMd pattern. */
-    if (locale->inotneutral && locale->ilanguage == MAKELANGID( LANG_GERMAN, SUBLANG_GERMAN ))
-        return locale_return_data( german_short_date, ARRAY_SIZE(german_short_date), type, buffer, len );
+    while (lo < hi)
+    {
+        unsigned int mid = (lo + hi) / 2;
+        int cmp = wcscmp( name, overrides[mid].name );
+
+        if (cmp < 0) hi = mid;
+        else if (cmp > 0) lo = mid + 1;
+        else return locale_return_data( overrides[mid].format, wcslen(overrides[mid].format) + 1,
+                                        type, buffer, len );
+    }
     return locale_return_strarray( locale->sshortdate, 0, type, buffer, len );
 }
 
