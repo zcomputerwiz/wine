@@ -1268,6 +1268,8 @@ static BOOL is_clip_window( Display *display, Window window, UINT mark )
  * server keeps the desktop window with the id in its property. The X server gives the ids of a client that has gone to the
  * next one, so the id can be another program's window, or one of our own, by now. That is why the manager marks its window,
  * and nobody uses the id, stored here or in the property, without a look at the mark.
+ *
+ * It takes the lock of X11DRV_expect_error, which is not recursive: not to be called between that and X11DRV_check_error.
  */
 Window init_clip_window(void)
 {

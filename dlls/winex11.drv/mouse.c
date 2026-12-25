@@ -454,7 +454,7 @@ static BOOL grab_clipping_window( const RECT *clip )
     if (!is_current_process_focused()) return TRUE;
 
     if (!data) return FALSE;
-    if (!(clip_window = init_clip_window())) return TRUE;
+    if (!(clip_window = init_clip_window())) return FALSE;  /* forget a grab that went with the window */
 
     if (keyboard_grabbed)
     {
