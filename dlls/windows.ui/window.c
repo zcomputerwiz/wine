@@ -20,6 +20,7 @@
 
 #include "private.h"
 #include "roapi.h"
+#include "appmodel.h"
 #include "dispatcherqueue.h"
 
 #include "wine/debug.h"
@@ -54,6 +55,13 @@ enum window_event
     EVENT_COUNT
 };
 
+struct window_place
+{
+    DWORD version;
+    RECT rect;                  /* not maximized, in screen coordinates */
+    DWORD maximized;
+};
+
 struct core_window
 {
     ICoreWindow ICoreWindow_iface;
@@ -75,6 +83,8 @@ struct core_window
     CRITICAL_SECTION cs;
     BOOL attached;              /* GetForCurrentThread finds it */
     BOOL island;                /* the hidden window of a XAML Islands thread */
+    BOOL main;                  /* the first window of an application of a package: its place is kept */
+    struct window_place place;  /* before it went to full screen or on top of the others; version 0: none */
     BOOL visible, active, closed, input_enabled, shown;
     CoreWindowFlowDirection flow_direction;
     ICoreCursor *cursor;        /* PointerCursor: an arrow until set; NULL once set to none */
@@ -660,9 +670,119 @@ static struct core_window *window_from_hwnd( HWND hwnd )
     return (struct core_window *)GetWindowLongPtrW( hwnd, GWLP_USERDATA );
 }
 
+/* Where the window of an application was when it was closed, in the user's registry. Measured on Windows 10 19045 with
+ * two applications: place, size and "maximized" come back at the next start; a window that was closed while minimized
+ * comes back as it would have been restored; nothing is kept of a program that was killed; a window that would be partly
+ * off the work area is moved onto it with its size, and one that is wider or higher than it comes back maximized, to be
+ * restored to the size of a first start. */
+static const WCHAR positions_key[] = L"Software\\WineExplorer\\ApplicationFrame\\Positions";
+
+#define WINDOW_PLACE_VERSION 1
+
+static BOOL window_place_name( WCHAR *aumid )
+{
+    UINT32 len = APPLICATION_USER_MODEL_ID_MAX_LENGTH;
+
+    return !GetCurrentApplicationUserModelId( &len, aumid );
+}
+
+static BOOL window_place_load( struct core_window *window, struct window_place *place )
+{
+    WCHAR aumid[APPLICATION_USER_MODEL_ID_MAX_LENGTH];
+    DWORD size = sizeof(*place);
+
+    if (!window->main || !window_place_name( aumid )) return FALSE;
+    if (RegGetValueW( HKEY_CURRENT_USER, positions_key, aumid, RRF_RT_REG_BINARY, NULL, place, &size )) return FALSE;
+    if (size != sizeof(*place) || place->version != WINDOW_PLACE_VERSION) return FALSE;
+    /* the user can write anything there */
+    return place->rect.left >= -0x8000 && place->rect.top >= -0x8000 && place->rect.right <= 0x7fff && place->rect.bottom <= 0x7fff &&
+           place->rect.left < place->rect.right && place->rect.top < place->rect.bottom;
+}
+
+/* full screen, or kept on top of the others: that is not the place of the application's window */
+static BOOL window_is_special( HWND hwnd )
+{
+    return (GetWindowLongW( hwnd, GWL_STYLE ) & WS_CAPTION) != WS_CAPTION || (GetWindowLongW( hwnd, GWL_EXSTYLE ) & WS_EX_TOPMOST);
+}
+
+static void window_place_get( HWND hwnd, struct window_place *place )
+{
+    WINDOWPLACEMENT placement = { sizeof(placement) };
+    DWORD style = GetWindowLongW( hwnd, GWL_STYLE );
+    MONITORINFO info = { sizeof(info) };
+
+    place->version = WINDOW_PLACE_VERSION;
+    place->maximized = FALSE;
+    if (!(style & (WS_MINIMIZE | WS_MAXIMIZE)))
+    {
+        GetWindowRect( hwnd, &place->rect );
+        return;
+    }
+    GetWindowPlacement( hwnd, &placement );
+    place->rect = placement.rcNormalPosition;   /* counted from the work area */
+    if (GetMonitorInfoW( MonitorFromWindow( hwnd, MONITOR_DEFAULTTONEAREST ), &info ))
+        OffsetRect( &place->rect, info.rcWork.left - info.rcMonitor.left, info.rcWork.top - info.rcMonitor.top );
+    place->maximized = (style & WS_MINIMIZE) ? !!(placement.flags & WPF_RESTORETOMAXIMIZED) : TRUE;
+}
+
+static void window_place_save( struct core_window *window )
+{
+    WCHAR aumid[APPLICATION_USER_MODEL_ID_MAX_LENGTH];
+    struct window_place place = window->place;
+    LSTATUS status;
+
+    if (!window->main || !window->shown || !window_place_name( aumid )) return;
+    if (!window_is_special( window->hwnd )) window_place_get( window->hwnd, &place );
+    else if (!place.version) return;
+    TRACE( "%s: %s, maximized %lu.\n", debugstr_w( aumid ), wine_dbgstr_rect( &place.rect ), place.maximized );
+    if ((status = RegSetKeyValueW( HKEY_CURRENT_USER, positions_key, aumid, REG_BINARY, &place, sizeof(place) )))
+        WARN( "the place of the window is not kept, error %lu.\n", status );
+}
+
+/* the rectangle of the window when it is created, and whether its position is known too */
+static BOOL window_get_start_rect( struct core_window *window, RECT *rect, BOOL *maximized )
+{
+    MONITORINFO info = { sizeof(info) };
+    struct window_place place;
+    BOOL saved;
+
+    *maximized = FALSE;
+    if ((saved = window_place_load( window, &place )))
+    {
+        *rect = place.rect;
+        *maximized = !!place.maximized;
+        if (GetMonitorInfoW( MonitorFromRect( rect, MONITOR_DEFAULTTONEAREST ), &info ) &&
+            (rect->right - rect->left > info.rcWork.right - info.rcWork.left || rect->bottom - rect->top > info.rcWork.bottom - info.rcWork.top))
+        {
+            *maximized = TRUE;
+            saved = FALSE;
+        }
+    }
+    if (!saved)
+    {
+        SetRect( rect, 0, 0, DEFAULT_CLIENT_WIDTH, DEFAULT_CLIENT_HEIGHT );
+        AdjustWindowRectEx( rect, WS_OVERLAPPEDWINDOW, FALSE, 0 );
+        OffsetRect( rect, -rect->left, -rect->top );
+    }
+    if (GetMonitorInfoW( MonitorFromRect( rect, MONITOR_DEFAULTTONEAREST ), &info ))
+    {
+        int width = min( rect->right - rect->left, info.rcWork.right - info.rcWork.left );
+        int height = min( rect->bottom - rect->top, info.rcWork.bottom - info.rcWork.top );
+
+        rect->left = max( info.rcWork.left, min( rect->left, info.rcWork.right - width ) );
+        rect->top = max( info.rcWork.top, min( rect->top, info.rcWork.bottom - height ) );
+        rect->right = rect->left + width;
+        rect->bottom = rect->top + height;
+    }
+    return saved;
+}
+
 /* the client rectangle in screen coordinates; with no native window yet, the size the window will have */
 static void window_get_client_rect( struct core_window *window, RECT *rect )
 {
+    RECT frame = { 0 };
+    BOOL maximized;
+
     if (window->hwnd)
     {
         POINT origin = { 0, 0 };
@@ -678,8 +798,11 @@ static void window_get_client_rect( struct core_window *window, RECT *rect )
         rect->right = rect->bottom = 1;
         return;
     }
-    rect->right = min( DEFAULT_CLIENT_WIDTH, GetSystemMetrics( SM_CXSCREEN ) );
-    rect->bottom = min( DEFAULT_CLIENT_HEIGHT, GetSystemMetrics( SM_CYSCREEN ) );
+    window_get_start_rect( window, rect, &maximized );
+    AdjustWindowRectEx( &frame, WS_OVERLAPPEDWINDOW, FALSE, 0 );
+    OffsetRect( rect, -rect->left, -rect->top );
+    rect->right = max( 0, rect->right - (frame.right - frame.left) );
+    rect->bottom = max( 0, rect->bottom - (frame.bottom - frame.top) );
 }
 
 /* The display name of the application of the process (AppInfo.Current: its VisualElements DisplayName, which Windows shows
@@ -720,6 +843,7 @@ static BOOL window_ensure_native( struct core_window *window )
     static INIT_ONCE class_once = INIT_ONCE_STATIC_INIT;
     WCHAR title[MAX_PATH], *name;
     RECT rect;
+    BOOL saved, maximized;
     DWORD style = WS_OVERLAPPEDWINDOW;
 
     if (window->hwnd) return TRUE;
@@ -757,9 +881,9 @@ static BOOL window_ensure_native( struct core_window *window )
      * of the same awareness), as a XAML host inside the CoreWindow does. */
     SetThreadDpiAwarenessContext( DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE );
 
-    window_get_client_rect( window, &rect );
-    AdjustWindowRectEx( &rect, style, FALSE, 0 );
-    window->hwnd = CreateWindowExW( 0, CORE_WINDOW_CLASS, name, style, CW_USEDEFAULT, CW_USEDEFAULT,
+    saved = window_get_start_rect( window, &rect, &maximized );
+    if (maximized) style |= WS_MAXIMIZE;
+    window->hwnd = CreateWindowExW( 0, CORE_WINDOW_CLASS, name, style, saved ? rect.left : CW_USEDEFAULT, saved ? rect.top : CW_USEDEFAULT,
                                     rect.right - rect.left, rect.bottom - rect.top, NULL, NULL, NULL, window );
     if (!window->hwnd)
     {
@@ -1064,6 +1188,19 @@ static LRESULT CALLBACK core_window_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM
                               GET_WHEEL_DELTA_WPARAM( wp ), msg == WM_MOUSEHWHEEL );
         return 0;
     }
+
+    case WM_WINDOWPOSCHANGING:
+    {
+        const WINDOWPOS *pos = (const WINDOWPOS *)lp;
+
+        if (!(pos->flags & SWP_NOZORDER) && pos->hwndInsertAfter == HWND_TOPMOST && !window_is_special( hwnd ))
+            window_place_get( hwnd, &window->place );
+        break;
+    }
+    case WM_STYLECHANGING:
+        if (wp == GWL_STYLE && (((const STYLESTRUCT *)lp)->styleNew & WS_CAPTION) != WS_CAPTION && !window_is_special( hwnd ))
+            window_place_get( hwnd, &window->place );
+        break;
 
     case WM_CLOSE:
         /* the application may refuse (CloseRequested); a handler may also close the window itself */
@@ -1396,6 +1533,7 @@ static HRESULT window_close_internal( struct core_window *impl )
     {
         HWND hwnd = impl->hwnd;
 
+        window_place_save( impl );
         impl->hwnd = NULL;
         SetWindowLongPtrW( hwnd, GWLP_USERDATA, 0 );
         DestroyWindow( hwnd );
@@ -1594,6 +1732,7 @@ static IUnknown *create_thread_queue(void)
  * one window */
 static HRESULT window_create( BOOL island, ICoreWindow **out )
 {
+    static LONG main_created;
     struct core_window *window;
     ICoreWindow *existing;
     unsigned int i;
@@ -1625,6 +1764,7 @@ static HRESULT window_create( BOOL island, ICoreWindow **out )
     }
     if (!island) window->queue_controller = create_thread_queue();
     window->attached = TRUE;
+    window->main = !island && !InterlockedExchange( &main_created, TRUE );
     EnterCriticalSection( &windows_cs );
     list_add_tail( &windows, &window->entry );
     LeaveCriticalSection( &windows_cs );

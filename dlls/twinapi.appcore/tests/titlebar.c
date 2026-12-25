@@ -55,6 +55,7 @@ static const GUID iid_core_window_interop = {0x45d64a29, 0xa63e, 0x4cb6, {0xb4, 
 static ICoreApplicationViewTitleBar *title_bar;
 static HWND core_hwnd;
 static ICoreWindow *core_window;
+static const char *place_case;
 
 static void flush_events(void)
 {
@@ -538,6 +539,99 @@ static void test_suspending(void)
     ICoreApplication_Release( application );
 }
 
+/* the place of the window of an application is kept when it is closed (window.c of windows.ui) */
+static const WCHAR place_key[] = L"Software\\WineExplorer\\ApplicationFrame\\Positions";
+static const WCHAR place_app[] = L"Wine.PlaceTest_8wekyb3d8bbwe!App";
+
+struct place
+{
+    DWORD version;
+    RECT rect;
+    DWORD maximized;
+};
+
+static const struct place_test
+{
+    const char *name;
+    struct place before, after;
+    BOOL zoomed;
+    RECT start;             /* when it is not zoomed */
+}
+place_tests[] =
+{
+    { "moved",     { 1, { 120, 50, 620, 450 } }, { 1, { 60, 40, 460, 390 } }, FALSE, { 120, 50, 620, 450 } },
+    { "minimized", { 1, { 120, 50, 620, 450 } }, { 1, { 60, 40, 460, 390 } }, FALSE, { 120, 50, 620, 450 } },
+    { "topmost",   { 1, { 120, 50, 620, 450 } }, { 1, { 120, 50, 620, 450 } }, FALSE, { 120, 50, 620, 450 } },
+    { "zoomed",    { 1, { 120, 50, 620, 450 }, 1 }, { 1, { 120, 50, 620, 450 }, 1 }, TRUE },
+    { "outside",   { 1, { -300, -100, 100, 250 } }, { 1, { 0, 0, 400, 350 } }, FALSE, { 0, 0, 400, 350 } },
+    { "large",     { 1, { 0, 0, 20000, 400 } }, { 1 }, TRUE },
+};
+
+static void run_place_test(void)
+{
+    const struct place_test *test;
+    WINDOWPLACEMENT placement = { sizeof(placement) };
+    unsigned int i;
+    HRESULT hr;
+    RECT rect;
+
+    for (i = 0; i < ARRAY_SIZE(place_tests); i++) if (!strcmp( place_tests[i].name, place_case )) break;
+    test = &place_tests[i];
+    winetest_push_context( "%s", test->name );
+    hr = ICoreWindow_Activate( core_window );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    flush_events();
+    GetWindowRect( core_hwnd, &rect );
+    GetWindowPlacement( core_hwnd, &placement );
+    ok( !!IsZoomed( core_hwnd ) == test->zoomed, "got zoomed %d.\n", IsZoomed( core_hwnd ) );
+    if (!test->zoomed) ok( EqualRect( &rect, &test->start ), "got %s.\n", wine_dbgstr_rect( &rect ) );
+    else if (test->before.maximized)
+        ok( EqualRect( &placement.rcNormalPosition, &test->before.rect ), "got %s.\n", wine_dbgstr_rect( &placement.rcNormalPosition ) );
+    else ok( placement.rcNormalPosition.right - placement.rcNormalPosition.left < 20000, "got %s.\n", wine_dbgstr_rect( &placement.rcNormalPosition ) );
+    if (!strcmp( place_case, "topmost" )) SetWindowPos( core_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE );
+    if (strcmp( place_case, "outside" ) && !test->zoomed) SetWindowPos( core_hwnd, NULL, 60, 40, 400, 350, SWP_NOZORDER );
+    if (!strcmp( place_case, "minimized" )) ShowWindow( core_hwnd, SW_MINIMIZE );
+    flush_events();
+    SendMessageW( core_hwnd, WM_CLOSE, 0, 0 );
+    winetest_pop_context();
+}
+
+static void test_place( const char *program )
+{
+    char cmdline[MAX_PATH + 32];
+    PROCESS_INFORMATION pi;
+    STARTUPINFOA si = { sizeof(si) };
+    struct place place;
+    unsigned int i;
+    LSTATUS ret;
+    DWORD size;
+
+    for (i = 0; i < ARRAY_SIZE(place_tests); i++)
+    {
+        winetest_push_context( "%s", place_tests[i].name );
+        ret = RegSetKeyValueW( HKEY_CURRENT_USER, place_key, place_app, REG_BINARY, &place_tests[i].before, sizeof(place) );
+        ok( !ret, "got %ld.\n", ret );
+        sprintf( cmdline, "\"%s\" titlebar place %s", program, place_tests[i].name );
+        if (!CreateProcessA( NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi ))
+        {
+            ok( 0, "CreateProcess failed, error %lu.\n", GetLastError() );
+            winetest_pop_context();
+            break;
+        }
+        wait_child_process( &pi );
+        memset( &place, 0xcc, sizeof(place) );
+        size = sizeof(place);
+        ret = RegGetValueW( HKEY_CURRENT_USER, place_key, place_app, RRF_RT_REG_BINARY, NULL, &place, &size );
+        ok( !ret && size == sizeof(place), "got %ld, size %lu.\n", ret, size );
+        if (place_tests[i].after.rect.right)
+            ok( !memcmp( &place, &place_tests[i].after, sizeof(place) ), "got %s, maximized %lu.\n", wine_dbgstr_rect( &place.rect ), place.maximized );
+        else
+            ok( place.maximized == 1 && place.rect.right - place.rect.left < 20000, "got %s, maximized %lu.\n", wine_dbgstr_rect( &place.rect ), place.maximized );
+        winetest_pop_context();
+    }
+    RegDeleteKeyValueW( HKEY_CURRENT_USER, place_key, place_app );
+}
+
 static ULONG check_weak_reference( IActivationFactory *factory, void *instance, REFIID iid, BOOL final_release )
 {
     IUnknown *object = instance, *identity, *actual, *requested = NULL;
@@ -857,6 +951,12 @@ static HRESULT WINAPI view_Load( IFrameworkView *iface, HSTRING entry )
 
 static HRESULT WINAPI view_Run( IFrameworkView *iface )
 {
+    if (place_case)
+    {
+        run_place_test();
+        fflush( stdout );
+        ExitProcess( min( winetest_get_failures(), 255 ) );
+    }
     ShowWindow( core_hwnd, SW_SHOWNORMAL );
     SetWindowPos( core_hwnd, NULL, 100, 80, 500, 400, SWP_NOZORDER );
     flush_events();
@@ -954,12 +1054,20 @@ static LONG WINAPI fake_GetCurrentPackageFullName( UINT32 *length, WCHAR *name )
     return ERROR_INSUFFICIENT_BUFFER;
 }
 
-/* CoreApplication.Run needs a packaged process; a package needs an installation. Only twinapi.appcore's own import is
- * changed, in this process. */
-static BOOL fake_package(void)
+static LONG WINAPI fake_GetCurrentApplicationUserModelId( UINT32 *length, WCHAR *id )
 {
-    char *module = (char *)GetModuleHandleW( L"twinapi.appcore.dll" );
-    void *function = GetProcAddress( GetModuleHandleW( L"kernelbase.dll" ), "GetCurrentPackageFullName" );
+    if (*length < ARRAY_SIZE(place_app)) return ERROR_INSUFFICIENT_BUFFER;
+    *length = ARRAY_SIZE(place_app);
+    wcscpy( id, place_app );
+    return ERROR_SUCCESS;
+}
+
+/* CoreApplication.Run needs a packaged process; a package needs an installation. Only the module's own import is
+ * changed, in this process. */
+static BOOL fake_import( const WCHAR *name, const char *function_name, void *fake )
+{
+    char *module = (char *)LoadLibraryW( name );
+    void *function = GetProcAddress( GetModuleHandleW( L"kernelbase.dll" ), function_name );
     const IMAGE_NT_HEADERS *nt = (void *)(module + ((IMAGE_DOS_HEADER *)module)->e_lfanew);
     const IMAGE_IMPORT_DESCRIPTOR *import = (void *)(module +
         nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress);
@@ -974,7 +1082,7 @@ static BOOL fake_package(void)
         {
             if (*thunk != function) continue;
             VirtualProtect( thunk, sizeof(*thunk), PAGE_READWRITE, &protect );
-            *thunk = fake_GetCurrentPackageFullName;
+            *thunk = fake;
             VirtualProtect( thunk, sizeof(*thunk), protect, &protect );
             found = TRUE;
         }
@@ -996,7 +1104,9 @@ static void run_application(void)
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     WindowsDeleteString( str );
     if (FAILED(hr)) return;
-    ok( fake_package(), "the import was not found.\n" );
+    ok( fake_import( L"twinapi.appcore.dll", "GetCurrentPackageFullName", fake_GetCurrentPackageFullName ), "the import was not found.\n" );
+    if (place_case)
+        ok( fake_import( L"windows.ui.dll", "GetCurrentApplicationUserModelId", fake_GetCurrentApplicationUserModelId ), "the import was not found.\n" );
     hr = ICoreApplication_Run( application, &view_source );
     ok( 0, "Run returned %#lx.\n", hr );
 }
@@ -1015,6 +1125,7 @@ START_TEST(titlebar)
     }
     if (argc > 2)
     {
+        if (argc > 3) place_case = argv[3];
         run_application();
         return;
     }
@@ -1025,4 +1136,5 @@ START_TEST(titlebar)
         return;
     }
     wait_child_process( &pi );
+    test_place( argv[0] );
 }
