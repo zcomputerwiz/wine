@@ -230,6 +230,7 @@ HICON alloc_cursoricon_handle( BOOL is_icon );
 extern void free_dce( struct dce *dce, HWND hwnd, struct list *drawables );
 extern void invalidate_dce( WND *win, const RECT *old_rect );
 extern BOOL dwm_backdrop_used;  /* this process has set a __wine_dwm_backdrop property (see get_dwm_backdrop) */
+extern BOOL dwm_alpha_used;     /* and a __wine_dwm_alpha property (see scaled_surface_flush) */
 extern BOOL is_cache_dc( HDC hdc );
 
 /* message.c */
