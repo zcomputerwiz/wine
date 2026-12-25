@@ -8347,6 +8347,84 @@ done:
     DeleteDC(hdc);
 }
 
+static void test_invisible_chars(void)
+{
+    /* Characters that only steer text get neither room nor ink, whether or not the font has
+     * a glyph for them. U+2060 is left out, Windows uses another font for it in some fonts. */
+    static const WCHAR invisible[] = {0x200b, 0x200c, 0x200d, 0x200e, 0x200f, 0x202a, 0x202b,
+                                      0x202c, 0x202d, 0x202e, 0x2061, 0x2064, 0x206a, 0x206f, 0xfeff};
+    WCHAR str[3];
+    SIZE size, size_ab;
+    INT dxs[3], fit;
+    BITMAPINFO bmi = {{sizeof(bmi.bmiHeader), 32, 32, 1, 32, BI_RGB}};
+    DWORD *bits;
+    HBITMAP bmp;
+    HFONT font, old_font;
+    LOGFONTA lf;
+    HDC hdc;
+    BOOL ret, rtl;
+    int i, j;
+
+    if (!is_truetype_font_installed("Tahoma"))
+    {
+        skip("Tahoma is not installed\n");
+        return;
+    }
+
+    hdc = CreateCompatibleDC(0);
+    bmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+    SelectObject(hdc, bmp);
+    memset(&lf, 0, sizeof(lf));
+    strcpy(lf.lfFaceName, "Tahoma");
+    lf.lfHeight = -20;
+    font = CreateFontIndirectA(&lf);
+    old_font = SelectObject(hdc, font);
+
+    ret = GetTextExtentPoint32W(hdc, L"ab", 2, &size_ab);
+    ok(ret, "GetTextExtentPoint32W failed\n");
+
+    for (i = 0; i < ARRAY_SIZE(invisible); i++)
+    {
+        winetest_push_context("U+%04X", invisible[i]);
+        /* Right-to-left marks go through BIDI_Reorder and Uniscribe in Wine. */
+        rtl = invisible[i] == 0x200f || invisible[i] == 0x202b || invisible[i] == 0x202e;
+
+        str[0] = 'a';
+        str[1] = invisible[i];
+        str[2] = 'b';
+        memset(dxs, 0xcc, sizeof(dxs));
+        ret = GetTextExtentExPointW(hdc, str, 3, size_ab.cx, &fit, dxs, &size);
+        ok(ret, "GetTextExtentExPointW failed\n");
+        todo_wine_if(rtl) ok(size.cx == size_ab.cx, "got width %ld, expected %ld\n", size.cx, size_ab.cx);
+        ok(size.cy == size_ab.cy, "got height %ld, expected %ld\n", size.cy, size_ab.cy);
+        todo_wine_if(rtl) ok(dxs[1] == dxs[0], "got dxs %d, %d\n", dxs[0], dxs[1]);
+        todo_wine_if(rtl) ok(dxs[2] == size_ab.cx, "got dxs[2] %d, expected %ld\n", dxs[2], size_ab.cx);
+        ok(fit >= 1, "got fit %d\n", fit);
+
+        ret = GetTextExtentExPointW(hdc, str + 1, 1, 0, NULL, dxs, &size);
+        ok(ret, "GetTextExtentExPointW failed\n");
+        todo_wine_if(rtl) ok(size.cx == 0, "got width %ld\n", size.cx);
+        todo_wine_if(rtl) ok(dxs[0] == 0, "got dxs %d\n", dxs[0]);
+
+        memset(bits, 0xff, 32 * 32 * 4);
+        SetTextColor(hdc, RGB(0, 0, 0));
+        SetBkMode(hdc, TRANSPARENT);
+        ret = ExtTextOutW(hdc, 4, 4, 0, NULL, str + 1, 1, NULL);
+        ok(ret, "ExtTextOutW failed\n");
+        GdiFlush();
+        for (j = 0; j < 32 * 32; j++)
+            if ((bits[j] & 0xffffff) != 0xffffff) break;
+        ok(j == 32 * 32, "ink at %d\n", j);
+
+        winetest_pop_context();
+    }
+
+    SelectObject(hdc, old_font);
+    DeleteObject(font);
+    DeleteDC(hdc);
+    DeleteObject(bmp);
+}
+
 START_TEST(font)
 {
     static const char *test_names[] =
@@ -8440,6 +8518,7 @@ START_TEST(font)
     test_select_object();
     test_font_weight();
     test_add_font_path();
+    test_invisible_chars();
 
     /* These tests should be last test until RemoveFontResource
      * is properly implemented.
