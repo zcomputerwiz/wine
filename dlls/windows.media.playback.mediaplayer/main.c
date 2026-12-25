@@ -276,6 +276,29 @@ static void apply_volume( struct media_player *impl )
     playback_engine_release( engine );
 }
 
+static void apply_rate( struct media_player *impl )
+{
+    struct playback_engine *engine;
+    DOUBLE rate;
+    BOOL again;
+
+    EnterCriticalSection( &impl->cs );
+    engine = get_open_engine( impl );
+    rate = impl->rate;
+    LeaveCriticalSection( &impl->cs );
+    if (!engine) return;
+
+    do
+    {
+        playback_engine_set_rate( engine, rate );
+        EnterCriticalSection( &impl->cs );
+        again = rate != impl->rate;
+        rate = impl->rate;
+        LeaveCriticalSection( &impl->cs );
+    } while (again);
+    playback_engine_release( engine );
+}
+
 /* Lets the engine play or pause. Play(), Pause() and the engine's events may come at the same time: the last one that was called
  * counts, so a source that has just been opened does not start after Pause(). The caller's own wish is done first in any case: a
  * Play() that overtakes a Pause() finds an engine that plays, which says nothing then, and the player would stay paused for good. */
@@ -542,7 +565,11 @@ BOOL media_player_engine_event( IMediaPlayer *player, struct playback_engine *en
     if (old_wanted) IMediaPlaybackItem_Release( old_wanted );
     if (!current) return FALSE;
 
-    if (event == ENGINE_OPENED) apply_volume( impl );
+    if (event == ENGINE_OPENED)
+    {
+        apply_volume( impl );
+        apply_rate( impl );
+    }
     if (position) playback_engine_set_position( engine, position );
     if (again) playback_engine_set_position( engine, 0 );
     if (play || stop || (again && playing)) apply_playing( impl, engine, !stop );
@@ -683,6 +710,18 @@ static HRESULT set_source( struct media_player *impl, IUnknown *object, IMediaPl
     if (list) IMediaPlaybackList_Release( list );
     if (old) IMediaPlaybackSource_Release( old );
     return hr;
+}
+
+BOOL media_player_has_rates( IMediaPlayer *player )
+{
+    struct media_player *impl = impl_from_IMediaPlayer( player );
+    struct playback_engine *engine;
+
+    EnterCriticalSection( &impl->cs );
+    engine = get_open_engine( impl );
+    LeaveCriticalSection( &impl->cs );
+    if (engine) playback_engine_release( engine );
+    return !!engine;
 }
 
 void media_player_get_video_size( IMediaPlayer *player, UINT32 *width, UINT32 *height )
@@ -1076,6 +1115,7 @@ static HRESULT WINAPI media_player_put_PlaybackRate( IMediaPlayer *iface, DOUBLE
     if (impl->closed) hr = E_ABORT;
     else set_rate( impl, value );
     LeaveCriticalSection( &impl->cs );
+    if (SUCCEEDED(hr)) apply_rate( impl );
     return hr;
 }
 
@@ -1236,7 +1276,7 @@ static HRESULT WINAPI media_player_Play( IMediaPlayer *iface )
     else
     {
         impl->play_called = TRUE;
-        if (!impl->source_failed) set_rate( impl, 1.0 );
+        if (!impl->source_failed && !impl->engine && !impl->list) set_rate( impl, 1.0 ); /* with a source it stays */
         from_start = impl->ended;
         engine = get_open_engine( impl );
     }
@@ -1271,7 +1311,7 @@ static HRESULT WINAPI media_player_Pause( IMediaPlayer *iface )
         }
         impl->play_called = FALSE;
         impl->start_cancelled = TRUE;
-        if (!impl->source_failed) set_rate( impl, 1.0 );
+        if (!impl->source_failed && !impl->engine && !impl->list) set_rate( impl, 1.0 ); /* with a source it stays */
         engine = get_open_engine( impl );
     }
     LeaveCriticalSection( &impl->cs );

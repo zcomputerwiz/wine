@@ -116,6 +116,8 @@ extern void handler_list_clear( struct handler_list *list );
 extern HRESULT get_weak_reference( IUnknown *object, IWeakReference **reference );
 extern HRESULT resolve_player( IWeakReference *reference, IMediaPlayer **player );
 extern BOOL media_player_is_closed( IMediaPlayer *player );
+/* whether a source is open that can be played at other rates */
+extern BOOL media_player_has_rates( IMediaPlayer *player );
 extern void media_player_get_video_size( IMediaPlayer *player, UINT32 *width, UINT32 *height );
 
 extern HRESULT media_session_create( IMediaPlayer *player, IMediaPlaybackSession **out );
@@ -142,6 +144,7 @@ extern HRESULT playback_engine_open( struct playback_engine *engine );
 extern void playback_engine_close( struct playback_engine *engine );
 extern HRESULT playback_engine_play( struct playback_engine *engine, BOOL play );
 extern void playback_engine_set_volume( struct playback_engine *engine, DOUBLE volume, BOOL muted );
+extern void playback_engine_set_rate( struct playback_engine *engine, DOUBLE rate );
 extern HRESULT playback_engine_set_position( struct playback_engine *engine, INT64 position );
 extern BOOL playback_engine_get_position( struct playback_engine *engine, INT64 *position );
 /* 0 before ENGINE_OPENED, and for a source without pictures */

@@ -2201,6 +2201,83 @@ static void test_playing_list( const WCHAR *path )
 }
 
 /* a second of silence, muted */
+/* a file of 1 s */
+static void test_playing_rates( const WCHAR *path )
+{
+    IMediaPlaybackSession2 *session2;
+    IMediaPlaybackSession *session;
+    IMediaPlayer *player = create_player();
+    TimeSpan start, end;
+    IMediaPlayer3 *player3;
+    boolean flag;
+    double rate;
+    HRESULT hr;
+    BOOL ret;
+
+    hr = IMediaPlayer_QueryInterface( player, &IID_IMediaPlayer3, (void **)&player3 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer3_get_PlaybackSession( player3, &session );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackSession_QueryInterface( session, &IID_IMediaPlaybackSession2, (void **)&session2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IMediaPlaybackSession_Release( session );
+    IMediaPlayer3_Release( player3 );
+
+    /* the rate from before the source is gone */
+    hr = IMediaPlayer_put_PlaybackRate( player, 2.0 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = set_file_source( player, path );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ret = wait_state( player, MediaPlayerState_Paused );
+    ok( ret, "it does not open.\n" );
+    hr = IMediaPlayer_get_PlaybackRate( player, &rate );
+    ok( hr == S_OK && rate == 1.0, "got hr %#lx, %f.\n", hr, rate );
+    flag = 2;
+    hr = IMediaPlaybackSession2_IsSupportedPlaybackRateRange( session2, 0.125, 8.0, &flag );
+    ok( hr == S_OK && flag == TRUE, "got hr %#lx, %d.\n", hr, flag );
+    flag = 2;
+    hr = IMediaPlaybackSession2_IsSupportedPlaybackRateRange( session2, -1.0, 1.0, &flag );
+    ok( hr == S_OK && !flag, "got hr %#lx, %d.\n", hr, flag );
+    IMediaPlaybackSession2_Release( session2 );
+
+    /* it stays over Play() and Pause() */
+    hr = IMediaPlayer_put_PlaybackRate( player, 0.25 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer_Play( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ret = wait_state( player, MediaPlayerState_Playing );
+    ok( ret, "it does not play.\n" );
+    Sleep( 200 );
+    hr = IMediaPlayer_get_Position( player, &start );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    Sleep( 400 );
+    hr = IMediaPlayer_get_Position( player, &end );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( end.Duration - start.Duration > 500000 && end.Duration - start.Duration < 3000000, "got %s to %s.\n",
+        wine_dbgstr_longlong( start.Duration ), wine_dbgstr_longlong( end.Duration ) );
+    hr = IMediaPlayer_Pause( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ret = wait_state( player, MediaPlayerState_Paused );
+    ok( ret, "it does not stop.\n" );
+    hr = IMediaPlayer_Play( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ret = wait_state( player, MediaPlayerState_Playing );
+    ok( ret, "it does not play.\n" );
+    hr = IMediaPlayer_get_PlaybackRate( player, &rate );
+    ok( hr == S_OK && rate == 0.25, "got hr %#lx, %f.\n", hr, rate );
+
+    /* to the end at the highest rate */
+    hr = IMediaPlayer_put_PlaybackRate( player, 8.0 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ret = wait_state( player, MediaPlayerState_Paused );
+    ok( ret, "it does not end.\n" );
+    hr = IMediaPlayer_get_Position( player, &end );
+    ok( hr == S_OK && end.Duration == 10000000, "got hr %#lx, %s.\n", hr, wine_dbgstr_longlong( end.Duration ) );
+    hr = IMediaPlayer_get_PlaybackRate( player, &rate );
+    ok( hr == S_OK && rate == 8.0, "got hr %#lx, %f.\n", hr, rate );
+    IMediaPlayer_Release( player );
+}
+
 static void test_playing(void)
 {
     static const TimeSpan second = {10000000}, half = {5000000};
@@ -2332,6 +2409,7 @@ static void test_playing(void)
 
     test_sources( path );
     test_playing_list( path );
+    test_playing_rates( path );
 
     /* a file that is no media: closed again */
     write_file( other, "This is no sound", 16, 100000 );

@@ -46,6 +46,7 @@ struct playback_engine
     TP_TIMER *timer;             /* tells the player that the position goes on */
     TP_TIMER *picture_timer;     /* takes the pictures when nobody else does */
     ULONGLONG picture_time;      /* when somebody did */
+    BOOL pictures;               /* that timer runs */
     UINT timer_changes;          /* how often they were set */
     BOOL closed, opened;
     BOOL audio_only;             /* the pictures could not be opened, the sound may be */
@@ -54,6 +55,7 @@ struct playback_engine
     BOOL seeking;                /* the media engine may still tell the position from before a seek */
     INT64 seek_target;
     ULONGLONG seek_time;
+    DOUBLE rate, seek_rate;      /* the one now, and the highest one since the seek */
     SRWLOCK frame_lock;
     IWICBitmap *frame;           /* the media engine puts the picture there */
 };
@@ -98,7 +100,13 @@ static BOOL tell_player( struct playback_engine *impl, enum engine_event event, 
 }
 
 #define PICTURE_TICK_MS 20
+#define PICTURE_FAST_TICK_MS 5 /* at more than twice the speed */
 #define PICTURE_IDLE_MS 100
+
+static UINT get_picture_tick( const struct playback_engine *impl )
+{
+    return impl->rate > 2.0 ? PICTURE_FAST_TICK_MS : PICTURE_TICK_MS;
+}
 
 static void set_timer( struct playback_engine *impl, BOOL enable )
 {
@@ -109,7 +117,8 @@ static void set_timer( struct playback_engine *impl, BOOL enable )
     impl->timer_changes++;
     if (impl->timer) SetThreadpoolTimer( impl->timer, enable ? &time : NULL, enable ? 250 : 0, 0 );
     if (!impl->width) enable = FALSE;
-    if (impl->picture_timer) SetThreadpoolTimer( impl->picture_timer, enable ? &time : NULL, enable ? PICTURE_TICK_MS : 0, 0 );
+    impl->pictures = enable;
+    if (impl->picture_timer) SetThreadpoolTimer( impl->picture_timer, enable ? &time : NULL, enable ? get_picture_tick( impl ) : 0, 0 );
     LeaveCriticalSection( &impl->cs );
 }
 
@@ -143,6 +152,7 @@ static void CALLBACK timer_tick( TP_CALLBACK_INSTANCE *instance, void *context, 
     if (impl->timer && changes == impl->timer_changes)
     {
         SetThreadpoolTimer( impl->timer, NULL, 0, 0 );
+        impl->pictures = FALSE;
         if (impl->picture_timer) SetThreadpoolTimer( impl->picture_timer, NULL, 0, 0 );
     }
     LeaveCriticalSection( &impl->cs );
@@ -525,6 +535,7 @@ HRESULT playback_engine_create( IMediaPlayer *player, IUnknown *object, struct p
     impl->IMFMediaEngineNotify_iface.lpVtbl = &notify_vtbl;
     impl->IMFMediaEngineExtension_iface.lpVtbl = &extension_vtbl;
     impl->ref = 1;
+    impl->rate = impl->seek_rate = 1.0;
     impl->timer = CreateThreadpoolTimer( timer_tick, impl, NULL );
     impl->picture_timer = CreateThreadpoolTimer( picture_tick, impl, NULL );
     impl->object = object;
@@ -606,6 +617,31 @@ void playback_engine_set_volume( struct playback_engine *impl, DOUBLE volume, BO
     IMFMediaEngineEx_Release( engine );
 }
 
+void playback_engine_set_rate( struct playback_engine *impl, DOUBLE rate )
+{
+    IMFMediaEngineEx *engine;
+    HRESULT hr;
+
+    if (!(engine = get_engine( impl ))) return;
+    if (rate < 0.0)
+    {
+        FIXME( "rate %f: playing backwards is not supported, it stands still.\n", rate );
+        rate = 0.0;
+    }
+    EnterCriticalSection( &impl->cs );
+    impl->rate = rate;
+    impl->seek_rate = max( impl->seek_rate, rate );
+    if (impl->pictures && impl->picture_timer)
+    {
+        LARGE_INTEGER due = {.QuadPart = -10000};
+        FILETIME time = {due.LowPart, due.HighPart};
+        SetThreadpoolTimer( impl->picture_timer, &time, get_picture_tick( impl ), 0 );
+    }
+    LeaveCriticalSection( &impl->cs );
+    if (FAILED(hr = IMFMediaEngineEx_SetPlaybackRate( engine, rate ))) WARN( "engine %p, rate %f, hr %#lx.\n", impl, rate, hr );
+    IMFMediaEngineEx_Release( engine );
+}
+
 /* On Windows the new position is told at once. The media engine tells the old one until its clock has started anew, also with "seeked". */
 #define SEEK_MAX_MS 2000
 
@@ -621,6 +657,7 @@ HRESULT playback_engine_set_position( struct playback_engine *impl, INT64 positi
     impl->seeking = TRUE;
     impl->seek_target = position;
     impl->seek_time = GetTickCount64();
+    impl->seek_rate = impl->rate;
     LeaveCriticalSection( &impl->cs );
     if (FAILED(hr = IMFMediaEngineEx_SetCurrentTime( engine, position / 10000000.0 )))
     {
@@ -632,8 +669,8 @@ HRESULT playback_engine_set_position( struct playback_engine *impl, INT64 positi
     return hr;
 }
 
-/* In the critical section: where the last seek went, as long as the media engine is not there. The upper limit takes the time that has gone
- * by for time played: right for the rate 1 only, the one there is.
+/* In the critical section: where the last seek went, as long as the media engine is not there. The upper limit is the time that can have
+ * been played since then.
  * While it is paused the media engine tells the target at once, but its clock has the old time again when it is played: the seek is not over. */
 static INT64 check_seek( struct playback_engine *impl, INT64 position, BOOL paused )
 {
@@ -643,7 +680,7 @@ static INT64 check_seek( struct playback_engine *impl, INT64 position, BOOL paus
     if (!impl->seeking) return position;
     if (paused && position >= impl->seek_target - 1 && position <= impl->seek_target + 1) return impl->seek_target;
     elapsed = (GetTickCount64() - impl->seek_time) * 10000;
-    if (elapsed < SEEK_MAX_MS * 10000 && (position < impl->seek_target || position > impl->seek_target + elapsed + tolerance)) return impl->seek_target;
+    if (elapsed < SEEK_MAX_MS * 10000 && (position < impl->seek_target || position > impl->seek_target + elapsed * impl->seek_rate + tolerance)) return impl->seek_target;
     impl->seeking = FALSE;
     return position;
 }

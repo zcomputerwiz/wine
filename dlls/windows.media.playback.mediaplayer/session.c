@@ -951,11 +951,16 @@ static HRESULT WINAPI session2_GetSeekableRanges( IMediaPlaybackSession2 *iface,
 static HRESULT WINAPI session2_IsSupportedPlaybackRateRange( IMediaPlaybackSession2 *iface, DOUBLE rate1, DOUBLE rate2, boolean *value )
 {
     struct session *impl = impl_from_IMediaPlaybackSession2( iface );
-    HRESULT hr = check_open( impl );
+    IMediaPlayer *player;
+    HRESULT hr;
 
     TRACE( "iface %p, rate1 %f, rate2 %f, value %p.\n", iface, rate1, rate2, value );
-    if (SUCCEEDED(hr)) *value = FALSE;
-    return hr;
+    if (FAILED(hr = check_open( impl ))) return hr;
+    if (FAILED(hr = resolve_player( impl->player, &player ))) return hr;
+    /* Windows plays videos backwards, too */
+    *value = rate1 >= 0.0 && rate1 <= 8.0 && rate2 >= 0.0 && rate2 <= 8.0 && media_player_has_rates( player );
+    IMediaPlayer_Release( player );
+    return S_OK;
 }
 
 static const IMediaPlaybackSession2Vtbl session2_vtbl =
