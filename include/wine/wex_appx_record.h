@@ -7,7 +7,7 @@
  * so that no third, more lenient reader decides what a record declares. It allocates nothing and works on a
  * record's UTF-16 text in memory. Static inline: the users are the server (Unix) and PE programs.
  *
- * wex_record_check (through wex_record_valid_declarations) needs about 20 KB of stack: call it on a thread with an
+ * wex_record_check (through wex_record_valid_declarations) needs about 36 KB of stack: call it on a thread with an
  * ordinary stack (the default 1 MB of a PE thread, the server's main thread), never on a small worker stack.
  *
  * Copyright 2026 WineExplorer contributors
@@ -45,7 +45,7 @@
 #define WEX_RECORD_APPS_MAX          100    /* the manifest schema's limit of applications in a package */
 #define WEX_RECORD_SERVICES_MAX      256
 #define WEX_RECORD_FULLTRUST_MAX     256
-#define WEX_RECORD_FILE_TYPES_MAX    512    /* x-filetype lines of a package */
+#define WEX_RECORD_FILE_TYPES_MAX    512    /* x-filetype lines of a package; never smaller: a record with more is corrupt */
 #define WEX_RECORD_FILE_TYPE_NAME_MAX 100   /* the manifest schema's limit of an association's name */
 #define WEX_RECORD_EXTENSION_MAX     64     /* the manifest schema's limit of a file type, with its dot */
 #define WEX_RECORD_MAX_BYTES         (512 * 1024)   /* a record file, for every reader (the server included) */
@@ -192,8 +192,9 @@ static inline int wex_record_valid_app_id( const struct wex_record_field *id )
     return 1;
 }
 
-/* the file types no application may take (as Windows refuses them for a package): opening one runs something, or
- * changes the system */
+/* The file types no application is offered for: opening one runs something, or changes the system. This is policy and may
+ * change: whoever writes the types (wexappx) or uses them (what registers and offers them) skips such a type. It never
+ * decides whether a record is valid, or a longer list would make installed packages unusable. */
 static inline int wex_record_forbidden_extension( const struct wex_record_field *ext )
 {
     static const char * const forbidden[] =
@@ -210,8 +211,8 @@ static inline int wex_record_forbidden_extension( const struct wex_record_field 
     return 0;
 }
 
-/* a file type an application opens: one dot at the start, then printable characters that can stand in a file name; no
- * other dot, no space, and not a type that is forbidden */
+/* the form of a file type an application opens: one dot at the start, then printable characters that can stand in a file
+ * name; no other dot and no space */
 static inline int wex_record_valid_extension( const struct wex_record_field *ext )
 {
     size_t i;
@@ -225,7 +226,7 @@ static inline int wex_record_valid_extension( const struct wex_record_field *ext
             ch == '>' || ch == '|' || ch == '?' || ch == '*' || ch == '%')
             return 0;
     }
-    return !wex_record_forbidden_extension( ext );
+    return 1;
 }
 
 /* the name of a file type association: letters, digits and "-._+", as the manifest schema has it */
