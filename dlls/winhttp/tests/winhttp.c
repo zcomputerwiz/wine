@@ -8387,6 +8387,7 @@ struct cut_server
 {
     SOCKET s;
     const char *reply;
+    BOOL reset;
 };
 
 static DWORD CALLBACK cut_server_thread( void *arg )
@@ -8406,8 +8407,12 @@ static DWORD CALLBACK cut_server_thread( void *arg )
         if (strstr( buf, "\r\n\r\n" )) break;
     }
     send( c, srv->reply, strlen( srv->reply ), 0 );
-    Sleep( 300 ); /* the client has read this much when the connection is reset */
-    setsockopt( c, SOL_SOCKET, SO_LINGER, (char *)&linger, sizeof(linger) );
+    if (srv->reset)
+    {
+        Sleep( 300 ); /* the client has read this much when the connection is reset */
+        setsockopt( c, SOL_SOCKET, SO_LINGER, (char *)&linger, sizeof(linger) );
+    }
+    else shutdown( c, SD_SEND );
     closesocket( c );
     return 0;
 }
@@ -8438,6 +8443,7 @@ static void test_reset_in_headers(void)
     {
         winetest_push_context( "%u", i );
         srv.reply = replies[i];
+        srv.reset = i != 3;
         srv.s = socket( AF_INET, SOCK_STREAM, 0 );
         memset( &addr, 0, sizeof(addr) );
         addr.sin_family = AF_INET;
@@ -8459,6 +8465,8 @@ static void test_reset_in_headers(void)
         ok( ret, "got %lu\n", GetLastError() );
 
         ret = WinHttpReceiveResponse( req, NULL );
+        if (!srv.reset)
+            ok( !ret, "received a response without the terminating blank line\n" );
         for (total = 0; ret; total += count)
         {
             count = 0;
