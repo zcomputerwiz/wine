@@ -202,7 +202,7 @@ tests)
         "$build/server/wineserver" -w
         exit
     fi
-    if [[ $phase != custom-* && $phase != bench-* && $phase != ship-* && $phase != contend-* && $phase != kill-* ]]; then
+    if [[ $phase != custom-* && $phase != bench-* && $phase != ship-* && $phase != contend-* && $phase != kill-* && $phase != cwd-* ]]; then
         for arch in x86_64-windows i386-windows; do
             for suite in ntdll:directory ntdll:file kernel32:file kernelbase:file shell32:shlfileop; do
                 date
@@ -222,7 +222,8 @@ tests)
             scenarios=(blocked recycle stress bench)
             if [[ $phase == *-after ]]; then scenarios+=(terminate fault); fi
             if [[ $phase == bench-* ]]; then scenarios=(bench); fi
-            if [[ $phase == verify-* ]]; then scenarios=(blocked recycle stress terminate fault slow killcalls); fi
+            if [[ $phase == verify-* ]]; then scenarios=(blocked recycle stress terminate fault slow killcalls cwd); fi
+            if [[ $phase == cwd-* ]]; then scenarios=(cwd); fi
             if [[ $phase == ship-* ]]; then scenarios=(attrs nodump); fi
             if [[ $phase == contend-* ]]; then scenarios=(contend); fi
             if [[ $phase == kill-* ]]; then scenarios=(killcalls); fi
@@ -251,6 +252,22 @@ tests)
                     slow)
                         timeout --foreground --signal=TERM 120 env LD_PRELOAD="$run/dirlock-preload.so" DIRLOCK_SLOW=1 \
                             "$build/wine" "$run/dirlock-$cpu.exe" slow >result.log 2>&1 || status=$? ;;
+                    cwd)
+                        timeout --foreground --signal=TERM 120 env LD_PRELOAD="$run/dirlock-preload.so" DIRLOCK_SLOW=1 \
+                            "$build/wine" "$run/dirlock-$cpu.exe" cwd >result.log 2>&1 &
+                        for ((i = 0; i < 600; i++)); do [[ ! -e check ]] || break; sleep 0.1; done
+                        kept=0; threads=0
+                        for pid in $(pgrep -f "^$run/dirlock-$cpu.exe cwd"); do
+                            for t in /proc/$pid/task/*; do
+                                threads=$((threads + 1))
+                                case $(readlink "$t/cwd") in */slow) kept=$((kept + 1)) ;; esac
+                            done
+                        done
+                        : >checked
+                        wait $! || status=$?
+                        if ((threads < 2)); then status=99; fi
+                        if ((kept)); then status=1; fi
+                        printf '%s threads, %s of them still in the folder of a finished listing\n' "$threads" "$kept" >>result.log ;;
                     nodump)
                         "$build/server/wineserver" -w
                         timeout --foreground --signal=TERM 120 env LD_PRELOAD="$run/dirlock-preload.so" DIRLOCK_NODUMP=1 \

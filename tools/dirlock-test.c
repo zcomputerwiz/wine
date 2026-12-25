@@ -166,6 +166,57 @@ static int regression( BOOL recycle, BOOL terminate )
     return 0;
 }
 
+static HANDLE cwd_go, cwd_done, cwd_end, cwd_late;
+
+static DWORD WINAPI cwd_latecomer( void *arg )
+{
+    WaitForSingleObject( cwd_go, INFINITE );
+    healthy( NULL );
+    SetEvent( cwd_done );
+    WaitForSingleObject( cwd_end, INFINITE );
+    return 0;
+}
+
+static DWORD WINAPI cwd_first( void *arg )
+{
+    HANDLE dir;
+
+    healthy( NULL ); /* finds out that getxattrat is missing */
+    healthy( NULL );
+    cwd_late = CreateThread( NULL, 0, cwd_latecomer, NULL, 0, NULL );
+    check( cwd_late != NULL, "create the second thread" );
+    dir = dir_open( L"slow" );
+    SetEvent( arg );
+    while (next( dir, L"file*.dat", FALSE ) >= 0) ;
+    return !CloseHandle( dir );
+}
+
+/* A thread shares the working directory of the one that created it until its own first query. That query
+ * must not keep the directory in which the other one is just then. The script looks at /proc. */
+static int cwd(void)
+{
+    HANDLE thread, busy = CreateEventW( NULL, TRUE, FALSE, NULL );
+    unsigned int i;
+
+    setup( L"healthy", 1 );
+    setup( L"slow", 32 );
+    cwd_go = CreateEventW( NULL, TRUE, FALSE, NULL );
+    cwd_done = CreateEventW( NULL, TRUE, FALSE, NULL );
+    cwd_end = CreateEventW( NULL, TRUE, FALSE, NULL );
+    thread = CreateThread( NULL, 0, cwd_first, busy, 0, NULL );
+    check( WaitForSingleObject( busy, 10000 ) == WAIT_OBJECT_0, "first thread is busy" );
+    Sleep( 200 );
+    SetEvent( cwd_go );
+    check( WaitForSingleObject( cwd_done, 10000 ) == WAIT_OBJECT_0, "second thread lists" );
+    check( WaitForSingleObject( thread, 0 ) == WAIT_TIMEOUT, "while the first one is still busy" );
+    check( WaitForSingleObject( thread, 20000 ) == WAIT_OBJECT_0, "join first thread" );
+    touch( L"check" );
+    for (i = 0; i < 1000 && GetFileAttributesW( L"checked" ) == INVALID_FILE_ATTRIBUTES; i++) Sleep( 10 );
+    SetEvent( cwd_end );
+    check( WaitForSingleObject( cwd_late, 5000 ) == WAIT_OBJECT_0, "join second thread" );
+    return i == 1000;
+}
+
 static DWORD WINAPI churn( void *arg )
 {
     WCHAR name[32];
@@ -732,6 +783,7 @@ int main( int argc, char **argv )
     if (argc == 4 && !strcmp( argv[1], "cost" )) return measure_cost( argv[2], atoi( argv[3] ) );
     check( query_dir && argc == 2, "initialize" );
     if (!strcmp( argv[1], "killcalls" )) return killcalls();
+    if (!strcmp( argv[1], "cwd" )) return cwd();
     if (!strcmp( argv[1], "slow" )) return slow();
     if (!strcmp( argv[1], "attrs" )) return attrs();
     if (!strcmp( argv[1], "contend" )) return contend();
