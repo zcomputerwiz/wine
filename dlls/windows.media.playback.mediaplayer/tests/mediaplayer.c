@@ -2208,6 +2208,39 @@ static void test_playing_list( const WCHAR *path )
     release_list( list, vector );
     IMediaPlayer_Release( player );
 
+    /* the list is emptied while the player is on its way to an item: that one does not play */
+    for (i = 0; i < 12; i++)
+    {
+        winetest_push_context( "emptied after %u us", i * 100 );
+        player = create_player();
+        list = create_list( path, "...", &vector );
+        put_list( player, list );
+        hr = IMediaPlayer_Play( player );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ret = wait_state( player, MediaPlayerState_Playing );
+        ok( ret, "it does not play.\n" );
+        hr = IMediaPlaybackList_MoveNext( list, &item );
+        ok( hr == S_OK && item == list_items[1], "got hr %#lx, %p.\n", hr, item );
+        if (item) IMediaPlaybackItem_Release( item );
+        QueryPerformanceCounter( &from );
+        do QueryPerformanceCounter( &now );
+        while ((now.QuadPart - from.QuadPart) * 1000000 / frequency.QuadPart < i * 100);
+        hr = IVector_MediaPlaybackItem_Clear( vector );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        Sleep( 200 );
+        hr = IMediaPlayer_get_CurrentState( player, &state );
+        ok( hr == S_OK && state == MediaPlayerState_Paused, "got hr %#lx, %d.\n", hr, state );
+        put_list( player, NULL );
+        ret = wait_state( player, MediaPlayerState_Closed );
+        ok( ret, "it is not closed.\n" );
+        EnterCriticalSection( &list_cs );
+        list_log[0] = 0;
+        LeaveCriticalSection( &list_cs );
+        release_list( list, vector );
+        IMediaPlayer_Release( player );
+        winetest_pop_context();
+    }
+
     /* over and over; then an item comes after the end */
     player = create_player();
     list = create_list( path, ".", &vector );

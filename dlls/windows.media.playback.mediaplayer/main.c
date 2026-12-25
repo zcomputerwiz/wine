@@ -777,13 +777,24 @@ HRESULT media_player_move( IMediaPlayer *player, IMediaPlaybackList *list, enum 
 void media_player_list_changed( IMediaPlayer *player, IMediaPlaybackList *list )
 {
     struct media_player *impl = impl_from_IMediaPlayer( player );
-    IMediaPlaybackItem *next, *old_wanted = NULL, *old_item = NULL, *old_shown = NULL;
+    IMediaPlaybackItem *next, *old_wanted = NULL, *old_item = NULL, *old_shown = NULL, *dropped = NULL;
     struct playback_engine *old_engine = NULL;
 
     EnterCriticalSection( &impl->cs );
     if (!impl->closed && impl->list == list)
     {
         impl->failures = 0;
+        if (impl->wanted && !media_list_contains( list, impl->wanted ))
+        {
+            if ((next = media_list_pick( list, LIST_FIRST, NULL, 0, FALSE ))) IMediaPlaybackItem_Release( next );
+            else
+            {
+                /* it was removed before it was open, and there is no other */
+                dropped = impl->wanted;
+                impl->wanted = NULL;
+                impl->list_idle = TRUE;
+            }
+        }
         if (impl->wanted)
         {
             if (!media_list_contains( list, impl->wanted ) && (next = media_list_pick( list, LIST_FIRST, NULL, 0, FALSE )))
@@ -814,6 +825,7 @@ void media_player_list_changed( IMediaPlayer *player, IMediaPlaybackList *list )
     }
     LeaveCriticalSection( &impl->cs );
     close_engine( old_engine );
+    if (dropped) IMediaPlaybackItem_Release( dropped );
     if (old_wanted) IMediaPlaybackItem_Release( old_wanted );
     if (old_item) IMediaPlaybackItem_Release( old_item );
     if (old_shown) IMediaPlaybackItem_Release( old_shown );
