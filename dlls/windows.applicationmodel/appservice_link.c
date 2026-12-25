@@ -185,6 +185,21 @@ static BOOL may_start_broker(void)
     return ok;
 }
 
+/* The broker is an ordinary program of the user. An elevated program hosts and launches nothing through it: it would act
+ * for whoever the broker names. It may open a service, as on Windows. The process token is asked, never a thread's; one
+ * that does not answer counts as elevated. */
+static BOOL process_is_elevated(void)
+{
+    TOKEN_ELEVATION elevation = { 1 };
+    HANDLE token;
+    DWORD len;
+
+    if (!OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY, &token )) return TRUE;
+    if (!GetTokenInformation( token, TokenElevation, &elevation, sizeof(elevation), &len )) elevation.TokenIsElevated = 1;
+    CloseHandle( token );
+    return elevation.TokenIsElevated != 0;
+}
+
 /* The session starter (WineExplorer: wexhost's WexAppServiceStartBroker, a D-Bus-activated service of the user's
  * session bus): it starts system32's broker with the session's own token, whatever this process's token is, one
  * start at a time. FALSE when there is no starter (a prefix without WineExplorer's session, the tests' prefixes). */
@@ -794,6 +809,17 @@ static void dispatch( const struct appservice_header *hdr, const BYTE *payload, 
         if (!(ctl = find_ctl( hdr->request_id, hdr->kind ))) break;
         list_remove( &ctl->entry );
         list_init( &ctl->entry );
+        /* a refused registration ends here, before the next message is read: the thread that waits for the answer may
+         * only get to it after an INCOMING. Not while another registration waits: the callback is that one's now. */
+        if (hdr->kind == APPSERVICE_HOSTED && hdr->status)
+        {
+            struct ctl_wait *other;
+            BOOL waiting = FALSE;
+
+            LIST_FOR_EACH_ENTRY( other, &ctl_waits, struct ctl_wait, entry )
+                if (other->answer == APPSERVICE_HOSTED) waiting = TRUE;
+            if (!waiting) host_callback = NULL;
+        }
         ctl->status = hdr->status;
         ctl->flags = hdr->flags;
         /* the end opens here, before any chunk of its can be read */
@@ -1099,6 +1125,11 @@ HRESULT as_link_launch( const WCHAR *app, UINT32 app_len, const WCHAR *group, UI
     UINT32 status = E_FAIL;
 
     if (app_len > APPSERVICE_NAME_MAX || group_len > APPSERVICE_GROUP_MAX) return E_INVALIDARG;
+    if (process_is_elevated())
+    {
+        WARN( "an elevated program launches nothing through the app-service broker\n" );
+        return E_ACCESSDENIED;
+    }
     if (!link_get( &status )) return E_FAIL;
     status = E_FAIL;
     if (app_len) memcpy( payload, app, app_len * sizeof(WCHAR) );
@@ -1188,6 +1219,11 @@ static HRESULT host_register_flags( WEX_APPSERVICE_INCOMING callback, void *cont
     UINT32 status = E_FAIL, flags = 0;
 
     if (hosted) *hosted = 0;
+    if (process_is_elevated())
+    {
+        WARN( "an elevated program hosts no app service\n" );
+        return E_ACCESSDENIED;
+    }
     if (!link_get( &status )) return HRESULT_FROM_WIN32( ERROR_SERVICE_NOT_ACTIVE );
     /* set first: an INCOMING may come right after HOSTED */
     EnterCriticalSection( &as_cs );
