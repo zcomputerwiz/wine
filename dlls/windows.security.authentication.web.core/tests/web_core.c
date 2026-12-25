@@ -1027,6 +1027,35 @@ static BOOL wait_pipe( const WCHAR *name )
     return FALSE;
 }
 
+/* a restricted token of the user, or NULL */
+static HANDLE create_restricted_token( HANDLE token )
+{
+    static SID_IDENTIFIER_AUTHORITY world = { SECURITY_WORLD_SID_AUTHORITY }, nt = { SECURITY_NT_AUTHORITY };
+    char buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    TOKEN_USER *user = (TOKEN_USER *)buffer;
+    SID_AND_ATTRIBUTES restrict_sids[5];
+    HANDLE restricted;
+    DWORD len, i;
+    BOOL ret;
+
+    if (!GetTokenInformation( token, TokenUser, buffer, sizeof(buffer), &len )) return NULL;
+    /* restricted: its restricting SIDs are the user's own and the groups the machine's registry grants reading to
+     * (Everyone, Users, Authenticated Users, RESTRICTED), as a sandbox's token carries, so that the child can still
+     * activate the class (the activation registry is readable by Users, not by the user's own SID) and only the
+     * broker's own check refuses it */
+    restrict_sids[0].Sid = user->User.Sid;
+    AllocateAndInitializeSid( &world, 1, SECURITY_WORLD_RID, 0, 0, 0, 0, 0, 0, 0, &restrict_sids[1].Sid );
+    AllocateAndInitializeSid( &nt, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_USERS, 0, 0, 0, 0, 0, 0,
+                              &restrict_sids[2].Sid );
+    AllocateAndInitializeSid( &nt, 1, SECURITY_AUTHENTICATED_USER_RID, 0, 0, 0, 0, 0, 0, 0, &restrict_sids[3].Sid );
+    AllocateAndInitializeSid( &nt, 1, SECURITY_RESTRICTED_CODE_RID, 0, 0, 0, 0, 0, 0, 0, &restrict_sids[4].Sid );
+    for (i = 0; i < ARRAY_SIZE(restrict_sids); i++) restrict_sids[i].Attributes = 0;
+    ret = CreateRestrictedToken( token, 0, 0, NULL, 0, NULL, ARRAY_SIZE(restrict_sids), restrict_sids,
+                                 &restricted );
+    for (i = 1; i < ARRAY_SIZE(restrict_sids); i++) FreeSid( restrict_sids[i].Sid );
+    return ret ? restricted : NULL;
+}
+
 /* B86: a sandboxed process of the user (here below medium integrity) that creates the broker's pipe before the broker
  * runs is refused by the client: its request is not answered by the impostor */
 static void test_broker_impostor(void)
@@ -1035,7 +1064,7 @@ static void test_broker_impostor(void)
     STARTUPINFOA si = { sizeof(si) };
     PROCESS_INFORMATION pi;
     TOKEN_MANDATORY_LABEL label;
-    HANDLE token, low_token;
+    HANDLE token, low_token, restricted;
     char cmd[MAX_PATH * 2], **argv;
     WCHAR name[256];
     DWORD code = 0xdeadbeef, i;
@@ -1080,30 +1109,45 @@ static void test_broker_impostor(void)
     CloseHandle( pi.hProcess );
     CloseHandle( pi.hThread );
 
-    /* the real image with a sandbox's token: only the token check refuses it (the client logs "with a sandbox's
-     * token", which the suite looks for with WINEDEBUG=warn+webcore) */
+    /* the real image with a sandbox's token ends at once, without a pipe */
     i = GetSystemDirectoryA( cmd, MAX_PATH );
     strcpy( cmd + i, "\\tokenbroker.exe" );
     if (!CreateProcessAsUserA( low_token, NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi ))
         skip( "tokenbroker.exe does not start with a low integrity token: %lu.\n", GetLastError() );
     else
     {
-        if (!wait_pipe( name )) skip( "tokenbroker.exe made no pipe with a low integrity token.\n" );
-        else
+        code = WaitForSingleObject( pi.hProcess, 20000 );
+        ok( !code, "the low integrity broker stays.\n" );
+        if (code)
         {
-            /* the suite requires the client's "with a sandbox's token" warning after this line */
-            trace( "B86: the low integrity token broker runs\n" );
-            code = run_child( NULL );
-            ok( (code >> 16) != WebTokenRequestStatus_Success, "the low integrity broker served the request: %#lx.\n",
-                code );
+            TerminateProcess( pi.hProcess, 0 );   /* the test's own child */
+            WaitForSingleObject( pi.hProcess, 5000 );
         }
-        TerminateProcess( pi.hProcess, 0 );
-        WaitForSingleObject( pi.hProcess, 10000 );
+        GetExitCodeProcess( pi.hProcess, &code );
+        ok( code == 1, "the low integrity broker: got %#lx.\n", code );
         CloseHandle( pi.hProcess );
         CloseHandle( pi.hThread );
-        for (i = 0; i < 100 && (WaitNamedPipeW( name, 0 ) || GetLastError() != ERROR_FILE_NOT_FOUND); i++) Sleep( 50 );
+        ok( !WaitNamedPipeW( name, 0 ) && GetLastError() == ERROR_FILE_NOT_FOUND, "a broker's pipe: %lu.\n", GetLastError() );
     }
     CloseHandle( low_token );
+
+    /* a restricted program starts no broker; after it an ordinary one has one, which asks for a sign-in (without a broker
+     * there is no provider) */
+    if (OpenProcessToken( GetCurrentProcess(), TOKEN_ALL_ACCESS, &token ))
+    {
+        if ((restricted = create_restricted_token( token )))
+        {
+            code = run_child( restricted );
+            ok( (code >> 16) == WebTokenRequestStatus_AccountProviderNotAvailable, "restricted: got %#lx.\n", code );
+            ok( !WaitNamedPipeW( name, 0 ) && GetLastError() == ERROR_FILE_NOT_FOUND, "restricted: a broker's pipe: %lu.\n",
+                GetLastError() );
+            CloseHandle( restricted );
+        }
+        else ok( 0, "CreateRestrictedToken failed: %lu.\n", GetLastError() );
+        CloseHandle( token );
+        code = run_child( NULL );
+        ok( (code >> 16) == WebTokenRequestStatus_UserInteractionRequired, "ordinary: got %#lx.\n", code );
+    }
 }
 
 /* one request into a connection to the broker: 0 and the reply's error code, or the error */
@@ -1241,37 +1285,16 @@ static void test_broker_closed( HANDLE token, BOOL restricted )
 static void test_broker_sandboxed(void)
 {
     static SID low = { SID_REVISION, 1, { SECURITY_MANDATORY_LABEL_AUTHORITY }, { SECURITY_MANDATORY_LOW_RID } };
-    char buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
-    TOKEN_USER *user = (TOKEN_USER *)buffer;
-    static SID_IDENTIFIER_AUTHORITY world = { SECURITY_WORLD_SID_AUTHORITY }, nt = { SECURITY_NT_AUTHORITY };
     TOKEN_MANDATORY_LABEL label;
-    SID_AND_ATTRIBUTES restrict_sids[5];
     HANDLE token, restricted, low_token;
-    DWORD len, code, i;
-    BOOL ok_restricted;
+    DWORD code;
 
     if (!OpenProcessToken( GetCurrentProcess(), TOKEN_ALL_ACCESS, &token ))
     {
         ok( 0, "OpenProcessToken failed: %lu.\n", GetLastError() );
         return;
     }
-    GetTokenInformation( token, TokenUser, buffer, sizeof(buffer), &len );
-
-    /* restricted: its restricting SIDs are the user's own and the groups the machine's registry grants reading to
-     * (Everyone, Users, Authenticated Users, RESTRICTED), as a sandbox's token carries, so that the child can still
-     * activate the class (the activation registry is readable by Users, not by the user's own SID) and only the
-     * broker's own check refuses it */
-    restrict_sids[0].Sid = user->User.Sid;
-    AllocateAndInitializeSid( &world, 1, SECURITY_WORLD_RID, 0, 0, 0, 0, 0, 0, 0, &restrict_sids[1].Sid );
-    AllocateAndInitializeSid( &nt, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_USERS, 0, 0, 0, 0, 0, 0,
-                              &restrict_sids[2].Sid );
-    AllocateAndInitializeSid( &nt, 1, SECURITY_AUTHENTICATED_USER_RID, 0, 0, 0, 0, 0, 0, 0, &restrict_sids[3].Sid );
-    AllocateAndInitializeSid( &nt, 1, SECURITY_RESTRICTED_CODE_RID, 0, 0, 0, 0, 0, 0, 0, &restrict_sids[4].Sid );
-    for (i = 0; i < ARRAY_SIZE(restrict_sids); i++) restrict_sids[i].Attributes = 0;
-    ok_restricted = CreateRestrictedToken( token, 0, 0, NULL, 0, NULL, ARRAY_SIZE(restrict_sids), restrict_sids,
-                                           &restricted );
-    for (i = 1; i < ARRAY_SIZE(restrict_sids); i++) FreeSid( restrict_sids[i].Sid );
-    if (ok_restricted)
+    if ((restricted = create_restricted_token( token )))
     {
         ok( IsTokenRestricted( restricted ), "not restricted.\n" );
         code = run_child( restricted );

@@ -125,30 +125,17 @@ static BOOL server_is_own_broker( HANDLE pipe, const SID *own )
     return ret;
 }
 
-/* The user's shell starts the broker, with its own token and environment, also for an elevated program: FALSE when there
- * is no shell to ask (*found FALSE), or when it does not start one. */
-static BOOL start_broker_shell( BOOL *found )
-{
-    HRESULT hr = wex_shell_start_ask( WEX_SHELL_START_TOKEN_BROKER, NULL, NULL, SHELL_ANSWER_WAIT_MS, NULL, found );
-
-    if (!*found) TRACE( "no shell to start the token broker: %#lx\n", hr );
-    else if (FAILED(hr)) WARN( "the shell does not start the token broker: %#lx\n", hr );
-    return *found && SUCCEEDED(hr);
-}
-
-/* Without a shell the program starts it itself. The broker does not run elevated: where elevation is enforced, one that an
- * elevated program starts ends at once, and waiting for its pipe would only delay the answer. */
+/* The broker runs with an ordinary token: neither a sandbox's (restricted, AppContainer, below medium integrity) nor, where
+ * elevation is enforced, an elevated one. Another one ends at once, and waiting for its pipe would only delay the answer. */
 static BOOL may_start_broker( void )
 {
-    TOKEN_ELEVATION elevation = { 1 };
     HANDLE token;
-    DWORD len;
+    BOOL ret;
 
-    if (!__wine_elevation_enforced()) return TRUE;
     if (!OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY, &token )) return FALSE;
-    if (!GetTokenInformation( token, TokenElevation, &elevation, sizeof(elevation), &len )) elevation.TokenIsElevated = 1;
+    ret = __wine_elevation_enforced() ? wex_token_is_ordinary_unelevated( token ) : wex_token_is_ordinary( token );
     CloseHandle( token );
-    return !elevation.TokenIsElevated;
+    return ret;
 }
 
 static BOOL start_broker( void )
@@ -161,7 +148,7 @@ static BOOL start_broker( void )
 
     if (!may_start_broker())
     {
-        WARN( "no token broker runs, and an elevated program does not start it\n" );
+        WARN( "no token broker runs, and an elevated or sandboxed program does not start it\n" );
         return FALSE;
     }
     if (!(len = GetSystemDirectoryW( path, MAX_PATH )) || len + ARRAY_SIZE(name) > MAX_PATH) return FALSE;
@@ -174,6 +161,24 @@ static BOOL start_broker( void )
     CloseHandle( pi.hThread );
     CloseHandle( pi.hProcess );
     return TRUE;
+}
+
+/* The user's shell starts the broker, with its own token and environment, also for an elevated program. When there is no
+ * shell, or it cannot (busy, no answer, one that does not know the request), the program does, if it may. *shell: the shell
+ * has started one. */
+static BOOL start_broker_shell_first( BOOL *shell )
+{
+    HRESULT hr = wex_shell_start_ask( WEX_SHELL_START_TOKEN_BROKER, NULL, NULL, SHELL_ANSWER_WAIT_MS, NULL, shell );
+
+    if (*shell && SUCCEEDED(hr)) return TRUE;
+    if (!*shell) TRACE( "no shell to start the token broker: %#lx\n", hr );
+    else
+    {
+        WARN( "the shell does not start the token broker: %#lx\n", hr );
+        *shell = FALSE;
+        if (hr == E_ACCESSDENIED) return FALSE;
+    }
+    return start_broker();
 }
 
 /* the user's broker, started when it does not run */
@@ -198,7 +203,7 @@ static HANDLE connect_broker( const SID *own )
         if (!started)
         {
             /* no broker to wait for: the call is answered as without one at once */
-            if (!start_broker_shell( &shell ) && (shell || !start_broker())) return INVALID_HANDLE_VALUE;
+            if (!start_broker_shell_first( &shell )) return INVALID_HANDLE_VALUE;
             started = TRUE;
             start = GetTickCount();  /* the shell's answer took its own time */
         }
@@ -206,7 +211,7 @@ static HANDLE connect_broker( const SID *own )
         {
             /* the last broker may just have been ending, without its pipe but still running for the shell */
             again = TRUE;
-            if (!start_broker_shell( &shell )) return INVALID_HANDLE_VALUE;
+            if (!start_broker_shell_first( &shell )) return INVALID_HANDLE_VALUE;
             start = GetTickCount();
         }
         else Sleep( 50 );
