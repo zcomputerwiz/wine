@@ -47,6 +47,7 @@ struct storage_item
     IStorageFolderQueryOperations IStorageFolderQueryOperations_iface;
     IStorageItemProperties IStorageItemProperties_iface;
     IStorageFilePropertiesWithAvailability IStorageFilePropertiesWithAvailability_iface;
+    IStorageItemPropertiesWithProvider IStorageItemPropertiesWithProvider_iface;
     IRandomAccessStreamReference IRandomAccessStreamReference_iface;
     IInputStreamReference IInputStreamReference_iface;
     LONG ref;
@@ -1024,6 +1025,8 @@ static HRESULT item_query_interface( struct storage_item *impl, REFIID iid, void
         *out = &impl->IStorageItemProperties_iface;
     else if (IsEqualGUID( iid, &IID_IStorageItem2 ))
         *out = &impl->IStorageItem2_iface;
+    else if (IsEqualGUID( iid, &IID_IStorageItemPropertiesWithProvider ))
+        *out = &impl->IStorageItemPropertiesWithProvider_iface;
     else if (impl->folder && IsEqualGUID( iid, &IID_IStorageFolder ))
         *out = &impl->IStorageFolder_iface;
     else if (impl->folder && IsEqualGUID( iid, &IID_IStorageFolder2 ))
@@ -1072,10 +1075,11 @@ static ULONG item_release( struct storage_item *impl )
 static HRESULT item_get_iids( struct storage_item *impl, ULONG *iid_count, IID **iids )
 {
     const IID *folder_iids[] = { &IID_IStorageFolder, &IID_IStorageItem, &IID_IStorageFolderQueryOperations,
-                                 &IID_IStorageItemProperties, &IID_IStorageItem2, &IID_IStorageFolder2 };
+                                 &IID_IStorageItemProperties, &IID_IStorageItem2, &IID_IStorageItemPropertiesWithProvider,
+                                 &IID_IStorageFolder2 };
     const IID *file_iids[] = { &IID_IStorageFile, &IID_IStorageItem, &IID_IStorageItemProperties, &IID_IStorageItem2,
-                               &IID_IStorageFilePropertiesWithAvailability, &IID_IRandomAccessStreamReference,
-                               &IID_IInputStreamReference };
+                               &IID_IStorageItemPropertiesWithProvider, &IID_IStorageFilePropertiesWithAvailability,
+                               &IID_IRandomAccessStreamReference, &IID_IInputStreamReference };
     const IID **list = impl->folder ? folder_iids : file_iids;
     ULONG i, count = impl->folder ? ARRAY_SIZE(folder_iids) : ARRAY_SIZE(file_iids);
 
@@ -1140,6 +1144,7 @@ DEFINE_ITEM_IFACE( storage_item2, IStorageItem2 )
 DEFINE_ITEM_IFACE( folder_query, IStorageFolderQueryOperations )
 DEFINE_ITEM_IFACE( item_properties, IStorageItemProperties )
 DEFINE_ITEM_IFACE( file_availability, IStorageFilePropertiesWithAvailability )
+DEFINE_ITEM_IFACE( item_provider, IStorageItemPropertiesWithProvider )
 DEFINE_ITEM_IFACE( stream_reference, IRandomAccessStreamReference )
 DEFINE_ITEM_IFACE( input_reference, IInputStreamReference )
 
@@ -2217,6 +2222,29 @@ static const struct IStorageFilePropertiesWithAvailabilityVtbl file_availability
     file_availability_get_IsAvailable,
 };
 
+/* IStorageItemPropertiesWithProvider */
+
+static HRESULT WINAPI item_provider_get_Provider( IStorageItemPropertiesWithProvider *iface, IInspectable **value )
+{
+    TRACE( "iface %p, value %p.\n", iface, value );
+
+    if (!value) return E_POINTER;
+    return storage_provider_get( value );
+}
+
+static const struct IStorageItemPropertiesWithProviderVtbl item_provider_vtbl =
+{
+    item_provider_QueryInterface,
+    item_provider_AddRef,
+    item_provider_Release,
+    /* IInspectable methods */
+    item_provider_GetIids,
+    item_provider_GetRuntimeClassName,
+    item_provider_GetTrustLevel,
+    /* IStorageItemPropertiesWithProvider methods */
+    item_provider_get_Provider,
+};
+
 /* IRandomAccessStreamReference and IInputStreamReference */
 
 static HRESULT WINAPI stream_reference_OpenReadAsync( IRandomAccessStreamReference *iface,
@@ -2288,6 +2316,7 @@ static struct storage_item *item_create( const WCHAR *path, BOOL folder )
     impl->IStorageFolderQueryOperations_iface.lpVtbl = &folder_query_vtbl;
     impl->IStorageItemProperties_iface.lpVtbl = &item_properties_vtbl;
     impl->IStorageFilePropertiesWithAvailability_iface.lpVtbl = &file_availability_vtbl;
+    impl->IStorageItemPropertiesWithProvider_iface.lpVtbl = &item_provider_vtbl;
     impl->IRandomAccessStreamReference_iface.lpVtbl = &stream_reference_vtbl;
     impl->IInputStreamReference_iface.lpVtbl = &input_reference_vtbl;
     impl->ref = 1;

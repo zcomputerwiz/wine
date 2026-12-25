@@ -113,6 +113,9 @@ HRESULT content_properties_create( IInspectable *item, IInspectable **out );
 BOOL file_is_media( const WCHAR *path );
 HRESULT file_get_embedded_picture( const WCHAR *path, IStream **stream );
 
+/* provider.c */
+HRESULT storage_provider_get( IInspectable **out );
+
 /* query.c: Windows.Storage.Search. kind: 0 items, 1 files, 2 folders (as enum item_kind of folder.c) */
 extern IActivationFactory *query_options_factory;
 HRESULT query_options_create_file( CommonFileQuery query, IIterable_HSTRING *file_types, IQueryOptions **out );

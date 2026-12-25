@@ -14,6 +14,7 @@ SOURCES = \
 	knownfolders.c \
 	main.c \
 	pickers.c \
+	provider.c \
 	query.c \
 	storage_private.idl \
 	streams.c \
