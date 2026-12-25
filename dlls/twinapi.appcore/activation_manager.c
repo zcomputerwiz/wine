@@ -43,7 +43,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
 
 /*
  * The application is started by the process that asks for it, with a duplicate of that process's own
- * token: the manager never launches anything with the token of a server process. A client that asks
+ * token: the manager never launches anything with the token of a server process. For an elevated caller
+ * the duplicate is an ordinary token (ordinary_token below), as on Windows. A client that asks
  * for a local server (the documented way to create this class) reaches a surrogate, whose object is
  * marshalled by handing the client an in-process manager of its own (IMarshal below), so that every
  * call still runs in the caller.
@@ -172,6 +173,41 @@ done:
     return env;
 }
 
+/*
+ * A packaged program that an elevated program activates is an ordinary one on Windows (measured on Windows 10: view
+ * applications and full-trust programs, medium integrity, not elevated). *token, a primary duplicate of the caller's
+ * token, is replaced by its filtered copy: Administrators for denying only, the privileges of an ordinary user, medium
+ * integrity. Any other token is left alone: a program that is not elevated, and one without an ordinary half
+ * (LocalSystem, a user of a machine without user account control).
+ */
+static HRESULT ordinary_token( HANDLE *token )
+{
+    BYTE buffer[SECURITY_MAX_SID_SIZE];
+    TOKEN_MANDATORY_LABEL label;
+    TOKEN_ELEVATION_TYPE type;
+    TOKEN_ELEVATION elevation;
+    HANDLE filtered;
+    DWORD size;
+
+    if (!GetTokenInformation( *token, TokenElevationType, &type, sizeof(type), &size ) ||
+        !GetTokenInformation( *token, TokenElevation, &elevation, sizeof(elevation), &size ))
+        return HRESULT_FROM_WIN32( GetLastError() );
+    if (type != TokenElevationTypeFull || !elevation.TokenIsElevated) return S_OK;
+
+    if (!CreateRestrictedToken( *token, LUA_TOKEN, 0, NULL, 0, NULL, 0, NULL, &filtered ))
+        return HRESULT_FROM_WIN32( GetLastError() );
+    CloseHandle( *token );
+    *token = filtered;
+    size = sizeof(buffer);
+    if (!CreateWellKnownSid( WinMediumLabelSid, NULL, buffer, &size )) return HRESULT_FROM_WIN32( GetLastError() );
+    label.Label.Sid = buffer;
+    label.Label.Attributes = SE_GROUP_INTEGRITY;
+    if (!SetTokenInformation( filtered, TokenIntegrityLevel, &label, sizeof(label) + size ))
+        return HRESULT_FROM_WIN32( GetLastError() );
+    TRACE( "an elevated caller: an ordinary token for the application\n" );
+    return S_OK;
+}
+
 static WINE_TOKEN_PACKAGE_INFORMATION *get_token_package( HANDLE token, NTSTATUS *status )
 {
     WINE_TOKEN_PACKAGE_INFORMATION *info = NULL;
@@ -262,6 +298,8 @@ static HRESULT activate_application( const WCHAR *aumid, const WCHAR *group, con
         hr = HRESULT_FROM_WIN32( GetLastError() );
         goto done;
     }
+    /* never with the elevated one: what fails here starts nothing */
+    if (FAILED(hr = ordinary_token( &token ))) goto done;
 
     /* the server finds the application in its catalog; nothing but its name (and the group) is passed */
     if (group)
