@@ -1304,6 +1304,36 @@ static WCHAR *key_get_full_name( struct object *obj, data_size_t max, data_size_
     return default_get_full_name( obj, max, ret_len );
 }
 
+/* whose hive below \Registry\User a key is in: the name of that hive, without _Classes; false for other keys */
+static int key_user_hive( struct key *key, struct unicode_str *name )
+{
+    static const WCHAR user[] = {'U','s','e','r'};
+    static const WCHAR classes[] = {'_','C','l','a','s','s','e','s'};
+    struct key *parent, *sub = NULL;
+    data_size_t len;
+
+    while ((parent = get_parent( key )) && parent != root_key) { sub = key; key = parent; }
+    if (!parent || !sub || !(name->str = get_object_name( &key->obj, &len ))) return FALSE;
+    if (len != sizeof(user) || memicmp_strW( name->str, user, sizeof(user) )) return FALSE;
+    if (!(name->str = get_object_name( &sub->obj, &len ))) return FALSE;
+    if (len > sizeof(classes) && !memicmp_strW( name->str + (len - sizeof(classes)) / sizeof(WCHAR), classes, sizeof(classes) ))
+        len -= sizeof(classes);
+    name->len = len;
+    return TRUE;
+}
+
+/* As on Windows (measured), a link in a user's hive leads into that user's hives only, never to the machine's keys or
+ * to another user's, whoever follows it: what a privileged program does below a user's key stays there. This says
+ * where a name leads and is no access check, so it holds without enforced elevation too. */
+static int link_target_allowed( struct key *link, struct object *target )
+{
+    struct unicode_str from, to;
+
+    if (!key_user_hive( link, &from )) return TRUE;
+    return target->ops == &key_ops && key_user_hive( (struct key *)target, &to ) &&
+           from.len == to.len && !memicmp_strW( from.str, to.str, from.len );
+}
+
 static struct object *key_lookup_name( struct object *obj, struct unicode_str *name,
                                        unsigned int attr, struct object *root )
 {
@@ -1348,6 +1378,12 @@ static struct object *key_lookup_name( struct object *obj, struct unicode_str *n
         tmp.len = (value->len / sizeof(WCHAR)) * sizeof(WCHAR);
         if ((obj = lookup_named_object( NULL, tmp, OBJ_CASE_INSENSITIVE, &name_left )))
         {
+            if (!link_target_allowed( key, obj ))
+            {
+                release_object( obj );
+                set_error( STATUS_ACCESS_DENIED );
+                return NULL;
+            }
             if (!name->len) *name = name_left;  /* symlink destination can be created if missing */
             else if (name_left.len)  /* symlink must have been resolved completely */
             {
@@ -3729,11 +3765,12 @@ static int service_profile_create_allowed( struct key *parent, const struct unic
 }
 
 /* a key that does not exist yet needs KEY_CREATE_SUB_KEY on the parent it would be created in */
-static int check_create_subkey( const struct object_params *params )
+static int check_create_subkey( const struct object_params *params, int link )
 {
     struct unicode_str left;
     struct object *parent;
-    unsigned int access = KEY_CREATE_SUB_KEY;
+    /* a link needs both rights, as on Windows; KEY_WRITE has only the first */
+    unsigned int access = KEY_CREATE_SUB_KEY | (link ? KEY_CREATE_LINK : 0);
     int ret = TRUE;
 
     if (!params->name.len) return TRUE;
@@ -3842,6 +3879,26 @@ static struct ace *new_key_ace( struct ace *out, const struct ace *ace, BOOL inh
     return inherit_ace( out, ace, inherited ? (ace->flags & inherit) | mark : ace->flags, ace->mask, NULL );
 }
 
+/* The descriptor of a new key that was given none and inherits nothing from a parent with a descriptor of its own, as on
+ * Windows: the creator owns it, and the creator, SYSTEM and Administrators have full access (measured; the default DACL
+ * of an ordinary token). The built-in descriptor would name Administrators as the owner, whoever made the key. */
+static int key_set_creator_sd( struct key *key, struct token *token )
+{
+    const struct sid *owner = token_get_owner( token );
+    const struct default_ace aces[] =
+    {
+        { &local_system_sid,   0, KEY_ALL_ACCESS },
+        { &builtin_admins_sid, 0, KEY_ALL_ACCESS },
+        { owner,               0, KEY_ALL_ACCESS },
+    };
+    int known = equal_sid( owner, &local_system_sid ) || equal_sid( owner, &builtin_admins_sid );
+    struct security_descriptor *sd = key_alloc_default_sd( aces, ARRAY_SIZE(aces) - known );
+    int ret = sd && set_sd_defaults_from_token( &key->obj, sd, DACL_SECURITY_INFORMATION, token );
+
+    free( sd );
+    return ret;
+}
+
 /* returns 0, with the error set, when the new key cannot get its DACL: it must not stay, as the default descriptor it has
  * until then can give more than the DACL would */
 static int key_inherit_sd( struct key *key, const struct security_descriptor *explicit_sd )
@@ -3876,7 +3933,8 @@ static int key_inherit_sd( struct key *key, const struct security_descriptor *ex
     {
         if (!(parent_dacl = sd_get_dacl( parent_sd, &present )) || !present) parent_dacl = NULL;
     }
-    if (!explicit_dacl && !parent_dacl) return 1;
+    if (!explicit_dacl && !parent_dacl)
+        return key->obj.sd || !parent || !parent->obj.sd || key_set_creator_sd( key, token );
     owner = key->obj.sd && key->obj.sd->owner_len ? sd_get_owner( key->obj.sd ) : token_get_owner( token );
     group = key->obj.sd && key->obj.sd->group_len ? sd_get_group( key->obj.sd ) : token_get_primary_group( token );
     extra = max( sid_len( owner ), sid_len( group ) );
@@ -3905,10 +3963,9 @@ static int key_inherit_sd( struct key *key, const struct security_descriptor *ex
             if (ace->flags & inherit) out = new_key_ace( out, ace, TRUE, owner, group, &count );
     if (!explicit_dacl && !count)
     {
-        /* nothing given and nothing inherited: the key keeps the default it has (Windows: the creator's default
-         * DACL), never an empty DACL that would deny everyone */
+        /* nothing given and nothing inherited: never an empty DACL that would deny everyone */
         free( sd );
-        return 1;
+        return key->obj.sd || !parent->obj.sd || key_set_creator_sd( key, token );
     }
     if ((char *)out - (char *)dacl > 0xffff)  /* an ACL's size has 16 bits */
     {
@@ -3919,7 +3976,7 @@ static int key_inherit_sd( struct key *key, const struct security_descriptor *ex
     dacl->count = count;
     dacl->size = (char *)out - (char *)dacl;
     sd->dacl_len = dacl->size;
-    ret = default_set_sd( &key->obj, sd, DACL_SECURITY_INFORMATION );
+    ret = set_sd_defaults_from_token( &key->obj, sd, DACL_SECURITY_INFORMATION, token );
     free( sd );
     return ret;
 }
@@ -3956,7 +4013,7 @@ DECL_HANDLER(create_key)
         }
     }
 
-    if (elevation_enforced() && !check_create_subkey( &params )) goto done;
+    if (elevation_enforced() && !check_create_subkey( &params, req->options & REG_OPTION_CREATE_LINK )) goto done;
 
     if ((key = params.name.len ? create_named_object( &params ) : open_named_object( &params )))
     {
@@ -4325,6 +4382,26 @@ DECL_HANDLER(set_registry_notification)
     }
 }
 
+/* what Windows asks of a key that is renamed, and of every key below it (measured) */
+static int check_rename_tree( struct key *key )
+{
+    unsigned int access = DELETE | KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS | KEY_NOTIFY;
+    int i;
+
+    if (!check_object_access( NULL, &key->obj, &access )) return FALSE;
+    for (i = 0; i <= key->last_subkey; i++) if (!check_rename_tree( key->subkeys[i] )) return FALSE;
+    return TRUE;
+}
+
+/* A renamed key is a new name below its parent: the right to create one is needed there. By the descriptors, whatever
+ * rights the handle has. */
+static int check_rename( struct key *key, struct key *parent )
+{
+    unsigned int access = KEY_CREATE_SUB_KEY;
+
+    return check_object_access( NULL, &parent->obj, &access ) && check_rename_tree( key );
+}
+
 /* rename a registry key */
 DECL_HANDLER(rename_key)
 {
@@ -4359,7 +4436,7 @@ DECL_HANDLER(rename_key)
                 return;
             }
         }
-        rename_key( key, name );
+        if (!elevation_enforced() || !parent || check_rename( key, parent )) rename_key( key, name );
         release_object( key );
     }
 }
