@@ -1401,7 +1401,6 @@ static void session_clear_end_of_presentation(struct media_session *session)
         node->flags &= ~TOPO_NODE_END_OF_STREAM;
     }
     session->presentation.flags &= ~SESSION_FLAG_END_OF_PRESENTATION_RAISED;
-    session->presentation.topo_status = MF_TOPOSTATUS_READY;
 }
 
 static void session_set_stopped(struct media_session *session, MediaEventType event_type, HRESULT status)
@@ -1418,6 +1417,7 @@ static void session_set_stopped(struct media_session *session, MediaEventType ev
         IMFMediaEvent_Release(event);
     }
     session_clear_end_of_presentation(session);
+    session->presentation.topo_status = MF_TOPOSTATUS_READY;
     session_command_complete(session);
 }
 
@@ -4431,6 +4431,10 @@ static void session_end_presentation(struct media_session *session)
 
 static void session_raise_end_of_presentation(struct media_session *session)
 {
+    /* Without a topology there are no nodes, and everything would seem to be at its end. */
+    if (session->presentation.topo_status == MF_TOPOSTATUS_INVALID)
+        return;
+
     if (!session_nodes_is_mask_set(session, MF_TOPOLOGY_SOURCESTREAM_NODE, TOPO_NODE_END_OF_STREAM))
         return;
 
