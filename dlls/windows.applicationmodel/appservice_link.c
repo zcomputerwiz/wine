@@ -807,11 +807,19 @@ static void dispatch( const struct appservice_header *hdr, const BYTE *payload, 
     case APPSERVICE_HOSTED:
     case APPSERVICE_LAUNCHED:
         if (!(ctl = find_ctl( hdr->request_id, hdr->kind ))) break;
-        /* a refused registration ends here, before the next message is read: the thread that waits for the answer may
-         * only get to it after an INCOMING */
-        if (hdr->kind == APPSERVICE_HOSTED && hdr->status) host_callback = NULL;
         list_remove( &ctl->entry );
         list_init( &ctl->entry );
+        /* a refused registration ends here, before the next message is read: the thread that waits for the answer may
+         * only get to it after an INCOMING. Not while another registration waits: the callback is that one's now. */
+        if (hdr->kind == APPSERVICE_HOSTED && hdr->status)
+        {
+            struct ctl_wait *other;
+            BOOL waiting = FALSE;
+
+            LIST_FOR_EACH_ENTRY( other, &ctl_waits, struct ctl_wait, entry )
+                if (other->answer == APPSERVICE_HOSTED) waiting = TRUE;
+            if (!waiting) host_callback = NULL;
+        }
         ctl->status = hdr->status;
         ctl->flags = hdr->flags;
         /* the end opens here, before any chunk of its can be read */
