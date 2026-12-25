@@ -211,6 +211,15 @@ static inline BOOL ignore_error( Display *display, XErrorEvent *event )
         (event->error_code == BadMatch ||
          event->error_code == BadWindow)) return TRUE;
 
+    /* the clip window belongs to the manager of the desktop and goes with that process, at any time; its id stays with the
+     * desktop window (init_clip_window) */
+    if (event->error_code == BadWindow)
+    {
+        struct x11drv_thread_data *data = x11drv_thread_data();
+
+        if (data && data->display == display && data->clip_window && data->clip_window == event->resourceid) return TRUE;
+    }
+
     /* the clipboard display interacts with external windows, ignore all errors */
     if (display == clipboard_display) return TRUE;
 
