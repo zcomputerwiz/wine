@@ -103,6 +103,8 @@ static HRESULT (WINAPI *pSetThreadDescription)(HANDLE,const WCHAR *);
 static HRESULT (WINAPI *pGetThreadDescription)(HANDLE,WCHAR **);
 static HANDLE (WINAPI *pCreateRemoteThreadEx)(HANDLE, SECURITY_ATTRIBUTES *, SIZE_T, LPTHREAD_START_ROUTINE,
                                               LPVOID, DWORD, LPPROC_THREAD_ATTRIBUTE_LIST, DWORD *);
+static NTSTATUS (WINAPI *pNtClose)(HANDLE);
+static NTSTATUS (WINAPI *pNtOpenKey)(HANDLE*,ACCESS_MASK,const OBJECT_ATTRIBUTES*);
 static NTSTATUS (WINAPI *pNtSetInformationThread)(HANDLE,THREADINFOCLASS,LPCVOID,ULONG);
 static PVOID (WINAPI *pRtlAddVectoredExceptionHandler)(ULONG,PVECTORED_EXCEPTION_HANDLER);
 static ULONG (WINAPI *pRtlRemoveVectoredExceptionHandler)(PVOID);
@@ -648,8 +650,8 @@ static VOID test_TerminateThread(void)
   ok(CloseHandle(thread)!=0,"Error Closing thread handle\n");
 }
 
-/* Threads that are terminated while they open and close handles must not
-   leave anything locked that the other threads of the process need. */
+/* Threads that are terminated while they open and close handles or registry
+   keys must not leave anything locked that the other threads of the process need. */
 static LONG handle_threads_running;
 
 static DWORD WINAPI handle_thread(void *event)
@@ -665,7 +667,31 @@ static DWORD WINAPI handle_thread(void *event)
   return 0;
 }
 
-static void terminate_handle_threads(void)
+static HANDLE open_software_key(void)
+{
+  static WCHAR name[] = L"\\Registry\\Machine\\Software";
+  UNICODE_STRING str = {sizeof(name) - sizeof(WCHAR), sizeof(name), name};
+  OBJECT_ATTRIBUTES attr;
+  HANDLE key;
+
+  InitializeObjectAttributes(&attr, &str, OBJ_CASE_INSENSITIVE, NULL, NULL);
+  return pNtOpenKey(&key, KEY_QUERY_VALUE, &attr) ? NULL : key;
+}
+
+/* not through advapi32, which has locks of its own */
+static DWORD WINAPI key_thread(void *arg)
+{
+  HANDLE key;
+
+  InterlockedIncrement(&handle_threads_running);
+  for (;;)
+  {
+    if ((key = open_software_key())) pNtClose(key);
+  }
+  return 0;
+}
+
+static void terminate_handle_threads(BOOL keys)
 {
   HANDLE threads[4], event = CreateEventW(NULL, TRUE, TRUE, NULL), dup;
   DWORD ret;
@@ -677,7 +703,7 @@ static void terminate_handle_threads(void)
     handle_threads_running = 0;
     for (i = 0; i < ARRAY_SIZE(threads); i++)
     {
-      threads[i] = CreateThread(NULL, 0, handle_thread, event, 0, NULL);
+      threads[i] = CreateThread(NULL, 0, keys ? key_thread : handle_thread, event, 0, NULL);
       ok(threads[i] != NULL, "CreateThread failed\n");
     }
     /* a thread that is terminated while it starts can hold the loader lock */
@@ -690,13 +716,16 @@ static void terminate_handle_threads(void)
     ret = DuplicateHandle(GetCurrentProcess(), event, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS);
     ok(ret, "DuplicateHandle failed\n");
     CloseHandle(dup);
+    dup = open_software_key();
+    ok(dup != NULL, "cannot open the key\n");
+    pNtClose(dup);
   }
   CloseHandle(event);
 }
 
-static void test_terminate_handle_threads(void)
+static void test_terminate_handle_threads(const char *arg)
 {
-  HANDLE process = create_target_process("terminate");
+  HANDLE process = create_target_process(arg);
   DWORD ret = WaitForSingleObject(process, 60000), code = ~0u;
 
   ok(ret == WAIT_OBJECT_0, "the process hangs\n");
@@ -2832,6 +2861,8 @@ static void init_funcs(void)
 #define X(f) p##f = (void*)GetProcAddress(ntdll, #f)
    if (ntdll)
    {
+       X(NtClose);
+       X(NtOpenKey);
        X(NtQueryInformationThread);
        X(RtlGetThreadErrorMode);
        X(NtSetInformationThread);
@@ -2956,7 +2987,12 @@ START_TEST(thread)
        }
        if (!strcmp(argv[2], "terminate"))
        {
-           terminate_handle_threads();
+           terminate_handle_threads(FALSE);
+           return;
+       }
+       if (!strcmp(argv[2], "terminate_keys"))
+       {
+           terminate_handle_threads(TRUE);
            return;
        }
        while (1)
@@ -2981,7 +3017,8 @@ START_TEST(thread)
    test_CreateThread_suspended();
    test_SuspendThread();
    test_TerminateThread();
-   test_terminate_handle_threads();
+   test_terminate_handle_threads("terminate");
+   test_terminate_handle_threads("terminate_keys");
    test_CreateThread_stack();
    test_thread_priority();
    test_GetCurrentThreadStackLimits();

@@ -283,6 +283,7 @@ extern BOOL wexkey_is_virtual( HANDLE handle );
 extern HANDLE wexkey_underlying( HANDLE handle );
 extern unsigned int wexkey_server_call( void *req_ptr, HANDLE handle, obj_handle_t *field );
 extern NTSTATUS wexkey_close( HANDLE handle );
+extern void wexkey_abort_thread(void);
 extern NTSTATUS wexkey_duplicate( HANDLE source_process, HANDLE source, HANDLE dest_process, HANDLE *dest,
                                   ACCESS_MASK access, ULONG attributes, ULONG options );
 extern NTSTATUS wexkey_receive( HANDLE section, unsigned int size, HANDLE *handle );
