@@ -663,11 +663,14 @@ static void sync_trusted_roots_from_known_locations( HKEY key, HCERTSTORE cached
     HKEY import_key;
     WCHAR hash_str[20 * 2 + 1];
     DWORD value;
+    LSTATUS status;
 
-    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, L"Software\\Wine\\HostImportedCertificates", 0, KEY_ALL_ACCESS, &import_key ))
+    status = RegOpenKeyExW( HKEY_LOCAL_MACHINE, L"Software\\Wine\\HostImportedCertificates", 0,
+                            KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY, &import_key );
+    if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND)
     {
         if (RegCreateKeyExW( HKEY_LOCAL_MACHINE, L"Software\\Wine\\HostImportedCertificates_tmp", 0, NULL, 0,
-                             KEY_ALL_ACCESS, NULL, &import_key, NULL ))
+                             KEY_ALL_ACCESS | KEY_WOW64_64KEY, NULL, &import_key, NULL ))
             return;
 
         /* If the key is absent existing certificates were added by an older Wine version, mark all cached certificates
@@ -678,8 +681,16 @@ static void sync_trusted_roots_from_known_locations( HKEY key, HCERTSTORE cached
 
         if ((value = RegRenameKey( import_key, NULL, L"HostImportedCertificates" )))
         {
-            ERR( "Error renaming key %#lx.\n", value );
+            if (value == ERROR_ACCESS_DENIED)
+                TRACE( "No permission to publish the machine root import list.\n" );
+            else
+                ERR( "Error renaming key %#lx.\n", value );
             RegCloseKey( import_key );
+            return;
+        }
+        else if (status)
+        {
+            WARN( "Cannot open machine root import list, error %#lx.\n", status );
             return;
         }
     }
