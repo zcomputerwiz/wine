@@ -196,7 +196,7 @@ static VOID NOTEPAD_LoadSettingFromRegistry(void)
     Globals.iMarginRight = 2000;
     Globals.bStatusBar = TRUE;
     
-    Globals.lfFont.lfHeight         = -12;
+    Globals.lfFont.lfHeight         = -MulDiv(10, GetDpiForWindow(GetDesktopWindow()), 72);
     Globals.lfFont.lfWidth          = 0;
     Globals.lfFont.lfEscapement     = 0;
     Globals.lfFont.lfOrientation    = 0;
@@ -209,7 +209,7 @@ static VOID NOTEPAD_LoadSettingFromRegistry(void)
     Globals.lfFont.lfClipPrecision  = CLIP_DEFAULT_PRECIS;
     Globals.lfFont.lfQuality        = DEFAULT_QUALITY;
     Globals.lfFont.lfPitchAndFamily = FIXED_PITCH | FF_DONTCARE;
-    lstrcpyW(Globals.lfFont.lfFaceName, L"System");
+    lstrcpyW(Globals.lfFont.lfFaceName, L"Lucida Console");
 
     LoadStringW(Globals.hInstance, STRING_PAGESETUP_HEADERVALUE,
                 Globals.szHeader, ARRAY_SIZE(Globals.szHeader));
