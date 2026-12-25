@@ -27,10 +27,11 @@ import subprocess
 import sys
 
 
-WORKLOADS = (("x86_64", "listing"), ("i686", "listing"),
-             ("x86_64", "lookup"), ("x86_64", "small"))
-TRACE_WORKLOADS = (WORKLOADS[0], *WORKLOADS[2:])
-BATCHES = {"listing": 8, "lookup": 4, "small": 4}
+WORKLOADS = tuple(tuple(item.split(":")) for item in os.environ.get(
+    "DIRLOCK_WORKLOADS", "x86_64:listing,i686:listing,x86_64:lookup,x86_64:small").split(","))
+# Tracing a million server calls adds nothing; their count is fixed by the workload.
+TRACE_WORKLOADS = tuple(w for w in WORKLOADS if w[0] == "x86_64" and w[1] != "server")
+BATCHES = {"listing": 8, "lookup": 4, "small": 4, "server": 10}
 PAIRS = 10
 HZ = os.sysconf("SC_CLK_TCK")
 CALL = re.compile(r'^(\w+)\((.*)')
@@ -141,7 +142,7 @@ def worker(run, build):
 
     with open("server.log", "wb") as log, process(
             [str(build / "server/wineserver"), "-f", "-p"], stderr=log) as server:
-        measure(build, run, server, *WORKLOADS[0], "cpu")
+        measure(build, run, server, "x86_64", "small", "cpu")
         print(f"ready {server.pid}", flush=True)
         for command in sys.stdin:
             kind, arch, workload = command.split()

@@ -323,6 +323,18 @@ static void cost_barrier( const char *marker )
            "read measurement acknowledgement" );
 }
 
+static NTSTATUS (WINAPI *query_process)( HANDLE, ULONG, void *, ULONG, ULONG * );
+static NTSTATUS (WINAPI *query_object)( HANDLE, ULONG, void *, ULONG, ULONG * );
+
+struct basic_info
+{
+    NTSTATUS exit_status;
+    void *peb;
+    ULONG_PTR affinity;
+    LONG priority;
+    ULONG_PTR pid, parent;
+};
+
 static int measure_cost( const char *workload, unsigned int batches )
 {
     WCHAR lookup[32][64];
@@ -335,6 +347,18 @@ static int measure_cost( const char *workload, unsigned int batches )
     for (i = 0; i < 32; i++) swprintf( lookup[i], 64, L"lookup\\fILE%05u.DAT", i );
     count = small ? 20 : 10000;
     rounds = small || mixed ? 1000 : 1;
+    if (!strcmp( workload, "server" ))
+    {
+        struct basic_info basic;
+        ULONG len;
+
+        cost_barrier( "DIRLOCK_BEGIN\n" );
+        for (batch = 0; batch < batches; batch++)
+            for (round = 0; round < 100000; round++)
+                check( !query_process( GetCurrentProcess(), 0, &basic, sizeof(basic), &len ), "server call" );
+        cost_barrier( "DIRLOCK_END\n" );
+        return 0;
+    }
     cost_barrier( "DIRLOCK_BEGIN\n" );
     for (batch = 0; batch < batches; batch++)
         for (round = 0; round < rounds; round++)
@@ -357,11 +381,360 @@ static int measure_cost( const char *workload, unsigned int batches )
     return 0;
 }
 
+/* One fixed-size reply, one reply with data, and handle create/close; no heap use,
+ * so a thread ended inside cannot hold a lock that the survivors need. */
+static BOOL server_round( HANDLE event )
+{
+    struct basic_info basic;
+    union
+    {
+        UNICODE_STRING name;
+        WCHAR buffer[256];
+    } info;
+    ULONG len;
+    HANDLE dup;
+    BOOL ok;
+
+    ok = !query_process( GetCurrentProcess(), 0, &basic, sizeof(basic), &len ) &&
+         basic.pid == GetCurrentProcessId();
+    ok = !query_object( event, 1, &info, sizeof(info), &len ) && ok &&
+         info.name.Length >= 36 &&
+         !memcmp( info.name.Buffer + info.name.Length / 2 - 18, L"dirlock_kill_event", 36 );
+    if (!DuplicateHandle( GetCurrentProcess(), event, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS ))
+        return FALSE;
+    ok = WaitForSingleObject( dup, 0 ) == WAIT_OBJECT_0 && ok;
+    return CloseHandle( dup ) && ok;
+}
+
+static HANDLE kill_event;
+static LONG stop_callers, bad_replies, survivor_rounds, victims_running;
+
+static DWORD WINAPI survivor( void *arg )
+{
+    while (!stop_callers)
+    {
+        if (!server_round( kill_event )) InterlockedIncrement( &bad_replies );
+        InterlockedIncrement( &survivor_rounds );
+    }
+    return 0;
+}
+
+static DWORD WINAPI victim( void *arg )
+{
+    InterlockedIncrement( &victims_running );
+    for (;;) if (!server_round( kill_event )) InterlockedIncrement( &bad_replies );
+    return 0;
+}
+
+static int killcalls(void)
+{
+    HANDLE survivors[4], victims[4];
+    /* a terminated thread leaves its stacks behind: too many for a 32-bit address space */
+    const unsigned int rounds = sizeof(void *) == 4 ? 100 : 2000;
+    unsigned int round, i;
+    LONG before;
+
+    kill_event = CreateEventW( NULL, TRUE, TRUE, L"dirlock_kill_event" );
+    check( kill_event != NULL, "create named event" );
+    for (i = 0; i < 4; i++) check( (survivors[i] = CreateThread( NULL, 0, survivor, NULL, 0, NULL )) != NULL,
+                                   "start survivor" );
+    for (round = 0; round < rounds; round++)
+    {
+        victims_running = 0;
+        for (i = 0; i < 4; i++) check( (victims[i] = CreateThread( NULL, 0, victim, NULL, 0, NULL )) != NULL,
+                                       "start victim" );
+        /* Kill only after thread startup, which may hold the loader lock. */
+        while (victims_running < 4) Sleep( 0 );
+        if (round & 1) Sleep( 0 );
+        for (i = 0; i < 4; i++) check( TerminateThread( victims[i], 9 ), "terminate victim" );
+        check( WaitForMultipleObjects( 4, victims, TRUE, 10000 ) == WAIT_OBJECT_0, "victims ended" );
+        for (i = 0; i < 4; i++) CloseHandle( victims[i] );
+        if (round % 250 == 0)
+        {
+            printf( "round %u, survivor rounds %ld, bad %ld\n", round, survivor_rounds, bad_replies );
+            fflush( stdout );
+        }
+    }
+    before = survivor_rounds;
+    Sleep( 200 );
+    check( survivor_rounds > before, "survivors still get replies" );
+    stop_callers = 1;
+    check( WaitForMultipleObjects( 4, survivors, TRUE, 10000 ) == WAIT_OBJECT_0, "join survivors" );
+    check( !bad_replies, "no wrong or lost replies" );
+    printf( "PASS: %u rounds, %u terminated callers, %ld correct survivor rounds\n", rounds, 4 * rounds, survivor_rounds );
+    return 0;
+}
+
+static int list_batch( HANDLE dir, BOOL single, BOOL restart, LONG *counts, double *ms )
+{
+    union
+    {
+        ULONG align;
+        char bytes[8192];
+    } ret;
+    struct
+    {
+        ULONG next, index, length;
+        WCHAR name[1];
+    } *info;
+    LARGE_INTEGER freq, start, end;
+    IO_STATUS_BLOCK io;
+    UNICODE_STRING mask;
+    NTSTATUS status;
+    WCHAR name[32];
+    ULONG pos = 0;
+    int n = 0;
+
+    mask.Length = mask.MaximumLength = sizeof(L"file*.dat") - sizeof(WCHAR);
+    mask.Buffer = (WCHAR *)L"file*.dat";
+    QueryPerformanceFrequency( &freq );
+    QueryPerformanceCounter( &start );
+    status = query_dir( dir, NULL, NULL, NULL, &io, &ret, sizeof(ret), FileNamesInformation, single, &mask, restart );
+    QueryPerformanceCounter( &end );
+    *ms = 1000.0 * (end.QuadPart - start.QuadPart) / freq.QuadPart;
+    if (status == NO_MORE_FILES) return -1;
+    if (status) return -2;
+    if (restart) memset( counts, 0, FILES * sizeof(*counts) );
+    for (;;)
+    {
+        info = (void *)(ret.bytes + pos);
+        if (info->length != 13 * sizeof(WCHAR)) return -2;
+        memcpy( name, info->name, info->length );
+        name[9] = 0;
+        counts[wcstoul( name + 4, NULL, 10 ) % FILES]++;
+        n++;
+        if (!info->next) return n;
+        pos += info->next;
+    }
+}
+
+/* The preload makes each fstatat in "slow" take 20 ms. */
+static int slow(void)
+{
+    LONG counts[FILES];
+    double ms, worst;
+    int pass, calls, n, i;
+    HANDLE dir;
+
+    setup( L"slow", 30 );
+    for (pass = 0; pass < 2; pass++)
+    {
+        dir = dir_open( L"slow" );
+        check( dir != INVALID_HANDLE_VALUE, "open slow directory" );
+        memset( counts, 0, sizeof(counts) );
+        calls = 0;
+        worst = 0;
+        /* The third call restarts the scan in the middle. */
+        for (i = 0; (n = list_batch( dir, pass, i == 2, counts, &ms )) >= 0; i++)
+        {
+            if (i != 0 && i != 2 && ms > worst) worst = ms;
+            calls++;
+        }
+        check( n == -1, "slow query status" );
+        for (i = 0; i < 30; i++) check( counts[i] == 1, "slow entries returned exactly once after restart" );
+        check( pass || calls >= 10, "full-buffer query returned early" );
+        check( !pass || calls == 32, "single-entry query count" );
+        check( worst < 250, "bounded query time" );
+        printf( "PASS: %s: %d calls, longest call after the first reads %.1f ms\n",
+                pass ? "single_entry" : "full buffer", calls, worst );
+        CloseHandle( dir );
+    }
+    return 0;
+}
+
+typedef struct
+{
+    ULONG next, index;
+    LARGE_INTEGER times[4], eof, alloc;
+    ULONG attr, name_len, ea;
+    CCHAR short_len;
+    WCHAR short_name[12];
+    LARGE_INTEGER id;
+    WCHAR name[1];
+} id_both_info;
+
+static void print_rows( const WCHAR *path )
+{
+    static union
+    {
+        ULONGLONG align;
+        char bytes[65536];
+    } ret;
+    id_both_info *info;
+    IO_STATUS_BLOCK io;
+    NTSTATUS status;
+    BOOL restart = TRUE;
+    HANDLE dir = dir_open( path );
+    ULONG pos;
+
+    if (dir == INVALID_HANDLE_VALUE)
+    {
+        printf( "%ls: open error %lu\n", path, GetLastError() );
+        return;
+    }
+    for (;; restart = FALSE)
+    {
+        status = query_dir( dir, NULL, NULL, NULL, &io, &ret, sizeof(ret), 37, FALSE, NULL, restart );
+        if (status)
+        {
+            printf( "%ls: status %08lx\n", path, (unsigned long)status );
+            break;
+        }
+        for (pos = 0;; pos += info->next)
+        {
+            info = (id_both_info *)(ret.bytes + pos);
+            printf( "%ls\\%.*ls attr %08lx tag %08lx short '%.*ls' id %s size %lld\n", path,
+                    (int)(info->name_len / 2), info->name, info->attr, info->ea,
+                    (int)(info->short_len / 2), info->short_name, info->id.QuadPart ? "set" : "zero",
+                    (info->attr & FILE_ATTRIBUTE_DIRECTORY) ? -1LL : info->eof.QuadPart );
+            if (!info->next) break;
+        }
+    }
+    CloseHandle( dir );
+}
+
+static void make( const WCHAR *path, DWORD attr )
+{
+    HANDLE file = CreateFileW( path, GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL );
+    check( file != INVALID_HANDLE_VALUE && CloseHandle( file ), "create row file" );
+    if (attr) check( SetFileAttributesW( path, attr ), "set attributes" );
+}
+
+/* The runner adds links, a 255-byte name, a folder without search permission
+ * and a tmpfs mount under ..\rows before this runs. */
+static int attrs(void)
+{
+    struct
+    {
+        ULONG tag;
+        USHORT len, reserved, sub_off, sub_len, print_off, print_len;
+        WCHAR path[1200];
+    } rp;
+    WCHAR full[MAX_PATH];
+    HANDLE dir;
+    DWORD n;
+
+    make( L"..\\rows\\hidden.txt", FILE_ATTRIBUTE_HIDDEN );
+    make( L"..\\rows\\system.txt", FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_HIDDEN );
+    make( L"..\\rows\\.dotfile", 0 );
+    make( L"..\\rows\\mnt\\inmount.txt", 0 );
+    CreateDirectoryW( L"..\\rows\\sysdir", NULL );
+    check( SetFileAttributesW( L"..\\rows\\sysdir", FILE_ATTRIBUTE_SYSTEM ), "system folder" );
+    CreateDirectoryW( L"..\\rows\\junction", NULL );
+    check( GetFullPathNameW( L"..\\rows\\sub", MAX_PATH, full, NULL ) > 0, "full path" );
+    memset( &rp, 0, sizeof(rp) );
+    swprintf( rp.path, 600, L"\\??\\%ls", full );
+    rp.sub_len = wcslen( rp.path ) * sizeof(WCHAR);
+    rp.print_off = rp.sub_len + sizeof(WCHAR);
+    wcscpy( rp.path + rp.print_off / sizeof(WCHAR), full );
+    rp.print_len = wcslen( full ) * sizeof(WCHAR);
+    rp.tag = IO_REPARSE_TAG_MOUNT_POINT;
+    rp.len = 8 + rp.print_off + rp.print_len + sizeof(WCHAR);
+    dir = CreateFileW( L"..\\rows\\junction", GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                       FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL );
+    check( dir != INVALID_HANDLE_VALUE, "open junction" );
+    if (DeviceIoControl( dir, FSCTL_SET_REPARSE_POINT, &rp, 8 + rp.len, NULL, 0, &n, NULL ))
+        puts( "reparse point set" );
+    else
+        printf( "reparse point error %lu\n", GetLastError() );
+    CloseHandle( dir );
+    print_rows( L"..\\rows" );
+    print_rows( L"..\\rows\\noexec" );
+    print_rows( L"..\\rows\\linkdir" );
+    print_rows( L"..\\rows\\mnt" );
+    return 0;
+}
+
+static LONG contend_stop, listings;
+
+static DWORD WINAPI lister( void *arg )
+{
+    WIN32_FIND_DATAW data;
+    HANDLE search;
+
+    while (!contend_stop)
+    {
+        search = FindFirstFileW( L"listing\\*.dat", &data );
+        check( search != INVALID_HANDLE_VALUE, "contend listing" );
+        while (FindNextFileW( search, &data ));
+        FindClose( search );
+        InterlockedIncrement( &listings );
+    }
+    return 0;
+}
+
+/* Each open misses the fd cache, so GetFileSizeEx takes fd_cache_mutex for a server call. */
+static DWORD WINAPI opener( void *arg )
+{
+    double *worst = arg;
+    LARGE_INTEGER freq, start, end, size;
+    HANDLE file;
+    unsigned int i;
+    double ms;
+
+    QueryPerformanceFrequency( &freq );
+    for (i = 0; i < 2000; i++)
+    {
+        QueryPerformanceCounter( &start );
+        file = CreateFileW( L"small\\File00000.dat", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            NULL, OPEN_EXISTING, 0, NULL );
+        check( file != INVALID_HANDLE_VALUE && GetFileSizeEx( file, &size ) && CloseHandle( file ), "contend open" );
+        QueryPerformanceCounter( &end );
+        ms = 1000.0 * (end.QuadPart - start.QuadPart) / freq.QuadPart;
+        if (ms > *worst) *worst = ms;
+    }
+    return 0;
+}
+
+static int contend(void)
+{
+    LARGE_INTEGER freq, start, end;
+    HANDLE threads[4], list = NULL;
+    double worst[4], max;
+    unsigned int pass, i;
+
+    QueryPerformanceFrequency( &freq );
+    for (pass = 0; pass < 2; pass++)
+    {
+        contend_stop = 0;
+        listings = 0;
+        if (pass)
+        {
+            check( (list = CreateThread( NULL, 0, lister, NULL, 0, NULL )) != NULL, "start lister" );
+            Sleep( 100 );
+        }
+        QueryPerformanceCounter( &start );
+        for (i = 0; i < 4; i++)
+        {
+            worst[i] = 0;
+            check( (threads[i] = CreateThread( NULL, 0, opener, &worst[i], 0, NULL )) != NULL, "start opener" );
+        }
+        check( WaitForMultipleObjects( 4, threads, TRUE, 120000 ) == WAIT_OBJECT_0, "join openers" );
+        QueryPerformanceCounter( &end );
+        contend_stop = 1;
+        if (list) check( WaitForSingleObject( list, 60000 ) == WAIT_OBJECT_0, "join lister" );
+        for (i = 0, max = 0; i < 4; i++)
+        {
+            if (worst[i] > max) max = worst[i];
+            CloseHandle( threads[i] );
+        }
+        printf( "%s: %.0f opens/s, slowest open %.2f ms, listings %ld\n", pass ? "with lister" : "alone",
+                8000.0 * freq.QuadPart / (end.QuadPart - start.QuadPart), max, listings );
+    }
+    return 0;
+}
+
 int main( int argc, char **argv )
 {
     query_dir = (void *)GetProcAddress( GetModuleHandleW( L"ntdll.dll" ), "NtQueryDirectoryFile" );
+    query_process = (void *)GetProcAddress( GetModuleHandleW( L"ntdll.dll" ), "NtQueryInformationProcess" );
+    query_object = (void *)GetProcAddress( GetModuleHandleW( L"ntdll.dll" ), "NtQueryObject" );
     if (argc == 4 && !strcmp( argv[1], "cost" )) return measure_cost( argv[2], atoi( argv[3] ) );
     check( query_dir && argc == 2, "initialize" );
+    if (!strcmp( argv[1], "killcalls" )) return killcalls();
+    if (!strcmp( argv[1], "slow" )) return slow();
+    if (!strcmp( argv[1], "attrs" )) return attrs();
+    if (!strcmp( argv[1], "contend" )) return contend();
     if (!strcmp( argv[1], "blocked" )) return regression( FALSE, FALSE );
     if (!strcmp( argv[1], "recycle" )) return regression( TRUE, FALSE );
     if (!strcmp( argv[1], "terminate" )) return regression( FALSE, TRUE );

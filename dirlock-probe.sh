@@ -39,8 +39,10 @@ fixtures)
     flock -s /mnt/wsl/wex-timing.lock bash -ec '
         date
         gcc -shared -fPIC -Wall -Wextra -o "$1/dirlock-preload.so" "$2/dirlock-preload.c" -ldl
+        gcc -Wall -Wextra -o "$1/dirlock-noxattrat" "$2/dirlock-noxattrat.c"
         for cpu in x86_64 i686; do
             "$cpu-w64-mingw32-gcc" -Wall -O2 -o "$1/dirlock-$cpu.exe" "$2/dirlock-test.c"
+            "$cpu-w64-mingw32-gcc" -Wall -O2 -o "$1/iosb-probe-$cpu.exe" "$2/dirlock-iosb-probe.c"
         done
     ' bash "$run" "$src"
     ;;
@@ -140,8 +142,30 @@ namespace)
     if [[ $phase == *-original ]]; then
         mount --bind "$run/original/ntdll.so" "$build/dlls/ntdll/ntdll.so"
     fi
+    if [[ $phase == ship-* ]]; then
+        # Rows that must list the same with the original and the new ntdll.so.
+        for cpu in x86_64 i686; do
+            for t in attrs nodump; do
+                r=$run/$phase/$cpu-$t/rows
+                mkdir -p "$r/sub" "$r/mnt" "$r/noexec" "$run/$phase/$cpu-$t/work"
+                : >"$r/sub/target.txt"
+                : >"$r/noexec/inside.txt"
+                ln -s sub "$r/linkdir"
+                ln -s sub/target.txt "$r/linkfile"
+                ln -s missing "$r/dangling"
+                ln -s loop "$r/loop"
+                : >"$r/$(printf 'n%.0s' {1..251}).txt"
+                mount -t tmpfs -o mode=0777 tmpfs "$r/mnt"
+                chown -R 65534:65534 "$run/$phase/$cpu-$t"
+                chmod 0644 "$r/noexec"
+            done
+        done
+    fi
     cd "$run/$phase"
-    exec setpriv --reuid 65534 --regid 65534 --clear-groups env \
+    # Phases named *noxat* run with getxattrat refused (ENOSYS), as on kernels before 6.13.
+    noxat=()
+    if [[ $phase == *noxat* ]]; then noxat=("$run/dirlock-noxattrat"); fi
+    exec "${noxat[@]}" setpriv --reuid 65534 --regid 65534 --clear-groups env \
         HOME="$PWD" USER=nobody LOGNAME=nobody WINEPREFIX="$PWD/prefix" \
         WINESERVER="$build/server/wineserver" WINEDLLOVERRIDES=mscoree,mshtml= \
         WINEDEBUG=-all xvfb-run -a -e "$PWD/xvfb.log" bash "$script" tests "$phase"
@@ -178,7 +202,7 @@ tests)
         "$build/server/wineserver" -w
         exit
     fi
-    if [[ $phase != custom-* && $phase != bench-* ]]; then
+    if [[ $phase != custom-* && $phase != bench-* && $phase != ship-* && $phase != contend-* && $phase != kill-* ]]; then
         for arch in x86_64-windows i386-windows; do
             for suite in ntdll:directory ntdll:file kernel32:file kernelbase:file shell32:shlfileop; do
                 date
@@ -198,30 +222,46 @@ tests)
             scenarios=(blocked recycle stress bench)
             if [[ $phase == *-after ]]; then scenarios+=(terminate fault); fi
             if [[ $phase == bench-* ]]; then scenarios=(bench); fi
-            if [[ $phase == verify-* ]]; then scenarios=(blocked recycle stress terminate fault); fi
+            if [[ $phase == verify-* ]]; then scenarios=(blocked recycle stress terminate fault slow killcalls); fi
+            if [[ $phase == ship-* ]]; then scenarios=(attrs nodump); fi
+            if [[ $phase == contend-* ]]; then scenarios=(contend); fi
+            if [[ $phase == kill-* ]]; then scenarios=(killcalls); fi
             for test in "${scenarios[@]}"; do
                 date
-                mkdir "$cpu-$test"
+                mkdir -p "$cpu-$test"
                 (
                     cd "$cpu-$test"
+                    if [[ -d work ]]; then cd work; fi
                     status=0
-                    if [[ $test == bench ]]; then
-                        mkdir listing lookup
+                    if [[ $test == bench || $test == contend ]]; then
+                        mkdir listing lookup small
                         for ((i = 9999; i >= 0; i--)); do
                             printf -v name 'File%05d.dat' "$i"
                             : >"listing/$name"
                             if ((i < 32)); then : >"lookup/$name"; fi
+                            if ((i < 20)); then : >"small/$name"; fi
                         done
                     fi
                     date
-                    if [[ $test == blocked || $test == recycle || $test == terminate ]]; then
+                    case $test in
+                    blocked|recycle|terminate)
                         timeout --foreground --signal=TERM 45 env LD_PRELOAD="$run/dirlock-preload.so" \
                             DIRLOCK_ENTERED="$PWD/entered" DIRLOCK_RELEASE="$PWD/release" \
-                            "$build/wine" "$run/dirlock-$cpu.exe" "$test" >result.log 2>&1 || status=$?
-                    else
+                            "$build/wine" "$run/dirlock-$cpu.exe" "$test" >result.log 2>&1 || status=$? ;;
+                    slow)
+                        timeout --foreground --signal=TERM 120 env LD_PRELOAD="$run/dirlock-preload.so" DIRLOCK_SLOW=1 \
+                            "$build/wine" "$run/dirlock-$cpu.exe" slow >result.log 2>&1 || status=$? ;;
+                    nodump)
+                        "$build/server/wineserver" -w
+                        timeout --foreground --signal=TERM 120 env LD_PRELOAD="$run/dirlock-preload.so" DIRLOCK_NODUMP=1 \
+                            "$build/wine" "$run/dirlock-$cpu.exe" attrs >result.log 2>stderr.log || status=$?
+                        sort -u stderr.log | grep -v '^dirlock: pid' || true
+                        grep -c 'dumpable=0' stderr.log || true
+                        "$build/server/wineserver" -k || true ;;
+                    *)
                         timeout --foreground --signal=TERM 300 "$build/wine" "$run/dirlock-$cpu.exe" "$test" \
-                            >result.log 2>&1 || status=$?
-                    fi
+                            >result.log 2>&1 || status=$? ;;
+                    esac
                     printf '%s %s exit=%s\n' "$cpu" "$test" "$status"
                     cat result.log
                 )

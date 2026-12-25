@@ -23,6 +23,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static void wait_for_release( int fd )
@@ -50,6 +52,70 @@ static void wait_for_release( int fd )
     }
     _exit( 92 );
 }
+
+static int fd_is( int fd, const char *suffix )
+{
+    char proc[64], path[4096];
+    size_t n = strlen( suffix );
+    ssize_t len;
+
+    snprintf( proc, sizeof(proc), "/proc/self/fd/%d", fd );
+    len = readlink( proc, path, sizeof(path) );
+    return len >= (ssize_t)n && !memcmp( path + len - n, suffix, n );
+}
+
+/* Elevated programs are not dumpable; check that ntdll still reaches /proc/self/fd. */
+__attribute__((constructor)) static void no_dump(void)
+{
+    if (!getenv( "DIRLOCK_NODUMP" )) return;
+    prctl( PR_SET_DUMPABLE, 0, 0, 0, 0 );
+    fprintf( stderr, "dirlock: pid %d dumpable=%d\n", getpid(), prctl( PR_GET_DUMPABLE, 0, 0, 0, 0 ) );
+}
+
+/* Emulate a slow share: every entry lookup in a folder named "slow" takes 20 ms. */
+static void slow_down( int fd )
+{
+    if (fd != AT_FDCWD && getenv( "DIRLOCK_SLOW" ) && fd_is( fd, "/slow" )) usleep( 20000 );
+}
+
+/* Assembler names avoid the clash with the prototypes from the glibc headers. */
+int hook_fstatat( int fd, const char *path, void *st, int flags ) __asm__( "fstatat" );
+int hook_fstatat( int fd, const char *path, void *st, int flags )
+{
+    int (*real)( int, const char *, void *, int ) = dlsym( RTLD_NEXT, "fstatat" );
+    slow_down( fd );
+    return real( fd, path, st, flags );
+}
+
+int hook_fstatat64( int fd, const char *path, void *st, int flags ) __asm__( "fstatat64" );
+int hook_fstatat64( int fd, const char *path, void *st, int flags )
+{
+    int (*real)( int, const char *, void *, int ) = dlsym( RTLD_NEXT, "fstatat64" );
+    slow_down( fd );
+    return real( fd, path, st, flags );
+}
+
+/* The original ntdll stats relative names after fchdir into the folder. */
+static void slow_cwd( const char *path )
+{
+    char cwd[4096];
+    size_t len;
+
+    if (!getenv( "DIRLOCK_SLOW" ) || path[0] == '/' || !getcwd( cwd, sizeof(cwd) )) return;
+    len = strlen( cwd );
+    if (len >= 5 && !strcmp( cwd + len - 5, "/slow" )) usleep( 20000 );
+}
+
+#define SLOW_STAT(name) \
+int hook_##name( const char *path, void *st ) __asm__( #name ); \
+int hook_##name( const char *path, void *st ) \
+{ \
+    int (*real)( const char *, void * ) = dlsym( RTLD_NEXT, #name ); \
+    slow_cwd( path ); \
+    return real( path, st ); \
+}
+SLOW_STAT(lstat)
+SLOW_STAT(lstat64)
 
 int fchdir( int fd )
 {
