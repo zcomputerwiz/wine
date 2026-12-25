@@ -6,4 +6,6 @@ SOURCES = \
 	dwm_channel.c \
 	dwm_clock.c \
 	dwm_thumb.c \
-	dwmapi.c
+	dwmapi.c \
+	pipeserver.c \
+	pipeserver.spec
