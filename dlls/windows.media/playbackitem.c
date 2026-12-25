@@ -19,6 +19,7 @@
 
 #include "private.h"
 #include "weakref.h"
+#include "mfidl.h"
 
 #include "wine/debug.h"
 
@@ -62,7 +63,7 @@ text_list =
     RuntimeClass_Windows_Media_Playback_MediaPlaybackTimedMetadataTrackList, FALSE
 };
 
-/* FIXME: always empty. Native has the tracks once the source is open. */
+/* Empty until the source is open, then with its tracks; there are never others. FIXME: a list of texts is always empty. */
 struct track_list
 {
     IVectorView_AudioTrack IVectorView_AudioTrack_iface;
@@ -72,6 +73,9 @@ struct track_list
     LONG ref;
     const struct track_list_type *type;
     struct handler_list handlers;
+    IMediaTrack **tracks; /* set before the count */
+    LONG count;
+    LONG selected;
 };
 
 struct track_iterator
@@ -79,7 +83,14 @@ struct track_iterator
     IIterator_AudioTrack IIterator_AudioTrack_iface;
     LONG ref;
     const struct track_list_type *type;
+    struct track_list *list; /* a reference */
+    UINT32 count, index;
 };
+
+static UINT32 track_list_count( struct track_list *list )
+{
+    return InterlockedCompareExchange( &list->count, 0, 0 );
+}
 
 static inline struct track_iterator *impl_from_IIterator_AudioTrack( IIterator_AudioTrack *iface )
 {
@@ -113,7 +124,11 @@ static ULONG WINAPI iterator_Release( IIterator_AudioTrack *iface )
 {
     struct track_iterator *impl = impl_from_IIterator_AudioTrack( iface );
     ULONG ref = InterlockedDecrement( &impl->ref );
-    if (!ref) free( impl );
+    if (!ref)
+    {
+        IVectorView_AudioTrack_Release( &impl->list->IVectorView_AudioTrack_iface );
+        free( impl );
+    }
     return ref;
 }
 
@@ -137,29 +152,41 @@ static HRESULT WINAPI iterator_GetTrustLevel( IIterator_AudioTrack *iface, Trust
 
 static HRESULT WINAPI iterator_get_Current( IIterator_AudioTrack *iface, IMediaTrack **value )
 {
+    struct track_iterator *impl = impl_from_IIterator_AudioTrack( iface );
+
     TRACE( "iface %p, value %p.\n", iface, value );
     *value = NULL;
-    return E_BOUNDS;
+    if (impl->index >= impl->count) return E_BOUNDS;
+    IMediaTrack_AddRef( (*value = impl->list->tracks[impl->index]) );
+    return S_OK;
 }
 
 static HRESULT WINAPI iterator_get_HasCurrent( IIterator_AudioTrack *iface, boolean *value )
 {
+    struct track_iterator *impl = impl_from_IIterator_AudioTrack( iface );
+
     TRACE( "iface %p, value %p.\n", iface, value );
-    *value = FALSE;
+    *value = impl->index < impl->count;
     return S_OK;
 }
 
 static HRESULT WINAPI iterator_MoveNext( IIterator_AudioTrack *iface, boolean *value )
 {
+    struct track_iterator *impl = impl_from_IIterator_AudioTrack( iface );
+
     TRACE( "iface %p, value %p.\n", iface, value );
-    *value = FALSE;
+    if (impl->index < impl->count) impl->index++;
+    *value = impl->index < impl->count;
     return S_OK;
 }
 
 static HRESULT WINAPI iterator_GetMany( IIterator_AudioTrack *iface, UINT32 items_size, IMediaTrack **items, UINT32 *count )
 {
+    struct track_iterator *impl = impl_from_IIterator_AudioTrack( iface );
+
     TRACE( "iface %p, items_size %u, items %p, count %p.\n", iface, items_size, items, count );
-    *count = 0;
+    for (*count = 0; *count < items_size && impl->index < impl->count; (*count)++)
+        IMediaTrack_AddRef( (items[*count] = impl->list->tracks[impl->index++]) );
     return S_OK;
 }
 
@@ -226,6 +253,8 @@ static ULONG WINAPI view_Release( IVectorView_AudioTrack *iface )
 
     if (!ref)
     {
+        while (impl->count) IMediaTrack_Release( impl->tracks[--impl->count] );
+        free( impl->tracks );
         handler_list_clear( &impl->handlers );
         free( impl );
     }
@@ -252,31 +281,44 @@ static HRESULT WINAPI view_GetTrustLevel( IVectorView_AudioTrack *iface, TrustLe
 
 static HRESULT WINAPI view_GetAt( IVectorView_AudioTrack *iface, UINT32 index, IMediaTrack **value )
 {
+    struct track_list *impl = impl_from_IVectorView_AudioTrack( iface );
+
     TRACE( "iface %p, index %u, value %p.\n", iface, index, value );
     *value = NULL;
-    return E_BOUNDS;
+    if (index >= track_list_count( impl )) return E_BOUNDS;
+    IMediaTrack_AddRef( (*value = impl->tracks[index]) );
+    return S_OK;
 }
 
 static HRESULT WINAPI view_get_Size( IVectorView_AudioTrack *iface, UINT32 *value )
 {
     TRACE( "iface %p, value %p.\n", iface, value );
-    *value = 0;
+    *value = track_list_count( impl_from_IVectorView_AudioTrack( iface ) );
     return S_OK;
 }
 
 static HRESULT WINAPI view_IndexOf( IVectorView_AudioTrack *iface, IMediaTrack *element, UINT32 *index, boolean *found )
 {
+    struct track_list *impl = impl_from_IVectorView_AudioTrack( iface );
+    UINT32 i, count = track_list_count( impl );
+
     TRACE( "iface %p, element %p, index %p, found %p.\n", iface, element, index, found );
-    *index = 0;
-    *found = FALSE;
+    for (i = 0; i < count && impl->tracks[i] != element; i++) {}
+    *found = i < count;
+    *index = *found ? i : 0;
     return S_OK;
 }
 
 static HRESULT WINAPI view_GetMany( IVectorView_AudioTrack *iface, UINT32 start_index, UINT32 items_size, IMediaTrack **items, UINT32 *count )
 {
+    struct track_list *impl = impl_from_IVectorView_AudioTrack( iface );
+    UINT32 size = track_list_count( impl );
+
     TRACE( "iface %p, start_index %u, items_size %u, items %p, count %p.\n", iface, start_index, items_size, items, count );
     *count = 0;
-    return start_index ? E_BOUNDS : S_OK;
+    if (start_index > size) return E_BOUNDS;
+    for (; *count < items_size && start_index + *count < size; (*count)++) IMediaTrack_AddRef( (items[*count] = impl->tracks[start_index + *count]) );
+    return S_OK;
 }
 
 static const struct IVectorView_AudioTrackVtbl view_vtbl =
@@ -307,7 +349,10 @@ static HRESULT WINAPI iterable_First( IIterable_AudioTrack *iface, IIterator_Aud
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
     impl->IIterator_AudioTrack_iface.lpVtbl = &iterator_vtbl;
     impl->ref = 1;
-    impl->type = impl_from_IIterable_AudioTrack( iface )->type;
+    impl->list = impl_from_IIterable_AudioTrack( iface );
+    impl->type = impl->list->type;
+    impl->count = track_list_count( impl->list );
+    IVectorView_AudioTrack_AddRef( &impl->list->IVectorView_AudioTrack_iface );
     *value = &impl->IIterator_AudioTrack_iface;
     return S_OK;
 }
@@ -342,14 +387,24 @@ static HRESULT WINAPI select_remove_SelectedIndexChanged( ISingleSelectMediaTrac
 
 static HRESULT WINAPI select_put_SelectedIndex( ISingleSelectMediaTrackList *iface, INT32 value )
 {
+    struct track_list *impl = impl_from_ISingleSelectMediaTrackList( iface );
+
     TRACE( "iface %p, value %d.\n", iface, value );
-    return E_INVALIDARG;
+    if (value < 0 || value >= track_list_count( impl )) return E_INVALIDARG;
+    if (InterlockedExchange( &impl->selected, value ) != value)
+    {
+        FIXME( "track %d is not the one that plays.\n", value );
+        handler_list_raise( &impl->handlers, EVENT_SELECTED_INDEX_CHANGED, iface, NULL );
+    }
+    return S_OK;
 }
 
 static HRESULT WINAPI select_get_SelectedIndex( ISingleSelectMediaTrackList *iface, INT32 *value )
 {
+    struct track_list *impl = impl_from_ISingleSelectMediaTrackList( iface );
+
     TRACE( "iface %p, value %p.\n", iface, value );
-    *value = -1;
+    *value = track_list_count( impl ) ? impl->selected : -1;
     return S_OK;
 }
 
@@ -447,6 +502,7 @@ struct playback_item
     boolean can_skip, disabled;
     AutoLoadedDisplayPropertyKind auto_loaded;
     IMediaItemDisplayProperties *display;
+    BOOL has_tracks, tracks_told;
 };
 
 static inline struct playback_item *impl_from_IMediaPlaybackItem( IMediaPlaybackItem *iface )
@@ -789,8 +845,86 @@ static const struct IAgileObjectVtbl agile_vtbl =
     agile_Release,
 };
 
+static void add_track( struct track_list *list, IMediaTrack **tracks, UINT32 count )
+{
+    if (!count || !(list->tracks = malloc( count * sizeof(*tracks) )))
+    {
+        while (count) IMediaTrack_Release( tracks[--count] );
+        return;
+    }
+    memcpy( list->tracks, tracks, count * sizeof(*tracks) );
+    InterlockedExchange( &list->count, count );
+}
+
+void playback_item_set_tracks( IMediaPlaybackItem *iface, IMFPresentationDescriptor *desc )
+{
+    struct playback_item *impl = impl_from_IMediaPlaybackItem( iface );
+    IMediaTrack *audio[32], *video[32], *track;
+    UINT32 audio_count = 0, video_count = 0;
+    IMFStreamDescriptor *stream;
+    BOOL has_tracks, selected, is_video;
+    DWORD i, count;
+
+    if (FAILED(IMFPresentationDescriptor_GetStreamDescriptorCount( desc, &count ))) return;
+    EnterCriticalSection( &impl->cs );
+    has_tracks = impl->has_tracks;
+    impl->has_tracks = TRUE;
+    LeaveCriticalSection( &impl->cs );
+    if (has_tracks) return;
+
+    for (i = 0; i < count; i++)
+    {
+        if (FAILED(IMFPresentationDescriptor_GetStreamDescriptorByIndex( desc, i, &selected, &stream ))) continue;
+        if (SUCCEEDED(media_track_create( stream, i, impl->weak_reference_source.weak_reference, &is_video, &track )))
+        {
+            if (is_video && video_count < ARRAY_SIZE(video)) video[video_count++] = track;
+            else if (!is_video && audio_count < ARRAY_SIZE(audio)) audio[audio_count++] = track;
+            else IMediaTrack_Release( track );
+        }
+        IMFStreamDescriptor_Release( stream );
+    }
+    TRACE( "item %p: %u tracks of sound, %u of pictures.\n", iface, audio_count, video_count );
+    add_track( impl->audio, audio, audio_count );
+    add_track( impl->video, video, video_count );
+}
+
+static void raise_selected( struct track_list *list )
+{
+    if (track_list_count( list )) handler_list_raise( &list->handlers, EVENT_SELECTED_INDEX_CHANGED, &list->ISingleSelectMediaTrackList_iface, NULL );
+}
+
+static void raise_inserted( struct playback_item *impl, struct track_list *list, enum item_event event )
+{
+    IVectorChangedEventArgs *args;
+    UINT32 i, count = track_list_count( list );
+
+    for (i = 0; i < count; i++)
+    {
+        if (!(args = inserted_args_create( i ))) continue;
+        handler_list_raise( &impl->handlers, event, &impl->IMediaPlaybackItem_iface, args );
+        IVectorChangedEventArgs_Release( args );
+    }
+}
+
+void playback_item_raise_tracks( IMediaPlaybackItem *iface )
+{
+    struct playback_item *impl = impl_from_IMediaPlaybackItem( iface );
+    BOOL told;
+
+    EnterCriticalSection( &impl->cs );
+    told = impl->tracks_told;
+    impl->tracks_told = TRUE;
+    LeaveCriticalSection( &impl->cs );
+    if (told) return;
+    raise_selected( impl->video );
+    raise_selected( impl->audio );
+    raise_inserted( impl, impl->video, EVENT_VIDEO_TRACKS_CHANGED );
+    raise_inserted( impl, impl->audio, EVENT_AUDIO_TRACKS_CHANGED );
+}
+
 static HRESULT item_create( IMediaSource2 *source, TimeSpan start_time, const TimeSpan *duration_limit, IMediaPlaybackItem **out )
 {
+    IMFPresentationDescriptor *desc;
     struct playback_item *impl;
     HRESULT hr;
 
@@ -824,6 +958,12 @@ static HRESULT item_create( IMediaSource2 *source, TimeSpan start_time, const Ti
     {
         IMediaPlaybackItem_Release( &impl->IMediaPlaybackItem_iface );
         return hr;
+    }
+    /* nobody can wait for the events of one whose source is open already */
+    if (SUCCEEDED(media_source_get_descriptor( source, &desc )))
+    {
+        playback_item_set_tracks( &impl->IMediaPlaybackItem_iface, desc );
+        IMFPresentationDescriptor_Release( desc );
     }
     *out = &impl->IMediaPlaybackItem_iface;
     TRACE( "created %p.\n", *out );

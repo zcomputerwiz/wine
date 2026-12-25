@@ -47,7 +47,18 @@ import "windows.ui.idl";
 
 namespace Windows.Media.Core {
     typedef enum MediaSourceState MediaSourceState;
+    typedef enum AudioDecoderDegradation AudioDecoderDegradation;
+    typedef enum AudioDecoderDegradationReason AudioDecoderDegradationReason;
+    typedef enum MediaDecoderStatus MediaDecoderStatus;
+    typedef enum MediaSourceStatus MediaSourceStatus;
     typedef enum MediaTrackKind MediaTrackKind;
+
+    interface IAudioTrack;
+    interface IAudioTrackOpenFailedEventArgs;
+    interface IAudioTrackSupportInfo;
+    interface IVideoTrack;
+    interface IVideoTrackOpenFailedEventArgs;
+    interface IVideoTrackSupportInfo;
 
     interface IMediaBinder;
     interface IMediaBindingEventArgs;
@@ -70,6 +81,8 @@ namespace Windows.Media.Core {
     interface ITimedMetadataTrack;
 
     runtimeclass AudioTrack;
+    runtimeclass AudioTrackOpenFailedEventArgs;
+    runtimeclass AudioTrackSupportInfo;
     runtimeclass MediaBinder;
     runtimeclass MediaBindingEventArgs;
     runtimeclass MediaSource;
@@ -78,8 +91,12 @@ namespace Windows.Media.Core {
     runtimeclass MediaSourceStateChangedEventArgs;
     runtimeclass TimedMetadataTrack;
     runtimeclass VideoTrack;
+    runtimeclass VideoTrackOpenFailedEventArgs;
+    runtimeclass VideoTrackSupportInfo;
 
     declare {
+        interface Windows.Foundation.TypedEventHandler<Windows.Media.Core.AudioTrack *, Windows.Media.Core.AudioTrackOpenFailedEventArgs *>;
+        interface Windows.Foundation.TypedEventHandler<Windows.Media.Core.VideoTrack *, Windows.Media.Core.VideoTrackOpenFailedEventArgs *>;
         interface Windows.Foundation.Collections.IIterable<Windows.Media.Core.AudioTrack *>;
         interface Windows.Foundation.Collections.IIterator<Windows.Media.Core.AudioTrack *>;
         interface Windows.Foundation.Collections.IVectorView<Windows.Media.Core.AudioTrack *>;
@@ -321,6 +338,124 @@ namespace Windows.Media.Core {
     }
 
     [
+        contract(Windows.Foundation.UniversalApiContract, 3.0)
+    ]
+    enum AudioDecoderDegradation
+    {
+        None               = 0,
+        DownmixTo2Channels = 1,
+        DownmixTo6Channels = 2,
+        DownmixTo8Channels = 3
+    };
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0)
+    ]
+    enum AudioDecoderDegradationReason
+    {
+        None                     = 0,
+        LicensingRequirement     = 1,
+        SpatialAudioNotSupported = 2
+    };
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0)
+    ]
+    enum MediaDecoderStatus
+    {
+        FullySupported               = 0,
+        UnsupportedSubtype           = 1,
+        UnsupportedEncoderProperties = 2,
+        Degraded                     = 3
+    };
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0)
+    ]
+    enum MediaSourceStatus
+    {
+        FullySupported = 0,
+        Unknown        = 1
+    };
+
+    /* the properties and the item have types of their own on Windows (the files that declare them include this one) */
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.Media.Core.AudioTrack),
+        uuid(f23b6e77-3ef7-40de-b943-068b1321701d)
+    ]
+    interface IAudioTrack : IInspectable
+    {
+        [eventadd] HRESULT OpenFailed([in] Windows.Foundation.TypedEventHandler<Windows.Media.Core.AudioTrack *, Windows.Media.Core.AudioTrackOpenFailedEventArgs *> *handler,
+                                      [out, retval] EventRegistrationToken *token);
+        [eventremove] HRESULT OpenFailed([in] EventRegistrationToken token);
+        HRESULT GetEncodingProperties([out, retval] IInspectable **value);
+        [propget] HRESULT PlaybackItem([out, retval] IInspectable **value);
+        [propget] HRESULT Name([out, retval] HSTRING *value);
+        [propget] HRESULT SupportInfo([out, retval] Windows.Media.Core.AudioTrackSupportInfo **value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.Media.Core.AudioTrackOpenFailedEventArgs),
+        uuid(eeddb9b9-bb7c-4112-bf76-9384676f824b)
+    ]
+    interface IAudioTrackOpenFailedEventArgs : IInspectable
+    {
+        [propget] HRESULT ExtendedError([out, retval] HRESULT *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.Media.Core.AudioTrackSupportInfo),
+        uuid(178beff7-cc39-44a6-b951-4a5653f073fa)
+    ]
+    interface IAudioTrackSupportInfo : IInspectable
+    {
+        [propget] HRESULT DecoderStatus([out, retval] Windows.Media.Core.MediaDecoderStatus *value);
+        [propget] HRESULT Degradation([out, retval] Windows.Media.Core.AudioDecoderDegradation *value);
+        [propget] HRESULT DegradationReason([out, retval] Windows.Media.Core.AudioDecoderDegradationReason *value);
+        [propget] HRESULT MediaSourceStatus([out, retval] Windows.Media.Core.MediaSourceStatus *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.Media.Core.VideoTrack),
+        uuid(99f3b7f3-e298-4396-bb6a-a51be6a2a20a)
+    ]
+    interface IVideoTrack : IInspectable
+    {
+        [eventadd] HRESULT OpenFailed([in] Windows.Foundation.TypedEventHandler<Windows.Media.Core.VideoTrack *, Windows.Media.Core.VideoTrackOpenFailedEventArgs *> *handler,
+                                      [out, retval] EventRegistrationToken *token);
+        [eventremove] HRESULT OpenFailed([in] EventRegistrationToken token);
+        HRESULT GetEncodingProperties([out, retval] IInspectable **value);
+        [propget] HRESULT PlaybackItem([out, retval] IInspectable **value);
+        [propget] HRESULT Name([out, retval] HSTRING *value);
+        [propget] HRESULT SupportInfo([out, retval] Windows.Media.Core.VideoTrackSupportInfo **value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.Media.Core.VideoTrackOpenFailedEventArgs),
+        uuid(7679e231-04f9-4c82-a4ee-8602c8bb4754)
+    ]
+    interface IVideoTrackOpenFailedEventArgs : IInspectable
+    {
+        [propget] HRESULT ExtendedError([out, retval] HRESULT *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.Media.Core.VideoTrackSupportInfo),
+        uuid(4bb534a0-fc5f-450d-8ff0-778d590486de)
+    ]
+    interface IVideoTrackSupportInfo : IInspectable
+    {
+        [propget] HRESULT DecoderStatus([out, retval] Windows.Media.Core.MediaDecoderStatus *value);
+        [propget] HRESULT MediaSourceStatus([out, retval] Windows.Media.Core.MediaSourceStatus *value);
+    }
+
+    [
         contract(Windows.Foundation.UniversalApiContract, 1.0),
         uuid(77206f1f-c34f-494f-8077-2bad9ff4ecf1)
     ]
@@ -349,7 +484,25 @@ namespace Windows.Media.Core {
     runtimeclass AudioTrack
     {
         [default] interface Windows.Media.Core.IMediaTrack;
-        /* interface Windows.Media.Core.IAudioTrack; */
+        [contract(Windows.Foundation.UniversalApiContract, 3.0)] interface Windows.Media.Core.IAudioTrack;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        marshaling_behavior(agile)
+    ]
+    runtimeclass AudioTrackOpenFailedEventArgs
+    {
+        [default] interface Windows.Media.Core.IAudioTrackOpenFailedEventArgs;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        marshaling_behavior(agile)
+    ]
+    runtimeclass AudioTrackSupportInfo
+    {
+        [default] interface Windows.Media.Core.IAudioTrackSupportInfo;
     }
 
     [
@@ -435,6 +588,24 @@ namespace Windows.Media.Core {
     runtimeclass VideoTrack
     {
         [default] interface Windows.Media.Core.IMediaTrack;
-        /* interface Windows.Media.Core.IVideoTrack; */
+        [contract(Windows.Foundation.UniversalApiContract, 3.0)] interface Windows.Media.Core.IVideoTrack;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        marshaling_behavior(agile)
+    ]
+    runtimeclass VideoTrackOpenFailedEventArgs
+    {
+        [default] interface Windows.Media.Core.IVideoTrackOpenFailedEventArgs;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        marshaling_behavior(agile)
+    ]
+    runtimeclass VideoTrackSupportInfo
+    {
+        [default] interface Windows.Media.Core.IVideoTrackSupportInfo;
     }
 }

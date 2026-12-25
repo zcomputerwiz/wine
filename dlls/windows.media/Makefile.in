@@ -12,5 +12,6 @@ SOURCES = \
 	mediaprops.c \
 	mediasource.c \
 	playbackitem.c \
+	tracks.c \
 	transcoder.c \
 	weakref.c

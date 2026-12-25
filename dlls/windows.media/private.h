@@ -101,6 +101,19 @@ extern HRESULT media_source_set_item( IMediaSource2 *source, IWeakReference *ite
 /* S_OK and NULL if it has none */
 extern HRESULT media_source_get_item( IMediaSource2 *source, IMediaPlaybackItem **item );
 
+/* the streams of an open source; MF_E_UNEXPECTED if it is not open */
+struct IMFPresentationDescriptor; /* mfidl.h, which main.c cannot have: the identifiers in it are those of mfuuid */
+struct IMFStreamDescriptor;
+extern HRESULT media_source_get_descriptor( IMediaSource2 *source, struct IMFPresentationDescriptor **desc );
+
+/* playbackitem.c: the source is open. The first of these makes the tracks if there are none yet, the second tells the program of them, once. */
+extern void playback_item_set_tracks( IMediaPlaybackItem *item, struct IMFPresentationDescriptor *desc );
+extern void playback_item_raise_tracks( IMediaPlaybackItem *item );
+
+/* tracks.c: a stream that is neither sound nor pictures fails */
+extern HRESULT media_track_create( struct IMFStreamDescriptor *desc, UINT32 index, IWeakReference *item, BOOL *video, IMediaTrack **out );
+extern IVectorChangedEventArgs *inserted_args_create( UINT32 index );
+
 /* displayprops.c */
 extern HRESULT display_properties_create( IMediaItemDisplayProperties *from, IMediaItemDisplayProperties **out );
 

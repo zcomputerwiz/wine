@@ -38,6 +38,7 @@ enum source_event
 enum task_kind
 {
     TASK_OPEN,           /* do it: opening */
+    TASK_TRACKS,         /* tell the handlers of the item */
     TASK_OPEN_COMPLETED, /* tell the handlers: hr */
     TASK_STATE_CHANGED,  /* tell the handlers: old_state, new_state */
     TASK_DONE,           /* the action is complete: action, hr */
@@ -81,6 +82,7 @@ struct media_source
     struct media_binding *binding;     /* the program is asked for the content */
     struct open_action *action;        /* of the program, if it is what opens it, or wants to know about it */
     IMFMediaSource *media;             /* the one that was made to look at it, for the first who wants to play it */
+    IMFPresentationDescriptor *desc;   /* of an open source */
     BOOL has_duration;
     INT64 duration;
     IInspectable *properties;
@@ -840,8 +842,9 @@ static HRESULT get_content( struct media_source *impl, UINT64 opening, struct me
 
 static void open_source( struct media_source *impl, struct task *task )
 {
-    IMFPresentationDescriptor *desc;
-    struct task *completed, *done;
+    IMFPresentationDescriptor *desc = NULL, *old_desc = NULL;
+    IMediaPlaybackItem *item = NULL;
+    struct task *completed, *done, *tracks;
     struct media_content content;
     IMFMediaSource *media = NULL;
     BOOL current, has_duration;
@@ -863,7 +866,8 @@ static void open_source( struct media_source *impl, struct task *task )
     {
         /* something that does not end has none */
         has_duration = SUCCEEDED(IMFPresentationDescriptor_GetUINT64( desc, &MF_PD_DURATION, &duration ));
-        IMFPresentationDescriptor_Release( desc );
+        /* the item has its tracks before anybody sees that the source is open */
+        if (SUCCEEDED(media_source_get_item( &impl->IMediaSource2_iface, &item )) && item) playback_item_set_tracks( item, desc );
     }
 
     EnterCriticalSection( &impl->cs );
@@ -871,6 +875,11 @@ static void open_source( struct media_source *impl, struct task *task )
     {
         impl->opening = 0;
         impl->open_hr = hr;
+        if (SUCCEEDED(hr) && item && (tracks = calloc( 1, sizeof(*tracks) )))
+        {
+            tracks->kind = TASK_TRACKS;
+            queue_task( impl, tracks );
+        }
         if ((completed = calloc( 1, sizeof(*completed) )))
         {
             completed->kind = TASK_OPEN_COMPLETED;
@@ -882,7 +891,10 @@ static void open_source( struct media_source *impl, struct task *task )
             impl->media = media;
             impl->has_duration = has_duration;
             impl->duration = duration;
+            old_desc = impl->desc;
+            impl->desc = desc;
             media = NULL;
+            desc = NULL;
         }
         set_state( impl, SUCCEEDED(hr) ? MediaSourceState_Opened : MediaSourceState_Failed );
         if (impl->action)
@@ -899,11 +911,16 @@ static void open_source( struct media_source *impl, struct task *task )
     LeaveCriticalSection( &impl->cs );
     WakeAllConditionVariable( &impl->opening_cv );
     free_media( media );
+    if (desc) IMFPresentationDescriptor_Release( desc );
+    if (old_desc) IMFPresentationDescriptor_Release( old_desc );
+    if (item) IMediaPlaybackItem_Release( item );
 }
 
 
 static void run_task( struct media_source *impl, struct task *task )
 {
+    IMediaPlaybackItem *item;
+
     TRACE( "impl %p, kind %d, state %d to %d, opening %I64u, action %p, hr %#lx.\n", impl, task->kind, task->old_state, task->new_state,
            task->opening, task->action, task->hr );
 
@@ -911,6 +928,13 @@ static void run_task( struct media_source *impl, struct task *task )
     {
     case TASK_OPEN:
         open_source( impl, task );
+        break;
+    case TASK_TRACKS:
+        if (SUCCEEDED(media_source_get_item( &impl->IMediaSource2_iface, &item )) && item)
+        {
+            playback_item_raise_tracks( item );
+            IMediaPlaybackItem_Release( item );
+        }
         break;
     case TASK_OPEN_COMPLETED:
         raise_open_completed( impl, task->hr );
@@ -1088,6 +1112,7 @@ static ULONG WINAPI source2_Release( IMediaSource2 *iface )
     {
         /* what opens it and the thread of its tasks have references, so nothing is under way */
         free_media( impl->media );
+        if (impl->desc) IMFPresentationDescriptor_Release( impl->desc );
         media_content_clear( &impl->content );
         if (impl->binder) IMediaBinder_Release( impl->binder );
         if (impl->properties) IInspectable_Release( impl->properties );
@@ -1565,6 +1590,19 @@ HRESULT media_source_set_item( IMediaSource2 *iface, IWeakReference *item )
     if (object) IInspectable_Release( object );
     if (old) IWeakReference_Release( old );
     return hr;
+}
+
+HRESULT media_source_get_descriptor( IMediaSource2 *iface, IMFPresentationDescriptor **desc )
+{
+    struct media_source *impl = impl_from_IMediaSource2( iface );
+
+    *desc = NULL;
+    if (iface->lpVtbl != &source2_vtbl) return E_INVALIDARG;
+
+    EnterCriticalSection( &impl->cs );
+    if (impl->state == MediaSourceState_Opened && (*desc = impl->desc)) IMFPresentationDescriptor_AddRef( *desc );
+    LeaveCriticalSection( &impl->cs );
+    return *desc ? S_OK : MF_E_UNEXPECTED;
 }
 
 HRESULT media_source_get_item( IMediaSource2 *iface, IMediaPlaybackItem **item )
