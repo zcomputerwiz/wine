@@ -545,12 +545,14 @@ void playback_engine_close( struct playback_engine *impl )
 HRESULT playback_engine_play( struct playback_engine *impl, BOOL play )
 {
     IMFMediaEngineEx *engine;
+    INT64 position;
     HRESULT hr;
 
     if (!(engine = get_engine( impl ))) return MF_E_SHUTDOWN;
     if (play && IMFMediaEngineEx_IsPaused( engine ))
     {
-        /* the clock starts now for a seek made while it was paused, see check_seek() */
+        /* The clock starts now for a seek made while it was paused, see check_seek(). The question ends an older seek that nobody asked about. */
+        playback_engine_get_position( impl, &position );
         EnterCriticalSection( &impl->cs );
         impl->seek_time = GetTickCount64();
         LeaveCriticalSection( &impl->cs );
