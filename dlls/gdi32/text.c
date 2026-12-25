@@ -1053,6 +1053,14 @@ BOOL WINAPI ExtTextOutW( HDC hdc, INT x, INT y, UINT flags, const RECT *rect,
                 for (i = count - 1; i > 0; i--)
                     spaced_dx[i] -= spaced_dx[i - 1] + dc_attr->char_extra;
                 spaced_dx[0] -= dc_attr->char_extra;
+                /* With ETO_PDY each character needs an x and a y advance. Spread them
+                 * from the end, so that no entry is overwritten before it is read. */
+                if (step == 2)
+                    for (i = count; i-- > 0;)
+                    {
+                        spaced_dx[2 * i] = spaced_dx[i];
+                        spaced_dx[2 * i + 1] = 0;
+                    }
             }
             else goto done;
             for (i = 0; i < count; i++)
