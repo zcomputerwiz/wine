@@ -80,6 +80,7 @@ namespace Windows.UI.Core.Preview {
 }
 
 namespace Windows.UI.Input {
+    runtimeclass GestureRecognizer;
     runtimeclass PointerPoint;
 }
 

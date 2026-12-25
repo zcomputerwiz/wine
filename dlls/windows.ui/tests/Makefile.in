@@ -7,5 +7,6 @@ SOURCES = \
 	compositioneffect.c \
 	compositor.c \
 	corewindow.c \
+	gesturerecognizer.c \
 	haptics.c \
 	uisettings.c

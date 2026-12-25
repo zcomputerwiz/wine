@@ -92,6 +92,10 @@ HRESULT async_operation_indexed_state_create( IUnknown *invoker, IUnknown *param
         IAsyncOperation_IndexedState **out );
 HRESULT async_operation_thumbnail_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
         IAsyncOperation_StorageItemThumbnail **out );
+HRESULT async_operation_storage_library_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
+        IAsyncOperation_StorageLibrary **out );
+HRESULT async_operation_change_view_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
+        IAsyncOperation_IVectorView_StorageLibraryChange **out );
 HRESULT async_action_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback, IAsyncAction **out );
 
 /* thumbnail.c */
@@ -155,6 +159,8 @@ HRESULT storage_items_view( WCHAR **paths, const BOOL *folders, UINT32 count, UI
 HRESULT async_operation_access_status_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
         IAsyncOperation_KnownFoldersAccessStatus **out );
 extern IActivationFactory *known_folders_factory;
+HRESULT known_library_folder( KnownLibraryId id, IStorageFolder **folder );
+extern IActivationFactory *storage_library_factory;
 extern IActivationFactory *file_random_access_stream_factory;
 HRESULT storage_resolve_path( const WCHAR *path, WCHAR **out );
 

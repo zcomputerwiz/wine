@@ -83,6 +83,13 @@ static HRESULT get_folder( KnownFolderId id, IStorageFolder **value )
     return hr;
 }
 
+HRESULT known_library_folder( KnownLibraryId id, IStorageFolder **folder )
+{
+    static const KnownFolderId folders[] = {KnownFolderId_MusicLibrary, KnownFolderId_PicturesLibrary, KnownFolderId_VideosLibrary, KnownFolderId_DocumentsLibrary};
+
+    return get_folder( folders[id], folder );
+}
+
 static HRESULT get_folder_async( KnownFolderId id, IAsyncOperation_StorageFolder **operation )
 {
     WCHAR *path;

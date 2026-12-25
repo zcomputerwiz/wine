@@ -1133,6 +1133,25 @@ static DWORD parse_target_file_list(const SHFILEOPSTRUCTW *op, DWORD source_file
     return ERROR_SUCCESS;
 }
 
+/* Linux allows * and ? in a file's name. Windows has no such names, and no Windows function can open such a file. Says so;
+ * stopped: other files of the operation were done already. */
+static DWORD name_not_usable(SHFILEOPSTRUCTW *op, const WCHAR *path, BOOL stopped)
+{
+    WCHAR format[256], text[256 + MAX_PATH], title[64];
+    const WCHAR *name = PathFindFileNameW(path);
+
+    WARN("%s cannot be used\n", debugstr_w(path));
+    op->fAnyOperationsAborted = TRUE;
+    if (!(op->fFlags & FOF_NOERRORUI))
+    {
+        LoadStringW(shell32_hInstance, stopped ? IDS_NAME_STOPPED_AT : IDS_NAME_NOT_USABLE, format, ARRAY_SIZE(format));
+        LoadStringW(shell32_hInstance, IDS_NAME_NOT_USABLE_TITLE, title, ARRAY_SIZE(title));
+        swprintf(text, ARRAY_SIZE(text), format, !stopped && has_wildcard(name) ? name : path);
+        MessageBoxW(op->hwnd, text, title, MB_OK | MB_ICONEXCLAMATION);
+    }
+    return ERROR_INVALID_NAME;
+}
+
 static DWORD copy_move_wildcard(FILE_OPERATION *op, const FILE_ENTRY *from, const FILE_ENTRY *to)
 {
     WCHAR buffer[MAX_PATH + 1] = {};
@@ -1144,6 +1163,12 @@ static DWORD copy_move_wildcard(FILE_OPERATION *op, const FILE_ENTRY *from, cons
 
     for (i = 0; i < from_files.dwNumFiles; ++i)
     {
+        /* do_copy_move() would list it as a pattern, which finds the same file, without end */
+        if (has_wildcard(from_files.feFiles[i].szFilename))
+        {
+            ret = name_not_usable(op->req, from_files.feFiles[i].szFullPath, TRUE);
+            break;
+        }
         if ((ret = do_copy_move(op, &from_files.feFiles[i], to, TRUE)) != ERROR_SUCCESS)
             break;
     }
@@ -1445,6 +1470,19 @@ static void check_flags(FILEOP_FLAGS fFlags)
 
     if (fFlags & wUnsupportedFlags)
         FIXME("Unsupported flags: %04x\n", fFlags);
+}
+
+/* SHFileOperationW for items out of a listing, a selection or the clipboard. SHFileOperationW takes * and ? for a pattern: to delete
+ * the file "a*" would delete others that begin with a. With such a name nothing is done at all. */
+int file_operation_on_items(SHFILEOPSTRUCTW *op)
+{
+    const WCHAR *path;
+
+    for (path = op->pFrom; *path; path += wcslen(path) + 1)
+    {
+        if (has_wildcard(wcsncmp(path, L"\\\\?\\", 4) ? path : path + 4)) return name_not_usable(op, path, FALSE);
+    }
+    return SHFileOperationW(op);
 }
 
 /*************************************************************************

@@ -55,6 +55,9 @@ namespace Windows.Media.MediaProperties {
     interface IVideoEncodingPropertiesStatics2;
 
     typedef enum AudioEncodingQuality AudioEncodingQuality;
+    typedef enum MediaRotation MediaRotation;
+    typedef enum SphericalVideoFrameFormat SphericalVideoFrameFormat;
+    typedef enum StereoscopicVideoPackingMode StereoscopicVideoPackingMode;
     typedef enum VideoEncodingQuality VideoEncodingQuality;
 
     runtimeclass AudioEncodingProperties;
@@ -73,6 +76,31 @@ namespace Windows.Media.MediaProperties {
         interface Windows.Foundation.IAsyncOperation<Windows.Media.MediaProperties.MediaEncodingProfile *>;
         interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Media.MediaProperties.MediaEncodingProfile *>;
     }
+
+    [contract(Windows.Foundation.UniversalApiContract, 1.0)]
+    enum MediaRotation
+    {
+        None                = 0,
+        Clockwise90Degrees  = 1,
+        Clockwise180Degrees = 2,
+        Clockwise270Degrees = 3,
+    };
+
+    [contract(Windows.Foundation.UniversalApiContract, 4.0)]
+    enum SphericalVideoFrameFormat
+    {
+        None            = 0,
+        Unsupported     = 1,
+        Equirectangular = 2,
+    };
+
+    [contract(Windows.Foundation.UniversalApiContract, 3.0)]
+    enum StereoscopicVideoPackingMode
+    {
+        None       = 0,
+        SideBySide = 1,
+        TopBottom  = 2,
+    };
 
     [contract(Windows.Foundation.UniversalApiContract, 1.0)]
     enum AudioEncodingQuality

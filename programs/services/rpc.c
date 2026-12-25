@@ -746,6 +746,7 @@ DWORD __cdecl svcctl_OpenServiceW(
 
     /* F1: this session's instance is checked against session 0's descriptor, as it is now */
     if (forward_mode) service_reload_config(entry);
+    else service_reload_security(entry);
 
     if (dwDesiredAccess && (err = check_client_access(entry, TRUE, &g_svc_generic, &dwDesiredAccess)))
     {
@@ -2731,7 +2732,7 @@ DWORD __cdecl svcctl_QueryServiceConfigEx(
     return ERROR_CALL_NOT_IMPLEMENTED;
 }
 
-/* the descriptor of a service: its "Security" value, else the native default (valid under service_lock) */
+/* the descriptor of a service: the one stored in its "Security" subkey, else the native default (valid under service_lock) */
 static const SECURITY_DESCRIPTOR *service_descriptor(struct service_entry *entry)
 {
     InitOnceExecuteOnce(&sd_once, init_default_sds, NULL, NULL);
@@ -2820,7 +2821,7 @@ DWORD __cdecl svcctl_SetServiceObjectSecurity(
     BYTE *sd, *old;
     DWORD err, size;
     ACL *dacl;
-    HKEY key;
+    HKEY service_key, key;
 
     if (remote_of(service)) return forward_SetServiceObjectSecurity(remote_of(service), info, descriptor, buf_size);
     WINE_TRACE("(%p, 0x%lx)\n", service, info);
@@ -2854,10 +2855,14 @@ DWORD __cdecl svcctl_SetServiceObjectSecurity(
         service_unlock(entry);
         return ERROR_NOT_ENOUGH_SERVER_MEMORY;
     }
-    if (!(err = RegOpenKeyExW(entry->db->root_key, entry->name, 0, KEY_SET_VALUE, &key)))
+    if (!(err = RegOpenKeyExW(entry->db->root_key, entry->name, 0, KEY_READ | KEY_CREATE_SUB_KEY, &service_key)))
     {
-        err = RegSetValueExW(key, L"Security", 0, REG_BINARY, sd, size);
-        RegCloseKey(key);
+        if (!(err = open_service_security_key(service_key, TRUE, &key)))
+        {
+            err = RegSetValueExW(key, L"Security", 0, REG_BINARY, sd, size);
+            RegCloseKey(key);
+        }
+        RegCloseKey(service_key);
     }
     if (err)
         free(sd);

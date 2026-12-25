@@ -977,6 +977,15 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
             process->peer_uid = cred.uid;
             process->peer_gid = cred.gid;
         }
+        /* The credentials of a new process's socket pair are only its maker's effective ids at that moment, and an elevated
+         * program lowers its own (BXSRV-34, docs/ELEVATED_PROFILE.md 13.2 A). What counts is what this server knows of
+         * the maker: the process that asks, not the parent that it names. sysrun_process_created takes it away again from
+         * a process whose token does not keep the system group */
+        if (parent && current)
+        {
+            process->peer_uid = current->process->peer_uid;
+            process->peer_gid = current->process->peer_gid;
+        }
     }
     process->rawinput_devices = NULL;
     process->rawinput_device_count = 0;

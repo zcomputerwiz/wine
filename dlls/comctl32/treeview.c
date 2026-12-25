@@ -54,6 +54,8 @@
 #include "winnls.h"
 #include "commctrl.h"
 #include "comctl32.h"
+#include "vsstyle.h"
+#include "vssym32.h"
 #include "wine/debug.h"
 #include "wine/exception.h"
 
@@ -309,10 +311,33 @@ TREEVIEW_CreateBoldUnderlineFont(HFONT hfont)
     return CreateFontIndirectW(&font);
 }
 
+/* Has the theme of the window a look for items? Only the themes made for Explorer have it (SetWindowTheme with
+ * "Explorer"); items have the system's selection colors otherwise. */
+static BOOL
+TREEVIEW_IsItemThemed(const TREEVIEW_INFO *infoPtr)
+{
+#if __WINE_COMCTL32_VERSION == 6
+    HTHEME theme = GetWindowTheme(infoPtr->hwnd);
+
+    return theme && IsThemePartDefined(theme, TVP_TREEITEM, 0);
+#else
+    return FALSE;
+#endif
+}
+
+/* The theme's look of an item, a veil over the background */
+static void
+TREEVIEW_DrawItemTheme(const TREEVIEW_INFO *infoPtr, HDC hdc, int state, const RECT *rect)
+{
+#if __WINE_COMCTL32_VERSION == 6
+    DrawThemeBackground(GetWindowTheme(infoPtr->hwnd), hdc, TVP_TREEITEM, state, rect, NULL);
+#endif
+}
+
 static inline HFONT
 TREEVIEW_FontForItem(const TREEVIEW_INFO *infoPtr, const TREEVIEW_ITEM *item)
 {
-    if ((infoPtr->dwStyle & TVS_TRACKSELECT) && (item == infoPtr->hotItem))
+    if ((infoPtr->dwStyle & TVS_TRACKSELECT) && (item == infoPtr->hotItem) && !TREEVIEW_IsItemThemed(infoPtr))
         return item->state & TVIS_BOLD ? infoPtr->hBoldUnderlineFont : infoPtr->hUnderlineFont;
     if (item->state & TVIS_BOLD)
         return infoPtr->hBoldFont;
@@ -2585,6 +2610,8 @@ TREEVIEW_DrawItem(const TREEVIEW_INFO *infoPtr, HDC hdc, TREEVIEW_ITEM *item)
     int centery;
     BOOL inFocus = (GetFocus() == infoPtr->hwnd);
     NMTVCUSTOMDRAW nmcdhdr;
+    BOOL themed = TREEVIEW_IsItemThemed(infoPtr);
+    int theme_state = 0;
 
     TREEVIEW_UpdateDispInfo(infoPtr, item, CALLBACK_MASK_ALL);
 
@@ -2598,6 +2625,7 @@ TREEVIEW_DrawItem(const TREEVIEW_INFO *infoPtr, HDC hdc, TREEVIEW_ITEM *item)
 	((item->state & TVIS_SELECTED) && (!infoPtr->focusedItem || item == infoPtr->focusedItem) &&
 	 (inFocus || (infoPtr->dwStyle & TVS_SHOWSELALWAYS))))
     {
+	theme_state = (item->state & TVIS_DROPHILITED) || inFocus ? TREIS_SELECTED : TREIS_SELECTEDNOTFOCUS;
 	if ((item->state & TVIS_DROPHILITED) || inFocus)
 	{
 	    nmcdhdr.clrTextBk = comctl32_color.clrHighlight;
@@ -2616,7 +2644,15 @@ TREEVIEW_DrawItem(const TREEVIEW_INFO *infoPtr, HDC hdc, TREEVIEW_ITEM *item)
 	    nmcdhdr.clrText = comctl32_color.clrHighlight;
 	else
 	    nmcdhdr.clrText = GETTXTCOLOR(infoPtr->clrText);
+	if ((infoPtr->dwStyle & TVS_TRACKSELECT) && item == infoPtr->hotItem) theme_state = TREIS_HOT;
     }
+    if (themed)
+    {
+	/* the theme's look is a veil over the plain background */
+	nmcdhdr.clrTextBk = GETBKCOLOR(infoPtr->clrBk);
+	nmcdhdr.clrText = GETTXTCOLOR(infoPtr->clrText);
+    }
+    else theme_state = 0;
 
     hOldFont = SelectObject(hdc, TREEVIEW_FontForItem(infoPtr, item));
     oldTextColor = SetTextColor(hdc, nmcdhdr.clrText);
@@ -2651,6 +2687,7 @@ TREEVIEW_DrawItem(const TREEVIEW_INFO *infoPtr, HDC hdc, TREEVIEW_ITEM *item)
         HBRUSH brush = CreateSolidBrush(nmcdhdr.clrTextBk);
         FillRect(hdc, &item->rect, brush);
         DeleteObject(brush);
+        if (theme_state) TREEVIEW_DrawItemTheme(infoPtr, hdc, theme_state, &item->rect);
     }
 
     TREEVIEW_DrawItemLines(infoPtr, hdc, item);
@@ -2741,6 +2778,23 @@ TREEVIEW_DrawItem(const TREEVIEW_INFO *infoPtr, HDC hdc, TREEVIEW_ITEM *item)
 	    GetTextExtentPoint32W(hdc, item->pszText, lstrlenW(item->pszText), &sz);
 
 	    align = SetTextAlign(hdc, TA_LEFT | TA_TOP);
+	    if (theme_state)
+	    {
+		int mode = SetBkMode(hdc, TRANSPARENT);
+
+		if (!TREEVIEW_IsFullRowSelect(infoPtr))
+		{
+		    HBRUSH brush = CreateSolidBrush(nmcdhdr.clrTextBk);
+
+		    FillRect(hdc, &rcText, brush);
+		    DeleteObject(brush);
+		    TREEVIEW_DrawItemTheme(infoPtr, hdc, theme_state, &rcText);
+		}
+		ExtTextOutW(hdc, rcText.left + 2, (rcText.top + rcText.bottom - sz.cy) / 2, ETO_CLIPPED, &rcText,
+			    item->pszText, lstrlenW(item->pszText), NULL);
+		SetBkMode(hdc, mode);
+	    }
+	    else
 	    ExtTextOutW(hdc, rcText.left + 2, (rcText.top + rcText.bottom - sz.cy) / 2,
 		        ETO_CLIPPED | ETO_OPAQUE,
 			&rcText,
@@ -2750,7 +2804,7 @@ TREEVIEW_DrawItem(const TREEVIEW_INFO *infoPtr, HDC hdc, TREEVIEW_ITEM *item)
 	    SetTextAlign(hdc, align);
 
 	    /* Draw focus box around the selected item */
-	    if ((item == infoPtr->selectedItem) && inFocus)
+	    if ((item == infoPtr->selectedItem) && inFocus && !themed)
 	    {
 		DrawFocusRect(hdc,&rcText);
 	    }
@@ -2971,7 +3025,7 @@ static void TREEVIEW_FillThemeBackground(TREEVIEW_INFO *infoPtr, HDC hdc, const 
     if (infoPtr->dwStyle & TVS_HASBUTTONS && (theme = GetWindowTheme(infoPtr->hwnd)))
     {
         if (IsThemeBackgroundPartiallyTransparent(theme, TVP_GLYPH, 0))
-            FillRect(hdc, rect, (HBRUSH)(COLOR_WINDOW + 1));
+            TREEVIEW_FillBkgnd(infoPtr, hdc, rect);
     }
 }
 #endif

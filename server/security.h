@@ -199,6 +199,7 @@ extern const struct luid SeAssignPrimaryTokenPrivilege;
 extern const struct luid SeTcbPrivilege;
 extern int token_has_privilege( struct token *token, struct luid priv );
 extern int token_holds_privilege( struct token *token, struct luid priv );
+extern int sd_check_owner( struct token *token, const struct security_descriptor *sd );
 extern unsigned int sd_check_new_object( struct token *token, const struct security_descriptor *sd );
 extern unsigned int token_check_assign_primary( struct token *token );
 struct fd;
