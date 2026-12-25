@@ -102,6 +102,21 @@ HRESULT async_action_create( IUnknown *invoker, IUnknown *param, async_operation
 HRESULT thumbnail_options_check( INT32 mode, UINT32 size, UINT32 options );
 HRESULT thumbnail_create( const WCHAR *path, BOOL folder, INT32 mode, UINT32 size, UINT32 options, IUnknown **out );
 
+/* fileprops.c */
+HRESULT async_operation_music_properties_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
+        IAsyncOperation_MusicProperties **out );
+HRESULT async_operation_video_properties_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
+        IAsyncOperation_VideoProperties **out );
+HRESULT async_operation_image_properties_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
+        IAsyncOperation_ImageProperties **out );
+HRESULT async_operation_document_properties_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
+        IAsyncOperation_DocumentProperties **out );
+HRESULT async_operation_property_map_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
+        IAsyncOperation_IMap_HSTRING_IInspectable **out );
+HRESULT content_properties_create( IInspectable *item, IInspectable **out );
+BOOL file_is_media( const WCHAR *path );
+HRESULT file_get_embedded_picture( const WCHAR *path, IStream **stream );
+
 /* query.c: Windows.Storage.Search. kind: 0 items, 1 files, 2 folders (as enum item_kind of folder.c) */
 extern IActivationFactory *query_options_factory;
 HRESULT query_options_create_file( CommonFileQuery query, IIterable_HSTRING *file_types, IQueryOptions **out );
@@ -128,7 +143,8 @@ HRESULT vector_hstring_create_copy( IIterable_HSTRING *iterable, IVector_HSTRING
 HRESULT vector_inspectable_create( const struct vector_iids *iids, IVector_IInspectable **out );
 
 /* One call of a storage operation: the arguments are kept in it and run() does the work. The operations finish on
- * the calling thread (the asynchronous object is already completed when the caller gets it). */
+ * the calling thread (the asynchronous object is already completed when the caller gets it), except those started with
+ * storage_call_threaded, which read into a file and run on a thread of the pool. */
 struct storage_call
 {
     IUnknown IUnknown_iface;
@@ -148,6 +164,7 @@ struct storage_call
 struct storage_call *storage_call_create( HRESULT (*run)( struct storage_call *call, PROPVARIANT *result ),
         void *object, void *other, HSTRING text, UINT32 option );
 HRESULT storage_call_async( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async );
+HRESULT storage_call_threaded( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async );
 
 /* folder.c */
 HRESULT storage_item_get_path( void *item, WCHAR **path );

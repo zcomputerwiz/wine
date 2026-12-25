@@ -157,6 +157,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     X( demuxer_stream_lang ),
     X( demuxer_stream_name ),
     X( demuxer_stream_type ),
+    X( demuxer_file_tag ),
 };
 
 C_ASSERT(ARRAY_SIZE(__wine_unix_call_funcs) == unix_funcs_count);
@@ -220,6 +221,7 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
     X( demuxer_stream_lang ),
     X( demuxer_stream_name ),
     X( demuxer_stream_type ),
+    X( demuxer_file_tag ),
 };
 
 C_ASSERT(ARRAY_SIZE(__wine_unix_call_wow64_funcs) == unix_funcs_count);

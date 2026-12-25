@@ -98,6 +98,7 @@ void wg_parser_stream_notify_qos(wg_parser_stream_t stream,
 /* Returns the duration in 100-nanosecond units. */
 uint64_t wg_parser_stream_get_duration(wg_parser_stream_t stream);
 char *wg_parser_stream_get_tag(wg_parser_stream_t stream, enum wg_parser_tag tag);
+void *wg_parser_stream_get_tag_data(wg_parser_stream_t stream, enum wg_parser_tag tag, uint32_t *size);
 /* start_pos and stop_pos are in 100-nanosecond units. */
 void wg_parser_stream_seek(wg_parser_stream_t stream, double rate,
         uint64_t start_pos, uint64_t stop_pos, DWORD start_flags, DWORD stop_flags);
