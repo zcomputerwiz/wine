@@ -44,10 +44,13 @@ struct playback_engine
     IMFMediaEngineEx *engine;    /* once it is made, until it is closed */
     IMFMediaSource *source;      /* on its way to the engine */
     TP_TIMER *timer;             /* tells the player that the position goes on */
-    UINT timer_changes;          /* how often it was set */
+    TP_TIMER *picture_timer;     /* takes the pictures when nobody else does */
+    ULONGLONG picture_time;      /* when somebody did */
+    UINT timer_changes;          /* how often they were set */
     BOOL closed, opened;
     BOOL audio_only;             /* the pictures could not be opened, the sound may be */
     UINT32 width, height;        /* of the pictures */
+    BOOL late;                   /* it was said that the end is overdue */
     BOOL seeking;                /* the media engine may still tell the position from before a seek */
     INT64 seek_target;
     ULONGLONG seek_time;
@@ -94,6 +97,9 @@ static BOOL tell_player( struct playback_engine *impl, enum engine_event event, 
     return playing;
 }
 
+#define PICTURE_TICK_MS 20
+#define PICTURE_IDLE_MS 100
+
 static void set_timer( struct playback_engine *impl, BOOL enable )
 {
     LARGE_INTEGER due = {.QuadPart = -2500000};
@@ -102,7 +108,24 @@ static void set_timer( struct playback_engine *impl, BOOL enable )
     EnterCriticalSection( &impl->cs );
     impl->timer_changes++;
     if (impl->timer) SetThreadpoolTimer( impl->timer, enable ? &time : NULL, enable ? 250 : 0, 0 );
+    if (!impl->width) enable = FALSE;
+    if (impl->picture_timer) SetThreadpoolTimer( impl->picture_timer, enable ? &time : NULL, enable ? PICTURE_TICK_MS : 0, 0 );
     LeaveCriticalSection( &impl->cs );
+}
+
+/* The media engine goes on with the pictures only when somebody asks for the next one. A video that nobody looks at would never end. */
+static void CALLBACK picture_tick( TP_CALLBACK_INSTANCE *instance, void *context, TP_TIMER *timer )
+{
+    struct playback_engine *impl = context;
+    IMFMediaEngineEx *engine = NULL;
+    LONGLONG pts;
+
+    EnterCriticalSection( &impl->cs );
+    if (impl->engine && GetTickCount64() - impl->picture_time >= PICTURE_IDLE_MS) IMFMediaEngineEx_AddRef( (engine = impl->engine) );
+    LeaveCriticalSection( &impl->cs );
+    if (!engine) return;
+    IMFMediaEngineEx_OnVideoStreamTick( engine, &pts );
+    IMFMediaEngineEx_Release( engine );
 }
 
 /* A "playing" that was on its way when Pause() was called may have set the timer after the "pause", so a
@@ -117,7 +140,11 @@ static void CALLBACK timer_tick( TP_CALLBACK_INSTANCE *instance, void *context, 
     LeaveCriticalSection( &impl->cs );
     if (tell_player( impl, ENGINE_TICK, S_OK, 0, 0 )) return;
     EnterCriticalSection( &impl->cs );
-    if (impl->timer && changes == impl->timer_changes) SetThreadpoolTimer( impl->timer, NULL, 0, 0 );
+    if (impl->timer && changes == impl->timer_changes)
+    {
+        SetThreadpoolTimer( impl->timer, NULL, 0, 0 );
+        if (impl->picture_timer) SetThreadpoolTimer( impl->picture_timer, NULL, 0, 0 );
+    }
     LeaveCriticalSection( &impl->cs );
 }
 
@@ -499,6 +526,7 @@ HRESULT playback_engine_create( IMediaPlayer *player, IUnknown *object, struct p
     impl->IMFMediaEngineExtension_iface.lpVtbl = &extension_vtbl;
     impl->ref = 1;
     impl->timer = CreateThreadpoolTimer( timer_tick, impl, NULL );
+    impl->picture_timer = CreateThreadpoolTimer( picture_tick, impl, NULL );
     impl->object = object;
     IUnknown_AddRef( object );
     InitializeSRWLock( &impl->frame_lock );
@@ -517,26 +545,31 @@ HRESULT playback_engine_open( struct playback_engine *impl )
     return HRESULT_FROM_WIN32( GetLastError() );
 }
 
+static void close_timer( TP_TIMER *timer )
+{
+    if (!timer) return;
+    /* a tick only takes the player's lock for a moment, and is never the one who closes */
+    SetThreadpoolTimer( timer, NULL, 0, 0 );
+    WaitForThreadpoolTimerCallbacks( timer, TRUE );
+    CloseThreadpoolTimer( timer );
+}
+
 /* nothing is told any more when this returns, except by a call that is under way */
 void playback_engine_close( struct playback_engine *impl )
 {
     IMFMediaEngineEx *engine;
-    TP_TIMER *timer;
+    TP_TIMER *timer, *picture_timer;
 
     EnterCriticalSection( &impl->cs );
     impl->closed = TRUE;
     engine = impl->engine;
     timer = impl->timer;
+    picture_timer = impl->picture_timer;
     impl->engine = NULL;
-    impl->timer = NULL;
+    impl->timer = impl->picture_timer = NULL;
     LeaveCriticalSection( &impl->cs );
-    if (timer)
-    {
-        /* a tick only takes the player's lock for a moment, and is never the one who closes */
-        SetThreadpoolTimer( timer, NULL, 0, 0 );
-        WaitForThreadpoolTimerCallbacks( timer, TRUE );
-        CloseThreadpoolTimer( timer );
-    }
+    close_timer( timer );
+    close_timer( picture_timer );
     if (!engine) return;
     IMFMediaEngineEx_Shutdown( engine );
     IMFMediaEngineEx_Release( engine );
@@ -545,12 +578,14 @@ void playback_engine_close( struct playback_engine *impl )
 HRESULT playback_engine_play( struct playback_engine *impl, BOOL play )
 {
     IMFMediaEngineEx *engine;
+    INT64 position;
     HRESULT hr;
 
     if (!(engine = get_engine( impl ))) return MF_E_SHUTDOWN;
     if (play && IMFMediaEngineEx_IsPaused( engine ))
     {
-        /* the clock starts now for a seek made while it was paused, see check_seek() */
+        /* The clock starts now for a seek made while it was paused, see check_seek(). The question ends an older seek that nobody asked about. */
+        playback_engine_get_position( impl, &position );
         EnterCriticalSection( &impl->cs );
         impl->seek_time = GetTickCount64();
         LeaveCriticalSection( &impl->cs );
@@ -617,14 +652,28 @@ BOOL playback_engine_get_position( struct playback_engine *impl, INT64 *position
 {
     IMFMediaEngineEx *engine;
     double seconds;
+    INT64 duration;
     BOOL paused;
 
     if (!(engine = get_engine( impl ))) return FALSE;
     paused = IMFMediaEngineEx_IsPaused( engine );
     seconds = IMFMediaEngineEx_GetCurrentTime( engine );
+    duration = get_duration( engine );
     IMFMediaEngineEx_Release( engine );
     EnterCriticalSection( &impl->cs );
     *position = check_seek( impl, seconds > 0.0 ? (INT64)(seconds * 10000000.0 + 0.5) : 0, paused );
+    /* The clock runs on when the sound is over and pictures are still to come. */
+    if (duration && *position > duration)
+    {
+        if (!impl->late && *position > duration + 10000000)
+        {
+            WARN( "engine %p: no end 1 s after the duration, %I64d, %ux%u, pictures taken %I64u ms ago.\n", impl, duration, impl->width, impl->height,
+                  GetTickCount64() - impl->picture_time );
+            impl->late = TRUE;
+        }
+        *position = duration;
+    }
+    else impl->late = FALSE;
     LeaveCriticalSection( &impl->cs );
     return TRUE;
 }
@@ -659,6 +708,9 @@ HRESULT playback_engine_copy_frame( struct playback_engine *impl, BYTE *bits, UI
     playback_engine_get_video_size( impl, &own_width, &own_height );
     if (!own_width || !own_height) return S_FALSE;
     if (width != own_width || height != own_height || stride / 4 < width) return E_INVALIDARG;
+    EnterCriticalSection( &impl->cs );
+    impl->picture_time = GetTickCount64();
+    LeaveCriticalSection( &impl->cs );
     if (!(engine = get_engine( impl ))) return S_FALSE;
     if (SUCCEEDED(hr = IMFMediaEngineEx_OnVideoStreamTick( engine, &pts )))
     {
