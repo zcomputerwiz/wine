@@ -60,6 +60,9 @@ static const WCHAR wine_dwm_backdrop_topW[] =
         {'_','_','w','i','n','e','_','d','w','m','_','b','a','c','k','d','r','o','p','_','t','o','p',0};
 static const WCHAR wine_dwm_backdrop_bottomW[] =
         {'_','_','w','i','n','e','_','d','w','m','_','b','a','c','k','d','r','o','p','_','b','o','t','t','o','m',0};
+static const WCHAR wine_dwm_alphaW[] =
+        {'_','_','w','i','n','e','_','d','w','m','_','a','l','p','h','a',0};
+#define WINE_DWM_ALPHA_PROP wine_dwm_alphaW     /* the window's own pixels have alpha (dwmapi) */
 #define WINE_DWM_BACKDROP_PROP wine_dwm_backdropW
 #define WINE_DWM_BACKDROP_LEFT_PROP wine_dwm_backdrop_leftW
 #define WINE_DWM_BACKDROP_RIGHT_PROP wine_dwm_backdrop_rightW

@@ -216,19 +216,28 @@ static void stretch_with_alpha( UINT *dst_bits, const BITMAPINFO *dst_info, cons
     }
 }
 
+/* 32 bits a pixel, the first row on top, blue in the lowest byte: the colours lie as in a scaled surface's own bitmap */
+static BOOL is_plain_argb( const BITMAPINFO *info )
+{
+    const UINT *masks = (const UINT *)info->bmiColors;
+
+    if (info->bmiHeader.biBitCount != 32 || info->bmiHeader.biHeight >= 0) return FALSE;
+    if (info->bmiHeader.biCompression == BI_RGB) return TRUE;
+    return info->bmiHeader.biCompression == BI_BITFIELDS && masks[0] == 0xff0000 && masks[1] == 0xff00 && masks[2] == 0xff;
+}
+
 static BOOL scaled_surface_flush( struct window_surface *window_surface, const RECT *rect, const RECT *dirty,
                                   const BITMAPINFO *color_info, const void *color_bits, BOOL shape_changed,
                                   const BITMAPINFO *shape_info, const void *shape_bits )
 {
-    static const WCHAR dwm_alphaW[] = {'_','_','w','i','n','e','_','d','w','m','_','a','l','p','h','a',0};
     struct scaled_surface *surface = get_scaled_surface( window_surface );
     char buffer[FIELD_OFFSET( BITMAPINFO, bmiColors[256] )];
     BITMAPINFO *dst_info = (BITMAPINFO *)buffer;
     RECT src = *dirty, dst;
     HDC hdc_dst, hdc_src;
     void *dst_bits;
-    BOOL with_alpha = !window_surface->alpha_mask && color_info->bmiHeader.biBitCount == 32 && color_info->bmiHeader.biHeight < 0 &&
-                      NtUserGetProp( window_surface->hwnd, dwm_alphaW );
+    BOOL with_alpha = dwm_alpha_used && !window_surface->alpha_mask && is_plain_argb( color_info ) &&
+                      NtUserGetProp( window_surface->hwnd, WINE_DWM_ALPHA_PROP );
 
     if (with_alpha)   /* the pixels beside it have a part of these */
     {
@@ -243,12 +252,11 @@ static BOOL scaled_surface_flush( struct window_surface *window_surface, const R
 
     dst = map_dpi_rect( src, surface->dpi * surface->scale.den, surface->scale.num );
 
-    if (with_alpha && (dst_bits = window_surface_get_color( surface->target_surface, dst_info )) &&
-        dst_info->bmiHeader.biBitCount == 32 && dst_info->bmiHeader.biHeight < 0)
+    if (with_alpha && (dst_bits = window_surface_get_color( surface->target_surface, dst_info )) && is_plain_argb( dst_info ))
     {
         window_surface_lock( surface->target_surface );
         stretch_with_alpha( dst_bits, dst_info, &dst, color_bits, color_info,
-                            ((INT64)(surface->dpi * surface->scale.den) << 32) / surface->scale.num );
+                            (((INT64)(surface->dpi * surface->scale.den) << 32) + surface->scale.num - 1) / surface->scale.num );
         window_surface_unlock( surface->target_surface );
     }
     else
