@@ -949,7 +949,7 @@ static HRESULT WINAPI media_engine_session_events_Invoke(IMFAsyncCallback *iface
     IMFMediaEvent *event = NULL;
     MediaEventType event_type;
     PROPVARIANT rate;
-    HRESULT hr;
+    HRESULT hr, status;
 
     if (FAILED(hr = IMFMediaSession_EndGetEvent(engine->session, result, &event)))
     {
@@ -970,6 +970,21 @@ static HRESULT WINAPI media_engine_session_events_Invoke(IMFAsyncCallback *iface
 
             IMFMediaEngineNotify_EventNotify(engine->callback, event_type == MEBufferingStarted ?
                     MF_MEDIA_ENGINE_EVENT_BUFFERINGSTARTED : MF_MEDIA_ENGINE_EVENT_BUFFERINGENDED, 0, 0);
+            break;
+        case MESessionTopologySet:
+            /* It cannot be played, for example because there is no audio device or no decoder. */
+            if (FAILED(IMFMediaEvent_GetStatus(event, &status)) || SUCCEEDED(status))
+                break;
+
+            WARN("Failed to set the topology, hr %#lx.\n", status);
+
+            EnterCriticalSection(&engine->cs);
+            engine->network_state = MF_MEDIA_ENGINE_NETWORK_NO_SOURCE;
+            engine->error_code = MF_MEDIA_ENGINE_ERR_SRC_NOT_SUPPORTED;
+            engine->extended_code = status;
+            IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_ERROR, engine->error_code,
+                    engine->extended_code);
+            LeaveCriticalSection(&engine->cs);
             break;
         case MESessionTopologyStatus:
         {
