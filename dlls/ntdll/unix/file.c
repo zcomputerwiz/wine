@@ -480,7 +480,18 @@ static int xattr_fget( int filedes, const char *name, void *value, size_t size )
 # ifdef XATTR_ADDITIONAL_OPTIONS
     return fgetxattr( filedes, name, value, size, 0, 0 );
 # else
-    return fgetxattr( filedes, name, value, size );
+    int ret = fgetxattr( filedes, name, value, size );
+#  ifdef __linux__
+    /* WineExplorer B369: a descriptor opened with O_PATH (the server gives one to a handle that may not read or
+     * write) has no fgetxattr; its /proc name leads to the same inode */
+    if (ret == -1 && errno == EBADF)
+    {
+        char path[32];
+        snprintf( path, sizeof(path), "/proc/self/fd/%d", filedes );
+        ret = getxattr( path, name, value, size );
+    }
+#  endif
+    return ret;
 # endif
 #elif defined(HAVE_SYS_EXTATTR_H)
     return extattr_get_fd( filedes, EXTATTR_NAMESPACE_USER, &name[XATTR_USER_PREFIX_LEN],

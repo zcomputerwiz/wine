@@ -924,6 +924,11 @@ unsigned int file_owner_rights( int unix_fd, struct stat *st )
     return rights & access;
 }
 
+int is_file_object( struct object *obj )
+{
+    return obj->ops == &file_ops;
+}
+
 /* the rights a file opened for its owner's rights only is limited to; 0 for any other object */
 unsigned int file_owner_limit( struct object *obj )
 {
@@ -1055,7 +1060,22 @@ DECL_HANDLER(create_file)
     if ((file = create_file( root_fd, name, name_len, params.name, req->access, req->sharing,
                              req->create, req->options, req->attrs, params.sd )))
     {
-        reply->handle = alloc_handle( current->process, file, req->access, params.attr );
+        struct fd *fd = current_is_confined() ? file->ops->get_fd( file ) : NULL;
+        unsigned int granted = fd ? fd_confined_access( fd ) : 0;
+
+        /* B369: for a confined token open_fd made the decision, against the object's descriptor and with what its folder
+         * adds (DELETE, FILE_READ_ATTRIBUTES), or all that was asked for on an entry this request made, as on Windows.
+         * Duplicates and later opens are judged by check_object_access */
+        if (granted)
+            reply->handle = alloc_handle_no_access_check( current->process, file,
+                                                          map_obj_access( file, granted & ~MAXIMUM_ALLOWED ),
+                                                          params.attr );
+        else
+        {
+            clear_error();  /* get_fd of an object without one */
+            reply->handle = alloc_handle( current->process, file, req->access, params.attr );
+        }
+        if (fd) release_object( fd );
         release_object( file );
     }
     if (root_fd) release_object( root_fd );

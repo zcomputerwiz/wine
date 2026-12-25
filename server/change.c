@@ -488,6 +488,12 @@ unsigned int dir_owner_limit( struct object *obj )
     return obj->ops == &dir_ops ? fd_owner_limit( ((struct dir *)obj)->fd ) : 0;
 }
 
+/* B369: a file or a folder on disk (file_ops, dir_ops), whose descriptor is made when asked for */
+int object_is_disk_file( struct object *obj )
+{
+    return obj->ops == &dir_ops || is_file_object( obj );
+}
+
 /* a directory for a request that needs FILE_LIST_DIRECTORY on Windows, which the request itself does not check */
 static struct dir *get_listable_dir( obj_handle_t handle )
 {

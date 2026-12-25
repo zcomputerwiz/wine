@@ -4069,6 +4069,32 @@ SOCKET WINAPI WSASocketA(int af, int type, int protocol,
     return WSASocketW(af, type, protocol, &info, g, dwFlags);
 }
 
+/* WineExplorer B369 (docs/SANDBOX_STEP_B.md): Windows loads its Winsock provider (mswsock.dll) at a process's first
+ * socket, under the thread's token. Chromium's renderer, restricted to the null SID, cannot read that file and so gets
+ * no socket, but once the provider was loaded a token like it does get one (measured on Windows 11: the network device
+ * refuses nobody). Wine's provider is built in, so only the open is done: once per process after it worked, again after
+ * a failure. Only access denied fails it; any other failure (a prefix without the file) counts as loaded. This does not
+ * close the network: a process that talks to the server directly makes sockets, here as on Windows. */
+static LONG provider_loaded;
+
+static BOOL load_provider(void)
+{
+    WCHAR path[MAX_PATH];
+    HANDLE file;
+    UINT len;
+
+    if (ReadNoFence( &provider_loaded )) return TRUE;
+    len = GetSystemDirectoryW( path, MAX_PATH - 16 );
+    if (!len || len >= MAX_PATH - 16) return TRUE;
+    wcscpy( path + len, L"\\mswsock.dll" );
+    file = CreateFileW( path, FILE_READ_DATA | FILE_EXECUTE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL,
+                        OPEN_EXISTING, 0, NULL );
+    if (file != INVALID_HANDLE_VALUE) CloseHandle( file );
+    else if (GetLastError() == ERROR_ACCESS_DENIED) return FALSE;
+    WriteNoFence( &provider_loaded, TRUE );
+    return TRUE;
+}
+
 /***********************************************************************
  *      WSASocketW          (WS2_32.79)
  *
@@ -4155,6 +4181,13 @@ SOCKET WINAPI WSASocketW(int af, int type, int protocol,
             if (!protocol) protocol = supported_protocols[i].iProtocol;
             break;
         }
+    }
+
+    if (!load_provider())
+    {
+        WARN( "the provider cannot be loaded under this token\n" );
+        WSASetLastError( WSAEPROVIDERFAILEDINIT );
+        return INVALID_SOCKET;
     }
 
     InitializeObjectAttributes(&attr, &string, (flags & WSA_FLAG_NO_HANDLE_INHERIT) ? 0 : OBJ_INHERIT, NULL, NULL);

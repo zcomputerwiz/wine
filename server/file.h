@@ -180,6 +180,9 @@ extern unsigned int file_owner_rights( int unix_fd, struct stat *st );
 extern unsigned int fd_owner_limit( struct fd *fd );
 extern unsigned int file_owner_limit( struct object *obj );
 extern unsigned int dir_owner_limit( struct object *obj );
+extern int is_file_object( struct object *obj );
+extern int object_is_disk_file( struct object *obj );
+extern unsigned int fd_confined_access( struct fd *fd );
 
 /* the xattr helpers of fd.c (user.DOSATTRIB, user.WINEREPARSE), shared with stored_sd.c */
 extern int xattr_fset( int filedes, const char *name, const void *value, size_t size );

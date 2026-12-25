@@ -1621,6 +1621,20 @@ static int token_is_unrestricted_primary( const struct token *token )
            !token->app_container && !token->user_deny_only && token->integrity_rid >= SECURITY_MANDATORY_MEDIUM_RID;
 }
 
+/* WineExplorer B369 (docs/SANDBOX_STEP_B.md): a token whose file and socket requests the server checks for it, as
+ * Windows does: one with restricting SIDs (a write-restricted one too) or a user that filtering left for deny only,
+ * whether or not it is also a container's. What a container's or a Low token alone may do is later work */
+int token_is_confined( const struct token *token )
+{
+    return token && (token->is_restricted || !list_empty( &token->restricted_sids ) || token->user_deny_only);
+}
+
+/* the current thread's effective token (its own, else its process's) is confined; 0 for the server's own work */
+int current_is_confined(void)
+{
+    return current && token_is_confined( current->token ? current->token : current->process->token );
+}
+
 /* a token of a process that was elevated, which keeps the system group's raised file access: the full half of a
  * split administrator token, with Administrators enabled and nothing narrowing it. A token an elevated process
  * derives from its own for a sandbox (Administrators deny-only, restricting SIDs, Low integrity) stays Full and
@@ -2467,6 +2481,14 @@ int check_object_access(struct token *token, struct object *obj, unsigned int *a
     /* a key without a descriptor is checked against its default one while elevation is enforced */
     sd = obj->sd;
     if (!sd && elevation_enforced() && object_is_registry_key( obj )) sd = obj->ops->get_sd( obj );
+    /* B369 (docs/SANDBOX_STEP_B.md): a file or folder has no descriptor until somebody asks for it, and none grants
+     * everything. A confined token is judged against the one get_sd makes (the managed profile's, a stored one, else
+     * the mode's), for the first handle, a duplicate with more rights and MAXIMUM_ALLOWED alike */
+    if (token_is_confined( token ) && object_is_disk_file( obj ) && !(sd = obj->ops->get_sd( obj )))
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        return FALSE;
+    }
     /* a local pipe client end is checked against its pipe's descriptor (B159), by Windows' client rules (B179):
      * FILE_CREATE_PIPE_INSTANCE is not checked but granted, SYNCHRONIZE | FILE_READ_ATTRIBUTES always are */
     if (!sd && (sd = pipe_client_sd( obj ))) *access = pipe_client_request( obj, *access, &pipe_instance );

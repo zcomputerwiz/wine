@@ -71,12 +71,21 @@ static struct
 } denied_sd = { { .control = SE_DACL_PRESENT | SE_DACL_PROTECTED, .dacl_len = sizeof(struct acl) },
                 { .revision = ACL_REVISION, .size = sizeof(struct acl) } };
 
+/* an attribute, also through a descriptor opened with O_PATH (B369's pin), by its /proc name as stored_sd.c reads one */
+static ssize_t fd_getxattr( int fd, const char *name, void *value, size_t size )
+{
+    char path[32];
+
+    if (path_fd_name( fd, path )) return getxattr( path, name, value, size );
+    return fgetxattr( fd, name, value, size );
+}
+
 static int private_metadata( int fd )
 {
     const char *names[] = { "user.WINEREPARSE", "system.posix_acl_access", "system.posix_acl_default" };
     unsigned int i;
     for (i = 0; i < ARRAY_SIZE(names); i++)
-        if (fgetxattr( fd, names[i], NULL, 0 ) >= 0 ||
+        if (fd_getxattr( fd, names[i], NULL, 0 ) >= 0 ||
             (errno != ENODATA && errno != ENOTSUP && errno != EOPNOTSUPP)) return 0;
     return 1;
 }
@@ -296,7 +305,7 @@ struct security_descriptor *e1s_profile_file_sd( int fd, int *managed )
             *managed = 1;
             if (st.st_uid != e->st.st_uid || st.st_gid != e->st.st_gid || st.st_mode != e->st.st_mode ||
                 (S_ISREG(st.st_mode) && st.st_nlink != 1) || e->size > sizeof(readback) ||
-                fgetxattr( fd, sd_xattr, readback, sizeof(readback) ) != (ssize_t)e->size || !private_metadata( fd ) ||
+                fd_getxattr( fd, sd_xattr, readback, sizeof(readback) ) != (ssize_t)e->size || !private_metadata( fd ) ||
                 memcmp( readback, e->sd, e->size )) return &denied_sd.sd;
             return e->sd;
         }

@@ -11509,6 +11509,369 @@ static void test_restricted_token_user(void)
     CloseHandle( process_token );
 }
 
+static DWORD file_size_of( const WCHAR *path )
+{
+    WIN32_FILE_ATTRIBUTE_DATA data;
+
+    if (!GetFileAttributesExW( path, GetFileExInfoStandard, &data )) return ~0u;
+    return data.nFileSizeLow;
+}
+
+static void put_file( const WCHAR *path, const char *data )
+{
+    HANDLE file = CreateFileW( path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL );
+    DWORD done;
+
+    ok( file != INVALID_HANDLE_VALUE, "CreateFile %s error %lu\n", wine_dbgstr_w(path), GetLastError() );
+    WriteFile( file, data, strlen( data ), &done, NULL );
+    CloseHandle( file );
+}
+
+/* B369: a thread impersonating a token restricted to the null SID (as Chromium's renderer) may open, create, change,
+ * rename and delete none of the user's files, and each refused call changes nothing; a handle it had before keeps its
+ * rights, but cannot give the file a new name in a folder the token may not add to. A token restricted to the user
+ * (the browser's token for a child's first thread) may do all of it. */
+static void test_restricted_token_files(void)
+{
+    static const char data[] = "data";
+    WCHAR dir[MAX_PATH], keep[MAX_PATH], victim[MAX_PATH], mixed[MAX_PATH], mixed_other[MAX_PATH], fresh[MAX_PATH];
+    WCHAR moved[MAX_PATH], link[MAX_PATH], sub[MAX_PATH];
+    BYTE user_buf[256], rename_buf[sizeof(FILE_RENAME_INFO) + MAX_PATH * sizeof(WCHAR)];
+    TOKEN_USER *user = (TOKEN_USER *)user_buf;
+    FILE_RENAME_INFO *rename_info = (FILE_RENAME_INFO *)rename_buf;
+    SID_IDENTIFIER_AUTHORITY null_auth = { SECURITY_NULL_SID_AUTHORITY };
+    HANDLE process_token, restricted, null_imp, user_imp, file, before;
+    SID_AND_ATTRIBUTES disable, restricting;
+    PSID null_sid;
+    char buf[8];
+    DWORD len;
+    BOOL ret;
+
+    ret = OpenProcessToken( GetCurrentProcess(), TOKEN_ALL_ACCESS, &process_token );
+    ok( ret, "OpenProcessToken error %lu\n", GetLastError() );
+    ret = GetTokenInformation( process_token, TokenUser, user_buf, sizeof(user_buf), &len );
+    ok( ret, "GetTokenInformation error %lu\n", GetLastError() );
+    AllocateAndInitializeSid( &null_auth, 1, SECURITY_NULL_RID, 0, 0, 0, 0, 0, 0, 0, &null_sid );
+
+    /* as Chromium's renderer: the user for deny only, no privileges, restricted to the null SID */
+    disable.Sid = user->User.Sid;
+    disable.Attributes = 0;
+    restricting.Sid = null_sid;
+    restricting.Attributes = 0;
+    ret = CreateRestrictedToken( process_token, DISABLE_MAX_PRIVILEGE, 1, &disable, 0, NULL, 1, &restricting, &restricted );
+    ok( ret, "CreateRestrictedToken error %lu\n", GetLastError() );
+    ret = DuplicateTokenEx( restricted, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &null_imp );
+    ok( ret, "DuplicateTokenEx error %lu\n", GetLastError() );
+    CloseHandle( restricted );
+
+    /* the browser's token for a child's first thread: restricted to the user */
+    restricting.Sid = user->User.Sid;
+    ret = CreateRestrictedToken( process_token, 0, 0, NULL, 0, NULL, 1, &restricting, &restricted );
+    ok( ret, "CreateRestrictedToken error %lu\n", GetLastError() );
+    ret = DuplicateTokenEx( restricted, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &user_imp );
+    ok( ret, "DuplicateTokenEx error %lu\n", GetLastError() );
+    CloseHandle( restricted );
+
+    GetTempPathW( MAX_PATH, dir );
+    swprintf( dir + wcslen( dir ), MAX_PATH - wcslen( dir ), L"wexsbx%lu", GetCurrentProcessId() );
+    ret = CreateDirectoryW( dir, NULL );
+    ok( ret, "CreateDirectory error %lu\n", GetLastError() );
+    swprintf( keep, MAX_PATH, L"%ls\\keep.txt", dir );
+    swprintf( victim, MAX_PATH, L"%ls\\victim.txt", dir );
+    swprintf( mixed, MAX_PATH, L"%ls\\Mixed.TXT", dir );
+    swprintf( mixed_other, MAX_PATH, L"%ls\\mIXED.txt", dir );
+    swprintf( fresh, MAX_PATH, L"%ls\\fresh.txt", dir );
+    swprintf( moved, MAX_PATH, L"%ls\\moved.txt", dir );
+    swprintf( link, MAX_PATH, L"%ls\\link.txt", dir );
+    swprintf( sub, MAX_PATH, L"%ls\\sub", dir );
+    put_file( keep, data );
+    put_file( victim, data );
+    put_file( mixed, data );
+    before = CreateFileW( victim, GENERIC_READ | DELETE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL );
+    ok( before != INVALID_HANDLE_VALUE, "CreateFile error %lu\n", GetLastError() );
+
+    ret = SetThreadToken( NULL, null_imp );
+    ok( ret, "SetThreadToken error %lu\n", GetLastError() );
+
+    SetLastError( 0xdeadbeef );
+    file = CreateFileW( keep, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
+    ok( file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED, "read: got %p error %lu\n", file, GetLastError() );
+    if (file != INVALID_HANDLE_VALUE) CloseHandle( file );
+    SetLastError( 0xdeadbeef );
+    file = CreateFileW( keep, MAXIMUM_ALLOWED, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
+    ok( file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED, "maximum: got %p error %lu\n", file, GetLastError() );
+    if (file != INVALID_HANDLE_VALUE) CloseHandle( file );
+    SetLastError( 0xdeadbeef );
+    file = CreateFileW( mixed_other, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
+    ok( file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED, "other case: got %p error %lu\n", file, GetLastError() );
+    if (file != INVALID_HANDLE_VALUE) CloseHandle( file );
+    SetLastError( 0xdeadbeef );
+    file = CreateFileW( keep, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL );
+    ok( file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED, "overwrite: got %p error %lu\n", file, GetLastError() );
+    if (file != INVALID_HANDLE_VALUE) CloseHandle( file );
+    SetLastError( 0xdeadbeef );
+    file = CreateFileW( keep, GENERIC_WRITE, 0, NULL, TRUNCATE_EXISTING, 0, NULL );
+    ok( file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED, "truncate: got %p error %lu\n", file, GetLastError() );
+    if (file != INVALID_HANDLE_VALUE) CloseHandle( file );
+    SetLastError( 0xdeadbeef );
+    file = CreateFileW( fresh, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL );
+    ok( file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED, "create: got %p error %lu\n", file, GetLastError() );
+    if (file != INVALID_HANDLE_VALUE) CloseHandle( file );
+    SetLastError( 0xdeadbeef );
+    file = CreateFileW( fresh, GENERIC_READ, 0, NULL, OPEN_ALWAYS, 0, NULL );
+    ok( file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED, "open always: got %p error %lu\n", file, GetLastError() );
+    if (file != INVALID_HANDLE_VALUE) CloseHandle( file );
+    SetLastError( 0xdeadbeef );
+    file = CreateFileW( victim, DELETE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE, NULL );
+    ok( file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED, "delete on close: got %p error %lu\n", file, GetLastError() );
+    if (file != INVALID_HANDLE_VALUE) CloseHandle( file );
+    SetLastError( 0xdeadbeef );
+    ret = DeleteFileW( victim );
+    ok( !ret && GetLastError() == ERROR_ACCESS_DENIED, "delete: got %d error %lu\n", ret, GetLastError() );
+    SetLastError( 0xdeadbeef );
+    ret = MoveFileW( victim, moved );
+    ok( !ret && GetLastError() == ERROR_ACCESS_DENIED, "move: got %d error %lu\n", ret, GetLastError() );
+    SetLastError( 0xdeadbeef );
+    ret = CreateHardLinkW( link, keep, NULL );
+    ok( !ret && GetLastError() == ERROR_ACCESS_DENIED, "hard link: got %d error %lu\n", ret, GetLastError() );
+    SetLastError( 0xdeadbeef );
+    ret = CreateDirectoryW( sub, NULL );
+    ok( !ret && GetLastError() == ERROR_ACCESS_DENIED, "directory: got %d error %lu\n", ret, GetLastError() );
+
+    /* a handle opened before keeps its rights, but the new name needs the folder's */
+    ret = ReadFile( before, buf, sizeof(buf), &len, NULL );
+    ok( ret && len == strlen( data ), "read through the handle: got %d, %lu bytes, error %lu\n", ret, len, GetLastError() );
+    memset( rename_buf, 0, sizeof(rename_buf) );
+    swprintf( rename_info->FileName, MAX_PATH, L"\\??\\%ls", moved );
+    rename_info->FileNameLength = wcslen( rename_info->FileName ) * sizeof(WCHAR);
+    SetLastError( 0xdeadbeef );
+    ret = SetFileInformationByHandle( before, FileRenameInfo, rename_info, sizeof(rename_buf) );
+    ok( !ret && GetLastError() == ERROR_ACCESS_DENIED, "rename_info through the handle: got %d error %lu\n", ret, GetLastError() );
+
+    ret = SetThreadToken( NULL, NULL );
+    ok( ret, "SetThreadToken error %lu\n", GetLastError() );
+
+    /* nothing changed */
+    ok( file_size_of( keep ) == strlen( data ), "keep.txt has %lu bytes\n", file_size_of( keep ) );
+    ok( file_size_of( victim ) == strlen( data ), "victim.txt has %lu bytes\n", file_size_of( victim ) );
+    ok( GetFileAttributesW( fresh ) == INVALID_FILE_ATTRIBUTES, "fresh.txt was made\n" );
+    ok( GetFileAttributesW( moved ) == INVALID_FILE_ATTRIBUTES, "moved.txt was made\n" );
+    ok( GetFileAttributesW( link ) == INVALID_FILE_ATTRIBUTES, "link.txt was made\n" );
+    ok( GetFileAttributesW( sub ) == INVALID_FILE_ATTRIBUTES, "sub was made\n" );
+    CloseHandle( before );
+
+    /* restricted to the user: allowed */
+    ret = SetThreadToken( NULL, user_imp );
+    ok( ret, "SetThreadToken error %lu\n", GetLastError() );
+    file = CreateFileW( mixed_other, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
+    ok( file != INVALID_HANDLE_VALUE, "user: read error %lu\n", GetLastError() );
+    CloseHandle( file );
+    file = CreateFileW( fresh, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL );
+    ok( file != INVALID_HANDLE_VALUE, "user: create error %lu\n", GetLastError() );
+    CloseHandle( file );
+    file = CreateFileW( keep, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL );
+    ok( file != INVALID_HANDLE_VALUE, "user: overwrite error %lu\n", GetLastError() );
+    CloseHandle( file );
+    ret = MoveFileW( victim, moved );
+    ok( ret, "user: move error %lu\n", GetLastError() );
+    ret = CreateHardLinkW( link, moved, NULL );
+    ok( ret, "user: hard link error %lu\n", GetLastError() );
+    ret = DeleteFileW( fresh );
+    ok( ret, "user: delete error %lu\n", GetLastError() );
+    ret = CreateDirectoryW( sub, NULL );
+    ok( ret, "user: directory error %lu\n", GetLastError() );
+    ret = SetThreadToken( NULL, NULL );
+    ok( ret, "SetThreadToken error %lu\n", GetLastError() );
+
+    ok( file_size_of( keep ) == 0, "keep.txt has %lu bytes\n", file_size_of( keep ) );
+    ok( file_size_of( moved ) == strlen( data ), "moved.txt has %lu bytes\n", file_size_of( moved ) );
+    ok( GetFileAttributesW( victim ) == INVALID_FILE_ATTRIBUTES, "victim.txt is still there\n" );
+    ok( GetFileAttributesW( fresh ) == INVALID_FILE_ATTRIBUTES, "fresh.txt is still there\n" );
+
+    DeleteFileW( keep );
+    DeleteFileW( victim );
+    DeleteFileW( mixed );
+    DeleteFileW( fresh );
+    DeleteFileW( moved );
+    DeleteFileW( link );
+    RemoveDirectoryW( sub );
+    RemoveDirectoryW( dir );
+    FreeSid( null_sid );
+    CloseHandle( user_imp );
+    CloseHandle( null_imp );
+    CloseHandle( process_token );
+}
+
+/* B369: the child of test_restricted_token_dup. Its primary token is restricted to the null SID; its first thread runs
+ * with a token restricted to the user and the groups (as Chromium starts a renderer), opens its own handle, then drops
+ * that token. Neither its own handle nor an inherited one may be duplicated with more rights than it has: there is no
+ * descriptor in the handle to grant them. The result is the exit code (a detached child has no output) */
+static void restricted_dup_child( HANDLE inherited, const char *path )
+{
+    HANDLE own, dup, self = GetCurrentProcess();
+    DWORD result = 0, len;
+    char buf[4];
+
+    own = CreateFileA( path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL );
+    if (own == INVALID_HANDLE_VALUE) result |= 0x1;
+    if (!RevertToSelf()) result |= 0x2;
+    if (!ReadFile( inherited, buf, sizeof(buf), &len, NULL )) result |= 0x4;
+
+    SetLastError( 0xdeadbeef );
+    if (DuplicateHandle( self, inherited, self, &dup, DELETE, FALSE, 0 ))
+    {
+        result |= 0x10;
+        CloseHandle( dup );
+    }
+    else if (GetLastError() != ERROR_ACCESS_DENIED) result |= 0x20;
+    if (own != INVALID_HANDLE_VALUE)
+    {
+        SetLastError( 0xdeadbeef );
+        if (DuplicateHandle( self, own, self, &dup, DELETE | GENERIC_READ, FALSE, 0 ))
+        {
+            result |= 0x40;
+            CloseHandle( dup );
+        }
+        else if (GetLastError() != ERROR_ACCESS_DENIED) result |= 0x80;
+        if (DuplicateHandle( self, own, self, &dup, 0, FALSE, DUPLICATE_SAME_ACCESS )) CloseHandle( dup );
+        else result |= 0x100;
+        CloseHandle( own );
+    }
+    if (DuplicateHandle( self, inherited, self, &dup, GENERIC_READ, FALSE, 0 )) CloseHandle( dup );
+    else result |= 0x200;
+    ExitProcess( result );
+}
+
+/* B369: handles and MAXIMUM_ALLOWED for restricted tokens */
+static void test_restricted_token_dup(void)
+{
+    static const char data[] = "data";
+    SID_IDENTIFIER_AUTHORITY null_auth = { SECURITY_NULL_SID_AUTHORITY };
+    BYTE user_buf[256], acl_buf[256];
+    TOKEN_USER *user = (TOKEN_USER *)user_buf;
+    TOKEN_GROUPS *groups;
+    SID_AND_ATTRIBUTES disable, *restricting;
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    OBJECT_BASIC_INFORMATION info;
+    PROCESS_INFORMATION pi;
+    STARTUPINFOA si = { sizeof(si) };
+    char path[MAX_PATH], ro[MAX_PATH], cmdline[MAX_PATH * 2 + 64];
+    HANDLE process_token, primary, restricted, first_thread, user_imp, inherited, file;
+    ACL *acl = (ACL *)acl_buf;
+    NTSTATUS status;
+    PSID null_sid;
+    DWORD len, code, i;
+    BOOL ret;
+
+    ret = OpenProcessToken( GetCurrentProcess(), TOKEN_ALL_ACCESS, &process_token );
+    ok( ret, "OpenProcessToken error %lu\n", GetLastError() );
+    ret = GetTokenInformation( process_token, TokenUser, user_buf, sizeof(user_buf), &len );
+    ok( ret, "GetTokenInformation error %lu\n", GetLastError() );
+    GetTokenInformation( process_token, TokenGroups, NULL, 0, &len );
+    groups = malloc( len );
+    ret = GetTokenInformation( process_token, TokenGroups, groups, len, &len );
+    ok( ret, "GetTokenInformation error %lu\n", GetLastError() );
+    AllocateAndInitializeSid( &null_auth, 1, SECURITY_NULL_RID, 0, 0, 0, 0, 0, 0, 0, &null_sid );
+
+    GetTempPathA( MAX_PATH, path );
+    sprintf( ro, "%swexsbxro%lu.txt", path, GetCurrentProcessId() );
+    sprintf( path + strlen( path ), "wexsbxdup%lu.txt", GetCurrentProcessId() );
+    file = CreateFileA( path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL );
+    ok( file != INVALID_HANDLE_VALUE, "CreateFile error %lu\n", GetLastError() );
+    WriteFile( file, data, strlen( data ), &len, NULL );
+    CloseHandle( file );
+
+    /* MAXIMUM_ALLOWED on a file whose descriptor grants the user only reading, for a token restricted to the user */
+    file = CreateFileA( ro, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL );
+    ok( file != INVALID_HANDLE_VALUE, "CreateFile error %lu\n", GetLastError() );
+    CloseHandle( file );
+    InitializeAcl( acl, sizeof(acl_buf), ACL_REVISION );
+    AddAccessAllowedAce( acl, ACL_REVISION, FILE_GENERIC_READ, user->User.Sid );
+    code = SetNamedSecurityInfoA( ro, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                                  NULL, NULL, acl, NULL );
+    ok( !code, "SetNamedSecurityInfo error %lu\n", code );
+    restricting = malloc( sizeof(*restricting) );
+    restricting[0].Sid = user->User.Sid;
+    restricting[0].Attributes = 0;
+    ret = CreateRestrictedToken( process_token, 0, 0, NULL, 0, NULL, 1, restricting, &restricted );
+    ok( ret, "CreateRestrictedToken error %lu\n", GetLastError() );
+    ret = DuplicateTokenEx( restricted, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &user_imp );
+    ok( ret, "DuplicateTokenEx error %lu\n", GetLastError() );
+    CloseHandle( restricted );
+    free( restricting );
+    ret = SetThreadToken( NULL, user_imp );
+    ok( ret, "SetThreadToken error %lu\n", GetLastError() );
+    file = CreateFileA( ro, MAXIMUM_ALLOWED, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
+    ok( file != INVALID_HANDLE_VALUE, "maximum on a read-only file: error %lu\n", GetLastError() );
+    if (file != INVALID_HANDLE_VALUE)
+    {
+        status = NtQueryObject( file, ObjectBasicInformation, &info, sizeof(info), NULL );
+        ok( !status, "NtQueryObject %#lx\n", status );
+        ok( info.GrantedAccess & FILE_READ_DATA, "granted %#lx\n", info.GrantedAccess );
+        ok( !(info.GrantedAccess & (FILE_WRITE_DATA | FILE_APPEND_DATA)), "granted %#lx\n", info.GrantedAccess );
+        CloseHandle( file );
+    }
+    SetThreadToken( NULL, NULL );
+    CloseHandle( user_imp );
+    InitializeAcl( acl, sizeof(acl_buf), ACL_REVISION );
+    AddAccessAllowedAce( acl, ACL_REVISION, FILE_ALL_ACCESS, user->User.Sid );
+    SetNamedSecurityInfoA( ro, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                           NULL, NULL, acl, NULL );
+    ok( DeleteFileA( ro ), "DeleteFile error %lu\n", GetLastError() );
+
+    /* the child: primary token as Chromium's renderer, the first thread restricted to the user and the groups */
+    disable.Sid = user->User.Sid;
+    disable.Attributes = 0;
+    restricting = malloc( sizeof(*restricting) );
+    restricting[0].Sid = null_sid;
+    restricting[0].Attributes = 0;
+    ret = CreateRestrictedToken( process_token, DISABLE_MAX_PRIVILEGE, 1, &disable, 0, NULL, 1, restricting, &primary );
+    ok( ret, "CreateRestrictedToken error %lu\n", GetLastError() );
+    free( restricting );
+    restricting = malloc( (groups->GroupCount + 1) * sizeof(*restricting) );
+    restricting[0].Sid = user->User.Sid;
+    restricting[0].Attributes = 0;
+    for (i = 0, len = 1; i < groups->GroupCount; i++)
+    {
+        if (groups->Groups[i].Attributes & SE_GROUP_INTEGRITY) continue;
+        restricting[len].Sid = groups->Groups[i].Sid;
+        restricting[len++].Attributes = 0;
+    }
+    ret = CreateRestrictedToken( process_token, DISABLE_MAX_PRIVILEGE, 0, NULL, 0, NULL, len, restricting, &restricted );
+    ok( ret, "CreateRestrictedToken error %lu\n", GetLastError() );
+    ret = DuplicateTokenEx( restricted, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &first_thread );
+    ok( ret, "DuplicateTokenEx error %lu\n", GetLastError() );
+    CloseHandle( restricted );
+    free( restricting );
+
+    inherited = CreateFileA( path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, &sa, OPEN_EXISTING, 0, NULL );
+    ok( inherited != INVALID_HANDLE_VALUE, "CreateFile error %lu\n", GetLastError() );
+    sprintf( cmdline, "\"%s\" security restricted_dup %Iu \"%s\"", myARGV[0], (ULONG_PTR)inherited, path );
+    ret = CreateProcessAsUserA( primary, NULL, cmdline, NULL, NULL, TRUE, CREATE_SUSPENDED | DETACHED_PROCESS, NULL, NULL,
+                                &si, &pi );
+    ok( ret, "CreateProcessAsUser error %lu\n", GetLastError() );
+    if (ret)
+    {
+        ret = SetThreadToken( &pi.hThread, first_thread );
+        ok( ret, "SetThreadToken error %lu\n", GetLastError() );
+        ResumeThread( pi.hThread );
+        ok( !WaitForSingleObject( pi.hProcess, 30000 ), "the child did not end\n" );
+        GetExitCodeProcess( pi.hProcess, &code );
+        ok( !code, "child result %#lx\n", code );
+        CloseHandle( pi.hProcess );
+        CloseHandle( pi.hThread );
+    }
+    CloseHandle( inherited );
+    ok( GetFileAttributesA( path ) != INVALID_FILE_ATTRIBUTES, "the file is gone\n" );
+    DeleteFileA( path );
+
+    FreeSid( null_sid );
+    free( groups );
+    CloseHandle( first_thread );
+    CloseHandle( primary );
+    CloseHandle( process_token );
+}
+
 /* B200: the anonymous logon token, as measured on Windows 11 */
 static void test_anonymous_token(void)
 {
@@ -12020,6 +12383,8 @@ START_TEST(security)
             test_duplicate_handle_access_child();
         else if (!strcmp(myARGV[2], "restricted"))
             test_create_process_token_child();
+        else if (!strcmp(myARGV[2], "restricted_dup") && myARGC >= 5)
+            restricted_dup_child( (HANDLE)(ULONG_PTR)_atoi64( myARGV[3] ), myARGV[4] );
         else if (!strcmp(myARGV[2], "impersonation_cap") && myARGC >= 4)
             test_impersonation_cap_child( strtoul( myARGV[3], NULL, 10 ) );
         else if (!strcmp(myARGV[2], "impersonation_cap_pipe") && myARGC >= 4)
@@ -12078,6 +12443,8 @@ START_TEST(security)
     test_GetUserNameW();
     test_CreateRestrictedToken();
     test_restricted_token_user();
+    test_restricted_token_files();
+    test_restricted_token_dup();
     test_anonymous_token();
     test_TokenIntegrityLevel();
     test_default_dacl_owner_group_sid();
