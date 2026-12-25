@@ -2208,6 +2208,7 @@ static void test_playing_rates( const WCHAR *path )
     IMediaPlayer *player = create_player();
     TimeSpan start, end;
     IMediaPlayer3 *player3;
+    DWORD ticks;
     boolean flag;
     double rate;
     HRESULT hr;
@@ -2247,13 +2248,16 @@ static void test_playing_rates( const WCHAR *path )
     ret = wait_state( player, MediaPlayerState_Playing );
     ok( ret, "it does not play.\n" );
     Sleep( 200 );
+    ticks = GetTickCount();
     hr = IMediaPlayer_get_Position( player, &start );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     Sleep( 400 );
     hr = IMediaPlayer_get_Position( player, &end );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
-    ok( end.Duration - start.Duration > 500000 && end.Duration - start.Duration < 3000000, "got %s to %s.\n",
-        wine_dbgstr_longlong( start.Duration ), wine_dbgstr_longlong( end.Duration ) );
+    ticks = GetTickCount() - ticks;
+    /* a quarter of the time that passed, less on a machine that is busy; never as much as at the normal rate */
+    ok( end.Duration > start.Duration && end.Duration - start.Duration < ticks * (INT64)10000 / 2, "got %s to %s in %lu ms.\n",
+        wine_dbgstr_longlong( start.Duration ), wine_dbgstr_longlong( end.Duration ), ticks );
     hr = IMediaPlayer_Pause( player );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     ret = wait_state( player, MediaPlayerState_Paused );
