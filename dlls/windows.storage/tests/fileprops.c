@@ -428,11 +428,21 @@ static BYTE *add_frame( BYTE *pos, const char *id, const void *data, DWORD size 
 
 static BYTE *add_text( BYTE *pos, const char *id, const char *text )
 {
-    char buffer[64];
+    char *buffer = malloc( strlen( text ) + 2 );
 
     buffer[0] = 0;   /* ISO 8859-1 */
     strcpy( buffer + 1, text );
-    return add_frame( pos, id, buffer, strlen( text ) + 1 );
+    pos = add_frame( pos, id, buffer, strlen( text ) + 1 );
+    free( buffer );
+    return pos;
+}
+
+static void set_tag_size( BYTE *data, DWORD size )
+{
+    data[6] = (size >> 21) & 0x7f;
+    data[7] = (size >> 14) & 0x7f;
+    data[8] = (size >> 7) & 0x7f;
+    data[9] = size & 0x7f;
 }
 
 /* silent MPEG 1 layer 3 frames of 128 kbit/s, 44100 Hz, mono, behind an ID3v2.3 tag with a picture */
@@ -448,7 +458,6 @@ static void make_mp3( const WCHAR *name, BOOL tagged, unsigned int frames )
     BYTE *data = calloc( 1, 4096 + frames * 417 ), *pos = data;
     BYTE picture[sizeof(bitmap) + 32];
     unsigned int i;
-    DWORD size;
 
     if (tagged)
     {
@@ -463,11 +472,7 @@ static void make_mp3( const WCHAR *name, BOOL tagged, unsigned int frames )
         memcpy( picture, "\0image/bmp\0\3\0", 13 );
         memcpy( picture + 13, bitmap, sizeof(bitmap) );
         pos = add_frame( pos, "APIC", picture, 13 + sizeof(bitmap) );
-        size = pos - data - 10;
-        data[6] = (size >> 21) & 0x7f;
-        data[7] = (size >> 14) & 0x7f;
-        data[8] = (size >> 7) & 0x7f;
-        data[9] = size & 0x7f;
+        set_tag_size( data, pos - data - 10 );
     }
     for (i = 0; i < frames; i++)
     {
@@ -476,6 +481,74 @@ static void make_mp3( const WCHAR *name, BOOL tagged, unsigned int frames )
     }
     write_file( name, data, pos - data );
     free( data );
+}
+
+/* a title of LENGTH characters and an artist that is LENGTH / 2 lines: what a file says has no limit, what is read of it has one
+ * of its own; Windows gives such texts or leaves them out, but it comes to an end */
+static void test_long_tags( IStorageFileStatics *statics, unsigned int length )
+{
+    IAsyncOperation_MusicProperties *operation;
+    IStorageItemContentProperties *content;
+    char *text = malloc( length + 1 );
+    BYTE *data = calloc( 1, 4096 + 2 * length + 40 * 417 ), *pos = data;
+    IMusicProperties *music = NULL;
+    IStorageFile *file;
+    DWORD start;
+    unsigned int i;
+    UINT32 size;
+    HSTRING str;
+    HRESULT hr;
+
+    memcpy( pos, "ID3\x03\x00\x00", 6 );
+    pos += 10;
+    memset( text, 'a', length );
+    text[length] = 0;
+    pos = add_text( pos, "TIT2", text );
+    for (i = 1; i < length; i += 2) text[i] = '\n';
+    pos = add_text( pos, "TPE1", text );
+    pos = add_text( pos, "TALB", "An album" );
+    set_tag_size( data, pos - data - 10 );
+    for (i = 0; i < 40; i++, pos += 417) memcpy( pos, "\xff\xfb\x90\xc4", 4 );
+    write_file( L"long.mp3", data, pos - data );
+    free( data );
+    free( text );
+
+    winetest_push_context( "%u characters", length );
+    start = GetTickCount();
+    if ((file = open_file( statics, L"long.mp3" )))
+    {
+        if ((content = content_properties( file )))
+        {
+            hr = IStorageItemContentProperties_GetMusicPropertiesAsync( content, &operation );
+            ok( hr == S_OK, "got hr %#lx.\n", hr );
+            hr = wait_for( operation );
+            ok( hr == S_OK, "got hr %#lx.\n", hr );
+            hr = IAsyncOperation_MusicProperties_GetResults( operation, &music );
+            ok( hr == S_OK, "got hr %#lx.\n", hr );
+            IAsyncOperation_MusicProperties_Release( operation );
+            if (music)
+            {
+                check_string( music, IMusicProperties_get_Album, L"An album" );
+                str = NULL;
+                hr = IMusicProperties_get_Title( music, &str );
+                ok( hr == S_OK, "got hr %#lx.\n", hr );
+                size = WindowsGetStringLen( str );
+                trace( "title %u\n", size );
+                ok( !size || size == length, "got a title of %u.\n", size );
+                WindowsDeleteString( str );
+                str = NULL;
+                hr = IMusicProperties_get_Artist( music, &str );
+                ok( hr == S_OK, "got hr %#lx.\n", hr );
+                trace( "artist %u\n", WindowsGetStringLen( str ) );
+                WindowsDeleteString( str );
+                IMusicProperties_Release( music );
+            }
+            IStorageItemContentProperties_Release( content );
+        }
+        IStorageFile_Release( file );
+    }
+    trace( "%lu ms\n", GetTickCount() - start );
+    winetest_pop_context();
 }
 
 static void test_file( IStorageFileStatics *statics, const WCHAR *name, const struct expected *expect, ThumbnailType thumbnail )
@@ -504,7 +577,7 @@ START_TEST(fileprops)
     static const struct expected wav = { L"", L"", L"", L"", NULL, 0, 0, 64000, 10000000, 100000 };
     static const struct expected tagged =
         { L"A title", L"An artist", L"An album", L"", L"Electronic", 3, 2021, 128000, 26122449, 600000 };
-    static const WCHAR *const names[] = { L"plain.txt", L"silence.wav", L"tagged.mp3", L"broken.mp3", L"empty.mp3" };
+    static const WCHAR *const names[] = { L"plain.txt", L"silence.wav", L"tagged.mp3", L"broken.mp3", L"empty.mp3", L"long.mp3" };
     WCHAR path[MAX_PATH + 32], temp[MAX_PATH];
     IStorageFileStatics *statics;
     HSTRING string;
@@ -537,6 +610,8 @@ START_TEST(fileprops)
     test_file( statics, L"empty.mp3", &nothing, ThumbnailType_Icon );
     test_file( statics, L"silence.wav", &wav, ThumbnailType_Icon );
     test_file( statics, L"tagged.mp3", &tagged, ThumbnailType_Image );
+    test_long_tags( statics, 1000 );
+    test_long_tags( statics, 2000000 );
 
     for (i = 0; i < ARRAY_SIZE(names); i++)
     {

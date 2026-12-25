@@ -38,6 +38,10 @@ enum mf_file_tag
     MF_FILE_TAG_PICTURE,    /* the bytes of a picture file */
 };
 
+/* What a file says has no limit of its own: a longer text is left out, and so is what comes after that many values. */
+#define MF_FILE_TAG_MAX_BYTES  65536
+#define MF_FILE_TAG_MAX_VALUES 256
+
 /* A tag of the file in memory from malloc, or NULL: UTF-8 with its terminator, several values separated by newlines; size
  * is set to the number of bytes (of a picture, which has no terminator). */
 typedef void *(*mf_file_tag_callback)( void *context, enum mf_file_tag tag, UINT32 *size );
@@ -61,11 +65,16 @@ static inline void mf_file_set_uint( IPropertyStore *store, const PROPERTYKEY *k
 static inline WCHAR *mf_file_get_tag( mf_file_tag_callback callback, void *context, enum mf_file_tag tag )
 {
     WCHAR *str = NULL;
-    UINT32 size;
+    UINT32 size = 0;
     char *text;
     int len;
 
     if (!(text = callback( context, tag, &size ))) return NULL;
+    if (size > MF_FILE_TAG_MAX_BYTES)
+    {
+        free( text );
+        return NULL;
+    }
     if ((len = MultiByteToWideChar( CP_UTF8, 0, text, -1, NULL, 0 )) && (str = malloc( len * sizeof(WCHAR) )))
         MultiByteToWideChar( CP_UTF8, 0, text, -1, str, len );
     free( text );
@@ -77,16 +86,32 @@ static inline WCHAR *mf_file_get_tag( mf_file_tag_callback callback, void *conte
     return str;
 }
 
+/* the number a tag begins with, 0 when it is none */
+static inline UINT mf_file_get_number( mf_file_tag_callback callback, void *context, enum mf_file_tag tag )
+{
+    WCHAR *str = mf_file_get_tag( callback, context, tag );
+    UINT value = str && *str >= '0' && *str <= '9' ? wcstoul( str, NULL, 10 ) : 0;
+
+    free( str );
+    return value;
+}
+
 /* a string (several values joined by "; "), or a vector of strings */
 static inline void mf_file_set_string( IPropertyStore *store, const PROPERTYKEY *key, const WCHAR *str, BOOL vector )
 {
-    const WCHAR *pos, *end;
+    const WCHAR *pos, *end, *last;
     PROPVARIANT prop;
     UINT count = 1;
     WCHAR *copy;
 
     if (!str) return;
-    for (pos = str; *pos; pos++) if (*pos == '\n') count++;
+    for (pos = str; *pos; pos++)
+    {
+        if (*pos != '\n') continue;
+        if (count == MF_FILE_TAG_MAX_VALUES) break;
+        count++;
+    }
+    last = pos;
     if (vector)
     {
         if (!(prop.calpwstr.pElems = CoTaskMemAlloc( count * sizeof(*prop.calpwstr.pElems) ))) return;
@@ -94,20 +119,20 @@ static inline void mf_file_set_string( IPropertyStore *store, const PROPERTYKEY 
         prop.calpwstr.cElems = 0;
         for (pos = str;; pos = end + 1)
         {
-            for (end = pos; *end && *end != '\n'; end++) {}
+            for (end = pos; end < last && *end != '\n'; end++) {}
             if (!(copy = CoTaskMemAlloc( (end - pos + 1) * sizeof(WCHAR) ))) break;
             memcpy( copy, pos, (end - pos) * sizeof(WCHAR) );
             copy[end - pos] = 0;
             prop.calpwstr.pElems[prop.calpwstr.cElems++] = copy;
-            if (!*end) break;
+            if (end == last) break;
         }
     }
     else
     {
-        if (!(copy = CoTaskMemAlloc( (wcslen( str ) + count) * sizeof(WCHAR) ))) return;
+        if (!(copy = CoTaskMemAlloc( (last - str + count) * sizeof(WCHAR) ))) return;
         prop.vt = VT_LPWSTR;
         prop.pwszVal = copy;
-        for (pos = str; *pos; pos++)
+        for (pos = str; pos < last; pos++)
         {
             if (*pos != '\n') *copy++ = *pos;
             else
@@ -174,15 +199,9 @@ static inline HRESULT mf_file_properties_create( mf_file_tag_callback callback, 
     str = mf_file_get_tag( callback, context, MF_FILE_TAG_COMPOSER );
     mf_file_set_string( store, &PKEY_Music_Composer, str, TRUE );
     free( str );
-    if ((str = mf_file_get_tag( callback, context, MF_FILE_TAG_TRACK )))
-        mf_file_set_uint( store, &PKEY_Music_TrackNumber, wcstoul( str, NULL, 10 ) );
-    free( str );
-    if ((str = mf_file_get_tag( callback, context, MF_FILE_TAG_YEAR )))
-        mf_file_set_uint( store, &PKEY_Media_Year, wcstoul( str, NULL, 10 ) );
-    free( str );
-    if ((str = mf_file_get_tag( callback, context, MF_FILE_TAG_BITRATE )))
-        mf_file_set_uint( store, &PKEY_Audio_EncodingBitrate, wcstoul( str, NULL, 10 ) );
-    free( str );
+    mf_file_set_uint( store, &PKEY_Music_TrackNumber, mf_file_get_number( callback, context, MF_FILE_TAG_TRACK ) );
+    mf_file_set_uint( store, &PKEY_Media_Year, mf_file_get_number( callback, context, MF_FILE_TAG_YEAR ) );
+    mf_file_set_uint( store, &PKEY_Audio_EncodingBitrate, mf_file_get_number( callback, context, MF_FILE_TAG_BITRATE ) );
     if ((picture = callback( context, MF_FILE_TAG_PICTURE, &size ))) mf_file_set_picture( store, picture, size );
     free( picture );
     if (duration)
