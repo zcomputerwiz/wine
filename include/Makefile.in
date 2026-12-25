@@ -1217,6 +1217,7 @@ SOURCES = \
 	wine/winedmo.h \
 	wine/winedxgi.idl \
 	wine/wex_pipe.h \
+	wine/wex_shell_start.h \
 	wine/wex_toast.h \
 	wine/wingdi16.h \
 	wine/winhttp_priv.h \

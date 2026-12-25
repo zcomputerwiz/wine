@@ -38,6 +38,7 @@
 
 #include "wine/debug.h"
 #include "wine/appservice_broker.h"
+#include "wine/wex_shell_start.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
 
@@ -47,6 +48,11 @@ WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
  * for a local server (the documented way to create this class) reaches a surrogate, whose object is
  * marshalled by handing the client an in-process manager of its own (IMarshal below), so that every
  * call still runs in the caller.
+ *
+ * An elevated program is the exception: on Windows the application it activates is an ordinary program of the user, and here
+ * a copy of its token would give the application an administrator's rights and, on an installed machine, the machine root as
+ * its home. It asks the user's shell, which activates the application as its own (wine/wex_shell_start.h). Without a shell
+ * to ask nothing is started.
  *
  * The identity of the started process does not come from here either. The server reads the record of
  * the application in the package catalog of the prefix, attaches the package context to the duplicate
@@ -79,6 +85,32 @@ static BOOL uwp_compatibility_enabled(void)
                       RRF_RT_REG_DWORD, &type, &value, &size ))
         return FALSE;
     return type == REG_DWORD && size == sizeof(value) && value == 1;
+}
+
+/* a first start is slow; an answer that comes later is lost, although the application runs */
+#define SHELL_START_WAIT_MS 30000
+
+/* one that does not answer counts as elevated */
+static BOOL token_is_elevated( HANDLE token )
+{
+    TOKEN_ELEVATION elevation = { 1 };
+    DWORD len;
+
+    return !GetTokenInformation( token, TokenElevation, &elevation, sizeof(elevation), &len ) || elevation.TokenIsElevated;
+}
+
+static HRESULT activate_through_shell( const WCHAR *aumid, const WCHAR *arguments, DWORD *pid )
+{
+    BOOL found;
+    HRESULT hr;
+
+    hr = wex_shell_start_ask( WEX_SHELL_START_APPLICATION, aumid, arguments, SHELL_START_WAIT_MS, pid, &found );
+    if (!found)
+    {
+        WARN( "No shell to start %s for this elevated program, %#lx.\n", debugstr_w( aumid ), hr );
+        return E_APPLICATION_ACTIVATION_EXEC_FAILURE;
+    }
+    return hr;
 }
 
 static BOOL is_background_marker( const WCHAR *var )
@@ -255,6 +287,13 @@ static HRESULT activate_application( const WCHAR *aumid, const WCHAR *group, con
 
     if (!OpenProcessToken( GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &process_token ))
         return HRESULT_FROM_WIN32( GetLastError() );
+    if (token_is_elevated( process_token ))
+    {
+        CloseHandle( process_token );
+        /* the app-service broker's starts (a full-trust process, a background start) never come from an elevated program */
+        if (group || background || process) return E_ACCESSDENIED;
+        return activate_through_shell( aumid, arguments, pid );
+    }
     if (!DuplicateTokenEx( process_token, TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY |
                            TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID, NULL, SecurityImpersonation,
                            TokenPrimary, &token ))

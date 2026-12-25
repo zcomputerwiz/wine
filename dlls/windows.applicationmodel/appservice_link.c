@@ -54,6 +54,7 @@
 
 #include "wine/debug.h"
 #include "wine/wex_pipe.h"
+#include "wine/wex_shell_start.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(model);
 
@@ -198,6 +199,17 @@ static BOOL process_is_elevated(void)
     if (!GetTokenInformation( token, TokenElevation, &elevation, sizeof(elevation), &len )) elevation.TokenIsElevated = 1;
     CloseHandle( token );
     return elevation.TokenIsElevated != 0;
+}
+
+/* The user's shell starts the broker with its own environment, so that what the broker starts has a screen. *found: there is a
+ * shell to ask; when it is there, its answer counts. */
+static BOOL start_broker_shell( BOOL *found )
+{
+    HRESULT hr = wex_shell_start_ask( WEX_SHELL_START_BROKER, NULL, NULL, 5000, NULL, found );
+
+    if (!*found) TRACE( "no shell to start the app-service broker: %#lx\n", hr );
+    else if (FAILED(hr)) WARN( "the shell does not start the app-service broker: %#lx\n", hr );
+    return *found && SUCCEEDED(hr);
 }
 
 /* The session starter (WineExplorer: wexhost's WexAppServiceStartBroker, a D-Bus-activated service of the user's
@@ -959,7 +971,7 @@ static BOOL link_get( UINT32 *status )
     WCHAR name[256];
     HANDLE pipe, thread;
     DWORD start;
-    BOOL up, started = FALSE;
+    BOOL up, started = FALSE, shell;
 
     EnterCriticalSection( &connect_cs );
     EnterCriticalSection( &as_cs );
@@ -978,9 +990,11 @@ static BOOL link_get( UINT32 *status )
         if ((pipe = wex_pipe_connect( name, 2000 )) != INVALID_HANDLE_VALUE) break;
         if (GetLastError() == ERROR_FILE_NOT_FOUND && !started)
         {
-            /* the session's starter first, for every caller (an AppContainer's too); without one, an ordinary
-             * process starts the broker itself */
-            if (!(started = start_broker_session()))
+            /* The shell, for every caller (an AppContainer's and an elevated one's, too). Only without one the session's
+             * starter, whose broker has no screen; without that, an ordinary process starts the broker itself. */
+            started = start_broker_shell( &shell );
+            if (shell && !started) goto failed;
+            if (!started && !(started = start_broker_session()))
             {
                 if (!may_start_broker())
                 {
