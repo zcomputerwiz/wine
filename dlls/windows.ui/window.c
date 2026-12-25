@@ -719,8 +719,10 @@ static void window_place_get( HWND hwnd, struct window_place *place )
         return;
     }
     GetWindowPlacement( hwnd, &placement );
-    place->rect = placement.rcNormalPosition;   /* counted from the work area */
-    if (GetMonitorInfoW( MonitorFromWindow( hwnd, MONITOR_DEFAULTTONEAREST ), &info ))
+    /* counted from the work area of the monitor that this rectangle is on, which need not be the one where the window is
+     * maximized; found as SetWindowPlacement finds it (docs/WINDOWS_MONITOR_DPI.md of WineExplorer) */
+    place->rect = placement.rcNormalPosition;
+    if (GetMonitorInfoW( MonitorFromRect( &place->rect, MONITOR_DEFAULTTONEAREST ), &info ))
         OffsetRect( &place->rect, info.rcWork.left - info.rcMonitor.left, info.rcWork.top - info.rcMonitor.top );
     place->maximized = (style & WS_MINIMIZE) ? !!(placement.flags & WPF_RESTORETOMAXIMIZED) : TRUE;
 }

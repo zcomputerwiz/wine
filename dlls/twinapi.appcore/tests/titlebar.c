@@ -563,7 +563,7 @@ place_tests[] =
     { "minimized", { 1, { 120, 50, 620, 450 } }, { 1, { 60, 40, 460, 390 } }, FALSE, { 120, 50, 620, 450 } },
     { "topmost",   { 1, { 120, 50, 620, 450 } }, { 1, { 120, 50, 620, 450 } }, FALSE, { 120, 50, 620, 450 } },
     { "zoomed",    { 1, { 120, 50, 620, 450 }, 1 }, { 1, { 120, 50, 620, 450 }, 1 }, TRUE },
-    { "outside",   { 1, { -300, -100, 100, 250 } }, { 1, { 0, 0, 400, 350 } }, FALSE, { 0, 0, 400, 350 } },
+    { "outside",   { 1, { -300, -100, 100, 250 } }, { 1, { 0, 0, 400, 350 } }, FALSE, { 0, 0, 400, 350 } },   /* counted from the work area */
     { "large",     { 1, { 0, 0, 20000, 400 } }, { 1 }, TRUE },
 };
 
@@ -571,12 +571,15 @@ static void run_place_test(void)
 {
     const struct place_test *test;
     WINDOWPLACEMENT placement = { sizeof(placement) };
+    RECT rect, start, normal, work;
     unsigned int i;
     HRESULT hr;
-    RECT rect;
 
     for (i = 0; i < ARRAY_SIZE(place_tests); i++) if (!strcmp( place_tests[i].name, place_case )) break;
     test = &place_tests[i];
+    SystemParametersInfoW( SPI_GETWORKAREA, 0, &work, 0 );
+    start = test->start;
+    if (!strcmp( place_case, "outside" )) OffsetRect( &start, work.left, work.top );
     winetest_push_context( "%s", test->name );
     hr = ICoreWindow_Activate( core_window );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
@@ -584,9 +587,10 @@ static void run_place_test(void)
     GetWindowRect( core_hwnd, &rect );
     GetWindowPlacement( core_hwnd, &placement );
     ok( !!IsZoomed( core_hwnd ) == test->zoomed, "got zoomed %d.\n", IsZoomed( core_hwnd ) );
-    if (!test->zoomed) ok( EqualRect( &rect, &test->start ), "got %s.\n", wine_dbgstr_rect( &rect ) );
-    else if (test->before.maximized)
-        ok( EqualRect( &placement.rcNormalPosition, &test->before.rect ), "got %s.\n", wine_dbgstr_rect( &placement.rcNormalPosition ) );
+    normal = placement.rcNormalPosition;
+    OffsetRect( &normal, work.left, work.top );
+    if (!test->zoomed) ok( EqualRect( &rect, &start ), "got %s.\n", wine_dbgstr_rect( &rect ) );
+    else if (test->before.maximized) ok( EqualRect( &normal, &test->before.rect ), "got %s.\n", wine_dbgstr_rect( &normal ) );
     else ok( placement.rcNormalPosition.right - placement.rcNormalPosition.left < 20000, "got %s.\n", wine_dbgstr_rect( &placement.rcNormalPosition ) );
     if (!strcmp( place_case, "topmost" )) SetWindowPos( core_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE );
     if (strcmp( place_case, "outside" ) && !test->zoomed) SetWindowPos( core_hwnd, NULL, 60, 40, 400, 350, SWP_NOZORDER );
@@ -601,13 +605,17 @@ static void test_place( const char *program )
     char cmdline[MAX_PATH + 32];
     PROCESS_INFORMATION pi;
     STARTUPINFOA si = { sizeof(si) };
-    struct place place;
+    struct place place, after;
     unsigned int i;
     LSTATUS ret;
     DWORD size;
+    RECT work;
 
+    SystemParametersInfoW( SPI_GETWORKAREA, 0, &work, 0 );
     for (i = 0; i < ARRAY_SIZE(place_tests); i++)
     {
+        after = place_tests[i].after;
+        if (!strcmp( place_tests[i].name, "outside" )) OffsetRect( &after.rect, work.left, work.top );
         winetest_push_context( "%s", place_tests[i].name );
         ret = RegSetKeyValueW( HKEY_CURRENT_USER, place_key, place_app, REG_BINARY, &place_tests[i].before, sizeof(place) );
         ok( !ret, "got %ld.\n", ret );
@@ -624,7 +632,7 @@ static void test_place( const char *program )
         ret = RegGetValueW( HKEY_CURRENT_USER, place_key, place_app, RRF_RT_REG_BINARY, NULL, &place, &size );
         ok( !ret && size == sizeof(place), "got %ld, size %lu.\n", ret, size );
         if (place_tests[i].after.rect.right)
-            ok( !memcmp( &place, &place_tests[i].after, sizeof(place) ), "got %s, maximized %lu.\n", wine_dbgstr_rect( &place.rect ), place.maximized );
+            ok( !memcmp( &place, &after, sizeof(place) ), "got %s, maximized %lu.\n", wine_dbgstr_rect( &place.rect ), place.maximized );
         else
             ok( place.maximized == 1 && place.rect.right - place.rect.left < 20000, "got %s, maximized %lu.\n", wine_dbgstr_rect( &place.rect ), place.maximized );
         winetest_pop_context();
