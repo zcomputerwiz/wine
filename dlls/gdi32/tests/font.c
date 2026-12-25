@@ -8355,7 +8355,7 @@ static void test_invisible_chars(void)
                                       0x202c, 0x202d, 0x202e, 0x2061, 0x2064, 0x206a, 0x206f, 0xfeff};
     WCHAR str[3];
     SIZE size, size_ab;
-    INT dxs[3], fit;
+    INT dxs[3], fit, fit_ab;
     BITMAPINFO bmi = {{sizeof(bmi.bmiHeader), 32, 32, 1, 32, BI_RGB}};
     DWORD *bits, ink_ab[32 * 32];
     HBITMAP bmp;
@@ -8400,6 +8400,22 @@ static void test_invisible_chars(void)
         todo_wine_if(rtl) ok(dxs[1] == dxs[0], "got dxs %d, %d\n", dxs[0], dxs[1]);
         todo_wine_if(rtl) ok(dxs[2] == size_ab.cx, "got dxs[2] %d, expected %ld\n", dxs[2], size_ab.cx);
         ok(fit >= 1, "got fit %d\n", fit);
+
+        /* the limit counts as for text without the character */
+        ret = GetTextExtentExPointW(hdc, L"ab", 2, -1, &fit_ab, NULL, &size);
+        ok(ret, "GetTextExtentExPointW failed\n");
+        ret = GetTextExtentExPointW(hdc, str, 3, -1, &fit, NULL, &size);
+        ok(ret, "GetTextExtentExPointW failed\n");
+        ok(fit == (fit_ab == 2 ? 3 : 0), "got fit %d, %d without the character\n", fit, fit_ab);
+
+        /* nothing is stored behind the limit */
+        memset(dxs, 0xcc, sizeof(dxs));
+        ret = GetTextExtentExPointW(hdc, str, 3, 1, &fit, dxs, &size);
+        ok(ret, "GetTextExtentExPointW failed\n");
+        ok(!fit, "got fit %d\n", fit);
+        ok(dxs[0] == 0xcccccccc && dxs[1] == 0xcccccccc && dxs[2] == 0xcccccccc,
+           "got dxs %d, %d, %d\n", dxs[0], dxs[1], dxs[2]);
+        todo_wine_if(rtl) ok(size.cx == size_ab.cx, "got width %ld, expected %ld\n", size.cx, size_ab.cx);
 
         ret = GetTextExtentExPointW(hdc, str + 1, 1, 0, NULL, dxs, &size);
         ok(ret, "GetTextExtentExPointW failed\n");

@@ -974,21 +974,22 @@ static BOOL has_invisible_chars( const WCHAR *str, INT count )
 static BOOL get_text_extent_invisible( HDC hdc, const WCHAR *str, INT count, INT max_ext,
                                        INT *nfit, INT *dxs, SIZE *size )
 {
-    INT i, prev = 0, shift = 0, *pos;
+    INT i, prev = 0, shift = 0, fit = 0, *pos;
     BOOL ret;
 
     if (!(pos = HeapAlloc( GetProcessHeap(), 0, count * sizeof(*pos) ))) return FALSE;
     if ((ret = NtGdiGetTextExtentExW( hdc, str, count, -1, NULL, pos, size, 0 )))
     {
-        if (nfit) *nfit = 0;
         for (i = 0; i < count; i++)
         {
             if (is_invisible_char( str[i] )) shift += pos[i] - prev;
             prev = pos[i];
-            pos[i] -= shift;
-            if (nfit && pos[i] <= max_ext) *nfit = i + 1;
-            if (dxs) dxs[i] = pos[i];
+            /* as in NtGdiGetTextExtentExW: the limit has no sign, and nothing is stored behind it */
+            if (fit != i || (nfit && (UINT)(pos[i] - shift) > (UINT)max_ext)) continue;
+            if (dxs) dxs[i] = pos[i] - shift;
+            fit = i + 1;
         }
+        if (nfit) *nfit = fit;
         size->cx -= shift;
     }
     HeapFree( GetProcessHeap(), 0, pos );
