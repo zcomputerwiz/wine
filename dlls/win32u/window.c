@@ -2275,7 +2275,7 @@ static HRGN get_maximized_shape( HWND hwnd, WND *win )
 static void get_surface_region( HWND hwnd, struct surface_region *sr )
 {
     WND *win = get_win_ptr( hwnd );
-    HRGN region, shape = 0;
+    HRGN region, shape = 0, own;
     RECT visible;
 
     memset( sr, 0, sizeof(*sr) );
@@ -2290,7 +2290,16 @@ static void get_surface_region( HWND hwnd, struct surface_region *sr )
         if (win->dwExStyle & WS_EX_LAYOUTRTL) NtUserMirrorRgn( hwnd, shape );
         NtGdiDeleteObjectApp( region );
     }
-    else shape = get_maximized_shape( hwnd, win );
+    /* also with a region: uxtheme gives every window with a themed caption one, of the whole window */
+    if ((own = get_maximized_shape( hwnd, win )))
+    {
+        if (shape)
+        {
+            NtGdiCombineRgn( shape, shape, own, RGN_AND );
+            NtGdiDeleteObjectApp( own );
+        }
+        else shape = own;
+    }
     window_surface_add_ref( win->surface );
     sr->surface = win->surface;
     sr->shape = shape;
