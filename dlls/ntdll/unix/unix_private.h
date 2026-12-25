@@ -121,6 +121,8 @@ struct thread_data
     BOOL         allow_writes;      /* ThreadAllowWrites flags */
     BOOL         suspend;           /* suspend on startup */
     BOOL         filesys_redir;     /* WOW64_TLS_FILESYSREDIR before the TEB is created */
+    BOOL         private_cwd;       /* the thread has a Unix working directory of its own */
+    BOOL         in_query_dir;      /* which is the directory of the current query */
     pthread_t    pthread_id;        /* pthread thread id */
     void        *jmp_buf;           /* setjmp buffer for exception handling */
     void        *start;             /* thread entry point */
