@@ -4010,6 +4010,198 @@ static void test_shared_session_section(void)
     ok( found, "no shared session section found\n" );
 }
 
+/* The tokens a browser's sandbox gives its children: restricted to the null SID, or with every group and the user
+ * disabled, or both. No descriptor can grant them anything. */
+static HANDLE create_sandbox_token( HANDLE token, BOOL disable_all, SID_AND_ATTRIBUTES *restrict_sids, DWORD count )
+{
+    SID_AND_ATTRIBUTES *disable = NULL;
+    TOKEN_GROUPS *groups = NULL;
+    TOKEN_USER *user = NULL;
+    DWORD i, size = 0, disable_count = 0;
+    HANDLE ret_token = 0;
+    BOOL ret;
+
+    if (disable_all)
+    {
+        GetTokenInformation( token, TokenGroups, NULL, 0, &size );
+        groups = malloc( size );
+        ret = GetTokenInformation( token, TokenGroups, groups, size, &size );
+        ok( ret, "GetTokenInformation failed %lu\n", GetLastError() );
+        GetTokenInformation( token, TokenUser, NULL, 0, &size );
+        user = malloc( size );
+        ret = GetTokenInformation( token, TokenUser, user, size, &size );
+        ok( ret, "GetTokenInformation failed %lu\n", GetLastError() );
+        disable = calloc( groups->GroupCount + 1, sizeof(*disable) );
+        for (i = 0; i < groups->GroupCount; i++)
+            if (!(groups->Groups[i].Attributes & (SE_GROUP_INTEGRITY | SE_GROUP_LOGON_ID)))
+                disable[disable_count++].Sid = groups->Groups[i].Sid;
+        disable[disable_count++].Sid = user->User.Sid;
+    }
+    ret = CreateRestrictedToken( token, DISABLE_MAX_PRIVILEGE, disable_count, disable, 0, NULL,
+                                 count, restrict_sids, &ret_token );
+    ok( ret, "CreateRestrictedToken failed %lu\n", GetLastError() );
+    free( disable );
+    free( groups );
+    free( user );
+    return ret_token;
+}
+
+/* A browser's initial token: restricted to the user and all groups, so that it still opens what the user may open */
+static HANDLE create_initial_token( HANDLE token )
+{
+    SID_AND_ATTRIBUTES *sids;
+    TOKEN_GROUPS *groups;
+    TOKEN_USER *user;
+    DWORD i, size = 0, count = 0;
+    HANDLE restricted = 0, imp = 0;
+    BOOL ret;
+
+    GetTokenInformation( token, TokenGroups, NULL, 0, &size );
+    groups = malloc( size );
+    ret = GetTokenInformation( token, TokenGroups, groups, size, &size );
+    ok( ret, "GetTokenInformation failed %lu\n", GetLastError() );
+    GetTokenInformation( token, TokenUser, NULL, 0, &size );
+    user = malloc( size );
+    ret = GetTokenInformation( token, TokenUser, user, size, &size );
+    ok( ret, "GetTokenInformation failed %lu\n", GetLastError() );
+    sids = calloc( groups->GroupCount + 1, sizeof(*sids) );
+    sids[count++].Sid = user->User.Sid;
+    for (i = 0; i < groups->GroupCount; i++)
+        if (!(groups->Groups[i].Attributes & SE_GROUP_INTEGRITY)) sids[count++].Sid = groups->Groups[i].Sid;
+    ret = CreateRestrictedToken( token, DISABLE_MAX_PRIVILEGE, 0, NULL, 0, NULL, count, sids, &restricted );
+    ok( ret, "CreateRestrictedToken failed %lu\n", GetLastError() );
+    ret = DuplicateTokenEx( restricted, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &imp );
+    ok( ret, "DuplicateTokenEx failed %lu\n", GetLastError() );
+    CloseHandle( restricted );
+    free( sids );
+    free( groups );
+    free( user );
+    return imp;
+}
+
+static NTSTATUS open_section_as( HANDLE token, const WCHAR *name, ACCESS_MASK access )
+{
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING str;
+    HANDLE handle;
+    NTSTATUS status;
+    BOOL ret;
+
+    RtlInitUnicodeString( &str, name );
+    InitializeObjectAttributes( &attr, &str, 0, 0, NULL );
+    ret = SetThreadToken( NULL, token );
+    ok( ret, "SetThreadToken failed %lu\n", GetLastError() );
+    status = pNtOpenSection( &handle, access, &attr );
+    if (!status) NtClose( handle );
+    RevertToSelf();
+    return status;
+}
+
+static void test_sandbox_token(void)
+{
+    static SID null_sid = { SID_REVISION, 1, { SECURITY_NULL_SID_AUTHORITY }, { SECURITY_NULL_RID } };
+    static SID world_sid = { SID_REVISION, 1, { SECURITY_WORLD_SID_AUTHORITY }, { SECURITY_WORLD_RID } };
+    static SID restricted_sid = { SID_REVISION, 1, { SECURITY_NT_AUTHORITY }, { SECURITY_RESTRICTED_CODE_RID } };
+    static SID_AND_ATTRIBUTES null_only[] = { { &null_sid } }, limited[] = { { &world_sid }, { &restricted_sid } };
+    static const struct
+    {
+        const char *name;
+        BOOL disable_all;
+        SID_AND_ATTRIBUTES *sids;
+        DWORD count;
+        BOOL weak;    /* no descriptor grants it anything */
+    }
+    tests[] =
+    {
+        { "Everyone and RESTRICTED", FALSE, limited, 2, FALSE },
+        { "null SID", FALSE, null_only, 1, TRUE },
+        { "all disabled", TRUE, NULL, 0, TRUE },
+        { "all disabled, null SID", TRUE, null_only, 1, TRUE },
+    };
+    static const ACCESS_MASK more[] = { SECTION_MAP_READ | READ_CONTROL, READ_CONTROL, SECTION_MAP_WRITE,
+                                        SECTION_MAP_READ | SECTION_MAP_WRITE, SECTION_MAP_EXECUTE, SECTION_QUERY,
+                                        SECTION_ALL_ACCESS, GENERIC_READ, GENERIC_ALL, WRITE_DAC, MAXIMUM_ALLOWED };
+    static const WCHAR usdW[] = L"\\KernelObjects\\__wine_user_shared_data";
+    static const WCHAR sessionW[] = L"\\KernelObjects\\__wine_session";
+    char cmdline[MAX_PATH + 40], **argv;
+    HANDLE token, initial_token, sandbox, imp;
+    PROCESS_INFORMATION pi;
+    STARTUPINFOA si = { sizeof(si) };
+    unsigned int i, j, initial;
+    NTSTATUS status;
+    DWORD ret, code;
+
+    winetest_get_mainargs( &argv );
+    sprintf( cmdline, "\"%s\" om sandbox_child", argv[0] );
+    ret = OpenProcessToken( GetCurrentProcess(), TOKEN_ALL_ACCESS, &token );
+    ok( ret, "OpenProcessToken failed %lu\n", GetLastError() );
+    initial_token = create_initial_token( token );
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        sandbox = create_sandbox_token( token, tests[i].disable_all, tests[i].sids, tests[i].count );
+
+        /* started suspended; a browser gives the first thread a stronger token before it resumes it */
+        for (initial = 0; initial < 2; initial++)
+        {
+            winetest_push_context( "%s, %s initial token", tests[i].name, initial ? "with" : "no" );
+            memset( &pi, 0, sizeof(pi) );
+            ret = CreateProcessAsUserA( sandbox, NULL, cmdline, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL,
+                                        &si, &pi );
+            ok( ret, "CreateProcessAsUser failed %lu\n", GetLastError() );
+            if (ret)
+            {
+                if (initial)
+                {
+                    ret = SetThreadToken( &pi.hThread, initial_token );
+                    ok( ret, "SetThreadToken failed %lu\n", GetLastError() );
+                }
+                ResumeThread( pi.hThread );
+                ret = WaitForSingleObject( pi.hProcess, 30000 );
+                ok( !ret, "the child did not end: %#lx\n", ret );
+                if (ret) TerminateProcess( pi.hProcess, 1 );
+                code = 0xdeadbeef;
+                GetExitCodeProcess( pi.hProcess, &code );
+                if (initial)
+                    ok( code == 77, "the child ended with %#lx\n", code );
+                else if (!tests[i].weak)
+                    ok( code == 77 || broken( sizeof(void *) == 4 && code == STATUS_ACCESS_DENIED ), /* WoW64 */
+                        "the child ended with %#lx\n", code );
+                else  /* on Windows it cannot open its DLLs; Wine opens files by the Unix rights alone (B369) */
+                    todo_wine ok( code == STATUS_ACCESS_DENIED, "the child ended with %#lx\n", code );
+                CloseHandle( pi.hThread );
+                CloseHandle( pi.hProcess );
+            }
+            winetest_pop_context();
+        }
+
+        /* Wine's own objects. Every process has the user shared data mapped for reading, whatever its token, so that
+         * and nothing more is granted; the session mapping keeps its descriptor. */
+        ret = DuplicateTokenEx( sandbox, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &imp );
+        ok( ret, "DuplicateTokenEx failed %lu\n", GetLastError() );
+        winetest_push_context( "%s", tests[i].name );
+        if (tests[i].weak && !open_section_as( NULL, usdW, SECTION_MAP_READ ))
+        {
+            status = open_section_as( imp, usdW, SECTION_MAP_READ );
+            ok( !status, "user shared data: got %#lx\n", status );
+            status = open_section_as( imp, sessionW, SECTION_MAP_READ );
+            ok( status == STATUS_ACCESS_DENIED, "session mapping: got %#lx\n", status );
+            for (j = 0; j < ARRAY_SIZE(more); j++)
+            {
+                status = open_section_as( imp, usdW, more[j] );
+                ok( status == STATUS_ACCESS_DENIED, "user shared data, access %#lx: got %#lx\n", more[j], status );
+                status = open_section_as( imp, sessionW, more[j] );
+                ok( status == STATUS_ACCESS_DENIED, "session mapping, access %#lx: got %#lx\n", more[j], status );
+            }
+        }
+        winetest_pop_context();
+        CloseHandle( imp );
+        CloseHandle( sandbox );
+    }
+    CloseHandle( initial_token );
+    CloseHandle( token );
+}
+
 static SIZE_T session_view_size( const WCHAR *name )
 {
     MEMORY_BASIC_INFORMATION mbi = { 0 };
@@ -4186,6 +4378,10 @@ static void test_thread_resume_access(void)
 START_TEST(om)
 {
     HMODULE hntdll = GetModuleHandleA("ntdll.dll");
+    char **argv;
+    int argc = winetest_get_mainargs( &argv );
+
+    if (argc >= 3 && !strcmp( argv[2], "sandbox_child" )) ExitProcess( 77 );
 
     pNtAllocateReserveObject= (void *)GetProcAddress(hntdll, "NtAllocateReserveObject");
     pNtCreateEvent          = (void *)GetProcAddress(hntdll, "NtCreateEvent");
@@ -4231,6 +4427,12 @@ START_TEST(om)
     pNtCompareObjects       =  (void *)GetProcAddress(hntdll, "NtCompareObjects");
     pNtOpenThread           =  (void *)GetProcAddress(hntdll, "NtOpenThread");
 
+    if (argc >= 3 && !strcmp( argv[2], "sandbox" ))  /* only this one, as other users in the system tier's suite */
+    {
+        test_sandbox_token();
+        return;
+    }
+
     test_null_in_object_name();
     test_case_sensitive();
     test_namespace_pipe();
@@ -4254,6 +4456,7 @@ START_TEST(om)
     test_zero_access();
     test_NtAllocateReserveObject();
     test_shared_session_section();
+    test_sandbox_token();
     test_shared_session_growth();
     test_thread_resume_access();
 }
