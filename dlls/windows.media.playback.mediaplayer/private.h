@@ -87,6 +87,10 @@ enum media_event
     EVENT_BREAK_STARTED,
     EVENT_BREAK_ENDED,
     EVENT_BREAK_SKIPPED,
+    /* of a list */
+    EVENT_ITEM_FAILED,
+    EVENT_ITEM_OPENED,
+    EVENT_CURRENT_ITEM_CHANGED,
 };
 
 /* all handlers are called alike, with the object and one more or none, so one type stands for all of them */
@@ -112,11 +116,71 @@ extern void handler_list_clear( struct handler_list *list );
 extern HRESULT get_weak_reference( IUnknown *object, IWeakReference **reference );
 extern HRESULT resolve_player( IWeakReference *reference, IMediaPlayer **player );
 extern BOOL media_player_is_closed( IMediaPlayer *player );
+extern void media_player_get_video_size( IMediaPlayer *player, UINT32 *width, UINT32 *height );
 
 extern HRESULT media_session_create( IMediaPlayer *player, IMediaPlaybackSession **out );
 extern void media_session_raise( IMediaPlaybackSession *session, enum media_event event, IInspectable *args );
 extern HRESULT media_command_manager_create( IMediaPlayer *player, IMediaPlaybackCommandManager **out );
 extern HRESULT media_break_manager_create( IMediaPlayer *player, IMediaBreakManager **out );
+
+/* engine.c: what plays one source */
+enum engine_event
+{
+    ENGINE_OPENED,
+    ENGINE_FAILED,
+    ENGINE_PLAYING,
+    ENGINE_ENDED,
+    ENGINE_SEEKED,
+    ENGINE_TICK, /* four times a second while it plays */
+};
+
+struct playback_engine;
+extern HRESULT playback_engine_create( IMediaPlayer *player, IUnknown *object, struct playback_engine **out );
+extern void playback_engine_addref( struct playback_engine *engine );
+extern void playback_engine_release( struct playback_engine *engine );
+extern HRESULT playback_engine_open( struct playback_engine *engine );
+extern void playback_engine_close( struct playback_engine *engine );
+extern HRESULT playback_engine_play( struct playback_engine *engine, BOOL play );
+extern void playback_engine_set_volume( struct playback_engine *engine, DOUBLE volume, BOOL muted );
+extern HRESULT playback_engine_set_position( struct playback_engine *engine, INT64 position );
+extern BOOL playback_engine_get_position( struct playback_engine *engine, INT64 *position );
+/* 0 before ENGINE_OPENED, and for a source without pictures */
+extern void playback_engine_get_video_size( struct playback_engine *engine, UINT32 *width, UINT32 *height );
+extern HRESULT playback_engine_copy_frame( struct playback_engine *engine, BYTE *bits, UINT32 stride, UINT32 width, UINT32 height, INT64 *time );
+/* on a thread of the engine */
+extern BOOL media_player_engine_event( IMediaPlayer *player, struct playback_engine *engine, enum engine_event event, HRESULT hr,
+                                       MediaPlayerError error, INT64 duration );
+
+/* playbacklist.c: a list as its player sees it. The player calls these in its critical section, the list calls the player outside of its own. */
+enum list_move
+{
+    LIST_FIRST,
+    LIST_NEXT,
+    LIST_PREVIOUS,
+    LIST_AT,
+};
+
+/* a reference if it is a list of ours, or NULL */
+extern IMediaPlaybackList *media_list_from_object( IUnknown *object );
+/* it plays the list; or NULL, if it still was the player's */
+extern void media_list_set_player( IMediaPlaybackList *list, IWeakReference *player );
+extern void media_list_clear_player( IMediaPlaybackList *list, IWeakReference *player );
+extern void media_list_set_current( IMediaPlaybackList *list, IMediaPlaybackItem *item );
+/* a reference to the item before or after another one, in the order that is played and without those that are disabled, or NULL */
+extern IMediaPlaybackItem *media_list_pick( IMediaPlaybackList *list, enum list_move move, IMediaPlaybackItem *from, UINT32 index, BOOL wrap );
+extern BOOL media_list_repeats( IMediaPlaybackList *list );
+extern UINT32 media_list_count( IMediaPlaybackList *list );
+extern BOOL media_list_contains( IMediaPlaybackList *list, IMediaPlaybackItem *item );
+extern void media_list_raise( IMediaPlaybackList *list, enum media_event event, IInspectable *args );
+
+/* main.c: MF_E_INVALIDREQUEST if the player does not play the list */
+extern HRESULT media_player_move( IMediaPlayer *player, IMediaPlaybackList *list, enum list_move move, UINT32 index, IMediaPlaybackItem **item );
+extern void media_player_list_changed( IMediaPlayer *player, IMediaPlaybackList *list );
+
+/* list_args.c: NULL if there is no memory */
+extern IInspectable *item_changed_args_create( IMediaPlaybackItem *old_item, IMediaPlaybackItem *new_item, MediaPlaybackItemChangedReason reason );
+extern IInspectable *item_opened_args_create( IMediaPlaybackItem *item );
+extern IInspectable *item_failed_args_create( IMediaPlaybackItem *item, MediaPlaybackItemErrorCode code, HRESULT extended );
 
 extern HRESULT media_player_failed_args_create( MediaPlayerError error, HRESULT extended, IInspectable **out );
 extern HRESULT media_player_rate_changed_args_create( DOUBLE rate, IInspectable **out );

@@ -29,9 +29,8 @@
 WINE_DEFAULT_DEBUG_CHANNEL(mediaplayer);
 
 /*
- * A list of items for a MediaPlayer. Nothing plays it yet, and it says so: as on Windows 11 for a list that no player has, there is no
- * current item, and moving to one is MF_E_INVALIDREQUEST. The events about the current item, about opened and failed items are
- * accepted and never raised.
+ * A list of items for a MediaPlayer, which plays it (main.c). Here are the items, their order, and what the list tells about them. As long as
+ * no player has it there is no current item, and moving to one is MF_E_INVALIDREQUEST.
  */
 
 /* the items, in the order of the list and in the shuffled one; the object of MediaPlaybackList.Items */
@@ -56,7 +55,19 @@ struct playback_items
     } *handlers;
     UINT32 handler_count;
     INT64 next_token;
+
+    IMediaPlaybackList *list;       /* whose items they are, without a reference; NULL when it is gone */
+    IWeakReference *player;         /* that plays the list */
+    IMediaPlaybackItem *current;    /* what it plays; only compared, except when it is one of the items */
+    UINT32 current_index;           /* where it was last */
 };
+
+static UINT32 find_item( IMediaPlaybackItem **items, UINT32 count, IMediaPlaybackItem *item )
+{
+    UINT32 i;
+    for (i = 0; i < count && items[i] != item; i++) ;
+    return i;
+}
 
 static struct playback_items *impl_from_IObservableVector_MediaPlaybackItem( IObservableVector_MediaPlaybackItem *iface )
 {
@@ -147,12 +158,37 @@ static const IVectorChangedEventArgsVtbl changed_args_vtbl =
     changed_args_get_Index,
 };
 
-/* tells the handlers of a change; the caller has left the critical section */
+/* the player goes on with another item if its own is gone, and perhaps with a new one if it had none left */
+static void tell_player( struct playback_items *impl )
+{
+    IWeakReference *reference;
+    IMediaPlaybackList *list;
+    IMediaPlayer *player;
+    UINT32 index;
+
+    EnterCriticalSection( &impl->cs );
+    /* others may have come or gone before it; if it is gone itself, the next one is at its place now */
+    if (impl->current && (index = find_item( impl->items, impl->count, impl->current )) < impl->count) impl->current_index = index;
+    if ((reference = impl->player)) IWeakReference_AddRef( reference );
+    list = impl->list;
+    LeaveCriticalSection( &impl->cs );
+    if (!reference) return;
+    if (list && SUCCEEDED(resolve_player( reference, &player )))
+    {
+        media_player_list_changed( player, list );
+        IMediaPlayer_Release( player );
+    }
+    IWeakReference_Release( reference );
+}
+
+/* tells the player and the handlers of a change; the caller has left the critical section */
 static void items_changed( struct playback_items *impl, CollectionChange change, UINT32 index )
 {
     IVectorChangedEventHandler_MediaPlaybackItem **handlers;
     struct changed_args *args;
     UINT32 i, count;
+
+    tell_player( impl );
 
     EnterCriticalSection( &impl->cs );
     if ((count = impl->handler_count) && (handlers = malloc( count * sizeof(*handlers) )))
@@ -605,13 +641,6 @@ static const IObservableVector_MediaPlaybackItemVtbl items_vtbl =
 DEFINE_IINSPECTABLE_( vector, IVector_MediaPlaybackItem, struct playback_items, items_from_IVector, IVector_MediaPlaybackItem_iface,
                      &impl->IObservableVector_MediaPlaybackItem_iface )
 
-static UINT32 find_item( IMediaPlaybackItem **items, UINT32 count, IMediaPlaybackItem *item )
-{
-    UINT32 i;
-    for (i = 0; i < count && items[i] != item; i++) ;
-    return i;
-}
-
 /* the functions below are called in the critical section; the index is checked */
 static HRESULT insert_item( struct playback_items *impl, UINT32 index, IMediaPlaybackItem *item )
 {
@@ -978,7 +1007,7 @@ struct playback_list
     BOOL has_prefetch, has_keep_open;
     TimeSpan prefetch;
     UINT32 keep_open;
-    LONG next_token;
+    struct handler_list handlers;
 };
 
 static struct playback_list *impl_from_IMediaPlaybackList( IMediaPlaybackList *iface )
@@ -1025,6 +1054,15 @@ static ULONG WINAPI list_Release( IMediaPlaybackList *iface )
 
     if (!ref)
     {
+        IWeakReference *player;
+
+        EnterCriticalSection( &impl->items->cs );
+        player = impl->items->player;
+        impl->items->player = NULL;
+        impl->items->list = NULL;
+        LeaveCriticalSection( &impl->items->cs );
+        if (player) IWeakReference_Release( player );
+        handler_list_clear( &impl->handlers );
         IObservableVector_MediaPlaybackItem_Release( &impl->items->IObservableVector_MediaPlaybackItem_iface );
         free( impl );
     }
@@ -1051,53 +1089,38 @@ static HRESULT WINAPI list_GetTrustLevel( IMediaPlaybackList *iface, TrustLevel 
 
 static HRESULT WINAPI list_add_ItemFailed( IMediaPlaybackList *iface, ITypedEventHandler_MediaPlaybackList_MediaPlaybackItemFailedEventArgs *handler, EventRegistrationToken *token )
 {
-    struct playback_list *impl = impl_from_IMediaPlaybackList( iface );
-
-    FIXME( "iface %p, handler %p, token %p: never raised.\n", iface, handler, token );
-
-    if (!handler) return E_INVALIDARG;
-    token->value = InterlockedIncrement( &impl->next_token );
-    return S_OK;
+    TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
+    return handler_list_add( &impl_from_IMediaPlaybackList( iface )->handlers, EVENT_ITEM_FAILED, handler, token );
 }
 
 static HRESULT WINAPI list_remove_ItemFailed( IMediaPlaybackList *iface, EventRegistrationToken token )
 {
     TRACE( "iface %p, token %#I64x.\n", iface, token.value );
-    return S_OK;
+    return handler_list_remove( &impl_from_IMediaPlaybackList( iface )->handlers, EVENT_ITEM_FAILED, token );
 }
 
 static HRESULT WINAPI list_add_CurrentItemChanged( IMediaPlaybackList *iface, ITypedEventHandler_MediaPlaybackList_CurrentMediaPlaybackItemChangedEventArgs *handler, EventRegistrationToken *token )
 {
-    struct playback_list *impl = impl_from_IMediaPlaybackList( iface );
-
-    FIXME( "iface %p, handler %p, token %p: never raised.\n", iface, handler, token );
-
-    if (!handler) return E_INVALIDARG;
-    token->value = InterlockedIncrement( &impl->next_token );
-    return S_OK;
+    TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
+    return handler_list_add( &impl_from_IMediaPlaybackList( iface )->handlers, EVENT_CURRENT_ITEM_CHANGED, handler, token );
 }
 
 static HRESULT WINAPI list_remove_CurrentItemChanged( IMediaPlaybackList *iface, EventRegistrationToken token )
 {
     TRACE( "iface %p, token %#I64x.\n", iface, token.value );
-    return S_OK;
+    return handler_list_remove( &impl_from_IMediaPlaybackList( iface )->handlers, EVENT_CURRENT_ITEM_CHANGED, token );
 }
 
 static HRESULT WINAPI list_add_ItemOpened( IMediaPlaybackList *iface, ITypedEventHandler_MediaPlaybackList_MediaPlaybackItemOpenedEventArgs *handler, EventRegistrationToken *token )
 {
-    struct playback_list *impl = impl_from_IMediaPlaybackList( iface );
-
-    FIXME( "iface %p, handler %p, token %p: never raised.\n", iface, handler, token );
-
-    if (!handler) return E_INVALIDARG;
-    token->value = InterlockedIncrement( &impl->next_token );
-    return S_OK;
+    TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
+    return handler_list_add( &impl_from_IMediaPlaybackList( iface )->handlers, EVENT_ITEM_OPENED, handler, token );
 }
 
 static HRESULT WINAPI list_remove_ItemOpened( IMediaPlaybackList *iface, EventRegistrationToken token )
 {
     TRACE( "iface %p, token %#I64x.\n", iface, token.value );
-    return S_OK;
+    return handler_list_remove( &impl_from_IMediaPlaybackList( iface )->handlers, EVENT_ITEM_OPENED, token );
 }
 
 static HRESULT WINAPI list_get_Items( IMediaPlaybackList *iface, IObservableVector_MediaPlaybackItem **value )
@@ -1136,37 +1159,73 @@ static HRESULT WINAPI list_put_ShuffleEnabled( IMediaPlaybackList *iface, boolea
 
 static HRESULT WINAPI list_get_CurrentItem( IMediaPlaybackList *iface, IMediaPlaybackItem **value )
 {
+    struct playback_items *items = impl_from_IMediaPlaybackList( iface )->items;
+
     TRACE( "iface %p, value %p.\n", iface, value );
+
     *value = NULL;
+    EnterCriticalSection( &items->cs );
+    if (items->current && find_item( items->items, items->count, items->current ) < items->count)
+    {
+        *value = items->current;
+        IMediaPlaybackItem_AddRef( *value );
+    }
+    LeaveCriticalSection( &items->cs );
     return S_OK;
 }
 
 static HRESULT WINAPI list_get_CurrentItemIndex( IMediaPlaybackList *iface, UINT32 *value )
 {
+    struct playback_items *items = impl_from_IMediaPlaybackList( iface )->items;
+    UINT32 index;
+
     TRACE( "iface %p, value %p.\n", iface, value );
-    *value = ~0u;
+
+    EnterCriticalSection( &items->cs );
+    index = items->current ? find_item( items->items, items->count, items->current ) : items->count;
+    *value = index < items->count ? index : ~0u;
+    LeaveCriticalSection( &items->cs );
     return S_OK;
+}
+
+static HRESULT list_move( IMediaPlaybackList *iface, enum list_move move, UINT32 index, IMediaPlaybackItem **value )
+{
+    struct playback_items *items = impl_from_IMediaPlaybackList( iface )->items;
+    IWeakReference *reference;
+    IMediaPlayer *player;
+    HRESULT hr;
+
+    *value = NULL;
+    EnterCriticalSection( &items->cs );
+    if ((reference = items->player)) IWeakReference_AddRef( reference );
+    LeaveCriticalSection( &items->cs );
+    if (!reference) return MF_E_INVALIDREQUEST;
+    if (SUCCEEDED(hr = resolve_player( reference, &player )))
+    {
+        hr = media_player_move( player, iface, move, index, value );
+        IMediaPlayer_Release( player );
+    }
+    else hr = MF_E_INVALIDREQUEST;
+    IWeakReference_Release( reference );
+    return hr;
 }
 
 static HRESULT WINAPI list_MoveNext( IMediaPlaybackList *iface, IMediaPlaybackItem **value )
 {
-    FIXME( "iface %p, value %p: nothing plays the list.\n", iface, value );
-    *value = NULL;
-    return MF_E_INVALIDREQUEST;
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return list_move( iface, LIST_NEXT, 0, value );
 }
 
 static HRESULT WINAPI list_MovePrevious( IMediaPlaybackList *iface, IMediaPlaybackItem **value )
 {
-    FIXME( "iface %p, value %p: nothing plays the list.\n", iface, value );
-    *value = NULL;
-    return MF_E_INVALIDREQUEST;
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return list_move( iface, LIST_PREVIOUS, 0, value );
 }
 
 static HRESULT WINAPI list_MoveTo( IMediaPlaybackList *iface, UINT32 index, IMediaPlaybackItem **value )
 {
-    FIXME( "iface %p, index %u, value %p: nothing plays the list.\n", iface, index, value );
-    *value = NULL;
-    return MF_E_INVALIDREQUEST;
+    TRACE( "iface %p, index %u, value %p.\n", iface, index, value );
+    return list_move( iface, LIST_AT, index, value );
 }
 
 static const IMediaPlaybackListVtbl list_vtbl =
@@ -1470,6 +1529,7 @@ static HRESULT WINAPI list_factory_ActivateInstance( IActivationFactory *iface, 
         free( impl );
         return hr;
     }
+    impl->items->list = &impl->IMediaPlaybackList_iface;
     *instance = (IInspectable *)&impl->IMediaPlaybackList_iface;
     return S_OK;
 }
@@ -1488,3 +1548,134 @@ static const IActivationFactoryVtbl list_factory_vtbl =
 static IActivationFactory list_factory = { &list_factory_vtbl };
 
 IActivationFactory *media_playback_list_factory = &list_factory;
+
+/* ---- for the player ---- */
+
+IMediaPlaybackList *media_list_from_object( IUnknown *object )
+{
+    IMediaPlaybackList *list;
+
+    if (FAILED(IUnknown_QueryInterface( object, &IID_IMediaPlaybackList, (void **)&list ))) return NULL;
+    if (list->lpVtbl == &list_vtbl) return list;
+    IMediaPlaybackList_Release( list );
+    return NULL;
+}
+
+void media_list_set_player( IMediaPlaybackList *list, IWeakReference *player )
+{
+    struct playback_items *items = impl_from_IMediaPlaybackList( list )->items;
+    IWeakReference *old;
+
+    IWeakReference_AddRef( player );
+    EnterCriticalSection( &items->cs );
+    old = items->player;
+    items->player = player;
+    items->current = NULL;
+    LeaveCriticalSection( &items->cs );
+    if (old) IWeakReference_Release( old );
+}
+
+void media_list_clear_player( IMediaPlaybackList *list, IWeakReference *player )
+{
+    struct playback_items *items = impl_from_IMediaPlaybackList( list )->items;
+    IWeakReference *old = NULL;
+
+    EnterCriticalSection( &items->cs );
+    if (items->player == player)
+    {
+        old = items->player;
+        items->player = NULL;
+        items->current = NULL;
+    }
+    LeaveCriticalSection( &items->cs );
+    if (old) IWeakReference_Release( old );
+}
+
+void media_list_set_current( IMediaPlaybackList *list, IMediaPlaybackItem *item )
+{
+    struct playback_items *items = impl_from_IMediaPlaybackList( list )->items;
+    UINT32 index;
+
+    EnterCriticalSection( &items->cs );
+    items->current = item;
+    if (item && (index = find_item( items->items, items->count, item )) < items->count) items->current_index = index;
+    LeaveCriticalSection( &items->cs );
+}
+
+static BOOL is_disabled( IMediaPlaybackItem *item )
+{
+    IMediaPlaybackItem3 *item3;
+    boolean disabled = FALSE;
+
+    if (FAILED(IMediaPlaybackItem_QueryInterface( item, &IID_IMediaPlaybackItem3, (void **)&item3 ))) return FALSE;
+    IMediaPlaybackItem3_get_IsDisabledInPlaybackList( item3, &disabled );
+    IMediaPlaybackItem3_Release( item3 );
+    return disabled;
+}
+
+IMediaPlaybackItem *media_list_pick( IMediaPlaybackList *list, enum list_move move, IMediaPlaybackItem *from, UINT32 index, BOOL wrap )
+{
+    struct playback_list *impl = impl_from_IMediaPlaybackList( list );
+    struct playback_items *items = impl->items;
+    IMediaPlaybackItem **order, *item = NULL;
+    UINT32 i, k, start;
+
+    EnterCriticalSection( &items->cs );
+    order = impl->shuffle ? items->shuffled : items->items;
+    if (move == LIST_AT)
+    {
+        if (index < items->count) item = items->items[index];
+    }
+    else if (move == LIST_FIRST && items->starting && !is_disabled( items->starting )) item = items->starting;
+    else if (items->count)
+    {
+        /* k is how far it is from the place where the search starts, which is that of the other item or the one after it */
+        if (move == LIST_FIRST || !from) start = move == LIST_PREVIOUS ? 1 : 0;
+        else if ((start = find_item( order, items->count, from )) < items->count) start++;
+        else start = items->current_index; /* it was removed: the next one is there now */
+        for (k = 0; k < items->count && !item; k++)
+        {
+            if (move == LIST_PREVIOUS)
+            {
+                /* start is the place after the other item, so 2 before it is the one we want */
+                if (!wrap && start < k + 2) break;
+                i = (start + 2 * items->count - k - 2) % items->count;
+            }
+            else
+            {
+                if (!wrap && start + k >= items->count) break;
+                i = (start + k) % items->count;
+            }
+            if (!is_disabled( order[i] )) item = order[i];
+        }
+    }
+    if (item) IMediaPlaybackItem_AddRef( item );
+    LeaveCriticalSection( &items->cs );
+    return item;
+}
+
+BOOL media_list_repeats( IMediaPlaybackList *list )
+{
+    return impl_from_IMediaPlaybackList( list )->repeat;
+}
+
+UINT32 media_list_count( IMediaPlaybackList *list )
+{
+    return impl_from_IMediaPlaybackList( list )->items->count;
+}
+
+BOOL media_list_contains( IMediaPlaybackList *list, IMediaPlaybackItem *item )
+{
+    struct playback_items *items = impl_from_IMediaPlaybackList( list )->items;
+    BOOL ret;
+
+    EnterCriticalSection( &items->cs );
+    ret = find_item( items->items, items->count, item ) < items->count;
+    LeaveCriticalSection( &items->cs );
+    return ret;
+}
+
+void media_list_raise( IMediaPlaybackList *list, enum media_event event, IInspectable *args )
+{
+    handler_list_raise( &impl_from_IMediaPlaybackList( list )->handlers, event, list, args );
+}

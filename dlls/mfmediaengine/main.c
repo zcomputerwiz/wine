@@ -868,6 +868,7 @@ static void media_engine_get_frame_size(struct media_engine *engine, IMFTopology
 
 static void media_engine_apply_volume(const struct media_engine *engine)
 {
+    float volume = engine->flags & FLAGS_ENGINE_MUTED ? 0.0f : engine->volume;
     IMFAudioStreamVolume *as_volume;
     UINT32 count = 0;
     unsigned int i;
@@ -883,7 +884,7 @@ static void media_engine_apply_volume(const struct media_engine *engine)
         WARN("Failed to get channel count, hr %#lx.\n", hr);
     for (i = 0; i < count; i++)
     {
-        if (FAILED(hr = IMFAudioStreamVolume_SetChannelVolume(as_volume, i, engine->volume)))
+        if (FAILED(hr = IMFAudioStreamVolume_SetChannelVolume(as_volume, i, volume)))
             WARN("Failed to set volume, hr %#lx.\n", hr);
     }
 
@@ -948,7 +949,7 @@ static HRESULT WINAPI media_engine_session_events_Invoke(IMFAsyncCallback *iface
     IMFMediaEvent *event = NULL;
     MediaEventType event_type;
     PROPVARIANT rate;
-    HRESULT hr;
+    HRESULT hr, status;
 
     if (FAILED(hr = IMFMediaSession_EndGetEvent(engine->session, result, &event)))
     {
@@ -969,6 +970,24 @@ static HRESULT WINAPI media_engine_session_events_Invoke(IMFAsyncCallback *iface
 
             IMFMediaEngineNotify_EventNotify(engine->callback, event_type == MEBufferingStarted ?
                     MF_MEDIA_ENGINE_EVENT_BUFFERINGSTARTED : MF_MEDIA_ENGINE_EVENT_BUFFERINGENDED, 0, 0);
+            break;
+        case MESessionTopologySet:
+            /* It cannot be played, for example because there is no audio device or no decoder. */
+            if (FAILED(IMFMediaEvent_GetStatus(event, &status)) || SUCCEEDED(status))
+                break;
+
+            WARN("Failed to set the topology, hr %#lx.\n", status);
+
+            EnterCriticalSection(&engine->cs);
+            if (!(engine->flags & FLAGS_ENGINE_SHUT_DOWN))
+            {
+                engine->network_state = MF_MEDIA_ENGINE_NETWORK_NO_SOURCE;
+                engine->error_code = MF_MEDIA_ENGINE_ERR_SRC_NOT_SUPPORTED;
+                engine->extended_code = status;
+                IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_ERROR, engine->error_code,
+                        engine->extended_code);
+            }
+            LeaveCriticalSection(&engine->cs);
             break;
         case MESessionTopologyStatus:
         {
@@ -1019,6 +1038,20 @@ static HRESULT WINAPI media_engine_session_events_Invoke(IMFAsyncCallback *iface
         }
         case MESessionStarted:
             EnterCriticalSection(&engine->cs);
+            if (SUCCEEDED(IMFMediaEvent_GetStatus(event, &status)) && FAILED(status))
+            {
+                /* It does not play: there is no topology, which was told already, or it cannot start at that position.
+                 * A seek is over in any case, or there would never be another one. */
+                WARN("Failed to start, hr %#lx.\n", status);
+                if (engine->flags & FLAGS_ENGINE_SEEKING)
+                {
+                    media_engine_set_flag(engine, FLAGS_ENGINE_SEEKING, FALSE);
+                    if (isfinite(engine->next_seek))
+                        media_engine_set_current_time(engine, engine->next_seek);
+                }
+                LeaveCriticalSection(&engine->cs);
+                break;
+            }
             if (engine->flags & FLAGS_ENGINE_SEEKING)
             {
                 media_engine_set_flag(engine, FLAGS_ENGINE_SEEKING | FLAGS_ENGINE_IS_ENDED, FALSE);
@@ -2335,6 +2368,7 @@ static HRESULT WINAPI media_engine_SetMuted(IMFMediaEngineEx *iface, BOOL muted)
     else if (!!(engine->flags & FLAGS_ENGINE_MUTED) ^ !!muted)
     {
         media_engine_set_flag(engine, FLAGS_ENGINE_MUTED, muted);
+        media_engine_apply_volume(engine);
         IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_VOLUMECHANGE, 0, 0);
     }
     LeaveCriticalSection(&engine->cs);

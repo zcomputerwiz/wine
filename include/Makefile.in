@@ -1218,6 +1218,7 @@ SOURCES = \
 	wine/wined3d.h \
 	wine/winedmo.h \
 	wine/winedxgi.idl \
+	wine/wex_media_frames.h \
 	wine/wex_pipe.h \
 	wine/wex_toast.h \
 	wine/wingdi16.h \

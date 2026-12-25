@@ -293,6 +293,8 @@ static NTSTATUS wg_parser_stream_disable(void *args)
     }
     pthread_mutex_unlock(&parser->mutex);
     pthread_cond_signal(&stream->event_empty_cond);
+    /* nobody gets a buffer of it any more */
+    pthread_cond_signal(&stream->event_cond);
     return S_OK;
 }
 

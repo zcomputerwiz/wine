@@ -18,6 +18,7 @@
 #define COBJMACROS
 #include "initguid.h"
 #include <stdarg.h>
+#include <stdio.h>
 
 #include "windef.h"
 #include "winbase.h"
@@ -31,6 +32,9 @@
 #define WIDL_using_Windows_Devices_Enumeration
 #define WIDL_using_Windows_Media_MediaProperties
 #define WIDL_using_Windows_Media
+#define WIDL_using_Windows_Media_Core
+#define WIDL_using_Windows_Storage
+#define WIDL_using_Windows_Storage_Streams
 #define WIDL_using_Windows_Media_Playback
 #include "windows.media.playback.h"
 #include "mferror.h"
@@ -112,7 +116,7 @@ static void test_MediaPlayer_Statics(void)
     ok( ref == 1, "got ref %ld.\n", ref );
 }
 
-/* Items: real ones on Windows. Wine has no class for them yet, and its list only holds them, so there it gets these. */
+/* Items: real ones, or these where the system has no class for them. */
 struct test_item
 {
     IMediaPlaybackItem IMediaPlaybackItem_iface;
@@ -157,10 +161,10 @@ static HRESULT get_factory( const WCHAR *name, const GUID *iid, void **out )
 /* returns whether they are the system's */
 static BOOL create_items( IMediaPlaybackItem *items[5] )
 {
-    static const GUID IID_IMediaSourceStatics = {0xf77d6fa4, 0x4652, 0x410e, {0xb1, 0xd8, 0xe9, 0xa5, 0xe2, 0x45, 0xa4, 0x5c}};
     IMediaPlaybackItemFactory *factory = NULL;
     IUriRuntimeClassFactory *uris = NULL;
-    IInspectable *sources = NULL, *source;
+    IMediaSourceStatics *sources = NULL;
+    IMediaSource2 *source;
     IUriRuntimeClass *uri;
     WCHAR text[32];
     HSTRING str;
@@ -178,23 +182,21 @@ static BOOL create_items( IMediaPlaybackItem *items[5] )
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     for (i = 0; i < 5; i++)
     {
-        /* CreateFromUri does not open it */
-        HRESULT (WINAPI **create_from_uri)( void *, IUriRuntimeClass *, IInspectable ** ) = *(void **)sources;
-
         swprintf( text, ARRAY_SIZE(text), L"file:///C:/none-%u.wav", i );
         WindowsCreateString( text, wcslen( text ), &str );
         hr = IUriRuntimeClassFactory_CreateUri( uris, str, &uri );
         ok( hr == S_OK, "got hr %#lx.\n", hr );
         WindowsDeleteString( str );
-        hr = create_from_uri[13]( sources, uri, &source );
+        /* this does not open it */
+        hr = IMediaSourceStatics_CreateFromUri( sources, uri, &source );
         ok( hr == S_OK, "got hr %#lx.\n", hr );
         hr = IMediaPlaybackItemFactory_Create( factory, source, &items[i] );
         ok( hr == S_OK, "got hr %#lx.\n", hr );
-        IInspectable_Release( source );
+        IMediaSource2_Release( source );
         IUriRuntimeClass_Release( uri );
     }
     IUriRuntimeClassFactory_Release( uris );
-    IInspectable_Release( sources );
+    IMediaSourceStatics_Release( sources );
     IMediaPlaybackItemFactory_Release( factory );
     return TRUE;
 }
@@ -998,7 +1000,6 @@ static void test_MediaPlayer_settings(void)
     ok( events_rate == 1.0, "got %f.\n", events_rate );
     ok( events_state == MediaPlayerState_Closed, "got %d.\n", events_state );
     ok( events_error == MediaPlayerError_SourceNotSupported, "got %d.\n", events_error );
-    todo_wine
     ok( events_extended == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ), "got %#lx.\n", events_extended );
     hr = IMediaPlayer_put_PlaybackRate( player, 2.0 );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
@@ -1555,6 +1556,799 @@ static void test_PlaybackSession(void)
     DeleteCriticalSection( &events_cs );
 }
 
+static BOOL wait_state( IMediaPlayer *player, MediaPlayerState expected )
+{
+    MediaPlayerState state = MediaPlayerState_Buffering;
+    UINT i;
+
+    for (i = 0; i < 500; i++)
+    {
+        IMediaPlayer_get_CurrentState( player, &state );
+        if (state == expected) return TRUE;
+        Sleep( 10 );
+    }
+    return FALSE;
+}
+
+static HRESULT set_file_source( IMediaPlayer *player, const WCHAR *path )
+{
+    IUriRuntimeClassFactory *uris;
+    IUriRuntimeClass *uri;
+    WCHAR text[MAX_PATH + 8];
+    HSTRING str;
+    HRESULT hr;
+
+    hr = get_factory( L"Windows.Foundation.Uri", &IID_IUriRuntimeClassFactory, (void **)&uris );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    swprintf( text, ARRAY_SIZE(text), L"file:///%s", path );
+    WindowsCreateString( text, wcslen( text ), &str );
+    hr = IUriRuntimeClassFactory_CreateUri( uris, str, &uri );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsDeleteString( str );
+    hr = IMediaPlayer_SetUriSource( player, uri );
+    IUriRuntimeClass_Release( uri );
+    IUriRuntimeClassFactory_Release( uris );
+    return hr;
+}
+
+static void write_file( const WCHAR *path, const void *header, DWORD header_size, DWORD size )
+{
+    void *data = calloc( 1, size );
+    DWORD written;
+    HANDLE file;
+
+    file = CreateFileW( path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL );
+    ok( file != INVALID_HANDLE_VALUE, "got error %lu.\n", GetLastError() );
+    WriteFile( file, header, header_size, &written, NULL );
+    WriteFile( file, data, size, &written, NULL );
+    CloseHandle( file );
+    free( data );
+}
+
+static IMediaPlayer *create_player(void)
+{
+    IActivationFactory *factory;
+    IInspectable *inspectable;
+    IMediaPlayer *player;
+    HRESULT hr;
+
+    hr = get_factory( L"Windows.Media.Playback.MediaPlayer", &IID_IActivationFactory, (void **)&factory );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IActivationFactory_ActivateInstance( factory, &inspectable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IActivationFactory_Release( factory );
+    hr = IInspectable_QueryInterface( inspectable, &IID_IMediaPlayer, (void **)&player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IInspectable_Release( inspectable );
+    hr = IMediaPlayer_put_IsMuted( player, TRUE );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    return player;
+}
+
+/* wants to be opened: then it is paused, with the duration of our file */
+#define check_opens( player, source ) check_opens_( __LINE__, player, source )
+static void check_opens_( unsigned int line, IMediaPlayer *player, IMediaPlaybackSource *source )
+{
+    IMediaPlayerSource2 *player_source;
+    TimeSpan value;
+    HRESULT hr;
+    BOOL ret;
+
+    hr = IMediaPlayer_QueryInterface( player, &IID_IMediaPlayerSource2, (void **)&player_source );
+    ok_(__FILE__, line)( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlayerSource2_put_Source( player_source, source );
+    ok_(__FILE__, line)( hr == S_OK, "got hr %#lx.\n", hr );
+    IMediaPlayerSource2_Release( player_source );
+    ret = wait_state( player, MediaPlayerState_Paused );
+    ok_(__FILE__, line)( ret, "it does not open.\n" );
+    hr = IMediaPlayer_get_NaturalDuration( player, &value );
+    ok_(__FILE__, line)( hr == S_OK && value.Duration == 10000000, "got hr %#lx, %s.\n", hr, wine_dbgstr_longlong( value.Duration ) );
+}
+
+/* sources of the system, and a stream */
+static void test_sources( const WCHAR *path )
+{
+    HRESULT (WINAPI *pCreateStreamOverRandomAccessStream)( IUnknown *, REFIID, void ** );
+    IMediaPlayer *player = create_player(), *other = create_player();
+    IMediaPlaybackItemFactory *items;
+    IMediaPlayerSource *player_source;
+    IMediaPlaybackSource *playback;
+    IMediaSourceStatics *sources;
+    IUriRuntimeClassFactory *uris;
+    IRandomAccessStream *stream;
+    IInspectable *inspectable;
+    WCHAR text[MAX_PATH + 8];
+    IMediaPlaybackItem *item;
+    IUriRuntimeClass *uri;
+    IMediaSource2 *source;
+    DWORD size, count;
+    IStream *writer;
+    TimeSpan value;
+    HANDLE file;
+    HSTRING str;
+    void *data;
+    HRESULT hr;
+    BOOL ret;
+
+    get_factory( L"Windows.Foundation.Uri", &IID_IUriRuntimeClassFactory, (void **)&uris );
+    swprintf( text, ARRAY_SIZE(text), L"file:///%s", path );
+    WindowsCreateString( text, wcslen( text ), &str );
+    hr = IUriRuntimeClassFactory_CreateUri( uris, str, &uri );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsDeleteString( str );
+    IUriRuntimeClassFactory_Release( uris );
+
+    /* a source */
+    hr = get_factory( L"Windows.Media.Core.MediaSource", &IID_IMediaSourceStatics, (void **)&sources );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaSourceStatics_CreateFromUri( sources, uri, &source );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaSource2_QueryInterface( source, &IID_IMediaPlaybackSource, (void **)&playback );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_opens( player, playback );
+    hr = IMediaPlayer_Play( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ret = wait_state( player, MediaPlayerState_Playing );
+    ok( ret, "it does not play.\n" );
+    /* native fails in the second player, and after the first one let go of it, too */
+    if (winetest_platform_is_wine)
+    {
+        check_opens( other, playback );
+        hr = IMediaPlayer_Play( other );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ret = wait_state( other, MediaPlayerState_Playing );
+        ok( ret, "it does not play.\n" );
+        ret = wait_state( other, MediaPlayerState_Paused );
+        ok( ret, "it does not end.\n" );
+        hr = IMediaPlayer_get_Position( other, &value );
+        ok( hr == S_OK && value.Duration == 10000000, "got hr %#lx, %s.\n", hr, wine_dbgstr_longlong( value.Duration ) );
+    }
+    ret = wait_state( player, MediaPlayerState_Paused );
+    ok( ret, "it does not end.\n" );
+    IMediaPlaybackSource_Release( playback );
+    IMediaSource2_Release( source );
+    IMediaPlayer_Release( player );
+    player = create_player();
+
+    /* an item of it */
+    hr = get_factory( L"Windows.Media.Playback.MediaPlaybackItem", &IID_IMediaPlaybackItemFactory, (void **)&items );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaSourceStatics_CreateFromUri( sources, uri, &source );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackItemFactory_Create( items, source, &item );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackItem_QueryInterface( item, &IID_IMediaPlaybackSource, (void **)&playback );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_opens( player, playback );
+    IMediaPlaybackSource_Release( playback );
+    IMediaPlaybackItem_Release( item );
+    IMediaPlaybackItemFactory_Release( items );
+    IMediaSource2_Release( source );
+    IMediaSourceStatics_Release( sources );
+    IUriRuntimeClass_Release( uri );
+    IMediaPlayer_Release( other );
+    IMediaPlayer_Release( player );
+    player = create_player();
+
+    /* a stream */
+    pCreateStreamOverRandomAccessStream = (void *)GetProcAddress( LoadLibraryW( L"shcore.dll" ), "CreateStreamOverRandomAccessStream" );
+    WindowsCreateString( L"Windows.Storage.Streams.InMemoryRandomAccessStream", 50, &str );
+    hr = RoActivateInstance( str, &inspectable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsDeleteString( str );
+    hr = IInspectable_QueryInterface( inspectable, &IID_IRandomAccessStream, (void **)&stream );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IInspectable_Release( inspectable );
+    hr = pCreateStreamOverRandomAccessStream( (IUnknown *)stream, &IID_IStream, (void **)&writer );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
+    size = GetFileSize( file, NULL );
+    data = malloc( size );
+    ReadFile( file, data, size, &count, NULL );
+    CloseHandle( file );
+    hr = IStream_Write( writer, data, size, &count );
+    ok( hr == S_OK && count == size, "got hr %#lx, %lu of %lu.\n", hr, count, size );
+    free( data );
+    IStream_Release( writer );
+    hr = IRandomAccessStream_Seek( stream, 0 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer_QueryInterface( player, &IID_IMediaPlayerSource, (void **)&player_source );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlayerSource_SetStreamSource( player_source, stream );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IMediaPlayerSource_Release( player_source );
+    IRandomAccessStream_Release( stream );
+    ret = wait_state( player, MediaPlayerState_Paused );
+    ok( ret, "it does not open.\n" );
+    hr = IMediaPlayer_get_NaturalDuration( player, &value );
+    ok( hr == S_OK && value.Duration == 10000000, "got hr %#lx, %s.\n", hr, wine_dbgstr_longlong( value.Duration ) );
+    hr = IMediaPlayer_Play( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ret = wait_state( player, MediaPlayerState_Playing );
+    ok( ret, "it does not play.\n" );
+    ret = wait_state( player, MediaPlayerState_Paused );
+    ok( ret, "it does not end.\n" );
+    hr = IMediaPlayer_get_Position( player, &value );
+    ok( hr == S_OK && value.Duration == 10000000, "got hr %#lx, %s.\n", hr, wine_dbgstr_longlong( value.Duration ) );
+    IMediaPlayer_Release( player );
+}
+
+/* What a list told, in order: "f1 " item 1 failed, "o0 " item 0 is open, "-0i " from none to item 0, "01e " from 0 to 1 at the end, "12a " because the program asked. */
+static IMediaPlaybackItem *list_items[4];
+static CRITICAL_SECTION list_cs;
+static char list_log[512];
+
+static char item_name( IMediaPlaybackItem *item )
+{
+    UINT i;
+
+    if (!item) return '-';
+    for (i = 0; i < ARRAY_SIZE(list_items) && list_items[i] != item; i++) ;
+    return i < ARRAY_SIZE(list_items) ? '0' + i : '?';
+}
+
+static void add_list_event( const char *text )
+{
+    size_t len;
+
+    EnterCriticalSection( &list_cs );
+    len = strlen( list_log );
+    /* native sometimes tells a move in two events, by way of no item: "0-a -2a " is "02a " */
+    if (!winetest_platform_is_wine && len >= 4 && !strcmp( list_log + len - 3, "-a " ) && text[0] == '-' && text[2] == 'a')
+        list_log[len - 3] = text[1];
+    else if (len + strlen( text ) < sizeof(list_log)) strcat( list_log, text );
+    LeaveCriticalSection( &list_cs );
+}
+
+/* Native opens the next items before it needs them, so what it says about opening is left out, except for the failures. */
+#define check_list_log( expected ) check_list_log_( __LINE__, expected )
+static void check_list_log_( unsigned int line, const char *expected )
+{
+    BOOL same = FALSE;
+    UINT i;
+
+    for (i = 0; i < 600 && !same; i++)
+    {
+        if (i) Sleep( 10 );
+        EnterCriticalSection( &list_cs );
+        same = !strcmp( list_log, expected );
+        LeaveCriticalSection( &list_cs );
+    }
+    EnterCriticalSection( &list_cs );
+    ok_(__FILE__, line)( same, "got \"%s\", expected \"%s\".\n", list_log, expected );
+    list_log[0] = 0;
+    LeaveCriticalSection( &list_cs );
+}
+
+struct list_handler
+{
+    ITypedEventHandler_MediaPlaybackList_CurrentMediaPlaybackItemChangedEventArgs changed_iface;
+    ITypedEventHandler_MediaPlaybackList_MediaPlaybackItemFailedEventArgs failed_iface;
+    LONG ref;
+};
+
+static HRESULT WINAPI list_changed_QueryInterface( ITypedEventHandler_MediaPlaybackList_CurrentMediaPlaybackItemChangedEventArgs *iface, REFIID iid, void **out )
+{
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
+        IsEqualGUID( iid, &IID_ITypedEventHandler_MediaPlaybackList_CurrentMediaPlaybackItemChangedEventArgs ))
+    {
+        *out = iface;
+        IUnknown_AddRef( (IUnknown *)iface );
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI list_changed_AddRef( ITypedEventHandler_MediaPlaybackList_CurrentMediaPlaybackItemChangedEventArgs *iface )
+{
+    return InterlockedIncrement( &CONTAINING_RECORD( iface, struct list_handler, changed_iface )->ref );
+}
+
+static ULONG WINAPI list_changed_Release( ITypedEventHandler_MediaPlaybackList_CurrentMediaPlaybackItemChangedEventArgs *iface )
+{
+    return InterlockedDecrement( &CONTAINING_RECORD( iface, struct list_handler, changed_iface )->ref );
+}
+
+static HRESULT WINAPI list_changed_Invoke( ITypedEventHandler_MediaPlaybackList_CurrentMediaPlaybackItemChangedEventArgs *iface, IMediaPlaybackList *sender,
+                                           ICurrentMediaPlaybackItemChangedEventArgs *args )
+{
+    static const char reasons[] = "ie?a";
+    ICurrentMediaPlaybackItemChangedEventArgs2 *args2;
+    MediaPlaybackItemChangedReason reason = 2;
+    IMediaPlaybackItem *old_item, *new_item;
+    char text[8];
+    HRESULT hr;
+
+    hr = ICurrentMediaPlaybackItemChangedEventArgs_get_OldItem( args, &old_item );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = ICurrentMediaPlaybackItemChangedEventArgs_get_NewItem( args, &new_item );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = ICurrentMediaPlaybackItemChangedEventArgs_QueryInterface( args, &IID_ICurrentMediaPlaybackItemChangedEventArgs2, (void **)&args2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = ICurrentMediaPlaybackItemChangedEventArgs2_get_Reason( args2, &reason );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ICurrentMediaPlaybackItemChangedEventArgs2_Release( args2 );
+    sprintf( text, "%c%c%c ", item_name( old_item ), item_name( new_item ), reasons[reason & 3] );
+    add_list_event( text );
+    if (old_item) IMediaPlaybackItem_Release( old_item );
+    if (new_item) IMediaPlaybackItem_Release( new_item );
+    return S_OK;
+}
+
+static const ITypedEventHandler_MediaPlaybackList_CurrentMediaPlaybackItemChangedEventArgsVtbl list_changed_vtbl =
+{
+    list_changed_QueryInterface, list_changed_AddRef, list_changed_Release, list_changed_Invoke,
+};
+
+static HRESULT WINAPI list_failed_QueryInterface( ITypedEventHandler_MediaPlaybackList_MediaPlaybackItemFailedEventArgs *iface, REFIID iid, void **out )
+{
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
+        IsEqualGUID( iid, &IID_ITypedEventHandler_MediaPlaybackList_MediaPlaybackItemFailedEventArgs ))
+    {
+        *out = iface;
+        IUnknown_AddRef( (IUnknown *)iface );
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI list_failed_AddRef( ITypedEventHandler_MediaPlaybackList_MediaPlaybackItemFailedEventArgs *iface )
+{
+    return InterlockedIncrement( &CONTAINING_RECORD( iface, struct list_handler, failed_iface )->ref );
+}
+
+static ULONG WINAPI list_failed_Release( ITypedEventHandler_MediaPlaybackList_MediaPlaybackItemFailedEventArgs *iface )
+{
+    return InterlockedDecrement( &CONTAINING_RECORD( iface, struct list_handler, failed_iface )->ref );
+}
+
+static HRESULT WINAPI list_failed_Invoke( ITypedEventHandler_MediaPlaybackList_MediaPlaybackItemFailedEventArgs *iface, IMediaPlaybackList *sender,
+                                          IMediaPlaybackItemFailedEventArgs *args )
+{
+    MediaPlaybackItemErrorCode code = -1;
+    IMediaPlaybackItemError *error;
+    HRESULT hr, extended = S_OK;
+    IMediaPlaybackItem *item;
+    char text[8];
+
+    hr = IMediaPlaybackItemFailedEventArgs_get_Item( args, &item );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackItemFailedEventArgs_get_Error( args, &error );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackItemError_get_ErrorCode( error, &code );
+    ok( hr == S_OK && code == MediaPlaybackItemErrorCode_SourceNotSupportedError, "got hr %#lx, %d.\n", hr, code );
+    hr = IMediaPlaybackItemError_get_ExtendedError( error, &extended );
+    ok( hr == S_OK && extended == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ), "got hr %#lx, %#lx.\n", hr, extended );
+    IMediaPlaybackItemError_Release( error );
+    sprintf( text, "f%c ", item_name( item ) );
+    add_list_event( text );
+    IMediaPlaybackItem_Release( item );
+    return S_OK;
+}
+
+static const ITypedEventHandler_MediaPlaybackList_MediaPlaybackItemFailedEventArgsVtbl list_failed_vtbl =
+{
+    list_failed_QueryInterface, list_failed_AddRef, list_failed_Release, list_failed_Invoke,
+};
+
+static struct list_handler list_handler = {{&list_changed_vtbl}, {&list_failed_vtbl}, 1};
+
+/* items of files: '.' ours, 'x' a missing one; a list of all of them */
+static IMediaPlaybackList *create_list( const WCHAR *path, const char *files, IVector_MediaPlaybackItem **vector )
+{
+    IObservableVector_MediaPlaybackItem *observable;
+    IMediaPlaybackItemFactory *factory;
+    IMediaSourceStatics *sources;
+    IUriRuntimeClassFactory *uris;
+    EventRegistrationToken token;
+    IInspectable *inspectable;
+    WCHAR text[MAX_PATH + 16];
+    IMediaPlaybackList *list;
+    IUriRuntimeClass *uri;
+    IMediaSource2 *source;
+    HSTRING str;
+    HRESULT hr;
+    UINT i;
+
+    WindowsCreateString( L"Windows.Media.Playback.MediaPlaybackList", 40, &str );
+    hr = RoActivateInstance( str, &inspectable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsDeleteString( str );
+    hr = IInspectable_QueryInterface( inspectable, &IID_IMediaPlaybackList, (void **)&list );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IInspectable_Release( inspectable );
+    hr = IMediaPlaybackList_add_CurrentItemChanged( list, &list_handler.changed_iface, &token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackList_add_ItemFailed( list, &list_handler.failed_iface, &token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackList_get_Items( list, &observable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IObservableVector_MediaPlaybackItem_QueryInterface( observable, &IID_IVector_MediaPlaybackItem, (void **)vector );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IObservableVector_MediaPlaybackItem_Release( observable );
+
+    get_factory( L"Windows.Foundation.Uri", &IID_IUriRuntimeClassFactory, (void **)&uris );
+    get_factory( L"Windows.Media.Core.MediaSource", &IID_IMediaSourceStatics, (void **)&sources );
+    get_factory( L"Windows.Media.Playback.MediaPlaybackItem", &IID_IMediaPlaybackItemFactory, (void **)&factory );
+    for (i = 0; i < ARRAY_SIZE(list_items); i++)
+    {
+        list_items[i] = NULL;
+        if (i >= strlen( files )) continue;
+        swprintf( text, ARRAY_SIZE(text), L"file:///%s%s", path, files[i] == 'x' ? L".none" : L"" );
+        WindowsCreateString( text, wcslen( text ), &str );
+        hr = IUriRuntimeClassFactory_CreateUri( uris, str, &uri );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        WindowsDeleteString( str );
+        hr = IMediaSourceStatics_CreateFromUri( sources, uri, &source );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = IMediaPlaybackItemFactory_Create( factory, source, &list_items[i] );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        IMediaSource2_Release( source );
+        IUriRuntimeClass_Release( uri );
+        hr = IVector_MediaPlaybackItem_Append( *vector, list_items[i] );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+    }
+    IMediaPlaybackItemFactory_Release( factory );
+    IMediaSourceStatics_Release( sources );
+    IUriRuntimeClassFactory_Release( uris );
+    return list;
+}
+
+static void put_list( IMediaPlayer *player, IMediaPlaybackList *list )
+{
+    IMediaPlaybackSource *source = NULL;
+    IMediaPlayerSource2 *player_source;
+    HRESULT hr;
+
+    if (list) IMediaPlaybackList_QueryInterface( list, &IID_IMediaPlaybackSource, (void **)&source );
+    IMediaPlayer_QueryInterface( player, &IID_IMediaPlayerSource2, (void **)&player_source );
+    hr = IMediaPlayerSource2_put_Source( player_source, source );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IMediaPlayerSource2_Release( player_source );
+    if (source) IMediaPlaybackSource_Release( source );
+}
+
+static void release_list( IMediaPlaybackList *list, IVector_MediaPlaybackItem *vector )
+{
+    UINT i;
+
+    IVector_MediaPlaybackItem_Release( vector );
+    IMediaPlaybackList_Release( list );
+    for (i = 0; i < ARRAY_SIZE(list_items); i++) if (list_items[i]) IMediaPlaybackItem_Release( list_items[i] );
+    memset( list_items, 0, sizeof(list_items) );
+}
+
+#define check_current( list, index ) check_current_( __LINE__, list, index )
+static void check_current_( unsigned int line, IMediaPlaybackList *list, UINT32 expected )
+{
+    IMediaPlaybackItem *item = NULL;
+    UINT32 index = 77;
+    HRESULT hr;
+
+    hr = IMediaPlaybackList_get_CurrentItemIndex( list, &index );
+    ok_(__FILE__, line)( hr == S_OK && index == expected, "got hr %#lx, %u.\n", hr, index );
+    hr = IMediaPlaybackList_get_CurrentItem( list, &item );
+    ok_(__FILE__, line)( hr == S_OK && !item == (expected == ~0u), "got hr %#lx, %p.\n", hr, item );
+    if (item) IMediaPlaybackItem_Release( item );
+}
+
+static void test_playing_list( const WCHAR *path )
+{
+    IVector_MediaPlaybackItem *vector;
+    IMediaPlayer *player;
+    IMediaPlaybackItem *item;
+    IMediaPlaybackList *list;
+    MediaPlayerState state;
+    UINT32 i, index = 0;
+    HRESULT hr;
+    BOOL ret;
+
+    InitializeCriticalSection( &list_cs );
+
+    /* one after the other; items that cannot be opened are passed over */
+    player = create_player();
+    list = create_list( path, "x.x.", &vector );
+    put_list( player, list );
+    ret = wait_state( player, MediaPlayerState_Paused );
+    ok( ret, "it does not open.\n" );
+    check_current( list, 1 );
+    hr = IMediaPlayer_Play( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ret = wait_state( player, MediaPlayerState_Playing );
+    ok( ret, "it does not play.\n" );
+    ret = wait_state( player, MediaPlayerState_Paused );
+    ok( ret, "it does not end.\n" );
+    check_current( list, 3 );
+    /* native has looked at the third one before it needs it, so the order of the last two differs */
+    check_list_log( "f0 -1i f2 13e " );
+    /* the last one again */
+    hr = IMediaPlayer_Play( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ret = wait_state( player, MediaPlayerState_Playing );
+    ok( ret, "it does not play.\n" );
+    check_current( list, 3 );
+    put_list( player, NULL );
+    check_list_log( "3-a " );
+    check_current( list, ~0u );
+    hr = IMediaPlaybackList_MoveNext( list, &item );
+    ok( hr == MF_E_INVALIDREQUEST, "got hr %#lx.\n", hr );
+    release_list( list, vector );
+    IMediaPlayer_Release( player );
+
+    /* the program moves; at the ends it goes on at the other one */
+    player = create_player();
+    list = create_list( path, "...", &vector );
+    put_list( player, list );
+    check_list_log( "-0i " );
+    hr = IMediaPlaybackList_MovePrevious( list, &item );
+    ok( hr == S_OK && item == list_items[2], "got hr %#lx, %p.\n", hr, item );
+    IMediaPlaybackItem_Release( item );
+    check_list_log( "02a " );
+    ret = wait_state( player, MediaPlayerState_Paused );
+    ok( ret, "it plays.\n" );
+    hr = IMediaPlayer_Play( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ret = wait_state( player, MediaPlayerState_Playing );
+    ok( ret, "it does not play.\n" );
+    hr = IMediaPlaybackList_MoveNext( list, &item );
+    ok( hr == S_OK && item == list_items[0], "got hr %#lx, %p.\n", hr, item );
+    IMediaPlaybackItem_Release( item );
+    check_list_log( "20a " );
+    ret = wait_state( player, MediaPlayerState_Playing );
+    ok( ret, "it does not play.\n" );
+    hr = IMediaPlaybackList_MoveTo( list, 9, &item );
+    ok( hr == MF_E_INVALIDINDEX, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackList_MoveTo( list, 1, &item );
+    ok( hr == S_OK && item == list_items[1], "got hr %#lx, %p.\n", hr, item );
+    IMediaPlaybackItem_Release( item );
+    check_list_log( "01a " );
+    check_current( list, 1 );
+
+    /* its item is removed, then all */
+    hr = IVector_MediaPlaybackItem_RemoveAt( vector, 0 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_current( list, 0 );
+    hr = IVector_MediaPlaybackItem_RemoveAt( vector, 0 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_list_log( "12a " );
+    check_current( list, 0 );
+    hr = IVector_MediaPlaybackItem_Clear( vector );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_list_log( "2-a " );
+    ret = wait_state( player, MediaPlayerState_Paused );
+    ok( ret, "it plays.\n" );
+    /* it played, so it plays the next one that comes */
+    hr = IVector_MediaPlaybackItem_Append( vector, list_items[0] );
+    ok( hr == S_OK || broken(1) /* native: the source of it was used */, "got hr %#lx.\n", hr );
+    if (winetest_platform_is_wine)
+    {
+        check_list_log( "-0a " );
+        ret = wait_state( player, MediaPlayerState_Playing );
+        ok( ret, "it does not play.\n" );
+        hr = IVector_MediaPlaybackItem_Clear( vector );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        check_list_log( "0-a " );
+    }
+    ret = wait_state( player, MediaPlayerState_Paused );
+    ok( ret, "it plays.\n" );
+    put_list( player, NULL );
+    ret = wait_state( player, MediaPlayerState_Closed );
+    ok( ret, "it is not closed.\n" );
+    EnterCriticalSection( &list_cs );
+    list_log[0] = 0;
+    LeaveCriticalSection( &list_cs );
+    release_list( list, vector );
+    IMediaPlayer_Release( player );
+
+    /* no source any more while it goes from one item to the next, and after a move that is not done yet; two moves at once are one */
+    player = create_player();
+    list = create_list( path, "...", &vector );
+    put_list( player, list );
+    hr = IMediaPlayer_Play( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ret = wait_state( player, MediaPlayerState_Playing );
+    ok( ret, "it does not play.\n" );
+    hr = IMediaPlaybackList_MoveNext( list, &item );
+    ok( hr == S_OK && item == list_items[1], "got hr %#lx, %p.\n", hr, item );
+    IMediaPlaybackItem_Release( item );
+    hr = IMediaPlaybackList_MoveNext( list, &item );
+    ok( hr == S_OK && item == list_items[2], "got hr %#lx, %p.\n", hr, item );
+    IMediaPlaybackItem_Release( item );
+    for (i = 0; i < 300; i++)
+    {
+        IMediaPlaybackList_get_CurrentItemIndex( list, &index );
+        if (index == 2) break;
+        Sleep( 10 );
+    }
+    ok( index == 2, "got index %u.\n", index );
+    hr = IMediaPlaybackList_MoveNext( list, &item );
+    ok( hr == S_OK && item == list_items[0], "got hr %#lx, %p.\n", hr, item );
+    IMediaPlaybackItem_Release( item );
+    put_list( player, NULL );
+    ret = wait_state( player, MediaPlayerState_Closed );
+    ok( ret, "it is not closed.\n" );
+    Sleep( 200 );
+    hr = IMediaPlayer_get_CurrentState( player, &state );
+    ok( hr == S_OK && state == MediaPlayerState_Closed, "got hr %#lx, %d.\n", hr, state );
+    check_current( list, ~0u );
+    EnterCriticalSection( &list_cs );
+    list_log[0] = 0;
+    LeaveCriticalSection( &list_cs );
+    release_list( list, vector );
+    IMediaPlayer_Release( player );
+
+    /* over and over; then an item comes after the end */
+    player = create_player();
+    list = create_list( path, ".", &vector );
+    hr = IMediaPlaybackList_put_AutoRepeatEnabled( list, TRUE );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    put_list( player, list );
+    hr = IMediaPlayer_Play( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_list_log( "-0i 00e " );
+    hr = IMediaPlaybackList_put_AutoRepeatEnabled( list, FALSE );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ret = wait_state( player, MediaPlayerState_Paused );
+    ok( ret, "it does not end.\n" );
+    check_list_log( "" );
+    release_list( list, vector );
+    IMediaPlayer_Release( player );
+    Sleep( 100 );
+    ok( list_handler.ref == 1, "got ref %ld.\n", list_handler.ref );
+    DeleteCriticalSection( &list_cs );
+}
+
+/* a second of silence, muted */
+static void test_playing(void)
+{
+    static const TimeSpan second = {10000000}, half = {5000000};
+    struct { char riff[4]; DWORD size; char wave[8]; DWORD fmt_size; WORD tag, channels; DWORD rate, bytes; WORD align, bits; char data[4]; DWORD data_size; } wav =
+        { {'R','I','F','F'}, 36 + 176400, {'W','A','V','E','f','m','t',' '}, 16, 1, 2, 44100, 176400, 4, 16, {'d','a','t','a'}, 176400 };
+    WCHAR path[MAX_PATH], other[MAX_PATH];
+    IMediaPlayer *player = create_player(), *other_player;
+    MediaPlayerState state;
+    TimeSpan value;
+    HRESULT hr;
+    BOOL ret;
+    UINT i;
+
+    GetTempPathW( ARRAY_SIZE(path), path );
+    wcscpy( other, path );
+    wcscat( path, L"wine_player.wav" );
+    wcscat( other, L"wine_player_text.wav" );
+    write_file( path, &wav, sizeof(wav), wav.data_size );
+    hr = set_file_source( player, path );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (!wait_state( player, MediaPlayerState_Paused ))
+    {
+        skip( "a WAV file cannot be opened here.\n" );
+        goto done;
+    }
+    hr = IMediaPlayer_get_NaturalDuration( player, &value );
+    ok( hr == S_OK && value.Duration == second.Duration, "got hr %#lx, %s.\n", hr, wine_dbgstr_longlong( value.Duration ) );
+    hr = IMediaPlayer_get_Position( player, &value );
+    ok( hr == S_OK && !value.Duration, "got hr %#lx, %s.\n", hr, wine_dbgstr_longlong( value.Duration ) );
+
+    hr = IMediaPlayer_Play( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ret = wait_state( player, MediaPlayerState_Playing );
+    ok( ret, "it does not play.\n" );
+    Sleep( 200 );
+    hr = IMediaPlayer_get_Position( player, &value );
+    ok( hr == S_OK && value.Duration > 0 && value.Duration < second.Duration, "got hr %#lx, %s.\n", hr, wine_dbgstr_longlong( value.Duration ) );
+    ret = wait_state( player, MediaPlayerState_Paused );
+    ok( ret, "it does not end.\n" );
+    hr = IMediaPlayer_get_Position( player, &value );
+    ok( hr == S_OK && value.Duration == second.Duration, "got hr %#lx, %s.\n", hr, wine_dbgstr_longlong( value.Duration ) );
+
+    /* a new position does not start it */
+    hr = IMediaPlayer_put_Position( player, half );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    Sleep( 200 );
+    hr = IMediaPlayer_get_Position( player, &value );
+    ok( hr == S_OK && value.Duration == half.Duration, "got hr %#lx, %s.\n", hr, wine_dbgstr_longlong( value.Duration ) );
+    ret = wait_state( player, MediaPlayerState_Paused );
+    ok( ret, "it plays.\n" );
+
+    hr = IMediaPlayer_Play( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ret = wait_state( player, MediaPlayerState_Playing );
+    ok( ret, "it does not play.\n" );
+    hr = IMediaPlayer_Pause( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ret = wait_state( player, MediaPlayerState_Paused );
+    ok( ret, "it does not stop.\n" );
+
+    /* AutoPlay starts it without Play(), and Pause() stops it for good */
+    hr = IMediaPlayer_put_AutoPlay( player, TRUE );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = set_file_source( player, path );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ret = wait_state( player, MediaPlayerState_Playing );
+    ok( ret, "it does not play.\n" );
+    hr = IMediaPlayer_Pause( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ret = wait_state( player, MediaPlayerState_Paused );
+    ok( ret, "it does not stop.\n" );
+    Sleep( 200 );
+    hr = IMediaPlayer_get_CurrentState( player, &state );
+    ok( hr == S_OK && state == MediaPlayerState_Paused, "got hr %#lx, %d.\n", hr, state );
+
+    /* Pause() while it opens cancels that, and a Play() before it */
+    hr = set_file_source( player, path );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer_Play( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer_Pause( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ret = wait_state( player, MediaPlayerState_Paused );
+    ok( ret, "it does not open.\n" );
+    Sleep( 200 );
+    hr = IMediaPlayer_get_CurrentState( player, &state );
+    ok( hr == S_OK && state == MediaPlayerState_Paused, "got hr %#lx, %d.\n", hr, state );
+    hr = IMediaPlayer_get_Position( player, &value );
+    ok( hr == S_OK && !value.Duration, "got hr %#lx, %s.\n", hr, wine_dbgstr_longlong( value.Duration ) );
+    hr = IMediaPlayer_put_AutoPlay( player, FALSE );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+
+    /* a loop goes on after a second */
+    hr = IMediaPlayer_put_IsLoopingEnabled( player, TRUE );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer_Play( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    Sleep( 1400 );
+    hr = IMediaPlayer_get_CurrentState( player, &state );
+    ok( hr == S_OK && state == MediaPlayerState_Playing, "got hr %#lx, %d.\n", hr, state );
+    hr = IMediaPlayer_get_Position( player, &value );
+    ok( hr == S_OK && value.Duration > 0 && value.Duration < second.Duration, "got hr %#lx, %s.\n", hr, wine_dbgstr_longlong( value.Duration ) );
+    hr = IMediaPlayer_put_IsLoopingEnabled( player, FALSE );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+
+    /* players that go away at any moment, and one more that has to open after them */
+    for (i = 0; i < 40; i++)
+    {
+        IClosable *closable;
+
+        other_player = create_player();
+        set_file_source( other_player, path );
+        IMediaPlayer_Play( other_player );
+        Sleep( (i * 7) % 61 );
+        if (i & 1)
+        {
+            IMediaPlayer_QueryInterface( other_player, &IID_IClosable, (void **)&closable );
+            IClosable_Close( closable );
+            IClosable_Release( closable );
+        }
+        IMediaPlayer_Release( other_player );
+    }
+    other_player = create_player();
+    hr = set_file_source( other_player, path );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ret = wait_state( other_player, MediaPlayerState_Paused );
+    ok( ret, "it does not open.\n" );
+    IMediaPlayer_Release( other_player );
+
+    test_sources( path );
+    test_playing_list( path );
+
+    /* a file that is no media: closed again */
+    write_file( other, "This is no sound", 16, 100000 );
+    hr = set_file_source( player, other );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ret = wait_state( player, MediaPlayerState_Closed );
+    ok( ret, "it is open.\n" );
+    hr = IMediaPlayer_get_NaturalDuration( player, &value );
+    ok( hr == S_OK && !value.Duration, "got hr %#lx, %s.\n", hr, wine_dbgstr_longlong( value.Duration ) );
+
+done:
+    IMediaPlayer_Release( player );
+    Sleep( 100 );
+    DeleteFileW( path );
+    DeleteFileW( other );
+}
+
 START_TEST(mediaplayer)
 {
     HRESULT hr;
@@ -1566,6 +2360,7 @@ START_TEST(mediaplayer)
     test_MediaPlaybackList();
     test_MediaPlayer_settings();
     test_PlaybackSession();
+    test_playing();
 
     RoUninitialize();
 }
