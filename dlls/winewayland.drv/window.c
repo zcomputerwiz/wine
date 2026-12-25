@@ -153,6 +153,7 @@ void wayland_zones_reposition(void)
     RB_FOR_EACH_ENTRY(data, &win_data_rb, struct wayland_win_data, entry)
     {
         if (!data->wayland_surface || !data->wayland_surface->zone_item) continue;
+        data->wayland_surface->zone_following = FALSE;   /* the outputs changed: the same place has another number */
         wayland_zone_place(data->wayland_surface);
         wl_surface_commit(data->wayland_surface->wl_surface);
     }

@@ -360,6 +360,10 @@ struct wayland_surface
      * compositor reports back that is one of them is the echo of our own request and moves nothing */
     POINT zone_requests[8];
     unsigned int zone_request_count;
+    /* the compositor moved the window (a drag): the place in Win32 pixels it gave, and the one the window has until its
+     * thread has taken it. The window is where the compositor has it, so neither place is asked for (wayland_zone_place) */
+    BOOL zone_following, zone_follow_pending;
+    POINT zone_follow, zone_follow_from;
     /* the position the compositor reported last (the zone's own coordinates), echo or its own: a request for that
      * position, when it is also the newest request, would move nothing and is not sent */
     POINT zone_reported;
