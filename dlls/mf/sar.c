@@ -2400,8 +2400,9 @@ static void audio_renderer_render(struct audio_renderer *renderer, IMFAsyncResul
         release_pending_object(obj);
     }
 
-    /* it would be too late when the queue is empty */
-    if (!(renderer->flags & SAR_SAMPLE_REQUESTED) && renderer->queued_frames < audio_renderer_get_queue_size(renderer))
+    /* Not only when the queue is empty, which would be too late; but then in any case, whatever the count says. */
+    if (!(renderer->flags & SAR_SAMPLE_REQUESTED) && (list_empty(&renderer->queue)
+            || renderer->queued_frames < audio_renderer_get_queue_size(renderer)))
     {
         IMFMediaEventQueue_QueueEventParamVar(renderer->stream_event_queue, MEStreamSinkRequestSample, &GUID_NULL, S_OK, NULL);
         renderer->flags |= SAR_SAMPLE_REQUESTED;
