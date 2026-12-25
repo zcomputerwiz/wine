@@ -201,11 +201,14 @@ static BOOL process_is_elevated(void)
     return elevation.TokenIsElevated != 0;
 }
 
+#define SHELL_START_WAIT_MS 10000   /* a new process on a busy machine; as long as for the session's starter */
+#define SHELL_ASK_AGAIN_MS  2500    /* longer than a broker needs to end, and than the shell's pause between two starts */
+
 /* The user's shell starts the broker with its own environment, so that what the broker starts has a screen. *found: there is a
  * shell to ask; when it is there, its answer counts. */
 static BOOL start_broker_shell( BOOL *found )
 {
-    HRESULT hr = wex_shell_start_ask( WEX_SHELL_START_BROKER, NULL, NULL, 5000, NULL, found );
+    HRESULT hr = wex_shell_start_ask( WEX_SHELL_START_BROKER, NULL, NULL, SHELL_START_WAIT_MS, NULL, found );
 
     if (!*found) TRACE( "no shell to start the app-service broker: %#lx\n", hr );
     else if (FAILED(hr)) WARN( "the shell does not start the app-service broker: %#lx\n", hr );
@@ -971,7 +974,7 @@ static BOOL link_get( UINT32 *status )
     WCHAR name[256];
     HANDLE pipe, thread;
     DWORD start;
-    BOOL up, started = FALSE, shell;
+    BOOL up, started = FALSE, shell = FALSE, again = FALSE;
 
     EnterCriticalSection( &connect_cs );
     EnterCriticalSection( &as_cs );
@@ -1004,6 +1007,13 @@ static BOOL link_get( UINT32 *status )
                 if (!(started = start_broker())) goto failed;
             }
             /* the wait for the pipe counts from here, not from before the starter's own (up to 10 s) call */
+            start = GetTickCount();
+        }
+        else if (GetLastError() == ERROR_FILE_NOT_FOUND && shell && !again && GetTickCount() - start > SHELL_ASK_AGAIN_MS)
+        {
+            /* The last broker may just have been ending, without its pipe but still running for the shell. */
+            again = TRUE;
+            if (!start_broker_shell( &shell )) goto failed;
             start = GetTickCount();
         }
         if (GetTickCount() - start > LINK_START_WAIT_MS) goto failed;
