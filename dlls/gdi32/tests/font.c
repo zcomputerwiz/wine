@@ -8357,12 +8357,12 @@ static void test_invisible_chars(void)
     SIZE size, size_ab;
     INT dxs[3], fit;
     BITMAPINFO bmi = {{sizeof(bmi.bmiHeader), 32, 32, 1, 32, BI_RGB}};
-    DWORD *bits;
+    DWORD *bits, ink_ab[32 * 32];
     HBITMAP bmp;
     HFONT font, old_font;
     LOGFONTA lf;
     HDC hdc;
-    BOOL ret, rtl;
+    BOOL ret, ret2, rtl;
     int i, j;
 
     if (!is_truetype_font_installed("Tahoma"))
@@ -8415,6 +8415,18 @@ static void test_invisible_chars(void)
         for (j = 0; j < 32 * 32; j++)
             if ((bits[j] & 0xffffff) != 0xffffff) break;
         ok(j == 32 * 32, "ink at %d\n", j);
+
+        /* ETO_PDY without dx draws the same as the text without the character. */
+        memset(bits, 0xff, 32 * 32 * 4);
+        ret = ExtTextOutW(hdc, 4, 4, ETO_PDY, NULL, L"ab", 2, NULL);
+        GdiFlush();
+        memcpy(ink_ab, bits, sizeof(ink_ab));
+        memset(bits, 0xff, 32 * 32 * 4);
+        ret2 = ExtTextOutW(hdc, 4, 4, ETO_PDY, NULL, str, 3, NULL);
+        GdiFlush();
+        ok(ret2 == ret, "got %d, %d\n", ret, ret2);
+        if (ret && ret2)
+            todo_wine_if(rtl) ok(!memcmp(ink_ab, bits, sizeof(ink_ab)), "ETO_PDY ink differs\n");
 
         winetest_pop_context();
     }
