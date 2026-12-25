@@ -50,6 +50,7 @@ struct playback_engine
     BOOL closed, opened;
     BOOL audio_only;             /* the pictures could not be opened, the sound may be */
     UINT32 width, height;        /* of the pictures */
+    BOOL late;                   /* it was said that the end is overdue */
     BOOL seeking;                /* the media engine may still tell the position from before a seek */
     INT64 seek_target;
     ULONGLONG seek_time;
@@ -651,14 +652,28 @@ BOOL playback_engine_get_position( struct playback_engine *impl, INT64 *position
 {
     IMFMediaEngineEx *engine;
     double seconds;
+    INT64 duration;
     BOOL paused;
 
     if (!(engine = get_engine( impl ))) return FALSE;
     paused = IMFMediaEngineEx_IsPaused( engine );
     seconds = IMFMediaEngineEx_GetCurrentTime( engine );
+    duration = get_duration( engine );
     IMFMediaEngineEx_Release( engine );
     EnterCriticalSection( &impl->cs );
     *position = check_seek( impl, seconds > 0.0 ? (INT64)(seconds * 10000000.0 + 0.5) : 0, paused );
+    /* The clock runs on when the sound is over and pictures are still to come. */
+    if (duration && *position > duration)
+    {
+        if (!impl->late && *position > duration + 10000000)
+        {
+            WARN( "engine %p: no end 1 s after the duration, %I64d, %ux%u, pictures taken %I64u ms ago.\n", impl, duration, impl->width, impl->height,
+                  GetTickCount64() - impl->picture_time );
+            impl->late = TRUE;
+        }
+        *position = duration;
+    }
+    else impl->late = FALSE;
     LeaveCriticalSection( &impl->cs );
     return TRUE;
 }
