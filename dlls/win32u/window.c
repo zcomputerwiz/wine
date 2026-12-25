@@ -2248,6 +2248,7 @@ struct surface_region
     HRGN clip;
     BOOL has_clip;                   /* clip is to be set */
     BOOL clip_is_shape;              /* the clip is the shape (a window with a GDI-presented content, or no window region) */
+    SIZE size;                       /* of the window's visible part, 0: not known */
 };
 
 /***********************************************************************
@@ -2292,6 +2293,8 @@ static void get_surface_region( HWND hwnd, struct surface_region *sr )
         NtGdiOffsetRgn( region, -visible.left, -visible.top );
         if (sr->shape) NtGdiCombineRgn( region, region, sr->shape, RGN_AND );
         sr->clip = region;
+        sr->size.cx = visible.right - visible.left;
+        sr->size.cy = visible.bottom - visible.top;
     }
 
 done:
@@ -2307,6 +2310,7 @@ static void apply_surface_region( struct surface_region *sr )
     if (sr->surface)
     {
         window_surface_set_shape( sr->surface, sr->shape );
+        window_surface_set_content_size( sr->surface, sr->size.cx, sr->size.cy );
         if (sr->has_clip) window_surface_set_clip( sr->surface, sr->clip_is_shape ? sr->shape : sr->clip );
         window_surface_release( sr->surface );
     }

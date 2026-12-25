@@ -150,12 +150,15 @@ static void create_offscreen_window_surface( HWND hwnd, const RECT *surface_rect
 
 static void *window_surface_get_color( struct window_surface *surface, BITMAPINFO *info );
 
+static void scaled_surface_destroy( struct window_surface *window_surface );
+
 struct scaled_surface
 {
     struct window_surface  header;
     struct window_surface *target_surface;
     UINT                   dpi;
     struct ratio           scale;
+    SIZE                   size;            /* the window's part of the surface, 0 while it is not known */
 };
 
 static struct scaled_surface *get_scaled_surface( struct window_surface *window_surface )
@@ -166,9 +169,72 @@ static struct scaled_surface *get_scaled_surface( struct window_surface *window_
 static void scaled_surface_set_clip( struct window_surface *window_surface, const RECT *rects, UINT count )
 {
     struct scaled_surface *surface = get_scaled_surface( window_surface );
-    HRGN hrgn = map_dpi_region( window_surface->clip_region, surface->dpi * surface->scale.den, surface->scale.num );
+    HRGN hrgn, clip = window_surface->clip_region, extended = 0;
+
+    /* The driver's window is up to a pixel larger than the size scaled alone, depending on its place: what reaches the
+     * window's right or lower edge goes a pixel further, and the driver's window ends it */
+    if (clip && surface->size.cx && surface->size.cy)
+    {
+        int cx = surface->size.cx, cy = surface->size.cy;
+        HRGN strip = NtGdiCreateRectRgn( cx, 0, cx + 1, cy ), moved = NtGdiCreateRectRgn( 0, 0, 0, 0 );
+
+        extended = NtGdiCreateRectRgn( 0, 0, 0, 0 );
+        NtGdiCombineRgn( extended, clip, 0, RGN_COPY );
+        NtGdiCombineRgn( moved, clip, 0, RGN_COPY );
+        NtGdiOffsetRgn( moved, 1, 0 );
+        NtGdiCombineRgn( moved, moved, strip, RGN_AND );
+        NtGdiCombineRgn( extended, extended, moved, RGN_OR );
+        NtGdiSetRectRgn( strip, 0, cy, cx + 1, cy + 1 );
+        NtGdiCombineRgn( moved, extended, 0, RGN_COPY );
+        NtGdiOffsetRgn( moved, 0, 1 );
+        NtGdiCombineRgn( moved, moved, strip, RGN_AND );
+        NtGdiCombineRgn( extended, extended, moved, RGN_OR );
+        NtGdiDeleteObjectApp( strip );
+        NtGdiDeleteObjectApp( moved );
+        clip = extended;
+    }
+    hrgn = map_dpi_region( clip, surface->dpi * surface->scale.den, surface->scale.num );
     window_surface_set_clip( surface->target_surface, hrgn );
     if (hrgn) NtGdiDeleteObjectApp( hrgn );
+    if (extended) NtGdiDeleteObjectApp( extended );
+}
+
+/* The size of the window's part of its surface, for one that is scaled */
+void window_surface_set_content_size( struct window_surface *window_surface, int cx, int cy )
+{
+    struct scaled_surface *surface;
+
+    if (window_surface->funcs->destroy != scaled_surface_destroy) return;
+    surface = get_scaled_surface( window_surface );
+    window_surface_lock( window_surface );
+    if (surface->size.cx != cx || surface->size.cy != cy)
+    {
+        surface->size.cx = cx;
+        surface->size.cy = cy;
+        if (window_surface->clip_region) scaled_surface_set_clip( window_surface, NULL, 0 );
+    }
+    window_surface_unlock( window_surface );
+}
+
+/* The last pixels of an enlarged window are mixed with the ones after them, which are not the window's: they get the
+ * colours of its edge. Adds them to the pixels to draw. */
+static void extend_window_edge( const struct scaled_surface *surface, RECT *src, const BITMAPINFO *info, void *color_bits )
+{
+    int width = info->bmiHeader.biWidth, height = abs( info->bmiHeader.biHeight );
+    int x, y, cx = surface->size.cx, cy = surface->size.cy;
+    UINT *bits = color_bits;
+
+    if (cx <= 0 || cy <= 0 || info->bmiHeader.biBitCount != 32 || info->bmiHeader.biHeight >= 0) return;
+    if (src->right >= cx && cx < width)
+    {
+        for (y = max( src->top, 0 ); y < min( src->bottom, min( cy, height )); y++) bits[y * width + cx] = bits[y * width + cx - 1];
+        src->right = max( src->right, cx + 1 );
+    }
+    if (src->bottom >= cy && cy < height)
+    {
+        for (x = max( src->left, 0 ); x < min( src->right, min( cx + 1, width )); x++) bits[cy * width + x] = bits[(cy - 1) * width + x];
+        src->bottom = max( src->bottom, cy + 1 );
+    }
 }
 
 /* the four corners' values, a channel each, weighed by the place between them (0 to 256) */
@@ -245,6 +311,7 @@ static BOOL scaled_surface_flush( struct window_surface *window_surface, const R
         src.left = max( src.left, 0 );
         src.top = max( src.top, 0 );
     }
+    extend_window_edge( surface, &src, color_info, (void *)color_bits );   /* our own bitmap, and we hold its lock */
     src.left &= ~7;
     src.top &= ~7;
     src.right = (src.right + 7) & ~7;
@@ -363,7 +430,13 @@ void create_window_surface( HWND hwnd, BOOL create_layered, const RECT *surface_
     UINT dpi = get_dpi_for_window( hwnd );
     RECT monitor_rect;
 
-    monitor_rect = get_surface_rect( map_dpi_rect( *surface_rect, dpi * scale.den, scale.num ) );
+    monitor_rect = map_dpi_rect( *surface_rect, dpi * scale.den, scale.num );
+    if (dpi != scale.num || scale.den != 1)   /* the driver's window may be a pixel larger, see scaled_surface_set_clip */
+    {
+        monitor_rect.right++;
+        monitor_rect.bottom++;
+    }
+    monitor_rect = get_surface_rect( monitor_rect );
     if ((driver_surface = get_driver_window_surface( *window_surface, scale )))
     {
         /* reuse the underlying driver surface only if it also matches the target monitor rect */
