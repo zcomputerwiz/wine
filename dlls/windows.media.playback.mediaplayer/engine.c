@@ -48,6 +48,9 @@ struct playback_engine
     BOOL closed, opened;
     BOOL audio_only;             /* the pictures could not be opened, the sound may be */
     UINT32 width, height;        /* of the pictures */
+    BOOL seeking;                /* the media engine may still tell the position from before a seek */
+    INT64 seek_target;
+    ULONGLONG seek_time;
     SRWLOCK frame_lock;
     IWICBitmap *frame;           /* the media engine puts the picture there */
 };
@@ -561,15 +564,43 @@ void playback_engine_set_volume( struct playback_engine *impl, DOUBLE volume, BO
     IMFMediaEngineEx_Release( engine );
 }
 
+/* On Windows the new position is told at once. The media engine tells the old one until its clock has started anew, also with "seeked". */
+#define SEEK_MAX_MS 2000
+
 HRESULT playback_engine_set_position( struct playback_engine *impl, INT64 position )
 {
     IMFMediaEngineEx *engine;
+    INT64 duration;
     HRESULT hr;
 
     if (!(engine = get_engine( impl ))) return MF_E_SHUTDOWN;
-    hr = IMFMediaEngineEx_SetCurrentTime( engine, position / 10000000.0 );
+    if ((duration = get_duration( engine )) && position > duration) position = duration;
+    EnterCriticalSection( &impl->cs );
+    impl->seeking = TRUE;
+    impl->seek_target = position;
+    impl->seek_time = GetTickCount64();
+    LeaveCriticalSection( &impl->cs );
+    if (FAILED(hr = IMFMediaEngineEx_SetCurrentTime( engine, position / 10000000.0 )))
+    {
+        EnterCriticalSection( &impl->cs );
+        impl->seeking = FALSE;
+        LeaveCriticalSection( &impl->cs );
+    }
     IMFMediaEngineEx_Release( engine );
     return hr;
+}
+
+/* in the critical section: where the last seek went, as long as the media engine is not there */
+static INT64 check_seek( struct playback_engine *impl, INT64 position )
+{
+    static const INT64 tolerance = 2500000;
+    INT64 elapsed;
+
+    if (!impl->seeking) return position;
+    elapsed = (GetTickCount64() - impl->seek_time) * 10000;
+    if (elapsed < SEEK_MAX_MS * 10000 && (position < impl->seek_target || position > impl->seek_target + elapsed + tolerance)) return impl->seek_target;
+    impl->seeking = FALSE;
+    return position;
 }
 
 BOOL playback_engine_get_position( struct playback_engine *impl, INT64 *position )
@@ -580,7 +611,9 @@ BOOL playback_engine_get_position( struct playback_engine *impl, INT64 *position
     if (!(engine = get_engine( impl ))) return FALSE;
     seconds = IMFMediaEngineEx_GetCurrentTime( engine );
     IMFMediaEngineEx_Release( engine );
-    *position = seconds > 0.0 ? (INT64)(seconds * 10000000.0 + 0.5) : 0;
+    EnterCriticalSection( &impl->cs );
+    *position = check_seek( impl, seconds > 0.0 ? (INT64)(seconds * 10000000.0 + 0.5) : 0 );
+    LeaveCriticalSection( &impl->cs );
     return TRUE;
 }
 
