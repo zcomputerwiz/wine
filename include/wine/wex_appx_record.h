@@ -45,6 +45,9 @@
 #define WEX_RECORD_APPS_MAX          100    /* the manifest schema's limit of applications in a package */
 #define WEX_RECORD_SERVICES_MAX      256
 #define WEX_RECORD_FULLTRUST_MAX     256
+#define WEX_RECORD_FILE_TYPES_MAX    512    /* x-filetype lines of a package */
+#define WEX_RECORD_FILE_TYPE_NAME_MAX 100   /* the manifest schema's limit of an association's name */
+#define WEX_RECORD_EXTENSION_MAX     64     /* the manifest schema's limit of a file type, with its dot */
 #define WEX_RECORD_MAX_BYTES         (512 * 1024)   /* a record file, for every reader (the server included) */
 
 #define WEX_RECORD_MAGIC "WEXAPPX 1"
@@ -189,6 +192,53 @@ static inline int wex_record_valid_app_id( const struct wex_record_field *id )
     return 1;
 }
 
+/* the file types no application may take (as Windows refuses them for a package): opening one runs something, or
+ * changes the system */
+static inline int wex_record_forbidden_extension( const struct wex_record_field *ext )
+{
+    static const char * const forbidden[] =
+    {
+        ".accountpicture-ms", ".appx", ".appxbundle", ".application", ".appref-ms", ".bas", ".bat", ".cer", ".chm", ".cmd",
+        ".com", ".cpl", ".crt", ".dll", ".drv", ".exe", ".fon", ".gadget", ".hlp", ".hta", ".inf", ".ins", ".jse", ".lnk",
+        ".msi", ".msix", ".msixbundle", ".msp", ".ocx", ".pif", ".ps1", ".reg", ".scf", ".scr", ".shb", ".shs", ".sys",
+        ".url", ".vbe", ".vbs", ".wexappx", ".ws", ".wsc", ".wsf", ".wsh"
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(forbidden) / sizeof(forbidden[0]); i++)
+        if (wex_record_equal_ascii( ext->str, ext->len, forbidden[i], strlen( forbidden[i] ) )) return 1;
+    return 0;
+}
+
+/* a file type an application opens: one dot at the start, then printable characters that can stand in a file name; no
+ * other dot, no space, and not a type that is forbidden */
+static inline int wex_record_valid_extension( const struct wex_record_field *ext )
+{
+    size_t i;
+
+    if (ext->len < 2 || ext->len > WEX_RECORD_EXTENSION_MAX || ext->str[0] != '.') return 0;
+    for (i = 1; i < ext->len; i++)
+    {
+        WCHAR ch = ext->str[i];
+
+        if (ch <= 0x20 || ch > 0x7e || ch == '.' || ch == '\\' || ch == '/' || ch == ':' || ch == '"' || ch == '<' ||
+            ch == '>' || ch == '|' || ch == '?' || ch == '*' || ch == '%')
+            return 0;
+    }
+    return !wex_record_forbidden_extension( ext );
+}
+
+/* the name of a file type association: letters, digits and "-._+", as the manifest schema has it */
+static inline int wex_record_valid_file_type_name( const struct wex_record_field *name )
+{
+    size_t i;
+
+    if (!name->len || name->len > WEX_RECORD_FILE_TYPE_NAME_MAX) return 0;
+    for (i = 0; i < name->len; i++)
+        if (!wex_record_name_char( name->str[i] ) && name->str[i] != '_' && name->str[i] != '+') return 0;
+    return 1;
+}
+
 /* split the next line of a record into its tab separated fields; returns the number of fields, 0 at the
  * end and -1 on a malformed line */
 static inline int wex_record_next_line( const WCHAR **pos, const WCHAR *end, struct wex_record_field fields[4] )
@@ -286,6 +336,11 @@ static inline int wex_record_valid_line( const struct wex_record_field *fields, 
         return count >= 3 && wex_record_valid_app_id( &fields[1] ) && fields[2].len &&
                fields[2].len <= WEX_RECORD_SERVICE_NAME_MAX &&
                (count < 4 || (fields[3].len && fields[3].len <= WEX_RECORD_ENTRY_POINT_MAX));
+    /* a file type an application opens, "x-filetype", application, association, ".ext": information for the app-service
+     * broker and the shell. The kind is one of the reserved ones, so that an older reader passes over it. */
+    if (count > 0 && wex_record_is_keyword( &fields[0], "x-filetype" ))
+        return count == 4 && wex_record_valid_app_id( &fields[1] ) && wex_record_valid_file_type_name( &fields[2] ) &&
+               wex_record_valid_extension( &fields[3] );
     if (count > 0 && wex_record_is_reserved( &fields[0] )) return 1;
     if (count < 3 || !wex_record_valid_relative_path( &fields[2] )) return 0;
     /* a full-trust process of an application: information for FullTrustProcessLauncher */
@@ -308,13 +363,15 @@ struct wex_record_fulltrust
 /* the declarations of a record must agree with each other (its lines are already checked one by one): unique
  * application ids and service names (ignoring case, as Windows does), app service and full-trust lines only for
  * declared applications, one executable per application's full-trust lines, one default group and unique group
- * ids per application. The arrays are on the stack (about 20 KB). */
+ * ids per application, file types only for declared applications and each once per application. The arrays are on the
+ * stack (about 36 KB). */
 static inline int wex_record_valid_declarations( const WCHAR *text, size_t text_len )
 {
     struct wex_record_field apps[WEX_RECORD_APPS_MAX], services[WEX_RECORD_SERVICES_MAX],
                             service_apps[WEX_RECORD_SERVICES_MAX], fields[4];
     struct wex_record_fulltrust fulltrust[WEX_RECORD_FULLTRUST_MAX];
-    size_t app_count = 0, service_count = 0, fulltrust_count = 0, i, j;
+    struct wex_record_field types[WEX_RECORD_FILE_TYPES_MAX], type_apps[WEX_RECORD_FILE_TYPES_MAX];
+    size_t app_count = 0, service_count = 0, fulltrust_count = 0, type_count = 0, i, j;
     const WCHAR *pos = text, *end = text + text_len;
     int ret;
 
@@ -335,6 +392,14 @@ static inline int wex_record_valid_declarations( const WCHAR *text, size_t text_
             service_apps[service_count] = fields[1];
             services[service_count++] = fields[2];
         }
+        else if (wex_record_is_keyword( &fields[0], "x-filetype" ))
+        {
+            if (type_count == WEX_RECORD_FILE_TYPES_MAX) return 0;
+            for (i = 0; i < type_count; i++)
+                if (wex_record_equal_field( &types[i], &fields[3] ) && wex_record_equal_field( &type_apps[i], &fields[1] )) return 0;
+            type_apps[type_count] = fields[1];
+            types[type_count++] = fields[3];
+        }
         else if (wex_record_is_keyword( &fields[0], "fulltrust" ))
         {
             struct wex_record_fulltrust *decl;
@@ -354,6 +419,11 @@ static inline int wex_record_valid_declarations( const WCHAR *text, size_t text_
     for (i = 0; i < service_count; i++)
     {
         for (j = 0; j < app_count; j++) if (wex_record_equal_field( &service_apps[i], &apps[j] )) break;
+        if (j == app_count) return 0;
+    }
+    for (i = 0; i < type_count; i++)
+    {
+        for (j = 0; j < app_count; j++) if (wex_record_equal_field( &type_apps[i], &apps[j] )) break;
         if (j == app_count) return 0;
     }
     for (i = 0; i < fulltrust_count; i++)
