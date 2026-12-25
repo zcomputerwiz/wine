@@ -1915,6 +1915,10 @@ static void xpath_compile_unary_expr(struct xpath_parser_context *ctxt)
     int minus = 0;
 
     xpath_parse_skipspaces(ctxt);
+    if (ctxt->cur[0] == '-' && ctxt->cur[1] == '-' && ctxt->context &&
+        ctxt->context->properties && ctxt->context->properties->version == MSXML3)
+        return xpath_parser_context_set_error(ctxt, XPATH_EXPR_ERROR);
+
     while (xpath_parse_cmp(ctxt, L"-"))
     {
         minus = 1 - minus;

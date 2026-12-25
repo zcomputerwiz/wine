@@ -5488,6 +5488,53 @@ static void test_query_result_(const struct query_test *test, IXMLDOMNodeList *l
     }
 }
 
+static void test_xpath_double_minus(void)
+{
+    static const struct
+    {
+        const CLSID *clsid;
+        HRESULT expected;
+    }
+    cases[] =
+    {
+        { &CLSID_DOMDocument30, E_FAIL },
+        { &CLSID_DOMDocument60, S_OK },
+    };
+    IXMLDOMDocument2 *doc;
+    IXMLDOMNodeList *list;
+    unsigned int i;
+    HRESULT hr;
+    LONG length;
+
+    for (i = 0; i < ARRAY_SIZE(cases); ++i)
+    {
+        hr = CoCreateInstance(cases[i].clsid, NULL, CLSCTX_INPROC_SERVER,
+                              &IID_IXMLDOMDocument2, (void **)&doc);
+        if (hr == REGDB_E_CLASSNOTREG)
+        {
+            skip("DOM version for case %u not available.\n", i);
+            continue;
+        }
+        ok(hr == S_OK, "Failed to create DOM for case %u: %#lx.\n", i, hr);
+        if (FAILED(hr)) continue;
+        hr = IXMLDOMDocument2_setProperty(doc, _bstr_("SelectionLanguage"), _variantbstr_("XPath"));
+        ok(hr == S_OK, "Failed to select XPath: %#lx.\n", hr);
+        hr = IXMLDOMDocument2_loadXML(doc, _bstr_("<root/>"), NULL);
+        ok(hr == S_OK, "Failed to load XML: %#lx.\n", hr);
+        list = NULL;
+        hr = IXMLDOMDocument2_selectNodes(doc, _bstr_("/root[--1 = 1]"), &list);
+        ok(hr == cases[i].expected, "Case %u: got %#lx, expected %#lx.\n", i, hr, cases[i].expected);
+        if (list)
+        {
+            length = -1;
+            hr = IXMLDOMNodeList_get_length(list, &length);
+            ok(hr == S_OK && length == 1, "Case %u: got %#lx, length %ld.\n", i, hr, length);
+            IXMLDOMNodeList_Release(list);
+        }
+        IXMLDOMDocument2_Release(doc);
+    }
+}
+
 static void test_XPath(void)
 {
     static const char node_value_cmp[] =
@@ -5573,6 +5620,7 @@ static void test_XPath(void)
     LONG len;
     BSTR str;
 
+    test_xpath_double_minus();
     if (!is_clsid_supported(&CLSID_DOMDocument2, &IID_IXMLDOMDocument2)) return;
     doc = create_document(&IID_IXMLDOMDocument2);
 
