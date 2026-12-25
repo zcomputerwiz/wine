@@ -1290,7 +1290,8 @@ static WCHAR *get_product_code( MSIDATABASE *db )
 
 /* Is installing this package file going to be a per-machine install (what msi_set_context decides later, from the
  * package file alone, because a limited token cannot open the package for the install: opening copies it into the
- * machine's Installer directory)? Apply the command-line overrides before resolving the installation context. */
+ * machine's Installer directory)? The product is installed per machine already, or ALLUSERS is 1 or 2 on the command
+ * line or in the package. */
 BOOL msi_package_file_is_machine( const WCHAR *path, const WCHAR *props )
 {
     MSIDATABASE *db;
@@ -1299,7 +1300,7 @@ BOOL msi_package_file_is_machine( const WCHAR *path, const WCHAR *props )
     WCHAR *code, *value;
     UINT len;
     int allusers = 0;
-    BOOL machine, per_user;
+    BOOL machine;
 
     if (!path || !path[0] || path[0] == '#' || GetFileAttributesW( path ) == INVALID_FILE_ATTRIBUTES) return FALSE;
     if (MSI_OpenDatabaseW( path, MSIDBOPEN_READONLY, &db ) != ERROR_SUCCESS) return FALSE;
@@ -1310,14 +1311,8 @@ BOOL msi_package_file_is_machine( const WCHAR *path, const WCHAR *props )
     {
         if ((value = get_property( db, L"ALLUSERS" ))) allusers = wcstol( value, NULL, 10 );
         free( value );
-        if (props && (opt = msi_get_command_line_option( props, L"ALLUSERS", &len )))
-            allusers = len == 1 ? opt[0] - '0' : 0;
-        value = get_property( db, L"MSIINSTALLPERUSER" );
-        per_user = value && !wcscmp( value, L"1" );
-        free( value );
-        if (props && (opt = msi_get_command_line_option( props, L"MSIINSTALLPERUSER", &len )))
-            per_user = len == 1 && opt[0] == '1';
-        machine = allusers == 1 || (allusers == 2 && !per_user);
+        if (props && (opt = msi_get_command_line_option( props, L"ALLUSERS", &len )) && len == 1) allusers = opt[0] - '0';
+        machine = allusers == 1 || allusers == 2;
     }
     free( code );
     msiobj_release( &db->hdr );
