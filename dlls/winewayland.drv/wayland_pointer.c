@@ -237,6 +237,7 @@ static void pointer_handle_button(void *data, struct wl_pointer *wl_pointer,
                                   uint32_t state)
 {
     struct wayland_pointer *pointer = &process_wayland.pointer;
+    struct wayland_win_data *data_win;
     INPUT input = {0};
     HWND hwnd;
 
@@ -272,6 +273,22 @@ static void pointer_handle_button(void *data, struct wl_pointer *wl_pointer,
     pthread_mutex_unlock(&pointer->mutex);
 
     TRACE("hwnd=%p button=%#x state=%u\n", hwnd, button, state);
+
+    /* A window that stayed active while another desktop had the input is not activated by the click. The compositor
+     * gives it the keys again itself, except when the consent window had them without protection: ask for them. */
+    if (state == WL_POINTER_BUTTON_STATE_PRESSED && !wayland_keyboard_get_focused_hwnd() &&
+        (data_win = wayland_win_data_get(hwnd)))
+    {
+        struct wayland_surface *surface = data_win->wayland_surface;
+        if (surface && surface->wex_keys_elsewhere)
+        {
+            surface->wex_keys_elsewhere = FALSE;
+            surface->wex_activation_pending = TRUE;
+            wayland_wex_flush_activation(surface);
+            wl_display_flush(process_wayland.wl_display);
+        }
+        wayland_win_data_release(data_win);
+    }
 
     NtUserSendHardwareInput(hwnd, SEND_HWMSG_RAWINPUT, &input, 0);
 }

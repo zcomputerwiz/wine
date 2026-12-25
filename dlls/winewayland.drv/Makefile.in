@@ -24,6 +24,7 @@ SOURCES = \
 	vulkan.c \
 	wayland.c \
 	wayland_data_device.c \
+	wayland_exclusive.c \
 	wayland_keyboard.c \
 	wayland_layer.c \
 	wayland_output.c \

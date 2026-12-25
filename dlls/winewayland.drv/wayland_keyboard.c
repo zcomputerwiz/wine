@@ -818,6 +818,7 @@ static void keyboard_handle_enter(void *private, struct wl_keyboard *wl_keyboard
          * are in the same non-current thread. */
         if (surface->window.managed)
             NtUserPostMessage(hwnd, WM_WAYLAND_SET_FOREGROUND, 0, 0);
+        surface->wex_keys_elsewhere = FALSE;
     }
 
     wayland_win_data_release(data);

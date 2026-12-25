@@ -376,6 +376,7 @@ struct wayland_surface
     BOOL wex_association_pending;
     BOOL wex_minimized;
     BOOL wex_activation_pending;
+    BOOL wex_keys_elsewhere; /* the active window, but the keys went to another desktop */
     unsigned int wex_group, wex_focus, wex_focus_epoch;
     unsigned int wex_capture_epoch;
     unsigned int wex_group_serial;
@@ -405,6 +406,8 @@ struct wayland_surface
  */
 
 BOOL wayland_process_init(void);
+void wayland_secure_exclusive(void);
+BOOL wayland_desktop_has_input(void);
 void wayland_zones_init(void);
 BOOL wayland_get_shell_socket(char *name, unsigned int size);
 void wayland_zones_reposition(void);

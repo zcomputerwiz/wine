@@ -1077,7 +1077,14 @@ LRESULT WAYLAND_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
          * click can activate this window again. Reject old leave messages after
          * a new Wine activation or a focus change to another Wine window. */
         if (clear && !wayland_keyboard_get_focused_hwnd() && NtUserGetForegroundWindow() == hwnd)
-            NtUserSetActiveWindow(NULL);
+        {
+            if (wayland_desktop_has_input()) NtUserSetActiveWindow(NULL);
+            else if ((data = wayland_win_data_get(hwnd)))
+            {
+                if (data->wayland_surface) data->wayland_surface->wex_keys_elsewhere = TRUE;
+                wayland_win_data_release(data);
+            }
+        }
         return 0;
     case WM_WAYLAND_FOREIGN_FOREGROUND:
         clear = FALSE;
