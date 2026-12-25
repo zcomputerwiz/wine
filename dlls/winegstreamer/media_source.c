@@ -22,8 +22,13 @@
 
 #include "mfapi.h"
 #include "mferror.h"
+#include "propsys.h"
 
 #include "wine/list.h"
+
+#include "initguid.h"
+#include "propkey.h"
+#include "wine/mfprops.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(mfplat);
 
@@ -189,6 +194,7 @@ struct media_source
     IMFStreamDescriptor **descriptors;
     struct media_stream **streams;
     ULONG stream_count;
+    IPropertyStore *properties;  /* MF_PROPERTY_HANDLER_SERVICE, filled when the source is created */
 
     enum
     {
@@ -1196,6 +1202,11 @@ static HRESULT WINAPI media_source_get_service_GetService(IMFGetService *iface, 
             *obj = &source->IMFRateControl_iface;
         }
     }
+    else if (IsEqualGUID(service, &MF_PROPERTY_HANDLER_SERVICE))
+    {
+        if (source->properties)
+            return IPropertyStore_QueryInterface(source->properties, riid, obj);
+    }
     else
         FIXME("Unsupported service %s.\n", debugstr_guid(service));
 
@@ -1385,6 +1396,8 @@ static ULONG WINAPI media_source_Release(IMFMediaSource *iface)
         IMFMediaSource_Shutdown(iface);
         IMFMediaEventQueue_Release(source->event_queue);
         wg_parser_destroy(source->wg_parser);
+        if (source->properties)
+            IPropertyStore_Release(source->properties);
         source->cs.DebugInfo->Spare[0] = 0;
         DeleteCriticalSection(&source->cs);
         free(source);
@@ -1647,6 +1660,36 @@ static void media_source_init_descriptors(struct media_source *source)
     }
 }
 
+static void *media_source_get_file_tag(void *context, enum mf_file_tag tag, UINT32 *size)
+{
+    struct media_source *source = context;
+    void *data = NULL;
+    uint32_t length;
+    UINT i;
+
+    /* the first stream that has it */
+    for (i = 0; i < source->stream_count && !data; ++i)
+        data = wg_parser_stream_get_tag_data(source->streams[i]->wg_stream, WG_PARSER_TAG_TITLE + tag, &length);
+    if (data)
+        *size = length;
+    return data;
+}
+
+/* MF_PROPERTY_HANDLER_SERVICE; a source without it still plays */
+static void media_source_init_properties(struct media_source *source)
+{
+    HRESULT hr;
+    UINT i;
+
+    if (FAILED(hr = mf_file_properties_create(media_source_get_file_tag, source, source->duration, &source->properties)))
+    {
+        WARN("Failed to create the properties, hr %#lx.\n", hr);
+        return;
+    }
+    for (i = 0; i < source->stream_count; ++i)
+        mf_file_properties_add_stream(source->properties, source->descriptors[i]);
+}
+
 static HRESULT media_source_create(struct object_context *context, IMFMediaSource **out)
 {
     unsigned int stream_count = UINT_MAX;
@@ -1724,6 +1767,7 @@ static HRESULT media_source_create(struct object_context *context, IMFMediaSourc
     }
 
     media_source_init_descriptors(object);
+    media_source_init_properties(object);
     object->state = SOURCE_STOPPED;
 
     *out = &object->IMFMediaSource_iface;

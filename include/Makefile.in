@@ -1179,6 +1179,7 @@ SOURCES = \
 	wine/list.h \
 	wine/lsass.idl \
 	wine/mfinternal.idl \
+	wine/mfprops.h \
 	wine/mmsystem16.h \
 	wine/mscvpdb.h \
 	wine/mssign.h \

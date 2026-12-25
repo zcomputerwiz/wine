@@ -144,6 +144,16 @@ struct demuxer_stream_name_params
     char buffer[256];
 };
 
+/* a tag of the file, by the name FFmpeg has for it, "bitrate" (of the first sound stream) or "picture" (the bytes of the
+ * attached picture); size: of the buffer, then of the tag */
+struct demuxer_file_tag_params
+{
+    struct winedmo_demuxer demuxer;
+    char name[32];
+    UINT64 data;  /* pointer to user memory */
+    UINT32 size;
+};
+
 struct demuxer_stream_type_params
 {
     struct winedmo_demuxer demuxer;
@@ -164,6 +174,7 @@ enum unix_funcs
     unix_demuxer_stream_lang,
     unix_demuxer_stream_name,
     unix_demuxer_stream_type,
+    unix_demuxer_file_tag,
 
     unix_funcs_count,
 };

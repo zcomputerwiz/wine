@@ -18,10 +18,15 @@
 
 #include "ntstatus.h"
 #include "mfsrcsnk_private.h"
+#include "propsys.h"
 
 #include "wine/list.h"
 #include "wine/debug.h"
 #include "wine/winedmo.h"
+
+#include "initguid.h"
+#include "propkey.h"
+#include "wine/mfprops.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(mfplat);
 
@@ -279,6 +284,7 @@ struct media_source
 
     UINT *stream_map;
     struct media_stream **streams;
+    IPropertyStore *properties;  /* MF_PROPERTY_HANDLER_SERVICE, filled when the source is created */
 
     enum
     {
@@ -1046,6 +1052,9 @@ static HRESULT WINAPI media_source_IMFGetService_GetService(IMFGetService *iface
         }
     }
 
+    if (IsEqualGUID(service, &MF_PROPERTY_HANDLER_SERVICE) && source->properties)
+        return IPropertyStore_QueryInterface(source->properties, riid, obj);
+
     FIXME("Unsupported service %s / riid %s\n", debugstr_guid(service), debugstr_guid(riid));
     *obj = NULL;
     return E_NOINTERFACE;
@@ -1259,6 +1268,8 @@ static ULONG WINAPI media_source_Release(IMFMediaSource *iface)
         free(source->streams);
 
         IMFMediaEventQueue_Release(source->queue);
+        if (source->properties)
+            IPropertyStore_Release(source->properties);
         free(source->url);
 
         source->cs.DebugInfo->Spare[0] = 0;
@@ -1634,6 +1645,48 @@ static HRESULT normalize_mp4_language_code(struct media_source *source, WCHAR *b
     return S_OK;
 }
 
+static void *media_source_get_file_tag(void *context, enum mf_file_tag tag, UINT32 *size)
+{
+    static const char *const names[] =
+    {
+        [MF_FILE_TAG_TITLE] = "title",
+        [MF_FILE_TAG_ARTIST] = "artist",
+        [MF_FILE_TAG_ALBUM] = "album",
+        [MF_FILE_TAG_ALBUM_ARTIST] = "album_artist",
+        [MF_FILE_TAG_GENRE] = "genre",
+        [MF_FILE_TAG_COMPOSER] = "composer",
+        [MF_FILE_TAG_TRACK] = "track",
+        [MF_FILE_TAG_YEAR] = "date",
+        [MF_FILE_TAG_BITRATE] = "bitrate",
+        [MF_FILE_TAG_PICTURE] = "picture",
+    };
+    struct media_source *source = context;
+    void *data, *copy;
+
+    if (!(data = winedmo_demuxer_file_tag(source->winedmo_demuxer, names[tag], size)))
+        return NULL;
+    if ((copy = malloc(*size)))
+        memcpy(copy, data, *size);
+    winedmo_free(data);
+    return copy;
+}
+
+/* MF_PROPERTY_HANDLER_SERVICE; a source without it still plays */
+static void media_source_init_properties(struct media_source *source)
+{
+    HRESULT hr;
+    UINT i;
+
+    if (FAILED(hr = mf_file_properties_create(media_source_get_file_tag, source,
+            source->duration > 0 ? source->duration : 0, &source->properties)))
+    {
+        WARN("Failed to create the properties, hr %#lx\n", hr);
+        return;
+    }
+    for (i = 0; i < source->stream_count; i++)
+        mf_file_properties_add_stream(source->properties, source->streams[i]->descriptor);
+}
+
 static void media_source_init_descriptors(struct media_source *source)
 {
     UINT i, last_audio = -1, last_video = -1, first_audio = -1, first_video = -1;
@@ -1803,6 +1856,7 @@ static HRESULT media_source_async_create(struct media_source *source, IMFAsyncRe
     }
 
     media_source_init_descriptors(source);
+    media_source_init_properties(source);
 
 done:
     IMFAsyncResult_SetStatus(result, hr);
