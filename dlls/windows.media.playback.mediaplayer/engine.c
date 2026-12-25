@@ -28,9 +28,6 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(mediaplayer);
 
-/* the service through which Windows.Media.Core.MediaSource gives its media source */
-static const GUID media_source_service = {0xf09992f7, 0x9fba, 0x4c4a, {0xa3, 0x7f, 0x8c, 0x47, 0xb4, 0xe1, 0xdf, 0xe7}};
-
 /* One source, from its opening to its end: another source gets another one. The media engine calls us with its lock held,
  * so nobody may call it with a lock that is taken in the calls. */
 struct playback_engine
@@ -318,19 +315,19 @@ static HRESULT resolve_object( IUnknown *object, IMFMediaSource **source, IMFByt
 
     if (SUCCEEDED(IUnknown_QueryInterface( object, &IID_IMediaPlaybackItem, (void **)&item )))
     {
-        IInspectable *inner = NULL;
+        IMediaSource2 *inner = NULL;
 
-        hr = IMediaPlaybackItem_get_Source( item, (void *)&inner );
+        hr = IMediaPlaybackItem_get_Source( item, &inner );
         IMediaPlaybackItem_Release( item );
         if (FAILED(hr)) return hr;
         if (!inner) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
         hr = resolve_object( (IUnknown *)inner, source, stream, url );
-        IInspectable_Release( inner );
+        IMediaSource2_Release( inner );
         return hr;
     }
     if (SUCCEEDED(IUnknown_QueryInterface( object, &IID_IMFGetService, (void **)&services )))
     {
-        hr = IMFGetService_GetService( services, &media_source_service, &IID_IMFMediaSource, (void **)source );
+        hr = IMFGetService_GetService( services, &MF_MEDIASOURCE_SERVICE, &IID_IMFMediaSource, (void **)source );
         IMFGetService_Release( services );
         return hr;
     }
@@ -409,7 +406,8 @@ static void CALLBACK open_engine( TP_CALLBACK_INSTANCE *instance, void *context 
 
         if (engine && !closed)
         {
-            if (source) url = SysAllocString( L"media-source:" );
+            /* the media engine wants a name in any case */
+            if (source || stream) url = SysAllocString( L"media-source:" );
             if (stream) hr = IMFMediaEngineEx_SetSourceFromByteStream( engine, stream, url );
             else hr = IMFMediaEngineEx_SetSource( engine, url );
         }
