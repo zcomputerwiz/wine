@@ -33,7 +33,7 @@ import "windows.storage.idl";
 
 /* The interface identifiers and the order of the methods are those of the public Windows SDK. The thumbnail
  * methods give an IAsyncOperation<StorageItemThumbnail> through an IInspectable pointer here (this file does not
- * import the file properties); Properties is not implemented. */
+ * import the file properties), and so does Properties (fileprops.c). */
 namespace Windows.Storage {
     interface IStorageFolder2;
     interface IStorageItemProperties;

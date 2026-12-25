@@ -864,6 +864,66 @@ DEFINE_IASYNCOPERATION( IAsyncOperation_StorageItemThumbnail, IAsyncOperationCom
         "Windows.Storage.FileProperties.StorageItemThumbnail", async_thumbnail, IRandomAccessStreamWithContentType *,
         VT_UNKNOWN, punkVal, async_operation_thumbnail_create )
 
+struct async_music_properties
+{
+    IAsyncOperation_MusicProperties IAsyncOperation_MusicProperties_iface;
+    IAsyncInfoImpl *IAsyncInfoImpl_inner;
+    LONG ref;
+};
+
+DEFINE_IASYNCOPERATION( IAsyncOperation_MusicProperties,
+        IAsyncOperationCompletedHandler_MusicProperties,
+        "Windows.Storage.FileProperties.MusicProperties", async_music_properties, IMusicProperties *,
+        VT_UNKNOWN, punkVal, async_operation_music_properties_create )
+
+struct async_video_properties
+{
+    IAsyncOperation_VideoProperties IAsyncOperation_VideoProperties_iface;
+    IAsyncInfoImpl *IAsyncInfoImpl_inner;
+    LONG ref;
+};
+
+DEFINE_IASYNCOPERATION( IAsyncOperation_VideoProperties,
+        IAsyncOperationCompletedHandler_VideoProperties,
+        "Windows.Storage.FileProperties.VideoProperties", async_video_properties, IVideoProperties *,
+        VT_UNKNOWN, punkVal, async_operation_video_properties_create )
+
+struct async_image_properties
+{
+    IAsyncOperation_ImageProperties IAsyncOperation_ImageProperties_iface;
+    IAsyncInfoImpl *IAsyncInfoImpl_inner;
+    LONG ref;
+};
+
+DEFINE_IASYNCOPERATION( IAsyncOperation_ImageProperties,
+        IAsyncOperationCompletedHandler_ImageProperties,
+        "Windows.Storage.FileProperties.ImageProperties", async_image_properties, IImageProperties *,
+        VT_UNKNOWN, punkVal, async_operation_image_properties_create )
+
+struct async_document_properties
+{
+    IAsyncOperation_DocumentProperties IAsyncOperation_DocumentProperties_iface;
+    IAsyncInfoImpl *IAsyncInfoImpl_inner;
+    LONG ref;
+};
+
+DEFINE_IASYNCOPERATION( IAsyncOperation_DocumentProperties,
+        IAsyncOperationCompletedHandler_DocumentProperties,
+        "Windows.Storage.FileProperties.DocumentProperties", async_document_properties, IDocumentProperties *,
+        VT_UNKNOWN, punkVal, async_operation_document_properties_create )
+
+struct async_property_map
+{
+    IAsyncOperation_IMap_HSTRING_IInspectable IAsyncOperation_IMap_HSTRING_IInspectable_iface;
+    IAsyncInfoImpl *IAsyncInfoImpl_inner;
+    LONG ref;
+};
+
+DEFINE_IASYNCOPERATION( IAsyncOperation_IMap_HSTRING_IInspectable,
+        IAsyncOperationCompletedHandler_IMap_HSTRING_IInspectable,
+        "Windows.Foundation.Collections.IMap`2<String, Object>", async_property_map, IMap_HSTRING_IInspectable *,
+        VT_UNKNOWN, punkVal, async_operation_property_map_create )
+
 struct async_input_stream
 {
     IAsyncOperation_IInputStream IAsyncOperation_IInputStream_iface;
