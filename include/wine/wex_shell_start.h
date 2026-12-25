@@ -23,12 +23,14 @@
 #ifndef __WINE_WEX_SHELL_START_H
 #define __WINE_WEX_SHELL_START_H
 
-/* The user's Explorer is an ordinary program with the user's prefix, the session's display and its bus. Two things have to
+/* The user's Explorer is an ordinary program with the user's prefix, the session's display and its bus. These have to
  * be started from there and not by the program that wants them:
  *   - the app-service broker, so that what it starts has a screen; for every program of the user and session, containers too;
- *   - a packaged application that an ELEVATED program activates: it is an ordinary program, as on Windows.
+ *   - a packaged application that an ELEVATED program activates: it is an ordinary program, as on Windows;
+ *   - the token broker (tokenbroker.exe), which never runs elevated, for the user's programs outside containers, elevated or not.
  * The shell has this pipe only when it is ordinary and not elevated itself. One request and one answer per connection. The
- * server is wexshell's startpipe.c; the clients are twinapi.appcore and windows.applicationmodel. */
+ * server is wexshell's startpipe.c; the clients are twinapi.appcore, windows.applicationmodel and
+ * windows.security.authentication.web.core. */
 
 #include <stdarg.h>
 #include "windef.h"
@@ -54,6 +56,7 @@ enum wex_shell_start_kind
 {
     WEX_SHELL_START_BROKER = 1,     /* no body. S_OK: started, or one was started a moment ago or runs */
     WEX_SHELL_START_APPLICATION,    /* the application user model id, then the arguments (UTF-16, no terminators) */
+    WEX_SHELL_START_TOKEN_BROKER,   /* no body. The answer is WEX_SHELL_START_BROKER's */
 };
 
 struct wex_shell_start_request

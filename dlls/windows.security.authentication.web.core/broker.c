@@ -22,11 +22,14 @@
  * (WineExplorer docs/WAM_BROKER_PLAN.md, pattern 8). When the broker cannot be reached, or its answer is not valid,
  * the request is answered as without it, so programs with a browser sign-in of their own go on as before. */
 
+#include <stdio.h>
+
 #include "private.h"
 #include "winreg.h"
 #include "sddl.h"
 #include "wine/tokenbroker.h"
 #include "wine/wex_pipe.h"
+#include "wine/wex_shell_start.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(webcore);
@@ -34,6 +37,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(webcore);
 BOOL CDECL __wine_elevation_enforced(void);  /* ntdll */
 
 #define BROKER_START_WAIT_MS 5000
+#define SHELL_ANSWER_WAIT_MS 10000  /* the shell's answer to a start */
+#define SHELL_ASK_AGAIN_MS   2500   /* no pipe this long after the shell's S_OK: the last broker was just ending */
 /* how long an answer is waited for: a silent request may refresh a token over the network; an interactive one lasts
  * as long as the sign-in window, which the broker closes after ten minutes */
 #define BROKER_SILENT_TIMEOUT_MS      (60 * 1000)
@@ -120,8 +125,19 @@ static BOOL server_is_own_broker( HANDLE pipe, const SID *own )
     return ret;
 }
 
-/* The broker does not run elevated: where elevation is enforced, one that an elevated program starts ends at once, and
- * waiting for its pipe would only delay the answer. */
+/* The user's shell starts the broker, with its own token and environment, also for an elevated program: FALSE when there
+ * is no shell to ask (*found FALSE), or when it does not start one. */
+static BOOL start_broker_shell( BOOL *found )
+{
+    HRESULT hr = wex_shell_start_ask( WEX_SHELL_START_TOKEN_BROKER, NULL, NULL, SHELL_ANSWER_WAIT_MS, NULL, found );
+
+    if (!*found) TRACE( "no shell to start the token broker: %#lx\n", hr );
+    else if (FAILED(hr)) WARN( "the shell does not start the token broker: %#lx\n", hr );
+    return *found && SUCCEEDED(hr);
+}
+
+/* Without a shell the program starts it itself. The broker does not run elevated: where elevation is enforced, one that an
+ * elevated program starts ends at once, and waiting for its pipe would only delay the answer. */
 static BOOL may_start_broker( void )
 {
     TOKEN_ELEVATION elevation = { 1 };
@@ -165,7 +181,7 @@ static HANDLE connect_broker( const SID *own )
 {
     WCHAR name[256], *sid_string;
     DWORD start, elapsed;
-    BOOL started = FALSE;
+    BOOL started = FALSE, shell = FALSE, again = FALSE;
     HANDLE pipe;
 
     if (!ConvertSidToStringSidW( (SID *)own, &sid_string )) return INVALID_HANDLE_VALUE;
@@ -182,8 +198,16 @@ static HANDLE connect_broker( const SID *own )
         if (!started)
         {
             /* no broker to wait for: the call is answered as without one at once */
-            if (!start_broker()) return INVALID_HANDLE_VALUE;
+            if (!start_broker_shell( &shell ) && (shell || !start_broker())) return INVALID_HANDLE_VALUE;
             started = TRUE;
+            start = GetTickCount();  /* the shell's answer took its own time */
+        }
+        else if (shell && !again && elapsed > SHELL_ASK_AGAIN_MS)
+        {
+            /* the last broker may just have been ending, without its pipe but still running for the shell */
+            again = TRUE;
+            if (!start_broker_shell( &shell )) return INVALID_HANDLE_VALUE;
+            start = GetTickCount();
         }
         else Sleep( 50 );
     }
