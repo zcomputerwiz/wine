@@ -8218,7 +8218,8 @@ static void test_font_smoothing(void)
         enum expect_mode default_expect;
     } modes[] =
     {
-        { FALSE, FE_FONTSMOOTHINGSTANDARD,  "off",      EXPECT_MONO },
+        { FALSE, FE_FONTSMOOTHINGSTANDARD,  "off/type1", EXPECT_MONO },
+        { FALSE, FE_FONTSMOOTHINGCLEARTYPE, "off/type2", EXPECT_MONO },
         { TRUE,  FE_FONTSMOOTHINGSTANDARD,  "on/type1", EXPECT_GRAY },
         { TRUE,  FE_FONTSMOOTHINGCLEARTYPE, "on/type2", EXPECT_COLOR },
     };
