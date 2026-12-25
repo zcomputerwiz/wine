@@ -697,8 +697,9 @@ HRESULT WINAPI BaseControlWindowImpl_GetRestorePosition(IVideoWindow *iface, LON
     if (!GetWindowPlacement(window->hwnd, &p))
         return E_FAIL;
 
-    *left = p.rcNormalPosition.left + info.rcWork.left;
-    *top = p.rcNormalPosition.top + info.rcWork.top;
+    /* work area coordinates */
+    *left = p.rcNormalPosition.left + info.rcWork.left - info.rcMonitor.left;
+    *top = p.rcNormalPosition.top + info.rcWork.top - info.rcMonitor.top;
     *width = p.rcNormalPosition.right - p.rcNormalPosition.left;
     *height = p.rcNormalPosition.bottom - p.rcNormalPosition.top;
     return S_OK;

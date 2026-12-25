@@ -13591,6 +13591,85 @@ static void test_window_placement(void)
     DestroyWindow(hwnd);
 }
 
+struct placement_monitors
+{
+    MONITORINFO info[8];
+    unsigned int count;
+};
+
+static BOOL CALLBACK add_placement_monitor(HMONITOR monitor, HDC hdc, RECT *rect, LPARAM lparam)
+{
+    struct placement_monitors *monitors = (struct placement_monitors *)lparam;
+
+    monitors->info[monitors->count].cbSize = sizeof(monitors->info[0]);
+    GetMonitorInfoW(monitor, &monitors->info[monitors->count]);
+    return ++monitors->count < ARRAY_SIZE(monitors->info);
+}
+
+/* Work area coordinates begin at the monitor's place less what is taken from its left and top, on each monitor */
+static void test_window_placement_monitors(void)
+{
+    static const UINT shows[] = {SW_SHOWNORMAL, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED};
+    struct placement_monitors monitors = {.count = 0};
+    unsigned int i, j, tool;
+    BOOL ret;
+
+    EnumDisplayMonitors(0, NULL, add_placement_monitor, (LPARAM)&monitors);
+    if (monitors.count < 2) skip("only one monitor, work area coordinates are not tested on another one\n");
+
+    for (i = 0; i < monitors.count; i++)
+    for (tool = 0; tool < 2; tool++)
+    for (j = 0; j < ARRAY_SIZE(shows); j++)
+    {
+        const MONITORINFO *info = &monitors.info[i];
+        DWORD ex_style = tool ? WS_EX_TOOLWINDOW : 0;
+        WINDOWPLACEMENT wp = {sizeof(wp)};
+        RECT rect, expect, normal;
+        HWND hwnd, other;
+
+        winetest_push_context("monitor %u %s, tool %u, show %u", i, wine_dbgstr_rect(&info->rcMonitor), tool, shows[j]);
+
+        SetRect(&normal, info->rcMonitor.left + 200, info->rcMonitor.top + 150, info->rcMonitor.left + 500, info->rcMonitor.top + 350);
+        hwnd = CreateWindowExA(ex_style, "MainWindowClass", "wp", WS_OVERLAPPEDWINDOW, normal.left, normal.top,
+                               normal.right - normal.left, normal.bottom - normal.top, 0, 0, 0, 0);
+        ok(!!hwnd, "failed to create window, error %lu\n", GetLastError());
+        ShowWindow(hwnd, shows[j]);
+        flush_events(TRUE);
+        ret = GetWindowPlacement(hwnd, &wp);
+        ok(ret, "failed to get window placement, error %lu\n", GetLastError());
+        ok(wp.showCmd == shows[j], "got show cmd %u\n", wp.showCmd);
+        expect = normal;
+        if (!tool) OffsetRect(&expect, info->rcMonitor.left - info->rcWork.left, info->rcMonitor.top - info->rcWork.top);
+        ok(EqualRect(&wp.rcNormalPosition, &expect), "got normal pos %s, expected %s\n",
+           wine_dbgstr_rect(&wp.rcNormalPosition), wine_dbgstr_rect(&expect));
+        DestroyWindow(hwnd);
+
+        /* a window that is given it goes to the same monitor */
+        other = CreateWindowExA(ex_style, "MainWindowClass", "wp", WS_OVERLAPPEDWINDOW, monitors.info[0].rcMonitor.left + 50,
+                                monitors.info[0].rcMonitor.top + 50, 300, 200, 0, 0, 0, 0);
+        ok(!!other, "failed to create window, error %lu\n", GetLastError());
+        ret = SetWindowPlacement(other, &wp);
+        ok(ret, "failed to set window placement, error %lu\n", GetLastError());
+        flush_events(TRUE);
+        if (shows[j] == SW_SHOWMAXIMIZED)
+        {
+            MONITORINFO mi = {sizeof(mi)};
+            GetMonitorInfoW(MonitorFromWindow(other, MONITOR_DEFAULTTONEAREST), &mi);
+            ok(EqualRect(&mi.rcMonitor, &info->rcMonitor), "maximized on %s\n", wine_dbgstr_rect(&mi.rcMonitor));
+        }
+        if (shows[j] != SW_SHOWNORMAL)
+        {
+            ShowWindow(other, SW_RESTORE);
+            flush_events(TRUE);
+        }
+        GetWindowRect(other, &rect);
+        ok(EqualRect(&rect, &normal), "got window rect %s, expected %s\n", wine_dbgstr_rect(&rect), wine_dbgstr_rect(&normal));
+        DestroyWindow(other);
+
+        winetest_pop_context();
+    }
+}
+
 static void test_arrange_iconic_windows(void)
 {
     MINIMIZEDMETRICS mm = {sizeof(mm)}, oldmm = {sizeof(oldmm)};
@@ -16514,6 +16593,7 @@ START_TEST(win)
     test_destroy_quit();
     test_IsWindowEnabled();
     test_window_placement();
+    test_window_placement_monitors();
     test_arrange_iconic_windows();
     test_other_process_window(argv[0]);
     test_SC_SIZE();

@@ -3285,13 +3285,22 @@ static BOOL empty_point( POINT pt )
     return pt.x == -1 && pt.y == -1;
 }
 
+/* Work area coordinates are screen coordinates less what is taken from the monitor's left and top: the monitor's own
+ * place stays in them, also on another monitor than the primary one. */
+static POINT get_workarea_offset( const RECT *rect )
+{
+    MONITORINFO info = monitor_info_from_rect( *rect, get_thread_dpi() );
+    POINT offset = { info.rcWork.left - info.rcMonitor.left, info.rcWork.top - info.rcMonitor.top };
+    return offset;
+}
+
 /* When a window is a top-level window that doesn't have WS_EX_TOOLWINDOW, ptMinPosition,
  * ptMaxPosition, and rcNormalPosition are in work area coordinates. Otherwise, they are in screen
  * coordinates. So we need to convert the coordinates to screen coordinates. */
 static void placement_workarea_to_screen( HWND hwnd, WINDOWPLACEMENT *wp )
 {
     DWORD style, ex_style;
-    MONITORINFO mon_info;
+    POINT offset;
 
     if (hwnd == NtUserGetDesktopWindow())
         return;
@@ -3302,27 +3311,27 @@ static void placement_workarea_to_screen( HWND hwnd, WINDOWPLACEMENT *wp )
     if (style & WS_CHILD || ex_style & WS_EX_TOOLWINDOW)
         return;
 
-    mon_info = monitor_info_from_rect( wp->rcNormalPosition, get_thread_dpi() );
+    offset = get_workarea_offset( &wp->rcNormalPosition );
 
     if (!empty_point( wp->ptMinPosition ))
     {
-        wp->ptMinPosition.x += mon_info.rcWork.left;
-        wp->ptMinPosition.y += mon_info.rcWork.top;
+        wp->ptMinPosition.x += offset.x;
+        wp->ptMinPosition.y += offset.y;
     }
 
     if (!empty_point( wp->ptMaxPosition ))
     {
-        wp->ptMaxPosition.x += mon_info.rcWork.left;
-        wp->ptMaxPosition.y += mon_info.rcWork.top;
+        wp->ptMaxPosition.x += offset.x;
+        wp->ptMaxPosition.y += offset.y;
     }
 
-    OffsetRect( &wp->rcNormalPosition, mon_info.rcWork.left, mon_info.rcWork.top );
+    OffsetRect( &wp->rcNormalPosition, offset.x, offset.y );
 }
 
 static void placement_screen_to_workarea( HWND hwnd, WINDOWPLACEMENT *wp )
 {
     DWORD style, ex_style;
-    MONITORINFO mon_info;
+    POINT offset;
 
     if (hwnd == NtUserGetDesktopWindow())
         return;
@@ -3333,22 +3342,22 @@ static void placement_screen_to_workarea( HWND hwnd, WINDOWPLACEMENT *wp )
     if (style & WS_CHILD || ex_style & WS_EX_TOOLWINDOW)
         return;
 
-    mon_info = monitor_info_from_rect( wp->rcNormalPosition, get_thread_dpi() );
+    offset = get_workarea_offset( &wp->rcNormalPosition );
 
     if (!empty_point( wp->ptMinPosition ))
     {
-        wp->ptMinPosition.x -= mon_info.rcWork.left;
-        wp->ptMinPosition.y -= mon_info.rcWork.top;
+        wp->ptMinPosition.x -= offset.x;
+        wp->ptMinPosition.y -= offset.y;
     }
 
     /* ptMaxPosition is in screen coordinates when WS_MAXIMIZE is present */
     if (!(style & WS_MAXIMIZE) && !empty_point( wp->ptMaxPosition ))
     {
-        wp->ptMaxPosition.x -= mon_info.rcWork.left;
-        wp->ptMaxPosition.y -= mon_info.rcWork.top;
+        wp->ptMaxPosition.x -= offset.x;
+        wp->ptMaxPosition.y -= offset.y;
     }
 
-    OffsetRect( &wp->rcNormalPosition, -mon_info.rcWork.left, -mon_info.rcWork.top );
+    OffsetRect( &wp->rcNormalPosition, -offset.x, -offset.y );
 }
 
 /* What a minimized or maximized window restores to lives in its own WND, which no other process can read. It is
