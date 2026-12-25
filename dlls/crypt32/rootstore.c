@@ -669,9 +669,17 @@ static void sync_trusted_roots_from_known_locations( HKEY key, HCERTSTORE cached
                             KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY, &import_key );
     if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND)
     {
-        if (RegCreateKeyExW( HKEY_LOCAL_MACHINE, L"Software\\Wine\\HostImportedCertificates_tmp", 0, NULL, 0,
-                             KEY_ALL_ACCESS | KEY_WOW64_64KEY, NULL, &import_key, NULL ))
+        HKEY parent;
+
+        /* Renaming needs the right to create a new name in the parent, even
+         * when a temporary key left by an earlier import can be opened. */
+        if (RegCreateKeyExW( HKEY_LOCAL_MACHINE, L"Software\\Wine", 0, NULL, 0,
+                             KEY_CREATE_SUB_KEY | KEY_WOW64_64KEY, NULL, &parent, NULL ))
             return;
+        status = RegCreateKeyExW( parent, L"HostImportedCertificates_tmp", 0, NULL, 0,
+                                  KEY_READ | KEY_WRITE | DELETE | KEY_WOW64_64KEY, NULL, &import_key, NULL );
+        RegCloseKey( parent );
+        if (status) return;
 
         /* If the key is absent existing certificates were added by an older Wine version, mark all cached certificates
          * as imported (as it was previously assumed) so they can be deleted when are deleted on host. */
@@ -688,11 +696,11 @@ static void sync_trusted_roots_from_known_locations( HKEY key, HCERTSTORE cached
             RegCloseKey( import_key );
             return;
         }
-        else if (status)
-        {
-            WARN( "Cannot open machine root import list, error %#lx.\n", status );
-            return;
-        }
+    }
+    else if (status)
+    {
+        WARN( "Cannot open machine root import list, error %#lx.\n", status );
+        return;
     }
 
     CryptAcquireContextW( &prov, NULL, NULL, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT );
