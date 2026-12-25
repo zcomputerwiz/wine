@@ -2200,7 +2200,6 @@ static void test_playing_list( const WCHAR *path )
     DeleteCriticalSection( &list_cs );
 }
 
-/* a second of silence, muted */
 /* a file of 1 s */
 static void test_playing_rates( const WCHAR *path )
 {
@@ -2278,6 +2277,7 @@ static void test_playing_rates( const WCHAR *path )
     IMediaPlayer_Release( player );
 }
 
+/* a second of silence, muted */
 static void test_playing(void)
 {
     static const TimeSpan second = {10000000}, half = {5000000};

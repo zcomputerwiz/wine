@@ -154,6 +154,7 @@ struct media_engine
     unsigned int flags;
     double playback_rate;
     double default_playback_rate;
+    BOOL playback_rate_set;
     double volume;
     double duration;
     double next_seek;
@@ -939,10 +940,10 @@ static HRESULT media_engine_set_rate(struct media_engine *engine, BOOL thin, dou
     return hr;
 }
 
-/* the rate of the playback, or the default one as long as nobody has set another */
+/* the rate of the playback, or the default one as long as nobody has set it */
 static double media_engine_get_rate(const struct media_engine *engine)
 {
-    return engine->playback_rate != 1.0 ? engine->playback_rate : engine->default_playback_rate;
+    return engine->playback_rate_set ? engine->playback_rate : engine->default_playback_rate;
 }
 
 static HRESULT media_engine_set_current_time(struct media_engine *engine, double seektime);
@@ -2153,13 +2154,17 @@ static HRESULT WINAPI media_engine_SetPlaybackRate(IMFMediaEngineEx *iface, doub
     EnterCriticalSection(&engine->cs);
     if (engine->flags & FLAGS_ENGINE_SHUT_DOWN)
         hr = MF_E_SHUTDOWN;
-    else if (engine->playback_rate != rate)
+    else if (!engine->playback_rate_set || engine->playback_rate != rate)
     {
+        BOOL changed = engine->playback_rate != rate;
+
         engine->playback_rate = rate;
+        engine->playback_rate_set = TRUE;
         /* otherwise it is set when the source is ready or the first frame is there */
         if (engine->ready_state >= MF_MEDIA_ENGINE_READY_HAVE_METADATA && !(engine->flags & FLAGS_ENGINE_SCRUBBING))
             media_engine_set_rate(engine, FALSE, rate);
-        IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_RATECHANGE, 0, 0);
+        if (changed)
+            IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_RATECHANGE, 0, 0);
     }
     LeaveCriticalSection(&engine->cs);
 
