@@ -1496,7 +1496,7 @@ static const LONG no_getxattrat = 1;
 /* Kernels before 6.13 read the extended attributes of a directory's entry by its path only, and the way through
  * /proc/self/fd costs half of a listing again. A working directory of the thread's own needs no lock and no longer
  * path. Threads that are created by this one share it at first, but none uses it without its own unshare(). */
-static BOOL enter_query_dir( int fd, int *cwd )
+static BOOL enter_query_dir( int fd )
 {
 #ifdef SYS_unshare
     static LONG no_unshare;
@@ -1513,12 +1513,7 @@ static BOOL enter_query_dir( int fd, int *cwd )
         }
         data->private_cwd = TRUE;
     }
-    if ((*cwd = open( ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC )) == -1) return FALSE;
-    if (fchdir( fd ) == -1)
-    {
-        close( *cwd );
-        return FALSE;
-    }
+    if (fchdir( fd ) == -1) return FALSE;
     data->in_query_dir = TRUE;
     return TRUE;
 #else
@@ -1526,12 +1521,12 @@ static BOOL enter_query_dir( int fd, int *cwd )
 #endif
 }
 
-/* Don't stay in the directory: its file system could not be unmounted. */
-static void leave_query_dir( int cwd )
+/* Don't stay in the directory: its file system could not be unmounted. Don't go back to the one before either,
+ * a new thread's can be that of its creator's query. Nothing needs it once the process has started. */
+static void leave_query_dir(void)
 {
     get_thread_data()->in_query_dir = FALSE;
-    if (fchdir( cwd ) == -1) chdir( "/" );
-    close( cwd );
+    chdir( "/" );
 }
 
 static int dir_xattr_get( int fd, const char *path, const char *name, void *value, size_t size,
@@ -2861,9 +2856,10 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
     NTSTATUS status, path_status;
     WCHAR *mask_buffer = NULL;
     sigset_t sigset;
-    int cwd;
 #ifdef __linux__
     BOOL in_dir;
+#else
+    int cwd;
 #endif
 
     TRACE("(%p %p %p %p %p %p 0x%08x 0x%08x 0x%08x %s 0x%08x\n",
@@ -2910,7 +2906,7 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
         mutex_lock( &entry->mutex );
 #ifdef __linux__
         /* Preserve the search-permission check that fchdir used to make. */
-        if ((in_dir = enter_query_dir( fd, &cwd ))) path_status = STATUS_SUCCESS;
+        if ((in_dir = enter_query_dir( fd ))) path_status = STATUS_SUCCESS;
         else path_status = faccessat( fd, ".", X_OK, AT_EACCESS ) == -1 ? errno_to_status( errno ) : STATUS_SUCCESS;
 #else
         mutex_lock( &dir_mutex );
@@ -2920,7 +2916,7 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
         status = query_dir_data( handle, entry, fd, io, buffer, length, info_class,
                                  single_entry, mask, restart_scan, path_status, &mask_buffer );
 #ifdef __linux__
-        if (in_dir) leave_query_dir( cwd );
+        if (in_dir) leave_query_dir();
 #else
         if (!path_status && (cwd == -1 || fchdir( cwd ) == -1)) chdir( "/" );
         mutex_unlock( &dir_mutex );
