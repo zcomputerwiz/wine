@@ -50,11 +50,27 @@ static NTSTATUS WINAPI User32DrawNonClientButton( void *args, ULONG size )
     return STATUS_SUCCESS;
 }
 
+/* uxtheme draws the frames of high contrast, where no theme is active: then nobody has loaded it for a program that
+ * does not do so itself (load_uxtheme), and such a program may also have started before high contrast */
+static void load_high_contrast_frames(void)
+{
+    static BOOL tried;
+    HIGHCONTRASTW info = { sizeof(info) };
+
+    if (tried || user_api->pNonClientFrameDraw != USER_NonClientFrameDraw) return;
+    if (!NtUserSystemParametersInfo( SPI_GETHIGHCONTRAST, sizeof(info), &info, 0 ) || !(info.dwFlags & HCF_HIGHCONTRASTON)) return;
+    tried = TRUE;
+    LoadLibraryW( L"uxtheme.dll" );
+}
+
 static NTSTATUS WINAPI User32DrawNonClientFrame( void *args, ULONG size )
 {
     const struct draw_non_client_frame_params *params = args;
-    BOOL ret = user_api->pNonClientFrameDraw( params->hwnd, params->hdc, params->rect, params->style,
-                                              params->ex_style, params->flags );
+    BOOL ret;
+
+    load_high_contrast_frames();
+    ret = user_api->pNonClientFrameDraw( params->hwnd, params->hdc, params->rect, params->style,
+                                         params->ex_style, params->flags );
     return NtCallbackReturn( &ret, sizeof(ret), STATUS_SUCCESS );
 }
 
