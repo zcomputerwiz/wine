@@ -1037,11 +1037,21 @@ static HRESULT WINAPI media_engine_session_events_Invoke(IMFAsyncCallback *iface
             break;
         }
         case MESessionStarted:
-            /* the topology could not be set, which was told already */
-            if (SUCCEEDED(IMFMediaEvent_GetStatus(event, &status)) && FAILED(status))
-                break;
-
             EnterCriticalSection(&engine->cs);
+            if (SUCCEEDED(IMFMediaEvent_GetStatus(event, &status)) && FAILED(status))
+            {
+                /* It does not play: there is no topology, which was told already, or it cannot start at that position.
+                 * A seek is over in any case, or there would never be another one. */
+                WARN("Failed to start, hr %#lx.\n", status);
+                if (engine->flags & FLAGS_ENGINE_SEEKING)
+                {
+                    media_engine_set_flag(engine, FLAGS_ENGINE_SEEKING, FALSE);
+                    if (isfinite(engine->next_seek))
+                        media_engine_set_current_time(engine, engine->next_seek);
+                }
+                LeaveCriticalSection(&engine->cs);
+                break;
+            }
             if (engine->flags & FLAGS_ENGINE_SEEKING)
             {
                 media_engine_set_flag(engine, FLAGS_ENGINE_SEEKING | FLAGS_ENGINE_IS_ENDED, FALSE);
