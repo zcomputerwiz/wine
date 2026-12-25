@@ -875,9 +875,9 @@ static WCHAR *get_initial_environment( SIZE_T *pos, SIZE_T *size )
     char **e;
     WCHAR *env, *ptr, *end;
 
-    /* estimate needed size */
+    /* estimate needed size: each one may get the prefix WINE_HOST_, and it has a terminator */
     *size = 1;
-    for (e = environ; *e; e++) *size += strlen(*e) + 6;
+    for (e = environ; *e; e++) *size += strlen(*e) + 11;
 
     env = malloc( *size * sizeof(WCHAR) );
     ptr = env;
