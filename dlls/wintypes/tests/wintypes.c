@@ -1100,6 +1100,58 @@ static void test_IPropertyValueStatics(void)
         }
         for (i = 0; i < n2; ++i) WindowsDeleteString(got2[i]);
         CoTaskMemFree(got2);
+
+        /* IReferenceArray<String>, as .NET reads it; no other T */
+        {
+            static const GUID iid_strings = {0x0385688e, 0xe3c7, 0x5c5e, {0xa3, 0x89, 0x55, 0x24, 0xed, 0xe3, 0x49, 0xf1}};
+            static const GUID iid_uints = {0x97374b68, 0xeb87, 0x56cc, {0xb1, 0x8e, 0x27, 0xef, 0x0f, 0x9c, 0xfc, 0x0c}};
+            HRESULT (STDMETHODCALLTYPE *get_Value)(IInspectable *iface, UINT32 *value_size, void **value);
+            IInspectable *array, *other;
+            UINT32 number = 5, *numbers = NULL;
+            IUnknown *unknown, *unknown2;
+
+            hr = IPropertyValue_QueryInterface(value, &iid_uints, (void **)&other);
+            ok(hr == E_NOINTERFACE, "Got unexpected hr %#lx.\n", hr);
+            hr = IPropertyValue_QueryInterface(value, &iid_strings, (void **)&array);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            if (hr == S_OK)
+            {
+                IInspectable_QueryInterface(array, &IID_IUnknown, (void **)&unknown);
+                IPropertyValue_QueryInterface(value, &IID_IUnknown, (void **)&unknown2);
+                ok(unknown == unknown2, "Got another object.\n");
+                IUnknown_Release(unknown);
+                IUnknown_Release(unknown2);
+                get_Value = (*(void ***)array)[6];
+                n2 = 0;
+                got2 = NULL;
+                hr = get_Value(array, &n2, (void **)&got2);
+                ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+                ok(n2 == 2, "Got count %u.\n", n2);
+                if (n2 == 2)
+                {
+                    WindowsCompareStringOrdinal(got2[0], strings[0], &order);
+                    ok(!order, "Got %s.\n", debugstr_hstring(got2[0]));
+                }
+                for (i = 0; i < n2; ++i) WindowsDeleteString(got2[i]);
+                CoTaskMemFree(got2);
+                IInspectable_Release(array);
+            }
+
+            hr = IPropertyValueStatics_CreateUInt32Array(statics, 1, &number, &inspectable);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            hr = IInspectable_QueryInterface(inspectable, &iid_uints, (void **)&array);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            if (hr == S_OK)
+            {
+                get_Value = (*(void ***)array)[6];
+                hr = get_Value(array, &n2, (void **)&numbers);
+                ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+                ok(n2 == 1 && numbers && numbers[0] == 5, "Got count %u.\n", n2);
+                CoTaskMemFree(numbers);
+                IInspectable_Release(array);
+            }
+            IInspectable_Release(inspectable);
+        }
         IPropertyValue_Release(value);
         WindowsDeleteString(strings[0]);
         WindowsDeleteString(strings[1]);
