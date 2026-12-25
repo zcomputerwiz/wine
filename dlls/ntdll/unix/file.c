@@ -1487,13 +1487,62 @@ static NTSTATUS fd_set_file_info( int fd, UINT attr, BOOL force_set_xattr )
 #define SYS_getxattrat 464
 #endif
 
+#ifdef SYS_getxattrat
+static LONG no_getxattrat;
+#else
+static const LONG no_getxattrat = 1;
+#endif
+
+/* Kernels before 6.13 read the extended attributes of a directory's entry by its path only, and the way through
+ * /proc/self/fd costs half of a listing again. A working directory of the thread's own needs no lock and no longer
+ * path. Threads that are created by this one share it at first, but none uses it without its own unshare(). */
+static BOOL enter_query_dir( int fd, int *cwd )
+{
+#ifdef SYS_unshare
+    static LONG no_unshare;
+    struct thread_data *data = get_thread_data();
+
+    if (!__atomic_load_n( &no_getxattrat, __ATOMIC_RELAXED ) || __atomic_load_n( &no_unshare, __ATOMIC_RELAXED ))
+        return FALSE;
+    if (!data->private_cwd)
+    {
+        if (syscall( SYS_unshare, 0x200 /* CLONE_FS */ ) == -1)  /* refused in some containers */
+        {
+            __atomic_store_n( &no_unshare, 1, __ATOMIC_RELAXED );
+            return FALSE;
+        }
+        data->private_cwd = TRUE;
+    }
+    if ((*cwd = open( ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC )) == -1) return FALSE;
+    if (fchdir( fd ) == -1)
+    {
+        close( *cwd );
+        return FALSE;
+    }
+    data->in_query_dir = TRUE;
+    return TRUE;
+#else
+    return FALSE;
+#endif
+}
+
+/* Don't stay in the directory: its file system could not be unmounted. */
+static void leave_query_dir( int cwd )
+{
+    get_thread_data()->in_query_dir = FALSE;
+    if (fchdir( cwd ) == -1) chdir( "/" );
+    close( cwd );
+}
+
 static int dir_xattr_get( int fd, const char *path, const char *name, void *value, size_t size,
                           char fd_path[PATH_MAX] )
 {
-#ifdef SYS_getxattrat
-    static LONG unavailable;
+    static LONG no_proc;
+    int ret;
 
-    if (!__atomic_load_n( &unavailable, __ATOMIC_RELAXED ))
+    if (get_thread_data()->in_query_dir) return xattr_get( path, name, value, size );
+#ifdef SYS_getxattrat
+    if (!__atomic_load_n( &no_getxattrat, __ATOMIC_RELAXED ))
     {
         /* getxattrat's UAPI puts the 64-bit user pointer first on all ABIs. */
         struct
@@ -1502,16 +1551,33 @@ static int dir_xattr_get( int fd, const char *path, const char *name, void *valu
             uint32_t size;
             uint32_t flags;
         } args = { (uintptr_t)value, size, 0 };
-        int ret = syscall( SYS_getxattrat, fd, path, 0, name, &args, sizeof(args) );
-
+        ret = syscall( SYS_getxattrat, fd, path, 0, name, &args, sizeof(args) );
         if (ret != -1 || (errno != ENOSYS && errno != EPERM)) return ret;
-        if (errno == ENOSYS) __atomic_store_n( &unavailable, 1, __ATOMIC_RELAXED );
+        if (errno == ENOSYS) __atomic_store_n( &no_getxattrat, 1, __ATOMIC_RELAXED );
     }
 #endif
+
+    /* Without /proc, kernels before 6.13 have no cwd-free way to read entry
+     * xattrs. List without the DOS attributes instead of serializing on cwd. */
+    if (__atomic_load_n( &no_proc, __ATOMIC_RELAXED ))
+    {
+        errno = ENOTSUP;
+        return -1;
+    }
     /* Opening entries for fgetxattr can require extra permissions or have
      * side effects on devices; keep the pathname-based fallback. */
     if (!fd_path[0]) snprintf( fd_path, PATH_MAX, "/proc/self/fd/%d/%s", fd, path );
-    return xattr_get( fd_path, name, value, size );
+    if ((ret = xattr_get( fd_path, name, value, size )) == -1 && errno == ENOENT)
+    {
+        if (access( "/proc/self/fd", F_OK ) == -1 && errno == ENOENT)
+        {
+            if (!__atomic_exchange_n( &no_proc, 1, __ATOMIC_RELAXED ))
+                WARN( "/proc is not mounted; directory listings omit DOS attributes from xattrs\n" );
+            errno = ENOTSUP;
+        }
+        else errno = ENOENT;
+    }
+    return ret;
 }
 #endif
 
@@ -2746,13 +2812,22 @@ static NTSTATUS query_dir_data( HANDLE handle, struct dir_cache_entry *entry, in
         if (!status && !(status = get_cached_dir_data( handle, &entry->data, fd, query_mask, restart_scan )))
         {
             union file_directory_info *last_info = NULL;
+            struct timespec start, now;
 
             data = entry->data;
+            clock_gettime( CLOCK_MONOTONIC, &start );
             while (!status && data->pos < data->count)
             {
                 status = get_dir_data_entry( data, root_fd, buffer, io, length, info_class, &last_info );
                 if (!status || status == STATUS_BUFFER_OVERFLOW) data->pos++;
                 if (single_entry && last_info) break;
+                /* Signals stay blocked for the whole query, so a slow share would hold
+                 * SuspendThread off until the buffer is full. After about 50 ms return
+                 * the entries so far; callers continue until STATUS_NO_MORE_FILES.
+                 * The vDSO clock makes no system call; the initial read stays unbounded. */
+                if (last_info && !clock_gettime( CLOCK_MONOTONIC, &now ) &&
+                    (now.tv_sec - start.tv_sec) * 1000000000LL + now.tv_nsec - start.tv_nsec >= 50000000)
+                    break;
             }
 
             if (!last_info) status = STATUS_NO_MORE_FILES;
@@ -2763,6 +2838,8 @@ static NTSTATUS query_dir_data( HANDLE handle, struct dir_cache_entry *entry, in
     }
     __EXCEPT
     {
+        /* This also covers the filesystem work above, so a fault in ntdll's own
+         * code here is reported as a bad caller buffer; check +file traces first. */
         status = STATUS_ACCESS_VIOLATION;
     }
     __ENDTRY
@@ -2784,8 +2861,9 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
     NTSTATUS status, path_status;
     WCHAR *mask_buffer = NULL;
     sigset_t sigset;
-#ifndef __linux__
     int cwd;
+#ifdef __linux__
+    BOOL in_dir;
 #endif
 
     TRACE("(%p %p %p %p %p %p 0x%08x 0x%08x 0x%08x %s 0x%08x\n",
@@ -2832,7 +2910,8 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
         mutex_lock( &entry->mutex );
 #ifdef __linux__
         /* Preserve the search-permission check that fchdir used to make. */
-        path_status = faccessat( fd, ".", X_OK, AT_EACCESS ) == -1 ? errno_to_status( errno ) : STATUS_SUCCESS;
+        if ((in_dir = enter_query_dir( fd, &cwd ))) path_status = STATUS_SUCCESS;
+        else path_status = faccessat( fd, ".", X_OK, AT_EACCESS ) == -1 ? errno_to_status( errno ) : STATUS_SUCCESS;
 #else
         mutex_lock( &dir_mutex );
         cwd = open( ".", O_RDONLY );
@@ -2840,7 +2919,9 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
 #endif
         status = query_dir_data( handle, entry, fd, io, buffer, length, info_class,
                                  single_entry, mask, restart_scan, path_status, &mask_buffer );
-#ifndef __linux__
+#ifdef __linux__
+        if (in_dir) leave_query_dir( cwd );
+#else
         if (!path_status && (cwd == -1 || fchdir( cwd ) == -1)) chdir( "/" );
         mutex_unlock( &dir_mutex );
         if (cwd != -1) close( cwd );
