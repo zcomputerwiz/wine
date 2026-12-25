@@ -548,6 +548,13 @@ HRESULT playback_engine_play( struct playback_engine *impl, BOOL play )
     HRESULT hr;
 
     if (!(engine = get_engine( impl ))) return MF_E_SHUTDOWN;
+    if (play && IMFMediaEngineEx_IsPaused( engine ))
+    {
+        /* the clock starts now for a seek made while it was paused, see check_seek() */
+        EnterCriticalSection( &impl->cs );
+        impl->seek_time = GetTickCount64();
+        LeaveCriticalSection( &impl->cs );
+    }
     hr = play ? IMFMediaEngineEx_Play( engine ) : IMFMediaEngineEx_Pause( engine );
     IMFMediaEngineEx_Release( engine );
     if (FAILED(hr)) WARN( "engine %p, play %d, hr %#lx.\n", impl, play, hr );
@@ -590,13 +597,16 @@ HRESULT playback_engine_set_position( struct playback_engine *impl, INT64 positi
     return hr;
 }
 
-/* in the critical section: where the last seek went, as long as the media engine is not there */
-static INT64 check_seek( struct playback_engine *impl, INT64 position )
+/* In the critical section: where the last seek went, as long as the media engine is not there. The upper limit takes the time that has gone
+ * by for time played: right for the rate 1 only, the one there is.
+ * While it is paused the media engine tells the target at once, but its clock has the old time again when it is played: the seek is not over. */
+static INT64 check_seek( struct playback_engine *impl, INT64 position, BOOL paused )
 {
     static const INT64 tolerance = 2500000;
     INT64 elapsed;
 
     if (!impl->seeking) return position;
+    if (paused && position >= impl->seek_target - 1 && position <= impl->seek_target + 1) return impl->seek_target;
     elapsed = (GetTickCount64() - impl->seek_time) * 10000;
     if (elapsed < SEEK_MAX_MS * 10000 && (position < impl->seek_target || position > impl->seek_target + elapsed + tolerance)) return impl->seek_target;
     impl->seeking = FALSE;
@@ -607,12 +617,14 @@ BOOL playback_engine_get_position( struct playback_engine *impl, INT64 *position
 {
     IMFMediaEngineEx *engine;
     double seconds;
+    BOOL paused;
 
     if (!(engine = get_engine( impl ))) return FALSE;
+    paused = IMFMediaEngineEx_IsPaused( engine );
     seconds = IMFMediaEngineEx_GetCurrentTime( engine );
     IMFMediaEngineEx_Release( engine );
     EnterCriticalSection( &impl->cs );
-    *position = check_seek( impl, seconds > 0.0 ? (INT64)(seconds * 10000000.0 + 0.5) : 0 );
+    *position = check_seek( impl, seconds > 0.0 ? (INT64)(seconds * 10000000.0 + 0.5) : 0, paused );
     LeaveCriticalSection( &impl->cs );
     return TRUE;
 }
