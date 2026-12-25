@@ -194,6 +194,10 @@ enum parameter_key
     SCREENREADER_KEY,
     AUDIODESC_KEY,
     HIGHCONTRAST_KEY,
+    STICKYKEYS_KEY,
+    FILTERKEYS_KEY,
+    TOGGLEKEYS_KEY,
+    MOUSEKEYS_KEY,
     NB_PARAM_KEYS
 };
 
@@ -211,6 +215,10 @@ static const char *parameter_key_names[NB_PARAM_KEYS] =
     "Control Panel\\Accessibility\\Blind Access",
     "Control Panel\\Accessibility\\AudioDescription",
     "Control Panel\\Accessibility\\HighContrast",
+    "Control Panel\\Accessibility\\StickyKeys",
+    "Control Panel\\Accessibility\\Keyboard Response",
+    "Control Panel\\Accessibility\\ToggleKeys",
+    "Control Panel\\Accessibility\\MouseKeys",
 };
 
 /* System parameters storage */
@@ -6460,6 +6468,17 @@ static PATH_ENTRY( DESKWALLPAPER, DESKTOP_KEY, "Wallpaper", desk_wallpaper_path 
 static PATH_ENTRY( HIGHCONTRASTSCHEME, HIGHCONTRAST_KEY, "High Contrast Scheme", high_contrast_scheme );
 static UINT_ENTRY( HIGHCONTRAST, HCF_AVAILABLE | HCF_HOTKEYACTIVE | HCF_CONFIRMHOTKEY | HCF_HOTKEYSOUND | HCF_INDICATOR | HCF_HOTKEYAVAILABLE,
                    HIGHCONTRAST_KEY, "Flags" );
+/* keyboard aids: Windows' value names and XP's defaults, stored as decimal strings */
+static UINT_ENTRY( STICKYKEYS_FLAGS, 510, STICKYKEYS_KEY, "Flags" );
+static UINT_ENTRY( FILTERKEYS_FLAGS, 126, FILTERKEYS_KEY, "Flags" );
+static UINT_ENTRY( FILTERKEYS_WAIT, 1000, FILTERKEYS_KEY, "DelayBeforeAcceptance" );
+static UINT_ENTRY( FILTERKEYS_DELAY, 1000, FILTERKEYS_KEY, "AutoRepeatDelay" );
+static UINT_ENTRY( FILTERKEYS_REPEAT, 500, FILTERKEYS_KEY, "AutoRepeatRate" );
+static UINT_ENTRY( FILTERKEYS_BOUNCE, 0, FILTERKEYS_KEY, "BounceTime" );
+static UINT_ENTRY( TOGGLEKEYS_FLAGS, 62, TOGGLEKEYS_KEY, "Flags" );
+static UINT_ENTRY( MOUSEKEYS_FLAGS, 62, MOUSEKEYS_KEY, "Flags" );
+static UINT_ENTRY( MOUSEKEYS_MAXSPEED, 80, MOUSEKEYS_KEY, "MaximumSpeed" );
+static UINT_ENTRY( MOUSEKEYS_TIMETOMAX, 3000, MOUSEKEYS_KEY, "TimeToMaximumSpeed" );
 
 /* byte 2 bit 0x04 is SPI_GETDROPSHADOW (menus and tooltips cast a shadow), on in Windows XP; WineExplorer turns it on */
 static BYTE user_prefs[8] = { 0x10, 0x00, 0x04, 0x80, 0x12, 0x00, 0x00, 0x00 };
@@ -6589,6 +6608,16 @@ static union sysparam_all_entry * const default_entries[] =
     (union sysparam_all_entry *)&entry_WHEELSCROLLCHARS,
     (union sysparam_all_entry *)&entry_WHEELSCROLLLINES,
     (union sysparam_all_entry *)&entry_AUDIODESC_LOCALE,
+    (union sysparam_all_entry *)&entry_STICKYKEYS_FLAGS,
+    (union sysparam_all_entry *)&entry_FILTERKEYS_FLAGS,
+    (union sysparam_all_entry *)&entry_FILTERKEYS_WAIT,
+    (union sysparam_all_entry *)&entry_FILTERKEYS_DELAY,
+    (union sysparam_all_entry *)&entry_FILTERKEYS_REPEAT,
+    (union sysparam_all_entry *)&entry_FILTERKEYS_BOUNCE,
+    (union sysparam_all_entry *)&entry_TOGGLEKEYS_FLAGS,
+    (union sysparam_all_entry *)&entry_MOUSEKEYS_FLAGS,
+    (union sysparam_all_entry *)&entry_MOUSEKEYS_MAXSPEED,
+    (union sysparam_all_entry *)&entry_MOUSEKEYS_TIMETOMAX,
     (union sysparam_all_entry *)&entry_AUDIODESC_ON,
 };
 
@@ -7231,56 +7260,71 @@ BOOL WINAPI NtUserSystemParametersInfo( UINT action, UINT val, void *ptr, UINT w
 
     case SPI_GETFILTERKEYS:
     {
-        LPFILTERKEYS filter_keys = ptr;
-        WARN("SPI_GETFILTERKEYS not fully implemented\n");
+        FILTERKEYS *filter_keys = ptr;
         if (filter_keys && filter_keys->cbSize == sizeof(FILTERKEYS))
         {
-            /* Indicate that no FilterKeys feature available */
-            filter_keys->dwFlags = 0;
-            filter_keys->iWaitMSec = 0;
-            filter_keys->iDelayMSec = 0;
-            filter_keys->iRepeatMSec = 0;
-            filter_keys->iBounceMSec = 0;
-            ret = TRUE;
+            entry_FILTERKEYS_FLAGS.hdr.loaded = FALSE;  /* the hot key may have switched it in another process */
+            ret = get_entry( &entry_FILTERKEYS_FLAGS, 0, &filter_keys->dwFlags ) &&
+                  get_entry( &entry_FILTERKEYS_WAIT, 0, &filter_keys->iWaitMSec ) &&
+                  get_entry( &entry_FILTERKEYS_DELAY, 0, &filter_keys->iDelayMSec ) &&
+                  get_entry( &entry_FILTERKEYS_REPEAT, 0, &filter_keys->iRepeatMSec ) &&
+                  get_entry( &entry_FILTERKEYS_BOUNCE, 0, &filter_keys->iBounceMSec );
         }
         break;
     }
-    WINE_SPI_FIXME(SPI_SETFILTERKEYS);
-
+    case SPI_SETFILTERKEYS:
+    {
+        FILTERKEYS *filter_keys = ptr;
+        if (filter_keys && filter_keys->cbSize == sizeof(FILTERKEYS))
+            ret = set_entry( &entry_FILTERKEYS_WAIT, filter_keys->iWaitMSec, NULL, winini ) &&
+                  set_entry( &entry_FILTERKEYS_DELAY, filter_keys->iDelayMSec, NULL, winini ) &&
+                  set_entry( &entry_FILTERKEYS_REPEAT, filter_keys->iRepeatMSec, NULL, winini ) &&
+                  set_entry( &entry_FILTERKEYS_BOUNCE, filter_keys->iBounceMSec, NULL, winini ) &&
+                  set_entry( &entry_FILTERKEYS_FLAGS, filter_keys->dwFlags, NULL, winini );
+        break;
+    }
     case SPI_GETTOGGLEKEYS:
     {
-        LPTOGGLEKEYS toggle_keys = ptr;
-        WARN("SPI_GETTOGGLEKEYS not fully implemented\n");
+        TOGGLEKEYS *toggle_keys = ptr;
         if (toggle_keys && toggle_keys->cbSize == sizeof(TOGGLEKEYS))
         {
-            /* Indicate that no ToggleKeys feature available */
-            toggle_keys->dwFlags = 0;
-            ret = TRUE;
+            entry_TOGGLEKEYS_FLAGS.hdr.loaded = FALSE;
+            ret = get_entry( &entry_TOGGLEKEYS_FLAGS, 0, &toggle_keys->dwFlags );
         }
         break;
     }
-
-    WINE_SPI_FIXME(SPI_SETTOGGLEKEYS);
-
+    case SPI_SETTOGGLEKEYS:
+    {
+        TOGGLEKEYS *toggle_keys = ptr;
+        if (toggle_keys && toggle_keys->cbSize == sizeof(TOGGLEKEYS))
+            ret = set_entry( &entry_TOGGLEKEYS_FLAGS, toggle_keys->dwFlags, NULL, winini );
+        break;
+    }
     case SPI_GETMOUSEKEYS:
     {
         MOUSEKEYS *mouse_keys = ptr;
-        WARN("SPI_GETMOUSEKEYS not fully implemented\n");
         if (mouse_keys && mouse_keys->cbSize == sizeof(MOUSEKEYS))
         {
-            /* Indicate that no MouseKeys feature available */
-            mouse_keys->dwFlags = 0;
-            mouse_keys->iMaxSpeed = 360;
-            mouse_keys->iTimeToMaxSpeed = 1000;
+            entry_MOUSEKEYS_FLAGS.hdr.loaded = FALSE;
+            ret = get_entry( &entry_MOUSEKEYS_FLAGS, 0, &mouse_keys->dwFlags ) &&
+                  get_entry( &entry_MOUSEKEYS_MAXSPEED, 0, &mouse_keys->iMaxSpeed ) &&
+                  get_entry( &entry_MOUSEKEYS_TIMETOMAX, 0, &mouse_keys->iTimeToMaxSpeed );
+            /* not stored in the registry; to be measured on Windows */
             mouse_keys->iCtrlSpeed = 0;
             mouse_keys->dwReserved1 = 0;
             mouse_keys->dwReserved2 = 0;
-            ret = TRUE;
         }
         break;
     }
-
-    WINE_SPI_FIXME(SPI_SETMOUSEKEYS);
+    case SPI_SETMOUSEKEYS:
+    {
+        MOUSEKEYS *mouse_keys = ptr;
+        if (mouse_keys && mouse_keys->cbSize == sizeof(MOUSEKEYS))
+            ret = set_entry( &entry_MOUSEKEYS_MAXSPEED, mouse_keys->iMaxSpeed, NULL, winini ) &&
+                  set_entry( &entry_MOUSEKEYS_TIMETOMAX, mouse_keys->iTimeToMaxSpeed, NULL, winini ) &&
+                  set_entry( &entry_MOUSEKEYS_FLAGS, mouse_keys->dwFlags, NULL, winini );
+        break;
+    }
 
     case SPI_GETSHOWSOUNDS:
         ret = get_entry( &entry_SHOWSOUNDS, val, ptr );
@@ -7291,17 +7335,20 @@ BOOL WINAPI NtUserSystemParametersInfo( UINT action, UINT val, void *ptr, UINT w
     case SPI_GETSTICKYKEYS:
     {
         STICKYKEYS *sticky_keys = ptr;
-        WARN("SPI_GETSTICKYKEYS not fully implemented\n");
         if (sticky_keys && sticky_keys->cbSize == sizeof(STICKYKEYS))
         {
-            /* Indicate that no StickyKeys feature available */
-            sticky_keys->dwFlags = 0;
-            ret = TRUE;
+            entry_STICKYKEYS_FLAGS.hdr.loaded = FALSE;
+            ret = get_entry( &entry_STICKYKEYS_FLAGS, 0, &sticky_keys->dwFlags );
         }
         break;
     }
-
-    WINE_SPI_FIXME(SPI_SETSTICKYKEYS);
+    case SPI_SETSTICKYKEYS:
+    {
+        STICKYKEYS *sticky_keys = ptr;
+        if (sticky_keys && sticky_keys->cbSize == sizeof(STICKYKEYS))
+            ret = set_entry( &entry_STICKYKEYS_FLAGS, sticky_keys->dwFlags, NULL, winini );
+        break;
+    }
 
     case SPI_GETACCESSTIMEOUT:
     {
