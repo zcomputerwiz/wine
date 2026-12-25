@@ -4872,6 +4872,10 @@ enum NONCLIENT_BUTTON_TYPE
 #define NCFRAME_GRAYED     0x04
 #define NCFRAME_DWM_STYLE(s) ((s) << 4)   /* DwmFrameStyle, with NCFRAME_DWM_FRAME_EFFECTS */
 #define NCFRAME_DWM_STYLE_MASK 0x30
+#define NCFRAME_MENU       0x40   /* a part of a menu: style is the MENU_* part and ex_style its state. The result is 0
+                                   * if the visual style has no look for menus, else NCFRAME_MENU_DRAWN and the text color.
+                                   * Without a DC nothing is drawn. */
+#define NCFRAME_MENU_DRAWN 0x01000000
 #define NCFRAME_DWM_FRAME_EFFECTS 0x80
 #define NCFRAME_PART_SHIFT 8   /* 0 = whole frame and caption, else NCFRAME_BTN_* */
 #define NCFRAME_BTN_CLOSE  1

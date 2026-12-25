@@ -138,6 +138,8 @@
 #include "winnls.h"
 #include "commctrl.h"
 #include "comctl32.h"
+#include "vsstyle.h"
+#include "vssym32.h"
 #include "shlwapi.h"
 
 #include "wine/debug.h"
@@ -261,6 +263,7 @@ typedef struct tagLISTVIEW_INFO
   RANGES selectionRanges;
   INT nSelectionMark;           /* item to start next multiselection from */
   INT nHotItem;
+  INT nThemeHotItem;            /* the item under the mouse if the theme draws items, else -1 */
 
   /* columns */
   HDPA hdpaColumns;		/* array of COLUMN_INFO pointers */
@@ -312,6 +315,7 @@ typedef struct tagLISTVIEW_INFO
   /* colors */
   HBRUSH hBkBrush;
   COLORREF clrBk;
+  BOOL bDefaultBk;              /* clrBk is the window color, not a program's choice */
   COLORREF clrText;
   COLORREF clrTextBk;
   HBITMAP hBkBitmap;
@@ -1106,6 +1110,36 @@ static inline DWORD notify_customdraw (const LISTVIEW_INFO *infoPtr, DWORD dwDra
     return result;
 }
 
+/* Has the theme of the window a look for items? Only the themes made for Explorer have it (SetWindowTheme with
+ * "Explorer"); items have the system's selection colors otherwise. */
+static BOOL LISTVIEW_IsItemThemed(const LISTVIEW_INFO *infoPtr)
+{
+#if __WINE_COMCTL32_VERSION == 6
+    HTHEME theme = GetWindowTheme(infoPtr->hwndSelf);
+
+    return theme && IsThemePartDefined(theme, LVP_LISTITEM, 0);
+#else
+    return FALSE;
+#endif
+}
+
+/* The theme's look of an item, a veil over the background. A plain item has none. */
+static void LISTVIEW_DrawItemTheme(const LISTVIEW_INFO *infoPtr, HDC hdc, const LVITEMW *item, const RECT *box, const RECT *clip)
+{
+#if __WINE_COMCTL32_VERSION == 6
+    BOOL hot = item->iItem == infoPtr->nThemeHotItem;
+    int state;
+
+    if ((item->state & LVIS_SELECTED) && (infoPtr->bFocus || (infoPtr->dwStyle & LVS_SHOWSELALWAYS)))
+        state = hot ? LISS_HOTSELECTED : infoPtr->bFocus ? LISS_SELECTED : LISS_SELECTEDNOTFOCUS;
+    else if (hot)
+        state = LISS_HOT;
+    else
+        return;
+    DrawThemeBackground(GetWindowTheme(infoPtr->hwndSelf), hdc, LVP_LISTITEM, state, box, clip);
+#endif
+}
+
 static void prepaint_setup (const LISTVIEW_INFO *infoPtr, HDC hdc, const NMLVCUSTOMDRAW *cd, BOOL SubItem)
 {
     COLORREF backcolor, textcolor;
@@ -1116,7 +1150,7 @@ static void prepaint_setup (const LISTVIEW_INFO *infoPtr, HDC hdc, const NMLVCUS
     /* apparently, for selected items, we have to override the returned values */
     if (!SubItem)
     {
-        if (cd->nmcd.uItemState & CDIS_SELECTED)
+        if ((cd->nmcd.uItemState & CDIS_SELECTED) && !LISTVIEW_IsItemThemed(infoPtr))
         {
             if (infoPtr->bFocus)
             {
@@ -1781,7 +1815,18 @@ static inline void LISTVIEW_InvalidateItem(const LISTVIEW_INFO *infoPtr, INT nIt
         return;
 
     LISTVIEW_GetItemBox(infoPtr, nItem, &rcBox);
+    /* the theme's box begins at the edge, where nothing else is drawn */
+    if (infoPtr->uView == LV_VIEW_DETAILS && LISTVIEW_IsItemThemed(infoPtr)) rcBox.left -= REPORT_MARGINX;
     LISTVIEW_InvalidateRect(infoPtr, &rcBox);
+}
+
+/* the item that the theme draws as the one under the mouse, or -1 */
+static void LISTVIEW_SetThemeHotItem(LISTVIEW_INFO *infoPtr, INT nItem)
+{
+    if (nItem == infoPtr->nThemeHotItem) return;
+    LISTVIEW_InvalidateItem(infoPtr, infoPtr->nThemeHotItem);
+    infoPtr->nThemeHotItem = nItem;
+    LISTVIEW_InvalidateItem(infoPtr, nItem);
 }
 
 static inline void LISTVIEW_InvalidateSubItem(const LISTVIEW_INFO *infoPtr, INT nItem, INT nSubItem)
@@ -4264,6 +4309,24 @@ static VOID CALLBACK LISTVIEW_ScrollTimer(HWND hWnd, UINT uMsg, UINT_PTR idEvent
     }
 }
 
+/* Ask for WM_MOUSELEAVE, and keep what the program itself asked for (WM_MOUSEHOVER): a call replaces the one before it and starts the
+ * hover time again, so there is one only when it is needed. */
+static void LISTVIEW_TrackLeave(const LISTVIEW_INFO *infoPtr)
+{
+    TRACKMOUSEEVENT info = { sizeof(info), TME_QUERY };
+
+    if (!_TrackMouseEvent(&info) || info.hwndTrack != infoPtr->hwndSelf || (info.dwFlags & TME_NONCLIENT))
+    {
+        info.dwFlags = 0;
+        info.hwndTrack = infoPtr->hwndSelf;
+        info.dwHoverTime = HOVER_DEFAULT;
+    }
+    if (info.dwFlags & TME_LEAVE) return;
+    info.cbSize = sizeof(info);
+    info.dwFlags |= TME_LEAVE;
+    _TrackMouseEvent(&info);
+}
+
 /***
  * DESCRIPTION:
  * Called whenever WM_MOUSEMOVE is received.
@@ -4387,6 +4450,14 @@ static LRESULT LISTVIEW_MouseMove(LISTVIEW_INFO *infoPtr, WORD fwKeys, INT x, IN
 
             return 0;
         }
+    }
+
+    if (LISTVIEW_IsItemThemed(infoPtr))
+    {
+        ht.pt = pt;
+        LISTVIEW_HitTest(infoPtr, &ht, TRUE, TRUE);
+        if (ht.iItem != infoPtr->nThemeHotItem) LISTVIEW_SetThemeHotItem(infoPtr, ht.iItem);
+        if (ht.iItem != -1) LISTVIEW_TrackLeave(infoPtr);
     }
 
     /* see if we are supposed to be tracking mouse hovering */
@@ -4909,6 +4980,7 @@ static void LISTVIEW_DrawItemPart(LISTVIEW_INFO *infoPtr, LVITEMW *item, const N
     HIMAGELIST himl;
     UINT format;
     RECT *focus;
+    BOOL themed = LISTVIEW_IsItemThemed(infoPtr);
 
     /* now check if we need to update the focus rectangle */
     focus = infoPtr->bFocus && (item->state & LVIS_FOCUSED) ? &infoPtr->rcFocus : 0;
@@ -4950,8 +5022,33 @@ static void LISTVIEW_DrawItemPart(LISTVIEW_INFO *infoPtr, LVITEMW *item, const N
 
     /* a selected item has its highlight also on a transparent text background (a watermark) */
     if (nmlvcd->clrTextBk != CLR_NONE ||
-        ((item->state & LVIS_SELECTED) && (infoPtr->bFocus || (infoPtr->dwStyle & LVS_SHOWSELALWAYS))))
+        (!themed && (item->state & LVIS_SELECTED) && (infoPtr->bFocus || (infoPtr->dwStyle & LVS_SHOWSELALWAYS))))
         ExtTextOutW(nmlvcd->nmcd.hdc, background->left, background->top, ETO_OPAQUE, background, NULL, 0, NULL);
+
+    if (themed)
+    {
+        if (infoPtr->uView == LV_VIEW_DETAILS && (infoPtr->dwLvExStyle & LVS_EX_FULLROWSELECT))
+        {
+            /* one box for the row, of which each column draws its part */
+            RECT row = rcBox, cell = rcBox;
+
+            row.left = pos->x;
+            row.right = pos->x + infoPtr->nItemWidth;
+            if (!item->iSubItem && DPA_GetPtrCount(infoPtr->hdpaColumns) > 0)
+            {
+                cell.left = pos->x + LISTVIEW_GetColumnInfo(infoPtr, 0)->rcHeader.left;
+                cell.right = pos->x + LISTVIEW_GetColumnInfo(infoPtr, 0)->rcHeader.right;
+            }
+            LISTVIEW_DrawItemTheme(infoPtr, nmlvcd->nmcd.hdc, item, &row, &cell);
+        }
+        else if (!item->iSubItem)
+        {
+            RECT box;
+
+            UnionRect(&box, &rcIcon, infoPtr->uView == LV_VIEW_ICON || infoPtr->uView == LV_VIEW_TILE ? &rcLabel : &rcSelect);
+            LISTVIEW_DrawItemTheme(infoPtr, nmlvcd->nmcd.hdc, item, &box, NULL);
+        }
+    }
 
     if (item->state & LVIS_FOCUSED)
     {
@@ -5002,7 +5099,7 @@ static void LISTVIEW_DrawItemPart(LISTVIEW_INFO *infoPtr, LVITEMW *item, const N
 
         TRACE("iImage=%d\n", item->iImage);
 
-        if (item->state & (LVIS_SELECTED | LVIS_CUT) && infoPtr->bFocus)
+        if (item->state & (themed ? LVIS_CUT : LVIS_SELECTED | LVIS_CUT) && infoPtr->bFocus)
             style = ILD_SELECTED;
         else
             style = ILD_NORMAL;
@@ -8382,6 +8479,14 @@ static BOOL LISTVIEW_SetBkColor(LISTVIEW_INFO *infoPtr, COLORREF color)
     return TRUE;
 }
 
+/* The system colors have changed: a list that no program gave a background follows them. */
+static void LISTVIEW_RefreshBkColor(LISTVIEW_INFO *infoPtr)
+{
+    if (!infoPtr->bDefaultBk || infoPtr->clrBk == CLR_NONE || infoPtr->clrBk == comctl32_color.clrWindow) return;
+    LISTVIEW_SetBkColor(infoPtr, comctl32_color.clrWindow);
+    InvalidateRect(infoPtr->hwndSelf, NULL, TRUE);
+}
+
 static BOOL LISTVIEW_SetBkImage(LISTVIEW_INFO *infoPtr, const LVBKIMAGEW *image, BOOL isW)
 {
     TRACE("%08lx, %p, %p, %u, %d, %d\n", image->ulFlags, image->hbm, image->pszImage,
@@ -10044,11 +10149,13 @@ static LRESULT LISTVIEW_NCCreate(HWND hwnd, WPARAM wParam, const CREATESTRUCTW *
   infoPtr->clrText = CLR_DEFAULT;
   infoPtr->clrTextBk = CLR_DEFAULT;
   LISTVIEW_SetBkColor(infoPtr, comctl32_color.clrWindow);
+  infoPtr->bDefaultBk = TRUE;
 
   /* set default values */
   infoPtr->nFocusedItem = -1;
   infoPtr->nSelectionMark = -1;
   infoPtr->nHotItem = -1;
+  infoPtr->nThemeHotItem = -1;
   infoPtr->redraw = TRUE;
   infoPtr->bNoItemMetrics = TRUE;
   infoPtr->notify_mask = NOTIFY_MASK_UNMASK_ALL;
@@ -11305,7 +11412,8 @@ static LRESULT LISTVIEW_Paint(LISTVIEW_INFO *infoPtr, HDC hdc)
 
 	hdc = BeginPaint(infoPtr->hwndSelf, &ps);
 	if (!hdc) return 1;
-	LISTVIEW_Refresh(infoPtr, hdc, ps.fErase ? &ps.rcPaint : NULL);
+	/* a theme's items are veils over the background: always on a fresh one */
+	LISTVIEW_Refresh(infoPtr, hdc, ps.fErase || (infoPtr->hBkBrush && LISTVIEW_IsItemThemed(infoPtr)) ? &ps.rcPaint : NULL);
 	EndPaint(infoPtr->hwndSelf, &ps);
     }
 
@@ -12168,6 +12276,7 @@ LISTVIEW_WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
     return LISTVIEW_Scroll(infoPtr, (INT)wParam, (INT)lParam);
 
   case LVM_SETBKCOLOR:
+    infoPtr->bDefaultBk = FALSE;
     return LISTVIEW_SetBkColor(infoPtr, (COLORREF)lParam);
 
   case LVM_SETBKIMAGEA:
@@ -12354,6 +12463,10 @@ LISTVIEW_WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
   case WM_MOUSEMOVE:
     return LISTVIEW_MouseMove (infoPtr, (WORD)wParam, (SHORT)LOWORD(lParam), (SHORT)HIWORD(lParam));
 
+  case WM_MOUSELEAVE:
+    LISTVIEW_SetThemeHotItem(infoPtr, -1);
+    return 0;
+
   case WM_MOUSEHOVER:
     return LISTVIEW_MouseHover(infoPtr, (SHORT)LOWORD(lParam), (SHORT)HIWORD(lParam));
 
@@ -12404,11 +12517,17 @@ LISTVIEW_WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
 
   case WM_SYSCOLORCHANGE:
     COMCTL32_RefreshSysColors();
+    LISTVIEW_RefreshBkColor(infoPtr);
     return 0;
 
 /*	case WM_TIMER: */
   case WM_THEMECHANGED:
-    return COMCTL32_ThemeChanged(infoPtr->hwndSelf, L"ListView", TRUE, TRUE);
+  {
+    LRESULT ret = COMCTL32_ThemeChanged(infoPtr->hwndSelf, L"ListView", TRUE, TRUE);
+
+    LISTVIEW_RefreshBkColor(infoPtr);
+    return ret;
+  }
 
   case WM_VSCROLL:
     return LISTVIEW_VScroll(infoPtr, (INT)LOWORD(wParam), 0);

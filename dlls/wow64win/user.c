@@ -5062,6 +5062,25 @@ NTSTATUS WINAPI wow64_NtUserSystemParametersInfo( UINT *args )
         }
         break;
 
+    case SPI_SETHIGHCONTRAST:
+        if (ptr)
+        {
+            const struct
+            {
+                UINT  cbSize;
+                DWORD dwFlags;
+                ULONG lpszDefaultScheme;
+            } *info32 = ptr;
+            HIGHCONTRASTW info;
+
+            if (info32->cbSize != sizeof(*info32)) return FALSE;
+            info.cbSize = sizeof(info);
+            info.dwFlags = info32->dwFlags;
+            info.lpszDefaultScheme = UlongToPtr( info32->lpszDefaultScheme );
+            return NtUserSystemParametersInfo( action, val, &info, winini );
+        }
+        break;
+
     case SPI_GETDEFAULTINPUTLANG:
         if (ptr)
         {

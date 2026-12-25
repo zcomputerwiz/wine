@@ -41,6 +41,21 @@ static BOOL has_hover_states(HTHEME theme)
     return SUCCEEDED(GetThemeInt(theme, SBP_ARROWBTN, 0, TMT_IMAGECOUNT, &count)) && count >= ABS_RIGHTHOVER;
 }
 
+/* The corner between the two scroll bars of a window has the color of a button; a dark style has another color for it. win32u fills
+ * it before it draws the bars. */
+static void draw_corner(HWND hwnd, HDC dc, HTHEME theme, const RECT *vertical_bar)
+{
+    COLORREF color;
+    HBRUSH brush;
+    RECT rect;
+
+    if (!(GetWindowLongW(hwnd, GWL_STYLE) & WS_HSCROLL) || FAILED(GetThemeColor(theme, 0, 0, TMT_FILLCOLORHINT, &color))) return;
+    SetRect(&rect, vertical_bar->left, vertical_bar->bottom, vertical_bar->right, vertical_bar->bottom + GetSystemMetrics(SM_CYHSCROLL));
+    brush = CreateSolidBrush(color);
+    FillRect(dc, &rect, brush);
+    DeleteObject(brush);
+}
+
 void WINAPI UXTHEME_ScrollBarDraw(HWND hwnd, HDC dc, INT bar, enum SCROLL_HITTEST hit_test,
                                   const struct SCROLL_TRACKING_INFO *tracking_info,
                                   BOOL draw_arrows, BOOL draw_interior, RECT *rect, UINT enable_flags,
@@ -53,7 +68,7 @@ void WINAPI UXTHEME_ScrollBarDraw(HWND hwnd, HDC dc, INT bar, enum SCROLL_HITTES
     if (bar == SB_CTL)
         theme = GetWindowTheme(hwnd);
     else
-        theme = OpenThemeDataForDpi(NULL, WC_SCROLLBARW, GetDpiForWindow(hwnd));
+        theme = UXTHEME_OpenScrollBarTheme(hwnd);
 
     if (!theme)
     {
@@ -277,6 +292,9 @@ void WINAPI UXTHEME_ScrollBarDraw(HWND hwnd, HDC dc, INT bar, enum SCROLL_HITTES
             }
         }
     }
+
+    if (bar == SB_VERT)
+        draw_corner(hwnd, dc, theme, rect);
 
     if (bar != SB_CTL)
         CloseThemeData(theme);

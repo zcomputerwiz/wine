@@ -100,6 +100,8 @@
 #include "winnls.h"
 #include "commctrl.h"
 #include "comctl32.h"
+#include "vsstyle.h"
+#include "vssym32.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(tooltips);
@@ -169,6 +171,7 @@ typedef struct
 #define BALLOON_STEMINDENT 20
 
 #define BALLOON_ICON_TITLE_SPACING 8 /* horizontal spacing between icon and title */
+#define THEMED_ICON_TITLE_SPACING 5  /* the same in a tooltip that the theme draws */
 #define BALLOON_TITLE_TEXT_SPACING 8 /* vertical spacing between icon/title and main text */
 
 #define MAX_TEXT_SIZE_A 80 /* maximum retrieving text size by ANSI message */
@@ -204,6 +207,72 @@ TOOLTIPS_InitSystemSettings (TOOLTIPS_INFO *infoPtr)
     infoPtr->hTitleFont = CreateFontIndirectW (&nclm.lfStatusFont);
 
     infoPtr->hFont = infoPtr->hStatusFont;
+}
+
+/* Has the theme of the window a look for tooltips? */
+static BOOL
+TOOLTIPS_IsThemed (const TOOLTIPS_INFO *infoPtr)
+{
+#if __WINE_COMCTL32_VERSION == 6
+    HTHEME theme = GetWindowTheme (infoPtr->hwndSelf);
+
+    return theme && IsThemePartDefined (theme, TTP_STANDARD, 0);
+#else
+    return FALSE;
+#endif
+}
+
+static COLORREF
+TOOLTIPS_GetThemeColor (const TOOLTIPS_INFO *infoPtr, int part, int property, COLORREF color)
+{
+#if __WINE_COMCTL32_VERSION == 6
+    GetThemeColor (GetWindowTheme (infoPtr->hwndSelf), part, 1, property, &color);
+#endif
+    return color;
+}
+
+static void
+TOOLTIPS_DrawThemeBackground (const TOOLTIPS_INFO *infoPtr, HDC hdc, const RECT *rect)
+{
+#if __WINE_COMCTL32_VERSION == 6
+    DrawThemeBackground (GetWindowTheme (infoPtr->hwndSelf), hdc, TTP_STANDARD, TTSS_NORMAL, rect, NULL);
+#endif
+}
+
+/* A theme draws the border of a tooltip, too */
+static void
+TOOLTIPS_UpdateBorder (const TOOLTIPS_INFO *infoPtr)
+{
+    DWORD style = GetWindowLongW (infoPtr->hwndSelf, GWL_STYLE), new_style = style;
+
+    if (style & TTS_BALLOON) return;
+    if (TOOLTIPS_IsThemed (infoPtr)) new_style &= ~WS_BORDER;
+    else new_style |= WS_BORDER;
+    if (new_style == style) return;
+    SetWindowLongW (infoPtr->hwndSelf, GWL_STYLE, new_style);
+    SetWindowPos (infoPtr->hwndSelf, 0, 0, 0, 0, 0,
+                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+
+/* The distance of the text (and of the title and its icon) from the edges in a tooltip that the theme draws */
+static void
+TOOLTIPS_GetThemeMargins (const TOOLTIPS_INFO *infoPtr, HDC hdc, RECT *margins)
+{
+    memset (margins, 0, sizeof(*margins));
+#if __WINE_COMCTL32_VERSION == 6
+    {
+        MARGINS content;
+
+        if (SUCCEEDED(GetThemeMargins (GetWindowTheme (infoPtr->hwndSelf), hdc, TTP_STANDARD, TTSS_NORMAL,
+                                       TMT_CONTENTMARGINS, NULL, &content)))
+            SetRect (margins, content.cxLeftWidth, content.cyTopHeight, content.cxRightWidth, content.cyBottomHeight);
+    }
+#endif
+    /* the text keeps two pixels from the content's edge; the last one is for its overhang */
+    margins->left += 2 + infoPtr->rcMargin.left;
+    margins->right += 3 + infoPtr->rcMargin.right;
+    margins->top += 1 + infoPtr->rcMargin.top;
+    margins->bottom += 2 + infoPtr->rcMargin.bottom;
 }
 
 /* Custom draw routines */
@@ -253,6 +322,8 @@ TOOLTIPS_Refresh (const TOOLTIPS_INFO *infoPtr, HDC hdc)
     DWORD dwStyle = GetWindowLongW(infoPtr->hwndSelf, GWL_STYLE);
     NMTTCUSTOMDRAW nmttcd;
     DWORD cdmode;
+    BOOL themed = TOOLTIPS_IsThemed(infoPtr);
+    COLORREF clrBk = infoPtr->clrBk, clrText = infoPtr->clrText, clrTitle;
 
     if (infoPtr->nMaxTipWidth > -1)
 	uFlags |= DT_WORDBREAK;
@@ -260,10 +331,20 @@ TOOLTIPS_Refresh (const TOOLTIPS_INFO *infoPtr, HDC hdc)
 	uFlags |= DT_NOPREFIX;
     GetClientRect (infoPtr->hwndSelf, &rc);
 
-    hBrush = CreateSolidBrush(infoPtr->clrBk);
+    /* with a theme the colors that the program has set have no effect */
+    if (themed)
+    {
+        BOOL balloon = dwStyle & TTS_BALLOON;
+
+        clrText = TOOLTIPS_GetThemeColor(infoPtr, balloon ? TTP_BALLOON : TTP_STANDARD, TMT_TEXTCOLOR, clrText);
+        if (balloon) clrBk = TOOLTIPS_GetThemeColor(infoPtr, TTP_BALLOON, TMT_FILLCOLOR, clrBk);
+        clrTitle = TOOLTIPS_GetThemeColor(infoPtr, balloon ? TTP_BALLOONTITLE : TTP_STANDARDTITLE, TMT_TEXTCOLOR, clrText);
+    }
+    else clrTitle = clrText;
+    hBrush = CreateSolidBrush(clrBk);
 
     oldBkMode = SetBkMode (hdc, TRANSPARENT);
-    SetTextColor (hdc, infoPtr->clrText);
+    SetTextColor (hdc, clrText);
     hOldFont = SelectObject (hdc, infoPtr->hFont);
 
     /* Custom draw - Call PrePaint once initial properties set up     */
@@ -287,12 +368,40 @@ TOOLTIPS_Refresh (const TOOLTIPS_INFO *infoPtr, HDC hdc)
     else
     {
         /* fill the background */
-        FillRect(hdc, &rc, hBrush);
+        FillRect(hdc, &rc, themed ? GetSysColorBrush(COLOR_WINDOW) : hBrush);
         DeleteObject(hBrush);
         hBrush = NULL;
+        if (themed) TOOLTIPS_DrawThemeBackground(infoPtr, hdc, &rc);
     }
 
-    if ((dwStyle & TTS_BALLOON) || infoPtr->pszTitle)
+    if (themed && !(dwStyle & TTS_BALLOON))
+    {
+        RECT margins;
+
+        TOOLTIPS_GetThemeMargins(infoPtr, hdc, &margins);
+        rc.left += margins.left;
+        rc.top += margins.top;
+        rc.right -= margins.right;
+        rc.bottom -= margins.bottom;
+        if (infoPtr->pszTitle)
+        {
+            RECT rcTitle = rc;
+            HFONT prevFont;
+            int height;
+
+            /* the icon stands at the left of both the title and the text */
+            if (infoPtr->hTitleIcon && DrawIconEx(hdc, rc.left, rc.top, infoPtr->hTitleIcon,
+                                                  infoPtr->iconWidth, infoPtr->iconHeight, 0, NULL, DI_NORMAL))
+                rc.left = rcTitle.left += infoPtr->iconWidth + THEMED_ICON_TITLE_SPACING;
+            prevFont = SelectObject (hdc, infoPtr->hTitleFont);
+            SetTextColor (hdc, clrTitle);
+            height = DrawTextW(hdc, infoPtr->pszTitle, -1, &rcTitle, DT_SINGLELINE | DT_NOPREFIX);
+            SetTextColor (hdc, clrText);
+            SelectObject (hdc, prevFont);
+            rc.top += infoPtr->hTitleIcon ? max(height, infoPtr->iconHeight) : height;
+        }
+    }
+    else if ((dwStyle & TTS_BALLOON) || infoPtr->pszTitle)
     {
         /* calculate text rectangle */
         rc.left   += (BALLOON_TEXT_MARGIN + infoPtr->rcMargin.left);
@@ -319,7 +428,9 @@ TOOLTIPS_Refresh (const TOOLTIPS_INFO *infoPtr, HDC hdc)
 
             /* draw title text */
             prevFont = SelectObject (hdc, infoPtr->hTitleFont);
+            SetTextColor (hdc, clrTitle);
             height = DrawTextW(hdc, infoPtr->pszTitle, -1, &rcTitle, DT_BOTTOM | DT_SINGLELINE | DT_NOPREFIX);
+            SetTextColor (hdc, clrText);
             SelectObject (hdc, prevFont);
             rc.top += height + BALLOON_TITLE_TEXT_SPACING;
         }
@@ -520,6 +631,8 @@ TOOLTIPS_CalcTipSize (const TOOLTIPS_INFO *infoPtr, LPSIZE lpSize)
     UINT uFlags = DT_EXTERNALLEADING | DT_CALCRECT;
     RECT rc = {0, 0, 0, 0};
     SIZE title = {0, 0};
+    BOOL themed = !(style & TTS_BALLOON) && TOOLTIPS_IsThemed(infoPtr);
+    int indent = 0;
 
     if (infoPtr->nMaxTipWidth > -1) {
 	rc.right = infoPtr->nMaxTipWidth;
@@ -539,16 +652,27 @@ TOOLTIPS_CalcTipSize (const TOOLTIPS_INFO *infoPtr, LPSIZE lpSize)
             title.cx = infoPtr->iconWidth;
             title.cy = infoPtr->iconHeight;
         }
-        if (title.cx != 0) title.cx += BALLOON_ICON_TITLE_SPACING;
+        if (title.cx != 0) title.cx += themed ? THEMED_ICON_TITLE_SPACING : BALLOON_ICON_TITLE_SPACING;
+        indent = title.cx;
         hOldFont = SelectObject (hdc, infoPtr->hTitleFont);
         DrawTextW(hdc, infoPtr->pszTitle, -1, &rcTitle, DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
         SelectObject (hdc, hOldFont);
-        title.cy = max(title.cy, rcTitle.bottom - rcTitle.top) + BALLOON_TITLE_TEXT_SPACING;
+        title.cy = max(title.cy, rcTitle.bottom - rcTitle.top) + (themed ? 0 : BALLOON_TITLE_TEXT_SPACING);
         title.cx += (rcTitle.right - rcTitle.left);
     }
     hOldFont = SelectObject (hdc, infoPtr->hFont);
     DrawTextW (hdc, infoPtr->szTipText, -1, &rc, uFlags);
     SelectObject (hdc, hOldFont);
+    if (themed)
+    {
+        RECT margins;
+
+        TOOLTIPS_GetThemeMargins(infoPtr, hdc, &margins);
+        ReleaseDC (infoPtr->hwndSelf, hdc);
+        lpSize->cx = max(indent + rc.right - rc.left, title.cx) + margins.left + margins.right;
+        lpSize->cy = title.cy + rc.bottom - rc.top + margins.top + margins.bottom;
+        return;
+    }
     ReleaseDC (infoPtr->hwndSelf, hdc);
 
     if ((style & TTS_BALLOON) || infoPtr->pszTitle)
@@ -1146,6 +1270,17 @@ TOOLTIPS_AdjustRect(TOOLTIPS_INFO *infoPtr, BOOL is_text, RECT *rect)
         return FALSE;
 
     sign = is_text ? 1 : -1;
+    if (!(GetWindowLongW(infoPtr->hwndSelf, GWL_STYLE) & TTS_BALLOON) && TOOLTIPS_IsThemed(infoPtr))
+    {
+        RECT margins;
+
+        TOOLTIPS_GetThemeMargins(infoPtr, NULL, &margins);
+        rect->left -= sign * margins.left;
+        rect->top -= sign * margins.top;
+        rect->right += sign * margins.right;
+        rect->bottom += sign * margins.bottom;
+        return TRUE;
+    }
     if ((GetWindowLongW(infoPtr->hwndSelf, GWL_STYLE) & TTS_BALLOON) || infoPtr->pszTitle)
         margin = BALLOON_TEXT_MARGIN;
     else
@@ -1864,6 +1999,9 @@ TOOLTIPS_Create (HWND hwnd)
 
     TOOLTIPS_SetDelayTime(infoPtr, TTDT_AUTOMATIC, 0);
 
+    COMCTL32_OpenThemeForWindow (hwnd, L"Tooltip");
+    TOOLTIPS_UpdateBorder (infoPtr);
+
     SetWindowPos (hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOZORDER | SWP_HIDEWINDOW | SWP_NOACTIVATE);
 
     return 0;
@@ -2304,6 +2442,14 @@ TOOLTIPS_WindowProc (HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
 
 	case WM_SETFONT:
 	    return TOOLTIPS_SetFont (infoPtr, (HFONT)wParam, LOWORD(lParam));
+
+	case WM_THEMECHANGED:
+	{
+	    LRESULT ret = COMCTL32_ThemeChanged (hwnd, L"Tooltip", TRUE, TRUE);
+
+	    TOOLTIPS_UpdateBorder (infoPtr);
+	    return ret;
+	}
 
 	case WM_SYSCOLORCHANGE:
 	    COMCTL32_RefreshSysColors();
