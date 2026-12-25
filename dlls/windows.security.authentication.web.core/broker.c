@@ -31,6 +31,8 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(webcore);
 
+BOOL CDECL __wine_elevation_enforced(void);  /* ntdll */
+
 #define BROKER_START_WAIT_MS 5000
 /* how long an answer is waited for: a silent request may refresh a token over the network; an interactive one lasts
  * as long as the sign-in window, which the broker closes after ten minutes */
@@ -118,6 +120,21 @@ static BOOL server_is_own_broker( HANDLE pipe, const SID *own )
     return ret;
 }
 
+/* The broker does not run elevated: where elevation is enforced, one that an elevated program starts ends at once, and
+ * waiting for its pipe would only delay the answer. */
+static BOOL may_start_broker( void )
+{
+    TOKEN_ELEVATION elevation = { 1 };
+    HANDLE token;
+    DWORD len;
+
+    if (!__wine_elevation_enforced()) return TRUE;
+    if (!OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY, &token )) return FALSE;
+    if (!GetTokenInformation( token, TokenElevation, &elevation, sizeof(elevation), &len )) elevation.TokenIsElevated = 1;
+    CloseHandle( token );
+    return !elevation.TokenIsElevated;
+}
+
 static BOOL start_broker( void )
 {
     static const WCHAR name[] = L"\\tokenbroker.exe";
@@ -126,6 +143,11 @@ static BOOL start_broker( void )
     WCHAR path[MAX_PATH];
     UINT len;
 
+    if (!may_start_broker())
+    {
+        WARN( "no token broker runs, and an elevated program does not start it\n" );
+        return FALSE;
+    }
     if (!(len = GetSystemDirectoryW( path, MAX_PATH )) || len + ARRAY_SIZE(name) > MAX_PATH) return FALSE;
     wcscat( path, name );
     if (!CreateProcessW( path, NULL, NULL, NULL, FALSE, CREATE_NO_WINDOW | DETACHED_PROCESS, NULL, NULL, &si, &pi ))
