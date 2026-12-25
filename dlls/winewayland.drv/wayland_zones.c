@@ -249,15 +249,33 @@ static void item_extents(void *data, struct xx_zone_item_v1 *item,
     if (!win) return;
     if (win->wayland_surface && win->wayland_surface->zone_item == item)
     {
+        /* with another frame the same Win32 place is another one for the compositor */
+        if (win->wayland_surface->zone_frame.left != left || win->wayland_surface->zone_frame.top != top)
+            win->wayland_surface->zone_following = FALSE;
         win->wayland_surface->zone_frame.left = left;
         win->wayland_surface->zone_frame.top = top;
     }
     wayland_win_data_release(win);
 }
 
+/* the window is where the compositor has put it (zone_following). A program that does not know the DPI takes the place in
+ * its own, larger units, so it comes out beside the given one: that is the given place then */
+static BOOL is_given_place(struct wayland_surface *surface)
+{
+    int x = surface->window.rect.left, y = surface->window.rect.top;
+
+    if (x == surface->zone_follow.x && y == surface->zone_follow.y) return TRUE;
+    if (!surface->zone_follow_pending || abs(x - surface->zone_follow.x) > surface->zone_follow_unit ||
+        abs(y - surface->zone_follow.y) > surface->zone_follow_unit) return FALSE;
+    surface->zone_follow.x = x;
+    surface->zone_follow.y = y;
+    return TRUE;
+}
+
 static void item_position(void *data, struct xx_zone_item_v1 *item, int32_t x, int32_t y)
 {
     struct wayland_win_data *win = wayland_win_data_get(data);
+    UINT dpi = NtUserGetDpiForWindow(data), raw_dpi, context;
     RECT rect;
     POINT point;
     if (!win) return;
@@ -336,6 +354,8 @@ static void item_position(void *data, struct xx_zone_item_v1 *item, int32_t x, i
     win->wayland_surface->zone_follow = point;
     win->wayland_surface->zone_follow_from.x = win->wayland_surface->window.rect.left;
     win->wayland_surface->zone_follow_from.y = win->wayland_surface->window.rect.top;
+    raw_dpi = NtUserGetWinMonitorDpi(data, MDT_RAW_DPI);
+    win->wayland_surface->zone_follow_unit = dpi && raw_dpi > dpi ? (raw_dpi + dpi - 1) / dpi : 0;
     win->wayland_surface->zone_following = win->wayland_surface->zone_follow_pending = TRUE;
     rect = win->rects.window;
     /* The Wayland surface may start inside the Win32 window rectangle. */
@@ -343,8 +363,13 @@ static void item_position(void *data, struct xx_zone_item_v1 *item, int32_t x, i
     point.y -= win->rects.visible.top - rect.top;
     wayland_win_data_release(win);
     if (point.x != rect.left || point.y != rect.top)
+    {
+        /* the place is in raw pixels, the thread's own coordinates can be scaled */
+        context = NtUserSetThreadDpiAwarenessContext(NTUSER_DPI_PER_MONITOR_AWARE);
         NtUserSetWindowPos(data, 0, point.x, point.y, 0, 0,
                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        NtUserSetThreadDpiAwarenessContext(context);
+    }
     /* Its thread has taken the place, or the program has refused or changed it (WM_WINDOWPOSCHANGING): then the compositor
      * is asked for the place where the window is. */
     if (!(win = wayland_win_data_get(data))) return;
@@ -352,8 +377,10 @@ static void item_position(void *data, struct xx_zone_item_v1 *item, int32_t x, i
     {
         struct wayland_surface *surface = win->wayland_surface;
 
+        BOOL given = is_given_place(surface);
+
         surface->zone_follow_pending = FALSE;
-        if (surface->window.rect.left != surface->zone_follow.x || surface->window.rect.top != surface->zone_follow.y)
+        if (!given)
         {
             wayland_zone_place(surface);
             wl_surface_commit(surface->wl_surface);
@@ -395,7 +422,7 @@ void wayland_zone_place(struct wayland_surface *surface)
      * output (BINT-109). A program that has moved its window elsewhere meanwhile does ask. */
     if (surface->zone_following)
     {
-        if (point.x == surface->zone_follow.x && point.y == surface->zone_follow.y) return;
+        if (is_given_place(surface)) return;
         if (surface->zone_follow_pending && point.x == surface->zone_follow_from.x && point.y == surface->zone_follow_from.y) return;
         surface->zone_following = FALSE;
     }
