@@ -604,8 +604,17 @@ static int grow_subkeys( struct key *key )
     return 1;
 }
 
-/* save a key without its subkeys to a text file */
-static void save_key( const struct key *key, const struct key *base, FILE *f )
+/* would the text be longer than max with this value too? By the least that the value takes, before it is written */
+static bool value_exceeds( const struct key_value *value, FILE *f, size_t max )
+{
+    long size = ftell( f );
+    bool string = value->type == REG_SZ || value->type == REG_EXPAND_SZ || value->type == REG_MULTI_SZ;
+
+    return size < 0 || size > max || (string ? value->len / 2 : (unsigned long long)value->len * 3) > max - size;
+}
+
+/* save a key without its subkeys to a text file; false when that would make it longer than max (0: no limit) */
+static bool save_key( const struct key *key, const struct key *base, FILE *f, size_t max )
 {
     int i;
 
@@ -632,7 +641,12 @@ static void save_key( const struct key *key, const struct key *base, FILE *f )
         fprintf( f, "\n" );
     }
     if (key->flags & KEY_SYMLINK) fputs( "#link\n", f );
-    for (i = 0; i <= key->last_value; i++) dump_value( &key->values[i], f );
+    for (i = 0; i <= key->last_value; i++)
+    {
+        if (max && value_exceeds( &key->values[i], f, max )) return false;
+        dump_value( &key->values[i], f );
+    }
+    return !max || ftell( f ) <= max;
 }
 
 /* does saving the subkeys save the key too? Not when all of them are volatile (B360) */
@@ -654,7 +668,7 @@ static void save_subkeys( const struct key *key, const struct key *base, FILE *f
     /* keys with no values but subkeys are saved implicitly by saving the subkeys */
     if ((key->last_value >= 0) || !has_saved_subkey( key ) || key->class || (key->flags & KEY_SYMLINK) ||
         key->obj.sd)
-        save_key( key, base, f );
+        save_key( key, base, f, 0 );
     for (i = 0; i <= key->last_subkey; i++) save_subkeys( key->subkeys[i], base, f );
 }
 
@@ -3394,23 +3408,24 @@ static const char * const volatile_user_left_out[] =
     "Software\\Wine\\Fonts\\Cache",
 };
 
-/* the volatile keys among a key and those below it, except the left out ones; returns how many. Each is written, also
- * one without values: the loader makes a key only below one that is there. */
-static unsigned int save_volatile_subkeys( const struct key *key, const struct key *base,
-                                           const struct key * const *left_out, unsigned int count, FILE *f )
+/* the volatile keys among a key and those below it, except the left out ones; adds to *keys how many. Each is written,
+ * also one without values: the loader makes a key only below one that is there. Stops, with false, once they take more
+ * than max: the text is in session 0's memory, and a user decides how much there is. */
+static bool save_volatile_subkeys( const struct key *key, const struct key *base, const struct key * const *left_out,
+                                   unsigned int count, size_t max, FILE *f, unsigned int *keys )
 {
-    unsigned int n, ret = 0;
+    unsigned int n;
     int i;
 
-    for (n = 0; n < count; n++) if (key == left_out[n]) return 0;
+    for (n = 0; n < count; n++) if (key == left_out[n]) return true;
     if (key->flags & KEY_VOLATILE)
     {
-        save_key( key, base, f );
-        ret++;
+        if (!save_key( key, base, f, max )) return false;
+        (*keys)++;
     }
     for (i = 0; i <= key->last_subkey; i++)
-        ret += save_volatile_subkeys( key->subkeys[i], base, left_out, count, f );
-    return ret;
+        if (!save_volatile_subkeys( key->subkeys[i], base, left_out, count, max, f, keys )) return false;
+    return true;
 }
 
 /* one hive's part of the file; 0 when the file cannot be written */
@@ -3418,9 +3433,10 @@ static int save_volatile_hive( const char *name, struct key *hive, const char * 
                                size_t max, uid_t uid, pid_t pid, unsigned long long start, FILE *out )
 {
     const struct key *left_out[64];
-    unsigned int i, found = 0, keys;
+    unsigned int i, found = 0, keys = 0;
     char *text = NULL;
     size_t size = 0;
+    bool fits;
     FILE *f;
     int ret;
 
@@ -3437,21 +3453,17 @@ static int save_volatile_hive( const char *name, struct key *hive, const char * 
     }
     if (!(f = open_memstream( &text, &size ))) return 0;
     fprintf( f, "WINE REGISTRY Version 2\n" );
-    keys = save_volatile_subkeys( hive, hive, left_out, found, f );
+    fits = save_volatile_subkeys( hive, hive, left_out, found, max, f, &keys );
     ret = !ferror( f );
     if (fclose( f )) ret = 0;
-    if (ret && keys)
+    if (ret && !fits)
+        fprintf( stderr, "session0: %s has more than %zu bytes of volatile keys: they are not kept\n", name, max );
+    else if (ret && keys)
     {
-        if (size > max)
-            fprintf( stderr, "session0: %s has %zu bytes of volatile keys, more than %zu: they are not kept\n",
-                     name, size, max );
-        else
-        {
-            fprintf( out, "%s %u %d %llu %zu\n", name, (unsigned int)uid, (int)pid, start, size );
-            fwrite( text, size, 1, out );
-            fputc( '\n', out );
-            ret = !ferror( out );
-        }
+        fprintf( out, "%s %u %d %llu %zu\n", name, (unsigned int)uid, (int)pid, start, size );
+        fwrite( text, size, 1, out );
+        fputc( '\n', out );
+        ret = !ferror( out );
     }
     free( text );
     return ret;
@@ -3601,13 +3613,15 @@ static void load_volatile_keys(void)
 {
     static const char header[] = VOLATILE_FILE_VERSION " ";
     const char *path = session0_volatile_path();
-    char boot[64], *text = NULL, *p, *end;
+    char tmp[PATH_MAX], boot[64], *text = NULL, *p, *end;
     struct stat st;
     size_t used = 0;
     ssize_t n;
     int fd;
 
-    if (!path || (fd = open( path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC )) == -1) return;
+    if (!path) return;
+    if (snprintf( tmp, sizeof(tmp), "%s.tmp", path ) < sizeof(tmp)) unlink( tmp );  /* of one killed while it wrote */
+    if ((fd = open( path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC )) == -1) return;
     unlink( path );
     if (!fstat( fd, &st ) && S_ISREG( st.st_mode ) && st.st_uid == geteuid() && !(st.st_mode & 077) && st.st_size > 0 &&
         (text = malloc( st.st_size + 1 )))
