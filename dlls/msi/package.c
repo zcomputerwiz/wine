@@ -626,6 +626,33 @@ done:
     free(version);
 }
 
+static void set_shell_folders( MSIPACKAGE *package )
+{
+    static const struct
+    {
+        const WCHAR *name;
+        int user, common;
+    }
+    folders[] =
+    {
+        { L"StartMenuFolder", CSIDL_STARTMENU, CSIDL_COMMON_STARTMENU },
+        { L"StartupFolder", CSIDL_STARTUP, CSIDL_COMMON_STARTUP },
+        { L"DesktopFolder", CSIDL_DESKTOPDIRECTORY, CSIDL_COMMON_DESKTOPDIRECTORY },
+        { L"ProgramMenuFolder", CSIDL_PROGRAMS, CSIDL_COMMON_PROGRAMS },
+    };
+    BOOL machine = msi_get_property_int( package->db, L"ALLUSERS", 0 ) == 1;
+    WCHAR path[MAX_PATH + 1];
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(folders); i++)
+    {
+        if (FAILED(SHGetFolderPathW( NULL, machine ? folders[i].common : folders[i].user, NULL, 0, path )))
+            continue;
+        lstrcatW( path, L"\\" );
+        msi_set_property( package->db, folders[i].name, path, -1 );
+    }
+}
+
 static VOID set_installer_properties(MSIPACKAGE *package)
 {
     WCHAR *ptr;
@@ -662,29 +689,9 @@ static VOID set_installer_properties(MSIPACKAGE *package)
     lstrcatW(pth, L"\\");
     msi_set_property( package->db, L"SendToFolder", pth, -1 );
 
-    SHGetFolderPathW(NULL, CSIDL_STARTMENU, NULL, 0, pth);
-    lstrcatW(pth, L"\\");
-    msi_set_property( package->db, L"StartMenuFolder", pth, -1 );
-
-    SHGetFolderPathW(NULL, CSIDL_STARTUP, NULL, 0, pth);
-    lstrcatW(pth, L"\\");
-    msi_set_property( package->db, L"StartupFolder", pth, -1 );
-
     SHGetFolderPathW(NULL, CSIDL_TEMPLATES, NULL, 0, pth);
     lstrcatW(pth, L"\\");
     msi_set_property( package->db, L"TemplateFolder", pth, -1 );
-
-    if (msi_get_property_int( package->db, L"ALLUSERS", 0 ) == 1)
-        SHGetFolderPathW(NULL, CSIDL_COMMON_DESKTOPDIRECTORY, NULL, 0, pth);
-    else
-        SHGetFolderPathW(NULL, CSIDL_DESKTOP, NULL, 0, pth);
-    lstrcatW(pth, L"\\");
-    msi_set_property( package->db, L"DesktopFolder", pth, -1 );
-
-    /* FIXME: set to AllUsers profile path if ALLUSERS is set */
-    SHGetFolderPathW(NULL, CSIDL_PROGRAMS, NULL, 0, pth);
-    lstrcatW(pth, L"\\");
-    msi_set_property( package->db, L"ProgramMenuFolder", pth, -1 );
 
     SHGetFolderPathW(NULL, CSIDL_ADMINTOOLS, NULL, 0, pth);
     lstrcatW(pth, L"\\");
@@ -970,13 +977,16 @@ void msi_adjust_privilege_properties( MSIPACKAGE *package )
     /* FIXME: this should depend on the user's privileges */
     if (msi_get_property_int( package->db, L"ALLUSERS", 0 ) == 2)
     {
-        TRACE("resetting ALLUSERS property from 2 to 1\n");
-        msi_set_property( package->db, L"ALLUSERS", L"1", -1 );
+        WCHAR *per_user = msi_dup_property( package->db, L"MSIINSTALLPERUSER" );
+
+        msi_set_property( package->db, L"ALLUSERS", per_user && !wcscmp( per_user, L"1" ) ? NULL : L"1", -1 );
+        free( per_user );
     }
     msi_set_property( package->db, L"AdminUser", L"1", -1 );
     msi_set_property( package->db, L"Privileged", L"1", -1 );
     msi_set_property( package->db, L"MsiRunningElevated", L"1", -1 );
     msi_set_property( package->db, L"MsiTrueAdminUser", L"1", -1 );
+    set_shell_folders( package );
 }
 
 MSIPACKAGE *MSI_CreatePackage( MSIDATABASE *db )
@@ -1280,8 +1290,7 @@ static WCHAR *get_product_code( MSIDATABASE *db )
 
 /* Is installing this package file going to be a per-machine install (what msi_set_context decides later, from the
  * package file alone, because a limited token cannot open the package for the install: opening copies it into the
- * machine's Installer directory)? The product is installed per machine already, or ALLUSERS is 1 or 2 on the command
- * line or in the package. */
+ * machine's Installer directory)? Apply the command-line overrides before resolving the installation context. */
 BOOL msi_package_file_is_machine( const WCHAR *path, const WCHAR *props )
 {
     MSIDATABASE *db;
@@ -1290,7 +1299,7 @@ BOOL msi_package_file_is_machine( const WCHAR *path, const WCHAR *props )
     WCHAR *code, *value;
     UINT len;
     int allusers = 0;
-    BOOL machine;
+    BOOL machine, per_user;
 
     if (!path || !path[0] || path[0] == '#' || GetFileAttributesW( path ) == INVALID_FILE_ATTRIBUTES) return FALSE;
     if (MSI_OpenDatabaseW( path, MSIDBOPEN_READONLY, &db ) != ERROR_SUCCESS) return FALSE;
@@ -1301,8 +1310,14 @@ BOOL msi_package_file_is_machine( const WCHAR *path, const WCHAR *props )
     {
         if ((value = get_property( db, L"ALLUSERS" ))) allusers = wcstol( value, NULL, 10 );
         free( value );
-        if (props && (opt = msi_get_command_line_option( props, L"ALLUSERS", &len )) && len == 1) allusers = opt[0] - '0';
-        machine = allusers == 1 || allusers == 2;
+        if (props && (opt = msi_get_command_line_option( props, L"ALLUSERS", &len )))
+            allusers = len == 1 ? opt[0] - '0' : 0;
+        value = get_property( db, L"MSIINSTALLPERUSER" );
+        per_user = value && !wcscmp( value, L"1" );
+        free( value );
+        if (props && (opt = msi_get_command_line_option( props, L"MSIINSTALLPERUSER", &len )))
+            per_user = len == 1 && opt[0] == '1';
+        machine = allusers == 1 || (allusers == 2 && !per_user);
     }
     free( code );
     msiobj_release( &db->hdr );
