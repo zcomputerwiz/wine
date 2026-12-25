@@ -73,6 +73,7 @@ extern struct token *token_create_first_interactive( unsigned int session_id );
 /* copy the authentication (logon) id from src to dst */
 extern void token_copy_auth_id( struct token *dst, const struct token *src );
 extern int token_service_account( const struct token *token );
+extern int token_user_service_account( const struct token *token );
 extern int token_is_session_service( struct token *token );
 extern int token_is_elevated( struct token *token );
 extern int token_keeps_system_group( struct token *token );

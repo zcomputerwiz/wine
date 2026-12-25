@@ -1512,16 +1512,23 @@ int token_is_session_service( struct token *token )
     return token && token_sid_present( token, &session_service_sid, TRUE );
 }
 
-/* which system role account the user of a token is (SERVICE_ACCOUNT_*), or -1 */
+/* whose token is it: the system role account that its user is (SERVICE_ACCOUNT_*), or -1. By the SID alone, also when the
+ * user counts for denial only: what the token may do as that account is token_service_account's question */
+int token_user_service_account( const struct token *token )
+{
+    if (equal_sid( token->user, &local_system_sid )) return SERVICE_ACCOUNT_SYSTEM;
+    if (equal_sid( token->user, &local_service_sid )) return SERVICE_ACCOUNT_LOCAL_SERVICE;
+    if (equal_sid( token->user, &network_service_sid )) return SERVICE_ACCOUNT_NETWORK_SERVICE;
+    return -1;
+}
+
+/* which system role account a token may act as (SERVICE_ACCOUNT_*), or -1 */
 int token_service_account( const struct token *token )
 {
     /* B201: a token whose user filtering disabled is no account at all for the system-role gates (fail closed): on
      * Windows a SYSTEM token restricted with SYSTEM disabled, a sandboxed child's, cannot act as SYSTEM */
     if (token->user_deny_only) return -1;
-    if (equal_sid( token->user, &local_system_sid )) return SERVICE_ACCOUNT_SYSTEM;
-    if (equal_sid( token->user, &local_service_sid )) return SERVICE_ACCOUNT_LOCAL_SERVICE;
-    if (equal_sid( token->user, &network_service_sid )) return SERVICE_ACCOUNT_NETWORK_SERVICE;
-    return -1;
+    return token_user_service_account( token );
 }
 
 /* The token of an elevated process is only for SYSTEM and Administrators (enabled in the full token only, deny-only
@@ -3639,8 +3646,12 @@ DECL_HANDLER(create_linked_token)
  * build, so the description uses native layout: a header, then the user, owner and primary group SIDs, the
  * AppContainer SID when there is one, the groups, the privileges, the restricting SIDs and the capabilities
  * (each a 32-bit attribute word and a SID, privileges as luid_attr), then the default DACL. Every item is a
- * multiple of 4 bytes long. */
+ * multiple of 4 bytes long. Last a word of WEX_TOKEN_DESC_* flags, only when one is set: a server from before them
+ * refuses such a description by its length, and this one refuses a flag that it does not know, so a restriction is
+ * never dropped in silence. */
 #define WEX_TOKEN_DESC_MAGIC 0x31544458  /* "XDT1" */
+#define WEX_TOKEN_DESC_USER_DENY_ONLY 0x1  /* the user counts for denial only (B201) */
+#define WEX_TOKEN_DESC_KNOWN_FLAGS    0x1
 
 struct wex_token_desc
 {
@@ -3687,6 +3698,7 @@ data_size_t token_describe( struct token *token, void *data, data_size_t size )
     struct privilege *priv;
     char *buf = data;
     data_size_t pos = sizeof(hdr);
+    unsigned int flags = token->user_deny_only ? WEX_TOKEN_DESC_USER_DENY_ONLY : 0;
 
     memset( &hdr, 0, sizeof(hdr) );
     hdr.magic = WEX_TOKEN_DESC_MAGIC;
@@ -3714,6 +3726,7 @@ data_size_t token_describe( struct token *token, void *data, data_size_t size )
     pos = desc_put_groups( buf, pos, size, &token->restricted_sids, &hdr.restricted_count );
     pos = desc_put_groups( buf, pos, size, &token->capabilities, &hdr.capability_count );
     if (token->default_dacl) pos = desc_put( buf, pos, size, token->default_dacl, token->default_dacl->size );
+    if (flags) pos = desc_put( buf, pos, size, &flags, sizeof(flags) );
     hdr.size = pos;
     desc_put( buf, 0, size, &hdr, sizeof(hdr) );
     return pos;
@@ -3873,7 +3886,8 @@ static int sid_in_nt_authority( const struct sid *sid )
 
 /* a session's system role (SYSTEM, LocalService, NetworkService described by a user's server) becomes the account
  * whose uid runs it: the user SID is the account's, the service SID stays only as a deny-only group (so a deny ACE
- * still matches it, an allow ACE no longer does). Nonzero when the user was such an account. */
+ * still matches it, an allow ACE no longer does). A user for denial only stays one, as the account. Nonzero when the
+ * user was such an account. */
 int token_map_service_user( struct token *token, const unsigned int subauth[5] )
 {
     struct sid account = { SID_REVISION, 5, SECURITY_NT_AUTHORITY,
@@ -3882,7 +3896,7 @@ int token_map_service_user( struct token *token, const unsigned int subauth[5] )
     struct group *group;
     size_t size;
 
-    if (token_service_account( token ) == -1) return 0;
+    if (token_user_service_account( token ) == -1) return 0;
     if (!(user = memdup( &account, sid_len( &account )))) return 0;
     size = max( offsetof( struct group, sid.sub_auth[old->sub_count] ), sizeof(*group) );
     if (!(group = mem_alloc( size )))
@@ -4097,7 +4111,8 @@ static int token_has_service_group( struct token *token )
  *   never a token from another server's link, nor a system role in a user's server (it counts as the user, E1);
  * - elevated administrator: a real user (not one of those accounts, no SERVICE group or service SID) with
  *   Administrators enabled, High integrity or more and a token that is not the limited one (T1 believes it);
- * - user: anyone else authenticated (the service accounts and service groups of a link-bound token included);
+ * - user: anyone else authenticated (the service accounts and service groups of a link-bound token included), and every
+ *   token whose user is for denial only, whatever its groups are: it gave up what the other classes stand for;
  * - none: no token, or anonymous. */
 unsigned int token_caller_class( struct token *token )
 {
@@ -4105,6 +4120,7 @@ unsigned int token_caller_class( struct token *token )
     int service_account;
 
     if (!token || equal_sid( token->user, &anonymous_sid )) return WEX_CALLER_NONE;
+    if (token->user_deny_only) return WEX_CALLER_USER;
     /* B132: a session's system role over a link, which session 0 maps to its account: only the server can tell it
      * from the user's own token. Only code that asks for this class sees it (R9's B0) */
     if (token->link_bound && token->session_system) return WEX_CALLER_SESSION_SYSTEM;
@@ -4135,7 +4151,7 @@ struct token *token_create_described( const void *data, data_size_t size )
     const struct acl *dacl;
     struct token *token;
     data_size_t pos = sizeof(hdr), privs_pos;
-    unsigned int i;
+    unsigned int i, flags;
 
     if (size < sizeof(hdr)) return NULL;
     memcpy( &hdr, buf, sizeof(hdr) );
@@ -4174,6 +4190,13 @@ struct token *token_create_described( const void *data, data_size_t size )
         if (!acl_is_valid( dacl, hdr.dacl_size ) || dacl->size != hdr.dacl_size) goto error;
         if (!(token->default_dacl = memdup( dacl, hdr.dacl_size ))) goto error;
         pos += hdr.dacl_size;
+    }
+    if (size - pos == sizeof(flags))
+    {
+        memcpy( &flags, buf + pos, sizeof(flags) );
+        if (!flags || (flags & ~WEX_TOKEN_DESC_KNOWN_FLAGS)) goto error;
+        if (flags & WEX_TOKEN_DESC_USER_DENY_ONLY) token->user_deny_only = 1;
+        pos += sizeof(flags);
     }
     if (pos != size) goto error;
     return token;
