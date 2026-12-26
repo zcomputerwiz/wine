@@ -2030,7 +2030,8 @@ BOOL WINAPI SHObjectProperties(HWND hwnd, DWORD dwType, LPCWSTR szObject, LPCWST
         return TRUE;
     }
 
-    if (dwType == SHOP_FILEPATH && szObject && PathIsRootW(szObject))
+    if (dwType == SHOP_FILEPATH && szObject &&
+        PathGetDriveNumberW(szObject) >= 0 && PathIsRootW(szObject))
     {
         show_drive_properties(hwnd, szObject);
         return TRUE;

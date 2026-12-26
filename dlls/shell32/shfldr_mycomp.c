@@ -1004,6 +1004,9 @@ struct drive_info_job
     DWORD fs_flags;
     WCHAR label[MAX_PATH];
     WCHAR fs_name[64];
+    WCHAR type_name[64];
+    WCHAR caption[MAX_PATH];
+    HICON icon;
     ULARGE_INTEGER free_bytes;
     ULARGE_INTEGER total_bytes;
 };
@@ -1026,6 +1029,7 @@ static void drive_info_job_release(struct drive_info_job *job)
     if (!job) return;
     if (InterlockedDecrement(&job->ref) == 0)
     {
+        if (job->icon) DestroyIcon(job->icon);
         DeleteCriticalSection(&job->cs);
         free(job);
     }
@@ -1045,6 +1049,9 @@ static DWORD WINAPI drive_info_worker(LPVOID param)
 {
     struct drive_info_job *job = param;
     WCHAR label[MAX_PATH] = {0}, fs_name[64] = {0};
+    WCHAR type_name[64] = {0}, caption[MAX_PATH] = {0};
+    SHFILEINFOW shinfo;
+    HICON icon = NULL;
     DWORD fs_flags = 0;
     ULARGE_INTEGER avail = {{0}}, total = {{0}}, free_b = {{0}};
     BOOL got_vol = FALSE, got_space = FALSE;
@@ -1052,6 +1059,17 @@ static DWORD WINAPI drive_info_worker(LPVOID param)
     HWND hwnd;
 
     drive_type = GetDriveTypeW(job->root);
+    drive_type_name(job->root, type_name, ARRAY_SIZE(type_name));
+    if (!InterlockedCompareExchange(&job->cancel, 0, 0))
+    {
+        HRESULT com_hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+        if (SHGetFileInfoW(job->root, 0, &shinfo, sizeof(shinfo), SHGFI_ICON | SHGFI_LARGEICON))
+            icon = shinfo.hIcon;
+        if (!InterlockedCompareExchange(&job->cancel, 0, 0) &&
+            SHGetFileInfoW(job->root, 0, &shinfo, sizeof(shinfo), SHGFI_DISPLAYNAME) && shinfo.szDisplayName[0])
+            lstrcpynW(caption, shinfo.szDisplayName, ARRAY_SIZE(caption));
+        if (SUCCEEDED(com_hr)) CoUninitialize();
+    }
     if (!InterlockedCompareExchange(&job->cancel, 0, 0))
     {
         got_vol = GetVolumeInformationW(job->root, label, ARRAY_SIZE(label),
@@ -1071,13 +1089,16 @@ static DWORD WINAPI drive_info_worker(LPVOID param)
     job->fs_flags = fs_flags;
     lstrcpynW(job->label, label, ARRAY_SIZE(job->label));
     lstrcpynW(job->fs_name, fs_name, ARRAY_SIZE(job->fs_name));
+    lstrcpynW(job->type_name, type_name, ARRAY_SIZE(job->type_name));
+    lstrcpynW(job->caption, caption, ARRAY_SIZE(job->caption));
+    if (job->icon) DestroyIcon(job->icon);
+    job->icon = icon;
     job->free_bytes = free_b;
     job->total_bytes = total;
     hwnd = (!InterlockedCompareExchange(&job->cancel, 0, 0)) ? job->hwnd : NULL;
-    LeaveCriticalSection(&job->cs);
-
     if (hwnd)
         PostMessageW(hwnd, WM_APP_DRIVE_INFO, 0, (LPARAM)job);
+    LeaveCriticalSection(&job->cs);
 
     drive_info_job_release(job);
     return 0;
@@ -1223,7 +1244,8 @@ static void draw_drive_pie(HDC hdc, const RECT *rc, const struct drive_propertie
 
 static void apply_drive_info(HWND dlg, struct drive_properties_info *props, struct drive_info_job *job)
 {
-    WCHAR type_name[64], buf[128], short_buf[64];
+    WCHAR type_name[64], caption[MAX_PATH], buf[128], short_buf[64];
+    HICON icon = NULL;
     BOOL got_vol, got_space, can_rename = FALSE;
     UINT drive_type;
     DWORD fs_flags;
@@ -1237,11 +1259,22 @@ static void apply_drive_info(HWND dlg, struct drive_properties_info *props, stru
     fs_flags = job->fs_flags;
     lstrcpynW(label, job->label, ARRAY_SIZE(label));
     lstrcpynW(fs_name, job->fs_name, ARRAY_SIZE(fs_name));
+    lstrcpynW(type_name, job->type_name, ARRAY_SIZE(type_name));
+    lstrcpynW(caption, job->caption, ARRAY_SIZE(caption));
+    icon = job->icon;
+    job->icon = NULL;
     free_b = job->free_bytes;
     total_b = job->total_bytes;
     LeaveCriticalSection(&job->cs);
 
-    drive_type_name(props->root, type_name, ARRAY_SIZE(type_name));
+    if (icon)
+    {
+        SendDlgItemMessageW(dlg, IDC_DPROP_ICON, STM_SETICON, (WPARAM)icon, 0);
+        if (props->icon) DestroyIcon(props->icon);
+        props->icon = icon;
+    }
+    if (caption[0])
+        SendMessageW(GetParent(dlg), PSM_SETTITLEW, PSH_PROPTITLE, (LPARAM)caption);
     SetDlgItemTextW(dlg, IDC_DPROP_TYPE, type_name);
 
     if (got_vol)
@@ -1316,25 +1349,19 @@ static INT_PTR CALLBACK drive_properties_proc(HWND dlg, UINT msg, WPARAM wparam,
     case WM_INITDIALOG:
     {
         LPPROPSHEETPAGEW page = (LPPROPSHEETPAGEW)lparam;
-        SHFILEINFOW shinfo;
-        WCHAR letter_buf[32], type_name[64];
+        WCHAR letter_buf[32];
         struct drive_info_job *job;
         HANDLE thread;
 
         props = (struct drive_properties_info *)page->lParam;
         SetWindowLongPtrW(dlg, DWLP_USER, (LONG_PTR)props);
 
-        if (SHGetFileInfoW(props->root, 0, &shinfo, sizeof(shinfo), SHGFI_ICON | SHGFI_LARGEICON) && shinfo.hIcon)
-        {
-            SendDlgItemMessageW(dlg, IDC_DPROP_ICON, STM_SETICON, (WPARAM)shinfo.hIcon, 0);
-            props->icon = shinfo.hIcon;
-        }
-        drive_type_name(props->root, type_name, ARRAY_SIZE(type_name));
-        SetDlgItemTextW(dlg, IDC_DPROP_TYPE, type_name);
+        SetDlgItemTextW(dlg, IDC_DPROP_TYPE, L"");
         SetDlgItemTextW(dlg, IDC_DPROP_FS, L"");
         swprintf(letter_buf, ARRAY_SIZE(letter_buf), L"Drive %c", towupper(props->root[0]));
         SetDlgItemTextW(dlg, IDC_DPROP_LETTER, letter_buf);
 
+        SendDlgItemMessageW(dlg, IDC_DPROP_LABEL, EM_LIMITTEXT, 32, 0);
         EnableWindow(GetDlgItem(dlg, IDC_DPROP_LABEL), FALSE);
         EnableWindow(GetDlgItem(dlg, IDC_DPROP_CLEANUP), FALSE);
         EnableWindow(GetDlgItem(dlg, IDC_DPROP_COMPRESS), FALSE);
@@ -1410,8 +1437,17 @@ static INT_PTR CALLBACK drive_properties_proc(HWND dlg, UINT msg, WPARAM wparam,
                 }
                 else
                 {
+                    DWORD err = GetLastError();
+                    WCHAR msg[512], title[64];
                     WARN("SetVolumeLabelW(%s, %s) failed: %lu\n",
-                         debugstr_w(props->root), debugstr_w(new_label), GetLastError());
+                         debugstr_w(props->root), debugstr_w(new_label), err);
+                    if (!FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                                        NULL, err, 0, msg, ARRAY_SIZE(msg), NULL))
+                        swprintf(msg, ARRAY_SIZE(msg), L"Could not rename the drive (error %lu).", err);
+                    swprintf(title, ARRAY_SIZE(title), L"Error Renaming Drive");
+                    MessageBoxW(dlg, msg, title, MB_OK | MB_ICONERROR);
+                    SetWindowLongPtrW(dlg, DWLP_MSGRESULT, PSNRET_INVALID);
+                    return TRUE;
                 }
             }
             return TRUE;
@@ -1486,13 +1522,8 @@ void show_drive_properties(HWND hwnd, const WCHAR *root)
     WCHAR caption[MAX_PATH];
     HPROPSHEETPAGE pages[1];
     PROPSHEETHEADERW psh = {0};
-    SHFILEINFOW info;
 
-    if (SHGetFileInfoW(root, 0, &info, sizeof(info), SHGFI_DISPLAYNAME) && info.szDisplayName[0])
-        lstrcpynW(caption, info.szDisplayName, ARRAY_SIZE(caption));
-    else
-        lstrcpynW(caption, root, ARRAY_SIZE(caption));
-
+    lstrcpynW(caption, root, ARRAY_SIZE(caption));
     psh.dwSize = sizeof(psh);
     psh.dwFlags = PSH_PROPTITLE;
     psh.hwndParent = hwnd;

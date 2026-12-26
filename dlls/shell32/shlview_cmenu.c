@@ -1083,24 +1083,33 @@ static BOOL file_id_set_insert(struct file_id_set *set, ULONGLONG vol, ULONGLONG
     return TRUE;
 }
 
+struct dir_stack_entry
+{
+    WCHAR *path;
+    BOOL follow_reparse;
+};
+
 struct dir_stack
 {
-    WCHAR **items;
+    struct dir_stack_entry *items;
     size_t count;
     size_t cap;
 };
 
-static BOOL dir_stack_push(struct dir_stack *st, WCHAR *path)
+static BOOL dir_stack_push(struct dir_stack *st, WCHAR *path, BOOL follow_reparse)
 {
+    if (!path) return FALSE;
     if (st->count == st->cap)
     {
         size_t new_cap = st->cap ? st->cap * 2 : 64;
-        WCHAR **ni = realloc(st->items, new_cap * sizeof(*ni));
+        struct dir_stack_entry *ni = realloc(st->items, new_cap * sizeof(*ni));
         if (!ni) { free(path); return FALSE; }
         st->items = ni;
         st->cap = new_cap;
     }
-    st->items[st->count++] = path;
+    st->items[st->count].path = path;
+    st->items[st->count].follow_reparse = follow_reparse;
+    st->count++;
     return TRUE;
 }
 
@@ -1155,11 +1164,19 @@ struct folder_size_job
     HWND hwnd;
     volatile LONG cancel;
     volatile LONG update_pending;
-    HANDLE cancel_event;
     WCHAR **roots;
     UINT root_count;
     BOOL include_root_items;
+    BOOL is_multi;
+    BOOL meta_done;
     BOOL done;
+    UINT top_files;
+    UINT top_folders;
+    DWORD all_set;
+    DWORD any_set;
+    WCHAR type_text[128];
+    WCHAR location_text[MAX_PATH + 16];
+    HICON icon;
     ULONGLONG size;
     ULONGLONG size_on_disk;
     ULONGLONG files;
@@ -1173,7 +1190,7 @@ static void folder_size_job_release(struct folder_size_job *job)
     {
         for (UINT i = 0; i < job->root_count; i++) free(job->roots[i]);
         free(job->roots);
-        if (job->cancel_event) CloseHandle(job->cancel_event);
+        if (job->icon) DestroyIcon(job->icon);
         DeleteCriticalSection(&job->cs);
         free(job);
     }
@@ -1186,7 +1203,6 @@ static void folder_size_job_cancel(struct folder_size_job *job)
     job->hwnd = NULL;
     InterlockedExchange(&job->cancel, 1);
     LeaveCriticalSection(&job->cs);
-    if (job->cancel_event) SetEvent(job->cancel_event);
     folder_size_job_release(job);
 }
 
@@ -1202,10 +1218,9 @@ static void folder_size_job_publish(struct folder_size_job *job, ULONGLONG size,
     job->folders = folders;
     if (done) job->done = TRUE;
     hwnd = (!InterlockedCompareExchange(&job->cancel, 0, 0)) ? job->hwnd : NULL;
-    LeaveCriticalSection(&job->cs);
-
     if (hwnd && (done || InterlockedExchange(&job->update_pending, 1) == 0))
         PostMessageW(hwnd, WM_APP_FOLDER_SIZE, 0, (LPARAM)job);
+    LeaveCriticalSection(&job->cs);
 }
 
 static DWORD WINAPI folder_size_worker(LPVOID param)
@@ -1220,6 +1235,69 @@ static DWORD WINAPI folder_size_worker(LPVOID param)
 
     if (!buf) goto out;
 
+    if (job->is_multi)
+    {
+        HRESULT com_hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+        SHFILEINFOW shinfo;
+        UINT top_files = 0, top_folders = 0;
+        BOOL same_dir = TRUE, same_type = TRUE;
+        WCHAR first_dir[MAX_PATH] = {0}, first_type[80] = {0};
+        WCHAR type_text[128] = {0}, location_text[MAX_PATH + 16] = {0};
+        DWORD all_set = ~0u, any_set = 0;
+        HICON icon = NULL;
+
+        for (UINT i = 0; i < job->root_count && !InterlockedCompareExchange(&job->cancel, 0, 0); i++)
+        {
+            WCHAR item_dir[MAX_PATH], *p;
+            DWORD a = GetFileAttributesW(job->roots[i]);
+            if (a != INVALID_FILE_ATTRIBUTES)
+            {
+                if (a & FILE_ATTRIBUTE_DIRECTORY) top_folders++;
+                else top_files++;
+                all_set &= a;
+                any_set |= a;
+            }
+            lstrcpynW(item_dir, job->roots[i], ARRAY_SIZE(item_dir));
+            if ((p = wcsrchr(item_dir, '\\'))) *p = 0;
+            if (i == 0) lstrcpynW(first_dir, item_dir, ARRAY_SIZE(first_dir));
+            else if (wcsicmp(first_dir, item_dir)) same_dir = FALSE;
+
+            if (same_type && SHGetFileInfoW(job->roots[i], 0, &shinfo, sizeof(shinfo), SHGFI_TYPENAME))
+            {
+                if (i == 0) lstrcpynW(first_type, shinfo.szTypeName, ARRAY_SIZE(first_type));
+                else if (wcsicmp(first_type, shinfo.szTypeName)) same_type = FALSE;
+            }
+        }
+        if (all_set == ~0u) all_set = 0;
+
+        if (same_type && first_type[0])
+            swprintf(type_text, ARRAY_SIZE(type_text), L"All of type %s", first_type);
+        else
+            lstrcpynW(type_text, L"Multiple Types", ARRAY_SIZE(type_text));
+
+        if (same_dir && first_dir[0])
+            swprintf(location_text, ARRAY_SIZE(location_text), L"All in %s", first_dir);
+
+        if (job->root_count && !InterlockedCompareExchange(&job->cancel, 0, 0) &&
+            SHGetFileInfoW(job->roots[0], 0, &shinfo, sizeof(shinfo), SHGFI_ICON))
+            icon = shinfo.hIcon;
+
+        EnterCriticalSection(&job->cs);
+        job->top_files = top_files;
+        job->top_folders = top_folders;
+        job->all_set = all_set;
+        job->any_set = any_set;
+        lstrcpynW(job->type_text, type_text, ARRAY_SIZE(job->type_text));
+        lstrcpynW(job->location_text, location_text, ARRAY_SIZE(job->location_text));
+        if (job->icon) DestroyIcon(job->icon);
+        job->icon = icon;
+        job->meta_done = TRUE;
+        if (!InterlockedCompareExchange(&job->cancel, 0, 0) && job->hwnd)
+            PostMessageW(job->hwnd, WM_APP_FOLDER_SIZE, 0, (LPARAM)job);
+        LeaveCriticalSection(&job->cs);
+        if (SUCCEEDED(com_hr)) CoUninitialize();
+    }
+
     for (UINT i = 0; i < job->root_count && !InterlockedCompareExchange(&job->cancel, 0, 0); i++)
     {
         DWORD attr = GetFileAttributesW(job->roots[i]);
@@ -1227,8 +1305,7 @@ static DWORD WINAPI folder_size_worker(LPVOID param)
         if (attr & FILE_ATTRIBUTE_DIRECTORY)
         {
             if (job->include_root_items) folders++;
-            if (job->include_root_items && (attr & FILE_ATTRIBUTE_REPARSE_POINT)) continue;
-            dir_stack_push(&stack, wcsdup(job->roots[i]));
+            dir_stack_push(&stack, wcsdup(job->roots[i]), TRUE);
         }
         else
         {
@@ -1254,7 +1331,8 @@ static DWORD WINAPI folder_size_worker(LPVOID param)
 
     while (stack.count && !InterlockedCompareExchange(&job->cancel, 0, 0))
     {
-        WCHAR *dir = stack.items[--stack.count];
+        struct dir_stack_entry entry = stack.items[--stack.count];
+        WCHAR *dir = entry.path;
         UNICODE_STRING nt_name;
         OBJECT_ATTRIBUTES attr;
         IO_STATUS_BLOCK io;
@@ -1262,7 +1340,9 @@ static DWORD WINAPI folder_size_worker(LPVOID param)
         HANDLE hdir;
         NTSTATUS st;
         BOOL restart = TRUE;
+        ULONG open_opts = FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT;
 
+        if (!entry.follow_reparse) open_opts |= FILE_OPEN_REPARSE_POINT;
         if (!RtlDosPathNameToNtPathName_U(dir, &nt_name, NULL, NULL))
         {
             free(dir);
@@ -1270,8 +1350,7 @@ static DWORD WINAPI folder_size_worker(LPVOID param)
         }
         InitializeObjectAttributes(&attr, &nt_name, OBJ_CASE_INSENSITIVE, NULL, NULL);
         st = NtOpenFile(&hdir, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE, &attr, &io,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                        FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT);
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, open_opts);
         RtlFreeUnicodeString(&nt_name);
         if (st)
         {
@@ -1283,7 +1362,7 @@ static DWORD WINAPI folder_size_worker(LPVOID param)
         if (GetFileInformationByHandle(hdir, &bhfi))
         {
             ULONGLONG file_id = ((ULONGLONG)bhfi.nFileIndexHigh << 32) | bhfi.nFileIndexLow;
-            if ((bhfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+            if ((!entry.follow_reparse && (bhfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) ||
                 !file_id_set_insert(&visited, bhfi.dwVolumeSerialNumber, file_id))
             {
                 NtClose(hdir);
@@ -1319,7 +1398,7 @@ static DWORD WINAPI folder_size_worker(LPVOID param)
                         if (!(info->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
                         {
                             WCHAR *child = join_child_path(dir, info->FileName, name_chars);
-                            if (child) dir_stack_push(&stack, child);
+                            if (child) dir_stack_push(&stack, child, FALSE);
                         }
                     }
                     else
@@ -1345,7 +1424,7 @@ static DWORD WINAPI folder_size_worker(LPVOID param)
     }
 
 out:
-    for (size_t i = 0; i < stack.count; i++) free(stack.items[i]);
+    for (size_t i = 0; i < stack.count; i++) free(stack.items[i].path);
     free(stack.items);
     free(visited.entries);
     free(buf);
@@ -1355,7 +1434,8 @@ out:
     return 0;
 }
 
-static struct folder_size_job *folder_size_job_start(HWND hwnd, WCHAR *const *paths, UINT count, BOOL include_roots)
+static struct folder_size_job *folder_size_job_start(HWND hwnd, WCHAR *const *paths, UINT count,
+                                                     BOOL include_roots, BOOL is_multi)
 {
     struct folder_size_job *job = calloc(1, sizeof(*job));
     HANDLE thread;
@@ -1364,12 +1444,11 @@ static struct folder_size_job *folder_size_job_start(HWND hwnd, WCHAR *const *pa
     job->ref = 2; /* dialog + worker */
     InitializeCriticalSection(&job->cs);
     job->hwnd = hwnd;
-    job->cancel_event = CreateEventW(NULL, TRUE, FALSE, NULL);
     job->include_root_items = include_roots;
+    job->is_multi = is_multi;
     job->roots = calloc(count, sizeof(*job->roots));
     if (!job->roots)
     {
-        CloseHandle(job->cancel_event);
         DeleteCriticalSection(&job->cs);
         free(job);
         return NULL;
@@ -1399,15 +1478,22 @@ struct file_properties_info
     DWORD attrib;
     BOOL is_folder;
     BOOL is_multi;
+    BOOL meta_applied;
+    BOOL attribs_touched;
     UINT count;
     WCHAR **paths;
     struct folder_size_job *job;
     HICON icon, program_icon;   /* shown by the page, destroyed with it */
 };
 
-static void update_folder_size_controls(HWND hwndDlg, struct folder_size_job *job)
+static void update_folder_size_controls(HWND hwndDlg, struct file_properties_info *props, struct folder_size_job *job)
 {
     ULONGLONG size, on_disk, files, folders;
+    BOOL meta_done = FALSE;
+    UINT top_files = 0, top_folders = 0;
+    DWORD all_set = 0, any_set = 0;
+    WCHAR type_text[128] = {0}, location_text[MAX_PATH + 16] = {0};
+    HICON icon = NULL;
     WCHAR buf[256];
 
     if (!job) return;
@@ -1417,7 +1503,49 @@ static void update_folder_size_controls(HWND hwndDlg, struct folder_size_job *jo
     on_disk = job->size_on_disk;
     files = job->files;
     folders = job->folders;
+    if (job->is_multi && job->meta_done && !props->meta_applied)
+    {
+        meta_done = TRUE;
+        top_files = job->top_files;
+        top_folders = job->top_folders;
+        all_set = job->all_set;
+        any_set = job->any_set;
+        lstrcpynW(type_text, job->type_text, ARRAY_SIZE(type_text));
+        lstrcpynW(location_text, job->location_text, ARRAY_SIZE(location_text));
+        icon = job->icon;
+        job->icon = NULL;
+    }
     LeaveCriticalSection(&job->cs);
+
+    if (meta_done)
+    {
+        static const struct { int id; DWORD flag; } checks[] = {
+            { IDC_FPROP_READONLY, FILE_ATTRIBUTE_READONLY },
+            { IDC_FPROP_HIDDEN,   FILE_ATTRIBUTE_HIDDEN },
+            { IDC_FPROP_ARCHIVE,  FILE_ATTRIBUTE_ARCHIVE },
+        };
+        props->meta_applied = TRUE;
+        format_contains(top_files, top_folders, buf, ARRAY_SIZE(buf));
+        SetDlgItemTextW(hwndDlg, IDC_FPROP_PATH, buf);
+        SetDlgItemTextW(hwndDlg, IDC_FPROP_TYPE, type_text);
+        SetDlgItemTextW(hwndDlg, IDC_FPROP_LOCATION, location_text);
+        if (icon)
+        {
+            SendDlgItemMessageW(hwndDlg, IDC_FPROP_ICON, STM_SETICON, (WPARAM)icon, 0);
+            if (props->icon) DestroyIcon(props->icon);
+            props->icon = icon;
+        }
+        if (!props->attribs_touched)
+        {
+            for (UINT i = 0; i < ARRAY_SIZE(checks); i++)
+            {
+                HWND chk = GetDlgItem(hwndDlg, checks[i].id);
+                if (all_set & checks[i].flag) SendMessageW(chk, BM_SETCHECK, BST_CHECKED, 0);
+                else if (any_set & checks[i].flag) SendMessageW(chk, BM_SETCHECK, BST_INDETERMINATE, 0);
+                else SendMessageW(chk, BM_SETCHECK, BST_UNCHECKED, 0);
+            }
+        }
+    }
 
     SHELL32_FormatSize(size, buf, ARRAY_SIZE(buf));
     SetDlgItemTextW(hwndDlg, IDC_FPROP_SIZE, buf);
@@ -1435,74 +1563,19 @@ static void init_file_properties_dlg(HWND hwndDlg, struct file_properties_info *
 
     if (props->is_multi)
     {
-        UINT top_files = 0, top_folders = 0;
-        BOOL same_dir = TRUE, same_type = TRUE;
-        WCHAR first_type[80] = {0};
-        DWORD all_set = ~0u, any_set = 0;
-        static const struct { int id; DWORD flag; } checks[] = {
-            { IDC_FPROP_READONLY, FILE_ATTRIBUTE_READONLY },
-            { IDC_FPROP_HIDDEN,   FILE_ATTRIBUTE_HIDDEN },
-            { IDC_FPROP_ARCHIVE,  FILE_ATTRIBUTE_ARCHIVE },
-        };
+        static const int check_ids[] = { IDC_FPROP_READONLY, IDC_FPROP_HIDDEN, IDC_FPROP_ARCHIVE };
 
-        for (UINT i = 0; i < props->count; i++)
-        {
-            WCHAR item_dir[MAX_PATH], *p;
-            DWORD a = GetFileAttributesW(props->paths[i]);
-            if (a != INVALID_FILE_ATTRIBUTES)
-            {
-                if (a & FILE_ATTRIBUTE_DIRECTORY) top_folders++;
-                else top_files++;
-                all_set &= a;
-                any_set |= a;
-            }
-            lstrcpynW(item_dir, props->paths[i], ARRAY_SIZE(item_dir));
-            if ((p = wcsrchr(item_dir, '\\'))) *p = 0;
-            if (i == 0) lstrcpynW(props->dir, item_dir, ARRAY_SIZE(props->dir));
-            else if (wcsicmp(props->dir, item_dir)) same_dir = FALSE;
-
-            if (SHGetFileInfoW(props->paths[i], 0, &shinfo, sizeof(shinfo), SHGFI_TYPENAME))
-            {
-                if (i == 0) lstrcpynW(first_type, shinfo.szTypeName, ARRAY_SIZE(first_type));
-                else if (wcsicmp(first_type, shinfo.szTypeName)) same_type = FALSE;
-            }
-        }
-
-        format_contains(top_files, top_folders, buffer, ARRAY_SIZE(buffer));
-        SetDlgItemTextW(hwndDlg, IDC_FPROP_PATH, buffer);
+        SetDlgItemTextW(hwndDlg, IDC_FPROP_PATH, L"");
         SendDlgItemMessageW(hwndDlg, IDC_FPROP_PATH, EM_SETREADONLY, TRUE, 0);
+        SetDlgItemTextW(hwndDlg, IDC_FPROP_TYPE, L"");
+        SetDlgItemTextW(hwndDlg, IDC_FPROP_LOCATION, L"");
 
-        if (same_type && first_type[0])
+        for (UINT i = 0; i < ARRAY_SIZE(check_ids); i++)
         {
-            swprintf(buffer, ARRAY_SIZE(buffer), L"All of type %s", first_type);
-            SetDlgItemTextW(hwndDlg, IDC_FPROP_TYPE, buffer);
-        }
-        else
-            SetDlgItemTextW(hwndDlg, IDC_FPROP_TYPE, L"Multiple Types");
-
-        if (same_dir && props->dir[0])
-        {
-            swprintf(buffer, ARRAY_SIZE(buffer), L"All in %s", props->dir);
-            SetDlgItemTextW(hwndDlg, IDC_FPROP_LOCATION, buffer);
-        }
-        else
-            SetDlgItemTextW(hwndDlg, IDC_FPROP_LOCATION, L"");
-
-        if (SHGetFileInfoW(props->paths[0], 0, &shinfo, sizeof(shinfo), SHGFI_ICON) && shinfo.hIcon)
-        {
-            SendDlgItemMessageW(hwndDlg, IDC_FPROP_ICON, STM_SETICON, (WPARAM)shinfo.hIcon, 0);
-            if (props->icon) DestroyIcon(props->icon);
-            props->icon = shinfo.hIcon;
-        }
-
-        for (UINT i = 0; i < ARRAY_SIZE(checks); i++)
-        {
-            HWND chk = GetDlgItem(hwndDlg, checks[i].id);
+            HWND chk = GetDlgItem(hwndDlg, check_ids[i]);
             LONG_PTR style = GetWindowLongPtrW(chk, GWL_STYLE);
             SetWindowLongPtrW(chk, GWL_STYLE, (style & ~BS_TYPEMASK) | BS_AUTO3STATE);
-            if (all_set & checks[i].flag) SendMessageW(chk, BM_SETCHECK, BST_CHECKED, 0);
-            else if (any_set & checks[i].flag) SendMessageW(chk, BM_SETCHECK, BST_INDETERMINATE, 0);
-            else SendMessageW(chk, BM_SETCHECK, BST_UNCHECKED, 0);
+            SendMessageW(chk, BM_SETCHECK, BST_INDETERMINATE, 0);
         }
 
         SHELL32_FormatSize(0, buffer, ARRAY_SIZE(buffer));
@@ -1511,7 +1584,7 @@ static void init_file_properties_dlg(HWND hwndDlg, struct file_properties_info *
         format_contains(0, 0, buffer, ARRAY_SIZE(buffer));
         SetDlgItemTextW(hwndDlg, IDC_FPROP_CONTAINS, buffer);
 
-        props->job = folder_size_job_start(hwndDlg, props->paths, props->count, TRUE);
+        props->job = folder_size_job_start(hwndDlg, props->paths, props->count, TRUE, TRUE);
         return;
     }
 
@@ -1551,7 +1624,7 @@ static void init_file_properties_dlg(HWND hwndDlg, struct file_properties_info *
         SetDlgItemTextW(hwndDlg, IDC_FPROP_SIZEONDISK, buffer);
         format_contains(0, 0, buffer, ARRAY_SIZE(buffer));
         SetDlgItemTextW(hwndDlg, IDC_FPROP_CONTAINS, buffer);
-        props->job = folder_size_job_start(hwndDlg, props->paths, 1, FALSE);
+        props->job = folder_size_job_start(hwndDlg, props->paths, 1, FALSE, FALSE);
         return;
     }
 
@@ -1619,7 +1692,7 @@ static INT_PTR CALLBACK file_properties_proc(HWND hwndDlg, UINT uMsg, WPARAM wPa
         {
             struct file_properties_info *props = (struct file_properties_info *)GetWindowLongPtrW(hwndDlg, DWLP_USER);
             if (props && props->job && lParam == (LPARAM)props->job)
-                update_folder_size_controls(hwndDlg, props->job);
+                update_folder_size_controls(hwndDlg, props, props->job);
             return TRUE;
         }
 
@@ -1648,6 +1721,8 @@ static INT_PTR CALLBACK file_properties_proc(HWND hwndDlg, UINT uMsg, WPARAM wPa
                      LOWORD(wParam) == IDC_FPROP_HIDDEN ||
                      LOWORD(wParam) == IDC_FPROP_ARCHIVE)
             {
+                struct file_properties_info *props = (struct file_properties_info *)GetWindowLongPtrW(hwndDlg, DWLP_USER);
+                if (props) props->attribs_touched = TRUE;
                 SendMessageW(GetParent(hwndDlg), PSM_CHANGED, (WPARAM)hwndDlg, 0);
             }
             else if (LOWORD(wParam) == IDC_FPROP_PATH && HIWORD(wParam) == EN_CHANGE)
@@ -1674,15 +1749,18 @@ static INT_PTR CALLBACK file_properties_proc(HWND hwndDlg, UINT uMsg, WPARAM wPa
                     {
                         for (UINT i = 0; i < props->count; i++)
                         {
+                            DWORD new_attributes;
                             attributes = GetFileAttributesW(props->paths[i]);
                             if (attributes == INVALID_FILE_ATTRIBUTES) continue;
-                            if (ro == BST_CHECKED) attributes |= FILE_ATTRIBUTE_READONLY;
-                            else if (ro == BST_UNCHECKED) attributes &= ~FILE_ATTRIBUTE_READONLY;
-                            if (hid == BST_CHECKED) attributes |= FILE_ATTRIBUTE_HIDDEN;
-                            else if (hid == BST_UNCHECKED) attributes &= ~FILE_ATTRIBUTE_HIDDEN;
-                            if (arc == BST_CHECKED) attributes |= FILE_ATTRIBUTE_ARCHIVE;
-                            else if (arc == BST_UNCHECKED) attributes &= ~FILE_ATTRIBUTE_ARCHIVE;
-                            SetFileAttributesW(props->paths[i], attributes);
+                            new_attributes = attributes;
+                            if (ro == BST_CHECKED) new_attributes |= FILE_ATTRIBUTE_READONLY;
+                            else if (ro == BST_UNCHECKED) new_attributes &= ~FILE_ATTRIBUTE_READONLY;
+                            if (hid == BST_CHECKED) new_attributes |= FILE_ATTRIBUTE_HIDDEN;
+                            else if (hid == BST_UNCHECKED) new_attributes &= ~FILE_ATTRIBUTE_HIDDEN;
+                            if (arc == BST_CHECKED) new_attributes |= FILE_ATTRIBUTE_ARCHIVE;
+                            else if (arc == BST_UNCHECKED) new_attributes &= ~FILE_ATTRIBUTE_ARCHIVE;
+                            if (new_attributes != attributes)
+                                SetFileAttributesW(props->paths[i], new_attributes);
                         }
                         return TRUE;
                     }
