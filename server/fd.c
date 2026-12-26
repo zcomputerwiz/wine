@@ -2922,13 +2922,21 @@ static int is_dir_empty( int fd )
     int empty;
     struct dirent *de;
 
+    int orig = fd;
+
     if ((fd = dup( fd )) == -1)
         return -1;
 
     if (!(dir = fdopendir( fd )))
     {
         close( fd );
-        return -1;
+        /* B369: a confined token's handle without reading rights holds an O_PATH descriptor, which cannot be listed */
+        if (errno != EBADF || (fd = openat( orig, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC )) == -1) return -1;
+        if (!(dir = fdopendir( fd )))
+        {
+            close( fd );
+            return -1;
+        }
     }
 
     rewinddir( dir );

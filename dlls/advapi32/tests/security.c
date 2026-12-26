@@ -11680,6 +11680,10 @@ static void test_restricted_token_files(void)
     ok( ret, "user: delete error %lu\n", GetLastError() );
     ret = CreateDirectoryW( sub, NULL );
     ok( ret, "user: directory error %lu\n", GetLastError() );
+    ret = RemoveDirectoryW( sub );
+    ok( ret, "user: remove directory error %lu\n", GetLastError() );
+    ret = CreateDirectoryW( sub, NULL );
+    ok( ret, "user: directory again error %lu\n", GetLastError() );
     ret = SetThreadToken( NULL, NULL );
     ok( ret, "SetThreadToken error %lu\n", GetLastError() );
 
