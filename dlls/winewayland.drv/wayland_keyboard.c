@@ -896,6 +896,7 @@ static void keyboard_handle_leave(void *data, struct wl_keyboard *wl_keyboard,
     /* The spec for the leave event tells us to treat all keys as released,
      * and for any key repetition to stop. */
     release_all_keys(hwnd);
+    right_control_sent = FALSE;
 
     if ((win = wayland_win_data_get(hwnd)))
     {
