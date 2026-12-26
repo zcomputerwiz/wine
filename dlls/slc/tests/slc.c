@@ -135,8 +135,149 @@ static void test_SLRegisterEvent(void)
     SLClose(slc);
 }
 
+/* What Wine promises programs that install license files: a file is accepted and gets an id, nothing is kept, and
+ * nothing is ever licensed. Never run on Windows, where these calls change the machine's license store. */
+static void test_license_files(const char *dll, BOOL has_policies)
+{
+    static const SLID app = {0x12345678, 0x1234, 0x1234, {1, 2, 3, 4, 5, 6, 7, 8}};
+    static const SLID null_id;
+    static const BYTE blob[] = "<not a license/>";
+    static const struct
+    {
+        SLIDTYPE type;
+        BOOL by_id;
+        SLIDTYPE ret;
+    }
+    queries[] =
+    {
+        {SL_ID_APPLICATION, FALSE, SL_ID_APPLICATION},
+        {SL_ID_PRODUCT_SKU, FALSE, SL_ID_PRODUCT_SKU},
+        {SL_ID_LICENSE_FILE, TRUE, SL_ID_LICENSE},
+        {SL_ID_ALL_LICENSES, FALSE, SL_ID_LICENSE},
+        {SL_ID_ALL_LICENSE_FILES, FALSE, SL_ID_LICENSE_FILE},
+    };
+    HRESULT (WINAPI *pSLConsumeRight)(HSLC, const SLID *, const SLID *, PCWSTR, void *);
+    HRESULT (WINAPI *pSLGetLicensingStatusInformation)(HSLC, const SLID *, const SLID *, PCWSTR, UINT *,
+                                                       SL_LICENSING_STATUS **);
+    HRESULT (WINAPI *pSLGetSLIDList)(HSLC, SLIDTYPE, const SLID *, SLIDTYPE, UINT *, SLID **);
+    HRESULT (WINAPI *pSLInstallLicense)(HSLC, UINT, const BYTE *, SLID *);
+    HRESULT (WINAPI *pSLLoadApplicationPolicies)(const SLID *, const SLID *, DWORD, HSLP *);
+    HRESULT (WINAPI *pSLSetAuthenticationData)(HSLC, UINT, const BYTE *);
+    HRESULT (WINAPI *pSLUninstallLicense)(HSLC, const SLID *);
+    HRESULT (WINAPI *pSLUnloadApplicationPolicies)(HSLP, DWORD);
+    SL_LICENSING_STATUS *status;
+    HMODULE module;
+    SLID id, id2, *ids;
+    HSLP policies;
+    UINT count, i;
+    HSLC slc;
+    HRESULT hr;
+
+    if (!winetest_platform_is_wine)
+    {
+        skip("not changing the licenses of a Windows machine\n");
+        return;
+    }
+
+    winetest_push_context("%s", dll);
+    module = LoadLibraryA(dll);
+    ok(!!module, "not loaded, error %lu\n", GetLastError());
+    /* Windows 11's slc.dll does not export the last three, though the documentation names it for them */
+#define GET_PROC(name, present) p##name = (void *)GetProcAddress(module, #name); \
+                                ok(!!p##name == (present), #name " is at %p\n", p##name)
+    GET_PROC(SLConsumeRight, TRUE);
+    GET_PROC(SLGetLicensingStatusInformation, TRUE);
+    GET_PROC(SLGetSLIDList, TRUE);
+    GET_PROC(SLInstallLicense, TRUE);
+    GET_PROC(SLUninstallLicense, TRUE);
+    GET_PROC(SLLoadApplicationPolicies, has_policies);
+    GET_PROC(SLSetAuthenticationData, has_policies);
+    GET_PROC(SLUnloadApplicationPolicies, has_policies);
+#undef GET_PROC
+
+    hr = SLOpen(&slc);
+    ok(hr == S_OK, "got %08lx\n", hr);
+
+    id = null_id;
+    hr = pSLInstallLicense(slc, 0, blob, &id);
+    ok(hr == E_INVALIDARG, "got %08lx\n", hr);
+    hr = pSLInstallLicense(slc, sizeof(blob), NULL, &id);
+    ok(hr == E_INVALIDARG, "got %08lx\n", hr);
+    ok(IsEqualGUID(&id, &null_id), "got %s\n", wine_dbgstr_guid(&id));
+    hr = pSLInstallLicense(slc, sizeof(blob), blob, NULL);
+    ok(hr == E_INVALIDARG, "got %08lx\n", hr);
+
+    hr = pSLInstallLicense(slc, sizeof(blob), blob, &id);
+    ok(hr == S_OK, "got %08lx\n", hr);
+    ok(!IsEqualGUID(&id, &null_id), "no id\n");
+    id2 = null_id;
+    hr = pSLInstallLicense(slc, sizeof(blob), blob, &id2);
+    ok(hr == S_OK, "got %08lx\n", hr);
+    ok(!IsEqualGUID(&id2, &null_id), "no id\n");
+    ok(!IsEqualGUID(&id2, &id), "got the same id twice\n");
+
+    /* it is not kept */
+    hr = pSLGetSLIDList(slc, SL_ID_APPLICATION, NULL, SL_ID_APPLICATION, NULL, &ids);
+    ok(hr == E_INVALIDARG, "got %08lx\n", hr);
+    hr = pSLGetSLIDList(slc, SL_ID_APPLICATION, NULL, SL_ID_APPLICATION, &count, NULL);
+    ok(hr == E_INVALIDARG, "got %08lx\n", hr);
+    for (i = 0; i < ARRAY_SIZE(queries); i++)
+    {
+        winetest_push_context("query %u", i);
+        count = 0;
+        ids = NULL;
+        hr = pSLGetSLIDList(slc, queries[i].type, queries[i].by_id ? &id : NULL, queries[i].ret, &count, &ids);
+        ok(FAILED(hr), "got %08lx\n", hr);
+        ok(!count && !ids, "got %u ids at %p\n", count, ids);
+        winetest_pop_context();
+    }
+    hr = pSLUninstallLicense(slc, NULL);
+    ok(hr == E_INVALIDARG, "got %08lx\n", hr);
+    hr = pSLUninstallLicense(slc, &id);
+    ok(hr == SL_E_LICENSE_FILE_NOT_INSTALLED, "got %08lx\n", hr);
+
+    /* and gives no right */
+    if (has_policies)
+    {
+        hr = pSLSetAuthenticationData(slc, sizeof(blob), blob);
+        ok(FAILED(hr), "got %08lx\n", hr);
+    }
+    hr = pSLConsumeRight(slc, NULL, NULL, NULL, NULL);
+    ok(hr == E_INVALIDARG, "got %08lx\n", hr);
+    hr = pSLConsumeRight(slc, &app, NULL, NULL, NULL);
+    ok(FAILED(hr), "got %08lx\n", hr);
+    count = 0;
+    status = NULL;
+    hr = pSLGetLicensingStatusInformation(slc, &app, NULL, NULL, &count, &status);
+    ok(hr == SL_E_RIGHT_NOT_CONSUMED, "got %08lx\n", hr);
+    hr = pSLGetLicensingStatusInformation(slc, NULL, NULL, NULL, &count, &status);
+    ok(hr == SL_E_RIGHT_NOT_CONSUMED, "got %08lx\n", hr);
+    ok(!count && !status, "got %u states at %p\n", count, status);
+
+    /* nor a policy */
+    if (has_policies)
+    {
+        hr = pSLLoadApplicationPolicies(NULL, NULL, 0, &policies);
+        ok(hr == E_INVALIDARG, "got %08lx\n", hr);
+        hr = pSLLoadApplicationPolicies(&app, NULL, 0, NULL);
+        ok(hr == E_INVALIDARG, "got %08lx\n", hr);
+        hr = pSLLoadApplicationPolicies(&app, NULL, 0, &policies);
+        ok(FAILED(hr), "got %08lx\n", hr);
+        hr = pSLUnloadApplicationPolicies(NULL, 0);
+        ok(hr == E_INVALIDARG, "got %08lx\n", hr);
+        hr = pSLUnloadApplicationPolicies((HSLP)0xdeadbeef, 0);
+        ok(hr == SL_E_APPLICATION_POLICIES_NOT_LOADED, "got %08lx\n", hr);
+    }
+
+    SLClose(slc);
+    FreeLibrary(module);
+    winetest_pop_context();
+}
+
 START_TEST(slc)
 {
     test_SLGetWindowsInformationDWORD();
     test_SLRegisterEvent();
+    test_license_files("sppc.dll", TRUE);
+    test_license_files("slc.dll", FALSE);
 }
