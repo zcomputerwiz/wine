@@ -42,6 +42,24 @@ WINE_DEFAULT_DEBUG_CHANNEL(wintrust);
 #define CRYPTCAT_MAGIC 0x43415443 /* 'CATC' */
 #define CATINFO_MAGIC  0x43415449 /* 'CATI' */
 
+/* name-value attributes of a catalog or of one of its members */
+struct cat_attrs
+{
+    DWORD count;
+    CRYPTCATATTRIBUTE *attr;
+    CAT_NAMEVALUE **value;
+};
+
+/* A member as the catalog keeps it: as on native, what CryptCATEnumerateMember and CryptCATEnumerateAttr return stays
+ * valid until the catalog is closed. */
+struct cat_member
+{
+    CRYPTCATMEMBER member;
+    BOOL loaded;
+    BOOL attrs_loaded;
+    struct cat_attrs attrs;
+};
+
 struct cryptcat
 {
     DWORD     magic;
@@ -53,9 +71,8 @@ struct cryptcat
     DWORD     attr_count;
     CRYPTCATATTRIBUTE *attr;
     CRYPTCATSTORE store;
-    DWORD     cat_attr_count;
-    CRYPTCATATTRIBUTE *cat_attr;
-    CAT_NAMEVALUE **cat_value;
+    struct cat_attrs attrs;
+    struct cat_member *members;  /* the entries of the list, last one first like native; NULL before the first use */
 };
 
 typedef BOOL (WINAPI *asn_decode_func)(DWORD, LPCSTR, const BYTE *, DWORD, DWORD, void *, DWORD *);
@@ -752,54 +769,69 @@ BOOL WINAPI CryptCATAdminResolveCatalogPath(HCATADMIN hcatadmin, WCHAR *catalog_
     return TRUE;
 }
 
-static void free_cat_attrs(struct cryptcat *cc)
+static void free_attrs(struct cat_attrs *attrs)
 {
     DWORD i;
 
-    for (i = 0; i < cc->cat_attr_count; i++) free(cc->cat_value[i]);
-    free(cc->cat_value);
-    free(cc->cat_attr);
-    cc->cat_value = NULL;
-    cc->cat_attr = NULL;
-    cc->cat_attr_count = 0;
+    for (i = 0; i < attrs->count; i++) free(attrs->value[i]);
+    free(attrs->value);
+    free(attrs->attr);
+    memset(attrs, 0, sizeof(*attrs));
+}
+
+static BOOL alloc_attrs(struct cat_attrs *attrs, DWORD count)
+{
+    attrs->attr = calloc(count, sizeof(*attrs->attr));
+    attrs->value = calloc(count, sizeof(*attrs->value));
+    if (attrs->attr && attrs->value) return TRUE;
+    free_attrs(attrs);
+    SetLastError(ERROR_OUTOFMEMORY);
+    return FALSE;
+}
+
+static void add_attr(struct cat_attrs *attrs, DWORD encoding, const CRYPT_DATA_BLOB *blob)
+{
+    CRYPTCATATTRIBUTE *attr = &attrs->attr[attrs->count];
+    CAT_NAMEVALUE *value;
+
+    if (!(value = decode_object(WVTAsn1CatNameValueDecode, encoding, blob->pbData, blob->cbData)))
+    {
+        WARN("can't decode an attribute, error %lu\n", GetLastError());
+        return;
+    }
+    attr->cbStruct = sizeof(*attr);
+    attr->pwszReferenceTag = value->pwszTag;
+    attr->dwAttrTypeAndAction = value->fdwFlags;
+    attr->cbValue = value->Value.cbData;
+    attr->pbValue = value->Value.pbData;
+    attr->dwReserved = attrs->count;
+    attrs->value[attrs->count++] = value;
+}
+
+static CRYPTCATATTRIBUTE *find_attr(const struct cat_attrs *attrs, const WCHAR *tag)
+{
+    DWORD i;
+
+    for (i = 0; i < attrs->count; i++)
+        if (!lstrcmpiW(attrs->attr[i].pwszReferenceTag, tag)) return &attrs->attr[i];
+    SetLastError(CRYPT_E_NOT_FOUND);
+    return NULL;
 }
 
 /* The catalog attributes are name-value extensions of the catalog's certificate trust list. */
 static BOOL load_cat_attrs(struct cryptcat *cc)
 {
-    DWORD i, count = 0;
+    DWORD i;
 
     if (!cc->inner->cExtension) return TRUE;
-    cc->cat_attr = calloc(cc->inner->cExtension, sizeof(*cc->cat_attr));
-    cc->cat_value = calloc(cc->inner->cExtension, sizeof(*cc->cat_value));
-    if (!cc->cat_attr || !cc->cat_value)
-    {
-        free_cat_attrs(cc);
-        SetLastError(ERROR_OUTOFMEMORY);
-        return FALSE;
-    }
+    if (!alloc_attrs(&cc->attrs, cc->inner->cExtension)) return FALSE;
 
     /* list them backwards, like native */
     for (i = cc->inner->cExtension; i--;)
     {
         CERT_EXTENSION *ext = &cc->inner->rgExtension[i];
-        CRYPTCATATTRIBUTE *attr = &cc->cat_attr[count];
-        CAT_NAMEVALUE *value;
 
-        if (strcmp(ext->pszObjId, CAT_NAMEVALUE_OBJID)) continue;
-        if (!(value = decode_object(WVTAsn1CatNameValueDecode, cc->encoding, ext->Value.pbData, ext->Value.cbData)))
-        {
-            WARN("can't decode catalog attribute %lu, error %lu\n", i, GetLastError());
-            continue;
-        }
-        cc->cat_value[count] = value;
-        attr->cbStruct = sizeof(*attr);
-        attr->pwszReferenceTag = value->pwszTag;
-        attr->dwAttrTypeAndAction = value->fdwFlags;
-        attr->cbValue = value->Value.cbData;
-        attr->pbValue = value->Value.pbData;
-        attr->dwReserved = count;
-        cc->cat_attr_count = ++count;
+        if (!strcmp(ext->pszObjId, CAT_NAMEVALUE_OBJID)) add_attr(&cc->attrs, cc->encoding, &ext->Value);
     }
     return TRUE;
 }
@@ -844,6 +876,7 @@ CRYPTCATSTORE * WINAPI CryptCATStoreFromHandle(HANDLE catalog)
 BOOL WINAPI CryptCATClose(HANDLE hCatalog)
 {
     struct cryptcat *cc = hCatalog;
+    DWORD i;
 
     TRACE("(%p)\n", hCatalog);
 
@@ -852,7 +885,14 @@ BOOL WINAPI CryptCATClose(HANDLE hCatalog)
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    free_cat_attrs(cc);
+    for (i = 0; cc->members && i < cc->inner->cCTLEntry; i++)
+    {
+        free_attrs(&cc->members[i].attrs);
+        free(cc->members[i].member.pIndirectData);
+        free(cc->members[i].member.pwszReferenceTag);
+    }
+    free(cc->members);
+    free_attrs(&cc->attrs);
     free(cc->store.pwszP7File);
     free(cc->attr);
     free(cc->inner);
@@ -865,30 +905,11 @@ BOOL WINAPI CryptCATClose(HANDLE hCatalog)
 }
 
 /***********************************************************************
- *      CryptCATGetAttrInfo  (WINTRUST.@)
- */
-CRYPTCATATTRIBUTE * WINAPI CryptCATGetAttrInfo(HANDLE hCatalog, CRYPTCATMEMBER *member, LPWSTR tag)
-{
-    struct cryptcat *cc = hCatalog;
-
-    FIXME("%p, %p, %s\n", hCatalog, member, debugstr_w(tag));
-
-    if (!hCatalog || hCatalog == INVALID_HANDLE_VALUE || cc->magic != CRYPTCAT_MAGIC)
-    {
-        SetLastError(ERROR_INVALID_PARAMETER);
-        return NULL;
-    }
-    SetLastError(CRYPT_E_NOT_FOUND);
-    return NULL;
-}
-
-/***********************************************************************
  *      CryptCATGetCatAttrInfo  (WINTRUST.@)
  */
 CRYPTCATATTRIBUTE * WINAPI CryptCATGetCatAttrInfo(HANDLE hCatalog, LPWSTR tag)
 {
     struct cryptcat *cc = hCatalog;
-    DWORD i;
 
     TRACE("%p, %s\n", hCatalog, debugstr_w(tag));
 
@@ -897,43 +918,7 @@ CRYPTCATATTRIBUTE * WINAPI CryptCATGetCatAttrInfo(HANDLE hCatalog, LPWSTR tag)
         SetLastError(ERROR_INVALID_PARAMETER);
         return NULL;
     }
-    for (i = 0; i < cc->cat_attr_count; i++)
-        if (!lstrcmpiW(cc->cat_attr[i].pwszReferenceTag, tag)) return &cc->cat_attr[i];
-    SetLastError(CRYPT_E_NOT_FOUND);
-    return NULL;
-}
-
-CRYPTCATMEMBER * WINAPI CryptCATGetMemberInfo(HANDLE hCatalog, LPWSTR tag)
-{
-    struct cryptcat *cc = hCatalog;
-
-    FIXME("%p, %s\n", hCatalog, debugstr_w(tag));
-
-    if (!hCatalog || hCatalog == INVALID_HANDLE_VALUE || cc->magic != CRYPTCAT_MAGIC)
-    {
-        SetLastError(ERROR_INVALID_PARAMETER);
-        return NULL;
-    }
-    SetLastError(CRYPT_E_NOT_FOUND);
-    return NULL;
-}
-
-/***********************************************************************
- *      CryptCATEnumerateAttr  (WINTRUST.@)
- */
-CRYPTCATATTRIBUTE * WINAPI CryptCATEnumerateAttr(HANDLE hCatalog, CRYPTCATMEMBER *member, CRYPTCATATTRIBUTE *prev)
-{
-    struct cryptcat *cc = hCatalog;
-
-    FIXME("%p, %p, %p\n", hCatalog, member, prev);
-
-    if (!hCatalog || hCatalog == INVALID_HANDLE_VALUE || cc->magic != CRYPTCAT_MAGIC)
-    {
-        SetLastError(ERROR_INVALID_PARAMETER);
-        return NULL;
-    }
-    SetLastError(CRYPT_E_NOT_FOUND);
-    return NULL;
+    return find_attr(&cc->attrs, tag);
 }
 
 /***********************************************************************
@@ -953,14 +938,14 @@ CRYPTCATATTRIBUTE * WINAPI CryptCATEnumerateCatAttr(HANDLE hCatalog, CRYPTCATATT
     }
     if (prev)
     {
-        if (prev < cc->cat_attr || prev >= cc->cat_attr + cc->cat_attr_count)
+        if (prev < cc->attrs.attr || prev >= cc->attrs.attr + cc->attrs.count)
         {
             SetLastError(ERROR_INVALID_PARAMETER);
             return NULL;
         }
-        index = prev - cc->cat_attr + 1;
+        index = prev - cc->attrs.attr + 1;
     }
-    if (index < cc->cat_attr_count) return &cc->cat_attr[index];
+    if (index < cc->attrs.count) return &cc->attrs.attr[index];
     SetLastError(CRYPT_E_NOT_FOUND);
     return NULL;
 }
@@ -1009,6 +994,7 @@ static BOOL load_member(const CTL_ENTRY *entry, BOOL v2, DWORD encoding, CRYPTCA
     {
         CRYPT_ATTRIBUTE *attr = entry->rgAttribute + i;
 
+        if (!strcmp(attr->pszObjId, CAT_NAMEVALUE_OBJID)) continue; /* for CryptCATEnumerateAttr */
         if (attr->cValue != 1)
         {
             ERR("Can't handle attr->cValue of %lu\n", attr->cValue);
@@ -1056,7 +1042,6 @@ static BOOL load_member(const CTL_ENTRY *entry, BOOL v2, DWORD encoding, CRYPTCA
                 return FALSE;
         }
         else
-            /* this object id should probably be handled in CryptCATEnumerateAttr */
             FIXME("unhandled object id \"%s\"\n", attr->pszObjId);
     }
 
@@ -1191,15 +1176,70 @@ DWORD WINTRUST_LoadCatalogMember(const CTL_INFO *ctl, DWORD encoding, const WCHA
     return ERROR_SUCCESS;
 }
 
+/* the entry of the list for a member: they are listed backwards, like native */
+static const CTL_ENTRY *member_entry(const struct cryptcat *cc, DWORD index)
+{
+    return &cc->inner->rgCTLEntry[cc->inner->cCTLEntry - index - 1];
+}
+
+static CRYPTCATMEMBER *get_member(struct cryptcat *cc, DWORD index)
+{
+    struct cat_member *m;
+
+    if (!cc->members && !(cc->members = calloc(cc->inner->cCTLEntry, sizeof(*cc->members))))
+    {
+        SetLastError(ERROR_OUTOFMEMORY);
+        return NULL;
+    }
+    m = &cc->members[index];
+    if (!m->loaded)
+    {
+        m->member.cbStruct = sizeof(m->member);
+        m->member.gSubjectType = cc->subject;
+        m->member.dwCertVersion = cc->inner->dwVersion;
+        m->member.dwReserved = index;
+        m->loaded = load_member(member_entry(cc, index), is_version2(cc->inner), cc->encoding, &m->member);
+    }
+    return m->loaded ? &m->member : NULL;
+}
+
+/* the member that a program hands back, NULL if it is none of this catalog's */
+static struct cat_member *check_member(const struct cryptcat *cc, const CRYPTCATMEMBER *member)
+{
+    struct cat_member *m = CONTAINING_RECORD(member, struct cat_member, member);
+
+    if (member && cc->members && m >= cc->members && m < cc->members + cc->inner->cCTLEntry) return m;
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return NULL;
+}
+
+static struct cat_attrs *get_member_attrs(struct cryptcat *cc, const CRYPTCATMEMBER *member)
+{
+    struct cat_member *m;
+    const CTL_ENTRY *entry;
+    DWORD i;
+
+    if (!(m = check_member(cc, member))) return NULL;
+    if (m->attrs_loaded) return &m->attrs;
+
+    entry = member_entry(cc, m - cc->members);
+    if (entry->cAttribute && !alloc_attrs(&m->attrs, entry->cAttribute)) return NULL;
+    /* backwards as well; native gives the first value of an attribute with more than one */
+    for (i = entry->cAttribute; i--;)
+        if (!strcmp(entry->rgAttribute[i].pszObjId, CAT_NAMEVALUE_OBJID) && entry->rgAttribute[i].cValue)
+            add_attr(&m->attrs, cc->encoding, entry->rgAttribute[i].rgValue);
+    m->attrs_loaded = TRUE;
+    return &m->attrs;
+}
+
 /***********************************************************************
  *      CryptCATEnumerateMember  (WINTRUST.@)
  */
 CRYPTCATMEMBER * WINAPI CryptCATEnumerateMember(HANDLE hCatalog, CRYPTCATMEMBER *prev)
 {
     struct cryptcat *cc = hCatalog;
-    CRYPTCATMEMBER *member = prev;
-    CTL_ENTRY *entry;
-    BOOL v2;
+    struct cat_member *m;
+    DWORD index = 0;
 
     TRACE("%p, %p\n", hCatalog, prev);
 
@@ -1213,40 +1253,85 @@ CRYPTCATMEMBER * WINAPI CryptCATEnumerateMember(HANDLE hCatalog, CRYPTCATMEMBER 
         SetLastError(CRYPT_E_NOT_FOUND);
         return NULL;
     }
-    v2 = cc->store.dwPublicVersion == CRYPTCAT_VERSION_2;
-
-    /* dumping the contents makes me think that dwReserved is the iteration number */
-    if (!member)
+    if (prev)
     {
-        if (!(member = malloc(sizeof(*member))))
+        if (!(m = check_member(cc, prev))) return NULL;
+        index = m - cc->members + 1;
+    }
+    /* native leaves the last error alone at the end of the list */
+    if (index >= cc->inner->cCTLEntry) return NULL;
+    return get_member(cc, index);
+}
+
+/***********************************************************************
+ *      CryptCATGetMemberInfo  (WINTRUST.@)
+ */
+CRYPTCATMEMBER * WINAPI CryptCATGetMemberInfo(HANDLE hCatalog, LPWSTR tag)
+{
+    struct cryptcat *cc = hCatalog;
+    DWORD i;
+
+    TRACE("%p, %s\n", hCatalog, debugstr_w(tag));
+
+    if (!hCatalog || hCatalog == INVALID_HANDLE_VALUE || cc->magic != CRYPTCAT_MAGIC || !tag)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+    if (!cc->inner) return NULL;
+    for (i = 0; i < cc->inner->cCTLEntry; i++)
+        if (is_member_tag(&cc->inner->rgCTLEntry[i], is_version2(cc->inner), tag))
+            return get_member(cc, cc->inner->cCTLEntry - i - 1);
+    return NULL; /* native leaves the last error alone */
+}
+
+/***********************************************************************
+ *      CryptCATEnumerateAttr  (WINTRUST.@)
+ */
+CRYPTCATATTRIBUTE * WINAPI CryptCATEnumerateAttr(HANDLE hCatalog, CRYPTCATMEMBER *member, CRYPTCATATTRIBUTE *prev)
+{
+    struct cryptcat *cc = hCatalog;
+    struct cat_attrs *attrs;
+    DWORD index = 0;
+
+    TRACE("%p, %p, %p\n", hCatalog, member, prev);
+
+    if (!hCatalog || hCatalog == INVALID_HANDLE_VALUE || cc->magic != CRYPTCAT_MAGIC)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+    if (!(attrs = get_member_attrs(cc, member))) return NULL;
+    if (prev)
+    {
+        if (prev < attrs->attr || prev >= attrs->attr + attrs->count)
         {
-            SetLastError(ERROR_OUTOFMEMORY);
+            SetLastError(ERROR_INVALID_PARAMETER);
             return NULL;
         }
-        member->cbStruct = sizeof(*member);
-        member->pwszFileName = member->pwszReferenceTag = NULL;
-        member->dwReserved = 0;
-        member->hReserved = NULL;
-        member->gSubjectType = cc->subject;
-        member->fdwMemberFlags = 0;
-        member->pIndirectData = NULL;
-        member->dwCertVersion = cc->inner->dwVersion;
+        index = prev - attrs->attr + 1;
     }
-    else member->dwReserved++;
+    /* unlike CryptCATEnumerateCatAttr, native leaves the last error alone at the end */
+    return index < attrs->count ? &attrs->attr[index] : NULL;
+}
 
-    /* native leaves the last error alone at the end of the list */
-    if (member->dwReserved >= cc->inner->cCTLEntry) goto error;
+/***********************************************************************
+ *      CryptCATGetAttrInfo  (WINTRUST.@)
+ */
+CRYPTCATATTRIBUTE * WINAPI CryptCATGetAttrInfo(HANDLE hCatalog, CRYPTCATMEMBER *member, LPWSTR tag)
+{
+    struct cryptcat *cc = hCatalog;
+    struct cat_attrs *attrs;
 
-    /* list them backwards, like native */
-    entry = &cc->inner->rgCTLEntry[cc->inner->cCTLEntry - member->dwReserved - 1];
+    TRACE("%p, %p, %s\n", hCatalog, member, debugstr_w(tag));
 
-    if (load_member(entry, v2, cc->encoding, member)) return member;
-
-error:
-    free(member->pIndirectData);
-    free(member->pwszReferenceTag);
-    free(member);
-    return NULL;
+    if (!hCatalog || hCatalog == INVALID_HANDLE_VALUE || cc->magic != CRYPTCAT_MAGIC || !tag)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+    if (!(attrs = get_member_attrs(cc, member))) return NULL;
+    return find_attr(attrs, tag);
 }
 
 static CTL_INFO *decode_inner_content(HANDLE hmsg, DWORD encoding, DWORD *len)

@@ -561,6 +561,121 @@ static void test_verify_member(DWORD version)
     winetest_pop_context();
 }
 
+#define check_attr(attr, index, tag, value) check_attr_(__LINE__, attr, index, tag, value)
+static void check_attr_(int line, const CRYPTCATATTRIBUTE *attr, DWORD index, const WCHAR *tag, const WCHAR *value)
+{
+    ok_(__FILE__, line)(!!attr, "no attribute, error %#lx\n", GetLastError());
+    if (!attr) return;
+    ok_(__FILE__, line)(attr->cbStruct == sizeof(*attr), "got size %lu\n", attr->cbStruct);
+    ok_(__FILE__, line)(!lstrcmpW(attr->pwszReferenceTag, tag), "got tag %s\n", debugstr_w(attr->pwszReferenceTag));
+    ok_(__FILE__, line)(attr->dwAttrTypeAndAction == 0x10010001, "got flags %#lx\n", attr->dwAttrTypeAndAction);
+    ok_(__FILE__, line)(attr->cbValue == (lstrlenW(value) + 1) * sizeof(WCHAR), "got %lu bytes\n", attr->cbValue);
+    ok_(__FILE__, line)(!memcmp(attr->pbValue, value, attr->cbValue), "got value %s\n", debugstr_w((WCHAR *)attr->pbValue));
+    ok_(__FILE__, line)(attr->dwReserved == index, "got index %lu\n", attr->dwReserved);
+}
+
+static void test_member_attributes(DWORD version)
+{
+    static const WCHAR *tags[] = { L"one", L"two", L"three" };
+    CRYPTCATATTRIBUTE *attr, *first = NULL, *other;
+    CRYPTCATMEMBER *member, *found, *members[3];
+    struct member infos[3] = {{ 0 }};
+    WCHAR catalog[MAX_PATH], tag[80];
+    unsigned int i;
+    HANDLE cat;
+
+    winetest_push_context("version %lu", version);
+
+    for (i = 0; i < ARRAY_SIZE(infos); i++)
+    {
+        infos[i].tag = tags[i];
+        infos[i].digest_len = version == 2 ? 32 : 20;
+        memset(infos[i].digest, 0x11 * (i + 1), sizeof(infos[i].digest));
+    }
+    infos[0].flags = ATTRIBUTES;
+    infos[2].flags = ATTRIBUTES | DOUBLE_VALUE;
+    swprintf(catalog, MAX_PATH, L"%s\\test.cat", temp_dir);
+    create_catalog(catalog, infos, ARRAY_SIZE(infos), version);
+    cat = CryptCATOpen(catalog, CRYPTCAT_OPEN_EXISTING, 0, 0, 0);
+    ok(cat != INVALID_HANDLE_VALUE, "CryptCATOpen failed, error %#lx\n", GetLastError());
+
+    /* members and attributes are listed backwards */
+    member = NULL;
+    for (i = 0; i < ARRAY_SIZE(members); i++)
+    {
+        member = members[i] = CryptCATEnumerateMember(cat, member);
+        ok(!!member, "%u: no member, error %#lx\n", i, GetLastError());
+        if (!member)
+        {
+            CryptCATClose(cat);
+            DeleteFileW(catalog);
+            winetest_pop_context();
+            return;
+        }
+        SetLastError(0xdeadbeef);
+        attr = CryptCATEnumerateAttr(cat, member, NULL);
+        if (i == 0)
+        {
+            first = attr;
+            check_attr(attr, 0, L"twice", L"four");
+            attr = attr ? CryptCATEnumerateAttr(cat, member, attr) : NULL;
+        }
+        if (i != 1)
+        {
+            check_attr(attr, i ? 0 : 1, L"third", L"three");
+            attr = attr ? CryptCATEnumerateAttr(cat, member, attr) : NULL;
+            check_attr(attr, i ? 1 : 2, L"second", L"two");
+            attr = attr ? CryptCATEnumerateAttr(cat, member, attr) : NULL;
+            check_attr(attr, i ? 2 : 3, L"first", L"one");
+            attr = attr ? CryptCATEnumerateAttr(cat, member, attr) : NULL;
+        }
+        ok(!attr, "%u: got another attribute\n", i);
+        /* unlike at the end of the catalog's own attributes */
+        ok(GetLastError() == 0xdeadbeef, "%u: got error %#lx\n", i, GetLastError());
+    }
+    SetLastError(0xdeadbeef);
+    ok(!CryptCATEnumerateMember(cat, member), "got another member\n");
+    ok(GetLastError() == 0xdeadbeef, "got error %#lx\n", GetLastError());
+
+    /* everything stays until the catalog is closed */
+    for (i = 0; i < ARRAY_SIZE(members); i++)
+    {
+        ok(members[i] != members[(i + 1) % 3], "%u: the same member\n", i);
+        if (version == 2) get_hex(tag, infos[2 - i].digest, infos[2 - i].digest_len);
+        else lstrcpyW(tag, tags[2 - i]);
+        ok(!lstrcmpW(members[i]->pwszReferenceTag, tag), "%u: got tag %s\n", i, debugstr_w(members[i]->pwszReferenceTag));
+        ok(members[i]->dwReserved == i, "%u: got index %lu\n", i, members[i]->dwReserved);
+        /* on Windows this misses some members of a list that is not sorted by its tags, as this one */
+        found = CryptCATGetMemberInfo(cat, tag);
+        ok(found == members[i] || broken(!found), "%u: got member %p, expected %p\n", i, found, members[i]);
+    }
+    check_attr(first, 0, L"twice", L"four");
+    attr = CryptCATEnumerateAttr(cat, members[0], NULL);
+    ok(attr == first, "got attribute %p, expected %p\n", attr, first);
+
+    /* by name */
+    attr = CryptCATGetAttrInfo(cat, members[2], (WCHAR *)L"second");
+    check_attr(attr, 1, L"second", L"two");
+    other = CryptCATGetAttrInfo(cat, members[2], (WCHAR *)L"SECOND");
+    ok(other == attr, "got attribute %p, expected %p\n", other, attr);
+    SetLastError(0xdeadbeef);
+    ok(!CryptCATGetAttrInfo(cat, members[2], (WCHAR *)L"twice"), "got an attribute of another member\n");
+    ok(GetLastError() == CRYPT_E_NOT_FOUND, "got error %#lx\n", GetLastError());
+    SetLastError(0xdeadbeef);
+    ok(!CryptCATGetMemberInfo(cat, (WCHAR *)L"nothing"), "got a member\n");
+    ok(GetLastError() == 0xdeadbeef, "got error %#lx\n", GetLastError());
+    SetLastError(0xdeadbeef);
+    ok(!CryptCATEnumerateAttr(cat, NULL, NULL), "got an attribute of no member\n");
+    ok(GetLastError() == ERROR_INVALID_PARAMETER, "got error %#lx\n", GetLastError());
+    SetLastError(0xdeadbeef);
+    ok(!CryptCATEnumerateAttr(NULL, NULL, NULL), "got an attribute of no catalog\n");
+    ok(GetLastError() == ERROR_INVALID_PARAMETER, "got error %#lx\n", GetLastError());
+
+    CryptCATClose(cat);
+    DeleteFileW(catalog);
+    winetest_pop_context();
+}
+
 START_TEST(catalog)
 {
     BOOL ret;
@@ -576,6 +691,8 @@ START_TEST(catalog)
     {
         test_verify_member(1);
         test_verify_member(2);
+        test_member_attributes(1);
+        test_member_attributes(2);
         CertFreeCertificateContext(cert);
     }
     CryptReleaseContext(prov, 0);
