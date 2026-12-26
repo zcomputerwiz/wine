@@ -6744,6 +6744,7 @@ void sysparams_init(void)
     if (!(hkey = reg_create_ascii_key( hkcu_key, "Software\\Wine", 0, NULL )))
     {
         ERR("Can't create wine registry branch\n");
+        system_dpi = USER_DEFAULT_SCREEN_DPI;
         return;
     }
 
