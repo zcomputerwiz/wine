@@ -4365,3 +4365,63 @@ DECL_HANDLER(lookup_account_sid)
     if ((out = set_reply_data_size( strlen( name ) * sizeof(WCHAR) )))
         for (i = 0; name[i]; i++) out[i] = (unsigned char)name[i];
 }
+
+
+/* WineExplorer (docs/SID_TO_NAME.md, reverse direction): SID of an active account of the accounts map by name.
+ * Uses the exact same source and exposure as lookup_account_sid (no uid/key, no tombstones, no winbind). */
+DECL_HANDLER(lookup_account_name)
+{
+    const WCHAR *in = get_req_data();
+    data_size_t len = get_req_data_size() / sizeof(WCHAR);
+    char name[WEX_ACCOUNT_NAME_MAX + 1];
+    unsigned int subauth[5], i;
+    int is_domain = 0, found;
+    struct sid *sid;
+    data_size_t sid_len;
+
+    if (!len || len > WEX_ACCOUNT_NAME_MAX || (get_req_data_size() % sizeof(WCHAR)) ||
+        (req->domain < -1 || req->domain > 1))
+    {
+        set_error( STATUS_NONE_MAPPED );
+        return;
+    }
+    for (i = 0; i < len; i++)
+    {
+        if (!in[i] || in[i] >= 0x80)
+        {
+            set_error( STATUS_NONE_MAPPED );
+            return;
+        }
+        name[i] = (char)in[i];
+    }
+    name[len] = 0;
+    if ((found = accounts_sid_of_name( name, req->domain, subauth, &is_domain )) < 0)
+    {
+        set_error( STATUS_NOT_SUPPORTED );
+        return;
+    }
+    if (!found)
+    {
+        set_error( STATUS_NONE_MAPPED );
+        return;
+    }
+    sid_len = offsetof( struct sid, sub_auth[5] );
+    if (sid_len > get_reply_max_size())
+    {
+        set_error( STATUS_BUFFER_OVERFLOW );
+        return;
+    }
+    reply->domain = is_domain;
+    if ((sid = set_reply_data_size( sid_len )))
+    {
+        sid->revision = 1;
+        sid->sub_count = 5;
+        sid->id_auth[0] = 0;
+        sid->id_auth[1] = 0;
+        sid->id_auth[2] = 0;
+        sid->id_auth[3] = 0;
+        sid->id_auth[4] = 0;
+        sid->id_auth[5] = 5;
+        for (i = 0; i < 5; i++) sid->sub_auth[i] = subauth[i];
+    }
+}

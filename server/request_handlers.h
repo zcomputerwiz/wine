@@ -374,6 +374,7 @@ DECL_HANDLER(set_thread_execution_state);
 DECL_HANDLER(get_session_execution_state);
 DECL_HANDLER(create_power_request);
 DECL_HANDLER(set_power_request);
+DECL_HANDLER(lookup_account_name);
 
 typedef void (*req_handler)( const void *req, void *reply );
 static const req_handler req_handlers[REQ_NB_REQUESTS] =
@@ -745,6 +746,7 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_get_session_execution_state,
     (req_handler)req_create_power_request,
     (req_handler)req_set_power_request,
+    (req_handler)req_lookup_account_name,
 };
 
 C_ASSERT( sizeof(abstime_t) == 8 );
@@ -2854,3 +2856,7 @@ C_ASSERT( offsetof(struct set_power_request_request, handle) == 12 );
 C_ASSERT( offsetof(struct set_power_request_request, type) == 16 );
 C_ASSERT( offsetof(struct set_power_request_request, set) == 20 );
 C_ASSERT( sizeof(struct set_power_request_request) == 24 );
+C_ASSERT( offsetof(struct lookup_account_name_request, domain) == 12 );
+C_ASSERT( sizeof(struct lookup_account_name_request) == 16 );
+C_ASSERT( offsetof(struct lookup_account_name_reply, domain) == 8 );
+C_ASSERT( sizeof(struct lookup_account_name_reply) == 16 );

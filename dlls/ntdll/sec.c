@@ -2194,6 +2194,30 @@ NTSTATUS WINAPI NtLookupWexAccountSid( PSID sid, WCHAR *name, ULONG *size, ULONG
 }
 
 
+/* WineExplorer (docs/SID_TO_NAME.md, reverse direction): SID of an active account of the accounts map by name. */
+NTSTATUS WINAPI NtLookupWexAccountName( const WCHAR *name, ULONG name_len, LONG want_domain,
+                                        PSID sid, ULONG *size, ULONG *domain )
+{
+    NTSTATUS status;
+
+    if (!name || !size || !domain || (!sid && *size)) return STATUS_INVALID_PARAMETER;
+    *domain = 0;
+    SERVER_START_REQ( lookup_account_name )
+    {
+        req->domain = want_domain;
+        wine_server_add_data( req, name, name_len );
+        if (sid && *size) wine_server_set_reply( req, sid, *size );
+        if (!(status = wine_server_call( req )))
+        {
+            *size = wine_server_reply_size( reply );
+            *domain = reply->domain;
+        }
+    }
+    SERVER_END_REQ;
+    return status;
+}
+
+
 /* WineExplorer (docs/DPAPI_SECRETS.md 4.2) private export for crypt32: the key of a CryptProtectData blob. scope is
  * WEX_PROTECT_SCOPE_USER or _MACHINE; flags WEX_PROTECT_NEW for a new blob (in is NULL), else in holds the blob's
  * secret id (16 bytes) then its salt (16). out receives the key (32), the secret id (16) and the salt (16). A request

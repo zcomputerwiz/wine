@@ -1438,6 +1438,37 @@ LookupAccountNameA(
 /******************************************************************************
  * lookup_user_account_name
  */
+static BOOL copy_sid_and_domain( PSID pSid, const WCHAR *domainName, DWORD nameLen, SID_NAME_USE use,
+                                 PSID Sid, PDWORD cbSid, LPWSTR ReferencedDomainName,
+                                 LPDWORD cchReferencedDomainName, PSID_NAME_USE peUse )
+{
+    DWORD sidLen = GetLengthSid( pSid );
+    BOOL ret = TRUE;
+
+    if (Sid != NULL && (*cbSid >= sidLen))
+        CopySid( *cbSid, Sid, pSid );
+    if (*cbSid < sidLen)
+    {
+        SetLastError( ERROR_INSUFFICIENT_BUFFER );
+        ret = FALSE;
+    }
+    *cbSid = sidLen;
+
+    if (*cchReferencedDomainName <= nameLen || !ret)
+    {
+        SetLastError( ERROR_INSUFFICIENT_BUFFER );
+        nameLen += 1;
+        ret = FALSE;
+    }
+    else if (ReferencedDomainName)
+        lstrcpyW( ReferencedDomainName, domainName );
+
+    *cchReferencedDomainName = nameLen;
+    if (ret)
+        *peUse = use;
+    return ret;
+}
+
 static BOOL lookup_user_account_name(PSID Sid, PDWORD cbSid, LPWSTR ReferencedDomainName,
                                      LPDWORD cchReferencedDomainName, PSID_NAME_USE peUse )
 {
@@ -1461,37 +1492,14 @@ static BOOL lookup_user_account_name(PSID Sid, PDWORD cbSid, LPWSTR ReferencedDo
     if (!ret) return FALSE;
 
     pSid = ((TOKEN_USER *)buffer)->User.Sid;
-
-    if (Sid != NULL && (*cbSid >= GetLengthSid(pSid)))
-       CopySid(*cbSid, Sid, pSid);
-    if (*cbSid < GetLengthSid(pSid))
-    {
-       SetLastError(ERROR_INSUFFICIENT_BUFFER);
-       ret = FALSE;
-    }
-    *cbSid = GetLengthSid(pSid);
-
     nameLen = MAX_COMPUTERNAME_LENGTH + 1;
     if (!GetComputerNameW(domainName, &nameLen))
     {
         domainName[0] = 0;
         nameLen = 0;
     }
-    if (*cchReferencedDomainName <= nameLen || !ret)
-    {
-        SetLastError(ERROR_INSUFFICIENT_BUFFER);
-        nameLen += 1;
-        ret = FALSE;
-    }
-    else if (ReferencedDomainName)
-        lstrcpyW(ReferencedDomainName, domainName);
-
-    *cchReferencedDomainName = nameLen;
-
-    if (ret)
-        *peUse = SidTypeUser;
-
-    return ret;
+    return copy_sid_and_domain( pSid, domainName, nameLen, SidTypeUser,
+                                Sid, cbSid, ReferencedDomainName, cchReferencedDomainName, peUse );
 }
 
 /******************************************************************************
@@ -1501,49 +1509,52 @@ static BOOL lookup_computer_account_name(PSID Sid, PDWORD cbSid, LPWSTR Referenc
                                          LPDWORD cchReferencedDomainName, PSID_NAME_USE peUse )
 {
     MAX_SID local;
-    BOOL ret;
     WCHAR domainName[MAX_COMPUTERNAME_LENGTH + 1];
     DWORD nameLen;
 
-    if ((ret = ADVAPI_GetComputerSid(&local)))
-    {
-        if (Sid != NULL && (*cbSid >= GetLengthSid(&local)))
-           CopySid(*cbSid, Sid, &local);
-        if (*cbSid < GetLengthSid(&local))
-        {
-           SetLastError(ERROR_INSUFFICIENT_BUFFER);
-           ret = FALSE;
-        }
-        *cbSid = GetLengthSid(&local);
-    }
-
+    if (!ADVAPI_GetComputerSid(&local)) return FALSE;
     nameLen = MAX_COMPUTERNAME_LENGTH + 1;
     if (!GetComputerNameW(domainName, &nameLen))
     {
         domainName[0] = 0;
         nameLen = 0;
     }
-    if (*cchReferencedDomainName <= nameLen || !ret)
+    return copy_sid_and_domain( &local, domainName, nameLen, SidTypeDomain,
+                                Sid, cbSid, ReferencedDomainName, cchReferencedDomainName, peUse );
+}
+
+static NTSTATUS wex_lookup_account_name( const WCHAR *name, ULONG name_len, LONG want_domain,
+                                         PSID sid, ULONG *size, BOOL *domain_account )
+{
+    static NTSTATUS (WINAPI *lookup)( const WCHAR *, ULONG, LONG, PSID, ULONG *, ULONG * );
+    ULONG domain = 0;
+    NTSTATUS status;
+
+    if (!lookup)
     {
-        SetLastError(ERROR_INSUFFICIENT_BUFFER);
-        nameLen += 1;
-        ret = FALSE;
+        HMODULE ntdll = GetModuleHandleW( L"ntdll.dll" );
+        if (!ntdll || !(lookup = (void *)GetProcAddress( ntdll, "NtLookupWexAccountName" )))
+            return STATUS_NOT_SUPPORTED;
     }
-    else if (ReferencedDomainName)
-        lstrcpyW(ReferencedDomainName, domainName);
-
-    *cchReferencedDomainName = nameLen;
-
-    if (ret)
-        *peUse = SidTypeDomain;
-
-    return ret;
+    if ((status = lookup( name, name_len, want_domain, sid, size, &domain ))) return status;
+    *domain_account = domain != 0;
+    return STATUS_SUCCESS;
 }
 
 static void split_domain_account( const LSA_UNICODE_STRING *str, LSA_UNICODE_STRING *account,
                                   LSA_UNICODE_STRING *domain )
 {
-    WCHAR *p = str->Buffer + str->Length / sizeof(WCHAR) - 1;
+    WCHAR *p;
+
+    if (!str->Length || !str->Buffer)
+    {
+        domain->Buffer = NULL;
+        domain->Length = 0;
+        account->Buffer = str->Buffer;
+        account->Length = 0;
+        return;
+    }
+    p = str->Buffer + str->Length / sizeof(WCHAR) - 1;
 
     while (p > str->Buffer && *p != '\\') p--;
 
@@ -1663,50 +1674,104 @@ BOOL lookup_local_user_name( const LSA_UNICODE_STRING *account_and_domain,
                              LPDWORD cchReferencedDomainName,
                              PSID_NAME_USE peUse, BOOL *handled )
 {
-    DWORD nameLen;
-    LPWSTR userName = NULL;
+    DWORD nameLen, compLen;
+    WCHAR userName[UNLEN + 1], compName[MAX_COMPUTERNAME_LENGTH + 1];
     LSA_UNICODE_STRING account, domain;
+    BOOL is_local_domain = FALSE, has_domain = FALSE, domain_account = FALSE;
+    BYTE sid_buf[SECURITY_MAX_SID_SIZE];
+    ULONG sid_size = sizeof(sid_buf);
+    NTSTATUS map_status = STATUS_NOT_SUPPORTED;
     BOOL ret = TRUE;
 
     *handled = FALSE;
     split_domain_account( account_and_domain, &account, &domain );
 
-    /* Let the current Unix user id masquerade as first Windows user account */
-
-    nameLen = UNLEN + 1;
-    if (!(userName = malloc( nameLen * sizeof(WCHAR) ))) return FALSE;
-
-    if (domain.Buffer)
+    compLen = ARRAY_SIZE(compName);
+    if (!GetComputerNameW( compName, &compLen ))
     {
-        /* check to make sure this account is on this computer */
-        if (GetComputerNameW( userName, &nameLen ) &&
-            (domain.Length / sizeof(WCHAR) != nameLen || wcsnicmp( domain.Buffer, userName, nameLen )))
-        {
-            SetLastError(ERROR_NONE_MAPPED);
-            ret = FALSE;
-        }
-        nameLen = UNLEN + 1;
+        compName[0] = 0;
+        compLen = 0;
     }
 
+    if (domain.Buffer && domain.Length)
+    {
+        DWORD domChars = domain.Length / sizeof(WCHAR);
+        has_domain = TRUE;
+        if ((domChars == 1 && domain.Buffer[0] == '.') ||
+            (domChars == compLen && !wcsnicmp( domain.Buffer, compName, compLen )))
+            is_local_domain = TRUE;
+    }
+
+    /* WineExplorer (docs/SID_TO_NAME.md, reverse direction): consult the accounts map first. */
+    if (account.Length)
+    {
+        if (has_domain && !is_local_domain)
+            map_status = wex_lookup_account_name( account_and_domain->Buffer, account_and_domain->Length,
+                                                  1, sid_buf, &sid_size, &domain_account );
+        else
+            map_status = wex_lookup_account_name( account.Buffer, account.Length,
+                                                  has_domain ? 0 : -1, sid_buf, &sid_size, &domain_account );
+
+        if (map_status == STATUS_SUCCESS)
+        {
+            WCHAR dom_out[MAX_COMPUTERNAME_LENGTH + 1];
+            DWORD dom_len;
+
+            if (domain_account)
+            {
+                if (!wex_domain_of_sid( sid_buf, dom_out, ARRAY_SIZE(dom_out) )) dom_out[0] = 0;
+                dom_len = lstrlenW( dom_out );
+            }
+            else
+            {
+                lstrcpyW( dom_out, compName );
+                dom_len = compLen;
+            }
+            *handled = TRUE;
+            return copy_sid_and_domain( sid_buf, dom_out, dom_len, SidTypeUser,
+                                        Sid, cbSid, ReferencedDomainName, cchReferencedDomainName, peUse );
+        }
+    }
+
+    /* Explicit domain that is neither "." nor this computer and not in the map: never fall through to local. */
+    if (has_domain && !is_local_domain)
+    {
+        SetLastError( ERROR_NONE_MAPPED );
+        *handled = FALSE;
+        return FALSE;
+    }
+
+    /* Local group "None" (DOMAIN_GROUP_RID_USERS = 513 on the computer's SID, matching LookupAccountSidW) */
+    if (account.Length / sizeof(WCHAR) == 4 && !wcsnicmp( account.Buffer, L"None", 4 ))
+    {
+        MAX_SID local;
+        if (ADVAPI_GetComputerSid( &local ))
+        {
+            local.SubAuthority[local.SubAuthorityCount++] = DOMAIN_GROUP_RID_USERS;
+            *handled = TRUE;
+            return copy_sid_and_domain( &local, compName, compLen, SidTypeGroup,
+                                        Sid, cbSid, ReferencedDomainName, cchReferencedDomainName, peUse );
+        }
+    }
+
+    /* Caller's own account and computer name */
+    nameLen = ARRAY_SIZE(userName);
     if (GetUserNameW( userName, &nameLen ) &&
         account.Length / sizeof(WCHAR) == nameLen - 1 && !wcsnicmp( account.Buffer, userName, nameLen - 1 ))
     {
-            ret = lookup_user_account_name( Sid, cbSid, ReferencedDomainName, cchReferencedDomainName, peUse );
-            *handled = TRUE;
-    }
-    else
-    {
-        nameLen = UNLEN + 1;
-        if (GetComputerNameW( userName, &nameLen ) &&
-            account.Length / sizeof(WCHAR) == nameLen && !wcsnicmp( account.Buffer, userName , nameLen ))
-        {
-            ret = lookup_computer_account_name( Sid, cbSid, ReferencedDomainName, cchReferencedDomainName, peUse );
-            *handled = TRUE;
-        }
+        ret = lookup_user_account_name( Sid, cbSid, ReferencedDomainName, cchReferencedDomainName, peUse );
+        *handled = TRUE;
+        return ret;
     }
 
-    free(userName);
-    return ret;
+    if (compLen && account.Length / sizeof(WCHAR) == compLen && !wcsnicmp( account.Buffer, compName, compLen ))
+    {
+        ret = lookup_computer_account_name( Sid, cbSid, ReferencedDomainName, cchReferencedDomainName, peUse );
+        *handled = TRUE;
+        return ret;
+    }
+
+    return FALSE;
 }
 
 /******************************************************************************

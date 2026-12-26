@@ -7336,6 +7336,24 @@ struct set_power_request_reply
 };
 
 
+/* WineExplorer (docs/SID_TO_NAME.md, reverse direction): the SID of an active account of the machine's account map
+   by name (case-insensitive; bare name or DOMAIN\user for domain accounts). STATUS_NOT_SUPPORTED when the map cannot
+   be read, STATUS_NONE_MAPPED when no active account matches. */
+struct lookup_account_name_request
+{
+    struct request_header __header;
+    int            domain;
+    /* VARARG(name,unicode_str); */
+};
+struct lookup_account_name_reply
+{
+    struct reply_header __header;
+    int            domain;
+    /* VARARG(sid,sid); */
+    char __pad_12[4];
+};
+
+
 enum request
 {
     REQ_new_process,
@@ -7705,6 +7723,7 @@ enum request
     REQ_get_session_execution_state,
     REQ_create_power_request,
     REQ_set_power_request,
+    REQ_lookup_account_name,
     REQ_NB_REQUESTS
 };
 
@@ -8079,6 +8098,7 @@ union generic_request
     struct get_session_execution_state_request get_session_execution_state_request;
     struct create_power_request_request create_power_request_request;
     struct set_power_request_request set_power_request_request;
+    struct lookup_account_name_request lookup_account_name_request;
 };
 union generic_reply
 {
@@ -8451,8 +8471,9 @@ union generic_reply
     struct get_session_execution_state_reply get_session_execution_state_reply;
     struct create_power_request_reply create_power_request_reply;
     struct set_power_request_reply set_power_request_reply;
+    struct lookup_account_name_reply lookup_account_name_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1025
+#define SERVER_PROTOCOL_VERSION 1026
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

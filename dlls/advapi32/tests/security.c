@@ -2883,6 +2883,93 @@ static void test_LookupAccountName(void)
     check_wellknown_name("nt authority test\\Network Service", 0);
     check_wellknown_name("Dummy\\Network Service", 0);
     check_wellknown_name("ntauthority\\Network Service", 0);
+
+    /* .\user, COMPUTER\user, BOGUSDOMAIN\user, and local group None */
+    {
+        char dot_user[UNLEN + 4], comp_user[UNLEN * 2 + 4], bogus_user[UNLEN + 32];
+        char dot_none[32], comp_none[UNLEN + 16];
+        char dom_buf[UNLEN + 1], sid_buf[SECURITY_MAX_SID_SIZE];
+        DWORD s_sz, d_sz;
+        SID_NAME_USE use;
+        char user_upper[UNLEN + 1];
+        size_t k;
+
+        for (k = 0; user_name[k]; k++) user_upper[k] = toupper((unsigned char)user_name[k]);
+        user_upper[k] = 0;
+        sprintf(dot_user, ".\\%s", user_upper);
+        sprintf(comp_user, "%s\\%s", computer_name, user_upper);
+        sprintf(bogus_user, "BOGUSDOMAIN\\%s", user_name);
+        sprintf(dot_none, ".\\none");
+        sprintf(comp_none, "%s\\NONE", computer_name);
+
+        s_sz = sizeof(sid_buf);
+        d_sz = sizeof(dom_buf);
+        ret = LookupAccountNameA(NULL, dot_user, sid_buf, &s_sz, dom_buf, &d_sz, &use);
+        ok(ret, "LookupAccountNameA(%s) failed: %lu\n", dot_user, GetLastError());
+        if (ret)
+        {
+            ok(use == SidTypeUser, "expected SidTypeUser, got %d\n", use);
+            ok(!lstrcmpiA(dom_buf, computer_name), "expected %s, got %s\n", computer_name, dom_buf);
+        }
+
+        s_sz = sizeof(sid_buf);
+        d_sz = sizeof(dom_buf);
+        ret = LookupAccountNameA(NULL, comp_user, sid_buf, &s_sz, dom_buf, &d_sz, &use);
+        ok(ret, "LookupAccountNameA(%s) failed: %lu\n", comp_user, GetLastError());
+        if (ret) ok(use == SidTypeUser, "expected SidTypeUser, got %d\n", use);
+
+        /* wrong domain must NOT fall through to local user */
+        s_sz = sizeof(sid_buf);
+        d_sz = sizeof(dom_buf);
+        SetLastError(0xdeadbeef);
+        ret = LookupAccountNameA(NULL, bogus_user, sid_buf, &s_sz, dom_buf, &d_sz, &use);
+        ok(!ret, "LookupAccountNameA(%s) unexpectedly succeeded\n", bogus_user);
+        ok(GetLastError() == ERROR_NONE_MAPPED, "expected ERROR_NONE_MAPPED, got %lu\n", GetLastError());
+
+        /* local group None (bare, .\ and COMPUTER\) */
+        s_sz = sizeof(sid_buf);
+        d_sz = sizeof(dom_buf);
+        ret = LookupAccountNameA(NULL, "None", sid_buf, &s_sz, dom_buf, &d_sz, &use);
+        ok(ret, "LookupAccountNameA(None) failed: %lu\n", GetLastError());
+        if (ret)
+        {
+            ok(use == SidTypeGroup, "expected SidTypeGroup, got %d\n", use);
+            ok(!lstrcmpiA(dom_buf, computer_name), "expected %s, got %s\n", computer_name, dom_buf);
+        }
+
+        s_sz = sizeof(sid_buf);
+        d_sz = sizeof(dom_buf);
+        ret = LookupAccountNameA(NULL, dot_none, sid_buf, &s_sz, dom_buf, &d_sz, &use);
+        ok(ret, "LookupAccountNameA(%s) failed: %lu\n", dot_none, GetLastError());
+        if (ret) ok(use == SidTypeGroup, "expected SidTypeGroup, got %d\n", use);
+
+        s_sz = sizeof(sid_buf);
+        d_sz = sizeof(dom_buf);
+        ret = LookupAccountNameA(NULL, comp_none, sid_buf, &s_sz, dom_buf, &d_sz, &use);
+        ok(ret, "LookupAccountNameA(%s) failed: %lu\n", comp_none, GetLastError());
+        if (ret) ok(use == SidTypeGroup, "expected SidTypeGroup, got %d\n", use);
+
+        /* Administrators alias in any case */
+        s_sz = sizeof(sid_buf);
+        d_sz = sizeof(dom_buf);
+        ret = LookupAccountNameA(NULL, "administrators", sid_buf, &s_sz, dom_buf, &d_sz, &use);
+        ok(ret, "LookupAccountNameA(administrators) failed: %lu\n", GetLastError());
+        if (ret)
+        {
+            ok(use == SidTypeAlias, "expected SidTypeAlias, got %d\n", use);
+            ok(!lstrcmpiA(dom_buf, "BUILTIN"), "expected BUILTIN, got %s\n", dom_buf);
+        }
+
+        /* buffer size rules for .\user */
+        s_sz = 0;
+        d_sz = 0;
+        use = 0xcafebabe;
+        SetLastError(0xdeadbeef);
+        ret = LookupAccountNameA(NULL, dot_user, NULL, &s_sz, NULL, &d_sz, &use);
+        ok(!ret && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "got %d err %lu\n", ret, GetLastError());
+        ok(s_sz > 0 && d_sz == strlen(computer_name) + 1, "got s_sz=%lu d_sz=%lu\n", s_sz, d_sz);
+        ok(use == (SID_NAME_USE)0xcafebabe, "use modified on insufficient buffer: %d\n", use);
+    }
 }
 
 static void test_security_descriptor(void)

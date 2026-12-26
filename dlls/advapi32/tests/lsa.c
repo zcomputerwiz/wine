@@ -555,6 +555,88 @@ static void test_LsaGetUserName(void)
     LsaFreeMemory(lsa_domain);
 }
 
+static void test_LsaLookupNames(void)
+{
+    static const WCHAR n_local_svc[] = L"LOCAL SERVICE";
+    static const WCHAR n_unknown[] = L"NoSuchWexAccount";
+    static const WCHAR n_none[] = L"None";
+    WCHAR user[256], dot_user[260], bogus_user[272];
+    LSA_REFERENCED_DOMAIN_LIST *domains = NULL;
+    LSA_TRANSLATED_SID *sids = NULL;
+    LSA_OBJECT_ATTRIBUTES attrs;
+    LSA_UNICODE_STRING names[4];
+    LSA_HANDLE handle;
+    DWORD len = ARRAY_SIZE(user);
+    NTSTATUS status;
+
+    if ((PRIMARYLANGID(LANGIDFROMLCID(GetSystemDefaultLCID())) != LANG_ENGLISH) ||
+        (PRIMARYLANGID(LANGIDFROMLCID(GetThreadLocale())) != LANG_ENGLISH))
+    {
+        skip("Non-English locale (skipping LsaLookupNames tests)\n");
+        return;
+    }
+
+    memset(&attrs, 0, sizeof(attrs));
+    attrs.Length = sizeof(attrs);
+    status = LsaOpenPolicy(NULL, &attrs, POLICY_LOOKUP_NAMES, &handle);
+    ok(status == STATUS_SUCCESS, "LsaOpenPolicy failed: %#lx\n", status);
+    if (status != STATUS_SUCCESS) return;
+
+    ok(GetUserNameW(user, &len), "GetUserNameW failed: %lu\n", GetLastError());
+    swprintf(dot_user, ARRAY_SIZE(dot_user), L".\\%s", user);
+    swprintf(bogus_user, ARRAY_SIZE(bogus_user), L"BOGUSDOM\\%s", user);
+
+    names[0].Buffer = (WCHAR *)n_local_svc;
+    names[0].Length = names[0].MaximumLength = lstrlenW(n_local_svc) * sizeof(WCHAR);
+    names[1].Buffer = (WCHAR *)n_unknown;
+    names[1].Length = names[1].MaximumLength = lstrlenW(n_unknown) * sizeof(WCHAR);
+    names[2].Buffer = dot_user;
+    names[2].Length = names[2].MaximumLength = lstrlenW(dot_user) * sizeof(WCHAR);
+    names[3].Buffer = bogus_user;
+    names[3].Length = names[3].MaximumLength = lstrlenW(bogus_user) * sizeof(WCHAR);
+
+    status = LsaLookupNames(handle, 1, &names[0], &domains, &sids);
+    ok(status == STATUS_SUCCESS, "LsaLookupNames(LOCAL SERVICE) got %#lx\n", status);
+    if (status == STATUS_SUCCESS)
+    {
+        ok(sids[0].Use == SidTypeWellKnownGroup, "got use %u\n", sids[0].Use);
+        ok(sids[0].DomainIndex == 0, "got domain index %ld\n", sids[0].DomainIndex);
+        ok(domains->Entries == 1, "got entries %lu\n", domains->Entries);
+        LsaFreeMemory(sids);
+        LsaFreeMemory(domains);
+    }
+
+    sids = NULL;
+    domains = NULL;
+    status = LsaLookupNames(handle, 4, names, &domains, &sids);
+    ok(status == STATUS_SOME_NOT_MAPPED, "LsaLookupNames(mixed) got %#lx\n", status);
+    if (status == STATUS_SOME_NOT_MAPPED)
+    {
+        ok(sids[0].Use == SidTypeWellKnownGroup, "sids[0] use %u\n", sids[0].Use);
+        ok(sids[1].Use == SidTypeUnknown, "sids[1] use %u\n", sids[1].Use);
+        ok(sids[2].Use == SidTypeUser, "sids[2] use %u\n", sids[2].Use);
+        ok(sids[3].Use == SidTypeUnknown, "sids[3] use %u\n", sids[3].Use);
+        LsaFreeMemory(sids);
+        LsaFreeMemory(domains);
+    }
+
+    names[0].Buffer = (WCHAR *)n_none;
+    names[0].Length = names[0].MaximumLength = lstrlenW(n_none) * sizeof(WCHAR);
+    sids = NULL;
+    domains = NULL;
+    status = LsaLookupNames(handle, 1, &names[0], &domains, &sids);
+    ok(status == STATUS_SUCCESS, "LsaLookupNames(None) got %#lx\n", status);
+    if (status == STATUS_SUCCESS)
+    {
+        ok(sids[0].Use == SidTypeGroup, "None use %u\n", sids[0].Use);
+        ok(sids[0].RelativeId == DOMAIN_GROUP_RID_USERS, "None rid %lu\n", sids[0].RelativeId);
+        LsaFreeMemory(sids);
+        LsaFreeMemory(domains);
+    }
+
+    LsaClose(handle);
+}
+
 START_TEST(lsa)
 {
     HMODULE hkernel32 = GetModuleHandleA("kernel32.dll");
@@ -564,6 +646,7 @@ START_TEST(lsa)
     pLsaGetUserName = (void *)GetProcAddress(hadvapi32, "LsaGetUserName");
 
     test_lsa();
+    test_LsaLookupNames();
     test_LsaLookupNames2();
     test_LsaLookupSids();
     test_LsaLookupPrivilegeName();

@@ -367,6 +367,7 @@
 @ stdcall -private NtLoadWexProfile(long ptr ptr long ptr long ptr ptr)
 @ stdcall -private NtLoadWexProfileEx(long ptr ptr long ptr long ptr ptr ptr)
 @ stdcall -private NtLookupWexAccountSid(ptr ptr ptr ptr)
+@ stdcall -private NtLookupWexAccountName(ptr long long ptr ptr ptr)
 @ stdcall -private NtWexGetProtectKey(long long ptr ptr)
 @ stdcall -private NtQueryWexExecutionState(ptr ptr ptr)
 @ stdcall -private NtWexCreatePowerRequest(ptr)

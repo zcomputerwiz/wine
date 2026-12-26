@@ -5066,3 +5066,15 @@ struct wex_protect_key
     unsigned int   type;
     int            set;
 @END
+
+
+/* WineExplorer (docs/SID_TO_NAME.md, reverse direction): the SID of an active account of the machine's account map
+   by name (case-insensitive; bare name or DOMAIN\user for domain accounts). STATUS_NOT_SUPPORTED when the map cannot
+   be read, STATUS_NONE_MAPPED when no active account matches. */
+@REQ(lookup_account_name)
+    int            domain;        /* 0: local only; 1: domain only; -1: local then domain */
+    VARARG(name,unicode_str);
+@REPLY
+    int            domain;        /* 1 if matched record is a domain account */
+    VARARG(sid,sid);
+@END
