@@ -2121,7 +2121,8 @@ static int confined_granted( int unix_fd, const struct stat *st, unsigned int *a
     {
         struct stat st_now = *st;
 
-        if (!(obj.sd = (struct security_descriptor *)stored_sd_get( unix_fd, &st_now )))
+        if (!(obj.sd = (struct security_descriptor *)stored_sd_get( unix_fd, &st_now )) &&
+            !(obj.sd = (struct security_descriptor *)stored_sd_inherited( unix_fd, st )))  /* step 3 */
             obj.sd = made = mode_to_sd( st->st_mode, security_unix_uid_to_sid( st->st_uid ),
                                         token_get_primary_group( current->process->token ));
     }

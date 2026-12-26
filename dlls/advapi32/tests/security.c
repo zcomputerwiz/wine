@@ -3756,7 +3756,7 @@ static void test_CreateDirectoryA(void)
     }
     ok(!error, "GetNamedSecurityInfo failed with error %ld\n", error);
     test_inherited_dacl(pDacl, admin_sid, user_sid, OBJECT_INHERIT_ACE|CONTAINER_INHERIT_ACE,
-                        0x1f01ff, FALSE, TRUE, FALSE, __LINE__);
+                        0x1f01ff, FALSE, FALSE, FALSE, __LINE__);
     LocalFree(pSD);
 
     /* Test inheritance of ACLs in CreateFile without security descriptor */
@@ -3772,7 +3772,7 @@ static void test_CreateDirectoryA(void)
                                   (PSID *)&owner, NULL, &pDacl, NULL, &pSD);
     ok(error == ERROR_SUCCESS, "Failed to get permissions on file\n");
     test_inherited_dacl(pDacl, admin_sid, user_sid, INHERITED_ACE,
-                        0x1f01ff, TRUE, TRUE, TRUE, __LINE__);
+                        0x1f01ff, FALSE, FALSE, FALSE, __LINE__);
     LocalFree(pSD);
     CloseHandle(hTemp);
 
@@ -3802,7 +3802,6 @@ static void test_CreateDirectoryA(void)
     ok(error == ERROR_SUCCESS, "GetNamedSecurityInfo failed with error %ld\n", error);
     bret = GetAclInformation(pDacl, &acl_size, sizeof(acl_size), AclSizeInformation);
     ok(bret, "GetAclInformation failed\n");
-    todo_wine
     ok(acl_size.AceCount == 0, "GetAclInformation returned unexpected entry count (%ld != 0).\n",
                                acl_size.AceCount);
     LocalFree(pSD);
@@ -3815,7 +3814,6 @@ static void test_CreateDirectoryA(void)
     {
         bret = GetAclInformation(pDacl, &acl_size, sizeof(acl_size), AclSizeInformation);
         ok(bret, "GetAclInformation failed\n");
-        todo_wine
         ok(acl_size.AceCount == 0, "GetAclInformation returned unexpected entry count (%ld != 0).\n",
                                    acl_size.AceCount);
         LocalFree(pSD);
@@ -3844,7 +3842,7 @@ static void test_CreateDirectoryA(void)
                                   (PSID *)&owner, NULL, &pDacl, NULL, &pSD);
     ok(error == ERROR_SUCCESS, "Failed to get permissions on file\n");
     test_inherited_dacl(pDacl, admin_sid, user_sid, INHERITED_ACE,
-                        0x1f01ff, TRUE, TRUE, TRUE, __LINE__);
+                        0x1f01ff, FALSE, FALSE, FALSE, __LINE__);
     LocalFree(pSD);
     CloseHandle(hTemp);
 
@@ -3880,7 +3878,6 @@ static void test_CreateDirectoryA(void)
     ok(error == ERROR_SUCCESS, "GetNamedSecurityInfo failed with error %ld\n", error);
     bret = GetAclInformation(pDacl, &acl_size, sizeof(acl_size), AclSizeInformation);
     ok(bret, "GetAclInformation failed\n");
-    todo_wine
     ok(acl_size.AceCount == 0, "GetAclInformation returned unexpected entry count (%ld != 0).\n",
                                acl_size.AceCount);
     LocalFree(pSD);
@@ -3893,7 +3890,6 @@ static void test_CreateDirectoryA(void)
     {
         bret = GetAclInformation(pDacl, &acl_size, sizeof(acl_size), AclSizeInformation);
         ok(bret, "GetAclInformation failed\n");
-        todo_wine
         ok(acl_size.AceCount == 0, "GetAclInformation returned unexpected entry count (%ld != 0).\n",
                                    acl_size.AceCount);
         LocalFree(pSD);
@@ -4344,7 +4340,7 @@ static void test_GetNamedSecurityInfoA(void)
      * back from the file's mode outside a stored descriptor */
     bret = GetSecurityDescriptorControl(pSD, &control, &revision);
     ok(bret, "GetSecurityDescriptorControl failed\n");
-    todo_wine ok((control & (SE_DACL_AUTO_INHERITED|SE_DACL_PROTECTED)) == SE_DACL_AUTO_INHERITED,
+    ok((control & (SE_DACL_AUTO_INHERITED|SE_DACL_PROTECTED)) == SE_DACL_AUTO_INHERITED,
                  "unexpected control 0x%x\n", control);
 
     bret = GetAclInformation(pDacl, &acl_size, sizeof(acl_size), AclSizeInformation);
@@ -4354,7 +4350,7 @@ static void test_GetNamedSecurityInfoA(void)
         bret = GetAce(pDacl, 0, (VOID **)&ace);
         ok(bret, "Failed to get Current User ACE.\n");
         bret = EqualSid(&ace->SidStart, user_sid);
-        todo_wine ok(bret, "Current User ACE (%s) != Current User SID (%s).\n",
+        ok(bret, "Current User ACE (%s) != Current User SID (%s).\n",
                      debugstr_sid(&ace->SidStart), debugstr_sid(user_sid));
         ok(((ACE_HEADER *)ace)->AceFlags == 0,
            "Current User ACE has unexpected flags (0x%x != 0x0)\n", ((ACE_HEADER *)ace)->AceFlags);
@@ -4366,7 +4362,7 @@ static void test_GetNamedSecurityInfoA(void)
         bret = GetAce(pDacl, 1, (VOID **)&ace);
         ok(bret, "Failed to get Administators Group ACE.\n");
         bret = EqualSid(&ace->SidStart, admin_sid);
-        todo_wine ok(bret || broken(!bret) /* win2k */,
+        ok(bret || broken(!bret) /* win2k */,
                      "Administators Group ACE (%s) != Administators Group SID (%s).\n",
                      debugstr_sid(&ace->SidStart), debugstr_sid(admin_sid));
         ok(((ACE_HEADER *)ace)->AceFlags == 0,
@@ -4395,7 +4391,7 @@ static void test_GetNamedSecurityInfoA(void)
     {
         bret = GetAce(pDacl, 0, (VOID **)&ace);
         ok(bret, "Failed to get ACE.\n");
-        todo_wine ok(((ACE_HEADER *)ace)->AceFlags & INHERITED_ACE,
+        ok(((ACE_HEADER *)ace)->AceFlags & INHERITED_ACE,
                 "ACE has unexpected flags: 0x%x\n", ((ACE_HEADER *)ace)->AceFlags);
     }
     LocalFree(pSD);
@@ -4413,7 +4409,7 @@ static void test_GetNamedSecurityInfoA(void)
     error = GetNamedSecurityInfoA(tmpfile, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
                 NULL, NULL, &pDacl, NULL, &pSD);
     ok(!error, "GetNamedSecurityInfo failed with error %ld\n", error);
-    todo_wine ok(!pDacl, "pDacl != NULL\n");
+    ok(!pDacl, "pDacl != NULL\n");
     LocalFree(pSD);
 
     h = CreateFileA(tmpfile, GENERIC_READ, FILE_SHARE_DELETE|FILE_SHARE_WRITE|FILE_SHARE_READ,
@@ -5345,7 +5341,7 @@ static void test_GetSecurityInfo(void)
         bret = GetAce(pDacl, 0, (VOID **)&ace);
         ok(bret, "Failed to get Current User ACE.\n");
         bret = EqualSid(&ace->SidStart, user_sid);
-        todo_wine ok(bret, "Current User ACE (%s) != Current User SID (%s).\n",
+        ok(bret, "Current User ACE (%s) != Current User SID (%s).\n",
                      debugstr_sid(&ace->SidStart), debugstr_sid(user_sid));
         ok(((ACE_HEADER *)ace)->AceFlags == 0,
            "Current User ACE has unexpected flags (0x%x != 0x0)\n", ((ACE_HEADER *)ace)->AceFlags);
@@ -5357,7 +5353,7 @@ static void test_GetSecurityInfo(void)
         bret = GetAce(pDacl, 1, (VOID **)&ace);
         ok(bret, "Failed to get Administators Group ACE.\n");
         bret = EqualSid(&ace->SidStart, admin_sid);
-        todo_wine ok(bret, "Administators Group ACE (%s) != Administators Group SID (%s).\n", debugstr_sid(&ace->SidStart), debugstr_sid(admin_sid));
+        ok(bret, "Administators Group ACE (%s) != Administators Group SID (%s).\n", debugstr_sid(&ace->SidStart), debugstr_sid(admin_sid));
         ok(((ACE_HEADER *)ace)->AceFlags == 0,
            "Administators Group ACE has unexpected flags (0x%x != 0x0)\n", ((ACE_HEADER *)ace)->AceFlags);
         ok(ace->Mask == 0x1f01ff, "Administators Group ACE has unexpected mask (0x%lx != 0x1f01ff)\n",
@@ -12062,6 +12058,125 @@ static void test_restricted_token_startup(void)
     CloseHandle( process_token );
 }
 
+/* step 3 of WineExplorer's stored descriptors: an ordinary program reads back the DACL it set; a folder that grants a
+ * sandbox (here Everyone, as a restricting SID) more than its user's other bits say lets that sandbox in, and so does a
+ * file made there later; a file in it that names the user only stays closed to the sandbox */
+static void test_stored_sd_confined(void)
+{
+    SID_IDENTIFIER_AUTHORITY world = { SECURITY_WORLD_SID_AUTHORITY }, nt = { SECURITY_NT_AUTHORITY };
+    WCHAR dir[MAX_PATH], inner[MAX_PATH], closed[MAX_PATH], later[MAX_PATH];
+    BYTE user_buf[256], acl_buf[256], acl2_buf[256];
+    TOKEN_USER *user = (TOKEN_USER *)user_buf;
+    ACL *acl = (ACL *)acl_buf, *acl2 = (ACL *)acl2_buf, *read_acl;
+    SECURITY_DESCRIPTOR sd, *read_sd;
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), &sd, FALSE };
+    ACL_SIZE_INFORMATION info;
+    SECURITY_DESCRIPTOR_CONTROL control;
+    SID_AND_ATTRIBUTES restricting;
+    HANDLE process_token, restricted, everyone_imp, file;
+    PSID everyone, users;
+    DWORD len, revision, err;
+    BOOL ret;
+
+    ret = OpenProcessToken( GetCurrentProcess(), TOKEN_ALL_ACCESS, &process_token );
+    ok( ret, "OpenProcessToken error %lu\n", GetLastError() );
+    GetTokenInformation( process_token, TokenUser, user_buf, sizeof(user_buf), &len );
+    AllocateAndInitializeSid( &world, 1, SECURITY_WORLD_RID, 0, 0, 0, 0, 0, 0, 0, &everyone );
+    AllocateAndInitializeSid( &nt, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_USERS, 0, 0, 0, 0, 0, 0, &users );
+    restricting.Sid = everyone;
+    restricting.Attributes = 0;
+    ret = CreateRestrictedToken( process_token, DISABLE_MAX_PRIVILEGE, 0, NULL, 0, NULL, 1, &restricting, &restricted );
+    ok( ret, "CreateRestrictedToken error %lu\n", GetLastError() );
+    DuplicateTokenEx( restricted, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &everyone_imp );
+
+    /* a folder whose DACL grants the user all and Everyone modify, inherited by files and folders */
+    InitializeAcl( acl, sizeof(acl_buf), ACL_REVISION );
+    AddAccessAllowedAceEx( acl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, FILE_ALL_ACCESS, user->User.Sid );
+    AddAccessAllowedAceEx( acl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                           FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE, everyone );
+    InitializeSecurityDescriptor( &sd, SECURITY_DESCRIPTOR_REVISION );
+    SetSecurityDescriptorDacl( &sd, TRUE, acl, FALSE );
+    GetTempPathW( ARRAY_SIZE(dir), dir );
+    wcscat( dir, L"wexsd3" );
+    ret = CreateDirectoryW( dir, &sa );
+    ok( ret, "CreateDirectory error %lu\n", GetLastError() );
+
+    /* read back as set: the two ACEs, protected */
+    err = GetNamedSecurityInfoW( dir, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &read_acl, NULL,
+                                 (PSECURITY_DESCRIPTOR *)&read_sd );
+    ok( !err, "GetNamedSecurityInfo error %lu\n", err );
+    if (!err)
+    {
+        GetAclInformation( read_acl, &info, sizeof(info), AclSizeInformation );
+        ok( info.AceCount == 2, "the folder reads back %lu ACEs\n", info.AceCount );
+        GetSecurityDescriptorControl( read_sd, &control, &revision );
+        ok( control & SE_DACL_PROTECTED, "control %#x\n", control );
+        LocalFree( read_sd );
+    }
+
+    /* SetSecurityInfo on a file of an ordinary program reads back too: the user and Users, protected */
+    swprintf( closed, ARRAY_SIZE(closed), L"%s\\closed.txt", dir );
+    file = CreateFileW( closed, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL );
+    ok( file != INVALID_HANDLE_VALUE, "CreateFile error %lu\n", GetLastError() );
+    CloseHandle( file );
+    InitializeAcl( acl2, sizeof(acl2_buf), ACL_REVISION );
+    AddAccessAllowedAce( acl2, ACL_REVISION, FILE_ALL_ACCESS, user->User.Sid );
+    AddAccessAllowedAce( acl2, ACL_REVISION, FILE_GENERIC_READ, users );
+    err = SetNamedSecurityInfoW( closed, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                                 NULL, NULL, acl2, NULL );
+    ok( !err, "SetNamedSecurityInfo error %lu\n", err );
+    err = GetNamedSecurityInfoW( closed, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &read_acl, NULL,
+                                 (PSECURITY_DESCRIPTOR *)&read_sd );
+    ok( !err, "GetNamedSecurityInfo error %lu\n", err );
+    if (!err)
+    {
+        ACCESS_ALLOWED_ACE *ace;
+
+        GetAclInformation( read_acl, &info, sizeof(info), AclSizeInformation );
+        ok( info.AceCount == 2, "the file reads back %lu ACEs\n", info.AceCount );
+        if (info.AceCount == 2 && GetAce( read_acl, 1, (void **)&ace ))
+            ok( EqualSid( &ace->SidStart, users ), "second ACE %s\n", debugstr_sid( &ace->SidStart ) );
+        LocalFree( read_sd );
+    }
+    /* the ordinary program still opens it as before */
+    file = CreateFileW( closed, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL );
+    ok( file != INVALID_HANDLE_VALUE, "reopen error %lu\n", GetLastError() );
+    CloseHandle( file );
+
+    /* the sandbox: may add to the folder, may write what is made there later, may not write the closed file */
+    swprintf( inner, ARRAY_SIZE(inner), L"%s\\fromsandbox.txt", dir );
+    swprintf( later, ARRAY_SIZE(later), L"%s\\later.txt", dir );
+    file = CreateFileW( later, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL );
+    ok( file != INVALID_HANDLE_VALUE, "CreateFile error %lu\n", GetLastError() );
+    CloseHandle( file );
+
+    ret = SetThreadToken( NULL, everyone_imp );
+    ok( ret, "SetThreadToken error %lu\n", GetLastError() );
+    file = CreateFileW( inner, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL );
+    ok( file != INVALID_HANDLE_VALUE, "the sandbox cannot add to the folder: error %lu\n", GetLastError() );
+    CloseHandle( file );
+    file = CreateFileW( later, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL );
+    ok( file != INVALID_HANDLE_VALUE, "the sandbox cannot write the inherited file: error %lu\n", GetLastError() );
+    CloseHandle( file );
+    file = CreateFileW( closed, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL );
+    ok( file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED,
+        "the sandbox wrote the closed file: %p error %lu\n", file, GetLastError() );
+    if (file != INVALID_HANDLE_VALUE) CloseHandle( file );
+    RevertToSelf();
+
+    DeleteFileW( inner );
+    DeleteFileW( later );
+    ret = DeleteFileW( closed );
+    ok( ret, "DeleteFile error %lu\n", GetLastError() );
+    ret = RemoveDirectoryW( dir );
+    ok( ret, "RemoveDirectory error %lu\n", GetLastError() );
+    FreeSid( everyone );
+    FreeSid( users );
+    CloseHandle( everyone_imp );
+    CloseHandle( restricted );
+    CloseHandle( process_token );
+}
+
 /* B369: the child of test_restricted_token_dup. Its primary token is restricted to the null SID; its first thread runs
  * with a token restricted to the user and the groups (as Chromium starts a renderer), opens its own handle, then drops
  * that token. Neither its own handle nor an inherited one may be duplicated with more rights than it has: there is no
@@ -12808,6 +12923,7 @@ START_TEST(security)
     test_restricted_token_files();
     test_restricted_token_requests();
     test_restricted_token_startup();
+    test_stored_sd_confined();
     test_restricted_token_dup();
     test_anonymous_token();
     test_TokenIntegrityLevel();

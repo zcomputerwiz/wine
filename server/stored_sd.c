@@ -43,6 +43,7 @@
 #include "config.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -785,6 +786,38 @@ static struct security_descriptor *parent_stored_sd( int dir_fd, const char *nam
     return ret;
 }
 
+/* the descriptor a new entry gets from parent's inheritable ACEs; NULL when nothing is inheritable (or with
+ * STATUS_BAD_INHERITANCE_ACL when it does not fit into an ACL and report is set) */
+static struct security_descriptor *inherit_sd( const struct security_descriptor *parent, int is_dir,
+                                               const struct sid *owner, const struct sid *group, int report )
+{
+    struct security_descriptor *ret;
+    const struct acl *dacl;
+    unsigned int count;
+    struct acl *acl;
+    int present = 0;
+    size_t size;
+
+    if (!(dacl = sd_get_dacl( parent, &present )) || !present) return NULL;
+    size = inherit_aces( dacl, is_dir, owner, group, NULL, &count );
+    if (!count) return NULL;  /* nothing inheritable: the made descriptor, as before */
+    if (sizeof(*acl) + size > 0xffff)  /* acl->size is 16 bits, and one ACE can become two */
+    {
+        if (report) set_error( STATUS_BAD_INHERITANCE_ACL );
+        return NULL;
+    }
+    if (!(acl = mem_alloc( sizeof(*acl) + size ))) return NULL;
+    acl->revision = ACL_REVISION;
+    acl->pad1 = 0;
+    acl->size = sizeof(*acl) + size;
+    acl->count = count;
+    acl->pad2 = 0;
+    inherit_aces( dacl, is_dir, owner, group, (char *)(acl + 1), &count );
+    ret = build_sd( SE_DACL_PRESENT, owner, group, acl );
+    free( acl );
+    return ret;
+}
+
 /* the descriptor to keep for a new file or directory of session 0: the one supplied (its DACL protected, as Windows
  * reads it back), or the ACEs it inherits from a parent with a stored descriptor; NULL when there is nothing to keep.
  * The caller derives the new entry's mode from the result, as it does for a supplied descriptor. NULL with the error
@@ -797,8 +830,6 @@ struct security_descriptor *stored_sd_for_create( int dir_fd, const char *name, 
     struct security_descriptor *parent, *ret = NULL;
     const struct acl *dacl;
     struct acl *acl;
-    unsigned int count;
-    size_t size;
     int present = 0;
 
     if (sd)
@@ -819,24 +850,99 @@ struct security_descriptor *stored_sd_for_create( int dir_fd, const char *name, 
 
     /* step 2: inheritance from a parent with a stored descriptor */
     if (!(parent = parent_stored_sd( dir_fd, name ))) return NULL;
-    if (!(dacl = sd_get_dacl( parent, &present )) || !present) goto done;
-    size = inherit_aces( dacl, is_dir, owner, group, NULL, &count );
-    if (!count) goto done;  /* nothing inheritable: the made descriptor, as before */
-    if (sizeof(*acl) + size > 0xffff)  /* acl->size is 16 bits, and one ACE can become two */
-    {
-        set_error( STATUS_BAD_INHERITANCE_ACL );
-        goto done;
-    }
-    if (!(acl = mem_alloc( sizeof(*acl) + size ))) goto done;
-    acl->revision = ACL_REVISION;
-    acl->pad1 = 0;
-    acl->size = sizeof(*acl) + size;
-    acl->count = count;
-    acl->pad2 = 0;
-    inherit_aces( dacl, is_dir, owner, group, (char *)(acl + 1), &count );
-    ret = build_sd( SE_DACL_PRESENT, owner, group, acl );
-    free( acl );
-done:
+    ret = inherit_sd( parent, is_dir, owner, group, 1 );
     free( parent );
+    return ret;
+}
+
+/* WineExplorer step 3 (docs/STORED_FILE_DESCRIPTORS.md): THE ONE PLACE that decides what a confined token
+ * (token_is_confined) is judged by for a disk file besides its own stored descriptor. Ordinary tokens never come here:
+ * their checks use the descriptor made from the mode, as decided on 2026-12-12, and a stored descriptor never refuses or
+ * grants them anything. Both callers (confined_granted in fd.c, check_object_access in token.c) ask stored_sd_get first,
+ * then this, then take the mode's.
+ *
+ * An entry with no attribute at all (made by a Linux program, saved by an editor's rename) and a single link is judged by
+ * what it would inherit from the nearest folder above with a valid stored descriptor, through folders without one, as
+ * if each had been made there. An attribute that is there but not valid (a chmod, attrib +r, a copy, a forgery), a file
+ * with more than one link, a folder on the way with an invalid attribute, of another owner, that others may write or
+ * that has an ACL, a mount point, or more than 16 levels: NULL, the mode's descriptor and nothing more. Valid until the
+ * next call. */
+static struct security_descriptor *last_inherited;
+
+const struct security_descriptor *stored_sd_inherited( int unix_fd, const struct stat *st )
+{
+    struct security_descriptor *base = NULL, *cur, *next;
+    const struct security_descriptor *stored;
+    const struct sid *user;
+    char link[32], path[PATH_MAX], *slash;
+    unsigned int levels = 0, i;
+    struct stat st_dir;
+    ssize_t len;
+    int dir;
+
+    free( last_inherited );
+    last_inherited = NULL;
+    if (unix_fd == -1 || (!S_ISREG( st->st_mode ) && !S_ISDIR( st->st_mode ))) return NULL;
+    if (!S_ISDIR( st->st_mode ) && st->st_nlink > 1) return NULL;
+    if (st->st_uid != getuid() || !load_key() || has_stored_sd( unix_fd )) return NULL;
+
+    snprintf( link, sizeof(link), "/proc/self/fd/%d", unix_fd );
+    if ((len = readlink( link, path, sizeof(path) - 1 )) <= 0) return NULL;
+    path[len] = 0;
+    if (path[0] != '/') return NULL;
+    while (!base && levels < 16)
+    {
+        if (!(slash = strrchr( path, '/' )) || !path[1]) return NULL;
+        if (slash == path) slash[1] = 0;
+        else *slash = 0;
+        if ((dir = open( path, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC )) == -1) return NULL;
+        if (fstat( dir, &st_dir ) || st_dir.st_dev != st->st_dev || st_dir.st_uid != getuid() ||
+            (st_dir.st_mode & (S_IWGRP | S_IWOTH)) || xattr_fget( dir, "system.posix_acl_access", NULL, 0 ) >= 0)
+        {
+            close( dir );
+            return NULL;
+        }
+        if ((stored = stored_sd_get( dir, &st_dir ))) base = memdup( stored, sd_size( stored ) );
+        else if (has_stored_sd( dir ))
+        {
+            close( dir );
+            return NULL;  /* an invalid one decides nothing, and nothing above it either */
+        }
+        else levels++;
+        close( dir );
+    }
+    if (!base) return NULL;
+
+    /* through the folders without a descriptor of their own, then the entry itself */
+    user = security_unix_uid_to_sid( getuid() );
+    for (i = 0, cur = base; cur && i <= levels; i++)
+    {
+        int last = i == levels;
+
+        next = inherit_sd( cur, last ? S_ISDIR( st->st_mode ) : 1, user,
+                           token_get_primary_group( current->process->token ), 0 );
+        free( cur );
+        cur = next;
+    }
+    return last_inherited = cur;
+}
+
+/* the same for an object of a confined token's check (check_object_access) */
+const struct security_descriptor *stored_sd_object_inherited( struct object *obj )
+{
+    const struct security_descriptor *ret = NULL;
+    struct fd *fd = get_obj_fd( obj );
+    struct stat st;
+    int unix_fd;
+
+    if (!fd)
+    {
+        clear_error();
+        return NULL;
+    }
+    unix_fd = get_unix_fd( fd );
+    if (unix_fd == -1) clear_error();
+    else if (!fstat( unix_fd, &st )) ret = stored_sd_inherited( unix_fd, &st );
+    release_object( fd );
     return ret;
 }

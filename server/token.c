@@ -2484,10 +2484,18 @@ int check_object_access(struct token *token, struct object *obj, unsigned int *a
     /* B369 (docs/SANDBOX_STEP_B.md): a file or folder has no descriptor until somebody asks for it, and none grants
      * everything. A confined token is judged against the one get_sd makes (the managed profile's, a stored one, else
      * the mode's), for the first handle, a duplicate with more rights and MAXIMUM_ALLOWED alike */
-    if (token_is_confined( token ) && object_is_disk_file( obj ) && !(sd = obj->ops->get_sd( obj )))
+    if (token_is_confined( token ) && object_is_disk_file( obj ))
     {
-        set_error( STATUS_ACCESS_DENIED );
-        return FALSE;
+        const struct security_descriptor *inherited;
+
+        if (!(sd = obj->ops->get_sd( obj )))
+        {
+            set_error( STATUS_ACCESS_DENIED );
+            return FALSE;
+        }
+        /* step 3 (stored_sd_inherited): the made one, of an entry without a descriptor of its own below a folder with one */
+        if (sd == obj->sd && (inherited = stored_sd_object_inherited( obj )))
+            sd = (struct security_descriptor *)inherited;
     }
     /* a local pipe client end is checked against its pipe's descriptor (B159), by Windows' client rules (B179):
      * FILE_CREATE_PIPE_INSTANCE is not checked but granted, SYNCHRONIZE | FILE_READ_ATTRIBUTES always are */

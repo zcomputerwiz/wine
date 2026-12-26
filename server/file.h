@@ -190,7 +190,8 @@ extern int xattr_get( const char *path, const char *name, void *value, size_t si
 extern int xattr_fget( int filedes, const char *name, void *value, size_t size );
 extern int xattr_fremove( int filedes, const char *name );
 
-/* WineExplorer stored descriptors (stored_sd.c, docs/STORED_FILE_DESCRIPTORS.md): read-back only */
+/* WineExplorer stored descriptors (stored_sd.c, docs/STORED_FILE_DESCRIPTORS.md): read-back, and for confined tokens
+ * the check (step 3) */
 extern const struct security_descriptor *stored_sd_get( int unix_fd, struct stat *st );
 extern int stored_sd_store( int unix_fd, const struct security_descriptor *sd, const mode_t *final );
 extern struct security_descriptor *stored_sd_before_set( int unix_fd, struct stat *st,
@@ -201,6 +202,8 @@ extern int stored_sd_after_set( int unix_fd, const struct security_descriptor *c
 extern int stored_sd_create_wanted( int dir_fd, const char *name, unsigned int disposition, int have_sd );
 extern struct security_descriptor *stored_sd_for_create( int dir_fd, const char *name, int is_dir,
                                                          const struct security_descriptor *sd );
+extern const struct security_descriptor *stored_sd_inherited( int unix_fd, const struct stat *st );
+extern const struct security_descriptor *stored_sd_object_inherited( struct object *obj );
 extern int is_file_executable( const char *name );
 
 /* file mapping functions */
