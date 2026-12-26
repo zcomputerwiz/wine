@@ -2288,6 +2288,19 @@ static int confined_open_prepare( struct confined_open *c, const char *name, uns
     return 1;
 }
 
+/* until a process has started (init_process_done), its opens for reading or running are its loader's: the image, ntdll
+ * and the like, which the Windows kernel maps for the creator, before any of the program's code runs. They are judged as
+ * the creator's token (new_process keeps it): a creator that is not confined is not checked, as for its own opens; a
+ * confined one gets nothing here, and the new process's own token decides */
+static int confined_startup_open( unsigned int access, unsigned int disposition )
+{
+    const struct process *process = current->process;
+
+    return process->startup_state == STARTUP_IN_PROGRESS && process->startup_token &&
+           !token_is_confined( process->startup_token ) && disposition == FILE_OPEN &&
+           !(access & ~(FILE_GENERIC_READ | FILE_GENERIC_EXECUTE));
+}
+
 /* a confined token's handle with none of these rights gets an O_PATH descriptor (fstat works on it, read does not): a
  * readable one would let the client read what the handle may not (get_handle_fd hands the descriptor out whatever the
  * handle's rights are) */
@@ -2372,7 +2385,8 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
     int root_fd = -1, locked_dir = 0, name_note, is_link;
     struct e1s_profile_parent e1s_parent = { -1, NULL };
     struct confined_open confined = { -1, { 0 }, -1, NULL, NULL, 0 };
-    const int is_confined = current_is_confined();  /* B369: the only cost for everybody else */
+    int is_confined = current_is_confined();  /* B369: the only cost for everybody else */
+    const int startup_open = is_confined && confined_startup_open( access, disposition );
     unsigned int open_disp = disposition;
     char *path;
 
@@ -2382,6 +2396,7 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
         return NULL;
     }
 
+    if (startup_open) is_confined = 0;  /* as the creator's own open */
     if (!(fd = alloc_fd_object())) return NULL;
 
     fd->options = options;
@@ -2544,6 +2559,7 @@ again:
         fd->confined_access = confined.parent != -1 && (access & MAXIMUM_ALLOWED) ? FILE_ALL_ACCESS : access;
         fd->confined_access |= MAXIMUM_ALLOWED;  /* the mark: a confined open (never a granted right) */
     }
+    else if (startup_open) fd->confined_access = access | MAXIMUM_ALLOWED;  /* the handle: what the creator was given */
     confined_open_done( &confined );
 
     fd->nt_name = dup_nt_name( root, nt_name, &fd->nt_namelen );

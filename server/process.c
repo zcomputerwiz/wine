@@ -752,6 +752,11 @@ struct thread *get_process_first_thread( struct process *process )
 static void set_process_startup_state( struct process *process, enum startup_state state )
 {
     if (process->startup_state == STARTUP_IN_PROGRESS) process->startup_state = state;
+    if (process->startup_token)
+    {
+        release_object( process->startup_token );
+        process->startup_token = NULL;
+    }
     if (process->startup_info)
     {
         signal_sync( process->startup_info->sync );
@@ -927,6 +932,7 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     process->e1s6_broker_image = 0;
     process->e1s6_image_seen = 0;
     process->initial_creator = NULL;
+    process->startup_token = NULL;
     process->e1s6_broker_generation = 0;
     process->e1s6_primary = NULL;
     memset( &process->e1s6_token_id, 0, sizeof(process->e1s6_token_id) );
@@ -1164,6 +1170,7 @@ static void process_destroy( struct object *obj )
     if (process->token) release_object( process->token );
     if (process->e1s_profile_issued) release_object( process->e1s_profile_issued );
     if (process->initial_creator) release_object( process->initial_creator );
+    if (process->startup_token) release_object( process->startup_token );
     if (process->e1s6_primary) release_object( process->e1s6_primary );
     if (process->pp_creator) release_object( process->pp_creator );
     session0_relay_release( process );
@@ -1855,6 +1862,9 @@ DECL_HANDLER(new_process)
     /* B245: its creator may create its initial thread whatever access it asked for on the process handle, as
      * NtCreateUserProcess does on Windows; anyone else needs PROCESS_CREATE_THREAD (new_thread) */
     process->initial_creator = (struct process *)grab_object( current->process );
+    /* B369: the Windows kernel maps the image and ntdll for the creator; Wine's loader opens them in the new process
+     * before it has started, and open_fd judges those opens as this token's (confined_startup_open) */
+    process->startup_token = (struct token *)grab_object( current->token ? current->token : current->process->token );
 
     if (dialog)
     {

@@ -125,6 +125,7 @@ struct process
     unsigned int         e1s6_broker_image:1; /* lab only: mapped machine-root wexelevate image */
     unsigned int         e1s6_image_seen:1;
     struct process      *initial_creator;      /* B245: the process that created it, until its initial thread exists */
+    struct token        *startup_token;        /* B369: the token its creator made it with, while it starts */
     unsigned char        protection;           /* B238: PS_PROTECTION byte, 0 for an unprotected process (protection.c) */
     struct process      *pp_creator;           /* B238: the process that created a protected process (retained) */
     unsigned long long   e1s6_broker_generation; /* fresh for each registration; server-issued */
