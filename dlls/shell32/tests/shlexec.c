@@ -3048,6 +3048,7 @@ static void test_apps_folder(void)
     {
         {L"shell:AppsFolder\\WineTest.NoSuchApp_8wekyb3d8bbwe!App"},
         {L"shell:AppsFolder\\WineTest.NoSuchApp_8wekyb3d8bbwe!App", L"open", NULL, SEE_MASK_NOCLOSEPROCESS},
+        {L"shell:AppsFolder\\WineTest.NoSuchApp_8wekyb3d8bbwe!App", L"runas"},
         {L"shell:appsfolder\\WineTest.NoSuchApp_8wekyb3d8bbwe!App", NULL, L"arguments"},
         {L"shell:AppsFolder\\nothing"},
     };

@@ -34,6 +34,7 @@
 #include "winreg.h"
 #include "winuser.h"
 #include "winternl.h"
+#include "appmodel.h"
 #include "shlwapi.h"
 #include "ddeml.h"
 
@@ -1866,13 +1867,33 @@ static const WCHAR *get_apps_folder_id( const WCHAR *file )
     return wcsnicmp( file, prefix, ARRAY_SIZE(prefix) - 1 ) ? NULL : file + ARRAY_SIZE(prefix) - 1;
 }
 
-static UINT_PTR execute_packaged_application( const WCHAR *id, const WCHAR *arguments )
+static BOOL is_package_installed( const WCHAR *id )
+{
+    WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
+    const WCHAR *app = wcschr( id, '!' );
+    UINT32 count = 0, length = 0;
+
+    if (!app || app - id > PACKAGE_FAMILY_NAME_MAX_LENGTH) return FALSE;
+    lstrcpynW( family, id, app - id + 1 );
+    return GetPackagesByPackageFamily( family, &count, NULL, &length, NULL ) == ERROR_INSUFFICIENT_BUFFER && count;
+}
+
+static UINT_PTR execute_packaged_application( const WCHAR *id, const WCHAR *verb, const WCHAR *arguments )
 {
     IApplicationActivationManager *manager;
     HRESULT hr, init;
     DWORD pid;
 
-    TRACE( "id %s, arguments %s.\n", debugstr_w(id), debugstr_w(arguments) );
+    TRACE( "id %s, verb %s, arguments %s.\n", debugstr_w(id), debugstr_w(verb), debugstr_w(arguments) );
+
+    /* "runas" in particular: such an application is never started elevated */
+    if (verb && *verb && wcsicmp( verb, L"open" ))
+    {
+        BOOL installed = is_package_installed( id );
+
+        SetLastError( installed ? ERROR_NO_ASSOCIATION : ERROR_FILE_NOT_FOUND );
+        return installed ? SE_ERR_NOASSOC : SE_ERR_FNF;
+    }
 
     init = CoInitializeEx( NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE );
     hr = CoCreateInstance( &CLSID_ApplicationActivationManager, NULL, CLSCTX_INPROC_SERVER,
@@ -2188,7 +2209,7 @@ static BOOL SHELL_execute( LPSHELLEXECUTEINFOW sei, SHELL_ExecuteW32 execfunc )
 
     if ((app_id = get_apps_folder_id( lpFile )))
     {
-        retval = execute_packaged_application( app_id, wszParameters );
+        retval = execute_packaged_application( app_id, sei_tmp.lpVerb, wszParameters );
         goto end;
     }
 
