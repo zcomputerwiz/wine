@@ -2920,6 +2920,9 @@ static void test_icon_header_size(void)
         BYTE data[sizeof(BITMAPINFOHEADER) + 32 * 32 * 4 + 32 * 4];
     } file = { 0, 1, 1, 32, 32, 0, 0, 1 };
     BITMAPINFOHEADER *header = (BITMAPINFOHEADER *)file.data;
+    BITMAPCOREHEADER *core;
+    SYSTEM_INFO si;
+    BYTE *pages;
     DWORD written;
     HANDLE handle;
     HICON icon;
@@ -2955,6 +2958,37 @@ static void test_icon_header_size(void)
         }
         DeleteFileA( "header.ico" );
     }
+
+    /* a core header, 8 bits, without a mask; the data ends where the page does */
+    GetSystemInfo( &si );
+    file.bytes = sizeof(*core) + 256 * sizeof(RGBTRIPLE) + 32 * 32;
+    file.bits = 8;
+    pages = VirtualAlloc( NULL, 2 * si.dwPageSize, MEM_RESERVE, PAGE_NOACCESS );
+    ok( pages != NULL, "VirtualAlloc failed, error %lu\n", GetLastError() );
+    ok( VirtualAlloc( pages, si.dwPageSize, MEM_COMMIT, PAGE_READWRITE ) != NULL, "VirtualAlloc failed, error %lu\n", GetLastError() );
+    core = (BITMAPCOREHEADER *)(pages + si.dwPageSize - file.bytes);
+    core->bcSize = sizeof(*core);
+    core->bcWidth = 32;
+    core->bcHeight = 64;
+    core->bcPlanes = 1;
+    core->bcBitCount = 8;
+    ((BYTE *)(core + 1))[2] = 32;   /* the rest of the color table and the pixels are 0 */
+    memcpy( file.data, core, file.bytes );
+
+    handle = CreateFileA( "header.ico", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL );
+    ok( handle != INVALID_HANDLE_VALUE, "CreateFileA failed, error %lu\n", GetLastError() );
+    WriteFile( handle, &file, file.offset + file.bytes, &written, NULL );
+    CloseHandle( handle );
+    for (j = 0; j < ARRAY_SIZE(sizes); j++)
+    {
+        /* whether there is an icon does not matter here */
+        icon = CreateIconFromResourceEx( (BYTE *)core, file.bytes, TRUE, 0x30000, sizes[j], sizes[j], 0 );
+        if (icon) DestroyIcon( icon );
+        icon = LoadImageA( NULL, "header.ico", IMAGE_ICON, sizes[j], sizes[j], LR_LOADFROMFILE );
+        if (icon) DestroyIcon( icon );
+    }
+    DeleteFileA( "header.ico" );
+    VirtualFree( pages, 0, MEM_RELEASE );
 }
 
 static void test_PrivateExtractIcons(void)

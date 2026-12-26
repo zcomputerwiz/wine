@@ -701,6 +701,7 @@ static BOOL bmi_has_alpha( const BITMAPINFO *info, const void *bits )
     BOOL has_alpha = FALSE;
     const unsigned char *ptr = bits;
 
+    if (info->bmiHeader.biSize == sizeof(BITMAPCOREHEADER)) return FALSE;
     if (info->bmiHeader.biBitCount != 32) return FALSE;
     for (i = 0; i < info->bmiHeader.biWidth * abs(info->bmiHeader.biHeight); i++, ptr += 4)
         if ((has_alpha = (ptr[3] != 0))) break;
