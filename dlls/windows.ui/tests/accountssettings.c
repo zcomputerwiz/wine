@@ -175,6 +175,43 @@ static HRESULT WINAPI handler_Invoke(
     size = 0;
     hr = IVector_SettingsCommand_get_Size( commands, &size );
     ok( hr == S_OK && size == 1, "got hr %#lx, size %u.\n", hr, size );
+    {
+        IVectorView_SettingsCommand *view = NULL;
+        IIterable_SettingsCommand *iterable = NULL;
+        IIterator_SettingsCommand *iterator = NULL;
+        IUICommand *items[2] = {0};
+        UINT32 count = 0xdeadbeef;
+
+        hr = IVector_SettingsCommand_GetView( commands, &view );
+        ok( hr == S_OK && view, "got hr %#lx.\n", hr );
+        if (SUCCEEDED(hr) && view)
+        {
+            hr = IVectorView_SettingsCommand_GetMany( view, 1, 2, items, &count );
+            ok( hr == S_OK && count == 0, "view GetMany at end got hr %#lx, count %u.\n", hr, count );
+            hr = IVectorView_SettingsCommand_QueryInterface( view, &IID_IIterable_SettingsCommand, (void **)&iterable );
+            ok( hr == S_OK && iterable, "got hr %#lx.\n", hr );
+            if (SUCCEEDED(hr) && iterable)
+            {
+                hr = IIterable_SettingsCommand_First( iterable, &iterator );
+                ok( hr == S_OK && iterator, "got hr %#lx.\n", hr );
+                if (SUCCEEDED(hr) && iterator)
+                {
+                    count = 0xdeadbeef;
+                    hr = IIterator_SettingsCommand_GetMany( iterator, 1, items, &count );
+                    ok( hr == S_OK && count == 1, "iter GetMany #1 got hr %#lx, count %u.\n", hr, count );
+                    if (SUCCEEDED(hr) && count == 1 && items[0]) IUICommand_Release( items[0] );
+                    items[0] = NULL;
+                    count = 0xdeadbeef;
+                    hr = IIterator_SettingsCommand_GetMany( iterator, 1, items, &count );
+                    ok( hr == S_OK && count == 0, "iter GetMany #2 got hr %#lx, count %u.\n", hr, count );
+                    if (SUCCEEDED(hr) && count == 1 && items[0]) IUICommand_Release( items[0] );
+                    IIterator_SettingsCommand_Release( iterator );
+                }
+                IIterable_SettingsCommand_Release( iterable );
+            }
+            IVectorView_SettingsCommand_Release( view );
+        }
+    }
     IVector_SettingsCommand_Release( commands );
     IUICommand_Release( command );
     (void)factory;

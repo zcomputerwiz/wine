@@ -1900,6 +1900,43 @@ static void test_StorageQueries(void)
     hr = IVector_HSTRING_Append( types, str );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     WindowsDeleteString( str );
+    {
+        IVectorView_HSTRING *view = NULL;
+        IIterable_HSTRING *iterable = NULL;
+        IIterator_HSTRING *iterator = NULL;
+        HSTRING items[2] = {0};
+        UINT32 count = 0xdeadbeef;
+
+        hr = IVector_HSTRING_GetView( types, &view );
+        ok( hr == S_OK && view, "got hr %#lx.\n", hr );
+        if (SUCCEEDED(hr) && view)
+        {
+            hr = IVectorView_HSTRING_GetMany( view, 1, 2, items, &count );
+            ok( hr == S_OK && count == 0, "view GetMany at end got hr %#lx, count %u.\n", hr, count );
+            hr = IVectorView_HSTRING_QueryInterface( view, &IID_IIterable_HSTRING, (void **)&iterable );
+            ok( hr == S_OK && iterable, "got hr %#lx.\n", hr );
+            if (SUCCEEDED(hr) && iterable)
+            {
+                hr = IIterable_HSTRING_First( iterable, &iterator );
+                ok( hr == S_OK && iterator, "got hr %#lx.\n", hr );
+                if (SUCCEEDED(hr) && iterator)
+                {
+                    count = 0xdeadbeef;
+                    hr = IIterator_HSTRING_GetMany( iterator, 1, items, &count );
+                    ok( hr == S_OK && count == 1, "iter GetMany #1 got hr %#lx, count %u.\n", hr, count );
+                    if (SUCCEEDED(hr) && count == 1) WindowsDeleteString( items[0] );
+                    items[0] = NULL;
+                    count = 0xdeadbeef;
+                    hr = IIterator_HSTRING_GetMany( iterator, 1, items, &count );
+                    ok( hr == S_OK && count == 0, "iter GetMany #2 got hr %#lx, count %u.\n", hr, count );
+                    if (SUCCEEDED(hr) && count == 1) WindowsDeleteString( items[0] );
+                    IIterator_HSTRING_Release( iterator );
+                }
+                IIterable_HSTRING_Release( iterable );
+            }
+            IVectorView_HSTRING_Release( view );
+        }
+    }
     IVector_HSTRING_Release( types );
     IQueryOptions_Release( options );
 

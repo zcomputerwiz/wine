@@ -835,6 +835,13 @@ static UINT32 broker_accounts( IWebAuthenticationCoreManagerStatics4 *statics4, 
 
         IVectorView_WebAccount_get_Size( accounts, &count );
         if (count && first) IVectorView_WebAccount_GetAt( accounts, 0, first );
+        {
+            IWebAccount *items[2] = {0};
+            UINT32 got = 0xdeadbeef;
+
+            hr = IVectorView_WebAccount_GetMany( accounts, count, 1, items, &got );
+            ok( hr == S_OK && got == 0, "view GetMany at end got hr %#lx, count %u.\n", hr, got );
+        }
         /* the list can be walked as programs' foreach loops do */
         hr = IVectorView_WebAccount_QueryInterface( accounts, &IID_IIterable_WebAccount, (void **)&iterable );
         ok( hr == S_OK, "got hr %#lx.\n", hr );
@@ -844,8 +851,22 @@ static UINT32 broker_accounts( IWebAuthenticationCoreManagerStatics4 *statics4, 
             ok( hr == S_OK, "got hr %#lx.\n", hr );
             if (SUCCEEDED(hr))
             {
+                UINT32 total = 0, step, got;
+                IWebAccount *items[1] = {0};
+
                 IIterator_WebAccount_get_HasCurrent( iterator, &has_current );
                 ok( has_current == (count != 0), "got HasCurrent %d for %u accounts.\n", has_current, count );
+                for (step = 0; step <= count + 1; step++)
+                {
+                    got = 0xdeadbeef;
+                    hr = IIterator_WebAccount_GetMany( iterator, 1, items, &got );
+                    ok( hr == S_OK, "iter GetMany step %u got hr %#lx.\n", step, hr );
+                    if (FAILED(hr) || !got) break;
+                    total += got;
+                    IWebAccount_Release( items[0] );
+                    items[0] = NULL;
+                }
+                ok( total == count, "iter GetMany walked %u items, expected %u.\n", total, count );
                 IIterator_WebAccount_Release( iterator );
             }
             IIterable_WebAccount_Release( iterable );

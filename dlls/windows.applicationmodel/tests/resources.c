@@ -392,6 +392,49 @@ static void test_texts( enum variant variant )
         }
     }
 
+    {
+        IVectorView_HSTRING *langs = NULL;
+        IIterable_HSTRING *iterable = NULL;
+        IIterator_HSTRING *iterator = NULL;
+        HSTRING items[2] = {0};
+        UINT32 count = 0, got = 0xdeadbeef;
+
+        hr = IResourceContext_get_Languages( context, &langs );
+        ok( hr == S_OK && langs, "get_Languages got hr %#lx.\n", hr );
+        if (SUCCEEDED( hr ) && langs)
+        {
+            hr = IVectorView_HSTRING_get_Size( langs, &count );
+            ok( hr == S_OK && count >= 1, "get_Size got hr %#lx, count %u.\n", hr, count );
+            hr = IVectorView_HSTRING_GetMany( langs, count, 1, items, &got );
+            ok( hr == S_OK && got == 0, "view GetMany at end got hr %#lx, count %u.\n", hr, got );
+            hr = IVectorView_HSTRING_QueryInterface( langs, &IID_IIterable_HSTRING, (void **)&iterable );
+            ok( hr == S_OK && iterable, "got hr %#lx.\n", hr );
+            if (SUCCEEDED( hr ) && iterable)
+            {
+                hr = IIterable_HSTRING_First( iterable, &iterator );
+                ok( hr == S_OK && iterator, "got hr %#lx.\n", hr );
+                if (SUCCEEDED( hr ) && iterator)
+                {
+                    UINT32 step, total = 0;
+
+                    for (step = 0; step <= count + 1; step++)
+                    {
+                        got = 0xdeadbeef;
+                        hr = IIterator_HSTRING_GetMany( iterator, 1, items, &got );
+                        ok( hr == S_OK, "iter GetMany step %u got hr %#lx.\n", step, hr );
+                        if (FAILED( hr ) || !got) break;
+                        total += got;
+                        WindowsDeleteString( items[0] );
+                    }
+                    ok( total == count, "iter GetMany walked %u items, expected %u.\n", total, count );
+                    IIterator_HSTRING_Release( iterator );
+                }
+                IIterable_HSTRING_Release( iterable );
+            }
+            IVectorView_HSTRING_Release( langs );
+        }
+    }
+
     WindowsDeleteString( key );
     IMap_HSTRING_HSTRING_Release( qualifiers );
     IObservableMap_HSTRING_HSTRING_Release( observable );
