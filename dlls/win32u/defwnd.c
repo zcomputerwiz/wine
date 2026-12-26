@@ -2796,7 +2796,8 @@ static void update_frame_size( HWND hwnd )
     free( list );
 }
 
-/* a sum of what the layout of windows depends on: the sizes of frames, menus and scroll bars, and the font of the menus */
+/* a sum of what the layout of windows depends on: the sizes of frames, menus and scroll bars, and the font of the menus. All for
+ * one DPI, whatever the context of the caller is. */
 static UINT get_frame_sizes(void)
 {
     static const int metrics[] = { SM_CXFRAME, SM_CXPADDEDBORDER, SM_CXDLGFRAME, SM_CYCAPTION, SM_CYSMCAPTION, SM_CYMENU,
@@ -2805,7 +2806,7 @@ static UINT get_frame_sizes(void)
     UINT sizes = 2 + has_wide_captions();
 
     for (int i = 0; i < ARRAY_SIZE(metrics); i++) sizes = sizes * 31 + NtUserGetSystemMetricsForDpi( metrics[i], USER_DEFAULT_SCREEN_DPI );
-    if (NtUserSystemParametersInfo( SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0 ))
+    if (NtUserSystemParametersInfoForDpi( SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, USER_DEFAULT_SCREEN_DPI ))
     {
         sizes = (sizes * 31 + ncm.lfMenuFont.lfHeight) * 31 + ncm.lfMenuFont.lfWeight;
         for (int i = 0; i < LF_FACESIZE && ncm.lfMenuFont.lfFaceName[i]; i++) sizes = sizes * 31 + ncm.lfMenuFont.lfFaceName[i];

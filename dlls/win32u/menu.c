@@ -1951,7 +1951,7 @@ void invalidate_menu_font(void)
 static HFONT get_menu_font( BOOL bold )
 {
     static HFONT fonts[2], previous[2];
-    static LOGFONTW menu_font;
+    static LOGFONTW menu_font, setting; /* the font for the DPI of who asked first, and what it was made from, for 96 DPI */
     HFONT ret;
 
     user_lock();
@@ -1959,9 +1959,9 @@ static HFONT get_menu_font( BOOL bold )
     {
         NONCLIENTMETRICSW ncm = { .cbSize = sizeof(ncm) };
 
-        NtUserSystemParametersInfo( SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0 );
-        if (memcmp( &ncm.lfMenuFont, &menu_font, offsetof( LOGFONTW, lfFaceName )) ||
-            wcsnicmp( ncm.lfMenuFont.lfFaceName, menu_font.lfFaceName, LF_FACESIZE ))
+        NtUserSystemParametersInfoForDpi( SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, USER_DEFAULT_SCREEN_DPI );
+        if (memcmp( &ncm.lfMenuFont, &setting, offsetof( LOGFONTW, lfFaceName )) ||
+            wcsnicmp( ncm.lfMenuFont.lfFaceName, setting.lfFaceName, LF_FACESIZE ))
         {
             /* another thread may be about to select one of the fonts, so they stay until the next change */
             for (int i = 0; i < 2; i++)
@@ -1970,6 +1970,8 @@ static HFONT get_menu_font( BOOL bold )
                 previous[i] = fonts[i];
                 fonts[i] = 0;
             }
+            setting = ncm.lfMenuFont;
+            NtUserSystemParametersInfo( SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0 );
             menu_font = ncm.lfMenuFont;
         }
     }
