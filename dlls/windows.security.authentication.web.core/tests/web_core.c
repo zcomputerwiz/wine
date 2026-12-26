@@ -1324,6 +1324,24 @@ static void test_broker_sandboxed(void)
     CloseHandle( token );
 }
 
+/* only the broker makes instances of its pipe, and no other process of the user gets the right to by a new descriptor */
+static void test_broker_pipe_rights(void)
+{
+    WCHAR name[256];
+    HANDLE pipe;
+
+    broker_pipe_name( name, ARRAY_SIZE(name) );
+    pipe = CreateNamedPipeW( name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE,
+                             PIPE_UNLIMITED_INSTANCES, 4096, 4096, 0, NULL );
+    ok( pipe == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED, "made an instance, error %lu.\n",
+        GetLastError() );
+    if (pipe != INVALID_HANDLE_VALUE) CloseHandle( pipe );
+    pipe = CreateFileW( name, WRITE_DAC, 0, NULL, OPEN_EXISTING, 0, NULL );
+    ok( pipe == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED, "WRITE_DAC was granted, error %lu.\n",
+        GetLastError() );
+    if (pipe != INVALID_HANDLE_VALUE) CloseHandle( pipe );
+}
+
 static void test_broker(void)
 {
     IWebAuthenticationCoreManagerStatics4 *statics4;
@@ -1421,6 +1439,7 @@ static void test_broker(void)
 
     /* sandboxed callers are refused although the account exists; the same user's ordinary token is served */
     test_broker_sandboxed();
+    test_broker_pipe_rights();
 
     /* the account is listed and found */
     ok( broker_accounts( statics4, provider, &account ) == 1, "wrong account count.\n" );

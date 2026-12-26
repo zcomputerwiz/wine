@@ -33,6 +33,7 @@
 
 #include "wine/list.h"
 #include "wine/debug.h"
+#include "wine/wex_pipe.h"
 
 #include "services.h"
 #include "svcctl.h"
@@ -81,6 +82,13 @@ static BOOL access_checks_enforced(void)
     return __wine_elevation_enforced();
 }
 
+/* The end of RpcImpersonateClient. A thread that keeps the client's identity would serve the next caller with it: when neither
+ * rpcrt4 nor advapi32 can end the impersonation, the process ends (wex_pipe.h). */
+void revert_client(void)
+{
+    if (RpcRevertToSelf() != RPC_S_OK) wex_revert_to_self();
+}
+
 /* BWO-10: whether the RPC client is SYSTEM or an enabled member of Administrators (while access checks are off,
  * every client is, as for check_client_access). Anything that cannot be checked is not. */
 static BOOL caller_is_administrator(void)
@@ -96,7 +104,7 @@ static BOOL caller_is_administrator(void)
         return FALSE;
     if (RpcImpersonateClient(NULL) != RPC_S_OK) return FALSE;
     have_token = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY | TOKEN_DUPLICATE, TRUE, &token);
-    RpcRevertToSelf();
+    revert_client();
     if (!have_token) return FALSE;
     if (!CheckTokenMembership(token, admins, &is_admin)) is_admin = FALSE;
     if (!CheckTokenMembership(token, system, &is_system)) is_system = FALSE;
@@ -120,7 +128,7 @@ static DWORD check_client_access(struct service_entry *entry, BOOL service, cons
 
     if (RpcImpersonateClient(NULL) != RPC_S_OK) return ERROR_ACCESS_DENIED;
     have_token = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token);
-    RpcRevertToSelf();
+    revert_client();
     if (!have_token) return ERROR_ACCESS_DENIED;
 
     /* AccessCheck takes specific rights only: GENERIC_READ, GENERIC_ALL and the others are mapped first, as the
