@@ -8219,6 +8219,33 @@ void reload_sys_colors(void)
     }
 }
 
+/* another process has changed the sizes and fonts of windows */
+void reload_nonclient_metrics(void)
+{
+    static union sysparam_all_entry * const entries[] =
+    {
+        (union sysparam_all_entry *)&entry_BORDER,
+        (union sysparam_all_entry *)&entry_CAPTIONHEIGHT,
+        (union sysparam_all_entry *)&entry_CAPTIONLOGFONT,
+        (union sysparam_all_entry *)&entry_CAPTIONWIDTH,
+        (union sysparam_all_entry *)&entry_ICONTITLELOGFONT,
+        (union sysparam_all_entry *)&entry_MENUHEIGHT,
+        (union sysparam_all_entry *)&entry_MENULOGFONT,
+        (union sysparam_all_entry *)&entry_MENUWIDTH,
+        (union sysparam_all_entry *)&entry_MESSAGELOGFONT,
+        (union sysparam_all_entry *)&entry_PADDEDBORDERWIDTH,
+        (union sysparam_all_entry *)&entry_SCROLLHEIGHT,
+        (union sysparam_all_entry *)&entry_SCROLLWIDTH,
+        (union sysparam_all_entry *)&entry_SMCAPTIONHEIGHT,
+        (union sysparam_all_entry *)&entry_SMCAPTIONLOGFONT,
+        (union sysparam_all_entry *)&entry_SMCAPTIONWIDTH,
+        (union sysparam_all_entry *)&entry_STATUSLOGFONT,
+    };
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE( entries ); i++) entries[i]->hdr.loaded = FALSE;
+}
+
 HBRUSH get_sys_color_brush( unsigned int index )
 {
     if (index == COLOR_55AA_BRUSH) return get_55aa_brush();

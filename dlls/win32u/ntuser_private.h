@@ -146,6 +146,7 @@ struct user_thread_info
     struct opengl_thread_data    *opengl_data;            /* OpenGL private thread data */
     struct list                   known_pointers;         /* list of known pointers */
     BOOL                          gui_thread;             /* made a GUI thread by IsGUIThread(TRUE) */
+    UINT                          frame_sizes;            /* a sum of the sizes that the windows were laid out for */
     HANDLE                       core_port;              /* completion port owned by the queue (CoreMessaging) */
     HWND                         *core_windows;           /* windows that get the CoreMessaging completions */
     UINT                          core_window_count;
