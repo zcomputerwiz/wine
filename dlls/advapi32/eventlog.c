@@ -178,7 +178,11 @@ static DWORD evtlog_call_locked( struct evtlog_client_handle *h, unsigned int op
         return ERROR_WRITE_FAULT;
     }
 
-    if (!(reply = malloc( cap ))) return ERROR_OUTOFMEMORY;
+    if (!(reply = malloc( cap )))
+    {
+        evtlog_disconnect_locked( h );
+        return ERROR_OUTOFMEMORY;
+    }
     err = wex_pipe_io( h->pipe, FALSE, reply, cap, &done, h->event, EVTLOG_IO_TIMEOUT_MS );
     if (err == ERROR_MORE_DATA)
     {
@@ -194,6 +198,7 @@ static DWORD evtlog_call_locked( struct evtlog_client_handle *h, unsigned int op
         if (!(grown = realloc( reply, done + left )))
         {
             free( reply );
+            evtlog_disconnect_locked( h );
             return ERROR_OUTOFMEMORY;
         }
         reply = grown;
@@ -222,6 +227,7 @@ static DWORD evtlog_call_locked( struct evtlog_client_handle *h, unsigned int op
         if (!b)
         {
             free( reply );
+            evtlog_disconnect_locked( h );
             return ERROR_OUTOFMEMORY;
         }
         memcpy( b, reply + sizeof(*out_hdr), bsize );
