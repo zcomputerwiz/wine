@@ -1936,7 +1936,8 @@ static int is_app_sid( const struct sid *sid, unsigned int base_rid )
            !memcmp( sid->id_auth, authority, sizeof(authority) );
 }
 
-int token_sid_present( struct token *token, const struct sid *sid, int deny )
+/* the token's user and groups; not its AppContainer and capabilities */
+static int token_user_sid_present( struct token *token, const struct sid *sid, int deny )
 {
     struct group *group;
 
@@ -1954,6 +1955,15 @@ int token_sid_present( struct token *token, const struct sid *sid, int deny )
         else if (!(group->attrs & SE_GROUP_ENABLED)) continue;
         if (equal_sid( &group->sid, sid )) return TRUE;
     }
+
+    return FALSE;
+}
+
+int token_sid_present( struct token *token, const struct sid *sid, int deny )
+{
+    struct group *group;
+
+    if (token_user_sid_present( token, sid, deny )) return TRUE;
 
     /* (the token of another server, from its description, may hold what create_lowbox_token refuses) */
     if (token->app_container && is_app_sid( token->app_container, SECURITY_APP_PACKAGE_BASE_RID ))
@@ -2166,7 +2176,10 @@ static unsigned int token_access_check( struct token *token,
             }
             break;
         case ACCESS_ALLOWED_ACE_TYPE:
-            if (owner_ace ? is_owner && !restricted : token_sid_present( token, sid, FALSE ))
+            /* An entry for a package or a capability lets nobody in by itself: Windows wants the user to be let in as well, by an entry of
+             * his own (measured on Windows 11). Anybody can name any package in a token, so such an entry would open one user's
+             * objects to another's programs. The container's own half, which narrows what the user has, is not checked here yet. */
+            if (owner_ace ? is_owner && !restricted : token_user_sid_present( token, sid, FALSE ))
             {
                 unsigned int access = map_access( ace->mask, mapping );
                 if (desired_access & MAXIMUM_ALLOWED)

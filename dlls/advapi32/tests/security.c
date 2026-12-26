@@ -10239,13 +10239,14 @@ static void test_lowbox_sids(void)
 {
     static const struct { const char *package, *capability; NTSTATUS status; } tests[] =
     {
-        { "S-1-15-2-1-2-3-4-5-6-7", "S-1-15-3-1",   STATUS_SUCCESS },
+        { "S-1-15-2-1-2-3-4-5-6-7", "S-1-15-3-2",   STATUS_SUCCESS },
         { "S-1-15-2-1-2-3-4-5-6-7", "S-1-5-32-544", STATUS_INVALID_PARAMETER },
         { "S-1-15-2-1-2-3-4-5-6-7", "S-1-5-18",     STATUS_INVALID_PARAMETER },
         { "S-1-15-2-1-2-3-4-5-6-7", "S-1-1-0",      STATUS_INVALID_PARAMETER },
         { "S-1-15-2-1-2-3-4-5-6-7", "S-1-15-2-1",   STATUS_INVALID_PARAMETER },
         { "S-1-5-32-544",           NULL,           STATUS_INVALID_PARAMETER },
         { "S-1-5-18",               NULL,           STATUS_INVALID_PARAMETER },
+        { "S-1-1-0",                "S-1-5-32-544", STATUS_INVALID_PARAMETER },
         { "S-1-15-3-1",             NULL,           STATUS_INVALID_PARAMETER },
     };
     SID_AND_ATTRIBUTES caps[2] = { { 0 } };
@@ -10272,7 +10273,8 @@ static void test_lowbox_sids(void)
         if (tests[i].capability) ConvertStringSidToSidA( tests[i].capability, &caps[1].Sid );
         lowbox = NULL;
         /* the one in question after one that is good */
-        status = pNtCreateLowBoxToken( &lowbox, token, TOKEN_ALL_ACCESS, NULL, package, tests[i].capability ? 2 : 0, caps, 0, NULL );
+        status = pNtCreateLowBoxToken( &lowbox, token, TOKEN_ALL_ACCESS, NULL, package,
+                                       tests[i].capability ? 2 : 0, tests[i].capability ? caps : NULL, 0, NULL );
         ok( status == tests[i].status, "got %#lx\n", status );
         if (!status) CloseHandle( lowbox );
         LocalFree( caps[1].Sid );
@@ -10281,6 +10283,87 @@ static void test_lowbox_sids(void)
     }
     LocalFree( caps[0].Sid );
     CloseHandle( token );
+}
+
+/* what an AppContainer token opens: the user has to be let in, and the package (or a capability, or all packages) as well */
+static void test_lowbox_access(void)
+{
+#define PACKAGE "S-1-15-2-1-2-3-4-5-6-7"
+#define CAPABILITY "S-1-15-3-1"
+    static const struct { const char *dacl; LSTATUS err; BOOL todo; } tests[] =
+    {
+        { "(A;;KA;;;" PACKAGE ")",                 ERROR_ACCESS_DENIED },
+        { "(A;;KA;;;" CAPABILITY ")",              ERROR_ACCESS_DENIED },
+        { "(A;;KA;;;AC)",                          ERROR_ACCESS_DENIED },
+        { "(A;;KA;;;WD)",                          ERROR_ACCESS_DENIED, TRUE },
+        { "(A;;KA;;;WD)(A;;KA;;;" PACKAGE ")",     ERROR_SUCCESS },
+        { "(A;;KA;;;WD)(A;;KA;;;" CAPABILITY ")",  ERROR_SUCCESS },
+        { "(A;;KA;;;WD)(A;;KA;;;AC)",              ERROR_SUCCESS },
+        { "(A;;KA;;;WD)(A;;KR;;;AC)",              ERROR_ACCESS_DENIED, TRUE },
+        { "(A;;KR;;;WD)(A;;KA;;;AC)",              ERROR_ACCESS_DENIED },
+    };
+    SECURITY_ATTRIBUTES sa = { sizeof(sa) };
+    SID_AND_ATTRIBUTES cap = { 0 };
+    PSECURITY_DESCRIPTOR everybody;
+    HANDLE token, lowbox = NULL, imp = NULL;
+    PSID package;
+    HKEY root, key, key2;
+    NTSTATUS status;
+    LSTATUS err;
+    unsigned int i;
+    char sddl[300];
+    BOOL ret;
+
+    if (!pNtCreateLowBoxToken)
+    {
+        win_skip( "NtCreateLowBoxToken not available\n" );
+        return;
+    }
+    ret = OpenProcessToken( GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &token );
+    ok( ret, "OpenProcessToken failed with error %lu\n", GetLastError() );
+    ConvertStringSidToSidA( PACKAGE, &package );
+    ConvertStringSidToSidA( CAPABILITY, &cap.Sid );
+    cap.Attributes = SE_GROUP_ENABLED;
+    status = pNtCreateLowBoxToken( &lowbox, token, TOKEN_ALL_ACCESS, NULL, package, 1, &cap, 0, NULL );
+    ok( !status, "NtCreateLowBoxToken failed with status %#lx\n", status );
+    ret = DuplicateTokenEx( lowbox, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &imp );
+    ok( ret, "DuplicateTokenEx failed with error %lu\n", GetLastError() );
+    ConvertStringSecurityDescriptorToSecurityDescriptorA( "D:P(A;;KA;;;WD)", SDDL_REVISION_1, &everybody, NULL );
+    err = RegCreateKeyExA( HKEY_CURRENT_USER, "Software\\WineLowboxTest", 0, NULL, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &root, NULL );
+    ok( !err, "got %ld\n", err );
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context( "%s", tests[i].dacl );
+        snprintf( sddl, sizeof(sddl), "D:P%sS:(ML;;NW;;;LW)", tests[i].dacl );
+        ret = ConvertStringSecurityDescriptorToSecurityDescriptorA( sddl, SDDL_REVISION_1, &sa.lpSecurityDescriptor, NULL );
+        ok( ret, "got error %lu\n", GetLastError() );
+        err = RegCreateKeyExA( root, "key", 0, NULL, REG_OPTION_VOLATILE, WRITE_DAC, &sa, &key, NULL );
+        ok( !err, "got %ld\n", err );
+        LocalFree( sa.lpSecurityDescriptor );
+        ret = SetThreadToken( NULL, imp );
+        ok( ret, "SetThreadToken failed with error %lu\n", GetLastError() );
+        err = RegOpenKeyExA( root, "key", 0, KEY_SET_VALUE, &key2 );
+        RevertToSelf();
+        if (!err) RegCloseKey( key2 );
+        todo_wine_if( tests[i].todo ) ok( err == tests[i].err, "got %ld\n", err );
+        err = RegSetKeySecurity( key, DACL_SECURITY_INFORMATION, everybody );
+        ok( !err, "got %ld\n", err );
+        RegCloseKey( key );
+        RegDeleteKeyA( root, "key" );
+        winetest_pop_context();
+    }
+
+    RegCloseKey( root );
+    RegDeleteKeyA( HKEY_CURRENT_USER, "Software\\WineLowboxTest" );
+    LocalFree( everybody );
+    LocalFree( cap.Sid );
+    LocalFree( package );
+    CloseHandle( imp );
+    CloseHandle( lowbox );
+    CloseHandle( token );
+#undef PACKAGE
+#undef CAPABILITY
 }
 
 static void test_lowbox_token(void)
@@ -12157,6 +12240,7 @@ START_TEST(security)
     test_lua_token();
     test_lowbox_token();
     test_lowbox_sids();
+    test_lowbox_access();
     test_mandatory_integrity_access_check();
     test_restricted_token_access_check();
     test_restricted_sid_intersection();
