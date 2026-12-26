@@ -137,8 +137,52 @@ HRESULT SIC_get_location( int list_idx, WCHAR *file, DWORD *size, int *res_idx )
     return hr;
 }
 
-/* declare SIC_LoadOverlayIcon() */
-static int SIC_LoadOverlayIcon(int icon_idx);
+/*****************************************************************************
+ * SIC_OverlayShortcutImage			[internal]
+ *
+ * NOTES
+ *  Creates a new icon as a copy of the passed-in icon, overlaid with a
+ *  shortcut image. 
+ */
+static LONG s_shortcut_img_idx = -1;
+
+/* Must be called with SHELL32_SicCS held, or before any worker thread starts. */
+static INT sic_icon_append_locked(const WCHAR *path, INT src_index, HICON *hicons, DWORD flags)
+{
+    INT index = -1, index1;
+    SIC_ENTRY *entry;
+    unsigned int i;
+
+    if (!(entry = SHAlloc(sizeof(*entry)))) return INVALID_INDEX;
+    if (!(entry->sSourceFile = wcsdup(path)))
+    {
+        SHFree(entry);
+        return INVALID_INDEX;
+    }
+    entry->dwSourceIndex = src_index;
+    entry->dwFlags = flags;
+    entry->dwAccessTime = 0;
+
+    if (DPA_InsertPtr(sic_hdpa, 0x7fff, entry) == INVALID_INDEX)
+    {
+        free(entry->sSourceFile);
+        SHFree(entry);
+        return INVALID_INDEX;
+    }
+
+    for (i = 0; i < ARRAY_SIZE(shell_imagelists); i++)
+    {
+        index1 = ImageList_AddIcon(shell_imagelists[i], hicons[i]);
+        if (index != -1 && index1 != index)
+            WARN("Imagelists out of sync, list %d.\n", i);
+        index = index1;
+    }
+
+    entry->dwListIndex = index;
+    return index;
+}
+
+static INT SIC_GetOverlayIconIndex(int icon_idx);
 
 /*****************************************************************************
  * SIC_OverlayShortcutImage			[internal]
@@ -150,7 +194,7 @@ static int SIC_LoadOverlayIcon(int icon_idx);
 static HICON SIC_OverlayShortcutImage(HICON SourceIcon, int type)
 {
     ICONINFO SourceIconInfo, ShortcutIconInfo, TargetIconInfo;
-	HICON ShortcutIcon, TargetIcon;
+	HICON ShortcutIcon = NULL, TargetIcon;
 	BITMAP SourceBitmapInfo, ShortcutBitmapInfo;
 	HDC SourceDC = NULL,
 	  ShortcutDC = NULL,
@@ -159,8 +203,7 @@ static HICON SIC_OverlayShortcutImage(HICON SourceIcon, int type)
 	HBITMAP OldSourceBitmap = NULL,
 	  OldShortcutBitmap = NULL,
 	  OldTargetBitmap = NULL;
-
-	static int s_imgListIdx = -1;
+	int overlay_idx;
 
 	/* Get information about the source icon and shortcut overlay */
 	if (! GetIconInfo(SourceIcon, &SourceIconInfo)
@@ -169,17 +212,22 @@ static HICON SIC_OverlayShortcutImage(HICON SourceIcon, int type)
 	  return NULL;
 	}
 
-	/* search for the shortcut icon only once */
-	if (s_imgListIdx == -1)
-	    s_imgListIdx = SIC_LoadOverlayIcon(- IDI_SHELL_SHORTCUT);
-                           /* FIXME should use icon index 29 instead of the
-                              resource id, but not all icons are present yet
-                              so we can't use icon indices */
+	/* search for the shortcut icon only once (outside SHELL32_SicCS) */
+	overlay_idx = InterlockedCompareExchange(&s_shortcut_img_idx, -1, -1);
+	if (overlay_idx == -1)
+	{
+	    overlay_idx = SIC_GetOverlayIconIndex(- IDI_SHELL_SHORTCUT);
+	    if (overlay_idx != -1)
+	        InterlockedCompareExchange(&s_shortcut_img_idx, overlay_idx, -1);
+	    overlay_idx = InterlockedCompareExchange(&s_shortcut_img_idx, -1, -1);
+	}
 
-    if (s_imgListIdx != -1)
-        ShortcutIcon = ImageList_GetIcon(shell_imagelists[type], s_imgListIdx, ILD_TRANSPARENT);
-    else
-        ShortcutIcon = NULL;
+	if (overlay_idx != -1)
+	{
+	    EnterCriticalSection(&SHELL32_SicCS);
+	    ShortcutIcon = ImageList_GetIcon(shell_imagelists[type], overlay_idx, ILD_TRANSPARENT);
+	    LeaveCriticalSection(&SHELL32_SicCS);
+	}
 
     if (NULL == ShortcutIcon || ! GetIconInfo(ShortcutIcon, &ShortcutIconInfo)
             || 0 == GetObjectW(ShortcutIconInfo.hbmColor, sizeof(BITMAP), &ShortcutBitmapInfo))
@@ -291,45 +339,14 @@ fail:
  */
 static INT SIC_IconAppend (const WCHAR *sourcefile, INT src_index, HICON *hicons, DWORD flags)
 {
-    INT ret, index, index1;
     WCHAR path[MAX_PATH];
-    SIC_ENTRY *entry;
-    unsigned int i;
+    INT ret;
 
     TRACE("%s %i %p %#lx\n", debugstr_w(sourcefile), src_index, hicons, flags);
 
-    entry = SHAlloc(sizeof(*entry));
-
     GetFullPathNameW(sourcefile, MAX_PATH, path, NULL);
-    entry->sSourceFile = wcsdup(path);
-
-    entry->dwSourceIndex = src_index;
-    entry->dwFlags = flags;
-
     EnterCriticalSection(&SHELL32_SicCS);
-
-    index = DPA_InsertPtr(sic_hdpa, 0x7fff, entry);
-    if ( INVALID_INDEX == index )
-    {
-        free(entry->sSourceFile);
-        SHFree(entry);
-        ret = INVALID_INDEX;
-    }
-    else
-    {
-        index = -1;
-        for (i = 0; i < ARRAY_SIZE(shell_imagelists); i++)
-        {
-            index1 = ImageList_AddIcon(shell_imagelists[i], hicons[i]);
-            if (index != -1 && index1 != index)
-                WARN("Imagelists out of sync, list %d.\n", i);
-            index = index1;
-        }
-
-        entry->dwListIndex = index;
-        ret = entry->dwListIndex;
-    }
-
+    ret = sic_icon_append_locked(path, src_index, hicons, flags);
     LeaveCriticalSection(&SHELL32_SicCS);
     return ret;
 }
@@ -433,7 +450,7 @@ static BOOL SIC_ExtractAllSizes (const WCHAR *file, INT index, HICON *hicons)
  * One icon per image list, from the file or from what replaces it in Shell Icons.  Returns the flags the icons were
  * made with (GIL_FORSHORTCUT is dropped if the overlay failed), or -1.
  */
-static INT SIC_ExtractIcons (const WCHAR *sourcefile, INT index, DWORD flags, HICON *hicons)
+INT SIC_ExtractIcons (const WCHAR *sourcefile, INT index, DWORD flags, HICON *hicons)
 {
     HICON hshortcuts[ARRAY_SIZE(shell_imagelists)] = { 0 };
     WCHAR override[MAX_PATH];
@@ -504,12 +521,22 @@ static INT SIC_LoadIcon (const WCHAR *sourcefile, INT index, DWORD flags)
  * valid: after the Shell Icons or Module Icons key changed (FileIconInit(TRUE)), or only the shell32 icons Shell
  * Icons replaces (when the cache is created).
  */
+/* Load cached icons of shell32/system modules again outside SHELL32_SicCS, then swap them in place. */
+struct reload_item
+{
+    WCHAR *file;
+    DWORD src_index;
+    DWORD flags;
+    DWORD list_index;
+};
+
 static void SIC_ReloadShellIcons (BOOL replaced_only)
 {
+    struct reload_item *items = NULL;
     HICON hicons[ARRAY_SIZE(shell_imagelists)];
     WCHAR override[MAX_PATH];
     unsigned int i;
-    INT n, override_index;
+    INT n, count = 0, cap = 0, override_index;
 
     EnterCriticalSection(&SHELL32_SicCS);
     for (n = 0; n < DPA_GetPtrCount(sic_hdpa); n++)
@@ -520,14 +547,38 @@ static void SIC_ReloadShellIcons (BOOL replaced_only)
         if (!SIC_IsShell32(entry->sSourceFile) && (replaced_only || !SIC_IsSystemModule(entry->sSourceFile))) continue;
         if (replaced_only && !SIC_GetShellIconOverride(entry->dwSourceIndex, override, ARRAY_SIZE(override), &override_index))
             continue;
-        if (SIC_ExtractIcons(entry->sSourceFile, entry->dwSourceIndex, entry->dwFlags, hicons) == -1) continue;
-        for (i = 0; i < ARRAY_SIZE(shell_imagelists); i++)
+        if (count == cap)
         {
-            ImageList_ReplaceIcon(shell_imagelists[i], entry->dwListIndex, hicons[i]);
-            DestroyIcon(hicons[i]);
+            int new_cap = cap ? cap * 2 : 16;
+            struct reload_item *tmp = realloc(items, new_cap * sizeof(*tmp));
+            if (!tmp) break;
+            items = tmp;
+            cap = new_cap;
         }
+        items[count].file = wcsdup(entry->sSourceFile);
+        items[count].src_index = entry->dwSourceIndex;
+        items[count].flags = entry->dwFlags;
+        items[count].list_index = entry->dwListIndex;
+        if (items[count].file) count++;
     }
     LeaveCriticalSection(&SHELL32_SicCS);
+
+    for (n = 0; n < count; n++)
+    {
+        if (SIC_ExtractIcons(items[n].file, items[n].src_index, items[n].flags, hicons) != -1)
+        {
+            EnterCriticalSection(&SHELL32_SicCS);
+            for (i = 0; i < ARRAY_SIZE(shell_imagelists); i++)
+            {
+                if ((int)items[n].list_index < ImageList_GetImageCount(shell_imagelists[i]))
+                    ImageList_ReplaceIcon(shell_imagelists[i], items[n].list_index, hicons[i]);
+                DestroyIcon(hicons[i]);
+            }
+            LeaveCriticalSection(&SHELL32_SicCS);
+        }
+        free(items[n].file);
+    }
+    free(items);
 }
 
 static int get_shell_icon_size(void)
@@ -655,11 +706,40 @@ void SIC_Destroy(void)
  *  look in the cache for a proper icon. if not available the icon is taken
  *  from the file and cached
  */
+/* Cache-only lookup: never touches the filesystem or extracts icons. */
+INT SIC_LookupIconIndex (LPCWSTR sSourceFile, INT dwSourceIndex, DWORD dwFlags)
+{
+    SIC_ENTRY sice;
+    INT ret = INVALID_INDEX, index;
+    WCHAR path[MAX_PATH];
+
+    if (!sSourceFile || !sSourceFile[0]) return INVALID_INDEX;
+    GetFullPathNameW(sSourceFile, MAX_PATH, path, NULL);
+    sice.sSourceFile = path;
+    sice.dwSourceIndex = dwSourceIndex;
+    sice.dwFlags = dwFlags;
+
+    InitOnceExecuteOnce(&sic_init_once, SIC_Initialize, NULL, NULL);
+
+    EnterCriticalSection(&SHELL32_SicCS);
+    if (DPA_GetPtr(sic_hdpa, 0))
+    {
+        index = DPA_Search(sic_hdpa, &sice, 0, SIC_CompareEntries, 0, 0);
+        if (index != INVALID_INDEX)
+            ret = ((LPSIC_ENTRY)DPA_GetPtr(sic_hdpa, index))->dwListIndex;
+    }
+    LeaveCriticalSection(&SHELL32_SicCS);
+    return ret;
+}
+
+/* Search the cache under SHELL32_SicCS; extract icons OUTSIDE the lock; re-check before appending. */
 INT SIC_GetIconIndex (LPCWSTR sSourceFile, INT dwSourceIndex, DWORD dwFlags )
 {
 	SIC_ENTRY sice;
-	INT ret, index = INVALID_INDEX;
+	HICON hicons[ARRAY_SIZE(shell_imagelists)];
+	INT ret = INVALID_INDEX, index = INVALID_INDEX, made;
 	WCHAR path[MAX_PATH];
+	unsigned int i;
 
 	TRACE("%s %i\n", debugstr_w(sSourceFile), dwSourceIndex);
 
@@ -668,28 +748,76 @@ INT SIC_GetIconIndex (LPCWSTR sSourceFile, INT dwSourceIndex, DWORD dwFlags )
 	sice.dwSourceIndex = dwSourceIndex;
 	sice.dwFlags = dwFlags;
 
-        InitOnceExecuteOnce( &sic_init_once, SIC_Initialize, NULL, NULL );
+	InitOnceExecuteOnce( &sic_init_once, SIC_Initialize, NULL, NULL );
 
 	EnterCriticalSection(&SHELL32_SicCS);
-
 	if (NULL != DPA_GetPtr (sic_hdpa, 0))
 	{
-	  /* search linear from position 0*/
 	  index = DPA_Search (sic_hdpa, &sice, 0, SIC_CompareEntries, 0, 0);
+	  if (index != INVALID_INDEX)
+	    ret = ((LPSIC_ENTRY)DPA_GetPtr(sic_hdpa, index))->dwListIndex;
 	}
+	LeaveCriticalSection(&SHELL32_SicCS);
 
-	if ( INVALID_INDEX == index )
-	{
-          ret = SIC_LoadIcon (sSourceFile, dwSourceIndex, dwFlags);
-	}
-	else
+	if (index != INVALID_INDEX)
 	{
 	  TRACE("-- found\n");
-	  ret = ((LPSIC_ENTRY)DPA_GetPtr(sic_hdpa, index))->dwListIndex;
+	  return ret;
 	}
 
+	/* Extract outside SHELL32_SicCS so one hanging target never stalls the process. */
+	if ((made = SIC_ExtractIcons(sSourceFile, dwSourceIndex, dwFlags, hicons)) == -1)
+	  return INVALID_INDEX;
+
+	sice.dwFlags = made;
+	EnterCriticalSection(&SHELL32_SicCS);
+	index = INVALID_INDEX;
+	if (NULL != DPA_GetPtr(sic_hdpa, 0))
+	  index = DPA_Search(sic_hdpa, &sice, 0, SIC_CompareEntries, 0, 0);
+	if (index == INVALID_INDEX)
+	  ret = sic_icon_append_locked(path, dwSourceIndex, hicons, made);
+	else
+	  ret = ((LPSIC_ENTRY)DPA_GetPtr(sic_hdpa, index))->dwListIndex;
 	LeaveCriticalSection(&SHELL32_SicCS);
+
+	for (i = 0; i < ARRAY_SIZE(hicons); i++)
+	  DestroyIcon(hicons[i]);
 	return ret;
+}
+
+/* Commit pre-extracted icons into the system image lists (safe to call on the UI thread).
+ * Takes ownership of hicons[] (destroys them whether newly inserted or already cached). */
+INT SIC_CommitIcons (const WCHAR *sourcefile, INT dwSourceIndex, DWORD made, HICON *hicons)
+{
+    SIC_ENTRY sice;
+    WCHAR path[MAX_PATH];
+    INT ret, index = INVALID_INDEX;
+    unsigned int i;
+
+    GetFullPathNameW(sourcefile, MAX_PATH, path, NULL);
+    sice.sSourceFile = path;
+    sice.dwSourceIndex = dwSourceIndex;
+    sice.dwFlags = made;
+
+    InitOnceExecuteOnce(&sic_init_once, SIC_Initialize, NULL, NULL);
+
+    EnterCriticalSection(&SHELL32_SicCS);
+    if (DPA_GetPtr(sic_hdpa, 0))
+        index = DPA_Search(sic_hdpa, &sice, 0, SIC_CompareEntries, 0, 0);
+    if (index == INVALID_INDEX)
+        ret = sic_icon_append_locked(path, dwSourceIndex, hicons, made);
+    else
+        ret = ((LPSIC_ENTRY)DPA_GetPtr(sic_hdpa, index))->dwListIndex;
+    LeaveCriticalSection(&SHELL32_SicCS);
+
+    for (i = 0; i < ARRAY_SIZE(shell_imagelists); i++)
+        DestroyIcon(hicons[i]);
+    return ret;
+}
+
+static int SIC_GetOverlayIconIndex(int icon_idx)
+{
+    return SIC_GetIconIndex(swShell32Name, icon_idx, 0);
 }
 
 /*************************************************************************
@@ -705,18 +833,6 @@ BOOL WINAPI FileIconInit(BOOL bFullInit)
     if (!InitOnceExecuteOnce( &sic_init_once, SIC_Initialize, NULL, NULL )) return FALSE;
     if (bFullInit) SIC_ReloadShellIcons(FALSE);
     return TRUE;
-}
-
-/*****************************************************************************
- * SIC_LoadOverlayIcon			[internal]
- *
- * Load a shell overlay icon and return its icon cache index.
- */
-static int SIC_LoadOverlayIcon(int icon_idx)
-{
-    InitOnceExecuteOnce( &sic_init_once, SIC_Initialize, NULL, NULL );
-
-    return SIC_LoadIcon(swShell32Name, icon_idx, 0);   /* Shell Icons may replace it */
 }
 
 /*************************************************************************

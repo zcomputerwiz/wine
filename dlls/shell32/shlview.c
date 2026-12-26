@@ -166,6 +166,7 @@ typedef struct
         int             hot_item;       /* single click, underlined when pointed at: the item under the pointer, or -1 */
         int             underline_mode; /* 0 = always underline, 2 = hover only */
         HFONT           underline_font;
+        struct icon_async_view *icon_view;
 } IShellViewImpl;
 
 static inline IShellViewImpl *impl_from_IShellView3(IShellView3 *iface)
@@ -225,6 +226,7 @@ static inline IShellViewImpl *impl_from_IShellFolderViewDual3(IShellFolderViewDu
 #define SHV_CHANGE_NOTIFY WM_USER + 0x1111
 #define SHV_FOLDER_CHANGED WM_USER + 0x1112   /* the folder changed on disk (watch_folder) */
 #define SHV_SETTINGS_CHANGED (WM_USER + 0x1113)   /* read the folder again after a changed folder option */
+#define SHV_ICON_READY (WM_USER + 0x1114)         /* async icon worker delivered a result */
 
 /*windowsx.h */
 #define GET_WM_COMMAND_ID(wp, lp)               LOWORD(wp)
@@ -498,7 +500,7 @@ static HBITMAP make_thumbnail(IShellViewImpl *This, LPCITEMIDLIST pidl)
     {
         IImageList *icons;
         HICON icon = NULL;
-        int index = SHMapPIDLToSystemImageListIndex(This->pSFParent, pidl, 0);
+        int index = icon_async_get_icon(This->icon_view, This->pSFParent, pidl, TRUE);
 
         if (SUCCEEDED(SHGetImageList(SHIL_EXTRALARGE, &IID_IImageList, (void **)&icons)))
         {
@@ -1367,6 +1369,7 @@ static BOOLEAN LV_RenameItem(IShellViewImpl * This, LPCITEMIDLIST pidlOld, LPCIT
 	  lvItem.iItem = nItem;
 	  SendMessageW(This->hWndList, LVM_GETITEMW, 0, (LPARAM) &lvItem);
 
+	  icon_async_remove_item(This->icon_view, (LPCITEMIDLIST)lvItem.lParam);
 	  SHFree((LPITEMIDLIST)lvItem.lParam);
 	  /* the name comes from the new pidl again (an edited label is kept as fixed text) */
 	  lvItem.mask = LVIF_PARAM | LVIF_TEXT;
@@ -1399,6 +1402,18 @@ static HRESULT ShellView_FillList(IShellViewImpl *This)
     TRACE("(%p)\n", This);
     free_thumbnails(This);
     create_drive_groups(This);
+    if (This->icon_view)
+    {
+        IPersistFolder2 *ppf2;
+        LPITEMIDLIST folder_pidl = NULL;
+        if (SUCCEEDED(IShellFolder_QueryInterface(This->pSFParent, &IID_IPersistFolder2, (void **)&ppf2)))
+        {
+            if (FAILED(IPersistFolder2_GetCurFolder(ppf2, &folder_pidl))) folder_pidl = NULL;
+            IPersistFolder2_Release(ppf2);
+        }
+        icon_async_reset_view(This->icon_view, folder_pidl);
+        ILFree(folder_pidl);
+    }
 
     /* get the itemlist from the shfolder*/
     hr = IShellFolder_EnumObjects(This->pSFParent, This->hWnd, shellview_enum_flags(), &pEnumIDList);
@@ -1516,6 +1531,7 @@ static void sync_with_folder(IShellViewImpl *This)
             LVITEMW item = { LVIF_PARAM, i };
 
             SendMessageW(This->hWndList, LVM_GETITEMW, 0, (LPARAM)&item);
+            icon_async_remove_item(This->icon_view, (LPCITEMIDLIST)item.lParam);
             SHFree((LPITEMIDLIST)item.lParam);
             item.lParam = (LPARAM)pidl;
             SendMessageW(This->hWndList, LVM_SETITEMW, 0, (LPARAM)&item);
@@ -1537,6 +1553,9 @@ static LRESULT ShellView_OnCreate(IShellViewImpl *This)
     HRESULT hr;
 
     TRACE("(%p)\n", This);
+
+    if (!This->icon_view)
+        This->icon_view = icon_async_create_view(This->hWnd, SHV_ICON_READY);
 
     if (ShellView_CreateList(This))
     {
@@ -2319,6 +2338,7 @@ static LRESULT ShellView_OnNotify(IShellViewImpl * This, UINT CtlID, LPNMHDR lpn
 
 	  case LVN_DELETEITEM:
 	    TRACE("-- LVN_DELETEITEM %p\n",This);
+	    icon_async_remove_item(This->icon_view, (LPCITEMIDLIST)lpnmlv->lParam);
 	    SHFree((LPITEMIDLIST)lpnmlv->lParam);     /*delete the pidl because we made a copy of it*/
 	    break;
 
@@ -2425,7 +2445,12 @@ static LRESULT ShellView_OnNotify(IShellViewImpl * This, UINT CtlID, LPNMHDR lpn
 	      if (HAS_THUMBNAILS(This->FolderSettings.ViewMode) && This->thumbnails)
 	        lpdi->item.iImage = thumbnail_index(This, pidl);
 	      else
-	        lpdi->item.iImage = SHMapPIDLToSystemImageListIndex(This->pSFParent, pidl, 0);
+	      {
+	        int top = (int)SendMessageW(This->hWndList, LVM_GETTOPINDEX, 0, 0);
+	        int page = (int)SendMessageW(This->hWndList, LVM_GETCOUNTPERPAGE, 0, 0);
+	        BOOL visible = (lpdi->item.iItem >= top && lpdi->item.iItem < top + page + 4);
+	        lpdi->item.iImage = icon_async_get_icon(This->icon_view, This->pSFParent, pidl, visible);
+	      }
 	    }
 	    break;
 
@@ -2802,6 +2827,7 @@ static LRESULT CALLBACK ShellView_WndProc(HWND hWnd, UINT uMessage, WPARAM wPara
 				}
 				return 0;
 	  case SHV_SETTINGS_CHANGED: refresh_settings(pThis); return 0;
+	  case SHV_ICON_READY: icon_async_handle_ready(pThis->icon_view, pThis->hWndList, (void *)lParam); return 0;
 
 	  case WM_CONTEXTMENU:  ShellView_DoContextMenu(pThis, LOWORD(lParam), HIWORD(lParam), FALSE);
 	                        return 0;
@@ -2820,6 +2846,8 @@ static LRESULT CALLBACK ShellView_WndProc(HWND hWnd, UINT uMessage, WPARAM wPara
 
 	  case WM_DESTROY:	
 				stop_watching(pThis);
+				icon_async_destroy_view(pThis->icon_view);
+				pThis->icon_view = NULL;
 				if (pThis->underline_font)
 				{
 				  DeleteObject(pThis->underline_font);
@@ -2939,6 +2967,9 @@ static ULONG WINAPI IShellView_fnRelease(IShellView3 *iface)
 
 	  if(This->pAdvSink)
 	    IAdviseSink_Release(This->pAdvSink);
+
+	  icon_async_destroy_view(This->icon_view);
+	  This->icon_view = NULL;
 
 	  free(This);
 	}

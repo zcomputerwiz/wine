@@ -49,8 +49,20 @@ extern CLSID CLSID_ShellImageDataFactory;
 #define INVALID_INDEX -1
 void SIC_Destroy(void);
 BOOL PidlToSicIndex (IShellFolder * sh, LPCITEMIDLIST pidl, BOOL bBigIcon, UINT uFlags, int * pIndex);
+INT SIC_LookupIconIndex (LPCWSTR sSourceFile, INT dwSourceIndex, DWORD dwFlags );
+INT SIC_ExtractIcons (const WCHAR *sourcefile, INT index, DWORD flags, HICON *hicons);
+INT SIC_CommitIcons (const WCHAR *sourcefile, INT dwSourceIndex, DWORD made, HICON *hicons);
 INT SIC_GetIconIndex (LPCWSTR sSourceFile, INT dwSourceIndex, DWORD dwFlags );
 HRESULT SIC_get_location( int list_idx, WCHAR *file, DWORD *size, int *res_idx );
+
+/* iconasync.c */
+struct icon_async_view;
+struct icon_async_view *icon_async_create_view(HWND hwnd, UINT msg);
+void icon_async_destroy_view(struct icon_async_view *view);
+void icon_async_reset_view(struct icon_async_view *view, LPCITEMIDLIST folder_pidl);
+void icon_async_remove_item(struct icon_async_view *view, LPCITEMIDLIST pidl);
+int icon_async_get_icon(struct icon_async_view *view, IShellFolder *parent, LPCITEMIDLIST pidl, BOOL visible);
+void icon_async_handle_ready(struct icon_async_view *view, HWND list_hwnd, void *result);
 
 /* Classes Root */
 BOOL HCR_MapTypeToValueW(LPCWSTR szExtension, LPWSTR szFileType, LONG len, BOOL bPrependDot);
