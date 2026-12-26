@@ -433,6 +433,7 @@ static void wayland_surface_update_state_toplevel(struct wayland_surface *surfac
         if ((surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) &&
            !(state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED))
         {
+            wayland_zone_choose_output(surface);
             xdg_toplevel_set_maximized(surface->xdg_toplevel);
             asked |= WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED;
         }

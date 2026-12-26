@@ -274,10 +274,21 @@ static void item_position(void *data, struct xx_zone_item_v1 *item, int32_t x, i
      * asks for the same place (it is what marks the window as placed by Wine). */
     win->wayland_surface->zone_reported.x = x;
     win->wayland_surface->zone_reported.y = y;
-    win->wayland_surface->zone_has_reported = TRUE;
+    /* The place of a maximized, full-screen or minimized window says nothing about where it goes when it is restored: that is
+     * asked for even if it is the same place. */
+    win->wayland_surface->zone_has_reported = !win->wayland_surface->window.minimized &&
+        !((win->wayland_surface->window.state | win->wayland_surface->current.state) &
+        (WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED | WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN));
     /* Hosted proxies reconcile actual native geometry through the bridge.
      * An older zone placement echo must not undo a newer Win32 move/cancel. */
     if (win->wayland_surface->wex_window && NtUserGetProp(data, WEX_WAYLAND_HOST_PROP))
+    {
+        wayland_win_data_release(win);
+        return;
+    }
+    /* Where the compositor keeps a minimized window is not a place on Win32's desktop. Taking it moved a window that was
+     * started minimized to another monitor, and it was maximized there. */
+    if (win->wayland_surface->window.minimized)
     {
         wayland_win_data_release(win);
         return;
@@ -352,12 +363,46 @@ void wayland_zone_create_item(struct wayland_surface *surface)
     surface->zone_item = xx_zone_manager_v1_get_zone_item(process_wayland.zone_manager, surface->xdg_toplevel);
     surface->zone_initial_position = TRUE;
     surface->zone_has_reported = FALSE;
+    surface->zone_output_id = 0;
     xx_zone_item_v1_add_listener(surface->zone_item, &item_listener, surface->hwnd);
     xx_zone_v1_add_item(process_wayland.zone, surface->zone_item);
 }
 
+/* xdg_toplevel.set_maximized has no output: the compositor maximizes a window on the output it is on, and takes one of its own
+ * choice (the one with the pointer) for a window that it has not shown yet. Win32 has chosen the monitor already: put the
+ * window on it first. Where on it does not matter, Win32 asks for the window's place when it is restored. */
+void wayland_zone_choose_output(struct wayland_surface *surface)
+{
+    struct wayland_output *output;
+    uint32_t id = surface->zone_output_id;
+    BOOL found = FALSE;
+    POINT point;
+    UINT scale;
+
+    if (!surface->zone_item || surface->window.minimized) return;
+    if (surface->wex_window && NtUserGetProp(surface->hwnd, WEX_WAYLAND_HOST_PROP)) return;
+    if (!wayland_output_scale_for_rect(&surface->window.rect, TRUE, &id, &scale) || id == surface->zone_output_id) return;
+    pthread_mutex_lock(&process_wayland.output_mutex);
+    wl_list_for_each(output, &process_wayland.output_list, link)
+        if (output->global_id == id)
+        {
+            point.x = output->current.logical_x;
+            point.y = output->current.logical_y;
+            found = TRUE;
+            break;
+        }
+    pthread_mutex_unlock(&process_wayland.output_mutex);
+    if (!found) return;
+    TRACE("hwnd %p to output %u at %d,%d before it is maximized\n", surface->hwnd, id, point.x, point.y);
+    surface->zone_output_id = id;
+    surface->zone_has_reported = FALSE;
+    xx_zone_item_v1_set_position(surface->zone_item, point.x, point.y);
+}
+
 void wayland_zone_place(struct wayland_surface *surface)
 {
+    uint32_t id;
+    UINT scale;
     POINT point;
     if (!surface->zone_item || surface->window.minimized) return;
     /* The compositor places a maximized or fullscreen toplevel (window.rect may also still be the old state's
@@ -365,6 +410,8 @@ void wayland_zone_place(struct wayland_surface *surface)
     if ((surface->window.state & (WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED | WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN)) &&
         !(surface->wex_window && NtUserGetProp(surface->hwnd, WEX_WAYLAND_HOST_PROP)))
         return;
+    id = surface->zone_output_id;
+    if (wayland_output_scale_for_rect(&surface->window.rect, TRUE, &id, &scale)) surface->zone_output_id = id;
     point.x = surface->window.rect.left;
     point.y = surface->window.rect.top;
     {   /* Win32 pixels to the compositor's logical position, output by output (see item_position) */

@@ -364,6 +364,7 @@ struct wayland_surface
      * position, when it is also the newest request, would move nothing and is not sent */
     POINT zone_reported;
     BOOL zone_has_reported;
+    uint32_t zone_output_id;       /* the output the last request placed the window on */
     struct wex_window_v1 *wex_window;
     unsigned int wex_layer, wex_edge, wex_size;
     unsigned int wex_notopmost;          /* 1: set_topmost 0 sent for wex_notopmost_output; 0 or ~0u (unknown): topmost */
@@ -407,6 +408,7 @@ void wayland_zones_init(void);
 BOOL wayland_get_shell_socket(char *name, unsigned int size);
 void wayland_zones_reposition(void);
 void wayland_zone_create_item(struct wayland_surface *surface);
+void wayland_zone_choose_output(struct wayland_surface *surface);
 void wayland_zone_place(struct wayland_surface *surface);
 void wayland_wex_create(struct wayland_surface *surface);
 BOOL wayland_wex_get_render_parent(HWND hwnd, char handle[33], double *scale);
