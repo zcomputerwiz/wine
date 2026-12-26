@@ -370,6 +370,8 @@ DECL_HANDLER(lookup_account_sid);
 DECL_HANDLER(set_owned_file_info);
 DECL_HANDLER(get_protect_key);
 DECL_HANDLER(get_protect_key_result);
+DECL_HANDLER(get_gui_resources);
+DECL_HANDLER(set_gdi_resource_count);
 
 typedef void (*req_handler)( const void *req, void *reply );
 static const req_handler req_handlers[REQ_NB_REQUESTS] =
@@ -737,6 +739,8 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_set_owned_file_info,
     (req_handler)req_get_protect_key,
     (req_handler)req_get_protect_key_result,
+    (req_handler)req_get_gui_resources,
+    (req_handler)req_set_gdi_resource_count,
 };
 
 C_ASSERT( sizeof(abstime_t) == 8 );
@@ -2830,3 +2834,11 @@ C_ASSERT( sizeof(struct get_protect_key_reply) == 16 );
 C_ASSERT( offsetof(struct get_protect_key_result_request, wait) == 12 );
 C_ASSERT( sizeof(struct get_protect_key_result_request) == 16 );
 C_ASSERT( sizeof(struct get_protect_key_result_reply) == 8 );
+C_ASSERT( offsetof(struct get_gui_resources_request, handle) == 12 );
+C_ASSERT( offsetof(struct get_gui_resources_request, flags) == 16 );
+C_ASSERT( sizeof(struct get_gui_resources_request) == 24 );
+C_ASSERT( offsetof(struct get_gui_resources_reply, count) == 8 );
+C_ASSERT( sizeof(struct get_gui_resources_reply) == 16 );
+C_ASSERT( offsetof(struct set_gdi_resource_count_request, count) == 12 );
+C_ASSERT( offsetof(struct set_gdi_resource_count_request, peak) == 16 );
+C_ASSERT( sizeof(struct set_gdi_resource_count_request) == 24 );

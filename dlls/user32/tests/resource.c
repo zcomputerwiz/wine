@@ -489,6 +489,59 @@ static void test_LoadImage(void)
     if (bmp) DeleteObject(bmp);
 }
 
+static void test_GetGuiResources(void)
+{
+    DWORD gdi0, gdi1, gdi_peak, user0, user1, user_peak, ret;
+    HANDLE limited;
+    HPEN pen;
+    HWND hwnd;
+
+    SetLastError( 0xdeadbeef );
+    ret = GetGuiResources( NULL, GR_GDIOBJECTS );
+    ok( !ret, "expected 0 for NULL handle, got %lu\n", ret );
+    ok( GetLastError() == ERROR_INVALID_HANDLE || GetLastError() == ERROR_ACCESS_DENIED,
+        "unexpected error %lu for NULL handle\n", GetLastError() );
+
+    SetLastError( 0xdeadbeef );
+    ret = GetGuiResources( GetCurrentProcess(), 99 );
+    ok( !ret, "expected 0 for invalid flags, got %lu\n", ret );
+    ok( GetLastError() == ERROR_INVALID_PARAMETER,
+        "unexpected error %lu for invalid flags\n", GetLastError() );
+
+    gdi0 = GetGuiResources( GetCurrentProcess(), GR_GDIOBJECTS );
+    pen = CreatePen( PS_SOLID, 1, RGB(255, 0, 0) );
+    ok( pen != NULL, "CreatePen failed\n" );
+    gdi1 = GetGuiResources( GetCurrentProcess(), GR_GDIOBJECTS );
+    gdi_peak = GetGuiResources( GetCurrentProcess(), GR_GDIOBJECTS_PEAK );
+    ok( gdi1 >= gdi0 + 1, "expected GDI count to increase: %lu -> %lu\n", gdi0, gdi1 );
+    ok( gdi_peak >= gdi1, "expected GDI peak %lu >= count %lu\n", gdi_peak, gdi1 );
+    DeleteObject( pen );
+    ok( GetGuiResources( GetCurrentProcess(), GR_GDIOBJECTS ) == gdi0,
+        "expected GDI count to return to %lu\n", gdi0 );
+
+    user0 = GetGuiResources( GetCurrentProcess(), GR_USEROBJECTS );
+    hwnd = CreateWindowA( "static", "gui_res_test", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL );
+    ok( hwnd != NULL, "CreateWindowA failed\n" );
+    user1 = GetGuiResources( GetCurrentProcess(), GR_USEROBJECTS );
+    user_peak = GetGuiResources( GetCurrentProcess(), GR_USEROBJECTS_PEAK );
+    ok( user1 >= user0 + 1, "expected USER count to increase: %lu -> %lu\n", user0, user1 );
+    ok( user_peak >= user1, "expected USER peak %lu >= count %lu\n", user_peak, user1 );
+
+    limited = OpenProcess( PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId() );
+    ok( limited != NULL, "OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) failed: %lu\n", GetLastError() );
+    if (limited)
+    {
+        ok( GetGuiResources( limited, GR_USEROBJECTS ) == user1,
+            "limited handle USER count mismatch: got %lu expected %lu\n",
+            GetGuiResources( limited, GR_USEROBJECTS ), user1 );
+        ok( GetGuiResources( limited, GR_GDIOBJECTS ) == gdi0,
+            "limited handle GDI count mismatch: got %lu expected %lu\n",
+            GetGuiResources( limited, GR_GDIOBJECTS ), gdi0 );
+        CloseHandle( limited );
+    }
+    DestroyWindow( hwnd );
+}
+
 START_TEST(resource)
 {
     init_function_pointers();
@@ -498,4 +551,5 @@ START_TEST(resource)
     test_accel2();
     test_PrivateExtractIcons();
     test_LoadImage();
+    test_GetGuiResources();
 }

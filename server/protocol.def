@@ -5037,3 +5037,19 @@ struct wex_protect_key
 @REPLY
     VARARG(out,bytes);            /* struct wex_protect_key */
 @END
+
+
+/* WineExplorer: query a process's GUI object counts and peaks (GetGuiResources) */
+@REQ(get_gui_resources)
+    obj_handle_t   handle;        /* process handle (PROCESS_QUERY_LIMITED_INFORMATION) */
+    unsigned int   flags;         /* GR_GDIOBJECTS, GR_USEROBJECTS, GR_GDIOBJECTS_PEAK, GR_USEROBJECTS_PEAK */
+@REPLY
+    unsigned int   count;         /* current count or peak */
+@END
+
+
+/* WineExplorer: publish the calling process's GDI object count and peak (from win32u) */
+@REQ(set_gdi_resource_count)
+    unsigned int   count;         /* current GDI handle count */
+    unsigned int   peak;          /* peak GDI handle count */
+@END

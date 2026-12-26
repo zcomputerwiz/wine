@@ -885,6 +885,7 @@ W32KAPI UINT    WINAPI NtUserGetDoubleClickTime(void);
 W32KAPI BOOL    WINAPI NtUserGetDpiForMonitor( HMONITOR monitor, UINT type, UINT *x, UINT *y );
 W32KAPI HWND    WINAPI NtUserGetForegroundWindow(void);
 W32KAPI BOOL    WINAPI NtUserGetGUIThreadInfo( DWORD id, GUITHREADINFO *info );
+W32KAPI DWORD   WINAPI NtUserGetGuiResources( HANDLE process, DWORD flags );
 W32KAPI BOOL    WINAPI NtUserGetIconInfo( HICON icon, ICONINFO *info, UNICODE_STRING *module,
                                           UNICODE_STRING *res_name, DWORD *bpp, LONG unk );
 W32KAPI BOOL    WINAPI NtUserGetIconSize( HICON handle, UINT step, LONG *width, LONG *height );

@@ -38,6 +38,7 @@
 
 #include "ntgdi_private.h"
 #include "wine/debug.h"
+#include "wine/server.h"
 #include "wine/unixlib.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(gdi);
@@ -48,6 +49,44 @@ static GDI_SHARED_MEMORY *gdi_shared;
 static GDI_HANDLE_ENTRY *next_free;
 static GDI_HANDLE_ENTRY *next_unused;
 static LONG debug_count;
+static LONG gdi_res_count;
+static LONG gdi_res_peak;
+
+static void publish_gdi_resource_count( LONG count, LONG peak )
+{
+    if (!gdi_shared) return;
+    SERVER_START_REQ( set_gdi_resource_count )
+    {
+        req->count = count > 0 ? count : 0;
+        req->peak = peak > 0 ? peak : 0;
+        wine_server_call( req );
+    }
+    SERVER_END_REQ;
+}
+
+/***********************************************************************
+ *           NtUserGetGuiResources  (win32u.@)
+ */
+DWORD WINAPI NtUserGetGuiResources( HANDLE process, DWORD flags )
+{
+    DWORD count = 0;
+    unsigned int status;
+
+    SERVER_START_REQ( get_gui_resources )
+    {
+        req->handle = wine_server_obj_handle( process );
+        req->flags = flags;
+        status = wine_server_call( req );
+        count = reply->count;
+    }
+    SERVER_END_REQ;
+    if (status)
+    {
+        RtlSetLastWin32Error( RtlNtStatusToDosError( status ) );
+        return 0;
+    }
+    return count;
+}
 
 static inline HGDIOBJ entry_to_handle( GDI_HANDLE_ENTRY *entry )
 {
@@ -744,7 +783,12 @@ HGDIOBJ alloc_gdi_handle( struct gdi_obj_header *obj, DWORD type, const struct g
     entry->Type    = entry->ExtType & 0x1f;
     if (++entry->Generation == 0x80) entry->Generation = 1;
     ret = entry_to_handle( entry );
-    pthread_mutex_unlock( &gdi_lock );
+    {
+        LONG c = ++gdi_res_count, p = gdi_res_peak;
+        if (c > p) p = gdi_res_peak = c;
+        pthread_mutex_unlock( &gdi_lock );
+        publish_gdi_resource_count( c, p );
+    }
     TRACE( "allocated %s %p %u/%u\n", gdi_obj_type(type), ret,
            InterlockedIncrement( &debug_count ), GDI_MAX_HANDLE_COUNT );
     return ret;
@@ -760,6 +804,7 @@ void *free_gdi_handle( HGDIOBJ handle )
 {
     void *object = NULL;
     GDI_HANDLE_ENTRY *entry;
+    LONG c = 0, p = 0;
 
     pthread_mutex_lock( &gdi_lock );
     if ((entry = handle_entry( handle )))
@@ -770,8 +815,12 @@ void *free_gdi_handle( HGDIOBJ handle )
         entry->Type = 0;
         entry->Object = (UINT_PTR)next_free;
         next_free = entry;
+        if (gdi_res_count > 0) gdi_res_count--;
+        c = gdi_res_count;
+        p = gdi_res_peak;
     }
     pthread_mutex_unlock( &gdi_lock );
+    if (object) publish_gdi_resource_count( c, p );
     return object;
 }
 

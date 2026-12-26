@@ -1024,7 +1024,7 @@
     SYSCALL_ENTRY( 0x13fc, NtUserGetGestureConfig, 0 ) \
     SYSCALL_ENTRY( 0x13fd, NtUserGetGestureExtArgs, 0 ) \
     SYSCALL_ENTRY( 0x13fe, NtUserGetGestureInfo, 0 ) \
-    SYSCALL_ENTRY( 0x13ff, NtUserGetGuiResources, 0 ) \
+    SYSCALL_ENTRY( 0x13ff, NtUserGetGuiResources, 8 ) \
     SYSCALL_ENTRY( 0x1400, NtUserGetHDevName, 0 ) \
     SYSCALL_ENTRY( 0x1401, NtUserGetHimetricScaleFactorFromPixelLocation, 0 ) \
     SYSCALL_ENTRY( 0x1402, NtUserGetIMEShowStatus, 0 ) \
@@ -2566,7 +2566,7 @@
     SYSCALL_ENTRY( 0x13fc, NtUserGetGestureConfig, 0 ) \
     SYSCALL_ENTRY( 0x13fd, NtUserGetGestureExtArgs, 0 ) \
     SYSCALL_ENTRY( 0x13fe, NtUserGetGestureInfo, 0 ) \
-    SYSCALL_ENTRY( 0x13ff, NtUserGetGuiResources, 0 ) \
+    SYSCALL_ENTRY( 0x13ff, NtUserGetGuiResources, 16 ) \
     SYSCALL_ENTRY( 0x1400, NtUserGetHDevName, 0 ) \
     SYSCALL_ENTRY( 0x1401, NtUserGetHimetricScaleFactorFromPixelLocation, 0 ) \
     SYSCALL_ENTRY( 0x1402, NtUserGetIMEShowStatus, 0 ) \
@@ -3800,7 +3800,6 @@
     SYSCALL_STUB( NtUserGetGestureConfig ) \
     SYSCALL_STUB( NtUserGetGestureExtArgs ) \
     SYSCALL_STUB( NtUserGetGestureInfo ) \
-    SYSCALL_STUB( NtUserGetGuiResources ) \
     SYSCALL_STUB( NtUserGetHDevName ) \
     SYSCALL_STUB( NtUserGetHimetricScaleFactorFromPixelLocation ) \
     SYSCALL_STUB( NtUserGetIMEShowStatus ) \

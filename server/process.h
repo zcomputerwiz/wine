@@ -130,6 +130,10 @@ struct process
     unsigned long long   e1s6_broker_generation; /* fresh for each registration; server-issued */
     struct token        *e1s6_primary;
     struct luid          e1s6_token_id, e1s6_modified_id;
+    unsigned int         user_handles;      /* current USER handle count (user.c) */
+    unsigned int         user_handles_peak; /* peak USER handle count */
+    unsigned int         gdi_handles;       /* current GDI handle count (published by win32u) */
+    unsigned int         gdi_handles_peak;  /* peak GDI handle count */
 #ifdef WEX_E1S6_TRANSPORT_TEST
     int                  e1s6_control_fd;     /* lab only: retained S6 control socket duplicate */
 #endif
