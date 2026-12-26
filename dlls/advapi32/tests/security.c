@@ -4661,6 +4661,17 @@ static void test_named_security_info_label(void)
     }
     LocalFree(sd);
 
+    /* GetFileSecurityW opens the file with READ_CONTROL for the label too (B401) */
+    {
+        DWORD needed = 0;
+
+        SetLastError(0xdeadbeef);
+        bret = GetFileSecurityW(file, LABEL_SECURITY_INFORMATION, NULL, 0, &needed);
+        ok(!bret && GetLastError() == ERROR_INSUFFICIENT_BUFFER,
+           "GetFileSecurityW returned %d, error %lu\n", bret, GetLastError());
+        ok(needed >= sizeof(SECURITY_DESCRIPTOR_RELATIVE), "needed %lu\n", needed);
+    }
+
     /* Setting a label requires WRITE_OWNER access to the object. */
     handle = CreateFileW(dir, WRITE_DAC | READ_CONTROL | SYNCHRONIZE,
                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
