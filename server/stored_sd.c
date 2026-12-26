@@ -268,6 +268,9 @@ static int read_random( void *buffer, size_t size )
 /* the key of this server's prefix (session 0: the machine key; a user's server: the user key), created on first use;
  * anything unexpected disables the feature and is said once. A lost or new key makes every stored descriptor count as
  * missing: nothing fails, sandboxed programs lose what was granted to them */
+static dev_t key_dev;  /* the key's inode (step 3: refused to confined tokens) */
+static ino_t key_ino;
+
 static int load_key(void)
 {
     struct stat st;
@@ -303,8 +306,28 @@ static int load_key(void)
         return 0;
     }
     close( fd );
+    key_dev = st.st_dev;
+    key_ino = st.st_ino;
     key_state = 1;
     return 1;
+}
+
+/* step 3: the key's inode, by any name, which no confined token may open, delete or replace whatever its mode says (Wine's
+ * Z: drive reaches every path) */
+int stored_sd_is_key( const struct stat *st )
+{
+    return load_key() && st->st_dev == key_dev && st->st_ino == key_ino;
+}
+
+/* step 3: the key's name in the prefix, which no confined token may make, or rename or link something onto (it would
+ * be a key of its own) */
+int stored_sd_is_key_name( int dir_fd, const char *leaf )
+{
+    struct stat st_dir, st_config;
+
+    if (!leaf || strcmp( leaf, STORED_SD_KEY_FILE ) || config_dir_fd == -1) return 0;
+    if (fstat( dir_fd, &st_dir ) || fstat( config_dir_fd, &st_config )) return 1;  /* unsure: refused */
+    return st_dir.st_dev == st_config.st_dev && st_dir.st_ino == st_config.st_ino;
 }
 
 /* only the server's own files and directories (session 0: the machine account's; a user's server: the user's) */
@@ -993,6 +1016,27 @@ static int parent_may_have_sd( int dir_fd, const char *name )
     ret = len >= 0 || errno == EACCES || errno == EBADF;
     free( parent );
     return ret;
+}
+
+static struct security_descriptor *parent_stored_sd( int dir_fd, const char *name );
+
+/* step 3 (moves and links): before the server renames name's entry, open as unix_fd, into a folder with a valid stored
+ * descriptor, or makes a hard link of it there, an entry without an attribute gets the mode's descriptor (no label:
+ * Medium), what it has now; else it would be judged by the new folder, and a document moved into LocalLow would become
+ * writable for Low programs. A failure is logged; the rename or link goes on, as Windows keeps the descriptor */
+void stored_sd_before_move( int unix_fd, const char *name )
+{
+    struct security_descriptor *parent, *made;
+    struct stat st;
+
+    if (unix_fd == -1 || fstat( unix_fd, &st ) || !stored_sd_applies( &st ) || has_stored_sd( unix_fd )) return;
+    if (!parent_may_have_sd( AT_FDCWD, name ) || !(parent = parent_stored_sd( AT_FDCWD, name ))) return;
+    free( parent );
+    if (!(made = mode_to_sd( st.st_mode, security_unix_uid_to_sid( st.st_uid ),
+                             token_get_primary_group( current->process->token ) )))
+        return;
+    stored_sd_store( unix_fd, made, NULL );
+    free( made );
 }
 
 static struct security_descriptor *parent_stored_sd( int dir_fd, const char *name )

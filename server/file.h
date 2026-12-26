@@ -206,6 +206,9 @@ extern const struct security_descriptor *stored_sd_inherited( int unix_fd, const
 extern const struct security_descriptor *stored_sd_object_inherited( struct object *obj );
 extern unsigned int stored_sd_label_denied( const struct security_descriptor *sd, unsigned int integrity );
 extern unsigned int stored_sd_check_label_set( const struct security_descriptor *sd, unsigned int set_info );
+extern int stored_sd_is_key( const struct stat *st );
+extern int stored_sd_is_key_name( int dir_fd, const char *leaf );
+extern void stored_sd_before_move( int unix_fd, const char *name );
 extern int is_file_executable( const char *name );
 
 /* file mapping functions */

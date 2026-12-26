@@ -12177,6 +12177,70 @@ static void test_stored_sd_confined(void)
     CloseHandle( process_token );
 }
 
+/* Wine (step 3 of docs/STORED_FILE_DESCRIPTORS.md): the key of the stored descriptors, wexsd.key in the prefix, is never
+ * a confined token's, whatever its mode says: not to read, delete, or replace by a rename onto its name. A token restricted
+ * to the user, whom the mode grants all */
+static void test_stored_sd_key(void)
+{
+    WCHAR *(CDECL *pwine_get_dos_file_name)( const char * ) =
+        (void *)GetProcAddress( GetModuleHandleA( "kernel32.dll" ), "wine_get_dos_file_name" );
+    static const char data[] = "data";
+    char prefix[MAX_PATH], unix_key[MAX_PATH + 16];
+    BYTE user_buf[256];
+    TOKEN_USER *user = (TOKEN_USER *)user_buf;
+    SID_AND_ATTRIBUTES restricting;
+    HANDLE process_token, restricted, user_imp, file;
+    WCHAR *key, other[MAX_PATH];
+    DWORD len;
+    BOOL ret;
+
+    if (!pwine_get_dos_file_name || !GetEnvironmentVariableA( "WINEPREFIX", prefix, sizeof(prefix) ))
+    {
+        skip( "not Wine, or no WINEPREFIX\n" );
+        return;
+    }
+    sprintf( unix_key, "%s/wexsd.key", prefix );
+    if (!(key = pwine_get_dos_file_name( unix_key )) || GetFileAttributesW( key ) == INVALID_FILE_ATTRIBUTES)
+    {
+        skip( "no key of stored descriptors\n" );
+        HeapFree( GetProcessHeap(), 0, key );
+        return;
+    }
+    ret = OpenProcessToken( GetCurrentProcess(), TOKEN_ALL_ACCESS, &process_token );
+    ok( ret, "OpenProcessToken error %lu\n", GetLastError() );
+    GetTokenInformation( process_token, TokenUser, user_buf, sizeof(user_buf), &len );
+    restricting.Sid = user->User.Sid;
+    restricting.Attributes = 0;
+    ret = CreateRestrictedToken( process_token, DISABLE_MAX_PRIVILEGE, 0, NULL, 0, NULL, 1, &restricting, &restricted );
+    ok( ret, "CreateRestrictedToken error %lu\n", GetLastError() );
+    DuplicateTokenEx( restricted, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &user_imp );
+    GetTempPathW( MAX_PATH, other );
+    wcscat( other, L"wexkey.txt" );
+    put_file( other, data );
+
+    ret = SetThreadToken( NULL, user_imp );
+    ok( ret, "SetThreadToken error %lu\n", GetLastError() );
+    SetLastError( 0xdeadbeef );
+    file = CreateFileW( key, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
+    ok( file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED, "key read: got %p error %lu\n", file, GetLastError() );
+    if (file != INVALID_HANDLE_VALUE) CloseHandle( file );
+    SetLastError( 0xdeadbeef );
+    ret = DeleteFileW( key );
+    ok( !ret && GetLastError() == ERROR_ACCESS_DENIED, "key delete: got %d error %lu\n", ret, GetLastError() );
+    SetLastError( 0xdeadbeef );
+    ret = MoveFileExW( other, key, MOVEFILE_REPLACE_EXISTING );
+    ok( !ret && GetLastError() == ERROR_ACCESS_DENIED, "key replace: got %d error %lu\n", ret, GetLastError() );
+    ret = SetThreadToken( NULL, NULL );
+    ok( ret, "SetThreadToken error %lu\n", GetLastError() );
+
+    ok( GetFileAttributesW( key ) != INVALID_FILE_ATTRIBUTES, "the key is gone\n" );
+    DeleteFileW( other );
+    HeapFree( GetProcessHeap(), 0, key );
+    CloseHandle( user_imp );
+    CloseHandle( restricted );
+    CloseHandle( process_token );
+}
+
 /* the integrity RID of a file's or folder's mandatory label (its own or inherited) and its ACE flags; 0 for none */
 static DWORD label_of( const WCHAR *path, BYTE *flags )
 {
@@ -12297,6 +12361,20 @@ static void test_low_integrity_files(void)
         ok( err == ERROR_INVALID_LABEL, "label %#lx above %#lx: error %lu\n", rid, own, err );
     }
 
+    /* a file moved or hard-linked into a Low folder keeps what it had (Medium): Windows keeps the descriptor */
+    swprintf( path, MAX_PATH, L"%ls\\m.txt", med );
+    put_file( path, data );
+    swprintf( sub, MAX_PATH, L"%ls\\m.txt", low );
+    ret = MoveFileW( path, sub );
+    ok( ret, "MoveFile error %lu\n", GetLastError() );
+    swprintf( path, MAX_PATH, L"%ls\\h.txt", med );
+    put_file( path, data );
+    swprintf( sub, MAX_PATH, L"%ls\\hl.txt", low );
+    ret = CreateHardLinkW( sub, path, NULL );
+    ok( ret, "CreateHardLink error %lu\n", GetLastError() );
+    ret = DeleteFileW( path );
+    ok( ret, "DeleteFile error %lu\n", GetLastError() );
+
     ret = SetThreadToken( NULL, low_token );
     ok( ret, "SetThreadToken error %lu\n", GetLastError() );
 
@@ -12407,6 +12485,17 @@ static void test_low_integrity_files(void)
     ret = DeleteFileW( path );
     ok( ret, "lowni delete: error %lu\n", GetLastError() );
 
+    swprintf( path, MAX_PATH, L"%ls\\m.txt", low );
+    SetLastError( 0xdeadbeef );
+    file = CreateFileW( path, GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
+    ok( file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED, "moved write: got %p error %lu\n", file, GetLastError() );
+    if (file != INVALID_HANDLE_VALUE) CloseHandle( file );
+    swprintf( path, MAX_PATH, L"%ls\\hl.txt", low );
+    SetLastError( 0xdeadbeef );
+    file = CreateFileW( path, GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
+    ok( file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED, "linked write: got %p error %lu\n", file, GetLastError() );
+    if (file != INVALID_HANDLE_VALUE) CloseHandle( file );
+
     ret = SetThreadToken( NULL, NULL );
     ok( ret, "SetThreadToken error %lu\n", GetLastError() );
 
@@ -12415,6 +12504,12 @@ static void test_low_integrity_files(void)
     DeleteFileW( path );
     swprintf( path, MAX_PATH, L"%ls\\f.txt", low );
     DeleteFileW( path );
+    swprintf( path, MAX_PATH, L"%ls\\m.txt", low );
+    ret = DeleteFileW( path );
+    ok( ret, "moved delete: error %lu\n", GetLastError() );
+    swprintf( path, MAX_PATH, L"%ls\\hl.txt", low );
+    ret = DeleteFileW( path );
+    ok( ret, "linked delete: error %lu\n", GetLastError() );
     RemoveDirectoryW( med );
     RemoveDirectoryW( low );
     RemoveDirectoryW( lowni );
@@ -13170,6 +13265,7 @@ START_TEST(security)
     test_restricted_token_user();
     test_restricted_token_files();
     test_low_integrity_files();
+    test_stored_sd_key();
     test_restricted_token_requests();
     test_restricted_token_startup();
     test_stored_sd_confined();

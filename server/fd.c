@@ -2131,6 +2131,12 @@ static int confined_granted( int unix_fd, const struct stat *st, unsigned int *a
     unsigned int denied, want;
     int managed, ok;
 
+    if (stored_sd_is_key( st ))  /* step 3: never, by any right */
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        return 0;
+    }
+
     /* the order of file_get_sd and dir_get_sd, so that check_object_access judges a handle to it the same way: the
      * managed profile's (files only: for a folder open_fd's own e1s check stands beside this one), a stored one (session
      * 0; both read through the O_PATH pin), else the mode's */
@@ -2226,6 +2232,11 @@ static int confined_entry_access( int pin, const struct stat *st, int parent, co
     const unsigned int by_parent = DELETE | FILE_READ_ATTRIBUTES, maximum = want & MAXIMUM_ALLOWED;
     unsigned int missing, rest, i;
 
+    if (stored_sd_is_key( st ))  /* step 3: nor DELETE through its folder */
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        return 0;
+    }
     *granted = want;
     if (confined_granted( pin, st, granted ))
     {
@@ -2341,6 +2352,11 @@ static int confined_open_prepare( struct confined_open *c, const char *name, uns
         return 0;
     }
     if ((c->parent = confined_open_parent( name, &c->copy, &c->leaf )) == -1) return 1;
+    if (stored_sd_is_key_name( c->parent, c->leaf ))  /* step 3: a key of its own */
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        return 0;
+    }
     if (!confined_dir_grants( c->parent, (options & FILE_DIRECTORY_FILE) ? FILE_ADD_SUBDIRECTORY : FILE_ADD_FILE ))
         return 0;
     *open_disp = FILE_CREATE;
@@ -3636,8 +3652,9 @@ static int confined_set_fd_name( struct fd *fd, const char *name, int create_lin
         file_set_error();
         goto done;
     }
-    /* the source is still where its kept name says */
-    if (!confined_leaf_is( src_dir, src_leaf, &st_src ))
+    /* the source is still where its kept name says; never the key, nor onto its name (step 3) */
+    if (!confined_leaf_is( src_dir, src_leaf, &st_src ) || stored_sd_is_key( &st_src ) ||
+        stored_sd_is_key_name( dst_dir, dst_leaf ))
     {
         set_error( STATUS_ACCESS_DENIED );
         goto done;
@@ -3796,6 +3813,9 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
         set_error( STATUS_FILE_IS_A_DIRECTORY );
         goto failed;
     }
+
+    /* step 3: an entry without a stored descriptor keeps what it has when it goes into a folder with one */
+    stored_sd_before_move( fd->unix_fd, name );
 
     /* B369: a confined token's rename or link is judged, and outside session 0 done, for it */
     if (current_is_confined())
