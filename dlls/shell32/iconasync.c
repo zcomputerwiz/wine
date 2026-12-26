@@ -121,8 +121,8 @@ struct icon_view_entry
     UINT64 item_id;
     int icon_index;
     BOOL pending;
+    BOOL promoted;
     BOOL has_real;
-    struct icon_async_job *queued_job; /* unused hint; priority updated via pool */
 };
 
 struct icon_async_view
@@ -507,12 +507,12 @@ static DWORD WINAPI icon_async_worker(void *arg)
                         list_add_tail(&job_queue, &job->entry);
                     else
                         free_job(job);
-                    WakeAllConditionVariable(&pool_cv);
+                    WakeConditionVariable(&pool_cv);
                     LeaveCriticalSection(&pool_cs);
                     continue;
                 }
                 mount = tmount;
-                WakeAllConditionVariable(&pool_cv);
+                WakeConditionVariable(&pool_cv);
                 LeaveCriticalSection(&pool_cs);
             }
             else if (loaded)
@@ -549,7 +549,7 @@ static DWORD WINAPI icon_async_worker(void *arg)
 
         EnterCriticalSection(&pool_cs);
         mount_unlock_locked(mount);
-        WakeAllConditionVariable(&pool_cv);
+        WakeConditionVariable(&pool_cv);
         LeaveCriticalSection(&pool_cs);
 
         if (res)
@@ -949,15 +949,22 @@ int icon_async_get_icon(struct icon_async_view *view, IShellFolder *parent, LPCI
 
     if ((entry = find_entry_by_pidl(view, pidl)))
     {
-        if (entry->pending && visible)
+        if (entry->pending && visible && !entry->promoted)
+        {
+            entry->promoted = TRUE;
             promote_job_if_queued(view, entry->item_id);
+        }
         return entry->icon_index;
     }
 
     idx = classify_item_fast(pidl, &need_async, &gil_flags, &is_shortcut);
     entry = add_entry(view, pidl, idx, need_async);
-    if (entry && need_async)
-        enqueue_job(view, entry->item_id, pidl, gil_flags, is_shortcut, visible);
+    if (entry)
+    {
+        entry->promoted = visible;
+        if (need_async)
+            enqueue_job(view, entry->item_id, pidl, gil_flags, is_shortcut, visible);
+    }
     return idx;
 }
 

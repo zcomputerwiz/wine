@@ -45,6 +45,8 @@ extern HINSTANCE shell32_hInstance;
 
 extern CLSID CLSID_ShellImageDataFactory;
 
+DWORD SHELL32_GetIniStringW(LPCWSTR heading, LPCWSTR key, LPWSTR out, DWORD cch_out, LPCWSTR path);
+
 /* Iconcache */
 #define INVALID_INDEX -1
 void SIC_Destroy(void);

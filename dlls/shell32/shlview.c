@@ -2531,6 +2531,7 @@ static LRESULT ShellView_OnNotify(IShellViewImpl * This, UINT CtlID, LPNMHDR lpn
 
 		if(SUCCEEDED(hr) && pidl)
 		{
+	          icon_async_remove_item(This->icon_view, (LPCITEMIDLIST)lpdi->item.lParam);
 	          lvItem.mask = LVIF_PARAM;
 		  lvItem.lParam = (LPARAM)pidl;
 		  SendMessageW(This->hWndList, LVM_SETITEMW, 0, (LPARAM) &lvItem);
