@@ -27,6 +27,7 @@ SOURCES = \
 	enumobjects.c \
 	folder_options.c \
 	folders.c \
+	iconasync.c \
 	iconcache.c \
 	new_menu.c \
 	openwith.c \
