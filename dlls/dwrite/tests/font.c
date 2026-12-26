@@ -11218,6 +11218,141 @@ static void test_fontface_named_instances(void)
     DELETE_FONTFILE(path);
 }
 
+/* Faces at axis values that no named instance has: glyph 1 is a triangle from 50 to its advance less 50. Values as Windows 11
+ * gives them. */
+static void test_fontface_axis_values(void)
+{
+#define WGHT DWRITE_FONT_AXIS_TAG_WEIGHT
+#define OPSZ DWRITE_MAKE_FONT_AXIS_TAG('o','p','s','z')
+#define NONE DWRITE_MAKE_FONT_AXIS_TAG('X','X','X','X')
+    static const struct
+    {
+        DWRITE_FONT_AXIS_VALUE values[2];
+        UINT32 count;
+        UINT32 advance;
+        DWRITE_FONT_WEIGHT weight;
+        unsigned int same; /* the first test that gives an equal face */
+    }
+    tests[] =
+    {
+        { {{ WGHT, 500.0f }}, 1, 580, 500, 0 },
+        { {{ WGHT, 500.0f }}, 1, 580, 500, 0 },
+        { {{ OPSZ, 12.0f }, { WGHT, 500.0f }}, 2, 580, 500, 0 },
+        { {{ WGHT, 500.0f }, { WGHT, 700.0f }}, 2, 580, 500, 0 },
+        { {{ WGHT, 500.0f }, { NONE, 5.0f }}, 2, 580, 500, 0 },
+        { {{ WGHT, 500.0f }, { OPSZ, 20.0f }}, 2, 580, 500, 5 },
+        { {{ WGHT, 512.5f }}, 1, 590, 513, 6 },
+        { {{ WGHT, 750.0f }}, 1, 780, 750, 7 },
+        { {{ WGHT, 900.0f }}, 1, 900, 900, 8 },
+        /* outside of the axis */
+        { {{ WGHT, 1000.0f }}, 1, 900, 900, 8 },
+        { {{ WGHT, 50.0f }}, 1, 500, 100, 10 },
+        /* a named instance */
+        { {{ WGHT, 600.0f }}, 1, 660, 600, 11 },
+        { {{ WGHT, 600.0f }, { OPSZ, 12.0f }}, 2, 660, 600, 11 },
+        /* the font's own position */
+        { {{ NONE, 5.0f }}, 1, 500, 400, 13 },
+        { {{ WGHT, 400.0f }}, 1, 500, 400, 13 },
+    };
+    IDWriteFontFace3 *faces[ARRAY_SIZE(tests)] = { 0 }, *face;
+    IDWriteFontFaceReference1 *reference;
+    IDWriteFontFaceReference *reference2;
+    IDWriteGlyphRunAnalysis *analysis;
+    DWRITE_GLYPH_METRICS metrics;
+    IDWriteFactory6 *factory;
+    DWRITE_GLYPH_RUN run;
+    IDWriteFontFile *file;
+    UINT16 glyph = 1;
+    unsigned int i, j;
+    INT32 advance;
+    WCHAR *path;
+    HRESULT hr;
+    RECT rect;
+
+    if (!(factory = create_factory_iid(&IID_IDWriteFactory6)))
+    {
+        win_skip("IDWriteFactory6 is not supported.\n");
+        return;
+    }
+
+    path = create_testfontfile_from_resource(L"wine_test_var.ttf", 2);
+    hr = IDWriteFactory6_CreateFontFileReference(factory, path, NULL, &file);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    for (i = 0; i < ARRAY_SIZE(tests); ++i)
+    {
+        winetest_push_context("test %u", i);
+
+        hr = IDWriteFactory6_CreateFontFaceReference(factory, file, 0, DWRITE_FONT_SIMULATIONS_NONE, tests[i].values,
+                tests[i].count, &reference);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+        hr = IDWriteFontFaceReference_CreateFontFace((IDWriteFontFaceReference *)reference, &faces[i]);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+        /* design units */
+        memset(&metrics, 0, sizeof(metrics));
+        hr = IDWriteFontFace3_GetDesignGlyphMetrics(faces[i], &glyph, 1, &metrics, FALSE);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+        ok(metrics.advanceWidth == tests[i].advance, "Unexpected advance %u.\n", metrics.advanceWidth);
+        ok(metrics.leftSideBearing == 50 && metrics.rightSideBearing == 50, "Unexpected bearings %d, %d.\n",
+                metrics.leftSideBearing, metrics.rightSideBearing);
+        advance = 0;
+        hr = IDWriteFontFace3_GetDesignGlyphAdvances(faces[i], 1, &glyph, &advance, FALSE);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+        ok(advance == tests[i].advance, "Unexpected advance %d.\n", advance);
+        ok(IDWriteFontFace3_GetWeight(faces[i]) == tests[i].weight, "Unexpected weight %d.\n",
+                IDWriteFontFace3_GetWeight(faces[i]));
+
+        /* what is drawn */
+        memset(&run, 0, sizeof(run));
+        run.fontFace = (IDWriteFontFace *)faces[i];
+        run.fontEmSize = 100.0f;
+        run.glyphCount = 1;
+        run.glyphIndices = &glyph;
+        hr = IDWriteFactory_CreateGlyphRunAnalysis((IDWriteFactory *)factory, &run, 1.0f, NULL, DWRITE_RENDERING_MODE_ALIASED,
+                DWRITE_MEASURING_MODE_NATURAL, 0.0f, 0.0f, &analysis);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+        SetRectEmpty(&rect);
+        hr = IDWriteGlyphRunAnalysis_GetAlphaTextureBounds(analysis, DWRITE_TEXTURE_ALIASED_1x1, &rect);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+        ok(rect.left == 5 && rect.top == -70 && rect.right == (tests[i].advance - 50) / 10 && !rect.bottom,
+                "Unexpected bounds %s.\n", wine_dbgstr_rect(&rect));
+        IDWriteGlyphRunAnalysis_Release(analysis);
+
+        /* the face's own reference stays at the position */
+        hr = IDWriteFontFace3_GetFontFaceReference(faces[i], &reference2);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+        hr = IDWriteFontFaceReference_CreateFontFaceWithSimulations(reference2, DWRITE_FONT_SIMULATIONS_OBLIQUE, &face);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+        hr = IDWriteFontFace3_GetDesignGlyphMetrics(face, &glyph, 1, &metrics, FALSE);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+        ok(metrics.advanceWidth == tests[i].advance, "Unexpected advance %u.\n", metrics.advanceWidth);
+        ok(!fontfaces_equal(face, faces[i]), "Expected another face.\n");
+        IDWriteFontFace3_Release(face);
+        IDWriteFontFaceReference_Release(reference2);
+
+        IDWriteFontFaceReference1_Release(reference);
+        winetest_pop_context();
+    }
+
+    for (i = 0; i < ARRAY_SIZE(tests); ++i)
+        for (j = 0; j < i; ++j)
+        {
+            BOOL same = tests[i].same == tests[j].same;
+
+            ok(fontfaces_equal(faces[i], faces[j]) == same, "Faces %u and %u: expected %d.\n", i, j, same);
+        }
+    ok(faces[0] == faces[1], "Expected the same face.\n");
+
+    for (i = 0; i < ARRAY_SIZE(tests); ++i) IDWriteFontFace3_Release(faces[i]);
+    IDWriteFontFile_Release(file);
+    IDWriteFactory6_Release(factory);
+    DELETE_FONTFILE(path);
+#undef WGHT
+#undef OPSZ
+#undef NONE
+}
+
 START_TEST(font)
 {
     IDWriteFactory *factory;
@@ -11239,6 +11374,7 @@ START_TEST(font)
     test_system_fontcollection_replacements();
     test_fontset_named_instances();
     test_fontface_named_instances();
+    test_fontface_axis_values();
     test_ConvertFontFaceToLOGFONT();
     test_CustomFontCollection();
     test_CreateCustomFontFileReference();

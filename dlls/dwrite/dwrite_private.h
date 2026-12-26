@@ -166,6 +166,15 @@ struct glyphrunanalysis_desc
     D2D_POINT_2F origin;
 };
 
+/* Where a variable font's face is when that is no named instance: the design coordinate (16.16) of each fvar axis, in the
+ * font's order. All zeros for a named instance and for the font itself. */
+#define MAX_VAR_AXES 16
+struct dwrite_var_position
+{
+    unsigned int count;
+    INT32 coords[MAX_VAR_AXES];
+};
+
 struct fontface_desc
 {
     IDWriteFactory7 *factory;
@@ -176,6 +185,7 @@ struct fontface_desc
     DWRITE_FONT_SIMULATIONS simulations;
     struct dwrite_font_data *font_data; /* could be NULL when face is created directly with IDWriteFactory::CreateFontFace() */
     unsigned int instance; /* a variable font's named instance, 1-based; 0 for the font itself */
+    struct dwrite_var_position position; /* with instance 0 */
 };
 
 struct dwrite_fonttable
@@ -267,6 +277,7 @@ struct dwrite_fontface
     IDWriteFontFile *file;
     UINT32 index;
     unsigned int instance; /* a variable font's named instance, 1-based; 0 for the font itself */
+    struct dwrite_var_position position;
 
     IDWriteFactory7 *factory;
     struct fontfacecached *cached;
@@ -364,9 +375,10 @@ extern HRESULT create_fontfacereference(IDWriteFactory7 *factory, IDWriteFontFil
         IDWriteFontFaceReference1 **reference);
 extern HRESULT factory_create_fontface(IDWriteFactory7 *factory, DWRITE_FONT_FACE_TYPE face_type, UINT32 files_number,
         IDWriteFontFile * const *files, UINT32 index, DWRITE_FONT_SIMULATIONS simulations, unsigned int instance,
-        IDWriteFontFace **fontface);
+        const struct dwrite_var_position *position, IDWriteFontFace **fontface);
 extern HRESULT factory_get_cached_fontface(IDWriteFactory7 *factory, IDWriteFontFile * const *files, UINT32 num_files,
-        DWRITE_FONT_SIMULATIONS simulations, unsigned int instance, struct list **cache, REFIID riid, void **obj);
+        DWRITE_FONT_SIMULATIONS simulations, unsigned int instance, const struct dwrite_var_position *position,
+        struct list **cache, REFIID riid, void **obj);
 extern BOOL fontcollection_addref_if_alive(IDWriteFontCollection *iface);
 extern void factory_detach_fontcollection(IDWriteFactory7 *factory, IDWriteFontCollection3 *collection);
 extern void factory_detach_gdiinterop(IDWriteFactory7 *factory, IDWriteGdiInterop1 *interop);
@@ -563,6 +575,10 @@ extern HRESULT opentype_get_font_var_axis(const struct file_stream_desc *stream_
 extern unsigned int opentype_get_named_instance_count(const struct file_stream_desc *stream_desc);
 extern unsigned int opentype_find_named_instance(const struct file_stream_desc *stream_desc,
         const DWRITE_FONT_AXIS_VALUE *values, unsigned int count);
+extern void opentype_get_var_position(const struct file_stream_desc *stream_desc,
+        const DWRITE_FONT_AXIS_VALUE *values, unsigned int count, struct dwrite_var_position *position);
+extern void opentype_get_var_position_style(const struct file_stream_desc *stream_desc,
+        const struct dwrite_var_position *position, struct dwrite_named_instance *ret);
 extern HRESULT opentype_get_named_instance(const struct file_stream_desc *stream_desc, unsigned int instance,
         struct dwrite_named_instance *ret);
 extern unsigned int opentype_get_named_instance_values(const struct file_stream_desc *stream_desc,

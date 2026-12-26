@@ -21,6 +21,7 @@
 #define COBJMACROS
 
 #include <stdint.h>
+#include <math.h>
 #include <intrin.h>
 #include "dwrite_private.h"
 
@@ -6964,6 +6965,15 @@ unsigned int opentype_get_named_instance_count(const struct file_stream_desc *st
    as the instance at its position, the default position when it has no axis values. */
 static BOOL axis_value_equal(float a, float b);
 
+/* native takes the nearest value that the axis has */
+static float clamp_axis_value(const struct fvar_layout *fvar, unsigned int axis, float value)
+{
+    float low = table_read_be_fixed(&fvar->table, axis + 4), high = table_read_be_fixed(&fvar->table, axis + 12);
+
+    if (!(value > low)) return low;
+    return value > high ? high : value;
+}
+
 unsigned int opentype_find_named_instance(const struct file_stream_desc *stream_desc,
         const DWRITE_FONT_AXIS_VALUE *values, unsigned int count)
 {
@@ -6987,7 +6997,8 @@ unsigned int opentype_find_named_instance(const struct file_stream_desc *stream_
             float wanted = table_read_be_fixed(&fvar.table, axis + 8); /* the default value */
 
             for (k = 0; k < count; ++k)
-                if (values[k].axisTag == tag) wanted = values[k].value;
+                if (values[k].axisTag == tag) break;
+            if (k < count) wanted = clamp_axis_value(&fvar, axis, values[k].value);
             match = axis_value_equal(table_read_be_fixed(&fvar.table, record + 4 + 4 * j), wanted);
         }
         if (match) ret = i + 1;
@@ -6998,6 +7009,38 @@ done:
     release_font_table(stream_desc, &fvar.table);
     release_font_table(stream_desc, &stat);
     return ret;
+}
+
+/* The position on a variable font's axes at the given values, for a face that is no named instance. As on native an axis that
+   is not given is at its default, the first of two values for an axis counts, and tags the font does not have are ignored.
+   It stays empty for the default position, and when the font has no axes. */
+void opentype_get_var_position(const struct file_stream_desc *stream_desc, const DWRITE_FONT_AXIS_VALUE *values,
+        unsigned int count, struct dwrite_var_position *position)
+{
+    struct fvar_layout fvar;
+    BOOL is_default = TRUE;
+    unsigned int j, k;
+
+    memset(position, 0, sizeof(*position));
+    if (opentype_get_fvar_layout(stream_desc, &fvar) && fvar.axis_count <= ARRAY_SIZE(position->coords))
+    {
+        for (j = 0; j < fvar.axis_count; ++j)
+        {
+            unsigned int axis = fvar.axes_offset + j * sizeof(struct var_axis_record);
+            UINT32 tag = table_read_dword(&fvar.table, axis);
+
+            position->coords[j] = table_read_be_dword(&fvar.table, axis + 8);
+            for (k = 0; k < count; ++k)
+                if (values[k].axisTag == tag) break;
+            if (k == count || axis_value_equal(values[k].value, table_read_be_fixed(&fvar.table, axis + 8))) continue;
+            position->coords[j] = floorf(clamp_axis_value(&fvar, axis, values[k].value) * 65536.0f + 0.5f);
+            is_default = FALSE;
+        }
+        if (is_default) memset(position, 0, sizeof(*position));
+        else position->count = fvar.axis_count;
+    }
+    else if (fvar.axis_count) WARN("%u axes are not supported.\n", fvar.axis_count);
+    release_font_table(stream_desc, &fvar.table);
 }
 
 /* the axis values of a named instance (0-based), one per fvar axis; returns how many were written */
@@ -7049,6 +7092,56 @@ static BOOL is_wws_axis(UINT32 tag)
 static BOOL axis_value_equal(float a, float b)
 {
     return a - b < 0.001f && b - a < 0.001f;
+}
+
+/* weight, stretch and style from the value of an axis */
+static void set_axis_style(struct dwrite_named_instance *ret, UINT32 tag, float value)
+{
+    if (tag == DWRITE_FONT_AXIS_TAG_WEIGHT)
+    {
+        ret->weight = value < 1.0f ? 1 : value > 999.0f ? 999 : (int)(value + 0.5f);
+        ret->has_weight = TRUE;
+    }
+    else if (tag == DWRITE_FONT_AXIS_TAG_WIDTH)
+    {
+        DWRITE_FONT_STRETCH s, best = DWRITE_FONT_STRETCH_NORMAL;
+        float best_diff = 1000.0f;
+
+        for (s = DWRITE_FONT_STRETCH_ULTRA_CONDENSED; s <= DWRITE_FONT_STRETCH_ULTRA_EXPANDED; ++s)
+        {
+            float diff = opentype_get_width_axis_value(s) - value;
+            if (diff < 0.0f) diff = -diff;
+            if (diff < best_diff) { best_diff = diff; best = s; }
+        }
+        ret->stretch = best;
+        ret->has_stretch = TRUE;
+    }
+    else if (tag == DWRITE_FONT_AXIS_TAG_ITALIC && value >= 0.5f)
+    {
+        ret->style = DWRITE_FONT_STYLE_ITALIC;
+        ret->has_style = TRUE;
+    }
+    else if (tag == DWRITE_FONT_AXIS_TAG_SLANT && !axis_value_equal(value, 0.0f) && !ret->has_style)
+    {
+        ret->style = DWRITE_FONT_STYLE_OBLIQUE;
+        ret->has_style = TRUE;
+    }
+}
+
+void opentype_get_var_position_style(const struct file_stream_desc *stream_desc,
+        const struct dwrite_var_position *position, struct dwrite_named_instance *ret)
+{
+    struct fvar_layout fvar;
+    unsigned int i;
+
+    memset(ret, 0, sizeof(*ret));
+    if (opentype_get_fvar_layout(stream_desc, &fvar) && fvar.axis_count == position->count)
+    {
+        for (i = 0; i < position->count; ++i)
+            set_axis_style(ret, table_read_dword(&fvar.table, fvar.axes_offset + i * sizeof(struct var_axis_record)),
+                    position->coords[i] / 65536.0f);
+    }
+    release_font_table(stream_desc, &fvar.table);
 }
 
 static void append_name(WCHAR *buffer, unsigned int size, const WCHAR *name)
@@ -7108,37 +7201,8 @@ HRESULT opentype_get_named_instance(const struct file_stream_desc *stream_desc, 
     for (i = 0; i < fvar.axis_count; ++i)
     {
         UINT32 tag = table_read_dword(&fvar.table, fvar.axes_offset + i * sizeof(struct var_axis_record));
-        float value = table_read_be_fixed(&fvar.table, record + 4 + 4 * i);
 
-        if (tag == DWRITE_FONT_AXIS_TAG_WEIGHT)
-        {
-            ret->weight = value < 1.0f ? 1 : value > 999.0f ? 999 : (int)(value + 0.5f);
-            ret->has_weight = TRUE;
-        }
-        else if (tag == DWRITE_FONT_AXIS_TAG_WIDTH)
-        {
-            DWRITE_FONT_STRETCH s, best = DWRITE_FONT_STRETCH_NORMAL;
-            float best_diff = 1000.0f;
-
-            for (s = DWRITE_FONT_STRETCH_ULTRA_CONDENSED; s <= DWRITE_FONT_STRETCH_ULTRA_EXPANDED; ++s)
-            {
-                float diff = opentype_get_width_axis_value(s) - value;
-                if (diff < 0.0f) diff = -diff;
-                if (diff < best_diff) { best_diff = diff; best = s; }
-            }
-            ret->stretch = best;
-            ret->has_stretch = TRUE;
-        }
-        else if (tag == DWRITE_FONT_AXIS_TAG_ITALIC && value >= 0.5f)
-        {
-            ret->style = DWRITE_FONT_STYLE_ITALIC;
-            ret->has_style = TRUE;
-        }
-        else if (tag == DWRITE_FONT_AXIS_TAG_SLANT && !axis_value_equal(value, 0.0f) && !ret->has_style)
-        {
-            ret->style = DWRITE_FONT_STYLE_OBLIQUE;
-            ret->has_style = TRUE;
-        }
+        set_axis_style(ret, tag, table_read_be_fixed(&fvar.table, record + 4 + 4 * i));
     }
 
     /* STAT design axes and the instance's coordinate on each (an axis fvar does not vary, such as 'ital' in an
