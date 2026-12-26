@@ -11263,6 +11263,177 @@ static int token_privilege_state( HANDLE token, const char *name )  /* 0 absent,
     return state;
 }
 
+/* run with a restricted token: what the program may do with the token of its unrestricted parent, and with its own */
+static void test_restricted_token_use_child( DWORD pid, const char *pipe_name )
+{
+    SECURITY_IMPERSONATION_LEVEL level, expect;
+    HANDLE process, parent, own, copy, pipe;
+    PROCESS_INFORMATION info;
+    STARTUPINFOA startup = {sizeof(startup)};
+    char cmd[MAX_PATH + 32], c;
+    BOOL ret, enforced = TRUE;
+    DWORD size, i;
+    HKEY key;
+
+    if (!strcmp( winetest_platform, "wine" ))  /* which program may be started is only looked at with an elevation helper */
+    {
+        enforced = FALSE;
+        if (!RegOpenKeyExA( HKEY_LOCAL_MACHINE, "Software\\Wine\\Elevation", 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key ))
+        {
+            enforced = !RegQueryValueExA( key, "Helper", NULL, NULL, NULL, &size ) && size > 1;
+            RegCloseKey( key );
+        }
+    }
+    GetSystemDirectoryA( cmd, MAX_PATH );
+    strcat( cmd, "\\cmd.exe /c exit 0" );
+
+    ret = OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &own );
+    ok( ret, "got error %lu\n", GetLastError() );
+    ok( IsTokenRestricted( own ), "the program is not restricted\n" );
+    expect = token_privilege_state( own, "SeImpersonatePrivilege" ) == 2 ? SecurityImpersonation : SecurityIdentification;
+    process = OpenProcess( PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid );
+    ok( process != NULL, "got error %lu\n", GetLastError() );
+    ret = OpenProcessToken( process, TOKEN_QUERY | TOKEN_DUPLICATE, &parent );
+    ok( ret, "got error %lu\n", GetLastError() );
+    CloseHandle( process );
+
+    for (i = 0; ret && i < 2; i++)
+    {
+        ret = DuplicateTokenEx( i ? own : parent, TOKEN_QUERY | TOKEN_IMPERSONATE, NULL, SecurityImpersonation, TokenImpersonation, &copy );
+        ok( ret, "%lu: got error %lu\n", i, GetLastError() );
+        ret = SetThreadToken( NULL, copy );
+        ok( ret, "%lu: got error %lu\n", i, GetLastError() );
+        level = thread_token_level();
+        RevertToSelf();
+        ok( level == (i ? SecurityImpersonation : expect), "%lu: got level %d\n", i, level );
+        CloseHandle( copy );
+
+        ret = DuplicateTokenEx( i ? own : parent, TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY, NULL, SecurityImpersonation, TokenPrimary, &copy );
+        ok( ret, "%lu: got error %lu\n", i, GetLastError() );
+        SetLastError( 0xdeadbeef );
+        ret = CreateProcessAsUserA( copy, NULL, cmd, NULL, NULL, FALSE, DETACHED_PROCESS, NULL, NULL, &startup, &info );
+        if (i) ok( ret, "got error %lu\n", GetLastError() );
+        else todo_wine_if(!enforced) ok( !ret && GetLastError() == ERROR_PRIVILEGE_NOT_HELD, "got %d, error %lu\n", ret, GetLastError() );
+        if (ret)
+        {
+            WaitForSingleObject( info.hProcess, 10000 );
+            CloseHandle( info.hProcess );
+            CloseHandle( info.hThread );
+        }
+        CloseHandle( copy );
+        ret = TRUE;
+    }
+
+    /* the parent is a client of this pipe */
+    pipe = CreateFileA( pipe_name, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL );
+    ok( pipe == INVALID_HANDLE_VALUE, "the pipe exists\n" );
+    pipe = CreateNamedPipeA( pipe_name, PIPE_ACCESS_DUPLEX, 0, 1, 64, 64, 0, NULL );
+    ok( pipe != INVALID_HANDLE_VALUE, "got error %lu\n", GetLastError() );
+    ret = ConnectNamedPipe( pipe, NULL ) || GetLastError() == ERROR_PIPE_CONNECTED;
+    ok( ret, "got error %lu\n", GetLastError() );
+    ret = ReadFile( pipe, &c, 1, &size, NULL );
+    ok( ret, "got error %lu\n", GetLastError() );
+    ret = ImpersonateNamedPipeClient( pipe );
+    ok( ret, "got error %lu\n", GetLastError() );
+    level = thread_token_level();
+    RevertToSelf();
+    ok( level == expect, "pipe: got level %d\n", level );
+    WriteFile( pipe, &c, 1, &size, NULL );
+    CloseHandle( pipe );
+    CloseHandle( parent );
+    CloseHandle( own );
+
+    if (enforced && !strcmp( winetest_platform, "wine" ))
+    {
+        /* Wine's own request for an administrator token; a restricted administrator may enable the privilege that it asks for */
+        NTSTATUS (WINAPI *pNtSetInformationProcess)( HANDLE, ULONG, void *, ULONG );
+        TOKEN_PRIVILEGES tp = {1};
+        NTSTATUS status;
+
+        ret = OpenProcessToken( GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &own );
+        ok( ret, "got error %lu\n", GetLastError() );
+        LookupPrivilegeValueA( NULL, "SeTcbPrivilege", &tp.Privileges[0].Luid );
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        ret = AdjustTokenPrivileges( own, FALSE, &tp, 0, NULL, NULL );
+        ok( ret, "got error %lu\n", GetLastError() );
+        CloseHandle( own );
+        pNtSetInformationProcess = (void *)GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "NtSetInformationProcess" );
+        status = pNtSetInformationProcess( GetCurrentProcess(), 1002 /* ProcessWineGrantAdminToken */, NULL, 0 );
+        ok( status == STATUS_PRIVILEGE_NOT_HELD, "got %#lx\n", status );
+        ret = OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY, &own );
+        ok( ret, "got error %lu\n", GetLastError() );
+        ok( IsTokenRestricted( own ), "the program is no longer restricted\n" );
+        CloseHandle( own );
+    }
+}
+
+static DWORD WINAPI restricted_token_use_client( void *arg )
+{
+    HANDLE pipe;
+    DWORD size, i;
+    char c = 'x';
+
+    for (i = 0; i < 100; i++)
+    {
+        pipe = CreateFileA( arg, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION, NULL );
+        if (pipe != INVALID_HANDLE_VALUE)
+        {
+            WriteFile( pipe, &c, 1, &size, NULL );
+            ReadFile( pipe, &c, 1, &size, NULL );
+            CloseHandle( pipe );
+            return 1;
+        }
+        Sleep( 100 );
+    }
+    return 0;
+}
+
+/* A restricted program must not use a token without restrictions unless a privilege lets it: a thread or a pipe server gets
+ * identification of it, and it starts no program (measured on Windows 10 and 11, limited and elevated, at both widths) */
+static void test_restricted_token_use(void)
+{
+    SID_AND_ATTRIBUTES sids[4] = {{0}};
+    char buffer[256], cmd[MAX_PATH + 128], pipe_name[64];
+    STARTUPINFOA startup = {sizeof(startup)};
+    PROCESS_INFORMATION info;
+    HANDLE token, restricted, thread;
+    DWORD size, i;
+    BOOL ret;
+
+    ret = OpenProcessToken( GetCurrentProcess(), TOKEN_ALL_ACCESS, &token );
+    ok( ret, "got error %lu\n", GetLastError() );
+    ret = GetTokenInformation( token, TokenUser, buffer, sizeof(buffer), &size );
+    ok( ret, "got error %lu\n", GetLastError() );
+    ConvertStringSidToSidW( L"S-1-1-0", &sids[0].Sid );
+    ConvertStringSidToSidW( L"S-1-5-32-545", &sids[1].Sid );
+    /* the fully restricted program needs these to open its parent's token: an elevated one is the administrators' */
+    ConvertStringSidToSidW( L"S-1-5-32-544", &sids[2].Sid );
+    sids[3].Sid = ((TOKEN_USER *)buffer)->User.Sid;
+
+    for (i = 0; i < 2; i++)
+    {
+        winetest_push_context( "%s", i ? "restricted" : "write-restricted" );
+        ret = CreateRestrictedToken( token, i ? 0 : WRITE_RESTRICTED, 0, NULL, 0, NULL, ARRAY_SIZE(sids), sids, &restricted );
+        ok( ret, "got error %lu\n", GetLastError() );
+        sprintf( pipe_name, "\\\\.\\pipe\\wine_restricted_use_%lu_%lu", GetCurrentProcessId(), i );
+        thread = CreateThread( NULL, 0, restricted_token_use_client, pipe_name, 0, NULL );
+        sprintf( cmd, "%s security restricted_token_use %lu %s", myARGV[0], GetCurrentProcessId(), pipe_name );
+        ret = CreateProcessAsUserA( restricted, NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &info );
+        ok( ret, "got error %lu\n", GetLastError() );
+        if (ret) wait_child_process( &info );
+        WaitForSingleObject( thread, 20000 );
+        GetExitCodeThread( thread, &size );
+        ok( size == 1, "the client got %lu\n", size );
+        CloseHandle( thread );
+        CloseHandle( restricted );
+        winetest_pop_context();
+    }
+    LocalFree( sids[0].Sid );
+    LocalFree( sids[1].Sid );
+    LocalFree( sids[2].Sid );
+    CloseHandle( token );
+}
+
 /* below High, enabling SeImpersonatePrivilege succeeds with ERROR_NOT_ALL_ASSIGNED and leaves it disabled (measured
  * on Windows 10 with Low and Medium copies of an elevated administrator's token, on the token and on a duplicate) */
 static void check_cannot_enable_impersonate( const char *what, HANDLE token )
@@ -12197,6 +12368,8 @@ START_TEST(security)
             test_create_process_token_child();
         else if (!strcmp(myARGV[2], "impersonation_cap") && myARGC >= 4)
             test_impersonation_cap_child( strtoul( myARGV[3], NULL, 10 ) );
+        else if (!strcmp(myARGV[2], "restricted_token_use") && myARGC >= 5)
+            test_restricted_token_use_child( strtoul( myARGV[3], NULL, 10 ), myARGV[4] );
         else if (!strcmp(myARGV[2], "impersonation_cap_pipe") && myARGC >= 4)
             test_impersonation_cap_pipe_child( myARGV[3], myARGC >= 5 ? myARGV[4] : NULL );
         else if (!strcmp(myARGV[2], "lowbox_privileges") && myARGC >= 4)
@@ -12226,6 +12399,7 @@ START_TEST(security)
     test_impersonation_level();
     test_impersonation_cap();
     test_impersonation_cap_pipe();
+    test_restricted_token_use();
     test_privilege_levels();
     test_lowbox_privileges();
     test_SetEntriesInAclW();
