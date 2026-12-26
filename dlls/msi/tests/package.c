@@ -9572,34 +9572,72 @@ static void test_top_level_action(void)
     DeleteFileA("forcecodepage.idt");
 }
 
-static void test_desktopfolder(void)
+static void test_shell_folders(void)
 {
-    MSIHANDLE db, package = 0;
-    char expected_path[MAX_PATH], actual_path[MAX_PATH] = "";
-    DWORD size = sizeof(actual_path);
+    static const struct
+    {
+        const char *name;
+        int user, common;
+    }
+    folders[] =
+    {
+        { "DesktopFolder", CSIDL_DESKTOPDIRECTORY, CSIDL_COMMON_DESKTOPDIRECTORY },
+        { "StartMenuFolder", CSIDL_STARTMENU, CSIDL_COMMON_STARTMENU },
+        { "StartupFolder", CSIDL_STARTUP, CSIDL_COMMON_STARTUP },
+        { "ProgramMenuFolder", CSIDL_PROGRAMS, CSIDL_COMMON_PROGRAMS },
+    };
+    static const struct
+    {
+        const char *allusers;
+        BOOL per_user, common;
+    }
+    cases[] =
+    {
+        { NULL, FALSE, FALSE },
+        { "'ALLUSERS', '1'", TRUE, TRUE },
+        { "'ALLUSERS', '2'", FALSE, TRUE },
+        { "'ALLUSERS', '2'", TRUE, FALSE },
+    };
+    char expected[MAX_PATH + 1], actual[MAX_PATH + 1];
+    MSIHANDLE db, package;
+    unsigned int i, j;
+    DWORD size;
     HRESULT hr;
     UINT r;
 
-    hr = SHGetFolderPathA(NULL, CSIDL_COMMON_DESKTOPDIRECTORY, NULL, SHGFP_TYPE_CURRENT, expected_path);
-    if (FAILED(hr))
+    for (i = 0; i < ARRAY_SIZE(cases); ++i)
     {
-        skip("Failed to get common desktop path: %#lx\n", hr);
-        return;
+        winetest_push_context("case %u", i);
+        db = create_package_db();
+        ok(db, "Failed to create package database\n");
+        create_property_table(db);
+        if (cases[i].allusers) add_property_entry(db, cases[i].allusers);
+        if (cases[i].per_user) add_property_entry(db, "'MSIINSTALLPERUSER', '1'");
+        r = package_from_db(db, &package);
+        ok(r == ERROR_SUCCESS, "Failed to open package: %u\n", r);
+        if (r == ERROR_SUCCESS)
+        {
+            for (j = 0; j < ARRAY_SIZE(folders); ++j)
+            {
+                hr = SHGetFolderPathA(NULL, cases[i].common ? folders[j].common : folders[j].user,
+                                      NULL, SHGFP_TYPE_CURRENT, expected);
+                if (FAILED(hr))
+                {
+                    skip("No path for %s: %#lx\n", folders[j].name, hr);
+                    continue;
+                }
+                lstrcatA(expected, "\\");
+                size = sizeof(actual);
+                actual[0] = 0;
+                r = MsiGetPropertyA(package, folders[j].name, actual, &size);
+                ok(r == ERROR_SUCCESS, "Failed to get %s: %u\n", folders[j].name, r);
+                ok(!lstrcmpiA(actual, expected), "%s: expected %s, got %s\n", folders[j].name, expected, actual);
+            }
+            MsiCloseHandle(package);
+        }
+        DeleteFileA(msifile);
+        winetest_pop_context();
     }
-    lstrcatA(expected_path, "\\");
-
-    db = create_package_db();
-    ok(db, "Failed to create package database\n");
-    create_property_table(db);
-    add_property_entry(db, "'ALLUSERS', '1'");
-
-    r = package_from_db(db, &package);
-    ok(r == ERROR_SUCCESS, "Failed to open package: %u\n", r);
-    r = MsiGetPropertyA(package, "DesktopFolder", actual_path, &size);
-    ok(r == ERROR_SUCCESS, "Failed to get DesktopFolder: %u\n", r);
-    ok(!lstrcmpiA(actual_path, expected_path), "Expected %s, got %s\n", expected_path, actual_path);
-    MsiCloseHandle(package);
-    DeleteFileA(msifile);
 }
 
 START_TEST(package)
@@ -9659,7 +9697,7 @@ START_TEST(package)
     test_externalui_message();
     test_controlevent();
     test_top_level_action();
-    test_desktopfolder();
+    test_shell_folders();
 
     SetCurrentDirectoryA(prev_path);
 }

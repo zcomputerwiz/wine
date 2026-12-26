@@ -423,6 +423,9 @@ UINT WINAPI MsiSourceListEnumSourcesW( const WCHAR *szProductCodeOrPatch, const 
     if ((dwOptions & MSISOURCETYPE_NETWORK) && (dwOptions & MSISOURCETYPE_URL))
         goto done;
 
+    if (dwContext == MSIINSTALLCONTEXT_ALL)
+        goto done;
+
     if (dwContext == MSIINSTALLCONTEXT_MACHINE && szUserSid)
         goto done;
 

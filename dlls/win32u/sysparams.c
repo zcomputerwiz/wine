@@ -5681,11 +5681,12 @@ static DWORD load_entry( struct sysparam_entry *entry, void *data, DWORD size )
     char buffer[4096];
     KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buffer;
     DWORD count;
-    HKEY base_key, volatile_key;
+    HKEY base_key, volatile_key = NULL;
 
-    if (!get_base_keys( entry->base_key, &base_key, &volatile_key )) return FALSE;
+    if (!get_base_keys( entry->base_key, &base_key, NULL )) return FALSE;
+    if (volatile_base_key) get_base_keys( entry->base_key, NULL, &volatile_key );
 
-    if (!(count = query_reg_ascii_value( volatile_key, entry->regval, value, sizeof(buffer) )))
+    if (!volatile_key || !(count = query_reg_ascii_value( volatile_key, entry->regval, value, sizeof(buffer) )))
         count = query_reg_ascii_value( base_key, entry->regval, value, sizeof(buffer) );
     if (count > size)
     {
@@ -6781,7 +6782,7 @@ void get_font_smoothing( BOOL *enabled, DWORD *type, DWORD *orientation )
 {
     UINT smoothing = 2;
 
-    if (volatile_base_key)
+    if (hkcu_key)
     {
         get_uint_entry( &entry_FONTSMOOTHING, 0, &smoothing, 0 );
         get_dword_entry( &entry_FONTSMOOTHINGTYPE, 0, type, 0 );
