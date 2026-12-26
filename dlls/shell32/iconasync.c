@@ -126,7 +126,9 @@ struct icon_view_entry
     LPITEMIDLIST pidl_copy;
     UINT64 item_id;
     int icon_index;
+    int general_index;       /* when the answer is that the item has no picture of its own */
     BOOL pending;
+    BOOL ask_again;          /* the item has changed: icon_index stays until the new answer is there */
 };
 
 struct icon_async_view
@@ -649,11 +651,7 @@ static DWORD WINAPI icon_async_worker(void *arg)
         serve_queue_locked();
         LeaveCriticalSection(&pool_cs);
 
-        if (res)
-        {
-            if (res->ok) queue_result_to_client(job->client, res);
-            else free_result(res);
-        }
+        if (res) queue_result_to_client(job->client, res);
         free_job(job);
 
     drain_msgs:
@@ -700,12 +698,13 @@ static void serve_queue_locked(void)
     WakeConditionVariable(&pool_cv);
 }
 
-static void cancel_view_jobs_locked(UINT64 view_id)
+/* the waiting jobs of one item, or of the whole view (0) */
+static void cancel_view_jobs_locked(UINT64 view_id, UINT64 item_id)
 {
     struct icon_async_job *job, *next;
     LIST_FOR_EACH_ENTRY_SAFE(job, next, &job_queue, struct icon_async_job, entry)
     {
-        if (job->client->view_id == view_id)
+        if (job->client->view_id == view_id && (!item_id || job->item_id == item_id))
         {
             list_remove(&job->entry);
             free_job(job);
@@ -816,7 +815,7 @@ static struct icon_view_entry *add_entry(struct icon_async_view *view, LPCITEMID
     e->pidl_ptr = pidl;
     e->pidl_copy = ILClone(pidl);
     e->item_id = ++view->next_item_id;
-    e->icon_index = icon_index;
+    e->icon_index = e->general_index = icon_index;
     e->pending = pending;
 
     bi = hash_u64(e->item_id);
@@ -857,7 +856,7 @@ void icon_async_destroy_view(struct icon_async_view *view)
     EnterCriticalSection(&pool_cs);
     view->client->active = FALSE;
     view->client->msg_pending = FALSE;
-    cancel_view_jobs_locked(view->client->view_id);
+    cancel_view_jobs_locked(view->client->view_id, 0);
     drain_result_list(&view->client->results);
     LeaveCriticalSection(&pool_cs);
 
@@ -873,7 +872,7 @@ void icon_async_reset_view(struct icon_async_view *view, LPCITEMIDLIST folder_pi
     EnterCriticalSection(&pool_cs);
     view->client->gen++;
     view->client->msg_pending = FALSE;
-    cancel_view_jobs_locked(view->client->view_id);
+    cancel_view_jobs_locked(view->client->view_id, 0);
     drain_result_list(&view->client->results);
     LeaveCriticalSection(&pool_cs);
 
@@ -888,23 +887,27 @@ void icon_async_clear_cache(struct icon_async_view *view)
     EnterCriticalSection(&pool_cs);
     view->client->gen++;
     view->client->msg_pending = FALSE;
-    cancel_view_jobs_locked(view->client->view_id);
+    cancel_view_jobs_locked(view->client->view_id, 0);
     drain_result_list(&view->client->results);
     LeaveCriticalSection(&pool_cs);
 
     clear_view_entries(view);
 }
 
-void icon_async_remove_item(struct icon_async_view *view, LPCITEMIDLIST pidl)
+/* The item whose data was old_pidl has new_pidl now, or is gone (NULL).  With the same contents only the key
+ * changes, and an answer that is under way still counts.  With other contents the picture stays until the new
+ * one is there: the next icon_async_get_icon() asks for it. */
+void icon_async_replace_item(struct icon_async_view *view, LPCITEMIDLIST old_pidl, LPCITEMIDLIST new_pidl,
+                             BOOL same_contents)
 {
     struct icon_view_entry **pp, *e = NULL;
     unsigned int bp, bi;
 
-    if (!view || !pidl) return;
-    bp = hash_ptr(pidl);
+    if (!view || !old_pidl) return;
+    bp = hash_ptr(old_pidl);
     for (pp = &view->by_pidl[bp]; *pp; pp = &(*pp)->next_pidl)
     {
-        if ((*pp)->pidl_ptr == pidl)
+        if ((*pp)->pidl_ptr == old_pidl)
         {
             e = *pp;
             *pp = e->next_pidl;
@@ -912,6 +915,24 @@ void icon_async_remove_item(struct icon_async_view *view, LPCITEMIDLIST pidl)
         }
     }
     if (!e) return;
+
+    if (new_pidl)
+    {
+        if (!same_contents)
+        {
+            ILFree(e->pidl_copy);
+            e->pidl_copy = ILClone(new_pidl);
+            e->ask_again = TRUE;
+            EnterCriticalSection(&pool_cs);
+            cancel_view_jobs_locked(view->client->view_id, e->item_id);
+            LeaveCriticalSection(&pool_cs);
+        }
+        bp = hash_ptr(new_pidl);
+        e->pidl_ptr = new_pidl;
+        e->next_pidl = view->by_pidl[bp];
+        view->by_pidl[bp] = e;
+        return;
+    }
 
     bi = hash_u64(e->item_id);
     for (pp = &view->by_id[bi]; *pp; pp = &(*pp)->next_id)
@@ -967,6 +988,22 @@ static int fallback_index_for_pidl(IExtractIconW *ei, LPCITEMIDLIST pidl, UINT g
     return 0;
 }
 
+/* let a worker find the picture; returns what is shown until then: the general one, or the one the item had */
+static int ask_worker(struct icon_async_view *view, struct icon_view_entry *entry, LPCITEMIDLIST pidl, int general,
+                      UINT gil_flags, BOOL is_shortcut, const WCHAR *icon_file, INT icon_idx)
+{
+    if (!view) return general;
+    if (entry)
+    {
+        entry->general_index = general;
+        entry->pending = TRUE;
+        entry->ask_again = FALSE;
+    }
+    else if (!(entry = add_entry(view, pidl, general, TRUE))) return general;
+    enqueue_job(view, entry->item_id, pidl, gil_flags, is_shortcut, !!icon_file, icon_file, icon_idx);
+    return entry->icon_index;
+}
+
 int icon_async_get_icon(struct icon_async_view *view, IShellFolder *parent, LPCITEMIDLIST pidl)
 {
     struct icon_view_entry *entry;
@@ -979,8 +1016,8 @@ int icon_async_get_icon(struct icon_async_view *view, IShellFolder *parent, LPCI
     int idx;
 
     if (!pidl) return 0;
-    if (view && (entry = find_entry_by_pidl(view, pidl)))
-        return entry->icon_index;
+    entry = view ? find_entry_by_pidl(view, pidl) : NULL;
+    if (entry && !entry->ask_again) return entry->icon_index;
 
     is_shortcut = SHELL_IsShortcut(pidl);
     gil_flags = is_shortcut ? GIL_FORSHORTCUT : 0;
@@ -990,13 +1027,14 @@ int icon_async_get_icon(struct icon_async_view *view, IShellFolder *parent, LPCI
     {
         idx = is_shortcut ? get_stock_icon_index(IDI_SHELL_FILE, GIL_FORSHORTCUT)
             : _ILIsFolder(pidl) ? get_stock_icon_index(IDI_SHELL_FOLDER, 0) : 0;
-        if (view && (entry = add_entry(view, pidl, idx, TRUE)))
-            enqueue_job(view, entry->item_id, pidl, gil_flags, is_shortcut, FALSE, NULL, 0);
-        return idx;
+        return ask_worker(view, entry, pidl, idx, gil_flags, is_shortcut, NULL, 0);
     }
 
     if (!parent || FAILED(IShellFolder_GetUIObjectOf(parent, NULL, 1, &pidl, &IID_IExtractIconW, NULL, (void **)&ei)))
-        return fallback_index_for_pidl(NULL, pidl, gil_flags);
+    {
+        idx = fallback_index_for_pidl(NULL, pidl, gil_flags);
+        goto known;
+    }
 
     hr = IExtractIconW_GetIconLocation(ei, gil_flags | GIL_ASYNC, icon_file, ARRAY_SIZE(icon_file), &icon_idx, &ei_flags);
     if (hr == S_OK && icon_file[0])
@@ -1005,31 +1043,31 @@ int icon_async_get_icon(struct icon_async_view *view, IShellFolder *parent, LPCI
         if (!need_extract)
         {
             IExtractIconW_Release(ei);
-            return idx; /* Resolved immediately: no table entry and no job. */
+            goto known;
         }
 
         idx = fallback_index_for_pidl(ei, pidl, gil_flags);
         IExtractIconW_Release(ei);
-        if (view && (entry = add_entry(view, pidl, idx, TRUE)))
         {
             WCHAR expanded[MAX_PATH];
             expand_path(icon_file, expanded, ARRAY_SIZE(expanded));
-            enqueue_job(view, entry->item_id, pidl, gil_flags, FALSE, TRUE, expanded, icon_idx);
+            return ask_worker(view, entry, pidl, idx, gil_flags, FALSE, expanded, icon_idx);
         }
-        return idx;
     }
 
     if (hr == E_PENDING)
     {
         idx = fallback_index_for_pidl(ei, pidl, gil_flags);
         IExtractIconW_Release(ei);
-        if (view && (entry = add_entry(view, pidl, idx, TRUE)))
-            enqueue_job(view, entry->item_id, pidl, gil_flags, is_shortcut, FALSE, NULL, 0);
-        return idx;
+        return ask_worker(view, entry, pidl, idx, gil_flags, is_shortcut, NULL, 0);
     }
 
     idx = fallback_index_for_pidl(ei, pidl, gil_flags);
     IExtractIconW_Release(ei);
+
+known:
+    /* Resolved immediately: no job, and no table entry (any more). */
+    if (entry) icon_async_replace_item(view, pidl, NULL, FALSE);
     return idx;
 }
 
@@ -1066,7 +1104,11 @@ void icon_async_handle_ready(struct icon_async_view *view, HWND list_hwnd,
             continue;
         }
 
-        if (res->hicons[0])
+        if (!res->ok)
+        {
+            new_idx = entry->general_index;   /* not the picture of what the item was before */
+        }
+        else if (res->hicons[0])
         {
             new_idx = SIC_CommitIcons(res->icon_file, res->icon_idx, res->made_flags, res->hicons);
             memset(res->hicons, 0, sizeof(res->hicons));

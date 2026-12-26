@@ -62,7 +62,8 @@ struct icon_async_view *icon_async_create_view(HWND hwnd, UINT msg);
 void icon_async_destroy_view(struct icon_async_view *view);
 void icon_async_reset_view(struct icon_async_view *view, LPCITEMIDLIST folder_pidl);
 void icon_async_clear_cache(struct icon_async_view *view);
-void icon_async_remove_item(struct icon_async_view *view, LPCITEMIDLIST pidl);
+void icon_async_replace_item(struct icon_async_view *view, LPCITEMIDLIST old_pidl, LPCITEMIDLIST new_pidl,
+                             BOOL same_contents);
 int icon_async_get_icon(struct icon_async_view *view, IShellFolder *parent, LPCITEMIDLIST pidl);
 void icon_async_handle_ready(struct icon_async_view *view, HWND list_hwnd,
                              icon_async_redraw_fn on_redraw, void *redraw_ctx);
