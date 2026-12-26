@@ -30,8 +30,15 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(display);
 
-/* The display of a view: the values are read from the view's window when they are asked for. Handlers are accepted and
- * never raised (nothing follows a change of the display yet). */
+struct display_handler
+{
+    struct list entry;
+    EventRegistrationToken token;
+    ITypedEventHandler_DisplayInformation_IInspectable *handler;
+};
+
+/* The display of a view: values are read from the view's window, which is subclassed to raise events on the view's
+ * own thread when DPI, monitor, or orientation changes. */
 struct display_info
 {
     IDisplayInformation IDisplayInformation_iface;
@@ -42,7 +49,19 @@ struct display_info
     DWORD thread_id;
     HWND hwnd;
     struct list entry;
+    CRITICAL_SECTION cs;
+    struct list orientation_handlers;
+    struct list dpi_handlers;
+    struct list stereo_handlers;
+    struct list color_profile_handlers;
+    WNDPROC orig_proc;
+    BOOL subclassed;
+    UINT last_dpi;
+    DisplayOrientations last_orientation;
+    HMONITOR last_monitor;
 };
+
+static const WCHAR display_info_prop[] = L"WineDisplayInformation";
 
 static CRITICAL_SECTION display_infos_cs;
 static CRITICAL_SECTION_DEBUG display_infos_cs_debug =
@@ -240,23 +259,172 @@ static HRESULT WINAPI display_info_GetColorProfileAsync( IDisplayInformation *if
     return E_NOTIMPL;
 }
 
-#define DISPLAY_INFO_EVENT( name )                                                                 \
+static void display_info_raise( struct display_info *impl, struct list *handlers )
+{
+    ITypedEventHandler_DisplayInformation_IInspectable **copy = NULL;
+    struct display_handler *item;
+    unsigned int count = 0, i = 0;
+
+    EnterCriticalSection( &impl->cs );
+    LIST_FOR_EACH_ENTRY( item, handlers, struct display_handler, entry )
+        count++;
+    if (count && (copy = malloc( count * sizeof(*copy) )))
+    {
+        LIST_FOR_EACH_ENTRY( item, handlers, struct display_handler, entry )
+        {
+            ITypedEventHandler_DisplayInformation_IInspectable_AddRef( item->handler );
+            copy[i++] = item->handler;
+        }
+    }
+    LeaveCriticalSection( &impl->cs );
+
+    for (i = 0; copy && i < count; i++)
+    {
+        ITypedEventHandler_DisplayInformation_IInspectable_Invoke( copy[i], &impl->IDisplayInformation_iface, NULL );
+        ITypedEventHandler_DisplayInformation_IInspectable_Release( copy[i] );
+    }
+    free( copy );
+}
+
+static void display_info_check_changes( struct display_info *impl, UINT hint_dpi )
+{
+    DisplayOrientations native, orient;
+    HMONITOR monitor = MonitorFromWindow( impl->hwnd, MONITOR_DEFAULTTOPRIMARY );
+    UINT dpi = hint_dpi ? hint_dpi : get_view_dpi( impl );
+    BOOL dpi_changed = FALSE, orient_changed = FALSE;
+
+    get_orientations( impl, &native, &orient );
+
+    EnterCriticalSection( &impl->cs );
+    if (dpi && dpi != impl->last_dpi)
+    {
+        impl->last_dpi = dpi;
+        dpi_changed = TRUE;
+    }
+    if (orient != impl->last_orientation)
+    {
+        impl->last_orientation = orient;
+        orient_changed = TRUE;
+    }
+    impl->last_monitor = monitor;
+    LeaveCriticalSection( &impl->cs );
+
+    if (dpi_changed) display_info_raise( impl, &impl->dpi_handlers );
+    if (orient_changed) display_info_raise( impl, &impl->orientation_handlers );
+}
+
+static LRESULT CALLBACK display_info_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
+{
+    struct display_info *impl = GetPropW( hwnd, display_info_prop );
+    WNDPROC orig = impl ? impl->orig_proc : DefWindowProcW;
+    LRESULT ret;
+
+    if (msg == WM_NCDESTROY && impl)
+    {
+        RemovePropW( hwnd, display_info_prop );
+        SetWindowLongPtrW( hwnd, GWLP_WNDPROC, (LONG_PTR)orig );
+        EnterCriticalSection( &impl->cs );
+        impl->subclassed = FALSE;
+        impl->orig_proc = NULL;
+        LeaveCriticalSection( &impl->cs );
+        return CallWindowProcW( orig, hwnd, msg, wparam, lparam );
+    }
+
+    ret = CallWindowProcW( orig, hwnd, msg, wparam, lparam );
+    if (impl)
+    {
+        if (msg == WM_DPICHANGED)
+            display_info_check_changes( impl, HIWORD( wparam ) );
+        else if (msg == WM_DISPLAYCHANGE || msg == WM_MOVE || msg == WM_WINDOWPOSCHANGED || msg == WM_SETTINGCHANGE)
+            display_info_check_changes( impl, 0 );
+    }
+    return ret;
+}
+
+static void display_info_ensure_subclass( struct display_info *impl )
+{
+    DisplayOrientations native, orient;
+    HMONITOR monitor;
+    UINT dpi;
+
+    EnterCriticalSection( &impl->cs );
+    if (impl->subclassed || !IsWindow( impl->hwnd ))
+    {
+        LeaveCriticalSection( &impl->cs );
+        return;
+    }
+    monitor = MonitorFromWindow( impl->hwnd, MONITOR_DEFAULTTOPRIMARY );
+    dpi = get_view_dpi( impl );
+    get_orientations( impl, &native, &orient );
+    impl->last_monitor = monitor;
+    impl->last_dpi = dpi;
+    impl->last_orientation = orient;
+    SetPropW( impl->hwnd, display_info_prop, impl );
+    impl->orig_proc = (WNDPROC)SetWindowLongPtrW( impl->hwnd, GWLP_WNDPROC, (LONG_PTR)display_info_wndproc );
+    impl->subclassed = TRUE;
+    LeaveCriticalSection( &impl->cs );
+}
+
+static HRESULT display_info_subscribe( struct display_info *impl, struct list *handlers,
+        ITypedEventHandler_DisplayInformation_IInspectable *handler, EventRegistrationToken *token )
+{
+    struct display_handler *entry;
+
+    if (!handler || !token) return E_POINTER;
+    if (!(entry = malloc( sizeof(*entry) ))) return E_OUTOFMEMORY;
+    display_info_add_handler( token );
+    entry->token = *token;
+    entry->handler = handler;
+    ITypedEventHandler_DisplayInformation_IInspectable_AddRef( handler );
+
+    display_info_ensure_subclass( impl );
+    EnterCriticalSection( &impl->cs );
+    list_add_tail( handlers, &entry->entry );
+    LeaveCriticalSection( &impl->cs );
+    return S_OK;
+}
+
+static HRESULT display_info_unsubscribe( struct display_info *impl, struct list *handlers,
+        EventRegistrationToken token )
+{
+    struct display_handler *entry, *next;
+    ITypedEventHandler_DisplayInformation_IInspectable *release = NULL;
+
+    EnterCriticalSection( &impl->cs );
+    LIST_FOR_EACH_ENTRY_SAFE( entry, next, handlers, struct display_handler, entry )
+    {
+        if (entry->token.value == token.value)
+        {
+            list_remove( &entry->entry );
+            release = entry->handler;
+            free( entry );
+            break;
+        }
+    }
+    LeaveCriticalSection( &impl->cs );
+    if (release) ITypedEventHandler_DisplayInformation_IInspectable_Release( release );
+    return S_OK;
+}
+
+#define DISPLAY_INFO_EVENT( name, field )                                                          \
     static HRESULT WINAPI display_info_add_##name( IDisplayInformation *iface,                     \
             ITypedEventHandler_DisplayInformation_IInspectable *handler, EventRegistrationToken *token ) \
     {                                                                                              \
-        TRACE( "iface %p, handler %p, token %p: never raised.\n", iface, handler, token );         \
-        return display_info_add_handler( token );                                                  \
+        struct display_info *impl = impl_from_IDisplayInformation( iface );                        \
+        TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );                       \
+        return display_info_subscribe( impl, &impl->field, handler, token );                       \
     }                                                                                              \
     static HRESULT WINAPI display_info_remove_##name( IDisplayInformation *iface, EventRegistrationToken token ) \
     {                                                                                              \
+        struct display_info *impl = impl_from_IDisplayInformation( iface );                        \
         TRACE( "iface %p, token %I64x.\n", iface, token.value );                                   \
-        return S_OK;                                                                               \
+        return display_info_unsubscribe( impl, &impl->field, token );                              \
     }
 
-DISPLAY_INFO_EVENT( OrientationChanged )
-DISPLAY_INFO_EVENT( DpiChanged )
-DISPLAY_INFO_EVENT( StereoEnabledChanged )
-DISPLAY_INFO_EVENT( ColorProfileChanged )
+DISPLAY_INFO_EVENT( OrientationChanged, orientation_handlers )
+DISPLAY_INFO_EVENT( DpiChanged, dpi_handlers )
+DISPLAY_INFO_EVENT( StereoEnabledChanged, stereo_handlers )
+DISPLAY_INFO_EVENT( ColorProfileChanged, color_profile_handlers )
 
 static const struct IDisplayInformationVtbl display_info_vtbl =
 {
@@ -409,6 +577,11 @@ HRESULT display_info_for_current_view( IDisplayInformation **out )
         found->ref = 1;
         found->thread_id = GetCurrentThreadId();
         found->hwnd = hwnd;
+        InitializeCriticalSection( &found->cs );
+        list_init( &found->orientation_handlers );
+        list_init( &found->dpi_handlers );
+        list_init( &found->stereo_handlers );
+        list_init( &found->color_profile_handlers );
         list_add_tail( &display_infos, &found->entry );
     }
     LeaveCriticalSection( &display_infos_cs );
