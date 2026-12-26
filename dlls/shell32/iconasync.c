@@ -465,13 +465,9 @@ static void queue_result_to_client(struct icon_async_client *client, struct icon
     {
         list_add_tail(&client->results, &res->entry);
         keep = TRUE;
-        if (!client->msg_pending)
-        {
-            if (PostMessageW(client->hwnd, client->msg, 0, 0))
-                client->msg_pending = TRUE;
-            else
-                drain_result_list(&client->results);
-        }
+        /* if the window's message queue is full, they wait in the list for the message of the next one */
+        if (!client->msg_pending && PostMessageW(client->hwnd, client->msg, 0, 0))
+            client->msg_pending = TRUE;
     }
     LeaveCriticalSection(&pool_cs);
 
