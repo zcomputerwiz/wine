@@ -1159,7 +1159,9 @@ BOOL WINAPI SetFileSecurityW( LPCWSTR name, SECURITY_INFORMATION info, PSECURITY
 
     TRACE( "(%s, 0x%lx, %p)\n", debugstr_w(name), info, descr );
 
-    if (info & (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION)) access |= WRITE_OWNER;
+    /* WineExplorer B401: the label is set with WRITE_OWNER, as SetSecurityInfo does */
+    if (info & (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION))
+        access |= WRITE_OWNER;
     if (info & SACL_SECURITY_INFORMATION) access |= ACCESS_SYSTEM_SECURITY;
     if (info & DACL_SECURITY_INFORMATION) access |= WRITE_DAC;
 

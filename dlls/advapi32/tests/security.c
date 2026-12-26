@@ -4672,6 +4672,21 @@ static void test_named_security_info_label(void)
         ok(needed >= sizeof(SECURITY_DESCRIPTOR_RELATIVE), "needed %lu\n", needed);
     }
 
+    /* and SetFileSecurityW opens it with WRITE_OWNER to set the label (B401) */
+    {
+        SECURITY_DESCRIPTOR label_sd;
+        DWORD needed = 0;
+
+        InitializeSecurityDescriptor(&label_sd, SECURITY_DESCRIPTOR_REVISION);
+        SetSecurityDescriptorSacl(&label_sd, TRUE, sacl, FALSE);
+        SetLastError(0xdeadbeef);
+        bret = SetFileSecurityW(file, LABEL_SECURITY_INFORMATION, &label_sd);
+        ok(bret, "SetFileSecurityW failed with error %lu\n", GetLastError());
+        bret = GetFileSecurityW(file, LABEL_SECURITY_INFORMATION, NULL, 0, &needed);
+        ok(!bret && GetLastError() == ERROR_INSUFFICIENT_BUFFER,
+           "GetFileSecurityW returned %d, error %lu\n", bret, GetLastError());
+    }
+
     /* Setting a label requires WRITE_OWNER access to the object. */
     handle = CreateFileW(dir, WRITE_DAC | READ_CONTROL | SYNCHRONIZE,
                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
