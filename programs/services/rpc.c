@@ -96,15 +96,14 @@ void revert_client(void)
  * that cannot be checked is not. */
 static BOOL caller_is_administrator(void)
 {
-    BYTE system[SECURITY_MAX_SID_SIZE];
-    DWORD system_size = sizeof(system);
+    BYTE user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
     BOOL have_token, ret = FALSE;
+    DWORD size;
     HANDLE token;
 
     if (!access_checks_enforced()) return TRUE;
-    if (!CreateWellKnownSid(WinLocalSystemSid, NULL, system, &system_size)) return FALSE;
     if (RpcImpersonateClient(NULL) != RPC_S_OK) return FALSE;
-    have_token = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY | TOKEN_DUPLICATE, TRUE, &token);
+    have_token = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token);
     revert_client();
     if (!have_token) return FALSE;
     switch (wex_caller_class_of_token(token))
@@ -113,7 +112,9 @@ static BOOL caller_is_administrator(void)
         ret = TRUE;
         break;
     case WEX_CALLER_SYSTEM_LOCAL:
-        if (!CheckTokenMembership(token, system, &ret)) ret = FALSE;
+        /* (not CheckTokenMembership: it looks at the groups only, SYSTEM is the user) */
+        ret = GetTokenInformation(token, TokenUser, user, sizeof(user), &size) &&
+              IsWellKnownSid(((TOKEN_USER *)user)->User.Sid, WinLocalSystemSid);
         break;
     }
     CloseHandle(token);
