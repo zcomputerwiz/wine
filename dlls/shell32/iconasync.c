@@ -1048,20 +1048,27 @@ int icon_async_get_icon(struct icon_async_view *view, IShellFolder *parent, LPCI
     hr = IExtractIconW_GetIconLocation(ei, gil_flags | GIL_ASYNC, icon_file, ARRAY_SIZE(icon_file), &icon_idx, &ei_flags);
     if (hr == S_OK && icon_file[0])
     {
-        idx = resolve_location_fast(icon_file, icon_idx, gil_flags, &need_extract);
+        WCHAR expanded[MAX_PATH];
+
+        expand_path(icon_file, expanded, ARRAY_SIZE(expanded));
+        idx = resolve_location_fast(expanded, icon_idx, gil_flags, &need_extract);
         if (!need_extract)
         {
             IExtractIconW_Release(ei);
-            goto known;
+            if (!view || is_local_system_module(expanded)) goto known;
+            /* from the cache, as the program's own: an entry, so that it stays when the item is renamed */
+            if (!entry) add_entry(view, pidl, idx, FALSE);
+            else
+            {
+                entry->icon_index = idx;
+                entry->pending = entry->ask_again = FALSE;
+            }
+            return idx;
         }
 
         idx = fallback_index_for_pidl(ei, pidl, gil_flags);
         IExtractIconW_Release(ei);
-        {
-            WCHAR expanded[MAX_PATH];
-            expand_path(icon_file, expanded, ARRAY_SIZE(expanded));
-            return ask_worker(view, entry, pidl, idx, gil_flags, FALSE, expanded, icon_idx);
-        }
+        return ask_worker(view, entry, pidl, idx, gil_flags, FALSE, expanded, icon_idx);
     }
 
     if (hr == E_PENDING)
