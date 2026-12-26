@@ -7281,6 +7281,61 @@ struct get_protect_key_result_reply
 };
 
 
+
+struct set_thread_execution_state_request
+{
+    struct request_header __header;
+    unsigned int   state;
+};
+struct set_thread_execution_state_reply
+{
+    struct reply_header __header;
+    unsigned int   old_state;
+    char __pad_12[4];
+};
+
+
+struct get_session_execution_state_request
+{
+    struct request_header __header;
+    char __pad_12[4];
+};
+struct get_session_execution_state_reply
+{
+    struct reply_header __header;
+    unsigned int   state;
+    unsigned int   display_seq;
+    unsigned int   system_seq;
+    char __pad_20[4];
+};
+
+
+struct create_power_request_request
+{
+    struct request_header __header;
+    char __pad_12[4];
+};
+struct create_power_request_reply
+{
+    struct reply_header __header;
+    obj_handle_t   handle;
+    char __pad_12[4];
+};
+
+
+struct set_power_request_request
+{
+    struct request_header __header;
+    obj_handle_t   handle;
+    unsigned int   type;
+    int            set;
+};
+struct set_power_request_reply
+{
+    struct reply_header __header;
+};
+
+
 enum request
 {
     REQ_new_process,
@@ -7646,6 +7701,10 @@ enum request
     REQ_set_owned_file_info,
     REQ_get_protect_key,
     REQ_get_protect_key_result,
+    REQ_set_thread_execution_state,
+    REQ_get_session_execution_state,
+    REQ_create_power_request,
+    REQ_set_power_request,
     REQ_NB_REQUESTS
 };
 
@@ -8016,6 +8075,10 @@ union generic_request
     struct set_owned_file_info_request set_owned_file_info_request;
     struct get_protect_key_request get_protect_key_request;
     struct get_protect_key_result_request get_protect_key_result_request;
+    struct set_thread_execution_state_request set_thread_execution_state_request;
+    struct get_session_execution_state_request get_session_execution_state_request;
+    struct create_power_request_request create_power_request_request;
+    struct set_power_request_request set_power_request_request;
 };
 union generic_reply
 {
@@ -8384,8 +8447,12 @@ union generic_reply
     struct set_owned_file_info_reply set_owned_file_info_reply;
     struct get_protect_key_reply get_protect_key_reply;
     struct get_protect_key_result_reply get_protect_key_result_reply;
+    struct set_thread_execution_state_reply set_thread_execution_state_reply;
+    struct get_session_execution_state_reply get_session_execution_state_reply;
+    struct create_power_request_reply create_power_request_reply;
+    struct set_power_request_reply set_power_request_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1024
+#define SERVER_PROTOCOL_VERSION 1025
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

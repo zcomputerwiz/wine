@@ -131,11 +131,25 @@ BOOL WINAPI SetSystemPowerState(BOOL suspend_or_hibernate,
  */
 EXECUTION_STATE WINAPI SetThreadExecutionState(EXECUTION_STATE flags)
 {
-    EXECUTION_STATE old;
+    EXECUTION_STATE old = 0;
 
-    NtSetThreadExecutionState(flags, &old);
-
+    if (NtSetThreadExecutionState(flags, &old)) return 0;
     return old;
+}
+
+static NTSTATUS (WINAPI *pNtWexCreatePowerRequest)(HANDLE *);
+static NTSTATUS (WINAPI *pNtWexSetPowerRequest)(HANDLE, ULONG, BOOL);
+static INIT_ONCE wex_power_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK init_wex_power_funcs(INIT_ONCE *once, void *param, void **ctx)
+{
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (ntdll)
+    {
+        pNtWexCreatePowerRequest = (void *)GetProcAddress(ntdll, "NtWexCreatePowerRequest");
+        pNtWexSetPowerRequest = (void *)GetProcAddress(ntdll, "NtWexSetPowerRequest");
+    }
+    return TRUE;
 }
 
 /***********************************************************************
@@ -143,9 +157,26 @@ EXECUTION_STATE WINAPI SetThreadExecutionState(EXECUTION_STATE flags)
  */
 HANDLE WINAPI PowerCreateRequest(REASON_CONTEXT *context)
 {
-    FIXME("(%p): stub\n", context);
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    NTSTATUS status;
 
-    return CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (context && context->Version != POWER_REQUEST_CONTEXT_VERSION)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return INVALID_HANDLE_VALUE;
+    }
+    InitOnceExecuteOnce(&wex_power_once, init_wex_power_funcs, NULL, NULL);
+    if (!pNtWexCreatePowerRequest)
+    {
+        SetLastError(ERROR_NOT_SUPPORTED);
+        return INVALID_HANDLE_VALUE;
+    }
+    if ((status = pNtWexCreatePowerRequest(&handle)))
+    {
+        SetLastError(RtlNtStatusToDosError(status));
+        return INVALID_HANDLE_VALUE;
+    }
+    return handle;
 }
 
 /***********************************************************************
@@ -153,8 +184,19 @@ HANDLE WINAPI PowerCreateRequest(REASON_CONTEXT *context)
  */
 BOOL WINAPI PowerSetRequest(HANDLE request, POWER_REQUEST_TYPE type)
 {
-    FIXME("(%p, %u): stub\n", request, type);
+    NTSTATUS status;
 
+    InitOnceExecuteOnce(&wex_power_once, init_wex_power_funcs, NULL, NULL);
+    if (!pNtWexSetPowerRequest)
+    {
+        SetLastError(ERROR_NOT_SUPPORTED);
+        return FALSE;
+    }
+    if ((status = pNtWexSetPowerRequest(request, type, TRUE)))
+    {
+        SetLastError(RtlNtStatusToDosError(status));
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -163,7 +205,18 @@ BOOL WINAPI PowerSetRequest(HANDLE request, POWER_REQUEST_TYPE type)
  */
 BOOL WINAPI PowerClearRequest(HANDLE request, POWER_REQUEST_TYPE type)
 {
-    FIXME("(%p, %u): stub\n", request, type);
+    NTSTATUS status;
 
+    InitOnceExecuteOnce(&wex_power_once, init_wex_power_funcs, NULL, NULL);
+    if (!pNtWexSetPowerRequest)
+    {
+        SetLastError(ERROR_NOT_SUPPORTED);
+        return FALSE;
+    }
+    if ((status = pNtWexSetPowerRequest(request, type, FALSE)))
+    {
+        SetLastError(RtlNtStatusToDosError(status));
+        return FALSE;
+    }
     return TRUE;
 }

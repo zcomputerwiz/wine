@@ -377,6 +377,7 @@ static inline void init_thread_structure( struct thread *thread )
     thread->base_priority   = 0;
     thread->page_priority   = 5;
     thread->io_priority     = 2;  /* IoPriorityNormal */
+    thread->exec_state      = ES_CONTINUOUS;
     thread->disable_boost   = 0;
     thread->suspend         = 0;
     thread->dbg_hidden      = 0;
@@ -1762,6 +1763,7 @@ void kill_thread( struct thread *thread, int violent_death )
 {
     if (thread->state == TERMINATED) return;  /* already killed */
     thread->state = TERMINATED;
+    thread->exec_state = ES_CONTINUOUS;
     thread->exit_time = current_time;
     if (current == thread) current = NULL;
     if (debug_level)
@@ -2717,4 +2719,156 @@ DECL_HANDLER(get_inproc_alert_fd)
         reply->handle = get_thread_id( current ) | 1; /* arbitrary token */
         send_client_fd( current->process, fd, reply->handle );
     }
+}
+
+
+/* WineExplorer: thread execution state and handle-scoped power requests */
+
+#define ES_HELD_MASK  (ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED | ES_AWAYMODE_REQUIRED)
+#define ES_VALID_MASK (ES_HELD_MASK | ES_CONTINUOUS)
+#define WEX_POWER_REQUEST_COUNT 4
+
+struct session_exec_seq
+{
+    struct list  entry;
+    unsigned int session_id;
+    unsigned int display_seq;
+    unsigned int system_seq;
+};
+
+static struct list session_exec_seqs = LIST_INIT( session_exec_seqs );
+
+static struct session_exec_seq *get_session_exec_seq( unsigned int session_id, int create )
+{
+    struct session_exec_seq *seq;
+
+    LIST_FOR_EACH_ENTRY( seq, &session_exec_seqs, struct session_exec_seq, entry )
+        if (seq->session_id == session_id) return seq;
+    if (!create) return NULL;
+    if (!(seq = mem_alloc( sizeof(*seq) ))) return NULL;
+    seq->session_id = session_id;
+    seq->display_seq = 0;
+    seq->system_seq = 0;
+    list_add_tail( &session_exec_seqs, &seq->entry );
+    return seq;
+}
+
+struct power_request
+{
+    struct object obj;
+    struct list   entry;
+    unsigned int  session_id;
+    unsigned int  counts[WEX_POWER_REQUEST_COUNT];
+};
+
+static struct list power_request_list = LIST_INIT( power_request_list );
+
+static void power_request_dump( struct object *obj, int verbose )
+{
+    struct power_request *pr = (struct power_request *)obj;
+    fprintf( stderr, "PowerRequest session=%u counts=[%u,%u,%u,%u]\n",
+             pr->session_id, pr->counts[0], pr->counts[1], pr->counts[2], pr->counts[3] );
+}
+
+static void power_request_destroy( struct object *obj )
+{
+    struct power_request *pr = (struct power_request *)obj;
+    list_remove( &pr->entry );
+}
+
+static const struct object_ops power_request_ops =
+{
+    .size    = sizeof(struct power_request),
+    .type    = &no_type,
+    .dump    = power_request_dump,
+    .destroy = power_request_destroy,
+};
+
+DECL_HANDLER(set_thread_execution_state)
+{
+    unsigned int new_state = req->state;
+
+    if (!new_state || (new_state & ~ES_VALID_MASK) ||
+        ((new_state & ES_AWAYMODE_REQUIRED) && !(new_state & ES_CONTINUOUS)))
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return;
+    }
+    reply->old_state = current->exec_state;
+    if (new_state & ES_CONTINUOUS)
+    {
+        current->exec_state = new_state;
+    }
+    else
+    {
+        struct session_exec_seq *seq = get_session_exec_seq( current->process->session_id, 1 );
+        if (seq)
+        {
+            if (new_state & ES_DISPLAY_REQUIRED) seq->display_seq++;
+            if (new_state & ES_SYSTEM_REQUIRED) seq->system_seq++;
+        }
+    }
+}
+
+DECL_HANDLER(get_session_execution_state)
+{
+    unsigned int session_id = current->process->session_id;
+    unsigned int state = 0;
+    struct session_exec_seq *seq;
+    struct power_request *pr;
+    struct thread *thread;
+
+    LIST_FOR_EACH_ENTRY( thread, &thread_list, struct thread, entry )
+    {
+        if (thread->state == RUNNING && thread->process && thread->process->session_id == session_id)
+            state |= thread->exec_state & ES_HELD_MASK;
+    }
+    LIST_FOR_EACH_ENTRY( pr, &power_request_list, struct power_request, entry )
+    {
+        if (pr->session_id != session_id) continue;
+        if (pr->counts[0]) state |= ES_DISPLAY_REQUIRED;
+        if (pr->counts[1]) state |= ES_SYSTEM_REQUIRED;
+        if (pr->counts[2]) state |= ES_AWAYMODE_REQUIRED;
+        if (pr->counts[3]) state |= ES_SYSTEM_REQUIRED;
+    }
+    seq = get_session_exec_seq( session_id, 0 );
+    reply->state = state;
+    reply->display_seq = seq ? seq->display_seq : 0;
+    reply->system_seq = seq ? seq->system_seq : 0;
+}
+
+DECL_HANDLER(create_power_request)
+{
+    struct power_request *pr;
+
+    if (!(pr = alloc_object( &power_request_ops ))) return;
+    pr->session_id = current->process->session_id;
+    memset( pr->counts, 0, sizeof(pr->counts) );
+    list_add_tail( &power_request_list, &pr->entry );
+    reply->handle = alloc_handle( current->process, pr, SYNCHRONIZE, 0 );
+    release_object( pr );
+}
+
+DECL_HANDLER(set_power_request)
+{
+    struct power_request *pr;
+
+    if (req->type >= WEX_POWER_REQUEST_COUNT)
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return;
+    }
+    if (!(pr = (struct power_request *)get_handle_obj( current->process, req->handle, 0, &power_request_ops )))
+        return;
+    if (req->set)
+    {
+        if (pr->counts[req->type] == ~0u) set_error( STATUS_INTEGER_OVERFLOW );
+        else pr->counts[req->type]++;
+    }
+    else
+    {
+        if (!pr->counts[req->type]) set_error( STATUS_INVALID_PARAMETER );
+        else pr->counts[req->type]--;
+    }
+    release_object( pr );
 }

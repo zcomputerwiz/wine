@@ -2251,3 +2251,53 @@ static NTSTATUS get_protect_key_once( ULONG scope, ULONG flags, const UCHAR *in,
     RtlSecureZeroMemory( &key, sizeof(key) );
     return status;
 }
+
+
+/* WineExplorer: session execution state and handle-scoped power requests */
+NTSTATUS WINAPI NtQueryWexExecutionState( ULONG *state, ULONG *display_seq, ULONG *system_seq )
+{
+    NTSTATUS status;
+
+    if (!state) return STATUS_INVALID_PARAMETER;
+    SERVER_START_REQ( get_session_execution_state )
+    {
+        if (!(status = wine_server_call( req )))
+        {
+            *state = reply->state;
+            if (display_seq) *display_seq = reply->display_seq;
+            if (system_seq) *system_seq = reply->system_seq;
+        }
+    }
+    SERVER_END_REQ;
+    return status;
+}
+
+NTSTATUS WINAPI NtWexCreatePowerRequest( HANDLE *handle )
+{
+    NTSTATUS status;
+
+    if (!handle) return STATUS_INVALID_PARAMETER;
+    *handle = NULL;
+    SERVER_START_REQ( create_power_request )
+    {
+        if (!(status = wine_server_call( req )))
+            *handle = wine_server_ptr_handle( reply->handle );
+    }
+    SERVER_END_REQ;
+    return status;
+}
+
+NTSTATUS WINAPI NtWexSetPowerRequest( HANDLE handle, ULONG type, BOOL set )
+{
+    NTSTATUS status;
+
+    SERVER_START_REQ( set_power_request )
+    {
+        req->handle = wine_server_obj_handle( handle );
+        req->type = type;
+        req->set = set != 0;
+        status = wine_server_call( req );
+    }
+    SERVER_END_REQ;
+    return status;
+}

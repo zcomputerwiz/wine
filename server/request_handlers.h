@@ -370,6 +370,10 @@ DECL_HANDLER(lookup_account_sid);
 DECL_HANDLER(set_owned_file_info);
 DECL_HANDLER(get_protect_key);
 DECL_HANDLER(get_protect_key_result);
+DECL_HANDLER(set_thread_execution_state);
+DECL_HANDLER(get_session_execution_state);
+DECL_HANDLER(create_power_request);
+DECL_HANDLER(set_power_request);
 
 typedef void (*req_handler)( const void *req, void *reply );
 static const req_handler req_handlers[REQ_NB_REQUESTS] =
@@ -737,6 +741,10 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_set_owned_file_info,
     (req_handler)req_get_protect_key,
     (req_handler)req_get_protect_key_result,
+    (req_handler)req_set_thread_execution_state,
+    (req_handler)req_get_session_execution_state,
+    (req_handler)req_create_power_request,
+    (req_handler)req_set_power_request,
 };
 
 C_ASSERT( sizeof(abstime_t) == 8 );
@@ -2830,3 +2838,19 @@ C_ASSERT( sizeof(struct get_protect_key_reply) == 16 );
 C_ASSERT( offsetof(struct get_protect_key_result_request, wait) == 12 );
 C_ASSERT( sizeof(struct get_protect_key_result_request) == 16 );
 C_ASSERT( sizeof(struct get_protect_key_result_reply) == 8 );
+C_ASSERT( offsetof(struct set_thread_execution_state_request, state) == 12 );
+C_ASSERT( sizeof(struct set_thread_execution_state_request) == 16 );
+C_ASSERT( offsetof(struct set_thread_execution_state_reply, old_state) == 8 );
+C_ASSERT( sizeof(struct set_thread_execution_state_reply) == 16 );
+C_ASSERT( sizeof(struct get_session_execution_state_request) == 16 );
+C_ASSERT( offsetof(struct get_session_execution_state_reply, state) == 8 );
+C_ASSERT( offsetof(struct get_session_execution_state_reply, display_seq) == 12 );
+C_ASSERT( offsetof(struct get_session_execution_state_reply, system_seq) == 16 );
+C_ASSERT( sizeof(struct get_session_execution_state_reply) == 24 );
+C_ASSERT( sizeof(struct create_power_request_request) == 16 );
+C_ASSERT( offsetof(struct create_power_request_reply, handle) == 8 );
+C_ASSERT( sizeof(struct create_power_request_reply) == 16 );
+C_ASSERT( offsetof(struct set_power_request_request, handle) == 12 );
+C_ASSERT( offsetof(struct set_power_request_request, type) == 16 );
+C_ASSERT( offsetof(struct set_power_request_request, set) == 20 );
+C_ASSERT( sizeof(struct set_power_request_request) == 24 );

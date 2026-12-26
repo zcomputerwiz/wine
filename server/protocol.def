@@ -5037,3 +5037,32 @@ struct wex_protect_key
 @REPLY
     VARARG(out,bytes);            /* struct wex_protect_key */
 @END
+
+
+/* WineExplorer: thread execution state and session power requests */
+@REQ(set_thread_execution_state)
+    unsigned int   state;
+@REPLY
+    unsigned int   old_state;
+@END
+
+
+@REQ(get_session_execution_state)
+@REPLY
+    unsigned int   state;
+    unsigned int   display_seq;
+    unsigned int   system_seq;
+@END
+
+
+@REQ(create_power_request)
+@REPLY
+    obj_handle_t   handle;
+@END
+
+
+@REQ(set_power_request)
+    obj_handle_t   handle;
+    unsigned int   type;
+    int            set;
+@END
