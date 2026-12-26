@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright 2026 WineExplorer contributors
+ *
+ * The results of wex_accounts_map.h, and under the same rule: never for a DLL of Wine.
  */
 #ifndef __WINE_WEX_ACCOUNTS_STATUS_H
 #define __WINE_WEX_ACCOUNTS_STATUS_H

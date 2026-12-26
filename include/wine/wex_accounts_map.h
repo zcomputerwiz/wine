@@ -3,6 +3,9 @@
  *
  * The reader of /etc/wineexplorer/accounts.map (docs/E1_S4_ACCOUNTS_MAP.md): the server and the provisioning tool
  * (server/accounts.c) and WineExplorer's PAM module compile this one, so that no program uses a map that another refuses.
+ * GPL, among the LGPL headers of this folder: only for programs under the GPL, never for a DLL of Wine.
+ *
+ * struct account_map takes 3.5 MB and parse_map() clears it whole: allocate it, and do not parse in a loop.
  */
 #ifndef __WINE_WEX_ACCOUNTS_MAP_H
 #define __WINE_WEX_ACCOUNTS_MAP_H
