@@ -3497,6 +3497,7 @@ static BOOL set_monitor_work_area( const RECT *rect, BOOL reposition )
     {
         /* the rectangle has to lie on one monitor */
         RECT rc = monitor_get_rect( monitor, dpi, MDT_DEFAULT );
+        if (!monitor->source) continue;  /* the virtual one is of this process only */
         if (!intersect_rect( &work, rect, &rc ) || !EqualRect( &work, rect )) continue;
         old = monitor->rc_work;
         monitor->rc_work = map_monitor_rect_virt_to_raw( monitor, work, dpi );
