@@ -1890,7 +1890,16 @@ static struct test_entry attributes_tests[] =
     { "<a attr1=\"x&#9;y&#10;z&#13;w&#xa;\"/>", L"attr1", L"x\ty\nz\rw\n", S_OK },
     { "<a attr1=\"&lt;&gt;&amp;&apos;&quot;\"/>", L"attr1", L"<>&\'\"", S_OK },
     { "<a attr1=\"&entname;\"/>", NULL, NULL, WC_E_UNDECLAREDENTITY },
+    { "<a attr1=\"p&#x1f600;q\"/>", L"attr1", L"p\xd83d\xde00q", S_OK },
+    { "<a attr1=\"p&#128512;q\"/>", L"attr1", L"p\xd83d\xde00q", S_OK },
+    { "<a attr1=\"p&#x10000;&#x0010FFFF;q\"/>", L"attr1", L"p\xd800\xdc00\xdbff\xdfffq", S_OK },
+    { "<a attr1=\"p&#x1ffff;q\"/>", L"attr1", L"p\xd83f\xdfffq", S_OK },
     { "<a attr1=\"val&#xfffe;\"/>", NULL, NULL, WC_E_XMLCHARACTER },
+    { "<a attr1=\"val&#x110000;\"/>", NULL, NULL, WC_E_XMLCHARACTER },
+    { "<a attr1=\"val&#x100000041;\"/>", NULL, NULL, WC_E_XMLCHARACTER },
+    { "<a attr1=\"val&#4294967361;\"/>", NULL, NULL, WC_E_XMLCHARACTER },
+    { "<a attr1=\"val&#xd800;\"/>", NULL, NULL, WC_E_XMLCHARACTER },
+    { "<a attr1=\"val&#xd83d;&#xde00;\"/>", NULL, NULL, WC_E_XMLCHARACTER },
     { "<a attr1=\"val &#a;\"/>", NULL, NULL, WC_E_DIGIT, WC_E_SEMICOLON },
     { "<a attr1=\"val &#12a;\"/>", NULL, NULL, WC_E_SEMICOLON },
     { "<a attr1=\"val &#x12g;\"/>", NULL, NULL, WC_E_SEMICOLON },
@@ -2179,6 +2188,25 @@ static void test_read_charref(void)
     hr = IXmlReader_GetValue(reader, &value, NULL);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     ok(!lstrcmpW(value, L"p\tq\nr\rs"), "Text value : %s\n", wine_dbgstr_w(value));
+
+    /* characters above U+FFFF are two code units */
+    set_input_string(reader, "<a>p&#x1f600;q&#65536;&#x41;</a>");
+
+    hr = IXmlReader_Read(reader, &type);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(type == XmlNodeType_Element, "Unexpected node type %d\n", type);
+
+    hr = IXmlReader_Read(reader, &type);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(type == XmlNodeType_Text, "Unexpected node type %d\n", type);
+
+    hr = IXmlReader_GetValue(reader, &value, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!lstrcmpW(value, L"p\xd83d\xde00q\xd800\xdc00" L"A"), "Text value : %s\n", wine_dbgstr_w(value));
+
+    hr = IXmlReader_Read(reader, &type);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(type == XmlNodeType_EndElement, "Unexpected node type %d\n", type);
 
     IXmlReader_Release(reader);
 }

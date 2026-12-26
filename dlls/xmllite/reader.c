@@ -2059,6 +2059,7 @@ static HRESULT reader_parse_reference(xmlreader *reader)
     WCHAR *start = reader_get_ptr(reader), *ptr;
     UINT cur = reader_get_cur(reader);
     WCHAR ch = 0;
+    UINT code = 0, count;
     int len;
 
     /* skip '&' */
@@ -2079,13 +2080,14 @@ static HRESULT reader_parse_reference(xmlreader *reader)
             while (*ptr != ';')
             {
                 if ((*ptr >= '0' && *ptr <= '9'))
-                    ch = ch*16 + *ptr - '0';
+                    code = code*16 + *ptr - '0';
                 else if ((*ptr >= 'a' && *ptr <= 'f'))
-                    ch = ch*16 + *ptr - 'a' + 10;
+                    code = code*16 + *ptr - 'a' + 10;
                 else if ((*ptr >= 'A' && *ptr <= 'F'))
-                    ch = ch*16 + *ptr - 'A' + 10;
+                    code = code*16 + *ptr - 'A' + 10;
                 else
-                    return ch ? WC_E_SEMICOLON : WC_E_HEXDIGIT;
+                    return code ? WC_E_SEMICOLON : WC_E_HEXDIGIT;
+                if (code > 0x10ffff) return WC_E_XMLCHARACTER;
                 reader_skipn(reader, 1);
                 ptr = reader_get_ptr(reader);
             }
@@ -2096,29 +2098,38 @@ static HRESULT reader_parse_reference(xmlreader *reader)
             {
                 if ((*ptr >= '0' && *ptr <= '9'))
                 {
-                    ch = ch*10 + *ptr - '0';
+                    code = code*10 + *ptr - '0';
+                    if (code > 0x10ffff) return WC_E_XMLCHARACTER;
                     reader_skipn(reader, 1);
                     ptr = reader_get_ptr(reader);
                 }
                 else
-                    return ch ? WC_E_SEMICOLON : WC_E_DIGIT;
+                    return code ? WC_E_SEMICOLON : WC_E_DIGIT;
             }
         }
 
-        if (!is_char(ch)) return WC_E_XMLCHARACTER;
+        /* half of a surrogate pair is no character, two of them neither */
+        if (code <= 0xffff && (!is_char(code) || (code >= 0xd800 && code <= 0xdfff))) return WC_E_XMLCHARACTER;
 
         /* a character reference is never normalized, in attribute values included: "&#9;" stays a tab */
 
         ptr = reader_get_ptr(reader);
         start = reader_get_ptr2(reader, cur);
         len = buffer->written - ((char *)ptr - buffer->data);
-        memmove(start + 1, ptr + 1, len);
+        /* the reference is longer than the one or two code units it stands for */
+        count = code > 0xffff ? 2 : 1;
+        memmove(start + count, ptr + 1, len);
 
-        buffer->written -= (reader_get_cur(reader) - cur) * sizeof(WCHAR);
+        buffer->written -= (reader_get_cur(reader) - cur + 1 - count) * sizeof(WCHAR);
         *(WCHAR*)(buffer->data + buffer->written) = 0;
-        buffer->cur = cur + 1;
+        buffer->cur = cur + count;
 
-        *start = ch;
+        if (count == 2)
+        {
+            start[0] = 0xd800 + ((code - 0x10000) >> 10);
+            start[1] = 0xdc00 + ((code - 0x10000) & 0x3ff);
+        }
+        else *start = code;
     }
     else
     {
