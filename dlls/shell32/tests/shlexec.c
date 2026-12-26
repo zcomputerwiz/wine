@@ -3036,6 +3036,47 @@ static void test_directory(void)
 
 /* Elevation integration tests require a disposable, explicitly owned prefix. */
 
+/* Packaged applications by name. Whether one that exists starts is not tested here. */
+static void test_apps_folder(void)
+{
+    static const struct
+    {
+        const WCHAR *file, *verb, *params;
+        ULONG mask;
+    }
+    tests[] =
+    {
+        {L"shell:AppsFolder\\WineTest.NoSuchApp_8wekyb3d8bbwe!App"},
+        {L"shell:AppsFolder\\WineTest.NoSuchApp_8wekyb3d8bbwe!App", L"open", NULL, SEE_MASK_NOCLOSEPROCESS},
+        {L"shell:appsfolder\\WineTest.NoSuchApp_8wekyb3d8bbwe!App", NULL, L"arguments"},
+        {L"shell:AppsFolder\\nothing"},
+    };
+    SHELLEXECUTEINFOW sei;
+    unsigned int i;
+    DWORD err;
+    BOOL ret;
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context("%s", wine_dbgstr_w(tests[i].file));
+        memset(&sei, 0, sizeof(sei));
+        sei.cbSize = sizeof(sei);
+        sei.fMask = SEE_MASK_FLAG_NO_UI | tests[i].mask;
+        sei.lpVerb = tests[i].verb;
+        sei.lpFile = tests[i].file;
+        sei.lpParameters = tests[i].params;
+        sei.nShow = SW_SHOWNORMAL;
+        SetLastError(0xdeadbeef);
+        ret = ShellExecuteExW(&sei);
+        err = GetLastError();
+        ok(!ret, "ShellExecuteEx succeeded.\n");
+        ok(err == ERROR_FILE_NOT_FOUND, "got error %lu.\n", err);
+        ok(sei.hInstApp == (HINSTANCE)SE_ERR_FNF, "got hInstApp %p.\n", sei.hInstApp);
+        ok(!sei.hProcess, "got process %p.\n", sei.hProcess);
+        winetest_pop_context();
+    }
+}
+
 START_TEST(shlexec)
 {
     if (strstr(GetCommandLineA(), "helper_yes.exe"))
@@ -3065,6 +3106,7 @@ START_TEST(shlexec)
     test_dde();
     test_dde_default_app();
     test_directory();
+    test_apps_folder();
 
     cleanup_test();
 }

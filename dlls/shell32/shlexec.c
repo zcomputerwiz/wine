@@ -1857,6 +1857,45 @@ static UINT_PTR SHELL_execute_url( LPCWSTR lpFile, LPCWSTR wcmd, LPSHELLEXECUTEI
     return retval;
 }
 
+/* The rest of shell:AppsFolder\ID, the name of a packaged application by its application user model id, or NULL.
+ * The folder has no listing here; only the names of applications are understood. */
+static const WCHAR *get_apps_folder_id( const WCHAR *file )
+{
+    static const WCHAR prefix[] = L"shell:AppsFolder\\";
+
+    return wcsnicmp( file, prefix, ARRAY_SIZE(prefix) - 1 ) ? NULL : file + ARRAY_SIZE(prefix) - 1;
+}
+
+static UINT_PTR execute_packaged_application( const WCHAR *id, const WCHAR *arguments )
+{
+    IApplicationActivationManager *manager;
+    HRESULT hr, init;
+    DWORD pid;
+
+    TRACE( "id %s, arguments %s.\n", debugstr_w(id), debugstr_w(arguments) );
+
+    init = CoInitializeEx( NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE );
+    hr = CoCreateInstance( &CLSID_ApplicationActivationManager, NULL, CLSCTX_INPROC_SERVER,
+                           &IID_IApplicationActivationManager, (void **)&manager );
+    if (SUCCEEDED(hr))
+    {
+        hr = IApplicationActivationManager_ActivateApplication( manager, id, *arguments ? arguments : NULL, AO_NONE, &pid );
+        IApplicationActivationManager_Release( manager );
+    }
+    if (SUCCEEDED(init)) CoUninitialize();
+    if (SUCCEEDED(hr)) return 33;
+
+    WARN( "Failed to start %s, hr %#lx.\n", debugstr_w(id), hr );
+    /* without UWP compatibility there are no packaged applications */
+    if (hr == E_APPLICATION_NOT_REGISTERED || hr == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED))
+    {
+        SetLastError( ERROR_FILE_NOT_FOUND );
+        return SE_ERR_FNF;
+    }
+    SetLastError( HRESULT_FACILITY(hr) == FACILITY_WIN32 ? HRESULT_CODE(hr) : hr );
+    return SE_ERR_ACCESSDENIED;
+}
+
 static void do_error_dialog( UINT_PTR retval, HWND hwnd )
 {
     WCHAR msg[2048];
@@ -1919,7 +1958,7 @@ static BOOL SHELL_execute( LPSHELLEXECUTEINFOW sei, SHELL_ExecuteW32 execfunc )
     SHELLEXECUTEINFOW sei_tmp;	/* modifiable copy of SHELLEXECUTEINFO struct */
     WCHAR *env;
     WCHAR wszKeyname[256];
-    LPCWSTR lpFile;
+    LPCWSTR lpFile, app_id;
     UINT_PTR retval = SE_ERR_NOASSOC;
 
     /* make a local copy of the LPSHELLEXECUTEINFO structure and work with this from now on */
@@ -2146,6 +2185,13 @@ static BOOL SHELL_execute( LPSHELLEXECUTEINFOW sei, SHELL_ExecuteW32 execfunc )
     TRACE("execute:%s,%s,%s\n", debugstr_w(wszApplicationName), debugstr_w(wszParameters), debugstr_w(wszDir));
     lpFile = sei_tmp.lpFile;
     wcmd = wcmdBuffer;
+
+    if ((app_id = get_apps_folder_id( lpFile )))
+    {
+        retval = execute_packaged_application( app_id, wszParameters );
+        goto end;
+    }
+
     len = lstrlenW(wszApplicationName) + 3;
     if (sei_tmp.lpParameters[0])
         len += 1 + lstrlenW(wszParameters);
