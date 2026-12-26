@@ -13666,6 +13666,26 @@ static void test_window_placement_monitors(void)
         ok(EqualRect(&rect, &normal), "got window rect %s, expected %s\n", wine_dbgstr_rect(&rect), wine_dbgstr_rect(&normal));
         DestroyWindow(other);
 
+        /* minimized, to be maximized when it is restored: on the monitor of its normal position */
+        if (shows[j] == SW_SHOWMINIMIZED)
+        {
+            MONITORINFO mi = {sizeof(mi)};
+
+            other = CreateWindowExA(ex_style, "MainWindowClass", "wp", WS_OVERLAPPEDWINDOW, monitors.info[0].rcMonitor.left + 50,
+                                    monitors.info[0].rcMonitor.top + 50, 300, 200, 0, 0, 0, 0);
+            ok(!!other, "failed to create window, error %lu\n", GetLastError());
+            wp.flags = WPF_RESTORETOMAXIMIZED;
+            ret = SetWindowPlacement(other, &wp);
+            ok(ret, "failed to set window placement, error %lu\n", GetLastError());
+            flush_events(TRUE);
+            ShowWindow(other, SW_RESTORE);
+            flush_events(TRUE);
+            ok(IsZoomed(other), "not maximized\n");
+            GetMonitorInfoW(MonitorFromWindow(other, MONITOR_DEFAULTTONEAREST), &mi);
+            ok(EqualRect(&mi.rcMonitor, &info->rcMonitor), "maximized on %s\n", wine_dbgstr_rect(&mi.rcMonitor));
+            DestroyWindow(other);
+        }
+
         winetest_pop_context();
     }
 }

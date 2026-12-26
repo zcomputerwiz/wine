@@ -5463,13 +5463,14 @@ static UINT window_min_maximize( HWND hwnd, UINT cmd, RECT *rect )
     case SW_SHOWNORMAL:
     case SW_RESTORE:
     case SW_SHOWDEFAULT: /* FIXME: should have its own handler */
+        /* while it is still minimized: its monitor is the one of its normal position, the icon's place is on none */
+        if (is_iconic( hwnd ) && (win_get_flags( hwnd ) & WIN_RESTORE_MAX)) minmax = get_min_max_info( hwnd );
         old_style = set_window_style_bits( hwnd, 0, WS_MINIMIZE | WS_MAXIMIZE );
         if (old_style & WS_MINIMIZE)
         {
             if (win_get_flags( hwnd ) & WIN_RESTORE_MAX)
             {
                 /* Restore to maximized position */
-                minmax = get_min_max_info( hwnd );
                 set_window_style_bits( hwnd, WS_MAXIMIZE, 0 );
                 swp_flags |= SWP_STATECHANGED;
                 SetRect( rect, minmax.ptMaxPosition.x, minmax.ptMaxPosition.y,
