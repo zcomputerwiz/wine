@@ -193,7 +193,7 @@ static void drain_result_list(struct list *head)
 }
 
 /* Place key matching the desktop queue:
- * - \\server\share (or \\?\UNC\server\share) -> \\server\share
+ * - \\server\share (or \\?\UNC\server\share) -> \\server: a server that is gone is gone with all its shares
  * - C:\ or Z:\ -> drive + first two directory components (lowercased)
  * - any other drive X:\ -> "x:"
  * - fallback -> "local" */
@@ -216,15 +216,11 @@ static void get_place(const WCHAR *path, WCHAR *out, size_t cch)
         if (!wcsnicmp(p, L"UNC\\", 4))
         {
             const WCHAR *srv = p + 4;
-            int slashes = 0;
             if (cch < 3) return;
             out[i++] = '\\';
             out[i++] = '\\';
-            while (*srv && i + 1 < cch)
-            {
-                if (*srv == '\\' && ++slashes == 2) break;
+            while (*srv && *srv != '\\' && i + 1 < cch)
                 out[i++] = towlower(*srv++);
-            }
             out[i] = 0;
             return;
         }
@@ -232,15 +228,11 @@ static void get_place(const WCHAR *path, WCHAR *out, size_t cch)
 
     if (p[0] == '\\' && p[1] == '\\')
     {
-        int slashes = 0;
         out[i++] = '\\';
         out[i++] = '\\';
         p += 2;
-        while (*p && i + 1 < cch)
-        {
-            if (*p == '\\' && ++slashes == 2) break;
+        while (*p && *p != '\\' && i + 1 < cch)
             out[i++] = towlower(*p++);
-        }
         out[i] = 0;
         return;
     }
