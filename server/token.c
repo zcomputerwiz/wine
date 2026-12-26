@@ -1936,7 +1936,9 @@ static int is_app_sid( const struct sid *sid, unsigned int base_rid )
            !memcmp( sid->id_auth, authority, sizeof(authority) );
 }
 
-/* the token's user and groups; not its AppContainer and capabilities */
+/* The token's user and groups, not its AppContainer and capabilities: who is let in is asked with this one (token_access_check).
+ * token_sid_present asks for the container's SIDs as well: for entries that deny, and for what a program's own files look like in
+ * Unix (sd_to_mode in file.c), where nobody is let in by the answer */
 static int token_user_sid_present( struct token *token, const struct sid *sid, int deny )
 {
     struct group *group;
@@ -2134,7 +2136,7 @@ static unsigned int token_access_check( struct token *token,
     /* NOTE: SeTakeOwnershipPrivilege is not checked for here - it is instead
      * checked when a "set owner" call is made, overriding the access rights
      * determined here. */
-    is_owner = token_sid_present( token, owner, FALSE );
+    is_owner = token_user_sid_present( token, owner, FALSE );  /* (a package that owns something owns it for nobody) */
     restricted = token->is_restricted || !list_empty( &token->restricted_sids );
     if (is_owner && !restricted)
     {
