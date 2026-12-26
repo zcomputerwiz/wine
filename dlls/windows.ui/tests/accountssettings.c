@@ -255,19 +255,104 @@ static const ITypedEventHandler_AccountsSettingsPane_AccountsSettingsPaneCommand
     handler_Invoke,
 };
 
+struct test_action_handler
+{
+    IAsyncActionCompletedHandler IAsyncActionCompletedHandler_iface;
+    LONG ref;
+    LONG invoked;
+};
+
+static HRESULT WINAPI test_action_handler_QueryInterface( IAsyncActionCompletedHandler *iface, REFIID iid, void **out )
+{
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
+        IsEqualGUID( iid, &IID_IAsyncActionCompletedHandler ))
+    {
+        IAsyncActionCompletedHandler_AddRef( iface );
+        *out = iface;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI test_action_handler_AddRef( IAsyncActionCompletedHandler *iface )
+{
+    return InterlockedIncrement( &CONTAINING_RECORD( iface, struct test_action_handler, IAsyncActionCompletedHandler_iface )->ref );
+}
+
+static ULONG WINAPI test_action_handler_Release( IAsyncActionCompletedHandler *iface )
+{
+    return InterlockedDecrement( &CONTAINING_RECORD( iface, struct test_action_handler, IAsyncActionCompletedHandler_iface )->ref );
+}
+
+static HRESULT WINAPI test_action_handler_Invoke( IAsyncActionCompletedHandler *iface, IAsyncAction *action, AsyncStatus status )
+{
+    struct test_action_handler *impl = CONTAINING_RECORD( iface, struct test_action_handler, IAsyncActionCompletedHandler_iface );
+    ok( status == Completed, "got status %d.\n", status );
+    InterlockedIncrement( &impl->invoked );
+    return S_OK;
+}
+
+static const IAsyncActionCompletedHandlerVtbl test_action_handler_vtbl =
+{
+    test_action_handler_QueryInterface,
+    test_action_handler_AddRef,
+    test_action_handler_Release,
+    test_action_handler_Invoke,
+};
+
 static void check_completed_action( IAsyncAction *action )
 {
+    struct test_action_handler completed = { { &test_action_handler_vtbl }, 1, 0 };
+    IAsyncActionCompletedHandler *got_handler = (void *)0xdeadbeef;
     IAsyncInfo *info;
     AsyncStatus status;
-    HRESULT hr;
+    HSTRING name = NULL;
+    const WCHAR *buf;
+    UINT32 len = 0;
+    HRESULT err, hr;
+
+    hr = IAsyncAction_GetRuntimeClassName( action, &name );
+    ok( hr == S_OK && name, "GetRuntimeClassName got hr %#lx.\n", hr );
+    if (SUCCEEDED(hr) && name)
+    {
+        buf = WindowsGetStringRawBuffer( name, &len );
+        ok( len == wcslen( L"Windows.Foundation.IAsyncAction" ) && !wcscmp( buf, L"Windows.Foundation.IAsyncAction" ),
+            "got class name %s, len %u.\n", debugstr_w( buf ), len );
+        WindowsDeleteString( name );
+    }
 
     hr = IAsyncAction_QueryInterface( action, &IID_IAsyncInfo, (void **)&info );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     hr = IAsyncInfo_get_Status( info, &status );
     ok( hr == S_OK && status == Completed, "got hr %#lx, status %d.\n", hr, status );
-    IAsyncInfo_Release( info );
     hr = IAsyncAction_GetResults( action );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
+
+    hr = IAsyncAction_put_Completed( action, NULL );
+    ok( hr == E_INVALIDARG, "put_Completed(NULL) got hr %#lx.\n", hr );
+    hr = IAsyncAction_put_Completed( action, &completed.IAsyncActionCompletedHandler_iface );
+    ok( hr == S_OK && completed.invoked == 1, "put_Completed got hr %#lx, invoked %ld.\n", hr, completed.invoked );
+    ok( completed.ref == 1, "handler ref kept after completion: %ld.\n", completed.ref );
+    hr = IAsyncAction_get_Completed( action, &got_handler );
+    ok( hr == S_OK && !got_handler, "get_Completed got hr %#lx, handler %p.\n", hr, got_handler );
+    if (got_handler) IAsyncActionCompletedHandler_Release( got_handler );
+    hr = IAsyncAction_put_Completed( action, &completed.IAsyncActionCompletedHandler_iface );
+    ok( hr == E_ILLEGAL_DELEGATE_ASSIGNMENT, "second put_Completed got hr %#lx.\n", hr );
+
+    hr = IAsyncInfo_Close( info );
+    ok( hr == S_OK, "Close got hr %#lx.\n", hr );
+    hr = IAsyncInfo_get_Status( info, &status );
+    ok( hr == E_ILLEGAL_METHOD_CALL, "get_Status after Close got hr %#lx.\n", hr );
+    hr = IAsyncInfo_get_ErrorCode( info, &err );
+    ok( hr == E_ILLEGAL_METHOD_CALL, "get_ErrorCode after Close got hr %#lx.\n", hr );
+    hr = IAsyncInfo_Cancel( info );
+    ok( hr == E_ILLEGAL_METHOD_CALL, "Cancel after Close got hr %#lx.\n", hr );
+    hr = IAsyncAction_GetResults( action );
+    ok( hr == E_ILLEGAL_METHOD_CALL, "GetResults after Close got hr %#lx.\n", hr );
+    hr = IAsyncAction_put_Completed( action, &completed.IAsyncActionCompletedHandler_iface );
+    ok( hr == E_ILLEGAL_METHOD_CALL, "put_Completed after Close got hr %#lx.\n", hr );
+    IAsyncInfo_Release( info );
 }
 
 static void test_AccountsSettingsPane(void)
