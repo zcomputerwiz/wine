@@ -841,6 +841,18 @@ static void wayland_configure_window(HWND hwnd)
         return;
     }
 
+    /* The program has changed its mind since: this is the answer to an earlier request, and the one to the last request
+     * follows. wexcomp answers each; another compositor may refuse one, and then this would wait for ever. */
+    if (surface->state_asked && surface->wex_window && surface->current.serial && !surface->requested.acked &&
+        !(surface->requested.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
+        ((surface->requested.state ^ surface->asked_state) & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED))
+    {
+        TRACE("hwnd=%p state %#x is not the one asked for, %#x\n", hwnd, surface->requested.state, surface->asked_state);
+        memset(&surface->requested, 0, sizeof(surface->requested));
+        wayland_win_data_release(data);
+        return;
+    }
+
     /* the compositor's answer, or its own wish; one that is applied again is neither */
     if (!surface->requested.acked) surface->state_asked = FALSE;
     surface->processing = surface->requested;
