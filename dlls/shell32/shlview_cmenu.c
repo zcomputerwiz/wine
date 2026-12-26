@@ -383,10 +383,13 @@ static void execute_verb(ContextMenu *menu, HWND hwnd, const WCHAR *verb)
     {
         LPITEMIDLIST abs_pidl = ILCombine(menu->pidl, menu->apidl[i]);
         SHELLEXECUTEINFOW info = {0};
+        WCHAR dir[MAX_PATH];
 
         info.cbSize = sizeof(info);
         info.fMask = SEE_MASK_IDLIST | SEE_MASK_CLASSNAME;
         info.lpIDList = abs_pidl;
+        /* a program starts in its folder, as after a double click (ShellView_OpenSelectedItems) */
+        if (SHGetPathFromIDListW(abs_pidl, dir) && PathRemoveFileSpecW(dir)) info.lpDirectory = dir;
         info.lpClass = menu->filetype;
         info.hwnd = hwnd;
         info.nShow = SW_SHOWNORMAL;
