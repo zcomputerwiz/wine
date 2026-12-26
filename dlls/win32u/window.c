@@ -110,7 +110,7 @@ static BOOL is_valid_entry_uniq( HANDLE handle, unsigned short type, UINT64 uniq
 
 static BOOL is_valid_entry( HANDLE handle, unsigned short type )
 {
-    const volatile struct user_entry *entries = shared_session->user_entries;
+    const volatile struct user_entry *entries = get_shared_session()->user_entries;
     WORD index = USER_HANDLE_TO_INDEX( handle );
     if (index >= MAX_USER_HANDLES) return FALSE;
     return is_valid_entry_uniq( handle, type, ReadAcquire64( (LONG64 *)&entries[index].uniq ) );
@@ -131,7 +131,7 @@ static BOOL read_acquire_user_entry( HANDLE handle, unsigned short type, const v
 
 static BOOL get_user_entry( HANDLE handle, unsigned short type, struct user_entry *entry, HANDLE *full )
 {
-    const volatile struct user_entry *entries = shared_session->user_entries;
+    const volatile struct user_entry *entries = get_shared_session()->user_entries;
     WORD index = USER_HANDLE_TO_INDEX( handle );
 
     if (index >= MAX_USER_HANDLES) return FALSE;
@@ -142,7 +142,7 @@ static BOOL get_user_entry( HANDLE handle, unsigned short type, struct user_entr
 
 static BOOL get_user_entry_at( WORD index, unsigned short type, struct user_entry *entry, HANDLE *full )
 {
-    const volatile struct user_entry *entries = shared_session->user_entries;
+    const volatile struct user_entry *entries = get_shared_session()->user_entries;
     if (index >= MAX_USER_HANDLES) return FALSE;
     if (!read_acquire_user_entry( 0, type, entries + index, entry )) return FALSE;
     *full = USER_HANDLE_FROM_INDEX( index, entry->generation );
