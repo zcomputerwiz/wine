@@ -7298,14 +7298,13 @@ struct get_gui_resources_reply
 
 
 
-struct set_gdi_resource_count_request
+struct set_gdi_handles_addr_request
 {
     struct request_header __header;
-    unsigned int   count;
-    unsigned int   peak;
-    char __pad_20[4];
+    char __pad_12[4];
+    client_ptr_t   addr;
 };
-struct set_gdi_resource_count_reply
+struct set_gdi_handles_addr_reply
 {
     struct reply_header __header;
 };
@@ -7677,7 +7676,7 @@ enum request
     REQ_get_protect_key,
     REQ_get_protect_key_result,
     REQ_get_gui_resources,
-    REQ_set_gdi_resource_count,
+    REQ_set_gdi_handles_addr,
     REQ_NB_REQUESTS
 };
 
@@ -8049,7 +8048,7 @@ union generic_request
     struct get_protect_key_request get_protect_key_request;
     struct get_protect_key_result_request get_protect_key_result_request;
     struct get_gui_resources_request get_gui_resources_request;
-    struct set_gdi_resource_count_request set_gdi_resource_count_request;
+    struct set_gdi_handles_addr_request set_gdi_handles_addr_request;
 };
 union generic_reply
 {
@@ -8419,9 +8418,9 @@ union generic_reply
     struct get_protect_key_reply get_protect_key_reply;
     struct get_protect_key_result_reply get_protect_key_result_reply;
     struct get_gui_resources_reply get_gui_resources_reply;
-    struct set_gdi_resource_count_reply set_gdi_resource_count_reply;
+    struct set_gdi_handles_addr_reply set_gdi_handles_addr_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1025
+#define SERVER_PROTOCOL_VERSION 1026
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

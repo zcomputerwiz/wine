@@ -19,6 +19,7 @@
  */
 
 #include <assert.h>
+#include <stdio.h>
 #include <windows.h>
 
 #include "wine/test.h"
@@ -542,8 +543,132 @@ static void test_GetGuiResources(void)
     DestroyWindow( hwnd );
 }
 
+static void run_gui_child(const char *ev_ready, const char *ev_stage, const char *ev_done)
+{
+    HANDLE ready = OpenEventA( EVENT_MODIFY_STATE, FALSE, ev_ready );
+    HANDLE stage = OpenEventA( SYNCHRONIZE, FALSE, ev_stage );
+    HANDLE done = OpenEventA( SYNCHRONIZE, FALSE, ev_done );
+    HBRUSH brushes[5];
+    HWND hwnd;
+    int i;
+
+    if (!ready || !stage || !done) return;
+    /* Touch GDI and USER once so stock/cached objects are initialized before baseline */
+    brushes[0] = CreateSolidBrush( RGB(0, 0, 0) );
+    DeleteObject( brushes[0] );
+    hwnd = CreateWindowA( "static", "gui_res_warmup", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL );
+    DestroyWindow( hwnd );
+
+    SetEvent( ready );
+    WaitForSingleObject( stage, 10000 );
+
+    for (i = 0; i < 5; i++)
+        brushes[i] = CreateSolidBrush( RGB(i * 40, 10, 20) );
+    hwnd = CreateWindowA( "static", "gui_res_child", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL );
+
+    SetEvent( ready );
+    WaitForSingleObject( done, 10000 );
+
+    for (i = 0; i < 5; i++)
+        DeleteObject( brushes[i] );
+    DestroyWindow( hwnd );
+
+    SetEvent( ready );
+    CloseHandle( ready );
+    CloseHandle( stage );
+    CloseHandle( done );
+}
+
+static void test_GetGuiResources_cross_process(void)
+{
+    char **argv, ev_ready[64], ev_stage[64], ev_done[64], cmdline[MAX_PATH + 256];
+    DWORD pid = GetCurrentProcessId(), gdi0, gdi1, gdi2, gdi_peak, gdi_peak2;
+    DWORD user0, user1, user2, user_peak, ret;
+    HANDLE ready, stage, done, limited;
+    PROCESS_INFORMATION pi;
+    STARTUPINFOA si;
+
+    winetest_get_mainargs( &argv );
+    snprintf( ev_ready, sizeof(ev_ready), "wex_gui_ready_%lu", pid );
+    snprintf( ev_stage, sizeof(ev_stage), "wex_gui_stage_%lu", pid );
+    snprintf( ev_done, sizeof(ev_done), "wex_gui_done_%lu", pid );
+
+    ready = CreateEventA( NULL, FALSE, FALSE, ev_ready );
+    stage = CreateEventA( NULL, FALSE, FALSE, ev_stage );
+    done = CreateEventA( NULL, FALSE, FALSE, ev_done );
+    ok( ready && stage && done, "CreateEventA failed\n" );
+
+    snprintf( cmdline, sizeof(cmdline), "\"%s\" resource gui_child %s %s %s",
+              argv[0], ev_ready, ev_stage, ev_done );
+    memset( &si, 0, sizeof(si) );
+    si.cb = sizeof(si);
+    memset( &pi, 0, sizeof(pi) );
+    ret = CreateProcessA( NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi );
+    ok( ret, "CreateProcessA failed: %lu\n", GetLastError() );
+    if (!ret) goto cleanup;
+
+    ok( WaitForSingleObject( ready, 15000 ) == WAIT_OBJECT_0, "child ready timeout (1)\n" );
+    limited = OpenProcess( PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pi.dwProcessId );
+    ok( limited != NULL, "OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) failed: %lu\n", GetLastError() );
+    if (limited)
+    {
+        gdi0 = GetGuiResources( limited, GR_GDIOBJECTS );
+        user0 = GetGuiResources( limited, GR_USEROBJECTS );
+        ok( gdi0 > 0 && gdi0 < 10000, "unexpected child baseline GDI count %lu\n", gdi0 );
+        ok( user0 < 10000, "unexpected child baseline USER count %lu\n", user0 );
+
+        SetEvent( stage );
+        ok( WaitForSingleObject( ready, 15000 ) == WAIT_OBJECT_0, "child ready timeout (2)\n" );
+        gdi1 = GetGuiResources( limited, GR_GDIOBJECTS );
+        gdi_peak = GetGuiResources( limited, GR_GDIOBJECTS_PEAK );
+        user1 = GetGuiResources( limited, GR_USEROBJECTS );
+        user_peak = GetGuiResources( limited, GR_USEROBJECTS_PEAK );
+        ok( gdi1 >= gdi0 + 5, "cross-process GDI count did not rise by 5: %lu -> %lu\n", gdi0, gdi1 );
+        ok( gdi_peak >= gdi1, "cross-process GDI peak %lu < count %lu\n", gdi_peak, gdi1 );
+        ok( user1 >= user0 + 1, "cross-process USER count did not rise by 1: %lu -> %lu\n", user0, user1 );
+        ok( user_peak >= user1, "cross-process USER peak %lu < count %lu\n", user_peak, user1 );
+
+        SetEvent( done );
+        ok( WaitForSingleObject( ready, 15000 ) == WAIT_OBJECT_0, "child ready timeout (3)\n" );
+        gdi2 = GetGuiResources( limited, GR_GDIOBJECTS );
+        gdi_peak2 = GetGuiResources( limited, GR_GDIOBJECTS_PEAK );
+        user2 = GetGuiResources( limited, GR_USEROBJECTS );
+        ok( gdi2 == gdi0, "cross-process GDI count did not return to %lu: got %lu\n", gdi0, gdi2 );
+        ok( gdi_peak2 >= gdi1, "cross-process GDI peak dropped: %lu -> %lu\n", gdi1, gdi_peak2 );
+        ok( user2 == user0, "cross-process USER count did not return to %lu: got %lu\n", user0, user2 );
+
+        ok( WaitForSingleObject( pi.hProcess, 10000 ) == WAIT_OBJECT_0, "child exit timeout\n" );
+        ret = GetGuiResources( limited, GR_GDIOBJECTS );
+        ok( ret == 0, "expected 0 GDI objects after child exit, got %lu\n", ret );
+        CloseHandle( limited );
+    }
+    else
+    {
+        SetEvent( stage );
+        SetEvent( done );
+        WaitForSingleObject( pi.hProcess, 10000 );
+    }
+    CloseHandle( pi.hThread );
+    CloseHandle( pi.hProcess );
+
+cleanup:
+    if (done) CloseHandle( done );
+    if (stage) CloseHandle( stage );
+    if (ready) CloseHandle( ready );
+}
+
 START_TEST(resource)
 {
+    int argc;
+    char **argv;
+
+    argc = winetest_get_mainargs( &argv );
+    if (argc >= 6 && !strcmp( argv[2], "gui_child" ))
+    {
+        run_gui_child( argv[3], argv[4], argv[5] );
+        return;
+    }
+
     init_function_pointers();
     test_LoadStringA();
     test_LoadStringW();
@@ -552,4 +677,5 @@ START_TEST(resource)
     test_PrivateExtractIcons();
     test_LoadImage();
     test_GetGuiResources();
+    test_GetGuiResources_cross_process();
 }

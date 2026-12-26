@@ -49,20 +49,7 @@ static GDI_SHARED_MEMORY *gdi_shared;
 static GDI_HANDLE_ENTRY *next_free;
 static GDI_HANDLE_ENTRY *next_unused;
 static LONG debug_count;
-static LONG gdi_res_count;
-static LONG gdi_res_peak;
-
-static void publish_gdi_resource_count( LONG count, LONG peak )
-{
-    if (!gdi_shared) return;
-    SERVER_START_REQ( set_gdi_resource_count )
-    {
-        req->count = count > 0 ? count : 0;
-        req->peak = peak > 0 ? peak : 0;
-        wine_server_call( req );
-    }
-    SERVER_END_REQ;
-}
+static unsigned int gdi_res_counts[2]; /* [0] = current, [1] = peak */
 
 /***********************************************************************
  *           NtUserGetGuiResources  (win32u.@)
@@ -609,6 +596,13 @@ static void init_gdi_shared(void)
         return;
     next_unused = gdi_shared->Handles + FIRST_GDI_HANDLE;
 
+    SERVER_START_REQ( set_gdi_handles_addr )
+    {
+        req->addr = wine_server_client_ptr( gdi_res_counts );
+        wine_server_call( req );
+    }
+    SERVER_END_REQ;
+
 #ifndef _WIN64
     if (NtCurrentTeb()->GdiBatchCount)
     {
@@ -784,11 +778,12 @@ HGDIOBJ alloc_gdi_handle( struct gdi_obj_header *obj, DWORD type, const struct g
     if (++entry->Generation == 0x80) entry->Generation = 1;
     ret = entry_to_handle( entry );
     {
-        LONG c = ++gdi_res_count, p = gdi_res_peak;
-        if (c > p) p = gdi_res_peak = c;
-        pthread_mutex_unlock( &gdi_lock );
-        publish_gdi_resource_count( c, p );
+        unsigned int c = __atomic_load_n( &gdi_res_counts[0], __ATOMIC_RELAXED ) + 1;
+        __atomic_store_n( &gdi_res_counts[0], c, __ATOMIC_RELAXED );
+        if (c > __atomic_load_n( &gdi_res_counts[1], __ATOMIC_RELAXED ))
+            __atomic_store_n( &gdi_res_counts[1], c, __ATOMIC_RELAXED );
     }
+    pthread_mutex_unlock( &gdi_lock );
     TRACE( "allocated %s %p %u/%u\n", gdi_obj_type(type), ret,
            InterlockedIncrement( &debug_count ), GDI_MAX_HANDLE_COUNT );
     return ret;
@@ -804,23 +799,21 @@ void *free_gdi_handle( HGDIOBJ handle )
 {
     void *object = NULL;
     GDI_HANDLE_ENTRY *entry;
-    LONG c = 0, p = 0;
 
     pthread_mutex_lock( &gdi_lock );
     if ((entry = handle_entry( handle )))
     {
+        unsigned int c;
         TRACE( "freed %s %p %u/%u\n", gdi_obj_type( entry->ExtType << NTGDI_HANDLE_TYPE_SHIFT ),
                handle, InterlockedDecrement( &debug_count ) + 1, GDI_MAX_HANDLE_COUNT );
         object = entry_obj( entry );
         entry->Type = 0;
         entry->Object = (UINT_PTR)next_free;
         next_free = entry;
-        if (gdi_res_count > 0) gdi_res_count--;
-        c = gdi_res_count;
-        p = gdi_res_peak;
+        c = __atomic_load_n( &gdi_res_counts[0], __ATOMIC_RELAXED );
+        if (c) __atomic_store_n( &gdi_res_counts[0], c - 1, __ATOMIC_RELAXED );
     }
     pthread_mutex_unlock( &gdi_lock );
-    if (object) publish_gdi_resource_count( c, p );
     return object;
 }
 

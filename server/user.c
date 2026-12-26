@@ -281,19 +281,38 @@ DECL_HANDLER(get_gui_resources)
         return;
     switch (req->flags)
     {
-    case 0: /* GR_GDIOBJECTS */       reply->count = process->gdi_handles; break;
+    case 0: /* GR_GDIOBJECTS */
+    case 2: /* GR_GDIOBJECTS_PEAK */
+        reply->count = 0;
+        if (process->gdi_handles_addr && process->running_threads && !process->is_terminating)
+        {
+            unsigned int counts[2] = { 0, 0 };
+
+            if (read_process_memory( process, process->gdi_handles_addr, sizeof(counts), (char *)counts ))
+            {
+                if (counts[0] > counts[1]) counts[1] = counts[0];
+                reply->count = (req->flags == 0) ? counts[0] : counts[1];
+            }
+            else
+                clear_error();
+        }
+        break;
     case 1: /* GR_USEROBJECTS */      reply->count = process->user_handles; break;
-    case 2: /* GR_GDIOBJECTS_PEAK */  reply->count = process->gdi_handles_peak; break;
     case 4: /* GR_USEROBJECTS_PEAK */ reply->count = process->user_handles_peak; break;
     default: set_error( STATUS_INVALID_PARAMETER ); break;
     }
     release_object( process );
 }
 
-/* publish the calling process's GDI object count and peak (from win32u) */
-DECL_HANDLER(set_gdi_resource_count)
+/* register the calling process's GDI object count/peak address once (from win32u) */
+DECL_HANDLER(set_gdi_handles_addr)
 {
-    current->process->gdi_handles = req->count;
-    if (req->peak > current->process->gdi_handles_peak)
-        current->process->gdi_handles_peak = req->peak;
+    if (current->process->gdi_handles_addr) return;
+    if (!req->addr || (req->addr & (sizeof(unsigned int) - 1)) ||
+        req->addr + 2 * sizeof(unsigned int) <= req->addr)
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return;
+    }
+    current->process->gdi_handles_addr = req->addr;
 }

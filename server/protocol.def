@@ -5048,8 +5048,7 @@ struct wex_protect_key
 @END
 
 
-/* WineExplorer: publish the calling process's GDI object count and peak (from win32u) */
-@REQ(set_gdi_resource_count)
-    unsigned int   count;         /* current GDI handle count */
-    unsigned int   peak;          /* peak GDI handle count */
+/* WineExplorer: register the address of the calling process's GDI object count and peak (from win32u) */
+@REQ(set_gdi_handles_addr)
+    client_ptr_t   addr;          /* address of unsigned int[2] { current, peak } on unix side */
 @END

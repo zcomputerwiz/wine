@@ -959,6 +959,9 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     process->desktop         = 0;
     process->token           = NULL;
     process->trace_data      = 0;
+    process->user_handles      = 0;
+    process->user_handles_peak = 0;
+    process->gdi_handles_addr  = 0;
     process->peer_pid        = -1;
     process->peer_uid        = -1;
     process->peer_gid        = -1;
