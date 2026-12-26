@@ -48,6 +48,9 @@
 #define WEX_RECORD_FILE_TYPES_MAX    512    /* x-filetype lines of a package; never smaller: a record with more is corrupt */
 #define WEX_RECORD_FILE_TYPE_NAME_MAX 100   /* the manifest schema's limit of an association's name */
 #define WEX_RECORD_EXTENSION_MAX     64     /* the manifest schema's limit of a file type, with its dot */
+#define WEX_RECORD_PROTOCOLS_MAX     256    /* x-protocol lines of a package; never smaller: a record with more is corrupt */
+#define WEX_RECORD_PROTOCOL_MIN      2      /* the manifest schema's limits of a protocol's name (before 2019) */
+#define WEX_RECORD_PROTOCOL_MAX      39
 #define WEX_RECORD_MAX_BYTES         (512 * 1024)   /* a record file, for every reader (the server included) */
 
 #define WEX_RECORD_MAGIC "WEXAPPX 1"
@@ -229,6 +232,44 @@ static inline int wex_record_valid_extension( const struct wex_record_field *ext
     return 1;
 }
 
+/* the form of a protocol an application opens (the scheme of a URI, without its colon): a small letter, then small letters,
+ * digits and "-.+" */
+static inline int wex_record_valid_protocol( const struct wex_record_field *protocol )
+{
+    size_t i;
+
+    if (protocol->len < WEX_RECORD_PROTOCOL_MIN || protocol->len > WEX_RECORD_PROTOCOL_MAX) return 0;
+    if (protocol->str[0] < 'a' || protocol->str[0] > 'z') return 0;
+    for (i = 1; i < protocol->len; i++)
+    {
+        WCHAR ch = protocol->str[i];
+
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '.' || ch == '+')) return 0;
+    }
+    return 1;
+}
+
+/* The protocols no application is offered for: the system gives them a meaning of its own, or the name is that of a class of
+ * files that runs something (a protocol and a file class share one place in the registry). Policy, as with the file types: it
+ * never decides whether a record is valid. */
+static inline int wex_record_forbidden_protocol( const struct wex_record_field *protocol )
+{
+    static const char * const forbidden[] =
+    {
+        "about", "application.manifest", "application.reference", "batfile", "blob", "cerfile", "chm.file", "clsid", "cmdfile",
+        "comfile", "cplfile", "directory", "dllfile", "drive", "drvfile", "exefile", "file", "folder", "fonfile", "hlpfile",
+        "htafile", "inffile", "insfile", "internetshortcut", "javascript", "jscript", "jsefile", "jsfile", "lnkfile", "local", "mk",
+        "ms-appdata", "ms-appx", "ms-appx-web", "ms-its", "ms-resource", "msi.package", "msi.patch", "ocxfile", "piffile",
+        "regfile", "res", "scrfile", "scriptletfile", "search", "search-ms", "shbfile", "shcmdfile", "shell", "shsfile", "sysfile",
+        "ttffile", "unknown", "vbefile", "vbscript", "vbsfile", "wsffile", "wsfile", "wshfile"
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(forbidden) / sizeof(forbidden[0]); i++)
+        if (wex_record_equal_ascii( protocol->str, protocol->len, forbidden[i], strlen( forbidden[i] ) )) return 1;
+    return 0;
+}
+
 /* the name of a file type association: letters, digits and "-._+", as the manifest schema has it */
 static inline int wex_record_valid_file_type_name( const struct wex_record_field *name )
 {
@@ -342,6 +383,9 @@ static inline int wex_record_valid_line( const struct wex_record_field *fields, 
     if (count > 0 && wex_record_is_keyword( &fields[0], "x-filetype" ))
         return count == 4 && wex_record_valid_app_id( &fields[1] ) && wex_record_valid_file_type_name( &fields[2] ) &&
                wex_record_valid_extension( &fields[3] );
+    /* a protocol an application opens, "x-protocol", application, protocol: for the same readers */
+    if (count > 0 && wex_record_is_keyword( &fields[0], "x-protocol" ))
+        return count == 3 && wex_record_valid_app_id( &fields[1] ) && wex_record_valid_protocol( &fields[2] );
     if (count > 0 && wex_record_is_reserved( &fields[0] )) return 1;
     if (count < 3 || !wex_record_valid_relative_path( &fields[2] )) return 0;
     /* a full-trust process of an application: information for FullTrustProcessLauncher */
@@ -364,15 +408,16 @@ struct wex_record_fulltrust
 /* the declarations of a record must agree with each other (its lines are already checked one by one): unique
  * application ids and service names (ignoring case, as Windows does), app service and full-trust lines only for
  * declared applications, one executable per application's full-trust lines, one default group and unique group
- * ids per application, file types only for declared applications and each once per application. The arrays are on the
- * stack (about 36 KB). */
+ * ids per application, file types and protocols only for declared applications and each once per application. The arrays are
+ * on the stack (about 44 KB). */
 static inline int wex_record_valid_declarations( const WCHAR *text, size_t text_len )
 {
     struct wex_record_field apps[WEX_RECORD_APPS_MAX], services[WEX_RECORD_SERVICES_MAX],
                             service_apps[WEX_RECORD_SERVICES_MAX], fields[4];
     struct wex_record_fulltrust fulltrust[WEX_RECORD_FULLTRUST_MAX];
     struct wex_record_field types[WEX_RECORD_FILE_TYPES_MAX], type_apps[WEX_RECORD_FILE_TYPES_MAX];
-    size_t app_count = 0, service_count = 0, fulltrust_count = 0, type_count = 0, i, j;
+    struct wex_record_field protocols[WEX_RECORD_PROTOCOLS_MAX], protocol_apps[WEX_RECORD_PROTOCOLS_MAX];
+    size_t app_count = 0, service_count = 0, fulltrust_count = 0, type_count = 0, protocol_count = 0, i, j;
     const WCHAR *pos = text, *end = text + text_len;
     int ret;
 
@@ -401,6 +446,14 @@ static inline int wex_record_valid_declarations( const WCHAR *text, size_t text_
             type_apps[type_count] = fields[1];
             types[type_count++] = fields[3];
         }
+        else if (wex_record_is_keyword( &fields[0], "x-protocol" ))
+        {
+            if (protocol_count == WEX_RECORD_PROTOCOLS_MAX) return 0;
+            for (i = 0; i < protocol_count; i++)
+                if (wex_record_equal_field( &protocols[i], &fields[2] ) && wex_record_equal_field( &protocol_apps[i], &fields[1] )) return 0;
+            protocol_apps[protocol_count] = fields[1];
+            protocols[protocol_count++] = fields[2];
+        }
         else if (wex_record_is_keyword( &fields[0], "fulltrust" ))
         {
             struct wex_record_fulltrust *decl;
@@ -425,6 +478,11 @@ static inline int wex_record_valid_declarations( const WCHAR *text, size_t text_
     for (i = 0; i < type_count; i++)
     {
         for (j = 0; j < app_count; j++) if (wex_record_equal_field( &type_apps[i], &apps[j] )) break;
+        if (j == app_count) return 0;
+    }
+    for (i = 0; i < protocol_count; i++)
+    {
+        for (j = 0; j < app_count; j++) if (wex_record_equal_field( &protocol_apps[i], &apps[j] )) break;
         if (j == app_count) return 0;
     }
     for (i = 0; i < fulltrust_count; i++)
