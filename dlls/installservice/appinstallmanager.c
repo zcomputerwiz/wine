@@ -42,15 +42,18 @@ static HRESULT empty_view_create( IVectorView_AppInstallItem **out )
     return winrt_vector_view_inspectable_create( &item_view_iids, NULL, 0, (void **)out );
 }
 
-static HRESULT async_empty_view_completed( IAsyncOperation_IVectorView_AppInstallItem **operation )
+/* Nobody looks for updates here. "None found" would tell the user that everything is up to date, so the searches end
+ * with an error, as they do when the servers cannot be asked. */
+static HRESULT search_for_update_async( IAsyncOperation_AppInstallItem **operation )
 {
-    IVectorView_AppInstallItem *view;
-    HRESULT hr;
+    FIXME( "Updates are not looked for.\n" );
+    return async_app_install_item_completed( NULL, E_NOTIMPL, operation );
+}
 
-    if (FAILED( hr = empty_view_create( &view ) )) return hr;
-    hr = async_app_install_item_view_completed( view, S_OK, operation );
-    IVectorView_AppInstallItem_Release( view );
-    return hr;
+static HRESULT search_for_all_updates_async( IAsyncOperation_IVectorView_AppInstallItem **operation )
+{
+    FIXME( "Updates are not looked for.\n" );
+    return async_app_install_item_view_completed( NULL, E_NOTIMPL, operation );
 }
 
 /* ---- AppInstallManager ---- */
@@ -68,7 +71,6 @@ struct app_install_manager
     CRITICAL_SECTION cs;
     struct list completed_handlers;
     struct list status_changed_handlers;
-    INT32 auto_update_setting;
     HSTRING acquisition_identity;
 };
 
@@ -238,24 +240,15 @@ static HRESULT WINAPI manager_remove_ItemStatusChanged( IAppInstallManager *ifac
 
 static HRESULT WINAPI manager_get_AutoUpdateSetting( IAppInstallManager *iface, INT32 *value )
 {
-    struct app_install_manager *impl = impl_from_IAppInstallManager( iface );
-
     TRACE( "iface %p, value %p.\n", iface, value );
-    EnterCriticalSection( &impl->cs );
-    *value = impl->auto_update_setting;
-    LeaveCriticalSection( &impl->cs );
+    *value = 0; /* AutoUpdateSetting_Disabled: nothing updates applications by itself */
     return S_OK;
 }
 
 static HRESULT WINAPI manager_put_AutoUpdateSetting( IAppInstallManager *iface, INT32 value )
 {
-    struct app_install_manager *impl = impl_from_IAppInstallManager( iface );
-
-    TRACE( "iface %p, value %d.\n", iface, value );
-    EnterCriticalSection( &impl->cs );
-    impl->auto_update_setting = value;
-    LeaveCriticalSection( &impl->cs );
-    return S_OK;
+    FIXME( "iface %p, value %d stub!\n", iface, value );
+    return E_NOTIMPL;
 }
 
 static HRESULT WINAPI manager_get_AcquisitionIdentity( IAppInstallManager *iface, HSTRING *value )
@@ -316,14 +309,14 @@ static HRESULT WINAPI manager_SearchForUpdatesAsync( IAppInstallManager *iface, 
 {
     TRACE( "iface %p, product_id %s, sku_id %s, operation %p.\n",
            iface, debugstr_hstring( product_id ), debugstr_hstring( sku_id ), operation );
-    return async_app_install_item_completed( NULL, S_OK, operation );
+    return search_for_update_async( operation );
 }
 
 static HRESULT WINAPI manager_SearchForAllUpdatesAsync( IAppInstallManager *iface,
                                                         IAsyncOperation_IVectorView_AppInstallItem **operation )
 {
     TRACE( "iface %p, operation %p.\n", iface, operation );
-    return async_empty_view_completed( operation );
+    return search_for_all_updates_async( operation );
 }
 
 static HRESULT WINAPI manager_IsStoreBlockedByPolicyAsync( IAppInstallManager *iface, HSTRING client_name,
@@ -332,6 +325,7 @@ static HRESULT WINAPI manager_IsStoreBlockedByPolicyAsync( IAppInstallManager *i
 {
     TRACE( "iface %p, client_name %s, client_publisher %s, operation %p.\n",
            iface, debugstr_hstring( client_name ), debugstr_hstring( client_publisher ), operation );
+    /* FIXME: the policy RemoveWindowsStore; it matters once the Store can install something */
     return async_bool_completed( FALSE, S_OK, operation );
 }
 
@@ -408,7 +402,7 @@ static HRESULT WINAPI manager2_SearchForUpdatesWithTelemetryAsync( IAppInstallMa
     TRACE( "iface %p, product_id %s, sku_id %s, catalog_id %s, cv %s, operation %p.\n",
            iface, debugstr_hstring( product_id ), debugstr_hstring( sku_id ),
            debugstr_hstring( catalog_id ), debugstr_hstring( correlation_vector ), operation );
-    return async_app_install_item_completed( NULL, S_OK, operation );
+    return search_for_update_async( operation );
 }
 
 static HRESULT WINAPI manager2_SearchForAllUpdatesWithTelemetryAsync(
@@ -416,7 +410,7 @@ static HRESULT WINAPI manager2_SearchForAllUpdatesWithTelemetryAsync(
     IAsyncOperation_IVectorView_AppInstallItem **operation )
 {
     TRACE( "iface %p, cv %s, operation %p.\n", iface, debugstr_hstring( correlation_vector ), operation );
-    return async_empty_view_completed( operation );
+    return search_for_all_updates_async( operation );
 }
 
 static HRESULT WINAPI manager2_GetIsAppAllowedToInstallWithTelemetryAsync( IAppInstallManager2 *iface,
@@ -523,7 +517,7 @@ static HRESULT WINAPI manager3_SearchForUpdatesForUserAsync( IAppInstallManager3
     TRACE( "iface %p, user %p, product_id %s, sku_id %s, catalog_id %s, cv %s, operation %p.\n",
            iface, user, debugstr_hstring( product_id ), debugstr_hstring( sku_id ),
            debugstr_hstring( catalog_id ), debugstr_hstring( correlation_vector ), operation );
-    return async_app_install_item_completed( NULL, S_OK, operation );
+    return search_for_update_async( operation );
 }
 
 static HRESULT WINAPI manager3_SearchForAllUpdatesForUserAsync(
@@ -532,7 +526,7 @@ static HRESULT WINAPI manager3_SearchForAllUpdatesForUserAsync(
 {
     TRACE( "iface %p, user %p, cv %s, operation %p.\n",
            iface, user, debugstr_hstring( correlation_vector ), operation );
-    return async_empty_view_completed( operation );
+    return search_for_all_updates_async( operation );
 }
 
 static HRESULT WINAPI manager3_GetIsAppAllowedToInstallForUserAsync( IAppInstallManager3 *iface, IUser *user,
@@ -668,7 +662,7 @@ static HRESULT WINAPI manager6_SearchForAllUpdatesWithUpdateOptionsAsync(
     TRACE( "iface %p, cv %s, client_id %s, update_options %p, operation %p.\n",
            iface, debugstr_hstring( correlation_vector ), debugstr_hstring( client_id ),
            update_options, operation );
-    return async_empty_view_completed( operation );
+    return search_for_all_updates_async( operation );
 }
 
 static HRESULT WINAPI manager6_SearchForAllUpdatesWithUpdateOptionsForUserAsync(
@@ -678,7 +672,7 @@ static HRESULT WINAPI manager6_SearchForAllUpdatesWithUpdateOptionsForUserAsync(
     TRACE( "iface %p, user %p, cv %s, client_id %s, update_options %p, operation %p.\n",
            iface, user, debugstr_hstring( correlation_vector ), debugstr_hstring( client_id ),
            update_options, operation );
-    return async_empty_view_completed( operation );
+    return search_for_all_updates_async( operation );
 }
 
 static HRESULT WINAPI manager6_SearchForUpdatesWithUpdateOptionsAsync(
@@ -689,7 +683,7 @@ static HRESULT WINAPI manager6_SearchForUpdatesWithUpdateOptionsAsync(
            iface, debugstr_hstring( product_id ), debugstr_hstring( sku_id ),
            debugstr_hstring( correlation_vector ), debugstr_hstring( client_id ),
            update_options, operation );
-    return async_app_install_item_completed( NULL, S_OK, operation );
+    return search_for_update_async( operation );
 }
 
 static HRESULT WINAPI manager6_SearchForUpdatesWithUpdateOptionsForUserAsync(
@@ -701,7 +695,7 @@ static HRESULT WINAPI manager6_SearchForUpdatesWithUpdateOptionsForUserAsync(
            iface, user, debugstr_hstring( product_id ), debugstr_hstring( sku_id ),
            debugstr_hstring( correlation_vector ), debugstr_hstring( client_id ),
            update_options, operation );
-    return async_app_install_item_completed( NULL, S_OK, operation );
+    return search_for_update_async( operation );
 }
 
 static HRESULT WINAPI manager6_StartProductInstallWithOptionsAsync(
@@ -876,7 +870,6 @@ static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInsp
     impl->IAppInstallManager6_iface.lpVtbl = &manager6_vtbl;
     impl->IAppInstallManager7_iface.lpVtbl = &manager7_vtbl;
     impl->ref = 1;
-    impl->auto_update_setting = 1;
     list_init( &impl->completed_handlers );
     list_init( &impl->status_changed_handlers );
     InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );

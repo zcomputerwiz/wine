@@ -55,9 +55,9 @@ namespace Windows.ApplicationModel.Store.Preview
             [in] UINT32 updateDownloadLimitInMegabytes);
         HRESULT SetStoreWebAccountId([in] HSTRING webAccountId);
         HRESULT IsStoreWebAccountId([in] HSTRING webAccountId, [out, retval] boolean *value);
-        /* StoreHardwareManufacturerInfo is not described in md-store.txt. */
+        /* StoreHardwareManufacturerInfo on Windows, IInspectable * here. */
         [propget] HRESULT HardwareManufacturerInfo([out, retval] IInspectable **value);
-        /* StoreSystemFeature is not described in md-store.txt. */
+        /* Windows has a list of the enum StoreSystemFeature. */
         HRESULT FilterUnsupportedSystemFeaturesAsync(
             [in] IInspectable *systemFeatures,
             [out, retval] IInspectable **operation);
@@ -83,7 +83,7 @@ namespace Windows.ApplicationModel.Store.Preview
     {
         HRESULT HasStoreWebAccount([out, retval] boolean *value);
         HRESULT HasStoreWebAccountForUser([in] Windows.System.User *user, [out, retval] boolean *value);
-        /* StoreLogOptions is a flags enum not described in md-store.txt. */
+        /* Typed as UINT32; Windows has the enum StoreLogOptions. */
         HRESULT GetStoreLogDataAsync(
             [in] UINT32 options,
             [out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.Streams.IRandomAccessStreamReference *> **operation);

@@ -515,6 +515,9 @@ static HRESULT WINAPI statics2_OpenForPackage( IPackageCatalogStatics2 *iface, I
                                                IPackageCatalog **value )
 {
     TRACE( "iface %p, package %p, value %p.\n", iface, package, value );
+
+    *value = NULL;
+    if (!package) return E_INVALIDARG;
     return package_catalog_create( value );
 }
 

@@ -889,9 +889,11 @@ static void test_PackageCatalog(void)
     hr = IPackageCatalogStatics_OpenForCurrentUser( statics, &other );
     ok( hr == S_OK && other && other != catalog, "got hr %#lx, other %p.\n", hr, other );
     IPackageCatalog_Release( other );
-    hr = IPackageCatalogStatics2_OpenForPackage( statics2, NULL, &other );
-    ok( hr == S_OK && other && other != catalog, "got hr %#lx, other %p.\n", hr, other );
-    IPackageCatalog_Release( other );
+    if (winetest_platform_is_wine) /* crashes on Windows 11 */
+    {
+        hr = IPackageCatalogStatics2_OpenForPackage( statics2, NULL, &other );
+        ok( hr == E_INVALIDARG && !other, "got hr %#lx, other %p.\n", hr, other );
+    }
 
     hr = IPackageCatalog_QueryInterface( catalog, &IID_IPackageCatalog2, (void **)&catalog2 );
     ok( hr == S_OK, "got hr %#lx.\n", hr );

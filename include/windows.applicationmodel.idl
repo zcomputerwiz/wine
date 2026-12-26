@@ -674,8 +674,7 @@ namespace Windows.ApplicationModel {
     interface IPackageCatalog : IInspectable
     {
         /* PackageStagingEventArgs, PackageInstallingEventArgs, PackageUpdatingEventArgs,
-         * PackageUninstallingEventArgs and PackageStatusChangedEventArgs are not described
-         * in md-store.txt; IInspectable * is used as the event argument type. */
+         * PackageUninstallingEventArgs and PackageStatusChangedEventArgs on Windows, IInspectable * here. */
         [eventadd] HRESULT PackageStaging(
             [in] Windows.Foundation.TypedEventHandler<Windows.ApplicationModel.PackageCatalog *, IInspectable *> *handler,
             [out, retval] EventRegistrationToken *token);
@@ -705,8 +704,7 @@ namespace Windows.ApplicationModel {
     ]
     interface IPackageCatalog2 : IInspectable
     {
-        /* PackageContentGroupStagingEventArgs is not described in md-store.txt;
-         * IInspectable * is used as the event argument type. */
+        /* PackageContentGroupStagingEventArgs on Windows, IInspectable * here. */
         [eventadd] HRESULT PackageContentGroupStaging(
             [in] Windows.Foundation.TypedEventHandler<Windows.ApplicationModel.PackageCatalog *, IInspectable *> *handler,
             [out, retval] EventRegistrationToken *token);
@@ -735,8 +733,7 @@ namespace Windows.ApplicationModel {
     ]
     interface IPackageCatalog4 : IInspectable
     {
-        /* AddResourcePackageOptions (flags enum) and PackageInstallProgress (struct)
-         * are not described in md-store.txt. */
+        /* Windows has the enum AddResourcePackageOptions and the structure PackageInstallProgress. */
         HRESULT AddResourcePackageAsync(
             [in] HSTRING resourcePackageFamilyName,
             [in] HSTRING resourceID,

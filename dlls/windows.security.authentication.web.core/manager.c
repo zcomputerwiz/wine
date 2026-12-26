@@ -652,7 +652,7 @@ static const struct IWebAuthenticationCoreManagerStaticsVtbl manager_statics_vtb
 
 DEFINE_IINSPECTABLE( manager_statics2, IWebAuthenticationCoreManagerStatics2, struct manager, IActivationFactory_iface )
 
-/* the only user is that of the process (Windows.System.User) */
+/* The user is not looked at: the only one there is a User object for is that of the process (Windows.System.User). */
 static HRESULT WINAPI manager_statics2_FindAccountProviderWithAuthorityForUserAsync( IWebAuthenticationCoreManagerStatics2 *iface,
                                                                                      HSTRING webAccountProviderId, HSTRING authority,
                                                                                      IUser *user,

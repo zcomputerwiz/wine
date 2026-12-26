@@ -216,6 +216,22 @@ static void check_bool_op( IAsyncOperation_boolean *op, boolean expected )
     IAsyncOperation_boolean_Release( op );
 }
 
+static void check_failed_op( IUnknown *op )
+{
+    HRESULT hr, code = S_OK;
+    AsyncStatus status;
+    IAsyncInfo *info;
+
+    hr = IUnknown_QueryInterface( op, &IID_IAsyncInfo, (void **)&info );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    status = Started;
+    hr = IAsyncInfo_get_Status( info, &status );
+    ok( hr == S_OK && status == Error, "got hr %#lx, status %d.\n", hr, status );
+    hr = IAsyncInfo_get_ErrorCode( info, &code );
+    ok( hr == S_OK && code == E_NOTIMPL, "got hr %#lx, code %#lx.\n", hr, code );
+    IAsyncInfo_Release( info );
+}
+
 static void test_AppInstallManager(void)
 {
     static const WCHAR *class_name = RuntimeClass_Windows_ApplicationModel_Store_Preview_InstallControl_AppInstallManager;
@@ -247,6 +263,14 @@ static void test_AppInstallManager(void)
     if (hr == REGDB_E_CLASSNOTREG)
     {
         win_skip( "%s runtimeclass not registered, skipping tests.\n", wine_dbgstr_w( class_name ) );
+        return;
+    }
+
+    /* on Windows the calls below would change the user's settings, and look for real updates and install them */
+    if (!winetest_platform_is_wine)
+    {
+        skip( "AppInstallManager is only tested on Wine.\n" );
+        IInspectable_Release( inspectable );
         return;
     }
 
@@ -297,11 +321,9 @@ static void test_AppInstallManager(void)
 
     setting = -1;
     hr = IAppInstallManager_get_AutoUpdateSetting( manager, &setting );
-    ok( hr == S_OK && setting == 1, "got hr %#lx, setting %d.\n", hr, setting );
-    hr = IAppInstallManager_put_AutoUpdateSetting( manager, 3 );
-    ok( hr == S_OK, "got hr %#lx.\n", hr );
-    hr = IAppInstallManager_get_AutoUpdateSetting( manager, &setting );
-    ok( hr == S_OK && setting == 3, "got hr %#lx, setting %d.\n", hr, setting );
+    ok( hr == S_OK && !setting, "got hr %#lx, setting %d.\n", hr, setting );
+    hr = IAppInstallManager_put_AutoUpdateSetting( manager, 1 );
+    ok( hr == E_NOTIMPL, "got hr %#lx.\n", hr );
 
     WindowsCreateString( L"acct", 4, &str );
     hr = IAppInstallManager_put_AcquisitionIdentity( manager, str );
@@ -334,13 +356,10 @@ static void test_AppInstallManager(void)
     ok( hr == S_OK && view_op, "got hr %#lx.\n", hr );
     if (SUCCEEDED( hr ))
     {
+        /* not "none found": nobody looked */
+        check_failed_op( (IUnknown *)view_op );
         hr = IAsyncOperation_IVectorView_AppInstallItem_GetResults( view_op, &view );
-        ok( hr == S_OK && view, "got hr %#lx, view %p.\n", hr, view );
-        if (SUCCEEDED( hr ))
-        {
-            check_empty_view( view );
-            IVectorView_AppInstallItem_Release( view );
-        }
+        ok( hr == E_NOTIMPL, "got hr %#lx.\n", hr );
         IAsyncOperation_IVectorView_AppInstallItem_Release( view_op );
     }
 
@@ -348,9 +367,9 @@ static void test_AppInstallManager(void)
     ok( hr == S_OK && item_op, "got hr %#lx.\n", hr );
     if (SUCCEEDED( hr ))
     {
-        item = (void *)0xdeadbeef;
+        check_failed_op( (IUnknown *)item_op );
         hr = IAsyncOperation_AppInstallItem_GetResults( item_op, &item );
-        ok( hr == S_OK && !item, "got hr %#lx, item %p.\n", hr, item );
+        ok( hr == E_NOTIMPL, "got hr %#lx.\n", hr );
         IAsyncOperation_AppInstallItem_Release( item_op );
     }
 

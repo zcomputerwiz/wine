@@ -373,6 +373,7 @@ static HRESULT WINAPI statics4_GetEnterpriseStoreWebAccountIdForUser( IStoreConf
     return S_OK;
 }
 
+/* FIXME: the policy RequirePrivateStoreOnly; it matters once the Store can install something */
 static HRESULT WINAPI statics4_ShouldRestrictToEnterpriseStoreOnly( IStoreConfigurationStatics4 *iface,
                                                                       boolean *value )
 {

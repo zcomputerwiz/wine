@@ -297,7 +297,7 @@ namespace Windows.ApplicationModel.Store.Preview.InstallControl
             [in] Windows.Foundation.TypedEventHandler<Windows.ApplicationModel.Store.Preview.InstallControl.AppInstallManager *, Windows.ApplicationModel.Store.Preview.InstallControl.AppInstallManagerItemEventArgs *> *handler,
             [out, retval] EventRegistrationToken *token);
         [eventremove] HRESULT ItemStatusChanged([in] EventRegistrationToken token);
-        /* AutoUpdateSetting enum is not described in md-store.txt. */
+        /* Typed as INT32; Windows has the enum AutoUpdateSetting. */
         [propget] HRESULT AutoUpdateSetting([out, retval] INT32 *value);
         [propput] HRESULT AutoUpdateSetting([in] INT32 value);
         [propget] HRESULT AcquisitionIdentity([out, retval] HSTRING *value);
@@ -444,7 +444,7 @@ namespace Windows.ApplicationModel.Store.Preview.InstallControl
     ]
     interface IAppInstallManager4 : IInspectable
     {
-        /* GetEntitlementResult is not described in md-store.txt. */
+        /* The results are GetEntitlementResult objects on Windows. */
         HRESULT GetFreeUserEntitlementAsync(
             [in] HSTRING storeId,
             [in] HSTRING campaignId,
@@ -481,7 +481,7 @@ namespace Windows.ApplicationModel.Store.Preview.InstallControl
     ]
     interface IAppInstallManager6 : IInspectable
     {
-        /* AppUpdateOptions is not described in md-store.txt. */
+        /* AppUpdateOptions objects on Windows, IInspectable * here. */
         [overload("SearchForAllUpdatesAsync")]
         HRESULT SearchForAllUpdatesWithUpdateOptionsAsync(
             [in] HSTRING correlationVector,

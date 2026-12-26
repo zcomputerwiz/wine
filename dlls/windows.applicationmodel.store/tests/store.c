@@ -77,6 +77,14 @@ static void test_StoreConfiguration(void)
         return;
     }
 
+    /* on Windows the setters below would change the Store's settings and account */
+    if (!winetest_platform_is_wine)
+    {
+        skip( "StoreConfiguration is only tested on Wine.\n" );
+        IActivationFactory_Release( factory );
+        return;
+    }
+
     check_interface( factory, &IID_IUnknown );
     check_interface( factory, &IID_IInspectable );
     check_interface( factory, &IID_IAgileObject );
