@@ -27,10 +27,11 @@
 
 #include "wine/server.h"
 
-/* TRUE in a session whose server uses session 0, reachable or not; FALSE in a plain prefix and in session 0 itself */
+/* TRUE in a session whose server uses session 0, reachable or not; FALSE in a plain prefix and in session 0 itself. When
+ * the server cannot be asked the answer is TRUE: calls that then fail are noticed, acting alone would not be */
 static inline BOOL wex_uses_session0(void)
 {
-    BOOL client = FALSE;
+    BOOL client = TRUE;
 
     SERVER_START_REQ( get_session0_use )
     {

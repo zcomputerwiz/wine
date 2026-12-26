@@ -34,6 +34,7 @@
 #include "wine/list.h"
 #include "wine/debug.h"
 #include "wine/wex_caller.h"
+#include "wine/wex_pipe.h"
 
 #include "services.h"
 #include "svcctl.h"
@@ -82,23 +83,41 @@ static BOOL access_checks_enforced(void)
     return __wine_elevation_enforced();
 }
 
+/* The end of RpcImpersonateClient. A thread that keeps the client's identity would serve the next caller with it: when neither
+ * rpcrt4 nor advapi32 can end the impersonation, the process ends (wex_pipe.h). */
+void revert_client(void)
+{
+    if (RpcRevertToSelf() != RPC_S_OK) wex_revert_to_self();
+}
+
 /* BWO-10: whether the RPC client is an elevated administrator or SYSTEM of session 0 itself, as the server decides it for
- * every service (token_caller_class); while access checks are off every client is, as for check_client_access. A session's
- * system role is not: a standard user's session has one too. Anything that cannot be checked is not. */
+ * every service (token_caller_class); while access checks are off every client is, as for check_client_access. LocalService
+ * and NetworkService of session 0 are not, nor is a session's system role: a standard user's session has one too. Anything
+ * that cannot be checked is not. */
 static BOOL caller_is_administrator(void)
 {
-    unsigned int class;
-    BOOL have_token;
+    BYTE system[SECURITY_MAX_SID_SIZE];
+    DWORD system_size = sizeof(system);
+    BOOL have_token, ret = FALSE;
     HANDLE token;
 
     if (!access_checks_enforced()) return TRUE;
+    if (!CreateWellKnownSid(WinLocalSystemSid, NULL, system, &system_size)) return FALSE;
     if (RpcImpersonateClient(NULL) != RPC_S_OK) return FALSE;
-    have_token = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token);
-    RpcRevertToSelf();
+    have_token = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY | TOKEN_DUPLICATE, TRUE, &token);
+    revert_client();
     if (!have_token) return FALSE;
-    class = wex_caller_class_of_token(token);
+    switch (wex_caller_class_of_token(token))
+    {
+    case WEX_CALLER_ELEVATED_ADMIN:
+        ret = TRUE;
+        break;
+    case WEX_CALLER_SYSTEM_LOCAL:
+        if (!CheckTokenMembership(token, system, &ret)) ret = FALSE;
+        break;
+    }
     CloseHandle(token);
-    return class == WEX_CALLER_ELEVATED_ADMIN || class == WEX_CALLER_SYSTEM_LOCAL;
+    return ret;
 }
 
 /* While enforced, check the access the client asks for against a default descriptor, using the client's token.
@@ -117,7 +136,7 @@ static DWORD check_client_access(struct service_entry *entry, BOOL service, cons
 
     if (RpcImpersonateClient(NULL) != RPC_S_OK) return ERROR_ACCESS_DENIED;
     have_token = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token);
-    RpcRevertToSelf();
+    revert_client();
     if (!have_token) return ERROR_ACCESS_DENIED;
 
     /* AccessCheck takes specific rights only: GENERIC_READ, GENERIC_ALL and the others are mapped first, as the

@@ -39,6 +39,39 @@
 /* users build with Wine's headers or with MinGW's alone (wexelevate's test builds), which have no ARRAY_SIZE */
 #define WEX_PIPE_COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
+/* What a server's descriptor grants its clients, for SDDL: reading, writing, the attributes, READ_CONTROL and SYNCHRONIZE. Not
+ * GW: on a pipe GENERIC_WRITE holds FILE_CREATE_PIPE_INSTANCE, the right to add an instance and to serve the next client in the
+ * server's place. A client asks for GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES, as wex_pipe_connect does; one that
+ * asks for GENERIC_WRITE wants FILE_WRITE_EA as well and gets in only with the second. Not every server grants the same: the
+ * first is what EventLog, the accounts service and wexelevate give, the second what wexmsiserver and rpcrt4's endpoints give. */
+#define WEX_PIPE_CLIENT_ACCESS         L"0x12018b"
+#define WEX_PIPE_CLIENT_ACCESS_GENERIC L"0x12019b"   /* GRGW without that right */
+
+/* The descriptor of a pipe that a program of the user's serves for the user's other programs, and with containers for those in
+ * an AppContainer as well (a low label, so that they may write). OWNER RIGHTS takes the owner's READ_CONTROL and WRITE_DAC
+ * away, or any process of the user could open the pipe and grant itself the right to make instances; the process that made
+ * the first instance needs no right for the next (server/named_pipe.c, create_named_pipe). user: the SID as a string. */
+static inline BOOL wex_pipe_user_sddl( const WCHAR *user, BOOL containers, WCHAR *sddl, SIZE_T count )
+{
+    static const WCHAR start[] = L"D:P(A;;" WEX_PIPE_CLIENT_ACCESS L";;;OW)(A;;" WEX_PIPE_CLIENT_ACCESS L";;;";
+    static const WCHAR rest[] = L")(A;;" WEX_PIPE_CLIENT_ACCESS L";;;AC)S:(ML;;NW;;;LW)";
+
+    if (WEX_PIPE_COUNT(start) + wcslen( user ) + WEX_PIPE_COUNT(rest) > count) return FALSE;
+    wcscpy( sddl, start );
+    wcscat( sddl, user );
+    wcscat( sddl, containers ? rest : L")" );
+    return TRUE;
+}
+
+/* Ends the thread's impersonation of a client. A thread that cannot would go on with the client's identity: the process ends
+ * instead, at once (ExitProcess would run the DLLs' code as the client). */
+static inline void wex_revert_to_self(void)
+{
+    if (RevertToSelf()) return;
+    TerminateProcess( GetCurrentProcess(), ERROR_ACCESS_DENIED );
+    for (;;) Sleep( INFINITE );
+}
+
 /* A server instance: message mode, local clients only, the descriptor from sddl, at most instances of them
  * (PIPE_UNLIMITED_INSTANCES for no limit). first: this must be the pipe's first instance
  * (FILE_FLAG_FIRST_PIPE_INSTANCE), so a broker that finds the name taken does not serve. */
