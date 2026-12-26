@@ -993,6 +993,204 @@ static BOOL decode_member_info2(const CRYPT_ATTR_BLOB *blob, CAT_MEMBERINFO2 *in
     return TRUE;
 }
 
+/* Reads what an entry of a catalog's list says about a member. The entry's data is referred to, not copied, but for the tag
+ * and the decoded indirect data, which are the member's own. */
+static BOOL load_member(const CTL_ENTRY *entry, BOOL v2, DWORD encoding, CRYPTCATMEMBER *member)
+{
+    DWORD size, i;
+    WCHAR *tag;
+
+    member->sEncodedIndirectData.cbData = member->sEncodedMemberInfo.cbData = 0;
+    member->sEncodedIndirectData.pbData = member->sEncodedMemberInfo.pbData = NULL;
+    free(member->pIndirectData);
+    member->pIndirectData = NULL;
+
+    for (i = 0; i < entry->cAttribute; i++)
+    {
+        CRYPT_ATTRIBUTE *attr = entry->rgAttribute + i;
+
+        if (attr->cValue != 1)
+        {
+            ERR("Can't handle attr->cValue of %lu\n", attr->cValue);
+            continue;
+        }
+        /* native decodes the member info by the catalog's version, whichever of the two object ids it has */
+        if (!strcmp(attr->pszObjId, CAT_MEMBERINFO_OBJID) || !strcmp(attr->pszObjId, CAT_MEMBERINFO2_OBJID))
+        {
+            member->sEncodedMemberInfo.cbData = attr->rgValue->cbData;
+            member->sEncodedMemberInfo.pbData = attr->rgValue->pbData;
+
+            if (v2)
+            {
+                CAT_MEMBERINFO2 mi;
+
+                if (!decode_member_info2(attr->rgValue, &mi)) return FALSE;
+                member->gSubjectType = mi.SubjectGuid;
+                member->dwCertVersion = mi.dwCertVersion;
+            }
+            else
+            {
+                CAT_MEMBERINFO *mi;
+                UNICODE_STRING guid;
+                NTSTATUS status;
+
+                if (!(mi = decode_object(WVTAsn1CatMemberInfoDecode, encoding, attr->rgValue->pbData, attr->rgValue->cbData)))
+                    return FALSE;
+                member->dwCertVersion = mi->dwCertVersion;
+                RtlInitUnicodeString(&guid, mi->pwszSubjGuid);
+                status = RtlGUIDFromString(&guid, &member->gSubjectType);
+                free(mi);
+                if (status) return FALSE;
+            }
+        }
+        else if (!strcmp(attr->pszObjId, SPC_INDIRECT_DATA_OBJID))
+        {
+            /* SPC_INDIRECT_DATA_CONTENT is equal to SIP_INDIRECT_DATA */
+
+            member->sEncodedIndirectData.cbData = attr->rgValue->cbData;
+            member->sEncodedIndirectData.pbData = attr->rgValue->pbData;
+
+            free(member->pIndirectData);
+            if (!(member->pIndirectData = decode_object(WVTAsn1SpcIndirectDataContentDecode, encoding,
+                                                        attr->rgValue->pbData, attr->rgValue->cbData)))
+                return FALSE;
+        }
+        else
+            /* this object id should probably be handled in CryptCATEnumerateAttr */
+            FIXME("unhandled object id \"%s\"\n", attr->pszObjId);
+    }
+
+    if (v2)
+    {
+        if (!member->sEncodedMemberInfo.cbData)
+        {
+            WARN("version 2 catalog entry without member info\n");
+            SetLastError(CRYPT_E_ASN1_EOD);
+            return FALSE;
+        }
+        /* native gives a SHA1 tag without indirect data the indirect data of a flat file with that hash */
+        if (!member->pIndirectData && entry->SubjectIdentifier.cbData == 20)
+        {
+            SIP_INDIRECT_DATA *data;
+
+            if (!(data = calloc(1, sizeof(*data) + entry->SubjectIdentifier.cbData)))
+            {
+                SetLastError(ERROR_OUTOFMEMORY);
+                return FALSE;
+            }
+            data->Data.pszObjId = (char *)SPC_CAB_DATA_OBJID;
+            data->DigestAlgorithm.pszObjId = (char *)szOID_OIWSEC_sha1;
+            data->Digest.cbData = entry->SubjectIdentifier.cbData;
+            data->Digest.pbData = (BYTE *)(data + 1);
+            memcpy(data->Digest.pbData, entry->SubjectIdentifier.pbData, entry->SubjectIdentifier.cbData);
+            member->pIndirectData = data;
+        }
+
+        /* the reference tag is the subject identifier (the file hash) in hexadecimal */
+        size = (2 * entry->SubjectIdentifier.cbData + 1) * sizeof(WCHAR);
+        if (!(tag = realloc(member->pwszReferenceTag, size)))
+        {
+            SetLastError(ERROR_OUTOFMEMORY);
+            return FALSE;
+        }
+        member->pwszReferenceTag = tag;
+        for (i = 0; i < entry->SubjectIdentifier.cbData; i++)
+        {
+            static const WCHAR hex[] = L"0123456789ABCDEF";
+
+            tag[i * 2] = hex[entry->SubjectIdentifier.pbData[i] >> 4];
+            tag[i * 2 + 1] = hex[entry->SubjectIdentifier.pbData[i] & 0xf];
+        }
+        tag[i * 2] = 0;
+        return TRUE;
+    }
+
+    if (!member->sEncodedMemberInfo.cbData || !member->sEncodedIndirectData.cbData)
+    {
+        ERR("Corrupted catalog entry?\n");
+        SetLastError(CRYPT_E_ATTRIBUTES_MISSING);
+        return FALSE;
+    }
+
+    /* the reference tag of a version 1 catalog is the subject identifier, a string */
+    size = entry->SubjectIdentifier.cbData / sizeof(WCHAR);
+    if (!(tag = realloc(member->pwszReferenceTag, (size + 1) * sizeof(WCHAR))))
+    {
+        SetLastError(ERROR_OUTOFMEMORY);
+        return FALSE;
+    }
+    member->pwszReferenceTag = tag;
+    memcpy(tag, entry->SubjectIdentifier.pbData, size * sizeof(WCHAR));
+    tag[size] = 0;
+    return TRUE;
+}
+
+/* the catalog's version is that of its member list */
+static BOOL is_version2(const CTL_INFO *ctl)
+{
+    return ctl->SubjectAlgorithm.pszObjId && !strcmp(ctl->SubjectAlgorithm.pszObjId, szOID_CATALOG_LIST_MEMBER2);
+}
+
+/* As on native, the tag of a version 1 catalog is compared as it is written, that of version 2 is a hexadecimal number. */
+static BOOL is_member_tag(const CTL_ENTRY *entry, BOOL v2, const WCHAR *tag)
+{
+    const CRYPT_DATA_BLOB *id = &entry->SubjectIdentifier;
+    DWORD i, len = lstrlenW(tag);
+
+    if (v2)
+    {
+        if (!len || len != 2 * id->cbData) return FALSE;
+        for (i = 0; i < len; i++)
+        {
+            BYTE digit = i % 2 ? id->pbData[i / 2] & 0xf : id->pbData[i / 2] >> 4;
+
+            if (tag[i] != L"0123456789ABCDEF"[digit] && tag[i] != L"0123456789abcdef"[digit]) return FALSE;
+        }
+        return TRUE;
+    }
+    if (id->cbData / sizeof(WCHAR) < len || memcmp(id->pbData, tag, len * sizeof(WCHAR))) return FALSE;
+    /* the terminator is a part of the identifier */
+    for (i = len * sizeof(WCHAR); i < id->cbData; i++) if (id->pbData[i]) return FALSE;
+    return TRUE;
+}
+
+/***********************************************************************
+ *      WINTRUST_LoadCatalogMember
+ *
+ * Finds the member with a tag in the list of a catalog, for WinVerifyTrust: the list is the content of the message whose
+ * signature is verified, not what a file of that name holds at another moment.
+ *
+ * RETURNS
+ *   0 and the subject type and the digest (to be freed) of the member, TRUST_E_NOSIGNATURE when there is no such member,
+ *   TRUST_E_BAD_DIGEST when its entry has no digest.
+ */
+DWORD WINTRUST_LoadCatalogMember(const CTL_INFO *ctl, DWORD encoding, const WCHAR *tag, GUID *subject, SIP_INDIRECT_DATA **data)
+{
+    CRYPTCATMEMBER member = { sizeof(member) };
+    BOOL v2 = is_version2(ctl), ret;
+    DWORD i;
+
+    *data = NULL;
+    if (!tag) return TRUST_E_NOSIGNATURE;
+    for (i = 0; i < ctl->cCTLEntry; i++) if (is_member_tag(&ctl->rgCTLEntry[i], v2, tag)) break;
+    if (i == ctl->cCTLEntry)
+    {
+        WARN("no member %s in the catalog\n", debugstr_w(tag));
+        return TRUST_E_NOSIGNATURE;
+    }
+    ret = load_member(&ctl->rgCTLEntry[i], v2, encoding, &member);
+    free(member.pwszReferenceTag);
+    if (!ret || !member.pIndirectData)
+    {
+        WARN("member %s has no digest\n", debugstr_w(tag));
+        free(member.pIndirectData);
+        return TRUST_E_BAD_DIGEST;
+    }
+    *subject = member.gSubjectType;
+    *data = member.pIndirectData;
+    return ERROR_SUCCESS;
+}
+
 /***********************************************************************
  *      CryptCATEnumerateMember  (WINTRUST.@)
  */
@@ -1001,8 +1199,6 @@ CRYPTCATMEMBER * WINAPI CryptCATEnumerateMember(HANDLE hCatalog, CRYPTCATMEMBER 
     struct cryptcat *cc = hCatalog;
     CRYPTCATMEMBER *member = prev;
     CTL_ENTRY *entry;
-    DWORD size, i;
-    WCHAR *tag;
     BOOL v2;
 
     TRACE("%p, %p\n", hCatalog, prev);
@@ -1044,130 +1240,7 @@ CRYPTCATMEMBER * WINAPI CryptCATEnumerateMember(HANDLE hCatalog, CRYPTCATMEMBER 
     /* list them backwards, like native */
     entry = &cc->inner->rgCTLEntry[cc->inner->cCTLEntry - member->dwReserved - 1];
 
-    member->sEncodedIndirectData.cbData = member->sEncodedMemberInfo.cbData = 0;
-    member->sEncodedIndirectData.pbData = member->sEncodedMemberInfo.pbData = NULL;
-    free(member->pIndirectData);
-    member->pIndirectData = NULL;
-
-    for (i = 0; i < entry->cAttribute; i++)
-    {
-        CRYPT_ATTRIBUTE *attr = entry->rgAttribute + i;
-
-        if (attr->cValue != 1)
-        {
-            ERR("Can't handle attr->cValue of %lu\n", attr->cValue);
-            continue;
-        }
-        /* native decodes the member info by the catalog's version, whichever of the two object ids it has */
-        if (!strcmp(attr->pszObjId, CAT_MEMBERINFO_OBJID) || !strcmp(attr->pszObjId, CAT_MEMBERINFO2_OBJID))
-        {
-            member->sEncodedMemberInfo.cbData = attr->rgValue->cbData;
-            member->sEncodedMemberInfo.pbData = attr->rgValue->pbData;
-
-            if (v2)
-            {
-                CAT_MEMBERINFO2 mi;
-
-                if (!decode_member_info2(attr->rgValue, &mi)) goto error;
-                member->gSubjectType = mi.SubjectGuid;
-                member->dwCertVersion = mi.dwCertVersion;
-            }
-            else
-            {
-                CAT_MEMBERINFO *mi;
-                UNICODE_STRING guid;
-                NTSTATUS status;
-
-                if (!(mi = decode_object(WVTAsn1CatMemberInfoDecode, cc->encoding,
-                                         attr->rgValue->pbData, attr->rgValue->cbData)))
-                    goto error;
-                member->dwCertVersion = mi->dwCertVersion;
-                RtlInitUnicodeString(&guid, mi->pwszSubjGuid);
-                status = RtlGUIDFromString(&guid, &member->gSubjectType);
-                free(mi);
-                if (status) goto error;
-            }
-        }
-        else if (!strcmp(attr->pszObjId, SPC_INDIRECT_DATA_OBJID))
-        {
-            /* SPC_INDIRECT_DATA_CONTENT is equal to SIP_INDIRECT_DATA */
-
-            member->sEncodedIndirectData.cbData = attr->rgValue->cbData;
-            member->sEncodedIndirectData.pbData = attr->rgValue->pbData;
-
-            free(member->pIndirectData);
-            if (!(member->pIndirectData = decode_object(WVTAsn1SpcIndirectDataContentDecode, cc->encoding,
-                                                        attr->rgValue->pbData, attr->rgValue->cbData)))
-                goto error;
-        }
-        else
-            /* this object id should probably be handled in CryptCATEnumerateAttr */
-            FIXME("unhandled object id \"%s\"\n", attr->pszObjId);
-    }
-
-    if (v2)
-    {
-        if (!member->sEncodedMemberInfo.cbData)
-        {
-            WARN("version 2 catalog entry without member info\n");
-            SetLastError(CRYPT_E_ASN1_EOD);
-            goto error;
-        }
-        /* native gives a SHA1 tag without indirect data the indirect data of a flat file with that hash */
-        if (!member->pIndirectData && entry->SubjectIdentifier.cbData == 20)
-        {
-            SIP_INDIRECT_DATA *data;
-
-            if (!(data = calloc(1, sizeof(*data) + entry->SubjectIdentifier.cbData)))
-            {
-                SetLastError(ERROR_OUTOFMEMORY);
-                goto error;
-            }
-            data->Data.pszObjId = (char *)SPC_CAB_DATA_OBJID;
-            data->DigestAlgorithm.pszObjId = (char *)szOID_OIWSEC_sha1;
-            data->Digest.cbData = entry->SubjectIdentifier.cbData;
-            data->Digest.pbData = (BYTE *)(data + 1);
-            memcpy(data->Digest.pbData, entry->SubjectIdentifier.pbData, entry->SubjectIdentifier.cbData);
-            member->pIndirectData = data;
-        }
-
-        /* the reference tag is the subject identifier (the file hash) in hexadecimal */
-        size = (2 * entry->SubjectIdentifier.cbData + 1) * sizeof(WCHAR);
-        if (!(tag = realloc(member->pwszReferenceTag, size)))
-        {
-            SetLastError(ERROR_OUTOFMEMORY);
-            goto error;
-        }
-        member->pwszReferenceTag = tag;
-        for (i = 0; i < entry->SubjectIdentifier.cbData; i++)
-        {
-            static const WCHAR hex[] = L"0123456789ABCDEF";
-
-            tag[i * 2] = hex[entry->SubjectIdentifier.pbData[i] >> 4];
-            tag[i * 2 + 1] = hex[entry->SubjectIdentifier.pbData[i] & 0xf];
-        }
-        tag[i * 2] = 0;
-        return member;
-    }
-
-    if (!member->sEncodedMemberInfo.cbData || !member->sEncodedIndirectData.cbData)
-    {
-        ERR("Corrupted catalog entry?\n");
-        SetLastError(CRYPT_E_ATTRIBUTES_MISSING);
-        goto error;
-    }
-
-    /* the reference tag of a version 1 catalog is the subject identifier, a string */
-    size = entry->SubjectIdentifier.cbData / sizeof(WCHAR);
-    if (!(tag = realloc(member->pwszReferenceTag, (size + 1) * sizeof(WCHAR))))
-    {
-        SetLastError(ERROR_OUTOFMEMORY);
-        goto error;
-    }
-    member->pwszReferenceTag = tag;
-    memcpy(tag, entry->SubjectIdentifier.pbData, size * sizeof(WCHAR));
-    tag[size] = 0;
-    return member;
+    if (load_member(entry, v2, cc->encoding, member)) return member;
 
 error:
     free(member->pIndirectData);
@@ -1403,9 +1476,7 @@ HANDLE WINAPI CryptCATOpen(WCHAR *filename, DWORD flags, HCRYPTPROV hProv,
         cc->inner = decode_inner_content(hmsg, dwEncodingType, &cc->inner_len);
         /* the version is not dwPublicVersion but that of the catalog's member list */
         if (!cc->inner || !CryptSIPRetrieveSubjectGuid(filename, NULL, &cc->subject) ||
-            !init_store(cc, filename, hProv, cc->inner->SubjectAlgorithm.pszObjId &&
-                        !strcmp(cc->inner->SubjectAlgorithm.pszObjId, szOID_CATALOG_LIST_MEMBER2) ?
-                        CRYPTCAT_VERSION_2 : CRYPTCAT_VERSION_1) ||
+            !init_store(cc, filename, hProv, is_version2(cc->inner) ? CRYPTCAT_VERSION_2 : CRYPTCAT_VERSION_1) ||
             !load_cat_attrs(cc))
         {
             CryptMsgClose(hmsg);

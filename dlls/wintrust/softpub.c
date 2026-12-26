@@ -26,6 +26,7 @@
 #include "mssip.h"
 #include "softpub.h"
 #include "winnls.h"
+#include "wintrust_priv.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(wintrust);
@@ -229,11 +230,12 @@ static BOOL hash_file_data( HANDLE file, DWORD start, DWORD end, HCRYPTHASH hash
 }
 
 /* See https://www.cs.auckland.ac.nz/~pgut001/pubs/authenticode.txt
- * for details about the hashing.
+ * for details about the hashing. An image without a signature of its own has a digest in a catalog.
  */
-static BOOL SOFTPUB_HashPEFile(HANDLE file, HCRYPTHASH hash)
+static BOOL SOFTPUB_HashPEFile(HANDLE file, HCRYPTHASH hash, BOOL allow_unsigned)
 {
-    DWORD checksum, security_dir;
+    static const BYTE pad[7];
+    DWORD checksum, security_dir, dirs;
     IMAGE_DOS_HEADER dos_header;
     union
     {
@@ -242,7 +244,7 @@ static BOOL SOFTPUB_HashPEFile(HANDLE file, HCRYPTHASH hash)
     } nt_header;
     IMAGE_DATA_DIRECTORY secdir;
     LARGE_INTEGER file_size;
-    DWORD bytes_read;
+    DWORD bytes_read, padding = 0;
     BOOL ret;
 
     if (!GetFileSizeEx(file, &file_size))
@@ -274,6 +276,7 @@ static BOOL SOFTPUB_HashPEFile(HANDLE file, HCRYPTHASH hash)
         if (bytes_read < sizeof(nt_header.nt32))
             return FALSE;
 
+        dirs         = nt_header.nt32.OptionalHeader.NumberOfRvaAndSizes;
         checksum     = dos_header.e_lfanew + FIELD_OFFSET(IMAGE_NT_HEADERS32, OptionalHeader.CheckSum);
         security_dir = dos_header.e_lfanew + FIELD_OFFSET(IMAGE_NT_HEADERS32, OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY]);
         secdir       = nt_header.nt32.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY];
@@ -283,12 +286,21 @@ static BOOL SOFTPUB_HashPEFile(HANDLE file, HCRYPTHASH hash)
         if (bytes_read < sizeof(nt_header.nt64))
             return FALSE;
 
+        dirs         = nt_header.nt64.OptionalHeader.NumberOfRvaAndSizes;
         checksum     = dos_header.e_lfanew + FIELD_OFFSET(IMAGE_NT_HEADERS64, OptionalHeader.CheckSum);
         security_dir = dos_header.e_lfanew + FIELD_OFFSET(IMAGE_NT_HEADERS64, OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY]);
         secdir       = nt_header.nt64.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY];
     }
     else
         return FALSE;
+
+    if (allow_unsigned && !secdir.VirtualAddress && !secdir.Size)
+    {
+        if (dirs <= IMAGE_DIRECTORY_ENTRY_SECURITY || file_size.HighPart)
+            return FALSE;
+        secdir.VirtualAddress = file_size.LowPart;
+        padding = -file_size.LowPart & 7;
+    }
 
     if (secdir.VirtualAddress < security_dir + sizeof(IMAGE_DATA_DIRECTORY))
         return FALSE;
@@ -302,7 +314,7 @@ static BOOL SOFTPUB_HashPEFile(HANDLE file, HCRYPTHASH hash)
     if (!hash_file_data( file, security_dir + sizeof(IMAGE_DATA_DIRECTORY), secdir.VirtualAddress, hash ))
         return FALSE;
 
-    return TRUE;
+    return !padding || CryptHashData( hash, pad, padding, 0 );
 }
 
 static DWORD SOFTPUB_VerifyImageHash(CRYPT_PROVIDER_DATA *data, HANDLE file)
@@ -315,8 +327,9 @@ static DWORD SOFTPUB_VerifyImageHash(CRYPT_PROVIDER_DATA *data, HANDLE file)
     HCRYPTHASH hash = 0;
     ALG_ID algID;
 
-    /* A catalog was never verified here and stays as it was: its content is a CTL that is not indirect data at all (KNOWN_BUGS
-     * B70). A cabinet is verified by its SIP, whatever the type of the data in its signature is. */
+    /* A catalog that is verified as a file has no digest to compare: its list is the content of the signed message itself, which
+     * the signature covers. The digest of a member is compared by SOFTPUB_VerifyCatalogMember. A cabinet is verified by its
+     * SIP, whatever the type of the data in its signature is. */
     {
         static const GUID catalog_subject = { 0xde351a43, 0x8e59, 0x11d0, { 0x8c, 0x47, 0x00, 0xc0, 0x4f, 0xc2, 0x95, 0xee }};
         static const GUID cab_subject = { 0xc689aaba, 0x8e78, 0x11d0, { 0x8c, 0x47, 0x00, 0xc0, 0x4f, 0xc2, 0x95, 0xee }};
@@ -364,7 +377,7 @@ static DWORD SOFTPUB_VerifyImageHash(CRYPT_PROVIDER_DATA *data, HANDLE file)
         goto done;
     }
 
-    if (!SOFTPUB_HashPEFile(file, hash))
+    if (!SOFTPUB_HashPEFile(file, hash, FALSE))
     {
         err = TRUST_E_NOSIGNATURE;
         goto done;
@@ -402,6 +415,95 @@ done:
     return err;
 }
 
+
+/* Computes the digest of a catalog's member as its entry says: of an image without its signature, or of all of a file. */
+static BOOL SOFTPUB_HashMember(HANDLE file, const GUID *subject, ALG_ID alg, BYTE *digest, DWORD *len)
+{
+    static const GUID pe_subject = { 0xc689aab8, 0x8e78, 0x11d0, { 0x8c, 0x47, 0x00, 0xc0, 0x4f, 0xc2, 0x95, 0xee }};
+    static const GUID flat_subject = { 0xde351a42, 0x8e59, 0x11d0, { 0x8c, 0x47, 0x00, 0xc0, 0x4f, 0xc2, 0x95, 0xee }};
+    HCRYPTPROV prov;
+    HCRYPTHASH hash;
+    LARGE_INTEGER size;
+    BOOL ret = FALSE;
+
+    if (!CryptAcquireContextW(&prov, NULL, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_VERIFYCONTEXT)) return FALSE;
+    if (CryptCreateHash(prov, alg, 0, 0, &hash))
+    {
+        if (IsEqualGUID(subject, &pe_subject))
+            ret = SOFTPUB_HashPEFile(file, hash, TRUE);
+        else if (IsEqualGUID(subject, &flat_subject))
+            ret = GetFileSizeEx(file, &size) && !size.HighPart && hash_file_data(file, 0, size.LowPart, hash);
+        else
+            FIXME("cannot compute the digest of subject type %s\n", debugstr_guid(subject));
+        ret = ret && CryptGetHashParam(hash, HP_HASHVAL, digest, len, 0);
+        CryptDestroyHash(hash);
+    }
+    CryptReleaseContext(prov, 0);
+    return ret;
+}
+
+/* Compares the member file of a catalog with the digest that the catalog has for its tag. A digest that cannot be computed is
+ * a bad one. What each combination of tag, file and hash gives was measured on Windows (tests/uwp/signature/cattrust.c in
+ * WineExplorer). */
+static DWORD SOFTPUB_VerifyCatalogMember(CRYPT_PROVIDER_DATA *data)
+{
+    const WINTRUST_CATALOG_INFO *info = data->pWintrustData->pCatalog;
+    HANDLE file = info->hMemberFile, opened = NULL;
+    SIP_INDIRECT_DATA *indirect;
+    BYTE digest[64];
+    DWORD err, len = sizeof(digest), size;
+    ALG_ID alg;
+    GUID subject;
+    char oid[sizeof(szOID_CTL)];
+
+    /* only a CTL is a list of members */
+    size = sizeof(oid);
+    if (!CryptMsgGetParam(data->hMsg, CMSG_INNER_CONTENT_TYPE_PARAM, 0, oid, &size) || strcmp(oid, szOID_CTL))
+        return TRUST_E_NOSIGNATURE;
+
+    /* a file that is named has to be there, also when the caller gives its hash */
+    if (file == INVALID_HANDLE_VALUE) file = NULL;
+    if (!file && info->pcwszMemberFilePath)
+    {
+        file = CreateFileW(info->pcwszMemberFilePath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        if (file == INVALID_HANDLE_VALUE)
+        {
+            WARN("cannot open %s, error %lu\n", debugstr_w(info->pcwszMemberFilePath), GetLastError());
+            return CRYPT_E_FILE_ERROR;
+        }
+        opened = file;
+    }
+
+    if ((err = WINTRUST_LoadCatalogMember((const CTL_INFO *)data->pPDSip->psIndirectData, data->dwEncoding,
+                                          info->pcwszMemberTag, &subject, &indirect)))
+        goto done;
+
+    err = TRUST_E_BAD_DIGEST;
+    if (info->pbCalculatedFileHash && info->cbCalculatedFileHash)
+    {
+        /* without a catalog administrator context, which knows the algorithm, the caller's hash is a SHA1 one */
+        if (info->cbCalculatedFileHash != 20 &&
+            !(WVT_ISINSTRUCT(WINTRUST_CATALOG_INFO, info->cbStruct, hCatAdmin) && info->hCatAdmin))
+            err = TRUST_E_NOSIGNATURE;
+        else if (info->cbCalculatedFileHash == indirect->Digest.cbData &&
+                 !memcmp(info->pbCalculatedFileHash, indirect->Digest.pbData, indirect->Digest.cbData))
+            err = ERROR_SUCCESS;
+        goto done;
+    }
+    if (!file) goto done;
+
+    if (!indirect->DigestAlgorithm.pszObjId || !(alg = CertOIDToAlgId(indirect->DigestAlgorithm.pszObjId)))
+        FIXME("unknown digest algorithm %s\n", debugstr_a(indirect->DigestAlgorithm.pszObjId));
+    else if (SOFTPUB_HashMember(file, &subject, alg, digest, &len) && len == indirect->Digest.cbData &&
+             !memcmp(digest, indirect->Digest.pbData, len))
+        err = ERROR_SUCCESS;
+
+done:
+    if (opened) CloseHandle(opened);
+    if (err) WARN("member %s: %08lx\n", debugstr_w(info->pcwszMemberTag), err);
+    free(indirect);
+    return err;
+}
 
 static DWORD SOFTPUB_CreateStoreFromMessage(CRYPT_PROVIDER_DATA *data)
 {
@@ -588,10 +690,7 @@ static DWORD SOFTPUB_LoadCatalogMessage(CRYPT_PROVIDER_DATA *data)
     HANDLE catalog = INVALID_HANDLE_VALUE;
 
     if (!data->pWintrustData->pCatalog)
-    {
-        SetLastError(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
+        return ERROR_INVALID_PARAMETER;
     catalog = CreateFileW(data->pWintrustData->pCatalog->pcwszCatalogFilePath,
      GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
      NULL);
@@ -615,7 +714,9 @@ static DWORD SOFTPUB_LoadCatalogMessage(CRYPT_PROVIDER_DATA *data)
     if (err)
         goto error;
     err = SOFTPUB_DecodeInnerContent(data);
-    /* FIXME: this loads the catalog file, but doesn't validate the member. */
+    if (err)
+        goto error;
+    err = SOFTPUB_VerifyCatalogMember(data);
 error:
     CloseHandle(catalog);
     return err;
@@ -646,6 +747,10 @@ HRESULT WINAPI SoftpubLoadMessage(CRYPT_PROVIDER_DATA *data)
         err = ERROR_INVALID_PARAMETER;
     }
 
+    /* asked about the hash alone, native has one answer to whatever is wrong */
+    if (err && data->pWintrustData->dwUnionChoice != WTD_CHOICE_CERT &&
+        (data->pWintrustData->dwProvFlags & WTD_HASH_ONLY_FLAG))
+        err = TRUST_E_NOSIGNATURE;
     if (err)
         data->padwTrustStepErrors[TRUSTERROR_STEP_FINAL_OBJPROV] = err;
     TRACE("returning %ld (%08lx)\n", !err ? S_OK : S_FALSE,
