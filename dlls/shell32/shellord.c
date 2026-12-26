@@ -2026,7 +2026,8 @@ struct object_properties
 };
 
 /* As on Windows the pages have a thread of their own: SHObjectProperties() returns at once, and neither a file that does not answer
- * nor an open window holds up the caller. */
+ * nor an open window holds up the caller, so whether there is such a file is asked here and not before. The caller's window is not the
+ * owner: that would tie the input of both threads together. */
 static DWORD CALLBACK object_properties_thread(void *arg)
 {
     struct object_properties *props = arg;
@@ -2065,7 +2066,6 @@ static BOOL show_file_properties(const WCHAR *path)
     struct object_properties *props;
     HANDLE thread;
 
-    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return FALSE;
     if (!(props = malloc(offsetof(struct object_properties, path[wcslen(path) + 1])))) return FALSE;
     wcscpy(props->path, path);
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (const WCHAR *)object_properties_thread, &props->module))

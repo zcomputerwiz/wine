@@ -1239,6 +1239,7 @@ error:
 
 static void get_filetype(LPCITEMIDLIST pidl, WCHAR filetype[MAX_PATH])
 {
+    filetype[0] = 0;
     if (_ILIsValue(pidl))
     {
         char ext[64], filetypeA[64];
@@ -1256,6 +1257,10 @@ static void get_filetype(LPCITEMIDLIST pidl, WCHAR filetype[MAX_PATH])
     else if (_ILIsFolder(pidl))
     {
         wcscpy(filetype, L"Folder");
+    }
+    else if (_ILIsDrive(pidl))
+    {
+        wcscpy(filetype, L"Drive");
     }
     else if (_ILIsSpecialFolder(pidl))
     {
