@@ -145,6 +145,22 @@ static inline DWORD wex_pipe_transact( HANDLE pipe, const void *request, DWORD r
     return wex_pipe_io( pipe, FALSE, reply, reply_max, reply_size, event, timeout_ms );
 }
 
+/* wex_pipe_transact with one deadline for the write and the read together. *sent says whether the request has been written: after
+ * that a failure, the deadline included, leaves open whether the server has done what was asked. */
+static inline DWORD wex_pipe_transact_deadline( HANDLE pipe, const void *request, DWORD request_size, void *reply,
+                                                DWORD reply_max, DWORD *reply_size, HANDLE event, DWORD timeout_ms, BOOL *sent )
+{
+    DWORD err, done, start = GetTickCount(), elapsed;
+
+    *reply_size = 0;
+    *sent = FALSE;
+    if ((err = wex_pipe_io( pipe, TRUE, (void *)request, request_size, &done, event, timeout_ms ))) return err;
+    if (done != request_size) return ERROR_WRITE_FAULT;
+    *sent = TRUE;
+    elapsed = GetTickCount() - start;
+    return wex_pipe_io( pipe, FALSE, reply, reply_max, reply_size, event, elapsed < timeout_ms ? timeout_ms - elapsed : 0 );
+}
+
 /* Open a client end: overlapped, message mode, not inheritable (the connection dies with the process). Waits up to
  * timeout_ms for a free instance. Returns INVALID_HANDLE_VALUE with the last error set. */
 static inline HANDLE wex_pipe_connect( const WCHAR *name, DWORD timeout_ms )

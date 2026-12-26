@@ -110,6 +110,24 @@ static BOOL write_full( HANDLE h, const void *buffer, DWORD size )
     return TRUE;
 }
 
+/* wait until SIZE bytes can be read, or the other end is gone (the read then says so); FALSE when TIMEOUT_MS are over */
+static BOOL wait_readable( HANDLE pipe, DWORD size, DWORD timeout_ms )
+{
+    DWORD avail, start = GetTickCount(), pause = 1;
+
+    while (PeekNamedPipe( pipe, NULL, 0, NULL, &avail, NULL ) && avail < size)
+    {
+        if (GetTickCount() - start >= timeout_ms)
+        {
+            SetLastError( ERROR_TIMEOUT );
+            return FALSE;
+        }
+        Sleep( pause );
+        if (pause < 50) pause *= 2;
+    }
+    return TRUE;
+}
+
 /* one PDU from a message-mode pipe: the header, then the rest of the fragment */
 static BYTE *read_pdu( HANDLE h, DWORD *size )
 {
@@ -521,19 +539,32 @@ static DWORD WINAPI client_reader( void *arg )
     return 0;
 }
 
-/* the install's log: why a SYSTEM action fails */
-static void log_failure( MSIPACKAGE *package, const WCHAR *what, DWORD err )
+/* a line in the install's log */
+static void log_text( MSIPACKAGE *package, const WCHAR *text )
 {
-    WCHAR text[256];
     MSIRECORD *rec;
 
-    swprintf( text, ARRAY_SIZE(text), L"WexMsiServer (SYSTEM custom actions): %s (%lu); the action fails", what, err );
-    ERR( "%s\n", debugstr_w(text) );
     if (!(rec = MSI_CreateRecord( 0 ))) return;
     MSI_RecordSetStringW( rec, 0, text );
     MSI_ProcessMessage( package, INSTALLMESSAGE_INFO, rec );
     msiobj_release( &rec->hdr );
 }
+
+/* the install's log: why a SYSTEM action fails */
+static void log_failure( MSIPACKAGE *package, const WCHAR *what, DWORD err )
+{
+    WCHAR text[256];
+
+    swprintf( text, ARRAY_SIZE(text), L"WexMsiServer (SYSTEM custom actions): %s (%lu); the action fails", what, err );
+    ERR( "%s\n", debugstr_w(text) );
+    log_text( package, text );
+}
+
+/* how long the start of a host may take: session 0's services to come (an update starts them again, and they start with the
+ * boot), then the service's answer, then the host. What runs in the host afterwards has no limit */
+#define SERVICE_WAIT_MS 15000
+#define ANSWER_WAIT_MS  60000
+#define READY_WAIT_MS   60000
 
 UINT msi_syshost_connect( MSIPACKAGE *package, DWORD arch )
 {
@@ -542,7 +573,8 @@ UINT msi_syshost_connect( MSIPACKAGE *package, DWORD arch )
     struct msi_syshost *host;
     unsigned int index = (arch == SCS_64BIT_BINARY), tries;
     UINT32 status;
-    DWORD err;
+    DWORD err, start = GetTickCount();
+    WCHAR text[128];
     BYTE *data;
     HANDLE pipe;
 
@@ -579,6 +611,12 @@ UINT msi_syshost_connect( MSIPACKAGE *package, DWORD arch )
         }
         if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
         {
+            if (GetTickCount() - start < SERVICE_WAIT_MS)
+            {
+                Sleep( 250 );
+                tries--;
+                continue;
+            }
             log_failure( package, L"the session 0 service wexmsiserver is not running", err );
             return err;
         }
@@ -594,9 +632,10 @@ UINT msi_syshost_connect( MSIPACKAGE *package, DWORD arch )
     request.flags = WEX_MSISYS_PER_MACHINE;  /* msi_syshost_wanted: package->Context is MSIINSTALLCONTEXT_MACHINE */
     if (package->ProductCode) lstrcpynW( request.product, package->ProductCode, ARRAY_SIZE(request.product) );
     if (package->PackagePath) lstrcpynW( request.package, package->PackagePath, ARRAY_SIZE(request.package) );
-    if (!write_full( pipe, &request, sizeof(request) ) || !read_full( pipe, &status, sizeof(status) ))
+    if (!write_full( pipe, &request, sizeof(request) ) || !wait_readable( pipe, sizeof(status), ANSWER_WAIT_MS ) ||
+        !read_full( pipe, &status, sizeof(status) ))
     {
-        ERR( "the session 0 service did not answer: %lu\n", GetLastError() );
+        log_failure( package, L"the service did not answer", GetLastError() );
         CloseHandle( pipe );
         return ERROR_BROKEN_PIPE;
     }
@@ -607,14 +646,19 @@ UINT msi_syshost_connect( MSIPACKAGE *package, DWORD arch )
         CloseHandle( pipe );
         return status;
     }
-    if (!(data = read_frame( pipe, &frame )) || frame.type != WEX_MSISYS_READY ||
-            frame.size != sizeof(struct wex_msisys_ready))
+    /* a host that is ready only after this finds the pipe closed: it ends and runs nothing */
+    data = NULL;
+    if (!wait_readable( pipe, sizeof(frame), READY_WAIT_MS ) || !(data = read_frame( pipe, &frame )) ||
+        frame.type != WEX_MSISYS_READY || frame.size != sizeof(struct wex_msisys_ready))
     {
-        ERR( "the SYSTEM host did not start\n" );
+        log_failure( package, L"the SYSTEM host did not start", GetLastError() );
         free( data );
         CloseHandle( pipe );
         return ERROR_BROKEN_PIPE;
     }
+    swprintf( text, ARRAY_SIZE(text), L"WexMsiServer (SYSTEM custom actions): the host started after %lu ms", GetTickCount() - start );
+    TRACE( "%s\n", debugstr_w(text) );
+    log_text( package, text );
 
     if (!(host = calloc( 1, sizeof(*host) )))
     {
