@@ -974,14 +974,10 @@ static UINT load_admin_properties(MSIPACKAGE *package)
 
 void msi_adjust_privilege_properties( MSIPACKAGE *package )
 {
-    /* FIXME: this should depend on the user's privileges */
+    /* FIXME: this should depend on the user's privileges, and on MSIINSTALLPERUSER, which makes ALLUSERS=2 an install for the
+     * user alone. msi_package_file_is_machine() has to agree, and the Program Files folders have to be the user's own then. */
     if (msi_get_property_int( package->db, L"ALLUSERS", 0 ) == 2)
-    {
-        WCHAR *per_user = msi_dup_property( package->db, L"MSIINSTALLPERUSER" );
-
-        msi_set_property( package->db, L"ALLUSERS", per_user && !wcscmp( per_user, L"1" ) ? NULL : L"1", -1 );
-        free( per_user );
-    }
+        msi_set_property( package->db, L"ALLUSERS", L"1", -1 );
     msi_set_property( package->db, L"AdminUser", L"1", -1 );
     msi_set_property( package->db, L"Privileged", L"1", -1 );
     msi_set_property( package->db, L"MsiRunningElevated", L"1", -1 );

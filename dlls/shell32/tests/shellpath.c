@@ -33,6 +33,7 @@
 #include "knownfolders.h"
 #include "shellapi.h"
 #include "wine/test.h"
+#include "wine/wex_place.h"
 
 #include "initguid.h"
 
@@ -3264,6 +3265,51 @@ static void test_pictures_subfolders(void)
     CoTaskMemFree(pictures);
 }
 
+/* the folder windows (iconasync.c) and WineExplorer's desktop both go by this */
+static void test_wex_get_place(void)
+{
+    static const struct { const WCHAR *path, *place; } tests[] =
+    {
+        { NULL, L"local" },
+        { L"", L"local" },
+        { L"shell32.dll", L"local" },
+        { L"\\\\Server\\Share\\a.exe", L"\\\\server" },
+        { L"\\\\server\\other", L"\\\\server" },
+        { L"\\\\server", L"\\\\server" },
+        { L"\\\\?\\UNC\\Server\\share\\a.exe", L"\\\\server" },
+        { L"\\\\?\\C:\\One\\Two\\three\\a.exe", L"c:\\one\\two" },
+        { L"D:\\one\\two\\a.exe", L"d:" },
+        { L"D:", L"d:" },
+        { L"C:\\a.exe", L"c:" },
+        { L"C:\\One\\a.exe", L"c:\\one" },
+        { L"C:\\One\\Two\\a.exe", L"c:\\one\\two" },
+        { L"C:\\One\\Two\\three\\a.exe", L"c:\\one\\two" },
+        { L"C:\\\\One\\\\Two\\a.exe", L"c:\\one\\two" },
+        { L"z:/mnt/Disk/a.exe", L"z:\\mnt\\disk" },
+        { L"Z:\\mnt\\disk\\", L"z:\\mnt\\disk" },
+        { L"Z:\\mnt\\disk", L"z:\\mnt" },
+        { L"C:\\a long name that does not fit in\\b\\c", L"c:" },
+        { L"\\\\a-server-with-a-long-name\\share", L"\\\\a-server-with-" },
+    };
+    WCHAR place[MAX_PATH];
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        BOOL short_buffer = i >= ARRAY_SIZE(tests) - 2;
+
+        winetest_push_context("%u: %s", i, debugstr_w(tests[i].path));
+        memset(place, 0xcc, sizeof(place));
+        wex_get_place(tests[i].path, place, short_buffer ? 17 : ARRAY_SIZE(place));
+        if (short_buffer && tests[i].path[0] == 'C')
+            ok(!wcsncmp(place, L"c:\\a long name th", 16) && wcslen(place) == 16, "got %s\n", debugstr_w(place));
+        else
+            ok(!wcscmp(place, tests[i].place), "got %s\n", debugstr_w(place));
+        if (short_buffer) ok(place[17] == 0xcccc, "written past the end\n");
+        winetest_pop_context();
+    }
+}
+
 START_TEST(shellpath)
 {
     if (!init()) return;
@@ -3276,6 +3322,7 @@ START_TEST(shellpath)
     else
     {
         /* first test various combinations of parameters: */
+        test_wex_get_place();
         test_parameters();
 
         /* check known values: */

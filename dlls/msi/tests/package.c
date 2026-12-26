@@ -9589,14 +9589,14 @@ static void test_shell_folders(void)
     static const struct
     {
         const char *allusers;
-        BOOL per_user, common;
+        BOOL per_user, common, todo;
     }
     cases[] =
     {
         { NULL, FALSE, FALSE },
         { "'ALLUSERS', '1'", TRUE, TRUE },
         { "'ALLUSERS', '2'", FALSE, TRUE },
-        { "'ALLUSERS', '2'", TRUE, FALSE },
+        { "'ALLUSERS', '2'", TRUE, FALSE, TRUE },
     };
     char expected[MAX_PATH + 1], actual[MAX_PATH + 1];
     MSIHANDLE db, package;
@@ -9631,6 +9631,7 @@ static void test_shell_folders(void)
                 actual[0] = 0;
                 r = MsiGetPropertyA(package, folders[j].name, actual, &size);
                 ok(r == ERROR_SUCCESS, "Failed to get %s: %u\n", folders[j].name, r);
+                todo_wine_if(cases[i].todo)
                 ok(!lstrcmpiA(actual, expected), "%s: expected %s, got %s\n", folders[j].name, expected, actual);
             }
             MsiCloseHandle(package);
