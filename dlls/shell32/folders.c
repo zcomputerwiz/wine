@@ -324,8 +324,14 @@ static HRESULT WINAPI IExtractIconW_fnGetIconLocation(IExtractIconW * iface, UIN
 	      if (!lstrcmpA("%1", sTemp))		/* icon is in the file */
 	      {
 		if (uFlags & GIL_ASYNC)
-		    return E_PENDING;
-		if (uFlags & GIL_DEFAULTICON)
+		{
+		    /* in the cache already: no general picture first */
+		    SHGetPathFromIDListW(This->pidl, szIconFile);
+		    if (SIC_LookupIconIndex(szIconFile, 0, uFlags & GIL_FORSHORTCUT) == INVALID_INDEX)
+		        return E_PENDING;
+		    *piIndex = 0;
+		}
+		else if (uFlags & GIL_DEFAULTICON)
 		{
 		    char ext[MAX_PATH];
 		    lstrcpynW(szIconFile, swShell32Name, cchMax);
