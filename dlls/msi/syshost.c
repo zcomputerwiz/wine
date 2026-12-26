@@ -56,6 +56,7 @@
 #include "wine/list.h"
 #include "wine/wex_eventlog.h"
 #include "wine/wex_msisys.h"
+#include "wine/wex_session0_use.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(msi);
 
@@ -520,22 +521,6 @@ static DWORD WINAPI client_reader( void *arg )
     return 0;
 }
 
-/* whether this prefix has a session 0: its service manager's pipe is reachable through the bridge (a plain prefix
- * or development mode has no session 0, and the bridge answers "not found" for any name) */
-static BOOL session0_present(void)
-{
-    HANDLE pipe = CreateFileW( L"\\\\.\\pipe\\WexSession0\\svcctl", GENERIC_READ | GENERIC_WRITE, 0, NULL,
-                               OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL );
-
-    if (pipe != INVALID_HANDLE_VALUE)
-    {
-        CloseHandle( pipe );
-        return TRUE;
-    }
-    /* fail closed: only "not found" means no session 0 (busy, access denied and the rest mean it is there) */
-    return GetLastError() != ERROR_FILE_NOT_FOUND && GetLastError() != ERROR_PATH_NOT_FOUND;
-}
-
 /* the install's log: why a SYSTEM action fails */
 static void log_failure( MSIPACKAGE *package, const WCHAR *what, DWORD err )
 {
@@ -586,7 +571,7 @@ UINT msi_syshost_connect( MSIPACKAGE *package, DWORD arch )
                             SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL );
         if (pipe != INVALID_HANDLE_VALUE) break;
         err = GetLastError();
-        if ((err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) && !session0_present())
+        if ((err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) && !wex_uses_session0())
         {
             WARN( "no session 0: actions without impersonation run as the installing user\n" );
             package->syshost_unavailable = 1;
