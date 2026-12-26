@@ -73,6 +73,7 @@ extern struct token *token_create_first_interactive( unsigned int session_id );
 /* copy the authentication (logon) id from src to dst */
 extern void token_copy_auth_id( struct token *dst, const struct token *src );
 extern int token_service_account( const struct token *token );
+extern int token_user_service_account( const struct token *token );
 extern int token_is_session_service( struct token *token );
 extern int token_is_elevated( struct token *token );
 extern int token_keeps_system_group( struct token *token );
@@ -117,6 +118,7 @@ extern struct token *token_create_session_user( const unsigned int subauth[5], i
 extern unsigned int token_launch_session( struct token *token );
 extern int token_launch_unchanged( struct token *token );
 extern int token_is_link_bound( struct token *token );
+extern unsigned int token_link_session( struct token *token );
 /* WineExplorer: link-bound tokens (session0.c's link_bound_token) */
 #define LINK_POLICY_ADMIN  1   /* session 0's record: the account is an administrator */
 #define LINK_POLICY_MAPPED 2   /* the user was a session's system role, now the account */
@@ -196,7 +198,6 @@ extern int proxy_set_sd( struct object *obj, const struct security_descriptor *s
  * is fixed for the server's life (elevation_fix, B84, B115) */
 extern int elevation_helper_unset(void);
 extern void elevation_fix( int enforced );
-extern int uwp_compatibility_enabled( const struct sid *user );
 static inline int elevation_enforced(void) { return !elevation_helper_unset(); }
 extern int object_is_registry_key( struct object *obj );
 extern struct security_descriptor *pipe_client_sd( struct object *obj );

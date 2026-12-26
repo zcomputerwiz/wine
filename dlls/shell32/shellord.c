@@ -2019,6 +2019,70 @@ INT WINAPI SHHandleUpdateImage(LPCITEMIDLIST pidlExtra)
     return -1;
 }
 
+struct object_properties
+{
+    HMODULE module;
+    WCHAR path[1];
+};
+
+/* As on Windows the pages have a thread of their own: SHObjectProperties() returns at once, and neither a file that does not answer
+ * nor an open window holds up the caller, so whether there is such a file is asked here and not before. The caller's window is not the
+ * owner: that would tie the input of both threads together. */
+static DWORD CALLBACK object_properties_thread(void *arg)
+{
+    struct object_properties *props = arg;
+    HMODULE module = props->module;
+    CMINVOKECOMMANDINFO info = {.cbSize = sizeof(info), .lpVerb = "properties", .nShow = SW_SHOWNORMAL};
+    IContextMenu *menu;
+    IShellFolder *folder;
+    LPCITEMIDLIST child;
+    ITEMIDLIST *pidl;
+    HRESULT hr = OleInitialize(NULL);
+
+    if (SUCCEEDED(hr))
+    {
+        if (SUCCEEDED(hr = SHParseDisplayName(props->path, NULL, &pidl, 0, NULL)))
+        {
+            if (SUCCEEDED(hr = SHBindToParent(pidl, &IID_IShellFolder, (void **)&folder, &child)))
+            {
+                if (SUCCEEDED(hr = IShellFolder_GetUIObjectOf(folder, NULL, 1, &child, &IID_IContextMenu, NULL, (void **)&menu)))
+                {
+                    hr = IContextMenu_InvokeCommand(menu, &info);
+                    IContextMenu_Release(menu);
+                }
+                IShellFolder_Release(folder);
+            }
+            ILFree(pidl);
+        }
+        OleUninitialize();
+    }
+    if (FAILED(hr)) WARN("No properties of %s, hr %#lx.\n", debugstr_w(props->path), hr);
+    free(props);
+    FreeLibraryAndExitThread(module, 0);
+}
+
+static BOOL show_file_properties(const WCHAR *path)
+{
+    struct object_properties *props;
+    HANDLE thread;
+
+    if (!(props = malloc(offsetof(struct object_properties, path[wcslen(path) + 1])))) return FALSE;
+    wcscpy(props->path, path);
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (const WCHAR *)object_properties_thread, &props->module))
+    {
+        free(props);
+        return FALSE;
+    }
+    if (!(thread = CreateThread(NULL, 0, object_properties_thread, props, 0, NULL)))
+    {
+        FreeLibrary(props->module);
+        free(props);
+        return FALSE;
+    }
+    CloseHandle(thread);
+    return TRUE;
+}
+
 BOOL WINAPI SHObjectProperties(HWND hwnd, DWORD dwType, LPCWSTR szObject, LPCWSTR szPage)
 {
     TRACE("%p, 0x%08lx, %s, %s\n", hwnd, dwType, debugstr_w(szObject), debugstr_w(szPage));
@@ -2028,6 +2092,12 @@ BOOL WINAPI SHObjectProperties(HWND hwnd, DWORD dwType, LPCWSTR szObject, LPCWST
     {
         show_recycle_bin_properties(hwnd);
         return TRUE;
+    }
+
+    if (dwType == SHOP_FILEPATH && szObject)
+    {
+        if (szPage) FIXME("start page %s is ignored\n", debugstr_w(szPage));
+        return show_file_properties(szObject);
     }
 
     FIXME("%p, 0x%08lx, %s, %s - stub\n", hwnd, dwType, debugstr_w(szObject), debugstr_w(szPage));

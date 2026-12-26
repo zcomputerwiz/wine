@@ -373,7 +373,7 @@ static HRESULT WINAPI ras_stream_Read(IStream *iface, void *data, ULONG size, UL
     struct waiter *waiter;
     IBuffer *result;
     UINT32 length = 0;
-    UINT64 saved;
+    UINT64 saved, end;
     BYTE *bytes;
     HRESULT hr;
 
@@ -382,6 +382,9 @@ static HRESULT WINAPI ras_stream_Read(IStream *iface, void *data, ULONG size, UL
     if (read) *read = 0;
     if (!impl->input) return STG_E_ACCESSDENIED;
     if (!size) return S_OK;
+    /* at the end the stream is not asked: .NET's stream over memory answers E_INVALIDARG there, and Windows' wrapper over
+     * it S_FALSE */
+    if (SUCCEEDED(IRandomAccessStream_get_Size(impl->stream, &end)) && impl->position >= end) return S_FALSE;
     if (FAILED(hr = memory_buffer_create(data, size, 0, &buffer))) return hr;
     if (!(waiter = waiter_create(&IID_IAsyncOperationWithProgressCompletedHandler_IBuffer_UINT32)))
     {

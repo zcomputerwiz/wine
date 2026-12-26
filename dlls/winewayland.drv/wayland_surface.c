@@ -221,7 +221,7 @@ static void xdg_toplevel_handle_configure(void *private,
         /* the compositor places a maximized, fullscreen or tiled window itself and need not report it: the last
          * reported zone position no longer proves where the window is (wayland_zone_place) */
         if ((config_state ^ surface->pending.state) & ~WAYLAND_SURFACE_CONFIG_STATE_RESIZING)
-            surface->zone_has_reported = FALSE;
+            surface->zone_has_reported = surface->zone_following = FALSE;
         surface->pending.state = config_state;
         surface->pending.activated = activated;
     }

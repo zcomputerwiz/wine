@@ -559,6 +559,36 @@ static DWORD reg_query_dword(HKEY hkey, const WCHAR *name)
     return val;
 }
 
+static BOOL query_live_cups_printer(const WCHAR *name)
+{
+    /* Layout matches struct cups_printer_status_info in dlls/winspool.drv/wspool.h. */
+    struct
+    {
+        int exists;
+        int is_default;
+        int is_paused;
+        int accepting_jobs;
+        int pstate;
+        unsigned int queued_jobs;
+        WCHAR name[256];
+        WCHAR comment[256];
+        WCHAR location[256];
+        WCHAR model[256];
+        WCHAR device_uri[512];
+        WCHAR state_reasons[256];
+    } st;
+    BOOL (CDECL *pget_status)(const WCHAR *, void *);
+    HMODULE hwinspool;
+
+    if (!name || !name[0]) return FALSE;
+    hwinspool = GetModuleHandleW(L"winspool.drv");
+    if (!hwinspool) return FALSE;
+    pget_status = (void *)GetProcAddress(hwinspool, "__wine_cups_get_printer_status");
+    if (!pget_status) return FALSE;
+    memset(&st, 0, sizeof(st));
+    return pget_status(name, &st) && st.exists;
+}
+
 static printer_info_t* get_printer_info(const WCHAR *name)
 {
     HKEY hkey, hprinter = NULL;
@@ -574,29 +604,63 @@ static printer_info_t* get_printer_info(const WCHAR *name)
     }
 
     ret = RegCreateKeyW(HKEY_LOCAL_MACHINE, printersW, &hkey);
-    if (ret == ERROR_SUCCESS)
-        ret = RegOpenKeyW(hkey, name, &hprinter);
-    RegCloseKey(hkey);
     if (ret != ERROR_SUCCESS)
+        ret = RegOpenKeyExW(HKEY_LOCAL_MACHINE, printersW, 0, KEY_READ, &hkey);
+    if (ret == ERROR_SUCCESS)
     {
-        LeaveCriticalSection(&printers_cs);
-        return NULL;
+        ret = RegOpenKeyExW(hkey, name, 0, KEY_READ, &hprinter);
+        RegCloseKey(hkey);
     }
 
     info = calloc(1, sizeof(*info));
     if (!info)
     {
         LeaveCriticalSection(&printers_cs);
-        RegCloseKey(hprinter);
+        if (hprinter) RegCloseKey(hprinter);
         return NULL;
     }
 
-    info->name = wcsdup(name);
-    info->port = reg_query_value(hprinter, L"Port");
-    info->print_proc = reg_query_value(hprinter, L"Print Processor");
-    info->datatype = reg_query_value(hprinter, L"Datatype");
-    info->attributes = reg_query_dword(hprinter, L"Attributes");
-    RegCloseKey(hprinter);
+    if (ret == ERROR_SUCCESS)
+    {
+        info->name = wcsdup(name);
+        info->port = reg_query_value(hprinter, L"Port");
+        info->print_proc = reg_query_value(hprinter, L"Print Processor");
+        info->datatype = reg_query_value(hprinter, L"Datatype");
+        info->attributes = reg_query_dword(hprinter, L"Attributes");
+        RegCloseKey(hprinter);
+    }
+    else
+    {
+        size_t port_len;
+
+        /* Release lock before calling into winspool's CUPS helper. */
+        LeaveCriticalSection(&printers_cs);
+        if (!query_live_cups_printer(name))
+        {
+            free(info);
+            return NULL;
+        }
+        EnterCriticalSection(&printers_cs);
+
+        /* Re-check in case another thread populated it while unlocked. */
+        {
+            printer_info_t *existing = find_printer_info(name, -1);
+            if (existing)
+            {
+                free(info);
+                LeaveCriticalSection(&printers_cs);
+                return existing;
+            }
+        }
+
+        port_len = ARRAY_SIZE(L"CUPS:") + wcslen(name);
+        info->name = wcsdup(name);
+        info->port = malloc(port_len * sizeof(WCHAR));
+        if (info->port) swprintf(info->port, port_len, L"CUPS:%ls", name);
+        info->print_proc = wcsdup(L"wineps");
+        info->datatype = wcsdup(L"RAW");
+        info->attributes = PRINTER_ATTRIBUTE_LOCAL;
+    }
 
     if (!info->name || !info->port || !info->print_proc || !info->datatype)
     {
@@ -850,7 +914,7 @@ static monitor_t * monitor_load(LPCWSTR name, LPWSTR dllname)
         if (regroot) {
             lstrcpyW(regroot, monitorsW);
             lstrcatW(regroot, name);
-            if (RegOpenKeyW(HKEY_LOCAL_MACHINE, regroot, &hroot) == ERROR_SUCCESS) {
+            if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, regroot, 0, KEY_READ, &hroot) == ERROR_SUCCESS) {
                 /* Get the Driver from the Registry */
                 if (!driver)
                     driver = reg_query_value(hroot, L"Driver");
@@ -858,6 +922,9 @@ static monitor_t * monitor_load(LPCWSTR name, LPWSTR dllname)
             else
                 WARN("%s not found\n", debugstr_w(regroot));
         }
+
+        if (!driver && name && !lstrcmpW(name, L"Local Port"))
+            driver = wcsdup(L"localspl.dll");
 
         pm->name = wcsdup(name);
         pm->dllname = wcsdup(driver);
@@ -1487,7 +1554,8 @@ static HKEY open_driver_reg(LPCWSTR pEnvironment)
 
     if (buffer) {
         wsprintfW(buffer, fmt_driversW, env->envname, env->versionregpath);
-        RegCreateKeyW(HKEY_LOCAL_MACHINE, buffer, &retval);
+        if (RegCreateKeyW(HKEY_LOCAL_MACHINE, buffer, &retval) != ERROR_SUCCESS)
+            RegOpenKeyExW(HKEY_LOCAL_MACHINE, buffer, 0, KEY_READ, &retval);
         free(buffer);
     }
     return retval;
@@ -3215,12 +3283,20 @@ static BOOL WINAPI fpEnumForms( HANDLE printer, DWORD level, BYTE *form, DWORD s
     return TRUE;
 }
 
+/* Each program counts its jobs from 1 and all use the same folder: the process is part of the name. */
+#define SPOOL_NAME_LEN 20
+
+static void format_spool_name(DWORD job_id, WCHAR *buf)
+{
+    swprintf(buf, SPOOL_NAME_LEN, L"%04lx%05lu.SPL", GetCurrentProcessId(), job_id);
+}
+
 static size_t get_spool_filename(DWORD job_id, WCHAR *buf, size_t len)
 {
     static const WCHAR spool_path[] = L"spool\\PRINTERS\\";
     size_t ret;
 
-    ret = GetSystemDirectoryW(NULL, 0) + ARRAY_SIZE(spool_path) + 10;
+    ret = GetSystemDirectoryW(NULL, 0) + ARRAY_SIZE(spool_path) + SPOOL_NAME_LEN;
     if (len < ret)
         return ret;
 
@@ -3229,14 +3305,58 @@ static size_t get_spool_filename(DWORD job_id, WCHAR *buf, size_t len)
         buf[ret++] = '\\';
     memcpy(buf + ret, spool_path, sizeof(spool_path));
     ret += ARRAY_SIZE(spool_path) - 1;
-    swprintf(buf + ret, 10, L"%05d.SPL", job_id);
-    ret += 10;
+    format_spool_name(job_id, buf + ret);
+    ret += SPOOL_NAME_LEN;
     return ret;
+}
+
+static size_t get_user_spool_filename(DWORD job_id, WCHAR *buf, size_t len)
+{
+    static const WCHAR spool_path[] = L"wine_spool\\";
+    WCHAR tmp[MAX_PATH];
+    DWORD tmp_len;
+    size_t ret;
+
+    tmp_len = GetTempPathW(ARRAY_SIZE(tmp), tmp);
+    if (!tmp_len || tmp_len >= ARRAY_SIZE(tmp)) return 0;
+
+    ret = tmp_len + (tmp[tmp_len - 1] != '\\') + ARRAY_SIZE(spool_path) + SPOOL_NAME_LEN;
+    if (len < ret)
+        return ret;
+
+    memcpy(buf, tmp, tmp_len * sizeof(WCHAR));
+    ret = tmp_len;
+    if (buf[ret - 1] != '\\')
+        buf[ret++] = '\\';
+    memcpy(buf + ret, spool_path, sizeof(spool_path));
+    buf[ret + ARRAY_SIZE(spool_path) - 1] = 0;
+    CreateDirectoryW(buf, NULL);
+    ret += ARRAY_SIZE(spool_path) - 1;
+    format_spool_name(job_id, buf + ret);
+    ret += SPOOL_NAME_LEN;
+    return ret;
+}
+
+static DWORD next_job_id(void)
+{
+    DWORD job_id, last_id;
+
+    for (;;)
+    {
+        last_id = last_job_id;
+        job_id = last_id < MAX_JOB_ID ? last_id + 1 : 1;
+        if (InterlockedCompareExchange(&last_job_id, job_id, last_id) == last_id) return job_id;
+    }
+}
+
+/* CREATE_NEW: never a file that is there already, whoever left it */
+static HANDLE create_spool_file(const WCHAR *name)
+{
+    return CreateFileW(name, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
 }
 
 static job_info_t* add_job(printer_t *printer, DOC_INFO_1W *info, BOOL create)
 {
-    DWORD job_id, last_id;
     size_t len;
     job_info_t *job;
 
@@ -3258,22 +3378,41 @@ static job_info_t* add_job(printer_t *printer, DOC_INFO_1W *info, BOOL create)
         return NULL;
     }
 
-    while (1)
-    {
-        last_id = last_job_id;
-        job_id = last_id < MAX_JOB_ID ? last_id + 1 : 1;
-        if (InterlockedCompareExchange(&last_job_id, job_id, last_id) == last_id)
-            break;
-    }
-
-    job->id = job_id;
-    get_spool_filename(job_id, job->filename, len);
+    job->id = next_job_id();
+    get_spool_filename(job->id, job->filename, len);
     if (create)
     {
-        job->hf = CreateFileW(job->filename, GENERIC_WRITE, FILE_SHARE_READ,
-                NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        DWORD err = 0;
+        int tries = 0;
+
+        while ((job->hf = create_spool_file(job->filename)) == INVALID_HANDLE_VALUE &&
+                (err = GetLastError()) == ERROR_FILE_EXISTS && ++tries < 1000)
+        {
+            job->id = next_job_id();
+            get_spool_filename(job->id, job->filename, len);
+        }
+        if (job->hf == INVALID_HANDLE_VALUE && (err == ERROR_ACCESS_DENIED || err == ERROR_PATH_NOT_FOUND))
+        {
+            /* Fall back to per-user temp spool dir when system32\spool\PRINTERS is read-only. */
+            size_t user_len = get_user_spool_filename(job->id, NULL, 0);
+            WCHAR *user_file = user_len ? malloc(user_len * sizeof(WCHAR)) : NULL;
+
+            if (user_file)
+            {
+                free(job->filename);
+                job->filename = user_file;
+                get_user_spool_filename(job->id, user_file, user_len);
+                for (tries = 0; (job->hf = create_spool_file(user_file)) == INVALID_HANDLE_VALUE &&
+                        GetLastError() == ERROR_FILE_EXISTS && tries < 1000; tries++)
+                {
+                    job->id = next_job_id();
+                    get_user_spool_filename(job->id, user_file, user_len);
+                }
+            }
+        }
         if (job->hf == INVALID_HANDLE_VALUE)
         {
+            free(job->port);
             free(job->filename);
             free(job);
             return NULL;
@@ -3367,24 +3506,48 @@ static printproc_t * print_proc_load(const WCHAR *name)
     swprintf(reg_path, size / sizeof(WCHAR), fmt_printprocessorsW, env_arch.envname);
     wcscat(reg_path, name);
 
-    status = RegOpenKeyW(HKEY_LOCAL_MACHINE, reg_path, &hkey);
+    status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, reg_path, 0, KEY_READ, &hkey);
     free(reg_path);
-    if (status != ERROR_SUCCESS)
-        return NULL;
-
-    if (!fpGetPrintProcessorDirectory(NULL, NULL, 1, (BYTE *)path, sizeof(path), &size))
+    if (status == ERROR_SUCCESS)
     {
+        if (!fpGetPrintProcessorDirectory(NULL, NULL, 1, (BYTE *)path, sizeof(path), &size))
+        {
+            RegCloseKey(hkey);
+            return NULL;
+        }
+        len = size / sizeof(WCHAR);
+        if (!len || len >= ARRAY_SIZE(path))
+        {
+            RegCloseKey(hkey);
+            return NULL;
+        }
+        path[len - 1] = '\\';
+
+        size = sizeof(path) - len * sizeof(WCHAR);
+        status = RegQueryValueExW(hkey, L"Driver", NULL, NULL, (BYTE *)(path + len), &size);
         RegCloseKey(hkey);
+        if (status != ERROR_SUCCESS)
+            return NULL;
+    }
+    else if (!wcsicmp(name, L"wineps"))
+    {
+        /* Fallback when Print Processors key is absent in read-only HKLM. */
+        if (fpGetPrintProcessorDirectory(NULL, NULL, 1, (BYTE *)path, sizeof(path), &size) &&
+            size >= sizeof(WCHAR) && size < sizeof(path))
+        {
+            len = size / sizeof(WCHAR);
+            path[len - 1] = '\\';
+            lstrcpynW(path + len, L"wineps.drv", ARRAY_SIZE(path) - len);
+        }
+        else
+        {
+            wcscpy(path, L"wineps.drv");
+        }
+    }
+    else
+    {
         return NULL;
     }
-    len = size / sizeof(WCHAR);
-    path[len - 1] = '\\';
-
-    size = sizeof(path) - len * sizeof(WCHAR);
-    status = RegQueryValueExW(hkey, L"Driver", NULL, NULL, (BYTE *)(path + len), &size);
-    RegCloseKey(hkey);
-    if (status != ERROR_SUCCESS)
-        return NULL;
 
     ret = malloc(sizeof(*ret));
     if (!ret)
@@ -3393,6 +3556,8 @@ static printproc_t * print_proc_load(const WCHAR *name)
     TRACE("loading print processor: %s\n", debugstr_w(path));
 
     ret->hmod = LoadLibraryW(path);
+    if (!ret->hmod && !wcsicmp(name, L"wineps"))
+        ret->hmod = LoadLibraryW(L"wineps.drv");
     if (!ret->hmod)
     {
         free(ret);
@@ -3611,9 +3776,15 @@ static BOOL WINAPI fpSetJob(HANDLE hprinter, DWORD job_id,
         break;
     case 1:
     {
-        JOB_INFO_1W *info1 = (JOB_INFO_1W *)job;
-        WCHAR *title = wcsdup(info1->pDocument);
+        JOB_INFO_1W *info1 = (JOB_INFO_1W *)data;
+        WCHAR *title;
 
+        if (!info1 || !info1->pDocument)
+        {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            break;
+        }
+        title = wcsdup(info1->pDocument);
         if (title)
         {
             free(job->document_title);
@@ -3624,9 +3795,17 @@ static BOOL WINAPI fpSetJob(HANDLE hprinter, DWORD job_id,
     }
     case 2:
     {
-        JOB_INFO_2W *info2 = (JOB_INFO_2W *)job;
-        WCHAR *title = wcsdup(info2->pDocument);
-        DEVMODEW *devmode = dup_devmode(info2->pDevMode);
+        JOB_INFO_2W *info2 = (JOB_INFO_2W *)data;
+        WCHAR *title;
+        DEVMODEW *devmode;
+
+        if (!info2 || !info2->pDocument)
+        {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            break;
+        }
+        title = wcsdup(info2->pDocument);
+        devmode = dup_devmode(info2->pDevMode);
 
         if (!title || !devmode)
         {

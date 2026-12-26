@@ -4172,6 +4172,29 @@ static void dump_set_owned_file_info_request( const struct set_owned_file_info_r
     fprintf( stderr, ", force_xattr=%d", req->force_xattr );
 }
 
+static void dump_get_protect_key_request( const struct get_protect_key_request *req )
+{
+    fprintf( stderr, " scope=%08x", req->scope );
+    fprintf( stderr, ", flags=%08x", req->flags );
+    dump_varargs_bytes( ", in=", cur_size );
+}
+
+static void dump_get_protect_key_reply( const struct get_protect_key_reply *req )
+{
+    fprintf( stderr, " wait=%04x", req->wait );
+    dump_varargs_bytes( ", out=", cur_size );
+}
+
+static void dump_get_protect_key_result_request( const struct get_protect_key_result_request *req )
+{
+    fprintf( stderr, " wait=%04x", req->wait );
+}
+
+static void dump_get_protect_key_result_reply( const struct get_protect_key_result_reply *req )
+{
+    dump_varargs_bytes( " out=", cur_size );
+}
+
 static void dump_set_low_folders_request( const struct set_low_folders_request *req )
 {
     fprintf( stderr, " handle=%04x", req->handle );
@@ -4543,6 +4566,8 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_set_user_shared_data_version_request,
     (dump_func)dump_lookup_account_sid_request,
     (dump_func)dump_set_owned_file_info_request,
+    (dump_func)dump_get_protect_key_request,
+    (dump_func)dump_get_protect_key_result_request,
     (dump_func)dump_set_low_folders_request,
 };
 
@@ -4909,6 +4934,8 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     NULL,
     (dump_func)dump_lookup_account_sid_reply,
     NULL,
+    (dump_func)dump_get_protect_key_reply,
+    (dump_func)dump_get_protect_key_result_reply,
     NULL,
 };
 
@@ -5275,6 +5302,8 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "set_user_shared_data_version",
     "lookup_account_sid",
     "set_owned_file_info",
+    "get_protect_key",
+    "get_protect_key_result",
     "set_low_folders",
 };
 
@@ -5341,6 +5370,7 @@ static const struct
     { "INSTANCE_NOT_AVAILABLE",      STATUS_INSTANCE_NOT_AVAILABLE },
     { "INSUFFICIENT_RESOURCES",      STATUS_INSUFFICIENT_RESOURCES },
     { "INTEGER_OVERFLOW",            STATUS_INTEGER_OVERFLOW },
+    { "INTERNAL_ERROR",              STATUS_INTERNAL_ERROR },
     { "INVALID_ACL",                 STATUS_INVALID_ACL },
     { "INVALID_ADDRESS",             STATUS_INVALID_ADDRESS },
     { "INVALID_ADDRESS_COMPONENT",   STATUS_INVALID_ADDRESS_COMPONENT },

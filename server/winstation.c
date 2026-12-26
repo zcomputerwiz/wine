@@ -41,6 +41,7 @@
 #include "security.h"
 
 #define DESKTOP_ALL_ACCESS 0x01ff
+#define MAX_MONITORS 1024
 
 static struct list winstation_list = LIST_INIT(winstation_list);
 
@@ -629,6 +630,20 @@ DECL_HANDLER(close_winstation)
 }
 
 
+/* check a list of monitors. An active one may be empty for a moment, when its source has no mode, but it has a DPI and a scale */
+static bool is_valid_monitor_list( const struct monitor_info *monitors, data_size_t size )
+{
+    const struct monitor_info *monitor, *end = monitors + size / sizeof(*monitors);
+
+    if (!size || size % sizeof(*monitors) || size / sizeof(*monitors) > MAX_MONITORS) return false;
+    for (monitor = monitors; monitor < end; monitor++)
+    {
+        if (monitor->flags & MONITOR_FLAG_INACTIVE) continue;
+        if (!monitor->dpi || monitor->scale.num <= 0 || monitor->scale.den <= 0) return false;
+    }
+    return true;
+}
+
 /* set the process current window station monitors */
 DECL_HANDLER(set_winstation_monitors)
 {
@@ -636,6 +651,12 @@ DECL_HANDLER(set_winstation_monitors)
     struct desktop *desktop;
     unsigned int size = get_req_data_size();
     int changed;
+
+    if (!is_valid_monitor_list( get_req_data(), size ))
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return;
+    }
 
     if (!(winstation = (struct winstation *)get_handle_obj( current->process, current->process->winstation,
                                                            0, &winstation_ops )))

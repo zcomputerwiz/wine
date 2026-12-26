@@ -54,6 +54,7 @@
 
 #include "wine/debug.h"
 #include "wine/wex_pipe.h"
+#include "wine/wex_shell_start.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(model);
 
@@ -183,6 +184,35 @@ static BOOL may_start_broker(void)
     ok = wex_token_is_ordinary_unelevated( token );
     CloseHandle( token );
     return ok;
+}
+
+/* The broker is an ordinary program of the user. An elevated program hosts and launches nothing through it: it would act
+ * for whoever the broker names. It may open a service, as on Windows. The process token is asked, never a thread's; one
+ * that does not answer counts as elevated. */
+static BOOL process_is_elevated(void)
+{
+    TOKEN_ELEVATION elevation = { 1 };
+    HANDLE token;
+    DWORD len;
+
+    if (!OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY, &token )) return TRUE;
+    if (!GetTokenInformation( token, TokenElevation, &elevation, sizeof(elevation), &len )) elevation.TokenIsElevated = 1;
+    CloseHandle( token );
+    return elevation.TokenIsElevated != 0;
+}
+
+#define SHELL_START_WAIT_MS 10000   /* a new process on a busy machine; as long as for the session's starter */
+#define SHELL_ASK_AGAIN_MS  2500    /* longer than a broker needs to end, and than the shell's pause between two starts */
+
+/* The user's shell starts the broker with its own environment, so that what the broker starts has a screen. *found: there is a
+ * shell to ask; when it is there, its answer counts. */
+static BOOL start_broker_shell( BOOL *found )
+{
+    HRESULT hr = wex_shell_start_ask( WEX_SHELL_START_BROKER, NULL, NULL, SHELL_START_WAIT_MS, NULL, found );
+
+    if (!*found) TRACE( "no shell to start the app-service broker: %#lx\n", hr );
+    else if (FAILED(hr)) WARN( "the shell does not start the app-service broker: %#lx\n", hr );
+    return *found && SUCCEEDED(hr);
 }
 
 /* The session starter (WineExplorer: wexhost's WexAppServiceStartBroker, a D-Bus-activated service of the user's
@@ -794,6 +824,17 @@ static void dispatch( const struct appservice_header *hdr, const BYTE *payload, 
         if (!(ctl = find_ctl( hdr->request_id, hdr->kind ))) break;
         list_remove( &ctl->entry );
         list_init( &ctl->entry );
+        /* a refused registration ends here, before the next message is read: the thread that waits for the answer may
+         * only get to it after an INCOMING. Not while another registration waits: the callback is that one's now. */
+        if (hdr->kind == APPSERVICE_HOSTED && hdr->status)
+        {
+            struct ctl_wait *other;
+            BOOL waiting = FALSE;
+
+            LIST_FOR_EACH_ENTRY( other, &ctl_waits, struct ctl_wait, entry )
+                if (other->answer == APPSERVICE_HOSTED) waiting = TRUE;
+            if (!waiting) host_callback = NULL;
+        }
         ctl->status = hdr->status;
         ctl->flags = hdr->flags;
         /* the end opens here, before any chunk of its can be read */
@@ -933,7 +974,7 @@ static BOOL link_get( UINT32 *status )
     WCHAR name[256];
     HANDLE pipe, thread;
     DWORD start;
-    BOOL up, started = FALSE;
+    BOOL up, started = FALSE, shell = FALSE, again = FALSE;
 
     EnterCriticalSection( &connect_cs );
     EnterCriticalSection( &as_cs );
@@ -952,9 +993,11 @@ static BOOL link_get( UINT32 *status )
         if ((pipe = wex_pipe_connect( name, 2000 )) != INVALID_HANDLE_VALUE) break;
         if (GetLastError() == ERROR_FILE_NOT_FOUND && !started)
         {
-            /* the session's starter first, for every caller (an AppContainer's too); without one, an ordinary
-             * process starts the broker itself */
-            if (!(started = start_broker_session()))
+            /* The shell, for every caller (an AppContainer's and an elevated one's, too). Only without one the session's
+             * starter, whose broker has no screen; without that, an ordinary process starts the broker itself. */
+            started = start_broker_shell( &shell );
+            if (shell && !started) goto failed;
+            if (!started && !(started = start_broker_session()))
             {
                 if (!may_start_broker())
                 {
@@ -964,6 +1007,13 @@ static BOOL link_get( UINT32 *status )
                 if (!(started = start_broker())) goto failed;
             }
             /* the wait for the pipe counts from here, not from before the starter's own (up to 10 s) call */
+            start = GetTickCount();
+        }
+        else if (GetLastError() == ERROR_FILE_NOT_FOUND && shell && !again && GetTickCount() - start > SHELL_ASK_AGAIN_MS)
+        {
+            /* The last broker may just have been ending, without its pipe but still running for the shell. */
+            again = TRUE;
+            if (!start_broker_shell( &shell )) goto failed;
             start = GetTickCount();
         }
         if (GetTickCount() - start > LINK_START_WAIT_MS) goto failed;
@@ -1099,6 +1149,11 @@ HRESULT as_link_launch( const WCHAR *app, UINT32 app_len, const WCHAR *group, UI
     UINT32 status = E_FAIL;
 
     if (app_len > APPSERVICE_NAME_MAX || group_len > APPSERVICE_GROUP_MAX) return E_INVALIDARG;
+    if (process_is_elevated())
+    {
+        WARN( "an elevated program launches nothing through the app-service broker\n" );
+        return E_ACCESSDENIED;
+    }
     if (!link_get( &status )) return E_FAIL;
     status = E_FAIL;
     if (app_len) memcpy( payload, app, app_len * sizeof(WCHAR) );
@@ -1188,6 +1243,11 @@ static HRESULT host_register_flags( WEX_APPSERVICE_INCOMING callback, void *cont
     UINT32 status = E_FAIL, flags = 0;
 
     if (hosted) *hosted = 0;
+    if (process_is_elevated())
+    {
+        WARN( "an elevated program hosts no app service\n" );
+        return E_ACCESSDENIED;
+    }
     if (!link_get( &status )) return HRESULT_FROM_WIN32( ERROR_SERVICE_NOT_ACTIVE );
     /* set first: an INCOMING may come right after HOSTED */
     EnterCriticalSection( &as_cs );

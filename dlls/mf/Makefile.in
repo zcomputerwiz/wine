@@ -19,5 +19,6 @@ SOURCES = \
 	sar.c \
 	scheme_handler.c \
 	session.c \
+	stretch.c \
 	topology.c \
 	topology_loader.c

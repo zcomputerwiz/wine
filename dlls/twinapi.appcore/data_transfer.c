@@ -25,7 +25,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
 struct data_transfer_manager
 {
     IDataTransferManager IDataTransferManager_iface;
-    LONG ref;
+    struct weak_reference_source weak_source;
     struct list entry;
     DWORD thread_id;
     struct list data_requested;
@@ -49,6 +49,8 @@ static inline struct data_transfer_manager *impl_from_IDataTransferManager( IDat
 
 static HRESULT WINAPI manager_QueryInterface( IDataTransferManager *iface, REFIID iid, void **out )
 {
+    struct data_transfer_manager *impl = impl_from_IDataTransferManager( iface );
+
     TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
 
     if (IsEqualGUID( iid, &IID_IUnknown ) ||
@@ -59,6 +61,13 @@ static HRESULT WINAPI manager_QueryInterface( IDataTransferManager *iface, REFII
         return S_OK;
     }
 
+    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+    {
+        *out = &impl->weak_source.IWeakReferenceSource_iface;
+        IDataTransferManager_AddRef( iface );
+        return S_OK;
+    }
+
     FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
     *out = NULL;
     return E_NOINTERFACE;
@@ -66,13 +75,13 @@ static HRESULT WINAPI manager_QueryInterface( IDataTransferManager *iface, REFII
 
 static ULONG WINAPI manager_AddRef( IDataTransferManager *iface )
 {
-    return InterlockedIncrement( &impl_from_IDataTransferManager( iface )->ref );
+    return weak_reference_strong_add_ref( &impl_from_IDataTransferManager( iface )->weak_source );
 }
 
 /* the list holds a reference for the life of the process, as for the ApplicationView */
 static ULONG WINAPI manager_Release( IDataTransferManager *iface )
 {
-    return InterlockedDecrement( &impl_from_IDataTransferManager( iface )->ref );
+    return weak_reference_strong_release( &impl_from_IDataTransferManager( iface )->weak_source );
 }
 
 static HRESULT WINAPI manager_GetIids( IDataTransferManager *iface, ULONG *iid_count, IID **iids )
@@ -141,6 +150,7 @@ static HRESULT manager_for_current_thread( IDataTransferManager **out )
 {
     ICoreApplicationView *view = core_view_for_current_thread();
     struct data_transfer_manager *manager, *found = NULL;
+    HRESULT hr;
 
     *out = NULL;
     if (!view) return HRESULT_FROM_WIN32( ERROR_NOT_FOUND );   /* as on Windows */
@@ -152,7 +162,12 @@ static HRESULT manager_for_current_thread( IDataTransferManager **out )
     if (!found && (found = calloc( 1, sizeof(*found) )))
     {
         found->IDataTransferManager_iface.lpVtbl = &manager_vtbl;
-        found->ref = 1;   /* the list's */
+        if (FAILED(hr = weak_reference_source_init( &found->weak_source, (IUnknown *)&found->IDataTransferManager_iface )))
+        {
+            free( found );
+            LeaveCriticalSection( &managers_cs );
+            return hr;
+        }
         found->thread_id = GetCurrentThreadId();
         list_init( &found->data_requested );
         list_init( &found->target_chosen );

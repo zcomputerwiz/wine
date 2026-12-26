@@ -73,6 +73,9 @@ SOURCES = \
 	wex_x0lab.c \
 	wex_profile_storage.c \
 	wex_profile_storage.h \
+	wex_protect.c \
+	wex_secret.c \
+	wex_secret.h \
 	window.c \
 	wineserver.de.UTF-8.man.in \
 	wineserver.fr.UTF-8.man.in \

@@ -30,6 +30,7 @@
 #include "winver.h"
 #include "winnls.h"
 #include "shellapi.h"
+#include "winspool.h"
 
 #include "wine/debug.h"
 #include "printui_private.h"
@@ -39,7 +40,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(printui);
 /* ################################# */
 
 /* Must be in order with OPT_*      */
-static const WCHAR optionsW[OPT_MAX+1]={'a','b','c','f','h','j','l','m','n','t','r','v',0};
+static const WCHAR optionsW[OPT_MAX+1]={'a','b','c','f','h','j','l','m','n','r','t','v',0};
 
 /* Must be in order with FLAG_*     */
 static const WCHAR flagsW[FLAG_MAX+1]={'q','w','y','z','Z',0};
@@ -210,6 +211,18 @@ static BOOL parse_rundll(context_t * cx)
     return TRUE;
 }
 
+HINSTANCE printui_instance;
+
+BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void *reserved)
+{
+    if (reason == DLL_PROCESS_ATTACH)
+    {
+        printui_instance = inst;
+        DisableThreadLibraryCalls(inst);
+    }
+    return TRUE;
+}
+
 /*****************************************************
  *  PrintUIEntryW                [printui.@]
  *  Commandline-Interface for using printui.dll with rundll32.exe
@@ -221,6 +234,8 @@ void WINAPI PrintUIEntryW(HWND hWnd, HINSTANCE hInst, LPCWSTR pCommand, DWORD nC
     BOOL  res = FALSE;
 
     TRACE("(%p, %p, %s, 0x%lx)\n", hWnd, hInst, debugstr_w(pCommand), nCmdShow);
+
+    if (!printui_instance) printui_instance = hInst;
 
     memset(&cx, 0, sizeof(context_t));
     cx.hWnd = hWnd;
@@ -237,6 +252,43 @@ void WINAPI PrintUIEntryW(HWND hWnd, HINSTANCE hInst, LPCWSTR pCommand, DWORD nC
     if (res && cx.command) {
         switch (cx.command)
         {
+            case 'o':
+                if (cx.options[OPT_N] && cx.options[OPT_N][0])
+                    show_printer_queue(hWnd, cx.options[OPT_N], nCmdShow);
+                break;
+
+            case 'i':
+                if (cx.subcommand == 'l')
+                {
+                    show_add_printer_wizard(hWnd);
+                    break;
+                }
+                FIXME("command not implemented: /i%c\n", cx.subcommand);
+                break;
+
+            case 'p':
+                if (cx.options[OPT_N] && cx.options[OPT_N][0])
+                {
+                    HANDLE hprinter;
+                    if (OpenPrinterW(cx.options[OPT_N], &hprinter, NULL))
+                    {
+                        PrinterProperties(hWnd, hprinter);
+                        ClosePrinter(hprinter);
+                    }
+                }
+                break;
+
+            case 'e':
+                if (cx.options[OPT_N] && cx.options[OPT_N][0])
+                {
+                    HANDLE hprinter;
+                    if (OpenPrinterW(cx.options[OPT_N], &hprinter, NULL))
+                    {
+                        DocumentPropertiesW(hWnd, hprinter, NULL, NULL, NULL, DM_IN_PROMPT);
+                        ClosePrinter(hprinter);
+                    }
+                }
+                break;
 
             default:
             {

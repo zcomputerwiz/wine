@@ -1,6 +1,7 @@
 TESTDLL = windows.media.dll
-IMPORTS = combase
+IMPORTS = combase ole32
 
 SOURCES = \
 	media.c \
-	mediaprops.c
+	mediaprops.c \
+	mediasource.c

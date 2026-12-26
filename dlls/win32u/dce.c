@@ -148,12 +148,17 @@ static void create_offscreen_window_surface( HWND hwnd, const RECT *surface_rect
     if (previous) window_surface_release( previous );
 }
 
+static void *window_surface_get_color( struct window_surface *surface, BITMAPINFO *info );
+
+static void scaled_surface_destroy( struct window_surface *window_surface );
+
 struct scaled_surface
 {
     struct window_surface  header;
     struct window_surface *target_surface;
     UINT                   dpi;
     struct ratio           scale;
+    SIZE                   size;            /* the window's part of the surface, 0 while it is not known */
 };
 
 static struct scaled_surface *get_scaled_surface( struct window_surface *window_surface )
@@ -164,9 +169,127 @@ static struct scaled_surface *get_scaled_surface( struct window_surface *window_
 static void scaled_surface_set_clip( struct window_surface *window_surface, const RECT *rects, UINT count )
 {
     struct scaled_surface *surface = get_scaled_surface( window_surface );
-    HRGN hrgn = map_dpi_region( window_surface->clip_region, surface->dpi * surface->scale.den, surface->scale.num );
+    HRGN hrgn, clip = window_surface->clip_region, extended = 0;
+
+    /* The driver's window is up to a pixel larger than the size scaled alone, depending on its place: what reaches the
+     * window's right or lower edge goes a pixel further, and the driver's window ends it */
+    if (clip && surface->size.cx && surface->size.cy)
+    {
+        int cx = surface->size.cx, cy = surface->size.cy;
+        HRGN strip = NtGdiCreateRectRgn( cx, 0, cx + 1, cy ), moved = NtGdiCreateRectRgn( 0, 0, 0, 0 );
+
+        extended = NtGdiCreateRectRgn( 0, 0, 0, 0 );
+        NtGdiCombineRgn( extended, clip, 0, RGN_COPY );
+        NtGdiCombineRgn( moved, clip, 0, RGN_COPY );
+        NtGdiOffsetRgn( moved, 1, 0 );
+        NtGdiCombineRgn( moved, moved, strip, RGN_AND );
+        NtGdiCombineRgn( extended, extended, moved, RGN_OR );
+        NtGdiSetRectRgn( strip, 0, cy, cx + 1, cy + 1 );
+        NtGdiCombineRgn( moved, extended, 0, RGN_COPY );
+        NtGdiOffsetRgn( moved, 0, 1 );
+        NtGdiCombineRgn( moved, moved, strip, RGN_AND );
+        NtGdiCombineRgn( extended, extended, moved, RGN_OR );
+        NtGdiDeleteObjectApp( strip );
+        NtGdiDeleteObjectApp( moved );
+        clip = extended;
+    }
+    hrgn = map_dpi_region( clip, surface->dpi * surface->scale.den, surface->scale.num );
     window_surface_set_clip( surface->target_surface, hrgn );
     if (hrgn) NtGdiDeleteObjectApp( hrgn );
+    if (extended) NtGdiDeleteObjectApp( extended );
+}
+
+/* The size of the window's part of its surface, for one that is scaled */
+void window_surface_set_content_size( struct window_surface *window_surface, int cx, int cy )
+{
+    struct scaled_surface *surface;
+
+    if (window_surface->funcs->destroy != scaled_surface_destroy) return;
+    surface = get_scaled_surface( window_surface );
+    window_surface_lock( window_surface );
+    if (surface->size.cx != cx || surface->size.cy != cy)
+    {
+        surface->size.cx = cx;
+        surface->size.cy = cy;
+        if (window_surface->clip_region) scaled_surface_set_clip( window_surface, NULL, 0 );
+    }
+    window_surface_unlock( window_surface );
+}
+
+/* The last pixels of an enlarged window are mixed with the ones after them, which are not the window's: they get the
+ * colours of its edge. Adds them to the pixels to draw. */
+static void extend_window_edge( const struct scaled_surface *surface, RECT *src, const BITMAPINFO *info, void *color_bits )
+{
+    int width = info->bmiHeader.biWidth, height = abs( info->bmiHeader.biHeight );
+    int x, y, cx = surface->size.cx, cy = surface->size.cy;
+    UINT *bits = color_bits;
+
+    if (cx <= 0 || cy <= 0 || info->bmiHeader.biBitCount != 32 || info->bmiHeader.biHeight >= 0) return;
+    if (src->right >= cx && cx < width)
+    {
+        for (y = max( src->top, 0 ); y < min( src->bottom, min( cy, height )); y++) bits[y * width + cx] = bits[y * width + cx - 1];
+        src->right = max( src->right, cx + 1 );
+    }
+    if (src->bottom >= cy && cy < height)
+    {
+        for (x = max( src->left, 0 ); x < min( src->right, min( cx + 1, width )); x++) bits[cy * width + x] = bits[(cy - 1) * width + x];
+        src->bottom = max( src->bottom, cy + 1 );
+    }
+}
+
+/* the four corners' values, a channel each, weighed by the place between them (0 to 256) */
+static UINT mix_channel( const UINT *c, UINT shift, UINT dx, UINT dy )
+{
+    UINT top = ((c[0] >> shift) & 0xff) * (256 - dx) + ((c[1] >> shift) & 0xff) * dx;
+    UINT bottom = ((c[2] >> shift) & 0xff) * (256 - dx) + ((c[3] >> shift) & 0xff) * dx;
+    return ((top * (256 - dy) + bottom * dy + 0x8000) >> 16) << shift;
+}
+
+/* Smooth scaling as STRETCH_HALFTONE does it, with the alpha channel: a window with a composed frame has it in the frame's pixels.
+ * What GDI has drawn has the alpha 0 and is opaque for the driver, so where pixels are mixed it counts as opaque, and 0
+ * alone as nothing (a title of glass).
+ * step: the source's pixels for one of the destination, 32.32. Places are counted from the surface's corner and not from
+ * the rectangle's, so a picture drawn in pieces is the one drawn at once. */
+static void stretch_with_alpha( UINT *dst_bits, const BITMAPINFO *dst_info, const RECT *dst, const UINT *src_bits,
+                                const BITMAPINFO *src_info, INT64 step )
+{
+    int src_width = src_info->bmiHeader.biWidth, src_height = abs( src_info->bmiHeader.biHeight );
+    int dst_width = dst_info->bmiHeader.biWidth, dst_height = abs( dst_info->bmiHeader.biHeight );
+    int x, y, i;
+
+    for (y = max( dst->top, 0 ); y < min( dst->bottom, dst_height ); y++)
+    {
+        INT64 pos_y = y * step;
+        int y0 = min( pos_y >> 32, src_height - 1 ), y1 = min( y0 + 1, src_height - 1 );
+        const UINT *row0 = src_bits + y0 * src_width, *row1 = src_bits + y1 * src_width;
+        UINT *out = dst_bits + y * dst_width;
+
+        for (x = max( dst->left, 0 ); x < min( dst->right, dst_width ); x++)
+        {
+            INT64 pos_x = x * step;
+            int x0 = min( pos_x >> 32, src_width - 1 ), x1 = min( x0 + 1, src_width - 1 );
+            UINT dx = (pos_x >> 24) & 0xff, dy = (pos_y >> 24) & 0xff;
+            UINT c[4] = { row0[x0], row0[x1], row1[x0], row1[x1] };
+
+            if (c[0] == c[1] && c[0] == c[2] && c[0] == c[3])
+            {
+                out[x] = c[0];
+                continue;
+            }
+            for (i = 0; i < 4; i++) if (c[i] && !(c[i] >> 24)) c[i] |= 0xff000000;
+            out[x] = mix_channel( c, 24, dx, dy ) | mix_channel( c, 16, dx, dy ) | mix_channel( c, 8, dx, dy ) | mix_channel( c, 0, dx, dy );
+        }
+    }
+}
+
+/* 32 bits a pixel, the first row on top, blue in the lowest byte: the colours lie as in a scaled surface's own bitmap */
+static BOOL is_plain_argb( const BITMAPINFO *info )
+{
+    const UINT *masks = (const UINT *)info->bmiColors;
+
+    if (info->bmiHeader.biBitCount != 32 || info->bmiHeader.biHeight >= 0) return FALSE;
+    if (info->bmiHeader.biCompression == BI_RGB) return TRUE;
+    return info->bmiHeader.biCompression == BI_BITFIELDS && masks[0] == 0xff0000 && masks[1] == 0xff00 && masks[2] == 0xff;
 }
 
 static BOOL scaled_surface_flush( struct window_surface *window_surface, const RECT *rect, const RECT *dirty,
@@ -174,9 +297,21 @@ static BOOL scaled_surface_flush( struct window_surface *window_surface, const R
                                   const BITMAPINFO *shape_info, const void *shape_bits )
 {
     struct scaled_surface *surface = get_scaled_surface( window_surface );
+    char buffer[FIELD_OFFSET( BITMAPINFO, bmiColors[256] )];
+    BITMAPINFO *dst_info = (BITMAPINFO *)buffer;
     RECT src = *dirty, dst;
     HDC hdc_dst, hdc_src;
+    void *dst_bits;
+    BOOL with_alpha = dwm_alpha_used && !window_surface->alpha_mask && is_plain_argb( color_info ) &&
+                      NtUserGetProp( window_surface->hwnd, WINE_DWM_ALPHA_PROP );
 
+    if (with_alpha)   /* the pixels beside it have a part of these */
+    {
+        InflateRect( &src, 1, 1 );
+        src.left = max( src.left, 0 );
+        src.top = max( src.top, 0 );
+    }
+    extend_window_edge( surface, &src, color_info, (void *)color_bits );   /* our own bitmap, and we hold its lock */
     src.left &= ~7;
     src.top &= ~7;
     src.right = (src.right + 7) & ~7;
@@ -184,21 +319,31 @@ static BOOL scaled_surface_flush( struct window_surface *window_surface, const R
 
     dst = map_dpi_rect( src, surface->dpi * surface->scale.den, surface->scale.num );
 
-    hdc_dst = NtGdiCreateCompatibleDC( 0 );
-    hdc_src = NtGdiCreateCompatibleDC( 0 );
+    if (with_alpha && (dst_bits = window_surface_get_color( surface->target_surface, dst_info )) && is_plain_argb( dst_info ))
+    {
+        window_surface_lock( surface->target_surface );
+        stretch_with_alpha( dst_bits, dst_info, &dst, color_bits, color_info,
+                            (((INT64)(surface->dpi * surface->scale.den) << 32) + surface->scale.num - 1) / surface->scale.num );
+        window_surface_unlock( surface->target_surface );
+    }
+    else
+    {
+        hdc_dst = NtGdiCreateCompatibleDC( 0 );
+        hdc_src = NtGdiCreateCompatibleDC( 0 );
 
-    NtGdiSelectBitmap( hdc_src, window_surface->color_bitmap );
-    NtGdiSelectBitmap( hdc_dst, surface->target_surface->color_bitmap );
+        NtGdiSelectBitmap( hdc_src, window_surface->color_bitmap );
+        NtGdiSelectBitmap( hdc_dst, surface->target_surface->color_bitmap );
 
-    /* FIXME: implement HALFTONE with alpha for layered surfaces */
-    if (!window_surface->alpha_mask) set_stretch_blt_mode( hdc_dst, STRETCH_HALFTONE );
+        /* FIXME: implement HALFTONE with alpha for layered surfaces */
+        if (!window_surface->alpha_mask) set_stretch_blt_mode( hdc_dst, STRETCH_HALFTONE );
 
-    NtGdiStretchBlt( hdc_dst, dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top,
-                     hdc_src, src.left, src.top, src.right - src.left, src.bottom - src.top,
-                     SRCCOPY, 0 );
+        NtGdiStretchBlt( hdc_dst, dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top,
+                         hdc_src, src.left, src.top, src.right - src.left, src.bottom - src.top,
+                         SRCCOPY, 0 );
 
-    NtGdiDeleteObjectApp( hdc_dst );
-    NtGdiDeleteObjectApp( hdc_src );
+        NtGdiDeleteObjectApp( hdc_dst );
+        NtGdiDeleteObjectApp( hdc_src );
+    }
 
     window_surface_lock( surface->target_surface );
     add_bounds_rect( &surface->target_surface->bounds, &dst );
@@ -285,7 +430,13 @@ void create_window_surface( HWND hwnd, BOOL create_layered, const RECT *surface_
     UINT dpi = get_dpi_for_window( hwnd );
     RECT monitor_rect;
 
-    monitor_rect = get_surface_rect( map_dpi_rect( *surface_rect, dpi * scale.den, scale.num ) );
+    monitor_rect = map_dpi_rect( *surface_rect, dpi * scale.den, scale.num );
+    if (dpi != scale.num || scale.den != 1)   /* the driver's window may be a pixel larger, see scaled_surface_set_clip */
+    {
+        monitor_rect.right++;
+        monitor_rect.bottom++;
+    }
+    monitor_rect = get_surface_rect( monitor_rect );
     if ((driver_surface = get_driver_window_surface( *window_surface, scale )))
     {
         /* reuse the underlying driver surface only if it also matches the target monitor rect */

@@ -1,5 +1,6 @@
 MODULE    = mfasfsrcsnk.dll
 IMPORTS   = advapi32 ole32 mfplat mfuuid uuid winedmo
+DELAYIMPORTS = propsys
 PARENTSRC = ../mfsrcsnk
 
 EXTRADLLFLAGS = -Wb,--prefer-native

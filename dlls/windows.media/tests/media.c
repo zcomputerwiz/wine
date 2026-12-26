@@ -34,6 +34,10 @@
 #include "windows.media.closedcaptioning.h"
 #define WIDL_using_Windows_Media_Transcoding
 #include "windows.media.transcoding.h"
+/* for the ids in mediasource.c */
+#include "windows.media.playback.h"
+#include "weakreference.h"
+#include "mfidl.h"
 
 #include "wine/test.h"
 

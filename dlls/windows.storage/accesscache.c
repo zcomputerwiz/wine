@@ -25,6 +25,7 @@
  * again moves it to the front) and drops its oldest entry beyond 25; the FutureAccessList takes 1000. */
 
 #include "private.h"
+#include "wine/weakref.h"
 #include "objbase.h"
 #include "appmodel.h"
 #include "winreg.h"
@@ -600,6 +601,8 @@ struct access_list
     IStorageItemMostRecentlyUsedList IStorageItemMostRecentlyUsedList_iface;
     IStorageItemMostRecentlyUsedList2 IStorageItemMostRecentlyUsedList2_iface;
     enum list_kind kind;
+    INIT_ONCE weak_init;
+    struct weak_reference_source weak_source;
 };
 
 static inline struct access_list *impl_from_IStorageItemAccessList( IStorageItemAccessList *iface )
@@ -620,6 +623,8 @@ static HRESULT WINAPI access_list_QueryInterface( IStorageItemAccessList *iface,
         *out = &impl->IStorageItemMostRecentlyUsedList_iface;
     else if (impl->kind == MOST_RECENTLY_USED_LIST && IsEqualGUID( iid, &IID_IStorageItemMostRecentlyUsedList2 ))
         *out = &impl->IStorageItemMostRecentlyUsedList2_iface;
+    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+        *out = &impl->weak_source.IWeakReferenceSource_iface;
     else
     {
         FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
@@ -634,12 +639,14 @@ static HRESULT WINAPI access_list_QueryInterface( IStorageItemAccessList *iface,
 static ULONG WINAPI access_list_AddRef( IStorageItemAccessList *iface )
 {
     TRACE( "iface %p.\n", iface );
+    weak_reference_strong_add_ref( &impl_from_IStorageItemAccessList( iface )->weak_source );
     return 2;
 }
 
 static ULONG WINAPI access_list_Release( IStorageItemAccessList *iface )
 {
     TRACE( "iface %p.\n", iface );
+    weak_reference_strong_release( &impl_from_IStorageItemAccessList( iface )->weak_source );
     return 1;
 }
 
@@ -976,6 +983,7 @@ static struct access_list future_access_list =
     {&recent_list_vtbl},
     {&recent_list2_vtbl},
     FUTURE_ACCESS_LIST,
+    INIT_ONCE_STATIC_INIT,
 };
 
 static struct access_list most_recently_used_list =
@@ -984,7 +992,15 @@ static struct access_list most_recently_used_list =
     {&recent_list_vtbl},
     {&recent_list2_vtbl},
     MOST_RECENTLY_USED_LIST,
+    INIT_ONCE_STATIC_INIT,
 };
+
+static BOOL WINAPI access_list_init( INIT_ONCE *once, void *param, void **context )
+{
+    struct access_list *list = param;
+
+    return SUCCEEDED(weak_reference_source_init( &list->weak_source, (IUnknown *)&list->IStorageItemAccessList_iface ));
+}
 
 /* ---- StorageApplicationPermissions --------------------------------------------------------------------------- */
 
@@ -1083,7 +1099,9 @@ static HRESULT WINAPI permissions_statics_get_FutureAccessList( IStorageApplicat
 {
     TRACE( "iface %p, value %p.\n", iface, value );
     if (!value) return E_POINTER;
-    *value = &future_access_list.IStorageItemAccessList_iface;
+    *value = NULL;
+    if (!InitOnceExecuteOnce( &future_access_list.weak_init, access_list_init, &future_access_list, NULL )) return E_OUTOFMEMORY;
+    IStorageItemAccessList_AddRef( (*value = &future_access_list.IStorageItemAccessList_iface) );
     return S_OK;
 }
 
@@ -1092,7 +1110,9 @@ static HRESULT WINAPI permissions_statics_get_MostRecentlyUsedList( IStorageAppl
 {
     TRACE( "iface %p, value %p.\n", iface, value );
     if (!value) return E_POINTER;
-    *value = &most_recently_used_list.IStorageItemMostRecentlyUsedList_iface;
+    *value = NULL;
+    if (!InitOnceExecuteOnce( &most_recently_used_list.weak_init, access_list_init, &most_recently_used_list, NULL )) return E_OUTOFMEMORY;
+    IStorageItemMostRecentlyUsedList_AddRef( (*value = &most_recently_used_list.IStorageItemMostRecentlyUsedList_iface) );
     return S_OK;
 }
 
@@ -1117,18 +1137,14 @@ static HRESULT WINAPI permissions_statics2_GetFutureAccessListForUser( IStorageA
                                                                       IStorageItemAccessList **value )
 {
     FIXME( "iface %p, user %p, value %p: the current user's list.\n", iface, user, value );
-    if (!value) return E_POINTER;
-    *value = &future_access_list.IStorageItemAccessList_iface;
-    return S_OK;
+    return permissions_statics_get_FutureAccessList( NULL, value );
 }
 
 static HRESULT WINAPI permissions_statics2_GetMostRecentlyUsedListForUser( IStorageApplicationPermissionsStatics2 *iface, __x_ABI_CWindows_CSystem_CIUser *user,
                                                                           IStorageItemMostRecentlyUsedList **value )
 {
     FIXME( "iface %p, user %p, value %p: the current user's list.\n", iface, user, value );
-    if (!value) return E_POINTER;
-    *value = &most_recently_used_list.IStorageItemMostRecentlyUsedList_iface;
-    return S_OK;
+    return permissions_statics_get_MostRecentlyUsedList( NULL, value );
 }
 
 static const struct IStorageApplicationPermissionsStatics2Vtbl permissions_statics2_vtbl =

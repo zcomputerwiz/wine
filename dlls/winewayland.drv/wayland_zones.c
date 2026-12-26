@@ -156,6 +156,7 @@ static void zone_item_left(void *data, struct xx_zone_v1 *zone, struct xx_zone_i
     if (win->wayland_surface && win->wayland_surface->zone_item == item)
     {
         xx_zone_v1_add_item(zone, item);
+        win->wayland_surface->zone_following = FALSE;
         wayland_zone_place(win->wayland_surface);
         wl_surface_commit(win->wayland_surface->wl_surface);
         wl_display_flush(process_wayland.wl_display);
@@ -248,15 +249,33 @@ static void item_extents(void *data, struct xx_zone_item_v1 *item,
     if (!win) return;
     if (win->wayland_surface && win->wayland_surface->zone_item == item)
     {
+        /* with another frame the same Win32 place is another one for the compositor */
+        if (win->wayland_surface->zone_frame.left != left || win->wayland_surface->zone_frame.top != top)
+            win->wayland_surface->zone_following = FALSE;
         win->wayland_surface->zone_frame.left = left;
         win->wayland_surface->zone_frame.top = top;
     }
     wayland_win_data_release(win);
 }
 
+/* the window is where the compositor has put it (zone_following). A program that does not know the DPI takes the place in
+ * its own, larger units, so it comes out beside the given one: that is the given place then */
+static BOOL is_given_place(struct wayland_surface *surface)
+{
+    int x = surface->window.rect.left, y = surface->window.rect.top;
+
+    if (x == surface->zone_follow.x && y == surface->zone_follow.y) return TRUE;
+    if (!surface->zone_follow_pending || abs(x - surface->zone_follow.x) > surface->zone_follow_unit ||
+        abs(y - surface->zone_follow.y) > surface->zone_follow_unit) return FALSE;
+    surface->zone_follow.x = x;
+    surface->zone_follow.y = y;
+    return TRUE;
+}
+
 static void item_position(void *data, struct xx_zone_item_v1 *item, int32_t x, int32_t y)
 {
     struct wayland_win_data *win = wayland_win_data_get(data);
+    UINT dpi = NtUserGetDpiForWindow(data), raw_dpi, context;
     RECT rect;
     POINT point;
     if (!win) return;
@@ -313,10 +332,10 @@ static void item_position(void *data, struct xx_zone_item_v1 *item, int32_t x, i
             wayland_win_data_release(win);
             return;
         }
-        /* A position of the compositor's own: it is not echoing our older requests (it answers in order), so they protect
-         * nothing any more. Forgetting them lets a later report equal to one of them (a clamp to the corner the program
-         * once asked for, a drag back) be the move it is; converting this one asks for it in turn (WindowPosChanged), and
-         * that request is what the ring then holds. */
+        /* A position of the compositor's own: the requests protect nothing any more. Forgetting them lets a later report
+         * equal to one of them (a clamp to the corner the program once asked for, a drag back) be the move it is. One of
+         * them may still be on its way, in a drag the compositor does not wait: its echo then counts as a move too, and
+         * it is one, reports come in the order in which the compositor has moved the window. */
         surface->zone_request_count = 0;
     }
     point.x = x + win->wayland_surface->zone_frame.left - win->wayland_surface->window_geometry_offset.x;
@@ -330,14 +349,45 @@ static void item_position(void *data, struct xx_zone_item_v1 *item, int32_t x, i
         if (wayland_output_layout_map(point, FALSE, win->wayland_surface->window.scale, &mapped)) point = mapped;
         else point = map_point_from_surface(win->wayland_surface, point);
     }
+    /* One place on its way is enough: once the process has its connection, only the thread of waylanddrv_unix_read_events
+     * dispatches this queue, and it waits for NtUserSetWindowPos below before it reads the next report. */
+    win->wayland_surface->zone_follow = point;
+    win->wayland_surface->zone_follow_from.x = win->wayland_surface->window.rect.left;
+    win->wayland_surface->zone_follow_from.y = win->wayland_surface->window.rect.top;
+    raw_dpi = NtUserGetWinMonitorDpi(data, MDT_RAW_DPI);
+    win->wayland_surface->zone_follow_unit = dpi && raw_dpi > dpi ? (raw_dpi + dpi - 1) / dpi : 0;
+    win->wayland_surface->zone_following = win->wayland_surface->zone_follow_pending = TRUE;
     rect = win->rects.window;
     /* The Wayland surface may start inside the Win32 window rectangle. */
     point.x -= win->rects.visible.left - rect.left;
     point.y -= win->rects.visible.top - rect.top;
     wayland_win_data_release(win);
     if (point.x != rect.left || point.y != rect.top)
+    {
+        /* the place is in raw pixels, the thread's own coordinates can be scaled */
+        context = NtUserSetThreadDpiAwarenessContext(NTUSER_DPI_PER_MONITOR_AWARE);
         NtUserSetWindowPos(data, 0, point.x, point.y, 0, 0,
                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        NtUserSetThreadDpiAwarenessContext(context);
+    }
+    /* Its thread has taken the place, or the program has refused or changed it (WM_WINDOWPOSCHANGING): then the compositor
+     * is asked for the place where the window is. */
+    if (!(win = wayland_win_data_get(data))) return;
+    if (win->wayland_surface && win->wayland_surface->zone_item == item && win->wayland_surface->zone_following)
+    {
+        struct wayland_surface *surface = win->wayland_surface;
+
+        BOOL given = is_given_place(surface);
+
+        surface->zone_follow_pending = FALSE;
+        if (!given)
+        {
+            wayland_zone_place(surface);
+            wl_surface_commit(surface->wl_surface);
+            wl_display_flush(process_wayland.wl_display);
+        }
+    }
+    wayland_win_data_release(win);
 }
 
 static void item_position_failed(void *data, struct xx_zone_item_v1 *item)
@@ -351,7 +401,7 @@ void wayland_zone_create_item(struct wayland_surface *surface)
     if (!process_wayland.zone || process_wayland.zone_width < 0 || process_wayland.zone_height < 0) return;
     surface->zone_item = xx_zone_manager_v1_get_zone_item(process_wayland.zone_manager, surface->xdg_toplevel);
     surface->zone_initial_position = TRUE;
-    surface->zone_has_reported = FALSE;
+    surface->zone_has_reported = surface->zone_following = FALSE;
     xx_zone_item_v1_add_listener(surface->zone_item, &item_listener, surface->hwnd);
     xx_zone_v1_add_item(process_wayland.zone, surface->zone_item);
 }
@@ -367,6 +417,15 @@ void wayland_zone_place(struct wayland_surface *surface)
         return;
     point.x = surface->window.rect.left;
     point.y = surface->window.rect.top;
+    /* Where the compositor has put it: asking for that place in turn sent a step of a drag back that was over by then
+     * (between outputs of different scales also rounded), and the window stayed behind the pointer or was sent to another
+     * output (BINT-109). A program that has moved its window elsewhere meanwhile does ask. */
+    if (surface->zone_following)
+    {
+        if (is_given_place(surface)) return;
+        if (surface->zone_follow_pending && point.x == surface->zone_follow_from.x && point.y == surface->zone_follow_from.y) return;
+        surface->zone_following = FALSE;
+    }
     {   /* Win32 pixels to the compositor's logical position, output by output (see item_position) */
         POINT mapped;
         if (wayland_output_layout_map(point, TRUE, surface->window.scale, &mapped)) point = mapped;

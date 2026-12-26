@@ -152,6 +152,7 @@ struct token
     unsigned int   integrity_rid;   /* integrity level RID */
     struct list    restricted_sids; /* list of restricting SIDs */
     int            is_restricted;   /* token has restricting SIDs */
+    int            write_restricted; /* B370: they count for writing only (WRITE_RESTRICTED); is_restricted is set too */
     struct sid    *app_container;   /* AppContainer package SID */
     struct list    capabilities;    /* capability SIDs */
     struct uwp_context *package;    /* package context (UWP compatibility) */
@@ -232,6 +233,18 @@ static struct list *token_get_kernel_obj_list( struct object *obj )
     return &token->kernel_object;
 }
 
+/* Has TOKEN fewer restrictions than PROCESS, the token of the program that wants to use it? As Windows 10 and 11 answer (measured
+ * 2026-12-25, a restricted program with copies of its unrestricted parent's token): a restricted program gets no token without
+ * restrictions unless a privilege lets it (the callers look at that first), and for a thread a fully restricted one gets none that
+ * is restricted for writing only. Which restricting SIDs the token has does not matter: Windows lets such a program use a restricted
+ * copy with its user's SID in it, so this keeps the full token from it, and is no wall around what the program may write */
+static int token_less_restricted( const struct token *token, const struct token *process, int for_thread )
+{
+    if (!process->is_restricted && list_empty( &process->restricted_sids )) return 0;
+    if (!token->is_restricted && list_empty( &token->restricted_sids )) return 1;
+    return for_thread && token->write_restricted && !process->write_restricted;
+}
+
 void security_set_thread_token( struct thread *thread, obj_handle_t handle )
 {
     if (!handle)
@@ -272,6 +285,7 @@ void security_set_thread_token( struct thread *thread, obj_handle_t handle )
 
             if (had > SecurityIdentification && !token_has_privilege( process_token, SeImpersonatePrivilege ) &&
                 (token->integrity_rid > process_token->integrity_rid ||
+                 token_less_restricted( token, process_token, TRUE ) ||
                  (token_full_elevated( token ) && !token_full_elevated( process_token ))))
             {
                 struct token *copy = token_duplicate( token, FALSE, SecurityIdentification, NULL, NULL, 0, NULL, 0, FALSE );
@@ -713,6 +727,7 @@ static struct token *create_token( unsigned int primary, unsigned int session_id
         token->integrity_rid = SECURITY_MANDATORY_HIGH_RID;
         token->app_container = NULL;
         token->is_restricted = 0;
+        token->write_restricted = 0;
         token->package = NULL;
         token->package_pending = 0;
         token->windows_sd = 0;
@@ -943,6 +958,7 @@ struct token *token_duplicate( struct token *src_token, unsigned primary,
         list_add_tail( &token->restricted_sids, &newgroup->entry );
     }
     token->is_restricted = src_token->is_restricted;
+    token->write_restricted = src_token->write_restricted;
 
     /* The package context follows a checked token into every duplicate. A pending one (set_token_package, no
      * image checked yet) follows only primary duplicates: the activation manager and CreateProcessAsUser start
@@ -1512,16 +1528,23 @@ int token_is_session_service( struct token *token )
     return token && token_sid_present( token, &session_service_sid, TRUE );
 }
 
-/* which system role account the user of a token is (SERVICE_ACCOUNT_*), or -1 */
+/* whose token is it: the system role account that its user is (SERVICE_ACCOUNT_*), or -1. By the SID alone, also when the
+ * user counts for denial only: what the token may do as that account is token_service_account's question */
+int token_user_service_account( const struct token *token )
+{
+    if (equal_sid( token->user, &local_system_sid )) return SERVICE_ACCOUNT_SYSTEM;
+    if (equal_sid( token->user, &local_service_sid )) return SERVICE_ACCOUNT_LOCAL_SERVICE;
+    if (equal_sid( token->user, &network_service_sid )) return SERVICE_ACCOUNT_NETWORK_SERVICE;
+    return -1;
+}
+
+/* which system role account a token may act as (SERVICE_ACCOUNT_*), or -1 */
 int token_service_account( const struct token *token )
 {
     /* B201: a token whose user filtering disabled is no account at all for the system-role gates (fail closed): on
      * Windows a SYSTEM token restricted with SYSTEM disabled, a sandboxed child's, cannot act as SYSTEM */
     if (token->user_deny_only) return -1;
-    if (equal_sid( token->user, &local_system_sid )) return SERVICE_ACCOUNT_SYSTEM;
-    if (equal_sid( token->user, &local_service_sid )) return SERVICE_ACCOUNT_LOCAL_SERVICE;
-    if (equal_sid( token->user, &network_service_sid )) return SERVICE_ACCOUNT_NETWORK_SERVICE;
-    return -1;
+    return token_user_service_account( token );
 }
 
 /* The token of an elevated process is only for SYSTEM and Administrators (enabled in the full token only, deny-only
@@ -1864,7 +1887,8 @@ int token_holds_privilege( struct token *token, struct luid priv )
  * token (same lineage: a duplicate or a filtered version) is allowed when it gives no more than the caller has:
  * not a higher integrity, not elevated while the caller is not (B99 route 3: a Low process's token is a copy of its
  * Medium parent's, so the parent's token has its lineage; measured on Windows 11, a Low process's CreateProcessAsUser
- * with a primary copy of its Medium parent's token fails with ERROR_PRIVILEGE_NOT_HELD, one of its own token works).
+ * with a primary copy of its Medium parent's token fails with ERROR_PRIVILEGE_NOT_HELD, one of its own token works),
+ * and not without restrictions while the caller is restricted (the same error, measured).
  * Anything else needs SeAssignPrimaryTokenPrivilege, which Wine's service tokens do not have yet, so SeTcbPrivilege
  * (held by a full administrator token and by the planned elevation broker) stands in for it.
  * shortcut: SeTcbPrivilege stands in for SeAssignPrimaryTokenPrivilege, drop it once the broker has its own token. */
@@ -1876,10 +1900,13 @@ unsigned int token_check_assign_primary( struct token *token )
     if (!token->primary && token->impersonation_level < SecurityImpersonation)
         return STATUS_BAD_IMPERSONATION_LEVEL;
     if (is_equal_luid( token->lineage_id, caller->lineage_id ) && token->integrity_rid <= caller->integrity_rid &&
+        !token_less_restricted( token, caller, FALSE ) &&
         !(token_full_elevated( token ) && !token_full_elevated( caller )))
         return STATUS_SUCCESS;
-    if (token_has_privilege( caller, SeAssignPrimaryTokenPrivilege ) || token_has_privilege( caller, SeTcbPrivilege ))
-        return STATUS_SUCCESS;
+    if (token_has_privilege( caller, SeAssignPrimaryTokenPrivilege )) return STATUS_SUCCESS;
+    /* the stand-in is for whole administrators: a restricted copy of one could enable the privilege, too, and on Windows 10 it gets
+     * 1314 like any other program */
+    if (token_has_privilege( caller, SeTcbPrivilege ) && !token_less_restricted( token, caller, FALSE )) return STATUS_SUCCESS;
     return STATUS_PRIVILEGE_NOT_HELD;
 }
 
@@ -1904,15 +1931,16 @@ int token_below_impersonation( struct token *token )
  * impersonation of SYSTEM both by SetThreadToken and by ImpersonateNamedPipeClient). Without it, a client of higher
  * integrity gives identification, and so does any other client unless it has the server's user and is not elevated
  * while the server is not. B99's Low copy of an elevated token gets identification of its parent because lowering
- * the integrity level disables the privilege (set_token_integrity_level). The pipe server lowers the level further
- * to what the client's quality of service allows. */
+ * the integrity level disables the privilege (set_token_integrity_level). A restricted server gets identification of a client
+ * with fewer restrictions. The pipe server lowers the level further to what the client's quality of service allows. */
 int token_impersonation_level( struct token *client, struct token *server )
 {
     int level = client->primary ? SecurityImpersonation : client->impersonation_level;
 
     if (level > SecurityImpersonation) level = SecurityImpersonation;
     if (token_has_privilege( server, SeImpersonatePrivilege )) return level;
-    if (client->integrity_rid > server->integrity_rid) return level < SecurityIdentification ? level : SecurityIdentification;
+    if (client->integrity_rid > server->integrity_rid || token_less_restricted( client, server, TRUE ))
+        return level < SecurityIdentification ? level : SecurityIdentification;
     /* identity, not access: a deny-only user (B201) is still that user here, as Windows' same-user rule compares the
      * user SIDs; a restriction narrows what the token is granted, not who it is */
     if (equal_sid( client->user, server->user ) && client->integrity_rid <= server->integrity_rid &&
@@ -1954,6 +1982,16 @@ int token_system_security_enabled( struct token *token )
     return token_check_privileges( token, TRUE, &security_priv, 1, NULL );
 }
 
+/* a SID of the application package authority of this kind: a package's (S-1-15-2-...) or a capability's (S-1-15-3-...). Nothing else
+ * may be one in a token: it would match the entries for a group, Administrators for one, that the token does not have */
+static int is_app_sid( const struct sid *sid, unsigned int base_rid )
+{
+    static const unsigned char authority[6] = SECURITY_APP_PACKAGE_AUTHORITY;
+
+    return sid->revision == SID_REVISION && sid->sub_count >= 2 && sid->sub_auth[0] == base_rid &&
+           !memcmp( sid->id_auth, authority, sizeof(authority) );
+}
+
 int token_sid_present( struct token *token, const struct sid *sid, int deny )
 {
     struct group *group;
@@ -1973,7 +2011,8 @@ int token_sid_present( struct token *token, const struct sid *sid, int deny )
         if (equal_sid( &group->sid, sid )) return TRUE;
     }
 
-    if (token->app_container)
+    /* (the token of another server, from its description, may hold what create_lowbox_token refuses) */
+    if (token->app_container && is_app_sid( token->app_container, SECURITY_APP_PACKAGE_BASE_RID ))
     {
         if (equal_sid( token->app_container, sid )) return TRUE;
         if (equal_sid( &all_app_packages_sid, sid )) return TRUE;
@@ -1981,7 +2020,7 @@ int token_sid_present( struct token *token, const struct sid *sid, int deny )
 
     LIST_FOR_EACH_ENTRY( group, &token->capabilities, struct group, entry )
     {
-        if (!(group->attrs & SE_GROUP_ENABLED)) continue;
+        if (!(group->attrs & SE_GROUP_ENABLED) || !is_app_sid( &group->sid, SECURITY_CAPABILITY_BASE_RID )) continue;
         if (equal_sid( &group->sid, sid )) return TRUE;
     }
 
@@ -2056,6 +2095,7 @@ static unsigned int token_access_check( struct token *token,
     const struct ace *ace;
     const struct sid *owner;
     int is_owner, restricted;
+    unsigned int restricted_rights = ~0u;  /* the rights that the restricting SIDs count for */
 
     /* assume no access rights */
     *granted_access = 0;
@@ -2218,6 +2258,12 @@ static unsigned int token_access_check( struct token *token,
         unsigned int restricted_allowed = 0;
         unsigned int restricted_denied = 0;
 
+        /* B370, a token made with WRITE_RESTRICTED: only what writes, right by right as Windows 10 and 11 answer (AccessCheck and
+         * opens, 2026-12-25): the type's own write rights that neither reading nor executing has, and always these three */
+        if (token->write_restricted)
+            restricted_rights = (label_mapping->write & ~(label_mapping->read | label_mapping->exec)) |
+                                DELETE | WRITE_DAC | WRITE_OWNER;
+
         for (i = 0, ace = ace_first( dacl ); i < dacl->count; i++, ace = ace_next( ace ))
         {
             const struct sid *sid = (const struct sid *)(ace + 1);
@@ -2246,7 +2292,7 @@ static unsigned int token_access_check( struct token *token,
                 else
                 {
                     restricted_denied |= (access & ~restricted_allowed);
-                    if (desired_access & access)
+                    if (desired_access & access & restricted_rights)
                     {
                         *status = STATUS_ACCESS_DENIED;
                         *granted_access = 0;
@@ -2268,16 +2314,16 @@ static unsigned int token_access_check( struct token *token,
         }
 
         if (desired_access & MAXIMUM_ALLOWED)
-            current_access &= (restricted_allowed & ~restricted_denied);
+            current_access &= (restricted_allowed & ~restricted_denied) | ~restricted_rights;
         else
         {
-            if ((restricted_allowed & desired_access) != desired_access)
+            if (desired_access & restricted_rights & ~restricted_allowed)
             {
                 *status = STATUS_ACCESS_DENIED;
                 *granted_access = 0;
                 return STATUS_SUCCESS;
             }
-            current_access &= restricted_allowed;
+            current_access &= restricted_allowed | ~restricted_rights;
         }
     }
 
@@ -3091,15 +3137,27 @@ DECL_HANDLER(filter_token)
         restrict_groups = (const struct sid *)((char *)filter_groups + disable_size);
         restrict_count = get_sid_count( restrict_groups, restrict_size );
 
+        /* B370: the flag never loosens a token that is restricted already; Windows refuses it there (Windows 11, measured) */
+        if ((req->flags & WRITE_RESTRICTED) && (src_token->is_restricted || !list_empty( &src_token->restricted_sids )))
+        {
+            set_error( STATUS_INVALID_PARAMETER );
+            release_object( src_token );
+            return;
+        }
+
         token = token_duplicate( src_token, src_token->primary, src_token->impersonation_level, NULL,
                                  filter_privileges, priv_count, filter_groups, group_count, FALSE );
         if (token)
         {
             token_apply_filter( token, req->flags );
 
-            token->is_restricted = (src_token->is_restricted || restrict_count > 0);
+            /* without the flag, filtering makes a write-restricted token a fully restricted one, as on Windows. With the flag
+             * and no restricting SIDs nobody grants the writing: such a token reads as its user and writes nowhere */
+            token->write_restricted = (req->flags & WRITE_RESTRICTED) != 0;
+            token->is_restricted = (src_token->is_restricted || restrict_count > 0 || token->write_restricted);
 
-            if (src_token->is_restricted || !list_empty( &src_token->restricted_sids ))
+            /* (one with the flag and no restricting SIDs has none to intersect with: it takes the new ones) */
+            if ((src_token->is_restricted && !src_token->write_restricted) || !list_empty( &src_token->restricted_sids ))
             {
                 if (restrict_count)
                 {
@@ -3192,7 +3250,17 @@ DECL_HANDLER(create_lowbox_token)
         data_size_t capabilities_size = get_req_data_size() - package_sid_size;
         struct sid low_label_sid = { SID_REVISION, 1, SECURITY_MANDATORY_LABEL_AUTHORITY, { SECURITY_MANDATORY_LOW_RID } };
 
-        if (!package_sid_size || !sid_valid_size( package_sid, package_sid_size ))
+        const struct sid *capability = capabilities_data;
+        data_size_t left = capabilities_size;
+
+        /* as on Windows (11, measured): only capabilities, and no other SID as the package */
+        while (left && sid_valid_size( capability, left ) && is_app_sid( capability, SECURITY_CAPABILITY_BASE_RID ))
+        {
+            left -= sid_len( capability );
+            capability = (const struct sid *)((const char *)capability + sid_len( capability ));
+        }
+        if (left || !package_sid_size || !sid_valid_size( package_sid, package_sid_size ) ||
+            !is_app_sid( package_sid, SECURITY_APP_PACKAGE_BASE_RID ))
         {
             set_error( STATUS_INVALID_PARAMETER );
             release_object( src_token );
@@ -3707,8 +3775,12 @@ DECL_HANDLER(create_linked_token)
  * build, so the description uses native layout: a header, then the user, owner and primary group SIDs, the
  * AppContainer SID when there is one, the groups, the privileges, the restricting SIDs and the capabilities
  * (each a 32-bit attribute word and a SID, privileges as luid_attr), then the default DACL. Every item is a
- * multiple of 4 bytes long. */
+ * multiple of 4 bytes long. Last a word of WEX_TOKEN_DESC_* flags, only when one is set: a server from before them
+ * refuses such a description by its length, and this one refuses a flag that it does not know, so a restriction is
+ * never dropped in silence. */
 #define WEX_TOKEN_DESC_MAGIC 0x31544458  /* "XDT1" */
+#define WEX_TOKEN_DESC_USER_DENY_ONLY 0x1  /* the user counts for denial only (B201) */
+#define WEX_TOKEN_DESC_KNOWN_FLAGS    0x1
 
 struct wex_token_desc
 {
@@ -3755,6 +3827,7 @@ data_size_t token_describe( struct token *token, void *data, data_size_t size )
     struct privilege *priv;
     char *buf = data;
     data_size_t pos = sizeof(hdr);
+    unsigned int flags = token->user_deny_only ? WEX_TOKEN_DESC_USER_DENY_ONLY : 0;
 
     memset( &hdr, 0, sizeof(hdr) );
     hdr.magic = WEX_TOKEN_DESC_MAGIC;
@@ -3782,6 +3855,7 @@ data_size_t token_describe( struct token *token, void *data, data_size_t size )
     pos = desc_put_groups( buf, pos, size, &token->restricted_sids, &hdr.restricted_count );
     pos = desc_put_groups( buf, pos, size, &token->capabilities, &hdr.capability_count );
     if (token->default_dacl) pos = desc_put( buf, pos, size, token->default_dacl, token->default_dacl->size );
+    if (flags) pos = desc_put( buf, pos, size, &flags, sizeof(flags) );
     hdr.size = pos;
     desc_put( buf, 0, size, &hdr, sizeof(hdr) );
     return pos;
@@ -3830,6 +3904,12 @@ void token_set_link_bound( struct token *token, unsigned int session )
 int token_is_link_bound( struct token *token )
 {
     return token->link_bound;
+}
+
+/* the linked session a token came from (or was made for), 0 for a token of this server's own */
+unsigned int token_link_session( struct token *token )
+{
+    return token->link_bound ? token->link_session : 0;
 }
 
 /* B216 step 2 (docs/SESSION0_USER_LAUNCH.md, condition (i)): session 0's token for the user of a linked session,
@@ -3935,7 +4015,8 @@ static int sid_in_nt_authority( const struct sid *sid )
 
 /* a session's system role (SYSTEM, LocalService, NetworkService described by a user's server) becomes the account
  * whose uid runs it: the user SID is the account's, the service SID stays only as a deny-only group (so a deny ACE
- * still matches it, an allow ACE no longer does). Nonzero when the user was such an account. */
+ * still matches it, an allow ACE no longer does). A user for denial only stays one, as the account. Nonzero when the
+ * user was such an account. */
 int token_map_service_user( struct token *token, const unsigned int subauth[5] )
 {
     struct sid account = { SID_REVISION, 5, SECURITY_NT_AUTHORITY,
@@ -3944,7 +4025,7 @@ int token_map_service_user( struct token *token, const unsigned int subauth[5] )
     struct group *group;
     size_t size;
 
-    if (token_service_account( token ) == -1) return 0;
+    if (token_user_service_account( token ) == -1) return 0;
     if (!(user = memdup( &account, sid_len( &account )))) return 0;
     size = max( offsetof( struct group, sid.sub_auth[old->sub_count] ), sizeof(*group) );
     if (!(group = mem_alloc( size )))
@@ -4159,7 +4240,8 @@ static int token_has_service_group( struct token *token )
  *   never a token from another server's link, nor a system role in a user's server (it counts as the user, E1);
  * - elevated administrator: a real user (not one of those accounts, no SERVICE group or service SID) with
  *   Administrators enabled, High integrity or more and a token that is not the limited one (T1 believes it);
- * - user: anyone else authenticated (the service accounts and service groups of a link-bound token included);
+ * - user: anyone else authenticated (the service accounts and service groups of a link-bound token included), and every
+ *   token whose user is for denial only, whatever its groups are: it gave up what the other classes stand for;
  * - none: no token, or anonymous. */
 unsigned int token_caller_class( struct token *token )
 {
@@ -4167,6 +4249,7 @@ unsigned int token_caller_class( struct token *token )
     int service_account;
 
     if (!token || equal_sid( token->user, &anonymous_sid )) return WEX_CALLER_NONE;
+    if (token->user_deny_only) return WEX_CALLER_USER;
     /* B132: a session's system role over a link, which session 0 maps to its account: only the server can tell it
      * from the user's own token. Only code that asks for this class sees it (R9's B0) */
     if (token->link_bound && token->session_system) return WEX_CALLER_SESSION_SYSTEM;
@@ -4197,7 +4280,7 @@ struct token *token_create_described( const void *data, data_size_t size )
     const struct acl *dacl;
     struct token *token;
     data_size_t pos = sizeof(hdr), privs_pos;
-    unsigned int i;
+    unsigned int i, flags;
 
     if (size < sizeof(hdr)) return NULL;
     memcpy( &hdr, buf, sizeof(hdr) );
@@ -4236,6 +4319,13 @@ struct token *token_create_described( const void *data, data_size_t size )
         if (!acl_is_valid( dacl, hdr.dacl_size ) || dacl->size != hdr.dacl_size) goto error;
         if (!(token->default_dacl = memdup( dacl, hdr.dacl_size ))) goto error;
         pos += hdr.dacl_size;
+    }
+    if (size - pos == sizeof(flags))
+    {
+        memcpy( &flags, buf + pos, sizeof(flags) );
+        if (!flags || (flags & ~WEX_TOKEN_DESC_KNOWN_FLAGS)) goto error;
+        if (flags & WEX_TOKEN_DESC_USER_DENY_ONLY) token->user_deny_only = 1;
+        pos += sizeof(flags);
     }
     if (pos != size) goto error;
     return token;
@@ -4281,7 +4371,6 @@ DECL_HANDLER(set_token_package)
     else if (req->aumid_len > get_req_data_size() || (req->aumid_len & 1) ||  /* the group follows WCHAR-aligned */
              (!(req->flags & TOKEN_PACKAGE_FULLTRUST) && req->aumid_len != get_req_data_size()))
         set_error( STATUS_INVALID_PARAMETER );
-    else if (!uwp_compatibility_enabled( token_get_user_sid( token ) )) set_error( STATUS_NOT_SUPPORTED );  /* the gate is off */
     else if ((ctx = uwp_context_from_aumid( get_req_data(), req->aumid_len,
                                             (req->flags & TOKEN_PACKAGE_FULLTRUST) ?
                                                 (const WCHAR *)((const char *)get_req_data() + req->aumid_len) : NULL,

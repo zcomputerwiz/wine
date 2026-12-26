@@ -52,6 +52,7 @@
 
 #include "bcrypt.h"
 #include "pathcch.h"
+#include "shcore.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(mfplat);
 
@@ -6485,8 +6486,9 @@ static HRESULT resolver_end_create_object(struct source_resolver *resolver, enum
     IUnknown *object;
     HRESULT hr;
 
-    if (FAILED(hr = IRtwqAsyncResult_GetObject(result, &object)))
-        return hr;
+    /* there is none if the creation failed, the queued result has the reason */
+    if (FAILED(IRtwqAsyncResult_GetObject(result, &object)))
+        object = NULL;
 
     EnterCriticalSection(&resolver->cs);
 
@@ -6502,7 +6504,8 @@ static HRESULT resolver_end_create_object(struct source_resolver *resolver, enum
 
     LeaveCriticalSection(&resolver->cs);
 
-    IUnknown_Release(object);
+    if (object)
+        IUnknown_Release(object);
 
     if (queued_result)
     {
@@ -7924,9 +7927,17 @@ void WINAPI MFHeapFree(void *p)
  */
 HRESULT WINAPI MFCreateMFByteStreamOnStreamEx(IUnknown *stream, IMFByteStream **bytestream)
 {
-    FIXME("(%p, %p): stub\n", stream, bytestream);
+    IStream *wrapper;
+    HRESULT hr;
 
-    return E_NOTIMPL;
+    TRACE("%p, %p.\n", stream, bytestream);
+
+    if (FAILED(hr = CreateStreamOverRandomAccessStream(stream, &IID_IStream, (void **)&wrapper)))
+        return hr;
+    hr = MFCreateMFByteStreamOnStream(wrapper, bytestream);
+    IStream_Release(wrapper);
+
+    return hr;
 }
 
 static HRESULT WINAPI system_clock_QueryInterface(IMFClock *iface, REFIID riid, void **obj)

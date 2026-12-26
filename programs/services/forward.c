@@ -171,7 +171,7 @@ DWORD forward_open_manager( DWORD access, SC_RPC_HANDLE *remote, BOOL wait )
             err = map_exception_code( GetExceptionCode() );
         }
         __ENDTRY
-        RpcRevertToSelf();
+        revert_client();
         if (!err || !s0_not_ready( err ) || waited >= S0_WAIT_MS) break;
         Sleep( 500 );
         waited += 500;

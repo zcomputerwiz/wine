@@ -54,7 +54,7 @@
 #include "msipriv.h"
 #include "wine/debug.h"
 #include "wine/list.h"
-#include "wine/wex_eventlog.h"
+#include "wine/wex_evtlog_write.h"
 #include "wine/wex_msisys.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(msi);
@@ -1052,18 +1052,12 @@ static struct host_run *pending;  /* the RUN whose chunks are arriving (the main
  * for every action run as SYSTEM, with what the service told us about the caller and the install */
 static void host_audit( const WCHAR *action, UINT status, UINT code )
 {
-    struct wex_evtlog_header hdr = { WEX_EVTLOG_MAGIC, WEX_EVTLOG_VERSION, WEX_EVTLOG_OPEN }, reply;
-    struct wex_evtlog_open open = { WEX_EVTLOG_OPEN_SOURCE, sizeof(WEX_MSISYS_EVENT_SOURCE) };
-    struct wex_evtlog_report report = { status || code ? EVENTLOG_WARNING_TYPE : EVENTLOG_INFORMATION_TYPE, 0,
-                                        WEX_MSISYS_EVENT_ACTION };
     static const WCHAR *names[] = { WEX_MSISYS_ENV_PACKAGE, WEX_MSISYS_ENV_PRODUCT, WEX_MSISYS_ENV_USER,
                                     WEX_MSISYS_ENV_SESSION };
     WCHAR values[4][MAX_PATH], status_str[16], code_str[16];
     const WCHAR *strings[7];
-    DWORD mode = PIPE_READMODE_MESSAGE, done, size, pos, len;
     PSID sid = NULL;
-    BYTE *msg;
-    HANDLE pipe;
+    DWORD err;
     int i;
 
     for (i = 0; i < 4; i++)
@@ -1077,58 +1071,11 @@ static void host_audit( const WCHAR *action, UINT status, UINT code )
     TRACE( "%s: status %u, code %u, user %s session %s\n", debugstr_w(action), status, code, debugstr_w(values[2]),
            debugstr_w(values[3]) );
 
-    pipe = CreateFileW( WEX_EVTLOG_PIPE, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
-                        SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL );
-    if (pipe == INVALID_HANDLE_VALUE)
-    {
-        ERR( "no event log for the audit of %s: %lu\n", debugstr_w(action), GetLastError() );
-        return;
-    }
-    SetNamedPipeHandleState( pipe, &mode, NULL, NULL );
-
-    size = sizeof(hdr) + sizeof(open) + sizeof(WEX_MSISYS_EVENT_SOURCE);
-    if (!(msg = malloc( size ))) goto done;
-    hdr.size = size;
-    memcpy( msg, &hdr, sizeof(hdr) );
-    memcpy( msg + sizeof(hdr), &open, sizeof(open) );
-    memcpy( msg + sizeof(hdr) + sizeof(open), WEX_MSISYS_EVENT_SOURCE, sizeof(WEX_MSISYS_EVENT_SOURCE) );
-    if (!WriteFile( pipe, msg, size, &done, NULL ) || !ReadFile( pipe, &reply, sizeof(reply), &done, NULL ) ||
-            done < sizeof(reply) || reply.status)
-    {
-        ERR( "the event log refused the audit source\n" );
-        free( msg );
-        goto done;
-    }
-    free( msg );
-
     if (values[2][0]) ConvertStringSidToSidW( values[2], &sid );
-    report.num_strings = ARRAY_SIZE(strings);
-    for (i = 0; i < ARRAY_SIZE(strings); i++) report.strings_size += (lstrlenW( strings[i] ) + 1) * sizeof(WCHAR);
-    report.sid_size = sid ? GetLengthSid( sid ) : 0;
-    size = sizeof(hdr) + sizeof(report) + report.sid_size + report.strings_size;
-    if (!(msg = calloc( 1, size ))) goto done;
-    hdr.op = WEX_EVTLOG_REPORT;
-    hdr.size = size;
-    hdr.handle = reply.handle;
-    memcpy( msg, &hdr, sizeof(hdr) );
-    memcpy( msg + sizeof(hdr), &report, sizeof(report) );
-    pos = sizeof(hdr) + sizeof(report);
-    if (sid) memcpy( msg + pos, sid, report.sid_size );
-    pos += report.sid_size;
-    for (i = 0; i < ARRAY_SIZE(strings); i++)
-    {
-        len = (lstrlenW( strings[i] ) + 1) * sizeof(WCHAR);
-        memcpy( msg + pos, strings[i], len );
-        pos += len;
-    }
-    if (!WriteFile( pipe, msg, size, &done, NULL ) || !ReadFile( pipe, &reply, sizeof(reply), &done, NULL ) ||
-            done < sizeof(reply) || reply.status)
-        ERR( "the audit of %s was not written\n", debugstr_w(action) );
-    free( msg );
-
-done:
-    if (sid) LocalFree( sid );
-    CloseHandle( pipe );
+    if ((err = wex_evtlog_write( WEX_MSISYS_EVENT_SOURCE, status || code ? EVENTLOG_WARNING_TYPE : EVENTLOG_INFORMATION_TYPE,
+                                 WEX_MSISYS_EVENT_ACTION, sid, strings, ARRAY_SIZE(strings) )))
+        ERR( "the audit of %s was not written: %lu\n", debugstr_w(action), err );
+    LocalFree( sid );
 }
 
 static DWORD WINAPI host_run_thread( void *arg )

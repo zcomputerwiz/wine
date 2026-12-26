@@ -30,6 +30,7 @@
  *     a folder has no thumbnail in the pictures and videos views;
  *   - a mode over SingleItem or an unknown option is E_INVALIDARG: from the call in an unpackaged process, from
  *     the operation in a packaged one;
+ *   - a sound file with a picture in it gives that picture, one without gives its icon;
  *   - a file deleted after the item was made still gives its icon;
  *   - writing is STG_E_ACCESSDENIED; CloneStream gives another StorageItemThumbnail. */
 
@@ -701,8 +702,9 @@ static BOOL is_picture( const WCHAR *path )
     return FALSE;
 }
 
-/* the picture of a file, scaled into size x size (fit) or into a square of that size (square) */
-static HRESULT picture_thumbnail( const WCHAR *path, UINT32 size, BOOL square, BOOL enlarge, struct thumbnail_data **out )
+/* the picture of a file (or in stream, when there is one), scaled into size x size (fit) or into a square of that size
+ * (square) */
+static HRESULT picture_thumbnail( const WCHAR *path, IStream *stream, UINT32 size, BOOL square, BOOL enlarge, struct thumbnail_data **out )
 {
     IWICFormatConverter *converter = NULL;
     IWICBitmapDecoder *decoder = NULL;
@@ -716,8 +718,10 @@ static HRESULT picture_thumbnail( const WCHAR *path, UINT32 size, BOOL square, B
 
     if (FAILED(hr = CoCreateInstance( &CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory,
                                       (void **)&factory ))) return hr;
-    if (FAILED(hr = IWICImagingFactory_CreateDecoderFromFilename( factory, path, NULL, GENERIC_READ,
-                                                                  WICDecodeMetadataCacheOnDemand, &decoder ))) goto done;
+    if (stream) hr = IWICImagingFactory_CreateDecoderFromStream( factory, stream, NULL, WICDecodeMetadataCacheOnDemand, &decoder );
+    else hr = IWICImagingFactory_CreateDecoderFromFilename( factory, path, NULL, GENERIC_READ,
+                                                            WICDecodeMetadataCacheOnDemand, &decoder );
+    if (FAILED(hr)) goto done;
     if (FAILED(hr = IWICBitmapDecoder_GetFrame( decoder, 0, &frame ))) goto done;
     if (FAILED(hr = IWICBitmapFrameDecode_GetSize( frame, &width, &height ))) goto done;
     if (!width || !height) { hr = E_FAIL; goto done; }
@@ -783,6 +787,7 @@ HRESULT thumbnail_create( const WCHAR *path, BOOL folder, INT32 mode, UINT32 siz
 {
     struct thumbnail_data *data = NULL;
     struct thumbnail *impl;
+    IStream *stream;
     BOOL single = mode == ThumbnailMode_SingleItem;
     BOOL wide = mode == ThumbnailMode_PicturesView || mode == ThumbnailMode_VideosView;
     HRESULT hr;
@@ -802,12 +807,18 @@ HRESULT thumbnail_create( const WCHAR *path, BOOL folder, INT32 mode, UINT32 siz
     }
     else if (is_picture( path ))
     {
-        hr = picture_thumbnail( path, size, !single && !wide, !!(options & ThumbnailOptions_ResizeThumbnail), &data );
+        hr = picture_thumbnail( path, NULL, size, !single && !wide, !!(options & ThumbnailOptions_ResizeThumbnail), &data );
         if (FAILED(hr))
         {
             TRACE( "no picture in %s, %#lx.\n", debugstr_w( path ), hr );
             if (!single) return S_OK;
         }
+    }
+    else if (file_is_media( path ) && SUCCEEDED(file_get_embedded_picture( path, &stream )))
+    {
+        hr = picture_thumbnail( path, stream, size, !single && !wide, !!(options & ThumbnailOptions_ResizeThumbnail), &data );
+        if (FAILED(hr)) TRACE( "the picture in %s cannot be read, %#lx.\n", debugstr_w( path ), hr );
+        IStream_Release( stream );
     }
     if (!data && FAILED(hr = icon_thumbnail( path, folder, size, &data ))) return hr;
 

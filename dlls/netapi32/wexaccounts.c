@@ -59,7 +59,7 @@ enum
 {
     WEXA_OK = 0, WEXA_DENIED, WEXA_NOT_FOUND, WEXA_EXISTS, WEXA_BAD_ARGUMENT, WEXA_LOGGED_IN, WEXA_BUSY,
     WEXA_UNAVAILABLE, WEXA_LAST_ADMIN, WEXA_BAD_REQUEST, WEXA_SYNC_PENDING,
-    WEXA_BLANK_REFUSED
+    WEXA_BLANK_REFUSED, WEXA_DELETE_PENDING
 };
 
 #pragma pack(push,1)
@@ -327,7 +327,8 @@ static NET_API_STATUS map_status( DWORD err, DWORD status, NET_API_STATUS notfou
     switch (status)
     {
     case WEXA_OK:
-    case WEXA_SYNC_PENDING: return NERR_Success;   /* the change is made; the map follows */
+    case WEXA_SYNC_PENDING:   return NERR_Success;       /* the change is made; the map follows */
+    case WEXA_DELETE_PENDING: return ERROR_IO_PENDING;   /* DeleteUser with files is still running in the helper */
     case WEXA_DENIED:       return ERROR_ACCESS_DENIED;
     case WEXA_NOT_FOUND:    return notfound;
     case WEXA_EXISTS:       return NERR_UserExists;
@@ -727,7 +728,7 @@ NET_API_STATUS wexa_user_add( DWORD level, BYTE *buf, DWORD *parm_err )
     return ret;
 }
 
-NET_API_STATUS wexa_user_del( const WCHAR *username )
+NET_API_STATUS wexa_user_del( const WCHAR *username, BOOL remove_files )
 {
     struct frame *f;
     NET_API_STATUS ret;
@@ -736,7 +737,11 @@ NET_API_STATUS wexa_user_del( const WCHAR *username )
     if (!(f = HeapAlloc( GetProcessHeap(), 0, sizeof(*f) ))) return ERROR_NOT_ENOUGH_MEMORY;
     f->len = 0;
     if (!put_wstr( f, username )) ret = NERR_UserNotFound;
-    else ret = simple_call( WEXA_DELETE_USER, f, NERR_UserNotFound, NERR_UserNotFound );
+    else
+    {
+        if (remove_files) put_u32( f, 1 );   /* only when asked for: keeping files also works with an older helper */
+        ret = simple_call( WEXA_DELETE_USER, f, NERR_UserNotFound, NERR_UserNotFound );
+    }
     HeapFree( GetProcessHeap(), 0, f );
     return ret;
 }
