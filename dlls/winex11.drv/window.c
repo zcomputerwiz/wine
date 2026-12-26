@@ -2944,6 +2944,7 @@ void X11DRV_DestroyWindow( HWND hwnd )
     XDeleteContext( gdi_display, (XID)hwnd, win_data_context );
     release_win_data( data );
     free( data );
+    x11drv_sticky_release_hwnd( hwnd );
 }
 
 
@@ -2961,6 +2962,7 @@ BOOL X11DRV_DestroyNotify( HWND hwnd, XEvent *event )
 
     destroy_whole_window( data, TRUE );
     release_win_data( data );
+    x11drv_sticky_release_hwnd( hwnd );
     if (embedded) send_message( hwnd, WM_CLOSE, 0, 0 );
     return TRUE;
 }
@@ -3118,6 +3120,9 @@ LRESULT X11DRV_DesktopWindowProc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
 {
     switch (msg)
     {
+    case WM_WINE_KEYBOARD_AIDS:
+        x11drv_keyboard_aids( hwnd, wp );
+        return 0;
     case WM_WINE_NOTIFY_ACTIVITY:
     {
         static ULONG last = 0;
