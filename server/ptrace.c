@@ -488,6 +488,34 @@ int read_process_memory( struct process *process, client_ptr_t ptr, data_size_t 
     return read_process_memory_ptrace( thread, ptr, size, dest );
 }
 
+/* non-stopping read via process_vm_readv only; never flips not_supported, falls back to ptrace, or sets error */
+int read_process_memory_vm_only( struct process *process, client_ptr_t ptr, data_size_t size, char *dest )
+{
+#ifdef HAVE_PROCESS_VM_READV
+    struct thread *thread;
+    struct iovec local, remote;
+    ssize_t len;
+
+    if (!process->running_threads || process->is_terminating || !is_process_init_done( process ))
+        return 0;
+    if ((unsigned long)ptr != ptr)
+        return 0;
+
+    LIST_FOR_EACH_ENTRY( thread, &process->thread_list, struct thread, proc_entry )
+    {
+        if (thread->unix_pid != -1)
+        {
+            local.iov_len = remote.iov_len = size;
+            local.iov_base = dest;
+            remote.iov_base = (void *)(unsigned long)ptr;
+            len = process_vm_readv( thread->unix_pid, &local, 1, &remote, 1, 0 );
+            return len == size;
+        }
+    }
+#endif
+    return 0;
+}
+
 /* make sure we can write to the whole address range */
 /* len is the total size (in longs) */
 static int check_process_write_access( struct thread *thread, long *addr, data_size_t len )

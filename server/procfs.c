@@ -173,6 +173,11 @@ int write_process_memory( struct process *process, client_ptr_t ptr, size_t size
     return 0;
 }
 
+int read_process_memory_vm_only( struct process *process, client_ptr_t ptr, size_t size, char *dest )
+{
+    return 0;
+}
+
 /* initialize registers in new thread if necessary */
 void init_thread_context( struct thread *thread )
 {

@@ -288,13 +288,11 @@ DECL_HANDLER(get_gui_resources)
         {
             unsigned int counts[2] = { 0, 0 };
 
-            if (read_process_memory( process, process->gdi_handles_addr, sizeof(counts), (char *)counts ))
+            if (read_process_memory_vm_only( process, process->gdi_handles_addr, sizeof(counts), (char *)counts ))
             {
                 if (counts[0] > counts[1]) counts[1] = counts[0];
                 reply->count = (req->flags == 0) ? counts[0] : counts[1];
             }
-            else
-                clear_error();
         }
         break;
     case 1: /* GR_USEROBJECTS */      reply->count = process->user_handles; break;
