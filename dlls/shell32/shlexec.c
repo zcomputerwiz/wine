@@ -1886,7 +1886,8 @@ static UINT_PTR execute_packaged_application( const WCHAR *id, const WCHAR *verb
 
     TRACE( "id %s, verb %s, arguments %s.\n", debugstr_w(id), debugstr_w(verb), debugstr_w(arguments) );
 
-    /* "runas" in particular: such an application is never started elevated */
+    /* "runas" in particular: such an application is never started elevated. Measured on Windows 11: a missing application
+     * with any verb, and other items with a verb they do not have; not an application that is installed. */
     if (verb && *verb && wcsicmp( verb, L"open" ))
     {
         BOOL installed = is_package_installed( id );
