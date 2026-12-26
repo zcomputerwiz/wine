@@ -341,26 +341,34 @@ static DWORD evtlog_backup_and_clear_locked( struct evtlog_client_handle *h, LPC
         }
 
         err = evtlog_stream_into_file( h, file, &next, &records, &last );
-        if (!err && clear)
         {
-            for (;;)
+            BOOL keep_on_err = FALSE;
+            if (!err && clear)
             {
-                err = evtlog_call_locked( h, WEX_EVTLOG_CLEAR, retries >= EVTLOG_CLEAR_MAX_RETRIES ? 2 : 1,
-                                          last, NULL, 0, &reply, NULL, NULL );
-                if (err) break;
-                if (reply.status != ERROR_RETRY)
+                for (;;)
                 {
-                    err = reply.status;
-                    break;
+                    err = evtlog_call_locked( h, WEX_EVTLOG_CLEAR, retries >= EVTLOG_CLEAR_MAX_RETRIES ? 2 : 1,
+                                              last, NULL, 0, &reply, NULL, NULL );
+                    if (err)
+                    {
+                        /* Clear was sent and only the reply was lost: the log may already be empty. */
+                        keep_on_err = TRUE;
+                        break;
+                    }
+                    if (reply.status != ERROR_RETRY)
+                    {
+                        err = reply.status;
+                        break;
+                    }
+                    retries++;
+                    err = evtlog_stream_into_file( h, file, &next, &records, &last );
+                    if (err) break;
                 }
-                retries++;
-                err = evtlog_stream_into_file( h, file, &next, &records, &last );
-                if (err) break;
             }
+            CloseHandle( file );
+            if (err && !keep_on_err) DeleteFileW( backup_file );
+            return err;
         }
-        CloseHandle( file );
-        if (err) DeleteFileW( backup_file );
-        return err;
     }
 
     err = evtlog_call_locked( h, WEX_EVTLOG_CLEAR, 0, 0, NULL, 0, &reply, NULL, NULL );
