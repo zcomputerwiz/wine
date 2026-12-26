@@ -25,6 +25,7 @@
 #include "immdev.h"
 #include "winreg.h"
 #include "wine/debug.h"
+#include "wine/wex_hotkey.h"
 
 
 WINE_DEFAULT_DEBUG_CHANNEL(graphics);
@@ -310,7 +311,6 @@ BOOL WINAPI ExitWindowsEx( UINT flags, DWORD reason )
  */
 #define WEX_POWER_NO   0
 #define WEX_POWER_LOCK 6
-#define WEX_IDHK_LOCK  0x1ff   /* src/dlls/wexshell/systray.c IDHK_LOCK */
 
 typedef DWORD (WINAPI *wex_power_can_t)( DWORD action, DWORD *result );
 typedef DWORD (WINAPI *wex_power_do_t)( HWND owner, DWORD action );
